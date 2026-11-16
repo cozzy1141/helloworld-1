@@ -83,13 +83,14 @@ global.Se = (...a) => { calls.se++; seArgs = a; };
 global.I = (s) => String(s);
 global.window = {
   __piContainerRun: async (spec) => { calls.install++; calls.installSpec = spec; return state.installResult || {}; },
-  __piContainerDeploy: async (spec) => { calls.deploy++; calls.deploySpec = spec; return state.deployResult || {}; }
+  __piContainerDeploy: async (spec) => { calls.deploy++; calls.deploySpec = spec; return state.deployResult || {}; },
+  __piDeployPanel: (a, p) => { calls.panel.push({ action: a, payload: p || null }); }
 };
 const cases = __CASES__;
 (async () => {
   const out = [];
   for (const c of cases) {
-    calls = { install: 0, deploy: 0, se: 0 };
+    calls = { install: 0, deploy: 0, se: 0, panel: [] };
     seArgs = null;
     state = { rows: c.rows, installResult: c.installResult || {}, deployResult: c.deployResult || {} };
     let res;
@@ -109,6 +110,9 @@ const cases = __CASES__;
       mountedPaths: dp ? Object.keys(dp.files || {}).sort() : [],
       seIframe: !!seArgs && String(seArgs[2] || '').indexOf('<iframe') >= 0
         && String(seArgs[2] || '').indexOf('allow-scripts allow-same-origin') >= 0,
+      panelActions: calls.panel.map((x) => x.action),
+      panelReadyUrl: (calls.panel.find((x) => x.action === 'ready') || {}).payload
+        ? (calls.panel.find((x) => x.action === 'ready').payload.url || null) : null,
       threw: res.__throw || null,
     });
   }
@@ -123,6 +127,8 @@ var servers = Object.create(null);
 let calls, state, emitted, timers;
 global.out = (m) => { emitted.push(m); };
 global.log = (s) => {};
+global.showStage = (...a) => { calls.showStage = a; };
+global.showLogs = () => { calls.showLogs = true; };
 global.toTree = (flat) => ({ __tree: Object.keys(flat).length });
 global.ensureBoot = () => state.bootFail
   ? Promise.reject(new Error('boot fail'))
@@ -168,6 +174,8 @@ const cases = __CASES__;
       mountFiles: calls.mount ? calls.mount.__tree : null,
       spawnCmd: calls.spawn ? [calls.spawn.cmd].concat(calls.spawn.args || []) : null,
       serverMsg: emitted.some((m) => m.type === 'pi-container-server'),
+      stageMode: calls.showStage ? calls.showStage[0] : null,
+      stageUrl: calls.showStage ? (calls.showStage[1] || null) : null,
       logCollected: (res.logs || []).join('').indexOf('server up') >= 0,
       tokensAllMatch: emitted.every((m) => !m.token || m.token === c.spec.token),
     });
@@ -193,11 +201,11 @@ def tool_oracle(c):
     has_pkg = any(r.get("path") == "/workspace/package.json" and not r.get("blob") for r in c["rows"])
     if not has_pkg:
         return {"isError": True, "install": 0, "deploy": 0, "se": 0, "url": None,
-                "mounted": [], "cmd": None}
+                "mounted": [], "cmd": None, "panel": ["open", "error"], "panelUrl": None}
     install = c["args"].get("install") is not False
     if install and c.get("installResult", {}).get("error"):
         return {"isError": True, "install": 1, "deploy": 0, "se": 0, "url": None,
-                "mounted": [], "cmd": None}
+                "mounted": [], "cmd": None, "panel": ["open", "error"], "panelUrl": None}
     dep = c.get("deployResult", {})
     mounted = sorted(r["path"] for r in c["rows"]
                      if not r.get("blob") and r["path"].startswith("/workspace/")
@@ -205,9 +213,11 @@ def tool_oracle(c):
     cmd = [c["args"].get("command", "npm")] + list(c["args"].get("args", ["run", "dev"]))
     if dep.get("error") or not dep.get("url"):
         return {"isError": True, "install": 1 if install else 0, "deploy": 1, "se": 0,
-                "url": None, "mounted": mounted, "cmd": cmd}
-    return {"isError": False, "install": 1 if install else 0, "deploy": 1, "se": 1,
-            "url": dep["url"], "mounted": mounted, "cmd": cmd}
+                "url": None, "mounted": mounted, "cmd": cmd,
+                "panel": ["open", "error"], "panelUrl": None}
+    return {"isError": False, "install": 1 if install else 0, "deploy": 1, "se": 0,
+            "url": dep["url"], "mounted": mounted, "cmd": cmd,
+            "panel": ["open", "ready"], "panelUrl": dep["url"]}
 
 
 def main():
@@ -229,7 +239,10 @@ def main():
         "bundle::白名单#3": js.count('"deploy",\n                      "extension"') == 1,
         "bundle::白名单#4": js.count('"deploy",\n              "extension"') == 1,
         "bundle::宿主桥唯一": js.count("window.__piContainerDeploy = function") == 1,
-        "bundle::预览卡片渲染": js.count('Se("WebContainer 预览"') == 1,
+        "bundle::部署预览面板": js.count("window.__piDeployPanel = function") == 1,
+        "bundle::面板 open": js.count("panel('open')") == 1,
+        "bundle::面板 ready": js.count("panel('ready'") == 1,
+        "bundle::面板 error": js.count("panel('error'") == 1,
         "bundle::提示词已更新": '运行/部署/预览 Node 项目请调用 deploy 工具' in js
                        and '没有 fetch / browse / http / webcontainer / __piContainerRun 等工具' not in js,
         "worker::CSP 放行 webcontainer": "frame-src 'self' https://*.webcontainer.io" in wk,
@@ -237,6 +250,10 @@ def main():
         "worker::serve 消息接线": wk.count("d.__piContainer === 'serve'") == 1,
         "worker::stop 消息接线": wk.count("d.__piContainer === 'stop'") == 1,
         "worker::serve 导出": wk.count("window.__piContainerServe = serve;") == 1,
+        "worker::部署舞台": wk.count('id="stage"') == 1,
+        "worker::预览 iframe": wk.count('id="pv"') == 1,
+        "worker::成功切换到预览": wk.count("showStage('ready', url, port)") == 1,
+        "worker::失败展示错误": wk.count("showStage('error', msg)") == 1,
     }
     for k, v in integrity.items():
         print(f"[{'PASS' if v else 'FAIL'}] 完整性::{k}")
@@ -278,7 +295,8 @@ def main():
               and g["deployCalls"] == exp["deploy"]
               and g["seCalls"] == exp["se"]
               and (g["previewUrl"] or None) == exp["url"]
-              and (exp["url"] is None or g["seIframe"] is True)
+              and g["panelActions"] == exp["panel"]
+              and g["panelReadyUrl"] == exp["panelUrl"]
               and g["mountedPaths"] == exp["mounted"]
               and (exp["cmd"] is None or g["deployCmd"] == exp["cmd"]))
         tool_detail.append({"name": c["name"], "pass": ok, "got": g, "expected": exp})
@@ -306,13 +324,17 @@ def main():
             ok = (g["url"] == "https://abc.webcontainer.io" and not g["error"]
                   and g["type"] == "pi-container-server" and g["serverMsg"]
                   and g["spawnCmd"] == ["npm", "run", "dev"]
-                  and g["mountFiles"] == 1 and g["logCollected"] and g["tokensAllMatch"])
+                  and g["mountFiles"] == 1 and g["logCollected"] and g["tokensAllMatch"]
+                  and g["stageMode"] == "ready" and g["stageUrl"] == "https://abc.webcontainer.io")
         elif c["name"] == "boot_error":
-            ok = g["error"] is not None and "boot fail" in g["error"] and g["spawnCmd"] is None
+            ok = (g["error"] is not None and "boot fail" in g["error"]
+                  and g["spawnCmd"] is None and g["stageMode"] == "error")
         elif c["name"] == "spawn_error":
-            ok = g["error"] is not None and "spawn fail" in g["error"]
+            ok = (g["error"] is not None and "spawn fail" in g["error"]
+                  and g["stageMode"] == "error")
         else:
-            ok = g["error"] == "server-ready timeout" and g["serverMsg"]
+            ok = (g["error"] == "server-ready timeout" and g["serverMsg"]
+                  and g["stageMode"] == "error")
         serve_detail.append({"name": c["name"], "pass": ok, "got": g})
         print(f"[{'PASS' if ok else 'FAIL'}] 容器::{c['name']}")
         if not ok:

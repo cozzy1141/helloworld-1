@@ -948,6 +948,17 @@ var CONTAINER_HTML = `<!doctype html>
   #log{flex:1;overflow:auto;white-space:pre-wrap;word-break:break-word;
     background:#080a0d;border:1px solid #232833;border-radius:6px;padding:10px;margin:0;color:#b9c2d0}
   #hint{color:#8b95a6;margin:8px 0 0;font-size:12px}
+  .hidden{display:none !important}
+  #stage{display:none;flex:1;min-height:0;flex-direction:column;gap:8px}
+  #stage.on{display:flex}
+  #stagebar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  #stagebar .grow{flex:1}
+  #pvurl{color:#8b95a6;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:52vw}
+  #pvwrap{flex:1;min-height:0;position:relative;border:1px solid #232833;border-radius:8px;overflow:hidden;background:#0f1115}
+  #loading{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:#8b95a6;text-align:center;padding:20px}
+  #loading .ring{width:26px;height:26px;border:3px solid #2b2b2b;border-top-color:#5ae6a0;border-radius:50%;animation:wcspin .9s linear infinite}
+  @keyframes wcspin{to{transform:rotate(360deg)}}
+  #pv{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;display:none}
 </style>
 </head>
 <body>
@@ -960,6 +971,19 @@ var CONTAINER_HTML = `<!doctype html>
     <button id="btn-boot">\u542F\u52A8\u8FD0\u884C\u65F6</button>
     <button id="btn-popup">\u5728\u72EC\u7ACB\u7A97\u53E3\u6253\u5F00</button>
   </div>
+  <div id="stage">
+    <div id="stagebar">
+      <span class="badge" id="b-deploy">\u90E8\u7F72\u4E2D</span>
+      <span id="pvurl">\u6B63\u5728\u6302\u8F7D\u9879\u76EE\u3001\u5B89\u88C5\u4F9D\u8D56\u5E76\u542F\u52A8\u5F00\u53D1\u670D\u52A1\u5668\u2026</span>
+      <span class="grow"></span>
+      <button id="btn-new">\u65B0\u7A97\u53E3\u6253\u5F00</button>
+      <button id="btn-logs">\u67E5\u770B\u65E5\u5FD7</button>
+    </div>
+    <div id="pvwrap">
+      <div id="loading"><div class="ring"></div><div>\u6B63\u5728\u90E8\u7F72\u2026</div></div>
+      <iframe id="pv" title="\u90E8\u7F72\u9884\u89C8" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
+    </div>
+  </div>
   <pre id="log"></pre>
   <p id="hint">\u590D\u6742 Node / npm \u9879\u76EE\u5728\u6B64\u8FD0\u884C\u3002\u5916\u90E8\u6570\u636E\u5148\u7ECF\u540C\u6E90 /api/proxy \u7528 fetch \u53D6\u56DE\uFF0C\u518D mount \u6210\u6587\u4EF6\u4EA4\u7ED9 node \u5904\u7406\uFF08\u66FF\u4EE3 curl\uFF09\u3002</p>
 </div>
@@ -969,6 +993,32 @@ var CONTAINER_HTML = `<!doctype html>
   var WC_CDN = 'https://esm.sh/@webcontainer/api@1.6.4';
   var COEP_MODE = 'require-corp';
   var wc = null, booted = false, bootPromise = null;
+  function byId(id) { return document.getElementById(id); }
+  function showStage(mode, url, port) {
+    ['bar', 'log', 'hint'].forEach(function (id) { var e = byId(id); if (e) e.classList.add('hidden'); });
+    var s = byId('stage'); if (s) s.classList.add('on');
+    var b = byId('b-deploy'), l = byId('loading'), f = byId('pv'), u = byId('pvurl');
+    if (mode === 'ready') {
+      b.className = 'badge ok'; b.textContent = '\u90E8\u7F72\u6210\u529F';
+      u.textContent = url + (port ? ' \u00B7 port ' + port : '');
+      if (l) l.style.display = 'none';
+      if (f) { f.style.display = 'block'; f.src = url; }
+    } else if (mode === 'error') {
+      b.className = 'badge bad'; b.textContent = '\u90E8\u7F72\u5931\u8D25';
+      u.textContent = String(url || '');
+      if (f) { f.style.display = 'none'; f.removeAttribute('src'); }
+      if (l) { l.style.display = 'flex'; l.innerHTML = '<div style="color:#f0a5a5">\u90E8\u7F72\u5931\u8D25</div><div>' + String(url || '') + '</div>'; }
+    } else {
+      b.className = 'badge'; b.textContent = '\u90E8\u7F72\u4E2D';
+      u.textContent = '\u6B63\u5728\u6302\u8F7D\u9879\u76EE\u3001\u5B89\u88C5\u4F9D\u8D56\u5E76\u542F\u52A8\u5F00\u53D1\u670D\u52A1\u5668\u2026';
+      if (l) { l.style.display = 'flex'; l.innerHTML = '<div class="ring"></div><div>\u6B63\u5728\u90E8\u7F72\u2026</div>'; }
+      if (f) { f.style.display = 'none'; f.removeAttribute('src'); }
+    }
+  }
+  function showLogs() {
+    var s = byId('stage'); if (s) s.classList.remove('on');
+    ['bar', 'log', 'hint'].forEach(function (id) { var e = byId(id); if (e) e.classList.remove('hidden'); });
+  }
   var logEl = document.getElementById('log');
   function log(s) {
     try { logEl.textContent += s + '\\n'; logEl.scrollTop = logEl.scrollHeight; } catch (e) {}
@@ -1200,12 +1250,14 @@ var CONTAINER_HTML = `<!doctype html>
           var timer = setTimeout(function () {
             var res = { type: 'pi-container-server', token: token,
                         error: 'server-ready timeout', logs: logs, durationMs: Date.now() - started };
+            showStage('error', 'server-ready timeout');
             out(res); resolve(res);
           }, Math.min(Number(d.readyTimeoutMs) || 180000, 300000));
           wc.on('server-ready', function (port, url) {
             clearTimeout(timer);
             var res = { type: 'pi-container-server', token: token, url: url, port: port,
                         logs: logs, durationMs: Date.now() - started };
+            showStage('ready', url, port);
             out(res); log('[serve] server-ready ' + url);
             resolve(res);
           });
@@ -1217,6 +1269,7 @@ var CONTAINER_HTML = `<!doctype html>
       .catch(function (e) {
         var msg = String(e && e.message || e);
         var res = { type: 'pi-container-server', token: token, error: msg, logs: logs };
+        showStage('error', msg);
         out(res); return res;
       });
   }
@@ -1228,10 +1281,10 @@ var CONTAINER_HTML = `<!doctype html>
     if (d.__piContainer === 'probe') { status(); return; }
     if (d.__piContainer === 'boot') { ensureBoot().catch(function () {}); return; }
     if (d.__piContainer === 'run') { run(d); return; }
-    if (d.__piContainer === 'serve') { serve(d); return; }
+    if (d.__piContainer === 'serve') { showStage('loading'); serve(d); return; }
     if (d.__piContainer === 'stop') {
       var sp = servers[d.token]; if (sp) { try { sp.kill(); } catch (err) {} }
-      delete servers[d.token]; status(); return;
+      delete servers[d.token]; showLogs(); status(); return;
     }
     if (d.__piContainer === 'teardown') {
       try { if (wc) wc.teardown(); } catch (err) {}
