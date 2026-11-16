@@ -72,6 +72,9 @@ jobs:
       - name: 多会话并发回测（v23 · 运行器注册表）
         run: python3 tests/multisession_backtest.py --js ${{ steps.mainjs.outputs.js }}
 
+      - name: Subagent 增强回测（v26 · 并行编排/可观测/深度竞态修复）
+        run: python3 tests/subagent_backtest.py --js ${{ steps.mainjs.outputs.js }}
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

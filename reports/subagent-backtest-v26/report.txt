@@ -1,0 +1,24 @@
+=== subagent v26 回测结果 ===
+[PASS] SETUP 产物暴露 window.__piSub - ok
+[PASS] I12 零回归:v6/v23/前台内核锚点完整 - all anchors present
+[PASS] I10 默认执行器绑定 __piSubRuntime.run - def=true bound=true
+[PASS] I10b _setExecutor 可替换 - setter=true
+[PASS] I3 并发上限 MAX=4 - max=4
+[PASS] SETUP 注入 fake executor - exec===fake:true
+[PASS] I1 单任务 ok 且结构化返回 - {"ok":true,"id":"sub-1","status":"done","hasResult":true}
+[PASS] I2 并发任务 id 独立 - idA=sub-1 idB=sub-2
+[PASS] I2 任务结果不串 - gA={"content":[{"type":"text","text":"RA"}]} gB={"content":[{"type":"text","text":"RB"}]}
+[PASS] I3 活跃达 MAX 后拒绝(limit) - {"ok":false,"reason":"limit","status":"rejected","max":4}
+[PASS] I3 ORACLE 上限计数=4 - activeCount=4
+[PASS] I4 id 唯一递增 - sub-1,sub-2,sub-3,sub-4,sub-5
+[PASS] I5 cancel 返回 true 且状态 aborted - cancelled=true rc.status=aborted signal.aborted=true
+[PASS] I6 runMany 全部成功 - [true,true,true]
+[PASS] I6 真并发(maxInFlight>=2) - maxInFlight=3
+[PASS] I8 并行入口深度均为 0(竞态修复) - depths=[0,0,0]
+[PASS] I9 执行器抛错 → error 透传 - {"ok":false,"id":"sub-1","status":"error","reason":"error","error":"boom-failing","result":null,"elapsedMs":1}
+[PASS] I7 status 反映 error 状态 - {"max":4,"activeCount":0,"tasks":[{"id":"sub-1","task":"failing","status":"error","elapsedMs":1,"aborted":false,"updates":0}]}
+[PASS] I7 ORACLE 结束后 activeCount=0 - activeCount=0
+[PASS] I11 onUpdate 写入且有上限(<=50) - updates=50
+[PASS] I9b 空任务拒绝(empty_task) - {"ok":false,"reason":"empty_task","status":"rejected"}
+
+结果: 21/21 PASS

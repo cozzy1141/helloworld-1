@@ -1,6 +1,6 @@
 # HookBus v18 证据化自检 · 回测报告
 
-- 产物: `index-6799a4b4b1.js`
+- 产物: `index-bae96fb698.js`
 - 结果: **14/14 PASS**
 
 | 用例 | 结果 | 明细 |

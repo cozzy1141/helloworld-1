@@ -407,3 +407,49 @@ python3 tests/multisession_backtest.py --js public/assets/index-6799a4b4b1.js
 ```
 当前产物 `index-6799a4b4b1.js`（deploy 工具 + 多会话并发合并产物）：multisession **15/15** + deploy 23/23 + compact 21/21 + v21 7/7 + v20 10/10 + v19 11/11 + v18 14/14 全 PASS（七层共 101/101），CI 已接入。
 设计文档见 [DESIGN_MULTISESSION.md](./DESIGN_MULTISESSION.md)。
+
+---
+
+## v26 · Subagent 增强（pi-subagent · 并行编排 / 可观测 / 深度竞态修复）
+
+既有内核早有只读子代理（v6：`subagent` 工具 + `__piSubRun` 独立上下文 + 结构化 compact 回传），
+但一直是「一次性工具调用」，缺并行编排、可观测与并发安全。v26 在**不侵入任何 v6/v23 代码**的前提下，
+以模块顶层追加注册表的方式补齐这三块能力。
+
+### 设计
+- **零侵入**：v6 `__piSubRun`/`Um`/`Rs`、v23 `__piMulti`、前台 `j()` 守卫逐字节不变；
+  新增 `window.__piSub` 顶层注册表，未调用时完全不启用。
+- **并行编排**：`runMany(tasks)` 在统一并发闸（MAX=4）下真并发跑多个子任务；每个任务独立
+  `{id,status,result,updates}` 状态、独立 AbortController，互不串扰。
+- **可观测 + 可取消**：`status()/get(id)/cancel(id)` 暴露活跃数、状态机、进度与结果；
+  `onUpdate` 进度写入有上限（50 条），避免无限增长。
+- **深度竞态修复**：v6 用全局 `__piSubDepth` 布尔位防递归，并行时后进入者被误判、
+  一方结束又清零对方防护。v26 用**令牌作用域**：每个任务入池前把全局深度清零给执行器一个干净视图，
+  `finally` 按令牌栈恢复；递归防护仍由 v6 工具白名单硬剔除 `subagent` 兜底。
+- **可注入执行器**：`_setExecutor(fn)` 默认绑定 v6 `__piSubRuntime.run`，回测可替换轻量 fake
+  隔离测试编排逻辑；共享全局限流，不新开桶。
+
+### 用法
+```js
+// 控制台 / 宿主脚本（window.__piSub）
+const r = await __piSub.run({ task: '跨文件排查 X 的调用链', focus: 'src/,public/' }) // 单任务
+const rs = await __piSub.runMany([                    // 并行编排（受 MAX=4 闸约束）
+  { task: '调研 A 模块' },
+  { task: '调研 B 模块' },
+])
+__piSub.status()          // { max:4, activeCount, tasks:[{id,task,status,elapsedMs,aborted,updates}] }
+__piSub.get(r.id)         // 单任务详情（含 result / error / updates 日志）
+__piSub.cancel(r.id)      // 请求中止（触发 AbortController）
+```
+原有 `subagent` 工具调用行为不变：主代理继续通过工具委派，v6 负责隔离上下文与压缩摘要回传；
+v26 API 供宿主脚本/回测做更细粒度的并发调度与观测。
+
+### 补丁与回测
+```bash
+python3 scripts/patch_subagent_v26.py \
+  --src public/assets/index-33e10bcd40.js --out public/assets/ --html public/index.html
+python3 tests/subagent_backtest.py --js public/assets/index-bae96fb698.js
+```
+最终产物 `index-bae96fb698.js`（v25 deploy + v23 多会话 + v26 subagent）：
+subagent **21/21** + deploy 42/42 + multisession 15/15 + compact 21/21 + v21 7/7 + v20 10/10 + v19 11/11 + v18 14/14 全 PASS（八层共 141/141），CI 已接入。
+设计文档见 [DESIGN_SUBAGENT.md](./DESIGN_SUBAGENT.md)。

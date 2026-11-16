@@ -2,9 +2,9 @@
   "summary": {
     "passed": 42,
     "total": 42,
-    "js": "index-33e10bcd40.js",
+    "js": "index-bae96fb698.js",
     "worker": "index.js",
-    "js_sha256": "33e10bcd4022b3bc72caecb34d70ca1187bdd0f4722d393c92ce88aca9c773c6",
+    "js_sha256": "bae96fb6987ef4d6760a334379ff633bb371dfbf7d443dcf106373ada98c6ef0",
     "worker_sha256": "87b098d5c85f7a805d6b8ddc01644add21faefa427e2ca68a11f4fe973cc7339"
   },
   "integrity": {

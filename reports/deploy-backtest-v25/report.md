@@ -1,7 +1,7 @@
 # v25 WebContainer 部署预览 · 回测报告
 
-- 产物: `index-33e10bcd40.js` / `index.js`
-- JS SHA256: `33e10bcd4022b3bc72caecb34d70ca1187bdd0f4722d393c92ce88aca9c773c6`
+- 产物: `index-bae96fb698.js` / `index.js`
+- JS SHA256: `bae96fb6987ef4d6760a334379ff633bb371dfbf7d443dcf106373ada98c6ef0`
 - 结果: **42/42 PASS**
 
 ## A. 产物完整性

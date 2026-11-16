@@ -1,7 +1,7 @@
 # v21 长程任务面板可见性回测报告
 
-- 产物: `index-6799a4b4b1.js`
-- SHA256: `6799a4b4b1a2573923cfd9d45881a3cc10c98bdff4530c243bd77d24b30f788d`
+- 产物: `index-bae96fb698.js`
+- SHA256: `bae96fb6987ef4d6760a334379ff633bb371dfbf7d443dcf106373ada98c6ef0`
 - 结果: **7/7 PASS**
 
 ## 完整性
