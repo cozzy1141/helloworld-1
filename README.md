@@ -105,13 +105,16 @@ curl -X POST -H 'Content-Type: application/json' -H "Origin: $B" \
 
 模型侧新增 `deploy` 工具（宿主 realm 桥接，非 shell 直接调用）：读取 `/workspace` 文件 → 挂载到 WebContainer → `npm install` → 启动 dev server → `server-ready` 回传 URL → 前端 iframe 卡片展示。
 
-- 补丁脚本：`python3 scripts/patch_deploy_v23.py --js public/assets/index-ca374d806f.js --worker src/index.js --html public/index.html --out public/assets`
-- v24 UI 补丁：`python3 scripts/patch_deploy_v24.py --js public/assets/index-6799a4b4b1.js --worker src/index.js --html public/index.html --out public/assets`
-- **当前产物**：`public/assets/index-dc3f0fac6c.js`（基于多会话合并后的 bundle，`index.html` 已更新引用）
+- 补丁链：`patch_deploy_v23.py`（工具）→ `patch_deploy_v24.py`（独立预览窗）→ `patch_deploy_v25.py`（隐藏 iframe + 小窗）
+- **当前产物**：`public/assets/index-33e10bcd40.js`（`index.html` 已更新引用）
 - Worker 同步：`ASSET_CSP.frame-src` 放行 `*.webcontainer.io`；`/container` 页新增 `serve()` / `stop` 消息与 `window.__piContainerServe`
-- UI：`deploy` 启动时弹出独立预览窗口（部署中 → 部署成功 + iframe）；`/container` 在 `server-ready` 后从日志视图切换为实时预览 iframe
-- 回测：`python3 tests/deploy_backtest.py --js public/assets/index-dc3f0fac6c.js --worker src/index.js --out reports/deploy-backtest-v24` → **30/30 PASS**，报告见 `reports/deploy-backtest-v24/report.md`
-- 回滚：恢复 `src/index.js` / `public/index.html` 并把 `public/index.html` 的 JS 引用改回 `index-6799a4b4b1.js`，删除新产物即可
+- v25 UI（本次）：
+  - **无弹窗跳转**：宿主桥 `window.__piContainerFrame()` 在主页面内建一个隐藏 iframe（`/container?standalone=1&embed=1`，带 `allow="cross-origin-isolated"`），`run`/`deploy` 均经 `iframe.contentWindow` postMessage 并校验 `e.source`，不再 `window.open('/container')`；`/container` 收到 `embed=1` 后静默运行，不展示调试 UI。
+  - **小窗预览**：默认右下角 420×300 小窗，点标题栏或 ⤢ 放大、⤡ 还原、点遮罩还原；按钮精简为「放大/还原」「关闭」两个，去掉「新窗口打开」。
+  - **风格统一**：配色/圆角/字体改用站点 CSS 变量（`--card/--ink/--hairline/--raised/--pi-brand/--pi-radius/--scrim` 等），自动跟随明暗主题。
+  - **主页面 COI**：`CONTAINER_INLINE_COI = true`，根页/HTML 响应头改为 `Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: credentialless`（同源 iframe 内 WebContainer 需要 SAB；credentialless 不阻断无 CORP 的跨源图片）。
+- 回测：`python3 tests/deploy_backtest.py --js public/assets/index-33e10bcd40.js --worker src/index.js --out reports/deploy-backtest-v25` → **42/42 PASS**（完整性 + 工具 6 + 容器 4 + 桥接 4），报告见 `reports/deploy-backtest-v25/report.md`
+- 回滚：恢复 `src/index.js` / `public/index.html` 并把 `public/index.html` 的 JS 引用改回 `index-dc3f0fac6c.js`，删除新产物即可
 
 > 注意：`server-ready` 域名仅在容器窗口存活期间有效，不是公网部署；`deploy` 会执行模型生成的代码，生产环境建议加 `require-confirm` Hook。
 

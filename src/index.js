@@ -913,7 +913,7 @@ function previewReply() {
 __name(previewReply, "previewReply");
 __name2(previewReply, "previewReply");
 __name22(previewReply, "previewReply");
-var CONTAINER_INLINE_COI = false;
+var CONTAINER_INLINE_COI = true;
 var CONTAINER_CSP = [
   "default-src 'none'",
   "script-src 'unsafe-inline' 'unsafe-eval' https://esm.sh https://cdn.jsdelivr.net",
@@ -1822,8 +1822,9 @@ async function handleAsset(request, env, logger) {
   const pathname = new URL(request.url).pathname;
   if (/\.(js|css)$/i.test(pathname)) headers.set("SourceMap", pathname + ".map");
   if (CONTAINER_INLINE_COI && (pathname === "/" || pathname.endsWith(".html"))) {
+    // v25: credentialless 同样满足 COI，且不会阻断 GitHub 头像等无 CORP 的跨源图片
     headers.set("Cross-Origin-Opener-Policy", "same-origin");
-    headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+    headers.set("Cross-Origin-Embedder-Policy", "credentialless");
   }
   const isHashed = pathname.startsWith("/assets/") || /^\/favicon\.[0-9a-z]+\.ico$/i.test(pathname);
   if (isHashed) headers.set("Cache-Control", "public, max-age=31536000, immutable");

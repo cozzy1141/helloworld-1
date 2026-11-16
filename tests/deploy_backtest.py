@@ -72,6 +72,14 @@ def extract_serve(wk):
     return wk[start:extract_balanced(wk, brace)]
 
 
+def extract_js_function(js, marker):
+    start = js.find(marker)
+    if start < 0:
+        raise RuntimeError("未找到 JS 函数: " + marker)
+    brace = js.find("{", start)
+    return js[start:extract_balanced(js, brace)]
+
+
 TOOL_HARNESS = r"""
 const tool = __TOOL_SRC__;
 let calls, state, seArgs;
@@ -114,6 +122,86 @@ const cases = __CASES__;
       panelReadyUrl: (calls.panel.find((x) => x.action === 'ready') || {}).payload
         ? (calls.panel.find((x) => x.action === 'ready').payload.url || null) : null,
       threw: res.__throw || null,
+    });
+  }
+  console.log(JSON.stringify(out, null, 2));
+})();
+"""
+
+
+BRIDGE_HARNESS = r"""
+let state, listeners, posted, timers, frameEl;
+function mkFrame() {
+  if (!frameEl) {
+    frameEl = {
+      id: '', src: '', attrs: {}, tabIndex: 0, style: { cssText: '' },
+      contentWindow: {
+        postMessage: (msg, target) => { posted.push({ msg: msg, target: target }); },
+        __mark: 'FRAME_WIN'
+      },
+      setAttribute: function (k, v) { this.attrs[k] = v; },
+      getAttribute: function (k) { return this.attrs[k]; },
+      addEventListener: function () {}
+    };
+  }
+  return frameEl;
+}
+global.document = {
+  getElementById: (id) => id === '__pi-container-frame' ? frameEl : null,
+  createElement: (tag) => { var f = mkFrame(); f.id = '__pi-container-frame'; return f; },
+  body: { appendChild: (e) => {} },
+  documentElement: {},
+  head: { appendChild: () => {} }
+};
+global.window = {
+  addEventListener: (ev, fn) => { if (ev === 'message') listeners.push(fn); },
+  removeEventListener: (ev, fn) => { listeners = listeners.filter((f) => f !== fn); },
+  __piContainerFrame: null
+};
+global.setTimeout = (fn, ms) => { timers.push({ fn: fn, ms: ms }); return timers.length; };
+global.clearTimeout = (id) => { if (id) timers[id - 1] = null; };
+global.Date = Date;
+global.Object = Object;
+global.Promise = Promise;
+// 注入提取自真实产物的宿主桥源码（含真实 __piContainerFrame）
+__FRAME_SRC__
+__RUN_SRC__
+__DEPLOY_SRC__
+function fire(msg, source, onList) {
+  const e = { data: msg, source: source };
+  (onList || listeners).slice().forEach((fn) => fn(e));
+}
+function flushTimers() { timers.slice().forEach((t) => { if (t) t.fn(); }); }
+const cases = __CASES__;
+(async () => {
+  const out = [];
+  for (const c of cases) {
+    state = c; listeners = []; posted = []; timers = []; frameEl = null;
+    const token = c.kind === 'run' ? 'rk' : 'dk';
+    const p = c.kind === 'run'
+      ? window.__piContainerRun({ files: { '/workspace/a': 'x' }, token: 'rk' })
+      : window.__piContainerDeploy({ files: {}, token: 'dk' });
+    // 触发 ready（让桥把 spec 发出去），随后按"真实发出的 token"回执
+    const fw = frameEl && frameEl.contentWindow;
+    fire({ __piContainerReady: true }, fw);
+    const sentMsg = posted.length ? posted[0].msg : null;
+    const sentToken = sentMsg ? sentMsg.token : null;
+    const type = c.kind === 'run' ? 'pi-container-result' : 'pi-container-server';
+    if (!c.noReply) fire({ type: type, token: c.badToken ? 'wrong' : sentToken, url: 'https://abc.webcontainer.io', port: 5173, logs: [] }, fw);
+    // 推进定时器（send 兜底 + 超时）。超时回调会触发 error 分支
+    flushTimers();
+    const finalRes = await p;
+    out.push({
+      name: c.name,
+      frameCreated: !!frameEl,
+      frameSrc: frameEl ? frameEl.src : '',
+      coiAllow: frameEl ? frameEl.attrs['allow'] : '',
+      postCount: posted.length,
+      postKind: sentMsg ? sentMsg.__piContainer : null,
+      postTokenMatch: !!sentToken && (c.kind === 'run' ? sentToken === 'rk' : sentToken.indexOf('dep-') === 0),
+      resolvedUrl: finalRes.url || null,
+      resolvedError: finalRes.error || null,
+      listenersCleared: listeners.length === 0
     });
   }
   console.log(JSON.stringify(out, null, 2));
@@ -232,7 +320,21 @@ def main():
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)
 
+    # v25 新增：隐藏 iframe 桥 + 小窗 + 无弹窗跳转 + 主页面 COI
+    has_popup_nav = ('window.open("/container' in js) or ("window.open('/container" in js)
     integrity = {
+        "v25::无容器弹窗跳转": not has_popup_nav,
+        "v25::隐藏 iframe 桥": js.count("window.__piContainerFrame = function") == 1
+                        and "embed=1" in js
+                        and "cross-origin-isolated" in js,
+        "v25::桥用 iframe.contentWindow": js.count("var host = window.__piContainerFrame();") == 2
+                                 and js.count("var w = host.contentWindow;") == 2,
+        "v25::预览小窗": js.count("pi-dp-card") >= 2 and "pi-dp-scrim" in js,
+        "v25::按钮精简_放大": 'data-act="toggle"' in js and "setExpanded" in js,
+        "v25::按钮精简_关闭": 'data-act="close"' in js and "new窗口打开" not in js and "新窗口打开" not in js,
+        "v25::配色随主题": "var(--card" in js and "var(--ink" in js and "var(--pi-brand" in js,
+        "worker::主页面 credentialless": "var CONTAINER_INLINE_COI = true;" in wk
+                                  and 'headers.set("Cross-Origin-Embedder-Policy", "credentialless")' in wk,
         "bundle::deploy 工具唯一": js.count('name: "deploy"') == 1,
         "bundle::白名单#1": js.count('"deploy",\n    "extension"') == 1,
         "bundle::白名单#2": js.count('"crawl", "deploy", "extension"];') == 1,
@@ -341,7 +443,40 @@ def main():
             print("    got=", json.dumps(g, ensure_ascii=False))
         passed += ok
 
-    total = len(integrity) + len(tool_cases) + len(serve_cases)
+    bridge_cases = [
+        {"name": "run_ok", "kind": "run", "noReply": False, "badToken": False},
+        {"name": "run_wrong_source", "kind": "run", "noReply": False, "badToken": True},
+        {"name": "deploy_ok", "kind": "deploy", "noReply": False, "badToken": False},
+        {"name": "deploy_no_reply", "kind": "deploy", "noReply": True, "badToken": False},
+    ]
+    frame_src = extract_js_function(js, "window.__piContainerFrame = function")
+    run_src = extract_js_function(js, "window.__piContainerRun = function")
+    dep_src = extract_js_function(js, "window.__piContainerDeploy = function")
+    bridge_got = run_node(BRIDGE_HARNESS, bridge_cases,
+                          FRAME_SRC=frame_src, RUN_SRC=run_src, DEPLOY_SRC=dep_src)
+    bridge_detail = []
+    for c, g in zip(bridge_cases, bridge_got):
+        ok = (g["frameCreated"]
+              and g["frameSrc"] == "/container?standalone=1&embed=1"
+              and g["coiAllow"] == "cross-origin-isolated"
+              and g["postCount"] >= 1
+              and g["postTokenMatch"]
+              and g["listenersCleared"])
+        if c["name"].startswith("run"):
+            ok = ok and g["postKind"] == "run"
+        else:
+            ok = ok and g["postKind"] == "serve"
+        if c["badToken"] or c["noReply"]:
+            ok = ok and g["resolvedError"] is not None
+        else:
+            ok = ok and g["resolvedUrl"] == "https://abc.webcontainer.io"
+        bridge_detail.append({"name": c["name"], "pass": ok, "got": g})
+        print(f"[{'PASS' if ok else 'FAIL'}] 桥接::{c['name']}")
+        if not ok:
+            print("    got=", json.dumps(g, ensure_ascii=False))
+        passed += ok
+
+    total = len(integrity) + len(tool_cases) + len(serve_cases) + len(bridge_cases)
     report = {
         "summary": {"passed": passed, "total": total,
                     "js": Path(args.js).name, "worker": Path(args.worker).name,
@@ -350,10 +485,11 @@ def main():
         "integrity": integrity,
         "tool_cases": tool_detail,
         "serve_cases": serve_detail,
+        "bridge_cases": bridge_detail,
     }
     (outdir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     md = [
-        "# v23 WebContainer 部署工具 · 回测报告", "",
+        "# v25 WebContainer 部署预览 · 回测报告", "",
         f"- 产物: `{Path(args.js).name}` / `{Path(args.worker).name}`",
         f"- JS SHA256: `{report['summary']['js_sha256']}`",
         f"- 结果: **{passed}/{total} PASS**", "",
@@ -369,6 +505,10 @@ def main():
         g = d["got"]
         md.append(f"| 容器 | {d['name']} | {'PASS' if d['pass'] else 'FAIL'} | "
                   f"url={g['url']}, error={g['error']} |")
+    for d in bridge_detail:
+        g = d["got"]
+        md.append(f"| 桥接 | {d['name']} | {'PASS' if d['pass'] else 'FAIL'} | "
+                  f"kind={g['postKind']}, url={g['resolvedUrl']}, err={g['resolvedError']} |")
     md += ["", "## D. oracle 说明", "",
            "- 工具 oracle 独立复算：先判 package.json，再按 install 开关与安装结果决定是否进入 serve；"
            "文件白名单过滤 blob 与 artifacts.md。",
