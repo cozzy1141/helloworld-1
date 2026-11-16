@@ -84,6 +84,9 @@ jobs:
       - name: catalog 加载韧性回测（v28 · fetch 主路径/重试/cache-bust/失败重置缓存）
         run: python3 tests/catalog_resilience_v28_backtest.py --js ${{ steps.mainjs.outputs.js }}
 
+      - name: 可视化任务清单回测（v28 · 三态/别名/去重/乱序/XSS/不默认挂载）
+        run: python3 tests/todo_v28_backtest.py --js ${{ steps.mainjs.outputs.js }}
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

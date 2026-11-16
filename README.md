@@ -508,3 +508,45 @@ https://agent.stickland.top/assets/catalog-data-v3.js?v=085b779a`，模型目录
 multisession 15/15、subagent 21/21、cache 9/9、multisession-ui 23/23、deploy 45/45。
 
 **最终产物**：`index-bce50394f8.js`。
+
+---
+
+## v28 · 可视化任务清单（pi-todo · 默认不挂载）
+
+**能力**：把 Claude Code 风格的任务清单卡片做成纯新增扩展。卡片含三态——
+`✓ 完成`（灰化删除线）、`旋转环进行中`（绿色高亮、优先展示 `activeForm`）、`○ 待办`，
+可折叠、计数 `已完成/总数`，随任务推进实时更新；全部完成后 3s 自动折叠。
+
+**默认不挂载（关键）**：新增 `todo_write` 工具与 manifest `todo-visual`，二者**默认关闭**
+（`enabled:false, trusted:false`）。未显式启用时，`todo_write` 不进 `agent.state.tools`、
+卡片不渲染、状态为空——工具清单与基线逐字节一致，零扩展等价。
+
+**启用方式**（显式，二选一）：
+```js
+window.__piTodo.enable();   // 便捷 API：自动 register+trust+enable "todo-visual"
+// 或走 HookBus：
+window.__piHookBus.register(window.__piTodoVisualManifest);
+window.__piHookBus.trust("todo-visual");
+window.__piHookBus.enable("todo-visual", true);
+```
+启用后模型即可调用 `todo_write`（`items:[{text,status,activeForm?}]`，`op=replace|update|clear`）。
+
+**宿主 API（可插拔）**：`window.__piTodo` 提供 `get/set/update/clear/subscribe/render/mount/unmount/
+setFactory/enable/disable`。`setFactory(fn)` 可替换渲染实现（供预览/测试/自定义主题驱动）。
+
+**实现位置**（确定性补丁 `scripts/patch_todo_v28.py`，纯新增、4 个唯一锚点）：
+- 状态只在 HookBus `todo` 命名空间保存一份；`todo_write.execute` → `patchState("todo")` +
+  `emit("todo:change")` + `render`，杜绝多处状态漂移。
+- 归一化：三态别名映射、条数上限 30、`text` 200 / `activeForm` 120、同 id/text 去重、
+  `version` 单调递增防乱序回退；渲染用 `__piTodoEsc` 转义，杜绝 XSS。
+- CSS 独立段落追加 `.pi-todo*`/spinner 关键帧，`prefers-reduced-motion` 关闭动画；不改原规则。
+- 不改 v10 `todo`、HookBus 内核、`__pcThink/__pcFold`、工具结果渲染。
+
+**回测**：`python3 tests/todo_v28_backtest.py --js public/assets/index-104b65a7f1.js`
+→ **30/30 行为回放 + 14 项静态校验全 PASS**（含三态/别名、上限/去重、version、XSS、
+execute 回显、set/get/subscribe/setFactory、乱序保护、不默认挂载、独立 oracle、负向）。
+无头浏览器实测：默认态 `卡片0 / items0`（不渲染），启用后截图与截图形态 1:1。
+全部既有回测零回归：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11。
+
+**最终产物**：`index-104b65a7f1.js`（由 `index-bce50394f8.js` 增量生成）。

@@ -62,3 +62,21 @@
 .pi-run-spinner{display:inline-block;flex:none;box-sizing:border-box;width:12px;height:12px;border:2px solid var(--hairline);border-top-color:var(--accent);border-radius:50%;animation:__ldspin .7s linear infinite}
 .pi-container-busy{position:fixed;right:18px;bottom:18px;z-index:60;display:flex;align-items:center;gap:9px;padding:10px 14px;border:1px solid var(--hairline);border-radius:10px;background:var(--raised);color:var(--ink);font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
 @media (prefers-reduced-motion: reduce){.pi-run-spinner{animation:none}}
+
+
+/* ── v28 todo-visual 可视化任务清单（纯新增，默认不渲染）──────────────── */
+.pi-cards details.pi-todo{--pi-todo-ink:var(--ink)}
+.pi-cards details.pi-todo .pi-ico{color:var(--pi-brand)}
+.pi-cards details.pi-todo .pi-status{display:inline-block;width:auto;height:auto;min-width:34px;padding:0;border-radius:0;background:none;box-shadow:none;animation:none;text-align:right;font-variant-numeric:tabular-nums;color:var(--muted);font-size:12px}
+.pi-cards details.pi-todo .pi-body{padding:6px 13px 10px;display:flex;flex-direction:column;gap:2px}
+.pi-todo-row{display:flex;align-items:center;gap:9px;min-height:21px;font-size:13.5px;line-height:1.5}
+.pi-todo-row .pi-todo-ico{flex:0 0 15px;width:15px;text-align:center;color:var(--muted);font-weight:600}
+.pi-todo-row .pi-todo-text{color:var(--muted);min-width:0}
+.pi-todo-row .pi-todo-text.strong{color:var(--pi-brand);font-weight:600}
+.pi-todo-row.done{opacity:.55}
+.pi-todo-row.done .pi-todo-text{text-decoration:line-through}
+.pi-todo-row.in_progress .pi-todo-ico{color:var(--pi-brand)}
+.pi-todo-spin{display:inline-block;box-sizing:border-box;width:12px;height:12px;border:2px solid var(--hairline);border-top-color:var(--pi-brand);border-radius:50%;animation:piTodoSpin .7s linear infinite;vertical-align:-1px}
+.pi-todo-empty{color:var(--muted);font-size:12.5px;padding:4px 0}
+@keyframes piTodoSpin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.pi-todo-spin{animation:none}}
