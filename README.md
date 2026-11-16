@@ -301,3 +301,33 @@ python3 tests/longtask_visible_backtest.py \
 **效果**：老会话下次加载即自动补出「长程任务」扩展，面板可见、可切换；用户已改的设置与自定义扩展不受影响。回测从产物提取真实 `Ha()` + 合并 IIFE 回放，独立 oracle 复算。
 
 当前产物 `index-05429750f4.js`：v21 **6/6** + v20 10/10 + v19 11/11 + v18 14/14 全 PASS。启用后需在控制台打开「长程任务」开关（与「精简上下文」同组互斥，优先级高者优先）。
+
+---
+
+## /lab · 完整项目运行台（WebContainer 实时预览）
+
+站点新增 `https://agent.stickland.top/lab`（别名 `/lab.html`）：一个浏览器内的「完整项目运行 + 实时预览」工作台，
+在 WebContainer 中真实运行 Node/npm 多文件工程，并把开发服务器的页面**实时显示**在 iframe 中——
+比 `/sandbox`（Pyodide/JS 一次性执行）与 `/preview`（静态 HTML）更进一步：前者跑单段代码、后者只显示静态片段，
+而 `/lab` 跑的是**完整项目 + 真实 dev server + 热预览**（类似 StackBlitz 的浏览器内 IDE）。
+
+### 能力
+- **多文件工程**：内置 4 类模板（静态站点 / Vite / React+Vite / Node CLI），文件树可直接编辑；
+- **真实运行**：`wc.mount()` 挂载文件 → `npm install` → `spawn` 启动 dev server，全程日志输出到控制台；
+- **实时预览**：监听 WebContainer `server-ready(port,url)` 事件，把开发服务器地址注入 iframe 展示；
+- **跨源隔离**：响应头带 COOP `same-origin` + COEP `require-corp`，复用 `/container` 的 CSP（已放行
+  `esm.sh` 与 `*.webcontainer.io`）；嵌入使用时父页面需配置相同响应头并给 iframe 加
+  `allow="cross-origin-isolated"`，否则点「新窗口打开」。
+
+### 预留的接入点（供后续智能体/宿主集成）
+- **postMessage 协议**：父页向 iframe 发 `{ __piLab:'run'|'boot'|'stop'|'template'|'probe'|'teardown', token,
+  template, files, install, command, args, cwd, timeoutMs }`；iframe 回发
+  `pi-lab-status / pi-lab-progress / pi-lab-running / pi-lab-server / pi-lab-result / pi-lab-stopped` 与
+  `__piLabReady`（`run` 结果用 `token` 匹配）。
+- **宿主 API**：`window.__piLabRun(spec)` / `__piLabStop()` / `__piLabCaps()` / `__piLabProbe()` /
+  `__piLabSetTemplate(name)`；WebContainer 工厂可通过 `window.__piWebContainerFactory` 注入（自托管/离线测试）。
+
+### 实现位置与改动范围
+- 全部逻辑在 `src/index.js`：新增 `LAB_CSP` / `LAB_HTML` / `labReply()`，并在 `fetch` 路由与 `routeKind` 中
+  注册 `/lab`、`/lab.html`。**纯新增 483 行，未改动任何既有路由**（`/sandbox`、`/preview`、`/container`、静态资源）。
+- 部署走既有 CI/CD：push main → 回测 + 部署 + 冒烟。上线后 `curl /lab` 返回 200 且带 COOP/COEP。
