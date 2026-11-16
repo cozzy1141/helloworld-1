@@ -125,7 +125,9 @@ curl -X POST -H 'Content-Type: application/json' -H "Origin: $B" \
 | 设计 | 双通道（Workers Logs + D1）、11 类事件、traceId、三级脱敏、4 条告警规则 |
 | 编码 | 3 个 Worker 模块 + 3 个前端文件 + schema + 部署/回测脚本 |
 | 回测 | 本地 54/54、线上 33/33，含 oracle 复算与脱敏回归 |
-| 部署 | 当前 version `d95e6b4a`，静态资源零丢失，CSP/运行模式与原版一致，回滚点 `b071450f` |
+| 部署 | 当前 version `3bd15f8a`（由 GitHub Actions 自动部署），静态资源零丢失，CSP/运行模式与原版一致 |
+| GitHub | 仓库 `stickland1101/one-agent`，`main`（生产自动部署）+ `beta`（仅 CI 校验）双分支 |
+| CI/CD | `.github/workflows/deploy.yml`：push main → CI + 部署 + 冒烟，已实测 success |
 
 ---
 
