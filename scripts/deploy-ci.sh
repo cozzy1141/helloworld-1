@@ -14,7 +14,7 @@ API="https://api.cloudflare.com/client/v4/accounts/$ACC"
 
 echo "==> [1/4] 记录部署前生效版本（回滚点）"
 curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$API/workers/scripts/one-agent/deployments" \
-  | python3.11 -c "
+  | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
 deps=(d.get('result') or {}).get('deployments') or []
@@ -29,7 +29,7 @@ npx wrangler deploy 2>&1 | tail -20
 
 echo "==> [4/4] 记录部署后版本"
 curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$API/workers/scripts/one-agent/deployments" \
-  | python3.11 -c "
+  | python3 -c "
 import json,sys
 d=json.load(sys.stdin); deps=(d.get('result') or {}).get('deployments') or []
 print('   新生效版本:', deps[0]['versions'][0]['version_id'] if deps else '未知')
