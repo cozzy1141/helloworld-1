@@ -329,6 +329,11 @@ def main():
                         and "cross-origin-isolated" in js,
         "v25::桥用 iframe.contentWindow": js.count("var host = window.__piContainerFrame();") == 2
                                  and js.count("var w = host.contentWindow;") == 2,
+        "v26::内联对话流": "__stream-slot" in js and "mountTarget" in js
+                        and ".pi-cards" in js and "#conversation .message-list" in js,
+        "v26::抗重渲染": "MutationObserver" in js and "window.__piDeployState" in js,
+        "v26::默认内联非全屏": "#pi-deploy-panel .pi-dp-card{position:relative" in js
+                        and "#pi-deploy-panel.expanded" in js,
         "v25::预览小窗": js.count("pi-dp-card") >= 2 and "pi-dp-scrim" in js,
         "v25::按钮精简_放大": 'data-act="toggle"' in js and "setExpanded" in js,
         "v25::按钮精简_关闭": 'data-act="close"' in js and "new窗口打开" not in js and "新窗口打开" not in js,
@@ -489,7 +494,7 @@ def main():
     }
     (outdir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     md = [
-        "# v25 WebContainer 部署预览 · 回测报告", "",
+        "# v26 WebContainer 部署预览 · 回测报告", "",
         f"- 产物: `{Path(args.js).name}` / `{Path(args.worker).name}`",
         f"- JS SHA256: `{report['summary']['js_sha256']}`",
         f"- 结果: **{passed}/{total} PASS**", "",
