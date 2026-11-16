@@ -37,8 +37,9 @@ jobs:
 
       - name: catalog 数据一致性校验
         run: |
+          cp public/assets/catalog-data-v3.js /tmp/catalog-check.mjs
           node -e "
-            import('./public/assets/catalog-data-v3.js').then(m => {
+            import('/tmp/catalog-check.mjs').then(m => {
               const n = Object.keys(m.DATA).length;
               if (n < 1000) { console.error('catalog 模型数异常:', n); process.exit(1); }
               console.log('catalog OK:', n, 'models');
