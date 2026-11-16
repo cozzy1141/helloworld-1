@@ -75,6 +75,9 @@ jobs:
       - name: Subagent 增强回测（v26 · 并行编排/可观测/深度竞态修复）
         run: python3 tests/subagent_backtest.py --js ${{ steps.mainjs.outputs.js }}
 
+      - name: 缓存命中率与字段位置回测（v27 · 格式感知分母 + 夹取 + Enter 行）
+        run: python3 tests/cache_backtest.py --js ${{ steps.mainjs.outputs.js }}
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

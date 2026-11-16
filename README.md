@@ -106,7 +106,7 @@ curl -X POST -H 'Content-Type: application/json' -H "Origin: $B" \
 模型侧新增 `deploy` 工具（宿主 realm 桥接，非 shell 直接调用）：读取 `/workspace` 文件 → 挂载到 WebContainer → `npm install` → 启动 dev server → `server-ready` 回传 URL → 前端 iframe 卡片展示。
 
 - 补丁链：`patch_deploy_v23.py`（工具）→ `patch_deploy_v24.py`（独立预览窗）→ `patch_deploy_v25.py`（隐藏 iframe + 小窗）→ `patch_deploy_v26.py`（面板内联到对话流）
-- **当前产物**：`public/assets/index-a6e0eb2d4b.js`（v25 deploy + 多会话 + v26 subagent + 面板内联，`index.html` 已更新引用）
+- **当前产物**：`public/assets/index-3b8be6b8e3.js`（v25 deploy + 多会话 + v26 subagent + 面板内联，`index.html` 已更新引用）
 - Worker 同步：`ASSET_CSP.frame-src` 放行 `*.webcontainer.io`；`/container` 页新增 `serve()` / `stop` 消息与 `window.__piContainerServe`
 - v25 UI（本次）：
   - **无弹窗跳转**：宿主桥 `window.__piContainerFrame()` 在主页面内建一个隐藏 iframe（`/container?standalone=1&embed=1`，带 `allow="cross-origin-isolated"`），`run`/`deploy` 均经 `iframe.contentWindow` postMessage 并校验 `e.source`，不再 `window.open('/container')`；`/container` 收到 `embed=1` 后静默运行，不展示调试 UI。
@@ -114,7 +114,7 @@ curl -X POST -H 'Content-Type: application/json' -H "Origin: $B" \
   - **风格统一**：配色/圆角/字体改用站点 CSS 变量（`--card/--ink/--hairline/--raised/--pi-brand/--pi-radius/--scrim` 等），自动跟随明暗主题。
   - **主页面 COI**：`CONTAINER_INLINE_COI = true`，根页/HTML 响应头改为 `Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: credentialless`（同源 iframe 内 WebContainer 需要 SAB；credentialless 不阻断无 CORP 的跨源图片）。
 - v26 UI（本次）：预览面板从 `position:fixed` 浮层改为**内联卡片**，挂载到当前助手消息的 `#__stream-slot .pi-cards`，跟随对话滚动、不遮挡底部输入框；默认卡片宽 100%，只有点击 ⤢ 才临时覆盖放大，⤡/遮罩还原；`MutationObserver` 在流式落库重渲染冲掉节点后用保存状态重建，预览结果不丢。
-- 回测：`python3 tests/deploy_backtest.py --js public/assets/index-a6e0eb2d4b.js --worker src/index.js --out reports/deploy-backtest-v26` → **45/45 PASS**（完整性 + 工具 6 + 容器 4 + 桥接 4），报告见 `reports/deploy-backtest-v26/report.md`
+- 回测：`python3 tests/deploy_backtest.py --js public/assets/index-3b8be6b8e3.js --worker src/index.js --out reports/deploy-backtest-v26` → **45/45 PASS**（完整性 + 工具 6 + 容器 4 + 桥接 4），报告见 `reports/deploy-backtest-v26/report.md`
 - 回滚：恢复 `src/index.js` / `public/index.html` 并把 `public/index.html` 的 JS 引用改回 `index-bae96fb698.js`，删除新产物即可
 
 > 注意：`server-ready` 域名仅在容器窗口存活期间有效，不是公网部署；`deploy` 会执行模型生成的代码，生产环境建议加 `require-confirm` Hook。
@@ -454,3 +454,27 @@ python3 tests/subagent_backtest.py --js public/assets/index-bae96fb698.js
 最终产物 `index-bae96fb698.js`（v25 deploy + v23 多会话 + v26 subagent）：
 subagent **21/21** + deploy 42/42 + multisession 15/15 + compact 21/21 + v21 7/7 + v20 10/10 + v19 11/11 + v18 14/14 全 PASS（八层共 141/141），CI 已接入。
 设计文档见 [DESIGN_SUBAGENT.md](./DESIGN_SUBAGENT.md)。
+
+
+---
+
+## v27 · 缓存字段位置 + 命中率计算修正
+
+**现象**：输入框按钮行里的「4k / 31k · 缓存 100%」一直显示 100%，KV 前缀命中不可能恒为满值。
+
+**根因**：旧式命中率 `cacheRead / input × 100` 有两个错误：
+1. **分母语义随格式漂移**：Anthropic 的 `input_tokens` **不含**缓存读取（`cacheRead` 另计），
+   用 `cacheRead/input` 会算出 3775% 这类荒唐值；而部分 OpenAI 兼容网关把 `prompt_tokens`
+   报成等于 `cached_tokens`，又恒定得出假的 100%。
+2. **无夹取、无原始值**：不限制在 [0,100]，也不展示缓存读取/输入合计，无法核对。
+
+**修复**（确定性补丁 `scripts/patch_cachelabel_v27.py`，纯前端产物改动）：
+1. 把 `#context-label` 从按钮行 `.composer-send` 移到「Enter 发送」所在的 `.composer-caption` 行；
+2. 新增 `__piCacheRate(m)`：按消息 `api` 格式选分母（Anthropic = 增量+缓存读+缓存写，其余 = input），
+   夹取到 [0,100]，并在 `cr>=input`（网关重复上报）时退回「增量+缓存」口径，杜绝假 100%；
+3. 给标签加 `title`，鼠标悬停显示「缓存读取 X / 输入合计 Y（格式 Z）」，便于核对真实数据。
+
+**回测**：`python3 tests/cache_backtest.py --js public/assets/index-3b8be6b8e3.js` → **9/9 + 4 项静态校验全 PASS**
+（含 3775%→97%、假100%→50%、claude 别名、上限夹取，独立 oracle 复算）。CI 已接入。
+最终产物 `index-3b8be6b8e3.js`：v27 9/9 + subagent 21/21 + deploy 45/45 + 多会话 15/15 +
+compact 21/21 + v21 7/7 + v20 10/10 + v19 11/11 + v18 14/14 全 PASS。
