@@ -86,6 +86,7 @@ for (const c of cases) {{
     ids: merged.map((x) => x.id),
     longtask: (() => {{ const x = merged.find((z) => z.id === 'long-task'); return x ? {{enabled:!!x.enabled, trusted:!!x.trusted, group:x.group, priority:x.priority}} : null; }})(),
     conciseGroup: (() => {{ const x = merged.find((z) => z.id === 'concise'); return x ? (x.group||null) : null; }})(),
+    conciseState: (() => {{ const x = merged.find((z) => z.id === 'concise'); return x ? {{enabled:!!x.enabled, trusted:!!x.trusted, migrated:!!x.defaultOnV22}} : null; }})(),
     userExtKept: merged.some((z) => z.id === 'user-custom'),
     compactEnabledPreserved: (() => {{ const x = merged.find((z) => z.id === 'compact'); return x ? !!x.enabled : null; }})(),
   }});
@@ -142,7 +143,16 @@ def oracle_merge(snapshot):
     cur = snapshot if (snapshot and len(snapshot)) else ha_all
     have = set(x["id"] for x in cur if x and x.get("id"))
     missing = [b for b in builtin_full if b["id"] in BUILTIN and b["id"] not in have]
-    return cur + missing if missing else cur
+    merged = cur + missing if missing else cur
+    # v22 迁移：无 defaultOnV22 标记的 concise 一次性升级为开启并打标记
+    out = []
+    for x in merged:
+        if x and x.get("id") == "concise" and not x.get("defaultOnV22"):
+            y = dict(x); y["enabled"] = True; y["trusted"] = True; y["defaultOnV22"] = True
+            out.append(y)
+        else:
+            out.append(x)
+    return out
 
 
 def main():
@@ -158,7 +168,8 @@ def main():
     integrity = {
         "Ha long-task id": js.count('id: "long-task"') >= 1,
         "long-task enabled:!1": 'id: "long-task",\n      name: "长程任务",\n      enabled: !1,' in js,
-        "concise group context-budget": 'id: "concise",\n      name: "精简上下文",\n      enabled: !1,\n      trusted: !1,\n      kind: "context",\n      group: "context-budget",' in js,
+        "concise group context-budget": 'id: "concise",\n      name: "精简上下文",\n      enabled: !0,\n      trusted: !0,\n      kind: "context",\n      group: "context-budget",' in js,
+        "concise 默认开启锚点": "const V22_DEFAULT_ON" in js,
         "V21 合并标记": "const V21_BUILTIN" in js,
         "resolver 唯一": js.count("function __piResolveExts(") == 1,
         "manifest 唯一": js.count("const __piLongTaskManifest") == 1,
@@ -192,6 +203,9 @@ def main():
         {"name": "already_has_all_no_dup", "snapshot": old_snapshot + [E("long-task", "长程任务", enabled=False, trusted=False, prompt="长程")]},
         {"name": "user_edited_compact_preserved", "snapshot": old_edited},
         {"name": "custom_ext_untouched", "snapshot": old_snapshot + [E("user-custom", "自定义", prompt="自定义提示")]},
+        {"name": "concise_user_closed_not_overridden", "snapshot": [
+            E("concise", "精简上下文", kind="context", enabled=False, trusted=False, defaultOnV22=True, prompt="用户主动关闭"),
+        ]},
     ]
 
     harness = build_node_harness(ha_src, merge_expr, cases)
@@ -216,6 +230,10 @@ def main():
             ok = ok and got["userExtKept"] is True
         if c["name"] == "already_has_all_no_dup":
             ok = ok and got["ids"].count("long-task") == 1
+        if c["name"] == "old_session_adds_longtask":
+            ok = ok and got["conciseState"] is not None and got["conciseState"]["enabled"] is True and got["conciseState"]["trusted"] is True and got["conciseState"]["migrated"] is True
+        if c["name"] == "concise_user_closed_not_overridden":
+            ok = ok and got["conciseState"] is not None and got["conciseState"]["enabled"] is False and got["conciseState"]["migrated"] is True
         # concise 与 long-task 同组互斥 oracle（仅对含两者的场景）
         act = resolve_active([
             {"id": x["id"], "enabled": x.get("enabled", True), "trusted": x.get("trusted", True),

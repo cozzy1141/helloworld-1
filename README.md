@@ -331,3 +331,20 @@ python3 tests/longtask_visible_backtest.py \
 - 全部逻辑在 `src/index.js`：新增 `LAB_CSP` / `LAB_HTML` / `labReply()`，并在 `fetch` 路由与 `routeKind` 中
   注册 `/lab`、`/lab.html`。**纯新增 483 行，未改动任何既有路由**（`/sandbox`、`/preview`、`/container`、静态资源）。
 - 部署走既有 CI/CD：push main → 回测 + 部署 + 冒烟。上线后 `curl /lab` 返回 200 且带 COOP/COEP。
+
+---
+
+## v22 · 精简上下文默认开启
+
+**需求**：把「删除保护」与「精简上下文」都设为默认开启（删除保护本就默认开启，本次实际改动后者）。
+
+**改动**（`index-ca374d806f.js`，由 `index-c73e13ee40.js` 内容变更换 hash）：
+1. `Ha()` 中 `concise`：`enabled/trusted` 由 `!1` 改为 `!0`，并加 `defaultOnV22: !0` 迁移标记。
+2. 会话加载合并逻辑：新增一次性迁移——对**无** `defaultOnV22` 标记的内置 `concise` 升级为开启并打标记；**已打标记（含用户主动关闭）的不再覆盖**，保证幂等、尊重用户选择。
+3. 面板文案与技能文档同步更新默认状态。
+
+**效果**：
+- 新会话：两个扩展默认开启。
+- 老会话：下次加载 `concise` 自动升级为开启一次；此后用户可自由开关，不再被强制改写。
+
+**验证**：五层回测全 PASS（hook 14/14、ext-conflict 11/11、delivery 10/10、longtask 7/7、compact 21/21）；真实 Node 回放确认迁移与幂等。
