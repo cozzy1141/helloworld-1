@@ -1,0 +1,147 @@
+{
+  "summary": {
+    "passed": 6,
+    "total": 6,
+    "js": "index-05429750f4.js",
+    "sha256": "05429750f48130813716cead159e581c4def7216fb61d5645d4176f170550fec"
+  },
+  "integrity": {
+    "Ha long-task id": true,
+    "long-task enabled:!1": true,
+    "concise group context-budget": true,
+    "V21 合并标记": true,
+    "resolver 唯一": true,
+    "manifest 唯一": true,
+    "toggle 联动保留": true,
+    "内核 Gl 保留": true,
+    "v20 delivery-check 保留": true
+  },
+  "cases": [
+    {
+      "name": "old_session_adds_longtask",
+      "pass": true,
+      "ids": [
+        "safe-delete",
+        "concise",
+        "review",
+        "compact",
+        "long-task"
+      ],
+      "expected_ids": [
+        "safe-delete",
+        "concise",
+        "review",
+        "compact",
+        "long-task"
+      ],
+      "longtask": {
+        "enabled": false,
+        "trusted": false,
+        "group": "context-budget",
+        "priority": 90
+      }
+    },
+    {
+      "name": "empty_snapshot_uses_ha",
+      "pass": true,
+      "ids": [
+        "safe-delete",
+        "concise",
+        "review",
+        "compact",
+        "long-task"
+      ],
+      "expected_ids": [
+        "safe-delete",
+        "concise",
+        "review",
+        "compact",
+        "long-task"
+      ],
+      "longtask": {
+        "enabled": false,
+        "trusted": false,
+        "group": "context-budget",
+        "priority": 90
+      }
+    },
+    {
+      "name": "already_has_all_no_dup",
+      "pass": true,
+      "ids": [
+        "safe-delete",
+        "concise",
+        "review",
+        "compact",
+        "long-task"
+      ],
+      "expected_ids": [
+        "safe-delete",
+        "concise",
+        "review",
+        "compact",
+        "long-task"
+      ],
+      "longtask": {
+        "enabled": false,
+        "trusted": false
+      }
+    },
+    {
+      "name": "user_edited_compact_preserved",
+      "pass": true,
+      "ids": [
+        "safe-delete",
+        "compact",
+        "long-task"
+      ],
+      "expected_ids": [
+        "safe-delete",
+        "compact",
+        "long-task"
+      ],
+      "longtask": {
+        "enabled": false,
+        "trusted": false,
+        "group": "context-budget",
+        "priority": 90
+      }
+    },
+    {
+      "name": "custom_ext_untouched",
+      "pass": true,
+      "ids": [
+        "safe-delete",
+        "concise",
+        "review",
+        "compact",
+        "user-custom",
+        "long-task"
+      ],
+      "expected_ids": [
+        "safe-delete",
+        "concise",
+        "review",
+        "compact",
+        "user-custom",
+        "long-task"
+      ],
+      "longtask": {
+        "enabled": false,
+        "trusted": false,
+        "group": "context-budget",
+        "priority": 90
+      }
+    }
+  ],
+  "mutex_oracle": {
+    "both": [
+      "concise",
+      "long-task"
+    ],
+    "active": [
+      "long-task"
+    ],
+    "pass": true
+  }
+}
