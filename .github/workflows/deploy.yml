@@ -1,7 +1,7 @@
 name: one-agent CI/CD
 
 # 分支策略：仅 main 单一分支
-#   main  → push 后先跑 CI 校验（构建 + catalog + 五层回测），通过后自动部署到
+#   main  → push 后先跑 CI 校验（构建 + catalog + 九层回测），通过后自动部署到
 #           agent.stickland.top（Cloudflare Worker: one-agent）并做线上冒烟验证。
 # 每次 push / 手动触发都会运行。
 
@@ -77,6 +77,9 @@ jobs:
 
       - name: 缓存命中率与字段位置回测（v27 · 格式感知分母 + 夹取 + Enter 行）
         run: python3 tests/cache_backtest.py --js ${{ steps.mainjs.outputs.js }}
+
+      - name: 前台多会话并发 UI 回测（v27 · 发送接入注册表/事件路由/ve 竞态修复）
+        run: python3 tests/multisession_ui_v27_backtest.py --js ${{ steps.mainjs.outputs.js }}
 
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
