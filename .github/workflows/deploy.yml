@@ -46,6 +46,15 @@ jobs:
             });
           "
 
+      - name: HookBus v18 证据化自检回测
+        run: python3 tests/hook_backtest.py --js public/assets/index-0e458e004c.js --out reports/hook-backtest-v18
+
+      - name: 主 JS 与 index.html 引用一致性
+        run: |
+          js=$(grep -oE 'index-[a-f0-9]{10}\.js' public/index.html | head -1)
+          test -f "public/assets/$js" || { echo "index.html 引用的 $js 不存在"; exit 1; }
+          echo "主 JS 引用一致: $js"
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

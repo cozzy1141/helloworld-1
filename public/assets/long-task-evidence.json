@@ -1,0 +1,11 @@
+{
+  "id": "long-task-evidence",
+  "apiVersion": 1,
+  "enabled": true,
+  "trusted": true,
+  "state": { "scope": "global", "persist": false },
+  "hooks": [
+    { "point": "finishTurn", "use": "evidence-check", "priority": 12,
+      "opts": { "verify": true, "maxRetries": 2, "expectAny": ["/workspace/", "已写入"] } }
+  ]
+}
