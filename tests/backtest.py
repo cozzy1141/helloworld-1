@@ -359,9 +359,9 @@ def main():
     hdr = {"X-Trace-Id": tid}
     cases = [
         ("GET", "/", {}, 200, "首页"),
-        ("GET", "/assets/index-e293f269eb.js", {}, 200, "主 JS"),
+        ("GET", "/assets/index-f1ffd22c6f.js", {}, 200, "主 JS"),
         ("GET", "/assets/index-7282b95bd7.css", {}, 200, "主 CSS"),
-        ("GET", "/assets/pi-logger.js", {}, 200, "日志 SDK"),
+        ("GET", "/assets/pi-logger-c5fd8d090d.js", {}, 200, "日志 SDK"),
         ("GET", "/assets/pi-tiktoken.js", {}, 200, "tiktoken"),
         ("GET", "/favicon.1e6bda1f.ico", {}, 200, "favicon"),
         ("GET", "/robots.txt", {}, 200, "robots"),
@@ -381,7 +381,7 @@ def main():
             f"got={home.headers.get('X-Trace-Id')}")
     R.check("首页 CSP 头保持原样", "default-src 'none'" in home.headers.get("Content-Security-Policy", ""),
             home.headers.get("Content-Security-Policy", "")[:60])
-    R.check("首页引用 pi-logger.js", "/assets/pi-logger.js" in home.text)
+    R.check("首页引用 pi-logger.js", "/assets/pi-logger-c5fd8d090d.js" in home.text)
 
     # /api/proxy 契约回归（均不产生外部请求）
     proxy_cases = [
