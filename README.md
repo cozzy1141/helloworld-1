@@ -127,7 +127,7 @@ curl -X POST -H 'Content-Type: application/json' -H "Origin: $B" \
 | 回测 | 本地 54/54、线上 33/33，含 oracle 复算与脱敏回归 |
 | 部署 | 当前 version `3bd15f8a`（由 GitHub Actions 自动部署），静态资源零丢失，CSP/运行模式与原版一致 |
 | GitHub | 仓库 `stickland1101/one-agent`，仅 `main` 单一分支（push 即 CI 校验 + 生产自动部署） |
-| CI/CD | `.github/workflows/deploy.yml`：push main → CI + 部署 + 冒烟，已实测 success |
+| CI/CD | `.github/workflows/deploy.yml`：push main → CI（v18/v19/v20/v21 四层回测）+ 部署 + 冒烟，已实测 success |
 
 ---
 
@@ -184,7 +184,7 @@ system_checkpoint 的污染会话后，会话树面板仅显示 1 条 system。�
 
 | 分支 | 用途 | push 后行为 |
 |---|---|---|
-| `main` | 唯一分支 / 生产分支 | GitHub Actions 先跑 CI 校验（构建 + catalog + 三层回测），通过后自动部署到 `agent.stickland.top`（Worker: one-agent）+ 线上冒烟 |
+| `main` | 唯一分支 / 生产分支 | GitHub Actions 先跑 CI 校验（构建 + catalog + 四层回测），通过后自动部署到 `agent.stickland.top`（Worker: one-agent）+ 线上冒烟 |
 
 ### 首次配置（仓库创建后一次性完成）
 
@@ -277,3 +277,27 @@ python3 tests/delivery_check_backtest.py \
 
 ### 分支与部署
 - 仅 `main` 单一分支：push 后由 GitHub Actions 自动部署生产环境（Cloudflare Worker `one-agent`）。
+
+---
+
+## v21 · 长程任务扩展「面板可见」修复
+
+**现象**：线上「扩展与模板」面板只显示 4 个扩展（删除保护 / 精简上下文 / 交付自检 / 上下文压缩），看不到 v19 加入的「长程任务」。
+
+**根因**：会话加载时的扩展合并逻辑（v15 遗留）**只补 `compact` 一个内置 id**。老会话的 IndexedDB 快照里有 `compact`、没有 `long-task`，合并逻辑不会补它，而面板直接渲染 `w.extensions.map(...)`，于是 long-task 不出现在列表里。此外 `long-task` 定义缺 `enabled`/`trusted` 字段，`concise` 缺 `group`（README 声称的「同组互斥」并未真正生效）。
+
+**修复**（3 处最小改动，不动内核 / HookBus / 回测链路）：
+1. 合并逻辑改为补齐 `V21_BUILTIN = ["compact", "long-task"]` 中所有缺失 id——**只补缺失、不覆盖用户改过的 enabled/trusted、不动自定义扩展**；
+2. `long-task` 定义补 `enabled:!1, trusted:!1`（显式默认关闭，需显式信任）；
+3. `concise` 补 `group:"context-budget", priority:10`，让与 `long-task`（priority 90）的同组互斥真正生效。
+
+```bash
+python3 scripts/patch_longtask_visible_v21.py \
+  --src public/assets/index-999dec157f.js --out public/assets/ --html public/index.html
+python3 tests/longtask_visible_backtest.py \
+  --js public/assets/index-05429750f4.js --out reports/longtask-visible-backtest-v21
+```
+
+**效果**：老会话下次加载即自动补出「长程任务」扩展，面板可见、可切换；用户已改的设置与自定义扩展不受影响。回测从产物提取真实 `Ha()` + 合并 IIFE 回放，独立 oracle 复算。
+
+当前产物 `index-05429750f4.js`：v21 **6/6** + v20 10/10 + v19 11/11 + v18 14/14 全 PASS。启用后需在控制台打开「长程任务」开关（与「精简上下文」同组互斥，优先级高者优先）。

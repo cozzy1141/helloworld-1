@@ -1,7 +1,7 @@
 name: one-agent CI/CD
 
 # 分支策略：仅 main 单一分支
-#   main  → push 后先跑 CI 校验（构建 + catalog + 三层回测），通过后自动部署到
+#   main  → push 后先跑 CI 校验（构建 + catalog + 五层回测），通过后自动部署到
 #           agent.stickland.top（Cloudflare Worker: one-agent）并做线上冒烟验证。
 # 每次 push / 手动触发都会运行。
 
@@ -46,23 +46,28 @@ jobs:
             });
           "
 
-      - name: HookBus v18 证据化自检回测
-        run: python3 tests/hook_backtest.py --js public/assets/index-999dec157f.js --out reports/hook-backtest-v18
-
-      - name: 扩展冲突消解回测（v19）
-        run: python3 tests/ext_conflict_backtest.py --js public/assets/index-999dec157f.js --out reports/ext-conflict-backtest-v19
-
-      - name: 交付自检回测（v20）
-        run: python3 tests/delivery_check_backtest.py --js public/assets/index-999dec157f.js --out reports/delivery-check-backtest-v20
-
-      - name: compact 扩展回测（默认开启 + 压缩生效）
-        run: python3 tests/compact_backtest.py --js public/assets/index-999dec157f.js
-
       - name: 主 JS 与 index.html 引用一致性
+        id: mainjs
         run: |
           js=$(grep -oE 'index-[a-f0-9]{10}\.js' public/index.html | head -1)
           test -f "public/assets/$js" || { echo "index.html 引用的 $js 不存在"; exit 1; }
           echo "主 JS 引用一致: $js"
+          echo "js=public/assets/$js" >> "$GITHUB_OUTPUT"
+
+      - name: HookBus v18 证据化自检回测
+        run: python3 tests/hook_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/hook-backtest-v18
+
+      - name: 扩展冲突消解回测（v19）
+        run: python3 tests/ext_conflict_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/ext-conflict-backtest-v19
+
+      - name: 交付自检回测（v20）
+        run: python3 tests/delivery_check_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/delivery-check-backtest-v20
+
+      - name: 长程任务面板可见性回测（v21）
+        run: python3 tests/longtask_visible_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/longtask-visible-backtest-v21
+
+      - name: compact 扩展回测（默认开启 + 压缩生效）
+        run: python3 tests/compact_backtest.py --js ${{ steps.mainjs.outputs.js }}
 
   # ── 生产部署：仅 main 分支 ──
   deploy-production:

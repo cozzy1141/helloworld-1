@@ -1,7 +1,7 @@
 # v20 交付自检回测报告
 
-- 产物: `index-ba300ec461.js`
-- SHA256: `ba300ec46187d0eac2d0ba6a1d5ec69cbb1794d336fbf5576cb21df3aad72906`
+- 产物: `index-05429750f4.js`
+- SHA256: `05429750f48130813716cead159e581c4def7216fb61d5645d4176f170550fec`
 - 结果: **10/10 PASS**
 
 ## 完整性
