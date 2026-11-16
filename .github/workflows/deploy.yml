@@ -55,6 +55,9 @@ jobs:
       - name: 交付自检回测（v20）
         run: python3 tests/delivery_check_backtest.py --js public/assets/index-999dec157f.js --out reports/delivery-check-backtest-v20
 
+      - name: compact 扩展回测（默认开启 + 压缩生效）
+        run: python3 tests/compact_backtest.py --js public/assets/index-999dec157f.js
+
       - name: 主 JS 与 index.html 引用一致性
         run: |
           js=$(grep -oE 'index-[a-f0-9]{10}\.js' public/index.html | head -1)
