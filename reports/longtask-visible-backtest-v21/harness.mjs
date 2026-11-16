@@ -13,11 +13,12 @@ function Ha() {
     {
       id: "concise",
       name: "精简上下文",
-      enabled: !1,
-      trusted: !1,
+      enabled: !0,
+      trusted: !0,
       kind: "context",
       group: "context-budget",
       priority: 10,
+      defaultOnV22: !0,
       prompt: "工具大输出被请求级截断，原会话保留。",
       config: { maxToolChars: 5e3 },
     },
@@ -61,12 +62,20 @@ function merge(t) {
         const cur = t.extensions?.length ? t.extensions : Ha();
         const have = new Set(cur.filter((x) => x && x.id).map((x) => x.id));
         const missing = Ha().filter((x) => V21_BUILTIN.indexOf(x.id) >= 0 && !have.has(x.id));
-        return missing.length ? cur.concat(missing) : cur;
+        const merged = missing.length ? cur.concat(missing) : cur;
+        // v22：concise 默认由关改为开。只对从未迁移过（无 defaultOnV22 标记）的
+        // 内置 concise 做一次性升级；用户之后手动关闭因标记已存在，不会被再次覆盖。
+        const V22_DEFAULT_ON = ["concise"];
+        return merged.map((x) =>
+          x && V22_DEFAULT_ON.indexOf(x.id) >= 0 && !x.defaultOnV22
+            ? { ...x, enabled: !0, trusted: !0, defaultOnV22: !0 }
+            : x,
+        );
       })());
   return n.extensions;
 }
 const resolverSrc = "__RESOLVER_PLACEHOLDER__";
-const cases = [{"name": "old_session_adds_longtask", "snapshot": [{"id": "safe-delete", "name": "删除保护", "enabled": true, "trusted": true, "prompt": "删除保护", "kind": "before-tool"}, {"id": "concise", "name": "精简上下文", "enabled": false, "trusted": false, "prompt": "精简工具输出", "kind": "context"}, {"id": "review", "name": "交付自检", "enabled": true, "trusted": true, "prompt": "核对产物证据", "kind": "prompt"}, {"id": "compact", "name": "上下文压缩", "enabled": true, "trusted": true, "prompt": "上下文压缩默认开启", "kind": "prompt", "origin": "builtin"}]}, {"name": "empty_snapshot_uses_ha", "snapshot": []}, {"name": "already_has_all_no_dup", "snapshot": [{"id": "safe-delete", "name": "删除保护", "enabled": true, "trusted": true, "prompt": "删除保护", "kind": "before-tool"}, {"id": "concise", "name": "精简上下文", "enabled": false, "trusted": false, "prompt": "精简工具输出", "kind": "context"}, {"id": "review", "name": "交付自检", "enabled": true, "trusted": true, "prompt": "核对产物证据", "kind": "prompt"}, {"id": "compact", "name": "上下文压缩", "enabled": true, "trusted": true, "prompt": "上下文压缩默认开启", "kind": "prompt", "origin": "builtin"}, {"id": "long-task", "name": "长程任务", "enabled": false, "trusted": false, "prompt": "长程"}]}, {"name": "user_edited_compact_preserved", "snapshot": [{"id": "safe-delete", "name": "删除保护", "enabled": true, "trusted": true, "prompt": "删除保护", "kind": "before-tool"}, {"id": "compact", "name": "上下文压缩", "enabled": false, "trusted": false, "prompt": "上下文压缩", "kind": "prompt", "origin": "builtin"}]}, {"name": "custom_ext_untouched", "snapshot": [{"id": "safe-delete", "name": "删除保护", "enabled": true, "trusted": true, "prompt": "删除保护", "kind": "before-tool"}, {"id": "concise", "name": "精简上下文", "enabled": false, "trusted": false, "prompt": "精简工具输出", "kind": "context"}, {"id": "review", "name": "交付自检", "enabled": true, "trusted": true, "prompt": "核对产物证据", "kind": "prompt"}, {"id": "compact", "name": "上下文压缩", "enabled": true, "trusted": true, "prompt": "上下文压缩默认开启", "kind": "prompt", "origin": "builtin"}, {"id": "user-custom", "name": "自定义", "enabled": true, "trusted": true, "prompt": "自定义提示"}]}];
+const cases = [{"name": "old_session_adds_longtask", "snapshot": [{"id": "safe-delete", "name": "删除保护", "enabled": true, "trusted": true, "prompt": "删除保护", "kind": "before-tool"}, {"id": "concise", "name": "精简上下文", "enabled": false, "trusted": false, "prompt": "精简工具输出", "kind": "context"}, {"id": "review", "name": "交付自检", "enabled": true, "trusted": true, "prompt": "核对产物证据", "kind": "prompt"}, {"id": "compact", "name": "上下文压缩", "enabled": true, "trusted": true, "prompt": "上下文压缩默认开启", "kind": "prompt", "origin": "builtin"}]}, {"name": "empty_snapshot_uses_ha", "snapshot": []}, {"name": "already_has_all_no_dup", "snapshot": [{"id": "safe-delete", "name": "删除保护", "enabled": true, "trusted": true, "prompt": "删除保护", "kind": "before-tool"}, {"id": "concise", "name": "精简上下文", "enabled": false, "trusted": false, "prompt": "精简工具输出", "kind": "context"}, {"id": "review", "name": "交付自检", "enabled": true, "trusted": true, "prompt": "核对产物证据", "kind": "prompt"}, {"id": "compact", "name": "上下文压缩", "enabled": true, "trusted": true, "prompt": "上下文压缩默认开启", "kind": "prompt", "origin": "builtin"}, {"id": "long-task", "name": "长程任务", "enabled": false, "trusted": false, "prompt": "长程"}]}, {"name": "user_edited_compact_preserved", "snapshot": [{"id": "safe-delete", "name": "删除保护", "enabled": true, "trusted": true, "prompt": "删除保护", "kind": "before-tool"}, {"id": "compact", "name": "上下文压缩", "enabled": false, "trusted": false, "prompt": "上下文压缩", "kind": "prompt", "origin": "builtin"}]}, {"name": "custom_ext_untouched", "snapshot": [{"id": "safe-delete", "name": "删除保护", "enabled": true, "trusted": true, "prompt": "删除保护", "kind": "before-tool"}, {"id": "concise", "name": "精简上下文", "enabled": false, "trusted": false, "prompt": "精简工具输出", "kind": "context"}, {"id": "review", "name": "交付自检", "enabled": true, "trusted": true, "prompt": "核对产物证据", "kind": "prompt"}, {"id": "compact", "name": "上下文压缩", "enabled": true, "trusted": true, "prompt": "上下文压缩默认开启", "kind": "prompt", "origin": "builtin"}, {"id": "user-custom", "name": "自定义", "enabled": true, "trusted": true, "prompt": "自定义提示"}]}, {"name": "concise_user_closed_not_overridden", "snapshot": [{"id": "concise", "name": "精简上下文", "enabled": false, "trusted": false, "prompt": "用户主动关闭", "kind": "context", "defaultOnV22": true}]}];
 const out = [];
 for (const c of cases) {
   const t = { extensions: c.snapshot };
@@ -76,6 +85,7 @@ for (const c of cases) {
     ids: merged.map((x) => x.id),
     longtask: (() => { const x = merged.find((z) => z.id === 'long-task'); return x ? {enabled:!!x.enabled, trusted:!!x.trusted, group:x.group, priority:x.priority} : null; })(),
     conciseGroup: (() => { const x = merged.find((z) => z.id === 'concise'); return x ? (x.group||null) : null; })(),
+    conciseState: (() => { const x = merged.find((z) => z.id === 'concise'); return x ? {enabled:!!x.enabled, trusted:!!x.trusted, migrated:!!x.defaultOnV22} : null; })(),
     userExtKept: merged.some((z) => z.id === 'user-custom'),
     compactEnabledPreserved: (() => { const x = merged.find((z) => z.id === 'compact'); return x ? !!x.enabled : null; })(),
   });

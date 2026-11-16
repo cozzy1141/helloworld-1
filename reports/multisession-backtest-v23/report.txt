@@ -1,0 +1,18 @@
+=== multisession 回测结果 ===
+[PASS] I10 产物成功暴露 window.__piMulti - ok
+[PASS] I10 主流程内核结构完整 - all core anchors present
+[PASS] I7 并发上限为 8 - max=8
+[PASS] I9 共享全局限流单例(非内建) - sharedLimiter===Ne:true NeExists:true
+[PASS] SETUP 注入种子会话 - seeded=true Dt=true
+[PASS] SETUP 注入 fake runner 构造器 - hasSetter=true
+[PASS] I1 不同会话 → 不同 runner 实例 - hA=true hB=true diff=true
+[PASS] I2 同一会话复用同一 runner - same=true
+[PASS] I4 后台宿主 getSession() 恒返回自身会话 - A=true B=true
+[PASS] I5 后台 onSave 绑定自身会话对象 - onSave:()=>pt(session) present=true
+[PASS] I6 事件按 sessionId 路由到角标 - badge={"text":"●","state":"running"}
+[PASS] I3 同会话并发被拒(busy) - {"ok":false,"reason":"busy","sessionId":"sess-A"}
+[PASS] I7 超过上限的新会话被拒(limit) - before=8 res={"ok":false,"reason":"limit","sessionId":"extra"}
+[PASS] I8 stop 中止并释放 busy - stopped=true aborted=true ent.busy=false status={"sessionId":"stop-sess","busy":false}
+[PASS] ORACLE status 条目数 === 注册表大小 - status.active=1 registry.size=1
+
+结果: 15/15 PASS

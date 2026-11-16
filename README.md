@@ -106,9 +106,9 @@ curl -X POST -H 'Content-Type: application/json' -H "Origin: $B" \
 模型侧新增 `deploy` 工具（宿主 realm 桥接，非 shell 直接调用）：读取 `/workspace` 文件 → 挂载到 WebContainer → `npm install` → 启动 dev server → `server-ready` 回传 URL → 前端 iframe 卡片展示。
 
 - 补丁脚本：`python3 scripts/patch_deploy_v23.py --js public/assets/index-ca374d806f.js --worker src/index.js --html public/index.html --out public/assets`
-- 当前产物：`public/assets/index-0948cf6b12.js`（`index.html` 已更新引用）
+- 部署后产物：`public/assets/index-0948cf6b12.js`；与多会话并发合并后的**当前产物**：`public/assets/index-6799a4b4b1.js`（`index.html` 已更新引用）
 - Worker 同步：`ASSET_CSP.frame-src` 放行 `*.webcontainer.io`；`/container` 页新增 `serve()` / `stop` 消息与 `window.__piContainerServe`
-- 回测：`python3 tests/deploy_backtest.py --js public/assets/index-0948cf6b12.js --worker src/index.js --out reports/deploy-backtest-v23` → **23/23 PASS**，报告见 `reports/deploy-backtest-v23/report.md`
+- 回测：`python3 tests/deploy_backtest.py --js public/assets/index-6799a4b4b1.js --worker src/index.js --out reports/deploy-backtest-v23` → **23/23 PASS**，报告见 `reports/deploy-backtest-v23/report.md`
 - 回滚：恢复 `src/index.js` / `public/index.html` 并把 `public/index.html` 的 JS 引用改回 `index-ca374d806f.js`，删除新产物即可
 
 > 注意：`server-ready` 域名仅在容器窗口存活期间有效，不是公网部署；`deploy` 会执行模型生成的代码，生产环境建议加 `require-confirm` Hook。
@@ -362,3 +362,43 @@ python3 tests/longtask_visible_backtest.py \
 - 老会话：下次加载 `concise` 自动升级为开启一次；此后用户可自由开关，不再被强制改写。
 
 **验证**：五层回测全 PASS（hook 14/14、ext-conflict 11/11、delivery 10/10、longtask 7/7、compact 21/21）；真实 Node 回放确认迁移与幂等。
+
+---
+
+## v23 · 多会话同时运行（pi-multisession）
+
+突破"全局单例运行器 `U` + 单一活动会话 + busy 全局锁"的串行限制：现在**多个会话可以同时运行 Agent 任务**，
+A 会话在后台跑长任务时，可直接切到 B 会话继续发消息，互不阻塞。
+
+### 设计
+- **会话运行器注册表** `__piRunnerRegistry`：`sessionId → { runner:qg, host, busy }`。
+  每个后台会话一个独立 `qg + Um` 内核（流层 `Eg()` 本就无状态），并发隔离。
+- **后台宿主代理**：`getSession()` 恒返回自身会话（使 `assertCurrentSession()` 天然通过）、
+  `onSave()` 只写自己的会话对象、UI 回调降级为按 sessionId 更新会话列表角标，绝不抢占前台单槽渲染。
+- **零回归**：前台发送/切会话的 `j()` 守卫、UI 与工具链逐字节不变；注册表在**模块顶层**安装，
+  未调用 API 时完全不启用（默认行为与 v22 一致）。
+- **安全护栏**：同会话并发被拒（runner 级 `isBusy` + 注册表 `busy` 双锁）、并发上限 8、
+  复用全局限流单例（不新开限流，避免打爆上游）、文件按 `sessionId` 隔离写入。
+
+### 用法
+```js
+// 控制台 / 宿主脚本（window.__piMulti）
+await __piMulti.run('会话ID', '任务描述')          // 后台并发运行；返回 {ok, reason?, sessionId}
+await __piMulti.orchestrate([                       // 批量并发编排
+  { sessionId: 's1', text: '做任务A' },
+  { sessionId: 's2', text: '做任务B' },
+])
+__piMulti.status()                                  // { max:8, active:[{sessionId,busy}] }
+__piMulti.stop('会话ID')                            // 请求中止
+__piMulti.which('会话ID')                           // 是否已有该会话 runner
+```
+UI 上每个会话项显示并发状态角标（●运行 / ◐工具 / ✓完成 / !出错）；命令面板新增 `run-bg` / `stop-bg` 动作。
+
+### 补丁与回测
+```bash
+python3 scripts/patch_multisession_v23.py \
+  --src public/assets/index-0948cf6b12.js --out public/assets/ --html public/index.html
+python3 tests/multisession_backtest.py --js public/assets/index-6799a4b4b1.js
+```
+当前产物 `index-6799a4b4b1.js`（deploy 工具 + 多会话并发合并产物）：multisession **15/15** + deploy 23/23 + compact 21/21 + v21 7/7 + v20 10/10 + v19 11/11 + v18 14/14 全 PASS（七层共 101/101），CI 已接入。
+设计文档见 [DESIGN_MULTISESSION.md](./DESIGN_MULTISESSION.md)。

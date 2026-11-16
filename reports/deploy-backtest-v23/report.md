@@ -1,7 +1,7 @@
 # v23 WebContainer 部署工具 · 回测报告
 
-- 产物: `index-0948cf6b12.js` / `index.js`
-- JS SHA256: `0948cf6b12588563880be347cf04a75e5a903b5b6e38860d80adaf1ca49fb789`
+- 产物: `index-6799a4b4b1.js` / `index.js`
+- JS SHA256: `6799a4b4b1a2573923cfd9d45881a3cc10c98bdff4530c243bd77d24b30f788d`
 - 结果: **23/23 PASS**
 
 ## A. 产物完整性

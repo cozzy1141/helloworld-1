@@ -69,6 +69,9 @@ jobs:
       - name: compact 扩展回测（默认开启 + 压缩生效）
         run: python3 tests/compact_backtest.py --js ${{ steps.mainjs.outputs.js }}
 
+      - name: 多会话并发回测（v23 · 运行器注册表）
+        run: python3 tests/multisession_backtest.py --js ${{ steps.mainjs.outputs.js }}
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

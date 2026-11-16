@@ -1,14 +1,15 @@
 {
   "summary": {
-    "passed": 6,
-    "total": 6,
-    "js": "index-05429750f4.js",
-    "sha256": "05429750f48130813716cead159e581c4def7216fb61d5645d4176f170550fec"
+    "passed": 7,
+    "total": 7,
+    "js": "index-6799a4b4b1.js",
+    "sha256": "6799a4b4b1a2573923cfd9d45881a3cc10c98bdff4530c243bd77d24b30f788d"
   },
   "integrity": {
     "Ha long-task id": true,
     "long-task enabled:!1": true,
     "concise group context-budget": true,
+    "concise 默认开启锚点": true,
     "V21 合并标记": true,
     "resolver 唯一": true,
     "manifest 唯一": true,
@@ -124,6 +125,26 @@
         "review",
         "compact",
         "user-custom",
+        "long-task"
+      ],
+      "longtask": {
+        "enabled": false,
+        "trusted": false,
+        "group": "context-budget",
+        "priority": 90
+      }
+    },
+    {
+      "name": "concise_user_closed_not_overridden",
+      "pass": true,
+      "ids": [
+        "concise",
+        "compact",
+        "long-task"
+      ],
+      "expected_ids": [
+        "concise",
+        "compact",
         "long-task"
       ],
       "longtask": {

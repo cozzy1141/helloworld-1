@@ -1,14 +1,15 @@
 # v21 长程任务面板可见性回测报告
 
-- 产物: `index-05429750f4.js`
-- SHA256: `05429750f48130813716cead159e581c4def7216fb61d5645d4176f170550fec`
-- 结果: **6/6 PASS**
+- 产物: `index-6799a4b4b1.js`
+- SHA256: `6799a4b4b1a2573923cfd9d45881a3cc10c98bdff4530c243bd77d24b30f788d`
+- 结果: **7/7 PASS**
 
 ## 完整性
 
 - [x] Ha long-task id
 - [x] long-task enabled:!1
 - [x] concise group context-budget
+- [x] concise 默认开启锚点
 - [x] V21 合并标记
 - [x] resolver 唯一
 - [x] manifest 唯一
@@ -25,6 +26,7 @@
 | already_has_all_no_dup | PASS | ['safe-delete', 'concise', 'review', 'compact', 'long-task'] |
 | user_edited_compact_preserved | PASS | ['safe-delete', 'compact', 'long-task'] |
 | custom_ext_untouched | PASS | ['safe-delete', 'concise', 'review', 'compact', 'user-custom', 'long-task'] |
+| concise_user_closed_not_overridden | PASS | ['concise', 'compact', 'long-task'] |
 
 ## 同组互斥 oracle
 
