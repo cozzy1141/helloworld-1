@@ -126,7 +126,7 @@ curl -X POST -H 'Content-Type: application/json' -H "Origin: $B" \
 | 编码 | 3 个 Worker 模块 + 3 个前端文件 + schema + 部署/回测脚本 |
 | 回测 | 本地 54/54、线上 33/33，含 oracle 复算与脱敏回归 |
 | 部署 | 当前 version `3bd15f8a`（由 GitHub Actions 自动部署），静态资源零丢失，CSP/运行模式与原版一致 |
-| GitHub | 仓库 `stickland1101/one-agent`，`main`（生产自动部署）+ `beta`（仅 CI 校验）双分支 |
+| GitHub | 仓库 `stickland1101/one-agent`，仅 `main` 单一分支（push 即 CI 校验 + 生产自动部署） |
 | CI/CD | `.github/workflows/deploy.yml`：push main → CI + 部署 + 冒烟，已实测 success |
 
 ---
@@ -178,12 +178,13 @@ system_checkpoint 的污染会话后，会话树面板仅显示 1 条 system。�
 
 ## Git 分支与自动部署（CI/CD）
 
-### 分支策略
+### 分支策略：仅 main 单一分支
+
+仓库只保留 `main` 一个分支（已移除 beta）。所有改动直接提交到 main：
 
 | 分支 | 用途 | push 后行为 |
 |---|---|---|
-| `main` | 生产分支 | GitHub Actions 自动部署到 `agent.stickland.top`（Worker: one-agent） |
-| `beta` | 测试分支 | 仅跑 CI 校验（构建 + catalog 一致性），不触碰生产流量 |
+| `main` | 唯一分支 / 生产分支 | GitHub Actions 先跑 CI 校验（构建 + catalog + 三层回测），通过后自动部署到 `agent.stickland.top`（Worker: one-agent）+ 线上冒烟 |
 
 ### 首次配置（仓库创建后一次性完成）
 
@@ -192,22 +193,21 @@ system_checkpoint 的污染会话后，会话树面板仅显示 1 条 system。�
    - `CLOUDFLARE_ACCOUNT_ID`：Cloudflare 账户 ID
    - `LOG_QUERY_KEY`：日志查询密钥（与 Worker secret `LOG_QUERY_KEY` 保持一致）
 
-2. **保护 main 分支**（可选但推荐）：Settings → Branches → 添加 main 的 branch protection，
-   要求 PR 合并，避免误推生产。
+2. **保护 main 分支**（可选）：Settings → Branches → 添加 main 的 branch protection。
+   注：当前为单分支直推模式，若开启保护则需通过 PR 合入 main。
 
 ### 日常使用
 
 ```bash
-# 改代码 → 提 beta 验证
-git checkout beta
-git merge main            # 同步主干
-git commit -am "..." && git push origin beta    # 触发 CI 校验（不部署）
-
-# 验证通过后合入 main → 自动部署生产
+# 改代码 → 直接提交到 main
 git checkout main
-git merge beta
-git push origin main      # 触发 GitHub Actions 自动部署 + 冒烟验证
+git commit -am "..." && git push origin main
+# push 后 GitHub Actions：CI 校验（构建 + catalog + v18/v19/v20 回测）
+#   → 通过后自动部署生产 → 线上冒烟验证
 ```
+
+> 本地可先跑 `python3 tests/hook_backtest.py`、`ext_conflict_backtest.py`、
+> `delivery_check_backtest.py` 三条回测，全部 PASS 再 push。
 
 ### 手动部署（等价入口）
 
@@ -221,7 +221,7 @@ bash scripts/rollback.sh        # 一键切回部署前版本
 
 ---
 
-## v19 · 长程任务扩展 + 扩展冲突消解（beta）
+## v19 · 长程任务扩展 + 扩展冲突消解
 
 在「扩展与模板」面板新增内置**长程任务**扩展，并解决多扩展同时启用的冲突。
 
@@ -249,12 +249,12 @@ python3 scripts/patch_ext_conflict_v19.py \
 python3 tests/ext_conflict_backtest.py \
   --js public/assets/index-e704608123.js --out reports/ext-conflict-backtest-v19
 ```
-当前产物：`index-e704608123.js`（11/11 PASS），CI(beta) 已接入。合并 main 后需在控制台启用
+当前产物：`index-e704608123.js`（11/11 PASS），CI 已接入。需在控制台启用
 `long-task` 扩展（或导入 `long-task-evidence.json`）才会生效——默认关闭是有意为之。
 
 ---
 
-## v20 · 交付自检集成到长程任务（beta）
+## v20 · 交付自检集成到长程任务
 
 在 v19 长程任务 manifest 里新增 `delivery-check` handler，与 v18 `evidence-check` 互补，
 形成完整交付闭环。
@@ -273,8 +273,7 @@ python3 scripts/patch_delivery_check_v20.py \
 python3 tests/delivery_check_backtest.py \
   --js public/assets/index-ba300ec461.js --out reports/delivery-check-backtest-v20
 ```
-当前产物 `index-ba300ec461.js`（v20 10/10 + v19 11/11 + v18 14/14 PASS），CI(beta) 已接入。
+当前产物 `index-ba300ec461.js`（v20 10/10 + v19 11/11 + v18 14/14 PASS），CI 已接入。
 
 ### 分支与部署
-- `beta`：改动只校验、不部署（PR 合并前不影响线上）。
-- `main`：合并 PR 后由 GitHub Actions 自动部署生产环境（Cloudflare Worker `one-agent`）。
+- 仅 `main` 单一分支：push 后由 GitHub Actions 自动部署生产环境（Cloudflare Worker `one-agent`）。
