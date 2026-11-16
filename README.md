@@ -101,6 +101,20 @@ curl -X POST -H 'Content-Type: application/json' -H "Origin: $B" \
 
 ---
 
+## v23 · WebContainer 部署预览工具
+
+模型侧新增 `deploy` 工具（宿主 realm 桥接，非 shell 直接调用）：读取 `/workspace` 文件 → 挂载到 WebContainer → `npm install` → 启动 dev server → `server-ready` 回传 URL → 前端 iframe 卡片展示。
+
+- 补丁脚本：`python3 scripts/patch_deploy_v23.py --js public/assets/index-ca374d806f.js --worker src/index.js --html public/index.html --out public/assets`
+- 当前产物：`public/assets/index-0948cf6b12.js`（`index.html` 已更新引用）
+- Worker 同步：`ASSET_CSP.frame-src` 放行 `*.webcontainer.io`；`/container` 页新增 `serve()` / `stop` 消息与 `window.__piContainerServe`
+- 回测：`python3 tests/deploy_backtest.py --js public/assets/index-0948cf6b12.js --worker src/index.js --out reports/deploy-backtest-v23` → **23/23 PASS**，报告见 `reports/deploy-backtest-v23/report.md`
+- 回滚：恢复 `src/index.js` / `public/index.html` 并把 `public/index.html` 的 JS 引用改回 `index-ca374d806f.js`，删除新产物即可
+
+> 注意：`server-ready` 域名仅在容器窗口存活期间有效，不是公网部署；`deploy` 会执行模型生成的代码，生产环境建议加 `require-confirm` Hook。
+
+---
+
 ## 运维要点
 
 | 项 | 位置 / 命令 |

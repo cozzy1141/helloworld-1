@@ -609,7 +609,7 @@ var ASSET_CSP = [
   "img-src 'self' data: blob: https://avatars.githubusercontent.com https://github.com",
   "connect-src 'self'",
   "font-src 'self' data:",
-  "frame-src 'self'",
+  "frame-src 'self' https://*.webcontainer.io https://*.stackblitz.io",
   "base-uri 'none'",
   "form-action 'none'",
   "object-src 'none'"
@@ -1165,6 +1165,62 @@ var CONTAINER_HTML = `<!doctype html>
       });
   }
 
+
+  var servers = Object.create(null);
+  function serve(d) {
+    var token = d.token, started = Date.now(), logs = [];
+    function progress(msg) {
+      out({ type: 'pi-container-progress', token: token, message: msg });
+      log('[serve] ' + msg);
+    }
+    var flat = {};
+    Object.keys(d.files || {}).forEach(function (k) { flat[k] = d.files[k]; });
+    return ensureBoot()
+      .then(function () {
+        progress('mount ' + Object.keys(flat).length + ' files');
+        return wc.mount(toTree(flat));
+      })
+      .then(function () {
+        var cmd = d.command || 'npm';
+        var args = d.args || ['run', 'dev'];
+        progress('spawn ' + cmd + ' ' + args.join(' '));
+        return wc.spawn(cmd, args, { cwd: d.cwd || '/workspace' });
+      })
+      .then(function (proc) {
+        servers[token] = proc;
+        var reader = proc.output.getReader();
+        (function pump() {
+          return reader.read().then(function (r) {
+            if (r.done) return;
+            if (r.value) logs.push(String(r.value));
+            return pump();
+          });
+        })();
+        return new Promise(function (resolve) {
+          var timer = setTimeout(function () {
+            var res = { type: 'pi-container-server', token: token,
+                        error: 'server-ready timeout', logs: logs, durationMs: Date.now() - started };
+            out(res); resolve(res);
+          }, Math.min(Number(d.readyTimeoutMs) || 180000, 300000));
+          wc.on('server-ready', function (port, url) {
+            clearTimeout(timer);
+            var res = { type: 'pi-container-server', token: token, url: url, port: port,
+                        logs: logs, durationMs: Date.now() - started };
+            out(res); log('[serve] server-ready ' + url);
+            resolve(res);
+          });
+          proc.exit.then(function (code) {
+            out({ type: 'pi-container-exit', token: token, exitCode: code, logs: logs });
+          });
+        });
+      })
+      .catch(function (e) {
+        var msg = String(e && e.message || e);
+        var res = { type: 'pi-container-server', token: token, error: msg, logs: logs };
+        out(res); return res;
+      });
+  }
+
   window.addEventListener('message', function (e) {
     if (!allowed(e)) return;
     var d = e.data;
@@ -1172,6 +1228,11 @@ var CONTAINER_HTML = `<!doctype html>
     if (d.__piContainer === 'probe') { status(); return; }
     if (d.__piContainer === 'boot') { ensureBoot().catch(function () {}); return; }
     if (d.__piContainer === 'run') { run(d); return; }
+    if (d.__piContainer === 'serve') { serve(d); return; }
+    if (d.__piContainer === 'stop') {
+      var sp = servers[d.token]; if (sp) { try { sp.kill(); } catch (err) {} }
+      delete servers[d.token]; status(); return;
+    }
     if (d.__piContainer === 'teardown') {
       try { if (wc) wc.teardown(); } catch (err) {}
       wc = null; booted = false; bootPromise = null;
@@ -1192,6 +1253,7 @@ var CONTAINER_HTML = `<!doctype html>
   // \u9876\u5C42\u9875\u9762\u81EA\u6D4B\u901A\u9053
   window.__piContainerProbe = status;
   window.__piContainerRun = run;
+  window.__piContainerServe = serve;
   window.__piContainerCaps = caps;
 })();
 <\/script>
