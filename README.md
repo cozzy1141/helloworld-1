@@ -1,0 +1,218 @@
+# one-agent · 日志系统（pi-log v1）
+
+为 `https://agent.stickland.top` 设计的**结构化日志系统**：全链路 traceId、三级脱敏、D1 持久化、SQL 查询/聚合、告警规则、前端日志台，已完成编码、回测与生产部署。
+
+- 设计文档：[DESIGN.md](./DESIGN.md)
+- 回测报告：[本地 54/54](./reports/backtest-local.md) · [线上 33/33](./reports/backtest-online.md)
+- 线上日志台：**https://agent.stickland.top/logs.html**（需填写 Log Key）
+
+---
+
+## 目录
+
+```
+├── src/
+│   ├── index.js              主 Worker（原 1230 行源码 + 日志埋点，业务逻辑未改）
+│   ├── logger.js             日志内核：事件模型/脱敏/采样/缓冲/D1 写入/KV 限流
+│   └── log-api.js            /api/logs/* 五个接口（参数化 SQL、鉴权、限流）
+├── public/                   线上静态资源（原样保留 + 3 个新增文件）
+│   ├── index.html            新增一行 pi-logger.js 引用（CSP 哈希未变）
+│   ├── logs.html             日志台页面
+│   └── assets/
+│       ├── pi-logger.js      前端采集 SDK
+│       ├── pi-log-viewer.js  日志台前端
+│       └── catalog-data-v3.js 模型能力目录（动态 import，vendor 资源，勿删）
+├── original/worker/          拉取到的线上原始基线（可回滚）
+├── schema.sql                D1 表 + 6 个索引
+├── wrangler.toml             部署配置（保持原 assets 行为 / compat date）
+├── tests/backtest.py         历史事件流回放 + 独立 oracle 回测器
+├── scripts/
+│   ├── deploy.sh             部署（记录回滚点 → secret → 上传 → 校验）
+│   ├── verify_online.sh      线上关键路径 + 冒烟回测
+│   ├── gen_catalog.py        从 models.dev 重建 catalog-data-v3.js
+│   └── rollback.sh           一键切回部署前版本
+└── reports/                  回测报告（.md / .json）
+```
+
+---
+
+## 快速开始
+
+### 本地开发 + 回测
+
+```bash
+npm install                                   # wrangler 4
+printf 'LOG_QUERY_KEY=local-backtest-key-0123456789\n' > .dev.vars
+./node_modules/.bin/wrangler d1 execute one-agent-logs --local --file=schema.sql -y
+./node_modules/.bin/wrangler dev --local --port 8787 &
+python3 tests/backtest.py --base http://127.0.0.1:8787 --mode local \
+  --events 400 --out reports/backtest-local
+```
+
+### 生产部署
+
+凭据只走环境变量，**不要**写进任何文件：
+
+```bash
+export CLOUDFLARE_API_TOKEN='<你的 API 令牌>'
+export CLOUDFLARE_ACCOUNT_ID='<你的账户 ID>'
+export LOG_QUERY_KEY="$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')"
+
+bash scripts/deploy.sh
+LOG_QUERY_KEY="$LOG_QUERY_KEY" bash scripts/verify_online.sh
+```
+
+`deploy.sh` 会自动记录部署前生效版本到 `.secrets/rollback-version.txt`。
+
+### 紧急回滚
+
+```bash
+bash scripts/rollback.sh       # 把流量切回部署前的 Worker 版本
+```
+
+---
+
+## API 速查
+
+```bash
+KEY="$(cat .secrets/log-query-key)"
+B=https://agent.stickland.top
+
+# 健康检查（无需 key）
+curl "$B/api/logs/health"
+
+# 最近 1 小时统计 + 告警
+curl -H "X-Log-Key: $KEY" "$B/api/logs/stats?window=1h"
+
+# 查询 error 事件
+curl -H "X-Log-Key: $KEY" "$B/api/logs/query?level=error&limit=50"
+
+# 按链路还原（首页响应头 X-Trace-Id 即为 traceId）
+curl -H "X-Log-Key: $KEY" "$B/api/logs/trace?traceId=<16位hex>"
+
+# 客户端批量上报（同源，无需 key）
+curl -X POST -H 'Content-Type: application/json' -H "Origin: $B" \
+  -d '{"events":[{"level":"info","kind":"client","msg":"hello","attrs":{"step":1}}]}' \
+  "$B/api/logs/ingest"
+```
+
+`query` 支持：`from` / `to`（毫秒）、`level`、`kind`、`route`（模糊）、`traceId`、`src`、`q`（消息模糊）、`limit`（≤200）、`offset`。
+`stats` 支持 `window=1m..90d`（`m|h|d`）。
+
+---
+
+## 运维要点
+
+| 项 | 位置 / 命令 |
+|---|---|
+| 查询密钥 | Worker secret `LOG_QUERY_KEY`；本地 `.dev.vars`，生产 `.secrets/log-query-key` |
+| 采样率 | `wrangler.toml` 的 `LOG_SAMPLE_RATE` / `LOG_ASSET_SAMPLE_RATE`，改后重新部署 |
+| 查看平台日志 | `wrangler tail one-agent --format json`（结构化事件带 `pi_log:1`） |
+| 清理历史 | `wrangler d1 execute one-agent-logs --remote --command "DELETE FROM logs WHERE ts_ms < ..."` |
+| 当前版本 | `GET /accounts/{acc}/workers/scripts/one-agent/deployments` |
+
+**容量**：D1 免费额度 10 万写/日；若流量增长，建议把 info 级采样率下调，或把高基数事件迁到 Analytics Engine。
+
+**隐私**：请求体、URL 查询串、Authorization/Cookie/Token 等一律不入库；客户端 IP 只存 SHA-256 前 16 位；`attrs` 上限 4 KB、字符串 512 字符、深度 4 层。
+
+---
+
+## 本次交付状态
+
+| 项 | 结果 |
+|---|---|
+| 代码拉取 | Worker 源码 + source map 还原 1230 行 + 全部前端产物，基线存于 `original/worker/` |
+| 设计 | 双通道（Workers Logs + D1）、11 类事件、traceId、三级脱敏、4 条告警规则 |
+| 编码 | 3 个 Worker 模块 + 3 个前端文件 + schema + 部署/回测脚本 |
+| 回测 | 本地 54/54、线上 33/33，含 oracle 复算与脱敏回归 |
+| 部署 | 当前 version `d95e6b4a`，静态资源零丢失，CSP/运行模式与原版一致，回滚点 `b071450f` |
+
+---
+
+## 回归修复：models.dev 模型目录 404（2026-11-16）
+
+**现象**：浏览器报 `Failed to fetch dynamically imported module: /assets/catalog-data-v3.js?v=085b779a`，模型目录（models.dev 数据）加载失败。
+
+**根因**：前端主 JS 通过动态 `import()` 加载 `catalog-data-v3.js`，它不在 HTML 的 `src/href` 中。初次部署时按 HTML 引用 + 路径探测收集静态资源，漏掉了这个**仅动态引用**的构建产物，导致新版本 manifest 不含它 → 404。
+
+**修复**：
+1. 从权威源 [models.dev/api.json](https://models.dev/api.json) 重建该文件：遍历 324 个 provider / 9878 条模型，按前端 `ty()` 规则规范化 key，产出 2311 条 `[ctx, out, flags, label]`，格式与 `sy()`/`ny()` 严格对齐。
+2. 生成逻辑固化为 `scripts/gen_catalog.py`，可随时复现：`python3 scripts/gen_catalog.py`。
+3. 重新部署（当前 version `d95e6b4a`），Cloudflare 确认仅新增该文件、其余 9 个资源复用。
+
+**验证**：
+- 线上 `catalog-data-v3.js?v=085b779a` → 200，md5 与本地一致；
+- 无头 Chrome 经 CDP 实测：动态 import 成功（2311 keys），该报错消失，无未捕获异常；
+- D1 已出现该资源的 access 日志。
+
+**经验**：静态资源收集不能只靠 HTML 引用扫描，必须覆盖 JS 内的动态 `import()`/URL 引用。已全量复扫主 JS，确认这是唯一的动态资源引用；`one-agent-skills-v2.js`/`progressive-skills.js` 为内联 UMD 代码，非独立文件。
+
+---
+
+## 回归修复：会话树重复 system prompt（2026-11-16 下午）
+
+**现象**（用户截图）：「会话节点」面板里出现多条完全相同的 system 消息
+`You are a minimal, extensible coding agent running entirely in the user's browser...`，
+夹杂「系统配置检查点」，节点数异常膨胀。
+
+**根因**：前端主 JS 里 `qi(session, msg)` 每次都向会话树 **append** 一个 `system_checkpoint`
+节点。构造函数与 `restore()` 有 `some(role==="system")` 去重守卫，但 `refresh()` **无条件**
+调用 `qi()`——而 `refresh()` 在发消息前、配置变更、工具探测、技能/模式切换、文件保存等
+十余处被调用，于是每次刷新都往会话树塞一条 system checkpoint，越积越多。
+
+**修复**（`public/assets/index-e293f269eb.js`，原 `index-eadbd69592.js`）：
+1. `qi()` 改为 **upsert**：当前祖先链已有 checkpoint 就就地更新其内容（配置刷新仍生效），
+   不再新增节点；无则追加。→ 治本，杜绝继续膨胀。
+2. 会话树面板 `Cy()` 展示层去重：同一分支只显示最后一个 checkpoint；历史遗留的重复节点
+   被折叠，节点数按去重后显示。→ 兼容已被旧版本污染的存量数据，且不改动会话树结构。
+3. 主 JS 换 hash 文件名（`index-eadbd69592.js` → `index-e293f269eb.js`）并更新 HTML 引用，
+   绕过 `immutable` 一年缓存，确保老用户拿到修复。
+
+**验证**：Node 模拟会话树——反复调用 17 次 `qi()` 后 checkpoint 恒为 1 且内容最新；
+无头 Chrome + CDP 实测——修复后应用正常加载、无脚本异常；向 IndexedDB 注入含 6 个
+system_checkpoint 的污染会话后，会话树面板仅显示 1 条 system。均通过。
+
+---
+
+## Git 分支与自动部署（CI/CD）
+
+### 分支策略
+
+| 分支 | 用途 | push 后行为 |
+|---|---|---|
+| `main` | 生产分支 | GitHub Actions 自动部署到 `agent.stickland.top`（Worker: one-agent） |
+| `beta` | 测试分支 | 仅跑 CI 校验（构建 + catalog 一致性），不触碰生产流量 |
+
+### 首次配置（仓库创建后一次性完成）
+
+1. **GitHub Secrets**（仓库 → Settings → Secrets and variables → Actions → New repository secret）：
+   - `CLOUDFLARE_API_TOKEN`：Cloudflare API 令牌（需 Workers Scripts:Edit + D1/KV 权限）
+   - `CLOUDFLARE_ACCOUNT_ID`：Cloudflare 账户 ID
+   - `LOG_QUERY_KEY`：日志查询密钥（与 Worker secret `LOG_QUERY_KEY` 保持一致）
+
+2. **保护 main 分支**（可选但推荐）：Settings → Branches → 添加 main 的 branch protection，
+   要求 PR 合并，避免误推生产。
+
+### 日常使用
+
+```bash
+# 改代码 → 提 beta 验证
+git checkout beta
+git merge main            # 同步主干
+git commit -am "..." && git push origin beta    # 触发 CI 校验（不部署）
+
+# 验证通过后合入 main → 自动部署生产
+git checkout main
+git merge beta
+git push origin main      # 触发 GitHub Actions 自动部署 + 冒烟验证
+```
+
+### 手动部署（等价入口）
+
+```bash
+bash scripts/deploy.sh          # 本地手动部署（读 .secrets/）
+bash scripts/rollback.sh        # 一键切回部署前版本
+```
+
+> 工作流定义见 `.github/workflows/deploy.yml`；CI 部署脚本见 `scripts/deploy-ci.sh`。
+> 回滚点由部署脚本自动记录到 Cloudflare deployments（也可用 `rollback.sh` 一键切回）。

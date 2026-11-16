@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>one-agent · 日志系统交付报告</title>
+<style>
+  :root{
+    --bg:#0a0c10;--panel:#12161d;--panel2:#171c25;--line:#252c37;
+    --fg:#e8ecf3;--dim:#8d97a8;--green:#5ae6a0;--blue:#7fb8ff;
+    --amber:#f0c674;--red:#f08a8a;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang SC",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.7 var(--mono);padding:32px 20px 64px}
+  .wrap{max-width:1060px;margin:0 auto}
+  header{border-bottom:1px solid var(--line);padding-bottom:22px;margin-bottom:26px}
+  .eyebrow{color:var(--green);font-size:12px;letter-spacing:.12em;text-transform:uppercase}
+  h1{font-size:26px;margin:8px 0 6px;font-weight:650;letter-spacing:-.01em}
+  .sub{color:var(--dim);font-size:13px;margin:0}
+  .badges{margin-top:14px;display:flex;gap:8px;flex-wrap:wrap}
+  .badge{font-size:11px;padding:3px 10px;border-radius:999px;border:1px solid var(--line);color:var(--dim)}
+  .badge.on{color:var(--green);border-color:#2c6a49;background:#12251b}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:30px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}
+  .card .k{color:var(--dim);font-size:11px;letter-spacing:.05em}
+  .card .v{font-size:26px;font-weight:650;margin-top:6px;color:var(--green)}
+  .card .v.blue{color:var(--blue)}.card .v.small{font-size:15px;line-height:1.5}
+  .card .d{color:var(--dim);font-size:11px;margin-top:6px}
+  h2{font-size:17px;margin:34px 0 14px;padding-left:11px;border-left:3px solid var(--green);font-weight:600}
+  h3{font-size:13px;color:var(--dim);margin:20px 0 10px;font-weight:500}
+  p{color:#c6cedb;margin:0 0 12px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px}
+  .flow{display:flex;flex-direction:column;gap:10px}
+  .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .node{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 13px;font-size:12px;white-space:nowrap}
+  .node.a{border-color:#2c6a49;color:#a9f3cd}.node.b{border-color:#2f4f7a;color:#b6d4ff}
+  .node.c{border-color:#6a5430;color:#f0d9a8}.node.d{border-color:#4a3b63;color:#d6c2f5}
+  .arrow{color:var(--dim);font-size:16px}
+  .note{color:var(--dim);font-size:11.5px;margin-top:8px}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:9px 11px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--dim);font-weight:500;background:var(--panel2)}
+  tr:last-child td{border-bottom:0}
+  .ok{color:var(--green)}.warn{color:var(--amber)}.err{color:var(--red)}
+  code{background:#0c1016;border:1px solid var(--line);border-radius:4px;padding:1px 5px;font-size:12px;color:#c9e8ff}
+  pre{background:#0c1016;border:1px solid var(--line);border-radius:8px;padding:14px;overflow:auto;font-size:12px;color:#c9e8ff;margin:0}
+  ul{margin:0;padding-left:20px;color:#c6cedb}li{margin:5px 0}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:760px){.grid2{grid-template-columns:1fr}}
+  .kv{display:flex;gap:10px;font-size:12.5px;padding:6px 0;border-bottom:1px dashed var(--line)}
+  .kv:last-child{border:0}.kv .k{color:var(--dim);min-width:150px}
+  .bar{height:6px;background:#1c2430;border-radius:99px;overflow:hidden;margin:8px 0 0}
+  .bar>i{display:block;height:100%;background:linear-gradient(90deg,#2c8f5b,#5ae6a0);border-radius:99px}
+  footer{margin-top:38px;padding-top:18px;border-top:1px solid var(--line);color:var(--dim);font-size:11.5px}
+  a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div class="eyebrow">DELIVERY REPORT · pi-log v1</div>
+  <h1>one-agent 日志系统</h1>
+  <p class="sub">代码拉取 → 系统设计 → 编码 → 回测 → 生产部署 · 目标站点 <a href="https://agent.stickland.top" target="_blank">agent.stickland.top</a></p>
+  <div class="badges">
+    <span class="badge on">● 生产已部署</span>
+    <span class="badge on">回测全通过</span>
+    <span class="badge">Cloudflare Worker</span>
+    <span class="badge">D1 + Workers Logs 双通道</span>
+    <span class="badge">2026-11-15</span>
+  </div>
+</header>
+
+<div class="cards">
+  <div class="card"><div class="k">本地回测</div><div class="v">54 / 54</div><div class="d">400 条历史事件 · 7 天窗口 · oracle 复算</div><div class="bar"><i style="width:100%"></i></div></div>
+  <div class="card"><div class="k">线上回测</div><div class="v">33 / 33</div><div class="d">真实流量冒烟 · 业务回归 · 安全边界</div><div class="bar"><i style="width:100%"></i></div></div>
+  <div class="card"><div class="k">Worker 版本</div><div class="v small blue">b071450f<br><span style="font-size:11px;color:var(--dim)">version 72</span></div><div class="d">回滚点 a390b850 (v70)</div></div>
+  <div class="card"><div class="k">生产日志</div><div class="v">44<span style="font-size:14px;color:var(--dim)"> 条</span></div><div class="d">D1 实时写入 · Workers Logs persist=true</div></div>
+</div>
+
+<h2>一、代码拉取与现状</h2>
+<div class="panel">
+  <p>站点是 Cloudflare Workers Static Assets 应用，无公开 Git 仓库。通过账户凭据调用 Cloudflare API 完成拉取：
+  <code>/workers/domains</code> 确认域名 → <code>/workers/scripts/one-agent/content/v2</code> 取得打包源码（含 source map）→ 还原出 <strong>1230 行</strong>原始 Worker 源码，并下载全部前端产物（主 JS 792 KB、CSS 54 KB、tiktoken 3.4 MB 等）。原始基线保存在 <code>original/worker/</code>。</p>
+  <p><strong>关键发现</strong>：原系统只有 <code>/api/proxy</code>、<code>/api/github</code>、<code>/sandbox</code>、<code>/preview</code>、<code>/container</code>、Pyodide 多镜像反代与静态资源服务，<strong class="warn">没有任何应用级日志系统</strong>——无结构化事件、无链路 ID、无错误聚合、无可查询历史。</p>
+</div>
+
+<h2>二、系统架构</h2>
+<div class="panel flow">
+  <div class="row">
+    <span class="node a">浏览器 SPA</span><span class="arrow">→</span>
+    <span class="node a">pi-logger.js（traceId / error / 长任务）</span><span class="arrow">→</span>
+    <span class="node">POST /api/logs/ingest</span>
+  </div>
+  <div class="row">
+    <span class="node b">所有 HTTP 请求</span><span class="arrow">→</span>
+    <span class="node b">Logger（采样 / 子 span / 三级脱敏 / 20 条缓冲）</span>
+  </div>
+  <div class="row">
+    <span class="node b" style="margin-left:150px">├─→</span>
+    <span class="node c">console.log(JSON) → Cloudflare Workers Logs（平台持久化）</span>
+  </div>
+  <div class="row">
+    <span class="node b" style="margin-left:150px">└─→</span>
+    <span class="node c">ctx.waitUntil(batch INSERT) → D1 one-agent-logs（22 字段 / 6 索引）</span>
+  </div>
+  <div class="row">
+    <span class="node c" style="margin-left:150px">→</span>
+    <span class="node d">/api/logs/health · query · trace · stats</span><span class="arrow">→</span>
+    <span class="node d">/logs.html 日志台</span>
+  </div>
+  <div class="note">双通道互不影响：平台日志保留完整原始事件流，D1 提供应用内 SQL 查询与聚合；日志系统自身流量不产生 access 事件，避免自激放大。</div>
+</div>
+
+<h2>三、关键设计</h2>
+<div class="grid2">
+  <div class="panel">
+    <h3>全链路 traceId</h3>
+    <ul>
+      <li>请求头 <code>X-Trace-Id</code> 透传（严格 16–32 hex 校验），否则生成 16 hex</li>
+      <li>响应统一回写 <code>X-Trace-Id</code>，前端 SDK 自动注入同源 fetch</li>
+      <li>代理 / GitHub / Pyodide 生成子 span，带 <code>parent_span_id</code></li>
+      <li><code>/api/logs/trace</code> 按时间还原整条链路</li>
+    </ul>
+  </div>
+  <div class="panel">
+    <h3>三级脱敏（零敏感落库）</h3>
+    <ul>
+      <li><strong>键名</strong>：authorization / cookie / token / api_key / password 等 → <code>***</code></li>
+      <li><strong>值模式</strong>：Bearer… / sk-… / ghp_… / cfat_… / URL 中的 ?token=</li>
+      <li><strong>级联</strong>：收集敏感字面量，再清洗 <code>msg</code>、<code>err</code>、普通属性值</li>
+      <li>请求体、URL 查询串不入库；IP 只存 SHA-256 前 16 位</li>
+    </ul>
+  </div>
+  <div class="panel">
+    <h3>采样与有界缓冲</h3>
+    <ul>
+      <li><code>error/warn</code> 100%；<code>info</code> 按 LOG_SAMPLE_RATE；静态资源按 5%</li>
+      <li>单请求最多 20 条事件，超出计入 <code>dropped_events</code></li>
+      <li>写入走 <code>ctx.waitUntil</code>，失败静默，绝不改变业务响应</li>
+    </ul>
+  </div>
+  <div class="panel">
+    <h3>查询与告警</h3>
+    <ul>
+      <li>5 个接口全部参数化 SQL，查询需同源 + <code>X-Log-Key</code> secret</li>
+      <li>stats 给出 level/kind 分布、P50/P95/P99、错误率、Top 路由</li>
+      <li>4 条规则：error_rate_high、slow_p95、log_pipeline_issue、client_error_burst</li>
+    </ul>
+  </div>
+</div>
+
+<h2>四、回测结果</h2>
+<div class="panel">
+  <p>「回测」= 把确定性生成的 <strong>7 天 / 400 条历史事件流</strong>与<strong>真实 HTTP 请求流</strong>回放到日志管道，用独立于被测代码的 oracle 复算期望值逐项比对。</p>
+  <table>
+    <thead><tr><th>验证维度</th><th>用例</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td>采集完整性</td><td>400 条全部落库、不重不丢、trace+span 唯一</td><td class="ok">PASS</td></tr>
+      <tr><td>脱敏</td><td>108 条事件注入敏感明文，扫描全部返回文本</td><td class="ok">PASS · 0 处泄露</td></tr>
+      <tr><td>分布 oracle</td><td>level / kind / 5xx / 4xx 与独立复算一致</td><td class="ok">PASS</td></tr>
+      <tr><td>分位数 oracle</td><td>P50 / P95 / P99 = 299 / 1312 / 6781 ms</td><td class="ok">PASS</td></tr>
+      <tr><td>告警 oracle</td><td>触发规则集合与独立实现完全一致</td><td class="ok">PASS</td></tr>
+      <tr><td>链路聚合</td><td>5 条多 span 链路完整还原；线上单 trace 15 个事件</td><td class="ok">PASS</td></tr>
+      <tr><td>业务回归</td><td>11 条路径 + 5 条 /api/proxy 契约 + GitHub 白名单，全部原行为</td><td class="ok">PASS</td></tr>
+      <tr><td>安全边界</td><td>跨源 / 非法 JSON / 超批量 / SQL 注入参数 / 非法 traceId</td><td class="ok">PASS</td></tr>
+    </tbody>
+  </table>
+  <div class="note">回测过程中曾发现纯文本密码被拼进错误文本导致 <strong class="warn">57 处泄露</strong>，据此补上「级联脱敏」并回归通过。详见 <code>reports/backtest-local.md</code> 与 <code>reports/backtest-online.md</code>。</div>
+</div>
+
+<h2>五、部署与回滚</h2>
+<div class="grid2">
+  <div class="panel">
+    <div class="kv"><span class="k">上线版本</span><span>b071450f-6c1c-4a51-986a-9033d04c7278 (v72)</span></div>
+    <div class="kv"><span class="k">回滚点</span><span>a390b850-2d6e-4ab3-95bd-7dfd76cbef7f (v70)</span></div>
+    <div class="kv"><span class="k">静态资源</span><span class="ok">仅上传 4 个新增/修改文件，5 个原文件按内容寻址复用，零丢失</span></div>
+    <div class="kv"><span class="k">运行模式</span><span class="ok">assets 配置与原版逐字段一致（run_worker_first / compat date）</span></div>
+    <div class="kv"><span class="k">CSP</span><span class="ok">首页与静态资源响应头保持原样，X-Trace-Id 正常回写</span></div>
+  </div>
+  <div class="panel">
+    <div class="kv"><span class="k">D1</span><span>one-agent-logs（新建，22 字段 + 6 索引）</span></div>
+    <div class="kv"><span class="k">KV</span><span>one-agent-logs-buffer（ingest 限流）</span></div>
+    <div class="kv"><span class="k">Secret</span><span>LOG_QUERY_KEY（查询密钥，不写入配置文件）</span></div>
+    <div class="kv"><span class="k">Workers Logs</span><span class="ok">enabled / persist / 采样率 1，已核实生效</span></div>
+    <div class="kv"><span class="k">回滚命令</span><span><code>bash scripts/rollback.sh</code></span></div>
+  </div>
+</div>
+
+<h2>六、API 速查</h2>
+<pre>KEY="$(cat .secrets/log-query-key)"
+B=https://agent.stickland.top
+
+curl "$B/api/logs/health"                                  # 健康检查（无需 key）
+curl -H "X-Log-Key: $KEY" "$B/api/logs/stats?window=1h"   # 统计 + 告警
+curl -H "X-Log-Key: $KEY" "$B/api/logs/query?level=error" # 多维过滤查询
+curl -H "X-Log-Key: $KEY" "$B/api/logs/trace?traceId=..." # 链路还原
+
+# 日志台（浏览器打开，填入 Log Key）
+$B/logs.html</pre>
+
+<h2>七、已知限制</h2>
+<div class="panel">
+  <ul>
+    <li><strong class="warn">实时 tail 未能验证</strong>：本沙箱无法建立到 Cloudflare 的 WebSocket（<code>WebSocket was closed before the connection was established</code>），但 Workers Logs 配置已核实开启，且 <code>flush()</code> 中 console 输出先于 D1 写入执行——D1 有数据即证明该路径已运行。可在具备出站 WebSocket 的环境用 <code>wrangler tail one-agent --format json</code> 复核。</li>
+    <li>D1 免费额度 10 万写/日；流量增长后应下调 info 采样率或接入 Analytics Engine。</li>
+    <li>告警为「查询时计算」，尚未做定时主动推送（Webhook / 邮件）。</li>
+    <li>暂无冷数据归档与保留策略，可接 scheduled Worker + R2 / Logpush。</li>
+  </ul>
+</div>
+
+<h2>八、交付文件</h2>
+<div class="panel">
+  <table>
+    <thead><tr><th>类别</th><th>文件</th></tr></thead>
+    <tbody>
+      <tr><td>设计 / 运维</td><td><code>DESIGN.md</code>、<code>README.md</code>、<code>schema.sql</code>、<code>wrangler.toml</code></td></tr>
+      <tr><td>Worker 代码</td><td><code>src/index.js</code>、<code>src/logger.js</code>、<code>src/log-api.js</code></td></tr>
+      <tr><td>前端</td><td><code>public/assets/pi-logger.js</code>、<code>public/assets/pi-log-viewer.js</code>、<code>public/logs.html</code></td></tr>
+      <tr><td>回测</td><td><code>tests/backtest.py</code>、<code>reports/backtest-local.*</code>、<code>reports/backtest-online.*</code></td></tr>
+      <tr><td>部署 / 回滚</td><td><code>scripts/deploy.sh</code>、<code>scripts/verify_online.sh</code>、<code>scripts/rollback.sh</code></td></tr>
+      <tr><td>原始基线</td><td><code>original/worker/</code>（拉取到的线上源码与 source map）</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<footer>
+  pi-log v1 · 生成于 2026-11-15 · 全部凭据仅从环境变量读取，代码与配置中无明文令牌 ·
+  <a href="https://agent.stickland.top/logs.html" target="_blank">打开线上日志台 ↗</a>
+</footer>
+</div>
+</body>
+</html>

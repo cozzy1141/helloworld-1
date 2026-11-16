@@ -1,0 +1,288 @@
+{
+  "meta": {
+    "base": "http://127.0.0.1:8787",
+    "mode": "local",
+    "seed": 20261115,
+    "events": 400,
+    "days": 7,
+    "started": "2026-11-15T16:49:11.909000+00:00"
+  },
+  "summary": {
+    "total": 54,
+    "passed": 54,
+    "failed": 0,
+    "pass_rate": 1.0
+  },
+  "checks": [
+    {
+      "name": "health 200 且 D1 可用",
+      "ok": true,
+      "detail": "status=200 rows=415"
+    },
+    {
+      "name": "health 反映查询密钥开关",
+      "ok": true,
+      "detail": "query_key_required=True"
+    },
+    {
+      "name": "查询接口无 key 时拒绝",
+      "ok": true,
+      "detail": "status=401"
+    },
+    {
+      "name": "本地 D1 清空（仅 local 模式）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "回放批次全部被接受",
+      "ok": true,
+      "detail": "batches=8 written=400"
+    },
+    {
+      "name": "查询接口可分页取回全部历史事件",
+      "ok": true,
+      "detail": "count=400 expected=400 total=400"
+    },
+    {
+      "name": "事件不重不丢（trace+span 唯一）",
+      "ok": true,
+      "detail": "unique=400"
+    },
+    {
+      "name": "全部事件 ingest_src 正确",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "零敏感明文泄露（含 attrs/msg/err）",
+      "ok": true,
+      "detail": "注入 108 条含密事件，泄露 0 处；样本=[]"
+    },
+    {
+      "name": "脱敏占位符确实生效",
+      "ok": true,
+      "detail": "redaction markers=648"
+    },
+    {
+      "name": "level 全在白名单",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "kind 收敛到客户端白名单",
+      "ok": true,
+      "detail": "kinds={'access': 319, 'client': 68, 'system': 13}"
+    },
+    {
+      "name": "ts_ms 落在回放窗口内",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "level 分布与 oracle 一致",
+      "ok": true,
+      "detail": "got={'info': 253, 'warn': 69, 'error': 78} oracle={'error': 78, 'info': 253, 'warn': 69}"
+    },
+    {
+      "name": "kind 分布与 oracle 一致",
+      "ok": true,
+      "detail": "got={'access': 319, 'client': 68, 'system': 13} oracle={'client': 68, 'access': 319, 'system': 13}"
+    },
+    {
+      "name": "stats 200",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "stats.total 与回放量一致",
+      "ok": true,
+      "detail": "stats=400 oracle=400"
+    },
+    {
+      "name": "stats.by_level 与 oracle 一致",
+      "ok": true,
+      "detail": "stats={'error': 78, 'info': 253, 'warn': 69} oracle={'error': 78, 'info': 253, 'warn': 69}"
+    },
+    {
+      "name": "stats P50/P95/P99 与 oracle 一致",
+      "ok": true,
+      "detail": "stats=(299,1312,6781) oracle=(299,1312,6781)"
+    },
+    {
+      "name": "stats 5xx/4xx 与 oracle 一致",
+      "ok": true,
+      "detail": "stats=(53,48) oracle=(53,48)"
+    },
+    {
+      "name": "告警规则触发集合与 oracle 一致",
+      "ok": true,
+      "detail": "got=['client_error_burst', 'error_rate_high', 'log_pipeline_issue'] oracle=['client_error_burst', 'error_rate_high', 'log_pipeline_issue']"
+    },
+    {
+      "name": "level=error 过滤与 oracle 一致",
+      "ok": true,
+      "detail": "got=78 oracle=78"
+    },
+    {
+      "name": "level=warn 过滤与 oracle 一致",
+      "ok": true,
+      "detail": "got=69 oracle=69"
+    },
+    {
+      "name": "全文 q 过滤与 oracle 一致",
+      "ok": true,
+      "detail": "got=319 oracle=319"
+    },
+    {
+      "name": "多 span 链路可完整聚合",
+      "ok": true,
+      "detail": "verified=5/5 traces"
+    },
+    {
+      "name": "首页 / → 200",
+      "ok": true,
+      "detail": "actual=200 bytes=3336"
+    },
+    {
+      "name": "主 JS /assets/index-eadbd69592.js → 200",
+      "ok": true,
+      "detail": "actual=200 bytes=792511"
+    },
+    {
+      "name": "主 CSS /assets/index-7282b95bd7.css → 200",
+      "ok": true,
+      "detail": "actual=200 bytes=54040"
+    },
+    {
+      "name": "日志 SDK /assets/pi-logger.js → 200",
+      "ok": true,
+      "detail": "actual=200 bytes=6006"
+    },
+    {
+      "name": "tiktoken /assets/pi-tiktoken.js → 200",
+      "ok": true,
+      "detail": "actual=200 bytes=3421373"
+    },
+    {
+      "name": "favicon /favicon.1e6bda1f.ico → 200",
+      "ok": true,
+      "detail": "actual=200 bytes=139538"
+    },
+    {
+      "name": "robots /robots.txt → 200",
+      "ok": true,
+      "detail": "actual=200 bytes=1248"
+    },
+    {
+      "name": "Pyodide 沙箱 /sandbox → 200",
+      "ok": true,
+      "detail": "actual=200 bytes=20694"
+    },
+    {
+      "name": "预览页 /preview → 200",
+      "ok": true,
+      "detail": "actual=200 bytes=1488"
+    },
+    {
+      "name": "WebContainer 页 /container → 200",
+      "ok": true,
+      "detail": "actual=200 bytes=11749"
+    },
+    {
+      "name": "未知 API /api/unknown → 404",
+      "ok": true,
+      "detail": "actual=404 bytes=33"
+    },
+    {
+      "name": "响应回写 X-Trace-Id 且可透传自定义 trace",
+      "ok": true,
+      "detail": "got=067ce0444d03ada6"
+    },
+    {
+      "name": "首页 CSP 头保持原样",
+      "ok": true,
+      "detail": "default-src 'none'; script-src 'self' 'sha256-wzQpQEujdNwn9d"
+    },
+    {
+      "name": "首页引用 pi-logger.js",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "/api/proxy 缺 url → 400",
+      "ok": true,
+      "detail": "actual=400"
+    },
+    {
+      "name": "/api/proxy 非法 JSON → 400",
+      "ok": true,
+      "detail": "actual=400"
+    },
+    {
+      "name": "/api/proxy SSRF 私网拦截 → 400",
+      "ok": true,
+      "detail": "actual=400"
+    },
+    {
+      "name": "/api/proxy URL 携带密钥拦截 → 400",
+      "ok": true,
+      "detail": "actual=400"
+    },
+    {
+      "name": "/api/proxy 跨源拒绝 → 403",
+      "ok": true,
+      "detail": "actual=403"
+    },
+    {
+      "name": "/api/github 非白名单拒绝",
+      "ok": true,
+      "detail": "actual=400"
+    },
+    {
+      "name": "同一 traceId 的请求流聚合成链路",
+      "ok": true,
+      "detail": "events=19"
+    },
+    {
+      "name": "链路含 access/proxy 埋点事件",
+      "ok": true,
+      "detail": "kinds={'access': 13, 'client': 3, 'proxy': 2, 'github': 1}"
+    },
+    {
+      "name": "拒绝类日志不含密钥明文",
+      "ok": true,
+      "detail": "SSRF/密钥参数场景已被脱敏或仅记录原因"
+    },
+    {
+      "name": "跨源上报被拒绝",
+      "ok": true,
+      "detail": "status=403"
+    },
+    {
+      "name": "非法 JSON 被拒绝",
+      "ok": true,
+      "detail": "status=400"
+    },
+    {
+      "name": "超批量上限被拒绝",
+      "ok": true,
+      "detail": "status=400"
+    },
+    {
+      "name": "非法 traceId 被拒绝（SQL 参数化）",
+      "ok": true,
+      "detail": "status=400"
+    },
+    {
+      "name": "注入参数不破坏查询",
+      "ok": true,
+      "detail": "status=200 total=0"
+    },
+    {
+      "name": "日志表未被注入破坏",
+      "ok": true,
+      "detail": "rows=415"
+    }
+  ]
+}

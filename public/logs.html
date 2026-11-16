@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="referrer" content="no-referrer" />
+<meta name="color-scheme" content="dark light" />
+<title>one agent · 日志台</title>
+<style>
+  :root{--bg:#0b0d10;--panel:#14181e;--line:#262c35;--fg:#e6e9ef;--dim:#8b95a6;--accent:#5ae6a0;--warn:#f0c674;--err:#f08a8a}
+  *{box-sizing:border-box}html{background:var(--bg);color:var(--fg)}
+  body{margin:0;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang SC",monospace;padding:22px;max-width:1280px;margin:0 auto}
+  h1{font-size:17px;margin:0 0 4px;font-weight:600}p.sub{color:var(--dim);margin:0 0 18px;font-size:12px}
+  .bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:16px}
+  input,select,button{font:inherit;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+  input{min-width:230px}button{cursor:pointer}button:hover{border-color:var(--accent)}
+  button.primary{background:#1c3a2c;border-color:#2c6a49;color:#a9f3cd}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:18px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
+  .card .k{color:var(--dim);font-size:11px}.card .v{font-size:20px;margin-top:4px;font-weight:600}
+  .alerts{margin-bottom:16px}.alert{background:#2a1d1d;border:1px solid #6b3636;color:#f0a5a5;border-radius:6px;padding:8px 12px;margin-bottom:6px;font-size:12px}
+  .ok{color:var(--accent)}
+  table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);font-size:12px;vertical-align:top}
+  th{color:var(--dim);font-weight:500;position:sticky;top:0;background:var(--panel)}
+  tr:last-child td{border-bottom:0}td.msg{max-width:420px;word-break:break-word}
+  .lv-error{color:var(--err)}.lv-warn{color:var(--warn)}.lv-info{color:var(--accent)}.lv-debug{color:var(--dim)}
+  .tid{color:#7fb8ff;cursor:pointer;text-decoration:underline dotted}
+  .muted{color:var(--dim)}#trace{display:none;margin-top:16px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;white-space:pre-wrap;font-size:12px}
+  #status{color:var(--dim);font-size:12px;margin-left:auto}
+</style>
+</head>
+<body>
+  <h1>one agent · 日志台</h1>
+  <p class="sub">pi-log v1 · 结构化事件 / 全链路 traceId / 零敏感明文 · 查询需提供 Log Key（部署时生成的 secret）</p>
+  <div class="bar">
+    <input id="key" type="password" placeholder="X-Log-Key" autocomplete="off" />
+    <select id="window"><option value="1h">最近 1 小时</option><option value="24h">最近 24 小时</option><option value="7d" selected>最近 7 天</option></select>
+    <select id="level"><option value="">全部级别</option><option value="error">error</option><option value="warn">warn</option><option value="info">info</option></select>
+    <input id="route" placeholder="route 过滤（如 /api/proxy）" style="min-width:190px" />
+    <button class="primary" id="refresh">查询</button>
+    <button id="auto">自动刷新：关</button>
+    <span id="status"></span>
+  </div>
+  <div class="cards" id="cards"></div>
+  <div class="alerts" id="alerts"></div>
+  <table><thead><tr><th>时间</th><th>级别</th><th>类型</th><th>路由</th><th>状态</th><th>耗时</th><th>消息</th><th>traceId</th></tr></thead><tbody id="rows"></tbody></table>
+  <div id="trace"></div>
+  <script src="/assets/pi-log-viewer.js"></script>
+</body>
+</html>

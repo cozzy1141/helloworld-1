@@ -1,0 +1,75 @@
+name: one-agent CI/CD
+
+# 分支策略：
+#   main  → 生产部署到 agent.stickland.top（Cloudflare Worker: one-agent）
+#   beta  → 仅 CI 校验（构建 + 回测），不触碰生产流量
+# 每次 push / 手动触发都会运行。
+
+on:
+  push:
+    branches: [main, beta]
+  workflow_dispatch:
+
+concurrency:
+  group: one-agent-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── 公共 CI：依赖安装 + 构建校验（两个分支都跑）──
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: Worker 构建校验（dry-run）
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --dry-run --outdir /tmp/dryrun
+
+      - name: catalog 数据一致性校验
+        run: |
+          node -e "
+            import('./public/assets/catalog-data-v3.js').then(m => {
+              const n = Object.keys(m.DATA).length;
+              if (n < 1000) { console.error('catalog 模型数异常:', n); process.exit(1); }
+              console.log('catalog OK:', n, 'models');
+            });
+          "
+
+  # ── 生产部署：仅 main 分支 ──
+  deploy-production:
+    needs: ci
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 部署到 Cloudflare（one-agent）
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          LOG_QUERY_KEY: ${{ secrets.LOG_QUERY_KEY }}
+        run: bash scripts/deploy-ci.sh
+
+      - name: 线上冒烟验证
+        env:
+          LOG_QUERY_KEY: ${{ secrets.LOG_QUERY_KEY }}
+        run: bash scripts/verify_online.sh

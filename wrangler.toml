@@ -1,0 +1,38 @@
+# one-agent · agent.stickland.top
+# 部署基线来自线上 Worker 版本 70（2026-11-15T13:09:18Z），保持 compatibility_date /
+# assets 行为 / ASSETS 绑定不变，仅新增日志系统所需的 D1 + KV 绑定。
+name = "one-agent"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+# 线上原配置：serve_directly=false / raw_run_worker_first=true / base_path="/"
+# 即所有请求先经过 Worker（由 handleAsset 统一注入 CSP 与安全头），必须保持。
+run_worker_first = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "one-agent-logs"
+database_id = "52212a74-73cb-4e5a-b479-ff902477af38"
+
+[[kv_namespaces]]
+binding = "LOG_KV"
+id = "ad6f37cf40f447e0ab95863a4d0dee5d"
+
+[vars]
+LOG_ENV = "production"
+LOG_SAMPLE_RATE = "1"
+LOG_ASSET_SAMPLE_RATE = "0.05"
+# LOG_QUERY_KEY 作为 secret 注入，不写入配置文件。
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
