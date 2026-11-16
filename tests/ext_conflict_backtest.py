@@ -216,11 +216,15 @@ def main():
         print(f"[{'PASS' if ok else 'FAIL'}] 行为::{c['name']} active={got['active']} sup={got_sids}")
         passed += ok
 
-    # manifest 合法性
+    # manifest 合法性（兼容 v20：finishTurn 可含 evidence-check + 可选 delivery-check）
     mf = result["manifest"]
-    expected_points = ["getSteeringMessages", "getSteeringMessages", "transformContext", "beforeToolCall", "finishTurn"]
+    base_points = ["getSteeringMessages", "getSteeringMessages", "transformContext", "beforeToolCall", "finishTurn"]
+    expected_points = base_points + (["finishTurn"] if "delivery-check" in mf["uses"] else [])
+    uses_ok = "evidence-check" in mf["uses"] and all(
+        u in ["counter", "checklist-init", "summarize", "step-gate", "evidence-check", "delivery-check"]
+        for u in mf["uses"])
     mf_ok = (mf["id"] == "long-task" and mf["apiVersion"] == 1 and mf["enabled"] and mf["trusted"]
-             and mf["points"] == expected_points and "evidence-check" in mf["uses"]
+             and mf["points"] == expected_points and uses_ok
              and mf["checklistItemIsObject"] is True)
     print(f"[{'PASS' if mf_ok else 'FAIL'}] manifest 合法性: {mf}")
     passed += mf_ok

@@ -2,8 +2,8 @@
   "summary": {
     "passed": 11,
     "total": 11,
-    "js": "index-e704608123.js",
-    "sha256": "e70460812336d5a183127dace249befb86ba5caa53d1d2acdaf4f82104b22d03"
+    "js": "index-ba300ec461.js",
+    "sha256": "ba300ec46187d0eac2d0ba6a1d5ec69cbb1794d336fbf5576cb21df3aad72906"
   },
   "integrity": {
     "resolver 唯一": true,
@@ -174,6 +174,7 @@
       "getSteeringMessages",
       "transformContext",
       "beforeToolCall",
+      "finishTurn",
       "finishTurn"
     ],
     "uses": [
@@ -181,7 +182,8 @@
       "checklist-init",
       "summarize",
       "step-gate",
-      "evidence-check"
+      "evidence-check",
+      "delivery-check"
     ],
     "checklistItemIsObject": true
   }

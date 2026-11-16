@@ -251,3 +251,30 @@ python3 tests/ext_conflict_backtest.py \
 ```
 当前产物：`index-e704608123.js`（11/11 PASS），CI(beta) 已接入。合并 main 后需在控制台启用
 `long-task` 扩展（或导入 `long-task-evidence.json`）才会生效——默认关闭是有意为之。
+
+---
+
+## v20 · 交付自检集成到长程任务（beta）
+
+在 v19 长程任务 manifest 里新增 `delivery-check` handler，与 v18 `evidence-check` 互补，
+形成完整交付闭环。
+
+- **evidence-check**（priority 12）：核对 todo 清单未完成项 + `expectAny` 文本证据（清单/证据层）。
+- **delivery-check**（priority 14）：核对交付物本体——工具结果里是否有文件写入路径证据
+  （`requirePaths`，默认 `/workspace/`）、可选预览登记（`requirePreview`）；缺证据时在终答轮
+  注入纠正消息，带 `maxRetries` 熔断（默认 1）。
+- 两者共用已接线的 `finishTurn` chain；Decide 合并为 OR（end 优先、continue 保留），互不覆盖。
+- 仅新增 1 handler + 1 manifest hook，内核循环 / HookPoint / 现有 handler 全部不动；
+  零扩展 / 单扩展逐字节等价不变。
+
+```bash
+python3 scripts/patch_delivery_check_v20.py \
+  --src public/assets/index-e704608123.js --out public/assets/ --html public/index.html
+python3 tests/delivery_check_backtest.py \
+  --js public/assets/index-ba300ec461.js --out reports/delivery-check-backtest-v20
+```
+当前产物 `index-ba300ec461.js`（v20 10/10 + v19 11/11 + v18 14/14 PASS），CI(beta) 已接入。
+
+### 分支与部署
+- `beta`：改动只校验、不部署（PR 合并前不影响线上）。
+- `main`：合并 PR 后由 GitHub Actions 自动部署生产环境（Cloudflare Worker `one-agent`）。

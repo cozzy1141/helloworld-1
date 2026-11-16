@@ -1,7 +1,7 @@
 # v19 扩展冲突消解回测报告
 
-- 产物: `index-e704608123.js`
-- SHA256: `e70460812336d5a183127dace249befb86ba5caa53d1d2acdaf4f82104b22d03`
+- 产物: `index-ba300ec461.js`
+- SHA256: `ba300ec46187d0eac2d0ba6a1d5ec69cbb1794d336fbf5576cb21df3aad72906`
 - 结果: **11/11 PASS**
 
 ## 完整性
@@ -46,6 +46,7 @@
     "getSteeringMessages",
     "transformContext",
     "beforeToolCall",
+    "finishTurn",
     "finishTurn"
   ],
   "uses": [
@@ -53,7 +54,8 @@
     "checklist-init",
     "summarize",
     "step-gate",
-    "evidence-check"
+    "evidence-check",
+    "delivery-check"
   ],
   "checklistItemIsObject": true
 }
