@@ -218,3 +218,63 @@ bash scripts/rollback.sh        # 一键切回部署前版本
 
 > 工作流定义见 `.github/workflows/deploy.yml`；CI 部署脚本见 `scripts/deploy-ci.sh`。
 > 回滚点由部署脚本自动记录到 Cloudflare deployments（也可用 `rollback.sh` 一键切回）。
+
+---
+
+## v19 · 长程任务扩展 + 扩展冲突消解（beta）
+
+在「扩展与模板」面板新增内置**长程任务**扩展，并解决多扩展同时启用的冲突。
+
+### 长程任务扩展
+- 面板新增第 5 个扩展 `long-task`（默认关闭，需显式信任）。
+- 启用时自动向 HookBus 注册内置 manifest，并挂载 `todo` 工具；复用 4 个已接线点：
+  `getSteeringMessages`（清单引导）+ `transformContext`（投影注入）+ `beforeToolCall`（步骤闸门）
+  + `finishTurn`（v18 `evidence-check` 证据化自检）。
+- 关闭时自动 `enable(false)`；零扩展 / 单扩展时行为与改造前逐字节等价。
+
+### 冲突消解
+统一生效层 ` __piResolveExts()`，被 `Gi()`（system sections）、`Rs()`（denyTools）、
+`$p()`（prompt 注入）三条路径共用：
+- **group 互斥**：同组只保留 `priority` 最高者（如 long-task 覆盖 context-budget 组的 concise）；
+- **prompt 语义去重**：归一化后相同 prompt 只保留一个；
+- 面板显示「冲突已消解（X → 原因）」提示，透明可解释。
+
+### 补丁与回测
+```bash
+# 确定性补丁（锚点唯一校验、幂等、可回滚）
+python3 scripts/patch_ext_conflict_v19.py \
+  --src public/assets/index-0e458e004c.js --out public/assets/ --html public/index.html
+
+# 回测（从产物真实源码提取 resolver/manifest 回放 + 独立 oracle 交叉验证）
+python3 tests/ext_conflict_backtest.py \
+  --js public/assets/index-e704608123.js --out reports/ext-conflict-backtest-v19
+```
+当前产物：`index-e704608123.js`（11/11 PASS），CI(beta) 已接入。合并 main 后需在控制台启用
+`long-task` 扩展（或导入 `long-task-evidence.json`）才会生效——默认关闭是有意为之。
+
+---
+
+## v20 · 交付自检集成到长程任务（beta）
+
+在 v19 长程任务 manifest 里新增 `delivery-check` handler，与 v18 `evidence-check` 互补，
+形成完整交付闭环。
+
+- **evidence-check**（priority 12）：核对 todo 清单未完成项 + `expectAny` 文本证据（清单/证据层）。
+- **delivery-check**（priority 14）：核对交付物本体——工具结果里是否有文件写入路径证据
+  （`requirePaths`，默认 `/workspace/`）、可选预览登记（`requirePreview`）；缺证据时在终答轮
+  注入纠正消息，带 `maxRetries` 熔断（默认 1）。
+- 两者共用已接线的 `finishTurn` chain；Decide 合并为 OR（end 优先、continue 保留），互不覆盖。
+- 仅新增 1 handler + 1 manifest hook，内核循环 / HookPoint / 现有 handler 全部不动；
+  零扩展 / 单扩展逐字节等价不变。
+
+```bash
+python3 scripts/patch_delivery_check_v20.py \
+  --src public/assets/index-e704608123.js --out public/assets/ --html public/index.html
+python3 tests/delivery_check_backtest.py \
+  --js public/assets/index-ba300ec461.js --out reports/delivery-check-backtest-v20
+```
+当前产物 `index-ba300ec461.js`（v20 10/10 + v19 11/11 + v18 14/14 PASS），CI(beta) 已接入。
+
+### 分支与部署
+- `beta`：改动只校验、不部署（PR 合并前不影响线上）。
+- `main`：合并 PR 后由 GitHub Actions 自动部署生产环境（Cloudflare Worker `one-agent`）。
