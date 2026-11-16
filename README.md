@@ -106,7 +106,8 @@ curl -X POST -H 'Content-Type: application/json' -H "Origin: $B" \
 模型侧新增 `deploy` 工具（宿主 realm 桥接，非 shell 直接调用）：读取 `/workspace` 文件 → 挂载到 WebContainer → `npm install` → 启动 dev server → `server-ready` 回传 URL → 前端 iframe 卡片展示。
 
 - 补丁链：`patch_deploy_v23.py`（工具）→ `patch_deploy_v24.py`（独立预览窗）→ `patch_deploy_v25.py`（隐藏 iframe + 小窗）→ `patch_deploy_v26.py`（面板内联到对话流）
-- **当前产物**：`public/assets/index-3b8be6b8e3.js`（v25 deploy + 多会话 + v26 subagent + 面板内联，`index.html` 已更新引用）
+- **当前产物**：`public/assets/index-bce50394f8.js`（含 v28 catalog 韧性加载；`index.html` 已更新引用）
+  - 演进链：`index-3b8be6b8e3.js`（v27 缓存标签）→ `index-e654a4f253.js`（v27 前台多会话并发合并）→ `index-bce50394f8.js`（v28 catalog 加载韧性）
 - Worker 同步：`ASSET_CSP.frame-src` 放行 `*.webcontainer.io`；`/container` 页新增 `serve()` / `stop` 消息与 `window.__piContainerServe`
 - v25 UI（本次）：
   - **无弹窗跳转**：宿主桥 `window.__piContainerFrame()` 在主页面内建一个隐藏 iframe（`/container?standalone=1&embed=1`，带 `allow="cross-origin-isolated"`），`run`/`deploy` 均经 `iframe.contentWindow` postMessage 并校验 `e.source`，不再 `window.open('/container')`；`/container` 收到 `embed=1` 后静默运行，不展示调试 UI。
@@ -478,3 +479,32 @@ subagent **21/21** + deploy 42/42 + multisession 15/15 + compact 21/21 + v21 7/7
 （含 3775%→97%、假100%→50%、claude 别名、上限夹取，独立 oracle 复算）。CI 已接入。
 最终产物 `index-3b8be6b8e3.js`：v27 9/9 + subagent 21/21 + deploy 45/45 + 多会话 15/15 +
 compact 21/21 + v21 7/7 + v20 10/10 + v19 11/11 + v18 14/14 全 PASS。
+
+---
+
+## v28 · catalog 动态导入报错修复（Failed to fetch dynamically imported module）
+
+**现象**：浏览器偶发 `Failed to fetch dynamically imported module:
+https://agent.stickland.top/assets/catalog-data-v3.js?v=085b779a`，模型目录（models.dev 数据）加载失败。
+
+**排查结论**：不是资源缺失——线上该文件 200、`content-type: text/javascript`、可解析出 2311 条模型，
+无头浏览器冷启动也能正常加载。属**间歇性**故障，真正缺陷在加载器 `oc()`：
+1. `ey ??= (async()=>{...})()` 记忆化 Promise，一旦 reject，`ey` 永久是那个 rejected promise，
+   `??=` 不会重赋值 → 该 tab 内目录**永久失效**（一次瞬断 = 整个会话坏掉）；
+2. 裸 `await import("./catalog-data-v3.js?v=085b779a")` 的网络级失败会以**未捕获拒绝**抛出，
+   浏览器控制台直接打印上面那句错误。
+
+**修复**（确定性补丁 `scripts/patch_catalog_resilience_v28.py`，纯前端产物改动）：
+- 主路径改为 `fetch(url, {cache:"no-store"})` 拉文本 + 正则解析 JSON（不再触发动态 import 的控制台报错）；
+- fetch 失败带 `&cb=<ts>` cache-bust 重试 2 次；仍失败再退回动态 import（同样带 `&r=<ts>` 重试并捕获拒绝）；
+- 无论成功/失败都清空 `ey`：成功由 `$s` 缓存结果，失败则允许后续调用重试；彻底失败返回 `null`，
+  `sy()` 已有 `if(!$s)return` 守卫，优雅降级（仅少模型标注，不影响对话）。
+- 不依赖 `import.meta`（沿用 `location.href` 惰性拼绝对 URL），兼容非 module 的回测 vm 环境。
+
+**回测**：`python3 tests/catalog_resilience_v28_backtest.py --js public/assets/index-bce50394f8.js`
+→ **11/11 行为回放 + 7 项静态校验全 PASS**（含 fetch 成功缓存、瞬断重试、fetch→import 回退、
+失败重置缓存后可重试，以及旧 `ey??=` 永久失败的负向对照）。CI 已接入。
+全部既有回测零回归：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、cache 9/9、multisession-ui 23/23、deploy 45/45。
+
+**最终产物**：`index-bce50394f8.js`。

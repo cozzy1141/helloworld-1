@@ -81,6 +81,9 @@ jobs:
       - name: 前台多会话并发 UI 回测（v27 · 发送接入注册表/事件路由/ve 竞态修复）
         run: python3 tests/multisession_ui_v27_backtest.py --js ${{ steps.mainjs.outputs.js }}
 
+      - name: catalog 加载韧性回测（v28 · fetch 主路径/重试/cache-bust/失败重置缓存）
+        run: python3 tests/catalog_resilience_v28_backtest.py --js ${{ steps.mainjs.outputs.js }}
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci
