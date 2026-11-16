@@ -1215,6 +1215,487 @@ function containerReply() {
 __name(containerReply, "containerReply");
 __name2(containerReply, "containerReply");
 __name22(containerReply, "containerReply");
+// ── /lab：完整项目运行台（WebContainer 挂载多文件工程 + npm install + dev server + server-ready 实时预览） ──
+// 纯新增能力：不改动 /sandbox、/preview、/container 及任何既有路由。
+var LAB_CSP = CONTAINER_CSP; // 复用容器页的 CSP：connect/worker/frame 已放行 esm.sh 与 *.webcontainer.io
+var LAB_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>one agent · 完整项目运行台 (WebContainer)</title>
+<style>
+  :root{color-scheme:dark}
+  html,body{margin:0;padding:0;height:100%;background:#0f1115;color:#e6e8ec;
+    font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  #app{display:flex;flex-direction:column;height:100%;box-sizing:border-box}
+  header{display:flex;flex-direction:column;gap:8px;padding:12px 14px 10px;border-bottom:1px solid #232833;background:#12151b}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  h1{font-size:14px;margin:0;font-weight:600;letter-spacing:.02em;color:#f2f4f8}
+  h1 small{font-weight:400;color:#7d8798;font-size:12px;margin-left:8px}
+  .badge{padding:2px 8px;border-radius:999px;border:1px solid #343841;color:#9aa3b2;font-size:12px;white-space:nowrap}
+  .badge.ok{color:#7ee2a8;border-color:#2c6a49}
+  .badge.bad{color:#f0a5a5;border-color:#7a3b3b}
+  button{background:#1c2029;color:#e6e8ec;border:1px solid #343841;border-radius:6px;
+    padding:6px 11px;cursor:pointer;font:inherit}
+  button:hover{background:#262b36;border-color:#454b58}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+  button.primary:hover{background:#1d4ed8}
+  button.danger{background:#3a2020;border-color:#7a3b3b;color:#f0a5a5}
+  select,input{background:#0d0f13;color:#dfe4ec;border:1px solid #343841;border-radius:6px;padding:6px 8px;font:inherit}
+  label{color:#8b95a6}
+  main{display:grid;grid-template-columns:minmax(280px,38%) 1fr;gap:10px;padding:10px 14px 14px;flex:1;min-height:0}
+  .col{display:flex;flex-direction:column;gap:8px;min-height:0}
+  .panel{border:1px solid #232833;border-radius:8px;background:#0b0e13;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+  .panel > .hd{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid #232833;background:#12151b;color:#9aa3b2;font-size:12px;flex:0 0 auto}
+  .panel > .hd .spacer{flex:1}
+  #filelist{display:flex;flex-wrap:wrap;gap:4px;padding:8px;border-bottom:1px solid #232833;max-height:96px;overflow:auto;flex:0 0 auto}
+  .filetab{background:#12161d;border:1px solid #2a303b;border-radius:5px;padding:3px 8px;font-size:12px;color:#9fb0c6}
+  .filetab.active{background:#1d3a63;border-color:#3566a8;color:#cfe0ff}
+  #editor{flex:1;min-height:0;resize:none;border:0;outline:0;background:#080a0d;color:#cbd5e1;padding:10px;font:12px/1.6 ui-monospace,monospace;tab-size:2}
+  #curfile{max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#6f7c90}
+  #previewWrap{flex:1;min-height:220px;position:relative}
+  #preview{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff}
+  #previewEmpty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#4b5566;font-size:13px;text-align:center;padding:20px}
+  #urlbar{display:flex;gap:6px;align-items:center;padding:6px 8px;border-top:1px solid #232833;background:#12151b;flex:0 0 auto}
+  #previewUrl{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#6f7c90;font-size:12px}
+  #console{flex:1;min-height:120px;overflow:auto;padding:10px;background:#080a0d;color:#b9c2d0;white-space:pre-wrap;word-break:break-word;font-size:12px}
+  #console .ok{color:#7ee2a8}
+  #console .err{color:#f0a5a5}
+  #console .warn{color:#f0cf8b}
+  #hintbar{padding:0 14px 10px;color:#6f7c90;font-size:12px}
+  @media (max-width:820px){main{grid-template-columns:1fr;grid-template-rows:1fr 1fr}}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="row">
+      <h1>完整项目运行台 <small>WebContainer · 浏览器内真实 Node.js + 实时预览</small></h1>
+      <span class="badge" id="b-iso">隔离：检测中</span>
+      <span class="badge" id="b-sab">SAB：检测中</span>
+      <span class="badge" id="b-boot">运行时：未启动</span>
+      <span class="badge" id="b-server">服务：无</span>
+    </div>
+    <div class="row">
+      <label for="template">模板</label>
+      <select id="template">
+        <option value="static">静态站点（零依赖，Node 内置 http）</option>
+        <option value="vite">Vite 应用（npm install + dev）</option>
+        <option value="react">React + Vite</option>
+        <option value="node">Node CLI（仅控制台）</option>
+      </select>
+      <button id="btn-boot" class="primary">启动运行时</button>
+      <button id="btn-run" class="primary">运行项目</button>
+      <button id="btn-stop" class="danger" disabled>停止</button>
+      <button id="btn-popup">新窗口打开</button>
+      <span class="badge" id="b-state">就绪</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="col">
+      <div class="panel" style="flex:1;min-height:0">
+        <div class="hd"><span>项目文件（可直接编辑）</span><span class="spacer"></span><span id="curfile"></span></div>
+        <div id="filelist"></div>
+        <textarea id="editor" spellcheck="false" placeholder="选择文件后在此编辑"></textarea>
+      </div>
+    </div>
+    <div class="col">
+      <div class="panel" style="flex:1.2;min-height:0">
+        <div class="hd"><span>实时预览</span><span class="spacer"></span><span id="previewPort"></span></div>
+        <div id="previewWrap">
+          <div id="previewEmpty">启动项目后，开发服务器的页面会在这里实时显示</div>
+        </div>
+        <div id="urlbar"><span id="previewUrl">尚无预览地址</span></div>
+      </div>
+      <div class="panel" style="flex:1;min-height:0">
+        <div class="hd"><span>控制台</span><span class="spacer"></span><button id="btn-clear" style="padding:2px 8px;font-size:12px">清空</button></div>
+        <div id="console"></div>
+      </div>
+    </div>
+  </main>
+  <div id="hintbar">提示：首次运行会加载 WebContainer 运行时与依赖，可能需要数十秒；预览依赖 COOP/COEP 跨源隔离，嵌入使用时父页面需配置相同响应头。</div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var WC_CDN = 'https://esm.sh/@webcontainer/api@1.6.4';
+  var COEP = 'require-corp';
+  var wc = null, booted = false, bootPromise = null;
+  var currentProc = null, serverUrl = '', serverPort = 0;
+  var runToken = null, runStart = 0, runLogs = [];
+  var state = { files: {}, currentFile: '', template: 'static' };
+
+  var TEMPLATES = {
+    static: {
+      install: false, command: 'node', args: ['/workspace/server.js'], previewPort: 3000,
+      files: {
+        '/workspace/server.js':
+\`const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const root = '/workspace';
+const types = {'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json','.svg':'image/svg+xml'};
+http.createServer((req, res) => {
+  let p = decodeURIComponent(req.url.split('?')[0]);
+  if (p === '/') p = '/index.html';
+  const fp = path.join(root, p);
+  fs.readFile(fp, (err, data) => {
+    if (err) { res.writeHead(404, {'content-type':'text/plain'}); res.end('404 ' + p); return; }
+    res.writeHead(200, {'content-type': types[path.extname(fp)] || 'application/octet-stream', 'cache-control':'no-store'});
+    res.end(data);
+  });
+}).listen(3000, '0.0.0.0', () => console.log('static server listening on http://localhost:3000'));
+\`,
+        '/workspace/index.html':
+\`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live Preview</title><link rel="stylesheet" href="/styles.css"></head>
+<body><main><h1 id="title">Hello from WebContainer</h1>
+<p>这是一个在浏览器里真实运行的 Node 项目，页面来自开发服务器的实时预览。</p>
+<button id="btn">点我 +1</button><p id="count">count = 0</p></main>
+<script src="/app.js"><\\/script></body></html>\`,
+        '/workspace/styles.css':
+\`body{margin:0;background:linear-gradient(135deg,#0f2027,#203a43,#2c5364);color:#eef;font-family:system-ui,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center}
+main{max-width:560px;padding:32px;text-align:center;background:rgba(0,0,0,.25);border-radius:16px}
+h1{font-size:28px}button{padding:10px 20px;font-size:16px;border:0;border-radius:8px;background:#5ae6a0;color:#06281a;cursor:pointer}
+button:hover{background:#7ff0b8}\`,
+        '/workspace/app.js':
+\`let n = 0;
+document.getElementById('btn').addEventListener('click', () => {
+  n += 1;
+  document.getElementById('count').textContent = 'count = ' + n;
+});
+console.log('app.js loaded');\`
+      }
+    },
+    vite: {
+      install: true, command: 'npm', args: ['run', 'dev'], previewPort: 5173,
+      files: {
+        '/workspace/package.json':
+\`{"name":"lab-vite-app","version":"1.0.0","private":true,"type":"module",
+"scripts":{"dev":"vite --host 0.0.0.0 --port 5173","build":"vite build"},
+"devDependencies":{"vite":"^5.4.0"}}\`,
+        '/workspace/index.html':
+\`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vite Lab</title></head>
+<body><div id="app"></div><script type="module" src="/src/main.js"><\\/script></body></html>\`,
+        '/workspace/src/main.js':
+\`import './style.css';
+document.querySelector('#app').innerHTML = '<h1>Vite on WebContainer</h1><p>真实 npm 工程 + 热更新预览</p>';
+console.log('vite app ready');\`,
+        '/workspace/src/style.css':
+\`body{margin:0;background:#0b1021;color:#dbe4ff;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh}
+h1{color:#8ab4ff}\`
+      }
+    },
+    react: {
+      install: true, command: 'npm', args: ['run', 'dev'], previewPort: 5173,
+      files: {
+        '/workspace/package.json':
+\`{"name":"lab-react-app","version":"1.0.0","private":true,"type":"module",
+"scripts":{"dev":"vite --host 0.0.0.0 --port 5173"},
+"dependencies":{"react":"^18.3.1","react-dom":"^18.3.1"},
+"devDependencies":{"vite":"^5.4.0","@vitejs/plugin-react":"^4.3.1"}}\`,
+        '/workspace/vite.config.js':
+\`import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+export default defineConfig({ plugins: [react()] });\`,
+        '/workspace/index.html':
+\`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>React Lab</title></head>
+<body><div id="root"></div><script type="module" src="/src/main.jsx"><\\/script></body></html>\`,
+        '/workspace/src/main.jsx':
+\`import React from 'react';
+import { createRoot } from 'react-dom/client';
+function App() {
+  const [n, setN] = React.useState(0);
+  return React.createElement('main', null,
+    React.createElement('h1', null, 'React on WebContainer'),
+    React.createElement('button', { onClick: () => setN(n + 1) }, 'click ' + n)
+  );
+}
+createRoot(document.getElementById('root')).render(React.createElement(App));
+console.log('react app ready');\`
+      }
+    },
+    node: {
+      install: false, command: 'node', args: ['/workspace/main.js'], previewPort: 0,
+      files: {
+        '/workspace/main.js':
+\`const os = require('os');
+console.log('Node', process.version, 'on', os.platform());
+const data = [3, 1, 4, 1, 5, 9, 2, 6];
+const sorted = [...data].sort((a, b) => a - b);
+console.log('input ', data.join(', '));
+console.log('sorted', sorted.join(', '));
+console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
+      }
+    }
+  };
+
+  function $(id) { return document.getElementById(id); }
+  function dec(v) { if (typeof v === 'string') return v; try { return new TextDecoder().decode(v); } catch (e) { return String(v); } }
+  function log(s, cls) { var d = document.createElement('div'); if (cls) d.className = cls; d.textContent = String(s); $('console').appendChild(d); $('console').scrollTop = $('console').scrollHeight; }
+  function out(m) { try { if (parent !== window) parent.postMessage(m, '*'); } catch (e) {} try { if (opener) opener.postMessage(m, '*'); } catch (e) {} }
+  function caps() { return { isolated: !!self.crossOriginIsolated, sab: typeof SharedArrayBuffer !== 'undefined', sw: !!navigator.serviceWorker, secure: !!window.isSecureContext, booted: booted, serverUrl: serverUrl, serverPort: serverPort, cdn: WC_CDN }; }
+  function setBadge(id, ok, text) { var e = $(id); e.className = 'badge ' + (ok ? 'ok' : 'bad'); e.textContent = text; }
+  function allowed(e) { return e.source === parent || e.source === window || (opener && e.source === opener); }
+
+  function status(extra) {
+    var m = { type: 'pi-lab-status' };
+    var c = caps();
+    for (var k in c) if (Object.prototype.hasOwnProperty.call(c, k)) m[k] = c[k];
+    if (extra) for (var j in extra) if (Object.prototype.hasOwnProperty.call(extra, j)) m[j] = extra[j];
+    out(m);
+    return m;
+  }
+
+  function renderCaps() {
+    var c = caps();
+    setBadge('b-iso', c.isolated, c.isolated ? '隔离：已启用' : '隔离：未启用');
+    setBadge('b-sab', c.sab, c.sab ? 'SAB：可用' : 'SAB：不可用');
+    setBadge('b-boot', c.booted, c.booted ? '运行时：就绪' : '运行时：未启动');
+    if (!c.isolated) {
+      log('[能力检测] crossOriginIsolated=false，WebContainer 需要 COOP/COEP。', 'warn');
+      log('  本页响应头已设置 Cross-Origin-Opener-Policy: same-origin 与 Cross-Origin-Embedder-Policy: require-corp。');
+      log('  若处于 iframe 中，父页面也须设置相同响应头并加 allow="cross-origin-isolated"；否则请点「新窗口打开」。', 'warn');
+    } else {
+      log('[能力检测] 跨源隔离已启用，SAB=' + c.sab, 'ok');
+    }
+    return status();
+  }
+
+  function ensureBoot() {
+    if (booted) return Promise.resolve(wc);
+    if (bootPromise) return bootPromise;
+    if (!self.crossOriginIsolated) return Promise.reject(new Error('未跨源隔离：请点「新窗口打开」，或为父页面配置 COOP/COEP。'));
+    bootPromise = (function () {
+      var factory = window.__piWebContainerFactory;
+      var loaded = factory
+        ? Promise.resolve(factory())
+        : import(WC_CDN).then(function (mod) { return mod.WebContainer || (mod.default && mod.default.WebContainer); });
+      log(factory ? '[boot] 使用注入的 WebContainer 工厂' : '[boot] 加载 @webcontainer/api ...');
+      return loaded.then(function (WebContainer) {
+        if (!WebContainer || typeof WebContainer.boot !== 'function') throw new Error('@webcontainer/api 未导出 WebContainer.boot');
+        log('[boot] WebContainer.boot({coep:"' + COEP + '"}) ...');
+        return WebContainer.boot({ coep: COEP });
+      }).then(function (instance) {
+        wc = instance; booted = true;
+        wc.on('error', function (e) { log('[error] ' + (e && e.message || e), 'err'); });
+        wc.on('server-ready', function (port, url) {
+          serverPort = port; serverUrl = url;
+          var wrap = $('previewWrap');
+          var empty = $('previewEmpty'); if (empty) empty.remove();
+          var f = $('preview');
+          if (!f) { f = document.createElement('iframe'); f.id = 'preview'; f.setAttribute('allow', 'cross-origin-isolated'); wrap.appendChild(f); }
+          f.src = url;
+          $('previewUrl').textContent = url;
+          $('previewPort').textContent = 'port ' + port;
+          setBadge('b-server', true, '服务 :' + port);
+          out({ type: 'pi-lab-server', token: runToken, port: port, url: url });
+          log('[server] ready on ' + port + ' -> ' + url, 'ok');
+        });
+        wc.on('port', function (port, type) { log('[port] ' + port + ' ' + (type || '')); });
+        setBadge('b-boot', true, '运行时：就绪');
+        log('[boot] 就绪。', 'ok');
+        status();
+        return wc;
+      });
+    })().catch(function (e) {
+      bootPromise = null;
+      var msg = String(e && e.message || e);
+      log('[boot] 失败：' + msg, 'err');
+      status({ error: msg });
+      throw e;
+    });
+    return bootPromise;
+  }
+
+  function toTree(flat) {
+    var root = {};
+    Object.keys(flat || {}).forEach(function (p) {
+      var parts = String(p).replace(/^\\/+/, '').split('/').filter(Boolean);
+      if (!parts.length) return;
+      var cur = root;
+      for (var i = 0; i < parts.length - 1; i++) { var d = parts[i]; if (!cur[d] || !cur[d].directory) cur[d] = { directory: {} }; cur = cur[d].directory; }
+      cur[parts[parts.length - 1]] = { file: { contents: String(flat[p]) } };
+    });
+    return root;
+  }
+
+  function renderFileList() {
+    var box = $('filelist'); box.innerHTML = '';
+    Object.keys(state.files).forEach(function (p) {
+      var b = document.createElement('button');
+      b.className = 'filetab' + (p === state.currentFile ? ' active' : '');
+      b.textContent = p.replace(/^\\/workspace\\//, '');
+      b.title = p;
+      b.onclick = function () { selectFile(p); };
+      box.appendChild(b);
+    });
+  }
+  function selectFile(p) {
+    if (!Object.prototype.hasOwnProperty.call(state.files, p)) return;
+    state.currentFile = p;
+    $('editor').value = state.files[p];
+    $('curfile').textContent = p;
+    renderFileList();
+  }
+  function loadTemplate(name) {
+    var t = TEMPLATES[name]; if (!t) return;
+    state.template = name;
+    state.files = {}; Object.keys(t.files).forEach(function (k) { state.files[k] = t.files[k]; });
+    $('template').value = name;
+    var first = Object.keys(state.files)[0] || '';
+    selectFile(first);
+    log('[模板] 已载入 "' + name + '"：' + Object.keys(state.files).length + ' 个文件');
+  }
+
+  function progress(msg) { out({ type: 'pi-lab-progress', token: runToken, message: msg }); log('[run] ' + msg); }
+  function stopProc() { if (currentProc) { try { currentProc.kill(); } catch (e) {} currentProc = null; } }
+  function resetPreview() {
+    serverUrl = ''; serverPort = 0;
+    var f = $('preview'); if (f) { try { f.removeAttribute('src'); } catch (e) {} }
+    $('previewUrl').textContent = '尚无预览地址'; $('previewPort').textContent = '';
+    setBadge('b-server', false, '服务：无');
+  }
+
+  function run(spec) {
+    spec = spec || {};
+    runToken = spec.token || ('pilab-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6));
+    runStart = Date.now(); runLogs = [];
+    $('console').innerHTML = '';
+    $('b-state').textContent = '运行中'; $('btn-stop').disabled = false;
+    resetPreview(); stopProc();
+
+    var tmplName = spec.template || state.template;
+    var t = TEMPLATES[tmplName] || {};
+    var files = spec.files || (TEMPLATES[tmplName] && TEMPLATES[tmplName].files) || null;
+    if (!files || !Object.keys(files).length) {
+      var bad = { type: 'pi-lab-result', token: runToken, error: '没有可运行的文件', logs: [], durationMs: 0 };
+      out(bad); log('[run] ' + bad.error, 'err'); $('b-state').textContent = '失败'; $('btn-stop').disabled = true;
+      return Promise.resolve(bad);
+    }
+    var install = spec.install !== undefined ? spec.install : !!t.install;
+    var command = spec.command || t.command || 'node';
+    var args = spec.args || t.args || [];
+    var cwd = spec.cwd || '/workspace';
+
+    return ensureBoot().then(function () {
+      progress('mount ' + Object.keys(files).length + ' 个文件');
+      state.files = {}; Object.keys(files).forEach(function (k) { state.files[k] = files[k]; });
+      renderFileList(); selectFile(Object.keys(files)[0]);
+      return wc.mount(toTree(files));
+    }).then(function () {
+      if (!install) { progress('跳过依赖安装'); return; }
+      progress('npm install ...');
+      return wc.spawn('npm', ['install'], { cwd: cwd }).then(function (p) {
+        currentProc = p;
+        var reader = p.output.getReader();
+        function pump() { return reader.read().then(function (r) { if (r.done) return; if (r.value) { var s = dec(r.value); runLogs.push(s); log(s.replace(/\\s+$/, '')); } return pump(); }); }
+        var col = pump();
+        return Promise.all([p.exit, col]).then(function (a) {
+          currentProc = null;
+          if (a[0] !== 0) throw new Error('npm install 退出码 ' + a[0]);
+          progress('依赖安装完成', 'ok');
+        });
+      });
+    }).then(function () {
+      progress('spawn ' + command + ' ' + args.join(' '));
+      out({ type: 'pi-lab-running', token: runToken, command: command, args: args });
+      return wc.spawn(command, args, { cwd: cwd });
+    }).then(function (proc) {
+      currentProc = proc;
+      var reader = proc.output.getReader();
+      function pump() { return reader.read().then(function (r) { if (r.done) return; if (r.value) { var s = dec(r.value); runLogs.push(s); log(s.replace(/\\s+$/, '')); } return pump(); }); }
+      var col = pump();
+      var timeoutMs = Math.min(Math.max(Number(spec.timeoutMs) || 300000, 1000), 600000);
+      var timer = setTimeout(function () { progress('运行超时，终止进程'); stopProc(); }, timeoutMs);
+      return Promise.all([proc.exit, col]).then(function (a) {
+        clearTimeout(timer); currentProc = null;
+        var ok = a[0] === 0;
+        var res = { type: 'pi-lab-result', token: runToken, exitCode: a[0], logs: runLogs,
+          error: ok ? null : ('进程退出码 ' + a[0]), durationMs: Date.now() - runStart,
+          serverUrl: serverUrl, serverPort: serverPort };
+        out(res); log('[run] 结束 exit=' + a[0] + ' · ' + res.durationMs + 'ms', ok ? 'ok' : 'err');
+        $('b-state').textContent = ok ? '已结束' : '退出码 ' + a[0]; $('btn-stop').disabled = true;
+        return res;
+      });
+    }).catch(function (e) {
+      var msg = String(e && e.message || e);
+      var res = { type: 'pi-lab-result', token: runToken, logs: runLogs, error: msg, durationMs: Date.now() - runStart };
+      out(res); log('[run] 失败：' + msg, 'err'); $('b-state').textContent = '失败'; $('btn-stop').disabled = true;
+      return res;
+    });
+  }
+
+  function doStop() {
+    stopProc();
+    $('b-state').textContent = '已停止'; $('btn-stop').disabled = true;
+    out({ type: 'pi-lab-stopped', token: runToken });
+    log('[stop] 已终止当前进程');
+  }
+
+  window.addEventListener('message', function (e) {
+    if (!allowed(e)) return;
+    var d = e.data;
+    if (!d || typeof d !== 'object' || !d.__piLab) return;
+    if (d.__piLab === 'probe') { status(); return; }
+    if (d.__piLab === 'boot') { ensureBoot().catch(function () {}); return; }
+    if (d.__piLab === 'run') { run(d); return; }
+    if (d.__piLab === 'stop') { doStop(); return; }
+    if (d.__piLab === 'template') { loadTemplate(d.template); return; }
+    if (d.__piLab === 'teardown') {
+      stopProc();
+      try { if (wc) wc.teardown(); } catch (err) {}
+      wc = null; booted = false; bootPromise = null; resetPreview();
+      setBadge('b-boot', false, '运行时：未启动');
+      log('[teardown] 已释放实例'); status();
+    }
+  });
+
+  $('btn-boot').onclick = function () { ensureBoot().catch(function () {}); };
+  $('btn-run').onclick = function () { run({ template: $('template').value, files: state.files }); };
+  $('btn-stop').onclick = doStop;
+  $('btn-popup').onclick = function () { window.open('/lab?standalone=1', '_blank'); };
+  $('btn-clear').onclick = function () { $('console').innerHTML = ''; };
+  $('editor').addEventListener('input', function () { if (state.currentFile) state.files[state.currentFile] = this.value; });
+  $('template').onchange = function () { loadTemplate(this.value); };
+
+  // 宿主 API（供页面内嵌或自动化调用）
+  window.__piLabRun = run;
+  window.__piLabStop = doStop;
+  window.__piLabCaps = caps;
+  window.__piLabProbe = status;
+  window.__piLabSetTemplate = loadTemplate;
+
+  var qs = new URLSearchParams(location.search);
+  loadTemplate(qs.get('template') || 'static');
+  renderCaps();
+  out({ __piLabReady: true });
+})();
+</script>
+</body>
+</html>
+`;
+function labReply() {
+  return new Response(LAB_HTML, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html;charset=utf-8",
+      "Content-Security-Policy": LAB_CSP,
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Embedder-Policy": "require-corp",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer"
+    }
+  });
+}
+__name(labReply, "labReply");
+__name2(labReply, "labReply");
+__name22(labReply, "labReply");
 async function handleAsset(request, env, logger) {
   if (!env.ASSETS) return jsonReply({ error: { message: "static assets unavailable" } }, 503);
   const res = await env.ASSETS.fetch(request.url);
@@ -1266,6 +1747,7 @@ var index_default = {
       : path === "/sandbox" || path === "/sandbox.html" ? "sandbox"
       : path === "/preview" || path === "/preview.html" ? "preview"
       : path === "/container" || path === "/container.html" ? "container"
+      : path === "/lab" || path === "/lab.html" ? "lab"
       : isStaticPath(path) ? "asset" : "access";
     try {
       const logRes = await handleLogsApi(request, env, ctx, logger);
@@ -1275,6 +1757,7 @@ var index_default = {
       else if (path === "/sandbox" || path === "/sandbox.html") response = sandboxReply();
       else if (path === "/preview" || path === "/preview.html") response = previewReply();
       else if (path === "/container" || path === "/container.html") response = containerReply();
+      else if (path === "/lab" || path === "/lab.html") response = labReply();
       else if (path.startsWith(PYODIDE_PROXY_PREFIX) || path.startsWith(PYODIDE_LEGACY_PREFIX)) response = await pyodideReply(request, logger);
       else if (path.startsWith("/api/")) response = jsonReply({ error: { message: "not found" } }, 404);
       else response = await handleAsset(request, env, logger);
