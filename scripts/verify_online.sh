@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 BASE="${BASE:-https://agent.stickland.top}"
 
 echo "==> 关键路径可达性"
-for p in / /logs.html /assets/index-f1ffd22c6f.js /assets/index-7282b95bd7.css \
+for p in / /logs.html /assets/index-999dec157f.js /assets/index-7282b95bd7.css \
          /assets/pi-tiktoken.js /assets/pi-logger-c5fd8d090d.js /assets/pi-log-viewer.js \
          /favicon.1e6bda1f.ico /robots.txt /sandbox /preview /container; do
   code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "$BASE$p")

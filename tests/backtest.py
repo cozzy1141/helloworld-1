@@ -359,7 +359,7 @@ def main():
     hdr = {"X-Trace-Id": tid}
     cases = [
         ("GET", "/", {}, 200, "首页"),
-        ("GET", "/assets/index-f1ffd22c6f.js", {}, 200, "主 JS"),
+        ("GET", "/assets/index-999dec157f.js", {}, 200, "主 JS"),
         ("GET", "/assets/index-7282b95bd7.css", {}, 200, "主 CSS"),
         ("GET", "/assets/pi-logger-c5fd8d090d.js", {}, 200, "日志 SDK"),
         ("GET", "/assets/pi-tiktoken.js", {}, 200, "tiktoken"),

@@ -47,13 +47,13 @@ jobs:
           "
 
       - name: HookBus v18 证据化自检回测
-        run: python3 tests/hook_backtest.py --js public/assets/index-f1ffd22c6f.js --out reports/hook-backtest-v18
+        run: python3 tests/hook_backtest.py --js public/assets/index-999dec157f.js --out reports/hook-backtest-v18
 
       - name: 扩展冲突消解回测（v19）
-        run: python3 tests/ext_conflict_backtest.py --js public/assets/index-f1ffd22c6f.js --out reports/ext-conflict-backtest-v19
+        run: python3 tests/ext_conflict_backtest.py --js public/assets/index-999dec157f.js --out reports/ext-conflict-backtest-v19
 
       - name: 交付自检回测（v20）
-        run: python3 tests/delivery_check_backtest.py --js public/assets/index-f1ffd22c6f.js --out reports/delivery-check-backtest-v20
+        run: python3 tests/delivery_check_backtest.py --js public/assets/index-999dec157f.js --out reports/delivery-check-backtest-v20
 
       - name: 主 JS 与 index.html 引用一致性
         run: |
