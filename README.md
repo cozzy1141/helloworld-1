@@ -575,3 +575,33 @@ multisession 15/15、subagent 21/21、cache 9/9、multisession-ui 23/23、catalo
 
 **回滚**：`git revert <commit>` 即可；未改 `wrangler.toml`、未改前端产物、未改依赖。
 
+---
+
+## v31 · 流式响应截断 / 中断的静默成功修复
+
+**问题（真实产物 + 真实 SSE 证据）**：`kg()` 在 SSE/NDJSON 读到 EOF 时，只要收到过内容就
+无条件 `finish(u.finish || "stop")`。上游在发完 HTTP 头后直接断开（没有 `finish_reason`、
+没有 `[DONE]`）时，调用方看到的是 `stopReason=stop`：用户看到半截回答，界面不报错、不重试，
+`Eg()` 还会把它当成正常回合继续推进。若断在工具参数中途，`finalize()` 会把半截 JSON 解析成
+`{_raw:"…"}` 并标记 `toolUse`，主代理可能带着残缺参数执行有副作用的工具。另外 `Ps()` 的
+catch 分支在「已收到部分内容后连接中断」时返回 `state=error` 但没有 `terminal`，
+`Eg()` 会退化为非流式再请求一次——重复计费、重复输出。
+
+**修复**（确定性补丁 `scripts/patch_stream_truncation_v31.py`，4 个唯一锚点，只动 `kg()` / `Ps()`）：
+- `kg()` EOF：`finish_reason` 存在 → 正常收尾（`stop`/`length`/`tool_calls` 都算明确结束）；
+  不存在 → 置 `truncated`，发 `error`（`响应流在完成前中断：…`），**不再 finalize 半截工具调用**。
+- `kg()` 返回值新增 `truncated`，供上层判定。
+- `Ps()`：`truncated` 先于 `ok` 判定，返回 `{state:"error", truncated:true, terminal:true}`。
+- `Ps()` catch：已收到内容时带 `terminal:true`，不退化非流式；首字节前失败仍保留原有退避重试。
+
+**回测**：`python3 tests/stream_truncation_backtest.py --js public/assets/index-5e8df10b1b.js`
+→ **33/33 PASS**。夹具是真实 `deepseek-flash` SSE 原始字节（`tests/fixtures/v31/`，仅省略
+`reasoning_content` 分片），由 Node `vm` 把字节喂进产物里的真实 `ha()→Ps()→kg()`：
+完整流 / 无 `[DONE]` 但有 `finish_reason` / `finish_reason=length` / 内容后 EOF /
+工具参数中途 EOF / 读流抛错 / 首字节前失败重试 / 空流，外加 6 项静态锚点校验。
+旧产物 `index-104b65a7f1.js` 在同一套回测下 **17/33**（16 项失败），修复后可区分。
+既有 13 套回测零回归（hook 14、ext 11、delivery 10、longtask 7、compact 21、
+multisession 15、multisession-ui 23、catalog 18、todo 30、subagent 21、cache 9、deploy 45，
+以及 rebase 进来的 v29 proxy 32/32，共 256 项）。
+
+**最终产物**：`index-5e8df10b1b.js`（由 `index-104b65a7f1.js` 增量生成，旧产物保留可回滚）。
