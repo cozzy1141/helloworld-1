@@ -94,7 +94,13 @@ jobs:
         run: python3 tests/stream_idle_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/stream-idle-backtest-v32
 
       - name: read 分页回测（v36 · offset/limit/续读提示/无损还原）
-        run: python3 tests/read_paging_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/read-paging-backtest-v36
+        run: python3 tests/read_paging_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-b6279fe4db.js --out reports/read-paging-backtest-v36
+
+      - name: edit 容错/批量回测（v37 · 行号/CRLF/缩进/replace_all/批量原子）
+        run: python3 tests/edit_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-62d421990d.js --out reports/edit-backtest-v37
+
+      - name: edit 离线端到端（v37 · 脚本化模型重放 baseline 实测调用序列）
+        run: python3 tests/offline_edit_e2e.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-62d421990d.js --out reports/edit-offline-e2e-v37
 
   # ── 生产部署：仅 main 分支 ──
   deploy-production:

@@ -1,0 +1,81 @@
+# edit 工具升级回测（v37）
+
+- 产物：`index-d174332543.js`
+- 基线：`index-62d421990d.js`
+- 结果：**75/75 PASS**
+
+- ✅ S1 edit schema 含 edits/replace_all
+- ✅ S2 v37 helper 存在且唯一
+- ✅ S3 匹配阶梯齐全（精确/行号/归一化）
+- ✅ S4 失败诊断含行号前缀提示
+- ✅ S5 批量上限 20
+- ✅ S6 未破坏其它工具
+- ✅ S7 v36 read 分页仍在
+- ✅ S8 v32 流式空闲看门狗仍在
+- ✅ S9 v29 代理超时/断连仍在
+- ✅ S10 产物体积增幅受控（< 12KB）
+- ✅ S11 描述明确禁止 shell 整文件重写
+- ✅ B1 负向基线：old_text 带 read 行号前缀 → 旧实现失败
+- ✅ B2 负向基线：重复片段 → 旧实现拒绝
+- ✅ B3 负向基线：edits 批量参数不被旧实现识别
+- ✅ B4 负向基线：LF old_text 精确匹配（基线用于对比）
+- ✅ B5 负向基线：CRLF 文件 + LF old_text → 旧实现失败
+- ✅ B6 负向基线：缩进不符 → 旧实现失败
+- ✅ B7 负向基线：replace_all 不被识别 → 旧实现拒绝
+- ✅ T1 精确唯一替换成功
+- ✅ T1 结果文本与旧实现一致（已编辑 <path>）
+- ✅ T1 文件内容正确
+- ✅ T1 details 保留 path/action/oldText/newText
+- ✅ T1 details 新增 count/modes
+- ✅ T1 与旧产物写入结果逐字节一致
+- ✅ T2 未找到 → isError
+- ✅ T2 错误含「未找到」与行号提示
+- ✅ T2 给最近似片段
+- ✅ T2 未写入文件
+- ✅ T3 默认拒绝多处替换
+- ✅ T3 错误给出 replace_all 选项
+- ✅ T3 文件未变
+- ✅ T4 replace_all 全部替换
+- ✅ T4 文件内容正确
+- ✅ T4 details.count=3 且 mode=exact-all
+- ✅ T5 批量三处成功
+- ✅ T5 三处都生效
+- ✅ T5 其余内容不受影响
+- ✅ T5 结果文本含处数
+- ✅ T5 details.count=3
+- ✅ T6 原子性：第 2 段失败报错
+- ✅ T6 原子性：第 1 段未落盘
+- ✅ T7 行号前缀容错成功
+- ✅ T7 不把行号写进文件
+- ✅ T7 mode=line-number
+- ✅ T7 只改 cancelOrder 那一处
+- ✅ T8 CRLF 容错成功
+- ✅ T8 内容正确
+- ✅ T8 文本行尾统一（无混合 EOL）
+- ✅ T9 缩进不符仍命中
+- ✅ T9 mode=fuzzy
+- ✅ T9 按文件缩进写入
+- ✅ T10 归一化多义 → 失败
+- ✅ T10 文件未变
+- ✅ T11 嵌套插入成功
+- ✅ T11 新增行沿用相对缩进
+- ✅ T12 no-op 不是错误
+- ✅ T12 no-op 明确提示未修改
+- ✅ T13 空 old_text → isError
+- ✅ T13 缺 old_text/edits → isError
+- ✅ T13 文件不存在 → isError
+- ✅ T13 超过 20 段 → isError
+- ✅ T13 edits 空数组回退单段参数
+- ✅ T14 链式批量成功
+- ✅ T14 全部重命名 + 赋值更新
+- ✅ T15 5000 行 replace_all 正确（本页 2000 行全部替换）
+- ✅ T15 details.count=5000
+- ✅ T15 耗时受控（< 3s）
+- ✅ T16 emoji/中文编辑成功
+- ✅ T16 超长单行仍可编辑
+- ✅ T17 第 2 段多义 → 整体失败
+- ✅ T17 无部分写入
+- ✅ T18 工具清单完整
+- ✅ T18 edit schema 暴露 edits/replace_all
+- ✅ T18 required 仅 path（兼容批量）
+- ✅ T18 描述提示不要用 shell 重写整文件

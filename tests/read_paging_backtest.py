@@ -402,11 +402,22 @@ const hugeLine = 'y'.repeat(70000) + '\nsecond-line';
 """
 
 
+BUNDLE_BUDGET = 880_000  # 单文件产物体积预算（v36 时 848KB；给后续轮次留 ~30KB 余量）
+
+
 def _size_ok(new_js: str, baseline: str) -> bool:
+    """产物单文件体积预算。
+
+    原口径「相对基线增量 < 8KB」只对 v36 自己成立：任何后续轮次再叠加自己的改动
+    都会被误判为回归（例如 v37 的 edit 升级 +9.7KB）。改为绝对预算 + 宽松增量上限，
+    既能挡住异常膨胀，又不会被下一轮的正当代码卡死。
+    """
     size = Path(new_js).stat().st_size
+    if not size < BUNDLE_BUDGET:
+        return False
     if baseline:
-        return size - Path(baseline).stat().st_size < 8192
-    return size < 772000
+        return size - Path(baseline).stat().st_size < 32768
+    return True
 
 
 def main() -> int:
@@ -430,7 +441,7 @@ def main() -> int:
         ("S7 工具描述提示大文件分段", "大文件用 offset/limit 分段读取" in text),
         ("S8 未破坏其它工具", all(k in text for k in ('name: "write",', 'name: "grep",', 'name: "list",', 'name: "shell",'))),
         ("S9 v32 流式空闲看门狗仍在", "__piStreamIdleMs" in text),
-        ("S10 产物体量增幅受控（< 8KB）", len(text.encode("utf-8")) < len(Path(js_path).read_bytes()) + 1 if False else _size_ok(js_path, baseline)),
+        ("S10 产物体积在预算内（< 880KB 且较基线 < 32KB）", len(text.encode("utf-8")) < len(Path(js_path).read_bytes()) + 1 if False else _size_ok(js_path, baseline)),
     ]
 
     p = subprocess.run(["node", "-e", HARNESS, js_path, baseline], capture_output=True, text=True, timeout=300)

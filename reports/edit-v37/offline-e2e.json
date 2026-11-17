@@ -1,0 +1,388 @@
+{
+  "passed": 3,
+  "total": 3,
+  "rows": [
+    {
+      "case": "O1",
+      "calls": [
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js"
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 3;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        },
+        {
+          "name": "edit",
+          "args": {
+            "path": "/workspace/app.js",
+            "old_text": "   2 | const MAX_RETRY = 3;",
+            "new_text": "   2 | const MAX_RETRY = 5;"
+          },
+          "isError": false,
+          "text": "已编辑 /workspace/app.js"
+        },
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js",
+            "offset": 1,
+            "limit": 2000
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 5;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 128,
+      "turns": 3,
+      "answer": "done",
+      "final": {
+        "/workspace/app.js": "文件 /workspace/app.js：\n// order service\nconst MAX_RETRY = 5;\nconst TIMEOUT_MS = 8000;\n\nasync function fetchOrder(id) {\n  for (let i = 0; i < MAX_RETRY; i++) {\n    try {\n      const res = await request('/api/order/' + id);\n      if (!res.ok) throw new Error('bad status ' + res.status);\n      return await res.json();\n    } catch (err) {\n      console.warn('retry', i, err.message);\n    }\n  }\n  return null;\n}\n\nasync function cancelOrder(id) {\n  await flushQueued();\n  console.log('cancelled', id);\n  return true;\n}\n\nasync function auditOrder(id) {\n  await flushQueued();\n  console.log('audited', id);\n  return true;\n}"
+      },
+      "assert": {
+        "/workspace/app.js:0": true,
+        "/workspace/app.js:!0": true,
+        "/workspace/app.js:!1": true
+      },
+      "assertCalls": [
+        {
+          "name": "edit",
+          "hit": 1,
+          "okArgs": true,
+          "min": 1
+        }
+      ],
+      "editCalls": 1,
+      "editErrors": 0,
+      "id": "O1",
+      "name": "行号污染：old_text 原样带 `   2 | ` 前缀",
+      "maxEditCalls": 1,
+      "artifact": "v37"
+    },
+    {
+      "case": "O1",
+      "calls": [
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js"
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 3;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        },
+        {
+          "name": "edit",
+          "args": {
+            "path": "/workspace/app.js",
+            "old_text": "   2 | const MAX_RETRY = 3;",
+            "new_text": "   2 | const MAX_RETRY = 5;"
+          },
+          "isError": true,
+          "text": "错误：未找到 old_text，请先用 read 确认内容"
+        },
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js",
+            "offset": 1,
+            "limit": 2000
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 3;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        }
+      ],
+      "ok": false,
+      "detail": "",
+      "ms": 125,
+      "turns": 3,
+      "answer": "done",
+      "final": {
+        "/workspace/app.js": "文件 /workspace/app.js：\n// order service\nconst MAX_RETRY = 3;\nconst TIMEOUT_MS = 8000;\n\nasync function fetchOrder(id) {\n  for (let i = 0; i < MAX_RETRY; i++) {\n    try {\n      const res = await request('/api/order/' + id);\n      if (!res.ok) throw new Error('bad status ' + res.status);\n      return await res.json();\n    } catch (err) {\n      console.warn('retry', i, err.message);\n    }\n  }\n  return null;\n}\n\nasync function cancelOrder(id) {\n  await flushQueued();\n  console.log('cancelled', id);\n  return true;\n}\n\nasync function auditOrder(id) {\n  await flushQueued();\n  console.log('audited', id);\n  return true;\n}"
+      },
+      "assert": {
+        "/workspace/app.js:0": false,
+        "/workspace/app.js:!0": false,
+        "/workspace/app.js:!1": true
+      },
+      "assertCalls": [
+        {
+          "name": "edit",
+          "hit": 1,
+          "okArgs": true,
+          "min": 1
+        }
+      ],
+      "editCalls": 1,
+      "editErrors": 1,
+      "id": "O1",
+      "name": "行号污染：old_text 原样带 `   2 | ` 前缀",
+      "maxEditCalls": 1,
+      "artifact": "baseline"
+    },
+    {
+      "case": "O2",
+      "calls": [
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js"
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 3;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        },
+        {
+          "name": "edit",
+          "args": {
+            "path": "/workspace/app.js",
+            "old_text": "  await flushQueued();",
+            "new_text": "  await forceFlushQueued();"
+          },
+          "isError": true,
+          "text": "错误：第 1 段修改失败：old_text 在文件中出现 2 处（行 19, 25）。请提供更长的上下文保证唯一，或用 replace_all=true 全部替换\n最接近的片段（18-20 行，相似 1/1 行）：\n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n最接近的片段（24-26 行，相似 1/1 行）：\n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n提示：read 输出的「行号 | 」是显示用的，old_text 不要带行号；也请核对缩进与行尾（CRLF/LF）。"
+        },
+        {
+          "name": "edit",
+          "args": {
+            "path": "/workspace/app.js",
+            "old_text": "async function auditOrder(id) {\n  await flushQueued();",
+            "new_text": "async function auditOrder(id) {\n  await forceFlushQueued();"
+          },
+          "isError": false,
+          "text": "已编辑 /workspace/app.js"
+        },
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js",
+            "offset": 1,
+            "limit": 2000
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 3;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await forceFlushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 202,
+      "turns": 4,
+      "answer": "done",
+      "final": {
+        "/workspace/app.js": "文件 /workspace/app.js：\n// order service\nconst MAX_RETRY = 3;\nconst TIMEOUT_MS = 8000;\n\nasync function fetchOrder(id) {\n  for (let i = 0; i < MAX_RETRY; i++) {\n    try {\n      const res = await request('/api/order/' + id);\n      if (!res.ok) throw new Error('bad status ' + res.status);\n      return await res.json();\n    } catch (err) {\n      console.warn('retry', i, err.message);\n    }\n  }\n  return null;\n}\n\nasync function cancelOrder(id) {\n  await flushQueued();\n  console.log('cancelled', id);\n  return true;\n}\n\nasync function auditOrder(id) {\n  await forceFlushQueued();\n  console.log('audited', id);\n  return true;\n}"
+      },
+      "assert": {
+        "/workspace/app.js:0": true,
+        "/workspace/app.js:#0": true
+      },
+      "assertCalls": [
+        {
+          "name": "edit",
+          "hit": 2,
+          "okArgs": true,
+          "min": 1
+        }
+      ],
+      "editCalls": 2,
+      "editErrors": 1,
+      "id": "O2",
+      "name": "重复行：先短片段（2 处命中），再补上下文重试",
+      "maxEditCalls": 2,
+      "artifact": "v37"
+    },
+    {
+      "case": "O2",
+      "calls": [
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js"
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 3;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        },
+        {
+          "name": "edit",
+          "args": {
+            "path": "/workspace/app.js",
+            "old_text": "  await flushQueued();",
+            "new_text": "  await forceFlushQueued();"
+          },
+          "isError": true,
+          "text": "错误：old_text 出现多次，请提供更长的上下文保证唯一"
+        },
+        {
+          "name": "edit",
+          "args": {
+            "path": "/workspace/app.js",
+            "old_text": "async function auditOrder(id) {\n  await flushQueued();",
+            "new_text": "async function auditOrder(id) {\n  await forceFlushQueued();"
+          },
+          "isError": false,
+          "text": "已编辑 /workspace/app.js"
+        },
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js",
+            "offset": 1,
+            "limit": 2000
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 3;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await forceFlushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 1502,
+      "turns": 4,
+      "answer": "done",
+      "final": {
+        "/workspace/app.js": "文件 /workspace/app.js：\n// order service\nconst MAX_RETRY = 3;\nconst TIMEOUT_MS = 8000;\n\nasync function fetchOrder(id) {\n  for (let i = 0; i < MAX_RETRY; i++) {\n    try {\n      const res = await request('/api/order/' + id);\n      if (!res.ok) throw new Error('bad status ' + res.status);\n      return await res.json();\n    } catch (err) {\n      console.warn('retry', i, err.message);\n    }\n  }\n  return null;\n}\n\nasync function cancelOrder(id) {\n  await flushQueued();\n  console.log('cancelled', id);\n  return true;\n}\n\nasync function auditOrder(id) {\n  await forceFlushQueued();\n  console.log('audited', id);\n  return true;\n}"
+      },
+      "assert": {
+        "/workspace/app.js:0": true,
+        "/workspace/app.js:#0": true
+      },
+      "assertCalls": [
+        {
+          "name": "edit",
+          "hit": 2,
+          "okArgs": true,
+          "min": 1
+        }
+      ],
+      "editCalls": 2,
+      "editErrors": 1,
+      "id": "O2",
+      "name": "重复行：先短片段（2 处命中），再补上下文重试",
+      "maxEditCalls": 2,
+      "artifact": "baseline"
+    },
+    {
+      "case": "O3",
+      "calls": [
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js"
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 3;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        },
+        {
+          "name": "edit",
+          "args": {
+            "path": "/workspace/app.js",
+            "edits": [
+              {
+                "old_text": "const MAX_RETRY = 3;",
+                "new_text": "const MAX_RETRY = 5;"
+              },
+              {
+                "old_text": "const TIMEOUT_MS = 8000;",
+                "new_text": "const TIMEOUT_MS = 12000;"
+              },
+              {
+                "old_text": "'bad status '",
+                "new_text": "'http error '"
+              }
+            ]
+          },
+          "isError": false,
+          "text": "已编辑 /workspace/app.js（3 处，+0/-0 行）"
+        },
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js",
+            "offset": 1,
+            "limit": 2000
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 5;\n   3 | const TIMEOUT_MS = 12000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('http error ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 611,
+      "turns": 3,
+      "answer": "done",
+      "final": {
+        "/workspace/app.js": "文件 /workspace/app.js：\n// order service\nconst MAX_RETRY = 5;\nconst TIMEOUT_MS = 12000;\n\nasync function fetchOrder(id) {\n  for (let i = 0; i < MAX_RETRY; i++) {\n    try {\n      const res = await request('/api/order/' + id);\n      if (!res.ok) throw new Error('http error ' + res.status);\n      return await res.json();\n    } catch (err) {\n      console.warn('retry', i, err.message);\n    }\n  }\n  return null;\n}\n\nasync function cancelOrder(id) {\n  await flushQueued();\n  console.log('cancelled', id);\n  return true;\n}\n\nasync function auditOrder(id) {\n  await flushQueued();\n  console.log('audited', id);\n  return true;\n}"
+      },
+      "assert": {
+        "/workspace/app.js:0": true,
+        "/workspace/app.js:1": true,
+        "/workspace/app.js:2": true,
+        "/workspace/app.js:!0": true
+      },
+      "assertCalls": [
+        {
+          "name": "edit",
+          "hit": 1,
+          "okArgs": true,
+          "min": 1
+        }
+      ],
+      "editCalls": 1,
+      "editErrors": 0,
+      "id": "O3",
+      "name": "批量：一次 edits:[3 段] 改三处",
+      "maxEditCalls": 1,
+      "artifact": "v37"
+    },
+    {
+      "case": "O3",
+      "calls": [
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js"
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 3;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        },
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/app.js",
+            "offset": 1,
+            "limit": 2000
+          },
+          "isError": false,
+          "text": "文件 /workspace/app.js：\n   1 | // order service\n   2 | const MAX_RETRY = 3;\n   3 | const TIMEOUT_MS = 8000;\n   4 | \n   5 | async function fetchOrder(id) {\n   6 |   for (let i = 0; i < MAX_RETRY; i++) {\n   7 |     try {\n   8 |       const res = await request('/api/order/' + id);\n   9 |       if (!res.ok) throw new Error('bad status ' + res.status);\n  10 |       return await res.json();\n  11 |     } catch (err) {\n  12 |       console.warn('retry', i, err.message);\n  13 |     }\n  14 |   }\n  15 |   return null;\n  16 | }\n  17 | \n  18 | async function cancelOrder(id) {\n  19 |   await flushQueued();\n  20 |   console.log('cancelled', id);\n  21 |   return true;\n  22 | }\n  23 | \n  24 | async function auditOrder(id) {\n  25 |   await flushQueued();\n  26 |   console.log('audited', id);\n  27 |   return true;\n  28 | }"
+        }
+      ],
+      "ok": false,
+      "detail": "",
+      "ms": 112,
+      "turns": 3,
+      "answer": "done",
+      "final": {
+        "/workspace/app.js": "文件 /workspace/app.js：\n// order service\nconst MAX_RETRY = 3;\nconst TIMEOUT_MS = 8000;\n\nasync function fetchOrder(id) {\n  for (let i = 0; i < MAX_RETRY; i++) {\n    try {\n      const res = await request('/api/order/' + id);\n      if (!res.ok) throw new Error('bad status ' + res.status);\n      return await res.json();\n    } catch (err) {\n      console.warn('retry', i, err.message);\n    }\n  }\n  return null;\n}\n\nasync function cancelOrder(id) {\n  await flushQueued();\n  console.log('cancelled', id);\n  return true;\n}\n\nasync function auditOrder(id) {\n  await flushQueued();\n  console.log('audited', id);\n  return true;\n}"
+      },
+      "assert": {
+        "/workspace/app.js:0": false,
+        "/workspace/app.js:1": false,
+        "/workspace/app.js:2": false,
+        "/workspace/app.js:!0": false
+      },
+      "assertCalls": [
+        {
+          "name": "edit",
+          "hit": 0,
+          "okArgs": true,
+          "min": 1
+        }
+      ],
+      "editCalls": 0,
+      "editErrors": 0,
+      "id": "O3",
+      "name": "批量：一次 edits:[3 段] 改三处",
+      "maxEditCalls": 1,
+      "artifact": "baseline"
+    }
+  ]
+}
