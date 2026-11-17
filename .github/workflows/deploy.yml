@@ -87,6 +87,9 @@ jobs:
       - name: 可视化任务清单回测（v28 · 三态/别名/去重/乱序/XSS/不默认挂载）
         run: python3 tests/todo_v28_backtest.py --js ${{ steps.mainjs.outputs.js }}
 
+      - name: 代理 TTFB 超时与客户端取消回测（v29）
+        run: python3 tests/proxy_timeout_backtest.py --src src/index.js
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci
