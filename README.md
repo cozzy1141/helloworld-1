@@ -604,3 +604,37 @@ proxy-timeout 32/32；`wrangler deploy --dry-run` 通过。
 
 **回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
 
+
+---
+
+## v34 · 工具执行超时与取消传播（工具挂死不再拖住整轮）
+
+**现象**：工具永不 resolve 时（网络挂起、沙箱 Worker 不回收、扩展工具写错 Promise），整轮 run 永久
+挂住，页面一直转圈；点「停止」也没用——`abort()` 只置了 run 的 signal，内核仍在等工具自己返回。
+
+**根因**：`Ql()` 直接 `await tool.execute(...)`，没有超时、不参与取消竞争；放弃等待后迟到 reject
+也没有被吞掉。
+
+**上游对标**（源码级）：Vercel AI SDK `timeout: { toolMs, tools: { <name>Ms } }` 且把
+`mergeAbortSignals(abortSignal, toolMs)` 传进工具；OpenAI Agents SDK `FunctionTool.timeout` 用
+`asyncio.wait_for` 竞争、默认把超时作为工具结果回填（error_as_result）；MCP TS SDK
+`DEFAULT_REQUEST_TIMEOUT_MSEC = 60_000` + signal 取消；SWE-agent 每条命令 25s timeout。
+
+**修复**（`scripts/patch_tool_timeout_v34.py`，只改 `Ql()` + 4 个 helper + 3 个工具的 `timeoutMs`）：
+- 真实执行与「超时 / 用户中止」竞争，任一先到立即释放等待，不再挂死；
+- 传给工具的 signal 由「用户中止 + 超时」合并（`AbortController` 转发），协作式工具能收到取消；
+  未配置超时时退化为直通、零额外对象；
+- 超时按可读错误回填（`isError=true`，不设 `terminate`），模型可自我纠正；连续相同超时仍由 v33 熔断兜底；
+- 逐工具 `tool.timeoutMs` 覆盖，`0` = 显式关闭；默认 300s，`window.__piToolTimeoutMs` 可覆盖并夹取
+  `[100ms, 1h]`；`window.__piToolTimeoutStats` 暴露 `count/aborted/lastTool/lastMs`。
+
+**回测**：`python3 tests/tool_timeout_backtest.py --js public/assets/index-8dc28d19dc.js --baseline-js public/assets/index-a00c660365.js`
+→ **43/43 PASS**（10 项静态 + 33 项行为）；旧产物 T1 挂死 3s 无结果、T4 无视 400ms 阈值等满 1.5s、
+T6 并行批次被一个挂死工具拖住，作为负向基线。真实 API：基线挂死 6s（烧掉 342 tokens 无产出），
+v34 按 2.5s 阈值收尾并二次请求给出终答；真实工具闭环返回 `hello-v34`。
+
+**回归**：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、multisession 15/15、
+subagent 21/21、cache 全通过、multisession-ui 23/23、catalog 全通过、todo 全通过、deploy 45/45、
+proxy-timeout 全通过、stream-idle 26/26、loop-guard 26/26；`wrangler deploy --dry-run` 通过。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/代理/流式。

@@ -1,0 +1,438 @@
+{
+ "js": "public/assets/index-a00c660365.js",
+ "baseline_js": null,
+ "passed": 16,
+ "total": 39,
+ "checks": [
+  {
+   "name": "S1 v34 版本标记存在",
+   "pass": false,
+   "detail": ""
+  },
+  {
+   "name": "S2 存在超时阈值读取函数",
+   "pass": false,
+   "detail": ""
+  },
+  {
+   "name": "S3 默认阈值 300s",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "S4 Ql 存在",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "S5 超时/中止竞争包住真实 execute",
+   "pass": false,
+   "detail": "race=-1 exec=404252"
+  },
+  {
+   "name": "S6 信号合并在 execute 调用内",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "S7 迟到拒绝被吞掉",
+   "pass": false,
+   "detail": ""
+  },
+  {
+   "name": "S8 逐工具 timeouts 覆盖",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "S9 允许 0 表示关闭（不夹取）",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "S10 关键函数未被破坏",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "T1 不再挂死（harness 未触发上限）",
+   "pass": false,
+   "detail": "True"
+  },
+  {
+   "name": "T1 超时收尾 1 次",
+   "pass": false,
+   "detail": "{'elapsed': 3001, 'requests': 1, 'toolCalls': 1, 'execStart': 1, 'execEnd': 0, 'toolErrors': 0, 'timeoutEnds': 0, 'abortEnds': 0, 'terminateFlags': 0, 'okEnds': 0, 'agentEnd': 0, 'hung': True, 'finalText': '', 'stats': None, 'sigAborted': False, 'sigAbortedAt': 0, 'unhandled': [], 'timeoutText': ''}"
+  },
+  {
+   "name": "T1 结果为错误",
+   "pass": false,
+   "detail": "0"
+  },
+  {
+   "name": "T1 错误文案含「执行超时」",
+   "pass": false,
+   "detail": ""
+  },
+  {
+   "name": "T1 不设 terminate（允许自我纠正）",
+   "pass": true,
+   "detail": "0"
+  },
+  {
+   "name": "T1 超时后继续请求（2 次）",
+   "pass": false,
+   "detail": "1"
+  },
+  {
+   "name": "T1 在 2s 内结束",
+   "pass": false,
+   "detail": "3001"
+  },
+  {
+   "name": "T1 统计可观测",
+   "pass": false,
+   "detail": "None"
+  },
+  {
+   "name": "T2 中止后 1.5s 内收尾",
+   "pass": false,
+   "detail": "3003"
+  },
+  {
+   "name": "T2 结果为「已中止」",
+   "pass": false,
+   "detail": "{'elapsed': 3003, 'requests': 1, 'toolCalls': 1, 'execStart': 1, 'execEnd': 0, 'toolErrors': 0, 'timeoutEnds': 0, 'abortEnds': 0, 'terminateFlags': 0, 'okEnds': 0, 'agentEnd': 0, 'hung': True, 'finalText': '', 'stats': None, 'sigAborted': True, 'sigAbortedAt': 301, 'unhandled': [], 'timeoutText': ''}"
+  },
+  {
+   "name": "T2 中止信号传播到工具",
+   "pass": true,
+   "detail": "True"
+  },
+  {
+   "name": "T2 不产生超时误报",
+   "pass": true,
+   "detail": "0"
+  },
+  {
+   "name": "T3 快工具正常成功",
+   "pass": true,
+   "detail": "{'elapsed': 14, 'requests': 2, 'toolCalls': 1, 'execStart': 1, 'execEnd': 1, 'toolErrors': 0, 'timeoutEnds': 0, 'abortEnds': 0, 'terminateFlags': 0, 'okEnds': 1, 'agentEnd': 1, 'hung': False, 'finalText': 'FINAL', 'stats': None, 'sigAborted': False, 'sigAbortedAt': 0, 'unhandled': [], 'timeoutText': ''}"
+  },
+  {
+   "name": "T3 正常拿到终答",
+   "pass": true,
+   "detail": "FINAL"
+  },
+  {
+   "name": "T3 未误记超时",
+   "pass": true,
+   "detail": "None"
+  },
+  {
+   "name": "T4 慢工具按阈值超时",
+   "pass": false,
+   "detail": "{'elapsed': 1508, 'requests': 2, 'toolCalls': 1, 'execStart': 1, 'execEnd': 1, 'toolErrors': 0, 'timeoutEnds': 0, 'abortEnds': 0, 'terminateFlags': 0, 'okEnds': 1, 'agentEnd': 1, 'hung': False, 'finalText': 'FINAL', 'stats': None, 'sigAborted': False, 'sigAbortedAt': 0, 'unhandled': [], 'timeoutText': ''}"
+  },
+  {
+   "name": "T4 超时生效时间接近阈值（<1.2s）",
+   "pass": false,
+   "detail": "1508"
+  },
+  {
+   "name": "T4 工具侧收到 abort 信号",
+   "pass": false,
+   "detail": "0"
+  },
+  {
+   "name": "T4 记录实际阈值",
+   "pass": false,
+   "detail": "None"
+  },
+  {
+   "name": "T5 逐工具 timeoutMs 生效（不被误杀）",
+   "pass": true,
+   "detail": "{'elapsed': 810, 'requests': 2, 'toolCalls': 1, 'execStart': 1, 'execEnd': 1, 'toolErrors': 0, 'timeoutEnds': 0, 'abortEnds': 0, 'terminateFlags': 0, 'okEnds': 1, 'agentEnd': 1, 'hung': False, 'finalText': 'FINAL', 'stats': None, 'sigAborted': False, 'sigAbortedAt': 0, 'unhandled': [], 'timeoutText': ''}"
+  },
+  {
+   "name": "T6 并行批次完整收尾（3 个结果）",
+   "pass": false,
+   "detail": "{'elapsed': 3001, 'requests': 1, 'toolCalls': 3, 'execStart': 3, 'execEnd': 2, 'toolErrors': 0, 'timeoutEnds': 0, 'abortEnds': 0, 'terminateFlags': 0, 'okEnds': 2, 'agentEnd': 0, 'hung': True, 'finalText': '', 'stats': None, 'sigAborted': False, 'sigAbortedAt': 0, 'unhandled': [], 'timeoutText': ''}"
+  },
+  {
+   "name": "T6 只有挂死那个超时",
+   "pass": false,
+   "detail": "{'elapsed': 3001, 'requests': 1, 'toolCalls': 3, 'execStart': 3, 'execEnd': 2, 'toolErrors': 0, 'timeoutEnds': 0, 'abortEnds': 0, 'terminateFlags': 0, 'okEnds': 2, 'agentEnd': 0, 'hung': True, 'finalText': '', 'stats': None, 'sigAborted': False, 'sigAbortedAt': 0, 'unhandled': [], 'timeoutText': ''}"
+  },
+  {
+   "name": "T6 批次不挂死",
+   "pass": false,
+   "detail": "3001"
+  },
+  {
+   "name": "T7 错误结果回填给模型（请求 2 次）",
+   "pass": false,
+   "detail": "1"
+  },
+  {
+   "name": "T7 模型仍能给出终答",
+   "pass": false,
+   "detail": ""
+  },
+  {
+   "name": "T8 过小阈值被抬到下限(1s)",
+   "pass": true,
+   "detail": "{'elapsed': 606, 'requests': 2, 'toolCalls': 1, 'execStart': 1, 'execEnd': 1, 'toolErrors': 0, 'timeoutEnds': 0, 'abortEnds': 0, 'terminateFlags': 0, 'okEnds': 1, 'agentEnd': 1, 'hung': False, 'finalText': 'FINAL', 'stats': None, 'sigAborted': False, 'sigAbortedAt': 0, 'unhandled': [], 'timeoutText': ''}"
+  },
+  {
+   "name": "T9 迟到抛错不产生 unhandledRejection",
+   "pass": true,
+   "detail": "[]"
+  },
+  {
+   "name": "T9 超时结果仍然只报一次",
+   "pass": false,
+   "detail": "{'elapsed': 905, 'requests': 2, 'toolCalls': 1, 'execStart': 1, 'execEnd': 1, 'toolErrors': 1, 'timeoutEnds': 0, 'abortEnds': 0, 'terminateFlags': 0, 'okEnds': 0, 'agentEnd': 1, 'hung': False, 'finalText': 'FINAL', 'stats': None, 'sigAborted': False, 'sigAbortedAt': 0, 'unhandled': [], 'timeoutText': ''}"
+  },
+  {
+   "name": "T10 timeoutMs=0 关闭超时",
+   "pass": true,
+   "detail": "{'elapsed': 706, 'requests': 2, 'toolCalls': 1, 'execStart': 1, 'execEnd': 1, 'toolErrors': 0, 'timeoutEnds': 0, 'abortEnds': 0, 'terminateFlags': 0, 'okEnds': 1, 'agentEnd': 1, 'hung': False, 'finalText': 'FINAL', 'stats': None, 'sigAborted': False, 'sigAbortedAt': 0, 'unhandled': [\"Cannot set properties of null (setting 'innerHTML')\"], 'timeoutText': ''}"
+  }
+ ],
+ "results": [
+  [
+   "T1 工具挂死",
+   {
+    "elapsed": 3001,
+    "requests": 1,
+    "toolCalls": 1,
+    "execStart": 1,
+    "execEnd": 0,
+    "toolErrors": 0,
+    "timeoutEnds": 0,
+    "abortEnds": 0,
+    "terminateFlags": 0,
+    "okEnds": 0,
+    "agentEnd": 0,
+    "hung": true,
+    "finalText": "",
+    "stats": null,
+    "sigAborted": false,
+    "sigAbortedAt": 0,
+    "unhandled": [],
+    "timeoutText": ""
+   }
+  ],
+  [
+   "T2 执行中中止",
+   {
+    "elapsed": 3003,
+    "requests": 1,
+    "toolCalls": 1,
+    "execStart": 1,
+    "execEnd": 0,
+    "toolErrors": 0,
+    "timeoutEnds": 0,
+    "abortEnds": 0,
+    "terminateFlags": 0,
+    "okEnds": 0,
+    "agentEnd": 0,
+    "hung": true,
+    "finalText": "",
+    "stats": null,
+    "sigAborted": true,
+    "sigAbortedAt": 301,
+    "unhandled": [],
+    "timeoutText": ""
+   }
+  ],
+  [
+   "T3 快工具",
+   {
+    "elapsed": 14,
+    "requests": 2,
+    "toolCalls": 1,
+    "execStart": 1,
+    "execEnd": 1,
+    "toolErrors": 0,
+    "timeoutEnds": 0,
+    "abortEnds": 0,
+    "terminateFlags": 0,
+    "okEnds": 1,
+    "agentEnd": 1,
+    "hung": false,
+    "finalText": "FINAL",
+    "stats": null,
+    "sigAborted": false,
+    "sigAbortedAt": 0,
+    "unhandled": [],
+    "timeoutText": ""
+   }
+  ],
+  [
+   "T4 慢工具超时",
+   {
+    "elapsed": 1508,
+    "requests": 2,
+    "toolCalls": 1,
+    "execStart": 1,
+    "execEnd": 1,
+    "toolErrors": 0,
+    "timeoutEnds": 0,
+    "abortEnds": 0,
+    "terminateFlags": 0,
+    "okEnds": 1,
+    "agentEnd": 1,
+    "hung": false,
+    "finalText": "FINAL",
+    "stats": null,
+    "sigAborted": false,
+    "sigAbortedAt": 0,
+    "unhandled": [],
+    "timeoutText": ""
+   }
+  ],
+  [
+   "T5 逐工具覆盖",
+   {
+    "elapsed": 810,
+    "requests": 2,
+    "toolCalls": 1,
+    "execStart": 1,
+    "execEnd": 1,
+    "toolErrors": 0,
+    "timeoutEnds": 0,
+    "abortEnds": 0,
+    "terminateFlags": 0,
+    "okEnds": 1,
+    "agentEnd": 1,
+    "hung": false,
+    "finalText": "FINAL",
+    "stats": null,
+    "sigAborted": false,
+    "sigAbortedAt": 0,
+    "unhandled": [],
+    "timeoutText": ""
+   }
+  ],
+  [
+   "T6 并行含挂死",
+   {
+    "elapsed": 3001,
+    "requests": 1,
+    "toolCalls": 3,
+    "execStart": 3,
+    "execEnd": 2,
+    "toolErrors": 0,
+    "timeoutEnds": 0,
+    "abortEnds": 0,
+    "terminateFlags": 0,
+    "okEnds": 2,
+    "agentEnd": 0,
+    "hung": true,
+    "finalText": "",
+    "stats": null,
+    "sigAborted": false,
+    "sigAbortedAt": 0,
+    "unhandled": [],
+    "timeoutText": ""
+   }
+  ],
+  [
+   "T7 超时后继续",
+   {
+    "elapsed": 3001,
+    "requests": 1,
+    "toolCalls": 1,
+    "execStart": 1,
+    "execEnd": 0,
+    "toolErrors": 0,
+    "timeoutEnds": 0,
+    "abortEnds": 0,
+    "terminateFlags": 0,
+    "okEnds": 0,
+    "agentEnd": 0,
+    "hung": true,
+    "finalText": "",
+    "stats": null,
+    "sigAborted": false,
+    "sigAbortedAt": 0,
+    "unhandled": [],
+    "timeoutText": ""
+   }
+  ],
+  [
+   "T8 阈值夹取",
+   {
+    "elapsed": 606,
+    "requests": 2,
+    "toolCalls": 1,
+    "execStart": 1,
+    "execEnd": 1,
+    "toolErrors": 0,
+    "timeoutEnds": 0,
+    "abortEnds": 0,
+    "terminateFlags": 0,
+    "okEnds": 1,
+    "agentEnd": 1,
+    "hung": false,
+    "finalText": "FINAL",
+    "stats": null,
+    "sigAborted": false,
+    "sigAbortedAt": 0,
+    "unhandled": [],
+    "timeoutText": ""
+   }
+  ],
+  [
+   "T9 迟到抛错",
+   {
+    "elapsed": 905,
+    "requests": 2,
+    "toolCalls": 1,
+    "execStart": 1,
+    "execEnd": 1,
+    "toolErrors": 1,
+    "timeoutEnds": 0,
+    "abortEnds": 0,
+    "terminateFlags": 0,
+    "okEnds": 0,
+    "agentEnd": 1,
+    "hung": false,
+    "finalText": "FINAL",
+    "stats": null,
+    "sigAborted": false,
+    "sigAbortedAt": 0,
+    "unhandled": [],
+    "timeoutText": ""
+   }
+  ],
+  [
+   "T10 显式豁免",
+   {
+    "elapsed": 706,
+    "requests": 2,
+    "toolCalls": 1,
+    "execStart": 1,
+    "execEnd": 1,
+    "toolErrors": 0,
+    "timeoutEnds": 0,
+    "abortEnds": 0,
+    "terminateFlags": 0,
+    "okEnds": 1,
+    "agentEnd": 1,
+    "hung": false,
+    "finalText": "FINAL",
+    "stats": null,
+    "sigAborted": false,
+    "sigAbortedAt": 0,
+    "unhandled": [
+     "Cannot set properties of null (setting 'innerHTML')"
+    ],
+    "timeoutText": ""
+   }
+  ]
+ ],
+ "baseline": {}
+}

@@ -96,6 +96,9 @@ jobs:
       - name: 工具循环熔断回测（v33）
         run: python3 tests/loop_guard_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/loop-guard-v33
 
+      - name: 工具执行超时与取消传播回测（v34）
+        run: python3 tests/tool_timeout_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/tool-timeout-v34
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci
