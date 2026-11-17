@@ -550,3 +550,28 @@ execute 回显、set/get/subscribe/setFactory、乱序保护、不默认挂载�
 multisession 15/15、subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11。
 
 **最终产物**：`index-104b65a7f1.js`（由 `index-bce50394f8.js` 增量生成）。
+
+---
+
+## v29 · /api/proxy 首字节超时 + 客户端断连取消
+
+**现象**：模型请求与 `crawl` 都走同源 `POST /api/proxy`，但 Worker 侧 `fetch` 既没有超时、也没有把
+客户端断连传给上游。上游 TCP 建连后迟迟不回响应头时，前端只能自己 45s 硬中止；用户点「停止」/
+关页后，浏览器已放弃，Worker 仍在等一个没人要的响应（白耗子请求与执行时间）。
+
+**修复**（`src/index.js`，只改代理生命周期，不碰业务语义）：
+- **TTFB 超时**：新增 `PROXY_TTFB_TIMEOUT_MS`（默认 `30000`，夹取 `[1000,120000]`）。计时器只覆盖
+  「发请求 → 收到响应头」；`fetch` 一返回就 `clearTimeout`，**不限制后续 body 流式传输**，长回答不会被腰斩。
+- **客户端取消**：把 `request.signal` 桥接到上游 `AbortController`；请求结束/失败时移除监听，避免泄漏。
+- **可区分错误**：上游超时 → `504 {"error":{"message":"upstream timeout after 30000ms"}}`；
+  客户端先断 → `499 client closed request`；其他网络错误仍为 `502`。日志分别记 warn/error，带 `timeout_ms`。
+- **不重试**：代理保持透明，重试仍由前端 `__piRetryCfg` 统一负责，避免两层重试放大流量与重复副作用。
+
+**可观测**：日志台可查 `kind=proxy`、`msg=upstream ttfb timeout` / `client aborted`，`status=504/499`。
+
+**回测**：`python3 tests/proxy_timeout_backtest.py --src src/index.js` → **32/32 行为回放 + 7 项静态校验全 PASS**
+（正常透传、卡住 1s→504、断连 60ms→499、预中止、响应头后慢 body 仍读完、网络错误只请求 1 次、
+配置夹取）。CI 已接入。
+
+**回滚**：`git revert <commit>` 即可；未改 `wrangler.toml`、未改前端产物、未改依赖。
+
