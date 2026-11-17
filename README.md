@@ -575,3 +575,32 @@ multisession 15/15、subagent 21/21、cache 9/9、multisession-ui 23/23、catalo
 
 **回滚**：`git revert <commit>` 即可；未改 `wrangler.toml`、未改前端产物、未改依赖。
 
+---
+
+## v32 · 流式 body 空闲看门狗（SSE 半开连接不再无限转圈）
+
+**现象**：上游返回首字节后如果连接半开/静默（TCP 未断开、`reader.read()` 永不 resolve），页面会一直
+显示“正在思考”，用户只能手动停止；45s 定时器在**首字节到达时就被清掉**，实际只保护了 TTFB。
+
+**根因**：`Eg()` 里 `const P=setTimeout(...,vg)`，`ha()` 的进度回调是 `() => clearTimeout(P)`；
+首 chunk 后定时器消失，后续 body 不再有任何空闲超时。旧超时分支还把“超时 + 已有内容”误判成
+用户 abort（保留半截回答），把“超时 + 无内容”降级成非流式重发（双请求）。
+
+**修复**（`scripts/patch_stream_idle_v32.py`，4 个唯一锚点，只改流式生命周期）：
+- 每个 chunk 到达后**重新计时**：`P && clearTimeout(P); P = setTimeout(..., idle)`，默认仍为 45s；
+  可用 `window.__piStreamIdleMs` 覆盖，夹取 `[250, 300000]`。
+- `ha()` 暴露同一个 `ni()` 的 `emitError`，超时错误与已流出文本落在同一条 assistant 消息。
+- 超时统一走显式 `error` 终态：保留已收到的部分内容，**不**降级非流式、**不**重发、**不**提交残缺工具参数；
+  用户主动 abort 仍为 `aborted`。首字节前静默文案为“响应超时”，首字节后为“响应流空闲超时”。
+
+**回测**：`python3 tests/stream_idle_backtest.py --js public/assets/index-b6279fe4db.js --out reports/stream-idle-backtest-v32`
+→ **26/26 PASS**（真实 Node HTTP/1.1 socket：完整流、分片流、首字节后静默、工具参数静默、首字节前静默、
+用户 abort、阈值夹取 + 8 项静态检查）。旧产物同一 T3 用例 4s 仍未结束，作为负向基线。
+真实 API（deepseek-flash）9 类场景通过，长上下文 28019 tokens、两步工具闭环、usage/cache 字段正常。
+
+**回归**：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、multisession 15/15、
+subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11、todo 30/30、deploy 45/45、
+proxy-timeout 32/32；`wrangler deploy --dry-run` 通过。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
+
