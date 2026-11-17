@@ -653,3 +653,47 @@ subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11、todo 30/30�
 proxy-timeout 32/32；`wrangler deploy --dry-run` + catalog 2311 models + 主 JS 引用一致性通过。
 
 **回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
+
+## v38 · grep/find 检索工具升级（上下文 / 输出模式 / 分页 / 长行窗口 / 正则安全）
+
+**问题（真实产物 + 真实端点基线，不是纸面推断）**：`grep` 只回 `路径:行号: 行`。
+- 问「每处调用在哪个函数」时没有上下文行，模型只能再 `grep` 一次函数定义（基线 3 请求 / 2 次 grep），
+  而 Claude Code `Grep` 支持 `-A/-B/-C`、Cline `search_files` 先用 `file_pattern` 收窄文件集。
+- 命中 300 条时仍硬截断在 200 条且不可分页。基线问「一共多少处 TODO」，模型答 **200**（实际 300）。
+- 命中行只 `slice(0,300)`，长行命中在 15000 字符处时模型只看到 300 个 `x`，基线明确回答
+  「拿不到 SECRET_TOKEN 的值」；也没有任何省略标记。
+- 没有 `files/count` 输出模式，只想问「哪些文件包含 apiKey」也要灌全部命中行
+  （基线 `prompt_tokens=6309`，count 模式 `2962`）。
+- 正则直接在主线程 `new RegExp(pattern)` 同步执行：`(a|a)*$` 在 29 字符行上实测 **43 秒**，
+  整页 UI 冻结且无法取消；非法正则（模型常写 `console.log(`）只报错不降级。
+
+**改动**（只碰 `grep`/`find` 两个工具 + 新增 `__piGrepV38*` helper；默认参数逐字节不变）：
+- `grep` 新增 `context`（0–10；匹配 `path:line:`、上下文 `path-line-`、分组 `--`）、
+  `outputMode=content|files|count`、`limit`（1–500，默认 200）/`offset` 分页（尾部给
+  `total`/文件数/`nextOffset`）、`glob` 路径过滤。
+- 长行按命中位置取 300 字符窗口，前后标 `…` / `…(+N 字符)`，不再静默截断。
+- 正则安全：编译失败→字面量降级（`literal=true` + note）；嵌套量词/重叠分支/多个 `.*` 串联
+  → 直接拒绝并给修改建议，`allowComplexRegex=true` 可显式放行；扫描总量 8M 字符预算。
+- `find` 新增 `limit`（默认 200）/`offset` + `total`/`nextOffset`，避免一次灌入数千行路径。
+
+**回测**：`python3 tests/grep_backtest.py --js public/assets/index-12fa006187.js --baseline-js public/assets/index-d174332543.js --out reports/grep-v38`
+→ **72/72 PASS**（11 静态 + 61 行为；真实产物 `ig()` + 最小 IndexedDB）：
+默认输出与旧产物逐字节一致、上下文/区间合并、files/count/glob、300 条第 201–205 条分页、
+长行窗口、非法正则降级、4 类危险正则拒绝（旧产物 8s 超时 = 冻结）、find 分页、schema。
+旧产物负向基线：忽略 `context/offset/outputMode`、长行看不到值、`find` 不分页。
+
+**真实端点**（deepseek-flash，真实 `Um` 循环 + 真实工具；`tests/live_grep_e2e.py`）：
+
+| 场景 | 旧产物 | 本版 |
+|---|---|---|
+| 每处 calculateDiscount 在哪个函数 | 3 请求 / 2 次 grep，二次 grep 猜函数定义 | 2 请求 / 1 次 grep `context:2`，答对 |
+| 300 条 TODO 总数 | 答 **200**（被截断） | `outputMode=count` → 答 **300** |
+| 15000 字符处长行取 SECRET_TOKEN | 明确回答「拿不到值」 | 1 次 grep 直接答 `abc123` |
+| 哪些文件包含 apiKey | 返回全部命中行（含技能文档） | `outputMode=files` 只回文件名 |
+
+**回归**：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、multisession 15/15、
+subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11、todo 30/30、stream-idle 26/26、
+proxy-timeout 32/32、read-paging 45/45、edit 75/75、deploy 45/45；`wrangler deploy --dry-run` 通过；
+场景矩阵 `live_matrix_v36.py` **15/15**。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。

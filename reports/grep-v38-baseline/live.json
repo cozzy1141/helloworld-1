@@ -1,0 +1,223 @@
+{
+  "passed": 0,
+  "total": 4,
+  "rows": [
+    {
+      "case": "G1-context",
+      "calls": [
+        {
+          "name": "grep",
+          "args": {
+            "pattern": "calculateDiscount",
+            "path": "/workspace/pricing.js"
+          },
+          "isError": false,
+          "text": "/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\n/workspace/pricing.js:10:   const total = calculateDiscount(lines, 0.2);"
+        },
+        {
+          "name": "grep",
+          "args": {
+            "pattern": "function\\s+\\w+|=>\\s*\\{|^\\s*\\w+\\s*\\(.*\\)\\s*\\{",
+            "path": "/workspace/pricing.js"
+          },
+          "isError": false,
+          "text": "/workspace/pricing.js:2: function applyCoupon(cart) {\n/workspace/pricing.js:8: function renderCart(cart) {"
+        }
+      ],
+      "ok": false,
+      "detail": "{\"assert\":{\"answer:applyCoupon\":true,\"answer:renderCart\":true},\"calls\":[{\"name\":\"grep\",\"hit\":2,\"okArgs\":false,\"okValue\":true,\"min\":1}],\"toolCalls\":2,\"maxCalls\":2}",
+      "ms": 5359,
+      "turns": 3,
+      "requests": 3,
+      "usage": [
+        {
+          "input": 2423,
+          "output": 59,
+          "total": 2482,
+          "cost": 0
+        },
+        {
+          "input": 2537,
+          "output": 83,
+          "total": 2620,
+          "cost": 0
+        },
+        {
+          "input": 2664,
+          "output": 98,
+          "total": 2762,
+          "cost": 0
+        }
+      ],
+      "answer": "grep 结果（共 2 处调用）：\n\n| 行号 | 内容 | 所在函数 |\n|---|---|---|\n| 4 | `const off = calculateDiscount(base, 0.1);` | `applyCoupon`（第 2 行定义） |\n| 10 | `const total = calculateDiscount(lines, 0.2);` | `renderCart`（第 8 行定义） |\n\napplyCoupon,renderCart",
+      "assert": {
+        "answer:applyCoupon": true,
+        "answer:renderCart": true
+      },
+      "assertCalls": [
+        {
+          "name": "grep",
+          "hit": 2,
+          "okArgs": false,
+          "okValue": true,
+          "min": 1
+        }
+      ],
+      "assertCallsOk": false,
+      "toolCalls": 2,
+      "maxCallsOk": true,
+      "prompt": "用 grep 找出 /workspace/pricing.js 中所有调用 calculateDiscount 的位置，并告诉我每处所在的函数名。不要用 read，也不要修改文件。最后一行用「函数名1,函数名2」的格式回答。"
+    },
+    {
+      "case": "G2-count",
+      "calls": [
+        {
+          "name": "grep",
+          "args": {
+            "pattern": "TODO",
+            "path": "/workspace/big.txt",
+            "caseSensitive": true
+          },
+          "isError": false,
+          "text": "/workspace/big.txt:1: ROW-0001 TODO payload 1\n/workspace/big.txt:2: ROW-0002 TODO payload 2\n/workspace/big.txt:3: ROW-0003 TODO payload 3\n/workspace/big.txt:4: ROW-0004 TODO payload 4\n/workspace/big.txt:5: ROW-0005 TODO payload 5\n/workspace/big.txt:6: ROW-0006 TODO payload 6\n/workspace/big.txt:7: ROW-0007 TODO payload 7\n/workspace/big.txt:8: ROW-0008 TODO payload 8\n/workspace/big.txt:9: ROW-0009 T"
+        }
+      ],
+      "ok": false,
+      "detail": "{\"assert\":{\"answer:300\":false},\"calls\":[{\"name\":\"grep\",\"hit\":1,\"okArgs\":true,\"okValue\":false,\"min\":1}],\"toolCalls\":1,\"maxCalls\":2}",
+      "ms": 3500,
+      "turns": 2,
+      "requests": 2,
+      "usage": [
+        {
+          "input": 2403,
+          "output": 76,
+          "total": 2479,
+          "cost": 0
+        },
+        {
+          "input": 6309,
+          "output": 1,
+          "total": 6310,
+          "cost": 0
+        }
+      ],
+      "answer": "200",
+      "assert": {
+        "answer:300": false
+      },
+      "assertCalls": [
+        {
+          "name": "grep",
+          "hit": 1,
+          "okArgs": true,
+          "okValue": false,
+          "min": 1
+        }
+      ],
+      "assertCallsOk": false,
+      "toolCalls": 1,
+      "maxCallsOk": true,
+      "prompt": "用 grep 统计 /workspace/big.txt 中 TODO 一共出现多少处，只回一个数字。不要用 read 或 shell。"
+    },
+    {
+      "case": "G3-longline",
+      "calls": [
+        {
+          "name": "grep",
+          "args": {
+            "pattern": "SECRET_TOKEN",
+            "path": "/workspace/min.js"
+          },
+          "isError": false,
+          "text": "/workspace/min.js:1: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      ],
+      "ok": false,
+      "detail": "{\"assert\":{\"answer:abc123\":false},\"calls\":[{\"name\":\"grep\",\"hit\":1,\"okArgs\":true,\"okValue\":true,\"min\":1}],\"toolCalls\":1,\"maxCalls\":2}",
+      "ms": 3770,
+      "turns": 2,
+      "requests": 2,
+      "usage": [
+        {
+          "input": 2406,
+          "output": 59,
+          "total": 2465,
+          "cost": 0
+        },
+        {
+          "input": 2523,
+          "output": 114,
+          "total": 2637,
+          "cost": 0
+        }
+      ],
+      "answer": "grep 命中了，但返回的这一行内容被替换成了一长串 `x`（整行都是 x，没有可读的 token 值），所以拿不到 SECRET_TOKEN 的实际值。\n\n可能的原因：该文件被脱敏/占位处理，或整行过长被截断成掩码。在不使用 read 或 shell 的前提下，我无法进一步展开这一行。如果你允许，我可以用 read 读取 /workspace/min.js 的第 1 行（或指定 offset/limit）来确认原始内容。",
+      "assert": {
+        "answer:abc123": false
+      },
+      "assertCalls": [
+        {
+          "name": "grep",
+          "hit": 1,
+          "okArgs": true,
+          "okValue": true,
+          "min": 1
+        }
+      ],
+      "assertCallsOk": true,
+      "toolCalls": 1,
+      "maxCallsOk": true,
+      "prompt": "用 grep 在 /workspace/min.js 中找到 SECRET_TOKEN 的值，原样回给我（不要省略引号）。不要用 read 或 shell。"
+    },
+    {
+      "case": "G4-files",
+      "calls": [
+        {
+          "name": "grep",
+          "args": {
+            "pattern": "apiKey"
+          },
+          "isError": false,
+          "text": "/workspace/config.json:2:   \"apiKey\": \"k3\",\n/workspace/keys.js:1: const apiKey = 'k1';\n/workspace/keys.js:2: const apiKey2 = 'k2';\n/skills/one-agent-extension/references/builtin-handlers.md:45: ## Bail 点（beforeToolCall / getApiKey）\n/skills/one-agent-extension/references/builtin-handlers.md:51: | `api-key` | `key` | `{ apiKey: opts.key \\|\\| \"\" }`（仅 `getApiKey`） |\n/skills/one-agent-extension/referen"
+        }
+      ],
+      "ok": false,
+      "detail": "{\"assert\":{\"answer:keys.js\":true,\"answer:config.json\":true},\"calls\":[{\"name\":\"grep\",\"hit\":1,\"okArgs\":true,\"okValue\":false,\"min\":1}],\"toolCalls\":1,\"maxCalls\":2}",
+      "ms": 3581,
+      "turns": 2,
+      "requests": 2,
+      "usage": [
+        {
+          "input": 2391,
+          "output": 38,
+          "total": 2429,
+          "cost": 0
+        },
+        {
+          "input": 2773,
+          "output": 123,
+          "total": 2896,
+          "cost": 0
+        }
+      ],
+      "answer": "包含 `apiKey` 的文件：\n\n- `/workspace/config.json`\n- `/workspace/keys.js`\n- `/skills/one-agent-extension/references/builtin-handlers.md`\n- `/skills/one-agent-extension/references/hook-points.md`\n- `/skills/one-agent-extension/scripts/validate_manifest.py`\n- `/skills/web-crawler/SKILL.md`\n\n其中真正存放密钥值的是 `config.json` 和 `keys.js`；其余 4 个是技能文档/脚本，只是提到 `apiKey` 这个字段名。",
+      "assert": {
+        "answer:keys.js": true,
+        "answer:config.json": true
+      },
+      "assertCalls": [
+        {
+          "name": "grep",
+          "hit": 1,
+          "okArgs": true,
+          "okValue": false,
+          "min": 1
+        }
+      ],
+      "assertCallsOk": false,
+      "toolCalls": 1,
+      "maxCallsOk": true,
+      "prompt": "哪些文件包含 apiKey？只列文件名，不要读文件内容，也不要用 read。"
+    }
+  ]
+}

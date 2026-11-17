@@ -1,0 +1,210 @@
+{
+  "passed": 4,
+  "total": 4,
+  "rows": [
+    {
+      "case": "G1-context",
+      "calls": [
+        {
+          "name": "grep",
+          "args": {
+            "pattern": "calculateDiscount",
+            "path": "/workspace/pricing.js",
+            "context": 2
+          },
+          "isError": false,
+          "text": "/workspace/pricing.js-2- function applyCoupon(cart) {\n/workspace/pricing.js-3-   const base = cart.total;\n/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\n/workspace/pricing.js-5-   return base - off;\n/workspace/pricing.js-6- }\n--\n/workspace/pricing.js-8- function renderCart(cart) {\n/workspace/pricing.js-9-   const lines = cart.items;\n/workspace/pricing.js:10:   const total = c"
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 3270,
+      "turns": 2,
+      "requests": 2,
+      "usage": [
+        {
+          "input": 2870,
+          "output": 75,
+          "total": 2945,
+          "cost": 0
+        },
+        {
+          "input": 3114,
+          "output": 113,
+          "total": 3227,
+          "cost": 0
+        }
+      ],
+      "answer": "grep 结果（`/workspace/pricing.js`，共 2 处调用）：\n\n| 行号 | 调用 | 所在函数 |\n|---|---|---|\n| 4 | `const off = calculateDiscount(base, 0.1);` | `applyCoupon(cart)` |\n| 10 | `const total = calculateDiscount(lines, 0.2);` | `renderCart(cart)` |\n\n两处都是直接调用，没有其他引用（如定义处或注释中的提及）。\n\napplyCoupon,renderCart",
+      "assert": {
+        "answer:applyCoupon": true,
+        "answer:renderCart": true
+      },
+      "assertCalls": [
+        {
+          "name": "grep",
+          "hit": 1,
+          "okArgs": true,
+          "okValue": true,
+          "min": 1
+        }
+      ],
+      "assertCallsOk": true,
+      "toolCalls": 1,
+      "maxCallsOk": true,
+      "prompt": "用 grep 找出 /workspace/pricing.js 中所有调用 calculateDiscount 的位置，并告诉我每处所在的函数名。不要用 read，也不要修改文件。最后一行用「函数名1,函数名2」的格式回答。"
+    },
+    {
+      "case": "G2-count",
+      "calls": [
+        {
+          "name": "grep",
+          "args": {
+            "pattern": "TODO",
+            "path": "/workspace/big.txt",
+            "outputMode": "count"
+          },
+          "isError": false,
+          "text": "/workspace/big.txt: 300 处\n…(合计 300 处命中 / 1 个文件)"
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 3008,
+      "turns": 2,
+      "requests": 2,
+      "usage": [
+        {
+          "input": 2850,
+          "output": 75,
+          "total": 2925,
+          "cost": 0
+        },
+        {
+          "input": 2962,
+          "output": 1,
+          "total": 2963,
+          "cost": 0
+        }
+      ],
+      "answer": "300",
+      "assert": {
+        "answer:300": true
+      },
+      "assertCalls": [
+        {
+          "name": "grep",
+          "hit": 1,
+          "okArgs": true,
+          "okValue": true,
+          "min": 1
+        }
+      ],
+      "assertCallsOk": true,
+      "toolCalls": 1,
+      "maxCallsOk": true,
+      "prompt": "用 grep 统计 /workspace/big.txt 中 TODO 一共出现多少处，只回一个数字。不要用 read 或 shell。"
+    },
+    {
+      "case": "G3-longline",
+      "calls": [
+        {
+          "name": "grep",
+          "args": {
+            "pattern": "SECRET_TOKEN",
+            "path": "/workspace/min.js"
+          },
+          "isError": false,
+          "text": "/workspace/min.js:1: …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxSECRET_TOKEN='abc123' yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy…(+3842 字符)"
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 3699,
+      "turns": 2,
+      "requests": 2,
+      "usage": [
+        {
+          "input": 2853,
+          "output": 59,
+          "total": 2912,
+          "cost": 0
+        },
+        {
+          "input": 3001,
+          "output": 43,
+          "total": 3044,
+          "cost": 0
+        }
+      ],
+      "answer": "SECRET_TOKEN 的值是：\n\n```\n'abc123'\n```\n\n（来自 `/workspace/min.js:1`，原文为 `SECRET_TOKEN='abc123'`，单引号原样保留。）",
+      "assert": {
+        "answer:abc123": true
+      },
+      "assertCalls": [
+        {
+          "name": "grep",
+          "hit": 1,
+          "okArgs": true,
+          "okValue": true,
+          "min": 1
+        }
+      ],
+      "assertCallsOk": true,
+      "toolCalls": 1,
+      "maxCallsOk": true,
+      "prompt": "用 grep 在 /workspace/min.js 中找到 SECRET_TOKEN 的值，原样回给我（不要省略引号）。不要用 read 或 shell。"
+    },
+    {
+      "case": "G4-files",
+      "calls": [
+        {
+          "name": "grep",
+          "args": {
+            "pattern": "apiKey",
+            "outputMode": "files"
+          },
+          "isError": false,
+          "text": "/workspace/config.json  ·  1 处命中\n/workspace/keys.js  ·  2 处命中\n/skills/one-agent-extension/references/builtin-handlers.md  ·  2 处命中\n/skills/one-agent-extension/references/hook-points.md  ·  2 处命中\n/skills/one-agent-extension/scripts/validate_manifest.py  ·  1 处命中\n/skills/web-crawler/SKILL.md  ·  1 处命中\n…(合计 9 处命中 / 6 个文件)"
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 3991,
+      "turns": 2,
+      "requests": 2,
+      "usage": [
+        {
+          "input": 2838,
+          "output": 55,
+          "total": 2893,
+          "cost": 0
+        },
+        {
+          "input": 3034,
+          "output": 108,
+          "total": 3142,
+          "cost": 0
+        }
+      ],
+      "answer": "包含 `apiKey` 的文件（共 6 个）：\n\n- /workspace/config.json\n- /workspace/keys.js\n- /skills/one-agent-extension/references/builtin-handlers.md\n- /skills/one-agent-extension/references/hook-points.md\n- /skills/one-agent-extension/scripts/validate_manifest.py\n- /skills/web-crawler/SKILL.md\n\n其中前两个位于你的工作区，后四个是共享的只读技能文件。",
+      "assert": {
+        "answer:keys.js": true,
+        "answer:config.json": true
+      },
+      "assertCalls": [
+        {
+          "name": "grep",
+          "hit": 1,
+          "okArgs": true,
+          "okValue": true,
+          "min": 1
+        }
+      ],
+      "assertCallsOk": true,
+      "toolCalls": 1,
+      "maxCallsOk": true,
+      "prompt": "哪些文件包含 apiKey？只列文件名，不要读文件内容，也不要用 read。"
+    }
+  ]
+}
