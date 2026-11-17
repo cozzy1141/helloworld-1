@@ -604,3 +604,52 @@ proxy-timeout 32/32；`wrangler deploy --dry-run` 通过。
 
 **回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
 
+
+## v36 · read 分页（大文件可寻址读取）
+
+**现象**：让 agent 读日志/大文件的尾部，它只能看到开头。> 60000 字符的文件，`read` 在 6e4 处
+硬截断并只回一句「…(已截断)」——不告诉模型文件有多少行、截断在第几行，也没有任何续读入口。
+叠加默认开启的 context-budget（`maxToolChars=5000`）投影截断，模型实际只能看到文件开头几 KB。
+
+**根因**：`read` 工具参数只有 `path`；执行体 `T.content.length > 6e4 ? slice(0,6e4) : ...`，
+截断是终态而非可续读状态。模型侧的替代手段只有 `grep`（要能猜到正则）或 `shell`
+（浏览器 Pyodide，代价高、单次 90s），对「读第 4900-4910 行」「最后一行是什么」这类请求没有稳定解法。
+
+**上游对标**：Claude Code `Read` 有 `offset`/`limit`（默认 2000 行，截断时提示续读）；OpenAI Codex CLI
+`read_file` 为行窗口；Aider `/read` 按 token 预算切片；SWE-agent `open` 带行窗口 + "view next lines"。
+四者都把「截断」设计成**可继续的状态**，one-agent 之前是终止状态。
+
+**修复**（`scripts/patch_read_paging_v36.py`，只改 `read` 工具 + 2 个 helper）：
+- 新增可选 `offset`（1 起行号）/ `limit`（默认 400 行，夹取 `[1,2000]`）；行号用**文件绝对行号**，
+  与默认路径同一格式（`padStart(4)` 空格对齐），续读后模型引用的行号不漂移。
+- 单次返回受 60000 字符上限约束；截断时追加 `…(本段 a-b 行，共 N 行；用 offset=<next> 继续读取)`。
+- 默认路径（不传 `offset`/`limit`）行为不变；只有在真的发生 60000 字符截断时，才把原来的
+  「…(已截断)」换成带 `offset=<next>` 的可执行提示；单行超长时明确说明「无法整行返回」。
+- `details` 增加 `totalLines/startLine/endLine/truncated/nextOffset`（UI/日志可核对）。
+- 参数容错：`offset` 0/负数/NaN → 1；`limit` 0/负数/NaN → 默认 400；`limit>2000` → 2000；
+  `offset` 越界 → 明确提示而非报错；空文件 → `(空文件)`。
+
+**回测**：`python3 tests/read_paging_backtest.py --js public/assets/index-<hash>.js --baseline-js public/assets/index-b6279fe4db.js`
+→ **45/45 PASS**（真实产物 + 真实 `ig()` 工具 + 最小 IndexedDB，跑真实 write→IndexedDB→read 链路）：
+默认路径与旧产物**逐字节一致**、绝对行号、循环分页**无损还原 5000 行**、越界/空文件/emoji/CRLF/超长单行、
+60000 字符上限、`details` 元数据、schema 暴露 `offset/limit`，外加 10 项静态检查。
+负向基线：旧产物同一 192KB 文件带 `offset` 仍返回开头 60000 字符（参数被静默忽略）。
+
+**真实端点**（`tests/live_read_paging_e2e.py`，deepseek-flash，真实 `Um` 循环 + 真实工具，每行带不可推断 token）：
+
+| 场景 | 旧产物 | 本版 |
+|---|---|---|
+| 读第 4900-4910 行并答第 4905 行 id | 2 轮，`read` 无 offset，答错 | 2 轮，`read{offset:4900,limit:11}`，答对，2.8s |
+| 总行数 + 最后一行 id | 2 轮，模型自述「被截断，无法确认」 | 3 轮，`read{limit:1}` 拿 totalLines → `read{offset:4995,limit:10}`，答对 |
+| 前 3 行 | 通过 | 通过，`read{limit:3}` |
+| 读第 4800-4900 行并答第 4850 行 | 5 轮 20.6s，退回 shell/grep | 2 轮 3.3s，`read{offset:4800,limit:101}` |
+
+**场景矩阵**：`python3 tests/live_matrix_v36.py --js ...` → **15/15 PASS**（真实端点：基础对话、流式 SSE、
+工具调用带 offset/limit、长上下文、401/400/未知模型、并发 3 路、多步工具回灌、usage 字段；
+真实产物 + 本机 mock：429+Retry-After 重试成功、连续 500 重试上限、非 JSON 响应归一化、首字节前静默快速失败）。
+
+**回归**：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、multisession 15/15、
+subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11、todo 30/30、stream-idle 26/26、
+proxy-timeout 32/32；`wrangler deploy --dry-run` + catalog 2311 models + 主 JS 引用一致性通过。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。

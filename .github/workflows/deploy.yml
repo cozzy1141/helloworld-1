@@ -93,6 +93,9 @@ jobs:
       - name: 流式 body 空闲看门狗回测（v32）
         run: python3 tests/stream_idle_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/stream-idle-backtest-v32
 
+      - name: read 分页回测（v36 · offset/limit/续读提示/无损还原）
+        run: python3 tests/read_paging_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/read-paging-backtest-v36
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci
