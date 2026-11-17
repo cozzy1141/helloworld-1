@@ -21,7 +21,7 @@
 cp src/index.js /tmp/oa-index.mjs && node --check /tmp/oa-index.mjs
 npx wrangler deploy --dry-run --outdir /tmp/dryrun-v29-final
 python3 tests/proxy_timeout_backtest.py --src src/index.js
-# 原有 11 套回测
+# 原有 12 套回测（CI 11 套 + deploy 45/45）
 python3 tests/hook_backtest.py --js public/assets/index-104b65a7f1.js --out /tmp/f-hook
 python3 tests/ext_conflict_backtest.py --js public/assets/index-104b65a7f1.js --out /tmp/f-ext
 python3 tests/delivery_check_backtest.py --js public/assets/index-104b65a7f1.js --out /tmp/f-delivery
