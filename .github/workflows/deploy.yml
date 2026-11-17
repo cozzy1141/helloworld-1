@@ -93,6 +93,9 @@ jobs:
       - name: 流式 body 空闲看门狗回测（v32）
         run: python3 tests/stream_idle_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/stream-idle-backtest-v32
 
+      - name: 工具循环熔断回测（v33）
+        run: python3 tests/loop_guard_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/loop-guard-v33
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

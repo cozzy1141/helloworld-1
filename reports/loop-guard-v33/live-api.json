@@ -1,0 +1,69 @@
+{
+  "out": [
+    {
+      "label": "sequential-3-reads",
+      "elapsed": 5984,
+      "error": null,
+      "requests": 4,
+      "exec": 3,
+      "blocked": 0,
+      "blockedTerminate": 0,
+      "toolNames": [
+        "read",
+        "read",
+        "read"
+      ],
+      "agentEnd": 1,
+      "finalText": "ANSWER=triangle-7319",
+      "usage": {
+        "input": 519,
+        "output": 6,
+        "totalTokens": 525,
+        "cost": 0,
+        "cacheRead": 384,
+        "cacheWrite": 0,
+        "reasoning": 0
+      },
+      "stats": {
+        "tool": "read",
+        "repeats": 1,
+        "blocked": false,
+        "blocks": 0,
+        "terminated": false,
+        "at": 1794950151913
+      }
+    },
+    {
+      "label": "parallel-2-reads",
+      "elapsed": 4128,
+      "error": null,
+      "requests": 2,
+      "exec": 2,
+      "blocked": 0,
+      "blockedTerminate": 0,
+      "toolNames": [
+        "read",
+        "read"
+      ],
+      "agentEnd": 1,
+      "finalText": "Both files read:\n\n- **/workspace/a.txt**: `alpha`\n- **/workspace/b.txt**: `beta`",
+      "usage": {
+        "input": 405,
+        "output": 26,
+        "totalTokens": 431,
+        "cost": 0,
+        "cacheRead": 256,
+        "cacheWrite": 0,
+        "reasoning": 0
+      },
+      "stats": {
+        "tool": "read",
+        "repeats": 1,
+        "blocked": false,
+        "blocks": 0,
+        "terminated": false,
+        "at": 1794950155206
+      }
+    }
+  ]
+}
