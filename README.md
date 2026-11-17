@@ -638,3 +638,52 @@ subagent 21/21、cache 全通过、multisession-ui 23/23、catalog 全通过、t
 proxy-timeout 全通过、stream-idle 26/26、loop-guard 26/26；`wrangler deploy --dry-run` 通过。
 
 **回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/代理/流式。
+
+## v35 · 流式实时渲染回调隔离（页面渲染异常不再中断网络流）
+
+**现象**：切视图 / 会话切走 / 页面卸载时，正在流式的回答会「清空重来」或界面永久停在
+「正在生成」，且同一轮在服务端账单上出现 **2 次上游请求**。v32 复核时已记录该缺口
+（`window.__piLive` 抛 `TypeError: ... reading 'sessions'`），本轮补上复现与修复。
+
+**根因**：`ha()` 的 `push` 回调内联执行 `i && window.__piLive && window.__piLive(h)`。
+`__piLive` 走 `__ensureStream()` → `E("#conversation")`（`document.querySelector`）→
+`.querySelector(".message-list")`，容器不在文档里时直接抛 `TypeError`。异常沿 `push` 冒泡：
+- 落到 `Ps()` 的 catch → `state=error`（非 terminal）→ `Eg()` 降级成非流式**再请求一次**，
+  已流出文本/工具参数被丢弃，token 双倍；
+- 若 `error` 事件再次触发抛错（`push` 在 `Ps` 的 catch 里又执行一次），异常直接冲出
+  `Ps/ha`，`Eg()` 的 async IIFE 变成 `unhandledRejection`，返回给调用方的事件队列再也收不到
+  `done` → 界面永久转圈（真实 API 复现：20s 未结束、`agent_end=0`、2 条未捕获 rejection）。
+- `window.__piLive` 被别处改成 truthy 非函数时同样直接抛，用户看到空回复。
+
+**上游对标**（源码级）：vercel/ai `packages/ai/src/util/notify.ts` 对每个回调 `try/catch`，
+注释原文 “Errors in callbacks do not break the generation flow.”；OpenHands
+`src/contexts/conversation-websocket-context.tsx` 把 WS parse+分发整体 `try/catch` 只 `warn`，
+`src/stores/use-event-store.ts` 把流式 `uiEvents` 与持久 `events` 拆成两条通道（渲染失败不影响
+事件落库）。
+
+**修复**（`scripts/patch_ui_live_isolation_v35.py`，只改 `ha()` 的 push 通道）：
+- 新增 `__piLiveSink(enabled)`：hook 不存在/非函数 → no-op；异常 `try/catch` 吞掉并计数；
+  每轮独立计数，连续失败达到阈值（默认 3，`window.__piLiveGuardCfg.maxErrors` 夹取 1..100）
+  即本轮暂停渲染，不影响会话与网络；
+- `push` 里先走隔离后的 sink，再**无条件** `l.push(__piSnapEvent(h))`，事件/文本/工具参数不丢；
+- `window.__piLiveGuard` 暴露 `rounds/calls/dropped/trips/lastError` 供线上排查。
+
+**回测**：`python3 tests/stream_ui_isolation_backtest.py --js public/assets/index-b0cf9ca4c3.js --out reports/ui-isolation-v35`
+→ **37/37 PASS**（30 行为 + 7 静态）；旧产物 `index-8dc28d19dc.js` 同套 **17/37**（T3/T5 各 2 次请求、
+T4 文本与事件全丢 + 逃逸 rejection、T6 空回复、无可观测计数）作为负向基线。
+
+**真实 API**（moxuna `deepseek-flash`，`scripts/live_ui_isolation_check.js`，2×2 矩阵）：
+
+| 产物 | `__piLive` | 请求数 | agent_end | 结果 | 未捕获 rejection | 耗时 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 旧 | 抛错 | 1 | 0 | 挂起/空 | 2 | 20s（上限） |
+| 旧 | 正常 | 1 | 1 | 正确 | 0 | 1.49s |
+| 新 | 抛错 | 1 | 1 | 正确 | 0 | 1.49s |
+| 新 | 正常 | 1 | 1 | 正确 | 0 | 1.03s |
+
+**回归**：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、multisession 15/15、
+subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11、todo 30/30、deploy 45/45、
+proxy-timeout 32/32、stream-idle 26/26、loop-guard 26/26、tool-timeout 43/43；
+`wrangler deploy --dry-run` 通过；补丁可复现（同输入 sha256 一致）。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改 Worker/代理/流式解析/工具内核。

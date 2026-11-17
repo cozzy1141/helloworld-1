@@ -99,6 +99,9 @@ jobs:
       - name: 工具执行超时与取消传播回测（v34）
         run: python3 tests/tool_timeout_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/tool-timeout-v34
 
+      - name: 流式实时渲染回调隔离回测（v35）
+        run: python3 tests/stream_ui_isolation_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/ui-isolation-v35
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci
