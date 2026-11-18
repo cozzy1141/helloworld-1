@@ -1,0 +1,37 @@
+[
+  {
+    "name": "L1 无预算：请求成功且 max_tokens 保持配置值",
+    "pass": true,
+    "detail": "{\"called\":1,\"maxTokens\":[8192],\"up\":{\"input\":11,\"output\":1,\"billed\":12},\"content\":\"[object Object]\"}"
+  },
+  {
+    "name": "L2 token 预算：max_tokens 被压缩且真实计费不超预算",
+    "pass": true,
+    "detail": "{\"called\":1,\"cap\":74,\"up\":{\"input\":11,\"output\":1,\"billed\":12},\"cost\":{\"input\":11,\"output\":1,\"totalTokens\":12,\"cost\":0,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"source\":\"upstream\",\"promptTokens\":11,\"billedTokens\":12,\"costKnown\":false}}"
+  },
+  {
+    "name": "L3 预算不足：零网络 + 可读错误",
+    "pass": true,
+    "detail": "{\"called\":0,\"err\":\"预算护栏已拦截本次请求：token 预算已用尽（已用 0 / 上限 5，本次预计输入 46）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\",\"events\":[\"start\",\"error\"]}"
+  },
+  {
+    "name": "L4 历史用尽预算：下一轮零网络拦截",
+    "pass": true,
+    "detail": "{\"used\":12,\"called\":0,\"err\":\"预算护栏已拦截本次请求：token 预算已用尽（已用 12 / 上限 13，本次预计输入 71）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\"}"
+  },
+  {
+    "name": "L5 USD 预算：压缩或拦截，且不超预算",
+    "pass": true,
+    "detail": "{\"called\":1,\"cap\":[48],\"spent\":0.0000018200000000000002,\"err\":\"null\",\"up\":{\"input\":11,\"output\":1,\"billed\":12}}"
+  },
+  {
+    "name": "L6 拦截文案不含密钥",
+    "pass": true,
+    "detail": "{\"keyLen\":55,\"sample\":\"预算护栏已拦截本次请求：token 预算已用尽（已用 0 / 上限 5，本次预计输入 46）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\"}"
+  },
+  {
+    "name": "L7 重复拦截稳定（不放大流量）",
+    "pass": true,
+    "detail": "{\"called\":0,\"err\":\"预算护栏已拦截本次请求：token 预算已用尽（已用 0 / 上限 5，本次预计输入 46）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\"}"
+  }
+]
