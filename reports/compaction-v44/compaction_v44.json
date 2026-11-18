@@ -1,0 +1,336 @@
+{
+  "passed": 22,
+  "total": 22,
+  "results": [
+    {
+      "name": "S1 新产物带 __piCompactionV44 标记、基线没有；旧切点已替换",
+      "pass": true,
+      "detail": "marker=true"
+    },
+    {
+      "name": "S2 v44 helper 齐备",
+      "pass": true,
+      "detail": "target(auto/force)=800/600"
+    },
+    {
+      "name": "S3 判定函数零回归（Or/Ng/sc/Dg 与基线逐字一致）",
+      "pass": true,
+      "detail": "{\"trigger\":6144,\"reserve\":2048}"
+    },
+    {
+      "name": "S3b 投影函数零回归（__piCompactSource 与基线逐字一致）",
+      "pass": true,
+      "detail": "len=1410"
+    },
+    {
+      "name": "S4 __piCompactV44Cap 砍正文保台帐且不超预算",
+      "pass": true,
+      "detail": "tok=400/400 dropped=5726"
+    },
+    {
+      "name": "S5 孤儿 toolResult 降级为 user（内容不丢），配对的不动",
+      "pass": true,
+      "detail": "[\"user\",\"assistant\",\"toolResult\"]"
+    },
+    {
+      "name": "S5b 投影输出无孤儿 toolResult（v44）",
+      "pass": true,
+      "detail": "[\"user\",\"user\",\"user\",\"user\"]"
+    },
+    {
+      "name": "S5c 基线投影仍会产生孤儿 toolResult（缺陷复现）",
+      "pass": true,
+      "detail": "[\"user\",\"user\",\"toolResult\",\"user\"]"
+    },
+    {
+      "name": "T1 首压 after ≤ target 且 target < trigger（v44）",
+      "pass": true,
+      "detail": "before=7883 after=4876 target=4915 trigger=6144"
+    },
+    {
+      "name": "T1b 降幅真实（>35%）",
+      "pass": true,
+      "detail": "before=7883 after=4876"
+    },
+    {
+      "name": "T2 余量足够：after + 3 条用户消息仍不触发压缩",
+      "pass": true,
+      "detail": "after=4876 +3msg=5014 trigger=6144"
+    },
+    {
+      "name": "T5 摘要正常长度时不截断（与模型输出逐字一致）",
+      "pass": true,
+      "detail": "capped=0 summaryLen=1079"
+    },
+    {
+      "name": "T3 v44 多轮只压 1 次且无零收益压缩",
+      "pass": true,
+      "detail": "[{\"tag\":\"turn0\",\"before\":7883,\"after\":4876,\"target\":4915,\"capped\":0}]"
+    },
+    {
+      "name": "T3b 基线每个请求都压一次（5 次请求 5 次压缩）",
+      "pass": true,
+      "detail": "compactions=5 runs=[[7883,6376],[6676,6402],[6702,6428],[6728,6454],[6754,6480]]"
+    },
+    {
+      "name": "T3c 只追加用户消息：基线零收益重复压缩，v44 一次都不再压",
+      "pass": true,
+      "detail": "v44=1/zero0 base=4/zero3"
+    },
+    {
+      "name": "T4 超长摘要按预算截断后 after 仍 ≤ target",
+      "pass": true,
+      "detail": "after=4850 target=4915 capped=243 summaryLen=3136"
+    },
+    {
+      "name": "T4b 截断后失败用例名/断言值仍在（台帐或摘要正文）",
+      "pass": true,
+      "detail": "## 目标\n实现 /api/proxy 入口限流。\n## 硬约束\n只改 src/index.js；端口 8791。\n## 关键决策\n窗口 10s、30 次/IP。\n## 文件与改动\nsrc/index.js handleProxy。\n## "
+    },
+    {
+      "name": "T6 强制压缩 target = 0.6×trigger 且 after ≤ target",
+      "pass": true,
+      "detail": "target=3686 expect=3686 after=3649"
+    },
+    {
+      "name": "T7 第二次的 reserve 收敛到「上次摘要 token + 128」",
+      "pass": true,
+      "detail": "{\"firstReserve\":1376,\"learned\":507,\"reserve2\":635,\"summaryTokens\":507}"
+    },
+    {
+      "name": "T8 病态输入不抛异常、不超 target",
+      "pass": true,
+      "detail": "空历史:skip | 单条巨型消息:skip | 无 session 节点:skip"
+    },
+    {
+      "name": "T9 多切掉的尾部消息进了摘要输入（lateFact 不丢）",
+      "pass": true,
+      "detail": "{\"plainCut\":28,\"cutV44\":56,\"midIdx\":42,\"trimmedTail\":4,\"kept\":86} has=true"
+    },
+    {
+      "name": "T10 __piCompactV44Stats 累计 runs/capped/lastAfter",
+      "pass": true,
+      "detail": "{\"runs\":7,\"capped\":1,\"overTarget\":0,\"trimmedTail\":66,\"lastTarget\":4915,\"lastAfter\":4876,\"lastSummaryTokens\":329,\"lastAt\":1795014762076}"
+    }
+  ],
+  "negative": [
+    {
+      "name": "B1 基线 after > trigger（缺陷复现）",
+      "pass": true,
+      "detail": "after=6376 trigger=6144"
+    },
+    {
+      "name": "B1b 基线 after + 1 条用户消息立刻再次触发",
+      "pass": true,
+      "detail": "after+1=6422"
+    },
+    {
+      "name": "B2 基线无 target/retrim 字段",
+      "pass": true,
+      "detail": "[\"compacted\",\"before\",\"after\",\"summary\",\"firstKeptId\"]"
+    }
+  ],
+  "out": {
+    "toolfix": {
+      "newRoles": [
+        "user",
+        "user",
+        "user",
+        "user"
+      ],
+      "baseRoles": [
+        "user",
+        "user",
+        "toolResult",
+        "user"
+      ]
+    },
+    "t1": {
+      "trigger": 6144,
+      "before": 7883,
+      "after": 4876,
+      "target": 4915,
+      "retrim": {
+        "target": 4915,
+        "reserve": 1376,
+        "keep": 3539,
+        "trimmedTail": 7,
+        "summaryTokens": 507,
+        "capped": 0,
+        "rebased": 17,
+        "afterPredicted": 4876,
+        "overTarget": false
+      },
+      "summaryLen": 1079
+    },
+    "multi": {
+      "v44": {
+        "compactions": 1,
+        "zeroGain": 0,
+        "runs": [
+          {
+            "tag": "turn0",
+            "before": 7883,
+            "after": 4876,
+            "target": 4915,
+            "capped": 0
+          }
+        ],
+        "finalTokens": 6076
+      },
+      "baseline": {
+        "compactions": 5,
+        "zeroGain": 0,
+        "runs": [
+          {
+            "tag": "turn0",
+            "before": 7883,
+            "after": 6376,
+            "target": null,
+            "capped": 0
+          },
+          {
+            "tag": "turn1",
+            "before": 6676,
+            "after": 6402,
+            "target": null,
+            "capped": 0
+          },
+          {
+            "tag": "turn2",
+            "before": 6702,
+            "after": 6428,
+            "target": null,
+            "capped": 0
+          },
+          {
+            "tag": "turn3",
+            "before": 6728,
+            "after": 6454,
+            "target": null,
+            "capped": 0
+          },
+          {
+            "tag": "turn4",
+            "before": 6754,
+            "after": 6480,
+            "target": null,
+            "capped": 0
+          }
+        ],
+        "finalTokens": 6480
+      }
+    },
+    "userOnly": {
+      "v44": {
+        "compactions": 1,
+        "zeroGain": 0,
+        "runs": [
+          {
+            "tag": "turn0",
+            "before": 7883,
+            "after": 4876,
+            "target": 4915,
+            "capped": 0
+          }
+        ]
+      },
+      "baseline": {
+        "compactions": 4,
+        "zeroGain": 3,
+        "runs": [
+          {
+            "tag": "turn0",
+            "before": 7883,
+            "after": 6376,
+            "target": null,
+            "capped": 0
+          },
+          {
+            "tag": "u1",
+            "before": 6399,
+            "after": 6399,
+            "target": null,
+            "capped": 0
+          },
+          {
+            "tag": "u2",
+            "before": 6422,
+            "after": 6422,
+            "target": null,
+            "capped": 0
+          },
+          {
+            "tag": "u3",
+            "before": 6445,
+            "after": 6445,
+            "target": null,
+            "capped": 0
+          }
+        ]
+      }
+    },
+    "cap": {
+      "before": 7883,
+      "after": 4850,
+      "target": 4915,
+      "retrim": {
+        "target": 4915,
+        "reserve": 1376,
+        "keep": 3539,
+        "trimmedTail": 24,
+        "summaryTokens": 1384,
+        "capped": 243,
+        "rebased": 0,
+        "afterPredicted": 4850,
+        "overTarget": false
+      },
+      "summaryLen": 3136
+    },
+    "force": {
+      "before": 7883,
+      "after": 3649,
+      "target": 3686
+    },
+    "learn": {
+      "firstReserve": 1376,
+      "learned": 507,
+      "reserve2": 635,
+      "summaryTokens": 507
+    },
+    "late": {
+      "plainCut": 28,
+      "cutV44": 56,
+      "midIdx": 42,
+      "trimmedTail": 4,
+      "kept": 86
+    },
+    "stats": {
+      "runs": 7,
+      "capped": 1,
+      "overTarget": 0,
+      "trimmedTail": 66,
+      "lastTarget": 4915,
+      "lastAfter": 4876,
+      "lastSummaryTokens": 329,
+      "lastAt": 1795014762076
+    },
+    "negative": [
+      {
+        "name": "B1 基线 after > trigger（缺陷复现）",
+        "pass": true,
+        "detail": "after=6376 trigger=6144"
+      },
+      {
+        "name": "B1b 基线 after + 1 条用户消息立刻再次触发",
+        "pass": true,
+        "detail": "after+1=6422"
+      },
+      {
+        "name": "B2 基线无 target/retrim 字段",
+        "pass": true,
+        "detail": "[\"compacted\",\"before\",\"after\",\"summary\",\"firstKeptId\"]"
+      }
+    ]
+  }
+}

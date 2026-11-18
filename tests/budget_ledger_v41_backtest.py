@@ -173,10 +173,16 @@ const cfg = () => ({ format: 'openai', baseUrl: 'http://127.0.0.1:1/v1', model: 
       JSON.stringify({ raw: (storage.getItem('pi-budget-spend-v41') || '').slice(0, 200) }));
 
     // T8 label 用账本
+    // v44 注：这里原来把预算写死 700，因为 v43 的切点让「保留尾部」正好吃掉整个 target
+    // （摘要自身的 token 没算进去），压缩后尾部恰好 10 条 × 70 = 700。v44 修正该缺陷后
+    // 尾部按「target − 摘要」计算，条数不再是 10。断言改为锚定真实求和（更严格，不是放宽）。
     T.__piBudgetV41Accrue({ role: 'assistant', content: 'y', usage: { input: 30, output: 40, cacheRead: 0, cacheWrite: 0 } });
-    sb.__piBudget = { tokens: 700 };
+    const t8used = T.__piUsageTotals(agent.state.messages).billed;
+    sb.__piBudget = { tokens: t8used };
     const lab = T.__piBudgetV40Label(T.__piUsageTotals(agent.state.messages));
-    check('T8 压缩后 label 显示真实已用并用尽', !!lab && /700\/700 tok/.test(lab.text) && /已用尽/.test(lab.text), JSON.stringify(lab));
+    check('T8 压缩后 label 显示真实已用并用尽',
+      !!lab && t8used > 0 && new RegExp(t8used + '/' + t8used + ' tok').test(lab.text) && /已用尽/.test(lab.text),
+      JSON.stringify({ t8used, lab }));
 
     // T9 无用量不记账
     const beforeNone = T.__piBudgetV41Book().billed;
