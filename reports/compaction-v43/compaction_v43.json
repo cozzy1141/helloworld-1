@@ -1,0 +1,169 @@
+{
+  "passed": 20,
+  "total": 20,
+  "results": [
+    {
+      "name": "S1 新产物带 __piCompactionV43 标记、基线没有",
+      "pass": true,
+      "detail": "marker"
+    },
+    {
+      "name": "S2 jg() 提示词升级为 7 段 + 逐字保留清单",
+      "pass": true,
+      "detail": "len=327 base=72"
+    },
+    {
+      "name": "F1 夹具规模足以触发压缩",
+      "pass": true,
+      "detail": "{\"total\":20236,\"trigger\":6144,\"cut\":32,\"msgs\":52,\"h\":32,\"g\":20,\"hChars\":40597}"
+    },
+    {
+      "name": "P1 基线投影真丢事实（长工具输出尾部的失败用例名/断言值缺失）",
+      "pass": true,
+      "detail": "{\"failingTest\":false,\"expected\":false,\"command\":true,\"port\":true,\"fileOnly\":true}"
+    },
+    {
+      "name": "P2 v43 台帐逐字保留 4 条关键事实",
+      "pass": true,
+      "detail": "{\"failingTest\":true,\"expected\":true,\"command\":true,\"port\":true,\"fileOnly\":true}"
+    },
+    {
+      "name": "P3 v43 头部锚点：首条用户目标逐字在投影里",
+      "pass": true,
+      "detail": "任务：给 /api/proxy 增加入口限流。只允许修改 src/index.js，不要碰 wrangler.toml。"
+    },
+    {
+      "name": "P4 v43 最近尾部：待压缩历史最后一条仍在投影里",
+      "pass": true,
+      "detail": "tailLen=1815"
+    },
+    {
+      "name": "P5 v43 显式省略标记（条数+字符数，不静默）",
+      "pass": true,
+      "detail": "已省略中间 19 条消息（约 17322 字符）：它们的关键事实已由脚本抽取到下方事实台帐]"
+    },
+    {
+      "name": "P6 v43 长工具输出保留尾部（失败断言可读）",
+      "pass": true,
+      "detail": "tail-kept"
+    },
+    {
+      "name": "P7 发生裁剪时 v43 报告 clipped=true 且记录丢弃量",
+      "pass": true,
+      "detail": "{\"clipped\":true,\"dropped\":19,\"chars\":17322,\"cut\":14434}"
+    },
+    {
+      "name": "P8 无裁剪小历史投影与基线逐字一致（零回归）",
+      "pass": true,
+      "detail": "base=362 new=362"
+    },
+    {
+      "name": "P9 台帐 ≤1900 字符且事实不重复",
+      "pass": true,
+      "detail": "len=338 cmd#1"
+    },
+    {
+      "name": "P10 台帐不含路径噪声（无 undefined/NaN/对象串）",
+      "pass": true,
+      "detail": "【确定性事实台帐（脚本逐字抽取，压缩后仍然有效，不得丢弃或改写）】\n硬约束/禁令：任务：给 /api/proxy 增加入口限流。只允许修改 src/index."
+    },
+    {
+      "name": "P11 Fg 端到端仍压缩成功（模型失败走本地兜底）",
+      "pass": true,
+      "detail": "before=20236 after=3604"
+    },
+    {
+      "name": "P12 压缩后摘要保留失败用例名+断言值+复跑命令+端口",
+      "pass": true,
+      "detail": "{\"compacted\":true,\"before\":20236,\"after\":3604,\"summaryLen\":1942,\"hasFailing\":true,\"hasExpected\":true,\"hasCommand\":true,\"hasPort\":true,\"hasDigestHeader\":true,\"stats\":{\"runs\":1,\"clipped\":1,\"droppedMsgs\":31,\"droppedChars\":27800,\"digestRuns\":1,\"lastAt\":1795007606695,\"lastSummaryChars\":1942}}"
+    },
+    {
+      "name": "P13 摘要含确定性台帐段（脚本逐字，模型漏写也丢不掉）",
+      "pass": true,
+      "detail": "len=1942"
+    },
+    {
+      "name": "P14 __piCompactStats 累加（runs/clipped/digestRuns）",
+      "pass": true,
+      "detail": "{\"runs\":1,\"clipped\":1,\"droppedMsgs\":31,\"droppedChars\":27800,\"digestRuns\":1,\"lastAt\":1795007606695,\"lastSummaryChars\":1942}"
+    },
+    {
+      "name": "P15 触发阈值 Or() 与基线一致（本补丁不动判定）",
+      "pass": true,
+      "detail": "{\"trigger\":6144,\"reserve\":2048}"
+    },
+    {
+      "name": "P17 压缩后 token 低于触发阈值（不会立刻二次压缩）",
+      "pass": true,
+      "detail": "after=3604 trigger=6144 reserve=819"
+    },
+    {
+      "name": "P16 切点 sc() 与基线一致（本补丁不动切点）",
+      "pass": true,
+      "detail": "new=32 base=32"
+    }
+  ],
+  "out": {
+    "fixture": {
+      "total": 20236,
+      "trigger": 6144,
+      "cut": 32,
+      "msgs": 52,
+      "h": 32,
+      "g": 20,
+      "hChars": 40597
+    },
+    "baseline": {
+      "srcMsgs": 16,
+      "srcChars": 9389
+    },
+    "v43": {
+      "srcMsgs": 15,
+      "srcChars": 9393,
+      "report": {
+        "clipped": true,
+        "droppedMsgs": 19,
+        "droppedChars": 17322,
+        "cutChars": 14434,
+        "digest": "【确定性事实台帐（脚本逐字抽取，压缩后仍然有效，不得丢弃或改写）】\n硬约束/禁令：任务：给 /api/proxy 增加入口限流。只允许修改 src/index.js，不要碰 wrangler.toml。\n命令（逐字）：`python3 tests/proxy_ratelimit_backtest.py --src src/index.js`\n失败/断言（逐字）：FAILED tests/proxy_ratelimit_backtest.py::test_window_reset - assert 31 == 30\n涉及文件：src/index.js、wrangler.toml、tests/proxy_ratelimit_backtest.py\n端口/关键数字：8791",
+        "sourceChars": 9379
+      }
+    },
+    "facts": {
+      "baseline": {
+        "failingTest": false,
+        "expected": false,
+        "command": true,
+        "port": true,
+        "fileOnly": true
+      },
+      "v43": {
+        "failingTest": true,
+        "expected": true,
+        "command": true,
+        "port": true,
+        "fileOnly": true
+      }
+    },
+    "e2e": {
+      "compacted": true,
+      "before": 20236,
+      "after": 3604,
+      "summaryLen": 1942,
+      "hasFailing": true,
+      "hasExpected": true,
+      "hasCommand": true,
+      "hasPort": true,
+      "hasDigestHeader": true,
+      "stats": {
+        "runs": 1,
+        "clipped": 1,
+        "droppedMsgs": 31,
+        "droppedChars": 27800,
+        "digestRuns": 1,
+        "lastAt": 1795007606695,
+        "lastSummaryChars": 1942
+      }
+    }
+  }
+}
