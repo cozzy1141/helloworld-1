@@ -819,3 +819,67 @@ live matrix 15/15。
 
 **回滚**：`git revert <commit>`；只新增一个产物并切换 `index.html` 引用，未改依赖 /
 Worker / 服务端。
+
+## v45 · 工具输出预算（头尾保真投影：失败与报错不再被截掉）
+
+**缺陷（真实产物 + 真实端点复现）**：产物里 4 处「工具结果投影」全部是 head-only
+`slice(0, max)`：
+
+| # | 位置 | 触发条件 | 预算 |
+| --- | --- | --- | --- |
+| 1 | `transformContext` 的内置 `context` 扩展（concise，**默认开启**） | 每个请求都走 | `maxToolChars` 默认 5000 |
+| 2 | HookBus 内置 action `truncate-context` | manifest 挂 `transformContext` | `maxChars` 默认 5000 |
+| 3 | HookBus 内核 `__hbTruncate()` | 长程任务 `summarize` | 同上 |
+| 4 | 子代理早期结果投影 | 子代理上下文超 6 条前 | `toolResultChars` |
+
+而工具大输出里**结论几乎都在尾部**：测试日志最后一行才是 `FAILED ... assert 42 == 41`，
+部署日志末尾才是报错，traceback 的出错行在末尾。结果是模型拿到 5000 字「历次成功」的日志、
+看不到最后一行失败，只能答「不知道」或凭开头臆测。
+
+实测（`index-01cb5d1829.js` + 真实 `qg.transformContext`）：toolResult 8,123~9,845 字符、
+结尾是 `FAILED ... test_window_reset - assert 42 == 41` → 投影后 5,015 字符、尾部整段丢失，
+出站请求里不含 `test_window_reset` / `42 == 41` → 真实端点（deepseek-flash）答「不知道」。
+
+上游对照：OpenHands `src/utils/automation-debug-prompt.ts` 恰好相反 ——
+`MAX_ERROR_CHARS = 4000`，`keepTail()` 只保留结尾，注释写明
+「A traceback's most useful part is the tail (the actual error)」，
+单测用 `HEAD_MARKER`/`TAIL_MARKER` 断言头部被丢弃。本补丁取中：头尾都留。
+
+**修复**：新增 `__piToolBudgetV45(text, limit, tag)`，四处投影统一改调它：
+
+- 未超预算 → **原样返回**（逐字节零回归，不新增任何字符）；
+- 超预算 → 开头 60% + 结尾 40%，总长仍 ≤ `limit`（**不增加 token 成本**）；
+- 中间插入**可数**省略标记：`原文 N 字符 / 约 M 行；保留开头 H + 结尾 T 字符，
+  中间省略 O 字符 / 约 m 行`，并提示「错误与失败通常在结尾；中段请用 grep/read 定位或缩小输出后重跑」；
+- 切点优先对齐换行（±200 字符内），不把一行日志/一行代码劈成两半；
+- 切点避开 UTF-16 代理对，不会切出半个 emoji（旧实现会在边界产出 lone surrogate）；
+- 极小预算（<400）退回纯头部，保证标记本身放得下；
+- 可观测：`globalThis.__piToolBudgetV45Stat = {calls, charsIn, charsKept, dropped, lastLimit, lastIn, lastOmitted}`。
+
+标记 `__piToolBudgetV45`，补丁 `scripts/patch_tool_budget_v45.py`（4 锚点 + 幂等）；
+产物 `public/assets/index-10b4d2a6ac.js`，`public/index.html` 已切换引用。
+
+**回测**（`tests/tool_budget_backtest.py`，真实产物 × 双产物对照，**20/20**）：
+
+- S1/S2 静态门禁：新产物四处 head-only 调用点清零；基线仍是四处 head-only（负对照）。
+- B1 负对照：基线在同一输入上丢尾部（投影 5,015 字符、无 `test_window_reset`）。
+- E1/E1b 端到端：真实 `transformContext` 投影 ≤ 5000 且尾部断言逐字保留、开头仍在。
+- H2 保真不变量（独立 oracle）：`out[:H] == 原文[:H]`、`out[-T:] == 原文[-T:]`、
+  `H + O + T == 原文长度`，标记里的数字不许编。
+- E2 零回归：未超预算（2150 / 恰好 5000 / 4999）双产物投影**逐字节一致**。
+- E3 多 text 块各自投影；E4 空文本 / 无 toolResult / `content` 为字符串时双产物行为完全一致
+  （不引入崩溃）；E5 CRLF；H1 预算扫描 {200,500,1200,5000,60000} 恒 ≤ limit。
+- H3 未超限零改动；H4 基线切出半个 emoji（`loneSurrogate=true`）、新产物没有；
+  H5 切点落在整行边界；H6 极小预算回退；H7 统计累计；H8 1MB 输入 8ms（回归护栏）。
+
+**真实端点**（`tests/live_tool_budget_v45.py`，4 请求串行，需 `MOX_API_KEY` 环境变量）：
+A1 基线问尾部 → 答不出；A2 v45 同一问题 → 答出用例名与 `42 / 41`；A3/A4 双方都答对首行。
+
+**回归**（新产物）：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、cache 通过、multisession-ui 23/23、catalog 通过、
+todo 通过、proxy-timeout 通过、stream-idle 26/26、read-paging 通过（体积预算 906,000 → 912,000）、
+edit 通过、offline_edit 通过、grep 72/72、usage-ledger 23/23、budget-guard 21/21、
+budget-ledger 20/20、session-accounting 22/22、compaction v43 20/20、compaction v44 22/22。
+
+**回滚**：`git revert <commit>`；只新增一个产物 + 一处 `index.html` 引用 + 一个 helper，
+未改依赖 / Worker / 服务端 / 协议。

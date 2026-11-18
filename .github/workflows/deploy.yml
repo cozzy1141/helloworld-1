@@ -116,6 +116,9 @@ jobs:
       - name: 会话级用量归属回测（v42 · 并发交错/预算隔离/压缩/子代理/重试）
         run: python3 tests/session_accounting_v42_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-bf013bef6d.js --out reports/session-accounting-v42
 
+      - name: 工具输出预算回测（v45 · 头尾保真/代理对/零回归/1MB 性能）
+        run: python3 tests/tool_budget_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-01cb5d1829.js --out reports/tool-budget-v45
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

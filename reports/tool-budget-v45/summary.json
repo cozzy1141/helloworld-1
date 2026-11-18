@@ -1,0 +1,115 @@
+{
+  "js": "public/assets/index-10b4d2a6ac.js",
+  "baseline": "public/assets/index-01cb5d1829.js",
+  "passed": 20,
+  "total": 20,
+  "results": [
+    {
+      "name": "S1 新产物带 __piToolBudgetV45 且四处 head-only 调用点清零",
+      "pass": true,
+      "detail": "marker=True leftovers=[] calls=5"
+    },
+    {
+      "name": "S2 基线（负对照）仍是四处 head-only —— 缺陷真实存在",
+      "pass": true,
+      "detail": "baseline_head_only=['l.text.slice(0, r)', 'String(c.text).slice(0, max)', 'c.text.slice(0, cfg.toolResultChars)']"
+    },
+    {
+      "name": "B1 基线在「尾部才是结论」的输入上丢尾部（负对照）",
+      "pass": true,
+      "detail": "ok=True tail_kept=False proj_len=5015"
+    },
+    {
+      "name": "E1 端到端：投影 ≤ 预算 且 尾部 FAILED 断言逐字保留",
+      "pass": true,
+      "detail": "ok=True proj_len=4835 tail=True assert=True"
+    },
+    {
+      "name": "E1b 端到端：开头仍在（头尾同时保真）且标记可数",
+      "pass": true,
+      "detail": "head='[log] step 0 ok:' marker={'orig': 8123, 'origLines': 224, 'head': 2834, 'tail': 1869, 'omitted': 3420, 'omitLines': 94}"
+    },
+    {
+      "name": "H2 保真不变量：头部是原文前缀、尾部是原文后缀、H+省略+T==原文长度",
+      "pass": true,
+      "detail": "H=2834 T=1869 O=3420 sum=8123 orig=8123 marker_orig=8123"
+    },
+    {
+      "name": "E2 零回归（small）：未超预算时双产物投影逐字节一致",
+      "pass": true,
+      "detail": "same=True len_new=2150 len_base=2150"
+    },
+    {
+      "name": "E2 零回归（exact）：未超预算时双产物投影逐字节一致",
+      "pass": true,
+      "detail": "same=True len_new=5000 len_base=5000"
+    },
+    {
+      "name": "E2 零回归（under）：未超预算时双产物投影逐字节一致",
+      "pass": true,
+      "detail": "same=True len_new=4999 len_base=4999"
+    },
+    {
+      "name": "E3 多 text 块各自投影：两块尾部都保留、总量 ≤ n×预算",
+      "pass": true,
+      "detail": "lens=[4835, 4830]"
+    },
+    {
+      "name": "E4 边界一致（empty）：双产物输出完全相同",
+      "pass": true,
+      "detail": "new={'ok': True, 'orig': [0], 'blocks': [['']], 'out': ['']} base={'ok': True, 'orig': [0], 'blocks': [['']], 'out': ['']}"
+    },
+    {
+      "name": "E4 边界一致（no-toolResult / content 为字符串）：双产物行为完全相同",
+      "pass": true,
+      "detail": "new={\"notool\": {\"ok\": true, \"count\": 0}, \"strcontent\": {\"ok\": false, \"err\": \"o.content.map is not a function\"}} base={\"notool\": {\"ok\": true, \"count\": 0}, \"strcontent\": {\"ok\": false, \"err\": \"o.content.map is not a function\"}}"
+    },
+    {
+      "name": "E5 CRLF 输入：尾部保留、长度 ≤ 预算、不抛异常",
+      "pass": true,
+      "detail": "ok=True len=4853"
+    },
+    {
+      "name": "H1 预算扫描：limit ∈ {200,500,1200,5000,60000} 输出恒 ≤ limit",
+      "pass": true,
+      "detail": "{200: 171, 500: 467, 1200: 1118, 5000: 4831, 60000: 8123}"
+    },
+    {
+      "name": "H3 未超限零改动（5000 / 4999 / 空 / null）",
+      "pass": true,
+      "detail": "{'zero_exact': True, 'zero_under': True, 'zero_empty': True, 'zero_null': True}"
+    },
+    {
+      "name": "H4 切点不劈代理对：基线切出半个 emoji，新产物无 lone surrogate 且保留尾部",
+      "pass": true,
+      "detail": "new_lone=False base_lone=True new_len=4865 base_len=5015"
+    },
+    {
+      "name": "H5 切点对齐换行：头部止于整行、尾部始于整行",
+      "pass": true,
+      "detail": "head_tail_repr=': proxy 200 in 12ms\\n' tail_head_repr='[log] step 172 ok: p'"
+    },
+    {
+      "name": "H6 极小预算（200 < 400）退回纯头部且 ≤ limit",
+      "pass": true,
+      "detail": "len=164 tail='bbbbbbbbbbbbbbbbbbbb\\n[x]'"
+    },
+    {
+      "name": "H7 可观测：__piToolBudgetV45Stat 累计 calls/charsIn/charsKept/dropped",
+      "pass": true,
+      "detail": "before={'calls': 11, 'charsIn': 1120802, 'charsKept': 35839, 'dropped': 1084963, 'lastLimit': 5000, 'lastIn': 1048669, 'lastOmitted': 1043929} after={'calls': 14, 'charsIn': 1145171, 'charsKept': 50311, 'dropped': 1094860, 'lastLimit': 5000, 'lastIn': 8123, 'lastOmitted': 3420}"
+    },
+    {
+      "name": "H8 性能：1MB 输入投影 < 150ms 且尾部保留",
+      "pass": true,
+      "detail": "ms=8 len=4867 tail=True"
+    }
+  ],
+  "ctxExts": [
+    {
+      "id": "concise",
+      "max": 5000
+    }
+  ],
+  "limit": 5000
+}
