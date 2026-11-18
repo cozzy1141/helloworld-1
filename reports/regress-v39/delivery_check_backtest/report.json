@@ -1,0 +1,108 @@
+{
+  "summary": {
+    "passed": 10,
+    "total": 10,
+    "js": "index-481e4c4e49.js",
+    "sha256": "481e4c4e49c9475eab623b600aadd883d832dabc663ecafb0407095ce7271c15"
+  },
+  "integrity": {
+    "delivery-check 唯一": true,
+    "manifest hook 唯一": true,
+    "evidence-check 保留": true,
+    "v19 resolver 保留": true,
+    "内核 Gl 保留": true,
+    "chain finishTurn 保留": true,
+    "Decide 合并 OR": true
+  },
+  "cases": [
+    {
+      "name": "tool_round_skip",
+      "pass": true,
+      "got_action": null,
+      "exp_action": null,
+      "got_delta": 0,
+      "exp_delta": 0
+    },
+    {
+      "name": "final_no_evidence_continue",
+      "pass": true,
+      "got_action": "continue",
+      "exp_action": "continue",
+      "got_delta": 1,
+      "exp_delta": 1
+    },
+    {
+      "name": "write_path_hit",
+      "pass": true,
+      "got_action": null,
+      "exp_action": null,
+      "got_delta": 0,
+      "exp_delta": 0
+    },
+    {
+      "name": "written_keyword_hit",
+      "pass": true,
+      "got_action": null,
+      "exp_action": null,
+      "got_delta": 0,
+      "exp_delta": 0
+    },
+    {
+      "name": "custom_path_hit",
+      "pass": true,
+      "got_action": null,
+      "exp_action": null,
+      "got_delta": 0,
+      "exp_delta": 0
+    },
+    {
+      "name": "preview_required_missing",
+      "pass": true,
+      "got_action": "continue",
+      "exp_action": "continue",
+      "got_delta": 1,
+      "exp_delta": 1
+    },
+    {
+      "name": "preview_required_hit",
+      "pass": true,
+      "got_action": null,
+      "exp_action": null,
+      "got_delta": 0,
+      "exp_delta": 0
+    },
+    {
+      "name": "circuit_break",
+      "pass": true,
+      "got_action": null,
+      "exp_action": null,
+      "got_delta": 0,
+      "exp_delta": 0
+    },
+    {
+      "name": "string_content_evidence",
+      "pass": true,
+      "got_action": null,
+      "exp_action": null,
+      "got_delta": 0,
+      "exp_delta": 0
+    }
+  ],
+  "manifest": {
+    "finishTurnUses": [
+      "evidence-check",
+      "delivery-check"
+    ],
+    "priorities": [
+      12,
+      14
+    ],
+    "deliveryOpts": {
+      "maxRetries": 1,
+      "requirePaths": [
+        "/workspace/"
+      ],
+      "requirePreview": false
+    }
+  }
+}

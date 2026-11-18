@@ -697,3 +697,51 @@ proxy-timeout 32/32、read-paging 45/45、edit 75/75、deploy 45/45；`wrangler 
 场景矩阵 `live_matrix_v36.py` **15/15**。
 
 **回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
+
+## v39 · 用量会计（终态回填 / 回合与会话汇总 / 可选费用）
+
+**问题（真实产物 + 真实端点，不是纸面推断）**：v17 建了两阶段 token 账本，但结果只写进
+`globalThis.__piTokenLedger`，既不累计也不回填消息。
+- 上游省略 `usage`（用户中止、网关裁剪、错误终态）时，assistant 消息 `usage` 保持 `lg()` 的全 0；
+  子代理 `errMsg()` 更是硬编码 0。日志里无法区分「真的 0」与「未知」——Codex 在
+  `thread_usage.rs` 用 `Option<i64>` 表达「None means unknown, not zero」，这里无条件写 0。
+- 没有回合/会话口径：上下文占用是 `ht()` 估算，缓存率只显示**最后一条**消息；多轮工具调用的
+  累计消耗、中止那一轮的输入、整个会话总量都不可见。Aider `calculate_and_show_tokens_and_cost()`
+  同时给 message/session 两个口径，并把 cache read/write 与估算回退分开报告。
+- `usage.cost` 恒为 0（`lg()` 写死 0），UI 没有任何金额入口。
+- **缓存命中在真实端点上恒为 0**：OpenAI 流式分支只读 `prompt_tokens_details.cached_tokens`，
+  而 DeepSeek 把命中放在顶层 `prompt_cache_hit_tokens`；实测同一段 609 token 前缀第二次请求
+  上游回报 `prompt_cache_hit_tokens=384`，旧产物消息里 `cacheRead=0`。
+
+**改动**（只碰请求收尾 / 用量 helper + `context-label` 一处；工具与网络行为不变）：
+- `Ps()` 请求入口统一 `__piTokenPreflight`（原先只在 `Eg()` 主路径做，子代理裸 `ha()` 会沿用
+  上一次估算），2xx 后打 `accepted` 标记。
+- 新增 `__piUsageSettle()`：`finish` 与 `error`（中止 / HTTP 错误 / 空闲超时）两条终态都结算。
+  上游有 `usage` → `source=upstream`；2xx 无 `usage` → 用请求前估算（输出按已产出正文估算）→
+  `source=estimate`；请求未成功 → `source=none` 且保持 0（不伪造计费）。
+- 新口径 `promptTokens`/`billedTokens` 格式感知：Anthropic 的 `input_tokens` 不含缓存读写，
+  加回 `cacheRead+cacheWrite`；OpenAI 兼容网关的 `prompt_tokens` 已含缓存读，不再重复计数。
+- 新增 `__piUsageTotals()`/`__piUsageTurnSlice()`/`__piUsageLabel()`：从消息本身求和
+  （消息已持久化，刷新/切会话后仍成立）；`#context-label` 增加「本轮 / 会话」，tooltip 展开
+  输入/输出/缓存读/计费 token 与「估算/未知」来源。
+- 新增 `globalThis.__piUsageBook` 请求级累计（requests/upstream/estimate/unknown）便于日志取证。
+- 可选费用：配置 `window.__piPricing = { "模型名": { input, output, cacheRead?, cacheWrite? } }`
+  （USD / 百万 token）后按「非缓存输入 / 缓存读 / 缓存写 / 输出」分档计费；未配置时明确显示
+  「未配置单价」，不显示 `$0`。默认不内置单价，避免把猜测写成账单。
+
+**回测**：`python3 tests/usage_ledger_backtest.py --js public/assets/index-<hash>.js --baseline-js public/assets/index-12fa006187.js`
+→ **23/23 PASS**（7 静态 + 16 行为；真实产物 → 真实 `Eg()`/`Ps()`/`ni()` → 本机 SSE 上游）：
+上游 usage 逐字段一致、会话求和幂等、回合切片、label 文案、无 usage 估算回填、abort 回填、
+401 保持 0、Anthropic/OpenAI 两种口径、分档单价、未配置单价不显示 $0、持久化 round-trip、
+`__piUsageBook` 分类计数。旧产物负向基线：无 helper，且中止/无 usage 场景 usage 全 0。
+
+**真实端点**（`tests/live_usage_v39.py`，deepseek-flash，8/8）：消息 usage 与上游逐字段相等
+（13/17、25/37）；两轮会话求和 = 两次上游之和（38/54）；真实 401 → `source=none` 且 0 计费；
+同一段长前缀第二次请求上游回报 `cacheHit=384`，消息 `cacheRead=384`（旧产物此处为 0）。
+
+**回归**：cache 9/9、hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、multisession-ui 23/23、catalog 11/11、todo 30/30、
+stream-idle 26/26、proxy-timeout 32/32、read-paging 45/45（CI 基线 b6279）、edit 75/75（CI 参数）、
+offline_edit 3/3、deploy 45/45；`wrangler deploy --dry-run` 通过。
+
+**回滚**：`git revert <commit>`；新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。

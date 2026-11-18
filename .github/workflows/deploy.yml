@@ -104,6 +104,9 @@ jobs:
       - name: grep/find 检索工具回测（v38）
         run: python3 tests/grep_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-d174332543.js --out reports/grep-backtest-v38
 
+      - name: 用量会计回测（v39 · 终态回填/回合会话汇总/费用口径）
+        run: python3 tests/usage_ledger_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-12fa006187.js --out reports/usage-ledger-v39
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci
