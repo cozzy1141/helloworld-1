@@ -1,0 +1,125 @@
+{
+  "endpoint": "https://jpn.cdn.moxuna.com/v1",
+  "model": "deepseek-flash",
+  "passed": 15,
+  "total": 15,
+  "checks": [
+    {
+      "name": "1 基础对话",
+      "pass": true,
+      "detail": "HTTP 200 1.39s {'role': 'assistant', 'content': '收到'}"
+    },
+    {
+      "name": "2 流式 SSE",
+      "pass": true,
+      "detail": "HTTP 200 chunks=11 done=True text='1\\n2\\n3\\n4\\n5' 1.81s"
+    },
+    {
+      "name": "3 工具调用带 offset/limit",
+      "pass": true,
+      "detail": "HTTP 200 tool_calls=1 args={\"path\": \"/workspace/big.txt\", \"offset\": 4900, \"limit\": 11}"
+    },
+    {
+      "name": "4 长上下文检索",
+      "pass": true,
+      "detail": "HTTP 200 prompt_tokens=5225 content='NEEDLE-7f3a9c'"
+    },
+    {
+      "name": "5a 401 无效 Key",
+      "pass": true,
+      "detail": "HTTP 401 {\"error\":{\"code\":\"\",\"message\":\"Invalid token (request id: 202611180040269939688768268d9d66Wm18B1J)\",\"type\":\"new_api_erro"
+    },
+    {
+      "name": "5b 400 非法 JSON 请求体",
+      "pass": true,
+      "detail": "HTTP 400 {\"error\":{\"code\":\"\",\"message\":\"无效的请求，无效的请求，invalid JSON request body (request id: 202611180040275254155898268d9d6eTqk8Ts"
+    },
+    {
+      "name": "5c 未知模型明确报错",
+      "pass": true,
+      "detail": "HTTP 503 {\"error\":{\"code\":\"model_not_found\",\"message\":\"分组 国模渠道 下模型 no-such-model-v36 无可用渠道（distributor） (request id: 202611180040279841302088268d9d6O4Wvz53g)\",\"type\":\"ne"
+    },
+    {
+      "name": "6 并发 3 路",
+      "pass": true,
+      "detail": "[(200, 2.68), (200, 3.55), (200, 1.7)] wall=3.55s"
+    },
+    {
+      "name": "7 多步任务回灌",
+      "pass": true,
+      "detail": "HTTP 200 content='zz9'"
+    },
+    {
+      "name": "9 usage 字段齐全",
+      "pass": true,
+      "detail": "usage={\"prompt_tokens\": 433, \"completion_tokens\": 2, \"total_tokens\": 435, \"prompt_tokens_details\": {\"cached_tokens\": 256}, \"prompt_cache_hit_tokens\": 256, \"prompt_cache_miss_tokens\": 177} keys=['completion_tokens', 'prompt_cache_hit_tokens', 'prompt_cache_miss_tokens', 'prompt_tokens', 'prompt_tokens_details', 'total_tokens']"
+    },
+    {
+      "name": "8 M1 429 后重试成功",
+      "pass": true,
+      "detail": "{\"text\":\"ok-after-retry\",\"req\":2,\"errors\":[]}"
+    },
+    {
+      "name": "8 M2 连续 500 重试上限",
+      "pass": true,
+      "detail": "{\"req\":3,\"errors\":[\"[object Object]\"],\"dt\":70}"
+    },
+    {
+      "name": "8 M3 非 JSON 响应体归一化错误",
+      "pass": true,
+      "detail": "{\"errors\":[\"[object Object]\"],\"dt\":4}"
+    },
+    {
+      "name": "8 M4 首字节前静默快速失败",
+      "pass": true,
+      "detail": "{\"errors\":[\"[object Object]\"],\"dt\":604}"
+    },
+    {
+      "name": "8 M5 mock 正常响应可解析",
+      "pass": true,
+      "detail": "{\"text\":\"ok-local\",\"errors\":[]}"
+    }
+  ],
+  "usage_samples": [
+    {
+      "prompt_tokens": 9,
+      "completion_tokens": 1,
+      "total_tokens": 10,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 0,
+      "prompt_cache_miss_tokens": 9
+    },
+    {
+      "prompt_tokens": 353,
+      "completion_tokens": 74,
+      "total_tokens": 427,
+      "prompt_tokens_details": {
+        "cached_tokens": 128
+      },
+      "prompt_cache_hit_tokens": 128,
+      "prompt_cache_miss_tokens": 225
+    },
+    {
+      "prompt_tokens": 5225,
+      "completion_tokens": 10,
+      "total_tokens": 5235,
+      "prompt_tokens_details": {
+        "cached_tokens": 4992
+      },
+      "prompt_cache_hit_tokens": 4992,
+      "prompt_cache_miss_tokens": 233
+    },
+    {
+      "prompt_tokens": 433,
+      "completion_tokens": 2,
+      "total_tokens": 435,
+      "prompt_tokens_details": {
+        "cached_tokens": 256
+      },
+      "prompt_cache_hit_tokens": 256,
+      "prompt_cache_miss_tokens": 177
+    }
+  ]
+}
