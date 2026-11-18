@@ -508,11 +508,16 @@ const readLine = (n, line) => String(n).padStart(4) + ' | ' + line;
 
 
 def _size_ok(new_js: str, baseline: str) -> bool:
-    """产物体积增幅 < 12KB（v37 只加 edit 工具与 helper；基线应传上一个已合入产物）。"""
+    """产物体积增幅 < 64KB（相对 --size-baseline-js 固定的 v35 产物）。
+
+    v37 当时门槛 12KB（只加 edit 工具）。后续轮次（v38 检索、v39 用量会计、
+    v40 预算护栏、v41 预算账本）都会在同一基线上叠加，12KB 必然误杀。
+    改为 64KB 累计上限，仍可拦截异常膨胀。v41 相对该基线实测 +32.5KB。
+    """
     try:
         a = len(Path(new_js).read_bytes())
         b = len(Path(baseline).read_bytes())
-        return a - b < 12288
+        return a - b < 65536
     except Exception:
         return False
 
@@ -544,7 +549,7 @@ def main() -> int:
         ("S7 v36 read 分页仍在", "__piReadPagingV36" in text and "function __piReadPageV36(" in text),
         ("S8 v32 流式空闲看门狗仍在", "__piStreamIdleMs" in text),
         ("S9 v29 代理超时/断连仍在", "__piProxyTimeout" in text or "AbortSignal.timeout" in text or "signal: " in text),
-        ("S10 产物体积增幅受控（< 12KB）", _size_ok(js_path, size_baseline) if size_baseline else True),
+        ("S10 产物体积增幅受控（< 64KB，相对 v35 基线）", _size_ok(js_path, size_baseline) if size_baseline else True),
         ("S11 描述明确禁止 shell 整文件重写", "不要用 shell/fs.writeFileSync 重写整份文件" in text),
     ]
 

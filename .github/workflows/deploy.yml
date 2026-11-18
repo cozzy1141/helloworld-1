@@ -107,6 +107,12 @@ jobs:
       - name: 用量会计回测（v39 · 终态回填/回合会话汇总/费用口径）
         run: python3 tests/usage_ledger_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-12fa006187.js --out reports/usage-ledger-v39
 
+      - name: 会话预算护栏回测（v40 · token/USD 预算/max_tokens 压缩/零网络拦截）
+        run: python3 tests/budget_guard_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-481e4c4e49.js --out reports/budget-guard-v40
+
+      - name: 会话预算账本回测（v41 · 压缩不归零/会话分桶/去重/持久化）
+        run: python3 tests/budget_ledger_v41_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-8bb9e939e2.js --out reports/budget-ledger-v41
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci
