@@ -1,0 +1,34 @@
+{
+  "results": [
+    {
+      "name": "R1 A 请求成功并拿到上游 usage",
+      "pass": true,
+      "detail": "{\"sid\":\"live-A\",\"billed\":15,\"usage\":{\"input\":12,\"output\":3,\"totalTokens\":15,\"cost\":0,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"source\":\"upstream\",\"promptTokens\":12,\"billedTokens\":15,\"costKnown\":false},\"ms\":1629,\"err\":\"\"}"
+    },
+    {
+      "name": "R2 B 请求成功并拿到上游 usage",
+      "pass": true,
+      "detail": "{\"sid\":\"live-B\",\"billed\":15,\"usage\":{\"input\":12,\"output\":3,\"totalTokens\":15,\"cost\":0,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"source\":\"upstream\",\"promptTokens\":12,\"billedTokens\":15,\"costKnown\":false},\"ms\":1932,\"err\":\"\"}"
+    },
+    {
+      "name": "R3 A 账本 = A 自己的 billed",
+      "pass": true,
+      "detail": "{\"bA\":{\"billed\":15,\"cost\":0,\"costKnown\":false,\"requests\":1},\"ra\":15}"
+    },
+    {
+      "name": "R4 B 账本 = B 自己的 billed",
+      "pass": true,
+      "detail": "{\"bB\":{\"billed\":15,\"cost\":0,\"costKnown\":false,\"requests\":1},\"rb\":15}"
+    },
+    {
+      "name": "R5 运行中切换的第三方会话不串账",
+      "pass": true,
+      "detail": "{\"bI\":{\"billed\":0,\"cost\":0,\"costKnown\":true,\"requests\":0}}"
+    },
+    {
+      "name": "R6 预算 guard 读取各自会话的已用量",
+      "pass": true,
+      "detail": "{\"gA\":15,\"gB\":15,\"ra\":15,\"rb\":15}"
+    }
+  ]
+}

@@ -745,3 +745,77 @@ stream-idle 26/26、proxy-timeout 32/32、read-paging 45/45（CI 基线 b6279）
 offline_edit 3/3、deploy 45/45；`wrangler deploy --dry-run` 通过。
 
 **回滚**：`git revert <commit>`；新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
+
+## v40 · 会话预算护栏（token / USD）
+
+v39 只把用量显示出来，请求路径的硬上限仍只有 `requestCount >= 80`。v40 在 `Ps()` 发请求前
+插入 `__piBudgetV40Guard()`：用「消息历史已用 + 本次预扣输入」判断 token / USD 预算，
+不足时通过既有 `ni()` 事件流直接报错、**不发网络请求**；余额足够时把本次 `maxTokens`
+压到剩余额度，避免单次输出打穿预算。`Cg()` 摘要同样过 guard，`Fg()` 的本地摘要兜底
+保证预算不足时压缩仍可用。设置页新增「会话 TOKEN 预算」「会话费用预算 USD」，
+默认 0 = 不限，未配置单价时只用已定价的历史费用判断，不伪造 `$0`。
+标记 `__piBudgetGuardV40`，补丁 `scripts/patch_budget_guard_v40.py`。
+
+回测 `tests/budget_guard_backtest.py` 覆盖 token/USD 拦截、零网络、max_tokens 压缩、
+恰好用尽、默认零回归；负向基线为无 helper 的 `index-481e4c4e49.js`。
+
+## v41 · 会话预算账本（压缩/裁剪后不归零）
+
+v40 用 `__piUsageTotals(messages)` 算「已花多少」，但压缩 `Fg()` 会把 40 条消息换成
+「摘要 + 尾部 5 条」，带 usage 的 assistant 消息 20 → 2 条，预算随之“回血”：
+花掉 10,000 后压缩到 1,000，预算 10,000 仍放行。v41 在 `__piUsageSettle()` 终态结算后，
+把计费 token / 费用累加到按 `sessionId` 分桶的账本（WeakSet 去重，同一消息只记一次），
+guard 与 label 的「已用」改为 `max(消息求和, 账本)`；账本落 localStorage，最多保留
+50 个会话桶，`__piBudgetV41Reset()` 可清空当前桶。标记 `__piBudgetLedgerV41`，
+补丁 `scripts/patch_budget_ledger_v41.py`。
+
+回测 `tests/budget_ledger_v41_backtest.py`（20/20）覆盖压缩后仍拦截、used 取 max 不双倍、
+会话分桶、去重、持久化/恢复、裁剪、无用量不记账、未配置预算零回归。
+负向基线 `index-8bb9e939e2.js` 没有 v41 helper，压缩后放行。
+
+## v42 · 会话级用量归属（并发交错不串账）
+
+**缺陷（真实产物确定性复现）**：v41 的 `__piBudgetV41Accrue()` 在 `__piUsageSettle()` 内
+读取全局 `__piActiveSessionId` 分桶，而该全局由 `Eg()` 在**每个请求启动时**改写。
+两个会话并发时，后启动者把全局改成自己的 id；先启动者结算时就把用量记到别人的桶。
+探针 `/tmp/probe_race.js` 在 `index-bf013bef6d.js` 上复现：A 延迟 250ms、B 延迟 20ms，
+中途把全局切到 C，结果 `bookA=0, bookB=330 (requests=2)`——A 的预算护栏直接失效，
+B 被叠加他人消耗。真实端点同样复现：两个各 15 billed 的请求结束后，旧产物
+`bA=30, bB=30, bI=30`。
+
+**修复**：请求创建时把 `sessionId` 固定到本次配置对象，后续只认这个 sid，不再读全局。
+
+- A. 新增 `__piAccountV42Sid(cfg)` / `__piAccountV42Cfg(cfg, store)`：`undefined` 回退
+  全局（兼容旧调用），显式空串落 `default` 桶（不继承全局）。
+- B. `__piBudgetV41Key/Accrue/Book/Merge` 接受显式 sid；`__piBudgetV40Label` /
+  `__piUsageLabel` 同样按传入 sid 读账本。
+- C. `Eg()` 在创建流时写 `r.__piAccountSession = __sid`，settle / guard 只读配置。
+- D. `Fg()` 压缩请求用 `__piAccountV42Cfg(n, e)` 继承父会话；子代理
+  `hostCfg.__piAccountSession = __sid`，用量归父会话。
+- E. UI label 传 `w.activeSessionId`，切换会话时显示各自用量。
+
+标记 `__piSessionAccountingV42`，补丁 `scripts/patch_session_accounting_v42.py`；
+产物 `public/assets/index-a53b9e082d.js`，`public/index.html` 已切换引用。
+
+**回测**（`tests/session_accounting_v42_backtest.py`，22/22 + 基线 2/2）：
+
+- S1–S9 静态门禁：helper、显式 sid、settle/guard 读取点、Eg 固定、压缩继承、子代理继承、
+  UI label、版本标记。
+- T1 双会话交错 + 第三方改写全局：A/B 各记各的，第三方 0，总账 = 两者之和。
+- T2 5 路并发各自成桶；T3 预算隔离（未超放行 / 超限只算自己）；T4 显式空 sid → default；
+  T5 429 重试后只记成功请求且归属发起会话；T6 `Cg()` 压缩归属；T7 子代理归属父会话；
+  T8 label 按 sid 显示且超限。
+- 负向基线 `index-bf013bef6d.js`：B1 A 账本为 0；B2 两笔都记到最后改写的全局会话。
+
+**真实端点**（`tests/live_session_accounting_v42.py`，deepseek-flash，6/6）：两请求并发，
+运行中切全局到 `live-intruder`；A/B 各 `billed=15`、`requests=1`，第三方 0，
+guard 读到自己会话的 15。同一脚本跑旧产物为 2/6：`bA=30/bB=30/bI=30`。
+
+**回归**（新产物）：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、cache 通过、multisession-ui 23/23、catalog 通过、
+todo 通过、proxy-timeout 通过、stream-idle 26/26、read-paging 45/45、edit 75/75、
+offline_edit 3/3、grep 72/72、usage-ledger 通过、budget-guard 通过、budget-ledger 20/20、
+live matrix 15/15。
+
+**回滚**：`git revert <commit>`；只新增一个产物并切换 `index.html` 引用，未改依赖 /
+Worker / 服务端。

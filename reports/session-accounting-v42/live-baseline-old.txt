@@ -1,0 +1,8 @@
+PASS  R1 A 请求成功并拿到上游 usage  | {"sid":"live-A","billed":15,"usage":{"input":12,"output":3,"totalTokens":15,"cost":0,"cacheRead":0,"cacheWrite":0,"reasoning":0,"source":"upstream","promptTokens":12,"billedTokens":15,"costKnown":false},"ms":1521,"err":""}
+PASS  R2 B 请求成功并拿到上游 usage  | {"sid":"live-B","billed":15,"usage":{"input":12,"output":3,"totalTokens":15,"cost":0,"cacheRead":0,"cacheWrite":0,"reasoning":0,"source":"upstream","promptTokens":12,"billedTokens":15,"costKnown":false},"ms":1106,"err":""}
+FAIL  R3 A 账本 = A 自己的 billed  | {"bA":{"billed":30,"cost":0,"costKnown":false,"requests":2},"ra":15}
+FAIL  R4 B 账本 = B 自己的 billed  | {"bB":{"billed":30,"cost":0,"costKnown":false,"requests":2},"rb":15}
+FAIL  R5 运行中切换的第三方会话不串账  | {"bI":{"billed":30,"cost":0,"costKnown":false,"requests":2}}
+FAIL  R6 预算 guard 读取各自会话的已用量  | {"gA":30,"gB":30,"ra":15,"rb":15}
+
+v42 真实端点: 2/6 PASS

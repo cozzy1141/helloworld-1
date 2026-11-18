@@ -93,9 +93,9 @@ const cfg = () => ({ format: 'openai', baseUrl: 'http://127.0.0.1:1/v1', model: 
     // T1 静态门禁
     const text = src;
     check('T1a 账本 helper 存在', /function __piBudgetV41Merge\(/.test(text) && /function __piBudgetV41Accrue\(/.test(text));
-    check('T1b 终态结算后记账', /__piBudgetV41Accrue\(msg, u\);/.test(text));
-    check('T1c guard 读取 max(消息, 账本)', /__piBudgetV41Merge\(__piUsageTotals\(messages \|\| \[\]\)\)/.test(text));
-    check('T1d label 读取 max(消息, 账本)', /const __m = __piBudgetV41Merge\(sess\), s = sess \|\| \{\}, used = __m\.billed, cost = __m\.cost;/.test(text));
+    check('T1b 终态结算后记账', /__piBudgetV41Accrue\(msg, u[^;]*\);/.test(text));
+    check('T1c guard 读取 max(消息, 账本)', /__piBudgetV41Merge\(__piUsageTotals\(messages \|\| \[\]\).*?\)/.test(text));
+    check('T1d label 读取 max(消息, 账本)', /const __m = __piBudgetV41Merge\(sess.*?\), s = sess \|\| \{\}, used = __m\.billed, cost = __m\.cost;/.test(text));
     check('T1e Eg 注入会话 id', /globalThis\.__piActiveSessionId = \(s && s\.sessionId\) \|\| ""/.test(text));
     check('T1f 启动恢复账本', /globalThis\.__piBudgetV41Load\(\)/.test(text));
 

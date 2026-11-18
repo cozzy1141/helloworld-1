@@ -113,6 +113,9 @@ jobs:
       - name: 会话预算账本回测（v41 · 压缩不归零/会话分桶/去重/持久化）
         run: python3 tests/budget_ledger_v41_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-8bb9e939e2.js --out reports/budget-ledger-v41
 
+      - name: 会话级用量归属回测（v42 · 并发交错/预算隔离/压缩/子代理/重试）
+        run: python3 tests/session_accounting_v42_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-bf013bef6d.js --out reports/session-accounting-v42
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci
