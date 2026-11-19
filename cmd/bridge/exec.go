@@ -87,8 +87,8 @@ func cmdStatus(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	fmt.Printf("%-10s %-38s %-6s %-8s %-10s %-6s %s\n",
-		"BACKEND", "URL", "OK", "LATENCY", "ACTIVE", "SESSION", "NOTE")
+	fmt.Printf("%-10s %-38s %-6s %-8s %-10s %-10s %-6s %s\n",
+		"BACKEND", "URL", "OK", "LATENCY", "JOBS", "SESS", "SESSION", "NOTE")
 	for _, row := range rt.All(ctx) {
 		b, h := row.Backend, row.Health
 		ok := "no"
@@ -99,17 +99,28 @@ func cmdStatus(args []string) {
 		if b.Local {
 			note = "本机执行"
 		}
-		if !b.Local && h.MaxJobs > 0 && h.Active >= int64(h.MaxJobs) {
-			note = "已饱和"
+		jobs := fmt.Sprintf("%d/%d", h.Active, h.MaxJobs)
+		sess := "-"
+		if h.MaxSessions > 0 {
+			sess = fmt.Sprintf("%d/%d", h.Sessions, h.MaxSessions)
+		}
+		// 会话与任务分开计槽：只报一个 ACTIVE 会把「4 个空闲 pi」误读成「算力用满」。
+		if !b.Local {
+			switch {
+			case h.MaxSessions > 0 && h.Sessions >= int64(h.MaxSessions):
+				note = "会话已饱和"
+			case h.MaxJobs > 0 && h.Active >= int64(h.MaxJobs):
+				note = "任务已饱和"
+			}
 		}
 		url := b.URL
 		if b.Local {
 			url = "(local)"
 		}
-		fmt.Printf("%-10s %-38s %-6s %-8s %-10s %-6v %s\n",
+		fmt.Printf("%-10s %-38s %-6s %-8s %-10s %-10s %-6v %s\n",
 			b.Name, url, ok,
 			fmt.Sprintf("%dms", h.LatencyM),
-			fmt.Sprintf("%d/%d", h.Active, h.MaxJobs),
+			jobs, sess,
 			h.Session, note)
 	}
 }

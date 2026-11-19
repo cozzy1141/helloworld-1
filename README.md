@@ -60,6 +60,10 @@
 
 **健康检查带 TTL，但饱和时强制重探。** 缓存 `active` 会过期，若显示饱和就重新探测一次，避免把请求推给空闲实例。
 
+**会话与任务分开计槽。** 长驻 pi 会话和一次性 exec 走两个独立信号量（`-max-sessions` / `-max-jobs`）。早期两者共用一个：4 个空闲会话就把 `max-jobs 4` 占满，控制面判「已饱和」，新会话全部退回本机——1.8G 机器又被压垮，分流形同失效。
+
+**会话有活性探测。** `-session-idle 45m` 时服务端按空闲上限的 1/3 发 ping（夹在 10–30s），pong 或任意入站帧续命，超时就杀进程组并释放槽位。没有这层探测时，客户端被 `kill -9` 或 NAT 静默丢包不会发 FIN，`ReadMessage` 会永挂，槽位与子进程一起泄漏——ECS 上出现过 4/4 长期饱和就是这么来的。
+
 ---
 
 ## 4. 目录
@@ -256,7 +260,7 @@ HF_TOKEN=hf_xxx bash deploy/deploy-hf.sh
 ## 10. 运维
 
 ```bash
-bridge status                                  # 各后端健康/延迟/负载
+bridge status                                  # 各后端健康/延迟/负载（JOBS 与 SESS 分开）
 bridge exec -cwd /home/collin -- nvidia-smi    # 远端执行
 bridge sync push /home/collin/one-agent        # 推目录
 bridge sync pull /home/collin/one-agent        # 拉回

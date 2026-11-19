@@ -50,4 +50,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/bridge"]
 # 不传 -listen：由 serve 自己读 $PORT 并绑 0.0.0.0。
 CMD ["serve", "-name", "render", "-roots", "/work,/tmp,/home/runner", \
-     "-max-jobs", "2", "-timeout", "20m", "-max-output", "8388608"]
+     "-max-jobs", "2", "-max-sessions", "3", "-session-idle", "45m", \
+     "-timeout", "20m", "-max-output", "8388608"]

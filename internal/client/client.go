@@ -92,15 +92,17 @@ func (c *Client) sign(req *http.Request, bodyHash string) {
 
 // Health 探测执行端。
 type Health struct {
-	OK       bool   `json:"ok"`
-	Name     string `json:"name"`
-	UptimeS  int    `json:"uptime_s"`
-	Active   int64  `json:"active"`
-	MaxJobs  int    `json:"max_jobs"`
-	Session  bool   `json:"session"`
-	Host     string `json:"host"`
-	ErrText  string `json:"-"`
-	LatencyM int64  `json:"-"`
+	OK          bool   `json:"ok"`
+	Name        string `json:"name"`
+	UptimeS     int    `json:"uptime_s"`
+	Active      int64  `json:"active"`
+	MaxJobs     int    `json:"max_jobs"`
+	Sessions    int64  `json:"sessions"`
+	MaxSessions int    `json:"max_sessions"`
+	Session     bool   `json:"session"`
+	Host        string `json:"host"`
+	ErrText     string `json:"-"`
+	LatencyM    int64  `json:"-"`
 }
 
 // Health 发起健康检查（免签名，方便探针）。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -52,11 +53,11 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	if err := s.acquire(ctx); err != nil {
+	if err := s.acquireSession(ctx); err != nil {
 		writeAndClose(conn, websocket.CloseTryAgainLater, "busy")
 		return
 	}
-	defer s.release()
+	defer s.releaseSession()
 
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = cwd
@@ -89,6 +90,47 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	var closeOnce sync.Once
 	shutdown := func() {
 		closeOnce.Do(func() { close(closed) })
+	}
+
+	// 空闲回收：会话是长驻的，但「长驻」不等于「永久」。
+	// 客户端被 kill -9、网络静默断开（NAT 超时、容器重启）时 TCP 不会发 FIN，
+	// conn.ReadMessage 会永远阻塞，槽位和子进程一起泄漏——ECS 上出现过 4/4 常驻饱和，
+	// 所有新会话被迫退回本机。这里用 ping/pong 做活性探测，超时就当断线处理。
+	idle := s.cfg.SessionIdle
+	if idle > 0 {
+		extend := func() { _ = conn.SetReadDeadline(time.Now().Add(idle)) }
+		extend()
+		conn.SetPongHandler(func(string) error { extend(); return nil })
+		// 客户端主动 ping 时，除了回 pong 也要续命（ReadMessage 回来后 deadline 已被消费掉）。
+		conn.SetPingHandler(func(appData string) error {
+			if err := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second)); err != nil {
+				return err
+			}
+			extend()
+			return nil
+		})
+		// 探测间隔取空闲上限的 1/3，夹在 [10s, 30s]：太密浪费帧，太疏回收慢。
+		iv := idle / 3
+		if iv < 10*time.Second {
+			iv = 10 * time.Second
+		}
+		if iv > 30*time.Second {
+			iv = 30 * time.Second
+		}
+		go func() {
+			t := time.NewTicker(iv)
+			defer t.Stop()
+			for {
+				select {
+				case <-closed:
+					return
+				case <-t.C:
+					if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
+						return
+					}
+				}
+			}
+		}()
 	}
 
 	go func() {
@@ -153,7 +195,13 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				shutdown()
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					logf("session idle-reap backend=%s pid=%d idle=%s cwd=%s", s.cfg.Name, cmd.Process.Pid, idle, cwd)
+				}
 				return
+			}
+			if idle > 0 {
+				_ = conn.SetReadDeadline(time.Now().Add(idle))
 			}
 			if mt != websocket.BinaryMessage {
 				continue

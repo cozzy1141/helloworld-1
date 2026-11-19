@@ -155,6 +155,23 @@ func (r *Router) maybeWake(b client.Backend) {
 	}()
 }
 
+// capacity 返回用于容量判断的（已用, 上限）。
+//
+// 会话看 sessions/max_sessions：执行端把长驻会话与一次性任务分开计槽后，
+// 4 个空闲 pi 会话不会再被判成「4/4 饱和」而把新会话赶回本机。
+// 旧版本执行端不报这两项，退回 jobs 口径，行为不变。
+func capacity(h client.Health, needSession bool) (int64, int) {
+	if needSession && h.MaxSessions > 0 {
+		return h.Sessions, h.MaxSessions
+	}
+	return h.Active, h.MaxJobs
+}
+
+func saturated(h client.Health, needSession bool) bool {
+	active, limit := capacity(h, needSession)
+	return limit > 0 && active >= int64(limit)
+}
+
 // Pick 选出第一个可用后端。
 //
 // needSession=true 时只考虑声明支持会话的后端；
@@ -170,7 +187,7 @@ func (r *Router) Pick(ctx context.Context, needSession bool) (client.Backend, cl
 		}
 		h, ok := r.healthy(ctx, b)
 		// 缓存里的 active 会过期：显示饱和时重探一次，避免误判把请求推给空闲实例。
-		if !ok || (h.MaxJobs > 0 && h.Active >= int64(h.MaxJobs)) {
+		if !ok || saturated(h, needSession) {
 			r.Invalidate(b.Name)
 			h, ok = r.healthy(ctx, b)
 		}
@@ -178,8 +195,9 @@ func (r *Router) Pick(ctx context.Context, needSession bool) (client.Backend, cl
 			lastErr = fmt.Errorf("%s: unhealthy (%s)", b.Name, h.ErrText)
 			continue
 		}
-		if h.MaxJobs > 0 && h.Active >= int64(h.MaxJobs) {
-			lastErr = fmt.Errorf("%s: saturated (%d/%d)", b.Name, h.Active, h.MaxJobs)
+		if saturated(h, needSession) {
+			active, limit := capacity(h, needSession)
+			lastErr = fmt.Errorf("%s: saturated (%d/%d)", b.Name, active, limit)
 			continue
 		}
 		return b, h, nil
@@ -208,14 +226,14 @@ func (r *Router) Candidates(ctx context.Context, needSession bool) []client.Back
 			continue
 		}
 		h, ok := r.healthy(ctx, b)
-		if !ok || (h.MaxJobs > 0 && h.Active >= int64(h.MaxJobs)) {
+		if !ok || saturated(h, needSession) {
 			r.Invalidate(b.Name)
 			h, ok = r.healthy(ctx, b)
 		}
 		if !ok {
 			continue
 		}
-		if h.MaxJobs > 0 && h.Active >= int64(h.MaxJobs) {
+		if saturated(h, needSession) {
 			continue
 		}
 		out = append(out, b)

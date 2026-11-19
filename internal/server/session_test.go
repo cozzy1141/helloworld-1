@@ -1,0 +1,154 @@
+package server
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/client"
+)
+
+const testToken = "0123456789abcdef0123456789abcdef"
+
+// dialSession 用与 client 相同的方式签一个 WS 会话请求。
+func dialSession(t *testing.T, srv *httptest.Server, cwd string, argv ...string) *websocket.Conn {
+	t.Helper()
+	u := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/session?cwd=" + url.QueryEscape(cwd)
+	for _, a := range argv {
+		u += "&arg=" + url.QueryEscape(a)
+	}
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	hdr := http.Header{}
+	hdr.Set(auth.HeaderTs, ts)
+	hdr.Set(auth.HeaderSig, auth.Sign(testToken, ts, http.MethodGet, "/v1/session", ""))
+	d := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+	conn, resp, err := d.Dial(u, hdr)
+	if err != nil {
+		code := 0
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		t.Fatalf("dial session: %v (http %d)", err, code)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func healthOf(t *testing.T, srv *httptest.Server) client.Health {
+	t.Helper()
+	c := client.New(client.Backend{Name: "t", URL: srv.URL, Token: testToken})
+	return c.Health(context.Background())
+}
+
+func newTestServer(t *testing.T, cfg Config) *httptest.Server {
+	t.Helper()
+	cfg.Token = testToken
+	cfg.Name = "t"
+	if cfg.MaxOutput == 0 {
+		cfg.MaxOutput = 1 << 20
+	}
+	srv := httptest.NewServer(New(cfg).Handler())
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// waitSessions 等会话计数收敛到 want（真实子进程有启动延迟）。
+func waitSessions(t *testing.T, srv *httptest.Server, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h := healthOf(t, srv)
+		if h.Sessions == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("会话计数未收敛到 %d: sessions=%d active=%d err=%s", want, h.Sessions, h.Active, h.ErrText)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// 空闲会话必须被回收：客户端静默消失时 TCP 不会发 FIN，ReadMessage 会永挂，
+// 槽位与子进程一起泄漏——ECS 上就是这样长期 4/4 饱和、新会话被迫退回本机的。
+func TestSessionIdleReaped(t *testing.T) {
+	root := t.TempDir()
+	srv := newTestServer(t, Config{
+		MaxJobs:      2,
+		MaxSessions:  2,
+		SessionIdle:  400 * time.Millisecond,
+		AllowSession: true,
+		AllowedRoots: []string{root},
+	})
+	conn := dialSession(t, srv, root, "sleep", "30")
+	waitSessions(t, srv, 1)
+
+	// 不读不写，等服务端 ping 探测失败后主动打掉连接。
+	_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			break
+		}
+	}
+	waitSessions(t, srv, 0)
+}
+
+// 会话不占任务槽：4 个空闲 pi 不应让 exec 被判成饱和。
+func TestSessionsDoNotConsumeJobSlots(t *testing.T) {
+	root := t.TempDir()
+	srv := newTestServer(t, Config{
+		MaxJobs:      1,
+		MaxSessions:  4,
+		AllowSession: true,
+		AllowedRoots: []string{root},
+	})
+	cwd := root
+	dialSession(t, srv, cwd, "sleep", "30")
+	waitSessions(t, srv, 1)
+
+	c := client.New(client.Backend{Name: "t", URL: srv.URL, Token: testToken})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var out strings.Builder
+	code, err := c.Exec(ctx, client.ExecReq{Argv: []string{"echo", "hi"}, Cwd: cwd}, func(ev client.Event) {
+		if ev.T == "out" {
+			out.Write(ev.Bytes())
+		}
+	})
+	if err != nil {
+		t.Fatalf("会话占槽时 exec 失败: %v", err)
+	}
+	if code != 0 || !strings.Contains(out.String(), "hi") {
+		t.Fatalf("exec 结果异常: code=%d out=%q", code, out.String())
+	}
+	if h := healthOf(t, srv); h.Active != 0 {
+		t.Fatalf("任务槽未归还: active=%d", h.Active)
+	}
+}
+
+// 默认（未配 -max-sessions）保持旧语义，避免旧部署行为漂移。
+func TestMaxSessionsDefaultsToMaxJobs(t *testing.T) {
+	srv := newTestServer(t, Config{MaxJobs: 3, AllowSession: true})
+	if h := healthOf(t, srv); h.MaxSessions != 3 || h.MaxJobs != 3 {
+		t.Fatalf("默认会话上限应等于并发上限: %+v", h)
+	}
+}
+
+// 健康检查如实报会话容量，控制面才能区分「会话满」和「任务满」。
+func TestHealthReportsSessionCapacity(t *testing.T) {
+	srv := newTestServer(t, Config{MaxJobs: 3, MaxSessions: 7, AllowSession: true})
+	h := healthOf(t, srv)
+	if !h.OK {
+		t.Fatalf("health 未返回 ok: %s", h.ErrText)
+	}
+	if h.MaxJobs != 3 || h.MaxSessions != 7 {
+		t.Fatalf("容量字段不对: jobs=%d/%d sess=%d/%d", h.Active, h.MaxJobs, h.Sessions, h.MaxSessions)
+	}
+}

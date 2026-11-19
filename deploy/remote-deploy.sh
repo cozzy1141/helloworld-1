@@ -46,7 +46,8 @@ ExecStart=/usr/bin/docker run --rm --name bridge-runner \
   bridge-runner:1.0.0 \
   serve -listen :7860 -name ecs -roots /work,/tmp \
     -tls-cert /certs/cert.pem -tls-key /certs/key.pem \
-    -max-jobs 4 -timeout 20m -max-output 8388608
+    -max-jobs 4 -max-sessions 6 -session-idle 45m \
+    -timeout 20m -max-output 8388608
 ExecStop=/usr/bin/docker stop -t 15 bridge-runner
 
 [Install]
