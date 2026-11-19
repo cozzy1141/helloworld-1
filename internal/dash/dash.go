@@ -1,5 +1,8 @@
-// Package dash 提供一个只读的 bridge 面板：把各后端容量 + 主机画像 + 趋势
-// 聚合成一个页面，数据全部来自 /v1/health 与 /v1/sysinfo。
+// Package dash 提供一个只读的 bridge 控制面面板：把各后端容量 + 主机画像 +
+// 进程表 + 趋势 + 串行闸门状态聚合成一个页面。
+//
+// 数据全部来自执行端的 HMAC 端点（/v1/health、/v1/sysinfo、/v1/procs）与本地
+// 只读文件（趋势 JSONL、heavy-queue 状态）。面板唯一的写操作是"停进程"。
 //
 // 为什么放在控制面而不是执行端：面板要回答的是"这些后端里谁还能接活"，
 // 只有控制面同时看得见全部后端；执行端跑 serve 时只能看见自己。
@@ -50,43 +53,91 @@ type Backend struct {
 	Err          string        `json:"err"`
 	Sys          proto.SysInfo `json:"sys"`
 	History      []Sample      `json:"history"`
+
+	Procs      []proto.Proc `json:"procs"`
+	ProcsTotal int          `json:"procs_total"`
+	ProcsErr   string       `json:"procs_err"`
 }
 
 // Snapshot 是一次完整采集的结果。
 type Snapshot struct {
-	TS       int64     `json:"ts"`
-	Backends []Backend `json:"backends"`
+	TS         int64      `json:"ts"`
+	Version    string     `json:"version"`
+	Backends   []Backend  `json:"backends"`
+	Queue      QueueState `json:"queue"`
+	HistoryErr string     `json:"history_err"`
+}
+
+// Config 是采集器参数。
+type Config struct {
+	History    int                   // 每个后端保留的样本数（默认 90）
+	ProcsLimit int                   // 每张卡片列多少进程（默认 12，0 表示不采集）
+	StatePath  string                // 趋势落盘路径，空表示只留内存
+	QueuePath  string                // heavy-queue 状态文件，空表示不展示
+	LocalSys   func() proto.SysInfo  // local 后端画像（cmd 注入，避免依赖 server 包）
+	LocalProcs func(int) proto.Procs // local 后端进程表
+	Version    string                // 版本号，显示在页脚
 }
 
 // Collector 定时采集并保留环形历史。
 type Collector struct {
-	rt      *router.Router
-	history int                  // 每个后端保留的样本数
-	local   func() proto.SysInfo // local 后端画像采集（由 cmd 注入，避免依赖 server 包）
+	rt  *router.Router
+	cfg Config
+
+	hist *historyStore
 
 	mu   sync.RWMutex
 	snap Snapshot
-	hist map[string][]Sample
+	ring map[string][]Sample
 }
 
-// New 构造采集器。history <= 0 时用 90。
-func New(rt *router.Router, history int, local func() proto.SysInfo) *Collector {
-	if history <= 0 {
-		history = 90
+// New 构造采集器。
+func New(rt *router.Router, cfg Config) *Collector {
+	if cfg.History <= 0 {
+		cfg.History = 90
 	}
-	return &Collector{rt: rt, history: history, local: local, hist: map[string][]Sample{},
-		snap: Snapshot{TS: time.Now().Unix()}}
+	switch {
+	case cfg.ProcsLimit < 0:
+		cfg.ProcsLimit = 0 // 显式关闭进程采集
+	case cfg.ProcsLimit == 0:
+		cfg.ProcsLimit = 12
+	}
+	c := &Collector{
+		rt:   rt,
+		cfg:  cfg,
+		hist: newHistoryStore(cfg.StatePath),
+		ring: map[string][]Sample{},
+		snap: Snapshot{TS: time.Now().Unix()},
+	}
+	// 先把上次运行的历史读回来，重启后曲线是接上的而不是从零开始。
+	c.hist.load(func(name string, s Sample) {
+		h := append(c.ring[name], s)
+		if len(h) > cfg.History {
+			h = h[len(h)-cfg.History:]
+		}
+		c.ring[name] = h
+	})
+	return c
 }
 
 // Snapshot 返回最近一次采集结果的深拷贝（调用方可以随便改）。
 func (c *Collector) Snapshot() Snapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	out := Snapshot{TS: c.snap.TS, Backends: make([]Backend, len(c.snap.Backends))}
+	out := Snapshot{
+		TS:         c.snap.TS,
+		Version:    c.snap.Version,
+		HistoryErr: c.snap.HistoryErr,
+		Queue:      c.snap.Queue,
+		Backends:   make([]Backend, len(c.snap.Backends)),
+	}
 	copy(out.Backends, c.snap.Backends)
 	for i := range out.Backends {
 		out.Backends[i].History = append([]Sample{}, c.snap.Backends[i].History...)
+		out.Backends[i].Procs = append([]proto.Proc{}, c.snap.Backends[i].Procs...)
 	}
+	out.Queue.Running = append([]QueueItem{}, c.snap.Queue.Running...)
+	out.Queue.Queued = append([]QueueItem{}, c.snap.Queue.Queued...)
 	return out
 }
 
@@ -108,7 +159,7 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// Refresh 采集一轮：容量来自 router 的健康缓存，画像现拉。
+// Refresh 采集一轮：容量来自 router 的健康缓存，画像/进程现拉。
 func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	rows := c.rt.All(ctx)
 	byName := make(map[string]router.Row, len(rows))
@@ -121,7 +172,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	ordered := append([]client.Backend(nil), backends...)
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Priority > ordered[j].Priority })
 
-	out := Snapshot{TS: time.Now().Unix(), Backends: make([]Backend, 0, len(ordered))}
+	out := Snapshot{TS: time.Now().Unix(), Version: c.cfg.Version, Backends: make([]Backend, 0, len(ordered))}
 	for _, b := range ordered {
 		row := byName[b.Name]
 		e := Backend{
@@ -136,7 +187,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			MaxSessions:  row.Health.MaxSessions,
 			SessionIdleS: row.Health.SessionIdleS,
 			Note:         row.Health.ErrText,
-			Sys:          b2s(b.Local, row, c.local, ctx),
+			Sys:          c.sysFor(ctx, row),
 		}
 		if e.Local {
 			e.Note = "本机执行"
@@ -144,25 +195,45 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		// 两类错误分开展示：note 是"后端连不上"，err 是"后端活着但吐不出画像"
 		// （典型是旧版本执行端）。混在一起会让人以为服务挂了。
 		e.Err = e.Sys.ErrText
+
+		// 画像都拿不到就别再问进程表了，省一个超时等待。
+		if e.Sys.OK && c.cfg.ProcsLimit > 0 {
+			pr := c.procsFor(ctx, row)
+			e.Procs = pr.List
+			e.ProcsTotal = pr.Total
+			e.ProcsErr = pr.ErrText
+			if e.Procs == nil {
+				e.Procs = []proto.Proc{}
+			}
+		} else {
+			e.Procs = []proto.Proc{}
+		}
 		out.Backends = append(out.Backends, e)
 	}
 
 	out.TS = time.Now().Unix()
+	out.Queue = readQueue(c.cfg.QueuePath)
+
 	c.mu.Lock()
 	for i := range out.Backends {
 		e := &out.Backends[i]
 		if e.Sys.OK {
 			s := Sample{TS: out.TS, MemUsed: e.Sys.MemUsedP, SwapUsed: e.Sys.SwapUsedM,
 				Load1: e.Sys.Load1, Procs: e.Sys.Procs}
-			h := append(c.hist[e.Name], s)
-			if len(h) > c.history {
-				h = h[len(h)-c.history:]
+			h := append(c.ring[e.Name], s)
+			if len(h) > c.cfg.History {
+				h = h[len(h)-c.cfg.History:]
 			}
-			c.hist[e.Name] = h
+			c.ring[e.Name] = h
+			c.hist.append(e.Name, s)
 		}
 		// 用空切片而非 nil：JSON 里给前端 [] 比 null 好处理。
-		e.History = append([]Sample{}, c.hist[e.Name]...)
+		e.History = append([]Sample{}, c.ring[e.Name]...)
 	}
+	if c.hist.shouldCompact() {
+		c.hist.compact(c.ring)
+	}
+	out.HistoryErr = c.hist.errText()
 	c.snap = out
 	c.mu.Unlock()
 
@@ -170,13 +241,13 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	return c.Snapshot()
 }
 
-// b2s 取单个后端的画像：local 走注入的采集函数，远端走 HTTP。
-func b2s(local bool, row router.Row, fn func() proto.SysInfo, ctx context.Context) proto.SysInfo {
-	if local {
-		if fn == nil {
+// sysFor 取单个后端的画像：local 走注入的采集函数，远端走 HTTP。
+func (c *Collector) sysFor(ctx context.Context, row router.Row) proto.SysInfo {
+	if row.Backend.Local {
+		if c.cfg.LocalSys == nil {
 			return proto.SysInfo{Name: row.Backend.Name, ErrText: "本地采集未启用"}
 		}
-		return fn()
+		return c.cfg.LocalSys()
 	}
 	// 后端连健康检查都过不了时不要再打一次 sysinfo，省一个超时等待。
 	if !row.OK {
@@ -185,6 +256,18 @@ func b2s(local bool, row router.Row, fn func() proto.SysInfo, ctx context.Contex
 	si := client.New(row.Backend).SysInfo(ctx)
 	si.Name = row.Backend.Name
 	return si
+}
+
+func (c *Collector) procsFor(ctx context.Context, row router.Row) proto.Procs {
+	if row.Backend.Local {
+		if c.cfg.LocalProcs == nil {
+			return proto.Procs{Name: row.Backend.Name, ErrText: "本地进程采集未启用"}
+		}
+		return c.cfg.LocalProcs(c.cfg.ProcsLimit)
+	}
+	pr := client.New(row.Backend).Procs(ctx, c.cfg.ProcsLimit)
+	pr.Name = row.Backend.Name
+	return pr
 }
 
 func orDefault(s, def string) string {
@@ -226,7 +309,7 @@ func CheckOptions(o Options) error {
 	return nil
 }
 
-// Handler 返回面板的 HTTP 处理链：页面 + /api/state。
+// Handler 返回面板的 HTTP 处理链：页面 + /api/state + /api/kill。
 //
 // 路径按"后缀"匹配，是为了能挂在任意前缀后面（nginx 的 /dash/ 之类）：
 // 反代时前缀会被剥掉或保留，后缀匹配两种都能用，前端则用相对路径取数。
@@ -240,6 +323,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_ = json.NewEncoder(w).Encode(c.Snapshot())
+		case strings.HasSuffix(p, "/api/kill"):
+			c.handleKill(w, r)
 		case raw == "/" || strings.HasSuffix(raw, "/") || strings.HasSuffix(p, "/index.html"):
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")

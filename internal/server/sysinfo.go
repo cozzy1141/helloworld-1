@@ -1,147 +1,46 @@
 package server
 
 import (
-	"bufio"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
-	"runtime"
 	"strconv"
-	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/stickland1101/bridge/internal/proto"
+	"github.com/stickland1101/bridge/internal/sysprobe"
 )
 
 // SysInfo 是执行端的主机画像（定义在 proto，与 client 共用）。
 type SysInfo = proto.SysInfo
 
-// CollectSysInfo 采集本机画像。diskPath 用于磁盘占用（通常是 /work 所在分区）。
-// 任何单项读取失败都不报错：监控数据缺一项也比整个接口 500 强。
-func CollectSysInfo(name, diskPath string) SysInfo {
-	if diskPath == "" {
-		diskPath = "/"
-	}
-	si := SysInfo{OK: true, Name: name, Host: hostname(), DiskPath: diskPath, CPU: runtime.NumCPU()}
+// 包级 probe 只服务于 CLI 的 local 后端（没有 serve 进程可复用状态）。
+// 它保留上一次采样，所以连续两次调用能算出 cpu%/网速。
+var (
+	localProbe   = sysprobe.New()
+	localProbeMu sync.Mutex
+)
 
-	if raw, err := os.ReadFile("/proc/uptime"); err == nil {
-		si.UptimeS = int64(parseUptime(string(raw)))
-	}
-	if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
-		si.Load1, si.Load5, si.Load15 = parseLoadavg(string(raw))
-	}
-	if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
-		m := parseMeminfo(string(raw))
-		si.MemTotalM = m.totalKB / 1024
-		si.MemAvailM = m.availKB / 1024
-		si.SwapTotal = m.swapTotalKB / 1024
-		si.SwapUsedM = (m.swapTotalKB - m.swapFreeKB) / 1024
-		if m.totalKB > 0 {
-			used := m.totalKB - m.availKB
-			si.MemUsedP = round1(float64(used) * 100 / float64(m.totalKB))
-		}
-	}
-	if total, used, ok := diskUsage(diskPath); ok {
-		si.DiskTotal = total / (1 << 20)
-		si.DiskUsed = used / (1 << 20)
-		if total > 0 {
-			si.DiskUsedP = round1(float64(used) * 100 / float64(total))
-		}
-	}
-	si.Procs = countProcs()
+// CollectSysInfo 采集本机画像。diskPath 用于磁盘占用（通常是 /work 所在分区）。
+func CollectSysInfo(name, diskPath string) SysInfo {
+	localProbeMu.Lock()
+	defer localProbeMu.Unlock()
+	si := localProbe.Sys(diskPath)
+	si.Name = name
 	return si
 }
 
-type memStat struct {
-	totalKB, availKB        int64
-	swapTotalKB, swapFreeKB int64
-}
-
-// parseMeminfo 解析 /proc/meminfo（单位 kB）。
-func parseMeminfo(text string) memStat {
-	var m memStat
-	sc := bufio.NewScanner(strings.NewReader(text))
-	for sc.Scan() {
-		key, rest, ok := strings.Cut(sc.Text(), ":")
-		if !ok {
-			continue
-		}
-		n, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "kB")), 10, 64)
-		if err != nil {
-			continue
-		}
-		switch key {
-		case "MemTotal":
-			m.totalKB = n
-		case "MemAvailable":
-			m.availKB = n
-		case "SwapTotal":
-			m.swapTotalKB = n
-		case "SwapFree":
-			m.swapFreeKB = n
-		}
+// sysinfo 用服务端自己的 probe，避免与 CLI 的包级实例互抢采样。
+func (s *Server) sysinfo() SysInfo {
+	path := "/"
+	if len(s.cfg.AllowedRoots) > 0 {
+		path = s.cfg.AllowedRoots[0]
 	}
-	return m
-}
-
-// parseUptime 解析 /proc/uptime 的第一列（秒）。
-func parseUptime(text string) float64 {
-	f := strings.Fields(text)
-	if len(f) == 0 {
-		return 0
-	}
-	v, _ := strconv.ParseFloat(f[0], 64)
-	return v
-}
-
-// parseLoadavg 解析 /proc/loadavg 的前三列。
-func parseLoadavg(text string) (float64, float64, float64) {
-	f := strings.Fields(text)
-	get := func(i int) float64 {
-		if i >= len(f) {
-			return 0
-		}
-		v, _ := strconv.ParseFloat(f[i], 64)
-		return v
-	}
-	return get(0), get(1), get(2)
-}
-
-// diskUsage 返回目标路径所在分区的 (总量, 已用) 字节数。
-func diskUsage(path string) (int64, int64, bool) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
-		return 0, 0, false
-	}
-	bs := int64(st.Bsize)
-	total := int64(st.Blocks) * bs
-	free := int64(st.Bavail) * bs
-	return total, total - free, true
-}
-
-// countProcs 数 /proc 下的数字目录，等价于当前可调度进程数。
-func countProcs() int {
-	ents, err := os.ReadDir("/proc")
-	if err != nil {
-		return 0
-	}
-	n := 0
-	for _, e := range ents {
-		if !e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		if name[0] < '0' || name[0] > '9' {
-			continue
-		}
-		if _, err := strconv.Atoi(name); err == nil {
-			n++
-		}
-	}
-	return n
-}
-
-func round1(v float64) float64 {
-	return float64(int64(v*10+0.5)) / 10
+	si := s.probe.Sys(path)
+	si.Name = s.cfg.Name
+	return si
 }
 
 // handleSysInfo 返回执行端主机画像（与 exec/fs 同一套 HMAC 保护）。
@@ -150,11 +49,110 @@ func (s *Server) handleSysInfo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	path := "/"
-	if len(s.cfg.AllowedRoots) > 0 {
-		path = s.cfg.AllowedRoots[0]
-	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, CollectSysInfo(s.cfg.Name, path))
+	writeJSON(w, s.sysinfo())
+}
+
+// handleProcs 返回进程快照（面板的进程表）。
+//
+// 用独立端点而不是让面板跑 `ps`：exec 会占任务槽、会写日志、还要解析 NDJSON，
+// 5s 一次的轮询会把并发槽变成监控的代价。
+func (s *Server) handleProcs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	limit := 25
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 200 {
+			limit = n
+		}
+	}
+	pr := s.probe.Procs(limit)
+	pr.Name = s.cfg.Name
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, pr)
+}
+
+// killReq 是 POST /v1/kill 的请求体。
+type killReq struct {
+	PID    int    `json:"pid"`
+	Signal string `json:"signal"`
+}
+
+var killSignals = map[string]syscall.Signal{
+	"TERM": syscall.SIGTERM,
+	"KILL": syscall.SIGKILL,
+	"INT":  syscall.SIGINT,
+	"HUP":  syscall.SIGHUP,
+	"STOP": syscall.SIGSTOP,
+	"CONT": syscall.SIGCONT,
+}
+
+// handleKill 终止执行端上的一个进程（面板上的"一键 kill"）。
+//
+// 权限模型与 /v1/exec 一致：能签出请求就等于已经能跑任意命令，所以不加新限制，
+// 但把"能不能杀"的边界钉死在服务器侧，避免面板将来加别的入口时各写一套判断：
+//   - pid 必须 > 1（不许碰 init）
+//   - 不许杀服务自己
+//   - 目标进程必须属于执行端用户的 uid（杀别人的进程内核也不允许）
+//   - 信号白名单，杜绝 SEGV/ABRT 这种"看起来像崩溃"的用法
+func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req killReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if req.Signal == "" {
+		req.Signal = "TERM"
+	}
+	sig, ok := killSignals[req.Signal]
+	if !ok {
+		http.Error(w, "unsupported signal", http.StatusBadRequest)
+		return
+	}
+	if err := s.verifyKillable(req.PID); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := syscall.Kill(req.PID, sig); err != nil {
+		http.Error(w, "kill failed: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	logf("kill pid=%d signal=%s remote=%s", req.PID, req.Signal, r.RemoteAddr)
+	writeJSON(w, map[string]any{"ok": true, "pid": req.PID, "signal": req.Signal})
+}
+
+var (
+	errBadPID   = errors.New("pid 非法")
+	errSelfKill = errors.New("拒绝终止服务自身")
+	errNotOwner = errors.New("目标进程不属于执行端用户")
+)
+
+// verifyKillable 把上面列的三条边界做成可单独测试的函数。
+func (s *Server) verifyKillable(pid int) error {
+	if pid <= 1 {
+		return errBadPID
+	}
+	if pid == os.Getpid() {
+		return errSelfKill
+	}
+	fi, err := os.Stat("/proc/" + strconv.Itoa(pid))
+	if err != nil {
+		return errors.New("进程不存在")
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errors.New("无法读取进程属主")
+	}
+	if int(st.Uid) != os.Getuid() && os.Getuid() != 0 {
+		return errNotOwner
+	}
+	return nil
 }

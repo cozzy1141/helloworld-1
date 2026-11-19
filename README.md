@@ -45,7 +45,9 @@
 - `POST /v1/exec` — 一次性任务，NDJSON 流式返回
 - `GET  /v1/session` — WebSocket 双工 stdio（pi 会话走这里）
 - `POST/GET /v1/fs/{put,get,stat}` — tar 搬运目录
-- `GET  /v1/sysinfo` — 执行端主机画像（内存/Swap/负载/磁盘/进程数）
+- `GET  /v1/sysinfo` — 执行端主机画像（内存/Swap/CPU/负载/磁盘/网络/zram）
+- `GET  /v1/procs` — 进程快照（CPU/RSS/运行时长，命令已脱敏）
+- `POST /v1/kill` — 终止执行端进程（信号白名单 + 属主校验，面板"一键 kill"走这里）
 
 ---
 
@@ -157,6 +159,18 @@ bash deploy/render/detach.sh                                        # 摘掉
 免费实例 512MB / 0.1 CPU、15 分钟无流量休眠（冷启动 30–60s），
 因此 `priority` 压在 ECS 之下当分流，`max_concurrent` 只给 2。
 
+### 更新 ECS 执行端
+
+```bash
+make build VERSION=1.4.0          # 先构建：部署脚本只搬当前仓库的产物
+bash deploy/deploy-ecs.sh         # 唤醒 -> 传包 -> 远端构建镜像 -> 重启 -> 自检
+tail -n 30 /home/collin/bridge-deploy/deploy.log
+```
+
+脚本第一步会把 `./bridge` 与 `deploy/remote-deploy.sh` 同步进发布包 `~/bridge-deploy`。
+这一步是补出来的：以前包里留着上次的二进制，改完代码跑一遍脚本会"成功"但线上版本没变
+（曾因此让 ECS 一直跑 1.2.0，新画像字段全空）。宁可多一次 `install`，也不要假的部署成功。
+
 ### 控制面配置 `~/.config/bridge/backends.json`
 
 ```json
@@ -194,13 +208,23 @@ bash deploy/unmount-codeg.sh   # 一键回退
 ## 5.1 控制面面板 `bridge dash`
 
 ```bash
-bridge dash -listen 127.0.0.1:8765                     # 仅回环，无需认证
-bridge dash -listen 0.0.0.0:8765 -auth u:p             # 绑公网必须带认证，否则拒绝启动
+bridge dash -listen 127.0.0.1:8765                  # 仅回环，无需认证
+bridge dash -listen 0.0.0.0:8765 -auth u:p          # 绑公网必须带认证，否则拒绝启动
+bridge dash -procs 20 -history 90 -state ~/.local/state/bridge/dash-history.jsonl \
+            -queue-state ~/memmon/queue_state.json  # 各参数默认值即如此
 ```
 
-浏览器打开即是只读面板：每个后端一张卡片 —— 任务/会话占用条、内存/Swap/磁盘进度条、
-1·5·15 负载、进程数、会话回收阈值，外加内存% 与 1m 负载的 90 点趋势曲线
-（5s 一个采样，约 7.5 分钟）。数据只来自 `/v1/health` 与 `/v1/sysinfo`，面板本身不执行任何东西。
+浏览器打开就是一屏运维视图：
+
+| 区块 | 内容 |
+| --- | --- |
+| 后端卡片 | 任务/会话占用条（含并发上限、会话回收阈值）、内存/Swap/CPU/负载/磁盘/zram 进度条、网络上下行速率、内核与发行版、健康状态与延迟 |
+| 趋势曲线 | 内存 % 与 1m 负载，90 点（5s 一点 ≈ 7.5 分钟），**落盘到 JSONL，重启后曲线接得上** |
+| 进程表 | 每个后端 top-N（默认 12）进程：PID、CPU%、RSS、运行时长、命令行；Agent 进程带 ◆；每行一个 kill 按钮 |
+| 串行闸门 | heavy-queue 的运行/排队数目、并发上限、每条命令已排队多久 |
+
+数据全部来自执行端的 HMAC 端点（`/v1/health`、`/v1/sysinfo`、`/v1/procs`）与两个只读本地文件。
+唯一的写操作是"停进程"。
 
 设计取舍：
 
@@ -209,8 +233,12 @@ bridge dash -listen 0.0.0.0:8765 -auth u:p             # 绑公网必须带认�
 3. **认证用 `subtle.ConstantTimeCompare`**：避免按响应时间猜密码。
 4. **路径按后缀匹配**：`/` 与 `/dash/` 都能用，反代剥不剥前缀都行，前端用相对路径取数。
 5. **不引前端工具链**：页面内联在二进制里，ECS 上的构建不会因为 npm 从 20 秒变成十分钟。
+6. **进程列表走独立端点而不是 `exec ps`**：exec 会占任务槽、写日志、还要解 NDJSON，5s 一次的轮询会把并发槽变成监控的代价。
+7. **脱敏在产出侧做**：命令行里的 `--token=`/`Authorization:`/`ghp_…`/`sk-…` 在离开执行端之前就被替换成 `***`（`/v1/procs` 与闸门命令同样处理）。面板会把命令渲染进浏览器，靠前端遮盖等于没遮。
+8. **kill 有三道闸**：`X-Bridge-Dash: 1` 自定义头（跨站表单发不出，等于 CSRF 令牌）、basic auth、服务端信号白名单（TERM/KILL/INT）+ "不许杀 pid 1 / 服务自身 / 别人的进程"。权限模型与 `exec` 一致——能签出 exec 的人本来就能跑任意命令，这里只是把常用操作变成一次点击。
+9. **趋势用 JSONL 而不是数据库**：追加 O(1)、崩溃最多丢一行、出问题能直接 `tail`；超过 4MB 自动用内存环重写。项目零第三方依赖，不想为 90 个点引进 SQLite。
 
-接管 `load.stickland.top` 的思路（面板替代 HostPanel 的"概览"部分）：
+接管 `load.stickland.top` 的思路（面板已覆盖 HostPanel 的概览 / 趋势 / 进程 kill / 队列闸门四块）：
 
 ```nginx
 # deploy/nginx/dash.conf
@@ -222,6 +250,9 @@ location /dash/ {
 }
 ```
 
+两个入口并存时，HostPanel 仍是"能改配置"的那一侧（闸门开关、队列规则），
+bridge dash 只读；要不要把写也搬过来，取决于是否需要让面板能改 `queue_rules.conf`。
+
 常驻用 `deploy/systemd/bridge-dash.service`（user unit）：
 
 ```bash
@@ -231,8 +262,14 @@ systemctl --user daemon-reload && systemctl --user enable --now bridge-dash
 sudo loginctl enable-linger $USER   # 让 user unit 在无登录时也能随开机启动
 ```
 
-HostPanel（MemMon）现在还多三件 bridge 没有的东西：历史趋势落盘、进程表 + 一键 kill、
-heavy-queue 串行闸门状态。这三块补齐之前，建议面板作为**并列**入口而不是直接替换。
+没有 linger 时（本机就是这种情况），user unit 只活到登录会话结束，所以另配一条 cron 兜底：
+
+```
+*/5 * * * * pgrep -f "[b]ridge dash -listen 127.0.0.1:8765" >/dev/null || \
+  (nohup /home/collin/.local/bin/bridge dash -listen 127.0.0.1:8765 >> /home/collin/.local/state/bridge/dash.log 2>&1 &)
+```
+
+`[b]` 的写法是为了让 pgrep 不匹配到 cron 自己的 shell 命令行，否则守护永远不生效。
 
 ---
 
@@ -308,7 +345,7 @@ HF_TOKEN=hf_xxx bash deploy/deploy-hf.sh
 ```bash
 bridge status                                  # 各后端健康/延迟/负载（JOBS 与 SESS 分开）
 bridge status -v                               # 追加各后端主机画像（内存/Swap/负载/磁盘）
-bridge dash -listen 127.0.0.1:8765             # 控制面只读面板（浏览器看趋势）
+bridge dash -listen 127.0.0.1:8765             # 控制面面板（容量/趋势/进程/闸门）
 bridge exec -cwd /home/collin -- nvidia-smi    # 远端执行
 bridge sync push /home/collin/one-agent        # 推目录
 bridge sync pull /home/collin/one-agent        # 拉回
@@ -320,4 +357,7 @@ docker logs bridge-runner                      # 执行端日志
 本机装什么监控面板都看不见它——OOM（退出码 137）只有事后从日志里才知道。
 把远端 mem/swap 拉回控制面，选路前就能判断这台机器还能不能接活。
 
-排障顺序：`bridge status -v` → shim 日志看 `CANDIDATES/FORWARD/DIAL-FAIL` → 执行端 `docker logs` → codeg 日志看 `Initialize responded`。
+排障顺序：`bridge dash` 面板 → `bridge status -v` → shim 日志看 `CANDIDATES/FORWARD/DIAL-FAIL` → 执行端 `docker logs` → codeg 日志看 `Initialize responded`。
+
+面板上按 kill 的真实链路：`dash` → `POST /v1/kill`（HMAC 签名）→ 执行端校验属主与信号 → `syscall.Kill`。
+本地后端由 dash 自己发信号（同一台机器，不需要绕 HTTP）。

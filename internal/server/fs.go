@@ -11,6 +11,7 @@ import (
 // 文件搬运走 tar over HTTP，而不是 rsync：
 //   - rsync 需要远端 shell，HF Space 没有
 //   - rsync 全目录扫描在 1.8G 小机器上会打满磁盘 IO（上一版就是这么把 codeg 拖死的）
+//
 // tar 是流式、单次、可限流，代价是牺牲增量性——但可控。
 const maxTarBytes = 2 << 30 // 2 GiB
 

@@ -11,6 +11,16 @@ export PYTHONPATH=/home/collin/.local/ecs-sdk
 KEY=/home/collin/.ssh/ecs_control_ed25519
 SSH="ssh -i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=15 -o ServerAliveInterval=20 root@$ECS_HOST"
 
+# 部署包里的二进制必须来自当前仓库构建，否则会出现"改了代码、线上还是老版本"
+# 的假成功（历史上就踩过：包里留着 1.2.0，ECS 一直跑旧画像）。
+if [[ ! -x /home/collin/bridge/bridge ]]; then
+  echo "!! 先构建：cd /home/collin/bridge && make build VERSION=x.y.z" >&2
+  exit 1
+fi
+install -m 0755 /home/collin/bridge/bridge "$SRC/bridge"
+install -m 0755 /home/collin/bridge/deploy/remote-deploy.sh "$SRC/remote-deploy.sh"
+echo "[0] 已同步二进制 $(/home/collin/bridge/bridge version) 到 $SRC"
+
 echo "[a] 确保 ECS Running"
 python3 /home/collin/.local/bin/ecs-ctl.py ensure-running 2>&1 | tail -2
 

@@ -15,6 +15,7 @@ import (
 	"github.com/stickland1101/bridge/internal/dash"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/server"
+	"github.com/stickland1101/bridge/internal/sysprobe"
 )
 
 // cmdDash 在控制面跑只读面板：聚合全部后端的容量与主机画像。
@@ -27,6 +28,9 @@ func cmdDash(args []string) {
 	auth := fs.String("auth", "", "HTTP Basic 认证 user:pass；绑非回环地址时必填")
 	interval := fs.Int("interval", 5, "采集间隔秒")
 	hist := fs.Int("history", 90, "每个后端保留的趋势点数")
+	procs := fs.Int("procs", 12, "每张卡片列出的进程数（0 表示不采集）")
+	state := fs.String("state", defaultStatePath(), "趋势落盘文件（空表示只留内存）")
+	queuePath := fs.String("queue-state", defaultQueuePath(), "heavy-queue 状态文件（空表示不展示）")
 	cfg := fs.String("config", "", "后端配置文件")
 	fs.Parse(args)
 
@@ -37,7 +41,24 @@ func cmdDash(args []string) {
 	}
 
 	rt := mustRouter(*cfg)
-	col := dash.New(rt, *hist, func() proto.SysInfo { return server.CollectSysInfo("local", "/") })
+	localProbe := sysprobe.New()
+	col := dash.New(rt, dash.Config{
+		History:    *hist,
+		ProcsLimit: *procs,
+		StatePath:  *state,
+		QueuePath:  *queuePath,
+		Version:    "v" + Version,
+		LocalSys: func() proto.SysInfo {
+			return server.CollectSysInfo("local", "/")
+		},
+		// 本机进程表直接用 sysprobe：dash 与"local 后端"在同一台机器上，
+		// 没有 serve 进程可问，走 HTTP 只会绕一圈还多一个端口。
+		LocalProcs: func(limit int) proto.Procs {
+			pr := localProbe.Procs(limit)
+			pr.Name = "local"
+			return pr
+		},
+	})
 
 	srv := &http.Server{
 		Addr:              *listen,
@@ -55,6 +76,12 @@ func cmdDash(args []string) {
 	}
 	fmt.Printf("bridge dash 已启动: http://%s/  采集 %ds · 历史 %d 点 · 认证 %s\n",
 		displayAddr(ln.Addr().String()), *interval, *hist, authState(*auth))
+	if *state != "" {
+		fmt.Printf("  趋势落盘: %s\n", *state)
+	}
+	if *queuePath != "" {
+		fmt.Printf("  串行闸门: %s\n", *queuePath)
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -66,6 +93,24 @@ func cmdDash(args []string) {
 		fmt.Fprintf(os.Stderr, "服务退出: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// defaultStatePath 把趋势写到用户状态目录：重启面板后曲线能接上。
+func defaultStatePath() string {
+	dir, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return dir + "/.local/state/bridge/dash-history.jsonl"
+}
+
+// defaultQueuePath 指向既有 heavy-queue 的状态文件；文件不存在时面板自动隐藏该卡片。
+func defaultQueuePath() string {
+	dir, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return dir + "/memmon/queue_state.json"
 }
 
 func authState(a string) string {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -23,10 +24,12 @@ const testToken = "dash-test-token"
 // fakeBackend 模拟一个执行端：/v1/health 公开，/v1/sysinfo 需 HMAC。
 // 用真实的 auth.Verify 校验签名，这样客户端签名逻辑一旦回退，测试就会红。
 type fakeBackend struct {
-	srv      *httptest.Server
-	healthy  atomic.Bool
-	calls    atomic.Int64 // sysinfo 被调用次数
-	memAvail int64
+	srv       *httptest.Server
+	healthy   atomic.Bool
+	calls     atomic.Int64 // sysinfo 被调用次数
+	procCalls atomic.Int64 // procs 被调用次数
+	killed    atomic.Value // 最近一次 kill 请求体
+	memAvail  int64
 }
 
 func newFakeBackend(t *testing.T) *fakeBackend {
@@ -55,6 +58,30 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 				"load1":0.5,"cpu":2,"mem_total_mb":1024,"mem_avail_mb":` + itoa(f.memAvail) + `,
 				"mem_used_pct":50,"swap_total_mb":100,"swap_used_mb":10,
 				"disk_path":"/","disk_total_mb":1000,"disk_used_mb":100,"disk_used_pct":10,"procs":7}`))
+		case "/v1/procs":
+			f.procCalls.Add(1)
+			if err := auth.Verify(testToken, r.Header.Get(auth.HeaderTs), r.Method, r.URL.Path,
+				"", r.Header.Get(auth.HeaderSig), time.Now()); err != nil {
+				http.Error(w, err.Error(), http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"name":"fake","ts":1700000000,"total":42,"list":[
+				{"pid":100,"ppid":1,"user":"u","cpu":12.5,"rss_mb":64,"etimes":3600,
+				 "cmd":"pi --mode rpc","agent":true},
+				{"pid":101,"ppid":1,"user":"u","cpu":1.5,"rss_mb":8,"etimes":60,
+				 "cmd":"nginx: worker","agent":false}]}`))
+		case "/v1/kill":
+			// 服务端也把 body 纳入哈希：这里必须照样算，否则测不出客户端漏签。
+			body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<10))
+			if err := auth.Verify(testToken, r.Header.Get(auth.HeaderTs), r.Method, r.URL.Path,
+				auth.BodyHash(body), r.Header.Get(auth.HeaderSig), time.Now()); err != nil {
+				http.Error(w, err.Error(), http.StatusUnauthorized)
+				return
+			}
+			f.killed.Store(string(body))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"pid":100,"signal":"TERM"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -115,7 +142,7 @@ func TestCheckOptions(t *testing.T) {
 func TestRefreshCollectsCapacityAndSysinfo(t *testing.T) {
 	f := newFakeBackend(t)
 	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
-	c := New(rt, 10, nil)
+	c := New(rt, Config{History: 10})
 
 	c.Refresh(context.Background())
 	snap := c.Snapshot()
@@ -141,7 +168,7 @@ func TestRefreshCollectsCapacityAndSysinfo(t *testing.T) {
 func TestHistoryRingIsCapped(t *testing.T) {
 	f := newFakeBackend(t)
 	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
-	c := New(rt, 3, nil)
+	c := New(rt, Config{History: 3})
 
 	for i := 0; i < 5; i++ {
 		f.memAvail = int64(100 + i)
@@ -159,7 +186,7 @@ func TestUnhealthyBackendSkipsSysinfo(t *testing.T) {
 	f := newFakeBackend(t)
 	f.healthy.Store(false)
 	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
-	c := New(rt, 10, nil)
+	c := New(rt, Config{History: 10})
 
 	c.Refresh(context.Background())
 	b := c.Snapshot().Backends[0]
@@ -178,10 +205,10 @@ func TestUnhealthyBackendSkipsSysinfo(t *testing.T) {
 func TestLocalBackendUsesInjectedCollector(t *testing.T) {
 	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
 	called := 0
-	c := New(rt, 10, func() proto.SysInfo {
+	c := New(rt, Config{History: 10, LocalSys: func() proto.SysInfo {
 		called++
 		return proto.SysInfo{OK: true, Name: "local", MemTotalM: 1806, MemAvailM: 546, MemUsedP: 69.7, Procs: 150}
-	})
+	}})
 
 	// local 后端没有 URL，健康检查走本地判定；只要画像与历史被记录即可。
 	c.Refresh(context.Background())
@@ -203,7 +230,7 @@ func TestLocalBackendUsesInjectedCollector(t *testing.T) {
 func TestStateEndpointJSON(t *testing.T) {
 	f := newFakeBackend(t)
 	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
-	c := New(rt, 10, nil)
+	c := New(rt, Config{History: 10})
 	c.Refresh(context.Background())
 
 	srv := httptest.NewServer(c.Handler(""))
@@ -228,7 +255,7 @@ func TestStateEndpointJSON(t *testing.T) {
 
 func TestPageAndUnknownPath(t *testing.T) {
 	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
-	c := New(rt, 10, nil)
+	c := New(rt, Config{History: 10})
 	srv := httptest.NewServer(c.Handler(""))
 	defer srv.Close()
 
@@ -281,7 +308,7 @@ func TestPageAndUnknownPath(t *testing.T) {
 
 func TestBasicAuthGuard(t *testing.T) {
 	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
-	c := New(rt, 10, nil)
+	c := New(rt, Config{History: 10})
 	srv := httptest.NewServer(c.Handler("admin:s3cret"))
 	defer srv.Close()
 
@@ -325,7 +352,7 @@ func TestHistoryNeverNullForBrokenBackend(t *testing.T) {
 	f := newFakeBackend(t)
 	f.healthy.Store(false)
 	rt := loadRouter(t, `{"name":"dead","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
-	c := New(rt, 10, nil)
+	c := New(rt, Config{History: 10})
 	c.Refresh(context.Background())
 
 	raw, err := json.Marshal(c.Snapshot())
@@ -334,5 +361,323 @@ func TestHistoryNeverNullForBrokenBackend(t *testing.T) {
 	}
 	if strings.Contains(string(raw), `"history":null`) {
 		t.Fatalf("history 序列化成 null:\n%s", raw)
+	}
+}
+
+// —— 进程表 ——
+
+func TestRefreshCollectsProcs(t *testing.T) {
+	f := newFakeBackend(t)
+	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
+	c := New(rt, Config{History: 5, ProcsLimit: 10})
+
+	c.Refresh(context.Background())
+	b := c.Snapshot().Backends[0]
+	if len(b.Procs) != 2 || b.ProcsTotal != 42 {
+		t.Fatalf("进程表 = %d 条 / total %d", len(b.Procs), b.ProcsTotal)
+	}
+	if !b.Procs[0].Agent || b.Procs[0].PID != 100 || b.Procs[0].CPUPct != 12.5 {
+		t.Fatalf("进程字段错误: %+v", b.Procs[0])
+	}
+	if b.ProcsErr != "" {
+		t.Fatalf("不该有错误: %s", b.ProcsErr)
+	}
+}
+
+// ProcsLimit=0 时完全不采集进程，省掉每轮一次的额外请求。
+func TestProcsLimitZeroSkipsCollection(t *testing.T) {
+	f := newFakeBackend(t)
+	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
+	c := New(rt, Config{History: 5, ProcsLimit: -1})
+
+	c.Refresh(context.Background())
+	if got := f.procCalls.Load(); got != 0 {
+		t.Fatalf("ProcsLimit<0 仍请求了 %d 次 /v1/procs", got)
+	}
+	if len(c.Snapshot().Backends[0].Procs) != 0 {
+		t.Fatal("不应有进程数据")
+	}
+}
+
+// 后端不可用时不该再问进程表：那只会白等一个超时。
+func TestUnhealthyBackendSkipsProcs(t *testing.T) {
+	f := newFakeBackend(t)
+	f.healthy.Store(false)
+	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
+	c := New(rt, Config{History: 5, ProcsLimit: 10})
+
+	c.Refresh(context.Background())
+	if got := f.procCalls.Load(); got != 0 {
+		t.Fatalf("不可用后端仍请求了 %d 次 /v1/procs", got)
+	}
+}
+
+// —— 趋势落盘 ——
+
+func TestHistoryPersistsAcrossRestart(t *testing.T) {
+	f := newFakeBackend(t)
+	statePath := filepath.Join(t.TempDir(), "hist.jsonl")
+	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
+
+	c1 := New(rt, Config{History: 5, StatePath: statePath})
+	for i := 0; i < 3; i++ {
+		f.memAvail = int64(100 + i)
+		c1.Refresh(context.Background())
+	}
+	if got := len(c1.Snapshot().Backends[0].History); got != 3 {
+		t.Fatalf("首次运行历史 = %d", got)
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("落盘文件不存在: %v", err)
+	}
+
+	// "重启"：新建采集器应当把磁盘上的点读回来，且不重复计数。
+	c2 := New(rt, Config{History: 5, StatePath: statePath})
+	c2.Refresh(context.Background())
+	h := c2.Snapshot().Backends[0].History
+	if len(h) != 4 {
+		t.Fatalf("重启后历史 = %d，应为 3(旧)+1(新)", len(h))
+	}
+	// 顺序必须是从旧到新：末点是最新一次采集。
+	if h[len(h)-1].MemUsed != 50 {
+		t.Fatalf("末点不是最新样本: %+v", h[len(h)-1])
+	}
+}
+
+// 环上限对落盘数据同样生效：读回来的历史也要裁到 history 个点。
+func TestHistoryLoadRespectsCap(t *testing.T) {
+	f := newFakeBackend(t)
+	statePath := filepath.Join(t.TempDir(), "hist.jsonl")
+	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
+
+	c1 := New(rt, Config{History: 10, StatePath: statePath})
+	for i := 0; i < 6; i++ {
+		c1.Refresh(context.Background())
+	}
+	c2 := New(rt, Config{History: 2, StatePath: statePath})
+	c2.Refresh(context.Background())
+	if got := len(c2.Snapshot().Backends[0].History); got != 2 {
+		t.Fatalf("历史 = %d，应被裁到 2", got)
+	}
+}
+
+// 损坏行不能阻止面板启动：跳过即可，历史是锦上添花。
+func TestHistorySkipsCorruptLines(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "hist.jsonl")
+	body := `{"name":"fake","ts":1,"mem":10,"swap":0,"load":0.1,"procs":1}
+not-json-at-all
+{"name":"","ts":2}
+{"name":"fake","ts":3,"mem":20,"swap":0,"load":0.2,"procs":2}
+`
+	if err := os.WriteFile(statePath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeBackend(t)
+	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
+	c := New(rt, Config{History: 10, StatePath: statePath})
+	c.Refresh(context.Background())
+	h := c.Snapshot().Backends[0].History
+	if len(h) != 3 {
+		t.Fatalf("历史 = %d，应为 2 条有效 + 1 条新采集", len(h))
+	}
+	if h[0].MemUsed != 10 || h[1].MemUsed != 20 {
+		t.Fatalf("旧样本顺序/内容错误: %+v", h)
+	}
+}
+
+// —— kill 端点 ——
+
+// postKill 走完整 HTTP 链路（含 basic auth/自定义头）。
+func postKill(t *testing.T, url, body string, withHeader bool) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url+"/api/kill", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if withHeader {
+		req.Header.Set("X-Bridge-Dash", "1")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, string(out)
+}
+
+func TestKillProxyToRemoteBackend(t *testing.T) {
+	f := newFakeBackend(t)
+	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
+	srv := httptest.NewServer(New(rt, Config{History: 5}).Handler(""))
+	defer srv.Close()
+
+	code, body := postKill(t, srv.URL, `{"backend":"fake","pid":4242,"signal":"KILL"}`, true)
+	if code != http.StatusOK {
+		t.Fatalf("kill 返回 %d: %s", code, body)
+	}
+	got, _ := f.killed.Load().(string)
+	if !strings.Contains(got, `"pid":4242`) || !strings.Contains(got, `"signal":"KILL"`) {
+		t.Fatalf("远端收到的请求体不对: %q", got)
+	}
+}
+
+// 自定义头缺失时拒绝：这是跨站请求伪造的屏障。
+func TestKillRequiresCustomHeader(t *testing.T) {
+	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
+	srv := httptest.NewServer(New(rt, Config{History: 5}).Handler(""))
+	defer srv.Close()
+
+	code, body := postKill(t, srv.URL, `{"backend":"local","pid":2}`, false)
+	if code != http.StatusForbidden {
+		t.Fatalf("缺头应 403，得到 %d: %s", code, body)
+	}
+}
+
+func TestKillRejectsBadInput(t *testing.T) {
+	f := newFakeBackend(t)
+	rt := loadRouter(t, `{"name":"fake","url":"`+f.srv.URL+`","token":"`+testToken+`","priority":10}`)
+	srv := httptest.NewServer(New(rt, Config{History: 5}).Handler(""))
+	defer srv.Close()
+
+	cases := []struct {
+		name, body string
+		want       int
+	}{
+		{"pid=1", `{"backend":"fake","pid":1}`, http.StatusBadRequest},
+		{"pid=0", `{"backend":"fake","pid":0}`, http.StatusBadRequest},
+		{"pid 负数", `{"backend":"fake","pid":-5}`, http.StatusBadRequest},
+		{"未知后端", `{"backend":"nope","pid":100}`, http.StatusBadRequest},
+		{"非法信号", `{"backend":"fake","pid":100,"signal":"SEGV"}`, http.StatusBadRequest},
+		{"坏 JSON", `{`, http.StatusBadRequest},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			code, body := postKill(t, srv.URL, c.body, true)
+			if code != c.want {
+				t.Fatalf("返回 %d，应为 %d: %s", code, c.want, body)
+			}
+		})
+	}
+	// GET 不允许：只读操作才用 GET。
+	resp, err := http.Get(srv.URL + "/api/kill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		t.Fatal("GET /api/kill 不应成功")
+	}
+}
+
+// local 后端走进程内 syscall.Kill：起一个真子进程再停掉它。
+func TestKillLocalProcess(t *testing.T) {
+	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
+	srv := httptest.NewServer(New(rt, Config{History: 5}).Handler(""))
+	defer srv.Close()
+
+	child, wait := spawnSleep(t)
+	code, body := postKill(t, srv.URL, `{"backend":"local","pid":`+itoa(int64(child))+`,"signal":"TERM"}`, true)
+	if code != http.StatusOK {
+		childKill(wait)
+		t.Fatalf("kill 返回 %d: %s", code, body)
+	}
+	select {
+	case <-wait:
+	case <-time.After(3 * time.Second):
+		childKill(wait)
+		t.Fatal("子进程未被终止")
+	}
+}
+
+// 面板不允许把自己杀掉（否则一次误点就永久失联）。
+func TestKillRejectsSelf(t *testing.T) {
+	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
+	srv := httptest.NewServer(New(rt, Config{History: 5}).Handler(""))
+	defer srv.Close()
+
+	code, body := postKill(t, srv.URL, `{"backend":"local","pid":`+itoa(int64(os.Getpid()))+`}`, true)
+	if code != http.StatusBadRequest {
+		t.Fatalf("杀自身应 400，得到 %d: %s", code, body)
+	}
+}
+
+// —— 串行闸门 ——
+
+func TestQueueReadsAndSanitizes(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "queue_state.json")
+	body := `{"ts":"2026-11-19 20:38:19","enabled":true,"max_concurrent":1,
+		"running":[{"pid":11,"cmd":"python3 backtest.py --slow","since":100}],
+		"queued":[
+			{"pid":12,"cmd":"curl -H Authorization: Bearer github_pat_11ABCDEFG0123456789 https://x","since":200},
+			{"pid":13,"cmd":"bash -c sleep 9","since":300}],
+		"counts":{"running":1,"queued":2}}`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	q := readQueue(p)
+	if !q.Available || !q.Enabled || q.MaxConcurrent != 1 {
+		t.Fatalf("闸门基本字段错误: %+v", q)
+	}
+	if q.RunningN != 1 || q.QueuedN != 2 {
+		t.Fatalf("计数错误: run=%d queued=%d", q.RunningN, q.QueuedN)
+	}
+	if len(q.Running) != 1 || len(q.Queued) != 2 {
+		t.Fatalf("条目数错误: %+v", q)
+	}
+	// 排队命令带 PAT，落进浏览器前必须脱敏。
+	for _, it := range q.Queued {
+		if strings.Contains(it.Cmd, "github_pat_11ABCDEFG") {
+			t.Fatalf("未脱敏: %q", it.Cmd)
+		}
+	}
+}
+
+// 状态文件不存在/未配置时不该让整页失败，只是不展示卡片。
+func TestQueueMissingFile(t *testing.T) {
+	if q := readQueue(""); q.Available || q.Err == "" {
+		t.Fatalf("未配置时应 Available=false 且有提示: %+v", q)
+	}
+	q := readQueue(filepath.Join(t.TempDir(), "nope.json"))
+	if q.Available || q.Err == "" {
+		t.Fatalf("文件缺失时应 Available=false 且有提示: %+v", q)
+	}
+}
+
+// 快照里必须带上闸门状态，前端才知道渲染什么。
+func TestSnapshotCarriesQueue(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "q.json")
+	if err := os.WriteFile(p, []byte(`{"enabled":true,"max_concurrent":2,"running":[],"queued":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
+	c := New(rt, Config{History: 3, QueuePath: p, ProcsLimit: -1,
+		LocalSys: func() proto.SysInfo { return proto.SysInfo{OK: true, Name: "local"} }})
+	c.Refresh(context.Background())
+	q := c.Snapshot().Queue
+	if !q.Available || q.MaxConcurrent != 2 {
+		t.Fatalf("快照里的闸门状态错误: %+v", q)
+	}
+}
+
+// spawnSleep 起一个 sleep 子进程并返回 pid 与"已退出"信号。
+func spawnSleep(t *testing.T) (int, chan struct{}) {
+	t.Helper()
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("起子进程失败: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	return cmd.Process.Pid, done
+}
+
+func childKill(done chan struct{}) {
+	select {
+	case <-done:
+	default:
 	}
 }

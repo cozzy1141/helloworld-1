@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
-	"io"
 	"os/user"
 	"path/filepath"
 	"strconv"

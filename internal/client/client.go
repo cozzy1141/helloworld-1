@@ -145,6 +145,15 @@ func (c *Client) Health(ctx context.Context) Health {
 // SysInfo 是执行端主机画像（定义在 proto，与 server 共用）。
 type SysInfo = proto.SysInfo
 
+// Procs 是执行端进程快照（定义在 proto，与 server 共用）。
+type Procs = proto.Procs
+
+// killReq 与 server.killReq 对应。
+type killReq struct {
+	PID    int    `json:"pid"`
+	Signal string `json:"signal"`
+}
+
 // SysInfo 拉取执行端主机画像。失败时 ErrText 非空、其余字段为零值。
 func (c *Client) SysInfo(ctx context.Context) SysInfo {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.B.URL+"/v1/sysinfo", nil)
@@ -166,6 +175,63 @@ func (c *Client) SysInfo(ctx context.Context) SysInfo {
 		return SysInfo{ErrText: err.Error()}
 	}
 	return si
+}
+
+// Procs 拉取执行端进程快照（面板进程表）。
+func (c *Client) Procs(ctx context.Context, limit int) Procs {
+	u := c.B.URL + "/v1/procs"
+	if limit > 0 {
+		u += "?limit=" + strconv.Itoa(limit)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return Procs{ErrText: err.Error()}
+	}
+	c.sign(req, "")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return Procs{ErrText: err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return Procs{ErrText: fmt.Sprintf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
+	}
+	var pr Procs
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&pr); err != nil {
+		return Procs{ErrText: err.Error()}
+	}
+	return pr
+}
+
+// Kill 让执行端终止一个进程。signal 为空时用 TERM。
+//
+// 走专门端点而不是 `exec kill`：exec 会占任务槽、写日志、还要解 NDJSON，
+// 而"停一个吃满内存的进程"本身是毫秒级操作，不该排队等并发槽。
+func (c *Client) Kill(ctx context.Context, pid int, signal string) error {
+	if signal == "" {
+		signal = "TERM"
+	}
+	body, err := json.Marshal(killReq{PID: pid, Signal: signal})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.B.URL+"/v1/kill", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.sign(req, auth.BodyHash(body))
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
 }
 
 // Event 与 server.execEvent 对应。

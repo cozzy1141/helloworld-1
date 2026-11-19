@@ -23,6 +23,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/sysprobe"
 )
 
 // Config 是执行端配置。
@@ -49,8 +50,9 @@ type Server struct {
 	ssem     chan struct{} // 会话槽：与任务槽分开，长驻空闲会话不应占满 exec 并发
 	started  time.Time
 	upgrader websocket.Upgrader
-	active   int64 // 已占任务槽
-	sessions int64 // 已占会话槽
+	active   int64           // 已占任务槽
+	sessions int64           // 已占会话槽
+	probe    *sysprobe.Probe // 主机画像采集（保住上次采样才能算 cpu%/网速）
 }
 
 // New 构造服务端。
@@ -92,6 +94,7 @@ func New(cfg Config) *Server {
 				return strings.Contains(o, r.Host)
 			},
 		},
+		probe: sysprobe.New(),
 	}
 }
 
@@ -101,6 +104,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/v1/health", s.handleHealth)
 	mux.HandleFunc("/v1/sysinfo", s.auth(s.handleSysInfo))
+	mux.HandleFunc("/v1/procs", s.auth(s.handleProcs))
+	mux.HandleFunc("/v1/kill", s.auth(s.handleKill))
 	mux.HandleFunc("/v1/exec", s.auth(s.handleExec))
 	mux.HandleFunc("/v1/session", s.auth(s.handleSession))
 	mux.HandleFunc("/v1/fs/put", s.auth(s.handleFSPut))
@@ -150,11 +155,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	disk := "/"
-	if len(s.cfg.AllowedRoots) > 0 {
-		disk = s.cfg.AllowedRoots[0]
-	}
-	si := CollectSysInfo(s.cfg.Name, disk)
+	si := s.sysinfo()
 	fmt.Fprintf(w, `<!doctype html><meta charset=utf-8><title>bridge runner</title>
 <style>body{font:14px/1.6 ui-monospace,monospace;margin:40px;max-width:720px;color:#222}
 code{background:#f4f4f4;padding:2px 6px;border-radius:4px}b{color:#0a7}
@@ -168,7 +169,7 @@ table{border-collapse:collapse}td{padding:2px 14px 2px 0}td:first-child{color:#6
 <tr><td>磁盘 %s</td><td><b>%d</b> / %d MB（已用 %s%%）</td></tr>
 <tr><td>进程</td><td>%d</td></tr>
 </table>
-<p>该端点仅接受 HMAC 签名请求：健康检查 <code>/v1/health</code>，主机画像 <code>/v1/sysinfo</code>。</p>`,
+<p>该端点仅接受 HMAC 签名请求：健康检查 <code>/v1/health</code>，主机画像 <code>/v1/sysinfo</code>，进程表 <code>/v1/procs</code>，终止进程 <code>POST /v1/kill</code>。</p>`,
 		s.cfg.Name, s.cfg.MaxJobs, s.cfg.MaxSessions, time.Since(s.started).Truncate(time.Second),
 		si.MemAvailM, si.MemTotalM, fmtPct(si.MemUsedP),
 		si.SwapUsedM, si.SwapTotal,

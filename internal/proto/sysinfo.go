@@ -28,6 +28,45 @@ type SysInfo struct {
 	DiskUsedP float64 `json:"disk_used_pct"`
 	Procs     int     `json:"procs"`
 
+	// —— 以下为面板需要的扩展画像（HostPanel 的"资源趋势/内存详情/磁盘与网络"）——
+	CPUPct      float64 `json:"cpu_pct"` // 全部核平均使用率，按两次采样差值算
+	MemUsedM    int64   `json:"mem_used_mb"`
+	MemBuffersM int64   `json:"mem_buffers_mb"`
+	MemCachedM  int64   `json:"mem_cached_mb"`
+	NetRxBps    int64   `json:"net_rx_bps"` // 累计非 loopback 网卡速率（字节/秒）
+	NetTxBps    int64   `json:"net_tx_bps"`
+	ZramTotalM  int64   `json:"zram_total_mb"`
+	ZramUsedM   int64   `json:"zram_used_mb"`
+	Kernel      string  `json:"kernel"`
+	OS          string  `json:"os"`
+	CPUModel    string  `json:"cpu_model"`
+
 	// ErrText 只在客户端侧有意义（拉取失败的原因），不参与序列化。
+	ErrText string `json:"-"`
+}
+
+// Proc 是一个进程快照行（面板"进程"表）。
+//
+// Cmd 在产出前已做脱敏：token/secret/password/pat 之类的值会被替换成 ***，
+// 因为这张表会进浏览器、也会进日志。
+type Proc struct {
+	PID    int     `json:"pid"`
+	PPID   int     `json:"ppid"`
+	User   string  `json:"user"`
+	CPUPct float64 `json:"cpu"`
+	RSSM   int64   `json:"rss_mb"`
+	ETimes int64   `json:"etimes"` // 已运行秒数
+	Cmd    string  `json:"cmd"`
+	Agent  bool    `json:"agent"` // 识别为 Agent/AI 编码助手进程
+}
+
+// Procs 是 GET /v1/procs 的响应。
+type Procs struct {
+	OK      bool   `json:"ok"`
+	Name    string `json:"name"`
+	Host    string `json:"host"`
+	TS      int64  `json:"ts"`
+	Total   int    `json:"total"` // 进程总数（未截断）
+	List    []Proc `json:"list"`
 	ErrText string `json:"-"`
 }
