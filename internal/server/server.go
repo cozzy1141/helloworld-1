@@ -26,9 +26,8 @@ import (
 	"github.com/stickland1101/bridge/internal/sysprobe"
 )
 
-// Config 是执行端配置。
+// Config 是执行端配置。执行端只跑在反向隧道上，自身不监听端口、不用证书。
 type Config struct {
-	Listen       string        // 监听地址，HF Space 固定 :7860
 	Name         string        // 后端名字，回传给客户端便于排障
 	Token        string        // 共享密钥；为空则拒绝一切请求（fail-closed）
 	AllowedRoots []string      // 允许的 cwd 前缀；为空表示不限制（仅建议本地用）
@@ -39,8 +38,6 @@ type Config struct {
 	MaxOutput    int64         // 单任务输出上限（字节）
 	AllowSession bool          // 是否允许长驻会话
 	ReadOnly     bool          // 只读模式：拒绝一切写操作（fs put / exec）
-	TLSCert      string        // 证书路径；与 TLSKey 同时非空则启用 HTTPS
-	TLSKey       string        // 私钥路径
 	ExecLinger   time.Duration // exit 帧后继续持有连接的时间，给慢链路留最后一帧；0 表示立即关
 }
 

@@ -2,6 +2,7 @@
 /bridge
 /space/bridge
 /deploy/bundle/
+/dist/
 
 # 密钥与证书：绝不入库
 *.pem

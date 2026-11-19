@@ -10,7 +10,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -34,11 +33,11 @@ func cmdShim(args []string) {
 	}
 	logf := newLogger()
 	defer logf.Close()
-	// 让路由层（后台唤醒）复用同一份日志，避免写 stderr 污染 RPC 流。
+	// 让路由层复用同一份日志，避免写 stderr 污染 RPC 流。
 	router.Logf = logf.Printf
 
 	// stdin 必须从第一毫秒就开始读：codeg 拉起进程后立刻就会写第一条 prompt，
-	// 而这里还要唤醒容器、推目录、同步会话文件（可能几十秒）。没人读 stdin 时
+	// 而这里还要探测/推目录、同步会话文件（可能几十秒）。没人读 stdin 时
 	// 内核管道只有 64KB，写满后对端 write 阻塞 —— 用户看到的就是"消息发不出去"。
 	stdinBuf := newStdinBuffer(8 << 20)
 	go stdinBuf.readFrom(os.Stdin)
@@ -88,42 +87,8 @@ func cmdShim(args []string) {
 	}
 
 	cands := rt.Candidates(ctx, true)
-	// 远端可能因空闲被停机：只要没有任何"远端"候选，就执行配置里的唤醒命令。
-	// 注意不能判断 len(cands)==0——本地后端永远健康，会让条件永不成立。
-	if !hasRemote(cands) {
-		woke := false
-		for _, b := range rt.Config().Backends {
-			if b.Local || b.WakeCmd == "" {
-				continue
-			}
-			logf.Printf("WAKE backend=%s", b.Name)
-			wakeCtx, wcancel := context.WithTimeout(ctx, 180*time.Second)
-			if out, err := exec.CommandContext(wakeCtx, "sh", "-c", b.WakeCmd).CombinedOutput(); err != nil {
-				logf.Printf("WAKE-ERR %v out=%s", err, strings.TrimSpace(string(out)))
-			} else {
-				woke = true
-			}
-			wcancel()
-			rt.Invalidate(b.Name)
-		}
-		// 实例 Running 不等于服务就绪（容器还要启动十几秒），这里轮询等待。
-		if woke {
-			for i := 0; i < 24; i++ {
-				cands = rt.Candidates(ctx, true)
-				if hasRemote(cands) {
-					logf.Printf("WAKE-READY try=%d", i+1)
-					break
-				}
-				rt.Invalidate("")
-				for _, b := range rt.Config().Backends {
-					if !b.Local {
-						rt.Invalidate(b.Name)
-					}
-				}
-				time.Sleep(5 * time.Second)
-			}
-		}
-	}
+	// 空载语义：没有任何远端（执行端挂载）候选时，分流整体不生效，
+	// 会话直接回落本地 agent——不做任何唤醒/启停，也不等待。
 	logf.Printf("CANDIDATES %d remote=%v", len(cands), hasRemote(cands))
 
 	for _, b := range cands {
@@ -131,8 +96,8 @@ func cmdShim(args []string) {
 			continue
 		}
 		c := client.New(b)
-		// 远端（尤其 HF Space）磁盘是临时的，冷启动后工作目录是空的。
-		// 先探测再按需推送，避免每次都白传几十 MB。
+		// 远端（沙箱/临时磁盘）工作目录可能为空，先探测再按需推送，
+		// 避免每次都白传几十 MB。
 		if cfg.AutoPush {
 			pushStart := time.Now()
 			if st, serr := c.Stat(ctx, remoteCwd); serr != nil {
@@ -285,7 +250,7 @@ func finishSession(ctx context.Context, c *client.Client, plan sessionfile.Plan,
 func pump(conn *websocket.Conn, stdinBuf *stdinBuffer, logf *logger) int {
 	defer conn.Close()
 
-	// 托管平台的边缘代理（Render / Cloudflare / 各类 LB）会掐掉长时间静默的 WS。
+	// 边缘代理 / LB 常会掐掉长时间静默的 WS。
 	// pi 的 RPC 在思考阶段可能几十秒没有帧，因此定时 ping 保活。
 	// WriteControl 与 WriteMessage 并发安全，不用抢 wmu。
 	pingStop := make(chan struct{})
@@ -363,7 +328,7 @@ func pump(conn *websocket.Conn, stdinBuf *stdinBuffer, logf *logger) int {
 // execLocal 直接在本机拉起真二进制，保证"分流失败也不中断用户会话"。
 // execLocal 直接在本机拉起真二进制，保证"分流失败也不中断用户会话"。
 //
-// stdin 必须走 stdinBuf：分流决策（唤醒、推目录）期间已经收到的输入在缓冲里，
+// stdin 必须走 stdinBuf：分流决策（探测、推目录）期间已经收到的输入在缓冲里，
 // 直接把 os.Stdin 交给子进程会把这部分字节吞掉 —— 表现为"本地兜底后第一句话丢失"。
 func execLocal(logf *logger, bin string, args []string, stdinBuf *stdinBuffer) {
 	logf.Printf("FALLBACK-LOCAL bin=%s", bin)
@@ -527,7 +492,7 @@ func (l *logger) Close() {
 	}
 }
 
-// markActive 写活跃标记供 ecs-idle 之类的空闲控制器判断。
+// markActive 写活跃标记供外部空闲控制器判断。
 // 沿用旧格式 "pid ts"，保持与既有 guard 脚本兼容。
 func markActive(logf *logger) func() {
 	path := os.Getenv("BRIDGE_MARK")

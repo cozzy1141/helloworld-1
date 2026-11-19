@@ -9,8 +9,8 @@ import (
 // Go 的 flag 包会把 true 当位置参数，把它后面的旗标全部丢掉，
 // 结果是「配了 -read-only 却不生效」。解析前必须先纠正。
 func TestNormalizeBoolFlags(t *testing.T) {
-	got := normalizeBoolFlags([]string{"-listen", ":1", "-session", "true", "-read-only", "false", "-max-jobs", "7"})
-	want := []string{"-listen", ":1", "-session=true", "-read-only=false", "-max-jobs", "7"}
+	got := normalizeBoolFlags([]string{"-connect", "ws://relay:1/v1/tunnel/register", "-session", "true", "-read-only", "false", "-max-jobs", "7"})
+	want := []string{"-connect", "ws://relay:1/v1/tunnel/register", "-session=true", "-read-only=false", "-max-jobs", "7"}
 	if len(got) != len(want) {
 		t.Fatalf("normalizeBoolFlags = %v，期望 %v", got, want)
 	}

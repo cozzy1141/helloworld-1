@@ -94,7 +94,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 
 	// 空闲回收：会话是长驻的，但「长驻」不等于「永久」。
 	// 客户端被 kill -9、网络静默断开（NAT 超时、容器重启）时 TCP 不会发 FIN，
-	// conn.ReadMessage 会永远阻塞，槽位和子进程一起泄漏——ECS 上出现过 4/4 常驻饱和，
+	// conn.ReadMessage 会永远阻塞，槽位和子进程一起泄漏——曾出现过 4/4 常驻饱和，
 	// 所有新会话被迫退回本机。这里用 ping/pong 做活性探测，超时就当断线处理。
 	idle := s.cfg.SessionIdle
 	if idle > 0 {

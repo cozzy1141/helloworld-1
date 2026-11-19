@@ -1,7 +1,11 @@
-# bridge — 通用执行端与会话级分流
+# bridge — 反向挂载执行端与会话级分流
 
-把 agent 的重活从 1.8G 小服务器挪到远端，同时保证**本地体验不变**。
-单二进制、无 SSH、无 rsync、无 shell 拼接。
+把 agent 的重活从控制面小机器挪到挂载进来的执行端，同时保证**本地体验不变**。
+单二进制、无 SSH、无 rsync、无 shell 拼接、无容器、无云厂商启停脚本。
+
+**唯一挂载方式**：执行端通过反向隧道（relay）主动挂载到控制面。没有正向监听、
+没有证书、没有公网入站端口；挂载即在线，掉线即空载，空载时分流整体失效、
+会话回落本地 agent——不做任何启停或唤醒。
 
 ---
 
@@ -11,11 +15,13 @@
 
 | 问题 | 现象 | 根因 |
 |---|---|---|
-| 磁盘 IO 雪崩 | codeg 进程进 `Dsl` 态，所有 API 超时 51s+ | 每 60 秒 `rsync --delete` 整个 75M 目录，1.8G 机器的页缓存被打穿 |
-| 平台不可移植 | 无法部署到 HF Space | HF 只给 7860 一个 HTTP 端口，没有 SSH、没有 rsync |
+| 磁盘 IO 雪崩 | codeg 进程进 `Dsl` 态，所有 API 超时 51s+ | 每 60 秒 `rsync --delete` 整个 75M 目录，小机器页缓存被打穿 |
+| 部署依赖重 | 为多平台各维护一套镜像/Dockerfile，构建慢、面大 | 容器运行时本身是额外依赖，更新要重建镜像 |
 | 安全面大 | 密钥以明文出现在请求头，命令靠 shell 拼 | `ssh user@host "cd X && exec Y"` 本质是字符串拼接 |
 
-新版把这三件事分别解决：**tar over HTTP** 取代 rsync、**WSS 双工** 取代 SSH、**argv 直传 + HMAC** 取代 shell 拼接。
+新版把这三件事分别解决：**tar over HTTP** 取代 rsync、**单二进制 + systemd** 取代容器、
+**argv 直传 + HMAC** 取代 shell 拼接。执行端是静态二进制，`make bundle` 打出分发包，
+目标机 `install.sh` 一条命令装成 systemd 服务，不依赖 Docker / 任何容器运行时。
 
 ---
 
@@ -23,24 +29,86 @@
 
 ```
                     ┌─────────────────────────────────────────┐
-                    │  控制面  188.239.22.114 (1.8G)           │
+                    │  控制面（shim + relay + dash）           │
                     │                                          │
-  codeg-server ──► pi-acp ──► [bridge]  (shim, 6MB 常驻)        │
+  codeg-server ──► pi-acp ──► [bridge shim]  (6MB 常驻)        │
                     │            │                             │
                     │       backends.json  ── 健康探测/优先级    │
+                    │            │                             │
+                    │   ┌────────▼──────────┐                  │
+                    │   │ bridge relay      │                  │
+                    │   │ :18880 注册端点    │                  │
+                    │   │ :19001 后端端口    │◄── shim HTTP/WSS  │
+                    │   └────────▲──────────┘                  │
                     └────────────┼─────────────────────────────┘
-                                 │  HTTPS + WSS
-                                 │  HMAC 签名 + 证书指纹钉扎
-              ┌──────────────────┼──────────────────┐
-              ▼                  ▼                  ▼
-      ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
-      │ ECS (主)     │   │ Render       │   │ local        │
-      │ 2C4G 容器    │   │ 512M 分流    │   │ 本机直跑      │
-      │ bridge serve │   │ bridge serve │   │              │
-      └──────────────┘   └──────────────┘   └──────────────┘
+                                 │ WSS 注册 + 反向隧道（唯一出站连接）
+                    ┌────────────┴────────────┐
+                    ▼                         ▼
+          ┌──────────────────┐      ┌──────────────────┐
+          │ 执行端 A          │      │ 执行端 B         │
+          │ serve -connect    │      │ serve -connect    │
+          │ (NAT 后，不监听)   │      │ (可随时挂载/掉线) │
+          └──────────────────┘      └──────────────────┘
+
+  空载（无执行端挂载）：relay 后端端口返回 503 → 分流失效 → 会话回落 local。
 ```
 
-执行端只暴露三条能力 + 一条只读画像，没有第五条：
+**交付形态**：`make bundle` 产出一个 `dist/bridge-<版本>.tar.gz`，内含静态二进制、
+systemd unit（执行端 + 控制面 relay）、env 模板与安装器。纯二进制，无需 Docker、
+无需镜像仓库、无需容器运行时、无需云厂商 API。
+
+## 2.1 反向挂载（唯一模式）
+
+控制面 `shim` 不直接拨执行端，而是连 `relay` 在本机开的后端端口；执行端主动外连
+relay 注册，所有流量走同一条隧道的逻辑流：
+
+```
+   控制面 shim ──HTTP/WSS──► [relay 中继] ◄──WSS 注册+反向隧道── 执行端 serve -connect
+   (零改动)                  :18880 注册端点                   (不监听任何对外端口)
+                              :19001 后端端口
+                                   │
+                          relay 把每条进来的 TCP 连接
+                          映射成隧道里的一条逻辑流，
+                          字节原样透传给执行端本地 handler
+```
+
+**为什么 shim 零改动**：HMAC 签名基于 `method|path|bodyhash`。relay 只做字节透传，
+不解析、不改写任何业务字节，所以签名在 shim 与执行端之间首尾一致。shim 侧只需把
+`backends.json` 里该后端的 `url` 指向 relay 的后端端口。
+
+**启动顺序**（密钥：relay 用 `RELAY_TOKEN`，执行端用 `BRIDGE_TOKEN`，值必须相同）：
+
+```bash
+# 1) 控制面：启动中继。每个后端占一个本机端口供 shim 连接。
+RELAY_TOKEN=... ./bridge relay -listen :18880 \
+  -backend agent=127.0.0.1:19001 -backend agent2=127.0.0.1:19002
+
+# 2) 执行端：主动外连注册（无 -listen / 无证书 / 无公网端口）
+BRIDGE_TOKEN=... ./bridge serve -connect wss://relay.example.com:18880/v1/tunnel/register \
+  -name agent -roots /work,/tmp
+
+# 3) backends.json 里把 url 指向 relay 的后端端口，其余字段不变
+{ "name": "agent", "url": "http://127.0.0.1:19001", "token_file": "...",
+  "priority": 90, "session": true, "exec": true, "max_concurrent": 4 }
+```
+
+关键性质：
+
+- **执行端不需要入站端口**：只发起一条到 relay 的出站 WSS，所有流量（exec / session /
+  fs / sysinfo）都在这条连接的逻辑流上双向复用（见 `internal/tunnel`）。
+- **空载即不生效**：relay 上没有任何执行端挂载时，后端端口直接返回 503；shim 健康探测
+  判其不可用，会话回落本地 agent。不等待、不唤醒、不启停。
+- **断线指数退避重连**：隧道断开后按 `-reconnect-delay`（默认 1s）做指数退避重连，封顶
+  30s；注册成功即清零退避。relay 重启后自动恢复。
+- **断联即时感知**：执行端掉线时 relay 立即注销该后端、RST 所有挂起的流并把后端切回
+  空载；shim 侧健康探测失败不缓存，下一次选路立即重探，不会把会话继续压给已断联的挂载。
+- **鉴权不变**：注册时用 HMAC 校验 `name`（`REGISTER` 方法签名），业务请求的 HMAC 由
+  shim↔执行端首尾校验，relay 不持有密钥、也看不到明文业务内容之外的路由信息。
+
+端到端测试：`go build ./... && bash test/regress.sh ./bridge && bash test/reverse_test.sh ./bridge`
+（覆盖空载 503、注册发现、exec、cwd 透传、WS 会话双工、断线重连、断联归零）。
+
+执行端只暴露三条能力 + 画像/运维端点：
 
 - `POST /v1/exec` — 一次性任务，NDJSON 流式返回
 - `GET  /v1/session` — WebSocket 双工 stdio（pi 会话走这里）
@@ -55,17 +123,17 @@
 
 **argv 直传，永不拼 shell。** 请求体是 `{"argv":["python3","backtest.py"]}`，服务端 `exec.Command(argv[0], argv[1:]...)`。没有 `sh -c`，注入面为零。
 
-**WSS 而非 SSH。** HF/Cloud Run/Koyeb 这类平台只放行 HTTP。用 WebSocket 承载 stdio，同一个协议在裸机、容器、Serverless 上都能跑。
+**WSS 而非 SSH。** 很多网络只放行 HTTP/HTTPS 出站。用 WebSocket 承载 stdio，同一个二进制在执行端（反向隧道）与 shim 之间工作，不挑网络环境。
 
 **tar 而非 rsync。** rsync 需要远端 shell，且全目录扫描在小机器上会打满 IO。tar 是单次流式，配 `--exclude` 等价逻辑（跳过 node_modules/.git/dist 等），代价是牺牲增量性。
 
-**指纹钉扎而非 CA。** 执行端是自签证书，用 SHA256 指纹固定，既防中间人又不需要域名和 CA 链。
+**空载即不生效。** 没有挂载进来的执行端时，分流整体关闭、会话回落本地 agent；系统里不存在"启停云主机"这类逻辑，服务能力完全由"谁挂载了"决定。
 
-**健康检查带 TTL，但饱和时强制重探。** 缓存 `active` 会过期，若显示饱和就重新探测一次，避免把请求推给空闲实例。
+**健康检查带 TTL，但失败与饱和都强制重探。** 缓存的 `active` 会过期；显示饱和时重新探测一次，避免把请求推给空闲实例；探测失败不缓存，保证断联后下一次选路立即生效。
 
-**会话与任务分开计槽。** 长驻 pi 会话和一次性 exec 走两个独立信号量（`-max-sessions` / `-max-jobs`）。早期两者共用一个：4 个空闲会话就把 `max-jobs 4` 占满，控制面判「已饱和」，新会话全部退回本机——1.8G 机器又被压垮，分流形同失效。
+**会话与任务分开计槽。** 长驻 pi 会话和一次性 exec 走两个独立信号量（`-max-sessions` / `-max-jobs`），避免空闲会话占满任务槽把新会话赶回本机。
 
-**会话有活性探测。** `-session-idle 45m` 时服务端按空闲上限的 1/3 发 ping（夹在 10–30s），pong 或任意入站帧续命，超时就杀进程组并释放槽位。没有这层探测时，客户端被 `kill -9` 或 NAT 静默丢包不会发 FIN，`ReadMessage` 会永挂，槽位与子进程一起泄漏——ECS 上出现过 4/4 长期饱和就是这么来的。
+**会话有活性探测。** `-session-idle 45m` 时服务端按空闲上限的 1/3 发 ping（夹在 10–30s），pong 或任意入站帧续命，超时就杀进程组并释放槽位，避免客户端静默消失导致槽位与子进程泄漏。
 
 ---
 
@@ -74,21 +142,25 @@
 ```
 cmd/bridge/          单二进制入口
   main.go            子命令分发（含 drop-in 兼容）
-  serve.go           执行端
+  serve.go           执行端：仅反向模式，主动外连
+  relay.go           控制面中继：注册发现 + 后端端口 + 空载/断联处理
   shim.go            控制面代理（PI_ACP_PI_COMMAND 的落点）
-  exec.go / sync.go / status.go
+  exec.go / sync.go / status.go / dash.go
 internal/
   proto/             1 字节类型 + 负载的帧协议
   auth/              HMAC-SHA256 签名、恒定时间比较、重放窗口
   server/            HTTP + WS + tar，进程组回收、输出截断
-  client/            签名客户端、TLS 钉扎
-  router/            优先级 + 容量 + 能力三段过滤
+  client/            签名客户端（relay 后端为本地明文，无需 TLS 钉扎）
+  router/            优先级 + 容量 + 能力三段过滤；失败即失效缓存
   archive/           tar.gz 打包解包（穿越防护）
   pathmap/           本地路径 ↔ 远端路径映射
-space/               HuggingFace Space 专用镜像
-deploy/              ECS / HF 部署与 codeg 挂载脚本
-deploy/render/       Render 接入：attach/detach + Dockerfile + render.yaml
-test/regress.sh      24 项端到端回归
+  tunnel/            WS 多路复用（反向隧道）
+deploy/
+  install-binary.sh   执行端二进制安装器（建用户/目录/systemd/自检）
+  systemd/            bridge-relay / bridge-runner-connect / bridge-dash unit + env 模板
+  mount-codeg.sh      接入 codeg（与容器无关）
+test/regress.sh      端到端回归（反向架构）
+test/reverse_test.sh 反向挂载专项（空载/重连/断联）
 ```
 
 ---
@@ -98,89 +170,58 @@ test/regress.sh      24 项端到端回归
 ### 构建
 
 ```bash
-go build -trimpath -ldflags "-s -w -X main.Version=1.0.0" -o bridge ./cmd/bridge
-bash test/regress.sh ./bridge        # 24 项回归，全绿才继续
+make build                    # 产出静态二进制 ./bridge（CGO_ENABLED=0）
+make bundle VERSION=1.7.0     # 产出分发包 dist/bridge-1.7.0.tar.gz
+bash test/regress.sh ./bridge # 端到端回归，全绿才继续
 ```
 
-### 执行端（任意 Linux / 容器）
+### 控制面：启动 relay
+
+分发包里带 `bridge-relay.service` 与 `relay.env.example`：
+
+```bash
+mkdir -p /etc/bridge
+cp relay.env.example /etc/bridge/relay.env
+chmod 600 /etc/bridge/relay.env
+# 编辑 RELAY_TOKEN（≥24 字符）、RELAY_LISTEN、RELAY_BACKEND
+cp bridge-relay.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now bridge-relay
+curl -s http://127.0.0.1:18880/v1/agents   # {"agents":[],"count":0} 即空载正常
+```
+
+### 执行端（任意 Linux，二进制 + systemd）
+
+目标机 root 执行：
+
+```bash
+tar xzf bridge-1.7.0.tar.gz && cd bridge-1.7.0
+sudo bash install.sh --token <至少24字符的HMAC密钥> \
+  --relay wss://relay.example.com:18880/v1/tunnel/register --name agent
+```
+
+安装器做四件事：建非 root 用户 `runner`(uid 10001)、装二进制到 `/opt/bridge/bridge`、
+写 600 权限的 env、装并启动 systemd 服务。资源限额（内存/CPU/pids）与沙箱加固
+（能力裁剪/只读根/no-new-privileges）全部由 systemd 指令实现。
+
+也可以不用 systemd、直接前台跑：
 
 ```bash
 export BRIDGE_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-./bridge serve -listen :7860 -name ecs -roots /work,/tmp \
-  -max-jobs 4 -timeout 20m -max-output 8388608 \
-  -tls-cert cert.pem -tls-key key.pem
+./bridge serve -connect wss://relay.example.com:18880/v1/tunnel/register \
+  -name agent -roots /work,/tmp -max-jobs 4 -timeout 20m -max-output 8388608
 ```
 
-Docker（推荐，已加固）：
-
-```bash
-docker run -d --name bridge-runner \
-  --memory=3g --memory-swap=3g --cpus=1.8 --pids-limit=512 \
-  --cap-drop=ALL --security-opt=no-new-privileges \
-  --read-only --tmpfs /tmp:rw,exec,size=512m \
-  -v /opt/bridge/data:/work -v /opt/bridge/certs:/certs:ro \
-  -e BRIDGE_TOKEN -p 7860:7860 bridge-runner:1.0.0 \
-  serve -listen :7860 -name ecs -roots /work,/tmp \
-    -tls-cert /certs/cert.pem -tls-key /certs/key.pem
-```
-
-> 容器以 uid 10001 运行，`/work` 与证书必须对该 uid 可读可写，否则启动即失败。
-
-### 执行端（Render 等托管平台）
-
-托管平台只给一个 `$PORT`、TLS 在边缘终止、实例会休眠，这三点各对应一个已有开关：
-
-```bash
-# 容器里不传 -listen，serve 自己读 $PORT 并绑 0.0.0.0
-./bridge serve -name render -roots /work,/tmp,/home/runner -max-jobs 2 -timeout 20m
-```
-
-接入控制面（幂等，自动备份，自带健康校验）：
-
-```bash
-bash deploy/render/create-service.sh          # 从零建 Render 服务（需 RENDER_API_KEY）
-bash deploy/render/attach.sh https://<name>.onrender.com            # 已有服务
-bash deploy/render/attach.sh rnd_xxx                                # 传 API Key 也行
-bash deploy/render/detach.sh                                        # 摘掉
-```
-
-账号里没有镜像仓库凭据、也不想把代码推 Git 时，走「公共镜像 + 启动时拉包」：
-`mkbundle.sh` 在 ECS 上打一个 25MB 运行时包（bridge + pi），`create-service.sh`
-用公共镜像 `node:22-bookworm` 起服务，容器启动时经受限 SSH 密钥把包拉下来再 exec。
-
-配置里对应的一条长这样，`wake_cmd` 同时承担「唤醒」和「等到就绪」：
-
-```json
-{ "name": "render", "url": "https://xxx.onrender.com", "token_file": "~/.config/bridge/render.token",
-  "priority": 80, "session": true, "exec": true, "max_concurrent": 2,
-  "wake_cmd": "for i in $(seq 1 20); do curl -fsS -m 5 https://xxx.onrender.com/v1/health >/dev/null && break; sleep 3; done" }
-```
-
-免费实例 512MB / 0.1 CPU、15 分钟无流量休眠（冷启动 30–60s），
-因此 `priority` 压在 ECS 之下当分流，`max_concurrent` 只给 2。
-
-### 更新 ECS 执行端
-
-```bash
-make build VERSION=1.4.0          # 先构建：部署脚本只搬当前仓库的产物
-bash deploy/deploy-ecs.sh         # 唤醒 -> 传包 -> 远端构建镜像 -> 重启 -> 自检
-tail -n 30 /home/collin/bridge-deploy/deploy.log
-```
-
-脚本第一步会把 `./bridge` 与 `deploy/remote-deploy.sh` 同步进发布包 `~/bridge-deploy`。
-这一步是补出来的：以前包里留着上次的二进制，改完代码跑一遍脚本会"成功"但线上版本没变
-（曾因此让 ECS 一直跑 1.2.0，新画像字段全空）。宁可多一次 `install`，也不要假的部署成功。
+服务管理：`systemctl {status|restart|stop} bridge-runner`，日志 `journalctl -u bridge-runner -f`。
 
 ### 控制面配置 `~/.config/bridge/backends.json`
 
 ```json
 {
   "backends": [
-    { "name": "hf",  "url": "https://<user>-<space>.hf.space", "token_file": "~/.config/bridge/hf.token",
-      "priority": 100, "session": true, "exec": true, "max_concurrent": 4 },
-    { "name": "ecs", "url": "https://8.219.203.228:7860", "token_file": "/home/collin/.config/bridge/ecs.token",
-      "tls_pin": "<证书SHA256>", "priority": 90, "session": true, "exec": true, "max_concurrent": 4,
-      "wake_cmd": ". /home/collin/.config/ecs/env; PYTHONPATH=/home/collin/.local/ecs-sdk python3 /home/collin/.local/bin/ecs-ctl.py ensure-running" },
+    { "name": "agent", "url": "http://127.0.0.1:19001", "token_file": "~/.config/bridge/agent.token",
+      "priority": 90, "session": true, "exec": true, "max_concurrent": 4 },
+    { "name": "agent2", "url": "http://127.0.0.1:19002", "token_file": "~/.config/bridge/agent2.token",
+      "priority": 80, "session": true, "exec": true, "max_concurrent": 4 },
     { "name": "local", "local": true, "priority": 0, "session": true, "exec": true, "max_concurrent": 8 }
   ],
   "path_map": { "/home/collin": "/work" },
@@ -191,7 +232,8 @@ tail -n 30 /home/collin/bridge-deploy/deploy.log
 }
 ```
 
-`priority` 高者优先；`wake_cmd` 让被停机的后端自动唤醒；`path_map` 解决 HF 只能写 `/work` 的限制。
+`priority` 高者优先；每条远端后端的 `url` 指向 relay 的本机后端端口，谁挂载谁在线；
+`path_map` 把本地路径映射到执行端的 `/work`。没有任何远端在线时自动回落 `local`。
 
 ### 接入 codeg
 
@@ -223,35 +265,19 @@ bridge dash -procs 20 -history 90 -state ~/.local/state/bridge/dash-history.json
 | 进程表 | 每个后端 top-N（默认 12）进程：PID、CPU%、RSS、运行时长、命令行；Agent 进程带 ◆；每行一个 kill 按钮 |
 | 串行闸门 | heavy-queue 的运行/排队数目、并发上限、每条命令已排队多久 |
 
-数据全部来自执行端的 HMAC 端点（`/v1/health`、`/v1/sysinfo`、`/v1/procs`）与两个只读本地文件。
-唯一的写操作是"停进程"。
+数据全部来自执行端的 HMAC 端点（`/v1/health`、`/v1/sysinfo`、`/v1/procs`）与两个只读本地文件。唯一的写操作是"停进程"。
 
 设计取舍：
 
 1. **采集在后台定时跑，页面只读内存快照**：浏览器开 10 个标签也不会把 N 个后端的健康检查打成风暴。
 2. **绑非回环地址但没给 `-auth` 时直接拒绝启动**：面板暴露内存/进程信息，宁可起不来也不"默认无密"。
 3. **认证用 `subtle.ConstantTimeCompare`**：避免按响应时间猜密码。
-4. **路径按后缀匹配**：`/` 与 `/dash/` 都能用，反代剥不剥前缀都行，前端用相对路径取数。
-5. **不引前端工具链**：页面内联在二进制里，ECS 上的构建不会因为 npm 从 20 秒变成十分钟。
-6. **进程列表走独立端点而不是 `exec ps`**：exec 会占任务槽、写日志、还要解 NDJSON，5s 一次的轮询会把并发槽变成监控的代价。
-7. **脱敏在产出侧做**：命令行里的 `--token=`/`Authorization:`/`ghp_…`/`sk-…` 在离开执行端之前就被替换成 `***`（`/v1/procs` 与闸门命令同样处理）。面板会把命令渲染进浏览器，靠前端遮盖等于没遮。
-8. **kill 有三道闸**：`X-Bridge-Dash: 1` 自定义头（跨站表单发不出，等于 CSRF 令牌）、basic auth、服务端信号白名单（TERM/KILL/INT）+ "不许杀 pid 1 / 服务自身 / 别人的进程"。权限模型与 `exec` 一致——能签出 exec 的人本来就能跑任意命令，这里只是把常用操作变成一次点击。
-9. **趋势用 JSONL 而不是数据库**：追加 O(1)、崩溃最多丢一行、出问题能直接 `tail`；超过 4MB 自动用内存环重写。项目零第三方依赖，不想为 90 个点引进 SQLite。
-
-接管 `load.stickland.top` 的思路（面板已覆盖 HostPanel 的概览 / 趋势 / 进程 kill / 队列闸门四块）：
-
-```nginx
-# deploy/nginx/dash.conf
-location /dash/ {
-    proxy_pass http://127.0.0.1:8765/;   # 尾部斜杠会剥掉前缀
-    proxy_http_version 1.1;
-    proxy_set_header Host $host;
-    add_header Cache-Control "no-store";
-}
-```
-
-两个入口并存时，HostPanel 仍是"能改配置"的那一侧（闸门开关、队列规则），
-bridge dash 只读；要不要把写也搬过来，取决于是否需要让面板能改 `queue_rules.conf`。
+4. **路径按后缀匹配**：`/` 与 `/dash/` 都能用，反代剥不剥前缀都行。
+5. **不引前端工具链**：页面内联在二进制里，构建不会因为 npm 从 20 秒变成十分钟。
+6. **进程列表走独立端点而不是 `exec ps`**：避免 5s 轮询把并发槽变成监控代价。
+7. **脱敏在产出侧做**：命令行里的密钥在离开执行端之前就被替换成 `***`。
+8. **kill 有三道闸**：自定义头（CSRF 令牌）、basic auth、服务端信号白名单。
+9. **趋势用 JSONL 而不是数据库**：追加 O(1)、崩溃最多丢一行、出问题能直接 `tail`。
 
 常驻用 `deploy/systemd/bridge-dash.service`（user unit）：
 
@@ -259,17 +285,8 @@ bridge dash 只读；要不要把写也搬过来，取决于是否需要让面�
 mkdir -p ~/.config/systemd/user
 cp deploy/systemd/bridge-dash.service ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now bridge-dash
-sudo loginctl enable-linger $USER   # 让 user unit 在无登录时也能随开机启动
+sudo loginctl enable-linger $USER
 ```
-
-没有 linger 时（本机就是这种情况），user unit 只活到登录会话结束，所以另配一条 cron 兜底：
-
-```
-*/5 * * * * pgrep -f "[b]ridge dash -listen 127.0.0.1:8765" >/dev/null || \
-  (nohup /home/collin/.local/bin/bridge dash -listen 127.0.0.1:8765 >> /home/collin/.local/state/bridge/dash.log 2>&1 &)
-```
-
-`[b]` 的写法是为了让 pgrep 不匹配到 cron 自己的 shell 命令行，否则守护永远不生效。
 
 ---
 
@@ -277,87 +294,60 @@ sudo loginctl enable-linger $USER   # 让 user unit 在无登录时也能随开�
 
 | 层面 | 措施 |
 |---|---|
-| 传输 | TLS 1.2+，自签证书 + SHA256 指纹钉扎 |
+| 传输 | 注册端点用 WSS；relay→执行端为同一隧道内的逻辑流，出站单连接 |
 | 认证 | HMAC-SHA256 覆盖 `ts｜method｜path｜bodyhash`，token 不进请求头，300s 重放窗口 |
 | 密钥存放 | `token_file`（600 权限），不写 DB、不写环境变量、不进 git |
-| 进程隔离 | 非 root（uid 10001）、`cap-drop=ALL`、`no-new-privileges`、只读根文件系统 |
-| 资源 | cgroup 内存/CPU/pids 限额，进程组整体回收，输出硬截断 |
+| 进程隔离 | 非 root（uid 10001）、systemd 能力裁剪（`CapabilityBoundingSet=`）、`NoNewPrivileges`、`ProtectSystem=strict` 只读根 |
+| 资源 | systemd `MemoryMax`/`CPUQuota`/`TasksMax` 限额，进程组整体回收，输出硬截断 |
 | 路径 | `-roots` 白名单，非绝对路径与越界路径直接 403 |
 | 文件 | tar 解包拒绝 `..`、绝对路径、软链、设备节点 |
-| 失败姿态 | 无 token 拒绝启动（fail-closed）；签名不符一律 401 |
+| 失败姿态 | 无 token 拒绝启动（fail-closed）；签名不符一律 401；空载后端 503 |
 
 ---
 
 ## 7. 实测结果
 
-`test/regress.sh` 24/24 通过，另在真实环境验证：
+`test/regress.sh` 22/22 通过，`test/reverse_test.sh` 10/10 通过：
 
 | 项目 | 结果 |
 |---|---|
-| ECS 容器 OOM（限 1G，申请 2G） | 退出码 **137**，容器存活，后续任务正常 |
+| 空载 | relay 无挂载时后端返回 503，`agents=0`，会话回落本地 |
+| 注册发现 | 执行端主动外连后出现在 `/v1/agents` |
+| exec / cwd / 文件同步 / 安全边界 / tar 穿越 | 经反向隧道全部通过 |
+| WS 会话双工（含静默保活） | 经反向隧道通过 |
+| 断线重连 | 杀掉 relay 再起，执行端指数退避重连后自动恢复服务 |
+| 断联归零 | 杀掉执行端后 `agents=0`、后端回到 503 |
 | 空闲内存占用 | **2.86 MiB** |
-| 容器能力集 | `CapEff: 0`，根文件系统只读 |
-| 会话握手（经 bridge 到 ECS） | **Initialize responded in 200ms** |
-| 本地进程 | 只剩 `bridge`（6MB），无真 pi |
-| 远端进程 | ECS 容器内 `pi` 正常运行 |
-| 路径映射 + 自动推送 | `/home/collin/one-agent` → `/work/one-agent`，21.7 MiB |
-| 认证同步 | `auth.json`/`models.json` 自动落到 `/tmp/.pi/agent` |
-| 远端到 LLM 网关 | HTTP 200，172ms |
-| 错误证书指纹 | 明确拒绝并打印双方指纹 |
+| 执行端能力集 | `CapEff: 0`，`ProtectSystem=strict` 根文件系统只读 |
 
 ---
 
-## 8. HuggingFace 的现实约束
+## 8. 已知限制
 
-**免费账号跑不了 Docker Space。** 实测三种方式均被拒：
-
-```
-POST /api/repos/create  {"sdk":"docker"}                  → requires a PRO subscription
-POST /api/repos/create  {"sdk":"docker","hardware":"cpu-basic"} → 同样拒绝
-POST /api/repos/create  {"sdk":"static"}                  → 成功，但没有算力
-```
-
-结论：免费 HF 只能托管静态文件。Docker/Gradio Space 需要 **PRO（$9/月）**，届时可拿到 **2 vCPU / 16 GB**——内存是 ECS 的 4 倍，且不再按量计费。
-
-代码与部署脚本已就绪，订阅后一条命令即可上线：
-
-```bash
-HF_TOKEN=hf_xxx bash deploy/deploy-hf.sh
-```
-
-脚本会：建 public Space → 写入 `BRIDGE_TOKEN` Secret（不落仓库）→ 推代码 → 轮询构建 → 健康检查。
-
-> 注意：免费额度下 Space 必须 public，代码可见。密钥走 Secret 注入，不会出现在文件里。另外 HF 的 ToS 面向 ML 应用，长期当通用算力池使用存在被限流或停用的风险，建议保留 ECS 作为兜底（配置里已是这样）。
-
----
-
-## 9. 已知限制
-
-1. **HF 磁盘是临时的**：容器重启即清空，靠 `auto_push` 每次会话前重推。大目录会慢，故设 200MB 上限，超限退回本地。
-2. **冷启动**：ECS 停机后唤醒约 90–120 秒，首次会话要等。`wake_cmd` 已自动化，但延迟无法消除。
-3. **文件回写是显式触发**：不做周期同步（正是它拖死过 codeg），需要时 `bridge sync pull <dir>`。
+1. **挂载才在线**：没有执行端挂载时远端能力不可用，会话回落本地；这是设计使然，不是故障。
+2. **relay 是单点**：控制面 relay 需保持可用；它重启后执行端会自动重连恢复。
+3. **文件回写是显式触发**：不做周期同步，需要时 `bridge sync pull <dir>`。
 4. **单用户假设**：同一工作目录被多个会话并发写时没有冲突消解。
+5. **非 systemd 环境需自带守护**：安装器面向 systemd；无 systemd 的目标机可用 `nohup`/supervisor 直接跑二进制。
 
 ---
 
-## 10. 运维
+## 9. 运维
 
 ```bash
 bridge status                                  # 各后端健康/延迟/负载（JOBS 与 SESS 分开）
 bridge status -v                               # 追加各后端主机画像（内存/Swap/负载/磁盘）
 bridge dash -listen 127.0.0.1:8765             # 控制面面板（容量/趋势/进程/闸门）
-bridge exec -cwd /home/collin -- nvidia-smi    # 远端执行
+bridge exec -cwd /work -- nvidia-smi            # 远端执行（经 relay）
 bridge sync push /home/collin/one-agent        # 推目录
 bridge sync pull /home/collin/one-agent        # 拉回
+curl -s http://127.0.0.1:18880/v1/agents       # 当前挂载的执行端
 BRIDGE_LOG=~/.local/state/bridge/shim.log      # shim 日志
-docker logs bridge-runner                      # 执行端日志
+journalctl -u bridge-runner -f                 # 执行端日志（systemd）
+journalctl -u bridge-relay -f                  # relay 日志（systemd）
 ```
 
-`status -v` 里远端那几列是从 `/v1/sysinfo` 现拉的：分流后真正吃内存的是远端容器，
-本机装什么监控面板都看不见它——OOM（退出码 137）只有事后从日志里才知道。
-把远端 mem/swap 拉回控制面，选路前就能判断这台机器还能不能接活。
+`status -v` 里远端那几列是从 `/v1/sysinfo` 现拉的：分流后真正吃内存的是挂载进来的执行端进程，
+本机装什么监控面板都看不见它。把远端 mem/swap 拉回控制面，选路前就能判断这台机器还能不能接活。
 
-排障顺序：`bridge dash` 面板 → `bridge status -v` → shim 日志看 `CANDIDATES/FORWARD/DIAL-FAIL` → 执行端 `docker logs` → codeg 日志看 `Initialize responded`。
-
-面板上按 kill 的真实链路：`dash` → `POST /v1/kill`（HMAC 签名）→ 执行端校验属主与信号 → `syscall.Kill`。
-本地后端由 dash 自己发信号（同一台机器，不需要绕 HTTP）。
+排障顺序：`curl /v1/agents` 看谁挂载了 → `bridge dash` 面板 → `bridge status -v` → shim 日志看 `CANDIDATES/FORWARD/DIAL-FAIL` → 执行端 `journalctl -u bridge-runner` → relay `journalctl -u bridge-relay` → codeg 日志看 `Initialize responded`。

@@ -29,9 +29,12 @@ import (
 )
 
 // Backend 描述一个执行端。
+//
+// 唯一的挂载方式是 relay 反向隧道：URL 指向控制面本机 relay 的后端端口，
+// 因此不需要证书钉扎，也不需要任何启停/唤醒命令。
 type Backend struct {
 	Name          string            `json:"name"`
-	URL           string            `json:"url"`        // http(s)://host:port，本地后端留空
+	URL           string            `json:"url"`        // relay 后端地址，如 http://127.0.0.1:19001；本地后端留空
 	Token         string            `json:"token"`      // 共享密钥（不建议写盘）
 	TokenEnv      string            `json:"token_env"`  // 从环境变量读取密钥
 	TokenFile     string            `json:"token_file"` // 从文件读取密钥（推荐，避免密钥进 DB/env）
@@ -39,8 +42,6 @@ type Backend struct {
 	Session       bool              `json:"session"` // 是否支持长驻会话
 	Exec          bool              `json:"exec"`    // 是否支持一次性任务
 	MaxConcurrent int               `json:"max_concurrent"`
-	TLSPin        string            `json:"tls_pin"`       // 证书 SHA256 指纹；非空则启用钉扎校验
-	WakeCmd       string            `json:"wake_cmd"`      // 后端不可达时执行的本机命令（如唤醒云主机）
 	Local         bool              `json:"local"`         // true 表示直接本机执行，不走网络
 	Env           map[string]string `json:"env,omitempty"` // 下发到远端执行进程的环境变量（如 PATH）
 }
@@ -58,9 +59,6 @@ func New(b Backend) *Client {
 		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	if b.TLSPin != "" {
-		tr.TLSClientConfig = pinTLSConfig(b.TLSPin)
-	}
 	return &Client{
 		B: b,
 		hc: &http.Client{
@@ -71,8 +69,8 @@ func New(b Backend) *Client {
 }
 
 // signPath 返回用于签名的路径：剥掉 base URL 里的路径前缀。
-// 反向代理（如 UPCoder 的 /gradio/、未来的路径前缀部署）会把前缀吃掉再转发，
-// 服务端 r.URL.Path 只见到 /v1/xxx。客户端签名必须用同样的相对路径，否则失配。
+// 若 relay 后端挂在某个路径前缀下，代理会把前缀吃掉再转发，
+// 服务端 r.URL.Path 只见到 /v1/xxx；客户端签名必须用同样的相对路径，否则失配。
 func (c *Client) signPath(path string) string {
 	u, err := url.Parse(c.B.URL)
 	if err == nil && u.Path != "" && u.Path != "/" {
@@ -344,9 +342,6 @@ func (c *Client) Session(ctx context.Context, cwd string, argv []string) (*webso
 		HandshakeTimeout: 20 * time.Second,
 		ReadBufferSize:   32 << 10,
 		WriteBufferSize:  32 << 10,
-	}
-	if c.B.TLSPin != "" {
-		d.TLSClientConfig = pinTLSConfig(c.B.TLSPin)
 	}
 	conn, resp, err := d.DialContext(ctx, u.String(), hdr)
 	if err != nil {

@@ -1,0 +1,51 @@
+[Unit]
+Description=Bridge Runner (agent exec backend, reverse-tunnel mount)
+Documentation=https://github.com/stickland1101/bridge
+After=network-online.target
+Wants=network-online.target
+
+# 唯一挂载方式：执行端主动外连 relay，不监听任何入站端口、不需要证书。
+# 空载（relay 无此后端）时不生效，会话回落本地 agent；本服务只管持续重连。
+
+[Service]
+Type=simple
+User=runner
+Group=runner
+UMask=0077
+WorkingDirectory=/work
+EnvironmentFile=/opt/bridge/bridge.env
+
+ExecStart=/opt/bridge/bridge serve \
+    -connect ${BRIDGE_RELAY_URL} -name ${BRIDGE_NAME} -roots ${BRIDGE_ROOTS} \
+    -reconnect-delay ${BRIDGE_RECONNECT_DELAY} \
+    -max-jobs ${BRIDGE_MAX_JOBS} -max-sessions ${BRIDGE_MAX_SESSIONS} \
+    -session-idle ${BRIDGE_SESSION_IDLE} -timeout ${BRIDGE_TIMEOUT} \
+    -max-output ${BRIDGE_MAX_OUTPUT}
+
+Restart=always
+RestartSec=3
+
+# ---- 资源限额 ----
+MemoryMax=1G
+CPUQuota=100%
+TasksMax=256
+
+# ---- 沙箱加固（反向模式不需要网络入站，进一步收紧）----
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+ReadWritePaths=/work /opt/bridge/data
+
+[Install]
+WantedBy=multi-user.target

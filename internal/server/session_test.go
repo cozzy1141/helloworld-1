@@ -77,7 +77,7 @@ func waitSessions(t *testing.T, srv *httptest.Server, want int64) {
 }
 
 // 空闲会话必须被回收：客户端静默消失时 TCP 不会发 FIN，ReadMessage 会永挂，
-// 槽位与子进程一起泄漏——ECS 上就是这样长期 4/4 饱和、新会话被迫退回本机的。
+// 槽位与子进程一起泄漏——曾因此长期 4/4 饱和、新会话被迫退回本机。
 func TestSessionIdleReaped(t *testing.T) {
 	root := t.TempDir()
 	srv := newTestServer(t, Config{

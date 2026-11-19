@@ -1,8 +1,8 @@
 // Package router 负责在后端之间做选择。
 //
-// 策略是「优先级 + 容量 + 能力」三段过滤，而不是简单轮询：
-// 免费 HF Space 的算力最划算但会休眠，ECS 稳定但要钱，
-// 所以默认让 HF 排第一，健康探测失败才降级。
+// 策略是「优先级 + 容量 + 能力」三段过滤，而不是简单轮询。
+// 本仓库只保留一种挂载方式：执行端通过 relay 反向隧道挂载，
+// 挂载即在线、掉线即空载，不做任何云主机启停/唤醒。
 package router
 
 import (
@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"sort"
 	"strings"
 	"sync"
@@ -21,10 +20,6 @@ import (
 
 // Logf 由调用方注入（shim 写自己的日志文件），默认丢弃，避免污染协议流。
 var Logf = func(format string, a ...any) {}
-
-// wakeCooldown 防止探测失败时把唤醒命令打成风暴：
-// 一个后端的唤醒过程可能持续 1~3 分钟，期间每次健康探测都会失败。
-const wakeCooldown = 90 * time.Second
 
 // Config 是路由配置。
 type Config struct {
@@ -44,10 +39,9 @@ type cached struct {
 
 // Router 持有后端列表与健康缓存。
 type Router struct {
-	cfg    Config
-	mu     sync.Mutex
-	cache  map[string]cached
-	waking map[string]time.Time
+	cfg   Config
+	mu    sync.Mutex
+	cache map[string]cached
 }
 
 // Load 从文件加载配置；支持 token_env 间接引用，避免密钥落盘。
@@ -83,7 +77,7 @@ func Load(path string) (*Router, error) {
 	if cfg.LocalBin == "" {
 		cfg.LocalBin = "/usr/local/bin/pi"
 	}
-	return &Router{cfg: cfg, cache: map[string]cached{}, waking: map[string]time.Time{}}, nil
+	return &Router{cfg: cfg, cache: map[string]cached{}}, nil
 }
 
 // Config 返回只读配置副本。
@@ -112,47 +106,16 @@ func (r *Router) healthy(ctx context.Context, b client.Backend) (client.Health, 
 	defer cancel()
 	h := client.New(b).Health(hctx)
 	r.mu.Lock()
-	r.cache[b.Name] = cached{h: h, at: time.Now()}
-	r.mu.Unlock()
-	// 探测失败且配了唤醒命令：后台拉起来，不阻塞本次请求。
-	// 免费/按量后端（Render 免费实例、停机 ECS）冷启动要几十秒，
-	// 同步等只会把首个请求拖死；先让别的后端顶上，下次探测自然命中。
-	if !h.OK && b.WakeCmd != "" {
-		r.maybeWake(b)
+	// 断联即时感知：失败不缓存，下一次探测必定重来。
+	// 这样执行端掉线后，最多一个探测周期就会被判空载并回落本地，
+	// 不会因缓存了失败/成功状态而把会话继续压给已断联的挂载。
+	if h.OK {
+		r.cache[b.Name] = cached{h: h, at: time.Now()}
+	} else {
+		delete(r.cache, b.Name)
 	}
+	r.mu.Unlock()
 	return h, h.OK
-}
-
-// maybeWake 以单飞 + 冷却的方式在后台执行 wake_cmd。
-func (r *Router) maybeWake(b client.Backend) {
-	r.mu.Lock()
-	if t, ok := r.waking[b.Name]; ok && time.Since(t) < wakeCooldown {
-		r.mu.Unlock()
-		return
-	}
-	r.waking[b.Name] = time.Now()
-	r.mu.Unlock()
-
-	Logf("WAKE-ASYNC backend=%s", b.Name)
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-	cmd := exec.CommandContext(ctx, "sh", "-c", b.WakeCmd)
-	// 必须同步 Start：调用方（一次性 exec）可能几十毫秒后就退出，
-	// 纯 goroutine 里的 Start 会来不及执行，唤醒就丢了。
-	if err := cmd.Start(); err != nil {
-		cancel()
-		Logf("WAKE-ASYNC-START-ERR backend=%s err=%v", b.Name, err)
-		return
-	}
-	go func() {
-		defer cancel()
-		err := cmd.Wait()
-		if err != nil {
-			Logf("WAKE-ASYNC-ERR backend=%s err=%v", b.Name, err)
-		} else {
-			Logf("WAKE-ASYNC-OK backend=%s", b.Name)
-		}
-		r.Invalidate(b.Name)
-	}()
 }
 
 // capacity 返回用于容量判断的（已用, 上限）。

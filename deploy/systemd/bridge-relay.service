@@ -1,0 +1,22 @@
+[Unit]
+Description=Bridge Relay (control-plane reverse-tunnel rendezvous)
+Documentation=https://github.com/stickland1101/bridge
+After=network-online.target
+Wants=network-online.target
+
+# 控制面中继：接收执行端主动注册，为每个后端在本机开一个 TCP 端口供 shim 连接。
+# 空载（无执行端挂载）时后端端口返回 503，分流自动失效、会话回落本地 agent。
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/bridge/relay.env
+ExecStart=/usr/local/bin/bridge relay \
+    -listen ${RELAY_LISTEN} \
+    -backend ${RELAY_BACKEND} \
+    -token-env RELAY_TOKEN
+
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
