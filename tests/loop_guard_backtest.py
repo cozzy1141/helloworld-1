@@ -14,6 +14,8 @@
   9. 阈值覆盖与夹取（maxSame=1 → 2；maxBlocks=0 → 1）
  10. 基线对照（可选 --baseline-js）：旧产物确实执行 6 次 / 7 次请求
  11. 静态检查：熔断检查在 beforeToolCall 之前、结果观察在 Xl 返回之前
+ 12. 跨回合重置：第一轮熔断过的同一调用，第二轮（新 prompt）必须从零计数、不被误杀
+ 13. 并行内核路径（生产默认 toolExecution='parallel'）：6 轮重复同样熔断；单轮 4 个相同调用不误杀
 
 用法：
   python3 tests/loop_guard_backtest.py \
@@ -208,6 +210,57 @@ async function run(opts) {
     stats: sandbox.window.__piLoopGuardStats || null,
   };
 }
+// T11：同一个 agent 连发两次 prompt（两次独立 run）。熔断状态挂在「本轮上下文对象」上，
+// 新回合必须从零开始计数；否则上一轮被熔断的同一调用会在新回合被立刻误杀。
+async function runTwo(opts) {
+  scenario = opts;
+  requestCount = 0;
+  toolCalls = 0;
+  vm.runInContext('delete window.__piLoopGuardCfg; delete window.__piLoopGuardStats;', sandbox);
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const events = [];
+  const agent = new T.Um({
+    initialState: {
+      messages: [
+        { role: 'system', content: 'You are a test agent.', timestamp: 1 },
+        { role: 'user', content: 'loop', timestamp: 2 },
+      ],
+      tools: makeTools(opts.mode || 'same'),
+      model: T.Hi(cfg(baseUrl)),
+      thinkingLevel: 'off',
+    },
+    streamFn: T.Eg(() => cfg(baseUrl)),
+    toolExecution: opts.toolExecution || 'sequential',
+  });
+  agent.subscribe(ev => events.push(ev));
+  const isBlocked = e => e.type === 'tool_execution_end' &&
+    /检测到循环/.test((e.result && e.result.content && e.result.content[0] && e.result.content[0].text) || '');
+  const snap = (from, requests) => {
+    const evs = events.slice(from), ends = evs.filter(e => e.type === 'tool_execution_end');
+    const blocked = ends.filter(isBlocked);
+    return {
+      requests, execEnd: ends.length, realExec: ends.length - blocked.length,
+      blocked: blocked.length, agentEnd: evs.filter(e => e.type === 'agent_end').length,
+    };
+  };
+  const fire = async (text) => {
+    try {
+      await Promise.race([
+        agent.prompt(text),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('harness timeout')), opts.timeout || 12000)),
+      ]);
+    } catch (e) { events.push({ type: 'harness_error', message: String(e && e.message || e) }); }
+  };
+  await fire('first');
+  const first = snap(0, requestCount);
+  const mark = events.length;
+  requestCount = 0;
+  toolCalls = 0;
+  scenario = opts.second;
+  await fire('second');
+  const second = snap(mark, requestCount);
+  return { first, second, harnessError: events.filter(e => e.type === 'harness_error').map(e => e.message) };
+}
 
 (async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
@@ -264,6 +317,22 @@ async function run(opts) {
 
     const longLoop = { plan: Array.from({length: 30}, () => ({ name: 'read', args: { path: '/workspace/x.txt' } })), mode: 'same' };
     out.push(['T10 长循环 30 轮', await run(longLoop)]);
+
+    const twoRounds = {
+      ...same6,
+      second: { plan: Array.from({length: 2}, () => ({ name: 'read', args: { path: '/workspace/x.txt' } })), mode: 'same' },
+    };
+    out.push(['T11 跨回合重置', await runTwo(twoRounds)]);
+
+    // 生产默认走并行内核路径 Lm()（toolExecution 默认 'parallel'），与顺序路径 Om() 的
+    // 检查/观察时序不同：并行路径先把本批全部 Yl() 检查完再执行，单轮内不会误杀。
+    out.push(['T12 并行内核路径 6 轮重复', await run({ ...same6, toolExecution: 'parallel' })]);
+
+    const parallelFour = { plan: [
+      { tools: Array.from({length: 4}, () => ({ name: 'read', args: { path: '/workspace/x.txt' } })) },
+      { tools: Array.from({length: 4}, () => ({ name: 'read', args: { path: '/workspace/x.txt' } })) },
+    ], mode: 'same', toolExecution: 'parallel' };
+    out.push(['T13 并行内核路径单轮 4 个相同调用', await run(parallelFour)]);
   } catch (e) {
     out.push(['harness', { harnessError: [String(e && e.stack || e)] }]);
   }
@@ -362,6 +431,23 @@ def main() -> int:
 
     t10 = by_name.get("T10 长循环 30 轮", {})
     add("T10 30 轮重复只跑 5 次请求（不是 31 次）", t10.get("realExec") == 3 and t10.get("blocked") == 2 and t10.get("requests") == 5, t10)
+
+    t11 = by_name.get("T11 跨回合重置", {}) or {}
+    t11_first = t11.get("first") or {}
+    t11_second = t11.get("second") or {}
+    add("T11 第一轮同参同结果仍熔断（5 请求 / 3 执行 / 2 拦截）",
+        t11_first.get("requests") == 5 and t11_first.get("realExec") == 3 and t11_first.get("blocked") == 2, t11)
+    add("T11 第二轮同参同结果不被误熔断（3 请求 / 2 执行 / 0 拦截）",
+        t11_second.get("requests") == 3 and t11_second.get("realExec") == 2 and t11_second.get("blocked") == 0, t11)
+
+    t12 = by_name.get("T12 并行内核路径 6 轮重复", {}) or {}
+    add("T12 并行内核路径同样熔断（5 请求 / 3 执行 / 2 拦截 / 1 terminate）",
+        t12.get("requests") == 5 and t12.get("realExec") == 3 and t12.get("blocked") == 2
+        and t12.get("blockedTerminate") == 1, t12)
+
+    t13 = by_name.get("T13 并行内核路径单轮 4 个相同调用", {}) or {}
+    add("T13 并行单轮 4 个相同调用首轮全执行（不误杀），第二轮全拦截并结束",
+        t13.get("realExec") == 4 and t13.get("blocked") == 4 and t13.get("agentEnd") == 1, t13)
 
     baseline = None
     if args.baseline_js:

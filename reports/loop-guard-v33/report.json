@@ -1,8 +1,8 @@
 {
   "js": "public/assets/index-a00c660365.js",
   "baseline_js": "public/assets/index-b6279fe4db.js",
-  "passed": 32,
-  "total": 32,
+  "passed": 36,
+  "total": 36,
   "checks": [
     {
       "name": "S1 v33 版本标记存在",
@@ -57,27 +57,27 @@
     {
       "name": "T1 只真实执行 3 次",
       "pass": true,
-      "detail": "{'elapsed': 168, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1794950102614}}"
+      "detail": "{'elapsed': 73, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1795093914862}}"
     },
     {
       "name": "T1 拦截 2 次（第 4 次跳过、第 5 次终止）",
       "pass": true,
-      "detail": "{'elapsed': 168, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1794950102614}}"
+      "detail": "{'elapsed': 73, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1795093914862}}"
     },
     {
       "name": "T1 最后一次带 terminate",
       "pass": true,
-      "detail": "{'elapsed': 168, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1794950102614}}"
+      "detail": "{'elapsed': 73, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1795093914862}}"
     },
     {
       "name": "T1 请求数从 7 降到 5",
       "pass": true,
-      "detail": "{'elapsed': 168, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1794950102614}}"
+      "detail": "{'elapsed': 73, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1795093914862}}"
     },
     {
       "name": "T1 触发 agent_end",
       "pass": true,
-      "detail": "{'elapsed': 168, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1794950102614}}"
+      "detail": "{'elapsed': 73, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1795093914862}}"
     },
     {
       "name": "T1 熔断文案可读",
@@ -87,7 +87,7 @@
     {
       "name": "T2 不误熔断（6 次全执行）",
       "pass": true,
-      "detail": "{'elapsed': 63, 'requests': 7, 'execStart': 6, 'execEnd': 6, 'realExec': 6, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 1, 'blocked': False, 'blocks': 0, 'terminated': False, 'at': 1794950102671}}"
+      "detail": "{'elapsed': 21, 'requests': 7, 'execStart': 6, 'execEnd': 6, 'realExec': 6, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 1, 'blocked': False, 'blocks': 0, 'terminated': False, 'at': 1795093914882}}"
     },
     {
       "name": "T2 正常拿到终答",
@@ -97,52 +97,72 @@
     {
       "name": "T3 交替参数不误熔断",
       "pass": true,
-      "detail": "{'elapsed': 27, 'requests': 7, 'execStart': 6, 'execEnd': 6, 'realExec': 6, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 1, 'blocked': False, 'blocks': 0, 'terminated': False, 'at': 1794950102704}}"
+      "detail": "{'elapsed': 10, 'requests': 7, 'execStart': 6, 'execEnd': 6, 'realExec': 6, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 1, 'blocked': False, 'blocks': 0, 'terminated': False, 'at': 1795093914893}}"
     },
     {
       "name": "T4 换工具后计数重置（6 read + 1 write 全执行）",
       "pass": true,
-      "detail": "{'elapsed': 46, 'requests': 8, 'execStart': 7, 'execEnd': 7, 'realExec': 7, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 0, 'terminated': False, 'at': 1794950102753}}"
+      "detail": "{'elapsed': 16, 'requests': 8, 'execStart': 7, 'execEnd': 7, 'realExec': 7, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 0, 'terminated': False, 'at': 1795093914908}}"
     },
     {
       "name": "T5 单轮并行全部执行，不误杀",
       "pass": true,
-      "detail": "{'elapsed': 10, 'requests': 2, 'execStart': 3, 'execEnd': 3, 'realExec': 3, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 0, 'terminated': False, 'at': 1794950102759}}"
+      "detail": "{'elapsed': 4, 'requests': 2, 'execStart': 3, 'execEnd': 3, 'realExec': 3, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 0, 'terminated': False, 'at': 1795093914912}}"
     },
     {
       "name": "T6 第二轮相同并行被拦截",
       "pass": true,
-      "detail": "{'elapsed': 10, 'requests': 3, 'execStart': 6, 'execEnd': 6, 'realExec': 3, 'blocked': 3, 'blockedTerminate': 2, 'toolErrors': 3, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 3, 'terminated': True, 'at': 1794950102771}}"
+      "detail": "{'elapsed': 5, 'requests': 3, 'execStart': 6, 'execEnd': 6, 'realExec': 3, 'blocked': 3, 'blockedTerminate': 2, 'toolErrors': 3, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 3, 'terminated': True, 'at': 1795093914918}}"
     },
     {
       "name": "T7 连续相同错误也会熔断",
       "pass": true,
-      "detail": "{'elapsed': 23, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 5, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1794950102798}}"
+      "detail": "{'elapsed': 7, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 5, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1795093914927}}"
     },
     {
       "name": "T8 键顺序不同仍识别为同一调用",
       "pass": true,
-      "detail": "{'elapsed': 15, 'requests': 5, 'execStart': 4, 'execEnd': 4, 'realExec': 3, 'blocked': 1, 'blockedTerminate': 0, 'toolErrors': 1, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 1, 'terminated': False, 'at': 1794950102809}}"
+      "detail": "{'elapsed': 8, 'requests': 5, 'execStart': 4, 'execEnd': 4, 'realExec': 3, 'blocked': 1, 'blockedTerminate': 0, 'toolErrors': 1, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 1, 'terminated': False, 'at': 1795093914933}}"
     },
     {
       "name": "T9 maxSame=1 被夹到 2，maxBlocks=0 被夹到 1",
       "pass": true,
-      "detail": "{'elapsed': 6, 'requests': 3, 'execStart': 3, 'execEnd': 3, 'realExec': 2, 'blocked': 1, 'blockedTerminate': 1, 'toolErrors': 1, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 2 次返回相同结果且参数未变，已阻止第 1 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 2, 'blocked': True, 'blocks': 1, 'terminated': True, 'at': 1794950102821}}"
+      "detail": "{'elapsed': 4, 'requests': 3, 'execStart': 3, 'execEnd': 3, 'realExec': 2, 'blocked': 1, 'blockedTerminate': 1, 'toolErrors': 1, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 2 次返回相同结果且参数未变，已阻止第 1 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 2, 'blocked': True, 'blocks': 1, 'terminated': True, 'at': 1795093914939}}"
     },
     {
       "name": "T10 30 轮重复只跑 5 次请求（不是 31 次）",
       "pass": true,
-      "detail": "{'elapsed': 11, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1794950102833}}"
+      "detail": "{'elapsed': 7, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1795093914946}}"
+    },
+    {
+      "name": "T11 第一轮同参同结果仍熔断（5 请求 / 3 执行 / 2 拦截）",
+      "pass": true,
+      "detail": "{'first': {'requests': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'agentEnd': 1}, 'second': {'requests': 3, 'execEnd': 2, 'realExec': 2, 'blocked': 0, 'agentEnd': 1}, 'harnessError': []}"
+    },
+    {
+      "name": "T11 第二轮同参同结果不被误熔断（3 请求 / 2 执行 / 0 拦截）",
+      "pass": true,
+      "detail": "{'first': {'requests': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'agentEnd': 1}, 'second': {'requests': 3, 'execEnd': 2, 'realExec': 2, 'blocked': 0, 'agentEnd': 1}, 'harnessError': []}"
+    },
+    {
+      "name": "T12 并行内核路径同样熔断（5 请求 / 3 执行 / 2 拦截 / 1 terminate）",
+      "pass": true,
+      "detail": "{'elapsed': 9, 'requests': 5, 'execStart': 5, 'execEnd': 5, 'realExec': 3, 'blocked': 2, 'blockedTerminate': 1, 'toolErrors': 2, 'agentEnd': 1, 'harnessError': [], 'finalText': '检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。', 'stats': {'tool': 'read', 'repeats': 3, 'blocked': True, 'blocks': 2, 'terminated': True, 'at': 1795093914968}}"
+    },
+    {
+      "name": "T13 并行单轮 4 个相同调用首轮全执行（不误杀），第二轮全拦截并结束",
+      "pass": true,
+      "detail": "{'elapsed': 7, 'requests': 3, 'execStart': 8, 'execEnd': 8, 'realExec': 4, 'blocked': 4, 'blockedTerminate': 3, 'toolErrors': 4, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': {'tool': 'read', 'repeats': 4, 'blocked': True, 'blocks': 4, 'terminated': True, 'at': 1795093914971}}"
     },
     {
       "name": "B1 基线确实执行 6 次",
       "pass": true,
-      "detail": "{'elapsed': 146, 'requests': 7, 'execStart': 6, 'execEnd': 6, 'realExec': 6, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': None}"
+      "detail": "{'elapsed': 92, 'requests': 7, 'execStart': 6, 'execEnd': 6, 'realExec': 6, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': None}"
     },
     {
       "name": "B2 基线确实请求 7 次",
       "pass": true,
-      "detail": "{'elapsed': 146, 'requests': 7, 'execStart': 6, 'execEnd': 6, 'realExec': 6, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': None}"
+      "detail": "{'elapsed': 92, 'requests': 7, 'execStart': 6, 'execEnd': 6, 'realExec': 6, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': None}"
     },
     {
       "name": "B3 基线没有熔断统计",
@@ -157,7 +177,7 @@
     {
       "name": "B5 30 轮基线确实请求 31 次",
       "pass": true,
-      "detail": "{'elapsed': 75, 'requests': 31, 'execStart': 30, 'execEnd': 30, 'realExec': 30, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': None}"
+      "detail": "{'elapsed': 52, 'requests': 31, 'execStart': 30, 'execEnd': 30, 'realExec': 30, 'blocked': 0, 'blockedTerminate': 0, 'toolErrors': 0, 'agentEnd': 1, 'harnessError': [], 'finalText': 'FINAL', 'stats': None}"
     },
     {
       "name": "B6 30 轮新产物省 26 次请求",
@@ -169,7 +189,7 @@
     [
       "T1 连续相同调用",
       {
-        "elapsed": 168,
+        "elapsed": 73,
         "requests": 5,
         "execStart": 5,
         "execEnd": 5,
@@ -186,14 +206,14 @@
           "blocked": true,
           "blocks": 2,
           "terminated": true,
-          "at": 1794950102614
+          "at": 1795093914862
         }
       }
     ],
     [
       "T2 结果持续变化",
       {
-        "elapsed": 63,
+        "elapsed": 21,
         "requests": 7,
         "execStart": 6,
         "execEnd": 6,
@@ -210,14 +230,14 @@
           "blocked": false,
           "blocks": 0,
           "terminated": false,
-          "at": 1794950102671
+          "at": 1795093914882
         }
       }
     ],
     [
       "T3 参数交替",
       {
-        "elapsed": 27,
+        "elapsed": 10,
         "requests": 7,
         "execStart": 6,
         "execEnd": 6,
@@ -234,14 +254,14 @@
           "blocked": false,
           "blocks": 0,
           "terminated": false,
-          "at": 1794950102704
+          "at": 1795093914893
         }
       }
     ],
     [
       "T4 换工具后重置",
       {
-        "elapsed": 46,
+        "elapsed": 16,
         "requests": 8,
         "execStart": 7,
         "execEnd": 7,
@@ -258,14 +278,14 @@
           "blocked": true,
           "blocks": 0,
           "terminated": false,
-          "at": 1794950102753
+          "at": 1795093914908
         }
       }
     ],
     [
       "T5 单轮并行相同调用",
       {
-        "elapsed": 10,
+        "elapsed": 4,
         "requests": 2,
         "execStart": 3,
         "execEnd": 3,
@@ -282,14 +302,14 @@
           "blocked": true,
           "blocks": 0,
           "terminated": false,
-          "at": 1794950102759
+          "at": 1795093914912
         }
       }
     ],
     [
       "T6 并行重复两轮",
       {
-        "elapsed": 10,
+        "elapsed": 5,
         "requests": 3,
         "execStart": 6,
         "execEnd": 6,
@@ -306,14 +326,14 @@
           "blocked": true,
           "blocks": 3,
           "terminated": true,
-          "at": 1794950102771
+          "at": 1795093914918
         }
       }
     ],
     [
       "T7 连续相同错误",
       {
-        "elapsed": 23,
+        "elapsed": 7,
         "requests": 5,
         "execStart": 5,
         "execEnd": 5,
@@ -330,14 +350,14 @@
           "blocked": true,
           "blocks": 2,
           "terminated": true,
-          "at": 1794950102798
+          "at": 1795093914927
         }
       }
     ],
     [
       "T8 参数键顺序归一化",
       {
-        "elapsed": 15,
+        "elapsed": 8,
         "requests": 5,
         "execStart": 4,
         "execEnd": 4,
@@ -354,14 +374,14 @@
           "blocked": true,
           "blocks": 1,
           "terminated": false,
-          "at": 1794950102809
+          "at": 1795093914933
         }
       }
     ],
     [
       "T9 阈值夹取",
       {
-        "elapsed": 6,
+        "elapsed": 4,
         "requests": 3,
         "execStart": 3,
         "execEnd": 3,
@@ -378,14 +398,14 @@
           "blocked": true,
           "blocks": 1,
           "terminated": true,
-          "at": 1794950102821
+          "at": 1795093914939
         }
       }
     ],
     [
       "T10 长循环 30 轮",
       {
-        "elapsed": 11,
+        "elapsed": 7,
         "requests": 5,
         "execStart": 5,
         "execEnd": 5,
@@ -402,13 +422,81 @@
           "blocked": true,
           "blocks": 2,
           "terminated": true,
-          "at": 1794950102833
+          "at": 1795093914946
+        }
+      }
+    ],
+    [
+      "T11 跨回合重置",
+      {
+        "first": {
+          "requests": 5,
+          "execEnd": 5,
+          "realExec": 3,
+          "blocked": 2,
+          "agentEnd": 1
+        },
+        "second": {
+          "requests": 3,
+          "execEnd": 2,
+          "realExec": 2,
+          "blocked": 0,
+          "agentEnd": 1
+        },
+        "harnessError": []
+      }
+    ],
+    [
+      "T12 并行内核路径 6 轮重复",
+      {
+        "elapsed": 9,
+        "requests": 5,
+        "execStart": 5,
+        "execEnd": 5,
+        "realExec": 3,
+        "blocked": 2,
+        "blockedTerminate": 1,
+        "toolErrors": 2,
+        "agentEnd": 1,
+        "harnessError": [],
+        "finalText": "检测到循环：read 连续 3 次返回相同结果且参数未变，已阻止第 2 次重复调用并结束本轮，避免继续消耗 token。请更换参数/工具，或直接基于已有结果回答。",
+        "stats": {
+          "tool": "read",
+          "repeats": 3,
+          "blocked": true,
+          "blocks": 2,
+          "terminated": true,
+          "at": 1795093914968
+        }
+      }
+    ],
+    [
+      "T13 并行内核路径单轮 4 个相同调用",
+      {
+        "elapsed": 7,
+        "requests": 3,
+        "execStart": 8,
+        "execEnd": 8,
+        "realExec": 4,
+        "blocked": 4,
+        "blockedTerminate": 3,
+        "toolErrors": 4,
+        "agentEnd": 1,
+        "harnessError": [],
+        "finalText": "FINAL",
+        "stats": {
+          "tool": "read",
+          "repeats": 4,
+          "blocked": true,
+          "blocks": 4,
+          "terminated": true,
+          "at": 1795093914971
         }
       }
     ]
   ],
   "baseline": {
-    "elapsed": 146,
+    "elapsed": 92,
     "requests": 7,
     "execStart": 6,
     "execEnd": 6,

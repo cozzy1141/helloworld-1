@@ -604,3 +604,45 @@ proxy-timeout 32/32；`wrangler deploy --dry-run` 通过。
 
 **回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
 
+---
+
+## v33 · 工具循环熔断（结果感知的重复调用保护）
+
+**现象**：模型陷入「同一工具 + 同一参数 + 同一结果」的连续重复调用时，内核只在
+`requestCount >= 80` 才报错收尾；一次卡死仍会真实请求上游几十轮、真实执行工具几十次，
+用户长时间等待且 token 白烧。
+
+**根因**：工具内核（`Yl()` 执行前 / `Xl()` 执行后）只有总轮数兜底，没有任何连续重复检测。
+只按参数判定会误杀「改代码 → 重跑测试」这类合法迭代，所以判定键必须带上结果。
+
+**修复**（`scripts/patch_loop_guard_v33.py`，3 个唯一锚点，只改 `Yl()` / `Xl()`，不碰代理/限流/流式）：
+- `Yl()` 执行前：同一「工具名 + 规范化参数（键排序）」已**连续 3 次**得到同一「结果摘要 + isError」时，
+  第 4 次直接跳过并返回可读错误（提示换参数/换工具/基于已有结果回答），第 5 次带 `terminate=true` 结束本轮。
+- `Xl()` 执行后：记录工具名 + 参数稳定序列化 + 结果摘要哈希（文本 + 图片首尾 + isError）+ isError；
+  **结果一变立即重置**，正常迭代不误杀。只做「连续相同」判定，不做窗口/交替判定，`read(a) → read(b) → read(a)` 不会被误判。
+- 状态挂在**本轮上下文对象**（`WeakMap`）上，随每次发送的上下文快照结束而销毁：新回合从零计数，
+  上一轮被熔断过的同一调用不会在新回合被立刻误杀。
+- 阈值 `window.__piLoopGuardCfg = { maxSame, maxBlocks }` 可覆盖并夹取（`maxSame ∈ [2,10]`、`maxBlocks ∈ [1,5]`，
+  默认 3 / 2）；`window.__piLoopGuardStats` 暴露最近一次工具名、连续次数、拦截次数、是否终止，不含参数内容。
+- 保留 80 轮总上限作为最后兜底。
+
+**回测**：`python3 tests/loop_guard_backtest.py --js public/assets/index-a00c660365.js --baseline-js public/assets/index-b6279fe4db.js --out reports/loop-guard-v33`
+→ **36/36 PASS**（真实产物 + 真实内核循环 + 本机 SSE）。6 轮重复：5 请求 / 3 真实执行 / 2 拦截 / 1 terminate
+（旧产物 7 / 6 / 0）；30 轮重复：5 / 3 / 2（旧产物 31 / 30 / 0）。结果持续变化、参数交替、换工具重置、
+单轮并行 3 个相同调用、连续相同错误、参数键顺序归一化、阈值夹取、**跨回合重置**（第一轮熔断后第二轮同参调用不被误杀）、
+**并行内核路径**（生产默认 `toolExecution='parallel'`，单轮 4 个相同调用首轮全执行、第二轮全拦截）
+均覆盖，含 10 项静态检查（熔断检查在 `beforeToolCall` 之前、观察在 `Xl` 返回之前、80 轮上限与代理/流式函数仍在）。
+
+**回归**（本产物 `index-a00c660365.js` 上重跑）：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、
+compact 21/21、multisession 15/15、subagent 21/21、cache 9/9 + 4、multisession-ui 23/23、catalog 11/11、
+todo 30/30、deploy 45/45；证据见 `reports/regression-v33/`。v29 proxy-timeout 只测 `src/index.js`，本次未触碰。
+
+**风险 / 遗留**：
+- 结果摘要取文本 + 图片首尾 + isError；工具结果里带时间戳/随机 ID 时不会熔断（宁可漏杀，不误杀）。
+- 典型的「轮询」用法（同一命令反复拿到同样的输出，例如等 dev server 起来）会被判成重复：第 4 次跳过、
+  第 5 次结束本轮，模型需要换一种写法。默认 `maxSame=3` 偏早，轮询密集的场景可设 `maxSame: 5` 放宽。
+- 交替型循环（`read(a) ↔ read(b)` 都返回相同结果）不在本轮范围：只做连续判定，避免误杀。
+- 同一批里恰好 3 个相同调用时，第二轮只有后 2 个带 `terminate`（`Vl()` 要求整批都 terminate 才结束），
+  整体终止会顺延一轮；4 个及以上在第二轮内即整体终止（见 T13）。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
