@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -99,6 +100,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/v1/health", s.handleHealth)
+	mux.HandleFunc("/v1/sysinfo", s.auth(s.handleSysInfo))
 	mux.HandleFunc("/v1/exec", s.auth(s.handleExec))
 	mux.HandleFunc("/v1/session", s.auth(s.handleSession))
 	mux.HandleFunc("/v1/fs/put", s.auth(s.handleFSPut))
@@ -148,13 +150,36 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	disk := "/"
+	if len(s.cfg.AllowedRoots) > 0 {
+		disk = s.cfg.AllowedRoots[0]
+	}
+	si := CollectSysInfo(s.cfg.Name, disk)
 	fmt.Fprintf(w, `<!doctype html><meta charset=utf-8><title>bridge runner</title>
 <style>body{font:14px/1.6 ui-monospace,monospace;margin:40px;max-width:720px;color:#222}
-code{background:#f4f4f4;padding:2px 6px;border-radius:4px}b{color:#0a7}</style>
+code{background:#f4f4f4;padding:2px 6px;border-radius:4px}b{color:#0a7}
+table{border-collapse:collapse}td{padding:2px 14px 2px 0}td:first-child{color:#666}</style>
 <h2>bridge runner <b>up</b></h2>
 <p>后端名：<code>%s</code>　并发上限：<code>%d</code>　会话上限：<code>%d</code>　运行时长：<code>%s</code></p>
-<p>该端点仅接受 HMAC 签名请求。健康检查见 <code>/v1/health</code>。</p>`,
-		s.cfg.Name, s.cfg.MaxJobs, s.cfg.MaxSessions, time.Since(s.started).Truncate(time.Second))
+<table>
+<tr><td>内存</td><td>可用 <b>%d</b> / %d MB（已用 %s%%）</td></tr>
+<tr><td>Swap</td><td>已用 <b>%d</b> / %d MB</td></tr>
+<tr><td>负载</td><td><b>%.2f</b> %.2f %.2f（%d 核）</td></tr>
+<tr><td>磁盘 %s</td><td><b>%d</b> / %d MB（已用 %s%%）</td></tr>
+<tr><td>进程</td><td>%d</td></tr>
+</table>
+<p>该端点仅接受 HMAC 签名请求：健康检查 <code>/v1/health</code>，主机画像 <code>/v1/sysinfo</code>。</p>`,
+		s.cfg.Name, s.cfg.MaxJobs, s.cfg.MaxSessions, time.Since(s.started).Truncate(time.Second),
+		si.MemAvailM, si.MemTotalM, fmtPct(si.MemUsedP),
+		si.SwapUsedM, si.SwapTotal,
+		si.Load1, si.Load5, si.Load15, si.CPU,
+		si.DiskPath, si.DiskUsed, si.DiskTotal, fmtPct(si.DiskUsedP),
+		si.Procs)
+}
+
+// fmtPct 避免把 12.000000000000002 这种浮点噪声写进页面。
+func fmtPct(v float64) string {
+	return strconv.FormatFloat(v, 'f', 1, 64)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

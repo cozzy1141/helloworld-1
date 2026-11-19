@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
@@ -81,48 +82,88 @@ func cmdExec(args []string) {
 func cmdStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	cfg := fs.String("config", "", "后端配置文件")
+	verbose := fs.Bool("v", false, "附加各后端主机画像（内存/Swap/负载/磁盘）")
 	fs.Parse(args)
 
 	rt := mustRouter(*cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-
-	fmt.Printf("%-10s %-38s %-6s %-8s %-10s %-10s %-6s %s\n",
-		"BACKEND", "URL", "OK", "LATENCY", "JOBS", "SESS", "SESSION", "NOTE")
-	for _, row := range rt.All(ctx) {
-		b, h := row.Backend, row.Health
-		ok := "no"
-		if row.OK {
-			ok = "yes"
-		}
-		note := h.ErrText
-		if b.Local {
-			note = "本机执行"
-		}
-		jobs := fmt.Sprintf("%d/%d", h.Active, h.MaxJobs)
-		sess := "-"
-		if h.MaxSessions > 0 {
-			sess = fmt.Sprintf("%d/%d", h.Sessions, h.MaxSessions)
-		}
-		// 会话与任务分开计槽：只报一个 ACTIVE 会把「4 个空闲 pi」误读成「算力用满」。
-		if !b.Local {
-			switch {
-			case h.MaxSessions > 0 && h.Sessions >= int64(h.MaxSessions):
-				note = "会话已饱和"
-			case h.MaxJobs > 0 && h.Active >= int64(h.MaxJobs):
-				note = "任务已饱和"
-			}
-		}
-		url := b.URL
-		if b.Local {
-			url = "(local)"
-		}
-		fmt.Printf("%-10s %-38s %-6s %-8s %-10s %-10s %-6v %s\n",
-			b.Name, url, ok,
-			fmt.Sprintf("%dms", h.LatencyM),
-			jobs, sess,
-			h.Session, note)
+	rows := rt.All(ctx)
+	for _, row := range rows {
+		printStatusRow(row)
 	}
+	if *verbose {
+		fmt.Println()
+		printSysRows(ctx, rt)
+	}
+}
+
+// printStatusRow 打印单行容量信息。
+func printStatusRow(row router.Row) {
+	b, h := row.Backend, row.Health
+	ok := "no"
+	if row.OK {
+		ok = "yes"
+	}
+	note := h.ErrText
+	if b.Local {
+		note = "本机执行"
+	}
+	jobs := fmt.Sprintf("%d/%d", h.Active, h.MaxJobs)
+	sess := "-"
+	if h.MaxSessions > 0 {
+		sess = fmt.Sprintf("%d/%d", h.Sessions, h.MaxSessions)
+	}
+	// 会话与任务分开计槽：只报一个 ACTIVE 会把「4 个空闲 pi」误读成「算力用满」。
+	if !b.Local {
+		switch {
+		case h.MaxSessions > 0 && h.Sessions >= int64(h.MaxSessions):
+			note = "会话已饱和"
+		case h.MaxJobs > 0 && h.Active >= int64(h.MaxJobs):
+			note = "任务已饱和"
+		}
+	}
+	url := b.URL
+	if b.Local {
+		url = "(local)"
+	}
+	fmt.Printf("%-10s %-38s %-6s %-8s %-10s %-10s %-6v %s\n",
+		b.Name, url, ok,
+		fmt.Sprintf("%dms", h.LatencyM),
+		jobs, sess,
+		h.Session, note)
+}
+
+// printSysRows 拉取每个后端的主机画像。
+//
+// 为什么需要它：分流后真正吃内存的是远端容器，本机监控看不到，OOM（退出码 137）
+// 只能事后从日志里发现。把远端 mem/swap/load 拉回控制面，选路前就能判断谁还能接活。
+func printSysRows(ctx context.Context, rt *router.Router) {
+	fmt.Printf("%-10s %-18s %-16s %-20s %-18s %s\n",
+		"BACKEND", "MEM(avail/total)", "SWAP(used/total)", "LOAD(1/5/15)", "DISK(used/total)", "PROCS")
+	for _, b := range rt.Config().Backends {
+		var si client.SysInfo
+		if b.Local {
+			si = localSysInfo(b.Name)
+		} else {
+			si = client.New(b).SysInfo(ctx)
+		}
+		if si.ErrText != "" {
+			fmt.Printf("%-10s %s\n", b.Name, si.ErrText)
+			continue
+		}
+		fmt.Printf("%-10s %-18s %-16s %-20s %-18s %d\n",
+			b.Name,
+			fmt.Sprintf("%d/%dMB %s%%", si.MemAvailM, si.MemTotalM, pct(si.MemUsedP)),
+			fmt.Sprintf("%d/%dMB", si.SwapUsedM, si.SwapTotal),
+			fmt.Sprintf("%.2f/%.2f/%.2f(%d核)", si.Load1, si.Load5, si.Load15, si.CPU),
+			fmt.Sprintf("%d/%dMB", si.DiskUsed, si.DiskTotal),
+			si.Procs)
+	}
+}
+
+func pct(v float64) string {
+	return strconv.FormatFloat(v, 'f', 1, 64)
 }
 
 func mustRouter(path string) *router.Router {

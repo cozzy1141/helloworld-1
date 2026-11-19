@@ -40,11 +40,12 @@
       └──────────────┘   └──────────────┘   └──────────────┘
 ```
 
-执行端只暴露三条能力，没有第四条：
+执行端只暴露三条能力 + 一条只读画像，没有第五条：
 
 - `POST /v1/exec` — 一次性任务，NDJSON 流式返回
 - `GET  /v1/session` — WebSocket 双工 stdio（pi 会话走这里）
 - `POST/GET /v1/fs/{put,get,stat}` — tar 搬运目录
+- `GET  /v1/sysinfo` — 执行端主机画像（内存/Swap/负载/磁盘/进程数）
 
 ---
 
@@ -261,6 +262,7 @@ HF_TOKEN=hf_xxx bash deploy/deploy-hf.sh
 
 ```bash
 bridge status                                  # 各后端健康/延迟/负载（JOBS 与 SESS 分开）
+bridge status -v                               # 追加各后端主机画像（内存/Swap/负载/磁盘）
 bridge exec -cwd /home/collin -- nvidia-smi    # 远端执行
 bridge sync push /home/collin/one-agent        # 推目录
 bridge sync pull /home/collin/one-agent        # 拉回
@@ -268,4 +270,8 @@ BRIDGE_LOG=~/.local/state/bridge/shim.log      # shim 日志
 docker logs bridge-runner                      # 执行端日志
 ```
 
-排障顺序：`bridge status` → shim 日志看 `CANDIDATES/FORWARD/DIAL-FAIL` → 执行端 `docker logs` → codeg 日志看 `Initialize responded`。
+`status -v` 里远端那几列是从 `/v1/sysinfo` 现拉的：分流后真正吃内存的是远端容器，
+本机装什么监控面板都看不见它——OOM（退出码 137）只有事后从日志里才知道。
+把远端 mem/swap 拉回控制面，选路前就能判断这台机器还能不能接活。
+
+排障顺序：`bridge status -v` → shim 日志看 `CANDIDATES/FORWARD/DIAL-FAIL` → 执行端 `docker logs` → codeg 日志看 `Initialize responded`。

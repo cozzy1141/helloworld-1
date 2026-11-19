@@ -241,24 +241,19 @@ func (r *Router) Candidates(ctx context.Context, needSession bool) []client.Back
 	return out
 }
 
-// All 返回全部后端（含不可用），用于状态展示。
-func (r *Router) All(ctx context.Context) []struct {
+// Row 是状态表的一行（后端 + 最新健康快照）。
+type Row struct {
 	Backend client.Backend
 	Health  client.Health
 	OK      bool
-} {
-	out := make([]struct {
-		Backend client.Backend
-		Health  client.Health
-		OK      bool
-	}, 0, len(r.cfg.Backends))
+}
+
+// All 返回全部后端（含不可用），用于状态展示。
+func (r *Router) All(ctx context.Context) []Row {
+	out := make([]Row, 0, len(r.cfg.Backends))
 	for _, b := range r.ordered() {
 		h, ok := r.healthy(ctx, b)
-		out = append(out, struct {
-			Backend client.Backend
-			Health  client.Health
-			OK      bool
-		}{b, h, ok})
+		out = append(out, Row{Backend: b, Health: h, OK: ok})
 	}
 	return out
 }
