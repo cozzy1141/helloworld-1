@@ -122,6 +122,12 @@ jobs:
       - name: 出站工具消息配对回测（v46 · 悬空/零结果/孤立/重复 tool 消息不再 400）
         run: python3 tests/tool_pair_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-10b4d2a6ac.js --out reports/tool-pair-v46
 
+      - name: 同路径写工具串行化回测（v47 · 并行批次内 edit/write 不丢改动）
+        run: python3 tests/fs_lock_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-69e5b409b3.js --out reports/fs-lock-v47
+
+      - name: Pyodide 沙箱预热/阶段化超时回测（v48 · issue #14 P0）
+        run: python3 tests/py_warm_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-3228728831.js --sandbox-src src/index.js --index-html public/index.html --out reports/py-warm-v48
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

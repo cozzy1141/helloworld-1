@@ -1,0 +1,205 @@
+{
+  "meta": {
+    "js": "public/assets/index-96f833cf00.js",
+    "baseline_js": "public/assets/index-3228728831.js",
+    "feature": "v48 pyodide warm-state invalidation + phase-aware timeout"
+  },
+  "summary": {
+    "total": 38,
+    "passed": 38,
+    "failed": 0
+  },
+  "results": [
+    {
+      "name": "S1 新产物绑定 iframe 身份（__piWarmWin）",
+      "pass": true,
+      "detail": "{\"warmWin\":true,\"warmGen\":true,\"invalidate\":true,\"phaseRef\":true,\"softBoot\":true,\"busyKill\":true,\"softBudget\":true}"
+    },
+    {
+      "name": "S2 新产物有代际守卫（__piWarmGen）",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "S3 Nn() 调用 __piWarmInvalidate()",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "S4 da() 支持 pi-phase + phaseRef + softTimeout",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "S5 boot/packages 软超时白名单（execute 仍 kill）",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "S6 沙箱忙：按阶段决策（加载中保留 / execute 才销毁）",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "S11 软超时计数为沙箱级（跨重试生效，非单次调用）",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "S7 /sandbox 上报 boot/packages/execute（4 处，含 JS 路径）",
+      "pass": true,
+      "detail": "pi-phase posts=4"
+    },
+    {
+      "name": "S8 phase=packages 在 loadPackagesFromImports 之前",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "S9 phase=execute 在 runPythonAsync 之前",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "S10 index.html 引用本次新产物",
+      "pass": true,
+      "detail": "html=index-96f833cf00.js new=index-96f833cf00.js"
+    },
+    {
+      "name": "B1 基线：执行超时 kill 后 warmState 仍为 ready（缺陷）",
+      "pass": true,
+      "detail": "state=ready removed=1"
+    },
+    {
+      "name": "B2 基线：重试不再发 pi-warmup，且新 iframe 冷启动（越重试越慢）",
+      "pass": true,
+      "detail": "warmMsgs 1->1 coldBoots=0->1 err=执行超时（0 秒），沙箱已终止；请检查代码或加大 timeout 参数"
+    },
+    {
+      "name": "B3 基线：旧 iframe 的预热结果覆盖新 iframe（无代际守卫）",
+      "pass": true,
+      "detail": "state=failed warmMsgs(新窗口未被预热)=0"
+    },
+    {
+      "name": "E1a execute 超时仍 kill（原文案不回归）",
+      "pass": true,
+      "detail": "执行超时（0 秒），沙箱已终止；请检查代码或加大 timeout 参数 removed=1"
+    },
+    {
+      "name": "E1b kill 后 warmState 回到 idle",
+      "pass": true,
+      "detail": "state=idle"
+    },
+    {
+      "name": "E1c 重试重新发 pi-warmup",
+      "pass": true,
+      "detail": "warmMsgs 1->2"
+    },
+    {
+      "name": "E1d 重试复用预热（无冷启动）",
+      "pass": true,
+      "detail": "coldBoots=0->0 logs=[\"ran:python:print(2)\"]"
+    },
+    {
+      "name": "E2a 预热完成 state=ready",
+      "pass": true,
+      "detail": "state=ready"
+    },
+    {
+      "name": "E2b Nn() 后 state=idle",
+      "pass": true,
+      "detail": "state=idle"
+    },
+    {
+      "name": "E2c schedule() 重新预热（基线会因 ready 提前返回）",
+      "pass": true,
+      "detail": "ok=true warmMsgs 1->2"
+    },
+    {
+      "name": "E3a boot 超时文案说明保留沙箱",
+      "pass": true,
+      "detail": "沙箱仍在准备 Python 运行时/依赖（0 秒，阶段：运行时加载）；已保留沙箱，请稍候重试——重试会复用已加载的运行时，不会重新下载"
+    },
+    {
+      "name": "E3b boot 超时不销毁 iframe",
+      "pass": true,
+      "detail": "removed=0"
+    },
+    {
+      "name": "E3c 软超时可识别（softTimeout 标记）",
+      "pass": true,
+      "detail": "soft=true phase=boot"
+    },
+    {
+      "name": "E3d 加载中重试撞「沙箱忙」→ 不销毁沙箱（加载进度不丢）",
+      "pass": true,
+      "detail": "removed=0 error=沙箱仍在加载 Python 运行时（已等待 0 秒），上一次执行尚未结束；已保留沙箱，请稍候重试（不会重新下载）"
+    },
+    {
+      "name": "E3e 加载完成后重试成功：同一 iframe、无新增冷启动",
+      "pass": true,
+      "detail": "iframes=1 cold=1 logs=[\"ran:python:print(3)\"]"
+    },
+    {
+      "name": "E4a packages 超时保留沙箱",
+      "pass": true,
+      "detail": "沙箱仍在准备 Python 运行时/依赖（0 秒，阶段：依赖安装）；已保留沙箱，请稍候重试——重试会复用已加载的运行时，不会重新下载 removed=0"
+    },
+    {
+      "name": "E4b 依赖安装中撞「沙箱忙」→ 保留沙箱并如实告知仍在安装",
+      "pass": true,
+      "detail": "error=沙箱仍在安装依赖包（已等待 0 秒），上一次执行尚未结束；已保留沙箱，请稍候重试（不会重新下载） removed=0"
+    },
+    {
+      "name": "E4c execute 阶段卡死撞「沙箱忙」→ 销毁陈旧沙箱（不永久卡 busy）",
+      "pass": true,
+      "detail": "r1soft=true error=沙箱忙：上一次执行未结束 removed=1"
+    },
+    {
+      "name": "E5 execute 超时 kill（语义与基线一致）",
+      "pass": true,
+      "detail": "removed=1 err=执行超时（0 秒），沙箱已终止；请检查代码或加大 timeout 参数"
+    },
+    {
+      "name": "E6a 第一次软超时保留沙箱，沙箱级计数=1",
+      "pass": true,
+      "detail": "soft=1 removed=0 count=1"
+    },
+    {
+      "name": "E6b 连续第二次软超时 kill 兜底（计数跨调用生效）",
+      "pass": true,
+      "detail": "softBefore=1 soft=0 removed=1 err=执行超时（0 秒），沙箱已终止；请检查代码或加大 timeout 参数"
+    },
+    {
+      "name": "E6c 成功执行后软超时计数清零",
+      "pass": true,
+      "detail": "soft=0"
+    },
+    {
+      "name": "E7 旧 iframe 迟到失败不覆盖新 iframe 的 ready（gen 守卫）",
+      "pass": true,
+      "detail": "state=ready gen=1"
+    },
+    {
+      "name": "E8 pi-progress 不结束 warm 等待（只在 pi-warm 后 ready）",
+      "pass": true,
+      "detail": "ms=39 msg=正在下载 pyodide.asm.wasm（假沙箱）"
+    },
+    {
+      "name": "E9a JS 执行日志原样返回",
+      "pass": true,
+      "detail": "[\"ran:javascript:console.log(1)\"]"
+    },
+    {
+      "name": "E9b JS 超时仍 kill 且文案不变",
+      "pass": true,
+      "detail": "执行超时（0 秒），沙箱已终止；请检查代码或加大 timeout 参数 removed=1"
+    },
+    {
+      "name": "E10 shell(python) 把 boot 软超时错误回传给模型（isError）",
+      "pass": true,
+      "detail": "text=错误：沙箱仍在准备 Python 运行时/依赖（1 秒，阶段：运行时加载）；已保留沙箱，请稍候重试——重试会复用已加载的运行时，不会重新下载"
+    }
+  ],
+  "fatal": null
+}

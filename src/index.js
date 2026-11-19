@@ -315,6 +315,7 @@ var SANDBOX_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>one 
           return;
         }
       }
+      if (d.language !== 'python') post({ type: 'pi-phase', token: d.token, phase: 'execute' });
       var task = (d.language === 'python') ? runPython(d) : runJs(d);
       task.then(function (r) {
         busy = false;
@@ -563,6 +564,8 @@ var SANDBOX_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>one 
   }
 
   function runPython(d) {
+    // v48: 分阶段上报，宿主据此区分「运行时加载 / 依赖安装 / 用户代码」超时
+    if (!pyodide) post({ type: 'pi-phase', token: d.token, phase: 'boot' });
     return ensurePyodide(d.token).then(function (py) {
       var logs = [];
       syncFsToPyodide(py);
@@ -571,12 +574,16 @@ var SANDBOX_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>one 
       py.setStderr({ batched: function (s) { if (s) logs.push(s); } });
       return Promise.resolve()
         .then(function () {
+          post({ type: 'pi-phase', token: d.token, phase: 'packages' });
           return py.loadPackagesFromImports(d.code, {
             messageCallback: function (msg) { progress(d.token, String(msg)); },
             errorCallback: function () {}
           });
         })
-        .then(function () { return py.runPythonAsync(d.code); })
+        .then(function () {
+          post({ type: 'pi-phase', token: d.token, phase: 'execute' });
+          return py.runPythonAsync(d.code);
+        })
         .then(function (result) { if (result !== undefined && result !== null) logs.push(String(result)); })
         .catch(function (e) {
           var msg = String(e && e.message || e);

@@ -929,3 +929,50 @@ budget-ledger 通过、session-accounting 通过、compaction v43/v44 通过、d
 
 **回滚**：`git revert <commit>`；只新增一个产物 + 一处 `index.html` 引用 + 一个 helper，
 未改依赖 / Worker / 服务端 / 协议 / 会话存储格式。
+
+## v48 · Pyodide 沙箱预热失效 + 阶段化超时（issue #14 P0）
+
+**问题**（issue #14，真实用户 `matplotlib` 任务反复失败）：执行超时把沙箱 kill 之后，
+`Nn()` 只清 `Mn/Jt`，**没有让预热状态失效**——`__piWarmState` 仍是 `"ready"`，
+所以下一次重试的 `__piWarmup()` 直接 `resolve(true)` 不发 `pi-warmup`，新 iframe 从零冷启动，
+再次撞同一个 30s 预算 →「越重试越慢，永远失败」。同时超时不区分阶段：Pyodide 还在
+`boot`（WASM 编译阻塞消息循环）或 `packages`（下载安装依赖）时同样被 `Nn()` 销毁，
+已加载的运行时白丢；软超时保留沙箱后第一次重试又必然撞「沙箱忙」，旧逻辑无条件销毁，
+再次白丢。旧文案「沙箱已终止；请检查代码或加大 timeout 参数」还会把模型引向错误动作
+（真实端点实测：模型建议「把 timeout 加到 120 秒」）。
+
+**改法**：
+预热状态与 iframe 身份绑定（`__piWarmWin` + 代际守卫 `__piWarmGen`），`Nn()` 调 `__piWarmInvalidate()`；
+`da()` 接收 `phaseRef` 并识别 `pi-phase`，`boot`/`packages` 阶段超时**保留沙箱**并带
+`softTimeout/phase`，`execute` 超时文案与语义**逐字不变**；沙箱级软超时计数 `__piSoftCount`
+跨调用累加，连续第二次才 kill 兜底；「沙箱忙」按阶段决策（仍在加载且未超 120s 预算 → 保留并如实告知，
+已在 execute / 阶段未知 / 超预算 → 销毁陈旧沙箱）；阶段跟踪改为常驻监听 `__piPhaseOnMsg`
+（软超时后本次调用的监听已移除，但沙箱仍在推进）。`/sandbox` 页面在 `boot` / `packages` /
+`execute` 三个边界 post `pi-phase`。
+
+标记 `__piWarmGen` / `__piPhaseOnMsg`，补丁 `scripts/patch_py_warm_v48.py`（产物 5 锚点 +
+页面 3 锚点，幂等）；产物 `public/assets/index-96f833cf00.js`（921,912B，+5,407B），
+`public/index.html` 已切换引用。
+
+**回测**（`tests/py_warm_backtest.py`，真实产物 × 双产物对照，**38/38**）：
+S1–S11 静态门禁；B1–B3 基线负对照（kill 后仍 `ready` / 重试不预热且再冷启动 / 旧 iframe 覆盖新 `ready`）；
+E1–E10 行为（execute 超时零回归、kill 后重试重新预热无冷启动、boot 超时保留沙箱并同一 iframe 成功、
+packages 撞忙保留且文案如实、execute 撞忙才销毁、连续第二次软超时兜底、成功清零、代际守卫、
+`pi-progress` 不提前结束、JS 路径零回归、真实 `ig()` 把软超时错误回传模型）。
+
+**真实端点**（`tests/live_py_warm_v48.py` 2 请求 + `tests/live_matrix_v36.py` 15 请求，需 `MOX_API_KEY`）：
+**2/2 + 15/15** —— 旧文案让模型建议「加大 timeout」（错误动作），新文案让模型回答
+「先等几秒再重试，代码不用改，重试会复用已加载的运行时」。
+
+**回归**（新产物）：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、cache 通过、multisession-ui 23/23、catalog 通过、
+todo 通过、proxy-timeout 通过、stream-idle 26/26、read-paging 45/45（体积预算 921,000→926,000）、
+edit 75/75、offline_edit 通过、grep 72/72、usage-ledger 23/23、budget-guard 21/21、
+budget-ledger 20/20、session-accounting 22/22、tool-budget 20/20、tool-pair 61/61、fs-lock 38/38、
+compaction v43 20/20 · v44 22/22、deploy 45/45、`node --check` 通过、真实端点场景矩阵 15/15。
+
+**回滚**：`git revert <commit>`；只新增一个产物 + 一处 `index.html` 引用 + 预热/超时 helper，
+`/sandbox` 页面仅新增 `pi-phase` post（下游无消费者时不产生行为变化），未改依赖 / Worker /
+服务端 / 协议 / 会话存储格式。
+
+详见 `reports/py-warm-v48/README.md`（含真实短板证据、未验证项与 7 条待决策问题）。
