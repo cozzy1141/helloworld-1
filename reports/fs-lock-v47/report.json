@@ -1,0 +1,197 @@
+{
+  "passed": 38,
+  "total": 38,
+  "size": 916505,
+  "checks": [
+    {
+      "name": "S1 写工具串行化 helper 存在且唯一",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S2 工具工厂被包一层（ig/igBase 各 1 处）",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S3 默认写工具名 = edit + write",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S4 路径归一化复用产物自带 Bo()",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S5 队列 tail 不 reject（失败不连锁卡死）",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S6 挂死 fail-open 有界等待",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S7 统计可观测",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S7b 对外暴露 wrap 入口（可扩展/可测）",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S8 旧产物无该 helper（版本哨兵）",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S9 v46 出站配对修复仍在",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S10 其它工具定义未被破坏",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S11 产物体积在预算内（<930000 且较基线 <16KB）",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "B1 基线：同路径并发 edit 两处只生效一处（负对照）",
+      "pass": true,
+      "detail": "both_success=true body=\"const A = 1;\\nconst B = 222;\\nconst C = 3;\""
+    },
+    {
+      "name": "B2 基线：同批次前后依赖的两次 edit 互相踩（负对照）",
+      "pass": true,
+      "detail": "\"a:2\" errs=false,true"
+    },
+    {
+      "name": "B3 基线：真实 $m() 并行批次丢改动（负对照）",
+      "pass": true,
+      "detail": "results=2 body=\"x1\\nx2\\nX3\\nx4\""
+    },
+    {
+      "name": "E1 两段同路径并发 edit 都生效",
+      "pass": true,
+      "detail": "\"const A = 111;\\nconst B = 222;\""
+    },
+    {
+      "name": "E1b 两段都报成功（不是靠报错掩盖）",
+      "pass": true,
+      "detail": "err1=undefined err2=undefined"
+    },
+    {
+      "name": "E1c 统计 waited 增加（确实排队了）",
+      "pass": true,
+      "detail": "waited=1 delta=1"
+    },
+    {
+      "name": "E2 四段同路径并发 edit 全部生效",
+      "pass": true,
+      "detail": "\"L1\\nL2\\nL3\\nL4\" errs=false,false,false,false"
+    },
+    {
+      "name": "E3 不同路径并发 edit 都生效且未排队",
+      "pass": true,
+      "detail": "[\"Q1\",\"Q2\",0]"
+    },
+    {
+      "name": "E4 不同写法指向同一文件时共用一把锁",
+      "pass": true,
+      "detail": "\"M1\\nM2\\nM3\" errs=false,false,false"
+    },
+    {
+      "name": "E5 失败调用不阻塞同路径后续调用",
+      "pass": true,
+      "detail": "badErr=true goodErr=undefined body=\"n1\\nN2\""
+    },
+    {
+      "name": "E5b 锁在异常后正确释放",
+      "pass": true,
+      "detail": "已编辑 /workspace/e.js"
+    },
+    {
+      "name": "E6 真实 $m() 并行批次：2 条 toolResult 且两处都生效",
+      "pass": true,
+      "detail": "n=2 body=\"P1\\np2\\nP3\""
+    },
+    {
+      "name": "E7 真实 $m() 四段并行：全部生效",
+      "pass": true,
+      "detail": "\"G1\\nG2\\nG3\\nG4\\ng5\""
+    },
+    {
+      "name": "E8 真实 $m() 混合批次按调用顺序串行",
+      "pass": true,
+      "detail": "\"brand-new\\nline-2-edited\" errs=false,false"
+    },
+    {
+      "name": "B4 基线 × 真实模型双 edit：静默丢一处（负对照）",
+      "pass": true,
+      "detail": "\"const A = 1;\\nconst B = 2;\\nconst C = 333;\""
+    },
+    {
+      "name": "E8b 真实模型双 edit 回放：两处都生效且都成功",
+      "pass": true,
+      "detail": "\"const A = 111;\\nconst B = 2;\\nconst C = 333;\""
+    },
+    {
+      "name": "E9 单发 write/read/edit 文本与基线逐字节一致",
+      "pass": true,
+      "detail": "{\"n\":[\"已写入 /workspace/z.txt（7 字符）\",\"文件 /workspace/z.txt：\\n   1 | a\\n   2 | b\\n   3 | 😀\",\"已编辑 /workspace/z.txt\",\"a\\nB\\n😀\"],\"o\":[\"已写入 /workspace/z.txt（7 字符）\",\"文件 /workspace/z.txt：\\n   1 | a\\n   2 | b\\n   3 | 😀\",\"已编辑 /workspace/z.txt\",\"a\\nB\\n😀\"]}"
+    },
+    {
+      "name": "E10 不同路径仍并行（<190ms）",
+      "pass": true,
+      "detail": "101ms"
+    },
+    {
+      "name": "E10b 同路径串行（>=200ms）",
+      "pass": true,
+      "detail": "200ms"
+    },
+    {
+      "name": "E11 持锁方挂死不永久阻塞（fail-open 且计数）",
+      "pass": true,
+      "detail": "84ms timeouts=1 editErr=undefined"
+    },
+    {
+      "name": "E11b fail-open 后队列计数回落",
+      "pass": true,
+      "detail": "queue=0"
+    },
+    {
+      "name": "E12 60 次串行 edit 全部生效且 <5s",
+      "pass": true,
+      "detail": "\"v60\" 268ms "
+    },
+    {
+      "name": "E12b 锁表无残留（无内存泄漏）",
+      "pass": true,
+      "detail": "keys="
+    },
+    {
+      "name": "E13 emoji/CRLF 内容两处都改到且未损坏",
+      "pass": true,
+      "detail": "\"第一行改😀\\r\\n第二行改\\r\\n第三行😀\\r\""
+    },
+    {
+      "name": "E14 重复包装不叠加；只读工具不被标记",
+      "pass": true,
+      "detail": "wraps 18->18 edit=true read_untouched=true"
+    },
+    {
+      "name": "SUMMARY stat",
+      "pass": true,
+      "detail": "{\"wraps\":18,\"locked\":0,\"maxLocked\":4,\"waited\":14,\"queue\":0,\"maxQueue\":3,\"timeouts\":0}"
+    }
+  ]
+}
