@@ -21,7 +21,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/cozzy1146/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/auth"
 )
 
 // Config 是执行端配置。

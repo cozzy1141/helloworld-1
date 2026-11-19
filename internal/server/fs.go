@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"os"
 
-	"github.com/cozzy1146/bridge/internal/archive"
+	"github.com/stickland1101/bridge/internal/archive"
 )
 
 // 文件搬运走 tar over HTTP，而不是 rsync：

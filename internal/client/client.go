@@ -21,8 +21,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/cozzy1146/bridge/internal/archive"
-	"github.com/cozzy1146/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/archive"
+	"github.com/stickland1101/bridge/internal/auth"
 )
 
 // Backend 描述一个执行端。

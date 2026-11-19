@@ -15,10 +15,10 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/cozzy1146/bridge/internal/client"
-	"github.com/cozzy1146/bridge/internal/pathmap"
-	"github.com/cozzy1146/bridge/internal/proto"
-	"github.com/cozzy1146/bridge/internal/router"
+	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/pathmap"
+	"github.com/stickland1101/bridge/internal/proto"
+	"github.com/stickland1101/bridge/internal/router"
 )
 
 // cmdShim 是 codeg 侧 PI_ACP_PI_COMMAND 的落点。

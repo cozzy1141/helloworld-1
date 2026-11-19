@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/cozzy1146/bridge/internal/client"
-	"github.com/cozzy1146/bridge/internal/pathmap"
-	"github.com/cozzy1146/bridge/internal/router"
+	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/pathmap"
+	"github.com/stickland1101/bridge/internal/router"
 )
 
 func cmdExec(args []string) {

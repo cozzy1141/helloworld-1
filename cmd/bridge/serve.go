@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cozzy1146/bridge/internal/server"
+	"github.com/stickland1101/bridge/internal/server"
 )
 
 func cmdServe(args []string) {

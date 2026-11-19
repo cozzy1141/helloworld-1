@@ -1,4 +1,4 @@
-module github.com/cozzy1146/bridge
+module github.com/stickland1101/bridge
 
 go 1.21
 

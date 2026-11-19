@@ -13,7 +13,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/cozzy1146/bridge/internal/proto"
+	"github.com/stickland1101/bridge/internal/proto"
 )
 
 // handleSession 建立一条双工 stdio 会话（pi agent 走这里）。

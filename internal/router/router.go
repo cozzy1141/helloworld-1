@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cozzy1146/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/client"
 )
 
 // Logf 由调用方注入（shim 写自己的日志文件），默认丢弃，避免污染协议流。
