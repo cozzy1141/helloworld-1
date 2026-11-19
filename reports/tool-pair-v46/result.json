@@ -1,0 +1,1948 @@
+{
+ "checks": [
+  {
+   "name": "S1 新产物含 __piToolPairV46",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "S1b ss() 入口调用一次",
+   "ok": true,
+   "detail": "count=1"
+  },
+  {
+   "name": "S1c helper 在顶层（文件末尾）",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "S1d 运行时导出 helper",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "S2 基线无配对修复（负对照）",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[zero] 构造成功",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[zero] 配对约束成立",
+   "ok": true,
+   "detail": "[{\"role\": \"system\", \"id\": null, \"calls\": [], \"text\": \"you are an agent\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"读三个文件\"}, {\"role\": \"assistant\", \"id\": null, \"calls\": [\"c1\", \"c2\"], \"text\": null}, {\"role\": \"tool\", \"id\": \"c1\", \"calls\": [], \"text\": \"[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 /"
+  },
+  {
+   "name": "E1[zero] tool 响应数 = 2",
+   "ok": true,
+   "detail": "实际 2"
+  },
+  {
+   "name": "E1[zero] 输入未被改写",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[partial] 构造成功",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[partial] 配对约束成立",
+   "ok": true,
+   "detail": "[{\"role\": \"system\", \"id\": null, \"calls\": [], \"text\": \"you are an agent\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"读三个文件\"}, {\"role\": \"assistant\", \"id\": null, \"calls\": [\"c1\", \"c2\", \"c3\"], \"text\": null}, {\"role\": \"tool\", \"id\": \"c1\", \"calls\": [], \"text\": \"A-CONTENT\"}, {\"role\": \"tool\", \"id\": \""
+  },
+  {
+   "name": "E1[partial] tool 响应数 = 3",
+   "ok": true,
+   "detail": "实际 3"
+  },
+  {
+   "name": "E1[partial] 输入未被改写",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[orphan] 构造成功",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[orphan] 配对约束成立",
+   "ok": true,
+   "detail": "[{\"role\": \"system\", \"id\": null, \"calls\": [], \"text\": \"you are an agent\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"hi\"}, {\"role\": \"assistant\", \"id\": null, \"calls\": [], \"text\": \"好的\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"[v46] 孤立工具结果（orphaned）· 工具 read · 调用 zz\\nORPHAN-CONTENT\""
+  },
+  {
+   "name": "E1[orphan] tool 响应数 = 0",
+   "ok": true,
+   "detail": "实际 0"
+  },
+  {
+   "name": "E1[orphan] 输入未被改写",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[dup] 构造成功",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[dup] 配对约束成立",
+   "ok": true,
+   "detail": "[{\"role\": \"system\", \"id\": null, \"calls\": [], \"text\": \"you are an agent\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"hi\"}, {\"role\": \"assistant\", \"id\": null, \"calls\": [\"c1\"], \"text\": null}, {\"role\": \"tool\", \"id\": \"c1\", \"calls\": [], \"text\": \"FIRST\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \""
+  },
+  {
+   "name": "E1[dup] tool 响应数 = 1",
+   "ok": true,
+   "detail": "实际 1"
+  },
+  {
+   "name": "E1[dup] 输入未被改写",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[interleaved] 构造成功",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[interleaved] 配对约束成立",
+   "ok": true,
+   "detail": "[{\"role\": \"system\", \"id\": null, \"calls\": [], \"text\": \"you are an agent\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"开始\"}, {\"role\": \"assistant\", \"id\": null, \"calls\": [\"c1\"], \"text\": null}, {\"role\": \"tool\", \"id\": \"c1\", \"calls\": [], \"text\": \"A\"}, {\"role\": \"assistant\", \"id\": null, \"calls\": [\"c2"
+  },
+  {
+   "name": "E1[interleaved] tool 响应数 = 3",
+   "ok": true,
+   "detail": "实际 3"
+  },
+  {
+   "name": "E1[interleaved] 输入未被改写",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[noid] 构造成功",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[noid] 配对约束成立",
+   "ok": true,
+   "detail": "[{\"role\": \"system\", \"id\": null, \"calls\": [], \"text\": \"you are an agent\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"hi\"}, {\"role\": \"assistant\", \"id\": null, \"calls\": [], \"text\": \"ok\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"[v46] 孤立工具结果（orphaned）· 工具 read · 调用 ?\\nNO-ID\"}, {\"role\""
+  },
+  {
+   "name": "E1[noid] tool 响应数 = 0",
+   "ok": true,
+   "detail": "实际 0"
+  },
+  {
+   "name": "E1[noid] 输入未被改写",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[valid] 构造成功",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1[valid] 配对约束成立",
+   "ok": true,
+   "detail": "[{\"role\": \"system\", \"id\": null, \"calls\": [], \"text\": \"you are an agent\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"读两个文件\"}, {\"role\": \"assistant\", \"id\": null, \"calls\": [\"c1\", \"c2\"], \"text\": \"读取中\"}, {\"role\": \"tool\", \"id\": \"c1\", \"calls\": [], \"text\": \"A\"}, {\"role\": \"tool\", \"id\": \"c2\", \"calls\":"
+  },
+  {
+   "name": "E1[valid] tool 响应数 = 2",
+   "ok": true,
+   "detail": "实际 2"
+  },
+  {
+   "name": "E1[valid] 输入未被改写",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E1b 合成结果 isError 语义/文案如实",
+   "ok": true,
+   "detail": "[{'role': 'tool', 'tool_call_id': 'c1', 'content': '[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。'}, {'role': 'tool', 'tool_call_id': 'c2', 'content': '[v46] `read` 未执行"
+  },
+  {
+   "name": "E1c 合成结果紧跟 assistant",
+   "ok": true,
+   "detail": "['system', 'user', 'assistant', 'tool', 'tool', 'user']"
+  },
+  {
+   "name": "E3 孤立结果内容逐字保留（降级为 user）",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E4 重复结果只留一条 tool，第二条内容保留",
+   "ok": true,
+   "detail": "[{\"role\": \"system\", \"content\": \"you are an agent\"}, {\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"assistant\", \"content\": null, \"reasoning_content\": \"\", \"tool_calls\": [{\"id\": \"c1\", \"type\": \"function\", \"function\": {\"name\": \"read\", \"arguments\": \"{\\\"path\\\":\\\"a\\\"}\"}}]}, {\"role\": \"tool\", \"tool_call_id\": \"c"
+  },
+  {
+   "name": "E11 缺 toolCallId 时不产出 undefined 字段",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E10 交错块：c3 合成结果插在 user 之前（序列 assistant,tool(c2),tool(c3),user）",
+   "ok": true,
+   "detail": "[('system', None), ('user', None), ('assistant', None), ('tool', 'c1'), ('assistant', None), ('tool', 'c2'), ('tool', 'c3'), ('user', None)]"
+  },
+  {
+   "name": "E5 零回归[validFull] 与基线逐字节一致",
+   "ok": true,
+   "detail": "新/旧 payload 不同"
+  },
+  {
+   "name": "E5 零回归[validPrompt] 与基线逐字节一致",
+   "ok": true,
+   "detail": "新/旧 payload 不同"
+  },
+  {
+   "name": "E5 零回归[validAnthropic] 与基线逐字节一致",
+   "ok": true,
+   "detail": "新/旧 payload 不同"
+  },
+  {
+   "name": "E5b 零回归[valid] wire 摘要一致",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "B1 基线[zero] 缺结果",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "B2 基线[partial] 缺 2 条",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "B3 基线[orphan] 孤儿 tool 未被降级",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "B4 基线[dup] 重复 tool 未被去重",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "B5 基线[interleaved] 缺 c3",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E6 幂等：两次构造 payload 相同",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E8[seq] 批次返回结果数 < 3（缺陷真实存在）",
+   "ok": true,
+   "detail": "['c1']"
+  },
+  {
+   "name": "E8[seq] 出站补齐后配对合法",
+   "ok": true,
+   "detail": "[{\"role\": \"system\", \"id\": null, \"calls\": [], \"text\": \"you are an agent\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"读取三个文件\"}, {\"role\": \"assistant\", \"id\": null, \"calls\": [\"c1\", \"c2\", \"c3\"], \"text\": \"读取三个文件\"}, {\"role\": \"tool\", \"id\": \"c1\", \"calls\": [], \"text\": \"CONTENT-a\"}, {\"role\": \"tool\", \"i"
+  },
+  {
+   "name": "E8[seq] 出站 tool 响应数 = 3",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E8[par] 批次返回结果数 < 3（缺陷真实存在）",
+   "ok": true,
+   "detail": "['c1', 'c2']"
+  },
+  {
+   "name": "E8[par] 出站补齐后配对合法",
+   "ok": true,
+   "detail": "[{\"role\": \"system\", \"id\": null, \"calls\": [], \"text\": \"you are an agent\"}, {\"role\": \"user\", \"id\": null, \"calls\": [], \"text\": \"读取三个文件\"}, {\"role\": \"assistant\", \"id\": null, \"calls\": [\"c1\", \"c2\", \"c3\"], \"text\": \"读取三个文件\"}, {\"role\": \"tool\", \"id\": \"c1\", \"calls\": [], \"text\": \"Operation aborted\"}, {\"role\": \"t"
+  },
+  {
+   "name": "E8[par] 出站 tool 响应数 = 3",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E12 prompt 协议模式：补齐 2 条 tool 响应",
+   "ok": true,
+   "detail": "{'ok': True, 'wire': [{'role': 'system', 'id': None, 'text': 'you are an agent\\n\\n## 工具调用协议\\n本次对话支持以下工具（由'}, {'role': 'user', 'id': None, 'text': '读三个文件'}, {'role': 'assistant', 'id': None, 'text': No"
+  },
+  {
+   "name": "E13 anthropic：tool_use 与 tool_result 一一对应",
+   "ok": true,
+   "detail": "{'ok': True, 'uses': ['c1', 'c2'], 'results': ['c1', 'c2']}"
+  },
+  {
+   "name": "E14 空消息不抛异常",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "E14b 未知 role 不引入伪造工具消息（与基线同形）",
+   "ok": true,
+   "detail": "[{'role': 'system', 'id': None, 'calls': [], 'text': 'you are an agent'}, {'role': 'user', 'id': None, 'calls': [], 'text': 'hi'}, {'role': 'user', 'id': None, 'calls': [], 'text': '继续'}]"
+  },
+  {
+   "name": "E15 2000 条历史构造 < 150ms",
+   "ok": true,
+   "detail": "{'ms': 10, 'count': 1501}"
+  },
+  {
+   "name": "E16 统计可观测（synthesized > 0）",
+   "ok": true,
+   "detail": "{'runs': 26, 'synthesized': 21, 'orphaned': 4, 'duplicated': 2}"
+  }
+ ],
+ "new": {
+  "file": "public/assets/index-69e5b409b3.js",
+  "helper": true,
+  "cases": {
+   "zero": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "读三个文件"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c1",
+       "c2"
+      ],
+      "text": null
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "calls": [],
+      "text": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+     },
+     {
+      "role": "tool",
+      "id": "c2",
+      "calls": [],
+      "text": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "读三个文件"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"a\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"b\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "partial": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "读三个文件"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c1",
+       "c2",
+       "c3"
+      ],
+      "text": null
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "calls": [],
+      "text": "A-CONTENT"
+     },
+     {
+      "role": "tool",
+      "id": "c2",
+      "calls": [],
+      "text": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+     },
+     {
+      "role": "tool",
+      "id": "c3",
+      "calls": [],
+      "text": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "读三个文件"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"a\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"b\"}"
+        }
+       },
+       {
+        "id": "c3",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"c\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "A-CONTENT"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c3",
+      "content": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "orphan": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "hi"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [],
+      "text": "好的"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "[v46] 孤立工具结果（orphaned）· 工具 read · 调用 zz\nORPHAN-CONTENT"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "好的",
+      "reasoning_content": ""
+     },
+     {
+      "role": "user",
+      "content": "[v46] 孤立工具结果（orphaned）· 工具 read · 调用 zz\nORPHAN-CONTENT"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "dup": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "hi"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c1"
+      ],
+      "text": null
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "calls": [],
+      "text": "FIRST"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "[v46] 孤立工具结果（duplicated）· 工具 read · 调用 c1\nSECOND"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"a\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "FIRST"
+     },
+     {
+      "role": "user",
+      "content": "[v46] 孤立工具结果（duplicated）· 工具 read · 调用 c1\nSECOND"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "valid": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "读两个文件"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c1",
+       "c2"
+      ],
+      "text": "读取中"
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "calls": [],
+      "text": "A"
+     },
+     {
+      "role": "tool",
+      "id": "c2",
+      "calls": [],
+      "text": "B"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "总结"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [],
+      "text": "总结如下"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "读两个文件"
+     },
+     {
+      "role": "assistant",
+      "content": "读取中",
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"a\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"b\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "A"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "总结"
+     },
+     {
+      "role": "assistant",
+      "content": "总结如下",
+      "reasoning_content": ""
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "interleaved": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "开始"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c1"
+      ],
+      "text": null
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "calls": [],
+      "text": "A"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c2",
+       "c3"
+      ],
+      "text": null
+     },
+     {
+      "role": "tool",
+      "id": "c2",
+      "calls": [],
+      "text": "B"
+     },
+     {
+      "role": "tool",
+      "id": "c3",
+      "calls": [],
+      "text": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "开始"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"a\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "A"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"b\"}"
+        }
+       },
+       {
+        "id": "c3",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"c\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "B"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c3",
+      "content": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "noid": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "hi"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [],
+      "text": "ok"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "[v46] 孤立工具结果（orphaned）· 工具 read · 调用 ?\nNO-ID"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "ok",
+      "reasoning_content": ""
+     },
+     {
+      "role": "user",
+      "content": "[v46] 孤立工具结果（orphaned）· 工具 read · 调用 ?\nNO-ID"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "weird": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "hi"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "zeroPrompt": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "text": "you are an agent\n\n## 工具调用协议\n本次对话支持以下工具（由"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "text": "读三个文件"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "text": null
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "text": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停"
+     },
+     {
+      "role": "tool",
+      "id": "c2",
+      "text": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "text": "继续"
+     }
+    ]
+   },
+   "zeroAnthropic": {
+    "ok": true,
+    "uses": [
+     "c1",
+     "c2"
+    ],
+    "results": [
+     "c1",
+     "c2"
+    ]
+   },
+   "empty": {
+    "ok": true,
+    "same": true
+   }
+  },
+  "wire": {
+   "validFull": "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"system\",\"content\":\"you are an agent\"},{\"role\":\"user\",\"content\":\"读两个文件\"},{\"role\":\"assistant\",\"content\":\"读取中\",\"reasoning_content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"A\"},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"B\"},{\"role\":\"user\",\"content\":\"总结\"},{\"role\":\"assistant\",\"content\":\"总结如下\",\"reasoning_content\":\"\"},{\"role\":\"user\",\"content\":\"继续\"}],\"max_tokens\":1024,\"temperature\":0,\"thinking\":{\"type\":\"disabled\"},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"read a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}],\"tool_choice\":\"auto\"}",
+   "validPrompt": "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"system\",\"content\":\"you are an agent\\n\\n## 工具调用协议\\n本次对话支持以下工具（由运行时真实执行）：\\n- read：read a file\\n  参数：{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"path\\\":{\\\"type\\\":\\\"string\\\"}}}\\n需要调用时，在回复中输出调用语法（独立成行，可一次输出多个调用）：\\n<tool_call>{\\\"name\\\":\\\"工具名\\\",\\\"arguments\\\":{参数}}</tool_call>\\n等待工具结果返回后再继续。不要伪造工具结果，也不要在工具结果之外重复编造运行效果。\"},{\"role\":\"user\",\"content\":\"读两个文件\"},{\"role\":\"assistant\",\"content\":\"读取中\",\"reasoning_content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"A\"},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"B\"},{\"role\":\"user\",\"content\":\"总结\"},{\"role\":\"assistant\",\"content\":\"总结如下\",\"reasoning_content\":\"\"},{\"role\":\"user\",\"content\":\"继续\"}],\"max_tokens\":1024,\"temperature\":0,\"thinking\":{\"type\":\"disabled\"}}",
+   "validAnthropic": "{\"model\":\"claude\",\"max_tokens\":1024,\"messages\":[{\"role\":\"user\",\"content\":\"读两个文件\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"读取中\"},{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"read\",\"input\":{\"path\":\"a\"}},{\"type\":\"tool_use\",\"id\":\"c2\",\"name\":\"read\",\"input\":{\"path\":\"b\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"A\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c2\",\"content\":\"B\"}]},{\"role\":\"user\",\"content\":\"总结\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"总结如下\"}]},{\"role\":\"user\",\"content\":\"继续\"}],\"temperature\":0,\"system\":\"you are an agent\",\"tools\":[{\"name\":\"read\",\"description\":\"read a file\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}],\"tool_choice\":{\"type\":\"auto\"}}",
+   "idempotent": true
+  },
+  "stats": {
+   "final": {
+    "runs": 26,
+    "synthesized": 21,
+    "orphaned": 4,
+    "duplicated": 2
+   }
+  },
+  "batch_seq": {
+   "got": [
+    "c1"
+   ],
+   "wire": [
+    {
+     "role": "system",
+     "id": null,
+     "calls": [],
+     "text": "you are an agent"
+    },
+    {
+     "role": "user",
+     "id": null,
+     "calls": [],
+     "text": "读取三个文件"
+    },
+    {
+     "role": "assistant",
+     "id": null,
+     "calls": [
+      "c1",
+      "c2",
+      "c3"
+     ],
+     "text": "读取三个文件"
+    },
+    {
+     "role": "tool",
+     "id": "c1",
+     "calls": [],
+     "text": "CONTENT-a"
+    },
+    {
+     "role": "tool",
+     "id": "c2",
+     "calls": [],
+     "text": "[v46] `grep` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+    },
+    {
+     "role": "tool",
+     "id": "c3",
+     "calls": [],
+     "text": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+    },
+    {
+     "role": "user",
+     "id": null,
+     "calls": [],
+     "text": "继续"
+    }
+   ],
+   "inputHasToolCalls": 3
+  },
+  "batch_par": {
+   "got": [
+    "c1",
+    "c2"
+   ],
+   "wire": [
+    {
+     "role": "system",
+     "id": null,
+     "calls": [],
+     "text": "you are an agent"
+    },
+    {
+     "role": "user",
+     "id": null,
+     "calls": [],
+     "text": "读取三个文件"
+    },
+    {
+     "role": "assistant",
+     "id": null,
+     "calls": [
+      "c1",
+      "c2",
+      "c3"
+     ],
+     "text": "读取三个文件"
+    },
+    {
+     "role": "tool",
+     "id": "c1",
+     "calls": [],
+     "text": "Operation aborted"
+    },
+    {
+     "role": "tool",
+     "id": "c2",
+     "calls": [],
+     "text": "Operation aborted"
+    },
+    {
+     "role": "tool",
+     "id": "c3",
+     "calls": [],
+     "text": "[v46] `read` 未执行：该工具调用在本轮返回结果前被中止或中断（用户停止 / 网络中断 / 响应被截断），因此没有输出。如需结果请重新发起调用。"
+    },
+    {
+     "role": "user",
+     "id": null,
+     "calls": [],
+     "text": "继续"
+    }
+   ],
+   "inputHasToolCalls": 3
+  },
+  "perf": {
+   "ms": 10,
+   "count": 1501
+  }
+ },
+ "baseline": {
+  "file": "public/assets/index-10b4d2a6ac.js",
+  "helper": false,
+  "cases": {
+   "zero": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "读三个文件"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c1",
+       "c2"
+      ],
+      "text": null
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "读三个文件"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"a\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"b\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "partial": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "读三个文件"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c1",
+       "c2",
+       "c3"
+      ],
+      "text": null
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "calls": [],
+      "text": "A-CONTENT"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "读三个文件"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"a\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"b\"}"
+        }
+       },
+       {
+        "id": "c3",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"c\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "A-CONTENT"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "orphan": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "hi"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [],
+      "text": "好的"
+     },
+     {
+      "role": "tool",
+      "id": "zz",
+      "calls": [],
+      "text": "ORPHAN-CONTENT"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "好的",
+      "reasoning_content": ""
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "zz",
+      "content": "ORPHAN-CONTENT"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "dup": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "hi"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c1"
+      ],
+      "text": null
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "calls": [],
+      "text": "FIRST"
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "calls": [],
+      "text": "SECOND"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"a\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "FIRST"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "SECOND"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "valid": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "读两个文件"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c1",
+       "c2"
+      ],
+      "text": "读取中"
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "calls": [],
+      "text": "A"
+     },
+     {
+      "role": "tool",
+      "id": "c2",
+      "calls": [],
+      "text": "B"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "总结"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [],
+      "text": "总结如下"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "读两个文件"
+     },
+     {
+      "role": "assistant",
+      "content": "读取中",
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"a\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"b\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "A"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "总结"
+     },
+     {
+      "role": "assistant",
+      "content": "总结如下",
+      "reasoning_content": ""
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "interleaved": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "开始"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c1"
+      ],
+      "text": null
+     },
+     {
+      "role": "tool",
+      "id": "c1",
+      "calls": [],
+      "text": "A"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [
+       "c2",
+       "c3"
+      ],
+      "text": null
+     },
+     {
+      "role": "tool",
+      "id": "c2",
+      "calls": [],
+      "text": "B"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "开始"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"a\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "A"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "",
+      "tool_calls": [
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"b\"}"
+        }
+       },
+       {
+        "id": "c3",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\":\"c\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "B"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "noid": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "hi"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "calls": [],
+      "text": "ok"
+     },
+     {
+      "role": "tool",
+      "id": null,
+      "calls": [],
+      "text": "NO-ID"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "ok",
+      "reasoning_content": ""
+     },
+     {
+      "role": "tool",
+      "content": "NO-ID"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "weird": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "calls": [],
+      "text": "you are an agent"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "hi"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "calls": [],
+      "text": "继续"
+     }
+    ],
+    "inputUnchanged": true,
+    "raw": [
+     {
+      "role": "system",
+      "content": "you are an agent"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "user",
+      "content": "继续"
+     }
+    ]
+   },
+   "zeroPrompt": {
+    "ok": true,
+    "wire": [
+     {
+      "role": "system",
+      "id": null,
+      "text": "you are an agent\n\n## 工具调用协议\n本次对话支持以下工具（由"
+     },
+     {
+      "role": "user",
+      "id": null,
+      "text": "读三个文件"
+     },
+     {
+      "role": "assistant",
+      "id": null,
+      "text": null
+     },
+     {
+      "role": "user",
+      "id": null,
+      "text": "继续"
+     }
+    ]
+   },
+   "zeroAnthropic": {
+    "ok": true,
+    "uses": [
+     "c1",
+     "c2"
+    ],
+    "results": []
+   },
+   "empty": {
+    "ok": true,
+    "same": true
+   }
+  },
+  "wire": {
+   "validFull": "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"system\",\"content\":\"you are an agent\"},{\"role\":\"user\",\"content\":\"读两个文件\"},{\"role\":\"assistant\",\"content\":\"读取中\",\"reasoning_content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"A\"},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"B\"},{\"role\":\"user\",\"content\":\"总结\"},{\"role\":\"assistant\",\"content\":\"总结如下\",\"reasoning_content\":\"\"},{\"role\":\"user\",\"content\":\"继续\"}],\"max_tokens\":1024,\"temperature\":0,\"thinking\":{\"type\":\"disabled\"},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"read a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}],\"tool_choice\":\"auto\"}",
+   "validPrompt": "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"system\",\"content\":\"you are an agent\\n\\n## 工具调用协议\\n本次对话支持以下工具（由运行时真实执行）：\\n- read：read a file\\n  参数：{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"path\\\":{\\\"type\\\":\\\"string\\\"}}}\\n需要调用时，在回复中输出调用语法（独立成行，可一次输出多个调用）：\\n<tool_call>{\\\"name\\\":\\\"工具名\\\",\\\"arguments\\\":{参数}}</tool_call>\\n等待工具结果返回后再继续。不要伪造工具结果，也不要在工具结果之外重复编造运行效果。\"},{\"role\":\"user\",\"content\":\"读两个文件\"},{\"role\":\"assistant\",\"content\":\"读取中\",\"reasoning_content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"A\"},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"B\"},{\"role\":\"user\",\"content\":\"总结\"},{\"role\":\"assistant\",\"content\":\"总结如下\",\"reasoning_content\":\"\"},{\"role\":\"user\",\"content\":\"继续\"}],\"max_tokens\":1024,\"temperature\":0,\"thinking\":{\"type\":\"disabled\"}}",
+   "validAnthropic": "{\"model\":\"claude\",\"max_tokens\":1024,\"messages\":[{\"role\":\"user\",\"content\":\"读两个文件\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"读取中\"},{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"read\",\"input\":{\"path\":\"a\"}},{\"type\":\"tool_use\",\"id\":\"c2\",\"name\":\"read\",\"input\":{\"path\":\"b\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"A\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c2\",\"content\":\"B\"}]},{\"role\":\"user\",\"content\":\"总结\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"总结如下\"}]},{\"role\":\"user\",\"content\":\"继续\"}],\"temperature\":0,\"system\":\"you are an agent\",\"tools\":[{\"name\":\"read\",\"description\":\"read a file\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}],\"tool_choice\":{\"type\":\"auto\"}}",
+   "idempotent": true
+  },
+  "stats": {
+   "final": null
+  },
+  "batch_seq": {
+   "got": [
+    "c1"
+   ],
+   "wire": [
+    {
+     "role": "system",
+     "id": null,
+     "calls": [],
+     "text": "you are an agent"
+    },
+    {
+     "role": "user",
+     "id": null,
+     "calls": [],
+     "text": "读取三个文件"
+    },
+    {
+     "role": "assistant",
+     "id": null,
+     "calls": [
+      "c1",
+      "c2",
+      "c3"
+     ],
+     "text": "读取三个文件"
+    },
+    {
+     "role": "tool",
+     "id": "c1",
+     "calls": [],
+     "text": "CONTENT-a"
+    },
+    {
+     "role": "user",
+     "id": null,
+     "calls": [],
+     "text": "继续"
+    }
+   ],
+   "inputHasToolCalls": 3
+  },
+  "batch_par": {
+   "got": [
+    "c1",
+    "c2"
+   ],
+   "wire": [
+    {
+     "role": "system",
+     "id": null,
+     "calls": [],
+     "text": "you are an agent"
+    },
+    {
+     "role": "user",
+     "id": null,
+     "calls": [],
+     "text": "读取三个文件"
+    },
+    {
+     "role": "assistant",
+     "id": null,
+     "calls": [
+      "c1",
+      "c2",
+      "c3"
+     ],
+     "text": "读取三个文件"
+    },
+    {
+     "role": "tool",
+     "id": "c1",
+     "calls": [],
+     "text": "Operation aborted"
+    },
+    {
+     "role": "tool",
+     "id": "c2",
+     "calls": [],
+     "text": "Operation aborted"
+    },
+    {
+     "role": "user",
+     "id": null,
+     "calls": [],
+     "text": "继续"
+    }
+   ],
+   "inputHasToolCalls": 3
+  },
+  "perf": {
+   "ms": 3,
+   "count": 1501
+  }
+ }
+}

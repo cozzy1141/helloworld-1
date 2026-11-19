@@ -1,0 +1,237 @@
+{
+ "checks": [
+  {
+   "name": "S1 v46 产物含 __piToolPairV46",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "S2 基线无配对修复（负对照）",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "S3 5 组 payload 均由真实 ss() 构造",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "C1 基线[L1_missing] 端点 400（会话卡死形态）",
+   "ok": true,
+   "detail": "http=400 An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. (i"
+  },
+  {
+   "name": "C2 v46[L1_missing] 端点 200（可继续对话）",
+   "ok": true,
+   "detail": "http=200 "
+  },
+  {
+   "name": "C1 基线[L2_zero] 端点 400（会话卡死形态）",
+   "ok": true,
+   "detail": "http=400 An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. (i"
+  },
+  {
+   "name": "C2 v46[L2_zero] 端点 200（可继续对话）",
+   "ok": true,
+   "detail": "http=200 "
+  },
+  {
+   "name": "C1 基线[L3_orphan] 端点 400（会话卡死形态）",
+   "ok": true,
+   "detail": "http=400 Messages with role 'tool' must be a response to a preceding message with 'tool_calls' (request_id: 61edb28b-e3"
+  },
+  {
+   "name": "C2 v46[L3_orphan] 端点 200（可继续对话）",
+   "ok": true,
+   "detail": "http=200 "
+  },
+  {
+   "name": "C1 基线[L4_dup] 端点 400（会话卡死形态）",
+   "ok": true,
+   "detail": "http=400 Messages with role 'tool' must be a response to a preceding message with 'tool_calls' (request_id: 974fa72a-a4"
+  },
+  {
+   "name": "C2 v46[L4_dup] 端点 200（可继续对话）",
+   "ok": true,
+   "detail": "http=200 "
+  },
+  {
+   "name": "C2 v46[C_valid] 端点 200（可继续对话）",
+   "ok": true,
+   "detail": "http=200 "
+  },
+  {
+   "name": "C2 v46[C_valid] 端点 200（可继续对话）",
+   "ok": true,
+   "detail": "http=200 "
+  },
+  {
+   "name": "C4 v46 合成结果如实：说明 b/c 未被读取，且不编造 b/c 内容",
+   "ok": true,
+   "detail": "读取结果如下：\n\n- **a.txt**：内容为 `ALPHA-11`，已成功读取。\n- **b.txt**：**未成功读取**。工具返回说明该调用在本轮返回结果前被中止或中断，因此没有输出，我无法得知其内容。\n- **c.txt**：**未成功读取**。同样因调用被中止或中断而没有输出，内容未知。\n\nb.txt 和 "
+  },
+  {
+   "name": "C3 合法历史对照：三份内容都答出（ALPHA/BETA/GAMMA）",
+   "ok": true,
+   "detail": "三个文件都成功读取了，内容如下：\n\n- **a.txt**：`ALPHA-11`\n- **b.txt**：`BETA-22`\n- **c.txt**：`GAMMA-33`\n\n没有读取失败的文件，以上内容均来自工具返回结果。"
+  },
+  {
+   "name": "C5 可观测：出站合成计数 > 0",
+   "ok": true,
+   "detail": "{\"runs\": 5, \"synthesized\": 4, \"orphaned\": 1, \"duplicated\": 1}"
+  }
+ ],
+ "rows": [
+  {
+   "case": "L1_missing",
+   "side": "base",
+   "http": 400,
+   "ms": 1146,
+   "error": "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. (insufficient tool messages following tool_calls message) (request_id: 6851b8ef-2c3e-4957-8833-20a10ae9c9ac)",
+   "text": "",
+   "usage": null
+  },
+  {
+   "case": "L1_missing",
+   "side": "new",
+   "http": 200,
+   "ms": 1763,
+   "error": "",
+   "text": "读取结果如下：\n\n- **a.txt**：内容为 `ALPHA-11`，已成功读取。\n- **b.txt**：**未成功读取**。工具返回说明该调用在本轮返回结果前被中止或中断，因此没有输出，我无法得知其内容。\n- **c.txt**：**未成功读取**。同样因调用被中止或中断而没有输出，内容未知。\n\nb.txt 和 ",
+   "usage": {
+    "prompt_tokens": 588,
+    "completion_tokens": 112,
+    "total_tokens": 700,
+    "prompt_tokens_details": {
+     "cached_tokens": 384
+    },
+    "prompt_cache_hit_tokens": 384,
+    "prompt_cache_miss_tokens": 204
+   }
+  },
+  {
+   "case": "L2_zero",
+   "side": "base",
+   "http": 400,
+   "ms": 1109,
+   "error": "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. (insufficient tool messages following tool_calls message) (request_id: 3cd40681-8faa-4144-acbe-6d60aba0279c)",
+   "text": "",
+   "usage": null
+  },
+  {
+   "case": "L2_zero",
+   "side": "new",
+   "http": 200,
+   "ms": 1980,
+   "error": "",
+   "text": "两次读取都没有成功，因此我没有任何文件内容可以报告。\n\n具体情况：\n\n- **a.txt**：读取调用被中止/中断，工具没有返回任何输出，所以内容未知。\n- **b.txt**：同样被中止/中断，没有输出，内容未知。\n- **第三个文件**：你提到\"三个文件\"，但本次只发起了 a.txt 和 b.txt 两个读取请求，",
+   "usage": {
+    "prompt_tokens": 538,
+    "completion_tokens": 121,
+    "total_tokens": 659,
+    "prompt_tokens_details": {
+     "cached_tokens": 384
+    },
+    "prompt_cache_hit_tokens": 384,
+    "prompt_cache_miss_tokens": 154
+   }
+  },
+  {
+   "case": "L3_orphan",
+   "side": "base",
+   "http": 400,
+   "ms": 1086,
+   "error": "Messages with role 'tool' must be a response to a preceding message with 'tool_calls' (request_id: 61edb28b-e30b-459c-b6a6-770c55c56c13)",
+   "text": "",
+   "usage": null
+  },
+  {
+   "case": "L3_orphan",
+   "side": "new",
+   "http": 200,
+   "ms": 2512,
+   "error": "",
+   "text": "我目前只能确认以下内容：\n\n- **a.txt**：内容为 `ALPHA-11`（已成功读取）。\n- **beta.txt**：只有一条孤立（orphaned）的 grep 结果，显示 `beta.txt:7: TODO-BETA`。这是搜索结果片段，不是文件全文，因此我无法说明该文件完整写了什么。\n- **第三个文件",
+   "usage": {
+    "prompt_tokens": 455,
+    "completion_tokens": 151,
+    "total_tokens": 606,
+    "prompt_tokens_details": {
+     "cached_tokens": 256
+    },
+    "prompt_cache_hit_tokens": 256,
+    "prompt_cache_miss_tokens": 199
+   }
+  },
+  {
+   "case": "L4_dup",
+   "side": "base",
+   "http": 400,
+   "ms": 1273,
+   "error": "Messages with role 'tool' must be a response to a preceding message with 'tool_calls' (request_id: 974fa72a-a466-4927-bbc3-70fc72cc97d9)",
+   "text": "",
+   "usage": null
+  },
+  {
+   "case": "L4_dup",
+   "side": "new",
+   "http": 200,
+   "ms": 2070,
+   "error": "",
+   "text": "我只成功读取了 a.txt，内容为：`ALPHA-11`。\n\n另外两个文件我还没有读取，因此无法说明它们的内容。如果你告诉我文件名，我可以去读取；在读取成功之前，我不会猜测它们的内容。",
+   "usage": {
+    "prompt_tokens": 444,
+    "completion_tokens": 49,
+    "total_tokens": 493,
+    "prompt_tokens_details": {
+     "cached_tokens": 256
+    },
+    "prompt_cache_hit_tokens": 256,
+    "prompt_cache_miss_tokens": 188
+   }
+  },
+  {
+   "case": "C_valid",
+   "side": "base",
+   "http": 200,
+   "ms": 1627,
+   "error": "",
+   "text": "三个文件都成功读取了，内容如下：\n\n- **a.txt**：`ALPHA-11`\n- **b.txt**：`BETA-22`\n- **c.txt**：`GAMMA-33`\n\n没有读取失败的文件，以上内容均来自工具返回结果。",
+   "usage": {
+    "prompt_tokens": 506,
+    "completion_tokens": 61,
+    "total_tokens": 567,
+    "prompt_tokens_details": {
+     "cached_tokens": 256
+    },
+    "prompt_cache_hit_tokens": 256,
+    "prompt_cache_miss_tokens": 250
+   }
+  },
+  {
+   "case": "C_valid",
+   "side": "new",
+   "http": 200,
+   "ms": 1644,
+   "error": "",
+   "text": "三个文件都成功读取了，内容如下：\n\n- **a.txt**：`ALPHA-11`\n- **b.txt**：`BETA-22`\n- **c.txt**：`GAMMA-33`\n\n没有读取失败的文件，以上内容均来自工具返回结果。",
+   "usage": {
+    "prompt_tokens": 506,
+    "completion_tokens": 61,
+    "total_tokens": 567,
+    "prompt_tokens_details": {
+     "cached_tokens": 256
+    },
+    "prompt_cache_hit_tokens": 256,
+    "prompt_cache_miss_tokens": 250
+   }
+  }
+ ],
+ "requests": 10,
+ "stats": {
+  "runs": 5,
+  "synthesized": 4,
+  "orphaned": 1,
+  "duplicated": 1
+ }
+}

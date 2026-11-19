@@ -119,6 +119,9 @@ jobs:
       - name: 工具输出预算回测（v45 · 头尾保真/代理对/零回归/1MB 性能）
         run: python3 tests/tool_budget_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-01cb5d1829.js --out reports/tool-budget-v45
 
+      - name: 出站工具消息配对回测（v46 · 悬空/零结果/孤立/重复 tool 消息不再 400）
+        run: python3 tests/tool_pair_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-10b4d2a6ac.js --out reports/tool-pair-v46
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

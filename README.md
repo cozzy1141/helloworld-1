@@ -883,3 +883,49 @@ budget-ledger 20/20、session-accounting 22/22、compaction v43 20/20、compacti
 
 **回滚**：`git revert <commit>`；只新增一个产物 + 一处 `index.html` 引用 + 一个 helper，
 未改依赖 / Worker / 服务端 / 协议。
+
+---
+
+## v46 · 出站工具消息配对修复（悬空 tool_call 不再把会话卡死）
+
+**问题**：`ss()` 是唯一的线上 payload 构造点（主对话 / 压缩摘要 / 连通性探针 /
+工具支持探针 / 标题生成全部经过它），它把内核消息直接摊平，**不校验
+`tool_calls` ↔ `tool` 的配对**。内核真实会产生三类不配对历史，同一端点分别 400，
+而且**永久性**——历史已在会话里，用户之后每次提问都失败：
+
+| 形态 | 来源（内核真实路径） | 端点响应（deepseek-flash 实测） |
+|---|---|---|
+| `assistant(tool_calls c1,c2,c3)` 只有 c1 结果 | `Om()`/`Lm()` 里 `if (i?.aborted) break;`：用户点「停止」时批次正在执行；子代理/长程任务固定 `sequential` | 400 `An assistant message with 'tool_calls' must be followed by tool messages …` |
+| `assistant(tool_calls)` 后直接 `user`（零结果） | 流式在吐出 toolCall 块之后 `error/aborted`：`Pm()` 把该消息推进 messages，`Gl()` 见 `stopReason=error/aborted` 立即 return | 400 同上 |
+| 孤立 / 重复的 `toolResult` | 压缩投影 `sc()` 切头、会话导入、分支切换、重复落盘 | 400 `Messages with role 'tool' must be a response to a preceding message with 'tool_calls'` |
+
+**改法**（一个函数、一个调用点，出站边界统一兜底，不持久化）：
+`ss()` 入口调用 `__piToolPairV46(messages)`：
+缺失结果的 `toolCall` 补一条 `isError` 合成结果（如实写明「未执行/被中止」，不伪造输出）；
+孤立/重复的 `toolResult` 降级成 `user` 文本（内容逐字保留）；
+**合法会话逐字节零改动**（返回同一批对象，不 clone、不重排）；
+统计落 `globalThis.__piToolPairV46Stat = {runs, synthesized, orphaned, duplicated}`。
+
+标记 `__piToolPairV46`，补丁 `scripts/patch_tool_pair_v46.py`（单锚点 + 幂等）；
+产物 `public/assets/index-69e5b409b3.js`（911,941B），`public/index.html` 已切换引用。
+
+**回测**（`tests/tool_pair_backtest.py`，真实产物 × 双产物对照，**61/61**）：
+S1 静态门禁；B1–B5 基线在四类形态上产出非法 payload（负对照）；E1/E1b/E1c 零结果与部分结果
+补齐且紧跟 assistant、文案如实；E2 真实 `$m()` + sequential 中止（只回 1 条结果）→ 出站补到 3 条；
+E3/E4 孤立与重复降级且内容不丢；E5 合法历史 payload 与基线**逐字节一致**（含 prompt 协议、
+anthropic 格式）；E6 幂等；E7 出站修复不改 `state.messages`；E8–E10 交错多块顺序；
+E11 缺 `toolCallId`；E12/E13 prompt 协议与 anthropic 一一对应；E14 边界；E15 2000 条 < 150ms。
+
+**真实端点**（`tests/live_tool_pair_v46.py`，10 请求串行，需 `MOX_API_KEY`）：**16/16**
+——基线 L1/L2/L3/L4 全部 400，v46 同一历史全部 200；L1 的回答如实说明 b/c「未成功读取」
+且不编造 `BETA/GAMMA`；合法历史对照双方 200 且三份内容齐全。
+
+**回归**（新产物）：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、cache 通过、multisession-ui 23/23、catalog 通过、
+todo 通过、proxy-timeout 通过、stream-idle 26/26、read-paging 45/45（体积预算 912,000→916,000）、
+edit 通过、offline_edit 通过、grep 通过、usage-ledger 通过、budget-guard 通过、
+budget-ledger 通过、session-accounting 通过、compaction v43/v44 通过、deploy 45/45、
+`wrangler deploy --dry-run` 通过、真实端点场景矩阵 15/15。
+
+**回滚**：`git revert <commit>`；只新增一个产物 + 一处 `index.html` 引用 + 一个 helper，
+未改依赖 / Worker / 服务端 / 协议 / 会话存储格式。
