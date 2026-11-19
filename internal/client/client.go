@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -465,6 +466,46 @@ func (c *Client) PullDir(ctx context.Context, remoteDir, localDir string) (int, 
 }
 
 // PutFile 以 tar 单文件形式上传一个小文件，用于同步认证配置等。
+// GetFile 读取执行端单个文件的内容。
+//
+// 执行端的 /v1/fs/get 只接受目录，所以这里拉取父目录的 tar.gz，
+// 再从中取出文件名匹配的常规文件。会话目录通常只有 1~3 个文件，代价可控。
+func (c *Client) GetFile(ctx context.Context, path string) ([]byte, error) {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+
+	body, err := c.GetTar(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+
+	gz, err := gzip.NewReader(body)
+	if err != nil {
+		return nil, err
+	}
+	defer gz.Close()
+
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			continue
+		}
+		if filepath.Base(hdr.Name) != base {
+			continue
+		}
+		return io.ReadAll(io.LimitReader(tr, 64<<20))
+	}
+	return nil, fmt.Errorf("file %s not found in %s", base, dir)
+}
+
 func (c *Client) PutFile(ctx context.Context, remoteDir, name string, data []byte, mode int64) error {
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)

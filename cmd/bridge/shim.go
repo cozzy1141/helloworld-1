@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/router"
+	"github.com/stickland1101/bridge/internal/sessionfile"
 )
 
 // cmdShim 是 codeg 侧 PI_ACP_PI_COMMAND 的落点。
@@ -62,11 +64,21 @@ func cmdShim(args []string) {
 	markRelease := markActive(logf)
 	defer markRelease()
 
-	argv := append([]string{remoteBin}, args...)
+	baseArgv := append([]string{remoteBin}, args...)
 	cfg := rt.Config()
 	remoteCwd := pathmap.Map(cwd, cfg.PathMap)
 	if remoteCwd != cwd {
 		logf.Printf("PATH-MAP %s -> %s", cwd, remoteCwd)
+	}
+
+	// 会话文件同步计划。pi-acp 恢复会话时传的 --session 可能是执行端路径
+	// （/tmp/.pi/...），直接透传会让执行端找不到文件、新建只有 header 的空会话，
+	// 前端表现就是「当前会话暂无消息」。这里解析出本地文件与远端路径，
+	// 转发前推送、结束后拉回。
+	sessPlan, sessOK := sessionfile.Resolve(args, cwd)
+	if sessOK && sessPlan.Active() {
+		logf.Printf("SESSION-PLAN kind=%d local=%q has_local=%v expected_id=%s",
+			sessPlan.Kind, sessPlan.LocalPath, sessPlan.HasLocal, sessPlan.ExpectedID)
 	}
 
 	cands := rt.Candidates(ctx, true)
@@ -138,6 +150,14 @@ func cmdShim(args []string) {
 			ensurePiAuth(ctx, c, logf)
 		}
 		start := time.Now()
+		argv := append([]string(nil), baseArgv...)
+		sessionRemotePath := ""
+		if sessOK && sessPlan.Active() {
+			if rp, ok := prepareSession(ctx, c, sessPlan, cwd, remoteCwd, logf); ok {
+				sessionRemotePath = rp
+				argv = append([]string{remoteBin}, sessPlan.RemoteArgv(args, rp)...)
+			}
+		}
 		conn, err := c.Session(ctx, remoteCwd, argv)
 		if err != nil {
 			logf.Printf("DIAL-FAIL backend=%s err=%v", b.Name, err)
@@ -146,6 +166,11 @@ func cmdShim(args []string) {
 		}
 		logf.Printf("FORWARD backend=%s url=%s dial_ms=%d", b.Name, b.URL, time.Since(start).Milliseconds())
 		code := pump(conn, logf)
+		if sessionRemotePath != "" {
+			pullCtx, pullCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			finishSession(pullCtx, c, sessPlan, cwd, remoteCwd, sessionRemotePath, logf)
+			pullCancel()
+		}
 		logf.Printf("SHIM-OUT backend=%s code=%d total_ms=%d", b.Name, code, time.Since(start).Milliseconds())
 		os.Exit(code)
 	}
@@ -155,6 +180,99 @@ func cmdShim(args []string) {
 		execLocal(logf, localBin, args)
 	}
 	os.Exit(1)
+}
+
+// prepareSession 在转发前对齐本地与执行端的会话文件，返回执行端路径。
+//
+// 顺序：先看执行端是否已有更完整的版本（有则拉回本地），再把本地版本推上去。
+// 任何一步失败都只记日志、不阻断会话——最差退化成原来的行为。
+func prepareSession(ctx context.Context, c *client.Client, plan sessionfile.Plan, cwd, remoteCwd string, logf *logger) (string, bool) {
+	remotePath := plan.RemotePath(remoteCwd)
+	if remotePath == "" {
+		return "", false
+	}
+
+	// JSONL 是追加写，行数比字节数更能反映"谁更新"（本地 cwd 路径通常更长）。
+	var localData []byte
+	if plan.HasLocal && plan.LocalPath != "" {
+		if data, err := os.ReadFile(plan.LocalPath); err == nil {
+			localData = data
+		}
+	}
+	localLines := bytes.Count(localData, []byte("\n"))
+
+	remoteLines := 0
+	remote, rerr := c.GetFile(ctx, remotePath)
+	if rerr == nil && len(remote) > 0 {
+		if h, ok := sessionfile.ReadHeader(remote); ok {
+			if plan.ExpectedID == "" || h.ID == plan.ExpectedID {
+				remoteLines = bytes.Count(remote, []byte("\n"))
+				// 1) 执行端更完整：先拉回本地，避免用旧副本覆盖。
+				if remoteLines > localLines {
+					target := plan.LocalTarget(cwd, remotePath)
+					data := remote
+					if rewritten, ok := sessionfile.RewriteHeaderCwd(remote, cwd); ok {
+						data = rewritten
+					}
+					if werr := sessionfile.WriteLocal(target, data); werr != nil {
+						logf.Printf("SESSION-PULL-PRE-ERR %v", werr)
+					} else {
+						logf.Printf("SESSION-PULL-PRE ok lines=%d -> %s", remoteLines, target)
+						localData = data
+						localLines = remoteLines
+					}
+				}
+			}
+		}
+	}
+
+	// 2) 本地更完整或执行端缺失：推上去。
+	if len(localData) > 0 && remoteLines < localLines {
+		payload := localData
+		if rewritten, ok := sessionfile.RewriteHeaderCwd(localData, remoteCwd); ok {
+			payload = rewritten
+		}
+		dir := filepath.Dir(remotePath)
+		if perr := c.PutFile(ctx, dir, filepath.Base(remotePath), payload, 0o644); perr != nil {
+			logf.Printf("SESSION-PUSH-ERR %v", perr)
+		} else {
+			logf.Printf("SESSION-PUSH ok bytes=%d lines=%d -> %s", len(payload), localLines, remotePath)
+		}
+	} else if len(localData) > 0 {
+		logf.Printf("SESSION-PUSH-SKIP remote_not_older remote_lines=%d local_lines=%d", remoteLines, localLines)
+	}
+	return remotePath, true
+}
+
+// finishSession 在会话结束后把执行端的最新文件拉回本地。
+//
+// header 里的 session id 与预期不符时放弃，防止把别的会话内容覆盖到已有历史上。
+func finishSession(ctx context.Context, c *client.Client, plan sessionfile.Plan, cwd, remoteCwd, remotePath string, logf *logger) {
+	if remotePath == "" {
+		return
+	}
+	data, err := c.GetFile(ctx, remotePath)
+	if err != nil {
+		logf.Printf("SESSION-PULL-SKIP %v", err)
+		return
+	}
+	if len(data) == 0 {
+		return
+	}
+	if h, ok := sessionfile.ReadHeader(data); ok && plan.ExpectedID != "" && h.ID != plan.ExpectedID {
+		logf.Printf("SESSION-PULL-SKIP id_mismatch got=%s want=%s", h.ID, plan.ExpectedID)
+		return
+	}
+	target := plan.LocalTarget(cwd, remotePath)
+	payload := data
+	if rewritten, ok := sessionfile.RewriteHeaderCwd(data, cwd); ok {
+		payload = rewritten
+	}
+	if werr := sessionfile.WriteLocal(target, payload); werr != nil {
+		logf.Printf("SESSION-PULL-ERR %v", werr)
+	} else {
+		logf.Printf("SESSION-PULL ok bytes=%d -> %s", len(payload), target)
+	}
 }
 
 // pump 在本地 stdio 与 WS 之间双向搬运，返回远端退出码。
