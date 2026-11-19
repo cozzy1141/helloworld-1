@@ -1,0 +1,350 @@
+// Package client 是控制面侧的 bridge 客户端。
+// 所有请求都带 HMAC 签名，token 不出现在请求头里。
+package client
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/cozzy1146/bridge/internal/archive"
+	"github.com/cozzy1146/bridge/internal/auth"
+)
+
+// Backend 描述一个执行端。
+type Backend struct {
+	Name          string `json:"name"`
+	URL           string `json:"url"`       // http(s)://host:port，本地后端留空
+	Token         string `json:"token"`     // 共享密钥（不建议写盘）
+	TokenEnv      string `json:"token_env"`  // 从环境变量读取密钥
+	TokenFile     string `json:"token_file"` // 从文件读取密钥（推荐，避免密钥进 DB/env）
+	Priority      int    `json:"priority"`
+	Session       bool   `json:"session"` // 是否支持长驻会话
+	Exec          bool   `json:"exec"`    // 是否支持一次性任务
+	MaxConcurrent int    `json:"max_concurrent"`
+	TLSPin        string `json:"tls_pin"`  // 证书 SHA256 指纹；非空则启用钉扎校验
+	WakeCmd       string `json:"wake_cmd"` // 后端不可达时执行的本机命令（如唤醒云主机）
+	Local         bool   `json:"local"`   // true 表示直接本机执行，不走网络
+}
+
+// Client 绑定一个远端后端。
+type Client struct {
+	B  Backend
+	hc *http.Client
+}
+
+// New 构造客户端。
+func New(b Backend) *Client {
+	tr := &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	if b.TLSPin != "" {
+		tr.TLSClientConfig = pinTLSConfig(b.TLSPin)
+	}
+	return &Client{
+		B: b,
+		hc: &http.Client{
+			Timeout:   0, // 流式接口需要长连接，超时由 ctx 控制
+			Transport: tr,
+		},
+	}
+}
+
+// sign 为请求加上时间戳与签名。
+func (c *Client) sign(req *http.Request, bodyHash string) {
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	sig := auth.Sign(c.B.Token, ts, req.Method, req.URL.Path, bodyHash)
+	req.Header.Set(auth.HeaderTs, ts)
+	req.Header.Set(auth.HeaderSig, sig)
+	req.Header.Set(auth.HeaderAuth, "Bridge "+c.B.Name)
+}
+
+// Health 探测执行端。
+type Health struct {
+	OK       bool   `json:"ok"`
+	Name     string `json:"name"`
+	UptimeS  int    `json:"uptime_s"`
+	Active   int64  `json:"active"`
+	MaxJobs  int    `json:"max_jobs"`
+	Session  bool   `json:"session"`
+	Host     string `json:"host"`
+	ErrText  string `json:"-"`
+	LatencyM int64  `json:"-"`
+}
+
+// Health 发起健康检查（免签名，方便探针）。
+func (c *Client) Health(ctx context.Context) Health {
+	start := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.B.URL+"/v1/health", nil)
+	if err != nil {
+		return Health{ErrText: err.Error()}
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return Health{ErrText: err.Error(), LatencyM: time.Since(start).Milliseconds()}
+	}
+	defer resp.Body.Close()
+	var h Health
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&h); err != nil {
+		return Health{ErrText: err.Error()}
+	}
+	h.LatencyM = time.Since(start).Milliseconds()
+	return h
+}
+
+// Event 与 server.execEvent 对应。
+type Event struct {
+	T         string `json:"t"`
+	PID       int    `json:"pid"`
+	Cwd       string `json:"cwd"`
+	D         string `json:"d"`
+	Code      int    `json:"code"`
+	DurMS     int64  `json:"dur_ms"`
+	Truncated bool   `json:"truncated"`
+	Err       string `json:"error"`
+}
+
+// Bytes 解码 base64 负载。
+func (e Event) Bytes() []byte {
+	b, _ := base64.StdEncoding.DecodeString(e.D)
+	return b
+}
+
+// ExecReq 提交请求。
+type ExecReq struct {
+	Argv     []string          `json:"argv"`
+	Cwd      string            `json:"cwd"`
+	Env      map[string]string `json:"env,omitempty"`
+	TimeoutS int               `json:"timeout_s,omitempty"`
+	Stdin    string            `json:"stdin,omitempty"`
+}
+
+// Exec 提交一次性任务并逐条回调事件；返回退出码。
+func (c *Client) Exec(ctx context.Context, r ExecReq, onEvent func(Event)) (int, error) {
+	body, _ := json.Marshal(r)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.B.URL+"/v1/exec", strings.NewReader(string(body)))
+	if err != nil {
+		return -1, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.sign(req, auth.BodyHash(body))
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return -1, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return -1, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	code := -1
+	for sc.Scan() {
+		var ev Event
+		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+			continue
+		}
+		if onEvent != nil {
+			onEvent(ev)
+		}
+		if ev.T == "exit" {
+			code = ev.Code
+		}
+	}
+	return code, sc.Err()
+}
+
+// Session 建立双工会话，返回已连接的 WS。
+func (c *Client) Session(ctx context.Context, cwd string, argv []string) (*websocket.Conn, error) {
+	u, err := url.Parse(c.B.URL)
+	if err != nil {
+		return nil, err
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	default:
+		u.Scheme = "ws"
+	}
+	u.Path = "/v1/session"
+	q := u.Query()
+	q.Set("cwd", cwd)
+	for _, a := range argv {
+		q.Add("arg", a)
+	}
+	u.RawQuery = q.Encode()
+
+	hdr := http.Header{}
+	// WS 握手用空 body 签名。
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	sig := auth.Sign(c.B.Token, ts, http.MethodGet, "/v1/session", "")
+	hdr.Set(auth.HeaderTs, ts)
+	hdr.Set(auth.HeaderSig, sig)
+	hdr.Set(auth.HeaderAuth, "Bridge "+c.B.Name)
+
+	d := websocket.Dialer{
+		HandshakeTimeout: 20 * time.Second,
+		ReadBufferSize:   32 << 10,
+		WriteBufferSize:  32 << 10,
+	}
+	if c.B.TLSPin != "" {
+		d.TLSClientConfig = pinTLSConfig(c.B.TLSPin)
+	}
+	conn, resp, err := d.DialContext(ctx, u.String(), hdr)
+	if err != nil {
+		if resp != nil {
+			return nil, fmt.Errorf("dial %s: %w (http %d)", u.Host, err, resp.StatusCode)
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
+// PutTar 上传 tar.gz 到 dest。
+func (c *Client) PutTar(ctx context.Context, dest string, r io.Reader) error {
+	u := c.B.URL + "/v1/fs/put?dest=" + url.QueryEscape(dest)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, r)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/gzip")
+	c.sign(req, "")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+// GetTar 下载 src 的 tar.gz。
+func (c *Client) GetTar(ctx context.Context, src string) (io.ReadCloser, error) {
+	u := c.B.URL + "/v1/fs/get?src=" + url.QueryEscape(src)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	c.sign(req, "")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	return resp.Body, nil
+}
+
+// ErrNoBackend 表示没有可用后端。
+var ErrNoBackend = errors.New("no available backend")
+
+// StatResp 是远端路径探测结果。
+type StatResp struct {
+	Exists  bool   `json:"exists"`
+	IsDir   bool   `json:"is_dir"`
+	Entries int    `json:"entries"`
+	Path    string `json:"path"`
+}
+
+// Stat 探测远端路径是否存在/是否为空。
+func (c *Client) Stat(ctx context.Context, p string) (StatResp, error) {
+	u := c.B.URL + "/v1/fs/stat?path=" + url.QueryEscape(p)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return StatResp{}, err
+	}
+	c.sign(req, "")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return StatResp{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return StatResp{}, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	var out StatResp
+	err = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out)
+	return out, err
+}
+
+// countingReader 统计实际传输字节。
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// PushDir 把本地目录以 tar.gz 推到远端；返回压缩后字节数。
+func (c *Client) PushDir(ctx context.Context, localDir, remoteDir string) (int64, error) {
+	pr, pw := io.Pipe()
+	go func() {
+		pw.CloseWithError(archive.TarGz(pw, localDir, archive.Options{MaxFileSize: 256 << 20}))
+	}()
+	cr := &countingReader{r: pr}
+	err := c.PutTar(ctx, remoteDir, cr)
+	return cr.n, err
+}
+
+// PullDir 从远端拉取目录并解压到本地；返回文件数。
+func (c *Client) PullDir(ctx context.Context, remoteDir, localDir string) (int, error) {
+	body, err := c.GetTar(ctx, remoteDir)
+	if err != nil {
+		return 0, err
+	}
+	defer body.Close()
+	return archive.ExtractTarGz(body, localDir)
+}
+
+// PutFile 以 tar 单文件形式上传一个小文件，用于同步认证配置等。
+func (c *Client) PutFile(ctx context.Context, remoteDir, name string, data []byte, mode int64) error {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{
+		Typeflag: tar.TypeReg,
+		Name:     name,
+		Mode:     mode,
+		Size:     int64(len(data)),
+	}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(data); err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	if err := gz.Close(); err != nil {
+		return err
+	}
+	return c.PutTar(ctx, remoteDir, &buf)
+}

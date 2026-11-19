@@ -1,0 +1,145 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+
+	"github.com/cozzy1146/bridge/internal/client"
+	"github.com/cozzy1146/bridge/internal/pathmap"
+	"github.com/cozzy1146/bridge/internal/router"
+)
+
+func cmdExec(args []string) {
+	fs := flag.NewFlagSet("exec", flag.ExitOnError)
+	cwd := fs.String("cwd", "", "远端工作目录（默认取本地当前目录）")
+	timeout := fs.Int("timeout", 0, "超时秒数，0 表示用服务端默认")
+	cfg := fs.String("config", "", "后端配置文件")
+	backend := fs.String("backend", "", "强制指定后端名")
+	fs.Parse(args)
+
+	argv := fs.Args()
+	if len(argv) == 0 {
+		fmt.Fprintln(os.Stderr, "用法: bridge exec [flags] -- <cmd> [args...]")
+		os.Exit(2)
+	}
+	if *cwd == "" {
+		*cwd, _ = os.Getwd()
+	}
+	*cwd = filepath.Clean(*cwd)
+
+	rt := mustRouter(*cfg)
+	// 与 shim 保持一致：本地路径先映射成远端路径再提交。
+	localCwd := *cwd
+	*cwd = pathmap.Map(localCwd, rt.Config().PathMap)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	defer cancel()
+
+	b := pickBackend(rt, ctx, *backend, false)
+	// 本地后端没有 URL，直接在本机执行，保持与远端一致的行为语义。
+	if b.Local {
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Dir = localCwd
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		err := cmd.Run()
+		if err == nil {
+			os.Exit(0)
+		}
+		if ee, ok := err.(*exec.ExitError); ok {
+			os.Exit(ee.ExitCode())
+		}
+		fmt.Fprintf(os.Stderr, "bridge exec(local): %v\n", err)
+		os.Exit(1)
+	}
+	code, err := client.New(b).Exec(ctx, client.ExecReq{
+		Argv:     argv,
+		Cwd:      *cwd,
+		TimeoutS: *timeout,
+	}, func(ev client.Event) {
+		switch ev.T {
+		case "out":
+			os.Stdout.Write(ev.Bytes())
+		case "err":
+			os.Stderr.Write(ev.Bytes())
+		case "exit":
+			if ev.Truncated {
+				fmt.Fprintf(os.Stderr, "\n[bridge] 输出被截断\n")
+			}
+		}
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bridge exec: %v\n", err)
+		os.Exit(1)
+	}
+	os.Exit(code)
+}
+
+func cmdStatus(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	cfg := fs.String("config", "", "后端配置文件")
+	fs.Parse(args)
+
+	rt := mustRouter(*cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	fmt.Printf("%-10s %-38s %-6s %-8s %-10s %-6s %s\n",
+		"BACKEND", "URL", "OK", "LATENCY", "ACTIVE", "SESSION", "NOTE")
+	for _, row := range rt.All(ctx) {
+		b, h := row.Backend, row.Health
+		ok := "no"
+		if row.OK {
+			ok = "yes"
+		}
+		note := h.ErrText
+		if b.Local {
+			note = "本机执行"
+		}
+		if !b.Local && h.MaxJobs > 0 && h.Active >= int64(h.MaxJobs) {
+			note = "已饱和"
+		}
+		url := b.URL
+		if b.Local {
+			url = "(local)"
+		}
+		fmt.Printf("%-10s %-38s %-6s %-8s %-10s %-6v %s\n",
+			b.Name, url, ok,
+			fmt.Sprintf("%dms", h.LatencyM),
+			fmt.Sprintf("%d/%d", h.Active, h.MaxJobs),
+			h.Session, note)
+	}
+}
+
+func mustRouter(path string) *router.Router {
+	if path == "" {
+		path = defaultConfigPath()
+	}
+	rt, err := router.Load(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "加载配置 %s 失败: %v\n", path, err)
+		os.Exit(1)
+	}
+	return rt
+}
+
+func pickBackend(rt *router.Router, ctx context.Context, want string, needSession bool) client.Backend {
+	if want != "" {
+		for _, b := range rt.Config().Backends {
+			if b.Name == want {
+				return b
+			}
+		}
+		fmt.Fprintf(os.Stderr, "未找到后端 %q\n", want)
+		os.Exit(1)
+	}
+	b, _, err := rt.Pick(ctx, needSession)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "无可用后端: %v\n", err)
+		os.Exit(1)
+	}
+	return b
+}

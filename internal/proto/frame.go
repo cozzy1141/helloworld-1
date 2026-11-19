@@ -1,0 +1,100 @@
+// Package proto 定义 bridge 的线协议。
+//
+// 设计目标：极简、无歧义、可双向复用。
+// 每个 WebSocket binary message 承载一个 Frame：
+//
+//	byte 0     : 类型
+//	byte 1..   : 负载
+//
+// 之所以不复用 JSON 包裹一切，是因为 stdio 透传是热路径，
+// 每字节开销都会放大到整条会话；二进制头只多 1 字节。
+package proto
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+)
+
+const (
+	TypeStdin  byte = 0x01 // client -> server: 写入子进程 stdin
+	TypeStdout byte = 0x02 // server -> client: 子进程 stdout
+	TypeStderr byte = 0x03 // server -> client: 子进程 stderr
+	TypeExit   byte = 0x04 // server -> client: 4 字节大端有符号退出码，随后连接关闭
+	TypeMeta   byte = 0x06 // server -> client: JSON Meta，会话建立后首帧
+	TypeCtrl   byte = 0x07 // client -> server: JSON Ctrl，窗口尺寸/信号
+)
+
+// MaxFrame 单帧上限，防止恶意方用超大帧耗尽内存。
+const MaxFrame = 4 << 20 // 4 MiB
+
+// ErrShortFrame 表示收到的帧连类型字节都不够。
+var ErrShortFrame = errors.New("proto: short frame")
+
+// Frame 是解析后的协议帧。
+type Frame struct {
+	Type byte
+	Data []byte
+}
+
+// New 组装一个完整帧。
+func New(t byte, data []byte) []byte {
+	out := make([]byte, 1+len(data))
+	out[0] = t
+	copy(out[1:], data)
+	return out
+}
+
+// Parse 拆分帧。
+func Parse(b []byte) (Frame, error) {
+	if len(b) < 1 {
+		return Frame{}, ErrShortFrame
+	}
+	return Frame{Type: b[0], Data: b[1:]}, nil
+}
+
+// ExitFrame 编码退出码帧。
+func ExitFrame(code int) []byte {
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], uint32(int32(code)))
+	return New(TypeExit, buf[:])
+}
+
+// ParseExit 解码退出码帧。
+func ParseExit(data []byte) (int, bool) {
+	if len(data) < 4 {
+		return 0, false
+	}
+	return int(int32(binary.BigEndian.Uint32(data[:4]))), true
+}
+
+// Meta 会话建立时的元信息，便于客户端日志与排障。
+type Meta struct {
+	PID     int      `json:"pid"`
+	Backend string   `json:"backend"`
+	Cwd     string   `json:"cwd"`
+	Argv    []string `json:"argv"`
+}
+
+// Ctrl 控制指令：窗口尺寸、信号、以及 stdin 半关闭。
+//
+// EOF 是必需的：WebSocket 没有半关闭语义，pi-acp 关掉 stdin 后
+// 远端必须知道"不会再有输入"，否则 pi 会一直等待。
+type Ctrl struct {
+	Cols   int    `json:"cols,omitempty"`
+	Rows   int    `json:"rows,omitempty"`
+	Signal string `json:"signal,omitempty"`
+	EOF    bool   `json:"eof,omitempty"`
+}
+
+// MetaFrame 编码 Meta。
+func MetaFrame(m Meta) []byte {
+	b, _ := json.Marshal(m)
+	return New(TypeMeta, b)
+}
+
+// CtrlFrame 编码 Ctrl。
+func CtrlFrame(c Ctrl) []byte {
+	b, _ := json.Marshal(c)
+	return New(TypeCtrl, b)
+}

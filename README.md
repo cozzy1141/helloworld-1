@@ -1,0 +1,267 @@
+# bridge — 通用执行端与会话级分流
+
+把 agent 的重活从 1.8G 小服务器挪到远端，同时保证**本地体验不变**。
+单二进制、无 SSH、无 rsync、无 shell 拼接。
+
+---
+
+## 1. 为什么重写
+
+旧方案（bash shim + SSH stdio 代理 + rsync）能跑，但有三处硬伤，都是实测踩出来的：
+
+| 问题 | 现象 | 根因 |
+|---|---|---|
+| 磁盘 IO 雪崩 | codeg 进程进 `Dsl` 态，所有 API 超时 51s+ | 每 60 秒 `rsync --delete` 整个 75M 目录，1.8G 机器的页缓存被打穿 |
+| 平台不可移植 | 无法部署到 HF Space | HF 只给 7860 一个 HTTP 端口，没有 SSH、没有 rsync |
+| 安全面大 | 密钥以明文出现在请求头，命令靠 shell 拼 | `ssh user@host "cd X && exec Y"` 本质是字符串拼接 |
+
+新版把这三件事分别解决：**tar over HTTP** 取代 rsync、**WSS 双工** 取代 SSH、**argv 直传 + HMAC** 取代 shell 拼接。
+
+---
+
+## 2. 架构
+
+```
+                    ┌─────────────────────────────────────────┐
+                    │  控制面  188.239.22.114 (1.8G)           │
+                    │                                          │
+  codeg-server ──► pi-acp ──► [bridge]  (shim, 6MB 常驻)        │
+                    │            │                             │
+                    │       backends.json  ── 健康探测/优先级    │
+                    └────────────┼─────────────────────────────┘
+                                 │  HTTPS + WSS
+                                 │  HMAC 签名 + 证书指纹钉扎
+              ┌──────────────────┼──────────────────┐
+              ▼                  ▼                  ▼
+      ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
+      │ ECS (主)     │   │ Render       │   │ local        │
+      │ 2C4G 容器    │   │ 512M 分流    │   │ 本机直跑      │
+      │ bridge serve │   │ bridge serve │   │              │
+      └──────────────┘   └──────────────┘   └──────────────┘
+```
+
+执行端只暴露三条能力，没有第四条：
+
+- `POST /v1/exec` — 一次性任务，NDJSON 流式返回
+- `GET  /v1/session` — WebSocket 双工 stdio（pi 会话走这里）
+- `POST/GET /v1/fs/{put,get,stat}` — tar 搬运目录
+
+---
+
+## 3. 关键设计决策
+
+**argv 直传，永不拼 shell。** 请求体是 `{"argv":["python3","backtest.py"]}`，服务端 `exec.Command(argv[0], argv[1:]...)`。没有 `sh -c`，注入面为零。
+
+**WSS 而非 SSH。** HF/Cloud Run/Koyeb 这类平台只放行 HTTP。用 WebSocket 承载 stdio，同一个协议在裸机、容器、Serverless 上都能跑。
+
+**tar 而非 rsync。** rsync 需要远端 shell，且全目录扫描在小机器上会打满 IO。tar 是单次流式，配 `--exclude` 等价逻辑（跳过 node_modules/.git/dist 等），代价是牺牲增量性。
+
+**指纹钉扎而非 CA。** 执行端是自签证书，用 SHA256 指纹固定，既防中间人又不需要域名和 CA 链。
+
+**健康检查带 TTL，但饱和时强制重探。** 缓存 `active` 会过期，若显示饱和就重新探测一次，避免把请求推给空闲实例。
+
+---
+
+## 4. 目录
+
+```
+cmd/bridge/          单二进制入口
+  main.go            子命令分发（含 drop-in 兼容）
+  serve.go           执行端
+  shim.go            控制面代理（PI_ACP_PI_COMMAND 的落点）
+  exec.go / sync.go / status.go
+internal/
+  proto/             1 字节类型 + 负载的帧协议
+  auth/              HMAC-SHA256 签名、恒定时间比较、重放窗口
+  server/            HTTP + WS + tar，进程组回收、输出截断
+  client/            签名客户端、TLS 钉扎
+  router/            优先级 + 容量 + 能力三段过滤
+  archive/           tar.gz 打包解包（穿越防护）
+  pathmap/           本地路径 ↔ 远端路径映射
+space/               HuggingFace Space 专用镜像
+deploy/              ECS / HF 部署与 codeg 挂载脚本
+deploy/render/       Render 接入：attach/detach + Dockerfile + render.yaml
+test/regress.sh      24 项端到端回归
+```
+
+---
+
+## 5. 快速开始
+
+### 构建
+
+```bash
+go build -trimpath -ldflags "-s -w -X main.Version=1.0.0" -o bridge ./cmd/bridge
+bash test/regress.sh ./bridge        # 24 项回归，全绿才继续
+```
+
+### 执行端（任意 Linux / 容器）
+
+```bash
+export BRIDGE_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+./bridge serve -listen :7860 -name ecs -roots /work,/tmp \
+  -max-jobs 4 -timeout 20m -max-output 8388608 \
+  -tls-cert cert.pem -tls-key key.pem
+```
+
+Docker（推荐，已加固）：
+
+```bash
+docker run -d --name bridge-runner \
+  --memory=3g --memory-swap=3g --cpus=1.8 --pids-limit=512 \
+  --cap-drop=ALL --security-opt=no-new-privileges \
+  --read-only --tmpfs /tmp:rw,exec,size=512m \
+  -v /opt/bridge/data:/work -v /opt/bridge/certs:/certs:ro \
+  -e BRIDGE_TOKEN -p 7860:7860 bridge-runner:1.0.0 \
+  serve -listen :7860 -name ecs -roots /work,/tmp \
+    -tls-cert /certs/cert.pem -tls-key /certs/key.pem
+```
+
+> 容器以 uid 10001 运行，`/work` 与证书必须对该 uid 可读可写，否则启动即失败。
+
+### 执行端（Render 等托管平台）
+
+托管平台只给一个 `$PORT`、TLS 在边缘终止、实例会休眠，这三点各对应一个已有开关：
+
+```bash
+# 容器里不传 -listen，serve 自己读 $PORT 并绑 0.0.0.0
+./bridge serve -name render -roots /work,/tmp,/home/runner -max-jobs 2 -timeout 20m
+```
+
+接入控制面（幂等，自动备份，自带健康校验）：
+
+```bash
+bash deploy/render/create-service.sh          # 从零建 Render 服务（需 RENDER_API_KEY）
+bash deploy/render/attach.sh https://<name>.onrender.com            # 已有服务
+bash deploy/render/attach.sh rnd_xxx                                # 传 API Key 也行
+bash deploy/render/detach.sh                                        # 摘掉
+```
+
+账号里没有镜像仓库凭据、也不想把代码推 Git 时，走「公共镜像 + 启动时拉包」：
+`mkbundle.sh` 在 ECS 上打一个 25MB 运行时包（bridge + pi），`create-service.sh`
+用公共镜像 `node:22-bookworm` 起服务，容器启动时经受限 SSH 密钥把包拉下来再 exec。
+
+配置里对应的一条长这样，`wake_cmd` 同时承担「唤醒」和「等到就绪」：
+
+```json
+{ "name": "render", "url": "https://xxx.onrender.com", "token_file": "~/.config/bridge/render.token",
+  "priority": 80, "session": true, "exec": true, "max_concurrent": 2,
+  "wake_cmd": "for i in $(seq 1 20); do curl -fsS -m 5 https://xxx.onrender.com/v1/health >/dev/null && break; sleep 3; done" }
+```
+
+免费实例 512MB / 0.1 CPU、15 分钟无流量休眠（冷启动 30–60s），
+因此 `priority` 压在 ECS 之下当分流，`max_concurrent` 只给 2。
+
+### 控制面配置 `~/.config/bridge/backends.json`
+
+```json
+{
+  "backends": [
+    { "name": "hf",  "url": "https://<user>-<space>.hf.space", "token_file": "~/.config/bridge/hf.token",
+      "priority": 100, "session": true, "exec": true, "max_concurrent": 4 },
+    { "name": "ecs", "url": "https://8.219.203.228:7860", "token_file": "/home/collin/.config/bridge/ecs.token",
+      "tls_pin": "<证书SHA256>", "priority": 90, "session": true, "exec": true, "max_concurrent": 4,
+      "wake_cmd": ". /home/collin/.config/ecs/env; PYTHONPATH=/home/collin/.local/ecs-sdk python3 /home/collin/.local/bin/ecs-ctl.py ensure-running" },
+    { "name": "local", "local": true, "priority": 0, "session": true, "exec": true, "max_concurrent": 8 }
+  ],
+  "path_map": { "/home/collin": "/work" },
+  "auto_push": true,
+  "sync_pi_auth": true,
+  "fallback_local": true,
+  "local_bin": "/usr/local/bin/pi"
+}
+```
+
+`priority` 高者优先；`wake_cmd` 让被停机的后端自动唤醒；`path_map` 解决 HF 只能写 `/work` 的限制。
+
+### 接入 codeg
+
+```bash
+export CODEG_TOKEN=...   # codeg API token
+bash deploy/mount-codeg.sh     # 挂载
+bash deploy/unmount-codeg.sh   # 一键回退
+```
+
+热更新，不重启 codeg，不影响在跑的会话。
+
+---
+
+## 6. 安全模型
+
+| 层面 | 措施 |
+|---|---|
+| 传输 | TLS 1.2+，自签证书 + SHA256 指纹钉扎 |
+| 认证 | HMAC-SHA256 覆盖 `ts｜method｜path｜bodyhash`，token 不进请求头，300s 重放窗口 |
+| 密钥存放 | `token_file`（600 权限），不写 DB、不写环境变量、不进 git |
+| 进程隔离 | 非 root（uid 10001）、`cap-drop=ALL`、`no-new-privileges`、只读根文件系统 |
+| 资源 | cgroup 内存/CPU/pids 限额，进程组整体回收，输出硬截断 |
+| 路径 | `-roots` 白名单，非绝对路径与越界路径直接 403 |
+| 文件 | tar 解包拒绝 `..`、绝对路径、软链、设备节点 |
+| 失败姿态 | 无 token 拒绝启动（fail-closed）；签名不符一律 401 |
+
+---
+
+## 7. 实测结果
+
+`test/regress.sh` 24/24 通过，另在真实环境验证：
+
+| 项目 | 结果 |
+|---|---|
+| ECS 容器 OOM（限 1G，申请 2G） | 退出码 **137**，容器存活，后续任务正常 |
+| 空闲内存占用 | **2.86 MiB** |
+| 容器能力集 | `CapEff: 0`，根文件系统只读 |
+| 会话握手（经 bridge 到 ECS） | **Initialize responded in 200ms** |
+| 本地进程 | 只剩 `bridge`（6MB），无真 pi |
+| 远端进程 | ECS 容器内 `pi` 正常运行 |
+| 路径映射 + 自动推送 | `/home/collin/one-agent` → `/work/one-agent`，21.7 MiB |
+| 认证同步 | `auth.json`/`models.json` 自动落到 `/tmp/.pi/agent` |
+| 远端到 LLM 网关 | HTTP 200，172ms |
+| 错误证书指纹 | 明确拒绝并打印双方指纹 |
+
+---
+
+## 8. HuggingFace 的现实约束
+
+**免费账号跑不了 Docker Space。** 实测三种方式均被拒：
+
+```
+POST /api/repos/create  {"sdk":"docker"}                  → requires a PRO subscription
+POST /api/repos/create  {"sdk":"docker","hardware":"cpu-basic"} → 同样拒绝
+POST /api/repos/create  {"sdk":"static"}                  → 成功，但没有算力
+```
+
+结论：免费 HF 只能托管静态文件。Docker/Gradio Space 需要 **PRO（$9/月）**，届时可拿到 **2 vCPU / 16 GB**——内存是 ECS 的 4 倍，且不再按量计费。
+
+代码与部署脚本已就绪，订阅后一条命令即可上线：
+
+```bash
+HF_TOKEN=hf_xxx bash deploy/deploy-hf.sh
+```
+
+脚本会：建 public Space → 写入 `BRIDGE_TOKEN` Secret（不落仓库）→ 推代码 → 轮询构建 → 健康检查。
+
+> 注意：免费额度下 Space 必须 public，代码可见。密钥走 Secret 注入，不会出现在文件里。另外 HF 的 ToS 面向 ML 应用，长期当通用算力池使用存在被限流或停用的风险，建议保留 ECS 作为兜底（配置里已是这样）。
+
+---
+
+## 9. 已知限制
+
+1. **HF 磁盘是临时的**：容器重启即清空，靠 `auto_push` 每次会话前重推。大目录会慢，故设 200MB 上限，超限退回本地。
+2. **冷启动**：ECS 停机后唤醒约 90–120 秒，首次会话要等。`wake_cmd` 已自动化，但延迟无法消除。
+3. **文件回写是显式触发**：不做周期同步（正是它拖死过 codeg），需要时 `bridge sync pull <dir>`。
+4. **单用户假设**：同一工作目录被多个会话并发写时没有冲突消解。
+
+---
+
+## 10. 运维
+
+```bash
+bridge status                                  # 各后端健康/延迟/负载
+bridge exec -cwd /home/collin -- nvidia-smi    # 远端执行
+bridge sync push /home/collin/one-agent        # 推目录
+bridge sync pull /home/collin/one-agent        # 拉回
+BRIDGE_LOG=~/.local/state/bridge/shim.log      # shim 日志
+docker logs bridge-runner                      # 执行端日志
+```
+
+排障顺序：`bridge status` → shim 日志看 `CANDIDATES/FORWARD/DIAL-FAIL` → 执行端 `docker logs` → codeg 日志看 `Initialize responded`。

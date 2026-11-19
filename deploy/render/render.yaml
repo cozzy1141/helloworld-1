@@ -1,0 +1,23 @@
+# Render Blueprint —— 一键起一个 bridge 执行端。
+#
+# 用法：把本目录（含 bridge 二进制）推到自己的 Git 仓库，
+# 在 Render 控制台 New → Blueprint，选该仓库即可。
+# BRIDGE_TOKEN 标了 sync:false，Render 会让你在页面上填，不落仓库。
+services:
+  - type: web
+    name: bridge-runner
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /v1/health
+    autoDeploy: false
+    envVars:
+      - key: BRIDGE_TOKEN
+        sync: false
+      - key: PORT
+        value: 10000
+      # 让 pi 在容器内以非交互模式跑，避免首次启动时等 TTY
+      - key: CI
+        value: "1"

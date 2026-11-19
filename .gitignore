@@ -1,0 +1,10 @@
+# 二进制与构建产物
+/bridge
+/space/bridge
+/deploy/bundle/
+
+# 密钥与证书：绝不入库
+*.pem
+*.key
+token.txt
+*.token
