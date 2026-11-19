@@ -214,7 +214,8 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// buildEnv 合并基础环境与请求环境；基础变量优先，防止调用方覆盖 PATH 劫持可执行文件。
+// buildEnv 合并基础环境与请求环境；extra 中的键覆盖同名基础变量。
+// 覆盖能力用于后端声明自定义 PATH（如容器内 node/pi 位于非标准路径）。
 func buildEnv(extra map[string]string) []string {
 	base := []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
@@ -225,20 +226,18 @@ func buildEnv(extra map[string]string) []string {
 		"PYTHONDONTWRITEBYTECODE=1",
 		"NODE_OPTIONS=--max-old-space-size=4096",
 	}
-	seen := make(map[string]struct{}, len(base))
+	out := make([]string, 0, len(base)+len(extra))
 	for _, kv := range base {
-		if k, _, ok := strings.Cut(kv, "="); ok {
-			seen[k] = struct{}{}
+		k, _, _ := strings.Cut(kv, "=")
+		if _, overridden := extra[k]; overridden {
+			continue
 		}
+		out = append(out, kv)
 	}
 	for k, v := range extra {
-		if k == "" {
-			continue
+		if k != "" {
+			out = append(out, k+"="+v)
 		}
-		if _, ok := seen[k]; ok {
-			continue
-		}
-		base = append(base, k+"="+v)
 	}
-	return base
+	return out
 }

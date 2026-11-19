@@ -27,18 +27,19 @@ import (
 
 // Backend 描述一个执行端。
 type Backend struct {
-	Name          string `json:"name"`
-	URL           string `json:"url"`       // http(s)://host:port，本地后端留空
-	Token         string `json:"token"`     // 共享密钥（不建议写盘）
-	TokenEnv      string `json:"token_env"`  // 从环境变量读取密钥
-	TokenFile     string `json:"token_file"` // 从文件读取密钥（推荐，避免密钥进 DB/env）
-	Priority      int    `json:"priority"`
-	Session       bool   `json:"session"` // 是否支持长驻会话
-	Exec          bool   `json:"exec"`    // 是否支持一次性任务
-	MaxConcurrent int    `json:"max_concurrent"`
-	TLSPin        string `json:"tls_pin"`  // 证书 SHA256 指纹；非空则启用钉扎校验
-	WakeCmd       string `json:"wake_cmd"` // 后端不可达时执行的本机命令（如唤醒云主机）
-	Local         bool   `json:"local"`   // true 表示直接本机执行，不走网络
+	Name          string            `json:"name"`
+	URL           string            `json:"url"`        // http(s)://host:port，本地后端留空
+	Token         string            `json:"token"`      // 共享密钥（不建议写盘）
+	TokenEnv      string            `json:"token_env"`  // 从环境变量读取密钥
+	TokenFile     string            `json:"token_file"` // 从文件读取密钥（推荐，避免密钥进 DB/env）
+	Priority      int               `json:"priority"`
+	Session       bool              `json:"session"` // 是否支持长驻会话
+	Exec          bool              `json:"exec"`    // 是否支持一次性任务
+	MaxConcurrent int               `json:"max_concurrent"`
+	TLSPin        string            `json:"tls_pin"`       // 证书 SHA256 指纹；非空则启用钉扎校验
+	WakeCmd       string            `json:"wake_cmd"`      // 后端不可达时执行的本机命令（如唤醒云主机）
+	Local         bool              `json:"local"`         // true 表示直接本机执行，不走网络
+	Env           map[string]string `json:"env,omitempty"` // 下发到远端执行进程的环境变量（如 PATH）
 }
 
 // Client 绑定一个远端后端。
@@ -66,10 +67,24 @@ func New(b Backend) *Client {
 	}
 }
 
+// signPath 返回用于签名的路径：剥掉 base URL 里的路径前缀。
+// 反向代理（如 UPCoder 的 /gradio/、未来的路径前缀部署）会把前缀吃掉再转发，
+// 服务端 r.URL.Path 只见到 /v1/xxx。客户端签名必须用同样的相对路径，否则失配。
+func (c *Client) signPath(path string) string {
+	u, err := url.Parse(c.B.URL)
+	if err == nil && u.Path != "" && u.Path != "/" {
+		prefix := strings.TrimRight(u.Path, "/")
+		if strings.HasPrefix(path, prefix+"/") {
+			return strings.TrimPrefix(path, prefix)
+		}
+	}
+	return path
+}
+
 // sign 为请求加上时间戳与签名。
 func (c *Client) sign(req *http.Request, bodyHash string) {
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	sig := auth.Sign(c.B.Token, ts, req.Method, req.URL.Path, bodyHash)
+	sig := auth.Sign(c.B.Token, ts, req.Method, c.signPath(req.URL.Path), bodyHash)
 	req.Header.Set(auth.HeaderTs, ts)
 	req.Header.Set(auth.HeaderSig, sig)
 	req.Header.Set(auth.HeaderAuth, "Bridge "+c.B.Name)
@@ -137,6 +152,17 @@ type ExecReq struct {
 
 // Exec 提交一次性任务并逐条回调事件；返回退出码。
 func (c *Client) Exec(ctx context.Context, r ExecReq, onEvent func(Event)) (int, error) {
+	// 合并后端声明的环境变量；请求里显式给的 env 优先级更高。
+	if len(c.B.Env) > 0 {
+		merged := make(map[string]string, len(c.B.Env)+len(r.Env))
+		for k, v := range c.B.Env {
+			merged[k] = v
+		}
+		for k, v := range r.Env {
+			merged[k] = v
+		}
+		r.Env = merged
+	}
 	body, _ := json.Marshal(r)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.B.URL+"/v1/exec", strings.NewReader(string(body)))
 	if err != nil {
@@ -183,7 +209,10 @@ func (c *Client) Session(ctx context.Context, cwd string, argv []string) (*webso
 	default:
 		u.Scheme = "ws"
 	}
-	u.Path = "/v1/session"
+	// 保留 base URL 的路径前缀（如 /gradio），WS 才能经反向代理到达服务端。
+	// 签名仍用剥掉前缀的 /v1/session —— 与服务端 r.URL.Path 一致。
+	prefix := strings.TrimRight(u.Path, "/")
+	u.Path = prefix + "/v1/session"
 	q := u.Query()
 	q.Set("cwd", cwd)
 	for _, a := range argv {
@@ -192,9 +221,9 @@ func (c *Client) Session(ctx context.Context, cwd string, argv []string) (*webso
 	u.RawQuery = q.Encode()
 
 	hdr := http.Header{}
-	// WS 握手用空 body 签名。
+	// WS 握手用空 body 签名，路径用服务端实际见到的相对路径。
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	sig := auth.Sign(c.B.Token, ts, http.MethodGet, "/v1/session", "")
+	sig := auth.Sign(c.B.Token, ts, http.MethodGet, c.signPath("/v1/session"), "")
 	hdr.Set(auth.HeaderTs, ts)
 	hdr.Set(auth.HeaderSig, sig)
 	hdr.Set(auth.HeaderAuth, "Bridge "+c.B.Name)
