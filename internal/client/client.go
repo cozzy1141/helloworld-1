@@ -117,6 +117,20 @@ func (c *Client) Health(ctx context.Context) Health {
 		return Health{ErrText: err.Error(), LatencyM: time.Since(start).Milliseconds()}
 	}
 	defer resp.Body.Close()
+	// 代理/网关经常用非 200 的 JSON 或裸数字回包（如 gradio 的 404 文本、
+	// 负载均衡的 `403`），直接解码只会得到「cannot unmarshal ... into client.Health」
+	// 这种对排障毫无帮助的错误，先把状态码本身报出来。
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 120 {
+			msg = msg[:120]
+		}
+		if msg == "" {
+			msg = "empty body"
+		}
+		return Health{ErrText: fmt.Sprintf("http %d: %s", resp.StatusCode, msg), LatencyM: time.Since(start).Milliseconds()}
+	}
 	var h Health
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&h); err != nil {
 		return Health{ErrText: err.Error()}
