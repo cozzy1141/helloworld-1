@@ -1,0 +1,17 @@
+[Unit]
+Description=bridge dash (control-plane read-only panel)
+Documentation=https://github.com/stickland1101/bridge
+After=network-online.target
+
+[Service]
+Type=simple
+# 控制面面板：只读聚合各后端容量 + 主机画像，不做任何执行。
+# 绑回环即可——对外暴露交给 nginx（复用站点自己的 basic auth）。
+# 若需直接绑公网地址，必须加 -auth user:pass，否则 dash 拒绝启动。
+EnvironmentFile=-%h/.config/bridge/dash.env
+ExecStart=%h/.local/bin/bridge dash -listen 127.0.0.1:8765 -interval 5 -history 90
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -191,6 +191,51 @@ bash deploy/unmount-codeg.sh   # 一键回退
 
 ---
 
+## 5.1 控制面面板 `bridge dash`
+
+```bash
+bridge dash -listen 127.0.0.1:8765                     # 仅回环，无需认证
+bridge dash -listen 0.0.0.0:8765 -auth u:p             # 绑公网必须带认证，否则拒绝启动
+```
+
+浏览器打开即是只读面板：每个后端一张卡片 —— 任务/会话占用条、内存/Swap/磁盘进度条、
+1·5·15 负载、进程数、会话回收阈值，外加内存% 与 1m 负载的 90 点趋势曲线
+（5s 一个采样，约 7.5 分钟）。数据只来自 `/v1/health` 与 `/v1/sysinfo`，面板本身不执行任何东西。
+
+设计取舍：
+
+1. **采集在后台定时跑，页面只读内存快照**：浏览器开 10 个标签也不会把 N 个后端的健康检查打成风暴。
+2. **绑非回环地址但没给 `-auth` 时直接拒绝启动**：面板暴露内存/进程信息，宁可起不来也不"默认无密"。
+3. **认证用 `subtle.ConstantTimeCompare`**：避免按响应时间猜密码。
+4. **路径按后缀匹配**：`/` 与 `/dash/` 都能用，反代剥不剥前缀都行，前端用相对路径取数。
+5. **不引前端工具链**：页面内联在二进制里，ECS 上的构建不会因为 npm 从 20 秒变成十分钟。
+
+接管 `load.stickland.top` 的思路（面板替代 HostPanel 的"概览"部分）：
+
+```nginx
+# deploy/nginx/dash.conf
+location /dash/ {
+    proxy_pass http://127.0.0.1:8765/;   # 尾部斜杠会剥掉前缀
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    add_header Cache-Control "no-store";
+}
+```
+
+常驻用 `deploy/systemd/bridge-dash.service`（user unit）：
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd/bridge-dash.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now bridge-dash
+sudo loginctl enable-linger $USER   # 让 user unit 在无登录时也能随开机启动
+```
+
+HostPanel（MemMon）现在还多三件 bridge 没有的东西：历史趋势落盘、进程表 + 一键 kill、
+heavy-queue 串行闸门状态。这三块补齐之前，建议面板作为**并列**入口而不是直接替换。
+
+---
+
 ## 6. 安全模型
 
 | 层面 | 措施 |
@@ -263,6 +308,7 @@ HF_TOKEN=hf_xxx bash deploy/deploy-hf.sh
 ```bash
 bridge status                                  # 各后端健康/延迟/负载（JOBS 与 SESS 分开）
 bridge status -v                               # 追加各后端主机画像（内存/Swap/负载/磁盘）
+bridge dash -listen 127.0.0.1:8765             # 控制面只读面板（浏览器看趋势）
 bridge exec -cwd /home/collin -- nvidia-smi    # 远端执行
 bridge sync push /home/collin/one-agent        # 推目录
 bridge sync pull /home/collin/one-agent        # 拉回

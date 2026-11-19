@@ -4,6 +4,7 @@
 //	shim    在控制面跑：替代原 bash 版 pi-bridge-shim，透传 stdio 到远端
 //	exec    提交一次性任务并流式输出
 //	status  查看各后端健康
+//	dash    控制面只读面板（聚合各后端容量 + 主机画像 + 趋势）
 //	sync    tar 方式推/拉工作目录
 //
 // 之所以做成单二进制：部署到 HF Space / ECS / 本机时只有"一个文件 + 一个 token"，
@@ -40,6 +41,8 @@ func main() {
 		cmdExec(os.Args[2:])
 	case "status":
 		cmdStatus(os.Args[2:])
+	case "dash":
+		cmdDash(os.Args[2:])
 	case "sync":
 		cmdSync(os.Args[2:])
 	case "version", "-v", "--version":
@@ -60,7 +63,8 @@ func usage() {
   bridge serve    -listen :7860 -name hf -token-env BRIDGE_TOKEN -roots /work
   bridge shim     [--] <argv...>        # 供 PI_ACP_PI_COMMAND 调用
   bridge exec     -cwd DIR [-timeout 300] -- <cmd> [args...]
-  bridge status
+  bridge status  [-v]
+  bridge dash    -listen 127.0.0.1:8765 [-auth user:pass]
   bridge sync     push|pull <local-dir>
 
 环境变量:
