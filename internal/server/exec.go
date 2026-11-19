@@ -212,6 +212,16 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		DurMS:     time.Since(start).Milliseconds(),
 		Truncated: em.truncated.Load(),
 	})
+
+	// 部分链路（容器前置代理 / 免费层出口）会在最后一块数据紧贴关闭时丢掉它：
+	// 客户端看到的输出少了尾巴，退出码却正常。收尾时多握一会儿连接，
+	// 让最后一帧有时间穿过代理。默认 0 保持原行为。
+	if s.cfg.ExecLinger > 0 {
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(s.cfg.ExecLinger)
+	}
 }
 
 // buildEnv 合并基础环境与请求环境；extra 中的键覆盖同名基础变量。

@@ -37,6 +37,12 @@ func cmdShim(args []string) {
 	// 让路由层（后台唤醒）复用同一份日志，避免写 stderr 污染 RPC 流。
 	router.Logf = logf.Printf
 
+	// stdin 必须从第一毫秒就开始读：codeg 拉起进程后立刻就会写第一条 prompt，
+	// 而这里还要唤醒容器、推目录、同步会话文件（可能几十秒）。没人读 stdin 时
+	// 内核管道只有 64KB，写满后对端 write 阻塞 —— 用户看到的就是"消息发不出去"。
+	stdinBuf := newStdinBuffer(8 << 20)
+	go stdinBuf.readFrom(os.Stdin)
+
 	cwd, err := os.Getwd()
 	if err != nil {
 		cwd = "/"
@@ -52,7 +58,7 @@ func cmdShim(args []string) {
 	if err != nil {
 		logf.Printf("CONFIG-ERR %v", err)
 		if fallback {
-			execLocal(logf, localBin, args)
+			execLocal(logf, localBin, args, stdinBuf)
 		}
 		os.Exit(127)
 	}
@@ -165,7 +171,7 @@ func cmdShim(args []string) {
 			continue
 		}
 		logf.Printf("FORWARD backend=%s url=%s dial_ms=%d", b.Name, b.URL, time.Since(start).Milliseconds())
-		code := pump(conn, logf)
+		code := pump(conn, stdinBuf, logf)
 		if sessionRemotePath != "" {
 			pullCtx, pullCancel := context.WithTimeout(context.Background(), 60*time.Second)
 			finishSession(pullCtx, c, sessPlan, cwd, remoteCwd, sessionRemotePath, logf)
@@ -177,7 +183,7 @@ func cmdShim(args []string) {
 
 	logf.Printf("NO-BACKEND fallback=%v", fallback)
 	if fallback {
-		execLocal(logf, localBin, args)
+		execLocal(logf, localBin, args, stdinBuf)
 	}
 	os.Exit(1)
 }
@@ -276,7 +282,7 @@ func finishSession(ctx context.Context, c *client.Client, plan sessionfile.Plan,
 }
 
 // pump 在本地 stdio 与 WS 之间双向搬运，返回远端退出码。
-func pump(conn *websocket.Conn, logf *logger) int {
+func pump(conn *websocket.Conn, stdinBuf *stdinBuffer, logf *logger) int {
 	defer conn.Close()
 
 	// 托管平台的边缘代理（Render / Cloudflare / 各类 LB）会掐掉长时间静默的 WS。
@@ -311,19 +317,17 @@ func pump(conn *websocket.Conn, logf *logger) int {
 		return conn.WriteMessage(websocket.BinaryMessage, b)
 	}
 
-	// stdin -> 远端
+	// stdin -> 远端。
+	// 数据来自 stdinBuf：连上 WS 之前到的输入已经在缓冲里，既不丢也不会卡住对端。
 	go func() {
-		buf := make([]byte, 32<<10)
 		for {
-			n, err := os.Stdin.Read(buf)
-			if n > 0 {
-				if write(proto.New(proto.TypeStdin, buf[:n])) != nil {
-					return
-				}
-			}
-			if err != nil {
+			chunk, ok := stdinBuf.next()
+			if !ok {
 				// 半关闭：告诉远端不会再有输入，让 pi 自己收尾。
 				_ = write(proto.CtrlFrame(proto.Ctrl{EOF: true}))
+				return
+			}
+			if write(proto.New(proto.TypeStdin, chunk)) != nil {
 				return
 			}
 		}
@@ -357,12 +361,33 @@ func pump(conn *websocket.Conn, logf *logger) int {
 }
 
 // execLocal 直接在本机拉起真二进制，保证"分流失败也不中断用户会话"。
-func execLocal(logf *logger, bin string, args []string) {
+// execLocal 直接在本机拉起真二进制，保证"分流失败也不中断用户会话"。
+//
+// stdin 必须走 stdinBuf：分流决策（唤醒、推目录）期间已经收到的输入在缓冲里，
+// 直接把 os.Stdin 交给子进程会把这部分字节吞掉 —— 表现为"本地兜底后第一句话丢失"。
+func execLocal(logf *logger, bin string, args []string, stdinBuf *stdinBuffer) {
 	logf.Printf("FALLBACK-LOCAL bin=%s", bin)
 	cmd := exec.Command(bin, args...)
-	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	if stdinBuf == nil {
+		cmd.Stdin = os.Stdin
+	} else {
+		pr, pw := io.Pipe()
+		cmd.Stdin = pr
+		go func() {
+			defer pw.Close()
+			for {
+				chunk, ok := stdinBuf.next()
+				if !ok {
+					return
+				}
+				if _, err := pw.Write(chunk); err != nil {
+					return
+				}
+			}
+		}()
+	}
 	if err := cmd.Run(); err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			os.Exit(ee.ExitCode())

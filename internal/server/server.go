@@ -41,6 +41,7 @@ type Config struct {
 	ReadOnly     bool          // 只读模式：拒绝一切写操作（fs put / exec）
 	TLSCert      string        // 证书路径；与 TLSKey 同时非空则启用 HTTPS
 	TLSKey       string        // 私钥路径
+	ExecLinger   time.Duration // exit 帧后继续持有连接的时间，给慢链路留最后一帧；0 表示立即关
 }
 
 // Server 是执行端 HTTP 服务。

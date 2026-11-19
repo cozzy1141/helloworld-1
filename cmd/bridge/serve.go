@@ -27,11 +27,12 @@ func cmdServe(args []string) {
 	sessionIdle := fs.Duration("session-idle", 0, "会话空闲回收时长（如 40m）；0 表示不回收（env BRIDGE_SESSION_IDLE）")
 	timeout := fs.Duration("timeout", 15*time.Minute, "单任务默认超时")
 	maxOut := fs.Int64("max-output", 8<<20, "单任务输出上限（字节）")
+	execLinger := fs.Duration("exec-linger", 0, "任务 exit 帧后继续持有连接多久（如 250ms），给慢链路留出最后一帧的送达时间")
 	session := fs.Bool("session", true, "允许长驻会话")
 	readOnly := fs.Bool("read-only", false, "只读模式，拒绝执行与写入")
 	tlsCert := fs.String("tls-cert", "", "证书路径（与 -tls-key 同时给出则启用 HTTPS）")
 	tlsKey := fs.String("tls-key", "", "私钥路径")
-	fs.Parse(args)
+	fs.Parse(normalizeBoolFlags(args))
 
 	// 环境变量优先于默认值、但不覆盖显式旗标：容器里只想加回收时不用改 systemd unit。
 	if *sessionIdle == 0 {
@@ -78,6 +79,7 @@ func cmdServe(args []string) {
 		SessionIdle:  *sessionIdle,
 		JobTimeout:   *timeout,
 		MaxOutput:    *maxOut,
+		ExecLinger:   *execLinger,
 		AllowSession: *session,
 		ReadOnly:     *readOnly,
 	}
