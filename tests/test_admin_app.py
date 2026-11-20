@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""管理员后台的 HTTP 层测试：真的起一个 server，用真 cookie / 真 CSRF 头去打。
+
+远端一律用假的（token_for / run_code / probe 三个钩子），所以整组测试离线、无额度消耗。
+重点仍然是失败路径：未登录、错口令、无 CSRF 头、无可用账号、远端报错。
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "harness"))
+
+import admin_app as aa  # noqa: E402
+import cred  # noqa: E402
+import scheduler as sch  # noqa: E402
+
+PASSWORD = "test-password-123"
+
+
+class AdminHTTPTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.vault = cred.Vault.init(path=base / "vault.json", key_path=base / "master.key")
+        self.store = sch.StateStore(base / "state.json")
+
+        self.run_calls: list[dict] = []
+        self.run_result = {"stdout": "__PI_EXIT__ 0\n", "stderr": "", "exit_code": 0}
+
+        def fake_run_code(token, code, accelerator, timeout):
+            self.run_calls.append({"token": token, "code": code, "accelerator": accelerator})
+            return self.run_result
+
+        self.app = aa.App(
+            vault=self.vault, store=self.store,
+            token_for=lambda slug: f"token-{slug}",
+            run_code=fake_run_code,
+            probe=lambda token: {"verdict": "AUTH_OK", "reason": "假探针", "entries": 0},
+            min_interval_s=0.0, job_timeout=30,
+        )
+        self.app.auth.set_password(PASSWORD)
+        self.httpd = aa.make_server("127.0.0.1", 0, self.app)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.app.start_worker()
+        self.cookie: str | None = None
+
+    def tearDown(self):
+        self.app.stop_worker()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        self._tmp.cleanup()
+
+    # —— HTTP 小工具 ——
+
+    def req(self, method: str, path: str, body: dict | None = None,
+            csrf: bool = True) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"Content-Type": "application/json"}
+        if csrf:
+            headers[aa.CSRF_HEADER] = "1"
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        payload = json.dumps(body).encode() if body is not None else None
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode()
+        set_cookie = resp.getheader("Set-Cookie")
+        if set_cookie and set_cookie.startswith(aa.SESSION_COOKIE):
+            self.cookie = set_cookie.split(";")[0]
+        conn.close()
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = {"_raw": raw}
+        return resp.status, data
+
+    def login(self) -> None:
+        code, data = self.req("POST", "/api/login", {"password": PASSWORD})
+        self.assertEqual(code, 200, data)
+        self.assertIsNotNone(self.cookie)
+
+    def add_account(self, slug: str, email: str = "") -> None:
+        self.vault.put(f"colab/account/{slug}", {"token": f"tok-{slug}", "refresh_token": "r"})
+        self.store.upsert(sch.Account(slug=slug, email=email or f"{slug}@x"))
+
+    def wait_job(self, job_id: str, timeout: float = 10.0) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            _, data = self.req("GET", "/api/overview")
+            for job in data["jobs"]:
+                if job["id"] == job_id and job["status"] not in ("queued", "running"):
+                    return job
+            time.sleep(0.05)
+        self.fail(f"任务 {job_id} 在 {timeout}s 内没有结束")
+
+    # —— 认证 ——
+
+    def test_requires_login(self):
+        code, data = self.req("GET", "/api/overview")
+        self.assertEqual(code, 401)
+        self.assertIn("未登录", data["error"])
+
+    def test_session_endpoint_is_public(self):
+        code, data = self.req("GET", "/api/session")
+        self.assertEqual(code, 200)
+        self.assertFalse(data["authenticated"])
+        self.assertTrue(data["configured"])
+
+    def test_wrong_password_then_lockout(self):
+        code, data = self.req("POST", "/api/login", {"password": "wrong"})
+        self.assertEqual(code, 401)
+        self.assertIsNone(self.cookie)
+        for _ in range(aa.LOGIN_MAX_FAILS):
+            self.req("POST", "/api/login", {"password": "wrong"})
+        code, data = self.req("POST", "/api/login", {"password": PASSWORD})
+        self.assertEqual(code, 429, "连续失败后必须限速，哪怕口令对了")
+        self.assertIn("失败次数过多", data["error"])
+
+    def test_csrf_header_required(self):
+        self.login()
+        code, data = self.req("POST", "/api/jobs", {"script": "env_report.py"}, csrf=False)
+        self.assertEqual(code, 403)
+        self.assertIn(aa.CSRF_HEADER, data["error"])
+
+    def test_logout_invalidates_cookie(self):
+        self.login()
+        code, _ = self.req("POST", "/api/logout")
+        self.assertEqual(code, 200)
+        self.cookie = None  # 服务端下发 Max-Age=0，客户端行为即丢弃
+        code, _ = self.req("GET", "/api/overview")
+        self.assertEqual(code, 401)
+
+    def test_tampered_cookie_rejected(self):
+        self.login()
+        good = self.cookie
+        self.cookie = good[:-4] + "0000"
+        code, _ = self.req("GET", "/api/overview")
+        self.assertEqual(code, 401, "签名不对必须拒绝")
+        self.cookie = good
+        self.assertEqual(self.req("GET", "/api/overview")[0], 200)
+
+    # —— 账号管理 ——
+
+    def test_toggle_and_delete_account(self):
+        self.login()
+        self.add_account("acc1", "a1@x")
+        code, data = self.req("POST", "/api/accounts/acc1/toggle", {"enabled": False})
+        self.assertEqual((code, data["ok"]), (200, True))
+        _, ov = self.req("GET", "/api/overview")
+        row = ov["accounts"][0]
+        self.assertFalse(row["enabled"])
+        self.assertFalse(row["ok"])
+        self.assertIn("停用", row["reason"])
+
+        code, data = self.req("DELETE", "/api/accounts/acc1")
+        self.assertEqual((code, data["ok"]), (200, True))
+        self.assertNotIn("colab/account/acc1", self.vault.names(), "删账号必须连凭据一起删")
+        code, _ = self.req("DELETE", "/api/accounts/acc1")
+        self.assertEqual(code, 404)
+
+    def test_test_account_returns_verdict(self):
+        self.login()
+        self.add_account("acc1")
+        code, data = self.req("POST", "/api/accounts/acc1/test")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["verdict"], "AUTH_OK")
+
+    def test_overview_never_leaks_token(self):
+        self.login()
+        self.add_account("acc1")
+        _, ov = self.req("GET", "/api/overview")
+        blob = json.dumps(ov)
+        self.assertNotIn("tok-acc1", blob)
+        self.assertNotIn("refresh_token", blob)
+        self.assertTrue(ov["accounts"][0]["has_token"])
+
+    # —— 任务 ——
+
+    def test_job_runs_on_scheduled_account(self):
+        self.login()
+        self.add_account("acc1", "a1@x")
+        code, job = self.req("POST", "/api/jobs", {"script": "env_report.py", "argv": ["--size", "8"]})
+        self.assertEqual(code, 200)
+        done = self.wait_job(job["id"])
+        self.assertEqual(done["status"], "ok")
+        self.assertEqual(done["account"], "acc1")
+        self.assertEqual(done["exit_code"], 0)
+        # 传给远端的是包好的脚本源码，且 --out 由服务端注入
+        self.assertEqual(len(self.run_calls), 1)
+        self.assertEqual(self.run_calls[0]["token"], "token-acc1")
+        self.assertIn("__PI_EXIT__", self.run_calls[0]["code"])
+        self.assertIn(f'/tmp/{job["id"]}.json', self.run_calls[0]["code"])
+
+    def test_job_without_account_is_marked_no_account(self):
+        self.login()
+        code, job = self.req("POST", "/api/jobs", {"script": "env_report.py"})
+        self.assertEqual(code, 200)
+        done = self.wait_job(job["id"])
+        self.assertEqual(done["status"], "no_account")
+        self.assertIn("没有可用账号", done["error"])
+        self.assertEqual(self.run_calls, [], "没号可用时绝不能真去分配 runtime")
+
+    def test_failure_sets_backoff(self):
+        self.login()
+        self.add_account("acc1")
+        self.run_result = {"stdout": "__PI_EXIT__ 1\n", "stderr": "CUDA out of memory", "exit_code": 1}
+        _, job = self.req("POST", "/api/jobs", {"script": "bench_matmul.py"})
+        done = self.wait_job(job["id"])
+        self.assertEqual(done["status"], "failed")
+        self.assertEqual(done["exit_code"], 1)
+        acc = self.store.get("acc1")
+        self.assertEqual(acc.consecutive_failures, 1)
+        self.assertGreater(acc.cooldown_until, time.time() - 1)
+
+        # 下一个任务应该因为退避而拿不到号
+        _, job2 = self.req("POST", "/api/jobs", {"script": "bench_matmul.py"})
+        done2 = self.wait_job(job2["id"])
+        self.assertEqual(done2["status"], "no_account")
+        self.assertIn("退避中", done2["error"])
+
+    def test_reset_account_clears_backoff(self):
+        self.login()
+        self.add_account("acc1")
+        acc = self.store.get("acc1")
+        sch.on_failure(acc, "boom")
+        self.store.update(acc)
+        code, data = self.req("POST", "/api/accounts/acc1/reset")
+        self.assertEqual((code, data["ok"]), (200, True))
+        acc = self.store.get("acc1")
+        self.assertEqual((acc.consecutive_failures, acc.cooldown_until), (0, 0.0))
+
+    def test_rejects_script_outside_allowlist(self):
+        self.login()
+        self.add_account("acc1")
+        code, data = self.req("POST", "/api/jobs", {"script": "../../etc/passwd"})
+        self.assertEqual(code, 400)
+        self.assertIn("白名单", data["error"])
+
+    def test_rejects_bad_argv_and_out_override(self):
+        self.login()
+        for argv in (["--out", "/tmp/x"], ["; rm -rf /"], ["$(id)"], ["--size", "1;id"]):
+            code, data = self.req("POST", "/api/jobs", {"script": "env_report.py", "argv": argv})
+            self.assertEqual(code, 400, f"{argv} 应被拒绝")
+        self.assertEqual(self.run_calls, [])
+
+    def test_worker_survives_runner_exception(self):
+        self.login()
+        self.add_account("acc1", "a1@x")
+        self.add_account("acc2", "a2@x")
+
+        def boom(token, code, accelerator, timeout):
+            self.run_calls.append(token)
+            raise RuntimeError("allocate failed: HTTP 412")
+
+        self.app._run_code = boom
+        _, job = self.req("POST", "/api/jobs", {"script": "env_report.py"})
+        done = self.wait_job(job["id"])
+        self.assertEqual(done["status"], "failed")
+        self.assertIn("412", done["error"])
+        # 账号必须放回池子（holders 不能泄漏，否则它永远"占用中"）
+        _, ov = self.req("GET", "/api/overview")
+        self.assertFalse(any(a["holding"] for a in ov["accounts"]))
+
+        self.app._run_code = lambda *a, **k: {"stdout": "__PI_EXIT__ 0\n", "stderr": "", "exit_code": 0}
+        acc = self.store.get("acc1")
+        acc.cooldown_until = 0.0
+        self.store.update(acc)
+        acc2 = self.store.get("acc2")
+        acc2.cooldown_until = 0.0
+        self.store.update(acc2)
+        _, job2 = self.req("POST", "/api/jobs", {"script": "env_report.py"})
+        self.assertEqual(self.wait_job(job2["id"])["status"], "ok", "一个账号炸了不能让队列停摆")
+
+    def test_output_tail_is_scrubbed(self):
+        """脚本万一打印了 token，日志里必须是打码的。"""
+        self.login()
+        self.add_account("acc1")
+        self.run_result = {"stdout": "leaked ya29.SECRETVALUE1234567890abc\n__PI_EXIT__ 0\n",
+                           "stderr": "", "exit_code": 0}
+        _, job = self.req("POST", "/api/jobs", {"script": "env_report.py"})
+        done = self.wait_job(job["id"])
+        self.assertNotIn("SECRETVALUE", json.dumps(done))
+        self.assertIn("ya29.", done["tail"])
+
+    def test_static_ui_served(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        body = resp.read().decode()
+        self.assertEqual(resp.status, 200)
+        self.assertIn("colab-lab", body)
+        self.assertIn("X-Frame-Options", str(resp.getheaders()))
+        conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

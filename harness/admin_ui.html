@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>colab-lab 控制台</title>
+<style>
+  :root {
+    --bg: #12141a; --panel: #1a1d26; --line: #2b3040; --fg: #e6e8ee; --dim: #8b93a7;
+    --ok: #46c07a; --warn: #d9a13b; --bad: #e05561; --accent: #5b8dee;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 13px/1.6 ui-sans-serif, system-ui, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; padding: 12px 20px;
+           border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .3px; }
+  header .spacer { flex: 1; }
+  header .who { color: var(--dim); font-size: 12px; }
+  nav { display: flex; gap: 4px; padding: 10px 20px 0; }
+  nav button { background: none; border: 1px solid transparent; border-bottom: none;
+               color: var(--dim); padding: 8px 14px; border-radius: 6px 6px 0 0; cursor: pointer;
+               font: inherit; }
+  nav button.on { background: var(--panel); border-color: var(--line); color: var(--fg); }
+  main { padding: 0 20px 40px; }
+  section { display: none; }
+  section.on { display: block; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+          padding: 14px 16px; margin-top: 14px; }
+  .card h2 { font-size: 13px; margin: 0 0 10px; color: var(--dim); font-weight: 600;
+             text-transform: uppercase; letter-spacing: .8px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line);
+           vertical-align: top; }
+  th { color: var(--dim); font-weight: 500; font-size: 12px; }
+  tr:last-child td { border-bottom: none; }
+  code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 99px; font-size: 11px;
+          border: 1px solid var(--line); }
+  .pill.ok { color: var(--ok); border-color: #235; }
+  .pill.warn { color: var(--warn); }
+  .pill.bad { color: var(--bad); }
+  .pill.dim { color: var(--dim); }
+  button.act { background: #232839; color: var(--fg); border: 1px solid var(--line);
+               border-radius: 5px; padding: 3px 9px; cursor: pointer; font: inherit; font-size: 12px; }
+  button.act:hover { border-color: var(--accent); }
+  button.act.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.act:disabled { opacity: .45; cursor: not-allowed; }
+  input, select { background: #12151d; color: var(--fg); border: 1px solid var(--line);
+                  border-radius: 5px; padding: 6px 9px; font: inherit; }
+  input:focus, select:focus { outline: 1px solid var(--accent); }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .hint { color: var(--dim); font-size: 12px; }
+  .err { color: var(--bad); }
+  pre { background: #0e1116; border: 1px solid var(--line); border-radius: 6px; padding: 10px;
+        overflow: auto; max-height: 320px; margin: 8px 0 0; white-space: pre-wrap; }
+  #overlay { position: fixed; inset: 0; background: rgba(8,10,14,.92); display: none;
+             align-items: center; justify-content: center; }
+  #overlay.on { display: flex; }
+  #overlay form { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+                  padding: 24px; width: 320px; display: flex; flex-direction: column; gap: 12px; }
+  #overlay h2 { margin: 0; font-size: 14px; }
+  #toast { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; }
+  .toast { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+           padding: 8px 12px; border-radius: 6px; max-width: 420px; }
+  .toast.bad { border-left-color: var(--bad); }
+</style>
+</head>
+<body>
+
+<div id="overlay">
+  <form id="loginForm">
+    <h2>colab-lab 控制台</h2>
+    <input id="password" type="password" placeholder="管理员口令" autocomplete="current-password" autofocus>
+    <button class="act primary" type="submit">登录</button>
+    <div class="hint err" id="loginErr"></div>
+  </form>
+</div>
+
+<header>
+  <h1>colab-lab 控制台</h1>
+  <span class="who" id="who"></span>
+  <span class="spacer"></span>
+  <span class="hint" id="pollState">—</span>
+  <button class="act" id="logoutBtn">退出</button>
+</header>
+
+<nav>
+  <button data-tab="accounts" class="on">账号</button>
+  <button data-tab="schedule">调度</button>
+  <button data-tab="jobs">任务</button>
+</nav>
+
+<main>
+  <!-- 账号 -->
+  <section id="tab-accounts" class="on">
+    <div class="card">
+      <h2>已登记账号</h2>
+      <table>
+        <thead><tr>
+          <th>slug</th><th>邮箱</th><th>凭据</th><th>状态</th><th>上次使用</th>
+          <th>连续失败</th><th>操作</th>
+        </tr></thead>
+        <tbody id="accountRows"><tr><td colspan="7" class="hint">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>添加账号</h2>
+      <div class="row">
+        <input id="newSlug" placeholder="slug（如 acct2）" size="16">
+        <input id="newEmail" placeholder="邮箱（可选，仅备注）" size="26">
+        <button class="act primary" id="startOauth">发起授权</button>
+        <button class="act" id="openAuth" style="display:none">打开授权页</button>
+      </div>
+      <div class="row" id="finishRow" style="display:none; margin-top:10px">
+        <input id="redirectUrl" placeholder="粘贴跳转后的整条 URL（http://localhost:8765/?code=...）" size="70">
+        <button class="act primary" id="finishOauth">完成</button>
+      </div>
+      <div class="hint" style="margin-top:8px">
+        授权后浏览器会跳到 <code>localhost:8765</code> 并显示打不开 —— 这是预期的，把地址栏整条 URL 粘回来即可。
+        凭据写入仓库 <code>colab/account/&lt;slug&gt;</code>，token 不回显。
+      </div>
+    </div>
+  </section>
+
+  <!-- 调度 -->
+  <section id="tab-schedule">
+    <div class="card">
+      <h2>本轮调度评估</h2>
+      <div class="hint" id="schedSummary">—</div>
+      <table style="margin-top:10px">
+        <thead><tr><th>#</th><th>slug</th><th>邮箱</th><th>结论</th><th>说明</th></tr></thead>
+        <tbody id="schedRows"><tr><td colspan="5" class="hint">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>策略参数</h2>
+      <div class="hint" id="schedConfig">—</div>
+      <div class="hint" style="margin-top:8px">
+        过滤：停用 → 占用中 → 退避中 → 最小间隔。<br>
+        排序：连续失败少的优先，其次最久未用（轮转）。<br>
+        失败退避：第 n 次连续失败冷却 <code>60 × 2^(n-1)</code> 秒，上限 1 小时；成功即清零。
+      </div>
+    </div>
+  </section>
+
+  <!-- 任务 -->
+  <section id="tab-jobs">
+    <div class="card">
+      <h2>提交任务</h2>
+      <div class="row">
+        <select id="jobScript"></select>
+        <input id="jobArgs" placeholder="参数（空格分隔，如 --size 4096）" size="46">
+        <button class="act primary" id="submitJob">提交</button>
+      </div>
+      <div class="hint" style="margin-top:8px">
+        任务串行执行；每次只占一个账号一个 runtime，跑完立刻释放。<code>--out</code> 由服务端决定。
+      </div>
+    </div>
+    <div class="card">
+      <h2>最近任务</h2>
+      <table>
+        <thead><tr>
+          <th>任务</th><th>脚本</th><th>状态</th><th>账号</th><th>耗时</th><th>rc</th><th>产物</th><th></th>
+        </tr></thead>
+        <tbody id="jobRows"><tr><td colspan="8" class="hint">加载中…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<div id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+let state = { overview: null, authed: false, openJob: null };
+
+function toast(msg, bad) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (bad ? ' bad' : '');
+  el.textContent = msg;
+  $('#toast').appendChild(el);
+  setTimeout(() => el.remove(), bad ? 8000 : 4000);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    method: opts.method || 'GET',
+    headers: Object.assign({ 'Content-Type': 'application/json', 'X-Colab-Lab': '1' }, opts.headers || {}),
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+    credentials: 'same-origin',
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = {}; }
+  if (res.status === 401) { showLogin(); throw new Error('未登录'); }
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function showLogin(on) { $('#overlay').classList.toggle('on', on !== false); }
+
+function ago(ts) {
+  if (!ts) return '—';
+  const s = Math.max(0, Date.now() / 1000 - ts);
+  if (s < 60) return Math.round(s) + 's 前';
+  if (s < 3600) return Math.round(s / 60) + 'm 前';
+  if (s < 86400) return Math.round(s / 3600) + 'h 前';
+  return Math.round(s / 86400) + 'd 前';
+}
+function dur(a, b) {
+  if (!a) return '—';
+  const s = (b || Date.now() / 1000) - a;
+  return s < 60 ? s.toFixed(1) + 's' : Math.round(s / 60) + 'm' + Math.round(s % 60) + 's';
+}
+const pill = (text, cls) => `<span class="pill ${cls || ''}">${text}</span>`;
+
+function renderAccounts(ov) {
+  const tb = $('#accountRows');
+  if (!ov.accounts.length) {
+    tb.innerHTML = '<tr><td colspan="7" class="hint">还没有账号 —— 在下面「添加账号」里走一遍授权</td></tr>';
+    return;
+  }
+  tb.innerHTML = ov.accounts.map((a) => {
+    const st = !a.enabled ? pill('停用', 'dim')
+      : a.ok ? pill('可调度', 'ok')
+      : pill(a.holding ? '占用中' : '暂不可用', a.holding ? 'warn' : 'bad');
+    const cred = a.has_token ? pill('已存', 'ok') : pill('缺失', 'bad');
+    return `<tr>
+      <td class="mono">${a.slug}</td>
+      <td>${a.email || '—'}</td>
+      <td>${cred}</td>
+      <td>${st}</td>
+      <td class="hint">${ago(a.last_used)}</td>
+      <td class="hint">${a.consecutive_failures || 0}${a.last_error ? ' <span class="err" title="' + a.last_error + '">ⓘ</span>' : ''}</td>
+      <td>
+        <button class="act" data-test="${a.slug}">测试</button>
+        <button class="act" data-reset="${a.slug}">清零</button>
+        <button class="act" data-toggle="${a.slug}" data-enabled="${a.enabled ? '0' : '1'}">${a.enabled ? '停用' : '启用'}</button>
+        <button class="act" data-del="${a.slug}">删除</button>
+      </td></tr>`;
+  }).join('');
+}
+
+function renderSchedule(ov) {
+  $('#schedSummary').innerHTML = ov.chosen
+    ? `下一个任务会派给 <b>${ov.chosen}</b>。队列 ${ov.config.queue_len} 个待跑。`
+    : `<span class="err">当前没有可用账号</span> —— 看下表每条的原因，队列 ${ov.config.queue_len} 个任务会被挂起（no_account）。`;
+  $('#schedRows').innerHTML = ov.accounts.map((a, i) => `<tr>
+      <td class="hint">${i + 1}</td>
+      <td class="mono">${a.slug}${a.slug === ov.chosen ? ' ' + pill('下一个', 'ok') : ''}</td>
+      <td>${a.email || '—'}</td>
+      <td>${a.ok ? pill('可用', 'ok') : pill('跳过', 'bad')}</td>
+      <td class="hint">${a.reason}</td></tr>`).join('')
+    || '<tr><td colspan="5" class="hint">还没有账号</td></tr>';
+  const c = ov.config;
+  $('#schedConfig').innerHTML =
+    `最小间隔 ${c.min_interval_s}s · 加速器 ${c.accelerator} · 任务超时 ${c.job_timeout}s · 白名单 ${c.allowed_scripts.map(s => '<code>' + s + '</code>').join(' ')}`;
+}
+
+const STATUS_PILL = { ok: ['成功', 'ok'], failed: ['失败', 'bad'], running: ['运行中', 'warn'],
+                      queued: ['排队中', 'dim'], no_account: ['无账号', 'bad'] };
+
+function renderJobs(ov) {
+  const tb = $('#jobRows');
+  if (!ov.jobs.length) { tb.innerHTML = '<tr><td colspan="8" class="hint">还没有任务</td></tr>'; return; }
+  tb.innerHTML = ov.jobs.map((j) => {
+    const [label, cls] = STATUS_PILL[j.status] || [j.status, 'dim'];
+    const open = state.openJob === j.id;
+    const art = j.artifact ? `<a class="mono" href="#" data-art="${j.id}">查看</a>` : '—';
+    let html = `<tr>
+      <td class="mono">${j.id}</td>
+      <td class="mono">${j.script}${j.argv && j.argv.length ? ' ' + j.argv.join(' ') : ''}</td>
+      <td>${pill(label, cls)}</td>
+      <td class="mono">${j.account || '—'}</td>
+      <td class="hint">${dur(j.started, j.finished)}</td>
+      <td class="mono">${j.exit_code === null || j.exit_code === undefined ? '—' : j.exit_code}</td>
+      <td>${art}</td>
+      <td><button class="act" data-log="${j.id}">${open ? '收起' : '日志'}</button></td></tr>`;
+    if (j.error) html += `<tr><td colspan="8" class="hint err">${j.error}</td></tr>`;
+    if (open) html += `<tr><td colspan="8"><pre>${(j.tail || '(no output)').replace(/[<>&]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))}</pre></td></tr>`;
+    return html;
+  }).join('');
+}
+
+function render(ov) {
+  state.overview = ov;
+  const accs = ov.accounts;
+  $('#who').textContent = accs.length ? `${accs.length} 个账号 · ${accs.filter(a => a.ok).length} 个可用` : '还没有账号';
+  renderAccounts(ov); renderSchedule(ov); renderJobs(ov);
+  $('#jobScript').innerHTML = ov.config.allowed_scripts.map(s => `<option>${s}</option>`).join('');
+  $('#pollState').textContent = '刷新于 ' + new Date().toLocaleTimeString();
+}
+
+async function refresh() {
+  if (!state.authed) return;
+  try { render(await api('/api/overview')); }
+  catch (e) { if (e.message !== '未登录') $('#pollState').textContent = '刷新失败: ' + e.message; }
+}
+
+async function login(pw) {
+  try {
+    await api('/api/login', { method: 'POST', body: { password: pw } });
+    state.authed = true; showLogin(false); $('#loginErr').textContent = '';
+    await refresh();
+  } catch (e) { $('#loginErr').textContent = e.message; }
+}
+
+$('#loginForm').addEventListener('submit', (e) => { e.preventDefault(); login($('#password').value); });
+$('#logoutBtn').addEventListener('click', async () => {
+  try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
+  state.authed = false; showLogin(true);
+});
+
+document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + b.dataset.tab));
+}));
+
+// 账号操作
+$('#accountRows').addEventListener('click', async (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  const { test, reset, toggle, del } = b.dataset;
+  try {
+    if (test) {
+      b.disabled = true; b.textContent = '测试中';
+      const r = await api(`/api/accounts/${test}/test`, { method: 'POST' });
+      toast(`${test}: ${r.verdict} — ${r.reason}`);
+    } else if (reset) { await api(`/api/accounts/${reset}/reset`, { method: 'POST' }); toast(`${reset} 失败计数已清零`); }
+    else if (toggle) { await api(`/api/accounts/${toggle}/toggle`, { method: 'POST', body: { enabled: b.dataset.enabled === '1' } }); }
+    else if (del) {
+      if (!confirm(`删除账号 ${del}？仓库里的凭据也会一起删掉。`)) return;
+      await api(`/api/accounts/${del}`, { method: 'DELETE' }); toast(`${del} 已删除`);
+    }
+    await refresh();
+  } catch (err) { toast(err.message, true); }
+  finally { if (test) { b.disabled = false; b.textContent = '测试'; } }
+});
+
+// OAuth
+let authUrl = null;
+$('#startOauth').addEventListener('click', async () => {
+  const slug = $('#newSlug').value.trim();
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(slug)) { toast('slug 只能小写字母/数字/-/_，最长 32', true); return; }
+  try {
+    const r = await api('/api/oauth/start', { method: 'POST' });
+    authUrl = r.url;
+    $('#openAuth').style.display = ''; $('#finishRow').style.display = '';
+    window.open(authUrl, '_blank', 'noopener');
+    toast('已打开授权页；授权后把地址栏整条 URL 粘回来');
+  } catch (e) { toast(e.message, true); }
+});
+$('#openAuth').addEventListener('click', () => authUrl && window.open(authUrl, '_blank', 'noopener'));
+$('#finishOauth').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/oauth/finish', { method: 'POST', body: {
+      redirect_url: $('#redirectUrl').value.trim(),
+      slug: $('#newSlug').value.trim(),
+      email: $('#newEmail').value.trim(),
+    }});
+    toast(`账号 ${r.slug} 已加入`);
+    $('#finishRow').style.display = 'none'; $('#openAuth').style.display = 'none';
+    $('#redirectUrl').value = ''; $('#newSlug').value = ''; $('#newEmail').value = '';
+    await refresh();
+  } catch (e) { toast(e.message, true); }
+});
+
+// 任务
+$('#submitJob').addEventListener('click', async () => {
+  const argv = $('#jobArgs').value.split(/\s+/).filter(Boolean);
+  try {
+    const r = await api('/api/jobs', { method: 'POST', body: { script: $('#jobScript').value, argv } });
+    toast(`任务 ${r.id} 已入队`);
+    await refresh();
+  } catch (e) { toast(e.message, true); }
+});
+$('#jobRows').addEventListener('click', (e) => {
+  if (e.target.dataset.log) { state.openJob = state.openJob === e.target.dataset.log ? null : e.target.dataset.log; render(state.overview); }
+});
+
+(async function boot() {
+  const s = await api('/api/session');
+  if (!s.configured) { showLogin(); $('#loginErr').textContent = '服务器还没有设置口令（--set-password）'; return; }
+  if (!s.authenticated) { showLogin(); return; }
+  state.authed = true; showLogin(false); await refresh();
+  setInterval(refresh, 3000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+})();
+</script>
+</body>
+</html>

@@ -193,6 +193,11 @@ class Vault:
             raise VaultError(f"解密失败：{name}（密钥不对或密文被改）") from exc
         return json.loads(raw)
 
+    def meta(self, name: str) -> dict[str, Any]:
+        """条目元数据（不含秘密）。不存在时返回空字典。"""
+        entry = self._load()["entries"].get(name)
+        return dict(entry.get("meta") or {}) if entry else {}
+
     def names(self) -> list[str]:
         return sorted(self._load()["entries"])
 

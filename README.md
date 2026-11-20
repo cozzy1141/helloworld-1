@@ -13,6 +13,10 @@ harness/probe_assign.py   # 只读探测 /tun/m/* 分配状态，区分"认证�
 harness/run_remote.py     # 远端执行：分配 -> 跑脚本 -> 回传产物 -> 释放
 harness/cred.py           # 凭证库：AES-256-GCM 逐条加密，替代明文 token.json
 harness/colab_auth.py     # 把 mcp-server-colab-exec 的取 token 路径接到凭证库
+harness/scheduler.py      # 账号调度：过滤/轮转/退避（纯函数，可离线单测）
+harness/remote_runner.py  # 远端原语：给定 token 分配/执行/释放，拆产物
+harness/admin_app.py      # 管理员后台（标准库 http.server）+ harness/admin_ui.html 单页
+docs/ADMIN.md             # 后台的使用、策略、安全边界与运维手册
 tests/test_cred.py        # 凭证库行为测试（含"密钥/密文被动过必须失败"）
 notebooks/00_env_report.ipynb
 notebooks/01_bench_matmul.ipynb
@@ -106,8 +110,28 @@ python3 harness/cred.py rm colab/oauth
 `get_credentials()` 换成「从仓库取 → 过期就刷新 → 刷新结果写回仓库」。
 实测：删掉明文 `token.json` 后整条链路仍能分配 T4 并跑完基准 —— 明文不再需要存在。
 
+## 管理员后台
+
+```bash
+python3 harness/admin_app.py --set-password     # 首次设置口令（scrypt 哈希进凭证库）
+python3 harness/admin_app.py --port 8790        # http://127.0.0.1:8790
+```
+
+三个页面：**账号**（多账号录入/自检/停用/清零）、**调度**（下一个派给谁、每个号被跳过的原因）、
+**任务**（提交 `env_report` / `bench_matmul`，串行跑，产物落 `results/`）。
+
+调度策略：停用 → 占用中 → 退避中 → 最小间隔（30s）逐层过滤；失败少的优先、最久未用次之；
+第 n 次连续失败退避 `60×2^(n-1)` 秒（上限 1 小时），成功清零。
+没号可用时任务直接记 `no_account` 并附上每条的拒绝理由，**不会去申请 runtime 白烧配额**。
+
+安全：口令 scrypt、会话 HMAC 签名 Cookie、写接口要求 `X-Colab-Lab` 头、接口/参数白名单、
+输出里的 token 打码、默认只监听 `127.0.0.1`。细节与运维手册见 [docs/ADMIN.md](docs/ADMIN.md)。
+
 ## 自测
 
 ```bash
-python3 -m unittest discover -s tests -v     # 14 项，覆盖密钥错误/密文篡改/改名/AAD/换密钥/口令模式
+python3 -m unittest discover -s tests -v
+# 48 项：凭证库 14（密钥错/密文篡改/改名/换密钥/口令模式）
+#       调度 16（退避封顶/占用/最小间隔/轮转/排序/状态持久化）
+#       后台 18（未登录/错口令限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码）
 ```

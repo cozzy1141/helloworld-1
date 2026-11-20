@@ -81,3 +81,52 @@ if __name__ == "__main__":
         print(f"vault 取到 token，过期时间 {creds.expiry}，有 refresh_token={bool(creds.refresh_token)}")
     else:
         print(__doc__)
+
+
+# ── 多账号（管理员页面用）─────────────────────────────────────────────────
+# 每个账号一个仓库条目：colab/account/<slug>。明文 token 一律不落盘。
+
+ACCOUNT_PREFIX = "colab/account/"
+
+
+def account_entry(slug: str) -> str:
+    return f"{ACCOUNT_PREFIX}{slug}"
+
+
+def list_account_slugs() -> list[str]:
+    """仓库里已存凭据的账号 slug。"""
+    try:
+        names = Vault().names()
+    except VaultError:
+        return []
+    return [n[len(ACCOUNT_PREFIX):] for n in names if n.startswith(ACCOUNT_PREFIX)]
+
+
+def has_account_token(slug: str) -> bool:
+    return account_entry(slug) in Vault().names()
+
+
+def store_account_token(slug: str, info: dict, meta: dict[str, str] | None = None) -> None:
+    Vault().put(account_entry(slug), info, meta or {})
+
+
+def drop_account_token(slug: str) -> bool:
+    return Vault().delete(account_entry(slug))
+
+
+def get_account_token(slug: str) -> str:
+    """解出该账号的 access token，过期就刷新并把新值写回仓库。"""
+    from google.auth.transport.requests import Request as GoogleRequest
+    from google.oauth2.credentials import Credentials
+    from mcp_server_colab_exec import colab_runtime as cr
+
+    vault = Vault()
+    info = vault.get(account_entry(slug))
+    creds = Credentials.from_authorized_user_info(info, cr.SCOPES)
+    if (creds.expired or not creds.valid) and creds.refresh_token:
+        creds.refresh(GoogleRequest())
+        vault.put(account_entry(slug), json.loads(creds.to_json()),
+                  {"refreshed_at": _now(), "source": "admin-app"})
+    if not creds.token:
+        raise VaultError(f"账号 {slug} 没有可用 token（也没有 refresh_token？）")
+    return creds.token
