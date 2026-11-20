@@ -145,7 +145,8 @@ python3 harness/deploy_cf.py apply --hostname colab.example.com   # 建 tunnel /
 
 ```bash
 python3 -m unittest discover -s tests -v
-# 48 项：凭证库 14（密钥错/密文篡改/改名/换密钥/口令模式）
+# 56 项：凭证库 14（密钥错/密文篡改/改名/换密钥/口令模式）
 #       调度 16（退避封顶/占用/最小间隔/轮转/排序/状态持久化）
-#       后台 18（未登录/错口令限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码）
+#       后台 26（未登录/限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码
+#               + CSP nonce/413/HSTS/空闲过期/滑动续期/按真实 IP 限速/审计/口令下限）
 ```
