@@ -76,6 +76,13 @@ def classify(status: int | None, body: str, has_assignment: bool) -> tuple[str, 
         return "WRONG_HOST", "HTTP 404 HTML — 该 host 上没有这条路径（换 colab.research.google.com）"
     if status == 401 and _is_html(blob):
         return "NO_TOKEN", "HTTP 401 HTML — 路由存在但 token 无效/过期（这是好事：说明路径对）"
+    # 下面两条是实测出来的，不是猜：免费号请求 L4 -> 400 空 HTML；已持 runtime 再请求 -> 412。
+    # 两个响应体都是通用 Google 错误页，不含 quota/entitlement 任何关键词，
+    # 只按关键词匹配的工具会误报成 PROTOCOL_DRIFT（协议漂移）。
+    if status == 412:
+        return "TOO_MANY_ASSIGNMENTS", "HTTP 412 Precondition Failed — 已经有一个 runtime 在占着"
+    if status == 400 and _is_html(blob):
+        return "NOT_ENTITLED", "HTTP 400 空 HTML — 该账号没有这个加速器的资格（免费号请求 L4 即此）"
     if status in (401,):
         return "NO_TOKEN", f"HTTP 401 — token 无效/过期（{blob[:120]}）"
     if status is None:

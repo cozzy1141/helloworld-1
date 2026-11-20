@@ -1,0 +1,78 @@
+{
+  "schema": "colab-lab/bench_matmul/1",
+  "collected_at_utc": "2026-11-20T11:16:00Z",
+  "env": {
+    "hostname": "28d9c41550fc",
+    "torch": "2.14.1+cu130",
+    "cuda": "13.0",
+    "gpu": "Tesla T4",
+    "total_memory_gib": 14.56
+  },
+  "matmul": [
+    {
+      "size": 1024,
+      "dtype": "float16",
+      "best_ms": 0.154,
+      "median_ms": 0.155,
+      "best_tflops": 13.98,
+      "median_tflops": 13.88,
+      "iters": 5
+    },
+    {
+      "size": 2048,
+      "dtype": "float16",
+      "best_ms": 0.882,
+      "median_ms": 0.899,
+      "best_tflops": 19.48,
+      "median_tflops": 19.12,
+      "iters": 5
+    },
+    {
+      "size": 4096,
+      "dtype": "float16",
+      "best_ms": 5.853,
+      "median_ms": 5.854,
+      "best_tflops": 23.48,
+      "median_tflops": 23.48,
+      "iters": 5
+    },
+    {
+      "size": 1024,
+      "dtype": "float32",
+      "best_ms": 0.778,
+      "median_ms": 0.8,
+      "best_tflops": 2.76,
+      "median_tflops": 2.69,
+      "iters": 5
+    },
+    {
+      "size": 2048,
+      "dtype": "float32",
+      "best_ms": 5.405,
+      "median_ms": 5.413,
+      "best_tflops": 3.18,
+      "median_tflops": 3.17,
+      "iters": 5
+    },
+    {
+      "size": 4096,
+      "dtype": "float32",
+      "best_ms": 31.057,
+      "median_ms": 31.791,
+      "best_tflops": 4.43,
+      "median_tflops": 4.32,
+      "iters": 5
+    }
+  ],
+  "bandwidth": {
+    "size_mib": 512,
+    "best_ms": 4.446,
+    "effective_gib_per_s": 241.5
+  },
+  "launch_overhead": {
+    "iters": 200,
+    "total_ms": 2.18,
+    "us_per_launch": 10.92,
+    "first_call_ms": 30.5
+  }
+}

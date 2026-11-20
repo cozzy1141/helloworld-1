@@ -100,9 +100,21 @@ def bench_bandwidth(torch: Any, mib: int = 512, iters: int = 10) -> dict:
 
 
 def bench_launch_overhead(torch: Any, iters: int = 200) -> dict:
-    """kernel 启动延迟：小 kernel 密集场景（数据管道、逐 batch 后处理）的真实瓶颈。"""
+    """kernel 启动延迟：小 kernel 密集场景（数据管道、逐 batch 后处理）的真实瓶颈。
+
+    必须预热。首次调用某个 op 会触发 CUDA kernel module 懒加载，
+    实测在 Colab T4 上代价 ~30-50 ms；不预热把这一次均摊进 200 次循环，
+    会把 8.8 us/launch 测成 270 us/launch（踩过这个坑）。
+    """
     x = torch.zeros(1, device="cuda")
+    t0 = time.perf_counter()
+    x.add_(1.0)
     _sync(torch)
+    first_call_ms = round((time.perf_counter() - t0) * 1e3, 2)
+    for _ in range(20):
+        x.add_(1.0)
+    _sync(torch)
+
     t0 = time.perf_counter()
     for _ in range(iters):
         x.add_(1.0)
@@ -112,6 +124,7 @@ def bench_launch_overhead(torch: Any, iters: int = 200) -> dict:
         "iters": iters,
         "total_ms": round(total * 1e3, 2),
         "us_per_launch": round(total / iters * 1e6, 2),
+        "first_call_ms": first_call_ms,
     }
 
 
@@ -177,7 +190,8 @@ def main() -> int:
     if report["bandwidth"] and "effective_gib_per_s" in report["bandwidth"]:
         print(f"hbm    {report['bandwidth']['effective_gib_per_s']} GiB/s effective copy")
     if report["launch_overhead"]:
-        print(f"launch {report['launch_overhead']['us_per_launch']} us/kernel")
+        lo = report["launch_overhead"]
+        print(f"launch {lo['us_per_launch']} us/kernel (warm)   first-call {lo['first_call_ms']} ms")
     print(f"-> {out}")
     return 0
 
