@@ -104,6 +104,17 @@ def load_token(args: argparse.Namespace) -> str | None:
         return args.token
     if os.environ.get("COLAB_TOKEN"):
         return os.environ["COLAB_TOKEN"]
+    # 优先凭证库：明文 token.json 只是历史遗留，doctor 会提醒删掉
+    try:
+        import colab_auth
+
+        info = colab_auth.load_authorized_user()
+        if info.get("token"):
+            print("[token] 来自凭证库 colab/oauth")
+            return info["token"]
+    except (SystemExit, Exception):  # noqa: BLE001 — 仓库不存在就继续走下面的文件路径
+        pass
+
     path = Path(args.token_file).expanduser()
     if path.is_file():
         try:

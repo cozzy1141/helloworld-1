@@ -16,8 +16,11 @@ import sys
 import time
 from pathlib import Path
 
-from mcp_server_colab_exec.colab_runtime import get_credentials
-from mcp_server_colab_exec.server import _run_on_colab
+import colab_auth  # 先装桥，再 import server：取 token 走 vault，不碰明文文件
+
+colab_auth.install()
+from mcp_server_colab_exec.colab_runtime import get_credentials  # noqa: E402
+from mcp_server_colab_exec.server import _run_on_colab  # noqa: E402
 
 REMOTE_TEMPLATE = """\
 import sys, traceback

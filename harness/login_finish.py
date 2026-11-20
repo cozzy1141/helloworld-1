@@ -54,10 +54,16 @@ def main() -> int:
               "https://myaccount.google.com/permissions 撤销后重来）")
 
     creds.refresh(GoogleRequest())
+
+    # 默认写进凭证库（加密），不再落明文 token.json
+    import colab_auth
+
+    colab_auth.store_authorized_user(json.loads(creds.to_json()), {"account": "oauth-login"})
     cache = Path(state["token_cache"])
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(creds.to_json())
-    cache.chmod(0o600)
+    if "--keep-plaintext" in sys.argv:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(creds.to_json())
+        cache.chmod(0o600)
 
     # 用 tokeninfo 确认是哪个账号、拿到什么 scope —— 避免"授权了另一个号"
     import requests
@@ -67,7 +73,7 @@ def main() -> int:
         params={"access_token": creds.token},
         timeout=20,
     ).json()
-    print("已写入:", cache)
+    print("已写入 vault: colab/oauth")
     print("account:", info.get("email"), "| scopes:", info.get("scope"))
     print("expires_in:", info.get("expires_in"), "s | refresh_token:", bool(creds.refresh_token))
     STATE.unlink(missing_ok=True)

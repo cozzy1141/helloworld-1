@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""把 `mcp-server-colab-exec` 的取 token 路径接到本仓库的凭证库上。
+
+原本它每次 `get_credentials()` 都去读 `~/.config/colab-exec/token.json` 这个
+**明文 refresh_token**。这里把那个函数换掉：从 vault 解出 authorized_user JSON，
+过期就刷新，并把刷新后的结果写回 vault —— 明文文件彻底不需要存在。
+
+用法（在任何调用 mcp-server-colab-exec 的脚本开头）::
+
+    import colab_auth
+    colab_auth.install()
+    from mcp_server_colab_exec.server import _run_on_colab   # 之后走的就是 vault
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from cred import Vault, VaultError  # noqa: E402
+
+ENTRY = "colab/oauth"
+
+
+def load_authorized_user() -> dict:
+    """从 vault 取 authorized_user JSON（含 refresh_token）。"""
+    try:
+        return Vault().get(ENTRY)
+    except VaultError as exc:
+        raise SystemExit(
+            f"{exc}\n先导入一次：\n"
+            f"  python3 harness/cred.py init\n"
+            f"  python3 harness/cred.py put {ENTRY} --from-file <(原 token.json)"
+        ) from exc
+
+
+def store_authorized_user(info: dict, meta: dict[str, str] | None = None) -> None:
+    Vault().put(ENTRY, info, meta or {})
+
+
+def get_credentials():
+    """替代 colab_runtime.get_credentials：vault → Credentials（必要时刷新并回写）。"""
+    from google.auth.transport.requests import Request as GoogleRequest
+    from google.oauth2.credentials import Credentials
+    from mcp_server_colab_exec import colab_runtime as cr
+
+    info = load_authorized_user()
+    creds = Credentials.from_authorized_user_info(info, cr.SCOPES)
+    if (creds.expired or not creds.valid) and creds.refresh_token:
+        creds.refresh(GoogleRequest())
+        fresh = json.loads(creds.to_json())
+        store_authorized_user(fresh, {"refreshed_at": _now(), "source": "vault-bridge"})
+    return creds
+
+
+def _now() -> str:
+    import time
+
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def install() -> None:
+    """打补丁。两个模块都要换：server 若用 from-import 会绑定独立引用。"""
+    from mcp_server_colab_exec import colab_runtime as cr
+
+    cr.get_credentials = get_credentials
+    try:
+        from mcp_server_colab_exec import server as srv
+
+        srv.get_credentials = get_credentials
+    except Exception:  # noqa: BLE001 — 没有 server 模块也不影响直接调 runtime
+        pass
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "check":
+        creds = get_credentials()
+        print(f"vault 取到 token，过期时间 {creds.expiry}，有 refresh_token={bool(creds.refresh_token)}")
+    else:
+        print(__doc__)
