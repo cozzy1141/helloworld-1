@@ -1,0 +1,4 @@
+# harness/*.py 只用 stdlib；torch 在 Colab 预装，本地按需装：
+#   pip install torch --index-url https://download.pytorch.org/whl/cu121   # 有 GPU
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu     # 仅本地开发
+# Colab 侧无需安装任何额外包。
