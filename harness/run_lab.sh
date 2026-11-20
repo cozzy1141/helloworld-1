@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# 一键起 lab 后台 + Cloudflare tunnel。重复运行会先停掉旧进程。
+# 用法： ./harness/run_lab.sh [PORT]     默认 8790
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PORT="${1:-8790}"
+METRICS="${LAB_METRICS_PORT:-20242}"
+LOG_DIR="${LAB_LOG_DIR:-/tmp}"
+
+stop() {  # 只杀本脚本起的进程，模式里带方括号避免 pkill 打到自己
+  pkill -f "[a]dmin_app.py --port ${PORT}" 2>/dev/null || true
+  pkill -f "[c]loudflared tunnel --no-autoupdate --metrics 127.0.0.1:${METRICS}" 2>/dev/null || true
+  sleep 0.5
+}
+
+stop
+nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-cookie \
+      > "${LOG_DIR}/admin.log" 2>&1 &
+echo "admin      pid=$! port=$PORT log=${LOG_DIR}/admin.log"
+
+TOK=$(python3 - <<'PY'
+import sys; sys.path.insert(0, "harness")
+import deploy_cf as d
+tok, acc = d._creds(); api = d.Api(tok)
+t = d.find_tunnel(api, acc, d.TUNNEL_NAME)
+print(api.need("GET", f"/accounts/{acc}/cfd_tunnel/{t['id']}/token")["result"])
+PY
+)
+TUNNEL_TOKEN="$TOK" nohup cloudflared tunnel --no-autoupdate --metrics "127.0.0.1:${METRICS}" run \
+      > "${LOG_DIR}/cloudflared.log" 2>&1 &
+echo "cloudflared pid=$! metrics=127.0.0.1:${METRICS} log=${LOG_DIR}/cloudflared.log"
+
+sleep 6
+curl -s --noproxy '*' --max-time 5 -o /dev/null -w "local  -> %{http_code}\n" "http://127.0.0.1:${PORT}/api/session" || true
+python3 harness/deploy_cf.py status --hostname colab.uglycat.cc --hostname colab.stickland.top || true

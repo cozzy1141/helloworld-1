@@ -17,6 +17,9 @@ harness/scheduler.py      # 账号调度：过滤/轮转/退避（纯函数，�
 harness/remote_runner.py  # 远端原语：给定 token 分配/执行/释放，拆产物
 harness/admin_app.py      # 管理员后台（标准库 http.server）+ harness/admin_ui.html 单页
 docs/ADMIN.md             # 后台的使用、策略、安全边界与运维手册
+docs/DEPLOY.md            # 公网部署：Cloudflare tunnel + DNS + 加固清单
+harness/deploy_cf.py      # Cloudflare tunnel/ingress/DNS 幂等部署（令牌只从凭证库取）
+harness/run_lab.sh        # 一键起 后台 + tunnel
 tests/test_cred.py        # 凭证库行为测试（含"密钥/密文被动过必须失败"）
 notebooks/00_env_report.ipynb
 notebooks/01_bench_matmul.ipynb
@@ -126,6 +129,17 @@ python3 harness/admin_app.py --port 8790        # http://127.0.0.1:8790
 
 安全：口令 scrypt、会话 HMAC 签名 Cookie、写接口要求 `X-Colab-Lab` 头、接口/参数白名单、
 输出里的 token 打码、默认只监听 `127.0.0.1`。细节与运维手册见 [docs/ADMIN.md](docs/ADMIN.md)。
+
+## 挂到公网
+
+```bash
+./harness/run_lab.sh                                   # 后台(127.0.0.1:8790) + cloudflared
+python3 harness/deploy_cf.py apply --hostname colab.example.com   # 建 tunnel / ingress / CNAME
+```
+
+线上端口只监听回环，TLS 由 Cloudflare 终止，入站零端口。加固与运维细节见
+[docs/DEPLOY.md](docs/DEPLOY.md)：HSTS、CSP(nonce)、`Secure` Cookie、4h+45min 空闲会话、
+请求体 64 KiB 上限、socket 超时、`CF-Connecting-IP` 限速、JSONL 审计日志。
 
 ## 自测
 

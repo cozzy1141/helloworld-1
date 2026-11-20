@@ -47,6 +47,9 @@ class AdminHTTPTest(unittest.TestCase):
             probe=lambda token: {"verdict": "AUTH_OK", "reason": "假探针", "entries": 0},
             min_interval_s=0.0, job_timeout=30,
         )
+        self.audit_path = base / "audit.jsonl"
+        self._orig_audit = aa.AUDIT_PATH
+        aa.AUDIT_PATH = self.audit_path
         self.app.auth.set_password(PASSWORD)
         self.httpd = aa.make_server("127.0.0.1", 0, self.app)
         self.port = self.httpd.server_address[1]
@@ -60,18 +63,21 @@ class AdminHTTPTest(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=5)
+        aa.AUDIT_PATH = self._orig_audit
         self._tmp.cleanup()
 
     # —— HTTP 小工具 ——
 
     def req(self, method: str, path: str, body: dict | None = None,
-            csrf: bool = True) -> tuple[int, dict]:
+            csrf: bool = True, headers_ip: str | None = None) -> tuple[int, dict]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         headers = {"Content-Type": "application/json"}
         if csrf:
             headers[aa.CSRF_HEADER] = "1"
         if self.cookie:
             headers["Cookie"] = self.cookie
+        if headers_ip:
+            headers["CF-Connecting-IP"] = headers_ip
         payload = json.dumps(body).encode() if body is not None else None
         conn.request(method, path, body=payload, headers=headers)
         resp = conn.getresponse()
@@ -293,6 +299,100 @@ class AdminHTTPTest(unittest.TestCase):
         done = self.wait_job(job["id"])
         self.assertNotIn("SECRETVALUE", json.dumps(done))
         self.assertIn("ya29.", done["tail"])
+
+    # —— 安全加固 ——
+
+    def test_security_headers_and_csp_nonce(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        body = resp.read().decode()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        csp = hdrs["content-security-policy"]
+        nonce = csp.split("script-src nonce-")[1].split(";")[0]
+        self.assertIn(f'<script nonce="{nonce}">', body, "CSP nonce 必须真的挂在 script 上，否则页面会白屏")
+        self.assertIn(f'<style nonce="{nonce}">', body)
+        self.assertEqual(hdrs["x-frame-options"], "DENY")
+        self.assertEqual(hdrs["referrer-policy"], "no-referrer")
+        self.assertIn("default-src 'none'", csp)
+        self.assertNotIn("python", hdrs.get("server", "").lower(), "别把服务端版本喷出去")
+        self.assertNotIn("secure", hdrs.get("server", "").lower())
+
+    def test_hsts_and_secure_cookie_behind_https_proxy(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        body = json.dumps({"password": PASSWORD}).encode()
+        conn.request("POST", "/api/login", body=body,
+                     headers={"Content-Type": "application/json", "X-Forwarded-Proto": "https"})
+        resp = conn.getresponse()
+        resp.read()
+        cookie = resp.getheader("Set-Cookie")
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        self.assertIn("Secure", cookie, "HTTPS 上 Cookie 必须带 Secure")
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        self.assertIn("max-age=31536000", hdrs["strict-transport-security"])
+
+    def test_body_too_large_rejected(self):
+        self.login()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        payload = json.dumps({"script": "env_report.py", "argv": ["x" * (aa.MAX_BODY_BYTES + 100)]}).encode()
+        conn.request("POST", "/api/jobs", body=payload,
+                     headers={"Content-Type": "application/json", aa.CSRF_HEADER: "1",
+                              "Cookie": self.cookie})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 413)
+
+    def test_trust_proxy_uses_cf_ip_for_lockout(self):
+        self.httpd.RequestHandlerClass.trust_proxy = True
+        for _ in range(aa.LOGIN_MAX_FAILS):
+            self.req("POST", "/api/login", {"password": "nope"}, headers_ip="203.0.113.7")
+        code, _ = self.req("POST", "/api/login", {"password": PASSWORD}, headers_ip="203.0.113.7")
+        self.assertEqual(code, 429, "同一真实 IP 反复失败必须被锁")
+        code, _ = self.req("POST", "/api/login", {"password": PASSWORD}, headers_ip="198.51.100.9")
+        self.assertEqual(code, 200, "另一个真实 IP 不该被连坐（拿不到 CF 头就都是 127.0.0.1，那样会一起锁死）")
+
+    def test_idle_session_rejected(self):
+        self.login()
+        issued = int(time.time()) - aa.SESSION_IDLE_S - 60
+        expires = int(time.time()) + 3600
+        self.cookie = f"{aa.SESSION_COOKIE}={issued}.{expires}.{self.app.auth._sign(issued, expires)}"
+        code, data = self.req("GET", "/api/overview")
+        self.assertEqual(code, 401)
+        self.assertIn("会话已失效", data["error"])
+
+    def test_session_renewed_on_activity(self):
+        self.login()
+        issued = int(time.time()) - aa.SESSION_IDLE_S // 2
+        expires = int(time.time()) + 3600
+        old = f"{issued}.{expires}.{self.app.auth._sign(issued, expires)}"
+        self.cookie = f"{aa.SESSION_COOKIE}={old}"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/api/overview", headers={"Cookie": self.cookie})
+        resp = conn.getresponse()
+        resp.read()
+        new_cookie = resp.getheader("Set-Cookie")
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertIn(f"Max-Age={aa.SESSION_TTL_S}", new_cookie or "")
+        self.assertNotEqual(new_cookie.split(";")[0].split("=")[1], old, "活动中的会话应滑动续期")
+
+    def test_short_password_rejected(self):
+        with self.assertRaises(ValueError):
+            self.app.auth.set_password("short")
+
+    def test_audit_log_records_actions(self):
+        self.login()
+        self.add_account("acc1")
+        self.req("POST", "/api/jobs", {"script": "env_report.py"})
+        self.req("POST", "/api/login", {"password": "bad"})
+        text = self.audit_path.read_text()
+        for event in ("login_ok", "job_submit", "login_fail"):
+            self.assertIn(f'"event": "{event}"', text)
+        self.assertNotIn(PASSWORD, text, "审计日志不能记口令")
 
     def test_static_ui_served(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
