@@ -81,6 +81,25 @@ python3 harness/deploy_cf.py run                                        # 前台
 | 彻底下线 | 删 DNS 记录 + `DELETE /accounts/<acc>/cfd_tunnel/<id>`；本机删 `~/.config/colab-lab` |
 | 怀疑凭据泄漏 | 轮换 Cloudflare 令牌；`cred.py rotate` 换主密钥；Google 侧到 `myaccount.google.com/permissions` 撤销 |
 
+## WAF 放行（踩过的坑）
+
+`uglycat.cc` 上有一条既有规则：非 CN/HK/TW 的请求一律 `managed_challenge`，
+按 hostname 逐个写 `not http.request.full_uri contains "https://x/"` 放行。
+后台是传统 HTML 页面、路径里没有 `/api`，于是被挑战成 **403「Just a moment...」**
+（`/api/*` 反而一直是 200，非常容易误判为"服务正常"）。
+
+`skip` 动作在 Free 档不被授权（错误 20120），所以用改表达式的方式加一个 host 子句：
+
+```bash
+python3 harness/waf_exempt.py list    --host colab.uglycat.cc   # 看规则集现状
+python3 harness/waf_exempt.py apply   --host colab.uglycat.cc   # 放行（先自动备份）
+python3 harness/waf_exempt.py revert  --host colab.uglycat.cc   # 撤销
+python3 harness/waf_exempt.py status  --host colab.uglycat.cc   # / 与 /api/session 都探
+```
+
+备份在 `~/.config/colab-lab/waf-backup/`（0600），只动这一条规则的一个子句，
+别的域名行为不变。`stickland.top` 是另一个 zone，将来上线要单独跑一次。
+
 ## 已知限制
 
 * `run_lab.sh` 用 `setsid nohup` 脱离父进程组（否则父 shell 退出会把常驻进程一起带走），但机器重启仍不会自启。要长期跑就写 systemd user unit（`Restart=always`）。
