@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/proto"
+	"github.com/stickland1101/bridge/internal/sessionlog"
 )
 
 func TestSeqDeduper(t *testing.T) {
@@ -152,5 +153,58 @@ func TestResilientPumpFallbackWhenNoOutput(t *testing.T) {
 	res := p.run(context.Background())
 	if !res.Fallback {
 		t.Fatal("无输出且重连耗尽应 fallback=true")
+	}
+}
+
+// 韧性会话在长连接期间应产生心跳事件，让 dash 能持续看到"运行中"会话。
+// 注入极小 heartbeatEvery 与一个延迟退出的 server，验证 HEARTBEAT 被 emit。
+func TestResilientPumpHeartbeat(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// 读 Hello，回 Welcome，然后保持连接足够久让心跳至少触发几次。
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		conn.WriteMessage(websocket.BinaryMessage, proto.WelcomeFrame(proto.Welcome{
+			SessionID: "hb", ResumeToken: "tok",
+		}))
+		time.Sleep(120 * time.Millisecond)
+	}))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	var mu sync.Mutex
+	hb := 0
+	p := &resilientPump{
+		dial: func(ctx context.Context) (*websocket.Conn, error) {
+			c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			return c, err
+		},
+		stdinBuf:       newStdinBuffer(1 << 20),
+		emit:           func(byte, []byte) {},
+		logf:           func(string, ...any) {},
+		heartbeatEvery: 20 * time.Millisecond,
+		event: func(kind, reason string, fail bool) {
+			if kind == sessionlog.KindHeartbeat {
+				mu.Lock()
+				hb++
+				mu.Unlock()
+			}
+		},
+		cfg: resilientConfig{
+			MaxAttempts: 1, MaxTotalWait: time.Second,
+			BaseDelay: time.Millisecond, MaxDelay: time.Millisecond,
+		},
+	}
+	p.run(context.Background())
+	mu.Lock()
+	got := hb
+	mu.Unlock()
+	if got < 2 {
+		t.Fatalf("长韧性会话应产生 >=2 次心跳, got %d", got)
 	}
 }

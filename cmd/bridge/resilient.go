@@ -90,6 +90,12 @@ type resilientPump struct {
 	// event 记录生命周期事件（断连/重试/恢复），由 shim 注入；nil-safe。
 	event func(kind, reason string, fail bool)
 
+	// heartbeatEvery 是韧性会话心跳间隔；0 表示读 BRIDGE_HEARTBEAT（默认 20s）。
+	// 测试可注入极小值快速验证。心跳让 dash 能持续看到"运行中"的会话：
+	// 韧性模式走本 pump 而非 shim 的普通 pump，若无心跳，长会话的
+	// START/CONNECT 会被 ReadTail 尾部截断挤掉，只剩已结束会话。
+	heartbeatEvery time.Duration
+
 	mu        sync.Mutex
 	sessID    string
 	token     string
@@ -105,6 +111,30 @@ func (p *resilientPump) emitEvent(kind, reason string, fail bool) {
 
 // run 主循环：握手 -> 转发 -> 断线退避重连，直到正常退出、context 取消或判定不可恢复。
 func (p *resilientPump) run(ctx context.Context) resilientResult {
+	// 韧性会话心跳：让 dash 在长会话期间持续看到"运行中"（与 shim 普通
+	// pump 的心跳语义一致）。run 返回时用 defer 收尾，避免测试里 context
+	// 不取消导致 goroutine 泄漏。
+	hbEvery := p.heartbeatEvery
+	if hbEvery == 0 {
+		hbEvery = time.Duration(atoiOr(envOr("BRIDGE_HEARTBEAT", "20"), 20)) * time.Second
+	}
+	if hbEvery > 0 {
+		hbStop := make(chan struct{})
+		defer close(hbStop)
+		go func() {
+			t := time.NewTicker(hbEvery)
+			defer t.Stop()
+			for {
+				select {
+				case <-hbStop:
+					return
+				case <-t.C:
+					p.emitEvent(sessionlog.KindHeartbeat, "", false)
+				}
+			}
+		}()
+	}
+
 	bo := session.NewBackoff(p.cfg.BaseDelay, p.cfg.MaxDelay, 2, time.Now().UnixNano())
 	totalWait := time.Duration(0)
 	attempts := 0

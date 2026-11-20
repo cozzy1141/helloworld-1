@@ -31,6 +31,7 @@ const (
 	KindResume     = "RESUME"     // 重连成功，attach 到原会话
 	KindDisconnect = "DISCONNECT" // 连接中断
 	KindFallback   = "FALLBACK"   // 回落本地 agent
+	KindHeartbeat  = "HEARTBEAT"  // 运行中活动心跳（长会话期间定期写，证明仍活着）
 	KindEnd        = "END"        // 会话结束
 )
 
@@ -162,17 +163,73 @@ func rotate(f *os.File) {
 }
 
 // ReadTail 读取文件最后 max 条有效事件，按时间正序返回。
+//
+// 性能：只从文件尾部读一小块（而非 os.ReadFile 整个文件）。会话事件文件
+// 会持续增长到 8MB 才裁剪，dash 每 5s 采集一次；全量读取会让大文件下 UI
+// 明显变慢。这里用 Seek 从尾部按 64KB 递增读取，凑够 max 条即停。
 func ReadTail(path string, max int) []Event {
 	if path == "" || max <= 0 {
 		return []Event{}
 	}
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return []Event{}
 	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return []Event{}
+	}
+	size := st.Size()
+
+	// 从尾部按块读，直到凑够 max 条有效事件或读到文件头。
+	// 单条事件上限远小于 64KB，按 max 估算需要的字节数并留足冗余。
+	const chunk = 64 << 10
+	want := int64(max) * 512 // 每条预留 512B；心跳/短事件实际小得多
+	if want < chunk {
+		want = chunk
+	}
+	if want > size {
+		want = size
+	}
+
+	var data []byte
+	for {
+		// 读取窗口 [start, size)，长度 want，起始偏移 start=size-want。
+		start := size - want
+		if start < 0 {
+			start = 0
+		}
+		buf := make([]byte, want)
+		if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
+			return []Event{}
+		}
+		data = buf
+		// 丢掉可能不完整的首行（起点不是文件头时）。
+		if start > 0 {
+			if i := bytes.IndexByte(data, '\n'); i >= 0 {
+				data = data[i+1:]
+			} else {
+				data = nil
+			}
+		}
+		// 粗数有效行数，够用就停；不够再往前扩一块。
+		lines := bytes.Count(data, []byte("\n"))
+		if lines >= max || start == 0 {
+			break
+		}
+		if want >= size {
+			break
+		}
+		want += chunk
+		if want > size {
+			want = size
+		}
+	}
+
 	lines := bytes.Split(data, []byte("\n"))
 	out := make([]Event, 0, max)
-	// 从后往前扫，凑够 max 条。
 	for i := len(lines) - 1; i >= 0 && len(out) < max; i-- {
 		line := bytes.TrimSpace(lines[i])
 		if len(line) == 0 {
@@ -193,33 +250,40 @@ func ReadTail(path string, max int) []Event {
 
 // Session 是一次会话（按 ID 聚合）的生命周期视图。
 type Session struct {
-	ID       string  `json:"id"`
-	Start    int64   `json:"start"`
-	End      int64   `json:"end"`
-	Backend  string  `json:"backend"`
-	Cwd      string  `json:"cwd"`
-	Code     int     `json:"code"`
-	Retries  int     `json:"retries"`
-	FellBack bool    `json:"fell_back"`
-	State    string  `json:"state"` // running | success | failed | fallback
-	Fail     bool    `json:"fail"`
-	Reason   string  `json:"reason"`
-	Events   []Event `json:"events"`
+	ID         string  `json:"id"`
+	Start      int64   `json:"start"`
+	End        int64   `json:"end"`
+	LastActive int64   `json:"last_active"` // 最近一次活动（心跳/事件）时间，运行中会话据此判断存活
+	DurationS  int64   `json:"duration_s"`  // 已持续秒数：结束时为 End-Start，运行中取近似
+	Backend    string  `json:"backend"`
+	Cwd        string  `json:"cwd"`
+	Code       int     `json:"code"`
+	Retries    int     `json:"retries"`
+	FellBack   bool    `json:"fell_back"`
+	State      string  `json:"state"` // running | success | failed | fallback
+	Fail       bool    `json:"fail"`
+	Reason     string  `json:"reason"`
+	Events     []Event `json:"events"`
 }
 
-// BuildSessions 把事件按会话 ID 聚合成生命周期视图，按开始时间倒序。
+// BuildSessions 把事件按会话 ID 聚合成生命周期视图。
+// 排序：运行中会话（有心跳、无 END）置顶，其余按开始时间倒序。
 func BuildSessions(events []Event) []Session {
 	byID := make(map[string]*Session)
 	var order []string
 	for _, e := range events {
 		s, ok := byID[e.ID]
 		if !ok {
-			s = &Session{ID: e.ID, Start: e.TS, State: "running"}
+			s = &Session{ID: e.ID, Start: e.TS, LastActive: e.TS, State: "running"}
 			byID[e.ID] = s
 			order = append(order, e.ID)
 		}
 		if s.Start == 0 || e.TS < s.Start {
 			s.Start = e.TS
+		}
+		// 最近活动取最大时间戳（事件已按正序遍历）。心跳也据此刷新存活时间。
+		if e.TS > s.LastActive {
+			s.LastActive = e.TS
 		}
 		if e.Backend != "" {
 			s.Backend = e.Backend
@@ -229,6 +293,8 @@ func BuildSessions(events []Event) []Session {
 		}
 		s.Events = append(s.Events, e)
 		switch e.Kind {
+		case KindHeartbeat:
+			// 心跳本身不改变状态，只刷新 LastActive（上面已做）。
 		case KindRetry:
 			s.Retries++
 		case KindFallback:
@@ -242,6 +308,7 @@ func BuildSessions(events []Event) []Session {
 			}
 		case KindEnd:
 			s.End = e.TS
+			s.LastActive = e.TS
 			s.Code = e.Code
 			if e.Fail || e.Code != 0 {
 				s.Fail = true
@@ -256,9 +323,25 @@ func BuildSessions(events []Event) []Session {
 	}
 	sessions := make([]Session, 0, len(byID))
 	for _, id := range order {
-		sessions = append(sessions, *byID[id])
+		s := byID[id]
+		// 持续秒数：结束会话取 End-Start；运行中会话取 LastActive-Start。
+		end := s.End
+		if end == 0 {
+			end = s.LastActive
+		}
+		if end > s.Start {
+			s.DurationS = end - s.Start
+		}
+		sessions = append(sessions, *s)
 	}
-	sort.SliceStable(sessions, func(i, j int) bool { return sessions[i].Start > sessions[j].Start })
+	sort.SliceStable(sessions, func(i, j int) bool {
+		ri := sessions[i].State == "running"
+		rj := sessions[j].State == "running"
+		if ri != rj {
+			return ri // 运行中置顶
+		}
+		return sessions[i].Start > sessions[j].Start
+	})
 	return sessions
 }
 
@@ -300,6 +383,8 @@ func KindLabel(kind string) string {
 		return "断连"
 	case KindFallback:
 		return "回落本地"
+	case KindHeartbeat:
+		return "活动"
 	case KindEnd:
 		return "结束"
 	}

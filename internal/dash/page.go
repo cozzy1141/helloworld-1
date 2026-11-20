@@ -862,6 +862,12 @@ body.modal-open .content{overflow:hidden}
 .tl-when{color:var(--muted);font-variant-numeric:tabular-nums;font-size:11px}
 .tl-reason{color:var(--muted);font-size:11px;overflow-wrap:anywhere}
 .sess-foot{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);color:var(--muted);font-size:11px}
+.sess-running{border-color:var(--info);box-shadow:0 0 0 1px var(--info-soft)}
+.sess-running .sess-card-head{background:var(--info-soft)}
+.dot.pulse{animation:sessPulse 1.6s ease-in-out infinite}
+@keyframes sessPulse{0%,100%{opacity:1}50%{opacity:.35}}
+.tl-muted{color:var(--muted)}
+.tl-live{color:var(--info);font-weight:600}
 .fail-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:12px}
 .fail-toolbar label{color:var(--muted);font-size:12px;display:inline-flex;align-items:center;gap:6px}
 .filter-chip{padding:3px 10px;border:1px solid var(--control-border);border-radius:999px;font-size:11px;color:var(--muted);cursor:pointer}
@@ -1383,7 +1389,11 @@ body.modal-open .content{overflow:hidden}
     if(badNames.length) caption='<span class="bad">'+esc(badNames.join('、'))+' 离线</span> · '+caption;
     sub.innerHTML=caption;
 
-    setFact('Jobs',maxJobs?(act+' / '+maxJobs):'—',maxJobs?('占用 '+Math.round(jobPct)+'%'):'未设置上限',maxJobs?tone(jobPct):'');
+    var queuedN=Number((st&&st.queue&&st.queue.queued_n)||0);
+    var runningQ=Number((st&&st.queue&&st.queue.running_n)||0);
+    var jobSub=maxJobs?('占用 '+Math.round(jobPct)+'%'+(queuedN?' · 排队 '+queuedN:'')):
+      (queuedN?('排队 '+queuedN+(runningQ?' · 运行 '+runningQ:'')):'未设置上限');
+    setFact('Jobs',maxJobs?(act+' / '+maxJobs):'—',jobSub,(maxJobs||queuedN)?tone(queuedN?Math.min(100,jobPct+queuedN*20):jobPct):'');
     setFact('Sess',maxSess?(sess+' / '+maxSess):'—',maxSess?('占用 '+Math.round(sessPct)+'%'):'未设置上限',maxSess?tone(sessPct):'');
     setFact('Mem',live.length?(Math.round(memAvg)+'%'):'—',
       live.length?(memWorstName?'峰值 '+memWorstName+' '+Math.round(memWorst)+'%':'峰值 —'):'等待画像',
@@ -1696,15 +1706,17 @@ body.modal-open .content{overflow:hidden}
   /* ---------- 会话生命周期 ---------- */
   var sessFilter='all', failFilter='all';
   var stateLabel={success:'成功',failed:'失败',fallback:'回落本地',running:'运行中'};
-  var kindTone={START:'info',ROUTE:'info',CONNECT:'info',RESUME:'ok',RETRY:'warn',DISCONNECT:'err',FALLBACK:'err',END:'ok'};
+  var kindTone={START:'info',ROUTE:'info',CONNECT:'info',RESUME:'ok',RETRY:'warn',DISCONNECT:'err',FALLBACK:'err',HEARTBEAT:'info',END:'ok'};
   var sessCache=[], failCache=[];
 
   function sessCard(s){
-    var tone=s.state==='success'?'ok':s.state==='failed'?'err':s.state==='fallback'?'warn':'info';
-    var when=s.end?fmtTime(s.end):fmtTime(s.start);
+    var running=s.state==='running';
+    var tone=running?'info':s.state==='success'?'ok':s.state==='failed'?'err':'warn';
+    // 心跳不在时间线里逐条刷屏，改为卡片头/脚的"活跃"摘要。
+    var events=(s.events||[]).filter(function(e){return e.kind!=='HEARTBEAT'});
     var head='<div class="sess-card-head"><span class="sid">#'+esc(sessionlogShort(s.id))+'</span>'+
-      '<span class="state-pill state-'+esc(s.state)+'"><span class="dot '+tone+'"></span>'+esc(stateLabel[s.state]||s.state)+'</span></div>';
-    var tl=(s.events||[]).map(function(e){
+      '<span class="state-pill state-'+esc(s.state)+'"><span class="dot '+tone+(running?' pulse':'')+'"></span>'+esc(stateLabel[s.state]||s.state)+'</span></div>';
+    var tl=events.map(function(e){
       var t=kindTone[e.kind]||(e.fail?'err':'info');
       var detail=e.backend?esc(e.backend):'';
       if(e.code) detail+=(detail?' · ':'')+'code '+esc(e.code);
@@ -1714,12 +1726,16 @@ body.modal-open .content{overflow:hidden}
         '<span class="tl-when">'+fmtTime(e.ts)+(e.ms!=null?' (+'+dur(e.ms/1000)+')':'')+'</span>'+
         (detail?'<span class="tl-reason">'+detail+'</span>':'')+'</span></li>';
     }).join('');
-    var foot='<div class="sess-foot">'+
-      (s.backend?'<span>后端 <b>'+esc(s.backend)+'</b></span>':'')+
-      (s.cwd?'<span>'+esc(s.cwd)+'</span>':'')+
-      (s.retries?'<span>重试 '+esc(s.retries)+' 次</span>':'')+
-      '<span>开始 '+fmtTime(s.start)+'</span></div>';
-    return '<article class="card sess-card">'+head+'<div class="sess-card-body">'+
+    if(!tl) tl='<li class="tl-item"><span class="tl-body tl-muted">'+(running?'已连接，等待会话事件…':'无事件')+'</span></li>';
+    var bits=[];
+    if(s.backend) bits.push('<span>后端 <b>'+esc(s.backend)+'</b></span>');
+    if(s.cwd) bits.push('<span>'+esc(s.cwd)+'</span>');
+    if(s.retries) bits.push('<span>重试 '+esc(s.retries)+' 次</span>');
+    if(s.duration_s!=null&&s.duration_s>0) bits.push('<span>持续 '+dur(s.duration_s)+'</span>');
+    if(running&&s.last_active) bits.push('<span class="tl-live">活跃 '+fmtTime(s.last_active)+'</span>');
+    bits.push('<span>开始 '+fmtTime(s.start)+'</span>');
+    var foot='<div class="sess-foot">'+bits.join('')+'</div>';
+    return '<article class="card sess-card'+(running?' sess-running':'')+'">'+head+'<div class="sess-card-body">'+
       '<ul class="timeline">'+tl+'</ul>'+foot+'</div></article>';
   }
 
@@ -1739,7 +1755,9 @@ body.modal-open .content{overflow:hidden}
       var r=await fetch('api/sessions?n='+n,{cache:'no-store'});
       var j=await r.json();
       sessCache=(j&&j.sessions)||[];
-      $('#sesssub').textContent=sessCache.length+' 个会话'+(j&&j.err?' · '+esc(j.err):'');
+      var runningN=sessCache.filter(function(s){return s.state==='running'}).length;
+      var sub=sessCache.length+' 个会话'+(runningN?' · '+runningN+' 个运行中':'')+(j&&j.err?' · '+esc(j.err):'');
+      $('#sesssub').textContent=sub;
       renderSessions();
     }catch(e){box.innerHTML='<div class="empty-state"><strong>加载失败</strong><p>'+esc(e&&e.message?e.message:'网络错误')+'</p></div>'}
   }
@@ -1776,7 +1794,7 @@ body.modal-open .content{overflow:hidden}
 
   // 事件类型标签（与后端 sessionlog.KindLabel 对齐）。
   function sessionlogKindLabel(k){
-    return ({START:'启动',ROUTE:'分流',CONNECT:'连接',RESUME:'恢复',RETRY:'重试',DISCONNECT:'断连',FALLBACK:'回落本地',END:'结束'})[k]||k;
+    return ({START:'启动',ROUTE:'分流',CONNECT:'连接',RESUME:'恢复',RETRY:'重试',DISCONNECT:'断连',FALLBACK:'回落本地',HEARTBEAT:'活动',END:'结束'})[k]||k;
   }
   function sessionlogShort(id){return id?String(id).slice(0,12):'—'}
 

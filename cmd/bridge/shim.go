@@ -555,6 +555,8 @@ func pump(conn *websocket.Conn, stdinBuf *stdinBuffer, logf *logger) int {
 	// 边缘代理 / LB 常会掐掉长时间静默的 WS。
 	// pi 的 RPC 在思考阶段可能几十秒没有帧，因此定时 ping 保活。
 	// WriteControl 与 WriteMessage 并发安全，不用抢 wmu。
+	// 同时定期写会话活动心跳：让 dash 的会话视图能实时看到"运行中"的
+	// 长会话（否则 START/CONNECT 会被尾部截断挤掉，只剩已结束会话）。
 	pingStop := make(chan struct{})
 	defer close(pingStop)
 	go func() {
@@ -575,6 +577,27 @@ func pump(conn *websocket.Conn, stdinBuf *stdinBuffer, logf *logger) int {
 			}
 		}
 	}()
+
+	// 会话活动心跳：长会话期间定期落一条事件，让 dash 能把"运行中"的
+	// 会话持续显示在视图里。默认 20s，0 关闭。独立 ticker，避免与 WS
+	// ping 间隔耦合；pump 退出时由 hbStop 收尾。
+	hbEvery := atoiOr(envOr("BRIDGE_HEARTBEAT", "20"), 20)
+	if hbEvery > 0 {
+		hbStop := make(chan struct{})
+		defer close(hbStop)
+		go func() {
+			t := time.NewTicker(time.Duration(hbEvery) * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-hbStop:
+					return
+				case <-t.C:
+					logf.event(sessionlog.KindHeartbeat, "", "", 0, false)
+				}
+			}
+		}()
+	}
 
 	var wmu sync.Mutex
 	write := func(b []byte) error {
