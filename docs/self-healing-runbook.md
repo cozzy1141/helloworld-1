@@ -91,6 +91,13 @@ bash deploy/probe/health-probe.sh --json
 | ACP 误杀长任务 | 任务丢失 | 不会发生（12h 阈值） |
 | 机器被 idle 关 | 人工开机 | 不会再发生（ecs-idle 已移除） |
 
+## radar.stickland.top HTTPS（2026-11-20 补齐）
+
+- 此前 443 会串到 `code` 的证书；已用 certbot `--webroot` 签发独立证书（有效期至 2027-02-18，`certbot.timer` 自动续期，dry-run 通过）。
+- 80 server 加了 `location ^~ /.well-known/acme-challenge/` + `auth_basic off` 豁免，让 HTTP-01 验证穿过 basic auth；其余路径 301 跳 HTTPS。
+- 443 server 复用 basic auth（`$radar_basic_realm`）与 bearer map，反代 `127.0.0.1:8788`。
+- 该站点不纳入 config-guard 黄金副本（独立业务，避免耦合）。变更前配置备份在控制面 `/root/radar-https-backup-*/`。
+
 ## 排障分层
 
 `curl` 首页 → 502 查应用层；200 但 lost 查会话层（ACP idle sweep / `session end code=137`）；只有页面能开且 relay 异常才查隧道。
