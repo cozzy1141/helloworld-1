@@ -83,6 +83,6 @@ python3 harness/deploy_cf.py run                                        # 前台
 
 ## 已知限制
 
-* `run_lab.sh` 是 `nohup`，机器重启不会自启。要长期跑就写 systemd user unit（`Restart=always`）。
+* `run_lab.sh` 用 `setsid nohup` 脱离父进程组（否则父 shell 退出会把常驻进程一起带走），但机器重启仍不会自启。要长期跑就写 systemd user unit（`Restart=always`）。
 * 访问日志只有审计事件，没有逐请求访问日志 —— 要看流量去 Cloudflare 面板。
 * 后台仍是单 worker 串行任务队列；这和公网暴露无关，是免费档的约束。

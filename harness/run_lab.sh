@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 一键起 lab 后台 + Cloudflare tunnel。重复运行会先停掉旧进程。
+# setsid 是必须的：否则父 shell 的进程组被回收时会把这两个常驻进程一起带走。
 # 用法： ./harness/run_lab.sh [PORT]     默认 8790
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -14,7 +15,7 @@ stop() {  # 只杀本脚本起的进程，模式里带方括号避免 pkill 打�
 }
 
 stop
-nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-cookie \
+setsid nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-cookie \
       > "${LOG_DIR}/admin.log" 2>&1 &
 echo "admin      pid=$! port=$PORT log=${LOG_DIR}/admin.log"
 
@@ -26,7 +27,7 @@ t = d.find_tunnel(api, acc, d.TUNNEL_NAME)
 print(api.need("GET", f"/accounts/{acc}/cfd_tunnel/{t['id']}/token")["result"])
 PY
 )
-TUNNEL_TOKEN="$TOK" nohup cloudflared tunnel --no-autoupdate --metrics "127.0.0.1:${METRICS}" run \
+TUNNEL_TOKEN="$TOK" setsid nohup cloudflared tunnel --no-autoupdate --metrics "127.0.0.1:${METRICS}" run \
       > "${LOG_DIR}/cloudflared.log" 2>&1 &
 echo "cloudflared pid=$! metrics=127.0.0.1:${METRICS} log=${LOG_DIR}/cloudflared.log"
 
