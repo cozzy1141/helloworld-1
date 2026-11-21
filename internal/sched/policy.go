@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Mode 是调度总开关。
@@ -70,12 +71,41 @@ type RemotePolicy struct {
 	EstMB map[string]int64 `json:"est_mb"`
 }
 
+// AffinityPolicy 是“会话上次在哪个执行端”的持久记忆策略。
+//
+// 它不迁移正在运行的进程，只影响下次新建/接续的选路；默认开启、软约束：
+// 目标执行端暂时不可用时先等 wait_s，仍不可用则回默认选路（通常是本地），
+// 并把原因写进事件。strict=true 时宁可失败也不悄悄换地方。
+type AffinityPolicy struct {
+	Enabled    *bool `json:"enabled"`
+	TTLHours   int   `json:"ttl_hours"`
+	MaxEntries int   `json:"max_entries"`
+	WaitS      int   `json:"wait_s"`
+	Strict     *bool `json:"strict"`
+}
+
+// IsEnabled 默认开启。
+func (p AffinityPolicy) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
+
+// IsStrict 默认软约束。
+func (p AffinityPolicy) IsStrict() bool { return p.Strict != nil && *p.Strict }
+
+// TTL 返回记录有效期。normalize 会把配置里的缺省/非正数填成 168h；
+// <=0 只在直接构造 Policy（测试/内部）时表示不过期。
+func (p AffinityPolicy) TTL() time.Duration {
+	if p.TTLHours <= 0 {
+		return 0
+	}
+	return time.Duration(p.TTLHours) * time.Hour
+}
+
 // Policy 是 sched.json 的全部内容。
 type Policy struct {
-	Mode   string                 `json:"mode"`
-	Local  LocalPolicy            `json:"local"`
-	Remote RemotePolicy           `json:"remote"`
-	Agents map[string]AgentPolicy `json:"agents"`
+	Mode     string                 `json:"mode"`
+	Local    LocalPolicy            `json:"local"`
+	Remote   RemotePolicy           `json:"remote"`
+	Affinity AffinityPolicy         `json:"affinity"`
+	Agents   map[string]AgentPolicy `json:"agents"`
 }
 
 // DefaultPath 返回策略文件路径（BRIDGE_SCHED 可覆盖）。
@@ -112,6 +142,13 @@ func DefaultPolicy() Policy {
 			MaxLoadPerCPU: 1.0,
 			QueueWaitS:    30,
 			EstMB:         map[string]int64{"claude": 300, "pi": 200, "default": 300},
+		},
+		Affinity: AffinityPolicy{
+			Enabled:    boolPtr(true),
+			TTLHours:   168, // 7 天：跨 codeg 重启/周末回来仍能接上
+			MaxEntries: 2000,
+			WaitS:      15,
+			Strict:     boolPtr(false),
 		},
 		Agents: map[string]AgentPolicy{
 			"claude":  {Home: "local", Spill: "remote", RemoteMode: "autonomous"},
@@ -190,6 +227,30 @@ func (p *Policy) normalize() {
 	}
 	if p.Remote.EstMB == nil {
 		p.Remote.EstMB = map[string]int64{}
+	}
+	if p.Affinity.Enabled == nil {
+		p.Affinity.Enabled = boolPtr(true)
+	}
+	if p.Affinity.TTLHours < 0 {
+		p.Affinity.TTLHours = 0
+	}
+	if p.Affinity.TTLHours == 0 {
+		p.Affinity.TTLHours = 168
+	}
+	if p.Affinity.MaxEntries < 0 {
+		p.Affinity.MaxEntries = 0
+	}
+	if p.Affinity.MaxEntries == 0 {
+		p.Affinity.MaxEntries = 2000
+	}
+	if p.Affinity.WaitS < 0 {
+		p.Affinity.WaitS = 0
+	}
+	if p.Affinity.WaitS == 0 {
+		p.Affinity.WaitS = 15
+	}
+	if p.Affinity.Strict == nil {
+		p.Affinity.Strict = boolPtr(false)
 	}
 	if p.Agents == nil {
 		p.Agents = map[string]AgentPolicy{}

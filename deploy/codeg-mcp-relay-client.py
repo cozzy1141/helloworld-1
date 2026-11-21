@@ -114,7 +114,8 @@ def main():
     except Exception as e:
         sys.stderr.write("codeg-mcp-relay: cannot read secret: %s\n" % e)
         return 1
-    header = json.dumps({"secret": secret, "args": sys.argv[1:]},
+    header = json.dumps({"secret": secret, "args": sys.argv[1:],
+                         "cwd": os.getcwd(), "home": os.path.expanduser("~")},
                         separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
     conn = None
     init_buf = b""

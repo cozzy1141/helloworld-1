@@ -48,7 +48,10 @@ func testCandidate(name string, memAvail, memHigh, memWorking int64) Candidate {
 
 func newTestManager(t *testing.T, p Policy, u LocalUsage) (*Manager, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "leases.json")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "leases.json")
+	// 隔离真实状态：测试永远不能读写 $HOME 下的 affinity.json。
+	t.Setenv("BRIDGE_AFFINITY", filepath.Join(dir, "affinity.json"))
 	m := NewManager(p, OpenStore(path))
 	m.Usage = func() LocalUsage { return u }
 	return m, path

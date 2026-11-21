@@ -9,28 +9,45 @@
 | 层 | 状态 | 手段 | 恢复目标 |
 |---|---|---|---|
 | 一、消除根因 | ✅ 已完成 | wss/443 + 绑回环、移除 ecs-idle、ACP 阈值 43200s | 已知三个雷已拆除 |
-| 二、自愈 | ✅ 本手册部署 | 三个看门狗（codeg / 隧道 / 配置漂移） | 服务被停 ≤30s、配置漂移 ≤10min 自愈 |
+| 二、自愈 | ✅ 本手册部署 | 两个看门狗（隧道 / 配置漂移） | 隧道掉线 ≤60s、配置漂移 ≤10min 自愈 |
 | 三、变更流程 | ✅ 本手册部署 | 统一变更脚本 + 维护 flag | 杜绝「stop 完忘了 start」 |
 | 四、可观测 | ✅ 本手册部署 | 健康探针 + webhook 告警 | 异常 30s 内推送，不再最后一个知道 |
 
-## 三个看门狗
+## 两个看门狗
 
-### ① codeg-watchdog（控制面，每 30s）
-- 探测 `http://127.0.0.1:3080/hello`，非 200 且无维护 flag → `systemctl restart codeg.service`。
-- **为什么 systemd `Restart=always` 不够**：它救不了 `systemctl stop`——人为 stop 后不会自动起来。只有外部看门狗能兜住。
-- 单元：`codeg-watchdog.service` + `codeg-watchdog.timer`（`OnUnitActiveSec=30s`）。
+> **2026-11-21 移除 codeg-watchdog**：它的健康探测在 codeg GC/内存高压时会偶发失败，
+> 一旦触发 `systemctl restart codeg` 就会杀掉全部在途 ACP 会话（对话断流、UI 停在
+> Prompting），一天内误杀过十余次任务。codeg 进程崩溃仍由 systemd `Restart=always`
+> 兜底；只有「人工 stop 后忘了 start」不再自动恢复，因此 stop/restart 必须走
+> `deploy/safe-change.sh`（见下文第三层）。
 
-### ② tunnel-watchdog（执行端，每 30s）
+### ① tunnel-watchdog（执行端，每 30s）
 - 查 `https://code.stickland.top/v1/agents` 是否含 `name=agent`；连续 2 次（约 60s）查不到 → `systemctl restart bridge-runner.service`。
 - **为什么 bridge 自身重连不够**：它的重连只管网络抖动，管不了配置被改错（如 `BRIDGE_RELAY_URL` 被写回错误的 `wss://IP:18880`）——那种情况进程活着但永远连不上。
 - 连续失败阈值避免单次网络抖动误重启。单元：`tunnel-watchdog.{service,timer}`。
 
-### ③ config-guard（控制面，每 10min）
+### ② config-guard（控制面，每 10min）
 - 校验两项「正确值」：
   1. `/etc/bridge/relay.env` 含 `RELAY_LISTEN=127.0.0.1:18880`（绝不外网监听）
   2. `/etc/nginx/sites-available/code.stickland.top` 含 `listen 443 ssl` 和 `/v1/tunnel/register`
 - 漂移则从 `/opt/canonical/` 黄金副本恢复；nginx 变更先 `nginx -t` 校验再 reload。
 - **直接堵住「用旧快照回滚冲掉 443 入口」的风险**。单元：`config-guard.{service,timer}`。
+
+### 已部署机器上的 codeg-watchdog 清理
+
+仓库中的脚本与单元已删除；旧机器上如仍装着，执行（或直接重跑上面的 `install.sh --role control`，安装器会自动清理）：
+
+```bash
+sudo systemctl disable --now codeg-watchdog.timer
+sudo rm -f /etc/systemd/system/codeg-watchdog.service \
+           /etc/systemd/system/codeg-watchdog.timer \
+           /etc/systemd/system/timers.target.wants/codeg-watchdog.timer \
+           /usr/local/bin/codeg-watchdog \
+           /run/codeg-watchdog.fails
+sudo systemctl daemon-reload
+```
+
+确认只剩两个 timer：`systemctl list-timers | grep -E 'watchdog|config-guard'`。
 
 ## 黄金副本与密钥边界
 
@@ -55,11 +72,11 @@ sudo bash deploy/watchdog/install.sh --role agent
 ## 验证（部署后立即做）
 
 ```bash
-systemctl list-timers | grep -E 'watchdog|config-guard'     # 三个 timer 都在
-systemctl status codeg-watchdog.timer config-guard.timer    # 控制面
+systemctl list-timers | grep -E 'watchdog|config-guard'     # 两个 timer：控制面 config-guard + 执行端 tunnel-watchdog
+systemctl status config-guard.timer                         # 控制面
 systemctl status tunnel-watchdog.timer                      # 执行端
 # 手动触发一次，看日志（健康时应「无动作」）
-sudo systemctl start codeg-watchdog.service && journalctl -t codeg-watchdog -n 5
+sudo systemctl start config-guard.service && journalctl -t config-guard -n 5
 # 探针输出
 bash deploy/probe/health-probe.sh --json
 ```
@@ -70,7 +87,7 @@ bash deploy/probe/health-probe.sh --json
    ```bash
    sudo bash deploy/safe-change.sh -- <你的变更命令>
    ```
-   它会在变更前 `touch /run/codeg-maintenance`（看门狗跳过），退出时必 start codeg、清 flag、健康检查。
+   它会在变更前 `touch /run/codeg-maintenance`（config-guard 跳过），退出时必 start codeg、清 flag、健康检查。codeg 现在没有外部看门狗兜底，这个 `trap` 是「stop 完忘了 start」的最后一道保险。
 2. **回滚必须用当时快照** `pre-restore-current/`，不要用 06:09 的旧 nginx 快照（会冲掉 443 隧道块）。
 3. 真要停服时，维护 flag 让 UI 显示「升级中」而非 `Connection lost`。
 
@@ -85,7 +102,8 @@ bash deploy/probe/health-probe.sh --json
 
 | 故障 | 改造前 | 改造后 |
 |---|---|---|
-| 服务被 stop | 人工介入 | ≤30s 自动拉起 |
+| codeg 进程崩溃 | 人工介入 | systemd `Restart=always` ≤3s 拉起 |
+| codeg 被人工 stop | 人工介入 | 仍为人工（必须走 `safe-change.sh` 兜底） |
 | 隧道配置被改错 | 人工排查 20min | ≤60s 重启自愈 |
 | nginx 443 被旧快照冲掉 | 人工排查 | ≤10min 自动纠回 |
 | ACP 误杀长任务 | 任务丢失 | 不会发生（12h 阈值） |

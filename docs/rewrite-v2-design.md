@@ -201,6 +201,38 @@ v2 **只新增**：`GET /v1/fs/file`（单文件读取）与 health 里的能力
 - **明确边界**：规则只影响下一次接续/新建。正在运行的进程不迁移（进程状态搬不走）；
   UI 上直接写明这一点。
 
+#### 4.6.1 持久 affinity（自动落点记忆）
+
+放置规则只表达**用户显式意图**；调度器还需要记住"这条会话上次实际在哪个执行端跑"。
+codeg 重启会杀掉每个会话的 shim，`leases.json` 里的 PID 随之失效（`decide.go` 的
+活租约入口要求 `pidAlive`，远端租约的 10 分钟 TTL 对 affinity 实际上不起作用）。
+没有这层记忆时，resume 会按默认排序把会话拉回本地，执行端上的会话文件/transcript
+就再也接不上了。
+
+- **文件**：`affinity.json` 与 `leases.json` 同目录（受 `BRIDGE_LEASES` 影响；
+  `BRIDGE_AFFINITY` 可覆盖），0600、原子写、独立 flock。默认路径
+  `~/.local/state/bridge/affinity.json`。不与 leases 共用锁，**任何路径都不得嵌套持锁**。
+- **记录**：`key`（仅 `sid:`）、agent、backend、cwd、时间戳；`session_id/resume_token`
+  为将来的跨 shim 原地 attach 预留，v1 不写。TTL 默认 7 天，最多 2000 条。
+- **优先级**：活租约（进程还在，不能迁移）> 显式 placement pin > 持久 affinity > 默认排序。
+  用户 pin 到 `local`、后端从 `backends.json` 移除、或后端不再声明该 agent 时删除记录。
+- **软约束**：affinity 指向的后端配置着但暂时离线/饱和时先排队 `affinity.wait_s`
+  （默认 15s），仍不可用则回默认选路（通常是本地）并记一条 `FALLBACK` 事件。
+  `affinity.strict=true` 时改为明确失败。自动回落本地**不删除**记录，下次执行端恢复
+  仍优先回去；只有显式 pin 到本地或 `bridge sched forget <key>` 才遗忘。
+- **只在 enforce 模式写**；observe 只读预测。`bridge sched affinity` 可查看，
+  `bridge sched clear <key>` 同时清租约与亲和，`bridge sched gc` 清理过期/超量记录。
+- **cwd 键不参与 affinity**：同一目录下多条会话共享 `cwd:<path>`，拿它恢复执行端
+  身份会把 A 的会话喂给 B；只有拿到稳定 `sid:` 的会话才恢复落点。
+
+**上下文恢复的边界**：执行端 `-session-detach-grace` 目前默认 0，shim 断开即回收
+进程；因此 affinity 保证的是"回到同一个执行端、用执行端上的会话文件/transcript
+续上"，不是"原地接回同一个进程"。跨 shim 原地 attach 需要同时持久化输入/输出游标、
+调整关停时的 `Ctrl.Close` 语义并打开 grace，留待下一期。claude 的远端 resume 由
+wrapper 在 `push-session` 把 transcript 推送到执行端成功后才放行，否则本地恢复；
+该脚本目前只面向单个执行端，多执行端配置下 affinity 模式默认保持本地
+（`BRIDGE_CLAUDE_ALLOW_RESUME_REMOTE=1` 可显式放开）。
+
 ### 4.7 文件通道
 
 - 新增 `GET /v1/fs/file?path=&offset=`：直接流式返回单个文件（上限 64MB），`offset` 支持增量拉取 JSONL。
@@ -232,6 +264,11 @@ v2 **只新增**：`GET /v1/fs/file`（单文件读取）与 health 里的能力
 | 旧 shim + 新执行端 | 旧会话帧序列，字节级一致 |
 
 回滚 = 换回旧二进制并重启对应服务，无状态迁移、无数据格式变化。
+
+例外：`affinity.json` 是新增文件，旧二进制既不读也不写。降级后已记录的会话仍会按
+旧逻辑选路，但 `bridge sched clear` 不会清掉亲和；需要时手工删除该文件，或在
+`sched.json` 里设 `"affinity":{"enabled":false}`。升级方向不受影响（新二进制对旧
+文件只读，文件不存在就按空表处理）。
 
 ---
 

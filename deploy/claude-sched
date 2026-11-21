@@ -32,4 +32,27 @@ export BRIDGE_CLAUDE_MCP_RELAY="${BRIDGE_CLAUDE_MCP_RELAY:-/opt/bridge/bin/codeg
 export BRIDGE_AGENT=claude
 export BRIDGE_LOG="${BRIDGE_LOG:-$HOME/.local/state/bridge/claude-sched.log}"
 
+# codeg 启动预检不占名额，直接本地。
+case "${1:-}" in
+  --version|-v|version) exec "$BRIDGE_LOCAL_BIN" "$@" ;;
+esac
+if [ "${1:-}" = auth ] && [ "${2:-}" = status ]; then
+  exec "$BRIDGE_LOCAL_BIN" "$@"
+fi
+
+# resumed 会话：调度器在本地满时会 local full/no spill，即使远端已有同一会话在跑。
+# 直接走 claude-bridge，让 bridge 用同一 session id 重连远端进程；transcript 由
+# claude-bridge 在 resume 前推到执行端。新会话仍走 agentwrap 的资源调度。
+sid=""; want=0
+for a in "$@"; do
+  if [ "$want" = 1 ]; then sid="$a"; want=0; continue; fi
+  case "$a" in
+    --resume=*) sid="${a#--resume=}" ;;
+    --resume) want=1 ;;
+  esac
+done
+if [ -n "$sid" ] && [ -x /home/collin/.local/bin/claude-bridge ]; then
+  exec /home/collin/.local/bin/claude-bridge "$@"
+fi
+
 exec "$BRIDGE_BIN" agentwrap -- "$@"

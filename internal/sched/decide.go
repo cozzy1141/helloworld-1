@@ -3,6 +3,7 @@ package sched
 import (
 	"os"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -45,6 +46,13 @@ type Request struct {
 	// 远端二进制/模式；pi 为 true）。
 	RemoteCapable bool
 	Candidates    []Candidate
+	// ConfiguredBackends 是 backends.json 里当前配置的全部远端后端名。
+	// 用来区分“后端被移除（退役）”和“后端暂时离线”：候选列表为空时
+	// 单看 Candidates 无法区分，误判会让所有会话一直排队。
+	ConfiguredBackends []string
+	// IgnoreAffinity 让本次决策跳过持久 affinity（排队超时后的软回落、
+	// 用户显式要求本地时使用）。
+	IgnoreAffinity bool
 	// EstLocalMB/EstRemoteMB 覆盖策略里的估计值（0 表示用策略默认）。
 	EstLocalMB  int64
 	EstRemoteMB int64
@@ -69,12 +77,17 @@ type Decision struct {
 	LocalCLICount   int
 	LocalAdapters   int
 	LocalWorkingMB  int64
+	// ForgetAffinity 表示本次决策认定持久 affinity 已失效（后端退役、
+	// 不具备运行该 agent 的能力、或用户 pin 到本地），调用方应删除记录。
+	ForgetAffinity bool
 }
 
 // Manager 把策略、本机画像与租约文件组合起来做决策。
 type Manager struct {
 	Policy Policy
 	Store  *Store
+	// Affinity 是跨 shim/跨 codeg 重启的落点记忆；nil 表示关闭。
+	Affinity *AffinityStore
 	// Usage 可注入本机画像（测试用）；nil 时用 SnapshotLocal。
 	Usage func() LocalUsage
 }
@@ -84,7 +97,7 @@ func NewManager(p Policy, store *Store) *Manager {
 	if store == nil {
 		store = OpenStore("")
 	}
-	return &Manager{Policy: p, Store: store}
+	return &Manager{Policy: p, Store: store, Affinity: OpenAffinityStore(affinityPathForStore(store.Path()))}
 }
 
 func (m *Manager) usage() LocalUsage {
@@ -105,10 +118,13 @@ func (m *Manager) Decide(req Request) (Decision, error) {
 	usage := m.usage()
 	mode := m.Policy.Mode
 
+	// 先取 affinity 快照，再拿 leases 锁：两把锁不嵌套，避免 ABBA 死锁。
+	aff, hasAff, affExpired := m.lookupAffinity(req)
+
 	var d Decision
 	if mode == ModeEnforce {
 		err := m.Store.Update(func(lf *leasesFile) error {
-			d = m.decideLocked(lf, req, usage)
+			d = m.decideLocked(lf, req, usage, aff, hasAff)
 			if d.Mode == DecisionQueue || d.Mode == DecisionFail || d.Mode == DecisionObserve {
 				return errNoWrite
 			}
@@ -117,6 +133,7 @@ func (m *Manager) Decide(req Request) (Decision, error) {
 			}
 			return nil
 		})
+		m.applyAffinity(req, d, aff, affExpired)
 		return d, err
 	}
 
@@ -130,7 +147,7 @@ func (m *Manager) Decide(req Request) (Decision, error) {
 	for _, l := range list {
 		lf.Leases[l.Key] = l
 	}
-	pred := m.decideLocked(lf, req, usage)
+	pred := m.decideLocked(lf, req, usage, aff, hasAff)
 	d = pred
 	d.PredictedMode = pred.Mode
 	d.PredictedBackend = pred.Backend
@@ -142,8 +159,74 @@ func (m *Manager) Decide(req Request) (Decision, error) {
 	return d, nil
 }
 
+// lookupAffinity 读取本次决策可用的持久 affinity。
+//
+// 只认 sid: 键：cwd: 会被同一目录下的多条会话共享，拿它恢复执行端身份会串会话。
+func (m *Manager) lookupAffinity(req Request) (Affinity, bool, bool) {
+	if m.Affinity == nil || req.IgnoreAffinity || !isSessionKey(req.Key) || !m.Policy.Affinity.IsEnabled() {
+		return Affinity{}, false, false
+	}
+	a, ok, err := m.Affinity.Get(req.Key)
+	if err != nil || !ok || a.Backend == "" {
+		return Affinity{}, false, false
+	}
+	ttl := m.Policy.Affinity.TTL()
+	updated := a.UpdatedAt
+	if updated <= 0 {
+		updated = a.CreatedAt
+	}
+	if ttl > 0 && updated > 0 && req.Now.Sub(time.Unix(updated, 0)) > ttl {
+		return a, false, true
+	}
+	return a, true, false
+}
+
+// applyAffinity 在决策之后维护持久记录。
+//
+// enforce 之外绝不写；排队/失败只做“删除失效记录”，不影响选路结果。
+// 远端落点优先于删除：过期/退役记录回落到另一个执行端时，也要把新的落点
+// 记下来，否则下次 resume 又不知道上下文在哪。
+func (m *Manager) applyAffinity(req Request, d Decision, aff Affinity, expired bool) {
+	if m.Affinity == nil || m.Policy.Mode != ModeEnforce || !m.Policy.Affinity.IsEnabled() {
+		return
+	}
+	if d.Mode == DecisionRemote && isSessionKey(req.Key) && d.Backend != "" {
+		m.rememberAffinity(req, d.Backend, aff)
+		return
+	}
+	if expired || d.ForgetAffinity {
+		// 版本 CAS：决策后若别的进程刷新过记录，不能拿旧快照删除。
+		// pin:local 是用户显式意图，无条件删除。
+		expect := aff.Revision
+		if strings.HasPrefix(d.Reason, "pin:local") {
+			expect = 0
+		}
+		_ = m.Affinity.DeleteStale(req.Key, expect)
+	}
+}
+
+func (m *Manager) rememberAffinity(req Request, backend string, snapshot Affinity) {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	a := Affinity{
+		Key:       req.Key,
+		Agent:     Class(req.Agent),
+		Backend:   backend,
+		Cwd:       req.Cwd,
+		UpdatedAt: now.Unix(),
+		// 决策基于这个版本；期间被别人改过就让对方赢（故障转移优先）。
+		Revision: snapshot.Revision,
+	}
+	if err := m.Affinity.UpsertCAS(a); err != nil {
+		return
+	}
+	_, _ = m.Affinity.Prune(now, m.Policy.Affinity.TTL(), m.Policy.Affinity.MaxEntries, req.Key)
+}
+
 // decideLocked 是唯一的决策实现；调用方保证 lf 已在锁内（或只读快照）。
-func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage) Decision {
+func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, aff Affinity, hasAff bool) Decision {
 	pol := m.Policy
 	now := req.Now
 	reap(lf, now)
@@ -223,6 +306,9 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage) De
 	// 2) 硬放置规则。
 	if req.Pin != "" {
 		if isLocalPin(req.Pin) {
+			// 用户明确要求本地：持久 affinity 同时作废，避免将来删掉 pin 后
+			// 又被旧记录拉回执行端。
+			d.ForgetAffinity = true
 			if localFits {
 				d.Mode = DecisionLocal
 				d.Backend = "local"
@@ -241,6 +327,15 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage) De
 			d.Reason = "pin:local local full"
 			return d
 		}
+		if !req.RemoteCapable {
+			// 用户想钉到执行端，但当前 agent 不具备远端运行条件（典型是
+			// claude resume 的 transcript 还没就绪）。宁可明确失败，也不要把
+			// 会话送上去再以 code=1 退出。
+			d.Mode = DecisionFail
+			d.Backend = req.Pin
+			d.Reason = "pin backend: agent cannot run remotely"
+			return d
+		}
 		c, ok := findCandidate(req.Candidates, req.Pin)
 		if ok && c.Healthy && c.CanSession && c.CanAgent && remoteFits(c, remoteCost, pol) && adapterFits {
 			d.Mode = DecisionRemote
@@ -253,6 +348,46 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage) De
 		d.Backend = req.Pin
 		d.Reason = "pin backend unavailable or full"
 		return d
+	}
+
+	// 2.5) 持久 affinity：上次这条会话确实在某个执行端跑过（租约已随 shim
+	// 消失，但执行端上的会话文件/transcript 还在）。它比用户 pin 弱、比默认
+	// 排序强：能回去就回去；后端暂时不可用就先等；后端退役/不具备能力则忘掉。
+	if hasAff && !req.IgnoreAffinity && isSessionKey(req.Key) && aff.Backend != "" && !isLocalPin(aff.Backend) {
+		c, found := findCandidate(req.Candidates, aff.Backend)
+		switch {
+		case !found && req.ConfiguredBackends != nil && !containsString(req.ConfiguredBackends, aff.Backend):
+			// 后端已从 backends.json 移除（ConfiguredBackends 为空也表示没有远端）：
+			// 记录失效，回默认选路。nil 表示调用方没提供配置，按“暂时离线”处理。
+			d.ForgetAffinity = true
+		case !found:
+			// 仍配置着，但现在没有候选（执行端离线/正在重连）：等它，不悄悄换地方。
+			if req.RemoteCapable {
+				d.Mode = DecisionQueue
+				d.Backend = aff.Backend
+				d.Reason = "affinity:backend offline"
+				return d
+			}
+		case !c.CanSession || !c.CanAgent:
+			// 这个后端永远跑不了该 agent（能力声明变了）：忘掉。
+			d.ForgetAffinity = true
+		case !req.RemoteCapable:
+			// 当前不能远端（例如 claude transcript 还没就绪）：回默认本地。
+		case !c.Healthy || c.Saturated || !remoteFits(c, remoteCost, pol) || !adapterFits:
+			// 暂时没容量/链路不健康：等一下，不要因为一次抖动把上下文拉回本地。
+			d.Mode = DecisionQueue
+			d.Backend = aff.Backend
+			d.Reason = "affinity:backend busy"
+			return d
+		default:
+			d.Mode = DecisionRemote
+			d.Backend = c.Name
+			d.Reason = "affinity:remote"
+			// 必须写一条当前进程的租约：否则 countLiveLeases 会少算一个 adapter，
+			// 并发起来的第二个 shim 可能越过本地名额。
+			d.Lease = m.newLease(req, cls, c.Name, "remote", adapterCost, remoteCost, now)
+			return d
+		}
 	}
 
 	// 3) agent 默认落点。
@@ -337,6 +472,18 @@ func overflowNoExecutor(p Policy) bool {
 }
 
 func isLocalPin(pin string) bool { return pin == "local" }
+
+// isSessionKey 判断是否是稳定的会话键。affinity 只对这种键生效。
+func isSessionKey(key string) bool { return strings.HasPrefix(key, "sid:") }
+
+func containsString(xs []string, want string) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
+}
 
 func countLiveLeases(lf *leasesFile) (local, adapters int) {
 	for _, l := range lf.Leases {
@@ -464,7 +611,7 @@ func (m *Manager) SetBackend(key, backend, mode string) error {
 	if m.Policy.Mode != ModeEnforce {
 		return nil
 	}
-	return m.Store.Update(func(lf *leasesFile) error {
+	err := m.Store.Update(func(lf *leasesFile) error {
 		l, ok := lf.Leases[key]
 		if !ok {
 			return errNoWrite
@@ -475,9 +622,18 @@ func (m *Manager) SetBackend(key, backend, mode string) error {
 		lf.Leases[key] = l
 		return nil
 	})
+	// 故障转移后 affinity 必须跟着走，否则下次 resume 又回到刚失败的后端。
+	if err == nil && isSessionKey(key) && backend != "" && !isLocalPin(backend) {
+		_ = m.Affinity.UpdateBackend(key, backend, time.Now())
+	}
+	return err
 }
 
 // SetLocal 标记会话已回落本地（或删除远端租约）。
+//
+// 这是**自动**回落（执行端连不上/不可恢复），不代表用户不要远端了，所以
+// 保留持久 affinity：下次执行端恢复后仍优先回去。显式“钉到本地”走 pin，
+// 由 Decide 清掉 affinity。
 func (m *Manager) SetLocal(key string) error {
 	if m.Policy.Mode != ModeEnforce {
 		return nil
@@ -495,15 +651,72 @@ func (m *Manager) SetLocal(key string) error {
 	})
 }
 
-// Clear 删除一条租约（会话彻底结束/放弃分流）。管理操作，不受 mode 限制。
+// Clear 删除一条租约和它的持久 affinity（会话彻底结束/放弃分流）。管理操作，不受 mode 限制。
 func (m *Manager) Clear(key string) error {
-	return m.Store.Update(func(lf *leasesFile) error {
+	err := m.Store.Update(func(lf *leasesFile) error {
 		if _, ok := lf.Leases[key]; !ok {
 			return errNoWrite
 		}
 		delete(lf.Leases, key)
 		return nil
 	})
+	if aerr := m.Affinity.Delete(key); err == nil {
+		err = aerr
+	}
+	return err
+}
+
+// ForgetAffinity 只删除持久 affinity，保留租约（运维手动“别再回这个后端”）。
+func (m *Manager) ForgetAffinity(key string) error {
+	return m.Affinity.Delete(key)
+}
+
+// RememberBackend 把某条会话的亲和落点写回指定执行端（安全兜底/手工修复）。
+func (m *Manager) RememberBackend(key, backend string) error {
+	if m.Affinity == nil || !isSessionKey(key) || backend == "" || isLocalPin(backend) {
+		return nil
+	}
+	return m.Affinity.Put(Affinity{Key: key, Backend: backend, UpdatedAt: time.Now().Unix()})
+}
+
+// PruneAffinity 清理过期/超量的 affinity 记录；返回剩余条数。
+func (m *Manager) PruneAffinity() (int, error) {
+	_, err := m.Affinity.Prune(time.Now(), m.Policy.Affinity.TTL(), m.Policy.Affinity.MaxEntries, "")
+	list, lerr := m.Affinity.List()
+	if err == nil {
+		err = lerr
+	}
+	return len(list), err
+}
+
+// Has 报告某个 key 是否还有租约或持久 affinity（CLI 用来避免“清了个不存在的东西
+// 还报成功”）。
+func (m *Manager) Has(key string) bool {
+	if list, _, err := m.Store.Snapshot(); err == nil {
+		for _, l := range list {
+			if l.Key == key {
+				return true
+			}
+		}
+	}
+	return m.HasAffinity(key)
+}
+
+// HasAffinity 是原始存在性检查：不过滤 TTL/策略开关，供 CLI 的 forget/clear
+// 使用（“sched affinity“ 会列出过期记录，forget 必须也能删掉它们）。
+func (m *Manager) HasAffinity(key string) bool {
+	if m.Affinity == nil {
+		return false
+	}
+	_, ok, _ := m.Affinity.Get(key)
+	return ok
+}
+
+// AffinityFor 返回某条会话的持久落点；没有或已过期时 ok=false。
+func (m *Manager) AffinityFor(key string) (Affinity, bool) {
+	req := Request{Key: key, Now: time.Now()}
+	a, ok, _ := m.lookupAffinity(req)
+	return a, ok
 }
 
 // Reap 回收已经不存在的会话租约；返回剩余条数。
@@ -526,13 +739,25 @@ func (m *Manager) QueueWait() time.Duration {
 	return time.Duration(s) * time.Second
 }
 
+// WaitFor 返回本次决策的排队等待时间。affinity 排队用更短的窗口：
+// 超过它仍不可用就回默认选路（软约束），避免 codeg 的每次重试都卡满
+// 完整的 queue_wait_s。
+func (m *Manager) WaitFor(d Decision) time.Duration {
+	if strings.Contains(d.Reason, "affinity:") && m.Policy.Affinity.WaitS > 0 {
+		return time.Duration(m.Policy.Affinity.WaitS) * time.Second
+	}
+	return m.QueueWait()
+}
+
 // Status 汇总给 CLI/面板用。
 type Status struct {
-	Policy     Policy
-	Usage      LocalUsage
-	Leases     []Lease
-	HeadroomMB int64
-	Now        int64
+	Policy       Policy
+	Usage        LocalUsage
+	Leases       []Lease
+	Affinities   []Affinity
+	AffinityPath string
+	HeadroomMB   int64
+	Now          int64
 }
 
 // Status 返回当前策略、画像与租约快照。
@@ -542,11 +767,19 @@ func (m *Manager) Status() Status {
 	if err != nil {
 		list = nil
 	}
+	var affs []Affinity
+	affPath := ""
+	if m.Affinity != nil {
+		affPath = m.Affinity.Path()
+		affs, _ = m.Affinity.List()
+	}
 	return Status{
-		Policy:     m.Policy,
-		Usage:      u,
-		Leases:     list,
-		HeadroomMB: u.HeadroomMB(m.Policy.Local.MemReserveMB),
-		Now:        ts,
+		Policy:       m.Policy,
+		Usage:        u,
+		Leases:       list,
+		Affinities:   affs,
+		AffinityPath: affPath,
+		HeadroomMB:   u.HeadroomMB(m.Policy.Local.MemReserveMB),
+		Now:          ts,
 	}
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 看门狗逻辑回测：用 mock 外部命令验证三个看门狗的分支行为，不需要 systemd。
+# 看门狗逻辑回测：用 mock 外部命令验证两个看门狗（隧道 / 配置漂移）的分支行为，
+# 不需要 systemd。codeg-watchdog 已于 2026-11-21 移除（会误杀在途会话）。
 # 用法: bash test/watchdog_regress.sh
 set -uo pipefail
 
@@ -47,51 +48,18 @@ export PATH="$MOCK:$PATH"
 reset_calls() { : > "$MOCK/calls"; }
 grep_call() { grep -q "$1" "$MOCK/calls"; }
 
-echo "========== codeg-watchdog =========="
-CW="$ROOT/deploy/watchdog/codeg-watchdog.sh"
-MAINT="$MOCK/maint_codeg"; rm -f "$MAINT"
-FAIL_C="$MOCK/codeg_fails"; rm -f "$FAIL_C"
-export MAINT_FLAG="$MAINT" FAIL_FILE="$FAIL_C"
-
-# 用例1：健康时不重启，并清零失败计数
-echo ok > "$MOCK/curl_mode"; reset_calls
-echo 2 > "$FAIL_C"
-bash "$CW" >/dev/null 2>&1
-grep_call 'systemctl restart' && no "健康时不应重启" || ok "健康时不重启"
-[ ! -f "$FAIL_C" ] && ok "健康时清零失败计数" || no "健康时应清零失败计数"
-
-# 用例2：单次失败不重启（避免误杀在途会话）
-echo fail > "$MOCK/curl_mode"; reset_calls; rm -f "$FAIL_C"
-bash "$CW" >/dev/null 2>&1
-grep_call 'systemctl restart' && no "单次失败不应立即重启" || ok "单次失败先观察"
-
-# 用例3：连续两次失败仍不重启
-bash "$CW" >/dev/null 2>&1
-grep_call 'systemctl restart' && no "两次失败不应立即重启" || ok "两次失败仍观察"
-
-# 用例4：连续第三次失败才重启
-bash "$CW" >/dev/null 2>&1
-grep_call 'systemctl restart codeg.service' && ok "连续失败达阈值重启 codeg" || no "达阈值应重启"
-[ ! -f "$FAIL_C" ] && ok "重启后清零失败计数" || no "重启后应清零计数"
-
-# 用例5：维护 flag 存在时不动作
-echo fail > "$MOCK/curl_mode"; reset_calls; touch "$MAINT"; rm -f "$FAIL_C"
-bash "$CW" >/dev/null 2>&1
-grep_call 'systemctl restart' && no "维护 flag 时不重启" || ok "维护 flag 时不动作"
-rm -f "$MAINT"
-
 echo "========== tunnel-watchdog =========="
 TW="$ROOT/deploy/watchdog/tunnel-watchdog.sh"
 MAINT2="$MOCK/maint_tunnel"; FAILF="$MOCK/fails"; rm -f "$MAINT2" "$FAILF"
 export MAINT_FLAG="$MAINT2" FAIL_FILE="$FAILF" FAIL_THRESHOLD=2
 
-# 用例4：agent 在线时不重启、清零计数
+# 用例1：agent 在线时不重启、清零计数
 echo ok > "$MOCK/curl_mode"; export MOCK_BODY='{"agents":[{"name":"agent"}],"count":1}'; reset_calls
 bash "$TW" >/dev/null 2>&1
 grep_call 'systemctl restart' && no "agent 在线不应重启" || ok "agent 在线不重启"
 [ ! -f "$FAILF" ] && ok "agent 在线清零失败计数" || no "agent 在线应清零计数"
 
-# 用例5：连续失败达阈值才重启（第1次不重启）
+# 用例2：连续失败达阈值才重启（第1次不重启）
 echo fail > "$MOCK/curl_mode"; reset_calls; rm -f "$FAILF"
 bash "$TW" >/dev/null 2>&1
 grep_call 'systemctl restart' && no "首次失败不应立即重启" || ok "首次失败不立即重启"
@@ -99,7 +67,7 @@ grep_call 'systemctl restart' && no "首次失败不应立即重启" || ok "首�
 bash "$TW" >/dev/null 2>&1
 grep_call 'systemctl restart bridge-runner.service' && ok "连续失败达阈值重启 bridge-runner" || no "达阈值应重启"
 
-# 用例6：维护 flag 阻断
+# 用例3：维护 flag 阻断
 echo fail > "$MOCK/curl_mode"; reset_calls; touch "$MAINT2"; rm -f "$FAILF"
 bash "$TW" >/dev/null 2>&1
 grep_call 'systemctl restart' && no "维护 flag 不应重启" || ok "维护 flag 阻断隧道看门狗"
@@ -115,18 +83,18 @@ RELAY="$MOCK/relay.env"; NGINX="$MOCK/nginx.conf"
 export CANON_DIR="$CANON" RELAY_ENV="$RELAY" NGINX_CONF="$NGINX"
 MATTC="$MOCK/maint_cfg"; export MAINT_FLAG="$MATTC"; rm -f "$MATTC"
 
-# 用例7：配置正确时不动作
+# 用例4：配置正确时不动作
 cp "$CANON/relay.env" "$RELAY"; cp "$CANON/code.stickland.top" "$NGINX"; reset_calls
 bash "$CG" >/dev/null 2>&1
 grep_call 'cp ' && no "配置正确不应恢复" || ok "配置正确时不动作"
 
-# 用例8：relay 漂移 → 恢复 + restart relay
+# 用例5：relay 漂移 → 恢复 + restart relay
 printf 'RELAY_LISTEN=0.0.0.0:18880\n' > "$RELAY"; cp "$CANON/code.stickland.top" "$NGINX"; reset_calls
 bash "$CG" >/dev/null 2>&1
 grep -q '127.0.0.1:18880' "$RELAY" && ok "relay 漂移被纠正" || no "relay 漂移应被纠正"
 grep_call 'systemctl restart bridge-relay' && ok "relay 恢复后重启 bridge-relay" || no "应重启 bridge-relay"
 
-# 用例9：nginx 漂移 → 恢复 + reload（且 nginx -t 通过）
+# 用例6：nginx 漂移 → 恢复 + reload（且 nginx -t 通过）
 cp "$CANON/relay.env" "$RELAY"; printf 'server { listen 80; }\n' > "$NGINX"; reset_calls
 bash "$CG" >/dev/null 2>&1
 grep -q '443 ssl' "$NGINX" && ok "nginx 漂移被纠正" || no "nginx 漂移应被纠正"

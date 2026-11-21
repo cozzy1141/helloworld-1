@@ -88,7 +88,22 @@ func cmdSync(args []string) {
 
 // splitFlags 把 "-k v" / "-k=v" 与位置参数分离，支持标志出现在任意位置。
 // 仅适用于全字符串标志（本命令即是）。
-func splitFlags(args []string) (flags, rest []string) {
+// splitFlags 把参数分成“flag 区”和“位置参数区”，供不接受位置参数在前面的
+// 子命令使用。boolFlags 里的名字是布尔 flag：它们不消费后面的 token，
+// 这样 `why -resume sid:x` 不会把 sid 吞成 -resume 的值。
+func splitFlags(args []string, boolFlags ...string) (flags, rest []string) {
+	isBool := func(a string) bool {
+		name := strings.TrimLeft(a, "-")
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name = name[:i]
+		}
+		for _, b := range boolFlags {
+			if name == b {
+				return true
+			}
+		}
+		return false
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -97,7 +112,10 @@ func splitFlags(args []string) (flags, rest []string) {
 		}
 		if len(a) > 1 && a[0] == '-' {
 			flags = append(flags, a)
-			if !strings.Contains(a, "=") && i+1 < len(args) {
+			// 下一个 token 也是 flag、或当前是布尔 flag 时不当作值：否则
+			// 会把位置参数/后面的 -config 吞掉。需要以 '-' 开头的值请用
+			// -flag=value。
+			if !strings.Contains(a, "=") && !isBool(a) && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				flags = append(flags, args[i+1])
 				i++
 			}

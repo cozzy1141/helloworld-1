@@ -82,6 +82,9 @@ func cmdShim(args []string) {
 	rt, err := router.Load(cfgPath)
 	if err != nil {
 		logf.Printf("CONFIG-ERR %v", err)
+		// 已经发过 START，必须补 FALLBACK/END，否则面板会一直以为是运行中。
+		logf.event(sessionlog.KindFallback, "", "config load error", 0, true)
+		logf.event(sessionlog.KindEnd, "", "config load error", 127, true)
 		if fallback {
 			execLocal(logf, localBin, args, stdinBuf, sigCh)
 		}
@@ -141,8 +144,14 @@ func cmdShim(args []string) {
 	}
 
 	policy, schedMgr := loadSchedPolicy(logf)
-	schedKey := schedSessionKey(sessPlan.ExpectedID, args, cwd)
-	_, pinRule, pinned := pl.Lookup(sessPlan.ExpectedID, cwd)
+	// --fork 的 ExpectedID 是**源会话**的 id；用它做 affinity 键会读写父会话的
+	// 落点。分叉在拿到自己的新 id 之前退化为 cwd 键（cwd 不参与 affinity）。
+	keyID := sessPlan.ExpectedID
+	if sessOK && sessPlan.Kind == sessionfile.KindFork {
+		keyID = ""
+	}
+	schedKey := schedSessionKey(keyID, args, cwd)
+	_, pinRule, pinned := pl.Lookup(keyID, cwd)
 	pinBackend := ""
 	if pinned {
 		pinBackend = pinRule.Backend
@@ -152,7 +161,32 @@ func cmdShim(args []string) {
 		pinBackend = forced
 	}
 	remoteOK := remoteCapable(ctx, rt, agent)
+	// 直接调用 shim（deploy/claude-bridge）不会经过 wrapper 的 transcript 检查。
+	// claude resume/continue 只有 wrapper 明确放行（BRIDGE_FORCE_BACKEND）或
+	// 运维显式打开开关时才允许远端，否则一律本地。
+	if sched.Class(agent) == "claude" && (isResumeInvocation(args) || isContinueInvocation(args)) &&
+		envOr("BRIDGE_FORCE_BACKEND", "") == "" &&
+		envOr("BRIDGE_CLAUDE_ALLOW_RESUME_REMOTE", "") != "1" {
+		logf.Printf("CLAUDE-RESUME-DIRECT 未经 wrapper transcript 检查，保持本地")
+		remoteOK = false
+		if pinBackend != "" && pinBackend != placement.BackendLocal {
+			logf.Printf("CLAUDE-RESUME-DIRECT pin=%s -> local（transcript 未确认）", pinBackend)
+			pinBackend = placement.BackendLocal
+		}
+	}
 	estRemote := policy.RemoteCost(agent)
+	// 恢复会话（不是新建）时，持久 affinity 的“等后端、别拉回本地”语义才生效。
+	// pi 的会话文件解析能区分 --session/--resume 与新建；fork 是新建会话。
+	resumed := sessOK && sessPlan.Kind != sessionfile.KindNew &&
+		sessPlan.Kind != sessionfile.KindNone && sessPlan.Kind != sessionfile.KindFork
+	if sched.Class(agent) == "claude" && (isResumeInvocation(args) || isContinueInvocation(args)) {
+		// claude 的 sessPlan 被刻意禁用；恢复会话要用内存而不是 CLI 名额准入，
+		// 否则本地已有一个 claude 时会被 max_local_cli 挡成 queue。
+		resumed = true
+	}
+	if a, ok := schedMgr.AffinityFor(schedKey); ok {
+		logf.Printf("AFFINITY backend=%s agent=%s updated=%d", a.Backend, a.Agent, a.UpdatedAt)
+	}
 
 	req := router.Request{NeedSession: true, Agent: agent, EstMB: estRemote, NeedRemote: remoteOK}
 	var cands []client.Backend
@@ -178,18 +212,21 @@ func cmdShim(args []string) {
 
 	decided := false
 	if policy.Mode != sched.ModeOff {
-		decide := func() (sched.Decision, error) {
+		decide := func(ignoreAffinity bool) (sched.Decision, error) {
 			return schedMgr.Decide(sched.Request{
-				Key:           schedKey,
-				Agent:         agent,
-				Cwd:           cwd,
-				Pin:           pinBackend,
-				RemoteCapable: remoteOK,
-				Candidates:    buildSchedCandidates(ctx, rt, agent),
-				EstRemoteMB:   estRemote,
+				Key:                schedKey,
+				Agent:              agent,
+				Cwd:                cwd,
+				Pin:                pinBackend,
+				RemoteCapable:      remoteOK,
+				Candidates:         buildSchedCandidates(ctx, rt, agent),
+				ConfiguredBackends: configuredBackends(rt),
+				Resume:             resumed,
+				IgnoreAffinity:     ignoreAffinity,
+				EstRemoteMB:        estRemote,
 			})
 		}
-		dec, derr := decide()
+		dec, derr := decide(false)
 		if derr != nil {
 			logf.Printf("SCHED-ERR %v（fail-open，沿用旧选路）", derr)
 		} else {
@@ -202,12 +239,26 @@ func cmdShim(args []string) {
 				logf.event(sessionlog.KindPlace, dec.Backend, "sched:"+dec.Reason, 0, false)
 			}
 			if policy.Mode == sched.ModeEnforce {
-				deadline := time.Now().Add(schedMgr.QueueWait())
+				deadline := time.Now().Add(schedMgr.WaitFor(dec))
 				for dec.Mode == sched.DecisionQueue && time.Now().Before(deadline) {
 					time.Sleep(time.Second)
-					dec, derr = decide()
+					dec, derr = decide(false)
 					if derr != nil {
 						break
+					}
+				}
+				// 软 affinity：等不到执行端就回默认选路（通常是本地），但把原因
+				// 写进事件；strict=true 时保持旧语义，明确失败。
+				if derr == nil && dec.Mode == sched.DecisionQueue && !policy.Affinity.IsStrict() {
+					if alt, aerr := decide(true); aerr == nil && alt.Mode != sched.DecisionQueue {
+						logf.Printf("SCHED-AFFINITY-FALLBACK reason=%q -> %s/%s", dec.Reason, alt.Mode, alt.Backend)
+						logf.event(sessionlog.KindFallback, alt.Backend, "affinity fallback: "+dec.Reason, 0, true)
+						if alt.Mode == sched.DecisionLocal {
+							// 回落本地后 execLocal 会接管进程并 os.Exit；先给这条
+							// shim 会话一个 END，面板才不会永远停在 fallback。
+							logf.event(sessionlog.KindEnd, "local", "affinity fallback", 0, false)
+						}
+						dec = alt
 					}
 				}
 				if derr != nil {
@@ -381,6 +432,8 @@ func cmdShim(args []string) {
 			// 远端不可恢复且从未输出：本地从头执行是安全的，不会重复输出。
 			logf.event(sessionlog.KindFallback, b.Name, res.Reason, 0, true)
 			_ = schedMgr.SetLocal(schedKey)
+			// execLocal 接管进程后不会回来；先闭环这条 shim 会话。
+			logf.event(sessionlog.KindEnd, "local", "remote fallback: "+res.Reason, 0, false)
 			execLocal(logf, localBin, args, stdinBuf, sigCh)
 		}
 		logf.event(sessionlog.KindEnd, b.Name, res.Reason, res.Code, res.Code != 0)
@@ -394,8 +447,10 @@ func cmdShim(args []string) {
 	logf.event(sessionlog.KindFallback, "", "no executor", 0, false)
 	if fallback {
 		_ = schedMgr.SetLocal(schedKey)
+		logf.event(sessionlog.KindEnd, "local", "no executor -> local", 0, false)
 		execLocal(logf, localBin, args, stdinBuf, sigCh)
 	}
+	logf.event(sessionlog.KindEnd, "", "no executor, no fallback", 1, true)
 	os.Exit(1)
 }
 

@@ -32,6 +32,13 @@
       "default": 300
     }
   },
+  "affinity": {
+    "enabled": true,
+    "ttl_hours": 168,
+    "max_entries": 2000,
+    "wait_s": 15,
+    "strict": false
+  },
   "agents": {
     "claude": {
       "home": "local",

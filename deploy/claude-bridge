@@ -17,6 +17,18 @@ for s in (c.get('mcpServers') or {}).values():
 print(json.dumps(c,separators=(',',':'),ensure_ascii=False))
 PY
 }
+# 记录 --resume 的会话 id；resume 前把控制面 transcript 推到执行端，保证远端续跑。
+sid=""; want=0
+for a in "$@"; do
+  if [ "$want" = 1 ]; then sid="$a"; want=0; continue; fi
+  case "$a" in
+    --resume=*) sid="${a#--resume=}" ;;
+    --resume) want=1 ;;
+  esac
+done
+if [ -n "$sid" ] && [ -x /home/collin/.local/bin/claude-transcript-sync ]; then
+  /home/collin/.local/bin/claude-transcript-sync push-session "$sid" "$PWD" >/dev/null 2>&1 || true
+fi
 args=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -42,4 +54,11 @@ export BRIDGE_LOCAL_BIN=/home/collin/.codeg/npm-global/lib/node_modules/@agentcl
 export BRIDGE_FALLBACK=1
 export BRIDGE_LOG=/home/collin/.local/state/bridge/claude-shim.log
 export BRIDGE_SESSIONS_FILE=/home/collin/.local/state/bridge/sessions.jsonl
+# codeg 启动预检不占名额/不走远端
+case "${1:-}" in
+  --version|-v|version) exec "$BRIDGE_LOCAL_BIN" "${args[@]}" ;;
+esac
+if [ "${1:-}" = auth ] && [ "${2:-}" = status ]; then
+  exec "$BRIDGE_LOCAL_BIN" "${args[@]}"
+fi
 exec /home/collin/.local/bin/bridge shim -- "${args[@]}"

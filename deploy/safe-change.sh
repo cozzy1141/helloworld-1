@@ -2,8 +2,11 @@
 # 统一变更脚本：所有对 codeg 的 stop/restart/升级/回滚都必须走这里。
 #
 # 铁律：禁止裸调 `systemctl stop codeg`。本脚本用 trap 保证——无论变更成功失败，
-# 退出时一定会 start codeg、清维护 flag、做健康检查。看门狗看到维护 flag 会跳过，
-# 不与人工操作打架。
+# 退出时一定会 start codeg、清维护 flag、做健康检查。config-guard / tunnel-watchdog
+# 看到维护 flag 会跳过，不与人工操作打架。
+#
+# codeg-watchdog 已于 2026-11-21 移除（它会重启 codeg、误杀在途 ACP 会话），
+# 因此本脚本的 trap 是「stop 完忘了 start」的最后一道兜底，不能绕过。
 #
 # 用法：
 #   sudo bash deploy/safe-change.sh -- <任意变更命令...>

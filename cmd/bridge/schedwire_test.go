@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/router"
 )
 
 func TestSessionIDFromArgs(t *testing.T) {
@@ -142,6 +145,110 @@ func TestRewriteMCPNonJSON(t *testing.T) {
 	out := rewriteMCP(in, "/relay")
 	if strings.Join(out, " ") != "--mcp-config /tmp/mcp.json" {
 		t.Fatalf("路径形式不应改写: %v", out)
+	}
+}
+
+func TestResumeInvocation(t *testing.T) {
+	for _, a := range [][]string{{"--resume", "uuid"}, {"--resume=uuid"}} {
+		if !isResumeInvocation(a) {
+			t.Fatalf("%v 应识别为 --resume", a)
+		}
+	}
+	for _, a := range [][]string{{"--continue"}, {"-c"}} {
+		if isResumeInvocation(a) {
+			t.Fatalf("%v 没有稳定 sid，不应算 --resume", a)
+		}
+		if !isContinueInvocation(a) {
+			t.Fatalf("%v 应识别为 --continue", a)
+		}
+	}
+	for _, a := range [][]string{{"--session-id=uuid"}, {"--output-format", "stream-json"}} {
+		if isResumeInvocation(a) || isContinueInvocation(a) {
+			t.Fatalf("%v 不应识别为恢复", a)
+		}
+	}
+}
+
+func TestConfiguredBackendsSkipsLocal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "backends.json")
+	raw := `{"backends":[{"name":"agent","session":true},{"name":"local","local":true}]}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := router.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := configuredBackends(rt)
+	if len(got) != 1 || got[0] != "agent" {
+		t.Fatalf("configuredBackends=%v", got)
+	}
+}
+
+func TestClaudeTranscriptReady(t *testing.T) {
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "args")
+	okBin := filepath.Join(dir, "sync-ok")
+	if err := os.WriteFile(okBin, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+argsPath+"'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRIDGE_CLAUDE_TRANSCRIPT_SYNC", okBin)
+	if !claudeTranscriptReady("sid-1", "/work/x", &logger{}) {
+		t.Fatal("push 成功应返回 true")
+	}
+	raw, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(raw); got != "push-session\nsid-1\n/work/x\n" {
+		t.Fatalf("push 参数不对: %q", got)
+	}
+
+	badBin := filepath.Join(dir, "sync-bad")
+	if err := os.WriteFile(badBin, []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRIDGE_CLAUDE_TRANSCRIPT_SYNC", badBin)
+	if claudeTranscriptReady("sid-1", "/work/x", &logger{}) {
+		t.Fatal("push 失败应返回 false")
+	}
+
+	t.Setenv("BRIDGE_CLAUDE_TRANSCRIPT_SYNC", filepath.Join(dir, "missing"))
+	if claudeTranscriptReady("sid-1", "/work/x", &logger{}) {
+		t.Fatal("脚本不存在应返回 false")
+	}
+	if claudeTranscriptReady("", "/work/x", &logger{}) {
+		t.Fatal("没有 sid 不应尝试远端恢复")
+	}
+}
+
+func TestSplitFlagsBoolDoesNotConsumePositional(t *testing.T) {
+	flags, rest := splitFlags([]string{"-resume", "sid:abc", "-agent", "pi"}, "resume")
+	if len(rest) != 1 || rest[0] != "sid:abc" {
+		t.Fatalf("位置参数被吞: flags=%v rest=%v", flags, rest)
+	}
+	want := []string{"-resume", "-agent", "pi"}
+	if strings.Join(flags, " ") != strings.Join(want, " ") {
+		t.Fatalf("flags=%v want=%v", flags, want)
+	}
+}
+
+func TestNormalizeSchedKey(t *testing.T) {
+	abs, err := filepath.Abs("./proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]string{
+		"uuid-1":      "sid:uuid-1",
+		"sid:x":       "sid:x",
+		"/work/proj":  "cwd:/work/proj",
+		"./proj":      "cwd:" + abs,
+		"cwd:/work/x": "cwd:/work/x",
+	}
+	for in, want := range cases {
+		if got := normalizeSchedKey(in); got != want {
+			t.Fatalf("%q -> %q want %q", in, got, want)
+		}
 	}
 }
 

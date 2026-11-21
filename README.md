@@ -134,6 +134,7 @@ claude / pi 启动
 placement.json（硬 pin）──► sched.Decide ──► local | remote | queue | fail
                                       │
                      leases.json（flock）── 谁在跑、在哪、PID/starttime
+                     affinity.json（flock）── 上次在哪个执行端（跨 codeg 重启）
                                       │
                      cgroup 水位（anon+kernel、high、PSI）
 ```
@@ -144,11 +145,12 @@ placement.json（硬 pin）──► sched.Decide ──► local | remote | que
 |---|---|---|
 | `mode` | `observe` | 只记录预测，不改选路；确认后改 `enforce` |
 | `local.max_local_cli` | 1 | 本地 agent CLI 名额（“本地只留一个”） |
-| `local.max_local_adapters` | 6 | 本地 node adapter 名额；**远端会话也占一个** |
+| `local.max_local_adapters` | 8 | 本地 node adapter 名额；**远端会话也占一个** |
 | `local.agent_cost_mb.claude` | 450 | 本地 claude 会话预算（adapter+CLI） |
 | `local.adapter_cost_mb.claude` | 120 | 远端 claude 在本地只留 adapter 的预算 |
 | `agents.claude` | local / spill remote | 本地优先，满了去执行端 |
 | `agents.pi` | remote / spill local | 执行端优先，无执行端回落本地 |
+| `affinity` | 开启，TTL 168h | 记住每条 `sid:` 会话上次的执行端；`wait_s` 默认 15s，`strict` 默认 false（等不到就回默认选路） |
 
 关键点：
 
@@ -163,9 +165,10 @@ placement.json（硬 pin）──► sched.Decide ──► local | remote | que
 ### 观测
 
 ```bash
-bridge sched status                 # 本地水位、预算、策略
+bridge sched status                 # 本地水位、预算、策略、亲和条数
 bridge sched leases                 # 当前租约（谁在本地/执行端）
-bridge sched why <sid|cwd>          # dry-run：解释“这条会话会怎么放”
+bridge sched affinity               # 持久落点（跨 codeg 重启仍保留）
+bridge sched why <sid|cwd>          # dry-run：解释“这条会话会怎么放”（-resume 按恢复预测）
 curl -s -H 'X-Forwarded-User: <user>' http://127.0.0.1:8765/api/sched
 ```
 
@@ -190,14 +193,27 @@ install -m 0755 deploy/claude-sched /home/collin/.local/bin/claude-sched
 - `autonomous`：剥掉 `--mcp-config`，远端 claude 用自己的 Bash/Read/Edit 在远端
   工作区跑；UI 文件树不实时。
 
-**已知限制：`--resume` 的 claude 会话默认留在本地**（`BRIDGE_CLAUDE_ALLOW_RESUME_REMOTE=1`
-可显式放开）。远端没有 transcript 同步，把“原本在本地”的会话直接 resume 到执行端会
-找不到会话文件并以 code=1 退出；带远端 lease 的重连不受影响。claude transcript 同步
-是下一步（P3）。
+**恢复会话的落点由持久 affinity 决定**：enforce 模式下，每条有稳定 `sid:` 的会话会把
+“上次在哪个执行端跑”写进与 `leases.json` 同目录的 `affinity.json`（0600，默认 7 天，
+`BRIDGE_AFFINITY` 可覆盖路径）。codeg 重启后 shim 的租约（PID）已失效，但 affinity
+仍会把 resume 送回同一个执行端，而不是按默认排序拉回本地。
 
-运维命令：`bridge sched clear <sid|cwd>` 清一条租约；`bridge sched gc` 回收已死会话
-（远端租约保留 10 分钟，给重连续传留窗口）。回归脚本统一用 `BRIDGE_SCHED=off`
-隔离线上策略。
+- claude：只有 `deploy/claude-transcript-sync.py` 的 `push-session` 成功（执行端能拿到
+  这份 transcript）时才远端恢复，否则本地恢复。`BRIDGE_CLAUDE_ALLOW_RESUME_REMOTE=1`
+  显式放开到任意有能力后端，`=0` 强制本地。同步脚本当前只面向单个执行端；配置了多个
+  远端后端时，affinity 模式的 claude 远端恢复会保持本地（需要时用 `=1` 显式放开，
+  并自行确认目标执行端已有 transcript）。
+- pi：沿用会话文件同步；回到执行端后由执行端上的会话文件续上。
+- 执行端 `-session-detach-grace` 默认 0（shim 断开即回收进程），所以 affinity 保住的是
+  **执行端上的会话文件/transcript 上下文**，不是内存里的进程。跨 shim 原地 attach
+  （持久化输入/输出游标 + grace）留待下一期。
+- 执行端暂时离线时先等 `affinity.wait_s`（默认 15s），仍不可用则回默认选路并记一条
+  `FALLBACK` 事件；`affinity.strict=true` 改为明确失败。自动回落本地不删除记录，
+  下次执行端恢复仍优先回去。
+
+运维命令：`bridge sched affinity` 看持久落点；`bridge sched clear <sid|cwd>` 清租约+亲和；
+`bridge sched forget <key>` 只清亲和；`bridge sched gc` 回收已死租约与过期亲和。
+回归脚本统一用 `BRIDGE_SCHED=off` 隔离线上策略。
 
 ### 执行端资源前提
 

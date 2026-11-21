@@ -110,6 +110,9 @@ type SchedState struct {
 	MaxLocalCLI    int           `json:"max_local_cli"`
 	MaxAdapters    int           `json:"max_local_adapters"`
 	Leases         []sched.Lease `json:"leases"`
+	// Affinities 是跨 codeg 重启的落点记忆（只读展示，身份字段已脱敏）。
+	Affinities   []sched.Affinity `json:"affinities"`
+	AffinityPath string           `json:"affinity_path"`
 }
 
 // Config 是采集器参数。
@@ -611,8 +614,23 @@ func (c *Collector) audit(r *http.Request, action, target string, ok bool, reaso
 	c.cfg.AdminStore.Audit(principalFrom(r), action, target, ok, reason, r.RemoteAddr)
 }
 
-// collectSched 采集资源调度视图：本地 cgroup 水位 + 租约 + 策略。
-// 只读；任何文件缺失都返回可展示的零值，不影响面板其余部分。
+// redactAffinityKey 隐藏 sid: 的完整 id。session id 与可推导的 command id
+// 组合后接近凭据，面板/API 不需要完整值。
+func redactAffinityKey(key string) string {
+	id := strings.TrimPrefix(key, "sid:")
+	if id == key {
+		return key
+	}
+	if len(id) > 8 {
+		return "sid:" + id[:8] + "…"
+	}
+	if len(id) > 2 {
+		return "sid:" + id[:len(id)/2] + "…"
+	}
+	return "sid:…"
+}
+
+// collectSched 采集资源调度视图：本地 cgroup 水位 + 租约 + 策略。// 只读；任何文件缺失都返回可展示的零值，不影响面板其余部分。
 func (c *Collector) collectSched() *SchedState {
 	if c.cfg.SchedPolicyPath == "" && c.cfg.LeasesPath == "" {
 		return nil
@@ -627,9 +645,19 @@ func (c *Collector) collectSched() *SchedState {
 	if leases == nil {
 		leases = []sched.Lease{}
 	}
-	// 面板只读展示，绝不下发 resume token。
+	// 面板只读展示，绝不下发 resume token；session id 也按接近凭据处理。
 	for i := range leases {
 		leases[i].ResumeToken = ""
+		leases[i].SessionID = ""
+	}
+	affs := st.Affinities
+	if affs == nil {
+		affs = []sched.Affinity{}
+	}
+	for i := range affs {
+		affs[i].ResumeToken = ""
+		affs[i].SessionID = ""
+		affs[i].Key = redactAffinityKey(affs[i].Key)
 	}
 	return &SchedState{
 		Mode:           pol.Mode,
@@ -647,5 +675,7 @@ func (c *Collector) collectSched() *SchedState {
 		MaxLocalCLI:    pol.Local.MaxLocalCLI,
 		MaxAdapters:    pol.Local.MaxLocalAdapters,
 		Leases:         leases,
+		Affinities:     affs,
+		AffinityPath:   st.AffinityPath,
 	}
 }

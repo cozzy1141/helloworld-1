@@ -23,10 +23,13 @@
 | 模型 | 网关只有 `deepseek-flash` 可用；远端环境已切到它 |
 | 断线 | relay/SSH 隧道 cron 常驻；客户端自动重连并重放 initialize |
 | UI | 在项目工作区创建的会话 `folder_id` 与当前会话相同，前端可见、可恢复 |
+| 工作区 MCP | 控制面 aggregator 代理 codeg-mcp，并暴露 `workspace_*`（本地 fs + 两端 bash + 同步） |
+| 绝对路径 | 执行端已镜像 `/home/collin -> /work`，原生 Bash/Read/Write/Edit 两种拼写都能用 |
+| 会话续跑 | transcript 双向同步；`--resume` 前按需推到执行端，远端可恢复同一会话 |
 
-**关键限制**（详见 §8–§9）：CLI 原生 Read/Write/Bash 作用于执行端映射路径
-（如 `/work/bridge`），不是控制面的 `/home/collin/bridge`；codeg MCP host tools
-才在控制面。codeg 重启会使已有 CLI 的 MCP token/socket 失效，host tools 需重开会话。
+**关键点**：CLI 原生 Read/Write/Bash 仍然作用于执行端工作区；路径镜像让控制面
+拼写（`/home/collin/bridge`）与执行端拼写（`/work/bridge`）指向同一份文件。
+codeg 重启会使已有 CLI 的 MCP token/socket 失效，host tools 需重开会话。
 
 ---
 
@@ -46,8 +49,10 @@ codeg (控制面)
   /opt/bridge/bin/codeg-mcp-relay (执行端)
     └─ TCP 127.0.0.1:18991  ── SSH -R ──►  控制面 127.0.0.1:18990
          └─ codeg-mcp-relay.py (控制面, collin)
-              └─ /usr/local/bin/codeg-mcp --parent-pid 419316
-                   └─ /tmp/codeg-delegation-419316.sock (codeg)
+              └─ ~/.local/bin/codeg-mcp-workspace   ← aggregator
+                   ├─ /usr/local/bin/codeg-mcp --parent-pid 419316
+                   │    └─ /tmp/codeg-delegation-419316.sock (codeg)
+                   └─ workspace_* 工具（控制面 fs / 执行端 bash / 双向同步）
 ```
 
 为什么不能直接把 delegation UDS 转发到执行端：`codeg-mcp` 的
@@ -62,12 +67,16 @@ codeg (控制面)
 
 | 位置 | 路径/端口 | 作用 |
 |---|---|---|
-| 控制面 | `~/.local/bin/claude-bridge`（仓库 `deploy/claude-bridge`） | 把 mcp-config 的 `command` 改为执行端 relay client；`--parent-pid` 保持 419316；默认 `bypassPermissions`（可用 `BRIDGE_CLAUDE_PERMISSION_MODE` 改） |
-| 控制面 | `~/.local/bin/codeg-mcp-relay`（仓库 `deploy/codeg-mcp-relay.py`） | 127.0.0.1:18990，读一行 JSON 头（secret+args），白名单校验后本地拉起 codeg-mcp，双向搬运 stdio；token 日志脱敏 |
+| 控制面 | `~/.local/bin/claude-bridge`（仓库 `deploy/claude-bridge`） | 把 mcp-config 的 `command` 改为执行端 relay client；`--parent-pid` 保持 419316；默认 `bypassPermissions`（可用 `BRIDGE_CLAUDE_PERMISSION_MODE` 改）；`--resume` 前推 transcript |
+| 控制面 | `~/.local/bin/claude-sched`（仓库 `deploy/claude-sched`） | 新会话走 `bridge agentwrap` 调度；**resumed 会话直接走 `claude-bridge`**，避免“本地满、远端已有同会话”时无法续跑 |
+| 控制面 | `~/.local/bin/codeg-mcp-relay`（仓库 `deploy/codeg-mcp-relay.py`） | 127.0.0.1:18990，读一行 JSON 头（secret+args，及客户端 cwd/home），白名单校验后拉起 aggregator，双向搬运 stdio；token 日志脱敏 |
+| 控制面 | `~/.local/bin/codeg-mcp-workspace`（仓库 `deploy/codeg-mcp-workspace.py`） | MCP aggregator：代理真 codeg-mcp，合并 `workspace_*` 工具；路径翻译/同步 |
 | 控制面 | `~/.local/state/bridge/mcp-relay.secret` (0600) | relay 共享密钥 |
-| 控制面 | `deploy/offload-keepalive.sh` + cron 每分钟 | 拉起/守护 relay 与 SSH -R；进程在 `cron.service`，不受 codeg 重启影响 |
+| 控制面 | `deploy/claude-transcript-sync.py` → `~/.local/bin/claude-transcript-sync` | 控制面 `~/.claude/projects` ↔ 执行端 `/tmp/.claude/projects` 双向增量同步；`push-session` 供 resume 前定向推送 |
+| 控制面 | `deploy/exec-path-mirror.sh` | 在 serve 的 mount namespace 里把执行端工作区 bind 到 `/home/collin`，解决绝对路径不一致 |
+| 控制面 | `deploy/offload-keepalive.sh` + cron 每分钟 | 拉起/守护 relay、SSH -R、transcript sync、执行端路径镜像；进程在 `cron.service`，不受 codeg 重启影响 |
 | 控制面 | SSH `-R 127.0.0.1:18991:127.0.0.1:18990 root@8.219.203.228` | 执行端 18991 → 控制面 18990 |
-| 执行端 | `/opt/bridge/bin/codeg-mcp-relay`（仓库 `deploy/codeg-mcp-relay-client.py`） | 把 stdio 接到 127.0.0.1:18991；断线自动重连、重放 initialize |
+| 执行端 | `/opt/bridge/bin/codeg-mcp-relay`（仓库 `deploy/codeg-mcp-relay-client.py`） | 把 stdio 接到 127.0.0.1:18991；断线自动重连、重放 initialize；请求头带 `cwd`/`home` |
 | 执行端 | `/opt/bridge/bin/codeg-mcp-relay.secret` (0640 runner) | 与控制面相同的共享密钥 |
 | 执行端 | `/opt/bridge/bin/claude`, `claude-real`, `claude.env` | CLI 启动器/2.1.328 实体/模型环境（0600 runner） |
 
@@ -99,7 +108,9 @@ CLAUDE_CODE_EXECUTABLE=/home/collin/.local/bin/claude-bridge
   `/opt/bridge/bin/codeg-mcp-relay`，args 原样；
 - 把 `--permission-mode` 改为 `bypassPermissions`（auto 模式在 offload 会话里
   会拒绝 MCP host tools，报 “Auto mode is unavailable: its safety check does not
-  run for this session”）。
+  run for this session”）；
+- 遇到 `--resume <sid>` 时先调
+  `claude-transcript-sync push-session <sid> "$PWD"`，再交给 `bridge shim`。
 
 ### 4.2 执行端安装
 
@@ -124,13 +135,18 @@ ANTHROPIC_DEFAULT_{FABLE,OPUS,SONNET,HAIKU}_MODEL=deepseek-flash
 
 ```sh
 install -m 0755 deploy/codeg-mcp-relay.py ~/.local/bin/codeg-mcp-relay
+install -m 0755 deploy/claude-transcript-sync.py ~/.local/bin/claude-transcript-sync
+# aggregator 的安装入口只是一个 runpy 包装：始终执行仓库里的
+# deploy/codeg-mcp-workspace.py，改仓库后新连接自动生效。
+install -m 0755 deploy/codeg-mcp-workspace.py ~/.local/bin/codeg-mcp-workspace  # 首次
 # secret: ~/.local/state/bridge/mcp-relay.secret (0600)
 crontab -l | grep -v offload-keepalive.sh | { cat; \
   echo '* * * * * /bin/bash /home/collin/bridge/deploy/offload-keepalive.sh >/dev/null 2>&1'; } | crontab -
 ```
 
 keepalive 用 pidfile 判断存活，子进程 `9>&-` 不继承 flock fd；实测新进程
-cgroup 是 `0::/system.slice/cron.service`。
+cgroup 是 `0::/system.slice/cron.service`。除 relay/隧道/transcript sync 外，
+它每分钟还会幂等执行 `deploy/exec-path-mirror.sh`。
 
 ---
 
@@ -145,6 +161,9 @@ cgroup 是 `0::/system.slice/cron.service`。
 | keepalive | 杀 relay+tunnel，等 cron | 42s 内恢复；新 pid 在 `cron.service`；`tools/list` 正常 |
 | 重连 | 保持 MCP 会话，杀 relay/tunnel，cron 拉起 | `INIT OK` / `FIRST_TOOLS OK` / `SECOND_TOOLS OK`；客户端 16:48:21 断开，16:49:06 重连 |
 | 274 | 用户调度器 `claude-sched` 选择本地 | 本地运行、继承 fable 缓存；已取消。这是调度器策略，不是本层失败 |
+| workspace MCP | aggregator 探针（不经过 Claude） | `INIT OK`；13 个工具（9 个 `workspace_*` + 4 个 codeg host tools）；read/write/list/grep/bash/control_bash 全部通过 |
+| 路径镜像 | 原生 Bash 用控制面拼写 | `ls /home/collin/bridge/README.md`、`cd /home/collin/bridge`、写入后 `/work/bridge` 立即可见 |
+| transcript | 247 恢复前推送 | `push-session 0c9c05ac-... -> -work-bridge ok`；执行端 `/tmp/.claude/projects/-work-bridge/0c9c05ac-....jsonl`（12.5MB）存在，远端 CLI 正常 resume |
 
 内存（同一时刻）：
 
@@ -188,21 +207,63 @@ codeg，会打断用户 266/273。
 
 ## 8. 工作区语义（重要）
 
-| 工具 | 执行位置 |
-|---|---|
-| CLI 原生 Bash / Read / Write / Edit | **执行端**，cwd 是 bridge 映射路径（`/work/bridge` 等） |
-| codeg MCP host tools（feedback / session / taskboard / browser / computer） | **控制面**，经本文隧道 |
-| codeg ACP fs/terminal host tools | 由控制面 adapter 提供给 ACP，未注入 CLI 原生工具 |
+### 8.1 三层工具，执行位置不同
 
-实测 272：原生 Write 写的是 `/work/bridge/.offload-test/filetool.txt`，控制面
-`/home/collin/bridge/.offload-test` 没有文件。若要让 agent 编辑控制面本地仓库，
-需要：
+| 工具 | 执行位置 | 适用 |
+|---|---|---|
+| CLI 原生 Bash / Read / Write / Edit | **执行端** | 普通命令；受路径镜像保护，两种拼写都可用 |
+| `workspace_read/write/list/grep` | **控制面**（真正的工作区） | 编辑控制面仓库、读代码 |
+| `workspace_bash` | **执行端**（经 bridge exec） | 需要执行端环境/大内存/容器工具 |
+| `workspace_control_bash` | **控制面** | git / go / python / 构建 / 提交；执行端路径自动翻译 |
+| `workspace_sync` | 双向 | 手工同步 |
+| codeg MCP host tools（feedback / session / taskboard / browser / computer） | **控制面**，经本文隧道 | 会话与任务管理 |
+| codeg ACP fs/terminal host tools | 由控制面 adapter 提供给 ACP | 未注入 CLI 原生工具 |
 
-1. 让 agent 使用 codeg host tools（如果目标工具集包含 fs）而不是 CLI 原生工具；或
-2. 在 bridge 层做执行端 → 控制面的工作区同步；或
-3. 接受执行端工作区（现与 pi 的 `/work` 模式一致）。
+### 8.2 路径镜像：绝对路径不再分环境
 
-本文不包含工作区同步。
+执行端 `bridge-runner.service` 使用 `ProtectHome=yes`，`/home` 是只读 tmpfs。
+`deploy/exec-path-mirror.sh` 由控制面 root SSH 进入 **serve 的 mount namespace**：
+
+```
+mount -o remount,rw /home
+mkdir -p /home/collin && chmod 711 /home
+mount --bind /work /home/collin
+```
+
+因此以下两种写法在执行端原生工具里指向同一份文件：
+
+```
+/home/collin/bridge/README.md      # 控制面拼写
+/work/bridge/README.md             # 执行端拼写
+```
+
+- 脚本幂等；已镜像时直接退出。serve 重启后 namespace 重建，keepalive 每分钟自动补。
+- `/home` 只放开到 711（可穿越、不可列目录）；因为 bind 子挂载存在，
+  `remount,ro` 会返回 busy，所以 /home 保持 rw，但 runner 无写权限。
+- 只镜像 `/home/collin -> /work`；`/tmp`、`/root` 等仍按各自环境语义。
+- 不要用 `umount /home/collin` 来做“清理”，会立刻让原生控制面路径失效。
+
+### 8.3 workspace MCP 同步语义
+
+`workspace_bash` 默认在执行前后各做一次双向同步；`workspace_write` 写完单文件后
+立即 push；`workspace_sync` 可手工 `push/pull/both`。
+
+- **较新者胜**：rsync `--update`；不删除目标端多余文件。
+- **排除**：`.git`、`node_modules`、`target`、`dist`、`build`、`.venv`、`venv`、
+  `__pycache__`、`*.pyc`、`.offload-test`、`.cache`、`*.tmp`、`*.swp` 等。
+- **`.git` 不同步**：控制面仓库和执行端工作区各自有 `.git`。git 状态、分支操作
+  必须在控制面做（`workspace_control_bash`），否则两端历史会分叉。
+- 并发写同一文件仍是 newer-wins，可能覆盖；多人/多 agent 同时改一个文件时，
+  用 `workspace_control_bash` 在控制面串行操作，或用 git 解决。
+
+### 8.4 推荐用法
+
+1. 读文件、写文件：`workspace_read` / `workspace_write`。
+2. 查代码：`workspace_grep`（优先 ripgrep，缺失时 Python 回退）。
+3. 构建/测试/git：`workspace_control_bash`（控制面有 go/python；执行端没有 go）。
+4. 需要执行端环境：`workspace_bash`（自动同步 + 路径翻译）。
+5. 原生工具不是不能用：路径镜像已装好时，直接 Bash/Read/Write 也可以；
+   失败再用 workspace_* 兜底。
 
 ---
 
@@ -217,9 +278,12 @@ codeg，会打断用户 266/273。
 - codeg 的任务槽/并发上限仍生效：266/273 占用时，新会话会排队；274 就是排队后
   按用户调度器策略本地运行。
 - 执行端每会话约 200MB（CLI）+ 少量 MCP client；3.7GB 可容纳多个，但仍是上限。
-- 控制面仍有两个未迁移的本地 CLI（266/247，约 440MB）；offload 只降低**新增**
-  会话的增长。要释放这部分，需要在合适时机重开这两个会话（并确保执行端有可恢复
-  的会话记录），不要在当前对话中途重启。
+- 工作区同步是 **best-effort**：失败会在工具输出里显示 `sync:` 提示；不会回滚。
+- 路径镜像依赖 keepalive；serve 重启后最多约 60s 内恢复。
+- 原生工具写控制面路径时，实际落在执行端工作区，再由同步回控制面；
+  如果同步关闭/失败，控制面不一定立刻看到。
+- transcript 同步只维护 `-work-*` 与最近 30 分钟的 `-tmp-*` 目录；更早的临时会话
+  不会自动带回。
 
 ---
 
@@ -228,12 +292,14 @@ codeg，会打断用户 266/273。
 1. codeg agent env 把 `CLAUDE_CODE_EXECUTABLE` 改回用户需要值（当前
    `~/.local/bin/claude-sched`；完全不使用时清空）。
 2. `crontab -e` 删除 `offload-keepalive.sh` 行。
-3. `kill $(cat ~/.local/state/bridge/mcp-relay.pid ~/.local/state/bridge/mcp-tunnel.pid)`；
-   删除两个 pidfile。
-4. 执行端删除 `/opt/bridge/bin/codeg-mcp-relay` 与 `.secret`（可保留，体积很小）。
-5. 控制面删除 `~/.local/bin/codeg-mcp-relay`、`mcp-relay.secret`、relay/tunnel 日志。
+3. `kill $(cat ~/.local/state/bridge/mcp-relay.pid ~/.local/state/bridge/mcp-tunnel.pid \
+   ~/.local/state/bridge/claude-transcript-sync.pid)`；删除 pidfile。
+4. 执行端：在 serve 的 namespace 里 `umount /home/collin`，并按需
+   `rm -rf /home/collin`；删除 `/opt/bridge/bin/codeg-mcp-relay` 与 `.secret`。
+5. 控制面删除 `~/.local/bin/codeg-mcp-relay`、`codeg-mcp-workspace`、
+   `claude-transcript-sync`、`mcp-relay.secret`、relay/tunnel/sync 日志。
 6. 执行端 `claude.env` 用 `claude.env.bak-*` 恢复（如需 fable）。
-7. `claude-bridge` 可保留（直连开关）；不用时从 agent env 移除即可。
+7. `claude-bridge`/`claude-sched` 可保留（直连/调度开关）；不用时从 agent env 移除。
 
 ---
 
@@ -245,3 +311,125 @@ codeg，会打断用户 266/273。
 指向 `claude-sched`，所以 273 之后的新会话由调度器决定；274 选择了本地。
 本文的 relay/keepalive/reconnect 组件对两种入口都适用；不要把 agent env
 抢回 `claude-bridge`，除非确认调度器不再使用。
+
+resumed 会话是例外：`claude-sched` 检测到 `--resume <sid>` 后直接 exec
+`claude-bridge`（仍走本文的 shim/隧道），不再经过调度器的本地名额判断。
+原因见 §12。
+
+---
+
+## 12. Transcript 同步与会话中断续跑
+
+### 12.1 问题
+
+bridge 的语义是“client detach ≠ kill 进程”：执行端的 CLI 进程会继续跑。
+但如果 codeg 的 adapter 断开后需要重新拉起 CLI（codeg 重启、会话重新打开、
+连接失败重试），新的 CLI 要在执行端 `--resume <sid>`，就必须在**执行端**找到
+同一份 transcript。之前 transcript 只在控制面 `~/.claude/projects`（本地会话）
+或执行端 `/tmp/.claude/projects`（offload 会话），两边互不可见，于是：
+
+- 远端会话恢复时找不到 transcript → CLI 退出/空会话；
+- `agentwrap` 出于安全默认不允许 resumed 会话去远端；
+- 结果是“程序（远端进程/任务）看起来还在，但 agent 不再继续解决任务”。
+
+### 12.2 机制
+
+`deploy/claude-transcript-sync.py`（keepalive 常驻，每 3s 一轮）：
+
+- 执行端 → 控制面：把 `/tmp/.claude/projects/-work-*` 拉回
+  `~/.claude/projects/-home-collin-*`（同时保留 `-work-*` 副本），
+  以及最近 30 分钟活跃的 `-tmp-*`；
+- 控制面 → 执行端：不再批量推送，避免 12MB 级活跃文件反复搬运；
+  只在新 CLI `--resume` 前由 `push-session <sid> <cwd>` 定向推该会话；
+- 映射：`/home/collin/<x>` ↔ `/work/<x>`，目录名编码
+  `-home-collin-bridge` ↔ `-work-bridge`；
+- 执行端访问经 `ssh root@... nsenter -t <serve-pid> -m rsync`，不需要在
+  执行端安装 rsync。
+
+恢复链路：
+
+```
+codeg --resume <sid>
+  → claude-sched 识别 --resume → exec claude-bridge
+      → claude-transcript-sync push-session <sid> "$PWD"
+      → bridge shim -- --resume <sid> ...（透传 MCP → 执行端 relay）
+          → 执行端 claude-real --resume <sid>
+```
+
+新会话仍走 `bridge agentwrap`：它也会在 `BRIDGE_CLAUDE_ALLOW_RESUME_REMOTE=affinity`
+（默认）下检查远端 affinity、调用 `claudeTranscriptReady`（即 push-session），
+成功才允许远端恢复，并把调度 pin 锁在对应后端；否则本地恢复，避免把会话打断。
+
+### 12.3 验证
+
+```sh
+# 控制面：同步守护
+pgrep -af claude-transcript-sync
+tail ~/.local/state/bridge/claude-transcript-sync.log
+
+# 手动推一个会话
+~/.local/bin/claude-transcript-sync push-session <sid> /home/collin/bridge
+
+# 执行端：确认 transcript 存在
+ssh root@8.219.203.228 \
+  'SP=$(pgrep -f "bridge[[:space:]]serve"|head -1);
+   nsenter -t $SP -m ls -l /tmp/.claude/projects/-work-bridge/<sid>.jsonl'
+
+# 调度日志：push + remote 决策
+grep -E 'WRAP-TRANSCRIPT-PUSH-OK|WRAP-DECISION|SHIM-IN.*--resume' \
+  ~/.local/state/bridge/claude-sched.log | tail -20
+```
+
+实测：247 会话恢复前 `push-session 0c9c05ac-... -> -work-bridge ok`，执行端
+transcript 12.5MB 存在，远端 CLI 正常拉起。
+
+### 12.4 边界
+
+- transcript 同步是“文件级较新者胜”，不是会话级一致性协议；不要在两台机器上
+  同时 resume 同一 sid。
+- 执行端 `serve` 重启后 pid 变化，同步守护会自动重新发现（5s 重试）。
+- codeg adapter 自己的重连仍受 codeg 版本影响；本层只保证“transcript 在、
+  CLI 能 resume”。
+
+---
+
+## 13. Workspace MCP 工具（aggregator）
+
+`deploy/codeg-mcp-workspace.py` 是控制面 relay 拉起的 MCP server：
+
+- 它 **代理** 真正的 `/usr/local/bin/codeg-mcp`（stdio），`tools/list` 合并；
+- 额外暴露 9 个工具：
+  `workspace_info`、`workspace_resolve`、`workspace_read`、`workspace_write`、
+  `workspace_list`、`workspace_grep`、`workspace_bash`、
+  `workspace_control_bash`、`workspace_sync`；
+- 路径映射来自 `~/.config/bridge/backends.json` 的 `path_map`
+  （当前 `/home/collin -> /work`）；
+- `workspace_bash` 的控制面拼写在命令里自动翻译成执行端拼写，输出再翻译回来；
+  `workspace_control_bash` 反向翻译；
+- 慢命令在线程池里跑，不阻塞 MCP 心跳；
+- 仓库更新不需要重装：`~/.local/bin/codeg-mcp-workspace` 只是
+  `runpy.run_path(repo/deploy/codeg-mcp-workspace.py)`，新连接自动用新代码。
+  需要让现有连接立即换代码：`touch ~/.local/state/bridge/workspace-mcp.reload`
+  （aggregator 退出，执行端 relay client 自动重连并重放 initialize）。
+
+禁用控制面 bash：`WORKSPACE_ALLOW_CONTROL_BASH=0`。关闭自动同步：
+`WORKSPACE_AUTO_SYNC=0`。
+
+---
+
+## 14. 验收命令（本层）
+
+```sh
+# 1) 隧道/工具（执行端执行，经 18991）
+python3 -I deploy/probe/workspace-mcp-probe.py   # 若已安装探针
+
+# 2) 路径镜像（控制面触发，执行端验证）
+ssh root@8.219.203.228 'bash -s' < deploy/exec-path-mirror.sh
+ssh root@8.219.203.228 'test -r /home/collin/bridge/README.md && echo MIRROR-OK'
+
+# 3) workspace 工具（Claude 会话内）
+#    workspace_info / workspace_read / workspace_bash / workspace_control_bash
+
+# 4) transcript
+~/.local/bin/claude-transcript-sync push-session <sid> /home/collin/bridge
+```

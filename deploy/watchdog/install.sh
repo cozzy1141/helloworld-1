@@ -29,18 +29,32 @@ esac
 
 log() { echo "[install][$ROLE] $*"; }
 
+# codeg-watchdog 已于 2026-11-21 废弃：健康探测抖动会 restart codeg，
+# 连带杀掉全部在途 ACP 会话。codeg 进程崩溃由 systemd Restart=always 兜底。
+# 重跑安装器时清掉旧版本残留，避免它继续在后台重启 codeg。
+cleanup_codeg_watchdog() {
+  [ -e /etc/systemd/system/codeg-watchdog.timer ] || \
+  [ -e /etc/systemd/system/codeg-watchdog.service ] || \
+  [ -e /usr/local/bin/codeg-watchdog ] || return 0
+  systemctl disable --now codeg-watchdog.timer >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/codeg-watchdog.service \
+        /etc/systemd/system/codeg-watchdog.timer \
+        /etc/systemd/system/timers.target.wants/codeg-watchdog.timer \
+        /usr/local/bin/codeg-watchdog \
+        /run/codeg-watchdog.fails
+  log "已移除旧的 codeg-watchdog"
+}
+
 install -d -m 0755 /usr/local/bin
 install -d -m 0755 /etc/systemd/system
 
 case "$ROLE" in
   control)
-    log "安装 codeg-watchdog + config-guard"
-    install -m 0755 "$SRC_DIR/codeg-watchdog.sh" /usr/local/bin/codeg-watchdog
-    install -m 0755 "$SRC_DIR/config-guard.sh"   /usr/local/bin/config-guard
-    install -m 0644 "$SRC_DIR/systemd/codeg-watchdog.service" /etc/systemd/system/
-    install -m 0644 "$SRC_DIR/systemd/codeg-watchdog.timer"   /etc/systemd/system/
-    install -m 0644 "$SRC_DIR/systemd/config-guard.service"   /etc/systemd/system/
-    install -m 0644 "$SRC_DIR/systemd/config-guard.timer"     /etc/systemd/system/
+    log "安装 config-guard"
+    cleanup_codeg_watchdog
+    install -m 0755 "$SRC_DIR/config-guard.sh" /usr/local/bin/config-guard
+    install -m 0644 "$SRC_DIR/systemd/config-guard.service" /etc/systemd/system/
+    install -m 0644 "$SRC_DIR/systemd/config-guard.timer"   /etc/systemd/system/
 
     # 生成黄金副本：relay.env 从当前正确配置本地复制（保留真实 token，绝不进 git）
     install -d -m 0755 /opt/canonical
@@ -53,7 +67,7 @@ case "$ROLE" in
     install -m 0644 "$SRC_DIR/canonical/code.stickland.top" /opt/canonical/code.stickland.top
     log "已生成 /opt/canonical/code.stickland.top"
 
-    UNITS="codeg-watchdog.timer config-guard.timer"
+    UNITS="config-guard.timer"
     ;;
   agent)
     log "安装 tunnel-watchdog"
@@ -71,4 +85,4 @@ for u in $UNITS; do
 done
 
 log "完成。查看状态: systemctl list-timers | grep -E 'watchdog|config-guard'"
-log "查看日志: journalctl -t codeg-watchdog / -t tunnel-watchdog / -t config-guard"
+log "查看日志: journalctl -t tunnel-watchdog / -t config-guard"

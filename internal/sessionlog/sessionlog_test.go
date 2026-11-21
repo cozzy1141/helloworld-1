@@ -151,3 +151,73 @@ func TestKindLabelHeartbeat(t *testing.T) {
 		t.Fatalf("心跳标签错误: %s", got)
 	}
 }
+
+// TestBuildSessionsFallbackCloseout 回归：FALLBACK/DISCONNECT 后必须补 END 才能闭环。
+// shim 的 no-executor / config-error / resume-giveup 三条路径原先直接 os.Exit，
+// 只留下 FALLBACK 而无 END，导致会话在 dash 里永远悬在 running。
+// 这里验证：补写 END 后 End 被填充、会话不再置顶为 running，且语义不被误判。
+func TestBuildSessionsFallbackCloseout(t *testing.T) {
+	cases := []struct {
+		name       string
+		end        *Event // nil 表示未补 END（缺陷状态）
+		wantState  string
+		wantEnd    int64
+		wantClosed bool
+	}{
+		{name: "未补END时会话悬空", end: nil, wantState: "fallback", wantEnd: 0, wantClosed: false},
+		{name: "回落本地补END保持fallback", end: &Event{TS: 130, Kind: KindEnd, Code: 0, Fail: false}, wantState: "fallback", wantEnd: 130, wantClosed: true},
+		{name: "无法回落补失败END", end: &Event{TS: 130, Kind: KindEnd, Reason: "no executor, no fallback", Code: 1, Fail: true}, wantState: "failed", wantEnd: 130, wantClosed: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			events := []Event{
+				{TS: 100, ID: "s1", Kind: KindStart},
+				{TS: 110, ID: "s1", Kind: KindRoute, Backend: "agent"},
+				{TS: 115, ID: "s1", Kind: KindFallback, Backend: "agent", Reason: "no executor", Fail: true},
+			}
+			if tc.end != nil {
+				e := *tc.end
+				e.ID = "s1"
+				events = append(events, e)
+			}
+			sessions := BuildSessions(events)
+			if len(sessions) != 1 {
+				t.Fatalf("期望 1 个会话, 得到 %d", len(sessions))
+			}
+			s := sessions[0]
+			if s.State != tc.wantState {
+				t.Fatalf("State 错误: got=%s want=%s", s.State, tc.wantState)
+			}
+			if s.End != tc.wantEnd {
+				t.Fatalf("End 错误: got=%d want=%d（闭环标志）", s.End, tc.wantEnd)
+			}
+			closed := s.End > 0
+			if closed != tc.wantClosed {
+				t.Fatalf("闭环状态错误: got=%v want=%v", closed, tc.wantClosed)
+			}
+		})
+	}
+}
+
+// TestBuildSessionsDialFailThenCloseout 回归：所有候选 dial 失败 → DISCONNECT → FALLBACK → END，
+// 最终必须闭环且标记失败，不再停留在 running。
+func TestBuildSessionsDialFailThenCloseout(t *testing.T) {
+	events := []Event{
+		{TS: 100, ID: "s2", Kind: KindStart},
+		{TS: 105, ID: "s2", Kind: KindDisconnect, Backend: "agent-a", Reason: "dial failed", Fail: true},
+		{TS: 106, ID: "s2", Kind: KindDisconnect, Backend: "agent-b", Reason: "dial failed", Fail: true},
+		{TS: 107, ID: "s2", Kind: KindFallback, Reason: "no executor", Fail: false},
+		{TS: 108, ID: "s2", Kind: KindEnd, Reason: "no executor, no fallback", Code: 1, Fail: true},
+	}
+	sessions := BuildSessions(events)
+	if len(sessions) != 1 {
+		t.Fatalf("期望 1 个会话, 得到 %d", len(sessions))
+	}
+	s := sessions[0]
+	if s.End == 0 || s.State != "failed" || !s.Fail {
+		t.Fatalf("断联会话未正确闭环: end=%d state=%s fail=%v", s.End, s.State, s.Fail)
+	}
+	if s.DurationS != 8 {
+		t.Fatalf("时长应为 108-100=8, 得到 %d", s.DurationS)
+	}
+}

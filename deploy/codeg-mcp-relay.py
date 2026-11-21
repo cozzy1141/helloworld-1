@@ -24,7 +24,7 @@ SECRET_FILE = os.environ.get("CODEG_MCP_RELAY_SECRET_FILE",
                              "/home/collin/.local/state/bridge/mcp-relay.secret")
 LOG_FILE = os.environ.get("CODEG_MCP_RELAY_LOG",
                           "/home/collin/.local/state/bridge/mcp-relay.log")
-MCP_BIN = os.environ.get("CODEG_MCP_BIN", "/usr/local/bin/codeg-mcp")
+MCP_BIN = os.environ.get("CODEG_MCP_BIN", "/home/collin/.local/bin/codeg-mcp-workspace")
 MAX_HEADER = 64 * 1024
 MAX_CONN = 24
 
@@ -136,13 +136,25 @@ def handle(conn, addr, errlog):
         if not validate_args(args):
             log("reject %s: bad args" % label)
             return
-        log("spawn %s %s" % (label, redact(args)))
+        cwd = header.get("cwd", "") if isinstance(header, dict) else ""
+        home = header.get("home", "") if isinstance(header, dict) else ""
+        if not isinstance(cwd, str) or (cwd and (not cwd.startswith("/") or len(cwd) > 4096 or "\n" in cwd)):
+            log("reject %s: bad cwd" % label)
+            return
+        if not isinstance(home, str) or (home and (not home.startswith("/") or len(home) > 4096 or "\n" in home)):
+            log("reject %s: bad home" % label)
+            return
+        log("spawn %s cwd=%s %s" % (label, cwd or "-", redact(args)))
         child = subprocess.Popen(
             [MCP_BIN] + args,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
             bufsize=0, close_fds=True, cwd="/home/collin",
             env={"HOME": "/home/collin", "PATH": "/usr/local/bin:/usr/bin:/bin",
-                 "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+                 "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                 "CODEG_MCP_BIN": "/usr/local/bin/codeg-mcp",
+                 "CODEG_BRIDGE_CONFIG": "/home/collin/.config/bridge/backends.json",
+                 "BRIDGE_EXECUTOR": "root@8.219.203.228",
+                 "CODEG_REMOTE_CWD": cwd, "CODEG_REMOTE_HOME": home},
         )
         if rest:
             child.stdin.write(rest)

@@ -36,4 +36,23 @@ if ! pid_alive "$STATE/mcp-tunnel.pid" '18991'; then
   log "started tunnel pid=$!"
 fi
 
+if ! pid_alive "$STATE/claude-transcript-sync.pid" 'claude-transcript-sync'; then
+  nohup /home/collin/.local/bin/claude-transcript-sync \
+    >> "$STATE/claude-transcript-sync.stdout" 2>&1 < /dev/null 9>&- &
+  echo $! > "$STATE/claude-transcript-sync.pid"
+  log "started transcript sync pid=$!"
+fi
+
+# 执行端绝对路径镜像：把控制面拼写（/home/collin）bind 到执行端工作区，
+# 让 CLI 原生 Bash/Read/Write/Edit 也能直接用控制面绝对路径。脚本幂等；
+# serve 重启后 namespace 会重建，这里每分钟自动补上。
+if [ -f /home/collin/bridge/deploy/exec-path-mirror.sh ]; then
+  ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=8 \
+    -o ControlMaster=auto -o ControlPath=/tmp/offload-keepalive-%r@%h:%p \
+    -o ControlPersist=120 \
+    root@8.219.203.228 'bash -s' \
+    < /home/collin/bridge/deploy/exec-path-mirror.sh \
+    >> "$STATE/exec-path-mirror.log" 2>&1 || true
+fi
+
 exec 9>&-

@@ -102,6 +102,20 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string) 
 	return out
 }
 
+// configuredBackends 返回 backends.json 里配置的全部远端后端名。
+// 调度器用它区分“后端被移除（退役）”和“后端暂时离线”：候选列表为空时
+// 只看 Candidates 会把两者混为一谈。
+func configuredBackends(rt *router.Router) []string {
+	cfg := rt.Config()
+	out := make([]string, 0, len(cfg.Backends))
+	for _, b := range cfg.Backends {
+		if !b.Local {
+			out = append(out, b.Name)
+		}
+	}
+	return out
+}
+
 // backendCanAgent 声明某个执行端是否能跑指定 agent。
 // pi 是 bridge 的默认能力；claude 必须在 backends.json 的 agents 里显式声明。
 func backendCanAgent(b client.Backend, agent string) bool {
