@@ -1232,6 +1232,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json_error(self, code: int, error_code: str, message: str,
                     extra_headers: dict[str, str] | None = None) -> None:
+        # 错误路径经常在读完请求体之前就返回（未登录 / CSRF / 415）。HTTP/1.1
+        # 的连接会被复用，没读走的 body 会被当成下一条请求行解析，产生
+        # “Bad request syntax” 噪声甚至请求错位。错误一律关闭连接。
+        if code >= 400:
+            self.close_connection = True
+            hdrs = dict(extra_headers or {})
+            hdrs.setdefault("Connection", "close")
+            extra_headers = hdrs
         self._json(code, {"error": message, "error_code": error_code,
                           "request_id": self._request_id()}, extra_headers)
 

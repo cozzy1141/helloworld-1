@@ -575,6 +575,18 @@ class AdminExtendedTest(unittest.TestCase):
             self.assertIn(marker, text)
         self.assertIn("CPU", text)
 
+    def test_error_response_closes_connection(self):
+        """错误响应必须关闭连接：未读的请求体不能被当成下一条请求。"""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("POST", "/api/uploads",
+                     body=b'{"filename":"a.py","code":"print(1)"}',
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 401)
+        self.assertEqual(resp.getheader("Connection"), "close")
+        resp.read()
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
