@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -502,5 +503,64 @@ func TestAgentCLIClass(t *testing.T) {
 		if got := agentCLIClass(in); got != want {
 			t.Errorf("agentCLIClass(%q)=%q，期望 %q", in, got, want)
 		}
+	}
+}
+
+// TestQueueReasonNamesRealCause 排队原因必须能区分三种处境。
+// 实战里 "local full, no spill" 曾经指向"本机内存连 adapter 都放不下"，
+// 但读起来像是执行端没了，白白去查 relay。
+func TestQueueReasonNamesRealCause(t *testing.T) {
+	cands := []Candidate{testCandidate("agent", 2600, 1800, 500)}
+
+	// A) adapter 预算不够：余量 120MB < 120+64
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(120, 1200, 0, 0))
+	d, err := m.Decide(Request{Key: "cwd:/a", Agent: "claude", RemoteCapable: true, Candidates: cands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue || !strings.Contains(d.Reason, "adapter") {
+		t.Fatalf("应指出 adapter 预算：mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	// 关键：不能把「本机内存不够」错报成「没有执行端」。
+	if why := d.Rejected["agent"]; why != "local adapter budget" {
+		t.Fatalf("拒绝原因应为 adapter 预算，实际 %q", why)
+	}
+
+	// B) 本地名额满、执行端健康 → 直接 spill（不排队）
+	m2, _ := newTestManager(t, p, testUsage(800, 400, 1, 1))
+	d2, err := m2.Decide(Request{Key: "cwd:/b", Agent: "claude", RemoteCapable: true, Candidates: cands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2.Mode != DecisionRemote {
+		t.Fatalf("本地满但执行端可用应上远端：mode=%s reason=%s", d2.Mode, d2.Reason)
+	}
+
+	// A2) 余量够但 PSI 压力过高：必须点名"压力"，不能报成"余量不足"。
+	u := testUsage(800, 400, 0, 0)
+	u.Cgroup.PressureFull10 = 42
+	mA2, _ := newTestManager(t, p, u)
+	dA2, err := mA2.Decide(Request{Key: "cwd:/a2", Agent: "claude", RemoteCapable: true, Candidates: cands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dA2.Mode != DecisionQueue || !strings.Contains(dA2.Reason, "压力") {
+		t.Fatalf("应指出内存压力：mode=%s reason=%s", dA2.Mode, dA2.Reason)
+	}
+
+	// C) 本地满 + 执行端不健康 → 原因里要点名后端和理由
+	cands2 := []Candidate{testCandidate("agent", 2600, 1800, 500)}
+	cands2[0].Healthy = false
+	m3, _ := newTestManager(t, p, testUsage(800, 400, 1, 1))
+	d3, err := m3.Decide(Request{Key: "cwd:/c", Agent: "claude", RemoteCapable: true, Candidates: cands2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d3.Mode != DecisionQueue {
+		t.Fatalf("执行端不健康应排队：mode=%s reason=%s", d3.Mode, d3.Reason)
+	}
+	if !strings.Contains(d3.Reason, "agent") || !strings.Contains(d3.Reason, "unhealthy") {
+		t.Fatalf("排队原因应点名后端：%s", d3.Reason)
 	}
 }

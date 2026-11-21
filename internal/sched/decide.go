@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -306,7 +307,10 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 
 	// 先把"每个候选为什么不可用"算出来。即使最终能走远端，这份表也会
 	// 写进日志/why 输出，解释"为什么没选另一个后端"。
-	d.Rejected = m.rejectReasons(req.Candidates, req.RemoteCapable && adapterFits,
+	// 注意不要写成 req.RemoteCapable && adapterFits：adapterFits 是独立条件，
+	// 提前与运算会把「本机内存连 adapter 都放不下」错报成「没有执行端」，
+	// 排查时会照着错误方向去查 relay/后端（2026-11-22 实战踩到）。
+	d.Rejected = m.rejectReasons(req.Candidates, req.RemoteCapable,
 		remoteCost, adapterFits, now)
 
 	// 1) 活跃租约：同一会话回原处。运行中的进程不能迁移。
@@ -447,7 +451,7 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 	}
 
 	// 3) agent 默认落点。
-	ordered := m.rankCandidates(req.Candidates, req.RemoteCapable && adapterFits, remoteCost, adapterFits, now)
+	ordered := m.rankCandidates(req.Candidates, req.RemoteCapable, remoteCost, adapterFits, now)
 	d.Ordered = names(ordered)
 
 	switch ap.Home {
@@ -502,9 +506,68 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 			return d
 		}
 		d.Mode = DecisionQueue
-		d.Reason = "local full, no spill"
+		d.Reason = queueReason(cls, pol, localGate{
+			CliCount:       cliCount,
+			AdapterCount:   adapterCount,
+			HeadroomMB:     headroom,
+			AdapterCostMB:  adapterCost,
+			PressureFull10: usage.Cgroup.PressureFull10,
+			PressureHigh:   pressureHigh,
+			AdapterFits:    adapterFits,
+			LocalFits:      localFits,
+		}, req.Candidates, d.Rejected)
 		return d
 	}
+}
+
+// localGate 是"本地能不能跑"的四个闸门，queueReason 用它写清楚卡在哪。
+type localGate struct {
+	CliCount       int
+	AdapterCount   int
+	HeadroomMB     int64
+	AdapterCostMB  int64
+	PressureFull10 float64
+	PressureHigh   bool
+	AdapterFits    bool
+	LocalFits      bool
+}
+
+// queueReason 把「排队」的真实原因写清楚。
+//
+// 原来只有一句 "local full, no spill"，实际可能来自四种完全不同的处境：
+//   - 本地名额满（结束一个本地会话就能跑）
+//   - 本机内存余量不够放 adapter（先看谁在吃内存，跟名额无关）
+//   - 本机内存压力（PSI）过高，余量够也不该再塞一个（等压力下来）
+//   - 没有可用的执行端（查 relay/token/执行端，而不是查本机）
+// 处理方式各不相同，混成一句等于没写。2026-11-22 实战里就被这句话带偏过：
+// 真正原因是 PSI 压力，读起来却像"执行端没了"。
+func queueReason(cls string, pol Policy, g localGate, cands []Candidate, rejected map[string]string) string {
+	var b strings.Builder
+	b.WriteString("local full")
+	if g.PressureHigh {
+		fmt.Fprintf(&b, "（本机内存压力过高：PSI full avg10=%.1f > 阈值 %.1f）",
+			g.PressureFull10, pol.Local.PressureFullLimit)
+	} else if !g.AdapterFits && g.HeadroomMB < g.AdapterCostMB+64 {
+		fmt.Fprintf(&b, "（本机内存余量不足：adapter 需 %dMB+64MB，只剩 %dMB）",
+			g.AdapterCostMB, g.HeadroomMB)
+	} else if !g.AdapterFits {
+		fmt.Fprintf(&b, "（本地 adapter 数 %d 已达上限 %d）", g.AdapterCount, pol.Local.MaxLocalAdapters)
+	} else if !g.LocalFits && pol.Local.MaxLocalCLI > 0 {
+		fmt.Fprintf(&b, "（本地 %s 名额 %d/%d 已满，余量 %dMB）",
+			cls, g.CliCount, pol.Local.MaxLocalCLI, g.HeadroomMB)
+	}
+	if len(cands) == 0 {
+		b.WriteString("；没有配置任何执行端")
+	} else {
+		// 只报第一个原因：候选表可能很长，日志要能一眼看完。
+		for _, c := range cands {
+			if why, ok := rejected[c.Name]; ok {
+				fmt.Fprintf(&b, "；执行端 %s 不可用：%s", c.Name, why)
+				break
+			}
+		}
+	}
+	return b.String()
 }
 
 func (m *Manager) newLease(req Request, cls, backend, mode string, estLocal, estRemote int64, now time.Time) Lease {
