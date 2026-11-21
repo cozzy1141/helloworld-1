@@ -6,18 +6,35 @@
 #   deploy/colab-relay.sh status
 #   deploy/colab-relay.sh token     # 打印 token 文件路径（不打印 token 本身）
 #
+# 注意：端口/backend 名/密钥路径现在由执行端策略决定，本脚本只做后台化与
+# pidfile，不再自己拼 relay 参数：
+#
+#   ~/.config/bridge/executors/<name>.json  →  bridge executor apply
+#                                           →  bridge executor relay -name colab
+#
+# 曾经这里用 `-token-env BRIDGE_TOKEN`：环境变量在进程启动时冻结，租约重建
+# 轮换 token 后就永远验签不过（端口有人守着、注册永远 401，2026-11-22 事故）。
+# 现在一律走 `-token-file`，每轮验签前重读文件。
+#
 # 关键约束：
 #   * 独立 token（默认 ~/.config/bridge/colab.token，0600，≥24 字符）
-#   * 只监听 127.0.0.1:18881；backend colab=127.0.0.1:19002
+#   * 只监听 127.0.0.1:18881；backend colab=127.0.0.1:19002（由策略给出）
 #   * 绝不重启 :18880 的主 relay，也不碰现有 agent 后端
 set -euo pipefail
 
-BRIDGE_BIN="${BRIDGE_BIN:-/usr/local/bin/bridge}"
+if [ -z "${BRIDGE_BIN:-}" ]; then
+  # 优先用带 executor 子命令的新二进制（/usr/local/bin 里可能还是旧版）
+  for c in "$HOME/.local/bin/bridge" /usr/local/bin/bridge; do
+    [ -x "$c" ] && { BRIDGE_BIN="$c"; break; }
+  done
+fi
+BRIDGE_BIN="${BRIDGE_BIN:-bridge}"
 TOKEN_FILE="${TOKEN_FILE:-$HOME/.config/bridge/colab.token}"
 LISTEN="${LISTEN:-127.0.0.1:18881}"
 BACKEND="${BACKEND:-colab=127.0.0.1:19002}"
 RUN_DIR="${RUN_DIR:-$HOME/.local/state/bridge}"
 PIDFILE="$RUN_DIR/colab-relay.pid"
+POLICY_NAME="${POLICY_NAME:-colab}"
 LOG="${LOG:-$RUN_DIR/colab-relay.log}"
 
 mkdir -p "$RUN_DIR"
@@ -50,10 +67,9 @@ case "${1:-}" in
       echo "已运行 pid=$(cat "$PIDFILE")"
       exit 0
     fi
-    token=$(cat "$TOKEN_FILE")
-    echo "启动 relay $LISTEN backend=$BACKEND"
-    BRIDGE_TOKEN="$token" nohup "$BRIDGE_BIN" relay -listen "$LISTEN" \
-      -backend "$BACKEND" -token-env BRIDGE_TOKEN >>"$LOG" 2>&1 &
+    echo "启动 relay（参数来自策略 ${POLICY_NAME:-colab}）"
+    nohup "$BRIDGE_BIN" executor relay -name "${POLICY_NAME:-colab}" \
+      >>"$LOG" 2>&1 </dev/null &
     echo $! > "$PIDFILE"
     sleep 1
     if running; then

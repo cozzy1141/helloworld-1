@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -488,3 +490,30 @@ func (l *oneConnListener) Close() error {
 	return nil
 }
 func (l *oneConnListener) Addr() net.Addr { return l.c.LocalAddr() }
+
+// 密钥文件轮换后必须立刻生效：relay 是常驻进程，只读一次就会永久 401。
+func TestTokenSourceFromFileFollowsRotation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "token")
+	if err := os.WriteFile(path, []byte("aaaaaaaaaaaaaaaaaaaaaaaa\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := TokenSourceFromFile(path)
+	if got := src(); got != "aaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("首次读取 = %q", got)
+	}
+	// 同秒内重写也要能被识别（mtime 精度不够，靠 size 变化兜住）。
+	if err := os.WriteFile(path, []byte("bbbbbbbbbbbbbbbbbbbbbbbb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := src(); got != "bbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("轮换后读取 = %q", got)
+	}
+	// 文件暂时读不到时沿用上一次的值：瞬时 IO 错误不该踢掉在线执行端。
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := src(); got != "bbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("文件消失后读取 = %q", got)
+	}
+}

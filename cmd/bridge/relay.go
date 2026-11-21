@@ -61,6 +61,7 @@ func cmdRelay(args []string) {
 	fs := flag.NewFlagSet("relay", flag.ExitOnError)
 	listen := fs.String("listen", ":8780", "注册端点监听地址（WS，执行端主动连这里）")
 	tokenEnv := fs.String("token-env", "RELAY_TOKEN", "共享密钥环境变量名（与执行端 BRIDGE_TOKEN 一致）")
+	tokenFile := fs.String("token-file", "", "共享密钥文件（优先于 -token-env）：每轮验签前重读，跟住 token 轮换")
 	maxConns := fs.Int("max-conns", relay.DefaultMaxConns, "每个后端端口的并发连接上限，超出回 503")
 	var specs backendList
 	fs.Var(&specs, "backend", "后端 name=:port，可重复；shim 把对应 url 指向该端口")
@@ -69,9 +70,19 @@ func cmdRelay(args []string) {
 	if len(specs) == 0 {
 		log.Fatalf("至少需要一个 -backend name=:port（否则无后端可挂载）")
 	}
-	token := os.Getenv(*tokenEnv)
+	var src func() string
+	if *tokenFile != "" {
+		src = relay.TokenSourceFromFile(*tokenFile)
+	} else {
+		v := os.Getenv(*tokenEnv)
+		if v == "" {
+			log.Fatalf("环境变量 %s 为空：拒绝在无密钥状态下启动", *tokenEnv)
+		}
+		src = func() string { return v }
+	}
+	token := src()
 	if token == "" {
-		log.Fatalf("环境变量 %s 为空：拒绝在无密钥状态下启动", *tokenEnv)
+		log.Fatalf("密钥为空（token-file=%q token-env=%s）：拒绝在无密钥状态下启动", *tokenFile, *tokenEnv)
 	}
 	if len(token) < 24 {
 		log.Fatalf("密钥长度 %d 过短，至少 24 字符", len(token))
@@ -81,7 +92,7 @@ func cmdRelay(args []string) {
 	for _, s := range specs {
 		names = append(names, s.Name)
 	}
-	rs := relay.New(relay.Config{Token: token, Backends: names, MaxConns: *maxConns})
+	rs := relay.New(relay.Config{Token: token, TokenSource: src, Backends: names, MaxConns: *maxConns})
 
 	// 先把所有端口占住再对外服务：任何一个起不来都应该整体失败，而不是带病运行。
 	regLn, err := net.Listen("tcp", *listen)

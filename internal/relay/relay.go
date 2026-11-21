@@ -18,7 +18,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,8 +40,11 @@ const DefaultMaxConns = 256
 
 // Config 配置 relay。
 type Config struct {
-	// Token 是与执行端共享的密钥，用于校验注册握手。
+	// Token 是启动时的共享密钥（没有 TokenSource 时用它）。
 	Token string
+	// TokenSource 在每次校验时取当前密钥。用它可以从文件读取，从而跟住
+	// token 轮换：执行端换了新密钥并重连后，relay 不需要重启也能认。
+	TokenSource func() string
 	// Backends 是允许注册的后端名；不在表里的名字一律拒绝，避免任意执行端占位。
 	Backends []string
 	// MaxConns 是每个后端的并发连接上限；<=0 取 DefaultMaxConns。
@@ -69,6 +74,40 @@ type agent struct {
 	mux    *tunnel.Mux
 	remote string
 	since  time.Time
+}
+
+// token 返回当前用于校验的密钥。
+func (s *Server) token() string {
+	if s.cfg.TokenSource != nil {
+		return s.cfg.TokenSource()
+	}
+	return s.cfg.Token
+}
+
+// TokenSourceFromFile 返回一个跟随文件轮换的密钥读取器。
+//
+// 为什么不只在启动时读一次：执行端租约重建会轮换 token，而 relay 是常驻进程。
+// 2026-11-22 就因此出现过“端口有人守着、注册永远 401”的死链——控制面用旧密钥
+// 验签。现在按 mtime+size 缓存重读，同秒内重写也能识别；文件临时读不到时沿用
+// 上一次的值（瞬时 IO 错误不应该把在线执行端全部踢下线）。
+func TokenSourceFromFile(path string) func() string {
+	var mu sync.Mutex
+	var last string
+	var mod time.Time
+	var size int64
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		st, err := os.Stat(path)
+		if err == nil && (last == "" || !st.ModTime().Equal(mod) || st.Size() != size) {
+			if raw, rerr := os.ReadFile(path); rerr == nil {
+				if v := strings.TrimSpace(string(raw)); v != "" {
+					last, mod, size = v, st.ModTime(), st.Size()
+				}
+			}
+		}
+		return last
+	}
 }
 
 // New 构造 relay。
@@ -144,7 +183,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	if err := auth.Verify(s.cfg.Token, msg.TS, msg.Nonce, "REGISTER", msg.Name, "", "", msg.Sig, now); err != nil {
+	if err := auth.Verify(s.token(), msg.TS, msg.Nonce, "REGISTER", msg.Name, "", "", msg.Sig, now); err != nil {
 		s.cfg.Logf("REGISTER auth name=%s: %v", msg.Name, err)
 		ws.Close()
 		return

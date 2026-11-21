@@ -65,6 +65,8 @@ func main() {
 		cmdSession(os.Args[2:])
 	case "sched":
 		cmdSched(os.Args[2:])
+	case "executor":
+		cmdExecutor(os.Args[2:])
 	case "agentwrap":
 		cmdAgentWrap(os.Args[2:])
 	case "claude":
@@ -97,6 +99,7 @@ func usage() {
   bridge sync     push|pull <local-dir>
   bridge session  ps|kill <id>|list|status   # 会话生命周期：逐条状态 / 按 id 销毁 / 容量 / 韧性配置
   bridge sched    status|leases|why <key>    # 资源调度：本地水位 / 租约 / 解释放置决策
+  bridge executor ls|show|apply|check|relay # 执行端接入：一份策略 → backends.json/sched.json/relay
   bridge claude   -- <argv...>                # CLAUDE_CODE_EXECUTABLE 单入口：预检短路 + 调度分派
   bridge config   check [-restore] [-json]    # 配置断言：relay 绑回环 / nginx 443 隧道入口
   bridge admin    list|add|passwd|del|audit   # 管理面板管理员账号

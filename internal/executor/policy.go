@@ -1,0 +1,306 @@
+// Package executor 把「某个临时/常驻运行时接成 bridge 执行端」这件事收成一个
+// 契约：外部（如 colab-lab）只交一份 policy JSON，说清自己有什么；bridge 负责
+// 端口、backends.json、sched.json、relay 参数这些控制面的家务。
+//
+// 为什么要有这层：
+//   - 之前接一个 Colab runtime 要同时改 backends.json（url/token_file/kind）、
+//     sched.json（colab 段的一堆阈值）、再手写一条 relay 命令行，三处必须一致；
+//   - 谁来写这三处的信息其实只有执行端自己知道（隧道地址、roots、会话上限、
+//     token 文件、租约文件），控制面这边全是推导出来的；
+//   - 于是漂移必然发生：relay 用了旧 token、backends.json 指向被占用的端口、
+//     sched.json 的 reserve_slots 和实际槽位对不上。
+//
+// 现在的分工：
+//
+//	colab-lab    写 ~/.config/bridge/executors/colab.json（唯一策略）
+//	bridge       bridge executor apply  → 同步 backends.json / sched.json
+//	             bridge executor relay   → 用策略里的参数起 relay（token 实时读）
+//
+// 策略里只允许出现"执行端自己知道的事实"和少量明确让渡给运维的旋钮
+// （priority / max_concurrent / sched 覆盖）；端口是 bridge 的领地，只在这里
+// 校验冲突，不做二次分配。
+package executor
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Kind 取值。
+const (
+	KindPlain = ""      // 常驻执行端（agent 这类）
+	KindColab = "colab" // 有租约 TTL 的临时运行时
+)
+
+// DefaultPorts 是各类执行端的默认本地端口：控制面这一侧的 relay 后端端口，
+// 以及执行端注册用的 relay 监听端口。两台不同机器上的同一类执行端会冲突，
+// 所以一旦同机接第二个，必须在策略里显式写 listen。
+const (
+	DefaultColabBackendPort = 19002
+	DefaultColabRelayPort   = 18881
+	DefaultPlainBackendPort = 19001
+	DefaultPlainRelayPort   = 18880
+)
+
+// Policy 是一份执行端接入策略。
+//
+// 它只描述执行端的事实与让渡给运维的旋钮，不描述 bridge 的内部实现：
+// 没有 backends.json 字段名、没有 sched.json 段名、没有 relay 命令行。
+type Policy struct {
+	Version int    `json:"version"`
+	Name    string `json:"name"`           // 执行端名，也是 backends.json 里的 name
+	Kind    string `json:"kind,omitempty"` // 空=常驻；colab=带租约 TTL
+
+	// Tunnel 是执行端自己要连的注册地址（wss://relay/v1/tunnel/register）。
+	// bridge 只用它做校验与展示：真正拨号的是执行端，不是控制面。
+	Tunnel string `json:"tunnel,omitempty"`
+	// TokenFile 是执行端与控制面共享的 HMAC 密钥文件；必须由执行端侧写入。
+	TokenFile string `json:"token_file"`
+	// LeaseFile 是执行端/其管理面发布的租约元数据（只有 colab 这类有 TTL 的需要）。
+	LeaseFile string `json:"lease_file,omitempty"`
+	// Roots 是执行端允许访问的根目录，仅用于校验与展示。
+	Roots []string `json:"roots,omitempty"`
+	// Sessions 声明执行端的会话能力；max 必须与执行端 -max-sessions 一致。
+	Sessions Sessions `json:"sessions,omitempty"`
+	// PathMap 是控制面路径 → 执行端路径的映射（写进 backends.json）。
+	PathMap map[string]string `json:"path_map,omitempty"`
+
+	// Priority / MaxConcurrent / Agents 是明确让渡给运维的准入旋钮。
+	Priority      int      `json:"priority,omitempty"`
+	MaxConcurrent int      `json:"max_concurrent,omitempty"`
+	Agents        []string `json:"agents,omitempty"`
+
+	// Listen 是控制面本机端口。留空按 Kind 取默认值。
+	Listen Listen `json:"listen,omitempty"`
+	// Sched 是调度策略覆盖（合并进 sched.json）。只有 Kind=colab 有对应段，
+	// 其它 Kind 写了会被 apply 拒绝：宁可不生效，也不要写进一个没人读的地方。
+	Sched map[string]any `json:"sched,omitempty"`
+}
+
+// Sessions 是执行端的会话容量声明。
+type Sessions struct {
+	Max  int    `json:"max,omitempty"`
+	Idle string `json:"idle,omitempty"`
+}
+
+// Listen 是控制面本机的端口分配。
+type Listen struct {
+	// Backend 是 relay 暴露后端给 shim/dash 的端口（backends.json 的 url 指向它）。
+	Backend int `json:"backend,omitempty"`
+	// Relay 是执行端注册的监听端口（serve -connect 里那个端口）。
+	Relay int `json:"relay,omitempty"`
+}
+
+// BackendURL 返回 backends.json 里该执行端的 url。
+func (p Policy) BackendURL() string {
+	return fmt.Sprintf("http://127.0.0.1:%d", p.Listen.Backend)
+}
+
+// RelayBackendArg 返回 relay 的 -backend 参数值（name=127.0.0.1:port）。
+func (p Policy) RelayBackendArg() string {
+	return fmt.Sprintf("%s=127.0.0.1:%d", p.Name, p.Listen.Backend)
+}
+
+// RelayListen 返回 relay 的 -listen 参数值。
+func (p Policy) RelayListen() string {
+	return fmt.Sprintf("127.0.0.1:%d", p.Listen.Relay)
+}
+
+// RelayArgs 返回启动该执行端 relay 所需的参数（不含程序名）。
+//
+// 关键点：密钥用 -token-file 而不是 -token-env。环境变量在进程启动时冻结，
+// 租约重建轮换 token 后就永远验不过；文件源每轮验签前重读，自然跟住轮换。
+func (p Policy) RelayArgs() []string {
+	return []string{
+		"relay",
+		"-listen", p.RelayListen(),
+		"-backend", p.RelayBackendArg(),
+		"-token-file", p.TokenFile,
+	}
+}
+
+// IsColab 报告是否是带租约的临时运行时。
+func (p Policy) IsColab() bool { return p.Kind == KindColab }
+
+// DefaultDir 返回策略目录（BRIDGE_EXECUTORS 可覆盖）。
+func DefaultDir() string {
+	if v := os.Getenv("BRIDGE_EXECUTORS"); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "/etc/bridge/executors"
+	}
+	return filepath.Join(home, ".config", "bridge", "executors")
+}
+
+// Load 读取一份策略文件并补默认值。返回的策略已经过校验。
+func Load(path string) (Policy, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Policy{}, err
+	}
+	var p Policy
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return Policy{}, fmt.Errorf("%s: %w", path, err)
+	}
+	if p.Name == "" {
+		p.Name = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	}
+	p.normalize()
+	if err := p.Validate(); err != nil {
+		return Policy{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return p, nil
+}
+
+// LoadDir 读取目录下全部 *.json 策略，按名字排序（apply 输出稳定）。
+func LoadDir(dir string) ([]Policy, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []Policy
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		if strings.HasPrefix(e.Name(), ".") || strings.Contains(e.Name(), ".bak") {
+			continue
+		}
+		p, err := Load(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (p *Policy) normalize() {
+	p.Kind = strings.ToLower(strings.TrimSpace(p.Kind))
+	p.TokenFile = expandHome(p.TokenFile)
+	p.LeaseFile = expandHome(p.LeaseFile)
+	if p.Listen.Backend == 0 {
+		if p.IsColab() {
+			p.Listen.Backend = DefaultColabBackendPort
+		} else {
+			p.Listen.Backend = DefaultPlainBackendPort
+		}
+	}
+	if p.Listen.Relay == 0 {
+		if p.IsColab() {
+			p.Listen.Relay = DefaultColabRelayPort
+		} else {
+			p.Listen.Relay = DefaultPlainRelayPort
+		}
+	}
+	if p.Priority == 0 {
+		if p.IsColab() {
+			p.Priority = 50 // 临时运行时是溢出层，排在常驻执行端之后
+		} else {
+			p.Priority = 10
+		}
+	}
+	if p.MaxConcurrent <= 0 {
+		if p.Sessions.Max > 0 {
+			p.MaxConcurrent = p.Sessions.Max
+		} else if p.IsColab() {
+			p.MaxConcurrent = 2
+		} else {
+			p.MaxConcurrent = 4
+		}
+	}
+	if len(p.Agents) == 0 {
+		p.Agents = []string{"pi"}
+	}
+}
+
+var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// Validate 检查策略自身是否自洽。跨策略/跨配置的冲突在 Apply 阶段检查。
+func (p Policy) Validate() error {
+	if !nameRe.MatchString(p.Name) {
+		return fmt.Errorf("name %q 非法：只允许小写字母、数字、- 和 _，最长 32", p.Name)
+	}
+	switch p.Kind {
+	case KindPlain, KindColab:
+	default:
+		return fmt.Errorf("kind %q 不支持（空 或 colab）", p.Kind)
+	}
+	if p.TokenFile == "" {
+		return fmt.Errorf("token_file 必填：bridge 不接受没有密钥的执行端")
+	}
+	if n := p.SecretLen(); n < 24 {
+		return fmt.Errorf("token_file %s 不可用（读到 %d 字符，至少要 24）：先由执行端侧写入密钥", p.TokenFile, n)
+	}
+	if p.Tunnel != "" && !strings.HasPrefix(p.Tunnel, "ws://") && !strings.HasPrefix(p.Tunnel, "wss://") {
+		return fmt.Errorf("tunnel 必须是 ws:// 或 wss:// 地址，收到 %q", p.Tunnel)
+	}
+	if p.Kind == KindColab && p.LeaseFile == "" {
+		return fmt.Errorf("kind=colab 必须给 lease_file（否则调度器无法知道租约何时到期）")
+	}
+	// 端口只在不同时为 0 的情况下比较：直接构造的 Policy（测试/内部调用）
+	// 还没走 normalize，这里不应该因此报错。
+	if p.Listen.Backend != 0 && p.Listen.Backend == p.Listen.Relay {
+		return fmt.Errorf("listen.backend 与 listen.relay 不能相同（%d）", p.Listen.Backend)
+	}
+	for _, port := range []int{p.Listen.Backend, p.Listen.Relay} {
+		if port == 0 {
+			continue
+		}
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("端口 %d 越界", port)
+		}
+	}
+	for _, r := range p.Roots {
+		if !filepath.IsAbs(r) {
+			return fmt.Errorf("roots 必须是绝对路径，收到 %q", r)
+		}
+	}
+	for k, v := range p.PathMap {
+		if !filepath.IsAbs(k) || !filepath.IsAbs(v) {
+			return fmt.Errorf("path_map 两端都必须是绝对路径：%q -> %q", k, v)
+		}
+	}
+	if len(p.Sched) > 0 && !p.IsColab() {
+		return fmt.Errorf("sched 覆盖只对 kind=colab 生效；普通执行端请改 sched.json 的通用段")
+	}
+	return nil
+}
+
+// SecretLen 返回 token_file 里的密钥长度（0 表示读不到）。
+func (p Policy) SecretLen() int {
+	raw, err := os.ReadFile(p.TokenFile)
+	if err != nil {
+		return 0
+	}
+	return len(strings.TrimSpace(string(raw)))
+}
+
+func expandHome(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || !strings.HasPrefix(s, "~") {
+		return s
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return s
+	}
+	if s == "~" {
+		return home
+	}
+	if strings.HasPrefix(s, "~/") {
+		return filepath.Join(home, s[2:])
+	}
+	return s
+}

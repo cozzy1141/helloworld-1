@@ -192,11 +192,13 @@ bridge sched why /work -agent pi                        # remote order 第一是
 2. cron 里的 `keepalive.sh` 看到 `pgrep` 有进程，判定"relay 活着"不再拉起；
 3. 执行端注册被拒，表现为 `relay 空载 → 拒绝连接` / `server busy`。
 
-`colab-lab/harness/keepalive.sh` 已加**令牌漂移守卫**：读
+`colab-lab/harness/keepalive.sh` 曾加过一个**令牌漂移守卫**：读
 `/proc/<pid>/cmdline` 的 `-token-env` 名，再比对
 `/proc/<pid>/environ` 的 token 与 `colab.token`，不一致就 `TERM/KILL` 并
-立刻重绑（systemd 要等 `RestartSec=3`，抢不回来）。systemd 侧那个实例同样以
-`collin` 身份运行，所以用户态就能替换它。
+立刻重绑。**2026-11-22 02:34 起这段补丁已删除**——根因从机制上消掉了：
+relay 改用 `-token-file`（每轮验签前重读文件，见
+[`runtime-policy.md`](runtime-policy.md) §4），令牌漂移不再可能发生，也就不需要
+拿 `/proc` 去追。
 
 2026-11-22 02:0x 已在控制面执行（root）：`systemctl disable --now
 bridge-colab-relay.service` → `inactive` + `disabled`，`:18881` 改为 cron
@@ -214,12 +216,29 @@ sudo systemctl enable  --now bridge-colab-relay.service   # 反向：交回 syst
 ### 9.3 快速自检
 
 ```bash
-PID=$(pgrep -f "[b]ridge relay -listen 127.0.0.1:18881" | head -1)
-tr '\0' '\n' < /proc/$PID/cmdline                       # -token-env <NAME>
-tr '\0' '\n' < /proc/$PID/environ | grep -i token        # 与 colab.token 比
+bridge executor ls                                       # 执行端清单 + 配置是否漂移
+bridge executor check                                    # 策略 vs 配置，漂移则退出码 1
+ss -ltnp | grep 18881                                    # 持有者应为 executor relay
+pgrep -af "executor relay -name colab"                    # 参数全部来自策略，无端口/密钥
 bridge sched colab                                       # admit=true
 BRIDGE_FORCE_BACKEND=colab bridge shim -- pi -p --no-session -ns "运行 hostname"
 ```
+
+预期：relay 的 `cmdline` 里出现 `-token-file ~/.config/bridge/colab.token`，
+不再有 `-token-env`；`bridge executor show colab` 的「启动」一行就是 keepalive
+实际执行的命令。
+
+### 9.3.1 `:18881` 现在的唯一管家
+
+```
+cron → colab-lab/harness/keepalive.sh
+     → install harness/executor-colab.json → ~/.config/bridge/executors/colab.json
+     → bridge executor apply -name colab      # 幂等，同步 backends.json / sched.json
+     → bridge executor relay -name colab -if-idle
+```
+
+端口、backend 名、密钥路径全部由策略推导，脚本里不再出现 `18881`/`19002`。
+端口已被监听时 `-if-idle` 直接退出 0，所以每分钟跑不会重启工作中的 relay。
 
 ### 9.4 面板「在线 + http 401: unauthorized」= 控制面缓存了旧 token
 
@@ -239,3 +258,10 @@ mtime/size 缓存重读，文件一变立刻跟随，长驻进程不再需要重
 历史现场：dash 20:02 启动、`colab.token` 00:52 轮换 → 02:00 起面板一直 401，
 `systemctl --user restart bridge-dash.service` 也能临时消掉，但那只是把旧 token
 换成新的，下次轮换还会复发。
+
+### 9.5 与执行端接入契约的关系
+
+Colab 这一侧现在只写一份策略文件，`backends.json` / `sched.json` / relay 参数
+全部由 `bridge executor` 推导；契约、字段含义与接入步骤见
+[`runtime-policy.md`](runtime-policy.md)。本文件的 §2–§6 仍描述调度规则本身，
+但配置落点请以策略文件为准。
