@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/proto"
@@ -50,6 +51,8 @@ type Backend struct {
 type Client struct {
 	B  Backend
 	hc *http.Client
+
+	noFileEndpoint atomic.Bool // 对端没有 /v1/fs/file（旧版执行端），之后直接走 tar
 }
 
 // New 构造客户端。
@@ -128,6 +131,10 @@ type Health struct {
 	SessionGraceS     int    `json:"session_grace_s"`      // detach 保活宽限期（秒）
 	ResumableSessions int    `json:"resumable_sessions"`   // 当前存活的可恢复会话数
 	SessionQueueWaitS int    `json:"session_queue_wait_s"` // 排队等待上限（秒）
+	Suspended         int    `json:"suspended"`            // 断线保活中的会话数
+	Queued            int    `json:"queued"`               // 排队等槽位的会话数
+	Proto             int    `json:"proto"`                // 会话协议版本；旧执行端不报（0）
+	FSFile            bool   `json:"fs_file"`              // 是否支持 /v1/fs/file 单文件读取
 	Host              string `json:"host"`
 	ErrText           string `json:"-"`
 	LatencyM          int64  `json:"-"`
@@ -246,6 +253,61 @@ func (c *Client) Kill(ctx context.Context, pid int, signal string) error {
 		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.B.URL+"/v1/kill", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if err := c.sign(req, auth.BodyHash(body)); err != nil {
+		return err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+// Sessions 是执行端的会话生命周期列表（定义在 proto，与 server 共用）。
+type Sessions = proto.Sessions
+
+// Sessions 拉取执行端当前全部会话（排队中 / 运行中 / 已挂起 / 已退出待取）。
+// 旧版执行端没有这个端点，ErrText 会是 "http 404: ..."。
+func (c *Client) Sessions(ctx context.Context) Sessions {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.B.URL+"/v1/sessions", nil)
+	if err != nil {
+		return Sessions{ErrText: err.Error()}
+	}
+	if err := c.sign(req, ""); err != nil {
+		return Sessions{ErrText: err.Error()}
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return Sessions{ErrText: err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return Sessions{ErrText: fmt.Sprintf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
+	}
+	var out Sessions
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return Sessions{ErrText: err.Error()}
+	}
+	return out
+}
+
+// KillSession 按 id 销毁执行端上的一条会话。
+func (c *Client) KillSession(ctx context.Context, id string) error {
+	body, err := json.Marshal(map[string]string{"id": id})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.B.URL+"/v1/sessions/kill", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -511,12 +573,74 @@ func (c *Client) PullDir(ctx context.Context, remoteDir, localDir string) (int, 
 	return archive.ExtractTarGz(body, localDir)
 }
 
-// PutFile 以 tar 单文件形式上传一个小文件，用于同步认证配置等。
+// ErrNotFound 表示执行端上没有这个文件。
+var ErrNotFound = errors.New("remote file not found")
+
+// fileHeader 与 server.HeaderFile 对应：有它才说明应答来自 /v1/fs/file。
+const fileHeader = "X-Bridge-File"
+
 // GetFile 读取执行端单个文件的内容。
 //
-// 执行端的 /v1/fs/get 只接受目录，所以这里拉取父目录的 tar.gz，
-// 再从中取出文件名匹配的常规文件。会话目录通常只有 1~3 个文件，代价可控。
+// 优先走 /v1/fs/file 直接取；旧版执行端没有这个端点（回一个不带标记头的 404），
+// 此时退回"拉父目录的 tar 再从里面挑"的老办法，并记住这一点。
 func (c *Client) GetFile(ctx context.Context, path string) ([]byte, error) {
+	if !c.noFileEndpoint.Load() {
+		data, supported, err := c.getFileDirect(ctx, path, 0)
+		if supported {
+			return data, err
+		}
+		c.noFileEndpoint.Store(true)
+	}
+	return c.getFileViaTar(ctx, path)
+}
+
+// GetFileFrom 只取文件 offset 之后的部分（追加写的 JSONL 增量拉取）。
+// 对端不支持单文件端点时返回 supported=false，调用方应改用 GetFile。
+func (c *Client) GetFileFrom(ctx context.Context, path string, offset int64) (data []byte, supported bool, err error) {
+	if c.noFileEndpoint.Load() {
+		return nil, false, nil
+	}
+	data, supported, err = c.getFileDirect(ctx, path, offset)
+	if !supported {
+		c.noFileEndpoint.Store(true)
+	}
+	return data, supported, err
+}
+
+func (c *Client) getFileDirect(ctx context.Context, path string, offset int64) (data []byte, supported bool, err error) {
+	q := url.Values{"path": {path}}
+	if offset > 0 {
+		q.Set("offset", strconv.FormatInt(offset, 10))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.B.URL+"/v1/fs/file?"+q.Encode(), nil)
+	if err != nil {
+		return nil, true, err
+	}
+	if err := c.sign(req, ""); err != nil {
+		return nil, true, err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, true, err
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get(fileHeader) == "" {
+		return nil, false, nil
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		data, err = io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		return data, true, err
+	case http.StatusNotFound:
+		return nil, true, fmt.Errorf("%w: %s", ErrNotFound, path)
+	default:
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, true, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+}
+
+// getFileViaTar 拉取父目录的 tar.gz，从中取出文件名匹配的常规文件。
+func (c *Client) getFileViaTar(ctx context.Context, path string) ([]byte, error) {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 
@@ -549,9 +673,10 @@ func (c *Client) GetFile(ctx context.Context, path string) ([]byte, error) {
 		}
 		return io.ReadAll(io.LimitReader(tr, 64<<20))
 	}
-	return nil, fmt.Errorf("file %s not found in %s", base, dir)
+	return nil, fmt.Errorf("%w: %s not in %s", ErrNotFound, base, dir)
 }
 
+// PutFile 以 tar 单文件形式上传一个小文件，用于同步认证配置、会话文件等。
 func (c *Client) PutFile(ctx context.Context, remoteDir, name string, data []byte, mode int64) error {
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)

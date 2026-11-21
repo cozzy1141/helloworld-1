@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 
 	"github.com/stickland1101/bridge/internal/archive"
 )
@@ -92,4 +93,67 @@ func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"exists": true, "is_dir": st.IsDir(), "entries": files, "path": p,
 	})
+}
+
+// maxFileBytes 是 /v1/fs/file 单次返回的上限。
+const maxFileBytes = 64 << 20
+
+// HeaderFile 标记响应确实来自 /v1/fs/file。旧版执行端没有这个端点，会落到
+// 首页路由回一个裸 404；客户端靠这个头区分"文件不存在"与"端点不存在"，
+// 后者退回 tar 方式。
+const HeaderFile = "X-Bridge-File"
+
+// handleFSFile 直接返回单个常规文件的内容，可带 offset 只取尾部。
+//
+// 会话文件同步每次只要一个 JSONL；以前只能把整个父目录打成 tar 再从里面挑，
+// 目录里有多少历史会话就白传多少。offset 让追加写的文件可以增量拉取。
+func (s *Server) handleFSFile(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(HeaderFile, "1")
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	p, err := s.resolvePath(q.Get("path"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	var offset int64
+	if v := q.Get("offset"); v != "" {
+		if offset, err = strconv.ParseInt(v, 10, 64); err != nil || offset < 0 {
+			http.Error(w, "bad offset", http.StatusBadRequest)
+			return
+		}
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		http.Error(w, "not a regular file", http.StatusBadRequest)
+		return
+	}
+	size := st.Size()
+	if offset > size {
+		offset = size
+	}
+	n := size - offset
+	if n > maxFileBytes {
+		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+	w.Header().Set("X-Bridge-File-Size", strconv.FormatInt(size, 10))
+	// 只发 stat 时看到的那一段：文件此刻还在被追加也不会多发，Content-Length 始终准确。
+	_, _ = io.CopyN(w, f, n)
 }

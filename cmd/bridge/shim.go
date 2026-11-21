@@ -7,18 +7,20 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"strconv"
-	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/pathmap"
-	"github.com/stickland1101/bridge/internal/proto"
+	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/router"
+	"github.com/stickland1101/bridge/internal/sessionclient"
 	"github.com/stickland1101/bridge/internal/sessionfile"
 	"github.com/stickland1101/bridge/internal/sessionlog"
 )
@@ -52,8 +54,14 @@ func cmdShim(args []string) {
 	// stdin 必须从第一毫秒就开始读：codeg 拉起进程后立刻就会写第一条 prompt，
 	// 而这里还要探测/推目录、同步会话文件（可能几十秒）。没人读 stdin 时
 	// 内核管道只有 64KB，写满后对端 write 阻塞 —— 用户看到的就是"消息发不出去"。
-	stdinBuf := newStdinBuffer(8 << 20)
-	go stdinBuf.readFrom(os.Stdin)
+	// 读进来的输入按偏移保留：断线后能重发，回落本地时能从头重放。
+	stdinBuf := sessionclient.NewInput(8 << 20)
+	go stdinBuf.Feed(os.Stdin)
+
+	// 被上游终止（codeg 结束会话时发 SIGTERM）要体面收场：通知执行端立刻回收
+	// 远端进程，而不是让它空等一个 detach 宽限期、白占一个会话槽。
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -73,13 +81,30 @@ func cmdShim(args []string) {
 	if err != nil {
 		logf.Printf("CONFIG-ERR %v", err)
 		if fallback {
-			execLocal(logf, localBin, args, stdinBuf)
+			execLocal(logf, localBin, args, stdinBuf, sigCh)
 		}
 		os.Exit(127)
 	}
 
+	// 放置规则：面板拖拽写、shim 读。读不到就按默认选路，绝不因为它挂掉会话。
+	pl, perr := placement.Load(placement.DefaultPath())
+	if perr != nil {
+		logf.Printf("PLACEMENT-LOAD-ERR %v", perr)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	var gotSignal os.Signal
+	sigDone := make(chan struct{})
+	go func() {
+		select {
+		case gotSignal = <-sigCh:
+			logf.Printf("SIGNAL %v", gotSignal)
+			cancel()
+		case <-ctx.Done():
+		}
+		close(sigDone)
+	}()
 
 	// 本地兜底也要有标记，否则 guard 会误判无活跃会话。
 	markRelease := markActive(logf)
@@ -101,11 +126,43 @@ func cmdShim(args []string) {
 		logf.Printf("SESSION-PLAN kind=%d local=%q has_local=%v expected_id=%s",
 			sessPlan.Kind, sessPlan.LocalPath, sessPlan.HasLocal, sessPlan.ExpectedID)
 	}
+	if sessPlan.ExpectedID != "" {
+		logf.sess.SetSID(sessPlan.ExpectedID) // 面板据此把放置规则精确绑到这条会话
+	}
 
 	cands := rt.Candidates(ctx, true)
+	// 健康但饱和的远端排在后面：执行端会让我们排队，而不是在控制面提前回落。
+	// 排队时限由执行端的 -session-queue-wait 决定；超时后它会回 busy，我们才换后端/回落。
+	if extra := rt.QueuedCandidates(ctx, true); len(extra) > 0 {
+		cands = append(cands, extra...)
+		logf.Printf("SATURATED-QUEUE %d backend(s): %v", len(extra), namesOf(extra))
+	}
 	// 空载语义：没有任何远端（执行端挂载）候选时，分流整体不生效，
 	// 会话直接回落本地 agent——不做任何唤醒/启停，也不等待。
 	logf.Printf("CANDIDATES %d remote=%v", len(cands), hasRemote(cands))
+
+	// 放置规则：决定这条会话"应该在哪跑"。它不会迁移正在运行的进程，
+	// 只影响本次（下一次接续/新建）选路。
+	if _, pin, pinned := pl.Lookup(sessPlan.ExpectedID, cwd); pinned {
+		logf.Printf("PLACEMENT backend=%s key_sid=%q cwd=%s", pin.Backend, sessPlan.ExpectedID, cwd)
+		logf.event(sessionlog.KindPlace, pin.Backend, "placement="+pin.Backend, 0, false)
+		if pin.Backend == placement.BackendLocal {
+			// 明确要求不分流：即使远端在线也不去。这是"本会话不能离开本机"的保证。
+			logf.Printf("PLACEMENT-LOCAL 按放置规则在本地运行")
+			execLocal(logf, localBin, args, stdinBuf, sigCh)
+		}
+		if !backendConfigured(rt, pin.Backend) {
+			logf.Printf("PLACEMENT-UNKNOWN backend=%s 不在 backends.json 里", pin.Backend)
+			logf.event(sessionlog.KindEnd, pin.Backend, "placement backend not configured", 1, true)
+			os.Exit(1)
+		}
+		cands = pinCandidates(rt, ctx, pin.Backend, logf)
+		if len(cands) == 0 {
+			logf.Printf("PLACEMENT-UNAVAILABLE backend=%s 在等待时限内不可用；不回落本地（放置规则是硬约束）", pin.Backend)
+			logf.event(sessionlog.KindEnd, pin.Backend, "placement backend unavailable", 1, true)
+			os.Exit(1)
+		}
+	}
 
 	for _, b := range cands {
 		if b.Local {
@@ -155,76 +212,74 @@ func cmdShim(args []string) {
 				argv = append([]string{remoteBin}, sessPlan.RemoteArgv(args, res.remotePath)...)
 			}
 		}
-		// 断联韧性（R1）：BRIDGE_SHIM_RESUME=1 时用带 Hello 握手 + full-jitter
-		// 重连的 resilient pump；否则保持原 pump，字节级兼容旧行为。
-		if envOr("BRIDGE_SHIM_RESUME", "0") == "1" {
-			rp := &resilientPump{
-				dial: func(ctx context.Context) (*websocket.Conn, error) {
+		// 是否走可恢复会话由执行端说了算（health.session_resume：它配置了 detach 宽限期）。
+		// BRIDGE_SHIM_RESUME=0 可强制退回直通模式。
+		h, _ := rt.Cached(b.Name)
+		resume := h.SessionResume && envOr("BRIDGE_SHIM_RESUME", "1") != "0"
+		backendName := b.Name
+		pc := sessionclient.Config{
+			Dial: func(ctx context.Context) (*websocket.Conn, error) {
+				if resume {
 					return c.SessionResumable(ctx, remoteCwd, argv)
-				},
-				stdinBuf: stdinBuf,
-				emit: func(kind byte, data []byte) {
-					if kind == proto.TypeStderr {
-						os.Stderr.Write(data)
-					} else {
-						os.Stdout.Write(data)
-					}
-				},
-				logf: logf.Printf,
-				cfg:  resilientConfigFromEnv(),
-				event: func(kind, reason string, fail bool) {
-					logf.event(kind, "", reason, 0, fail)
-				},
-			}
-			// 重连成功后触发文件增量同步（可选，默认关闭保守）。
-			if envOr("BRIDGE_SESSION_INCREMENTAL", "0") == "1" && sessionRemotePath != "" {
-				rp.onReconnect = func() {
-					rc, rcancel := context.WithTimeout(context.Background(), 30*time.Second)
-					defer rcancel()
-					reconcileSessionIncremental(rc, c, sessPlan, cwd, remoteCwd, sessionRemotePath, logf)
 				}
-			}
-			logf.Printf("FORWARD-RESILIENT backend=%s url=%s dial_ms=%d", b.Name, b.URL, time.Since(start).Milliseconds())
-			logf.event(sessionlog.KindRoute, b.Name, "", 0, false)
-			logf.event(sessionlog.KindConnect, b.Name, "", 0, false)
-			res := rp.run(ctx)
-			if sessionRemotePath != "" {
-				pullCtx, pullCancel := context.WithTimeout(context.Background(), 60*time.Second)
-				finishSession(pullCtx, c, sessPlan, cwd, remoteCwd, sessionRemotePath, logf)
-				pullCancel()
-			}
-			logf.Printf("SHIM-OUT backend=%s code=%d fallback=%v total_ms=%d", b.Name, res.Code, res.Fallback, time.Since(start).Milliseconds())
-			if res.Fallback && fallback {
-				// 网络不可恢复且此前无输出：安全回落本地，不会重复输出。
-				logf.event(sessionlog.KindFallback, b.Name, "resume giveup", 0, true)
-				execLocal(logf, localBin, args, stdinBuf)
-			}
-			if res.Fallback {
-				logf.event(sessionlog.KindFallback, b.Name, "resume giveup (no local fallback)", 0, true)
-			}
-			logf.event(sessionlog.KindEnd, b.Name, "", res.Code, res.Code != 0)
-			os.Exit(res.Code)
+				return c.Session(ctx, remoteCwd, argv)
+			},
+			Resume: resume,
+			Input:  stdinBuf,
+			Stdout: os.Stdout,
+			Stderr: os.Stderr,
+			Logf:   logf.Printf,
+			Event: func(kind, reason string, fail bool) {
+				logf.event(kind, backendName, reason, 0, fail)
+			},
+			MaxAttempts:  atoiOr(envOr("BRIDGE_RESUME_MAX_ATTEMPTS", "20"), 20),
+			MaxTotalWait: time.Duration(atoiOr(envOr("BRIDGE_RESUME_MAX_WAIT_S", "300"), 300)) * time.Second,
+			// 边缘代理 / LB 常会掐掉长时间静默的 WS；pi 思考阶段可能几十秒没有帧。
+			PingEvery: time.Duration(atoiOr(envOr("BRIDGE_WS_PING", "25"), 25)) * time.Second,
 		}
+		// 重连成功后做一次会话文件增量对齐（可选，默认关闭）。
+		if resume && envOr("BRIDGE_SESSION_INCREMENTAL", "0") == "1" && sessionRemotePath != "" {
+			pc.OnResume = func() {
+				rc, rcancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer rcancel()
+				reconcileSessionIncremental(rc, c, sessPlan, cwd, remoteCwd, sessionRemotePath, logf)
+			}
+		}
+		logf.Printf("FORWARD backend=%s url=%s resume=%v prep_ms=%d", b.Name, b.URL, resume, time.Since(start).Milliseconds())
+		logf.event(sessionlog.KindRoute, b.Name, "", 0, false)
+		stopHeartbeat := startHeartbeat(logf)
+		res := sessionclient.Run(ctx, pc)
+		stopHeartbeat()
 
-		conn, err := c.Session(ctx, remoteCwd, argv)
-		if err != nil {
-			logf.Printf("DIAL-FAIL backend=%s err=%v", b.Name, err)
-			logf.event(sessionlog.KindDisconnect, b.Name, "dial failed: "+err.Error(), 0, true)
+		if res.NeverConnected && gotSignalOrNil(sigDone, &gotSignal) == nil {
+			// 这个后端压根没接上：换下一个。输入一个字节都没丢（仍从 0 保留）。
+			logf.Printf("DIAL-FAIL backend=%s err=%s", b.Name, res.Reason)
 			rt.Invalidate(b.Name)
 			continue
 		}
-		logf.Printf("FORWARD backend=%s url=%s dial_ms=%d", b.Name, b.URL, time.Since(start).Milliseconds())
-		logf.event(sessionlog.KindRoute, b.Name, "", 0, false)
-		logf.event(sessionlog.KindConnect, b.Name, "", 0, false)
-		code := pump(conn, stdinBuf, logf)
 		if sessionRemotePath != "" {
-			pullCtx, pullCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			// 被信号终止时上游很快会补一刀 SIGKILL，拉回会话文件只给很短的时间。
+			pullWait := 60 * time.Second
+			if gotSignalOrNil(sigDone, &gotSignal) != nil {
+				pullWait = 8 * time.Second
+			}
+			pullCtx, pullCancel := context.WithTimeout(context.Background(), pullWait)
 			finishSession(pullCtx, c, sessPlan, cwd, remoteCwd, sessionRemotePath, logf)
 			pullCancel()
 		}
-		logf.Printf("SHIM-OUT backend=%s code=%d total_ms=%d", b.Name, code, time.Since(start).Milliseconds())
-		logf.event(sessionlog.KindEnd, b.Name, "", code, code != 0)
-		os.Exit(code)
+		logf.Printf("SHIM-OUT backend=%s code=%d exited=%v fallback=%v reason=%q total_ms=%d",
+			b.Name, res.Code, res.Exited, res.Fallback, res.Reason, time.Since(start).Milliseconds())
+		if sig := gotSignalOrNil(sigDone, &gotSignal); sig != nil {
+			logf.event(sessionlog.KindEnd, b.Name, "signal "+sig.String(), 128+int(sig.(syscall.Signal)), false)
+			os.Exit(128 + int(sig.(syscall.Signal)))
+		}
+		if !res.Exited && res.Fallback && fallback {
+			// 远端不可恢复且从未输出：本地从头执行是安全的，不会重复输出。
+			logf.event(sessionlog.KindFallback, b.Name, res.Reason, 0, true)
+			execLocal(logf, localBin, args, stdinBuf, sigCh)
+		}
+		logf.event(sessionlog.KindEnd, b.Name, res.Reason, res.Code, res.Code != 0)
+		os.Exit(res.Code)
 	}
 
 	// 零执行器（no-executor）：没有任何远端候选时，分流整体不生效，
@@ -233,7 +288,7 @@ func cmdShim(args []string) {
 	logf.Printf("NO-BACKEND no_executor=true not_offloaded=true fallback=%v", fallback)
 	logf.event(sessionlog.KindFallback, "", "no executor", 0, false)
 	if fallback {
-		execLocal(logf, localBin, args, stdinBuf)
+		execLocal(logf, localBin, args, stdinBuf, sigCh)
 	}
 	os.Exit(1)
 }
@@ -548,145 +603,129 @@ func reconcileSessionIncremental(ctx context.Context, c *client.Client, plan ses
 	}
 }
 
-// pump 在本地 stdio 与 WS 之间双向搬运，返回远端退出码。
-func pump(conn *websocket.Conn, stdinBuf *stdinBuffer, logf *logger) int {
-	defer conn.Close()
-
-	// 边缘代理 / LB 常会掐掉长时间静默的 WS。
-	// pi 的 RPC 在思考阶段可能几十秒没有帧，因此定时 ping 保活。
-	// WriteControl 与 WriteMessage 并发安全，不用抢 wmu。
-	// 同时定期写会话活动心跳：让 dash 的会话视图能实时看到"运行中"的
-	// 长会话（否则 START/CONNECT 会被尾部截断挤掉，只剩已结束会话）。
-	pingStop := make(chan struct{})
-	defer close(pingStop)
+// startHeartbeat 在长会话期间定期落一条活动事件，让 dash 的会话视图能持续
+// 看到"运行中"的会话（否则 START/CONNECT 会被尾部截断挤掉，只剩已结束的）。
+// 默认 20s，BRIDGE_HEARTBEAT=0 关闭。返回的函数用于停止。
+func startHeartbeat(logf *logger) func() {
+	every, err := strconv.Atoi(envOr("BRIDGE_HEARTBEAT", "20"))
+	if err != nil {
+		every = 20
+	}
+	if every <= 0 {
+		return func() {}
+	}
+	stop := make(chan struct{})
 	go func() {
-		iv := time.Duration(atoiOr(envOr("BRIDGE_WS_PING", "25"), 25)) * time.Second
-		if iv <= 0 {
-			return
-		}
-		t := time.NewTicker(iv)
+		t := time.NewTicker(time.Duration(every) * time.Second)
 		defer t.Stop()
 		for {
 			select {
-			case <-pingStop:
+			case <-stop:
 				return
 			case <-t.C:
-				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err != nil {
-					return
-				}
+				logf.event(sessionlog.KindHeartbeat, "", "", 0, false)
 			}
 		}
 	}()
+	return func() { close(stop) }
+}
 
-	// 会话活动心跳：长会话期间定期落一条事件，让 dash 能把"运行中"的
-	// 会话持续显示在视图里。默认 20s，0 关闭。独立 ticker，避免与 WS
-	// ping 间隔耦合；pump 退出时由 hbStop 收尾。
-	hbEvery := atoiOr(envOr("BRIDGE_HEARTBEAT", "20"), 20)
-	if hbEvery > 0 {
-		hbStop := make(chan struct{})
-		defer close(hbStop)
-		go func() {
-			t := time.NewTicker(time.Duration(hbEvery) * time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-hbStop:
-					return
-				case <-t.C:
-					logf.event(sessionlog.KindHeartbeat, "", "", 0, false)
-				}
-			}
-		}()
-	}
-
-	var wmu sync.Mutex
-	write := func(b []byte) error {
-		wmu.Lock()
-		defer wmu.Unlock()
-		conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-		return conn.WriteMessage(websocket.BinaryMessage, b)
-	}
-
-	// stdin -> 远端。
-	// 数据来自 stdinBuf：连上 WS 之前到的输入已经在缓冲里，既不丢也不会卡住对端。
-	go func() {
-		for {
-			chunk, ok := stdinBuf.next()
-			if !ok {
-				// 半关闭：告诉远端不会再有输入，让 pi 自己收尾。
-				_ = write(proto.CtrlFrame(proto.Ctrl{EOF: true}))
-				return
-			}
-			if write(proto.New(proto.TypeStdin, chunk)) != nil {
-				return
-			}
-		}
-	}()
-
-	for {
-		_, data, err := conn.ReadMessage()
-		if err != nil {
-			logf.Printf("WS-READ-ERR %v", err)
-			logf.event(sessionlog.KindDisconnect, "", "ws read: "+err.Error(), 0, true)
-			return 255
-		}
-		f, err := proto.Parse(data)
-		if err != nil {
-			continue
-		}
-		switch f.Type {
-		case proto.TypeStdout:
-			os.Stdout.Write(f.Data)
-		case proto.TypeStderr:
-			os.Stderr.Write(f.Data)
-		case proto.TypeMeta:
-			logf.Printf("REMOTE-META %s", string(f.Data))
-		case proto.TypeExit:
-			code, ok := proto.ParseExit(f.Data)
-			if !ok {
-				return 1
-			}
-			return code
-		}
+// gotSignalOrNil 在不阻塞的前提下返回已收到的终止信号。
+func gotSignalOrNil(done <-chan struct{}, sig *os.Signal) os.Signal {
+	select {
+	case <-done:
+		return *sig
+	default:
+		return nil
 	}
 }
 
-// execLocal 直接在本机拉起真二进制，保证"分流失败也不中断用户会话"。
-// execLocal 直接在本机拉起真二进制，保证"分流失败也不中断用户会话"。
+// execLocal 直接在本机拉起真二进制，保证"分流失败也不中断用户会话"。不返回。
 //
-// stdin 必须走 stdinBuf：分流决策（探测、推目录）期间已经收到的输入在缓冲里，
-// 直接把 os.Stdin 交给子进程会把这部分字节吞掉 —— 表现为"本地兜底后第一句话丢失"。
-func execLocal(logf *logger, bin string, args []string, stdinBuf *stdinBuffer) {
+// stdin 必须从输入日志的第 0 字节重放：分流决策（探测、推目录）期间已经收到的
+// 输入都在里面，直接把 os.Stdin 交给子进程会把这部分吞掉——表现为
+// "本地兜底后第一句话丢失"。
+func execLocal(logf *logger, bin string, args []string, in *sessionclient.Input, sigCh <-chan os.Signal) {
 	logf.Printf("FALLBACK-LOCAL bin=%s", bin)
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	if stdinBuf == nil {
+	if in == nil {
 		cmd.Stdin = os.Stdin
 	} else {
 		pr, pw := io.Pipe()
 		cmd.Stdin = pr
 		go func() {
-			defer pw.Close()
-			for {
-				chunk, ok := stdinBuf.next()
-				if !ok {
-					return
-				}
-				if _, err := pw.Write(chunk); err != nil {
-					return
-				}
+			err := in.CopyFrom(in.Base(), pw)
+			pw.CloseWithError(err)
+		}()
+	}
+	if err := cmd.Start(); err != nil {
+		logf.Printf("LOCAL-ERR %v", err)
+		os.Exit(127)
+	}
+	// 我们接管了终止信号，就得负责转交给子进程，否则上游杀不掉本地会话。
+	if sigCh != nil {
+		go func() {
+			for sig := range sigCh {
+				_ = cmd.Process.Signal(sig)
 			}
 		}()
 	}
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Wait(); err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
+			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				os.Exit(128 + int(ws.Signal()))
+			}
 			os.Exit(ee.ExitCode())
 		}
 		logf.Printf("LOCAL-ERR %v", err)
 		os.Exit(127)
 	}
 	os.Exit(0)
+}
+
+// backendConfigured 判断名字是否在配置里（含 local）。
+func backendConfigured(rt *router.Router, name string) bool {
+	for _, b := range rt.Config().Backends {
+		if b.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// pinCandidates 只保留被钉住的后端；它暂时不在线时等待一会儿（执行端可能正在重连）。
+// 等待期间不碰其他后端：放置是硬约束，宁可失败也不悄悄换地方跑。
+func pinCandidates(rt *router.Router, ctx context.Context, name string, logf *logger) []client.Backend {
+	wait := time.Duration(atoiOr(envOr("BRIDGE_PLACEMENT_WAIT", "30"), 30)) * time.Second
+	deadline := time.Now().Add(wait)
+	for {
+		rt.Invalidate(name)
+		var out []client.Backend
+		for _, b := range append(rt.Candidates(ctx, true), rt.QueuedCandidates(ctx, true)...) {
+			if b.Name == name {
+				out = append(out, b)
+			}
+		}
+		if len(out) > 0 || time.Now().After(deadline) {
+			return out
+		}
+		logf.Printf("PLACEMENT-WAIT backend=%s 尚未就绪，1s 后重试", name)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func namesOf(bs []client.Backend) []string {
+	out := make([]string, len(bs))
+	for i, b := range bs {
+		out[i] = b.Name
+	}
+	return out
 }
 
 // hasRemote 判断候选里是否有非本地后端。

@@ -1,0 +1,447 @@
+package sessionclient
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/server"
+)
+
+const token = "0123456789abcdef0123456789abcdef"
+
+// chaosProxy 是夹在客户端与执行端之间的 TCP 转发器，可以随时掐断全部连接、
+// 或在一段时间内拒绝新连接——用来模拟隧道抖动与 relay 重启。
+type chaosProxy struct {
+	ln     net.Listener
+	target string
+
+	mu      sync.Mutex
+	conns   map[net.Conn]struct{}
+	blocked bool
+	accepts int
+	cuts    int
+}
+
+func (p *chaosProxy) stats() (accepts, cuts int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.accepts, p.cuts
+}
+
+func newChaosProxy(t *testing.T, target string) *chaosProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &chaosProxy{ln: ln, target: target, conns: map[net.Conn]struct{}{}}
+	go p.loop()
+	t.Cleanup(func() { ln.Close(); p.cut() })
+	return p
+}
+
+func (p *chaosProxy) url() string { return "http://" + p.ln.Addr().String() }
+
+func (p *chaosProxy) loop() {
+	for {
+		c, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		p.mu.Lock()
+		blocked := p.blocked
+		p.accepts++
+		p.mu.Unlock()
+		if blocked {
+			c.Close()
+			continue
+		}
+		up, err := net.Dial("tcp", p.target)
+		if err != nil {
+			c.Close()
+			continue
+		}
+		p.mu.Lock()
+		p.conns[c], p.conns[up] = struct{}{}, struct{}{}
+		p.mu.Unlock()
+		go func() { io.Copy(up, c); up.Close(); c.Close() }()
+		go func() { io.Copy(c, up); up.Close(); c.Close() }()
+	}
+}
+
+// cut 掐断当前所有连接（RST 语义：两端都立刻看到错误）。
+func (p *chaosProxy) cut() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cuts++
+	for c := range p.conns {
+		if tc, ok := c.(*net.TCPConn); ok {
+			tc.SetLinger(0)
+		}
+		c.Close()
+		delete(p.conns, c)
+	}
+}
+
+func (p *chaosProxy) block(b bool) {
+	p.mu.Lock()
+	p.blocked = b
+	p.mu.Unlock()
+}
+
+type harness struct {
+	t     *testing.T
+	root  string
+	proxy *chaosProxy
+	srv   *server.Server
+	cl    *client.Client
+}
+
+func newHarness(t *testing.T, cfg server.Config) *harness {
+	t.Helper()
+	root := t.TempDir()
+	cfg.Token, cfg.Name = token, "t"
+	cfg.AllowSession = true
+	cfg.AllowedRoots = []string{root}
+	cfg.MaxJobs, cfg.MaxSessions = 4, 4
+	srv := server.New(cfg)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() { srv.Close(); ts.Close() })
+	proxy := newChaosProxy(t, strings.TrimPrefix(ts.URL, "http://"))
+	return &harness{t: t, root: root, proxy: proxy, srv: srv,
+		cl: client.New(client.Backend{Name: "t", URL: proxy.url(), Token: token})}
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *syncBuf) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+func (s *syncBuf) Len() int       { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Len() }
+
+type logSink struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logSink) logf(f string, a ...any) {
+	l.mu.Lock()
+	l.lines = append(l.lines, fmt.Sprintf(f, a...))
+	l.mu.Unlock()
+}
+func (l *logSink) count(sub string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, s := range l.lines {
+		if strings.Contains(s, sub) {
+			n++
+		}
+	}
+	return n
+}
+func (l *logSink) dump() string { l.mu.Lock(); defer l.mu.Unlock(); return strings.Join(l.lines, "\n") }
+
+func (h *harness) config(resume bool, argv []string, in *Input, out *syncBuf, lg *logSink) Config {
+	return Config{
+		Dial: func(ctx context.Context) (*websocket.Conn, error) {
+			if resume {
+				return h.cl.SessionResumable(ctx, h.root, argv)
+			}
+			return h.cl.Session(ctx, h.root, argv)
+		},
+		Resume: resume, Input: in, Stdout: out, Stderr: out, Logf: lg.logf,
+		// 测试里退避压到毫秒级，所以把次数预算放大，等效于线上"几分钟内持续重试"。
+		BaseDelay: 5 * time.Millisecond, MaxDelay: 40 * time.Millisecond, MaxAttempts: 1000,
+		PingEvery: 200 * time.Millisecond,
+	}
+}
+
+func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("超时未满足：%s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// 核心回测（P1 透明）：链路被反复掐断期间持续双向传输，
+// 最终下游看到的字节流必须与输入逐字节一致——不丢、不重、不乱序。
+func TestPumpSurvivesRepeatedDisconnects(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: 10 * time.Second})
+	in := NewInput(8 << 20)
+	pr, pw := io.Pipe()
+	go in.Feed(pr)
+	var out syncBuf
+	var lg logSink
+
+	var want bytes.Buffer
+	const lines = 12000
+	for i := 0; i < lines; i++ {
+		fmt.Fprintf(&want, "line-%06d %s\n", i, strings.Repeat("p", i%97))
+	}
+	go func() {
+		data := want.Bytes()
+		for len(data) > 0 {
+			n := 1000
+			if n > len(data) {
+				n = len(data)
+			}
+			pw.Write(data[:n])
+			data = data[n:]
+			time.Sleep(time.Millisecond)
+		}
+		pw.Close()
+	}()
+	stopCuts := make(chan struct{})
+	go func() {
+		t := time.NewTicker(60 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopCuts:
+				return
+			case <-t.C:
+				h.proxy.cut()
+			}
+		}
+	}()
+
+	res := Run(context.Background(), h.config(true, []string{"cat"}, in, &out, &lg))
+	close(stopCuts)
+	_, cuts := h.proxy.stats()
+	if !res.Exited || res.Code != 0 {
+		t.Fatalf("应正常退出：%+v\n%s", res, lg.dump())
+	}
+	if cuts < 3 || lg.count("SESSION-RESUMED") < 3 {
+		t.Fatalf("测试没有真正经历重连：cuts=%d resumed=%d", cuts, lg.count("SESSION-RESUMED"))
+	}
+	if got := out.String(); got != want.String() {
+		t.Fatalf("字节流不一致：got %d bytes want %d bytes（首个差异在 %d）；重连 %d 次",
+			len(got), want.Len(), firstDiff(got, want.String()), lg.count("SESSION-RESUMED"))
+	}
+	t.Logf("掐线 %d 次、成功续传 %d 次，%d 字节往返无差异", cuts, lg.count("SESSION-RESUMED"), want.Len())
+}
+
+func firstDiff(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return n
+}
+
+// 断线期间远端产生的输出，重连后必须补齐。
+func TestPumpCatchesUpOutputProducedWhileOffline(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: 10 * time.Second})
+	in := NewInput(1 << 20)
+	pr, pw := io.Pipe()
+	go in.Feed(pr)
+	defer pw.Close()
+	var out syncBuf
+	var lg logSink
+	script := `i=0; while [ $i -lt 30 ]; do echo n-$i; i=$((i+1)); sleep 0.03; done`
+
+	done := make(chan Result, 1)
+	go func() { done <- Run(context.Background(), h.config(true, []string{"sh", "-c", script}, in, &out, &lg)) }()
+	waitFor(t, 3*time.Second, "先收到一些输出", func() bool { return strings.Contains(out.String(), "n-3\n") })
+	h.proxy.block(true)
+	h.proxy.cut()
+	time.Sleep(500 * time.Millisecond) // 离线期间脚本继续跑
+	h.proxy.block(false)
+
+	res := <-done
+	if !res.Exited || res.Code != 0 {
+		t.Fatalf("%+v\n%s", res, lg.dump())
+	}
+	var want strings.Builder
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&want, "n-%d\n", i)
+	}
+	if out.String() != want.String() {
+		t.Fatalf("输出不完整或有重复：\n%q", out.String())
+	}
+}
+
+// 执行端没开可恢复（或是旧版本）：即便客户端想走可恢复路径，也要自动降级成直通。
+func TestPumpFallsBackToLegacyServer(t *testing.T) {
+	h := newHarness(t, server.Config{}) // 无 grace
+	for _, resume := range []bool{true, false} {
+		in := NewInput(1 << 20)
+		go in.Feed(strings.NewReader("hello legacy\n"))
+		var out syncBuf
+		var lg logSink
+		res := Run(context.Background(), h.config(resume, []string{"sh", "-c", "cat; exit 4"}, in, &out, &lg))
+		if !res.Exited || res.Code != 4 || out.String() != "hello legacy\n" {
+			t.Fatalf("resume=%v：%+v out=%q\n%s", resume, res, out.String(), lg.dump())
+		}
+		if resume && lg.count("SESSION-LEGACY") != 1 {
+			t.Fatalf("应记录降级：\n%s", lg.dump())
+		}
+	}
+}
+
+// 旧式会话中途断线：没有恢复点，不重连、不回落本地（远端可能已执行了一半）。
+func TestPumpLegacyDisconnectDoesNotRetry(t *testing.T) {
+	h := newHarness(t, server.Config{})
+	in := NewInput(1 << 20)
+	pr, pw := io.Pipe()
+	go in.Feed(pr)
+	defer pw.Close()
+	var out syncBuf
+	var lg logSink
+	done := make(chan Result, 1)
+	go func() {
+		done <- Run(context.Background(), h.config(false, []string{"sh", "-c", "echo up; cat"}, in, &out, &lg))
+	}()
+	waitFor(t, 3*time.Second, "会话建立", func() bool { return out.String() == "up\n" })
+	before, _ := h.proxy.stats()
+	h.proxy.cut()
+	res := <-done
+	if res.Exited || res.Code != 255 || res.Fallback || res.NeverConnected {
+		t.Fatalf("got %+v", res)
+	}
+	if after, _ := h.proxy.stats(); after != before {
+		t.Fatal("旧式会话断线后不应重拨")
+	}
+}
+
+// 后端根本连不上：快速放弃并告诉调用方"可以换后端/回落本地"，输入一个字节不丢。
+func TestPumpNeverConnectedIsFastAndReplayable(t *testing.T) {
+	in := NewInput(1 << 20)
+	go in.Feed(strings.NewReader("first prompt\n"))
+	var lg logSink
+	dials := 0
+	cfg := Config{
+		Dial:   func(context.Context) (*websocket.Conn, error) { dials++; return nil, errors.New("connection refused") },
+		Resume: true, Input: in, Logf: lg.logf,
+		BaseDelay: 5 * time.Millisecond, MaxDelay: 20 * time.Millisecond,
+	}
+	start := time.Now()
+	res := Run(context.Background(), cfg)
+	if !res.NeverConnected || !res.Fallback || res.Exited {
+		t.Fatalf("got %+v", res)
+	}
+	if dials != 2 || time.Since(start) > time.Second {
+		t.Fatalf("未建立会话时应只试 2 次并尽快让位：dials=%d 用时 %v", dials, time.Since(start))
+	}
+	// 回落本地：从第 0 字节重放。
+	var local bytes.Buffer
+	if err := in.CopyFrom(0, &local); err != nil || local.String() != "first prompt\n" {
+		t.Fatalf("回落时输入应完整可重放：%q %v", local.String(), err)
+	}
+}
+
+// 离线超过宽限期，远端会话已被回收：必须明确失败，不能悄悄另起一个进程接在半截输出后面。
+func TestPumpSessionGoneIsFatal(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: 150 * time.Millisecond})
+	in := NewInput(1 << 20)
+	pr, pw := io.Pipe()
+	go in.Feed(pr)
+	defer pw.Close()
+	var out syncBuf
+	var lg logSink
+	marker := filepath.Join(h.root, "starts")
+	script := fmt.Sprintf(`echo x >> %s; echo up; cat`, marker)
+
+	done := make(chan Result, 1)
+	go func() { done <- Run(context.Background(), h.config(true, []string{"sh", "-c", script}, in, &out, &lg)) }()
+	waitFor(t, 3*time.Second, "会话建立", func() bool { return out.String() == "up\n" })
+	h.proxy.block(true)
+	h.proxy.cut()
+	time.Sleep(700 * time.Millisecond) // 超过 grace + 回收
+	h.proxy.block(false)
+
+	res := <-done
+	if res.Exited || res.Fallback || !strings.Contains(res.Reason, "unknown_session") {
+		t.Fatalf("应以 unknown_session 明确失败且不回落：%+v\n%s", res, lg.dump())
+	}
+	if b, _ := os.ReadFile(marker); strings.Count(string(b), "x") != 1 {
+		t.Fatalf("远端进程被启动了 %d 次（应恰好 1 次）", strings.Count(string(b), "x"))
+	}
+}
+
+// 调用方取消（shim 收到终止信号）：执行端应立刻回收，而不是空等一个宽限期。
+func TestPumpCancelReapsRemoteImmediately(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: time.Minute})
+	in := NewInput(1 << 20)
+	pr, pw := io.Pipe()
+	go in.Feed(pr)
+	defer pw.Close()
+	var out syncBuf
+	var lg logSink
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan Result, 1)
+	go func() {
+		done <- Run(ctx, h.config(true, []string{"sh", "-c", "echo $$; exec sleep 60"}, in, &out, &lg))
+	}()
+	waitFor(t, 3*time.Second, "拿到远端 pid", func() bool { return strings.HasSuffix(out.String(), "\n") })
+	pid, err := strconv.Atoi(strings.TrimSpace(out.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	res := <-done
+	if res.Exited || res.Code != 255 {
+		t.Fatalf("got %+v", res)
+	}
+	waitFor(t, 4*time.Second, "取消后远端进程立即被回收（grace 是 1 分钟）", func() bool {
+		return syscall.Kill(pid, 0) != nil
+	})
+}
+
+// 重连预算在每次成功接回后清零：零星抖动的总次数超过 MaxAttempts 也不会判死。
+func TestPumpRetryBudgetResetsAfterResume(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: 10 * time.Second})
+	in := NewInput(1 << 20)
+	pr, pw := io.Pipe()
+	go in.Feed(pr)
+	var out syncBuf
+	var lg logSink
+	cfg := h.config(true, []string{"cat"}, in, &out, &lg)
+	cfg.MaxAttempts = 3
+
+	done := make(chan Result, 1)
+	go func() { done <- Run(context.Background(), cfg) }()
+	for i := 0; i < 8; i++ { // 8 次抖动 > MaxAttempts
+		fmt.Fprintf(pw, "r%d\n", i)
+		want := fmt.Sprintf("r%d\n", i)
+		waitFor(t, 3*time.Second, "回显 "+want, func() bool { return strings.HasSuffix(out.String(), want) })
+		h.proxy.cut()
+	}
+	pw.Close()
+	res := <-done
+	if !res.Exited || res.Code != 0 {
+		t.Fatalf("8 次零星抖动后会话应仍然存活：%+v\n%s", res, lg.dump())
+	}
+}

@@ -847,6 +847,16 @@ body.modal-open .content{overflow:hidden}
 .state-failed{background:var(--danger-soft);color:var(--danger)}
 .state-fallback{background:var(--warning-soft);color:var(--warning)}
 .state-running{background:var(--info-soft);color:var(--info)}
+.state-lost{background:var(--danger-soft);color:var(--danger)}
+.place-bar{margin-top:10px;padding:10px 12px;border:1px dashed var(--line);border-radius:10px;background:var(--panel)}
+.place-hint{color:var(--muted);font-size:12px;margin-bottom:8px;line-height:1.5}
+.place-targets{display:flex;gap:8px;flex-wrap:wrap}
+.place-target{padding:5px 12px;border:1px solid var(--line);border-radius:999px;font-size:12px;cursor:copy;user-select:none;background:var(--bg)}
+.place-target.over{border-color:var(--info);background:var(--info-soft);box-shadow:0 0 0 1px var(--info)}
+.place-target small{color:var(--muted);margin-left:4px}
+.sess-card[draggable=true]{cursor:grab}
+.sess-card.dragging{opacity:.55}
+.pin-badge{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:999px;background:var(--info-soft);color:var(--info);font-size:11px;font-weight:600}
 .timeline{list-style:none;margin:4px 0 0;padding:0}
 .tl-item{position:relative;display:flex;align-items:flex-start;gap:10px;padding:5px 0;font-size:12px}
 .tl-item::before{content:"";position:absolute;left:5px;top:0;bottom:0;width:1px;background:var(--line)}
@@ -1025,8 +1035,15 @@ body.modal-open .content{overflow:hidden}
           <button class="filter-chip" data-sess-filter="failed" type="button">失败</button>
           <button class="filter-chip" data-sess-filter="fallback" type="button">回落本地</button>
           <button class="filter-chip" data-sess-filter="running" type="button">运行中</button>
+          <button class="filter-chip" data-sess-filter="lost" type="button">失联</button>
           <label>数量 <select id="sessN" class="input"><option value="50">50</option><option value="100" selected>100</option><option value="200">200</option></select></label>
           <button class="btn small" id="sessReload" type="button">刷新</button>
+        </div>
+        <div class="place-bar" id="placeBar" hidden>
+          <div class="place-hint">拖拽会话卡片到目标后端，决定它<strong>下一次接续/新建</strong>时在哪里运行；拖到"默认"清除规则。
+            <span>正在运行的进程不会被迁移。</span> 卡片带 <span class="pin-badge">放置</span> 表示已有规则。
+            <strong>本地</strong> 表示固定在本机运行、绝不分流。</div>
+          <div class="place-targets" id="placeTargets"></div>
         </div>
         <div class="sess-grid" id="sessGrid"><div class="empty-state"><span class="spinner"></span><strong>加载会话…</strong></div></div>
       </section>
@@ -1156,7 +1173,8 @@ body.modal-open .content{overflow:hidden}
   var burger=$('#burger'), scrim=$('#scrim'), sidebar=$('#sidebar');
   var sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
   var names={overview:'概览',backends:'后端',queue:'串行闸门',sessions:'会话',failures:'失败事件',logs:'日志',admin:'管理'};
-  var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false};
+  var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false};
+  var PINS={};
   var sectionsReady=false;
 
   function setFact(id,val,text,t){
@@ -1431,7 +1449,9 @@ body.modal-open .content{overflow:hidden}
     if(st&&st.history_err) footParts.push('<span class="bad">趋势落盘失败：'+esc(st.history_err)+'</span>');
     foot.innerHTML=footParts.join('');
     document.title=bad.length?('⚠ '+badNames.join('、')+' 离线 · bridge'):'bridge · 后端面板';
+    PINS=(st&&st.pins)||{};
     applyMe(st&&st.me);
+    renderPlaceTargets(bs);
     if(!sectionsReady){sectionsReady=true;refreshSections()}
     spy();
   }
@@ -1442,6 +1462,7 @@ body.modal-open .content{overflow:hidden}
     var showLogs=!!ME.logs_on;
     var showAdmin=!!(ME.admin_on&&ME.is_admin);
     var showSess=!!ME.sessions_on;
+    var pb=$('#placeBar'); if(pb) pb.hidden=!(showSess&&ME.placement_on);
     var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures');
     if(nl) nl.hidden=!showLogs;
     if(na) na.hidden=!showAdmin;
@@ -1705,13 +1726,32 @@ body.modal-open .content{overflow:hidden}
 
   /* ---------- 会话生命周期 ---------- */
   var sessFilter='all', failFilter='all';
-  var stateLabel={success:'成功',failed:'失败',fallback:'回落本地',running:'运行中'};
-  var kindTone={START:'info',ROUTE:'info',CONNECT:'info',RESUME:'ok',RETRY:'warn',DISCONNECT:'err',FALLBACK:'err',HEARTBEAT:'info',END:'ok'};
+  var stateLabel={success:'成功',failed:'失败',fallback:'回落本地',running:'运行中',lost:'失联'};
+  var kindTone={START:'info',ROUTE:'info',CONNECT:'info',RESUME:'ok',RETRY:'warn',DISCONNECT:'err',FALLBACK:'err',HEARTBEAT:'info',PLACE:'ok',END:'ok'};
   var sessCache=[], failCache=[];
+
+  function pinLabel(backend){return backend===('local')?'本地（不分流）':backend}
+  function sessKey(s){return s.sid?('sid:'+s.sid):(s.cwd?('cwd:'+s.cwd):'')}
+
+  function renderPlaceTargets(bs){
+    var box=$('#placeTargets'); if(!box) return;
+    if(!ME.placement_on){box.innerHTML='<span class="tl-muted">未配置放置规则文件</span>';return}
+    var seen={}, html=[];
+    (bs||[]).forEach(function(b){
+      var name=b.local?'local':b.name;
+      if(seen[name]) return; seen[name]=1;
+      html.push('<span class="place-target" data-backend="'+esc(name)+'">'+esc(b.name)+(b.local?'<small>本机</small>':'')+'</span>');
+    });
+    if(!seen['local']) html.push('<span class="place-target" data-backend="local">本地<small>不分流</small></span>');
+    html.push('<span class="place-target" data-backend="">默认<small>清除规则</small></span>');
+    box.innerHTML=html.join('');
+  }
 
   function sessCard(s){
     var running=s.state==='running';
-    var tone=running?'info':s.state==='success'?'ok':s.state==='failed'?'err':'warn';
+    var key=sessKey(s);
+    var pin=key?PINS[key]:null;
+    var tone=running?'info':s.state==='success'?'ok':(s.state==='failed'||s.state==='lost')?'err':'warn';
     // 心跳不在时间线里逐条刷屏，改为卡片头/脚的"活跃"摘要。
     var events=(s.events||[]).filter(function(e){return e.kind!=='HEARTBEAT'});
     var head='<div class="sess-card-head"><span class="sid">#'+esc(sessionlogShort(s.id))+'</span>'+
@@ -1731,11 +1771,15 @@ body.modal-open .content{overflow:hidden}
     if(s.backend) bits.push('<span>后端 <b>'+esc(s.backend)+'</b></span>');
     if(s.cwd) bits.push('<span>'+esc(s.cwd)+'</span>');
     if(s.retries) bits.push('<span>重试 '+esc(s.retries)+' 次</span>');
+    if(s.state==='lost'&&s.reason) bits.push('<span>'+esc(s.reason)+'</span>');
+    if(pin) bits.push('<span class="pin-badge">放置 '+esc(pinLabel(pin.backend))+'</span>');
+    else if(key&&ME.placement_on) bits.push('<span class="tl-muted">默认选路</span>');
     if(s.duration_s!=null&&s.duration_s>0) bits.push('<span>持续 '+dur(s.duration_s)+'</span>');
     if(running&&s.last_active) bits.push('<span class="tl-live">活跃 '+fmtTime(s.last_active)+'</span>');
     bits.push('<span>开始 '+fmtTime(s.start)+'</span>');
     var foot='<div class="sess-foot">'+bits.join('')+'</div>';
-    return '<article class="card sess-card'+(running?' sess-running':'')+'">'+head+'<div class="sess-card-body">'+
+    var drag=(key&&ME.placement_on)?' draggable="true" data-key="'+esc(key)+'"':'';
+    return '<article class="card sess-card'+(running?' sess-running':'')+'"'+drag+'>'+head+'<div class="sess-card-body">'+
       '<ul class="timeline">'+tl+'</ul>'+foot+'</div></article>';
   }
 
@@ -1802,6 +1846,40 @@ body.modal-open .content{overflow:hidden}
 
   function bindSessionEvents(){
     if($('#sessReload')) $('#sessReload').addEventListener('click',loadSessions);
+
+    /* ---------- 会话放置：把卡片拖到目标后端 ---------- */
+    document.addEventListener('dragstart',function(e){
+      var card=e.target.closest('.sess-card');
+      if(!card||!card.getAttribute('data-key')) return;
+      e.dataTransfer.setData('text/plain',card.getAttribute('data-key'));
+      e.dataTransfer.effectAllowed='move';
+      card.classList.add('dragging');
+    });
+    document.addEventListener('dragend',function(e){
+      var card=e.target.closest('.sess-card'); if(card) card.classList.remove('dragging');
+      document.querySelectorAll('.place-target.over').forEach(function(t){t.classList.remove('over')});
+    });
+    document.addEventListener('dragover',function(e){
+      var t=e.target.closest('.place-target'); if(!t) return;
+      e.preventDefault(); t.classList.add('over');
+    });
+    document.addEventListener('dragleave',function(e){
+      var t=e.target.closest('.place-target'); if(t) t.classList.remove('over');
+    });
+    document.addEventListener('drop',async function(e){
+      var t=e.target.closest('.place-target'); if(!t) return;
+      e.preventDefault(); t.classList.remove('over');
+      var key=e.dataTransfer.getData('text/plain'); if(!key) return;
+      var backend=t.getAttribute('data-backend')||'';
+      try{
+        var r=await fetch('api/placement',{method:'POST',headers:{'Content-Type':'application/json','X-Bridge-Dash':'1'},
+          body:JSON.stringify(backend?{op:'set',key:key,backend:backend}:{op:'del',key:key})});
+        var j=await r.json();
+        if(!r.ok||j.ok===false) throw new Error(j.error||('HTTP '+r.status));
+        toast(backend?('已放置到 '+t.textContent+'（下次接续生效）'):'已清除放置规则','success');
+        tick(); if(ME.sessions_on) loadSessions();
+      }catch(err){toast('放置失败：'+((err&&err.message)||err),'danger')}
+    });
     if($('#failReload')) $('#failReload').addEventListener('click',loadFailures);
     if($('#sessN')) $('#sessN').addEventListener('change',loadSessions);
     if($('#failN')) $('#failN').addEventListener('change',loadFailures);

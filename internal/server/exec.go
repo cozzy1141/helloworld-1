@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,32 +58,23 @@ func (e *emitter) emit(ev execEvent) {
 	}
 }
 
-// emitData 转发一段输出；超过 max 后丢弃并置截断标记。
-// 丢弃时仍然向调用方报告"已写满"，避免 io.Copy 因短写中断。
+// emitData 转发一段输出；累计超过 max 后丢弃并置截断标记。
+// 计数与写出在同一把锁里，stdout/stderr 并发时上限也是精确的。
 func (e *emitter) emitData(kind string, p []byte) {
-	if atomic.LoadInt64(&e.n) >= e.max {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if remaining := e.max - e.n; int64(len(p)) > remaining {
 		e.truncated.Store(true)
-		return
-	}
-	remaining := e.max - atomic.LoadInt64(&e.n)
-	if int64(len(p)) > remaining {
+		if remaining <= 0 {
+			return
+		}
 		p = p[:remaining]
-		e.truncated.Store(true)
 	}
-	atomic.AddInt64(&e.n, int64(len(p)))
-	e.emit(execEvent{T: kind, D: base64.StdEncoding.EncodeToString(p)})
-}
-
-// dataWriter 把 io.Copy 的写入导向 emitter。
-type dataWriter struct {
-	e    *emitter
-	kind string
-}
-
-func (d dataWriter) Write(p []byte) (int, error) {
-	n := len(p)
-	d.e.emitData(d.kind, p)
-	return n, nil
+	e.n += int64(len(p))
+	_ = e.enc.Encode(execEvent{T: kind, D: base64.StdEncoding.EncodeToString(p)})
+	if e.flusher != nil {
+		e.flusher.Flush()
+	}
 }
 
 func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
@@ -137,70 +127,44 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 
 	em := &emitter{enc: json.NewEncoder(w), flusher: flusher, max: s.cfg.MaxOutput}
 
-	cmd := exec.Command(req.Argv[0], req.Argv[1:]...)
-	cmd.Dir = cwd
-	cmd.Env = buildEnv(req.Env)
-	// 独立进程组：超时能连子孙一起收掉，避免 Playwright / npm 留下孤儿进程。
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		em.emit(execEvent{T: "exit", Code: -1, Err: err.Error()})
-		return
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		em.emit(execEvent{T: "exit", Code: -1, Err: err.Error()})
-		return
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		em.emit(execEvent{T: "exit", Code: -1, Err: err.Error()})
-		return
-	}
-
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	p, err := startProc(req.Argv, cwd, buildEnvHome(s.cfg.ChildHome, req.Env))
+	if err != nil {
 		em.emit(execEvent{T: "exit", Code: -1, Err: err.Error()})
 		return
 	}
-	em.emit(execEvent{T: "meta", PID: cmd.Process.Pid, Cwd: cwd})
+	em.emit(execEvent{T: "meta", PID: p.pid, Cwd: cwd})
 
-	if req.Stdin != "" {
-		_, _ = io.WriteString(stdin, req.Stdin)
-	}
-	stdin.Close()
-
+	// 先起读协程再喂 stdin，且 stdin 单独一个协程：子进程在读完输入之前就
+	// 开始大量输出时，同步写 stdin 会和满了的输出管道互相等死。
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); io.Copy(dataWriter{em, "out"}, stdout) }()
-	go func() { defer wg.Done(); io.Copy(dataWriter{em, "err"}, stderr) }()
+	go func() { defer wg.Done(); pumpPipe(p.stdout, func(b []byte) { em.emitData("out", b) }) }()
+	go func() { defer wg.Done(); pumpPipe(p.stderr, func(b []byte) { em.emitData("err", b) }) }()
+	go func() {
+		if req.Stdin != "" {
+			_, _ = io.WriteString(p.stdin, req.Stdin)
+		}
+		p.stdin.Close()
+	}()
 
-	// 超时守卫：到点连同进程组一起 SIGKILL。
-	killed := make(chan struct{})
+	// 超时/客户端断开守卫：到点连同进程组一起 SIGKILL。
+	exited := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			if cmd.Process != nil {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			}
-		case <-killed:
+			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
+		case <-exited:
 		}
 	}()
 
-	waitErr := cmd.Wait()
-	close(killed)
-
-	// 孙进程可能仍持有管道；给 2 秒宽限后强制关闭读取端，避免请求悬挂。
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		stdout.Close()
-		stderr.Close()
-		<-done
-	}
+	waitErr := p.cmd.Wait()
+	close(exited)
+	// 输出读到 EOF 才算完——进程退出不代表管道里的数据已经读走。
+	// 孙进程仍握着管道时由 expireAfterExit 设的期限兜底，请求不会悬挂。
+	p.expireAfterExit()
+	wg.Wait()
+	_ = p.stdin.Close() // 子进程不读 stdin 就退出时，叫醒还卡在写上的协程
 
 	code := exitCode(waitErr)
 	if ctx.Err() == context.DeadlineExceeded {
@@ -226,10 +190,18 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 
 // buildEnv 合并基础环境与请求环境；extra 中的键覆盖同名基础变量。
 // 覆盖能力用于后端声明自定义 PATH（如容器内 node/pi 位于非标准路径）。
-func buildEnv(extra map[string]string) []string {
+// HOME 固定为 /tmp：容器/沙箱里通常只有 /tmp 可写，pi 的认证与会话文件都放那里。
+func buildEnv(extra map[string]string) []string { return buildEnvHome("/tmp", extra) }
+
+// buildEnvHome 是 buildEnv 的指定 HOME 版本：执行端可以用 -child-home 把
+// 子进程的 HOME 指到别处（测试隔离、或工作区在持久盘上的部署）。
+func buildEnvHome(home string, extra map[string]string) []string {
+	if home == "" {
+		home = "/tmp"
+	}
 	base := []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
-		"HOME=/tmp",
+		"HOME=" + home,
 		"LANG=C.UTF-8",
 		"TMPDIR=/tmp",
 		"PYTHONUNBUFFERED=1",

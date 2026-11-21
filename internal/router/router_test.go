@@ -7,7 +7,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/stickland1101/bridge/internal/client"
 )
 
 // fakeHealth 起一个只回答 /v1/health 的假执行端。
@@ -123,4 +126,49 @@ func TestPickReturnsHealthyBackend(t *testing.T) {
 	if b.URL != srv.URL {
 		t.Fatalf("后端 URL 丢失: %s", b.URL)
 	}
+}
+
+// 健康但饱和的后端：Candidates 排除（不压给它），QueuedCandidates 给出（去排队）；
+// 不健康的后端两边都不给（排也排不到）。
+func TestQueuedCandidatesOnlyHealthySaturated(t *testing.T) {
+	free := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"ok": true, "sessions": 0, "max_sessions": 1, "session": true})
+	}))
+	defer free.Close()
+	busy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"ok": true, "sessions": 1, "max_sessions": 1, "session": true})
+	}))
+	defer busy.Close()
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no executor", http.StatusServiceUnavailable)
+	}))
+	defer dead.Close()
+
+	cfg := Config{HealthTTLS: 30, Backends: []client.Backend{
+		{Name: "free", URL: free.URL, Priority: 30, Session: true},
+		{Name: "busy", URL: busy.URL, Priority: 20, Session: true},
+		{Name: "dead", URL: dead.URL, Priority: 10, Session: true},
+		{Name: "other", Local: true, Session: true},
+	}}
+	rt := &Router{cfg: cfg, cache: map[string]cached{}}
+	ctx := context.Background()
+
+	if got := names(rt.Candidates(ctx, true)); strings.Join(got, ",") != "free,other" {
+		t.Fatalf("Candidates = %v", got)
+	}
+	if got := names(rt.QueuedCandidates(ctx, true)); strings.Join(got, ",") != "busy" {
+		t.Fatalf("QueuedCandidates = %v（只应给出健康但饱和的远端）", got)
+	}
+	// 非会话请求看 jobs 口径：两个服务端都没报 jobs，饱和判定为 false。
+	if got := names(rt.QueuedCandidates(ctx, false)); len(got) != 0 {
+		t.Fatalf("needSession=false 时 QueuedCandidates = %v", got)
+	}
+}
+
+func names(bs []client.Backend) []string {
+	out := make([]string, len(bs))
+	for i, b := range bs {
+		out[i] = b.Name
+	}
+	return out
 }

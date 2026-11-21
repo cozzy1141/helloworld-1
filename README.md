@@ -116,6 +116,9 @@ BRIDGE_TOKEN=... ./bridge serve -connect wss://relay.example.com:18880/v1/tunnel
 - `GET  /v1/sysinfo` — 执行端主机画像（内存/Swap/CPU/负载/磁盘/网络/zram）
 - `GET  /v1/procs` — 进程快照（CPU/RSS/运行时长，命令已脱敏）
 - `POST /v1/kill` — 终止执行端进程（信号白名单 + 属主校验，面板"一键 kill"走这里）
+- `GET  /v1/sessions` — 会话生命周期快照（QUEUED/ACTIVE/SUSPENDED/EXITED，不含令牌）
+- `POST /v1/sessions/kill` — 按会话 id 销毁（整个进程组，槽位随进程退出归还）
+- `GET  /v1/fs/file` — 单文件读取（`offset` 增量），会话文件同步不再打包整个目录
 
 ---
 
@@ -131,9 +134,15 @@ BRIDGE_TOKEN=... ./bridge serve -connect wss://relay.example.com:18880/v1/tunnel
 
 **健康检查带 TTL，但失败与饱和都强制重探。** 缓存的 `active` 会过期；显示饱和时重新探测一次，避免把请求推给空闲实例；探测失败不缓存，保证断联后下一次选路立即生效。
 
-**会话与任务分开计槽。** 长驻 pi 会话和一次性 exec 走两个独立信号量（`-max-sessions` / `-max-jobs`），避免空闲会话占满任务槽把新会话赶回本机。
+**会话与任务分开计槽。** 长驻 pi 会话和一次性 exec 走两个独立信号量（`-max-sessions` / `-max-jobs`），避免空闲会话占满任务槽把新会话赶回本机。槽位**跟进程走**：断线保活期间不释放（不会超卖），进程退出立刻归还；满了按 FIFO 排队（`-session-queue-wait`），释放时直接移交队首，排队期间的输入不丢。
 
-**会话有活性探测。** `-session-idle 45m` 时服务端按空闲上限的 1/3 发 ping（夹在 10–30s），pong 或任意入站帧续命，超时就杀进程组并释放槽位，避免客户端静默消失导致槽位与子进程泄漏。
+**会话有活性探测。** `-session-idle 45m` 时服务端按空闲上限的 1/3 发 ping（夹在 10–30s），pong 或任意入站帧续命；进程组里还有活跃子进程时只摘除附件、绝不杀进程（静默长管道命令不会被误杀）。
+
+**连接是附件，进程才是会话。** `-session-detach-grace 90s` 打开可恢复会话：客户端断开后进程保活，输出进**按字节封顶**的环，重连按 seq 续传、按 stdin 字节偏移补发输入——不丢、不重。协议 2 的客户端显式确认输出，环只淘汰已确认的帧，环满就暂停读管道（背压回子进程），所以"无损"和"有界"同时成立。shim 被终止时主动通知执行端立即回收，不等宽限期。
+
+**放置是硬约束，不是偏好。** 面板里把会话卡片拖到某个后端（或"本地"），规则写进 `~/.config/bridge/placement.json`；shim 下次接续该会话时按规则选路：钉到 `local` 就绝不分流，钉到某个执行端就只去那里，它离线时**宁可失败也不悄悄换地方跑**。规则按 pi 会话 id 优先、工作目录兜底。边界很清楚：它决定"下一次在哪跑"，不迁移正在运行的进程（进程状态搬不走）。
+
+**隧道心跳是 PONG，不是 echo。** 旧实现收到 ping 回 ping，两端无限回弹：生产环境空闲 relay 常年 6.7–8.3% CPU、约 1.5 万 TCP 段/秒，且随运行时长增长。v2 用 `PONG` 应答、带读/写 deadline、每流 256KB 接收窗口与授信流控、单帧 32KB 切片；版本在注册握手时协商（`mux=2`），**只要一端升级风暴即止**，新旧二进制可任意顺序滚动升级。
 
 ---
 
@@ -142,25 +151,38 @@ BRIDGE_TOKEN=... ./bridge serve -connect wss://relay.example.com:18880/v1/tunnel
 ```
 cmd/bridge/          单二进制入口
   main.go            子命令分发（含 drop-in 兼容）
-  serve.go           执行端：仅反向模式，主动外连
-  relay.go           控制面中继：注册发现 + 后端端口 + 空载/断联处理
+  serve.go           执行端：仅反向模式，主动外连；握手协商 + 退避重连
+  relay.go           控制面中继：参数/端口/信号（逻辑在 internal/relay）
   shim.go            控制面代理（PI_ACP_PI_COMMAND 的落点）
-  exec.go / sync.go / status.go / dash.go
+  exec.go / sync.go / session.go / dash.go
 internal/
-  proto/             1 字节类型 + 负载的帧协议
+  proto/             1 字节类型 + 负载的帧协议（会话帧 0x01–0x0D）
   auth/              HMAC-SHA256 签名、恒定时间比较、nonce 防重放
-  server/            HTTP + WS + tar，进程组回收、输出截断
-  client/            签名客户端（relay 后端为本地明文，无需 TLS 钉扎）
-  router/            优先级 + 容量 + 能力三段过滤；失败即失效缓存
+  server/            HTTP + WS + tar；会话引擎（生命周期/FIFO 排队/replay/流控）
+  client/            签名客户端；单文件端点优先、旧执行端自动退回 tar
+  router/            优先级 + 容量 + 能力过滤；饱和后端交给执行端排队
+  relay/             注册握手、隧道协商、字节转发、空载 503、连接上限
+  tunnel/            WS 多路复用：PONG 心跳、deadline、流控、版本协商
+  sessionclient/     shim 侧会话泵：可重放 stdin 日志、无损续传、旧服务端降级
+  session/           会话状态机（QUEUED/ACTIVE/SUSPENDED/EXITED/DESTROYED）+ 退避
+  placement/         会话放置规则（面板拖拽写入，shim 读取）
+  sessionlog/        会话事件 JSONL；失联会话识别（shim 进程存活校验）
   archive/           tar.gz 打包解包（穿越防护）
   pathmap/           本地路径 ↔ 远端路径映射
-  tunnel/            WS 多路复用（反向隧道）
+  v1ref/             v1 隧道实现的冻结副本，仅用于新旧互通回测
 deploy/
   install-binary.sh   执行端二进制安装器（建用户/目录/systemd/自检）
   systemd/            bridge-relay / bridge-runner-connect / bridge-dash unit + env 模板
   mount-codeg.sh      接入 codeg（与容器无关）
 test/regress.sh      端到端回归（反向架构）
 test/reverse_test.sh 反向挂载专项（空载/重连/断联）
+test/lifecycle_regress.sh 会话全生命周期（续传/离线输入/信号/强杀/排队/销毁）
+test/mixed_regress.sh     新旧二进制四种混跑 + 空闲流量对照
+test/run_all.sh           全量流水线：构建→单元→接口→模拟→实机
+test/api_contract.sh      接口契约：端点状态码/字段/鉴权/能力声明
+test/placement_regress.sh 会话放置：本地/执行端/未知后端/会话优先/面板写入/离线
+test/real_agent_test.sh   实机：真实 pi + 模型端点，验证执行与中断接续（需 MOX_KEY）
+test/resource_probe.sh    空闲内存与 CPU 实测
 ```
 
 ---
@@ -172,7 +194,9 @@ test/reverse_test.sh 反向挂载专项（空载/重连/断联）
 ```bash
 make build                    # 产出静态二进制 ./bridge（CGO_ENABLED=0）
 make bundle VERSION=1.7.0     # 产出分发包 dist/bridge-1.7.0.tar.gz
-bash test/regress.sh ./bridge # 端到端回归，全绿才继续
+make test                     # go test ./...
+make e2e                      # 接口契约 + 全部模拟端到端，全绿才继续
+MOX_KEY=... bash test/run_all.sh ./bridge   # 再加实机（真实 pi + 模型端点）
 ```
 
 ### 控制面：启动 relay
@@ -264,6 +288,7 @@ bridge dash -procs 20 -history 90 -state ~/.local/state/bridge/dash-history.json
 | 趋势曲线 | 内存 % 与 1m 负载，90 点（5s 一点 ≈ 7.5 分钟），**落盘到 JSONL，重启后曲线接得上** |
 | 进程表 | 每个后端 top-N（默认 12）进程：PID、CPU%、RSS、运行时长、命令行；Agent 进程带 ◆；每行一个 kill 按钮 |
 | 串行闸门 | heavy-queue 的运行/排队数目、并发上限、每条命令已排队多久 |
+| 会话放置 | 会话视图里把卡片**拖到后端**（或"本地/默认"）：决定它下一次接续/新建在哪运行；卡片显示当前规则。正在运行的进程不会被迁移 |
 
 数据全部来自执行端的 HMAC 端点（`/v1/health`、`/v1/sysinfo`、`/v1/procs`）与两个只读本地文件。唯一的写操作是"停进程"。
 
@@ -307,17 +332,24 @@ sudo loginctl enable-linger $USER
 
 ## 7. 实测结果
 
-`test/regress.sh` 22/22 通过，`test/reverse_test.sh` 10/10 通过：
+全部端到端脚本（真实二进制、端口与线上错开）：
 
-| 项目 | 结果 |
+| 脚本 | 结果 | 覆盖 |
+|---|---|---|
+| `test/regress.sh` | 22/22 | 注册、exec、路径、鉴权、会话、同步、穿越、空载回落、静默保活 |
+| `test/reverse_test.sh` | 10/10 | 空载 503、注册发现、exec/WS 经隧道、断线重连、断联归零 |
+| `test/lifecycle_regress.sh` | 37/37 | 中断续传（不丢不重）、离线输入、信号终止、强杀后宽限回收、FIFO 排队、按 id 销毁、状态机零违例 |
+| `test/mixed_regress.sh` | 33/33 | 新旧四种混跑 + 3MiB 校验 + 空闲流量对照 |
+| `test/api_contract.sh` | 33/33 | 逐个端点核对状态码/字段/未签名 401/能力声明 |
+| `test/placement_regress.sh` | 12/12 | 本地/执行端/未知后端/会话优先/面板写入/离线不回落 |
+| `test/real_agent_test.sh` | 17/17 | 真实 pi + 模型端点：命令在执行端执行、relay 中断后 9s 接续、同一进程 |
+
+| 指标 | 结果 |
 |---|---|
-| 空载 | relay 无挂载时后端返回 503，`agents=0`，会话回落本地 |
-| 注册发现 | 执行端主动外连后出现在 `/v1/agents` |
-| exec / cwd / 文件同步 / 安全边界 / tar 穿越 | 经反向隧道全部通过 |
-| WS 会话双工（含静默保活） | 经反向隧道通过 |
-| 断线重连 | 杀掉 relay 再起，执行端指数退避重连后自动恢复服务 |
-| 断联归零 | 杀掉执行端后 `agents=0`、后端回到 503 |
-| 空闲内存占用 | **2.86 MiB** |
+| 空闲流量（25s 窗口） | 新↔新 69B；一端为新 27–164B；**旧↔旧 5.75MB**（ping 回弹基线） |
+| 空闲资源 | relay 6.4MB / 0.00% CPU；执行端 5.9MB；shim（含 1 会话）4.4MB / 0.03% |
+| 无损续传 | 连续掐线 15 次，731,034 字节双向逐字节一致 |
+| 信号终止 | 远端 5ms 内回收（宽限期 6s） |
 | 执行端能力集 | `CapEff: 0`，`ProtectSystem=strict` 根文件系统只读 |
 
 ---
@@ -325,10 +357,12 @@ sudo loginctl enable-linger $USER
 ## 8. 已知限制
 
 1. **挂载才在线**：没有执行端挂载时远端能力不可用，会话回落本地；这是设计使然，不是故障。
-2. **relay 是单点**：控制面 relay 需保持可用；它重启后执行端会自动重连恢复。
-3. **文件回写是显式触发**：不做周期同步，需要时 `bridge sync pull <dir>`。
-4. **单用户假设**：同一工作目录被多个会话并发写时没有冲突消解。
-5. **非 systemd 环境需自带守护**：安装器面向 systemd；无 systemd 的目标机可用 `nohup`/supervisor 直接跑二进制。
+2. **relay 是单点**：控制面 relay 需保持可用；它重启后执行端会自动重连（退避带抖动）。已在途的会话会断一次，可恢复会话在宽限期内自动接回。
+3. **输出缺口不可补**：单会话 replay 环按字节封顶（默认 2MiB）。离线太久导致缺口时服务端回 `replay_gap`，客户端只能从现存最老的帧继续——中间那段输出永久丢失，协议流可能损坏。这是有界内存的代价，日志里会明确记录。
+4. **文件回写是显式触发**：不做周期同步，需要时 `bridge sync pull <dir>`；会话文件除外（开始时推、结束时拉、重连后可选增量对齐）。
+5. **单用户假设**：同一工作目录被多个会话并发写时没有冲突消解。
+6. **非 systemd 环境需自带守护**：安装器面向 systemd；无 systemd 的目标机可用 `nohup`/supervisor 直接跑二进制。
+7. **放置不迁移正在运行的进程**：拖拽只决定下一次接续/新建的位置。要让正在跑的会话换地方，需要先结束、再由客户端重新接续（pi 会话文件会随接续同步）。
 
 ---
 
@@ -337,13 +371,17 @@ sudo loginctl enable-linger $USER
 ```bash
 bridge status                                  # 各后端健康/延迟/负载（JOBS 与 SESS 分开）
 bridge status -v                               # 追加各后端主机画像（内存/Swap/负载/磁盘）
+bridge session ps                              # 每条会话的生命周期（排队/连接/挂起/退出，远端 id）
+bridge session kill <id或唯一前缀>             # 按会话销毁（先 TERM 后 KILL 整个进程组）
+bridge session list|status                     # 各后端容量与韧性配置
+cat ~/.config/bridge/placement.json            # 会话放置规则（面板拖拽写入）
+BRIDGE_LOG=~/.local/state/bridge/shim.log      # shim 日志（DIAL-FAIL / SESSION-RESUMED ...）
 bridge dash -listen 127.0.0.1:8765             # 控制面面板（容量/趋势/进程/闸门）
 bridge exec -cwd /work -- nvidia-smi            # 远端执行（经 relay）
 bridge sync push /home/collin/one-agent        # 推目录
 bridge sync pull /home/collin/one-agent        # 拉回
-curl -s http://127.0.0.1:18880/v1/agents       # 当前挂载的执行端
-BRIDGE_LOG=~/.local/state/bridge/shim.log      # shim 日志
-journalctl -u bridge-runner -f                 # 执行端日志（systemd）
+curl -s http://127.0.0.1:18880/v1/agents       # 当前挂载的执行端（含 mux/streams/rtt/字节数）
+journalctl -u bridge-runner -f                 # 执行端日志（systemd；session start/end 含原因）
 journalctl -u bridge-relay -f                  # relay 日志（systemd）
 ```
 

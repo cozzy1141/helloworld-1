@@ -26,6 +26,12 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
+	// 版本查询要先于 drop-in 分流：否则 "-v" 会被当成 shim 的选项，
+	// 永远打不出版本号。
+	if len(os.Args) == 2 && (os.Args[1] == "-v" || os.Args[1] == "--version") {
+		fmt.Printf("bridge %s\n", Version)
+		return
+	}
 	// 兼容 drop-in 用法：PI_ACP_PI_COMMAND 只能填一个可执行文件路径，
 	// 无法带子命令，因此当第一个参数是选项时（如 "--mode rpc"），
 	// 直接把整个参数表交给 shim 处理。
@@ -75,7 +81,7 @@ func usage() {
   bridge status  [-v]
   bridge dash    -listen 127.0.0.1:8765 [-auth user:pass]
   bridge sync     push|pull <local-dir>
-  bridge session  list|status           # 会话容量与韧性配置可观测
+  bridge session  ps|kill <id>|list|status   # 会话生命周期：逐条状态 / 按 id 销毁 / 容量 / 韧性配置
   bridge admin    list|add|passwd|del|audit   # 管理面板管理员账号
 
 环境变量:

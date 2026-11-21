@@ -1,22 +1,43 @@
 // Package tunnel 在一条 WebSocket 连接上复用多条逻辑字节流。
 //
-// 用途：反向连接模式下，执行端主动外连到中继(relay)，之后中继需要
-// 在同一个长连接上并发转发多个会话/exec 请求。每条逻辑流用一个 uint32
-// id 标识，帧格式（每条 WS binary message 承载一帧）：
+// 反向挂载模式下，执行端主动外连到 relay，之后 relay 要在这一条长连接上
+// 并发转发所有会话 / exec / fs 请求。每条逻辑流用 uint32 id 标识，
+// 每条 WS binary message 承载一帧：
 //
 //	byte 0      : 类型
 //	byte 1..4   : stream id (big endian)
 //	byte 5..    : payload
 //
-// 类型：
+// 帧类型：
 //
-//	frameData (0x01) 数据
-//	frameEOF  (0x02) 本端不再发送该流的数据（半关闭）
-//	frameRST  (0x03) 强制关闭该流
-//	framePing (0x04) 保活
+//	OPEN   (0x00) 新建流
+//	DATA   (0x01) 数据
+//	EOF    (0x02) 半关闭：本端不再发送
+//	RST    (0x03) 复位：流整体作废
+//	PING   (0x04) 保活探测（v2 负载为 8 字节纳秒时间戳）
+//	PONG   (0x05) 保活应答（仅 v2）
+//	WINDOW (0x06) 流控授信：负载 4 字节大端，表示接收方又消费了多少字节（仅 v2）
 //
-// Stream 实现 net.Conn，可直接喂给 http.Server / websocket 等现成的
-// “面向连接”代码，从而复用 bridge 已有的全部 HTTP/WS 处理逻辑。
+// 协议版本：
+//
+//	v1 是历史实现，线上旧二进制仍在说它。它的 ping 应答也是 ping，两端都
+//	这么做就会无限回弹；也没有流控。
+//	v2 在注册握手时由双方协商（见 cmd/bridge 的 register），多出 PONG 与
+//	WINDOW 两种帧。Mux 以 v1 模式运行时不发这两种帧，也**不应答对端的
+//	ping**——只要有一端不回弹，风暴就不成立，因此新旧二进制可以任意
+//	顺序滚动升级。
+//
+// 稳定性约束（这一层没有就没有上层的稳定）：
+//
+//   - 读有 deadline：ReadTimeout 内收不到任何帧就判定对端失联并关闭整条隧道，
+//     半开连接不会永远挂着。
+//   - 写有 deadline：WriteTimeout 内写不出去同样关闭隧道，一条卡死的 TCP
+//     不会把所有流一起憋住。
+//   - 流有生命周期：Close/RST 之后立刻从表里移除，长连接不会越跑越胖。
+//   - 接收缓冲有上限（v2）：发送方超过授信即被复位，慢消费者拖不垮内存。
+//
+// Stream 实现 net.Conn，可直接喂给 http.Server / websocket，上层代码
+// 不需要知道自己跑在隧道里。
 package tunnel
 
 import (
@@ -26,137 +47,265 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 const (
-	frameOpen byte = 0x00
-	frameData byte = 0x01
-	frameEOF  byte = 0x02
-	frameRST  byte = 0x03
-	framePing byte = 0x04
+	frameOpen   byte = 0x00
+	frameData   byte = 0x01
+	frameEOF    byte = 0x02
+	frameRST    byte = 0x03
+	framePing   byte = 0x04
+	framePong   byte = 0x05
+	frameWindow byte = 0x06
+)
+
+const (
+	headerLen = 5
+	// MaxPayload 是单帧数据负载上限。大块写会被切片，避免一条流长时间
+	// 独占写锁，把别的流（尤其是交互会话）饿住。
+	MaxPayload = 32 << 10
+	// maxMessage 是可接受的单条 WS 消息上限。v1 对端不切片，可能发来
+	// 很大的单帧，所以比 MaxPayload 宽松得多，只用来挡住畸形/恶意长度。
+	maxMessage = 16 << 20
+)
+
+// 默认参数。心跳 15s 远低于 nginx/LB 常见的 60s 空闲切断。
+const (
+	DefaultWindow        = 256 << 10
+	DefaultPingInterval  = 15 * time.Second
+	DefaultReadTimeout   = 45 * time.Second
+	DefaultWriteTimeout  = 15 * time.Second
+	DefaultAcceptBacklog = 256
 )
 
 var (
+	// ErrClosed 表示整条隧道已关闭。
 	ErrClosed = errors.New("tunnel: closed")
-	errEOF    = errors.New("tunnel: stream eof")
+	// ErrStreamClosed 表示这条流已被本端关闭或被对端复位。
+	ErrStreamClosed = errors.New("tunnel: stream closed")
 )
 
+// Options 调整 Mux 行为；零值字段取默认。
+type Options struct {
+	// V2 表示握手时双方都声明支持 v2（PONG + 流控）。只有一端支持时必须为 false。
+	V2 bool
+	// Window 是每条流的接收窗口（字节），仅 v2 生效。
+	Window        int
+	PingInterval  time.Duration
+	ReadTimeout   time.Duration
+	WriteTimeout  time.Duration
+	AcceptBacklog int
+}
+
+func (o Options) withDefaults() Options {
+	if o.Window <= 0 {
+		o.Window = DefaultWindow
+	}
+	if o.PingInterval <= 0 {
+		o.PingInterval = DefaultPingInterval
+	}
+	if o.ReadTimeout <= 0 {
+		o.ReadTimeout = DefaultReadTimeout
+	}
+	if o.WriteTimeout <= 0 {
+		o.WriteTimeout = DefaultWriteTimeout
+	}
+	if o.AcceptBacklog <= 0 {
+		o.AcceptBacklog = DefaultAcceptBacklog
+	}
+	return o
+}
+
+// Stats 是隧道的累计计数，供 relay 的 /v1/agents 与回测使用。
+type Stats struct {
+	Streams   int           // 当前存活的流
+	Opened    uint64        // 累计建流数
+	FramesIn  uint64        // 累计收到的帧
+	FramesOut uint64        // 累计发出的帧
+	BytesIn   uint64        // 累计收到的数据负载字节
+	BytesOut  uint64        // 累计发出的数据负载字节
+	RTT       time.Duration // 最近一次 ping 往返（仅 v2，未测到为 0）
+	V2        bool
+}
+
 // Mux 是一条 WebSocket 上的多路复用器。
-// gorilla/websocket 要求：同一连接同一时刻只有一个 reader 和一个 writer。
-// 因此读在 readLoop 单 goroutine，写由 writeMu 串行化。
+//
+// gorilla/websocket 要求同一连接同一时刻只有一个 reader 和一个 writer：
+// 读在 readLoop 单 goroutine，写由 writeMu 串行化。
 type Mux struct {
 	conn     *websocket.Conn
-	isServer bool // server 端 accept 流；client 端 Open 流
+	isServer bool // true: 被动 Accept 流（执行端）；false: 主动 Open 流（relay）
+	opt      Options
 
 	writeMu sync.Mutex
+
 	mu      sync.Mutex
 	streams map[uint32]*Stream
 	nextID  uint32
+	err     error
+
 	acceptQ chan *Stream
 	done    chan struct{}
 	once    sync.Once
+
+	opened    atomic.Uint64
+	framesIn  atomic.Uint64
+	framesOut atomic.Uint64
+	bytesIn   atomic.Uint64
+	bytesOut  atomic.Uint64
+	rttNanos  atomic.Int64
 }
 
-// New 包装一条已建立的 WS 连接。isServer=true 表示被动 accept，false 表示主动 Open。
+// New 以 v1 兼容模式包装一条已建立的 WS 连接。
+// isServer=true 表示被动 Accept，false 表示主动 Open。
 func New(conn *websocket.Conn, isServer bool) *Mux {
+	return NewWithOptions(conn, isServer, Options{})
+}
+
+// NewWithOptions 包装一条已建立的 WS 连接。
+func NewWithOptions(conn *websocket.Conn, isServer bool, opt Options) *Mux {
+	opt = opt.withDefaults()
 	m := &Mux{
 		conn:     conn,
 		isServer: isServer,
+		opt:      opt,
 		streams:  make(map[uint32]*Stream),
 		nextID:   1,
-		acceptQ:  make(chan *Stream, 64),
+		acceptQ:  make(chan *Stream, opt.AcceptBacklog),
 		done:     make(chan struct{}),
 	}
+	conn.SetReadLimit(maxMessage)
 	go m.readLoop()
 	go m.pingLoop()
 	return m
 }
 
+var framePool = sync.Pool{New: func() any {
+	b := make([]byte, 0, headerLen+MaxPayload)
+	return &b
+}}
+
+// send 写出一帧。任何写失败（含超时）都意味着这条隧道不再可信，直接关闭。
 func (m *Mux) send(t byte, id uint32, payload []byte) error {
-	buf := make([]byte, 5+len(payload))
-	buf[0] = t
-	binary.BigEndian.PutUint32(buf[1:5], id)
-	copy(buf[5:], payload)
+	select {
+	case <-m.done:
+		return ErrClosed
+	default:
+	}
+	bp := framePool.Get().(*[]byte)
+	buf := append((*bp)[:0], t, 0, 0, 0, 0)
+	binary.BigEndian.PutUint32(buf[1:headerLen], id)
+	buf = append(buf, payload...)
+
 	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-	return m.conn.WriteMessage(websocket.BinaryMessage, buf)
+	_ = m.conn.SetWriteDeadline(time.Now().Add(m.opt.WriteTimeout))
+	err := m.conn.WriteMessage(websocket.BinaryMessage, buf)
+	m.writeMu.Unlock()
+
+	if cap(buf) <= headerLen+MaxPayload {
+		*bp = buf
+		framePool.Put(bp)
+	}
+	if err != nil {
+		m.closeWith(err)
+		return ErrClosed
+	}
+	m.framesOut.Add(1)
+	if t == frameData {
+		m.bytesOut.Add(uint64(len(payload)))
+	}
+	return nil
 }
 
 func (m *Mux) readLoop() {
-	defer m.Close()
 	for {
+		_ = m.conn.SetReadDeadline(time.Now().Add(m.opt.ReadTimeout))
 		mt, data, err := m.conn.ReadMessage()
 		if err != nil {
+			m.closeWith(err)
 			return
 		}
-		if mt != websocket.BinaryMessage || len(data) < 5 {
+		if mt != websocket.BinaryMessage || len(data) < headerLen {
 			continue
 		}
+		m.framesIn.Add(1)
 		t := data[0]
-		id := binary.BigEndian.Uint32(data[1:5])
-		payload := data[5:]
-
-		m.mu.Lock()
-		s := m.streams[id]
-		m.mu.Unlock()
+		id := binary.BigEndian.Uint32(data[1:headerLen])
+		payload := data[headerLen:]
 
 		switch t {
 		case frameOpen:
-			// 对端新建了一条流（server 端才会收到）。payload 携带可选的初始数据。
-			m.handleNew(id)
-			if ns, ok := m.streams[id]; ok && len(payload) > 0 {
-				ns.push(payload)
+			if s := m.accept(id); s != nil && len(payload) > 0 {
+				s.push(payload)
 			}
 		case frameData:
-			if s != nil {
+			m.bytesIn.Add(uint64(len(payload)))
+			if s := m.lookup(id); s != nil {
 				s.push(payload)
-			} else if m.isServer {
-				// 首个数据帧早于 open 帧到达（理论上 open 先发，这里兜底）。
-				m.handleNew(id)
-				if ns, ok := m.streams[id]; ok {
-					ns.push(payload)
-				}
 			}
+			// 未知 id 的数据帧一律丢弃：那是已关闭流的在途残留。
+			// （v1 在这里会凭空新建一条流喂给 http.Server，属于缺陷，不沿用。）
 		case frameEOF:
-			if s != nil {
-				s.markEOF()
+			if s := m.lookup(id); s != nil {
+				s.remoteEOF()
 			}
 		case frameRST:
-			if s != nil {
-				s.markClosed()
+			if s := m.lookup(id); s != nil {
 				m.drop(id)
+				s.reset()
+			}
+		case frameWindow:
+			if len(payload) >= 4 {
+				if s := m.lookup(id); s != nil {
+					s.grant(int(binary.BigEndian.Uint32(payload[:4])))
+				}
 			}
 		case framePing:
-			_ = m.send(framePing, 0, nil)
+			// v1 的应答也是 ping，两端都这么做就是无限回弹。
+			// v2 用 PONG 应答；v1 模式下干脆不应答（读 deadline 靠对端
+			// 自己的周期 ping 续命就够了）。
+			if m.opt.V2 {
+				_ = m.send(framePong, 0, payload)
+			}
+		case framePong:
+			if len(payload) >= 8 {
+				sent := int64(binary.BigEndian.Uint64(payload[:8]))
+				if d := time.Now().UnixNano() - sent; d > 0 {
+					m.rttNanos.Store(d)
+				}
+			}
 		}
 	}
 }
 
 func (m *Mux) pingLoop() {
-	t := time.NewTicker(20 * time.Second)
+	t := time.NewTicker(m.opt.PingInterval)
 	defer t.Stop()
+	var ts [8]byte
 	for {
 		select {
 		case <-t.C:
-			_ = m.send(framePing, 0, nil)
+			if m.opt.V2 {
+				binary.BigEndian.PutUint64(ts[:], uint64(time.Now().UnixNano()))
+				_ = m.send(framePing, 0, ts[:])
+			} else {
+				_ = m.send(framePing, 0, nil)
+			}
 		case <-m.done:
 			return
 		}
 	}
 }
 
-func (m *Mux) alloc() uint32 {
+func (m *Mux) lookup(id uint32) *Stream {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	id := m.nextID
-	m.nextID += 2 // client 用奇数, server 用偶数, 避免对端撞号
-	if m.isServer {
-		id += 1
-	}
-	return id
+	s := m.streams[id]
+	m.mu.Unlock()
+	return s
 }
 
 func (m *Mux) drop(id uint32) {
@@ -165,25 +314,53 @@ func (m *Mux) drop(id uint32) {
 	m.mu.Unlock()
 }
 
-// Open 主动创建一条新流（仅 client 端使用）。
-func (m *Mux) Open() (*Stream, error) {
-	select {
-	case <-m.done:
-		return nil, ErrClosed
-	default:
-	}
-	s := newStream(m, m.alloc())
+// accept 处理对端的 OPEN。积压满时回 RST，让对端立刻知道而不是干等。
+func (m *Mux) accept(id uint32) *Stream {
 	m.mu.Lock()
-	m.streams[s.id] = s
+	if m.err != nil || m.streams[id] != nil {
+		m.mu.Unlock()
+		return nil
+	}
+	s := newStream(m, id)
+	m.streams[id] = s
 	m.mu.Unlock()
-	if err := m.send(frameOpen, s.id, nil); err != nil {
-		m.drop(s.id)
+	select {
+	case m.acceptQ <- s:
+		m.opened.Add(1)
+		return s
+	default:
+		m.drop(id)
+		s.reset()
+		_ = m.send(frameRST, id, nil)
+		return nil
+	}
+}
+
+// Open 主动创建一条新流。
+func (m *Mux) Open() (*Stream, error) {
+	m.mu.Lock()
+	if m.err != nil {
+		m.mu.Unlock()
+		return nil, ErrClosed
+	}
+	id := m.nextID
+	m.nextID += 2 // 主动方用奇数、被动方用偶数，避免对端撞号
+	if m.isServer {
+		id++
+	}
+	s := newStream(m, id)
+	m.streams[id] = s
+	m.mu.Unlock()
+
+	if err := m.send(frameOpen, id, nil); err != nil {
+		m.drop(id)
 		return nil, err
 	}
+	m.opened.Add(1)
 	return s, nil
 }
 
-// Accept 接受对端创建的一条新流（仅 server 端使用）。
+// Accept 接受对端创建的一条新流。
 func (m *Mux) Accept() (*Stream, error) {
 	select {
 	case s := <-m.acceptQ:
@@ -193,162 +370,298 @@ func (m *Mux) Accept() (*Stream, error) {
 	}
 }
 
-// register 由 readLoop 之外创建被动流时调用（见 handleNew）。
-func (m *Mux) handleNew(id uint32) {
-	s := newStream(m, id)
-	m.mu.Lock()
-	m.streams[id] = s
-	m.mu.Unlock()
-	select {
-	case m.acceptQ <- s:
-	default: // 队列满则丢弃, 对端写会收到 RST
-		m.drop(id)
-	}
-}
+// Close 关闭整条隧道及其上的所有流。
+func (m *Mux) Close() { m.closeWith(ErrClosed) }
 
-// Close 关闭整条隧道。
-func (m *Mux) Close() {
+func (m *Mux) closeWith(err error) {
 	m.once.Do(func() {
-		close(m.done)
-		m.writeMu.Lock()
-		_ = m.conn.WriteControl(websocket.CloseMessage, nil, time.Now().Add(time.Second))
-		_ = m.conn.Close()
-		m.writeMu.Unlock()
 		m.mu.Lock()
-		for _, s := range m.streams {
-			s.markClosed()
-		}
+		m.err = err
+		streams := m.streams
 		m.streams = make(map[uint32]*Stream)
 		m.mu.Unlock()
+		close(m.done)
+		// 先关底层连接再去抢写锁：若有写正卡在 TCP 上，关连接能让它立刻返回。
+		_ = m.conn.Close()
+		for _, s := range streams {
+			s.reset()
+		}
 	})
 }
 
 // Done 在隧道关闭时关闭。
 func (m *Mux) Done() <-chan struct{} { return m.done }
 
+// Err 返回隧道关闭的原因；未关闭时为 nil。
+func (m *Mux) Err() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.err
+}
+
+// V2 报告本隧道是否以 v2 模式运行。
+func (m *Mux) V2() bool { return m.opt.V2 }
+
+// Stats 返回累计计数快照。
+func (m *Mux) Stats() Stats {
+	m.mu.Lock()
+	n := len(m.streams)
+	m.mu.Unlock()
+	return Stats{
+		Streams:   n,
+		Opened:    m.opened.Load(),
+		FramesIn:  m.framesIn.Load(),
+		FramesOut: m.framesOut.Load(),
+		BytesIn:   m.bytesIn.Load(),
+		BytesOut:  m.bytesOut.Load(),
+		RTT:       time.Duration(m.rttNanos.Load()),
+		V2:        m.opt.V2,
+	}
+}
+
 // Stream 是一条逻辑字节流，实现 net.Conn。
 //
-// Read 必须响应 SetReadDeadline：net/http 在 handler 返回前会启动一个
-// 后台读（connReader.backgroundRead）预读下一个请求字节，hijack 时通过
-// abortPendingRead 设置读 deadline 并等待其返回。如果 SetReadDeadline 是
-// no-op，那个后台读会永远阻塞 → gorilla 的 Upgrade 卡死 → WS 会话超时。
+// Read 必须响应 SetReadDeadline：net/http 在 handler 返回前会起一个后台读
+// 预读下一个请求，hijack 时通过设置读 deadline 把它叫醒。deadline 若是
+// no-op，那个后台读永远阻塞，WebSocket Upgrade 就会卡死。
 type Stream struct {
 	mux *Mux
 	id  uint32
 
-	mu     sync.Mutex
-	buf    []byte
-	eof    bool
-	closed bool
-	notify chan struct{} // 数据到达 / eof / 关闭时唤醒 Read（容量 1）
-	readDL time.Time     // 读截止时间，零值表示无限制
+	mu      sync.Mutex
+	buf     []byte // 已收未读的数据：有效区间是 buf[off:]
+	off     int
+	eof     bool // 对端已半关闭
+	closed  bool // 本端 Close 或对端 RST：读写都不再可用
+	eofSent bool
+	readDL  time.Time
+	writeDL time.Time
+	credit  int // v2：还能向对端发多少字节
+	unacked int // v2：已被 Read 消费、尚未授信回对端的字节
 
-	once      sync.Once
-	writeOnce sync.Once
+	readCh  chan struct{} // 数据/eof/关闭/deadline 变化时唤醒 Read（容量 1）
+	writeCh chan struct{} // 授信/关闭/deadline 变化时唤醒 Write（容量 1）
+	doneCh  chan struct{} // 流作废时关闭
+	once    sync.Once
 }
 
 func newStream(m *Mux, id uint32) *Stream {
-	return &Stream{mux: m, id: id, notify: make(chan struct{}, 1)}
+	return &Stream{
+		mux:     m,
+		id:      id,
+		credit:  m.opt.Window,
+		readCh:  make(chan struct{}, 1),
+		writeCh: make(chan struct{}, 1),
+		doneCh:  make(chan struct{}),
+	}
 }
 
-func (s *Stream) signal() {
+func wake(ch chan struct{}) {
 	select {
-	case s.notify <- struct{}{}:
+	case ch <- struct{}{}:
 	default:
 	}
 }
 
+// push 由 readLoop 调用，把对端数据放进接收缓冲。
 func (s *Stream) push(p []byte) {
 	if len(p) == 0 {
 		return
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	// v2 有授信约束：缓冲超过窗口说明对端无视流控，复位这条流保内存。
+	// 留一帧的余量给授信在途的情况。
+	if s.mux.opt.V2 && len(s.buf)-s.off+len(p) > s.mux.opt.Window+MaxPayload {
+		s.mu.Unlock()
+		s.abort()
+		return
+	}
+	if s.off > 0 && s.off == len(s.buf) {
+		s.buf, s.off = s.buf[:0], 0
+	}
 	s.buf = append(s.buf, p...)
 	s.mu.Unlock()
-	s.signal()
+	wake(s.readCh)
 }
 
-func (s *Stream) markEOF() {
+func (s *Stream) remoteEOF() {
 	s.mu.Lock()
 	s.eof = true
 	s.mu.Unlock()
-	s.signal()
+	wake(s.readCh)
 }
 
-func (s *Stream) markClosed() {
+// reset 把流标记为作废并唤醒所有等待者；不发任何帧、不动 Mux 的表。
+func (s *Stream) reset() {
 	s.mu.Lock()
 	s.closed = true
 	s.eof = true
 	s.mu.Unlock()
-	s.signal()
+	s.once.Do(func() { close(s.doneCh) })
+	wake(s.readCh)
+	wake(s.writeCh)
 }
 
+// abort 主动作废这条流并通知对端。
+func (s *Stream) abort() {
+	s.mu.Lock()
+	already := s.closed
+	s.mu.Unlock()
+	s.mux.drop(s.id)
+	s.reset()
+	if !already {
+		_ = s.mux.send(frameRST, s.id, nil)
+	}
+}
+
+func (s *Stream) grant(n int) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.credit += n
+	s.mu.Unlock()
+	wake(s.writeCh)
+}
+
+// Read 读出已到达的数据。对端 RST 之后，缓冲里剩余的数据仍会先被读完。
 func (s *Stream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	for {
 		s.mu.Lock()
-		if len(s.buf) > 0 {
-			n := copy(p, s.buf)
-			s.buf = s.buf[n:]
+		if avail := len(s.buf) - s.off; avail > 0 {
+			n := copy(p, s.buf[s.off:])
+			s.off += n
+			if s.off == len(s.buf) {
+				// 缓冲曾经涨得很大就还给 GC，避免一次大传输把内存永久占住。
+				if cap(s.buf) > 4*MaxPayload {
+					s.buf = nil
+				} else {
+					s.buf = s.buf[:0]
+				}
+				s.off = 0
+			}
+			var ack int
+			if s.mux.opt.V2 && !s.closed {
+				s.unacked += n
+				if s.unacked >= s.mux.opt.Window/2 {
+					ack, s.unacked = s.unacked, 0
+				}
+			}
 			s.mu.Unlock()
+			if ack > 0 {
+				var w [4]byte
+				binary.BigEndian.PutUint32(w[:], uint32(ack))
+				_ = s.mux.send(frameWindow, s.id, w[:])
+			}
 			return n, nil
 		}
-		eof := s.eof
-		dl := s.readDL
+		eof, closed, dl := s.eof, s.closed, s.readDL
 		s.mu.Unlock()
-		if eof {
+		if eof || closed {
 			return 0, io.EOF
 		}
-
-		var timer *time.Timer
-		var tc <-chan time.Time
-		if !dl.IsZero() {
-			d := time.Until(dl)
-			if d <= 0 {
-				return 0, os.ErrDeadlineExceeded
-			}
-			timer = time.NewTimer(d)
-			tc = timer.C
-		}
-
-		select {
-		case <-s.notify:
-			if timer != nil {
-				timer.Stop()
-			}
-			continue
-		case <-s.mux.done:
-			if timer != nil {
-				timer.Stop()
-			}
-			return 0, ErrClosed
-		case <-tc:
-			return 0, os.ErrDeadlineExceeded
+		if err := s.wait(s.readCh, dl); err != nil {
+			return 0, err
 		}
 	}
 }
 
-func (s *Stream) Write(p []byte) (int, error) {
+// wait 阻塞到被唤醒、deadline 到期或隧道关闭。
+func (s *Stream) wait(ch chan struct{}, dl time.Time) error {
+	var tc <-chan time.Time
+	if !dl.IsZero() {
+		d := time.Until(dl)
+		if d <= 0 {
+			return os.ErrDeadlineExceeded
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		tc = timer.C
+	}
 	select {
+	case <-ch:
+		return nil
 	case <-s.mux.done:
-		return 0, ErrClosed
-	default:
+		return ErrClosed
+	case <-tc:
+		return os.ErrDeadlineExceeded
 	}
-	if err := s.mux.send(frameData, s.id, p); err != nil {
-		return 0, err
-	}
-	return len(p), nil
 }
 
-// CloseEOF 半关闭：通知对端本端数据发送完毕。
-func (s *Stream) CloseEOF() {
-	s.once.Do(func() { _ = s.mux.send(frameEOF, s.id, nil) })
+// Write 发送数据。v2 下受对端授信约束：对端不读，这里就阻塞，
+// 背压一路传回数据源，而不是堆在接收方内存里。
+func (s *Stream) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		s.mu.Lock()
+		if s.closed || s.eofSent {
+			s.mu.Unlock()
+			return total, ErrStreamClosed
+		}
+		n := len(p)
+		if n > MaxPayload {
+			n = MaxPayload
+		}
+		if s.mux.opt.V2 {
+			if s.credit <= 0 {
+				dl := s.writeDL
+				s.mu.Unlock()
+				if err := s.wait(s.writeCh, dl); err != nil {
+					return total, err
+				}
+				continue
+			}
+			if n > s.credit {
+				n = s.credit
+			}
+			s.credit -= n
+		}
+		s.mu.Unlock()
+
+		if err := s.mux.send(frameData, s.id, p[:n]); err != nil {
+			return total, err
+		}
+		total += n
+		p = p[n:]
+	}
+	return total, nil
 }
 
-// Close 作为 net.Conn 的关闭：半关闭即可，隧道本身由 Mux 统一管理。
-func (s *Stream) Close() error { s.CloseEOF(); s.markClosed(); return nil }
+// CloseWrite 半关闭：告诉对端本端数据发完了，仍可继续读。
+func (s *Stream) CloseWrite() error {
+	s.mu.Lock()
+	if s.closed || s.eofSent {
+		s.mu.Unlock()
+		return nil
+	}
+	s.eofSent = true
+	s.mu.Unlock()
+	return s.mux.send(frameEOF, s.id, nil)
+}
 
-// RST 强制复位该流。
-func (s *Stream) RST() { s.markClosed(); _ = s.mux.send(frameRST, s.id, nil) }
+// CloseEOF 是 CloseWrite 的旧名。
+func (s *Stream) CloseEOF() { _ = s.CloseWrite() }
+
+// Close 彻底关闭这条流（net.Conn 语义：读写都结束）并从隧道里移除。
+// 已发出的数据帧在 RST 之前，对端会先读完它们再看到 EOF。
+func (s *Stream) Close() error {
+	s.abort()
+	return nil
+}
+
+// RST 强制复位该流。与 Close 等价，保留旧名。
+func (s *Stream) RST() { s.abort() }
+
+// Done 在流作废（本端 Close 或对端 RST 或隧道关闭）时关闭。
+// 仅对端半关闭（EOF）不会触发。
+func (s *Stream) Done() <-chan struct{} { return s.doneCh }
 
 func (s *Stream) LocalAddr() net.Addr  { return tunnelAddr("tunnel") }
 func (s *Stream) RemoteAddr() net.Addr { return tunnelAddr("tunnel") }
@@ -358,14 +671,22 @@ func (s *Stream) SetDeadline(t time.Time) error {
 	_ = s.SetWriteDeadline(t)
 	return nil
 }
+
 func (s *Stream) SetReadDeadline(t time.Time) error {
 	s.mu.Lock()
 	s.readDL = t
 	s.mu.Unlock()
-	s.signal() // 唤醒正在阻塞的 Read 以重新评估 deadline
+	wake(s.readCh) // 唤醒阻塞中的 Read 重新评估 deadline
 	return nil
 }
-func (s *Stream) SetWriteDeadline(time.Time) error { return nil }
+
+func (s *Stream) SetWriteDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.writeDL = t
+	s.mu.Unlock()
+	wake(s.writeCh)
+	return nil
+}
 
 type tunnelAddr string
 

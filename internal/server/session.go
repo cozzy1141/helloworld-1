@@ -2,28 +2,670 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
+	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/proto"
+	lifecycle "github.com/stickland1101/bridge/internal/session"
+	"github.com/stickland1101/bridge/internal/sysprobe"
 )
 
-// handleSession 建立一条双工 stdio 会话（pi agent 走这里）。
+// 会话引擎：一个长驻子进程（pi agent）+ 零或一条 WebSocket 附件。
 //
-// 生命周期约定：
-//   - 客户端断开 -> 杀整个进程组（否则 pi 会变成孤儿常驻吃内存）
-//   - 子进程退出 -> 发 exit 帧后正常关闭
-//   - 任一侧写失败 -> 立即收敛，不做重连（重连由上层 shim 决定）
+// 核心是把「进程」和「连接」彻底分开：
+//
+//	子进程 stdout/stderr ──► 输出环（按字节封顶）──► 当前附件的写协程 ──► WS
+//	WS ──► 附件的读循环 ──► stdin 队列（有界）──► stdin 写协程 ──► 子进程
+//
+// 进程只和环/队列打交道，从不直接碰网络；连接可以断、可以换，环里的数据还在。
+//
+// 无损与有界同时成立靠的是「确认」：环只淘汰已确认的帧，环满且队首未确认时
+// 暂停读管道——背压一路传回子进程，而不是丢数据或无限堆内存。
+//   - 协议 2 的客户端显式发 Ack：确认 = 对方真的输出了。
+//   - 协议 1 / 旧式客户端不会发 Ack：写进 WS 即视为确认（与旧实现等价）。
+//
+// 两种客户端共用这一套实现，差别只有三个开关：
+//
+//	旧式（无 resume=1 或未配置 grace）：首帧 Meta，不发 Seq，断开即回收。
+//	可恢复：Hello/Welcome 握手，每帧带 Seq，断开后保活 grace 等待重连。
+
+const (
+	defaultReplayBytes = 2 << 20 // 每会话输出环上限
+	minReplayBytes     = 64 << 10
+	maxStdinQueue      = 1 << 20 // 每会话 stdin 队列上限
+
+	helloTimeout = 15 * time.Second
+	wsWriteWait  = 30 * time.Second
+)
+
+type outFrame struct {
+	kind byte
+	data []byte
+}
+
+type session struct {
+	srv       *Server
+	id        string
+	token     string
+	cwd       string
+	cmdline   string // 脱敏后的命令行，仅用于展示
+	created   time.Time
+	p         *proc
+	resumable bool
+	grace     time.Duration
+	capBytes  int
+	pumps     sync.WaitGroup
+
+	mu   sync.Mutex
+	cond *sync.Cond // 任何状态变化都 Broadcast：新帧、确认、附件更替、退出、销毁
+
+	// 输出环：frames[start:] 是保留的帧，frames[start] 的序号是 base。
+	frames []outFrame
+	start  int
+	base   uint64
+	head   uint64 // 最后分配的序号
+	acked  uint64 // 客户端已确认的最大序号
+	bytes  int
+
+	att       *attachment
+	detachGen uint64 // 每次 detach 自增，让过期的回收定时器自己作废
+
+	exited    bool // 进程已退出且两条输出管道都已读完
+	code      int
+	delivered bool // exit 帧已送达某个客户端
+	destroyed bool
+
+	stdinQ     [][]byte
+	stdinBytes int
+	stdinOff   uint64 // 已收下的 stdin 总字节数
+	stdinEOF   bool
+
+	// 生命周期记账。state 不是独立存储的：它由上面的事实（destroyed / exited / att）
+	// 推导，last 只是"上次记录到的状态"，用来发现并校验每一次转换。
+	last       lifecycle.State
+	attaches   int // 累计接入次数
+	detachedAt time.Time
+	endReason  string
+}
+
+// illegalTransitions 统计违反状态机的转换。正常永远是 0；测试结束时会断言这一点。
+var illegalTransitions atomic.Int64
+
+// stateLocked 由事实推导当前状态。
+func (s *session) stateLocked() lifecycle.State {
+	switch {
+	case s.destroyed:
+		return lifecycle.StateDestroyed
+	case s.exited:
+		return lifecycle.StateExited
+	case s.att != nil:
+		return lifecycle.StateActive
+	default:
+		return lifecycle.StateSuspended
+	}
+}
+
+// noteLocked 在任何可能改变状态的修改之后调用：记录转换并按状态机校验。
+func (s *session) noteLocked(why string) {
+	now := s.stateLocked()
+	if now == s.last {
+		return
+	}
+	if !lifecycle.CanTransition(s.last, now) {
+		illegalTransitions.Add(1)
+		logf("BUG session illegal transition backend=%s id=%s %s -> %s (%s)", s.srv.cfg.Name, s.id, s.last, now, why)
+	}
+	switch now {
+	case lifecycle.StateSuspended:
+		s.detachedAt = time.Now()
+	case lifecycle.StateActive:
+		s.detachedAt = time.Time{}
+	case lifecycle.StateDestroyed:
+		if s.endReason == "" {
+			s.endReason = why
+		}
+	}
+	s.last = now
+}
+
+// info 返回生命周期快照。
+func (s *session) info() proto.SessionInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	in := proto.SessionInfo{
+		ID: s.id, State: string(s.stateLocked()), Resumable: s.resumable,
+		PID: s.p.pid, Cwd: s.cwd, Cmd: s.cmdline,
+		CreatedAt: s.created.Unix(), AgeS: int64(now.Sub(s.created).Seconds()),
+		Attached: s.att != nil, Attaches: s.attaches,
+		OutSeq: s.head, OutAcked: s.acked, OutBytes: s.bytes, StdinOff: s.stdinOff,
+	}
+	if s.att == nil && !s.detachedAt.IsZero() && !s.destroyed {
+		d := now.Sub(s.detachedAt)
+		in.DetachedS = int64(d.Seconds())
+		if left := s.grace - d; left > 0 {
+			in.GraceLeftS = int64(left.Seconds()) + 1
+		}
+	}
+	if s.exited {
+		code := s.code
+		in.ExitCode = &code
+	}
+	return in
+}
+
+// attachment 是会话当前的那条连接。
+type attachment struct {
+	conn     *websocket.Conn
+	ackMode  bool   // 客户端会发 Ack（协议 2）
+	seqMode  bool   // 数据帧前发 Seq 帧（可恢复路径）
+	preamble []byte // 写协程启动后先发的帧（旧式路径的 Meta）
+	next     uint64 // 下一个要发的序号；由 session.mu 保护
+	closed   bool   // 已被替换或断开；由 session.mu 保护
+
+	wmu      sync.Mutex // 串行化 WriteMessage（写协程 + 心跳应答）
+	extend   func()     // 续命：收到帧/pong、发出数据时调用
+	done     chan struct{}
+	shutOnce sync.Once
+	written  chan struct{} // 写协程退出时关闭
+}
+
+func newAttachment(conn *websocket.Conn) *attachment {
+	return &attachment{
+		conn:    conn,
+		next:    1,
+		extend:  func() {},
+		done:    make(chan struct{}),
+		written: make(chan struct{}),
+	}
+}
+
+func (a *attachment) write(b []byte) error {
+	a.wmu.Lock()
+	defer a.wmu.Unlock()
+	_ = a.conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+	return a.conn.WriteMessage(websocket.BinaryMessage, b)
+}
+
+func (a *attachment) shut() {
+	a.shutOnce.Do(func() {
+		close(a.done)
+		_ = a.conn.Close()
+	})
+}
+
+func newID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+// ---- 输出环 ----
+
+// appendOutput 由管道泵调用。环满且队首未确认时阻塞（背压）；会话销毁后丢弃。
+func (s *session) appendOutput(kind byte, p []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for !s.destroyed && !s.makeRoomLocked(len(p)) {
+		s.cond.Wait()
+	}
+	if s.destroyed {
+		return
+	}
+	s.frames = append(s.frames, outFrame{kind: kind, data: append([]byte(nil), p...)})
+	s.head++
+	s.bytes += len(p)
+	s.cond.Broadcast()
+}
+
+// makeRoomLocked 淘汰已确认的旧帧，直到放得下 need 字节。放不下返回 false。
+func (s *session) makeRoomLocked(need int) bool {
+	for s.bytes+need > s.capBytes && s.start < len(s.frames) && s.base <= s.acked {
+		s.bytes -= len(s.frames[s.start].data)
+		s.frames[s.start] = outFrame{}
+		s.start++
+		s.base++
+	}
+	if s.start > 64 && s.start*2 >= len(s.frames) {
+		n := copy(s.frames, s.frames[s.start:])
+		for i := n; i < len(s.frames); i++ {
+			s.frames[i] = outFrame{}
+		}
+		s.frames = s.frames[:n]
+		s.start = 0
+	}
+	// 环空时总能放下一帧，哪怕它比上限还大。
+	return s.bytes+need <= s.capBytes || s.start == len(s.frames)
+}
+
+func (s *session) ack(a *attachment, seq uint64) {
+	s.mu.Lock()
+	if s.att == a && seq > s.acked {
+		if seq > s.head {
+			seq = s.head
+		}
+		s.acked = seq
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+// ---- stdin ----
+
+// pushStdin 收下一块输入。队列满时阻塞读循环（背压到客户端）；
+// 只有当前附件的输入才算数，保证 stdinOff 与"谁在发"严格对应。
+func (s *session) pushStdin(a *attachment, p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.att == a && !s.exited && !s.destroyed && !s.stdinEOF &&
+		s.stdinBytes > 0 && s.stdinBytes+len(p) > maxStdinQueue {
+		s.cond.Wait()
+	}
+	if s.att != a || s.exited || s.destroyed || s.stdinEOF {
+		return
+	}
+	s.stdinQ = append(s.stdinQ, p)
+	s.stdinBytes += len(p)
+	s.stdinOff += uint64(len(p))
+	s.cond.Broadcast()
+}
+
+func (s *session) closeStdin() {
+	s.mu.Lock()
+	s.stdinEOF = true
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+// stdinLoop 是唯一向子进程 stdin 写数据的协程：子进程不读时只有它被卡住，
+// 读循环照常处理 ping/pong 与控制帧。
+func (s *session) stdinLoop() {
+	defer s.p.stdin.Close()
+	for {
+		s.mu.Lock()
+		for len(s.stdinQ) == 0 && !s.stdinEOF && !s.exited && !s.destroyed {
+			s.cond.Wait()
+		}
+		if len(s.stdinQ) == 0 || s.exited || s.destroyed {
+			s.mu.Unlock()
+			return
+		}
+		chunk := s.stdinQ[0]
+		s.stdinQ[0] = nil
+		s.stdinQ = s.stdinQ[1:]
+		s.stdinBytes -= len(chunk)
+		s.cond.Broadcast()
+		s.mu.Unlock()
+
+		if _, err := s.p.stdin.Write(chunk); err != nil {
+			// 子进程关了 stdin：后续输入没有去处，停止接收。
+			s.mu.Lock()
+			s.stdinEOF = true
+			s.stdinQ, s.stdinBytes = nil, 0
+			s.cond.Broadcast()
+			s.mu.Unlock()
+			return
+		}
+	}
+}
+
+// ---- 生命周期 ----
+
+// run 等待进程退出并收尾。每个会话恰好一个。
+func (s *session) run() {
+	waitErr := s.p.cmd.Wait()
+	s.srv.releaseSession() // 槽位跟进程走：进程没了才还
+	s.p.expireAfterExit()
+	s.pumps.Wait()
+
+	s.mu.Lock()
+	s.exited = true
+	s.code = exitCode(waitErr)
+	s.noteLocked("process exited")
+	s.cond.Broadcast()
+	// 等 exit 帧送达，或会话被销毁（无人认领直到 grace 到期）。
+	// 不变式：没有附件时必有回收定时器在走，所以这里不会永远等下去。
+	for !s.delivered && !s.destroyed {
+		s.cond.Wait()
+	}
+	att := s.att
+	s.att = nil
+	why := "exit unclaimed"
+	if s.delivered {
+		why = "exit delivered"
+	}
+	s.destroyed = true
+	s.noteLocked(why)
+	reason, attaches := s.endReason, s.attaches
+	s.cond.Broadcast()
+	s.mu.Unlock()
+
+	if att != nil {
+		att.shut()
+	}
+	_ = s.p.stdin.Close()
+	if groupAlive(s.p.pid) {
+		terminateGroup(s.p.pid) // 进程走了但组里还有遗留的子孙
+	}
+	s.srv.smgr.remove(s)
+	logf("session end backend=%s pid=%d code=%d cwd=%s id=%s reason=%q attaches=%d age=%s",
+		s.srv.cfg.Name, s.p.pid, s.code, s.cwd, s.id, reason, attaches, time.Since(s.created).Round(time.Second))
+}
+
+// destroy 终止会话：进程组先 TERM 后 KILL，环与队列作废。
+func (s *session) destroy(why string) {
+	s.mu.Lock()
+	if s.destroyed {
+		s.mu.Unlock()
+		return
+	}
+	s.destroyed = true
+	s.noteLocked(why)
+	exited := s.exited
+	att := s.att
+	s.att = nil
+	s.cond.Broadcast()
+	s.mu.Unlock()
+
+	if att != nil {
+		att.shut()
+	}
+	if !exited {
+		logf("session destroy backend=%s pid=%d id=%s reason=%s", s.srv.cfg.Name, s.p.pid, s.id, why)
+		terminateGroup(s.p.pid)
+	}
+	_ = s.p.stdin.Close()
+}
+
+// attach 把 a 设为当前附件，顶替旧的。会话已销毁时返回 false。
+func (s *session) attach(a *attachment) bool {
+	s.mu.Lock()
+	if s.destroyed {
+		s.mu.Unlock()
+		return false
+	}
+	old := s.att
+	if old != nil {
+		old.closed = true
+	}
+	s.att = a
+	s.attaches++
+	s.detachGen++ // 作废在途的回收定时器
+	s.noteLocked("attach")
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	if old != nil {
+		old.shut()
+	}
+	return true
+}
+
+// detach 断开附件 a。只有 a 仍是当前附件时才影响会话——
+// 旧连接的协程晚退出，不能把后来接上的新连接踢掉。
+func (s *session) detach(a *attachment, why string) {
+	s.mu.Lock()
+	a.closed = true
+	current := s.att == a
+	if current {
+		s.att = nil
+		s.noteLocked("detach: " + why)
+	}
+	done := s.delivered || s.destroyed
+	var gen uint64
+	if current && !done {
+		s.detachGen++
+		gen = s.detachGen
+	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	a.shut()
+
+	if !current || done {
+		return
+	}
+	if s.grace <= 0 {
+		s.destroy(why)
+		return
+	}
+	logf("session detached backend=%s pid=%d id=%s reason=%s grace=%s", s.srv.cfg.Name, s.p.pid, s.id, why, s.grace)
+	time.AfterFunc(s.grace, func() {
+		s.mu.Lock()
+		stale := s.att != nil || s.detachGen != gen
+		s.mu.Unlock()
+		if !stale {
+			s.destroy("detach grace expired")
+		}
+	})
+}
+
+// writeLoop 把环里的帧按序发给附件 a，进程结束后补发 exit 帧。
+func (s *session) writeLoop(a *attachment) {
+	defer close(a.written)
+	if a.preamble != nil {
+		if err := a.write(a.preamble); err != nil {
+			s.detach(a, "write: "+err.Error())
+			return
+		}
+	}
+	for {
+		s.mu.Lock()
+		for !a.closed && !s.destroyed && a.next > s.head && !s.exited {
+			s.cond.Wait()
+		}
+		if a.closed || s.destroyed {
+			s.mu.Unlock()
+			return
+		}
+		if a.next > s.head { // 已退出且全部发完
+			code := s.code
+			s.mu.Unlock()
+			s.finish(a, code)
+			return
+		}
+		if a.next < s.base {
+			a.next = s.base // 不发 Ack 的客户端落后太多，缺口内的帧已被淘汰
+		}
+		seq := a.next
+		f := s.frames[s.start+int(seq-s.base)]
+		s.mu.Unlock()
+
+		var err error
+		if a.seqMode {
+			err = a.write(proto.SeqFrame(seq))
+		}
+		if err == nil {
+			err = a.write(proto.New(f.kind, f.data))
+		}
+		if err != nil {
+			s.detach(a, "write: "+err.Error())
+			return
+		}
+		a.extend() // 有输出即活跃，为静默后突然吐结果的长任务续命
+
+		s.mu.Lock()
+		a.next = seq + 1
+		if !a.ackMode && seq > s.acked {
+			s.acked = seq
+			s.cond.Broadcast()
+		}
+		s.mu.Unlock()
+	}
+}
+
+// finish 发 exit 帧并正常关闭连接。
+func (s *session) finish(a *attachment, code int) {
+	if err := a.write(proto.ExitFrame(code)); err != nil {
+		s.detach(a, "write exit: "+err.Error())
+		return
+	}
+	s.mu.Lock()
+	s.delivered = true
+	a.closed = true
+	if s.att == a {
+		s.att = nil // 由这里自己体面地关连接，run 不必再来关
+		s.noteLocked("exit delivered")
+	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	_ = a.conn.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+	// 留一点时间让 exit 帧与 close 帧穿过中间层再断开。
+	time.Sleep(50 * time.Millisecond)
+	a.shut()
+}
+
+// ---- 注册表 ----
+
+type sessionManager struct {
+	mu       sync.Mutex
+	sessions map[string]*session
+}
+
+func newSessionManager() *sessionManager {
+	return &sessionManager{sessions: make(map[string]*session)}
+}
+
+func (m *sessionManager) get(id string) *session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessions[id]
+}
+
+func (m *sessionManager) remove(s *session) {
+	m.mu.Lock()
+	if m.sessions[s.id] == s {
+		delete(m.sessions, s.id)
+	}
+	m.mu.Unlock()
+}
+
+// count 返回存活的可恢复会话数（health 的 resumable_sessions）。
+func (m *sessionManager) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, s := range m.sessions {
+		if s.resumable {
+			n++
+		}
+	}
+	return n
+}
+
+// countState 返回处于某个状态的会话数。
+func (m *sessionManager) countState(st lifecycle.State) int {
+	n := 0
+	for _, s := range m.all() {
+		s.mu.Lock()
+		if s.stateLocked() == st {
+			n++
+		}
+		s.mu.Unlock()
+	}
+	return n
+}
+
+func (m *sessionManager) all() []*session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		out = append(out, s)
+	}
+	return out
+}
+
+var errDuplicate = errors.New("duplicate session")
+
+// startSession 启动子进程并登记会话，first 是它的第一条附件——会话一出生就是
+// ACTIVE，不存在"有进程但还没人接"的中间态。调用方必须已经拿到会话槽位；
+// 失败时槽位由本函数归还，成功后由 run 在进程退出时归还。
+func (s *Server) startSession(id, token, cwd string, argv []string, resumable bool, first *attachment) (*session, error) {
+	s.smgr.mu.Lock()
+	defer s.smgr.mu.Unlock()
+	if id == "" {
+		id = newID()
+	}
+	if s.smgr.sessions[id] != nil {
+		s.releaseSession()
+		return nil, errDuplicate
+	}
+	p, err := startProc(argv, cwd, buildEnvHome(s.cfg.ChildHome, nil))
+	if err != nil {
+		s.releaseSession()
+		return nil, err
+	}
+	if token == "" {
+		token = newID()
+	}
+	cmdline := sysprobe.SanitizeCmd(strings.Join(argv, " "))
+	if len(cmdline) > 160 {
+		cmdline = cmdline[:160] + "…"
+	}
+	sess := &session{
+		srv: s, id: id, token: token, cwd: cwd, p: p,
+		cmdline: cmdline, created: time.Now(),
+		resumable: resumable,
+		capBytes:  s.cfg.SessionReplayBytes,
+		base:      1,
+		last:      lifecycle.StateQueued,
+		att:       first,
+		attaches:  1,
+	}
+	if resumable {
+		sess.grace = s.cfg.SessionDetachGrace
+	}
+	sess.cond = sync.NewCond(&sess.mu)
+	sess.mu.Lock()
+	sess.noteLocked("start")
+	sess.mu.Unlock()
+	s.smgr.sessions[id] = sess
+	logf("session start backend=%s pid=%d id=%s resumable=%v cwd=%s", s.cfg.Name, p.pid, id, resumable, cwd)
+
+	sess.pumps.Add(2)
+	go func() {
+		defer sess.pumps.Done()
+		pumpPipe(p.stdout, func(b []byte) { sess.appendOutput(proto.TypeStdout, b) })
+	}()
+	go func() {
+		defer sess.pumps.Done()
+		pumpPipe(p.stderr, func(b []byte) { sess.appendOutput(proto.TypeStderr, b) })
+	}()
+	go sess.stdinLoop()
+	go sess.run()
+	return sess, nil
+}
+
+// Close 终止所有会话（执行端退出时调用），避免把子进程留成孤儿。
+func (s *Server) Close() {
+	for _, sess := range s.smgr.all() {
+		sess.destroy("server shutdown")
+	}
+}
+
+// ---- HTTP 入口 ----
+
+// handleSession 建立一条双工 stdio 会话（pi agent 走这里）。
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	if !s.cfg.AllowSession {
 		http.Error(w, "sessions disabled", http.StatusForbidden)
@@ -32,13 +674,6 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	// 会话就是持久的命令执行：只读模式必须一并拒绝，否则 -read-only 形同虚设。
 	if s.cfg.ReadOnly {
 		http.Error(w, "read-only backend", http.StatusForbidden)
-		return
-	}
-	// 会话韧性（R1）：client 显式请求 resume=1 且服务端配置了 detach 宽限期时，
-	// 走「连接与进程解耦」的可恢复路径。未带参数或宽限期为 0 时保持旧行为，
-	// 保证旧 client / 旧部署字节级兼容。
-	if r.URL.Query().Get("resume") == "1" && s.cfg.SessionDetachGrace > 0 {
-		s.handleResumableSession(w, r)
 		return
 	}
 	q := r.URL.Query()
@@ -56,105 +691,221 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "arg required", http.StatusBadRequest)
 		return
 	}
+	// 可恢复路径需要双方同意：客户端带 resume=1，服务端配置了 grace。
+	// 否则走旧式帧序列，旧 client / 旧部署字节级兼容。
+	resumable := q.Get("resume") == "1" && s.cfg.SessionDetachGrace > 0
 
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return // Upgrade 已写好响应
 	}
 	defer conn.Close()
+	conn.SetReadLimit(proto.MaxFrame + 1024)
 
-	ctx, cancel := context.WithCancel(r.Context())
+	if resumable {
+		s.serveResumable(conn, cwd, argv)
+	} else {
+		s.serveLegacy(conn, cwd, argv)
+	}
+}
+
+// waitSlot 排队等会话槽位，期间用 notify 向客户端反馈位置（notify 可为 nil）。
+func (s *Server) waitSlot(conn *websocket.Conn, notify bool, id, cwd string) error {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	var onQueued func(int)
+	if notify {
+		onQueued = func(pos int) {
+			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			if conn.WriteMessage(websocket.BinaryMessage,
+				proto.WelcomeFrame(proto.Welcome{Reason: fmt.Sprintf("queued:%d", pos)})) != nil {
+				cancel() // 客户端已经走了，不必再替它排队
+			}
+		}
+	}
+	if !notify {
+		// 不能发反馈帧的客户端，靠 ping 发现它已经走了（否则它会一直占着队列位置）。
+		onQueued = func(int) {
+			if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(2*time.Second)) != nil {
+				cancel()
+			}
+		}
+	}
+	return s.waitSessionSlotFor(ctx, id, cwd, onQueued)
+}
 
-	// 槽位满时排队等待（P2）；onQueued 发 Welcome 帧反馈排队位置。
-	// 旧 client 不认识 Welcome 帧会忽略，继续等待，行为兼容。
-	queuedNotified := false
-	if err := s.waitSessionSlot(ctx, func(pos int) {
-		queuedNotified = true
-		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_ = conn.WriteMessage(websocket.BinaryMessage,
-			proto.WelcomeFrame(proto.Welcome{Reason: fmt.Sprintf("queued:%d", pos)}))
-	}); err != nil {
+func (s *Server) serveLegacy(conn *websocket.Conn, cwd string, argv []string) {
+	// 旧 client 不认识 Welcome 帧会直接忽略，所以排队反馈对它无害。
+	if err := s.waitSlot(conn, true, "", cwd); err != nil {
 		writeAndClose(conn, websocket.CloseTryAgainLater, "busy")
 		return
 	}
-	if queuedNotified {
-		logf("session dequeued backend=%s cwd=%s", s.cfg.Name, cwd)
-	}
-	defer s.releaseSession()
-
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir = cwd
-	cmd.Env = buildEnv(nil)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdin, err := cmd.StdinPipe()
+	a := newAttachment(conn)
+	sess, err := s.startSession("", "", cwd, argv, false, a)
 	if err != nil {
 		writeAndClose(conn, websocket.CloseInternalServerErr, err.Error())
 		return
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		writeAndClose(conn, websocket.CloseInternalServerErr, err.Error())
-		return
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		writeAndClose(conn, websocket.CloseInternalServerErr, err.Error())
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		writeAndClose(conn, websocket.CloseInternalServerErr, err.Error())
-		return
-	}
+	a.preamble = proto.MetaFrame(proto.Meta{PID: sess.p.pid, Backend: s.cfg.Name, Cwd: cwd, Argv: argv})
+	s.serve(sess, a, s.cfg.SessionIdle, s.legacyPingEvery(), true)
+}
 
-	// 写端单 goroutine：gorilla 不允许并发写。
-	out := make(chan []byte, 256)
-	closed := make(chan struct{})
-	var closeOnce sync.Once
-	shutdown := func() {
-		closeOnce.Do(func() { close(closed) })
-	}
-
-	// 空闲回收：会话是长驻的，但「长驻」不等于「永久」。
-	// 客户端被 kill -9、网络静默断开（NAT 超时、容器重启）时 TCP 不会发 FIN，
-	// conn.ReadMessage 会永远阻塞，槽位和子进程一起泄漏——曾出现过 4/4 常驻饱和，
-	// 所有新会话被迫退回本机。这里用 ping/pong 做活性探测，超时就当断线处理。
+// legacyPingEvery：探测间隔取空闲上限的 1/3，夹在 [10s, 30s]。
+func (s *Server) legacyPingEvery() time.Duration {
 	idle := s.cfg.SessionIdle
-	// extend 是统一的活性续命入口：pong、客户端 ping、以及子进程输出帧都会调用它。
-	// 提到外层是为了让 send 闭包和输出 pump 也能复用——过去只读侧续命，
-	// 长任务静默几十分钟后突然吐结果时，写侧的瞬间读 deadline 已超时，
-	// 会被误判成断线而杀掉整组。
-	extend := func() {}
+	if idle <= 0 {
+		return 0
+	}
+	iv := idle / 3
+	if iv < 10*time.Second {
+		iv = 10 * time.Second
+	}
+	if iv > 30*time.Second {
+		iv = 30 * time.Second
+	}
+	return iv
+}
+
+func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string) {
+	reject := func(reason string) {
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_ = conn.WriteMessage(websocket.BinaryMessage,
+			proto.WelcomeFrame(proto.Welcome{Resync: true, Reason: reason, Protocol: proto.ProtocolVersion}))
+	}
+
+	// 第一帧必须是 Hello。
+	_ = conn.SetReadDeadline(time.Now().Add(helloTimeout))
+	mt, data, err := conn.ReadMessage()
+	if err != nil || mt != websocket.BinaryMessage {
+		return
+	}
+	f, err := proto.Parse(data)
+	if err != nil || f.Type != proto.TypeHello {
+		reject("hello_required")
+		return
+	}
+	hello, err := proto.ParseHello(f.Data)
+	if err != nil {
+		reject("hello_required")
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	v2 := hello.Protocol >= 2
+	a := newAttachment(conn)
+	a.seqMode, a.ackMode = true, v2
+	var sess *session
+	if hello.SessionID != "" {
+		sess = s.smgr.get(hello.SessionID)
+	}
+	created := false
+	switch {
+	case sess != nil:
+		// 会话已存在：凭令牌接回去。新建请求撞上已有会话（Welcome 丢了之后的重试）
+		// 也走这里——令牌由客户端在首次 Hello 里给出，所以重试是幂等的。
+		if !sess.resumable || hello.ResumeToken == "" {
+			reject("duplicate_session")
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(hello.ResumeToken), []byte(sess.token)) != 1 {
+			reject("bad_resume_token")
+			return
+		}
+	case hello.ResumeToken != "" && hello.CommandID == "":
+		// 纯恢复请求但会话不在了（grace 已过，或执行端重启过）。
+		reject("unknown_session")
+		return
+	default:
+		// 新建。CommandID 非空表示"不存在就创建"，此时客户端可以自带令牌。
+		if err := s.waitSlot(conn, v2, hello.SessionID, cwd); err != nil {
+			writeAndClose(conn, websocket.CloseTryAgainLater, "busy")
+			return
+		}
+		sess, err = s.startSession(hello.SessionID, hello.ResumeToken, cwd, argv, true, a)
+		if errors.Is(err, errDuplicate) {
+			reject("duplicate_session")
+			return
+		}
+		if err != nil {
+			logf("session start failed backend=%s cwd=%s err=%v", s.cfg.Name, cwd, err)
+			reject("start_failed")
+			return
+		}
+		created = true
+	}
+
+	sess.mu.Lock()
+	wel := proto.Welcome{
+		SessionID: sess.id, ResumeToken: sess.token, Head: sess.head,
+		Resumed: !created, Protocol: proto.ProtocolVersion, StdinOff: sess.stdinOff,
+	}
+	switch {
+	case hello.LastSeen > sess.head, hello.LastSeen+1 < sess.base:
+		// 客户端的恢复点不在环里：只能从现存最老的帧接着发，中间的缺口补不回来。
+		wel.Resync, wel.Reason = true, "replay_gap"
+		a.next = sess.base
+	default:
+		a.next = hello.LastSeen + 1
+		if hello.LastSeen > sess.acked {
+			sess.acked = hello.LastSeen
+			sess.cond.Broadcast()
+		}
+	}
+	sess.mu.Unlock()
+
+	// attach 先于 Welcome：stdin_off 一经读出，旧附件就不能再往里塞输入。
+	// （上面读 stdinOff 与这里换附件之间旧附件仍可能收下输入，所以换完再读一次。）
+	// 新建的会话出生时就带着这条附件，不必再接。
+	if !created && !sess.attach(a) {
+		reject("unknown_session")
+		return
+	}
+	sess.mu.Lock()
+	wel.StdinOff = sess.stdinOff
+	sess.mu.Unlock()
+	if err := a.write(proto.WelcomeFrame(wel)); err != nil {
+		sess.detach(a, "write welcome: "+err.Error())
+		return
+	}
+	if wel.Resync {
+		_ = a.write(proto.SnapshotFrame(proto.Snapshot{SessionID: sess.id, Head: wel.Head}))
+	}
+	if !created {
+		logf("session resumed backend=%s pid=%d id=%s last_seen=%d head=%d resync=%v",
+			s.cfg.Name, sess.p.pid, sess.id, hello.LastSeen, wel.Head, wel.Resync)
+	}
+	s.serve(sess, a, s.attachTimeout, s.attachPing, false)
+}
+
+// serve 驱动一条附件直到它断开：起写协程与探活，自己跑读循环。
+//
+// idle>0 时启用读超时：超过 idle 没收到任何帧（含 pong）即判定客户端失联。
+func (s *Server) serve(sess *session, a *attachment, idle, pingEvery time.Duration, legacy bool) {
+	conn := a.conn
 	if idle > 0 {
-		extend = func() { _ = conn.SetReadDeadline(time.Now().Add(idle)) }
-		extend()
-		conn.SetPongHandler(func(string) error { extend(); return nil })
-		// 客户端主动 ping 时，除了回 pong 也要续命（ReadMessage 回来后 deadline 已被消费掉）。
-		conn.SetPingHandler(func(appData string) error {
-			if err := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second)); err != nil {
-				return err
-			}
-			extend()
-			return nil
-		})
-		// 探测间隔取空闲上限的 1/3，夹在 [10s, 30s]：太密浪费帧，太疏回收慢。
-		iv := idle / 3
-		if iv < 10*time.Second {
-			iv = 10 * time.Second
+		a.extend = func() { _ = conn.SetReadDeadline(time.Now().Add(idle)) }
+		a.extend()
+	}
+	conn.SetPongHandler(func(string) error { a.extend(); return nil })
+	conn.SetPingHandler(func(data string) error {
+		if err := conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(5*time.Second)); err != nil {
+			return err
 		}
-		if iv > 30*time.Second {
-			iv = 30 * time.Second
-		}
+		a.extend()
+		return nil
+	})
+
+	go sess.writeLoop(a)
+	if pingEvery > 0 {
 		go func() {
-			t := time.NewTicker(iv)
+			t := time.NewTicker(pingEvery)
 			defer t.Stop()
 			for {
 				select {
-				case <-closed:
+				case <-a.done:
 					return
 				case <-t.C:
-					if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
+					if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)) != nil {
 						return
 					}
 				}
@@ -162,176 +913,150 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	go func() {
-		for {
-			select {
-			case b := <-out:
-				conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-				if err := conn.WriteMessage(websocket.BinaryMessage, b); err != nil {
-					shutdown()
-					return
-				}
-			case <-closed:
+	for {
+		mt, data, err := conn.ReadMessage()
+		if err != nil {
+			var ne net.Error
+			timedOut := errors.As(err, &ne) && ne.Timeout()
+			if legacy && timedOut && groupIsActive(sess.p.pid) {
+				// 读侧超时，但进程组里还有子进程在跑——静默执行的长管道命令
+				// （timeout 1500 python ... | tail -30）：全程零帧，不能按"消息间隔"
+				// 判死。只放弃读侧，写协程继续工作，等命令自然结束并下发 exit 帧。
+				logf("session idle-detached backend=%s pid=%d idle=%s cwd=%s", s.cfg.Name, sess.p.pid, idle, sess.cwd)
+				<-a.written
 				return
 			}
-		}
-	}()
-
-	send := func(b []byte) bool {
-		select {
-		case out <- b:
-			extend() // 有输出即活跃，为静默中的长任务续命
-			return true
-		case <-closed:
-			return false
-		case <-time.After(10 * time.Second):
-			// 客户端长期不读（背压），直接判死，避免内存无限堆积。
-			shutdown()
-			return false
-		}
-	}
-
-	send(proto.MetaFrame(proto.Meta{
-		PID:     cmd.Process.Pid,
-		Backend: s.cfg.Name,
-		Cwd:     cwd,
-		Argv:    argv,
-	}))
-
-	var pumps sync.WaitGroup
-	pumps.Add(2)
-	pump := func(r io.Reader, kind byte) {
-		defer pumps.Done()
-		buf := make([]byte, 32<<10)
-		for {
-			n, err := r.Read(buf)
-			if n > 0 {
-				if !send(proto.New(kind, buf[:n])) {
-					return
+			why := "disconnect: " + err.Error()
+			if timedOut {
+				why = "idle timeout"
+				if legacy {
+					logf("session idle-reap backend=%s pid=%d idle=%s cwd=%s", s.cfg.Name, sess.p.pid, idle, sess.cwd)
 				}
 			}
-			if err != nil {
-				return
-			}
+			sess.detach(a, why)
+			<-a.written
+			return
 		}
-	}
-	go pump(stdout, proto.TypeStdout)
-	go pump(stderr, proto.TypeStderr)
-
-	// 客户端 -> 子进程
-	go func() {
-		for {
-			mt, data, err := conn.ReadMessage()
-			if err != nil {
-				ne, isNetErr := err.(net.Error)
-				timedOut := isNetErr && ne.Timeout()
-				if timedOut && idle > 0 && groupIsActive(cmd.Process.Pid) {
-					// 读侧超时，但进程组还有子进程在跑——这是静默执行的长管道
-					// 命令（timeout 1500 python ... | tail -30）：上游算几十分钟、
-					// 下游 tail 攒到最后才吐末尾行，全程零帧，被"消息间隔"误判。
-					// 绝不杀进程：只退出读循环（gorilla 读超时后连接不可复用），
-					// 写侧与输出 pump 继续工作，等命令自然结束并正常下发 exit 帧，
-					// tail 因此有机会输出末尾 30 行。运行期本就不会有 stdin/Ctrl，
-					// 故放弃读侧不影响命令执行。
-					logf("session idle-detached backend=%s pid=%d idle=%s cwd=%s", s.cfg.Name, cmd.Process.Pid, idle, cwd)
-					return
-				}
-				shutdown()
-				if timedOut && idle > 0 {
-					logf("session idle-reap backend=%s pid=%d idle=%s cwd=%s", s.cfg.Name, cmd.Process.Pid, idle, cwd)
-				} else {
-					logf("session disconnect backend=%s pid=%d err=%v cwd=%s", s.cfg.Name, cmd.Process.Pid, err, cwd)
-				}
-				terminateGroup(cmd.Process.Pid)
-				return
+		a.extend()
+		if mt != websocket.BinaryMessage {
+			continue
+		}
+		f, err := proto.Parse(data)
+		if err != nil {
+			continue
+		}
+		switch f.Type {
+		case proto.TypeStdin:
+			sess.pushStdin(a, f.Data)
+			a.extend() // pushStdin 可能阻塞了很久；客户端显然还活着
+		case proto.TypeAck:
+			if seq, ok := proto.ParseSeq(f.Data); ok {
+				sess.ack(a, seq)
 			}
-			if idle > 0 {
-				_ = conn.SetReadDeadline(time.Now().Add(idle))
-			}
-			if mt != websocket.BinaryMessage {
+		case proto.TypeCtrl:
+			var c proto.Ctrl
+			if json.Unmarshal(f.Data, &c) != nil {
 				continue
 			}
-			f, err := proto.Parse(data)
-			if err != nil {
-				continue
+			if c.EOF {
+				sess.closeStdin()
 			}
-			switch f.Type {
-			case proto.TypeStdin:
-				if _, err := stdin.Write(f.Data); err != nil {
-					return
+			if c.Signal != "" {
+				if sig := signalByName(c.Signal); sig > 0 {
+					_ = syscall.Kill(-sess.p.pid, sig)
 				}
-			case proto.TypeCtrl:
-				var c proto.Ctrl
-				if json.Unmarshal(f.Data, &c) != nil {
-					continue
-				}
-				if c.EOF {
-					stdin.Close()
-					continue
-				}
-				if c.Signal != "" {
-					if sig := signalByName(c.Signal); sig > 0 {
-						_ = syscall.Kill(-cmd.Process.Pid, sig)
-					}
-				}
+			}
+			if c.Close {
+				// 客户端明确表示不会再回来：不必等 grace。
+				sess.destroy("client close")
+				<-a.written
+				return
+			}
+		case proto.TypeHeartbeat:
+			if hb, err := proto.ParseHeartbeat(f.Data); err == nil {
+				_ = a.write(proto.HeartbeatFrame(proto.Heartbeat{TS: hb.TS, RTT: time.Now().UnixNano() - hb.TS}))
 			}
 		}
-	}()
-
-	waitErr := cmd.Wait()
-	stdin.Close()
-	pumps.Wait()
-
-	code := exitCode(waitErr)
-	send(proto.ExitFrame(code))
-	// 留一点时间把 exit 帧刷出去，再关闭。
-	time.Sleep(50 * time.Millisecond)
-	shutdown()
-	conn.WriteControl(websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
-		time.Now().Add(time.Second))
-	logf("session end backend=%s pid=%d code=%d cwd=%s", s.cfg.Name, cmd.Process.Pid, code, cwd)
+	}
 }
 
 func writeAndClose(conn *websocket.Conn, code int, msg string) {
-	conn.WriteControl(websocket.CloseMessage,
+	_ = conn.WriteControl(websocket.CloseMessage,
 		websocket.FormatCloseMessage(code, msg), time.Now().Add(time.Second))
 }
 
-// terminateGroup 先礼后兵地终止整个进程组：SIGTERM 让 timeout/python/tail
-// 有机会 flush 并自己收尾（tail 得以输出末尾 N 行），宽限期内若进程正常退出
-// 就不再升级；超时仍存活才 SIGKILL，杜绝孤儿常驻吃满槽位。
-//
-// 过去断联/空闲一律直接 SIGKILL 整组：tail 被硬杀，来不及吐出缓冲的末尾 30 行，
-// 上游 python 也被拦腰截断，用户侧看到的就是 "Command aborted"。
-func terminateGroup(pgid int) {
-	if pgid <= 0 {
-		return
+// ---- 生命周期的观察与管理 ----
+
+// sessionsSnapshot 列出全部会话：排队中的在前（按位置），其余按创建时间。
+func (s *Server) sessionsSnapshot() proto.Sessions {
+	out := proto.Sessions{
+		OK: true, Name: s.cfg.Name, Host: hostname(), TS: time.Now().Unix(),
+		Max: s.cfg.MaxSessions, GraceS: int(s.cfg.SessionDetachGrace.Seconds()),
+		List: []proto.SessionInfo{},
 	}
-	// 进程组里还有活跃子进程 = 正在跑的长管道命令，多给 5s 让 tail flush。
-	grace := 2 * time.Second
-	if groupIsActive(pgid) {
-		grace = 5 * time.Second
+	now := time.Now()
+	s.qmu.Lock()
+	out.Running = s.slotsUsed
+	out.Queued = len(s.waiters)
+	for i, w := range s.waiters {
+		out.List = append(out.List, proto.SessionInfo{
+			ID: w.id, State: string(lifecycle.StateQueued), Cwd: w.cwd,
+			CreatedAt: w.since.Unix(), AgeS: int64(now.Sub(w.since).Seconds()), QueuePos: i + 1,
+		})
 	}
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	go func() {
-		time.Sleep(grace)
-		if groupAlive(pgid) {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	s.qmu.Unlock()
+
+	live := s.smgr.all()
+	infos := make([]proto.SessionInfo, 0, len(live))
+	for _, sess := range live {
+		in := sess.info()
+		if in.State == string(lifecycle.StateDestroyed) {
+			continue // 正在收尾，马上出表
 		}
-	}()
+		infos = append(infos, in)
+	}
+	sort.Slice(infos, func(i, j int) bool {
+		if infos[i].CreatedAt != infos[j].CreatedAt {
+			return infos[i].CreatedAt < infos[j].CreatedAt
+		}
+		return infos[i].ID < infos[j].ID
+	})
+	out.List = append(out.List, infos...)
+	return out
 }
 
-func signalByName(name string) syscall.Signal {
-	switch name {
-	case "TERM", "SIGTERM":
-		return syscall.SIGTERM
-	case "INT", "SIGINT":
-		return syscall.SIGINT
-	case "KILL", "SIGKILL":
-		return syscall.SIGKILL
-	case "HUP", "SIGHUP":
-		return syscall.SIGHUP
+func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
-	return 0
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, s.sessionsSnapshot())
+}
+
+// handleSessionKill 按 id 销毁一条会话（先 TERM 后 KILL 整个进程组）。
+//
+// 与 /v1/kill 的区别：那个按 pid 杀单个进程，会话还留在表里等宽限期；
+// 这个是生命周期操作——会话立即进入 DESTROYED，槽位随进程退出归还。
+func (s *Server) handleSessionKill(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil || req.ID == "" {
+		http.Error(w, "bad json: id required", http.StatusBadRequest)
+		return
+	}
+	sess := s.smgr.get(req.ID)
+	if sess == nil {
+		http.Error(w, "unknown session", http.StatusNotFound)
+		return
+	}
+	sess.destroy("killed via api")
+	w.Header().Set("Content-Type", "application/json")
+	writeJSON(w, map[string]any{"ok": true, "id": sess.id, "pid": sess.p.pid})
 }

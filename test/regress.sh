@@ -36,6 +36,8 @@ cat > "$WORK/backends.json" <<EOF
 EOF
 export BRIDGE_CONFIG="$WORK/backends.json"
 export BRIDGE_LOG="$WORK/shim.log"
+# 会话事件也要隔离：否则测试里的 shim 会把事件写进真实的 sessions.jsonl，出现在线上面板里。
+export BRIDGE_SESSIONS_FILE="$WORK/sessions.jsonl"
 
 # 1) relay（注册端点 + 后端端口）
 RELAY_TOKEN="$TOKEN" "$BIN" relay -listen "127.0.0.1:$RELAY_PORT" \

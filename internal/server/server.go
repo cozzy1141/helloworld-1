@@ -17,12 +17,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/proto"
+	lifecycle "github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sysprobe"
 )
 
@@ -37,6 +40,7 @@ type Config struct {
 	JobTimeout   time.Duration // 单任务默认超时
 	MaxOutput    int64         // 单任务输出上限（字节）
 	AllowSession bool          // 是否允许长驻会话
+	ChildHome    string        // 子进程的 HOME；空表示 /tmp（容器/沙箱惯例）。测试用它隔离会话文件
 	ReadOnly     bool          // 只读模式：拒绝一切写操作（fs put / exec）
 	ExecLinger   time.Duration // exit 帧后继续持有连接的时间，给慢链路留最后一帧；0 表示立即关
 
@@ -44,23 +48,34 @@ type Config struct {
 	// 打开后：client 断开不立即杀进程，进入 SUSPENDED 保活 grace 时长，
 	// 输出进 replay buffer；带 resume_token 重连可 attach 续传；超时才回收。
 	SessionDetachGrace time.Duration // client 断开后的保活宽限期；0 表示关闭（断开即杀，旧行为）
-	SessionReplayCap   int           // 每会话 replay 环形缓冲容量；0 用默认 512
+	SessionReplayBytes int           // 每会话输出环上限（字节）；0 用默认 2MiB
+	SessionReplayCap   int           // 已废弃：旧的按帧数封顶参数，仅为兼容保留，不再生效
 	SessionQueueWait   time.Duration // 会话槽位满时排队等待的最长时间；0 表示不排队（旧行为：直接 busy）
 }
 
 // Server 是执行端 HTTP 服务。
 type Server struct {
-	cfg      Config
-	sem      chan struct{} // 任务槽
-	ssem     chan struct{} // 会话槽：与任务槽分开，长驻空闲会话不应占满 exec 并发
-	started  time.Time
-	upgrader websocket.Upgrader
-	active   int64           // 已占任务槽
-	sessions int64           // 已占会话槽
-	probe    *sysprobe.Probe // 主机画像采集（保住上次采样才能算 cpu%/网速）
+	cfg Config
+	sem chan struct{} // 任务槽
 
-	smgr   *sessionManager   // 可恢复会话注册表（R1）；默认关闭时不使用
+	// 会话槽：与任务槽分开计数。槽位跟进程走（进程退出才归还），满了进 FIFO 队列。
+	qmu       sync.Mutex
+	slotsUsed int
+	waiters   []*slotWaiter
+	queued    int64 // len(waiters) 的原子镜像，供 health 无锁读取
+	started   time.Time
+	upgrader  websocket.Upgrader
+	active    int64           // 已占任务槽
+	sessions  int64           // 已占会话槽
+	probe     *sysprobe.Probe // 主机画像采集（保住上次采样才能算 cpu%/网速）
+
+	smgr   *sessionManager   // 全部存活会话（旧式 + 可恢复）
 	replay *auth.ReplayCache // 时间窗内用过的 nonce，拒绝重放
+
+	// 可恢复附件的探活参数：每 attachPing 发一次 ping，attachTimeout 内
+	// 收不到任何帧（含 pong）即判定客户端失联并 detach。测试会调小。
+	attachPing    time.Duration
+	attachTimeout time.Duration
 }
 
 // New 构造服务端。
@@ -81,6 +96,15 @@ func New(cfg Config) *Server {
 	if cfg.Name == "" {
 		cfg.Name = "bridge"
 	}
+	if cfg.ChildHome == "" {
+		cfg.ChildHome = "/tmp"
+	}
+	if cfg.SessionReplayBytes <= 0 {
+		cfg.SessionReplayBytes = defaultReplayBytes
+	}
+	if cfg.SessionReplayBytes < minReplayBytes {
+		cfg.SessionReplayBytes = minReplayBytes
+	}
 	// 根路径统一清洗，避免 "/work/" 与 "/work" 两种写法导致前缀判断漏判。
 	for i, r := range cfg.AllowedRoots {
 		cfg.AllowedRoots[i] = filepath.Clean(r)
@@ -88,7 +112,6 @@ func New(cfg Config) *Server {
 	return &Server{
 		cfg:     cfg,
 		sem:     make(chan struct{}, cfg.MaxJobs),
-		ssem:    make(chan struct{}, cfg.MaxSessions),
 		started: time.Now(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  32 << 10,
@@ -105,6 +128,9 @@ func New(cfg Config) *Server {
 		probe:  sysprobe.New(),
 		smgr:   newSessionManager(),
 		replay: auth.NewReplayCache(),
+
+		attachPing:    25 * time.Second,
+		attachTimeout: 75 * time.Second,
 	}
 }
 
@@ -118,9 +144,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/kill", s.auth(s.handleKill))
 	mux.HandleFunc("/v1/exec", s.auth(s.handleExec))
 	mux.HandleFunc("/v1/session", s.auth(s.handleSession))
+	mux.HandleFunc("/v1/sessions", s.auth(s.handleSessions))
+	mux.HandleFunc("/v1/sessions/kill", s.auth(s.handleSessionKill))
 	mux.HandleFunc("/v1/fs/put", s.auth(s.handleFSPut))
 	mux.HandleFunc("/v1/fs/get", s.auth(s.handleFSGet))
 	mux.HandleFunc("/v1/fs/stat", s.auth(s.handleFSStat))
+	mux.HandleFunc("/v1/fs/file", s.auth(s.handleFSFile))
 	return mux
 }
 
@@ -224,7 +253,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"session_resume":       s.cfg.SessionDetachGrace > 0,
 		"session_grace_s":      int(s.cfg.SessionDetachGrace.Seconds()),
 		"resumable_sessions":   s.smgr.count(),
+		"suspended":            s.smgr.countState(lifecycle.StateSuspended),
+		"queued":               atomic.LoadInt64(&s.queued),
 		"session_queue_wait_s": int(s.cfg.SessionQueueWait.Seconds()),
+		"proto":                proto.ProtocolVersion,
+		"fs_file":              true,
 		"host":                 hostname(),
 	})
 }
@@ -270,65 +303,146 @@ func (s *Server) release() {
 	atomic.AddInt64(&s.active, -1)
 }
 
-// acquireSession 拿会话槽位。会话是长驻的，不能和一次性任务共享信号量：
-// 4 个空闲 pi 会话会把 max-jobs 占满，导致新会话永远被判「饱和」而降级到本地。
-func (s *Server) acquireSession(ctx context.Context) error {
-	select {
-	case s.ssem <- struct{}{}:
-		atomic.AddInt64(&s.sessions, 1)
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+// ---- 会话槽位与排队 ----
+//
+// 会话是长驻的，不能和一次性任务共享信号量：4 个空闲 pi 会话会把 max-jobs 占满，
+// 新会话永远被判「饱和」而降级到本地。
+//
+// 槽位满时新会话进 FIFO 队列（借鉴 Slurm 的挂起排队）：先到先得，槽位释放时
+// 直接移交给队首——不是让所有等待者一起抢，后来的也不能插队。
+
+// slotWaiter 是一个排队中的会话请求（生命周期状态 QUEUED）。
+type slotWaiter struct {
+	id, cwd string
+	since   time.Time
+	ready   chan struct{} // 关闭表示槽位已移交给它
+	moved   chan struct{} // 前面有人离开、位置变了（容量 1）
 }
 
-func (s *Server) releaseSession() {
-	<-s.ssem
-	atomic.AddInt64(&s.sessions, -1)
-}
-
-// tryAcquireSessionSlot 非阻塞尝试拿会话槽位。
+// tryAcquireSessionSlot 非阻塞拿会话槽位。有人在排队时一律失败：不许插队。
 func (s *Server) tryAcquireSessionSlot() bool {
-	select {
-	case s.ssem <- struct{}{}:
-		atomic.AddInt64(&s.sessions, 1)
-		return true
-	default:
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	if len(s.waiters) > 0 || s.slotsUsed >= s.cfg.MaxSessions {
 		return false
 	}
+	s.slotsUsed++
+	atomic.StoreInt64(&s.sessions, int64(s.slotsUsed))
+	return true
 }
 
-// waitSessionSlot 在槽位满时排队等待（P2：超容量挂起排队，借鉴 Slurm）。
+// releaseSession 归还一个会话槽位；有人排队时直接移交给队首。
+func (s *Server) releaseSession() {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	if len(s.waiters) > 0 {
+		w := s.waiters[0]
+		s.waiters[0] = nil
+		s.waiters = s.waiters[1:]
+		close(w.ready) // 槽位易主，占用数不变
+		s.notifyMovedLocked()
+		return
+	}
+	s.slotsUsed--
+	atomic.StoreInt64(&s.sessions, int64(s.slotsUsed))
+}
+
+func (s *Server) notifyMovedLocked() {
+	atomic.StoreInt64(&s.queued, int64(len(s.waiters)))
+	for _, w := range s.waiters {
+		select {
+		case w.moved <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// leaveQueue 把 w 移出队列。若槽位在此之前已经移交给它，返回 true（调用方持有槽位）。
+func (s *Server) leaveQueue(w *slotWaiter) (granted bool) {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	for i, x := range s.waiters {
+		if x == w {
+			s.waiters = append(s.waiters[:i], s.waiters[i+1:]...)
+			s.notifyMovedLocked()
+			return false
+		}
+	}
+	return true // 不在队列里了：只可能是被 releaseSession 选中
+}
+
+func (s *Server) queuePos(w *slotWaiter) int {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	for i, x := range s.waiters {
+		if x == w {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// queueKeepalive：排队期间即使位置没变也定期反馈一次。一是让客户端的握手
+// 等待不超时，二是借写失败发现客户端已经走了。
+const queueKeepalive = 3 * time.Second
+
+// waitSessionSlot 拿会话槽位；满了就排队。
 //
-// onQueued 每次等待轮次被调用一次（position 递增），用于向 client 反馈"排队中 + 位置"。
-// 拿到槽位返回 nil；超过 SessionQueueWait 或 context 取消返回 error（调用方回 busy）。
-// SessionQueueWait<=0 时不等待，直接返回错误（保持旧行为）。
+// onQueued 在入队时、每次位置变化时、以及每隔 queueKeepalive 被调用，参数是
+// 当前排队位置（1 = 队首）。拿到槽位返回 nil；超过 SessionQueueWait 或 ctx
+// 取消返回 error。SessionQueueWait<=0 时不排队，直接返回 busy（旧行为）。
 func (s *Server) waitSessionSlot(ctx context.Context, onQueued func(pos int)) error {
+	return s.waitSessionSlotFor(ctx, "", "", onQueued)
+}
+
+func (s *Server) waitSessionSlotFor(ctx context.Context, id, cwd string, onQueued func(pos int)) error {
 	if s.tryAcquireSessionSlot() {
 		return nil
 	}
 	if s.cfg.SessionQueueWait <= 0 {
 		return errors.New("busy")
 	}
-	deadline := time.Now().Add(s.cfg.SessionQueueWait)
-	for pos := 1; ; pos++ {
-		if onQueued != nil {
+	w := &slotWaiter{id: id, cwd: cwd, since: time.Now(), ready: make(chan struct{}), moved: make(chan struct{}, 1)}
+	s.qmu.Lock()
+	// 入队前再看一眼：上面那次尝试之后可能刚好有槽位空出来。
+	if len(s.waiters) == 0 && s.slotsUsed < s.cfg.MaxSessions {
+		s.slotsUsed++
+		atomic.StoreInt64(&s.sessions, int64(s.slotsUsed))
+		s.qmu.Unlock()
+		return nil
+	}
+	s.waiters = append(s.waiters, w)
+	atomic.StoreInt64(&s.queued, int64(len(s.waiters)))
+	pos := len(s.waiters)
+	s.qmu.Unlock()
+	logf("session queued backend=%s pos=%d cwd=%s", s.cfg.Name, pos, cwd)
+
+	abandon := func(err error) error {
+		if s.leaveQueue(w) {
+			s.releaseSession() // 槽位刚移交过来我们却不要了：还回去（或给下一位）
+		}
+		return err
+	}
+	deadline := time.NewTimer(s.cfg.SessionQueueWait)
+	defer deadline.Stop()
+	keepalive := time.NewTicker(queueKeepalive)
+	defer keepalive.Stop()
+	for {
+		if onQueued != nil && pos > 0 {
 			onQueued(pos)
 		}
-		d := 200*time.Millisecond + time.Duration(pos%5)*100*time.Millisecond
-		t := time.NewTimer(d)
 		select {
-		case <-ctx.Done():
-			t.Stop()
-			return ctx.Err()
-		case <-t.C:
-		}
-		if s.tryAcquireSessionSlot() {
+		case <-w.ready:
+			logf("session dequeued backend=%s waited=%s cwd=%s", s.cfg.Name, time.Since(w.since).Round(time.Millisecond), cwd)
 			return nil
+		case <-ctx.Done():
+			return abandon(ctx.Err())
+		case <-deadline.C:
+			return abandon(errors.New("queue timeout"))
+		case <-w.moved:
+		case <-keepalive.C:
 		}
-		if time.Now().After(deadline) {
-			return errors.New("queue timeout")
-		}
+		pos = s.queuePos(w)
 	}
 }
 

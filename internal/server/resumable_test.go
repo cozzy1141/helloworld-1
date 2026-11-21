@@ -182,7 +182,9 @@ func TestResumableReplayGapForcesResync(t *testing.T) {
 	if ls == nil {
 		t.Fatal("会话应仍在 manager")
 	}
-	ahead := ls.replay.Head() + 100
+	ls.mu.Lock()
+	ahead := ls.head + 100
+	ls.mu.Unlock()
 	c2 := dialResumable(t, ts.URL, root, "sess-gap", w1.ResumeToken, ahead)
 	w2 := readWelcome(t, c2)
 	if !w2.Resync || w2.Reason != "replay_gap" {

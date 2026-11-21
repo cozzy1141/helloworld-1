@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +33,7 @@ const (
 	KindDisconnect = "DISCONNECT" // 连接中断
 	KindFallback   = "FALLBACK"   // 回落本地 agent
 	KindHeartbeat  = "HEARTBEAT"  // 运行中活动心跳（长会话期间定期写，证明仍活着）
+	KindPlace      = "PLACE"      // 放置规则命中（按面板拖拽决定运行位置）
 	KindEnd        = "END"        // 会话结束
 )
 
@@ -52,6 +54,9 @@ type Event struct {
 	Fail    bool   `json:"fail,omitempty"` // 是否为失败事件
 	Reason  string `json:"reason,omitempty"`
 	MS      int64  `json:"ms,omitempty"` // 距 START 的毫秒数
+	// SID 是 pi 会话 id（来自 --session/--session-id 参数或运行时事件）。
+	// 面板用它把放置规则精确绑定到某一条会话；新会话识别到之前为空。
+	SID string `json:"sid,omitempty"`
 }
 
 // Writer 追加写事件到 JSONL 文件。
@@ -61,6 +66,7 @@ type Writer struct {
 	id    string
 	mu    sync.RWMutex
 	cwd   string
+	sid   string
 }
 
 // DefaultPath 返回会话事件文件的默认路径（shim 与 dash 共用）。
@@ -92,14 +98,24 @@ func (w *Writer) SetCwd(cwd string) {
 	w.mu.Unlock()
 }
 
-// Emit 写一条事件。TS 与 MS 自动补全，ID/Cwd 自动带入。
+// SetSID 记录 pi 会话 id，之后的事件都会带上它。
+func (w *Writer) SetSID(id string) {
+	if w == nil || id == "" {
+		return
+	}
+	w.mu.Lock()
+	w.sid = id
+	w.mu.Unlock()
+}
+
+// Emit 写一条事件。TS 与 MS 自动补全，ID/Cwd/SID 自动带入。
 func (w *Writer) Emit(kind, backend, reason string, code int, fail bool) {
 	if w == nil || w.path == "" {
 		return
 	}
 	now := time.Now().UnixNano()
 	w.mu.RLock()
-	cwd := w.cwd
+	cwd, sid := w.cwd, w.sid
 	w.mu.RUnlock()
 	e := Event{
 		TS:      now / 1e9,
@@ -111,6 +127,7 @@ func (w *Writer) Emit(kind, backend, reason string, code int, fail bool) {
 		Fail:    fail,
 		Reason:  reason,
 		MS:      (now - w.start) / 1e6,
+		SID:     sid,
 	}
 	w.write(e)
 }
@@ -260,15 +277,33 @@ type Session struct {
 	Code       int     `json:"code"`
 	Retries    int     `json:"retries"`
 	FellBack   bool    `json:"fell_back"`
-	State      string  `json:"state"` // running | success | failed | fallback
+	State      string  `json:"state"` // running | success | failed | fallback | lost
+	SID        string  `json:"sid,omitempty"`
 	Fail       bool    `json:"fail"`
 	Reason     string  `json:"reason"`
 	Events     []Event `json:"events"`
 }
 
+// StaleAfter：没有 END 的会话，最近活动早于这个时长才去核实 shim 是否还活着。
+// 心跳默认 20s 一次，活着的 shim 不会安静这么久。
+const StaleAfter = 90 * time.Second
+
+// LostReason 是"失联"会话的说明文字。
+const LostReason = "shim 进程已不存在且未记录结束（被强杀、OOM 或宿主重启）"
+
 // BuildSessions 把事件按会话 ID 聚合成生命周期视图。
 // 排序：运行中会话（有心跳、无 END）置顶，其余按开始时间倒序。
+//
+// 没有 END 事件的会话不一定还在跑：shim 被 SIGKILL / OOM / 机器重启时来不及写。
+// 这类会话在活动停止 StaleAfter 之后按 shim 进程是否存活判定为 lost，
+// 否则它会永远以"运行中"的样子钉在列表顶部。
 func BuildSessions(events []Event) []Session {
+	return BuildSessionsAt(events, time.Now(), ShimAlive)
+}
+
+// BuildSessionsAt 是 BuildSessions 的可注入版本。alive 返回 (存活, 能否判断)；
+// 为 nil 时不做失联判定。
+func BuildSessionsAt(events []Event, now time.Time, alive func(id string) (bool, bool)) []Session {
 	byID := make(map[string]*Session)
 	var order []string
 	for _, e := range events {
@@ -291,10 +326,18 @@ func BuildSessions(events []Event) []Session {
 		if e.Cwd != "" {
 			s.Cwd = e.Cwd
 		}
+		if e.SID != "" {
+			s.SID = e.SID
+		}
 		s.Events = append(s.Events, e)
 		switch e.Kind {
 		case KindHeartbeat:
 			// 心跳本身不改变状态，只刷新 LastActive（上面已做）。
+		case KindPlace:
+			// 放置决策本身不改变运行结果；原因写进 Reason 便于排障。
+			if e.Reason != "" {
+				s.Reason = e.Reason
+			}
 		case KindRetry:
 			s.Retries++
 		case KindFallback:
@@ -331,6 +374,11 @@ func BuildSessions(events []Event) []Session {
 		}
 		if end > s.Start {
 			s.DurationS = end - s.Start
+		}
+		if s.State == "running" && alive != nil && now.Sub(time.Unix(s.LastActive, 0)) > StaleAfter {
+			if ok, known := alive(s.ID); known && !ok {
+				s.State, s.Fail, s.Reason = "lost", true, LostReason
+			}
 		}
 		sessions = append(sessions, *s)
 	}
@@ -385,8 +433,72 @@ func KindLabel(kind string) string {
 		return "回落本地"
 	case KindHeartbeat:
 		return "活动"
+	case KindPlace:
+		return "放置"
 	case KindEnd:
 		return "结束"
 	}
 	return strings.ToUpper(kind)
+}
+
+// ShimAlive 判断会话 ID 对应的 shim 进程是否还在。
+//
+// ID 形如 "<启动时刻 unixnano>-<pid>"。只看 pid 存在不够（pid 会被复用），
+// 所以还要求该进程的启动时间与 ID 里的时刻对得上。
+// 返回 known=false 表示无法判断（ID 不是这个格式，或读不到 /proc）。
+func ShimAlive(id string) (alive, known bool) {
+	return shimAliveAt("/proc", id)
+}
+
+func shimAliveAt(procRoot, id string) (alive, known bool) {
+	tsStr, pidStr, ok := strings.Cut(id, "-")
+	if !ok {
+		return false, false
+	}
+	startNS, err1 := strconv.ParseInt(tsStr, 10, 64)
+	pid, err2 := strconv.Atoi(pidStr)
+	if err1 != nil || err2 != nil || pid <= 0 || startNS <= 0 {
+		return false, false
+	}
+	btime, ok := bootTime(procRoot)
+	if !ok {
+		return false, false
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return false, true // 进程不存在
+	}
+	// comm 可能含空格和括号：从最后一个 ')' 之后开始数，starttime 是其后第 20 个字段。
+	i := strings.LastIndexByte(string(raw), ')')
+	if i < 0 {
+		return false, false
+	}
+	fields := strings.Fields(string(raw[i+1:]))
+	if len(fields) < 20 {
+		return false, false
+	}
+	ticks, err := strconv.ParseInt(fields[19], 10, 64)
+	if err != nil {
+		return false, false
+	}
+	const clkTck = 100 // Linux 用户态可见的 USER_HZ 恒为 100
+	procStart := btime + ticks/clkTck
+	idStart := startNS / int64(time.Second)
+	// shim 一启动就生成 ID：进程启动时间应在 ID 时刻之前不远处。
+	// btime 只有秒级精度，留几秒余量。
+	return idStart >= procStart-3 && idStart <= procStart+60, true
+}
+
+func bootTime(procRoot string) (int64, bool) {
+	raw, err := os.ReadFile(filepath.Join(procRoot, "stat"))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if rest, ok := strings.CutPrefix(line, "btime "); ok {
+			v, err := strconv.ParseInt(strings.TrimSpace(rest), 10, 64)
+			return v, err == nil
+		}
+	}
+	return 0, false
 }

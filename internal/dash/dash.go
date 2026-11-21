@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sessionlog"
@@ -69,6 +70,8 @@ type Viewer struct {
 	AdminOn    bool   `json:"admin_on"`    // 是否启用了账号文件
 	LogsOn     bool   `json:"logs_on"`     // 是否启用了日志源配置
 	SessionsOn bool   `json:"sessions_on"` // 是否启用了会话事件视图
+	// PlacementOn 表示服务端配置了放置规则文件：会话卡片可以拖拽到后端上。
+	PlacementOn bool `json:"placement_on"`
 }
 
 // Snapshot 是一次完整采集的结果。
@@ -82,6 +85,9 @@ type Snapshot struct {
 	Failures   []sessionlog.Event   `json:"failures"`     // 失败事件（最近 N 条）
 	EventsErr  string               `json:"events_err"`   // 事件文件读取错误
 	Me         Viewer               `json:"me,omitempty"` // 当前访问者身份（Handler 注入，不落采集缓存）
+	// Pins 是会话放置规则（key → 目标后端）。面板据此在会话卡片上显示
+	// "将在哪运行"，并支持拖拽修改。
+	Pins map[string]placement.Pin `json:"pins,omitempty"`
 }
 
 // Config 是采集器参数。
@@ -106,6 +112,9 @@ type Config struct {
 	// 浏览器 → nginx(basic auth) → dash(回环)，nginx 认证通过后把用户名放进头，
 	// dash 据此认定 admin。因 dash 只监听回环，外部无法伪造该头。
 	TrustProxy bool
+
+	// Placement 是会话放置规则存储（可为 nil，表示面板不提供拖拽放置）。
+	Placement *placement.Store
 }
 
 // Collector 定时采集并保留环形历史。
@@ -168,6 +177,10 @@ func (c *Collector) Snapshot() Snapshot {
 		Sessions:   append([]sessionlog.Session{}, c.snap.Sessions...),
 		Failures:   append([]sessionlog.Event{}, c.snap.Failures...),
 		Backends:   make([]Backend, len(c.snap.Backends)),
+	}
+	if c.cfg.Placement != nil {
+		_ = c.cfg.Placement.Reload()
+		out.Pins = c.cfg.Placement.All()
 	}
 	copy(out.Backends, c.snap.Backends)
 	for i := range out.Backends {
@@ -384,6 +397,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleKill(w, r)
 		case strings.HasSuffix(p, "/api/sessions"):
 			c.handleSessions(w, r)
+		case strings.HasSuffix(p, "/api/placement"):
+			c.handlePlacement(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
 			c.handleFailures(w, r)
 		case strings.HasSuffix(p, "/api/logs/sources"):
@@ -467,6 +482,7 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 	if c.cfg.SessionEventsPath != "" {
 		v.SessionsOn = true
 	}
+	v.PlacementOn = c.cfg.Placement != nil
 	return v
 }
 

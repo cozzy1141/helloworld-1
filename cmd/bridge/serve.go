@@ -2,25 +2,20 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
-	"io"
 	"log"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/gorilla/websocket"
-
-	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/relay"
 	"github.com/stickland1101/bridge/internal/server"
 	"github.com/stickland1101/bridge/internal/tunnel"
 )
@@ -40,13 +35,15 @@ func cmdServe(args []string) {
 	maxSessions := fs.Int("max-sessions", 0, "并发会话上限；0 表示与 -max-jobs 相同")
 	sessionIdle := fs.Duration("session-idle", 0, "会话空闲回收时长（如 40m）；0 表示不回收（env BRIDGE_SESSION_IDLE）")
 	sessionGrace := fs.Duration("session-detach-grace", 0, "client 断线后会话保活宽限期（如 90s）；0 表示关闭可恢复会话（env BRIDGE_SESSION_DETACH_GRACE）")
-	replayCap := fs.Int("session-replay-cap", 512, "可恢复会话的重放缓冲容量（帧数）")
+	replayBytes := fs.Int("session-replay-bytes", 0, "每会话输出环上限（字节）；0 用默认 2MiB")
+	replayCap := fs.Int("session-replay-cap", 0, "已废弃，不再生效：请改用 -session-replay-bytes")
 	queueWait := fs.Duration("session-queue-wait", 0, "会话槽位满时排队等待最长时间（如 2m）；0 表示不排队（env BRIDGE_SESSION_QUEUE_WAIT）")
 	timeout := fs.Duration("timeout", 15*time.Minute, "单任务默认超时")
 	maxOut := fs.Int64("max-output", 8<<20, "单任务输出上限（字节）")
 	execLinger := fs.Duration("exec-linger", 0, "任务 exit 帧后继续持有连接多久（如 250ms），给慢链路留出最后一帧的送达时间")
 	session := fs.Bool("session", true, "允许长驻会话")
 	readOnly := fs.Bool("read-only", false, "只读模式，拒绝执行与写入")
+	childHome := fs.String("child-home", envOr("BRIDGE_CHILD_HOME", "/tmp"), "子进程的 HOME（pi 的认证与会话文件所在）；默认 /tmp")
 	connect := fs.String("connect", "", "必填：relay 注册端点，如 wss://relay:8780/v1/tunnel/register")
 	reconnectDelay := fs.Duration("reconnect-delay", 1*time.Second, "断线重连基础间隔（指数退避，封顶 30s）")
 	fs.Parse(normalizeBoolFlags(args))
@@ -110,11 +107,16 @@ func cmdServe(args []string) {
 		ExecLinger:         *execLinger,
 		AllowSession:       *session,
 		ReadOnly:           *readOnly,
+		ChildHome:          *childHome,
 		SessionDetachGrace: *sessionGrace,
+		SessionReplayBytes: *replayBytes,
 		SessionReplayCap:   *replayCap,
 		SessionQueueWait:   *queueWait,
 	}
-	handler := server.New(cfg).Handler()
+	srv := server.New(cfg)
+	handler := srv.Handler()
+	// 退出时回收所有会话的进程组，别把子进程留成孤儿。
+	defer srv.Close()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -124,19 +126,22 @@ func cmdServe(args []string) {
 	runReverse(registerURL, *name, token, handler, *reconnectDelay, sig)
 }
 
-// reconnect 参数：指数退避，封顶 30s，基础间隔由 -reconnect-delay 指定。
-const (
-	reconnectMaxDelay = 30 * time.Second
-)
+// reconnectMaxDelay 是重连退避的封顶值；基础间隔由 -reconnect-delay 指定。
+const reconnectMaxDelay = 30 * time.Second
+
+// stableAfter：隧道存活超过这个时长才算"连稳了"，退避清零。
+// 注册成功就清零的话，"接上即断"（例如代理每次都在握手后掐线）会变成 1s 一次的紧循环。
+const stableAfter = 30 * time.Second
 
 // runReverse 执行端主动连接 relay 并注册，随后把本地 handler 跑在反向隧道上。
-// 断线后按指数退避自动重连；relay 重启后自愈。收到退出信号才停止。
+// 断线后按指数退避 + 抖动自动重连；relay 重启后自愈。收到退出信号才停止。
 func runReverse(registerURL, name, token string, handler http.Handler, baseDelay time.Duration, sig <-chan os.Signal) {
 	if baseDelay <= 0 {
 		baseDelay = time.Second
 	}
 	delay := baseDelay
 	consecFail := 0
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 
 	for {
 		select {
@@ -147,32 +152,32 @@ func runReverse(registerURL, name, token string, handler http.Handler, baseDelay
 		}
 
 		if consecFail > 0 {
-			log.Printf("reverse: reconnecting in %s (failures=%d)...", delay, consecFail)
+			// ±20% 抖动：多个执行端在 relay 重启后不会踩着同一个节拍一起回来。
+			wait := delay - delay/5 + time.Duration(rng.Int63n(int64(delay)*2/5+1))
+			log.Printf("reverse: reconnecting in %s (failures=%d)...", wait.Round(10*time.Millisecond), consecFail)
 			select {
 			case <-sig:
 				return
-			case <-time.After(delay):
+			case <-time.After(wait):
 			}
-			// 指数退避：1s,2s,4s...封顶 30s。
-			delay *= 2
-			if delay > reconnectMaxDelay {
+			if delay *= 2; delay > reconnectMaxDelay {
 				delay = reconnectMaxDelay
 			}
 		}
 
-		tm, err := dialAndRegister(registerURL, name, token)
+		dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Second)
+		tm, err := relay.Dial(dctx, registerURL, name, token, tunnel.Options{})
+		dcancel()
 		if err != nil {
 			log.Printf("reverse: register failed: %v", err)
 			consecFail++
 			continue
 		}
-		// 注册成功即清零退避：偶发断线不应让下次重连越等越久。
-		consecFail = 0
-		delay = baseDelay
-		log.Printf("reverse: connected name=%s relay=%s", name, registerURL)
+		connectedAt := time.Now()
+		log.Printf("reverse: connected name=%s relay=%s mux=v%d", name, registerURL, muxVersion(tm))
 
 		// 把隧道包装成 net.Listener 直接喂给 http.Server，
-		// /v1/exec、/v1/session（WS upgrade）、/v1/fs/* 全部复用原逻辑。
+		// /v1/exec、/v1/session（WS upgrade）、/v1/fs/* 全部复用同一套 handler。
 		ln := tunnel.NewListener(tm, "tunnel://"+name)
 		srv := &http.Server{
 			Handler:           handler,
@@ -185,7 +190,7 @@ func runReverse(registerURL, name, token string, handler http.Handler, baseDelay
 
 		select {
 		case <-tm.Done():
-			log.Printf("reverse: tunnel closed by relay (断联)")
+			log.Printf("reverse: tunnel closed by relay (断联) err=%v", tm.Err())
 		case err := <-serveErr:
 			if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 				log.Printf("reverse: serve error: %v", err)
@@ -200,60 +205,17 @@ func runReverse(registerURL, name, token string, handler http.Handler, baseDelay
 		ln.Close()
 		tm.Close()
 		_ = srv.Close()
+		if time.Since(connectedAt) >= stableAfter {
+			delay = baseDelay
+			consecFail = 0
+		}
 		consecFail++
 	}
 }
 
-// dialAndRegister 连上 relay 并完成首帧注册（name + HMAC 签名）。
-func dialAndRegister(registerURL, name, token string) (*tunnel.Mux, error) {
-	d := websocket.Dialer{
-		HandshakeTimeout: 15 * time.Second,
-		ReadBufferSize:   32 << 10,
-		WriteBufferSize:  32 << 10,
+func muxVersion(m *tunnel.Mux) int {
+	if m.V2() {
+		return 2
 	}
-	ws, resp, err := d.Dial(registerURL, nil)
-	if err != nil {
-		if resp != nil {
-			return nil, fmt.Errorf("dial %s: %w (http %d)", registerURL, err, resp.StatusCode)
-		}
-		return nil, err
-	}
-
-	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	nonce, err := auth.NewNonce()
-	if err != nil {
-		ws.Close()
-		return nil, fmt.Errorf("generate nonce: %w", err)
-	}
-	sig := auth.Sign(token, ts, nonce, "REGISTER", name, "", "")
-	msg, _ := json.Marshal(map[string]string{"name": name, "ts": ts, "nonce": nonce, "sig": sig})
-	if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
-		ws.Close()
-		return nil, fmt.Errorf("send register: %w", err)
-	}
-
-	// 读注册应答：relay 回一行文本 "OK" 表示成功（若失败会直接断开）。
-	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
-	mt, data, err := ws.ReadMessage()
-	_ = ws.SetReadDeadline(time.Time{})
-	if err != nil {
-		ws.Close()
-		return nil, fmt.Errorf("wait register ack: %w", err)
-	}
-	if mt != websocket.TextMessage || !strings.HasPrefix(string(data), "OK") {
-		ws.Close()
-		return nil, fmt.Errorf("register rejected: %s", truncate(string(data), 200))
-	}
-
-	return tunnel.New(ws, true), nil // 执行端侧 Accept 流
+	return 1
 }
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
-}
-
-// 避免 io 未使用（后续扩展流式处理会用到）。
-var _ = io.EOF

@@ -16,7 +16,14 @@ import (
 
 // ProtocolVersion 是本实现的恢复协议版本。Hello.Protocol 不一致时
 // 服务端应回 resync=true 让客户端走 snapshot，而不是尝试续传。
-const ProtocolVersion = 1
+// ProtocolVersion 是可恢复会话握手的版本。
+//
+//	1：seq + replay 续传输出。
+//	2：在 1 之上增加 stdin 字节偏移（Welcome.StdinOff）与输出确认（TypeAck）。
+//	   输入断线不丢不重；服务端只淘汰已确认的输出，背压是端到端的。
+//
+// 双方各自在 Hello / Welcome 里声明自己的版本，按较小者运行。
+const ProtocolVersion = 2
 
 // Hello 是客户端重连后的首帧，声明身份与恢复点。
 //
@@ -44,6 +51,10 @@ type Welcome struct {
 	Head        uint64 `json:"head"`
 	ResumeToken string `json:"resume_token,omitempty"` // 新建会话时 server 下发；重连需带回
 	Reason      string `json:"reason,omitempty"`
+	// 协议 2：服务端版本，以及它已经收下的 stdin 总字节数。
+	// 客户端重连后从这个偏移继续发，不丢也不重。旧服务端不发这两个字段（零值）。
+	Protocol int    `json:"protocol,omitempty"`
+	StdinOff uint64 `json:"stdin_off,omitempty"`
 }
 
 // Heartbeat 双向携带时间戳做 RTT 测量，也作为应用层保活。
@@ -73,6 +84,13 @@ func ParseSeq(data []byte) (uint64, bool) {
 		return 0, false
 	}
 	return binary.BigEndian.Uint64(data[:8]), true
+}
+
+// AckFrame 确认客户端已经把 seq 及之前的输出交付给了下游。
+func AckFrame(seq uint64) []byte {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], seq)
+	return New(TypeAck, b[:])
 }
 
 func HelloFrame(h Hello) []byte         { return jsonFrame(TypeHello, h) }

@@ -32,6 +32,7 @@ const (
 	TypeSeq       byte = 0x0A // server -> client: 8 字节大端 seq，标记后续帧序号
 	TypeSnapshot  byte = 0x0B // server -> client: JSON/二进制 全量状态兜底
 	TypeHeartbeat byte = 0x0C // 双向: JSON Heartbeat，保活 + RTT 测量
+	TypeAck       byte = 0x0D // client -> server: 8 字节大端 seq，确认已输出到该序号（协议 2）
 )
 
 // MaxFrame 单帧上限，防止恶意方用超大帧耗尽内存。
@@ -94,6 +95,9 @@ type Ctrl struct {
 	Rows   int    `json:"rows,omitempty"`
 	Signal string `json:"signal,omitempty"`
 	EOF    bool   `json:"eof,omitempty"`
+	// Close 表示客户端不会再回来，服务端应立即回收会话而不是等 detach 宽限期。
+	// 旧服务端不认识这个字段，会按普通断开处理。
+	Close bool `json:"close,omitempty"`
 }
 
 // MetaFrame 编码 Meta。

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/dash"
+	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/server"
 	"github.com/stickland1101/bridge/internal/sessionlog"
@@ -38,6 +39,7 @@ func cmdDash(args []string) {
 	logsFile := fs.String("logs-file", defaultDashLogsFile(), "日志源配置文件")
 	eventsFile := fs.String("events-file", sessionlog.DefaultPath(), "会话生命周期事件文件（空表示不展示会话/失败视图）")
 	trustProxy := fs.Bool("trust-proxy-auth", false, "信任反向代理透传的 X-Forwarded-User（仅回环来源，用于 nginx 已做 basic auth 的场景）")
+	placementFile := fs.String("placement", placement.DefaultPath(), "会话放置规则文件（面板拖拽写入，shim 读取；空表示禁用拖拽）")
 	fs.Parse(args)
 
 	opts := dash.Options{Listen: *listen, Interval: time.Duration(*interval) * time.Second, Auth: *auth}
@@ -64,7 +66,18 @@ func cmdDash(args []string) {
 		os.Exit(2)
 	}
 
+	var placeStore *placement.Store
+	if *placementFile != "" {
+		var perr error
+		placeStore, perr = placement.Load(*placementFile)
+		if perr != nil {
+			fmt.Fprintf(os.Stderr, "加载放置规则失败: %v\n", perr)
+			os.Exit(2)
+		}
+	}
+
 	col := dash.New(rt, dash.Config{
+		Placement:         placeStore,
 		History:           *hist,
 		ProcsLimit:        *procs,
 		StatePath:         *state,

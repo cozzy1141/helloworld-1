@@ -204,6 +204,34 @@ func (r *Router) Candidates(ctx context.Context, needSession bool) []client.Back
 	return out
 }
 
+// QueuedCandidates 返回健康但已饱和的远端后端（按优先级）。
+//
+// 为什么要它们：执行端对会话默认是"排队等槽位"而不是拒绝（SessionQueueWait），
+// 所以"健康但饱和"不等于"不可用"。Candidates 只给能立即着的后端；shim 把这里
+// 的追加在后面，让请求真正到达执行端去排队，而不是在控制面就提前回落本地。
+func (r *Router) QueuedCandidates(ctx context.Context, needSession bool) []client.Backend {
+	var out []client.Backend
+	for _, b := range r.ordered() {
+		if b.Local {
+			continue
+		}
+		if needSession && !b.Session {
+			continue
+		}
+		if !needSession && !b.Exec {
+			continue
+		}
+		h, ok := r.healthy(ctx, b)
+		if !ok {
+			continue // 不健康的不排队：排队也轮不到它
+		}
+		if saturated(h, needSession) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
 // Row 是状态表的一行（后端 + 最新健康快照）。
 type Row struct {
 	Backend client.Backend
@@ -219,6 +247,15 @@ func (r *Router) All(ctx context.Context) []Row {
 		out = append(out, Row{Backend: b, Health: h, OK: ok})
 	}
 	return out
+}
+
+// Cached 返回最近一次成功探测到的健康快照（不发起探测）。
+// Candidates 刚返回的后端一定有；shim 用它读取后端声明的能力。
+func (r *Router) Cached(name string) (client.Health, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.cache[name]
+	return c.h, ok
 }
 
 // Invalidate 清掉某个后端的健康缓存，用于失败后立刻重探。

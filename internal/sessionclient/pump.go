@@ -1,0 +1,504 @@
+package sessionclient
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/stickland1101/bridge/internal/proto"
+	"github.com/stickland1101/bridge/internal/session"
+	"github.com/stickland1101/bridge/internal/sessionlog"
+)
+
+// Config 配置一次会话转发。
+type Config struct {
+	// Dial 建立一条到执行端 /v1/session 的 WebSocket。Resume 为真时调用方
+	// 应带上 resume=1。
+	Dial func(ctx context.Context) (*websocket.Conn, error)
+	// Resume 表示执行端声明支持可恢复会话（health.session_resume）。
+	// 为假时走旧式直通：不握手、不重连。
+	Resume bool
+
+	Input  *Input
+	Stdout io.Writer
+	Stderr io.Writer
+
+	Logf func(format string, args ...any)
+	// Event 记录生命周期事件（sessionlog 的 Kind*）；可为 nil。
+	Event func(kind, reason string, fail bool)
+	// OnResume 在每次成功接回既有会话后调用（用于触发会话文件增量同步）；可为 nil。
+	OnResume func()
+
+	// 重连预算：连续失败 MaxAttempts 次或累计等待超过 MaxTotalWait 即放弃。
+	// 每次成功接回后清零——长会话不会因为一天里零星抖动几十次而被判死。
+	MaxAttempts  int
+	MaxTotalWait time.Duration
+	BaseDelay    time.Duration
+	MaxDelay     time.Duration
+	// FirstAttempts 是会话尚未建立时的尝试次数。后端压根连不上时应尽快让位给
+	// 下一个后端或本地，而不是把完整的重连预算耗在一个死后端上。
+	FirstAttempts int
+
+	// PingEvery 是保活间隔；3 倍间隔内收不到任何帧即判定链路失联。
+	PingEvery time.Duration
+	// Retain 是已发送 stdin 的保留量，用于断线后按对端偏移重发。
+	Retain int
+}
+
+func (c Config) withDefaults() Config {
+	if c.MaxAttempts <= 0 {
+		c.MaxAttempts = 20
+	}
+	if c.MaxTotalWait <= 0 {
+		c.MaxTotalWait = 5 * time.Minute
+	}
+	if c.BaseDelay <= 0 {
+		c.BaseDelay = 500 * time.Millisecond
+	}
+	if c.MaxDelay <= 0 {
+		c.MaxDelay = 15 * time.Second
+	}
+	if c.FirstAttempts <= 0 {
+		c.FirstAttempts = 2
+	}
+	if c.PingEvery <= 0 {
+		c.PingEvery = 25 * time.Second
+	}
+	if c.Retain <= 0 {
+		c.Retain = 4 << 20
+	}
+	if c.Logf == nil {
+		c.Logf = func(string, ...any) {}
+	}
+	if c.Event == nil {
+		c.Event = func(string, string, bool) {}
+	}
+	if c.Stdout == nil {
+		c.Stdout = io.Discard
+	}
+	if c.Stderr == nil {
+		c.Stderr = io.Discard
+	}
+	return c
+}
+
+// Result 是一次会话的收敛结果。
+type Result struct {
+	// Code 是远端进程的退出码；未能拿到时为 255。
+	Code int
+	// Exited 表示收到了远端的 exit 帧（Code 可信）。
+	Exited bool
+	// NeverConnected 表示从头到尾没能建立会话：调用方应换下一个后端。
+	NeverConnected bool
+	// Fallback 表示改在本地从头执行是安全的：远端没有产生过任何输出，
+	// 且输入从第 0 字节起仍完整保留。
+	Fallback bool
+	// Reason 说明未正常退出的原因。
+	Reason string
+}
+
+const (
+	ackEveryBytes = 16 << 10
+	ackEvery      = 250 * time.Millisecond
+	writeWait     = 30 * time.Second
+	helloWait     = 30 * time.Second
+)
+
+type outcomeKind int
+
+const (
+	outExit  outcomeKind = iota // 收到 exit 帧
+	outRetry                    // 链路断了，值得重连
+	outFatal                    // 重连也没用
+)
+
+type outcome struct {
+	kind     outcomeKind
+	code     int
+	err      error
+	attached bool // 本次连接完成过握手（重连预算清零）
+}
+
+type pump struct {
+	cfg   Config
+	id    string
+	token string
+
+	established bool // 至少完成过一次握手：远端进程存在（过）
+	legacy      bool // 对端按旧式帧序列应答：没有握手、不能重连
+	hasOutput   bool
+	seen        atomic.Uint64 // 已交付下游的最大输出序号
+	sentOff     uint64        // 已写进连接的 stdin 字节数（对端不报偏移时用）
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+// Run 转发一次会话直到远端进程退出、判定不可恢复或 ctx 取消。
+//
+// ctx 取消表示调用方要走了（shim 收到终止信号）：会通知执行端立即回收会话，
+// 而不是让远端进程空等一个 detach 宽限期。
+func Run(ctx context.Context, cfg Config) Result {
+	p := &pump{cfg: cfg.withDefaults(), id: randHex(8), token: randHex(16)}
+	cfg = p.cfg
+	bo := session.NewBackoff(cfg.BaseDelay, cfg.MaxDelay, 2, time.Now().UnixNano())
+	fails, waited := 0, time.Duration(0)
+
+	for {
+		if ctx.Err() != nil {
+			return p.result("cancelled")
+		}
+		var out outcome
+		conn, err := cfg.Dial(ctx)
+		if err != nil {
+			out = outcome{kind: outRetry, err: fmt.Errorf("dial: %w", err)}
+		} else {
+			out = p.serve(ctx, conn)
+		}
+
+		switch out.kind {
+		case outExit:
+			return Result{Code: out.code, Exited: true}
+		case outFatal:
+			cfg.Logf("SESSION-LOST %v", out.err)
+			cfg.Event(sessionlog.KindDisconnect, out.err.Error(), true)
+			return p.result(out.err.Error())
+		}
+		if ctx.Err() != nil {
+			return p.result("cancelled")
+		}
+		cfg.Logf("SESSION-DISCONNECT established=%v err=%v", p.established, out.err)
+		cfg.Event(sessionlog.KindDisconnect, out.err.Error(), !p.established)
+
+		if out.attached {
+			fails, waited = 0, 0
+			bo.Reset()
+		}
+		fails++
+		limit := cfg.MaxAttempts
+		if !p.established {
+			limit = cfg.FirstAttempts
+		}
+		// 旧式会话没有恢复点：连接就是会话，断了就是没了。
+		if !cfg.Resume || p.legacy || fails >= limit || waited >= cfg.MaxTotalWait {
+			cfg.Logf("SESSION-GIVEUP fails=%d waited=%s established=%v", fails, waited, p.established)
+			return p.result(out.err.Error())
+		}
+		d := bo.Next()
+		waited += d
+		cfg.Logf("SESSION-RETRY attempt=%d backoff=%s", fails, d)
+		cfg.Event(sessionlog.KindRetry, "backoff "+d.String(), false)
+		t := time.NewTimer(d)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return p.result("cancelled")
+		case <-t.C:
+		}
+	}
+}
+
+func (p *pump) result(reason string) Result {
+	return Result{
+		Code:           255,
+		NeverConnected: !p.established,
+		// 旧式会话中途断开不回落：远端可能已经执行了一部分，本地重跑会重复副作用。
+		// 可恢复会话在"从未输出"时回落，与旧实现一致。
+		Fallback: !p.hasOutput && p.cfg.Input.Base() == 0 && (!p.established || !p.legacy),
+		Reason:   reason,
+	}
+}
+
+// conn 包一层写锁：gorilla 不允许并发 WriteMessage，而这里有 stdin、ack、控制帧三个写入方。
+type conn struct {
+	ws  *websocket.Conn
+	wmu sync.Mutex
+}
+
+func (c *conn) write(b []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(writeWait))
+	return c.ws.WriteMessage(websocket.BinaryMessage, b)
+}
+
+// serve 在一条连接上完成握手并转发，直到它结束。
+func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
+	cfg := p.cfg
+	c := &conn{ws: ws}
+	ws.SetReadLimit(proto.MaxFrame + 1024)
+
+	done := make(chan struct{})
+	var bg sync.WaitGroup
+	defer func() {
+		close(done)
+		ws.Close()
+		bg.Wait() // 后台协程全部退出后才返回：下一条连接开始时没有上一条的残留写入方
+	}()
+
+	// 握手。
+	seqMode, ackMode := false, false
+	stdinOff := p.sentOff
+	if cfg.Resume && !p.legacy {
+		wel, legacy, err := p.handshake(c)
+		if err != nil {
+			var fe fatalError
+			if errors.As(err, &fe) {
+				return outcome{kind: outFatal, err: err}
+			}
+			return outcome{kind: outRetry, err: err}
+		}
+		if legacy {
+			// 对端没走可恢复路径（未配置 grace，或是不认识 resume=1 的旧版本）。
+			p.legacy = true
+			cfg.Logf("SESSION-LEGACY server answered without handshake; resume disabled for this session")
+		} else {
+			seqMode = true
+			ackMode = wel.Protocol >= 2
+			if ackMode {
+				// 对端报了它收下的 stdin 偏移：从那里接着发，不丢不重。
+				stdinOff = wel.StdinOff
+				if stdinOff < cfg.Input.Base() || stdinOff > cfg.Input.End() {
+					return outcome{kind: outFatal, err: fatalError{fmt.Sprintf(
+						"stdin offset %d outside retained range [%d,%d]", stdinOff, cfg.Input.Base(), cfg.Input.End())}}
+				}
+			}
+			if wel.Resync {
+				// 输出环里已经没有我们的恢复点：中间有一段输出永久丢失。
+				// 只能从对端现存最老的帧接着收；下游的协议流可能因此损坏。
+				cfg.Logf("SESSION-RESYNC reason=%s head=%d last_seen=%d: output gap", wel.Reason, wel.Head, p.seen.Load())
+				cfg.Event(sessionlog.KindDisconnect, "output gap: "+wel.Reason, true)
+				p.seen.Store(0)
+			}
+			if p.established {
+				cfg.Logf("SESSION-RESUMED id=%s last_seen=%d stdin_off=%d", p.id, p.seen.Load(), stdinOff)
+				cfg.Event(sessionlog.KindResume, "", false)
+				if cfg.OnResume != nil {
+					cfg.OnResume()
+				}
+			}
+		}
+	}
+	if !p.established {
+		p.established = true
+		// 记下执行端的会话 id：`bridge session ps` 里看到的就是它，两边能对上。
+		note := ""
+		if seqMode {
+			note = "remote=" + p.id
+		}
+		cfg.Event(sessionlog.KindConnect, note, false)
+	}
+	out.attached = true
+
+	// 链路探活：对端的 ping/pong 与任何数据帧都续命。
+	alive := func() { _ = ws.SetReadDeadline(time.Now().Add(3 * cfg.PingEvery)) }
+	alive()
+	ws.SetPongHandler(func(string) error { alive(); return nil })
+	ws.SetPingHandler(func(data string) error {
+		alive()
+		return ws.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(5*time.Second))
+	})
+
+	// stdin -> 对端。每条连接一个发送协程，从约定的偏移开始读输入日志。
+	bg.Add(1)
+	go func() {
+		defer bg.Done()
+		off := stdinOff
+		for {
+			data, eof, err := cfg.Input.Read(off, 32<<10, done)
+			if err != nil {
+				return
+			}
+			if eof {
+				// 半关闭：告诉远端不会再有输入，让它自己收尾。重连后会再发一次，幂等。
+				_ = c.write(proto.CtrlFrame(proto.Ctrl{EOF: true}))
+				return
+			}
+			if c.write(proto.New(proto.TypeStdin, data)) != nil {
+				ws.Close()
+				return
+			}
+			off += uint64(len(data))
+			p.sentOff = off
+			if off > uint64(cfg.Retain) {
+				cfg.Input.Release(off - uint64(cfg.Retain))
+			}
+		}
+	}()
+
+	// 保活 ping；可恢复会话顺带周期性确认输出。
+	bg.Add(1)
+	go func() {
+		defer bg.Done()
+		ping := time.NewTicker(cfg.PingEvery)
+		defer ping.Stop()
+		var ackC <-chan time.Time
+		if ackMode {
+			t := time.NewTicker(ackEvery)
+			defer t.Stop()
+			ackC = t.C
+		}
+		acked := p.seen.Load()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				// 调用方要走了：让执行端立刻回收，不必等宽限期。旧服务端不认识 close，
+				// 随后的断开会按它自己的规则处理。
+				if seqMode {
+					_ = c.write(proto.CtrlFrame(proto.Ctrl{Close: true}))
+				}
+				ws.Close()
+				return
+			case <-ping.C:
+				if ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)) != nil {
+					ws.Close()
+					return
+				}
+			case <-ackC:
+				if s := p.seen.Load(); s > acked {
+					if c.write(proto.AckFrame(s)) != nil {
+						ws.Close()
+						return
+					}
+					acked = s
+				}
+			}
+		}
+	}()
+
+	// 对端 -> stdout/stderr。
+	var pending uint64
+	hasSeq := false
+	unacked := 0
+	for {
+		_, data, err := ws.ReadMessage()
+		if err != nil {
+			out.kind, out.err = outRetry, fmt.Errorf("ws read: %w", err)
+			return out
+		}
+		alive()
+		f, err := proto.Parse(data)
+		if err != nil {
+			continue
+		}
+		switch f.Type {
+		case proto.TypeSeq:
+			if s, ok := proto.ParseSeq(f.Data); ok {
+				pending, hasSeq = s, true
+			}
+		case proto.TypeStdout, proto.TypeStderr:
+			if seqMode && hasSeq {
+				hasSeq = false
+				if pending <= p.seen.Load() {
+					continue // 重放的帧，已经输出过
+				}
+				p.seen.Store(pending)
+			}
+			w := cfg.Stdout
+			if f.Type == proto.TypeStderr {
+				w = cfg.Stderr
+			}
+			_, _ = w.Write(f.Data)
+			p.hasOutput = true
+			if ackMode {
+				if unacked += len(f.Data); unacked >= ackEveryBytes {
+					unacked = 0
+					_ = c.write(proto.AckFrame(p.seen.Load()))
+				}
+			}
+		case proto.TypeMeta:
+			cfg.Logf("REMOTE-META %s", f.Data)
+		case proto.TypeExit:
+			code, ok := proto.ParseExit(f.Data)
+			if !ok {
+				code = 1
+			}
+			out.kind, out.code = outExit, code
+			return out
+		}
+	}
+}
+
+// fatalError 标记重连也无济于事的失败。
+type fatalError struct{ msg string }
+
+func (e fatalError) Error() string { return e.msg }
+
+// handshake 发 Hello 并等待应答。
+//
+// 返回 legacy=true 表示对端回的是旧式首帧（Meta）——它没有走可恢复路径。
+func (p *pump) handshake(c *conn) (wel proto.Welcome, legacy bool, err error) {
+	hello := proto.Hello{
+		SessionID: p.id, ResumeToken: p.token,
+		LastSeen: p.seen.Load(), Protocol: proto.ProtocolVersion,
+	}
+	if !p.established {
+		// "不存在就创建"。带着固定的 id 与令牌，所以 Welcome 丢了重试也是幂等的。
+		// 会话建立之后绝不再带：对端的会话没了就是没了，不能悄悄另起一个进程
+		// 接在已经输出了一半的流后面。
+		hello.CommandID = "create-" + p.id
+	}
+	if err := c.write(proto.HelloFrame(hello)); err != nil {
+		return wel, false, fmt.Errorf("send hello: %w", err)
+	}
+	for {
+		// 排队期间对端每隔一会儿发一帧 queued，每帧都重置等待时限。
+		_ = c.ws.SetReadDeadline(time.Now().Add(helloWait))
+		_, data, err := c.ws.ReadMessage()
+		if err != nil {
+			// 1013 Try Again Later 是执行端在排队超时/无排队能力时的明确拒绝：
+			// 再重试也只是把同样的等待再走一遍，交给上层换后端或回落本地。
+			var ce *websocket.CloseError
+			if errors.As(err, &ce) && ce.Code == websocket.CloseTryAgainLater {
+				return wel, false, fatalError{"server busy: " + ce.Text}
+			}
+			return wel, false, fmt.Errorf("wait welcome: %w", err)
+		}
+		f, err := proto.Parse(data)
+		if err != nil {
+			continue
+		}
+		switch f.Type {
+		case proto.TypeMeta:
+			p.cfg.Logf("REMOTE-META %s", f.Data)
+			return wel, true, nil
+		case proto.TypeWelcome:
+			wel, err = proto.ParseWelcome(f.Data)
+			if err != nil {
+				return wel, false, fmt.Errorf("bad welcome: %w", err)
+			}
+			if strings.HasPrefix(wel.Reason, "queued") {
+				p.cfg.Logf("SESSION-QUEUED %s", wel.Reason)
+				continue
+			}
+			if wel.Resync && wel.Reason != "replay_gap" {
+				// unknown_session / bad_resume_token / duplicate_session / start_failed：
+				// 对端明确拒绝，再试多少次都一样。
+				return wel, false, fatalError{"server refused session: " + wel.Reason}
+			}
+			if wel.SessionID != "" {
+				p.id = wel.SessionID
+			}
+			if wel.ResumeToken != "" {
+				p.token = wel.ResumeToken
+			}
+			return wel, false, nil
+		}
+	}
+}
