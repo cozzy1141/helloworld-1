@@ -122,6 +122,32 @@ python3 harness/waf_exempt.py status  --host colab.uglycat.cc   # / 与 /api/ses
 备份在 `~/.config/colab-lab/waf-backup/`（0600），只动这一条规则的一个子句，
 别的域名行为不变。`stickland.top` 是另一个 zone，将来上线要单独跑一次。
 
+## 在 bridge 执行端运行 colab-lab
+
+放置规则文件 `~/.config/bridge/placement.json`（本机 dash 的“会话放置”也读写它）：
+
+```json
+{"pins":{"cwd:/home/collin/colab-lab":{"backend":"agent","updated_at":1795243354,
+  "note":"colab-lab runs on bridge executor; use bridge sync pull to bring changes back"}}}
+```
+
+本次执行（2026-11-21）：
+
+1. 连续 3 次 `bridge exec -cwd /home/collin/colab-lab -- bash -lc 'pwd'` 均返回 `/work/colab-lab`；
+2. `bridge sync push /home/collin/colab-lab`：129.6 KiB；`harness/admin_ui.html`、
+   `harness/admin_app.py`、`tests/test_admin_extended.py` 的本地/远端 md5 一致；
+3. 放置切到 `agent` 后再次起会话，日志显示 `PLACEMENT backend=agent`，`pi --version`
+   经执行端返回 1.5.2。备份：`placement.json.bak-20261121-144234`。
+
+边界（务必知道）：
+
+* 执行端的 `/work/colab-lab` **没有 `.git`、没有凭证库、没有 8790 后台、没有 cloudflared**。
+  它适合跑“只改代码/跑测试”的任务；涉及 Cloudflare、管理员口令、线上重启的工作必须在控制面本地做。
+* 在执行端改的文件不会自动回来：用 `bridge sync pull /home/collin/colab-lab` 拉回，
+  再在本地 commit。拉回前先确认本地没有未提交改动，避免覆盖。
+* 回滚到本地：把 `placement.json` 里该键的 `backend` 改成 `local`（或删除该键）。放置只影响
+  下一次新建/接续会话，不会迁移正在运行的进程。
+
 ## 已知限制
 
 * `run_lab.sh` 用 `setsid nohup` 脱离父进程组（否则父 shell 退出会把常驻进程一起带走），但机器重启仍不会自启。要长期跑就写 systemd user unit（`Restart=always`）。
