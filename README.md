@@ -153,6 +153,44 @@ python3 harness/deploy_cf.py apply --hostname colab.example.com   # 建 tunnel /
 默认 64 KiB 请求体上限（仅 `/api/uploads` 放宽）、socket 超时、`CF-Connecting-IP` 限速、
 JSONL 审计日志。上传/CPU 目录权限与宿主影响见 [docs/DEPLOY.md](docs/DEPLOY.md)。
 
+## 作为 bridge 执行端（Colab GPU，exec-only）
+
+`harness/bridge_executor.py` 把一个 Colab runtime **常驻**挂载为 bridge 执行端：
+分配 runtime → 上传 bridge 二进制/env → 后台起 `serve` → 每 60s 刷新账号 token 保活 →
+掉线先重启 serve，runtime 真死再重新分配。它不碰 root relay，只在本机起第二 relay
+（`127.0.0.1:18881`，仅挂 `colab`），经现有 Cloudflare tunnel 暴露注册端点。
+
+```bash
+python3 harness/bridge_executor.py --account primary --accelerator T4 --name colab
+# 挂上后保持前台；Ctrl-C 会 unassign。常驻交给看门狗：
+harness/bridge_executor_keepalive.sh          # cron 每分钟；flock + pidfile + setsid
+```
+
+provider 自己写 `~/.local/state/colab-lab/bridge-executor/provider.pid`（不是包装 shell 的 `$!`），
+日志在同目录 `provider.log` / `provider.out`。
+
+验收（2026-11-21，Tesla T4）：
+
+```bash
+./bridge exec -backend colab -cwd /content -- python3 -c \
+  "import torch;print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+# True Tesla T4
+./bridge exec -backend colab -cwd /content -- nvidia-smi -L
+# GPU 0: Tesla T4 (UUID: GPU-...)
+```
+
+要点：
+
+* **GPU 驱动库不在默认 loader 路径**（Colab T4 在 `/usr/lib64-nvidia`）。执行端给子进程的是
+  固定 env，必须由 serve 侧 `-env-passthrough LD_LIBRARY_PATH` 透传；provider 已把
+  `LD_LIBRARY_PATH=/usr/lib64-nvidia` 写进远端 `executor.env`。否则 `torch.cuda.is_available()`
+  为 False、`nvidia-smi` 报找不到 `libnvidia-ml.so`。
+* 健康判定以 relay `/v1/agents` 里 `colab` 是否在线为准：**连续 3 次（约 60s）缺失**才重启
+  serve，仍失败才重分配；relay 故障单独重启 relay。避免单次探测抖动触发
+  unassign → 重分配的 2 分钟抖动循环。
+* Colab 没有完整 agent 运行时，因此 `serve -session=false`；codeg/pi 会话不要放过去，
+  GPU 任务走 `bridge exec -backend colab`。
+
 ## 自测
 
 ```bash
