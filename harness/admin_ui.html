@@ -149,21 +149,41 @@
     <div class="card">
       <h2>提交任务</h2>
       <div class="row">
+        <select id="jobDevice">
+          <option value="gpu">GPU · Colab</option>
+          <option value="cpu">CPU · 本机</option>
+        </select>
+        <select id="sourceKind">
+          <option value="script">内置脚本</option>
+          <option value="upload">上传代码</option>
+        </select>
         <select id="jobScript"></select>
-        <input id="jobArgs" placeholder="参数（空格分隔，如 --size 4096）" size="46">
+        <input id="jobArgs" placeholder="参数（空格分隔，如 --size 4096）" size="40">
         <button class="act primary" id="submitJob">提交</button>
       </div>
-      <div class="hint" style="margin-top:8px">
-        任务串行执行；每次只占一个账号一个 runtime，跑完立刻释放。<code>--out</code> 由服务端决定。
+      <div class="row" id="uploadRow" style="display:none; margin-top:8px">
+        <input type="file" id="uploadFile" accept=".py">
+        <button class="act" id="uploadBtn">上传 .py</button>
+        <select id="uploadSelect"><option value="">选择已上传代码…</option></select>
       </div>
+      <div class="row" id="uploadTextRow" style="display:none; margin-top:8px">
+        <textarea id="uploadText" rows="4" placeholder="或直接粘贴 .py 源码（服务端仍会校验 UTF-8/大小）" style="flex:1; min-width:320px"></textarea>
+      </div>
+      <div class="hint err" id="jobErr" style="margin-top:6px"></div>
+      <div class="hint" id="uploadHint" style="display:none; margin-top:8px"></div>
+      <div class="hint" style="margin-top:8px">
+        GPU 单 worker 串行、每次只占一个账号一个 runtime；CPU 在本机受限子进程里跑，不碰 Colab 账号。
+        <code>--out</code> 由服务端决定；上传代码默认保留 30 天。
+      </div>
+      <div class="hint" id="cpuSummary" style="margin-top:6px">CPU 池：—</div>
     </div>
     <div class="card">
       <h2>最近任务</h2>
       <table>
         <thead><tr>
-          <th>任务</th><th>脚本</th><th>状态</th><th>账号</th><th>耗时</th><th>rc</th><th>产物</th><th></th>
+          <th>任务</th><th>来源</th><th>设备</th><th>状态</th><th>执行位置</th><th>耗时</th><th>rc</th><th>产物</th><th>操作</th>
         </tr></thead>
-        <tbody id="jobRows"><tr><td colspan="8" class="hint">加载中…</td></tr></tbody>
+        <tbody id="jobRows"><tr><td colspan="9" class="hint">加载中…</td></tr></tbody>
       </table>
     </div>
   </section>
@@ -174,6 +194,8 @@
 <script>
 const $ = (s) => document.querySelector(s);
 let state = { overview: null, authed: false, openJob: null };
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 function toast(msg, bad) {
   const el = document.createElement('div');
@@ -212,7 +234,7 @@ function dur(a, b) {
   const s = (b || Date.now() / 1000) - a;
   return s < 60 ? s.toFixed(1) + 's' : Math.round(s / 60) + 'm' + Math.round(s % 60) + 's';
 }
-const pill = (text, cls) => `<span class="pill ${cls || ''}">${text}</span>`;
+const pill = (text, cls) => `<span class="pill ${cls || ''}">${esc(text)}</span>`;
 
 function renderAccounts(ov) {
   const tb = $('#accountRows');
@@ -225,59 +247,95 @@ function renderAccounts(ov) {
       : a.ok ? pill('可调度', 'ok')
       : pill(a.holding ? '占用中' : '暂不可用', a.holding ? 'warn' : 'bad');
     const cred = a.has_token ? pill('已存', 'ok') : pill('缺失', 'bad');
+    const slug = esc(a.slug);
     return `<tr>
-      <td class="mono">${a.slug}</td>
-      <td>${a.email || '—'}</td>
+      <td class="mono">${slug}</td>
+      <td>${esc(a.email) || '—'}</td>
       <td>${cred}</td>
       <td>${st}</td>
       <td class="hint">${ago(a.last_used)}</td>
-      <td class="hint">${a.consecutive_failures || 0}${a.last_error ? ' <span class="err" title="' + a.last_error + '">ⓘ</span>' : ''}</td>
+      <td class="hint">${a.consecutive_failures || 0}${a.last_error ? ' <span class="err" title="' + esc(a.last_error) + '">ⓘ</span>' : ''}</td>
       <td>
-        <button class="act" data-test="${a.slug}">测试</button>
-        <button class="act" data-reset="${a.slug}">清零</button>
-        <button class="act" data-toggle="${a.slug}" data-enabled="${a.enabled ? '0' : '1'}">${a.enabled ? '停用' : '启用'}</button>
-        <button class="act" data-del="${a.slug}">删除</button>
+        <button class="act" data-test="${slug}">测试</button>
+        <button class="act" data-reset="${slug}">清零</button>
+        <button class="act" data-toggle="${slug}" data-enabled="${a.enabled ? '0' : '1'}">${a.enabled ? '停用' : '启用'}</button>
+        <button class="act" data-del="${slug}">删除</button>
       </td></tr>`;
   }).join('');
 }
 
 function renderSchedule(ov) {
   $('#schedSummary').innerHTML = ov.chosen
-    ? `下一个任务会派给 <b>${ov.chosen}</b>。队列 ${ov.config.queue_len} 个待跑。`
-    : `<span class="err">当前没有可用账号</span> —— 看下表每条的原因，队列 ${ov.config.queue_len} 个任务会被挂起（no_account）。`;
+    ? `下一个任务会派给 <b>${esc(ov.chosen)}</b>。GPU 队列 ${ov.config.queue_len} 个待跑；CPU 队列 ${ov.config.cpu_queue_len} 个。`
+    : `<span class="err">当前没有可用 GPU 账号</span> —— 看下表每条的原因，GPU 队列 ${ov.config.queue_len} 个任务会被挂起（no_account）。`;
   $('#schedRows').innerHTML = ov.accounts.map((a, i) => `<tr>
       <td class="hint">${i + 1}</td>
-      <td class="mono">${a.slug}${a.slug === ov.chosen ? ' ' + pill('下一个', 'ok') : ''}</td>
-      <td>${a.email || '—'}</td>
+      <td class="mono">${esc(a.slug)}${a.slug === ov.chosen ? ' ' + pill('下一个', 'ok') : ''}</td>
+      <td>${esc(a.email) || '—'}</td>
       <td>${a.ok ? pill('可用', 'ok') : pill('跳过', 'bad')}</td>
-      <td class="hint">${a.reason}</td></tr>`).join('')
+      <td class="hint">${esc(a.reason)}</td></tr>`).join('')
     || '<tr><td colspan="5" class="hint">还没有账号</td></tr>';
   const c = ov.config;
   $('#schedConfig').innerHTML =
-    `最小间隔 ${c.min_interval_s}s · 加速器 ${c.accelerator} · 任务超时 ${c.job_timeout}s · 白名单 ${c.allowed_scripts.map(s => '<code>' + s + '</code>').join(' ')}`;
+    `最小间隔 ${c.min_interval_s}s · 加速器 ${c.accelerator} · 任务超时 ${c.job_timeout}s · 白名单 ${c.allowed_scripts.map(s => '<code>' + esc(s) + '</code>').join(' ')}`;
 }
 
 const STATUS_PILL = { ok: ['成功', 'ok'], failed: ['失败', 'bad'], running: ['运行中', 'warn'],
-                      queued: ['排队中', 'dim'], no_account: ['无账号', 'bad'] };
+                      queued: ['排队中', 'dim'], no_account: ['无账号', 'bad'],
+                      cancelling: ['取消中', 'warn'], cancelled: ['已取消', 'dim'],
+                      timeout: ['超时', 'bad'] };
+const ACTIVE_JOB = new Set(['queued', 'running']);
+
+function sourceLabel(j) {
+  const src = j.source || {};
+  const name = j.script || src.filename || src.name || '—';
+  return name + (j.argv && j.argv.length ? ' ' + j.argv.join(' ') : '');
+}
+
+function renderJobDetail(j) {
+  const src = j.source || {};
+  const rows = [
+    ['来源', src.kind === 'upload' ? `上传 ${src.filename || ''} · sha256 ${src.sha256 || '—'}` : `内置 ${src.name || j.script || '—'}`],
+    ['argv', (j.argv || []).join(' ') || '—'],
+    ['创建 / 开始 / 结束', [j.created, j.started, j.finished].map(t => t ? new Date(t * 1000).toLocaleString() : '—').join(' / ')],
+    ['timeout', `${j.timeout_s || '默认'}${j.timed_out ? ' · 已超时' : ''}`],
+    ['产物', j.artifact ? '已生成，可在产物列下载' : '无'],
+  ];
+  let html = '<table><tbody>' + rows.map(([k, v]) =>
+    `<tr><th style="width:160px">${esc(k)}</th><td class="mono">${esc(v)}</td></tr>`).join('') + '</tbody></table>';
+  if (j.error) html += `<div class="hint err" style="margin-top:6px">${esc(j.error)}</div>`;
+  if (src.kind === 'upload' && src.sha256) html += `<div class="hint">上传 sha256：<span class="mono">${esc(src.sha256)}</span></div>`;
+  if ((j.candidates || []).length) {
+    html += '<table style="margin-top:8px"><thead><tr><th>账号</th><th>可用</th><th>拒绝原因</th></tr></thead><tbody>' +
+      j.candidates.map(c => `<tr><td class="mono">${esc(c.slug)}</td><td>${c.ok ? '是' : '否'}</td><td class="hint">${esc(c.reason)}</td></tr>`).join('') +
+      '</tbody></table>';
+  }
+  html += `<pre>${esc(j.tail || '(no output)')}</pre>`;
+  return html;
+}
 
 function renderJobs(ov) {
   const tb = $('#jobRows');
-  if (!ov.jobs.length) { tb.innerHTML = '<tr><td colspan="8" class="hint">还没有任务</td></tr>'; return; }
+  if (!ov.jobs.length) { tb.innerHTML = '<tr><td colspan="9" class="hint">还没有任务</td></tr>'; return; }
   tb.innerHTML = ov.jobs.map((j) => {
     const [label, cls] = STATUS_PILL[j.status] || [j.status, 'dim'];
     const open = state.openJob === j.id;
-    const art = j.artifact ? `<a class="mono" href="#" data-art="${j.id}">查看</a>` : '—';
+    const art = j.artifact
+      ? `<a class="mono" href="/api/jobs/${j.id}/artifact" download>下载</a>` : '—';
+    const cancel = ACTIVE_JOB.has(j.status)
+      ? `<button class="act" data-cancel="${j.id}">取消</button>` : '';
     let html = `<tr>
-      <td class="mono">${j.id}</td>
-      <td class="mono">${j.script}${j.argv && j.argv.length ? ' ' + j.argv.join(' ') : ''}</td>
+      <td class="mono">${esc(j.id)}</td>
+      <td class="mono">${esc(sourceLabel(j))}</td>
+      <td class="mono">${j.device === 'cpu' ? pill('CPU', 'dim') : pill(j.accelerator || 'GPU', 'ok')}</td>
       <td>${pill(label, cls)}</td>
-      <td class="mono">${j.account || '—'}</td>
+      <td class="mono">${esc(j.account) || (j.device === 'cpu' ? '本地' : '—')}</td>
       <td class="hint">${dur(j.started, j.finished)}</td>
       <td class="mono">${j.exit_code === null || j.exit_code === undefined ? '—' : j.exit_code}</td>
       <td>${art}</td>
-      <td><button class="act" data-log="${j.id}">${open ? '收起' : '日志'}</button></td></tr>`;
-    if (j.error) html += `<tr><td colspan="8" class="hint err">${j.error}</td></tr>`;
-    if (open) html += `<tr><td colspan="8"><pre>${(j.tail || '(no output)').replace(/[<>&]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))}</pre></td></tr>`;
+      <td>${cancel}<button class="act" data-log="${j.id}">${open ? '收起' : '详情'}</button></td></tr>`;
+    if (j.error) html += `<tr><td colspan="9" class="hint err">${esc(j.error)}</td></tr>`;
+    if (open) html += `<tr><td colspan="9">${renderJobDetail(j)}</td></tr>`;
     return html;
   }).join('');
 }
@@ -285,10 +343,31 @@ function renderJobs(ov) {
 function render(ov) {
   state.overview = ov;
   const accs = ov.accounts;
-  $('#who').textContent = accs.length ? `${accs.length} 个账号 · ${accs.filter(a => a.ok).length} 个可用` : '还没有账号';
+  const cpu = ov.cpu || {};
+  const cpuRunning = (cpu.running || []).length;
+  $('#who').textContent = (accs.length ? `${accs.length} 个账号 · ${accs.filter(a => a.ok).length} 个可用` : '还没有账号') +
+    ` · CPU 池 ${cpuRunning}/${cpu.workers || 0}`;
   renderAccounts(ov); renderSchedule(ov); renderJobs(ov);
-  $('#jobScript').innerHTML = ov.config.allowed_scripts.map(s => `<option>${s}</option>`).join('');
+  $('#jobScript').innerHTML = ov.config.allowed_scripts.map(s => `<option>${esc(s)}</option>`).join('');
+  $('#cpuSummary').textContent =
+    `CPU 池：${cpu.workers || 0} worker · 运行 ${cpuRunning} · 排队 ${cpu.queue_len || 0} · ` +
+    `Python ${cpu.python || '?'} · 超时 ${ov.config.cpu_timeout}s；CPU 任务不占用 Colab 账号/配额。`;
+  $('#uploadHint').textContent =
+    `只接受 .py；上限 ${Math.round(ov.config.max_upload_bytes / 1024)} KiB；当前已用 ${Math.round((ov.config.upload_used_bytes || 0) / 1024)} KiB / ` +
+    `${Math.round(ov.config.upload_budget_bytes / 1024 / 1024)} MiB，保留 ${ov.config.upload_ttl_days} 天。`;
   $('#pollState').textContent = '刷新于 ' + new Date().toLocaleTimeString();
+}
+
+async function refreshUploads() {
+  if (!state.authed || !state.overview?.config?.upload_enabled) return;
+  try {
+    const data = await api('/api/uploads?limit=50');
+    const sel = $('#uploadSelect');
+    const keep = sel.value;
+    sel.innerHTML = '<option value="">选择已上传代码…</option>' + data.uploads.map(u =>
+      `<option value="${u.id}">${u.filename} · ${(u.size / 1024).toFixed(1)} KiB</option>`).join('');
+    if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
+  } catch (e) { /* 上传关闭或暂时失败时不影响主界面 */ }
 }
 
 async function refresh() {
@@ -301,7 +380,7 @@ async function login(pw) {
   try {
     await api('/api/login', { method: 'POST', body: { password: pw } });
     state.authed = true; showLogin(false); $('#loginErr').textContent = '';
-    await refresh();
+    await refresh(); await refreshUploads();
   } catch (e) { $('#loginErr').textContent = e.message; }
 }
 
@@ -364,24 +443,85 @@ $('#finishOauth').addEventListener('click', async () => {
   } catch (e) { toast(e.message, true); }
 });
 
-// 任务
+$('#sourceKind').addEventListener('change', () => {
+  const upload = $('#sourceKind').value === 'upload';
+  $('#uploadRow').style.display = upload ? '' : 'none';
+  $('#uploadTextRow').style.display = upload ? '' : 'none';
+  $('#uploadHint').style.display = upload ? '' : 'none';
+  $('#jobScript').style.display = upload ? 'none' : '';
+  if (upload) refreshUploads();
+});
+$('#uploadFile').addEventListener('change', async () => {
+  const file = $('#uploadFile').files[0];
+  if (file) $('#uploadText').value = await file.text();
+});
+$('#uploadRow').addEventListener('dragover', (e) => {
+  e.preventDefault();
+  $('#uploadRow').style.outline = '2px dashed var(--accent, #6cf)';
+});
+$('#uploadRow').addEventListener('dragleave', () => { $('#uploadRow').style.outline = ''; });
+$('#uploadRow').addEventListener('drop', async (e) => {
+  e.preventDefault();
+  $('#uploadRow').style.outline = '';
+  const file = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!file) return;
+  if (!/\.py$/i.test(file.name)) { toast('只接受 .py 文件', true); return; }
+  $('#uploadFile').files = e.dataTransfer.files;
+  $('#uploadText').value = await file.text();
+});
+$('#uploadBtn').addEventListener('click', async () => {
+  const file = $('#uploadFile').files[0];
+  let text = $('#uploadText').value;
+  if (file && !text) text = await file.text();
+  if (!file && !text.trim()) { toast('先选一个 .py 文件或粘贴源码', true); return; }
+  const name = file ? file.name : 'pasted.py';
+  if (!/\.py$/i.test(name)) { toast('只接受 .py 文件', true); return; }
+  const size = new TextEncoder().encode(text).length;
+  const limit = state.overview?.config?.max_upload_bytes || 0;
+  if (limit && size > limit) { toast(`代码 ${size} 字节，超过上限 ${limit} 字节`, true); return; }
+  try {
+    const r = await api('/api/uploads', { method: 'POST', body: { filename: name, code: text } });
+    toast(`已上传 ${r.filename}（${r.id}）`);
+    await refreshUploads();
+    $('#uploadSelect').value = r.id;
+    $('#jobErr').textContent = '';
+  } catch (e) { $('#jobErr').textContent = e.message; toast(e.message, true); }
+});
 $('#submitJob').addEventListener('click', async () => {
   const argv = $('#jobArgs').value.split(/\s+/).filter(Boolean);
+  const device = $('#jobDevice').value;
+  let source;
+  if ($('#sourceKind').value === 'upload') {
+    const upload_id = $('#uploadSelect').value;
+    if (!upload_id) { toast('先选择或上传一段代码', true); return; }
+    source = { kind: 'upload', upload_id };
+  } else {
+    source = { kind: 'script', script: $('#jobScript').value };
+  }
   try {
-    const r = await api('/api/jobs', { method: 'POST', body: { script: $('#jobScript').value, argv } });
-    toast(`任务 ${r.id} 已入队`);
+    const r = await api('/api/jobs', { method: 'POST', body: { device, source, argv } });
+    toast(`任务 ${r.id} 已入队（${device}）`);
+    $('#jobErr').textContent = '';
     await refresh();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { $('#jobErr').textContent = e.message; toast(e.message, true); }
 });
-$('#jobRows').addEventListener('click', (e) => {
-  if (e.target.dataset.log) { state.openJob = state.openJob === e.target.dataset.log ? null : e.target.dataset.log; render(state.overview); }
+$('#jobRows').addEventListener('click', async (e) => {
+  if (e.target.dataset.log) { state.openJob = state.openJob === e.target.dataset.log ? null : e.target.dataset.log; render(state.overview); return; }
+  const cancel = e.target.dataset.cancel;
+  if (!cancel) return;
+  if (!confirm(`取消任务 ${cancel}？CPU 会立即 SIGTERM/SIGKILL，GPU 需要等当前远端调用结束。`)) return;
+  try {
+    const r = await api(`/api/jobs/${cancel}/cancel`, { method: 'POST' });
+    toast(`任务 ${cancel}: ${r.status}`);
+    await refresh();
+  } catch (err) { toast(err.message, true); }
 });
 
 (async function boot() {
   const s = await api('/api/session');
   if (!s.configured) { showLogin(); $('#loginErr').textContent = '服务器还没有设置口令（--set-password）'; return; }
   if (!s.authenticated) { showLogin(); return; }
-  state.authed = true; showLogin(false); await refresh();
+  state.authed = true; showLogin(false); await refresh(); await refreshUploads();
   setInterval(refresh, 3000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 })();

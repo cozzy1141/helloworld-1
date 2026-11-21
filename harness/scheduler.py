@@ -33,6 +33,12 @@ BACKOFF_CAP_S = 3600.0
 MAX_JOBS = 200
 
 
+def job_device(job: dict[str, Any]) -> str:
+    """任务所属设备。老记录没有 `device` 字段，一律按 GPU 处理以保持兼容。"""
+    value = job.get("device")
+    return value if value in ("cpu", "gpu") else "gpu"
+
+
 def backoff_seconds(consecutive_failures: int) -> float:
     """第 n 次连续失败的冷却时长。n<=0 时为 0。"""
     if consecutive_failures <= 0:
@@ -201,9 +207,23 @@ class StateStore:
 
     # —— 任务 ——
 
-    def jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+    def jobs(self, limit: int = 50, *, device: str | None = None,
+             status: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            return list(reversed(self._load()["jobs"][-limit:]))
+            rows = self._load()["jobs"]
+            if device is not None:
+                rows = [j for j in rows if job_device(j) == device]
+            if status is not None:
+                rows = [j for j in rows if j.get("status") == status]
+            return list(reversed(rows[-limit:]))
+
+    def find_job(self, job_id: str) -> dict[str, Any] | None:
+        """按 id 找任务，返回只读快照（要改就走 update_job 才会落盘）。"""
+        with self._lock:
+            for job in reversed(self._load()["jobs"]):
+                if job.get("id") == job_id:
+                    return dict(job)
+        return None
 
     def add_job(self, job: dict[str, Any]) -> None:
         with self._lock:

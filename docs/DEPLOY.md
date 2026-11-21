@@ -61,14 +61,32 @@ python3 harness/deploy_cf.py run                                        # 前台
 | CSP | 无 | `default-src 'none'`，脚本/样式用**随机 nonce** 放行，禁内联、禁外连 |
 | 其他头 | `X-Frame-Options` | 加 `Referrer-Policy: no-referrer`、`Permissions-Policy`、`COOP`、`nosniff` |
 | 版本泄漏 | `Server: colab-lab-admin/1 Python/3.11` | `Server: lab`（`sys_version` 已清空） |
-| 请求体 | 不设上限（可被撑爆内存） | 64 KiB 上限 → `413` |
+| 请求体 | 不设上限（可被撑爆内存） | 默认 64 KiB；仅 `/api/uploads` 放宽到 `4×代码上限 + 8 KiB`（默认约 520 KiB）→ `413` |
 | 连接 | 无超时（slowloris） | 20s socket 超时，`HTTP/1.1` 长连接 |
-| 审计 | 无 | `~/.config/colab-lab/audit.jsonl`：登录成败/锁定、CSRF 拒绝、账号增删改、任务提交（0600，不记口令） |
+| 审计 | 无 | `~/.config/colab-lab/audit.jsonl`：登录成败/锁定、CSRF 拒绝、账号增删改、任务提交/取消、上传增删（0600，不记口令） |
 | 限速身份 | 永远 127.0.0.1 | 信任代理时按 `CF-Connecting-IP`，各 IP 独立计数 |
-| 白名单 | 脚本 + 参数 | 不变（不过 shell，`--out` 服务端注入，输出里 `ya29.*` 打码） |
+| 白名单 | 脚本 + 参数 | 不变（不过 shell，`--out` 服务端注入，输出里 `ya29.*` 打码）；上传代码仍只对管理员开放 |
 
 没做、也不该由脚本做的：Cloudflare Access（邮箱验证码/SSO）——那是在面板加一条 Zero Trust 策略，
 比在应用里手写 MFA 可靠；要对外长期开着就加它，然后把这里的口令当第二道锁。
+
+## 上传目录、CPU 工作目录与宿主影响
+
+| 路径 | 权限 | 说明 |
+|---|---|---|
+| `~/.config/colab-lab/uploads/` | `0700` 目录 / `0600` 文件 | 每个上传一个 12-hex 子目录；不进仓库、不进 `results/` |
+| `~/.config/colab-lab/work/` | `0700` | 每个 CPU 任务一个临时目录，结束后删除（`--keep-workdir` 可保留） |
+| `~/.config/colab-lab/audit.jsonl` | `0600` | 只追加 JSONL；排障用 `request_id` 对 |
+
+* **上传请求体**：Cloudflare 的单请求体硬上限是 100 MB，默认 128 KiB 代码远低于它。
+  但如果 WAF 自定义规则检查 `http.request.body`，需要确认 `/api/uploads` 放行；其余路由仍是 64 KiB。
+* **CPU 并发**：`--cpu-workers` 默认 1，夹在 1..8。每个任务会占一个 Python 进程；默认
+  `RLIMIT_AS=1 GiB`、`RLIMIT_FSIZE=256 MiB`。多开会对宿主 CPU/IO 有真实影响，按机器规格调。
+* **不是沙箱**：CPU 子进程与后台同 UID，能读宿主文件、能联网；只放可信代码。要真正隔离，
+  把 `--cpu-work-root` 指到容器/systemd slice 的挂载点，或干脆 `--no-upload` 关闭上传。
+* **上传保留**：默认 30 天 / 32 MiB，超出删最旧；仍被 `queued/running/cancelling` 任务引用的不删。
+* **GPU 取消**：远端 kernel 没有 cancel API，`cancelling` 会持续到当前调用结束/超时；
+  不要因为看到 `cancelling` 就反复重启服务。
 
 ## 运维
 
@@ -104,4 +122,6 @@ python3 harness/waf_exempt.py status  --host colab.uglycat.cc   # / 与 /api/ses
 
 * `run_lab.sh` 用 `setsid nohup` 脱离父进程组（否则父 shell 退出会把常驻进程一起带走），但机器重启仍不会自启。要长期跑就写 systemd user unit（`Restart=always`）。
 * 访问日志只有审计事件，没有逐请求访问日志 —— 要看流量去 Cloudflare 面板。
-* 后台仍是单 worker 串行任务队列；这和公网暴露无关，是免费档的约束。
+* GPU 仍是单 worker 串行任务队列；CPU 是独立的本地池（默认 1 worker），两者互不阻塞。
+* CPU 执行器不是沙箱；上传/CPU 的宿主影响见上一节。
+* GPU 取消只能标记 `cancelling`，不能真正中断远端 kernel；CPU 取消会 SIGTERM/SIGKILL 进程组。

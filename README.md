@@ -15,12 +15,17 @@ harness/cred.py           # 凭证库：AES-256-GCM 逐条加密，替代明文 
 harness/colab_auth.py     # 把 mcp-server-colab-exec 的取 token 路径接到凭证库
 harness/scheduler.py      # 账号调度：过滤/轮转/退避（纯函数，可离线单测）
 harness/remote_runner.py  # 远端原语：给定 token 分配/执行/释放，拆产物
+harness/cpu_runner.py     # 本地 CPU 执行器：真子进程 + rlimit + 进程组超时/取消（非沙箱）
+harness/uploads.py        # 上传代码落盘：0700/0600、TTL + 预算 GC
 harness/admin_app.py      # 管理员后台（标准库 http.server）+ harness/admin_ui.html 单页
 docs/ADMIN.md             # 后台的使用、策略、安全边界与运维手册
 docs/DEPLOY.md            # 公网部署：Cloudflare tunnel + DNS + 加固清单
 harness/deploy_cf.py      # Cloudflare tunnel/ingress/DNS 幂等部署（令牌只从凭证库取）
 harness/run_lab.sh        # 一键起 后台 + tunnel
 tests/test_cred.py        # 凭证库行为测试（含"密钥/密文被动过必须失败"）
+tests/test_uploads.py     # 上传存储：文件名/大小/权限/预算 GC
+tests/test_cpu_runner.py  # CPU 执行器：超时杀进程组/rlimit/环境隔离/产物
+tests/test_admin_extended.py # 上传/CPU 双后端/取消/产物/错误码
 notebooks/00_env_report.ipynb
 notebooks/01_bench_matmul.ipynb
 docs/TESTPLAN.md          # 三工具 × 四维度的判定矩阵与 pass/fail 标准
@@ -120,15 +125,21 @@ python3 harness/admin_app.py --set-password     # 首次设置口令（scrypt �
 python3 harness/admin_app.py --port 8790        # http://127.0.0.1:8790
 ```
 
-三个页面：**账号**（多账号录入/自检/停用/清零）、**调度**（下一个派给谁、每个号被跳过的原因）、
-**任务**（提交 `env_report` / `bench_matmul`，串行跑，产物落 `results/`）。
+三块能力：**账号**（多账号录入/自检/停用/清零）、**调度 / 执行后端**（GPU 下一个派给谁、
+每个号被跳过的原因，CPU 池忙不忙）、**任务**（内置脚本或上传 `.py`，选 CPU/GPU；GPU 串行，
+CPU 本地并发；支持取消、详情与产物下载）。
+
+GPU 仍是单 worker 串行；CPU 走独立队列和 `N` 个 worker，不碰 Colab 账号/配额。
+上传只接受 `.py`，默认 128 KiB / 30 天 / 32 MiB 预算，可用 `--no-upload` 全局关闭。
+CPU 执行器**不是沙箱**（同 UID、可读宿主/联网），只做工作目录、环境白名单和 rlimit 误伤隔离。
 
 调度策略：停用 → 占用中 → 退避中 → 最小间隔（30s）逐层过滤；失败少的优先、最久未用次之；
 第 n 次连续失败退避 `60×2^(n-1)` 秒（上限 1 小时），成功清零。
 没号可用时任务直接记 `no_account` 并附上每条的拒绝理由，**不会去申请 runtime 白烧配额**。
 
 安全：口令 scrypt、会话 HMAC 签名 Cookie、写接口要求 `X-Colab-Lab` 头、接口/参数白名单、
-输出里的 token 打码、默认只监听 `127.0.0.1`。细节与运维手册见 [docs/ADMIN.md](docs/ADMIN.md)。
+上传路径完全由服务端生成、输出里的 token 打码、前端动态内容统一转义、默认只监听 `127.0.0.1`。
+细节、取消语义、错误码与运维手册见 [docs/ADMIN.md](docs/ADMIN.md)。
 
 ## 挂到公网
 
@@ -139,14 +150,18 @@ python3 harness/deploy_cf.py apply --hostname colab.example.com   # 建 tunnel /
 
 线上端口只监听回环，TLS 由 Cloudflare 终止，入站零端口。加固与运维细节见
 [docs/DEPLOY.md](docs/DEPLOY.md)：HSTS、CSP(nonce)、`Secure` Cookie、4h+45min 空闲会话、
-请求体 64 KiB 上限、socket 超时、`CF-Connecting-IP` 限速、JSONL 审计日志。
+默认 64 KiB 请求体上限（仅 `/api/uploads` 放宽）、socket 超时、`CF-Connecting-IP` 限速、
+JSONL 审计日志。上传/CPU 目录权限与宿主影响见 [docs/DEPLOY.md](docs/DEPLOY.md)。
 
 ## 自测
 
 ```bash
 python3 -m unittest discover -s tests -v
-# 56 项：凭证库 14（密钥错/密文篡改/改名/换密钥/口令模式）
-#       调度 16（退避封顶/占用/最小间隔/轮转/排序/状态持久化）
-#       后台 26（未登录/限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码
-#               + CSP nonce/413/HSTS/空闲过期/滑动续期/按真实 IP 限速/审计/口令下限）
+# 108 项：凭证库 14（密钥错/密文篡改/改名/换密钥/口令模式）
+#        调度 16（退避封顶/占用/最小间隔/轮转/排序/状态持久化）
+#        后台 26（未登录/限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码
+#                + CSP nonce/413/HSTS/空闲过期/滑动续期/按真实 IP 限速/审计/口令下限）
+#        上传 12（文件名校验/权限/大小边界/TTL+预算 GC/sha256）
+#        CPU 19（rc/异常/语法错/超时杀进程组/产物/截断/rlimit/环境隔离/abort）
+#        扩展后台 21（上传 API/CPU 绝不取 token/双队列并发上限/取消/产物/错误码/UI 标记）
 ```

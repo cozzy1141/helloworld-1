@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import re
@@ -36,6 +38,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
 
 HARNESS_DIR = Path(__file__).resolve().parent
 REPO_DIR = HARNESS_DIR.parent
@@ -44,11 +47,13 @@ sys.path.insert(0, str(HARNESS_DIR))
 
 import cred  # noqa: E402
 import scheduler as sch  # noqa: E402
+import uploads as upload_store  # noqa: E402
 
 SESSION_COOKIE = "cl_session"
 CSRF_HEADER = "X-Colab-Lab"
 #: 只允许跑这两个脚本：env 取证与性能基线。想扩展就改这里，别放开成任意命令。
 ALLOWED_SCRIPTS = {"env_report.py", "bench_matmul.py"}
+DEVICES = ("cpu", "gpu")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 ARG_RE = re.compile(r"^[A-Za-z0-9._/,=:-]{1,120}$")
 SCRYPT = {"n": 2**14, "r": 8, "p": 1}
@@ -60,8 +65,29 @@ LOGIN_MAX_FAILS = 5
 LOGIN_LOCK_S = 30.0
 #: 请求体上限：本接口最多收一条 job / 一条 OAuth 回调，64 KiB 绰绰有余。
 MAX_BODY_BYTES = 64 * 1024
+#: 上传代码默认上限；--max-upload-bytes 可调，但硬上限 1 MiB（内联通道不是文件传输）。
+MAX_UPLOAD_BYTES = 128 * 1024
+MAX_UPLOAD_BYTES_HARD = 1024 * 1024
+MAX_UPLOAD_BODY_BYTES = 4 * MAX_UPLOAD_BYTES + 8192
+#: 与 uploads 模块共用同一套规则（测试/调用方既可从 admin_app 也可从 uploads 导入）。
+ALLOWED_UPLOAD_EXTS = upload_store.ALLOWED_UPLOAD_EXTS
+UPLOAD_ID_RE = upload_store.UPLOAD_ID_RE
+UPLOAD_NAME_RE = upload_store.UPLOAD_NAME_RE
+MAX_ARGV = 20
+MAX_ARGV_CHARS = 1200
+MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
+DEFAULT_UPLOAD_BUDGET_BYTES = 32 * 1024 * 1024
+DEFAULT_UPLOAD_TTL_DAYS = 30
+DEFAULT_CPU_TIMEOUT = 300
+DEFAULT_CPU_WORKERS = 1
+DEFAULT_CPU_MEM_BYTES = 1024**3  # 控制面常是 2C2G：默认 1 GiB，按机器调大
+DEFAULT_CPU_FSIZE_BYTES = 256 * 1024**2
+CPU_WORK_ROOT = Path(os.environ.get("COLAB_LAB_CONFIG")
+                     or (Path.home() / ".config" / "colab-lab")) / "work"
 AUDIT_PATH = Path(os.environ.get("COLAB_LAB_CONFIG")
                   or (Path.home() / ".config" / "colab-lab")) / "audit.jsonl"
+TERMINAL_STATUSES = {"ok", "failed", "cancelled", "no_account"}
+ACTIVE_STATUSES = {"queued", "running", "cancelling"}
 
 
 def _b64e(raw: bytes) -> str:
@@ -158,6 +184,58 @@ def _scrub(text: str) -> str:
 
 class BodyTooLarge(Exception):
     """请求体超过上限 —— 单独一个类型，好回 413 而不是 400。"""
+    error_code = "body_too_large"
+
+
+class ApiError(Exception):
+    """带稳定机器码的业务错误。`error` 文案仍按原样返回给前端。"""
+    status = 400
+    default_code = "bad_request"
+
+    def __init__(self, message: str, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code or self.default_code
+
+
+class NotFoundError(ApiError, LookupError):
+    status = 404
+    default_code = "not_found"
+
+
+class ConflictError(ApiError):
+    status = 409
+    default_code = "conflict"
+
+
+class ForbiddenError(ApiError, PermissionError):
+    status = 403
+    default_code = "forbidden"
+
+
+def _error_code_for(exc: BaseException) -> str:
+    code = getattr(exc, "error_code", None)
+    if code:
+        return str(code)
+    if isinstance(exc, BodyTooLarge):
+        return "body_too_large"
+    if isinstance(exc, PermissionError):
+        return "forbidden"
+    if isinstance(exc, LookupError):
+        return "not_found"
+    return "bad_request"
+
+
+def _status_for(exc: BaseException) -> int:
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return status
+    if isinstance(exc, BodyTooLarge):
+        return 413
+    if isinstance(exc, PermissionError):
+        return 403
+    if isinstance(exc, LookupError):
+        return 404
+    return 400
 
 
 def _now_iso() -> str:
@@ -175,9 +253,21 @@ class App:
         token_for: Callable[[str], str] | None = None,
         run_code: Callable[..., dict] | None = None,
         probe: Callable[[str], dict] | None = None,
+        cpu_run: Callable[..., dict] | None = None,
+        uploads: upload_store.UploadStore | None = None,
         min_interval_s: float = sch.DEFAULT_MIN_INTERVAL_S,
         job_timeout: int = 900,
         accelerator: str = "T4",
+        cpu_workers: int = DEFAULT_CPU_WORKERS,
+        cpu_timeout: int = DEFAULT_CPU_TIMEOUT,
+        max_upload_bytes: int = MAX_UPLOAD_BYTES,
+        upload_budget_bytes: int = DEFAULT_UPLOAD_BUDGET_BYTES,
+        upload_ttl_days: float = DEFAULT_UPLOAD_TTL_DAYS,
+        allow_upload: bool = True,
+        cpu_mem_bytes: int = DEFAULT_CPU_MEM_BYTES,
+        cpu_fsize_bytes: int = DEFAULT_CPU_FSIZE_BYTES,
+        cpu_work_root: str | Path | None = None,
+        keep_workdir: bool = False,
     ) -> None:
         self.vault = vault or cred.Vault()
         self.store = store or sch.StateStore()
@@ -185,18 +275,38 @@ class App:
         self.min_interval_s = min_interval_s
         self.job_timeout = job_timeout
         self.accelerator = accelerator
+        self.cpu_workers = max(1, min(8, int(cpu_workers)))
+        self.cpu_timeout = max(1, int(cpu_timeout))
+        self.max_upload_bytes = max(1, min(MAX_UPLOAD_BYTES_HARD, int(max_upload_bytes)))
+        self.upload_budget_bytes = max(0, int(upload_budget_bytes))
+        self.upload_ttl_days = float(upload_ttl_days)
+        self.allow_upload = bool(allow_upload)
+        self.cpu_mem_bytes = max(64 * 1024**2, int(cpu_mem_bytes))
+        self.cpu_fsize_bytes = max(1024**2, int(cpu_fsize_bytes))
+        config_root = Path(os.environ.get("COLAB_LAB_CONFIG")
+                           or (Path.home() / ".config" / "colab-lab"))
+        self.cpu_work_root = Path(cpu_work_root) if cpu_work_root else config_root / "work"
+        self.keep_workdir = bool(keep_workdir)
+        self.uploads = uploads or upload_store.UploadStore(config_root / "uploads")
 
         self._token_for = token_for or self._default_token_for
         self._run_code = run_code or self._default_run_code
         self._probe = probe or self._default_probe
+        self._cpu_run = cpu_run or self._default_cpu_run
 
         self._lock = threading.RLock()
         self._queue: list[str] = []
+        self._cpu_queue: list[str] = []
         self._holders: dict[str, str] = {}
+        self._cpu_running: set[str] = set()
+        self._procs: dict[str, Any] = {}
+        self._remote_abort: dict[str, threading.Event] = {}
+        self._cancel_requested: set[str] = set()
         self._oauth_states: dict[str, dict[str, Any]] = {}
         self._login_fails: dict[str, list[float]] = {}
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
+        self._cpu_threads: list[threading.Thread] = []
 
     # —— 默认依赖（真实现，测试时替换）——
 
@@ -217,6 +327,12 @@ class App:
         import remote_runner
 
         return remote_runner.probe_assignments(token)
+
+    @staticmethod
+    def _default_cpu_run(src: str, name: str, argv: list[str], **kwargs: Any) -> dict:
+        import cpu_runner
+
+        return cpu_runner.run_source(src, name, argv, **kwargs)
 
     def has_token(self, slug: str) -> bool:
         try:
@@ -276,9 +392,25 @@ class App:
             "accounts": rows,
             "chosen": chosen.slug if chosen else None,
             "jobs": self.store.jobs(limit=40),
+            "cpu": {
+                "workers": self.cpu_workers,
+                "running": sorted(self._cpu_running),
+                "queued": len(self._cpu_queue),
+                "idle": max(0, self.cpu_workers - len(self._cpu_running)),
+                "python": sys.version.split()[0],
+            },
             "config": {"min_interval_s": self.min_interval_s, "accelerator": self.accelerator,
                        "job_timeout": self.job_timeout, "allowed_scripts": sorted(ALLOWED_SCRIPTS),
-                       "queue_len": len(self._queue)},
+                       "queue_len": len(self._queue),
+                       "devices": list(DEVICES), "cpu_workers": self.cpu_workers,
+                       "cpu_timeout": self.cpu_timeout,
+                       "max_upload_bytes": self.max_upload_bytes,
+                       "upload_exts": sorted(upload_store.ALLOWED_UPLOAD_EXTS),
+                       "upload_enabled": self.allow_upload,
+                       "upload_budget_bytes": self.upload_budget_bytes,
+                       "upload_used_bytes": self.uploads.used_bytes(),
+                       "upload_ttl_days": self.upload_ttl_days,
+                       "cpu_queue_len": len(self._cpu_queue)},
         }
 
     def toggle_account(self, slug: str, enabled: bool) -> bool:
@@ -368,18 +500,55 @@ class App:
 
     # —— 任务 ——
 
-    def submit_job(self, script: str, argv: list[str]) -> dict[str, Any]:
-        if script not in ALLOWED_SCRIPTS:
-            raise ValueError(f"脚本不在白名单：{script}（允许：{', '.join(sorted(ALLOWED_SCRIPTS))}）")
+    def _validate_argv(self, argv: Any) -> list[str]:
+        if argv is None:
+            return []
+        if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+            raise ApiError("argv 必须是字符串数组", "invalid_argv")
+        if len(argv) > MAX_ARGV:
+            raise ApiError(f"参数最多 {MAX_ARGV} 个", "too_many_args")
+        if sum(len(a) for a in argv) > MAX_ARGV_CHARS:
+            raise ApiError(f"参数总长度不能超过 {MAX_ARGV_CHARS} 字符", "too_many_args")
         for a in argv:
             if not ARG_RE.match(a):
-                raise ValueError(f"参数不合法：{a!r}")
+                raise ApiError(f"参数不合法：{a!r}", "invalid_argv")
             if a.split("=")[0] in ("--out", "-o"):
-                raise ValueError("--out 由服务端决定，不接受外部指定")
+                raise ApiError("--out 由服务端决定，不接受外部指定", "out_override")
+        return list(argv)
+
+    def _validate_source(self, script: str | None, upload_id: str | None) -> dict[str, Any]:
+        if upload_id:
+            meta = self.uploads.get(upload_id)
+            if not meta:
+                raise ApiError(f"上传的代码不存在：{upload_id}", "unknown_upload")
+            return {"kind": "upload", "upload_id": upload_id,
+                    "filename": meta.get("filename"), "sha256": meta.get("sha256")}
+        if not script or script not in ALLOWED_SCRIPTS:
+            raise ApiError(
+                f"脚本不在白名单：{script or ''}（允许：{', '.join(sorted(ALLOWED_SCRIPTS))}）",
+                "script_not_allowed")
+        return {"kind": "script", "name": script}
+
+    def submit_job(self, script: str | None = None, argv: list[str] | None = None, *,
+                   device: str = "gpu", upload_id: str | None = None,
+                   timeout_s: int | None = None) -> dict[str, Any]:
+        if device not in DEVICES:
+            raise ApiError(f"设备只能是 {' / '.join(DEVICES)}", "invalid_device")
+        argv = self._validate_argv(argv)
+        source = self._validate_source(script, upload_id)
+        if timeout_s is not None:
+            if not isinstance(timeout_s, int) or isinstance(timeout_s, bool) or not (1 <= timeout_s <= 86400):
+                raise ApiError("timeout_s 必须是 1..86400 的整数", "invalid_timeout")
+        name = source.get("filename") if source["kind"] == "upload" else source["name"]
         job = {
             "id": uuid.uuid4().hex[:12],
-            "script": script,
+            "device": device,
+            "executor": "local" if device == "cpu" else "colab",
+            "script": name,
+            "source": source,
+            "accelerator": None if device == "cpu" else self.accelerator,
             "argv": argv,
+            "timeout_s": timeout_s,
             "status": "queued",
             "account": None,
             "created": time.time(),
@@ -388,12 +557,21 @@ class App:
             "exit_code": None,
             "error": None,
             "artifact": None,
+            "artifact_size": None,
             "tail": "",
             "candidates": [],
+            "timed_out": False,
+            "duration_s": None,
+            "cancel_requested": False,
+            "cancel_reason": None,
         }
         self.store.add_job(job)
         with self._lock:
-            self._queue.append(job["id"])
+            self._remote_abort[job["id"]] = threading.Event()
+            if device == "cpu":
+                self._cpu_queue.append(job["id"])
+            else:
+                self._queue.append(job["id"])
         return job
 
     def start_worker(self) -> None:
@@ -402,9 +580,24 @@ class App:
         self._stop.clear()
         self._worker = threading.Thread(target=self._worker_loop, name="job-worker", daemon=True)
         self._worker.start()
+        self._cpu_threads = [t for t in self._cpu_threads if t.is_alive()]
+        while len(self._cpu_threads) < self.cpu_workers:
+            idx = len(self._cpu_threads)
+            t = threading.Thread(target=self._cpu_worker_loop, name=f"cpu-worker-{idx}", daemon=True)
+            self._cpu_threads.append(t)
+            t.start()
 
     def stop_worker(self) -> None:
         self._stop.set()
+        with self._lock:
+            procs = list(self._procs.values())
+        for proc in procs:
+            try:
+                import cpu_runner
+
+                cpu_runner.terminate_group(proc)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _worker_loop(self) -> None:
         while not self._stop.is_set():
@@ -415,14 +608,131 @@ class App:
                 continue
             self._execute(job_id)
 
+    def _cpu_worker_loop(self) -> None:
+        while not self._stop.is_set():
+            with self._lock:
+                job_id = self._cpu_queue.pop(0) if self._cpu_queue else None
+            if job_id is None:
+                self._stop.wait(0.4)
+                continue
+            self._execute(job_id)
+
     def pending(self) -> int:
         with self._lock:
             return len(self._queue)
 
+    def pending_cpu(self) -> int:
+        with self._lock:
+            return len(self._cpu_queue)
+
     def _execute(self, job_id: str) -> None:
-        job = next((j for j in self.store.jobs(limit=sch.MAX_JOBS) if j["id"] == job_id), None)
+        job = self.store.find_job(job_id)
         if not job:
             return
+        if job.get("status") in TERMINAL_STATUSES:
+            # 排队时被取消，但 worker 已经把它从队列里拿走了：这里收尾即可。
+            self._cleanup_tracking(job_id)
+            return
+        if sch.job_device(job) == "cpu":
+            self._execute_cpu(job)
+        else:
+            self._execute_gpu(job)
+
+    # —— 任务辅助 ——
+
+    def _is_cancelled(self, job_id: str) -> bool:
+        with self._lock:
+            if job_id in self._cancel_requested:
+                return True
+            ev = self._remote_abort.get(job_id)
+            return bool(ev and ev.is_set())
+
+    def _cleanup_tracking(self, job_id: str) -> None:
+        with self._lock:
+            self._cancel_requested.discard(job_id)
+            self._remote_abort.pop(job_id, None)
+            self._procs.pop(job_id, None)
+
+    @staticmethod
+    def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    @staticmethod
+    def _effective_timeout(job: dict[str, Any], default: int) -> int:
+        requested = job.get("timeout_s")
+        return min(int(requested), int(default)) if requested else int(default)
+
+    @staticmethod
+    def _job_stem(job: dict[str, Any]) -> str:
+        source = job.get("source") or {}
+        name = source.get("filename") or source.get("name") or job.get("script") or "job"
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(str(name)).stem)[:48]
+        return stem or "job"
+
+    def _source_payload(self, job: dict[str, Any]) -> tuple[str, str]:
+        """返回 (源码, 展示名)。内置脚本与上传代码都从服务端可信位置读。"""
+        source = job.get("source") or {"kind": "script", "name": job.get("script")}
+        if source.get("kind") == "upload":
+            upload_id = str(source.get("upload_id") or "")
+            meta = self.uploads.get(upload_id)
+            text = self.uploads.read_source(upload_id) if meta else None
+            if meta is None or text is None:
+                raise NotFoundError(f"上传的代码已被删除（{upload_id}）", "unknown_upload")
+            return text, str(meta.get("filename") or "source.py")
+        name = str(source.get("name") or job.get("script") or "")
+        if name not in ALLOWED_SCRIPTS:
+            raise ApiError(f"脚本不在白名单：{name}", "script_not_allowed")
+        return (HARNESS_DIR / name).read_text(), name
+
+    def _write_artifact(self, job_id: str, job: dict[str, Any],
+                        payload: Any) -> tuple[Path, int]:
+        RESULTS_DIR.mkdir(exist_ok=True)
+        text = json.dumps(payload, indent=2, ensure_ascii=False)
+        if len(text.encode("utf-8")) > MAX_ARTIFACT_BYTES:
+            text = json.dumps({"_truncated": True, "_unparsed": text[:2000]},
+                              indent=2, ensure_ascii=False)
+        path = RESULTS_DIR / f"{job_id}-{self._job_stem(job)}.json"
+        path.write_text(text)
+        return path, len(text.encode("utf-8"))
+
+    def _mark_cancelled(self, job_id: str, *, rc: int | None = None,
+                        tail: str | None = None, duration_s: float | None = None,
+                        artifact: str | None = None, artifact_size: int | None = None) -> None:
+        fields: dict[str, Any] = {"status": "cancelled", "finished": time.time(),
+                                  "cancel_requested": True, "cancel_reason": "user",
+                                  "timed_out": False}
+        if rc is not None:
+            fields["exit_code"] = rc
+        if tail is not None:
+            fields["tail"] = tail
+        if duration_s is not None:
+            fields["duration_s"] = duration_s
+        if artifact is not None:
+            fields["artifact"] = artifact
+        if artifact_size is not None:
+            fields["artifact_size"] = artifact_size
+        self.store.update_job(job_id, **fields)
+
+    # —— GPU 执行 ——
+
+    def _execute_gpu(self, job: dict[str, Any]) -> None:
+        job_id = job["id"]
+        if self._is_cancelled(job_id):
+            self._mark_cancelled(job_id)
+            self._cleanup_tracking(job_id)
+            return
+        try:
+            src, name = self._source_payload(job)
+        except Exception as exc:  # noqa: BLE001 - 源不存在是本地失败，不碰账号
+            self.store.update_job(job_id, status="failed", finished=time.time(),
+                                  error=_scrub(str(exc)[:300]))
+            self._cleanup_tracking(job_id)
+            return
+
         now = time.time()
         accounts = self.store.accounts()
         with self._lock:
@@ -433,48 +743,380 @@ class App:
             reasons = "；".join(f"{r['slug']}: {r['reason']}" for r in rows) or "没有任何账号"
             self.store.update_job(job_id, status="no_account", finished=now,
                                   error=f"没有可用账号 —— {reasons}", candidates=rows)
+            self._cleanup_tracking(job_id)
             return
 
         with self._lock:
-            self._holders[chosen.slug] = job_id
+            if job_id in self._cancel_requested:
+                cancelled_early = True
+            else:
+                cancelled_early = False
+                self._holders[chosen.slug] = job_id
+        if cancelled_early:
+            self._mark_cancelled(job_id)
+            self._cleanup_tracking(job_id)
+            return
+
         self.store.update_job(job_id, status="running", account=chosen.slug,
                               started=now, candidates=rows)
+        # 极小窗口：上一步刚占住号，用户就取消了。这里在取 token/申请 runtime 前
+        # 再确认一次，避免“已取消却仍去烧配额”。
+        if self._is_cancelled(job_id):
+            with self._lock:
+                self._holders.pop(chosen.slug, None)
+            self._mark_cancelled(job_id)
+            self._cleanup_tracking(job_id)
+            return
         out_path = f"/tmp/{job_id}.json"
-        rc = None
+        timeout = self._effective_timeout(job, self.job_timeout)
+        rc: int | None = None
         tail = ""
+        duration = None
         try:
             token = self._token_for(chosen.slug)
             import remote_runner
 
-            code = remote_runner.wrap_script(HARNESS_DIR / job["script"], job["argv"] + ["--out", out_path])
-            result = self._run_code(token, code, self.accelerator, self.job_timeout)
+            # 上传代码的落盘名也是 source.py；远端 sys.argv[0]/compile 文件名保持同一约定。
+            remote_name = "source.py" if (job.get("source") or {}).get("kind") == "upload" else name
+            code = remote_runner.wrap_source(src, remote_name,
+                                             job["argv"] + ["--out", out_path])
+            abort = self._remote_abort.get(job_id)
+            kwargs = {"abort": abort} if self._accepts_kwarg(self._run_code, "abort") else {}
+            result = self._run_code(token, code, self.accelerator, timeout, **kwargs)
             parsed = remote_runner.extract(result)
             rc, tail = parsed["rc"], _scrub(parsed["tail"])
+            duration = round(time.time() - now, 3)
             artifact_path = None
+            artifact_size = None
             if parsed["artifact"] is not None:
-                RESULTS_DIR.mkdir(exist_ok=True)
-                artifact_path = RESULTS_DIR / f"{job_id}-{Path(job['script']).stem}.json"
-                artifact_path.write_text(json.dumps(parsed["artifact"], indent=2, ensure_ascii=False))
-            ok = rc == 0
-            stderr_hint = (result.get("stderr") or "").strip().splitlines()
-            if ok:
-                sch.on_success(chosen)
+                artifact_path, artifact_size = self._write_artifact(job_id, job, parsed["artifact"])
+
+            if self._is_cancelled(job_id):
+                chosen.last_used = time.time()
+                self.store.update(chosen)
+                self._mark_cancelled(job_id, rc=rc, tail=tail, duration_s=duration,
+                                     artifact=str(artifact_path) if artifact_path else None,
+                                     artifact_size=artifact_size)
             else:
-                sch.on_failure(chosen, f"rc={rc} {stderr_hint[-1][:200] if stderr_hint else ''}")
-            self.store.update(chosen)
-            self.store.update_job(job_id, status="ok" if ok else "failed", exit_code=rc,
-                                  finished=time.time(), tail=tail,
-                                  artifact=str(artifact_path) if artifact_path else None,
-                                  error=None if ok else _scrub(
-                                      stderr_hint[-1][:300] if stderr_hint else f"rc={rc}"))
+                ok = rc == 0
+                stderr_hint = (result.get("stderr") or "").strip().splitlines()
+                if ok:
+                    sch.on_success(chosen)
+                else:
+                    sch.on_failure(chosen, f"rc={rc} {stderr_hint[-1][:200] if stderr_hint else ''}")
+                self.store.update(chosen)
+                self.store.update_job(
+                    job_id, status="ok" if ok else "failed", exit_code=rc,
+                    finished=time.time(), tail=tail, duration_s=duration,
+                    artifact=str(artifact_path) if artifact_path else None,
+                    artifact_size=artifact_size,
+                    error=None if ok else _scrub(
+                        stderr_hint[-1][:300] if stderr_hint else f"rc={rc}"))
         except Exception as exc:  # noqa: BLE001 — 任何异常都要把号放回池子并记失败
-            sch.on_failure(chosen, f"{type(exc).__name__}: {exc}")
-            self.store.update(chosen)
-            self.store.update_job(job_id, status="failed", finished=time.time(), exit_code=rc,
-                                  error=_scrub(f"{type(exc).__name__}: {exc}"[:300]), tail=tail)
+            if self._is_cancelled(job_id):
+                chosen.last_used = time.time()
+                self.store.update(chosen)
+                self._mark_cancelled(job_id, rc=rc, tail=tail, duration_s=duration)
+            else:
+                sch.on_failure(chosen, f"{type(exc).__name__}: {exc}")
+                self.store.update(chosen)
+                self.store.update_job(job_id, status="failed", finished=time.time(), exit_code=rc,
+                                      error=_scrub(f"{type(exc).__name__}: {exc}"[:300]),
+                                      tail=tail, duration_s=duration)
         finally:
             with self._lock:
                 self._holders.pop(chosen.slug, None)
+            self._cleanup_tracking(job_id)
+
+    # —— CPU 执行（不碰账号 / token / 调度状态）——
+
+    def _execute_cpu(self, job: dict[str, Any]) -> None:
+        job_id = job["id"]
+        if self._is_cancelled(job_id):
+            self._mark_cancelled(job_id)
+            self._cleanup_tracking(job_id)
+            return
+        try:
+            src, _name = self._source_payload(job)
+        except Exception as exc:  # noqa: BLE001 - 源不存在就是本地失败
+            self.store.update_job(job_id, status="failed", finished=time.time(),
+                                  error=_scrub(str(exc)[:300]))
+            self._cleanup_tracking(job_id)
+            return
+
+        with self._lock:
+            if job_id in self._cancel_requested:
+                cancelled_early = True
+            else:
+                cancelled_early = False
+                self._cpu_running.add(job_id)
+        if cancelled_early:
+            self._mark_cancelled(job_id)
+            self._cleanup_tracking(job_id)
+            return
+
+        started = time.time()
+        self.store.update_job(job_id, status="running", started=started,
+                              executor="local", account=None, accelerator=None)
+        timeout = self._effective_timeout(job, min(self.job_timeout, self.cpu_timeout))
+        workdir = None
+        rc: int | None = None
+        tail = ""
+        duration = None
+        try:
+            import cpu_runner
+
+            workdir = cpu_runner.make_workdir(self.cpu_work_root, job_id)
+            artifact_path = Path(workdir) / "out.json"
+            argv = list(job["argv"]) + ["--out", str(artifact_path)]
+            limits = {"mem_bytes": self.cpu_mem_bytes, "fsize_bytes": self.cpu_fsize_bytes,
+                      "nofile": 256}
+            abort = self._remote_abort.get(job_id)
+
+            def on_spawn(proc: Any) -> None:
+                with self._lock:
+                    self._procs[job_id] = proc
+
+            kwargs = {"workdir": workdir, "timeout": timeout,
+                      "artifact_path": artifact_path, "limits": limits}
+            if self._accepts_kwarg(self._cpu_run, "on_spawn"):
+                kwargs["on_spawn"] = on_spawn
+            if self._accepts_kwarg(self._cpu_run, "abort"):
+                kwargs["abort"] = abort
+            result = self._cpu_run(src, "source.py", argv, **kwargs)
+            parsed = cpu_runner.extract_local(result, artifact_path)
+            rc, tail = int(parsed["rc"]), _scrub(parsed["tail"])
+            duration = result.get("duration_s") or round(time.time() - started, 3)
+            artifact_file = None
+            artifact_size = None
+            if parsed["artifact"] is not None:
+                artifact_file, artifact_size = self._write_artifact(job_id, job, parsed["artifact"])
+
+            if self._is_cancelled(job_id):
+                self._mark_cancelled(job_id, rc=rc, tail=tail, duration_s=duration,
+                                     artifact=str(artifact_file) if artifact_file else None,
+                                     artifact_size=artifact_size)
+            elif result.get("timed_out"):
+                self.store.update_job(
+                    job_id, status="failed", exit_code=rc, finished=time.time(),
+                    tail=tail, duration_s=duration, timed_out=True,
+                    artifact=str(artifact_file) if artifact_file else None,
+                    artifact_size=artifact_size,
+                    error=f"超时 {timeout}s（已强制终止进程组）")
+            else:
+                ok = rc == 0
+                stderr_hint = (result.get("stderr") or "").strip().splitlines()
+                self.store.update_job(
+                    job_id, status="ok" if ok else "failed", exit_code=rc,
+                    finished=time.time(), tail=tail, duration_s=duration,
+                    artifact=str(artifact_file) if artifact_file else None,
+                    artifact_size=artifact_size, timed_out=False,
+                    error=None if ok else _scrub(
+                        stderr_hint[-1][:300] if stderr_hint else f"rc={rc}"))
+        except Exception as exc:  # noqa: BLE001
+            if self._is_cancelled(job_id):
+                self._mark_cancelled(job_id, rc=rc, tail=tail, duration_s=duration)
+            else:
+                self.store.update_job(job_id, status="failed", finished=time.time(),
+                                      exit_code=rc, tail=tail, duration_s=duration,
+                                      error=_scrub(f"{type(exc).__name__}: {exc}"[:300]))
+        finally:
+            with self._lock:
+                self._cpu_running.discard(job_id)
+            self._cleanup_tracking(job_id)
+            try:
+                import cpu_runner
+
+                if not self.keep_workdir:
+                    cpu_runner.cleanup_workdir(workdir)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # —— 取消 / 查询 / 产物 ——
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        job = self.store.find_job(job_id)
+        if not job:
+            raise NotFoundError(f"没有这个任务：{job_id}", "unknown_job")
+        status = job.get("status")
+        if status in TERMINAL_STATUSES:
+            raise ConflictError(f"任务已结束（{status}），不能取消", "job_finished")
+
+        with self._lock:
+            self._cancel_requested.add(job_id)
+            self._remote_abort.setdefault(job_id, threading.Event()).set()
+            was_queued = job_id in self._queue or job_id in self._cpu_queue
+            if job_id in self._queue:
+                self._queue.remove(job_id)
+            if job_id in self._cpu_queue:
+                self._cpu_queue.remove(job_id)
+
+        if status == "queued":
+            self.store.update_job(job_id, status="cancelled", finished=time.time(),
+                                  cancel_requested=True, cancel_reason="user",
+                                  duration_s=None)
+            # 如果 worker 已经抢先从队列拿走，保留 cancel 标记，让它在开始执行前
+            # 看到终态并自行清理；否则这里安全清理。
+            if was_queued:
+                self._cleanup_tracking(job_id)
+            return {"id": job_id, "status": "cancelled"}
+
+        if sch.job_device(job) == "gpu":
+            # 远端 kernel 无法中断：接受取消，但只能等它自己结束/超时。
+            self.store.update_job(job_id, status="cancelling", cancel_requested=True,
+                                  cancel_reason="user")
+            return {"id": job_id, "status": "cancelling"}
+
+        with self._lock:
+            proc = self._procs.get(job_id)
+        if proc is not None:
+            try:
+                import cpu_runner
+
+                cpu_runner.terminate_group(proc)
+            except Exception:  # noqa: BLE001
+                pass
+        self._mark_cancelled(job_id)
+        return {"id": job_id, "status": "cancelled"}
+
+    def job_detail(self, job_id: str) -> dict[str, Any]:
+        job = self.store.find_job(job_id)
+        if not job:
+            raise NotFoundError(f"没有这个任务：{job_id}", "unknown_job")
+        out = dict(job)
+        out["device"] = sch.job_device(out)
+        out["executor"] = out.get("executor") or (
+            "local" if out["device"] == "cpu" else "colab")
+        out["source"] = out.get("source") or {"kind": "script", "name": out.get("script")}
+        out.setdefault("timed_out", False)
+        out.setdefault("cancel_requested", False)
+        out.setdefault("cancel_reason", None)
+        out["tail"] = str(out.get("tail") or "")[-2000:]
+        if out.get("started"):
+            out["duration_s"] = round((out.get("finished") or time.time()) - out["started"], 3)
+        else:
+            out["duration_s"] = out.get("duration_s")
+        art = self._artifact_meta(out.get("artifact"))
+        out["artifact"] = art
+        out["artifact_size"] = art["size"] if art else None
+        if out["device"] == "gpu":
+            out["candidates"] = out.get("candidates") or []
+        else:
+            out["candidates"] = []
+        return out
+
+    def job_list(self, *, limit: int = 20, device: str | None = None,
+                 status: str | None = None) -> dict[str, Any]:
+        if not isinstance(limit, int) or not (1 <= limit <= sch.MAX_JOBS):
+            raise ApiError("limit 必须是 1..200 的整数", "bad_query")
+        if device is not None and device not in DEVICES:
+            raise ApiError("device 只能是 cpu 或 gpu", "bad_query")
+        valid_status = {"queued", "running", "cancelling", "cancelled", "ok", "failed", "no_account"}
+        if status is not None and status not in valid_status:
+            raise ApiError("status 不合法", "bad_query")
+        rows = self.store.jobs(limit=sch.MAX_JOBS, device=device, status=status)
+        return {"jobs": rows[:limit], "total": len(rows)}
+
+    @staticmethod
+    def _artifact_meta(raw: Any) -> dict[str, Any] | None:
+        if not raw:
+            return None
+        try:
+            path = Path(str(raw)).resolve()
+            if not path.is_relative_to(RESULTS_DIR.resolve()):
+                return None
+            if path.is_symlink() or not path.is_file():
+                return None
+            st = path.stat()
+        except (OSError, ValueError):
+            return None
+        return {"name": path.name, "size": st.st_size, "content_type": "application/json"}
+
+    def artifact_file(self, job_id: str) -> tuple[str, bytes]:
+        job = self.store.find_job(job_id)
+        if not job:
+            raise NotFoundError(f"没有这个任务：{job_id}", "unknown_job")
+        raw = job.get("artifact")
+        if not raw:
+            raise NotFoundError(f"任务 {job_id} 没有产物", "no_artifact")
+        try:
+            path = Path(str(raw)).resolve()
+            if not path.is_relative_to(RESULTS_DIR.resolve()):
+                raise ValueError("outside results")
+            if path.is_symlink() or not path.is_file():
+                raise FileNotFoundError
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except (OSError, ValueError):
+            raise NotFoundError("产物不存在或已被删除", "artifact_gone") from None
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(MAX_ARTIFACT_BYTES + 1)
+        if len(data) > MAX_ARTIFACT_BYTES:
+            raise NotFoundError("产物超过大小上限", "artifact_gone")
+        return path.name, data
+
+    # —— 上传 ——
+
+    def _upload_keep_ids(self) -> list[str]:
+        keep: list[str] = []
+        for job in self.store.jobs(limit=sch.MAX_JOBS):
+            if job.get("status") not in ACTIVE_STATUSES:
+                continue
+            source = job.get("source") or {}
+            if source.get("kind") == "upload" and source.get("upload_id"):
+                keep.append(str(source["upload_id"]))
+        return keep
+
+    def upload_code(self, filename: str, code: Any = None,
+                    code_b64: Any = None) -> dict[str, Any]:
+        if not self.allow_upload:
+            raise ForbiddenError("上传功能已被 --no-upload 关闭", "upload_disabled")
+        upload_store.validate_filename(filename)
+        if code_b64 is not None and code is None:
+            if not isinstance(code_b64, str):
+                raise ApiError("code_b64 必须是字符串", "bad_request")
+            try:
+                code = base64.b64decode(code_b64.encode(), validate=True).decode("utf-8")
+            except (binascii.Error, ValueError, UnicodeDecodeError):
+                raise ApiError("code_b64 不是合法的 UTF-8 base64", "bad_request") from None
+        if not isinstance(code, str):
+            raise ApiError("缺少 code 或 code_b64", "bad_request")
+        raw_size = len(code.encode("utf-8"))
+        if raw_size > self.max_upload_bytes:
+            raise upload_store.UploadError(
+                f"代码超过上限 {self.max_upload_bytes} 字节", "upload_too_large")
+        self.uploads.gc(budget_bytes=self.upload_budget_bytes, ttl_days=self.upload_ttl_days,
+                        keep_ids=self._upload_keep_ids())
+        if self.uploads.used_bytes() + raw_size > self.upload_budget_bytes:
+            raise upload_store.UploadError(
+                f"上传预算已满（上限 {self.upload_budget_bytes} 字节）", "upload_budget_exceeded")
+        return self.uploads.save(filename, code, max_bytes=self.max_upload_bytes)
+
+    def list_uploads(self, *, limit: int = 50) -> dict[str, Any]:
+        if not isinstance(limit, int) or not (1 <= limit <= 200):
+            raise ApiError("limit 必须是 1..200 的整数", "bad_query")
+        return {"uploads": self.uploads.list(limit=limit),
+                "budget_bytes": self.upload_budget_bytes,
+                "used_bytes": self.uploads.used_bytes()}
+
+    def upload_detail(self, upload_id: str) -> dict[str, Any]:
+        meta = self.uploads.get(upload_id)
+        if not meta:
+            raise NotFoundError(f"没有这个上传：{upload_id}", "unknown_upload")
+        text = self.uploads.read_source(upload_id) or ""
+        used_by = [job["id"] for job in self.store.jobs(limit=sch.MAX_JOBS)
+                   if (job.get("source") or {}).get("kind") == "upload"
+                   and (job.get("source") or {}).get("upload_id") == upload_id]
+        out = dict(meta)
+        out["preview"] = _scrub(text[:4096])
+        out["used_by"] = used_by
+        return out
+
+    def delete_upload(self, upload_id: str) -> bool:
+        if not self.uploads.get(upload_id):
+            raise NotFoundError(f"没有这个上传：{upload_id}", "unknown_upload")
+        if upload_store.UploadStore.referenced(upload_id, self.store.jobs(limit=sch.MAX_JOBS)):
+            raise ConflictError(f"上传仍在被未结束的任务引用：{upload_id}", "upload_in_use")
+        return self.uploads.delete(upload_id)
 
 
 # ── HTTP ────────────────────────────────────────────────────────────────────
@@ -495,17 +1137,31 @@ class Handler(BaseHTTPRequestHandler):
 
     # —— 工具 ——
 
-    def _body(self) -> dict[str, Any]:
+    def _body(self, max_bytes: int | None = None) -> dict[str, Any]:
+        limit = MAX_BODY_BYTES if max_bytes is None else int(max_bytes)
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY_BYTES:
-            raise BodyTooLarge(f"请求体超过 {MAX_BODY_BYTES} 字节")
+        if length < 0:
+            raise ValueError("Content-Length 不能为负")
+        if length > limit:
+            self.close_connection = True
+            raise BodyTooLarge(f"请求体超过 {limit} 字节")
         if not length:
             return {}
         raw = self.rfile.read(length)
         try:
-            return json.loads(raw)
+            data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ValueError(f"请求体不是合法 JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return data
+
+    def _request_id(self) -> str:
+        rid = getattr(self, "_rid", None)
+        if not rid:
+            rid = uuid.uuid4().hex[:8]
+            self._rid = rid
+        return rid
 
     def _cookie_session(self) -> str | None:
         raw = self.headers.get("Cookie")
@@ -563,6 +1219,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Request-Id", self._request_id())
         for k, v in self._sec_headers().items():
             self.send_header(k, v)
         for k, v in (extra_headers or {}).items():
@@ -570,6 +1227,23 @@ class Handler(BaseHTTPRequestHandler):
         pending = getattr(self, "_pending_cookie", None)
         if pending and not (extra_headers or {}).get("Set-Cookie"):
             self.send_header("Set-Cookie", pending)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json_error(self, code: int, error_code: str, message: str,
+                    extra_headers: dict[str, str] | None = None) -> None:
+        self._json(code, {"error": message, "error_code": error_code,
+                          "request_id": self._request_id()}, extra_headers)
+
+    def _bytes(self, code: int, data: bytes, headers: dict[str, str]) -> None:
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Request-Id", self._request_id())
+        for k, v in self._sec_headers().items():
+            self.send_header(k, v)
+        for k, v in headers.items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -598,8 +1272,39 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         self._dispatch("DELETE")
 
+    def do_PUT(self) -> None:  # noqa: N802
+        self._method_not_allowed()
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._method_not_allowed()
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._method_not_allowed()
+
+    def _method_not_allowed(self) -> None:
+        self._rid = uuid.uuid4().hex[:8]
+        self.close_connection = True
+        return self._json_error(405, "method_not_allowed",
+                                f"不支持的方法：{self.command}",
+                                {"Allow": "GET, POST, DELETE"})
+
+    @staticmethod
+    def _query_int(query: dict[str, list[str]], name: str, default: int,
+                   lo: int, hi: int) -> int:
+        raw = (query.get(name) or [str(default)])[0]
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise ApiError(f"{name} 必须是整数", "bad_query") from None
+        if not (lo <= value <= hi):
+            raise ApiError(f"{name} 必须在 {lo}..{hi} 之间", "bad_query")
+        return value
+
     def _dispatch(self, method: str) -> None:
-        path = self.path.partition("?")[0]
+        self._rid = uuid.uuid4().hex[:8]
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
         try:
             if method == "GET" and path in ("/", "/index.html"):
                 return self._html(200, (HARNESS_DIR / "admin_ui.html").read_text())
@@ -615,12 +1320,12 @@ class Handler(BaseHTTPRequestHandler):
             if state != "ok":
                 if state in ("idle", "expired"):
                     self.app.audit("session_rejected", state=state, ip=self.client_ip())
-                    return self._json(401, {"error": "会话已失效，请重新登录"})
-                return self._json(401, {"error": "未登录"})
+                    return self._json_error(401, "session_invalid", "会话已失效，请重新登录")
+                return self._json_error(401, "unauthenticated", "未登录")
             new_cookie = self._renew_cookie(session)
             if method in ("POST", "DELETE") and self.headers.get(CSRF_HEADER) != "1":
                 self.app.audit("csrf_rejected", path=path, ip=self.client_ip())
-                return self._json(403, {"error": f"缺少 {CSRF_HEADER} 请求头"})
+                return self._json_error(403, "csrf_missing", f"缺少 {CSRF_HEADER} 请求头")
             self._pending_cookie = new_cookie
 
             if method == "GET" and path == "/api/overview":
@@ -636,21 +1341,96 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("redirect_url", ""), body.get("slug", ""), body.get("email", ""))
                 self.app.audit("account_add", slug=out["slug"], ip=self.client_ip())
                 return self._json(200, out)
+
+            # —— 上传 ——
+            if method == "POST" and path == "/api/uploads":
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype != "application/json":
+                    return self._json_error(415, "unsupported_media_type",
+                                            "Content-Type 必须是 application/json")
+                max_body = self.app.max_upload_bytes * 4 + 8192
+                body = self._body(max_bytes=max_body)
+                meta = self.app.upload_code(body.get("filename", ""),
+                                            body.get("code"), body.get("code_b64"))
+                self.app.audit("upload_add", upload=meta["id"], filename=meta["filename"],
+                               size=meta["size"], ip=self.client_ip())
+                return self._json(201, meta)
+            if method == "GET" and path == "/api/uploads":
+                limit = self._query_int(query, "limit", 50, 1, 200)
+                return self._json(200, self.app.list_uploads(limit=limit))
+
+            m = re.fullmatch(r"/api/uploads/([0-9a-f]{12})", path)
+            if m and method == "GET":
+                return self._json(200, self.app.upload_detail(m.group(1)))
+            if m and method == "DELETE":
+                ok = self.app.delete_upload(m.group(1))
+                self.app.audit("upload_delete", upload=m.group(1), ip=self.client_ip())
+                return self._json(200, {"ok": ok})
+
+            # —— 任务 ——
+            if method == "GET" and path == "/api/jobs":
+                limit = self._query_int(query, "limit", 20, 1, sch.MAX_JOBS)
+                device = (query.get("device") or [None])[0]
+                status = (query.get("status") or [None])[0]
+                return self._json(200, self.app.job_list(limit=limit, device=device,
+                                                         status=status))
             if method == "POST" and path == "/api/jobs":
                 body = self._body()
                 argv = body.get("argv") or []
                 if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
-                    raise ValueError("argv 必须是字符串数组")
-                job = self.app.submit_job(body.get("script", ""), argv)
-                self.app.audit("job_submit", job=job["id"], script=job["script"], ip=self.client_ip())
+                    raise ApiError("argv 必须是字符串数组", "invalid_argv")
+                device = body.get("device") or "gpu"
+                script = body.get("script")
+                upload_id = body.get("upload_id")
+                source = body.get("source")
+                if source is not None:
+                    if not isinstance(source, dict):
+                        raise ApiError("source 必须是对象", "bad_source")
+                    kind = source.get("kind")
+                    if kind == "script":
+                        script = source.get("script") or source.get("name")
+                        upload_id = None
+                    elif kind == "upload":
+                        upload_id = source.get("upload_id")
+                        if not upload_id:
+                            raise ApiError("source.kind=upload 时必须给 upload_id",
+                                           "unknown_upload")
+                    else:
+                        raise ApiError("source.kind 只能是 script 或 upload", "bad_source")
+                job = self.app.submit_job(script, argv, device=str(device),
+                                          upload_id=str(upload_id) if upload_id else None,
+                                          timeout_s=body.get("timeout_s"))
+                self.app.audit("job_submit", job=job["id"], device=job["device"],
+                               source=job["source"], ip=self.client_ip())
                 return self._json(200, job)
 
+            m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/artifact", path)
+            if m and method == "GET":
+                name, data = self.app.artifact_file(m.group(1))
+                return self._bytes(200, data, {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": f'attachment; filename="{name}"',
+                })
+            m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/cancel", path)
+            if m and method == "POST":
+                out = self.app.cancel_job(m.group(1))
+                self.app.audit("job_cancel", job=m.group(1), result=out["status"],
+                               ip=self.client_ip())
+                return self._json(200, out)
+            m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})", path)
+            if m and method == "GET":
+                return self._json(200, self.app.job_detail(m.group(1)))
+
+            # —— 账号 ——
             m = re.fullmatch(r"/api/accounts/([a-z0-9_-]{1,32})/toggle", path)
             if m and method == "POST":
                 enabled = bool(self._body().get("enabled", True))
                 ok = self.app.toggle_account(m.group(1), enabled)
                 self.app.audit("account_toggle", slug=m.group(1), enabled=enabled, ip=self.client_ip())
-                return self._json(200 if ok else 404, {"ok": ok})
+                if not ok:
+                    return self._json_error(404, "unknown_account",
+                                            f"没有这个账号：{m.group(1)}")
+                return self._json(200, {"ok": True})
 
             m = re.fullmatch(r"/api/accounts/([a-z0-9_-]{1,32})/test", path)
             if m and method == "POST":
@@ -659,22 +1439,38 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/accounts/([a-z0-9_-]{1,32})/reset", path)
             if m and method == "POST":
                 ok = self.app.reset_account(m.group(1))
-                return self._json(200 if ok else 404, {"ok": ok})
+                if not ok:
+                    return self._json_error(404, "unknown_account",
+                                            f"没有这个账号：{m.group(1)}")
+                return self._json(200, {"ok": True})
 
             m = re.fullmatch(r"/api/accounts/([a-z0-9_-]{1,32})", path)
             if m and method == "DELETE":
                 ok = self.app.remove_account(m.group(1))
                 self.app.audit("account_delete", slug=m.group(1), ip=self.client_ip())
-                return self._json(200 if ok else 404, {"ok": ok})
+                if not ok:
+                    return self._json_error(404, "unknown_account",
+                                            f"没有这个账号：{m.group(1)}")
+                return self._json(200, {"ok": True})
 
-            return self._json(404, {"error": f"没有这个接口：{method} {path}"})
+            return self._json_error(404, "not_found", f"没有这个接口：{method} {path}")
         except BodyTooLarge as exc:
             self.app.audit("body_too_large", path=path, ip=self.client_ip())
-            return self._json(413, {"error": str(exc)})
+            return self._json_error(413, "body_too_large", str(exc))
+        except ApiError as exc:
+            return self._json_error(_status_for(exc), _error_code_for(exc), str(exc))
+        except ConflictError as exc:
+            return self._json_error(409, _error_code_for(exc), str(exc))
+        except PermissionError as exc:
+            return self._json_error(403, _error_code_for(exc), str(exc))
+        except LookupError as exc:
+            return self._json_error(404, _error_code_for(exc), str(exc))
         except ValueError as exc:
-            return self._json(400, {"error": str(exc)})
+            return self._json_error(400, _error_code_for(exc), str(exc))
         except Exception as exc:  # noqa: BLE001
-            return self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            self.app.audit("server_error", request_id=self._request_id(), path=path,
+                           error=f"{type(exc).__name__}: {exc}"[:500], ip=self.client_ip())
+            return self._json_error(500, "internal", "服务器内部错误，请把 request_id 提供给管理员")
 
     def _cookie_attrs(self) -> str:
         secure = "; Secure" if self.is_secure() else ""
@@ -691,20 +1487,21 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_ip()
         if not self.app.login_allowed(ip):
             self.app.audit("login_locked", ip=ip)
-            return self._json(429, {"error": "失败次数过多，稍后再试"})
+            return self._json_error(429, "login_locked", "失败次数过多，稍后再试")
         try:
             password = str(self._body().get("password", ""))
         except BodyTooLarge as exc:
-            self.app.audit("body_too_large", path=path, ip=self.client_ip())
-            return self._json(413, {"error": str(exc)})
+            self.app.audit("body_too_large", path="/api/login", ip=self.client_ip())
+            return self._json_error(413, "body_too_large", str(exc))
         except ValueError as exc:
-            return self._json(400, {"error": str(exc)})
+            return self._json_error(400, "bad_request", str(exc))
         if not self.app.auth.has_password():
-            return self._json(409, {"error": "还没有设置口令，先在服务器上跑 --set-password"})
+            return self._json_error(409, "password_not_set",
+                                    "还没有设置口令，先在服务器上跑 --set-password")
         if not self.app.auth.verify_password(password):
             self.app.note_login(ip, False)
             self.app.audit("login_fail", ip=ip)
-            return self._json(401, {"error": "口令不对"})
+            return self._json_error(401, "bad_password", "口令不对")
         self.app.note_login(ip, True)
         self.app.audit("login_ok", ip=ip)
         cookie = f"{SESSION_COOKIE}={self.app.auth.issue()}; {self._cookie_attrs()}"
@@ -727,6 +1524,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-interval", type=float, default=sch.DEFAULT_MIN_INTERVAL_S)
     ap.add_argument("--job-timeout", type=int, default=900)
     ap.add_argument("--accelerator", default="T4")
+    ap.add_argument("--cpu-workers", type=int, default=DEFAULT_CPU_WORKERS,
+                    help="本地 CPU 并发 worker 数（1..8，默认 1；小机器别开多）")
+    ap.add_argument("--cpu-timeout", type=int, default=DEFAULT_CPU_TIMEOUT,
+                    help="CPU 任务超时秒数（到点 SIGTERM/SIGKILL 进程组）")
+    ap.add_argument("--max-upload-bytes", type=int, default=MAX_UPLOAD_BYTES,
+                    help=f"单个上传代码上限（默认 {MAX_UPLOAD_BYTES}，硬上限 {MAX_UPLOAD_BYTES_HARD}）")
+    ap.add_argument("--upload-budget-bytes", type=int, default=DEFAULT_UPLOAD_BUDGET_BYTES,
+                    help="上传总预算字节数（默认 32 MiB，超出剪最旧）")
+    ap.add_argument("--upload-ttl-days", type=float, default=DEFAULT_UPLOAD_TTL_DAYS,
+                    help="上传保留天数（默认 30 天）")
+    ap.add_argument("--allow-upload", dest="allow_upload", action="store_true", default=True,
+                    help="允许管理员上传代码（默认开启）")
+    ap.add_argument("--no-upload", dest="allow_upload", action="store_false",
+                    help="总开关：关闭代码上传与上传任务")
+    ap.add_argument("--cpu-mem-bytes", type=int, default=DEFAULT_CPU_MEM_BYTES,
+                    help="CPU 子进程 RLIMIT_AS（默认 1 GiB；不要超过宿主可用内存）")
+    ap.add_argument("--cpu-fsize-bytes", type=int, default=DEFAULT_CPU_FSIZE_BYTES,
+                    help="CPU 子进程 RLIMIT_FSIZE（默认 256 MiB）")
+    ap.add_argument("--cpu-work-root", default=None,
+                    help="CPU 临时工作目录根（默认 <config>/work）")
+    ap.add_argument("--keep-workdir", action="store_true",
+                    help="调试用：任务结束后保留 CPU 工作目录")
     ap.add_argument("--trust-proxy", action="store_true",
                     help="信任 CF-Connecting-IP / X-Forwarded-For（挂在 Cloudflare 后面时开）")
     ap.add_argument("--secure-cookie", action="store_true",
@@ -771,7 +1590,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     app = App(vault=vault, min_interval_s=args.min_interval,
-              job_timeout=args.job_timeout, accelerator=args.accelerator)
+              job_timeout=args.job_timeout, accelerator=args.accelerator,
+              cpu_workers=args.cpu_workers, cpu_timeout=args.cpu_timeout,
+              max_upload_bytes=args.max_upload_bytes,
+              upload_budget_bytes=args.upload_budget_bytes,
+              upload_ttl_days=args.upload_ttl_days,
+              allow_upload=args.allow_upload,
+              cpu_mem_bytes=args.cpu_mem_bytes,
+              cpu_fsize_bytes=args.cpu_fsize_bytes,
+              cpu_work_root=args.cpu_work_root,
+              keep_workdir=args.keep_workdir)
     if not app.auth.has_password():
         print("还没有管理员口令：先跑 `python3 harness/admin_app.py --set-password`")
         return 2
@@ -779,6 +1607,10 @@ def main(argv: list[str] | None = None) -> int:
     httpd = make_server(args.host, args.port, app, trust_proxy=args.trust_proxy,
                         force_secure_cookie=args.secure_cookie)
     print(f"管理员后台: http://{args.host}:{args.port}   (Ctrl-C 退出)")
+    print(f"CPU 池: {app.cpu_workers} worker · 超时 {app.cpu_timeout}s · "
+          f"工作目录 {app.cpu_work_root}")
+    print(f"上传: {'开启' if app.allow_upload else '关闭'} · 单文件 {app.max_upload_bytes} 字节 · "
+          f"预算 {app.upload_budget_bytes} 字节 · 保留 {app.upload_ttl_days:g} 天")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

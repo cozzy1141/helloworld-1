@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 COLAB_WEB = "https://colab.research.google.com"
+MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 
 WRAP_TEMPLATE = """\
 import sys, traceback
@@ -41,13 +42,24 @@ print("__PI_EXIT__", rc)
 """
 
 
+def wrap_source(src: str, name: str, argv: list[str]) -> str:
+    """把一段源码包装成远端可 exec 的代码。上传/内置脚本都走这里。"""
+    return WRAP_TEMPLATE.format(src=src, name=name, argv=argv)
+
+
 def wrap_script(path: str | Path, argv: list[str]) -> str:
     p = Path(path)
-    return WRAP_TEMPLATE.format(src=p.read_text(), name=p.name, argv=argv)
+    return wrap_source(p.read_text(), p.name, argv)
 
 
-def run_code(token: str, code: str, accelerator: str = "T4", timeout: int = 900) -> dict[str, Any]:
-    """分配 → 执行 → 释放。异常也会走 finally 释放。"""
+def run_code(token: str, code: str, accelerator: str = "T4", timeout: int = 900,
+             abort: Any = None) -> dict[str, Any]:
+    """分配 → 执行 → 释放。异常也会走 finally 释放。
+
+    `abort` 只为把“用户已请求取消”传给调用方；mcp 的 execute_code 是阻塞调用、
+    没有 cancel API，所以这里**不能**真正中断远端 kernel。GPU 取消因此在 API 上
+    表现为 `cancelling → cancelled`，不是立即停。
+    """
     from mcp_server_colab_exec import colab_runtime as cr
 
     assignment = cr.allocate_runtime(token, accelerator)
@@ -70,7 +82,7 @@ def run_code(token: str, code: str, accelerator: str = "T4", timeout: int = 900)
     }
 
 
-def extract(result: dict[str, Any]) -> dict[str, Any]:
+def extract(result: dict[str, Any], max_artifact_bytes: int = MAX_ARTIFACT_BYTES) -> dict[str, Any]:
     """从执行结果里拆出 (远端退出码, 产物 JSON, 输出尾巴)。"""
     out = result.get("stdout") or ""
     m = re.search(r"^__PI_EXIT__ (\d+)$", out, re.M)
@@ -78,10 +90,14 @@ def extract(result: dict[str, Any]) -> dict[str, Any]:
     art = re.search(r"^__PI_ARTIFACT__ ([^\n]+)\n(.*?)\n__PI_ARTIFACT_END__", out, re.M | re.S)
     payload = None
     if art:
-        try:
-            payload = json.loads(art.group(2))
-        except json.JSONDecodeError:
-            payload = {"_unparsed": art.group(2)[:2000]}
+        body = art.group(2)
+        if len(body.encode("utf-8")) > max_artifact_bytes:
+            payload = {"_truncated": True, "_unparsed": body[:2000]}
+        else:
+            try:
+                payload = json.loads(body)
+            except json.JSONDecodeError:
+                payload = {"_unparsed": body[:2000]}
     return {"rc": rc, "artifact": payload, "tail": out[-2000:]}
 
 
