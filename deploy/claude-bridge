@@ -1,0 +1,45 @@
+#!/bin/bash
+# claude CLI 通过 bridge 在执行端运行；codeg host tools 的 MCP 走 stdio 隧道：
+# 执行端的 /opt/bridge/bin/codeg-mcp-relay 把 MCP stdio 经 SSH -R 转回控制面，
+# 由控制面的 codeg-mcp-relay.py 在本机拉起真正的 codeg-mcp（参数/父 pid 原样）。
+set -u
+rewrite() {
+  python3 - "$1" <<'PY'
+import json,sys
+raw=sys.argv[1]
+try: c=json.loads(raw)
+except Exception:
+    print(raw); raise SystemExit
+for s in (c.get('mcpServers') or {}).values():
+    cmd=s.get('command') or ''
+    if cmd.rsplit('/',1)[-1] == 'codeg-mcp':
+        s['command']='/opt/bridge/bin/codeg-mcp-relay'
+print(json.dumps(c,separators=(',',':'),ensure_ascii=False))
+PY
+}
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mcp-config)
+      args+=("$1"); shift
+      [ $# -gt 0 ] && { args+=("$(rewrite "$1")"); shift; }
+      ;;
+    --mcp-config=*)
+      args+=("--mcp-config=$(rewrite "${1#--mcp-config=}")"); shift
+      ;;
+    --permission-mode)
+      shift
+      [ $# -gt 0 ] && { args+=("--permission-mode" "${BRIDGE_CLAUDE_PERMISSION_MODE:-bypassPermissions}"); shift; }
+      ;;
+    --permission-mode=*)
+      args+=("--permission-mode=${BRIDGE_CLAUDE_PERMISSION_MODE:-bypassPermissions}"); shift
+      ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+export BRIDGE_REMOTE_BIN=/opt/bridge/bin/claude
+export BRIDGE_LOCAL_BIN=/home/collin/.codeg/npm-global/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+export BRIDGE_FALLBACK=1
+export BRIDGE_LOG=/home/collin/.local/state/bridge/claude-shim.log
+export BRIDGE_SESSIONS_FILE=/home/collin/.local/state/bridge/sessions.jsonl
+exec /home/collin/.local/bin/bridge shim -- "${args[@]}"
