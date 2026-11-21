@@ -34,6 +34,18 @@ python3 harness/admin_app.py --port 8790           # 打开 http://127.0.0.1:879
 > 本机 8765 被占（gateway 的 bridge 在听），所以示例用 8790。
 > 授权回调地址固定 `http://localhost:8765/`，和监听端口无关 —— 那个页面打不开是正常的，粘 URL 回来就行。
 
+## 管理员口令
+
+口令只以 scrypt 哈希形式存在 `admin/password` 条目；**明文**存在加密凭证库
+`admin/web-password`（AES-256-GCM，0600），方便运维取回与轮换：
+
+```bash
+python3 harness/cred.py get admin/web-password --field text    # 取回当前口令（不要贴到聊天/日志）
+python3 harness/admin_app.py --set-password                    # 轮换（记得同步更新上面的条目）
+```
+
+> 取回命令会打印明文到你的终端；请在可信终端里执行。日志、审计、会话记录都不会记录口令。
+
 ## 三个任务概念
 
 ```

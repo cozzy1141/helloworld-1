@@ -7,20 +7,24 @@
 
 | 域名 | 状态 |
 |---|---|
-| `colab.uglycat.cc` | ✅ 已上线（HTTP 200，HSTS + CSP 生效） |
-| `colab.stickland.top` | ⏸ 服务端已配好，**卡在 DNS** |
+| `colab.uglycat.cc` | ✅ 已上线（HTTP 200，HSTS + CSP 生效），保留可用 |
+| `colab.stickland.top` | ✅ 已上线（DNS CNAME 已建，Cloudflare 边缘 200），**新域名为主** |
 
-`stickland.top` 和 `uglycat.cc` 用的是**同一对 Cloudflare 名称服务器**（`marek.ns` + `rihana.ns`），
-说明两个域在同一个账号下；但这份 API 令牌的 **Zone Resources 只包含 `uglycat.cc`**，
-所以 `/zones` 只返回一个域，DNS 记录写不了。补齐只需二选一：
+> 注：控制面本机使用内网 resolver `100.125.1.250`，新记录刚建时可能仍返回 NXDOMAIN
+> （负缓存）。用 `dig +short @1.1.1.1 colab.stickland.top` 或
+> `curl --resolve colab.stickland.top:443:<CF_IP> https://colab.stickland.top/` 验证边缘；
+> 等负缓存过期后 `getent hosts` 即恢复。
 
-1. **改令牌**（推荐）：Cloudflare 面板 → My Profile → API Tokens → 编辑该令牌 →
-   Zone Resources → Include → Specific zone → `stickland.top`。然后
-   `python3 harness/deploy_cf.py apply --hostname colab.uglycat.cc --hostname colab.stickland.top`
-2. **手建记录**：面板 → `stickland.top` → DNS → 添加
-   `CNAME  colab  →  d84c7983-813a-4e76-81d1-14bb0acf2407.cfargotunnel.com`（代理开启）。
+两个域在同一个 Cloudflare 账号下，令牌已包含 `stickland.top` 的 Zone Resources。
+迁移命令（**必须一次传两个 hostname**，只传新域名会把 uglycat 从 ingress 删掉）：
 
-两种方式做完，服务端已经就绪，无需重启（tunnel ingress 里两条 hostname 都在）。
+```bash
+python3 harness/deploy_cf.py apply --hostname colab.uglycat.cc --hostname colab.stickland.top
+python3 harness/deploy_cf.py status --hostname colab.uglycat.cc --hostname colab.stickland.top
+```
+
+已完成：ingress 两条 hostname 都指向 `http://127.0.0.1:8790`；`colab.stickland.top`
+的 proxied CNAME 已建立；旧域名保留可用。Tunnel 是远端管理配置，下发后无需重启。
 
 ## 起停
 
@@ -45,7 +49,7 @@ python3 harness/deploy_cf.py run                                        # 前台
 |---|---|
 | Tunnel | `colab-lab` / `d84c7983-813a-4e76-81d1-14bb0acf2407`（远端管理，ingress 由 API 下发） |
 | ingress | `colab.uglycat.cc`、`colab.stickland.top` → `http://127.0.0.1:8790`，兜底 `404` |
-| DNS | `CNAME colab.uglycat.cc` → `d84c7983-….cfargotunnel.com`，proxied |
+| DNS | `CNAME colab.uglycat.cc` / `colab.stickland.top` → `d84c7983-….cfargotunnel.com`，proxied |
 
 令牌存在凭证库 `cloudflare/api-token`（AES-GCM），脚本**只从仓库取**，不接受命令行参数。
 **这个令牌在聊天里明文出现过，用完请到面板轮换。**
@@ -93,7 +97,7 @@ python3 harness/deploy_cf.py run                                        # 前台
 | 场景 | 做法 |
 |---|---|
 | 看谁在敲门 | `tail -f ~/.config/colab-lab/audit.jsonl` |
-| 换口令 | `python3 harness/admin_app.py --set-password` |
+| 换口令 | `python3 harness/admin_app.py --set-password`；明文存于凭证库 `admin/web-password`，用 `python3 harness/cred.py get admin/web-password --field text` 取回 |
 | 隧道掉线 | `grep -E "ERR|Registered tunnel connection" /tmp/cloudflared.log`；`run_lab.sh` 会重启它 |
 | 想临时关公网 | `pkill -f "[c]loudflared tunnel --no-autoupdate --metrics"`，本机 8790 仍可用 |
 | 彻底下线 | 删 DNS 记录 + `DELETE /accounts/<acc>/cfd_tunnel/<id>`；本机删 `~/.config/colab-lab` |
