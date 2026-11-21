@@ -281,20 +281,64 @@ BRIDGE_RELAY_IMAGE=bridge-relay:2.0.0 \
 
 ---
 
-## 6. 扩展执行端镜像
+## 6. 执行端必须自带 agent 运行时（否则会静默故障）
 
-镜像只带 bridge 守护进程和最小工具集。需要 node/python/pi/claude 时：
+镜像只带 bridge 守护进程和最小工具集。**会话模式的执行端必须能真正 fork agent**，
+否则会出现最恶劣的一类故障：`serve` 正常挂载、`/v1/health` 也 ok，客户端直到
+`start_session` 才拿到 `fork/exec ...: no such file or directory`，整条 ACP 会话退出
+（2026-11-22 事故即此，见 `docs/postmortem-2026-11-22-executor-start-failed.md`）。
+
+两道闸：
+
+1. **启动预检**：`BRIDGE_PREFLIGHT_BINS` 声明本执行端承诺能跑的运行时，缺一个就
+   拒绝以 session 模式挂载（进程退出、健康检查失败），而不是挂着吸引流量。
+
+   ```bash
+   # executor.env，逗号分隔，可用绝对路径
+   BRIDGE_PREFLIGHT_BINS=pi,/opt/bridge/bin/claude
+   ```
+
+   确实只想做 exec 执行端（不接会话）时显式关掉会话：`BRIDGE_SESSION=false`。
+
+2. **控制面 fail-open**：远端在“起进程”阶段就失败时，shim 用 agentwrap 透传的
+   `BRIDGE_FALLBACK_ARGS`（原始 argv）本地重跑，不再把会话打死。前提是 `BRIDGE_FALLBACK=1`
+   （默认）。
+
+### 把宿主工具链挂进容器
+
+alpine 的 musl 与 `claude-real` / Node SEA 这类 **glibc 预编译二进制不兼容**。
+直接挂宿主 `/opt/bridge/bin` 通常能列目录、但一执行就 `not found`。可行路线：
 
 ```dockerfile
+# A. 换 glibc 基底（推荐，和宿主同 ABI）
+FROM debian:bookworm-slim
+COPY --from=bridge-executor:2.0.0 /usr/local/bin/bridge /usr/local/bin/bridge
+COPY --from=bridge-executor:2.0.0 /usr/local/bin/entrypoint /usr/local/bin/entrypoint
+COPY --from=bridge-executor:2.0.0 /usr/local/bin/healthcheck /usr/local/bin/healthcheck
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata bash git curl \
+    && rm -rf /var/lib/apt/lists/*
+# node/pi/claude 按宿主版本安装或挂载
+```
+
+```dockerfile
+# B. 留在 alpine，装 gcompat 后挂宿主二进制
 FROM bridge-executor:2.0.0
 USER root
-RUN apk add --no-cache nodejs npm python3 py3-pip
-# 或者把宿主已有的 pi/claude 二进制与配置挂载/复制进来
+RUN apk add --no-cache gcompat libstdc++ nodejs npm python3
 USER bridge
 ```
 
-也可以把工具链放在宿主目录，通过 `BRIDGE_WORKSPACE` 挂载进 `/work`，再用
-`BRIDGE_ENV_PASSTHROUGH` 透传必要的环境变量。
+```yaml
+# compose：只读挂载工具链与凭据（凭据文件别进镜像）
+volumes:
+  - /work:/work
+  - /opt/bridge/bin/claude:/opt/bridge/bin/claude:ro
+  - /opt/bridge/bin/claude-real:/opt/bridge/bin/claude-real:ro
+  - /opt/bridge/bin/claude.env:/opt/bridge/bin/claude.env:ro
+```
+
+无论走哪条路，都要先在容器里亲自跑一次 `BRIDGE_PREFLIGHT_BINS` 里的每个路径，
+再让执行端挂上隧道。
 
 ---
 

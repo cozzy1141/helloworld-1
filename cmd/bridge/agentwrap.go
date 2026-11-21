@@ -212,12 +212,20 @@ func cmdAgentWrap(args []string) {
 		remoteArgs, mode := remoteArgsFor(policy, args, logf)
 		logf.Printf("WRAP-REMOTE backend=%s remote_bin=%s mode=%s mcp=%v reason=%q",
 			dec.Backend, remoteBin, mode, hadMCP(remoteArgs), dec.Reason)
-		// 透明模式下 argv 里的 MCP 已经被改写成执行端 relay；如果远端没接上
-		// 又回落本地，本地会去执行一个不存在的 /opt/bridge/bin/codeg-mcp-relay。
-		// 所以透明模式禁止回落（宁可明确失败）；自主模式可以本地重跑。
+		// 透明模式下 argv 里的 MCP 已经被改写成执行端 relay；如果远端在"起进程"
+		// 阶段就失败（start_failed / 后端缺可执行文件）又回落本地，本地会去执行
+		// 一个不存在的 /opt/bridge/bin/codeg-mcp-relay。
+		//
+		// 但"远端坏了就把整条 ACP 会话打死"代价太大：原始 argv 就在手上，原样
+		// 带过去就能本地重跑。只有序列化失败时才退回旧的"禁止回落"语义。
 		fallback := "1"
+		var extra []string
 		if mode == "transparent" {
-			fallback = "0"
+			if b, jerr := json.Marshal(args); jerr == nil {
+				extra = append(extra, "BRIDGE_FALLBACK_ARGS="+string(b))
+			} else {
+				fallback = "0"
+			}
 		}
 		env := append(os.Environ(),
 			"BRIDGE_AGENT=claude",
@@ -226,6 +234,7 @@ func cmdAgentWrap(args []string) {
 			"BRIDGE_FALLBACK="+fallback,
 			"BRIDGE_FORCE_BACKEND="+dec.Backend,
 		)
+		env = append(env, extra...)
 		argv := append([]string{"bridge", "shim", "--"}, remoteArgs...)
 		if exe, eerr := os.Executable(); eerr == nil {
 			argv[0] = exe

@@ -32,6 +32,11 @@ RestartSec=3
 # 紧张时自动收紧。调度器仍读 cgroup 的 high/max/working，没有硬顶时退回宿主口径。
 # CPU/任务数保留硬限，避免单个执行端拖垮宿主。
 Environment=BRIDGE_CHILD_HOME=/work/.home
+
+# 会话运行时预检：在 /opt/bridge/bridge.env 里声明本执行端承诺能跑的 agent，
+# 例如 BRIDGE_PREFLIGHT_BINS=pi,/opt/bridge/bin/claude。缺任何一个就拒绝挂载，
+# 避免“健康但 start_session 必失败”的执行端继续吸走会话（2026-11-22 事故）。
+# 只做 exec 执行端时改成 -session=false，不写这个变量。
 MemoryAccounting=yes
 CPUQuota=180%
 TasksMax=512

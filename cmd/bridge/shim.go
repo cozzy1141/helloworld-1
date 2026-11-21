@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -76,6 +77,17 @@ func cmdShim(args []string) {
 	localBin := envOr("BRIDGE_LOCAL_BIN", "/usr/local/bin/pi")
 	cfgPath := envOr("BRIDGE_CONFIG", defaultConfigPath())
 	fallback := envOr("BRIDGE_FALLBACK", "1") == "1"
+	// 远端 argv 可能被改写过（例如透明模式把 MCP 换成执行端 relay）。
+	// 远端“起进程”阶段就失败时用这份原始 argv 本地重跑，才能真正 fail-open。
+	localArgs := args
+	if raw := strings.TrimSpace(os.Getenv("BRIDGE_FALLBACK_ARGS")); raw != "" {
+		if orig := parseArgvJSON(raw); len(orig) > 0 {
+			localArgs = orig
+			logf.Printf("FALLBACK-ARGS 使用原始 argv（%d 项）", len(orig))
+		} else {
+			logf.Printf("FALLBACK-ARGS 解析失败，改用当前 argv")
+		}
+	}
 
 	logf.Printf("SHIM-IN cwd=%s argv=%v cfg=%s", cwd, sanitizeArgsForLog(args), cfgPath)
 
@@ -86,7 +98,7 @@ func cmdShim(args []string) {
 		logf.event(sessionlog.KindFallback, "", "config load error", 0, true)
 		logf.event(sessionlog.KindEnd, "", "config load error", 127, true)
 		if fallback {
-			execLocal(logf, localBin, args, stdinBuf, sigCh)
+			execLocal(logf, localBin, localArgs, stdinBuf, sigCh)
 		}
 		os.Exit(127)
 	}
@@ -267,7 +279,7 @@ func cmdShim(args []string) {
 					switch dec.Mode {
 					case sched.DecisionLocal:
 						logf.Printf("SCHED-LOCAL reason=%q", dec.Reason)
-						execLocal(logf, localBin, args, stdinBuf, sigCh)
+						execLocal(logf, localBin, localArgs, stdinBuf, sigCh)
 					case sched.DecisionFail:
 						logf.Printf("SCHED-FAIL backend=%s reason=%q", dec.Backend, dec.Reason)
 						logf.event(sessionlog.KindEnd, dec.Backend, "sched: "+dec.Reason, 1, true)
@@ -302,7 +314,7 @@ func cmdShim(args []string) {
 		if pin.Backend == placement.BackendLocal {
 			// 明确要求不分流：即使远端在线也不去。这是"本会话不能离开本机"的保证。
 			logf.Printf("PLACEMENT-LOCAL 按放置规则在本地运行")
-			execLocal(logf, localBin, args, stdinBuf, sigCh)
+			execLocal(logf, localBin, localArgs, stdinBuf, sigCh)
 		}
 		if !backendConfigured(rt, pin.Backend) {
 			logf.Printf("PLACEMENT-UNKNOWN backend=%s 不在 backends.json 里", pin.Backend)
@@ -444,7 +456,7 @@ func cmdShim(args []string) {
 			_ = schedMgr.SetLocal(schedKey)
 			// execLocal 接管进程后不会回来；先闭环这条 shim 会话。
 			logf.event(sessionlog.KindEnd, "local", "remote fallback: "+res.Reason, 0, false)
-			execLocal(logf, localBin, args, stdinBuf, sigCh)
+			execLocal(logf, localBin, localArgs, stdinBuf, sigCh)
 		}
 		logf.event(sessionlog.KindEnd, b.Name, res.Reason, res.Code, res.Code != 0)
 		os.Exit(res.Code)
@@ -458,7 +470,7 @@ func cmdShim(args []string) {
 	if fallback {
 		_ = schedMgr.SetLocal(schedKey)
 		logf.event(sessionlog.KindEnd, "local", "no executor -> local", 0, false)
-		execLocal(logf, localBin, args, stdinBuf, sigCh)
+		execLocal(logf, localBin, localArgs, stdinBuf, sigCh)
 	}
 	logf.event(sessionlog.KindEnd, "", "no executor, no fallback", 1, true)
 	os.Exit(1)
@@ -816,6 +828,16 @@ func gotSignalOrNil(done <-chan struct{}, sig *os.Signal) os.Signal {
 // stdin 必须从输入日志的第 0 字节重放：分流决策（探测、推目录）期间已经收到的
 // 输入都在里面，直接把 os.Stdin 交给子进程会把这部分吞掉——表现为
 // "本地兜底后第一句话丢失"。
+// parseArgvJSON 解析 agentwrap 透传的原始 argv（JSON 数组）。格式不对就当没给，
+// 让调用方继续用当前 argv——回落路径本身不能因为一个环境变量挂掉。
+func parseArgvJSON(raw string) []string {
+	var a []string
+	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return nil
+	}
+	return a
+}
+
 func execLocal(logf *logger, bin string, args []string, in *sessionclient.Input, sigCh <-chan os.Signal) {
 	logf.Printf("FALLBACK-LOCAL bin=%s", bin)
 	cmd := exec.Command(bin, args...)
