@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
+import re
 import json
 import os
 import signal
@@ -151,10 +153,26 @@ class Mount:
         }
 
     def _contents(self, method: str, path: str, **kw):
+        """带重试的 contents API：代理偶发 500/TLS EOF 不应升级成“runtime 死了”。"""
         url = f"{self.proxy_url}/api/contents/{urllib.parse.quote(path, safe='/')}"
-        r = requests.request(method, url, headers=self._headers(), timeout=180, **kw)
-        r.raise_for_status()
-        return r.json() if r.content else {}
+        last: Exception | None = None
+        for attempt in range(4):
+            try:
+                r = requests.request(method, url, headers=self._headers(),
+                                     timeout=180, **kw)
+                if r.status_code >= 500 and attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                r.raise_for_status()
+                return r.json() if r.content else {}
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+                    requests.exceptions.SSLError) as exc:
+                last = exc
+                if attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
+        if last:
+            raise last
+        raise RuntimeError(f"contents {method} {path}: retries exhausted")
 
     def upload(self, path: str, data: bytes, mode: int = 0o600) -> None:
         body = {"type": "file", "format": "base64",
@@ -163,6 +181,14 @@ class Mount:
         # contents path 可能相对 "/" 或 "/content"，但执行端固定用 /content/.bridge。
         real = REMOTE_BASE + "/" + path.rsplit("/", 1)[-1]
         self.exec(f"import os; os.chmod({real!r}, {mode:o}); print('ok')")
+
+    def _remote_sha(self) -> str:
+        """远端 bridge 二进制的 sha256 标记；不存在时返回空（首次挂载）。"""
+        try:
+            d = self._contents("GET", self.contents_prefix + "/bridge.sha256")
+            return (d.get("content") or "").strip()
+        except Exception:  # noqa: BLE001
+            return ""
 
     def exec(self, code: str, timeout: int = 120):
         from mcp_server_colab_exec import colab_runtime as cr
@@ -190,11 +216,35 @@ class Mount:
         except Exception:  # noqa: BLE001 — 已存在
             pass
         self.upload(self.contents_prefix + "/executor.env", env, 0o600)
-        self.upload(self.contents_prefix + "/bridge",
-                    Path(self.args.binary).read_bytes(), 0o755)
+        data = Path(self.args.binary).read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        if self._remote_sha() != sha:
+            self.upload(self.contents_prefix + "/bridge", data, 0o755)
+            self.upload(self.contents_prefix + "/bridge.sha256",
+                        (sha + "\n").encode(), 0o644)
         code = f'''
-import os, subprocess, time
+import os, signal, subprocess, time
 base = {REMOTE_BASE!r}
+# 同一 runtime 上旧 serve 可能还活着：同名注册会互相踢（relay 会关掉旧隧道），
+# 旧进程随后重连再踢回来，形成永久重连战。先收掉它。
+try:
+    old = int(open(base + "/serve.pid").read().strip())
+except Exception:
+    old = 0
+if old > 0:
+    try:
+        os.kill(old, signal.SIGTERM)
+    except Exception:
+        pass
+    for _ in range(25):
+        time.sleep(0.2)
+        if not os.path.exists(f"/proc/{{old}}"):
+            break
+    else:
+        try:
+            os.kill(old, signal.SIGKILL)
+        except Exception:
+            pass
 env = {{}}
 for line in open(base + "/executor.env"):
     line = line.strip()
@@ -228,6 +278,15 @@ print("BRIDGE_PID", p.pid, "ALIVE", p.poll() is None)
             return int(out.strip().splitlines()[-1])
         except Exception:  # noqa: BLE001
             return 0
+
+    def runtime_alive(self) -> bool:
+        """代理还能应答就说明 runtime 没死；只是 serve/relay 链路的问题。"""
+        try:
+            r = requests.get(f"{self.proxy_url}/api/contents/",
+                             headers=self._headers(), timeout=8)
+            return r.status_code < 500
+        except Exception:  # noqa: BLE001
+            return False
 
     def serve_alive(self) -> bool:
         if self.serve_pid <= 0:
@@ -300,16 +359,63 @@ def _read_pid(path: Path) -> int:
         return 0
 
 
-def ensure_relay(bridge: str, token_file: str) -> None:
-    """确保本机第二 relay 在线。幂等：有 pid 且活着就等它，不重复拉进程。"""
-    if relay_agents() is not None:
+RELAY_SPAWN_AT = 0.0
+
+
+def _listener_pid(port: int) -> int:
+    """找出监听该端口的本机进程：relay 可能是 systemd/上一会话起的，没有 pidfile。"""
+    try:
+        out = subprocess.run(["ss", "-ltnp", f"sport = :{port}"],
+                             capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"pid=(\d+)", out)
+        return int(m.group(1)) if m else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _stop_pid(pid: int, grace: float = 3.0) -> None:
+    if pid <= 0:
         return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    end = time.time() + grace
+    while time.time() < end:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.2)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def ensure_relay(bridge: str, token_file: str) -> None:
+    """确保第二 relay 在线；活着但不响应就重启它，而不是空转重拉一个注定 bind 失败的。"""
+    global RELAY_SPAWN_AT
     STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if _pid_alive(_read_pid(RELAY_PID)):
+    port = int(RELAY_LISTEN.rsplit(":", 1)[1])
+    if relay_agents() is not None:
+        # 采纳外部启动的 relay，之后 hung 时才能停掉它。
+        if _read_pid(RELAY_PID) == 0:
+            pid = _listener_pid(port)
+            if pid:
+                RELAY_PID.write_text(str(pid))
+        return
+    pid = _read_pid(RELAY_PID) or _listener_pid(port)
+    if _pid_alive(pid):
         for _ in range(20):
             time.sleep(0.3)
             if relay_agents() is not None:
                 return
+        log(f"relay pid={pid} alive but /v1/agents unresponsive; restarting it")
+        _stop_pid(pid)
+    if time.time() - RELAY_SPAWN_AT < 30:
+        raise RuntimeError("relay 刚重启过仍不可用，下轮再试")
+    RELAY_SPAWN_AT = time.time()
     tok = Path(token_file).read_text().strip()
     log = open(STATE_DIR / "relay.log", "ab")
     env = dict(os.environ, RELAY_TOKEN=tok)
@@ -342,7 +448,7 @@ def write_state(m: Mount) -> None:
 
 
 def mount_until_healthy(m: Mount, timeout: float = 90) -> bool:
-    m.start_serve()
+    # 调用方负责 start_serve：这里再起一个会留下无人管理的同名 serve。
     deadline = time.time() + timeout
     while time.time() < deadline:
         if has_colab_agent(m.args.name):
@@ -368,8 +474,19 @@ def main(argv=None) -> int:
 
     STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(STATE_DIR, 0o700)
+    # 单实例：固定 notebook hash 会让两个 provider 落到同一个 runtime，互相 unassign。
+    lock = open(STATE_DIR / "provider.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another provider holds provider.lock; refusing to start")
+        return 3
     # 自己写 pid：外层用 setsid/nohup 启动时 $! 可能只是包装 shell 的 pid。
     (STATE_DIR / "provider.pid").write_text(str(os.getpid()))
+    backend_name = RELAY_BACKEND.split("=", 1)[0]
+    if args.name != backend_name:
+        log(f"--name {args.name!r} != relay backend {backend_name!r}; refusing to start")
+        return 2
     ensure_relay(args.binary, args.token_file)
 
     m = Mount(args)
@@ -385,7 +502,9 @@ def main(argv=None) -> int:
     try:
         while not stop.is_set():
             try:
-                m.allocate()
+                if not m.endpoint:
+                    m.allocate()
+                m.start_serve()
                 if mount_until_healthy(m):
                     log(f"mounted name={args.name} endpoint={m.endpoint} pid={m.serve_pid}")
                     if args.once:
@@ -394,7 +513,11 @@ def main(argv=None) -> int:
                     break
             except Exception as exc:  # noqa: BLE001
                 log(f"mount failed: {type(exc).__name__}: {exc}")
-                m.stop(unassign=True)
+                if m.runtime_alive():
+                    log("runtime reachable; retrying on the same runtime")
+                else:
+                    m.stop(unassign=True)
+                    m = Mount(args)
             stop.wait(15)
 
         if args.once:
@@ -419,14 +542,25 @@ def main(argv=None) -> int:
             log(f"colab agent missing ({misses}/3)")
             if misses < 3:
                 continue
-            log("health lost -> restart bridge serve")
+            log("health lost -> restart relay + bridge serve")
             try:
+                # 3 次缺失也可能是 relay token 过期/隧道挂死；先把它重启掉。
+                rpid = _read_pid(RELAY_PID)
+                if _pid_alive(rpid):
+                    _stop_pid(rpid)
+                ensure_relay(args.binary, args.token_file)
                 m.start_serve()
                 if mount_until_healthy(m, timeout=60):
                     misses = 0
                     continue
             except Exception as exc:  # noqa: BLE001
                 log(f"restart serve failed: {type(exc).__name__}: {exc}")
+            # runtime 还响应就绝不 unassign：释放是唯一必然造成停机和烧配额的动作。
+            if m.runtime_alive():
+                log("runtime still reachable; keeping it, will retry")
+                misses = 0
+                stop.wait(10)
+                continue
             log("runtime unreachable -> reallocate")
             try:
                 m.stop(unassign=True)
@@ -436,6 +570,7 @@ def main(argv=None) -> int:
             misses = 0
             try:
                 m.allocate()
+                m.start_serve()
                 if not mount_until_healthy(m):
                     log("reallocated but tunnel not healthy")
             except Exception as exc:  # noqa: BLE001

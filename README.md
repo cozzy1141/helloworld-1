@@ -185,9 +185,15 @@ provider 自己写 `~/.local/state/colab-lab/bridge-executor/provider.pid`（不
   固定 env，必须由 serve 侧 `-env-passthrough LD_LIBRARY_PATH` 透传；provider 已把
   `LD_LIBRARY_PATH=/usr/lib64-nvidia` 写进远端 `executor.env`。否则 `torch.cuda.is_available()`
   为 False、`nvidia-smi` 报找不到 `libnvidia-ml.so`。
-* 健康判定以 relay `/v1/agents` 里 `colab` 是否在线为准：**连续 3 次（约 60s）缺失**才重启
-  serve，仍失败才重分配；relay 故障单独重启 relay。避免单次探测抖动触发
-  unassign → 重分配的 2 分钟抖动循环。
+* 健康判定以 relay `/v1/agents` 里 `colab` 是否在线为准：连续 3 次（约 60s）缺失才重启
+  relay + serve；**runtime 代理仍能应答就绝不 `unassign`**，只有代理也失联才重分配。
+  避免单次探测抖动触发 unassign → 重分配的 2 分钟抖动循环。
+* 单实例 `flock`（`provider.lock`）：固定 notebook hash 会让两个 provider 落到同一
+  runtime 并互相 unassign；`--once` 在已有 provider 时直接拒绝（rc=3）。
+* 重启 serve 前先杀掉远端 `serve.pid` 里的旧进程，避免同名隧道互相踢；二进制按
+  sha256 去重，未变化不重复上传。
+* relay 在线但 `/v1/agents` 不响应时会先停掉再拉起（并采纳外部/systemd 启动的 relay），
+  不会每 20s 拉一个注定 `address already in use` 的新进程。
 * Colab 没有完整 agent 运行时，因此 `serve -session=false`；codeg/pi 会话不要放过去，
   GPU 任务走 `bridge exec -backend colab`。
 
