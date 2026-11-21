@@ -96,6 +96,40 @@ ssh 通了但 nsenter 没权限——会话只会"变慢/退回本地/莫名 res
 | `serve -watchdog-url/-watchdog-threshold` 内建自检（连续 N 次查不到自己 → 退出 1 让 systemd 重启） | `tunnel-watchdog.sh` 92 行 | 故意写错 `RELAY_URL` → 90s 内自动重启并打日志 |
 | `bridge config check [--restore]`（relay.env 回环 + nginx 443 断言） | `config-guard.sh` 的 grep/恢复逻辑（timer 保留） | 表驱动单测 + DRY_RUN 演练 |
 
+#### 批次 1 落地结果（2026-11-22）
+
+| 计划项 | 实际落地 | 与计划的差异 |
+|---|---|---|
+| `bridge claude -- <argv>` | `cmd/bridge/claude.go`：`--version`/`-v`/`version` 与 `auth status` 直接 `syscall.Exec` 本地 bin；其余设默认 env 后交 `cmdAgentWrap`；`deploy/claude-sched` 缩成 1 行 `exec` | 原脚本的 `--resume → claude-bridge` 分支按审计判定删除（claude-bridge 与 agentwrap 重叠，且它的 push 失败即本地恢复逻辑 agentwrap 里已有等价实现） |
+| dash 守护 | `deploy/systemd/bridge-dash.service` 补 `Restart=always` 后装成 user unit，删 cron 与 `dash-keepalive.sh` | 没做 `-supervise`：systemd 才是主管，二进制里再写一套监督循环等于两份状态 |
+| serve 内建看门狗 | `serve -watchdog-timeout`（默认 3m，env `BRIDGE_WATCHDOG_TIMEOUT`），执行端 unit 显式传 `3m` | 计划里的 `-watchdog-url` 不要了：进程自己就知道注册状态，再去 HTTP 问 relay "我上线了吗"是绕远 |
+| `bridge config check` | `cmd/bridge/configcheck.go`：整行匹配 `RELAY_LISTEN`、nginx 双标记断言、`-restore` 从黄金副本恢复并保留权限位、`-reload` 先 `nginx -t`、`-maint-flag` 跳过、恢复 relay.env 后 `systemctl restart bridge-relay` | 额外补了两点老脚本有、容易漏掉的行为：**恢复 relay.env 必须重启 relay**（否则"看起来修好了"）、维护标志期间不抢配置 |
+
+看门狗语义修正（`serve`）：`downSince` 只在**曾经连上过**之后才置位。从未注册成功
+只告警一次、不退出——配置写错重启多少次都没用，还会把 systemd 打进 start-limit。
+
+同时修掉一个生产事故级调度缺陷：名额计数原来只有全局 `CLICount`，
+`max_local_cli=1` 被 pi 会话占满后，显式 pin 本地或 affinity 在本地的 claude 会话
+会永远排队直到超时（表现为 ACP `process exited with code 1`）。现在按 agent 分类
+计数（`LocalUsage.CLIByAgent`），且 pin:local 只要不越过 cgroup `memory.max`
+就落地（high 只节流、不死），越过 max 才排队。
+
+**未闭合项（需要 root）**：控制面 `/etc/systemd/system/config-guard.service`
+仍是 `ExecStart=/usr/local/bin/config-guard`（旧 shell）。切换到二进制：
+
+```sh
+sudo install -m 0644 deploy/watchdog/systemd/config-guard.service /etc/systemd/system/
+sudo rm -f /usr/local/bin/config-guard
+sudo systemctl daemon-reload && sudo systemctl start config-guard && journalctl -u config-guard -n 20
+```
+
+（`bridge config check` 读 `/etc/bridge/relay.env`（0600 root）与 nginx 站点配置，
+必须以 root 运行；非 root 只会报 `permission denied`。）
+
+**已核实的事实**：`--resume` 一个只在远端跑过、本地没有 transcript 的会话，新旧入口
+行为一致——都回落到本地并报 `No conversation found with session ID`。这是既存缺口，
+不是本次合并引入的；解法在批次 2（transcript 走隧道：远端有就不该往本地找）。
+
 ### 批次 2（中等，约 3–5 天）：把 transcript 收进隧道
 
 | 动作 | 删除物 | 验收 |

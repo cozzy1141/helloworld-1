@@ -15,9 +15,15 @@ EnvironmentFile=-%h/.config/bridge/dash.env
 ExecStart=%h/.local/bin/bridge dash \
     -listen 127.0.0.1:8765 -interval 5 -history 90 -procs 12 \
     -state %h/.local/state/bridge/dash-history.jsonl \
-    -queue-state %h/memmon/queue_state.json
-Restart=on-failure
-RestartSec=3
+    -queue-state %h/memmon/queue_state.json \
+    -events-file %h/.local/state/bridge/sessions.jsonl -trust-proxy-auth
+# 由 cron 每分钟拉起（deploy/dash-keepalive.sh）改为 systemd 常驻：
+# cron 最多空窗 60s 且挂了没人知道；Restart=always 立即重启且状态可查。
+Restart=always
+RestartSec=2
+# dash 只读 /proc 与本机状态文件，不需要特权。
+NoNewPrivileges=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=default.target

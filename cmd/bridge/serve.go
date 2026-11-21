@@ -54,6 +54,7 @@ func cmdServe(args []string) {
 	envPass := fs.String("env-passthrough", envOr("BRIDGE_ENV_PASSTHROUGH", ""), "逗号分隔：从 serve 环境透传给子进程的变量（如 Colab 的 LD_LIBRARY_PATH）")
 	connect := fs.String("connect", "", "必填：relay 注册端点，如 wss://relay:8780/v1/tunnel/register")
 	reconnectDelay := fs.Duration("reconnect-delay", 1*time.Second, "断线重连基础间隔（指数退避，封顶 30s）")
+	watchdog := fs.Duration("watchdog-timeout", envDuration("BRIDGE_WATCHDOG_TIMEOUT", 3*time.Minute), "隧道连续失联超过此时长就退出（让 systemd 重启）；0 关闭（env BRIDGE_WATCHDOG_TIMEOUT）")
 	fs.Parse(normalizeBoolFlags(args))
 
 	// 环境变量优先于默认值、但不覆盖显式旗标：只想加回收时不用改 systemd unit。
@@ -167,7 +168,12 @@ func cmdServe(args []string) {
 	} else {
 		log.Printf("session capacity: fixed max_sessions=%d（设置 BRIDGE_SESSION_MEM_MB 可改为动态）", cfg.MaxSessions)
 	}
-	runReverse(registerURL, *name, token, handler, *reconnectDelay, sig)
+	code := runReverse(registerURL, *name, token, handler, *reconnectDelay, *watchdog, sig)
+	if code != 0 {
+		// watchdog 主动退出：先把会话进程组收掉，再让 systemd 重启我们。
+		srv.Close()
+		os.Exit(code)
+	}
 }
 
 func envInt64(k string, def int64) int64 {
@@ -215,29 +221,51 @@ const stableAfter = 30 * time.Second
 
 // runReverse 执行端主动连接 relay 并注册，随后把本地 handler 跑在反向隧道上。
 // 断线后按指数退避 + 抖动自动重连；relay 重启后自愈。收到退出信号才停止。
-func runReverse(registerURL, name, token string, handler http.Handler, baseDelay time.Duration, sig <-chan os.Signal) {
+//
+// watchdog > 0 时启用内建看门狗（替代 deploy/watchdog/tunnel-watchdog.sh）：
+// 「曾经连上过、之后连续失联超过 watchdog」就返回 1，由 systemd 重启进程。
+// 这比外部 curl /v1/agents 轮询更准——serve 自己就知道隧道挂没挂。
+// 从未连上过（relay 还没发布、DNS 没起来）只告警不退出：重启既解决不了
+// 配置错，还会把 systemd 打进 start-limit 失败态，反而更难自愈。
+func runReverse(registerURL, name, token string, handler http.Handler, baseDelay, watchdog time.Duration, sig <-chan os.Signal) int {
 	if baseDelay <= 0 {
 		baseDelay = time.Second
 	}
 	delay := baseDelay
 	consecFail := 0
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	startedAt := time.Now()
+	var downSince time.Time // 零值 = 当前在线，或还没连过
+	everConnected := false  // 区分「隧道假死」与「从来没连上」：后者不能重启
+	neverWarned := false
 
 	for {
 		select {
 		case <-sig:
 			log.Printf("shutting down reverse agent...")
-			return
+			return 0
 		default:
 		}
 
+		if watchdogExceeded(downSince, time.Now(), watchdog) {
+			log.Printf("watchdog: 隧道连续失联 %s（阈值 %s），退出让 systemd 重启",
+				time.Since(downSince).Round(time.Second), watchdog)
+			return 1
+		}
+
 		if consecFail > 0 {
+			// 从未连上过时的告警：不退出，但要让配置写错在日志里显形。
+			if watchdog > 0 && downSince.IsZero() && !neverWarned && time.Since(startedAt) > watchdog {
+				log.Printf("watchdog: 启动后 %s 仍未注册成功，继续重试（检查 relay 地址/token/网络）",
+					time.Since(startedAt).Round(time.Second))
+				neverWarned = true
+			}
 			// ±20% 抖动：多个执行端在 relay 重启后不会踩着同一个节拍一起回来。
 			wait := delay - delay/5 + time.Duration(rng.Int63n(int64(delay)*2/5+1))
 			log.Printf("reverse: reconnecting in %s (failures=%d)...", wait.Round(10*time.Millisecond), consecFail)
 			select {
 			case <-sig:
-				return
+				return 0
 			case <-time.After(wait):
 			}
 			if delay *= 2; delay > reconnectMaxDelay {
@@ -251,9 +279,16 @@ func runReverse(registerURL, name, token string, handler http.Handler, baseDelay
 		if err != nil {
 			log.Printf("reverse: register failed: %v", err)
 			consecFail++
+			// 从未连上过不算失联：地址/token 写错要靠告警显形，不是靠重启。
+			if everConnected && downSince.IsZero() {
+				downSince = time.Now()
+			}
 			continue
 		}
 		connectedAt := time.Now()
+		everConnected = true
+		downSince = time.Time{}
+		neverWarned = false
 		log.Printf("reverse: connected name=%s relay=%s mux=v%d", name, registerURL, muxVersion(tm))
 
 		// 把隧道包装成 net.Listener 直接喂给 http.Server，
@@ -280,17 +315,29 @@ func runReverse(registerURL, name, token string, handler http.Handler, baseDelay
 			_ = srv.Shutdown(ctx)
 			cancel()
 			tm.Close()
-			return
+			return 0
 		}
 		ln.Close()
 		tm.Close()
 		_ = srv.Close()
+		if everConnected && downSince.IsZero() {
+			downSince = time.Now()
+		}
 		if time.Since(connectedAt) >= stableAfter {
 			delay = baseDelay
 			consecFail = 0
 		}
 		consecFail++
 	}
+}
+
+// watchdogExceeded 判断失联是否已经超过阈值。downSince 为零值表示
+// 当前在线、或从未连上，两种情况都不该触发退出。
+func watchdogExceeded(downSince, now time.Time, limit time.Duration) bool {
+	if limit <= 0 || downSince.IsZero() {
+		return false
+	}
+	return now.Sub(downSince) > limit
 }
 
 func muxVersion(m *tunnel.Mux) int {

@@ -20,7 +20,11 @@ type LocalUsage struct {
 	AdapterMB    int64 // adapter + shim 的 RSS 合计
 	CLICount     int   // 本地 agent CLI 数量
 	CLIMB        int64
-	ScanErr      string
+	// CLIByAgent 按 agent 类别（claude/pi）分开计数。本地名额是「每个 agent
+	// 各自一个」：全局总数会让一个 pi 会话把 claude 的名额吃掉，于是 pin:local
+	// 的 claude 会话永远排不上，最后以 code=1 死掉（ACP 只看到进程退出）。
+	CLIByAgent map[string]int
+	ScanErr    string
 }
 
 // SnapshotLocal 采集本机账本。cgroupPath 为空时用当前进程的 cgroup。
@@ -92,11 +96,25 @@ func scanProcs(u *LocalUsage, cgroupPath string) {
 		case isShimArgv(argv):
 			// shim 是远端会话在本地的常驻部分，计入 adapter 预算。
 			u.AdapterMB += rss
-		case isAgentCLI(argv[0]):
+		case agentCLIClass(argv[0]) != "":
+			cls := agentCLIClass(argv[0])
 			u.CLICount++
 			u.CLIMB += rss
+			if u.CLIByAgent == nil {
+				u.CLIByAgent = map[string]int{}
+			}
+			u.CLIByAgent[cls]++
 		}
 	}
+}
+
+// CLIFor 返回指定 agent 类别的本机 CLI 数量。
+// 没有分类信息时（扫描失败、老数据）退回总数：宁可变严，也不放飞名额。
+func (u LocalUsage) CLIFor(agent string) int {
+	if u.CLIByAgent != nil {
+		return u.CLIByAgent[agent]
+	}
+	return u.CLICount
 }
 
 // isAdapterArgv 只看可执行名：claude CLI 的路径里也含 claude-agent-acp，
@@ -123,13 +141,19 @@ func isShimArgv(argv []string) bool {
 	return false
 }
 
-func isAgentCLI(argv0 string) bool {
-	base := filepath.Base(argv0)
-	switch base {
-	case "claude", "pi", "claude-real":
-		return true
+// agentCLIClass 把可执行名归到 agent 类别；空串表示不是 agent CLI。
+func agentCLIClass(argv0 string) string {
+	switch filepath.Base(argv0) {
+	case "claude", "claude-real":
+		return "claude"
+	case "pi":
+		return "pi"
 	}
-	return false
+	return ""
+}
+
+func isAgentCLI(argv0 string) bool {
+	return agentCLIClass(argv0) != ""
 }
 
 func procCgroupPath(pid int) (string, error) {

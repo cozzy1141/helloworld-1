@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# 看门狗安装器：在目标机上一次性安装自愈体系（脚本 + systemd timer + 黄金副本）。
+# 看门狗安装器：在目标机上一次性安装自愈体系（systemd timer + 黄金副本）。
+#
+# 2026-11-22 起两个 shell 看门狗本体已并入 bridge 二进制：
+#   config-guard.sh   -> bridge config check -restore -reload
+#   tunnel-watchdog.sh-> bridge serve -watchdog-timeout（进程内看门狗）
+# 这里只保留"装 unit + 生成黄金副本 + 清理旧文件"，不再复制脚本。
 #
 # 用法（在仓库根目录执行）：
 #   控制面： sudo bash deploy/watchdog/install.sh --role control
@@ -45,14 +50,20 @@ cleanup_codeg_watchdog() {
   log "已移除旧的 codeg-watchdog"
 }
 
+# 清掉已被二进制取代的旧脚本：留着它只会让下一个人以为它还在生效。
+cleanup_old_script() {
+  [ -e "$1" ] || return 0
+  rm -f "$1" && log "已移除旧脚本 $1"
+}
+
 install -d -m 0755 /usr/local/bin
 install -d -m 0755 /etc/systemd/system
 
 case "$ROLE" in
   control)
-    log "安装 config-guard"
+    log "安装 config-guard（断言在 bridge config check 里）"
     cleanup_codeg_watchdog
-    install -m 0755 "$SRC_DIR/config-guard.sh" /usr/local/bin/config-guard
+    cleanup_old_script /usr/local/bin/config-guard
     install -m 0644 "$SRC_DIR/systemd/config-guard.service" /etc/systemd/system/
     install -m 0644 "$SRC_DIR/systemd/config-guard.timer"   /etc/systemd/system/
 
@@ -70,11 +81,15 @@ case "$ROLE" in
     UNITS="config-guard.timer"
     ;;
   agent)
-    log "安装 tunnel-watchdog"
-    install -m 0755 "$SRC_DIR/tunnel-watchdog.sh" /usr/local/bin/tunnel-watchdog
-    install -m 0644 "$SRC_DIR/systemd/tunnel-watchdog.service" /etc/systemd/system/
-    install -m 0644 "$SRC_DIR/systemd/tunnel-watchdog.timer"   /etc/systemd/system/
-    UNITS="tunnel-watchdog.timer"
+    log "隧道看门狗已内建（bridge serve -watchdog-timeout），清理旧的 timer"
+    cleanup_old_script /usr/local/bin/tunnel-watchdog
+    for u in tunnel-watchdog.timer tunnel-watchdog.service; do
+      systemctl disable --now "$u" >/dev/null 2>&1 || true
+      rm -f "/etc/systemd/system/$u" "/etc/systemd/system/timers.target.wants/$u"
+    done
+    log "已移除旧的 tunnel-watchdog（改由 serve 进程内看门狗负责）"
+    # 执行端本身不需要 timer；保留 config-guard 之外的 UNITS 为空。
+    UNITS=""
     ;;
 esac
 
@@ -85,4 +100,4 @@ for u in $UNITS; do
 done
 
 log "完成。查看状态: systemctl list-timers | grep -E 'watchdog|config-guard'"
-log "查看日志: journalctl -t tunnel-watchdog / -t config-guard"
+log "查看日志: journalctl -u config-guard / -u bridge-runner"

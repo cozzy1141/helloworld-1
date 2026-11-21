@@ -21,7 +21,8 @@ ExecStart=/opt/bridge/bridge serve \
     -max-jobs ${BRIDGE_MAX_JOBS} -max-sessions ${BRIDGE_MAX_SESSIONS} \
     -session-idle ${BRIDGE_SESSION_IDLE} -timeout ${BRIDGE_TIMEOUT} \
     -max-output ${BRIDGE_MAX_OUTPUT} \
-    -child-home ${BRIDGE_CHILD_HOME}
+    -child-home ${BRIDGE_CHILD_HOME} \
+    -watchdog-timeout 3m
 
 Restart=always
 RestartSec=3

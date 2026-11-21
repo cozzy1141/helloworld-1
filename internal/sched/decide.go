@@ -267,10 +267,11 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 		remoteCost = pol.remoteCost(req.Agent)
 	}
 
-	localLeases, adapterLeases := countLiveLeases(lf)
-	cliCount := usage.CLICount
-	if localLeases > cliCount {
-		cliCount = localLeases
+	_, adapterLeases := countLiveLeases(lf)
+	// 本地 CLI 名额按 agent 类别分开算：pi 会话不占用 claude 的名额。
+	cliCount := usage.CLIFor(cls)
+	if n := countLiveLocalLeasesFor(lf, cls); n > cliCount {
+		cliCount = n
 	}
 	adapterCount := usage.AdapterCount
 	if adapterLeases > adapterCount {
@@ -342,6 +343,17 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 				d.Mode = DecisionLocal
 				d.Backend = "local"
 				d.Reason = "pin:local"
+				d.Lease = m.newLease(req, cls, "local", "local", localCost, remoteCost, now)
+				return d
+			}
+			// 名额不足，但还没顶到 cgroup 硬上限：直接放行。
+			// 队列只会在超时后 os.Exit(1)，上层（ACP）只看到一个进程退出码，
+			// 而 pin 是用户显式意图，让会话死掉比短暂慢一点更糟。
+			// memory.high 只做节流（慢但不死），memory.max 才会 OOM 杀进程。
+			if pinLocalOverflowAllowed(pol, usage, localCost) {
+				d.Mode = DecisionLocal
+				d.Backend = "local"
+				d.Reason = "pin:local over budget (under max)"
 				d.Lease = m.newLease(req, cls, "local", "local", localCost, remoteCost, now)
 				return d
 			}
@@ -540,6 +552,38 @@ func countLiveLeases(lf *leasesFile) (local, adapters int) {
 		}
 	}
 	return local, adapters
+}
+
+// countLiveLocalLeasesFor 只数同一 agent 类别的本地租约：名额是分开算的。
+func countLiveLocalLeasesFor(lf *leasesFile, cls string) int {
+	n := 0
+	for _, l := range lf.Leases {
+		if l.Mode != "local" || l.Agent != cls {
+			continue
+		}
+		if pidAlive(l.PID, l.StartTicks) {
+			n++
+		}
+	}
+	return n
+}
+
+// pinLocalOverflowAllowed 判断 pin:local 在名额不足时能否强行落地。
+//
+// 判据是 cgroup 硬上限而不是 high 水位：high 只让内核节流（慢），
+// 越过 max 才真的会 OOM 杀进程。没有硬上限时退回宿主可用内存判断；
+// 两个数都拿不到就保守拒绝，交回原有排队/失败路径。
+func pinLocalOverflowAllowed(pol Policy, usage LocalUsage, localCost int64) bool {
+	if pol.Local.PinOverflowMax != nil && !*pol.Local.PinOverflowMax {
+		return false
+	}
+	if max := usage.Cgroup.MaxMB; max > 0 {
+		return usage.Cgroup.CurrentMB+localCost <= max
+	}
+	if usage.MemAvailMB <= 0 {
+		return false
+	}
+	return usage.MemAvailMB > localCost
 }
 
 func findCandidate(cs []Candidate, name string) (Candidate, bool) {

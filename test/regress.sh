@@ -4,8 +4,13 @@
 # 用法: bash test/regress.sh [bridge 二进制路径]
 set -uo pipefail
 
-BIN_ARG=${1:-./bridge}
-[ -x "$BIN_ARG" ] || { echo "找不到可执行文件: $BIN_ARG"; exit 1; }
+# 取二进制：位置参数 > BRIDGE_BIN > 仓库根 ./bridge > 已安装的那份
+BIN_ARG=${1:-${BRIDGE_BIN:-}}
+if [ -z "$BIN_ARG" ]; then
+  for c in ./bridge /home/collin/.local/bin/bridge; do [ -x "$c" ] && { BIN_ARG=$c; break; }; done
+fi
+BIN_ARG=${BIN_ARG:-./bridge}
+[ -x "$BIN_ARG" ] || { echo "找不到可执行文件: $BIN_ARG（用 $0 <二进制路径> 或 BRIDGE_BIN 指定）"; exit 1; }
 BIN=$(cd "$(dirname "$BIN_ARG")" && pwd)/$(basename "$BIN_ARG")
 
 WORK=$(mktemp -d)

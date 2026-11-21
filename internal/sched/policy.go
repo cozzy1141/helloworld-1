@@ -59,6 +59,10 @@ type LocalPolicy struct {
 	// OverflowNoExecutor：没有任何执行端挂载时，允许超过本地名额回落本地。
 	// 这是 P2“空载即失效”的兜底；默认 true。
 	OverflowNoExecutor *bool `json:"overflow_no_executor"`
+	// PinOverflowMax：pin:local 等不到名额时，只要不越过 cgroup memory.max
+	// 就强行落地（high 只节流）。关闭后回到"排队到超时→退出码 1"的旧行为。
+	// 默认 true：用户已显式指定本地，让会话死掉比短暂变慢更糟。
+	PinOverflowMax *bool `json:"pin_overflow_max"`
 }
 
 // RemotePolicy 是执行端的准入预算。
@@ -194,6 +198,7 @@ func DefaultPolicy() Policy {
 			ResumeCostMB:       180,
 			ResumeSafetyMB:     32,
 			OverflowNoExecutor: boolPtr(true),
+			PinOverflowMax:     boolPtr(true),
 		},
 		Remote: RemotePolicy{
 			MemReserveMB:  512,
@@ -290,6 +295,9 @@ func (p *Policy) normalize() {
 	}
 	if p.Local.OverflowNoExecutor == nil {
 		p.Local.OverflowNoExecutor = boolPtr(true)
+	}
+	if p.Local.PinOverflowMax == nil {
+		p.Local.PinOverflowMax = boolPtr(true)
 	}
 	if p.Remote.Safety < 1 {
 		p.Remote.Safety = 1.3

@@ -393,3 +393,114 @@ func TestResumeAllowedByMemoryNotCLICap(t *testing.T) {
 		t.Fatalf("新会话不应绕过本地名额")
 	}
 }
+
+// TestDecidePiDoesNotConsumeClaudeSlot 锁住"名额按 agent 分开算"。
+// 现场事故：两个 pi 会话把 max_local_cli=1 吃满，导致 pin:local 的 claude
+// 会话永远排不上，最终以退出码 1 结束，ACP 只看到 "process exited with code 1"。
+func TestDecidePiDoesNotConsumeClaudeSlot(t *testing.T) {
+	p := testPolicy()
+	u := testUsage(800, 400, 2, 2)
+	u.CLIByAgent = map[string]int{"pi": 2} // 两个 pi，零个 claude
+	m, _ := newTestManager(t, p, u)
+	d, err := m.Decide(Request{Key: "sid:pi-slot", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionLocal {
+		t.Fatalf("pi 会话不该占 claude 名额：mode=%s reason=%s cli=%d", d.Mode, d.Reason, d.LocalCLICount)
+	}
+	if d.LocalCLICount != 0 {
+		t.Fatalf("claude 的本地 CLI 计数应为 0，实际 %d", d.LocalCLICount)
+	}
+}
+
+// TestCLIForFallback 扫描结果没有分类信息时退回总数（宁可严，不放飞名额）。
+func TestCLIForFallback(t *testing.T) {
+	u := LocalUsage{CLICount: 3}
+	if got := u.CLIFor("claude"); got != 3 {
+		t.Fatalf("无分类信息应退回总数，实际 %d", got)
+	}
+	u.CLIByAgent = map[string]int{"pi": 3}
+	if got := u.CLIFor("claude"); got != 0 {
+		t.Fatalf("有分类信息应按类别，实际 %d", got)
+	}
+}
+
+// TestDecidePinLocalOverflowsWithinMax pin:local 名额不足但未过硬上限 → 本地放行。
+func TestDecidePinLocalOverflowsWithinMax(t *testing.T) {
+	p := testPolicy()
+	u := testUsage(200, 1000, 1, 1) // 本地只剩 200MB，名额也满了
+	u.Cgroup.CurrentMB = 1000
+	u.Cgroup.MaxMB = 1600 // 1000 + 450 <= 1600
+	m, path := newTestManager(t, p, u)
+	d, err := m.Decide(Request{Key: "sid:overflow", Agent: "claude", Pin: "local", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionLocal || d.Backend != "local" {
+		t.Fatalf("未过 max 时应本地放行：mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if l, ok := readLeases(t, path).Leases["sid:overflow"]; !ok || l.Mode != "local" {
+		t.Fatalf("应写本地租约：%+v", l)
+	}
+}
+
+// TestDecidePinLocalQueuesOverMax 越过硬上限仍然排队：宁可不跑，也不要 OOM。
+func TestDecidePinLocalQueuesOverMax(t *testing.T) {
+	p := testPolicy()
+	u := testUsage(200, 1000, 1, 1)
+	u.Cgroup.CurrentMB = 1400
+	u.Cgroup.MaxMB = 1600 // 1400 + 450 > 1600
+	m, path := newTestManager(t, p, u)
+	d, err := m.Decide(Request{Key: "sid:overmax", Agent: "claude", Pin: "local", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("超 max 应排队：mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if len(readLeases(t, path).Leases) != 0 {
+		t.Fatal("queue 不应写租约")
+	}
+}
+
+// TestDecidePinLocalOverflowDisabled 关掉开关后回到旧行为。
+func TestDecidePinLocalOverflowDisabled(t *testing.T) {
+	p := testPolicy()
+	p.Local.PinOverflowMax = boolPtr(false)
+	u := testUsage(200, 1000, 1, 1)
+	u.Cgroup.CurrentMB = 1000
+	u.Cgroup.MaxMB = 1600
+	m, _ := newTestManager(t, p, u)
+	d, err := m.Decide(Request{Key: "sid:off", Agent: "claude", Pin: "local", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("关闭后应排队：mode=%s reason=%s", d.Mode, d.Reason)
+	}
+}
+
+// TestAgentCLIClass 分类必须能区分 claude 与 pi：否则名额串用。
+func TestAgentCLIClass(t *testing.T) {
+	cases := map[string]string{
+		"claude":                               "claude",
+		"/usr/local/bin/claude":                "claude",
+		"/opt/bridge/bin/claude-real":          "claude",
+		"pi":                                   "pi",
+		"/usr/local/bin/pi":                    "pi",
+		"node":                                 "",
+		"bridge":                               "",
+		"/home/x/.codeg/npm-global/bin/pi-acp": "",
+		"/home/x/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude": "claude",
+	}
+	for in, want := range cases {
+		if got := agentCLIClass(in); got != want {
+			t.Errorf("agentCLIClass(%q)=%q，期望 %q", in, got, want)
+		}
+	}
+}
