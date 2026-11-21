@@ -1,0 +1,60 @@
+# 执行端（serve）Docker Compose。
+#
+# 执行端只发起一条到 relay 的出站 WSS，不监听任何入站端口。
+#
+#   cp executor.env.example executor.env && chmod 600 executor.env
+#   # 填 BRIDGE_TOKEN / BRIDGE_CONNECT / BRIDGE_NAME（必须与 relay 后端名一致）
+#   mkdir -p workspace && sudo chown -R 10001:10001 workspace
+#   docker compose -f compose.executor.yml up -d --build
+#
+# 资源限额：BRIDGE_MEM_LIMIT / BRIDGE_CPUS / pids_limit 可按宿主容量调整。
+# 宿主目录属主不是 10001 时先 chown：
+#   sudo chown -R 10001:10001 workspace
+# 或覆盖 user: "${UID}:${GID}"（入口不再 su-exec；HOME 用 /tmp）。
+
+name: bridge-executor
+
+services:
+  executor:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+      target: executor
+      args:
+        VERSION: "${BRIDGE_VERSION:-dev}"
+    image: "${BRIDGE_EXECUTOR_IMAGE:-bridge-executor:local}"
+    container_name: bridge-executor
+    restart: unless-stopped
+    init: true
+    env_file:
+      - executor.env
+    volumes:
+      - "${BRIDGE_WORKSPACE:-./workspace}:/work"
+      - "bridge-home:/home/bridge"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    # 不写死内存硬顶：serve 按容器 cgroup 余量/宿主 MemAvailable 动态准入。
+    # 要给容器留安全边界时取消注释，并设置 BRIDGE_MEM_LIMIT（如 2g）。
+    # mem_limit: "${BRIDGE_MEM_LIMIT:-2g}"
+    cpus: "${BRIDGE_CPUS:-2.0}"
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  bridge-home:

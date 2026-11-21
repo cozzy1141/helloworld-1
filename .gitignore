@@ -9,3 +9,17 @@
 *.key
 token.txt
 *.token
+
+# Docker 部署本地配置/工作区（模板见 deploy/docker/*.example）
+/deploy/docker/relay.env
+/deploy/docker/executor.env
+/deploy/docker/.env
+/deploy/docker/secrets/
+/deploy/docker/workspace/
+
+# 本地临时目录、Python 缓存与二进制备份：不入库
+__pycache__/
+*.pyc
+/.offload-test/
+/.lease-port/
+/bridge.bak-*

@@ -34,6 +34,15 @@ type Candidate struct {
 	Sessions       int64
 	MaxSessions    int
 	PressureFull10 float64
+
+	// —— 临时运行时（Colab）——
+	// Kind 来自 backends.json；其余来自执行端自报的 runtime 租约。
+	Kind           string
+	RuntimeKind    string
+	RuntimeID      string
+	LeaseStatus    string
+	LeaseExpiresAt int64
+	Accelerator    string
 }
 
 // Request 是一次放置请求。
@@ -71,7 +80,10 @@ type Decision struct {
 	PredictedBackend string
 	// Ordered 是远端候选的优先顺序（第一个是首选）。
 	Ordered []string
-	Lease   Lease
+	// Rejected 记录每个不可用候选的原因（后端名 -> 人类可读原因）。
+	// "为什么没去 Colab"是运维最常问的问题，不能只留一个空列表。
+	Rejected map[string]string
+	Lease    Lease
 	// 观测数据，写进 shim 日志/面板。
 	LocalHeadroomMB int64
 	LocalCLICount   int
@@ -88,6 +100,8 @@ type Manager struct {
 	Store  *Store
 	// Affinity 是跨 shim/跨 codeg 重启的落点记忆；nil 表示关闭。
 	Affinity *AffinityStore
+	// Colab 是临时执行端的租约/排空/冷却状态；nil 表示不读取。
+	Colab *ColabRuntimeState
 	// Usage 可注入本机画像（测试用）；nil 时用 SnapshotLocal。
 	Usage func() LocalUsage
 }
@@ -97,7 +111,12 @@ func NewManager(p Policy, store *Store) *Manager {
 	if store == nil {
 		store = OpenStore("")
 	}
-	return &Manager{Policy: p, Store: store, Affinity: OpenAffinityStore(affinityPathForStore(store.Path()))}
+	return &Manager{
+		Policy:   p,
+		Store:    store,
+		Affinity: OpenAffinityStore(affinityPathForStore(store.Path())),
+		Colab:    LoadColabRuntimeState(),
+	}
 }
 
 func (m *Manager) usage() LocalUsage {
@@ -191,7 +210,11 @@ func (m *Manager) applyAffinity(req Request, d Decision, aff Affinity, expired b
 		return
 	}
 	if d.Mode == DecisionRemote && isSessionKey(req.Key) && d.Backend != "" {
-		m.rememberAffinity(req, d.Backend, aff)
+		runtimeID := ""
+		if c, ok := findCandidate(req.Candidates, d.Backend); ok {
+			runtimeID = c.RuntimeID
+		}
+		m.rememberAffinity(req, d.Backend, runtimeID, aff)
 		return
 	}
 	if expired || d.ForgetAffinity {
@@ -205,7 +228,7 @@ func (m *Manager) applyAffinity(req Request, d Decision, aff Affinity, expired b
 	}
 }
 
-func (m *Manager) rememberAffinity(req Request, backend string, snapshot Affinity) {
+func (m *Manager) rememberAffinity(req Request, backend, runtimeID string, snapshot Affinity) {
 	now := req.Now
 	if now.IsZero() {
 		now = time.Now()
@@ -214,6 +237,7 @@ func (m *Manager) rememberAffinity(req Request, backend string, snapshot Affinit
 		Key:       req.Key,
 		Agent:     Class(req.Agent),
 		Backend:   backend,
+		RuntimeID: runtimeID,
 		Cwd:       req.Cwd,
 		UpdatedAt: now.Unix(),
 		// 决策基于这个版本；期间被别人改过就让对方赢（故障转移优先）。
@@ -279,6 +303,11 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 			headroom >= pol.Local.ResumeCostMB+pol.Local.ResumeSafetyMB
 	}
 
+	// 先把"每个候选为什么不可用"算出来。即使最终能走远端，这份表也会
+	// 写进日志/why 输出，解释"为什么没选另一个后端"。
+	d.Rejected = m.rejectReasons(req.Candidates, req.RemoteCapable && adapterFits,
+		remoteCost, adapterFits, now)
+
 	// 1) 活跃租约：同一会话回原处。运行中的进程不能迁移。
 	if l, ok := lf.Leases[req.Key]; ok && pidAlive(l.PID, l.StartTicks) {
 		if l.Mode == "local" {
@@ -337,12 +366,16 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 			return d
 		}
 		c, ok := findCandidate(req.Candidates, req.Pin)
-		if ok && c.Healthy && c.CanSession && c.CanAgent && remoteFits(c, remoteCost, pol) && adapterFits {
-			d.Mode = DecisionRemote
-			d.Backend = c.Name
-			d.Reason = "pin:" + c.Name
-			d.Lease = m.newLease(req, cls, c.Name, "remote", adapterCost, remoteCost, now)
-			return d
+		if ok {
+			fit, why := m.candidateAdmission(c, true, remoteCost, adapterFits, now)
+			if fit {
+				d.Mode = DecisionRemote
+				d.Backend = c.Name
+				d.Reason = "pin:" + c.Name
+				d.Lease = m.newLease(req, cls, c.Name, "remote", adapterCost, remoteCost, now)
+				return d
+			}
+			d.Rejected = map[string]string{c.Name: why}
 		}
 		d.Mode = DecisionFail
 		d.Backend = req.Pin
@@ -355,43 +388,54 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 	// 排序强：能回去就回去；后端暂时不可用就先等；后端退役/不具备能力则忘掉。
 	if hasAff && !req.IgnoreAffinity && isSessionKey(req.Key) && aff.Backend != "" && !isLocalPin(aff.Backend) {
 		c, found := findCandidate(req.Candidates, aff.Backend)
-		switch {
-		case !found && req.ConfiguredBackends != nil && !containsString(req.ConfiguredBackends, aff.Backend):
-			// 后端已从 backends.json 移除（ConfiguredBackends 为空也表示没有远端）：
-			// 记录失效，回默认选路。nil 表示调用方没提供配置，按“暂时离线”处理。
+		// Colab 的上下文绑在具体 runtime 上：租约换代后旧会话文件可能已经不
+		// 在了，继续按 backend 名接续会把空上下文喂给 agent。这里直接忘掉，
+		// 回默认选路（通常还是同一个后端，只是按全新会话处理）。
+		staleRuntime := false
+		if found && c.IsColab() && pol.Colab.AffinityByLease() &&
+			aff.RuntimeID != "" && c.RuntimeID != "" && aff.RuntimeID != c.RuntimeID {
 			d.ForgetAffinity = true
-		case !found:
-			// 仍配置着，但现在没有候选（执行端离线/正在重连）：等它，不悄悄换地方。
-			if req.RemoteCapable {
+			staleRuntime = true
+		}
+		if !staleRuntime {
+			switch {
+			case !found && req.ConfiguredBackends != nil && !containsString(req.ConfiguredBackends, aff.Backend):
+				// 后端已从 backends.json 移除（ConfiguredBackends 为空也表示没有远端）：
+				// 记录失效，回默认选路。nil 表示调用方没提供配置，按“暂时离线”处理。
+				d.ForgetAffinity = true
+			case !found:
+				// 仍配置着，但现在没有候选（执行端离线/正在重连）：等它，不悄悄换地方。
+				if req.RemoteCapable {
+					d.Mode = DecisionQueue
+					d.Backend = aff.Backend
+					d.Reason = "affinity:backend offline"
+					return d
+				}
+			case !c.CanSession || !c.CanAgent:
+				// 这个后端永远跑不了该 agent（能力声明变了）：忘掉。
+				d.ForgetAffinity = true
+			case !req.RemoteCapable:
+				// 当前不能远端（例如 claude transcript 还没就绪）：回默认本地。
+			case !m.fitForAffinity(c, remoteCost, adapterFits, now):
+				// 暂时没容量/链路不健康：等一下，不要因为一次抖动把上下文拉回本地。
 				d.Mode = DecisionQueue
 				d.Backend = aff.Backend
-				d.Reason = "affinity:backend offline"
+				d.Reason = "affinity:backend busy"
+				return d
+			default:
+				d.Mode = DecisionRemote
+				d.Backend = c.Name
+				d.Reason = "affinity:remote"
+				// 必须写一条当前进程的租约：否则 countLiveLeases 会少算一个 adapter，
+				// 并发起来的第二个 shim 可能越过本地名额。
+				d.Lease = m.newLease(req, cls, c.Name, "remote", adapterCost, remoteCost, now)
 				return d
 			}
-		case !c.CanSession || !c.CanAgent:
-			// 这个后端永远跑不了该 agent（能力声明变了）：忘掉。
-			d.ForgetAffinity = true
-		case !req.RemoteCapable:
-			// 当前不能远端（例如 claude transcript 还没就绪）：回默认本地。
-		case !c.Healthy || c.Saturated || !remoteFits(c, remoteCost, pol) || !adapterFits:
-			// 暂时没容量/链路不健康：等一下，不要因为一次抖动把上下文拉回本地。
-			d.Mode = DecisionQueue
-			d.Backend = aff.Backend
-			d.Reason = "affinity:backend busy"
-			return d
-		default:
-			d.Mode = DecisionRemote
-			d.Backend = c.Name
-			d.Reason = "affinity:remote"
-			// 必须写一条当前进程的租约：否则 countLiveLeases 会少算一个 adapter，
-			// 并发起来的第二个 shim 可能越过本地名额。
-			d.Lease = m.newLease(req, cls, c.Name, "remote", adapterCost, remoteCost, now)
-			return d
 		}
 	}
 
 	// 3) agent 默认落点。
-	ordered := rankCandidates(req.Candidates, req.RemoteCapable && adapterFits, remoteCost, pol)
+	ordered := m.rankCandidates(req.Candidates, req.RemoteCapable && adapterFits, remoteCost, adapterFits, now)
 	d.Ordered = names(ordered)
 
 	switch ap.Home {
@@ -551,26 +595,106 @@ func candidateHeadrooms(c Candidate) (host, cg int64) {
 	return host, cg
 }
 
+// candidateAdmission 是远端准入的唯一入口：通用资源 + Colab 租约策略。
+// 返回 (可接, 拒绝原因)。原因会进日志/面板，不能只返回 bool。
+func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int64,
+	adapterFits bool, now time.Time) (bool, string) {
+	switch {
+	case !remoteAllowed:
+		return false, "remote disabled"
+	case !c.CanAgent:
+		return false, "agent unsupported"
+	case !c.CanSession:
+		return false, "session unsupported"
+	case !adapterFits:
+		return false, "local adapter budget"
+	case !c.Healthy:
+		return false, "unhealthy"
+	case c.Saturated:
+		return false, "saturated"
+	case !remoteFits(c, estMB, m.Policy):
+		return false, "resource"
+	}
+	if c.IsColab() {
+		adm := m.ColabAdmission(c, now)
+		if !adm.Admitted {
+			return false, adm.Reason
+		}
+	}
+	return true, ""
+}
+
+// fitForAffinity 用于"会话本来就该回这里"的场景：通用资源仍然要满足，
+// 但 Colab 的"临期/排空"只阻止新会话，不应把已有 affinity 的接续赶走。
+func (m *Manager) fitForAffinity(c Candidate, estMB int64, adapterFits bool, now time.Time) bool {
+	if !c.Healthy || c.Saturated || !adapterFits {
+		return false
+	}
+	if !remoteFits(c, estMB, m.Policy) {
+		return false
+	}
+	// 租约已经失效/到期（不是临期）时，接续也接不上，按不可用处理。
+	// 冷却表示"连续连不上"，affinity 也不该继续撞；等它冷却结束再回默认选路。
+	if c.IsColab() {
+		adm := m.ColabAdmission(c, now)
+		if !adm.Admitted && (adm.Fatal || adm.Health.CooldownUntil > now.Unix()) {
+			return false
+		}
+	}
+	return true
+}
+
+// rejectReasons 返回每个不可用候选的原因；可用的不出现。
+func (m *Manager) rejectReasons(cs []Candidate, remoteAllowed bool, estMB int64,
+	adapterFits bool, now time.Time) map[string]string {
+	var out map[string]string
+	for _, c := range cs {
+		if ok, why := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, now); !ok {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[c.Name] = why
+		}
+	}
+	return out
+}
+
 // rankCandidates 过滤出可用的执行端并按“余量/负载/优先级”排序。
-func rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64, pol Policy) []Candidate {
+func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64,
+	adapterFits bool, now time.Time) []Candidate {
 	if !remoteAllowed {
 		return nil
 	}
 	var out []Candidate
 	for _, c := range cs {
-		if !c.CanAgent {
-			continue
+		if ok, _ := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, now); ok {
+			out = append(out, c)
 		}
-		if !remoteFits(c, estMB, pol) {
-			continue
-		}
-		out = append(out, c)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		si := candidateScore(out[i], estMB, pol)
-		sj := candidateScore(out[j], estMB, pol)
-		return si > sj
-	})
+	byScore := func(list []Candidate) {
+		sort.SliceStable(list, func(i, j int) bool {
+			si := candidateScore(list[i], estMB, m.Policy)
+			sj := candidateScore(list[j], estMB, m.Policy)
+			return si > sj
+		})
+	}
+	if m.Policy.Colab.PrefersStable() {
+		// 分层：常驻执行端是主层，Colab 是溢出层。只在主层没有可用候选时
+		// 才把会话送到临时 runtime。
+		stable := make([]Candidate, 0, len(out))
+		ephemeral := make([]Candidate, 0, len(out))
+		for _, c := range out {
+			if c.IsColab() {
+				ephemeral = append(ephemeral, c)
+			} else {
+				stable = append(stable, c)
+			}
+		}
+		byScore(stable)
+		byScore(ephemeral)
+		return append(stable, ephemeral...)
+	}
+	byScore(out)
 	return out
 }
 

@@ -66,6 +66,16 @@ type SysInfo struct {
 	MemOOMKills    uint64  `json:"mem_oom_kills,omitempty"`
 	PressureSome10 float64 `json:"pressure_some10,omitempty"`
 	PressureFull10 float64 `json:"pressure_full10,omitempty"`
+
+	// —— 运行时租约（由执行端的启动器自报）——
+	// Colab 执行端不是一台"常驻服务器"：它挂在一个有 TTL、会被回收的 runtime
+	// 上。调度器必须能看见租约身份和到期时间，才能做"临期不再接新活"和
+	// "runtime 换了就别再按旧上下文恢复"这两件事。普通执行端这些字段为空。
+	RuntimeKind    string `json:"runtime_kind,omitempty"`     // 例如 colab
+	RuntimeID      string `json:"runtime_id,omitempty"`       // 租约 id / runtime 身份
+	LeaseStatus    string `json:"lease_status,omitempty"`     // starting|active|stopping|...
+	LeaseExpiresAt int64  `json:"lease_expires_at,omitempty"` // unix 秒；0 表示无 TTL
+	Accelerator    string `json:"accelerator,omitempty"`      // CPU / T4 ...
 }
 
 // Proc 是一个进程快照行（面板"进程"表）。

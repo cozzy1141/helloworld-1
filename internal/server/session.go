@@ -1002,7 +1002,7 @@ func writeAndClose(conn *websocket.Conn, code int, msg string) {
 func (s *Server) sessionsSnapshot() proto.Sessions {
 	out := proto.Sessions{
 		OK: true, Name: s.cfg.Name, Host: hostname(), TS: time.Now().Unix(),
-		Max: s.cfg.MaxSessions, GraceS: int(s.cfg.SessionDetachGrace.Seconds()),
+		Max: s.effectiveMaxSessions(), GraceS: int(s.cfg.SessionDetachGrace.Seconds()),
 		List: []proto.SessionInfo{},
 	}
 	now := time.Now()

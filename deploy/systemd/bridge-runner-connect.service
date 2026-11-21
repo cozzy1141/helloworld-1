@@ -27,12 +27,12 @@ Restart=always
 RestartSec=3
 
 # ---- 资源限额 ----
-# 调度器按这个 cgroup 的 high/max 做准入。1G 只能再放一个 claude；
-# 放到 2.4G 后可稳定容纳 2-3 个远端 claude / 5 个 pi。
-# 同机还有 agentsight/docker 等 workload，Reserve 由控制面 health 判定。
+# 不再写死 MemoryHigh/MemoryMax：执行端按宿主 MemAvailable 和自身 cgroup
+# 余量动态计算可再开的会话数（BRIDGE_SESSION_MEM_MB 开启），空闲时不浪费、
+# 紧张时自动收紧。调度器仍读 cgroup 的 high/max/working，没有硬顶时退回宿主口径。
+# CPU/任务数保留硬限，避免单个执行端拖垮宿主。
 Environment=BRIDGE_CHILD_HOME=/work/.home
-MemoryHigh=1.8G
-MemoryMax=2.4G
+MemoryAccounting=yes
 CPUQuota=180%
 TasksMax=512
 

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -38,6 +39,11 @@ func cmdServe(args []string) {
 	replayBytes := fs.Int("session-replay-bytes", 0, "每会话输出环上限（字节）；0 用默认 2MiB")
 	replayCap := fs.Int("session-replay-cap", 0, "已废弃，不再生效：请改用 -session-replay-bytes")
 	queueWait := fs.Duration("session-queue-wait", 0, "会话槽位满时排队等待最长时间（如 2m）；0 表示不排队（env BRIDGE_SESSION_QUEUE_WAIT）")
+	sessionMem := fs.Int64("session-mem-mb", envInt64("BRIDGE_SESSION_MEM_MB", 0), "动态会话容量：单会话预估内存 MB；0 表示关闭（env BRIDGE_SESSION_MEM_MB）")
+	sessionMemReserve := fs.Int64("session-mem-reserve-mb", envInt64("BRIDGE_SESSION_MEM_RESERVE_MB", 512), "动态容量：宿主 MemAvailable 中留给其他负载的余量 MB（env BRIDGE_SESSION_MEM_RESERVE_MB）")
+	sessionMemSafety := fs.Float64("session-mem-safety", envFloat64("BRIDGE_SESSION_MEM_SAFETY", 1.3), "动态容量：单会话内存估算放大系数（env BRIDGE_SESSION_MEM_SAFETY）")
+	sessionMin := fs.Int("session-min", int(envInt64("BRIDGE_SESSION_MIN", 1)), "动态容量下限；内存再紧也至少允许的会话数（env BRIDGE_SESSION_MIN）")
+	capacityRefresh := fs.Duration("session-capacity-refresh", envDuration("BRIDGE_SESSION_CAPACITY_REFRESH", 5*time.Second), "动态容量内存采样 TTL（env BRIDGE_SESSION_CAPACITY_REFRESH）")
 	timeout := fs.Duration("timeout", 15*time.Minute, "单任务默认超时")
 	maxOut := fs.Int64("max-output", 8<<20, "单任务输出上限（字节）")
 	execLinger := fs.Duration("exec-linger", 0, "任务 exit 帧后继续持有连接多久（如 250ms），给慢链路留出最后一帧的送达时间")
@@ -114,6 +120,12 @@ func cmdServe(args []string) {
 		SessionReplayBytes: *replayBytes,
 		SessionReplayCap:   *replayCap,
 		SessionQueueWait:   *queueWait,
+
+		SessionMemMB:           *sessionMem,
+		SessionMemReserveMB:    *sessionMemReserve,
+		SessionMemSafety:       *sessionMemSafety,
+		SessionMin:             *sessionMin,
+		SessionCapacityRefresh: *capacityRefresh,
 	}
 	srv := server.New(cfg)
 	// 远端 claude 的 --resume/auth 需要持久 HOME；/tmp 在 PrivateTmp 下重启即丢。
@@ -129,9 +141,51 @@ func cmdServe(args []string) {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 
-	log.Printf("bridge serve [reverse] name=%s relay=%s roots=%v session=%v read_only=%v max_jobs=%d session_idle=%s",
-		cfg.Name, registerURL, rootList, cfg.AllowSession, cfg.ReadOnly, cfg.MaxJobs, cfg.SessionIdle)
+	log.Printf("bridge serve [reverse] name=%s relay=%s roots=%v session=%v read_only=%v max_jobs=%d max_sessions=%d session_idle=%s",
+		cfg.Name, registerURL, rootList, cfg.AllowSession, cfg.ReadOnly, cfg.MaxJobs, cfg.MaxSessions, cfg.SessionIdle)
+	if cfg.SessionMemMB > 0 {
+		log.Printf("session capacity: dynamic session_mem=%dMB reserve=%dMB safety=%.2f min=%d refresh=%s",
+			cfg.SessionMemMB, cfg.SessionMemReserveMB, cfg.SessionMemSafety, cfg.SessionMin, cfg.SessionCapacityRefresh)
+	} else {
+		log.Printf("session capacity: fixed max_sessions=%d（设置 BRIDGE_SESSION_MEM_MB 可改为动态）", cfg.MaxSessions)
+	}
 	runReverse(registerURL, *name, token, handler, *reconnectDelay, sig)
+}
+
+func envInt64(k string, def int64) int64 {
+	s := strings.TrimSpace(os.Getenv(k))
+	if s == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func envFloat64(k string, def float64) float64 {
+	s := strings.TrimSpace(os.Getenv(k))
+	if s == "" {
+		return def
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+func envDuration(k string, def time.Duration) time.Duration {
+	s := strings.TrimSpace(os.Getenv(k))
+	if s == "" {
+		return def
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return def
+	}
+	return d
 }
 
 // reconnectMaxDelay 是重连退避的封顶值；基础间隔由 -reconnect-delay 指定。

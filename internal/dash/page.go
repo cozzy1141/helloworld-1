@@ -1335,7 +1335,10 @@ body.modal-open .content{overflow:hidden}
     return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
   }
 
-  function emptyBackends(){
+  function emptyBackends(total){
+    if(total>0){
+      return '<div class="empty-state">'+IC.server+'<strong>暂无在线执行端</strong><p>离线的执行端会自动隐藏，恢复连接后重新出现。</p></div>';
+    }
     return '<div class="empty-state">'+IC.server+'<strong>还没有后端</strong><p>在 <code>~/.config/bridge/backends.json</code> 里添加后端后，这里会自动出现。</p></div>';
   }
 
@@ -1374,11 +1377,12 @@ body.modal-open .content{overflow:hidden}
   function emptyQueue(){return ''}
 
   function render(st){
-    var bs=(st&&st.backends)||[];
-    var live=bs.filter(function(b){return b.ok&&b.sys&&b.sys.ok});
-    var okN=bs.filter(function(b){return b.ok}).length;
-    var bad=bs.filter(function(b){return !b.ok});
-    var badNames=bad.map(function(b){return b.name});
+    var all=(st&&st.backends)||[];
+    // 离线的执行端直接不展示：不占卡片、不点亮红色状态、不进标题告警。
+    var bs=all.filter(function(b){return b.ok});
+    var live=bs.filter(function(b){return b.sys&&b.sys.ok});
+    var okN=bs.length;
+    var total=all.length;
     var maxJobs=0,act=0,maxSess=0,sess=0;
     bs.forEach(function(b){
       maxJobs+=Number(b.max_jobs)||0;
@@ -1402,14 +1406,14 @@ body.modal-open .content{overflow:hidden}
     var loadAvg=live.length?loadSum/live.length:0;
     var loadPct=cores?loadAvg/cores*100:0;
 
-    avail.innerHTML='<strong>'+okN+'</strong><span>/ '+bs.length+'</span>';
+    avail.innerHTML='<strong>'+okN+'</strong><span>/ '+total+'</span>';
     segbar.innerHTML=bs.length?bs.map(function(b){
-      return '<i class="'+(b.ok?'ok':'bad')+'" style="flex:1"></i>';
+      return '<i class="ok" style="flex:1"></i>';
     }).join(''):'<i class="none" style="flex:1"></i>';
 
     var caption='采集于 '+fmtTime(st&&st.ts)+' · 5s 自动刷新';
-    if(!bs.length) caption='还没有配置后端 · 5s 自动刷新';
-    if(badNames.length) caption='<span class="bad">'+esc(badNames.join('、'))+' 离线</span> · '+caption;
+    if(!total) caption='还没有配置后端 · 5s 自动刷新';
+    else if(!bs.length) caption='暂无在线执行端 · 5s 自动刷新';
     sub.innerHTML=caption;
 
     var queuedN=Number((st&&st.queue&&st.queue.queued_n)||0);
@@ -1437,14 +1441,14 @@ body.modal-open .content{overflow:hidden}
         schedTone);
     }else{sf.hidden=true}
 
-    health.className='badge '+(bs.length?(bad.length?'badge-danger':'badge-success'):'badge-outline');
-    health.innerHTML='<span class="dot"></span>'+(bs.length?(okN+'/'+bs.length+' 在线'):'未配置');
-    sideDot.className='dot '+(bs.length?(bad.length?'bad':'ok'):'');
-    sideText.textContent=bs.length?(okN+' / '+bs.length+' 在线'):'尚未配置后端';
+    health.className='badge '+(bs.length?'badge-success':'badge-outline');
+    health.innerHTML='<span class="dot"></span>'+(bs.length?(okN+' 在线'):'无在线执行端');
+    sideDot.className='dot '+(bs.length?'ok':'');
+    sideText.textContent=bs.length?(okN+' / '+total+' 在线'):'无在线执行端';
     refreshAt.textContent=fmtTime(st&&st.ts);
     ver.textContent=(st&&st.version)||'bridge';
 
-    patch(grid,bs.length?bs.map(card).join(''):emptyBackends());
+    patch(grid,bs.length?bs.map(card).join(''):emptyBackends(total));
     bs.forEach(function(b){
       if(!(b.ok&&b.sys&&b.sys.ok)) return;
       var el=grid.querySelector('[data-b="'+String(b.name).replace(/"/g,'\\"')+'"]');
@@ -1460,12 +1464,12 @@ body.modal-open .content{overflow:hidden}
     var qnav=document.querySelector('.nav-link[data-sec="queue"]');
     if(qnav) qnav.style.display=hasQueue?'':'none';
 
-    $('#bksub').innerHTML=bs.length?esc(bs.length+' 个后端')+(bad.length?'<span class="bad"> · '+bad.length+' 个异常</span>':''):'还没有后端';
+    $('#bksub').innerHTML=total?(bs.length?esc(bs.length+' 个在线后端'):'暂无在线执行端'):'还没有后端';
     var footParts=['<span>bridge dash · '+esc((st&&st.version)||'dev')+'</span>',
       '<span>采集于 '+fmtTime(st&&st.ts)+' · '+(root.dataset.device==='mobile'?'移动端视图':'桌面视图')+'</span>'];
     if(st&&st.history_err) footParts.push('<span class="bad">趋势落盘失败：'+esc(st.history_err)+'</span>');
     foot.innerHTML=footParts.join('');
-    document.title=bad.length?('⚠ '+badNames.join('、')+' 离线 · bridge'):'bridge · 后端面板';
+    document.title='bridge · 后端面板';
     PINS=(st&&st.pins)||{};
     applyMe(st&&st.me);
     renderPlaceTargets(bs);

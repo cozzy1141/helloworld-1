@@ -57,6 +57,12 @@ func (s *Server) sysinfo() SysInfo {
 	si.MemOOMKills = cg.OOMKills
 	si.PressureSome10 = cg.PressureSome10
 	si.PressureFull10 = cg.PressureFull10
+	rt := runtimeLeaseFromEnv()
+	si.RuntimeKind = rt.Kind
+	si.RuntimeID = rt.ID
+	si.LeaseStatus = rt.Status
+	si.LeaseExpiresAt = rt.ExpiresAt
+	si.Accelerator = rt.Accelerator
 	if total, used, ok := sysprobe.DiskUsage(sessionHome); ok {
 		si.HomePath = sessionHome
 		si.HomeTotal = total / (1 << 20)

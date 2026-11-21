@@ -39,6 +39,19 @@
     "wait_s": 15,
     "strict": false
   },
+  "colab": {
+    "enabled": true,
+    "require_lease": true,
+    "drain_before_s": 600,
+    "min_remaining_s": 900,
+    "reserve_slots": 1,
+    "max_load_per_cpu": 1.0,
+    "max_mem_used_pct": 85,
+    "failure_threshold": 2,
+    "failure_cooldown_s": 300,
+    "affinity_scope": "lease",
+    "prefer_stable": true
+  },
   "agents": {
     "claude": {
       "home": "local",

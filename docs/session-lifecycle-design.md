@@ -250,6 +250,9 @@ client detach
          └─ 有槽位释放时 → 队首 resume（SIGCONT + attach）
 ```
 
+> 注：执行端的 `max_sessions` 现在可能是按宿主/cgroup 空余内存动态折算的**有效上限**，
+> 配置的 `-max-sessions` 只作硬顶。内存紧张时新会话会先排队，余量恢复后队首自动放行。
+
 设计要点（借鉴 Slurm）：
 - **挂起释放槽位**：被挂起的会话不占 `max_sessions`，让新会话能被接受。
 - **优先级**：交互式会话 > 后台任务；可 `--nice` 调整。

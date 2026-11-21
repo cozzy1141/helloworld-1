@@ -1,9 +1,11 @@
 BIN     := bridge
 VERSION ?= 1.0.0
+DOCKER_VERSION ?= $(VERSION)
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 DIST    := dist/bridge-$(VERSION)
 
-.PHONY: all build test regress e2e realtest vet bundle clean
+.PHONY: all build test regress e2e realtest vet bundle clean \
+	docker-build docker-relay docker-executor docker-smoke
 
 all: build
 
@@ -47,6 +49,22 @@ bundle: build
 	cp README.md $(DIST)/README.md
 	@tar czf $(DIST).tar.gz -C dist bridge-$(VERSION)
 	@echo "已生成 $(DIST).tar.gz"; ls -lh $(DIST).tar.gz
+
+# Docker 镜像：分发端 relay / 执行端 executor（可选交付方式）
+docker-build: docker-relay docker-executor
+
+docker-relay:
+	docker build --target relay --build-arg VERSION=$(DOCKER_VERSION) \
+		-t bridge-relay:$(DOCKER_VERSION) -f deploy/docker/Dockerfile .
+
+docker-executor:
+	docker build --target executor --build-arg VERSION=$(DOCKER_VERSION) \
+		-t bridge-executor:$(DOCKER_VERSION) -f deploy/docker/Dockerfile .
+
+docker-smoke:
+	RELAY_IMAGE=bridge-relay:$(DOCKER_VERSION) \
+	EXECUTOR_IMAGE=bridge-executor:$(DOCKER_VERSION) \
+	bash deploy/docker/smoke-test.sh
 
 clean:
 	rm -f $(BIN)

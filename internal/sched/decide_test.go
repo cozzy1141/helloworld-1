@@ -52,6 +52,10 @@ func newTestManager(t *testing.T, p Policy, u LocalUsage) (*Manager, string) {
 	path := filepath.Join(dir, "leases.json")
 	// 隔离真实状态：测试永远不能读写 $HOME 下的 affinity.json。
 	t.Setenv("BRIDGE_AFFINITY", filepath.Join(dir, "affinity.json"))
+	// 同理隔离 Colab 租约/排空/冷却状态。
+	t.Setenv("BRIDGE_COLAB_LEASE", filepath.Join(dir, "colab-lease.json"))
+	t.Setenv("BRIDGE_COLAB_CONTROL", filepath.Join(dir, "colab-control.json"))
+	t.Setenv("BRIDGE_COLAB_HEALTH", filepath.Join(dir, "colab-health.json"))
 	m := NewManager(p, OpenStore(path))
 	m.Usage = func() LocalUsage { return u }
 	return m, path

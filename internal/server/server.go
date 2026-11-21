@@ -55,6 +55,14 @@ type Config struct {
 	SessionReplayBytes int           // 每会话输出环上限（字节）；0 用默认 2MiB
 	SessionReplayCap   int           // 已废弃：旧的按帧数封顶参数，仅为兼容保留，不再生效
 	SessionQueueWait   time.Duration // 会话槽位满时排队等待的最长时间；0 表示不排队（旧行为：直接 busy）
+
+	// 动态会话容量：按宿主/cgroup 空余内存折算当前可接的会话数。
+	// SessionMemMB<=0 时关闭，保持固定 MaxSessions（旧行为）。
+	SessionMemMB           int64         // 单会话预估内存 MB
+	SessionMemReserveMB    int64         // 从宿主 MemAvailable 里留给其他负载的余量
+	SessionMemSafety       float64       // 估算放大系数，给启动抖动留余量
+	SessionMin             int           // 动态容量下限（<=0 用默认 1）
+	SessionCapacityRefresh time.Duration // 内存采样 TTL
 }
 
 // Server 是执行端 HTTP 服务。
@@ -72,6 +80,13 @@ type Server struct {
 	active    int64           // 已占任务槽
 	sessions  int64           // 已占会话槽
 	probe     *sysprobe.Probe // 主机画像采集（保住上次采样才能算 cpu%/网速）
+
+	// 动态容量：capProbe 可在测试里替换；capInputs 带 TTL 缓存。
+	capMu     sync.Mutex
+	capAt     time.Time
+	capReady  bool
+	capInputs capacityInputs
+	capProbe  func() capacityInputs
 
 	smgr   *sessionManager   // 全部存活会话（旧式 + 可恢复）
 	replay *auth.ReplayCache // 时间窗内用过的 nonce，拒绝重放
@@ -109,6 +124,18 @@ func New(cfg Config) *Server {
 	if cfg.SessionReplayBytes < minReplayBytes {
 		cfg.SessionReplayBytes = minReplayBytes
 	}
+	if cfg.SessionMemReserveMB <= 0 {
+		cfg.SessionMemReserveMB = 512
+	}
+	if cfg.SessionMemSafety <= 0 {
+		cfg.SessionMemSafety = 1.3
+	}
+	if cfg.SessionMin <= 0 {
+		cfg.SessionMin = 1
+	}
+	if cfg.SessionCapacityRefresh <= 0 {
+		cfg.SessionCapacityRefresh = 5 * time.Second
+	}
 	// 根路径统一清洗，避免 "/work/" 与 "/work" 两种写法导致前缀判断漏判。
 	for i, r := range cfg.AllowedRoots {
 		cfg.AllowedRoots[i] = filepath.Clean(r)
@@ -129,9 +156,10 @@ func New(cfg Config) *Server {
 				return strings.Contains(o, r.Host)
 			},
 		},
-		probe:  sysprobe.New(),
-		smgr:   newSessionManager(),
-		replay: auth.NewReplayCache(),
+		probe:    sysprobe.New(),
+		capProbe: defaultCapacityInputs,
+		smgr:     newSessionManager(),
+		replay:   auth.NewReplayCache(),
 
 		attachPing:    25 * time.Second,
 		attachTimeout: 75 * time.Second,
@@ -215,6 +243,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	si := s.sysinfo()
+	sc := s.capacity()
 	fmt.Fprintf(w, `<!doctype html><meta charset=utf-8><title>bridge runner</title>
 <style>body{font:14px/1.6 ui-monospace,monospace;margin:40px;max-width:720px;color:#222}
 code{background:#f4f4f4;padding:2px 6px;border-radius:4px}b{color:#0a7}
@@ -229,7 +258,7 @@ table{border-collapse:collapse}td{padding:2px 14px 2px 0}td:first-child{color:#6
 <tr><td>进程</td><td>%d</td></tr>
 </table>
 <p>该端点仅接受 HMAC 签名请求：健康检查 <code>/v1/health</code>，主机画像 <code>/v1/sysinfo</code>，进程表 <code>/v1/procs</code>，终止进程 <code>POST /v1/kill</code>。</p>`,
-		s.cfg.Name, s.cfg.MaxJobs, s.cfg.MaxSessions, time.Since(s.started).Truncate(time.Second),
+		s.cfg.Name, s.cfg.MaxJobs, sc.Limit, time.Since(s.started).Truncate(time.Second),
 		si.MemAvailM, si.MemTotalM, fmtPct(si.MemUsedP),
 		si.SwapUsedM, si.SwapTotal,
 		si.Load1, si.Load5, si.Load15, si.CPU,
@@ -242,35 +271,51 @@ func fmtPct(v float64) string {
 	return strconv.FormatFloat(v, 'f', 1, 64)
 }
 
+func capacityMode(sc sessionCapacity) string {
+	if sc.Dynamic {
+		return "dynamic"
+	}
+	return "fixed"
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	cg := sysprobe.ReadCgroup("")
+	rt := runtimeLeaseFromEnv()
 	sessions := atomic.LoadInt64(&s.sessions)
-	free := s.cfg.MaxSessions - int(sessions)
+	sc := s.capacity()
+	free := sc.Limit - int(sessions)
 	if free < 0 {
 		free = 0
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(map[string]any{
-		"ok":                   true,
-		"name":                 s.cfg.Name,
-		"uptime_s":             int(time.Since(s.started).Seconds()),
-		"active":               atomic.LoadInt64(&s.active),
-		"max_jobs":             s.cfg.MaxJobs,
-		"sessions":             sessions,
-		"max_sessions":         s.cfg.MaxSessions,
-		"free_sessions":        free,
-		"session_idle_s":       int(s.cfg.SessionIdle.Seconds()),
-		"session":              s.cfg.AllowSession,
-		"session_resume":       s.cfg.SessionDetachGrace > 0,
-		"session_grace_s":      int(s.cfg.SessionDetachGrace.Seconds()),
-		"resumable_sessions":   s.smgr.count(),
-		"suspended":            s.smgr.countState(lifecycle.StateSuspended),
-		"queued":               atomic.LoadInt64(&s.queued),
-		"session_queue_wait_s": int(s.cfg.SessionQueueWait.Seconds()),
-		"proto":                proto.ProtocolVersion,
-		"fs_file":              true,
-		"host":                 hostname(),
+		"ok":                     true,
+		"name":                   s.cfg.Name,
+		"uptime_s":               int(time.Since(s.started).Seconds()),
+		"active":                 atomic.LoadInt64(&s.active),
+		"max_jobs":               s.cfg.MaxJobs,
+		"sessions":               sessions,
+		"max_sessions":           sc.Limit,
+		"max_sessions_cap":       sc.Cap,
+		"capacity_mode":          capacityMode(sc),
+		"capacity_reason":        sc.Reason,
+		"session_mem_mb":         sc.PerSessionMB,
+		"session_mem_reserve_mb": s.cfg.SessionMemReserveMB,
+		"mem_headroom_mb":        sc.HeadroomMB,
+		"mem_budget_mb":          sc.BudgetMB,
+		"free_sessions":          free,
+		"session_idle_s":         int(s.cfg.SessionIdle.Seconds()),
+		"session":                s.cfg.AllowSession,
+		"session_resume":         s.cfg.SessionDetachGrace > 0,
+		"session_grace_s":        int(s.cfg.SessionDetachGrace.Seconds()),
+		"resumable_sessions":     s.smgr.count(),
+		"suspended":              s.smgr.countState(lifecycle.StateSuspended),
+		"queued":                 atomic.LoadInt64(&s.queued),
+		"session_queue_wait_s":   int(s.cfg.SessionQueueWait.Seconds()),
+		"proto":                  proto.ProtocolVersion,
+		"fs_file":                true,
+		"host":                   hostname(),
 
 		// —— 资源水位：调度器/路由的准入依据（旧客户端忽略）——
 		"mem_total_mb":    sysprobe.MemTotalMB(),
@@ -285,7 +330,37 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"pressure_full10": cg.PressureFull10,
 		"load1":           sysprobe.Load1(),
 		"cpu":             runtime.NumCPU(),
+
+		// —— 运行时租约：Colab 等"临时执行端"由启动器注入环境变量 ——
+		"runtime_kind":     rt.Kind,
+		"runtime_id":       rt.ID,
+		"lease_status":     rt.Status,
+		"lease_expires_at": rt.ExpiresAt,
+		"accelerator":      rt.Accelerator,
 	})
+}
+
+// runtimeLease 读取启动器注入的运行时身份。普通执行端全部为空。
+//
+// 这些字段只描述"我挂在什么 runtime 上"，不含 token；调度器据此做临期
+// 排空和租约级 affinity，不能让 Colab 的临时性被当成常驻机器。
+type runtimeLease struct {
+	Kind        string
+	ID          string
+	Status      string
+	ExpiresAt   int64
+	Accelerator string
+}
+
+func runtimeLeaseFromEnv() runtimeLease {
+	expires, _ := strconv.ParseInt(strings.TrimSpace(os.Getenv("BRIDGE_LEASE_EXPIRES_AT")), 10, 64)
+	return runtimeLease{
+		Kind:        strings.TrimSpace(os.Getenv("BRIDGE_RUNTIME_KIND")),
+		ID:          strings.TrimSpace(os.Getenv("BRIDGE_RUNTIME_ID")),
+		Status:      strings.TrimSpace(os.Getenv("BRIDGE_LEASE_STATUS")),
+		ExpiresAt:   expires,
+		Accelerator: strings.TrimSpace(os.Getenv("BRIDGE_ACCELERATOR")),
+	}
 }
 
 func hostname() string {
@@ -349,7 +424,7 @@ type slotWaiter struct {
 func (s *Server) tryAcquireSessionSlot() bool {
 	s.qmu.Lock()
 	defer s.qmu.Unlock()
-	if len(s.waiters) > 0 || s.slotsUsed >= s.cfg.MaxSessions {
+	if len(s.waiters) > 0 || s.slotsUsed >= s.effectiveMaxSessions() {
 		return false
 	}
 	s.slotsUsed++
@@ -431,7 +506,7 @@ func (s *Server) waitSessionSlotFor(ctx context.Context, id, cwd string, onQueue
 	w := &slotWaiter{id: id, cwd: cwd, since: time.Now(), ready: make(chan struct{}), moved: make(chan struct{}, 1)}
 	s.qmu.Lock()
 	// 入队前再看一眼：上面那次尝试之后可能刚好有槽位空出来。
-	if len(s.waiters) == 0 && s.slotsUsed < s.cfg.MaxSessions {
+	if len(s.waiters) == 0 && s.slotsUsed < s.effectiveMaxSessions() {
 		s.slotsUsed++
 		atomic.StoreInt64(&s.sessions, int64(s.slotsUsed))
 		s.qmu.Unlock()
@@ -454,6 +529,12 @@ func (s *Server) waitSessionSlotFor(ctx context.Context, id, cwd string, onQueue
 	keepalive := time.NewTicker(queueKeepalive)
 	defer keepalive.Stop()
 	for {
+		// 动态容量可能在没有会话退出时变大（宿主回收了内存）。队首不需要等
+		// releaseSession 的移交，自己就能把新增的槽位拿走；后面的会收到 moved。
+		if s.tryTakeQueuedSlot(w) {
+			logf("session dequeued backend=%s waited=%s cwd=%s (capacity)", s.cfg.Name, time.Since(w.since).Round(time.Millisecond), cwd)
+			return nil
+		}
 		if onQueued != nil && pos > 0 {
 			onQueued(pos)
 		}

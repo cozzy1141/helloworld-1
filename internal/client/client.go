@@ -49,6 +49,9 @@ type Backend struct {
 	// 空表示只支持 pi（bridge 的默认能力）；claude 远端需要显式声明，
 	// 避免把 claude 发到一个没有二进制/认证的机器上。
 	Agents []string `json:"agents,omitempty"`
+	// Kind 标注执行端的运行时类型；目前用于 "colab"（临时 CPU runtime，
+	// 有租约/TTL）。留空表示普通常驻执行端，走通用调度规则。
+	Kind string `json:"kind,omitempty"`
 }
 
 // Client 绑定一个远端后端。
@@ -121,15 +124,23 @@ func (c *Client) sign(req *http.Request, bodyHash string) error {
 
 // Health 探测执行端。
 type Health struct {
-	OK           bool   `json:"ok"`
-	Name         string `json:"name"`
-	UptimeS      int    `json:"uptime_s"`
-	Active       int64  `json:"active"`
-	MaxJobs      int    `json:"max_jobs"`
-	Sessions     int64  `json:"sessions"`
-	MaxSessions  int    `json:"max_sessions"`
-	SessionIdleS int    `json:"session_idle_s"` // 空闲会话回收阈值（秒）
-	Session      bool   `json:"session"`
+	OK          bool   `json:"ok"`
+	Name        string `json:"name"`
+	UptimeS     int    `json:"uptime_s"`
+	Active      int64  `json:"active"`
+	MaxJobs     int    `json:"max_jobs"`
+	Sessions    int64  `json:"sessions"`
+	MaxSessions int    `json:"max_sessions"`
+	// 动态容量：max_sessions 是当前有效上限，max_sessions_cap 是配置硬顶。
+	MaxSessionsCap      int    `json:"max_sessions_cap,omitempty"`
+	CapacityMode        string `json:"capacity_mode,omitempty"`
+	CapacityReason      string `json:"capacity_reason,omitempty"`
+	SessionMemMB        int64  `json:"session_mem_mb,omitempty"` // 有效单会话预算（已乘 safety）
+	SessionMemReserveMB int64  `json:"session_mem_reserve_mb,omitempty"`
+	MemHeadroomMB       int64  `json:"mem_headroom_mb,omitempty"`
+	MemBudgetMB         int64  `json:"mem_budget_mb,omitempty"`
+	SessionIdleS        int    `json:"session_idle_s"` // 空闲会话回收阈值（秒）
+	Session             bool   `json:"session"`
 	// 会话韧性（R1/P2）可观测字段。
 	SessionResume     bool   `json:"session_resume"`       // 是否启用可恢复会话
 	SessionGraceS     int    `json:"session_grace_s"`      // detach 保活宽限期（秒）
@@ -155,6 +166,14 @@ type Health struct {
 	PressureFull10 float64 `json:"pressure_full10,omitempty"`
 	Load1          float64 `json:"load1,omitempty"`
 	CPU            int     `json:"cpu,omitempty"`
+
+	// —— 运行时租约（Colab 等临时执行端自报；普通执行端为空）——
+	// Kind 来自 backends.json，其余来自执行端 /v1/health。
+	RuntimeKind    string `json:"runtime_kind,omitempty"`
+	RuntimeID      string `json:"runtime_id,omitempty"`
+	LeaseStatus    string `json:"lease_status,omitempty"`
+	LeaseExpiresAt int64  `json:"lease_expires_at,omitempty"`
+	Accelerator    string `json:"accelerator,omitempty"`
 
 	ErrText  string `json:"-"`
 	LatencyM int64  `json:"-"`

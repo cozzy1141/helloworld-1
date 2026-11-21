@@ -90,6 +90,64 @@ func (p AffinityPolicy) IsEnabled() bool { return p.Enabled == nil || *p.Enabled
 // IsStrict 默认软约束。
 func (p AffinityPolicy) IsStrict() bool { return p.Strict != nil && *p.Strict }
 
+// ColabPolicy 是临时执行端（Colab CPU runtime）的专用准入策略。
+//
+// Colab 和普通执行端有四个本质差别，通用调度规则看不到：
+//  1. 它挂在一个有 TTL 的 runtime 上，到期/被回收时进程会直接消失；
+//  2. 一个账号只有一个 runtime 槽位，不能像常驻机器那样横向扩；
+//  3. 它只有 2 vCPU，交互型负载放上去只会变慢；
+//  4. runtime 换代后，旧的会话文件/上下文可能已经不在了。
+//
+// 因此这里只做"何时不该把新会话放上去"：租约必须 active、剩余时间要够、
+// 必须给应急/接续留槽位、临期排空、连续连不上要冷却、affinity 按租约隔离。
+type ColabPolicy struct {
+	Enabled      *bool `json:"enabled"`       // 默认 true
+	RequireLease *bool `json:"require_lease"` // 默认 true：没有租约元数据就不接新活
+	// DrainBeforeS 是"临期排空窗口"：剩余租约时间小于它就不再接新会话。
+	DrainBeforeS int `json:"drain_before_s"`
+	// MinRemainingS 是接新会话所需的最小剩余时间（比排空窗口更保守）。
+	MinRemainingS int `json:"min_remaining_s"`
+	// ReserveSlots 是保留的会话槽位数；0 用默认 1，负值表示不保留。
+	ReserveSlots int `json:"reserve_slots"`
+	// MaxLoadPerCPU / MaxMemUsedPct 是比通用阈值更保守的 Colab 门槛。
+	MaxLoadPerCPU float64 `json:"max_load_per_cpu"`
+	MaxMemUsedPct float64 `json:"max_mem_used_pct"`
+	// 连续失败达到阈值后冷却 FailureCooldownS；避免反复往上送会话再失败。
+	FailureThreshold int `json:"failure_threshold"`
+	FailureCooldownS int `json:"failure_cooldown_s"`
+	// AffinityScope：lease（默认）表示 runtime 换代即忘掉 affinity；
+	// backend 表示沿用原来的"只看后端名"语义。
+	AffinityScope string `json:"affinity_scope"`
+	// PreferStable 默认 true：只要还有常驻执行端能接，就不把会话优先送到
+	// Colab。Colab 是"溢出/保底"层，2 vCPU 且随时可能被回收，不应仅因为
+	// 内存数字好看就压过稳定的 agent 后端。
+	PreferStable *bool `json:"prefer_stable"`
+}
+
+// IsEnabled 默认开启。
+func (p ColabPolicy) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
+
+// RequiresLease 默认要求租约元数据。执行端会自报，admin 也会发布租约文件；
+// 两者都没有时宁可不接新活，也不要把会话送到一个身份不明的临时机器上。
+func (p ColabPolicy) RequiresLease() bool { return p.RequireLease == nil || *p.RequireLease }
+
+// AffinityByLease 默认按租约隔离。
+func (p ColabPolicy) AffinityByLease() bool { return p.AffinityScope != "backend" }
+
+// PrefersStable 默认把 Colab 当溢出层，常驻执行端优先。
+func (p ColabPolicy) PrefersStable() bool { return p.PreferStable == nil || *p.PreferStable }
+
+// Reserved 返回实际保留的槽位数。
+func (p ColabPolicy) Reserved() int {
+	if p.ReserveSlots < 0 {
+		return 0
+	}
+	if p.ReserveSlots == 0 {
+		return 1
+	}
+	return p.ReserveSlots
+}
+
 // TTL 返回记录有效期。normalize 会把配置里的缺省/非正数填成 168h；
 // <=0 只在直接构造 Policy（测试/内部）时表示不过期。
 func (p AffinityPolicy) TTL() time.Duration {
@@ -105,6 +163,7 @@ type Policy struct {
 	Local    LocalPolicy            `json:"local"`
 	Remote   RemotePolicy           `json:"remote"`
 	Affinity AffinityPolicy         `json:"affinity"`
+	Colab    ColabPolicy            `json:"colab"`
 	Agents   map[string]AgentPolicy `json:"agents"`
 }
 
@@ -149,6 +208,19 @@ func DefaultPolicy() Policy {
 			MaxEntries: 2000,
 			WaitS:      15,
 			Strict:     boolPtr(false),
+		},
+		Colab: ColabPolicy{
+			Enabled:          boolPtr(true),
+			RequireLease:     boolPtr(true),
+			DrainBeforeS:     600, // 最后 10 分钟不再接新会话
+			MinRemainingS:    900, // 至少还要有 15 分钟
+			ReserveSlots:     1,   // 两个槽位留一个给接续/应急
+			MaxLoadPerCPU:    1.0,
+			MaxMemUsedPct:    85,
+			FailureThreshold: 2,
+			FailureCooldownS: 300,
+			AffinityScope:    "lease",
+			PreferStable:     boolPtr(true),
 		},
 		Agents: map[string]AgentPolicy{
 			"claude":  {Home: "local", Spill: "remote", RemoteMode: "autonomous"},
@@ -251,6 +323,41 @@ func (p *Policy) normalize() {
 	}
 	if p.Affinity.Strict == nil {
 		p.Affinity.Strict = boolPtr(false)
+	}
+	if p.Colab.Enabled == nil {
+		p.Colab.Enabled = boolPtr(true)
+	}
+	if p.Colab.RequireLease == nil {
+		p.Colab.RequireLease = boolPtr(true)
+	}
+	if p.Colab.DrainBeforeS <= 0 {
+		p.Colab.DrainBeforeS = 600
+	}
+	if p.Colab.MinRemainingS <= 0 {
+		p.Colab.MinRemainingS = 900
+	}
+	if p.Colab.ReserveSlots < 0 {
+		p.Colab.ReserveSlots = 0
+	}
+	if p.Colab.MaxLoadPerCPU <= 0 {
+		p.Colab.MaxLoadPerCPU = 1.0
+	}
+	if p.Colab.MaxMemUsedPct <= 0 {
+		p.Colab.MaxMemUsedPct = 85
+	}
+	if p.Colab.FailureThreshold <= 0 {
+		p.Colab.FailureThreshold = 2
+	}
+	if p.Colab.FailureCooldownS <= 0 {
+		p.Colab.FailureCooldownS = 300
+	}
+	switch p.Colab.AffinityScope {
+	case "backend":
+	default:
+		p.Colab.AffinityScope = "lease"
+	}
+	if p.Colab.PreferStable == nil {
+		p.Colab.PreferStable = boolPtr(true)
 	}
 	if p.Agents == nil {
 		p.Agents = map[string]AgentPolicy{}

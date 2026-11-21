@@ -48,7 +48,7 @@ def log(msg):
 def ssh(args, timeout=20):
     try:
         r = subprocess.run(SSH_BASE + [HOST] + args, capture_output=True,
-                           text=True, timeout=timeout)
+                           text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout, r.stderr
     except Exception as e:
         return 1, "", str(e)
@@ -97,7 +97,7 @@ def push(local_name, remote_name, sp):
         src, dst,
     ]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         if r.returncode != 0:
             log("push %s -> %s failed: %s" % (local_name, remote_name,
                                               (r.stderr or r.stdout).strip()[:200]))
@@ -115,7 +115,7 @@ def pull(remote_name, local_name, sp):
         src, dst,
     ]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         if r.returncode != 0:
             log("pull %s -> %s failed: %s" % (remote_name, local_name,
                                               (r.stderr or r.stdout).strip()[:200]))
@@ -183,7 +183,7 @@ def push_session(sid, cwd):
         path, dst,
     ]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
         if r.returncode != 0:
             log("push-session %s -> %s failed: %s" % (sid, remote_dir,
                                                       (r.stderr or r.stdout).strip()[:200]))
@@ -199,7 +199,7 @@ def push_session(sid, cwd):
             sub + "/", dst + sid + "/",
         ]
         try:
-            subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            subprocess.run(cmd, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
         except Exception as e:
             log("push-session %s subdir exc: %s" % (sid, e))
     log("push-session %s -> %s ok" % (sid, remote_dir))

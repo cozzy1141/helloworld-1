@@ -409,8 +409,18 @@ func cmdShim(args []string) {
 		if res.NeverConnected && gotSignalOrNil(sigDone, &gotSignal) == nil {
 			// 这个后端压根没接上：换下一个。输入一个字节都没丢（仍从 0 保留）。
 			logf.Printf("DIAL-FAIL backend=%s err=%s", b.Name, res.Reason)
+			if isColabBackend(rt, b) {
+				// 临时执行端连不上往往不是"这一条会话的问题"：记录连续失败，
+				// 冷却期内不再把新会话送给它，避免每次重试都白等一轮。
+				schedMgr.NoteRemoteFailure(b.Name, res.Reason)
+				logf.Printf("COLAB-FAIL backend=%s reason=%s", b.Name, res.Reason)
+			}
 			rt.Invalidate(b.Name)
 			continue
+		}
+		if !res.NeverConnected {
+			// 至少成功建立过会话：清掉该后端的连续失败冷却。
+			schedMgr.NoteRemoteSuccess(b.Name)
 		}
 		if sessionRemotePath != "" {
 			// 被信号终止时上游很快会补一刀 SIGKILL，拉回会话文件只给很短的时间。
@@ -1116,4 +1126,16 @@ func sanitizeArgsForLog(args []string) []string {
 		}
 	}
 	return out
+}
+
+// isColabBackend 判断一个后端是否是临时 runtime。配置里的 kind 是显式声明，
+// 执行端 health 里的 runtime_kind 是自报兜底：两者任一命中即可。
+func isColabBackend(rt *router.Router, b client.Backend) bool {
+	if strings.EqualFold(strings.TrimSpace(b.Kind), "colab") {
+		return true
+	}
+	if h, ok := rt.Cached(b.Name); ok {
+		return strings.EqualFold(strings.TrimSpace(h.RuntimeKind), "colab")
+	}
+	return false
 }

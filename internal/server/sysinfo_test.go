@@ -264,3 +264,17 @@ func (s *sleeper) waitGone(d time.Duration) bool {
 		return false
 	}
 }
+
+// 执行端自报的 runtime 租约必须能从环境变量读出来；调度器靠它识别 Colab。
+func TestRuntimeLeaseFromEnv(t *testing.T) {
+	t.Setenv("BRIDGE_RUNTIME_KIND", "colab")
+	t.Setenv("BRIDGE_RUNTIME_ID", "lease-abc")
+	t.Setenv("BRIDGE_LEASE_STATUS", "active")
+	t.Setenv("BRIDGE_LEASE_EXPIRES_AT", "1795299999")
+	t.Setenv("BRIDGE_ACCELERATOR", "CPU")
+	rt := runtimeLeaseFromEnv()
+	if rt.Kind != "colab" || rt.ID != "lease-abc" || rt.Status != "active" ||
+		rt.ExpiresAt != 1795299999 || rt.Accelerator != "CPU" {
+		t.Fatalf("runtimeLeaseFromEnv = %+v", rt)
+	}
+}

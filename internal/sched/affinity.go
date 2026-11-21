@@ -24,9 +24,12 @@ import (
 //     因为执行端默认 grace=0 且新 shim 没有输出/输入游标，贸然 attach 会
 //     重复输出或触发 stdin offset fatal（见 docs/rewrite-v2-design.md §4.6）。
 type Affinity struct {
-	Key         string `json:"key"`
-	Agent       string `json:"agent"`
-	Backend     string `json:"backend"`
+	Key     string `json:"key"`
+	Agent   string `json:"agent"`
+	Backend string `json:"backend"`
+	// RuntimeID 是执行端自报的 runtime 身份（Colab 租约 id）。临时执行端
+	// 换代后旧会话文件不一定还在，调度器据此作废旧 affinity；普通执行端为空。
+	RuntimeID   string `json:"runtime_id,omitempty"`
 	Cwd         string `json:"cwd,omitempty"`
 	SessionID   string `json:"session_id,omitempty"`
 	ResumeToken string `json:"resume_token,omitempty"`
@@ -183,6 +186,10 @@ func (s *AffinityStore) upsert(a Affinity, cas bool) error {
 			}
 			if a.ResumeToken == "" {
 				a.ResumeToken = old.ResumeToken
+			}
+			// 普通执行端没有 runtime id：别把旧值抹掉。
+			if a.RuntimeID == "" {
+				a.RuntimeID = old.RuntimeID
 			}
 		}
 		if a.CreatedAt <= 0 {

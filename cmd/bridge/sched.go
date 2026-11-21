@@ -11,7 +11,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/sched"
 )
 
@@ -37,9 +36,12 @@ func normalizeSchedKey(k string) string {
 //
 //	bridge sched status            本地水位、策略、租约
 //	bridge sched leases            当前租约表
+//	bridge sched colab             Colab 租约/准入/冷却（调度模块视图）
 //	bridge sched why <key>         解释“这条会话会怎么放”（dry-run，不写租约）
+//	bridge sched drain <backend>   排空：停止接新会话（-for 30m -reason ...）
+//	bridge sched resume <backend>  取消排空
 func cmdSched(args []string) {
-	const usage = "用法: bridge sched status|leases|affinity|why <key>|clear <key>|forget <key>|gc [-config PATH] [-agent claude|pi] [-cwd DIR] [-pin local|backend] [-resume] [-no-affinity]"
+	const usage = "用法: bridge sched status|leases|affinity|colab|why <key>|clear <key>|forget <key>|gc|drain <backend>|resume <backend> [-config PATH] [-agent claude|pi] [-cwd DIR] [-pin local|backend] [-resume] [-no-affinity] [-for 30m] [-reason TEXT]"
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
@@ -53,11 +55,38 @@ func cmdSched(args []string) {
 	resume := fs.Bool("resume", false, "按恢复会话预测（持久 affinity 生效）")
 	noAffinity := fs.Bool("no-affinity", false, "忽略持久 affinity")
 	full := fs.Bool("full", false, "显示完整会话 id（affinity 列表默认脱敏）")
+	drainFor := fs.Duration("for", 30*time.Minute, "排空时长（drain 子命令）")
+	reason := fs.String("reason", "", "排空原因（drain 子命令）")
 	flags, rest := splitFlags(args[1:], "resume", "no-affinity", "full")
 	fs.Parse(flags)
 
 	policy, mgr := loadSchedPolicy(&logger{})
 	switch sub {
+	case "colab":
+		printSchedColab(*cfgPath, &policy, mgr, *agent, *cwd)
+	case "drain":
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, usage)
+			os.Exit(2)
+		}
+		backend := rest[0]
+		if err := mgr.ColabDrain(backend, *drainFor, *reason); err != nil {
+			fmt.Fprintln(os.Stderr, "排空失败:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("已排空 %s：%s 内不再接新会话（%s）\n", backend,
+			drainFor.String(), firstNonEmpty(*reason, "manual"))
+	case "resume":
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, usage)
+			os.Exit(2)
+		}
+		backend := rest[0]
+		if err := mgr.ColabResume(backend); err != nil {
+			fmt.Fprintln(os.Stderr, "取消排空失败:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("已恢复 %s：允许接新会话\n", backend)
 	case "status":
 		printSchedStatus(policy, mgr)
 	case "leases":
@@ -153,6 +182,33 @@ func printSchedStatus(policy sched.Policy, mgr *sched.Manager) {
 	}
 	fmt.Println()
 	fmt.Printf("leases live: %d\n", len(st.Leases))
+	cp := policy.Colab
+	fmt.Printf("colab:       enabled=%v require_lease=%v drain_before=%s min_remaining=%s reserve=%d load/cpu=%.2f mem<=%.0f%% fail=%d/%s affinity=%s\n",
+		cp.IsEnabled(), cp.RequiresLease(), time.Duration(cp.DrainBeforeS)*time.Second,
+		time.Duration(cp.MinRemainingS)*time.Second, cp.Reserved(), cp.MaxLoadPerCPU,
+		cp.MaxMemUsedPct, cp.FailureThreshold,
+		time.Duration(cp.FailureCooldownS)*time.Second, cp.AffinityScope)
+	if mgr.Colab != nil {
+		fmt.Printf("colab state: lease=%s control=%s health=%s\n",
+			mgr.Colab.LeasePath, mgr.Colab.ControlPath, mgr.Colab.HealthPath)
+		for _, l := range mgr.Colab.ColabLeases() {
+			fmt.Printf("  lease %-10s id=%-14s status=%-8s expires=%s\n",
+				l.Backend, orDash(l.ID), orDash(l.Status), expiryText(l.ExpiresAt, time.Now()))
+		}
+		for name, ctl := range mgr.Colab.Control {
+			if ctl.DrainUntil > time.Now().Unix() {
+				fmt.Printf("  drain %-10s until=%s reason=%s\n",
+					name, time.Unix(ctl.DrainUntil, 0).Format(time.RFC3339), orDash(ctl.Reason))
+			}
+		}
+		for name, h := range mgr.Colab.Health {
+			if h.CooldownUntil > time.Now().Unix() || h.ConsecutiveFailures > 0 {
+				fmt.Printf("  health %-9s failures=%d cooldown=%s err=%s\n",
+					name, h.ConsecutiveFailures,
+					expiryText(h.CooldownUntil, time.Now()), orDash(h.LastError))
+			}
+		}
+	}
 }
 
 func printSchedLeases(mgr *sched.Manager) {
@@ -229,13 +285,14 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 	}
 	// dry-run：强制 observe，Decide 只预测不写租约。
 	mgr.Policy.Mode = sched.ModeObserve
+	cands := buildSchedCandidates(ctx, rt, agent)
 	d, err := mgr.Decide(sched.Request{
 		Key:                key,
 		Agent:              agent,
 		Cwd:                cwd,
 		Pin:                pin,
 		RemoteCapable:      remoteCapable(ctx, rt, agent),
-		Candidates:         buildSchedCandidates(ctx, rt, agent),
+		Candidates:         cands,
 		ConfiguredBackends: configuredBackends(rt),
 		Resume:             resume,
 		IgnoreAffinity:     noAffinity,
@@ -250,7 +307,8 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 	fmt.Printf("pin:        %q\n", pin)
 	fmt.Printf("resume:     %v\n", resume)
 	if a, ok := mgr.AffinityFor(key); ok && !noAffinity {
-		fmt.Printf("affinity:   %s (agent=%s updated=%d)\n", a.Backend, a.Agent, a.UpdatedAt)
+		fmt.Printf("affinity:   %s (agent=%s runtime=%s updated=%d)\n",
+			a.Backend, a.Agent, orDash(a.RuntimeID), a.UpdatedAt)
 	} else {
 		fmt.Printf("affinity:   -\n")
 	}
@@ -262,15 +320,140 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 	if len(d.Ordered) > 0 {
 		fmt.Printf("remote order: %v\n", d.Ordered)
 	}
-	rows := rt.All(ctx)
-	for _, r := range rows {
-		if r.Backend.Local {
+	if len(d.Rejected) > 0 {
+		names := make([]string, 0, len(d.Rejected))
+		for name := range d.Rejected {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fmt.Printf("rejected %-12s %s\n", name, d.Rejected[name])
+		}
+	}
+	for _, c := range cands {
+		fmt.Printf("backend %-12s ok=%v sessions=%d/%d mem_avail=%dMB working=%dMB high=%dMB max=%dMB load=%.2f cpu=%d can_%s=%v kind=%s\n",
+			c.Name, c.Healthy, c.Sessions, c.MaxSessions, c.MemAvailMB, c.MemWorkingMB,
+			c.MemHighMB, c.MemMaxMB, c.Load1, c.CPU, sched.Class(agent), c.CanAgent, orDash(c.Kind))
+		if c.IsColab() {
+			adm := mgr.ColabAdmission(c, time.Now())
+			fmt.Printf("        colab runtime=%s id=%s lease=%s expires=%s remaining=%s admit=%v reason=%s\n",
+				orDash(c.RuntimeKind), orDash(c.RuntimeID), orDash(c.LeaseStatus),
+				expiryText(c.LeaseExpiresAt, time.Now()), remainingText(adm.RemainingS),
+				adm.Admitted, adm.Reason)
+		}
+	}
+}
+
+// printSchedColab 是 Colab 调度模块的运维视图：租约、准入、排空、冷却。
+func printSchedColab(cfgPath string, policy *sched.Policy, mgr *sched.Manager, agent, cwd string) {
+	rt := mustRouter(cfgPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	cp := policy.Colab
+	fmt.Printf("policy:     enabled=%v require_lease=%v drain_before=%s min_remaining=%s reserve=%d\n",
+		cp.IsEnabled(), cp.RequiresLease(), time.Duration(cp.DrainBeforeS)*time.Second,
+		time.Duration(cp.MinRemainingS)*time.Second, cp.Reserved())
+	fmt.Printf("            load/cpu<=%.2f mem<=%.0f%% fail=%d cooldown=%s affinity=%s\n",
+		cp.MaxLoadPerCPU, cp.MaxMemUsedPct, cp.FailureThreshold,
+		time.Duration(cp.FailureCooldownS)*time.Second, cp.AffinityScope)
+	if mgr.Colab != nil {
+		fmt.Printf("state:      lease=%s\n            control=%s\n            health=%s\n",
+			mgr.Colab.LeasePath, mgr.Colab.ControlPath, mgr.Colab.HealthPath)
+	}
+
+	cands := buildSchedCandidates(ctx, rt, agent)
+	now := time.Now()
+	found := false
+	for _, c := range cands {
+		if !c.IsColab() {
 			continue
 		}
-		h := r.Health
-		fmt.Printf("backend %-12s ok=%v sessions=%d/%d mem_avail=%dMB working=%dMB high=%dMB max=%dMB load=%.2f cpu=%d can_%s=%v\n",
-			r.Backend.Name, r.OK, h.Sessions, h.MaxSessions, h.MemAvailMB, h.MemWorkingMB,
-			h.MemHighMB, h.MemMaxMB, h.Load1, h.CPU, sched.Class(agent),
-			backendCanAgent(client.Backend{Name: r.Backend.Name, Session: r.Backend.Session, Agents: r.Backend.Agents}, agent))
+		found = true
+		adm := mgr.ColabAdmission(c, now)
+		fmt.Printf("backend %-10s healthy=%v runtime=%s id=%s accelerator=%s\n",
+			c.Name, c.Healthy, orDash(c.RuntimeKind), orDash(c.RuntimeID), orDash(c.Accelerator))
+		fmt.Printf("  lease:    status=%s expires=%s remaining=%s\n",
+			orDash(firstNonEmpty(adm.Lease.Status, c.LeaseStatus)),
+			expiryText(nonZero(adm.Lease.ExpiresAt, c.LeaseExpiresAt), now),
+			remainingText(adm.RemainingS))
+		fmt.Printf("  capacity: sessions=%d/%d load=%.2f cpu=%d mem=%d/%dMB\n",
+			c.Sessions, c.MaxSessions, c.Load1, c.CPU, c.MemAvailMB, c.MemTotalMB)
+		fmt.Printf("  admit:    %v reason=%s\n", adm.Admitted, adm.Reason)
+		if adm.Drain.DrainUntil > now.Unix() {
+			fmt.Printf("  drain:    until=%s reason=%s\n",
+				time.Unix(adm.Drain.DrainUntil, 0).Format(time.RFC3339), orDash(adm.Drain.Reason))
+		}
+		if adm.Health.ConsecutiveFailures > 0 {
+			fmt.Printf("  health:   failures=%d cooldown=%s err=%s\n",
+				adm.Health.ConsecutiveFailures, expiryText(adm.Health.CooldownUntil, now),
+				orDash(adm.Health.LastError))
+		}
 	}
+	if !found {
+		fmt.Println("没有已挂载的 Colab 执行端（relay/lease 未在线）")
+	}
+
+	// 即使执行端离线，也把 admin 发布的租约和排空开关列出来，排障时能区分
+	// “引擎没挂上”和“租约停了”。
+	if mgr.Colab != nil {
+		for _, l := range mgr.Colab.ColabLeases() {
+			fmt.Printf("lease %-10s id=%s status=%s endpoint=%s expires=%s\n",
+				l.Backend, orDash(l.ID), orDash(l.Status), orDash(l.Endpoint),
+				expiryText(l.ExpiresAt, now))
+		}
+		for name, ctl := range mgr.Colab.Control {
+			if ctl.DrainUntil > now.Unix() {
+				fmt.Printf("drain %-10s until=%s reason=%s\n", name,
+					time.Unix(ctl.DrainUntil, 0).Format(time.RFC3339), orDash(ctl.Reason))
+			}
+		}
+	}
+}
+
+func orDash(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func nonZero(vals ...int64) int64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func expiryText(ts int64, now time.Time) string {
+	if ts <= 0 {
+		return "none"
+	}
+	at := time.Unix(ts, 0).Format("2006-01-02T15:04:05")
+	left := ts - now.Unix()
+	if left <= 0 {
+		return at + "（已过期）"
+	}
+	return at + "（剩 " + remainingText(left) + "）"
+}
+
+func remainingText(sec int64) string {
+	if sec < 0 {
+		return "unknown"
+	}
+	return (time.Duration(sec) * time.Second).Round(time.Second).String()
 }

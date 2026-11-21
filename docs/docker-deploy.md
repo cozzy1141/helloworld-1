@@ -1,0 +1,330 @@
+# Docker 部署：分发端（relay）与执行端（serve）
+
+本文给出 bridge 的容器化部署方式。**默认交付仍是单二进制 + systemd**；Docker
+方案适合不方便装 systemd、需要统一镜像/资源限额、或想在一台机器上快速起
+relay 与多个执行端的场景。
+
+术语与项目保持一致：
+
+| 角色 | 组件 | 职责 |
+|---|---|---|
+| 分发端 | `bridge relay` | 控制面中继：接收执行端主动注册，为每个后端开本机端口供 shim 连接 |
+| 执行端 | `bridge serve -connect` | 只发起一条出站 WSS，把 exec / session / fs / sysinfo 挂到 relay 上 |
+| 控制面 shim | `bridge shim` | 仍跑在宿主/codeg 侧，`backends.json` 指向 relay 的后端端口 |
+
+```
+codeg/pi-acp ──► bridge shim ──► 127.0.0.1:19001（relay 容器后端端口）
+                                      ▲
+                                      │ 同一隧道
+执行端容器 bridge serve ──出站 WSS──► relay:8780/v1/tunnel/register
+```
+
+---
+
+## 1. 镜像与构建
+
+文件：
+
+| 文件 | 作用 |
+|---|---|
+| `deploy/docker/Dockerfile` | 多阶段构建，`--target relay` / `--target executor` |
+| `deploy/docker/entrypoint-relay.sh` | 读 `RELAY_TOKEN(_FILE)`、拼 `-backend`、exec |
+| `deploy/docker/entrypoint-executor.sh` | 读 `BRIDGE_TOKEN(_FILE)`、拼 serve 参数、以 bridge 用户运行 |
+| `deploy/docker/healthcheck-*.sh` | relay 查 `/v1/health`；executor 查 PID 1 |
+| `deploy/docker/compose.relay.yml` | 分发端 compose（可选 Caddy TLS profile） |
+| `deploy/docker/compose.executor.yml` | 执行端 compose |
+| `deploy/docker/relay.env.example` / `executor.env.example` | 环境变量模板 |
+| `deploy/docker/smoke-test.sh` | 起临时 relay+executor 做注册/转发/写入冒烟 |
+
+构建（Docker 20.10+，classic builder 即可；有 buildx 也可以）：
+
+```bash
+make docker-build VERSION=2.0.0
+# 等价于：
+docker build --target relay    --build-arg VERSION=2.0.0 -t bridge-relay:2.0.0    -f deploy/docker/Dockerfile .
+docker build --target executor --build-arg VERSION=2.0.0 -t bridge-executor:2.0.0 -f deploy/docker/Dockerfile .
+```
+
+两个最终镜像都：
+
+- 静态二进制（`CGO_ENABLED=0`），运行时不依赖 Go/libc；
+- 以非 root 用户 `bridge`（uid/gid 10001）运行；
+- 只读根文件系统可正常工作（`read_only: true`）；
+- 支持 `*_TOKEN_FILE`，可接 Docker secret；
+- 不包含 pi/claude/node/python，执行端镜像只提供 bridge 守护进程和基础工具
+  （bash/git/ssh/curl），需要时自行扩展（见 §6）。
+
+---
+
+## 2. 分发端（relay）
+
+### 2.1 启动
+
+```bash
+cd deploy/docker
+cp relay.env.example relay.env
+chmod 600 relay.env
+
+# 生成 >=24 字符的共享密钥，填到 relay.env 的 RELAY_TOKEN
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+
+docker compose -f compose.relay.yml up -d --build
+```
+
+默认暴露：
+
+- `0.0.0.0:8780`：注册端点（执行端主动连 `ws://<host>:8780/v1/tunnel/register`）。
+- `127.0.0.1:19001`：后端端口，**只给本机 shim 用**，不要公开。
+- 容器内同时监听 `8780` 和 `19001`；`/v1/health`、`/v1/agents` 可直接查询。
+
+验证：
+
+```bash
+curl -s http://127.0.0.1:8780/v1/health     # {"ok":true,"role":"relay","agents":0}
+curl -s http://127.0.0.1:8780/v1/agents     # {"agents":[],"count":0} 即空载正常
+```
+
+端口冲突处理：compose 里的 `RELAY_BIND` / `RELAY_PUBLISH_PORT` /
+`RELAY_BACKEND_PORT` 是 **compose 插值变量**（放 `.env` 或 shell，不要写进
+`relay.env`）。宿主已有 relay 占用 19001 时，例如：
+
+```bash
+echo 'RELAY_BACKEND_PORT=19101' >> .env
+```
+
+则容器内仍是 `agent=:19001`，宿主 shim 的 `backends.json` 改指
+`http://127.0.0.1:19101`。
+
+多个执行端：编辑 `relay.env` 的 `RELAY_BACKENDS`，并在 compose 里增加后端端口
+映射（每个后端一个本机端口）：
+
+```ini
+RELAY_BACKENDS=agent=:19001,agent2=:19002
+```
+
+```yaml
+ports:
+  - "0.0.0.0:8780:8780"
+  - "127.0.0.1:19001:19001"
+  - "127.0.0.1:19002:19002"
+```
+
+### 2.2 控制面 shim 配置
+
+宿主（控制面）的 `~/.config/bridge/backends.json` 把远端后端指向 relay 的后端端口，
+`token_file` 的内容必须等于 `RELAY_TOKEN`：
+
+```json
+{
+  "backends": [
+    { "name": "agent", "url": "http://127.0.0.1:19001",
+      "token_file": "~/.config/bridge/agent.token",
+      "priority": 90, "session": true, "exec": true, "max_concurrent": 4 },
+    { "name": "local", "local": true, "priority": 0,
+      "session": true, "exec": true, "max_concurrent": 8 }
+  ],
+  "path_map": { "/home/collin": "/work" },
+  "fallback_local": true
+}
+```
+
+```bash
+printf '%s' "$RELAY_TOKEN" > ~/.config/bridge/agent.token
+chmod 600 ~/.config/bridge/agent.token
+```
+
+### 2.3 TLS（可选，Caddy）
+
+生产环境建议只暴露 443。compose 带一个 `tls` profile：
+
+```bash
+cat > .env <<'EOF'
+BRIDGE_DOMAIN=relay.example.com
+RELAY_BIND=127.0.0.1       # 8780 只给 Caddy，不再对公网
+EOF
+docker compose -f compose.relay.yml --profile tls up -d --build
+```
+
+- Caddy 自动申请证书，反向代理到 `relay:8780`（配置见 `deploy/docker/Caddyfile`）。
+- 执行端改用 `BRIDGE_CONNECT=wss://relay.example.com/v1/tunnel/register`。
+- 需要放行 80/443；后端端口仍只绑 `127.0.0.1`。
+
+用自己的 nginx/云负载均衡时，记得保留 WebSocket upgrade：
+
+```nginx
+location /v1/tunnel/register {
+    proxy_pass http://127.0.0.1:8780;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 3600s;
+}
+```
+
+---
+
+## 3. 执行端（serve）
+
+### 3.1 准备
+
+```bash
+cd deploy/docker
+cp executor.env.example executor.env
+chmod 600 executor.env
+# 必填：BRIDGE_TOKEN（与 relay 相同）、BRIDGE_CONNECT、BRIDGE_NAME（与后端名相同）
+```
+
+workspace 目录属主必须是镜像里的 `bridge`（uid 10001），否则 agent 无法写入：
+
+```bash
+mkdir -p workspace
+sudo chown -R 10001:10001 workspace
+```
+
+如果希望宿主机当前用户直接拥有文件，可在 compose 覆盖 `user: "${UID}:${GID}"`；
+此时入口不再 su-exec，HOME 使用 `/tmp`（状态不持久，workspace 仍用挂载目录）。
+
+### 3.2 启动
+
+```bash
+docker compose -f compose.executor.yml up -d --build
+docker logs -f bridge-executor
+```
+
+期望日志：
+
+```
+executor-entrypoint: starting as uid=10001 ...
+bridge serve [reverse] name=agent relay=wss://... roots=[/work /tmp] ...
+reverse: connected name=agent relay=wss://... mux=v2
+```
+
+分发端确认：
+
+```bash
+curl -s http://<relay-host>:8780/v1/agents
+# count=1，且 name=agent
+```
+
+执行端**不监听任何入站端口**，只需能出站访问 relay 的 8780/443。
+
+### 3.3 资源限额
+
+`compose.executor.yml` 默认：
+
+- 不写死 `mem_limit`：执行端按容器 cgroup 余量/宿主 `MemAvailable` 动态计算
+  可接会话数（`BRIDGE_SESSION_MEM_MB`，见 `executor.env.example`）。
+- `cpus: 2.0`（`BRIDGE_CPUS`）
+- `pids_limit: 512`
+- `read_only: true` + `/tmp` tmpfs + `cap_drop: ALL`
+
+需要给容器留内存安全边界时，取消 compose 里的 `mem_limit` 注释并设置
+`BRIDGE_MEM_LIMIT`（如 `2g`）；它会被当作 cgroup 硬顶参与动态准入。
+执行端每个 claude 会话约 300-450MB，pi 会话更小；`BRIDGE_SESSION_MEM_MB`
+要覆盖 CLI 子进程、MCP client 和会话缓冲。
+
+### 3.4 工作区语义
+
+- `/work`：挂载宿主目录（`BRIDGE_WORKSPACE`），也是 serve 的 `-roots` 默认值。
+- `/home/bridge`：named volume，保存 `~/.local/state/bridge`、child home 等；
+  `BRIDGE_CHILD_HOME` 默认 `/work/.home`（与 systemd 一致）。
+- 执行端只看到自己的 `/work`；控制面的 `/home/collin` 不会自动出现在容器里。
+  如果还需要做控制面↔执行端路径镜像/工作区同步，沿用 `docs/claude-offload-mcp-tunnel.md`
+  中的 `workspace_*` MCP 方案（Docker 执行端同样适用）。
+
+---
+
+## 4. 密钥与安全
+
+- `RELAY_TOKEN` / `BRIDGE_TOKEN` ≥24 字符，三处必须一致：
+  relay 容器、executor 容器、控制面 `backends.json` 的 `token_file`。
+- 推荐 Docker secret / 只读挂载：
+
+  ```yaml
+  services:
+    relay:
+      volumes:
+        - ./secrets/relay_token:/run/secrets/relay_token:ro
+  ```
+
+  ```ini
+  # relay.env
+  RELAY_TOKEN_FILE=/run/secrets/relay_token
+  ```
+
+  executor 同理使用 `BRIDGE_TOKEN_FILE=/run/secrets/bridge_token`。
+- 轮换步骤：先停执行端 → 改 relay.env → 重启 relay → 改 executor.env 与
+  `agent.token` → 启动执行端。token 不一致时注册会失败，业务请求 401。
+- 分发端：非 root、`cap_drop: ALL`、`no-new-privileges`、只读根、后端端口只绑
+  `127.0.0.1`。对外只开 443（或由云 LB 终止 TLS）。
+- 执行端：非 root、`cap_drop: ALL`、只读根、无入站端口；workspace 与 home 是
+  唯一可写路径。
+
+---
+
+## 5. 升级与回滚
+
+```bash
+# 新版本
+make docker-build VERSION=2.1.0
+docker compose -f compose.relay.yml up -d --build       # 分发端
+docker compose -f compose.executor.yml up -d --build    # 执行端（每台）
+
+# 回滚：用旧 tag 覆盖镜像
+BRIDGE_RELAY_IMAGE=bridge-relay:2.0.0 \
+  docker compose -f compose.relay.yml up -d
+```
+
+- relay 重启会断开所有隧道；执行端按 `BRIDGE_RECONNECT_DELAY` 指数退避重连
+  （封顶 30s）。在途会话可能断一次，可恢复会话在宽限期内接回。
+- 新旧二进制协议兼容（注册握手协商 `mux`），可以滚动升级。
+
+---
+
+## 6. 扩展执行端镜像
+
+镜像只带 bridge 守护进程和最小工具集。需要 node/python/pi/claude 时：
+
+```dockerfile
+FROM bridge-executor:2.0.0
+USER root
+RUN apk add --no-cache nodejs npm python3 py3-pip
+# 或者把宿主已有的 pi/claude 二进制与配置挂载/复制进来
+USER bridge
+```
+
+也可以把工具链放在宿主目录，通过 `BRIDGE_WORKSPACE` 挂载进 `/work`，再用
+`BRIDGE_ENV_PASSTHROUGH` 透传必要的环境变量。
+
+---
+
+## 7. 冒烟测试
+
+不需要 compose，直接用镜像跑一次注册链路：
+
+```bash
+RELAY_IMAGE=bridge-relay:2.0.0 \
+EXECUTOR_IMAGE=bridge-executor:2.0.0 \
+  bash deploy/docker/smoke-test.sh
+```
+
+脚本会创建临时网络/容器/卷，验证：
+
+1. relay `/v1/health` 可响应（空载正常）；
+2. executor 用同一 token 注册，`/v1/agents` 出现 `count=1`；
+3. relay 后端端口确实转发到执行端（未鉴权请求返回 4xx 而不是 503）；
+4. 执行端 `/work` 对 uid 10001 可写；
+5. 两个容器的 Docker healthcheck 都变成 `healthy`。
+
+---
+
+## 8. 已知限制
+
+- 分发端 relay 仍是单点；它重启后执行端会自动重连，但在途流会断一次。
+- 执行端镜像不是完整 agent 运行时；`pi`/`claude`/node/python 需自行扩展。
+- 容器内 `/work` 是隔离的；控制面的工作区可见性需要走 `workspace_*` MCP
+  （见 `docs/claude-offload-mcp-tunnel.md`），不要假设两边路径天然相同。
+- `docker compose` 需 v2（`docker compose` 而非 `docker-compose`）；后端端口和
+  资源限额字段按 v2 语法编写。
+- 若宿主 Docker 未启用 buildx，使用 classic builder 即可（Dockerfile 不依赖
+  BuildKit 特性）。

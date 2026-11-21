@@ -54,8 +54,9 @@
 ```
 
 **交付形态**：`make bundle` 产出一个 `dist/bridge-<版本>.tar.gz`，内含静态二进制、
-systemd unit（执行端 + 控制面 relay）、env 模板与安装器。纯二进制，无需 Docker、
-无需镜像仓库、无需容器运行时、无需云厂商 API。
+systemd unit（执行端 + 控制面 relay）、env 模板与安装器。默认纯二进制，无需 Docker；
+另提供可选的分发端/执行端 Docker 镜像与 compose 模板（`deploy/docker/`，见
+`docs/docker-deploy.md`）。
 
 ## 2.1 反向挂载（唯一模式）
 
@@ -168,6 +169,7 @@ placement.json（硬 pin）──► sched.Decide ──► local | remote | que
 bridge sched status                 # 本地水位、预算、策略、亲和条数
 bridge sched leases                 # 当前租约（谁在本地/执行端）
 bridge sched affinity               # 持久落点（跨 codeg 重启仍保留）
+bridge sched colab                  # Colab 租约/准入/排空/冷却
 bridge sched why <sid|cwd>          # dry-run：解释“这条会话会怎么放”（-resume 按恢复预测）
 curl -s -H 'X-Forwarded-User: <user>' http://127.0.0.1:8765/api/sched
 ```
@@ -198,6 +200,27 @@ install -m 0755 deploy/claude-sched /home/collin/.local/bin/claude-sched
 `BRIDGE_AFFINITY` 可覆盖路径）。codeg 重启后 shim 的租约（PID）已失效，但 affinity
 仍会把 resume 送回同一个执行端，而不是按默认排序拉回本地。
 
+### 2.3 Colab 临时执行端调度
+
+Colab CPU runtime 有 TTL、会被回收、每账号只有一个槽位，不能按常驻机器对待。
+`internal/sched/colab.go` 在通用准入之上增加：
+
+- **租约准入门**：只接受 `status=active` 且剩余时间 > `min_remaining_s` 的租约；
+- **临期排空**：最后 `drain_before_s` 内不再接新会话，已有会话继续跑完；
+- **保留槽位**：默认给接续/应急留 1 个会话槽，避免两个普通任务占满；
+- **runtime 级 affinity**：Colab 换代后作废旧落点，不再把 `--resume` 送给新 runtime；
+- **失败冷却**：连续连不上按指数退避，冷却期内不再往上送新会话；
+- **可解释拒绝**：`bridge sched why` / `bridge sched colab` 显示每个后端的拒绝原因。
+
+```bash
+bridge sched colab                  # 租约、准入、排空、冷却
+bridge sched drain colab -for 30m -reason maintenance
+bridge sched resume colab
+```
+
+完整配置、状态文件与部署步骤见 [docs/colab-scheduling.md](docs/colab-scheduling.md)。
+
+
 - claude：只有 `deploy/claude-transcript-sync.py` 的 `push-session` 成功（执行端能拿到
   这份 transcript）时才远端恢复，否则本地恢复。`BRIDGE_CLAUDE_ALLOW_RESUME_REMOTE=1`
   显式放开到任意有能力后端，`=0` 强制本地。同步脚本当前只面向单个执行端；配置了多个
@@ -217,18 +240,32 @@ install -m 0755 deploy/claude-sched /home/collin/.local/bin/claude-sched
 
 ### 执行端资源前提
 
-调度器读执行端的 `bridge-runner` cgroup，而不是宿主 `free`。unit 默认：
+调度器读执行端的 `bridge-runner` cgroup，而不是宿主 `free`。unit 只保留 CPU/任务数硬限，
+内存不再写死 `MemoryHigh/MemoryMax`：
 
 ```ini
-MemoryHigh=1.8G
-MemoryMax=2.4G
+MemoryAccounting=yes
 CPUQuota=180%
 TasksMax=512
 ```
 
-1G 的旧限额只能再放一个 claude；扩容后可稳定容纳 2-3 个远端 claude / 5 个 pi。
-执行端的 health 会带 `mem_working_mb / mem_high_mb / mem_max_mb / pressure_full10 /
-free_sessions`，旧执行端不报这些字段时路由自动退回槽位口径。
+执行端先给宿主 `MemAvailable` 扣掉 reserve，再与自身 cgroup 余量取小，最后按每会话预算
+动态计算当前可接的会话数。`-max-sessions` / `BRIDGE_MAX_SESSIONS` 仍保留为配置硬顶，
+动态值不会超过它；内存紧张时先收紧到在用会话数（不杀已有会话），余量恢复后再放行。
+
+```ini
+BRIDGE_MAX_SESSIONS=12          # 硬顶
+BRIDGE_SESSION_MEM_MB=300       # 单会话预算；0 = 关闭动态容量
+BRIDGE_SESSION_MEM_RESERVE_MB=512
+BRIDGE_SESSION_MEM_SAFETY=1.3
+BRIDGE_SESSION_MIN=1
+BRIDGE_SESSION_CAPACITY_REFRESH=5s
+```
+
+执行端 health 会带 `max_sessions`（当前有效上限）、`max_sessions_cap`（硬顶）、
+`capacity_mode / capacity_reason / mem_headroom_mb / mem_budget_mb / session_mem_mb`，
+以及 `mem_working_mb / mem_high_mb / mem_max_mb / pressure_full10 / free_sessions`。
+旧执行端不报这些字段时，路由自动退回槽位口径。
 
 ---
 
@@ -316,6 +353,28 @@ make test                     # go test ./...
 make e2e                      # 接口契约 + 全部模拟端到端，全绿才继续
 MOX_KEY=... bash test/run_all.sh ./bridge   # 再加实机（真实 pi + 模型端点）
 ```
+
+### Docker 部署（可选）
+
+纯二进制 + systemd 仍是默认交付。需要容器化时，仓库提供分发端（relay）与
+执行端（serve）两个镜像和 compose 模板：
+
+```bash
+make docker-build VERSION=1.7.0
+
+# 分发端（控制面）
+cd deploy/docker
+cp relay.env.example relay.env && chmod 600 relay.env   # 填 RELAY_TOKEN
+docker compose -f compose.relay.yml up -d --build
+
+# 执行端（另一台机器）
+cp executor.env.example executor.env && chmod 600 executor.env
+mkdir -p workspace && sudo chown -R 10001:10001 workspace
+docker compose -f compose.executor.yml up -d --build
+```
+
+细节（TLS/Caddy、多后端、资源限额、Token 轮换、冒烟测试）见
+[`docs/docker-deploy.md`](docs/docker-deploy.md)。
 
 ### 控制面：启动 relay
 
@@ -446,7 +505,7 @@ sudo loginctl enable-linger $USER
 | 认证 | HMAC-SHA256 覆盖 `v｜ts｜nonce｜method｜path｜query｜bodyhash`，token 不进请求头；nonce 只能用一次，300s 窗口后的签名自动失效 |
 | 密钥存放 | `token_file`（600 权限），不写 DB、不写环境变量、不进 git |
 | 进程隔离 | 非 root（uid 10001）、systemd 能力裁剪（`CapabilityBoundingSet=`）、`NoNewPrivileges`、`ProtectSystem=strict` 只读根 |
-| 资源 | systemd `MemoryMax`/`CPUQuota`/`TasksMax` 限额，进程组整体回收，输出硬截断 |
+| 资源 | systemd `CPUQuota`/`TasksMax` 硬限，内存按宿主/cgroup 余量动态准入；进程组整体回收，输出硬截断 |
 | 路径 | `-roots` 白名单，非绝对路径与越界路径直接 403 |
 | 文件 | tar 解包拒绝 `..`、绝对路径、软链、设备节点 |
 | 失败姿态 | 无 token 拒绝启动（fail-closed）；签名不符一律 401；空载后端 503 |

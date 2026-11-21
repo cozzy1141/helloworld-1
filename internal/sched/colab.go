@@ -1,0 +1,580 @@
+package sched
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// 本文件是"Colab 调度模块"的状态面：
+//
+//	colab-lease.json    admin 发布的租约权威视图（status / expires_at / runtime id）
+//	colab-control.json  运维排空开关（不改变正在跑的会话，只停止接新活）
+//	colab-health.json   执行端连续连不上时的冷却（由 shim 记录）
+//
+// 三个文件都不含 token。执行端自己也会在 /v1/health 里自报 runtime 身份，
+// 没有 admin 文件时仍能工作；文件存在时以 admin 的状态/到期时间为准。
+
+// ColabLease 是一条执行端租约的公开元数据。
+type ColabLease struct {
+	Backend     string `json:"backend"`
+	Account     string `json:"account,omitempty"`
+	ID          string `json:"id"`
+	Status      string `json:"status"`
+	Accelerator string `json:"accelerator,omitempty"`
+	Endpoint    string `json:"endpoint,omitempty"`
+	ExpiresAt   int64  `json:"expires_at,omitempty"`
+	Started     int64  `json:"started,omitempty"`
+	Updated     int64  `json:"updated,omitempty"`
+}
+
+type colabLeaseFile struct {
+	Version int          `json:"version"`
+	Updated int64        `json:"updated,omitempty"`
+	Leases  []ColabLease `json:"leases"`
+}
+
+// ColabControl 是运维排空开关。DrainUntil 之前不再接新会话。
+type ColabControl struct {
+	DrainUntil int64  `json:"drain_until"`
+	Reason     string `json:"reason,omitempty"`
+	Updated    int64  `json:"updated,omitempty"`
+}
+
+type colabControlFile struct {
+	Version  int                     `json:"version"`
+	Backends map[string]ColabControl `json:"backends"`
+}
+
+// ColabHealth 是执行端的连续失败/冷却状态。
+type ColabHealth struct {
+	ConsecutiveFailures int    `json:"consecutive_failures"`
+	CooldownUntil       int64  `json:"cooldown_until"`
+	LastError           string `json:"last_error,omitempty"`
+	UpdatedAt           int64  `json:"updated_at"`
+}
+
+type colabHealthFile struct {
+	Version  int                    `json:"version"`
+	Backends map[string]ColabHealth `json:"backends"`
+}
+
+// DefaultColabLeasePath 返回 admin 发布的租约文件路径。
+// BRIDGE_COLAB_LEASE 可覆盖；空字符串表示不读文件（只信执行端自报）。
+func DefaultColabLeasePath() string {
+	if v := os.Getenv("BRIDGE_COLAB_LEASE"); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "/etc/bridge/colab-lease.json"
+	}
+	return filepath.Join(home, ".config", "bridge", "colab-lease.json")
+}
+
+// DefaultColabControlPath 返回排空开关路径（默认与 leases.json 同目录）。
+func DefaultColabControlPath() string {
+	if v := os.Getenv("BRIDGE_COLAB_CONTROL"); v != "" {
+		return v
+	}
+	return filepath.Join(filepath.Dir(DefaultLeasesPath()), "colab-control.json")
+}
+
+// DefaultColabHealthPath 返回失败冷却状态路径。
+func DefaultColabHealthPath() string {
+	if v := os.Getenv("BRIDGE_COLAB_HEALTH"); v != "" {
+		return v
+	}
+	return filepath.Join(filepath.Dir(DefaultLeasesPath()), "colab-health.json")
+}
+
+// ColabRuntimeState 是三个状态文件的只读快照 + 写入口。
+type ColabRuntimeState struct {
+	LeasePath   string
+	ControlPath string
+	HealthPath  string
+
+	Leases  map[string]ColabLease
+	Control map[string]ColabControl
+	Health  map[string]ColabHealth
+}
+
+// LoadColabRuntimeState 读取默认路径下的全部状态。缺失/损坏都按空处理：
+// 调度器不能因为一个只读状态文件坏掉就让所有会话起不来。
+func LoadColabRuntimeState() *ColabRuntimeState {
+	return LoadColabRuntimeStateFrom(DefaultColabLeasePath(),
+		DefaultColabControlPath(), DefaultColabHealthPath())
+}
+
+// LoadColabRuntimeStateFrom 用显式路径读取（测试/多实例）。
+func LoadColabRuntimeStateFrom(leasePath, controlPath, healthPath string) *ColabRuntimeState {
+	s := &ColabRuntimeState{
+		LeasePath:   leasePath,
+		ControlPath: controlPath,
+		HealthPath:  healthPath,
+		Leases:      map[string]ColabLease{},
+		Control:     map[string]ColabControl{},
+		Health:      map[string]ColabHealth{},
+	}
+	s.reload()
+	return s
+}
+
+func (s *ColabRuntimeState) reload() {
+	if s == nil {
+		return
+	}
+	if s.LeasePath != "" {
+		var f colabLeaseFile
+		if readJSON(s.LeasePath, &f) == nil {
+			// 同一后端可能保留多条历史租约：取最新的一条。
+			for _, l := range f.Leases {
+				if l.Backend == "" {
+					continue
+				}
+				if old, ok := s.Leases[l.Backend]; ok {
+					if leaseVersion(l) <= leaseVersion(old) {
+						continue
+					}
+				}
+				s.Leases[l.Backend] = l
+			}
+		}
+	}
+	if s.ControlPath != "" {
+		var f colabControlFile
+		if readJSON(s.ControlPath, &f) == nil {
+			s.Control = f.Backends
+		}
+	}
+	if s.HealthPath != "" {
+		var f colabHealthFile
+		if readJSON(s.HealthPath, &f) == nil {
+			s.Health = f.Backends
+		}
+	}
+	if s.Control == nil {
+		s.Control = map[string]ColabControl{}
+	}
+	if s.Health == nil {
+		s.Health = map[string]ColabHealth{}
+	}
+}
+
+func leaseVersion(l ColabLease) int64 {
+	if l.Updated > 0 {
+		return l.Updated
+	}
+	if l.Started > 0 {
+		return l.Started
+	}
+	return 0
+}
+
+// LeaseFor 返回某个后端的租约。先按后端名匹配；没有时再按执行端自报的
+// runtime id 匹配（admin 的 --lease-name 与 backends.json 的 name 不一致时）。
+//
+// 如果 admin 文件里的租约 id 与执行端自报的 id 不一致，说明文件还没追上
+// 执行端（例如新建租约的发布延迟，或旧文件残留）：此时以**执行端自报**为准，
+// 因为真正在服务请求的是它。否则一个 stale 的 lost 记录会把健康的 Colab
+// 永久挡在门外。
+func (s *ColabRuntimeState) LeaseFor(backend, runtimeID string) (ColabLease, bool) {
+	if s == nil {
+		return ColabLease{}, false
+	}
+	if l, ok := s.Leases[backend]; ok {
+		if runtimeID == "" || l.ID == "" || l.ID == runtimeID {
+			return l, true
+		}
+	}
+	if runtimeID == "" {
+		return ColabLease{}, false
+	}
+	for _, l := range s.Leases {
+		if l.ID == runtimeID {
+			return l, true
+		}
+	}
+	return ColabLease{}, false
+}
+
+// ColabAdmission 是 Colab 候选的准入结论。Reason 同时用于日志/面板。
+type ColabAdmission struct {
+	Admitted   bool
+	Reason     string
+	RemainingS int64 // <0 表示租约没有到期时间
+	// Fatal 表示租约已经不可能再接活（过期/stopped/lost/unknown）。
+	// 临期排空、保留槽位、冷却只阻止**新会话**，不应把已有 affinity 的接续
+	// 赶走；Fatal 才表示连接续也没意义。
+	Fatal  bool
+	Lease  ColabLease
+	Drain  ColabControl
+	Health ColabHealth
+}
+
+// IsColab 判断候选是否是临时 runtime。kind 来自 backends.json，
+// runtime_kind 来自执行端自报，二者任一命中都算。
+func (c Candidate) IsColab() bool {
+	return strings.EqualFold(c.Kind, "colab") || strings.EqualFold(c.RuntimeKind, "colab")
+}
+
+// ColabAdmission 计算某个候选现在能不能接一个新会话。
+//
+// 设计原则：**只拒绝新会话，不驱逐正在跑的会话**。临期/排空时已有会话
+// 继续跑完；shim 的 affinity 会把它留在原地，直到进程自然退出。
+func (m *Manager) ColabAdmission(c Candidate, now time.Time) ColabAdmission {
+	pol := m.Policy.Colab
+	if !c.IsColab() {
+		return ColabAdmission{Admitted: true, RemainingS: -1}
+	}
+	if !pol.IsEnabled() {
+		return ColabAdmission{Admitted: false, Reason: "colab disabled", RemainingS: -1}
+	}
+	lease := ColabLease{
+		Backend:     c.Name,
+		ID:          c.RuntimeID,
+		Status:      c.LeaseStatus,
+		Accelerator: c.Accelerator,
+		ExpiresAt:   c.LeaseExpiresAt,
+	}
+	var ctl ColabControl
+	var health ColabHealth
+	if m.Colab != nil {
+		if l, ok := m.Colab.LeaseFor(c.Name, c.RuntimeID); ok {
+			lease = l
+		}
+		ctl = m.Colab.Control[c.Name]
+		health = m.Colab.Health[c.Name]
+	}
+	adm := ColabAdmission{Lease: lease, Drain: ctl, Health: health, RemainingS: -1}
+	reject := func(reason string) ColabAdmission {
+		adm.Admitted = false
+		adm.Reason = reason
+		return adm
+	}
+	fatal := func(reason string) ColabAdmission {
+		adm = reject(reason)
+		adm.Fatal = true
+		return adm
+	}
+
+	status := strings.ToLower(strings.TrimSpace(lease.Status))
+	if status == "" {
+		if pol.RequiresLease() {
+			return fatal("colab lease unknown")
+		}
+	} else if status != "active" {
+		return fatal("colab lease " + status)
+	}
+
+	if lease.ExpiresAt > 0 {
+		remain := lease.ExpiresAt - now.Unix()
+		adm.RemainingS = remain
+		if remain <= 0 {
+			return fatal("colab lease expired")
+		}
+		if remain < int64(pol.MinRemainingS) {
+			return reject(fmt.Sprintf("colab lease expiring: %s left < %s",
+				shortDuration(remain), shortDuration(int64(pol.MinRemainingS))))
+		}
+		if remain < int64(pol.DrainBeforeS) {
+			return reject(fmt.Sprintf("colab draining: %s left < %s",
+				shortDuration(remain), shortDuration(int64(pol.DrainBeforeS))))
+		}
+	}
+
+	if ctl.DrainUntil > now.Unix() {
+		reason := strings.TrimSpace(ctl.Reason)
+		if reason == "" {
+			reason = "manual"
+		}
+		return reject("colab drain: " + reason + "（" +
+			shortDuration(ctl.DrainUntil-now.Unix()) + " left）")
+	}
+
+	if health.CooldownUntil > now.Unix() {
+		return reject("colab cooldown: " + shortDuration(health.CooldownUntil-now.Unix()) + " left")
+	}
+
+	if c.MaxSessions > 0 {
+		reserved := pol.Reserved()
+		free := int64(c.MaxSessions) - c.Sessions
+		if free <= int64(reserved) {
+			return reject(fmt.Sprintf("colab reserve: %d/%d sessions, %d reserved",
+				c.Sessions, c.MaxSessions, reserved))
+		}
+	}
+
+	if c.MemTotalMB > 0 && c.MemAvailMB > 0 {
+		usedPct := float64(c.MemTotalMB-c.MemAvailMB) * 100 / float64(c.MemTotalMB)
+		if usedPct > pol.MaxMemUsedPct {
+			return reject(fmt.Sprintf("colab memory %.0f%% > %.0f%%", usedPct, pol.MaxMemUsedPct))
+		}
+	}
+	if c.CPU > 0 && c.Load1 > float64(c.CPU)*pol.MaxLoadPerCPU {
+		return reject(fmt.Sprintf("colab load %.2f > %.2f", c.Load1,
+			float64(c.CPU)*pol.MaxLoadPerCPU))
+	}
+
+	adm.Admitted = true
+	switch {
+	case adm.RemainingS >= 0:
+		adm.Reason = "colab ready（" + shortDuration(adm.RemainingS) + " left）"
+	default:
+		adm.Reason = "colab ready"
+	}
+	return adm
+}
+
+// shortDuration 把秒变成 12m / 2h05m 这种便于排障的形式。
+func shortDuration(sec int64) string {
+	if sec < 0 {
+		return "0s"
+	}
+	d := time.Duration(sec) * time.Second
+	if d < time.Minute {
+		return d.Round(time.Second).String()
+	}
+	if d < time.Hour {
+		return d.Round(time.Minute).String()
+	}
+	h := d / time.Hour
+	m := (d % time.Hour) / time.Minute
+	if m == 0 {
+		return h.String()
+	}
+	return fmt.Sprintf("%dh%02dm", h, m)
+}
+
+// —— 写入口（shim / CLI）——
+
+// NoteFailure 记录一次"连不上/无法启动"的失败。达到策略阈值后进入指数冷却。
+func (s *ColabRuntimeState) NoteFailure(backend, reason string, now time.Time,
+	threshold, baseCooldownS int) error {
+	if s == nil || backend == "" || s.HealthPath == "" {
+		return nil
+	}
+	if threshold <= 0 {
+		threshold = 2
+	}
+	if baseCooldownS <= 0 {
+		baseCooldownS = 300
+	}
+	return updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
+		func(v any) error {
+			f := v.(*colabHealthFile)
+			if f.Backends == nil {
+				f.Backends = map[string]ColabHealth{}
+			}
+			h := f.Backends[backend]
+			h.ConsecutiveFailures++
+			h.LastError = strings.TrimSpace(reason)
+			if len(h.LastError) > 300 {
+				h.LastError = h.LastError[:300]
+			}
+			h.UpdatedAt = now.Unix()
+			if h.ConsecutiveFailures >= threshold {
+				// 第 n 次失败冷却 base * 2^(n-threshold)，上限 1h。
+				cooldown := int64(baseCooldownS) << uint(minInt(h.ConsecutiveFailures-threshold, 6))
+				if cooldown > 3600 {
+					cooldown = 3600
+				}
+				h.CooldownUntil = now.Unix() + cooldown
+			}
+			f.Backends[backend] = h
+			return nil
+		})
+}
+
+// NoteSuccess 清零连续失败。
+func (s *ColabRuntimeState) NoteSuccess(backend string) error {
+	if s == nil || backend == "" || s.HealthPath == "" {
+		return nil
+	}
+	return updateJSON(s.HealthPath, &colabHealthFile{Version: 1, Backends: map[string]ColabHealth{}},
+		func(v any) error {
+			f := v.(*colabHealthFile)
+			if f.Backends == nil {
+				f.Backends = map[string]ColabHealth{}
+			}
+			if _, ok := f.Backends[backend]; !ok {
+				return errNoWrite
+			}
+			delete(f.Backends, backend)
+			return nil
+		})
+}
+
+// SetDrain 设置排空截止时间；until 为零/过去表示立即恢复。不动正在跑的会话。
+func (s *ColabRuntimeState) SetDrain(backend string, until time.Time, reason string) error {
+	if s == nil || backend == "" || s.ControlPath == "" {
+		return nil
+	}
+	return updateJSON(s.ControlPath, &colabControlFile{Version: 1, Backends: map[string]ColabControl{}},
+		func(v any) error {
+			f := v.(*colabControlFile)
+			if f.Backends == nil {
+				f.Backends = map[string]ColabControl{}
+			}
+			f.Backends[backend] = ColabControl{
+				DrainUntil: until.Unix(),
+				Reason:     strings.TrimSpace(reason),
+				Updated:    time.Now().Unix(),
+			}
+			return nil
+		})
+}
+
+// ClearDrain 取消排空。
+func (s *ColabRuntimeState) ClearDrain(backend string) error {
+	if s == nil || backend == "" || s.ControlPath == "" {
+		return nil
+	}
+	return updateJSON(s.ControlPath, &colabControlFile{Version: 1, Backends: map[string]ColabControl{}},
+		func(v any) error {
+			f := v.(*colabControlFile)
+			if f.Backends == nil || f.Backends[backend].DrainUntil == 0 {
+				return errNoWrite
+			}
+			delete(f.Backends, backend)
+			return nil
+		})
+}
+
+// ColabDrain 是 Manager 上的便捷方法。
+func (m *Manager) ColabDrain(backend string, d time.Duration, reason string) error {
+	if m == nil || m.Colab == nil {
+		return fmt.Errorf("colab 状态未启用")
+	}
+	until := time.Now().Add(d)
+	if d <= 0 {
+		until = time.Now()
+	}
+	if err := m.Colab.SetDrain(backend, until, reason); err != nil {
+		return err
+	}
+	m.Colab.reload()
+	return nil
+}
+
+// ColabResume 取消排空。
+func (m *Manager) ColabResume(backend string) error {
+	if m == nil || m.Colab == nil {
+		return fmt.Errorf("colab 状态未启用")
+	}
+	if err := m.Colab.ClearDrain(backend); err != nil {
+		return err
+	}
+	m.Colab.reload()
+	return nil
+}
+
+// NoteRemoteFailure / NoteRemoteSuccess 供 shim 在真实连接结果上调用。
+func (m *Manager) NoteRemoteFailure(backend, reason string) {
+	if m == nil || m.Colab == nil || backend == "" {
+		return
+	}
+	_ = m.Colab.NoteFailure(backend, reason, time.Now(),
+		m.Policy.Colab.FailureThreshold, m.Policy.Colab.FailureCooldownS)
+	m.Colab.reload()
+}
+
+func (m *Manager) NoteRemoteSuccess(backend string) {
+	if m == nil || m.Colab == nil || backend == "" {
+		return
+	}
+	_ = m.Colab.NoteSuccess(backend)
+	m.Colab.reload()
+}
+
+// ColabLeases 返回按后端名排序的租约快照（CLI 展示用）。
+func (s *ColabRuntimeState) ColabLeases() []ColabLease {
+	if s == nil {
+		return nil
+	}
+	out := make([]ColabLease, 0, len(s.Leases))
+	for _, l := range s.Leases {
+		out = append(out, l)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Backend < out[j].Backend })
+	return out
+}
+
+// —— 文件读写 ——
+
+func readJSON(path string, v any) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, v)
+}
+
+// updateJSON 在 flock 下 read-modify-write 一个 0600 JSON 文件。
+func updateJSON(path string, fresh any, fn func(any) error) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lockPath := path + ".lock"
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := flockTimeout(lock, syscall.LOCK_EX, 2*time.Second); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	if err := readJSON(path, fresh); err != nil && !os.IsNotExist(err) {
+		// 损坏文件按空重建，和 leases.json 的处理一致。
+	}
+	if err := fn(fresh); err != nil {
+		if err == errNoWrite {
+			return nil
+		}
+		return err
+	}
+	raw, err := json.MarshalIndent(fresh, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".colab-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(append(raw, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

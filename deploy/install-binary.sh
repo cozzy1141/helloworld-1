@@ -72,7 +72,12 @@ BRIDGE_ROOTS=$ROOTS
 BRIDGE_RELAY_URL=$RELAY
 BRIDGE_RECONNECT_DELAY=$RECONNECT
 BRIDGE_MAX_JOBS=4
-BRIDGE_MAX_SESSIONS=6
+BRIDGE_MAX_SESSIONS=12
+BRIDGE_SESSION_MEM_MB=300
+BRIDGE_SESSION_MEM_RESERVE_MB=512
+BRIDGE_SESSION_MEM_SAFETY=1.3
+BRIDGE_SESSION_MIN=1
+BRIDGE_SESSION_CAPACITY_REFRESH=5s
 BRIDGE_SESSION_IDLE=45m
 BRIDGE_TIMEOUT=20m
 BRIDGE_MAX_OUTPUT=8388608
@@ -83,6 +88,9 @@ chmod 600 /opt/bridge/bridge.env
 install -m 644 "$UNIT_SRC" /etc/systemd/system/bridge-runner.service
 systemctl daemon-reload
 systemctl enable bridge-runner >/dev/null 2>&1 || true
+# 旧版本用 systemctl set-property 留下的 MemoryMax/MemoryHigh drop-in 不会因为
+# 替换 unit 自动消失；显式改成 infinity，动态容量才不会被旧的静态限额卡住。
+systemctl set-property bridge-runner.service MemoryMax=infinity MemoryHigh=infinity >/dev/null 2>&1 || true
 systemctl restart bridge-runner
 sleep 3
 
