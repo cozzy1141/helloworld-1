@@ -587,6 +587,30 @@ class AdminExtendedTest(unittest.TestCase):
         resp.read()
         conn.close()
 
+    def test_logout_revokes_cookie_server_side(self):
+        self.login()
+        code, _ = self.req("GET", "/api/overview")
+        self.assertEqual(code, 200)
+        old = self.cookie
+        code, _ = self.req("POST", "/api/logout", {})
+        self.assertEqual(code, 200)
+        self.cookie = old  # 浏览器保留旧 Cookie 也必须在服务端失效
+        code, _ = self.req("GET", "/api/overview")
+        self.assertEqual(code, 401)
+
+    def test_head_returns_headers_without_body(self):
+        code, headers, data = self.req("HEAD", "/", raw=True)
+        self.assertEqual(code, 200)
+        self.assertEqual(data, b"")
+        self.assertIn("text/html", headers.get("content-type", ""))
+        self.assertIn("content-security-policy", headers)
+        self.assertIn("x-frame-options", headers)
+        # HSTS 只在 HTTPS（代理转发 Proto=https）时下发，单元测试走 HTTP 不应有
+        # keep-alive 下 HEAD 之后的 GET 不能被误当成 HEAD
+        code, data = self.req("GET", "/api/session")
+        self.assertEqual(code, 200)
+        self.assertTrue(data.get("configured"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

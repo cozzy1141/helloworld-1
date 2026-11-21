@@ -105,6 +105,8 @@ class Auth:
 
     def __init__(self, vault: cred.Vault) -> None:
         self.vault = vault
+        self._revoked: set[str] = set()
+        self._revoked_lock = threading.Lock()
 
     # 口令
     def set_password(self, password: str) -> None:
@@ -115,6 +117,8 @@ class Auth:
         self.vault.put("admin/password",
                        {"algo": "scrypt", **SCRYPT, "salt": _b64e(salt), "hash": _b64e(digest)},
                        {"set_at": _now_iso()})
+        # 轮换口令同时轮换会话签名密钥：旧 Cookie 立即失效。
+        self.vault.put("admin/secret", {"value": _b64e(os.urandom(32))}, {"created": _now_iso()})
 
     def has_password(self) -> bool:
         return "admin/password" in self.vault.names()
@@ -156,12 +160,26 @@ class Auth:
             return "bad"
         if not hmac.compare_digest(parts[2], self._sign(issued, expires)):
             return "bad"
+        with self._revoked_lock:
+            if cookie_val in self._revoked:
+                return "revoked"
         now = time.time()
         if now > expires:
             return "expired"
         if now - issued > idle:
             return "idle"
         return "ok"
+
+    def revoke(self, cookie_val: str | None) -> None:
+        """服务端撤销：登出后同一个 Cookie 不能再用（不是只清浏览器端）。"""
+        if not cookie_val:
+            return
+        with self._revoked_lock:
+            self._revoked.add(cookie_val)
+            # 签名 Cookie 最长 4h；只保留一个上限，避免无限增长。
+            if len(self._revoked) > 4096:
+                self._revoked.clear()
+                self._revoked.add(cookie_val)
 
     def verify(self, cookie_val: str | None) -> bool:
         return self.check(cookie_val) == "ok"
@@ -1130,6 +1148,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 20                 # 防 slowloris：连接不许一直吊着
     _pending_cookie: str | None = None
+    _head_only = False
 
     # 路由：(方法, 编译后的正则, 处理函数名)
     def log_message(self, fmt: str, *args: Any) -> None:  # 静音默认访问日志
@@ -1228,7 +1247,8 @@ class Handler(BaseHTTPRequestHandler):
         if pending and not (extra_headers or {}).get("Set-Cookie"):
             self.send_header("Set-Cookie", pending)
         self.end_headers()
-        self.wfile.write(data)
+        if not self._head_only:
+            self.wfile.write(data)
 
     def _json_error(self, code: int, error_code: str, message: str,
                     extra_headers: dict[str, str] | None = None) -> None:
@@ -1253,7 +1273,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if not self._head_only:
+            self.wfile.write(data)
 
     def _html(self, code: int, text: str) -> None:
         nonce = _b64e(os.urandom(18))
@@ -1267,7 +1288,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in self._sec_headers(nonce).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if not self._head_only:
+            self.wfile.write(data)
 
     # —— 分发 ——
 
@@ -1276,6 +1298,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch("POST")
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        # 只发响应头，不写 body；curl -I / 健康检查依赖它。
+        self._dispatch("GET", head=True)
 
     def do_DELETE(self) -> None:  # noqa: N802
         self._dispatch("DELETE")
@@ -1308,7 +1334,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(f"{name} 必须在 {lo}..{hi} 之间", "bad_query")
         return value
 
-    def _dispatch(self, method: str) -> None:
+    def _dispatch(self, method: str, head: bool = False) -> None:
+        # 每个请求重置：HTTP/1.1 keep-alive 下 HEAD 之后可能紧跟 GET。
+        self._head_only = head
         self._rid = uuid.uuid4().hex[:8]
         parsed = urlparse(self.path)
         path = parsed.path
@@ -1339,6 +1367,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/overview":
                 return self._json(200, self.app.overview())
             if method == "POST" and path == "/api/logout":
+                self.app.auth.revoke(session)
                 return self._json(200, {"ok": True},
                                   {"Set-Cookie": f"{SESSION_COOKIE}=; {self._cookie_attrs().replace(f'Max-Age={SESSION_TTL_S}', 'Max-Age=0')}"})
             if method == "POST" and path == "/api/oauth/start":
