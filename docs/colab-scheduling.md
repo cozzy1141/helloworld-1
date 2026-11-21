@@ -166,3 +166,76 @@ bridge sched why /work -agent pi                        # remote order 第一是
   `name` 与之一致。
 - 回滚：删掉 `sched.json` 的 `colab` 段并把 `kind` 去掉即可退回通用调度；状态
   文件可以保留，不会影响普通执行端。
+
+## 9. 运维补充（2026-11-22 实战）
+
+### 9.1 `reserve_slots` 在两槽 runtime 上等于「只准用一个」
+
+判定式是 `free <= reserved` 即拒绝。`max_sessions=2` + `reserve_slots=1`
+时，只有 **0 个会话在跑**才准入（2 <= 1 不成立，1 <= 1 成立），看起来像
+"容量永远不够"。两个槽位的 CPU runtime 建议：
+
+```json
+{ "colab": { "reserve_slots": -1 } }
+```
+
+负值表示不保留；detach grace（默认 90s）结束后槽位立刻释放，断线重连不需要
+预留位。真要大并发就把执行端的 `-max-sessions` 抬上去（需重启 serve）。
+
+### 9.2 `:18881` 的所有权：systemd 与 cron 抢端口
+
+`/etc/systemd/system/bridge-colab-relay.service` 用 `/etc/bridge/relay.env`
+里**冻结的旧 `RELAY_TOKEN`**，而执行端每次重建租约都会换 token（
+`~/.config/bridge/colab.token`）。开机时 `multi-user.target` 早于 cron，于是：
+
+1. 端口被一个"能监听但认证不过"的 relay 占住；
+2. cron 里的 `keepalive.sh` 看到 `pgrep` 有进程，判定"relay 活着"不再拉起；
+3. 执行端注册被拒，表现为 `relay 空载 → 拒绝连接` / `server busy`。
+
+`colab-lab/harness/keepalive.sh` 已加**令牌漂移守卫**：读
+`/proc/<pid>/cmdline` 的 `-token-env` 名，再比对
+`/proc/<pid>/environ` 的 token 与 `colab.token`，不一致就 `TERM/KILL` 并
+立刻重绑（systemd 要等 `RestartSec=3`，抢不回来）。systemd 侧那个实例同样以
+`collin` 身份运行，所以用户态就能替换它。
+
+2026-11-22 02:0x 已在控制面执行（root）：`systemctl disable --now
+bridge-colab-relay.service` → `inactive` + `disabled`，`:18881` 改为 cron
+`keepalive.sh` 单管家（`systemctl is-enabled` 应为 `disabled`）。如需恢复旧布局：
+
+```bash
+sudo systemctl disable --now bridge-colab-relay.service   # 单管家（推荐，token 随租约轮换）
+sudo systemctl enable  --now bridge-colab-relay.service   # 反向：交回 systemd（必须先同步 relay.env 的 RELAY_TOKEN）
+```
+
+或者反过来把 systemd 当唯一管家：把 `colab.token` 同步进
+`/etc/bridge/relay.env` 的 `RELAY_TOKEN`，再注释掉 `keepalive.sh` 里的 relay
+段 —— 但每次租约轮换 token 都要再动一次 root 文件，不推荐。
+
+### 9.3 快速自检
+
+```bash
+PID=$(pgrep -f "[b]ridge relay -listen 127.0.0.1:18881" | head -1)
+tr '\0' '\n' < /proc/$PID/cmdline                       # -token-env <NAME>
+tr '\0' '\n' < /proc/$PID/environ | grep -i token        # 与 colab.token 比
+bridge sched colab                                       # admit=true
+BRIDGE_FORCE_BACKEND=colab bridge shim -- pi -p --no-session -ns "运行 hostname"
+```
+
+### 9.4 面板「在线 + http 401: unauthorized」= 控制面缓存了旧 token
+
+症状：`/api/state` 里某个后端 `ok=true, latency≈170ms`，同时
+`err="http 401: unauthorized"`、`sys.ok=false`。
+
+原因：`/v1/health` 是**免签名**接口（探针用），而 `/v1/sysinfo`、`/v1/procs`
+走 HMAC 签名。dash 是长驻进程，`router.Load` 在启动时把 `token_file` 的内容
+读进内存；租约 `stop + create` 会轮换 `colab.token`，之后 dash 一直拿旧密钥
+签名 → 执行端 `auth.Verify` 失败 → 401 `unauthorized`。因为免签名那条是通的，
+面板才同时显示"在线"和 401。
+
+已修（`internal/client`）：`Client.token()` 在签名时按 `token_file` 的
+mtime/size 缓存重读，文件一变立刻跟随，长驻进程不再需要重启；文件读不到时
+回落到配置里的 `token`。回归用例 `internal/client/token_test.go`。
+
+历史现场：dash 20:02 启动、`colab.token` 00:52 轮换 → 02:00 起面板一直 401，
+`systemctl --user restart bridge-dash.service` 也能临时消掉，但那只是把旧 token
+换成新的，下次轮换还会复发。

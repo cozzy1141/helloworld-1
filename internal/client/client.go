@@ -15,9 +15,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -60,6 +62,43 @@ type Client struct {
 	hc *http.Client
 
 	noFileEndpoint atomic.Bool // 对端没有 /v1/fs/file（旧版执行端），之后直接走 tar
+
+	// token_file 的 mtime 缓存：长驻进程（dash、常驻 shim）在租约轮换 token 后
+	// 仍拿旧密钥签名，会被执行端以 401 unauthorized 顶回来——而 /v1/health 是
+	// 免签名接口，面板就呈现成「在线 + 401」这种自相矛盾的状态。
+	tokMu   sync.Mutex
+	tokVal  string
+	tokMod  time.Time
+	tokSize int64
+}
+
+// token 返回当前应使用的共享密钥。
+//
+// 优先级：token_file 的实时内容 > 配置里写死的 token。文件一旦 mtime/size 变化
+// 就重读，因此租约重建换了 token 之后，下一次签名就会用上新值，不需要重启进程。
+func (c *Client) token() string {
+	if c.B.TokenFile == "" {
+		return c.B.Token
+	}
+	st, err := os.Stat(c.B.TokenFile)
+	if err != nil {
+		return c.B.Token
+	}
+	c.tokMu.Lock()
+	defer c.tokMu.Unlock()
+	if c.tokVal != "" && st.ModTime().Equal(c.tokMod) && st.Size() == c.tokSize {
+		return c.tokVal
+	}
+	raw, err := os.ReadFile(c.B.TokenFile)
+	if err != nil {
+		return c.B.Token
+	}
+	val := strings.TrimSpace(string(raw))
+	if val == "" {
+		return c.B.Token
+	}
+	c.tokVal, c.tokMod, c.tokSize = val, st.ModTime(), st.Size()
+	return val
 }
 
 // New 构造客户端。
@@ -100,7 +139,7 @@ func (c *Client) signHeader(method, path, query, bodyHash string) (http.Header, 
 		return nil, err
 	}
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	sig := auth.Sign(c.B.Token, ts, nonce, method, c.signPath(path), query, bodyHash)
+	sig := auth.Sign(c.token(), ts, nonce, method, c.signPath(path), query, bodyHash)
 	hdr := http.Header{}
 	hdr.Set(auth.HeaderVer, auth.SigVersion)
 	hdr.Set(auth.HeaderNonce, nonce)
