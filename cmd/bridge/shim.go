@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/router"
+	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
 	"github.com/stickland1101/bridge/internal/sessionfile"
 	"github.com/stickland1101/bridge/internal/sessionlog"
@@ -75,7 +77,7 @@ func cmdShim(args []string) {
 	cfgPath := envOr("BRIDGE_CONFIG", defaultConfigPath())
 	fallback := envOr("BRIDGE_FALLBACK", "1") == "1"
 
-	logf.Printf("SHIM-IN cwd=%s argv=%v cfg=%s", cwd, args, cfgPath)
+	logf.Printf("SHIM-IN cwd=%s argv=%v cfg=%s", cwd, sanitizeArgsForLog(args), cfgPath)
 
 	rt, err := router.Load(cfgPath)
 	if err != nil {
@@ -117,11 +119,19 @@ func cmdShim(args []string) {
 		logf.Printf("PATH-MAP %s -> %s", cwd, remoteCwd)
 	}
 
+	// agent 类型决定后面是否做 pi 专属的会话文件同步、认证同步。
+	agent := detectAgent(remoteBin)
+
 	// 会话文件同步计划。pi-acp 恢复会话时传的 --session 可能是执行端路径
 	// （/tmp/.pi/...），直接透传会让执行端找不到文件、新建只有 header 的空会话，
 	// 前端表现就是「当前会话暂无消息」。这里解析出本地文件与远端路径，
 	// 转发前推送、结束后拉回。
+	// claude 的 argv 里也有 --session-id/--resume，必须隔离，不能让 pi 的
+	// 解析器改写/注入 --session。
 	sessPlan, sessOK := sessionfile.Resolve(args, cwd)
+	if sched.Class(agent) != "pi" {
+		sessPlan, sessOK = sessionfile.Plan{}, false
+	}
 	if sessOK && sessPlan.Active() {
 		logf.Printf("SESSION-PLAN kind=%d local=%q has_local=%v expected_id=%s",
 			sessPlan.Kind, sessPlan.LocalPath, sessPlan.HasLocal, sessPlan.ExpectedID)
@@ -130,20 +140,112 @@ func cmdShim(args []string) {
 		logf.sess.SetSID(sessPlan.ExpectedID) // 面板据此把放置规则精确绑到这条会话
 	}
 
-	cands := rt.Candidates(ctx, true)
-	// 健康但饱和的远端排在后面：执行端会让我们排队，而不是在控制面提前回落。
-	// 排队时限由执行端的 -session-queue-wait 决定；超时后它会回 busy，我们才换后端/回落。
-	if extra := rt.QueuedCandidates(ctx, true); len(extra) > 0 {
-		cands = append(cands, extra...)
-		logf.Printf("SATURATED-QUEUE %d backend(s): %v", len(extra), namesOf(extra))
+	policy, schedMgr := loadSchedPolicy(logf)
+	schedKey := schedSessionKey(sessPlan.ExpectedID, args, cwd)
+	_, pinRule, pinned := pl.Lookup(sessPlan.ExpectedID, cwd)
+	pinBackend := ""
+	if pinned {
+		pinBackend = pinRule.Backend
+	}
+	// wrapper 已经决策过远端；把目标钉住，避免 shim 二次决策漂移。
+	if forced := envOr("BRIDGE_FORCE_BACKEND", ""); forced != "" {
+		pinBackend = forced
+	}
+	remoteOK := remoteCapable(ctx, rt, agent)
+	estRemote := policy.RemoteCost(agent)
+
+	req := router.Request{NeedSession: true, Agent: agent, EstMB: estRemote, NeedRemote: remoteOK}
+	var cands []client.Backend
+	if policy.Mode == sched.ModeEnforce {
+		cands = rt.CandidatesFor(ctx, req)
+		if extra := rt.QueuedCandidatesFor(ctx, req); len(extra) > 0 {
+			cands = append(cands, extra...)
+			logf.Printf("SATURATED-QUEUE %d backend(s): %v", len(extra), namesOf(extra))
+		}
+	} else {
+		// observe/off：完全沿用旧选路，保证“只观察不改行为”。
+		cands = rt.Candidates(ctx, true)
+		if extra := rt.QueuedCandidates(ctx, true); len(extra) > 0 {
+			cands = append(cands, extra...)
+			logf.Printf("SATURATED-QUEUE %d backend(s): %v", len(extra), namesOf(extra))
+		}
 	}
 	// 空载语义：没有任何远端（执行端挂载）候选时，分流整体不生效，
 	// 会话直接回落本地 agent——不做任何唤醒/启停，也不等待。
 	logf.Printf("CANDIDATES %d remote=%v", len(cands), hasRemote(cands))
+	logf.Printf("SCHED-CONFIG mode=%s key=%s agent=%s pin=%q remote_capable=%v est_remote_mb=%d",
+		policy.Mode, schedKey, agent, pinBackend, remoteOK, estRemote)
+
+	decided := false
+	if policy.Mode != sched.ModeOff {
+		decide := func() (sched.Decision, error) {
+			return schedMgr.Decide(sched.Request{
+				Key:           schedKey,
+				Agent:         agent,
+				Cwd:           cwd,
+				Pin:           pinBackend,
+				RemoteCapable: remoteOK,
+				Candidates:    buildSchedCandidates(ctx, rt, agent),
+				EstRemoteMB:   estRemote,
+			})
+		}
+		dec, derr := decide()
+		if derr != nil {
+			logf.Printf("SCHED-ERR %v（fail-open，沿用旧选路）", derr)
+		} else {
+			logf.Printf("SCHED-DECISION mode=%s backend=%s reason=%q predicted=%s/%s headroom=%dMB local_cli=%d adapters=%d working=%dMB",
+				dec.Mode, dec.Backend, dec.Reason, dec.PredictedMode, dec.PredictedBackend,
+				dec.LocalHeadroomMB, dec.LocalCLICount, dec.LocalAdapters, dec.LocalWorkingMB)
+			// observe 只写 shim 日志，不往 sessionlog 里塞 PLACE 事件：
+			// 否则面板的放置事件计数会变，回归/运维都以为真的改了选路。
+			if policy.Mode == sched.ModeEnforce {
+				logf.event(sessionlog.KindPlace, dec.Backend, "sched:"+dec.Reason, 0, false)
+			}
+			if policy.Mode == sched.ModeEnforce {
+				deadline := time.Now().Add(schedMgr.QueueWait())
+				for dec.Mode == sched.DecisionQueue && time.Now().Before(deadline) {
+					time.Sleep(time.Second)
+					dec, derr = decide()
+					if derr != nil {
+						break
+					}
+				}
+				if derr != nil {
+					logf.Printf("SCHED-ERR %v（fail-open，沿用旧选路）", derr)
+				} else {
+					switch dec.Mode {
+					case sched.DecisionLocal:
+						logf.Printf("SCHED-LOCAL reason=%q", dec.Reason)
+						execLocal(logf, localBin, args, stdinBuf, sigCh)
+					case sched.DecisionFail:
+						logf.Printf("SCHED-FAIL backend=%s reason=%q", dec.Backend, dec.Reason)
+						logf.event(sessionlog.KindEnd, dec.Backend, "sched: "+dec.Reason, 1, true)
+						os.Exit(1)
+					case sched.DecisionQueue:
+						logf.Printf("SCHED-QUEUE-TIMEOUT backend=%s reason=%q", dec.Backend, dec.Reason)
+						logf.event(sessionlog.KindEnd, dec.Backend, "sched queue timeout: "+dec.Reason, 1, true)
+						os.Exit(1)
+					case sched.DecisionRemote:
+						if pinBackend != "" {
+							cands = onlyBackend(cands, dec.Backend)
+							if len(cands) == 0 {
+								cands = pinCandidates(rt, ctx, dec.Backend, logf)
+							}
+						} else {
+							cands = reorderBackend(cands, dec.Backend)
+						}
+						decided = true
+					}
+				}
+			}
+		}
+	}
 
 	// 放置规则：决定这条会话"应该在哪跑"。它不会迁移正在运行的进程，
 	// 只影响本次（下一次接续/新建）选路。
-	if _, pin, pinned := pl.Lookup(sessPlan.ExpectedID, cwd); pinned {
+	// enforce 模式下调度器已经吸收了 pin（包括 local），这里不再重复。
+	if !decided && pinned {
+		pin := pinRule
 		logf.Printf("PLACEMENT backend=%s key_sid=%q cwd=%s", pin.Backend, sessPlan.ExpectedID, cwd)
 		logf.event(sessionlog.KindPlace, pin.Backend, "placement="+pin.Backend, 0, false)
 		if pin.Backend == placement.BackendLocal {
@@ -190,7 +292,7 @@ func cmdShim(args []string) {
 				}
 			}
 		}
-		if cfg.SyncPiAuth {
+		if cfg.SyncPiAuth && sched.Class(agent) == "pi" {
 			ensurePiAuth(ctx, c, logf)
 		}
 		if !ensureRemoteDisk(ctx, c, b.Name, logf) {
@@ -245,6 +347,8 @@ func cmdShim(args []string) {
 				reconcileSessionIncremental(rc, c, sessPlan, cwd, remoteCwd, sessionRemotePath, logf)
 			}
 		}
+		// 故障转移后更新租约，下一次接续不要回到已经失败的后端。
+		_ = schedMgr.SetBackend(schedKey, b.Name, "remote")
 		logf.Printf("FORWARD backend=%s url=%s resume=%v prep_ms=%d", b.Name, b.URL, resume, time.Since(start).Milliseconds())
 		logf.event(sessionlog.KindRoute, b.Name, "", 0, false)
 		stopHeartbeat := startHeartbeat(logf)
@@ -276,6 +380,7 @@ func cmdShim(args []string) {
 		if !res.Exited && res.Fallback && fallback {
 			// 远端不可恢复且从未输出：本地从头执行是安全的，不会重复输出。
 			logf.event(sessionlog.KindFallback, b.Name, res.Reason, 0, true)
+			_ = schedMgr.SetLocal(schedKey)
 			execLocal(logf, localBin, args, stdinBuf, sigCh)
 		}
 		logf.event(sessionlog.KindEnd, b.Name, res.Reason, res.Code, res.Code != 0)
@@ -288,6 +393,7 @@ func cmdShim(args []string) {
 	logf.Printf("NO-BACKEND no_executor=true not_offloaded=true fallback=%v", fallback)
 	logf.event(sessionlog.KindFallback, "", "no executor", 0, false)
 	if fallback {
+		_ = schedMgr.SetLocal(schedKey)
 		execLocal(logf, localBin, args, stdinBuf, sigCh)
 	}
 	os.Exit(1)
@@ -850,7 +956,7 @@ func newLogger() *logger {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return &logger{}
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return &logger{}
 	}
@@ -880,7 +986,7 @@ func markActive(logf *logger) func() {
 		return func() {}
 	}
 	line := fmt.Sprintf("%d %d\n", os.Getpid(), time.Now().Unix())
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return func() {}
 	}
@@ -932,4 +1038,27 @@ func hasPrefixPID(line []byte, pid int) bool {
 		}
 	}
 	return true
+}
+
+// sanitizeArgsForLog 隐藏 argv 里的 MCP 配置/密钥。
+// --mcp-config 的 JSON 里带 codeg-mcp 的 token；日志文件必须 0600 且不落明文。
+func sanitizeArgsForLog(args []string) []string {
+	out := append([]string(nil), args...)
+	for i := 0; i < len(out); i++ {
+		a := out[i]
+		switch {
+		case a == "--mcp-config" || a == "--settings" || a == "--token":
+			if i+1 < len(out) {
+				out[i+1] = "<redacted>"
+				i++
+			}
+		case strings.HasPrefix(a, "--mcp-config="):
+			out[i] = "--mcp-config=<redacted>"
+		case strings.HasPrefix(a, "--settings="):
+			out[i] = "--settings=<redacted>"
+		case strings.HasPrefix(a, "--token="):
+			out[i] = "--token=<redacted>"
+		}
+	}
+	return out
 }

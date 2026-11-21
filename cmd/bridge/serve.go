@@ -114,6 +114,12 @@ func cmdServe(args []string) {
 		SessionQueueWait:   *queueWait,
 	}
 	srv := server.New(cfg)
+	// 远端 claude 的 --resume/auth 需要持久 HOME；/tmp 在 PrivateTmp 下重启即丢。
+	if cfg.ChildHome != "" && cfg.ChildHome != "/tmp" {
+		if err := os.MkdirAll(cfg.ChildHome, 0o700); err != nil {
+			log.Printf("创建 child-home %s 失败: %v", cfg.ChildHome, err)
+		}
+	}
 	handler := srv.Handler()
 	// 退出时回收所有会话的进程组，别把子进程留成孤儿。
 	defer srv.Close()

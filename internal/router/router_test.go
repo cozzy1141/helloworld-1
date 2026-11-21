@@ -172,3 +172,68 @@ func names(bs []client.Backend) []string {
 	}
 	return out
 }
+
+// 新执行端上报 cgroup 水位后：内存不够的后端不能选；EstMB=0 时保持旧顺序。
+func TestCandidatesResourceFit(t *testing.T) {
+	tight := fakeHealth(t, map[string]any{
+		"ok": true, "session": true, "sessions": 0, "max_sessions": 6,
+		"mem_total_mb": 1024, "mem_max_mb": 1024, "mem_working_mb": 900,
+		"mem_avail_mb": 2600, "load1": 0.1, "cpu": 2,
+	})
+	roomy := fakeHealth(t, map[string]any{
+		"ok": true, "session": true, "sessions": 0, "max_sessions": 6,
+		"mem_total_mb": 2400, "mem_max_mb": 2400, "mem_working_mb": 500,
+		"mem_avail_mb": 2600, "load1": 0.1, "cpu": 2,
+	})
+	cfg := Config{HealthTTLS: 30, Backends: []client.Backend{
+		{Name: "tight", URL: tight.URL, Priority: 100, Session: true},
+		{Name: "roomy", URL: roomy.URL, Priority: 10, Session: true},
+	}}
+	rt := &Router{cfg: cfg, cache: map[string]cached{}}
+	ctx := context.Background()
+
+	// 不看资源时还是优先级顺序（严格向后兼容）。
+	if got := names(rt.CandidatesFor(ctx, Request{NeedSession: true})); strings.Join(got, ",") != "tight,roomy" {
+		t.Fatalf("EstMB=0 顺序 = %v", got)
+	}
+	// 300MB 的会话：tight 只有 124MB 余量，必须跳过。
+	if got := names(rt.CandidatesFor(ctx, Request{NeedSession: true, EstMB: 300})); strings.Join(got, ",") != "roomy" {
+		t.Fatalf("EstMB=300 = %v", got)
+	}
+}
+
+// 两个都能接时，余量更大的排前面。
+func TestCandidatesResourceScoring(t *testing.T) {
+	a := fakeHealth(t, map[string]any{
+		"ok": true, "session": true, "sessions": 0, "max_sessions": 6,
+		"mem_total_mb": 3000, "mem_max_mb": 3000, "mem_working_mb": 500,
+		"mem_avail_mb": 2600, "load1": 0.1, "cpu": 2,
+	})
+	b := fakeHealth(t, map[string]any{
+		"ok": true, "session": true, "sessions": 0, "max_sessions": 6,
+		"mem_total_mb": 3000, "mem_max_mb": 3000, "mem_working_mb": 1200,
+		"mem_avail_mb": 2600, "load1": 0.1, "cpu": 2,
+	})
+	cfg := Config{HealthTTLS: 30, Backends: []client.Backend{
+		{Name: "lowprior", URL: a.URL, Priority: 1, Session: true},
+		{Name: "highprior", URL: b.URL, Priority: 100, Session: true},
+	}}
+	rt := &Router{cfg: cfg, cache: map[string]cached{}}
+	got := names(rt.CandidatesFor(context.Background(), Request{NeedSession: true, EstMB: 300}))
+	if strings.Join(got, ",") != "lowprior,highprior" {
+		t.Fatalf("应按余量排序，got=%v", got)
+	}
+}
+
+// 旧执行端没有资源字段：EstMB 不应误伤。
+func TestLegacyBackendIgnoresEstMB(t *testing.T) {
+	srv := fakeHealth(t, map[string]any{"ok": true, "session": true, "sessions": 0, "max_sessions": 4})
+	rt := loadRouter(t, map[string]any{
+		"backends": []map[string]any{{
+			"name": "old", "url": srv.URL, "priority": 10, "session": true, "exec": true,
+		}},
+	})
+	if got := rt.CandidatesFor(context.Background(), Request{NeedSession: true, EstMB: 9999}); len(got) != 1 {
+		t.Fatalf("旧后端不该被 EstMB 过滤: %+v", got)
+	}
+}

@@ -17,6 +17,9 @@ RPORT=18894 BPORT=19014
 TOKEN="real-agent-regress-token-0123456789"
 export BRIDGE_TOKEN="$TOKEN" RELAY_TOKEN="$TOKEN"
 export BRIDGE_CONFIG="$WORK/backends.json"
+# 回归测试固定旧选路：不要读线上 sched.json/leases。
+export BRIDGE_SCHED=off
+export BRIDGE_LEASES="$WORK/leases.json"
 export BRIDGE_PLACEMENT="$WORK/placement.json"
 export BRIDGE_LOG="$WORK/shim.log"
 export BRIDGE_SESSIONS_FILE="$WORK/sessions.jsonl"

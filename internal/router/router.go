@@ -8,7 +8,6 @@ package router
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -30,6 +29,18 @@ type Config struct {
 	PathMap       map[string]string `json:"path_map"`     // 本地前缀 -> 远端前缀
 	AutoPush      bool              `json:"auto_push"`    // 远端缺目录时自动推送
 	SyncPiAuth    bool              `json:"sync_pi_auth"` // 会话前同步 pi 认证到远端
+	// —— 资源准入（新执行端上报 health 资源字段后生效；旧执行端自动退回槽位）——
+	RemoteReserveMB int64   `json:"remote_reserve_mb"` // 给执行端同机其他 workload 的余量
+	MemSafety       float64 `json:"mem_safety"`        // 会话预算安全系数
+	MaxLoadPerCPU   float64 `json:"max_load_per_cpu"`
+}
+
+// Request 是一次选路请求。EstMB 为 0 时退回旧的「只看槽位」行为。
+type Request struct {
+	NeedSession bool
+	Agent       string
+	EstMB       int64 // 该 agent 在执行端的预估常驻内存
+	NeedRemote  bool  // agent 是否具备远端能力
 }
 
 type cached struct {
@@ -73,6 +84,15 @@ func Load(path string) (*Router, error) {
 	}
 	if cfg.HealthTTLS <= 0 {
 		cfg.HealthTTLS = 30
+	}
+	if cfg.RemoteReserveMB <= 0 {
+		cfg.RemoteReserveMB = 512
+	}
+	if cfg.MemSafety < 1 {
+		cfg.MemSafety = 1.3
+	}
+	if cfg.MaxLoadPerCPU <= 0 {
+		cfg.MaxLoadPerCPU = 1.0
 	}
 	if cfg.LocalBin == "" {
 		cfg.LocalBin = "/usr/local/bin/pi"
@@ -135,34 +155,17 @@ func saturated(h client.Health, needSession bool) bool {
 	return limit > 0 && active >= int64(limit)
 }
 
-// Pick 选出第一个可用后端。
-//
-// needSession=true 时只考虑声明支持会话的后端；
-// 容量判断用执行端自报的 active/max_jobs，避免把请求压给已饱和的实例。
+// Pick 选出第一个可用后端（旧接口，等价于 EstMB=0 的 PickFor）。
 func (r *Router) Pick(ctx context.Context, needSession bool) (client.Backend, client.Health, error) {
-	var lastErr error
-	for _, b := range r.ordered() {
-		if needSession && !b.Session {
-			continue
-		}
-		if !needSession && !b.Exec {
-			continue
-		}
-		h, ok := r.healthy(ctx, b)
-		// 缓存里的 active 会过期：显示饱和时重探一次，避免误判把请求推给空闲实例。
-		if !ok || saturated(h, needSession) {
-			r.Invalidate(b.Name)
-			h, ok = r.healthy(ctx, b)
-		}
-		if !ok {
-			lastErr = fmt.Errorf("%s: unhealthy (%s)", b.Name, h.ErrText)
-			continue
-		}
-		if saturated(h, needSession) {
-			active, limit := capacity(h, needSession)
-			lastErr = fmt.Errorf("%s: saturated (%d/%d)", b.Name, active, limit)
-			continue
-		}
+	return r.PickFor(ctx, Request{NeedSession: needSession})
+}
+
+// PickFor 选出第一个可用后端；EstMB>0 时额外做内存/负载准入。
+func (r *Router) PickFor(ctx context.Context, req Request) (client.Backend, client.Health, error) {
+	cands := r.CandidatesFor(ctx, req)
+	if len(cands) > 0 {
+		b := cands[0]
+		h, _ := r.healthy(ctx, b)
 		return b, h, nil
 	}
 	if r.cfg.FallbackLocal {
@@ -172,60 +175,157 @@ func (r *Router) Pick(ctx context.Context, needSession bool) (client.Backend, cl
 			}
 		}
 	}
-	if lastErr == nil {
-		lastErr = client.ErrNoBackend
-	}
-	return client.Backend{}, client.Health{}, lastErr
+	return client.Backend{}, client.Health{}, client.ErrNoBackend
 }
 
-// Candidates 返回按优先级排序的可用后端列表，供 shim 逐个尝试。
+// Candidates 返回按优先级排序的可用后端列表（旧接口）。
 func (r *Router) Candidates(ctx context.Context, needSession bool) []client.Backend {
-	var out []client.Backend
+	return r.CandidatesFor(ctx, Request{NeedSession: needSession})
+}
+
+// CandidatesFor 返回可用后端。EstMB>0 时按「余量/负载/优先级」排序，
+// 并在内存不足时跳过该后端；旧执行端没有资源字段，行为与原来一致。
+func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backend {
+	type scored struct {
+		b     client.Backend
+		score float64
+	}
+	var out []scored
 	for _, b := range r.ordered() {
-		if needSession && !b.Session {
+		if req.NeedSession && !b.Session {
 			continue
 		}
-		if !needSession && !b.Exec {
+		if !req.NeedSession && !b.Exec {
 			continue
 		}
 		h, ok := r.healthy(ctx, b)
-		if !ok || saturated(h, needSession) {
+		if !ok || saturated(h, req.NeedSession) {
 			r.Invalidate(b.Name)
 			h, ok = r.healthy(ctx, b)
 		}
-		if !ok {
+		if !ok || saturated(h, req.NeedSession) {
 			continue
 		}
-		if saturated(h, needSession) {
+		if !r.resourceFits(h, req) {
 			continue
 		}
-		out = append(out, b)
+		out = append(out, scored{b: b, score: r.score(b, h, req)})
 	}
-	return out
+	if req.EstMB > 0 {
+		sort.SliceStable(out, func(i, j int) bool { return out[i].score > out[j].score })
+	}
+	bs := make([]client.Backend, 0, len(out))
+	for _, x := range out {
+		bs = append(bs, x.b)
+	}
+	return bs
 }
 
-// QueuedCandidates 返回健康但已饱和的远端后端（按优先级）。
+// resourceFits 判断执行端能否立即接一个 EstMB 的会话。
 //
-// 为什么要它们：执行端对会话默认是"排队等槽位"而不是拒绝（SessionQueueWait），
-// 所以"健康但饱和"不等于"不可用"。Candidates 只给能立即着的后端；shim 把这里
-// 的追加在后面，让请求真正到达执行端去排队，而不是在控制面就提前回落本地。
+// host 与 cgroup 两本账分开：MemAvailable 里留 RemoteReserveMB 给同机其他
+// workload；cgroup 的 high/max 是硬约束，只留 64MB 启动抖动。
+func (r *Router) resourceFits(h client.Health, req Request) bool {
+	if req.EstMB <= 0 || !hasResource(h) {
+		return true
+	}
+	reserve := r.cfg.RemoteReserveMB
+	if reserve <= 0 {
+		reserve = 512
+	}
+	safety := r.cfg.MemSafety
+	if safety < 1 {
+		safety = 1.3
+	}
+	maxLoad := r.cfg.MaxLoadPerCPU
+	if maxLoad <= 0 {
+		maxLoad = 1.0
+	}
+	host, cg := h.MemAvailMB, int64(0)
+	switch {
+	case h.MemHighMB > 0:
+		cg = h.MemHighMB - h.MemWorkingMB
+	case h.MemMaxMB > 0:
+		cg = h.MemMaxMB - h.MemWorkingMB
+	}
+	need := int64(float64(req.EstMB) * safety)
+	if host > 0 && host-reserve < need {
+		return false
+	}
+	if cg > 0 && cg-64 < need {
+		return false
+	}
+	if h.CPU > 0 && h.Load1 > float64(h.CPU)*maxLoad {
+		return false
+	}
+	if h.PressureFull10 > 15 {
+		return false
+	}
+	return true
+}
+
+func hasResource(h client.Health) bool {
+	return h.MemTotalMB > 0 || h.MemAvailMB > 0 || h.MemHighMB > 0 || h.MemMaxMB > 0
+}
+
+func (r *Router) score(b client.Backend, h client.Health, req Request) float64 {
+	reserve := r.cfg.RemoteReserveMB
+	if reserve <= 0 {
+		reserve = 512
+	}
+	maxLoad := r.cfg.MaxLoadPerCPU
+	if maxLoad <= 0 {
+		maxLoad = 1.0
+	}
+	host, cg := h.MemAvailMB, int64(0)
+	switch {
+	case h.MemHighMB > 0:
+		cg = h.MemHighMB - h.MemWorkingMB
+	case h.MemMaxMB > 0:
+		cg = h.MemMaxMB - h.MemWorkingMB
+	}
+	usable := int64(0)
+	if host > 0 {
+		usable = host - reserve
+	}
+	if cg > 0 && (usable <= 0 || cg-64 < usable) {
+		usable = cg - 64
+	}
+	ratio := 0.0
+	if req.EstMB > 0 && usable > 0 {
+		ratio = float64(usable) / float64(req.EstMB)
+	}
+	load := 0.0
+	if h.CPU > 0 {
+		load = h.Load1 / float64(h.CPU)
+	}
+	return ratio - 10*load + float64(b.Priority)/1000
+}
+
+// QueuedCandidates 返回健康但已饱和的远端后端（旧接口）。
 func (r *Router) QueuedCandidates(ctx context.Context, needSession bool) []client.Backend {
+	return r.QueuedCandidatesFor(ctx, Request{NeedSession: needSession})
+}
+
+// QueuedCandidatesFor 返回健康但槽位已满的远端后端。
+// 内存已经不够的不要排队：排队等到槽位也不会变出内存。
+func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.Backend {
 	var out []client.Backend
 	for _, b := range r.ordered() {
 		if b.Local {
 			continue
 		}
-		if needSession && !b.Session {
+		if req.NeedSession && !b.Session {
 			continue
 		}
-		if !needSession && !b.Exec {
+		if !req.NeedSession && !b.Exec {
 			continue
 		}
 		h, ok := r.healthy(ctx, b)
 		if !ok {
 			continue // 不健康的不排队：排队也轮不到它
 		}
-		if saturated(h, needSession) {
+		if saturated(h, req.NeedSession) && r.resourceFits(h, req) {
 			out = append(out, b)
 		}
 	}

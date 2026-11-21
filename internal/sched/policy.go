@@ -1,0 +1,270 @@
+// Package sched 决定“一条 agent 会话现在应该在本机还是执行端运行”。
+//
+// 它不常驻：shim 与 claude wrapper 在会话启动时调用同一个库，跨进程状态
+// 放在一个 0600 的 leases.json 里，用 flock 串行化。这样控制面上不需要
+// 新增守护进程，也不会出现多个“大脑”各自决策。
+//
+// 边界：
+//   - 只决定新建/接续时在哪跑，不迁移正在运行的进程；
+//   - 只对经过 shim/wrapper 的 agent 有强制力；其他 agent 只能观测/告警；
+//   - 本机名额按“本地 CLI + 本地 adapter”分别记账：远端会话仍会在控制面
+//     留一个 node adapter，不能被忽略。
+package sched
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Mode 是调度总开关。
+const (
+	ModeOff     = "off"     // 完全退回旧行为
+	ModeObserve = "observe" // 只记录“会怎么选”，不改变选路
+	ModeEnforce = "enforce" // 执行决策
+)
+
+// AgentPolicy 是单个 agent 类型的默认落点。
+type AgentPolicy struct {
+	Home       string `json:"home"`        // local | remote
+	Spill      string `json:"spill"`       // remote | local | none
+	RemoteMode string `json:"remote_mode"` // autonomous | transparent | none
+}
+
+// LocalPolicy 是控制面本机的预算。
+type LocalPolicy struct {
+	// CgroupPath 留空时读 /proc/self/cgroup。必须指向 codeg.service，
+	// 因为 shim/adapter/CLI 都在这个 cgroup 里。
+	CgroupPath string `json:"cgroup"`
+	// MemReserveMB 是留给 codeg/web/OS 的余量；从 MemAvailable 里扣。
+	MemReserveMB int64 `json:"mem_reserve_mb"`
+	// SafetyMB 是每次准入额外留的缓冲。
+	SafetyMB int64 `json:"safety_mb"`
+	// MaxLocalCLI 是本地 agent CLI 名额（“本地只留一个”）。
+	MaxLocalCLI int `json:"max_local_cli"`
+	// MaxLocalAdapters 是本地 node adapter 名额。远端会话也占一个。
+	MaxLocalAdapters int `json:"max_local_adapters"`
+	// AgentCostMB 是 agent 本地 CLI 的预算（含 CLI 自身）。
+	AgentCostMB map[string]int64 `json:"agent_cost_mb"`
+	// AdapterCostMB 是每个会话本地 adapter 的预算（远端时只算这部分）。
+	AdapterCostMB map[string]int64 `json:"adapter_cost_mb"`
+	// PressureFullLimit 是 PSI full avg10 的上限（百分比）。超过就拒绝新本地会话。
+	PressureFullLimit float64 `json:"pressure_full_limit"`
+	// ResumeCostMB 是“恢复会话”在本地追加一个 CLI 的预算。恢复不新增 adapter，
+	// 所以只看 CLI 增量；用内存而不是名额约束，避免 codeg 反复重试排队。
+	ResumeCostMB   int64 `json:"resume_cost_mb"`
+	ResumeSafetyMB int64 `json:"resume_safety_mb"`
+	// OverflowNoExecutor：没有任何执行端挂载时，允许超过本地名额回落本地。
+	// 这是 P2“空载即失效”的兜底；默认 true。
+	OverflowNoExecutor *bool `json:"overflow_no_executor"`
+}
+
+// RemotePolicy 是执行端的准入预算。
+type RemotePolicy struct {
+	MemReserveMB  int64   `json:"mem_reserve_mb"`
+	Safety        float64 `json:"safety"`
+	MaxLoadPerCPU float64 `json:"max_load_per_cpu"`
+	QueueWaitS    int     `json:"queue_wait_s"`
+	// EstMB 是远端进程的预算；执行端自己的 cgroup 才是硬约束。
+	EstMB map[string]int64 `json:"est_mb"`
+}
+
+// Policy 是 sched.json 的全部内容。
+type Policy struct {
+	Mode   string                 `json:"mode"`
+	Local  LocalPolicy            `json:"local"`
+	Remote RemotePolicy           `json:"remote"`
+	Agents map[string]AgentPolicy `json:"agents"`
+}
+
+// DefaultPath 返回策略文件路径（BRIDGE_SCHED 可覆盖）。
+func DefaultPath() string {
+	if v := os.Getenv("BRIDGE_SCHED"); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "/etc/bridge/sched.json"
+	}
+	return filepath.Join(home, ".config", "bridge", "sched.json")
+}
+
+// DefaultPolicy 返回保守默认值。默认 observe：先观察，再 enforce。
+func DefaultPolicy() Policy {
+	return Policy{
+		Mode: ModeObserve,
+		Local: LocalPolicy{
+			MemReserveMB:       300,
+			SafetyMB:           200,
+			MaxLocalCLI:        1,
+			MaxLocalAdapters:   8,
+			AgentCostMB:        map[string]int64{"claude": 450, "pi": 80, "default": 300},
+			AdapterCostMB:      map[string]int64{"claude": 120, "pi": 60, "default": 100},
+			PressureFullLimit:  10,
+			ResumeCostMB:       180,
+			ResumeSafetyMB:     32,
+			OverflowNoExecutor: boolPtr(true),
+		},
+		Remote: RemotePolicy{
+			MemReserveMB:  512,
+			Safety:        1.3,
+			MaxLoadPerCPU: 1.0,
+			QueueWaitS:    30,
+			EstMB:         map[string]int64{"claude": 300, "pi": 200, "default": 300},
+		},
+		Agents: map[string]AgentPolicy{
+			"claude":  {Home: "local", Spill: "remote", RemoteMode: "autonomous"},
+			"pi":      {Home: "remote", Spill: "local", RemoteMode: "transparent"},
+			"default": {Home: "local", Spill: "none", RemoteMode: "none"},
+		},
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+// LoadPolicy 读取策略文件；文件不存在时返回默认值，不是错误。
+// 部分字段缺失时保留默认值；maps 会整体替换，因此配置里只需写要覆盖的键。
+func LoadPolicy(path string) (Policy, error) {
+	p := DefaultPolicy()
+	if path == "" {
+		return p, nil
+	}
+	// 运维/测试的快速关闭开关：BRIDGE_SCHED=off|0|false。
+	switch strings.ToLower(strings.TrimSpace(path)) {
+	case "off", "0", "false", "none":
+		p.Mode = ModeOff
+		return p, nil
+	}
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return p, nil
+	}
+	if err != nil {
+		return p, err
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return DefaultPolicy(), err
+		}
+	}
+	p.normalize()
+	return p, nil
+}
+
+func (p *Policy) normalize() {
+	switch p.Mode {
+	case ModeOff, ModeObserve, ModeEnforce:
+	default:
+		p.Mode = ModeObserve
+	}
+	if p.Local.MemReserveMB <= 0 {
+		p.Local.MemReserveMB = 300
+	}
+	if p.Local.MaxLocalCLI < 0 {
+		p.Local.MaxLocalCLI = 0
+	}
+	if p.Local.MaxLocalAdapters < 0 {
+		p.Local.MaxLocalAdapters = 0
+	}
+	if p.Local.ResumeCostMB <= 0 {
+		p.Local.ResumeCostMB = 180
+	}
+	if p.Local.ResumeSafetyMB <= 0 {
+		p.Local.ResumeSafetyMB = 32
+	}
+	if p.Local.AgentCostMB == nil {
+		p.Local.AgentCostMB = map[string]int64{}
+	}
+	if p.Local.AdapterCostMB == nil {
+		p.Local.AdapterCostMB = map[string]int64{}
+	}
+	if p.Local.OverflowNoExecutor == nil {
+		p.Local.OverflowNoExecutor = boolPtr(true)
+	}
+	if p.Remote.Safety < 1 {
+		p.Remote.Safety = 1.3
+	}
+	if p.Remote.MaxLoadPerCPU <= 0 {
+		p.Remote.MaxLoadPerCPU = 1.0
+	}
+	if p.Remote.EstMB == nil {
+		p.Remote.EstMB = map[string]int64{}
+	}
+	if p.Agents == nil {
+		p.Agents = map[string]AgentPolicy{}
+	}
+	def := DefaultPolicy()
+	for k, v := range def.Agents {
+		if _, ok := p.Agents[k]; !ok {
+			p.Agents[k] = v
+		}
+	}
+	for k, v := range def.Local.AgentCostMB {
+		if _, ok := p.Local.AgentCostMB[k]; !ok {
+			p.Local.AgentCostMB[k] = v
+		}
+	}
+	for k, v := range def.Local.AdapterCostMB {
+		if _, ok := p.Local.AdapterCostMB[k]; !ok {
+			p.Local.AdapterCostMB[k] = v
+		}
+	}
+	for k, v := range def.Remote.EstMB {
+		if _, ok := p.Remote.EstMB[k]; !ok {
+			p.Remote.EstMB[k] = v
+		}
+	}
+}
+
+// Class 把 codeg/bridge 里各种 agent 名字归一化成策略键。
+func Class(agent string) string {
+	a := strings.ToLower(strings.TrimSpace(agent))
+	switch {
+	case a == "":
+		return "default"
+	case strings.HasPrefix(a, "claude"):
+		return "claude"
+	case strings.HasPrefix(a, "pi"):
+		return "pi"
+	}
+	return a
+}
+
+func (p Policy) agentPolicy(agent string) AgentPolicy {
+	cls := Class(agent)
+	if ap, ok := p.Agents[cls]; ok {
+		return ap
+	}
+	if ap, ok := p.Agents["default"]; ok {
+		return ap
+	}
+	return AgentPolicy{Home: "local", Spill: "none", RemoteMode: "none"}
+}
+
+func (p Policy) localCost(agent string) int64 {
+	return mapCost(p.Local.AgentCostMB, Class(agent))
+}
+
+func (p Policy) adapterCost(agent string) int64 {
+	return mapCost(p.Local.AdapterCostMB, Class(agent))
+}
+
+func (p Policy) remoteCost(agent string) int64 {
+	return mapCost(p.Remote.EstMB, Class(agent))
+}
+
+// LocalCost/AdapterCost/RemoteCost 是给 shim/wrapper 用的导出版本。
+func (p Policy) LocalCost(agent string) int64   { return p.localCost(agent) }
+func (p Policy) AdapterCost(agent string) int64 { return p.adapterCost(agent) }
+func (p Policy) RemoteCost(agent string) int64  { return p.remoteCost(agent) }
+
+func mapCost(m map[string]int64, cls string) int64 {
+	if v, ok := m[cls]; ok && v > 0 {
+		return v
+	}
+	if v, ok := m["default"]; ok && v > 0 {
+		return v
+	}
+	return 300
+}

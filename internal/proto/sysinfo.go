@@ -52,6 +52,20 @@ type SysInfo struct {
 
 	// ErrText 只在客户端侧有意义（拉取失败的原因），不参与序列化。
 	ErrText string `json:"-"`
+
+	// —— cgroup v2 内存水位（调度器准入依据）——
+	// 执行端与控制面都跑在 systemd service 里，MemoryHigh/MemoryMax 的
+	// 节流只体现在 cgroup，不体现在 /proc/meminfo。旧执行端不报这些字段，
+	// 自然为零，调用方退回槽位口径。
+	CgroupPath     string  `json:"cgroup_path,omitempty"`
+	MemWorkingM    int64   `json:"mem_working_mb,omitempty"` // anon+kernel
+	MemHighM       int64   `json:"mem_high_mb,omitempty"`
+	MemMaxM        int64   `json:"mem_max_mb,omitempty"`
+	MemHighEvents  uint64  `json:"mem_high_events,omitempty"`
+	MemMaxEvents   uint64  `json:"mem_max_events,omitempty"`
+	MemOOMKills    uint64  `json:"mem_oom_kills,omitempty"`
+	PressureSome10 float64 `json:"pressure_some10,omitempty"`
+	PressureFull10 float64 `json:"pressure_full10,omitempty"`
 }
 
 // Proc 是一个进程快照行（面板"进程"表）。

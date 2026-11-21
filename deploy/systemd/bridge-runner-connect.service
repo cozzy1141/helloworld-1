@@ -20,15 +20,21 @@ ExecStart=/opt/bridge/bridge serve \
     -reconnect-delay ${BRIDGE_RECONNECT_DELAY} \
     -max-jobs ${BRIDGE_MAX_JOBS} -max-sessions ${BRIDGE_MAX_SESSIONS} \
     -session-idle ${BRIDGE_SESSION_IDLE} -timeout ${BRIDGE_TIMEOUT} \
-    -max-output ${BRIDGE_MAX_OUTPUT}
+    -max-output ${BRIDGE_MAX_OUTPUT} \
+    -child-home ${BRIDGE_CHILD_HOME}
 
 Restart=always
 RestartSec=3
 
 # ---- 资源限额 ----
-MemoryMax=1G
-CPUQuota=100%
-TasksMax=256
+# 调度器按这个 cgroup 的 high/max 做准入。1G 只能再放一个 claude；
+# 放到 2.4G 后可稳定容纳 2-3 个远端 claude / 5 个 pi。
+# 同机还有 agentsight/docker 等 workload，Reserve 由控制面 health 判定。
+Environment=BRIDGE_CHILD_HOME=/work/.home
+MemoryHigh=1.8G
+MemoryMax=2.4G
+CPUQuota=180%
+TasksMax=512
 
 # ---- 沙箱加固（反向模式不需要网络入站，进一步收紧）----
 CapabilityBoundingSet=

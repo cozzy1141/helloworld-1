@@ -122,6 +122,100 @@ BRIDGE_TOKEN=... ./bridge serve -connect wss://relay.example.com:18880/v1/tunnel
 
 ---
 
+## 2.2 资源调度：本地保留 1 个，其余溢出到执行端
+
+控制面只有 2C2G，**不能按“优先级”无限把 agent 留在本地**。`internal/sched`
+在每次会话启动/接续时做一个准入决策：
+
+```
+claude / pi 启动
+      │
+      ▼
+placement.json（硬 pin）──► sched.Decide ──► local | remote | queue | fail
+                                      │
+                     leases.json（flock）── 谁在跑、在哪、PID/starttime
+                                      │
+                     cgroup 水位（anon+kernel、high、PSI）
+```
+
+**默认策略**（`~/.config/bridge/sched.json`，`deploy/sched.json.example`）：
+
+| 项 | 默认 | 含义 |
+|---|---|---|
+| `mode` | `observe` | 只记录预测，不改选路；确认后改 `enforce` |
+| `local.max_local_cli` | 1 | 本地 agent CLI 名额（“本地只留一个”） |
+| `local.max_local_adapters` | 6 | 本地 node adapter 名额；**远端会话也占一个** |
+| `local.agent_cost_mb.claude` | 450 | 本地 claude 会话预算（adapter+CLI） |
+| `local.adapter_cost_mb.claude` | 120 | 远端 claude 在本地只留 adapter 的预算 |
+| `agents.claude` | local / spill remote | 本地优先，满了去执行端 |
+| `agents.pi` | remote / spill local | 执行端优先，无执行端回落本地 |
+
+关键点：
+
+- **远端 claude 仍占本地 adapter（~100MB）**。`CLAUDE_CODE_EXECUTABLE` 只替换
+  CLI，不替换 codeg 的 node adapter；所以本地预算分“CLI”和“adapter”两本账。
+- **运行中的进程不迁移**。调度只影响新建/接续；已经在跑的会话要换地方，必须先结束。
+- **无执行端时 P2 优先**：`overflow_no_executor=true` 时允许超过本地名额回落本地，
+  不让“空载即失效”的语义被调度器破坏。
+- **失败不重启**：调度器只做准入，不杀会话、不重启 codeg；内存压力不会触发
+  看门狗（codeg-watchdog 已移除）。
+
+### 观测
+
+```bash
+bridge sched status                 # 本地水位、预算、策略
+bridge sched leases                 # 当前租约（谁在本地/执行端）
+bridge sched why <sid|cwd>          # dry-run：解释“这条会话会怎么放”
+curl -s -H 'X-Forwarded-User: <user>' http://127.0.0.1:8765/api/sched
+```
+
+面板概览多了「本地预算」一栏：本地 CLI/上限、cgroup 余量、adapter 数量、模式。
+
+### claude 接入
+
+```bash
+# 1) 安装带调度的 wrapper
+install -m 0755 deploy/claude-sched /home/collin/.local/bin/claude-sched
+# 2) codeg 的 claude_code agent 环境里设置
+#    CLAUDE_CODE_EXECUTABLE=/home/collin/.local/bin/claude-sched
+# 3) 先 observe 跑一天，再改 sched.json 的 mode=enforce
+```
+
+远端 claude 的 MCP 有两种模式（`sched.json` 的 `agents.claude.remote_mode`）：
+
+- `transparent`：保留 `--mcp-config`，把 `codeg-mcp` 改写成执行端的
+  `codeg-mcp-relay`，由 `deploy/offload-keepalive.sh` 维持的控制面 relay + SSH -R
+  把 host tools 留在控制面执行。**要求 relay 正在跑**；wrapper 会检查 pidfile，
+  不在就退回 `autonomous`。
+- `autonomous`：剥掉 `--mcp-config`，远端 claude 用自己的 Bash/Read/Edit 在远端
+  工作区跑；UI 文件树不实时。
+
+**已知限制：`--resume` 的 claude 会话默认留在本地**（`BRIDGE_CLAUDE_ALLOW_RESUME_REMOTE=1`
+可显式放开）。远端没有 transcript 同步，把“原本在本地”的会话直接 resume 到执行端会
+找不到会话文件并以 code=1 退出；带远端 lease 的重连不受影响。claude transcript 同步
+是下一步（P3）。
+
+运维命令：`bridge sched clear <sid|cwd>` 清一条租约；`bridge sched gc` 回收已死会话
+（远端租约保留 10 分钟，给重连续传留窗口）。回归脚本统一用 `BRIDGE_SCHED=off`
+隔离线上策略。
+
+### 执行端资源前提
+
+调度器读执行端的 `bridge-runner` cgroup，而不是宿主 `free`。unit 默认：
+
+```ini
+MemoryHigh=1.8G
+MemoryMax=2.4G
+CPUQuota=180%
+TasksMax=512
+```
+
+1G 的旧限额只能再放一个 claude；扩容后可稳定容纳 2-3 个远端 claude / 5 个 pi。
+执行端的 health 会带 `mem_working_mb / mem_high_mb / mem_max_mb / pressure_full10 /
+free_sessions`，旧执行端不报这些字段时路由自动退回槽位口径。
+
+---
+
 ## 3. 关键设计决策
 
 **argv 直传，永不拼 shell。** 请求体是 `{"argv":["python3","backtest.py"]}`，服务端 `exec.Command(argv[0], argv[1:]...)`。没有 `sh -c`，注入面为零。
@@ -154,13 +248,16 @@ cmd/bridge/          单二进制入口
   serve.go           执行端：仅反向模式，主动外连；握手协商 + 退避重连
   relay.go           控制面中继：参数/端口/信号（逻辑在 internal/relay）
   shim.go            控制面代理（PI_ACP_PI_COMMAND 的落点）
+  sched.go           资源调度观察入口（status/leases/why）
+  agentwrap.go       claude 启动前准入（CLAUDE_CODE_EXECUTABLE 的落点）
   exec.go / sync.go / session.go / dash.go
 internal/
   proto/             1 字节类型 + 负载的帧协议（会话帧 0x01–0x0D）
   auth/              HMAC-SHA256 签名、恒定时间比较、nonce 防重放
   server/            HTTP + WS + tar；会话引擎（生命周期/FIFO 排队/replay/流控）
   client/            签名客户端；单文件端点优先、旧执行端自动退回 tar
-  router/            优先级 + 容量 + 能力过滤；饱和后端交给执行端排队
+  router/            优先级 + 资源 + 能力过滤；饱和后端交给执行端排队
+  sched/             资源准入：本地 CLI/adapter 预算、cgroup 水位、leases.json（flock）
   relay/             注册握手、隧道协商、字节转发、空载 503、连接上限
   tunnel/            WS 多路复用：PONG 心跳、deadline、流控、版本协商
   sessionclient/     shim 侧会话泵：可重放 stdin 日志、无损续传、旧服务端降级
@@ -174,6 +271,11 @@ deploy/
   install-binary.sh   执行端二进制安装器（建用户/目录/systemd/自检）
   systemd/            bridge-relay / bridge-runner-connect / bridge-dash unit + env 模板
   mount-codeg.sh      接入 codeg（与容器无关）
+  claude-sched        带资源调度的 claude wrapper（CLAUDE_CODE_EXECUTABLE）
+  claude-bridge       透明 MCP relay 版 claude wrapper（无调度，保留作回退）
+  codeg-mcp-relay*.py MCP stdio relay（控制面 server / 执行端 client）
+  offload-keepalive.sh 维持 relay + SSH -R 常驻（cron）
+  sched.json.example  调度策略模板（默认 observe）
 test/regress.sh      端到端回归（反向架构）
 test/reverse_test.sh 反向挂载专项（空载/重连/断联）
 test/lifecycle_regress.sh 会话全生命周期（续传/离线输入/信号/强杀/排队/销毁）

@@ -1,0 +1,35 @@
+#!/bin/sh
+# 带资源调度的 claude 启动器（CLAUDE_CODE_EXECUTABLE 的落点）。
+#
+# 与 deploy/claude-bridge 的区别：先问 `bridge agentwrap` 再决定本地/执行端；
+# 远端时按 sched.json 的 remote_mode 选择：
+#   transparent → 保留 MCP，rewrite 到执行端 codeg-mcp-relay（host tools 在控制面）
+#   autonomous  → 剥掉 MCP，远端 claude 用自己的工具
+#
+# 安装：install -m 0755 deploy/claude-sched /home/collin/.local/bin/claude-sched
+# codeg claude_code agent env:
+#   CLAUDE_CODE_EXECUTABLE=/home/collin/.local/bin/claude-sched
+set -eu
+
+BRIDGE_BIN="${BRIDGE_BIN:-/home/collin/.local/bin/bridge}"
+[ -x "$BRIDGE_BIN" ] || { echo "claude-sched: 找不到 $BRIDGE_BIN" >&2; exit 127; }
+
+if [ -z "${BRIDGE_LOCAL_BIN:-}" ]; then
+  for p in \
+    /usr/local/bin/claude-real \
+    /opt/bridge/bin/claude-real \
+    "$HOME/.codeg/npm-global/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude"
+  do
+    if [ -x "$p" ]; then BRIDGE_LOCAL_BIN="$p"; break; fi
+  done
+fi
+if [ -z "${BRIDGE_LOCAL_BIN:-}" ] || [ ! -x "${BRIDGE_LOCAL_BIN:-}" ]; then
+  BRIDGE_LOCAL_BIN="$(command -v claude-real || command -v claude || echo claude)"
+fi
+export BRIDGE_LOCAL_BIN
+export BRIDGE_CLAUDE_REMOTE="${BRIDGE_CLAUDE_REMOTE:-/opt/bridge/bin/claude}"
+export BRIDGE_CLAUDE_MCP_RELAY="${BRIDGE_CLAUDE_MCP_RELAY:-/opt/bridge/bin/codeg-mcp-relay}"
+export BRIDGE_AGENT=claude
+export BRIDGE_LOG="${BRIDGE_LOG:-$HOME/.local/state/bridge/claude-sched.log}"
+
+exec "$BRIDGE_BIN" agentwrap -- "$@"

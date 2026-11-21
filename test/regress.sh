@@ -35,6 +35,9 @@ cat > "$WORK/backends.json" <<EOF
 }
 EOF
 export BRIDGE_CONFIG="$WORK/backends.json"
+# 回归测试固定旧选路：不要读线上 sched.json/leases。
+export BRIDGE_SCHED=off
+export BRIDGE_LEASES="$WORK/leases.json"
 export BRIDGE_LOG="$WORK/shim.log"
 # 会话事件也要隔离：否则测试里的 shim 会把事件写进真实的 sessions.jsonl，出现在线上面板里。
 export BRIDGE_SESSIONS_FILE="$WORK/sessions.jsonl"

@@ -3,6 +3,7 @@ package dash
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -681,5 +682,61 @@ func childKill(done chan struct{}) {
 	select {
 	case <-done:
 	default:
+	}
+}
+
+func TestSchedEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "sched.json")
+	if err := os.WriteFile(policyPath, []byte(`{"mode":"observe"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	leasesPath := filepath.Join(dir, "leases.json")
+	now := time.Now().Unix()
+	leases := `{"version":1,"leases":{"sid:a":{"key":"sid:a","agent":"claude","mode":"local","backend":"local","pid":` +
+		fmt.Sprint(os.Getpid()) + `,"created_at":` + fmt.Sprint(now) + `,"heartbeat_at":` + fmt.Sprint(now) + `}}}`
+	if err := os.WriteFile(leasesPath, []byte(leases), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := New(loadRouter(t, ""), Config{History: 10, SchedPolicyPath: policyPath, LeasesPath: leasesPath})
+	c.Refresh(context.Background())
+	srv := httptest.NewServer(c.Handler(""))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/sched")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var st SchedState
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode != "observe" {
+		t.Fatalf("mode = %q", st.Mode)
+	}
+	if len(st.Leases) != 1 || st.Leases[0].Key != "sid:a" {
+		t.Fatalf("leases = %+v", st.Leases)
+	}
+	if st.MaxLocalCLI != 1 {
+		t.Fatalf("max_local_cli = %d", st.MaxLocalCLI)
+	}
+}
+
+func TestSchedEndpointDisabled(t *testing.T) {
+	c := New(loadRouter(t, ""), Config{History: 10})
+	c.Refresh(context.Background())
+	srv := httptest.NewServer(c.Handler(""))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/sched")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d", resp.StatusCode)
 	}
 }

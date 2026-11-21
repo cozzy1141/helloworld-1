@@ -15,6 +15,7 @@ import (
 	"github.com/stickland1101/bridge/internal/dash"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
+	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/server"
 	"github.com/stickland1101/bridge/internal/sessionlog"
 	"github.com/stickland1101/bridge/internal/sysprobe"
@@ -40,6 +41,8 @@ func cmdDash(args []string) {
 	eventsFile := fs.String("events-file", sessionlog.DefaultPath(), "会话生命周期事件文件（空表示不展示会话/失败视图）")
 	trustProxy := fs.Bool("trust-proxy-auth", false, "信任反向代理透传的 X-Forwarded-User（仅回环来源，用于 nginx 已做 basic auth 的场景）")
 	placementFile := fs.String("placement", placement.DefaultPath(), "会话放置规则文件（面板拖拽写入，shim 读取；空表示禁用拖拽）")
+	schedFile := fs.String("sched", sched.DefaultPath(), "调度策略文件（空表示关闭调度视图）")
+	leasesFile := fs.String("leases", sched.DefaultLeasesPath(), "调度租约文件")
 	fs.Parse(args)
 
 	opts := dash.Options{Listen: *listen, Interval: time.Duration(*interval) * time.Second, Auth: *auth}
@@ -87,6 +90,8 @@ func cmdDash(args []string) {
 		LogStore:          logStore,
 		TrustProxy:        *trustProxy,
 		SessionEventsPath: *eventsFile,
+		SchedPolicyPath:   *schedFile,
+		LeasesPath:        *leasesFile,
 		LocalSys: func() proto.SysInfo {
 			return server.CollectSysInfo("local", "/")
 		},

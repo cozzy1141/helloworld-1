@@ -26,6 +26,12 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
+	// 以 claude-bridge/claude-wrapper 命名（或软链）时，整体作为 claude
+	// wrapper 运行。必须先于 --version：adapter 会用这个二进制做版本预检。
+	if isClaudeWrapperName(os.Args[0]) {
+		cmdAgentWrap(os.Args[1:])
+		return
+	}
 	// 版本查询要先于 drop-in 分流：否则 "-v" 会被当成 shim 的选项，
 	// 永远打不出版本号。
 	if len(os.Args) == 2 && (os.Args[1] == "-v" || os.Args[1] == "--version") {
@@ -57,6 +63,10 @@ func main() {
 		cmdSync(os.Args[2:])
 	case "session":
 		cmdSession(os.Args[2:])
+	case "sched":
+		cmdSched(os.Args[2:])
+	case "agentwrap":
+		cmdAgentWrap(os.Args[2:])
 	case "admin":
 		cmdAdmin(os.Args[2:])
 	case "version", "-v", "--version":
@@ -82,6 +92,7 @@ func usage() {
   bridge dash    -listen 127.0.0.1:8765 [-auth user:pass]
   bridge sync     push|pull <local-dir>
   bridge session  ps|kill <id>|list|status   # 会话生命周期：逐条状态 / 按 id 销毁 / 容量 / 韧性配置
+  bridge sched    status|leases|why <key>    # 资源调度：本地水位 / 租约 / 解释放置决策
   bridge admin    list|add|passwd|del|audit   # 管理面板管理员账号
 
 环境变量:

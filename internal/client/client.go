@@ -45,6 +45,10 @@ type Backend struct {
 	MaxConcurrent int               `json:"max_concurrent"`
 	Local         bool              `json:"local"`         // true 表示直接本机执行，不走网络
 	Env           map[string]string `json:"env,omitempty"` // 下发到远端执行进程的环境变量（如 PATH）
+	// Agents 声明该执行端具备哪些 agent 的远端运行环境（如 ["pi","claude"]）。
+	// 空表示只支持 pi（bridge 的默认能力）；claude 远端需要显式声明，
+	// 避免把 claude 发到一个没有二进制/认证的机器上。
+	Agents []string `json:"agents,omitempty"`
 }
 
 // Client 绑定一个远端后端。
@@ -136,8 +140,24 @@ type Health struct {
 	Proto             int    `json:"proto"`                // 会话协议版本；旧执行端不报（0）
 	FSFile            bool   `json:"fs_file"`              // 是否支持 /v1/fs/file 单文件读取
 	Host              string `json:"host"`
-	ErrText           string `json:"-"`
-	LatencyM          int64  `json:"-"`
+
+	// —— 资源水位（新执行端才报；旧执行端为零，路由自动退回槽位口径）——
+	FreeSessions   int     `json:"free_sessions,omitempty"`
+	MemTotalMB     int64   `json:"mem_total_mb,omitempty"`
+	MemAvailMB     int64   `json:"mem_avail_mb,omitempty"`
+	MemWorkingMB   int64   `json:"mem_working_mb,omitempty"`
+	MemHighMB      int64   `json:"mem_high_mb,omitempty"`
+	MemMaxMB       int64   `json:"mem_max_mb,omitempty"`
+	MemHighEvents  uint64  `json:"mem_high_events,omitempty"`
+	MemMaxEvents   uint64  `json:"mem_max_events,omitempty"`
+	MemOOMKills    uint64  `json:"mem_oom_kills,omitempty"`
+	PressureSome10 float64 `json:"pressure_some10,omitempty"`
+	PressureFull10 float64 `json:"pressure_full10,omitempty"`
+	Load1          float64 `json:"load1,omitempty"`
+	CPU            int     `json:"cpu,omitempty"`
+
+	ErrText  string `json:"-"`
+	LatencyM int64  `json:"-"`
 }
 
 // Health 发起健康检查（免签名，方便探针）。

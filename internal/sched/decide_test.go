@@ -1,0 +1,388 @@
+package sched
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/sysprobe"
+)
+
+func testPolicy() Policy {
+	p := DefaultPolicy()
+	p.Mode = ModeEnforce
+	return p
+}
+
+func testUsage(headroom, working, cli, adapters int64) LocalUsage {
+	return LocalUsage{
+		Cgroup:       sysprobe.CgroupStats{WorkingMB: working, HighMB: working + headroom},
+		MemAvailMB:   0, // 0 = 不参与，只测 cgroup
+		CPU:          2,
+		Load1:        0.1,
+		CLICount:     int(cli),
+		AdapterCount: int(adapters),
+	}
+}
+
+func testCandidate(name string, memAvail, memHigh, memWorking int64) Candidate {
+	return Candidate{
+		Name:         name,
+		Healthy:      true,
+		CanSession:   true,
+		CanAgent:     true,
+		Priority:     100,
+		MemTotalMB:   3700,
+		MemAvailMB:   memAvail,
+		MemHighMB:    memHigh,
+		MemWorkingMB: memWorking,
+		CPU:          2,
+		Load1:        0.2,
+		Sessions:     1,
+		MaxSessions:  6,
+	}
+}
+
+func newTestManager(t *testing.T, p Policy, u LocalUsage) (*Manager, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "leases.json")
+	m := NewManager(p, OpenStore(path))
+	m.Usage = func() LocalUsage { return u }
+	return m, path
+}
+
+func readLeases(t *testing.T, path string) leasesFile {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return leasesFile{Leases: map[string]Lease{}}
+		}
+		t.Fatal(err)
+	}
+	var lf leasesFile
+	if err := json.Unmarshal(raw, &lf); err != nil {
+		t.Fatal(err)
+	}
+	if lf.Leases == nil {
+		lf.Leases = map[string]Lease{}
+	}
+	return lf
+}
+
+func TestDecideClaudeLocalFirst(t *testing.T) {
+	p := testPolicy()
+	m, path := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	d, err := m.Decide(Request{Key: "sid:a", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionLocal || d.Backend != "local" {
+		t.Fatalf("mode=%s backend=%s reason=%s", d.Mode, d.Backend, d.Reason)
+	}
+	lf := readLeases(t, path)
+	if len(lf.Leases) != 1 || lf.Leases["sid:a"].Mode != "local" {
+		t.Fatalf("leases=%+v", lf.Leases)
+	}
+}
+
+func TestDecideLocalFullSpillsRemote(t *testing.T) {
+	p := testPolicy()
+	p.Local.MaxLocalCLI = 1
+	m, path := newTestManager(t, p, testUsage(800, 400, 1, 1)) // 已经有一个本地 CLI
+	d, err := m.Decide(Request{Key: "sid:b", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionRemote || d.Backend != "agent" {
+		t.Fatalf("mode=%s backend=%s reason=%s", d.Mode, d.Backend, d.Reason)
+	}
+	lf := readLeases(t, path)
+	if lf.Leases["sid:b"].Mode != "remote" || lf.Leases["sid:b"].EstLocalMB != 120 {
+		t.Fatalf("lease=%+v", lf.Leases["sid:b"])
+	}
+}
+
+func TestDecidePiRemoteFirst(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	d, err := m.Decide(Request{Key: "cwd:/work", Agent: "pi", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionRemote || d.Backend != "agent" {
+		t.Fatalf("mode=%s backend=%s reason=%s", d.Mode, d.Backend, d.Reason)
+	}
+}
+
+func TestDecidePinLocalFullQueues(t *testing.T) {
+	p := testPolicy()
+	m, path := newTestManager(t, p, testUsage(200, 1000, 1, 1)) // 本地只剩 200MB
+	d, err := m.Decide(Request{Key: "sid:c", Agent: "claude", Pin: "local", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if len(readLeases(t, path).Leases) != 0 {
+		t.Fatal("queue 不应写租约")
+	}
+}
+
+func TestDecideNoExecutorOverflowsLocal(t *testing.T) {
+	p := testPolicy()
+	m, path := newTestManager(t, p, testUsage(200, 1000, 1, 1))
+	d, err := m.Decide(Request{Key: "sid:d", Agent: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionLocal || d.Reason != "no executor overflow" {
+		t.Fatalf("mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if _, ok := readLeases(t, path).Leases["sid:d"]; !ok {
+		t.Fatal("应写租约")
+	}
+}
+
+func TestDecideObserveDoesNotWrite(t *testing.T) {
+	p := testPolicy()
+	p.Mode = ModeObserve
+	m, path := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	d, err := m.Decide(Request{Key: "sid:e", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionObserve || d.PredictedMode != DecisionLocal {
+		t.Fatalf("mode=%s predicted=%s", d.Mode, d.PredictedMode)
+	}
+	if len(readLeases(t, path).Leases) != 0 {
+		t.Fatal("observe 不应写租约")
+	}
+}
+
+func TestDecideAffinityReturnsToSameBackend(t *testing.T) {
+	p := testPolicy()
+	m, path := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	err := m.Store.Update(func(lf *leasesFile) error {
+		lf.Leases["sid:f"] = Lease{
+			Key: "sid:f", Agent: "pi", Mode: "remote", Backend: "agent",
+			PID: os.Getpid(), StartTicks: SelfStartTicks(),
+			CreatedAt: time.Now().Unix(),
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := m.Decide(Request{Key: "sid:f", Agent: "pi", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionRemote || d.Backend != "agent" || d.Reason != "affinity:remote" {
+		t.Fatalf("mode=%s backend=%s reason=%s", d.Mode, d.Backend, d.Reason)
+	}
+	if len(readLeases(t, path).Leases) != 1 {
+		t.Fatal("affinity 不应新增租约")
+	}
+}
+
+func TestDecideAffinityBackendDownQueues(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	err := m.Store.Update(func(lf *leasesFile) error {
+		lf.Leases["sid:g"] = Lease{
+			Key: "sid:g", Agent: "pi", Mode: "remote", Backend: "agent",
+			PID: os.Getpid(), StartTicks: SelfStartTicks(),
+			CreatedAt: time.Now().Unix(),
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := m.Decide(Request{Key: "sid:g", Agent: "pi", RemoteCapable: true,
+		Candidates: nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("mode=%s reason=%s", d.Mode, d.Reason)
+	}
+}
+
+func TestDecideRemoteCandidateNeedsCgroupHeadroom(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	// 执行端 cgroup 只剩 100MB，不能接一个 300MB 的 claude。
+	c := testCandidate("agent", 2600, 1000, 900)
+	d, err := m.Decide(Request{Key: "sid:h", Agent: "pi", RemoteCapable: true,
+		Candidates: []Candidate{c}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionLocal {
+		t.Fatalf("应该回落本地，mode=%s reason=%s", d.Mode, d.Reason)
+	}
+}
+
+func TestDecideAdapterCapBlocksRemote(t *testing.T) {
+	p := testPolicy()
+	p.Local.MaxLocalAdapters = 2
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 2))
+	d, err := m.Decide(Request{Key: "sid:i", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("adapter 满时不应再开远端会话，mode=%s reason=%s", d.Mode, d.Reason)
+	}
+}
+
+func TestConcurrentLocalSlotOnlyOneWins(t *testing.T) {
+	p := testPolicy()
+	m, path := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	cands := []Candidate{testCandidate("agent", 100, 1000, 950)} // 远端也不可用
+	var wg sync.WaitGroup
+	results := make([]string, 2)
+	for i, key := range []string{"sid:x", "sid:y"} {
+		wg.Add(1)
+		go func(i int, key string) {
+			defer wg.Done()
+			d, err := m.Decide(Request{Key: key, Agent: "claude", RemoteCapable: true, Candidates: cands})
+			if err != nil {
+				results[i] = "err:" + err.Error()
+				return
+			}
+			results[i] = d.Mode
+		}(i, key)
+	}
+	wg.Wait()
+	local := 0
+	for _, r := range results {
+		if r == DecisionLocal {
+			local++
+		}
+	}
+	if local != 1 {
+		t.Fatalf("本地名额应只有一个，results=%v leases=%+v", results, readLeases(t, path).Leases)
+	}
+}
+
+func TestReapDeadLease(t *testing.T) {
+	p := testPolicy()
+	m, path := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	err := m.Store.Update(func(lf *leasesFile) error {
+		lf.Leases["sid:dead"] = Lease{Key: "sid:dead", Mode: "local", PID: 999999, CreatedAt: 1}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 触发一次决策，reap 应清掉死租约。
+	if _, err := m.Decide(Request{Key: "sid:new", Agent: "claude", RemoteCapable: false}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readLeases(t, path).Leases["sid:dead"]; ok {
+		t.Fatal("死租约没有被回收")
+	}
+}
+
+func TestLoadPolicyPartialKeepsDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sched.json")
+	if err := os.WriteFile(path, []byte(`{"mode":"enforce","local":{"max_local_cli":2}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Mode != ModeEnforce || p.Local.MaxLocalCLI != 2 {
+		t.Fatalf("policy=%+v", p)
+	}
+	if p.Local.AgentCostMB["claude"] != 450 || p.Remote.EstMB["claude"] != 300 {
+		t.Fatalf("默认值丢失: %+v", p)
+	}
+}
+
+func TestProcClassify(t *testing.T) {
+	cli := []string{"/home/collin/.codeg/npm-global/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude", "--output-format", "stream-json"}
+	if isAdapterArgv(cli) {
+		t.Fatal("claude CLI 的路径含 claude-agent-acp，不能误判成 adapter")
+	}
+	if !isAgentCLI(cli[0]) {
+		t.Fatal("claude CLI 应被识别")
+	}
+	if !isAdapterArgv([]string{"node", "/home/collin/.codeg/npm-global/bin/claude-agent-acp"}) {
+		t.Fatal("claude-agent-acp 应被识别为 adapter")
+	}
+	if !isAdapterArgv([]string{"node", "/usr/bin/pi-acp"}) {
+		t.Fatal("pi-acp 应被识别为 adapter")
+	}
+	if !isShimArgv([]string{"/home/collin/.local/bin/bridge", "--mode", "rpc"}) {
+		t.Fatal("bridge --mode rpc 应被识别为 shim")
+	}
+	if !isShimArgv([]string{"/home/collin/.local/bin/bridge", "shim", "--", "x"}) {
+		t.Fatal("bridge shim 应被识别为 shim")
+	}
+	if isShimArgv([]string{"/home/collin/.local/bin/bridge", "dash"}) {
+		t.Fatal("dash 不是 shim")
+	}
+}
+
+func TestSetBackendUpdatesLease(t *testing.T) {
+	p := testPolicy()
+	m, path := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	d, err := m.Decide(Request{Key: "sid:z", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil || d.Mode != DecisionLocal {
+		t.Fatalf("decision=%+v err=%v", d, err)
+	}
+	if err := m.SetBackend("sid:z", "agent", "remote"); err != nil {
+		t.Fatal(err)
+	}
+	l := readLeases(t, path).Leases["sid:z"]
+	if l.Backend != "agent" || l.Mode != "remote" {
+		t.Fatalf("lease=%+v", l)
+	}
+	if err := m.SetLocal("sid:z"); err != nil {
+		t.Fatal(err)
+	}
+	l = readLeases(t, path).Leases["sid:z"]
+	if l.Backend != "local" || l.Mode != "local" {
+		t.Fatalf("lease=%+v", l)
+	}
+}
+
+func TestResumeAllowedByMemoryNotCLICap(t *testing.T) {
+	p := testPolicy()
+	// 已经 3 个本地 CLI（超过 max=1），但余量够一个恢复 CLI 的增量。
+	m, _ := newTestManager(t, p, testUsage(231, 800, 3, 4))
+	cands := []Candidate{testCandidate("agent", 2600, 1800, 500)}
+	d, err := m.Decide(Request{Key: "sid:resume", Agent: "claude", Resume: true,
+		RemoteCapable: false, Candidates: cands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionLocal {
+		t.Fatalf("resume 应本地起，mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	// 同一份画像下，新会话仍然被本地名额挡住。
+	d2, err := m.Decide(Request{Key: "sid:new", Agent: "claude", RemoteCapable: false, Candidates: cands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2.Mode == DecisionLocal {
+		t.Fatalf("新会话不应绕过本地名额")
+	}
+}

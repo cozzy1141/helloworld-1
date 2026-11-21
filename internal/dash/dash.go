@@ -28,6 +28,7 @@ import (
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/router"
+	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionlog"
 )
 
@@ -88,6 +89,27 @@ type Snapshot struct {
 	// Pins 是会话放置规则（key → 目标后端）。面板据此在会话卡片上显示
 	// "将在哪运行"，并支持拖拽修改。
 	Pins map[string]placement.Pin `json:"pins,omitempty"`
+	// Sched 是资源调度视图：本地水位 + 租约 + 策略。
+	Sched *SchedState `json:"sched,omitempty"`
+}
+
+// SchedState 是面板用的调度快照。
+type SchedState struct {
+	Mode           string        `json:"mode"`
+	PolicyPath     string        `json:"policy_path"`
+	LeasesPath     string        `json:"leases_path"`
+	CgroupPath     string        `json:"cgroup_path"`
+	WorkingMB      int64         `json:"working_mb"`
+	HighMB         int64         `json:"high_mb"`
+	MaxMB          int64         `json:"max_mb"`
+	HeadroomMB     int64         `json:"headroom_mb"`
+	MemAvailMB     int64         `json:"mem_avail_mb"`
+	PressureFull10 float64       `json:"pressure_full10"`
+	LocalCLI       int           `json:"local_cli"`
+	LocalAdapters  int           `json:"local_adapters"`
+	MaxLocalCLI    int           `json:"max_local_cli"`
+	MaxAdapters    int           `json:"max_local_adapters"`
+	Leases         []sched.Lease `json:"leases"`
 }
 
 // Config 是采集器参数。
@@ -106,6 +128,10 @@ type Config struct {
 	// SessionEventsPath 会话生命周期事件文件（shim 写）。空表示不展示会话视图。
 	SessionEventsPath string
 	SessionEventsN    int // 读取的事件条数上限，<=0 用默认 500
+
+	// 资源调度视图：策略文件与租约文件。任一为空则关闭调度卡片/接口。
+	SchedPolicyPath string
+	LeasesPath      string
 
 	// TrustProxy 信任反向代理透传的 X-Forwarded-User（仅当请求来自回环）。
 	// 用于「nginx 已做 basic auth、dash 只负责角色映射」的部署：
@@ -177,6 +203,11 @@ func (c *Collector) Snapshot() Snapshot {
 		Sessions:   append([]sessionlog.Session{}, c.snap.Sessions...),
 		Failures:   append([]sessionlog.Event{}, c.snap.Failures...),
 		Backends:   make([]Backend, len(c.snap.Backends)),
+	}
+	if c.snap.Sched != nil {
+		s := *c.snap.Sched
+		s.Leases = append([]sched.Lease{}, c.snap.Sched.Leases...)
+		out.Sched = &s
 	}
 	if c.cfg.Placement != nil {
 		_ = c.cfg.Placement.Reload()
@@ -264,6 +295,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 
 	out.TS = time.Now().Unix()
 	out.Queue = readQueue(c.cfg.QueuePath)
+	out.Sched = c.collectSched()
 
 	// 会话生命周期事件：从 shim 写的 JSONL 读尾部，聚合成会话与失败列表。
 	out.Sessions = []sessionlog.Session{}
@@ -397,6 +429,13 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleKill(w, r)
 		case strings.HasSuffix(p, "/api/sessions"):
 			c.handleSessions(w, r)
+		case strings.HasSuffix(p, "/api/sched"):
+			snap := c.Snapshot()
+			if snap.Sched == nil {
+				http.Error(w, "scheduler view disabled", http.StatusNotFound)
+				return
+			}
+			writeJSON(w, snap.Sched)
 		case strings.HasSuffix(p, "/api/placement"):
 			c.handlePlacement(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
@@ -570,4 +609,43 @@ func (c *Collector) audit(r *http.Request, action, target string, ok bool, reaso
 		return
 	}
 	c.cfg.AdminStore.Audit(principalFrom(r), action, target, ok, reason, r.RemoteAddr)
+}
+
+// collectSched 采集资源调度视图：本地 cgroup 水位 + 租约 + 策略。
+// 只读；任何文件缺失都返回可展示的零值，不影响面板其余部分。
+func (c *Collector) collectSched() *SchedState {
+	if c.cfg.SchedPolicyPath == "" && c.cfg.LeasesPath == "" {
+		return nil
+	}
+	pol, err := sched.LoadPolicy(c.cfg.SchedPolicyPath)
+	if err != nil {
+		pol = sched.DefaultPolicy()
+	}
+	mgr := sched.NewManager(pol, sched.OpenStore(c.cfg.LeasesPath))
+	st := mgr.Status()
+	leases := st.Leases
+	if leases == nil {
+		leases = []sched.Lease{}
+	}
+	// 面板只读展示，绝不下发 resume token。
+	for i := range leases {
+		leases[i].ResumeToken = ""
+	}
+	return &SchedState{
+		Mode:           pol.Mode,
+		PolicyPath:     c.cfg.SchedPolicyPath,
+		LeasesPath:     c.cfg.LeasesPath,
+		CgroupPath:     st.Usage.Cgroup.Path,
+		WorkingMB:      st.Usage.Cgroup.WorkingMB,
+		HighMB:         st.Usage.Cgroup.HighMB,
+		MaxMB:          st.Usage.Cgroup.MaxMB,
+		HeadroomMB:     st.HeadroomMB,
+		MemAvailMB:     st.Usage.MemAvailMB,
+		PressureFull10: st.Usage.Cgroup.PressureFull10,
+		LocalCLI:       st.Usage.CLICount,
+		LocalAdapters:  st.Usage.AdapterCount,
+		MaxLocalCLI:    pol.Local.MaxLocalCLI,
+		MaxAdapters:    pol.Local.MaxLocalAdapters,
+		Leases:         leases,
+	}
 }

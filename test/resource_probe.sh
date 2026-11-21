@@ -31,7 +31,7 @@ for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$BPORT/v1/health" >/dev/nul
 
 # 一条空闲会话：远端进程等待输入，没有任何输出。
 mkfifo "$WORK/in"
-( cd "$WORK" && BRIDGE_CONFIG="$WORK/backends.json" BRIDGE_LOG="$WORK/shim.log" BRIDGE_SESSIONS_FILE=0 \
+( cd "$WORK" && BRIDGE_CONFIG="$WORK/backends.json" BRIDGE_SCHED=off BRIDGE_LOG="$WORK/shim.log" BRIDGE_SESSIONS_FILE=0 \
     BRIDGE_REMOTE_BIN=/bin/cat BRIDGE_FALLBACK=0 BRIDGE_HEARTBEAT=0 \
     exec "$BIN" shim < "$WORK/in" > "$WORK/out" 2>/dev/null ) &
 SHIM=$!; PIDS="$PIDS $SHIM"

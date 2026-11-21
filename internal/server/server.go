@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -239,15 +240,23 @@ func fmtPct(v float64) string {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	cg := sysprobe.ReadCgroup("")
+	sessions := atomic.LoadInt64(&s.sessions)
+	free := s.cfg.MaxSessions - int(sessions)
+	if free < 0 {
+		free = 0
+	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(map[string]any{
 		"ok":                   true,
 		"name":                 s.cfg.Name,
 		"uptime_s":             int(time.Since(s.started).Seconds()),
 		"active":               atomic.LoadInt64(&s.active),
 		"max_jobs":             s.cfg.MaxJobs,
-		"sessions":             atomic.LoadInt64(&s.sessions),
+		"sessions":             sessions,
 		"max_sessions":         s.cfg.MaxSessions,
+		"free_sessions":        free,
 		"session_idle_s":       int(s.cfg.SessionIdle.Seconds()),
 		"session":              s.cfg.AllowSession,
 		"session_resume":       s.cfg.SessionDetachGrace > 0,
@@ -259,6 +268,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"proto":                proto.ProtocolVersion,
 		"fs_file":              true,
 		"host":                 hostname(),
+
+		// —— 资源水位：调度器/路由的准入依据（旧客户端忽略）——
+		"mem_total_mb":    sysprobe.MemTotalMB(),
+		"mem_avail_mb":    sysprobe.MemAvailableMB(),
+		"mem_working_mb":  cg.WorkingMB,
+		"mem_high_mb":     cg.HighMB,
+		"mem_max_mb":      cg.MaxMB,
+		"mem_high_events": cg.HighEvents,
+		"mem_max_events":  cg.MaxEvents,
+		"mem_oom_kills":   cg.OOMKills,
+		"pressure_some10": cg.PressureSome10,
+		"pressure_full10": cg.PressureFull10,
+		"load1":           sysprobe.Load1(),
+		"cpu":             runtime.NumCPU(),
 	})
 }
 

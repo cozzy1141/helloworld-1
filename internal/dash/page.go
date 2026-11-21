@@ -1011,6 +1011,11 @@ body.modal-open .content{overflow:hidden}
             <strong id="fLoad">—</strong>
             <span class="sub" id="fLoadSub">等待画像</span>
           </div>
+          <div class="fact" id="factSched" hidden>
+            <span class="fact-label">本地预算</span>
+            <strong id="fSched">—</strong>
+            <span class="sub" id="fSchedSub">调度未启用</span>
+          </div>
         </section>
       </section>
       <section class="view" id="backends">
@@ -1419,6 +1424,18 @@ body.modal-open .content{overflow:hidden}
     setFact('Load',live.length?loadAvg.toFixed(2):'—',
       live.length?((cores||'?')+' 核 · '+live.length+' 台画像'):'等待画像',
       live.length?tone(loadPct):'');
+
+    var sc=st&&st.sched, sf=$('#factSched');
+    if(sc){
+      sf.hidden=false;
+      var headroom=(Number(sc.high_mb)>0)?Math.max(0,Number(sc.high_mb)-Number(sc.working_mb)):(Number(sc.headroom_mb)||0);
+      var cliN=Number(sc.local_cli)||0, cliMax=Number(sc.max_local_cli)||0;
+      var adapterN=Number(sc.local_adapters)||0, adapterMax=Number(sc.max_local_adapters)||0;
+      var schedTone=cliMax>0&&cliN>=cliMax?'warn':tone(cliMax?cliN/cliMax*100:0);
+      setFact('Sched',cliN+' / '+cliMax,
+        '余量 '+Math.round(headroom)+'MB · adapter '+adapterN+'/'+adapterMax+' · '+(sc.mode||''),
+        schedTone);
+    }else{sf.hidden=true}
 
     health.className='badge '+(bs.length?(bad.length?'badge-danger':'badge-success'):'badge-outline');
     health.innerHTML='<span class="dot"></span>'+(bs.length?(okN+'/'+bs.length+' 在线'):'未配置');

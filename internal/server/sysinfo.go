@@ -46,6 +46,17 @@ func (s *Server) sysinfo() SysInfo {
 	}
 	si := s.probe.Sys(path)
 	si.Name = s.cfg.Name
+	// cgroup 水位：MemoryHigh 节流是调度准入的关键信号，/proc/meminfo 看不到。
+	cg := sysprobe.ReadCgroup("")
+	si.CgroupPath = cg.Path
+	si.MemWorkingM = cg.WorkingMB
+	si.MemHighM = cg.HighMB
+	si.MemMaxM = cg.MaxMB
+	si.MemHighEvents = cg.HighEvents
+	si.MemMaxEvents = cg.MaxEvents
+	si.MemOOMKills = cg.OOMKills
+	si.PressureSome10 = cg.PressureSome10
+	si.PressureFull10 = cg.PressureFull10
 	if total, used, ok := sysprobe.DiskUsage(sessionHome); ok {
 		si.HomePath = sessionHome
 		si.HomeTotal = total / (1 << 20)

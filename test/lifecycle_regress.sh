@@ -18,6 +18,9 @@ GRACE=${GRACE:-6}
 TOKEN="lifecycle-regress-token-0123456789abcdef"
 export BRIDGE_TOKEN="$TOKEN" RELAY_TOKEN="$TOKEN"
 export BRIDGE_CONFIG="$WORK/backends.json"
+# 回归测试固定旧选路：不要读线上 sched.json/leases。
+export BRIDGE_SCHED=off
+export BRIDGE_LEASES="$WORK/leases.json"
 export BRIDGE_LOG="$WORK/shim.log"
 export BRIDGE_SESSIONS_FILE="$WORK/sessions.jsonl"
 export BRIDGE_REMOTE_BIN=/bin/sh BRIDGE_FALLBACK=0 BRIDGE_HEARTBEAT=0

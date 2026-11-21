@@ -58,6 +58,7 @@ step "反向挂载端到端" bash test/regress.sh "$BIN" || exit 1
 step "反向专项（空载/重连/断联）" bash test/reverse_test.sh "$BIN" || exit 1
 step "会话全生命周期" bash test/lifecycle_regress.sh "$BIN" || exit 1
 step "会话放置" bash test/placement_regress.sh "$BIN" || exit 1
+step "资源调度" bash test/sched_regress.sh "$BIN" || exit 1
 step "新旧二进制混跑" bash test/mixed_regress.sh "$BIN" || exit 1
 if [ -n "${MOX_KEY:-}" ]; then
   step "实机会话（真实 pi + 模型）" bash test/real_agent_test.sh "$BIN" || exit 1

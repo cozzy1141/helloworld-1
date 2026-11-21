@@ -1,0 +1,164 @@
+package main
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+
+	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/router"
+	"github.com/stickland1101/bridge/internal/sched"
+)
+
+// loadSchedPolicy 读取 sched.json；读失败时返回默认策略（observe），绝不
+// 因为策略文件坏了让会话起不来。
+func loadSchedPolicy(logf *logger) (sched.Policy, *sched.Manager) {
+	p, err := sched.LoadPolicy(sched.DefaultPath())
+	if err != nil {
+		logf.Printf("SCHED-POLICY-ERR %v（使用默认 observe）", err)
+		p = sched.DefaultPolicy()
+	}
+	return p, sched.NewManager(p, sched.OpenStore(""))
+}
+
+// detectAgent 从 wrapper 环境或远端二进制名推断 agent 类型。
+func detectAgent(remoteBin string) string {
+	if a := strings.TrimSpace(envOr("BRIDGE_AGENT", "")); a != "" {
+		return a
+	}
+	if strings.Contains(filepath.Base(remoteBin), "claude") {
+		return "claude"
+	}
+	return "pi"
+}
+
+// schedSessionKey 生成稳定的会话键：优先 pi 会话 id / claude UUID，其次 cwd。
+func schedSessionKey(expectedID string, args []string, cwd string) string {
+	if expectedID != "" {
+		return "sid:" + expectedID
+	}
+	if id := sessionIDFromArgs(args); id != "" {
+		return "sid:" + id
+	}
+	return "cwd:" + filepath.Clean(cwd)
+}
+
+// sessionIDFromArgs 从 claude/pi 的 argv 里提取会话 UUID/ID。
+// 只认 --session-id、--resume 的显式值；裸 --resume（pi 的恢复开关）跳过。
+func sessionIDFromArgs(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		for _, flag := range []string{"--session-id", "--resume"} {
+			if v, ok := strings.CutPrefix(a, flag+"="); ok {
+				if validSessionValue(v) {
+					return v
+				}
+				continue
+			}
+			if a == flag && i+1 < len(args) && validSessionValue(args[i+1]) {
+				return args[i+1]
+			}
+		}
+	}
+	return ""
+}
+
+func validSessionValue(v string) bool {
+	v = strings.TrimSpace(v)
+	return v != "" && !strings.HasPrefix(v, "-") && len(v) <= 128
+}
+
+// buildSchedCandidates 把 router 的健康快照转成调度器候选。
+// 用 rt.All 而不是 Candidates，是为了把“不健康/饱和”也带进去，
+// 让调度器能解释为什么没选它。
+func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string) []sched.Candidate {
+	rows := rt.All(ctx)
+	out := make([]sched.Candidate, 0, len(rows))
+	for _, row := range rows {
+		if row.Backend.Local {
+			continue
+		}
+		h := row.Health
+		sat := h.MaxSessions > 0 && h.Sessions >= int64(h.MaxSessions)
+		out = append(out, sched.Candidate{
+			Name:           row.Backend.Name,
+			Healthy:        row.OK,
+			Saturated:      sat,
+			Priority:       row.Backend.Priority,
+			CanSession:     row.Backend.Session,
+			CanAgent:       backendCanAgent(row.Backend, agent),
+			MemTotalMB:     h.MemTotalMB,
+			MemAvailMB:     h.MemAvailMB,
+			MemWorkingMB:   h.MemWorkingMB,
+			MemHighMB:      h.MemHighMB,
+			MemMaxMB:       h.MemMaxMB,
+			Load1:          h.Load1,
+			CPU:            h.CPU,
+			Sessions:       h.Sessions,
+			MaxSessions:    h.MaxSessions,
+			PressureFull10: h.PressureFull10,
+		})
+	}
+	return out
+}
+
+// backendCanAgent 声明某个执行端是否能跑指定 agent。
+// pi 是 bridge 的默认能力；claude 必须在 backends.json 的 agents 里显式声明。
+func backendCanAgent(b client.Backend, agent string) bool {
+	if !b.Session {
+		return false
+	}
+	cls := sched.Class(agent)
+	switch cls {
+	case "pi":
+		return true
+	case "claude":
+		return containsFold(b.Agents, "claude")
+	}
+	return containsFold(b.Agents, cls)
+}
+
+func containsFold(xs []string, want string) bool {
+	for _, x := range xs {
+		if strings.EqualFold(strings.TrimSpace(x), want) {
+			return true
+		}
+	}
+	return false
+}
+
+// remoteCapable 判断当前 agent 是否有至少一个可跑的执行端。
+func remoteCapable(ctx context.Context, rt *router.Router, agent string) bool {
+	if sched.Class(agent) == "pi" {
+		return true
+	}
+	for _, b := range rt.Config().Backends {
+		if backendCanAgent(b, agent) {
+			return true
+		}
+	}
+	return false
+}
+
+// reorderBackend 把选中的后端移到队首，保留其余候选做故障转移。
+func reorderBackend(cands []client.Backend, name string) []client.Backend {
+	out := make([]client.Backend, 0, len(cands))
+	for _, b := range cands {
+		if b.Name == name {
+			out = append([]client.Backend{b}, out...)
+		} else {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// onlyBackend 用于硬 pin：只保留目标后端。
+func onlyBackend(cands []client.Backend, name string) []client.Backend {
+	for _, b := range cands {
+		if b.Name == name {
+			return []client.Backend{b}
+		}
+	}
+	return nil
+}
