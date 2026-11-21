@@ -564,3 +564,28 @@ func TestQueueReasonNamesRealCause(t *testing.T) {
 		t.Fatalf("排队原因应点名后端：%s", d3.Reason)
 	}
 }
+
+// TestRememberBackendAcceptsCwdKey：claude 新会话启动前没有 sid，
+// 只能先按 cwd 记住落点；拒绝 cwd 键等于远端会话永远无法被恢复。
+func TestRememberBackendAcceptsCwdKey(t *testing.T) {
+	m, _ := newTestManager(t, testPolicy(), testUsage(800, 400, 0, 0))
+	for _, key := range []string{"cwd:/work/a", "sid:abc"} {
+		if err := m.RememberBackend(key, "agent"); err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		// 调度侧（AffinityFor）只认 sid:，cwd: 只用于 resume 兜底反查。
+		if a, ok := m.RecordedBackend(key); !ok || a.Backend != "agent" {
+			t.Fatalf("%s 未写入落点：%+v ok=%v", key, a, ok)
+		}
+	}
+	if _, ok := m.AffinityFor("cwd:/work/a"); ok {
+		t.Fatal("调度侧不应把 cwd 键当会话亲和（会按目录钉死新会话）")
+	}
+	// 本地不作为落点记录：否则回本地一次就永久覆盖远端落点。
+	if err := m.RememberBackend("cwd:/work/b", "local"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.RecordedBackend("cwd:/work/b"); ok {
+		t.Fatal("local 不应写入亲和")
+	}
+}

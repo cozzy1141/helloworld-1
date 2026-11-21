@@ -63,6 +63,9 @@ func cmdAgentWrap(args []string) {
 	remoteOK := canRemote
 	ignoreAffinity := false
 	affinityMode := false
+	// remoteOnly：本地没有这条会话的 transcript，上下文只存在于某个执行端。
+	// 这类会话只能在执行端恢复，任何"本地兜底"都是必然失败。
+	remoteOnly := resumed && sid != "" && !claudeTranscriptLocal(sid)
 	aff, hasAff := mgr.AffinityFor(key)
 	if continued && !resumed {
 		// -c/--continue 解析不出稳定 sid，执行端不可能有对应 transcript。
@@ -100,7 +103,7 @@ func cmdAgentWrap(args []string) {
 				affinityMode = true
 				if !canRemote || sid == "" {
 					keepLocal("没有可用的执行端")
-				} else if !claudeTranscriptLocal(sid) {
+				} else if remoteOnly {
 					// 本地没有这份 transcript，它只可能在执行端（会话首次就跑在远端）。
 					// 这种会话"本地恢复"是必死路径：claude 只会报
 					// No conversation found with session ID，看起来像上下文丢了。
@@ -114,6 +117,22 @@ func cmdAgentWrap(args []string) {
 					}
 					logf.Printf("WRAP-AFFINITY backend=%s sid=%s transcript=remote-only（只能在执行端恢复）",
 						affLabel(aff, hasAff), sid)
+					if pin == "" {
+						// 首次就跑在远端的新会话按 cwd 记亲和；取它当恢复目标。
+						// 用 placement.Lookup 拿键（它做了 Abs/Clean 归一化），
+						// 不自己拼 "cwd:" 前缀，避免格式不一致导致查不到亲和。
+						if ca, ok := mgr.RecordedBackend(cwdRuleKey(pl, cwd)); ok && ca.Backend != "" &&
+							ca.Backend != placement.BackendLocal {
+							pin, aff, hasAff = ca.Backend, ca, true
+							logf.Printf("WRAP-AFFINITY-FROM-CWD backend=%s（sid 无亲和，按 cwd 亲和恢复）", ca.Backend)
+						} else if bs := configuredBackends(rt); len(bs) == 1 {
+							pin = bs[0]
+							logf.Printf("WRAP-AFFINITY-SOLE-BACKEND backend=%s（只有一个执行端）", pin)
+						} else {
+							// 多执行端且无亲和：推不出 transcript 在哪台，只能让调度器挑。
+							logf.Printf("WRAP-AFFINITY-UNKNOWN 多执行端且无亲和，按调度结果恢复（可能落到没有 transcript 的机器）")
+						}
+					}
 				} else if !hasAff || aff.Backend == placement.BackendLocal {
 					keepLocal("没有可用的远端 affinity")
 				} else if len(configuredBackends(rt)) > 1 {
@@ -177,16 +196,25 @@ func cmdAgentWrap(args []string) {
 		// observe/off：不改行为，本地执行（与接入前一致）。
 		os.Exit(runClaudeLocal(logf, real, args, nil))
 	}
+	if dec.Mode == sched.DecisionRemote && dec.Backend != "" {
+		// 记住这个目录上次跑在哪台：claude 新会话启动前拿不到 sid，
+		// 没有这条记录，日后 --resume 就无从知道 transcript 在哪。
+		if k := cwdRuleKey(pl, cwd); k != "" {
+			if err := mgr.RememberBackend(k, dec.Backend); err != nil {
+				logf.Printf("WRAP-AFFINITY-WRITE-ERR key=%s backend=%s err=%v", k, dec.Backend, err)
+			} else {
+				logf.Printf("WRAP-AFFINITY-WRITE key=%s backend=%s", k, dec.Backend)
+			}
+		}
+	}
 	if affinityMode && hasAff && dec.Mode == sched.DecisionRemote && dec.Backend != aff.Backend {
 		// 理论不可达（pin 已锁住）；万一发生，绝不把 resume 送到没有 transcript 的机器。
 		logf.Printf("WRAP-AFFINITY-MISMATCH want=%s got=%s（本地恢复）", aff.Backend, dec.Backend)
 		_ = mgr.RememberBackend(key, aff.Backend)
 		os.Exit(runClaudeLocal(logf, real, args, nil))
 	}
-	// 本地没有这份 transcript 的恢复会话：它只能在原执行端继续。
-	// 这类会话一旦"改本地恢复"，claude 只会报 No conversation found——
+	// remoteOnly 会话一旦"改本地恢复"，claude 只会报 No conversation found——
 	// 用户看到的是"上下文丢了"，实际只是执行端此刻不可用（内存/离线）。
-	remoteOnly := resumed && sid != "" && !claudeTranscriptLocal(sid)
 	if affinityMode && dec.Mode == sched.DecisionFail && strings.Contains(dec.Reason, "pin backend") && remoteOnly {
 		// 等它：给队列同样的等待窗口，而不是立刻换地方。
 		deadline := time.Now().Add(mgr.WaitFor(sched.Decision{Mode: sched.DecisionQueue}))
@@ -553,6 +581,21 @@ func isContinueInvocation(args []string) bool {
 // 推不动就返回 false，调用方会留在本地恢复——本地有 codeg 读的那份 transcript，
 // 至少不会把会话打断。脚本是 best-effort：没安装/执行端不可达/没有本地
 // transcript 都算“未就绪”。
+// cwdRuleKey 返回 cwd 级规则键（与 placement/shim 写入的键同源）。
+// 用 placement.Lookup 而不是自己拼前缀：路径归一化（Abs/Clean）只应有一处实现。
+func cwdRuleKey(pl *placement.Store, cwd string) string {
+	if pl != nil {
+		if k, _, ok := pl.Lookup("", cwd); ok && k != "" {
+			return k
+		}
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		abs = cwd
+	}
+	return "cwd:" + filepath.Clean(abs)
+}
+
 // affLabel 让日志里的 affinity 后端永远可读：没有亲和时写 "-"，
 // 而不是留一个空的 backend= 让人以为取值为空是 bug。
 func affLabel(aff sched.Affinity, has bool) string {

@@ -539,6 +539,7 @@ type localGate struct {
 //   - 本机内存余量不够放 adapter（先看谁在吃内存，跟名额无关）
 //   - 本机内存压力（PSI）过高，余量够也不该再塞一个（等压力下来）
 //   - 没有可用的执行端（查 relay/token/执行端，而不是查本机）
+//
 // 处理方式各不相同，混成一句等于没写。2026-11-22 实战里就被这句话带偏过：
 // 真正原因是 PSI 压力，读起来却像"执行端没了"。
 func queueReason(cls string, pol Policy, g localGate, cands []Candidate, rejected map[string]string) string {
@@ -594,6 +595,16 @@ func isLocalPin(pin string) bool { return pin == "local" }
 
 // isSessionKey 判断是否是稳定的会话键。affinity 只对这种键生效。
 func isSessionKey(key string) bool { return strings.HasPrefix(key, "sid:") }
+
+// isAffinityKey 判断这个键能不能承载"上次跑在哪台"的亲和记录。
+//
+// 除会话键外，cwd 键也必须能记：claude 的新会话在启动前拿不到 sid
+// （sid 由 claude 自己生成），只能先按 cwd 记住落点；等用户 --resume
+// 报出 sid 时，靠 cwd 亲和反查"这台机器的 transcript 在哪"。原先只允许
+// sid: 前缀，等于远端跑过的会话永远无法被恢复（2026-11-22 实测）。
+func isAffinityKey(key string) bool {
+	return isSessionKey(key) || strings.HasPrefix(key, "cwd:")
+}
 
 func containsString(xs []string, want string) bool {
 	for _, x := range xs {
@@ -904,10 +915,26 @@ func (m *Manager) ForgetAffinity(key string) error {
 
 // RememberBackend 把某条会话的亲和落点写回指定执行端（安全兜底/手工修复）。
 func (m *Manager) RememberBackend(key, backend string) error {
-	if m.Affinity == nil || !isSessionKey(key) || backend == "" || isLocalPin(backend) {
+	if m.Affinity == nil || !isAffinityKey(key) || backend == "" || isLocalPin(backend) {
 		return nil
 	}
 	return m.Affinity.Put(Affinity{Key: key, Backend: backend, UpdatedAt: time.Now().Unix()})
+}
+
+// RecordedBackend 直接读落点记录，不走会话键/有效期筛选。
+//
+// 给 --resume 的兜底用：此时只有 cwd 线索（sid 亲和是空的），而调度侧的
+// lookupAffinity 只认 sid: 键（避免按目录把新会话钉死在一台机器上）。
+// 这里仅用于"上次这个目录跑在哪"，不回写、不影响选路。
+func (m *Manager) RecordedBackend(key string) (Affinity, bool) {
+	if m.Affinity == nil || key == "" || !isAffinityKey(key) {
+		return Affinity{}, false
+	}
+	a, ok, err := m.Affinity.Get(key)
+	if err != nil || !ok || a.Backend == "" {
+		return Affinity{}, false
+	}
+	return a, true
 }
 
 // PruneAffinity 清理过期/超量的 affinity 记录；返回剩余条数。
