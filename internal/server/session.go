@@ -611,7 +611,7 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, r
 		s.releaseSession()
 		return nil, errDuplicate
 	}
-	p, err := startProc(argv, cwd, buildEnvHome(s.cfg.ChildHome, nil))
+	p, err := startProc(argv, cwd, buildEnvHome(s.cfg.ChildHome, nil, s.cfg.EnvPassthrough...))
 	if err != nil {
 		s.releaseSession()
 		return nil, err

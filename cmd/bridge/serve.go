@@ -44,6 +44,7 @@ func cmdServe(args []string) {
 	session := fs.Bool("session", true, "允许长驻会话")
 	readOnly := fs.Bool("read-only", false, "只读模式，拒绝执行与写入")
 	childHome := fs.String("child-home", envOr("BRIDGE_CHILD_HOME", "/tmp"), "子进程的 HOME（pi 的认证与会话文件所在）；默认 /tmp")
+	envPass := fs.String("env-passthrough", envOr("BRIDGE_ENV_PASSTHROUGH", ""), "逗号分隔：从 serve 环境透传给子进程的变量（如 Colab 的 LD_LIBRARY_PATH）")
 	connect := fs.String("connect", "", "必填：relay 注册端点，如 wss://relay:8780/v1/tunnel/register")
 	reconnectDelay := fs.Duration("reconnect-delay", 1*time.Second, "断线重连基础间隔（指数退避，封顶 30s）")
 	fs.Parse(normalizeBoolFlags(args))
@@ -108,6 +109,7 @@ func cmdServe(args []string) {
 		AllowSession:       *session,
 		ReadOnly:           *readOnly,
 		ChildHome:          *childHome,
+		EnvPassthrough:     splitComma(*envPass),
 		SessionDetachGrace: *sessionGrace,
 		SessionReplayBytes: *replayBytes,
 		SessionReplayCap:   *replayCap,
@@ -224,4 +226,15 @@ func muxVersion(m *tunnel.Mux) int {
 		return 2
 	}
 	return 1
+}
+
+// splitComma 解析逗号分隔的环境变量名。
+func splitComma(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

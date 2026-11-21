@@ -42,8 +42,11 @@ type Config struct {
 	MaxOutput    int64         // 单任务输出上限（字节）
 	AllowSession bool          // 是否允许长驻会话
 	ChildHome    string        // 子进程的 HOME；空表示 /tmp（容器/沙箱惯例）。测试用它隔离会话文件
-	ReadOnly     bool          // 只读模式：拒绝一切写操作（fs put / exec）
-	ExecLinger   time.Duration // exit 帧后继续持有连接的时间，给慢链路留最后一帧；0 表示立即关
+	// EnvPassthrough 是从 serve 进程环境透传给子进程的变量名（如 Colab 的
+	// LD_LIBRARY_PATH=NVIDIA 驱动库路径）。空表示不透传，保持原行为。
+	EnvPassthrough []string
+	ReadOnly       bool          // 只读模式：拒绝一切写操作（fs put / exec）
+	ExecLinger     time.Duration // exit 帧后继续持有连接的时间，给慢链路留最后一帧；0 表示立即关
 
 	// 会话韧性（R1：client 断开、host 存活）。默认全 0 = 关闭，保持旧行为。
 	// 打开后：client 断开不立即杀进程，进入 SUSPENDED 保活 grace 时长，

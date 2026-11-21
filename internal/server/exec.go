@@ -128,7 +128,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	em := &emitter{enc: json.NewEncoder(w), flusher: flusher, max: s.cfg.MaxOutput}
 
 	start := time.Now()
-	p, err := startProc(req.Argv, cwd, buildEnvHome(s.cfg.ChildHome, req.Env))
+	p, err := startProc(req.Argv, cwd, buildEnvHome(s.cfg.ChildHome, req.Env, s.cfg.EnvPassthrough...))
 	if err != nil {
 		em.emit(execEvent{T: "exit", Code: -1, Err: err.Error()})
 		return
@@ -195,7 +195,7 @@ func buildEnv(extra map[string]string) []string { return buildEnvHome("/tmp", ex
 
 // buildEnvHome 是 buildEnv 的指定 HOME 版本：执行端可以用 -child-home 把
 // 子进程的 HOME 指到别处（测试隔离、或工作区在持久盘上的部署）。
-func buildEnvHome(home string, extra map[string]string) []string {
+func buildEnvHome(home string, extra map[string]string, passthrough ...string) []string {
 	if home == "" {
 		home = "/tmp"
 	}
@@ -220,6 +220,26 @@ func buildEnvHome(home string, extra map[string]string) []string {
 		if k != "" {
 			out = append(out, k+"="+v)
 		}
+	}
+	// 透传：extra 显式给的值优先；否则从 serve 自身环境取。
+	for _, name := range passthrough {
+		if name == "" {
+			continue
+		}
+		if _, overridden := extra[name]; overridden {
+			continue
+		}
+		v, ok := os.LookupEnv(name)
+		if !ok || v == "" {
+			continue
+		}
+		for i, kv := range out {
+			if strings.HasPrefix(kv, name+"=") {
+				out = append(out[:i], out[i+1:]...)
+				break
+			}
+		}
+		out = append(out, name+"="+v)
 	}
 	return out
 }
