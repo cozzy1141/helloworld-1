@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -510,5 +511,151 @@ func TestPumpFirstConnectCompatibleWithOldServer(t *testing.T) {
 	}
 	if !res.Exited || res.Code != 0 || out.String() != "hello-old\n" {
 		t.Fatalf("与旧执行端首次建连应成功：%+v out=%q", res, out.String())
+	}
+}
+
+// fakeSessionServer 是最小可恢复会话服务端：完成 Hello/Welcome 握手后只读。
+// replyHeartbeat=false 模拟「读循环活着、输出 sink 已死」——WS ping 会被
+// gorilla 默认 handler 自动回 pong，但应用层心跳不会被回应。
+func fakeSessionServer(t *testing.T, replyHeartbeat bool) string {
+	t.Helper()
+	up := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		for { // 握手
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			if f, err := proto.Parse(data); err == nil && f.Type == proto.TypeHello {
+				_ = ws.WriteMessage(websocket.BinaryMessage, proto.WelcomeFrame(proto.Welcome{
+					SessionID: "s1", ResumeToken: "t1", Protocol: proto.ProtocolVersion,
+				}))
+				break
+			}
+		}
+		for { // 握手后：控制帧由 gorilla 自动处理；只有心跳可选地走数据路径回包
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			if !replyHeartbeat {
+				continue
+			}
+			if f, err := proto.Parse(data); err == nil && f.Type == proto.TypeHeartbeat {
+				_ = ws.WriteMessage(websocket.BinaryMessage,
+					proto.HeartbeatFrame(proto.Heartbeat{TS: time.Now().UnixNano()}))
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http")
+}
+
+// 数据面死了（sink 不再写）但 WS ping 仍被 pong：必须靠应用层心跳发现并重连。
+// 回归的是「旧执行端 detach 竞态 / 写失败后 sink 永久失效」被 pong 长期掩盖。
+func TestPumpDetectsDeadDataPathDespitePongs(t *testing.T) {
+	wsURL := fakeSessionServer(t, false)
+	var dials atomic.Int32
+	var lg logSink
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	go Run(ctx, Config{
+		Dial: func(ctx context.Context) (*websocket.Conn, error) {
+			dials.Add(1)
+			c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			return c, err
+		},
+		Resume: true, Input: NewInput(1 << 20), Stdout: io.Discard, Stderr: io.Discard,
+		PingEvery: 50 * time.Millisecond,
+		BaseDelay: 10 * time.Millisecond, MaxDelay: 50 * time.Millisecond,
+		MaxAttempts: 1000, MaxTotalWait: time.Minute, Logf: lg.logf,
+	})
+	waitFor(t, time.Second, "心跳超时后重连（pong 不应续命）", func() bool { return dials.Load() >= 2 })
+}
+
+// 数据路径正常（心跳有应答）时不能误重连。
+func TestPumpHeartbeatKeepsHealthyDataPathAlive(t *testing.T) {
+	wsURL := fakeSessionServer(t, true)
+	var dials atomic.Int32
+	var lg logSink
+	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	defer cancel()
+	go Run(ctx, Config{
+		Dial: func(ctx context.Context) (*websocket.Conn, error) {
+			dials.Add(1)
+			c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			return c, err
+		},
+		Resume: true, Input: NewInput(1 << 20), Stdout: io.Discard, Stderr: io.Discard,
+		PingEvery: 50 * time.Millisecond,
+		BaseDelay: 10 * time.Millisecond, MaxDelay: 50 * time.Millisecond,
+		MaxAttempts: 1000, MaxTotalWait: time.Minute, Logf: lg.logf,
+	})
+	<-ctx.Done()
+	time.Sleep(100 * time.Millisecond)
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("健康数据面不应重连：dials=%d\n%s", got, lg.dump())
+	}
+}
+
+// 旧执行端在断线宽限期内把进程跑完时，重连会收到
+// Welcome{Resync:true, Reason:"already_exited"}，随后是 Exit 帧。
+// 这不是拒绝：必须继续读并把退出码交回上游，否则最后几帧和退出码都会丢。
+func TestPumpAlreadyExitedDeliversFinalExit(t *testing.T) {
+	up := websocket.Upgrader{}
+	var conns atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		n := conns.Add(1)
+		for { // Hello
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			if f, err := proto.Parse(data); err == nil && f.Type == proto.TypeHello {
+				break
+			}
+		}
+		if n == 1 {
+			// 首次建连：正常建立后立刻断开，逼出一次重连。
+			_ = ws.WriteMessage(websocket.BinaryMessage, proto.WelcomeFrame(proto.Welcome{
+				SessionID: "s1", ResumeToken: "t1", Protocol: 1,
+			}))
+			return
+		}
+		// 重连：进程已在宽限期内退出（旧执行端行为）。
+		_ = ws.WriteMessage(websocket.BinaryMessage, proto.WelcomeFrame(proto.Welcome{
+			SessionID: "s1", ResumeToken: "t1", Protocol: 1,
+			Resync: true, Reason: "already_exited",
+		}))
+		_ = ws.WriteMessage(websocket.BinaryMessage, proto.ExitFrame(7))
+	}))
+	defer srv.Close()
+
+	var lg logSink
+	res := Run(context.Background(), Config{
+		Dial: func(ctx context.Context) (*websocket.Conn, error) {
+			c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			return c, err
+		},
+		Resume: true, Input: NewInput(1 << 20), Stdout: io.Discard, Stderr: io.Discard,
+		PingEvery: time.Second,
+		BaseDelay: 5 * time.Millisecond, MaxDelay: 20 * time.Millisecond,
+		MaxAttempts: 10, MaxTotalWait: 5 * time.Second, Logf: lg.logf,
+	})
+	if !res.Exited || res.Code != 7 {
+		t.Fatalf("already_exited 应交付退出码 7：%+v\n%s", res, lg.dump())
+	}
+	if conns.Load() < 2 {
+		t.Fatalf("测试没有经历重连：conns=%d", conns.Load())
 	}
 }

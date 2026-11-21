@@ -50,20 +50,32 @@ grep_call() { grep -q "$1" "$MOCK/calls"; }
 echo "========== codeg-watchdog =========="
 CW="$ROOT/deploy/watchdog/codeg-watchdog.sh"
 MAINT="$MOCK/maint_codeg"; rm -f "$MAINT"
-export MAINT_FLAG="$MAINT"
+FAIL_C="$MOCK/codeg_fails"; rm -f "$FAIL_C"
+export MAINT_FLAG="$MAINT" FAIL_FILE="$FAIL_C"
 
-# 用例1：健康时不重启
+# 用例1：健康时不重启，并清零失败计数
 echo ok > "$MOCK/curl_mode"; reset_calls
+echo 2 > "$FAIL_C"
 bash "$CW" >/dev/null 2>&1
 grep_call 'systemctl restart' && no "健康时不应重启" || ok "健康时不重启"
+[ ! -f "$FAIL_C" ] && ok "健康时清零失败计数" || no "健康时应清零失败计数"
 
-# 用例2：不健康时重启
-echo fail > "$MOCK/curl_mode"; reset_calls
+# 用例2：单次失败不重启（避免误杀在途会话）
+echo fail > "$MOCK/curl_mode"; reset_calls; rm -f "$FAIL_C"
 bash "$CW" >/dev/null 2>&1
-grep_call 'systemctl restart codeg.service' && ok "不健康时重启 codeg" || no "不健康时应重启"
+grep_call 'systemctl restart' && no "单次失败不应立即重启" || ok "单次失败先观察"
 
-# 用例3：维护 flag 存在时不动作
-echo fail > "$MOCK/curl_mode"; reset_calls; touch "$MAINT"
+# 用例3：连续两次失败仍不重启
+bash "$CW" >/dev/null 2>&1
+grep_call 'systemctl restart' && no "两次失败不应立即重启" || ok "两次失败仍观察"
+
+# 用例4：连续第三次失败才重启
+bash "$CW" >/dev/null 2>&1
+grep_call 'systemctl restart codeg.service' && ok "连续失败达阈值重启 codeg" || no "达阈值应重启"
+[ ! -f "$FAIL_C" ] && ok "重启后清零失败计数" || no "重启后应清零计数"
+
+# 用例5：维护 flag 存在时不动作
+echo fail > "$MOCK/curl_mode"; reset_calls; touch "$MAINT"; rm -f "$FAIL_C"
 bash "$CW" >/dev/null 2>&1
 grep_call 'systemctl restart' && no "维护 flag 时不重启" || ok "维护 flag 时不动作"
 rm -f "$MAINT"

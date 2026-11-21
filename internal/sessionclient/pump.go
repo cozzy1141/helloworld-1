@@ -277,14 +277,14 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 						"stdin offset %d outside retained range [%d,%d]", stdinOff, cfg.Input.Base(), cfg.Input.End())}}
 				}
 			}
-			if wel.Resync {
+			if wel.Resync && wel.Reason != "already_exited" {
 				// 输出环里已经没有我们的恢复点：中间有一段输出永久丢失。
 				// 只能从对端现存最老的帧接着收；下游的协议流可能因此损坏。
 				cfg.Logf("SESSION-RESYNC reason=%s head=%d last_seen=%d: output gap", wel.Reason, wel.Head, p.seen.Load())
 				cfg.Event(sessionlog.KindDisconnect, "output gap: "+wel.Reason, true)
 				p.seen.Store(0)
 			}
-			if p.established {
+			if p.established && wel.Reason != "already_exited" {
 				cfg.Logf("SESSION-RESUMED id=%s last_seen=%d stdin_off=%d", p.id, p.seen.Load(), stdinOff)
 				cfg.Event(sessionlog.KindResume, "", false)
 				if cfg.OnResume != nil {
@@ -304,12 +304,30 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 	}
 	out.attached = true
 
-	// 链路探活：对端的 ping/pong 与任何数据帧都续命。
+	// 链路探活。
+	//
+	// 可恢复会话（seqMode）必须用**应用层心跳**判断数据路径是否活着：
+	// WS 的 ping/pong 由 gorilla 的读循环直接应答，完全不经过执行端的
+	// 输出 sink。旧执行端在写失败或旧附件 detach 后会出现「读循环还在、
+	// sink 已死」的状态——此时 pong 照常返回，但业务数据永远不再下发。
+	// 只用 pong 续命会让 shim 永远发现不了，用户看到的就是静默断流。
+	//
+	// TypeHeartbeat 的应答走执行端的真实输出路径（sink / writeLoop），
+	// 收不到就说明数据面死了：读 deadline 到期 -> 重连 -> 重新 attach。
+	// 旧式直通会话没有恢复点，且旧执行端不一定回应心跳，保持原行为。
+	appHeartbeat := seqMode
 	alive := func() { _ = ws.SetReadDeadline(time.Now().Add(3 * cfg.PingEvery)) }
 	alive()
-	ws.SetPongHandler(func(string) error { alive(); return nil })
+	ws.SetPongHandler(func(string) error {
+		if !appHeartbeat {
+			alive()
+		}
+		return nil
+	})
 	ws.SetPingHandler(func(data string) error {
-		alive()
+		if !appHeartbeat {
+			alive()
+		}
 		return ws.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(5*time.Second))
 	})
 
@@ -366,9 +384,17 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 				ws.Close()
 				return
 			case <-ping.C:
+				// WS 控制帧给中间设备/NAT 续命；应用层心跳用来验证
+				// 执行端的输出路径（见上面的 appHeartbeat 注释）。
 				if ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)) != nil {
 					ws.Close()
 					return
+				}
+				if appHeartbeat {
+					if c.write(proto.HeartbeatFrame(proto.Heartbeat{TS: time.Now().UnixNano()})) != nil {
+						ws.Close()
+						return
+					}
 				}
 			case <-ackC:
 				if s := p.seen.Load(); s > acked {
@@ -490,9 +516,11 @@ func (p *pump) handshake(c *conn) (wel proto.Welcome, legacy bool, err error) {
 				p.cfg.Logf("SESSION-QUEUED %s", wel.Reason)
 				continue
 			}
-			if wel.Resync && wel.Reason != "replay_gap" {
+			if wel.Resync && wel.Reason != "replay_gap" && wel.Reason != "already_exited" {
 				// unknown_session / bad_resume_token / duplicate_session / start_failed：
 				// 对端明确拒绝，再试多少次都一样。
+				// already_exited 是旧执行端的正常终态：会话在断线宽限期内跑完了，
+				// 它随后会补发 Exit 帧。当成致命错误会把最后几帧和退出码一起丢掉。
 				return wel, false, fatalError{"server refused session: " + wel.Reason}
 			}
 			if wel.SessionID != "" {
