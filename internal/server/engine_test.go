@@ -752,3 +752,34 @@ func healthOfURL(t *testing.T, tsURL string) client.Health {
 	t.Helper()
 	return client.New(client.Backend{Name: "t", URL: tsURL, Token: testToken}).Health(context.Background())
 }
+
+// 旧执行端的兼容路径：首次建连不能带非空 resume_token（会被判 bad_resume_token）。
+// 新客户端靠 command_id 做幂等重试，令牌只在 Welcome 下发后使用。
+func TestCreateRetryWithoutToken(t *testing.T) {
+	root := t.TempDir()
+	ts, srv := engineServer(t, Config{AllowedRoots: []string{root}, SessionDetachGrace: 5 * time.Second})
+	h := proto.Hello{SessionID: "idem2", Protocol: 2, CommandID: "create-idem2"} // 无 ResumeToken
+
+	c1 := dialHello(t, ts.URL, root, []string{"cat"}, h)
+	if c1.wel.Resync || c1.wel.ResumeToken == "" {
+		t.Fatalf("首次建连应成功并下发令牌：%+v", c1.wel)
+	}
+	pid := sessionPID(t, srv, "idem2")
+	c1.ws.Close()
+	time.Sleep(100 * time.Millisecond)
+
+	c2 := dialHello(t, ts.URL, root, []string{"cat"}, h) // Welcome 丢失后的重试
+	if c2.wel.Resync || !c2.wel.Resumed {
+		t.Fatalf("同一 command_id 的重试应接回原会话：%+v", c2.wel)
+	}
+	if got := sessionPID(t, srv, "idem2"); got != pid {
+		t.Fatalf("重试创建起了新进程：%d -> %d", pid, got)
+	}
+	// 没有令牌、command_id 又对不上：不许接管。
+	c3 := dialHello(t, ts.URL, root, []string{"cat"}, proto.Hello{SessionID: "idem2", Protocol: 2, CommandID: "other"})
+	if c3.wel.Reason != "duplicate_session" {
+		t.Fatalf("错误 command_id 应被拒：%+v", c3.wel)
+	}
+	c2.stdin("still\n")
+	c2.read(2*time.Second, true, c2.has("still\n"))
+}

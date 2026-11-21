@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/server"
 )
 
@@ -443,5 +445,70 @@ func TestPumpRetryBudgetResetsAfterResume(t *testing.T) {
 	res := <-done
 	if !res.Exited || res.Code != 0 {
 		t.Fatalf("8 次零星抖动后会话应仍然存活：%+v\n%s", res, lg.dump())
+	}
+}
+
+// 回归：旧执行端（协议 1）在"新会话 + 非空 resume_token"时会回 bad_resume_token。
+// 新泵首次建连必须不带令牌，只带 command_id。
+func TestPumpFirstConnectCompatibleWithOldServer(t *testing.T) {
+	up := websocket.Upgrader{}
+	sawToken := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		_, data, err := ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		f, _ := proto.Parse(data)
+		hello, _ := proto.ParseHello(f.Data)
+		sawToken <- hello.ResumeToken
+		if hello.ResumeToken != "" {
+			// 旧实现的行为：把客户端令牌当作坏令牌。
+			ws.WriteMessage(websocket.BinaryMessage, proto.WelcomeFrame(proto.Welcome{Resync: true, Reason: "bad_resume_token"}))
+			return
+		}
+		id := hello.SessionID
+		if id == "" {
+			id = "srv-1"
+		}
+		ws.WriteMessage(websocket.BinaryMessage, proto.WelcomeFrame(proto.Welcome{
+			SessionID: id, ResumeToken: "srv-token", Protocol: 1})) // 旧协议：无 stdin_off
+		for {
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			fr, _ := proto.Parse(data)
+			switch fr.Type {
+			case proto.TypeStdin:
+				ws.WriteMessage(websocket.BinaryMessage, proto.New(proto.TypeStdout, fr.Data))
+			case proto.TypeCtrl:
+				ws.WriteMessage(websocket.BinaryMessage, proto.ExitFrame(0))
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	in := NewInput(1 << 20)
+	go in.Feed(strings.NewReader("hello-old\n"))
+	var out syncBuf
+	res := Run(context.Background(), Config{
+		Dial: func(ctx context.Context) (*websocket.Conn, error) {
+			c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			return c, err
+		},
+		Resume: true, Input: in, Stdout: &out,
+		BaseDelay: 5 * time.Millisecond, MaxDelay: 20 * time.Millisecond,
+	})
+	if tok := <-sawToken; tok != "" {
+		t.Fatalf("首次建连不应携带 resume_token，实际 %q", tok)
+	}
+	if !res.Exited || res.Code != 0 || out.String() != "hello-old\n" {
+		t.Fatalf("与旧执行端首次建连应成功：%+v out=%q", res, out.String())
 	}
 }

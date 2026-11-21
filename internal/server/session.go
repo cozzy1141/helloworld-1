@@ -62,6 +62,7 @@ type session struct {
 	srv       *Server
 	id        string
 	token     string
+	commandID string // 创建该会话的 command_id；用于 Welcome 丢失后的幂等重试
 	cwd       string
 	cmdline   string // 脱敏后的命令行，仅用于展示
 	created   time.Time
@@ -600,7 +601,7 @@ var errDuplicate = errors.New("duplicate session")
 // startSession 启动子进程并登记会话，first 是它的第一条附件——会话一出生就是
 // ACTIVE，不存在"有进程但还没人接"的中间态。调用方必须已经拿到会话槽位；
 // 失败时槽位由本函数归还，成功后由 run 在进程退出时归还。
-func (s *Server) startSession(id, token, cwd string, argv []string, resumable bool, first *attachment) (*session, error) {
+func (s *Server) startSession(id, token, commandID, cwd string, argv []string, resumable bool, first *attachment) (*session, error) {
 	s.smgr.mu.Lock()
 	defer s.smgr.mu.Unlock()
 	if id == "" {
@@ -623,7 +624,7 @@ func (s *Server) startSession(id, token, cwd string, argv []string, resumable bo
 		cmdline = cmdline[:160] + "…"
 	}
 	sess := &session{
-		srv: s, id: id, token: token, cwd: cwd, p: p,
+		srv: s, id: id, token: token, commandID: commandID, cwd: cwd, p: p,
 		cmdline: cmdline, created: time.Now(),
 		resumable: resumable,
 		capBytes:  s.cfg.SessionReplayBytes,
@@ -741,7 +742,7 @@ func (s *Server) serveLegacy(conn *websocket.Conn, cwd string, argv []string) {
 		return
 	}
 	a := newAttachment(conn)
-	sess, err := s.startSession("", "", cwd, argv, false, a)
+	sess, err := s.startSession("", "", "", cwd, argv, false, a)
 	if err != nil {
 		writeAndClose(conn, websocket.CloseInternalServerErr, err.Error())
 		return
@@ -803,12 +804,22 @@ func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string)
 	case sess != nil:
 		// 会话已存在：凭令牌接回去。新建请求撞上已有会话（Welcome 丢了之后的重试）
 		// 也走这里——令牌由客户端在首次 Hello 里给出，所以重试是幂等的。
-		if !sess.resumable || hello.ResumeToken == "" {
+		if !sess.resumable {
 			reject("duplicate_session")
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(hello.ResumeToken), []byte(sess.token)) != 1 {
-			reject("bad_resume_token")
+		switch {
+		case hello.ResumeToken != "":
+			if subtle.ConstantTimeCompare([]byte(hello.ResumeToken), []byte(sess.token)) != 1 {
+				reject("bad_resume_token")
+				return
+			}
+		case hello.CommandID != "" && sess.commandID != "" &&
+			subtle.ConstantTimeCompare([]byte(hello.CommandID), []byte(sess.commandID)) == 1:
+			// Welcome 丢了之后的幂等重试：同一个 command_id 且没有令牌，
+			// 说明就是它自己刚刚创建的会话，接回去而不是报重复。
+		default:
+			reject("duplicate_session")
 			return
 		}
 	case hello.ResumeToken != "" && hello.CommandID == "":
@@ -821,7 +832,7 @@ func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string)
 			writeAndClose(conn, websocket.CloseTryAgainLater, "busy")
 			return
 		}
-		sess, err = s.startSession(hello.SessionID, hello.ResumeToken, cwd, argv, true, a)
+		sess, err = s.startSession(hello.SessionID, hello.ResumeToken, hello.CommandID, cwd, argv, true, a)
 		if errors.Is(err, errDuplicate) {
 			reject("duplicate_session")
 			return

@@ -213,6 +213,11 @@ systemctl daemon-reload && systemctl enable --now bridge-relay
 curl -s http://127.0.0.1:18880/v1/agents   # {"agents":[],"count":0} 即空载正常
 ```
 
+### 控制面升级（v1 → v2）
+
+`sudo bash deploy/apply-v2.sh ./bridge`：备份 → 原子替换 → 重启 relay → 等执行端重挂 →
+失败自动回滚。新旧二进制可任意顺序升级，单端升级即消除 ping 回弹。
+
 ### 执行端（任意 Linux，二进制 + systemd）
 
 目标机 root 执行：

@@ -445,13 +445,16 @@ func (e fatalError) Error() string { return e.msg }
 // 返回 legacy=true 表示对端回的是旧式首帧（Meta）——它没有走可恢复路径。
 func (p *pump) handshake(c *conn) (wel proto.Welcome, legacy bool, err error) {
 	hello := proto.Hello{
-		SessionID: p.id, ResumeToken: p.token,
-		LastSeen: p.seen.Load(), Protocol: proto.ProtocolVersion,
+		SessionID: p.id, LastSeen: p.seen.Load(), Protocol: proto.ProtocolVersion,
 	}
-	if !p.established {
-		// "不存在就创建"。带着固定的 id 与令牌，所以 Welcome 丢了重试也是幂等的。
-		// 会话建立之后绝不再带：对端的会话没了就是没了，不能悄悄另起一个进程
-		// 接在已经输出了一半的流后面。
+	if p.established {
+		hello.ResumeToken = p.token
+	} else {
+		// "不存在就创建"。id 与 command_id 固定，Welcome 丢了重试仍是同一个会话。
+		//
+		// 首次建连**不发** ResumeToken：旧执行端（协议 1）在"新会话 + 非空令牌"
+		// 时会把令牌与它自己生成的令牌比较，判定 bad_resume_token 并拒绝。
+		// 旧 shim 的做法就是首帧不带令牌；这里保持一致，靠 command_id 实现幂等。
 		hello.CommandID = "create-" + p.id
 	}
 	if err := c.write(proto.HelloFrame(hello)); err != nil {
