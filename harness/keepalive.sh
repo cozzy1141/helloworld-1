@@ -90,8 +90,16 @@ fi
 # 每轮验签前重读文件，所以 token 轮换后不需要重启，也不再需要“令牌漂移守卫”
 # （2026-11-22 之前那段 /proc/<pid>/environ 比对已经删掉）。
 # -if-idle：端口已在监听就安静退出，cron 每分钟跑不会重启正在工作的 relay。
-( exec setsid nohup "$BRIDGE_BIN" executor relay -name colab -if-idle \
-    >>"$STATE/colab-relay.log" 2>&1 </dev/null ) 9>&- &
+# 容器化守卫：若控制端已把 colab relay 迁到 Docker（bridge-colab-relay 容器在跑），
+# 宿主侧不再重复拉起，避免和容器抢 18881/19002。
+if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^bridge-colab-relay$'; then
+  : # relay 由容器承载，跳过
+elif [ -f "$STATE/colab-relay.containerized" ]; then
+  : # 显式容器化标记
+else
+  ( exec setsid nohup "$BRIDGE_BIN" executor relay -name colab -if-idle \
+      >>"$STATE/colab-relay.log" 2>&1 </dev/null ) 9>&- &
+fi
 
 exec 9>&-
 exit 0
