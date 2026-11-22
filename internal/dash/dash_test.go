@@ -269,7 +269,7 @@ func TestPageAndUnknownPath(t *testing.T) {
 	page := string(body)
 	// width=device-width 是移动端识别的前置条件：少了它手机会按 980px 虚拟屏渲染。
 	for _, want := range []string{"bridge", "api/state", "自动刷新", "width=device-width", "data-device",
-		"id=\"sessions\"", "id=\"failures\"", "api/sessions", "api/failures", "会话生命周期", "失败事件"} {
+		"id=\"sessions\"", "id=\"failures\"", "api/sessions", "api/failures", "会话生命周期", "失败事件", "q.missing"} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("页面缺少 %q", want)
 		}
@@ -638,14 +638,29 @@ func TestQueueReadsAndSanitizes(t *testing.T) {
 	}
 }
 
-// 状态文件不存在/未配置时不该让整页失败，只是不展示卡片。
+// 状态文件不存在时标记 Missing，前端据此隐藏卡片；仅"不存在"能隐藏，
+// 权限/IO/解析错误必须继续显示错误卡片，否则真正的故障会被静默吞掉。
 func TestQueueMissingFile(t *testing.T) {
-	if q := readQueue(""); q.Available || q.Err == "" {
-		t.Fatalf("未配置时应 Available=false 且有提示: %+v", q)
+	// 未配置：不是文件缺失，保留提示供 API 诊断。
+	if q := readQueue(""); q.Available || q.Err == "" || q.Missing {
+		t.Fatalf("未配置时应 Available=false、Missing=false 且有提示: %+v", q)
 	}
+	// 文件不存在：Missing=true，前端隐藏卡片。
 	q := readQueue(filepath.Join(t.TempDir(), "nope.json"))
-	if q.Available || q.Err == "" {
-		t.Fatalf("文件缺失时应 Available=false 且有提示: %+v", q)
+	if q.Available || q.Err == "" || !q.Missing {
+		t.Fatalf("文件缺失时应 Available=false、Missing=true 且有提示: %+v", q)
+	}
+	// 解析失败：不是缺失。
+	bad := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(bad, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if q := readQueue(bad); q.Missing || !strings.Contains(q.Err, "解析") {
+		t.Fatalf("解析失败不应标为 Missing: %+v", q)
+	}
+	// 读失败（路径是目录，EISDIR）：不是缺失。
+	if q := readQueue(t.TempDir()); q.Missing || q.Err == "" {
+		t.Fatalf("目录读取失败不应标为 Missing: %+v", q)
 	}
 }
 
@@ -663,6 +678,18 @@ func TestSnapshotCarriesQueue(t *testing.T) {
 	q := c.Snapshot().Queue
 	if !q.Available || q.MaxConcurrent != 2 {
 		t.Fatalf("快照里的闸门状态错误: %+v", q)
+	}
+}
+
+// 快照必须把 Missing 带出去，否则前端拿不到隐藏依据。
+func TestSnapshotMarksMissingQueue(t *testing.T) {
+	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
+	c := New(rt, Config{History: 3, QueuePath: filepath.Join(t.TempDir(), "nope.json"), ProcsLimit: -1,
+		LocalSys: func() proto.SysInfo { return proto.SysInfo{OK: true, Name: "local"} }})
+	c.Refresh(context.Background())
+	q := c.Snapshot().Queue
+	if q.Available || !q.Missing {
+		t.Fatalf("快照未标记文件缺失: %+v", q)
 	}
 }
 

@@ -1350,7 +1350,9 @@ body.modal-open .content{overflow:hidden}
   }
 
   function queuePanel(q){
-    if(!q||!q.path) return '';
+    // 未配置，或本机根本没部署 heavy-queue（状态文件不存在）时整块隐藏。
+    // 读失败/解析失败不算 missing，仍需显示红色错误卡片。
+    if(!q||!q.path||q.missing) return '';
     if(!q.available){
       return '<section class="panel"><header class="panel-head"><div><h2>串行闸门</h2><p>heavy-queue</p></div>'+
         '<span class="badge badge-danger">不可用</span></header>'+

@@ -2,6 +2,8 @@ package dash
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"sort"
 	"strconv"
@@ -23,7 +25,10 @@ type QueueItem struct {
 // 决定"哪些命令要排队"，并把状态写到 queue_state.json。面板只读这个文件，
 // 不参与决策：调度归它，展示归我，两边不互相绑死。
 type QueueState struct {
-	Available     bool        `json:"available"`
+	Available bool `json:"available"`
+	// Missing 表示状态文件不存在（ENOENT），用于区分"这台机器没部署 heavy-queue"
+	// 与"文件在但读不了/解析不了"。前者前端直接隐藏卡片，后者继续报错。
+	Missing       bool        `json:"missing,omitempty"`
 	Path          string      `json:"path"`
 	Enabled       bool        `json:"enabled"`
 	MaxConcurrent int         `json:"max_concurrent"`
@@ -66,6 +71,9 @@ func readQueue(path string) QueueState {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		q.Err = err.Error()
+		// 只有"文件不存在"才当作未部署；权限、IO、目录等错误仍需在面板上报出来，
+		// 否则真正的配置错误会被静默吞掉。
+		q.Missing = errors.Is(err, fs.ErrNotExist)
 		return q
 	}
 	var f queueFile
