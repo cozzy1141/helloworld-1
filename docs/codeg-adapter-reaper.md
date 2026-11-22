@@ -251,3 +251,79 @@ bridge sched why sid:reaper-check -agent claude -cwd /home/collin/bridge
   手工从会话内运行时，自己的祖先链会被额外保护。
 - 本机无 sudo，使用用户级 cron 而不是 systemd timer；若以后有 sudo，可把同一命令
   装成 systemd timer，逻辑不变。
+
+## 8. 降低 adapter 内存占用（2026-11-22）
+
+### 8.1 实测构成
+
+在 7 个 adapter + 2 个 claude CLI 的负载下：
+
+| 类别 | 数量 | RSS 合计 | PSS 合计 | 单进程范围 |
+|---|---:|---:|---:|---:|
+| `claude-agent-acp` / `pi-acp` adapter | 7 | 524.6MB | 448.4MB | 26.9–188.1MB |
+| `claude` CLI | 2 | 386.0MB | 352.6MB | 184–202MB |
+| `bridge` shim | 7 | 25.7MB | 25.2MB | 0–8.4MB |
+| `codeg-mcp` | 2 | 3.9MB | 1.3MB | 1.6–2.4MB |
+
+adapter 的方差很大：`claude-agent-acp` 见过 57/110/188MB，`pi-acp` 27–53MB。
+188MB 那个是长会话堆增长；新启动的通常 40–110MB。
+
+### 8.2 已应用的调整：限制 Node 堆
+
+codeg 每个 agent 的启动环境存放在 `agent_setting.env_json`，并有官方 API：
+
+```text
+POST http://127.0.0.1:3080/api/acp_update_agent_env
+Authorization: Bearer <CODEG_TOKEN>
+{"agentType":"claude_code","enabled":true,"env":{...},"modelProviderId":null}
+```
+
+已给 `claude_code` 和 `pi` 增加：
+
+```text
+NODE_OPTIONS=--max-old-space-size=128 --max-semi-space-size=8
+```
+
+特点：
+
+- **不需要重启 codeg**；新启动的 adapter 继承该环境；
+- 已有 adapter 不受影响，等会话结束/回收后自然换代；
+- 只限制 V8 老生代和 semi-space，不改变 codeg/bridge 行为；
+- 已验证：新 adapter PID 952085 的 `/proc/<pid>/environ` 中出现该 `NODE_OPTIONS`。
+  那次短会话被调度器以 `adapter 数 10 已达上限 8` 拒绝，不是堆 OOM；
+  失败后 adapter 自行退出，没有留下孤儿。
+- 原始环境备份：`~/.local/state/bridge/agent-env-backup-20261122-131411.json`
+  （0600，含 agent 密钥，不要提交/外传）。
+
+### 8.3 管理工具
+
+```bash
+python3 deploy/bridge-sched-reaper/agent-env.py show
+python3 deploy/bridge-sched-reaper/agent-env.py apply \
+  --flags "--max-old-space-size=128 --max-semi-space-size=8"
+python3 deploy/bridge-sched-reaper/agent-env.py restore \
+  --backup ~/.local/state/bridge/agent-env-backup-20261122-131411.json
+```
+
+- `show` 只读 DB，密钥脱敏；
+- `apply` 先写 0600 备份，再走 codeg API；
+- `restore` 从备份恢复，同样只对新 adapter 生效。
+
+### 8.4 效果边界与更大的杠杆
+
+- `--max-semi-space-size=8` 相比默认 16MB，单个 isolate 可省约 8–16MB；
+  `--max-old-space-size=128` 主要防止长会话堆长到 188MB 那种量级。
+  实际节省取决于堆使用，建议用 8.1 的测量方法观察换代后的新 adapter。
+- 更大的杠杆仍是**并发数**和 **CLI**：
+  - 每个会话都要一个本地 adapter；8 个活跃 adapter 约 525MB；
+  - 2 个 `claude` CLI 约 386MB；把 claude 会话分流到执行端可省这部分，
+    但本地 adapter 仍保留；
+  - `pi-acp` adapter 明显更轻（27–53MB），能走 pi 的会话优先 pi。
+- 如果还想更激进，可把 `NODE_OPTIONS` 调到 `--max-old-space-size=96 --max-semi-space-size=4`，
+  但需要观察 `/var/log/codeg-server.log` 是否出现 `JavaScript heap out of memory`；
+  出现就回到 128/8 或更大。
+- 降低 `CODEG_ACP_IDLE_TIMEOUT_SECS`（600→300）可以让空闲会话更早断连，
+  再交给 reaper 回收；但会缩短“长时间无输出任务”的容忍时间，且需要重启 codeg
+  才能让 service 环境生效（本次未做）。
+- reaper 只回收“已断连”的 adapter，不能降低活跃会话的内存；当前 8 个 adapter
+  都对应活跃 `acp-conn` 线程，属于真实容量压力。
