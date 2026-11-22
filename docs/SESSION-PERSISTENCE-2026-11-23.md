@@ -75,17 +75,39 @@ SESSION-PULL-SKIP remote file not found: /tmp/.pi/agent/sessions/--work-bridge--
     > "$b/sessions.tar" && tar -C "$b" -xf "$b/sessions.tar" && rm -f "$b/sessions.tar"
   ```
 
-### 2.4 代码修复（未部署）
+### 2.4 代码修复（已部署）
 
 `bridge/internal/sessionfile/sessionfile.go` 的 `RemotePathFrom`：当
 `--session` 已经是远端 sessions 根下的绝对路径（pi-acp 的 session-map 就是这样存的），
 且本地没有副本时，保留原相对路径，不再拼 `EncodeCwd`。本地已有副本时保持原行为。
 
-- 测试：`TestRemotePathKeepsExplicitRemotePath`、`TestRemotePathLocalFileUsesCwdEncoding`
-- `go test ./internal/sessionfile ./cmd/bridge` 通过
-- 构建产物：`/tmp/bridge-sessionfix`（未替换 `~/.local/bin/bridge`）
-- 部署注意：admin 启动时缓存 `--bridge-bin` 的 sha 并用于 `/dl/bridge/<sha>`；
-  替换二进制后需重启 admin（或确认 sha 端点仍可用），否则新租约 bootstrap 可能 404
+- 测试：`TestRemotePathKeepsExplicitRemotePath`、`TestRemotePathLocalFileUsesCwdEncoding`、
+  `TestPrepareSessionPullsFlatRemoteLayout`（prepare/finish 端到端）
+- bridge 全量 `go test ./...` 通过；提交 `8250621`
+  （分支 `fix/sessionfile-explicit-remote-session-dir`）
+- 已安装到 `~/.local/bin/bridge`：sha256
+  `d386ae93007c91920c1ae0b60383facebcb410aeb49c5713e6f647a8d2a45d3e`；
+  旧二进制备份在 `~/.local/bin/bridge.bak-sessionfix-20261123-0224`
+- admin 已重启以刷新 `--bridge-bin` 的 sha：`/dl/bridge/d386…` 返回 200，
+  旧 sha 返回 404；重启后 active 租约恢复成功（复用 runtime
+  `m-s-usc1c1-6i7k6v5tt08a`，kernel 重建，状态仍 active）
+- 回滚：`install -m 0755 ~/.local/bin/bridge.bak-sessionfix-20261123-0224 ~/.local/bin/bridge`
+  并重启 admin
+
+### 2.5 本机快照备份（已落地）
+
+`harness/session_backup_cron.sh`，cron 每 30 分钟跑一次：
+
+- `~/.claude/projects`、`~/.pi/agent/sessions` 用
+  `rsync -a --delete --link-dest=<上一份>` 做硬链接快照：未变化的文件不占额外
+  空间；实测首份约 531 MB（apparent），第二份实际增量约 **5.5 MB**
+- `codeg.db` 用 Python `sqlite3.Connection.backup()`（WAL 下也保证事务一致；
+  本机没有 `sqlite3` CLI）
+- 保留 24 份（`COLAB_LAB_SESSION_BACKUP_KEEP`），`latest` 符号链接指向最近一份
+- 单份目录 0700、文件保留原 0600；只含路径/大小/哈希的 `MANIFEST.txt`
+- 回测：第二份硬链接 inode 相同（link count=2）、`pragma integrity_check=ok`、
+  `conversation` 349 行、保留策略只删旧份且不删 `latest`
+- 边界：这是**本机**快照，防误删/坏库，不防磁盘故障；异地备份仍待做
 
 ## 3. admin 登录会话
 
@@ -119,13 +141,13 @@ SESSION-PULL-SKIP remote file not found: /tmp/.pi/agent/sessions/--work-bridge--
 
 ## 6. 待办
 
-1. **部署 sessionfile 修复**：`go build -o ~/.local/bin/bridge ./cmd/bridge` 前先确认
-   admin 的 `--bridge-bin` sha/`/dl` 行为；重启 admin 与 shim。
+1. ~~部署 sessionfile 修复~~：已部署（见 §2.4）。
 2. **周期性 checkpoint**：现在只有「结束时 pull」和「重连时 reconcile」
    （`BRIDGE_SESSION_INCREMENTAL=1`，默认 0）。给 `ACTIVE` 会话加 30–60s 的增量拉取，
    Colab 后端默认开启。
-3. **备份**：`codeg.db`（`sqlite3 .backup`）、`~/.claude/projects`（403 MB）、
-   `~/.pi/agent/sessions`（122 MB）异地备份；定期 restore 演练。
+3. ~~本机快照备份~~：`harness/session_backup_cron.sh` 已落地并装入 cron
+   （每 30 分钟，保留 24 份；rsync `--link-dest` 硬链接增量 + Python
+   `sqlite3.backup()`）。**仍缺异地备份**与定期 restore 演练。
 4. **策略**：长会话/重要会话 pin 到 `local` 或 `agent`；Colab 只做 exec 和短任务。
 5. **轮转前置条件**：打开 `session:true` 的多账号轮转前，先完成
    `LEASE-ROTATION.md` 的 Phase 2（pi checkpoint + 冷恢复）。
@@ -137,6 +159,20 @@ bridge session ps                     # 各后端会话/容量
 bridge sched colab                    # 租约剩余、准入原因
 bridge exec -backend colab -cwd /work -- ls -la /tmp/.pi/agent/sessions
 grep -E 'SESSION-PLAN|SESSION-PULL|SESSION-RECONCILE' ~/.local/state/bridge/shim.log
-sqlite3 ~/.local/share/codeg/codeg.db \
-  "select id,external_id,status,updated_at from conversation order by id desc limit 10;"
+
+# codeg 会话列表（本机没有 sqlite3 CLI，用 Python）
+python3 - <<'EOF'
+import sqlite3
+c = sqlite3.connect('file:' + __import__('os').path.expanduser('~/.local/share/codeg/codeg.db') + '?mode=ro', uri=True)
+for r in c.execute("select id,external_id,status,updated_at,title from conversation order by id desc limit 10"):
+    print(r)
+EOF
+
+# 会话快照：手动跑 / 查看 / 恢复
+bash harness/session_backup_cron.sh
+ls -1dt ~/.local/state/colab-lab/session-backups/*/ | head
+# 恢复（停 codeg 后做；先备份现状）：
+#   rsync -a --delete ~/.local/state/colab-lab/session-backups/latest/claude-projects/ ~/.claude/projects/
+#   rsync -a --delete ~/.local/state/colab-lab/session-backups/latest/pi-sessions/     ~/.pi/agent/sessions/
+#   cp ~/.local/state/colab-lab/session-backups/latest/codeg.db ~/.local/share/codeg/codeg.db
 ```

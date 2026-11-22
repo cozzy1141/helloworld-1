@@ -14,6 +14,7 @@ harness/run_remote.py     # 远端执行：分配 -> 跑脚本 -> 回传产物 -
 harness/cred.py           # 凭证库：AES-256-GCM 逐条加密，替代明文 token.json
 harness/vault_backup.py   # 凭证库异地备份/恢复（rclone；只传密文，密钥不上云）
 harness/vault_backup_cron.sh # cron 入口：flock + umask，防止两轮备份重叠
+harness/session_backup_cron.sh # 会话快照：codeg.db + claude/pi transcript（硬链接增量，保留 24 份）
 harness/colab_auth.py     # 把 mcp-server-colab-exec 的取 token 路径接到凭证库
 harness/scheduler.py      # 账号调度：过滤/轮转/退避（纯函数，可离线单测）
 harness/remote_runner.py  # 远端原语：给定 token 分配/执行/释放，拆产物
