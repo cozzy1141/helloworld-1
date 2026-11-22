@@ -26,9 +26,10 @@ import argparse
 import base64
 import fcntl
 import hashlib
-import re
 import json
+import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -43,6 +44,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import colab_auth  # noqa: E402
+import logging_setup  # noqa: E402
 
 RELAY_LISTEN = "127.0.0.1:18881"
 RELAY_BACKEND = "colab=127.0.0.1:19002"
@@ -56,13 +58,12 @@ def now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
 
 
-def log(msg: str) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    line = f"{now()} {msg}\n"
-    with open(STATE_DIR / "provider.log", "a", encoding="utf-8") as f:
-        f.write(line)
-    sys.stderr.write(line)
-    sys.stderr.flush()
+LOG = logging_setup.get_logger("bridge-executor")
+
+
+def log(msg: str, *, level: int = logging.INFO, event: str = "provider",
+        **fields: object) -> None:
+    LOG.log(level, msg, extra=logging_setup.make_extra(event=event, **fields))
 
 
 class Keepalive(threading.Thread):
@@ -99,7 +100,8 @@ class Keepalive(threading.Thread):
                 if r.status_code < 400:
                     self.last_ok = time.time()
             except Exception as exc:  # noqa: BLE001
-                log(f"keepalive error: {type(exc).__name__}: {exc}")
+                log(f"keepalive error: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR, event="keepalive_error")
             self.stop.wait(60)
 
 
@@ -141,7 +143,8 @@ class Mount:
             names = {e.get("name") for e in (root.get("content") or [])}
             self.contents_prefix = "content/.bridge" if "content" in names else ".bridge"
         except Exception as exc:  # noqa: BLE001
-            log(f"contents root probe failed: {exc}; assuming /")
+            log(f"contents root probe failed: {exc}; assuming /",
+                level=logging.WARNING, event="contents_probe")
             self.contents_prefix = "content/.bridge"
         log(f"kernel={self.kernel} contents_prefix={self.contents_prefix}")
 
@@ -265,7 +268,9 @@ time.sleep(1.2)
 print("BRIDGE_PID", p.pid, "ALIVE", p.poll() is None)
 '''
         out, err, rc = self.exec(code, timeout=60)
-        log(f"serve start rc={rc} out={out.strip()[:300]} err={err.strip()[:300]}")
+        log(f"serve start rc={rc} out={out.strip()[:300]} err={err.strip()[:300]}",
+            level=logging.INFO if rc == 0 else logging.ERROR,
+            event="serve_start", rc=rc)
         self.serve_pid = self._read_pid()
         if self.serve_pid <= 0:
             raise RuntimeError("bridge serve 没有留下 pid")
@@ -309,7 +314,7 @@ print("BRIDGE_PID", p.pid, "ALIVE", p.poll() is None)
                           f"try: os.kill({self.serve_pid}, signal.SIGTERM)\n"
                           f"except Exception: pass\nprint('stopped')", timeout=30)
         except Exception as exc:  # noqa: BLE001
-            log(f"stop serve error: {exc}")
+            log(f"stop serve error: {exc}", level=logging.WARNING, event="serve_stop")
         if self.keepalive:
             self.keepalive.stop.set()
         if unassign and self.endpoint:
@@ -317,7 +322,8 @@ print("BRIDGE_PID", p.pid, "ALIVE", p.poll() is None)
                 from mcp_server_colab_exec import colab_runtime as cr
                 cr.unassign_runtime(self.token, self.endpoint)
             except Exception as exc:  # noqa: BLE001
-                log(f"unassign error: {exc}")
+                log(f"unassign error: {exc}", level=logging.WARNING,
+                    event="unassign_error")
 
     def state(self) -> dict:
         return {
@@ -411,7 +417,8 @@ def ensure_relay(bridge: str, token_file: str) -> None:
             time.sleep(0.3)
             if relay_agents() is not None:
                 return
-        log(f"relay pid={pid} alive but /v1/agents unresponsive; restarting it")
+        log(f"relay pid={pid} alive but /v1/agents unresponsive; restarting it",
+            level=logging.WARNING, event="relay_unresponsive")
         _stop_pid(pid)
     if time.time() - RELAY_SPAWN_AT < 30:
         raise RuntimeError("relay 刚重启过仍不可用，下轮再试")
@@ -455,7 +462,8 @@ def mount_until_healthy(m: Mount, timeout: float = 90) -> bool:
             write_state(m)
             return True
         time.sleep(2)
-    log("tunnel 未在时限内出现；serve 日志尾部：\n" + m.serve_log_tail())
+    log("tunnel 未在时限内出现；serve 日志尾部：\n" + m.serve_log_tail(),
+        level=logging.ERROR, event="tunnel_timeout")
     return False
 
 
@@ -470,7 +478,24 @@ def main(argv=None) -> int:
     ap.add_argument("--config", default="/home/collin/.config/bridge/backends.json")
     ap.add_argument("--max-jobs", type=int, default=2)
     ap.add_argument("--once", action="store_true", help="挂上后打印状态退出（保留 runtime）")
+    ap.add_argument("--log-dir", default=os.environ.get("COLAB_LAB_LOG_DIR") or None,
+                    help=f"结构化日志目录（默认 {logging_setup.default_log_dir()}）")
+    ap.add_argument("--log-level", default=os.environ.get("COLAB_LAB_LOG_LEVEL")
+                    or logging_setup.DEFAULT_LEVEL, help="日志级别（默认 INFO）")
+    ap.add_argument("--log-no-console", action="store_true",
+                    help="不往 stderr 打日志（后台守护用）")
+    ap.add_argument("--log-max-bytes", type=int, default=None, help="单个日志文件上限")
+    ap.add_argument("--log-backups", type=int, default=None, help="轮转保留份数")
     args = ap.parse_args(argv)
+
+    try:
+        logging_setup.configure(
+            "bridge-executor", log_dir=args.log_dir, level=args.log_level,
+            console=False if args.log_no_console else None,
+            max_bytes=args.log_max_bytes, backups=args.log_backups)
+    except (OSError, ValueError) as exc:
+        print(f"日志配置失败：{exc}", file=sys.stderr)
+        return 2
 
     STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(STATE_DIR, 0o700)
@@ -479,13 +504,15 @@ def main(argv=None) -> int:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        log("another provider holds provider.lock; refusing to start")
+        log("another provider holds provider.lock; refusing to start",
+            level=logging.WARNING, event="lock_busy")
         return 3
     # 自己写 pid：外层用 setsid/nohup 启动时 $! 可能只是包装 shell 的 pid。
     (STATE_DIR / "provider.pid").write_text(str(os.getpid()))
     backend_name = RELAY_BACKEND.split("=", 1)[0]
     if args.name != backend_name:
-        log(f"--name {args.name!r} != relay backend {backend_name!r}; refusing to start")
+        log(f"--name {args.name!r} != relay backend {backend_name!r}; refusing to start",
+            level=logging.ERROR, event="name_mismatch")
         return 2
     ensure_relay(args.binary, args.token_file)
 
@@ -512,7 +539,8 @@ def main(argv=None) -> int:
                         return 0
                     break
             except Exception as exc:  # noqa: BLE001
-                log(f"mount failed: {type(exc).__name__}: {exc}")
+                log(f"mount failed: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR, event="mount_failed")
                 if m.runtime_alive():
                     log("runtime reachable; retrying on the same runtime")
                 else:
@@ -533,16 +561,19 @@ def main(argv=None) -> int:
             try:
                 ensure_relay(args.binary, args.token_file)
             except Exception as exc:  # noqa: BLE001
-                log(f"ensure relay failed: {type(exc).__name__}: {exc}")
+                log(f"ensure relay failed: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR, event="relay_failed")
                 continue
             if has_colab_agent(args.name):
                 misses = 0
                 continue
             misses += 1
-            log(f"colab agent missing ({misses}/3)")
+            log(f"colab agent missing ({misses}/3)", level=logging.WARNING,
+                event="agent_missing", misses=misses)
             if misses < 3:
                 continue
-            log("health lost -> restart relay + bridge serve")
+            log("health lost -> restart relay + bridge serve",
+                level=logging.WARNING, event="health_lost")
             try:
                 # 3 次缺失也可能是 relay token 过期/隧道挂死；先把它重启掉。
                 rpid = _read_pid(RELAY_PID)
@@ -554,27 +585,32 @@ def main(argv=None) -> int:
                     misses = 0
                     continue
             except Exception as exc:  # noqa: BLE001
-                log(f"restart serve failed: {type(exc).__name__}: {exc}")
+                log(f"restart serve failed: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR, event="serve_restart_failed")
             # runtime 还响应就绝不 unassign：释放是唯一必然造成停机和烧配额的动作。
             if m.runtime_alive():
                 log("runtime still reachable; keeping it, will retry")
                 misses = 0
                 stop.wait(10)
                 continue
-            log("runtime unreachable -> reallocate")
+            log("runtime unreachable -> reallocate", level=logging.WARNING,
+                event="runtime_lost")
             try:
                 m.stop(unassign=True)
             except Exception as exc:  # noqa: BLE001
-                log(f"stop old runtime failed: {type(exc).__name__}: {exc}")
+                log(f"stop old runtime failed: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR, event="runtime_stop_failed")
             m = Mount(args)
             misses = 0
             try:
                 m.allocate()
                 m.start_serve()
                 if not mount_until_healthy(m):
-                    log("reallocated but tunnel not healthy")
+                    log("reallocated but tunnel not healthy", level=logging.ERROR,
+                        event="tunnel_unhealthy")
             except Exception as exc:  # noqa: BLE001
-                log(f"reallocate failed: {type(exc).__name__}: {exc}")
+                log(f"reallocate failed: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR, event="reallocate_failed")
                 try:
                     m.stop(unassign=True)
                 except Exception:  # noqa: BLE001

@@ -6,7 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 PORT="${1:-8790}"
 METRICS="${LAB_METRICS_PORT:-20242}"
-LOG_DIR="${LAB_LOG_DIR:-/tmp}"
+LOG_DIR="${LAB_LOG_DIR:-${COLAB_LAB_LOG_DIR:-$HOME/.local/state/colab-lab/logs}}"
+mkdir -p "$LOG_DIR"; chmod 700 "$LOG_DIR" 2>/dev/null || true
 BRIDGE_BIN="${BRIDGE_BIN:-$HOME/.local/bin/bridge}"
 
 stop() {  # 只杀本脚本起的进程，模式里带方括号避免 pkill 打到自己
@@ -34,8 +35,9 @@ setsid nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-
       --lease-state-file "$HOME/.config/bridge/colab-lease.json" \
       --lease-relay-url wss://colab.uglycat.cc/v1/tunnel/register \
       --lease-ttl 21600 \
+      --log-dir "$LOG_DIR" --log-no-console \
       > "${LOG_DIR}/admin.log" 2>&1 &
-echo "admin      pid=$! port=$PORT log=${LOG_DIR}/admin.log"
+echo "admin      pid=$! port=$PORT log=${LOG_DIR}/admin.jsonl (stderr: admin.log)"
 
 TUNNEL_TOKEN="$TOK" setsid nohup cloudflared tunnel --no-autoupdate --metrics "127.0.0.1:${METRICS}" run \
       > "${LOG_DIR}/cloudflared.log" 2>&1 &

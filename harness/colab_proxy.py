@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import signal
 import sys
@@ -51,14 +52,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    # keepalive 用 `python3 -I` 启动；隔离模式不会把脚本目录放进 sys.path。
+    sys.path.insert(0, str(HERE))
+
+import logging_setup  # noqa: E402
+
 
 def now() -> float:
     return time.time()
 
 
-def log(msg: str) -> None:
-    sys.stderr.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
-    sys.stderr.flush()
+LOG = logging_setup.get_logger("colab-proxy")
+
+
+def log(msg: str, *, level: int = logging.INFO, event: str = "proxy",
+        **fields: Any) -> None:
+    LOG.log(level, msg, extra=logging_setup.make_extra(event=event, **fields))
 
 
 def write_json(path: str | Path, doc: dict[str, Any]) -> None:
@@ -330,7 +341,8 @@ class ColabProxy:
             write_json(self.status_path, doc)
         except OSError as exc:
             if self._last_error != str(exc):
-                log(f"write status failed: {exc}")
+                log(f"write status failed: {exc}", level=logging.WARNING,
+                    event="status_write_failed")
                 self._last_error = str(exc)
 
 
@@ -358,6 +370,8 @@ async def serve(args: argparse.Namespace) -> None:
         host, port, upstreams, args.control, args.status,
         default_target=args.default_target, poll_s=args.poll)
     await proxy.start()
+    log(f"listening on {host}:{port}", event="proxy_start",
+        upstreams=sorted(upstreams), default_target=args.default_target)
 
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
@@ -367,7 +381,7 @@ async def serve(args: argparse.Namespace) -> None:
         except (NotImplementedError, RuntimeError):
             pass
     await stop.wait()
-    log("shutting down")
+    log("shutting down", event="proxy_stop")
     await proxy.stop()
 
 
@@ -386,7 +400,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--default-target", default="",
                     help="control 缺失时的初始 target；默认第一个 upstream")
     ap.add_argument("--poll", type=float, default=1.0, help="control 轮询间隔（秒）")
+    ap.add_argument("--log-dir", default=os.environ.get("COLAB_LAB_LOG_DIR") or None,
+                    help=f"结构化日志目录（默认 {logging_setup.default_log_dir()}）")
+    ap.add_argument("--log-level", default=os.environ.get("COLAB_LAB_LOG_LEVEL")
+                    or logging_setup.DEFAULT_LEVEL, help="日志级别（默认 INFO）")
+    ap.add_argument("--log-no-console", action="store_true",
+                    help="不往 stderr 打日志（后台守护用）")
+    ap.add_argument("--log-max-bytes", type=int, default=None, help="单个日志文件上限")
+    ap.add_argument("--log-backups", type=int, default=None, help="轮转保留份数")
     args = ap.parse_args(argv)
+    try:
+        logging_setup.configure(
+            "colab-proxy", log_dir=args.log_dir, level=args.log_level,
+            console=False if args.log_no_console else None,
+            max_bytes=args.log_max_bytes, backups=args.log_backups)
+    except (OSError, ValueError) as exc:
+        print(f"日志配置失败：{exc}", file=sys.stderr)
+        return 2
     try:
         asyncio.run(serve(args))
     except KeyboardInterrupt:

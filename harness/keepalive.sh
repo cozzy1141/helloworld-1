@@ -19,6 +19,8 @@ BRIDGE_BIN="${BRIDGE_BIN:-$HOME/.local/bin/bridge}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STATE="$HOME/.local/state/colab-lab"
 mkdir -p "$STATE"; chmod 700 "$STATE"
+LOG_DIR="$STATE/logs"
+mkdir -p "$LOG_DIR"; chmod 700 "$LOG_DIR" 2>/dev/null || true
 LOG="$STATE/keepalive.log"
 exec 9>"$STATE/keepalive.lock"
 flock -n 9 || exit 0
@@ -54,7 +56,9 @@ if [ -z "$ADMIN_PID" ]; then
       --relay-token-file "$TOKEN_FILE" \
       --lease-state-file "$LEASE_FILE" \
       --lease-relay-url "$(policy_field tunnel)" \
-      --lease-ttl 21600 >>"$STATE/admin.log" 2>&1 </dev/null ) 9>&- &
+      --lease-ttl 21600 \
+      --log-dir "$LOG_DIR" --log-no-console \
+      >>"$LOG_DIR/admin.out" 2>&1 </dev/null ) 9>&- &
 else
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8790/api/session 2>/dev/null || true)
   [ "$code" = 200 ] || echo "$(ts) admin pid=$ADMIN_PID unhealthy http=$code" >>"$LOG"
@@ -73,7 +77,7 @@ PY
   if [ -n "${TOK:-}" ]; then
     echo "$(ts) tunnel down -> start" >>"$LOG"
     ( TUNNEL_TOKEN="$TOK" exec setsid nohup cloudflared tunnel --no-autoupdate \
-        --metrics 127.0.0.1:20242 run >>"$STATE/cloudflared.log" 2>&1 </dev/null ) 9>&- &
+        --metrics 127.0.0.1:20242 run >>"$LOG_DIR/cloudflared.log" 2>&1 </dev/null ) 9>&- &
   else
     echo "$(ts) tunnel down, token fetch failed" >>"$LOG"
   fi
@@ -82,8 +86,8 @@ fi
 
 # ——— 执行端接入 ———
 # apply 幂等：配置已一致时一个字节都不写，所以每分钟跑没有代价。
-if ! "$BRIDGE_BIN" executor apply -name colab >>"$STATE/executor-apply.log" 2>&1; then
-  echo "$(ts) executor apply failed (见 $STATE/executor-apply.log)" >>"$LOG"
+if ! "$BRIDGE_BIN" executor apply -name colab >>"$LOG_DIR/executor-apply.log" 2>&1; then
+  echo "$(ts) executor apply failed (见 $LOG_DIR/executor-apply.log)" >>"$LOG"
 fi
 
 # relay 已迁到 Docker（bridge-colab-relay 容器），容器 --restart 负责保活。

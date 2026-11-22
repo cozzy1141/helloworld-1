@@ -7,8 +7,9 @@ set -u
 umask 077
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STATE="$HOME/.local/state/colab-lab"
-LOG="$STATE/colab-proxy.log"
-mkdir -p "$STATE"; chmod 700 "$STATE" 2>/dev/null || true
+LOG_DIR="$STATE/logs"
+LOG="$LOG_DIR/colab-proxy.out"
+mkdir -p "$STATE" "$LOG_DIR"; chmod 700 "$STATE" "$LOG_DIR" 2>/dev/null || true
 exec 9>"$STATE/colab-proxy-keepalive.lock"
 flock -n 9 || exit 0
 
@@ -28,6 +29,7 @@ echo "$(date '+%F %T') colab proxy down -> start" >>"$STATE/keepalive.log"
     --upstream colab-b=127.0.0.1:19003 \
     --upstream colab-c=127.0.0.1:19004 \
     --default-target colab-a \
+    --log-dir "$LOG_DIR" --log-no-console \
     >>"$LOG" 2>&1 </dev/null
 ) 9>&- &
 exec 9>&-

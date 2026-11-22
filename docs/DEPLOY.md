@@ -34,7 +34,7 @@ DNS 侧只更新指向本 tunnel 的 CNAME；遇到已有的 A/AAAA/MX 或别人
 ## 起停
 
 ```bash
-./harness/run_lab.sh              # admin(8790) + cloudflared，日志在 /tmp/{admin,cloudflared}.log
+./harness/run_lab.sh              # admin(8790) + cloudflared，日志在 ~/.local/state/colab-lab/logs/
 python3 harness/deploy_cf.py status --hostname colab.uglycat.cc   # 健康检查 + 端到端探测
 ```
 
@@ -73,6 +73,7 @@ python3 harness/deploy_cf.py run                                        # 前台
 | 请求体 | 不设上限（可被撑爆内存） | 默认 64 KiB；仅 `/api/uploads` 放宽到 `4×代码上限 + 8 KiB`（默认约 520 KiB）→ `413` |
 | 连接 | 无超时（slowloris） | 20s socket 超时，`HTTP/1.1` 长连接 |
 | 审计 | 无 | `~/.config/colab-lab/audit.jsonl`：登录成败/锁定、CSRF 拒绝、账号增删改、任务提交/取消、上传增删（0600，不记口令） |
+| 运行日志 | 无 | `~/.local/state/colab-lab/logs/*.jsonl`：逐请求访问、任务生命周期、provider/代理事件；页面「日志」可查，详见 [LOGGING.md](LOGGING.md) |
 | 限速身份 | 永远 127.0.0.1 | 信任代理时按 `CF-Connecting-IP`，各 IP 独立计数 |
 | 白名单 | 脚本 + 参数 | 不变（不过 shell，`--out` 服务端注入，输出里 `ya29.*` 打码）；上传代码仍只对管理员开放 |
 
@@ -86,6 +87,7 @@ python3 harness/deploy_cf.py run                                        # 前台
 | `~/.config/colab-lab/uploads/` | `0700` 目录 / `0600` 文件 | 每个上传一个 12-hex 子目录；不进仓库、不进 `results/` |
 | `~/.config/colab-lab/work/` | `0700` | 每个 CPU 任务一个临时目录，结束后删除（`--keep-workdir` 可保留） |
 | `~/.config/colab-lab/audit.jsonl` | `0600` | 只追加 JSONL；排障用 `request_id` 对 |
+| `~/.local/state/colab-lab/logs/` | `0700` 目录 / `0600` 文件 | 结构化日志（按大小轮转）与 `jobs/<id>.log` 任务日志 |
 
 * **上传请求体**：Cloudflare 的单请求体硬上限是 100 MB，默认 128 KiB 代码远低于它。
   但如果 WAF 自定义规则检查 `http.request.body`，需要确认 `/api/uploads` 放行；其余路由仍是 64 KiB。
@@ -102,8 +104,8 @@ python3 harness/deploy_cf.py run                                        # 前台
 | 场景 | 做法 |
 |---|---|
 | 看谁在敲门 | `tail -f ~/.config/colab-lab/audit.jsonl` |
-| 换口令 | `python3 harness/admin_app.py --set-password`；明文存于凭证库 `admin/web-password`，用 `python3 harness/cred.py get admin/web-password --field text` 取回 |
-| 隧道掉线 | `grep -E "ERR|Registered tunnel connection" /tmp/cloudflared.log`；`run_lab.sh` 会重启它 |
+| 换口令 | 登录后页面 **设置 → 修改管理员口令**（需当前口令）；或 `python3 harness/admin_app.py --set-password`。明文存于凭证库 `admin/web-password`（已存在时自动同步），用 `python3 harness/cred.py get admin/web-password --field text` 取回 |
+| 隧道掉线 | `grep -E "ERR|Registered tunnel connection" ~/.local/state/colab-lab/logs/cloudflared.log`；`run_lab.sh` / `keepalive.sh` 会重启它 |
 | 想临时关公网 | `pkill -f "[c]loudflared tunnel --no-autoupdate --metrics"`，本机 8790 仍可用 |
 | 彻底下线 | 删 DNS 记录 + `DELETE /accounts/<acc>/cfd_tunnel/<id>`；本机删 `~/.config/colab-lab` |
 | 怀疑凭据泄漏 | 轮换 Cloudflare 令牌；`cred.py rotate` 换主密钥；Google 侧到 `myaccount.google.com/permissions` 撤销 |
@@ -197,7 +199,8 @@ bridge exec -cwd /home/collin/colab-lab -- pwd   # 实际落点：local 打印�
 ## 已知限制
 
 * `run_lab.sh` 用 `setsid nohup` 脱离父进程组（否则父 shell 退出会把常驻进程一起带走），但机器重启仍不会自启。要长期跑就写 systemd user unit（`Restart=always`）。
-* 访问日志只有审计事件，没有逐请求访问日志 —— 要看流量去 Cloudflare 面板。
+* 逐请求访问日志、任务生命周期和审计事件都在结构化日志里（页面「日志」或
+  `~/.local/state/colab-lab/logs/*.jsonl`）；流量分析仍建议看 Cloudflare 面板。
 * GPU 仍是单 worker 串行任务队列；CPU 是独立的本地池（默认 1 worker），两者互不阻塞。
 * CPU 执行器不是沙箱；上传/CPU 的宿主影响见上一节。
 * GPU 取消只能标记 `cancelling`，不能真正中断远端 kernel；CPU 取消会 SIGTERM/SIGKILL 进程组。

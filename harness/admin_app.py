@@ -27,6 +27,7 @@ import hashlib
 import hmac
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -48,8 +49,11 @@ sys.path.insert(0, str(HARNESS_DIR))
 
 import cred  # noqa: E402
 import executor_lease as lease  # noqa: E402
+import logging_setup  # noqa: E402
 import scheduler as sch  # noqa: E402
 import uploads as upload_store  # noqa: E402
+
+LOG = logging_setup.get_logger("admin")
 
 SESSION_COOKIE = "cl_session"
 CSRF_HEADER = "X-Colab-Lab"
@@ -60,6 +64,8 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 ARG_RE = re.compile(r"^[A-Za-z0-9._/,=:-]{1,120}$")
 SCRYPT = {"n": 2**14, "r": 8, "p": 1}
 MIN_PASSWORD_LEN = 12
+#: HTTP 改口令的上限：scrypt 对超长输入白耗 CPU，页面里也没人会输 1 KiB。
+MAX_PASSWORD_LEN = 1024
 #: 会话绝对有效期与空闲超时（两者都要满足）。对公网暴露时短的才有意义。
 SESSION_TTL_S = 4 * 3600
 SESSION_IDLE_S = 45 * 60
@@ -130,6 +136,15 @@ class Auth:
                        {"set_at": _now_iso()})
         # 轮换口令同时轮换会话签名密钥：旧 Cookie 立即失效。
         self.vault.put("admin/secret", {"value": _b64e(os.urandom(32))}, {"created": _now_iso()})
+        # 如果运维维护了明文条目（docs/ADMIN.md 的取回方式），一并更新，
+        # 否则 `cred.py get admin/web-password` 会拿到旧口令。不存在就不创建，
+        # 不把「明文入库」强加给不需要它的人。
+        try:
+            if "admin/web-password" in self.vault.names():
+                self.vault.put("admin/web-password", {"text": password},
+                               {"set_at": _now_iso(), "note": "随管理员口令轮换同步"})
+        except Exception:  # noqa: BLE001 — 哈希已经写好，明文同步失败不应让改口令整体失败
+            pass
 
     def has_password(self) -> bool:
         return "admin/password" in self.vault.names()
@@ -329,6 +344,8 @@ class App:
         relay_token_file: str = "",
         lease_deps: dict[str, Any] | None = None,
         lease_manager: Any | None = None,
+        log_dir: str | Path | None = None,
+        job_log_dir: str | Path | None = None,
     ) -> None:
         self.vault = vault or cred.Vault()
         self.store = store or sch.StateStore()
@@ -349,6 +366,11 @@ class App:
         self.cpu_work_root = Path(cpu_work_root) if cpu_work_root else config_root / "work"
         self.keep_workdir = bool(keep_workdir)
         self.uploads = uploads or upload_store.UploadStore(config_root / "uploads")
+        # 日志根目录用于 /api/logs 读取；任务日志必须显式开启，避免测试/库调用
+        # 往真实 home 目录写文件。
+        self.log_dir = Path(log_dir).expanduser() if log_dir else logging_setup.default_log_dir()
+        self.job_log_dir = Path(job_log_dir).expanduser() if job_log_dir else None
+        self.job_log_max_bytes = logging_setup.MAX_JOB_LOG_BYTES
 
         self._token_for = token_for or self._default_token_for
         self._run_code = run_code or self._default_run_code
@@ -434,7 +456,13 @@ class App:
     # —— 审计 ——
 
     def audit(self, event: str, **fields: Any) -> None:
-        """一行一个事件，追加写。审计失败不能影响主流程。"""
+        """一行一个事件，追加写；同一事件也镜像到结构化日志。
+
+        审计文件是安全事实（测试与运维依赖它的格式），结构化日志用于和
+        `request_id`、任务生命周期、访问日志放在同一条时间线上排查。
+        审计失败不能影响主流程。
+        """
+        LOG.info(event, extra=logging_setup.make_extra(**{"event": event, **fields}))
         try:
             AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(AUDIT_PATH.parent, 0o700)
@@ -442,8 +470,10 @@ class App:
             fd = os.open(AUDIT_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("audit write failed", extra={
+                "event": "audit_error", "error": f"{type(exc).__name__}: {exc}",
+                "audit_event": event})
 
     # —— 登录限速 ——
 
@@ -551,7 +581,7 @@ class App:
             "now": now,
             "accounts": rows,
             "chosen": chosen.slug if chosen else None,
-            "jobs": self.store.jobs(limit=40),
+            "jobs": self._with_job_logs(self.store.jobs(limit=40)),
             "leases": self.leases.list(),
             "cpu": {
                 "workers": self.cpu_workers,
@@ -787,6 +817,8 @@ class App:
         if self._worker and self._worker.is_alive():
             return
         self._stop.clear()
+        LOG.info("workers starting", extra=logging_setup.make_extra(
+            event="worker_start", cpu_workers=self.cpu_workers))
         # 先恢复 lease（重启 keepalive + probe），再让 GPU worker 开始挑号，
         # 否则调度器会短暂地看到一个"空闲"的账号。
         try:
@@ -805,6 +837,7 @@ class App:
 
     def stop_worker(self) -> None:
         self._stop.set()
+        LOG.info("workers stopping", extra=logging_setup.make_extra(event="worker_stop"))
         try:
             self.leases.shutdown()
         except Exception:  # noqa: BLE001
@@ -839,9 +872,13 @@ class App:
 
     def _run_job_safely(self, job_id: str) -> None:
         """worker 线程不能因为一次 state 写失败/意外异常就永久退出。"""
+        logging_setup.clear_context()
+        logging_setup.bind_context(job=job_id)
         try:
             self._execute(job_id)
         except Exception as exc:  # noqa: BLE001
+            LOG.exception("job worker crashed", extra=logging_setup.make_extra(
+                event="job_error", job=job_id))
             try:
                 self.store.update_job(
                     job_id, status="failed", finished=time.time(),
@@ -851,6 +888,8 @@ class App:
             self.audit("worker_error", job=job_id,
                        error=_scrub(f"{type(exc).__name__}: {exc}"[:300]))
             self._cleanup_tracking(job_id)
+        finally:
+            logging_setup.clear_context()
 
     def pending(self) -> int:
         with self._lock:
@@ -963,8 +1002,13 @@ class App:
         try:
             src, name = self._source_payload(job)
         except Exception as exc:  # noqa: BLE001 - 源不存在是本地失败，不碰账号
+            error = _scrub(str(exc)[:300])
             self.store.update_job(job_id, status="failed", finished=time.time(),
-                                  error=_scrub(str(exc)[:300]))
+                                  error=error)
+            self._write_job_log(job, status="failed", error=error)
+            LOG.warning("job source unavailable", extra=logging_setup.make_extra(
+                event="job_finish", job=job_id, device="gpu", status="failed",
+                error=error))
             self._cleanup_tracking(job_id)
             return
 
@@ -975,8 +1019,13 @@ class App:
 
         if not chosen:
             reasons = "；".join(f"{r['slug']}: {r['reason']}" for r in rows) or "没有任何账号"
+            error = f"没有可用账号 —— {reasons}"
             self.store.update_job(job_id, status="no_account", finished=now,
-                                  error=f"没有可用账号 —— {reasons}", candidates=rows)
+                                  error=error, candidates=rows)
+            self._write_job_log(job, status="no_account", error=error)
+            LOG.warning("job has no available account", extra=logging_setup.make_extra(
+                event="job_finish", job=job_id, device="gpu", status="no_account",
+                error=error, candidates=[r["slug"] for r in rows]))
             self._cleanup_tracking(job_id)
             return
 
@@ -996,9 +1045,14 @@ class App:
                 self._holders[chosen.slug] = job_id
         if cancelled_early:
             self._mark_cancelled(job_id)
+            self._write_job_log(job, status="cancelled", error="cancelled before start")
+            LOG.info("job cancelled before start", extra=logging_setup.make_extra(
+                event="job_finish", job=job_id, device="gpu", status="cancelled"))
             self._cleanup_tracking(job_id)
             return
         if requeued:
+            LOG.debug("job requeued due to account contention", extra=logging_setup.make_extra(
+                event="job_requeue", job=job_id, device="gpu", account=chosen.slug))
             self._stop.wait(0.5)
             return
 
@@ -1011,12 +1065,18 @@ class App:
                 self._holders.pop(chosen.slug, None)
             self._cleanup_tracking(job_id)
             raise
+        LOG.info("job started", extra=logging_setup.make_extra(
+            event="job_start", job=job_id, device="gpu", account=chosen.slug,
+            accelerator=self.accelerator, timeout_s=self._effective_timeout(job, self.job_timeout)))
+        job["account"] = chosen.slug
+        job["started"] = now
         # 极小窗口：上一步刚占住号，用户就取消了。这里在取 token/申请 runtime 前
         # 再确认一次，避免“已取消却仍去烧配额”。
         if self._is_cancelled(job_id):
             with self._lock:
                 self._holders.pop(chosen.slug, None)
             self._mark_cancelled(job_id)
+            self._write_job_log(job, status="cancelled", error="cancelled before runtime allocation")
             self._cleanup_tracking(job_id)
             return
         out_path = f"/tmp/{job_id}.json"
@@ -1024,6 +1084,7 @@ class App:
         rc: int | None = None
         tail = ""
         duration = None
+        result: dict[str, Any] | None = None
         try:
             token = self._token_for(chosen.slug)
             import remote_runner
@@ -1043,7 +1104,26 @@ class App:
             if parsed["artifact"] is not None:
                 artifact_path, artifact_size = self._write_artifact(job_id, job, parsed["artifact"])
 
-            if self._is_cancelled(job_id):
+            cancelled = self._is_cancelled(job_id)
+            stderr_hint = (result.get("stderr") or "").strip().splitlines()
+            if cancelled:
+                status = "cancelled"
+                error = None
+            elif rc == 0:
+                status = "ok"
+                error = None
+            else:
+                status = "failed"
+                error = _scrub(stderr_hint[-1][:300] if stderr_hint else f"rc={rc}")
+            self._write_job_log(job, status=status, rc=rc, duration_s=duration,
+                                result=result, error=error)
+            LOG.log(logging.INFO if status == "ok" else logging.WARNING,
+                    "job finished", extra=logging_setup.make_extra(
+                        event="job_finish", job=job_id, device="gpu", status=status,
+                        account=chosen.slug, rc=rc, duration_s=duration,
+                        artifact_size=artifact_size, error=error))
+
+            if cancelled:
                 chosen.last_used = time.time()
                 self.store.update(chosen)
                 self._mark_cancelled(job_id, rc=rc, tail=tail, duration_s=duration,
@@ -1051,7 +1131,6 @@ class App:
                                      artifact_size=artifact_size)
             else:
                 ok = rc == 0
-                stderr_hint = (result.get("stderr") or "").strip().splitlines()
                 if ok:
                     sch.on_success(chosen)
                 else:
@@ -1062,19 +1141,29 @@ class App:
                     finished=time.time(), tail=tail, duration_s=duration,
                     artifact=str(artifact_path) if artifact_path else None,
                     artifact_size=artifact_size,
-                    error=None if ok else _scrub(
-                        stderr_hint[-1][:300] if stderr_hint else f"rc={rc}"))
+                    error=None if ok else error)
         except Exception as exc:  # noqa: BLE001 — 任何异常都要把号放回池子并记失败
             if self._is_cancelled(job_id):
                 chosen.last_used = time.time()
                 self.store.update(chosen)
                 self._mark_cancelled(job_id, rc=rc, tail=tail, duration_s=duration)
+                self._write_job_log(job, status="cancelled", rc=rc,
+                                    duration_s=duration, result=result,
+                                    error=f"{type(exc).__name__}: {exc}")
+                LOG.info("job cancelled during execution", extra=logging_setup.make_extra(
+                    event="job_finish", job=job_id, device="gpu", status="cancelled",
+                    account=chosen.slug, rc=rc, duration_s=duration))
             else:
+                error = _scrub(f"{type(exc).__name__}: {exc}"[:300])
                 sch.on_failure(chosen, f"{type(exc).__name__}: {exc}")
                 self.store.update(chosen)
                 self.store.update_job(job_id, status="failed", finished=time.time(), exit_code=rc,
-                                      error=_scrub(f"{type(exc).__name__}: {exc}"[:300]),
-                                      tail=tail, duration_s=duration)
+                                      error=error, tail=tail, duration_s=duration)
+                self._write_job_log(job, status="failed", rc=rc, duration_s=duration,
+                                    result=result, error=error)
+                LOG.error("job failed", extra=logging_setup.make_extra(
+                    event="job_finish", job=job_id, device="gpu", status="failed",
+                    account=chosen.slug, rc=rc, duration_s=duration, error=error))
         finally:
             with self._lock:
                 self._holders.pop(chosen.slug, None)
@@ -1091,8 +1180,13 @@ class App:
         try:
             src, _name = self._source_payload(job)
         except Exception as exc:  # noqa: BLE001 - 源不存在就是本地失败
+            error = _scrub(str(exc)[:300])
             self.store.update_job(job_id, status="failed", finished=time.time(),
-                                  error=_scrub(str(exc)[:300]))
+                                  error=error)
+            self._write_job_log(job, status="failed", error=error)
+            LOG.warning("job source unavailable", extra=logging_setup.make_extra(
+                event="job_finish", job=job_id, device="cpu", status="failed",
+                error=error))
             self._cleanup_tracking(job_id)
             return
 
@@ -1104,6 +1198,9 @@ class App:
                 self._cpu_running.add(job_id)
         if cancelled_early:
             self._mark_cancelled(job_id)
+            self._write_job_log(job, status="cancelled", error="cancelled before start")
+            LOG.info("job cancelled before start", extra=logging_setup.make_extra(
+                event="job_finish", job=job_id, device="cpu", status="cancelled"))
             self._cleanup_tracking(job_id)
             return
 
@@ -1111,10 +1208,14 @@ class App:
         self.store.update_job(job_id, status="running", started=started,
                               executor="local", account=None, accelerator=None)
         timeout = self._effective_timeout(job, min(self.job_timeout, self.cpu_timeout))
+        LOG.info("job started", extra=logging_setup.make_extra(
+            event="job_start", job=job_id, device="cpu", timeout_s=timeout))
+        job["started"] = started
         workdir = None
         rc: int | None = None
         tail = ""
         duration = None
+        result: dict[str, Any] | None = None
         try:
             import cpu_runner
 
@@ -1144,34 +1245,66 @@ class App:
             if parsed["artifact"] is not None:
                 artifact_file, artifact_size = self._write_artifact(job_id, job, parsed["artifact"])
 
-            if self._is_cancelled(job_id):
+            cancelled = self._is_cancelled(job_id)
+            timed_out = bool(result.get("timed_out"))
+            stderr_hint = (result.get("stderr") or "").strip().splitlines()
+            if cancelled:
+                status = "cancelled"
+                error = None
+            elif timed_out:
+                status = "failed"
+                error = f"超时 {timeout}s（已强制终止进程组）"
+            elif rc == 0:
+                status = "ok"
+                error = None
+            else:
+                status = "failed"
+                error = _scrub(stderr_hint[-1][:300] if stderr_hint else f"rc={rc}")
+            self._write_job_log(job, status=status, rc=rc, duration_s=duration,
+                                result=result, error=error)
+            LOG.log(logging.INFO if status == "ok" else logging.WARNING,
+                    "job finished", extra=logging_setup.make_extra(
+                        event="job_finish", job=job_id, device="cpu", status=status,
+                        rc=rc, duration_s=duration, timed_out=timed_out,
+                        artifact_size=artifact_size, error=error))
+
+            if cancelled:
                 self._mark_cancelled(job_id, rc=rc, tail=tail, duration_s=duration,
                                      artifact=str(artifact_file) if artifact_file else None,
                                      artifact_size=artifact_size)
-            elif result.get("timed_out"):
+            elif timed_out:
                 self.store.update_job(
                     job_id, status="failed", exit_code=rc, finished=time.time(),
                     tail=tail, duration_s=duration, timed_out=True,
                     artifact=str(artifact_file) if artifact_file else None,
-                    artifact_size=artifact_size,
-                    error=f"超时 {timeout}s（已强制终止进程组）")
+                    artifact_size=artifact_size, error=error)
             else:
                 ok = rc == 0
-                stderr_hint = (result.get("stderr") or "").strip().splitlines()
                 self.store.update_job(
                     job_id, status="ok" if ok else "failed", exit_code=rc,
                     finished=time.time(), tail=tail, duration_s=duration,
                     artifact=str(artifact_file) if artifact_file else None,
                     artifact_size=artifact_size, timed_out=False,
-                    error=None if ok else _scrub(
-                        stderr_hint[-1][:300] if stderr_hint else f"rc={rc}"))
+                    error=None if ok else error)
         except Exception as exc:  # noqa: BLE001
             if self._is_cancelled(job_id):
                 self._mark_cancelled(job_id, rc=rc, tail=tail, duration_s=duration)
+                self._write_job_log(job, status="cancelled", rc=rc,
+                                    duration_s=duration, result=result,
+                                    error=f"{type(exc).__name__}: {exc}")
+                LOG.info("job cancelled during execution", extra=logging_setup.make_extra(
+                    event="job_finish", job=job_id, device="cpu", status="cancelled",
+                    rc=rc, duration_s=duration))
             else:
+                error = _scrub(f"{type(exc).__name__}: {exc}"[:300])
                 self.store.update_job(job_id, status="failed", finished=time.time(),
                                       exit_code=rc, tail=tail, duration_s=duration,
-                                      error=_scrub(f"{type(exc).__name__}: {exc}"[:300]))
+                                      error=error)
+                self._write_job_log(job, status="failed", rc=rc, duration_s=duration,
+                                    result=result, error=error)
+                LOG.error("job failed", extra=logging_setup.make_extra(
+                    event="job_finish", job=job_id, device="cpu", status="failed",
+                    rc=rc, duration_s=duration, error=error))
         finally:
             with self._lock:
                 self._cpu_running.discard(job_id)
@@ -1193,6 +1326,8 @@ class App:
         status = job.get("status")
         if status in TERMINAL_STATUSES:
             raise ConflictError(f"任务已结束（{status}），不能取消", "job_finished")
+        LOG.info("job cancel requested", extra=logging_setup.make_extra(
+            event="job_cancel", job=job_id, device=sch.job_device(job), status=status))
 
         with self._lock:
             self._cancel_requested.add(job_id)
@@ -1207,6 +1342,8 @@ class App:
             self.store.update_job(job_id, status="cancelled", finished=time.time(),
                                   cancel_requested=True, cancel_reason="user",
                                   duration_s=None)
+            self._write_job_log(job, status="cancelled",
+                                error="cancelled while queued; code never executed")
             # 如果 worker 已经抢先从队列拿走，保留 cancel 标记，让它在开始执行前
             # 看到终态并自行清理；否则这里安全清理。
             if was_queued:
@@ -1221,6 +1358,10 @@ class App:
 
         with self._lock:
             proc = self._procs.get(job_id)
+            # worker 还持有这个任务时，终态必须由 worker 写：它手上有真实的
+            # rc/tail/产物。这里抢先写 cancelled 会把 exit_code 丢成 None，
+            # 轮询线程就可能看到“cancelled 但没有退出码”的半成品。
+            worker_owns = job_id in self._cpu_running
         if proc is not None:
             try:
                 import cpu_runner
@@ -1228,6 +1369,9 @@ class App:
                 cpu_runner.terminate_group(proc)
             except Exception:  # noqa: BLE001
                 pass
+        if worker_owns:
+            return {"id": job_id, "status": "cancelled"}
+        # 进程重启后遗留的 running 状态没有 worker 收尾，这里直接落终态。
         self._mark_cancelled(job_id)
         return {"id": job_id, "status": "cancelled"}
 
@@ -1255,6 +1399,7 @@ class App:
             out["candidates"] = out.get("candidates") or []
         else:
             out["candidates"] = []
+        out["log"] = self._job_log_meta(job_id)
         return out
 
     def job_list(self, *, limit: int = 20, device: str | None = None,
@@ -1267,7 +1412,7 @@ class App:
         if status is not None and status not in valid_status:
             raise ApiError("status 不合法", "bad_query")
         rows = self.store.jobs(limit=sch.MAX_JOBS, device=device, status=status)
-        return {"jobs": rows[:limit], "total": len(rows)}
+        return {"jobs": self._with_job_logs(rows[:limit]), "total": len(rows)}
 
     @staticmethod
     def _artifact_meta(raw: Any) -> dict[str, Any] | None:
@@ -1305,6 +1450,89 @@ class App:
         if len(data) > MAX_ARTIFACT_BYTES:
             raise NotFoundError("产物超过大小上限", "artifact_gone")
         return path.name, data
+
+    # —— 日志 ——
+
+    @staticmethod
+    def _job_source_label(job: dict[str, Any]) -> str:
+        source = job.get("source") or {}
+        if source.get("kind") == "upload":
+            return f"upload:{source.get('filename') or source.get('upload_id') or '?'}"
+        return f"script:{source.get('name') or job.get('script') or '?'}"
+
+    def _job_log_meta(self, job_id: str) -> dict[str, Any] | None:
+        return logging_setup.job_log_meta(self.job_log_dir, job_id)
+
+    def _with_job_logs(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out = []
+        for row in rows:
+            item = dict(row)
+            meta = self._job_log_meta(str(item.get("id") or ""))
+            if meta:
+                item["log"] = meta
+            out.append(item)
+        return out
+
+    def _write_job_log(self, job: dict[str, Any], *, status: str,
+                       rc: int | None = None, duration_s: float | None = None,
+                       result: dict[str, Any] | None = None,
+                       error: str | None = None) -> dict[str, Any] | None:
+        """把一次任务的完整输出落盘；失败只记告警，绝不影响任务结果。"""
+        if not self.job_log_dir:
+            return None
+        device = sch.job_device(job)
+        header = {
+            "job": job.get("id"),
+            "device": device,
+            "source": self._job_source_label(job),
+            "account": job.get("account") or ("local" if device == "cpu" else None),
+            "argv": " ".join(str(a) for a in (job.get("argv") or [])),
+            "timeout_s": job.get("timeout_s"),
+            "status": status,
+            "exit_code": rc,
+            "duration_s": duration_s,
+            "started": job.get("started"),
+            "finished": job.get("finished") or time.time(),
+        }
+        try:
+            meta = logging_setup.write_job_log(
+                self.job_log_dir, str(job["id"]), header=header,
+                stdout=str((result or {}).get("stdout") or ""),
+                stderr=str((result or {}).get("stderr") or ""),
+                error=error, max_bytes=self.job_log_max_bytes)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("job log write failed", extra=logging_setup.make_extra(
+                event="job_log_error", job=str(job.get("id")),
+                error=f"{type(exc).__name__}: {exc}"))
+            return None
+        return meta
+
+    def job_log_file(self, job_id: str) -> tuple[str, bytes]:
+        if not self.store.find_job(job_id):
+            raise NotFoundError(f"没有这个任务：{job_id}", "unknown_job")
+        data = logging_setup.read_job_log(self.job_log_dir, job_id)
+        if data is None:
+            raise NotFoundError(f"任务 {job_id} 没有日志", "no_job_log")
+        return f"{job_id}.log", data
+
+    def logs_snapshot(self, *, limit: int = 200, level: str | None = None,
+                      query: str | None = None) -> dict[str, Any]:
+        paths = logging_setup.active_log_paths(self.log_dir)
+        entries = logging_setup.read_entries_many(
+            paths, limit=limit, level=level, query=query)
+        return {
+            "entries": entries,
+            "files": logging_setup.list_files(self.log_dir),
+            "limit": limit,
+            "level": level,
+        }
+
+    def read_log_file(self, name: str) -> tuple[str, bytes, bool]:
+        got = logging_setup.read_file(self.log_dir, name)
+        if got is None:
+            raise NotFoundError("没有这个日志文件", "no_log_file")
+        data, truncated = got
+        return name, data, truncated
 
     # —— 上传 ——
 
@@ -1388,10 +1616,48 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 20                 # 防 slowloris：连接不许一直吊着
     _pending_cookie: str | None = None
     _head_only = False
+    _status_code = 0
+    _request_started = 0.0
 
     # 路由：(方法, 编译后的正则, 处理函数名)
-    def log_message(self, fmt: str, *args: Any) -> None:  # 静音默认访问日志
-        sys.stderr.write(f"[admin] {self.address_string()} {fmt % args}\n")
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: D401
+        """默认访问日志静音；统一由 `_log_access()` 写结构化日志。"""
+        return
+
+    def log_error(self, fmt: str, *args: Any) -> None:
+        LOG.warning("http protocol error", extra=logging_setup.make_extra(
+            event="http_error", detail=fmt % args, ip=self.client_address[0]))
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        # 记录状态码供访问日志使用；BaseHTTPRequestHandler 的默认实现会调用
+        # log_request()，而 log_message() 已被静音。
+        self._status_code = int(code)
+        super().send_response(code, message)
+
+    def _log_access(self, method: str, path: str, query: dict[str, list[str]],
+                    started: float) -> None:
+        try:
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            safe_query: dict[str, Any] = {}
+            for key, values in (query or {}).items():
+                if re.search(r"(?i)(token|secret|passw|code|state|cookie)", key):
+                    safe_query[key] = "[redacted]"
+                else:
+                    safe_query[key] = values
+            LOG.info("%s %s -> %s", method, path, self._status_code,
+                     extra=logging_setup.make_extra(
+                         event="http_access",
+                         method=self.command or method,
+                         path=path,
+                         status=self._status_code,
+                         duration_ms=duration_ms,
+                         ip=self.client_ip(),
+                         request_id=self._request_id(),
+                         user_agent=(self.headers.get("User-Agent") or "")[:160],
+                         query=safe_query or None,
+                         content_length=self.headers.get("Content-Length")))
+        except Exception:  # noqa: BLE001 — 访问日志失败不能影响响应
+            pass
 
     # —— 工具 ——
 
@@ -1626,10 +1892,20 @@ class Handler(BaseHTTPRequestHandler):
         self._head_only = False
         self._body_done = True
         self._pending_cookie = None
+        self._status_code = 0
+        self._request_started = time.perf_counter()
+        logging_setup.clear_context()
+        logging_setup.bind_context(request_id=self._rid)
         self.close_connection = True
-        return self._json_error(405, "method_not_allowed",
-                                f"不支持的方法：{self.command}",
-                                {"Allow": "GET, POST, DELETE"})
+        try:
+            return self._json_error(405, "method_not_allowed",
+                                    f"不支持的方法：{self.command}",
+                                    {"Allow": "GET, POST, DELETE"})
+        finally:
+            parsed = urlparse(self.path)
+            self._log_access(self.command, parsed.path,
+                             parse_qs(parsed.query), self._request_started)
+            logging_setup.clear_context()
 
     @staticmethod
     def _query_int(query: dict[str, list[str]], name: str, default: int,
@@ -1649,6 +1925,10 @@ class Handler(BaseHTTPRequestHandler):
         self._rid = uuid.uuid4().hex[:8]
         self._body_done = False
         self._pending_cookie = None
+        self._status_code = 0
+        self._request_started = time.perf_counter()
+        logging_setup.clear_context()
+        logging_setup.bind_context(request_id=self._rid)
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -1697,6 +1977,27 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/overview":
                 return self._json(200, self.app.overview())
 
+            # —— 日志 ——
+            if method == "GET" and path == "/api/logs":
+                limit = self._query_int(query, "limit", 200, 1, 1000)
+                level = (query.get("level") or [""])[0].strip().upper()
+                if level and level not in logging_setup.LEVELS:
+                    raise ApiError(f"level 只能是 {'/'.join(logging_setup.LEVELS)}",
+                                   "bad_level")
+                keyword = (query.get("q") or [""])[0][:200]
+                return self._json(200, self.app.logs_snapshot(
+                    limit=limit, level=level or None, query=keyword or None))
+            if method == "GET" and path == "/api/logs/download":
+                name = (query.get("file") or [""])[0]
+                name, data, truncated = self.app.read_log_file(name)
+                headers = {
+                    "Content-Type": "application/x-ndjson; charset=utf-8",
+                    "Content-Disposition": f'attachment; filename="{name}"',
+                }
+                if truncated:
+                    headers["X-Log-Truncated"] = "1"
+                return self._bytes(200, data, headers)
+
             # —— 执行端租约 ——
             if method == "GET" and path == "/api/leases":
                 return self._json(200, {"leases": self.app.leases.list(),
@@ -1735,6 +2036,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.auth.revoke(session)
                 return self._json(200, {"ok": True},
                                   {"Set-Cookie": f"{SESSION_COOKIE}=; {self._cookie_attrs().replace(f'Max-Age={SESSION_TTL_S}', 'Max-Age=0')}"})
+            if method == "POST" and path == "/api/password":
+                return self._change_password()
             if method == "POST" and path == "/api/oauth/start":
                 return self._json(200, self.app.oauth_start())
             if method == "POST" and path == "/api/oauth/finish":
@@ -1813,6 +2116,13 @@ class Handler(BaseHTTPRequestHandler):
                     "Content-Type": "application/octet-stream",
                     "Content-Disposition": f'attachment; filename="{name}"',
                 })
+            m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/log", path)
+            if m and method == "GET":
+                name, data = self.app.job_log_file(m.group(1))
+                return self._bytes(200, data, {
+                    "Content-Type": "text/plain; charset=utf-8",
+                    "Content-Disposition": f'attachment; filename="{name}"',
+                })
             m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/cancel", path)
             if m and method == "POST":
                 out = self.app.cancel_job(m.group(1))
@@ -1873,12 +2183,17 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             return self._json_error(400, _error_code_for(exc), str(exc))
         except Exception as exc:  # noqa: BLE001
+            LOG.exception("unhandled request error", extra=logging_setup.make_extra(
+                event="server_error", request_id=self._request_id(), path=path,
+                ip=self.client_ip(), error=f"{type(exc).__name__}: {exc}"[:500]))
             self.app.audit("server_error", request_id=self._request_id(), path=path,
                            error=f"{type(exc).__name__}: {exc}"[:500], ip=self.client_ip())
             return self._json_error(500, "internal", "服务器内部错误，请把 request_id 提供给管理员")
         finally:
             # 成功路径也可能没读 body，不排空就会污染同一条 keep-alive 连接。
             self._finish_body()
+            self._log_access(method, path, query, self._request_started)
+            logging_setup.clear_context()
 
     def _cookie_attrs(self) -> str:
         secure = "; Secure" if self.is_secure() else ""
@@ -1912,6 +2227,36 @@ class Handler(BaseHTTPRequestHandler):
             return self._json_error(401, "bad_password", "口令不对")
         self.app.note_login(ip, True)
         self.app.audit("login_ok", ip=ip)
+        cookie = f"{SESSION_COOKIE}={self.app.auth.issue()}; {self._cookie_attrs()}"
+        return self._json(200, {"ok": True}, {"Set-Cookie": cookie})
+
+    def _change_password(self) -> None:
+        """登录后改口令：先验旧口令，再写新哈希。
+
+        `Auth.set_password()` 会轮换会话签名密钥，所以成功后**所有**旧 Cookie
+        （包括当前这条）都会失效。这里给当前会话补发一条新 Cookie，避免管理员
+        改完口令立刻被踢回登录页；其他设备/标签页则按预期下线。
+        """
+        body = self._body()
+        current = body.get("current_password")
+        new = body.get("new_password")
+        if not isinstance(current, str) or not isinstance(new, str):
+            raise ApiError("current_password / new_password 必须是字符串", "bad_request")
+        if not self.app.auth.has_password():
+            return self._json_error(409, "password_not_set",
+                                    "还没有设置口令，先在服务器上跑 --set-password")
+        # 故意不用 401：前端把 401 当作会话失效会弹回登录框，而这里只是旧口令填错。
+        if not self.app.auth.verify_password(current):
+            self.app.audit("password_change_fail", ip=self.client_ip())
+            return self._json_error(403, "wrong_password", "当前口令不对")
+        if len(new) < MIN_PASSWORD_LEN:
+            raise ApiError(f"新口令至少 {MIN_PASSWORD_LEN} 位", "password_too_short")
+        if len(new) > MAX_PASSWORD_LEN:
+            raise ApiError(f"新口令最多 {MAX_PASSWORD_LEN} 位", "password_too_long")
+        if new == current:
+            raise ApiError("新口令不能与当前口令相同", "password_unchanged")
+        self.app.auth.set_password(new)
+        self.app.audit("password_change", ip=self.client_ip())
         cookie = f"{SESSION_COOKIE}={self.app.auth.issue()}; {self._cookie_attrs()}"
         return self._json(200, {"ok": True}, {"Set-Cookie": cookie})
 
@@ -1976,6 +2321,17 @@ def main(argv: list[str] | None = None) -> int:
                     help="信任 CF-Connecting-IP / X-Forwarded-For（挂在 Cloudflare 后面时开）")
     ap.add_argument("--secure-cookie", action="store_true",
                     help="强制 Secure Cookie（HTTPS 上或代理没传 X-Forwarded-Proto 时用）")
+    ap.add_argument("--log-dir", default=os.environ.get("COLAB_LAB_LOG_DIR") or None,
+                    help=f"结构化日志目录（默认 {logging_setup.default_log_dir()}）")
+    ap.add_argument("--log-level", default=os.environ.get("COLAB_LAB_LOG_LEVEL")
+                    or logging_setup.DEFAULT_LEVEL,
+                    help="日志级别 DEBUG/INFO/WARNING/ERROR（默认 INFO）")
+    ap.add_argument("--log-no-console", action="store_true",
+                    help="不往 stderr 打日志（后台/守护进程用，文件日志不受影响）")
+    ap.add_argument("--log-max-bytes", type=int, default=None,
+                    help=f"单个日志文件上限（默认 {logging_setup.DEFAULT_MAX_BYTES}）")
+    ap.add_argument("--log-backups", type=int, default=None,
+                    help=f"轮转保留份数（默认 {logging_setup.DEFAULT_BACKUPS}）")
     ap.add_argument("--set-password", action="store_true", help="设置/重置管理员口令")
     ap.add_argument("--import-legacy", metavar="SLUG", default=None,
                     help="把单账号时代的 colab/oauth 条目导入为具名账号")
@@ -2035,6 +2391,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"警告：relay token 文件不存在：{token_path}", file=sys.stderr)
 
+    log_dir = (Path(args.log_dir).expanduser() if args.log_dir
+               else logging_setup.default_log_dir())
+    try:
+        logging_setup.configure(
+            "admin", log_dir=log_dir, level=args.log_level,
+            console=False if args.log_no_console else None,
+            max_bytes=args.log_max_bytes, backups=args.log_backups)
+    except (OSError, ValueError) as exc:
+        print(f"日志配置失败：{exc}", file=sys.stderr)
+        return 2
+
     app = App(vault=vault, min_interval_s=args.min_interval,
               job_timeout=args.job_timeout, accelerator=args.accelerator,
               cpu_workers=args.cpu_workers, cpu_timeout=args.cpu_timeout,
@@ -2053,7 +2420,8 @@ def main(argv: list[str] | None = None) -> int:
               bridge_bin=args.bridge_bin,
               bridge_url=bridge_url,
               relay_token=relay_token,
-              relay_token_file=args.relay_token_file)
+              relay_token_file=args.relay_token_file,
+              log_dir=log_dir, job_log_dir=log_dir / "jobs")
     if not app.auth.has_password():
         print("还没有管理员口令：先跑 `python3 harness/admin_app.py --set-password`")
         return 2
@@ -2077,11 +2445,18 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
     if not app.relay_token:
         print("警告：没有 relay token，创建执行端租约会被拒绝", file=sys.stderr)
+    LOG.info("admin started", extra=logging_setup.make_extra(
+        event="startup", host=args.host, port=args.port,
+        cpu_workers=app.cpu_workers, accelerator=app.accelerator,
+        upload_enabled=app.allow_upload, lease_accelerator=app.lease_config.display_accelerator,
+        log_dir=str(log_dir), log_level=args.log_level,
+        trust_proxy=args.trust_proxy, secure_cookie=args.secure_cookie))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n退出")
     finally:
+        LOG.info("admin stopped", extra=logging_setup.make_extra(event="shutdown"))
         app.stop_worker()
         httpd.server_close()
     return 0

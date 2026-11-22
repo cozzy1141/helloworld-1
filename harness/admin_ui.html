@@ -211,6 +211,8 @@
   <button data-tab="accounts" class="on">账号</button>
   <button data-tab="schedule">调度</button>
   <button data-tab="jobs">任务</button>
+  <button data-tab="logs">日志</button>
+  <button data-tab="settings">设置</button>
 </nav>
 
 <main>
@@ -303,10 +305,63 @@
       <h2>最近任务</h2>
       <table>
         <thead><tr>
-          <th scope="col">任务</th><th scope="col">来源</th><th scope="col">设备</th><th scope="col">状态</th><th scope="col">执行位置</th><th scope="col">耗时</th><th scope="col">rc</th><th scope="col">产物</th><th scope="col">操作</th>
+          <th scope="col">任务</th><th scope="col">来源</th><th scope="col">设备</th><th scope="col">状态</th><th scope="col">执行位置</th><th scope="col">耗时</th><th scope="col">rc</th><th scope="col">下载</th><th scope="col">操作</th>
         </tr></thead>
         <tbody id="jobRows"><tr><td colspan="9" class="hint">加载中…</td></tr></tbody>
       </table>
+    </div>
+  </section>
+
+  <!-- 日志 -->
+  <section id="tab-logs">
+    <div class="card">
+      <h2>运行日志</h2>
+      <div class="row">
+        <select id="logLevel" aria-label="日志级别">
+          <option value="">全部级别</option>
+          <option value="DEBUG">DEBUG</option>
+          <option value="INFO">INFO</option>
+          <option value="WARNING">WARNING</option>
+          <option value="ERROR">ERROR</option>
+        </select>
+        <input id="logQuery" placeholder="搜索 event / job / request_id / 文本" size="38"
+               aria-label="搜索日志">
+        <button class="act" id="logRefresh" type="button">刷新</button>
+        <span class="hint" id="logSummary">—</span>
+      </div>
+      <div class="hint" id="logFiles" style="margin-top:8px"></div>
+      <table style="margin-top:10px">
+        <thead><tr>
+          <th scope="col">时间</th><th scope="col">级别</th><th scope="col">组件</th>
+          <th scope="col">事件</th><th scope="col">消息</th><th scope="col">字段</th>
+        </tr></thead>
+        <tbody id="logRows"><tr><td colspan="6" class="hint">切到本页后自动加载…</td></tr></tbody>
+      </table>
+      <div class="hint" style="margin-top:8px">
+        每个任务的完整 stdout/stderr 在任务行的「日志」链接里（<code>/api/jobs/&lt;id&gt;/log</code>）。
+        敏感字段写入前已脱敏；文件按大小轮转，任务日志默认 2 MiB 截断。
+      </div>
+    </div>
+  </section>
+
+  <!-- 设置 -->
+  <section id="tab-settings">
+    <div class="card">
+      <h2>修改管理员口令</h2>
+      <form id="pwForm" class="row" style="margin:0">
+        <input id="pwCurrent" type="password" placeholder="当前口令" aria-label="当前口令"
+               autocomplete="current-password" size="24">
+        <input id="pwNew" type="password" placeholder="新口令（至少 12 位）" aria-label="新口令"
+               autocomplete="new-password" size="24">
+        <input id="pwConfirm" type="password" placeholder="再输一遍新口令" aria-label="确认新口令"
+               autocomplete="new-password" size="24">
+        <button class="act primary" id="changePw" type="submit">修改口令</button>
+      </form>
+      <div class="hint err" id="pwErr" style="margin-top:8px" aria-live="polite"></div>
+      <div class="hint" style="margin-top:8px">
+        口令以 scrypt 哈希存入凭证库，不落明文；修改后<b>其他已登录的浏览器/标签页会立即失效</b>，
+        当前页面会自动续上新会话。若运维维护了明文条目 <code>admin/web-password</code>，它会同步更新。
+      </div>
     </div>
   </section>
 </main>
@@ -315,7 +370,7 @@
 
 <script>
 const $ = (s) => document.querySelector(s);
-let state = { overview: null, authed: false, openJob: null };
+let state = { overview: null, authed: false, openJob: null, tab: 'accounts' };
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -435,6 +490,9 @@ function renderJobDetail(j) {
   ];
   let html = '<table><tbody>' + rows.map(([k, v]) =>
     `<tr><th style="width:160px">${esc(k)}</th><td class="mono">${esc(v)}</td></tr>`).join('') + '</tbody></table>';
+  if (j.log) {
+    html += `<div class="hint" style="margin-top:6px">完整日志：<a class="mono" href="${esc(j.log.url)}" download>下载 ${esc(j.id)}.log</a>（${Math.round((j.log.size || 0) / 1024 * 10) / 10} KiB）</div>`;
+  }
   if (j.error) html += `<div class="hint err" style="margin-top:6px">${esc(j.error)}</div>`;
   if (src.kind === 'upload' && src.sha256) html += `<div class="hint">上传 sha256：<span class="mono">${esc(src.sha256)}</span></div>`;
   if ((j.candidates || []).length) {
@@ -453,7 +511,10 @@ function renderJobs(ov) {
     const [label, cls] = STATUS_PILL[j.status] || [j.status, 'dim'];
     const open = state.openJob === j.id;
     const art = j.artifact
-      ? `<a class="mono" href="/api/jobs/${j.id}/artifact" download>下载</a>` : '—';
+      ? `<a class="mono" href="/api/jobs/${j.id}/artifact" download>产物</a>` : '';
+    const log = j.log
+      ? `<a class="mono" href="${esc(j.log.url)}" download>日志</a>` : '';
+    const downloads = [art, log].filter(Boolean).join(' · ') || '—';
     const cancel = ACTIVE_JOB.has(j.status)
       ? `<button class="act" data-cancel="${j.id}">取消</button>` : '';
     let html = `<tr>
@@ -464,12 +525,77 @@ function renderJobs(ov) {
       <td class="mono">${esc(j.account) || (j.device === 'cpu' ? '本地' : '—')}</td>
       <td class="hint">${dur(j.started, j.finished)}</td>
       <td class="mono">${j.exit_code === null || j.exit_code === undefined ? '—' : j.exit_code}</td>
-      <td>${art}</td>
+      <td>${downloads}</td>
       <td>${cancel}<button class="act" data-log="${j.id}">${open ? '收起' : '详情'}</button></td></tr>`;
     if (j.error) html += `<tr><td colspan="9" class="hint err">${esc(j.error)}</td></tr>`;
     if (open) html += `<tr><td colspan="9">${renderJobDetail(j)}</td></tr>`;
     return html;
   }).join('');
+}
+
+const LOG_STD = new Set(['v', 'ts', 'level', 'component', 'event', 'msg', 'thread']);
+const LOG_PILL = { DEBUG: 'dim', INFO: 'dim', WARNING: 'warn', ERROR: 'bad', CRITICAL: 'bad' };
+
+function fmtBytes(n) {
+  if (!n) return '0 B';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+  return (n / 1024 / 1024).toFixed(1) + ' MiB';
+}
+
+function logFieldText(row) {
+  const parts = [];
+  for (const [k, v] of Object.entries(row)) {
+    if (LOG_STD.has(k) || v === null || v === undefined || v === '') continue;
+    const val = typeof v === 'string' ? v : JSON.stringify(v);
+    parts.push(k + '=' + val);
+  }
+  return parts.join(' · ');
+}
+
+function renderLogs(data) {
+  $('#logSummary').textContent =
+    `${data.entries.length} 条 · 刷新于 ${new Date().toLocaleTimeString()}`;
+  const files = data.files || [];
+  $('#logFiles').innerHTML = files.length
+    ? '文件：' + files.map((f) =>
+        `<a class="mono" href="/api/logs/download?file=${encodeURIComponent(f.name)}" download>${esc(f.name)}</a> <span class="hint">${fmtBytes(f.size)}</span>`).join(' · ')
+    : '<span class="hint">还没有日志文件</span>';
+  const tb = $('#logRows');
+  if (!data.entries.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="hint">没有匹配的日志</td></tr>';
+    return;
+  }
+  tb.innerHTML = data.entries.map((r) => {
+    const time = r.ts ? new Date(r.ts).toLocaleTimeString() : '—';
+    const level = String(r.level || 'INFO');
+    const fields = logFieldText(r);
+    return `<tr>
+      <td class="hint" style="white-space:nowrap">${esc(time)}</td>
+      <td>${pill(level, LOG_PILL[level] || 'dim')}</td>
+      <td class="mono">${esc(r.component || '—')}</td>
+      <td class="mono">${esc(r.event || '—')}</td>
+      <td>${esc(r.msg || '')}</td>
+      <td class="hint mono" style="word-break:break-word">${esc(fields) || '—'}</td></tr>`;
+  }).join('');
+}
+
+let logLoading = false;
+async function refreshLogs() {
+  if (!state.authed || logLoading) return;
+  logLoading = true;
+  try {
+    const params = new URLSearchParams({ limit: '200' });
+    const level = $('#logLevel').value;
+    const q = $('#logQuery').value.trim();
+    if (level) params.set('level', level);
+    if (q) params.set('q', q);
+    renderLogs(await api('/api/logs?' + params.toString()));
+  } catch (e) {
+    if (e.message !== '未登录') $('#logSummary').textContent = '加载失败：' + e.message;
+  } finally {
+    logLoading = false;
+  }
 }
 
 function render(ov) {
@@ -513,6 +639,7 @@ async function refresh() {
   if (!state.authed) return;
   try { render(await api('/api/overview')); }
   catch (e) { if (e.message !== '未登录') $('#pollState').textContent = '刷新失败: ' + e.message; }
+  if (state.tab === 'logs') await refreshLogs();
 }
 
 // 轮询只起一次；登录发生在首次访问之后（boot 里 !authenticated 分支）时也要能起来。
@@ -550,9 +677,46 @@ $('#logoutBtn').addEventListener('click', async () => {
 });
 
 document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => {
+  state.tab = b.dataset.tab;
   document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
   document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + b.dataset.tab));
+  if (state.tab === 'logs') refreshLogs();
 }));
+
+$('#logRefresh').addEventListener('click', refreshLogs);
+$('#logLevel').addEventListener('change', refreshLogs);
+$('#logQuery').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); refreshLogs(); }
+});
+
+// 改口令。长度下限和服务端 MIN_PASSWORD_LEN 保持一致，这里只做即时提示；
+// 服务端仍会再校验一次（前端校验永远不能当安全边界）。
+const MIN_PW_LEN = 12;
+$('#pwForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const current = $('#pwCurrent').value;
+  const next = $('#pwNew').value;
+  const confirmPw = $('#pwConfirm').value;
+  const err = $('#pwErr');
+  err.textContent = '';
+  if (!current) { err.textContent = '请输入当前口令'; return; }
+  if (next.length < MIN_PW_LEN) { err.textContent = `新口令至少 ${MIN_PW_LEN} 位`; return; }
+  if (next !== confirmPw) { err.textContent = '两次输入的新口令不一致'; return; }
+  const btn = $('#changePw');
+  btn.disabled = true;
+  try {
+    await api('/api/password', {
+      method: 'POST',
+      body: { current_password: current, new_password: next },
+    });
+    $('#pwForm').reset();
+    toast('口令已修改；其他已登录会话已失效');
+  } catch (ex) {
+    err.textContent = ex.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 // 账号操作
 $('#accountRows').addEventListener('click', async (e) => {

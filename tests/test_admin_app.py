@@ -33,6 +33,8 @@ class AdminHTTPTest(unittest.TestCase):
         base = Path(self._tmp.name)
         self.vault = cred.Vault.init(path=base / "vault.json", key_path=base / "master.key")
         self.store = sch.StateStore(base / "state.json")
+        self.log_dir = base / "logs"
+        self.job_log_dir = self.log_dir / "jobs"
 
         self.run_calls: list[dict] = []
         self.run_result = {"stdout": "__PI_EXIT__ 0\n", "stderr": "", "exit_code": 0}
@@ -47,7 +49,9 @@ class AdminHTTPTest(unittest.TestCase):
             run_code=fake_run_code,
             probe=lambda token: {"verdict": "AUTH_OK", "reason": "假探针", "entries": 0},
             min_interval_s=0.0, job_timeout=30,
+            log_dir=self.log_dir, job_log_dir=self.job_log_dir,
         )
+        aa.logging_setup.configure("admin", log_dir=self.log_dir, console=False)
         self.audit_path = base / "audit.jsonl"
         self._orig_audit = aa.AUDIT_PATH
         aa.AUDIT_PATH = self.audit_path
@@ -64,6 +68,7 @@ class AdminHTTPTest(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=5)
+        aa.logging_setup.reset("admin")
         aa.AUDIT_PATH = self._orig_audit
         self._tmp.cleanup()
 
@@ -218,6 +223,55 @@ class AdminHTTPTest(unittest.TestCase):
         self.assertEqual(self.run_calls[0]["token"], "token-acc1")
         self.assertIn("__PI_EXIT__", self.run_calls[0]["code"])
         self.assertIn(f'/tmp/{job["id"]}.json', self.run_calls[0]["code"])
+
+    def test_job_log_persisted_and_served(self):
+        self.login()
+        self.add_account("acc1")
+        code, job = self.req("POST", "/api/jobs", {"script": "env_report.py"})
+        self.assertEqual(code, 200)
+        done = self.wait_job(job["id"])
+        self.assertEqual(done["status"], "ok")
+        self.assertIn("log", done, "overview 里的任务行应带日志元数据")
+        self.assertTrue(done["log"]["available"])
+
+        code, data = self.req("GET", f"/api/jobs/{job['id']}/log")
+        self.assertEqual(code, 200)
+        text = data.get("_raw", "")
+        self.assertIn("# colab-lab job log", text)
+        self.assertIn("--- stdout ---", text)
+        self.assertIn("__PI_EXIT__ 0", text)
+
+        code, _ = self.req("GET", "/api/jobs/000000000000/log")
+        self.assertEqual(code, 404)
+
+    def test_logs_endpoint_filter_and_download(self):
+        self.login()
+        # 访问日志在响应写完后的 finally 里落盘；给请求线程一点时间再读。
+        time.sleep(0.05)
+        code, data = self.req("GET", "/api/logs?limit=50")
+        self.assertEqual(code, 200)
+        events = [row.get("event") for row in data["entries"]]
+        self.assertIn("login_ok", events)
+        self.assertIn("http_access", events)
+        self.assertTrue(any(f["name"] == "admin.jsonl" for f in data["files"]))
+        self.assertTrue(all("ts" in row for row in data["entries"]))
+
+        code, data = self.req("GET", "/api/logs?level=LOUD")
+        self.assertEqual(code, 400)
+        self.assertEqual(data["error_code"], "bad_level")
+
+        code, data = self.req("GET", "/api/logs?q=login_ok")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["entries"])
+        self.assertTrue(all(row["event"] == "login_ok" for row in data["entries"]))
+
+        code, data = self.req("GET", "/api/logs/download?file=admin.jsonl")
+        self.assertEqual(code, 200)
+        self.assertIn('"event": "login_ok"', data.get("_raw", ""))
+
+        code, data = self.req("GET", "/api/logs/download?file=../admin.jsonl")
+        self.assertEqual(code, 404)
+        self.assertEqual(data["error_code"], "no_log_file")
 
     def test_job_without_account_is_marked_no_account(self):
         self.login()
@@ -477,6 +531,88 @@ class AdminHTTPTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.app.auth.set_password("short")
 
+    # —— 改口令 ——
+
+    def test_change_password_requires_login(self):
+        code, _ = self.req("POST", "/api/password",
+                           {"current_password": PASSWORD, "new_password": "new-password-456"})
+        self.assertEqual(code, 401)
+
+    def test_change_password_requires_csrf(self):
+        self.login()
+        code, data = self.req("POST", "/api/password",
+                              {"current_password": PASSWORD, "new_password": "new-password-456"},
+                              csrf=False)
+        self.assertEqual(code, 403)
+        self.assertEqual(data["error_code"], "csrf_missing")
+        self.assertTrue(self.app.auth.verify_password(PASSWORD), "CSRF 失败不能改口令")
+
+    def test_change_password_rejects_wrong_current(self):
+        self.login()
+        code, data = self.req("POST", "/api/password",
+                              {"current_password": "not-the-password",
+                               "new_password": "new-password-456"})
+        self.assertEqual(code, 403)
+        self.assertEqual(data["error_code"], "wrong_password")
+        self.assertTrue(self.app.auth.verify_password(PASSWORD), "旧口令错误不能改口令")
+        self.assertFalse(self.app.auth.verify_password("new-password-456"))
+
+    def test_change_password_validates_new_password(self):
+        self.login()
+        cases = [
+            ("short", "password_too_short"),
+            (PASSWORD, "password_unchanged"),
+            ("x" * (aa.MAX_PASSWORD_LEN + 1), "password_too_long"),
+        ]
+        for new, expected in cases:
+            code, data = self.req("POST", "/api/password",
+                                  {"current_password": PASSWORD, "new_password": new})
+            self.assertEqual(code, 400, data)
+            self.assertEqual(data["error_code"], expected)
+            self.assertTrue(self.app.auth.verify_password(PASSWORD), "校验失败不能改口令")
+
+    def test_change_password_rotates_sessions_and_syncs_plaintext(self):
+        new_password = "new-password-456"
+        # 模拟运维维护了明文条目：轮换后必须同步，否则 cred.py get 会拿到旧口令。
+        self.vault.put("admin/web-password", {"text": PASSWORD})
+        self.login()
+        old_cookie = self.cookie
+        self.assertIsNotNone(old_cookie)
+
+        code, data = self.req("POST", "/api/password",
+                              {"current_password": PASSWORD, "new_password": new_password})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(self.app.auth.verify_password(new_password))
+        self.assertFalse(self.app.auth.verify_password(PASSWORD))
+        self.assertEqual(self.vault.get("admin/web-password")["text"], new_password)
+
+        # 伪造一条指向旧 Cookie 的请求：签名密钥已轮换，必须 401。
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/api/overview", headers={"Cookie": old_cookie})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 401, "改口令后旧会话必须失效")
+
+        # 当前会话拿到新 Cookie，仍可继续用。
+        code, _ = self.req("GET", "/api/overview")
+        self.assertEqual(code, 200)
+        # 旧口令登录失败，新口令登录成功。
+        code, _ = self.req("POST", "/api/login", {"password": PASSWORD})
+        self.assertEqual(code, 401)
+        code, _ = self.req("POST", "/api/login", {"password": new_password})
+        self.assertEqual(code, 200)
+
+        audit = self.audit_path.read_text()
+        self.assertIn('"event": "password_change"', audit)
+        self.assertNotIn(PASSWORD, audit)
+        self.assertNotIn(new_password, audit)
+
+    def test_set_password_updates_existing_plaintext_entry(self):
+        self.vault.put("admin/web-password", {"text": PASSWORD})
+        self.app.auth.set_password("another-password-789")
+        self.assertEqual(self.vault.get("admin/web-password")["text"], "another-password-789")
+
     def test_audit_log_records_actions(self):
         self.login()
         self.add_account("acc1")
@@ -494,6 +630,8 @@ class AdminHTTPTest(unittest.TestCase):
         body = resp.read().decode()
         self.assertEqual(resp.status, 200)
         self.assertIn("colab-lab", body)
+        self.assertIn("修改管理员口令", body)
+        self.assertIn("运行日志", body)
         self.assertIn("X-Frame-Options", str(resp.getheaders()))
         conn.close()
 

@@ -21,6 +21,7 @@ harness/cpu_runner.py     # 本地 CPU 执行器：真子进程 + rlimit + 进�
 harness/uploads.py        # 上传代码落盘：0700/0600、TTL + 预算 GC
 harness/admin_app.py      # 管理员后台（标准库 http.server）+ harness/admin_ui.html 单页
 docs/ADMIN.md             # 后台的使用、策略、安全边界与运维手册
+docs/LOGGING.md           # 结构化日志：字段、脱敏、轮转、任务日志与查询
 docs/BACKUP.md            # 凭证库异地备份：rclone/Drive、cron、恢复演练、密钥托管
 docs/DEPLOY.md            # 公网部署：Cloudflare tunnel + DNS + 加固清单
 harness/deploy_cf.py      # Cloudflare tunnel/ingress/DNS 幂等部署（令牌只从凭证库取）
@@ -148,7 +149,8 @@ python3 harness/admin_app.py --port 8790        # http://127.0.0.1:8790
 
 三块能力：**账号**（多账号录入/自检/停用/清零）、**调度 / 执行后端**（GPU 下一个派给谁、
 每个号被跳过的原因，CPU 池忙不忙）、**任务**（内置脚本或上传 `.py`，选 CPU/GPU；GPU 串行，
-CPU 本地并发；支持取消、详情与产物下载）。
+CPU 本地并发；支持取消、详情与产物下载）；外加 **设置** 标签，登录后可修改管理员口令，
+改完其他已登录会话立即失效。
 
 GPU 仍是单 worker 串行；CPU 走独立队列和 `N` 个 worker，不碰 Colab 账号/配额。
 上传只接受 `.py`，默认 128 KiB / 30 天 / 32 MiB 预算，可用 `--no-upload` 全局关闭。
@@ -172,7 +174,8 @@ python3 harness/deploy_cf.py apply --hostname colab.example.com   # 建 tunnel /
 线上端口只监听回环，TLS 由 Cloudflare 终止，入站零端口。加固与运维细节见
 [docs/DEPLOY.md](docs/DEPLOY.md)：HSTS、CSP(nonce)、`Secure` Cookie、4h+45min 空闲会话、
 默认 64 KiB 请求体上限（仅 `/api/uploads` 放宽）、socket 超时、`CF-Connecting-IP` 限速、
-JSONL 审计日志。上传/CPU 目录权限与宿主影响见 [docs/DEPLOY.md](docs/DEPLOY.md)。
+JSONL 审计日志与结构化运行日志（页面「日志」页可查）。上传/CPU 目录权限与宿主影响见
+[docs/DEPLOY.md](docs/DEPLOY.md)，日志字段/脱敏/轮转见 [docs/LOGGING.md](docs/LOGGING.md)。
 
 ## 作为 bridge 执行端（Colab GPU，exec-only）
 
@@ -188,7 +191,8 @@ harness/bridge_executor_keepalive.sh          # cron 每分钟；flock + pidfile
 ```
 
 provider 自己写 `~/.local/state/colab-lab/bridge-executor/provider.pid`（不是包装 shell 的 `$!`），
-日志在同目录 `provider.log` / `provider.out`。
+结构化日志在 `~/.local/state/colab-lab/logs/bridge-executor.jsonl`，stderr 在
+`logs/bridge-executor.out`。
 
 > **一个账号同一时间只能有一个消费者**。上面的 GPU provider（`bridge_executor.py`）
 > 和下面的 CPU 执行端租约（`executor_lease.py`）都会占该账号唯一的 runtime 槽位；
@@ -226,12 +230,14 @@ provider 自己写 `~/.local/state/colab-lab/bridge-executor/provider.pid`（不
 
 ```bash
 python3 -m unittest discover -s tests -v
-# 242 项（2026-11-22 审计 + 备份）：凭证库 15（密钥错/密文篡改/改名/换密钥/并发写/口令模式）
+# 259 项（2026-11-22 审计 + 备份 + 日志）：凭证库 15（密钥错/密文篡改/改名/换密钥/并发写/口令模式）
 #        凭证备份 30（只传密文/拒绝密钥与明文/跳过未变化/先传后验/历史版本/
 #                  损坏远端/错误密钥/默认不覆盖/in-place 留副本/dry-run/配置权限）
 #        调度 21（退避封顶/占用/最小间隔/轮转/排序/状态持久化/坏 state 隔离）
-#        后台 32（未登录/限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码
-#                + CSP/413/HSTS/空闲过期/滑动续期/按真实 IP 限速/审计/口令下限）
+#        后台 40（未登录/限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码
+#                + CSP/413/HSTS/空闲过期/滑动续期/按真实 IP 限速/审计/口令下限
+#                + 改口令/旧会话失效/任务日志持久化与下载/日志查询过滤）
+#        日志 9（脱敏/上下文/轮转/读取/路径穿越/任务日志截断与清理）
 #        上传 12（文件名校验/权限/大小边界/TTL+预算 GC/sha256）
 #        CPU 19（rc/异常/语法错/超时杀进程组/产物/截断/rlimit/环境隔离/abort）
 #        扩展后台 25（上传 API/CPU 绝不取 token/双队列并发上限/取消/产物/错误码/UI 标记）

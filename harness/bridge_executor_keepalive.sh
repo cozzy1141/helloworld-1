@@ -5,10 +5,11 @@
 set -u
 REPO=/home/collin/colab-lab
 STATE="$HOME/.local/state/colab-lab/bridge-executor"
+LOG_DIR="$HOME/.local/state/colab-lab/logs"
 PIDFILE="$STATE/provider.pid"
 LOG="$STATE/keepalive.log"
 
-mkdir -p "$STATE"
+mkdir -p "$STATE" "$LOG_DIR"
 exec 9>"$STATE/keepalive.lock"
 flock -n 9 || exit 0
 
@@ -20,5 +21,6 @@ fi
 cd "$REPO" || exit 1
 setsid nohup python3 harness/bridge_executor.py \
   --account primary --accelerator T4 --name colab \
-  >> "$STATE/provider.out" 2>&1 < /dev/null &
+  --log-dir "$LOG_DIR" --log-no-console \
+  >> "$LOG_DIR/bridge-executor.out" 2>&1 < /dev/null &
 echo "$(date '+%F %T') started provider pid=$!" >> "$LOG"

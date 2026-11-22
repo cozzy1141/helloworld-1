@@ -35,6 +35,7 @@ class AdminExtendedTest(unittest.TestCase):
         self.vault = cred.Vault.init(path=base / "vault.json", key_path=base / "master.key")
         self.store = sch.StateStore(base / "state.json")
         self.uploads = upload_store.UploadStore(base / "uploads")
+        self.log_dir = base / "logs"
 
         self.run_calls: list[dict] = []
         self.run_result = {"stdout": "__PI_EXIT__ 0\n", "stderr": "", "exit_code": 0}
@@ -68,6 +69,7 @@ class AdminExtendedTest(unittest.TestCase):
             upload_ttl_days=30,
             cpu_work_root=base / "work",
             keep_workdir=False,
+            log_dir=self.log_dir, job_log_dir=self.log_dir / "jobs",
         )
         self.audit_path = base / "audit.jsonl"
         self._orig_audit = aa.AUDIT_PATH
