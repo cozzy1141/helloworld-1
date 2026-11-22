@@ -200,7 +200,31 @@ func (p Plan) RemotePathFrom(root, remoteCwd string) string {
 	if root == "" {
 		root = RemoteSessionsRoot()
 	}
+	// pi-acp 会把执行端路径原样存进 session-map.json，因此 --session 可能已经是
+	// 远端 sessions 根下的路径。执行端若显式设置 PI_CODING_AGENT_SESSION_DIR
+	// （等价 --session-dir），pi 直接写这个目录，不再按 cwd 分组；这时再拼
+	// EncodeCwd 会指向一个 pi 根本不用的子目录，导致 pull/写回全部跳过
+	// （典型现象：Colab 上 /tmp/.pi/agent/sessions/<file>.jsonl 永远拉不回来）。
+	// 本地已有副本时仍走原来的 cwd 编码逻辑（本地路径与远端布局无关）。
+	if p.Kind == KindPath && !p.HasLocal && p.Original != "" && isPathLike(p.Original) {
+		orig := filepath.Clean(expandHome(p.Original))
+		if rel, ok := relUnderRoot(orig, root); ok {
+			return filepath.Join(root, rel)
+		}
+	}
 	return filepath.Join(root, EncodeCwd(remoteCwd), base)
+}
+
+// relUnderRoot 返回 p 相对 root 的子路径；p 不在 root 下时 ok=false。
+func relUnderRoot(p, root string) (string, bool) {
+	p, root = filepath.Clean(p), filepath.Clean(root)
+	if p == root {
+		return "", false
+	}
+	if strings.HasPrefix(p, root+string(filepath.Separator)) {
+		return strings.TrimPrefix(p, root+string(filepath.Separator)), true
+	}
+	return "", false
 }
 
 // RemoteArgv 复制一份参数，并把会话恢复参数改写成显式远端路径。

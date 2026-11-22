@@ -129,6 +129,55 @@ func TestResolveRemotePathUsesLocalSessionsDir(t *testing.T) {
 	}
 }
 
+// 执行端显式 PI_CODING_AGENT_SESSION_DIR（等价 --session-dir）时，pi 直接写
+// 该目录、不再按 cwd 分组；session-map 里的远端路径不能被再拼一层 cwd 编码，
+// 否则 pull/写回会指向一个 pi 不用的子目录（Colab 上会话拉不回来）。
+func TestRemotePathKeepsExplicitRemotePath(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
+	t.Setenv("BRIDGE_REMOTE_SESSION_DIR", "")
+	cwd := "/work/bridge"
+	root := "/tmp/.pi/agent/sessions"
+	flat := root + "/2026-01-01T00-00-00-000Z_flat.jsonl"
+	p, ok := Resolve([]string{"--session", flat}, cwd)
+	if !ok || p.HasLocal {
+		t.Fatalf("plan=%+v ok=%v", p, ok)
+	}
+	if got := p.RemotePathFrom(root, cwd); got != flat {
+		t.Fatalf("flat remote=%q want %q", got, flat)
+	}
+	// 同一个 plan 换到另一个远端根（执行端换了 child-home）时仍按 cwd 编码，
+	// 不能把控制面看到的 /tmp 路径原样当成新根下的路径。
+	want := filepath.Join("/work/.home/.pi/agent/sessions", "--work-bridge--", filepath.Base(flat))
+	if got := p.RemotePathFrom("/work/.home/.pi/agent/sessions", cwd); got != want {
+		t.Fatalf("other root=%q want %q", got, want)
+	}
+}
+
+// 本地已有副本时保持原行为（远端按 cwd 编码）。这条守住控制面
+// /tmp/.pi -> ~/.pi 的符号链接场景：不能让本地路径被误当成远端路径。
+func TestRemotePathLocalFileUsesCwdEncoding(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
+	t.Setenv("BRIDGE_REMOTE_SESSION_DIR", "")
+	cwd := "/work/bridge"
+	name := "2026-01-01T00-00-00-000Z_local.jsonl"
+	local := filepath.Join(DefaultDir(cwd), name)
+	if err := WriteLocal(local, []byte(`{"type":"session","id":"local","cwd":"/work/bridge"}`+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	p, ok := Resolve([]string{"--session", local}, cwd)
+	if !ok || !p.HasLocal {
+		t.Fatalf("plan=%+v ok=%v", p, ok)
+	}
+	want := filepath.Join("/tmp/.pi/agent/sessions", "--work-bridge--", name)
+	if got := p.RemotePathFrom("/tmp/.pi/agent/sessions", cwd); got != want {
+		t.Fatalf("remote=%q want %q", got, want)
+	}
+}
+
 func TestSanitize(t *testing.T) {
 	hdr := `{"type":"session","id":"s1","cwd":"/work/x"}`
 	ok1 := `{"type":"message","id":"m1"}`

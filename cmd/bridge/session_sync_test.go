@@ -91,6 +91,59 @@ func TestPrepareSessionPushesAndPullBack(t *testing.T) {
 	}
 }
 
+// 执行端显式 PI_CODING_AGENT_SESSION_DIR（Colab 的 /tmp/.pi/agent/sessions）
+// 时 pi 直接写扁平文件，不再按 cwd 分组。prepareSession 必须按扁平路径拉回，
+// finishSession 也必须从同一路径回收；否则会话永远到不了控制面。
+func TestPrepareSessionPullsFlatRemoteLayout(t *testing.T) {
+	cwd, remoteRoot, c := testSessionEnv(t)
+	remoteCwd := "/work/project"
+	name := "2026-01-01T00-00-00-000Z_flat.jsonl"
+	flat := filepath.Join(remoteRoot, name)
+	data := []byte(`{"type":"session","id":"flat","cwd":"` + remoteCwd + `","version":3}` + "\n" +
+		`{"type":"message","id":"m1","content":"from-flat"}` + "\n")
+	if err := sessionfile.WriteLocal(flat, data); err != nil {
+		t.Fatal(err)
+	}
+
+	// 控制面上没有这份文件：HasLocal=false，只能按 --session 的远端路径恢复。
+	localPath := filepath.Join(sessionfile.DefaultDir(cwd), name)
+	plan := sessionfile.Plan{
+		Kind:       sessionfile.KindPath,
+		Original:   flat,
+		LocalPath:  localPath,
+		ExpectedID: "",
+		HasLocal:   false,
+	}
+	if got := plan.RemotePathFrom(remoteRoot, remoteCwd); got != flat {
+		t.Fatalf("remote path=%q want flat %q", got, flat)
+	}
+	res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, remoteRoot, &logger{})
+	if res.abandon || res.remotePath != flat {
+		t.Fatalf("prepare=%+v want remote=%q", res, flat)
+	}
+	local, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatalf("flat remote was not pulled: %v", err)
+	}
+	if !strings.Contains(string(local), "from-flat") {
+		t.Fatalf("pulled content=%s", local)
+	}
+	if h, _ := sessionfile.ReadHeader(local); h.Cwd != cwd {
+		t.Fatalf("local header cwd=%q want %q", h.Cwd, cwd)
+	}
+
+	// 会话结束时执行端又追加了一轮：finishSession 仍按扁平路径回收。
+	appended := append(append([]byte(nil), data...), []byte(`{"type":"message","id":"m2","content":"after"}`+"\n")...)
+	if err := sessionfile.WriteLocal(flat, appended); err != nil {
+		t.Fatal(err)
+	}
+	finishSession(context.Background(), c, plan, cwd, remoteCwd, res.remotePath, &logger{})
+	local, _ = os.ReadFile(localPath)
+	if !strings.Contains(string(local), "after") {
+		t.Fatalf("flat remote append was not pulled: %s", local)
+	}
+}
+
 func TestPrepareSessionPrefersNewerRemote(t *testing.T) {
 	cwd, _, c := testSessionEnv(t)
 	remoteCwd := "/work/project"
