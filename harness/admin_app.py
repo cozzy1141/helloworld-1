@@ -89,7 +89,7 @@ MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 BRIDGE_DL_MAX_BYTES = 64 * 1024 * 1024
 BRIDGE_DL_WINDOW_S = 60.0
 BRIDGE_DL_MAX_HITS = 10
-DEFAULT_LEASE_TTL_S = 6 * 3600
+DEFAULT_LEASE_TTL_S = 11 * 3600
 DEFAULT_UPLOAD_BUDGET_BYTES = 32 * 1024 * 1024
 DEFAULT_UPLOAD_TTL_DAYS = 30
 DEFAULT_CPU_TIMEOUT = 300
@@ -344,6 +344,8 @@ class App:
         relay_token_file: str = "",
         lease_deps: dict[str, Any] | None = None,
         lease_manager: Any | None = None,
+        ensure_leases: list[str] | None = None,
+        ensure_interval_s: float = 300.0,
         log_dir: str | Path | None = None,
         job_log_dir: str | Path | None = None,
     ) -> None:
@@ -418,6 +420,11 @@ class App:
         self._bridge_cache: tuple[str, int, int, bytes] | None = None
         self._bridge_cache_lock = threading.Lock()
         self._stop = threading.Event()
+        # 自动确保执行端在线：opt-in 的账号列表 + 轮询间隔。默认空，
+        # 不会因为升级后台就自动烧 Colab 配额。
+        self.ensure_leases = [s.strip() for s in (ensure_leases or []) if s.strip()]
+        self.ensure_interval_s = max(5.0, float(ensure_interval_s))
+        self._ensure_thread: threading.Thread | None = None
         self._worker: threading.Thread | None = None
         self._cpu_threads: list[threading.Thread] = []
 
@@ -659,6 +666,56 @@ class App:
                     self.leases.relay_token = fresh
             return self.leases.create(account, ttl_s=ttl_s, async_=True)
 
+    def ensure_lease(self, account: str, *,
+                     ttl_s: float | None = None) -> tuple[dict[str, Any], bool]:
+        """幂等创建租约；已有 active/starting 就复用。
+
+        与 create_lease 共用同一把锁，保证不会和 GPU worker 同时占同一个
+        账号的 runtime 槽位。
+        """
+        with self._lock:
+            if not self.store.get(account):
+                raise lease.LeaseNotFound(f"没有这个账号：{account}",
+                                          "unknown_account")
+            if account in self._holders:
+                raise lease.LeaseConflict(
+                    f"账号 {account} 正在执行 GPU 任务，不能同时建执行端租约",
+                    "lease_conflict")
+            if self.relay_token_file:
+                try:
+                    fresh = Path(self.relay_token_file).read_text().strip()
+                except OSError:
+                    fresh = ""
+                if fresh and len(fresh) >= 24:
+                    self.relay_token = fresh
+                    self.leases.relay_token = fresh
+            return self.leases.ensure(account, ttl_s=ttl_s, async_=True)
+
+    def _ensure_loop(self) -> None:
+        """opt-in：定期确保配置的账号有 active/starting lease。
+
+        只在“没有 holding lease”时分配；已有租约原样复用，所以这个循环
+        不会因为 cron 每分钟跑一次就新开 runtime。
+        """
+        first = True
+        while not self._stop.is_set():
+            if not first:
+                if self._stop.wait(self.ensure_interval_s):
+                    return
+            first = False
+            for account in list(self.ensure_leases):
+                try:
+                    rec, created = self.ensure_lease(account)
+                    self.audit("lease_ensure_auto", lease=rec["id"],
+                               account=account, created=created)
+                except Exception as exc:  # noqa: BLE001 — 自动拉起失败不能停 worker
+                    LOG.warning("ensure lease failed account=%s: %s", account,
+                                _scrub(f"{type(exc).__name__}: {exc}"[:300]),
+                                extra=logging_setup.make_extra(
+                                    event="lease_ensure_error", account=account))
+                    self.audit("lease_ensure_error", account=account,
+                               error=_scrub(f"{type(exc).__name__}: {exc}"[:300]))
+
     def reset_account(self, slug: str) -> bool:
         """清掉失败计数与退避 —— 只在确认过是瞬时故障时用。"""
         acc = self.store.get(slug)
@@ -828,6 +885,11 @@ class App:
                 f"{type(exc).__name__}: {exc}"[:300]))
         self._worker = threading.Thread(target=self._worker_loop, name="job-worker", daemon=True)
         self._worker.start()
+        if self.ensure_leases and (self._ensure_thread is None
+                                   or not self._ensure_thread.is_alive()):
+            self._ensure_thread = threading.Thread(
+                target=self._ensure_loop, name="lease-ensure", daemon=True)
+            self._ensure_thread.start()
         self._cpu_threads = [t for t in self._cpu_threads if t.is_alive()]
         while len(self._cpu_threads) < self.cpu_workers:
             idx = len(self._cpu_threads)
@@ -2021,6 +2083,28 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.audit("lease_create", lease=rec["id"], account=account,
                                ip=self.client_ip())
                 return self._json(202, rec)
+            if method == "POST" and path == "/api/leases/ensure":
+                # 幂等入口：cron/keepalive 可反复调用；已有 active/starting
+                # 直接复用，不新开 runtime。返回 created 让调用方区分。
+                body = self._body()
+                account = str(body.get("account") or "").strip()
+                known = {a.slug for a in self.app.store.accounts()}
+                if account not in known:
+                    return self._json_error(404, "unknown_account",
+                                            f"没有这个账号：{account or '（空）'}")
+                ttl = body.get("ttl_s")
+                if ttl is not None:
+                    try:
+                        ttl = float(ttl)
+                    except (TypeError, ValueError):
+                        raise ApiError("ttl_s 必须是数字", "bad_ttl") from None
+                    if not math.isfinite(ttl) or ttl < 0:
+                        raise ApiError("ttl_s 必须是有限非负数", "bad_ttl")
+                rec, created = self.app.ensure_lease(account, ttl_s=ttl)
+                self.app.audit("lease_ensure", lease=rec["id"], account=account,
+                               created=created, ip=self.client_ip())
+                return self._json(202 if created else 200,
+                                  {"lease": rec, "created": created})
             m = re.fullmatch(r"/api/leases/([0-9a-f]{12})", path)
             if m and method == "GET":
                 return self._json(200, self.app.leases.get(m.group(1)))
@@ -2286,6 +2370,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lease-state-file",
                     default=str(Path.home() / ".config" / "bridge" / "colab-lease.json"),
                     help="发布给 bridge 调度器的公开租约文件（不含 token；空 = 不发布）")
+    ap.add_argument("--ensure-lease", action="append", default=[], metavar="ACCOUNT",
+                    help="opt-in：定期确保该账号有 active/starting 执行端租约（可重复）")
+    ap.add_argument("--ensure-interval", type=float, default=300.0,
+                    help="--ensure-lease 的轮询间隔秒（默认 300）")
     ap.add_argument("--bridge-bin", default=None,
                     help="bridge 二进制路径；启用 /dl/bridge/<sha256> 与租约 bootstrap")
     ap.add_argument("--bridge-url", default="",
@@ -2421,6 +2509,8 @@ def main(argv: list[str] | None = None) -> int:
               bridge_url=bridge_url,
               relay_token=relay_token,
               relay_token_file=args.relay_token_file,
+              ensure_leases=args.ensure_lease,
+              ensure_interval_s=args.ensure_interval,
               log_dir=log_dir, job_log_dir=log_dir / "jobs")
     if not app.auth.has_password():
         print("还没有管理员口令：先跑 `python3 harness/admin_app.py --set-password`")

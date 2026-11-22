@@ -20,6 +20,10 @@ harness/remote_runner.py  # 远端原语：给定 token 分配/执行/释放，�
 harness/cpu_runner.py     # 本地 CPU 执行器：真子进程 + rlimit + 进程组超时/取消（非沙箱）
 harness/uploads.py        # 上传代码落盘：0700/0600、TTL + 预算 GC
 harness/admin_app.py      # 管理员后台（标准库 http.server）+ harness/admin_ui.html 单页
+harness/executor_lease.py # Colab CPU 执行端租约：分配/保活/bootstrap/探活/停止
+harness/artifacts-colab.json # 远端工件清单：URL + sha256 + 安装目标（内容寻址缓存）
+harness/bridge_executor.py # GPU provider：把一个 Colab runtime 常驻挂成 bridge 执行端
+docs/RUNTIME-LIFECYCLE-2026-11-22.md # 预检/容量/密钥/工作区/清理的现状与路线
 docs/ADMIN.md             # 后台的使用、策略、安全边界与运维手册
 docs/LOGGING.md           # 结构化日志：字段、脱敏、轮转、任务日志与查询
 docs/BACKUP.md            # 凭证库异地备份：rclone/Drive、cron、恢复演练、密钥托管
@@ -225,6 +229,64 @@ provider 自己写 `~/.local/state/colab-lab/bridge-executor/provider.pid`（不
   不会每 20s 拉一个注定 `address already in use` 的新进程。
 * Colab 没有完整 agent 运行时，因此 `serve -session=false`；codeg/pi 会话不要放过去，
   GPU 任务走 `bridge exec -backend colab`。
+
+## 提交前预检与远端工件缓存
+
+一次性任务不再“直接 exec，等 relay 回 503”：
+
+```bash
+bridge exec -why -backend colab                  # 只打印 lease/健康/排空/拒绝原因
+bridge exec -backend colab --fallback -- nvidia-smi
+bridge exec -backend colab -wait 60s -- nvidia-smi   # 容量暂时不足时排队，而不是 503
+bridge exec -backend colab -wait 60s -queue-priority 10 -queue-deadline 45s -- nvidia-smi
+# 优先级越大越先；deadline 从提交起算，过期票据自动离队，不挡后面的人。
+# colab 不可用时会打印具体原因（lease expiring / draining / 503），
+# 只有“零输出 + 连接级错误”才换端，避免重复副作用。
+```
+
+trace id 会贯穿 `bridge exec`/`acp-remote`、执行端 `meta/exit` 事件与
+`serve`/`sessionlog` 日志；dash 的 Sched 卡片直接显示
+`colab active 42m`、排空/冷却状态（`/api/sched` 的 `colab` 段）。
+
+每次 `exec`/`acp-remote` 还会写一条 trace 级任务记录（backend、exit code、
+error_code、远端 PID、峰值 RSS、排队耗时、fallback 来源）：
+
+```bash
+bridge tasks list                       # 最近 20 条
+bridge tasks show <trace> -json         # 单条详情
+bridge queue list                       # -wait 的跨进程 FIFO 票据与位置
+```
+
+dash 的「任务」页与 `/api/tasks` 展示同一份历史。Colab 侧 adapter 孤儿回收
+默认只观察（`reap_orphans()`），确认无误后再用 `reap_enforce=True` 开启。
+
+codeg custom agent 的密钥可以只存凭证库，渲染成 acp-remote 的本地 env 文件
+（0600，不打印值）：
+
+```bash
+python3 harness/acp_env.py render --entry bridge/acp-remote --dry-run  # 只列 key
+python3 harness/acp_env.py render --entry bridge/acp-remote            # 写 ~/.config/bridge/acp-remote.env
+# 从现有 custom-agent spec 一键迁移（默认 dry-run；--apply 生成 .migrated.json）
+python3 harness/acp_agent_env_migrate.py
+python3 harness/acp_agent_env_migrate.py --apply
+# spec 里只留 -set；acp-remote 用 -env-from / ACP_REMOTE_ENV_FILE 读取
+```
+
+`acp-remote` 走同一套预检，并把敏感环境变量写成远端 `/tmp/.acp-env/*.env`
+（0600，进程退出即删），argv 里不再出现 `ANTHROPIC_*`。默认还会按 `path_map`
+双向改写 ACP JSON-RPC 里的已知路径字段（`cwd`/`path`/`uri`/terminal 等），
+不动 prompt/content；`-path-rewrite=false` 可关闭。需要搬工作区时显式加
+`-sync push|pull|both`（默认 none，排除 `.git/node_modules` 等，`-sync-max-mb`
+默认 64）。
+
+Colab 重启后的 bootstrap 是幂等的：`harness/artifacts-colab.json` 声明工件
+（claude-agent-acp、pi-acpinator 等）的 URL/sha256/目标，按内容 sha256 缓存在
+`/work/.cache/bridge/artifacts/sha256/`（与 `bridge artifacts` 共用），清单写在
+`/work/.colab-lab/manifest.json`；`pi --version` 已匹配时跳过 `npm i -g`。
+可选工件下载失败不会阻断 bridge/pi。手动校验/清理用
+`bridge artifacts ensure|gc -backend colab`，`acp-remote` 默认也会在会话前
+按需 ensure adapter。
+现状、缺口与分阶段计划见 [docs/RUNTIME-LIFECYCLE-2026-11-22.md](docs/RUNTIME-LIFECYCLE-2026-11-22.md)。
 
 ## 自测
 

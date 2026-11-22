@@ -48,6 +48,12 @@ if [ -z "$ADMIN_PID" ]; then
   echo "$(ts) admin down -> start" >>"$LOG"
   [ -x "$BRIDGE_BIN" ] || echo "$(ts) WARN bridge 二进制不可执行：$BRIDGE_BIN（/dl 与租约 bootstrap 会失败）" >>"$LOG"
   [ -f "$TOKEN_FILE" ] || echo "$(ts) WARN relay token 缺失：创建租约会被拒绝" >>"$LOG"
+  # 自动拉起是 opt-in：COLAB_ENSURE_LEASES="primary second" 时，后台每
+  # --ensure-interval 秒检查一次，没有 active/starting 租约才分配。
+  ENSURE_ARGS=()
+  for acct in ${COLAB_ENSURE_LEASES:-}; do
+    ENSURE_ARGS+=(--ensure-lease "$acct")
+  done
   # 执行端租约（CPU）所需参数；keepalive 拉起时必须一致，否则租约接口会被禁用。
   ( cd "$ROOT" && exec setsid nohup python3 harness/admin_app.py --port 8790 \
       --trust-proxy --secure-cookie \
@@ -56,7 +62,8 @@ if [ -z "$ADMIN_PID" ]; then
       --relay-token-file "$TOKEN_FILE" \
       --lease-state-file "$LEASE_FILE" \
       --lease-relay-url "$(policy_field tunnel)" \
-      --lease-ttl 21600 \
+      --lease-ttl 39600 \
+      ${ENSURE_ARGS[@]+"${ENSURE_ARGS[@]}"} \
       --log-dir "$LOG_DIR" --log-no-console \
       >>"$LOG_DIR/admin.out" 2>&1 </dev/null ) 9>&- &
 else

@@ -191,6 +191,37 @@ class AdminLeaseRoutesTest(unittest.TestCase):
         self.assertEqual(out["status"], el.LEASE_STOPPED)
         self.assertEqual(self.rt.unassigns, [], "默认停止不 unassign")
 
+    def test_ensure_is_idempotent(self):
+        self.login()
+        code, body = self.req("POST", "/api/leases/ensure", {"account": "primary"})
+        self.assertEqual(code, 202, body)
+        self.assertTrue(body["created"])
+        lease_id = body["lease"]["id"]
+        self.wait_status(lease_id, el.LEASE_ACTIVE)
+
+        # 第二次 ensure 必须复用同一个租约，不能新分配 runtime。
+        code, body = self.req("POST", "/api/leases/ensure", {"account": "primary"})
+        self.assertEqual(code, 200, body)
+        self.assertFalse(body["created"])
+        self.assertEqual(body["lease"]["id"], lease_id)
+        self.assertEqual(len(self.rt.allocate_calls), 1)
+
+        code, body = self.req("POST", "/api/leases/ensure", {"account": "nope"})
+        self.assertEqual(code, 404)
+        code, body = self.req("POST", "/api/leases/ensure",
+                              {"account": "primary", "ttl_s": -1})
+        self.assertEqual(code, 400)
+        self.assertEqual(body["error_code"], "bad_ttl")
+
+    def test_app_ensure_lease_is_idempotent(self):
+        rec, created = self.app.ensure_lease("primary")
+        self.assertTrue(created)
+        rec2, created2 = self.app.ensure_lease("primary")
+        self.assertFalse(created2)
+        self.assertEqual(rec2["id"], rec["id"])
+        with self.assertRaises(el.LeaseNotFound):
+            self.app.ensure_lease("nope")
+
     def test_duplicate_account_conflict(self):
         self.login()
         code, rec = self.req("POST", "/api/leases", {"account": "primary"})

@@ -5,7 +5,11 @@
   "tunnel": "wss://colab.uglycat.cc/v1/tunnel/register",
   "token_file": "~/.config/bridge/colab.token",
   "lease_file": "~/.config/bridge/colab-lease.json",
-  "roots": ["/work", "/tmp", "/content"],
+  "roots": [
+    "/work",
+    "/tmp",
+    "/content"
+  ],
   "sessions": {
     "max": 2,
     "idle": "45m"
@@ -15,7 +19,10 @@
   },
   "priority": 50,
   "max_concurrent": 2,
-  "agents": ["pi"],
+  "agents": [
+    "pi",
+    "claude"
+  ],
   "listen": {
     "backend": 19002,
     "relay": 18881

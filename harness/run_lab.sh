@@ -34,7 +34,7 @@ setsid nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-
       --relay-token-file "$HOME/.config/bridge/colab.token" \
       --lease-state-file "$HOME/.config/bridge/colab-lease.json" \
       --lease-relay-url wss://colab.uglycat.cc/v1/tunnel/register \
-      --lease-ttl 21600 \
+      --lease-ttl 39600 \
       --log-dir "$LOG_DIR" --log-no-console \
       > "${LOG_DIR}/admin.log" 2>&1 &
 echo "admin      pid=$! port=$PORT log=${LOG_DIR}/admin.jsonl (stderr: admin.log)"

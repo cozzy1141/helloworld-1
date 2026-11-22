@@ -131,6 +131,16 @@ class LeaseConfig:
     pid_path: str = "/tmp/bridge-colab.pid"
     pi_package: str = DEFAULT_PI_PACKAGE
     pi_enabled: bool = True
+    #: 远端工件清单（Bun/ACP adapter/npm 包之外的二进制）。空表示用
+    #: harness/artifacts-colab.json。下载按 sha256 校验，落在内容寻址缓存里，
+    #: Colab 重启后只要缓存还在就不重复下载。
+    artifacts_path: str = ""
+    artifacts_enabled: bool = True
+    #: Colab 侧 adapter/CLI 孤儿回收。默认只观察（enforce=False），
+    #: 等日志/面板确认不会误杀后再 opt-in。只处理“父进程已退出（PPID=1）
+    #: 且存活超过 min_age”的已知 adapter，不碰会话进程树。
+    reap_enforce: bool = False
+    reap_min_age_s: int = 900
     bootstrap_timeout_s: int = BOOTSTRAP_TIMEOUT_S
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
@@ -225,9 +235,53 @@ def _marker(stdout: str, name: str) -> str | None:
 
 # —— bootstrap（在 Colab kernel 里执行）——
 
+DEFAULT_ARTIFACT_CACHE = "/work/.cache/colab-lab/artifacts"
+DEFAULT_ARTIFACT_MANIFEST = "/work/.colab-lab/manifest.json"
+
+
+def default_artifacts_path() -> str:
+    return str(Path(__file__).resolve().parent / "artifacts-colab.json")
+
+
+def load_artifacts(path: str = "") -> dict[str, Any]:
+    """读取远端工件清单；文件缺失/损坏时返回空清单。
+
+    清单本身不含秘密，只描述“从哪下载、期望 sha256、装到哪”。下载失败不应
+    让整个 lease 失败：bridge/pi 仍然可用，只是 ACP adapter 暂时不可用。
+    """
+    empty = {"version": 1, "cache_dir": DEFAULT_ARTIFACT_CACHE,
+             "manifest_path": DEFAULT_ARTIFACT_MANIFEST,
+             "artifacts": [], "links": []}
+    try:
+        doc = json.loads(Path(path or default_artifacts_path()).read_text())
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(doc, dict):
+        return empty
+    out = dict(empty)
+    out.update({k: doc[k] for k in ("version", "cache_dir", "manifest_path")
+                if k in doc})
+    rows = doc.get("artifacts")
+    if isinstance(rows, list):
+        out["artifacts"] = [r for r in rows if isinstance(r, dict) and r.get("name")]
+    links = doc.get("links")
+    if isinstance(links, list):
+        out["links"] = [l for l in links
+                        if isinstance(l, dict) and l.get("path") and l.get("target")]
+    return out
+
+
+def _pi_version_from_package(package: str) -> str:
+    """从 @scope/pi-coding-agent@1.5.2 提取 1.5.2；取不到返回空。"""
+    import re as _re
+
+    m = _re.search(r"@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", package.strip())
+    return m.group(1) if m else ""
+
+
 # 用 .replace 而不是 f-string：脚本里本身有大量 {}，f-string 可读性太差。
 _BOOTSTRAP_TEMPLATE = r'''
-import hashlib, os, shutil, subprocess, sys, time, urllib.request
+import hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile, time, urllib.request
 
 BRIDGE_URL = @@BRIDGE_URL@@
 BRIDGE_SHA = @@BRIDGE_SHA@@
@@ -248,6 +302,13 @@ PI_ENABLED = @@PI_ENABLED@@
 RUNTIME_ID = @@RUNTIME_ID@@
 LEASE_EXPIRES = @@LEASE_EXPIRES@@
 ACCELERATOR = @@ACCELERATOR@@
+PI_VERSION = @@PI_VERSION@@
+ARTIFACT_CACHE = @@ARTIFACT_CACHE@@
+ARTIFACT_MANIFEST = @@ARTIFACT_MANIFEST@@
+ARTIFACTS = @@ARTIFACTS@@
+LINKS = @@LINKS@@
+REAP_ENFORCE = @@REAP_ENFORCE@@
+REAP_MIN_AGE = @@REAP_MIN_AGE@@
 
 
 def sh(cmd, timeout=600):
@@ -324,6 +385,352 @@ def ensure_bridge():
     return "downloaded"
 
 
+def _download(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "bridge-executor/2.0"})
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        return resp.read()
+
+
+def _artifact_marker(name):
+    safe = "".join(c if (c.isalnum() or c in "._-") else "_" for c in str(name))[:80]
+    return os.path.join(os.path.dirname(ARTIFACT_MANIFEST),
+                        (safe or "artifact") + ".sha256")
+
+
+def _valid_sha(sha):
+    return len(sha) == 64 and all(c in "0123456789abcdef" for c in sha.lower())
+
+
+def _write_marker(name, sha):
+    d = os.path.dirname(ARTIFACT_MANIFEST)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    tmp = _artifact_marker(name) + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(sha + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, _artifact_marker(name))
+
+
+def _marker_matches(name, sha):
+    try:
+        with open(_artifact_marker(name)) as f:
+            return bool(sha) and f.read().strip().lower() == sha.lower()
+    except OSError:
+        return False
+
+
+def _install_file(src, dest):
+    os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+    tmp = dest + ".tmp"
+    shutil.copyfile(src, tmp)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dest)
+
+
+def _install_tar(tar_path, dest_dir, members):
+    """只取清单里点名的成员，按 basename 落盘；不做 extractall（避免路径穿越）。"""
+    os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+    wanted = {os.path.basename(m) for m in members}
+    found = set()
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for m in tf.getmembers():
+            base = os.path.basename(m.name)
+            if base not in wanted or not m.isfile():
+                continue
+            src = tf.extractfile(m)
+            if src is None:
+                continue
+            dest = os.path.join(dest_dir, base)
+            tmp = dest + ".tmp"
+            with open(tmp, "wb") as out:
+                shutil.copyfileobj(src, out)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, dest)
+            found.add(base)
+    missing = wanted - found
+    if missing:
+        raise RuntimeError("tar 缺少成员: " + ",".join(sorted(missing)))
+
+
+def ensure_artifact(a):
+    """确保一个工件存在；返回状态字符串（cached/cache-hit/downloaded/error...）。
+
+    缓存按**内容 sha256** 寻址：同一份二进制/包无论被多少个 lease 安装，
+    磁盘上只留一份。没有预置 sha 的工件下载后算一次，把结果写进清单缓存路径，
+    后续仍按内容寻址复用。
+    """
+    name = str(a.get("name") or "").strip()
+    if not name:
+        return "skip:no-name"
+    url = str(a.get("url") or "").strip()
+    expected = str(a.get("sha256") or "").strip().lower()
+    kind = str(a.get("kind") or "file").strip().lower()
+    if not expected:
+        # 清单没写 sha 时，用第一次下载后写入 marker 的 sha 做 TOFU 校验：
+        # 后续复用缓存，上游内容变了也不会被静默替换。
+        try:
+            with open(_artifact_marker(name)) as f:
+                expected = f.read().strip().lower()
+        except OSError:
+            expected = ""
+    if expected and not _valid_sha(expected):
+        return "error:bad-sha"
+    try:
+        if kind == "tar":
+            dest_dir = str(a.get("dest_dir") or "")
+            members = [str(x) for x in (a.get("members") or [])]
+            if not dest_dir or not members:
+                return "error:bad-manifest"
+            if expected and _marker_matches(name, expected):
+                return "cached"
+            cache_file = os.path.join(ARTIFACT_CACHE, "sha256", expected) if expected else ""
+            got = expected
+            if cache_file and os.path.exists(cache_file) and sha256_file(cache_file) == expected:
+                _install_tar(cache_file, dest_dir, members)
+                _write_marker(name, expected)
+                return "cache-hit"
+            data = _download(url)
+            got = hashlib.sha256(data).hexdigest()
+            if expected and got != expected:
+                return "sha-mismatch"
+            cache_file = os.path.join(ARTIFACT_CACHE, "sha256", got)
+            os.makedirs(os.path.dirname(cache_file), mode=0o700, exist_ok=True)
+            tmp = cache_file + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, cache_file)
+            _install_tar(cache_file, dest_dir, members)
+            _write_marker(name, got)
+            return "downloaded"
+
+        dest = str(a.get("dest") or "")
+        if not dest:
+            return "error:bad-manifest"
+        if expected and os.path.exists(dest) and sha256_file(dest) == expected:
+            _write_marker(name, expected)
+            return "cached"
+        cache_file = os.path.join(ARTIFACT_CACHE, "sha256", expected) if expected else ""
+        if cache_file and os.path.exists(cache_file) and sha256_file(cache_file) == expected:
+            _install_file(cache_file, dest)
+            _write_marker(name, expected)
+            return "cache-hit"
+        data = _download(url)
+        got = hashlib.sha256(data).hexdigest()
+        if expected and got != expected:
+            return "sha-mismatch"
+        cache_file = os.path.join(ARTIFACT_CACHE, "sha256", got)
+        os.makedirs(os.path.dirname(cache_file), mode=0o700, exist_ok=True)
+        tmp = cache_file + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, cache_file)
+        _install_file(cache_file, dest)
+        _write_marker(name, got)
+        return "downloaded"
+    except Exception as exc:
+        required = bool(a.get("required"))
+        state = "error:" + type(exc).__name__ + ": " + str(exc)[:160]
+        return ("required-" + state) if required else state
+
+
+def ensure_artifacts():
+    """按清单安装工件并更新 manifest；单个失败不阻断 bridge/pi。"""
+    doc = {"version": 1, "updated": int(time.time()), "artifacts": {}}
+    try:
+        with open(ARTIFACT_MANIFEST) as f:
+            old = json.load(f)
+        if isinstance(old, dict) and isinstance(old.get("artifacts"), dict):
+            doc["artifacts"] = old["artifacts"]
+    except Exception:
+        pass
+    required_errors = []
+    for a in ARTIFACTS or []:
+        name = str(a.get("name") or "")
+        state = ensure_artifact(a)
+        doc["artifacts"][name] = {
+            "status": state,
+            "sha256": str(a.get("sha256") or ""),
+            "url": str(a.get("url") or ""),
+            "updated": int(time.time()),
+        }
+        if state.startswith("required-"):
+            required_errors.append(name + ":" + state)
+    try:
+        os.makedirs(os.path.dirname(ARTIFACT_MANIFEST), mode=0o700, exist_ok=True)
+        tmp = ARTIFACT_MANIFEST + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(doc, f, indent=2, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ARTIFACT_MANIFEST)
+    except OSError:
+        pass
+    if required_errors:
+        fail("必需工件安装失败: " + "; ".join(required_errors))
+    return {k: v.get("status") for k, v in doc["artifacts"].items()}
+
+
+def cleanup_stale():
+    """回收 lease 自己产生的临时物；不碰会话数据和用户文件。
+
+    Colab 的本地 reaper 够不到这里，adapter/shim 的临时 env 文件在
+    SIGKILL 后不会自己消失。只删“我们命名空间里、超过 TTL”的文件。
+    """
+    now = time.time()
+    removed = 0
+    rules = [
+        ("/tmp/.acp-env", 24 * 3600, ".env"),
+        (ARTIFACT_CACHE, 3600, ".tmp"),
+        (os.path.join(ARTIFACT_CACHE, "sha256"), 3600, ".tmp"),
+        (os.path.dirname(ARTIFACT_MANIFEST), 3600, ".tmp"),
+    ]
+    for d, ttl, suffix in rules:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            if suffix and not name.endswith(suffix):
+                continue
+            p = os.path.join(d, name)
+            try:
+                if os.path.isfile(p) and now - os.path.getmtime(p) > ttl:
+                    os.unlink(p)
+                    removed += 1
+            except OSError:
+                pass
+    # 内容寻址缓存本身由 `bridge artifacts gc` 按清单/TTL 统一回收；
+    # bootstrap 只清自己的 .tmp，避免和 bridge 的 KEEP 集合打架。
+    # npm 缓存：只清超过 24h 的 tmp/临时目录，不碰正式 cache 索引。
+    dir_rules = [
+        (os.path.expanduser("~/.npm/_cacache/tmp"), "", 24 * 3600),
+        ("/tmp", "npm-", 24 * 3600),
+    ]
+    for d, prefix, ttl in dir_rules:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            if prefix and not name.startswith(prefix):
+                continue
+            p = os.path.join(d, name)
+            try:
+                if os.path.isdir(p) and now - os.path.getmtime(p) > ttl:
+                    shutil.rmtree(p, ignore_errors=True)
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _proc_ppid(pid):
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            raw = f.read()
+        # comm 可能包含空格/括号，取最后一个 ')' 之后的 state/ppid。
+        rest = raw[raw.rfind(")") + 2:].split()
+        return int(rest[1])
+    except Exception:
+        return 0
+
+
+def _proc_age(pid):
+    try:
+        return time.time() - os.path.getmtime("/proc/%d" % pid)
+    except OSError:
+        return 0.0
+
+
+def reap_orphans():
+    """回收“父进程已退出”的旧 adapter/CLI；默认只观察。
+
+    只认已知 basename（claude-agent-acp / pi-acpinator，或 /acp-bun/ 下的
+    claude），且要求 PPID=1、存活超过 REAP_MIN_AGE。正在被 serve/session
+    管理的进程父进程不是 1，不会被碰。BRIDGE_REAP=0 可完全关闭。
+    """
+    if str(os.environ.get("BRIDGE_REAP", "1")).lower() in ("0", "false", "off", "no"):
+        return {"skipped": True, "count": 0, "victims": []}
+    known = {"claude-agent-acp", "pi-acpinator"}
+    victims = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+    me = os.getpid()
+    for ent in entries:
+        if not ent.isdigit():
+            continue
+        pid = int(ent)
+        if pid == me:
+            continue
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        argv = [x.decode("utf-8", "replace") for x in raw.split(b"\0") if x]
+        if not argv:
+            continue
+        base = os.path.basename(argv[0])
+        hit = base in known or (
+            base == "claude" and any("/acp-bun/" in a for a in argv))
+        if not hit:
+            continue
+        if _proc_ppid(pid) != 1:
+            continue
+        age = _proc_age(pid)
+        if age < REAP_MIN_AGE:
+            continue
+        victims.append({"pid": pid, "name": base, "age_s": int(age)})
+    if REAP_ENFORCE and victims:
+        for v in victims:
+            try:
+                os.kill(v["pid"], signal.SIGTERM)
+            except OSError:
+                pass
+        time.sleep(2)
+        for v in victims:
+            try:
+                os.kill(v["pid"], signal.SIGKILL)
+            except OSError:
+                pass
+    return {"enforce": bool(REAP_ENFORCE), "count": len(victims),
+            "victims": victims}
+
+
+def ensure_links():
+    """按清单创建 path_map 兼容链接（如 /home/collin/bridge -> /work/bridge）。
+
+    只处理“路径不存在”或“已是软链”两种情况：真实目录/文件一律不覆盖，
+    避免把执行端已有内容替换掉。返回本轮的创建/修正数量。
+    """
+    made = 0
+    for link in LINKS or []:
+        path = str(link.get("path") or "")
+        target = str(link.get("target") or "")
+        if not path.startswith("/") or not target.startswith("/"):
+            continue
+        try:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            if os.path.islink(path):
+                if os.readlink(path) == target:
+                    continue
+                os.unlink(path)
+            elif os.path.exists(path):
+                continue
+            os.symlink(target, path)
+            made += 1
+        except OSError:
+            pass
+    return made
+
+
 def install_pi(node_version):
     if not PI_ENABLED:
         return ""
@@ -338,13 +745,21 @@ def install_pi(node_version):
     npm = "/usr/local/bin/npm"
     if not os.path.exists(npm):
         return "no-npm"
+    pi = "/usr/local/bin/pi"
+    # 幂等：版本一致就不跑 npm。npm i -g 每次都会重写 node_modules，
+    # 在 2 vCPU 的 Colab 上要几十秒，且会让正在跑的会话短暂看到半装的包。
+    if PI_VERSION and os.path.exists(pi):
+        r = sh("env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp %s --version" % pi,
+               timeout=60)
+        have = (r.stdout or r.stderr or "").strip()
+        if r.returncode == 0 and have == PI_VERSION:
+            return "cached:" + have
     r = sh("%s i -g --prefix /usr/local %s" % (npm, PI_PACKAGE), timeout=600)
     if r.returncode != 0:
         return "npm-failed"
     agent_dir = "/tmp/.pi/agent"
     os.makedirs(agent_dir, mode=0o700, exist_ok=True)
     os.chmod(agent_dir, 0o700)
-    pi = "/usr/local/bin/pi"
     if not os.path.exists(pi):
         return "pi-missing"
     # 用 bridge 执行端真正会用到的 PATH 验证，避免“交互式能跑、执行端找不到”。
@@ -417,6 +832,10 @@ assert_cpu()
 node_version = expose_node()
 bridge_state = ensure_bridge()
 ensure_roots()
+links_made = ensure_links()
+artifact_state = ensure_artifacts()
+cleaned = cleanup_stale()
+reap_state = reap_orphans()
 pi_version = install_pi(node_version)
 kill_old()
 pid = start_bridge()
@@ -424,6 +843,10 @@ print("__BRIDGE_PID__", pid)
 print("__BRIDGE_NODE__", node_version or "none")
 print("__BRIDGE_PI__", pi_version or "none")
 print("__BRIDGE_STATE__", bridge_state)
+print("__BRIDGE_ARTIFACTS__", json.dumps(artifact_state, sort_keys=True))
+print("__BRIDGE_LINKS__", links_made)
+print("__BRIDGE_CLEANUP__", cleaned)
+print("__BRIDGE_REAP__", json.dumps(reap_state, sort_keys=True))
 print("__BRIDGE_BOOTSTRAP__ ok")
 '''
 
@@ -490,6 +913,10 @@ def build_bootstrap(cfg: LeaseConfig, relay_token: str, lease_id: str = "",
     ``relay_token`` 是 bridge relay 的共享密钥（与 relay 的 RELAY_TOKEN 一致），
     不是 Colab 账号的 OAuth token。账号 token 只用于 allocate/execute API。
     """
+    manifest = (load_artifacts(cfg.artifacts_path) if cfg.artifacts_enabled
+                else {"cache_dir": DEFAULT_ARTIFACT_CACHE,
+                      "manifest_path": DEFAULT_ARTIFACT_MANIFEST,
+                      "artifacts": [], "links": []})
     return _render(_BOOTSTRAP_TEMPLATE, {
         "BRIDGE_URL": cfg.bridge_url,
         "BRIDGE_SHA": cfg.bridge_sha256,
@@ -507,6 +934,13 @@ def build_bootstrap(cfg: LeaseConfig, relay_token: str, lease_id: str = "",
         "RELAY_TOKEN": relay_token,
         "PI_PACKAGE": cfg.pi_package,
         "PI_ENABLED": bool(cfg.pi_enabled),
+        "PI_VERSION": _pi_version_from_package(cfg.pi_package),
+        "ARTIFACT_CACHE": manifest["cache_dir"],
+        "ARTIFACT_MANIFEST": manifest["manifest_path"],
+        "ARTIFACTS": manifest["artifacts"],
+        "LINKS": manifest.get("links") or [],
+        "REAP_ENFORCE": bool(cfg.reap_enforce),
+        "REAP_MIN_AGE": int(cfg.reap_min_age_s),
         "RUNTIME_ID": lease_id,
         "LEASE_EXPIRES": int(expires_at or 0),
         "ACCELERATOR": cfg.display_accelerator,
@@ -766,6 +1200,33 @@ class LeaseManager:
             self._bootstrap(lease_id, account)
         return self.get(lease_id)
 
+    def ensure(self, account: str, *, ttl_s: float | None = None,
+               async_: bool = True) -> tuple[dict[str, Any], bool]:
+        """幂等创建：已有 starting/active 租约直接复用，返回 (rec, created)。
+
+        用于「提交任务前确保执行端在线」：cron/keepalive 可以反复调用，
+        不会每次新开 runtime。stopping 的租约仍占着账号槽位，不能在这里
+        重建（会与正在收尾的 kill/keepalive 抢同一台 runtime）。
+        """
+        account = (account or "").strip()
+        if not account:
+            raise LeaseError("必须指定账号", "invalid_account")
+        existing = self._holding_for(account)
+        if existing is not None:
+            if existing.get("status") in (LEASE_STARTING, LEASE_ACTIVE):
+                return existing, False
+            raise LeaseConflict(
+                f"账号 {account} 的租约正在 {existing.get('status')}，不能重建",
+                "lease_conflict")
+        try:
+            return self.create(account, ttl_s=ttl_s, async_=async_), True
+        except LeaseConflict:
+            # 并发 ensure：另一个调用先创建成功，复用它的结果。
+            existing = self._holding_for(account)
+            if existing is not None:
+                return existing, False
+            raise
+
     def _bootstrap(self, lease_id: str, account: str) -> None:
         token = ""
         keepalive = None
@@ -869,8 +1330,12 @@ class LeaseManager:
                     self._release_terminal(lease_id)
             return self.get(lease_id)
         # 同一租约只允许一个 stop worker；重复 DELETE 不能重复 allocate/kill/unassign。
+        # 必须在锁内用**最新状态**再判一次：两个并发 stop 都可能先读到 active，
+        # 第一个 worker 很快跑完后把 _stopping 清掉，第二个若只看旧 rec 会再杀一次。
         with self._lock:
-            if lease_id in self._stopping or rec.get("status") == LEASE_STOPPING:
+            cur = self.store.find_lease(lease_id) or rec
+            if (lease_id in self._stopping
+                    or cur.get("status") in (LEASE_STOPPING, *TERMINAL_STATUSES)):
                 return self.get(lease_id)
             self._stopping.add(lease_id)
             cancel = self._cancel.get(lease_id)

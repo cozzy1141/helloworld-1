@@ -154,6 +154,35 @@ class LeaseManagerTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_ACTIVE)
 
+    def test_ensure_is_idempotent_under_concurrency(self):
+        rec = self.mgr.create("primary", async_=False)
+        got, created = self.mgr.ensure("primary", async_=False)
+        self.assertFalse(created)
+        self.assertEqual(got["id"], rec["id"])
+
+        self.mgr.stop(rec["id"], async_=False)
+        # 终态租约不再占槽位，ensure 应能重建一个新的。
+        got2, created2 = self.mgr.ensure("primary", async_=False)
+        self.assertTrue(created2)
+        self.assertNotEqual(got2["id"], rec["id"])
+
+    def test_ensure_racing_callers_share_one_lease(self):
+        results = []
+        barrier = threading.Barrier(2)
+
+        def run():
+            barrier.wait(5)
+            results.append(self.mgr.ensure("primary", async_=False))
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len({r[0]["id"] for r in results}), 1)
+        self.assertEqual(sum(1 for _, created in results if created), 1)
+
     def test_duplicate_account_is_conflict(self):
         self.mgr.create("primary", async_=False)
         with self.assertRaises(el.LeaseConflict):
@@ -284,7 +313,7 @@ class LeaseManagerTest(unittest.TestCase):
             t.start()
         for t in threads:
             t.join(5)
-        kills = [e for e in self.rt.execs if "SIGTERM" in e["code"]]
+        kills = [e for e in self.rt.execs if "__BRIDGE_KILLED__" in e["code"]]
         self.assertEqual(len(kills), 1, "重复 stop 不能重复杀进程")
         self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-test")])
 
@@ -434,6 +463,72 @@ class LeaseManagerTest(unittest.TestCase):
         # Colab 没有 /work，而 path_map 默认指向它：bootstrap 必须先建目录。
         self.assertIn("ensure_roots()", code)
         self.assertIn("os.makedirs(root", code)
+
+    def test_bootstrap_is_valid_python_and_has_artifact_cache(self):
+        code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
+        # 模板是拼出来的，语法错误只有在 Colab 里才会炸；本地先编译一遍。
+        compile(code, "<bootstrap>", "exec")
+        self.assertIn("ARTIFACT_CACHE", code)
+        self.assertIn("ARTIFACT_MANIFEST", code)
+        self.assertIn("claude-agent-acp", code)
+        self.assertIn("pi-acpinator", code)
+        self.assertIn("e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70", code)
+        self.assertIn("766cba2aa9fc7c08075b0fcf78a14c5a3ea3f7ca5987b2c1c486ca6e5575f310", code)
+        # 与 bridge 的 artifact 缓存共用同一目录/布局（sha256/<sha>）。
+        self.assertIn("/work/.cache/bridge/artifacts", code)
+        self.assertIn('os.path.join(ARTIFACT_CACHE, "sha256"', code)
+        self.assertIn("sha256_file", code)
+        # 只按清单点名的成员落盘，不能用 extractall（路径穿越）。
+        self.assertIn("_install_tar", code)
+        self.assertNotIn("extractall(", code)
+        # 下载必须带 UA（Cloudflare 1010）。
+        self.assertIn("bridge-executor/2.0", code)
+        # lease 自己的临时物要有 TTL 回收；Colab 侧没有本地 reaper。
+        self.assertIn("cleanup_stale", code)
+        self.assertIn("/tmp/.acp-env", code)
+        self.assertIn("_cacache/tmp", code)
+        # 孤儿 adapter 回收：默认 observe（enforce=False），只认 PPID=1 的已知进程。
+        self.assertIn("reap_orphans", code)
+        self.assertIn("__BRIDGE_REAP__", code)
+        self.assertIn("REAP_ENFORCE = False", code)
+        self.assertIn("/proc/%d/stat", code)
+        self.assertIn("claude-agent-acp", code)
+        # path_map 兼容链接：/home/collin/bridge -> /work/bridge 不再手建。
+        self.assertIn("ensure_links", code)
+        self.assertIn("__BRIDGE_LINKS__", code)
+        self.assertIn("/home/collin/bridge", code)
+        self.assertIn("/work/bridge", code)
+
+    def test_reap_can_be_enforced(self):
+        self.cfg.reap_enforce = True
+        self.cfg.reap_min_age_s = 120
+        code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
+        self.assertIn("REAP_ENFORCE = True", code)
+        self.assertIn("REAP_MIN_AGE = 120", code)
+        compile(code, "<bootstrap>", "exec")
+
+    def test_bootstrap_skips_npm_when_pi_version_matches(self):
+        code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
+        self.assertIn("PI_VERSION", code)
+        self.assertIn('"cached:" + have', code)
+        self.assertIn('env -i PATH=/usr/local/bin', code)
+
+    def test_artifacts_can_be_disabled(self):
+        self.cfg.artifacts_enabled = False
+        code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
+        self.assertIn("ARTIFACTS = []", code)
+        self.assertNotIn("e6928844", code)
+        self.assertNotIn("766cba2a", code)
+
+    def test_load_artifacts_missing_is_empty(self):
+        doc = el.load_artifacts(str(self.base / "missing.json"))
+        self.assertEqual(doc["artifacts"], [])
+        self.assertEqual(doc["cache_dir"], el.DEFAULT_ARTIFACT_CACHE)
+
+    def test_pi_version_from_package(self):
+        self.assertEqual(el._pi_version_from_package("@earendil-works/pi-coding-agent@1.5.2"),
+                         "1.5.2")
+        self.assertEqual(el._pi_version_from_package("pi"), "")
 
     def test_publishes_public_lease_state_without_tokens(self):
         state_file = self.base / "colab-lease.json"

@@ -51,9 +51,21 @@ Colab CPU runtime（colab-lab admin 持有 lease）
 1. 把 `/tools/node/bin/{node,npm,npx}` symlink 到 `/usr/local/bin`；
 2. `npm i -g --prefix /usr/local @earendil-works/pi-coding-agent@1.5.2`，并用执行端
    实际 PATH（`env -i PATH=/usr/local/bin:...`）验证 `pi --version`；
+   **已装且版本一致时跳过 npm**；
 3. `ensure_roots()` 创建 `-roots` 里的目录。Colab 只有 `/content`，没有 `/work`；
    控制面 `path_map` 默认把 `/home/collin` 映射到 `/work`，缺目录时
    `bridge exec -cwd /home/collin` 会直接 400（cwd not a directory）。
+
+此外 bootstrap 会按 `harness/artifacts-colab.json` 幂等安装 ACP adapter/CLI
+（claude-agent-acp、pi-acpinator）：内容寻址缓存
+`/work/.cache/bridge/artifacts/sha256/<sha>`（与 `bridge artifacts` 共用），
+sha256 校验后才落盘，单个可选工件失败不阻断 bridge/pi。清单/manifest/GC 的
+完整说明见 [RUNTIME-LIFECYCLE-2026-11-22.md](RUNTIME-LIFECYCLE-2026-11-22.md)。
+
+bootstrap 还会调用 `reap_orphans()`：只观察“父进程已退出（PPID=1）且存活超过
+`reap_min_age_s`（默认 900s）”的已知 adapter/CLI，结果写进
+`__BRIDGE_REAP__`；默认不杀，`reap_enforce=True`（或 `BRIDGE_REAP=1`）才
+TERM/KILL，`BRIDGE_REAP=0` 完全关闭。
 
 同时 bootstrap 给 `bridge serve` 注入运行时租约环境变量（只有元数据，没有 token）：
 
@@ -149,7 +161,7 @@ python3 harness/admin_app.py --port 8790 --trust-proxy --secure-cookie \
   --bridge-public-url https://colab.stickland.top \
   --relay-token-file ~/.config/bridge/colab.token \
   --lease-state-file ~/.config/bridge/colab-lease.json \
-  --lease-accelerator '' --lease-ttl 21600
+  --lease-accelerator '' --lease-ttl 39600
 ```
 
 如果暂时没有 `colab-relay.stickland.top` 的 DNS，可复用已经存在的路径路由：
