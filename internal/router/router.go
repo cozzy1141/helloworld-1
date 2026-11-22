@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -55,6 +56,46 @@ type Router struct {
 	cache map[string]cached
 }
 
+// resolveTokenFile 解析 token_file 的实际路径。
+//
+// backends.json 里的 token_file 通常写成宿主绝对路径（如
+// /home/collin/.config/bridge/ecs.token）。当 bridge 被容器化、配置目录被挂载到
+// 容器内另一路径（如 /home/bridge/.config/bridge）时，配置文件里的宿主绝对路径
+// 在容器内不存在，读不到密钥 → HMAC 签名用空密钥 → 需要签名的 /v1/sysinfo 等接口
+// 返回 401，而免签的 /v1/health 仍报在线，面板呈现「在线 + 401」的自相矛盾状态。
+//
+// 解析优先级（改动对宿主零影响，纯增量回退）：
+//  1. 原路径可用 → 原样返回（宿主部署行为完全不变）；
+//  2. ~ 开头 → 按 HOME 展开后再判断；
+//  3. 原路径不可用且为绝对路径 → 回退到「配置文件所在目录 / 同名文件」，
+//     这正是容器挂载后密钥文件实际所在的位置；
+//  4. 仍不可用 → 返回原路径（保持原有报错/降级行为）。
+func resolveTokenFile(configPath, tokenFile string) string {
+	if tokenFile == "" {
+		return ""
+	}
+	if _, err := os.Stat(tokenFile); err == nil {
+		return tokenFile
+	}
+	// ~ 展开（相对当前 HOME）。
+	if strings.HasPrefix(tokenFile, "~/") || tokenFile == "~" {
+		if home, err := os.UserHomeDir(); err == nil {
+			expanded := filepath.Join(home, strings.TrimPrefix(tokenFile, "~/"))
+			if _, err := os.Stat(expanded); err == nil {
+				return expanded
+			}
+		}
+	}
+	// 容器回退：配置文件同目录下的同名文件。
+	if filepath.IsAbs(tokenFile) && configPath != "" {
+		candidate := filepath.Join(filepath.Dir(configPath), filepath.Base(tokenFile))
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return tokenFile
+}
+
 // Load 从文件加载配置；支持 token_env 间接引用，避免密钥落盘。
 func Load(path string) (*Router, error) {
 	raw, err := os.ReadFile(path)
@@ -71,6 +112,7 @@ func Load(path string) (*Router, error) {
 			b.Token = os.Getenv(b.TokenEnv)
 		}
 		if b.Token == "" && b.TokenFile != "" {
+			b.TokenFile = resolveTokenFile(path, b.TokenFile)
 			if raw, err := os.ReadFile(b.TokenFile); err == nil {
 				b.Token = strings.TrimSpace(string(raw))
 			}

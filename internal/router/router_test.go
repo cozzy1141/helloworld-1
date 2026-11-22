@@ -237,3 +237,57 @@ func TestLegacyBackendIgnoresEstMB(t *testing.T) {
 		t.Fatalf("旧后端不该被 EstMB 过滤: %+v", got)
 	}
 }
+
+// token_file 路径回退：容器化后配置里的宿主绝对路径失效，应回退到
+// 配置文件同目录下的同名文件（即挂载进容器的密钥），避免 HMAC 401。
+func TestResolveTokenFileFallbackToConfigDir(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "backends.json")
+	// 模拟容器内：配置在 /tmp/x/backends.json，密钥同目录，但配置里写的是宿主绝对路径。
+	tokenPath := filepath.Join(dir, "ecs.token")
+	if err := os.WriteFile(tokenPath, []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hostAbs := filepath.Join(dir, "nonexistent-host", "ecs.token")
+	got := resolveTokenFile(cfgPath, hostAbs)
+	if got != tokenPath {
+		t.Fatalf("期望回退到配置同目录 %s，得到 %s", tokenPath, got)
+	}
+	// 原路径可用时必须原样返回（宿主行为不变）。
+	real := resolveTokenFile(cfgPath, tokenPath)
+	if real != tokenPath {
+		t.Fatalf("原路径可用应原样返回，得到 %s", real)
+	}
+	// 两者都不存在时保持原路径，不改变既有降级行为。
+	missing := "/no/such/dir/nope.token"
+	if r := resolveTokenFile(cfgPath, missing); r != missing {
+		t.Fatalf("都不可用应返回原路径，得到 %s", r)
+	}
+}
+
+// Load 端到端：配置的 token_file 指向失效宿主绝对路径时，仍应从配置同目录读到密钥。
+func TestLoadTokenFileFallback(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "backends.json")
+	if err := os.WriteFile(filepath.Join(dir, "ecs.token"), []byte("abcdef0123456789abcdef0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := map[string]any{
+		"backends": []map[string]any{{
+			"name": "agent", "url": "http://127.0.0.1:19001", "priority": 10,
+			"token_file": filepath.Join(dir, "nonexistent-host", "ecs.token"),
+		}},
+	}
+	raw, _ := json.Marshal(cfg)
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toks := rt.Config().Backends[0].Token
+	if toks != "abcdef0123456789abcdef0123456789" {
+		t.Fatalf("应从配置同目录读到密钥，得到 %q", toks)
+	}
+}
