@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""租约热轮转的纯决策层。
+
+设计约束
+--------
+* 决策不碰网络/线程/磁盘：输入是 ``now`` + 账号/租约快照，输出是一组 Action。
+  真正的副作用（LeaseManager.create/stop、bridge draining、affinity 改写）
+  由 RotationController 执行；本模块因此可以完全离线单测。
+* 硬不变量：**后继 lease 到 READY（active）之前，绝不停旧的 active lease。**
+* 账号选择复用 scheduler 的语义：停用 / 冷却 / 最小间隔 / 失败退避，再叠加
+  24h / 7d 的滚动预算。Google 不公布真实配额，所以预算只是软约束，靠
+  412/429 反馈修正。
+
+术语
+----
+* active：当前接流量的 lease（``role="active"``）。
+* warm：提前拉起、等待接棒的后继 lease（``role="warm"``）。
+* draining：active 已确定要下线，新流量不应再进入；等人/时间排空后 stop。
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Iterable
+
+# 租约状态（与 executor_lease.py 保持一致）
+STARTING = "starting"
+ACTIVE = "active"
+STOPPING = "stopping"
+STOPPED = "stopped"
+FAILED = "failed"
+LOST = "lost"
+
+HOLDING_STATUSES = {STARTING, ACTIVE, STOPPING}
+TERMINAL_STATUSES = {STOPPED, FAILED, LOST}
+
+# 租约角色
+ROLE_ACTIVE = "active"
+ROLE_WARM = "warm"
+
+
+# ── 账号用量与预算 ──────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Budget:
+    """账号的软预算。数值是经验值，不是 Google 的真实配额。"""
+
+    max_hours_24h: float = 4.0
+    max_hours_7d: float = 20.0
+    max_starts_24h: int = 3
+
+
+@dataclass(frozen=True)
+class Usage:
+    hours_24h: float = 0.0
+    hours_7d: float = 0.0
+    starts_24h: int = 0
+
+
+@dataclass(frozen=True)
+class AccountView:
+    slug: str
+    backend: str                      # 例如 colab-a / colab-b，必须与 relay -backend 一致
+    enabled: bool = True
+    cooldown_until: float = 0.0
+    consecutive_failures: int = 0
+    last_used: float | None = None
+    usage: Usage = field(default_factory=Usage)
+    budget: Budget = field(default_factory=Budget)
+
+
+@dataclass(frozen=True)
+class LeaseView:
+    id: str
+    account: str
+    name: str                          # backend 名（serve -name / relay -backend）
+    status: str
+    role: str = ""                     # active / warm / ""（旧记录）
+    created: float = 0.0
+    started: float | None = None
+    expires_at: float | None = None
+    draining: bool = False
+    draining_since: float | None = None
+    finished: float | None = None
+    unassigned: bool = False
+
+
+@dataclass(frozen=True)
+class RotationConfig:
+    #: 默认关闭：轮转会在两个账号上同时占 runtime，必须由运维显式打开。
+    enabled: bool = False
+    lead_s: float = 900.0              # 提前多久拉起后继（bootstrap + probe + 排空）
+    window_s: float = 6 * 3600.0       # 一次租约计划服务时长
+    drain_timeout_s: float = 300.0     # draining 最长等待
+    unassign_after_s: float = 900.0    # stop 后多久释放 runtime（0 = 不自动释放）
+    min_interval_s: float = 30.0       # 同账号两次分配的礼貌间隔
+    min_window_s: float = 1800.0       # 预算不足 30 分钟就不用这个号
+
+
+# ── Action：决策层唯一输出 ──────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class CreateLease:
+    account: str
+    backend: str
+    ttl_s: float
+    role: str = ROLE_WARM
+
+
+@dataclass(frozen=True)
+class MarkDraining:
+    lease_id: str
+    backend: str
+
+
+@dataclass(frozen=True)
+class ClearDraining:
+    backend: str
+
+
+@dataclass(frozen=True)
+class Promote:
+    lease_id: str
+    backend: str
+
+
+@dataclass(frozen=True)
+class StopLease:
+    lease_id: str
+    force_unassign: bool = False
+
+
+@dataclass(frozen=True)
+class UnassignLease:
+    lease_id: str
+
+
+@dataclass(frozen=True)
+class Alert:
+    kind: str
+    message: str
+
+
+@dataclass
+class Plan:
+    now: float
+    active: LeaseView | None = None
+    warm: LeaseView | None = None
+    actions: list[Any] = field(default_factory=list)
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+    reason: str = ""
+
+
+# ── 账号选择 ────────────────────────────────────────────────────────────────
+
+def _still_holding(lease: LeaseView) -> bool:
+    return lease.status in HOLDING_STATUSES
+
+
+def _warm_stuck(warm: LeaseView, now: float, cfg: RotationConfig) -> bool:
+    """warm 超过预期 bootstrap 时间还没 READY；调用方应发告警而不是静默等。"""
+    started = warm.started or warm.created or now
+    return now - started >= max(cfg.lead_s, 60.0)
+
+
+def _pick_active(leases: Iterable[LeaseView]) -> LeaseView | None:
+    rows = list(leases)
+    explicit = [l for l in rows if l.role == ROLE_ACTIVE]
+    if explicit:
+        # 只有 holding 的才算“当前在服务”；failed/lost 要返回给上层做故障转移；
+        # 全是 stopped 时返回 None，让 plan 走“重新起一个 active”的路径。
+        holding = [l for l in explicit if _still_holding(l)]
+        if holding:
+            return max(holding, key=lambda l: l.created)
+        failed = [l for l in explicit if l.status in (FAILED, LOST)]
+        if failed:
+            return max(failed, key=lambda l: l.created)
+        return None
+    # 兼容旧记录：没有 role 时，把 active/starting 视为当前。
+    legacy = [l for l in rows if l.role == "" and l.status in (ACTIVE, STARTING)]
+    if legacy:
+        return max(legacy, key=lambda l: l.created)
+    return None
+
+
+def _pick_warm(leases: Iterable[LeaseView]) -> LeaseView | None:
+    # STOPPING 的 warm 已经在收尾，不能拿来当“后继已就绪/正在拉起”的证据。
+    rows = [l for l in leases if l.role == ROLE_WARM and l.status in (STARTING, ACTIVE)]
+    return max(rows, key=lambda l: l.created) if rows else None
+
+
+def _granted_window(acc: AccountView, cfg: RotationConfig) -> tuple[float, float] | None:
+    """返回 (lease TTL, 实际可服务时长)；预算不足返回 None。
+
+    TTL 包含 lead：runtime 从 allocate 就开始算时间，提前拉起的 lead 会吃掉
+    租约窗口，所以 TTL = 可服务时长 + lead。
+    """
+    if acc.usage.starts_24h >= acc.budget.max_starts_24h:
+        return None
+    remain_24h = (acc.budget.max_hours_24h - acc.usage.hours_24h) * 3600.0
+    remain_7d = (acc.budget.max_hours_7d - acc.usage.hours_7d) * 3600.0
+    avail = min(cfg.window_s, remain_24h, remain_7d)
+    granted = avail - cfg.lead_s
+    if granted < cfg.min_window_s:
+        return None
+    return granted + cfg.lead_s, granted
+
+
+def _eligibility(acc: AccountView, now: float, cfg: RotationConfig,
+                 holding: set[str], exclude: set[str]) -> tuple[bool, str]:
+    if not acc.enabled:
+        return False, "已停用"
+    if acc.slug in exclude:
+        return False, "当前 active，跳过"
+    if acc.slug in holding:
+        return False, "占用中：该号还有一个 runtime"
+    if acc.cooldown_until > now:
+        return False, f"冷却中：还剩 {int(acc.cooldown_until - now)} 秒"
+    if acc.last_used is not None and now - acc.last_used < cfg.min_interval_s:
+        return False, f"刚用过：距上次 {int(now - acc.last_used)} 秒"
+    if acc.usage.starts_24h >= acc.budget.max_starts_24h:
+        return False, "24h 启动次数已达上限"
+    return True, "可用"
+
+
+def pick_account(now: float, cfg: RotationConfig, accounts: Iterable[AccountView],
+                 leases: Iterable[LeaseView], *,
+                 exclude: Iterable[str] = ()) -> tuple[AccountView | None, list[dict[str, Any]]]:
+    """按调度器同款语义挑号；返回 (账号, 候选评估表)。"""
+    holding = {l.account for l in leases if _still_holding(l)}
+    exclude_set = set(exclude)
+    rows: list[dict[str, Any]] = []
+    usable: list[AccountView] = []
+    for acc in accounts:
+        ok, reason = _eligibility(acc, now, cfg, holding, exclude_set)
+        grant = _granted_window(acc, cfg)
+        if ok and grant is None:
+            ok, reason = False, "预算不足（24h/7d 可服务时长不够）"
+        rows.append({
+            "slug": acc.slug,
+            "backend": acc.backend,
+            "ok": ok,
+            "reason": reason,
+            "granted_s": grant[1] if grant else 0.0,
+            "consecutive_failures": acc.consecutive_failures,
+            "last_used": acc.last_used,
+            "hours_24h": acc.usage.hours_24h,
+            "hours_7d": acc.usage.hours_7d,
+            "starts_24h": acc.usage.starts_24h,
+        })
+        if ok:
+            usable.append(acc)
+    usable.sort(key=lambda a: (a.consecutive_failures, a.last_used or 0.0, a.slug))
+    rows.sort(key=lambda r: (not r["ok"], r["consecutive_failures"], r["slug"]))
+    return (usable[0] if usable else None), rows
+
+
+# ── 主决策 ──────────────────────────────────────────────────────────────────
+
+def plan(now: float, cfg: RotationConfig, accounts: Iterable[AccountView],
+         leases: Iterable[LeaseView], *,
+         active_sessions: int | None = None) -> Plan:
+    """给出一轮轮转应该执行的动作。
+
+    ``active_sessions``：当前 active 后端上的会话/任务数；None 表示未知，
+    此时 draining 只按 ``drain_timeout_s`` 计时（Phase 1 exec-only 的用法）。
+    """
+    accounts = list(accounts)
+    leases = list(leases)
+    out = Plan(now=now)
+    if not cfg.enabled:
+        out.reason = "rotation disabled"
+        return out
+
+    active = _pick_active(leases)
+    warm = _pick_warm(leases)
+    out.active, out.warm = active, warm
+    # 近期失败过的 warm 账号不能在同一条决策里被再次选中；否则 warm bootstrap
+    # 失败后会立即在同一账号上重试，连续撞 412/惩罚态。
+    failed_warm_accounts = {
+        l.account for l in leases
+        if l.role == ROLE_WARM and l.status in (FAILED, LOST) and l.account
+    }
+
+    # 旧租约 stop 后按策略释放 runtime；幂等，由执行器标记 unassigned。
+    # 同一账号上已经有新的 holding 租约时绝不能 unassign：那会拔掉新执行端。
+    live_accounts = {l.account for l in leases if _still_holding(l) and l.account}
+    if cfg.unassign_after_s > 0:
+        for l in leases:
+            if (l.status == STOPPED and not l.unassigned and l.finished is not None
+                    and l.account not in live_accounts
+                    and now - l.finished >= cfg.unassign_after_s):
+                out.actions.append(UnassignLease(l.id))
+
+    # 部分完成的 handoff：Promote 落盘后会有两个 role=active；停掉旧的 holding
+    # active，保证 StopLease 跨 tick 幂等地重试。
+    if active is not None:
+        for l in leases:
+            if (l.role == ROLE_ACTIVE and l.id != active.id
+                    and _still_holding(l) and l.status != STOPPING):
+                out.actions.append(StopLease(l.id, False))
+        if active.status == STOPPING:
+            out.reason = "active stopping"
+            return out
+
+    # 没有 active：接 warm，或从零起一个。
+    if active is None:
+        if warm and warm.status == ACTIVE:
+            out.actions += [Promote(warm.id, warm.name), ClearDraining(warm.name)]
+            out.reason = "adopt ready warm"
+        elif warm:
+            if _warm_stuck(warm, now, cfg):
+                out.actions.append(Alert("successor_stuck",
+                                         f"warm {warm.id} 仍未 READY（{warm.status}）"))
+            out.reason = "wait for warm"
+        else:
+            acc, rows = pick_account(now, cfg, accounts, leases,
+                                     exclude=failed_warm_accounts)
+            out.candidates = rows
+            if acc:
+                grant = _granted_window(acc, cfg)
+                assert grant is not None
+                out.actions.append(CreateLease(acc.slug, acc.backend, grant[0], ROLE_ACTIVE))
+                out.reason = "bootstrap first lease"
+            else:
+                out.actions.append(Alert("no_account", "没有可用账号"))
+                out.reason = "no account"
+        return out
+
+    # active 已经 failed/lost：有 warm 就直接接，没有就紧急拉起。
+    if active.status in (FAILED, LOST):
+        out.actions.append(Alert("active_lost", f"active {active.id} {active.status}"))
+        if warm and warm.status == ACTIVE:
+            out.actions += [Promote(warm.id, warm.name), ClearDraining(active.name)]
+            out.reason = "failover to warm"
+        elif warm:
+            if _warm_stuck(warm, now, cfg):
+                out.actions.append(Alert("successor_stuck",
+                                         f"warm {warm.id} 仍未 READY（{warm.status}）"))
+            out.reason = "wait for warm after active loss"
+        else:
+            acc, rows = pick_account(now, cfg, accounts, leases,
+                                     exclude={active.account} | failed_warm_accounts)
+            out.candidates = rows
+            if acc:
+                grant = _granted_window(acc, cfg)
+                assert grant is not None
+                out.actions.append(CreateLease(acc.slug, acc.backend, grant[0], ROLE_ACTIVE))
+                out.reason = "emergency create after active loss"
+            else:
+                out.actions.append(Alert("no_account", "active 丢失且没有可用账号"))
+                out.reason = "no account after loss"
+        return out
+
+    if active.status == STARTING:
+        out.reason = "active starting"
+        return out
+
+    # 后继已经没救：清掉 draining，回到“继续用当前”的状态。
+    failed_warm = [l for l in leases if l.role == ROLE_WARM and l.status in (FAILED, LOST)]
+    if failed_warm:
+        l = failed_warm[-1]
+        out.actions.append(Alert("successor_failed", f"warm {l.id} {l.status}"))
+    if active.draining and not (warm and warm.status in (STARTING, ACTIVE)):
+        out.actions.append(Alert("draining_without_successor",
+                                 "后继失败，取消 draining，继续使用当前 lease"))
+        out.actions.append(ClearDraining(active.name))
+
+    if warm and warm.status == STARTING:
+        if _warm_stuck(warm, now, cfg):
+            out.actions.append(Alert("successor_stuck",
+                                     f"warm {warm.id} 仍未 READY（{warm.status}）"))
+        out.reason = "warm starting"
+        return out
+
+    # 后继 READY：先 draining，排空后 Promote + Stop。
+    if warm and warm.status == ACTIVE:
+        if not active.draining:
+            out.actions.append(MarkDraining(active.id, active.name))
+            out.reason = "successor ready -> drain"
+            return out
+        drained = active_sessions is not None and active_sessions <= 0
+        if not drained and active.draining_since is not None:
+            drained = now - active.draining_since >= cfg.drain_timeout_s
+        if drained:
+            out.actions += [
+                Promote(warm.id, warm.name),
+                StopLease(active.id, False),
+                ClearDraining(active.name),
+            ]
+            out.reason = "handoff complete"
+        else:
+            out.reason = "draining"
+        return out
+
+    # 没有 ready 的后继：临期才拉起，避免长期占两个 runtime。
+    remaining = None if active.expires_at is None else active.expires_at - now
+    if remaining is None or remaining > cfg.lead_s:
+        out.reason = "healthy" if remaining is None else f"healthy, remaining={remaining:.0f}s"
+        return out
+
+    acc, rows = pick_account(now, cfg, accounts, leases,
+                             exclude={active.account} | failed_warm_accounts)
+    out.candidates = rows
+    if acc:
+        grant = _granted_window(acc, cfg)
+        assert grant is not None
+        out.actions.append(CreateLease(acc.slug, acc.backend, grant[0], ROLE_WARM))
+        out.reason = f"create successor, remaining={remaining:.0f}s"
+    else:
+        out.actions.append(Alert("no_successor", "临期但没有可用账号"))
+        out.reason = "no successor account"
+    return out
+
+
+# ── 滚动用量账本 ────────────────────────────────────────────────────────────
+
+class UsageLedger:
+    """按小时桶记录 runtime 实际存活时长；用于 24h/7d 滑动窗口。
+
+    Google 的配额不透明，这里记录的是“我们把 runtime 占了多久”，
+    包括 warm-up 和 stop 后未 unassign 的时间。
+    """
+
+    def __init__(self, buckets: dict[int, float] | None = None,
+                 starts: Iterable[float] = ()) -> None:
+        self.buckets: dict[int, float] = {int(k): float(v) for k, v in (buckets or {}).items()}
+        self.starts: list[float] = [float(x) for x in starts]
+
+    @staticmethod
+    def _hour(ts: float) -> int:
+        return int(math.floor(ts / 3600.0))
+
+    def record_start(self, now: float) -> None:
+        self.starts.append(float(now))
+
+    def record_runtime(self, start: float, end: float) -> None:
+        """把 [start, end] 按小时切分累加；用于 lease stop 时结算。"""
+        if end <= start:
+            return
+        h = self._hour(start)
+        cur = float(start)
+        while cur < end:
+            boundary = (h + 1) * 3600.0
+            seg_end = min(float(end), boundary)
+            self.buckets[h] = self.buckets.get(h, 0.0) + (seg_end - cur)
+            cur = seg_end
+            h += 1
+
+    def _prune(self, now: float) -> None:
+        cutoff7 = now - 7 * 86400.0
+        self.buckets = {h: v for h, v in self.buckets.items()
+                        if (h + 1) * 3600.0 > cutoff7}
+        cutoff1 = now - 86400.0
+        self.starts = [s for s in self.starts if s > cutoff1]
+
+    def snapshot(self, now: float) -> Usage:
+        self._prune(now)
+        cutoff24 = now - 86400.0
+        cutoff7 = now - 7 * 86400.0
+        # 边界小时按重叠比例分摊；只取整桶会让 24h/7d 预算最多多算一小时。
+        h24 = self._window_seconds(cutoff24, now) / 3600.0
+        h7 = self._window_seconds(cutoff7, now) / 3600.0
+        return Usage(hours_24h=h24, hours_7d=h7, starts_24h=len(self.starts))
+
+    def _window_seconds(self, start: float, end: float) -> float:
+        total = 0.0
+        for h, seconds in self.buckets.items():
+            bstart, bend = h * 3600.0, (h + 1) * 3600.0
+            overlap = max(0.0, min(bend, end) - max(bstart, start))
+            if overlap:
+                total += float(seconds) * overlap / 3600.0
+        return total
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"buckets": {str(k): v for k, v in sorted(self.buckets.items())},
+                "starts": list(self.starts)}
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any] | None) -> "UsageLedger":
+        d = d or {}
+        return cls(buckets=d.get("buckets") or {}, starts=d.get("starts") or ())

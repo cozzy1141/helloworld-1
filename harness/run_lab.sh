@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 PORT="${1:-8790}"
 METRICS="${LAB_METRICS_PORT:-20242}"
 LOG_DIR="${LAB_LOG_DIR:-/tmp}"
+BRIDGE_BIN="${BRIDGE_BIN:-$HOME/.local/bin/bridge}"
 
 stop() {  # 只杀本脚本起的进程，模式里带方括号避免 pkill 打到自己
   pkill -f "[a]dmin_app.py --port ${PORT}" 2>/dev/null || true
@@ -14,11 +15,8 @@ stop() {  # 只杀本脚本起的进程，模式里带方括号避免 pkill 打�
   sleep 0.5
 }
 
-stop
-setsid nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-cookie \
-      > "${LOG_DIR}/admin.log" 2>&1 &
-echo "admin      pid=$! port=$PORT log=${LOG_DIR}/admin.log"
-
+# 先取 tunnel token，再停旧进程：取 token 失败时保持现有 tunnel 不动，
+# 而不是先把线上隧道杀掉再发现起不来。
 TOK=$(python3 - <<'PY'
 import sys; sys.path.insert(0, "harness")
 import deploy_cf as d
@@ -27,6 +25,18 @@ t = d.find_tunnel(api, acc, d.TUNNEL_NAME)
 print(api.need("GET", f"/accounts/{acc}/cfd_tunnel/{t['id']}/token")["result"])
 PY
 )
+
+stop
+setsid nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-cookie \
+      --bridge-bin "$BRIDGE_BIN" \
+      --bridge-public-url https://colab.uglycat.cc \
+      --relay-token-file "$HOME/.config/bridge/colab.token" \
+      --lease-state-file "$HOME/.config/bridge/colab-lease.json" \
+      --lease-relay-url wss://colab.uglycat.cc/v1/tunnel/register \
+      --lease-ttl 21600 \
+      > "${LOG_DIR}/admin.log" 2>&1 &
+echo "admin      pid=$! port=$PORT log=${LOG_DIR}/admin.log"
+
 TUNNEL_TOKEN="$TOK" setsid nohup cloudflared tunnel --no-autoupdate --metrics "127.0.0.1:${METRICS}" run \
       > "${LOG_DIR}/cloudflared.log" 2>&1 &
 echo "cloudflared pid=$! metrics=127.0.0.1:${METRICS} log=${LOG_DIR}/cloudflared.log"

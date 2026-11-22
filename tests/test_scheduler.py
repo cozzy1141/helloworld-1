@@ -94,6 +94,13 @@ class RankTest(unittest.TestCase):
         _, rows = sch.rank([acc("bad", enabled=False), acc("good", last_used=T0 - 999)], T0)
         self.assertEqual(rows[0]["slug"], "good")
 
+    def test_accepts_generator_input(self):
+        # rank() 内部要遍历两遍；生成器在第二遍会为空，必须在这里物化。
+        chosen, rows = sch.rank((a for a in [acc("a", last_used=T0 - 10)]), T0,
+                                min_interval_s=0)
+        self.assertIsNotNone(chosen, rows)
+        self.assertEqual(chosen.slug, "a")
+
 
 class TransitionTest(unittest.TestCase):
     def test_success_resets_backoff(self):
@@ -133,6 +140,12 @@ class StateStoreTest(unittest.TestCase):
         self.assertEqual(merged.email, "new@x")
         self.assertEqual(merged.consecutive_failures, 2)
 
+    def test_update_never_resurrects_a_deleted_account(self):
+        self.store.upsert(acc("a"))
+        self.assertTrue(self.store.remove("a"))
+        self.assertFalse(self.store.update(acc("a")))
+        self.assertEqual(self.store.accounts(), [])
+
     def test_persisted_and_permissions(self):
         self.store.upsert(acc("a"))
         self.assertEqual(oct(self.path.stat().st_mode & 0o777), "0o600")
@@ -147,10 +160,34 @@ class StateStoreTest(unittest.TestCase):
                                                    f"j{sch.MAX_JOBS + 2}"])
         self.assertEqual(len(json.loads(self.path.read_text())["jobs"]), sch.MAX_JOBS)
 
+    def test_corrupt_state_is_quarantined_not_silently_overwritten(self):
+        self.path.write_text("{not json")
+        fresh = sch.StateStore(self.path)
+        self.assertEqual(fresh.accounts(), [])
+        backups = list(self.path.parent.glob("state.json.corrupt-*"))
+        self.assertEqual(len(backups), 1, "坏文件必须保留为 .corrupt-*")
+        fresh.upsert(acc("a"))
+        self.assertEqual([a.slug for a in fresh.accounts()], ["a"])
+
+    def test_wrong_typed_state_is_quarantined(self):
+        self.path.write_text(json.dumps({"accounts": [], "jobs": {}, "leases": []}))
+        fresh = sch.StateStore(self.path)
+        self.assertEqual(fresh.accounts(), [])
+        self.assertTrue(list(self.path.parent.glob("state.json.corrupt-*")))
+
     def test_update_job(self):
         self.store.add_job({"id": "j1", "status": "queued"})
         self.store.update_job("j1", status="ok", exit_code=0)
         self.assertEqual(self.store.jobs()[0]["status"], "ok")
+
+    def test_leases_are_capped_but_holding_records_survive(self):
+        self.store.add_lease({"id": "a" * 12, "status": "active", "created": 0})
+        for i in range(sch.MAX_LEASES + 5):
+            self.store.add_lease({"id": f"{i:012x}", "status": "stopped",
+                                  "created": 1000 + i})
+        leases = self.store.leases()
+        self.assertLessEqual(len(leases), sch.MAX_LEASES)
+        self.assertIn("a" * 12, {r["id"] for r in leases}, "holding 租约不能被历史清理掉")
 
 
 if __name__ == "__main__":

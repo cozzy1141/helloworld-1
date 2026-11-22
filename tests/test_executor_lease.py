@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""执行端租约的离线测试：假 runtime + 真状态存储 + 真线程。
+
+覆盖创建/失败/停止/恢复/TTL/holding，以及最重要的安全性质：
+**token 不落 state、不进日志、不进错误信息**。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "harness"))
+
+import executor_lease as el  # noqa: E402
+import scheduler as sch  # noqa: E402
+
+TOKEN = "ya29.secret-relay-token-do-not-leak"
+RELAY_TOKEN = "relay-shared-secret-do-not-leak"
+PROXY_TOKEN = "proxy-token-do-not-leak"
+OK_STDOUT = (
+    "__BRIDGE_PID__ 4242\n"
+    "__BRIDGE_NODE__ 22.23.4\n"
+    "__BRIDGE_PI__ 1.5.2\n"
+    "__BRIDGE_STATE__ cached\n"
+    "__BRIDGE_BOOTSTRAP__ ok\n"
+)
+PROBE_ALIVE = 'probe\n__BRIDGE_PROBE__ {"alive": true, "output": "bridge serve"}\n'
+PROBE_DEAD = 'probe\n__BRIDGE_PROBE__ {"alive": false, "output": ""}\n'
+
+
+class FakeRuntime:
+    def __init__(self):
+        self.allocate_calls: list[tuple[str, str]] = []
+        self.sessions: list[tuple[str, str]] = []
+        self.execs: list[dict] = []
+        self.unassigns: list[tuple[str, str]] = []
+        self.keepalives: list[threading.Event] = []
+        self.gate: threading.Event | None = None
+        self.exec_gate: threading.Event | None = None
+        self.bootstrap_started = threading.Event()
+        self.allocate_error: Exception | None = None
+        self.exec_stdout = OK_STDOUT
+        self.exec_rc = 0
+        self.exec_errors: list[str] = []
+        self.endpoint = "m-s-test"
+        self.probe_stdout = PROBE_ALIVE
+
+    def allocate(self, token, accelerator, notebook_hash=None):
+        self.allocate_calls.append((token, accelerator, notebook_hash))
+        if self.gate is not None:
+            self.gate.wait(5)
+        if self.allocate_error is not None:
+            raise self.allocate_error
+        return {"endpoint": self.endpoint, "proxy_url": "https://proxy.invalid",
+                "proxy_token": PROXY_TOKEN}
+
+    def start_keepalive(self, token, endpoint):
+        ev = threading.Event()
+        self.keepalives.append(ev)
+        return ev
+
+    def create_session(self, proxy_url, proxy_token):
+        self.sessions.append((proxy_url, proxy_token))
+        return "kernel-1"
+
+    def execute_code(self, proxy_url, proxy_token, kernel_id, code,
+                     *, timeout, access_token, endpoint):
+        if "__BRIDGE_BOOTSTRAP__" in code:
+            self.bootstrap_started.set()
+            if self.exec_gate is not None:
+                self.exec_gate.wait(5)
+        if "__BRIDGE_PROBE__" in code:
+            return self.probe_stdout, "", 0
+        self.execs.append({"code": code, "timeout": timeout})
+        return self.exec_stdout, "", self.exec_rc
+
+    def unassign(self, token, endpoint):
+        self.unassigns.append((token, endpoint))
+
+
+class LeaseManagerTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.rt = FakeRuntime()
+        self.cfg = el.LeaseConfig(
+            bridge_url="https://colab.example/dl/bridge/deadbeef",
+            bridge_sha256="deadbeef", ttl_s=3600, monitor_interval_s=0.02)
+        self.mgr = el.LeaseManager(
+            self.store, token_for=lambda slug: TOKEN, relay_token=RELAY_TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate, start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=self.rt.execute_code, unassign=self.rt.unassign)
+
+    def tearDown(self):
+        self.mgr.shutdown()
+        self._tmp.cleanup()
+
+    # —— 创建 ——
+
+    def test_create_sync_reaches_active_and_uses_cpu(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+        self.assertEqual(rec["accelerator"], "CPU")
+        self.assertEqual(rec["endpoint"], "m-s-test")
+        self.assertEqual(rec["pid"], "4242")
+        self.assertEqual(rec["pi_version"], "1.5.2")
+        self.assertEqual(len(self.rt.allocate_calls), 1)
+        tok, acc, nbh = self.rt.allocate_calls[0]
+        self.assertEqual((tok, acc), (TOKEN, ""),
+                         "CPU 必须走 accelerator=''；传 'CPU' 会变成 GPU variant")
+        self.assertEqual(nbh, el.notebook_hash_for("primary", "colab"),
+                         "必须用稳定的 notebook hash，恢复时才能复用同一个 runtime")
+        self.assertEqual(len(self.rt.sessions), 1)
+        # bridge serve 的 BRIDGE_TOKEN 必须是 relay 共享密钥，不是 Colab OAuth token。
+        self.assertIn(RELAY_TOKEN, self.rt.execs[-1]["code"])
+        self.assertNotIn(TOKEN, self.rt.execs[-1]["code"])
+
+    def test_create_requires_relay_token(self):
+        mgr = el.LeaseManager(
+            self.store, token_for=lambda slug: TOKEN, config=self.cfg,
+            allocate=self.rt.allocate, start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=self.rt.execute_code, unassign=self.rt.unassign)
+        with self.assertRaises(el.LeaseError) as ctx:
+            mgr.create("primary", async_=False)
+        self.assertEqual(ctx.exception.error_code, "relay_token_missing")
+        self.assertEqual(self.store.leases(), [], "配置错误不应留下 failed 租约")
+
+    def test_non_finite_ttl_rejected(self):
+        with self.assertRaises(el.LeaseError) as ctx:
+            self.mgr.create("primary", ttl_s=float("nan"), async_=False)
+        self.assertEqual(ctx.exception.error_code, "bad_ttl")
+        self.assertEqual(self.store.leases(), [])
+
+    def test_create_is_async_by_default(self):
+        self.rt.gate = threading.Event()
+        rec = self.mgr.create("primary")
+        self.assertEqual(rec["status"], el.LEASE_STARTING)
+        self.rt.gate.set()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if self.mgr.get(rec["id"])["status"] == el.LEASE_ACTIVE:
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_ACTIVE)
+
+    def test_duplicate_account_is_conflict(self):
+        self.mgr.create("primary", async_=False)
+        with self.assertRaises(el.LeaseConflict):
+            self.mgr.create("primary", async_=False)
+
+    def test_concurrent_create_only_one_wins(self):
+        self.rt.gate = threading.Event()
+        barrier = threading.Barrier(2)
+        recs: list[dict] = []
+        conflicts: list[Exception] = []
+
+        def worker():
+            barrier.wait(5)
+            try:
+                recs.append(self.mgr.create("primary"))
+            except Exception as exc:  # noqa: BLE001
+                conflicts.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        self.rt.gate.set()
+        self.assertEqual(len(recs), 1, f"只能成功一个：{recs}")
+        self.assertEqual(len(conflicts), 1, conflicts)
+        self.assertIsInstance(conflicts[0], el.LeaseConflict)
+        self.assertEqual(len(self.store.leases()), 1)
+        # 等 bootstrap 真正跑完，避免 tearDown 清临时目录时后台线程还在写。
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if self.mgr.get(recs[0]["id"])["status"] == el.LEASE_ACTIVE:
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.mgr.get(recs[0]["id"])["status"], el.LEASE_ACTIVE)
+
+    def test_allocate_failure_marks_failed_and_stops_keepalive(self):
+        self.rt.allocate_error = RuntimeError(f"boom {TOKEN}")
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_FAILED)
+        self.assertNotIn(TOKEN, rec["error"], "错误信息必须打码")
+        self.assertNotIn(TOKEN, self.store.path.read_text())
+
+    def test_bootstrap_failure_marks_failed(self):
+        self.rt.exec_rc = 1
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_FAILED)
+        self.assertIn("bootstrap", rec["error"])
+        self.assertTrue(self.rt.keepalives[0].is_set(), "失败后必须停 keepalive")
+
+    def test_token_never_persisted(self):
+        rec = self.mgr.create("primary", async_=False)
+        blob = json.dumps(rec, ensure_ascii=False)
+        self.assertNotIn(TOKEN, blob)
+        self.assertNotIn(RELAY_TOKEN, blob)
+        self.assertNotIn(PROXY_TOKEN, blob)
+        self.assertNotIn(TOKEN, self.store.path.read_text())
+        self.assertNotIn(RELAY_TOKEN, self.store.path.read_text())
+        self.assertNotIn(PROXY_TOKEN, self.store.path.read_text())
+
+    # —— 停止 ——
+
+    def test_stop_kills_remote_but_does_not_unassign_by_default(self):
+        rec = self.mgr.create("primary", async_=False)
+        out = self.mgr.stop(rec["id"], async_=False)
+        self.assertEqual(out["status"], el.LEASE_STOPPED)
+        self.assertIn("SIGTERM", self.rt.execs[-1]["code"])
+        self.assertIn("pgrep", self.rt.execs[-1]["code"])
+        self.assertTrue(self.rt.keepalives[0].is_set())
+        self.assertEqual(self.rt.unassigns, [], "默认不 unassign（避免 412/惩罚态）")
+
+    def test_stop_force_unassign_calls_runtime(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.mgr.stop(rec["id"], force_unassign=True, async_=False)
+        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-test")])
+
+    def test_stop_terminal_is_idempotent(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.mgr.stop(rec["id"], async_=False)
+        again = self.mgr.stop(rec["id"], async_=False)
+        self.assertEqual(again["status"], el.LEASE_STOPPED)
+
+    def test_stop_during_bootstrap_does_not_resurrect_lease(self):
+        self.rt.exec_gate = threading.Event()
+        rec = self.mgr.create("primary")  # async bootstrap
+        self.assertTrue(self.rt.bootstrap_started.wait(5), "bootstrap 没有开始")
+        self.mgr.stop(rec["id"], async_=False)
+        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_STOPPED)
+        # 放行 bootstrap；它必须在取消事件上退出，不能把状态写回 active。
+        self.rt.exec_gate.set()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            # 等 bootstrap 线程走完 finally
+            if not any(t.name == "lease-_bootstrap" and t.is_alive()
+                       for t in threading.enumerate()):
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_STOPPED)
+        self.assertIn("SIGTERM", self.rt.execs[-1]["code"], "启动后取消必须补杀远端 serve")
+
+    def test_stop_with_replaced_runtime_unassigns_fresh_runtime(self):
+        rec = self._seed()
+        self.rt.endpoint = "m-s-other"
+        out = self.mgr.stop(rec["id"], async_=False)
+        self.assertEqual(out["status"], el.LEASE_STOPPED)
+        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-other")],
+                         "为停止而新分配的 runtime 必须释放，不能留孤儿")
+
+    def test_force_unassign_works_for_failed_lease(self):
+        self.rt.exec_rc = 1
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_FAILED)
+        out = self.mgr.stop(rec["id"], force_unassign=True, async_=False)
+        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-test")],
+                         "failed 租约的 force_unassign 不能被终态早退吞掉")
+        self.assertTrue(out.get("unassigned"))
+
+    def test_concurrent_stop_only_one_worker(self):
+        rec = self.mgr.create("primary", async_=False)
+        barrier = threading.Barrier(2)
+
+        def worker():
+            barrier.wait(5)
+            self.mgr.stop(rec["id"], force_unassign=True, async_=False)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        kills = [e for e in self.rt.execs if "SIGTERM" in e["code"]]
+        self.assertEqual(len(kills), 1, "重复 stop 不能重复杀进程")
+        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-test")])
+
+    def test_get_unknown_raises_not_found(self):
+        with self.assertRaises(el.LeaseNotFound):
+            self.mgr.get("000000000000")
+
+    # —— 恢复 ——
+
+    def _seed(self, **overrides):
+        now = time.time()
+        rec = {
+            "id": "aabbccddeeff", "account": "primary", "status": el.LEASE_ACTIVE,
+            "accelerator": "CPU", "name": "colab", "created": now - 60,
+            "updated": now - 60, "started": now - 60, "finished": None,
+            "expires_at": now + 3600, "endpoint": "m-s-test", "pid": 4242,
+            "log": "/tmp/bridge-serve.log", "bridge_sha256": "deadbeef",
+            "pi_version": "1.5.2", "node_version": "22.23.4", "error": None,
+            "reason": None, "recovered": False, "last_probe_at": None,
+        }
+        rec.update(overrides)
+        self.store.add_lease(rec)
+        return rec
+
+    def test_restore_active_same_runtime_probes_and_recovers(self):
+        rec = self._seed()
+        self.mgr.restore()
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertTrue(out["recovered"])
+        self.assertEqual(self.rt.allocate_calls[0][:2], (TOKEN, ""))
+        self.assertEqual(self.rt.allocate_calls[0][2],
+                         el.notebook_hash_for("primary", "colab"))
+        self.assertEqual(len(self.rt.keepalives), 1)
+
+    def test_restore_endpoint_changed_marks_lost(self):
+        rec = self._seed()
+        self.rt.endpoint = "m-s-other"
+        self.mgr.restore()
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out["status"], el.LEASE_LOST)
+        self.assertIn("endpoint", out["error"])
+        self.assertEqual(self.mgr.holding_slugs(), set())
+
+    def test_restore_dead_serve_marks_lost(self):
+        rec = self._seed()
+        self.rt.probe_stdout = PROBE_DEAD
+        self.mgr.restore()
+        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_LOST)
+        self.assertTrue(self.rt.keepalives[0].is_set())
+
+    def test_restore_starting_is_lost(self):
+        rec = self._seed(status=el.LEASE_STARTING)
+        self.mgr.restore()
+        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_LOST)
+
+    def test_start_does_not_block_on_restore(self):
+        rec = self._seed()
+        self.rt.gate = threading.Event()
+        t0 = time.time()
+        self.mgr.start()
+        self.assertLess(time.time() - t0, 0.5, "admin 启动不能被 Colab allocate 阻塞")
+        self.rt.gate.set()
+        deadline = time.time() + 5
+        out = None
+        while time.time() < deadline:
+            out = self.mgr.get(rec["id"])
+            if out.get("recovered"):
+                break
+            time.sleep(0.01)
+        self.assertTrue(out and out.get("recovered"))
+
+    def test_restore_stopping_finishes_stop(self):
+        rec = self._seed(status=el.LEASE_STOPPING)
+        self.mgr.restore()
+        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_STOPPED)
+
+    def test_recover_stops_old_keepalive(self):
+        rec = self.mgr.create("primary", async_=False)
+        old_keepalive = self.rt.keepalives[0]
+        self.assertFalse(old_keepalive.is_set())
+        self.mgr._recover(self.mgr.get(rec["id"]))
+        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_ACTIVE)
+        self.assertTrue(old_keepalive.is_set(), "恢复后旧 keepalive 不能继续给旧 runtime 续命")
+        self.assertEqual(len(self.rt.keepalives), 2)
+        self.assertFalse(self.rt.keepalives[1].is_set())
+
+    # —— 占用 / TTL ——
+
+    def test_holding_slugs_covers_active_starting_stopping(self):
+        for status in (el.LEASE_ACTIVE, el.LEASE_STARTING, el.LEASE_STOPPING):
+            self.store._doc = None
+            self.store.path.unlink(missing_ok=True)
+            self._seed(id=status[:12], account=status, status=status)
+            self.assertIn(status, self.mgr.holding_slugs())
+        self.store._doc = None
+        self.store.path.unlink(missing_ok=True)
+        self._seed(account="failed", status=el.LEASE_FAILED)
+        self.assertEqual(self.mgr.holding_slugs(), set())
+
+    def test_ttl_monitor_stops_expired_lease(self):
+        self._seed(expires_at=time.time() - 1)
+        # 绕过 restore：直接起监控线程，避免把已过期租约恢复成 active。
+        t = threading.Thread(target=self.mgr._monitor_loop, daemon=True)
+        t.start()
+        deadline = time.time() + 5
+        rec = self.store.find_lease("aabbccddeeff")
+        while time.time() < deadline:
+            rec = self.store.find_lease("aabbccddeeff")
+            if rec["status"] == el.LEASE_STOPPED:
+                break
+            time.sleep(0.01)
+        self.assertEqual(rec["status"], el.LEASE_STOPPED)
+        self.assertEqual(rec["reason"], "ttl")
+
+    # —— bootstrap 内容 ——
+
+    def test_bootstrap_uses_env_for_token_and_symlinks_node(self):
+        code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
+        self.assertIn("BRIDGE_TOKEN", code)
+        self.assertIn("/tools/node/bin", code)
+        self.assertIn("node --version", code)
+        self.assertIn("start_new_session=True", code)
+        self.assertIn("pkill", code)
+        self.assertIn("nvidia-smi", code, "bootstrap 必须拒绝复用 GPU runtime")
+        # relay token 只出现在环境赋值里，不作为命令行参数；避免 ps 泄漏。
+        self.assertIn('env["BRIDGE_TOKEN"] = RELAY_TOKEN', code)
+        self.assertNotIn(RELAY_TOKEN + '", "-connect"', code)
+        self.assertNotIn('"-connect", RELAY_TOKEN', code)
+        # Colab OAuth token 根本不需要进 kernel。
+        self.assertNotIn(TOKEN, code)
+        # Cloudflare 会 403 默认的 Python-urllib UA（error 1010），下载必须带 UA。
+        self.assertNotIn("urlretrieve", code)
+        self.assertIn("bridge-executor/2.0", code)
+        self.assertIn("User-Agent", code)
+
+    def test_bootstrap_carries_runtime_lease_metadata(self):
+        code = el.build_bootstrap(self.cfg, RELAY_TOKEN, lease_id="lease-abc",
+                                  expires_at=1795299999)
+        # 执行端 /v1/health 会自报这些值；调度器据此做临期排空/affinity 隔离。
+        for key in ("BRIDGE_RUNTIME_KIND", "BRIDGE_RUNTIME_ID",
+                    "BRIDGE_LEASE_STATUS", "BRIDGE_LEASE_EXPIRES_AT",
+                    "BRIDGE_ACCELERATOR"):
+            self.assertIn(key, code)
+        self.assertIn("lease-abc", code)
+        self.assertIn("1795299999", code)
+        # Colab 没有 /work，而 path_map 默认指向它：bootstrap 必须先建目录。
+        self.assertIn("ensure_roots()", code)
+        self.assertIn("os.makedirs(root", code)
+
+    def test_publishes_public_lease_state_without_tokens(self):
+        state_file = self.base / "colab-lease.json"
+        self.cfg.state_file = str(state_file)
+        rec = self.mgr.create("primary", async_=False)
+        doc = json.loads(state_file.read_text())
+        rows = doc["leases"]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["backend"], "colab")
+        self.assertEqual(row["id"], rec["id"])
+        self.assertEqual(row["status"], el.LEASE_ACTIVE)
+        self.assertEqual(row["accelerator"], "CPU")
+        self.assertTrue(row["expires_at"] > time.time())
+        for key in ("expires_at", "started", "updated"):
+            self.assertIsInstance(row[key], int, f"{key} 必须是 int，bridge 按 int64 解析")
+        self.assertIsInstance(doc["updated"], int)
+        raw = state_file.read_text()
+        for secret in (TOKEN, RELAY_TOKEN, PROXY_TOKEN):
+            self.assertNotIn(secret, raw)
+        self.assertEqual(state_file.stat().st_mode & 0o777, 0o600)
+
+    def test_publish_follows_stop_state(self):
+        state_file = self.base / "colab-lease.json"
+        self.cfg.state_file = str(state_file)
+        rec = self.mgr.create("primary", async_=False)
+        self.mgr.stop(rec["id"], async_=False)
+        doc = json.loads(state_file.read_text())
+        self.assertEqual(doc["leases"][0]["status"], el.LEASE_STOPPED)
+
+    def test_probe_success_refreshes_last_probe(self):
+        self.cfg.probe_interval_s = 0.001
+        rec = self.mgr.create("primary", async_=False)
+        self.mgr._probe_active(rec, time.time() + 1000)
+        rec2 = self.mgr.get(rec["id"])
+        self.assertEqual(rec2["status"], el.LEASE_ACTIVE)
+        self.assertEqual(rec2.get("probe_failures"), 0)
+        self.assertTrue(rec2.get("last_probe_at"))
+
+    def test_probe_failures_recover_then_mark_lost(self):
+        self.cfg.probe_interval_s = 0.001
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.probe_stdout = PROBE_DEAD
+        # 第一次只记失败，不立刻判死（给瞬时抖动留窗口）。
+        self.mgr._probe_active(rec, time.time() + 1000)
+        mid = self.mgr.get(rec["id"])
+        self.assertEqual(mid["status"], el.LEASE_ACTIVE)
+        self.assertEqual(mid.get("probe_failures"), 1)
+        # 第二次失败后做完整恢复；恢复探活仍死 -> lost，并发布给调度器。
+        state_file = self.base / "colab-lease.json"
+        self.cfg.state_file = str(state_file)
+        self.mgr._probe_active(mid, time.time() + 2000)
+        final = self.mgr.get(rec["id"])
+        self.assertEqual(final["status"], el.LEASE_LOST)
+        doc = json.loads(state_file.read_text())
+        self.assertEqual(doc["leases"][0]["status"], el.LEASE_LOST)
+
+
+if __name__ == "__main__":
+    unittest.main()

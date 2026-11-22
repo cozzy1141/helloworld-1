@@ -16,12 +16,17 @@
 > 等负缓存过期后 `getent hosts` 即恢复。
 
 两个域在同一个 Cloudflare 账号下，令牌已包含 `stickland.top` 的 Zone Resources。
-迁移命令（**必须一次传两个 hostname**，只传新域名会把 uglycat 从 ingress 删掉）：
+`apply` 默认**合并** ingress：未在本次命令行出现的 host 会保留；只有 `--replace`
+才会整体替换。迁移命令（显式列出两个 hostname，便于审计每次变更）：
 
 ```bash
 python3 harness/deploy_cf.py apply --hostname colab.uglycat.cc --hostname colab.stickland.top
 python3 harness/deploy_cf.py status --hostname colab.uglycat.cc --hostname colab.stickland.top
 ```
+
+注意：`apply` 会先 GET 现有 ingress；**读取失败会直接中止**，不会拿空配置去 PUT。
+DNS 侧只更新指向本 tunnel 的 CNAME；遇到已有的 A/AAAA/MX 或别人的 CNAME 会报冲突并
+返回非 0，确认后再加 `--force-dns`。
 
 已完成：ingress 两条 hostname 都指向 `http://127.0.0.1:8790`；`colab.stickland.top`
 的 proxied CNAME 已建立；旧域名保留可用。Tunnel 是远端管理配置，下发后无需重启。
@@ -147,6 +152,47 @@ python3 harness/waf_exempt.py status  --host colab.uglycat.cc   # / 与 /api/ses
   再在本地 commit。拉回前先确认本地没有未提交改动，避免覆盖。
 * 回滚到本地：把 `placement.json` 里该键的 `backend` 改成 `local`（或删除该键）。放置只影响
   下一次新建/接续会话，不会迁移正在运行的进程。
+
+## 执行端放置：只读检查与回滚
+
+**当前状态（2026-11-21 15:15 复核，只读检查、未改动）：**
+
+```json
+{"pins":{"cwd:/home/collin/colab-lab":{"backend":"local","updated_at":1795244006,
+  "note":"supervisor: pi task needs vault/8790; task 4 verified separately"}}}
+```
+
+> 上面这段与本节开头那次“切到 `agent`”的记录不同：之后监督方把该键改回了 `local`
+> （`placement.json` mtime 2026-11-21 14:53:26，备份 `placement.json.bak-20261121-145326`），
+> 目的是让需要凭证库/8790 的工作留在控制面。放置只影响**之后新建或接续**的会话，
+> 不迁移已经在跑的进程。
+
+**检查清单（注意：`bridge exec` 在 `auto_push: true` 时会把本地目录推到执行端，
+不是严格只读；只想看落点时优先用 `bridge status`/`cat`）：**
+
+```bash
+cat  ~/.config/bridge/placement.json          # pins 里 cwd:<dir>.backend 是 local 还是 agent
+ls   ~/.config/bridge/placement.json.bak-*    # 改动前必须有备份
+bridge status                                 # agent / local 两个后端的健康与并发
+bridge exec -cwd /home/collin/colab-lab -- pwd   # 实际落点：local 打印本地路径，agent 打印 /work/colab-lab
+```
+
+`bridge exec` 的实际落点是唯一可信判据：`cat placement.json` 只说明“规则是什么”，
+`pwd` 才说明“这次真的落在哪”。
+
+**回滚 / 切换步骤（改放置属于运维动作，不是代码改动）：**
+
+1. 备份：`cp ~/.config/bridge/placement.json ~/.config/bridge/placement.json.bak-$(date +%Y%m%d-%H%M%S)`
+2. 改键：把 `pins["cwd:/home/collin/colab-lab"].backend` 改成 `local`（回控制面）或
+   `agent`（放执行端）；只想恢复默认就把整个键删掉。
+   **不要**在校验通过前删掉备份。
+3. 校验：`bridge exec -cwd /home/collin/colab-lab -- pwd` —— `local` 必须打印
+   `/home/collin/colab-lab`，`agent` 必须打印 `/work/colab-lab`；再用
+   `md5sum` 对同一批关键文件做本地/远端比对。
+4. 反向同步：执行端上的改动用 `bridge sync pull /home/collin/colab-lab` 拉回，
+   拉之前先确认本地工作区干净；`auto_push: true` 时 `bridge exec` 会**自动把本地推上去**，
+   远端手改会被静默覆盖。
+5. 失败即回滚：把 `backend` 改回原值（或恢复步骤 1 的备份文件），再跑一次步骤 3。
 
 ## 已知限制
 

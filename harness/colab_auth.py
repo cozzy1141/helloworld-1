@@ -49,7 +49,9 @@ def get_credentials():
 
     info = load_authorized_user()
     creds = Credentials.from_authorized_user_info(info, cr.SCOPES)
-    if (creds.expired or not creds.valid) and creds.refresh_token:
+    if creds.expired or not creds.valid:
+        if not creds.refresh_token:
+            raise VaultError("vault 里的凭据已过期且没有 refresh_token，请重新授权导入")
         creds.refresh(GoogleRequest())
         fresh = json.loads(creds.to_json())
         store_authorized_user(fresh, {"refreshed_at": _now(), "source": "vault-bridge"})
@@ -123,7 +125,9 @@ def get_account_token(slug: str) -> str:
     vault = Vault()
     info = vault.get(account_entry(slug))
     creds = Credentials.from_authorized_user_info(info, cr.SCOPES)
-    if (creds.expired or not creds.valid) and creds.refresh_token:
+    if creds.expired or not creds.valid:
+        if not creds.refresh_token:
+            raise VaultError(f"账号 {slug} 的凭据已过期且没有 refresh_token，请重新授权")
         creds.refresh(GoogleRequest())
         vault.put(account_entry(slug), json.loads(creds.to_json()),
                   {"refreshed_at": _now(), "source": "admin-app"})

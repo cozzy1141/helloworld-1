@@ -587,6 +587,28 @@ class AdminExtendedTest(unittest.TestCase):
         resp.read()
         conn.close()
 
+    def test_success_path_drains_unread_body_on_keepalive(self):
+        """成功但没读 body 的接口（如 logout）不能让残留字节污染下一条请求。
+
+        回归：``POST /api/logout`` 只处理会话、不读 body，残留的 ``{}`` 会被当成
+        下一条请求行（``{}GET ...``），客户端收到 501 Unsupported method。
+        """
+        self.login()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        hdrs = {"Content-Type": "application/json", aa.CSRF_HEADER: "1",
+                "Cookie": self.cookie}
+        conn.request("POST", "/api/logout", body=b'{"pad":"0123456789"}', headers=hdrs)
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        resp.read()
+        # 同一条连接：下一条请求必须仍被正确解析（而不是 501/400）
+        conn.request("GET", "/api/session", headers={"Cookie": self.cookie})
+        resp2 = conn.getresponse()
+        data = json.loads(resp2.read())
+        self.assertEqual(resp2.status, 200, data)
+        self.assertTrue(data.get("configured"))
+        conn.close()
+
     def test_logout_revokes_cookie_server_side(self):
         self.login()
         code, _ = self.req("GET", "/api/overview")

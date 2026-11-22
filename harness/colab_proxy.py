@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Colab backend 稳定入口代理（方案 A）。
+
+relay 侧仍然是“每个账号一个 backend 名/端口”：
+
+    colab-a=127.0.0.1:19002
+    colab-b=127.0.0.1:19003
+    colab-c=127.0.0.1:19004   (可选)
+
+本代理监听一个稳定端口（默认 127.0.0.1:19000），``backends.json`` 只指向它。
+轮转时只切换**新连接**的上游；已有连接保持原上游直到自然关闭，这样：
+
+* exec：切换后新任务立刻走新账号；
+* 会话：旧连接继续跑，等回合边界/超时后再迁移或断开；
+* 上层 bridge 的 URL 永远不变，不需要改 backends.json。
+
+控制面文件
+----------
+control（RotationController 原子写）::
+
+    {"target": "colab-b", "generation": 7, "updated": 1795300000.0}
+
+status（本代理写）::
+
+    {"version": 1, "target": "colab-b", "generation": 7,
+     "applied_at": 1795300000.1,
+     "connections": {"colab-a": 0, "colab-b": 2},
+     "updated": 1795300001.2}
+
+Controller 的交接顺序：
+
+1. 新 lease READY；
+2. 写 control target=新 backend，generation+1；
+3. 等 status 的 generation 匹配（确认新连接已切到新上游）；
+4. 更新租约公开视图（bridge 的 colab-lease.json），让准入按新 lease 计算；
+5. 等 status.connections[旧 backend] == 0 或 drain_timeout，再 stop 旧 lease。
+
+本文件只做 TCP 透传，不解析 HTTP/WebSocket/HMAC；不持有任何 token。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+def now() -> float:
+    return time.time()
+
+
+def log(msg: str) -> None:
+    sys.stderr.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
+    sys.stderr.flush()
+
+
+def write_json(path: str | Path, doc: dict[str, Any]) -> None:
+    """原子写 0600。失败只影响控制面可观测性，不影响转发。"""
+    target = Path(path).expanduser()
+    parent = target.parent
+    # 只对自己新建的目录收紧权限；不能对已存在的 /tmp 之类 chmod 0700。
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    else:
+        parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(
+        f".{target.name}.tmp{os.getpid()}-{os.urandom(4).hex()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def read_json(path: str | Path) -> dict[str, Any] | None:
+    try:
+        raw = Path(path).expanduser().read_text()
+    except (OSError, ValueError):
+        # ValueError 覆盖 UnicodeDecodeError；非 UTF-8 控制文件必须 fail-safe。
+        return None
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+@dataclass(frozen=True)
+class Upstream:
+    name: str
+    host: str
+    port: int
+
+
+@dataclass(frozen=True)
+class Target:
+    name: str
+    generation: int = 0
+
+
+class ColabProxy:
+    """单端口 TCP 代理；target 由 control 文件驱动。"""
+
+    def __init__(
+        self,
+        listen_host: str,
+        listen_port: int,
+        upstreams: dict[str, Upstream],
+        control_path: str | Path,
+        status_path: str | Path,
+        *,
+        default_target: str = "",
+        poll_s: float = 1.0,
+    ) -> None:
+        if not upstreams:
+            raise ValueError("至少需要一个 upstream")
+        self.listen_host = listen_host
+        self.listen_port = int(listen_port)
+        self.upstreams = dict(upstreams)
+        self.control_path = str(Path(control_path).expanduser())
+        self.status_path = str(Path(status_path).expanduser())
+        self.poll_s = max(0.05, float(poll_s))
+        if default_target and default_target not in self.upstreams:
+            # 不能把未知名字留到 _handle 里才 KeyError；那会在 try/finally
+            # 之外抛异常，已接受的客户端连接永远挂着。
+            raise ValueError(f"default-target 不在 upstream 里：{default_target!r}")
+        self._target = Target(default_target or next(iter(self.upstreams)))
+        self._generation = 0
+        self._server: asyncio.AbstractServer | None = None
+        self._poll_task: asyncio.Task | None = None
+        self._conns: set[tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = set()
+        self._counts: dict[str, int] = {name: 0 for name in self.upstreams}
+        self._closed = False
+        self._last_error = ""
+        self._applied_at = 0.0
+
+    # —— 生命周期 ——
+
+    async def start(self) -> int:
+        self._server = await asyncio.start_server(
+            self._handle, self.listen_host, self.listen_port)
+        sock = self._server.sockets[0]
+        self.listen_port = int(sock.getsockname()[1])
+        self._poll_once()  # 启动时先应用一次 control，避免 status generation 滞后
+        self._applied_at = now()
+        self._write_status()
+        self._poll_task = asyncio.create_task(self._poll_loop())
+        log(f"listening {self.listen_host}:{self.listen_port} "
+            f"target={self._target.name} upstreams={','.join(self.upstreams)}")
+        return self.listen_port
+
+    async def stop(self) -> None:
+        self._closed = True
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._poll_task = None
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        for cw, uw in list(self._conns):
+            for w in (cw, uw):
+                try:
+                    w.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._conns.clear()
+        for name in self._counts:
+            self._counts[name] = 0
+        self._write_status()
+
+    @property
+    def target(self) -> str:
+        return self._target.name
+
+    # —— target 轮询 ——
+
+    async def _poll_loop(self) -> None:
+        while not self._closed:
+            await asyncio.sleep(self.poll_s)
+            try:
+                self._poll_once()
+            except Exception as exc:  # noqa: BLE001 — 轮询任务不能因为一次坏文件退出
+                msg = f"poll error: {type(exc).__name__}: {exc}"
+                if self._last_error != msg:
+                    log(msg)
+                    self._last_error = msg
+
+    def _poll_once(self) -> None:
+        doc = read_json(self.control_path)
+        if doc is None:
+            # 控制文件缺失/损坏：保持上一个有效 target（fail-safe）。
+            if self._last_error != "control missing":
+                log(f"control missing/invalid: {self.control_path}（保持 {self._target.name}）")
+                self._last_error = "control missing"
+            return
+        name = str(doc.get("target") or "").strip()
+        if not name or name not in self.upstreams:
+            msg = f"invalid target {name!r}"
+            if self._last_error != msg:
+                log(f"{msg}（保持 {self._target.name}）")
+                self._last_error = msg
+            return
+        try:
+            generation = int(doc.get("generation") or 0)
+        except (TypeError, ValueError):
+            generation = 0
+        # 已经有更新的 controller 写过更高的 generation：忽略迟到的旧写入，
+        # 否则 stale writer 能把流量切回旧账号。
+        if generation < self._generation:
+            msg = f"stale generation {generation} < {self._generation}"
+            if self._last_error != msg:
+                log(f"{msg}（保持 {self._target.name}）")
+                self._last_error = msg
+            return
+        if name == self._target.name and generation == self._generation:
+            self._last_error = ""
+            return
+        self._target = Target(name, generation)
+        self._generation = generation
+        self._applied_at = now()
+        self._last_error = ""
+        log(f"target -> {name} (generation={generation})")
+        self._write_status()
+
+    # —— 转发 ——
+
+    async def _handle(self, creader: asyncio.StreamReader,
+                      cwriter: asyncio.StreamWriter) -> None:
+        target = self._target
+        up = self.upstreams.get(target.name)
+        if up is None or self._closed:
+            cwriter.close()
+            try:
+                await cwriter.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        try:
+            ureader, uwriter = await asyncio.open_connection(up.host, up.port)
+        except (OSError, ValueError, OverflowError) as exc:
+            log(f"connect {up.name} {up.host}:{up.port} failed: {exc}")
+            cwriter.close()
+            try:
+                await cwriter.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
+        # stop() 可能在这条连接完成握手前就清空了 _conns；不能再注册新连接。
+        if self._closed:
+            for w in (cwriter, uwriter):
+                try:
+                    w.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        pair = (cwriter, uwriter)
+        self._conns.add(pair)
+        self._counts[up.name] = self._counts.get(up.name, 0) + 1
+        self._write_status()
+        try:
+            await asyncio.gather(
+                self._pump(creader, uwriter),
+                self._pump(ureader, cwriter),
+            )
+        finally:
+            self._conns.discard(pair)
+            self._counts[up.name] = max(0, self._counts.get(up.name, 1) - 1)
+            for w in (cwriter, uwriter):
+                try:
+                    w.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._write_status()
+
+    @staticmethod
+    async def _pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                data = await src.read(65536)
+                if not data:
+                    break
+                dst.write(data)
+                await dst.drain()
+        except (ConnectionError, asyncio.IncompleteReadError, OSError):
+            pass
+        finally:
+            try:
+                dst.write_eof()
+            except (OSError, RuntimeError):
+                pass
+
+    # —— 状态发布 ——
+
+    def _write_status(self) -> None:
+        doc = {
+            "version": 1,
+            "target": self._target.name,
+            "generation": self._generation,
+            "applied_at": self._applied_at or now(),
+            "connections": dict(self._counts),
+            "updated": now(),
+        }
+        # generation 跟着 control 走；这里记录的是“已生效”的 generation。
+        try:
+            write_json(self.status_path, doc)
+        except OSError as exc:
+            if self._last_error != str(exc):
+                log(f"write status failed: {exc}")
+                self._last_error = str(exc)
+
+
+def parse_listen(value: str) -> tuple[str, int]:
+    host, _, port = value.rpartition(":")
+    if not host or not port.isdigit() or not (0 <= int(port) <= 65535):
+        raise argparse.ArgumentTypeError("listen 格式应为 host:port（端口 0..65535）")
+    return host, int(port)
+
+
+def parse_upstream(value: str) -> Upstream:
+    name, sep, addr = value.partition("=")
+    if not sep or not name:
+        raise argparse.ArgumentTypeError("upstream 格式应为 name=host:port")
+    host, _, port = addr.rpartition(":")
+    if not host or not port.isdigit() or not (1 <= int(port) <= 65535):
+        raise argparse.ArgumentTypeError("upstream 地址格式应为 host:port（端口 1..65535）")
+    return Upstream(name=name, host=host, port=int(port))
+
+
+async def serve(args: argparse.Namespace) -> None:
+    upstreams = {u.name: u for u in args.upstream}
+    host, port = args.listen
+    proxy = ColabProxy(
+        host, port, upstreams, args.control, args.status,
+        default_target=args.default_target, poll_s=args.poll)
+    await proxy.start()
+
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+    await stop.wait()
+    log("shutting down")
+    await proxy.stop()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Colab backend 稳定入口 TCP 代理")
+    ap.add_argument("--listen", type=parse_listen, default=("127.0.0.1", 19000),
+                    help="监听地址，默认 127.0.0.1:19000")
+    ap.add_argument("--upstream", type=parse_upstream, action="append", required=True,
+                    help="name=host:port，可重复；如 colab-a=127.0.0.1:19002")
+    ap.add_argument("--control", default=str(Path.home() / ".local" / "state" /
+                                             "colab-lab" / "colab-proxy.json"),
+                    help="RotationController 写入的 target 控制文件")
+    ap.add_argument("--status", default=str(Path.home() / ".local" / "state" /
+                                            "colab-lab" / "colab-proxy-status.json"),
+                    help="代理写出的生效状态/连接数")
+    ap.add_argument("--default-target", default="",
+                    help="control 缺失时的初始 target；默认第一个 upstream")
+    ap.add_argument("--poll", type=float, default=1.0, help="control 轮询间隔（秒）")
+    args = ap.parse_args(argv)
+    try:
+        asyncio.run(serve(args))
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

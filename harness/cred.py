@@ -25,16 +25,23 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import stat
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+try:  # Linux 控制面有 fcntl；Windows 上退化为纯线程锁
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 VERSION = 1
 CONFIG_DIR = Path(os.environ.get("COLAB_LAB_CONFIG") or (Path.home() / ".config" / "colab-lab"))
@@ -44,6 +51,20 @@ PASS_ENV = "COLAB_LAB_PASS"
 SCRYPT_PARAMS = {"n": 2**14, "r": 8, "p": 1}
 #: colab-exec 自己的明文缓存；导入后建议删掉，doctor 会提醒
 LEGACY_TOKEN = Path.home() / ".config" / "colab-exec" / "token.json"
+
+_VAULT_LOCKS: dict[str, threading.RLock] = {}
+_VAULT_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(path: Path) -> threading.RLock:
+    """同一个仓库文件在进程内共享一把锁；Vault 可能被不同模块各自实例化。"""
+    key = str(path.resolve())
+    with _VAULT_LOCKS_GUARD:
+        lock = _VAULT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _VAULT_LOCKS[key] = lock
+        return lock
 
 
 class VaultError(Exception):
@@ -68,7 +89,7 @@ def _write_secure(path: Path, data: bytes) -> None:
     """原子写 + 0600。先写同目录临时文件再 replace，避免中途崩溃留下半个仓库。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
+    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}-{threading.get_ident()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -118,6 +139,25 @@ class Vault:
     def __init__(self, path: Path | None = None, key_path: Path | None = None) -> None:
         self.path = Path(path or VAULT_PATH)
         self.key_path = Path(key_path or KEY_PATH)
+        self._lock = _lock_for(self.path)
+
+    @contextlib.contextmanager
+    def _file_lock(self):
+        """跨进程写互斥（admin 与 cred.py CLI 同时操作时用）。"""
+        if fcntl is None:
+            yield
+            return
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     # —— 生命周期 ——
 
@@ -167,19 +207,21 @@ class Vault:
     # —— 条目操作 ——
 
     def put(self, name: str, payload: Any, meta: dict[str, str] | None = None) -> None:
-        doc = self._load()
-        key = self._key(doc)
-        nonce = os.urandom(12)
-        ct = AESGCM(key).encrypt(
-            nonce, json.dumps(payload, ensure_ascii=False).encode(), _aad(name)
-        )
-        doc["entries"][name] = {
-            "nonce": _b64e(nonce),
-            "ct": _b64e(ct),
-            "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "meta": meta or {},
-        }
-        self._save(doc)
+        # load-modify-save 必须在一个临界区里；否则两个并发 put 会互相覆盖。
+        with self._lock, self._file_lock():
+            doc = self._load()
+            key = self._key(doc)
+            nonce = os.urandom(12)
+            ct = AESGCM(key).encrypt(
+                nonce, json.dumps(payload, ensure_ascii=False).encode(), _aad(name)
+            )
+            doc["entries"][name] = {
+                "nonce": _b64e(nonce),
+                "ct": _b64e(ct),
+                "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "meta": meta or {},
+            }
+            self._save(doc)
 
     def get(self, name: str) -> Any:
         doc = self._load()
@@ -202,51 +244,72 @@ class Vault:
         return sorted(self._load()["entries"])
 
     def delete(self, name: str) -> bool:
-        doc = self._load()
-        existed = doc["entries"].pop(name, None) is not None
-        if existed:
-            self._save(doc)
-        return existed
+        with self._lock, self._file_lock():
+            doc = self._load()
+            existed = doc["entries"].pop(name, None) is not None
+            if existed:
+                self._save(doc)
+            return existed
 
     def rotate(self) -> int:
-        """换新密钥重加密全部条目，返回条目数。口令模式会换新 salt。"""
-        doc = self._load()
-        old_key = self._key(doc)
-        plain = {}
-        for name, entry in doc["entries"].items():
-            try:
-                raw = AESGCM(old_key).decrypt(
-                    _b64d(entry["nonce"]), _b64d(entry["ct"]), _aad(name)
+        """换新密钥重加密全部条目，返回条目数。口令模式会换新 salt。
+
+        旋转要同时改 master.key 和 vault.json，两个文件不可能原子地一起 replace。
+        换密钥前先留一份 0600 的 .rotate.bak；中途崩溃时可以用备份手动恢复，
+        不会因为“新 key + 旧 vault”而永久打不开。
+        """
+        with self._lock, self._file_lock():
+            doc = self._load()
+            old_key = self._key(doc)
+            plain = {}
+            old_entries = {}
+            for name, entry in doc["entries"].items():
+                try:
+                    raw = AESGCM(old_key).decrypt(
+                        _b64d(entry["nonce"]), _b64d(entry["ct"]), _aad(name)
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    raise VaultError(f"条目 {name} 解不开，拒绝在半个仓库上换密钥") from exc
+                plain[name] = json.loads(raw)
+                old_entries[name] = entry
+
+            if os.environ.get(PASS_ENV):
+                salt = os.urandom(16)
+                new_doc = {"version": VERSION,
+                           "kdf": {"algo": "scrypt", "salt": _b64e(salt), **SCRYPT_PARAMS},
+                           "entries": {}}
+            else:
+                # 先备份旧 key/vault；旋转失败时至少可以人工回滚。
+                for src, suffix in ((self.key_path, ".rotate.bak"),
+                                    (self.path, ".rotate.bak")):
+                    if src.exists():
+                        _write_secure(src.with_name(src.name + suffix), src.read_bytes())
+                _write_secure(self.key_path, os.urandom(32))
+                new_doc = {"version": VERSION,
+                           "kdf": {"algo": "keyfile",
+                                   "key_id": _key_id(_read_keyfile(self.key_path))},
+                           "entries": {}}
+
+            new_key = self._key(new_doc)
+            for name, payload in plain.items():
+                nonce = os.urandom(12)
+                ct = AESGCM(new_key).encrypt(
+                    nonce, json.dumps(payload, ensure_ascii=False).encode(), _aad(name)
                 )
-            except Exception as exc:  # noqa: BLE001
-                raise VaultError(f"条目 {name} 解不开，拒绝在半个仓库上换密钥") from exc
-            plain[name] = json.loads(raw)
-
-        if os.environ.get(PASS_ENV):
-            salt = os.urandom(16)
-            new_doc = {"version": VERSION,
-                       "kdf": {"algo": "scrypt", "salt": _b64e(salt), **SCRYPT_PARAMS},
-                       "entries": {}}
-        else:
-            _write_secure(self.key_path, os.urandom(32))
-            new_doc = {"version": VERSION,
-                       "kdf": {"algo": "keyfile", "key_id": _key_id(_read_keyfile(self.key_path))},
-                       "entries": {}}
-
-        new_key = self._key(new_doc)
-        for name, payload in plain.items():
-            nonce = os.urandom(12)
-            ct = AESGCM(new_key).encrypt(
-                nonce, json.dumps(payload, ensure_ascii=False).encode(), _aad(name)
-            )
-            new_doc["entries"][name] = {
-                "nonce": _b64e(nonce),
-                "ct": _b64e(ct),
-                "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "meta": {"rotated": True},
-            }
-        self._save(new_doc)
-        return len(plain)
+                old_meta = dict(old_entries[name].get("meta") or {})
+                old_meta["rotated"] = True
+                old_meta["rotated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                new_doc["entries"][name] = {
+                    "nonce": _b64e(nonce),
+                    "ct": _b64e(ct),
+                    # 保留原 created / meta：Cloudflare account_id、账号邮箱标签
+                    # 都存在 meta 里，旋转不能把它们抹掉。
+                    "created": old_entries[name].get("created")
+                    or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "meta": old_meta,
+                }
+            self._save(new_doc)
+            return len(plain)
 
     # —— 自检 ——
 

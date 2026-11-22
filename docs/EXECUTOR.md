@@ -1,0 +1,299 @@
+# Colab 执行端（executor lease）
+
+把控制面的 bridge 执行端（`bridge serve -connect`）常驻在 Google Colab 的 **CPU**
+runtime 里，让 Colab 成为 bridge 的一个后端（默认名字 `colab`），从而让 pi 会话和
+一次性 `bridge exec` 真正在 Colab 中执行。
+
+> 这不是 colab-lab 原来的 GPU job 模型。GPU job 的 `run_code` 在 `finally` 里必定
+> `unassign_runtime`，后台进程活不过 job；执行端必须建模成独立持久化的 **lease**。
+
+## 1. 目标架构
+
+```
+控制面 127.0.0.1
+  codeg / shim ── backends.json
+                    ├─ agent  → relay :19001 → 现有执行端（不动）
+                    └─ colab  → relay :19002 → Colab CPU runtime（本功能）
+  bridge relay 主      :18880  ← code.stickland.top（不动）
+  bridge relay colab   :18881  -backend colab=127.0.0.1:19002（独立 token，
+                        由 `bridge executor relay -name colab` 拉起）
+        ← wss://colab-relay.stickland.top（复用现有 Cloudflare tunnel）
+
+Colab CPU runtime（colab-lab admin 持有 lease）
+  /usr/local/bin/bridge serve -connect wss://colab-relay.stickland.top/v1/tunnel/register
+      -name colab -roots /work,/tmp,/content ...
+  ├─ /v1/exec     → bridge exec -backend colab -- nproc
+  └─ /v1/session  → pi 1.5.2
+```
+
+第二条 relay 的目的：**不改动主 relay / agent 后端**。Colab 侧 token 泄漏也只影响
+这个专用 relay 和 `colab` 后端。
+
+控制面侧的接入不再手工改配置：本仓库只出一份策略
+（`harness/executor-colab.json`），`bridge executor apply` 把它推导成
+`backends.json` / `sched.json`，`bridge executor relay` 按同一份策略起 relay。
+详见 §5 与 bridge 仓库 `docs/runtime-policy.md`。
+
+## 2. 已实测的 CPU runtime 事实
+
+| 项 | 结果 |
+|---|---|
+| 分配调用 | `allocate_runtime(token, "")`；**必须传空字符串** |
+| 传 `"CPU"` | 会变成 `variant=GPU` + `accelerator=CPU`，错误 |
+| 规格 | 2 vCPU / 约 12.9 GB RAM / 115 GB 可用磁盘 / root / Python 3.13 |
+| GPU | 无 `nvidia-smi`，确认是 CPU runtime |
+| Node | 预装 `/tools/node/bin/node` v22.23.4（pi 要求 ≥22.19） |
+| npm/npx | 预装 10.8.2 |
+| bridge 的 PATH | 硬编码 `/usr/local/bin:/usr/bin:/bin:...`，**不含** `/tools/node/bin` |
+
+因此 bootstrap 做三件事：
+
+1. 把 `/tools/node/bin/{node,npm,npx}` symlink 到 `/usr/local/bin`；
+2. `npm i -g --prefix /usr/local @earendil-works/pi-coding-agent@1.5.2`，并用执行端
+   实际 PATH（`env -i PATH=/usr/local/bin:...`）验证 `pi --version`；
+3. `ensure_roots()` 创建 `-roots` 里的目录。Colab 只有 `/content`，没有 `/work`；
+   控制面 `path_map` 默认把 `/home/collin` 映射到 `/work`，缺目录时
+   `bridge exec -cwd /home/collin` 会直接 400（cwd not a directory）。
+
+同时 bootstrap 给 `bridge serve` 注入运行时租约环境变量（只有元数据，没有 token）：
+
+```
+BRIDGE_RUNTIME_KIND=colab
+BRIDGE_RUNTIME_ID=<lease id>
+BRIDGE_LEASE_STATUS=active
+BRIDGE_LEASE_EXPIRES_AT=<unix>
+BRIDGE_ACCELERATOR=CPU
+```
+
+执行端在 `/v1/health` 里自报这些字段，控制面的 Colab 调度模块据此做临期排空、
+保留槽位和 runtime 级 affinity。详见 bridge 仓库 `docs/colab-scheduling.md`。
+
+CPU runtime 仍然占用该 Colab 账号**唯一的 runtime 槽位**：lease 期间普通 GPU job
+如果复用同一 runtime，`run_code` 的 `finally` 会把它拔掉。所以 `sch.rank` 必须把
+lease 占用的账号视为 holding（`overview` 与 `_execute_gpu` 两个调用点都已接入）。
+
+## 3. 租约状态机
+
+`harness/executor_lease.py`
+
+```
+starting ──bootstrap ok──► active ──stop/TTL──► stopping ──► stopped
+   │                         │
+   └──失败──► failed         └──恢复失败──► lost
+```
+
+- **holding**：`starting / active / stopping`。这三个状态都占用账号 runtime 槽位。
+- 创建异步执行：`allocate_runtime` 和 `create_session` 可能耗时几十秒到 180s，
+  HTTP 接口不会同步阻塞。
+- notebook hash 按 `bridge-lease:<account>:<name>` 稳定生成；admin 重启恢复时
+  才能复用同一个 runtime，而不是每次新开一份。该命名空间与 GPU provider 的
+  `bridge-executor:` 不同，避免误复用 GPU runtime；bootstrap 也会拒绝带
+  `nvidia-smi` 的 runtime。
+- **一个账号同一时间只能有一个消费者**：CPU lease 和 `bridge_executor.py` 的
+  GPU provider 不能同时在跑，否则会争抢账号唯一的 runtime 槽位。切换前先停掉
+  对方（包括它的 cron）。
+- `token` / `proxy_token` **只存在内存**，不写 `state.json`、不写日志、不进异常信息。
+- 停止默认只杀远端 `bridge serve` + 停 keepalive，**不 `unassign`**（强制 unassign
+  更容易把账号推进 412/惩罚态）；需要时显式 `force_unassign=true`。
+- admin 重启后：`active` 租约重新 allocate（大概率复用同一 runtime）→ keepalive →
+  probe；endpoint 变了或进程不在则标记 `lost`。`starting` 直接 `lost`，`stopping`
+  继续完成停止流程。
+- TTL 到期由监控线程按 `reason=ttl` 停止。
+- **周期探活**：`active` 租约每 60s 用原 kernel 跑一次 `pgrep`；连续失败 2 次后做一次
+  完整恢复（重新 allocate + 新 kernel + probe），仍探不到才标记 `lost` 并发布。
+  这避免 admin 在 runtime 被回收后继续对外宣称 active。
+
+## 4. Admin 接口
+
+所有写接口要求登录 + `X-Colab-Lab: 1`。
+
+```bash
+# 列表（含 config）
+curl -s -b cookie -H 'X-Colab-Lab: 1' https://colab.stickland.top/api/leases
+# 同时会发布公开只读视图到 --lease-state-file（默认
+# ~/.config/bridge/colab-lease.json，0600，不含 token），供 bridge 调度器读取。
+
+# 创建（account 必须已存在；ttl_s 可选）
+curl -s -b cookie -H 'X-Colab-Lab: 1' -H 'Content-Type: application/json' \
+  -d '{"account":"primary"}' https://colab.stickland.top/api/leases
+# 202 {"id":"...","status":"starting","accelerator":"CPU",...}
+
+# 查询 / 停止
+curl -s -b cookie -H 'X-Colab-Lab: 1' https://colab.stickland.top/api/leases/<id>
+curl -s -b cookie -H 'X-Colab-Lab: 1' -X DELETE \
+  'https://colab.stickland.top/api/leases/<id>?force_unassign=0'
+```
+
+错误码：`unknown_account`(404)、`lease_not_found`(404)、`lease_conflict`(409)、
+`lease_bad_state`(409)、`csrf_missing`(403)、`rate_limited`(429)。
+
+### 二进制分发
+
+Colab 侧无法登录后台，因此提供公开只读端点：
+
+```
+GET /dl/bridge/<sha256>
+```
+
+- 只接受当前 `--bridge-bin` 的精确 sha256；不匹配一律 404，避免任意文件读取。
+- 按 IP 限速（默认 60s 内 10 次），返回 `X-Bridge-Sha256`。
+- 文件是 bridge 二进制本身，不含任何秘密。
+
+启动 admin 时通过 `--bridge-bin` 指定本地二进制，`--bridge-public-url` 推导下载
+地址，或直接给完整 `--bridge-url`。`--relay-token-file` 是 bridge relay 的共享密钥
+（必须与 relay 的 `RELAY_TOKEN` 一致），**不是** Colab 账号的 OAuth token：
+
+```bash
+python3 harness/admin_app.py --port 8790 --trust-proxy --secure-cookie \
+  --bridge-bin /usr/local/bin/bridge \
+  --bridge-public-url https://colab.stickland.top \
+  --relay-token-file ~/.config/bridge/colab.token \
+  --lease-state-file ~/.config/bridge/colab-lease.json \
+  --lease-accelerator '' --lease-ttl 21600
+```
+
+如果暂时没有 `colab-relay.stickland.top` 的 DNS，可复用已经存在的路径路由：
+
+```bash
+--lease-relay-url wss://colab.uglycat.cc/v1/tunnel/register
+```
+
+`--lease-accelerator ''` 是默认值（CPU）。不要传 `CPU`。
+
+> 账号 OAuth token 只用于 `allocate_runtime` / `execute_code`；bootstrap 里的
+> `BRIDGE_TOKEN` 使用 `--relay-token-file`。两者不能混用。
+
+## 5. 控制面部署（bridge 侧：一份策略）
+
+边界：**本仓库只声明 Colab 这个执行端有什么**（隧道地址、密钥文件、租约文件、
+roots、会话上限），`backends.json` / `sched.json` / relay 参数全部由 bridge 推导。
+契约与字段说明见 bridge 仓库 `docs/runtime-policy.md`。
+
+### 5.1 唯一要维护的文件：`harness/executor-colab.json`
+
+就是本仓库里的这份策略，`keepalive.sh` 每次运行会把它安装到
+`~/.config/bridge/executors/colab.json`（0600），然后调用 bridge：
+
+```
+keepalive.sh
+  ├─ install harness/executor-colab.json → ~/.config/bridge/executors/colab.json
+  ├─ bridge executor apply -name colab        # 幂等写 backends.json + sched.json
+  └─ bridge executor relay -name colab -if-idle
+```
+
+本脚本里**不再出现 18881 / 19002**，也不再自己拼 relay 命令行——端口是控制面
+领地，撞车由 `apply` 检查。
+
+首次接入（手动，之后由 cron 保持）：
+
+```bash
+umask 077
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > ~/.config/bridge/colab.token
+test "$(wc -c < ~/.config/bridge/colab.token)" -ge 24
+
+mkdir -p ~/.config/bridge/executors && chmod 700 ~/.config/bridge/executors
+install -m 600 harness/executor-colab.json ~/.config/bridge/executors/colab.json
+
+bridge executor show colab          # 看推导结果（后端地址 / relay / 密钥 / 调度）
+bridge executor apply -dry-run      # 看会改什么
+bridge executor apply               # 落地
+bridge executor check               # 期望「配置与策略一致」
+```
+
+调整执行端（改优先级、会话上限、调度阈值）只改策略文件再 `apply`，不要手改
+`backends.json`：手改会在下一分钟被 `apply` 覆盖，且 `check` 会报漂移。
+
+### 5.2 relay 的密钥：`-token-file`，不是 `-token-env`
+
+`bridge executor relay` 生成的命令是：
+
+```bash
+bridge relay -listen 127.0.0.1:18881 -backend colab=127.0.0.1:19002 \
+             -token-file /home/collin/.config/bridge/colab.token
+```
+
+relay 每轮验签前重读密钥文件，所以**租约重建轮换 token 不需要重启 relay**。
+这消掉了 2026-11-22 踩过的死锁：`-token-env` 把启动瞬间的旧 token 冻在进程里，
+端口被占着、执行端注册永远 401，keepalive 看到进程在就不再拉起。因此历史版本
+keepalive 里那段 `/proc/<pid>/environ` 比对守卫已删除。
+
+### 5.3 `backends.json` 会被写成什么（供核对，不要手改）
+
+```json
+{ "name": "colab", "url": "http://127.0.0.1:19002",
+  "token_file": "~/.config/bridge/colab.token",
+  "priority": 50, "session": true, "exec": true,
+  "max_concurrent": 2, "agents": ["pi"], "kind": "colab" }
+```
+
+`apply` 只 upsert 这一条，其它后端（`agent`、`local`）与 `path_map`、
+`sched.json` 的其它段原样保留；全局 `path_map` 里已被别的值占用的键只报告不覆盖。
+
+### 5.4 放置规则（只给专用目录 pin）
+
+```json
+{"pins": {"cwd:/home/collin/colab-run": {
+  "backend": "colab", "updated_at": 0,
+  "note": "Colab CPU executor; use bridge sync pull to bring changes back"}}}
+```
+
+不要改现有的 `cwd:/home/collin/colab-lab → local` 规则。
+
+### 5.5 Cloudflare
+
+```bash
+python3 harness/deploy_cf.py apply \
+  --hostname colab.uglycat.cc --hostname colab.stickland.top \
+  --route colab-relay.stickland.top=http://127.0.0.1:18881 \
+  --bridge-origin http://127.0.0.1:18881
+python3 harness/deploy_cf.py status \
+  --route colab-relay.stickland.top=http://127.0.0.1:18881
+```
+
+> `--bridge-origin` 必须指向 **colab 专用 relay :18881**，不是主 relay :18880；
+> 否则 Colab 执行端会注册到主 relay 的 `agent` 后端上。若使用
+> `--lease-relay-url wss://colab-relay.stickland.top/v1/tunnel/register`，
+> 走 `--route` 那条 host 规则即可，不需要再挂 `colab.uglycat.cc` 的 path。
+
+`apply` 默认**合并** ingress（读取现有配置，只覆盖本次给出的 host），不会把主后台
+域名或主 relay 的路由删掉；需要整体替换时加 `--replace`。
+
+## 6. 验证
+
+```bash
+# 1) 创租约（管理员后台或 curl）
+# 2) 等 lease active
+curl -s .../api/leases/<id>
+
+# 3) 在控制面直接打 Colab 后端
+bridge exec -backend colab -cwd /work -- nproc
+# 期望输出 2
+
+# 4) 通过 relay 执行
+bridge exec -backend colab -cwd /work -- 'node --version && pi --version'
+# 期望 v22.23.x / 1.5.2
+
+# 5) pi 会话（只在 shim/backends 已配置时）
+#    放置规则 cwd:/home/collin/colab-run → colab，然后在那个目录起 pi
+```
+
+停止后确认远端进程消失、keepalive 停止；默认 runtime 仍保留，下一次 lease 会复用。
+
+## 7. 安全与限制
+
+- Colab 的 ToS 禁止远程控制/隧道类用途；CPU 只避开 GPU 配额和 412，不改变条款风险。
+- lease 期间该账号不能跑普通 GPU job（唯一 runtime 槽位）；要并行需要再加一个专用账号。
+- `claude_code` 由 codeg-server 在控制面本地启动，不能直接跑到 Colab；M2 的目标是 pi。
+- 公开下载端点只暴露 bridge 二进制；不要把它改成任意路径下载。
+- 停止默认不 unassign 是刻意的安全选择；`force_unassign` 仅用于确认要释放 runtime 时。
+
+## 8. 回滚
+
+1. `DELETE /api/leases/<id>` 停止租约（或等 TTL）；
+2. 移除执行端：删掉 `~/.config/bridge/executors/colab.json` 后
+   `bridge executor apply` **不会**自动删除条目（apply 只增改），需手工从
+   `backends.json` 移除 `colab` 一条；
+3. 停掉 :18881 的 relay（`pkill -f "executor relay -name colab"`），并注释掉
+   `keepalive.sh` 末尾的 relay 段，否则下一分钟会被拉回来；
+4. 需要时从 Cloudflare 移除 `colab-relay.stickland.top` 的 ingress（`--replace` 或面板）。
+5. 主 relay、主后台和现有 `agent` 执行端不需要任何操作。

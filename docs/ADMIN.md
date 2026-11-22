@@ -171,7 +171,7 @@ CPU 任务完全不走这套策略。
 | 面 | 做法 |
 |---|---|
 | 口令 | scrypt(n=2^14,r=8,p=1) 哈希存凭证库 `admin/password`，不可逆 |
-| 会话 | `HMAC-SHA256(secret, "session:<exp>")`，secret 也在凭证库；Cookie `HttpOnly; SameSite=Lax` |
+| 会话 | `HMAC-SHA256(secret, "session:<issued>:<expires>")`，secret 也在凭证库；Cookie `HttpOnly; SameSite=Lax`；登出时轮换 secret，旧 Cookie 重启后也失效 |
 | CSRF | 所有写操作要求 `X-Colab-Lab: 1`（跨站表单带不了自定义头） |
 | 暴力破解 | 同 IP 失败 5 次锁 30 秒（`429`） |
 | 命令注入 | 脚本名走白名单；参数正则白名单、不过 shell；CPU 用列表 argv；`--out` 由服务端决定 |
@@ -249,6 +249,12 @@ GET    /api/jobs?limit=20&device=cpu&status=failed
 GET    /api/jobs/<id>                完整字段 + duration/tail/artifact/candidates
 GET    /api/jobs/<id>/artifact       原始 JSON 字节（attachment）
 POST   /api/jobs/<id>/cancel         {} → {id, status:"cancelled"|"cancelling"}
+
+GET    /api/leases                   执行端租约列表 + 公开配置
+POST   /api/leases                   {account, ttl_s?} → 202 租约记录
+GET    /api/leases/<id>              单个租约
+DELETE /api/leases/<id>?force_unassign=0|1   停止租约（默认不 unassign）
+GET    /dl/bridge/<sha256>           公开只读：执行端二进制（按 IP 限速）
 ```
 
 ## 已知限制

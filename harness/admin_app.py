@@ -27,6 +27,7 @@ import hashlib
 import hmac
 import inspect
 import json
+import math
 import os
 import re
 import sys
@@ -46,6 +47,7 @@ RESULTS_DIR = REPO_DIR / "results"
 sys.path.insert(0, str(HARNESS_DIR))
 
 import cred  # noqa: E402
+import executor_lease as lease  # noqa: E402
 import scheduler as sch  # noqa: E402
 import uploads as upload_store  # noqa: E402
 
@@ -76,6 +78,12 @@ UPLOAD_NAME_RE = upload_store.UPLOAD_NAME_RE
 MAX_ARGV = 20
 MAX_ARGV_CHARS = 1200
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
+#: /dl/bridge/<sha256> 是给 Colab runtime 下载执行端二进制的公开端点（无法登录），
+#: 只允许精确 sha、只读，并按 IP 限速；文件本身不含任何秘密。
+BRIDGE_DL_MAX_BYTES = 64 * 1024 * 1024
+BRIDGE_DL_WINDOW_S = 60.0
+BRIDGE_DL_MAX_HITS = 10
+DEFAULT_LEASE_TTL_S = 6 * 3600
 DEFAULT_UPLOAD_BUDGET_BYTES = 32 * 1024 * 1024
 DEFAULT_UPLOAD_TTL_DAYS = 30
 DEFAULT_CPU_TIMEOUT = 300
@@ -106,6 +114,9 @@ class Auth:
     def __init__(self, vault: cred.Vault) -> None:
         self.vault = vault
         self._revoked: set[str] = set()
+        #: 按「绝对过期时刻」撤销整条会话链：滑动续期会换 iat/签名，
+        #: 只按 Cookie 字符串撤销会漏掉同一会话续期前的旧副本。
+        self._revoked_expiries: set[int] = set()
         self._revoked_lock = threading.Lock()
 
     # 口令
@@ -161,7 +172,7 @@ class Auth:
         if not hmac.compare_digest(parts[2], self._sign(issued, expires)):
             return "bad"
         with self._revoked_lock:
-            if cookie_val in self._revoked:
+            if cookie_val in self._revoked or expires in self._revoked_expiries:
                 return "revoked"
         now = time.time()
         if now > expires:
@@ -170,16 +181,38 @@ class Auth:
             return "idle"
         return "ok"
 
+    @staticmethod
+    def _expiry_of(cookie_val: str) -> int:
+        parts = cookie_val.split(".")
+        try:
+            return int(parts[1]) if len(parts) == 3 else 0
+        except ValueError:
+            return 0
+
     def revoke(self, cookie_val: str | None) -> None:
-        """服务端撤销：登出后同一个 Cookie 不能再用（不是只清浏览器端）。"""
+        """服务端撤销：登出后同一个 Cookie（以及它的续期副本）不能再用。
+
+        同时轮换会话签名密钥：这样吊销状态不依赖内存 set，admin 重启后旧 Cookie
+        仍然失效。代价是登出会让该管理员的所有会话一起失效（单管理员场景可接受）。
+        """
         if not cookie_val:
             return
         with self._revoked_lock:
             self._revoked.add(cookie_val)
-            # 签名 Cookie 最长 4h；只保留一个上限，避免无限增长。
+            expires = self._expiry_of(cookie_val)
+            if expires:
+                self._revoked_expiries.add(expires)
+            # 签名 Cookie 最长 4h；过期条目可以安全清掉，避免无限增长。
             if len(self._revoked) > 4096:
-                self._revoked.clear()
-                self._revoked.add(cookie_val)
+                now = int(time.time())
+                self._revoked = {c for c in self._revoked
+                                 if self._expiry_of(c) > now}
+                self._revoked_expiries = {e for e in self._revoked_expiries if e > now}
+        try:
+            self.vault.put("admin/secret", {"value": _b64e(os.urandom(32))},
+                           {"created": _now_iso(), "reason": "logout"})
+        except Exception:  # noqa: BLE001 — 凭证库写失败时仍保留内存吊销
+            pass
 
     def verify(self, cookie_val: str | None) -> bool:
         return self.check(cookie_val) == "ok"
@@ -286,6 +319,16 @@ class App:
         cpu_fsize_bytes: int = DEFAULT_CPU_FSIZE_BYTES,
         cpu_work_root: str | Path | None = None,
         keep_workdir: bool = False,
+        lease_accelerator: str = lease.DEFAULT_ACCELERATOR,
+        lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+        lease_relay_url: str = lease.DEFAULT_RELAY_URL,
+        lease_state_file: str | None = None,
+        bridge_bin: str | None = None,
+        bridge_url: str = "",
+        relay_token: str = "",
+        relay_token_file: str = "",
+        lease_deps: dict[str, Any] | None = None,
+        lease_manager: Any | None = None,
     ) -> None:
         self.vault = vault or cred.Vault()
         self.store = store or sch.StateStore()
@@ -312,7 +355,34 @@ class App:
         self._probe = probe or self._default_probe
         self._cpu_run = cpu_run or self._default_cpu_run
 
+        # 执行端租约：CPU runtime 上常驻 bridge serve。默认依赖全部可注入，
+        # 测试不碰 mcp-server-colab-exec；state 里只存非敏感元数据。
+        self.bridge_bin = str(Path(bridge_bin).expanduser()) if bridge_bin else ""
+        self.bridge_url = bridge_url or ""
+        self.relay_token = relay_token or ""
+        self.relay_token_file = str(Path(relay_token_file).expanduser()) if relay_token_file else ""
+        self.bridge_sha256 = ""
+        if self.bridge_bin and Path(self.bridge_bin).is_file():
+            self.bridge_sha256 = lease.sha256_file(self.bridge_bin)
+        self.lease_config = lease.LeaseConfig(
+            accelerator=lease_accelerator,
+            display_accelerator="CPU" if lease_accelerator == "" else lease_accelerator,
+            relay_url=lease_relay_url,
+            bridge_path=self.bridge_bin,
+            bridge_url=self.bridge_url,
+            bridge_sha256=self.bridge_sha256,
+            ttl_s=lease_ttl_s,
+            state_file=str(Path(lease_state_file).expanduser()) if lease_state_file else "",
+        )
+        if lease_manager is not None:
+            self.leases = lease_manager
+        else:
+            self.leases = lease.LeaseManager(
+                self.store, token_for=self._token_for, relay_token=self.relay_token,
+                config=self.lease_config, **(lease_deps or {}))
+
         self._lock = threading.RLock()
+        self._upload_lock = threading.RLock()
         self._queue: list[str] = []
         self._cpu_queue: list[str] = []
         self._holders: dict[str, str] = {}
@@ -322,6 +392,9 @@ class App:
         self._cancel_requested: set[str] = set()
         self._oauth_states: dict[str, dict[str, Any]] = {}
         self._login_fails: dict[str, list[float]] = {}
+        self._dl_hits: dict[str, list[float]] = {}
+        self._bridge_cache: tuple[str, int, int, bytes] | None = None
+        self._bridge_cache_lock = threading.Lock()
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
         self._cpu_threads: list[threading.Thread] = []
@@ -375,25 +448,94 @@ class App:
     # —— 登录限速 ——
 
     def login_allowed(self, ip: str) -> bool:
+        """原子地占用一次尝试名额；不能等到密码校验完再记失败。
+
+        否则同一 IP 的 N 个并发请求会同时通过检查，把 scrypt 验证次数放大到
+        远超 LOGIN_MAX_FAILS。
+        """
         with self._lock:
-            stamps = [t for t in self._login_fails.get(ip, []) if t > time.time() - LOGIN_LOCK_S]
+            now = time.time()
+            stamps = [t for t in self._login_fails.get(ip, [])
+                      if t > now - LOGIN_LOCK_S]
+            if len(stamps) >= LOGIN_MAX_FAILS:
+                self._login_fails[ip] = stamps
+                return False
+            stamps.append(now)
             self._login_fails[ip] = stamps
-            return len(stamps) < LOGIN_MAX_FAILS
+            # 清理长期不活跃的空 IP，避免公网扫描把字典撑大。
+            if len(self._login_fails) > 4096:
+                self._login_fails = {
+                    k: v for k, v in self._login_fails.items()
+                    if v and v[-1] > now - LOGIN_LOCK_S}
+            return True
 
     def note_login(self, ip: str, ok: bool) -> None:
         with self._lock:
             if ok:
                 self._login_fails.pop(ip, None)
-            else:
-                self._login_fails.setdefault(ip, []).append(time.time())
+            # 失败名额已经由 login_allowed() 原子占用，这里不再重复追加。
+
+    # —— 执行端二进制下载（公网、只读、按 IP 限速）——
+
+    def allow_bridge_download(self, ip: str) -> bool:
+        now = time.time()
+        with self._lock:
+            stamps = [t for t in self._dl_hits.get(ip, []) if t > now - BRIDGE_DL_WINDOW_S]
+            if len(stamps) >= BRIDGE_DL_MAX_HITS:
+                self._dl_hits[ip] = stamps
+                return False
+            stamps.append(now)
+            self._dl_hits[ip] = stamps
+            # 入口是公网：定期清掉过期 IP，避免无限增长。
+            if len(self._dl_hits) > 4096:
+                self._dl_hits = {k: v for k, v in self._dl_hits.items()
+                                 if v and v[-1] > now - BRIDGE_DL_WINDOW_S}
+            return True
+
+    def bridge_download(self, sha: str) -> tuple[str, bytes]:
+        """返回 (文件名, 二进制)。只接受当前精确 sha，避免变成任意文件读取。
+
+        二进制在进程内只保留一份（按 sha + mtime + size 缓存）。否则每个公网
+        请求都 read_bytes() 一次 64 MiB，慢客户端还能把线程和内存一起占住。
+        """
+        path = Path(self.bridge_bin) if self.bridge_bin else None
+        if not path or not self.bridge_sha256 or sha != self.bridge_sha256:
+            raise NotFoundError("没有这个执行端二进制", "bridge_not_found")
+        try:
+            st = path.stat()
+            if st.st_size > BRIDGE_DL_MAX_BYTES:
+                raise ApiError("执行端二进制超过下载上限", "bridge_too_large")
+            key = (sha, st.st_mtime_ns, st.st_size)
+            with self._bridge_cache_lock:
+                cached = self._bridge_cache
+            if cached is not None and cached[:3] == key:
+                return path.name, cached[3]
+            data = path.read_bytes()
+        except OSError as exc:
+            raise NotFoundError("执行端二进制不可读", "bridge_not_found") from exc
+        if hashlib.sha256(data).hexdigest() != sha:
+            raise NotFoundError("执行端二进制已变化，请重新获取 sha", "bridge_not_found")
+        with self._bridge_cache_lock:
+            self._bridge_cache = (*key, data)
+        return path.name, data
 
     # —— 账号 ——
+
+    def _holding_slugs(self) -> set[str]:
+        """GPU 调度要避开的账号：正在跑 GPU job 的 + 被 executor lease 占用的。
+
+        lease 占的是账号唯一的 runtime 槽位（CPU lease 也一样），普通 GPU job
+        如果复用同一个 runtime，`run_code` 的 finally 会把 lease 拔掉。
+        """
+        with self._lock:
+            holding = set(self._holders)
+        holding |= self.leases.holding_slugs()
+        return holding
 
     def overview(self) -> dict[str, Any]:
         now = time.time()
         accounts = self.store.accounts()
-        with self._lock:
-            holding = set(self._holders)
+        holding = self._holding_slugs()
         chosen, rows = sch.rank(accounts, now, min_interval_s=self.min_interval_s, holding=holding)
         by_slug = {a.slug: a for a in accounts}
         for row in rows:
@@ -410,6 +552,7 @@ class App:
             "accounts": rows,
             "chosen": chosen.slug if chosen else None,
             "jobs": self.store.jobs(limit=40),
+            "leases": self.leases.list(),
             "cpu": {
                 "workers": self.cpu_workers,
                 "running": sorted(self._cpu_running),
@@ -428,7 +571,13 @@ class App:
                        "upload_budget_bytes": self.upload_budget_bytes,
                        "upload_used_bytes": self.uploads.used_bytes(),
                        "upload_ttl_days": self.upload_ttl_days,
-                       "cpu_queue_len": len(self._cpu_queue)},
+                       "cpu_queue_len": len(self._cpu_queue),
+                       "lease_accelerator": self.lease_config.accelerator,
+                       "lease_display_accelerator": self.lease_config.display_accelerator,
+                       "lease_ttl_s": self.lease_config.ttl_s,
+                       "bridge_bin": bool(self.bridge_bin),
+                       "bridge_sha256": self.bridge_sha256,
+                       "bridge_url_configured": bool(self.bridge_url)},
         }
 
     def toggle_account(self, slug: str, enabled: bool) -> bool:
@@ -440,12 +589,45 @@ class App:
         return True
 
     def remove_account(self, slug: str) -> bool:
-        removed = self.store.remove(slug)
+        # 有 GPU 任务或执行端租约时删号，会让远端 runtime 失去 token：
+        # 租约杀不掉、GPU job 释放不了，只能等 Google 自己回收。
+        # 检查和删除必须在同一把锁里，否则 create_lease 可以插在中间。
+        with self._lock:
+            if slug in self._holders:
+                raise ConflictError(f"账号 {slug} 正在执行 GPU 任务，先等任务结束",
+                                    "account_busy")
+            if slug in self.leases.holding_slugs():
+                raise ConflictError(f"账号 {slug} 还有执行端租约，先停止租约",
+                                    "account_lease_active")
+            removed = self.store.remove(slug)
         try:
             self.vault.delete(f"colab/account/{slug}")
         except Exception:  # noqa: BLE001 — 凭据删失败不该阻断清理
             pass
         return removed
+
+    def create_lease(self, account: str, *, ttl_s: float | None = None) -> dict[str, Any]:
+        """创建执行端租约；与 GPU worker 共用同一把锁，保证一个账号只有一个消费者。
+
+        GPU worker 先 rank 再占号；这里若只查 leases，GPU job 可能已经在用同一个
+        runtime。锁内同时检查 _holders 和 lease holding，才能封住 rank→占号窗口。
+        """
+        with self._lock:
+            if account in self._holders:
+                raise lease.LeaseConflict(
+                    f"账号 {account} 正在执行 GPU 任务，不能同时建执行端租约",
+                    "lease_conflict")
+            # relay token 可能在 admin 运行期间轮换；每次创建租约前重读，
+            # 避免 keepalive 不重启进程时一直用旧 token 撞 401。
+            if self.relay_token_file:
+                try:
+                    fresh = Path(self.relay_token_file).read_text().strip()
+                except OSError:
+                    fresh = ""
+                if fresh and len(fresh) >= 24:
+                    self.relay_token = fresh
+                    self.leases.relay_token = fresh
+            return self.leases.create(account, ttl_s=ttl_s, async_=True)
 
     def reset_account(self, slug: str) -> bool:
         """清掉失败计数与退避 —— 只在确认过是瞬时故障时用。"""
@@ -541,6 +723,8 @@ class App:
                 raise ApiError(f"上传的代码不存在：{upload_id}", "unknown_upload")
             return {"kind": "upload", "upload_id": upload_id,
                     "filename": meta.get("filename"), "sha256": meta.get("sha256")}
+        if script is not None and not isinstance(script, str):
+            raise ApiError("script 必须是字符串", "bad_source")
         if not script or script not in ALLOWED_SCRIPTS:
             raise ApiError(
                 f"脚本不在白名单：{script or ''}（允许：{', '.join(sorted(ALLOWED_SCRIPTS))}）",
@@ -552,8 +736,9 @@ class App:
                    timeout_s: int | None = None) -> dict[str, Any]:
         if device not in DEVICES:
             raise ApiError(f"设备只能是 {' / '.join(DEVICES)}", "invalid_device")
-        argv = self._validate_argv(argv)
-        source = self._validate_source(script, upload_id)
+        with self._upload_lock:
+            argv = self._validate_argv(argv)
+            source = self._validate_source(script, upload_id)
         if timeout_s is not None:
             if not isinstance(timeout_s, int) or isinstance(timeout_s, bool) or not (1 <= timeout_s <= 86400):
                 raise ApiError("timeout_s 必须是 1..86400 的整数", "invalid_timeout")
@@ -583,7 +768,13 @@ class App:
             "cancel_requested": False,
             "cancel_reason": None,
         }
-        self.store.add_job(job)
+        with self._upload_lock:
+            # 校验与落 job 必须在同一个临界区：否则 GC 可能在校验后、
+            # job 引用建立前把上传删掉。
+            if source["kind"] == "upload" and not self.uploads.get(source["upload_id"]):
+                raise ApiError(f"上传的代码已被删除：{source['upload_id']}",
+                               "unknown_upload")
+            self.store.add_job(job)
         with self._lock:
             self._remote_abort[job["id"]] = threading.Event()
             if device == "cpu":
@@ -596,6 +787,13 @@ class App:
         if self._worker and self._worker.is_alive():
             return
         self._stop.clear()
+        # 先恢复 lease（重启 keepalive + probe），再让 GPU worker 开始挑号，
+        # 否则调度器会短暂地看到一个"空闲"的账号。
+        try:
+            self.leases.start()
+        except Exception as exc:  # noqa: BLE001 — 恢复失败不能拖垮整个后台
+            self.audit("lease_restore_error", error=_scrub(
+                f"{type(exc).__name__}: {exc}"[:300]))
         self._worker = threading.Thread(target=self._worker_loop, name="job-worker", daemon=True)
         self._worker.start()
         self._cpu_threads = [t for t in self._cpu_threads if t.is_alive()]
@@ -607,6 +805,10 @@ class App:
 
     def stop_worker(self) -> None:
         self._stop.set()
+        try:
+            self.leases.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
         with self._lock:
             procs = list(self._procs.values())
         for proc in procs:
@@ -624,7 +826,7 @@ class App:
             if job_id is None:
                 self._stop.wait(0.4)
                 continue
-            self._execute(job_id)
+            self._run_job_safely(job_id)
 
     def _cpu_worker_loop(self) -> None:
         while not self._stop.is_set():
@@ -633,7 +835,22 @@ class App:
             if job_id is None:
                 self._stop.wait(0.4)
                 continue
+            self._run_job_safely(job_id)
+
+    def _run_job_safely(self, job_id: str) -> None:
+        """worker 线程不能因为一次 state 写失败/意外异常就永久退出。"""
+        try:
             self._execute(job_id)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.store.update_job(
+                    job_id, status="failed", finished=time.time(),
+                    error=_scrub(f"worker error: {type(exc).__name__}: {exc}"[:300]))
+            except Exception:  # noqa: BLE001 — 状态库自身坏了也不能杀死 worker
+                pass
+            self.audit("worker_error", job=job_id,
+                       error=_scrub(f"{type(exc).__name__}: {exc}"[:300]))
+            self._cleanup_tracking(job_id)
 
     def pending(self) -> int:
         with self._lock:
@@ -753,8 +970,7 @@ class App:
 
         now = time.time()
         accounts = self.store.accounts()
-        with self._lock:
-            holding = set(self._holders)
+        holding = self._holding_slugs()
         chosen, rows = sch.rank(accounts, now, min_interval_s=self.min_interval_s, holding=holding)
 
         if not chosen:
@@ -767,16 +983,34 @@ class App:
         with self._lock:
             if job_id in self._cancel_requested:
                 cancelled_early = True
+                requeued = False
+            elif chosen.slug in self._holders or chosen.slug in self.leases.holding_slugs():
+                # rank 之后、占号之前，另一个线程给这个号建了执行端租约。
+                # 放回队首，等租约状态稳定后重新 rank；不要硬抢唯一 runtime。
+                self._queue.insert(0, job_id)
+                cancelled_early = False
+                requeued = True
             else:
                 cancelled_early = False
+                requeued = False
                 self._holders[chosen.slug] = job_id
         if cancelled_early:
             self._mark_cancelled(job_id)
             self._cleanup_tracking(job_id)
             return
+        if requeued:
+            self._stop.wait(0.5)
+            return
 
-        self.store.update_job(job_id, status="running", account=chosen.slug,
-                              started=now, candidates=rows)
+        try:
+            self.store.update_job(job_id, status="running", account=chosen.slug,
+                                  started=now, candidates=rows)
+        except Exception:
+            # 占号成功但写状态失败：必须自己释放，不能把账号永久标成 holding。
+            with self._lock:
+                self._holders.pop(chosen.slug, None)
+            self._cleanup_tracking(job_id)
+            raise
         # 极小窗口：上一步刚占住号，用户就取消了。这里在取 token/申请 runtime 前
         # 再确认一次，避免“已取消却仍去烧配额”。
         if self._is_cancelled(job_id):
@@ -1102,12 +1336,15 @@ class App:
         if raw_size > self.max_upload_bytes:
             raise upload_store.UploadError(
                 f"代码超过上限 {self.max_upload_bytes} 字节", "upload_too_large")
-        self.uploads.gc(budget_bytes=self.upload_budget_bytes, ttl_days=self.upload_ttl_days,
-                        keep_ids=self._upload_keep_ids())
-        if self.uploads.used_bytes() + raw_size > self.upload_budget_bytes:
-            raise upload_store.UploadError(
-                f"上传预算已满（上限 {self.upload_budget_bytes} 字节）", "upload_budget_exceeded")
-        return self.uploads.save(filename, code, max_bytes=self.max_upload_bytes)
+        with self._upload_lock:
+            self.uploads.gc(budget_bytes=self.upload_budget_bytes,
+                            ttl_days=self.upload_ttl_days,
+                            keep_ids=self._upload_keep_ids())
+            if self.uploads.used_bytes() + raw_size > self.upload_budget_bytes:
+                raise upload_store.UploadError(
+                    f"上传预算已满（上限 {self.upload_budget_bytes} 字节）",
+                    "upload_budget_exceeded")
+            return self.uploads.save(filename, code, max_bytes=self.max_upload_bytes)
 
     def list_uploads(self, *, limit: int = 50) -> dict[str, Any]:
         if not isinstance(limit, int) or not (1 <= limit <= 200):
@@ -1130,11 +1367,13 @@ class App:
         return out
 
     def delete_upload(self, upload_id: str) -> bool:
-        if not self.uploads.get(upload_id):
-            raise NotFoundError(f"没有这个上传：{upload_id}", "unknown_upload")
-        if upload_store.UploadStore.referenced(upload_id, self.store.jobs(limit=sch.MAX_JOBS)):
-            raise ConflictError(f"上传仍在被未结束的任务引用：{upload_id}", "upload_in_use")
-        return self.uploads.delete(upload_id)
+        with self._upload_lock:
+            if not self.uploads.get(upload_id):
+                raise NotFoundError(f"没有这个上传：{upload_id}", "unknown_upload")
+            if upload_store.UploadStore.referenced(upload_id,
+                                                   self.store.jobs(limit=sch.MAX_JOBS)):
+                raise ConflictError(f"上传仍在被未结束的任务引用：{upload_id}", "upload_in_use")
+            return self.uploads.delete(upload_id)
 
 
 # ── HTTP ────────────────────────────────────────────────────────────────────
@@ -1156,8 +1395,24 @@ class Handler(BaseHTTPRequestHandler):
 
     # —— 工具 ——
 
+    def _check_framing(self) -> None:
+        """在路由之前统一校验报文边界；BaseHTTPRequestHandler 不支持 chunked。"""
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te:
+            self.close_connection = True
+            raise ApiError("不支持 Transfer-Encoding，请使用 Content-Length",
+                           "unsupported_transfer_encoding")
+        values = self.headers.get_all("Content-Length") or []
+        if len(set(v.strip() for v in values)) > 1:
+            self.close_connection = True
+            raise ApiError("Content-Length 冲突", "bad_request")
+        if values and not values[0].strip().isdigit():
+            self.close_connection = True
+            raise ApiError("Content-Length 必须是十进制整数", "bad_request")
+
     def _body(self, max_bytes: int | None = None) -> dict[str, Any]:
         limit = MAX_BODY_BYTES if max_bytes is None else int(max_bytes)
+        self._check_framing()
         length = int(self.headers.get("Content-Length") or 0)
         if length < 0:
             raise ValueError("Content-Length 不能为负")
@@ -1165,8 +1420,10 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise BodyTooLarge(f"请求体超过 {limit} 字节")
         if not length:
+            self._body_done = True
             return {}
         raw = self.rfile.read(length)
+        self._body_done = True
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -1174,6 +1431,41 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise ValueError("请求体必须是 JSON 对象")
         return data
+
+    def _finish_body(self) -> None:
+        """排空没被处理函数读走的请求体。
+
+        HTTP/1.1 默认 keep-alive，连接会被复用。像 ``POST /api/logout`` 这种只看
+        会话、不关心 body 的成功路径如果直接把响应写回去，残留的 ``{}`` 会被
+        BaseHTTPRequestHandler 当成下一条请求行解析成 ``{}GET /api/overview``，
+        客户端拿到的就是 501 ``Unsupported method ('{}GET')``。错误路径已经用
+        ``Connection: close`` 兜住了，成功路径在这里补齐。
+        """
+        if getattr(self, "_body_done", False) or self.close_connection:
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            # 边界不确定时不能假装 body 长度为 0，只能断开连接。
+            self.close_connection = True
+            return
+        if length <= 0:
+            self._body_done = True
+            return
+        if length > MAX_BODY_BYTES:
+            # 不为了对齐 keep-alive 去读一个超大 body，直接断连接。
+            self.close_connection = True
+            return
+        try:
+            while length > 0:
+                chunk = self.rfile.read(min(length, 65536))
+                if not chunk:
+                    self.close_connection = True
+                    break
+                length -= len(chunk)
+        except OSError:
+            self.close_connection = True
+        self._body_done = True
 
     def _request_id(self) -> str:
         rid = getattr(self, "_rid", None)
@@ -1215,9 +1507,16 @@ class Handler(BaseHTTPRequestHandler):
         return (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
 
     def _sec_headers(self, nonce: str | None = None) -> dict[str, str]:
+        # 注意：CSP 里的 nonce 必须用单引号包起来（'nonce-xxx'）。写成裸的
+        # nonce-xxx 会被当成无效源，浏览器直接拦掉内联 script/style，页面
+        # 只剩静态骨架（登录框不出来、表格一直“加载中…”）。
+        src = f"'nonce-{nonce}'" if nonce else "'none'"
         csp = ("default-src 'none'; "
-               f"script-src {f'nonce-{nonce}' if nonce else chr(39) + 'none' + chr(39)}; "
-               f"style-src {f'nonce-{nonce}' if nonce else chr(39) + 'none' + chr(39)}; "
+               f"script-src {src}; "
+               f"style-src {src}; "
+               # nonce 只作用于 <style> 元素；页面大量使用 style="..." 属性，
+               # 必须单独放行 style-src-attr，否则初始隐藏/布局都会失效。
+               "style-src-attr 'unsafe-inline'; "
                "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
                "form-action 'none'; frame-ancestors 'none'")
         hdrs = {
@@ -1252,6 +1551,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json_error(self, code: int, error_code: str, message: str,
                     extra_headers: dict[str, str] | None = None) -> None:
+        # 错误响应绝不携带上一条请求的续期 Cookie（错误路径不经过 _dispatch
+        # 的每请求重置时尤其重要）。
+        self._pending_cookie = None
         # 错误路径经常在读完请求体之前就返回（未登录 / CSRF / 415）。HTTP/1.1
         # 的连接会被复用，没读走的 body 会被当成下一条请求行解析，产生
         # “Bad request syntax” 噪声甚至请求错位。错误一律关闭连接。
@@ -1263,10 +1565,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(code, {"error": message, "error_code": error_code,
                           "request_id": self._request_id()}, extra_headers)
 
-    def _bytes(self, code: int, data: bytes, headers: dict[str, str]) -> None:
+    def _bytes(self, code: int, data: bytes, headers: dict[str, str], *,
+               cache_control: str | None = "no-store") -> None:
         self.send_response(code)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        if cache_control:
+            self.send_header("Cache-Control", cache_control)
         self.send_header("X-Request-Id", self._request_id())
         for k, v in self._sec_headers().items():
             self.send_header(k, v)
@@ -1317,6 +1621,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _method_not_allowed(self) -> None:
         self._rid = uuid.uuid4().hex[:8]
+        # 这条路径绕过 _dispatch，必须自己重置每请求状态；否则同一个 keep-alive
+        # 连接会把上一条请求的续期 Cookie 再发一次，或沿用 HEAD 的 _head_only。
+        self._head_only = False
+        self._body_done = True
+        self._pending_cookie = None
         self.close_connection = True
         return self._json_error(405, "method_not_allowed",
                                 f"不支持的方法：{self.command}",
@@ -1338,10 +1647,15 @@ class Handler(BaseHTTPRequestHandler):
         # 每个请求重置：HTTP/1.1 keep-alive 下 HEAD 之后可能紧跟 GET。
         self._head_only = head
         self._rid = uuid.uuid4().hex[:8]
+        self._body_done = False
+        self._pending_cookie = None
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
         try:
+            # 所有路由（包括不读 body 的公开 GET）都必须先校验报文边界，
+            # 否则残留字节会被当成下一条请求解析。
+            self._check_framing()
             if method == "GET" and path in ("/", "/index.html"):
                 return self._html(200, (HARNESS_DIR / "admin_ui.html").read_text())
             if method == "GET" and path == "/api/session":
@@ -1349,6 +1663,22 @@ class Handler(BaseHTTPRequestHandler):
                                         "configured": self.app.auth.has_password()})
             if method == "POST" and path == "/api/login":
                 return self._login()
+
+            # 执行端二进制下载：公开端点（Colab runtime 没有登录态），只认精确 sha。
+            if method == "GET" and path.startswith("/dl/bridge/"):
+                m = re.fullmatch(r"/dl/bridge/([0-9a-f]{64})", path)
+                if not m:
+                    return self._json_error(404, "not_found", "没有这个文件")
+                if not self.app.allow_bridge_download(self.client_ip()):
+                    return self._json_error(
+                        429, "rate_limited", "下载过于频繁，请稍后再试",
+                        {"Retry-After": str(int(BRIDGE_DL_WINDOW_S))})
+                name, data = self.app.bridge_download(m.group(1))
+                return self._bytes(200, data, {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": f'attachment; filename="{name}"',
+                    "X-Bridge-Sha256": m.group(1),
+                }, cache_control="public, max-age=31536000, immutable")
 
             # 以下全部要求登录
             session = self._cookie_session()
@@ -1366,6 +1696,41 @@ class Handler(BaseHTTPRequestHandler):
 
             if method == "GET" and path == "/api/overview":
                 return self._json(200, self.app.overview())
+
+            # —— 执行端租约 ——
+            if method == "GET" and path == "/api/leases":
+                return self._json(200, {"leases": self.app.leases.list(),
+                                        "config": self.app.lease_config.as_public()})
+            if method == "POST" and path == "/api/leases":
+                body = self._body()
+                account = str(body.get("account") or "").strip()
+                known = {a.slug for a in self.app.store.accounts()}
+                if account not in known:
+                    return self._json_error(404, "unknown_account",
+                                            f"没有这个账号：{account or '（空）'}")
+                ttl = body.get("ttl_s")
+                if ttl is not None:
+                    try:
+                        ttl = float(ttl)
+                    except (TypeError, ValueError):
+                        raise ApiError("ttl_s 必须是数字", "bad_ttl") from None
+                    if not math.isfinite(ttl) or ttl < 0:
+                        raise ApiError("ttl_s 必须是有限非负数", "bad_ttl")
+                rec = self.app.create_lease(account, ttl_s=ttl)
+                self.app.audit("lease_create", lease=rec["id"], account=account,
+                               ip=self.client_ip())
+                return self._json(202, rec)
+            m = re.fullmatch(r"/api/leases/([0-9a-f]{12})", path)
+            if m and method == "GET":
+                return self._json(200, self.app.leases.get(m.group(1)))
+            if m and method == "DELETE":
+                force = (query.get("force_unassign") or ["0"])[0].lower() in ("1", "true", "yes")
+                rec = self.app.leases.stop(m.group(1), force_unassign=force,
+                                           reason="manual", async_=True)
+                self.app.audit("lease_stop", lease=m.group(1), force_unassign=force,
+                               ip=self.client_ip())
+                return self._json(202, rec)
+
             if method == "POST" and path == "/api/logout":
                 self.app.auth.revoke(session)
                 return self._json(200, {"ok": True},
@@ -1494,6 +1859,9 @@ class Handler(BaseHTTPRequestHandler):
         except BodyTooLarge as exc:
             self.app.audit("body_too_large", path=path, ip=self.client_ip())
             return self._json_error(413, "body_too_large", str(exc))
+        except lease.LeaseError as exc:
+            return self._json_error(getattr(exc, "status", 400),
+                                    getattr(exc, "error_code", "lease_error"), str(exc))
         except ApiError as exc:
             return self._json_error(_status_for(exc), _error_code_for(exc), str(exc))
         except ConflictError as exc:
@@ -1508,6 +1876,9 @@ class Handler(BaseHTTPRequestHandler):
             self.app.audit("server_error", request_id=self._request_id(), path=path,
                            error=f"{type(exc).__name__}: {exc}"[:500], ip=self.client_ip())
             return self._json_error(500, "internal", "服务器内部错误，请把 request_id 提供给管理员")
+        finally:
+            # 成功路径也可能没读 body，不排空就会污染同一条 keep-alive 连接。
+            self._finish_body()
 
     def _cookie_attrs(self) -> str:
         secure = "; Secure" if self.is_secure() else ""
@@ -1561,6 +1932,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-interval", type=float, default=sch.DEFAULT_MIN_INTERVAL_S)
     ap.add_argument("--job-timeout", type=int, default=900)
     ap.add_argument("--accelerator", default="T4")
+    ap.add_argument("--lease-accelerator", default=lease.DEFAULT_ACCELERATOR,
+                    help="执行端租约的 accelerator；默认空字符串 = CPU runtime")
+    ap.add_argument("--lease-relay-url", default=lease.DEFAULT_RELAY_URL,
+                    help=f"执行端注册的 relay URL（默认 {lease.DEFAULT_RELAY_URL}）")
+    ap.add_argument("--lease-ttl", type=float, default=DEFAULT_LEASE_TTL_S,
+                    help=f"执行端租约 TTL 秒（默认 {DEFAULT_LEASE_TTL_S:g}；0 = 不自动过期）")
+    ap.add_argument("--lease-state-file",
+                    default=str(Path.home() / ".config" / "bridge" / "colab-lease.json"),
+                    help="发布给 bridge 调度器的公开租约文件（不含 token；空 = 不发布）")
+    ap.add_argument("--bridge-bin", default=None,
+                    help="bridge 二进制路径；启用 /dl/bridge/<sha256> 与租约 bootstrap")
+    ap.add_argument("--bridge-url", default="",
+                    help="Colab 侧下载 bridge 的完整 URL（默认由 --bridge-public-url 推导）")
+    ap.add_argument("--bridge-public-url", default="",
+                    help="后台公网根地址（如 https://colab.stickland.top），用于推导下载 URL")
+    ap.add_argument("--relay-token-file",
+                    default=str(Path.home() / ".config" / "bridge" / "colab.token"),
+                    help="执行端 relay 的共享密钥文件（与 relay 的 RELAY_TOKEN 一致，0600）")
     ap.add_argument("--cpu-workers", type=int, default=DEFAULT_CPU_WORKERS,
                     help="本地 CPU 并发 worker 数（1..8，默认 1；小机器别开多）")
     ap.add_argument("--cpu-timeout", type=int, default=DEFAULT_CPU_TIMEOUT,
@@ -1626,6 +2015,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"已导入为账号 {slug}（原条目 colab/oauth 保留，可自行删除）")
         return 0
 
+    bridge_url = args.bridge_url or ""
+    if not bridge_url and args.bridge_public_url and args.bridge_bin:
+        try:
+            sha = lease.sha256_file(args.bridge_bin)
+        except OSError as exc:
+            print(f"读取 --bridge-bin 失败：{exc}")
+            return 2
+        bridge_url = args.bridge_public_url.rstrip("/") + "/dl/bridge/" + sha
+
+    relay_token = ""
+    if args.relay_token_file:
+        token_path = Path(args.relay_token_file).expanduser()
+        if token_path.is_file():
+            relay_token = token_path.read_text().strip()
+            if relay_token and len(relay_token) < 24:
+                print(f"警告：{token_path} 里的 relay token 短于 24 字符", file=sys.stderr)
+                relay_token = ""
+        else:
+            print(f"警告：relay token 文件不存在：{token_path}", file=sys.stderr)
+
     app = App(vault=vault, min_interval_s=args.min_interval,
               job_timeout=args.job_timeout, accelerator=args.accelerator,
               cpu_workers=args.cpu_workers, cpu_timeout=args.cpu_timeout,
@@ -1636,7 +2045,15 @@ def main(argv: list[str] | None = None) -> int:
               cpu_mem_bytes=args.cpu_mem_bytes,
               cpu_fsize_bytes=args.cpu_fsize_bytes,
               cpu_work_root=args.cpu_work_root,
-              keep_workdir=args.keep_workdir)
+              keep_workdir=args.keep_workdir,
+              lease_accelerator=args.lease_accelerator,
+              lease_relay_url=args.lease_relay_url,
+              lease_ttl_s=(args.lease_ttl if args.lease_ttl and args.lease_ttl > 0 else None),
+              lease_state_file=args.lease_state_file,
+              bridge_bin=args.bridge_bin,
+              bridge_url=bridge_url,
+              relay_token=relay_token,
+              relay_token_file=args.relay_token_file)
     if not app.auth.has_password():
         print("还没有管理员口令：先跑 `python3 harness/admin_app.py --set-password`")
         return 2
@@ -1648,6 +2065,18 @@ def main(argv: list[str] | None = None) -> int:
           f"工作目录 {app.cpu_work_root}")
     print(f"上传: {'开启' if app.allow_upload else '关闭'} · 单文件 {app.max_upload_bytes} 字节 · "
           f"预算 {app.upload_budget_bytes} 字节 · 保留 {app.upload_ttl_days:g} 天")
+    print(f"执行端租约: {app.lease_config.display_accelerator} · "
+          f"bridge={app.bridge_bin or '未配置'} · "
+          f"下载={'已配置' if app.bridge_url else '未配置'} · "
+          f"relay_token={'已配置' if app.relay_token else '未配置'} · "
+          f"TTL={app.lease_config.ttl_s}")
+    if args.bridge_bin and not app.bridge_sha256:
+        print(f"警告：--bridge-bin 不可读：{args.bridge_bin}", file=sys.stderr)
+    if args.bridge_bin and not app.bridge_url:
+        print("警告：没有 --bridge-url/--bridge-public-url，Colab 侧只能复用已缓存的 bridge",
+              file=sys.stderr)
+    if not app.relay_token:
+        print("警告：没有 relay token，创建执行端租约会被拒绝", file=sys.stderr)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

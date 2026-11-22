@@ -10,7 +10,7 @@
     color-scheme: dark;
     --bg: #0b0f16; --bg-2: #0e1420; --panel: #131a28; --panel-2: #172033;
     --line: #23304a; --line-2: #31446a;
-    --fg: #e8edf7; --dim: #8b98b3; --muted: #64708a;
+    --fg: #e8edf7; --dim: #8b98b3; --muted: #7e8aa5;
     --accent: #6ea8fe; --accent-2: #8b7cff;
     --ok: #3ddc97; --warn: #f5b955; --bad: #ff6b7a;
     --radius: 14px; --shadow: 0 12px 34px rgba(0,0,0,.30);
@@ -195,7 +195,7 @@
     <h2>colab-lab 控制台</h2>
     <input id="password" type="password" placeholder="管理员口令" aria-label="管理员口令" autocomplete="current-password" autofocus>
     <button class="act primary" type="submit">登录</button>
-    <div class="hint err" id="loginErr"></div>
+    <div class="hint err" id="loginErr" aria-live="polite"></div>
   </form>
 </div>
 
@@ -220,8 +220,8 @@
       <h2>已登记账号</h2>
       <table>
         <thead><tr>
-          <th>slug</th><th>邮箱</th><th>凭据</th><th>状态</th><th>上次使用</th>
-          <th>连续失败</th><th>操作</th>
+          <th scope="col">slug</th><th scope="col">邮箱</th><th scope="col">凭据</th><th scope="col">状态</th><th scope="col">上次使用</th>
+          <th scope="col">连续失败</th><th scope="col">操作</th>
         </tr></thead>
         <tbody id="accountRows"><tr><td colspan="7" class="hint">加载中…</td></tr></tbody>
       </table>
@@ -251,7 +251,7 @@
       <h2>本轮调度评估</h2>
       <div class="hint" id="schedSummary">—</div>
       <table style="margin-top:10px">
-        <thead><tr><th>#</th><th>slug</th><th>邮箱</th><th>结论</th><th>说明</th></tr></thead>
+        <thead><tr><th>#</th><th scope="col">slug</th><th>邮箱</th><th>结论</th><th>说明</th></tr></thead>
         <tbody id="schedRows"><tr><td colspan="5" class="hint">加载中…</td></tr></tbody>
       </table>
     </div>
@@ -303,7 +303,7 @@
       <h2>最近任务</h2>
       <table>
         <thead><tr>
-          <th>任务</th><th>来源</th><th>设备</th><th>状态</th><th>执行位置</th><th>耗时</th><th>rc</th><th>产物</th><th>操作</th>
+          <th scope="col">任务</th><th scope="col">来源</th><th scope="col">设备</th><th scope="col">状态</th><th scope="col">执行位置</th><th scope="col">耗时</th><th scope="col">rc</th><th scope="col">产物</th><th scope="col">操作</th>
         </tr></thead>
         <tbody id="jobRows"><tr><td colspan="9" class="hint">加载中…</td></tr></tbody>
       </table>
@@ -336,12 +336,22 @@ async function api(path, opts = {}) {
   });
   let data = null;
   try { data = await res.json(); } catch (e) { data = {}; }
-  if (res.status === 401) { showLogin(); throw new Error('未登录'); }
+  if (res.status === 401) {
+    state.authed = false;
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    showLogin();
+    throw new Error(data.error || '未登录');
+  }
   if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
   return data;
 }
 
-function showLogin(on) { $('#overlay').classList.toggle('on', on !== false); }
+function showLogin(on) {
+  const show = on !== false;
+  $('#overlay').classList.toggle('on', show);
+  // autofocus 只在首屏加载时生效；后续（会话过期 / 主动登出）要把焦点送回输入框。
+  if (show) setTimeout(() => { const p = $('#password'); if (p) p.focus(); }, 0);
+}
 
 function ago(ts) {
   if (!ts) return '—';
@@ -470,7 +480,14 @@ function render(ov) {
   $('#who').textContent = (accs.length ? `${accs.length} 个账号 · ${accs.filter(a => a.ok).length} 个可用` : '还没有账号') +
     ` · CPU 池 ${cpuRunning}/${cpu.workers || 0}`;
   renderAccounts(ov); renderSchedule(ov); renderJobs(ov);
-  $('#jobScript').innerHTML = ov.config.allowed_scripts.map(s => `<option>${esc(s)}</option>`).join('');
+  const scripts = ov.config.allowed_scripts || [];
+  const sel = $('#jobScript');
+  // 每 3s 会重渲染；只有选项变了才重建，否则用户选中的脚本会被悄悄重置。
+  const sig = scripts.join('\u0000');
+  if (sel.dataset.sig !== sig) {
+    sel.innerHTML = scripts.map(s => `<option>${esc(s)}</option>`).join('');
+    sel.dataset.sig = sig;
+  }
   $('#cpuSummary').textContent =
     `CPU 池：${cpu.workers || 0} worker · 运行 ${cpuRunning} · 排队 ${cpu.queue_len || 0} · ` +
     `Python ${cpu.python || '?'} · 超时 ${ov.config.cpu_timeout}s；CPU 任务不占用 Colab 账号/配额。`;
@@ -487,7 +504,7 @@ async function refreshUploads() {
     const sel = $('#uploadSelect');
     const keep = sel.value;
     sel.innerHTML = '<option value="">选择已上传代码…</option>' + data.uploads.map(u =>
-      `<option value="${u.id}">${u.filename} · ${(u.size / 1024).toFixed(1)} KiB</option>`).join('');
+      `<option value="${esc(u.id)}">${esc(u.filename)} · ${(u.size / 1024).toFixed(1)} KiB</option>`).join('');
     if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
   } catch (e) { /* 上传关闭或暂时失败时不影响主界面 */ }
 }
@@ -498,18 +515,38 @@ async function refresh() {
   catch (e) { if (e.message !== '未登录') $('#pollState').textContent = '刷新失败: ' + e.message; }
 }
 
+// 轮询只起一次；登录发生在首次访问之后（boot 里 !authenticated 分支）时也要能起来。
+let pollTimer = null;
+function startPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(refresh, 3000);
+}
+
 async function login(pw) {
   try {
     await api('/api/login', { method: 'POST', body: { password: pw } });
     state.authed = true; showLogin(false); $('#loginErr').textContent = '';
+    $('#password').value = '';
+    startPolling();
     await refresh(); await refreshUploads();
   } catch (e) { $('#loginErr').textContent = e.message; }
 }
 
 $('#loginForm').addEventListener('submit', (e) => { e.preventDefault(); login($('#password').value); });
 $('#logoutBtn').addEventListener('click', async () => {
-  try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
-  state.authed = false; showLogin(true);
+  try {
+    await api('/api/logout', { method: 'POST' });
+  } catch (e) {
+    // 退出请求失败时不能假装已退出：服务端会话可能仍然有效。
+    toast('退出失败：' + e.message, true);
+    return;
+  }
+  state.authed = false;
+  state.overview = null;
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  $('#password').value = '';
+  $('#loginErr').textContent = '';
+  showLogin(true);
 });
 
 document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => {
@@ -640,12 +677,18 @@ $('#jobRows').addEventListener('click', async (e) => {
 });
 
 (async function boot() {
-  const s = await api('/api/session');
-  if (!s.configured) { showLogin(); $('#loginErr').textContent = '服务器还没有设置口令（--set-password）'; return; }
-  if (!s.authenticated) { showLogin(); return; }
-  state.authed = true; showLogin(false); await refresh(); await refreshUploads();
-  setInterval(refresh, 3000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  try {
+    const s = await api('/api/session');
+    if (!s.configured) { showLogin(); $('#loginErr').textContent = '服务器还没有设置口令（--set-password）'; return; }
+    if (!s.authenticated) { showLogin(); return; }
+    state.authed = true; showLogin(false); startPolling();
+    await refresh(); await refreshUploads();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  } catch (e) {
+    // 启动请求失败也必须给出可见的登录/错误界面，不能停在“加载中…”。
+    showLogin();
+    $('#loginErr').textContent = '启动失败：' + e.message;
+  }
 })();
 </script>
 </body>

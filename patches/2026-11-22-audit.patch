@@ -1,0 +1,3113 @@
+diff --git a/README.md b/README.md
+index 507560b..8813073 100644
+--- a/README.md
++++ b/README.md
+@@ -169,6 +169,10 @@ harness/bridge_executor_keepalive.sh          # cron 每分钟；flock + pidfile
+ provider 自己写 `~/.local/state/colab-lab/bridge-executor/provider.pid`（不是包装 shell 的 `$!`），
+ 日志在同目录 `provider.log` / `provider.out`。
+ 
++> **一个账号同一时间只能有一个消费者**。上面的 GPU provider（`bridge_executor.py`）
++> 和下面的 CPU 执行端租约（`executor_lease.py`）都会占该账号唯一的 runtime 槽位；
++> 两者同时跑会互相 `unassign`。切到 CPU lease 前先停掉 provider 及其 cron。
++
+ 验收（2026-11-21，Tesla T4）：
+ 
+ ```bash
+@@ -201,11 +205,16 @@ provider 自己写 `~/.local/state/colab-lab/bridge-executor/provider.pid`（不
+ 
+ ```bash
+ python3 -m unittest discover -s tests -v
+-# 111 项：凭证库 14（密钥错/密文篡改/改名/换密钥/口令模式）
+-#        调度 16（退避封顶/占用/最小间隔/轮转/排序/状态持久化）
+-#        后台 26（未登录/限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码
+-#                + CSP nonce/413/HSTS/空闲过期/滑动续期/按真实 IP 限速/审计/口令下限）
++# 212 项（2026-11-22 审计后）：凭证库 15（密钥错/密文篡改/改名/换密钥/并发写/口令模式）
++#        调度 21（退避封顶/占用/最小间隔/轮转/排序/状态持久化/坏 state 隔离）
++#        后台 32（未登录/限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码
++#                + CSP/413/HSTS/空闲过期/滑动续期/按真实 IP 限速/审计/口令下限）
+ #        上传 12（文件名校验/权限/大小边界/TTL+预算 GC/sha256）
+ #        CPU 19（rc/异常/语法错/超时杀进程组/产物/截断/rlimit/环境隔离/abort）
+-#        扩展后台 24（上传 API/CPU 绝不取 token/双队列并发上限/取消/产物/错误码/UI 标记）
++#        扩展后台 25（上传 API/CPU 绝不取 token/双队列并发上限/取消/产物/错误码/UI 标记）
++#        执行端租约 32（并发创建/stop-bootstrap 竞态/recover/分页发布/强制释放）
++#        稳定代理 10（切换只影响新连接/坏 control/旧 generation/状态文件）
++#        热轮转 27（预算/排空/后继失败/terminal active/用量窗口）
++#        Cloudflare 7（ingress 合并/失败关闭/自定义 bridge host）
++#        租约 HTTP 12（鉴权/CSRF/二进制下载/账户占用冲突/token 重读）
+ ```
+diff --git a/docs/ADMIN.md b/docs/ADMIN.md
+index deda9ac..c9dd354 100644
+--- a/docs/ADMIN.md
++++ b/docs/ADMIN.md
+@@ -171,7 +171,7 @@ CPU 任务完全不走这套策略。
+ | 面 | 做法 |
+ |---|---|
+ | 口令 | scrypt(n=2^14,r=8,p=1) 哈希存凭证库 `admin/password`，不可逆 |
+-| 会话 | `HMAC-SHA256(secret, "session:<exp>")`，secret 也在凭证库；Cookie `HttpOnly; SameSite=Lax` |
++| 会话 | `HMAC-SHA256(secret, "session:<issued>:<expires>")`，secret 也在凭证库；Cookie `HttpOnly; SameSite=Lax`；登出时轮换 secret，旧 Cookie 重启后也失效 |
+ | CSRF | 所有写操作要求 `X-Colab-Lab: 1`（跨站表单带不了自定义头） |
+ | 暴力破解 | 同 IP 失败 5 次锁 30 秒（`429`） |
+ | 命令注入 | 脚本名走白名单；参数正则白名单、不过 shell；CPU 用列表 argv；`--out` 由服务端决定 |
+@@ -249,6 +249,12 @@ GET    /api/jobs?limit=20&device=cpu&status=failed
+ GET    /api/jobs/<id>                完整字段 + duration/tail/artifact/candidates
+ GET    /api/jobs/<id>/artifact       原始 JSON 字节（attachment）
+ POST   /api/jobs/<id>/cancel         {} → {id, status:"cancelled"|"cancelling"}
++
++GET    /api/leases                   执行端租约列表 + 公开配置
++POST   /api/leases                   {account, ttl_s?} → 202 租约记录
++GET    /api/leases/<id>              单个租约
++DELETE /api/leases/<id>?force_unassign=0|1   停止租约（默认不 unassign）
++GET    /dl/bridge/<sha256>           公开只读：执行端二进制（按 IP 限速）
+ ```
+ 
+ ## 已知限制
+diff --git a/docs/DEPLOY.md b/docs/DEPLOY.md
+index 5c21b16..c87d28b 100644
+--- a/docs/DEPLOY.md
++++ b/docs/DEPLOY.md
+@@ -16,13 +16,18 @@
+ > 等负缓存过期后 `getent hosts` 即恢复。
+ 
+ 两个域在同一个 Cloudflare 账号下，令牌已包含 `stickland.top` 的 Zone Resources。
+-迁移命令（**必须一次传两个 hostname**，只传新域名会把 uglycat 从 ingress 删掉）：
++`apply` 默认**合并** ingress：未在本次命令行出现的 host 会保留；只有 `--replace`
++才会整体替换。迁移命令（显式列出两个 hostname，便于审计每次变更）：
+ 
+ ```bash
+ python3 harness/deploy_cf.py apply --hostname colab.uglycat.cc --hostname colab.stickland.top
+ python3 harness/deploy_cf.py status --hostname colab.uglycat.cc --hostname colab.stickland.top
+ ```
+ 
++注意：`apply` 会先 GET 现有 ingress；**读取失败会直接中止**，不会拿空配置去 PUT。
++DNS 侧只更新指向本 tunnel 的 CNAME；遇到已有的 A/AAAA/MX 或别人的 CNAME 会报冲突并
++返回非 0，确认后再加 `--force-dns`。
++
+ 已完成：ingress 两条 hostname 都指向 `http://127.0.0.1:8790`；`colab.stickland.top`
+ 的 proxied CNAME 已建立；旧域名保留可用。Tunnel 是远端管理配置，下发后无需重启。
+ 
+@@ -162,7 +167,8 @@ python3 harness/waf_exempt.py status  --host colab.uglycat.cc   # / 与 /api/ses
+ > 目的是让需要凭证库/8790 的工作留在控制面。放置只影响**之后新建或接续**的会话，
+ > 不迁移已经在跑的进程。
+ 
+-**只读检查清单（任何一项都不要写成 set）：**
++**检查清单（注意：`bridge exec` 在 `auto_push: true` 时会把本地目录推到执行端，
++不是严格只读；只想看落点时优先用 `bridge status`/`cat`）：**
+ 
+ ```bash
+ cat  ~/.config/bridge/placement.json          # pins 里 cwd:<dir>.backend 是 local 还是 agent
+diff --git a/docs/EXECUTOR.md b/docs/EXECUTOR.md
+index 58a6f52..a83c708 100644
+--- a/docs/EXECUTOR.md
++++ b/docs/EXECUTOR.md
+@@ -245,11 +245,16 @@ keepalive 里那段 `/proc/<pid>/environ` 比对守卫已删除。
+ python3 harness/deploy_cf.py apply \
+   --hostname colab.uglycat.cc --hostname colab.stickland.top \
+   --route colab-relay.stickland.top=http://127.0.0.1:18881 \
+-  --bridge-origin http://127.0.0.1:18880
++  --bridge-origin http://127.0.0.1:18881
+ python3 harness/deploy_cf.py status \
+   --route colab-relay.stickland.top=http://127.0.0.1:18881
+ ```
+ 
++> `--bridge-origin` 必须指向 **colab 专用 relay :18881**，不是主 relay :18880；
++> 否则 Colab 执行端会注册到主 relay 的 `agent` 后端上。若使用
++> `--lease-relay-url wss://colab-relay.stickland.top/v1/tunnel/register`，
++> 走 `--route` 那条 host 规则即可，不需要再挂 `colab.uglycat.cc` 的 path。
++
+ `apply` 默认**合并** ingress（读取现有配置，只覆盖本次给出的 host），不会把主后台
+ 域名或主 relay 的路由删掉；需要整体替换时加 `--replace`。
+ 
+diff --git a/docs/LEASE-ROTATION.md b/docs/LEASE-ROTATION.md
+index 5701b2d..51882f3 100644
+--- a/docs/LEASE-ROTATION.md
++++ b/docs/LEASE-ROTATION.md
+@@ -4,7 +4,7 @@
+ > 当前租约临期时，提前拉起下一个账号，排空/迁移后切换，避免 bootstrap 空窗。
+ >
+ > 本文是设计 + 实施计划。决策层已经落地：`harness/rotation.py` +
+-> `tests/test_rotation.py`（19 项离线测试）。集成层（admin 线程、bridge
++> `tests/test_rotation.py`（27 项离线测试）。集成层（admin 线程、bridge
+ > draining、会话迁移）按下面的阶段推进。
+ 
+ ## 0. 范围与非目标
+@@ -365,15 +365,22 @@ Schema：
+    ```
+    并确保 `state.json` 的 `accounts` 有 `second`。
+ 2. 在 `rotation.json` 里映射：`second → colab-b`。
+-3. relay keepalive 增加 `colab-b`/`colab-c` 并重启：
++3. relay keepalive 增加 `colab-b`/`colab-c` 并重启。**环境变量名必须和
++   keepalive 的漂移检查一致**（`RELAY_TOKEN`），否则 systemd 里的旧值会让
++   执行端注册一直 401：
+    ```bash
++   RELAY_TOKEN="$(cat ~/.config/bridge/colab.token)" \
+    /usr/local/bin/bridge relay -listen 127.0.0.1:18881 \
+      -backend colab-a=127.0.0.1:19002 \
+      -backend colab-b=127.0.0.1:19003 \
+      -backend colab-c=127.0.0.1:19004 \
+-     -token-env BRIDGE_TOKEN
++     -token-env RELAY_TOKEN
+    ```
+-   现有 agent 会在 ≤30s 内重连。
++   现有 agent 会在 ≤30s 内重连。`harness/keepalive.sh` 重启 relay 时默认只有
++   `colab=127.0.0.1:19002`；要让它保留多 backend，把同样三行写进
++   `~/.config/colab-lab/relay-backends`（每行 `name=host:port`），或用
++   `RELAY_BACKENDS='colab-a=... colab-b=...'` 覆盖。否则 relay 崩溃一次后，
++   `colab-b`/`colab-c` 会永久消失。
+ 4. 启动稳定入口代理（先默认 `colab-a`）：
+    ```bash
+    python3 harness/colab_proxy.py --listen 127.0.0.1:19000 \
+@@ -386,7 +393,9 @@ Schema：
+    ```
+    用 `harness/colab-proxy-keepalive.sh` 交给 cron 守护。
+ 5. `backends.json` 的 `colab.url` 改为 `http://127.0.0.1:19000`
+-   （name/kind/token 不变）。
++   （name/kind/token 不变）。若使用 bridge 的 `executor apply` 管理该文件，
++   注意它可能把 URL 重写回 `127.0.0.1:19002`；改完先用
++   `bridge status` 确认实际指向代理端口，再打开轮转。
+ 6. 先关闭轮转，手动创建一个 `second` lease，验证：
+    ```bash
+    bridge exec -backend colab -cwd /content -- nproc   # 经代理到 colab-b
+@@ -396,8 +405,8 @@ Schema：
+ 
+ ## 11. 测试与上线
+ 
+-- 离线：`python3 -m unittest tests.test_rotation`（19 项，已通过）。
+-- 代理：`python3 -m unittest tests.test_colab_proxy`（6 项，已通过：
++- 离线：`python3 -m unittest tests.test_rotation`（27 项，已通过）。
++- 代理：`python3 -m unittest tests.test_colab_proxy`（10 项，已通过：
+   切换只影响新连接、缺失/非法 control、启动应用 control、状态文件、stop 断连）。
+ - 集成：假 LeaseManager 验证 Action → create/stop 调用、状态落盘、幂等。
+ - dry-run：`enabled=false`，每 tick 只记录 plan，不动 lease。
+diff --git a/harness/admin_app.py b/harness/admin_app.py
+index 52dcbcd..d0b3a3a 100644
+--- a/harness/admin_app.py
++++ b/harness/admin_app.py
+@@ -27,6 +27,7 @@ import hashlib
+ import hmac
+ import inspect
+ import json
++import math
+ import os
+ import re
+ import sys
+@@ -113,6 +114,9 @@ class Auth:
+     def __init__(self, vault: cred.Vault) -> None:
+         self.vault = vault
+         self._revoked: set[str] = set()
++        #: 按「绝对过期时刻」撤销整条会话链：滑动续期会换 iat/签名，
++        #: 只按 Cookie 字符串撤销会漏掉同一会话续期前的旧副本。
++        self._revoked_expiries: set[int] = set()
+         self._revoked_lock = threading.Lock()
+ 
+     # 口令
+@@ -168,7 +172,7 @@ class Auth:
+         if not hmac.compare_digest(parts[2], self._sign(issued, expires)):
+             return "bad"
+         with self._revoked_lock:
+-            if cookie_val in self._revoked:
++            if cookie_val in self._revoked or expires in self._revoked_expiries:
+                 return "revoked"
+         now = time.time()
+         if now > expires:
+@@ -177,16 +181,38 @@ class Auth:
+             return "idle"
+         return "ok"
+ 
++    @staticmethod
++    def _expiry_of(cookie_val: str) -> int:
++        parts = cookie_val.split(".")
++        try:
++            return int(parts[1]) if len(parts) == 3 else 0
++        except ValueError:
++            return 0
++
+     def revoke(self, cookie_val: str | None) -> None:
+-        """服务端撤销：登出后同一个 Cookie 不能再用（不是只清浏览器端）。"""
++        """服务端撤销：登出后同一个 Cookie（以及它的续期副本）不能再用。
++
++        同时轮换会话签名密钥：这样吊销状态不依赖内存 set，admin 重启后旧 Cookie
++        仍然失效。代价是登出会让该管理员的所有会话一起失效（单管理员场景可接受）。
++        """
+         if not cookie_val:
+             return
+         with self._revoked_lock:
+             self._revoked.add(cookie_val)
+-            # 签名 Cookie 最长 4h；只保留一个上限，避免无限增长。
++            expires = self._expiry_of(cookie_val)
++            if expires:
++                self._revoked_expiries.add(expires)
++            # 签名 Cookie 最长 4h；过期条目可以安全清掉，避免无限增长。
+             if len(self._revoked) > 4096:
+-                self._revoked.clear()
+-                self._revoked.add(cookie_val)
++                now = int(time.time())
++                self._revoked = {c for c in self._revoked
++                                 if self._expiry_of(c) > now}
++                self._revoked_expiries = {e for e in self._revoked_expiries if e > now}
++        try:
++            self.vault.put("admin/secret", {"value": _b64e(os.urandom(32))},
++                           {"created": _now_iso(), "reason": "logout"})
++        except Exception:  # noqa: BLE001 — 凭证库写失败时仍保留内存吊销
++            pass
+ 
+     def verify(self, cookie_val: str | None) -> bool:
+         return self.check(cookie_val) == "ok"
+@@ -300,6 +326,7 @@ class App:
+         bridge_bin: str | None = None,
+         bridge_url: str = "",
+         relay_token: str = "",
++        relay_token_file: str = "",
+         lease_deps: dict[str, Any] | None = None,
+         lease_manager: Any | None = None,
+     ) -> None:
+@@ -333,6 +360,7 @@ class App:
+         self.bridge_bin = str(Path(bridge_bin).expanduser()) if bridge_bin else ""
+         self.bridge_url = bridge_url or ""
+         self.relay_token = relay_token or ""
++        self.relay_token_file = str(Path(relay_token_file).expanduser()) if relay_token_file else ""
+         self.bridge_sha256 = ""
+         if self.bridge_bin and Path(self.bridge_bin).is_file():
+             self.bridge_sha256 = lease.sha256_file(self.bridge_bin)
+@@ -354,6 +382,7 @@ class App:
+                 config=self.lease_config, **(lease_deps or {}))
+ 
+         self._lock = threading.RLock()
++        self._upload_lock = threading.RLock()
+         self._queue: list[str] = []
+         self._cpu_queue: list[str] = []
+         self._holders: dict[str, str] = {}
+@@ -364,6 +393,8 @@ class App:
+         self._oauth_states: dict[str, dict[str, Any]] = {}
+         self._login_fails: dict[str, list[float]] = {}
+         self._dl_hits: dict[str, list[float]] = {}
++        self._bridge_cache: tuple[str, int, int, bytes] | None = None
++        self._bridge_cache_lock = threading.Lock()
+         self._stop = threading.Event()
+         self._worker: threading.Thread | None = None
+         self._cpu_threads: list[threading.Thread] = []
+@@ -417,17 +448,32 @@ class App:
+     # —— 登录限速 ——
+ 
+     def login_allowed(self, ip: str) -> bool:
++        """原子地占用一次尝试名额；不能等到密码校验完再记失败。
++
++        否则同一 IP 的 N 个并发请求会同时通过检查，把 scrypt 验证次数放大到
++        远超 LOGIN_MAX_FAILS。
++        """
+         with self._lock:
+-            stamps = [t for t in self._login_fails.get(ip, []) if t > time.time() - LOGIN_LOCK_S]
++            now = time.time()
++            stamps = [t for t in self._login_fails.get(ip, [])
++                      if t > now - LOGIN_LOCK_S]
++            if len(stamps) >= LOGIN_MAX_FAILS:
++                self._login_fails[ip] = stamps
++                return False
++            stamps.append(now)
+             self._login_fails[ip] = stamps
+-            return len(stamps) < LOGIN_MAX_FAILS
++            # 清理长期不活跃的空 IP，避免公网扫描把字典撑大。
++            if len(self._login_fails) > 4096:
++                self._login_fails = {
++                    k: v for k, v in self._login_fails.items()
++                    if v and v[-1] > now - LOGIN_LOCK_S}
++            return True
+ 
+     def note_login(self, ip: str, ok: bool) -> None:
+         with self._lock:
+             if ok:
+                 self._login_fails.pop(ip, None)
+-            else:
+-                self._login_fails.setdefault(ip, []).append(time.time())
++            # 失败名额已经由 login_allowed() 原子占用，这里不再重复追加。
+ 
+     # —— 执行端二进制下载（公网、只读、按 IP 限速）——
+ 
+@@ -447,18 +493,30 @@ class App:
+             return True
+ 
+     def bridge_download(self, sha: str) -> tuple[str, bytes]:
+-        """返回 (文件名, 二进制)。只接受当前精确 sha，避免变成任意文件读取。"""
++        """返回 (文件名, 二进制)。只接受当前精确 sha，避免变成任意文件读取。
++
++        二进制在进程内只保留一份（按 sha + mtime + size 缓存）。否则每个公网
++        请求都 read_bytes() 一次 64 MiB，慢客户端还能把线程和内存一起占住。
++        """
+         path = Path(self.bridge_bin) if self.bridge_bin else None
+         if not path or not self.bridge_sha256 or sha != self.bridge_sha256:
+             raise NotFoundError("没有这个执行端二进制", "bridge_not_found")
+         try:
+-            if path.stat().st_size > BRIDGE_DL_MAX_BYTES:
++            st = path.stat()
++            if st.st_size > BRIDGE_DL_MAX_BYTES:
+                 raise ApiError("执行端二进制超过下载上限", "bridge_too_large")
++            key = (sha, st.st_mtime_ns, st.st_size)
++            with self._bridge_cache_lock:
++                cached = self._bridge_cache
++            if cached is not None and cached[:3] == key:
++                return path.name, cached[3]
+             data = path.read_bytes()
+         except OSError as exc:
+             raise NotFoundError("执行端二进制不可读", "bridge_not_found") from exc
+         if hashlib.sha256(data).hexdigest() != sha:
+             raise NotFoundError("执行端二进制已变化，请重新获取 sha", "bridge_not_found")
++        with self._bridge_cache_lock:
++            self._bridge_cache = (*key, data)
+         return path.name, data
+ 
+     # —— 账号 ——
+@@ -531,13 +589,46 @@ class App:
+         return True
+ 
+     def remove_account(self, slug: str) -> bool:
+-        removed = self.store.remove(slug)
++        # 有 GPU 任务或执行端租约时删号，会让远端 runtime 失去 token：
++        # 租约杀不掉、GPU job 释放不了，只能等 Google 自己回收。
++        # 检查和删除必须在同一把锁里，否则 create_lease 可以插在中间。
++        with self._lock:
++            if slug in self._holders:
++                raise ConflictError(f"账号 {slug} 正在执行 GPU 任务，先等任务结束",
++                                    "account_busy")
++            if slug in self.leases.holding_slugs():
++                raise ConflictError(f"账号 {slug} 还有执行端租约，先停止租约",
++                                    "account_lease_active")
++            removed = self.store.remove(slug)
+         try:
+             self.vault.delete(f"colab/account/{slug}")
+         except Exception:  # noqa: BLE001 — 凭据删失败不该阻断清理
+             pass
+         return removed
+ 
++    def create_lease(self, account: str, *, ttl_s: float | None = None) -> dict[str, Any]:
++        """创建执行端租约；与 GPU worker 共用同一把锁，保证一个账号只有一个消费者。
++
++        GPU worker 先 rank 再占号；这里若只查 leases，GPU job 可能已经在用同一个
++        runtime。锁内同时检查 _holders 和 lease holding，才能封住 rank→占号窗口。
++        """
++        with self._lock:
++            if account in self._holders:
++                raise lease.LeaseConflict(
++                    f"账号 {account} 正在执行 GPU 任务，不能同时建执行端租约",
++                    "lease_conflict")
++            # relay token 可能在 admin 运行期间轮换；每次创建租约前重读，
++            # 避免 keepalive 不重启进程时一直用旧 token 撞 401。
++            if self.relay_token_file:
++                try:
++                    fresh = Path(self.relay_token_file).read_text().strip()
++                except OSError:
++                    fresh = ""
++                if fresh and len(fresh) >= 24:
++                    self.relay_token = fresh
++                    self.leases.relay_token = fresh
++            return self.leases.create(account, ttl_s=ttl_s, async_=True)
++
+     def reset_account(self, slug: str) -> bool:
+         """清掉失败计数与退避 —— 只在确认过是瞬时故障时用。"""
+         acc = self.store.get(slug)
+@@ -632,6 +723,8 @@ class App:
+                 raise ApiError(f"上传的代码不存在：{upload_id}", "unknown_upload")
+             return {"kind": "upload", "upload_id": upload_id,
+                     "filename": meta.get("filename"), "sha256": meta.get("sha256")}
++        if script is not None and not isinstance(script, str):
++            raise ApiError("script 必须是字符串", "bad_source")
+         if not script or script not in ALLOWED_SCRIPTS:
+             raise ApiError(
+                 f"脚本不在白名单：{script or ''}（允许：{', '.join(sorted(ALLOWED_SCRIPTS))}）",
+@@ -643,8 +736,9 @@ class App:
+                    timeout_s: int | None = None) -> dict[str, Any]:
+         if device not in DEVICES:
+             raise ApiError(f"设备只能是 {' / '.join(DEVICES)}", "invalid_device")
+-        argv = self._validate_argv(argv)
+-        source = self._validate_source(script, upload_id)
++        with self._upload_lock:
++            argv = self._validate_argv(argv)
++            source = self._validate_source(script, upload_id)
+         if timeout_s is not None:
+             if not isinstance(timeout_s, int) or isinstance(timeout_s, bool) or not (1 <= timeout_s <= 86400):
+                 raise ApiError("timeout_s 必须是 1..86400 的整数", "invalid_timeout")
+@@ -674,7 +768,13 @@ class App:
+             "cancel_requested": False,
+             "cancel_reason": None,
+         }
+-        self.store.add_job(job)
++        with self._upload_lock:
++            # 校验与落 job 必须在同一个临界区：否则 GC 可能在校验后、
++            # job 引用建立前把上传删掉。
++            if source["kind"] == "upload" and not self.uploads.get(source["upload_id"]):
++                raise ApiError(f"上传的代码已被删除：{source['upload_id']}",
++                               "unknown_upload")
++            self.store.add_job(job)
+         with self._lock:
+             self._remote_abort[job["id"]] = threading.Event()
+             if device == "cpu":
+@@ -726,7 +826,7 @@ class App:
+             if job_id is None:
+                 self._stop.wait(0.4)
+                 continue
+-            self._execute(job_id)
++            self._run_job_safely(job_id)
+ 
+     def _cpu_worker_loop(self) -> None:
+         while not self._stop.is_set():
+@@ -735,7 +835,22 @@ class App:
+             if job_id is None:
+                 self._stop.wait(0.4)
+                 continue
++            self._run_job_safely(job_id)
++
++    def _run_job_safely(self, job_id: str) -> None:
++        """worker 线程不能因为一次 state 写失败/意外异常就永久退出。"""
++        try:
+             self._execute(job_id)
++        except Exception as exc:  # noqa: BLE001
++            try:
++                self.store.update_job(
++                    job_id, status="failed", finished=time.time(),
++                    error=_scrub(f"worker error: {type(exc).__name__}: {exc}"[:300]))
++            except Exception:  # noqa: BLE001 — 状态库自身坏了也不能杀死 worker
++                pass
++            self.audit("worker_error", job=job_id,
++                       error=_scrub(f"{type(exc).__name__}: {exc}"[:300]))
++            self._cleanup_tracking(job_id)
+ 
+     def pending(self) -> int:
+         with self._lock:
+@@ -868,16 +983,34 @@ class App:
+         with self._lock:
+             if job_id in self._cancel_requested:
+                 cancelled_early = True
++                requeued = False
++            elif chosen.slug in self._holders or chosen.slug in self.leases.holding_slugs():
++                # rank 之后、占号之前，另一个线程给这个号建了执行端租约。
++                # 放回队首，等租约状态稳定后重新 rank；不要硬抢唯一 runtime。
++                self._queue.insert(0, job_id)
++                cancelled_early = False
++                requeued = True
+             else:
+                 cancelled_early = False
++                requeued = False
+                 self._holders[chosen.slug] = job_id
+         if cancelled_early:
+             self._mark_cancelled(job_id)
+             self._cleanup_tracking(job_id)
+             return
++        if requeued:
++            self._stop.wait(0.5)
++            return
+ 
+-        self.store.update_job(job_id, status="running", account=chosen.slug,
+-                              started=now, candidates=rows)
++        try:
++            self.store.update_job(job_id, status="running", account=chosen.slug,
++                                  started=now, candidates=rows)
++        except Exception:
++            # 占号成功但写状态失败：必须自己释放，不能把账号永久标成 holding。
++            with self._lock:
++                self._holders.pop(chosen.slug, None)
++            self._cleanup_tracking(job_id)
++            raise
+         # 极小窗口：上一步刚占住号，用户就取消了。这里在取 token/申请 runtime 前
+         # 再确认一次，避免“已取消却仍去烧配额”。
+         if self._is_cancelled(job_id):
+@@ -1203,12 +1336,15 @@ class App:
+         if raw_size > self.max_upload_bytes:
+             raise upload_store.UploadError(
+                 f"代码超过上限 {self.max_upload_bytes} 字节", "upload_too_large")
+-        self.uploads.gc(budget_bytes=self.upload_budget_bytes, ttl_days=self.upload_ttl_days,
+-                        keep_ids=self._upload_keep_ids())
+-        if self.uploads.used_bytes() + raw_size > self.upload_budget_bytes:
+-            raise upload_store.UploadError(
+-                f"上传预算已满（上限 {self.upload_budget_bytes} 字节）", "upload_budget_exceeded")
+-        return self.uploads.save(filename, code, max_bytes=self.max_upload_bytes)
++        with self._upload_lock:
++            self.uploads.gc(budget_bytes=self.upload_budget_bytes,
++                            ttl_days=self.upload_ttl_days,
++                            keep_ids=self._upload_keep_ids())
++            if self.uploads.used_bytes() + raw_size > self.upload_budget_bytes:
++                raise upload_store.UploadError(
++                    f"上传预算已满（上限 {self.upload_budget_bytes} 字节）",
++                    "upload_budget_exceeded")
++            return self.uploads.save(filename, code, max_bytes=self.max_upload_bytes)
+ 
+     def list_uploads(self, *, limit: int = 50) -> dict[str, Any]:
+         if not isinstance(limit, int) or not (1 <= limit <= 200):
+@@ -1231,11 +1367,13 @@ class App:
+         return out
+ 
+     def delete_upload(self, upload_id: str) -> bool:
+-        if not self.uploads.get(upload_id):
+-            raise NotFoundError(f"没有这个上传：{upload_id}", "unknown_upload")
+-        if upload_store.UploadStore.referenced(upload_id, self.store.jobs(limit=sch.MAX_JOBS)):
+-            raise ConflictError(f"上传仍在被未结束的任务引用：{upload_id}", "upload_in_use")
+-        return self.uploads.delete(upload_id)
++        with self._upload_lock:
++            if not self.uploads.get(upload_id):
++                raise NotFoundError(f"没有这个上传：{upload_id}", "unknown_upload")
++            if upload_store.UploadStore.referenced(upload_id,
++                                                   self.store.jobs(limit=sch.MAX_JOBS)):
++                raise ConflictError(f"上传仍在被未结束的任务引用：{upload_id}", "upload_in_use")
++            return self.uploads.delete(upload_id)
+ 
+ 
+ # ── HTTP ────────────────────────────────────────────────────────────────────
+@@ -1257,8 +1395,24 @@ class Handler(BaseHTTPRequestHandler):
+ 
+     # —— 工具 ——
+ 
++    def _check_framing(self) -> None:
++        """在路由之前统一校验报文边界；BaseHTTPRequestHandler 不支持 chunked。"""
++        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
++        if te:
++            self.close_connection = True
++            raise ApiError("不支持 Transfer-Encoding，请使用 Content-Length",
++                           "unsupported_transfer_encoding")
++        values = self.headers.get_all("Content-Length") or []
++        if len(set(v.strip() for v in values)) > 1:
++            self.close_connection = True
++            raise ApiError("Content-Length 冲突", "bad_request")
++        if values and not values[0].strip().isdigit():
++            self.close_connection = True
++            raise ApiError("Content-Length 必须是十进制整数", "bad_request")
++
+     def _body(self, max_bytes: int | None = None) -> dict[str, Any]:
+         limit = MAX_BODY_BYTES if max_bytes is None else int(max_bytes)
++        self._check_framing()
+         length = int(self.headers.get("Content-Length") or 0)
+         if length < 0:
+             raise ValueError("Content-Length 不能为负")
+@@ -1292,7 +1446,9 @@ class Handler(BaseHTTPRequestHandler):
+         try:
+             length = int(self.headers.get("Content-Length") or 0)
+         except (TypeError, ValueError):
+-            length = 0
++            # 边界不确定时不能假装 body 长度为 0，只能断开连接。
++            self.close_connection = True
++            return
+         if length <= 0:
+             self._body_done = True
+             return
+@@ -1358,6 +1514,9 @@ class Handler(BaseHTTPRequestHandler):
+         csp = ("default-src 'none'; "
+                f"script-src {src}; "
+                f"style-src {src}; "
++               # nonce 只作用于 <style> 元素；页面大量使用 style="..." 属性，
++               # 必须单独放行 style-src-attr，否则初始隐藏/布局都会失效。
++               "style-src-attr 'unsafe-inline'; "
+                "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+                "form-action 'none'; frame-ancestors 'none'")
+         hdrs = {
+@@ -1392,6 +1551,9 @@ class Handler(BaseHTTPRequestHandler):
+ 
+     def _json_error(self, code: int, error_code: str, message: str,
+                     extra_headers: dict[str, str] | None = None) -> None:
++        # 错误响应绝不携带上一条请求的续期 Cookie（错误路径不经过 _dispatch
++        # 的每请求重置时尤其重要）。
++        self._pending_cookie = None
+         # 错误路径经常在读完请求体之前就返回（未登录 / CSRF / 415）。HTTP/1.1
+         # 的连接会被复用，没读走的 body 会被当成下一条请求行解析，产生
+         # “Bad request syntax” 噪声甚至请求错位。错误一律关闭连接。
+@@ -1459,6 +1621,11 @@ class Handler(BaseHTTPRequestHandler):
+ 
+     def _method_not_allowed(self) -> None:
+         self._rid = uuid.uuid4().hex[:8]
++        # 这条路径绕过 _dispatch，必须自己重置每请求状态；否则同一个 keep-alive
++        # 连接会把上一条请求的续期 Cookie 再发一次，或沿用 HEAD 的 _head_only。
++        self._head_only = False
++        self._body_done = True
++        self._pending_cookie = None
+         self.close_connection = True
+         return self._json_error(405, "method_not_allowed",
+                                 f"不支持的方法：{self.command}",
+@@ -1486,6 +1653,9 @@ class Handler(BaseHTTPRequestHandler):
+         path = parsed.path
+         query = parse_qs(parsed.query)
+         try:
++            # 所有路由（包括不读 body 的公开 GET）都必须先校验报文边界，
++            # 否则残留字节会被当成下一条请求解析。
++            self._check_framing()
+             if method == "GET" and path in ("/", "/index.html"):
+                 return self._html(200, (HARNESS_DIR / "admin_ui.html").read_text())
+             if method == "GET" and path == "/api/session":
+@@ -1544,7 +1714,9 @@ class Handler(BaseHTTPRequestHandler):
+                         ttl = float(ttl)
+                     except (TypeError, ValueError):
+                         raise ApiError("ttl_s 必须是数字", "bad_ttl") from None
+-                rec = self.app.leases.create(account, ttl_s=ttl, async_=True)
++                    if not math.isfinite(ttl) or ttl < 0:
++                        raise ApiError("ttl_s 必须是有限非负数", "bad_ttl")
++                rec = self.app.create_lease(account, ttl_s=ttl)
+                 self.app.audit("lease_create", lease=rec["id"], account=account,
+                                ip=self.client_ip())
+                 return self._json(202, rec)
+@@ -1880,7 +2052,8 @@ def main(argv: list[str] | None = None) -> int:
+               lease_state_file=args.lease_state_file,
+               bridge_bin=args.bridge_bin,
+               bridge_url=bridge_url,
+-              relay_token=relay_token)
++              relay_token=relay_token,
++              relay_token_file=args.relay_token_file)
+     if not app.auth.has_password():
+         print("还没有管理员口令：先跑 `python3 harness/admin_app.py --set-password`")
+         return 2
+diff --git a/harness/admin_ui.html b/harness/admin_ui.html
+index 0fd697f..d90c46f 100644
+--- a/harness/admin_ui.html
++++ b/harness/admin_ui.html
+@@ -336,7 +336,12 @@ async function api(path, opts = {}) {
+   });
+   let data = null;
+   try { data = await res.json(); } catch (e) { data = {}; }
+-  if (res.status === 401) { showLogin(); throw new Error(data.error || '未登录'); }
++  if (res.status === 401) {
++    state.authed = false;
++    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
++    showLogin();
++    throw new Error(data.error || '未登录');
++  }
+   if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+   return data;
+ }
+@@ -499,7 +504,7 @@ async function refreshUploads() {
+     const sel = $('#uploadSelect');
+     const keep = sel.value;
+     sel.innerHTML = '<option value="">选择已上传代码…</option>' + data.uploads.map(u =>
+-      `<option value="${u.id}">${u.filename} · ${(u.size / 1024).toFixed(1)} KiB</option>`).join('');
++      `<option value="${esc(u.id)}">${esc(u.filename)} · ${(u.size / 1024).toFixed(1)} KiB</option>`).join('');
+     if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
+   } catch (e) { /* 上传关闭或暂时失败时不影响主界面 */ }
+ }
+@@ -521,6 +526,7 @@ async function login(pw) {
+   try {
+     await api('/api/login', { method: 'POST', body: { password: pw } });
+     state.authed = true; showLogin(false); $('#loginErr').textContent = '';
++    $('#password').value = '';
+     startPolling();
+     await refresh(); await refreshUploads();
+   } catch (e) { $('#loginErr').textContent = e.message; }
+@@ -528,8 +534,19 @@ async function login(pw) {
+ 
+ $('#loginForm').addEventListener('submit', (e) => { e.preventDefault(); login($('#password').value); });
+ $('#logoutBtn').addEventListener('click', async () => {
+-  try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
+-  state.authed = false; showLogin(true);
++  try {
++    await api('/api/logout', { method: 'POST' });
++  } catch (e) {
++    // 退出请求失败时不能假装已退出：服务端会话可能仍然有效。
++    toast('退出失败：' + e.message, true);
++    return;
++  }
++  state.authed = false;
++  state.overview = null;
++  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
++  $('#password').value = '';
++  $('#loginErr').textContent = '';
++  showLogin(true);
+ });
+ 
+ document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => {
+@@ -660,12 +677,18 @@ $('#jobRows').addEventListener('click', async (e) => {
+ });
+ 
+ (async function boot() {
+-  const s = await api('/api/session');
+-  if (!s.configured) { showLogin(); $('#loginErr').textContent = '服务器还没有设置口令（--set-password）'; return; }
+-  if (!s.authenticated) { showLogin(); return; }
+-  state.authed = true; showLogin(false); startPolling();
+-  await refresh(); await refreshUploads();
+-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
++  try {
++    const s = await api('/api/session');
++    if (!s.configured) { showLogin(); $('#loginErr').textContent = '服务器还没有设置口令（--set-password）'; return; }
++    if (!s.authenticated) { showLogin(); return; }
++    state.authed = true; showLogin(false); startPolling();
++    await refresh(); await refreshUploads();
++    document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
++  } catch (e) {
++    // 启动请求失败也必须给出可见的登录/错误界面，不能停在“加载中…”。
++    showLogin();
++    $('#loginErr').textContent = '启动失败：' + e.message;
++  }
+ })();
+ </script>
+ </body>
+diff --git a/harness/colab-proxy-keepalive.sh b/harness/colab-proxy-keepalive.sh
+index b66206c..c516c48 100755
+--- a/harness/colab-proxy-keepalive.sh
++++ b/harness/colab-proxy-keepalive.sh
+@@ -4,11 +4,12 @@
+ # 与 harness/keepalive.sh 同款：flock 防重入、setsid 脱离 cgroup、子进程 9>&-。
+ # 上线前先手动启动一次，确认 backends.json 已改到 127.0.0.1:19000，再加 cron。
+ set -u
++umask 077
+ ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ STATE="$HOME/.local/state/colab-lab"
+ LOG="$STATE/colab-proxy.log"
+ mkdir -p "$STATE"; chmod 700 "$STATE" 2>/dev/null || true
+-exec 9>"/tmp/colab-proxy-keepalive.lock"
++exec 9>"$STATE/colab-proxy-keepalive.lock"
+ flock -n 9 || exit 0
+ 
+ if pgrep -f "[c]olab_proxy.py --listen 127.0.0.1:19000" >/dev/null; then
+diff --git a/harness/colab_auth.py b/harness/colab_auth.py
+index d3e7904..c8c6e75 100644
+--- a/harness/colab_auth.py
++++ b/harness/colab_auth.py
+@@ -49,7 +49,9 @@ def get_credentials():
+ 
+     info = load_authorized_user()
+     creds = Credentials.from_authorized_user_info(info, cr.SCOPES)
+-    if (creds.expired or not creds.valid) and creds.refresh_token:
++    if creds.expired or not creds.valid:
++        if not creds.refresh_token:
++            raise VaultError("vault 里的凭据已过期且没有 refresh_token，请重新授权导入")
+         creds.refresh(GoogleRequest())
+         fresh = json.loads(creds.to_json())
+         store_authorized_user(fresh, {"refreshed_at": _now(), "source": "vault-bridge"})
+@@ -123,7 +125,9 @@ def get_account_token(slug: str) -> str:
+     vault = Vault()
+     info = vault.get(account_entry(slug))
+     creds = Credentials.from_authorized_user_info(info, cr.SCOPES)
+-    if (creds.expired or not creds.valid) and creds.refresh_token:
++    if creds.expired or not creds.valid:
++        if not creds.refresh_token:
++            raise VaultError(f"账号 {slug} 的凭据已过期且没有 refresh_token，请重新授权")
+         creds.refresh(GoogleRequest())
+         vault.put(account_entry(slug), json.loads(creds.to_json()),
+                   {"refreshed_at": _now(), "source": "admin-app"})
+diff --git a/harness/colab_proxy.py b/harness/colab_proxy.py
+index 6563964..80a3acf 100644
+--- a/harness/colab_proxy.py
++++ b/harness/colab_proxy.py
+@@ -64,12 +64,18 @@ def log(msg: str) -> None:
+ def write_json(path: str | Path, doc: dict[str, Any]) -> None:
+     """原子写 0600。失败只影响控制面可观测性，不影响转发。"""
+     target = Path(path).expanduser()
+-    target.parent.mkdir(parents=True, exist_ok=True)
+-    try:
+-        os.chmod(target.parent, 0o700)
+-    except OSError:
+-        pass
+-    tmp = target.with_suffix(target.suffix + f".tmp{os.getpid()}")
++    parent = target.parent
++    # 只对自己新建的目录收紧权限；不能对已存在的 /tmp 之类 chmod 0700。
++    if not parent.exists():
++        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
++        try:
++            os.chmod(parent, 0o700)
++        except OSError:
++            pass
++    else:
++        parent.mkdir(parents=True, exist_ok=True)
++    tmp = target.with_name(
++        f".{target.name}.tmp{os.getpid()}-{os.urandom(4).hex()}")
+     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+     try:
+         with os.fdopen(fd, "w") as f:
+@@ -88,7 +94,8 @@ def write_json(path: str | Path, doc: dict[str, Any]) -> None:
+ def read_json(path: str | Path) -> dict[str, Any] | None:
+     try:
+         raw = Path(path).expanduser().read_text()
+-    except OSError:
++    except (OSError, ValueError):
++        # ValueError 覆盖 UnicodeDecodeError；非 UTF-8 控制文件必须 fail-safe。
+         return None
+     try:
+         doc = json.loads(raw)
+@@ -132,6 +139,10 @@ class ColabProxy:
+         self.control_path = str(Path(control_path).expanduser())
+         self.status_path = str(Path(status_path).expanduser())
+         self.poll_s = max(0.05, float(poll_s))
++        if default_target and default_target not in self.upstreams:
++            # 不能把未知名字留到 _handle 里才 KeyError；那会在 try/finally
++            # 之外抛异常，已接受的客户端连接永远挂着。
++            raise ValueError(f"default-target 不在 upstream 里：{default_target!r}")
+         self._target = Target(default_target or next(iter(self.upstreams)))
+         self._generation = 0
+         self._server: asyncio.AbstractServer | None = None
+@@ -190,7 +201,13 @@ class ColabProxy:
+     async def _poll_loop(self) -> None:
+         while not self._closed:
+             await asyncio.sleep(self.poll_s)
+-            self._poll_once()
++            try:
++                self._poll_once()
++            except Exception as exc:  # noqa: BLE001 — 轮询任务不能因为一次坏文件退出
++                msg = f"poll error: {type(exc).__name__}: {exc}"
++                if self._last_error != msg:
++                    log(msg)
++                    self._last_error = msg
+ 
+     def _poll_once(self) -> None:
+         doc = read_json(self.control_path)
+@@ -211,6 +228,14 @@ class ColabProxy:
+             generation = int(doc.get("generation") or 0)
+         except (TypeError, ValueError):
+             generation = 0
++        # 已经有更新的 controller 写过更高的 generation：忽略迟到的旧写入，
++        # 否则 stale writer 能把流量切回旧账号。
++        if generation < self._generation:
++            msg = f"stale generation {generation} < {self._generation}"
++            if self._last_error != msg:
++                log(f"{msg}（保持 {self._target.name}）")
++                self._last_error = msg
++            return
+         if name == self._target.name and generation == self._generation:
+             self._last_error = ""
+             return
+@@ -226,10 +251,17 @@ class ColabProxy:
+     async def _handle(self, creader: asyncio.StreamReader,
+                       cwriter: asyncio.StreamWriter) -> None:
+         target = self._target
+-        up = self.upstreams[target.name]
++        up = self.upstreams.get(target.name)
++        if up is None or self._closed:
++            cwriter.close()
++            try:
++                await cwriter.wait_closed()
++            except Exception:  # noqa: BLE001
++                pass
++            return
+         try:
+             ureader, uwriter = await asyncio.open_connection(up.host, up.port)
+-        except OSError as exc:
++        except (OSError, ValueError, OverflowError) as exc:
+             log(f"connect {up.name} {up.host}:{up.port} failed: {exc}")
+             cwriter.close()
+             try:
+@@ -238,6 +270,14 @@ class ColabProxy:
+                 pass
+             return
+ 
++        # stop() 可能在这条连接完成握手前就清空了 _conns；不能再注册新连接。
++        if self._closed:
++            for w in (cwriter, uwriter):
++                try:
++                    w.close()
++                except Exception:  # noqa: BLE001
++                    pass
++            return
+         pair = (cwriter, uwriter)
+         self._conns.add(pair)
+         self._counts[up.name] = self._counts.get(up.name, 0) + 1
+@@ -296,8 +336,8 @@ class ColabProxy:
+ 
+ def parse_listen(value: str) -> tuple[str, int]:
+     host, _, port = value.rpartition(":")
+-    if not host or not port.isdigit():
+-        raise argparse.ArgumentTypeError("listen 格式应为 host:port")
++    if not host or not port.isdigit() or not (0 <= int(port) <= 65535):
++        raise argparse.ArgumentTypeError("listen 格式应为 host:port（端口 0..65535）")
+     return host, int(port)
+ 
+ 
+@@ -306,8 +346,8 @@ def parse_upstream(value: str) -> Upstream:
+     if not sep or not name:
+         raise argparse.ArgumentTypeError("upstream 格式应为 name=host:port")
+     host, _, port = addr.rpartition(":")
+-    if not host or not port.isdigit():
+-        raise argparse.ArgumentTypeError("upstream 地址格式应为 host:port")
++    if not host or not port.isdigit() or not (1 <= int(port) <= 65535):
++        raise argparse.ArgumentTypeError("upstream 地址格式应为 host:port（端口 1..65535）")
+     return Upstream(name=name, host=host, port=int(port))
+ 
+ 
+diff --git a/harness/cred.py b/harness/cred.py
+index e64d4e8..8bf26d8 100644
+--- a/harness/cred.py
++++ b/harness/cred.py
+@@ -25,17 +25,24 @@ from __future__ import annotations
+ 
+ import argparse
+ import base64
++import contextlib
+ import hashlib
+ import json
+ import os
+ import stat
+ import sys
++import threading
+ import time
+ from pathlib import Path
+ from typing import Any
+ 
+ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+ 
++try:  # Linux 控制面有 fcntl；Windows 上退化为纯线程锁
++    import fcntl
++except ImportError:  # pragma: no cover
++    fcntl = None
++
+ VERSION = 1
+ CONFIG_DIR = Path(os.environ.get("COLAB_LAB_CONFIG") or (Path.home() / ".config" / "colab-lab"))
+ VAULT_PATH = CONFIG_DIR / "vault.json"
+@@ -45,6 +52,20 @@ SCRYPT_PARAMS = {"n": 2**14, "r": 8, "p": 1}
+ #: colab-exec 自己的明文缓存；导入后建议删掉，doctor 会提醒
+ LEGACY_TOKEN = Path.home() / ".config" / "colab-exec" / "token.json"
+ 
++_VAULT_LOCKS: dict[str, threading.RLock] = {}
++_VAULT_LOCKS_GUARD = threading.Lock()
++
++
++def _lock_for(path: Path) -> threading.RLock:
++    """同一个仓库文件在进程内共享一把锁；Vault 可能被不同模块各自实例化。"""
++    key = str(path.resolve())
++    with _VAULT_LOCKS_GUARD:
++        lock = _VAULT_LOCKS.get(key)
++        if lock is None:
++            lock = threading.RLock()
++            _VAULT_LOCKS[key] = lock
++        return lock
++
+ 
+ class VaultError(Exception):
+     """密钥不对、密文被改、条目不存在，都抛这个。"""
+@@ -68,7 +89,7 @@ def _write_secure(path: Path, data: bytes) -> None:
+     """原子写 + 0600。先写同目录临时文件再 replace，避免中途崩溃留下半个仓库。"""
+     path.parent.mkdir(parents=True, exist_ok=True)
+     os.chmod(path.parent, 0o700)
+-    tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
++    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}-{threading.get_ident()}")
+     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+     try:
+         with os.fdopen(fd, "wb") as f:
+@@ -118,6 +139,25 @@ class Vault:
+     def __init__(self, path: Path | None = None, key_path: Path | None = None) -> None:
+         self.path = Path(path or VAULT_PATH)
+         self.key_path = Path(key_path or KEY_PATH)
++        self._lock = _lock_for(self.path)
++
++    @contextlib.contextmanager
++    def _file_lock(self):
++        """跨进程写互斥（admin 与 cred.py CLI 同时操作时用）。"""
++        if fcntl is None:
++            yield
++            return
++        lock_path = self.path.with_name(self.path.name + ".lock")
++        lock_path.parent.mkdir(parents=True, exist_ok=True)
++        fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
++        try:
++            fcntl.flock(fd, fcntl.LOCK_EX)
++            yield
++        finally:
++            try:
++                fcntl.flock(fd, fcntl.LOCK_UN)
++            finally:
++                os.close(fd)
+ 
+     # —— 生命周期 ——
+ 
+@@ -167,19 +207,21 @@ class Vault:
+     # —— 条目操作 ——
+ 
+     def put(self, name: str, payload: Any, meta: dict[str, str] | None = None) -> None:
+-        doc = self._load()
+-        key = self._key(doc)
+-        nonce = os.urandom(12)
+-        ct = AESGCM(key).encrypt(
+-            nonce, json.dumps(payload, ensure_ascii=False).encode(), _aad(name)
+-        )
+-        doc["entries"][name] = {
+-            "nonce": _b64e(nonce),
+-            "ct": _b64e(ct),
+-            "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+-            "meta": meta or {},
+-        }
+-        self._save(doc)
++        # load-modify-save 必须在一个临界区里；否则两个并发 put 会互相覆盖。
++        with self._lock, self._file_lock():
++            doc = self._load()
++            key = self._key(doc)
++            nonce = os.urandom(12)
++            ct = AESGCM(key).encrypt(
++                nonce, json.dumps(payload, ensure_ascii=False).encode(), _aad(name)
++            )
++            doc["entries"][name] = {
++                "nonce": _b64e(nonce),
++                "ct": _b64e(ct),
++                "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
++                "meta": meta or {},
++            }
++            self._save(doc)
+ 
+     def get(self, name: str) -> Any:
+         doc = self._load()
+@@ -202,51 +244,72 @@ class Vault:
+         return sorted(self._load()["entries"])
+ 
+     def delete(self, name: str) -> bool:
+-        doc = self._load()
+-        existed = doc["entries"].pop(name, None) is not None
+-        if existed:
+-            self._save(doc)
+-        return existed
++        with self._lock, self._file_lock():
++            doc = self._load()
++            existed = doc["entries"].pop(name, None) is not None
++            if existed:
++                self._save(doc)
++            return existed
+ 
+     def rotate(self) -> int:
+-        """换新密钥重加密全部条目，返回条目数。口令模式会换新 salt。"""
+-        doc = self._load()
+-        old_key = self._key(doc)
+-        plain = {}
+-        for name, entry in doc["entries"].items():
+-            try:
+-                raw = AESGCM(old_key).decrypt(
+-                    _b64d(entry["nonce"]), _b64d(entry["ct"]), _aad(name)
+-                )
+-            except Exception as exc:  # noqa: BLE001
+-                raise VaultError(f"条目 {name} 解不开，拒绝在半个仓库上换密钥") from exc
+-            plain[name] = json.loads(raw)
++        """换新密钥重加密全部条目，返回条目数。口令模式会换新 salt。
++
++        旋转要同时改 master.key 和 vault.json，两个文件不可能原子地一起 replace。
++        换密钥前先留一份 0600 的 .rotate.bak；中途崩溃时可以用备份手动恢复，
++        不会因为“新 key + 旧 vault”而永久打不开。
++        """
++        with self._lock, self._file_lock():
++            doc = self._load()
++            old_key = self._key(doc)
++            plain = {}
++            old_entries = {}
++            for name, entry in doc["entries"].items():
++                try:
++                    raw = AESGCM(old_key).decrypt(
++                        _b64d(entry["nonce"]), _b64d(entry["ct"]), _aad(name)
++                    )
++                except Exception as exc:  # noqa: BLE001
++                    raise VaultError(f"条目 {name} 解不开，拒绝在半个仓库上换密钥") from exc
++                plain[name] = json.loads(raw)
++                old_entries[name] = entry
+ 
+-        if os.environ.get(PASS_ENV):
+-            salt = os.urandom(16)
+-            new_doc = {"version": VERSION,
+-                       "kdf": {"algo": "scrypt", "salt": _b64e(salt), **SCRYPT_PARAMS},
+-                       "entries": {}}
+-        else:
+-            _write_secure(self.key_path, os.urandom(32))
+-            new_doc = {"version": VERSION,
+-                       "kdf": {"algo": "keyfile", "key_id": _key_id(_read_keyfile(self.key_path))},
+-                       "entries": {}}
+-
+-        new_key = self._key(new_doc)
+-        for name, payload in plain.items():
+-            nonce = os.urandom(12)
+-            ct = AESGCM(new_key).encrypt(
+-                nonce, json.dumps(payload, ensure_ascii=False).encode(), _aad(name)
+-            )
+-            new_doc["entries"][name] = {
+-                "nonce": _b64e(nonce),
+-                "ct": _b64e(ct),
+-                "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+-                "meta": {"rotated": True},
+-            }
+-        self._save(new_doc)
+-        return len(plain)
++            if os.environ.get(PASS_ENV):
++                salt = os.urandom(16)
++                new_doc = {"version": VERSION,
++                           "kdf": {"algo": "scrypt", "salt": _b64e(salt), **SCRYPT_PARAMS},
++                           "entries": {}}
++            else:
++                # 先备份旧 key/vault；旋转失败时至少可以人工回滚。
++                for src, suffix in ((self.key_path, ".rotate.bak"),
++                                    (self.path, ".rotate.bak")):
++                    if src.exists():
++                        _write_secure(src.with_name(src.name + suffix), src.read_bytes())
++                _write_secure(self.key_path, os.urandom(32))
++                new_doc = {"version": VERSION,
++                           "kdf": {"algo": "keyfile",
++                                   "key_id": _key_id(_read_keyfile(self.key_path))},
++                           "entries": {}}
++
++            new_key = self._key(new_doc)
++            for name, payload in plain.items():
++                nonce = os.urandom(12)
++                ct = AESGCM(new_key).encrypt(
++                    nonce, json.dumps(payload, ensure_ascii=False).encode(), _aad(name)
++                )
++                old_meta = dict(old_entries[name].get("meta") or {})
++                old_meta["rotated"] = True
++                old_meta["rotated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
++                new_doc["entries"][name] = {
++                    "nonce": _b64e(nonce),
++                    "ct": _b64e(ct),
++                    # 保留原 created / meta：Cloudflare account_id、账号邮箱标签
++                    # 都存在 meta 里，旋转不能把它们抹掉。
++                    "created": old_entries[name].get("created")
++                    or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
++                    "meta": old_meta,
++                }
++            self._save(new_doc)
++            return len(plain)
+ 
+     # —— 自检 ——
+ 
+diff --git a/harness/deploy_cf.py b/harness/deploy_cf.py
+index 5c5e285..ed802c3 100644
+--- a/harness/deploy_cf.py
++++ b/harness/deploy_cf.py
+@@ -20,6 +20,7 @@ import argparse
+ import json
+ import sys
+ import urllib.error
++import urllib.parse
+ import urllib.request
+ from pathlib import Path
+ 
+@@ -71,7 +72,7 @@ class Api:
+ 
+ 
+ def zone(api: Api, name: str) -> dict | None:
+-    out = api("GET", f"/zones?name={name}")
++    out = api("GET", f"/zones?name={urllib.parse.quote(name)}")
+     if not out.get("success"):
+         print(f"  查询 zone {name} 失败：{out.get('errors')}")
+         return None
+@@ -81,6 +82,9 @@ def zone(api: Api, name: str) -> dict | None:
+ 
+ def find_tunnel(api: Api, account: str, name: str) -> dict | None:
+     out = api("GET", f"/accounts/{account}/cfd_tunnel?is_deleted=false&name={name}")
++    if not out.get("success"):
++        # 读失败不能当成“tunnel 不存在”，否则 apply 会去重复创建/覆盖。
++        raise SystemExit(f"查询 tunnel 失败：{out.get('errors')}")
+     for t in out.get("result") or []:
+         if t.get("name") == name:
+             return t
+@@ -88,7 +92,14 @@ def find_tunnel(api: Api, account: str, name: str) -> dict | None:
+ 
+ 
+ def _zone_of(api: Api, hostname: str) -> dict | None:
+-    return zone(api, ".".join(hostname.split(".")[-2:]))
++    """用最长后缀匹配 zone，兼容 .co.uk/.com.cn 这类多段公共后缀。"""
++    labels = hostname.lower().strip(".").split(".")
++    for i in range(len(labels) - 1):
++        candidate = ".".join(labels[i:])
++        z = zone(api, candidate)
++        if z and z.get("name") == candidate:
++            return z
++    return None
+ 
+ 
+ def parse_routes(items: list[str] | None) -> dict[str, str]:
+@@ -107,29 +118,51 @@ def parse_routes(items: list[str] | None) -> dict[str, str]:
+ 
+ 
+ def existing_ingress(api: Api, account: str, tunnel_id: str) -> list[dict]:
++    """读取现有 ingress；读取失败必须中止，不能当成“空配置”。
++
++    云端的 PUT configurations 是整体替换。若这里把一次失败读请求吞成 []，
++    apply 就会只写本次的 host，静默删掉主 relay / 后台域名的路由。
++    """
+     out = api("GET", f"/accounts/{account}/cfd_tunnel/{tunnel_id}/configurations")
+     if not out.get("success"):
+-        return []
++        raise SystemExit(
++            "读取 tunnel ingress 失败，拒绝继续（否则可能用空配置覆盖线上路由）："
++            f"{out.get('errors')}"
++        )
+     cfg = (out.get("result") or {}).get("config") or {}
+     return list(cfg.get("ingress") or [])
+ 
+ 
++def _is_terminal_catchall(entry: dict) -> bool:
++    return (not entry.get("hostname") and not entry.get("path")
++            and entry.get("service") == "http_status:404")
++
++
+ def build_ingress(existing: list[dict], routes: dict[str, str],
+-                  bridge_origin: str | None, *, replace: bool) -> list[dict]:
++                  bridge_origin: str | None, *, replace: bool,
++                  bridge_host: str = "colab.uglycat.cc") -> list[dict]:
+     """合并 ingress：默认保留未提及的 host，只覆盖本次指定的 host。
+ 
+     Cloudflare 的 PUT configurations 会整体替换 ingress，所以“只加一条路由”
+     必须先读旧配置再合并；否则会把主 relay / 后台域名一起删掉。
+     """
+-    base = [] if replace else [
+-        e for e in existing if e.get("service") != "http_status:404"]
+-    target_hosts = set(routes)
++    # 只丢掉“最后那条无 hostname 的 404 兜底”；带 path/hostname 的 404 是
++    # 有意的拒绝规则，必须保留。
++    base = [] if replace else [e for e in existing if not _is_terminal_catchall(e)]
++    target_hosts = {h.lower() for h in routes}
+     kept_paths: list[dict] = []
+     kept_hosts: list[dict] = []
++    kept_fallback: list[dict] = []
+     for entry in base:
+         host = (entry.get("hostname") or "").lower()
+         path = entry.get("path")
+-        if bridge_origin and host == "colab.uglycat.cc" and path == "/v1/tunnel/register":
++        if not host:
++            # 无 hostname 的 path 规则放最前（对所有 host 生效）；无 hostname
++            # 的默认服务必须放最后，否则会遮住后面新加的 host 规则。
++            (kept_paths if path else kept_fallback).append(dict(entry))
++            continue
++        if (bridge_origin and host == bridge_host.lower()
++                and path == "/v1/tunnel/register"):
+             continue
+         # 本次显式指定的 host：丢掉旧的同名 host 级规则，下面重新加。
+         if host in target_hosts and not path:
+@@ -138,16 +171,19 @@ def build_ingress(existing: list[dict], routes: dict[str, str],
+     merged: list[dict] = list(kept_paths)
+     # 更具体的 path 规则必须排在 hostname 规则前面。
+     if bridge_origin:
+-        merged.append({"hostname": "colab.uglycat.cc",
++        merged.append({"hostname": bridge_host,
+                        "path": "/v1/tunnel/register", "service": bridge_origin})
+     merged += kept_hosts
+     merged += [{"hostname": h, "service": origin} for h, origin in routes.items()]
+-    merged.append({"service": "http_status:404"})
++    merged += kept_fallback
++    if not kept_fallback:
++        merged.append({"service": "http_status:404"})
+     return merged
+ 
+ 
+ def cmd_plan(api: Api, account: str, routes: dict[str, str],
+-             bridge_origin: str | None = None) -> int:
++             bridge_origin: str | None = None,
++             bridge_host: str = "colab.uglycat.cc") -> int:
+     print(f"账号    {account}")
+     zones = api("GET", "/zones?per_page=50")
+     names = [z["name"] for z in zones.get("result") or []]
+@@ -166,7 +202,7 @@ def cmd_plan(api: Api, account: str, routes: dict[str, str],
+     else:
+         print(f"tunnel  还没建（apply 会创建 {TUNNEL_NAME}）")
+     if bridge_origin:
+-        print(f"bridge   colab.uglycat.cc/v1/tunnel/register -> {bridge_origin}")
++        print(f"bridge   {bridge_host}/v1/tunnel/register -> {bridge_origin}")
+ 
+     blocked = 0
+     for hostname, origin in routes.items():
+@@ -192,7 +228,9 @@ def cmd_plan(api: Api, account: str, routes: dict[str, str],
+ 
+ 
+ def cmd_apply(api: Api, account: str, routes: dict[str, str], origin: str,
+-              bridge_origin: str | None = None, *, replace: bool = False) -> int:
++              bridge_origin: str | None = None, *, replace: bool = False,
++              bridge_host: str = "colab.uglycat.cc",
++              force_dns: bool = False) -> int:
+     t = find_tunnel(api, account, TUNNEL_NAME)
+     if t:
+         print(f"复用 tunnel {t['id']}")
+@@ -205,12 +243,13 @@ def cmd_apply(api: Api, account: str, routes: dict[str, str], origin: str,
+         print(f"已创建 tunnel {t['id']}")
+ 
+     current = existing_ingress(api, account, t["id"])
+-    ingress = build_ingress(current, routes, bridge_origin, replace=replace)
++    ingress = build_ingress(current, routes, bridge_origin, replace=replace,
++                            bridge_host=bridge_host)
+     api.need("PUT", f"/accounts/{account}/cfd_tunnel/{t['id']}/configurations",
+              {"config": {"ingress": ingress}})
+     print("ingress 已下发：")
+     if bridge_origin:
+-        print(f"  colab.uglycat.cc/v1/tunnel/register -> {bridge_origin}")
++        print(f"  {bridge_host}/v1/tunnel/register -> {bridge_origin}")
+     for h, o in routes.items():
+         print(f"  {h} -> {o}")
+ 
+@@ -221,9 +260,25 @@ def cmd_apply(api: Api, account: str, routes: dict[str, str], origin: str,
+         if not z:
+             pending.append(hostname)
+             continue
+-        existing = api("GET", f"/zones/{z['id']}/dns_records?name={hostname}").get("result") or []
+-        payload = {"type": "CNAME", "name": hostname, "content": target, "proxied": True, "ttl": 1}
+-        if existing:
++        lookup = api("GET", f"/zones/{z['id']}/dns_records?name={hostname}")
++        if not lookup.get("success"):
++            print(f"  ✗ DNS 读取失败 {hostname}: {lookup.get('errors')}")
++            pending.append(hostname)
++            continue
++        existing = lookup.get("result") or []
++        payload = {"type": "CNAME", "name": hostname, "content": target,
++                   "proxied": True, "ttl": 1}
++        mine = next((r for r in existing
++                     if r.get("type") == "CNAME" and r.get("content") == target), None)
++        if mine:
++            out = api("PUT", f"/zones/{z['id']}/dns_records/{mine['id']}", payload)
++        elif existing and not force_dns:
++            # 不覆盖别人的 A/AAAA/MX/CNAME：先让人看清楚，再决定是否 --force-dns。
++            print(f"  ✗ DNS 冲突 {hostname}: 已有 {[(r.get('type'), r.get('content')) for r in existing]}")
++            print(f"    如果确认要改成 CNAME {target}，加 --force-dns 重跑。")
++            pending.append(hostname)
++            continue
++        elif existing:
+             out = api("PUT", f"/zones/{z['id']}/dns_records/{existing[0]['id']}", payload)
+         else:
+             out = api("POST", f"/zones/{z['id']}/dns_records", payload)
+@@ -234,14 +289,14 @@ def cmd_apply(api: Api, account: str, routes: dict[str, str], origin: str,
+             print(f"  DNS 就绪 CNAME {hostname} -> {target} (proxied)")
+ 
+     if pending:
+-        print("\n以下域名服务端已配好，但 DNS 我建不了（令牌的 Zone Resources 没包含它）：")
++        print("\n以下域名的 DNS 未完成（zone 不可见 / 记录冲突 / 写入失败）：")
+         for h in pending:
+-            print(f"  {h}  →  在 Cloudflare 面板手建：CNAME  {h.split('.')[0]}  →  {target}  （代理开启）")
+-        print("  或者把该 zone 加进令牌的 Zone Resources，再跑一次 apply。")
++            print(f"  {h}  →  手工确认：CNAME  {h.split('.')[0]}  →  {target}  （代理开启）")
++        print("  zone 不可见时把该域加进令牌的 Zone Resources；记录冲突时先确认再 --force-dns。")
+     print("\n下一步：")
+     print("  1) python3 harness/admin_app.py --port 8790 --trust-proxy --secure-cookie")
+     print("  2) python3 harness/deploy_cf.py run")
+-    return 0
++    return 3 if pending else 0
+ 
+ 
+ def cmd_run(api: Api, account: str) -> int:
+@@ -277,7 +332,9 @@ def cmd_status(api: Api, account: str, routes: dict[str, str]) -> int:
+                 print(f"  DNS {r['type']} {r['name']} -> {r['content']} proxied={r.get('proxied')}")
+         else:
+             print("  DNS 记录看不到（zone 不在令牌范围），只做端到端探测")
+-        req = urllib.request.Request(f"https://{hostname}/api/session",
++        # 不要假定每个 host 都是 admin：relay 的根路径可能返回 4xx，但链路是通的。
++        # 只要 TLS/HTTP 有响应就算可达；只有 5xx/连接失败才判失败。
++        req = urllib.request.Request(f"https://{hostname}/",
+                                      headers={"User-Agent": "colab-lab-deploy/1"})
+         try:
+             with urllib.request.urlopen(req, timeout=20) as resp:
+@@ -285,6 +342,11 @@ def cmd_status(api: Api, account: str, routes: dict[str, str]) -> int:
+                 hdrs = {k.lower() for k in resp.headers}
+                 print(f"  HTTPS {resp.status} HSTS={'strict-transport-security' in hdrs} "
+                       f"body={body!r}")
++        except urllib.error.HTTPError as exc:
++            hdrs = {k.lower() for k in (exc.headers or {})}
++            print(f"  HTTPS {exc.code}（端点可达）HSTS={'strict-transport-security' in hdrs}")
++            if exc.code >= 500:
++                rc = 1
+         except Exception as exc:  # noqa: BLE001
+             print(f"  HTTPS 探测失败：{type(exc).__name__}: {exc}")
+             rc = 1
+@@ -302,26 +364,35 @@ def main(argv=None) -> int:
+                     help="可重复：给指定 host 单独设 origin，如 "
+                          "colab-relay.stickland.top=http://127.0.0.1:18881")
+     ap.add_argument("--bridge-origin", default=None,
+-                    help="可选：colab.uglycat.cc/v1/tunnel/register 的 bridge relay 源，如 http://127.0.0.1:18881")
++                    help="可选：BRIDGE_HOST/v1/tunnel/register 的 bridge relay 源，如 http://127.0.0.1:18881")
++    ap.add_argument("--bridge-host", default="colab.uglycat.cc",
++                    help="bridge 注册路径挂在哪个 host（默认 colab.uglycat.cc）")
++    ap.add_argument("--force-dns", action="store_true",
++                    help="允许覆盖同一 hostname 上已有的非本 tunnel CNAME/A 记录")
+     ap.add_argument("--replace", action="store_true",
+                     help="整体替换 ingress（默认合并：保留未提及的 host）")
+     args = ap.parse_args(argv)
+ 
+     token, account = _creds()
+     api = Api(token)
+-    routes = {h: args.origin for h in (args.hostname or ["colab.uglycat.cc"])}
++    # 只有完全没给 host/route 时才补默认主域名；--route-only 不要顺手改主站。
++    hostnames = args.hostname
++    if hostnames is None and not args.route:
++        hostnames = ["colab.uglycat.cc"]
++    routes = {h.strip().lower(): args.origin for h in (hostnames or []) if h.strip()}
+     routes.update(parse_routes(args.route))
+     if args.action == "plan":
+-        return cmd_plan(api, account, routes, args.bridge_origin)
++        return cmd_plan(api, account, routes, args.bridge_origin, args.bridge_host)
+     if args.action == "apply":
+         return cmd_apply(api, account, routes, args.origin, args.bridge_origin,
+-                         replace=args.replace)
++                         replace=args.replace, bridge_host=args.bridge_host,
++                         force_dns=args.force_dns)
+     if args.action in ("run", "run-cmd"):
+         if args.action == "run-cmd":
+             t = find_tunnel(api, account, TUNNEL_NAME)
+             if not t:
+                 raise SystemExit("tunnel 还不存在，先 apply")
+-            print("cloudflared tunnel --no-autoupdate run   # 配合 TUNNEL_TOKEN=$(python3 harness/deploy_cf.py token)")
++            print("python3 harness/deploy_cf.py run   # 从凭证库取 token 并前台启动 cloudflared")
+             return 0
+         return cmd_run(api, account)
+     return cmd_status(api, account, routes)
+diff --git a/harness/executor_lease.py b/harness/executor_lease.py
+index fa77f9c..9c7831f 100644
+--- a/harness/executor_lease.py
++++ b/harness/executor_lease.py
+@@ -29,6 +29,7 @@ from __future__ import annotations
+ 
+ import hashlib
+ import json
++import math
+ import os
+ import re
+ import threading
+@@ -553,6 +554,11 @@ class LeaseManager:
+         self._lock = threading.RLock()
+         self._live: dict[str, dict[str, Any]] = {}
+         self._threads: set[threading.Thread] = set()
++        #: 每个租约一个取消事件：stop 与 bootstrap 并发时，bootstrap 必须在
++        #: 远端进程启动前/后看到它，不能把已停止的租约重新写成 active。
++        self._cancel: dict[str, threading.Event] = {}
++        self._publish_lock = threading.Lock()
++        self._stopping: set[str] = set()
+         self._stop = threading.Event()
+         self._monitor: threading.Thread | None = None
+         self._probing: set[str] = set()
+@@ -603,6 +609,44 @@ class LeaseManager:
+         self._publish()
+         return rec
+ 
++    def _update_if(self, lease_id: str, expected: str, **fields: Any) -> dict[str, Any] | None:
++        """条件状态迁移；返回 None 说明另一个线程已经改了状态（例如 stop 赢了）。"""
++        rec = self.store.update_lease_if(lease_id, expected, **fields)
++        self._publish()
++        return rec
++
++    def _cancel_event(self, lease_id: str) -> threading.Event | None:
++        with self._lock:
++            return self._cancel.get(lease_id)
++
++    def _kill_remote(self, proxy_url: str, proxy_token: str, kernel_id: str,
++                     token: str, endpoint: str) -> None:
++        """取消竞态兜底：bootstrap 已经拉起远端 serve 时，stop 可能已经错过了它。"""
++        if not kernel_id:
++            return
++        try:
++            self.execute_code(proxy_url, proxy_token, kernel_id,
++                              build_kill_script(self.cfg), timeout=60,
++                              access_token=token, endpoint=endpoint)
++        except Exception:  # noqa: BLE001 — 清理失败只影响远端进程，不能改租约状态
++            pass
++
++    def _abort_bootstrap(self, lease_id: str, keepalive: Any, token: str,
++                         endpoint: str, *, unassign_runtime: bool) -> None:
++        """bootstrap 发现自己被取消后的收尾：停续命、清 live、按需释放 runtime。"""
++        if keepalive is not None:
++            try:
++                keepalive.set()
++            except Exception:  # noqa: BLE001
++                pass
++        with self._lock:
++            self._live.pop(lease_id, None)
++        if unassign_runtime and token and endpoint:
++            try:
++                self.unassign(token, endpoint)
++            except Exception:  # noqa: BLE001
++                pass
++
+     def _publish(self) -> None:
+         """把非敏感租约元数据原子写到 cfg.state_file。
+ 
+@@ -623,24 +667,42 @@ class LeaseManager:
+                 "status": rec.get("status") or "",
+                 "accelerator": rec.get("accelerator") or "",
+                 "endpoint": rec.get("endpoint") or "",
+-                "expires_at": rec.get("expires_at") or 0,
+-                "started": rec.get("started") or 0,
+-                "updated": rec.get("updated") or 0,
++                # bridge 侧按 int64 解析（docs/LEASE-ROTATION.md §7.1）；浮点
++                # 时间戳会让 Go 的 encoding/json 直接拒绝整个文件。
++                "expires_at": int(rec.get("expires_at") or 0),
++                "started": int(rec.get("started") or 0),
++                "updated": int(rec.get("updated") or 0),
++                "role": rec.get("role") or "",
++                "draining": bool(rec.get("draining")),
++                "unassigned": bool(rec.get("unassigned")),
+             })
+-        doc = {"version": 1, "updated": self.now(), "leases": rows}
+-        try:
+-            target = Path(path).expanduser()
+-            target.parent.mkdir(parents=True, exist_ok=True)
+-            os.chmod(target.parent, 0o700)
+-            tmp = target.with_suffix(target.suffix + f".tmp{os.getpid()}")
+-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+-            with os.fdopen(fd, "w") as f:
+-                json.dump(doc, f, ensure_ascii=False, indent=2)
+-                f.flush()
+-                os.fsync(f.fileno())
+-            os.replace(tmp, target)
+-        except OSError:
+-            pass
++        doc = {"version": 1, "updated": int(self.now()), "leases": rows}
++        # _publish 会被 bootstrap / stop / probe 多个线程同时调用；共用
++        # pid-only 临时文件会让两次写互相截断，最终 replace 一份半截 JSON。
++        with self._publish_lock:
++            try:
++                target = Path(path).expanduser()
++                target.parent.mkdir(parents=True, exist_ok=True)
++                os.chmod(target.parent, 0o700)
++                tmp = target.with_name(
++                    f".{target.name}.tmp{os.getpid()}-{threading.get_ident()}")
++                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
++                try:
++                    with os.fdopen(fd, "w") as f:
++                        json.dump(doc, f, ensure_ascii=False, indent=2,
++                                  allow_nan=False)
++                        f.flush()
++                        os.fsync(f.fileno())
++                    os.replace(tmp, target)
++                finally:
++                    try:
++                        tmp.unlink()
++                    except OSError:
++                        pass
++            except (OSError, ValueError):
++                # 公开视图写失败不能影响租约本身；ValueError 只会来自
++                # 非有限数（旧记录），宁可本轮不发布也不写坏契约文件。
++                pass
+ 
+     # —— 创建 ——
+ 
+@@ -653,11 +715,14 @@ class LeaseManager:
+             raise LeaseError(
+                 "未配置执行端 relay token（admin --relay-token-file，"
+                 "必须与 relay 的 RELAY_TOKEN 一致）", "relay_token_missing")
+-        if self._holding_for(account):
+-            raise LeaseConflict(f"账号 {account} 已经被一个租约占用", "lease_conflict")
+         ttl = self.cfg.ttl_s if ttl_s is None else ttl_s
+-        if ttl is not None and ttl <= 0:
+-            ttl = None
++        if ttl is not None:
++            ttl = float(ttl)
++            # NaN/inf 会让 expires_at 永远不满足 now >= expires，监控永远不回收。
++            if not math.isfinite(ttl):
++                raise LeaseError("ttl_s 必须是有限数", "bad_ttl")
++            if ttl <= 0:
++                ttl = None
+         lease_id = uuid.uuid4().hex[:12]
+         now = self.now()
+         rec = {
+@@ -681,8 +746,19 @@ class LeaseManager:
+             "reason": None,
+             "recovered": False,
+             "last_probe_at": None,
++            "unassigned": False,
+         }
+-        self.store.add_lease(rec)
++        # check-then-add 必须原子：两个并发 POST /api/leases 否则都能通过
++        # _holding_for，给同一个账号建两个租约、抢同一个 runtime 槽位。
++        with self._lock:
++            if self._holding_for(account):
++                raise LeaseConflict(f"账号 {account} 已经被一个租约占用", "lease_conflict")
++            self._cancel[lease_id] = threading.Event()
++            try:
++                self.store.add_lease(rec)
++            except Exception:
++                self._cancel.pop(lease_id, None)
++                raise
+         self._publish()
+         if async_:
+             self._spawn(self._bootstrap, lease_id, account)
+@@ -694,6 +770,10 @@ class LeaseManager:
+         token = ""
+         keepalive = None
+         endpoint = ""
++        proxy_url = ""
++        proxy_token = ""
++        kernel_id = ""
++        cancel = self._cancel_event(lease_id)
+         try:
+             rec = self.store.find_lease(lease_id)
+             if rec is None or rec.get("status") != LEASE_STARTING:
+@@ -713,28 +793,51 @@ class LeaseManager:
+                     "proxy_url": proxy_url, "proxy_token": proxy_token,
+                     "kernel_id": None, "keepalive": keepalive,
+                 }
++            # stop 可能发生在 allocate / create_session 之间：尽快让出，别再把
++            # 一个用户已经取消的 runtime 引导起来。
++            if cancel is not None and cancel.is_set():
++                self._abort_bootstrap(lease_id, keepalive, token, endpoint,
++                                      unassign_runtime=True)
++                return
+             kernel_id = self.create_session(proxy_url, proxy_token)
+             with self._lock:
+                 if lease_id in self._live:
+                     self._live[lease_id]["kernel_id"] = kernel_id
++            if cancel is not None and cancel.is_set():
++                # 远端 serve 还没启动；释放刚分配的 runtime，避免孤儿。
++                self._abort_bootstrap(lease_id, keepalive, token, endpoint,
++                                      unassign_runtime=True)
++                return
+             code = build_bootstrap(self.cfg, self.relay_token, lease_id=lease_id,
+                                    expires_at=rec.get("expires_at"))
+             stdout, stderr, rc = self.execute_code(
+                 proxy_url, proxy_token, kernel_id, code,
+                 timeout=self.cfg.bootstrap_timeout_s,
+                 access_token=token, endpoint=endpoint)
++            if cancel is not None and cancel.is_set():
++                self._kill_remote(proxy_url, proxy_token, kernel_id, token, endpoint)
++                self._abort_bootstrap(lease_id, keepalive, token, endpoint,
++                                      unassign_runtime=False)
++                return
+             if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
+                 raise RuntimeError("bootstrap 失败：" + _redact(
+                     (stderr or stdout or "")[-MAX_ERROR_CHARS:], token, self.relay_token))
+             now = self.now()
+-            self._update(
+-                lease_id,
++            # compare-and-set：stop 若已把状态改成 stopping/stopped，这里必须失败，
++            # 不能把租约“复活”成 active。远端 serve 已经起来，补一刀 kill。
++            updated = self._update_if(
++                lease_id, LEASE_STARTING,
+                 status=LEASE_ACTIVE, endpoint=endpoint, updated=now, started=now,
+                 pid=_marker(stdout or "", "__BRIDGE_PID__"),
+                 node_version=_marker(stdout or "", "__BRIDGE_NODE__"),
+                 pi_version=_marker(stdout or "", "__BRIDGE_PI__"),
+                 error=None,
+             )
++            if updated is None:
++                self._kill_remote(proxy_url, proxy_token, kernel_id, token, endpoint)
++                self._abort_bootstrap(lease_id, keepalive, token, endpoint,
++                                      unassign_runtime=False)
++                return
+         except Exception as exc:  # noqa: BLE001 — 租约失败必须留下可诊断状态
+             if keepalive is not None:
+                 try:
+@@ -743,8 +846,9 @@ class LeaseManager:
+                     pass
+             with self._lock:
+                 self._live.pop(lease_id, None)
+-            self._update(
+-                lease_id, status=LEASE_FAILED, finished=self.now(),
++            # 只有仍处于 starting 才记 failed；已被 stop 接管的租约由 stop 收尾。
++            self._update_if(
++                lease_id, LEASE_STARTING, status=LEASE_FAILED, finished=self.now(),
+                 updated=self.now(), endpoint=endpoint or None,
+                 error=_redact(f"{type(exc).__name__}: {exc}", token, self.relay_token))
+         finally:
+@@ -756,20 +860,62 @@ class LeaseManager:
+              reason: str = "manual", async_: bool = True) -> dict[str, Any]:
+         rec = self.get(lease_id)
+         if rec.get("status") in TERMINAL_STATUSES:
+-            return rec
+-        rec = self._update(
+-            lease_id, status=LEASE_STOPPING, reason=reason,
+-            updated=self.now(), force_unassign=bool(force_unassign)) or rec
++            # failed/lost 租约没有 stop 可做，但 force_unassign 仍应生效：
++            # 否则调用方以为释放了，实际留下一个孤儿 runtime。
++            if (force_unassign and rec.get("endpoint") and not rec.get("unassigned")):
++                if async_:
++                    self._spawn(self._release_terminal_worker, lease_id)
++                else:
++                    self._release_terminal(lease_id)
++            return self.get(lease_id)
++        # 同一租约只允许一个 stop worker；重复 DELETE 不能重复 allocate/kill/unassign。
++        with self._lock:
++            if lease_id in self._stopping or rec.get("status") == LEASE_STOPPING:
++                return self.get(lease_id)
++            self._stopping.add(lease_id)
++            cancel = self._cancel.get(lease_id)
++            if cancel is not None:
++                cancel.set()
++        try:
++            self._update(
++                lease_id, status=LEASE_STOPPING, reason=reason,
++                updated=self.now(), force_unassign=bool(force_unassign))
++        except Exception:
++            with self._lock:
++                self._stopping.discard(lease_id)
++            raise
+         if async_:
+             self._spawn(self._stop_worker, lease_id, bool(force_unassign), reason)
+         else:
+             self._stop_worker(lease_id, bool(force_unassign), reason)
+         return self.get(lease_id)
+ 
++    def _release_terminal(self, lease_id: str) -> None:
++        """对已 failed/lost 的租约做一次 best-effort unassign（只由 force 触发）。"""
++        rec = self.store.find_lease(lease_id)
++        if rec is None:
++            return
++        token = ""
++        try:
++            token = self.token_for(rec.get("account") or "")
++            self.unassign(token, rec.get("endpoint") or "")
++            self._update(lease_id, unassigned=True, released_at=self.now(),
++                         updated=self.now())
++        except Exception as exc:  # noqa: BLE001
++            self._update(lease_id, release_error=_redact(
++                f"{type(exc).__name__}: {exc}", token), updated=self.now())
++
++    def _release_terminal_worker(self, lease_id: str) -> None:
++        try:
++            self._release_terminal(lease_id)
++        finally:
++            self._forget(threading.current_thread())
++
+     def _stop_worker(self, lease_id: str, force_unassign: bool, reason: str) -> None:
+         token = ""
+         endpoint = ""
+         cleanup_error = None
++        fresh_endpoint = False
+         try:
+             rec = self.store.find_lease(lease_id)
+             if rec is None:
+@@ -785,6 +931,9 @@ class LeaseManager:
+                                                notebook_hash=self._nbh(account))
+                     endpoint = assignment.get("endpoint") or endpoint
+                     if rec.get("endpoint") and endpoint and endpoint != rec.get("endpoint"):
++                        # allocate 给了一个新 runtime；它不是我们要杀的那个，
++                        # 记下来在 finally 里释放，否则会留一个孤儿 runtime。
++                        fresh_endpoint = True
+                         raise RuntimeError("账号上已经换成另一个 runtime，旧执行端不可达")
+                     live = {"proxy_url": assignment.get("proxy_url") or "",
+                             "proxy_token": assignment.get("proxy_token") or "",
+@@ -809,7 +958,7 @@ class LeaseManager:
+                     keepalive.set()
+                 except Exception:  # noqa: BLE001
+                     pass
+-            if force_unassign and token and endpoint:
++            if (fresh_endpoint or force_unassign) and token and endpoint:
+                 try:
+                     self.unassign(token, endpoint)
+                 except Exception as exc:  # noqa: BLE001
+@@ -827,6 +976,8 @@ class LeaseManager:
+         finally:
+             with self._lock:
+                 self._live.pop(lease_id, None)
++                self._cancel.pop(lease_id, None)
++                self._stopping.discard(lease_id)
+             self._forget(threading.current_thread())
+ 
+     # —— 重启恢复 / 监控 ——
+@@ -882,12 +1033,26 @@ class LeaseManager:
+         lease_id = rec["id"]
+         token = ""
+         keepalive = None
++        endpoint = ""
++        proxy_url = ""
++        proxy_token = ""
++        kernel_id = ""
++        fresh_endpoint = False
++        old_keepalive = None
+         try:
++            latest = self.store.find_lease(lease_id)
++            if latest is None or latest.get("status") != LEASE_ACTIVE:
++                return
++            cancel = self._cancel_event(lease_id)
++            if cancel is not None and cancel.is_set():
++                return
+             token = self.token_for(rec.get("account") or "")
+             assignment = self.allocate(token, self.cfg.accelerator,
+                                        notebook_hash=self._nbh(rec.get("account") or ""))
+             endpoint = assignment.get("endpoint") or ""
+             if not endpoint or (rec.get("endpoint") and endpoint != rec.get("endpoint")):
++                # allocate 新建了另一个 runtime；它不该被留下占槽位。
++                fresh_endpoint = bool(endpoint and rec.get("endpoint"))
+                 raise RuntimeError("runtime 已被回收或更换（endpoint 不一致）")
+             keepalive = self.start_keepalive(token, endpoint)
+             proxy_url = assignment.get("proxy_url") or ""
+@@ -906,30 +1071,66 @@ class LeaseManager:
+             if not alive:
+                 raise RuntimeError("远端 bridge serve 不在了")
+             with self._lock:
++                old = self._live.get(lease_id) or {}
++                old_keepalive = old.get("keepalive")
+                 self._live[lease_id] = {
+                     "token": token, "endpoint": endpoint,
+                     "proxy_url": proxy_url, "proxy_token": proxy_token,
+                     "kernel_id": kernel_id, "keepalive": keepalive,
+                 }
+-            self._update(
+-                lease_id, status=LEASE_ACTIVE, endpoint=endpoint,
++            # 旧 keepalive 不能继续给旧 runtime 续命（probe 恢复会走到这里）。
++            if old_keepalive is not None and old_keepalive is not keepalive:
++                try:
++                    old_keepalive.set()
++                except Exception:  # noqa: BLE001
++                    pass
++            updated = self._update_if(
++                lease_id, LEASE_ACTIVE, status=LEASE_ACTIVE, endpoint=endpoint,
+                 updated=self.now(), last_probe_at=self.now(),
+                 probe_failures=0, recovered=True, error=None)
++            if updated is None:
++                # stop 在恢复过程中接管了；别把新 serve 留在线上。
++                with self._lock:
++                    self._live.pop(lease_id, None)
++                self._kill_remote(proxy_url, proxy_token, kernel_id, token, endpoint)
++                try:
++                    keepalive.set()
++                except Exception:  # noqa: BLE001
++                    pass
+         except Exception as exc:  # noqa: BLE001
+             if keepalive is not None:
+                 try:
+                     keepalive.set()
+                 except Exception:  # noqa: BLE001
+                     pass
+-            self._update(
+-                lease_id, status=LEASE_LOST, finished=self.now(),
++            # 恢复失败 = 租约即将 lost：旧 keepalive 必须停掉，_live 不能继续
++            # 指向一个已经不可达的 runtime。
++            with self._lock:
++                old = self._live.pop(lease_id, None) or {}
++            old_keepalive = old.get("keepalive")
++            if old_keepalive is not None and old_keepalive is not keepalive:
++                try:
++                    old_keepalive.set()
++                except Exception:  # noqa: BLE001
++                    pass
++            if fresh_endpoint and token and endpoint:
++                try:
++                    self.unassign(token, endpoint)
++                except Exception:  # noqa: BLE001
++                    pass
++            self._update_if(
++                lease_id, LEASE_ACTIVE, status=LEASE_LOST, finished=self.now(),
+                 updated=self.now(),
+                 error=_redact(f"恢复失败：{type(exc).__name__}: {exc}", token))
+ 
+     def _monitor_loop(self) -> None:
+         while not self._stop.wait(max(1.0, float(self.cfg.monitor_interval_s))):
+             now = self.now()
+-            for rec in self.store.leases():
++            try:
++                leases = self.store.leases()
++            except Exception:  # noqa: BLE001 — 状态库暂时读不了不能让监控线程死掉
++                continue
++            for rec in leases:
+                 if rec.get("status") != LEASE_ACTIVE:
+                     continue
+                 expires = rec.get("expires_at")
+@@ -994,13 +1195,18 @@ class LeaseManager:
+             else:
+                 err = "no kernel"
+             if alive:
+-                self._update(lease_id, last_probe_at=self.now(), updated=self.now(),
+-                             probe_failures=0, error=None)
++                self._update_if(lease_id, LEASE_ACTIVE,
++                                last_probe_at=self.now(), updated=self.now(),
++                                probe_failures=0, error=None)
+                 return
+             failures = int(rec.get("probe_failures") or 0) + 1
+-            self._update(lease_id, last_probe_at=self.now(), updated=self.now(),
+-                         probe_failures=failures,
+-                         error="探活失败：" + (err or "bridge serve 不在了"))
++            updated = self._update_if(
++                lease_id, LEASE_ACTIVE,
++                last_probe_at=self.now(), updated=self.now(),
++                probe_failures=failures,
++                error="探活失败：" + (err or "bridge serve 不在了"))
++            if updated is None:
++                return  # stop 已接管，别再触发恢复
+             if failures >= PROBE_FAIL_LIMIT:
+                 # kernel 可能已经死了：完整恢复一次。_recover 会重新探活，
+                 # 仍然失败才把 lease 标记 lost（并发布给 bridge 调度器）。
+diff --git a/harness/keepalive.sh b/harness/keepalive.sh
+index 3db6b29..8022f60 100755
+--- a/harness/keepalive.sh
++++ b/harness/keepalive.sh
+@@ -12,6 +12,7 @@
+ #   2. 用 `( cmd & )` 起后台任务时父 bash 可能停在 do_wait 不退出。这里改成
+ #      `exec setsid ...` 让子 shell 直接变成目标进程，脚本末尾显式 exit 0。
+ set -u
++umask 077
+ export PATH=/usr/local/bin:/usr/bin:/bin:/home/collin/.local/bin
+ # 控制面可写的 bridge 二进制（shim 也用它）；/usr/local/bin 归 root，不在这里动。
+ BRIDGE_BIN="${BRIDGE_BIN:-$HOME/.local/bin/bridge}"
+@@ -19,7 +20,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ STATE="$HOME/.local/state/colab-lab"
+ mkdir -p "$STATE"; chmod 700 "$STATE"
+ LOG="$STATE/keepalive.log"
+-exec 9>"/tmp/colab-lab-keepalive.lock"
++exec 9>"$STATE/keepalive.lock"
+ flock -n 9 || exit 0
+ ts() { date '+%F %T'; }
+ 
+@@ -43,6 +44,8 @@ LEASE_FILE=${LEASE_FILE/#\~/$HOME}
+ ADMIN_PID=$(pgrep -f "[a]dmin_app.py --port 8790" | head -1)
+ if [ -z "$ADMIN_PID" ]; then
+   echo "$(ts) admin down -> start" >>"$LOG"
++  [ -x "$BRIDGE_BIN" ] || echo "$(ts) WARN bridge 二进制不可执行：$BRIDGE_BIN（/dl 与租约 bootstrap 会失败）" >>"$LOG"
++  [ -f "$TOKEN_FILE" ] || echo "$(ts) WARN relay token 缺失：创建租约会被拒绝" >>"$LOG"
+   # 执行端租约（CPU）所需参数；keepalive 拉起时必须一致，否则租约接口会被禁用。
+   ( cd "$ROOT" && exec setsid nohup python3 harness/admin_app.py --port 8790 \
+       --trust-proxy --secure-cookie \
+@@ -92,4 +95,3 @@ fi
+ 
+ exec 9>&-
+ exit 0
+-exit 0
+diff --git a/harness/remote_runner.py b/harness/remote_runner.py
+index 6ed80b1..11aa4d1 100644
+--- a/harness/remote_runner.py
++++ b/harness/remote_runner.py
+@@ -63,16 +63,21 @@ def run_code(token: str, code: str, accelerator: str = "T4", timeout: int = 900,
+     from mcp_server_colab_exec import colab_runtime as cr
+ 
+     assignment = cr.allocate_runtime(token, accelerator)
+-    stop = cr.start_keepalive(token, assignment["endpoint"])
++    stop = None
+     try:
++        stop = cr.start_keepalive(token, assignment["endpoint"])
+         kernel_id = cr.create_session(assignment["proxy_url"], assignment["proxy_token"])
+         stdout, stderr, exit_code = cr.execute_code(
+             assignment["proxy_url"], assignment["proxy_token"], kernel_id, code,
+             timeout=timeout, access_token=token, endpoint=assignment["endpoint"],
+         )
+     finally:
+-        stop.set()
+-        cr.unassign_runtime(token, assignment["endpoint"])
++        if stop is not None:
++            stop.set()
++        try:
++            cr.unassign_runtime(token, assignment["endpoint"])
++        except Exception:  # noqa: BLE001 — 释放失败不能掩盖真实执行结果
++            pass
+     return {
+         "stdout": stdout or "",
+         "stderr": stderr or "",
+diff --git a/harness/rotation.py b/harness/rotation.py
+index 86aea34..5f4126e 100644
+--- a/harness/rotation.py
++++ b/harness/rotation.py
+@@ -88,7 +88,8 @@ class LeaseView:
+ 
+ @dataclass(frozen=True)
+ class RotationConfig:
+-    enabled: bool = True
++    #: 默认关闭：轮转会在两个账号上同时占 runtime，必须由运维显式打开。
++    enabled: bool = False
+     lead_s: float = 900.0              # 提前多久拉起后继（bootstrap + probe + 排空）
+     window_s: float = 6 * 3600.0       # 一次租约计划服务时长
+     drain_timeout_s: float = 300.0     # draining 最长等待
+@@ -157,13 +158,25 @@ def _still_holding(lease: LeaseView) -> bool:
+     return lease.status in HOLDING_STATUSES
+ 
+ 
++def _warm_stuck(warm: LeaseView, now: float, cfg: RotationConfig) -> bool:
++    """warm 超过预期 bootstrap 时间还没 READY；调用方应发告警而不是静默等。"""
++    started = warm.started or warm.created or now
++    return now - started >= max(cfg.lead_s, 60.0)
++
++
+ def _pick_active(leases: Iterable[LeaseView]) -> LeaseView | None:
+     rows = list(leases)
+     explicit = [l for l in rows if l.role == ROLE_ACTIVE]
+     if explicit:
+-        # 优先看还 holding 的；如果只剩 failed/lost，也要把它返回给上层做故障转移。
++        # 只有 holding 的才算“当前在服务”；failed/lost 要返回给上层做故障转移；
++        # 全是 stopped 时返回 None，让 plan 走“重新起一个 active”的路径。
+         holding = [l for l in explicit if _still_holding(l)]
+-        return max(holding or explicit, key=lambda l: l.created)
++        if holding:
++            return max(holding, key=lambda l: l.created)
++        failed = [l for l in explicit if l.status in (FAILED, LOST)]
++        if failed:
++            return max(failed, key=lambda l: l.created)
++        return None
+     # 兼容旧记录：没有 role 时，把 active/starting 视为当前。
+     legacy = [l for l in rows if l.role == "" and l.status in (ACTIVE, STARTING)]
+     if legacy:
+@@ -172,7 +185,8 @@ def _pick_active(leases: Iterable[LeaseView]) -> LeaseView | None:
+ 
+ 
+ def _pick_warm(leases: Iterable[LeaseView]) -> LeaseView | None:
+-    rows = [l for l in leases if _still_holding(l) and l.role == ROLE_WARM]
++    # STOPPING 的 warm 已经在收尾，不能拿来当“后继已就绪/正在拉起”的证据。
++    rows = [l for l in leases if l.role == ROLE_WARM and l.status in (STARTING, ACTIVE)]
+     return max(rows, key=lambda l: l.created) if rows else None
+ 
+ 
+@@ -262,23 +276,47 @@ def plan(now: float, cfg: RotationConfig, accounts: Iterable[AccountView],
+     active = _pick_active(leases)
+     warm = _pick_warm(leases)
+     out.active, out.warm = active, warm
++    # 近期失败过的 warm 账号不能在同一条决策里被再次选中；否则 warm bootstrap
++    # 失败后会立即在同一账号上重试，连续撞 412/惩罚态。
++    failed_warm_accounts = {
++        l.account for l in leases
++        if l.role == ROLE_WARM and l.status in (FAILED, LOST) and l.account
++    }
+ 
+     # 旧租约 stop 后按策略释放 runtime；幂等，由执行器标记 unassigned。
++    # 同一账号上已经有新的 holding 租约时绝不能 unassign：那会拔掉新执行端。
++    live_accounts = {l.account for l in leases if _still_holding(l) and l.account}
+     if cfg.unassign_after_s > 0:
+         for l in leases:
+             if (l.status == STOPPED and not l.unassigned and l.finished is not None
++                    and l.account not in live_accounts
+                     and now - l.finished >= cfg.unassign_after_s):
+                 out.actions.append(UnassignLease(l.id))
+ 
++    # 部分完成的 handoff：Promote 落盘后会有两个 role=active；停掉旧的 holding
++    # active，保证 StopLease 跨 tick 幂等地重试。
++    if active is not None:
++        for l in leases:
++            if (l.role == ROLE_ACTIVE and l.id != active.id
++                    and _still_holding(l) and l.status != STOPPING):
++                out.actions.append(StopLease(l.id, False))
++        if active.status == STOPPING:
++            out.reason = "active stopping"
++            return out
++
+     # 没有 active：接 warm，或从零起一个。
+     if active is None:
+         if warm and warm.status == ACTIVE:
+             out.actions += [Promote(warm.id, warm.name), ClearDraining(warm.name)]
+             out.reason = "adopt ready warm"
+         elif warm:
++            if _warm_stuck(warm, now, cfg):
++                out.actions.append(Alert("successor_stuck",
++                                         f"warm {warm.id} 仍未 READY（{warm.status}）"))
+             out.reason = "wait for warm"
+         else:
+-            acc, rows = pick_account(now, cfg, accounts, leases)
++            acc, rows = pick_account(now, cfg, accounts, leases,
++                                     exclude=failed_warm_accounts)
+             out.candidates = rows
+             if acc:
+                 grant = _granted_window(acc, cfg)
+@@ -297,9 +335,13 @@ def plan(now: float, cfg: RotationConfig, accounts: Iterable[AccountView],
+             out.actions += [Promote(warm.id, warm.name), ClearDraining(active.name)]
+             out.reason = "failover to warm"
+         elif warm:
++            if _warm_stuck(warm, now, cfg):
++                out.actions.append(Alert("successor_stuck",
++                                         f"warm {warm.id} 仍未 READY（{warm.status}）"))
+             out.reason = "wait for warm after active loss"
+         else:
+-            acc, rows = pick_account(now, cfg, accounts, leases, exclude={active.account})
++            acc, rows = pick_account(now, cfg, accounts, leases,
++                                     exclude={active.account} | failed_warm_accounts)
+             out.candidates = rows
+             if acc:
+                 grant = _granted_window(acc, cfg)
+@@ -326,6 +368,9 @@ def plan(now: float, cfg: RotationConfig, accounts: Iterable[AccountView],
+         out.actions.append(ClearDraining(active.name))
+ 
+     if warm and warm.status == STARTING:
++        if _warm_stuck(warm, now, cfg):
++            out.actions.append(Alert("successor_stuck",
++                                     f"warm {warm.id} 仍未 READY（{warm.status}）"))
+         out.reason = "warm starting"
+         return out
+ 
+@@ -355,7 +400,8 @@ def plan(now: float, cfg: RotationConfig, accounts: Iterable[AccountView],
+         out.reason = "healthy" if remaining is None else f"healthy, remaining={remaining:.0f}s"
+         return out
+ 
+-    acc, rows = pick_account(now, cfg, accounts, leases, exclude={active.account})
++    acc, rows = pick_account(now, cfg, accounts, leases,
++                             exclude={active.account} | failed_warm_accounts)
+     out.candidates = rows
+     if acc:
+         grant = _granted_window(acc, cfg)
+@@ -412,11 +458,21 @@ class UsageLedger:
+     def snapshot(self, now: float) -> Usage:
+         self._prune(now)
+         cutoff24 = now - 86400.0
+-        h24 = sum(v for h, v in self.buckets.items()
+-                  if (h + 1) * 3600.0 > cutoff24) / 3600.0
+-        h7 = sum(self.buckets.values()) / 3600.0
++        cutoff7 = now - 7 * 86400.0
++        # 边界小时按重叠比例分摊；只取整桶会让 24h/7d 预算最多多算一小时。
++        h24 = self._window_seconds(cutoff24, now) / 3600.0
++        h7 = self._window_seconds(cutoff7, now) / 3600.0
+         return Usage(hours_24h=h24, hours_7d=h7, starts_24h=len(self.starts))
+ 
++    def _window_seconds(self, start: float, end: float) -> float:
++        total = 0.0
++        for h, seconds in self.buckets.items():
++            bstart, bend = h * 3600.0, (h + 1) * 3600.0
++            overlap = max(0.0, min(bend, end) - max(bstart, start))
++            if overlap:
++                total += float(seconds) * overlap / 3600.0
++        return total
++
+     def to_dict(self) -> dict[str, Any]:
+         return {"buckets": {str(k): v for k, v in sorted(self.buckets.items())},
+                 "starts": list(self.starts)}
+diff --git a/harness/run_lab.sh b/harness/run_lab.sh
+index aec3c8a..8da1d4d 100755
+--- a/harness/run_lab.sh
++++ b/harness/run_lab.sh
+@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
+ PORT="${1:-8790}"
+ METRICS="${LAB_METRICS_PORT:-20242}"
+ LOG_DIR="${LAB_LOG_DIR:-/tmp}"
++BRIDGE_BIN="${BRIDGE_BIN:-$HOME/.local/bin/bridge}"
+ 
+ stop() {  # 只杀本脚本起的进程，模式里带方括号避免 pkill 打到自己
+   pkill -f "[a]dmin_app.py --port ${PORT}" 2>/dev/null || true
+@@ -14,11 +15,8 @@ stop() {  # 只杀本脚本起的进程，模式里带方括号避免 pkill 打
+   sleep 0.5
+ }
+ 
+-stop
+-setsid nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-cookie \
+-      > "${LOG_DIR}/admin.log" 2>&1 &
+-echo "admin      pid=$! port=$PORT log=${LOG_DIR}/admin.log"
+-
++# 先取 tunnel token，再停旧进程：取 token 失败时保持现有 tunnel 不动，
++# 而不是先把线上隧道杀掉再发现起不来。
+ TOK=$(python3 - <<'PY'
+ import sys; sys.path.insert(0, "harness")
+ import deploy_cf as d
+@@ -27,6 +25,18 @@ t = d.find_tunnel(api, acc, d.TUNNEL_NAME)
+ print(api.need("GET", f"/accounts/{acc}/cfd_tunnel/{t['id']}/token")["result"])
+ PY
+ )
++
++stop
++setsid nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-cookie \
++      --bridge-bin "$BRIDGE_BIN" \
++      --bridge-public-url https://colab.uglycat.cc \
++      --relay-token-file "$HOME/.config/bridge/colab.token" \
++      --lease-state-file "$HOME/.config/bridge/colab-lease.json" \
++      --lease-relay-url wss://colab.uglycat.cc/v1/tunnel/register \
++      --lease-ttl 21600 \
++      > "${LOG_DIR}/admin.log" 2>&1 &
++echo "admin      pid=$! port=$PORT log=${LOG_DIR}/admin.log"
++
+ TUNNEL_TOKEN="$TOK" setsid nohup cloudflared tunnel --no-autoupdate --metrics "127.0.0.1:${METRICS}" run \
+       > "${LOG_DIR}/cloudflared.log" 2>&1 &
+ echo "cloudflared pid=$! metrics=127.0.0.1:${METRICS} log=${LOG_DIR}/cloudflared.log"
+diff --git a/harness/scheduler.py b/harness/scheduler.py
+index 91a5413..63c142c 100644
+--- a/harness/scheduler.py
++++ b/harness/scheduler.py
+@@ -31,6 +31,9 @@ DEFAULT_MIN_INTERVAL_S = 30.0
+ BACKOFF_BASE_S = 60.0
+ BACKOFF_CAP_S = 3600.0
+ MAX_JOBS = 200
++#: 租约历史也会进 state.json / 公开租约文件；只保留最近的终态记录，避免无限增长。
++MAX_LEASES = 200
++TERMINAL_LEASE_STATUSES = frozenset({"stopped", "failed", "lost"})
+ 
+ 
+ def job_device(job: dict[str, Any]) -> str:
+@@ -95,16 +98,19 @@ def rank(accounts: Iterable[Account], now: float, *,
+          min_interval_s: float = DEFAULT_MIN_INTERVAL_S,
+          holding: Iterable[str] = ()) -> tuple[Account | None, list[dict[str, Any]]]:
+     """挑一个号，并返回完整的候选评估表（给调度页面用）。"""
++    accounts = list(accounts)  # 调用方可能传生成器；先物化，避免二次遍历为空
+     holding_set = set(holding)
+     rows: list[dict[str, Any]] = []
++    usable: list[Account] = []
+     for acc in accounts:
+         ok, reason = eligibility(acc, now, min_interval_s=min_interval_s,
+                                  holding=acc.slug in holding_set)
+         rows.append({"slug": acc.slug, "email": acc.email, "ok": ok, "reason": reason,
+                      "consecutive_failures": acc.consecutive_failures,
+                      "last_used": acc.last_used, "cooldown_until": acc.cooldown_until})
++        if ok:
++            usable.append(acc)
+ 
+-    usable = [a for a in accounts if next(r for r in rows if r["slug"] == a.slug)["ok"]]
+     # 失败少的先上；同等失败次数时最久没用的先上（轮转），最后用 slug 保证顺序稳定
+     usable.sort(key=lambda a: (a.consecutive_failures, a.last_used or 0.0, a.slug))
+     chosen = usable[0] if usable else None
+@@ -143,13 +149,33 @@ class StateStore:
+     def _load(self) -> dict[str, Any]:
+         if self._doc is not None:
+             return self._doc
++        doc: dict[str, Any] = {}
+         if self.path.exists():
+             try:
+-                doc = json.loads(self.path.read_text())
+-            except json.JSONDecodeError:
+-                doc = {}
+-        else:
+-            doc = {}
++                raw = self.path.read_text()
++                parsed = json.loads(raw)
++            except (OSError, ValueError):
++                # ValueError 覆盖 JSONDecodeError 与 UnicodeDecodeError。
++                self._quarantine()
++                parsed = {}
++            if isinstance(parsed, dict):
++                bad = any(
++                    key in parsed and not isinstance(parsed[key], typ)
++                    for key, typ in (("accounts", dict), ("jobs", list), ("leases", dict))
++                )
++                if not bad:
++                    accounts = parsed.get("accounts") or {}
++                    leases = parsed.get("leases") or {}
++                    jobs = parsed.get("jobs") or []
++                    bad = (any(not isinstance(v, dict) for v in accounts.values())
++                           or any(not isinstance(v, dict) for v in leases.values())
++                           or any(not isinstance(v, dict) for v in jobs))
++                if bad:
++                    self._quarantine()
++                else:
++                    doc = parsed
++            else:
++                self._quarantine()
+         doc.setdefault("version", STATE_VERSION)
+         doc.setdefault("accounts", {})
+         doc.setdefault("jobs", [])
+@@ -157,17 +183,33 @@ class StateStore:
+         self._doc = doc
+         return doc
+ 
++    def _quarantine(self) -> None:
++        """坏文件先改名保留，再以空状态启动；绝不静默覆盖原文件。"""
++        try:
++            backup = self.path.with_name(
++                f"{self.path.name}.corrupt-{int(time.time())}-{os.getpid()}")
++            os.replace(self.path, backup)
++        except OSError:
++            pass
++
+     def _flush(self) -> None:
+         doc = self._load()
+         self.path.parent.mkdir(parents=True, exist_ok=True)
+         os.chmod(self.path.parent, 0o700)
+-        tmp = self.path.with_suffix(f".json.tmp{os.getpid()}")
++        tmp = self.path.with_name(
++            f".{self.path.name}.tmp{os.getpid()}-{threading.get_ident()}")
+         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+-        with os.fdopen(fd, "w") as f:
+-            json.dump(doc, f, ensure_ascii=False, indent=2)
+-            f.flush()
+-            os.fsync(f.fileno())
+-        os.replace(tmp, self.path)
++        try:
++            with os.fdopen(fd, "w") as f:
++                json.dump(doc, f, ensure_ascii=False, indent=2)
++                f.flush()
++                os.fsync(f.fileno())
++            os.replace(tmp, self.path)
++        finally:
++            try:
++                tmp.unlink()
++            except OSError:
++                pass
+ 
+     # —— 账号 ——
+ 
+@@ -201,10 +243,19 @@ class StateStore:
+                 self._flush()
+             return existed
+ 
+-    def update(self, acc: Account) -> None:
++    def update(self, acc: Account) -> bool:
++        """只更新已存在的账号；绝不隐式插入。
++
++        否则 GPU job 跑完时的状态写回会把用户刚删掉的账号原地复活（而且没有凭据）。
++        新账号一律走 upsert()。
++        """
+         with self._lock:
+-            self._load()["accounts"][acc.slug] = acc.to_dict()
++            doc = self._load()
++            if acc.slug not in doc["accounts"]:
++                return False
++            doc["accounts"][acc.slug] = acc.to_dict()
+             self._flush()
++            return True
+ 
+     # —— 任务 ——
+ 
+@@ -264,6 +315,7 @@ class StateStore:
+     def add_lease(self, lease: dict[str, Any]) -> None:
+         with self._lock:
+             self._load()["leases"][lease["id"]] = dict(lease)
++            self._prune_leases()
+             self._flush()
+ 
+     def update_lease(self, lease_id: str, **fields: Any) -> dict[str, Any] | None:
+@@ -272,9 +324,38 @@ class StateStore:
+             if lease is None:
+                 return None
+             lease.update(fields)
++            self._prune_leases()
++            self._flush()
++            return dict(lease)
++
++    def update_lease_if(self, lease_id: str, expected_status: str,
++                        **fields: Any) -> dict[str, Any] | None:
++        """仅当租约仍处于 expected_status 时更新（compare-and-set）。
++
++        bootstrap / recover 与 stop 并发时，前者不能把已经 stopping/stopped
++        的租约重新写成 active。
++        """
++        with self._lock:
++            lease = self._load()["leases"].get(lease_id)
++            if lease is None or lease.get("status") != expected_status:
++                return None
++            lease.update(fields)
++            self._prune_leases()
+             self._flush()
+             return dict(lease)
+ 
++    def _prune_leases(self) -> None:
++        """只保留最近 MAX_LEASES 条终态租约；holding 记录永不自动删除。"""
++        leases = self._load()["leases"]
++        excess = len(leases) - MAX_LEASES
++        if excess <= 0:
++            return
++        terminal = sorted(
++            ((float(v.get("created") or 0.0), k) for k, v in leases.items()
++             if v.get("status") in TERMINAL_LEASE_STATUSES))
++        for _, lease_id in terminal[:excess]:
++            leases.pop(lease_id, None)
++
+     def remove_lease(self, lease_id: str) -> bool:
+         with self._lock:
+             doc = self._load()
+diff --git a/harness/uploads.py b/harness/uploads.py
+index f0a6985..08c706b 100644
+--- a/harness/uploads.py
++++ b/harness/uploads.py
+@@ -146,9 +146,14 @@ class UploadStore:
+             "created": time.time(),
+             "expires": None,
+         }
+-        _write_private(self.path_for(upload_id), raw)
+-        _write_private(self._meta_path(upload_id), json.dumps(
+-            meta, ensure_ascii=False, indent=2).encode())
++        try:
++            _write_private(self.path_for(upload_id), raw)
++            _write_private(self._meta_path(upload_id), json.dumps(
++                meta, ensure_ascii=False, indent=2).encode())
++        except Exception:
++            # 半写成的目录没有 meta.json，list/gc 看不见；直接清掉。
++            shutil.rmtree(target, ignore_errors=True)
++            raise
+         return meta
+ 
+     def list(self, limit: int = 50) -> list[dict[str, Any]]:
+diff --git a/tests/test_admin_app.py b/tests/test_admin_app.py
+index d77ca3b..a1ec88c 100644
+--- a/tests/test_admin_app.py
++++ b/tests/test_admin_app.py
+@@ -143,9 +143,18 @@ class AdminHTTPTest(unittest.TestCase):
+ 
+     def test_logout_invalidates_cookie(self):
+         self.login()
+-        code, _ = self.req("POST", "/api/logout")
+-        self.assertEqual(code, 200)
+-        self.cookie = None  # 服务端下发 Max-Age=0，客户端行为即丢弃
++        old_cookie = self.cookie
++        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
++        conn.request("POST", "/api/logout",
++                     headers={"Cookie": old_cookie, aa.CSRF_HEADER: "1"})
++        resp = conn.getresponse()
++        resp.read()
++        set_cookie = resp.getheader("Set-Cookie") or ""
++        conn.close()
++        self.assertEqual(resp.status, 200)
++        self.assertIn("Max-Age=0", set_cookie, "登出响应必须清掉 Cookie")
++        # 旧 Cookie 本身必须被服务端吊销，而不只是靠客户端丢弃。
++        self.cookie = old_cookie
+         code, _ = self.req("GET", "/api/overview")
+         self.assertEqual(code, 401)
+ 
+@@ -255,6 +264,14 @@ class AdminHTTPTest(unittest.TestCase):
+         self.assertEqual(code, 400)
+         self.assertIn("白名单", data["error"])
+ 
++    def test_non_string_script_is_400_not_500(self):
++        self.login()
++        for source in ({"kind": "script", "script": {"a": 1}},
++                       {"kind": "script", "script": ["x"]}):
++            code, data = self.req("POST", "/api/jobs", {"source": source})
++            self.assertEqual(code, 400, data)
++            self.assertNotEqual(data.get("error_code"), "internal")
++
+     def test_rejects_bad_argv_and_out_override(self):
+         self.login()
+         for argv in (["--out", "/tmp/x"], ["; rm -rf /"], ["$(id)"], ["--size", "1;id"]):
+@@ -316,6 +333,8 @@ class AdminHTTPTest(unittest.TestCase):
+             m, "CSP 的 nonce 必须带单引号（'nonce-xxx'）；裸 nonce-xxx 浏览器不认，内联脚本会被拦掉")
+         nonce = m.group(1)
+         self.assertIn(f"style-src 'nonce-{nonce}'", csp, "style-src 的 nonce 同样必须带单引号")
++        self.assertIn("style-src-attr 'unsafe-inline'", csp,
++                      "页面用 style=\"...\" 属性，CSP3 下必须单独放行 style-src-attr")
+         self.assertIn(f'<script nonce="{nonce}">', body, "CSP nonce 必须真的挂在 script 上，否则页面会白屏")
+         self.assertIn(f'<style nonce="{nonce}">', body)
+         self.assertEqual(hdrs["x-frame-options"], "DENY")
+@@ -351,6 +370,20 @@ class AdminHTTPTest(unittest.TestCase):
+         conn.close()
+         self.assertEqual(resp.status, 413)
+ 
++    def test_transfer_encoding_rejected(self):
++        """chunked 请求体不能被当成 0 长度；否则残留 chunk 会污染下一条请求。"""
++        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
++        conn.putrequest("POST", "/api/login")
++        conn.putheader("Transfer-Encoding", "chunked")
++        conn.putheader("Content-Type", "application/json")
++        conn.endheaders()
++        conn.send(b"2\r\n{}\r\n0\r\n\r\n")
++        resp = conn.getresponse()
++        body = json.loads(resp.read())
++        conn.close()
++        self.assertEqual(resp.status, 400)
++        self.assertEqual(body["error_code"], "unsupported_transfer_encoding")
++
+     def test_trust_proxy_uses_cf_ip_for_lockout(self):
+         self.httpd.RequestHandlerClass.trust_proxy = True
+         for _ in range(aa.LOGIN_MAX_FAILS):
+@@ -360,6 +393,43 @@ class AdminHTTPTest(unittest.TestCase):
+         code, _ = self.req("POST", "/api/login", {"password": PASSWORD}, headers_ip="198.51.100.9")
+         self.assertEqual(code, 200, "另一个真实 IP 不该被连坐（拿不到 CF 头就都是 127.0.0.1，那样会一起锁死）")
+ 
++    def test_login_attempt_reservation_is_atomic(self):
++        """并发请求不能同时挤过 login_allowed；名额必须在校验前原子占用。"""
++        n = 20
++        barrier = threading.Barrier(n)
++        results: list[bool] = []
++
++        def worker():
++            barrier.wait(5)
++            results.append(self.app.login_allowed("192.0.2.55"))
++
++        threads = [threading.Thread(target=worker) for _ in range(n)]
++        for t in threads:
++            t.start()
++        for t in threads:
++            t.join(10)
++        self.assertEqual(sum(results), aa.LOGIN_MAX_FAILS,
++                         f"最多只应有 {aa.LOGIN_MAX_FAILS} 个并发尝试被放行：{results}")
++
++    def test_method_not_allowed_does_not_leak_pending_cookie(self):
++        self.login()
++        issued = int(time.time()) - aa.SESSION_IDLE_S // 2
++        expires = int(time.time()) + 3600
++        old = f"{issued}.{expires}.{self.app.auth._sign(issued, expires)}"
++        cookie = f"{aa.SESSION_COOKIE}={old}"
++        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
++        conn.request("GET", "/api/overview", headers={"Cookie": cookie})
++        resp = conn.getresponse()
++        resp.read()
++        self.assertIsNotNone(resp.getheader("Set-Cookie"), "前提：GET 触发了续期")
++        conn.request("PUT", "/api/overview", headers={"Cookie": cookie})
++        resp2 = conn.getresponse()
++        resp2.read()
++        self.assertEqual(resp2.status, 405)
++        self.assertIsNone(resp2.getheader("Set-Cookie"),
++                          "405 不能把上一条请求的续期 Cookie 再发一次")
++        conn.close()
++
+     def test_idle_session_rejected(self):
+         self.login()
+         issued = int(time.time()) - aa.SESSION_IDLE_S - 60
+@@ -385,6 +455,24 @@ class AdminHTTPTest(unittest.TestCase):
+         self.assertIn(f"Max-Age={aa.SESSION_TTL_S}", new_cookie or "")
+         self.assertNotEqual(new_cookie.split(";")[0].split("=")[1], old, "活动中的会话应滑动续期")
+ 
++    def test_logout_revokes_renewed_cookie_family(self):
++        self.login()
++        issued = int(time.time()) - aa.SESSION_IDLE_S // 2
++        expires = int(time.time()) + 3600
++        old = f"{issued}.{expires}.{self.app.auth._sign(issued, expires)}"
++        renewed = self.app.auth.renew(old)
++        self.assertEqual(self.app.auth.check(old), "ok")
++        self.app.auth.revoke(renewed)
++        self.assertIn(self.app.auth.check(old), ("revoked", "bad"),
++                      "登出必须撤销同一会话续期前的副本，而不只是当前 Cookie 字符串")
++
++    def test_logout_revocation_survives_process_restart(self):
++        cookie = self.app.auth.issue()
++        self.app.auth.revoke(cookie)
++        fresh = aa.Auth(self.vault)  # 模拟 admin 重启后新建 Auth
++        self.assertEqual(fresh.check(cookie), "bad",
++                         "登出后轮换签名密钥，旧 Cookie 在重启后也必须失效")
++
+     def test_short_password_rejected(self):
+         with self.assertRaises(ValueError):
+             self.app.auth.set_password("short")
+diff --git a/tests/test_admin_lease_routes.py b/tests/test_admin_lease_routes.py
+index 3ffb082..66ec6dc 100644
+--- a/tests/test_admin_lease_routes.py
++++ b/tests/test_admin_lease_routes.py
+@@ -209,12 +209,46 @@ class AdminLeaseRoutesTest(unittest.TestCase):
+         self.assertEqual(code, 404)
+         self.assertEqual(body["error_code"], "lease_not_found")
+ 
++    def test_non_finite_ttl_rejected(self):
++        self.login()
++        for bad in (float("nan"), float("inf"), -1):
++            code, body = self.req("POST", "/api/leases",
++                                  {"account": "primary", "ttl_s": bad})
++            self.assertEqual(code, 400, body)
++            self.assertEqual(body["error_code"], "bad_ttl")
++        self.assertEqual(self.store.leases(), [])
++
+     def test_csrf_required_for_create_and_delete(self):
+         self.login()
+         code, body = self.req("POST", "/api/leases", {"account": "primary"}, csrf=False)
+         self.assertEqual(code, 403)
+         self.assertEqual(body["error_code"], "csrf_missing")
+ 
++    def test_cannot_create_lease_while_gpu_job_holds_account(self):
++        self.login()
++        with self.app._lock:
++            self.app._holders["primary"] = "job-1"
++        try:
++            code, body = self.req("POST", "/api/leases", {"account": "primary"})
++        finally:
++            with self.app._lock:
++                self.app._holders.pop("primary", None)
++        self.assertEqual(code, 409, body)
++        self.assertEqual(body["error_code"], "lease_conflict")
++
++    def test_cannot_delete_account_with_holding_lease(self):
++        self.login()
++        code, rec = self.req("POST", "/api/leases", {"account": "primary"})
++        self.assertEqual(code, 202, rec)
++        self.wait_status(rec["id"], el.LEASE_ACTIVE)
++        code, body = self.req("DELETE", "/api/accounts/primary")
++        self.assertEqual(code, 409, body)
++        self.assertEqual(body["error_code"], "account_lease_active")
++        self.req("DELETE", f"/api/leases/{rec['id']}")
++        self.wait_status(rec["id"], el.LEASE_STOPPED)
++        code, body = self.req("DELETE", "/api/accounts/primary")
++        self.assertEqual(code, 200, body)
++
+     # —— 二进制下载 ——
+ 
+     def test_bridge_download_public_and_exact_sha(self):
+@@ -238,6 +272,23 @@ class AdminLeaseRoutesTest(unittest.TestCase):
+         self.assertEqual(code, 429)
+         self.assertIn("retry-after", headers)
+ 
++    def test_bridge_download_reuses_one_in_memory_copy(self):
++        first = self.app.bridge_download(self.sha)
++        second = self.app.bridge_download(self.sha)
++        self.assertIs(first[1], second[1], "同一 sha 不应每个请求都 read_bytes() 一份")
++
++    def test_relay_token_file_is_refreshed_per_lease(self):
++        token_file = self.bridge.parent / "relay.token"
++        token_file.write_text("n" * 32)
++        self.app.relay_token_file = str(token_file)
++        self.app.leases.relay_token = "old-token"
++        self.login()
++        code, rec = self.req("POST", "/api/leases", {"account": "primary"})
++        self.assertEqual(code, 202, rec)
++        self.wait_status(rec["id"], el.LEASE_ACTIVE)
++        self.assertIn("n" * 32, self.rt.execs[-1],
++                      "token 轮换后 admin 不能继续用启动时缓存的旧 relay token")
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_colab_proxy.py b/tests/test_colab_proxy.py
+index c0aa988..2195b3f 100644
+--- a/tests/test_colab_proxy.py
++++ b/tests/test_colab_proxy.py
+@@ -169,6 +169,42 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
+         mode = os.stat(self.status).st_mode & 0o777
+         self.assertEqual(mode, 0o600)
+ 
++    async def test_non_utf8_control_does_not_kill_polling(self) -> None:
++        self._write_control("colab-a", 1)
++        await self._wait_status(lambda d: d.get("generation") == 1)
++        self.control.write_bytes(b"\xff\xfe not utf8")
++        await asyncio.sleep(0.2)
++        r, w = await self._connect()
++        self.assertEqual(await r.readexactly(2), b"A:", "坏 control 必须保持上一个 target")
++        w.close()
++        await w.wait_closed()
++
++    async def test_stale_generation_is_ignored(self) -> None:
++        self._write_control("colab-a", 5)
++        await self._wait_status(lambda d: d.get("generation") == 5)
++        self._write_control("colab-b", 4)  # 迟到的旧写入
++        await asyncio.sleep(0.2)
++        r, w = await self._connect()
++        self.assertEqual(await r.readexactly(2), b"A:", "旧的 generation 不能把流量切回去")
++        w.close()
++        await w.wait_closed()
++        st = json.loads(self.status.read_text())
++        self.assertEqual((st["target"], st["generation"]), ("colab-a", 5))
++
++    def test_unknown_default_target_rejected(self) -> None:
++        with self.assertRaises(ValueError):
++            cp.ColabProxy("127.0.0.1", 0,
++                          {"a": cp.Upstream("a", "127.0.0.1", 1)},
++                          self.control, self.status, default_target="nope")
++
++    def test_write_json_does_not_chmod_existing_parent(self) -> None:
++        shared = self.dir / "shared"
++        shared.mkdir()
++        os.chmod(shared, 0o755)
++        cp.write_json(shared / "status.json", {"ok": True})
++        self.assertEqual(os.stat(shared).st_mode & 0o777, 0o755,
++                         "不能把已存在的共享目录 chmod 0700")
++
+     async def test_stop_closes_live_connections(self) -> None:
+         r, w = await self._connect()
+         self.assertEqual(await r.readexactly(2), b"A:")
+diff --git a/tests/test_cpu_runner.py b/tests/test_cpu_runner.py
+index 8174b68..328d68e 100644
+--- a/tests/test_cpu_runner.py
++++ b/tests/test_cpu_runner.py
+@@ -123,6 +123,8 @@ class CpuRunnerTest(unittest.TestCase):
+         self.assertLessEqual(len(r["stdout"].encode()), cpu_runner.CPU_LOG_CAP_BYTES + 100)
+ 
+     def test_env_is_scrubbed_and_cwd_home_isolated(self):
++        keys = ("COLAB_LAB_PASS", "ADMIN_PASS", "PYTHONPATH")
++        saved = {k: os.environ.get(k) for k in keys}
+         os.environ["COLAB_LAB_PASS"] = "secret-pass"
+         os.environ["ADMIN_PASS"] = "admin-pass"
+         os.environ["PYTHONPATH"] = "/tmp/evil"
+@@ -134,9 +136,11 @@ class CpuRunnerTest(unittest.TestCase):
+             )
+             r = self.run_src(src)
+         finally:
+-            os.environ.pop("COLAB_LAB_PASS", None)
+-            os.environ.pop("ADMIN_PASS", None)
+-            os.environ.pop("PYTHONPATH", None)
++            for key, value in saved.items():
++                if value is None:
++                    os.environ.pop(key, None)
++                else:
++                    os.environ[key] = value
+         data = json.loads(r["stdout"].splitlines()[0])
+         env = data["env"]
+         for key in ("COLAB_LAB_PASS", "ADMIN_PASS", "PYTHONPATH"):
+diff --git a/tests/test_cred.py b/tests/test_cred.py
+index 4187758..3084337 100644
+--- a/tests/test_cred.py
++++ b/tests/test_cred.py
+@@ -12,6 +12,7 @@ import os
+ import stat
+ import sys
+ import tempfile
++import threading
+ import unittest
+ from pathlib import Path
+ 
+@@ -70,6 +71,29 @@ class VaultTest(unittest.TestCase):
+         self.assertFalse(self.v.delete("x"))
+         self.assertEqual(self.v.names(), [])
+ 
++    def test_concurrent_puts_do_not_lose_entries(self):
++        """load-modify-save 必须串行；否则两个账号同时写会丢一个。"""
++        n = 8
++        barrier = threading.Barrier(n)
++        errors = []
++
++        def worker(i):
++            try:
++                barrier.wait(5)
++                self.v.put(f"k{i}", {"i": i})
++            except Exception as exc:  # noqa: BLE001
++                errors.append(exc)
++
++        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
++        for t in threads:
++            t.start()
++        for t in threads:
++            t.join(10)
++        self.assertEqual(errors, [])
++        self.assertEqual(self.v.names(), [f"k{i}" for i in range(n)])
++        for i in range(n):
++            self.assertEqual(self.v.get(f"k{i}"), {"i": i})
++
+     # —— 失败路径：这是重点 ——
+ 
+     def test_wrong_key_fails_closed(self):
+@@ -109,17 +133,26 @@ class VaultTest(unittest.TestCase):
+     # —— 换密钥 ——
+ 
+     def test_rotate_preserves_values_and_changes_key(self):
+-        self.v.put("a", {"token": "t1"})
++        self.v.put("a", {"token": "t1"}, {"account": "a@example.com"})
+         self.v.put("b", {"token": "t2"})
+         old_key = self.key_path.read_bytes()
+         old_ct = json.loads(self.vault_path.read_text())["entries"]["a"]["ct"]
++        old_created = json.loads(self.vault_path.read_text())["entries"]["a"]["created"]
+ 
+         self.assertEqual(self.v.rotate(), 2)
+ 
+         self.assertNotEqual(self.key_path.read_bytes(), old_key)
+         self.assertEqual(self.v.get("a"), {"token": "t1"})
+         self.assertEqual(self.v.get("b"), {"token": "t2"})
+-        self.assertNotEqual(json.loads(self.vault_path.read_text())["entries"]["a"]["ct"], old_ct)
++        doc = json.loads(self.vault_path.read_text())
++        self.assertNotEqual(doc["entries"]["a"]["ct"], old_ct)
++        self.assertEqual(doc["entries"]["a"]["meta"].get("account"), "a@example.com",
++                         "rotate 不能丢掉 Cloudflare account_id / 账号标签等 meta")
++        self.assertEqual(doc["entries"]["a"]["created"], old_created)
++        for p in (self.key_path.with_name(self.key_path.name + ".rotate.bak"),
++                  self.vault_path.with_name(self.vault_path.name + ".rotate.bak")):
++            self.assertTrue(p.exists(), f"旋转前必须留备份：{p}")
++            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+ 
+     def test_rotate_refuses_when_an_entry_is_broken(self):
+         """半个仓库解不开时拒绝换密钥，避免把坏状态固化。"""
+diff --git a/tests/test_deploy_cf_routes.py b/tests/test_deploy_cf_routes.py
+index 5c0df8c..e0f573c 100644
+--- a/tests/test_deploy_cf_routes.py
++++ b/tests/test_deploy_cf_routes.py
+@@ -65,6 +65,60 @@ class RoutesTest(unittest.TestCase):
+         self.assertEqual(out, [{"hostname": "new.example", "service": "http://127.0.0.1:1"},
+                                {"service": "http_status:404"}])
+ 
++    def test_existing_ingress_fails_closed_on_api_error(self):
++        """读取失败不能被当成“没有 ingress”，否则 apply 会静默覆盖线上路由。"""
++        class FakeApi:
++            def __init__(self, out):
++                self.out = out
++
++            def __call__(self, method, path, payload=None):
++                return self.out
++
++        with self.assertRaises(SystemExit) as ctx:
++            cf.existing_ingress(FakeApi({"success": False, "errors": [{"message": "boom"}]}),
++                                "acct", "tunnel")
++        self.assertIn("ingress", str(ctx.exception))
++
++        ok = FakeApi({"success": True, "result": {"config": {"ingress": [
++            {"hostname": "a.example", "service": "http://127.0.0.1:1"},
++        ]}}})
++        self.assertEqual(cf.existing_ingress(ok, "acct", "tunnel"),
++                         [{"hostname": "a.example", "service": "http://127.0.0.1:1"}])
++
++    def test_find_tunnel_failure_is_not_missing_tunnel(self):
++        class FakeApi:
++            def __call__(self, method, path, payload=None):
++                return {"success": False, "errors": [{"message": "denied"}]}
++
++        with self.assertRaises(SystemExit):
++            cf.find_tunnel(FakeApi(), "acct", "colab-lab")
++
++    def test_build_ingress_preserves_scoped_404_and_orders_fallback_last(self):
++        existing = [
++            {"hostname": "a.example", "path": "/private",
++             "service": "http_status:404"},
++            {"service": "http://127.0.0.1:9999"},  # 无 hostname 的默认服务
++            {"service": "http_status:404"},
++        ]
++        out = cf.build_ingress(existing, {"b.example": "http://127.0.0.1:1"},
++                               None, replace=False)
++        self.assertIn({"hostname": "a.example", "path": "/private",
++                       "service": "http_status:404"}, out,
++                      "有意的 path 级 404 拒绝规则不能被合并逻辑删掉")
++        self.assertEqual(out[-1], {"service": "http://127.0.0.1:9999"},
++                         "无 hostname 的默认服务必须排在所有 host 规则之后")
++        self.assertLess(out.index({"hostname": "b.example",
++                                   "service": "http://127.0.0.1:1"}),
++                        len(out) - 1)
++
++    def test_build_ingress_custom_bridge_host(self):
++        out = cf.build_ingress([], {"new.example": "http://127.0.0.1:1"},
++                               "http://127.0.0.1:18881", replace=True,
++                               bridge_host="relay.example")
++        self.assertIn({"hostname": "relay.example",
++                       "path": "/v1/tunnel/register",
++                       "service": "http://127.0.0.1:18881"}, out)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_executor_lease.py b/tests/test_executor_lease.py
+index 896b1ad..a72e62e 100644
+--- a/tests/test_executor_lease.py
++++ b/tests/test_executor_lease.py
+@@ -43,6 +43,8 @@ class FakeRuntime:
+         self.unassigns: list[tuple[str, str]] = []
+         self.keepalives: list[threading.Event] = []
+         self.gate: threading.Event | None = None
++        self.exec_gate: threading.Event | None = None
++        self.bootstrap_started = threading.Event()
+         self.allocate_error: Exception | None = None
+         self.exec_stdout = OK_STDOUT
+         self.exec_rc = 0
+@@ -70,6 +72,10 @@ class FakeRuntime:
+ 
+     def execute_code(self, proxy_url, proxy_token, kernel_id, code,
+                      *, timeout, access_token, endpoint):
++        if "__BRIDGE_BOOTSTRAP__" in code:
++            self.bootstrap_started.set()
++            if self.exec_gate is not None:
++                self.exec_gate.wait(5)
+         if "__BRIDGE_PROBE__" in code:
+             return self.probe_stdout, "", 0
+         self.execs.append({"code": code, "timeout": timeout})
+@@ -130,6 +136,12 @@ class LeaseManagerTest(unittest.TestCase):
+         self.assertEqual(ctx.exception.error_code, "relay_token_missing")
+         self.assertEqual(self.store.leases(), [], "配置错误不应留下 failed 租约")
+ 
++    def test_non_finite_ttl_rejected(self):
++        with self.assertRaises(el.LeaseError) as ctx:
++            self.mgr.create("primary", ttl_s=float("nan"), async_=False)
++        self.assertEqual(ctx.exception.error_code, "bad_ttl")
++        self.assertEqual(self.store.leases(), [])
++
+     def test_create_is_async_by_default(self):
+         self.rt.gate = threading.Event()
+         rec = self.mgr.create("primary")
+@@ -147,6 +159,37 @@ class LeaseManagerTest(unittest.TestCase):
+         with self.assertRaises(el.LeaseConflict):
+             self.mgr.create("primary", async_=False)
+ 
++    def test_concurrent_create_only_one_wins(self):
++        self.rt.gate = threading.Event()
++        barrier = threading.Barrier(2)
++        recs: list[dict] = []
++        conflicts: list[Exception] = []
++
++        def worker():
++            barrier.wait(5)
++            try:
++                recs.append(self.mgr.create("primary"))
++            except Exception as exc:  # noqa: BLE001
++                conflicts.append(exc)
++
++        threads = [threading.Thread(target=worker) for _ in range(2)]
++        for t in threads:
++            t.start()
++        for t in threads:
++            t.join(5)
++        self.rt.gate.set()
++        self.assertEqual(len(recs), 1, f"只能成功一个：{recs}")
++        self.assertEqual(len(conflicts), 1, conflicts)
++        self.assertIsInstance(conflicts[0], el.LeaseConflict)
++        self.assertEqual(len(self.store.leases()), 1)
++        # 等 bootstrap 真正跑完，避免 tearDown 清临时目录时后台线程还在写。
++        deadline = time.time() + 5
++        while time.time() < deadline:
++            if self.mgr.get(recs[0]["id"])["status"] == el.LEASE_ACTIVE:
++                break
++            time.sleep(0.01)
++        self.assertEqual(self.mgr.get(recs[0]["id"])["status"], el.LEASE_ACTIVE)
++
+     def test_allocate_failure_marks_failed_and_stops_keepalive(self):
+         self.rt.allocate_error = RuntimeError(f"boom {TOKEN}")
+         rec = self.mgr.create("primary", async_=False)
+@@ -193,6 +236,58 @@ class LeaseManagerTest(unittest.TestCase):
+         again = self.mgr.stop(rec["id"], async_=False)
+         self.assertEqual(again["status"], el.LEASE_STOPPED)
+ 
++    def test_stop_during_bootstrap_does_not_resurrect_lease(self):
++        self.rt.exec_gate = threading.Event()
++        rec = self.mgr.create("primary")  # async bootstrap
++        self.assertTrue(self.rt.bootstrap_started.wait(5), "bootstrap 没有开始")
++        self.mgr.stop(rec["id"], async_=False)
++        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_STOPPED)
++        # 放行 bootstrap；它必须在取消事件上退出，不能把状态写回 active。
++        self.rt.exec_gate.set()
++        deadline = time.time() + 5
++        while time.time() < deadline:
++            # 等 bootstrap 线程走完 finally
++            if not any(t.name == "lease-_bootstrap" and t.is_alive()
++                       for t in threading.enumerate()):
++                break
++            time.sleep(0.01)
++        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_STOPPED)
++        self.assertIn("SIGTERM", self.rt.execs[-1]["code"], "启动后取消必须补杀远端 serve")
++
++    def test_stop_with_replaced_runtime_unassigns_fresh_runtime(self):
++        rec = self._seed()
++        self.rt.endpoint = "m-s-other"
++        out = self.mgr.stop(rec["id"], async_=False)
++        self.assertEqual(out["status"], el.LEASE_STOPPED)
++        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-other")],
++                         "为停止而新分配的 runtime 必须释放，不能留孤儿")
++
++    def test_force_unassign_works_for_failed_lease(self):
++        self.rt.exec_rc = 1
++        rec = self.mgr.create("primary", async_=False)
++        self.assertEqual(rec["status"], el.LEASE_FAILED)
++        out = self.mgr.stop(rec["id"], force_unassign=True, async_=False)
++        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-test")],
++                         "failed 租约的 force_unassign 不能被终态早退吞掉")
++        self.assertTrue(out.get("unassigned"))
++
++    def test_concurrent_stop_only_one_worker(self):
++        rec = self.mgr.create("primary", async_=False)
++        barrier = threading.Barrier(2)
++
++        def worker():
++            barrier.wait(5)
++            self.mgr.stop(rec["id"], force_unassign=True, async_=False)
++
++        threads = [threading.Thread(target=worker) for _ in range(2)]
++        for t in threads:
++            t.start()
++        for t in threads:
++            t.join(5)
++        kills = [e for e in self.rt.execs if "SIGTERM" in e["code"]]
++        self.assertEqual(len(kills), 1, "重复 stop 不能重复杀进程")
++        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-test")])
++
+     def test_get_unknown_raises_not_found(self):
+         with self.assertRaises(el.LeaseNotFound):
+             self.mgr.get("000000000000")
+@@ -267,6 +362,16 @@ class LeaseManagerTest(unittest.TestCase):
+         self.mgr.restore()
+         self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_STOPPED)
+ 
++    def test_recover_stops_old_keepalive(self):
++        rec = self.mgr.create("primary", async_=False)
++        old_keepalive = self.rt.keepalives[0]
++        self.assertFalse(old_keepalive.is_set())
++        self.mgr._recover(self.mgr.get(rec["id"]))
++        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_ACTIVE)
++        self.assertTrue(old_keepalive.is_set(), "恢复后旧 keepalive 不能继续给旧 runtime 续命")
++        self.assertEqual(len(self.rt.keepalives), 2)
++        self.assertFalse(self.rt.keepalives[1].is_set())
++
+     # —— 占用 / TTL ——
+ 
+     def test_holding_slugs_covers_active_starting_stopping(self):
+@@ -343,6 +448,9 @@ class LeaseManagerTest(unittest.TestCase):
+         self.assertEqual(row["status"], el.LEASE_ACTIVE)
+         self.assertEqual(row["accelerator"], "CPU")
+         self.assertTrue(row["expires_at"] > time.time())
++        for key in ("expires_at", "started", "updated"):
++            self.assertIsInstance(row[key], int, f"{key} 必须是 int，bridge 按 int64 解析")
++        self.assertIsInstance(doc["updated"], int)
+         raw = state_file.read_text()
+         for secret in (TOKEN, RELAY_TOKEN, PROXY_TOKEN):
+             self.assertNotIn(secret, raw)
+diff --git a/tests/test_rotation.py b/tests/test_rotation.py
+index 6725b96..587d215 100644
+--- a/tests/test_rotation.py
++++ b/tests/test_rotation.py
+@@ -35,10 +35,17 @@ def lease(lid: str, account: str, name: str, *, status: str = rot.ACTIVE,
+ 
+ 
+ def cfg(**kw) -> rot.RotationConfig:
++    kw.setdefault("enabled", True)
+     return rot.RotationConfig(**kw)
+ 
+ 
+ class RotationPlanTest(unittest.TestCase):
++    def test_default_config_is_disabled(self):
++        p = rot.plan(NOW, rot.RotationConfig(), [acc("a", "colab-a")],
++                     [lease("L1", "a", "colab-a", expires_at=NOW + 60)])
++        self.assertEqual(p.actions, [])
++        self.assertIn("disabled", p.reason)
++
+     def test_disabled_does_nothing(self):
+         p = rot.plan(NOW, cfg(enabled=False), [acc("a", "colab-a")],
+                      [lease("L1", "a", "colab-a", expires_at=NOW + 60)])
+@@ -180,6 +187,60 @@ class RotationPlanTest(unittest.TestCase):
+                        lease("L2", "b", "colab-b", expires_at=NOW + 6 * HOUR)])
+         self.assertFalse(any(isinstance(a, rot.UnassignLease) for a in p2.actions))
+ 
++    def test_failed_warm_account_is_not_retried_as_successor(self):
++        p = rot.plan(NOW, cfg(), [acc("a", "colab-a"), acc("b", "colab-b")],
++                     [lease("L1", "a", "colab-a", expires_at=NOW + 600),
++                      lease("L2", "b", "colab-b", status=rot.FAILED,
++                            role=rot.ROLE_WARM)])
++        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
++        self.assertEqual(creates, [], "同一 tick 不能又在刚失败的账号上重试 warm")
++        self.assertIn("no successor", p.reason)
++
++    def test_failed_warm_account_is_not_retried_when_no_active(self):
++        p = rot.plan(NOW, cfg(), [acc("a", "colab-a"), acc("b", "colab-b")],
++                     [lease("L2", "b", "colab-b", status=rot.FAILED,
++                            role=rot.ROLE_WARM)])
++        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
++        self.assertEqual(len(creates), 1)
++        self.assertEqual(creates[0].account, "a")
++
++    def test_stopped_active_is_replaced_not_drained(self):
++        p = rot.plan(NOW, cfg(), [acc("a", "colab-a")],
++                     [lease("L1", "a", "colab-a", status=rot.STOPPED,
++                            expires_at=NOW + 600)])
++        self.assertIsNone(p.active)
++        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
++        self.assertEqual(len(creates), 1)
++        self.assertEqual(creates[0].role, rot.ROLE_ACTIVE)
++        self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
++
++    def test_unassign_skipped_when_account_has_new_live_lease(self):
++        p = rot.plan(NOW, cfg(unassign_after_s=900),
++                     [acc("a", "colab-a")],
++                     [lease("L1", "a", "colab-a", status=rot.STOPPED,
++                            finished=NOW - 901),
++                      lease("L2", "a", "colab-a", status=rot.ACTIVE,
++                            created=NOW - 10, expires_at=NOW + 3600)])
++        self.assertFalse(any(isinstance(a, rot.UnassignLease) for a in p.actions),
++                         "新 lease 还在用这个账号时不能 unassign 旧 runtime")
++
++    def test_stopping_warm_is_not_counted_as_successor(self):
++        p = rot.plan(NOW, cfg(), [acc("a", "colab-a"), acc("b", "colab-b")],
++                     [lease("L1", "a", "colab-a", expires_at=NOW + 600),
++                      lease("L2", "b", "colab-b", status=rot.STOPPING,
++                            role=rot.ROLE_WARM)])
++        self.assertIsNone(p.warm)
++        self.assertNotEqual(p.reason, "warm starting")
++
++    def test_stuck_warm_emits_alert(self):
++        p = rot.plan(NOW, cfg(), [acc("a", "colab-a"), acc("b", "colab-b")],
++                     [lease("L1", "a", "colab-a", expires_at=NOW + 6 * HOUR),
++                      lease("L2", "b", "colab-b", status=rot.STARTING,
++                            role=rot.ROLE_WARM, created=NOW - 1000,
++                            started=NOW - 1000)])
++        self.assertTrue(any(isinstance(a, rot.Alert) and a.kind == "successor_stuck"
++                            for a in p.actions))
++
+ 
+ class UsageLedgerTest(unittest.TestCase):
+     def test_rolling_24h_and_7d(self):
+@@ -191,6 +252,12 @@ class UsageLedgerTest(unittest.TestCase):
+         self.assertAlmostEqual(u.hours_24h, 1.0, places=6)
+         self.assertAlmostEqual(u.hours_7d, 1.5, places=6)
+ 
++    def test_boundary_bucket_is_prorated(self):
++        # 桶 [0, 3600) 记满 1h；24h 窗口从 1800 开始，只应计入一半。
++        led = rot.UsageLedger({0: 3600.0})
++        u = led.snapshot(86400 + 1800)
++        self.assertAlmostEqual(u.hours_24h, 0.5, places=6)
++
+     def test_starts_24h(self):
+         led = rot.UsageLedger()
+         led.record_start(NOW - 1000)
+diff --git a/tests/test_scheduler.py b/tests/test_scheduler.py
+index 1d2c1c2..75d3aec 100644
+--- a/tests/test_scheduler.py
++++ b/tests/test_scheduler.py
+@@ -94,6 +94,13 @@ class RankTest(unittest.TestCase):
+         _, rows = sch.rank([acc("bad", enabled=False), acc("good", last_used=T0 - 999)], T0)
+         self.assertEqual(rows[0]["slug"], "good")
+ 
++    def test_accepts_generator_input(self):
++        # rank() 内部要遍历两遍；生成器在第二遍会为空，必须在这里物化。
++        chosen, rows = sch.rank((a for a in [acc("a", last_used=T0 - 10)]), T0,
++                                min_interval_s=0)
++        self.assertIsNotNone(chosen, rows)
++        self.assertEqual(chosen.slug, "a")
++
+ 
+ class TransitionTest(unittest.TestCase):
+     def test_success_resets_backoff(self):
+@@ -133,6 +140,12 @@ class StateStoreTest(unittest.TestCase):
+         self.assertEqual(merged.email, "new@x")
+         self.assertEqual(merged.consecutive_failures, 2)
+ 
++    def test_update_never_resurrects_a_deleted_account(self):
++        self.store.upsert(acc("a"))
++        self.assertTrue(self.store.remove("a"))
++        self.assertFalse(self.store.update(acc("a")))
++        self.assertEqual(self.store.accounts(), [])
++
+     def test_persisted_and_permissions(self):
+         self.store.upsert(acc("a"))
+         self.assertEqual(oct(self.path.stat().st_mode & 0o777), "0o600")
+@@ -147,11 +160,35 @@ class StateStoreTest(unittest.TestCase):
+                                                    f"j{sch.MAX_JOBS + 2}"])
+         self.assertEqual(len(json.loads(self.path.read_text())["jobs"]), sch.MAX_JOBS)
+ 
++    def test_corrupt_state_is_quarantined_not_silently_overwritten(self):
++        self.path.write_text("{not json")
++        fresh = sch.StateStore(self.path)
++        self.assertEqual(fresh.accounts(), [])
++        backups = list(self.path.parent.glob("state.json.corrupt-*"))
++        self.assertEqual(len(backups), 1, "坏文件必须保留为 .corrupt-*")
++        fresh.upsert(acc("a"))
++        self.assertEqual([a.slug for a in fresh.accounts()], ["a"])
++
++    def test_wrong_typed_state_is_quarantined(self):
++        self.path.write_text(json.dumps({"accounts": [], "jobs": {}, "leases": []}))
++        fresh = sch.StateStore(self.path)
++        self.assertEqual(fresh.accounts(), [])
++        self.assertTrue(list(self.path.parent.glob("state.json.corrupt-*")))
++
+     def test_update_job(self):
+         self.store.add_job({"id": "j1", "status": "queued"})
+         self.store.update_job("j1", status="ok", exit_code=0)
+         self.assertEqual(self.store.jobs()[0]["status"], "ok")
+ 
++    def test_leases_are_capped_but_holding_records_survive(self):
++        self.store.add_lease({"id": "a" * 12, "status": "active", "created": 0})
++        for i in range(sch.MAX_LEASES + 5):
++            self.store.add_lease({"id": f"{i:012x}", "status": "stopped",
++                                  "created": 1000 + i})
++        leases = self.store.leases()
++        self.assertLessEqual(len(leases), sch.MAX_LEASES)
++        self.assertIn("a" * 12, {r["id"] for r in leases}, "holding 租约不能被历史清理掉")
++
+ 
+ if __name__ == "__main__":
+     unittest.main(verbosity=2)

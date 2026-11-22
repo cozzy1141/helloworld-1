@@ -123,6 +123,8 @@ class CpuRunnerTest(unittest.TestCase):
         self.assertLessEqual(len(r["stdout"].encode()), cpu_runner.CPU_LOG_CAP_BYTES + 100)
 
     def test_env_is_scrubbed_and_cwd_home_isolated(self):
+        keys = ("COLAB_LAB_PASS", "ADMIN_PASS", "PYTHONPATH")
+        saved = {k: os.environ.get(k) for k in keys}
         os.environ["COLAB_LAB_PASS"] = "secret-pass"
         os.environ["ADMIN_PASS"] = "admin-pass"
         os.environ["PYTHONPATH"] = "/tmp/evil"
@@ -134,9 +136,11 @@ class CpuRunnerTest(unittest.TestCase):
             )
             r = self.run_src(src)
         finally:
-            os.environ.pop("COLAB_LAB_PASS", None)
-            os.environ.pop("ADMIN_PASS", None)
-            os.environ.pop("PYTHONPATH", None)
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
         data = json.loads(r["stdout"].splitlines()[0])
         env = data["env"]
         for key in ("COLAB_LAB_PASS", "ADMIN_PASS", "PYTHONPATH"):

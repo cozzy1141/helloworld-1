@@ -146,9 +146,14 @@ class UploadStore:
             "created": time.time(),
             "expires": None,
         }
-        _write_private(self.path_for(upload_id), raw)
-        _write_private(self._meta_path(upload_id), json.dumps(
-            meta, ensure_ascii=False, indent=2).encode())
+        try:
+            _write_private(self.path_for(upload_id), raw)
+            _write_private(self._meta_path(upload_id), json.dumps(
+                meta, ensure_ascii=False, indent=2).encode())
+        except Exception:
+            # 半写成的目录没有 meta.json，list/gc 看不见；直接清掉。
+            shutil.rmtree(target, ignore_errors=True)
+            raise
         return meta
 
     def list(self, limit: int = 50) -> list[dict[str, Any]]:

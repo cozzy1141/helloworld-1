@@ -12,6 +12,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -70,6 +71,29 @@ class VaultTest(unittest.TestCase):
         self.assertFalse(self.v.delete("x"))
         self.assertEqual(self.v.names(), [])
 
+    def test_concurrent_puts_do_not_lose_entries(self):
+        """load-modify-save 必须串行；否则两个账号同时写会丢一个。"""
+        n = 8
+        barrier = threading.Barrier(n)
+        errors = []
+
+        def worker(i):
+            try:
+                barrier.wait(5)
+                self.v.put(f"k{i}", {"i": i})
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.v.names(), [f"k{i}" for i in range(n)])
+        for i in range(n):
+            self.assertEqual(self.v.get(f"k{i}"), {"i": i})
+
     # —— 失败路径：这是重点 ——
 
     def test_wrong_key_fails_closed(self):
@@ -109,17 +133,26 @@ class VaultTest(unittest.TestCase):
     # —— 换密钥 ——
 
     def test_rotate_preserves_values_and_changes_key(self):
-        self.v.put("a", {"token": "t1"})
+        self.v.put("a", {"token": "t1"}, {"account": "a@example.com"})
         self.v.put("b", {"token": "t2"})
         old_key = self.key_path.read_bytes()
         old_ct = json.loads(self.vault_path.read_text())["entries"]["a"]["ct"]
+        old_created = json.loads(self.vault_path.read_text())["entries"]["a"]["created"]
 
         self.assertEqual(self.v.rotate(), 2)
 
         self.assertNotEqual(self.key_path.read_bytes(), old_key)
         self.assertEqual(self.v.get("a"), {"token": "t1"})
         self.assertEqual(self.v.get("b"), {"token": "t2"})
-        self.assertNotEqual(json.loads(self.vault_path.read_text())["entries"]["a"]["ct"], old_ct)
+        doc = json.loads(self.vault_path.read_text())
+        self.assertNotEqual(doc["entries"]["a"]["ct"], old_ct)
+        self.assertEqual(doc["entries"]["a"]["meta"].get("account"), "a@example.com",
+                         "rotate 不能丢掉 Cloudflare account_id / 账号标签等 meta")
+        self.assertEqual(doc["entries"]["a"]["created"], old_created)
+        for p in (self.key_path.with_name(self.key_path.name + ".rotate.bak"),
+                  self.vault_path.with_name(self.vault_path.name + ".rotate.bak")):
+            self.assertTrue(p.exists(), f"旋转前必须留备份：{p}")
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
 
     def test_rotate_refuses_when_an_entry_is_broken(self):
         """半个仓库解不开时拒绝换密钥，避免把坏状态固化。"""

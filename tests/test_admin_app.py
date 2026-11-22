@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -142,9 +143,18 @@ class AdminHTTPTest(unittest.TestCase):
 
     def test_logout_invalidates_cookie(self):
         self.login()
-        code, _ = self.req("POST", "/api/logout")
-        self.assertEqual(code, 200)
-        self.cookie = None  # 服务端下发 Max-Age=0，客户端行为即丢弃
+        old_cookie = self.cookie
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("POST", "/api/logout",
+                     headers={"Cookie": old_cookie, aa.CSRF_HEADER: "1"})
+        resp = conn.getresponse()
+        resp.read()
+        set_cookie = resp.getheader("Set-Cookie") or ""
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertIn("Max-Age=0", set_cookie, "登出响应必须清掉 Cookie")
+        # 旧 Cookie 本身必须被服务端吊销，而不只是靠客户端丢弃。
+        self.cookie = old_cookie
         code, _ = self.req("GET", "/api/overview")
         self.assertEqual(code, 401)
 
@@ -254,6 +264,14 @@ class AdminHTTPTest(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("白名单", data["error"])
 
+    def test_non_string_script_is_400_not_500(self):
+        self.login()
+        for source in ({"kind": "script", "script": {"a": 1}},
+                       {"kind": "script", "script": ["x"]}):
+            code, data = self.req("POST", "/api/jobs", {"source": source})
+            self.assertEqual(code, 400, data)
+            self.assertNotEqual(data.get("error_code"), "internal")
+
     def test_rejects_bad_argv_and_out_override(self):
         self.login()
         for argv in (["--out", "/tmp/x"], ["; rm -rf /"], ["$(id)"], ["--size", "1;id"]):
@@ -310,7 +328,13 @@ class AdminHTTPTest(unittest.TestCase):
         hdrs = {k.lower(): v for k, v in resp.getheaders()}
         conn.close()
         csp = hdrs["content-security-policy"]
-        nonce = csp.split("script-src nonce-")[1].split(";")[0]
+        m = re.search(r"script-src 'nonce-([^']+)'", csp)
+        self.assertIsNotNone(
+            m, "CSP 的 nonce 必须带单引号（'nonce-xxx'）；裸 nonce-xxx 浏览器不认，内联脚本会被拦掉")
+        nonce = m.group(1)
+        self.assertIn(f"style-src 'nonce-{nonce}'", csp, "style-src 的 nonce 同样必须带单引号")
+        self.assertIn("style-src-attr 'unsafe-inline'", csp,
+                      "页面用 style=\"...\" 属性，CSP3 下必须单独放行 style-src-attr")
         self.assertIn(f'<script nonce="{nonce}">', body, "CSP nonce 必须真的挂在 script 上，否则页面会白屏")
         self.assertIn(f'<style nonce="{nonce}">', body)
         self.assertEqual(hdrs["x-frame-options"], "DENY")
@@ -346,6 +370,20 @@ class AdminHTTPTest(unittest.TestCase):
         conn.close()
         self.assertEqual(resp.status, 413)
 
+    def test_transfer_encoding_rejected(self):
+        """chunked 请求体不能被当成 0 长度；否则残留 chunk 会污染下一条请求。"""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.putrequest("POST", "/api/login")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.putheader("Content-Type", "application/json")
+        conn.endheaders()
+        conn.send(b"2\r\n{}\r\n0\r\n\r\n")
+        resp = conn.getresponse()
+        body = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(body["error_code"], "unsupported_transfer_encoding")
+
     def test_trust_proxy_uses_cf_ip_for_lockout(self):
         self.httpd.RequestHandlerClass.trust_proxy = True
         for _ in range(aa.LOGIN_MAX_FAILS):
@@ -354,6 +392,43 @@ class AdminHTTPTest(unittest.TestCase):
         self.assertEqual(code, 429, "同一真实 IP 反复失败必须被锁")
         code, _ = self.req("POST", "/api/login", {"password": PASSWORD}, headers_ip="198.51.100.9")
         self.assertEqual(code, 200, "另一个真实 IP 不该被连坐（拿不到 CF 头就都是 127.0.0.1，那样会一起锁死）")
+
+    def test_login_attempt_reservation_is_atomic(self):
+        """并发请求不能同时挤过 login_allowed；名额必须在校验前原子占用。"""
+        n = 20
+        barrier = threading.Barrier(n)
+        results: list[bool] = []
+
+        def worker():
+            barrier.wait(5)
+            results.append(self.app.login_allowed("192.0.2.55"))
+
+        threads = [threading.Thread(target=worker) for _ in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(sum(results), aa.LOGIN_MAX_FAILS,
+                         f"最多只应有 {aa.LOGIN_MAX_FAILS} 个并发尝试被放行：{results}")
+
+    def test_method_not_allowed_does_not_leak_pending_cookie(self):
+        self.login()
+        issued = int(time.time()) - aa.SESSION_IDLE_S // 2
+        expires = int(time.time()) + 3600
+        old = f"{issued}.{expires}.{self.app.auth._sign(issued, expires)}"
+        cookie = f"{aa.SESSION_COOKIE}={old}"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/api/overview", headers={"Cookie": cookie})
+        resp = conn.getresponse()
+        resp.read()
+        self.assertIsNotNone(resp.getheader("Set-Cookie"), "前提：GET 触发了续期")
+        conn.request("PUT", "/api/overview", headers={"Cookie": cookie})
+        resp2 = conn.getresponse()
+        resp2.read()
+        self.assertEqual(resp2.status, 405)
+        self.assertIsNone(resp2.getheader("Set-Cookie"),
+                          "405 不能把上一条请求的续期 Cookie 再发一次")
+        conn.close()
 
     def test_idle_session_rejected(self):
         self.login()
@@ -379,6 +454,24 @@ class AdminHTTPTest(unittest.TestCase):
         self.assertEqual(resp.status, 200)
         self.assertIn(f"Max-Age={aa.SESSION_TTL_S}", new_cookie or "")
         self.assertNotEqual(new_cookie.split(";")[0].split("=")[1], old, "活动中的会话应滑动续期")
+
+    def test_logout_revokes_renewed_cookie_family(self):
+        self.login()
+        issued = int(time.time()) - aa.SESSION_IDLE_S // 2
+        expires = int(time.time()) + 3600
+        old = f"{issued}.{expires}.{self.app.auth._sign(issued, expires)}"
+        renewed = self.app.auth.renew(old)
+        self.assertEqual(self.app.auth.check(old), "ok")
+        self.app.auth.revoke(renewed)
+        self.assertIn(self.app.auth.check(old), ("revoked", "bad"),
+                      "登出必须撤销同一会话续期前的副本，而不只是当前 Cookie 字符串")
+
+    def test_logout_revocation_survives_process_restart(self):
+        cookie = self.app.auth.issue()
+        self.app.auth.revoke(cookie)
+        fresh = aa.Auth(self.vault)  # 模拟 admin 重启后新建 Auth
+        self.assertEqual(fresh.check(cookie), "bad",
+                         "登出后轮换签名密钥，旧 Cookie 在重启后也必须失效")
 
     def test_short_password_rejected(self):
         with self.assertRaises(ValueError):

@@ -63,16 +63,21 @@ def run_code(token: str, code: str, accelerator: str = "T4", timeout: int = 900,
     from mcp_server_colab_exec import colab_runtime as cr
 
     assignment = cr.allocate_runtime(token, accelerator)
-    stop = cr.start_keepalive(token, assignment["endpoint"])
+    stop = None
     try:
+        stop = cr.start_keepalive(token, assignment["endpoint"])
         kernel_id = cr.create_session(assignment["proxy_url"], assignment["proxy_token"])
         stdout, stderr, exit_code = cr.execute_code(
             assignment["proxy_url"], assignment["proxy_token"], kernel_id, code,
             timeout=timeout, access_token=token, endpoint=assignment["endpoint"],
         )
     finally:
-        stop.set()
-        cr.unassign_runtime(token, assignment["endpoint"])
+        if stop is not None:
+            stop.set()
+        try:
+            cr.unassign_runtime(token, assignment["endpoint"])
+        except Exception:  # noqa: BLE001 — 释放失败不能掩盖真实执行结果
+            pass
     return {
         "stdout": stdout or "",
         "stderr": stderr or "",

@@ -1,0 +1,433 @@
+# 租约热轮转（lease hot rotation）
+
+> 目标：多个 Colab 账号接力，始终有一个 **已验证可用** 的执行端在接流量；
+> 当前租约临期时，提前拉起下一个账号，排空/迁移后切换，避免 bootstrap 空窗。
+>
+> 本文是设计 + 实施计划。决策层已经落地：`harness/rotation.py` +
+> `tests/test_rotation.py`（27 项离线测试）。集成层（admin 线程、bridge
+> draining、会话迁移）按下面的阶段推进。
+
+## 0. 范围与非目标
+
+**做：**
+
+- 1 active + 1 warm 的账号接力；可扩展到 C active + 1 warm。
+- exec（一次性任务）的排空与切换。
+- 账号 24h/7d 滚动软预算、失败退避、配额反馈。
+- 每个账号独立的 backend 名/端口，relay 同时挂载。
+- Phase 2：pi 会话的 checkpoint + 冷恢复（不是进程热迁移）。
+
+**不做/做不到：**
+
+- 进程级热迁移：Colab runtime 里的 `bridge serve` / pi 进程不能跨机器搬。
+  resume token 是 serve 进程内状态（`internal/server/session.go:812`），
+  跨 backend 必然失效。
+- claude 会话：`codeg-server` 在控制面本地，不在 Colab 上，不参与轮转。
+- 零中断：pi 会话在回合边界可以做到秒级暂停；未完成回合会丢。
+
+## 1. 现状盘点
+
+### 已有（本工作区）
+
+| 能力 | 位置 |
+|---|---|
+| 多账号元数据 + 凭据 | `state.json` 的 `accounts`、vault 的 `colab/account/<slug>` |
+| 一账号一 lease、TTL 监控、restore | `harness/executor_lease.py` |
+| 账号选择语义（停用/冷却/30s 间隔/指数退避） | `harness/scheduler.py:eligibility/rank` |
+| 公开租约状态发布 | `LeaseConfig.state_file` + `_publish()` |
+| runtime 元数据自报 | bootstrap 的 `BRIDGE_RUNTIME_*` / `BRIDGE_LEASE_EXPIRES_AT` |
+| relay 多 backend | `bridge relay -backend name=:port`（可重复） |
+| 执行端断线重连 | `bridge serve` 指数退避，封顶 30s |
+| Colab 租约感知调度 | `internal/sched/colab.go`：准入/排空/保留槽位/失败冷却 |
+| 维护命令 | `bridge sched colab` / `drain` / `resume` |
+| 稳定入口代理 | `harness/colab_proxy.py`（方案 A，本文 §2.1） |
+
+### 缺口
+
+| 缺口 | 影响 |
+|---|---|
+| `LeaseManager` 只有全局 `cfg.name` | 多账号会撞 backend 名 |
+| 没有 per-lease `role` / `draining` | 无法表达 active/warm/排空 |
+| 没有 RotationController | 不会自动提前拉起/切换 |
+| 公开租约文件只有一个 `backend` | warm 和 active 需要按角色映射 |
+| 没有会话迁移 | 轮转只能覆盖 exec-only |
+
+## 2. 拓扑与命名
+
+```text
+admin (:8790, cron)
+  ├─ RotationController ── plan() ──► LeaseManager.create/stop
+  ├─ UsageLedger (24h/7d hour buckets)
+  ├─ publish colab-lease.json
+  └─ write colab-proxy.json (target / generation)
+
+Colab A ─ bridge serve -name colab-a ─┐
+Colab B ─ bridge serve -name colab-b ─┼─► relay :18881
+                                      │    -backend colab-a=127.0.0.1:19002
+                                      │    -backend colab-b=127.0.0.1:19003
+                                      │    -backend colab-c=127.0.0.1:19004 (预留)
+                                      ▼
+                            colab_proxy 127.0.0.1:19000
+                                      ▲
+control plane shim ─ backends.json ───┘
+  colab: url=http://127.0.0.1:19000, kind=colab,
+         session=true, exec=true, agents=["pi"]
+```
+
+约定：
+
+- 账号 slug → backend 名固定映射：`primary → colab-a`、`<second> → colab-b`。
+- lease 的 `name` **必须等于** backend 名；notebook hash 用
+  `bridge-lease:<account>:<name>`，天然隔离。
+- relay 的 `-backend` 列表启动时固定。新增 backend 名需要重启 relay；现有
+  agent 会自动重连（`bridge serve` 有重连循环）。
+- 不要用同名热备：同名注册会顶掉旧隧道并 RST 所有流
+  （`internal/relay/relay.go:176-185`）。
+
+## 2.1 方案 A：稳定入口代理（已选）
+
+保留 relay 的 per-account backend 名/端口，新增一个稳定的本地 TCP 入口
+`127.0.0.1:19000`。`backends.json` 只指向这个入口：
+
+```text
+bridge shim ── backends.json colab=http://127.0.0.1:19000 ──┐
+                                                              ▼
+                                                    colab_proxy (:19000)
+                                                      │ 新连接按 control.target
+                                                      ├─► 127.0.0.1:19002 (colab-a)
+                                                      ├─► 127.0.0.1:19003 (colab-b)
+                                                      └─► 127.0.0.1:19004 (colab-c)
+```
+
+- bridge 的 URL、健康检查、租约视图都不随账号变化；
+- relay 仍然两个/三个名字同时在线，warm standby 成立；
+- 代理只做原始 TCP 透传，**不解析 HTTP/WebSocket/HMAC，不持有 token**；
+- 已有连接钉在切换时的上游，只有新连接走新 target。
+
+### 控制接口
+
+`~/.local/state/colab-lab/colab-proxy.json`（RotationController 原子写）：
+
+```json
+{"target":"colab-b","generation":7,"updated":1795300000.0}
+```
+
+`~/.local/state/colab-lab/colab-proxy-status.json`（代理写）：
+
+```json
+{
+  "version": 1, "target": "colab-b", "generation": 7,
+  "applied_at": 1795300000.1,
+  "connections": {"colab-a": 1, "colab-b": 2},
+  "updated": 1795300001.2
+}
+```
+
+### 交接顺序（带代理）
+
+1. warm READY；
+2. controller 写 `control.target = 新 relay name`，`generation+1`；
+3. 等 `status.generation == control.generation`（确认**新连接**已切到新上游）；
+4. 把公开租约视图切到新 lease（bridge 的准入按新 lease 计算）；
+5. 等 `status.connections[旧 relay] == 0` 或 `drain_timeout_s`；
+6. `StopLease(旧)`。
+
+第 4 步之后新连接已经在新后端，旧连接仍钉在旧上游；第 5 步就是真正的排空
+窗口。代理直接知道还有多少条连接，比纯时间口径更准确。
+
+注意：`connections` 里可能包含 bridge HTTP client 的 idle keep-alive 连接，
+它不会立刻消失（client 的 IdleConnTimeout 约 90s）。所以连接数只作为“提前
+结束排空”的信号，**仍以 `drain_timeout_s` 为硬兜底**。
+
+### bridge 侧租约视图
+
+`colab-lease.json` 的 `backend` 必须是 **bridge 可见的 backend 名**（`colab`），
+不是 relay 名。publisher 规则建议：
+
+- active lease → `backend="colab"`；
+- warm lease → `backend="colab-b"`（bridge 没配置这个名字，会忽略），
+  或干脆不发布 warm；
+- 可选加 `relay="colab-a"` 只用于排障，bridge 会忽略未知字段。
+
+这样 `internal/sched/colab.go` 的 `LeaseFor("colab", runtimeID)` 始终拿到
+当前 active 的租约，不会因为 warm 更新而提前按新租约准入。
+
+### 代理失效模式
+
+| 场景 | 行为 |
+|---|---|
+| 代理进程挂了 | bridge 连 `:19000` 失败 → colab 不可用，回落 local/agent；keepalive 每分钟拉起 |
+| control 缺失/损坏 | 保持上一个有效 target，写日志；不会发给未知上游 |
+| control 指向不存在的 upstream | 同上，保持上一个 target |
+| 上游端口拒绝 | 新连接失败；bridge 健康探测判不可用，不会自动切到临期账号 |
+
+代理是新增的 SPOF；Phase 1 用 cron keepalive + 监控兜底，后续可把同样的逻辑
+折进 relay/bridge 二进制，去掉独立进程。
+
+## 3. 配置与状态
+
+### 3.1 `~/.config/colab-lab/rotation.json`
+
+```json
+{
+  "enabled": false,
+  "lead_s": 900,
+  "window_s": 21600,
+  "drain_timeout_s": 300,
+  "unassign_after_s": 900,
+  "min_interval_s": 30,
+  "min_window_s": 1800,
+  "accounts": {
+    "primary": {
+      "backend": "colab-a", "port": 19002,
+      "max_hours_24h": 4, "max_hours_7d": 20, "max_starts_24h": 3
+    },
+    "second": {
+      "backend": "colab-b", "port": 19003,
+      "max_hours_24h": 4, "max_hours_7d": 20, "max_starts_24h": 3
+    }
+  }
+}
+```
+
+`enabled` 默认 **false**：先 dry-run 观察 plan，再打开。
+
+### 3.2 lease 记录新增字段
+
+```json
+{
+  "name": "colab-b",
+  "role": "warm",              // active | warm
+  "draining": false,
+  "draining_since": null,
+  "unassigned": false
+}
+```
+
+### 3.3 `state.json` 的 `rotation`
+
+```json
+"rotation": {
+  "usage": {
+    "primary": {"buckets": {"495000": 3600.0}, "starts": [1795300000.0]}
+  },
+  "failures": {
+    "primary": {"consecutive_failures": 0, "cooldown_until": 0}
+  }
+}
+```
+
+用量账本按“runtime 实际存活时长”记账，**包括 warm-up 和 stop 后未 unassign
+的时间**；Google 配额不透明，预算只是软约束。
+
+## 4. 状态机
+
+```text
+HEALTHY ──remaining <= lead_s──► PROVISIONING (create warm)
+PROVISIONING ──warm active──► DRAINING (MarkDraining)
+DRAINING ──sessions==0 或 drain_timeout──► HANDOFF
+HANDOFF ──Promote(warm) + Stop(old)──► HEALTHY (new active)
+DRAINING ──warm failed──► HEALTHY + ClearDraining + 重试
+ACTIVE lost ──warm ready──► HANDOFF；否则 EMERGENCY_PROVISION
+没有可用账号 ──► DEGRADED（告警；继续用当前直到 TTL）
+```
+
+**硬不变量：warm 不是 active（READY）之前，绝不 MarkDraining / Stop 旧 lease。**
+
+### 时间线（示例：A 06:28 到期，lead 15m）
+
+| 时间 | 动作 |
+|---|---|
+| 06:13 | 计划 `CreateLease(second, colab-b, role=warm)`，bootstrap |
+| 06:16 | warm active；bridge 把 `colab-a` 标 draining |
+| 06:16–06:21 | 新会话/exec 不再进 A；等在跑任务排空（或 300s 超时） |
+| 06:21 | `Promote(colab-b)` → `Stop(colab-a)` → B 成为 active |
+| 06:21+15m | 按 `unassign_after_s` 释放 A 的 runtime（可配） |
+
+## 5. 决策层（已实现）
+
+`harness/rotation.py` 是纯函数：输入 `now + accounts + leases`，输出 Action 列表。
+
+```python
+plan = rotation.plan(now, cfg, accounts, leases,
+                     active_sessions=None)  # None = 只按时间排空
+```
+
+Action：
+
+| Action | 执行者 |
+|---|---|
+| `CreateLease(account, backend, ttl_s, role)` | `LeaseManager.create` |
+| `MarkDraining(lease_id, backend)` | lease 记录 + publish |
+| `ClearDraining(backend)` | lease 记录 + publish |
+| `Promote(lease_id, backend)` | role 改写 + affinity（Phase 2） |
+| `StopLease(lease_id)` | `LeaseManager.stop` |
+| `UnassignLease(lease_id)` | `unassign_runtime` |
+| `Alert(kind, msg)` | audit + 日志/告警 |
+
+关键规则：
+
+- 账号过滤：停用 / 冷却 / 最小间隔 / 24h 启动次数 / 24h-7d 预算；
+- 预算换算：`granted = min(window, 24h 剩余, 7d 剩余) - lead`，
+  `ttl = granted + lead`；`granted < min_window(30m)` 直接跳过该号；
+- 排除当前 active 账号；失败少的优先，其次 LRU；
+- 临期且没有 warm 才创建，避免长期占两个 runtime；
+- 后继失败：取消 draining，继续用当前，下一 tick 换号重试。
+
+## 6. LeaseManager 最小改动
+
+1. `create(account, *, name=None, role=ROLE_ACTIVE, ttl_s=None)`：
+   - `name = name or cfg.name`；
+   - 同一 `name` 只允许一个 holding lease；
+   - `rec["name"] / rec["role"] / rec["draining"]` 落 state；
+   - `_nbh(account, name)`；bootstrap/kill/probe 用
+     `dataclasses.replace(cfg, name=name)` 生成的 per-lease 配置。
+2. `_publish()`：每行用 `rec["name"]` 作为 `backend`，并带
+   `role/draining/draining_since`。**不能再用全局 `state_backend`。**
+3. `_bootstrap/_recover/_stop_worker`：从记录里取 `name`，不要用 `cfg.name`。
+4. `mark_draining(id)` / `clear_draining(id)` / `promote(id)`。
+5. `unassign(id)`：与 `stop` 解耦，供 `UnassignLease` 调用；失败只记日志。
+
+## 7. bridge 侧契约（待实现）
+
+### 7.1 读取租约状态
+
+- 文件：`~/.config/bridge/colab-lease.json`（admin `--lease-state-file`）。
+- bridge 用 `BRIDGE_COLAB_LEASE` 覆盖路径。
+- 读取失败/文件不存在 → 退回当前行为，**绝不能让会话起不来**。
+- 按 mtime 缓存，每 5–10s 最多读一次。
+
+Schema：
+
+```json
+{
+  "version": 1,
+  "updated": 1795300000,
+  "leases": [
+    {"backend": "colab-a", "account": "primary", "id": "61bc...",
+     "status": "active", "role": "active", "draining": false,
+     "accelerator": "CPU", "endpoint": "...",
+     "expires_at": 1795320000, "started": 1795290000, "updated": 1795300000}
+  ]
+}
+```
+
+### 7.2 调度器
+
+- `sched.Candidate` 增加 `Draining bool`、`LeaseExpiresAt int64`。
+- `buildSchedCandidates` 按 backend 名匹配 lease；draining 或
+  `expires_at - now <= drain_lead` 的后端只允许**继续已有会话**，不再接新
+  会话/新 exec。
+- `bridge status` / dash 展示 lease 到期时间与 draining。
+- backends.json 只保留一个 `colab`，URL 指向代理 `:19000`。
+
+### 7.3 Phase 1 的排空口径
+
+- 控制器 `MarkDraining` 后，bridge 不再把新工作放到该后端；
+- 控制器按 `drain_timeout_s` 等待，然后 `StopLease`；
+- 在跑 exec 若超时未结束，bridge 侧按现有超时/失败语义处理；
+- 不依赖控制面去查询 inflight 数（Phase 1 先用时间口径）。
+
+## 8. Phase 2：pi 会话迁移
+
+独立于轮转控制器，但必须在打开 `session:true` 的轮转前完成：
+
+1. 周期 checkpoint（2–5 min）：pull pi transcript + workspace；
+2. 回合边界：等 idle 或 `drain_timeout`，最多丢一个未完成回合；
+3. 新后端 push transcript + `pi --resume <session-id>` / `session/load`；
+4. 用 `BRIDGE_FORCE_BACKEND=colab-b` 重启 shim，或给 sessionclient 加
+   migrate 控制命令；
+5. 改 affinity `sid:<id> → colab-b`；
+6. 已知坑：
+   - 用 `session/load`（带历史回放），不要用不带 replay 的 `session/resume`
+     （Codeg 0.47 会等 60s 超时）；
+   - 所有同步子进程 `stdin=DEVNULL`，避免 transcript-sync 吃掉 ACP 帧。
+
+## 9. 失败矩阵
+
+| 场景 | 决策 |
+|---|---|
+| warm bootstrap 失败 | 不 drain 当前；失败号退避；下一 tick 换号 |
+| warm 一直不 READY | 继续用当前直到 TTL；告警 |
+| active 提前丢失 | 有 warm 立即 Promote；否则 emergency create（排除原账号） |
+| draining 中 warm 失败 | ClearDraining，继续用当前，重新选号 |
+| 无可用账号 | DEGRADED + 告警；不要重试到 412 |
+| unassign 404 | 记日志，不重试；等 Google 回收 |
+| Colab 回收 active | 决策层只能看到 `lost`；需补周期 probe（Phase 1.5） |
+
+## 10. 账号接入（需要）
+
+热轮转至少需要 **2 个账号**；建议 3 个（A/B 轮转 + C 灰度/回滚）。
+
+1. 在 admin UI 用 OAuth 添加第二个账号；或导入：
+   ```bash
+   python3 harness/cred.py put colab/account/second --from-file authorized_user.json
+   ```
+   并确保 `state.json` 的 `accounts` 有 `second`。
+2. 在 `rotation.json` 里映射：`second → colab-b`。
+3. relay keepalive 增加 `colab-b`/`colab-c` 并重启。**环境变量名必须和
+   keepalive 的漂移检查一致**（`RELAY_TOKEN`），否则 systemd 里的旧值会让
+   执行端注册一直 401：
+   ```bash
+   RELAY_TOKEN="$(cat ~/.config/bridge/colab.token)" \
+   /usr/local/bin/bridge relay -listen 127.0.0.1:18881 \
+     -backend colab-a=127.0.0.1:19002 \
+     -backend colab-b=127.0.0.1:19003 \
+     -backend colab-c=127.0.0.1:19004 \
+     -token-env RELAY_TOKEN
+   ```
+   现有 agent 会在 ≤30s 内重连。`harness/keepalive.sh` 重启 relay 时默认只有
+   `colab=127.0.0.1:19002`；要让它保留多 backend，把同样三行写进
+   `~/.config/colab-lab/relay-backends`（每行 `name=host:port`），或用
+   `RELAY_BACKENDS='colab-a=... colab-b=...'` 覆盖。否则 relay 崩溃一次后，
+   `colab-b`/`colab-c` 会永久消失。
+4. 启动稳定入口代理（先默认 `colab-a`）：
+   ```bash
+   python3 harness/colab_proxy.py --listen 127.0.0.1:19000 \
+     --control ~/.local/state/colab-lab/colab-proxy.json \
+     --status  ~/.local/state/colab-lab/colab-proxy-status.json \
+     --upstream colab-a=127.0.0.1:19002 \
+     --upstream colab-b=127.0.0.1:19003 \
+     --upstream colab-c=127.0.0.1:19004 \
+     --default-target colab-a
+   ```
+   用 `harness/colab-proxy-keepalive.sh` 交给 cron 守护。
+5. `backends.json` 的 `colab.url` 改为 `http://127.0.0.1:19000`
+   （name/kind/token 不变）。若使用 bridge 的 `executor apply` 管理该文件，
+   注意它可能把 URL 重写回 `127.0.0.1:19002`；改完先用
+   `bridge status` 确认实际指向代理端口，再打开轮转。
+6. 先关闭轮转，手动创建一个 `second` lease，验证：
+   ```bash
+   bridge exec -backend colab -cwd /content -- nproc   # 经代理到 colab-b
+   bridge sched colab                                  # lease=active
+   ```
+7. 打开 `rotation.enabled=true`。
+
+## 11. 测试与上线
+
+- 离线：`python3 -m unittest tests.test_rotation`（27 项，已通过）。
+- 代理：`python3 -m unittest tests.test_colab_proxy`（10 项，已通过：
+  切换只影响新连接、缺失/非法 control、启动应用 control、状态文件、stop 断连）。
+- 集成：假 LeaseManager 验证 Action → create/stop 调用、状态落盘、幂等。
+- dry-run：`enabled=false`，每 tick 只记录 plan，不动 lease。
+- Phase 1：2 账号、exec-only；手动 `rotate_now` 测空窗与排空。
+- Phase 2：手动迁移一条 pi 会话，再自动化。
+- 指标：`remaining`、`warm_ready_age`、`handoff_s`、`migrated/failed`、
+  每账号 24h/7d 小时数、412/429 次数。
+
+## 12. 回滚
+
+1. `rotation.enabled=false`（热生效），保留现有 lease；
+2. 若有 warm，手动 stop；
+3. 恢复 relay/backends/crontab 备份；
+4. 当前 production lease `7c2bc28a63b0`（或当时的 active lease）在 Phase 1
+   验证前不要动。
+
+## 13. 风险
+
+- **Colab ToS / 公平使用**：多账号轮转规避配额很可能违反条款，账号可能被封；
+  这不是长期方案。
+- 配额不透明：预算/24h-7d 只是经验值，必须靠 412/429 反馈修正。
+- 会话迁移复杂度远高于租约轮转；Phase 1 先做 exec-only。
+- 并发编辑：`executor_lease.py` / `admin_app.py` 目前有其他改动在进行，
+  集成前先对齐，避免覆盖。

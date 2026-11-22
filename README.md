@@ -169,6 +169,10 @@ harness/bridge_executor_keepalive.sh          # cron 每分钟；flock + pidfile
 provider 自己写 `~/.local/state/colab-lab/bridge-executor/provider.pid`（不是包装 shell 的 `$!`），
 日志在同目录 `provider.log` / `provider.out`。
 
+> **一个账号同一时间只能有一个消费者**。上面的 GPU provider（`bridge_executor.py`）
+> 和下面的 CPU 执行端租约（`executor_lease.py`）都会占该账号唯一的 runtime 槽位；
+> 两者同时跑会互相 `unassign`。切到 CPU lease 前先停掉 provider 及其 cron。
+
 验收（2026-11-21，Tesla T4）：
 
 ```bash
@@ -201,11 +205,16 @@ provider 自己写 `~/.local/state/colab-lab/bridge-executor/provider.pid`（不
 
 ```bash
 python3 -m unittest discover -s tests -v
-# 111 项：凭证库 14（密钥错/密文篡改/改名/换密钥/口令模式）
-#        调度 16（退避封顶/占用/最小间隔/轮转/排序/状态持久化）
-#        后台 26（未登录/限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码
-#                + CSP nonce/413/HSTS/空闲过期/滑动续期/按真实 IP 限速/审计/口令下限）
+# 212 项（2026-11-22 审计后）：凭证库 15（密钥错/密文篡改/改名/换密钥/并发写/口令模式）
+#        调度 21（退避封顶/占用/最小间隔/轮转/排序/状态持久化/坏 state 隔离）
+#        后台 32（未登录/限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码
+#                + CSP/413/HSTS/空闲过期/滑动续期/按真实 IP 限速/审计/口令下限）
 #        上传 12（文件名校验/权限/大小边界/TTL+预算 GC/sha256）
 #        CPU 19（rc/异常/语法错/超时杀进程组/产物/截断/rlimit/环境隔离/abort）
-#        扩展后台 24（上传 API/CPU 绝不取 token/双队列并发上限/取消/产物/错误码/UI 标记）
+#        扩展后台 25（上传 API/CPU 绝不取 token/双队列并发上限/取消/产物/错误码/UI 标记）
+#        执行端租约 32（并发创建/stop-bootstrap 竞态/recover/分页发布/强制释放）
+#        稳定代理 10（切换只影响新连接/坏 control/旧 generation/状态文件）
+#        热轮转 27（预算/排空/后继失败/terminal active/用量窗口）
+#        Cloudflare 7（ingress 合并/失败关闭/自定义 bridge host）
+#        租约 HTTP 12（鉴权/CSRF/二进制下载/账户占用冲突/token 重读）
 ```
