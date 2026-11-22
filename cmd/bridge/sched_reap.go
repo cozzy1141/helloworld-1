@@ -28,17 +28,30 @@ type reapLogLine struct {
 func cmdSchedReap(args []string) {
 	// 先手工扫出 -config，再按策略值定义其余 flag 的默认值。
 	cfgPath := sched.DefaultPath()
+	explicitCfg := false
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "-config" || args[i] == "--config":
 			if i+1 < len(args) {
 				cfgPath = args[i+1]
+				explicitCfg = true
 				i++
 			}
 		case strings.HasPrefix(args[i], "-config="):
 			cfgPath = strings.TrimPrefix(args[i], "-config=")
+			explicitCfg = true
 		case strings.HasPrefix(args[i], "--config="):
 			cfgPath = strings.TrimPrefix(args[i], "--config=")
+			explicitCfg = true
+		}
+	}
+	// 显式指定的策略文件不存在时必须拒绝：LoadPolicy 把“文件不存在”当成
+	// 默认策略，而默认 reap 是 enabled+enforce，一个路径打错就可能按默认
+	// 阈值杀进程。只有“没显式指定、走默认路径”时才允许缺省。
+	if explicitCfg {
+		if _, err := os.Stat(cfgPath); err != nil {
+			fmt.Fprintf(os.Stderr, "sched reap: 显式策略文件 %s 不可用：%v（拒绝执行回收）\n", cfgPath, err)
+			os.Exit(1)
 		}
 	}
 	policy, perr := sched.LoadPolicy(cfgPath)

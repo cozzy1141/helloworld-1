@@ -228,6 +228,19 @@ func (c Candidate) IsColab() bool {
 // 设计原则：**只拒绝新会话，不驱逐正在跑的会话**。临期/排空时已有会话
 // 继续跑完；shim 的 affinity 会把它留在原地，直到进程自然退出。
 func (m *Manager) ColabAdmission(c Candidate, now time.Time) ColabAdmission {
+	return m.colabAdmission(c, now, true)
+}
+
+// ColabExecAdmission 是一次性任务（bridge exec / acp-remote）的准入。
+//
+// 与会话准入共用租约/排空/冷却/内存/负载约束，但**不检查会话保留槽位**：
+// reserve_slots 保护的是“断线后还能接续”的会话位，一次性任务只占用 exec
+// 槽位，用会话余量去拒绝它会让两槽 runtime 在 0 会话时也接不了 exec。
+func (m *Manager) ColabExecAdmission(c Candidate, now time.Time) ColabAdmission {
+	return m.colabAdmission(c, now, false)
+}
+
+func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) ColabAdmission {
 	pol := m.Policy.Colab
 	if !c.IsColab() {
 		return ColabAdmission{Admitted: true, RemainingS: -1}
@@ -301,7 +314,7 @@ func (m *Manager) ColabAdmission(c Candidate, now time.Time) ColabAdmission {
 		return reject("colab cooldown: " + shortDuration(health.CooldownUntil-now.Unix()) + " left")
 	}
 
-	if c.MaxSessions > 0 {
+	if sessionSlots && c.MaxSessions > 0 {
 		reserved := pol.Reserved()
 		free := int64(c.MaxSessions) - c.Sessions
 		if free <= int64(reserved) {

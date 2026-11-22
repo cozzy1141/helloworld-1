@@ -17,6 +17,8 @@ var SkipDirs = map[string]struct{}{
 	"node_modules": {}, ".git": {}, "dist": {}, ".next": {}, ".cache": {},
 	"__pycache__": {}, ".venv": {}, "venv": {}, ".mypy_cache": {}, ".pytest_cache": {},
 	".turbo": {}, "target": {}, ".gradle": {},
+	// 本仓库的控制面本地状态/恢复归档：推到执行端既无用又可能含历史 transcript。
+	".recover": {}, "probe-tmp": {}, ".tools": {}, ".offload-test": {}, ".lease-port": {},
 }
 
 // maxExtractFileBytes 是单个解包文件的硬上限。tar 头里的 Size 是攻击者可控的，

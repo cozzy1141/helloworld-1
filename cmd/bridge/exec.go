@@ -8,12 +8,19 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/agentenv"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/pathmap"
+	"github.com/stickland1101/bridge/internal/preflight"
+	"github.com/stickland1101/bridge/internal/procsample"
 	"github.com/stickland1101/bridge/internal/router"
+	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/tasklog"
+	"github.com/stickland1101/bridge/internal/taskqueue"
 )
 
 func cmdExec(args []string) {
@@ -22,13 +29,20 @@ func cmdExec(args []string) {
 	timeout := fs.Int("timeout", 0, "超时秒数，0 表示用服务端默认")
 	cfg := fs.String("config", "", "后端配置文件")
 	backend := fs.String("backend", "", "强制指定后端名")
+	agent := fs.String("agent", "", "按 agent 能力选端并估算内存（pi/claude）")
+	estMB := fs.Int64("est-mb", 0, "远端进程预估常驻内存 MB（0=按 -agent 策略值）")
+	remoteOnly := fs.Bool("remote", false, "只选远端后端（排除 local）")
+	fallback := fs.Bool("fallback", false, "显式 -backend 不可用或 503 时改选其它后端")
+	why := fs.Bool("why", false, "只打印预检结论，不执行")
+	waitMax := fs.Duration("wait", 0, "无可用后端时最多排队等待多久（0=不等待）")
+	queuePriority := fs.Int("queue-priority", 0, "排队优先级（越大越先；同优先级先到先得）")
+	queueDeadline := fs.Duration("queue-deadline", 0, "排队截止时间（从提交起算；0=只用 -wait）")
+	verbose := fs.Bool("v", false, "打印预检/回退过程")
+	trace := fs.String("trace", "", "trace id（默认随机生成，用于把控制面与远端日志对上）")
+	tasks := fs.String("tasks", tasklog.DefaultPath(), "任务历史 JSONL（off=关闭）")
 	fs.Parse(args)
 
 	argv := fs.Args()
-	if len(argv) == 0 {
-		fmt.Fprintln(os.Stderr, "用法: bridge exec [flags] -- <cmd> [args...]")
-		os.Exit(2)
-	}
 	if *cwd == "" {
 		*cwd, _ = os.Getwd()
 	}
@@ -41,55 +55,442 @@ func cmdExec(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 
-	b := pickBackend(rt, ctx, *backend, false)
-	// 本地后端没有 URL，直接在本机执行，保持与远端一致的行为语义。
-	if b.Local {
-		lctx, lcancel := ctx, func() {}
-		if *timeout > 0 {
-			lctx, lcancel = context.WithTimeout(ctx, time.Duration(*timeout)*time.Second)
+	submitAt := time.Now()
+	tlPath := strings.TrimSpace(*tasks)
+	if tlPath == "off" || tlPath == "0" {
+		tlPath = ""
+	}
+	appendTask := func(rec tasklog.Record) {
+		if tlPath != "" {
+			_ = tasklog.Append(tlPath, rec)
 		}
-		defer lcancel()
-		cmd := exec.CommandContext(lctx, argv[0], argv[1:]...)
-		if ca := agentenv.LocalCABundle(); ca != "" {
-			cmd.Env = agentenv.WithCABundleEnv(os.Environ(), ca)
-		}
-		cmd.Dir = localCwd
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		err := cmd.Run()
-		if err == nil {
-			os.Exit(0)
-		}
-		if lctx.Err() == context.DeadlineExceeded {
-			// 与远端 /v1/exec 的 124 对齐，便于脚本统一判断超时。
-			os.Exit(124)
-		}
-		if ee, ok := err.(*exec.ExitError); ok {
-			os.Exit(ee.ExitCode())
-		}
-		fmt.Fprintf(os.Stderr, "bridge exec(local): %v\n", err)
+	}
+	traceID := *trace
+	if traceID == "" {
+		traceID = preflight.NewTraceID()
+	}
+	if *agent == "" {
+		*agent = agentFromArgv(argv)
+	}
+	policy := loadExecPolicy()
+	if *estMB <= 0 && *agent != "" {
+		*estMB = policy.RemoteCost(*agent)
+	}
+	mgr := sched.NewManager(policy, sched.OpenStore(""))
+	opts := preflight.Options{
+		Want: *backend, NeedSession: false, Agent: *agent,
+		EstMB: *estMB, RemoteOnly: *remoteOnly,
+	}
+
+	// 预检 + 候选列表：显式 -backend 先钉住它；-fallback 才允许换端。
+	targets, chosen, err := execTargets(ctx, rt, mgr, opts, *backend, *fallback)
+	if err != nil {
+		appendTask(tasklog.Record{
+			Phase: "end", Trace: traceID, Kind: "exec", Agent: *agent,
+			Cwd: *cwd, EstMB: *estMB, StartedAt: submitAt.UnixMilli(),
+			EndedAt: tasklog.NowMS(), ExitCode: 1, Error: err.Error(),
+		})
+		fmt.Fprintf(os.Stderr, "bridge exec: %v (trace=%s)\n", err, traceID)
 		os.Exit(1)
 	}
-	code, err := client.New(b).Exec(ctx, client.ExecReq{
-		Argv:     argv,
-		Cwd:      *cwd,
-		TimeoutS: *timeout,
-	}, func(ev client.Event) {
+	if *backend != "" && !chosen.OK() && len(targets) > 0 && !*why {
+		fmt.Fprintf(os.Stderr, "[bridge] %s 不可用：%s；回退 %s (trace=%s)\n",
+			*backend, chosen.Rejected[*backend], targets[0].Backend.Name, traceID)
+	}
+
+	// -wait：没有可用目标时进入跨进程 FIFO 队列。只有队首可以跑预检，
+	// 避免多个等待者每 2s 一起抢刚释放的槽位。
+	if len(targets) == 0 && *waitMax > 0 && !*why {
+		reason := chosen.RejectedText()
+		if reason == "" {
+			reason = "没有候选后端"
+		}
+		queue := taskqueue.Open("")
+		waitFor := *waitMax
+		if *queueDeadline > 0 && *queueDeadline < waitFor {
+			waitFor = *queueDeadline
+		}
+		ticket := taskqueue.Ticket{
+			ID: traceID, PID: os.Getpid(), StartTicks: taskqueue.SelfStartTicks(),
+			EstMB: *estMB, Want: *backend, Agent: *agent,
+			Priority: *queuePriority,
+		}
+		if *queueDeadline > 0 {
+			ticket.DeadlineMS = time.Now().Add(*queueDeadline).UnixMilli()
+		}
+		queued := false
+		if _, qerr := queue.Enqueue(ticket); qerr != nil {
+			fmt.Fprintf(os.Stderr, "[bridge] 排队 trace=%s：队列不可用（%v），退化为独立轮询；%s；最多等 %s\n",
+				traceID, qerr, reason, waitFor.String())
+		} else {
+			queued = true
+			fmt.Fprintf(os.Stderr, "[bridge] 排队 trace=%s：%s；最多等 %s（priority=%d）\n",
+				traceID, reason, waitFor.String(), *queuePriority)
+		}
+		deadline := time.Now().Add(waitFor)
+		tick := time.NewTicker(2 * time.Second)
+		defer tick.Stop()
+		lastPos := -2
+		for len(targets) == 0 && time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+			case <-tick.C:
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			if queued {
+				head, pos, total, herr := queue.Head(traceID)
+				if herr != nil {
+					// 票据被回收（损坏重建/PID 判定抖动）：重新入队，保持 ID。
+					if _, e := queue.Enqueue(ticket); e != nil {
+						queued = false
+					}
+					continue
+				}
+				if !head {
+					if pos != lastPos {
+						lastPos = pos
+						fmt.Fprintf(os.Stderr, "[bridge] 排队 trace=%s：前面还有 %d 个（共 %d）\n",
+							traceID, pos, total)
+					}
+					continue
+				}
+				lastPos = -1
+			}
+			targets, chosen, err = execTargets(ctx, rt, mgr, opts, *backend, *fallback)
+			if err != nil {
+				continue
+			}
+			if len(targets) > 0 && queued {
+				_ = queue.Leave(traceID)
+			}
+		}
+		if queued && len(targets) == 0 {
+			_ = queue.Leave(traceID)
+		}
+		if len(targets) > 0 {
+			fmt.Fprintf(os.Stderr, "[bridge] 排队结束 trace=%s：backend=%s reason=%s\n",
+				traceID, targets[0].Backend.Name, targets[0].Reason)
+		}
+	}
+
+	if *why {
+		disp, reason := chosen.Target, chosen.Target.Reason
+		if disp.Backend.Name == "" && len(targets) > 0 {
+			// 显式后端不可用但 -fallback 找到了替代：展示真正会被执行的目标，
+			// 而不是 "backend=- reason=-"。
+			disp = targets[0]
+			reason = "fallback: " + disp.Reason
+		}
+		fmt.Printf("trace=%s backend=%s reason=%s\n", traceID, valueOr(disp.Backend.Name, "-"), valueOr(reason, "-"))
+		if disp.Backend.Name != "" && disp.RemainingS >= 0 {
+			fmt.Printf("lease_remaining_s=%d\n", disp.RemainingS)
+		} else if disp.Lease.ID != "" {
+			fmt.Printf("lease=%s status=%s\n", disp.Lease.ID, disp.Lease.Status)
+		}
+		names := make([]string, 0, len(targets))
+		for _, t := range targets {
+			names = append(names, t.Backend.Name)
+		}
+		fmt.Printf("order=%s\n", strings.Join(names, ","))
+		if rej := chosen.RejectedText(); rej != "" {
+			fmt.Printf("rejected=%s\n", rej)
+		}
+		return
+	}
+
+	if len(argv) == 0 {
+		fmt.Fprintln(os.Stderr, "用法: bridge exec [flags] -- <cmd> [args...]")
+		os.Exit(2)
+	}
+
+	// 从提交开始记一条任务生命周期记录（只记 basename，不记完整 argv）。
+	rec := tasklog.Record{
+		Phase: "start", Trace: traceID, Kind: "exec", Agent: *agent,
+		Cwd: *cwd, EstMB: *estMB, StartedAt: tasklog.NowMS(),
+		QueuedMS: time.Since(submitAt).Milliseconds(),
+	}
+	if len(argv) > 0 {
+		rec.Argv0 = filepath.Base(argv[0])
+	}
+	if len(targets) > 0 {
+		setTaskTarget(&rec, targets[0])
+	}
+	appendTask(rec)
+	endTask := func(code int, errText string, st remoteStats, dur time.Duration) {
+		rec.Phase = "end"
+		rec.EndedAt = tasklog.NowMS()
+		rec.DurMS = dur.Milliseconds()
+		rec.ExitCode = code
+		rec.Error = errText
+		rec.RemotePID = st.PID
+		rec.PeakRSSMB = st.PeakRSSMB
+		rec.Truncated = st.Truncated
+		appendTask(rec)
+	}
+	// startAttempt 在换端时清掉上一跳的错误/进程字段，避免 Read 合并后
+	// 把“上一个后端的失败”挂到最终成功的记录上。
+	startAttempt := func(t preflight.Target, fallbackFrom string) {
+		rec.Phase = "start"
+		rec.FallbackFrom = fallbackFrom
+		setTaskTarget(&rec, t)
+		rec.ExitCode = 0
+		rec.Error = ""
+		rec.ErrorCode = ""
+		rec.RemotePID = 0
+		rec.PeakRSSMB = 0
+		rec.Truncated = false
+		rec.EndedAt = 0
+		rec.DurMS = 0
+		appendTask(rec)
+	}
+
+	if len(targets) == 0 {
+		reason := chosen.RejectedText()
+		if reason == "" {
+			reason = "没有候选后端"
+		}
+		endTask(1, reason, remoteStats{}, time.Since(submitAt))
+		fmt.Fprintf(os.Stderr, "bridge exec: 无可用后端：%s (trace=%s)\n", reason, traceID)
+		os.Exit(1)
+	}
+	if *verbose {
+		fmt.Fprintf(os.Stderr, "[bridge] preflight trace=%s backend=%s reason=%s est_mb=%d\n",
+			traceID, targets[0].Backend.Name, targets[0].Reason, *estMB)
+	}
+
+	prevBackend := ""
+	for i, tgt := range targets {
+		b := tgt.Backend
+		if i > 0 {
+			startAttempt(tgt, prevBackend)
+		}
+		prevBackend = b.Name
+		if b.Local {
+			t0 := time.Now()
+			code := runLocalExec(ctx, argv, localCwd, *timeout, traceID)
+			endTask(code, "", remoteStats{}, time.Since(t0))
+			os.Exit(code)
+		}
+		c := client.New(b)
+		t0 := time.Now()
+		code, werr, wrote, st := execRemote(ctx, c, client.ExecReq{
+			Argv:     argv,
+			Cwd:      *cwd,
+			Env:      traceEnv(traceID),
+			TimeoutS: *timeout,
+			Trace:    traceID,
+		}, *verbose, traceID)
+		if werr == nil {
+			if isColabTarget(b, tgt.Health) {
+				mgr.NoteRemoteSuccess(b.Name)
+			}
+			dur := time.Duration(st.DurMS) * time.Millisecond
+			if dur <= 0 {
+				dur = time.Since(t0)
+			}
+			endTask(code, "", st, dur)
+			os.Exit(code)
+		}
+		if isColabTarget(b, tgt.Health) {
+			mgr.NoteRemoteFailure(b.Name, werr.Error())
+		}
+		// 只有“还没产生任何输出、且错误是连接/503 类”才能换端；
+		// 已经跑了一半再重试会重复副作用。
+		if !wrote && preflight.Retryable(werr) && i < len(targets)-1 {
+			endTask(codeOr1(code), werr.Error(), st, time.Since(t0))
+			fmt.Fprintf(os.Stderr, "[bridge] %s 不可用（%v）；换下一个后端 (trace=%s)\n",
+				b.Name, werr, traceID)
+			continue
+		}
+		endTask(codeOr1(code), werr.Error(), st, time.Since(t0))
+		fmt.Fprintf(os.Stderr, "bridge exec: %v (trace=%s backend=%s)\n", werr, traceID, b.Name)
+		os.Exit(1)
+	}
+	endTask(1, "所有后端均不可用", remoteStats{}, time.Since(submitAt))
+	fmt.Fprintf(os.Stderr, "bridge exec: 所有后端均不可用 (trace=%s)\n", traceID)
+	os.Exit(1)
+}
+
+// setTaskTarget 把预检目标写进任务记录（回退时会覆盖成新目标）。
+func setTaskTarget(rec *tasklog.Record, t preflight.Target) {
+	rec.Backend = t.Backend.Name
+	rec.Mode = "remote"
+	if t.Backend.Local {
+		rec.Mode = "local"
+	}
+	rec.Reason = t.Reason
+	if t.RemainingS >= 0 {
+		rec.LeaseRemainingS = t.RemainingS
+	}
+}
+
+func codeOr1(code int) int {
+	if code > 0 {
+		return code
+	}
+	return 1
+}
+
+// remoteStats 是 exec 结束时能拿到的远端观测值。
+type remoteStats struct {
+	PID       int
+	PeakRSSMB int64
+	DurMS     int64
+	Truncated bool
+}
+
+// execTargets 把“显式后端/回退/默认排序”收敛成一个可重复调用的函数，
+// 供首次预检和 -wait 排队复用。返回的首个候选就是即将执行的后端。
+func execTargets(ctx context.Context, rt *router.Router, mgr *sched.Manager,
+	opts preflight.Options, backend string, fallback bool) ([]preflight.Target, preflight.Plan, error) {
+	chosen, err := preflight.Choose(ctx, rt, mgr, opts)
+	if err != nil {
+		return nil, chosen, err
+	}
+	if backend == "" {
+		return chosen.Ordered, chosen, nil
+	}
+	var targets []preflight.Target
+	if chosen.OK() {
+		targets = append(targets, chosen.Target)
+	}
+	if fallback {
+		opts.Want = ""
+		alt, aerr := preflight.Choose(ctx, rt, mgr, opts)
+		if aerr == nil {
+			for _, t := range alt.Ordered {
+				if t.Backend.Name != backend {
+					targets = append(targets, t)
+				}
+			}
+		}
+	}
+	return targets, chosen, nil
+}
+
+// execRemote 提交一次远端任务；wrote 表示远端已经产生过输出。
+func execRemote(ctx context.Context, c *client.Client, req client.ExecReq,
+	verbose bool, trace string) (code int, err error, wrote bool, st remoteStats) {
+	b := c.B
+	pidCh := make(chan int, 1)
+	stop := make(chan struct{})
+	var peak atomic.Int64
+	defer close(stop)
+	// 采样与 -v 解耦：任务日志需要峰值 RSS，只有打印才受 -v 控制。
+	go procsample.Sample(ctx, c, pidCh, stop, 10*time.Second, verbose,
+		func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "[bridge] "+format+" trace="+trace+"\n", args...)
+		}, &peak)
+	code, err = c.Exec(ctx, req, func(ev client.Event) {
 		switch ev.T {
+		case "meta":
+			st.PID = ev.PID
+			// PID 总要交给采样器；日志只在 -v 时输出，避免污染任务 stderr。
+			select {
+			case pidCh <- ev.PID:
+			default:
+			}
+			if verbose {
+				fmt.Fprintf(os.Stderr, "[bridge] remote meta pid=%d cwd=%s backend=%s trace=%s\n",
+					ev.PID, ev.Cwd, b.Name, trace)
+			}
 		case "out":
+			if len(ev.Bytes()) > 0 {
+				wrote = true
+			}
 			os.Stdout.Write(ev.Bytes())
 		case "err":
+			if len(ev.Bytes()) > 0 {
+				wrote = true
+			}
 			os.Stderr.Write(ev.Bytes())
 		case "exit":
+			st.DurMS = ev.DurMS
+			st.Truncated = ev.Truncated
+			if verbose {
+				fmt.Fprintf(os.Stderr, "[bridge] remote exit code=%d dur=%dms truncated=%v backend=%s trace=%s\n",
+					ev.Code, ev.DurMS, ev.Truncated, b.Name, trace)
+			}
 			if ev.Truncated {
 				fmt.Fprintf(os.Stderr, "\n[bridge] 输出被截断\n")
 			}
 		}
 	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "bridge exec: %v\n", err)
-		os.Exit(1)
+	st.PeakRSSMB = peak.Load()
+	return code, err, wrote, st
+}
+
+// traceEnv 把控制面的 trace id 下发到远端任务环境，便于远端脚本/日志
+// 与提交记录对上。覆盖用户同名变量是故意的：它属于基础设施元数据。
+func traceEnv(trace string) map[string]string {
+	if trace == "" {
+		return nil
 	}
-	os.Exit(code)
+	return map[string]string{"BRIDGE_TRACE_ID": trace, "BRIDGE_TASK_ID": trace}
+}
+
+// runLocalExec 在本机执行，退出码语义与远端 /v1/exec 对齐。
+func runLocalExec(ctx context.Context, argv []string, dir string, timeoutS int, trace string) int {
+	lctx, lcancel := ctx, func() {}
+	if timeoutS > 0 {
+		lctx, lcancel = context.WithTimeout(ctx, time.Duration(timeoutS)*time.Second)
+	}
+	defer lcancel()
+	cmd := exec.CommandContext(lctx, argv[0], argv[1:]...)
+	cmd.Env = append(os.Environ(), "BRIDGE_TRACE_ID="+trace, "BRIDGE_TASK_ID="+trace)
+	if ca := agentenv.LocalCABundle(); ca != "" {
+		cmd.Env = agentenv.WithCABundleEnv(cmd.Env, ca)
+	}
+	cmd.Dir = dir
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err := cmd.Run()
+	if err == nil {
+		return 0
+	}
+	if lctx.Err() == context.DeadlineExceeded {
+		return 124
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		return ee.ExitCode()
+	}
+	fmt.Fprintf(os.Stderr, "bridge exec(local): %v\n", err)
+	return 1
+}
+
+func loadExecPolicy() sched.Policy {
+	p, err := sched.LoadPolicy(sched.DefaultPath())
+	if err != nil {
+		return sched.DefaultPolicy()
+	}
+	return p
+}
+
+// agentFromArgv 从要执行的命令推断 agent 类型，仅用于能力和内存估算。
+func agentFromArgv(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	base := filepath.Base(argv[0])
+	switch {
+	case strings.Contains(base, "claude"):
+		return "claude"
+	case strings.Contains(base, "pi"):
+		return "pi"
+	}
+	return ""
+}
+
+func isColabTarget(b client.Backend, h client.Health) bool {
+	return strings.EqualFold(b.Kind, "colab") || strings.EqualFold(h.RuntimeKind, "colab")
+}
+
+func valueOr(v, def string) string {
+	if strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v
 }
 
 func cmdStatus(args []string) {

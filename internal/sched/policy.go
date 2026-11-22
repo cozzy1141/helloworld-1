@@ -372,8 +372,10 @@ func (p *Policy) normalize() {
 	if p.Colab.MinRemainingS <= 0 {
 		p.Colab.MinRemainingS = 900
 	}
+	// 负数是"不保留槽位"的哨兵（Reserved() 返回 0）。normalize 不能把它
+	// 改成 0，否则 0 又会走"默认保留 1"的分支，显式配置就被悄悄覆盖了。
 	if p.Colab.ReserveSlots < 0 {
-		p.Colab.ReserveSlots = 0
+		p.Colab.ReserveSlots = -1
 	}
 	if p.Colab.MaxLoadPerCPU <= 0 {
 		p.Colab.MaxLoadPerCPU = 1.0

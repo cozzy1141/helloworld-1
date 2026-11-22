@@ -683,6 +683,40 @@ func TestExecContract(t *testing.T) {
 	}
 }
 
+func TestExecTracePropagates(t *testing.T) {
+	root := t.TempDir()
+	ts, _ := engineServer(t, Config{AllowedRoots: []string{root}})
+	var traces []string
+	code, err := execClient(ts.URL).Exec(context.Background(), client.ExecReq{
+		Argv: []string{"true"}, Cwd: root, Trace: "trace-abc.1",
+	}, func(ev client.Event) {
+		if ev.Trace != "" {
+			traces = append(traces, ev.Trace)
+		}
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("code=%d err=%v", code, err)
+	}
+	if len(traces) < 2 {
+		t.Fatalf("meta/exit 应都带回 trace：%v", traces)
+	}
+	for _, tr := range traces {
+		if tr != "trace-abc.1" {
+			t.Fatalf("trace 被改写：%q", tr)
+		}
+	}
+}
+
+func TestCleanTraceFiltersUnsafe(t *testing.T) {
+	if got := cleanTrace("  a/b c\nx-1_2.3 "); got != "abcx-1_2.3" {
+		t.Fatalf("cleanTrace = %q", got)
+	}
+	long := strings.Repeat("a", 200)
+	if got := cleanTrace(long); len(got) != 64 {
+		t.Fatalf("应限长 64，得到 %d", len(got))
+	}
+}
+
 // ---- /v1/fs/file ----
 
 func signedGet(t *testing.T, tsURL, path, rawQuery string) *http.Response {

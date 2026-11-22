@@ -920,6 +920,10 @@ body.modal-open .content{overflow:hidden}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16h.01"/></svg>
         <span>失败事件</span>
       </a>
+      <a class="nav-link" data-sec="tasks" href="#tasks" id="navTasks">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11"/><path d="m4 6 1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg>
+        <span>任务</span>
+      </a>
       <a class="nav-link" data-sec="logs" href="#logs" id="navLogs" hidden>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16M4 10h16M4 15h11M4 20h8"/></svg>
         <span>日志</span>
@@ -1081,6 +1085,18 @@ body.modal-open .content{overflow:hidden}
           </div>
         </div>
       </section>
+      <section class="view" id="tasks">
+        <div class="section-bar"><h2>任务历史</h2><span id="tasksub"></span></div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-body">
+            <div class="fail-toolbar">
+              <span class="tl-muted">bridge exec / acp-remote 的 trace 级记录（不含完整 argv/环境变量）</span>
+              <button class="btn small" id="taskReload" type="button">刷新</button>
+            </div>
+            <div id="taskList" class="qlist"><div class="tl-muted">加载任务…</div></div>
+          </div>
+        </div>
+      </section>
       <section class="view" id="logs" hidden>
         <div class="section-bar"><h2>日志</h2><span id="logsub"></span></div>
         <div class="panel" style="margin-top:12px">
@@ -1204,7 +1220,7 @@ body.modal-open .content{overflow:hidden}
   var modal=$('#modal'), mBody=$('#mBody'), mOk=$('#mOk'), mCancel=$('#mCancel'), mClose=$('#mClose');
   var burger=$('#burger'), scrim=$('#scrim'), sidebar=$('#sidebar');
   var sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
-  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',logs:'日志',admin:'管理'};
+  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理'};
   var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false,relay_on:false};
   var PINS={};
   var sectionsReady=false;
@@ -1465,8 +1481,26 @@ body.modal-open .content{overflow:hidden}
       var cliN=Number(sc.local_cli)||0, cliMax=Number(sc.max_local_cli)||0;
       var adapterN=Number(sc.local_adapters)||0, adapterMax=Number(sc.max_local_adapters)||0;
       var schedTone=cliMax>0&&cliN>=cliMax?'warn':tone(cliMax?cliN/cliMax*100:0);
+      // Colab 是临时执行端：把租约剩余/排空/冷却直接放进 Sched 卡片，
+      // 否则“为什么没去 Colab”只能去翻日志。expires_at 是 unix 秒。
+      var colabTxt='', colabWarn=false;
+      var cleases=(sc.colab&&sc.colab.leases)||[];
+      if(cleases.length){
+        var cl=cleases[0], nowS=Math.floor(Date.now()/1000);
+        var remain=cl.expires_at?cl.expires_at-nowS:0;
+        colabTxt=' · colab '+esc(cl.status||'?')+(remain>0?(' '+Math.round(remain/60)+'m'):'');
+        if(remain<=0&&cl.expires_at) colabWarn=true;
+        var ctl=sc.colab.control&&sc.colab.control[cl.backend];
+        if(ctl&&ctl.drain_until>nowS){colabTxt+=' drain';colabWarn=true}
+        var hl=sc.colab.health&&sc.colab.health[cl.backend];
+        if(hl&&hl.cooldown_until>nowS){colabTxt+=' cool';colabWarn=true}
+      }
+      if(colabWarn) schedTone='warn';
+      var eq=(st&&st.exec_queue)||[];
+      var eqTxt=eq.length?(' · 执行排队 '+eq.length):'';
+      if(eq.length) schedTone='warn';
       setFact('Sched',cliN+' / '+cliMax,
-        '余量 '+Math.round(headroom)+'MB · adapter '+adapterN+'/'+adapterMax+' · '+(sc.mode||''),
+        '余量 '+Math.round(headroom)+'MB · adapter '+adapterN+'/'+adapterMax+' · '+(sc.mode||'')+colabTxt+eqTxt,
         schedTone);
     }else{sf.hidden=true}
 
@@ -1502,6 +1536,7 @@ body.modal-open .content{overflow:hidden}
     PINS=(st&&st.pins)||{};
     applyMe(st&&st.me);
     renderRelay(st&&st.relay);
+    renderTasks(st);
     renderPlaceTargets(bs);
     if(!sectionsReady){sectionsReady=true;refreshSections()}
     spy();
@@ -1580,6 +1615,51 @@ body.modal-open .content{overflow:hidden}
     });
   }
 
+  /* ---------- 任务历史 ---------- */
+  function renderTasks(st){
+    var box=$('#taskList'), sub=$('#tasksub');
+    if(!box) return;
+    var list=(st&&st.tasks)||[];
+    var on=!!(st&&st.tasks_on);
+    if(sub) sub.textContent=on?(list.length+' 条最近任务'):'未启用（bridge dash -tasks PATH）';
+    if(!on){
+      box.innerHTML='<div class="tl-muted">未配置任务历史文件；bridge exec / acp-remote 默认写入 tasks.jsonl。</div>';
+      return;
+    }
+    if(!list.length){
+      box.innerHTML='<div class="tl-muted">暂无任务记录</div>';
+      return;
+    }
+    box.innerHTML=list.map(function(t){
+      var code=(t.exit_code===0||t.exit_code)?t.exit_code:'—';
+      var dur=t.dur_ms?Math.round(t.dur_ms)+'ms':'—';
+      var rss=t.peak_rss_mb?t.peak_rss_mb+'MB':'—';
+      var target=esc(t.argv0||t.adapter||'—');
+      var bits=['<span class="badge badge-xs badge-outline">'+esc(t.kind||'task')+'</span>',
+        '<span class="src-name">'+esc(t.trace||'')+'</span>',
+        '<span class="tl-muted">'+esc(t.mode||'')+' · '+esc(t.backend||'')+' · '+target+'</span>',
+        '<span class="tl-muted">code '+esc(code)+' · '+dur+' · '+rss+'</span>'];
+      if(t.remote_pid) bits.push('<span class="tl-muted">pid '+esc(t.remote_pid)+'</span>');
+      if(t.error_code) bits.push('<span class="bad">'+esc(t.error_code)+'</span>');
+      else if(t.error) bits.push('<span class="bad">'+esc(String(t.error).slice(0,90))+'</span>');
+      return '<div class="src-row">'+bits.join(' ')+'</div>';
+    }).join('');
+  }
+
+  async function loadTasks(){
+    try{
+      var r=await fetch('api/tasks?n=50',{cache:'no-store'});
+      var v=await r.json();
+      if(!r.ok) throw new Error(v.error||('HTTP '+r.status));
+      renderTasks({tasks:v.tasks||[],tasks_on:!!v.enabled});
+      var sub=$('#tasksub');
+      if(sub&&v.err) sub.textContent='读取失败：'+v.err;
+    }catch(e){
+      var box=$('#taskList');
+      if(box) box.innerHTML='<div class="bad">任务历史读取失败：'+esc(e&&e.message?e.message:e)+'</div>';
+    }
+  }
+
   async function toggleRelay(id,enabled){
     if(!confirm((enabled?'启用':'停用')+' relay 域 '+id+'？'+
       (enabled?' 启用后执行端会按退避重连。':' 停用会拒绝新注册并断开该域已挂载的执行端。'))) return;
@@ -1626,6 +1706,7 @@ body.modal-open .content{overflow:hidden}
       setActiveSection(activeSec);
       if(activeSec==='sessions') loadSessions();
       else if(activeSec==='failures') loadFailures();
+      else if(activeSec==='tasks') loadTasks();
       else if(activeSec==='admin'){loadAdmin();loadAudit()}
       schedule(5000);
     }catch(e){
@@ -2014,6 +2095,7 @@ body.modal-open .content{overflow:hidden}
       }catch(err){toast('放置失败：'+((err&&err.message)||err),'danger')}
     });
     if($('#failReload')) $('#failReload').addEventListener('click',loadFailures);
+    if($('#taskReload')) $('#taskReload').addEventListener('click',loadTasks);
     if($('#sessN')) $('#sessN').addEventListener('change',loadSessions);
     if($('#failN')) $('#failN').addEventListener('change',loadFailures);
     document.querySelectorAll('[data-sess-filter]').forEach(function(b){

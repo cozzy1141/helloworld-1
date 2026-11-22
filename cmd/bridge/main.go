@@ -55,6 +55,16 @@ func main() {
 		cmdShim(os.Args[2:])
 	case "exec":
 		cmdExec(os.Args[2:])
+	case "artifacts":
+		cmdArtifacts(os.Args[2:])
+	case "tasks":
+		cmdTasks(os.Args[2:])
+	case "queue":
+		cmdQueue(os.Args[2:])
+	case "mcp-bridge":
+		cmdMCPBridge(os.Args[2:])
+	case "ui-proxy":
+		cmdUIProxy(os.Args[2:])
 	case "status":
 		cmdStatus(os.Args[2:])
 	case "dash":
@@ -93,7 +103,12 @@ func usage() {
   bridge relay    -listen :8780 -backend agent=:19001 -token-env RELAY_TOKEN       # 控制面：反向中继
   bridge serve    -connect ws://relay:8780/v1/tunnel/register -name agent ...      # 执行端：主动挂载（唯一模式）
   bridge shim     [--] <argv...>        # 供 PI_ACP_PI_COMMAND 调用
-  bridge exec     -cwd DIR [-timeout 300] -- <cmd> [args...]
+  bridge exec     -cwd DIR [-timeout 300] [--why] [--fallback] [-wait 5m] -- <cmd> [args...]
+  bridge artifacts list|ensure|gc [-backend colab]   # 幂等安装/校验/清理远端工件
+  bridge tasks    list|show <trace> [-limit 20] [-json]   # trace 级任务历史
+  bridge queue    list [-json]                           # exec/acp-remote 排队票据
+  bridge mcp-bridge [-listen :18995] [-target 127.0.0.1:18990]  # Colab ↔ codeg-mcp WebSocket 桥
+  bridge ui-proxy  [-listen 127.0.0.1:18771] [-target http://127.0.0.1:3080]  # 本地 codeg UI ACP 视图补丁代理
   bridge status  [-v]
   bridge dash    -listen 127.0.0.1:8765 [-auth user:pass]
   bridge sync     push|pull <local-dir>
@@ -109,6 +124,7 @@ func usage() {
   BRIDGE_REMOTE_BIN   远端执行的二进制 (默认 pi)
   BRIDGE_LOCAL_BIN    本地兜底二进制 (默认 /usr/local/bin/pi)
   BRIDGE_LOG          shim 日志路径
+  BRIDGE_TASKS        任务生命周期日志 (默认 ~/.local/state/bridge/tasks.jsonl)
   BRIDGE_FALLBACK     1/0 是否允许回退本地 (默认 1)
 `, Version)
 }

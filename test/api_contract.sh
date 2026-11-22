@@ -6,6 +6,8 @@ set -u
 BIN=$(readlink -f "${1:-./bridge}")
 [ -x "$BIN" ] || { echo "找不到 $BIN"; exit 2; }
 WORK=$(mktemp -d /tmp/bridge-api.XXXXXX)
+export BRIDGE_TASKS="$WORK/tasks.jsonl"
+export BRIDGE_QUEUE="$WORK/exec-queue.json"
 RPORT=18887 BPORT=19007 TOKEN="api-contract-token-0123456789abcdef"
 PIDS=""
 cleanup() { for p in $PIDS; do kill -9 "$p" 2>/dev/null; wait "$p" 2>/dev/null; done; rm -rf "$WORK"; }

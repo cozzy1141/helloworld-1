@@ -109,7 +109,13 @@ func (s *Server) handleProcs(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	pr := s.probe.Procs(limit)
+	root := 0
+	if v := r.URL.Query().Get("pid"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 1 {
+			root = n
+		}
+	}
+	pr := s.probe.ProcsFor(root, limit)
 	pr.Name = s.cfg.Name
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

@@ -1,15 +1,41 @@
 package client
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/archive"
 	"github.com/stickland1101/bridge/internal/auth"
 )
+
+func TestExecSendsTraceHeader(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-Bridge-Trace")
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = w.Write([]byte(`{"t":"exit","code":0,"trace":"tr-1"}` + "\n"))
+	}))
+	defer srv.Close()
+	var echoed string
+	code, err := New(Backend{Name: "t", URL: srv.URL}).Exec(context.Background(),
+		ExecReq{Argv: []string{"true"}, Trace: "tr-1"}, func(ev Event) {
+			echoed = ev.Trace
+		})
+	if err != nil || code != 0 {
+		t.Fatalf("code=%d err=%v", code, err)
+	}
+	if got != "tr-1" || echoed != "tr-1" {
+		t.Fatalf("header=%q echoed=%q", got, echoed)
+	}
+}
 
 func TestSignPathStripsBasePrefix(t *testing.T) {
 	cases := []struct {
@@ -114,5 +140,49 @@ func TestSysInfoReportsHTTPStatus(t *testing.T) {
 	si := New(Backend{URL: srv.URL, Token: "x"}).SysInfo(context.Background())
 	if si.ErrText == "" || !strings.Contains(si.ErrText, "http 404") {
 		t.Fatalf("错误信息应带状态码: %q", si.ErrText)
+	}
+}
+
+func TestPushPullDirRoundTrip(t *testing.T) {
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var uploaded []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/fs/put":
+			uploaded, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+		case "/v1/fs/get":
+			w.Header().Set("Content-Type", "application/gzip")
+			_ = archive.TarGz(w, src, archive.Options{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := New(Backend{Name: "t", URL: srv.URL})
+	if _, err := c.PushDir(context.Background(), src, "/work/x"); err != nil {
+		t.Fatal(err)
+	}
+	if len(uploaded) == 0 {
+		t.Fatal("push 没有上传内容")
+	}
+	got := t.TempDir()
+	if _, err := archive.ExtractTarGz(bytes.NewReader(uploaded), got); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(got, "a.txt")); err != nil || string(b) != "hello" {
+		t.Fatalf("push 内容错误: %q err=%v", b, err)
+	}
+
+	dst := t.TempDir()
+	n, err := c.PullDir(context.Background(), "/work/x", dst)
+	if err != nil || n != 1 {
+		t.Fatalf("pull n=%d err=%v", n, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "a.txt")); err != nil || string(b) != "hello" {
+		t.Fatalf("pull 内容错误: %q err=%v", b, err)
 	}
 }

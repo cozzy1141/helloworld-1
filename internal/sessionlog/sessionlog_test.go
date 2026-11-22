@@ -1,6 +1,7 @@
 package sessionlog
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -26,6 +27,17 @@ func TestWriterAndReadTail(t *testing.T) {
 	// MS 应随时间递增。
 	if events[3].MS < events[0].MS {
 		t.Fatal("MS 未递增")
+	}
+}
+
+func TestWriterCarriesTrace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.jsonl")
+	w := NewWriter(path, "sess-trace", "/work")
+	w.SetTrace("tr-42")
+	w.Emit(KindStart, "", "", 0, false)
+	events := ReadTail(path, 10)
+	if len(events) != 1 || events[0].Trace != "tr-42" {
+		t.Fatalf("trace 未写入：%+v", events)
 	}
 }
 
@@ -74,6 +86,19 @@ func TestFailureEvents(t *testing.T) {
 	}
 	if fails[0].TS != 5 || fails[1].TS != 3 {
 		t.Fatalf("失败事件排序错误: ts=%d,%d", fails[0].TS, fails[1].TS)
+	}
+}
+
+func TestWriterFileModePrivate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.jsonl")
+	w := NewWriter(path, "sess-mode", "/work/private")
+	w.Emit(KindStart, "", "", 0, false)
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("事件文件权限应为 0600, 得到 %04o", perm)
 	}
 }
 

@@ -238,6 +238,62 @@ bridge sched resume colab
 ```
 
 完整配置、状态文件与部署步骤见 [docs/colab-scheduling.md](docs/colab-scheduling.md)。
+### 2.4 提交前预检与远端工件
+
+`bridge exec` / `acp-remote` 不再“先连、503 再发现”：
+
+- 提交前统一预检健康、槽位、内存/负载、Colab 租约（active/临期/排空/冷却）；
+- `-agent pi|claude` + `-est-mb N` 按任务内存估算选端；`-why` 只打印结论和
+  每个后端被拒的原因；`-fallback` 在显式后端不可用或首个 503 时改选下一个；
+- `-wait 5m` 在暂时没有可用目标时按同一套预检每 2s 重试（一次性任务的轻量
+  队列），槽位释放/租约恢复后自动开始；预检命中饱和缓存时会强制重探，不会被
+  `health_ttl_s` 拖到 30s；
+- 只有**远端没有产生任何输出**时才换端/回落，避免重复副作用；
+- 错误和日志带 `trace=<id>`，并作为 `BRIDGE_TRACE_ID` / `BRIDGE_TASK_ID`
+  下发给远端任务；`exec -v` 每 10s 采一次任务进程树的 RSS（`/v1/procs?pid`），
+  可把控制面提交、shim 日志与远端 PID/内存对上。
+
+远端 adapter/CLI 用声明式清单管理（sha256 + 内容寻址缓存 + TTL 清理）：
+
+```bash
+bridge artifacts list
+bridge artifacts ensure -backend colab -v
+bridge artifacts gc -backend colab -ttl 168h
+```
+
+`acp-remote` 默认 `-ensure`，启动前按 adapter 路径自动补齐；远端不可用时可用
+`-local-adapter`（或 `ACP_REMOTE_LOCAL_ADAPTER`）回退本地。详见
+[docs/artifacts.md](docs/artifacts.md)。
+
+新 Colab runtime 的 `/work/<cwd>` 可能不存在；`acp-remote -sync-if-missing`
+（默认开）会先把本地工作区用带 Content-Length 的 tar 推上去，再启动会话。
+显式同步用 `-sync push|pull|both`，大目录受 `-sync-max-mb` 限制。
+
+任务生命周期写入 `~/.local/state/bridge/tasks.jsonl`（0600，8MB 轮转，
+`BRIDGE_TASKS` 可覆盖）。每条记录按 `trace` 合并 start/end，包含落点、EstMB、
+排队/耗时、退出码、远端 PID、峰值 RSS、租约剩余、回退来源和远端 stderr 尾部；
+完整 argv 不落盘，只记 basename。`bridge tasks list` 展示最近记录，
+`bridge tasks show <trace>` 查看单条，`-json` 供脚本使用。
+
+`-wait` 现在使用跨进程 FIFO 票据队列（`~/.local/state/bridge/exec-queue.json`，
+`BRIDGE_QUEUE` 可覆盖）：只有队首能跑预检，崩溃票据按 PID+starttime 回收，
+`bridge queue list` 可查看等待者。
+
+`acp-remote` 默认按 `path_map` 双向改写 ACP 消息里的已知路径字段
+（`cwd/path/rootUri/additionalDirectories/mcpServers.command/args` 等），
+用户 prompt/文本内容不改；`-path-rewrite=false` 可关闭。
+
+密钥轮换：`~/.config/bridge/acp-remote.env`（0600）优先于 codeg spec 注入的
+进程环境，换文件即可轮换；`-env-from PATH` 可指定别处。远端 env 文件会显式
+chmod 0600（旧执行端 tar 解包会落成 0644），异常退出由 `artifacts gc` 兜底。
+
+远端 codeg-mcp：`bridge mcp-bridge` 把 WebSocket 接到控制面的
+`codeg-mcp-relay`；`acp-remote -mcp-tunnel`（默认开）会在远端安装
+`/usr/local/bin/codeg-mcp` 客户端、下发 URL/secret，且不会覆盖已有的非 bridge
+客户端。还需要在 HTTPS/WSS 入口把 `/v1/mcp` 反代到 `127.0.0.1:18995`
+（见 [docs/mcp-tunnel.md](docs/mcp-tunnel.md)）；没有入口时 ACP 会话仍正常，
+只是 MCP host tools 不可用。
+
 
 
 - claude：只有 `deploy/claude-transcript-sync.py` 的 `push-session` 成功（执行端能拿到
@@ -629,6 +685,17 @@ cat ~/.config/bridge/placement.json            # 会话放置规则（面板拖�
 BRIDGE_LOG=~/.local/state/bridge/shim.log      # shim 日志（DIAL-FAIL / SESSION-RESUMED ...）
 bridge dash -listen 127.0.0.1:8765             # 控制面面板（容量/趋势/进程/闸门）
 bridge exec -cwd /work -- nvidia-smi            # 远端执行（经 relay）
+bridge exec -why -agent pi -est-mb 800 -cwd /home/collin -- go test ./...  # 预检解释，不执行
+bridge exec -backend colab -fallback -wait 5m -cwd /home/collin -- go build ./...  # 换后端/排队
+bridge tasks list -limit 20                     # 最近任务：trace/落点/耗时/远端 RSS
+bridge queue list                              # exec/acp-remote -wait 的 FIFO 票据
+bridge mcp-bridge -listen 127.0.0.1:18995      # Colab codeg-mcp WebSocket 桥（公网 /v1/mcp 已接）
+bridge ui-proxy -listen 127.0.0.1:18771        # 本地 codeg UI ACP 视图补丁代理（替代 3080 访问）
+deploy/dash-tasks-keepalive.sh status         # 127.0.0.1:8767 / https://bridge-dash.uglycat.cc（Basic Auth）
+# codeg 补丁 UI：http://127.0.0.1:18771 或 https://codeg-acp.uglycat.cc（Basic Auth）
+# 凭据：~/.local/state/bridge/ui-proxy.auth、dash-tasks.auth（0600）
+bridge artifacts ensure -backend colab -v       # 幂等安装/校验远端 adapter 与 CLI
+bridge artifacts gc -backend colab -ttl 168h    # 清理未引用缓存与过期临时文件
 bridge sync push /home/collin/one-agent        # 推目录
 bridge sync pull /home/collin/one-agent        # 拉回
 curl -s http://127.0.0.1:18880/v1/agents       # 当前挂载的执行端（含 mux/streams/rtt/字节数）

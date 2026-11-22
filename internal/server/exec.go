@@ -24,6 +24,24 @@ type execReq struct {
 	Env      map[string]string `json:"env"`
 	TimeoutS int               `json:"timeout_s"`
 	Stdin    string            `json:"stdin"` // 明文，仅用于短输入
+	Trace    string            `json:"trace,omitempty"`
+}
+
+// cleanTrace 允许调用方带一个短 trace id；只保留安全字符并限长，
+// 因为它会被原样写进日志。
+func cleanTrace(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) > 64 {
+		v = v[:64]
+	}
+	var b strings.Builder
+	for _, r := range v {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // execEvent 是流式返回的事件（NDJSON，一行一个）。
@@ -36,6 +54,7 @@ type execEvent struct {
 	DurMS     int64  `json:"dur_ms,omitempty"`
 	Truncated bool   `json:"truncated,omitempty"`
 	Err       string `json:"error,omitempty"`
+	Trace     string `json:"trace,omitempty"`
 }
 
 // emitter 串行化 NDJSON 写入，并统一做输出总量截断。
@@ -98,6 +117,10 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "argv required", http.StatusBadRequest)
 		return
 	}
+	trace := cleanTrace(r.Header.Get("X-Bridge-Trace"))
+	if trace == "" {
+		trace = cleanTrace(req.Trace)
+	}
 	cwd, err := s.resolvePath(req.Cwd)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusForbidden)
@@ -133,10 +156,11 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	p, err := startProc(req.Argv, cwd, buildEnvHome(s.cfg.ChildHome, req.Env, s.cfg.EnvPassthrough...))
 	if err != nil {
-		em.emit(execEvent{T: "exit", Code: -1, Err: err.Error()})
+		em.emit(execEvent{T: "exit", Code: -1, Err: err.Error(), Trace: trace})
 		return
 	}
-	em.emit(execEvent{T: "meta", PID: p.pid, Cwd: cwd})
+	em.emit(execEvent{T: "meta", PID: p.pid, Cwd: cwd, Trace: trace})
+	logf("exec start trace=%s pid=%d cwd=%s argv0=%s", trace, p.pid, cwd, req.Argv[0])
 
 	// 先起读协程再喂 stdin，且 stdin 单独一个协程：子进程在读完输入之前就
 	// 开始大量输出时，同步写 stdin 会和满了的输出管道互相等死。
@@ -178,7 +202,10 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		Code:      code,
 		DurMS:     time.Since(start).Milliseconds(),
 		Truncated: em.truncated.Load(),
+		Trace:     trace,
 	})
+	logf("exec exit trace=%s pid=%d code=%d dur_ms=%d", trace, p.pid, code,
+		time.Since(start).Milliseconds())
 
 	// 部分链路（容器前置代理 / 免费层出口）会在最后一块数据紧贴关闭时丢掉它：
 	// 客户端看到的输出少了尾巴，退出码却正常。收尾时多握一会儿连接，

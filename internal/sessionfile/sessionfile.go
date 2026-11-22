@@ -98,10 +98,15 @@ func Resolve(args []string, cwd string) (Plan, bool) {
 				p.LocalPath = found
 				p.HasLocal = true
 				p.ExpectedID = ReadHeaderFile(found)
-			} else if sessionDir == "" && isRemoteSessionPath(candidate) {
+			} else if isRemoteSessionPath(candidate) {
 				// pi-acp 把执行端路径原样存进 session-map.json。控制面
 				// 不应把拉回的副本丢在 /tmp，否则 listSessions 看不到。
-				p.LocalPath = filepath.Join(DefaultDir(cwd), filepath.Base(candidate))
+				// 显式 --session-dir 时优先落到调用方指定目录。
+				dir := sessionDir
+				if dir == "" {
+					dir = DefaultDir(cwd)
+				}
+				p.LocalPath = filepath.Join(dir, filepath.Base(candidate))
 			}
 		} else {
 			// --session 也接受裸 session id。

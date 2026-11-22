@@ -360,6 +360,21 @@ func hasResource(h client.Health) bool {
 	return h.MemTotalMB > 0 || h.MemAvailMB > 0 || h.MemHighMB > 0 || h.MemMaxMB > 0
 }
 
+// Saturated 暴露槽位判定，供 preflight 生成“为什么没选它”的原因。
+func (r *Router) Saturated(h client.Health, needSession bool) bool {
+	return saturated(h, needSession)
+}
+
+// ResourceFits 暴露内存/负载准入，供 preflight 与选路共用同一套阈值。
+func (r *Router) ResourceFits(h client.Health, req Request) bool {
+	return r.resourceFits(h, req)
+}
+
+// ScoreFor 暴露候选打分，供 preflight 在有 EstMB 时按余量/负载排序。
+func (r *Router) ScoreFor(b client.Backend, h client.Health, req Request) float64 {
+	return r.score(b, h, req)
+}
+
 func (r *Router) score(b client.Backend, h client.Health, req Request) float64 {
 	reserve := r.cfg.RemoteReserveMB
 	if reserve <= 0 {

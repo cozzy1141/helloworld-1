@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -37,6 +38,9 @@ type Config struct {
 	Event func(kind, reason string, fail bool)
 	// OnResume 在每次成功接回既有会话后调用（用于触发会话文件增量同步）；可为 nil。
 	OnResume func()
+	// OnMeta 在收到远端 Meta 帧时调用（含远端 PID）；可为 nil。
+	// acp-remote 用它启动 RSS 采样，任务日志据此记录峰值内存。
+	OnMeta func(pid int)
 
 	// 重连预算：连续失败 MaxAttempts 次或累计等待超过 MaxTotalWait 即放弃。
 	// 每次成功接回后清零——长会话不会因为一天里零星抖动几十次而被判死。
@@ -104,6 +108,42 @@ type Result struct {
 	Fallback bool
 	// Reason 说明未正常退出的原因。
 	Reason string
+	// ErrorCode 是 Reason 的稳定机器可读分类，供 codeg/UI 与日志聚合。
+	// 例如 adapter_start_failed / resume_expired / backend_busy / queue_timeout。
+	ErrorCode string
+	// RemotePID 是执行端 Meta 帧里的进程 PID（拿不到时为 0）。
+	RemotePID int
+}
+
+// ClassifyError 把执行端/传输层的 reason 映射成稳定错误码。
+//
+// 保持“宁可归到 remote_error，也不丢原始 reason”：UI 可以只显示 error code，
+// 日志里仍保留完整 reason 供排障。
+func ClassifyError(reason string, neverConnected bool) string {
+	r := strings.ToLower(reason)
+	switch {
+	case strings.Contains(r, "start_failed"):
+		return "adapter_start_failed"
+	case strings.Contains(r, "unknown_session"), strings.Contains(r, "bad_resume_token"):
+		return "resume_expired"
+	case strings.Contains(r, "duplicate_session"):
+		return "duplicate_session"
+	case strings.Contains(r, "already_exited"):
+		return "already_exited"
+	case strings.Contains(r, "replay_gap"):
+		return "replay_gap"
+	case strings.Contains(r, "queued"), strings.Contains(r, "queue_timeout"):
+		return "queue_timeout"
+	case strings.Contains(r, "busy"), strings.Contains(r, "429"):
+		return "backend_busy"
+	case strings.Contains(r, "503"), strings.Contains(r, "service unavailable"):
+		return "backend_unavailable"
+	case strings.Contains(r, "cancelled"), strings.Contains(r, "context canceled"):
+		return "cancelled"
+	case neverConnected:
+		return "connect_failed"
+	}
+	return "remote_error"
 }
 
 const (
@@ -136,8 +176,20 @@ type pump struct {
 	established bool // 至少完成过一次握手：远端进程存在（过）
 	legacy      bool // 对端按旧式帧序列应答：没有握手、不能重连
 	hasOutput   bool
+	remotePID   int
 	seen        atomic.Uint64 // 已交付下游的最大输出序号
 	sentOff     uint64        // 已写进连接的 stdin 字节数（对端不报偏移时用）
+}
+
+func (p *pump) noteRemoteMeta(data []byte) {
+	var meta proto.Meta
+	if json.Unmarshal(data, &meta) != nil || meta.PID <= 0 || p.remotePID != 0 {
+		return
+	}
+	p.remotePID = meta.PID
+	if p.cfg.OnMeta != nil {
+		p.cfg.OnMeta(meta.PID)
+	}
 }
 
 func randHex(n int) string {
@@ -172,7 +224,7 @@ func Run(ctx context.Context, cfg Config) Result {
 
 		switch out.kind {
 		case outExit:
-			return Result{Code: out.code, Exited: true}
+			return Result{Code: out.code, Exited: true, RemotePID: p.remotePID}
 		case outFatal:
 			cfg.Logf("SESSION-LOST %v", out.err)
 			cfg.Event(sessionlog.KindDisconnect, out.err.Error(), true)
@@ -213,7 +265,7 @@ func Run(ctx context.Context, cfg Config) Result {
 }
 
 func (p *pump) result(reason string) Result {
-	return Result{
+	res := Result{
 		Code:           255,
 		NeverConnected: !p.established,
 		// 旧式会话中途断开不回落：远端可能已经执行了一部分，本地重跑会重复副作用。
@@ -221,6 +273,9 @@ func (p *pump) result(reason string) Result {
 		Fallback: !p.hasOutput && p.cfg.Input.Base() == 0 && (!p.established || !p.legacy),
 		Reason:   reason,
 	}
+	res.ErrorCode = ClassifyError(reason, res.NeverConnected)
+	res.RemotePID = p.remotePID
+	return res
 }
 
 // conn 包一层写锁：gorilla 不允许并发 WriteMessage，而这里有 stdin、ack、控制帧三个写入方。
@@ -450,6 +505,7 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 			}
 		case proto.TypeMeta:
 			cfg.Logf("REMOTE-META %s", f.Data)
+			p.noteRemoteMeta(f.Data)
 		case proto.TypeExit:
 			code, ok := proto.ParseExit(f.Data)
 			if !ok {
@@ -506,6 +562,7 @@ func (p *pump) handshake(c *conn) (wel proto.Welcome, legacy bool, err error) {
 		switch f.Type {
 		case proto.TypeMeta:
 			p.cfg.Logf("REMOTE-META %s", f.Data)
+			p.noteRemoteMeta(f.Data)
 			return wel, true, nil
 		case proto.TypeWelcome:
 			wel, err = proto.ParseWelcome(f.Data)

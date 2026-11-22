@@ -226,6 +226,14 @@ func (p *Probe) countProcs() int {
 //
 // cpu% 用两次扫描的 utime+stime 差值计算；首次扫描全部为 0。
 func (p *Probe) Procs(limit int) proto.Procs {
+	return p.ProcsFor(0, limit)
+}
+
+// ProcsFor 返回某个进程及其全部子孙的快照。root<=0 等价于 Procs。
+//
+// 用于按 PID 追踪一个长任务：全局 Top-N 按 CPU/RSS 截断后，低 CPU 的
+// 任务进程可能刚好掉出列表，采不到 RSS。先按 PID 树过滤再截断。
+func (p *Probe) ProcsFor(root, limit int) proto.Procs {
 	if limit <= 0 {
 		limit = 25
 	}
@@ -269,6 +277,9 @@ func (p *Probe) Procs(limit int) proto.Procs {
 	p.prevProcs = nextTick
 	p.mu.Unlock()
 
+	if root > 0 {
+		list = filterProcTree(list, root)
+	}
 	out.Total = len(list)
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].CPUPct != list[j].CPUPct {
@@ -283,6 +294,33 @@ func (p *Probe) Procs(limit int) proto.Procs {
 		list = list[:limit]
 	}
 	out.List = list
+	return out
+}
+
+// filterProcTree 只保留 root 及其子孙；输入是无序进程表。
+func filterProcTree(list []proto.Proc, root int) []proto.Proc {
+	children := make(map[int][]proto.Proc, len(list))
+	byPID := make(map[int]proto.Proc, len(list))
+	for _, p := range list {
+		byPID[p.PID] = p
+		children[p.PPID] = append(children[p.PPID], p)
+	}
+	out := make([]proto.Proc, 0, 8)
+	seen := map[int]bool{}
+	var walk func(int)
+	walk = func(pid int) {
+		if seen[pid] {
+			return
+		}
+		seen[pid] = true
+		if p, ok := byPID[pid]; ok {
+			out = append(out, p)
+		}
+		for _, ch := range children[pid] {
+			walk(ch.PID)
+		}
+	}
+	walk(root)
 	return out
 }
 

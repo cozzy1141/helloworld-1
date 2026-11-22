@@ -270,6 +270,9 @@ type SysInfo = proto.SysInfo
 // Procs 是执行端进程快照（定义在 proto，与 server 共用）。
 type Procs = proto.Procs
 
+// Proc 是 /v1/procs 的单条记录（PID/RSS/命令），供 exec 的 -v 采样复用。
+type Proc = proto.Proc
+
 // killReq 与 server.killReq 对应。
 type killReq struct {
 	PID    int    `json:"pid"`
@@ -303,9 +306,21 @@ func (c *Client) SysInfo(ctx context.Context) SysInfo {
 
 // Procs 拉取执行端进程快照（面板进程表）。
 func (c *Client) Procs(ctx context.Context, limit int) Procs {
+	return c.ProcsFor(ctx, 0, limit)
+}
+
+// ProcsFor 只取某个 PID 及其子孙，避免全局 Top-N 截断把长任务挤掉。
+func (c *Client) ProcsFor(ctx context.Context, root, limit int) Procs {
 	u := c.B.URL + "/v1/procs"
+	q := url.Values{}
 	if limit > 0 {
-		u += "?limit=" + strconv.Itoa(limit)
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if root > 0 {
+		q.Set("pid", strconv.Itoa(root))
+	}
+	if len(q) > 0 {
+		u += "?" + q.Encode()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -427,6 +442,9 @@ type Event struct {
 	DurMS     int64  `json:"dur_ms"`
 	Truncated bool   `json:"truncated"`
 	Err       string `json:"error"`
+	// Trace 由服务端从 X-Bridge-Trace 回显；用于把控制面提交、执行端日志
+	// 和面板上的同一次任务对上。
+	Trace string `json:"trace,omitempty"`
 }
 
 // Bytes 解码 base64 负载。
@@ -442,6 +460,9 @@ type ExecReq struct {
 	Env      map[string]string `json:"env,omitempty"`
 	TimeoutS int               `json:"timeout_s,omitempty"`
 	Stdin    string            `json:"stdin,omitempty"`
+	// Trace 是控制面生成的短 id；作为 X-Bridge-Trace 头发送，服务端会在
+	// meta/exit 事件和日志里回显，失败时便于定位具体执行端/进程。
+	Trace string `json:"trace,omitempty"`
 }
 
 // Exec 提交一次性任务并逐条回调事件；返回退出码。
@@ -463,6 +484,9 @@ func (c *Client) Exec(ctx context.Context, r ExecReq, onEvent func(Event)) (int,
 		return -1, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if r.Trace != "" {
+		req.Header.Set("X-Bridge-Trace", r.Trace)
+	}
 	if err := c.sign(req, auth.BodyHash(body)); err != nil {
 		return -1, err
 	}
@@ -498,10 +522,34 @@ func (c *Client) Session(ctx context.Context, cwd string, argv []string) (*webso
 	return c.sessionWithQuery(ctx, cwd, argv, nil)
 }
 
+// SessionTraced 与 Session 相同，但把 trace id 带进 query，执行端会写进
+// session start/end 日志。旧执行端会忽略未知 query，不影响兼容性。
+func (c *Client) SessionTraced(ctx context.Context, cwd string, argv []string, trace string) (*websocket.Conn, error) {
+	return c.sessionWithQuery(ctx, cwd, argv, traceQuery(nil, trace))
+}
+
 // SessionResumable 建立一条启用可恢复会话（R1）的 WS。
 // 老的 server 会忽略 resume 参数并走旧路径；新 server 启用 grace 后走解耦路径。
 func (c *Client) SessionResumable(ctx context.Context, cwd string, argv []string) (*websocket.Conn, error) {
 	return c.sessionWithQuery(ctx, cwd, argv, map[string]string{"resume": "1"})
+}
+
+// SessionResumableTraced 同时带 resume=1 与 trace。
+func (c *Client) SessionResumableTraced(ctx context.Context, cwd string, argv []string, trace string) (*websocket.Conn, error) {
+	return c.sessionWithQuery(ctx, cwd, argv, traceQuery(map[string]string{"resume": "1"}, trace))
+}
+
+func traceQuery(extra map[string]string, trace string) map[string]string {
+	trace = strings.TrimSpace(trace)
+	if trace == "" {
+		return extra
+	}
+	out := make(map[string]string, len(extra)+1)
+	for k, v := range extra {
+		out[k] = v
+	}
+	out["trace"] = trace
+	return out
 }
 
 // sessionWithQuery 是 Session 的实现，extra 用于附加额外 query（如 resume=1）。
@@ -651,6 +699,22 @@ func (c *Client) PushDir(ctx context.Context, localDir, remoteDir string) (int64
 	cr := &countingReader{r: pr}
 	err := c.PutTar(ctx, remoteDir, cr)
 	return cr.n, err
+}
+
+// PushDirBuffered 与 PushDir 相同，但先在内存里生成完整 tar.gz，再用
+// bytes.Reader 上传。这样 HTTP 请求带 Content-Length，不依赖分块传输；
+// 某些 relay/代理对 chunked 请求体支持不完整，会把 body 丢掉。
+// maxBytes<=0 表示不限制。
+func (c *Client) PushDirBuffered(ctx context.Context, localDir, remoteDir string, maxBytes int64) (int64, error) {
+	var buf bytes.Buffer
+	if err := archive.TarGz(&buf, localDir, archive.Options{MaxFileSize: 256 << 20}); err != nil {
+		return 0, err
+	}
+	size := int64(buf.Len())
+	if maxBytes > 0 && size > maxBytes {
+		return size, fmt.Errorf("目录压缩后 %d bytes 超过上限 %d bytes", size, maxBytes)
+	}
+	return size, c.PutTar(ctx, remoteDir, bytes.NewReader(buf.Bytes()))
 }
 
 // PullDir 从远端拉取目录并解压到本地；返回文件数。

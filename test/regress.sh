@@ -14,6 +14,8 @@ BIN_ARG=${BIN_ARG:-./bridge}
 BIN=$(cd "$(dirname "$BIN_ARG")" && pwd)/$(basename "$BIN_ARG")
 
 WORK=$(mktemp -d)
+export BRIDGE_TASKS="$WORK/tasks.jsonl"
+export BRIDGE_QUEUE="$WORK/exec-queue.json"
 SRV_ROOT="$WORK/srv"
 LOCAL="$WORK/local"
 RELAY_PORT=${RELAY_PORT:-18881}
@@ -85,6 +87,8 @@ ck "echo" "$("$BIN" exec -cwd "$SRV_ROOT" -- echo hello 2>&1)" "hello"
 ck "stdout" "$("$BIN" exec -cwd "$SRV_ROOT" -- sh -c 'echo O; echo E 1>&2' 2>/dev/null)" "O"
 ck "stderr" "$("$BIN" exec -cwd "$SRV_ROOT" -- sh -c 'echo O; echo E 1>&2' 2>&1 1>/dev/null)" "E"
 "$BIN" exec -cwd "$SRV_ROOT" -- sh -c 'exit 42' >/dev/null 2>&1; ck "exit=42" "$?" "42"
+ckin "任务历史 start" "$(cat "$BRIDGE_TASKS" 2>/dev/null)" '"phase":"start"'
+ckin "任务历史 end" "$(cat "$BRIDGE_TASKS" 2>/dev/null)" '"phase":"end"'
 
 echo "[3] 超时与输出上限"
 "$BIN" exec -cwd "$SRV_ROOT" -timeout 2 -- sleep 30 >/dev/null 2>&1; ck "timeout=124" "$?" "124"

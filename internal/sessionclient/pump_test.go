@@ -314,6 +314,21 @@ func TestPumpFallsBackToLegacyServer(t *testing.T) {
 	}
 }
 
+func TestPumpReportsRemotePID(t *testing.T) {
+	h := newHarness(t, server.Config{})
+	in := NewInput(1 << 20)
+	go in.Feed(strings.NewReader(""))
+	var out syncBuf
+	var lg logSink
+	cfg := h.config(false, []string{"sh", "-c", "exit 0"}, in, &out, &lg)
+	var got int
+	cfg.OnMeta = func(pid int) { got = pid }
+	res := Run(context.Background(), cfg)
+	if got <= 0 || res.RemotePID != got {
+		t.Fatalf("remote pid 未回传：callback=%d result=%d\n%s", got, res.RemotePID, lg.dump())
+	}
+}
+
 // 旧式会话中途断线：没有恢复点，不重连、不回落本地（远端可能已执行了一半）。
 func TestPumpLegacyDisconnectDoesNotRetry(t *testing.T) {
 	h := newHarness(t, server.Config{})
@@ -657,5 +672,27 @@ func TestPumpAlreadyExitedDeliversFinalExit(t *testing.T) {
 	}
 	if conns.Load() < 2 {
 		t.Fatalf("测试没有经历重连：conns=%d", conns.Load())
+	}
+}
+
+func TestClassifyError(t *testing.T) {
+	cases := []struct {
+		reason string
+		never  bool
+		want   string
+	}{
+		{"server refused session: start_failed", true, "adapter_start_failed"},
+		{"server refused session: unknown_session", true, "resume_expired"},
+		{"server refused session: bad_resume_token", true, "resume_expired"},
+		{"queued position 2", true, "queue_timeout"},
+		{"connect: connection refused", true, "connect_failed"},
+		{"http 503: empty backend", true, "backend_unavailable"},
+		{"context canceled", false, "cancelled"},
+		{"weird transport error", false, "remote_error"},
+	}
+	for _, c := range cases {
+		if got := ClassifyError(c.reason, c.never); got != c.want {
+			t.Fatalf("ClassifyError(%q)=%q want %q", c.reason, got, c.want)
+		}
 	}
 }

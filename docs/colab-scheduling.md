@@ -12,6 +12,11 @@
 Colab 调度模块只做一件事：**在通用准入之上增加租约生命周期约束**。
 它不迁移正在运行的进程，也不杀会话；只决定"现在能不能把**新**会话放上去"。
 
+生产 TTL 为 **11h（39600s）**：Colab runtime 硬上限 12h，留 1h 余量。
+租约不会自动续期；到期/被回收后需要重建（`POST /api/leases`，
+`ttl_s=39600`）。`reserve_slots=-1` 表示**不保留**槽位（2026-11-22 修复：
+normalize 不再把 -1 改写成 0）。
+
 ## 1. 数据流
 
 ```
@@ -80,7 +85,8 @@ Colab 就排在它后面。Colab 只有 2 vCPU 且随时可能被回收，不应
 }
 ```
 
-- `reserve_slots`: `0` 表示用默认 1；**负值**表示不保留。
+- `reserve_slots`: `0` 表示用默认 1；**负值**表示不保留（normalize 保留 -1，
+  不再改成 0）。
 - `affinity_scope`: `lease`（默认）表示 Colab runtime 换代即忘掉 affinity；
   `backend` 退回旧的"只看后端名"语义。
 - `prefer_stable`: 默认 true。常驻执行端（如 `agent`）能接时优先用它，Colab

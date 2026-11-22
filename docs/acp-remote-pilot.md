@@ -24,32 +24,36 @@ codeg server
 已验证 colab：glibc 2.39、107GB 磁盘、11GB 内存、pi 1.5.2、node v22、Go、curl。
 与本地 glibc 不同，`pi-acpinator` 的预编译包**只能在这里跑**。
 
+推荐用声明式清单安装（幂等、sha256 校验、内容寻址缓存）：
+
 ```bash
-# 在 colab 上
-mkdir -p /work/acp-bun
-curl -L --fail -o /work/acp-bun.tar.gz \
-  https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.109.1/claude-agent-acp-linux-x64.tar.gz
-sha256sum /work/acp-bun.tar.gz
-# e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70
-tar xzf /work/acp-bun.tar.gz -C /work/acp-bun
-chmod +x /work/acp-bun/claude-agent-acp /work/acp-bun/claude
-
-curl -L --fail -o /work/pi-acpinator \
-  https://github.com/ahmadaccino/pi-acpinator/releases/download/v0.1.0/pi-acpinator-linux-x64
-chmod +x /work/pi-acpinator
-
-mkdir -p /home/collin
-ln -sfn /work/bridge /home/collin/bridge
-
-# A/B 对照用的 Node 版本（可选）
-npm install -g @agentclientprotocol/claude-agent-acp@0.109.1
+bridge artifacts ensure -backend colab -v
+bridge artifacts list
 ```
+
+等价于：claude-agent-acp v0.109.1（tar，sha256
+`e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70`）、
+pi-acpinator v0.1.0（sha256
+`766cba2aa9fc7c08075b0fcf78a14c5a3ea3f7ca5987b2c1c486ca6e5575f310`）、
+`/home/collin/bridge -> /home/collin/bridge` 符号链接。清单见
+`internal/artifact/colab.json`，覆盖方式见 [docs/artifacts.md](artifacts.md)。
+
+`acp-remote -ensure`（默认开启）会在会话启动前自动做同一件事；手工
+`curl`/`tar` 不再是必需步骤。
 
 ## 3. 本地 shim：`cmd/acp-remote`
 
 - 通过 bridge `internal/sessionclient` 把本地 stdin/stdout 代理到远端 session；
 - `-backend` 强制远端；`-cwd` 走 `path_map`；`-adapter` 是远端可执行文件；
 - `-env` 白名单转发环境变量，`-set KEY=VALUE` 覆盖；
+- `-ensure`（默认开）启动前按 adapter 路径检查，缺失时用 `bridge artifacts` 清单自动安装；
+- `-fallback` 在指定远端不可用时改选其它远端；`-local-adapter` 在远端安全失败时回退本地；
+- 敏感 env 写远端 `0600` 文件，`BRIDGE_TRACE_ID`/`BRIDGE_TASK_ID` 随会话下发；
+- `-env-from` 默认读 `~/.config/bridge/acp-remote.env`（0600），文件值优先于
+  进程环境，换文件即可轮换密钥；
+- `-path-rewrite`（默认开）按 `path_map` 双向改写 ACP 消息里的已知路径字段；
+- `-mcp-tunnel`（默认开）安装 `/usr/local/bin/codeg-mcp` WebSocket 客户端并
+  下发 secret/URL；公网入口见 [docs/mcp-tunnel.md](mcp-tunnel.md)；
 - 远端 Meta 帧会带完整 argv（含 token），shim 的 `-log` 已对
   `*TOKEN*/*KEY*/*SECRET*/*PASSWORD*/*AUTH*` 做脱敏；
 - 本地 RSS 6.1–6.8MB（实测），远端 adapter/CLI 不占本地 cgroup。

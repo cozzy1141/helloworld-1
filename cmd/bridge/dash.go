@@ -21,6 +21,8 @@ import (
 	"github.com/stickland1101/bridge/internal/server"
 	"github.com/stickland1101/bridge/internal/sessionlog"
 	"github.com/stickland1101/bridge/internal/sysprobe"
+	"github.com/stickland1101/bridge/internal/tasklog"
+	"github.com/stickland1101/bridge/internal/taskqueue"
 )
 
 // cmdDash 在控制面跑只读面板：聚合全部后端的容量与主机画像。
@@ -45,6 +47,12 @@ func cmdDash(args []string) {
 	placementFile := fs.String("placement", placement.DefaultPath(), "会话放置规则文件（面板拖拽写入，shim 读取；空表示禁用拖拽）")
 	schedFile := fs.String("sched", sched.DefaultPath(), "调度策略文件（空表示关闭调度视图）")
 	leasesFile := fs.String("leases", sched.DefaultLeasesPath(), "调度租约文件")
+	colabLease := fs.String("colab-lease", sched.DefaultColabLeasePath(), "Colab 生命周期租约文件（admin 发布）")
+	colabControl := fs.String("colab-control", sched.DefaultColabControlPath(), "Colab 排空控制文件")
+	colabHealth := fs.String("colab-health", sched.DefaultColabHealthPath(), "Colab 失败冷却文件")
+	tasksFile := fs.String("tasks", tasklog.DefaultPath(), "trace 级任务历史 JSONL（空表示不展示）")
+	tasksN := fs.Int("tasks-n", 50, "任务历史展示条数")
+	execQueueFile := fs.String("exec-queue", taskqueue.DefaultPath(), "bridge exec/acp-remote 跨进程排队票据文件（空表示不展示）")
 	relayControl := fs.String("relay-control", relayctl.DefaultControlPath(), "relay 域控制文件（面板写入，relay 读取；空表示关闭启停视图）")
 	relayStatus := fs.String("relay-status", relayctl.DefaultStatusPath(), "relay 域状态文件（relay 写入，面板读取；空表示关闭启停视图）")
 	fs.Parse(args)
@@ -107,6 +115,12 @@ func cmdDash(args []string) {
 		SessionEventsPath: *eventsFile,
 		SchedPolicyPath:   *schedFile,
 		LeasesPath:        *leasesFile,
+		ColabLeasePath:    *colabLease,
+		ColabControlPath:  *colabControl,
+		ColabHealthPath:   *colabHealth,
+		TasksPath:         *tasksFile,
+		TasksN:            *tasksN,
+		ExecQueuePath:     *execQueueFile,
 		RelayControlPath:  *relayControl,
 		RelayStatusPath:   *relayStatus,
 		LocalSys: func() proto.SysInfo {

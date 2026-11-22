@@ -65,6 +65,7 @@ type session struct {
 	commandID string // 创建该会话的 command_id；用于 Welcome 丢失后的幂等重试
 	cwd       string
 	cmdline   string // 脱敏后的命令行，仅用于展示
+	trace     string // 控制面提交时带的短 trace id（可空）
 	created   time.Time
 	p         *proc
 	resumable bool
@@ -390,8 +391,9 @@ func (s *session) run() {
 		terminateGroup(s.p.pid) // 进程走了但组里还有遗留的子孙
 	}
 	s.srv.smgr.remove(s)
-	logf("session end backend=%s pid=%d code=%d cwd=%s id=%s reason=%q attaches=%d age=%s",
-		s.srv.cfg.Name, s.p.pid, s.code, s.cwd, s.id, reason, attaches, time.Since(s.created).Round(time.Second))
+	logf("session end backend=%s pid=%d code=%d cwd=%s id=%s reason=%q attaches=%d age=%s trace=%s",
+		s.srv.cfg.Name, s.p.pid, s.code, s.cwd, s.id, reason, attaches,
+		time.Since(s.created).Round(time.Second), s.trace)
 }
 
 // destroy 终止会话：进程组先 TERM 后 KILL，环与队列作废。
@@ -734,7 +736,7 @@ var errDuplicate = errors.New("duplicate session")
 // startSession 启动子进程并登记会话，first 是它的第一条附件——会话一出生就是
 // ACTIVE，不存在"有进程但还没人接"的中间态。调用方必须已经拿到会话槽位；
 // 失败时槽位由本函数归还，成功后由 run 在进程退出时归还。
-func (s *Server) startSession(id, token, commandID, cwd string, argv []string, resumable bool, first *attachment) (*session, error) {
+func (s *Server) startSession(id, token, commandID, cwd string, argv []string, trace string, resumable bool, first *attachment) (*session, error) {
 	s.smgr.mu.Lock()
 	if id == "" {
 		id = newID()
@@ -762,7 +764,7 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, r
 	}
 	sess := &session{
 		srv: s, id: id, token: token, commandID: commandID, cwd: cwd, p: p,
-		cmdline: cmdline, created: time.Now(),
+		cmdline: cmdline, trace: trace, created: time.Now(),
 		resumable: resumable,
 		capBytes:  s.cfg.SessionReplayBytes,
 		base:      1,
@@ -780,7 +782,8 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, r
 	sess.mu.Unlock()
 	s.smgr.sessions[id] = sess
 	s.smgr.mu.Unlock()
-	logf("session start backend=%s pid=%d id=%s resumable=%v cwd=%s", s.cfg.Name, p.pid, id, resumable, cwd)
+	logf("session start backend=%s pid=%d id=%s resumable=%v cwd=%s trace=%s",
+		s.cfg.Name, p.pid, id, resumable, cwd, trace)
 
 	sess.pumps.Add(2)
 	go func() {
@@ -850,6 +853,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	// 可恢复路径需要双方同意：客户端带 resume=1，服务端配置了 grace。
 	// 否则走旧式帧序列，旧 client / 旧部署字节级兼容。
 	resumable := q.Get("resume") == "1" && s.cfg.SessionDetachGrace > 0
+	trace := cleanTrace(q.Get("trace"))
 
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -859,9 +863,9 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(proto.MaxFrame + 1024)
 
 	if resumable {
-		s.serveResumable(conn, cwd, argv)
+		s.serveResumable(conn, cwd, argv, trace)
 	} else {
-		s.serveLegacy(conn, cwd, argv)
+		s.serveLegacy(conn, cwd, argv, trace)
 	}
 }
 
@@ -890,14 +894,14 @@ func (s *Server) waitSlot(conn *websocket.Conn, notify bool, id, cwd string) err
 	return s.waitSessionSlotFor(ctx, id, cwd, onQueued)
 }
 
-func (s *Server) serveLegacy(conn *websocket.Conn, cwd string, argv []string) {
+func (s *Server) serveLegacy(conn *websocket.Conn, cwd string, argv []string, trace string) {
 	// 旧 client 不认识 Welcome 帧会直接忽略，所以排队反馈对它无害。
 	if err := s.waitSlot(conn, true, "", cwd); err != nil {
 		writeAndClose(conn, websocket.CloseTryAgainLater, "busy")
 		return
 	}
 	a := newAttachment(conn)
-	sess, err := s.startSession("", "", "", cwd, argv, false, a)
+	sess, err := s.startSession("", "", "", cwd, argv, trace, false, a)
 	if err != nil {
 		writeAndClose(conn, websocket.CloseInternalServerErr, err.Error())
 		return
@@ -922,7 +926,7 @@ func (s *Server) legacyPingEvery() time.Duration {
 	return iv
 }
 
-func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string) {
+func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string, trace string) {
 	reject := func(reason string) {
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_ = conn.WriteMessage(websocket.BinaryMessage,
@@ -987,7 +991,7 @@ func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string)
 			writeAndClose(conn, websocket.CloseTryAgainLater, "busy")
 			return
 		}
-		sess, err = s.startSession(hello.SessionID, hello.ResumeToken, hello.CommandID, cwd, argv, true, a)
+		sess, err = s.startSession(hello.SessionID, hello.ResumeToken, hello.CommandID, cwd, argv, trace, true, a)
 		if errors.Is(err, errDuplicate) {
 			reject("duplicate_session")
 			return

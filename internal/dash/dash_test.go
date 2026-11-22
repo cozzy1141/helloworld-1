@@ -18,6 +18,8 @@ import (
 	"github.com/stickland1101/bridge/internal/auth"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/router"
+	"github.com/stickland1101/bridge/internal/tasklog"
+	"github.com/stickland1101/bridge/internal/taskqueue"
 )
 
 const testToken = "dash-test-token"
@@ -269,7 +271,8 @@ func TestPageAndUnknownPath(t *testing.T) {
 	page := string(body)
 	// width=device-width 是移动端识别的前置条件：少了它手机会按 980px 虚拟屏渲染。
 	for _, want := range []string{"bridge", "api/state", "自动刷新", "width=device-width", "data-device",
-		"id=\"sessions\"", "id=\"failures\"", "api/sessions", "api/failures", "会话生命周期", "失败事件", "q.missing"} {
+		"id=\"sessions\"", "id=\"failures\"", "id=\"tasks\"", "api/sessions", "api/failures",
+		"会话生命周期", "失败事件", "任务历史", "q.missing"} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("页面缺少 %q", want)
 		}
@@ -750,6 +753,127 @@ func TestSchedEndpoint(t *testing.T) {
 	}
 	if st.MaxLocalCLI != 1 {
 		t.Fatalf("max_local_cli = %d", st.MaxLocalCLI)
+	}
+}
+
+func TestSchedEndpointIncludesColabLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "sched.json")
+	if err := os.WriteFile(policyPath, []byte(`{"mode":"observe"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	leasesPath := filepath.Join(dir, "leases.json")
+	if err := os.WriteFile(leasesPath, []byte(`{"version":1,"leases":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	colabLease := filepath.Join(dir, "colab-lease.json")
+	if err := os.WriteFile(colabLease, []byte(`{"version":1,"leases":[
+		{"backend":"colab","id":"lease-1","status":"active","expires_at":`+
+		fmt.Sprint(now+3600)+`}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	control := filepath.Join(dir, "colab-control.json")
+	if err := os.WriteFile(control, []byte(`{"version":1,"backends":{
+		"colab":{"drain_until":`+fmt.Sprint(now+600)+`,"reason":"maintenance"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	health := filepath.Join(dir, "colab-health.json")
+	if err := os.WriteFile(health, []byte(`{"version":1,"backends":{
+		"colab":{"consecutive_failures":2,"cooldown_until":`+fmt.Sprint(now+300)+
+		`,"last_error":"http 503"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := New(loadRouter(t, ""), Config{
+		History: 10, SchedPolicyPath: policyPath, LeasesPath: leasesPath,
+		ColabLeasePath: colabLease, ColabControlPath: control, ColabHealthPath: health,
+	})
+	c.Refresh(context.Background())
+	st := c.Snapshot().Sched
+	if st == nil || st.Colab == nil {
+		t.Fatalf("sched/colab 未采集：%+v", st)
+	}
+	if len(st.Colab.Leases) != 1 || st.Colab.Leases[0].Backend != "colab" {
+		t.Fatalf("colab leases = %+v", st.Colab.Leases)
+	}
+	if st.Colab.Control["colab"].Reason != "maintenance" {
+		t.Fatalf("control = %+v", st.Colab.Control)
+	}
+	if st.Colab.Health["colab"].ConsecutiveFailures != 2 {
+		t.Fatalf("health = %+v", st.Colab.Health)
+	}
+}
+
+func TestTasksEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	tasksPath := filepath.Join(dir, "tasks.jsonl")
+	lines := []string{
+		`{"phase":"start","trace":"tr-1","kind":"exec","backend":"colab","mode":"remote","argv0":"nvidia-smi","started_at":1700000000000}`,
+		`{"phase":"end","trace":"tr-1","kind":"exec","backend":"colab","mode":"remote","exit_code":0,"dur_ms":42,"remote_pid":77,"peak_rss_mb":88,"ended_at":1700000000042}`,
+		`{"phase":"start","trace":"tr-2","kind":"acp","backend":"agent","mode":"remote","adapter":"claude-agent-acp","started_at":1700000001000}`,
+	}
+	if err := os.WriteFile(tasksPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := New(loadRouter(t, ""), Config{History: 10, TasksPath: tasksPath, TasksN: 10})
+	c.Refresh(context.Background())
+
+	recs, err := tasklog.Read(tasksPath, 10)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("tasklog.Read = %+v err=%v", recs, err)
+	}
+	if recs[0].Trace != "tr-2" && recs[0].Trace != "tr-1" {
+		t.Fatalf("任务顺序异常: %+v", recs)
+	}
+
+	srv := httptest.NewServer(c.Handler(""))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/tasks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		OK      bool             `json:"ok"`
+		Enabled bool             `json:"enabled"`
+		Tasks   []tasklog.Record `json:"tasks"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 || !body.Enabled || len(body.Tasks) != 2 {
+		t.Fatalf("api/tasks = %d %+v", resp.StatusCode, body)
+	}
+	var merged tasklog.Record
+	for _, r := range body.Tasks {
+		if r.Trace == "tr-1" {
+			merged = r
+		}
+	}
+	if merged.PeakRSSMB != 88 || merged.RemotePID != 77 || merged.DurMS != 42 {
+		t.Fatalf("start/end 未合并: %+v", merged)
+	}
+}
+
+func TestExecQueueVisible(t *testing.T) {
+	dir := t.TempDir()
+	qpath := filepath.Join(dir, "exec-queue.json")
+	q := taskqueue.Open(qpath)
+	if _, err := q.Enqueue(taskqueue.Ticket{
+		ID: "tr-q", PID: os.Getpid(), StartTicks: taskqueue.SelfStartTicks(),
+		EstMB: 300, Want: "colab",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := New(loadRouter(t, ""), Config{History: 10, ExecQueuePath: qpath})
+	c.Refresh(context.Background())
+	snap := c.Snapshot()
+	if !snap.ExecQueueOn || len(snap.ExecQueue) != 1 {
+		t.Fatalf("exec queue 未采集：on=%v q=%+v err=%q",
+			snap.ExecQueueOn, snap.ExecQueue, snap.ExecQueueErr)
+	}
+	if snap.ExecQueue[0].ID != "tr-q" || snap.ExecQueue[0].EstMB != 300 {
+		t.Fatalf("ticket = %+v", snap.ExecQueue[0])
 	}
 }
 

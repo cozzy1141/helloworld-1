@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/stickland1101/bridge/internal/proto"
 )
 
 // fixProc 造一棵假的 /proc 树：解析逻辑全部走这两棵目录，测试不依赖跑测机器。
@@ -264,5 +266,31 @@ func TestSysHonorsOSReleaseOverride(t *testing.T) {
 	si := p.Sys("/")
 	if si.OS != "Debian GNU/Linux 12 (bookworm)" {
 		t.Fatalf("OS=%q，应读取 BRIDGE_OS_RELEASE 指定的宿主 os-release", si.OS)
+	}
+}
+
+func TestFilterProcTreeKeepsOnlyRootAndDescendants(t *testing.T) {
+	list := []proto.Proc{
+		{PID: 100, PPID: 1, RSSM: 10},
+		{PID: 101, PPID: 100, RSSM: 20},
+		{PID: 102, PPID: 101, RSSM: 5},
+		{PID: 200, PPID: 1, RSSM: 999},
+	}
+	got := filterProcTree(list, 100)
+	if len(got) != 3 {
+		t.Fatalf("got=%+v", got)
+	}
+	for _, p := range got {
+		if p.PID == 200 {
+			t.Fatalf("不应包含无关进程: %+v", got)
+		}
+	}
+	if got := filterProcTree(list, 404); len(got) != 0 {
+		t.Fatalf("未知 pid 应返回空: %+v", got)
+	}
+	// 环（异常 /proc 竞态）不能导致无限递归。
+	cycle := []proto.Proc{{PID: 1, PPID: 2}, {PID: 2, PPID: 1}}
+	if got := filterProcTree(cycle, 1); len(got) != 2 {
+		t.Fatalf("cycle=%+v", got)
 	}
 }

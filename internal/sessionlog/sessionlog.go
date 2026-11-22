@@ -57,6 +57,9 @@ type Event struct {
 	// SID 是 pi 会话 id（来自 --session/--session-id 参数或运行时事件）。
 	// 面板用它把放置规则精确绑定到某一条会话；新会话识别到之前为空。
 	SID string `json:"sid,omitempty"`
+	// Trace 是控制面生成的一次调用短 id；用于把 shim 日志、执行端日志与
+	// 面板上的失败事件对上。旧版本没有该字段，读取方应容忍缺失。
+	Trace string `json:"trace,omitempty"`
 }
 
 // Writer 追加写事件到 JSONL 文件。
@@ -67,6 +70,7 @@ type Writer struct {
 	mu    sync.RWMutex
 	cwd   string
 	sid   string
+	trace string
 }
 
 // DefaultPath 返回会话事件文件的默认路径（shim 与 dash 共用）。
@@ -108,14 +112,24 @@ func (w *Writer) SetSID(id string) {
 	w.mu.Unlock()
 }
 
-// Emit 写一条事件。TS 与 MS 自动补全，ID/Cwd/SID 自动带入。
+// SetTrace 记录本次调用的 trace id，之后的事件都会带上它。
+func (w *Writer) SetTrace(id string) {
+	if w == nil || id == "" {
+		return
+	}
+	w.mu.Lock()
+	w.trace = id
+	w.mu.Unlock()
+}
+
+// Emit 写一条事件。TS 与 MS 自动补全，ID/Cwd/SID/Trace 自动带入。
 func (w *Writer) Emit(kind, backend, reason string, code int, fail bool) {
 	if w == nil || w.path == "" {
 		return
 	}
 	now := time.Now().UnixNano()
 	w.mu.RLock()
-	cwd, sid := w.cwd, w.sid
+	cwd, sid, trace := w.cwd, w.sid, w.trace
 	w.mu.RUnlock()
 	e := Event{
 		TS:      now / 1e9,
@@ -128,6 +142,7 @@ func (w *Writer) Emit(kind, backend, reason string, code int, fail bool) {
 		Reason:  reason,
 		MS:      (now - w.start) / 1e6,
 		SID:     sid,
+		Trace:   trace,
 	}
 	w.write(e)
 }
@@ -152,7 +167,7 @@ func (w *Writer) write(e Event) {
 	if st, err := os.Stat(w.path); err == nil && st.Size() > maxFileBytes {
 		rotate(w.path)
 	}
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return
 	}

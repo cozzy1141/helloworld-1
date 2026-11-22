@@ -12,6 +12,8 @@ cd "$(dirname "$0")/.."
 BRIDGE=./bridge
 TOKEN="reversetest-token-0123456789abcdef"
 WORK=$(mktemp -d /tmp/bridge-reverse.XXXXXX)
+export BRIDGE_TASKS="$WORK/tasks.jsonl"
+export BRIDGE_QUEUE="$WORK/exec-queue.json"
 LOG_R="$WORK/relay.log"
 LOG_S="$WORK/serve.log"
 CFG="$WORK/backends.json"

@@ -15,6 +15,8 @@ BIN=$(readlink -f "${1:-./bridge}")
 [ -x "$BIN" ] || { echo "找不到 $BIN"; exit 2; }
 
 WORK=$(mktemp -d /tmp/bridge-place.XXXXXX)
+export BRIDGE_TASKS="$WORK/tasks.jsonl"
+export BRIDGE_QUEUE="$WORK/exec-queue.json"
 RPORT=18893 BPORT=19013
 TOKEN="placement-regress-token-0123456789ab"
 export BRIDGE_TOKEN="$TOKEN" RELAY_TOKEN="$TOKEN"

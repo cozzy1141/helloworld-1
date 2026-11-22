@@ -30,6 +30,8 @@ import (
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionlog"
+	"github.com/stickland1101/bridge/internal/tasklog"
+	"github.com/stickland1101/bridge/internal/taskqueue"
 )
 
 // Sample 是一个时间点的趋势样本（只存画曲线要用的几个数，省内存）。
@@ -84,10 +86,11 @@ type Snapshot struct {
 	Backends   []Backend            `json:"backends"`
 	Queue      QueueState           `json:"queue"`
 	HistoryErr string               `json:"history_err"`
-	Sessions   []sessionlog.Session `json:"sessions"`     // 会话生命周期（最近 N 个）
-	Failures   []sessionlog.Event   `json:"failures"`     // 失败事件（最近 N 条）
-	EventsErr  string               `json:"events_err"`   // 事件文件读取错误
-	Me         Viewer               `json:"me,omitempty"` // 当前访问者身份（Handler 注入，不落采集缓存）
+	Sessions   []sessionlog.Session `json:"sessions"`            // 会话生命周期（最近 N 个）
+	Failures   []sessionlog.Event   `json:"failures"`            // 失败事件（最近 N 条）
+	EventsErr  string               `json:"events_err"`          // 事件文件读取错误
+	TasksErr   string               `json:"tasks_err,omitempty"` // 任务历史读取错误
+	Me         Viewer               `json:"me,omitempty"`        // 当前访问者身份（Handler 注入，不落采集缓存）
 	// Pins 是会话放置规则（key → 目标后端）。面板据此在会话卡片上显示
 	// "将在哪运行"，并支持拖拽修改。
 	Pins map[string]placement.Pin `json:"pins,omitempty"`
@@ -95,6 +98,15 @@ type Snapshot struct {
 	Sched *SchedState `json:"sched,omitempty"`
 	// Relay 是 relay group 的启停控制视图。
 	Relay *RelayState `json:"relay,omitempty"`
+	// Tasks 是 trace 级任务历史（bridge exec / acp-remote 写入，最近 N 条）。
+	Tasks []tasklog.Record `json:"tasks,omitempty"`
+	// TasksOn 表示面板配置了任务历史文件（即使暂时为空）。
+	TasksOn bool `json:"tasks_on,omitempty"`
+	// ExecQueue 是 bridge exec/acp-remote 的跨进程 FIFO 票据队列。
+	ExecQueue []taskqueue.Ticket `json:"exec_queue,omitempty"`
+	// ExecQueueOn 表示面板配置了票据文件。
+	ExecQueueOn  bool   `json:"exec_queue_on,omitempty"`
+	ExecQueueErr string `json:"exec_queue_err,omitempty"`
 }
 
 // SchedState 是面板用的调度快照。
@@ -117,6 +129,15 @@ type SchedState struct {
 	// Affinities 是跨 codeg 重启的落点记忆（只读展示，身份字段已脱敏）。
 	Affinities   []sched.Affinity `json:"affinities"`
 	AffinityPath string           `json:"affinity_path"`
+	// Colab 是临时执行端的租约/排空/失败冷却视图。没有配置/没有文件时为 nil。
+	Colab *ColabState `json:"colab,omitempty"`
+}
+
+// ColabState 是面板用的 Colab 生命周期快照（不含任何 token）。
+type ColabState struct {
+	Leases  []sched.ColabLease            `json:"leases"`
+	Control map[string]sched.ColabControl `json:"control,omitempty"`
+	Health  map[string]sched.ColabHealth  `json:"health,omitempty"`
 }
 
 // Config 是采集器参数。
@@ -136,9 +157,22 @@ type Config struct {
 	SessionEventsPath string
 	SessionEventsN    int // 读取的事件条数上限，<=0 用默认 500
 
+	// TasksPath 是 tasklog 的 JSONL（bridge exec / acp-remote 写）。
+	// 空表示不展示任务历史。
+	TasksPath string
+	TasksN    int // 最近多少条，<=0 用默认 50
+
+	// ExecQueuePath 是 taskqueue 的票据文件（bridge exec/acp-remote -wait）。
+	// 空表示不展示跨进程排队。
+	ExecQueuePath string
+
 	// 资源调度视图：策略文件与租约文件。任一为空则关闭调度卡片/接口。
 	SchedPolicyPath string
 	LeasesPath      string
+	// Colab 生命周期文件。空表示用 bridge 的标准路径（BRIDGE_COLAB_* 可覆盖）。
+	ColabLeasePath   string
+	ColabControlPath string
+	ColabHealthPath  string
 
 	// Relay 控制/状态文件：控制文件由面板写入、relay 读取；状态文件反向。
 	// 任一为空则关闭面板的“Relay 域”启停视图。
@@ -207,18 +241,37 @@ func (c *Collector) Snapshot() Snapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	out := Snapshot{
-		TS:         c.snap.TS,
-		Version:    c.snap.Version,
-		HistoryErr: c.snap.HistoryErr,
-		Queue:      c.snap.Queue,
-		EventsErr:  c.snap.EventsErr,
-		Sessions:   append([]sessionlog.Session{}, c.snap.Sessions...),
-		Failures:   append([]sessionlog.Event{}, c.snap.Failures...),
-		Backends:   make([]Backend, len(c.snap.Backends)),
+		TS:           c.snap.TS,
+		Version:      c.snap.Version,
+		HistoryErr:   c.snap.HistoryErr,
+		Queue:        c.snap.Queue,
+		EventsErr:    c.snap.EventsErr,
+		TasksErr:     c.snap.TasksErr,
+		TasksOn:      c.snap.TasksOn,
+		ExecQueue:    append([]taskqueue.Ticket{}, c.snap.ExecQueue...),
+		ExecQueueOn:  c.snap.ExecQueueOn,
+		ExecQueueErr: c.snap.ExecQueueErr,
+		Sessions:     append([]sessionlog.Session{}, c.snap.Sessions...),
+		Tasks:        append([]tasklog.Record{}, c.snap.Tasks...),
+		Failures:     append([]sessionlog.Event{}, c.snap.Failures...),
+		Backends:     make([]Backend, len(c.snap.Backends)),
 	}
 	if c.snap.Sched != nil {
 		s := *c.snap.Sched
 		s.Leases = append([]sched.Lease{}, c.snap.Sched.Leases...)
+		if c.snap.Sched.Colab != nil {
+			s.Colab = &ColabState{
+				Leases:  append([]sched.ColabLease{}, c.snap.Sched.Colab.Leases...),
+				Control: map[string]sched.ColabControl{},
+				Health:  map[string]sched.ColabHealth{},
+			}
+			for k, v := range c.snap.Sched.Colab.Control {
+				s.Colab.Control[k] = v
+			}
+			for k, v := range c.snap.Sched.Colab.Health {
+				s.Colab.Health[k] = v
+			}
+		}
 		out.Sched = &s
 	}
 	if c.snap.Relay != nil {
@@ -332,6 +385,33 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		out.Failures = sessionlog.FailureEvents(events)
 		if _, err := os.Stat(c.cfg.SessionEventsPath); err != nil {
 			out.EventsErr = "事件文件不可读: " + err.Error()
+		}
+	}
+
+	// trace 级任务历史：bridge exec / acp-remote 每 10s 内写入 start/end。
+	out.Tasks = []tasklog.Record{}
+	out.TasksOn = c.cfg.TasksPath != ""
+	if c.cfg.TasksPath != "" {
+		n := c.cfg.TasksN
+		if n <= 0 {
+			n = 50
+		}
+		recs, err := tasklog.Read(c.cfg.TasksPath, n)
+		if err != nil {
+			out.TasksErr = "任务历史不可读: " + err.Error()
+		} else {
+			out.Tasks = append(out.Tasks, recs...)
+		}
+	}
+
+	// 跨进程 FIFO 票据：bridge exec/acp-remote 的 -wait 队列。
+	out.ExecQueueOn = c.cfg.ExecQueuePath != ""
+	if c.cfg.ExecQueuePath != "" {
+		tickets, err := taskqueue.Open(c.cfg.ExecQueuePath).Snapshot()
+		if err != nil {
+			out.ExecQueueErr = "执行队列不可读: " + err.Error()
+		} else {
+			out.ExecQueue = tickets
 		}
 	}
 
@@ -464,6 +544,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handlePlacement(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
 			c.handleFailures(w, r)
+		case strings.HasSuffix(p, "/api/tasks"):
+			c.handleTasks(w, r)
 		case strings.HasSuffix(p, "/api/logs/sources"):
 			c.handleLogSources(w, r)
 		case strings.HasSuffix(p, "/api/logs"):
@@ -701,5 +783,29 @@ func (c *Collector) collectSched() *SchedState {
 		Leases:         leases,
 		Affinities:     affs,
 		AffinityPath:   st.AffinityPath,
+		Colab:          collectColab(c.cfg),
 	}
+}
+
+// collectColab 读取 admin 发布的租约/排空/冷却视图。三个文件都不含 token；
+// 缺失/损坏按空状态处理，不影响面板其余部分。
+func collectColab(cfg Config) *ColabState {
+	lp := cfg.ColabLeasePath
+	if lp == "" {
+		lp = sched.DefaultColabLeasePath()
+	}
+	cp := cfg.ColabControlPath
+	if cp == "" {
+		cp = sched.DefaultColabControlPath()
+	}
+	hp := cfg.ColabHealthPath
+	if hp == "" {
+		hp = sched.DefaultColabHealthPath()
+	}
+	st := sched.LoadColabRuntimeStateFrom(lp, cp, hp)
+	leases := st.ColabLeases()
+	if leases == nil {
+		leases = []sched.ColabLease{}
+	}
+	return &ColabState{Leases: leases, Control: st.Control, Health: st.Health}
 }

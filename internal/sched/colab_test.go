@@ -254,3 +254,17 @@ func TestColabStaleLeaseFileDoesNotHideNewRuntime(t *testing.T) {
 		t.Fatalf("应以执行端自报为准: %+v", adm.Lease)
 	}
 }
+
+func TestColabReserveNegativeIsNoReserve(t *testing.T) {
+	p := DefaultPolicy()
+	p.Colab.ReserveSlots = -1
+	p.normalize()
+	if got := p.Colab.Reserved(); got != 0 {
+		t.Fatalf("reserve_slots=-1 应表示不保留，得到 %d", got)
+	}
+	p.Colab.ReserveSlots = 0
+	p.normalize()
+	if got := p.Colab.Reserved(); got != 1 {
+		t.Fatalf("reserve_slots=0 应默认保留 1，得到 %d", got)
+	}
+}

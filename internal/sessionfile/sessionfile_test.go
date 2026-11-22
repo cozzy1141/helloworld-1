@@ -191,3 +191,22 @@ func TestLatestSessionSkipsBroken(t *testing.T) {
 		t.Fatalf("LatestSession=%q want %q", got, good)
 	}
 }
+
+// 显式 --session-dir 时，执行端路径也要映射到该目录，而不是原样丢到 /tmp。
+func TestResolveRemotePathWithSessionDir(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
+	t.Setenv("BRIDGE_REMOTE_SESSION_DIR", "")
+	cwd := "/work/proj"
+	dir := filepath.Join(t.TempDir(), "sessions")
+	remote := "/tmp/.pi/agent/sessions/--work-proj--/2026-01-01T00-00-00-000Z_remote.jsonl"
+	p, ok := Resolve([]string{"--session-dir", dir, "--session", remote}, cwd)
+	if !ok || p.HasLocal {
+		t.Fatalf("plan=%+v ok=%v", p, ok)
+	}
+	want := filepath.Join(dir, filepath.Base(remote))
+	if p.LocalPath != want {
+		t.Fatalf("local=%q want %q", p.LocalPath, want)
+	}
+}

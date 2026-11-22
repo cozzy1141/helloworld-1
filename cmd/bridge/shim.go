@@ -22,6 +22,7 @@ import (
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/placement"
+	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
@@ -53,6 +54,13 @@ func cmdShim(args []string) {
 		sessPath = p
 	}
 	logf.sess = sessionlog.NewWriter(sessPath, sessionlog.NewSessionID(), "")
+	// trace 优先用上游注入的（wrapper 可以把同一条任务 id 传下来）；没有就生成。
+	// 它只进日志/事件，不参与协议或鉴权。
+	traceID := strings.TrimSpace(os.Getenv("BRIDGE_TRACE_ID"))
+	if traceID == "" {
+		traceID = preflight.NewTraceID()
+	}
+	logf.sess.SetTrace(traceID)
 	logf.event(sessionlog.KindStart, "", "", 0, false)
 
 	// stdin 必须从第一毫秒就开始读：codeg 拉起进程后立刻就会写第一条 prompt，
@@ -399,9 +407,9 @@ func cmdShim(args []string) {
 		pc := sessionclient.Config{
 			Dial: func(ctx context.Context) (*websocket.Conn, error) {
 				if resume {
-					return c.SessionResumable(ctx, remoteCwd, dialArgv)
+					return c.SessionResumableTraced(ctx, remoteCwd, dialArgv, traceID)
 				}
-				return c.Session(ctx, remoteCwd, dialArgv)
+				return c.SessionTraced(ctx, remoteCwd, dialArgv, traceID)
 			},
 			Resume: resume,
 			Input:  stdinBuf,

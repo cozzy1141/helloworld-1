@@ -12,6 +12,8 @@ BIN=$(readlink -f "${1:-./bridge}")
 [ -x "$BIN" ] || { echo "找不到可执行文件 $BIN（先 make build）"; exit 2; }
 
 WORK=$(mktemp -d /tmp/bridge-life.XXXXXX)
+export BRIDGE_TASKS="$WORK/tasks.jsonl"
+export BRIDGE_QUEUE="$WORK/exec-queue.json"
 RELAY_PORT=${RELAY_PORT:-18895}
 BACKEND_PORT=${BACKEND_PORT:-19015}
 GRACE=${GRACE:-6}

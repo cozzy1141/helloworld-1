@@ -4,6 +4,13 @@ DOCKER_VERSION ?= $(VERSION)
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 DIST    := dist/bridge-$(VERSION)
 
+# e2e 端口：默认避开线上 18880/18881/19001/19002。
+RELAY_PORT   ?= 18891
+BACKEND_PORT ?= 19012
+# agent shell 常常导出 BRIDGE_AGENT=claude；回归脚本按 pi 语义测试，必须清掉。
+TEST_ENV := env -u BRIDGE_AGENT
+REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
+
 .PHONY: all build test regress e2e realtest vet bundle clean \
 	docker-build docker-relay docker-executor docker-smoke
 
@@ -19,19 +26,21 @@ test:
 	go test ./...
 
 regress: build
-	bash test/regress.sh ./$(BIN)
-	bash test/reverse_test.sh ./$(BIN)
-	bash test/relay_groups_regress.sh ./$(BIN)
+	$(REGRESS_ENV) bash test/regress.sh ./$(BIN)
+	$(TEST_ENV) bash test/reverse_test.sh ./$(BIN)
+	$(TEST_ENV) bash test/relay_groups_regress.sh ./$(BIN)
+	bash test/codeg_binaries_gc_test.sh
 
 # 全量端到端：端口与线上（18880/19001）错开，不触碰生产进程。
 e2e: build
-	bash test/regress.sh ./$(BIN)
-	bash test/reverse_test.sh ./$(BIN)
-	bash test/relay_groups_regress.sh ./$(BIN)
-	bash test/lifecycle_regress.sh ./$(BIN)
-	bash test/mixed_regress.sh ./$(BIN)
-	bash test/api_contract.sh ./$(BIN)
-	bash test/placement_regress.sh ./$(BIN)
+	$(REGRESS_ENV) bash test/regress.sh ./$(BIN)
+	$(TEST_ENV) bash test/reverse_test.sh ./$(BIN)
+	$(TEST_ENV) bash test/relay_groups_regress.sh ./$(BIN)
+	$(TEST_ENV) bash test/lifecycle_regress.sh ./$(BIN)
+	$(TEST_ENV) bash test/mixed_regress.sh ./$(BIN)
+	$(TEST_ENV) bash test/api_contract.sh ./$(BIN)
+	$(TEST_ENV) bash test/placement_regress.sh ./$(BIN)
+	bash test/codeg_binaries_gc_test.sh
 
 # 实机回测：需要真实模型端点密钥（只经环境变量传入）。
 realtest: build
@@ -74,3 +83,8 @@ docker-smoke:
 clean:
 	rm -f $(BIN)
 	rm -rf dist
+	go clean -testcache
+
+# 只清 Go 测试缓存（Colab/CI 磁盘紧张时用）。
+clean-testcache:
+	go clean -testcache

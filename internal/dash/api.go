@@ -218,3 +218,29 @@ func (c *Collector) handleAdminAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, map[string]any{"ok": true, "entries": entries})
 }
+
+// handleTasks 返回 trace 级任务历史（最近 N 条）。
+// TasksPath 未配置时返回 enabled=false，而不是 404：前端可以稳定地显示“未启用”。
+func (c *Collector) handleTasks(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "只接受 GET", http.StatusMethodNotAllowed)
+		return
+	}
+	n := 50
+	if s := r.URL.Query().Get("n"); s != "" {
+		if v, err := strconv.Atoi(s); err == nil && v > 0 {
+			n = v
+		}
+	}
+	snap := c.Snapshot()
+	tasks := snap.Tasks
+	if len(tasks) > n {
+		tasks = tasks[:n]
+	}
+	writeJSON(w, map[string]any{
+		"ok":      true,
+		"enabled": c.cfg.TasksPath != "",
+		"tasks":   tasks,
+		"err":     snap.TasksErr,
+	})
+}

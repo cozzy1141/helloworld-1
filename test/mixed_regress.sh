@@ -16,6 +16,8 @@ set -u
 NEW=$(readlink -f "${1:?用法: mixed_regress.sh <新二进制> [旧二进制]}")
 OLD_REF=${MIXED_OLD_REF:-44093ab}
 WORK=$(mktemp -d /tmp/bridge-mixed.XXXXXX)
+export BRIDGE_TASKS="$WORK/tasks.jsonl"
+export BRIDGE_QUEUE="$WORK/exec-queue.json"
 PIDS=""
 cleanup() {
   for p in $PIDS; do kill -9 "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
@@ -123,9 +125,10 @@ JSON
     fi
   fi
 
-  # exec 往返。
+  # exec 往返。旧版 handleExec 先 Wait 再读 StdoutPipe，进程秒退时可能丢尾巴；
+  # 这里留 200ms 给旧版读协程（验证的是隧道兼容，不是旧版已知缺陷）。
   local out
-  out=$(BRIDGE_CONFIG="$cfg" "$NEW" exec -cwd /tmp -- /bin/echo mixed-ok 2>&1)
+  out=$(BRIDGE_CONFIG="$cfg" "$NEW" exec -cwd /tmp -- /bin/sh -c 'echo mixed-ok; sleep 0.2' 2>&1)
   ck "exec 往返" "$out" "mixed-ok"
 
   # 3MiB 大负载（覆盖切片/流控在两种模式下的行为）。
