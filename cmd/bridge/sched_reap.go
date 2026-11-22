@@ -43,8 +43,10 @@ func cmdSchedReap(args []string) {
 	}
 	policy, perr := sched.LoadPolicy(cfgPath)
 	if perr != nil {
-		fmt.Fprintf(os.Stderr, "sched reap: 读取策略 %s 失败：%v（使用默认值）\n", cfgPath, perr)
-		policy = sched.DefaultPolicy()
+		// 回收是破坏性操作：策略读坏时绝不能退回“默认开启、默认 enforce”，
+		// 否则一个坏 JSON 就可能让 cron 按默认阈值杀进程。宁可本次不清理。
+		fmt.Fprintf(os.Stderr, "sched reap: 读取策略 %s 失败：%v（拒绝使用默认策略执行回收）\n", cfgPath, perr)
+		os.Exit(1)
 	}
 
 	fs := flag.NewFlagSet("sched reap", flag.ExitOnError)

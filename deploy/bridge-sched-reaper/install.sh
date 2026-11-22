@@ -57,7 +57,7 @@ need_crontab() {
 cron_line() {
   local extra=""
   [ "$MODE" = "observe" ] && extra=" -dry-run"
-  printf '* * * * * HOME=%s %s sched reap -quiet%s >>%s 2>&1 %s' \
+  printf '* * * * * HOME=%s %s sched reap -quiet%s >>%s 2>&1 %s\n' \
     "$HOME_DIR" "$BIN" "$extra" "$CRON_LOG" "$MARK"
 }
 
@@ -67,6 +67,10 @@ rewrite_cron() {
   crontab -l 2>/dev/null | grep -vF "$MARK" >"$tmp" || true
   if [ "$add" = "yes" ]; then
     cron_line >>"$tmp"
+  fi
+  # crontab(1) 要求文件以换行结尾；grep 在最后一行无换行时会保留原样。
+  if [ -s "$tmp" ]; then
+    printf '\n' >>"$tmp"
   fi
   crontab "$tmp"
   rm -f "$tmp"
