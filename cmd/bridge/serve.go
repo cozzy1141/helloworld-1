@@ -50,7 +50,7 @@ func cmdServe(args []string) {
 	execLinger := fs.Duration("exec-linger", 0, "任务 exit 帧后继续持有连接多久（如 250ms），给慢链路留出最后一帧的送达时间")
 	session := fs.Bool("session", true, "允许长驻会话")
 	readOnly := fs.Bool("read-only", false, "只读模式，拒绝执行与写入")
-	childHome := fs.String("child-home", envOr("BRIDGE_CHILD_HOME", "/tmp"), "子进程的 HOME（pi 的认证与会话文件所在）；默认 /tmp")
+	childHome := fs.String("child-home", envOr("BRIDGE_CHILD_HOME", "/tmp"), "子进程的 HOME（claude 等需要持久 HOME 的 agent）；pi 的配置/会话目录另由 PI_CODING_AGENT_DIR 固定为 /tmp/.pi/agent（env BRIDGE_REMOTE_AGENT_DIR）")
 	envPass := fs.String("env-passthrough", envOr("BRIDGE_ENV_PASSTHROUGH", ""), "逗号分隔：从 serve 环境透传给子进程的变量（如 Colab 的 LD_LIBRARY_PATH）")
 	connect := fs.String("connect", "", "必填：relay 注册端点，如 wss://relay:8780/v1/tunnel/register")
 	reconnectDelay := fs.Duration("reconnect-delay", 1*time.Second, "断线重连基础间隔（指数退避，封顶 30s）")

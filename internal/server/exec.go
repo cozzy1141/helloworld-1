@@ -188,6 +188,23 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// piAgentDir 返回执行端 pi 的配置目录。
+//
+// 必须与 shim 的同步目标保持一致：cmd/bridge/shim.go 的 ensurePiAuth 默认把
+// auth.json/models.json 推到 /tmp/.pi/agent，internal/sessionfile 的远端
+// sessions 根也固定为 /tmp/.pi/agent/sessions。-child-home 只改变 HOME
+// （claude 的 --resume/auth 需要持久 HOME），不能让 pi 的配置目录跟着漂移：
+// 否则 pi 会在空 provider 注册表下以 "No API key found..." 拒绝每一轮，而
+// pi-acp 会把它翻译成 authRequired，面板显示成「需要重新登录」。
+//
+// 需要自定义时两端都设置 BRIDGE_REMOTE_AGENT_DIR。
+func piAgentDir() string {
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_AGENT_DIR")); v != "" {
+		return v
+	}
+	return "/tmp/.pi/agent"
+}
+
 // buildEnv 合并基础环境与请求环境；extra 中的键覆盖同名基础变量。
 // 覆盖能力用于后端声明自定义 PATH（如容器内 node/pi 位于非标准路径）。
 // HOME 固定为 /tmp：容器/沙箱里通常只有 /tmp 可写，pi 的认证与会话文件都放那里。
@@ -195,13 +212,19 @@ func buildEnv(extra map[string]string) []string { return buildEnvHome("/tmp", ex
 
 // buildEnvHome 是 buildEnv 的指定 HOME 版本：执行端可以用 -child-home 把
 // 子进程的 HOME 指到别处（测试隔离、或工作区在持久盘上的部署）。
+// 注意 HOME 只影响 claude 等需要持久 HOME 的 agent；pi 的配置/会话目录由
+// PI_CODING_AGENT_DIR 固定（见 piAgentDir），与 shim 的同步路径保持一致。
 func buildEnvHome(home string, extra map[string]string, passthrough ...string) []string {
 	if home == "" {
 		home = "/tmp"
 	}
+	piDir := piAgentDir()
 	base := []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
 		"HOME=" + home,
+		// 固定 pi 的配置/会话目录；不随 -child-home 漂移。extra 可覆盖。
+		"PI_CODING_AGENT_DIR=" + piDir,
+		"PI_CODING_AGENT_SESSION_DIR=" + strings.TrimRight(piDir, "/") + "/sessions",
 		"LANG=C.UTF-8",
 		"TMPDIR=/tmp",
 		"PYTHONUNBUFFERED=1",

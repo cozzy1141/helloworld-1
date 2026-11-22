@@ -783,3 +783,35 @@ func TestCreateRetryWithoutToken(t *testing.T) {
 	c2.stdin("still\n")
 	c2.read(2*time.Second, true, c2.has("still\n"))
 }
+
+// 会话子进程的 HOME 可以因 -child-home 变成持久目录，但 pi 的配置/会话目录
+// 必须固定在 shim 的同步目标 /tmp/.pi/agent，否则 pi 会在空注册表下拒绝每轮。
+func TestSessionChildEnvPinsPiConfigDir(t *testing.T) {
+	t.Setenv("BRIDGE_REMOTE_AGENT_DIR", "")
+	root := t.TempDir()
+	home := filepath.Join(root, "child-home")
+	ts, _ := engineServer(t, Config{AllowedRoots: []string{root}, ChildHome: home})
+	conn := dialSession(t, ts, root, "sh", "-c", "echo HOME=$HOME; echo PI=$PI_CODING_AGENT_DIR; echo PS=$PI_CODING_AGENT_SESSION_DIR")
+
+	var stdout string
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		f, _ := proto.Parse(data)
+		if f.Type == proto.TypeStdout {
+			stdout += string(f.Data)
+		}
+	}
+	if !strings.Contains(stdout, "HOME="+home+"\n") {
+		t.Fatalf("child home 未生效: %q", stdout)
+	}
+	if !strings.Contains(stdout, "PI=/tmp/.pi/agent\n") {
+		t.Fatalf("pi 配置目录未固定到 /tmp/.pi/agent: %q", stdout)
+	}
+	if !strings.Contains(stdout, "PS=/tmp/.pi/agent/sessions\n") {
+		t.Fatalf("pi sessions 目录未固定: %q", stdout)
+	}
+}
