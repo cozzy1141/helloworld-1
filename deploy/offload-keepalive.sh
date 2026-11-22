@@ -28,7 +28,7 @@ if ! pid_alive "$STATE/mcp-relay.pid" 'codeg-mcp-relay'; then
 fi
 
 if ! pid_alive "$STATE/mcp-tunnel.pid" '18991'; then
-  nohup ssh -N -o StrictHostKeyChecking=no -o ExitOnForwardFailure=yes \
+  nohup ssh -N -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
     -R 127.0.0.1:18991:127.0.0.1:18990 root@8.219.203.228 \
     >> "$STATE/mcp-tunnel.log" 2>&1 < /dev/null 9>&- &
@@ -47,7 +47,7 @@ fi
 # 让 CLI 原生 Bash/Read/Write/Edit 也能直接用控制面绝对路径。脚本幂等；
 # serve 重启后 namespace 会重建，这里每分钟自动补上。
 if [ -f /home/collin/bridge/deploy/exec-path-mirror.sh ]; then
-  ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=8 \
+  ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=8 \
     -o ControlMaster=auto -o ControlPath=/tmp/offload-keepalive-%r@%h:%p \
     -o ControlPersist=120 \
     root@8.219.203.228 'bash -s' \

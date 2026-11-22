@@ -81,8 +81,14 @@ relay 注册，所有流量走同一条隧道的逻辑流：
 
 ```bash
 # 1) 控制面：启动中继。每个后端占一个本机端口供 shim 连接。
+#    静态写法（后端列表固定）：
 RELAY_TOKEN=... ./bridge relay -listen :18880 \
   -backend agent=127.0.0.1:19001 -backend agent2=127.0.0.1:19002
+#    托管写法（推荐）：后端列表来自执行端策略目录，加/删账号不用重启 relay。
+#    每 2s 轮询一次；systemctl reload（SIGHUP）可立即重扫。改同一后端的监听端口
+#    也会热生效：先开新端口，成功后再关旧端口，坏配置不会踢掉在线执行端。
+RELAY_TOKEN=... ./bridge relay -listen :18880 \
+  -policy-dir ~/.config/bridge/executors -policy-relay-port 18880
 
 # 2) 执行端：主动外连注册（无 -listen / 无证书 / 无公网端口）
 BRIDGE_TOKEN=... ./bridge serve -connect wss://relay.example.com:18880/v1/tunnel/register \
@@ -120,6 +126,19 @@ BRIDGE_TOKEN=... ./bridge serve -connect wss://relay.example.com:18880/v1/tunnel
 - `GET  /v1/sessions` — 会话生命周期快照（QUEUED/ACTIVE/SUSPENDED/EXITED，不含令牌）
 - `POST /v1/sessions/kill` — 按会话 id 销毁（整个进程组，槽位随进程退出归还）
 - `GET  /v1/fs/file` — 单文件读取（`offset` 增量），会话文件同步不再打包整个目录
+
+### 2.1.1 单进程多 relay group
+
+一个 `bridge executor relay -all` 进程可以同时托管多条注册入口：每条
+`listen.relay` 是一个 **relay group**，有自己的 token 文件、后端端口和执行端
+注册表。默认部署里 18880（agent）和 18881（colab）就属于同一个进程的两个
+group；停用一个 group 不会影响另一个。
+
+面板“Relay 域”页可以启停 group：dash 写
+`~/.local/state/bridge/relay-control.json`，relay 轮询并应用，再把实际状态写进
+`relay-status.json`。停用会拒绝该域新注册并断开已挂载执行端，但注册端点保留，
+`/v1/health` 仍会报告 `enabled:false`。实现与迁移见
+[`docs/relay-groups.md`](docs/relay-groups.md)。
 
 ---
 
@@ -227,9 +246,12 @@ bridge sched resume colab
   远端后端时，affinity 模式的 claude 远端恢复会保持本地（需要时用 `=1` 显式放开，
   并自行确认目标执行端已有 transcript）。
 - pi：沿用会话文件同步；回到执行端后由执行端上的会话文件续上。
-- 执行端 `-session-detach-grace` 默认 0（shim 断开即回收进程），所以 affinity 保住的是
-  **执行端上的会话文件/transcript 上下文**，不是内存里的进程。跨 shim 原地 attach
-  （持久化输入/输出游标 + grace）留待下一期。
+- 执行端 `-session-detach-grace` 默认 **90s**，之后把仍在运行的进程冻结（SIGSTOP）
+  再保活 `-session-suspend-ttl`（默认 30m，释放会话槽位）：网络抖动不再等于工作白做。
+  只有显式 `-session-detach-grace=0` 才回到"断开即回收"。
+- 隧道失联超过 `-watchdog-timeout` 时，只要执行端还有存活/冻结会话，serve **不会**
+  退出让 systemd 重启——重启会连带杀掉整个 cgroup，把本可续传的会话一起埋掉。
+  它会继续重连，直到会话被 TTL 回收；无会话时才允许看门狗重启。
 - 执行端暂时离线时先等 `affinity.wait_s`（默认 15s），仍不可用则回默认选路并记一条
   `FALLBACK` 事件；`affinity.strict=true` 改为明确失败。自动回落本地不删除记录，
   下次执行端恢复仍优先回去。
@@ -249,23 +271,35 @@ CPUQuota=180%
 TasksMax=512
 ```
 
-执行端先给宿主 `MemAvailable` 扣掉 reserve，再与自身 cgroup 余量取小，最后按每会话预算
-动态计算当前可接的会话数。`-max-sessions` / `BRIDGE_MAX_SESSIONS` 仍保留为配置硬顶，
-动态值不会超过它；内存紧张时先收紧到在用会话数（不杀已有会话），余量恢复后再放行。
+执行端先给宿主 `MemAvailable` 扣掉 reserve，再与自身 cgroup 余量取小，然后按**实测**
+每会话占用（`/proc/<pid>/statm` 按进程组求和，含子孙）计算：
+
+```text
+上限 ≈ 采样时会话数 + 可用预算 / (实测单会话占用 × safety) - 1
+```
+
+`-1` 是 OOM 安全余量。刚启动、还没到 `BRIDGE_SESSION_MEM_WARMUP` 的会话不纳入均值，
+不足样本时退回 `BRIDGE_SESSION_MEM_MB` 声明值；`BRIDGE_SESSION_MAX_CEILING`（默认 256，-1 关闭）是防公式
+失控的绝对上限。动态模式不再用 `-max-sessions` 当硬顶（否则写了 6 就永远用不到空闲
+内存），它只在关闭动态容量时作为固定上限，或内存水位读不到时回退。内存紧张时先收紧到
+在用会话数（不杀已有会话），余量恢复后再放行。
 
 ```ini
-BRIDGE_MAX_SESSIONS=12          # 硬顶
-BRIDGE_SESSION_MEM_MB=300       # 单会话预算；0 = 关闭动态容量
+BRIDGE_MAX_SESSIONS=64          # 固定模式上限 / 动态模式的回退展示值
+BRIDGE_SESSION_MEM_MB=300       # 无成熟实测样本时的单会话预算；0 = 关闭动态容量
 BRIDGE_SESSION_MEM_RESERVE_MB=512
 BRIDGE_SESSION_MEM_SAFETY=1.3
+BRIDGE_SESSION_MEM_WARMUP=30s
+BRIDGE_SESSION_MAX_CEILING=256
 BRIDGE_SESSION_MIN=1
 BRIDGE_SESSION_CAPACITY_REFRESH=5s
 ```
 
-执行端 health 会带 `max_sessions`（当前有效上限）、`max_sessions_cap`（硬顶）、
-`capacity_mode / capacity_reason / mem_headroom_mb / mem_budget_mb / session_mem_mb`，
-以及 `mem_working_mb / mem_high_mb / mem_max_mb / pressure_full10 / free_sessions`。
-旧执行端不报这些字段时，路由自动退回槽位口径。
+执行端 health 会带 `max_sessions`（当前有效上限）、`max_sessions_cap`（固定配置值）、
+`max_sessions_ceiling`（动态绝对上限）、`session_mem_measured_mb` / `session_mem_samples`
+（实测均值与样本数）、`capacity_mode / capacity_reason / mem_headroom_mb / mem_budget_mb /
+session_mem_mb`，以及 `mem_working_mb / mem_high_mb / mem_max_mb / pressure_full10 /
+free_sessions`。旧执行端不报这些字段时，路由自动退回槽位口径。
 
 ---
 
@@ -285,7 +319,9 @@ BRIDGE_SESSION_CAPACITY_REFRESH=5s
 
 **会话有活性探测。** `-session-idle 45m` 时服务端按空闲上限的 1/3 发 ping（夹在 10–30s），pong 或任意入站帧续命；进程组里还有活跃子进程时只摘除附件、绝不杀进程（静默长管道命令不会被误杀）。
 
-**连接是附件，进程才是会话。** `-session-detach-grace 90s` 打开可恢复会话：客户端断开后进程保活，输出进**按字节封顶**的环，重连按 seq 续传、按 stdin 字节偏移补发输入——不丢、不重。协议 2 的客户端显式确认输出，环只淘汰已确认的帧，环满就暂停读管道（背压回子进程），所以"无损"和"有界"同时成立。shim 被终止时主动通知执行端立即回收，不等宽限期。
+**连接是附件，进程才是会话。** `-session-detach-grace 90s`（默认）打开可恢复会话：客户端断开后进程保活，输出进**按字节封顶**的环，重连按 seq 续传、按 stdin 字节偏移补发输入——不丢、不重。协议 2 的客户端显式确认输出，环只淘汰已确认的帧，环满就暂停读管道（背压回子进程），所以"无损"和"有界"同时成立。shim 被终止时主动通知执行端立即回收，不等宽限期。宽限期过完进程还活着就**冻结**（SIGSTOP）而不是杀掉，再保活 `-session-suspend-ttl`（默认 30m）等重连：冻结期间不占会话槽位，新会话照样能开；超过 TTL 才 TERM→KILL。客户端重连预算（`BRIDGE_RESUME_MAX_WAIT_S`）默认直接取执行端上报的 `grace + suspend_ttl`（当前 90s + 30m），可在不超过该窗口的前提下显式调小；不会在注定失败之后还傻等，也不会在执行端还冻着会话时先放弃。
+
+**容量可以按实测内存折算。** 设 `-session-mem-mb 300`（或 `BRIDGE_SESSION_MEM_MB`）后，执行端按 `/proc` 实测每个会话进程组的 RSS（含子孙进程），结合宿主 MemAvailable 与自身 cgroup 余量算上限：`上限 = 在跑会话数 + 余量/(实测单会话占用×safety) - 1`（-1 是安全余量，最后一个会话一加载就顶满内存是 OOM 的典型触发点）。刚启动不足 `-session-mem-warmup`（默认 30s）的会话不纳入均值，样本不足时退回声明值；`-session-max-ceiling`（默认 256，-1 关闭）是防公式失控的绝对上限。动态模式不再拿 `-max-sessions` 当硬顶，它只在关闭动态容量或读不到内存水位时兜底。`/v1/health` 的 `capacity_reason` 把整条算式写出来。
 
 **放置是硬约束，不是偏好。** 面板里把会话卡片拖到某个后端（或"本地"），规则写进 `~/.config/bridge/placement.json`；shim 下次接续该会话时按规则选路：钉到 `local` 就绝不分流，钉到某个执行端就只去那里，它离线时**宁可失败也不悄悄换地方跑**。规则按 pi 会话 id 优先、工作目录兜底。边界很清楚：它决定"下一次在哪跑"，不迁移正在运行的进程（进程状态搬不走）。
 
@@ -390,10 +426,34 @@ systemctl daemon-reload && systemctl enable --now bridge-relay
 curl -s http://127.0.0.1:18880/v1/agents   # {"agents":[],"count":0} 即空载正常
 ```
 
+单进程多 group（推荐，18880/18881 一起托管）：
+
+```bash
+bridge executor relay -all -dir ~/.config/bridge/executors \
+  -control ~/.local/state/bridge/relay-control.json \
+  -status  ~/.local/state/bridge/relay-status.json
+```
+
+`bridge-relay.service` 已按这个模式改写；策略目录里每多一个 `listen.relay`
+端口，就多一条注册入口，不需要多一个进程。见 [`docs/relay-groups.md`](docs/relay-groups.md)。
+
 ### 控制面升级（v1 → v2）
 
 `sudo bash deploy/apply-v2.sh ./bridge`：备份 → 原子替换 → 重启 relay → 等执行端重挂 →
 失败自动回滚。新旧二进制可任意顺序升级，单端升级即消除 ping 回弹。
+
+relay 重启会断一次隧道，但**不再等于丢会话**：执行端 `-session-detach-grace` 默认 90s，
+客户端在这段时间内重连就原地续传（输出按 seq 重放、输入按字节偏移补发）。
+
+### 执行端升级
+
+```bash
+sudo bash deploy/apply-runner.sh /opt/bridge/data/dist/bridge-2.0.0-resilience
+```
+
+备份 → 原子替换 `/opt/bridge/bridge` → `systemctl restart bridge-runner` → 60s 内等到
+`reverse: connected` → 失败自动回滚。**重启执行端会丢掉它内存里的会话**（会话表不在
+磁盘上），所以升级挑空档做：先 `bridge session ls` 确认没有在跑的长任务。
 
 ### 执行端（任意 Linux，二进制 + systemd）
 
@@ -524,7 +584,7 @@ sudo loginctl enable-linger $USER
 |---|---|---|
 | `test/regress.sh` | 22/22 | 注册、exec、路径、鉴权、会话、同步、穿越、空载回落、静默保活 |
 | `test/reverse_test.sh` | 10/10 | 空载 503、注册发现、exec/WS 经隧道、断线重连、断联归零 |
-| `test/lifecycle_regress.sh` | 37/37 | 中断续传（不丢不重）、离线输入、信号终止、强杀后宽限回收、FIFO 排队、按 id 销毁、状态机零违例 |
+| `test/lifecycle_regress.sh` | 41/41 | 中断续传（不丢不重）、离线输入、信号终止、强杀后宽限回收、FIFO 排队、按 id 销毁、状态机零违例 |
 | `test/mixed_regress.sh` | 33/33 | 新旧四种混跑 + 3MiB 校验 + 空闲流量对照 |
 | `test/api_contract.sh` | 33/33 | 逐个端点核对状态码/字段/未签名 401/能力声明 |
 | `test/placement_regress.sh` | 12/12 | 本地/执行端/未知后端/会话优先/面板写入/离线不回落 |

@@ -118,6 +118,10 @@ func sessionDetail(x proto.SessionInfo) string {
 	case "QUEUED":
 		return fmt.Sprintf("排队第 %d 位", x.QueuePos)
 	case "SUSPENDED":
+		if x.Frozen {
+			// 冻结中：进程保活但已 SIGSTOP，不占槽位；重连立刻解冻续传。
+			return fmt.Sprintf("断线 %s，已冻结保活，%s 后回收", shortDur(x.DetachedS), shortDur(x.GraceLeftS))
+		}
 		return fmt.Sprintf("断线 %s，%s 后回收", shortDur(x.DetachedS), shortDur(x.GraceLeftS))
 	case "EXITED":
 		if x.ExitCode != nil {

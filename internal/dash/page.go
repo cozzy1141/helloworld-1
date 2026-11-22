@@ -903,6 +903,10 @@ body.modal-open .content{overflow:hidden}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>
         <span>后端</span>
       </a>
+      <a class="nav-link" data-sec="relay" href="#relay" id="navRelay" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>
+        <span>Relay 域</span>
+      </a>
       <a class="nav-link" data-sec="queue" href="#queue">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg>
         <span>串行闸门</span>
@@ -1029,6 +1033,13 @@ body.modal-open .content{overflow:hidden}
             <strong>正在加载</strong>
             <p>连接面板采集数据…</p>
           </div>
+        </div>
+      </section>
+      <section class="view" id="relay" hidden>
+        <div class="section-bar"><h2>Relay 域</h2><span id="relaysub"></span></div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>注册域</h2><p>停用会拒绝新注册并断开该域已挂载的执行端；注册端点保留用于健康检查。</p></div></div>
+          <div class="panel-body" id="relayGroups"></div>
         </div>
       </section>
       <section class="view" id="queue"><div id="qbox"></div></section>
@@ -1177,8 +1188,8 @@ body.modal-open .content{overflow:hidden}
   var modal=$('#modal'), mBody=$('#mBody'), mOk=$('#mOk'), mCancel=$('#mCancel'), mClose=$('#mClose');
   var burger=$('#burger'), scrim=$('#scrim'), sidebar=$('#sidebar');
   var sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
-  var names={overview:'概览',backends:'后端',queue:'串行闸门',sessions:'会话',failures:'失败事件',logs:'日志',admin:'管理'};
-  var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false};
+  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',logs:'日志',admin:'管理'};
+  var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false,relay_on:false};
   var PINS={};
   var sectionsReady=false;
 
@@ -1474,6 +1485,7 @@ body.modal-open .content{overflow:hidden}
     document.title='bridge · 后端面板';
     PINS=(st&&st.pins)||{};
     applyMe(st&&st.me);
+    renderRelay(st&&st.relay);
     renderPlaceTargets(bs);
     if(!sectionsReady){sectionsReady=true;refreshSections()}
     spy();
@@ -1485,17 +1497,20 @@ body.modal-open .content{overflow:hidden}
     var showLogs=!!ME.logs_on;
     var showAdmin=!!(ME.admin_on&&ME.is_admin);
     var showSess=!!ME.sessions_on;
+    var showRelay=!!ME.relay_on;
     var pb=$('#placeBar'); if(pb) pb.hidden=!(showSess&&ME.placement_on);
-    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures');
+    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay');
     if(nl) nl.hidden=!showLogs;
     if(na) na.hidden=!showAdmin;
     if(ns) ns.hidden=!showSess;
     if(nf) nf.hidden=!showSess;
-    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures');
+    if(nr) nr.hidden=!showRelay;
+    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay');
     if(secLogs) secLogs.hidden=!showLogs;
     if(secAdmin) secAdmin.hidden=!showAdmin;
     if(secSess) secSess.hidden=!showSess;
     if(secFail) secFail.hidden=!showSess;
+    if(secRelay) secRelay.hidden=!showRelay;
     // viewer 隐藏所有 kill 按钮。
     document.querySelectorAll('.kill').forEach(function(b){b.hidden=!ME.is_admin});
     // 账号管理表单仅 admin 可见。
@@ -1506,6 +1521,66 @@ body.modal-open .content{overflow:hidden}
 
   function refreshSections(){
     sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
+  }
+
+  /* ---------- Relay 域启停 ---------- */
+  function renderRelay(relay){
+    var box=$('#relayGroups'), sub=$('#relaysub');
+    if(!box) return;
+    if(!relay){
+      box.innerHTML='<div class="tl-muted">未配置 relay 控制/状态文件</div>';
+      if(sub) sub.textContent='';
+      return;
+    }
+    var groups=relay.groups||[];
+    if(sub){
+      var bits=[];
+      bits.push(groups.length+' 个域');
+      if(relay.stale) bits.push('relay 状态过期');
+      if(relay.error) bits.push(relay.error);
+      sub.textContent=bits.join(' · ');
+    }
+    if(!groups.length){
+      box.innerHTML='<div class="tl-muted">relay 尚未上报任何域（状态文件：'+esc(relay.status_path||'—')+'）</div>';
+      return;
+    }
+    box.innerHTML=groups.map(function(g){
+      var want=g.desired?'<span class="state-pill state-running">期望启用</span>':'<span class="state-pill state-failed">期望停用</span>';
+      var actual=g.stale?'<span class="badge badge-xs badge-outline">未上报</span>':
+        (g.enabled?'<span class="state-pill state-success">已启用</span>':'<span class="state-pill state-failed">已停用</span>');
+      var pending=g.pending?'<span class="badge badge-xs badge-outline">待应用</span>':'';
+      var btn=ME.is_admin?'<button class="btn small" data-relay-toggle="'+esc(g.id)+'" data-next="'+(g.desired?'0':'1')+'" type="button">'+(g.desired?'停用':'启用')+'</button>':'';
+      return '<div class="src-row">'+
+        '<span class="src-name">'+esc(g.id)+'</span>'+
+        '<span class="src-path">'+esc(g.listen||'')+'</span>'+
+        want+actual+pending+
+        '<span class="tl-muted">agent '+esc(g.agents||0)+' · '+esc((g.members||[]).join(', ')||'—')+'</span>'+
+        (g.reason?'<span class="tl-muted">'+esc(g.reason)+'</span>':'')+
+        (g.error?'<span class="bad">'+esc(g.error)+'</span>':'')+
+        '<span class="grow"></span>'+btn+'</div>';
+    }).join('');
+    box.querySelectorAll('[data-relay-toggle]').forEach(function(b){
+      b.addEventListener('click',function(){ toggleRelay(b.dataset.relayToggle,b.dataset.next==='1'); });
+    });
+  }
+
+  async function toggleRelay(id,enabled){
+    if(!confirm((enabled?'启用':'停用')+' relay 域 '+id+'？'+
+      (enabled?' 启用后执行端会按退避重连。':' 停用会拒绝新注册并断开该域已挂载的执行端。'))) return;
+    try{
+      var r=await fetch('api/relay/groups',{
+        method:'POST',
+        headers:{'Content-Type':'application/json','X-Bridge-Dash':'1'},
+        body:JSON.stringify({id:id,enabled:enabled,reason:enabled?'panel enable':'panel disable'})
+      });
+      var v=await r.json();
+      if(!r.ok) throw new Error(v.error||('HTTP '+r.status));
+      toast((enabled?'已提交启用 ':'已提交停用 ')+id,'success');
+      renderRelay(v);
+      setTimeout(tick,800);
+    }catch(e){
+      toast('操作失败：'+(e&&e.message?e.message:e),'danger');
+    }
   }
 
   var timer=null,fails=0,inflight=false,spyTick=false;

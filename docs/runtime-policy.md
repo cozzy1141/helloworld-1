@@ -135,3 +135,79 @@ bridge executor relay -name colab -if-idle
 `agent` 这类常驻执行端目前仍直接写在 `backends.json` 里（`priority 100`）。
 它们同样可以用策略文件描述，`apply` 只 upsert 同名条目，不会与手写条目冲突；
 迁移与否不影响调度语义。
+
+## 8. 多账号：一个号一份策略，共用同一条隧道
+
+Colab 一个账号只能占一个 runtime 槽位，想横向扩容只能加账号。加第二个号时**不是**
+复制 relay，而是：
+
+```
+~/.config/bridge/executors/colab.json         name=colab        listen.backend=19002
+~/.config/bridge/executors/colab-backup.json  name=colab-backup listen.backend=19003
+                                              listen.relay 都是 18881（同一条隧道）
+```
+
+```bash
+bridge executor apply            # 两份策略 → backends.json 两条、sched.json 一份
+bridge executor relay -print     # 一条 relay，指向策略目录（热加载）
+# relay -listen 127.0.0.1:18881
+#       -policy-dir ~/.config/bridge/executors
+#       -policy-relay-port 18881
+#       -token-file ~/.config/bridge/colab.token
+```
+
+三条硬约束（`apply` 会检查）：
+
+1. **`listen.backend` 必须唯一**：每个执行端在控制面要一个自己的转发口；
+2. **`listen.relay` 允许相同**（甚至是必须相同）：一个 relay 进程可以挂多个
+   backend，隧道入口只有一条 hostname，注册按 name 多路复用；
+3. **共用 relay 端口的策略必须用同一个 `token_file`**：一条 relay 只有一套
+   验签密钥，不同密钥的执行端需要各自的 relay 端口。
+
+> 2026-11-22 起支持“单进程多 relay group”：不同 `token_file` 仍然需要不同的
+> `listen.relay` 端口，但不再需要不同的 relay 进程/容器。一个
+> `bridge executor relay -all` 可以同时托管 18880（agent）和 18881（colab），
+> 并允许面板按 group 启停。见 [`relay-groups.md`](relay-groups.md)。
+
+执行端侧（colab-lab）要保证的是 **backend 名按账号唯一**：`serve -name` 就是
+relay 上的身份，两个号都叫 `colab` 时后注册的会被拒（或在 mux 上互相顶掉），
+表现为执行端忽隐忽现。colab-lab 的 `LeaseConfig.backend_for()` 负责这件事：
+第一个号沿用 `name`（`colab`，不动现有部署），第二个号起自动派生
+`colab-<slug>`，并把这个名字写进租约记录与 `colab-lease.json` 的 `backend`
+字段，bridge 侧按 backend 名对租约、按 backend 名选执行端。
+
+新增账号的完整顺序：
+
+1. 控制面写第二份策略（`name`/`listen.backend` 换新，`listen.relay` 保持）；
+2. `bridge executor apply`；
+3. 在执行端建该账号的租约 —— **不用重启 relay**（见 §8.1）；
+4. `bridge sched colab` 应看到两个 backend 都 `admit: true`。
+
+### 8.1 relay 热加载：策略目录是唯一真相源
+
+relay 用 `-policy-dir` 启动后，每次注册与每 `-policy-refresh`（默认 2s）都重扫
+一次策略目录，把"监听端口 + 允许注册的名字"对齐到策略：
+
+| 策略变化 | relay 侧行为 |
+|---|---|
+| 新增一份策略 | 立刻开 `listen.backend` 端口、把 `name` 加入白名单 |
+| 删掉一份策略 | 关端口、把该名的执行端从注册表踢掉（它的工装会按退避重连） |
+| 端口被占用 | 只跳过这一个后端并记日志，其它后端照常服务 |
+| 目录读不出来（瞬时 IO 错误） | `BackendsSource` 返回 `nil` = "这轮读不到真相源"，保持现状，**不会**误踢在线执行端 |
+
+一次性加三个号的效果：
+
+```console
+$ bridge executor apply && bridge executor relay -name colab
+relay backend colab-c -> 127.0.0.1:19004（热加载）
+relay 热加载: +[colab-c] -[]
+```
+
+已经在跑的会话不会被打断 —— 重启 relay 会掐断所有在线会话，热加载不会。
+
+`-policy-relay-port` 用来在多隧道部署时限定"这个 relay 进程只管哪条入口"：
+只加载 `listen.relay` 等于该端口的策略，避免两条 relay 抢同一个
+`listen.backend` 端口。
+
+策略来源未知（直接构造的 `Policy`，如单测）时 `RelayArgsFor` 仍退回静态
+`-backend name=host:port` 列表，行为与旧版一致。

@@ -8,9 +8,13 @@
 # 只要有一端升级，空闲帧率就应回到常数级。
 #
 # 用法: bash test/mixed_regress.sh <新二进制> [旧二进制]
-# 不给旧二进制时，从 git main 现场构建（不改动当前工作区）。
+# 不给旧二进制时，从 v2 协议引入前最后一个可构建的提交现场构建（不改动当前工作区）。
+# 注意不能用 git main：main 已包含 v2，拿它当“旧版”会让兼容性断言失去意义。
+# 44093ab 是 v2 合入前的 origin/main（ProtocolVersion=1）。
+# 可用 MIXED_OLD_REF=<commit> 覆盖基线。
 set -u
 NEW=$(readlink -f "${1:?用法: mixed_regress.sh <新二进制> [旧二进制]}")
+OLD_REF=${MIXED_OLD_REF:-44093ab}
 WORK=$(mktemp -d /tmp/bridge-mixed.XXXXXX)
 PIDS=""
 cleanup() {
@@ -22,9 +26,10 @@ trap cleanup EXIT
 if [ $# -ge 2 ]; then
   OLD=$(readlink -f "$2")
 else
-  echo "== 从 git main 构建旧二进制 =="
+  echo "== 从 $OLD_REF（v2 之前的基线）构建旧二进制 =="
   mkdir -p "$WORK/oldsrc"
-  git archive main | tar -x -C "$WORK/oldsrc" || { echo "git archive 失败"; exit 1; }
+  git archive "$OLD_REF" | tar -x -C "$WORK/oldsrc" \
+    || { echo "git archive $OLD_REF 失败；可显式传入旧二进制或设置 MIXED_OLD_REF"; exit 1; }
   ( cd "$WORK/oldsrc" && CGO_ENABLED=0 go build -trimpath -o "$WORK/bridge-old" ./cmd/bridge ) \
     || { echo "旧二进制构建失败"; exit 1; }
   OLD="$WORK/bridge-old"

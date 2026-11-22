@@ -28,7 +28,8 @@
 
 ### ② config-guard（控制面，每 10min）
 - 校验两项「正确值」：
-  1. `/etc/bridge/relay.env` 含 `RELAY_LISTEN=127.0.0.1:18880`（绝不外网监听）
+  1. `/etc/bridge/relay.env` 含 `RELAY_LISTEN=127.0.0.1:18880`，或非空
+     `RELAY_POLICY_DIR`（单进程多 group 模式；注册端口来自策略，仍固定绑回环）
   2. `/etc/nginx/sites-available/code.stickland.top` 含 `listen 443 ssl` 和 `/v1/tunnel/register`
 - 漂移则从 `/opt/canonical/` 黄金副本恢复；nginx 变更先 `nginx -t` 校验再 reload。
 - **直接堵住「用旧快照回滚冲掉 443 入口」的风险**。单元：`config-guard.{service,timer}`。

@@ -253,6 +253,39 @@ client detach
 > 注：执行端的 `max_sessions` 现在可能是按宿主/cgroup 空余内存动态折算的**有效上限**，
 > 配置的 `-max-sessions` 只作硬顶。内存紧张时新会话会先排队，余量恢复后队首自动放行。
 
+### 7.1 动态会话容量：按实测占用折算（2026-11-22）
+
+配置 `-session-mem-mb`（>0）后启用，否则保持固定上限（`capacity_mode=fixed`）。每次
+采样（默认 5s TTL）：
+
+```
+余量   = min(宿主 MemAvailable, cgroup high/max - working)
+预算   = 余量 - session-mem-reserve-mb            # 给系统留的底
+每会话 = ceil(max(实测均值, session-mem-mb) * session-mem-safety)
+上限   = clamp(采样时会话数 + 预算/每会话 - 1, session-min, max-sessions)
+```
+
+三个刻意的选择：
+
+- **实测均值只向上生效**：新起的会话 RSS 只有几十 MB（agent 还没加载完），拿它当
+  稳态会把上限估高、下一波一起起来就撞 OOM；agent 变胖（加了 MCP、跑编译）时
+  实测会超过声明值，上限自动收紧。实测值来自 `/proc/<pid>/statm` 按会话进程组求和
+  （子孙进程也算），测不到（`-1`）就退回声明值，不会把容量算成 0。
+- **`-1` 是安全余量**：余量恰好够 N 个会话时只放 N-1 个。最后一个会话一加载就把
+  内存顶满是 OOM 的典型触发点。
+- **用采样时的会话数**：MemAvailable 是快照，TTL 内新起的会话还没反映到余量里，
+  加当前值会重复计分。
+
+`GET /v1/health` 的 `capacity_reason` 会把整条算式写出来，例如：
+
+```
+2 在用 + 2488MB/400MB（实测=400MB 声明=300MB safety=1.00）− 1 余量 = 7，硬顶 12；
+宿主余量=3000MB cgroup余量=-1MB reserve=512MB
+```
+
+冻结（§9.5）与动态容量是互补的：冻结释放槽位，容量上限按"真实吃内存的人"算，
+两者都不需要人工调 `-max-sessions`。
+
 设计要点（借鉴 Slurm）：
 - **挂起释放槽位**：被挂起的会话不占 `max_sessions`，让新会话能被接受。
 - **优先级**：交互式会话 > 后台任务；可 `--nice` 调整。
@@ -312,6 +345,39 @@ const (
 | **P2 挂起排队** | shim 侧 V1 排队 + grace→FALLBACK；零执行器语义固化 | 超容量不再拒绝（**用户重点**） | 中 |
 | **P3 一等会话** | 执行端 SessionRegistry + V2 SIGSTOP/SIGCONT + 多附件 + 迁移 | ownerless、异构重连 | 高 |
 | **P4（可选）** | R2：CRIU/microVM 快照、跨机恢复 | host 迁移存活 | 很高，暂不做 |
+
+---
+
+## 9.5 落地补丁（2026-11-22）：把"会话丢了"堵死
+
+线上症状：会话签发后执行端那一侧网络抖一下，用户回来发现会话没了。逐层查下来是
+三处默认值/判断叠在一起：
+
+| # | 问题 | 修法 |
+|---|---|---|
+| 1 | `-session-detach-grace` 默认 0 → `resumable := resume=1 && grace>0` 恒假，断线即 `destroy()` 杀进程组 | 默认 **90s**；`-session-detach-grace=0` 仍可显式关闭（`BRIDGE_SESSION_DETACH_GRACE` 仍生效，但显式旗标优先） |
+| 2 | 宽限期一到就销毁：客户端重连预算 5 分钟、执行端 90 秒就杀，两边对不上 | 宽限期后不再直接杀：进程活着就 **SIGSTOP 冻结**，再保活 `-session-suspend-ttl`（默认 **30m**），期间重连 SIGCONT 续传，超时才 TERM→KILL |
+| 3 | 冻结的会话还占着会话槽位，等于"掉线的人把位子锁死" | 冻结即归还槽位（`releaseSlot`，幂等），重连时尽力再要回；要不到也让它回来（挡住原主比多占一点内存更糟） |
+| 4 | 客户端重连预算 5m < 执行端保活窗口 | `BRIDGE_RESUME_MAX_WAIT_S` 默认 **600s**，且不超过执行端上报的 `session_grace_s + session_suspend_ttl_s`；`MaxAttempts` 20→40 |
+
+状态机不用改：`SUSPENDED` 本来就是"附件断了但进程在跑"，冻结只是给它加了一个
+"先停住、让位、等重连"的后半段。`GET /v1/sessions` 的 `frozen` 与
+`grace_left_s`（冻结时它是 TTL 剩余）能直接看出会话处于哪一段。
+
+```console
+$ bridge session ls
+BACKEND  ID      STATE      PID    AGE   ATTACH  DETAIL
+colab    6f0c1a  SUSPENDED  41213  2m1s  2       断线 1m32s，已冻结保活，28m28s 后回收
+```
+
+覆盖范围与边界：
+
+- **R1（隧道抖动 / 客户端断网 / shim 重连）**：进程不重启，输出环按 seq 重放，
+  会话文件按 cursor 增量同步 —— 已覆盖。
+- **R2（执行端机器重启/被回收）**：不在范围内（需要 CRIU/microVM）。
+- **R3（执行端 `bridge serve` 进程重启）**：会话表在进程内存里，重启即丢。
+  部署/升级执行端仍会掐断会话，所以**升级执行端要按"会断"来安排**；
+  要根治得把会话放进独立守护进程（`sessiond`），本期不做。
 
 ---
 

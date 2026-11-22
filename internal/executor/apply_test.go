@@ -309,3 +309,82 @@ func TestRelayArgsUseTokenFile(t *testing.T) {
 		t.Errorf("backend 参数不对: %s", argv)
 	}
 }
+
+// 多账号：每个号一个执行端、共用同一条隧道入口（同一 relay 端口），
+// 这不是端口冲突 —— 它就是把第二个号接进来的方式。
+func TestMultiAccountSharesRelayPort(t *testing.T) {
+	p1, o := fixture(t, map[string]any{"reserve_slots": -1})
+	p2 := p1
+	p2.Name = "colab-b"
+	p2.Listen.Backend = 19003 // 第二个号自己的转发口
+	// relay 端口保持 18881：同一条隧道
+
+	if _, err := Apply([]Policy{p1, p2}, o); err != nil {
+		t.Fatalf("两个账号共用 relay 端口应被允许: %v", err)
+	}
+	doc := readJSON(t, o.BackendsPath)
+	for _, name := range []string{"colab", "colab-b"} {
+		if backendByName(t, doc, name) == nil {
+			t.Errorf("%s 没写进 backends.json", name)
+		}
+	}
+	if u := backendByName(t, doc, "colab-b")["url"]; u != "http://127.0.0.1:19003" {
+		t.Errorf("colab-b 的转发口不对: %v", u)
+	}
+
+	// 一条 relay 必须同时挂两个 backend，否则第二个号注册会被拒。
+	group := RelayGroup([]Policy{p1, p2}, 18881)
+	if len(group) != 2 {
+		t.Fatalf("relay 组大小 = %d", len(group))
+	}
+	argv, err := RelayArgsFor(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.Join(argv, " ")
+	// 策略来自文件（SourceDir 已知）：relay 用 -policy-dir 热加载，
+	// 后端名与端口不在命令行里固化——加第三个号不用重启 relay。
+	for _, want := range []string{
+		"-listen 127.0.0.1:18881",
+		"-policy-dir " + p1.SourceDir,
+		"-policy-relay-port 18881",
+		"-token-file " + p1.TokenFile,
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("relay 参数缺少 %q: %s", want, line)
+		}
+	}
+	if strings.Contains(line, "-backend ") {
+		t.Errorf("有 -policy-dir 时不应再拼静态 -backend: %s", line)
+	}
+	if n := strings.Count(line, "-listen"); n != 1 {
+		t.Errorf("relay 只应有一个 -listen，实际 %d: %s", n, line)
+	}
+}
+
+// 后端转发口仍然必须唯一：两个号抢同一个端口是没法工作的。
+func TestMultiAccountRejectsSharedBackendPort(t *testing.T) {
+	p1, o := fixture(t, nil)
+	p2 := p1
+	p2.Name = "colab-b"
+	if _, err := Apply([]Policy{p1, p2}, o); err == nil || !strings.Contains(err.Error(), "后端端口") {
+		t.Fatalf("两个执行端共用后端端口应报错，实际: %v", err)
+	}
+}
+
+// 共用 relay 端口但密钥文件不同：一条 relay 只有一套验签密钥，必须拒。
+func TestMultiAccountRejectsSharedRelayWithDifferentSecret(t *testing.T) {
+	p1, o := fixture(t, nil)
+	dir := t.TempDir()
+	other := filepath.Join(dir, "other.token")
+	if err := os.WriteFile(other, []byte(testSecret+"x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p2 := p1
+	p2.Name = "colab-b"
+	p2.Listen.Backend = 19003
+	p2.TokenFile = other
+	if _, err := Apply([]Policy{p1, p2}, o); err == nil || !strings.Contains(err.Error(), "token_file") {
+		t.Fatalf("共用 relay 端口但密钥不同应报错，实际: %v", err)
+	}
+}

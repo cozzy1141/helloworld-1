@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/client"
 )
 
 // signedSessionURL 按客户端的方式签一条会话请求，返回可直接 Dial 的 URL 与头。
@@ -129,5 +131,68 @@ func TestReadOnlyRejectsSession(t *testing.T) {
 			got = resp.StatusCode
 		}
 		t.Fatalf("期望 403，得到 %d (%v)", got, err)
+	}
+}
+
+// body 必须无条件参与签名，不能因为 Content-Type 被改掉就跳过哈希。
+// 否则中间人把 Content-Type 改成 text/plain 后，原签名仍有效，而
+// /v1/exec 会解析被篡改的 argv——等于任意命令执行。
+func TestAuthBindsBodyRegardlessOfContentType(t *testing.T) {
+	root := t.TempDir()
+	srv := newTestServer(t, Config{MaxJobs: 2, AllowedRoots: []string{root}})
+
+	good := []byte(`{"argv":["/bin/true"],"cwd":"` + root + `"}`)
+	bad := []byte(`{"argv":["/bin/sh","-c","echo PWNED"],"cwd":"` + root + `"}`)
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	nonce, _ := auth.NewNonce()
+	sig := auth.Sign(testToken, ts, nonce, http.MethodPost, "/v1/exec", "", auth.BodyHash(good))
+
+	send := func(contentType string, body []byte) int {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/exec", strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set(auth.HeaderVer, auth.SigVersion)
+		req.Header.Set(auth.HeaderNonce, nonce)
+		req.Header.Set(auth.HeaderTs, ts)
+		req.Header.Set(auth.HeaderSig, sig)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := send("application/json", good); code != http.StatusOK {
+		t.Fatalf("原始签名请求应 200，得到 %d", code)
+	}
+	// nonce 已被消费，换一个新 nonce 重放同一签名仍应因 body 哈希不匹配而 401。
+	ts = strconv.FormatInt(time.Now().Unix(), 10)
+	nonce, _ = auth.NewNonce()
+	sig = auth.Sign(testToken, ts, nonce, http.MethodPost, "/v1/exec", "", auth.BodyHash(good))
+	if code := send("application/json", bad); code != http.StatusUnauthorized {
+		t.Fatalf("篡改 body 应 401，得到 %d", code)
+	}
+	ts = strconv.FormatInt(time.Now().Unix(), 10)
+	nonce, _ = auth.NewNonce()
+	sig = auth.Sign(testToken, ts, nonce, http.MethodPost, "/v1/exec", "", auth.BodyHash(good))
+	if code := send("text/plain", bad); code != http.StatusUnsupportedMediaType {
+		t.Fatalf("非 JSON Content-Type 应 415，得到 %d", code)
+	}
+}
+
+// -read-only 必须把 kill 也挡住，不能只挡 exec/fs/session。
+func TestReadOnlyRejectsKill(t *testing.T) {
+	srv := newTestServer(t, Config{MaxJobs: 2, ReadOnly: true})
+	c := client.New(client.Backend{Name: "t", URL: srv.URL, Token: testToken})
+	err := c.Kill(context.Background(), 999999, "TERM")
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("只读执行端 kill 应 403，得到 %v", err)
+	}
+	err = c.KillSession(context.Background(), "victim")
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("只读执行端 session kill 应 403，得到 %v", err)
 	}
 }

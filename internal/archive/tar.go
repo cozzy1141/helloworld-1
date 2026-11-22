@@ -4,6 +4,7 @@ package archive
 import (
 	"archive/tar"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +18,18 @@ var SkipDirs = map[string]struct{}{
 	"__pycache__": {}, ".venv": {}, "venv": {}, ".mypy_cache": {}, ".pytest_cache": {},
 	".turbo": {}, "target": {}, ".gradle": {},
 }
+
+// maxExtractFileBytes 是单个解包文件的硬上限。tar 头里的 Size 是攻击者可控的，
+// 不能让它决定内存/磁盘占用。
+const maxExtractFileBytes = 512 << 20
+
+// 解包总配额：单文件上限挡不住“很多个 512MB 文件”或 gzip 炸弹。
+// 上限比 2GiB 的压缩输入大，给正常压缩比留余量，同时保证一次 pull 不会无限写盘。
+// 用 var 便于测试把阈值调小，不为此真的造一个 4GiB 的包。
+var (
+	maxExtractTotalBytes int64 = 4 << 30
+	maxExtractEntries          = 200000
+)
 
 // Options 控制打包行为。
 type Options struct {
@@ -74,24 +87,36 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 		if err != nil {
 			return nil
 		}
-		defer f.Close()
+		// 不 defer：一次同步可能有上万个文件，defer 会把 fd 攒到 Walk 结束。
 		if err := tw.WriteHeader(&tar.Header{
 			Typeflag: tar.TypeReg,
 			Name:     filepath.ToSlash(rel),
-			Mode:     0o644,
+			Mode:     int64(info.Mode().Perm()),
 			Size:     info.Size(),
 			ModTime:  info.ModTime(),
 		}); err != nil {
+			f.Close()
 			return err
 		}
-		_, err = io.Copy(tw, f)
-		return err
+		_, werr := io.Copy(tw, f)
+		cerr := f.Close()
+		if werr != nil {
+			return werr
+		}
+		return cerr
 	})
 }
 
 // ExtractTarGz 解压到 dest，返回文件数。
-// 所有条目必须落在 dest 内，越界即整包拒绝。
+//
+// 安全约束：
+//   - 所有条目必须落在 dest 内；
+//   - dest 内任何已存在的软链都不跟随（包括作为目录前缀的软链），
+//     否则一个 "link -> /etc" + "link/passwd" 的包就能写到 dest 之外；
+//   - 文件先写同目录临时文件再 rename，避免截断已有文件后中途失败；
+//   - 保留可执行位，但剥掉 setuid/setgid/sticky。
 func ExtractTarGz(r io.Reader, dest string) (int, error) {
+	dest = filepath.Clean(dest)
 	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return 0, err
@@ -99,6 +124,8 @@ func ExtractTarGz(r io.Reader, dest string) (int, error) {
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	count := 0
+	entries := 0
+	var total int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -111,36 +138,120 @@ func ExtractTarGz(r io.Reader, dest string) (int, error) {
 		if name == "." || name == "/" {
 			continue
 		}
-		if filepath.IsAbs(name) || strings.HasPrefix(name, "..") ||
-			strings.Contains(name, ".."+string(os.PathSeparator)) {
+		if filepath.IsAbs(name) || name == ".." || strings.HasPrefix(name, ".."+string(os.PathSeparator)) {
 			return count, os.ErrPermission
 		}
+		entries++
+		if entries > maxExtractEntries {
+			return count, fmt.Errorf("archive: 条目数超过上限 %d", maxExtractEntries)
+		}
 		target := filepath.Join(dest, name)
-		if target != dest && !strings.HasPrefix(target, dest+string(os.PathSeparator)) {
-			return count, os.ErrPermission
+		// 用 Rel 按路径组件判断，避免 dest 带尾斜杠或为根目录时前缀比较失真。
+		if target != dest {
+			rel, err := filepath.Rel(dest, target)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				return count, os.ErrPermission
+			}
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := mkdirAllNoSymlink(dest, name); err != nil {
 				return count, err
 			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		case tar.TypeReg, tar.TypeRegA:
+			if hdr.Size < 0 || hdr.Size > maxExtractFileBytes {
+				return count, fmt.Errorf("archive: %s 超过单文件上限", hdr.Name)
+			}
+			if hdr.Size > maxExtractTotalBytes-total {
+				return count, fmt.Errorf("archive: 解包总量超过上限 %d 字节", maxExtractTotalBytes)
+			}
+			total += hdr.Size
+			dir := filepath.Dir(name)
+			if err := mkdirAllNoSymlink(dest, dir); err != nil {
 				return count, err
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-			if err != nil {
+			if err := writeFileNoFollow(filepath.Join(dest, dir), target, hdr.Mode, tr, hdr.Size); err != nil {
 				return count, err
 			}
-			if _, err := io.Copy(f, io.LimitReader(tr, 512<<20)); err != nil {
-				f.Close()
-				return count, err
-			}
-			f.Close()
 			count++
 		default:
 			continue
 		}
 	}
 	return count, nil
+}
+
+// mkdirAllNoSymlink 逐级创建 base/rel，并拒绝任何已存在的软链或非目录组件。
+// rel 为 "." 时只校验 base 本身。
+func mkdirAllNoSymlink(base, rel string) error {
+	fi, err := os.Lstat(base)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("archive: 目标目录是软链: %s", base)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("archive: 目标不是目录: %s", base)
+	}
+	cur := base
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		switch {
+		case err == nil:
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("archive: 拒绝跟随软链: %s", cur)
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("archive: 路径组件不是目录: %s", cur)
+			}
+		case os.IsNotExist(err):
+			if err := os.Mkdir(cur, 0o755); err != nil && !os.IsExist(err) {
+				return err
+			}
+			// Mkdir 与并发创建竞争时再检查一次。
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				return err
+			}
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return fmt.Errorf("archive: 拒绝跟随软链: %s", cur)
+			}
+		default:
+			return err
+		}
+	}
+	return nil
+}
+
+// writeFileNoFollow 在同一目录写临时文件，完成后再 rename 到 target。
+// target 若已存在且是软链，rename 会替换软链本身而不是写穿它。
+func writeFileNoFollow(dir, target string, headerMode int64, r io.Reader, size int64) error {
+	mode := os.FileMode(headerMode).Perm() // 去掉 setuid/setgid/sticky
+	if mode == 0 {
+		mode = 0o644
+	}
+	tmp, err := os.CreateTemp(dir, ".bridge-extract-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // rename 成功后 Remove 返回 ENOENT，无副作用
+
+	if _, err := io.CopyN(tmp, r, size); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, target)
 }

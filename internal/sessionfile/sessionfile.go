@@ -4,8 +4,10 @@
 //
 //	~/.pi/agent/sessions/--<encoded-cwd>--/<timestamp>_<session-id>.jsonl
 //
-// bridge 的执行端 HOME 固定为 /tmp，cwd 又可能经 path_map 映射，所以同一个
-// 会话在控制面和执行端的路径通常不同。pi-acp 之后恢复会话时仍会把执行端
+// bridge 的执行端 HOME 由 serve -child-home 决定（默认 /tmp），cwd 又可能经
+// path_map 映射，所以同一个会话在控制面和执行端的路径通常不同。远端 sessions
+// 根以执行端 /v1/health 上报的 child_home 为准，RemoteSessionsRoot 只作兼容
+// 默认值。pi-acp 之后恢复会话时仍会把执行端
 // 路径（或控制面路径）原样传给 --session；如果该路径在执行端不存在，pi 会
 // 新建一个只有 header 的空会话，表现就是「当前会话暂无消息」。
 //
@@ -22,8 +24,9 @@ import (
 	"strings"
 )
 
-// remoteSessionsRoot 是执行端 pi 的 sessions 目录。
-// server.buildEnv 固定 HOME=/tmp，因此它不随后端变化。
+// remoteSessionsRoot 是执行端 pi 的默认 sessions 目录。
+// 执行端可用 -child-home 改成别的 HOME；新 shim 会根据 health 上报的
+// child_home 用 RemotePathFrom 传真实根，这里只服务旧执行端/测试。
 const remoteSessionsRoot = "/tmp/.pi/agent/sessions"
 
 // RemoteSessionsRoot 返回执行端的 sessions 根目录。
@@ -170,7 +173,15 @@ func (p Plan) New() bool { return p.Kind == KindNew }
 
 // RemotePath 返回给定执行端 cwd 下该会话应使用的远端路径。
 // 返回空表示无法推导（例如裸 session id 且本地没有文件）。
+//
+// 远端根不再假设固定 /tmp：调用方应优先用 RemotePathFrom 传入执行端
+// health 上报的 sessions 根（可能随 -child-home 变化）。
 func (p Plan) RemotePath(remoteCwd string) string {
+	return p.RemotePathFrom(RemoteSessionsRoot(), remoteCwd)
+}
+
+// RemotePathFrom 用指定的远端 sessions 根计算路径。
+func (p Plan) RemotePathFrom(root, remoteCwd string) string {
 	base := ""
 	switch {
 	case p.LocalPath != "":
@@ -181,7 +192,10 @@ func (p Plan) RemotePath(remoteCwd string) string {
 	if base == "" || base == "." || base == string(filepath.Separator) {
 		return ""
 	}
-	return filepath.Join(RemoteSessionsRoot(), EncodeCwd(remoteCwd), base)
+	if root == "" {
+		root = RemoteSessionsRoot()
+	}
+	return filepath.Join(root, EncodeCwd(remoteCwd), base)
 }
 
 // RemoteArgv 复制一份参数，并把会话恢复参数改写成显式远端路径。
@@ -649,9 +663,25 @@ func isPathLike(v string) bool {
 }
 
 func isRemoteSessionPath(p string) bool {
-	root := filepath.Clean(RemoteSessionsRoot())
 	p = filepath.Clean(p)
-	return p == root || strings.HasPrefix(p, root+string(filepath.Separator))
+	if p == "" || p == "." {
+		return false
+	}
+	// 控制面自己的 sessions 目录不是"执行端路径"；否则拉回的文件会被误判。
+	local := filepath.Clean(SessionsRoot())
+	if local != "" && local != "." &&
+		(p == local || strings.HasPrefix(p, local+string(filepath.Separator))) {
+		return false
+	}
+	root := filepath.Clean(RemoteSessionsRoot())
+	if p == root || strings.HasPrefix(p, root+string(filepath.Separator)) {
+		return true
+	}
+	// 执行端 HOME 可随 -child-home 变化（/work/.home、/root、/content/...）。
+	// pi-acp 会把执行端路径原样存进 session-map.json，所以形状匹配
+	// .../.pi/agent/sessions/<cwd>/<file>.jsonl 也要认。
+	marker := string(filepath.Separator) + filepath.Join(".pi", "agent", "sessions") + string(filepath.Separator)
+	return strings.Contains(p, marker)
 }
 
 func absFrom(v, base string) string {

@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -80,6 +81,10 @@ type Policy struct {
 	// Sched 是调度策略覆盖（合并进 sched.json）。只有 Kind=colab 有对应段，
 	// 其它 Kind 写了会被 apply 拒绝：宁可不生效，也不要写进一个没人读的地方。
 	Sched map[string]any `json:"sched,omitempty"`
+
+	// SourceDir 是这份策略从哪个目录读出来的（不写进文件）。
+	// relay 用它做热加载：-policy-dir 指向它，就不用把后端名固化进命令行。
+	SourceDir string `json:"-"`
 }
 
 // Sessions 是执行端的会话容量声明。
@@ -124,6 +129,75 @@ func (p Policy) RelayArgs() []string {
 	}
 }
 
+// RelayGroup 返回与 relayPort 共用同一条隧道入口的全部执行端，按转发端口排序。
+//
+// 一个 relay 进程可以挂多个 backend：多账号场景下每个账号一个执行端，
+// 它们共用同一个 register 端口（同一 hostname），只是 -backend name=port 不同。
+// 所以“relay 端口与别人相同”不是冲突，反而是常态。
+func RelayGroup(pols []Policy, relayPort int) []Policy {
+	group := make([]Policy, 0, len(pols))
+	for _, p := range pols {
+		if p.Listen.Relay == relayPort {
+			group = append(group, p)
+		}
+	}
+	sort.Slice(group, func(i, j int) bool {
+		if group[i].Listen.Backend != group[j].Listen.Backend {
+			return group[i].Listen.Backend < group[j].Listen.Backend
+		}
+		return group[i].Name < group[j].Name
+	})
+	return group
+}
+
+// RelayPorts 返回策略集里出现的 relay 监听端口（升序）。
+func RelayPorts(pols []Policy) []int {
+	seen := map[int]bool{}
+	ports := make([]int, 0, len(pols))
+	for _, p := range pols {
+		if p.Listen.Relay == 0 || seen[p.Listen.Relay] {
+			continue
+		}
+		seen[p.Listen.Relay] = true
+		ports = append(ports, p.Listen.Relay)
+	}
+	sort.Ints(ports)
+	return ports
+}
+
+// RelayArgsFor 返回一个 relay 进程的完整参数。
+//
+// 首选 -policy-dir：relay 每次注册前重扫策略目录，新加的执行端立刻能挂上，
+// 已经跑着的会话不受影响（不需要重启 relay，也就不会把在线会话掐断）。
+// 只有策略来源未知（直接构造的 Policy，测试/内部调用）才退回静态 -backend 列表。
+func RelayArgsFor(group []Policy) ([]string, error) {
+	if len(group) == 0 {
+		return nil, fmt.Errorf("空 relay 组")
+	}
+	tokenFile := group[0].TokenFile
+	args := []string{"relay", "-listen", group[0].RelayListen()}
+	for _, p := range group {
+		if p.Listen.Relay != group[0].Listen.Relay {
+			return nil, fmt.Errorf("relay 组内监听端口不一致：%d / %d", group[0].Listen.Relay, p.Listen.Relay)
+		}
+		if p.TokenFile != tokenFile {
+			// 一条 relay 只有一个验签密钥；不同密钥的执行端必须各自一条 relay。
+			return nil, fmt.Errorf("%s 与 %s 共用 relay 端口 %d 但 token_file 不同（%s / %s）",
+				group[0].Name, p.Name, p.Listen.Relay, tokenFile, p.TokenFile)
+		}
+		if group[0].SourceDir != "" {
+			continue // 静态列表退化成参数里的 -policy-dir
+		}
+		args = append(args, "-backend", p.RelayBackendArg())
+	}
+	if dir := group[0].SourceDir; dir != "" {
+		args = append(args, "-policy-dir", dir,
+			"-policy-relay-port", strconv.Itoa(group[0].Listen.Relay))
+	}
+	args = append(args, "-token-file", tokenFile)
+	return args, nil
+}
+
 // IsColab 报告是否是带租约的临时运行时。
 func (p Policy) IsColab() bool { return p.Kind == KindColab }
 
@@ -156,11 +230,16 @@ func Load(path string) (Policy, error) {
 	if err := p.Validate(); err != nil {
 		return Policy{}, fmt.Errorf("%s: %w", path, err)
 	}
+	p.SourceDir = filepath.Dir(path)
 	return p, nil
 }
 
 // LoadDir 读取目录下全部 *.json 策略，按名字排序（apply 输出稳定）。
 func LoadDir(dir string) ([]Policy, error) {
+	// 绝对路径：SourceDir 会被 relay 写进命令行，relay 的工作目录未必和这里一样。
+	if abs, aerr := filepath.Abs(expandHome(dir)); aerr == nil {
+		dir = abs
+	}
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {

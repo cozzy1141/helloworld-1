@@ -14,6 +14,7 @@ type SessionInfo struct {
 	AgeS      int64  `json:"age_s"`
 
 	Attached   bool  `json:"attached"`
+	Frozen     bool  `json:"frozen,omitempty"`       // 已 SIGSTOP 冻结（等重连，不占槽位）
 	Attaches   int   `json:"attaches"`               // 累计接入次数；>1 说明重连过
 	DetachedS  int64 `json:"detached_s,omitempty"`   // SUSPENDED 已持续多久
 	GraceLeftS int64 `json:"grace_left_s,omitempty"` // 距离被回收还剩多久

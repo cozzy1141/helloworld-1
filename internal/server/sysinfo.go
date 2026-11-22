@@ -32,11 +32,18 @@ func CollectSysInfo(name, diskPath string) SysInfo {
 	return si
 }
 
-// sessionHome 是会话/任务进程的 HOME，与 exec.go buildEnv 保持一致。
+// sessionHome 是会话/任务进程的 HOME，与 exec.go buildEnvHome 保持一致。
 //
-// 容器里 /tmp 是 tmpfs（512MB 起），pi 的会话文件、认证文件、pip/npm 缓存全在
-// 这里；写满会让 pi 以 ENOSPC 退出，控制面表现为「空回复」。因此单独上报。
-const sessionHome = "/tmp"
+// 不再固定 /tmp：执行端可以用 -child-home 把会话 HOME 指到持久盘（claude 的
+// --resume/auth 需要），pi 的认证/会话文件、pip/npm 缓存也随之落在这里。
+// 写满会让 pi 以 ENOSPC 退出，控制面表现为「空回复」，因此必须按实际
+// child-home 上报，而不是继续盯着 /tmp。
+func (s *Server) sessionHome() string {
+	if s.cfg.ChildHome != "" {
+		return s.cfg.ChildHome
+	}
+	return "/tmp"
+}
 
 // sysinfo 用服务端自己的 probe，避免与 CLI 的包级实例互抢采样。
 func (s *Server) sysinfo() SysInfo {
@@ -63,8 +70,8 @@ func (s *Server) sysinfo() SysInfo {
 	si.LeaseStatus = rt.Status
 	si.LeaseExpiresAt = rt.ExpiresAt
 	si.Accelerator = rt.Accelerator
-	if total, used, ok := sysprobe.DiskUsage(sessionHome); ok {
-		si.HomePath = sessionHome
+	if total, used, ok := sysprobe.DiskUsage(s.sessionHome()); ok {
+		si.HomePath = s.sessionHome()
 		si.HomeTotal = total / (1 << 20)
 		si.HomeUsed = used / (1 << 20)
 		si.HomeFree = (total - used) / (1 << 20)
@@ -135,6 +142,12 @@ var killSignals = map[string]syscall.Signal{
 func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// 只读执行端也必须拒绝 kill：否则 -read-only 只挡住了写文件/执行，
+	// 却允许面板停掉机器上的任意同 uid 进程。
+	if s.cfg.ReadOnly {
+		http.Error(w, "read-only backend", http.StatusForbidden)
 		return
 	}
 	var req killReq

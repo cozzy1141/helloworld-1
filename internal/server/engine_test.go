@@ -808,10 +808,10 @@ func TestSessionChildEnvPinsPiConfigDir(t *testing.T) {
 	if !strings.Contains(stdout, "HOME="+home+"\n") {
 		t.Fatalf("child home 未生效: %q", stdout)
 	}
-	if !strings.Contains(stdout, "PI=/tmp/.pi/agent\n") {
-		t.Fatalf("pi 配置目录未固定到 /tmp/.pi/agent: %q", stdout)
+	if !strings.Contains(stdout, "PI="+filepath.Join(home, ".pi", "agent")+"\n") {
+		t.Fatalf("pi 配置目录未跟随 child-home: %q", stdout)
 	}
-	if !strings.Contains(stdout, "PS=/tmp/.pi/agent/sessions\n") {
-		t.Fatalf("pi sessions 目录未固定: %q", stdout)
+	if !strings.Contains(stdout, "PS="+filepath.Join(home, ".pi", "agent", "sessions")+"\n") {
+		t.Fatalf("pi sessions 目录未跟随 child-home: %q", stdout)
 	}
 }

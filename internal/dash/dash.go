@@ -73,6 +73,8 @@ type Viewer struct {
 	SessionsOn bool   `json:"sessions_on"` // 是否启用了会话事件视图
 	// PlacementOn 表示服务端配置了放置规则文件：会话卡片可以拖拽到后端上。
 	PlacementOn bool `json:"placement_on"`
+	// RelayOn 表示服务端配置了 relay 控制/状态文件：可以展示并启停 relay 域。
+	RelayOn bool `json:"relay_on"`
 }
 
 // Snapshot 是一次完整采集的结果。
@@ -91,6 +93,8 @@ type Snapshot struct {
 	Pins map[string]placement.Pin `json:"pins,omitempty"`
 	// Sched 是资源调度视图：本地水位 + 租约 + 策略。
 	Sched *SchedState `json:"sched,omitempty"`
+	// Relay 是 relay group 的启停控制视图。
+	Relay *RelayState `json:"relay,omitempty"`
 }
 
 // SchedState 是面板用的调度快照。
@@ -135,6 +139,11 @@ type Config struct {
 	// 资源调度视图：策略文件与租约文件。任一为空则关闭调度卡片/接口。
 	SchedPolicyPath string
 	LeasesPath      string
+
+	// Relay 控制/状态文件：控制文件由面板写入、relay 读取；状态文件反向。
+	// 任一为空则关闭面板的“Relay 域”启停视图。
+	RelayControlPath string
+	RelayStatusPath  string
 
 	// TrustProxy 信任反向代理透传的 X-Forwarded-User（仅当请求来自回环）。
 	// 用于「nginx 已做 basic auth、dash 只负责角色映射」的部署：
@@ -211,6 +220,15 @@ func (c *Collector) Snapshot() Snapshot {
 		s := *c.snap.Sched
 		s.Leases = append([]sched.Lease{}, c.snap.Sched.Leases...)
 		out.Sched = &s
+	}
+	if c.snap.Relay != nil {
+		r := *c.snap.Relay
+		r.Groups = append([]RelayGroup{}, c.snap.Relay.Groups...)
+		for i := range r.Groups {
+			r.Groups[i].Members = append([]string{}, r.Groups[i].Members...)
+			r.Groups[i].Backends = append([]string{}, r.Groups[i].Backends...)
+		}
+		out.Relay = &r
 	}
 	if c.cfg.Placement != nil {
 		_ = c.cfg.Placement.Reload()
@@ -299,6 +317,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.TS = time.Now().Unix()
 	out.Queue = readQueue(c.cfg.QueuePath)
 	out.Sched = c.collectSched()
+	out.Relay = c.collectRelay()
 
 	// 会话生命周期事件：从 shim 写的 JSONL 读尾部，聚合成会话与失败列表。
 	out.Sessions = []sessionlog.Session{}
@@ -439,6 +458,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 				return
 			}
 			writeJSON(w, snap.Sched)
+		case strings.HasSuffix(p, "/api/relay/groups"):
+			c.handleRelayGroups(w, r)
 		case strings.HasSuffix(p, "/api/placement"):
 			c.handlePlacement(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
@@ -469,7 +490,9 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 	if c.cfg.TrustProxy {
 		// 反向代理模式：信任 nginx 透传的 X-Forwarded-User（仅回环来源）。
 		auth = c.proxyAuth(mux, c.cfg.AdminStore)
-	} else if c.cfg.AdminStore != nil && (c.cfg.AdminStore.Enabled() || user != "") {
+	} else if c.cfg.AdminStore != nil && (c.cfg.AdminStore.Configured() || c.cfg.AdminStore.Enabled() || user != "") {
+		// Configured() 很关键：-admin-file 指向的文件暂时不存在时也必须走
+		// authMiddleware（回退 -auth，或全部 401），而不是直接裸奔。
 		st := c.cfg.AdminStore
 		auth = c.authMiddleware(mux, st, user, pass)
 	} else if authSpec != "" {
@@ -525,6 +548,7 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 		v.SessionsOn = true
 	}
 	v.PlacementOn = c.cfg.Placement != nil
+	v.RelayOn = c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != ""
 	return v
 }
 

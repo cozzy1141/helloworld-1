@@ -133,23 +133,30 @@ func (w *Writer) Emit(kind, backend, reason string, code int, fail bool) {
 }
 
 func (w *Writer) write(e Event) {
-	if err := os.MkdirAll(filepath.Dir(w.path), 0o755); err != nil {
+	dir := filepath.Dir(w.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	// 跨进程互斥改用独立的 .lock 文件：rotate 会 rename 数据文件，
+	// 继续锁旧 inode 会让并发写者往已被替换的文件里写，行就丢了。
+	lock, err := os.OpenFile(w.path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	if st, err := os.Stat(w.path); err == nil && st.Size() > maxFileBytes {
+		rotate(w.path)
+	}
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return
 	}
 	defer f.Close()
-	// 跨进程互斥：flock 是咨询锁，所有写方都用它即可保证行原子。
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return
-	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-
-	if st, err := f.Stat(); err == nil && st.Size() > maxFileBytes {
-		rotate(f)
-	}
 	buf, err := json.Marshal(e)
 	if err != nil {
 		return
@@ -158,25 +165,49 @@ func (w *Writer) write(e Event) {
 }
 
 // rotate 在持锁状态下裁剪到尾部 keepBytes 字节，对齐到完整行。
-func rotate(f *os.File) {
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return
-	}
-	data, err := io.ReadAll(f)
+//
+// 用「临时文件 + rename」而不是 Truncate+Write：后者在裁剪中途崩溃会留下
+// 半截文件，且读到一半的 dash 可能看到空文件。rename 是原子的，读者要么
+// 看到旧文件、要么看到新文件。
+func rotate(path string) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
 	if int64(len(data)) <= keepBytes {
 		return
 	}
+	mode := os.FileMode(0o644)
+	if st, err := os.Stat(path); err == nil {
+		mode = st.Mode().Perm()
+	}
 	data = data[int64(len(data))-keepBytes:]
 	// 丢掉可能不完整的首行。
 	if i := bytes.IndexByte(data, '\n'); i >= 0 {
 		data = data[i+1:]
 	}
-	_ = f.Truncate(0)
-	_, _ = f.Seek(0, io.SeekStart)
-	_, _ = f.Write(data)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".sessions-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	_ = os.Rename(tmpName, path)
 }
 
 // ReadTail 读取文件最后 max 条有效事件，按时间正序返回。

@@ -24,18 +24,26 @@ type capacityInputs struct {
 	HostAvailMB      int64 // /proc/meminfo 的 MemAvailable
 	CgroupHeadroomMB int64 // cgroup high/max 到 working 的余量；-1 表示没有限制
 	Sessions         int   // 采样瞬间已占用的会话槽位
+	// SessionRSSMB 是“已成熟”会话实际占用的常驻内存（含子孙进程）；-1 表示测不到。
+	// 刚启动的会话 RSS 还没稳定，不能拿来当稳态均值，见 SessionMemWarmup。
+	SessionRSSMB int64
+	// MeasuredSessions 是 SessionRSSMB 对应的会话数（只计已过 warmup 的会话）。
+	MeasuredSessions int
 }
 
 // sessionCapacity 是某一刻的会话容量快照。
 type sessionCapacity struct {
-	Limit        int    // 当前允许的总会话槽位
-	Cap          int    // -max-sessions 配置的硬顶
-	Dynamic      bool   // 是否启用了动态计算
-	Sessions     int    // 已占槽位（ACTIVE + SUSPENDED）
-	HeadroomMB   int64  // 宿主/cgroup 余量的较小值；-1 表示未知
-	BudgetMB     int64  // 扣掉 reserve 后可给新会话用的内存；-1 表示未知
-	PerSessionMB int64  // 每会话预算（已乘 safety）
-	Reason       string // 面板/排障用的计算说明
+	Limit         int    // 当前允许的总会话槽位
+	Cap           int    // -max-sessions 配置值（动态模式下只作展示/回退）
+	Ceiling       int    // 动态模式的绝对安全上限（-session-max-ceiling）
+	Dynamic       bool   // 是否启用了动态计算
+	Sessions      int    // 已占槽位（ACTIVE + SUSPENDED）
+	HeadroomMB    int64  // 宿主/cgroup 余量的较小值；-1 表示未知
+	BudgetMB      int64  // 扣掉 reserve 后可给新会话用的内存；-1 表示未知
+	PerSessionMB  int64  // 每会话预算（已乘 safety）
+	MeasuredMB    int64  // 单会话实测占用（-1 表示测不到）
+	MeasuredCount int    // 实测样本数（已成熟会话）
+	Reason        string // 面板/排障用的计算说明
 }
 
 // defaultCapacityInputs 读取真实宿主/cgroup。测试会替换 Server.capProbe。
@@ -45,6 +53,37 @@ func defaultCapacityInputs() capacityInputs {
 		HostAvailMB:      sysprobe.MemAvailableMB(),
 		CgroupHeadroomMB: cg.HeadroomMB(),
 	}
+}
+
+// sessionGroupsMB 实测当前“已成熟”会话实际占了多少内存（含子进程）。
+//
+// 刚启动的会话 RSS 只有几十 MB，把它当稳态会把上限估得过高；默认等待
+// SessionMemWarmup 后才纳入样本。没有成熟样本时返回 (-1, 0)，由调用方退回
+// 声明值，不让采样失败变成“容量归零”。
+func (s *Server) sessionGroupsMB() (int64, int) {
+	sessions := s.smgr.all()
+	warmup := s.cfg.SessionMemWarmup
+	pgids := make([]int, 0, len(sessions))
+	for _, sess := range sessions {
+		sess.mu.Lock()
+		exited := sess.exited
+		sess.mu.Unlock()
+		if sess.p == nil || exited {
+			continue
+		}
+		if warmup > 0 && time.Since(sess.created) < warmup {
+			continue
+		}
+		pgids = append(pgids, sess.p.pid)
+	}
+	if len(pgids) == 0 {
+		return -1, 0
+	}
+	total := sysprobe.GroupRSSMB(pgids)
+	if total < 0 {
+		return -1, 0
+	}
+	return total, len(pgids)
 }
 
 // memoryInputs 读取带 TTL 的采样，避免每个准入请求都扫 /proc。
@@ -65,6 +104,13 @@ func (s *Server) memoryInputs() capacityInputs {
 	base := int(atomic.LoadInt64(&s.sessions))
 	in := s.capProbe()
 	in.Sessions = base
+	// 实测会话占用：这才是“每会话到底吃多少”的真相，预估值只当兜底。
+	if s.capRSS == nil {
+		in.SessionRSSMB, in.MeasuredSessions = s.sessionGroupsMB()
+	} else {
+		in.SessionRSSMB = s.capRSS(base)
+		in.MeasuredSessions = base
+	}
 	s.capMu.Lock()
 	s.capInputs = in
 	s.capAt = time.Now()
@@ -75,27 +121,50 @@ func (s *Server) memoryInputs() capacityInputs {
 
 // capacity 计算当前会话容量。内存采样有 TTL；采样瞬间的会话数一起缓存，
 // 避免在 TTL 内把同一个 MemAvailable 重复折算成新槽位。
+//
+// 动态模式下 -max-sessions 不再当硬顶（否则用户写了 6 就永远用不到空闲内存），
+// 上限由“当前会话数 + 余量/实测每会话占用 - 1”决定，再用 -session-max-ceiling
+// 兜一个绝对安全上限。-max-sessions 只在关闭动态容量时作为固定上限。
 func (s *Server) capacity() sessionCapacity {
 	used := int(atomic.LoadInt64(&s.sessions))
 	cap := s.cfg.MaxSessions
 	out := sessionCapacity{
-		Limit:      cap,
-		Cap:        cap,
-		Sessions:   used,
-		HeadroomMB: -1,
-		BudgetMB:   -1,
+		Limit:         cap,
+		Cap:           cap,
+		Ceiling:       s.cfg.SessionMaxCeiling,
+		Sessions:      used,
+		HeadroomMB:    -1,
+		BudgetMB:      -1,
+		MeasuredMB:    -1,
+		MeasuredCount: 0,
 	}
 	if s.cfg.SessionMemMB <= 0 {
 		out.Reason = "动态容量未启用（session-mem-mb=0）"
 		return out
 	}
 	out.Dynamic = true
-	out.PerSessionMB = int64(math.Ceil(float64(s.cfg.SessionMemMB) * s.cfg.SessionMemSafety))
-	if out.PerSessionMB <= 0 {
-		out.PerSessionMB = s.cfg.SessionMemMB
-	}
 
 	in := s.memoryInputs()
+
+	// 每会话占用优先用实测均值：这正是用户要的
+	//	当前会话数 + 空余内存 / (会话占用内存 / 会话数) - 1
+	// safety 只在上式结果上留一点抖动余量。测不到成熟样本（刚启动/无会话）
+	// 时才退回声明值，避免新会话的瘦 RSS 把上限估高。
+	declared := s.cfg.SessionMemMB
+	out.MeasuredMB = -1
+	out.MeasuredCount = in.MeasuredSessions
+	if in.MeasuredSessions > 0 && in.SessionRSSMB > 0 {
+		out.MeasuredMB = in.SessionRSSMB / int64(in.MeasuredSessions)
+	}
+	base := declared
+	if out.MeasuredMB > 0 {
+		base = out.MeasuredMB
+	}
+	per := int64(math.Ceil(float64(base) * s.cfg.SessionMemSafety))
+	if per <= 0 {
+		per = declared
+	}
+	out.PerSessionMB = per
 	// 宿主余量要扣 reserve；cgroup 余量本身已经扣过 working，不能再扣一次。
 	hostBudget := int64(-1)
 	if in.HostAvailMB > 0 {
@@ -125,8 +194,14 @@ func (s *Server) capacity() sessionCapacity {
 	extra := int(budget / out.PerSessionMB)
 	// 用采样瞬间的会话数，而不是当前值：MemAvailable 是采样时的快照，
 	// 在 TTL 内新起的会话还没反映到余量里，不能重复加分。
-	base := in.Sessions
-	limit := base + extra
+	//
+	// -1 是安全余量：余量恰好等于 N 个会话的预算时只再放 N-1 个，
+	// 否则最后一个会话一加载就把内存顶满（这是 OOM 的典型触发点）。
+	sampled := in.Sessions
+	limit := sampled + extra
+	if extra > 0 {
+		limit--
+	}
 	if limit < s.cfg.SessionMin {
 		limit = s.cfg.SessionMin
 	}
@@ -134,13 +209,26 @@ func (s *Server) capacity() sessionCapacity {
 	if limit < used {
 		limit = used
 	}
-	if limit > cap {
-		limit = cap
+	// 动态模式不使用 -max-sessions 硬顶；只保留一个防止公式失控的绝对上限。
+	if out.Ceiling > 0 && limit > out.Ceiling {
+		limit = out.Ceiling
+	}
+	if limit < 1 && s.cfg.AllowSession {
+		limit = 1
 	}
 	out.Limit = limit
-	out.Reason = fmt.Sprintf("base=%d + %dMB/%dMB（宿主余量=%dMB cgroup余量=%dMB reserve=%dMB）= %d，硬顶 %d",
-		base, budget, out.PerSessionMB, in.HostAvailMB, in.CgroupHeadroomMB,
-		s.cfg.SessionMemReserveMB, limit, cap)
+	out.Sessions = sampled
+	measured := "实测=未知"
+	if out.MeasuredMB >= 0 {
+		measured = fmt.Sprintf("实测=%dMB/%d会话", out.MeasuredMB, out.MeasuredCount)
+	}
+	ceiling := "∞"
+	if out.Ceiling > 0 {
+		ceiling = fmt.Sprintf("%d", out.Ceiling)
+	}
+	out.Reason = fmt.Sprintf("%d 在用 + %dMB/%dMB（%s 声明=%dMB safety=%.2f）− 1 余量 = %d，动态上限=%s，固定配置=%d；宿主余量=%dMB cgroup余量=%dMB reserve=%dMB",
+		sampled, budget, out.PerSessionMB, measured, declared, s.cfg.SessionMemSafety,
+		limit, ceiling, cap, in.HostAvailMB, in.CgroupHeadroomMB, s.cfg.SessionMemReserveMB)
 	return out
 }
 

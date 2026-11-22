@@ -15,6 +15,7 @@ import (
 	"github.com/stickland1101/bridge/internal/dash"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
+	"github.com/stickland1101/bridge/internal/relayctl"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/server"
 	"github.com/stickland1101/bridge/internal/sessionlog"
@@ -43,6 +44,8 @@ func cmdDash(args []string) {
 	placementFile := fs.String("placement", placement.DefaultPath(), "会话放置规则文件（面板拖拽写入，shim 读取；空表示禁用拖拽）")
 	schedFile := fs.String("sched", sched.DefaultPath(), "调度策略文件（空表示关闭调度视图）")
 	leasesFile := fs.String("leases", sched.DefaultLeasesPath(), "调度租约文件")
+	relayControl := fs.String("relay-control", relayctl.DefaultControlPath(), "relay 域控制文件（面板写入，relay 读取；空表示关闭启停视图）")
+	relayStatus := fs.String("relay-status", relayctl.DefaultStatusPath(), "relay 域状态文件（relay 写入，面板读取；空表示关闭启停视图）")
 	fs.Parse(args)
 
 	opts := dash.Options{Listen: *listen, Interval: time.Duration(*interval) * time.Second, Auth: *auth}
@@ -56,7 +59,16 @@ func cmdDash(args []string) {
 
 	// 管理员/审计：账号文件不存在时自动回退到 -auth 单账号（admin），现有部署零改动。
 	fbUser, fbPass, _ := strings.Cut(*auth, ":")
-	adminStore, err := dash.NewAdminStore(*adminFile, *auditFile, fbUser, fbPass)
+	// 默认路径只在文件存在时才交给 AdminStore：缺省路径 + 文件不存在 = 没配多账号，
+	// 回退 -auth / 纯回环。否则"什么都没配"会走进 fail-closed，面板谁都进不去
+	// （默认参数不该把运维挡在门外）。显式 -admin-file 仍 fail-closed。
+	adminOn := *adminFile != ""
+	if adminOn && !flagWasSet(fs, "admin-file") {
+		if st, statErr := os.Stat(*adminFile); statErr != nil || st.IsDir() {
+			adminOn = false
+		}
+	}
+	adminStore, err := dash.NewAdminStore(adminFileOrEmpty(adminOn, *adminFile), *auditFile, fbUser, fbPass)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "加载管理员配置失败: %v\n", err)
 		os.Exit(2)
@@ -92,6 +104,8 @@ func cmdDash(args []string) {
 		SessionEventsPath: *eventsFile,
 		SchedPolicyPath:   *schedFile,
 		LeasesPath:        *leasesFile,
+		RelayControlPath:  *relayControl,
+		RelayStatusPath:   *relayStatus,
 		LocalSys: func() proto.SysInfo {
 			return server.CollectSysInfo("local", "/")
 		},
@@ -119,7 +133,8 @@ func cmdDash(args []string) {
 		os.Exit(1)
 	}
 	fmt.Printf("bridge dash 已启动: http://%s/  采集 %ds · 历史 %d 点 · 认证 %s\n",
-		displayAddr(ln.Addr().String()), *interval, *hist, authState(*auth))
+		displayAddr(ln.Addr().String()), *interval, *hist,
+		authMode(*trustProxy, adminStore, *auth))
 	if *state != "" {
 		fmt.Printf("  趋势落盘: %s\n", *state)
 	}
@@ -190,6 +205,29 @@ func authState(a string) string {
 	}
 	user, _, _ := strings.Cut(a, ":")
 	return "Basic " + user
+}
+
+// authMode 报告真正生效的认证方式（不能只看 -auth，否则会出现
+// "日志说认证关闭、请求却全 401" 这种最难查的自相矛盾）。
+func authMode(trustProxy bool, st *dash.AdminStore, auth string) string {
+	switch {
+	case trustProxy:
+		return "信任代理 X-Forwarded-User（仅回环）"
+	case st != nil && st.Enabled():
+		return "账号文件（多账号）"
+	case st != nil && st.Configured():
+		return "账号文件未配置=全部 401（-admin-file 指定但文件缺失）"
+	default:
+		return authState(auth)
+	}
+}
+
+// adminFileOrEmpty 让"没配多账号"这条路真的走空，而不是把默认路径传进去。
+func adminFileOrEmpty(on bool, path string) string {
+	if on {
+		return path
+	}
+	return ""
 }
 
 // displayAddr 把 0.0.0.0:8765 展示成 127.0.0.1:8765，免得运维以为要访问 0.0.0.0。

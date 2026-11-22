@@ -77,13 +77,46 @@ func TestAdminStoreMutations(t *testing.T) {
 	if st.Authenticate("b", "p") != nil {
 		t.Fatal("DelUser 未生效")
 	}
-	// passwd 改密码。
-	_ = st.UpsertUser("a", "newp", "")
+	// passwd 改密码：role 为空时只改密码，不能把 admin 降成 viewer。
+	if err := st.UpsertUser("a", "newp", ""); err != nil {
+		t.Fatal(err)
+	}
 	if st.Authenticate("a", "p") != nil {
 		t.Fatal("旧密码应失效")
 	}
-	if st.Authenticate("a", "newp") == nil {
-		t.Fatal("新密码应生效")
+	if p := st.Authenticate("a", "newp"); p == nil || !p.IsAdmin() {
+		t.Fatalf("改密码后 admin 角色丢失: %+v", p)
+	}
+}
+
+func TestAdminStoreReloadsChangedFile(t *testing.T) {
+	dir := t.TempDir()
+	af := filepath.Join(dir, "admins.json")
+	st, err := NewAdminStore(af, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Enabled() {
+		t.Fatal("文件不存在时不应启用")
+	}
+	salt, _ := newSalt()
+	f := adminFile{Users: []AdminUser{{User: "ops", Role: RoleViewer, Salt: salt, Hash: hashPassword(salt, "pw")}}}
+	b, _ := json.Marshal(f)
+	if err := os.WriteFile(af, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p := st.Authenticate("ops", "pw"); p == nil || p.Role != RoleViewer {
+		t.Fatalf("新增账号未被热加载: %+v", p)
+	}
+
+	// 外部把角色改成 admin，下一次请求应生效。
+	f.Users[0].Role = RoleAdmin
+	b, _ = json.Marshal(f)
+	if err := os.WriteFile(af, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p := st.Authenticate("ops", "pw"); p == nil || !p.IsAdmin() {
+		t.Fatalf("角色变更未被热加载: %+v", p)
 	}
 }
 

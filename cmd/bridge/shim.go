@@ -334,6 +334,13 @@ func cmdShim(args []string) {
 			continue
 		}
 		c := client.New(b)
+		// 这个后端的 pi 配置/会话目录以它自报的 health 为准；缓存没有就现探一次。
+		h, ok := rt.Cached(b.Name)
+		if !ok {
+			h = c.Health(ctx)
+		}
+		agentDir := remoteAgentDir(h)
+		sessionsDir := remoteSessionsDir(h)
 		// 远端（沙箱/临时磁盘）工作目录可能为空，先探测再按需推送，
 		// 避免每次都白传几十 MB。
 		if cfg.AutoPush {
@@ -356,9 +363,10 @@ func cmdShim(args []string) {
 			}
 		}
 		if cfg.SyncPiAuth && sched.Class(agent) == "pi" {
-			ensurePiAuth(ctx, c, logf)
+			logf.Printf("AUTH-DIR backend=%s child_home=%q agent_dir=%s sessions=%s", b.Name, h.ChildHome, agentDir, sessionsDir)
+			ensurePiAuth(ctx, c, agentDir, logf)
 		}
-		if !ensureRemoteDisk(ctx, c, b.Name, logf) {
+		if !ensureRemoteDisk(ctx, c, b.Name, remoteSessionHome(h), sessionsDir, logf) {
 			rt.Invalidate(b.Name)
 			continue
 		}
@@ -366,7 +374,7 @@ func cmdShim(args []string) {
 		argv := append([]string(nil), baseArgv...)
 		sessionRemotePath := ""
 		if sessOK && sessPlan.Active() {
-			res := prepareSession(ctx, c, sessPlan, cwd, remoteCwd, logf)
+			res := prepareSession(ctx, c, sessPlan, cwd, remoteCwd, sessionsDir, logf)
 			switch {
 			case res.abandon:
 				// 会话文件已损坏且无法修复：丢掉恢复参数让 pi 新建会话。
@@ -379,7 +387,6 @@ func cmdShim(args []string) {
 		}
 		// 是否走可恢复会话由执行端说了算（health.session_resume：它配置了 detach 宽限期）。
 		// BRIDGE_SHIM_RESUME=0 可强制退回直通模式。
-		h, _ := rt.Cached(b.Name)
 		resume := h.SessionResume && envOr("BRIDGE_SHIM_RESUME", "1") != "0"
 		backendName := b.Name
 		pc := sessionclient.Config{
@@ -397,8 +404,8 @@ func cmdShim(args []string) {
 			Event: func(kind, reason string, fail bool) {
 				logf.event(kind, backendName, reason, 0, fail)
 			},
-			MaxAttempts:  atoiOr(envOr("BRIDGE_RESUME_MAX_ATTEMPTS", "20"), 20),
-			MaxTotalWait: time.Duration(atoiOr(envOr("BRIDGE_RESUME_MAX_WAIT_S", "300"), 300)) * time.Second,
+			MaxAttempts:  atoiOr(envOr("BRIDGE_RESUME_MAX_ATTEMPTS", "240"), 240),
+			MaxTotalWait: resumeWaitBudget(&h),
 			// 边缘代理 / LB 常会掐掉长时间静默的 WS；pi 思考阶段可能几十秒没有帧。
 			PingEvery: time.Duration(atoiOr(envOr("BRIDGE_WS_PING", "25"), 25)) * time.Second,
 		}
@@ -487,8 +494,8 @@ type sessionSync struct {
 // 顺序：先看执行端是否已有更完整的版本（有则拉回本地），再把本地版本推上去。
 // 两侧内容都要先过 sessionfile.Sanitize：pi 遇到非法会话文件会直接 code=1
 // 退出（不是返回 RPC 错误），把坏文件递给它等于把会话打死。
-func prepareSession(ctx context.Context, c *client.Client, plan sessionfile.Plan, cwd, remoteCwd string, logf *logger) sessionSync {
-	remotePath := plan.RemotePath(remoteCwd)
+func prepareSession(ctx context.Context, c *client.Client, plan sessionfile.Plan, cwd, remoteCwd, sessionsRoot string, logf *logger) sessionSync {
+	remotePath := plan.RemotePathFrom(sessionsRoot, remoteCwd)
 	if remotePath == "" {
 		return sessionSync{}
 	}
@@ -596,12 +603,12 @@ const (
 
 // ensureRemoteDisk 在开会话前确认执行端「会话 HOME 分区」还有空间。
 //
-// 容器里 HOME=/tmp 是 tmpfs，pi 的会话文件就写在那里。写满时 pi 会以
-// ENOSPC 退出（code=1），codeg 侧只表现为「空回复」——2026-11-19 那次
-// 连点 8 次合并全部失败就是这个原因，排查成本极高。
-// 这里先回收可再生内容，仍然不足就跳过该后端：宁可降级到本地/下一个后端，
-// 也不要产出空回复。
-func ensureRemoteDisk(ctx context.Context, c *client.Client, backend string, logf *logger) bool {
+// 执行端的 child-home 可能是 /tmp 这个 tmpfs，也可能是 -child-home 指定的
+// 持久盘；pi 的会话文件/缓存就写在那里。写满时 pi 会以 ENOSPC 退出
+// （code=1），codeg 侧只表现为「空回复」——2026-11-19 那次连点 8 次合并
+// 全部失败就是这个原因。这里先回收可再生内容，仍然不足就跳过该后端：
+// 宁可降级到本地/下一个后端，也不要产出空回复。
+func ensureRemoteDisk(ctx context.Context, c *client.Client, backend, remoteHome, sessionsRoot string, logf *logger) bool {
 	si := c.SysInfo(ctx)
 	if !si.OK || si.HomeTotal == 0 {
 		return true // 拿不到画像就不拦，保持原行为
@@ -610,7 +617,7 @@ func ensureRemoteDisk(ctx context.Context, c *client.Client, backend string, log
 		return true
 	}
 	logf.Printf("DISK-LOW backend=%s path=%s free=%dMB used=%.1f%%", backend, si.HomePath, si.HomeFree, si.HomeUsedP)
-	cleanupRemoteDisk(ctx, c, logf)
+	cleanupRemoteDisk(ctx, c, remoteHome, sessionsRoot, logf)
 	si = c.SysInfo(ctx)
 	if !si.OK || si.HomeTotal == 0 {
 		return true
@@ -624,15 +631,33 @@ func ensureRemoteDisk(ctx context.Context, c *client.Client, backend string, log
 }
 
 // cleanupRemoteDisk 回收执行端 HOME 里可再生的内容（缓存/旧日志/0 字节会话残骸）。
-func cleanupRemoteDisk(ctx context.Context, c *client.Client, logf *logger) {
-	const script = `rm -rf /tmp/.cache/pip /tmp/.cache/node-gyp /tmp/.npm/_cacache 2>/dev/null
+// 路径通过 argv 传入，不拼进 shell 字符串；非法/可疑根（非绝对路径、/）直接跳过。
+func cleanupRemoteDisk(ctx context.Context, c *client.Client, remoteHome, sessionsRoot string, logf *logger) {
+	if !filepath.IsAbs(remoteHome) || filepath.Clean(remoteHome) == "/" {
+		remoteHome = ""
+	}
+	if !filepath.IsAbs(sessionsRoot) || filepath.Clean(sessionsRoot) == "/" {
+		sessionsRoot = ""
+	}
+	const script = `home=$1; sessions=$2
+rm -rf /tmp/.cache/pip /tmp/.cache/node-gyp /tmp/.npm/_cacache 2>/dev/null
+if [ -n "$home" ] && [ "$home" != "/tmp" ]; then
+  rm -rf "$home/.cache/pip" "$home/.cache/node-gyp" "$home/.npm/_cacache" 2>/dev/null
+fi
 find /tmp -maxdepth 1 -name 'pi-bash-*.log' -mmin +30 -delete 2>/dev/null
 find /tmp/.pi/agent/sessions -name '*.jsonl' -size 0 -delete 2>/dev/null
+if [ -n "$sessions" ]; then
+  find "$sessions" -name '*.jsonl' -size 0 -delete 2>/dev/null
+fi
 true`
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	// Cwd 必须落在后端允许的根目录内，否则服务端直接 403。
-	code, err := c.Exec(cctx, client.ExecReq{Argv: []string{"sh", "-c", script}, Cwd: "/tmp", TimeoutS: 25}, nil)
+	code, err := c.Exec(cctx, client.ExecReq{
+		Argv:     []string{"sh", "-c", script, "sh", remoteHome, sessionsRoot},
+		Cwd:      "/tmp",
+		TimeoutS: 25,
+	}, nil)
 	if err != nil {
 		logf.Printf("DISK-CLEANUP-FAIL err=%v", err)
 		return
@@ -931,16 +956,51 @@ func hasRemote(cands []client.Backend) bool {
 	return false
 }
 
-// ensurePiAuth 把本机 pi 的认证文件同步到远端 HOME。
+// remoteAgentDir 选出执行端 pi 的配置目录。
 //
-// 容器内 HOME=/tmp（tmpfs），重启即清空，所以每次会话前做一次存在性检查，
-// 缺了才传——两个文件合计约 1.3KB，代价可以忽略。
+// 优先级：显式环境变量 > 执行端 health 上报 > 从 child_home 推导 > /tmp。
+// 旧执行端 health 没有这些字段，自然回退 /tmp，与旧行为一致；新执行端
+// -child-home 改到持久盘时，health 会带回真实路径，避免配置推错目录。
+func remoteAgentDir(h client.Health) string {
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_AGENT_DIR")); v != "" {
+		return filepath.Clean(v)
+	}
+	if v := strings.TrimSpace(h.PiAgentDir); v != "" && filepath.IsAbs(v) {
+		return filepath.Clean(v)
+	}
+	if v := strings.TrimSpace(h.ChildHome); v != "" && filepath.IsAbs(v) {
+		return filepath.Join(filepath.Clean(v), ".pi", "agent")
+	}
+	return "/tmp/.pi/agent"
+}
+
+// remoteSessionsDir 选出执行端 pi 的 sessions 根。
+func remoteSessionsDir(h client.Health) string {
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_SESSION_DIR")); v != "" {
+		return filepath.Clean(v)
+	}
+	if v := strings.TrimSpace(h.PiSessionDir); v != "" && filepath.IsAbs(v) {
+		return filepath.Clean(v)
+	}
+	return filepath.Join(remoteAgentDir(h), "sessions")
+}
+
+// remoteSessionHome 是磁盘回收要看的执行端 HOME；拿不到就回退 /tmp。
+func remoteSessionHome(h client.Health) string {
+	if v := strings.TrimSpace(h.ChildHome); v != "" && filepath.IsAbs(v) {
+		return filepath.Clean(v)
+	}
+	return "/tmp"
+}
+
 // ensurePiAuth 把控制面的 pi 配置（auth.json / models.json）同步到执行端。
 //
 // 判据必须是「内容是否一致」而不是「目录里条目够不够」：后者只在首次部署时
 // 成立，之后控制面改了模型配置（例如补 compat 字段）执行端永远拿不到旧副本，
 // 表现为配置改完不生效、只能手工 docker cp。
-func ensurePiAuth(ctx context.Context, c *client.Client, logf *logger) {
+//
+// remoteDir 由调用方按后端 health 计算（见 remoteAgentDir），不再假设 /tmp。
+func ensurePiAuth(ctx context.Context, c *client.Client, remoteDir string, logf *logger) {
 	home := os.Getenv("HOME")
 	if home == "" {
 		if u, err := user.Current(); err == nil {
@@ -950,7 +1010,9 @@ func ensurePiAuth(ctx context.Context, c *client.Client, logf *logger) {
 	if home == "" {
 		return
 	}
-	remoteDir := envOr("BRIDGE_REMOTE_AGENT_DIR", "/tmp/.pi/agent")
+	if remoteDir == "" {
+		remoteDir = "/tmp/.pi/agent"
+	}
 	files := []string{"auth.json", "models.json"}
 
 	for _, name := range files {
@@ -990,6 +1052,51 @@ func dirSizeExceeds(dir string, limit int64) (int64, bool) {
 		return nil
 	})
 	return total, total > limit
+}
+
+// resumeWaitBudget 决定断线后最多重连多久。
+//
+// 两边必须对齐：执行端会先把会话冻结（grace + suspend TTL）再销毁，客户端在这个
+// 窗口内重连就能接回原来的进程。默认直接取执行端声明的完整窗口（当前 90s + 30m），
+// 而不是写死 10 分钟——否则执行端明明还冻着，客户端先放弃了，用户看到仍是“会话没了”。
+// BRIDGE_RESUME_MAX_WAIT_S 可显式调小/调大，但不会超过执行端自己也认为会话活着的窗口。
+// maxResumeSeconds 是 time.Duration 能安全容纳的秒数上界。
+// 执行端上报的 grace/TTL 是未经签名校验的 health 字段（只影响本机等待），
+// 必须防止异常值相加后 int64/duration 溢出，反而把等待压成 0 或负数。
+const maxResumeSeconds int64 = int64((1<<63 - 1) / int64(time.Second))
+
+func resumeWaitBudget(h *client.Health) time.Duration {
+	def := int64(600)
+	window := int64(0)
+	if h != nil {
+		window = addResumeSeconds(window, int64(h.SessionGraceS))
+		window = addResumeSeconds(window, int64(h.SessionSuspendTTLS))
+	}
+	if window > 0 {
+		def = window
+	}
+	sec, err := strconv.ParseInt(envOr("BRIDGE_RESUME_MAX_WAIT_S", strconv.FormatInt(def, 10)), 10, 64)
+	if err != nil || sec <= 0 {
+		sec = def
+	}
+	if window > 0 && sec > window {
+		sec = window
+	}
+	if sec > maxResumeSeconds {
+		sec = maxResumeSeconds
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// addResumeSeconds 做饱和加法：异常大的 health 不能让窗口回绕。
+func addResumeSeconds(window, add int64) int64 {
+	if add <= 0 {
+		return window
+	}
+	if window > maxResumeSeconds-add {
+		return maxResumeSeconds
+	}
+	return window + add
 }
 
 func atoiOr(s string, def int) int {

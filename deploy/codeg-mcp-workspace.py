@@ -55,7 +55,7 @@ EXCLUDES = [
     "__pycache__", "*.pyc", ".offload-test", ".pytest_cache", ".mypy_cache",
     ".cache", "*.tmp", "*.swp", ".DS_Store", "/bridge",
 ]
-SSH_E = ("ssh -o StrictHostKeyChecking=no -o BatchMode=yes "
+SSH_E = ("ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes "
          "-o ConnectTimeout=10 -o ServerAliveInterval=15")
 
 

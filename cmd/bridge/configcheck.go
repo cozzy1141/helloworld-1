@@ -1,8 +1,8 @@
 // bridge config check：把 deploy/watchdog/config-guard.sh 的断言搬进二进制。
 //
 // 原来靠 shell+grep 巡检两件"错一次就全网失联"的配置：
-//  1. relay.env 的 RELAY_LISTEN 必须绑回环——写错就是把 relay 暴露到公网，
-//     或者指向一个根本没监听的地址；
+//  1. relay 的注册地址必须绑回环——静态模式看 RELAY_LISTEN，多 group
+//     模式看 RELAY_POLICY_DIR（策略里的 RelayListen 固定 127.0.0.1）；
 //  2. nginx 站点必须同时有 443 监听与 /v1/tunnel/register 入口——缺一个，
 //     所有执行端都注册不上，而 codeg 只会表现为"claude 起不来"。
 //
@@ -44,11 +44,33 @@ func hasEnvLine(content, key, val string) bool {
 }
 
 // relayEnvDrift 返回空串表示合规，否则返回人读的漂移原因。
+//
+// 两种合法形态：
+//   - 旧的静态模式：RELAY_LISTEN=127.0.0.1:18880；
+//   - 合并模式：RELAY_POLICY_DIR 非空，注册端口来自策略；Policy.RelayListen()
+//     固定拼 127.0.0.1，因此同样不会把 relay 暴露到公网。
 func relayEnvDrift(content string) string {
 	if hasEnvLine(content, "RELAY_LISTEN", wantRelayBind) {
 		return ""
 	}
-	return "缺少 RELAY_LISTEN=" + wantRelayBind + " 这一行（relay 绑错地址=要么暴露公网、要么连不上）"
+	if v, ok := envValue(content, "RELAY_POLICY_DIR"); ok && v != "" {
+		return ""
+	}
+	return "缺少 RELAY_LISTEN=" + wantRelayBind + " 或非空 RELAY_POLICY_DIR=（合并模式由策略保证回环）"
+}
+
+// envValue 读取 KEY=VALUE 的值（整行匹配，去掉行尾空白与成对引号）。
+func envValue(content, key string) (string, bool) {
+	prefix := key + "="
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimRight(strings.TrimSpace(line), "\r")
+		if strings.HasPrefix(line, prefix) {
+			v := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+			v = strings.Trim(v, `"'`)
+			return v, true
+		}
+	}
+	return "", false
 }
 
 // nginxDrift 要求 443 监听与隧道注册入口两个标记同时存在。

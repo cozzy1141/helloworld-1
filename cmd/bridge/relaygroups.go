@@ -1,0 +1,313 @@
+package main
+
+// 单进程多 relay group。
+//
+// 每个 group 对应一条注册入口（listen.relay 端口）+ 一套验签密钥 + 一组后端。
+// 它们共享同一个进程，但不共享 token、allowed 表、后端端口或执行端注册表：
+// 一个 group 停用/重启不会把另一个 group 的执行端踢掉（除非进程整体退出）。
+//
+// 控制面通过 relay-control.json 启停 group；relay 把实际状态写到
+// relay-status.json 供 dash 展示。文件格式见 internal/relayctl。
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/executor"
+	"github.com/stickland1101/bridge/internal/relay"
+	"github.com/stickland1101/bridge/internal/relayctl"
+)
+
+type relayGroup struct {
+	id     string
+	port   int
+	listen string
+
+	rs  *relay.Server
+	ln  net.Listener
+	srv *http.Server
+	// done 关闭策略轮询 goroutine，不影响 relay.Server 自己管理的隧道。
+	done chan struct{}
+
+	mu      sync.Mutex
+	enabled bool
+	err     string
+}
+
+// newRelayGroup 为同一 listen.relay 端口的一组策略建一个独立 relay。
+func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
+	refresh time.Duration, control *relayctl.ControlFile) (*relayGroup, error) {
+	if len(pols) == 0 {
+		return nil, fmt.Errorf("空 relay group")
+	}
+	port := pols[0].Listen.Relay
+	id := strconv.Itoa(port)
+	tokenFile := pols[0].TokenFile
+	names := make([]string, 0, len(pols))
+	for _, p := range pols {
+		if p.Listen.Relay != port {
+			return nil, fmt.Errorf("group %d 内监听端口不一致：%d", port, p.Listen.Relay)
+		}
+		if p.TokenFile != tokenFile {
+			// 当前 relay.Server 每个实例只有一套验签密钥；不同密钥必须属于
+			// 不同 group（不同 listen.relay）。这与 executor.apply 的校验一致。
+			return nil, fmt.Errorf("group %d 内 token_file 不一致：%s / %s", port, tokenFile, p.TokenFile)
+		}
+		names = append(names, p.Name)
+	}
+	cfg := relay.Config{
+		TokenSource: relay.TokenSourceFromFile(tokenFile),
+		Backends:    names,
+		BackendsSource: func() []relay.BackendSpec {
+			return policyBackendsFor(dir, port, tokenFile)
+		},
+		MaxConns: maxConns,
+		Logf: func(format string, args ...any) {
+			all := make([]any, 0, len(args)+1)
+			all = append(all, id)
+			all = append(all, args...)
+			log.Printf("relay[%s] "+format, all...)
+		},
+	}
+	rs := relay.New(cfg)
+	ln, err := net.Listen("tcp", pols[0].RelayListen())
+	if err != nil {
+		return nil, fmt.Errorf("group %s listen %s: %w", id, pols[0].RelayListen(), err)
+	}
+	g := &relayGroup{
+		id:     id,
+		port:   port,
+		listen: pols[0].RelayListen(),
+		rs:     rs,
+		ln:     ln,
+		srv:    &http.Server{Handler: rs.Handler(), ReadHeaderTimeout: 10 * time.Second},
+		done:   make(chan struct{}),
+	}
+
+	// 初始状态来自控制文件；缺失/未知 group 默认启用。
+	// 先设置状态再对外 Serve，避免启动瞬间放进来一个本该被拒绝的注册。
+	g.enabled = control.Enabled(id)
+	rs.SetEnabled(g.enabled)
+	if g.enabled {
+		if added, removed := rs.SyncBackends(); len(added) > 0 || len(removed) > 0 {
+			log.Printf("relay[%s] 初始同步: +%v -%v", id, added, removed)
+		}
+	}
+	go func() {
+		if err := g.srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			g.setErr(err.Error())
+			log.Printf("relay[%s] register serve: %v", id, err)
+		}
+	}()
+	if refresh > 0 {
+		go g.refreshLoop(refresh)
+	}
+	log.Printf("relay[%s] group 就绪 listen=%s backends=%v enabled=%v",
+		id, g.listen, names, g.enabled)
+	return g, nil
+}
+
+func (g *relayGroup) refreshLoop(d time.Duration) {
+	t := time.NewTicker(d)
+	defer t.Stop()
+	for {
+		select {
+		case <-g.done:
+			return
+		case <-t.C:
+			if added, removed := g.rs.SyncBackends(); len(added) > 0 || len(removed) > 0 {
+				log.Printf("relay[%s] 策略热加载: +%v -%v", g.id, added, removed)
+			}
+		}
+	}
+}
+
+// setEnabled 应用期望状态。返回是否发生变化。
+func (g *relayGroup) setEnabled(on bool) bool {
+	g.mu.Lock()
+	if g.enabled == on {
+		g.mu.Unlock()
+		return false
+	}
+	g.enabled = on
+	g.mu.Unlock()
+
+	g.rs.SetEnabled(on)
+	if on {
+		if added, removed := g.rs.SyncBackends(); len(added) > 0 || len(removed) > 0 {
+			log.Printf("relay[%s] 启用后重开后端: +%v -%v", g.id, added, removed)
+		}
+		log.Printf("relay[%s] 已启用（接受新注册）", g.id)
+	} else {
+		log.Printf("relay[%s] 已停用（拒绝新注册、断开已挂载执行端）", g.id)
+	}
+	return true
+}
+
+func (g *relayGroup) setErr(s string) {
+	g.mu.Lock()
+	g.err = s
+	g.mu.Unlock()
+}
+
+func (g *relayGroup) status() relayctl.GroupStatus {
+	g.mu.Lock()
+	enabled, errText := g.enabled, g.err
+	g.mu.Unlock()
+	agents := g.rs.Agents()
+	names := g.rs.BackendNames()
+	return relayctl.GroupStatus{
+		ID:       g.id,
+		Listen:   g.listen,
+		Enabled:  enabled,
+		Agents:   len(agents),
+		Members:  names,
+		Backends: names,
+		Error:    errText,
+		Updated:  time.Now().Unix(),
+	}
+}
+
+func (g *relayGroup) close() {
+	select {
+	case <-g.done:
+	default:
+		close(g.done)
+	}
+	g.rs.SetEnabled(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = g.srv.Shutdown(ctx)
+	_ = g.ln.Close()
+}
+
+// relayGroupOptions 是 runRelayGroups 的参数。
+type relayGroupOptions struct {
+	PolicyDir     string
+	ControlPath   string
+	StatusPath    string
+	MaxConns      int
+	PolicyRefresh time.Duration
+}
+
+// runRelayGroups 启动全部 group 并阻塞到 SIGINT/SIGTERM。
+//
+// SIGHUP 只做一次“重读控制文件 + 重扫策略”，不重启进程；
+// 这样运维改策略/启停 group 不会掐断其它 group 的在线会话。
+func runRelayGroups(pols []executor.Policy, opt relayGroupOptions) {
+	ports := executor.RelayPorts(pols)
+	if len(ports) == 0 {
+		log.Fatalf("%s 下没有带 listen.relay 的策略", opt.PolicyDir)
+	}
+
+	control, err := relayctl.LoadControl(opt.ControlPath)
+	if err != nil {
+		// 启动时控制文件损坏：按“全部启用”启动，避免因为一个坏文件让
+		// 整个控制面没有 relay。运行期损坏则保持当前状态，见下。
+		log.Printf("relay 控制文件读取失败，按全部启动作业：%v", err)
+		control = relayctl.NewControl()
+	}
+
+	groups := make([]*relayGroup, 0, len(ports))
+	for _, port := range ports {
+		g, err := newRelayGroup(executor.RelayGroup(pols, port), opt.PolicyDir,
+			opt.MaxConns, opt.PolicyRefresh, control)
+		if err != nil {
+			// 注册端口起不来就整体失败：半套 relay 比没有更难查。
+			for _, started := range groups {
+				started.close()
+			}
+			log.Fatalf("启动 relay group 失败: %v", err)
+		}
+		groups = append(groups, g)
+	}
+
+	writeStatus := func() {
+		st := &relayctl.StatusFile{PID: os.Getpid(), Updated: time.Now().Unix()}
+		for _, g := range groups {
+			st.Groups = append(st.Groups, g.status())
+		}
+		if err := relayctl.WriteStatus(opt.StatusPath, st); err != nil {
+			log.Printf("relay 状态文件写入失败：%v", err)
+		}
+	}
+	writeStatus()
+
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	lastStatus := time.Now()
+
+	reload := func() {
+		ctl, err := relayctl.LoadControl(opt.ControlPath)
+		if err != nil {
+			// 运行期读不到/读坏了：保持当前状态，绝不因为一次瞬时错误
+			// 把正在服务的 group 停掉。
+			log.Printf("relay 控制文件读取失败（保持当前状态）：%v", err)
+			return
+		}
+		changed := false
+		for _, g := range groups {
+			if g.setEnabled(ctl.Enabled(g.id)) {
+				changed = true
+			}
+		}
+		if changed {
+			writeStatus()
+			lastStatus = time.Now()
+		}
+	}
+
+	for {
+		select {
+		case s := <-sig:
+			if s == syscall.SIGHUP {
+				reload()
+				for _, g := range groups {
+					if added, removed := g.rs.SyncBackends(); len(added) > 0 || len(removed) > 0 {
+						log.Printf("relay[%s] SIGHUP 热加载: +%v -%v", g.id, added, removed)
+					}
+				}
+				continue
+			}
+			log.Printf("relay 多 group 进程退出（%v）", s)
+			for _, g := range groups {
+				g.close()
+			}
+			return
+		case <-tick.C:
+			reload()
+			// 状态里包含 agent 数，按 5s 周期刷新即可，避免每秒写盘。
+			if time.Since(lastStatus) >= 5*time.Second {
+				writeStatus()
+				lastStatus = time.Now()
+			}
+		}
+	}
+}
+
+// allPortsListening 报告一组 register 端口是否都已经有人在听。
+// 只给 -if-idle 用；不做健康判断，只看端口占用。
+func allPortsListening(ports []int) bool {
+	if len(ports) == 0 {
+		return false
+	}
+	for _, p := range ports {
+		conn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(p), 300*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+	}
+	return true
+}

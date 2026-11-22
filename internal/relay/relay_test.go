@@ -517,3 +517,184 @@ func TestTokenSourceFromFileFollowsRotation(t *testing.T) {
 		t.Fatalf("文件消失后读取 = %q", got)
 	}
 }
+
+// ---- 热加载 ----
+
+// 新策略出现后 relay 应该自己把这个后端的端口开出来，不用重启、不用改 -backend。
+func TestSyncBackendsAddsListenerAndAllowsRegister(t *testing.T) {
+	port := freePort(t)
+	var mu sync.Mutex
+	specs := []BackendSpec{}
+	src := func() []BackendSpec {
+		mu.Lock()
+		defer mu.Unlock()
+		// 注意：空集合要返回非 nil 的空切片，nil 的语义是“这次读不到真相源”。
+		out := make([]BackendSpec, 0, len(specs))
+		return append(out, specs...)
+	}
+	s := New(Config{Token: testToken, BackendsSource: src, Logf: func(string, ...any) {}})
+	defer s.CloseBackends()
+
+	// 还没有策略：同步是空操作，端口不该被占用。
+	s.SyncBackends()
+	if dialOK(fmt.Sprintf("127.0.0.1:%d", port)) {
+		t.Fatal("没有策略时不应开监听")
+	}
+
+	mu.Lock()
+	specs = []BackendSpec{{Name: "colab-b", Addr: fmt.Sprintf("127.0.0.1:%d", port)}}
+	mu.Unlock()
+	added, removed := s.SyncBackends()
+	if len(added) != 1 || added[0] != "colab-b" || len(removed) != 0 {
+		t.Fatalf("热加载结果不符合预期: +%v -%v", added, removed)
+	}
+	if !s.allowedName("colab-b") {
+		t.Fatal("新后端名应被允许注册")
+	}
+	if got := s.BackendNames(); len(got) != 1 || got[0] != "colab-b" {
+		t.Fatalf("BackendNames 应反映热加载结果：%v", got)
+	}
+	if !dialOK(fmt.Sprintf("127.0.0.1:%d", port)) {
+		t.Fatal("新后端的端口没开")
+	}
+
+	// 再同步一次必须是幂等的：不能把已经在听的端口关掉重开。
+	if added, removed := s.SyncBackends(); len(added) != 0 || len(removed) != 0 {
+		t.Fatalf("重复同步不应有变化: +%v -%v", added, removed)
+	}
+
+	// 同名策略改端口也要热生效：新端口开出来、旧端口关掉，执行端无需重新注册。
+	port2 := freePort(t)
+	mu.Lock()
+	specs = []BackendSpec{{Name: "colab-b", Addr: fmt.Sprintf("127.0.0.1:%d", port2)}}
+	mu.Unlock()
+	added, removed = s.SyncBackends()
+	if len(added) != 1 || added[0] != "colab-b" || len(removed) != 0 {
+		t.Fatalf("改端口结果不符合预期: +%v -%v", added, removed)
+	}
+	if !dialOK(fmt.Sprintf("127.0.0.1:%d", port2)) {
+		t.Fatal("改端口后新监听没打开")
+	}
+	if dialOK(fmt.Sprintf("127.0.0.1:%d", port)) {
+		t.Fatal("改端口后旧监听应关闭")
+	}
+	if !s.allowedName("colab-b") {
+		t.Fatal("改端口不应撤销注册白名单")
+	}
+
+	// 读不到真相源（nil）时保持现状，不能把在线后端全清掉。
+	keep := s.cfg.BackendsSource
+	s.cfg.BackendsSource = func() []BackendSpec { return nil }
+	if added, removed := s.SyncBackends(); len(added) != 0 || len(removed) != 0 {
+		t.Fatalf("nil 源不应产生变更: +%v -%v", added, removed)
+	}
+	if !s.allowedName("colab-b") {
+		t.Fatal("nil 源不应撤销已有后端")
+	}
+	s.cfg.BackendsSource = keep
+
+	// 策略删掉：端口关掉、名字不再放行。
+	mu.Lock()
+	specs = nil
+	mu.Unlock()
+	added, removed = s.SyncBackends()
+	if len(removed) != 1 || removed[0] != "colab-b" || len(added) != 0 {
+		t.Fatalf("删除后端结果不符合预期: +%v -%v", added, removed)
+	}
+	if s.allowedName("colab-b") {
+		t.Fatal("删掉的后端名不应继续放行")
+	}
+	if got := s.BackendNames(); len(got) != 0 {
+		t.Fatalf("删除后 BackendNames 应为空：%v", got)
+	}
+	if dialOK(fmt.Sprintf("127.0.0.1:%d", port)) {
+		t.Fatal("删掉的后端端口应关闭")
+	}
+}
+
+// 端口被占时只跳过这一个后端，其它后端照常服务（一个坏策略不能拖垮 relay）。
+func TestSyncBackendsSkipsBusyPort(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	good := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	s := New(Config{Token: testToken, Logf: func(string, ...any) {},
+		BackendsSource: func() []BackendSpec {
+			return []BackendSpec{
+				{Name: "busy", Addr: busy.Addr().String()},
+				{Name: "good", Addr: good},
+			}
+		}})
+	defer s.CloseBackends()
+
+	added, _ := s.SyncBackends()
+	if len(added) != 1 || added[0] != "good" {
+		t.Fatalf("应只挂上 good，实际 +%v", added)
+	}
+	if s.allowedName("busy") {
+		t.Fatal("端口起不来的后端不应放行注册")
+	}
+	if !dialOK(good) {
+		t.Fatal("其它后端的端口应按预期打开")
+	}
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func dialOK(addr string) bool {
+	c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+// 停用一个 relay group：新注册被拒、已挂载执行端被断开，但注册端点仍能
+// 报告 enabled=false；重新启用后执行端可以重新挂上。
+func TestDisableRejectsRegistrationsAndClosesAgents(t *testing.T) {
+	f := newFixture(t, Config{})
+	f.executor(echoHandler())
+
+	f.rs.SetEnabled(false)
+	f.waitAgents(0)
+	if code, _ := f.get("/ping"); code != 503 {
+		t.Fatalf("停用后后端应为空载 503，得到 %d", code)
+	}
+	if _, err := Dial(context.Background(), f.regURL, "agent", testToken,
+		tunnel.Options{PingInterval: 50 * time.Millisecond}); err == nil {
+		t.Fatal("停用后新注册应被拒绝")
+	}
+
+	resp, err := f.client().Get(f.httpURL + "/v1/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var h map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		t.Fatal(err)
+	}
+	if h["enabled"] != false {
+		t.Fatalf("health 应报告 enabled=false，得到 %v", h["enabled"])
+	}
+
+	f.rs.SetEnabled(true)
+	m, err := Dial(context.Background(), f.regURL, "agent", testToken,
+		tunnel.Options{PingInterval: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("重新启用后注册应成功：%v", err)
+	}
+	t.Cleanup(m.Close)
+	f.waitAgents(1)
+}

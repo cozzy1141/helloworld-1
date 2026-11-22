@@ -86,6 +86,13 @@ type session struct {
 	att       *attachment
 	detachGen uint64 // 每次 detach 自增，让过期的回收定时器自己作废
 
+	// 冻结（SIGSTOP）相关：宽限期过后进程还活着就冻住而不是杀掉。
+	// 冻结期间不占会话槽位，重连时 SIGCONT 续传——执行端掉线半小时回来，
+	// 命令还在原来的进度上，而不是"会话没了"。
+	frozen   bool
+	frozenAt time.Time
+	slotHeld bool // 是否占着会话槽位（冻结时归还，重连时再要）
+
 	exited    bool // 进程已退出且两条输出管道都已读完
 	code      int
 	delivered bool // exit 帧已送达某个客户端
@@ -159,7 +166,13 @@ func (s *session) info() proto.SessionInfo {
 	if s.att == nil && !s.detachedAt.IsZero() && !s.destroyed {
 		d := now.Sub(s.detachedAt)
 		in.DetachedS = int64(d.Seconds())
-		if left := s.grace - d; left > 0 {
+		in.Frozen = s.frozen
+		if s.frozen {
+			// 冻结的会话不再有 grace 倒计时，等的是 suspend TTL。
+			if left := s.srv.cfg.SessionSuspendTTL - now.Sub(s.frozenAt); left > 0 {
+				in.GraceLeftS = int64(left.Seconds()) + 1
+			}
+		} else if left := s.grace - d; left > 0 {
 			in.GraceLeftS = int64(left.Seconds()) + 1
 		}
 	}
@@ -335,7 +348,7 @@ func (s *session) stdinLoop() {
 // run 等待进程退出并收尾。每个会话恰好一个。
 func (s *session) run() {
 	waitErr := s.p.cmd.Wait()
-	s.srv.releaseSession() // 槽位跟进程走：进程没了才还
+	s.releaseSlot() // 槽位跟进程走：进程没了才还（冻结期间可能已经还过）
 	s.p.expireAfterExit()
 	s.pumps.Wait()
 
@@ -344,6 +357,10 @@ func (s *session) run() {
 	s.code = exitCode(waitErr)
 	s.noteLocked("process exited")
 	s.cond.Broadcast()
+	s.mu.Unlock()
+	// 冻结会话可能刚被 thaw 重新拿回槽位；进程已退出，必须归还。
+	s.releaseSlot()
+	s.mu.Lock()
 	// 等 exit 帧送达，或会话被销毁（无人认领直到 grace 到期）。
 	// 不变式：没有附件时必有回收定时器在走，所以这里不会永远等下去。
 	for !s.delivered && !s.destroyed {
@@ -360,6 +377,10 @@ func (s *session) run() {
 	reason, attaches := s.endReason, s.attaches
 	s.cond.Broadcast()
 	s.mu.Unlock()
+	// 进程可能恰好在这时被 thaw：thaw 先看到未销毁并抢到一个槽位，
+	// 而 run 的第一次 releaseSlot 已经执行过。这里再还一次（幂等），
+	// 否则被解冻的已退出会话会永久占着槽位。
+	s.releaseSlot()
 
 	if att != nil {
 		att.shut()
@@ -383,6 +404,8 @@ func (s *session) destroy(why string) {
 	s.destroyed = true
 	s.noteLocked(why)
 	exited := s.exited
+	frozen := s.frozen
+	s.frozen = false
 	att := s.att
 	s.att = nil
 	s.cond.Broadcast()
@@ -393,8 +416,13 @@ func (s *session) destroy(why string) {
 	}
 	if !exited {
 		logf("session destroy backend=%s pid=%d id=%s reason=%s", s.srv.cfg.Name, s.p.pid, s.id, why)
+		if frozen {
+			// 停住的进程收不到 TERM（信号会挂着），先 CONT 让它能退出。
+			_ = syscall.Kill(-s.p.pid, syscall.SIGCONT)
+		}
 		terminateGroup(s.p.pid)
 	}
+	s.releaseSlot()
 	_ = s.p.stdin.Close()
 }
 
@@ -413,8 +441,12 @@ func (s *session) attach(a *attachment) bool {
 	s.attaches++
 	s.detachGen++ // 作废在途的回收定时器
 	s.noteLocked("attach")
+	wasFrozen := s.frozen
 	s.cond.Broadcast()
 	s.mu.Unlock()
+	if wasFrozen {
+		s.thaw()
+	}
 	if old != nil {
 		old.shut()
 	}
@@ -449,14 +481,115 @@ func (s *session) detach(a *attachment, why string) {
 		return
 	}
 	logf("session detached backend=%s pid=%d id=%s reason=%s grace=%s", s.srv.cfg.Name, s.p.pid, s.id, why, s.grace)
-	time.AfterFunc(s.grace, func() {
-		s.mu.Lock()
-		stale := s.att != nil || s.detachGen != gen
+	go s.reclaim(gen)
+}
+
+// releaseSlot 归还会话槽位，幂等：冻结与进程退出都可能走到这里。
+func (s *session) releaseSlot() {
+	s.mu.Lock()
+	held := s.slotHeld
+	s.slotHeld = false
+	s.mu.Unlock()
+	if held {
+		s.srv.releaseSession()
+	}
+}
+
+// reclaim 在宽限期结束时决定这条会话的下场：
+//
+//   - 已经重连/销毁/进程退出：什么都不做（detachGen 变了）；
+//   - 进程还活着且允许冻结：SIGSTOP 冻住、归还槽位，再等一个更长的 TTL；
+//   - 否则：销毁（TERM→KILL）。
+//
+// 冻结而不是杀，是因为"执行端掉线"多数是网络问题：进程本身没事，杀掉等于用户的
+// 工作白做。冻住既省 CPU，又让出槽位给新会话。
+func (s *session) reclaim(gen uint64) {
+	timer := time.NewTimer(s.grace)
+	defer timer.Stop()
+	<-timer.C
+
+	s.mu.Lock()
+	stale := s.att != nil || s.detachGen != gen || s.destroyed
+	exited := s.exited
+	s.mu.Unlock()
+	if stale {
+		return
+	}
+
+	ttl := s.srv.cfg.SessionSuspendTTL
+	if ttl > 0 && !exited && s.srv.canFreeze() {
+		s.freeze(gen)
+		return
+	}
+	s.destroy("detach grace expired")
+}
+
+// freeze 冻结会话：SIGSTOP 整个进程组，归还槽位，起一个 TTL 定时器。
+func (s *session) freeze(gen uint64) {
+	s.mu.Lock()
+	if s.frozen || s.destroyed || s.att != nil || s.exited || s.detachGen != gen {
 		s.mu.Unlock()
-		if !stale {
-			s.destroy("detach grace expired")
+		return
+	}
+	s.frozen = true
+	s.frozenAt = time.Now()
+	s.mu.Unlock()
+
+	if err := syscall.Kill(-s.p.pid, syscall.SIGSTOP); err != nil {
+		// 进程刚走：不算冻结，让 run() 正常收尾。
+		s.mu.Lock()
+		s.frozen = false
+		s.mu.Unlock()
+		return
+	}
+	s.releaseSlot() // 冻住的会话不占槽位：新会话可以进来
+	ttl := s.srv.cfg.SessionSuspendTTL
+	logf("session frozen backend=%s pid=%d id=%s grace=%s ttl=%s（进程保活，槽位已归还）",
+		s.srv.cfg.Name, s.p.pid, s.id, s.grace, ttl)
+	time.AfterFunc(ttl, func() {
+		s.mu.Lock()
+		stale := s.att != nil || s.detachGen != gen || s.destroyed || !s.frozen
+		s.mu.Unlock()
+		if stale {
+			return
 		}
+		logf("session thaw-timeout backend=%s pid=%d id=%s ttl=%s", s.srv.cfg.Name, s.p.pid, s.id, ttl)
+		s.destroy("suspend ttl expired")
 	})
+}
+
+// thaw 解冻会话（重连时调用）：SIGCONT 并尽力要回一个槽位。
+func (s *session) thaw() {
+	s.mu.Lock()
+	if !s.frozen {
+		s.mu.Unlock()
+		return
+	}
+	s.frozen = false
+	needSlot := !s.slotHeld
+	s.mu.Unlock()
+
+	_ = syscall.Kill(-s.p.pid, syscall.SIGCONT)
+	if needSlot {
+		if s.srv.tryAcquireSessionSlot() {
+			s.mu.Lock()
+			// 拿槽位期间进程可能已经退出/会话被销毁；此时不能再把
+			// slotHeld 设回 true，否则 run() 的 releaseSlot 已经跑过，
+			// 这个槽位就永远回不来了。
+			if s.destroyed || s.exited {
+				s.mu.Unlock()
+				s.srv.releaseSession()
+			} else {
+				s.slotHeld = true
+				s.mu.Unlock()
+			}
+		} else {
+			// 容量不够也让原主回来：把在跑的会话挡在门外，比多占一点内存更糟。
+			logf("session thaw-noslot backend=%s pid=%d id=%s（已恢复，暂不计入槽位）",
+				s.srv.cfg.Name, s.p.pid, s.id)
+		}
+	}
+	logf("session thawed backend=%s pid=%d id=%s", s.srv.cfg.Name, s.p.pid, s.id)
 }
 
 // writeLoop 把环里的帧按序发给附件 a，进程结束后补发 exit 帧。
@@ -603,16 +736,20 @@ var errDuplicate = errors.New("duplicate session")
 // 失败时槽位由本函数归还，成功后由 run 在进程退出时归还。
 func (s *Server) startSession(id, token, commandID, cwd string, argv []string, resumable bool, first *attachment) (*session, error) {
 	s.smgr.mu.Lock()
-	defer s.smgr.mu.Unlock()
 	if id == "" {
 		id = newID()
 	}
 	if s.smgr.sessions[id] != nil {
+		// 必须先放掉 smgr.mu 再还槽位：releaseSession 会拿 qmu，而
+		// tryAcquireSessionSlot 持有 qmu 时会调用 effectiveMaxSessions()，
+		// 后者要拿 smgr.mu 遍历会话。两把锁反向持有就是死锁。
+		s.smgr.mu.Unlock()
 		s.releaseSession()
 		return nil, errDuplicate
 	}
 	p, err := startProc(argv, cwd, buildEnvHome(s.cfg.ChildHome, nil, s.cfg.EnvPassthrough...))
 	if err != nil {
+		s.smgr.mu.Unlock()
 		s.releaseSession()
 		return nil, err
 	}
@@ -632,6 +769,7 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, r
 		last:      lifecycle.StateQueued,
 		att:       first,
 		attaches:  1,
+		slotHeld:  true, // 调用方已经拿到槽位
 	}
 	if resumable {
 		sess.grace = s.cfg.SessionDetachGrace
@@ -641,6 +779,7 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, r
 	sess.noteLocked("start")
 	sess.mu.Unlock()
 	s.smgr.sessions[id] = sess
+	s.smgr.mu.Unlock()
 	logf("session start backend=%s pid=%d id=%s resumable=%v cwd=%s", s.cfg.Name, p.pid, id, resumable, cwd)
 
 	sess.pumps.Add(2)
@@ -662,6 +801,22 @@ func (s *Server) Close() {
 	for _, sess := range s.smgr.all() {
 		sess.destroy("server shutdown")
 	}
+}
+
+// LiveSessions 返回尚未销毁的会话数（含冻结、断线保活、已退出待回收）。
+// serve 的 watchdog 用它判断“现在退出会不会丢会话”：只要还有一条，就继续
+// 重连而不是让 systemd 杀死整个 cgroup。
+func (s *Server) LiveSessions() int {
+	n := 0
+	for _, sess := range s.smgr.all() {
+		sess.mu.Lock()
+		dead := sess.destroyed
+		sess.mu.Unlock()
+		if !dead {
+			n++
+		}
+	}
+	return n
 }
 
 // ---- HTTP 入口 ----
@@ -1053,6 +1208,10 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSessionKill(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cfg.ReadOnly {
+		http.Error(w, "read-only backend", http.StatusForbidden)
 		return
 	}
 	var req struct {

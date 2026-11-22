@@ -161,7 +161,7 @@ if wait_for 4 "远端回收" gone "$BPID"; then
 else bad "shim 被终止后远端进程仍在"; fi
 wait_for 5 "槽位归还" ps_has "无会话 0/1" && ok "槽位归还" || bad "槽位未归还: $(ps_out)"
 
-echo "[6] shim 被强杀：SUSPENDED → 宽限到期 → 回收"
+echo "[6] shim 被强杀：SUSPENDED → 宽限到期 → 冻结保活 → 按需销毁"
 start_shim C 5
 wait_for 10 "C 就绪" out_has C READY
 CPID=$(cat "$WORK/C.pid")
@@ -170,9 +170,17 @@ exec 5>&-
 wait_for 5 "进入 SUSPENDED" ps_has SUSPENDED && ok "进入 SUSPENDED" || bad "未进入 SUSPENDED: $(ps_out)"
 ckin "显示剩余宽限" "$(ps_out)" "后回收"
 if gone "$CPID"; then bad "宽限期内进程就被杀了"; else ok "宽限期内进程保活"; fi
-wait_for $((GRACE + 8)) "宽限到期回收" gone "$CPID" && ok "宽限到期后进程被回收" || bad "宽限到期后进程仍在"
-wait_for 5 "槽位归还" ps_has "无会话 0/1" && ok "会话出表，槽位归还" || bad "会话未出表: $(ps_out)"
-ckin "执行端日志有回收原因" "$(cat "$WORK/serve.log")" "detach grace expired"
+CID=$(ps_out | awk '$3=="SUSPENDED"{print $2}')
+# 宽限到期不再杀进程：冻结（SIGSTOP）保活，等重连续传；超过 suspend TTL 才回收。
+wait_for $((GRACE + 10)) "宽限到期冻结" ps_has "已冻结保活" && ok "宽限到期转入冻结保活" || bad "未进入冻结: $(ps_out)"
+if gone "$CPID"; then bad "冻结时不该杀进程"; else ok "冻结后进程仍保活（可重连续传）"; fi
+# 冻结的会话仍在列表里（可接回），但不再占槽位：看 health 的 sessions 计数。
+ckin "冻结即归还槽位" "$(curl -s "http://127.0.0.1:$BACKEND_PORT/v1/health")" '"sessions":0'
+ckin "冻结的会话仍可观察" "$(ps_out)" "SUSPENDED"
+ckin "执行端日志有冻结记录" "$(cat "$WORK/serve.log")" "session frozen"
+# 冻结的会话仍然可以被显式销毁（不依赖 TTL 到期）。
+ckin "冻结会话可被销毁" "$("$BIN" session kill "$CID" 2>&1)" "已销毁会话"
+wait_for 5 "冻结会话进程回收" gone "$CPID" && ok "销毁后进程被回收" || bad "销毁后进程仍在"
 
 echo "[7] 排队：槽位满时 QUEUED，释放后自动接上"
 start_shim D 6

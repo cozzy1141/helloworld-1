@@ -270,3 +270,19 @@ func TestIntegrationSessionEvents(t *testing.T) {
 		t.Fatalf("state 未含会话事件: %+v", snap)
 	}
 }
+
+// 指定了 -admin-file 但文件暂时缺失时必须 fail-closed，不能退化成无认证。
+func TestIntegrationMissingAdminFileFailsClosed(t *testing.T) {
+	st, err := NewAdminStore(filepath.Join(t.TempDir(), "missing.json"), "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	col := New(loadRouter(t, ""), Config{AdminStore: st})
+	h := col.Handler("")
+	req := httptest.NewRequest("GET", "/api/state", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("账号文件缺失时应 401，得到 %d", w.Code)
+	}
+}

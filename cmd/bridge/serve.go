@@ -36,13 +36,16 @@ func cmdServe(args []string) {
 	maxJobs := fs.Int("max-jobs", 4, "并发任务上限")
 	maxSessions := fs.Int("max-sessions", 0, "并发会话上限；0 表示与 -max-jobs 相同")
 	sessionIdle := fs.Duration("session-idle", 0, "会话空闲回收时长（如 40m）；0 表示不回收（env BRIDGE_SESSION_IDLE）")
-	sessionGrace := fs.Duration("session-detach-grace", 0, "client 断线后会话保活宽限期（如 90s）；0 表示关闭可恢复会话（env BRIDGE_SESSION_DETACH_GRACE）")
+	sessionGrace := fs.Duration("session-detach-grace", 0, "client 断线后会话保活宽限期（默认 90s）；0 表示关闭可恢复会话（断开即杀进程组）（env BRIDGE_SESSION_DETACH_GRACE）")
+	sessionSuspendTTL := fs.Duration("session-suspend-ttl", 0, "宽限期过后把仍在运行的会话 SIGSTOP 冻结多久（默认 30m，释放槽位、可重连续传）；0 表示宽限期一到就销毁（env BRIDGE_SESSION_SUSPEND_TTL）")
 	replayBytes := fs.Int("session-replay-bytes", 0, "每会话输出环上限（字节）；0 用默认 2MiB")
 	replayCap := fs.Int("session-replay-cap", 0, "已废弃，不再生效：请改用 -session-replay-bytes")
 	queueWait := fs.Duration("session-queue-wait", 0, "会话槽位满时排队等待最长时间（如 2m）；0 表示不排队（env BRIDGE_SESSION_QUEUE_WAIT）")
 	sessionMem := fs.Int64("session-mem-mb", envInt64("BRIDGE_SESSION_MEM_MB", 0), "动态会话容量：单会话预估内存 MB；0 表示关闭（env BRIDGE_SESSION_MEM_MB）")
 	sessionMemReserve := fs.Int64("session-mem-reserve-mb", envInt64("BRIDGE_SESSION_MEM_RESERVE_MB", 512), "动态容量：宿主 MemAvailable 中留给其他负载的余量 MB（env BRIDGE_SESSION_MEM_RESERVE_MB）")
 	sessionMemSafety := fs.Float64("session-mem-safety", envFloat64("BRIDGE_SESSION_MEM_SAFETY", 1.3), "动态容量：单会话内存估算放大系数（env BRIDGE_SESSION_MEM_SAFETY）")
+	sessionMemWarmup := fs.Duration("session-mem-warmup", envDuration("BRIDGE_SESSION_MEM_WARMUP", 30*time.Second), "动态容量：会话启动后多久才纳入实测样本（env BRIDGE_SESSION_MEM_WARMUP）")
+	sessionMaxCeiling := fs.Int("session-max-ceiling", int(envInt64("BRIDGE_SESSION_MAX_CEILING", 256)), "动态容量的绝对安全上限；0 用默认 256，-1 表示不设公式上限（env BRIDGE_SESSION_MAX_CEILING）")
 	sessionMin := fs.Int("session-min", int(envInt64("BRIDGE_SESSION_MIN", 1)), "动态容量下限；内存再紧也至少允许的会话数（env BRIDGE_SESSION_MIN）")
 	capacityRefresh := fs.Duration("session-capacity-refresh", envDuration("BRIDGE_SESSION_CAPACITY_REFRESH", 5*time.Second), "动态容量内存采样 TTL（env BRIDGE_SESSION_CAPACITY_REFRESH）")
 	timeout := fs.Duration("timeout", 15*time.Minute, "单任务默认超时")
@@ -58,17 +61,31 @@ func cmdServe(args []string) {
 	fs.Parse(normalizeBoolFlags(args))
 
 	// 环境变量优先于默认值、但不覆盖显式旗标：只想加回收时不用改 systemd unit。
+	if !flagWasSet(fs, "session-detach-grace") {
+		if d := durationEnv("BRIDGE_SESSION_DETACH_GRACE"); d > 0 {
+			*sessionGrace = d
+		}
+	}
+	if !flagWasSet(fs, "session-suspend-ttl") {
+		if d := durationEnv("BRIDGE_SESSION_SUSPEND_TTL"); d > 0 {
+			*sessionSuspendTTL = d
+		}
+	}
+	// 默认值在 env 之后落：显式 `-session-detach-grace=0` 仍能关掉可恢复会话。
+	if !flagWasSet(fs, "session-detach-grace") && *sessionGrace == 0 {
+		*sessionGrace = 90 * time.Second
+	}
+	if !flagWasSet(fs, "session-suspend-ttl") && *sessionSuspendTTL == 0 {
+		*sessionSuspendTTL = 30 * time.Minute
+	}
+	if *sessionGrace <= 0 {
+		*sessionSuspendTTL = 0 // 不能恢复的会话没有"冻结等待重连"可言
+	}
+
 	if *sessionIdle == 0 {
 		if s := strings.TrimSpace(os.Getenv("BRIDGE_SESSION_IDLE")); s != "" {
 			if d, err := time.ParseDuration(s); err == nil && d > 0 {
 				*sessionIdle = d
-			}
-		}
-	}
-	if *sessionGrace == 0 {
-		if s := strings.TrimSpace(os.Getenv("BRIDGE_SESSION_DETACH_GRACE")); s != "" {
-			if d, err := time.ParseDuration(s); err == nil && d > 0 {
-				*sessionGrace = d
 			}
 		}
 	}
@@ -119,6 +136,7 @@ func cmdServe(args []string) {
 		ChildHome:          *childHome,
 		EnvPassthrough:     splitComma(*envPass),
 		SessionDetachGrace: *sessionGrace,
+		SessionSuspendTTL:  *sessionSuspendTTL,
 		SessionReplayBytes: *replayBytes,
 		SessionReplayCap:   *replayCap,
 		SessionQueueWait:   *queueWait,
@@ -126,10 +144,19 @@ func cmdServe(args []string) {
 		SessionMemMB:           *sessionMem,
 		SessionMemReserveMB:    *sessionMemReserve,
 		SessionMemSafety:       *sessionMemSafety,
+		SessionMemWarmup:       *sessionMemWarmup,
+		SessionMaxCeiling:      *sessionMaxCeiling,
 		SessionMin:             *sessionMin,
 		SessionCapacityRefresh: *capacityRefresh,
 	}
 	srv := server.New(cfg)
+
+	// token 只放在 serve 的环境变量里，但同 uid 的子进程默认能读
+	// /proc/<ppid>/environ。关掉 dumpable 后内核会拒绝这条读取路径；
+	// 失败只告警，不让一个加固项把执行端启动搞死。
+	if err := server.HardenNoDump(); err != nil {
+		log.Printf("WARN 关闭 /proc 可读性失败（token 仍可能被子进程读取）: %v", err)
+	}
 
 	// 会话模式下的静默故障：执行端能挂载、/v1/health 也 ok，但真正 fork
 	// agent 时才发现二进制不存在（典型是 Docker 镜像里没装 claude/pi），
@@ -163,12 +190,12 @@ func cmdServe(args []string) {
 	log.Printf("bridge serve [reverse] name=%s relay=%s roots=%v session=%v read_only=%v max_jobs=%d max_sessions=%d session_idle=%s",
 		cfg.Name, registerURL, rootList, cfg.AllowSession, cfg.ReadOnly, cfg.MaxJobs, cfg.MaxSessions, cfg.SessionIdle)
 	if cfg.SessionMemMB > 0 {
-		log.Printf("session capacity: dynamic session_mem=%dMB reserve=%dMB safety=%.2f min=%d refresh=%s",
-			cfg.SessionMemMB, cfg.SessionMemReserveMB, cfg.SessionMemSafety, cfg.SessionMin, cfg.SessionCapacityRefresh)
+		log.Printf("session capacity: dynamic session_mem=%dMB reserve=%dMB safety=%.2f warmup=%s ceiling=%d min=%d refresh=%s",
+			cfg.SessionMemMB, cfg.SessionMemReserveMB, cfg.SessionMemSafety, cfg.SessionMemWarmup, cfg.SessionMaxCeiling, cfg.SessionMin, cfg.SessionCapacityRefresh)
 	} else {
 		log.Printf("session capacity: fixed max_sessions=%d（设置 BRIDGE_SESSION_MEM_MB 可改为动态）", cfg.MaxSessions)
 	}
-	code := runReverse(registerURL, *name, token, handler, *reconnectDelay, *watchdog, sig)
+	code := runReverse(registerURL, *name, token, handler, *reconnectDelay, *watchdog, sig, srv.LiveSessions)
 	if code != 0 {
 		// watchdog 主动退出：先把会话进程组收掉，再让 systemd 重启我们。
 		srv.Close()
@@ -225,9 +252,15 @@ const stableAfter = 30 * time.Second
 // watchdog > 0 时启用内建看门狗（替代 deploy/watchdog/tunnel-watchdog.sh）：
 // 「曾经连上过、之后连续失联超过 watchdog」就返回 1，由 systemd 重启进程。
 // 这比外部 curl /v1/agents 轮询更准——serve 自己就知道隧道挂没挂。
+//
+// 但如果执行端还有存活/冻结的会话，绝不能因为隧道断了几分钟就退出：
+// systemd 重启会连带杀掉整个 cgroup，把本可重连续传的会话一起埋掉。
+// 因此 watchdog 超时且 liveSessions()>0 时只告警并继续重连；等会话彻底
+// 回收（session-suspend-ttl 到点）后才允许重启。
+//
 // 从未连上过（relay 还没发布、DNS 没起来）只告警不退出：重启既解决不了
 // 配置错，还会把 systemd 打进 start-limit 失败态，反而更难自愈。
-func runReverse(registerURL, name, token string, handler http.Handler, baseDelay, watchdog time.Duration, sig <-chan os.Signal) int {
+func runReverse(registerURL, name, token string, handler http.Handler, baseDelay, watchdog time.Duration, sig <-chan os.Signal, liveSessions func() int) int {
 	if baseDelay <= 0 {
 		baseDelay = time.Second
 	}
@@ -238,6 +271,7 @@ func runReverse(registerURL, name, token string, handler http.Handler, baseDelay
 	var downSince time.Time // 零值 = 当前在线，或还没连过
 	everConnected := false  // 区分「隧道假死」与「从来没连上」：后者不能重启
 	neverWarned := false
+	var holdWarned time.Time
 
 	for {
 		select {
@@ -248,9 +282,22 @@ func runReverse(registerURL, name, token string, handler http.Handler, baseDelay
 		}
 
 		if watchdogExceeded(downSince, time.Now(), watchdog) {
-			log.Printf("watchdog: 隧道连续失联 %s（阈值 %s），退出让 systemd 重启",
-				time.Since(downSince).Round(time.Second), watchdog)
-			return 1
+			live := 0
+			if liveSessions != nil {
+				live = liveSessions()
+			}
+			if live > 0 {
+				// 会话还在冻结保活窗口内：重启执行端必然丢会话，宁可继续重连。
+				if holdWarned.IsZero() || time.Since(holdWarned) >= 30*time.Second {
+					log.Printf("watchdog: 隧道已失联 %s（阈值 %s），但仍有 %d 个会话在保活；暂不退出，继续重连",
+						time.Since(downSince).Round(time.Second), watchdog, live)
+					holdWarned = time.Now()
+				}
+			} else {
+				log.Printf("watchdog: 隧道连续失联 %s（阈值 %s），退出让 systemd 重启",
+					time.Since(downSince).Round(time.Second), watchdog)
+				return 1
+			}
 		}
 
 		if consecFail > 0 {
@@ -345,6 +392,28 @@ func muxVersion(m *tunnel.Mux) int {
 		return 2
 	}
 	return 1
+}
+
+// flagWasSet 报告某个旗标是否被显式写过（命令行或 env 展开）。
+// 用它区分“没写，走默认值/环境变量”和“显式写了 0，表示关闭”。
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+// durationEnv 读一个 time.Duration 环境变量；非法值当没写。
+func durationEnv(name string) time.Duration {
+	if s := strings.TrimSpace(os.Getenv(name)); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 // splitComma 解析逗号分隔的环境变量名。

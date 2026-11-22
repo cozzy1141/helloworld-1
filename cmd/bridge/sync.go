@@ -66,7 +66,7 @@ func cmdSync(args []string) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
-	b := pickBackend(rt, ctx, *backend, false)
+	b := pickRemoteBackend(rt, ctx, *backend)
 	c := client.New(b)
 
 	if mode == "push" {

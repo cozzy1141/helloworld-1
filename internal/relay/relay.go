@@ -47,6 +47,13 @@ type Config struct {
 	TokenSource func() string
 	// Backends 是允许注册的后端名；不在表里的名字一律拒绝，避免任意执行端占位。
 	Backends []string
+	// BackendsSource 让后端集合变成动态的：每次 SyncBackends 读一次，新增的名字
+	// 立刻开监听并允许注册，消失的名字关监听并把挂在它上面的执行端踢下线。
+	// 一份执行端策略就是一条后端——加账号不用重启 relay。
+	//
+	// 返回 nil 的语义是“这一轮读不到真相源”（目录暂时不可读/解析失败）：
+	// SyncBackends 会保持现状不动。要表示“一个后端都没有”，请返回非 nil 空切片。
+	BackendsSource func() []BackendSpec
 	// MaxConns 是每个后端的并发连接上限；<=0 取 DefaultMaxConns。
 	MaxConns int
 	// Tunnel 调整隧道参数（测试用来缩短心跳）；V2 字段由握手协商决定，这里的值被忽略。
@@ -55,9 +62,16 @@ type Config struct {
 	Logf func(format string, args ...any)
 }
 
+// BackendSpec 是一个后端名与它在本机的监听地址（shim 把 url 指向这个地址）。
+type BackendSpec struct {
+	Name string
+	Addr string
+}
+
 // Server 持有已注册的执行端并负责转发。
 type Server struct {
 	cfg      Config
+	enabled  atomic.Bool // 面板/控制文件可以停用一个 group；false 时拒绝新注册
 	allowed  map[string]bool
 	replay   *auth.ReplayCache
 	upgrader websocket.Upgrader
@@ -65,6 +79,12 @@ type Server struct {
 	mu     sync.RWMutex
 	agents map[string]*agent
 	slots  map[string]chan struct{} // 每后端的连接配额
+
+	// 动态后端：specMu 保护 specs/listeners，不与上面的 agents 锁混用，
+	// 避免「关监听」时阻塞注册/转发。
+	specMu    sync.Mutex
+	specs     map[string]string // 后端名 -> 本机监听地址
+	listeners map[string]net.Listener
 
 	emptyLog sync.Map // 后端名 -> *rateLog，空载拒绝日志限频
 }
@@ -76,12 +96,177 @@ type agent struct {
 	since  time.Time
 }
 
+// allowedName 报告某个后端名当前是否允许注册。
+func (s *Server) allowedName(name string) bool {
+	s.mu.RLock()
+	ok := s.allowed[name]
+	s.mu.RUnlock()
+	return ok
+}
+
+// slotFor 返回某个后端的连接配额（动态后端按需创建）。
+func (s *Server) slotFor(name string) chan struct{} {
+	s.mu.RLock()
+	slot := s.slots[name]
+	s.mu.RUnlock()
+	if slot != nil {
+		return slot
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slot = s.slots[name]; slot == nil {
+		slot = make(chan struct{}, s.cfg.MaxConns)
+		s.slots[name] = slot
+	}
+	return slot
+}
+
+// SyncBackends 把「期望的后端集合」对齐到实际监听：新增的开端口、消失的关端口。
+//
+// 这是 relay 的热加载入口。执行端策略是唯一真相源（executor apply 写出来的
+// backends.json 与策略目录），relay 只负责让端口与白名单跟上，所以加一个账号
+// 不需要重启 relay —— 已经在跑的会话也不会被打断。
+//
+// 端口起不来（被占用）时只跳过这一个后端并记日志：一个坏策略不能拖垮整个 relay，
+// 其它后端继续服务。返回本次新增/移除的名字，便于调用方打日志、测试断言。
+func (s *Server) SyncBackends() (added, removed []string) {
+	if !s.Enabled() {
+		// 停用中的 group 不重新打开后端端口；启用时调用方会再同步一次。
+		return nil, nil
+	}
+	if s.cfg.BackendsSource == nil {
+		return nil, nil
+	}
+	items := s.cfg.BackendsSource()
+	if items == nil {
+		// nil 表示“这次读不到真相源”（目录暂时不可读/解析失败）：
+		// 保持现有后端不动，不能因为一次瞬时错误把所有在线执行端踢下线。
+		return nil, nil
+	}
+	want := make(map[string]string)
+	for _, spec := range items {
+		if spec.Name == "" || spec.Addr == "" {
+			continue
+		}
+		if spec.Addr != "" && !strings.Contains(spec.Addr, ":") {
+			s.cfg.Logf("BACKEND %s 地址缺少端口：%q，跳过", spec.Name, spec.Addr)
+			continue
+		}
+		want[spec.Name] = spec.Addr
+	}
+
+	s.specMu.Lock()
+	for name, ln := range s.listeners {
+		if _, ok := want[name]; ok {
+			continue
+		}
+		// 后端被移除：先关监听（新请求立即失败），再踢掉已挂载的执行端。
+		_ = ln.Close()
+		delete(s.listeners, name)
+		delete(s.specs, name)
+		s.mu.Lock()
+		delete(s.allowed, name)
+		delete(s.slots, name)
+		ag := s.agents[name]
+		delete(s.agents, name)
+		s.mu.Unlock()
+		if ag != nil {
+			ag.mux.Close()
+		}
+		removed = append(removed, name)
+	}
+	for name, addr := range want {
+		if old, ok := s.listeners[name]; ok {
+			if s.specs[name] == addr {
+				continue
+			}
+			// 同名后端改了监听地址：先在新地址开监听，成功后再关旧端口。
+			// 这样端口写错时旧后端仍然可用，不会因为一次坏配置把在线执行端断掉。
+			ln, err := net.Listen("tcp", addr)
+			if err != nil {
+				s.cfg.Logf("BACKEND %s 改地址 %s -> %s: %v（保留旧监听）", name, s.specs[name], addr, err)
+				continue
+			}
+			s.listeners[name] = ln
+			s.specs[name] = addr
+			_ = old.Close()
+			s.cfg.Logf("relay backend %s -> %s（地址热更新，旧端口已关闭）", name, ln.Addr())
+			go s.ServeBackend(ln, name)
+			added = append(added, name)
+			continue
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			s.cfg.Logf("BACKEND %s listen %s: %v（跳过，其它后端不受影响）", name, addr, err)
+			continue
+		}
+		s.listeners[name] = ln
+		s.specs[name] = addr
+		s.mu.Lock()
+		s.allowed[name] = true
+		if s.slots[name] == nil {
+			s.slots[name] = make(chan struct{}, s.cfg.MaxConns)
+		}
+		s.mu.Unlock()
+		s.cfg.Logf("relay backend %s -> %s（热加载）", name, ln.Addr())
+		go s.ServeBackend(ln, name)
+		added = append(added, name)
+	}
+	s.specMu.Unlock()
+	sort.Strings(added)
+	sort.Strings(removed)
+	return added, removed
+}
+
+// CloseBackends 关掉动态后端的所有监听（静态后端由调用方自己管）。
+func (s *Server) CloseBackends() {
+	s.specMu.Lock()
+	defer s.specMu.Unlock()
+	for name, ln := range s.listeners {
+		_ = ln.Close()
+		delete(s.listeners, name)
+	}
+}
+
 // token 返回当前用于校验的密钥。
 func (s *Server) token() string {
 	if s.cfg.TokenSource != nil {
 		return s.cfg.TokenSource()
 	}
 	return s.cfg.Token
+}
+
+// Enabled 报告这个 relay group 当前是否接受新注册。
+func (s *Server) Enabled() bool { return s.enabled.Load() }
+
+// BackendNames 返回当前允许注册的后端名（按名字排序）。
+// 面板用它展示 group 成员；策略删除/新增后 SyncBackends 会同步这张表。
+func (s *Server) BackendNames() []string {
+	s.mu.RLock()
+	out := make([]string, 0, len(s.allowed))
+	for name := range s.allowed {
+		out = append(out, name)
+	}
+	s.mu.RUnlock()
+	sort.Strings(out)
+	return out
+}
+
+// SetEnabled 停用/启用一个 relay group。
+//
+// 停用时：立即拒绝新注册，断开已挂载的执行端，并关闭动态后端监听；
+// 注册端点本身保持存活，这样 /v1/health 仍能报告 enabled=false，面板不会
+// 因为端口消失而误判进程死亡。启用时只恢复标志，后端端口由调用方随后
+// SyncBackends 重开（SyncBackends 在停用状态下是 no-op，避免定时轮询
+// 把刚关掉的端口又打开）。
+func (s *Server) SetEnabled(on bool) {
+	if on {
+		s.enabled.Store(true)
+		return
+	}
+	s.enabled.Store(false)
+	s.Close()
+	s.CloseBackends()
 }
 
 // TokenSourceFromFile 返回一个跟随文件轮换的密钥读取器。
@@ -119,11 +304,13 @@ func New(cfg Config) *Server {
 		cfg.Logf = log.Printf
 	}
 	s := &Server{
-		cfg:     cfg,
-		allowed: make(map[string]bool, len(cfg.Backends)),
-		replay:  auth.NewReplayCache(),
-		agents:  make(map[string]*agent),
-		slots:   make(map[string]chan struct{}, len(cfg.Backends)),
+		cfg:       cfg,
+		allowed:   make(map[string]bool, len(cfg.Backends)),
+		replay:    auth.NewReplayCache(),
+		agents:    make(map[string]*agent),
+		slots:     make(map[string]chan struct{}, len(cfg.Backends)),
+		specs:     make(map[string]string, len(cfg.Backends)),
+		listeners: make(map[string]net.Listener, len(cfg.Backends)),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  32 << 10,
 			WriteBufferSize: 32 << 10,
@@ -134,6 +321,7 @@ func New(cfg Config) *Server {
 		s.allowed[name] = true
 		s.slots[name] = make(chan struct{}, cfg.MaxConns)
 	}
+	s.enabled.Store(true)
 	return s
 }
 
@@ -157,6 +345,10 @@ type registerMsg struct {
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if !s.Enabled() {
+		http.Error(w, "relay group disabled", http.StatusServiceUnavailable)
+		return
+	}
 	ws, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		s.cfg.Logf("REGISTER upgrade: %v", err)
@@ -177,8 +369,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		ws.Close()
 		return
 	}
-	if !s.allowed[msg.Name] {
-		s.cfg.Logf("REGISTER reject name=%q not in -backend list", msg.Name)
+	if !s.allowedName(msg.Name) {
+		// 最后再同步一次：刚写好的策略应该立刻能用，而不是等下一轮定时刷新。
+		s.SyncBackends()
+	}
+	if !s.allowedName(msg.Name) {
+		s.cfg.Logf("REGISTER reject name=%q not in backend list", msg.Name)
 		ws.Close()
 		return
 	}
@@ -278,7 +474,7 @@ func (s *Server) Agents() []AgentView {
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 	out := s.Agents()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"agents": out, "count": len(out)})
+	_ = json.NewEncoder(w).Encode(map[string]any{"agents": out, "count": len(out), "enabled": s.Enabled()})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -286,7 +482,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	n := len(s.agents)
 	s.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "role": "relay", "agents": n})
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "role": "relay", "agents": n, "enabled": s.Enabled()})
 }
 
 // ServeBackend 在 ln 上接受连接并转发给名为 name 的执行端，直到 ln 关闭。
@@ -380,7 +576,7 @@ func (s *Server) handleConn(conn net.Conn, name string) {
 		refuse(conn)
 		return
 	}
-	slot := s.slots[name]
+	slot := s.slotFor(name)
 	select {
 	case slot <- struct{}{}:
 		defer func() { <-slot }()

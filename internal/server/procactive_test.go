@@ -11,7 +11,11 @@ import (
 // 这是避免静默长命令被误杀的核心判据。
 func TestGroupIsActive(t *testing.T) {
 	// 起一个自带进程组的长命令（sh 是根，sleep 是子进程）。
-	cmd := exec.Command("sh", "-c", "sleep 30")
+	//
+	// 注意不能写 "sh -c 'sleep 30'"：dash/bash 对"最后一条命令"会直接 exec
+	// 替换掉自己，PID 变成 sleep，组里根本没有子进程，判据测不出来。
+	// 加 & wait 强制 sh 留在组里当根进程。
+	cmd := exec.Command("sh", "-c", "sleep 30 & wait")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start: %v", err)

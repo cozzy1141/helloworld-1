@@ -106,6 +106,22 @@ func TestSysInfoEndpointRequiresSignature(t *testing.T) {
 	}
 }
 
+// 磁盘水位必须按 -child-home 上报；继续盯 /tmp 会在持久盘部署上看错分区。
+func TestSysInfoReportsConfiguredChildHome(t *testing.T) {
+	home := t.TempDir()
+	srv := newTestServer(t, Config{ChildHome: home})
+	si := client.New(client.Backend{Name: "t", URL: srv.URL, Token: testToken}).SysInfo(context.Background())
+	if si.ErrText != "" {
+		t.Fatalf("sysinfo 失败: %s", si.ErrText)
+	}
+	if si.HomePath != home {
+		t.Fatalf("home_path=%q want %q", si.HomePath, home)
+	}
+	if si.HomeTotal <= 0 || si.HomeFree <= 0 {
+		t.Fatalf("child-home 磁盘字段不完整: %+v", si)
+	}
+}
+
 // 进程快照要能通过签名链路拉到，且字段可用（本机至少有当前测试进程）。
 func TestProcsEndpoint(t *testing.T) {
 	srv := newTestServer(t, Config{})
@@ -143,8 +159,8 @@ func TestProcsEndpoint(t *testing.T) {
 	}
 }
 
-// 首页把主机画像渲染出来（运维不装 CLI 也能看一眼）。
-func TestIndexShowsHostMetrics(t *testing.T) {
+// 首页免签，只能放端点说明，不能渲染主机画像。
+func TestIndexDoesNotLeakHostMetrics(t *testing.T) {
 	srv := newTestServer(t, Config{})
 	resp, err := http.Get(srv.URL + "/")
 	if err != nil {
@@ -154,9 +170,15 @@ func TestIndexShowsHostMetrics(t *testing.T) {
 	buf := make([]byte, 8192)
 	n, _ := resp.Body.Read(buf)
 	body := string(buf[:n])
-	for _, want := range []string{"内存", "Swap", "负载", "磁盘", "/v1/sysinfo", "/v1/procs"} {
+	for _, want := range []string{"/v1/sysinfo", "/v1/procs", "/v1/health"} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("首页缺少 %q:\n%s", want, body)
+			t.Fatalf("首页缺少端点说明 %q:\n%s", want, body)
+		}
+	}
+	// 首页是免签的，不能泄露主机规格/负载。
+	for _, leak := range []string{"内存", "Swap", "负载", "磁盘", "进程</td>"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("免签首页泄露主机画像 %q:\n%s", leak, body)
 		}
 	}
 }

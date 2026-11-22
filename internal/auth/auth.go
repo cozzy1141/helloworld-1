@@ -115,10 +115,18 @@ func Verify(token, ts, nonce, method, path, query, bodyHash, sig string, now tim
 	return nil
 }
 
+// maxReplayEntries 是重放缓存的硬上界。
+//
+// 条目在 MaxSkew 后过期只是时间上界，不是空间上界：一个合法密钥持有者
+// 可以在一秒内发几十万个不同 nonce，把 map 撑到窗口结束。超过上限时
+// 先清扫过期项，仍满就拒绝新 nonce（fail-closed）——宁可短暂拒绝合法请求，
+// 也不让一个缓存把执行端内存吃光。用 var 便于单测把阈值调小。
+var maxReplayEntries = 200000
+
 // ReplayCache 记录时间窗内用过的 nonce，拒绝同一签名的再次提交。
 //
 // 只缓存校验通过的 nonce：未认证的一方无法污染缓存。条目在 MaxSkew 后过期，
-// 规模由窗口内的合法请求数决定（每个请求一条）。
+// 规模由窗口内的合法请求数和 maxReplayEntries 共同决定。
 type ReplayCache struct {
 	mu        sync.Mutex
 	seen      map[string]time.Time
@@ -140,17 +148,26 @@ func (c *ReplayCache) Accept(nonce string, now time.Time) bool {
 	if exp, ok := c.seen[nonce]; ok && now.Before(exp) {
 		return false
 	}
-	// 定期清扫过期条目，避免长时间运行时 map 只增不减。
-	if now.Sub(c.lastSweep) > MaxSkew {
-		for k, exp := range c.seen {
-			if !now.Before(exp) {
-				delete(c.seen, k)
-			}
+	// 定期清扫过期条目，避免长时间运行时 map 只增不减；到达容量上限时
+	// 不等周期也先扫一遍，扫完仍满则拒绝，绝不继续增长。
+	if len(c.seen) >= maxReplayEntries || now.Sub(c.lastSweep) > MaxSkew {
+		c.sweepLocked(now)
+		if len(c.seen) >= maxReplayEntries {
+			return false
 		}
-		c.lastSweep = now
 	}
 	c.seen[nonce] = now.Add(MaxSkew)
 	return true
+}
+
+// sweepLocked 删除已过期 nonce；调用方必须持有 c.mu。
+func (c *ReplayCache) sweepLocked(now time.Time) {
+	for k, exp := range c.seen {
+		if !now.Before(exp) {
+			delete(c.seen, k)
+		}
+	}
+	c.lastSweep = now
 }
 
 // TokenEqual 恒定时间比较两个字符串，避免计时侧信道。

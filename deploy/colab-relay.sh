@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# 启动/守护 Colab 专用的第二条 bridge relay。
+# 启动/守护 Colab 专用的第二条 bridge relay（应急/回滚用）。
+#
+# 推荐部署已改为“单进程多 group”：bridge executor relay -all 同时托管
+# 18880(agent) 与 18881(colab)，容器名仍是 bridge-relay。本脚本只在需要
+# 把 colab relay 单独拉起来做隔离/回滚时使用；不要和合并容器同时抢 18881。
+# 详见 docs/relay-groups.md。
 #
 #   deploy/colab-relay.sh start     # 后台启动（幂等）
 #   deploy/colab-relay.sh stop

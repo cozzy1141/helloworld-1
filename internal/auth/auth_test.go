@@ -106,3 +106,27 @@ func TestReplayCacheRejectsDuplicateNonce(t *testing.T) {
 		t.Fatal("过期后的 nonce 应被回收")
 	}
 }
+
+// 重放缓存必须有空间上界：合法密钥持有者灌 nonce 不能把执行端内存吃光。
+func TestReplayCacheBounded(t *testing.T) {
+	old := maxReplayEntries
+	maxReplayEntries = 2
+	defer func() { maxReplayEntries = old }()
+
+	c := NewReplayCache()
+	now := time.Unix(1700000000, 0)
+	if !c.Accept("a", now) || !c.Accept("b", now) {
+		t.Fatal("前两个 nonce 应被接受")
+	}
+	if c.Accept("c", now) {
+		t.Fatal("缓存满时应拒绝新 nonce（fail-closed）")
+	}
+	if len(c.seen) != 2 {
+		t.Fatalf("缓存突破上限: %d", len(c.seen))
+	}
+	// 过期后仍应能重新接受，不是永久卡死。
+	later := now.Add(MaxSkew + time.Second)
+	if !c.Accept("c", later) {
+		t.Fatal("过期清扫后应恢复接受")
+	}
+}

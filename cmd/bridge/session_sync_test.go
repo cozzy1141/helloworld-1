@@ -52,7 +52,7 @@ func TestPrepareSessionPushesAndPullBack(t *testing.T) {
 	localPath, localData := writeLocalSession(t, cwd, "sess-1", cwd, `{"type":"message","id":"m1","content":"hi"}`+"\n")
 
 	plan := sessionfile.Plan{Kind: sessionfile.KindPath, LocalPath: localPath, ExpectedID: "sess-1", HasLocal: true}
-	res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, &logger{})
+	res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, sessionfile.RemoteSessionsRoot(), &logger{})
 	if res.abandon || res.remotePath == "" {
 		t.Fatalf("prepare failed: %+v", res)
 	}
@@ -103,7 +103,7 @@ func TestPrepareSessionPrefersNewerRemote(t *testing.T) {
 	if err := sessionfile.WriteLocal(remotePath, newer); err != nil {
 		t.Fatal(err)
 	}
-	if res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, &logger{}); res.abandon || res.remotePath == "" {
+	if res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, sessionfile.RemoteSessionsRoot(), &logger{}); res.abandon || res.remotePath == "" {
 		t.Fatalf("prepare failed: %+v", res)
 	}
 	local, _ := os.ReadFile(localPath)
@@ -225,7 +225,7 @@ func TestPrepareSessionRepairsTruncatedLocal(t *testing.T) {
 	f.Close()
 
 	plan := sessionfile.Plan{Kind: sessionfile.KindPath, LocalPath: localPath, ExpectedID: "sess-trunc", HasLocal: true}
-	res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, &logger{})
+	res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, sessionfile.RemoteSessionsRoot(), &logger{})
 	if res.abandon || res.remotePath == "" {
 		t.Fatalf("prepare failed: %+v", res)
 	}
@@ -262,7 +262,7 @@ func TestPrepareSessionAbandonsAndQuarantines(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := sessionfile.Plan{Kind: sessionfile.KindPath, LocalPath: localPath, ExpectedID: "", HasLocal: true}
-	res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, &logger{})
+	res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, sessionfile.RemoteSessionsRoot(), &logger{})
 	if !res.abandon {
 		t.Fatalf("expected abandon, got %+v", res)
 	}
@@ -288,7 +288,7 @@ func TestPrepareSessionKeepsPathWhenNothingExists(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := sessionfile.Plan{Kind: sessionfile.KindPath, LocalPath: localPath, HasLocal: false}
-	res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, &logger{})
+	res := prepareSession(context.Background(), c, plan, cwd, remoteCwd, sessionfile.RemoteSessionsRoot(), &logger{})
 	if res.abandon || res.remotePath == "" {
 		t.Fatalf("should keep remote path, got %+v", res)
 	}
@@ -326,14 +326,14 @@ func TestEnsurePiAuthRepushesChangedContent(t *testing.T) {
 		}
 	}
 	write(`{"v":1}`)
-	ensurePiAuth(context.Background(), c, &logger{})
+	ensurePiAuth(context.Background(), c, filepath.Join(remoteRoot, "agent"), &logger{})
 	remote := filepath.Join(remoteRoot, "agent", "models.json")
 	if got, err := c.GetFile(context.Background(), remote); err != nil || string(got) != `{"v":1}` {
 		t.Fatalf("first push failed: %q %v", got, err)
 	}
 	// 内容变了：必须覆盖执行端旧副本（旧实现只在「目录条目不足」时才推）。
 	write(`{"v":2,"compat":true}`)
-	ensurePiAuth(context.Background(), c, &logger{})
+	ensurePiAuth(context.Background(), c, filepath.Join(remoteRoot, "agent"), &logger{})
 	if got, err := c.GetFile(context.Background(), remote); err != nil || string(got) != `{"v":2,"compat":true}` {
 		t.Fatalf("changed content was not pushed: %q %v", got, err)
 	}
@@ -341,7 +341,7 @@ func TestEnsurePiAuthRepushesChangedContent(t *testing.T) {
 
 // 会话 HOME 分区必须能被执行端上报，否则控制面看不见 tmpfs 写满。
 func TestSysInfoReportsSessionHome(t *testing.T) {
-	_, _, c := testSessionEnv(t)
+	_, remoteRoot, c := testSessionEnv(t)
 	si := c.SysInfo(context.Background())
 	if !si.OK {
 		t.Fatalf("sysinfo not ok: %s", si.ErrText)
@@ -352,7 +352,7 @@ func TestSysInfoReportsSessionHome(t *testing.T) {
 	if si.HomeFree <= 0 {
 		t.Fatalf("home free=%dMB total=%dMB", si.HomeFree, si.HomeTotal)
 	}
-	if ensureRemoteDisk(context.Background(), c, "test", &logger{}) != true {
+	if ensureRemoteDisk(context.Background(), c, "test", remoteRoot, sessionfile.RemoteSessionsRoot(), &logger{}) != true {
 		t.Fatal("space is fine, should not refuse")
 	}
 }

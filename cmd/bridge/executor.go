@@ -7,8 +7,8 @@ package main
 //	bridge executor apply [-name N] [-dry-run]
 //	                                       把策略同步进 backends.json / sched.json
 //	bridge executor check                  比对策略与配置，有漂移则退出码 1
-//	bridge executor relay [-name colab] [-print]
-//	                                       用策略参数起 relay（token 实时读）
+//	bridge executor relay [-name colab] [-all] [-control FILE] [-status FILE] [-print]
+//	                                       用策略参数起 relay（token 实时读）；-all 单进程托管全部 group
 //
 // 边界：策略文件由执行端侧（如 colab-lab）写，bridge 只负责把它变成控制面的
 // backends.json / sched.json / relay 参数。执行端不需要知道这些文件的存在。
@@ -17,7 +17,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,10 +24,11 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/executor"
+	"github.com/stickland1101/bridge/internal/relayctl"
 )
 
 func cmdExecutor(args []string) {
-	const usage = "用法: bridge executor ls|show <name>|apply|check|relay [-dir DIR] [-name NAME] [-dry-run] [-no-mode] [-print] [-json]"
+	const usage = "用法: bridge executor ls|show <name>|apply|check|relay [-dir DIR] [-name NAME] [-all] [-control FILE] [-status FILE] [-dry-run] [-no-mode] [-print] [-json]"
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
@@ -43,6 +43,11 @@ func cmdExecutor(args []string) {
 	noMode := fs.Bool("no-mode", false, "不补 sched.json 的 mode")
 	printOnly := fs.Bool("print", false, "只打印 relay 参数，不启动")
 	ifIdle := fs.Bool("if-idle", false, "端口已在监听就安静退出 0（cron 用：没坏就不动）")
+	allGroups := fs.Bool("all", false, "一个进程启动全部 relay group（每条 listen.relay 一条注册入口）")
+	controlPath := fs.String("control", relayctl.DefaultControlPath(), "relay group 控制文件（面板写入，relay 读取）")
+	statusPath := fs.String("status", relayctl.DefaultStatusPath(), "relay group 状态文件（relay 写入，面板读取）")
+	maxConns := fs.Int("max-conns", 0, "每个后端端口的并发连接上限（0 取默认值）")
+	policyRefresh := fs.Duration("policy-refresh", 2*time.Second, "策略目录重扫间隔；0 只在启动与注册时扫")
 	jsonOut := fs.Bool("json", false, "JSON 输出")
 	fs.Parse(args[1:])
 
@@ -99,23 +104,65 @@ func cmdExecutor(args []string) {
 			os.Exit(1)
 		}
 	case "relay":
-		if len(pols) != 1 {
-			fmt.Fprintf(os.Stderr, "relay 需要唯一一份策略（可用 -name 指定），当前 %d 份\n", len(pols))
+		// relay 是“一个进程、多个 backend”，也可以是“一个进程、多个 group”：
+		// 每个 listen.relay 端口是一条独立隧道入口，有自己的 token 与后端集合。
+		// -all 一次启动全部 group；-name 仍只启动该执行端所在的那一条。
+		all, err := executor.LoadDir(polDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "读取策略失败:", err)
+			os.Exit(1)
+		}
+		ports := executor.RelayPorts(all)
+		if len(ports) == 0 {
+			fmt.Fprintf(os.Stderr, "%s 下没有带 listen.relay 的策略\n", polDir)
 			os.Exit(2)
 		}
-		p := pols[0]
-		argv := p.RelayArgs() // 首元素就是 "relay"，直接交给 cmdRelay
+
+		selected := all
+		if !*allGroups {
+			relayPort := 0
+			switch {
+			case len(ports) == 1:
+				// 所有执行端共用一条隧道：默认就用它（多账号最常见的情形）
+				relayPort = ports[0]
+			case len(pols) == 1:
+				relayPort = pols[0].Listen.Relay
+			default:
+				fmt.Fprintf(os.Stderr, "有多条隧道入口，用 -name 指定一个执行端或用 -all 启动全部：%v\n", ports)
+				os.Exit(2)
+			}
+			if relayPort == 0 {
+				fmt.Fprintln(os.Stderr, "选中的策略没有可用的 listen.relay")
+				os.Exit(2)
+			}
+			selected = executor.RelayGroup(all, relayPort)
+			ports = []int{relayPort}
+		}
+
 		if *printOnly {
-			fmt.Println(strings.Join(argv, " "))
+			for _, port := range ports {
+				argv, err := executor.RelayArgsFor(executor.RelayGroup(all, port))
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "拼 relay 参数失败:", err)
+					os.Exit(1)
+				}
+				fmt.Println(strings.Join(argv, " "))
+			}
 			return
 		}
-		if *ifIdle && portListening(p.RelayListen()) {
+		if *ifIdle && allPortsListening(ports) {
 			// 已经是活的：不动它。cron 每分钟跑一次，不能每次都重启。
-			fmt.Printf("%s 已在监听，跳过\n", p.RelayListen())
+			fmt.Printf("%v 已在监听（%d 个 group），跳过\n", ports, len(ports))
 			return
 		}
-		// 直接进 relay 主循环：参数全部来自策略，命令行里不再有端口/密钥。
-		cmdRelay(argv[1:])
+		// 直接进多 group 主循环：参数全部来自策略，命令行里不再有端口/密钥。
+		runRelayGroups(selected, relayGroupOptions{
+			PolicyDir:     polDir,
+			ControlPath:   *controlPath,
+			StatusPath:    *statusPath,
+			MaxConns:      *maxConns,
+			PolicyRefresh: *policyRefresh,
+		})
 	default:
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
@@ -257,14 +304,4 @@ func printApplyResults(results []executor.Result, dryRun, jsonOut bool) {
 	if changed == 0 && dryRun {
 		fmt.Printf("配置与策略一致（%d 个执行端）\n", len(results))
 	}
-}
-
-// portListening 报告本机端口上是否已经有东西在听。
-func portListening(addr string) bool {
-	conn, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	conn.Close()
-	return true
 }

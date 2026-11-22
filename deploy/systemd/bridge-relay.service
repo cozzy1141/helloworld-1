@@ -10,10 +10,21 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=-/etc/bridge/relay.env
-ExecStart=/usr/local/bin/bridge relay \
-    -listen ${RELAY_LISTEN} \
-    -backend ${RELAY_BACKEND} \
-    -token-env RELAY_TOKEN
+# 单进程多 relay group：每条 listen.relay 是一条独立注册入口 + 一套 token。
+# 策略目录是唯一真相源；面板通过 relay-control.json 启停 group。
+Environment=RELAY_POLICY_DIR=/home/collin/.config/bridge/executors
+Environment=RELAY_CONTROL_FILE=/home/collin/.local/state/bridge/relay-control.json
+Environment=RELAY_STATUS_FILE=/home/collin/.local/state/bridge/relay-status.json
+Environment=RELAY_POLICY_REFRESH=2s
+User=collin
+Group=collin
+ExecStart=/usr/local/bin/bridge executor relay -all \
+    -dir ${RELAY_POLICY_DIR} \
+    -control ${RELAY_CONTROL_FILE} \
+    -status ${RELAY_STATUS_FILE} \
+    -policy-refresh ${RELAY_POLICY_REFRESH}
+# 立即重读控制文件并重扫策略目录，不用等 1s/2s 轮询；坏文件保留现有状态。
+ExecReload=/bin/kill -HUP $MAINPID
 
 Restart=always
 RestartSec=3

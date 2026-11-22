@@ -54,6 +54,10 @@ type Router struct {
 	cfg   Config
 	mu    sync.Mutex
 	cache map[string]cached
+	// clients 按后端名复用 http.Client/Transport。旧实现每次健康探测都
+	// client.New 新建一条 Transport：探测是无连接池的短请求，频繁新建
+	// 会不断创建/丢弃空闲连接，既增加 TIME_WAIT 也让探测更慢。
+	clients map[string]*client.Client
 }
 
 // resolveTokenFile 解析 token_file 的实际路径。
@@ -166,7 +170,7 @@ func (r *Router) healthy(ctx context.Context, b client.Backend) (client.Health, 
 
 	hctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	h := client.New(b).Health(hctx)
+	h := r.clientFor(b).Health(hctx)
 	r.mu.Lock()
 	// 断联即时感知：失败不缓存，下一次探测必定重来。
 	// 这样执行端掉线后，最多一个探测周期就会被判空载并回落本地，
@@ -178,6 +182,21 @@ func (r *Router) healthy(ctx context.Context, b client.Backend) (client.Health, 
 	}
 	r.mu.Unlock()
 	return h, h.OK
+}
+
+// clientFor 返回后端复用的 HTTP 客户端（懒初始化，兼容零值 Router）。
+func (r *Router) clientFor(b client.Backend) *client.Client {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.clients == nil {
+		r.clients = make(map[string]*client.Client)
+	}
+	if c := r.clients[b.Name]; c != nil {
+		return c
+	}
+	c := client.New(b)
+	r.clients[b.Name] = c
+	return c
 }
 
 // capacity 返回用于容量判断的（已用, 上限）。
@@ -225,6 +244,30 @@ func (r *Router) Candidates(ctx context.Context, needSession bool) []client.Back
 	return r.CandidatesFor(ctx, Request{NeedSession: needSession})
 }
 
+type probeResult struct {
+	h  client.Health
+	ok bool
+}
+
+// probeAll 并发探测一批后端。健康探测是纯网络等待，串行时 3 个黑洞后端
+// 会把一次路由决策拖到 3×4s；shim 还会紧接着调用 QueuedCandidatesFor，
+// 再串行重复一遍。结果按输入下标返回，调用方不再二次探测失败后端。
+func (r *Router) probeAll(ctx context.Context, bs []client.Backend) []probeResult {
+	out := make([]probeResult, len(bs))
+	var wg sync.WaitGroup
+	for i := range bs {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, ok := r.healthy(ctx, bs[i])
+			out[i] = probeResult{h: h, ok: ok}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
 // CandidatesFor 返回可用后端。EstMB>0 时按「余量/负载/优先级」排序，
 // 并在内存不足时跳过该后端；旧执行端没有资源字段，行为与原来一致。
 func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backend {
@@ -232,7 +275,7 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		b     client.Backend
 		score float64
 	}
-	var out []scored
+	var eligible []client.Backend
 	for _, b := range r.ordered() {
 		if req.NeedSession && !b.Session {
 			continue
@@ -240,8 +283,15 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		if !req.NeedSession && !b.Exec {
 			continue
 		}
-		h, ok := r.healthy(ctx, b)
-		if !ok || saturated(h, req.NeedSession) {
+		eligible = append(eligible, b)
+	}
+	probes := r.probeAll(ctx, eligible)
+	var out []scored
+	for i, b := range eligible {
+		h, ok := probes[i].h, probes[i].ok
+		// 只有“探测成功但已饱和”才立刻重探一次：容量可能在探测后释放。
+		// 先前失败的后端不重探，否则串行第二遍会把并发探测省下的时间又赔回去。
+		if ok && saturated(h, req.NeedSession) {
 			r.Invalidate(b.Name)
 			h, ok = r.healthy(ctx, b)
 		}
@@ -352,7 +402,7 @@ func (r *Router) QueuedCandidates(ctx context.Context, needSession bool) []clien
 // QueuedCandidatesFor 返回健康但槽位已满的远端后端。
 // 内存已经不够的不要排队：排队等到槽位也不会变出内存。
 func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.Backend {
-	var out []client.Backend
+	var eligible []client.Backend
 	for _, b := range r.ordered() {
 		if b.Local {
 			continue
@@ -363,7 +413,12 @@ func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.
 		if !req.NeedSession && !b.Exec {
 			continue
 		}
-		h, ok := r.healthy(ctx, b)
+		eligible = append(eligible, b)
+	}
+	probes := r.probeAll(ctx, eligible)
+	var out []client.Backend
+	for i, b := range eligible {
+		h, ok := probes[i].h, probes[i].ok
 		if !ok {
 			continue // 不健康的不排队：排队也轮不到它
 		}
@@ -383,10 +438,11 @@ type Row struct {
 
 // All 返回全部后端（含不可用），用于状态展示。
 func (r *Router) All(ctx context.Context) []Row {
-	out := make([]Row, 0, len(r.cfg.Backends))
-	for _, b := range r.ordered() {
-		h, ok := r.healthy(ctx, b)
-		out = append(out, Row{Backend: b, Health: h, OK: ok})
+	bs := r.ordered()
+	probes := r.probeAll(ctx, bs)
+	out := make([]Row, 0, len(bs))
+	for i, b := range bs {
+		out = append(out, Row{Backend: b, Health: probes[i].h, OK: probes[i].ok})
 	}
 	return out
 }

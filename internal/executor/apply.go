@@ -236,14 +236,45 @@ func DefaultSchedPath() string {
 }
 
 // checkPortConflicts 拦住同一份策略集里的端口撞车。
+//
+// 两个端口语义不同，不能一视同仁：
+//   - listen.backend 是控制面上“这个执行端的本地转发口”，必须唯一；
+//   - listen.relay 是“这条隧道入口对外暴露的口”，一个 relay 进程能挂
+//     多个 backend，所以多账号共用 18881 是设计而不是冲突。
+//
+// 真正要拦的是“后端端口被拿去当 relay 监听口”：那会让 relay 抢执行端的端口。
 func checkPortConflicts(pols []Policy) error {
-	used := map[int]string{}
+	backendPort := map[int]string{}
+	relayPort := map[int]string{}
 	for _, p := range pols {
-		for _, port := range []int{p.Listen.Backend, p.Listen.Relay} {
-			if other, ok := used[port]; ok && other != p.Name {
-				return fmt.Errorf("端口 %d 被 %s 和 %s 同时声明", port, other, p.Name)
+		if other, ok := backendPort[p.Listen.Backend]; ok && other != p.Name {
+			return fmt.Errorf("后端端口 %d 被 %s 和 %s 同时声明", p.Listen.Backend, other, p.Name)
+		}
+		backendPort[p.Listen.Backend] = p.Name
+		relayPort[p.Listen.Relay] = p.Name // 多个执行端共用一个 relay 端口是正常的，后写覆盖无妨
+	}
+	for port, name := range backendPort {
+		if relayName, ok := relayPort[port]; ok {
+			return fmt.Errorf("端口 %d 同时被 %s 用作后端转发口、%s 用作 relay 监听口", port, name, relayName)
+		}
+	}
+	// 共用 relay 端口还要求密钥一致：一条 relay 只有一套验签密钥。
+	groups := map[int]map[string]string{} // relayPort -> tokenFile -> name
+	for _, p := range pols {
+		if groups[p.Listen.Relay] == nil {
+			groups[p.Listen.Relay] = map[string]string{}
+		}
+		groups[p.Listen.Relay][p.TokenFile] = p.Name
+	}
+	for port, byToken := range groups {
+		if len(byToken) > 1 {
+			names := make([]string, 0, len(byToken))
+			for _, n := range byToken {
+				names = append(names, n)
 			}
-			used[port] = p.Name
+			sort.Strings(names)
+			return fmt.Errorf("relay 端口 %d 被多个 token_file 不同的执行端共用（%s）：一条 relay 只有一套验签密钥",
+				port, strings.Join(names, ", "))
 		}
 	}
 	return nil

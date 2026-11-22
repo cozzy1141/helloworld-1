@@ -21,11 +21,13 @@ test:
 regress: build
 	bash test/regress.sh ./$(BIN)
 	bash test/reverse_test.sh ./$(BIN)
+	bash test/relay_groups_regress.sh ./$(BIN)
 
 # 全量端到端：端口与线上（18880/19001）错开，不触碰生产进程。
 e2e: build
 	bash test/regress.sh ./$(BIN)
 	bash test/reverse_test.sh ./$(BIN)
+	bash test/relay_groups_regress.sh ./$(BIN)
 	bash test/lifecycle_regress.sh ./$(BIN)
 	bash test/mixed_regress.sh ./$(BIN)
 	bash test/api_contract.sh ./$(BIN)
@@ -46,7 +48,10 @@ bundle: build
 	install -m 644 deploy/systemd/bridge-relay.service     $(DIST)/bridge-relay.service
 	install -m 644 deploy/systemd/relay.env.example        $(DIST)/relay.env.example
 	install -m 755 deploy/install-binary.sh                $(DIST)/install.sh
+	install -m 755 deploy/apply-v2.sh                      $(DIST)/apply-relay.sh
+	install -m 755 deploy/apply-runner.sh                  $(DIST)/apply-runner.sh
 	cp README.md $(DIST)/README.md
+	@sha256sum $(DIST)/bridge | sed 's| $(DIST)/| |' > $(DIST)/bridge.sha256
 	@tar czf $(DIST).tar.gz -C dist bridge-$(VERSION)
 	@echo "已生成 $(DIST).tar.gz"; ls -lh $(DIST).tar.gz
 

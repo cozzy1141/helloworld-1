@@ -9,6 +9,7 @@ package dash
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -206,9 +207,10 @@ func readTailLines(path string, n int) ([]string, error) {
 		block = append(block, leftover...)
 		leftover = nil
 
-		// 从后往前按换行切分。
+		// 从后往前按换行切分。这里必须用 bytes.LastIndexByte：先转 string
+		// 再 LastIndex 会让每一行都复制一遍剩余块，大日志是 O(n²)。
 		for len(block) > 0 {
-			i := strings.LastIndexByte(string(block), '\n')
+			i := bytes.LastIndexByte(block, '\n')
 			if i < 0 {
 				leftover = block // 半行留到下一块
 				break
@@ -216,7 +218,7 @@ func readTailLines(path string, n int) ([]string, error) {
 			line := block[i+1:]
 			block = block[:i]
 			if len(line) > 0 {
-				lines = append([]string{clipLine(string(line))}, lines...)
+				lines = append(lines, clipLine(string(line)))
 				if len(lines) >= n {
 					break
 				}
@@ -225,11 +227,14 @@ func readTailLines(path string, n int) ([]string, error) {
 	}
 	// leftover 是文件开头那半行。
 	if len(leftover) > 0 && len(lines) < n {
-		lines = append([]string{clipLine(string(leftover))}, lines...)
+		lines = append(lines, clipLine(string(leftover)))
 	}
-	// 只需最后 n 行。
+	// lines 目前是"从新到旧"，反转成正序返回。
 	if len(lines) > n {
-		lines = lines[len(lines)-n:]
+		lines = lines[:n]
+	}
+	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+		lines[i], lines[j] = lines[j], lines[i]
 	}
 	return lines, nil
 }

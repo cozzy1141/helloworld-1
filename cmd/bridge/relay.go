@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/relay"
 )
 
@@ -49,6 +50,11 @@ func (b *backendList) String() string {
 }
 
 func (b *backendList) Set(v string) error {
+	if v == "" {
+		// systemd 模板用 `-backend=${RELAY_BACKEND}`；托管模式的 env 把
+		// RELAY_BACKEND 留空，表示“后端全部来自 -policy-dir”，不是配置错误。
+		return nil
+	}
 	name, addr, ok := strings.Cut(v, "=")
 	if !ok || name == "" || addr == "" {
 		return fmt.Errorf("格式应为 name=:port，收到 %q", v)
@@ -63,12 +69,15 @@ func cmdRelay(args []string) {
 	tokenEnv := fs.String("token-env", "RELAY_TOKEN", "共享密钥环境变量名（与执行端 BRIDGE_TOKEN 一致）")
 	tokenFile := fs.String("token-file", "", "共享密钥文件（优先于 -token-env）：每轮验签前重读，跟住 token 轮换")
 	maxConns := fs.Int("max-conns", relay.DefaultMaxConns, "每个后端端口的并发连接上限，超出回 503")
+	policyDir := fs.String("policy-dir", "", "执行端策略目录（热加载）：每份策略自动成为一条后端，加账号不用重启 relay")
+	policyRelayPort := fs.Int("policy-relay-port", 0, "只加载 listen.relay 等于该端口的策略：一条隧道一个 relay 进程")
+	policyRefresh := fs.Duration("policy-refresh", 2*time.Second, "策略目录重扫间隔；0 只在启动与注册时扫")
 	var specs backendList
 	fs.Var(&specs, "backend", "后端 name=:port，可重复；shim 把对应 url 指向该端口")
 	fs.Parse(normalizeBoolFlags(args))
 
-	if len(specs) == 0 {
-		log.Fatalf("至少需要一个 -backend name=:port（否则无后端可挂载）")
+	if len(specs) == 0 && *policyDir == "" {
+		log.Fatalf("至少需要一个 -backend name=:port 或 -policy-dir（否则无后端可挂载）")
 	}
 	var src func() string
 	if *tokenFile != "" {
@@ -92,7 +101,21 @@ func cmdRelay(args []string) {
 	for _, s := range specs {
 		names = append(names, s.Name)
 	}
-	rs := relay.New(relay.Config{Token: token, TokenSource: src, Backends: names, MaxConns: *maxConns})
+	var policySource func() []relay.BackendSpec
+	if *policyDir != "" {
+		dir := *policyDir
+		if strings.HasPrefix(dir, "~/") {
+			if home, herr := os.UserHomeDir(); herr == nil {
+				dir = home + dir[1:]
+			}
+		}
+		port := *policyRelayPort
+		policySource = func() []relay.BackendSpec { return policyBackends(dir, port) }
+	}
+	rs := relay.New(relay.Config{
+		Token: token, TokenSource: src, Backends: names, MaxConns: *maxConns,
+		BackendsSource: policySource,
+	})
 
 	// 先把所有端口占住再对外服务：任何一个起不来都应该整体失败，而不是带病运行。
 	regLn, err := net.Listen("tcp", *listen)
@@ -110,6 +133,24 @@ func cmdRelay(args []string) {
 		go rs.ServeBackend(ln, s.Name)
 	}
 
+	if policySource != nil {
+		// 先同步一次：策略里已有的后端在对外服务前就位，避免启动瞬间的空窗。
+		if added, removed := rs.SyncBackends(); len(added) > 0 || len(removed) > 0 {
+			log.Printf("relay policy-dir=%s 初始同步: +%v -%v", *policyDir, added, removed)
+		}
+		if *policyRefresh > 0 {
+			go func() {
+				t := time.NewTicker(*policyRefresh)
+				defer t.Stop()
+				for range t.C {
+					if added, removed := rs.SyncBackends(); len(added) > 0 || len(removed) > 0 {
+						log.Printf("relay 热加载: +%v -%v", added, removed)
+					}
+				}
+			}()
+		}
+	}
+
 	regSrv := &http.Server{Handler: rs.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		log.Printf("relay register listening on %s", regLn.Addr())
@@ -118,10 +159,28 @@ func cmdRelay(args []string) {
 		}
 	}()
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
-	log.Printf("relay shutting down...")
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	for {
+		s := <-sig
+		if s == syscall.SIGHUP {
+			// systemctl reload 走这里：除了 2s 轮询，再给一个立即重扫入口。
+			// 策略文件写坏时 SyncBackends 会保留现有后端，不会误踢在线执行端。
+			if policySource != nil {
+				if added, removed := rs.SyncBackends(); len(added) > 0 || len(removed) > 0 {
+					log.Printf("relay SIGHUP 热加载: +%v -%v", added, removed)
+				} else {
+					log.Printf("relay SIGHUP: 策略无变化")
+				}
+			} else {
+				log.Printf("relay SIGHUP: 未配置 -policy-dir，静态后端保持不变")
+			}
+			continue
+		}
+		log.Printf("relay shutting down...")
+		break
+	}
+	rs.CloseBackends()
 	for _, ln := range backendLns {
 		ln.Close()
 	}
@@ -129,4 +188,43 @@ func cmdRelay(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = regSrv.Shutdown(ctx)
+}
+
+// policyBackends 把策略目录里每份执行端策略折算成一条 relay 后端。
+//
+// 名字与端口都只在策略里声明一次：name 就是 relay 上的身份（执行端 serve -name），
+// listen.backend 是控制面在本机的转发口。relay 不自己分配端口，冲突由
+// `bridge executor apply` 负责拦住。
+func policyBackends(dir string, relayPort int) []relay.BackendSpec {
+	return policyBackendsFor(dir, relayPort, "")
+}
+
+// policyBackendsFor 与 policyBackends 相同，但可以额外按 token_file 过滤。
+// 多 group 进程用它保证“同一 group 只有一套密钥”的约束在运行期也成立：
+// 即使有人手工塞进一份同端口、不同 token 的策略，也不会被热加载进来。
+func policyBackendsFor(dir string, relayPort int, tokenFile string) []relay.BackendSpec {
+	pols, err := executor.LoadDir(dir)
+	if err != nil {
+		log.Printf("policy-dir=%s 读取失败：%v（保留现有后端）", dir, err)
+		return nil
+	}
+	out := make([]relay.BackendSpec, 0, len(pols))
+	for _, p := range pols {
+		if p.Listen.Backend <= 0 {
+			continue
+		}
+		// 多隧道部署时，每个 relay 进程只管自己那条入口的后端；
+		// 不加这层过滤会让两条 relay 抢同一个 listen.backend 端口。
+		if relayPort > 0 && p.Listen.Relay != relayPort {
+			continue
+		}
+		if tokenFile != "" && p.TokenFile != tokenFile {
+			continue
+		}
+		out = append(out, relay.BackendSpec{
+			Name: p.Name,
+			Addr: fmt.Sprintf("127.0.0.1:%d", p.Listen.Backend),
+		})
+	}
+	return out
 }

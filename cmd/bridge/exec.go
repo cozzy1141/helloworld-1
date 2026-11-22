@@ -43,12 +43,21 @@ func cmdExec(args []string) {
 	b := pickBackend(rt, ctx, *backend, false)
 	// 本地后端没有 URL，直接在本机执行，保持与远端一致的行为语义。
 	if b.Local {
-		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		lctx, lcancel := ctx, func() {}
+		if *timeout > 0 {
+			lctx, lcancel = context.WithTimeout(ctx, time.Duration(*timeout)*time.Second)
+		}
+		defer lcancel()
+		cmd := exec.CommandContext(lctx, argv[0], argv[1:]...)
 		cmd.Dir = localCwd
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		err := cmd.Run()
 		if err == nil {
 			os.Exit(0)
+		}
+		if lctx.Err() == context.DeadlineExceeded {
+			// 与远端 /v1/exec 的 124 对齐，便于脚本统一判断超时。
+			os.Exit(124)
 		}
 		if ee, ok := err.(*exec.ExitError); ok {
 			os.Exit(ee.ExitCode())
@@ -194,4 +203,33 @@ func pickBackend(rt *router.Router, ctx context.Context, want string, needSessio
 		os.Exit(1)
 	}
 	return b
+}
+
+// pickRemoteBackend 用于 sync：必须选一个真正的远端执行端。
+//
+// pickBackend(needSession=false) 会把 local 后端也算作候选；sync 的路径映射
+// 是「本地目录 → 远端目录」，落到 local 后端会把远端路径写到本机错误位置。
+// 没有远端可用时宁可报错，也不静默改成本机复制。
+func pickRemoteBackend(rt *router.Router, ctx context.Context, want string) client.Backend {
+	if want != "" {
+		for _, b := range rt.Config().Backends {
+			if b.Name == want {
+				if b.Local {
+					fmt.Fprintf(os.Stderr, "sync 需要远端后端，%q 是本机后端\n", want)
+					os.Exit(2)
+				}
+				return b
+			}
+		}
+		fmt.Fprintf(os.Stderr, "未找到后端 %q\n", want)
+		os.Exit(1)
+	}
+	for _, b := range rt.Candidates(ctx, false) {
+		if !b.Local {
+			return b
+		}
+	}
+	fmt.Fprintln(os.Stderr, "没有可用的远端后端（sync 不支持本机后端）")
+	os.Exit(1)
+	return client.Backend{}
 }

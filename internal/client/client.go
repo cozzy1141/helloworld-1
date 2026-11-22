@@ -170,26 +170,38 @@ type Health struct {
 	MaxJobs     int    `json:"max_jobs"`
 	Sessions    int64  `json:"sessions"`
 	MaxSessions int    `json:"max_sessions"`
-	// 动态容量：max_sessions 是当前有效上限，max_sessions_cap 是配置硬顶。
-	MaxSessionsCap      int    `json:"max_sessions_cap,omitempty"`
-	CapacityMode        string `json:"capacity_mode,omitempty"`
-	CapacityReason      string `json:"capacity_reason,omitempty"`
-	SessionMemMB        int64  `json:"session_mem_mb,omitempty"` // 有效单会话预算（已乘 safety）
-	SessionMemReserveMB int64  `json:"session_mem_reserve_mb,omitempty"`
-	MemHeadroomMB       int64  `json:"mem_headroom_mb,omitempty"`
-	MemBudgetMB         int64  `json:"mem_budget_mb,omitempty"`
-	SessionIdleS        int    `json:"session_idle_s"` // 空闲会话回收阈值（秒）
-	Session             bool   `json:"session"`
+	// 动态容量：max_sessions 是当前有效上限，max_sessions_cap 是固定配置值，
+	// max_sessions_ceiling 是动态模式的绝对安全上限。
+	MaxSessionsCap       int    `json:"max_sessions_cap,omitempty"`
+	MaxSessionsCeiling   int    `json:"max_sessions_ceiling,omitempty"`
+	CapacityMode         string `json:"capacity_mode,omitempty"`
+	CapacityReason       string `json:"capacity_reason,omitempty"`
+	SessionMemMB         int64  `json:"session_mem_mb,omitempty"`          // 有效单会话预算（已乘 safety）
+	SessionMemMeasuredMB int64  `json:"session_mem_measured_mb,omitempty"` // 实测单会话占用；-1=未知
+	SessionMemSamples    int    `json:"session_mem_samples,omitempty"`
+	SessionMemWarmupS    int    `json:"session_mem_warmup_s,omitempty"`
+	SessionMemReserveMB  int64  `json:"session_mem_reserve_mb,omitempty"`
+	MemHeadroomMB        int64  `json:"mem_headroom_mb,omitempty"`
+	MemBudgetMB          int64  `json:"mem_budget_mb,omitempty"`
+	SessionIdleS         int    `json:"session_idle_s"` // 空闲会话回收阈值（秒）
+	Session              bool   `json:"session"`
 	// 会话韧性（R1/P2）可观测字段。
-	SessionResume     bool   `json:"session_resume"`       // 是否启用可恢复会话
-	SessionGraceS     int    `json:"session_grace_s"`      // detach 保活宽限期（秒）
-	ResumableSessions int    `json:"resumable_sessions"`   // 当前存活的可恢复会话数
-	SessionQueueWaitS int    `json:"session_queue_wait_s"` // 排队等待上限（秒）
-	Suspended         int    `json:"suspended"`            // 断线保活中的会话数
-	Queued            int    `json:"queued"`               // 排队等槽位的会话数
-	Proto             int    `json:"proto"`                // 会话协议版本；旧执行端不报（0）
-	FSFile            bool   `json:"fs_file"`              // 是否支持 /v1/fs/file 单文件读取
-	Host              string `json:"host"`
+	SessionResume      bool   `json:"session_resume"`        // 是否启用可恢复会话
+	SessionGraceS      int    `json:"session_grace_s"`       // detach 保活宽限期（秒）
+	SessionSuspendTTLS int    `json:"session_suspend_ttl_s"` // 宽限期后冻结保活的时长（秒）；0=宽限期到即销毁
+	ResumableSessions  int    `json:"resumable_sessions"`    // 当前存活的可恢复会话数
+	SessionQueueWaitS  int    `json:"session_queue_wait_s"`  // 排队等待上限（秒）
+	Suspended          int    `json:"suspended"`             // 断线保活中的会话数
+	Queued             int    `json:"queued"`                // 排队等槽位的会话数
+	Proto              int    `json:"proto"`                 // 会话协议版本；旧执行端不报（0）
+	FSFile             bool   `json:"fs_file"`               // 是否支持 /v1/fs/file 单文件读取
+	Host               string `json:"host"`
+	// 子进程 HOME 与 pi 的实际配置目录。旧执行端不报，调用方回退 /tmp。
+	// shim 用它决定 auth/models 推送目标与会话文件远端根，避免 -child-home
+	// 改动后与固定路径假设漂移（2026-11-22 Pi auth_required 事故）。
+	ChildHome    string `json:"child_home,omitempty"`
+	PiAgentDir   string `json:"pi_agent_dir,omitempty"`
+	PiSessionDir string `json:"pi_session_dir,omitempty"`
 
 	// —— 资源水位（新执行端才报；旧执行端为零，路由自动退回槽位口径）——
 	FreeSessions   int     `json:"free_sessions,omitempty"`

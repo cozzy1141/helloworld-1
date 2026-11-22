@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -188,21 +189,28 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// piAgentDir 返回执行端 pi 的配置目录。
+// piAgentDirFor 返回指定子进程 HOME 下 pi 的配置目录。
 //
-// 必须与 shim 的同步目标保持一致：cmd/bridge/shim.go 的 ensurePiAuth 默认把
-// auth.json/models.json 推到 /tmp/.pi/agent，internal/sessionfile 的远端
-// sessions 根也固定为 /tmp/.pi/agent/sessions。-child-home 只改变 HOME
-// （claude 的 --resume/auth 需要持久 HOME），不能让 pi 的配置目录跟着漂移：
-// 否则 pi 会在空 provider 注册表下以 "No API key found..." 拒绝每一轮，而
-// pi-acp 会把它翻译成 authRequired，面板显示成「需要重新登录」。
-//
-// 需要自定义时两端都设置 BRIDGE_REMOTE_AGENT_DIR。
-func piAgentDir() string {
+// 必须与 shim 的同步目标保持一致：控制面会通过 /v1/health 拿到
+// child_home/pi_agent_dir，再把 auth.json/models.json 推到这里。
+// BRIDGE_REMOTE_AGENT_DIR 可覆盖（执行端与 shim 用同名变量，便于自定义
+// 部署）；两端必须一起改，否则会退回「配置推到 A、pi 读 B」的事故。
+func piAgentDirFor(home string) string {
 	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_AGENT_DIR")); v != "" {
-		return v
+		return filepath.Clean(v)
 	}
-	return "/tmp/.pi/agent"
+	if home == "" {
+		home = "/tmp"
+	}
+	return filepath.Join(home, ".pi", "agent")
+}
+
+// piSessionDirFor 返回 pi 的 sessions 根；BRIDGE_REMOTE_SESSION_DIR 可覆盖。
+func piSessionDirFor(agentDir string) string {
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_SESSION_DIR")); v != "" {
+		return filepath.Clean(v)
+	}
+	return filepath.Join(agentDir, "sessions")
 }
 
 // buildEnv 合并基础环境与请求环境；extra 中的键覆盖同名基础变量。
@@ -212,19 +220,24 @@ func buildEnv(extra map[string]string) []string { return buildEnvHome("/tmp", ex
 
 // buildEnvHome 是 buildEnv 的指定 HOME 版本：执行端可以用 -child-home 把
 // 子进程的 HOME 指到别处（测试隔离、或工作区在持久盘上的部署）。
-// 注意 HOME 只影响 claude 等需要持久 HOME 的 agent；pi 的配置/会话目录由
-// PI_CODING_AGENT_DIR 固定（见 piAgentDir），与 shim 的同步路径保持一致。
+// pi 的配置/会话目录跟随 HOME（<home>/.pi/agent），同时通过 health 上报给
+// 控制面 shim，保证「pi 实际读的目录」与「shim 推送的目录」始终一致。
 func buildEnvHome(home string, extra map[string]string, passthrough ...string) []string {
 	if home == "" {
 		home = "/tmp"
 	}
-	piDir := piAgentDir()
+	piDir := piAgentDirFor(home)
+	// extra 显式给了 PI_CODING_AGENT_DIR 时，sessions 目录也要跟着它，
+	// 否则会出现「配置在 /custom、会话在默认目录」的割裂状态。
+	if v, ok := extra["PI_CODING_AGENT_DIR"]; ok && strings.TrimSpace(v) != "" {
+		piDir = filepath.Clean(v)
+	}
 	base := []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
 		"HOME=" + home,
-		// 固定 pi 的配置/会话目录；不随 -child-home 漂移。extra 可覆盖。
+		// 显式固定 pi 的目录；extra / passthrough 仍可覆盖。
 		"PI_CODING_AGENT_DIR=" + piDir,
-		"PI_CODING_AGENT_SESSION_DIR=" + strings.TrimRight(piDir, "/") + "/sessions",
+		"PI_CODING_AGENT_SESSION_DIR=" + piSessionDirFor(piDir),
 		"LANG=C.UTF-8",
 		"TMPDIR=/tmp",
 		"PYTHONUNBUFFERED=1",

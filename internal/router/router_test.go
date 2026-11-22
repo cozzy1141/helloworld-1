@@ -8,7 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
 )
@@ -289,5 +292,57 @@ func TestLoadTokenFileFallback(t *testing.T) {
 	toks := rt.Config().Backends[0].Token
 	if toks != "abcdef0123456789abcdef0123456789" {
 		t.Fatalf("应从配置同目录读到密钥，得到 %q", toks)
+	}
+}
+
+// 健康探测必须并发：3 个后端若串行，shim 选路会被 3×4s 拖住。
+// 这里让每个 handler 等到 3 个探测都进来才回包，串行实现会等到 ctx 超时。
+func TestProbeAllIsConcurrent(t *testing.T) {
+	var active int32
+	var once sync.Once
+	all := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n := atomic.AddInt32(&active, 1); n == 3 {
+			once.Do(func() { close(all) })
+		}
+		defer atomic.AddInt32(&active, -1)
+		select {
+		case <-all:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true, "session": true, "sessions": 0, "max_sessions": 4, "max_jobs": 4,
+		})
+	}))
+	defer srv.Close()
+
+	cfg := Config{HealthTTLS: 30, Backends: []client.Backend{
+		{Name: "a", URL: srv.URL, Priority: 30, Session: true},
+		{Name: "b", URL: srv.URL, Priority: 20, Session: true},
+		{Name: "c", URL: srv.URL, Priority: 10, Session: true},
+	}}
+	rt := &Router{cfg: cfg, cache: map[string]cached{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if got := names(rt.Candidates(ctx, true)); strings.Join(got, ",") != "a,b,c" {
+		t.Fatalf("并发探测未拿到全部健康后端: %v (ctx err=%v)", got, ctx.Err())
+	}
+}
+
+// 同一后端重复探测必须复用 Transport，而不是每次 client.New。
+func TestClientForReusesTransport(t *testing.T) {
+	rt := &Router{cfg: Config{}, cache: map[string]cached{}}
+	b := client.Backend{Name: "same", URL: "http://127.0.0.1:1"}
+	c1 := rt.clientFor(b)
+	c2 := rt.clientFor(b)
+	if c1 != c2 {
+		t.Fatal("同一后端每次探测都新建了 HTTP 客户端")
+	}
+	other := rt.clientFor(client.Backend{Name: "other", URL: "http://127.0.0.1:2"})
+	if other == c1 {
+		t.Fatal("不同后端复用了同一个 HTTP 客户端")
 	}
 }

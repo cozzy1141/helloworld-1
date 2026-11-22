@@ -69,6 +69,10 @@ type AdminStore struct {
 
 	mu   sync.RWMutex
 	file adminFile
+	// modTime/size/loaded 用于热加载：运维改完 admins.json 不必重启 dash。
+	modTime time.Time
+	size    int64
+	loaded  bool
 }
 
 // NewAdminStore 加载账号文件。path 为空表示禁用多账号（仅 fallback）。
@@ -91,11 +95,62 @@ func NewAdminStore(path, auditPath, fallbackUser, fallbackPass string) (*AdminSt
 		return nil, fmt.Errorf("解析账号文件: %w", err)
 	}
 	s.file = f
+	if st, err := os.Stat(path); err == nil {
+		s.modTime, s.size, s.loaded = st.ModTime(), st.Size(), true
+	}
 	return s, nil
 }
 
+// refresh 在文件 mtime/size 变化时重新加载 admins.json。
+// 解析失败时保留旧内容，避免一次半截编辑把所有管理员锁在门外。
+func (s *AdminStore) refresh() {
+	if s == nil || s.path == "" {
+		return
+	}
+	// 先记下当前内存版本的元数据，再读文件；读完若发现元数据被 saveLocked
+	// 改过，说明这轮读到的是旧内容，直接放弃，避免覆盖刚写入的账号。
+	s.mu.RLock()
+	beforeMod, beforeSize, wasLoaded := s.modTime, s.size, s.loaded
+	s.mu.RUnlock()
+	st, err := os.Stat(s.path)
+	if err != nil {
+		return
+	}
+	if wasLoaded && st.ModTime().Equal(beforeMod) && st.Size() == beforeSize {
+		return
+	}
+	b, err := os.ReadFile(s.path)
+	if err != nil {
+		return
+	}
+	var f adminFile
+	if err := json.Unmarshal(b, &f); err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 读文件期间若 saveLocked 已写入更新版本，内存元数据会与 before 不同。
+	if s.loaded && (!s.modTime.Equal(beforeMod) || s.size != beforeSize) {
+		return
+	}
+	s.file, s.modTime, s.size, s.loaded = f, st.ModTime(), st.Size(), true
+}
+
+// Configured 表示是否指定了账号文件路径（文件此刻不一定存在）。
+// Handler 用它做 fail-closed：指定了 -admin-file 但文件缺失时，绝不能
+// 退化成"无认证"。
+func (s *AdminStore) Configured() bool { return s != nil && s.path != "" }
+
 // Enabled 是否启用了多账号文件。
-func (s *AdminStore) Enabled() bool { return s != nil && s.path != "" && len(s.file.Users) > 0 }
+func (s *AdminStore) Enabled() bool {
+	if s == nil || s.path == "" {
+		return false
+	}
+	s.refresh()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.file.Users) > 0
+}
 
 // Authenticate 校验账号密码，返回主体；失败返回 nil。
 func (s *AdminStore) Authenticate(user, pass string) *Principal {
@@ -109,7 +164,7 @@ func (s *AdminStore) Authenticate(user, pass string) *Principal {
 			if subtle.ConstantTimeCompare([]byte(u.User), []byte(user)) != 1 {
 				continue
 			}
-			if hashPassword(u.Salt, pass) == u.Hash {
+			if subtle.ConstantTimeCompare([]byte(hashPassword(u.Salt, pass)), []byte(u.Hash)) == 1 {
 				return &Principal{User: u.User, Role: u.Role}
 			}
 		}
@@ -142,6 +197,7 @@ func (s *AdminStore) RoleOf(user string) string {
 	if s == nil {
 		return ""
 	}
+	s.refresh()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, u := range s.file.Users {
@@ -154,6 +210,10 @@ func (s *AdminStore) RoleOf(user string) string {
 
 // ListUsers 返回账号列表（脱敏，不含 hash/salt）。
 func (s *AdminStore) ListUsers() []map[string]string {
+	if s == nil {
+		return []map[string]string{}
+	}
+	s.refresh()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]map[string]string, 0, len(s.file.Users))
@@ -171,8 +231,12 @@ func (s *AdminStore) UpsertUser(user, pass, role string) error {
 	if user == "" {
 		return fmt.Errorf("用户名不能为空")
 	}
-	if role != RoleAdmin && role != RoleViewer {
-		role = RoleViewer
+	if pass == "" {
+		return fmt.Errorf("密码不能为空")
+	}
+	explicitRole := role == RoleAdmin || role == RoleViewer
+	if !explicitRole {
+		role = RoleViewer // 新账号的默认角色；已有账号在下面保留原角色
 	}
 	salt, err := newSalt()
 	if err != nil {
@@ -185,8 +249,8 @@ func (s *AdminStore) UpsertUser(user, pass, role string) error {
 	found := false
 	for i, u := range s.file.Users {
 		if u.User == user {
-			// 保留角色（若未显式指定则沿用），更新密码与盐。
-			if role == RoleViewer && u.Role == RoleAdmin && pass == "" {
+			// passwd 只改密码时 role 为空：沿用原角色，绝不能把 admin 降成 viewer。
+			if !explicitRole {
 				nu.Role = u.Role
 			}
 			s.file.Users[i] = nu
@@ -250,7 +314,13 @@ func (s *AdminStore) saveLocked() error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	if st, err := os.Stat(s.path); err == nil {
+		s.modTime, s.size, s.loaded = st.ModTime(), st.Size(), true
+	}
+	return nil
 }
 
 // Audit 追加一条审计记录（append-only）。

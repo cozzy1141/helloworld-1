@@ -25,6 +25,10 @@ func TestRelayEnvDrift(t *testing.T) {
 		{"只在注释里出现旧值", "RELAY_LISTEN=0.0.0.0:18880 # 曾用 127.0.0.1:18880\n", false},
 		{"空文件", "", false},
 		{"仅 token", "RELAY_TOKEN=x\n", false},
+		{"合并模式策略目录", "RELAY_POLICY_DIR=/home/collin/.config/bridge/executors\n", true},
+		{"合并模式带引号", `RELAY_POLICY_DIR="/home/collin/.config/bridge/executors"` + "\n", true},
+		{"策略目录为空", "RELAY_POLICY_DIR=\n", false},
+		{"策略目录被注释", "#RELAY_POLICY_DIR=/x\n", false},
 	}
 	for _, c := range cases {
 		got := relayEnvDrift(c.content)

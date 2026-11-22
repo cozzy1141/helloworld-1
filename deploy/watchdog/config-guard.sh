@@ -5,7 +5,8 @@
 # 这个守卫直接堵住「旧快照回滚 / 手改配置」这两类风险。
 #
 # 校验项：
-#   1) /etc/bridge/relay.env   必须含 RELAY_LISTEN=127.0.0.1:18880（回环，绝不外网）
+#   1) /etc/bridge/relay.env   必须声明回环注册方式：RELAY_LISTEN=127.0.0.1:18880
+#      或非空 RELAY_POLICY_DIR（单进程多 group 模式）
 #   2) nginx code.stickland.top 必须含 `listen 443 ssl` 与 443 段的隧道注册 location
 #
 # 黄金副本放在 /opt/canonical/（只读、非 git 仓库，避免被服务器上的 WIP 误伤）。
@@ -41,9 +42,18 @@ drift=0
 need_nginx_reload=0
 need_relay_restart=0
 
-# --- 校验 1：RELAY_LISTEN 必须绑回环 ---
-if [ ! -f "$RELAY_ENV" ] || ! "$GREP_BIN" -q '^RELAY_LISTEN=127\.0\.0\.1:18880' "$RELAY_ENV"; then
-  log "DRIFT: ${RELAY_ENV} RELAY_LISTEN not 127.0.0.1:18880"
+# --- 校验 1：注册端点必须绑回环 ---
+# 静态模式看 RELAY_LISTEN；合并模式看非空 RELAY_POLICY_DIR（策略固定拼
+# 127.0.0.1）。两种都合法，不能因为迁移到多 group 就误判为漂移。
+relay_bind_ok=0
+if [ -f "$RELAY_ENV" ]; then
+  if "$GREP_BIN" -q '^RELAY_LISTEN=127\.0\.0\.1:18880' "$RELAY_ENV" \
+     || "$GREP_BIN" -Eq '^RELAY_POLICY_DIR=[^[:space:]]+' "$RELAY_ENV"; then
+    relay_bind_ok=1
+  fi
+fi
+if [ "$relay_bind_ok" -ne 1 ]; then
+  log "DRIFT: ${RELAY_ENV} missing RELAY_LISTEN=127.0.0.1:18880 or non-empty RELAY_POLICY_DIR"
   drift=1
   if [ "$DRY_RUN" != "1" ] && [ -f "$CANON_DIR/relay.env" ]; then
     "$CP_BIN" -f "$CANON_DIR/relay.env" "$RELAY_ENV" && need_relay_restart=1

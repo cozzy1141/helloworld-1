@@ -234,11 +234,14 @@ BRIDGE_FORCE_BACKEND=colab bridge shim -- pi -p --no-session -ns "运行 hostnam
 cron → colab-lab/harness/keepalive.sh
      → install harness/executor-colab.json → ~/.config/bridge/executors/colab.json
      → bridge executor apply -name colab      # 幂等，同步 backends.json / sched.json
-     → bridge executor relay -name colab -if-idle
 ```
 
-端口、backend 名、密钥路径全部由策略推导，脚本里不再出现 `18881`/`19002`。
-端口已被监听时 `-if-idle` 直接退出 0，所以每分钟跑不会重启工作中的 relay。
+relay 本身已迁到控制面容器 `bridge-relay`：一个 `bridge executor relay -all`
+进程同时托管 18880（agent）和 18881（colab）两个 group，容器的 `--restart`
+负责保活。端口、backend 名、密钥路径全部由策略推导，脚本里不再出现
+`18881`/`19002`。面板的“Relay 域”页可以通过
+`~/.local/state/bridge/relay-control.json` 单独停用/启用 colab group，不需要
+重启进程，也不影响 agent group。详见 [`relay-groups.md`](relay-groups.md)。
 
 ### 9.4 面板「在线 + http 401: unauthorized」= 控制面缓存了旧 token
 

@@ -23,7 +23,7 @@ REMOTE_ROOT = "/tmp/.claude/projects"
 STATE = os.path.expanduser("~/.local/state/bridge")
 LOG = os.path.join(STATE, "claude-transcript-sync.log")
 SSH_BASE = [
-    "ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+    "ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes",
     "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
     "-o", "ControlMaster=auto",
     "-o", "ControlPath=/tmp/claude-transcript-sync-%r@%h:%p",

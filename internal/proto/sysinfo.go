@@ -27,7 +27,7 @@ type SysInfo struct {
 	DiskUsed  int64   `json:"disk_used_mb"`
 	DiskUsedP float64 `json:"disk_used_pct"`
 
-	// 会话 HOME 所在分区（容器里是 /tmp 这个 tmpfs）。
+	// 会话 HOME 所在分区（执行端 -child-home，默认 /tmp）。
 	// pi 的会话文件、认证文件、编译缓存都写在这里：写满会 ENOSPC，pi 直接
 	// 以 code=1 退出，控制面只看到「空回复」。所以选路前必须能看见这块盘。
 	HomePath  string  `json:"home_path"`

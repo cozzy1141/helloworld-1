@@ -215,3 +215,20 @@ func TestHealthReportsResilienceFields(t *testing.T) {
 		t.Fatalf("韧性字段不对: resume=%v grace=%d queue=%d", h.SessionResume, h.SessionGraceS, h.SessionQueueWaitS)
 	}
 }
+
+// shim 必须能从 health 拿到 pi 的真实目录，否则 -child-home 改动后
+// 会继续把 auth/models 推到 /tmp（2026-11-22 auth_required 事故）。
+func TestHealthReportsChildHomeAndPiDirs(t *testing.T) {
+	home := t.TempDir()
+	srv := newTestServer(t, Config{MaxJobs: 2, AllowSession: true, ChildHome: home})
+	h := healthOf(t, srv)
+	if h.ChildHome != home {
+		t.Fatalf("child_home=%q want %q", h.ChildHome, home)
+	}
+	if want := filepath.Join(home, ".pi", "agent"); h.PiAgentDir != want {
+		t.Fatalf("pi_agent_dir=%q want %q", h.PiAgentDir, want)
+	}
+	if want := filepath.Join(home, ".pi", "agent", "sessions"); h.PiSessionDir != want {
+		t.Fatalf("pi_session_dir=%q want %q", h.PiSessionDir, want)
+	}
+}
