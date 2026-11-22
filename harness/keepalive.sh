@@ -80,26 +80,14 @@ PY
   unset TOK
 fi
 
-# ——— 执行端接入 + relay ———
+# ——— 执行端接入 ———
 # apply 幂等：配置已一致时一个字节都不写，所以每分钟跑没有代价。
 if ! "$BRIDGE_BIN" executor apply -name colab >>"$STATE/executor-apply.log" 2>&1; then
   echo "$(ts) executor apply failed (见 $STATE/executor-apply.log)" >>"$LOG"
 fi
 
-# relay 的端口/backend 名/密钥路径全部来自策略；密钥用 -token-file，
-# 每轮验签前重读文件，所以 token 轮换后不需要重启，也不再需要“令牌漂移守卫”
-# （2026-11-22 之前那段 /proc/<pid>/environ 比对已经删掉）。
-# -if-idle：端口已在监听就安静退出，cron 每分钟跑不会重启正在工作的 relay。
-# 容器化守卫：若控制端已把 colab relay 迁到 Docker（bridge-colab-relay 容器在跑），
-# 宿主侧不再重复拉起，避免和容器抢 18881/19002。
-if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^bridge-colab-relay$'; then
-  : # relay 由容器承载，跳过
-elif [ -f "$STATE/colab-relay.containerized" ]; then
-  : # 显式容器化标记
-else
-  ( exec setsid nohup "$BRIDGE_BIN" executor relay -name colab -if-idle \
-      >>"$STATE/colab-relay.log" 2>&1 </dev/null ) 9>&- &
-fi
+# relay 已迁到 Docker（bridge-colab-relay 容器），容器 --restart 负责保活。
+# 二进制部署只保证 relay 能跑；保活由部署方自行附加，不内置在二进制里。
 
 exec 9>&-
 exit 0
