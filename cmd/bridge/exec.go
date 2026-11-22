@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/agentenv"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/router"
@@ -49,6 +50,9 @@ func cmdExec(args []string) {
 		}
 		defer lcancel()
 		cmd := exec.CommandContext(lctx, argv[0], argv[1:]...)
+		if ca := agentenv.LocalCABundle(); ca != "" {
+			cmd.Env = agentenv.WithCABundleEnv(os.Environ(), ca)
+		}
 		cmd.Dir = localCwd
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		err := cmd.Run()

@@ -18,6 +18,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/stickland1101/bridge/internal/agentenv"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/placement"
@@ -388,13 +389,19 @@ func cmdShim(args []string) {
 		// 是否走可恢复会话由执行端说了算（health.session_resume：它配置了 detach 宽限期）。
 		// BRIDGE_SHIM_RESUME=0 可强制退回直通模式。
 		resume := h.SessionResume && envOr("BRIDGE_SHIM_RESUME", "1") != "0"
+		// Node 系 agent（pi 等）自带旧 CA bundle，可能不认执行端系统 CA 里的新根证书
+		// （典型的 UNABLE_TO_GET_ISSUER_CERT_LOCALLY）。执行端的 fs API 只能看
+		// workspace，不能 stat /etc/ssl，因此改用远端 /bin/sh 自选系统 CA；同时把
+		// 控制面 shim 已有的 Node 资源参数带过去，避免远端默认值把内存调优吃掉。
+		dialArgv := remoteEnvArgv(argv)
+		logf.Printf("REMOTE-CA discovery=shell")
 		backendName := b.Name
 		pc := sessionclient.Config{
 			Dial: func(ctx context.Context) (*websocket.Conn, error) {
 				if resume {
-					return c.SessionResumable(ctx, remoteCwd, argv)
+					return c.SessionResumable(ctx, remoteCwd, dialArgv)
 				}
-				return c.Session(ctx, remoteCwd, argv)
+				return c.Session(ctx, remoteCwd, dialArgv)
 			},
 			Resume: resume,
 			Input:  stdinBuf,
@@ -866,6 +873,9 @@ func parseArgvJSON(raw string) []string {
 func execLocal(logf *logger, bin string, args []string, in *sessionclient.Input, sigCh <-chan os.Signal) {
 	logf.Printf("FALLBACK-LOCAL bin=%s", bin)
 	cmd := exec.Command(bin, args...)
+	if ca := agentenv.LocalCABundle(); ca != "" {
+		cmd.Env = agentenv.WithCABundleEnv(os.Environ(), ca)
+	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if in == nil {
@@ -901,6 +911,24 @@ func execLocal(logf *logger, bin string, args []string, in *sessionclient.Input,
 		os.Exit(127)
 	}
 	os.Exit(0)
+}
+
+// caShellScript 在远端 shell 里选第一个存在的系统 CA，导出给 Node/OpenSSL，
+// 然后 exec 原始 argv。放在远端执行，绕开 fs API 的 workspace 限制。
+const caShellScript = `for f in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem /etc/pki/tls/certs/ca-bundle.crt /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem; do if [ -f "$f" ]; then export NODE_EXTRA_CA_CERTS="$f"; export SSL_CERT_FILE="$f"; break; fi; done; exec "$@"`
+
+// remoteEnvArgv 在远端 argv 前加 /usr/bin/env + /bin/sh，由远端 shell 注入
+// 系统 CA 以及控制面已有的 Node 资源参数（NODE_OPTIONS/UV_THREADPOOL_SIZE）。
+func remoteEnvArgv(argv []string) []string {
+	out := []string{"/usr/bin/env"}
+	for _, k := range []string{"NODE_OPTIONS", "UV_THREADPOOL_SIZE"} {
+		if v := os.Getenv(k); v != "" {
+			out = append(out, k+"="+v)
+		}
+	}
+	out = append(out, "/bin/sh", "-c", caShellScript, "sh")
+	out = append(out, argv...)
+	return out
 }
 
 // backendConfigured 判断名字是否在配置里（含 local）。

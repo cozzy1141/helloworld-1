@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/agentenv"
 )
 
 // execReq 是一次性任务请求。
@@ -277,5 +279,7 @@ func buildEnvHome(home string, extra map[string]string, passthrough ...string) [
 		}
 		out = append(out, name+"="+v)
 	}
-	return out
+	// Node 系 agent（pi 等）自带旧 CA bundle，可能不认发行版新根证书。
+	// 显式给子进程系统 CA；已有显式配置不覆盖。
+	return agentenv.WithCABundleEnv(out, agentenv.LocalCABundle())
 }

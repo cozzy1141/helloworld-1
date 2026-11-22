@@ -3,6 +3,8 @@ package server
 import (
 	"strings"
 	"testing"
+
+	"github.com/stickland1101/bridge/internal/agentenv"
 )
 
 func TestBuildEnvExtraOverridesBase(t *testing.T) {
@@ -32,6 +34,31 @@ func TestBuildEnvEmptyExtra(t *testing.T) {
 	joined := strings.Join(env, "\n")
 	if !strings.Contains(joined, "PATH=/usr/local/bin:/usr/bin:/bin") {
 		t.Fatalf("默认 PATH 丢失: %s", joined)
+	}
+}
+
+// Node 系 agent 必须拿到系统 CA；显式配置不得被覆盖。
+func TestBuildEnvInjectsSystemCA(t *testing.T) {
+	ca := agentenv.LocalCABundle()
+	if ca == "" {
+		t.Skip("no system CA bundle on this host")
+	}
+	joined := strings.Join(buildEnvHome("/tmp", nil), "\n")
+	if !strings.Contains(joined, "NODE_EXTRA_CA_CERTS="+ca) {
+		t.Fatalf("NODE_EXTRA_CA_CERTS 未注入: %s", joined)
+	}
+	if !strings.Contains(joined, "SSL_CERT_FILE="+ca) {
+		t.Fatalf("SSL_CERT_FILE 未注入: %s", joined)
+	}
+	custom := strings.Join(buildEnvHome("/tmp", map[string]string{
+		"NODE_EXTRA_CA_CERTS": "/custom/ca.pem",
+		"SSL_CERT_FILE":       "/custom/ca.pem",
+	}), "\n")
+	if strings.Contains(custom, "NODE_EXTRA_CA_CERTS="+ca) {
+		t.Fatalf("显式 NODE_EXTRA_CA_CERTS 被系统 CA 覆盖: %s", custom)
+	}
+	if !strings.Contains(custom, "NODE_EXTRA_CA_CERTS=/custom/ca.pem") {
+		t.Fatalf("显式 NODE_EXTRA_CA_CERTS 丢失: %s", custom)
 	}
 }
 
