@@ -1,0 +1,207 @@
+# codeg 残留 ACP adapter 自动回收（任务 D）
+
+日期：2026-11-22
+状态：已实现、已单测、已在实机受控验证；待启用 cron
+
+> 记录位置说明：任务要求写到 `/workspace`，但本机没有 `/workspace`（也没有 `/work`），
+> 且当前用户无 sudo。记录落在仓库 `docs/codeg-adapter-reaper.md`，与代码同版本管理。
+
+## 1. 问题
+
+codeg 的 idle sweep（`CODEG_ACP_IDLE_TIMEOUT_SECS=600`）在空闲时只断开 ACP 连接，
+**不会 kill** adapter / CLI / bridge shim。这些进程父进程是 codeg-server、与 codeg 同 PGID，
+bridge 原来的 session-idle 回收够不到它们，于是：
+
+- 一次堆积过 8 个 adapter + 3 个 CLI；
+- 本机 `HeadroomMB(150)` 掉到 244MB，低于 `adapterFits` 阈值 184MB
+  （`adapter_cost_mb.claude=120 + adapterSafetyMB=64`）；
+- `adapterFits` 是远端候选的全局前置闸门，连内存充裕的 agent/colab 也被拒，
+  ACP 最终报 `Claude Code process exited with code 1 / local adapter budget`。
+
+手工清理后 `HeadroomMB` 244MB → 830MB，`AdapterCount` 8 → 1，验证了方向。
+
+## 2. 机制结论（codeg 0.47.0 实测）
+
+1. **活跃信号**：每个活跃 ACP 连接在 codeg-server 里都有一个线程
+   `acp-conn-<connection UUID 前 6 位>`（Linux 线程名上限 15 字符）。
+2. **归属信号**：adapter 及其后代的环境变量里都有完整的
+   `CODEG_CLI_CALLER=<connection UUID>`，包括 `claude-agent-acp`、`pi-acp`、
+   `claude`、`bridge` shim、`codeg-mcp` 和工具子进程。
+3. **没有官方回收接口**：二进制里能查到 `CODEG_ACP_IDLE_TIMEOUT_SECS`、
+   `CODEG_ACP_SPAWN_HANDSHAKE_TIMEOUT_SECS`、`acp_disconnect`、
+   `acp_cancel`、`acp_reclaim_leaked_temp` 等，但没有“断连后 kill 子进程”的配置/API。
+   idle sweep 和 `acp_disconnect` 都只做逻辑断连。
+
+因此判定规则是：
+
+- 有 `acp-conn-<uuid[:6]>` 线程 → **活跃，绝不杀**；
+- 线程消失、进程仍在、并且**曾经被观察到活跃过** → 残留，超过阈值才回收。
+
+## 3. 实现
+
+### 3.1 代码位置
+
+| 文件 | 作用 |
+|---|---|
+| `internal/sched/reap.go` | 扫描 cgroup/`/proc`、线程匹配、状态机、信号；核心逻辑 |
+| `internal/sched/reap_test.go` | 假 `/proc` + 假 signaler 的单测 |
+| `internal/sched/policy.go` | 新增 `reap` 策略段与默认值/下限 |
+| `cmd/bridge/sched_reap.go` | `bridge sched reap` 子命令、日志轮转、watch/单次 |
+| `cmd/bridge/sched.go` | `reap` 子命令分发与 usage |
+| `cmd/bridge/main.go` | usage 增加 `reap` |
+| `deploy/bridge-sched-reaper/install.sh` | 用户级 cron 安装/关闭/状态/卸载 |
+
+### 3.2 安全不变量
+
+1. 只在 `system.slice/codeg.service`（含嵌套子 cgroup）内操作。
+2. 必须能读到 `CODEG_CLI_CALLER`；读不到就跳过。
+3. 当前存在对应 `acp-conn` 线程 → 永不杀。
+4. 永远保留最新创建的 `keep_newest`（默认 1）个 adapter 整组。
+5. 阈值下限 300s；每个 PID 单独按存活时长判断。
+6. 默认只杀 adapter / CLI / bridge shim / codeg-mcp（`wrapper`）；
+   `tree` 模式才连带工具子进程。
+7. 永不杀自己、自己的祖先、codeg-server、PID 1、其他 uid 的进程。
+8. 发信号前重新校验 cgroup + starttime + caller + uid，防 PID 复用。
+9. SIGTERM → 等待 grace（默认 5s）→ 仅对存活者 SIGKILL 兜底。
+10. 单次最多处理 `max_kills`（默认 20）；状态文件 flock 串行化。
+11. 扫描/状态文件任何异常 → fail-closed，零 kill。
+12. 状态文件按 codeg PID + starttime 分纪元；codeg 重启自动清空。
+
+### 3.3 状态机（防 codeg 升级误杀）
+
+`~/.local/state/bridge/reap-state.json` 记录每个 connection UUID：
+
+- `first_seen` / `last_active` / `adapter_start_ticks`。
+
+只有“`last_active` 存在、当前没有线程”的连接才可清理。若 codeg 未来改了线程命名，
+所有连接都不会被标记活跃，reaper 会安全空转，而不是误杀全部会话。
+首次安装时若已存在历史孤儿，用 `-bootstrap-orphans` 一次性清理（必须先 `-dry-run` 人工确认）。
+
+### 3.4 策略配置（可选）
+
+`sched.json` 新增（不写也走默认值）：
+
+```json
+{
+  "reap": {
+    "enabled": true,
+    "dry_run": false,
+    "min_age_s": 300,
+    "keep_newest": 1,
+    "scope": "wrapper",
+    "sigkill": true,
+    "max_kills": 20,
+    "grace_s": 5
+  }
+}
+```
+
+`min_age_s < 300` 会被规范化到 300；`scope` 只接受 `wrapper` / `tree`。
+
+## 4. 部署（无 sudo）
+
+本机没有常驻 `bridge serve`；控制面的 `bridge relay` / `dash` 在容器里，PID/cgroup
+命名空间看不到宿主 codeg。因此任务 D 的落点是**主机侧 bridge 子命令 + 用户级 cron**：
+
+```bash
+# 1) 从干净提交构建（不要用带并发 WIP 的主工作区直接覆盖生产 bridge）
+git worktree add /tmp/bridge-reaper-build <reap-commit>
+cd /tmp/bridge-reaper-build
+CGO_ENABLED=0 go build -trimpath -o ~/.local/bin/bridge-reaper ./cmd/bridge
+
+# 2) 观察模式（推荐先跑 24h）
+bash deploy/bridge-sched-reaper/install.sh --observe
+
+# 3) 确认日志无异常后切实际清理
+bash deploy/bridge-sched-reaper/install.sh --enable
+```
+
+cron 行（安装器自动生成，只改带 `# bridge-sched-reaper` 标记的一行）：
+
+```
+* * * * * HOME=/home/collin /home/collin/.local/bin/bridge-reaper sched reap -quiet >>/home/collin/.local/state/bridge/reaper.cron.log 2>&1 # bridge-sched-reaper
+```
+
+### 一键关闭 / 回退
+
+```bash
+# 临时停（保留 cron，二进制自行跳过）
+touch ~/.local/state/bridge/reaper.disabled
+
+# 恢复
+rm -f ~/.local/state/bridge/reaper.disabled
+
+# 彻底停
+bash deploy/bridge-sched-reaper/install.sh --disable
+
+# 卸载
+bash deploy/bridge-sched-reaper/install.sh --uninstall [--purge]
+```
+
+全程不重启 codeg、不改 codeg 配置。
+
+## 5. 手工命令
+
+```bash
+bridge sched reap -dry-run -json          # 只观察
+bridge sched reap -json                   # 实际清理（cron 同款）
+bridge sched reap -bootstrap-orphans -dry-run   # 首次历史孤儿盘点
+bridge sched reap -scope tree -dry-run    # 评估连带工具子进程
+bridge sched reap -watch -interval 60s    # 无 cron 时常驻
+```
+
+日志：`~/.local/state/bridge/reaper.log`（JSON 行，5MB 轮转为 `.1`）。
+
+## 6. 验证记录
+
+### 6.1 单测
+
+```bash
+go test ./internal/sched -run TestReap -v
+```
+
+覆盖：活跃保护、观察到活跃后才杀、never-seen 不杀、bootstrap、keep-newest、
+年龄阈值、无 caller、受保护 PID、dry-run、SIGKILL 兜底、tree scope 继承 caller、
+codeg 纪元重置、策略下限。
+
+### 6.2 实机 dry-run（2026-11-22 12:10）
+
+```json
+{"event":"reap","codeg_pid":927178,"scanned":18,"adapters":5,"groups":5,
+ "active":5,"kept":5,"eligible":0,"killed":0,
+ "headroom_before_mb":249,"dry_run":true}
+```
+
+5 个真实会话全部按活跃保留；当时 `HeadroomMB(150)=249MB`（压力已接近 184MB 闸门）。
+
+### 6.3 受控真实清理
+
+在 codeg cgroup 内启动一个假 adapter（`claude-agent-acp`、随机
+`CODEG_CLI_CALLER=deadbeef-...`、无对应线程、年龄 3s），用
+`-min-age 2s -allow-short-min-age -keep-newest 0 -bootstrap-orphans` 验证：
+
+```json
+{"event":"reap","scanned":19,"adapters":6,"groups":6,"active":5,"kept":5,
+ "eligible":1,"killed":1,"actions":[{"pid":933139,"comm":"claude-agent-acp",
+ "uuid":"deadbeef-...","signal":"TERM"}]}
+```
+
+结果：
+
+- 假进程 933139 被 SIGTERM 回收，`AdapterCount 6 → 5`；
+- 5 个真实 adapter PID（927270/927303/928330/929106/929782）全部存活；
+- `acp-conn` 线程数清理前后都是 5。
+
+## 7. 已知限制 / 注意事项
+
+- 默认 `wrapper` scope 不杀工具子进程；如果仍有 bash/构建进程残留，先
+  `-scope tree -dry-run` 评估，再切换。
+- bridge 的本地租约在 shim 存活期间不会过期，**残留 shim 会留下“假活租约”**；
+  因此租约只作为日志字段（`lease=`），不能作为保护性否决。权威信号是
+  `acp-conn` 线程。
+- 线程命名是 codeg 内部实现；状态机的 fail-closed 设计保证升级/改名时先空转，
+  不会误杀。升级 codeg 后建议先跑一次 `-dry-run` 确认 `active` 数正常。
+- 回收器运行在 codeg cgroup 之外（cron），不会把自己的会话算进去；
+  手工从会话内运行时，自己的祖先链会被额外保护。
+- 本机无 sudo，使用用户级 cron 而不是 systemd timer；若以后有 sudo，可把同一命令
+  装成 systemd timer，逻辑不变。

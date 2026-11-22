@@ -161,6 +161,21 @@ func (p AffinityPolicy) TTL() time.Duration {
 	return time.Duration(p.TTLHours) * time.Hour
 }
 
+// ReapPolicy 是 codeg 残留 adapter 自动回收策略。
+//
+// 默认值刻意保守：300s 起步、永远保留最新 1 个 adapter、先 SIGTERM。
+// 真正的“活跃”判断来自 codeg-server 的 acp-conn 线程，见 reap.go。
+type ReapPolicy struct {
+	Enabled    *bool  `json:"enabled"`
+	DryRun     bool   `json:"dry_run"`
+	MinAgeS    int    `json:"min_age_s"`
+	KeepNewest *int   `json:"keep_newest"`
+	Scope      string `json:"scope"` // wrapper | tree
+	Sigkill    *bool  `json:"sigkill"`
+	MaxKills   int    `json:"max_kills"`
+	GraceS     int    `json:"grace_s"`
+}
+
 // Policy 是 sched.json 的全部内容。
 type Policy struct {
 	Mode     string                 `json:"mode"`
@@ -168,6 +183,7 @@ type Policy struct {
 	Remote   RemotePolicy           `json:"remote"`
 	Affinity AffinityPolicy         `json:"affinity"`
 	Colab    ColabPolicy            `json:"colab"`
+	Reap     ReapPolicy             `json:"reap"`
 	Agents   map[string]AgentPolicy `json:"agents"`
 }
 
@@ -227,6 +243,16 @@ func DefaultPolicy() Policy {
 			AffinityScope:    "lease",
 			PreferStable:     boolPtr(true),
 		},
+		Reap: ReapPolicy{
+			Enabled:    boolPtr(true),
+			DryRun:     false,
+			MinAgeS:    300,
+			KeepNewest: intPtr(1),
+			Scope:      ReapScopeWrapper,
+			Sigkill:    boolPtr(true),
+			MaxKills:   20,
+			GraceS:     5,
+		},
 		Agents: map[string]AgentPolicy{
 			"claude":  {Home: "local", Spill: "remote", RemoteMode: "autonomous"},
 			"pi":      {Home: "remote", Spill: "local", RemoteMode: "transparent"},
@@ -236,6 +262,8 @@ func DefaultPolicy() Policy {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func intPtr(v int) *int { return &v }
 
 // LoadPolicy 读取策略文件；文件不存在时返回默认值，不是错误。
 // 部分字段缺失时保留默认值；maps 会整体替换，因此配置里只需写要覆盖的键。
@@ -366,6 +394,33 @@ func (p *Policy) normalize() {
 	}
 	if p.Colab.PreferStable == nil {
 		p.Colab.PreferStable = boolPtr(true)
+	}
+	if p.Reap.Enabled == nil {
+		p.Reap.Enabled = boolPtr(true)
+	}
+	// 保守下限：配置/命令都不能把阈值调到 300s 以下。
+	if p.Reap.MinAgeS < 300 {
+		p.Reap.MinAgeS = 300
+	}
+	if p.Reap.KeepNewest == nil {
+		p.Reap.KeepNewest = intPtr(1)
+	}
+	if *p.Reap.KeepNewest < 0 {
+		*p.Reap.KeepNewest = 0
+	}
+	switch p.Reap.Scope {
+	case ReapScopeTree:
+	default:
+		p.Reap.Scope = ReapScopeWrapper
+	}
+	if p.Reap.Sigkill == nil {
+		p.Reap.Sigkill = boolPtr(true)
+	}
+	if p.Reap.MaxKills <= 0 {
+		p.Reap.MaxKills = 20
+	}
+	if p.Reap.GraceS <= 0 {
+		p.Reap.GraceS = 5
 	}
 	if p.Agents == nil {
 		p.Agents = map[string]AgentPolicy{}
