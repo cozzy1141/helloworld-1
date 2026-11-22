@@ -72,10 +72,36 @@ log "  bridge-relay started（agent + colab 两个 group）"
 
 # ---------- 2. dash ----------
 log "=== 4. 启动 dash 容器 (8765) ==="
+# dash 的数据/日志来源：
+#   - state 目录 rw：趋势、会话事件、租约、relay 控制/状态；
+#   - config 目录 rw：sched/placement/logsources/audit 与宿主共享（placement
+#     用 rename 原子写，必须挂目录而不是单文件，否则容器看不到新 inode）；
+#   - 其余日志目录只读挂入，让日志页的自动发现能看见它们。
+DASH_LOG_MOUNTS=()
+for d in /home/collin/.unified-agent /home/collin/bridge-deploy /home/collin/.local/state/bridge-dash-live; do
+  [ -d "$d" ] || continue
+  case "$d" in
+    /home/collin/.unified-agent) dst=/home/bridge/.unified-agent ;;
+    /home/collin/bridge-deploy) dst=/home/bridge/bridge-deploy ;;
+    *) dst=/home/bridge/.local/state/bridge-dash-live ;;
+  esac
+  DASH_LOG_MOUNTS+=(-v "$d:$dst:ro")
+done
+
+# 本机卡片的数据来源必须仍是“宿主”：默认 PID/cgroup 命名空间会把 local 卡片
+# 变成“只能看到容器里的 dash 自己”，进程数、cgroup 水位、本机 kill 全部失真。
+# --pid=host 让 /proc 与 kill 覆盖宿主；host cgroup 命名空间 + 只读挂载让
+# sched 卡片的 codeg.service 水位可读；os-release 单独挂入，避免发行版显示成镜像。
 $SUDO docker run -d --name bridge-dash \
   --restart unless-stopped --init --network host \
+  --pid=host --cgroupns=host \
   --user 1000:1000 -e HOME=/home/bridge \
+  -e BRIDGE_OS_RELEASE=/host-os-release \
+  -v /etc/os-release:/host-os-release:ro \
+  -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
   -v /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge \
+  -v /home/collin/.config/bridge:/home/bridge/.config/bridge:rw \
+  ${DASH_LOG_MOUNTS[@]+"${DASH_LOG_MOUNTS[@]}"} \
   --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges:true \
   --pids-limit 256 --stop-timeout 15 \
@@ -84,6 +110,9 @@ $SUDO docker run -d --name bridge-dash \
     -state /home/bridge/.local/state/bridge/dash-history.jsonl \
     -queue-state= \
     -events-file /home/bridge/.local/state/bridge/sessions.jsonl \
+    -logs-file /home/bridge/.config/bridge/logsources.json \
+    -placement /home/bridge/.config/bridge/placement.json \
+    -sched /home/bridge/.config/bridge/sched.json \
     -relay-control /home/bridge/.local/state/bridge/relay-control.json \
     -relay-status /home/bridge/.local/state/bridge/relay-status.json \
     -trust-proxy-auth

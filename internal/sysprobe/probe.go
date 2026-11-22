@@ -122,7 +122,7 @@ func (p *Probe) Sys(diskPath string) proto.SysInfo {
 	if raw, err := os.ReadFile(p.path("sys/kernel/osrelease")); err == nil {
 		si.Kernel = strings.TrimSpace(string(raw))
 	}
-	if raw, err := os.ReadFile("/etc/os-release"); err == nil {
+	if raw, err := os.ReadFile(osReleasePath()); err == nil {
 		si.OS = parseOSRelease(string(raw))
 	}
 	if raw, err := os.ReadFile(p.path("cpuinfo")); err == nil {
@@ -133,6 +133,15 @@ func (p *Probe) Sys(diskPath string) proto.SysInfo {
 }
 
 func (p *Probe) path(rel string) string { return filepath.Join(p.procRoot, rel) }
+
+// osReleasePath 允许控制面容器指向只读挂载进来的宿主 /etc/os-release。
+// 不设置环境变量时行为与原来完全一致（读容器/主机的 /etc/os-release）。
+func osReleasePath() string {
+	if p := strings.TrimSpace(os.Getenv("BRIDGE_OS_RELEASE")); p != "" {
+		return p
+	}
+	return "/etc/os-release"
+}
 
 func (p *Probe) cpuPct(total, idle uint64) float64 {
 	s := cpuSample{total: total, idle: idle, at: p.now()}

@@ -818,6 +818,7 @@ body.modal-open .content{overflow:hidden}
 }
 .log-view .lv-err{color:var(--danger)}
 .log-view .lv-warn{color:var(--warning)}
+.log-meta{margin:8px 0 0;color:var(--muted);font-size:12px;font-family:var(--font-mono);word-break:break-all}
 .log-sources-admin{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
 .src-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:6px 0;font-size:12px}
 .src-row .src-name{font-weight:600;min-width:90px}
@@ -1093,6 +1094,7 @@ body.modal-open .content{overflow:hidden}
               <label class="chk"><input type="checkbox" id="logAuto"> 自动刷新</label>
               <button class="btn" id="logReload" type="button">刷新</button>
             </div>
+            <div class="log-meta" id="logMeta"></div>
             <pre class="log-view" id="logView">选择日志源以查看内容…</pre>
             <div id="logSourcesAdmin" hidden class="log-sources-admin"></div>
           </div>
@@ -1173,6 +1175,20 @@ body.modal-open .content{overflow:hidden}
   var fmtTime=function(ts){
     if(!ts) return '—';
     try{return new Date(ts*1000).toLocaleTimeString('zh-CN',{hour12:false})}catch(e){return '—'}
+  };
+  var fmtBytes=function(v){
+    v=Math.max(0,Number(v)||0);
+    var u=['B','KB','MB','GB'],i=0;
+    while(v>=1024&&i<3){v/=1024;i++}
+    return (i?v.toFixed(1):Math.round(v))+' '+u[i];
+  };
+  var fmtAge=function(s){
+    s=Number(s);
+    if(!isFinite(s)||s<0) return '—';
+    if(s<60) return Math.round(s)+'s 前';
+    if(s<3600) return Math.round(s/60)+'m 前';
+    if(s<86400) return Math.round(s/3600)+'h 前';
+    return Math.round(s/86400)+'d 前';
   };
   var tone=function(p){return p>=90?'bad':p>=75?'warn':''};
   var badge=function(text,t,name){
@@ -1583,7 +1599,7 @@ body.modal-open .content{overflow:hidden}
     }
   }
 
-  var timer=null,fails=0,inflight=false,spyTick=false;
+  var timer=null,fails=0,inflight=false,spyTick=false,lastActiveSec='';
   function schedule(ms){
     clearTimeout(timer);
     if(document.hidden) return;
@@ -1602,11 +1618,13 @@ body.modal-open .content{overflow:hidden}
       fails=0;
       notice.hidden=true;
       render(st);
-      // 日志/管理页按需加载（首轮拉一次来源清单）。
+      // 按当前滚动到的区块加载。页面是长滚动而非切 tab，不能用
+      // querySelector(':not([hidden])')（那永远命中第一个可见区块）。
+      // 日志由“自动刷新”开关控制，不再每 5s 无条件请求一次。
       if(ME.logs_on&&!logSources.length) loadLogSources();
-      var activeSec=(document.querySelector('section.view:not([hidden])')||{}).id;
-      if(activeSec==='logs') loadLog();
-      else if(activeSec==='sessions') loadSessions();
+      var activeSec=currentSection();
+      setActiveSection(activeSec);
+      if(activeSec==='sessions') loadSessions();
       else if(activeSec==='failures') loadFailures();
       else if(activeSec==='admin'){loadAdmin();loadAudit()}
       schedule(5000);
@@ -1638,16 +1656,33 @@ body.modal-open .content{overflow:hidden}
   }
 
   /* ---------- 术语 / 滚动位置高亮 ---------- */
-  function spy(){
-    spyTick=false;
+  // currentSection 返回视口内当前所在的区块（与 spy 的高亮逻辑一致）。
+  function currentSection(){
     var shown=sections.filter(function(s){return s.offsetParent!==null});
-    if(!shown.length) return;
+    if(!shown.length) return '';
     var y=content.scrollTop+72, cur=shown[0];
     shown.forEach(function(s){
       if(s.offsetTop-content.offsetTop<=y) cur=s;
     });
     if(content.scrollTop+content.clientHeight>=content.scrollHeight-4) cur=shown[shown.length-1];
-    var id=cur.id;
+    return cur.id;
+  }
+  // setActiveSection 只在区块变化时触发加载，避免每 5s 对离开的区块发请求。
+  function setActiveSection(id){
+    if(!id||id===lastActiveSec) return;
+    lastActiveSec=id;
+    if(id==='logs'){
+      loadLogSources();
+      if($('#logAuto')&&$('#logAuto').checked) logAuto(true);
+    }else{
+      logAuto(false);
+    }
+  }
+  function spy(){
+    spyTick=false;
+    var id=currentSection();
+    if(!id) return;
+    setActiveSection(id);
     document.querySelectorAll('.nav-link').forEach(function(a){
       var on=a.dataset.sec===id;
       a.classList.toggle('is-active',on);
@@ -2015,12 +2050,16 @@ body.modal-open .content{overflow:hidden}
       var j=await r.json();
       logSources=(j&&j.sources)||[];
       var prev=sel.value;
+      var ok=logSources.filter(function(s){return s.status==='ok'});
       sel.innerHTML=logSources.map(function(s){
-        return '<option value="'+esc(s.name)+'">'+esc(s.name)+(s.status==='missing'?' (缺失)':'')+'</option>';
+        var tail=s.status==='ok'?(' · '+fmtBytes(s.size)+' · '+fmtAge(s.age_s)):' · 缺失';
+        return '<option value="'+esc(s.name)+'">'+esc(s.name)+tail+(s.origin==='auto'?' [自动]':'')+'</option>';
       }).join('')||'<option value="">（无日志源）</option>';
-      if(prev) sel.value=prev;
-      $('#logsub').textContent=logSources.length+' 个来源';
+      if(prev&&logSources.some(function(s){return s.name===prev})) sel.value=prev;
+      else if(ok.length) sel.value=ok[0].name;
+      $('#logsub').textContent=ok.length+' / '+logSources.length+' 可用';
       renderLogSourcesAdmin();
+      if(currentSection()==='logs') loadLog();
     }catch(e){}
   }
   function renderLogSourcesAdmin(){
@@ -2028,10 +2067,12 @@ body.modal-open .content{overflow:hidden}
     if(!box||!ME.is_admin) return;
     box.innerHTML='<div class="section-bar"><span>管理日志源</span></div>'+
       logSources.map(function(s){
-        return '<div class="src-row"><span class="src-name">'+esc(s.name)+'</span>'+
+        var origin=s.origin==='auto'?'<span class="badge badge-xs badge-outline">自动发现</span>':'';
+        var detail=s.status==='ok'?'<span class="src-path">'+fmtBytes(s.size)+' · '+fmtAge(s.age_s)+'</span>':'';
+        return '<div class="src-row"><span class="src-name">'+esc(s.name)+'</span>'+origin+
           '<span class="src-path" title="'+esc(s.path)+'">'+esc(s.path)+'</span>'+
           '<span class="badge badge-xs '+(s.status==='ok'?'badge-success':'badge-danger')+'">'+
-          (s.status==='ok'?'正常':'缺失')+'</span>'+
+          (s.status==='ok'?'正常':'缺失')+'</span>'+detail+
           '<button class="btn danger mini-btn" data-delsrc="'+esc(s.name)+'" type="button">删除</button></div>';
       }).join('')+
       '<div class="src-add">'+
@@ -2041,14 +2082,24 @@ body.modal-open .content{overflow:hidden}
       '</div>';
   }
   async function loadLog(){
-    var sel=$('#logSource'), view=$('#logView');
+    var sel=$('#logSource'), view=$('#logView'), meta=$('#logMeta');
     if(!sel||!view) return;
     var src=sel.value;
-    if(!src){view.textContent='（无可用日志源）';return}
+    if(!src){view.textContent='（无可用日志源）';if(meta)meta.textContent='';return}
     var lines=$('#logLines')?$('#logLines').value:'200';
     try{
       var r=await fetch('api/logs?source='+encodeURIComponent(src)+'&lines='+lines,{cache:'no-store'});
       var j=await r.json();
+      if(meta){
+        var bits=[];
+        if(j&&j.path) bits.push(j.path);
+        if(j&&j.mtime){
+          var age=Math.floor(Date.now()/1000)-j.mtime;
+          bits.push('写入于 '+fmtTime(j.mtime)+'（'+fmtAge(age)+'）');
+        }
+        if(j&&j.ok) bits.push((j.lines||[]).length+' 行');
+        meta.textContent=bits.join(' · ');
+      }
       if(j&&j.ok){view.innerHTML=colorLog((j.lines||[]).join('\n'))||'（空文件）'}
       else{view.textContent='加载失败：'+((j&&j.error)||'HTTP '+r.status)}
     }catch(e){view.textContent='请求失败：'+(e&&e.message?e.message:'网络错误')}
@@ -2058,9 +2109,9 @@ body.modal-open .content{overflow:hidden}
     if(on) logTimer=setTimeout(function(){loadLog();logAuto(true)},5000);
   }
   if($('#logReload')){
-    $('#logReload').addEventListener('click',loadLog);
+    $('#logReload').addEventListener('click',loadLogSources);
     $('#logSource').addEventListener('change',loadLog);
-    $('#logAuto').addEventListener('change',function(e){logAuto(e.target.checked)});
+    $('#logAuto').addEventListener('change',function(e){if(e.target.checked) loadLog(); logAuto(e.target.checked)});
   }
   document.addEventListener('click',async function(e){
     var del=e.target.closest('[data-delsrc]');

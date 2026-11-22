@@ -536,7 +536,7 @@ bridge dash -procs 20 -history 90 -state ~/.local/state/bridge/dash-history.json
 该卡片与左侧导航自动隐藏；文件在但读不了或 JSON 解析失败仍会显示红色错误卡片，
 避免把真正的配置故障静默吞掉。
 
-数据全部来自执行端的 HMAC 端点（`/v1/health`、`/v1/sysinfo`、`/v1/procs`）与两个只读本地文件。唯一的写操作是"停进程"。
+数据来自执行端的 HMAC 端点（`/v1/health`、`/v1/sysinfo`、`/v1/procs`）、控制面的只读文件（趋势、会话事件、调度策略/租约、relay 控制/状态）以及配置的日志源。唯一的写操作是"停进程"。
 
 设计取舍：
 
@@ -549,6 +549,10 @@ bridge dash -procs 20 -history 90 -state ~/.local/state/bridge/dash-history.json
 7. **脱敏在产出侧做**：命令行里的密钥在离开执行端之前就被替换成 `***`。
 8. **kill 有三道闸**：自定义头（CSRF 令牌）、basic auth、服务端信号白名单。
 9. **趋势用 JSONL 而不是数据库**：追加 O(1)、崩溃最多丢一行、出问题能直接 `tail`。
+10. **日志源 = 显式配置 + 有界自动发现**：`logsources.json` 里的路径是显式白名单；启动时再从 `-state` / `-events-file` / 配置目录等根目录发现普通 `*.log`（不跟软链）。旧机器带过来的 `/home/<olduser>/…` 路径若在当前 HOME 下存在同名文件会自动回退，容器里不会出现"日志页四个来源全缺失"。
+11. **日志页标注来源与新鲜度**：下拉框和来源管理列表显示文件大小、最后写入时间与"自动发现"标记；缺失的来源仍保留，方便判断是路径配错还是对应组件没启动。
+
+容器部署时，dash 需要 rw 挂载 `~/.config/bridge`（sched/placement/logsources/audit 与宿主共享），并把 `.unified-agent`、`bridge-deploy`、`bridge-dash-live` 等日志目录只读挂入。`local` 卡片要反映宿主数据，容器还需 `--pid=host --cgroupns=host` 与只读的 `/sys/fs/cgroup` 挂载（并挂入宿主 `/etc/os-release` 供 `BRIDGE_OS_RELEASE` 使用），否则进程表只剩容器内的 dash、sched 的 cgroup 水位恒为 0、发行版显示成镜像。`deploy/docker/run-control-docker.sh` 已按这个来源清单配置。
 
 常驻用 `deploy/systemd/bridge-dash.service`（user unit）：
 

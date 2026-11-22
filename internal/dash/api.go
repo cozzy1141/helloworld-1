@@ -76,12 +76,18 @@ func (c *Collector) handleLogs(w http.ResponseWriter, r *http.Request) {
 			lines = n
 		}
 	}
-	body, err := c.cfg.LogStore.Read(src, lines)
+	body, meta, err := c.cfg.LogStore.ReadDetail(src, lines)
 	if err != nil {
-		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, map[string]any{
+			"ok": false, "error": err.Error(), "source": src,
+			"path": meta.Path, "origin": meta.Origin, "size": meta.Size, "mtime": meta.MTime,
+		})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "source": src, "lines": body})
+	writeJSON(w, map[string]any{
+		"ok": true, "source": src, "lines": body,
+		"path": meta.Path, "origin": meta.Origin, "size": meta.Size, "mtime": meta.MTime,
+	})
 }
 
 // handleLogSources 列出/管理日志源。

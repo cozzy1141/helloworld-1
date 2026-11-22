@@ -252,3 +252,17 @@ func TestSanitizeKeepsUTF8(t *testing.T) {
 		t.Fatalf("中文参数被破坏: %q", out)
 	}
 }
+
+func TestSysHonorsOSReleaseOverride(t *testing.T) {
+	dir := t.TempDir()
+	rel := filepath.Join(dir, "host-os-release")
+	if err := os.WriteFile(rel, []byte("PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRIDGE_OS_RELEASE", rel)
+	p := NewAt(filepath.Join(dir, "proc"), filepath.Join(dir, "sys"))
+	si := p.Sys("/")
+	if si.OS != "Debian GNU/Linux 12 (bookworm)" {
+		t.Fatalf("OS=%q，应读取 BRIDGE_OS_RELEASE 指定的宿主 os-release", si.OS)
+	}
+}

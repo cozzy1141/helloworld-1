@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -73,9 +74,11 @@ func cmdDash(args []string) {
 		fmt.Fprintf(os.Stderr, "加载管理员配置失败: %v\n", err)
 		os.Exit(2)
 	}
-	// 日志源：配置不存在时自动生成默认源。
+	// 日志源：配置作为显式白名单；同时从实际挂载的 state/config 目录自动发现
+	// *.log，避免容器里 HOME 与宿主路径不一致时日志页全是“缺失”。
 	home, _ := os.UserHomeDir()
-	logStore, err := dash.NewLogStore(*logsFile, home)
+	logStore, err := dash.NewLogStore(*logsFile, home,
+		logRoots(*state, *eventsFile, *leasesFile, *relayStatus, *auditFile, *logsFile)...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "加载日志源配置失败: %v\n", err)
 		os.Exit(2)
@@ -141,6 +144,9 @@ func cmdDash(args []string) {
 	if *queuePath != "" {
 		fmt.Printf("  串行闸门: %s\n", *queuePath)
 	}
+	if n, auto := logStore.Stats(); n+auto > 0 {
+		fmt.Printf("  日志源: %d 配置 · %d 自动发现\n", n, auto)
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -152,6 +158,18 @@ func cmdDash(args []string) {
 		fmt.Fprintf(os.Stderr, "服务退出: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// logRoots 把各个数据文件所在目录变成日志发现根目录；空值自动忽略。
+func logRoots(paths ...string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		out = append(out, filepath.Dir(p))
+	}
+	return out
 }
 
 // defaultDashAdminFile 返回管理员账号文件默认路径。
