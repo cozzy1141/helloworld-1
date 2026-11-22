@@ -1,7 +1,7 @@
 # codeg 残留 ACP adapter 自动回收（任务 D）
 
 日期：2026-11-22
-状态：已实现、已单测、已在实机受控验证；待启用 cron
+状态：已实现、单测/实机受控验证通过；cron 已启用（2026-11-22 12:24，每分钟）
 
 > 记录位置说明：任务要求写到 `/workspace`，但本机没有 `/workspace`（也没有 `/work`），
 > 且当前用户无 sudo。记录落在仓库 `docs/codeg-adapter-reaper.md`，与代码同版本管理。
@@ -192,10 +192,56 @@ codeg 纪元重置、策略下限。
 - 5 个真实 adapter PID（927270/927303/928330/929106/929782）全部存活；
 - `acp-conn` 线程数清理前后都是 5。
 
+### 6.4 真实 claude ACP 会话
+
+```bash
+codeg-cli run -a claude_code -w /tmp -q "Reply with exactly: REAPER_ACP_OK"
+```
+
+结果：`REAPER_ACP_OK`，exit 0，**没有再出现** `process exited with code 1` /
+`local adapter budget`。
+
+| 指标 | 运行前 | 运行中/后 | 下一分钟 cron（12:26:01） |
+|---|---:|---:|---:|
+| Headroom(150) | 399MB | 332MB | 408MB |
+| AdapterCount | 5 | 6 | 5 |
+
+这次短会话的临时 adapter 在运行结束后自行退出，12:26:01 的 cron 已回到
+5 个 adapter / 408MB，没有需要回收的残留。已存在的活跃连接
+`d7f3b502-...`（adapter PID 933789，起始 12:13:06）有 `acp-conn-d7f3b5`
+线程，cron 按活跃保留；状态文件已记录它的 `last_active`。
+
+同时执行只读的放置检查：
+
+```bash
+bridge sched why sid:reaper-check -agent claude -cwd /home/collin/bridge
+```
+
+输出 `local: headroom=397MB cli=1 adapters=5`，决策 `remote / agent`，
+拒绝列表里**没有** `local adapter budget`，说明 `adapterFits` 已恢复。
+“保留最新 1 个 adapter”的边界见第 7 节。
+
+### 6.5 cron 实跑
+
+安装后的第一轮（2026-11-22 12:24:01）：
+
+```json
+{"ts":"2026-11-22T12:24:01+08:00","event":"reap","codeg_pid":927178,
+ "scanned":17,"adapters":5,"groups":5,"active":5,"kept":5,"eligible":0,
+ "killed":0,"sigkilled":0,"skipped":0,
+ "headroom_before_mb":361,"headroom_after_mb":355,"dry_run":false}
+```
+
+5 个真实会话全部按活跃保留，0 kill；`reaper.cron.log` 无错误。
+
 ## 7. 已知限制 / 注意事项
 
 - 默认 `wrapper` scope 不杀工具子进程；如果仍有 bash/构建进程残留，先
   `-scope tree -dry-run` 评估，再切换。
+- `keep_newest=1` 会保留最新创建的 adapter。若最新 adapter 恰好是孤儿，
+  它会保留到下一个更新的 adapter 出现后才可回收；这会把“无主 adapter”
+  上限压到 1 个，但不会立刻归零。需要立即清掉时用
+  `-keep-newest 0 -dry-run` 人工确认后再执行。
 - bridge 的本地租约在 shim 存活期间不会过期，**残留 shim 会留下“假活租约”**；
   因此租约只作为日志字段（`lease=`），不能作为保护性否决。权威信号是
   `acp-conn` 线程。
