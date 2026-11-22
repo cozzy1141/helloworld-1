@@ -180,7 +180,9 @@ bridge sched why /work -agent pi                        # remote order 第一是
 ```
 
 负值表示不保留；detach grace（默认 90s）结束后槽位立刻释放，断线重连不需要
-预留位。真要大并发就把执行端的 `-max-sessions` 抬上去（需重启 serve）。
+预留位。真要大并发优先开启执行端动态容量（`BRIDGE_SESSION_MEM_MB`，默认部署已设
+300）：上限按 `当前会话数 + 空余内存/(会话占用/会话数) - 1` 实时折算，不必再手工
+抬 `-max-sessions`；未开启动态容量时才需要重启 serve 调大固定值。
 
 ### 9.2 `:18881` 的所有权：systemd 与 cron 抢端口
 

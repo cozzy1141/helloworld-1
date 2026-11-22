@@ -43,7 +43,7 @@ func cmdServe(args []string) {
 	queueWait := fs.Duration("session-queue-wait", 0, "会话槽位满时排队等待最长时间（如 2m）；0 表示不排队（env BRIDGE_SESSION_QUEUE_WAIT）")
 	sessionMem := fs.Int64("session-mem-mb", envInt64("BRIDGE_SESSION_MEM_MB", 0), "动态会话容量：单会话预估内存 MB；0 表示关闭（env BRIDGE_SESSION_MEM_MB）")
 	sessionMemReserve := fs.Int64("session-mem-reserve-mb", envInt64("BRIDGE_SESSION_MEM_RESERVE_MB", 512), "动态容量：宿主 MemAvailable 中留给其他负载的余量 MB（env BRIDGE_SESSION_MEM_RESERVE_MB）")
-	sessionMemSafety := fs.Float64("session-mem-safety", envFloat64("BRIDGE_SESSION_MEM_SAFETY", 1.3), "动态容量：单会话内存估算放大系数（env BRIDGE_SESSION_MEM_SAFETY）")
+	sessionMemSafety := fs.Float64("session-mem-safety", envFloat64("BRIDGE_SESSION_MEM_SAFETY", 1.3), "动态容量：测不到实测占用时对声明值的放大系数；实测均值不乘（env BRIDGE_SESSION_MEM_SAFETY）")
 	sessionMemWarmup := fs.Duration("session-mem-warmup", envDuration("BRIDGE_SESSION_MEM_WARMUP", 30*time.Second), "动态容量：会话启动后多久才纳入实测样本（env BRIDGE_SESSION_MEM_WARMUP）")
 	sessionMaxCeiling := fs.Int("session-max-ceiling", int(envInt64("BRIDGE_SESSION_MAX_CEILING", 256)), "动态容量的绝对安全上限；0 用默认 256，-1 表示不设公式上限（env BRIDGE_SESSION_MAX_CEILING）")
 	sessionMin := fs.Int("session-min", int(envInt64("BRIDGE_SESSION_MIN", 1)), "动态容量下限；内存再紧也至少允许的会话数（env BRIDGE_SESSION_MIN）")

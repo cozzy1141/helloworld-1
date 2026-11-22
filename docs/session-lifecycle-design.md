@@ -251,7 +251,8 @@ client detach
 ```
 
 > 注：执行端的 `max_sessions` 现在可能是按宿主/cgroup 空余内存动态折算的**有效上限**，
-> 配置的 `-max-sessions` 只作硬顶。内存紧张时新会话会先排队，余量恢复后队首自动放行。
+> 配置的 `-max-sessions` 只在内存水位未知时作为回退（动态模式不再拿它当硬顶）。
+> 内存紧张时新会话会先排队，余量恢复后队首自动放行。
 
 ### 7.1 动态会话容量：按实测占用折算（2026-11-22）
 
@@ -261,16 +262,19 @@ client detach
 ```
 余量   = min(宿主 MemAvailable, cgroup high/max - working)
 预算   = 余量 - session-mem-reserve-mb            # 给系统留的底
-每会话 = ceil(max(实测均值, session-mem-mb) * session-mem-safety)
-上限   = clamp(采样时会话数 + 预算/每会话 - 1, session-min, max-sessions)
+每会话 = 实测均值 = 成熟会话占用内存 / 成熟会话数
+         测不到实测时才退回 ceil(session-mem-mb * session-mem-safety)
+上限   = clamp(采样时会话数 + 预算/每会话 - 1, session-min, session-max-ceiling)
 ```
 
 三个刻意的选择：
 
-- **实测均值只向上生效**：新起的会话 RSS 只有几十 MB（agent 还没加载完），拿它当
-  稳态会把上限估高、下一波一起起来就撞 OOM；agent 变胖（加了 MCP、跑编译）时
-  实测会超过声明值，上限自动收紧。实测值来自 `/proc/<pid>/statm` 按会话进程组求和
-  （子孙进程也算），测不到（`-1`）就退回声明值，不会把容量算成 0。
+- **实测均值就是每会话占用，不再乘 safety**：这正是
+  `当前会话数 + 空余内存/(会话占用内存/会话数) - 1`。实际占用更瘦时上限就该更高，
+  否则空余内存充裕的执行端会被无谓地压住。新起的会话 RSS 只有几十 MB（agent 还没
+  加载完），拿它当稳态会估高，所以不足 warmup 的会话不纳入均值；实测值来自
+  `/proc/<pid>/statm` 按会话进程组求和（子孙进程也算），一个成熟样本都没有时才退回
+  `声明值×safety`，不会把容量算成 0。
 - **`-1` 是安全余量**：余量恰好够 N 个会话时只放 N-1 个。最后一个会话一加载就把
   内存顶满是 OOM 的典型触发点。
 - **用采样时的会话数**：MemAvailable 是快照，TTL 内新起的会话还没反映到余量里，
@@ -279,7 +283,7 @@ client detach
 `GET /v1/health` 的 `capacity_reason` 会把整条算式写出来，例如：
 
 ```
-2 在用 + 2488MB/400MB（实测=400MB 声明=300MB safety=1.00）− 1 余量 = 7，硬顶 12；
+2 在用 + 2488MB/400MB（实测=400MB 声明=300MB（实测均值，不乘 safety））− 1 余量 = 7，动态上限=256，固定配置=12；
 宿主余量=3000MB cgroup余量=-1MB reserve=512MB
 ```
 

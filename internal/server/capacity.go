@@ -40,7 +40,7 @@ type sessionCapacity struct {
 	Sessions      int    // 已占槽位（ACTIVE + SUSPENDED）
 	HeadroomMB    int64  // 宿主/cgroup 余量的较小值；-1 表示未知
 	BudgetMB      int64  // 扣掉 reserve 后可给新会话用的内存；-1 表示未知
-	PerSessionMB  int64  // 每会话预算（已乘 safety）
+	PerSessionMB  int64  // 每会话预算（实测均值；退回声明值时才乘 safety）
 	MeasuredMB    int64  // 单会话实测占用（-1 表示测不到）
 	MeasuredCount int    // 实测样本数（已成熟会话）
 	Reason        string // 面板/排障用的计算说明
@@ -123,8 +123,12 @@ func (s *Server) memoryInputs() capacityInputs {
 // 避免在 TTL 内把同一个 MemAvailable 重复折算成新槽位。
 //
 // 动态模式下 -max-sessions 不再当硬顶（否则用户写了 6 就永远用不到空闲内存），
-// 上限由“当前会话数 + 余量/实测每会话占用 - 1”决定，再用 -session-max-ceiling
-// 兜一个绝对安全上限。-max-sessions 只在关闭动态容量时作为固定上限。
+// 上限由用户要求的公式决定：
+//
+//	当前会话数 + 空余内存 / 平均当前会话内存占用 - 1
+//
+// 再用 -session-max-ceiling 兜一个防止公式失控的绝对上限。-max-sessions 只在
+// 关闭动态容量时作为固定上限。
 func (s *Server) capacity() sessionCapacity {
 	used := int(atomic.LoadInt64(&s.sessions))
 	cap := s.cfg.MaxSessions
@@ -146,21 +150,21 @@ func (s *Server) capacity() sessionCapacity {
 
 	in := s.memoryInputs()
 
-	// 每会话占用优先用实测均值：这正是用户要的
-	//	当前会话数 + 空余内存 / (会话占用内存 / 会话数) - 1
-	// safety 只在上式结果上留一点抖动余量。测不到成熟样本（刚启动/无会话）
-	// 时才退回声明值，避免新会话的瘦 RSS 把上限估高。
+	// 每会话占用直接取实测均值 = 会话占用内存 / 会话数。这正是用户要的公式，
+	// 实测值不再乘 safety，否则“空余内存充裕”时会被无谓地压低上限。
+	// safety 只在测不到成熟样本（刚启动/无会话）时放大声明值，给估算留余量。
 	declared := s.cfg.SessionMemMB
 	out.MeasuredMB = -1
 	out.MeasuredCount = in.MeasuredSessions
 	if in.MeasuredSessions > 0 && in.SessionRSSMB > 0 {
 		out.MeasuredMB = in.SessionRSSMB / int64(in.MeasuredSessions)
 	}
-	base := declared
+	var per int64
 	if out.MeasuredMB > 0 {
-		base = out.MeasuredMB
+		per = out.MeasuredMB
+	} else {
+		per = int64(math.Ceil(float64(declared) * s.cfg.SessionMemSafety))
 	}
-	per := int64(math.Ceil(float64(base) * s.cfg.SessionMemSafety))
 	if per <= 0 {
 		per = declared
 	}
@@ -195,13 +199,10 @@ func (s *Server) capacity() sessionCapacity {
 	// 用采样瞬间的会话数，而不是当前值：MemAvailable 是采样时的快照，
 	// 在 TTL 内新起的会话还没反映到余量里，不能重复加分。
 	//
-	// -1 是安全余量：余量恰好等于 N 个会话的预算时只再放 N-1 个，
+	// -1 是公式里的安全余量：余量恰好等于 N 个会话的预算时只再放 N-1 个，
 	// 否则最后一个会话一加载就把内存顶满（这是 OOM 的典型触发点）。
 	sampled := in.Sessions
-	limit := sampled + extra
-	if extra > 0 {
-		limit--
-	}
+	limit := sampled + extra - 1
 	if limit < s.cfg.SessionMin {
 		limit = s.cfg.SessionMin
 	}
@@ -226,10 +227,18 @@ func (s *Server) capacity() sessionCapacity {
 	if out.Ceiling > 0 {
 		ceiling = fmt.Sprintf("%d", out.Ceiling)
 	}
-	out.Reason = fmt.Sprintf("%d 在用 + %dMB/%dMB（%s 声明=%dMB safety=%.2f）− 1 余量 = %d，动态上限=%s，固定配置=%d；宿主余量=%dMB cgroup余量=%dMB reserve=%dMB",
-		sampled, budget, out.PerSessionMB, measured, declared, s.cfg.SessionMemSafety,
+	out.Reason = fmt.Sprintf("%d 在用 + %dMB/%dMB（%s 声明=%dMB%s）− 1 余量 = %d，动态上限=%s，固定配置=%d；宿主余量=%dMB cgroup余量=%dMB reserve=%dMB",
+		sampled, budget, out.PerSessionMB, measured, declared, safetyNote(out.MeasuredMB, s.cfg.SessionMemSafety),
 		limit, ceiling, cap, in.HostAvailMB, in.CgroupHeadroomMB, s.cfg.SessionMemReserveMB)
 	return out
+}
+
+// safetyNote 只在退回声明值时说明 safety；实测均值不参与放大。
+func safetyNote(measuredMB int64, safety float64) string {
+	if measuredMB > 0 {
+		return "（实测均值，不乘 safety）"
+	}
+	return fmt.Sprintf(" safety=%.2f", safety)
 }
 
 // effectiveMaxSessions 是所有准入/展示路径的唯一入口。

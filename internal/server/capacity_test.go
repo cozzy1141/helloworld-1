@@ -217,6 +217,24 @@ func TestCapacityUsesMeasuredAverageBelowDeclared(t *testing.T) {
 	}
 }
 
+// 实测均值本身就是每会话占用，不能再乘 safety：否则 safety>1（默认 1.3）时
+// 空余内存充裕的执行端仍会被压低约四分之一的上限。
+func TestCapacityMeasuredAverageIgnoresSafety(t *testing.T) {
+	s := capacityServer(Config{
+		MaxJobs: 4, MaxSessions: 20,
+		SessionMemMB: 100, SessionMemSafety: 1.3, SessionMemReserveMB: 512,
+	}, func() capacityInputs {
+		return capacityInputs{HostAvailMB: 2512, CgroupHeadroomMB: -1}
+	})
+	s.capRSS = func(int) int64 { return 60 } // 2 个会话共 60MB，即每个 30MB
+	atomic.StoreInt64(&s.sessions, 2)
+	sc := s.capacity()
+	// 2000/30=66，2+66-1=67；若乘 1.3 会变成 ceil(39)=39，上限只有 50。
+	if sc.PerSessionMB != 30 || sc.Limit != 67 {
+		t.Fatalf("实测均值不应乘 safety: %+v", sc)
+	}
+}
+
 // 公式必须有绝对安全上限，避免异常小样本把上限算到几千。
 func TestCapacityHonorsDynamicCeiling(t *testing.T) {
 	s := capacityServer(Config{
