@@ -12,6 +12,8 @@ harness/bench_matmul.py   # T4 基线：matmul / 显存带宽 / 端到端延迟
 harness/probe_assign.py   # 只读探测 /tun/m/* 分配状态，区分"认证失败 / 未授权 / 配额耗尽 / 可分配"
 harness/run_remote.py     # 远端执行：分配 -> 跑脚本 -> 回传产物 -> 释放
 harness/cred.py           # 凭证库：AES-256-GCM 逐条加密，替代明文 token.json
+harness/vault_backup.py   # 凭证库异地备份/恢复（rclone；只传密文，密钥不上云）
+harness/vault_backup_cron.sh # cron 入口：flock + umask，防止两轮备份重叠
 harness/colab_auth.py     # 把 mcp-server-colab-exec 的取 token 路径接到凭证库
 harness/scheduler.py      # 账号调度：过滤/轮转/退避（纯函数，可离线单测）
 harness/remote_runner.py  # 远端原语：给定 token 分配/执行/释放，拆产物
@@ -19,10 +21,12 @@ harness/cpu_runner.py     # 本地 CPU 执行器：真子进程 + rlimit + 进�
 harness/uploads.py        # 上传代码落盘：0700/0600、TTL + 预算 GC
 harness/admin_app.py      # 管理员后台（标准库 http.server）+ harness/admin_ui.html 单页
 docs/ADMIN.md             # 后台的使用、策略、安全边界与运维手册
+docs/BACKUP.md            # 凭证库异地备份：rclone/Drive、cron、恢复演练、密钥托管
 docs/DEPLOY.md            # 公网部署：Cloudflare tunnel + DNS + 加固清单
 harness/deploy_cf.py      # Cloudflare tunnel/ingress/DNS 幂等部署（令牌只从凭证库取）
 harness/run_lab.sh        # 一键起 后台 + tunnel
 tests/test_cred.py        # 凭证库行为测试（含"密钥/密文被动过必须失败"）
+tests/test_vault_backup.py # 备份/恢复：只传密文、先传后验、默认不覆盖、历史版本
 tests/test_uploads.py     # 上传存储：文件名/大小/权限/预算 GC
 tests/test_cpu_runner.py  # CPU 执行器：超时杀进程组/rlimit/环境隔离/产物
 tests/test_admin_extended.py # 上传/CPU 双后端/取消/产物/错误码
@@ -111,6 +115,23 @@ python3 harness/cred.py rm colab/oauth
 
 **它防什么**：仓库文件被误提交/被日志打包/被同步到云盘、备份泄漏、同机其他用户读取。
 **它不防**：能读你 home 的 root、能读进程内存的本地攻击者、键盘记录。密钥文件与仓库同机，这是「简单」的代价；要更高的门槛就把 `master.key` 挪到别处（`--key-file`）或改用口令模式（`COLAB_LAB_PASS`，密钥不落盘）。
+
+### 异地备份（Google Drive / rclone）
+
+`harness/vault_backup.py` 把 `vault.json` 的**密文**备份到 rclone 远端；本地仓库仍是唯一真源。
+Drive 不提供原子 CAS/锁，**不把它们当实时主库**——只做备份/恢复：
+
+```bash
+python3 harness/vault_backup.py backup --dry-run  # 先看会执行什么
+python3 harness/vault_backup.py backup            # 未变化时跳过；上传后下载回验 sha256
+python3 harness/vault_backup.py status            # 本地/远端/上次成功上传
+python3 harness/vault_backup.py restore --to /tmp/vault.restored.json
+python3 harness/vault_backup.py restore --in-place --force   # 灾难恢复，先留 .pre-restore
+```
+
+要点：只上传 `vault.json`，`master.key`/`.rotate.bak`/`.pre-restore` 一律拒绝；覆盖前先把
+远端旧版本归档到 `history/<UTC>/`；`rclone.conf` 必须 0600；恢复默认不覆盖，逐条解密
+校验通过才写目标。配置、cron、密钥托管与恢复演练见 [docs/BACKUP.md](docs/BACKUP.md)。
 
 ### 接进工具链
 
@@ -205,7 +226,9 @@ provider 自己写 `~/.local/state/colab-lab/bridge-executor/provider.pid`（不
 
 ```bash
 python3 -m unittest discover -s tests -v
-# 212 项（2026-11-22 审计后）：凭证库 15（密钥错/密文篡改/改名/换密钥/并发写/口令模式）
+# 242 项（2026-11-22 审计 + 备份）：凭证库 15（密钥错/密文篡改/改名/换密钥/并发写/口令模式）
+#        凭证备份 30（只传密文/拒绝密钥与明文/跳过未变化/先传后验/历史版本/
+#                  损坏远端/错误密钥/默认不覆盖/in-place 留副本/dry-run/配置权限）
 #        调度 21（退避封顶/占用/最小间隔/轮转/排序/状态持久化/坏 state 隔离）
 #        后台 32（未登录/限速/CSRF/伪造 Cookie/白名单/无账号/异常存活/打码
 #                + CSP/413/HSTS/空闲过期/滑动续期/按真实 IP 限速/审计/口令下限）

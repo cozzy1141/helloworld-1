@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""凭证库的异地备份 / 恢复：本地 vault.json 仍是唯一真源，Drive 只存密文副本。
+
+设计取向和 `cred.py` 一致 —— 小、可审计、失败关闭：
+
+* **只备份 vault.json**：`master.key`、`.rotate.bak`、`.pre-restore` 一律拒绝上传。
+  上传前还会做结构校验，防止把明文 `token.json` 误当成仓库传上去。
+* **快照后上传**：先把 vault 读成内存字节并校验 sha256，再写到 0600 临时文件交给
+  rclone。这样上传内容与记录的哈希一致，不会被并发写入换掉。
+* **先传后验**：默认把远端文件再下载回来比对 sha256；不一致就报错，不更新状态。
+* **历史版本**：覆盖前先把远端旧文件复制到 `history/<UTC 时间>/`，不依赖
+  `--backup-dir`（它属于 rclone 的 sync 选项，copyto 是否支持因版本而异）。
+* **rclone 只走 argv**：不经过 shell；子进程环境里剔除 `COLAB_LAB_PASS`；
+  `rclone.conf` 含 Drive token，权限宽于 0600 直接拒绝。
+* **恢复默认不覆盖**：默认写到 `vault.json.restored`；`--in-place` 才会替换，
+  并先留一份 `vault.json.pre-restore`（0600），且逐条解密验证通过才动手。
+
+用法::
+
+    # 一次性配置（示例，Drive 只是 rclone 的其中一种后端）
+    rclone config create gdrive drive scope=drive.file
+    rclone config create colab-lab-backup crypt remote=gdrive:colab-lab-backup
+
+    python3 harness/vault_backup.py backup
+    python3 harness/vault_backup.py backup --dry-run
+    python3 harness/vault_backup.py status
+    python3 harness/vault_backup.py restore --to /tmp/vault.restored.json
+    python3 harness/vault_backup.py restore --in-place --force
+
+远端默认 `colab-lab-backup:vault`，可用 `--remote` 或 `COLAB_LAB_BACKUP_REMOTE` 覆盖。
+`vault.json` 本身已是 AES-256-GCM；再套 rclone crypt 的作用是隐藏文件名并加一层
+（crypt 口令必须离线另存，不能和密文放同一个 Drive）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import posixpath
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from cred import PASS_ENV, VERSION, Vault, VaultError  # noqa: E402
+
+DEFAULT_REMOTE = "colab-lab-backup:vault"
+STATE_VERSION = 1
+#: 凭证库应该很小；超过这个尺寸多半是拿错文件了。
+MAX_VAULT_BYTES = 16 * 1024 * 1024
+RCLONE_TIMEOUT_S = 180.0
+
+Runner = Callable[..., subprocess.CompletedProcess]
+
+
+class BackupError(Exception):
+    """rclone 失败、远端不一致、文件不是凭证库，都抛这个。"""
+
+
+# ── 路径 ────────────────────────────────────────────────────────────────────
+
+def _config_dir() -> Path:
+    return Path(os.environ.get("COLAB_LAB_CONFIG") or (Path.home() / ".config" / "colab-lab"))
+
+
+def _state_dir() -> Path:
+    return Path(os.environ.get("COLAB_LAB_STATE") or (Path.home() / ".local" / "state" / "colab-lab"))
+
+
+def default_vault_path() -> Path:
+    return _config_dir() / "vault.json"
+
+
+def default_key_path() -> Path:
+    return _config_dir() / "master.key"
+
+
+def default_state_path() -> Path:
+    return _state_dir() / "vault-backup.json"
+
+
+def _split_remote(remote: str) -> tuple[str, str]:
+    if ":" not in remote:
+        raise BackupError(f"remote 必须是 rclone 形式 name:path：{remote!r}")
+    name, path = remote.split(":", 1)
+    name = name.strip()
+    if not name:
+        raise BackupError(f"remote 缺少名字：{remote!r}")
+    if name.startswith("-") or remote.startswith("-"):
+        raise BackupError(f"remote 不能以 - 开头（会被 rclone 当成参数）：{remote!r}")
+    path = path.strip().strip("/")
+    if path:
+        for seg in path.split("/"):
+            if seg in ("", ".", ".."):
+                raise BackupError(f"remote 路径不允许空段 / . / ..：{remote!r}")
+    return name, path
+
+
+def _join_remote(name: str, path: str) -> str:
+    return f"{name}:{path}" if path else f"{name}:"
+
+
+def remote_paths(remote: str) -> tuple[str, str, str]:
+    """返回 (远端文件, 远端目录, 历史目录)。
+
+    `name:dir` → 文件是 `name:dir/vault.json`；以 `.json` 结尾则视为完整文件路径。
+    """
+    name, path = _split_remote(remote)
+    if path.endswith(".json"):
+        parent = posixpath.dirname(path)
+        remote_file = _join_remote(name, path)
+        remote_dir = _join_remote(name, parent)
+        history = _join_remote(name, posixpath.join(parent, "history") if parent else "history")
+    else:
+        remote_file = _join_remote(name, posixpath.join(path, "vault.json") if path else "vault.json")
+        remote_dir = _join_remote(name, path)
+        history = _join_remote(name, posixpath.join(path, "history") if path else "history")
+    return remote_file, remote_dir, history
+
+
+# ── 校验 ────────────────────────────────────────────────────────────────────
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _parse_vault_bytes(data: bytes) -> dict[str, Any]:
+    """确认这是 colab-lab 的加密仓库，而不是明文 token.json 或别的 JSON。"""
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackupError("文件不是 UTF-8 JSON，拒绝上传/恢复") from exc
+    if not isinstance(doc, dict):
+        raise BackupError("文件顶层不是对象，拒绝上传/恢复")
+    if doc.get("version") != VERSION:
+        raise BackupError(f"不是 colab-lab 凭证库：version={doc.get('version')!r}")
+    if not isinstance(doc.get("kdf"), dict) or not isinstance(doc.get("entries"), dict):
+        raise BackupError("不是 colab-lab 凭证库：缺少 kdf/entries，拒绝上传/恢复")
+    for name, entry in doc["entries"].items():
+        if not isinstance(entry, dict) or "nonce" not in entry or "ct" not in entry:
+            raise BackupError(f"条目 {name} 不是加密条目（缺 nonce/ct），拒绝上传/恢复")
+    return doc
+
+
+def _reject_key_like(path: Path) -> None:
+    name = path.name.lower()
+    if (name == "master.key" or name.endswith(".key")
+            or ".rotate.bak" in name or name.endswith(".pre-restore")):
+        raise BackupError(f"拒绝把密钥/回滚文件当仓库备份：{path}（只允许 vault.json）")
+
+
+def _check_config(config: str | None) -> None:
+    """rclone.conf 里有 Drive 的 refresh_token，权限必须收紧。"""
+    if config:
+        candidate: str | None = config
+    elif os.environ.get("RCLONE_CONFIG"):
+        candidate = os.environ["RCLONE_CONFIG"]
+    else:
+        xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        default = xdg / "rclone" / "rclone.conf"
+        candidate = str(default) if default.exists() else None
+    if not candidate:
+        return
+    path = Path(candidate).expanduser()
+    if not path.exists():
+        raise BackupError(f"rclone 配置文件不存在：{path}")
+    if not path.is_file():
+        raise BackupError(f"rclone 配置不是普通文件：{path}")
+    mode = path.stat().st_mode & 0o777
+    if mode & 0o077:
+        raise BackupError(
+            f"rclone 配置权限过宽：{path} 是 {oct(mode)}，应为 0600。"
+            f"修：chmod 600 {path}"
+        )
+
+
+def _write_file_0600(path: Path, data: bytes) -> None:
+    """原子写 0600，但**不 chmod 父目录** —— 恢复目标可能在 /tmp 等共享目录。
+
+    `cred._write_secure` 会把父目录收紧到 0700，适合自己的配置目录；这里不能
+    复用它，否则 `restore --to /tmp/x.json` 会把 /tmp 改成 0700。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=str(path.parent))
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+# ── rclone ──────────────────────────────────────────────────────────────────
+
+class Rclone:
+    """只拼 argv、不经过 shell 的 rclone 包装；runner 可注入以便测试。"""
+
+    def __init__(self, binary: str = "rclone", *, config: str | None = None,
+                 timeout: float = RCLONE_TIMEOUT_S, runner: Runner | None = None,
+                 check_binary: bool = True) -> None:
+        self.binary = binary
+        self.config = str(Path(config).expanduser()) if config else None
+        self.timeout = timeout
+        self._runner = runner
+        if runner is None and check_binary and shutil.which(binary) is None:
+            raise BackupError(
+                f"找不到 rclone：{binary}。先安装 rclone，或用 --rclone 指定路径。"
+            )
+
+    def env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        # 子进程不需要仓库口令；不要把口令扩散给 rclone。
+        env.pop(PASS_ENV, None)
+        return env
+
+    def argv(self, *args: str) -> list[str]:
+        argv = [self.binary, "--ask-password=false"]
+        if self.config:
+            argv += ["--config", self.config]
+        argv += ["--log-level", "ERROR", "--retries", "3", "--low-level-retries", "5",
+                 "--timeout", "60s", "--contimeout", "10s"]
+        argv += list(args)
+        return argv
+
+    def run(self, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess:
+        argv = self.argv(*args)
+        runner = self._runner or subprocess.run
+        try:
+            cp = runner(argv, env=self.env(), capture_output=True, text=True,
+                        timeout=timeout or self.timeout)
+        except FileNotFoundError as exc:  # pragma: no cover — 正常构造时已检查
+            raise BackupError(f"找不到 rclone：{self.binary}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise BackupError(f"rclone 超时（>{timeout or self.timeout:.0f}s）：{args[0]}") from exc
+        if cp.returncode != 0:
+            detail = ((cp.stderr or "") + (cp.stdout or "")).strip()[:500]
+            raise BackupError(f"rclone {args[0]} 失败（rc={cp.returncode}）：{detail}")
+        return cp
+
+    def copyto(self, src: str, dst: str, *, timeout: float | None = None) -> None:
+        self.run("copyto", src, dst, timeout=timeout)
+
+    def stat(self, remote: str) -> dict[str, Any]:
+        cp = self.run("lsjson", "--stat", remote)
+        try:
+            value = json.loads(cp.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise BackupError(f"rclone lsjson 返回的不是 JSON：{(cp.stdout or '')[:200]}") from exc
+        if not isinstance(value, dict):
+            raise BackupError("rclone lsjson 返回的不是文件对象（remote 是否指向目录？）")
+        return value
+
+    def download(self, remote: str, dest: Path, *, timeout: float | None = None) -> None:
+        # --max-size 先把超大对象挡在磁盘外；之后还会再 stat 一次。
+        self.run("copyto", "--max-size", str(MAX_VAULT_BYTES), remote, str(dest), timeout=timeout)
+
+
+# ── 状态文件 ────────────────────────────────────────────────────────────────
+
+def _read_state(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _write_state(path: Path, value: dict[str, Any]) -> None:
+    _write_file_0600(path, json.dumps(value, indent=2, ensure_ascii=False).encode("utf-8"))
+
+
+# ── 备份 ────────────────────────────────────────────────────────────────────
+
+def _check_size(path: Path) -> None:
+    size = path.stat().st_size
+    if size > MAX_VAULT_BYTES:
+        raise BackupError(f"远端对象异常大（{size} 字节 > {MAX_VAULT_BYTES}），拒绝处理")
+
+
+def _download_sha(rc: Rclone, remote_file: str) -> str:
+    """把远端文件下载到临时位置并算 sha256；远端不存在时抛 BackupError。"""
+    fd, name = tempfile.mkstemp(prefix="colab-lab-remote-", suffix=".json")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        os.chmod(tmp, 0o600)
+        rc.download(remote_file, tmp)
+        _check_size(tmp)
+        return _sha256(tmp.read_bytes())
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _archive_current(rc: Rclone, remote_file: str, history_dir: str) -> str | None:
+    """覆盖前把远端旧版本复制到 history/<stamp>/；没有旧版本返回 None。
+
+    不依赖 rclone 的 `--backup-dir`（它属于 sync 选项，copyto 是否支持因版本而异）。
+    先 stat 再下载 + 上传；旧版本不存在是正常情况（第一次备份）。
+    """
+    try:
+        rc.stat(remote_file)
+    except BackupError:
+        return None  # 第一次备份，或远端暂不可读；主上传失败会在后面报错
+    fd, name = tempfile.mkstemp(prefix="colab-lab-prev-", suffix=".json")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        os.chmod(tmp, 0o600)
+        rc.download(remote_file, tmp)
+        _check_size(tmp)
+        tail = remote_file.rsplit("/", 1)[-1] or "vault.json"
+        dest = f"{history_dir}{tail}" if history_dir.endswith(":") else f"{history_dir}/{tail}"
+        rc.copyto(str(tmp), dest)
+        return dest
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def backup(vault_path: str | Path | None = None, *, remote: str = DEFAULT_REMOTE,
+           rclone: str = "rclone", config: str | None = None,
+           state_file: str | Path | None = None, force: bool = False,
+           verify: bool = True, dry_run: bool = False, runner: Runner | None = None,
+           timeout: float = RCLONE_TIMEOUT_S) -> dict[str, Any]:
+    """把 vault.json 的密文快照备份到远端。
+
+    返回 `{"status": "uploaded"|"unchanged"|"dry-run", ...}`。
+    默认 `force=False`：本地哈希与上次成功上传一致且远端仍一致时跳过。
+    """
+    source = Path(vault_path or default_vault_path()).expanduser().resolve()
+    if not source.exists():
+        raise BackupError(f"仓库不存在：{source}（先跑 cred.py init）")
+    if not source.is_file():
+        raise BackupError(f"仓库不是普通文件：{source}")
+    _reject_key_like(source)
+    size = source.stat().st_size
+    if size > MAX_VAULT_BYTES:
+        raise BackupError(f"仓库异常大（{size} 字节 > {MAX_VAULT_BYTES}），拒绝上传")
+
+    data = source.read_bytes()  # os.replace 是原子的；这里拿到的是完整快照
+    _parse_vault_bytes(data)
+    digest = _sha256(data)
+    remote_file, _remote_dir, history_root = remote_paths(remote)
+    state_path = Path(state_file or default_state_path()).expanduser()
+    state = _read_state(state_path)
+
+    _check_config(config)
+    rc = Rclone(rclone, config=config, timeout=timeout, runner=runner,
+                check_binary=not dry_run)
+    stamp = (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+             + f"-{time.time_ns() % 1_000_000_000:09d}")
+    history_dir = (f"{history_root}{stamp}" if history_root.endswith(":")
+                   else f"{history_root}/{stamp}")
+    plain = {"vault": str(source), "remote_file": remote_file, "size": size,
+             "sha256": digest, "history_dir": history_dir}
+
+    if dry_run:
+        tail = remote_file.rsplit("/", 1)[-1] or "vault.json"
+        return {
+            **plain, "status": "dry-run", "reason": "dry-run",
+            "argv": rc.argv("copyto", str(source), remote_file),
+            "history_argv": rc.argv("copyto", "<previous remote>", f"{history_dir}/{tail}"),
+        }
+
+    if force:
+        reason = "force"
+    elif state.get("sha256") == digest and state.get("remote_file") == remote_file:
+        # 状态文件说传过；再确认远端还在且内容一致（远端可能被删/被换）。
+        try:
+            if _download_sha(rc, remote_file) == digest:
+                return {**plain, "status": "unchanged", "reason": "state+remote match"}
+        except BackupError:
+            reason = "remote missing or unreadable"
+        else:
+            reason = "remote differs from local"
+    else:
+        reason = "local changed or never backed up"
+
+    history_file = None
+    history_error = None
+    try:
+        history_file = _archive_current(rc, remote_file, history_dir)
+    except BackupError as exc:
+        # 历史版本失败不阻止本次备份，但要在结果里可见。
+        history_error = str(exc)[:300]
+
+    fd, name = tempfile.mkstemp(prefix="colab-lab-snapshot-", suffix=".json")
+    os.close(fd)
+    snapshot = Path(name)
+    try:
+        os.chmod(snapshot, 0o600)
+        snapshot.write_bytes(data)
+        rc.copyto(str(snapshot), remote_file)
+        if verify:
+            remote_digest = _download_sha(rc, remote_file)
+            if remote_digest != digest:
+                raise BackupError(
+                    "上传后校验失败：远端 sha256 与本地不一致"
+                    f"（local={digest[:16]} remote={remote_digest[:16]}）。未更新状态。"
+                )
+    finally:
+        snapshot.unlink(missing_ok=True)
+
+    _write_state(state_path, {
+        "version": STATE_VERSION,
+        "remote": remote,
+        "remote_file": remote_file,
+        "sha256": digest,
+        "size": size,
+        "uploaded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+    return {**plain, "status": "uploaded", "reason": reason, "verified": bool(verify),
+            "history_file": history_file, "history_error": history_error}
+
+
+# ── 恢复 ────────────────────────────────────────────────────────────────────
+
+def _validate_and_decrypt(path: Path, key_path: Path) -> int:
+    """逐条解密验证；任何一条失败都抛 VaultError。返回条目数。"""
+    vault = Vault(path=path, key_path=key_path)
+    names = vault.names()
+    for name in names:
+        vault.get(name)
+    return len(names)
+
+
+def restore(*, remote: str = DEFAULT_REMOTE, vault_path: str | Path | None = None,
+            key_path: str | Path | None = None, to: str | Path | None = None,
+            in_place: bool = False, force: bool = False, decrypt_check: bool = True,
+            dry_run: bool = False, rclone: str = "rclone", config: str | None = None,
+            runner: Runner | None = None,
+            timeout: float = RCLONE_TIMEOUT_S) -> dict[str, Any]:
+    """从远端拉回 vault.json，验证后写到目标路径。
+
+    * 默认目标：`<vault>.restored`（不覆盖线上仓库）。
+    * `--in-place`：替换线上仓库，先留 `<vault>.pre-restore`。
+    * 目标已存在时必须 `force=True`。
+    """
+    live = Path(vault_path or default_vault_path()).expanduser().resolve()
+    key = Path(key_path or default_key_path()).expanduser().resolve()
+    if in_place and to:
+        raise BackupError("--to 与 --in-place 只能二选一")
+    target = (live if in_place
+              else Path(to).expanduser().resolve() if to
+              else live.with_name(live.name + ".restored"))
+    if target.exists() and not force:
+        raise BackupError(f"目标已存在：{target}（确认要覆盖请加 --force）")
+
+    remote_file, _remote_dir, _history = remote_paths(remote)
+    _check_config(config)
+    rc = Rclone(rclone, config=config, timeout=timeout, runner=runner,
+                check_binary=not dry_run)
+    if dry_run:
+        return {"status": "dry-run", "remote_file": remote_file,
+                "target": str(target), "in_place": in_place,
+                "argv": rc.argv("copyto", remote_file, "<tmp>/vault.json")}
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="colab-lab-restore-"))
+    os.chmod(tmpdir, 0o700)
+    try:
+        downloaded = tmpdir / "vault.json"
+        rc.download(remote_file, downloaded)
+        _check_size(downloaded)
+        data = downloaded.read_bytes()
+        doc = _parse_vault_bytes(data)
+        entries = len(doc["entries"])
+        validated = 0
+        if decrypt_check:
+            validated = _validate_and_decrypt(downloaded, key)
+
+        if in_place:
+            # 和 cred.py 用同一把文件锁；admin_app 正在写时会等它结束。
+            with Vault(path=live, key_path=key)._file_lock():
+                if live.exists():
+                    _write_file_0600(live.with_name(live.name + ".pre-restore"), live.read_bytes())
+                _write_file_0600(live, data)
+        else:
+            _write_file_0600(target, data)
+        return {"status": "restored", "remote_file": remote_file, "target": str(target),
+                "entries": entries, "validated": validated,
+                "in_place": in_place, "sha256": _sha256(data)}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ── 状态 ────────────────────────────────────────────────────────────────────
+
+def status(*, remote: str = DEFAULT_REMOTE, vault_path: str | Path | None = None,
+           config: str | None = None, state_file: str | Path | None = None,
+           rclone: str = "rclone", runner: Runner | None = None,
+           timeout: float = RCLONE_TIMEOUT_S) -> dict[str, Any]:
+    """本地/远端/上次备份状态；只读。"""
+    local = Path(vault_path or default_vault_path()).expanduser().resolve()
+    state_path = Path(state_file or default_state_path()).expanduser()
+    remote_file, _remote_dir, _history = remote_paths(remote)
+    _check_config(config)
+    rc = Rclone(rclone, config=config, timeout=timeout, runner=runner)
+
+    result: dict[str, Any] = {"remote": remote, "remote_file": remote_file,
+                              "state_file": str(state_path), "local": None, "remote_stat": None,
+                              "state": _read_state(state_path)}
+    if local.exists():
+        _check_size(local)
+        data = local.read_bytes()
+        result["local"] = {"path": str(local), "size": len(data), "sha256": _sha256(data),
+                          "mtime": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                 time.gmtime(local.stat().st_mtime))}
+    try:
+        stat = rc.stat(remote_file)
+        result["remote_stat"] = {"size": stat.get("Size"), "modtime": stat.get("ModTime")}
+    except BackupError as exc:
+        result["remote_stat"] = {"error": str(exc)}
+
+    state = result["state"]
+    result["in_sync"] = bool(
+        result["local"] and isinstance(state, dict)
+        and state.get("sha256") == result["local"]["sha256"]
+        and state.get("remote_file") == remote_file
+        and "error" not in (result.get("remote_stat") or {})
+    )
+    return result
+
+
+# ── CLI ─────────────────────────────────────────────────────────────────────
+
+def _human_status(value: dict[str, Any]) -> str:
+    lines = [f"remote: {value['remote_file']}"]
+    local = value.get("local")
+    lines.append(
+        f"local : {local['path']}  {local['size']} bytes  sha256 {local['sha256'][:16]}  {local['mtime']}"
+        if local else "local : 不存在"
+    )
+    remote = value.get("remote_stat") or {}
+    lines.append(
+        f"remote: {remote.get('size')} bytes  {remote.get('modtime')}"
+        if "error" not in remote else f"remote: 不可读（{remote['error'][:160]}）"
+    )
+    state = value.get("state") or {}
+    lines.append(
+        f"state : {'in sync' if value.get('in_sync') else 'stale/missing'}"
+        f"  last={state.get('uploaded_at', '?')}  sha256={str(state.get('sha256', ''))[:16]}"
+    )
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="凭证库异地备份 / 恢复（rclone）")
+    ap.add_argument("--vault", default=None, help=f"本地仓库（默认 {default_vault_path()}）")
+    ap.add_argument("--key-file", default=None, help=f"密钥文件（恢复校验用，默认 {default_key_path()}）")
+    ap.add_argument("--remote", default=os.environ.get("COLAB_LAB_BACKUP_REMOTE") or DEFAULT_REMOTE,
+                    help=f"rclone remote（默认 {DEFAULT_REMOTE}）")
+    ap.add_argument("--rclone", default=os.environ.get("RCLONE_BIN") or "rclone")
+    ap.add_argument("--config", default=None, help="rclone 配置文件（必须 0600）")
+    ap.add_argument("--state-file", default=None,
+                    help=f"备份状态文件（默认 {default_state_path()}）")
+    ap.add_argument("--timeout", type=float, default=RCLONE_TIMEOUT_S)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_backup = sub.add_parser("backup", help="把 vault.json 的密文备份到远端")
+    p_backup.add_argument("--force", action="store_true", help="即使本地未变化也上传")
+    p_backup.add_argument("--no-verify", action="store_true", help="上传后不下载回验")
+    p_backup.add_argument("--dry-run", action="store_true")
+    p_backup.add_argument("--prune-history-days", type=int, default=0,
+                          help="可选：删除历史目录中超过 N 天的旧版本（默认不删）")
+
+    p_restore = sub.add_parser("restore", help="从远端恢复")
+    p_restore.add_argument("--to", default=None, help="目标路径（默认 <vault>.restored）")
+    p_restore.add_argument("--in-place", action="store_true",
+                           help="替换线上 vault（会先留 .pre-restore）")
+    p_restore.add_argument("--force", action="store_true", help="允许覆盖已存在的目标")
+    p_restore.add_argument("--no-decrypt-check", action="store_true",
+                           help="跳过逐条解密校验（不推荐）")
+    p_restore.add_argument("--dry-run", action="store_true")
+
+    p_status = sub.add_parser("status", help="显示本地/远端/上次备份状态")
+    p_status.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "backup":
+            result = backup(args.vault, remote=args.remote, rclone=args.rclone,
+                            config=args.config, state_file=args.state_file,
+                            force=args.force, verify=not args.no_verify,
+                            dry_run=args.dry_run, timeout=args.timeout)
+            if result["status"] == "dry-run":
+                print("dry-run:", " ".join(result["argv"]))
+                print("history:", " ".join(result["history_argv"]))
+            elif result["status"] == "unchanged":
+                print(f"backup unchanged：{result['remote_file']}"
+                      f"（{result['size']} bytes，sha256 {result['sha256'][:16]}）")
+            else:
+                print(f"backup ok：{result['vault']} -> {result['remote_file']}"
+                      f"（{result['size']} bytes，sha256 {result['sha256'][:16]}，"
+                      f"verified={result['verified']}）")
+                if result.get("history_file"):
+                    print(f"history: {result['history_file']}")
+                if result.get("history_error"):
+                    print(f"警告：历史版本归档失败：{result['history_error']}", file=sys.stderr)
+            if args.prune_history_days > 0 and result["status"] != "dry-run":
+                _remote_dir, _file, history = remote_paths(args.remote)
+                rc = Rclone(args.rclone, config=args.config, timeout=args.timeout)
+                try:
+                    rc.run("delete", "--min-age", f"{args.prune_history_days}d", history)
+                    print(f"history pruned：>{args.prune_history_days} days under {history}")
+                except BackupError as exc:
+                    # 历史目录可能还不存在；清理失败不影响本次备份结果。
+                    print(f"警告：历史清理失败：{exc}", file=sys.stderr)
+            return 0
+
+        if args.cmd == "restore":
+            result = restore(remote=args.remote, vault_path=args.vault, key_path=args.key_file,
+                             to=args.to, in_place=args.in_place, force=args.force,
+                             decrypt_check=not args.no_decrypt_check, dry_run=args.dry_run,
+                             rclone=args.rclone, config=args.config, timeout=args.timeout)
+            if result["status"] == "dry-run":
+                print("dry-run:", " ".join(result["argv"]), "->", result["target"])
+            else:
+                print(f"restore ok：{result['remote_file']} -> {result['target']}"
+                      f"（{result['entries']} 条，解密校验 {result['validated']} 条）")
+            return 0
+
+        if args.cmd == "status":
+            value = status(remote=args.remote, vault_path=args.vault, config=args.config,
+                           state_file=args.state_file, rclone=args.rclone, timeout=args.timeout)
+            print(json.dumps(value, indent=2, ensure_ascii=False) if args.json else _human_status(value))
+            return 0
+    except (BackupError, VaultError, OSError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -19,6 +19,9 @@
     python3 cred.py list
     python3 cred.py doctor
     python3 cred.py rotate
+
+异地备份/恢复见 ``harness/vault_backup.py``（rclone；只上传 vault.json 的密文，
+master.key 永不上云）。
 """
 
 from __future__ import annotations

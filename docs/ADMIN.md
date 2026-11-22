@@ -220,6 +220,7 @@ CPU 任务完全不走这套策略。
 | 授权 `state 不匹配` | 授权流程超过太久或发起了两次，重新点「发起授权」 |
 | `凭据缺失` | 这个 slug 只有元数据没有 token；重走一次授权，或删除重建 |
 | 怀疑有孤儿 runtime | `python3 harness/probe_assign.py --list-only` → `entries` 应为 0 |
+| 要异地备份凭证库 | `python3 harness/vault_backup.py backup`（只传密文，密钥不上云）；配置/恢复见 [BACKUP.md](BACKUP.md) |
 
 **多账号策略**：免费号一人一次一个 runtime，多账号的意义是**故障冗余**，不是并行提速；
 GPU 仍是单 worker 串行。要并行得把 `_holders` 改成每号一个 worker，工作量和 412 风险都更高。
