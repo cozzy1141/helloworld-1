@@ -1,25 +1,41 @@
 #!/usr/bin/python3
-"""Claude transcript 双向同步：控制面 ~/.claude/projects ↔ 执行端容器 /tmp/.claude/projects.
+"""Claude transcript 双向同步：控制面 ~/.claude/projects ↔ 执行端会话 HOME.
 
-执行端 CLI 的 HOME 是容器里的 /tmp，transcript 在 /tmp/.claude/projects（容器私有，
-host 只能经 /proc/<serve-pid>/root 或 nsenter 访问）。控制面 codeg adapter 的
---resume / load_session 需要同一份 transcript，所以：
+执行端 CLI 的 HOME 由 `bridge serve -child-home` 决定（默认 /tmp，持久盘部署常
+指向 /work/.home 之类），transcript 位于 `<child-home>/.claude/projects`。控制面
+codeg adapter 的 --resume / load_session 需要同一份文件，所以：
   - 控制面 -home-collin-<x>  ↔  执行端 -work-<x>   （bridge path_map /home/collin -> /work）
   - 其它目录同名同步（-tmp-* 等）
-执行端同步通过 SSH root + `nsenter -t <serve-pid> -m rsync` 进入容器 mount namespace，
-不需要在容器里安装 rsync。
 
-由 offload-keepalive.sh 常驻；每 2s 增量 rsync。只复制更新的文件，不删除。
+两条访问路径，按 mount namespace 自动选择：
+  - 共享挂载（如 /work 从 host bind 进容器）：host 路径与 `/proc/<serve-pid>/root`
+    下的 inode 相同，直接用 **host 的 rsync**（增量），host 侧路径为
+    `/proc/<pid>/root<容器内绝对路径>`。
+  - 容器私有挂载（如 Docker 默认 tmpfs /tmp）：`/proc/<pid>/root` 只保证 host
+    的 stat/ls 可读，rsync 会沿 magic link 解析到 host 同名路径而失败；此时用
+    `nsenter -t <pid> -m` 进容器跑 BusyBox 的 find/stat/tar，只传输有变化的文件
+    （批量 tar，不依赖容器安装 rsync）。push 时用 nsenter `-S/-G` 以会话 owner
+    身份落盘，避免 root-owned transcript 让 CLI 无法追加。
+
+serve PID / child-home 不缓存到进程退出：
+  - 每 REDISCOVER_SECONDS 秒重新发现一次；
+  - 任一轮同步失败立即作废缓存并重新发现。
+发现时用锚定 regex + /proc/<pid>/cmdline 校验 argv（argv[0] 必须是 bridge、
+argv[1] 必须是 serve），避免 pgrep 误匹配命令文本里含 "bridge serve" 的
+ssh/bash；容器重建、serve 重启后都能自动跟到新 PID。
+
+由 offload-keepalive.sh 常驻；每 3s 一轮增量同步。只复制更新的文件，不删除。
 """
 import json
 import os
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 HOST = os.environ.get("BRIDGE_EXECUTOR", "root@8.219.203.228")
 LOCAL_ROOT = os.path.expanduser("~/.claude/projects")
-REMOTE_ROOT = "/tmp/.claude/projects"
 STATE = os.path.expanduser("~/.local/state/bridge")
 LOG = os.path.join(STATE, "claude-transcript-sync.log")
 SSH_BASE = [
@@ -34,8 +50,30 @@ RSYNC_BASE = [
     "-e", " ".join(SSH_BASE),
 ]
 
+DEFAULT_CHILD_HOME = "/tmp"
+REDISCOVER_SECONDS = 60
+RETRY_SECONDS = 5
+LOG_THROTTLE_SECONDS = 60
+# 锚定 argv[0] 的完整路径，避免匹配 "ssh host pgrep -f bridge serve" 这类命令文本
+PGREP_PATTERN = r"^[^ ]*/bridge[[:space:]]serve([[:space:]]|$)"
+# BusyBox find/stat 不支持 -printf；用 | 分隔，transcript 路径不含该字符
+TAR_LIST_SCRIPT = ('exec /usr/bin/find "$1" -type f '
+                   '-exec /bin/stat -c \'%s|%Y|%n\' {} +')
+# 测试目录不同步，避免把日志/临时会话到处复制
+SKIP_PREFIXES = ("-tmp-claude-offload-test", "-tmp-claude-offload-final")
 
-def log(msg):
+_last_log = {}
+
+
+def log(msg, key=None, throttle=LOG_THROTTLE_SECONDS):
+    """写日志；相同 key 的相同消息在 throttle 秒内只写一次，避免 3s 刷屏。"""
+    msg = msg.replace("\r", " ").replace("\n", " | ")
+    now = time.time()
+    k = key if key is not None else msg
+    prev = _last_log.get(k)
+    if prev is not None and prev[0] == msg and now - prev[1] < throttle:
+        return
+    _last_log[k] = (msg, now)
     try:
         if os.path.exists(LOG) and os.path.getsize(LOG) > 2 * 1024 * 1024:
             os.replace(LOG, LOG + ".1")
@@ -54,15 +92,201 @@ def ssh(args, timeout=20):
         return 1, "", str(e)
 
 
-def serve_pid():
-    # 用 [[:space:]] 避免 SSH 远端 shell 把 pattern 拆成两个词
-    rc, out, _ = ssh(["/usr/bin/pgrep", "-f", "bridge[[:space:]]serve"])
+def proc_root(pid, path):
+    """host 侧访问容器内路径：/proc/<pid>/root + 容器内绝对路径。"""
+    return "/proc/%d/root%s" % (pid, path)
+
+
+def nsenter_cmd(pid, script, *args, **kwargs):
+    """构造在目标 mount namespace 里执行的 shell 命令（host 上由 ssh 执行）。"""
+    uid = kwargs.get("uid")
+    gid = kwargs.get("gid")
+    parts = ["/usr/bin/nsenter", "-t", str(pid), "-m"]
+    if uid is not None and gid is not None:
+        parts += ["-S", str(uid), "-G", str(gid)]
+    parts += ["/bin/sh", "-c", shlex.quote(script), "sh"]
+    parts += [shlex.quote(arg) for arg in args]
+    return " ".join(parts)
+
+
+def reset_ssh_master():
+    """容器重建后旧 ControlMaster 可能挂死；重连前显式退出一次。"""
+    try:
+        subprocess.run(SSH_BASE + ["-O", "exit", HOST], capture_output=True,
+                       text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def read_argv(pid):
+    """精确读取 argv，不解析 pgrep/ps 的输出。"""
+    rc, out, _ = ssh(["tr '\\0' '\\n' < /proc/%d/cmdline" % pid], timeout=10)
     if rc != 0:
         return None
-    for line in out.splitlines():
-        line = line.strip()
-        if line.isdigit():
-            return int(line)
+    return [line for line in out.splitlines() if line]
+
+
+def is_serve_argv(argv):
+    return (bool(argv) and len(argv) >= 2
+            and os.path.basename(argv[0]) == "bridge" and argv[1] == "serve")
+
+
+def flag_value(argv, flag):
+    for i, arg in enumerate(argv):
+        if arg == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith(flag + "="):
+            return arg[len(flag) + 1:]
+    return None
+
+
+def roots_for(child_home):
+    home = (child_home or DEFAULT_CHILD_HOME).rstrip("/") or "/"
+    primary = (home + "/.claude/projects") if home != "/" else "/.claude/projects"
+    roots = [primary]
+    legacy = DEFAULT_CHILD_HOME + "/.claude/projects"
+    if primary != legacy:
+        roots.append(legacy)  # 兼容切换 child-home 之前写下的旧会话
+    return roots
+
+
+def env_roots():
+    raw = os.environ.get("BRIDGE_REMOTE_PROJECTS", "")
+    return [item for item in (x.strip() for x in raw.split(",")) if item]
+
+
+def remote_exists(pid, path):
+    rc, _, _ = ssh(["/bin/test -d %s" % shlex.quote(proc_root(pid, path))],
+                   timeout=10)
+    return rc == 0
+
+
+def same_inode(pid, path):
+    """host 同名路径与 /proc/<pid>/root 下路径是否同一 inode。
+
+    相同说明是 bind mount（host rsync 可安全读写）；不同或 host 不可见时
+    只能走 nsenter + tar，否则 rsync 会解析 magic link 落到 host 的另一个目录。
+    """
+    rc1, host_id, _ = ssh(["stat -c '%%d:%%i' %s" % shlex.quote(path)],
+                          timeout=10)
+    rc2, proc_id, _ = ssh(["stat -c '%%d:%%i' %s" %
+                           shlex.quote(proc_root(pid, path))], timeout=10)
+    return rc1 == 0 and rc2 == 0 and host_id.strip() == proc_id.strip()
+
+
+def stat_owner(path):
+    rc, out, _ = ssh(["stat -c '%%u:%%g' %s" % shlex.quote(path)], timeout=10)
+    if rc != 0:
+        return None
+    try:
+        uid, gid = out.strip().split(":")[:2]
+        return int(uid), int(gid)
+    except ValueError:
+        return None
+
+
+def remote_owner(pid, path):
+    return stat_owner(proc_root(pid, path))
+
+
+def serve_pids():
+    rc, out, _ = ssh(["/usr/bin/pgrep -f %s" % shlex.quote(PGREP_PATTERN)],
+                     timeout=10)
+    if rc != 0:
+        return []
+    return [int(x) for x in out.split() if x.isdigit()]
+
+
+def docker_pid(name):
+    fmt = "{{.State.Pid}}"
+    rc, out, _ = ssh(["docker inspect -f %s %s" %
+                      (shlex.quote(fmt), shlex.quote(name))], timeout=10)
+    if rc != 0:
+        return None
+    value = out.strip()
+    return int(value) if value.isdigit() else None
+
+
+def docker_serve_candidates():
+    """pgrep 失效时的兜底：从 docker 容器配置里找 bridge serve 及其 child-home。"""
+    rc, out, _ = ssh(["docker ps -q"], timeout=10)
+    if rc != 0:
+        return []
+    fmt = "{{.State.Pid}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}"
+    candidates = []
+    for cid in out.split():
+        rc, line, _ = ssh(["docker inspect -f %s %s" %
+                           (shlex.quote(fmt), shlex.quote(cid))], timeout=10)
+        if rc != 0:
+            continue
+        try:
+            pid_s, entry_s, cmd_s = line.strip().split("|", 2)
+            pid = int(pid_s)
+            argv = (json.loads(entry_s) or []) + (json.loads(cmd_s) or [])
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if not is_serve_argv(argv):
+            continue
+        candidates.append((pid, flag_value(argv, "-child-home")))
+    return candidates
+
+
+def discover_target():
+    """返回 {pid, child_home, roots[{path,mode}], uid, gid}；找不到返回 None。"""
+    roots_override = env_roots()
+    home_override = os.environ.get("BRIDGE_CHILD_HOME") or None
+    pid_override = os.environ.get("BRIDGE_SERVE_PID") or None
+    container = os.environ.get("BRIDGE_EXECUTOR_CONTAINER") or None
+
+    candidates = []  # (pid, child_home_hint, trusted)
+    if pid_override:
+        try:
+            candidates.append((int(pid_override), home_override, True))
+        except ValueError:
+            log("bad BRIDGE_SERVE_PID=%r" % pid_override, key="discover-env")
+    if container:
+        pid = docker_pid(container)
+        if pid is not None:
+            candidates.append((pid, home_override, True))
+    if not candidates:
+        candidates = [(pid, None, False) for pid in serve_pids()]
+    if not candidates:
+        candidates = [(pid, home, True) for pid, home in docker_serve_candidates()]
+
+    if not candidates:
+        log("no bridge serve process found on %s" % HOST, key="discover-missing")
+        return None
+
+    for pid, home_hint, trusted in candidates:
+        argv = read_argv(pid)
+        home = home_hint
+        if argv and is_serve_argv(argv):
+            home = flag_value(argv, "-child-home") or home
+            trusted = True
+        if not trusted:
+            log("pid %d is not a bridge serve process" % pid, key="discover-argv")
+            continue
+        roots = roots_override or roots_for(home)
+        existing = []
+        for root in roots:
+            if not remote_exists(pid, root):
+                continue
+            mode = "rsync" if same_inode(pid, root) else "tar"
+            existing.append({"path": root, "mode": mode})
+        if not existing:
+            log("pid %d child_home=%s: transcript root missing (%s)" %
+                (pid, home or DEFAULT_CHILD_HOME, ", ".join(roots)),
+                key="discover-root")
+            continue
+        owner = (remote_owner(pid, existing[0]["path"])
+                 or stat_owner("/proc/%d" % pid) or (0, 0))
+        return {
+            "pid": pid,
+            "child_home": home or DEFAULT_CHILD_HOME,
+            "roots": existing,
+            "uid": owner[0],
+            "gid": owner[1],
+        }
     return None
 
 
@@ -78,52 +302,259 @@ def lmap(name):  # 执行端项目目录名 -> 控制面
     return name
 
 
-def remote_dirs(sp):
-    rc, out, err = ssh([
-        "/usr/bin/nsenter", "-t", str(sp), "-m", "/bin/ls", "-1", REMOTE_ROOT,
-    ])
+def remote_dirs(pid, root):
+    cmd = nsenter_cmd(pid, 'exec /bin/ls -1 "$1"', root)
+    rc, out, err = ssh([cmd], timeout=20)
     if rc != 0:
-        log("list remote failed: %s" % err.strip()[:200])
-        return []
-    return [x.strip() for x in out.splitlines() if x.strip() and not x.startswith(".")]
+        log("list %s failed: %s" % (root, err.strip()[:200]), key="list")
+        return None
+    return [x for x in out.splitlines() if x and not x.startswith(".")]
 
 
-def push(local_name, remote_name, sp):
-    src = os.path.join(LOCAL_ROOT, local_name) + "/"
-    dst = "%s:%s/%s/" % (HOST, REMOTE_ROOT, remote_name)
-    cmd = RSYNC_BASE + [
-        "--chown=runner:runner",
-        "--rsync-path=/usr/bin/nsenter -t %d -m /usr/bin/rsync" % sp,
-        src, dst,
-    ]
+def remote_recent_dirs(pid, root, minutes=30):
+    script = ('exec /usr/bin/find "$1" -mindepth 1 -maxdepth 1 -type d '
+              '-mmin -%d -print' % minutes)
+    rc, out, err = ssh([nsenter_cmd(pid, script, root)], timeout=20)
+    if rc != 0:
+        log("find recent %s failed: %s" % (root, (err or out).strip()[:200]),
+            key="find")
+        return None
+    return {os.path.basename(x.rstrip("/")) for x in out.splitlines() if x.strip()}
+
+
+def safe_rel(rel):
+    return bool(rel) and not rel.startswith("/") and ".." not in rel.split("/")
+
+
+def run_pipeline(producer, consumer, stdin_path=None, timeout=180):
+    """producer stdout -> consumer stdin；stderr 落临时文件，避免管道死锁。"""
+    err1 = tempfile.TemporaryFile()
+    err2 = tempfile.TemporaryFile()
+    fin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-        if r.returncode != 0:
-            log("push %s -> %s failed: %s" % (local_name, remote_name,
-                                              (r.stderr or r.stdout).strip()[:200]))
-    except Exception as e:
-        log("push %s -> %s exc: %s" % (local_name, remote_name, e))
+        p1 = subprocess.Popen(producer, stdin=fin, stdout=subprocess.PIPE,
+                              stderr=err1)
+        p2 = subprocess.Popen(consumer, stdin=p1.stdout,
+                              stdout=subprocess.DEVNULL, stderr=err2)
+        p1.stdout.close()
+        try:
+            rc2 = p2.wait(timeout=timeout)
+            rc1 = p1.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p1.kill()
+            p2.kill()
+            p1.wait()
+            p2.wait()
+            return False, "timeout"
+    finally:
+        if stdin_path:
+            fin.close()
+        err1.seek(0)
+        err2.seek(0)
+        err = (err1.read() + err2.read()).decode("utf-8", "replace").strip()
+        err1.close()
+        err2.close()
+    if rc1 != 0 or rc2 != 0:
+        return False, ("producer=%s consumer=%s %s" % (rc1, rc2, err))[:400]
+    return True, ""
 
 
-def pull(remote_name, local_name, sp):
-    src = "%s:%s/%s/" % (HOST, REMOTE_ROOT, remote_name)
+def tar_remote_files(pid, base, missing_ok=False):
+    """返回 {相对路径: (size, mtime_seconds)}；失败返回 None。"""
+    rc, out, err = ssh([nsenter_cmd(pid, TAR_LIST_SCRIPT, base)], timeout=30)
+    if rc != 0:
+        if missing_ok and "No such file" in err:
+            return {}
+        log("tar list %s failed: %s" % (base, (err or out).strip()[:200]),
+            key="tar-list")
+        return None
+    prefix = base.rstrip("/") + "/"
+    files = {}
+    for line in out.splitlines():
+        parts = line.split("|", 2)
+        if len(parts) != 3:
+            continue
+        size_s, mtime_s, path = parts
+        try:
+            size, mtime = int(size_s), int(mtime_s)
+        except ValueError:
+            continue
+        if not path.startswith(prefix):
+            continue
+        rel = path[len(prefix):]
+        if safe_rel(rel):
+            files[rel] = (size, mtime)
+    return files
+
+
+def rsync_pull(pid, root, remote_name, local_name):
+    src = "%s:%s/%s/" % (HOST, proc_root(pid, root), remote_name)
     dst = os.path.join(LOCAL_ROOT, local_name) + "/"
     os.makedirs(dst, exist_ok=True)
-    cmd = RSYNC_BASE + [
-        "--chown=collin:collin",
-        "--rsync-path=/usr/bin/nsenter -t %d -m /usr/bin/rsync" % sp,
-        src, dst,
-    ]
+    cmd = RSYNC_BASE + ["--chown=collin:collin", src, dst]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+                           stdin=subprocess.DEVNULL)
         if r.returncode != 0:
-            log("pull %s -> %s failed: %s" % (remote_name, local_name,
-                                              (r.stderr or r.stdout).strip()[:200]))
+            log("pull %s/%s -> %s failed: %s" %
+                (root, remote_name, local_name,
+                 (r.stderr or r.stdout).strip()[:200]), key="pull")
+            return False
     except Exception as e:
-        log("pull %s -> %s exc: %s" % (remote_name, local_name, e))
+        log("pull %s/%s -> %s exc: %s" % (root, remote_name, local_name, e),
+            key="pull-exc")
+        return False
+    return True
 
 
-RECENT_SECONDS = 30 * 60
+def tar_pull(pid, root, remote_name, local_name):
+    base = root.rstrip("/") + "/" + remote_name
+    local_dir = os.path.join(LOCAL_ROOT, local_name)
+    os.makedirs(local_dir, exist_ok=True)
+    remote_files = tar_remote_files(pid, base)
+    if remote_files is None:
+        return False
+    changed = []
+    for rel, (size, mtime) in remote_files.items():
+        try:
+            st = os.stat(os.path.join(local_dir, rel))
+        except OSError:
+            changed.append(rel)
+            continue
+        if st.st_size != size or int(st.st_mtime) != mtime:
+            changed.append(rel)
+    if not changed:
+        return True
+    changed.sort()
+    listfile = tempfile.NamedTemporaryFile("w", delete=False)
+    try:
+        listfile.write("\n".join(changed) + "\n")
+        listfile.close()
+        producer = SSH_BASE + [HOST, nsenter_cmd(
+            pid, 'exec /bin/tar -C "$1" -cf - -T -', base)]
+        consumer = ["/bin/tar", "-x", "-o", "-C", local_dir]
+        ok, err = run_pipeline(producer, consumer, stdin_path=listfile.name)
+    finally:
+        try:
+            listfile.close()
+        except Exception:
+            pass
+        try:
+            os.unlink(listfile.name)
+        except OSError:
+            pass
+    if not ok:
+        log("tar pull %s -> %s failed: %s" % (base, local_name, err),
+            key="tar-pull")
+        return False
+    return True
+
+
+def pull(pid, root, mode, remote_name, local_name):
+    if mode == "tar":
+        return tar_pull(pid, root, remote_name, local_name)
+    return rsync_pull(pid, root, remote_name, local_name)
+
+
+def ensure_remote_dir(pid, root, remote_dir, uid, gid):
+    path = proc_root(pid, root).rstrip("/") + "/" + remote_dir.strip("/")
+    rc, _, err = ssh(["mkdir -p %s" % shlex.quote(path)], timeout=10)
+    if rc != 0:
+        log("mkdir %s failed: %s" % (path, err.strip()[:200]), key="mkdir")
+        return False
+    rc, _, err = ssh(["chown %d:%d %s" % (uid, gid, shlex.quote(path))],
+                     timeout=10)
+    if rc != 0:
+        log("chown %s failed: %s" % (path, err.strip()[:200]), key="chown")
+        return False
+    return True
+
+
+def rsync_push(pid, root, remote_dir, local_path, uid, gid, contents=False):
+    if not ensure_remote_dir(pid, root, remote_dir, uid, gid):
+        return False
+    src = local_path + "/" if contents else local_path
+    dst = "%s:%s/%s/" % (HOST, proc_root(pid, root), remote_dir)
+    cmd = RSYNC_BASE + ["--chown=%d:%d" % (uid, gid), src, dst]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
+                           stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            log("push %s -> %s/%s failed: %s" %
+                (local_path, root, remote_dir,
+                 (r.stderr or r.stdout).strip()[:200]), key="push")
+            return False
+    except Exception as e:
+        log("push %s -> %s/%s exc: %s" % (local_path, root, remote_dir, e),
+            key="push-exc")
+        return False
+    return True
+
+
+def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False):
+    remote_base = root.rstrip("/") + "/" + remote_dir.strip("/")
+    if contents:
+        local_base = local_path
+        rels = []
+        for dirpath, _dirnames, filenames in os.walk(local_base):
+            for fn in filenames:
+                rels.append(os.path.relpath(os.path.join(dirpath, fn), local_base))
+    else:
+        local_base = os.path.dirname(local_path)
+        rels = [os.path.basename(local_path)]
+    rels = [rel for rel in rels if safe_rel(rel)]
+    if not rels:
+        return True
+    remote_files = tar_remote_files(pid, remote_base, missing_ok=True) or {}
+    changed = []
+    for rel in rels:
+        try:
+            st = os.stat(os.path.join(local_base, rel))
+        except OSError:
+            continue
+        known = remote_files.get(rel)
+        # 与 rsync --update 一致：只推比远端新的文件，避免覆盖执行端正在
+        # 追加的新 transcript（resume 前控制面可能比执行端慢一拍）。
+        if known is None or int(st.st_mtime) > known[1]:
+            changed.append(rel)
+    if not changed:
+        return True
+    changed.sort()
+    mk = nsenter_cmd(pid, '/bin/mkdir -p "$1"', remote_base, uid=uid, gid=gid)
+    rc, _, err = ssh([mk], timeout=10)
+    if rc != 0:
+        log("tar mkdir %s failed: %s" % (remote_base, err.strip()[:200]),
+            key="tar-mkdir")
+        return False
+    listfile = tempfile.NamedTemporaryFile("w", delete=False)
+    try:
+        listfile.write("\n".join(changed) + "\n")
+        listfile.close()
+        producer = ["/bin/tar", "-C", local_base, "-cf", "-", "-T", listfile.name]
+        consumer = SSH_BASE + [HOST, nsenter_cmd(
+            pid, 'exec /bin/tar -C "$1" -x -o -f -', remote_base,
+            uid=uid, gid=gid)]
+        ok, err = run_pipeline(producer, consumer)
+    finally:
+        try:
+            listfile.close()
+        except Exception:
+            pass
+        try:
+            os.unlink(listfile.name)
+        except OSError:
+            pass
+    if not ok:
+        log("tar push %s -> %s failed: %s" % (local_path, remote_base, err),
+            key="tar-push")
+        return False
+    return True
+
+
+def push(pid, root, mode, remote_dir, local_path, uid, gid, contents=False):
+    if mode == "tar":
+        return tar_push(pid, root, remote_dir, local_path, uid, gid, contents)
+    return rsync_push(pid, root, remote_dir, local_path, uid, gid, contents)
 
 
 def encode_cwd(cwd):
@@ -168,138 +599,127 @@ def push_session(sid, cwd):
     if not os.path.isfile(path):
         found = find_session_file(sid)
         if not found:
-            log("push-session %s: no local transcript" % sid)
+            log("push-session %s: no local transcript" % sid, key="push-session")
             return 1
         ctrl_dir, path = found
-    sp = serve_pid()
-    if sp is None:
-        log("push-session %s: serve pid not found" % sid)
+    target = discover_target()
+    if target is None:
+        log("push-session %s: serve target not found" % sid, key="push-session")
         return 1
+    pid = target["pid"]
+    entry = target["roots"][0]
     remote_dir = encode_cwd(remote_cwd_for(cwd))
-    dst = "%s:%s/%s/" % (HOST, REMOTE_ROOT, remote_dir)
-    cmd = RSYNC_BASE + [
-        "--chown=runner:runner",
-        "--rsync-path=/usr/bin/nsenter -t %d -m /usr/bin/rsync" % sp,
-        path, dst,
-    ]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
-        if r.returncode != 0:
-            log("push-session %s -> %s failed: %s" % (sid, remote_dir,
-                                                      (r.stderr or r.stdout).strip()[:200]))
-            return 1
-    except Exception as e:
-        log("push-session %s -> %s exc: %s" % (sid, remote_dir, e))
+    if not push(pid, entry["path"], entry["mode"], remote_dir, path,
+                target["uid"], target["gid"]):
         return 1
     sub = os.path.join(LOCAL_ROOT, ctrl_dir, sid)
     if os.path.isdir(sub):
-        cmd = RSYNC_BASE + [
-            "--chown=runner:runner",
-            "--rsync-path=/usr/bin/nsenter -t %d -m /usr/bin/rsync" % sp,
-            sub + "/", dst + sid + "/",
-        ]
-        try:
-            subprocess.run(cmd, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
-        except Exception as e:
-            log("push-session %s subdir exc: %s" % (sid, e))
-    log("push-session %s -> %s ok" % (sid, remote_dir))
+        push(pid, entry["path"], entry["mode"], remote_dir + "/" + sid, sub,
+             target["uid"], target["gid"], contents=True)
+    log("push-session %s -> %s ok (mode=%s)" %
+        (sid, remote_dir, entry["mode"]), key="push-session")
     return 0
-# 测试目录不同步，避免把日志/临时会话到处复制
-SKIP_PREFIXES = ("-tmp-claude-offload-test", "-tmp-claude-offload-final")
 
 
-def recent_files(root, cutoff):
-    out = []
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for fn in filenames:
-            p = os.path.join(dirpath, fn)
-            try:
-                if os.stat(p).st_mtime >= cutoff:
-                    out.append(os.path.relpath(p, root))
-            except OSError:
-                pass
-    return out
-
-
-def push_recent(local_name, remote_name, sp):
-    root = os.path.join(LOCAL_ROOT, local_name)
-    files = recent_files(root, time.time() - RECENT_SECONDS)
-    if not files:
-        return
-    src = root + "/"
-    dst = "%s:%s/%s/" % (HOST, REMOTE_ROOT, remote_name)
-    cmd = RSYNC_BASE + [
-        "--chown=runner:runner",
-        "--rsync-path=/usr/bin/nsenter -t %d -m /usr/bin/rsync" % sp,
-        "--files-from=-", src, dst,
-    ]
-    try:
-        r = subprocess.run(cmd, input="\n".join(files) + "\n",
-                           capture_output=True, text=True, timeout=120)
-        if r.returncode != 0:
-            log("push %s (%d files) -> %s failed: %s" %
-                (local_name, len(files), remote_name,
-                 (r.stderr or r.stdout).strip()[:200]))
-    except Exception as e:
-        log("push %s -> %s exc: %s" % (local_name, remote_name, e))
-
-
-def remote_recent_dirs(sp):
-    rc, out, err = ssh([
-        "/usr/bin/nsenter", "-t", str(sp), "-m", "/usr/bin/find", REMOTE_ROOT,
-        "-mindepth", "1", "-maxdepth", "1", "-type", "d",
-        "-mmin", "-30", "-printf", "%f\n",
-    ], timeout=20)
-    if rc != 0:
-        log("find recent remote failed: %s" % (err or out).strip()[:200])
-        return set()
-    return {x.strip() for x in out.splitlines() if x.strip()}
-
-
-def cycle(sp):
+def cycle(target):
     if not os.path.isdir(LOCAL_ROOT):
-        return
-    local = [x for x in os.listdir(LOCAL_ROOT)
-             if os.path.isdir(os.path.join(LOCAL_ROOT, x)) and not x.startswith(".")]
-    # 执行端 -> 控制面：-work-* 永远同步（resume 的关键），-tmp-* 只同步最近活跃的
-    recent = remote_recent_dirs(sp)
-    for name in remote_dirs(sp):
-        if name.startswith(SKIP_PREFIXES):
+        return True
+    pid = target["pid"]
+    ok = True
+    recent = set()
+    for entry in target["roots"]:
+        found = remote_recent_dirs(pid, entry["path"])
+        if found is None:
+            ok = False
+        else:
+            recent |= found
+    seen = set()
+    for entry in target["roots"]:
+        root, mode = entry["path"], entry["mode"]
+        names = remote_dirs(pid, root)
+        if names is None:
+            ok = False
             continue
-        if not (name.startswith("-work") or name in recent):
-            continue
-        primary = lmap(name)
-        pull(name, primary, sp)
-        if primary != name:
-            # codeg adapter 的 bg-watch 使用远端 cwd 编码（-work-*），本地也留一份
-            pull(name, name, sp)
+        for name in names:
+            if name in (".", "..") or "/" in name:
+                continue
+            if name.startswith(SKIP_PREFIXES) or name in seen:
+                continue
+            # 执行端 -> 控制面：-work-* 永远同步（resume 的关键），-tmp-* 只同步最近活跃的
+            if not (name.startswith("-work") or name in recent):
+                continue
+            seen.add(name)
+            primary = lmap(name)
+            if not pull(pid, root, mode, name, primary):
+                ok = False
+            if primary != name:
+                # codeg adapter 的 bg-watch 使用远端 cwd 编码（-work-*），本地也留一份
+                if not pull(pid, root, mode, name, name):
+                    ok = False
     # 控制面 -> 执行端不再批量推：resume 前由 wrapper 调 `push-session <sid> <cwd>`。
-    # 只保留最近文件推送函数供手工/后续使用，不在守护循环里跑。
+    return ok
 
 
 def main():
     os.makedirs(STATE, exist_ok=True)
-    if len(sys.argv) >= 2 and sys.argv[1] == "push-session":
-        if len(sys.argv) < 4:
-            sys.stderr.write("usage: claude-transcript-sync push-session <session-id> <cwd>\n")
+    args = sys.argv[1:]
+    if args and args[0] == "push-session":
+        if len(args) < 3:
+            sys.stderr.write(
+                "usage: claude-transcript-sync push-session <session-id> <cwd>\n")
             return 2
-        return push_session(sys.argv[2], sys.argv[3])
+        return push_session(args[1], args[2])
+    if args and args[0] in ("--discover", "--check", "--once"):
+        target = discover_target()
+        print(json.dumps(target, ensure_ascii=False))
+        if target is None:
+            return 1
+        if args[0] == "--discover":
+            return 0
+        return 0 if cycle(target) else 1
+
     log("start pid=%d host=%s" % (os.getpid(), HOST))
-    sp = None
+    target = None
+    discovered_at = 0.0
+    discover_failures = 0
     while True:
-        if sp is None:
-            sp = serve_pid()
-            if sp is None:
-                log("serve pid not found; retry")
-                time.sleep(5)
+        now = time.time()
+        if target is None or now - discovered_at >= REDISCOVER_SECONDS:
+            new_target = discover_target()
+            discovered_at = now
+            if new_target is None:
+                target = None
+                discover_failures += 1
+                if discover_failures >= 2:
+                    # 连续失败常见于容器重建后旧 mux/旧 PID 挂死；断开重连
+                    log("resetting stale ssh control master", key="mux-reset")
+                    reset_ssh_master()
+                    discover_failures = 0
+                log("serve target not available on %s; retry in %ds" %
+                    (HOST, RETRY_SECONDS), key="target-missing")
+                time.sleep(RETRY_SECONDS)
                 continue
-            log("serve pid=%d" % sp)
+            discover_failures = 0
+            if new_target != target:
+                log("target pid=%d child_home=%s roots=%s uid=%d gid=%d" %
+                    (new_target["pid"], new_target["child_home"],
+                     ",".join("%s(%s)" % (r["path"], r["mode"])
+                              for r in new_target["roots"]),
+                     new_target["uid"], new_target["gid"]), key="target")
+            target = new_target
         try:
-            cycle(sp)
+            ok = cycle(target)
         except Exception as e:
-            log("cycle error: %s: %s" % (type(e).__name__, e))
+            log("cycle error: %s: %s" % (type(e).__name__, e), key="cycle-exc")
+            ok = False
+        if not ok:
+            # PID/容器可能已变：下一轮立即重新发现，而不是继续撞旧 PID
+            log("cycle incomplete; rediscovering", key="cycle-incomplete")
+            target = None
+            time.sleep(1)
+            continue
         time.sleep(3)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

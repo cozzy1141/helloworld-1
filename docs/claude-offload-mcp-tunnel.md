@@ -72,7 +72,7 @@ codeg (控制面)
 | 控制面 | `~/.local/bin/codeg-mcp-relay`（仓库 `deploy/codeg-mcp-relay.py`） | 127.0.0.1:18990，读一行 JSON 头（secret+args，及客户端 cwd/home），白名单校验后拉起 aggregator，双向搬运 stdio；token 日志脱敏 |
 | 控制面 | `~/.local/bin/codeg-mcp-workspace`（仓库 `deploy/codeg-mcp-workspace.py`） | MCP aggregator：代理真 codeg-mcp，合并 `workspace_*` 工具；路径翻译/同步 |
 | 控制面 | `~/.local/state/bridge/mcp-relay.secret` (0600) | relay 共享密钥 |
-| 控制面 | `deploy/claude-transcript-sync.py` → `~/.local/bin/claude-transcript-sync` | 控制面 `~/.claude/projects` ↔ 执行端 `/tmp/.claude/projects` 双向增量同步；`push-session` 供 resume 前定向推送 |
+| 控制面 | `deploy/claude-transcript-sync.py` → `~/.local/bin/claude-transcript-sync` | 控制面 `~/.claude/projects` ↔ 执行端 `<child-home>/.claude/projects`（默认 `/tmp`，本部署为 `/work/.home`）双向增量同步；经 `/proc/<serve-pid>/root` 用 host rsync（共享挂载）或 nsenter+tar（容器私有挂载）访问容器，`push-session` 供 resume 前定向推送 |
 | 控制面 | `deploy/exec-path-mirror.sh` | 在 serve 的 mount namespace 里把执行端工作区 bind 到 `/home/collin`，解决绝对路径不一致 |
 | 控制面 | `deploy/offload-keepalive.sh` + cron 每分钟 | 拉起/守护 relay、SSH -R、transcript sync、执行端路径镜像；进程在 `cron.service`，不受 codeg 重启影响 |
 | 控制面 | SSH `-R 127.0.0.1:18991:127.0.0.1:18990 root@8.219.203.228` | 执行端 18991 → 控制面 18990 |
@@ -284,6 +284,8 @@ mount --bind /work /home/collin
   如果同步关闭/失败，控制面不一定立刻看到。
 - transcript 同步只维护 `-work-*` 与最近 30 分钟的 `-tmp-*` 目录；更早的临时会话
   不会自动带回。
+- transcript 同步的远端根目录跟随 `bridge serve -child-home`，改 child-home 后
+  无需改脚本；serve/容器重建后最多 60s 自动重新发现。
 
 ---
 
@@ -336,15 +338,21 @@ bridge 的语义是“client detach ≠ kill 进程”：执行端的 CLI 进程
 
 `deploy/claude-transcript-sync.py`（keepalive 常驻，每 3s 一轮）：
 
-- 执行端 → 控制面：把 `/tmp/.claude/projects/-work-*` 拉回
+- 执行端 → 控制面：把 `<child-home>/.claude/projects/-work-*` 拉回
   `~/.claude/projects/-home-collin-*`（同时保留 `-work-*` 副本），
   以及最近 30 分钟活跃的 `-tmp-*`；
 - 控制面 → 执行端：不再批量推送，避免 12MB 级活跃文件反复搬运；
   只在新 CLI `--resume` 前由 `push-session <sid> <cwd>` 定向推该会话；
 - 映射：`/home/collin/<x>` ↔ `/work/<x>`，目录名编码
   `-home-collin-bridge` ↔ `-work-bridge`；
-- 执行端访问经 `ssh root@... nsenter -t <serve-pid> -m rsync`，不需要在
-  执行端安装 rsync。
+- 远端根目录跟随 `bridge serve -child-home`（默认 `/tmp`，本部署是
+  `/work/.home`），不再硬编码 `/tmp`；
+- 执行端访问：共享挂载（如 `/work` bind mount）经 host 侧
+  `/proc/<serve-pid>/root/...` 直接走 host rsync（增量）；容器私有挂载
+  （如 Docker tmpfs `/tmp`）经 `nsenter -t <pid> -m` + BusyBox
+  `find/stat/tar` 只传变更文件。两种方式都不要求容器安装 rsync；
+- serve PID / child-home 每 60s 或任一轮同步失败时重新发现，并用
+  `/proc/<pid>/cmdline` 校验 `bridge serve` argv；容器重建后自动跟上。
 
 恢复链路：
 
@@ -370,10 +378,13 @@ tail ~/.local/state/bridge/claude-transcript-sync.log
 # 手动推一个会话
 ~/.local/bin/claude-transcript-sync push-session <sid> /home/collin/bridge
 
-# 执行端：确认 transcript 存在
+# 目标（serve PID / child-home / 远端根目录）
+~/.local/bin/claude-transcript-sync --discover
+
+# 执行端：确认 transcript 存在（路径跟随 -child-home）
 ssh root@8.219.203.228 \
-  'SP=$(pgrep -f "bridge[[:space:]]serve"|head -1);
-   nsenter -t $SP -m ls -l /tmp/.claude/projects/-work-bridge/<sid>.jsonl'
+  'SP=$(pgrep -f "^[^ ]*/bridge[[:space:]]serve"|head -1);
+   ls -l /proc/$SP/root/work/.home/.claude/projects/-work-bridge/<sid>.jsonl'
 
 # 调度日志：push + remote 决策
 grep -E 'WRAP-TRANSCRIPT-PUSH-OK|WRAP-DECISION|SHIM-IN.*--resume' \
