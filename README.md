@@ -24,6 +24,7 @@ harness/executor_lease.py # Colab CPU 执行端租约：分配/保活/bootstrap/
 harness/artifacts-colab.json # 远端工件清单：URL + sha256 + 安装目标（内容寻址缓存）
 harness/bridge_executor.py # GPU provider：把一个 Colab runtime 常驻挂成 bridge 执行端
 docs/RUNTIME-LIFECYCLE-2026-11-22.md # 预检/容量/密钥/工作区/清理的现状与路线
+docs/SESSION-PERSISTENCE-2026-11-23.md # 会话持久化：codeg/Colab pi/admin/租约四层与故障矩阵
 docs/ADMIN.md             # 后台的使用、策略、安全边界与运维手册
 docs/LOGGING.md           # 结构化日志：字段、脱敏、轮转、任务日志与查询
 docs/BACKUP.md            # 凭证库异地备份：rclone/Drive、cron、恢复演练、密钥托管
