@@ -94,20 +94,26 @@ SESSION-PULL-SKIP remote file not found: /tmp/.pi/agent/sessions/--work-bridge--
 - 回滚：`install -m 0755 ~/.local/bin/bridge.bak-sessionfix-20261123-0224 ~/.local/bin/bridge`
   并重启 admin
 
-### 2.5 本机快照备份（已落地）
+### 2.5 会话快照备份（已落地）
 
 `harness/session_backup_cron.sh`，cron 每 30 分钟跑一次：
 
+- **先拉 Colab**：lease 为 `active` 时，`bridge exec -backend colab` 把
+  `/tmp/.pi/agent/sessions` 打包拉回，`rsync --update` 合并进本地
+  `~/.pi/agent/sessions`（本地更新时不覆盖），并单独留
+  `pi-colab-sessions.tar.gz`。这是 Colab 会话在 runtime 被回收前最后的兜底
 - `~/.claude/projects`、`~/.pi/agent/sessions` 用
   `rsync -a --delete --link-dest=<上一份>` 做硬链接快照：未变化的文件不占额外
   空间；实测首份约 531 MB（apparent），第二份实际增量约 **5.5 MB**
 - `codeg.db` 用 Python `sqlite3.Connection.backup()`（WAL 下也保证事务一致；
   本机没有 `sqlite3` CLI）
 - 保留 24 份（`COLAB_LAB_SESSION_BACKUP_KEEP`），`latest` 符号链接指向最近一份
-- 单份目录 0700、文件保留原 0600；只含路径/大小/哈希的 `MANIFEST.txt`
+- 单份目录 0700、文件保留原 0600；`MANIFEST.txt` 含 codeg.db
+  与 Colab tar 的 sha256/大小
 - 回测：第二份硬链接 inode 相同（link count=2）、`pragma integrity_check=ok`、
-  `conversation` 349 行、保留策略只删旧份且不删 `latest`
-- 边界：这是**本机**快照，防误删/坏库，不防磁盘故障；异地备份仍待做
+  `conversation` 349 行、保留策略只删旧份且不删 `latest`；Colab 拉取实测
+  4 个文件、合并后 `pi-sessions` 241 个文件；5 份快照实际磁盘 555 MB
+- 边界：本机快照防误删/坏库/Colab 回收，不防磁盘故障；异地备份仍待做
 
 ## 3. admin 登录会话
 

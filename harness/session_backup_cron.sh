@@ -37,7 +37,30 @@ out="$root/$ts"
 mkdir -p "$out"; chmod 700 "$out"
 prev="$root/latest"
 
-# —— 1) 硬链接增量快照 ——
+# —— 1) Colab 上的 pi 会话：先拉回本地扁平目录 ——
+# 执行端显式 PI_CODING_AGENT_SESSION_DIR 时 pi 写扁平文件，控制面默认没有副本；
+# runtime 被回收就彻底丢。lease 不 active 就跳过；合并用 --update（本地更新时
+# 不覆盖），拉到的内容随后一并进本轮快照。
+bridge_bin="${BRIDGE_BIN:-$HOME/.local/bin/bridge}"
+if [ "${COLAB_LAB_SESSION_BACKUP_COLAB:-1}" = "1" ] && [ -x "$bridge_bin" ]; then
+  if "$bridge_bin" sched colab 2>/dev/null | grep -q 'status=active'; then
+    tmpc=$(mktemp -d)
+    mkdir -p "$tmpc/files"
+    if timeout 90 "$bridge_bin" exec -backend colab -cwd /work -- \
+         tar -C /tmp/.pi/agent/sessions -cf - . > "$tmpc/s.tar" 2>/dev/null \
+       && tar -C "$tmpc/files" -xf "$tmpc/s.tar" 2>/dev/null; then
+      mkdir -p "$HOME/.pi/agent/sessions"
+      rsync -a --update "$tmpc/files/" "$HOME/.pi/agent/sessions/" 2>/dev/null || true
+      tar -C "$tmpc/files" -czf "$out/pi-colab-sessions.tar.gz" . 2>/dev/null || true
+      echo "colab sessions pulled: $(find "$tmpc/files" -maxdepth 1 -name '*.jsonl' | wc -l) files"
+    else
+      echo "colab sessions pull skipped (exec failed or lease busy)"
+    fi
+    rm -rf "$tmpc"
+  fi
+fi
+
+# —— 2) 硬链接增量快照（Colab 拉回的内容已并入） ——
 snap() {  # snap <src> <name>
   local src="$1" name="$2"
   [ -d "$src" ] || return 0
@@ -65,7 +88,7 @@ fi
   echo "created=$ts"
   echo "host=$(hostname)"
   echo "disk: $(du -sh "$out" | cut -f1) (apparent; 硬链接不重复计)"
-  for f in codeg.db; do
+  for f in codeg.db pi-colab-sessions.tar.gz; do
     [ -f "$out/$f" ] && printf "%s  %s  %s\n" "$(sha256sum "$out/$f" | cut -d" " -f1)" "$(stat -c %s "$out/$f")" "$f"
   done
   for d in claude-projects pi-sessions; do
