@@ -385,3 +385,4 @@ python3 deploy/bridge-sched-reaper/agent-env.py restore \
 - <https://www.npmjs.com/package/@bytespell/amux>、
   <https://github.com/agentprism/agentprism-workflows/commit/a1a0f2350d48f74faed45e73fb09461b616f43f7>、
   <https://pkg.go.dev/github.com/keakon/chord@v0.8.2/internal/acpmux>（ACP mux）
+- 远端 adapter / mux 试点的实测与复现：`docs/acp-remote-pilot.md`
