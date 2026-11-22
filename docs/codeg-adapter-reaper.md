@@ -281,8 +281,12 @@ Authorization: Bearer <CODEG_TOKEN>
 已给 `claude_code` 和 `pi` 增加：
 
 ```text
-NODE_OPTIONS=--max-old-space-size=128 --max-semi-space-size=8
+NODE_OPTIONS=--max-old-space-size=128 --max-semi-space-size=4 --v8-pool-size=1
+UV_THREADPOOL_SIZE=2
 ```
+
+（第一轮是 `--max-semi-space-size=8`；第二轮收紧到 4，并限制 V8 worker 线程与
+libuv 线程池。两次都用 `agent-env.py apply` 走 codeg API，均有 0600 备份。）
 
 特点：
 
@@ -327,3 +331,57 @@ python3 deploy/bridge-sched-reaper/agent-env.py restore \
   才能让 service 环境生效（本次未做）。
 - reaper 只回收“已断连”的 adapter，不能降低活跃会话的内存；当前 8 个 adapter
   都对应活跃 `acp-conn` 线程，属于真实容量压力。
+
+### 8.5 开源方案调研（2026-11-22）
+
+按“能省多少 / 风险”排序：
+
+1. **同款 adapter 的独立 Bun 可执行文件（最低风险）**
+   `agentclientprotocol/claude-agent-acp` 每个 release 提供 Linux x64 的
+   `claude-agent-acp-linux-x64.tar.gz`（约 225MB，内含 `claude` CLI，无需 Node）。
+   功能集与 npm 包一致，换掉的是 Node 运行时；RSS 有没有下降需要实测。
+   适合先做 A/B 基准，再决定是否把 codeg 的 custom agent command 指过去。
+
+2. **Rust 薄 adapter：`claude-code-cli-acp`（最大潜力，早期）**
+   直接驱动真实 `claude` CLI（PTY + transcript JSONL），ACP over stdio。
+   预编译 `x86_64-unknown-linux-gnu` 约 2.5MB，Apache-2.0；
+   可以完全去掉 57–188MB 的 Node adapter，只保留本来就存在的 `claude` CLI。
+   但项目很早期（9 commits / 20 stars），没有功能矩阵，未必覆盖 codeg 用到的
+   subagent、MCP-over-ACP、v2、permission 扩展；应先作为独立 custom agent 试点。
+
+3. **Rust 薄 adapter：`pi-acpinator`（pi 会话，低风险）**
+   项目自测约 3MiB RSS，对比 Node `pi-acp` 约 76MiB（约 24×；厂商自测，需独立复测）。
+   MIT，预编译 linux-x64 约 2.6MB，支持 session/new/load/prompt、工具调用、
+   permission、MCP passthrough、cancel。它从 PATH 启动 `pi`，而本机 pi 走
+   `/home/collin/.local/bin/bridge`，需要一层 wrapper 或配置验证；适合先拿 pi 会话试点。
+
+4. **ACP 多路复用（架构级）**
+   ACP v1 允许一条连接上跑多个 session。`@bytespell/amux`、agentprism 的
+   `AcpAgentPool`、Go 的 `chord/acpmux` 都是这个方向：共享一个 adapter 进程，
+   省掉每个额外 session 的 Node 运行时基线（约 40–60MB/会话），但每 session 的
+   SDK 状态和 CLI 仍在；需要在 codeg 和 adapter 之间加 mux，改造成本高。
+
+5. **会话/transcript 侧**
+   已排查 codeg 的 Agent SDK transcript：本机 CLI 是 **2.1.328**，已在
+   `anthropics/claude-code#102559` 的修复版本（约 2.1.312）之后；最大的
+   JSONL 只有 12MB、0 个重复 UUID、0 个 compact boundary，**不需要去重**。
+   adapter 0.109.0 支持 idle compaction；可调
+   `CLAUDE_AGENT_ACP_IDLE_COMPACT_DELAY_MS` / `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`
+   让空闲会话更早压缩上下文，代价是可能丢失细节，需单独评估。
+
+6. **把 adapter 本身放到执行端**
+   codeg 的自定义 agent 支持 command；如果用一个小的 stdio-over-relay shim
+   把 adapter 转发到远端的 bridge 执行端，本地只剩几 MB 的 Go shim。
+   这不是现成项目，但和现有 bridge 架构最契合，属于下一阶段工程。
+
+参考：
+- <https://github.com/agentclientprotocol/claude-agent-acp>（README / releases）
+- <https://github.com/agentclientprotocol/claude-agent-acp/pull/1524>（Bun 独立可执行文件）
+- <https://github.com/moabualruz/claude-code-cli-acp> / <https://docs.rs/crate/claude-code-cli-acp/latest>
+- <https://github.com/ahmadaccino/pi-acpinator> / <https://docs.rs/crate/pi-acpinator/0.1.0>
+- <https://github.com/anthropics/claude-code/issues/102559>（compaction transcript O(n²)）
+- <https://github.com/agentclientprotocol/claude-agent-acp/issues/1454>（idle compaction）
+- <https://raw.githubusercontent.com/nodejs/node/v26.x/doc/api/cli.md>（Node/V8 内存参数）
+- <https://www.npmjs.com/package/@bytespell/amux>、
+  <https://github.com/agentprism/agentprism-workflows/commit/a1a0f2350d48f74faed45e73fb09461b616f43f7>、
+  <https://pkg.go.dev/github.com/keakon/chord@v0.8.2/internal/acpmux>（ACP mux）

@@ -148,9 +148,16 @@ def cmd_apply(args):
         env = parse_env(row)
         before = env.get("NODE_OPTIONS", "<none>")
         env["NODE_OPTIONS"] = args.flags
+        for item in args.set:
+            if "=" not in item:
+                raise SystemExit("--set 需要 KEY=VALUE，收到 %r" % item)
+            k, v = item.split("=", 1)
+            env[k] = v
         print("== %s" % agent)
         print("   before NODE_OPTIONS=%s" % before)
         print("   after  NODE_OPTIONS=%s" % args.flags)
+        for item in args.set:
+            print("   set    %s" % item)
         if args.dry_run:
             continue
         status, raw = api_update(args, token, agent, row["enabled"], row["model_provider_id"], env)
@@ -193,6 +200,8 @@ def main():
     p = sub.add_parser("apply")
     add_agents(p)
     p.add_argument("--flags", required=True, help="写入 NODE_OPTIONS 的值")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="额外设置环境变量，可重复")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_apply)
 
