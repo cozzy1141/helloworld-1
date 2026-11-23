@@ -1,6 +1,9 @@
 #!/bin/bash
 # 保持 Claude offload 的 MCP stdio 隧道常驻：
 #   控制面 codeg-mcp-relay (:18990) + 控制面 -> 执行端 SSH -R (:18991)
+#   控制面 bridge mcp-bridge (:18995, WS) + SSH -R (:18996)，供执行端
+#   acp-remote 的 codeg-mcp wrapper 经本机隧道直连控制面，绕过公网 relay
+#   （公网 wss://colab.uglycat.cc 拒绝来自执行端出口 IP 的握手，403）。
 # 由 cron（cron.service，独立于 codeg.service）每分钟拉起，codeg 重启不会带走。
 set -u
 STATE=/home/collin/.local/state/bridge
@@ -52,12 +55,13 @@ if ! pid_alive "$STATE/mcp-relay.pid" 'codeg-mcp-relay' || ! tcp_open 127.0.0.1 
   log "started relay pid=$!"
 fi
 
-if ! pid_alive "$STATE/mcp-tunnel.pid" '18991' || ! remote_tcp_open 8.219.203.228 18991; then
+if ! pid_alive "$STATE/mcp-tunnel.pid" '18991' || ! remote_tcp_open 8.219.203.228 18991 || ! remote_tcp_open 8.219.203.228 18996; then
   # SSH -N 进程活着但反向端口不转发（半开/假死）也要重建，否则永远卡在"进程在"。
   kill_pidfile "$STATE/mcp-tunnel.pid" tunnel
   nohup ssh -N -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-    -R 127.0.0.1:18991:127.0.0.1:18990 root@8.219.203.228 \
+    -R 127.0.0.1:18991:127.0.0.1:18990 \
+    -R 127.0.0.1:18996:127.0.0.1:18995 root@8.219.203.228 \
     >> "$STATE/mcp-tunnel.log" 2>&1 < /dev/null 9>&- &
   echo $! > "$STATE/mcp-tunnel.pid"
   log "started tunnel pid=$!"
