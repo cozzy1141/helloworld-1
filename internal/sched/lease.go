@@ -33,6 +33,11 @@ type Lease struct {
 	EstRemoteMB int64  `json:"est_remote_mb"`
 }
 
+// Alive 判断这条租约的持有进程是否还活着（PID 存在且 starttime 对得上，
+// 防 PID 复用）。租约文件里的死租约要等下一次 Decide 里的 reap 才会清掉，
+// 所以展示层数活会话必须自己判活，不能直接数租约条数。
+func (l Lease) Alive() bool { return pidAlive(l.PID, l.StartTicks) }
+
 // leasesFile 是 leases.json 的结构。
 type leasesFile struct {
 	Version int              `json:"version"`

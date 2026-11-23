@@ -891,3 +891,48 @@ func TestSchedEndpointDisabled(t *testing.T) {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 }
+
+// local 卡片的会话数来自调度租约（活的本地租约），上限来自策略 max_local_cli。
+// 回归：router.healthy 给 local 合成的健康检查不带会话数，卡片一直显示 "—"。
+func TestRefreshFillsLocalSessions(t *testing.T) {
+	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
+	dir := t.TempDir()
+	polPath := filepath.Join(dir, "sched.json")
+	if err := os.WriteFile(polPath, []byte(`{"local":{"max_local_cli":3}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 1 条活的本地租约（本进程，start_ticks 省略=0 即判活）、1 条死的本地租约、
+	// 1 条活的远端租约：卡片只应数到 1。
+	leasesPath := filepath.Join(dir, "leases.json")
+	leases := fmt.Sprintf(`{"version":1,"leases":{`+
+		`"live-local":{"key":"live-local","agent":"claude","backend":"local","mode":"local","pid":%d},`+
+		`"dead-local":{"key":"dead-local","agent":"claude","backend":"local","mode":"local","pid":99999999},`+
+		`"live-remote":{"key":"live-remote","agent":"claude","backend":"fake","mode":"remote","pid":%d}}}`,
+		os.Getpid(), os.Getpid())
+	if err := os.WriteFile(leasesPath, []byte(leases), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := New(rt, Config{History: 10, SchedPolicyPath: polPath, LeasesPath: leasesPath, LocalSys: func() proto.SysInfo {
+		return proto.SysInfo{OK: true, Name: "local", MemTotalM: 1806, MemAvailM: 546, MemUsedP: 69.7, Procs: 150}
+	}})
+
+	c.Refresh(context.Background())
+	snap := c.Snapshot()
+	if len(snap.Backends) != 1 {
+		t.Fatalf("后端数 = %d", len(snap.Backends))
+	}
+	b := snap.Backends[0]
+	if b.Sessions != 1 {
+		t.Fatalf("local 会话数 = %d，应为 1（只数活的本地租约）", b.Sessions)
+	}
+	if b.MaxSessions != 3 {
+		t.Fatalf("local 会话上限 = %d，应为 3（策略 max_local_cli）", b.MaxSessions)
+	}
+	// 调度视图本身不受影响：三条租约都还在，只脱敏。
+	if snap.Sched == nil || len(snap.Sched.Leases) != 3 {
+		t.Fatalf("调度视图租约数错误: %+v", snap.Sched)
+	}
+	if snap.Sched.MaxLocalCLI != 3 {
+		t.Fatalf("调度视图 max_local_cli = %d，应为 3", snap.Sched.MaxLocalCLI)
+	}
+}

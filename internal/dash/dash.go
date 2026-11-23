@@ -329,6 +329,8 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Priority > ordered[j].Priority })
 
 	out := Snapshot{TS: time.Now().Unix(), Version: c.cfg.Version, Backends: make([]Backend, 0, len(ordered))}
+	// 调度快照先算：local 卡片的会话数从这里取（见下）。
+	schedState := c.collectSched()
 	for _, b := range ordered {
 		row := byName[b.Name]
 		e := Backend{
@@ -347,6 +349,22 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		}
 		if e.Local {
 			e.Note = "本机执行"
+			if schedState != nil {
+				// local 后端的健康检查是本地合成的，不带会话数
+				//（router.healthy 只填 MaxJobs），所以卡片上的会话
+				// 仪表一直显示 "—"。从租约里数活的本地会话：死租约
+				// 要等下次 Decide 的 reap 才清，必须用 Alive() 过滤。
+				var live int64
+				for _, l := range schedState.Leases {
+					if l.Mode == "local" && l.Alive() {
+						live++
+					}
+				}
+				e.Sessions = live
+				if schedState.MaxLocalCLI > 0 {
+					e.MaxSessions = schedState.MaxLocalCLI
+				}
+			}
 		}
 		// 两类错误分开展示：note 是"后端连不上"，err 是"后端活着但吐不出画像"
 		// （典型是旧版本执行端）。混在一起会让人以为服务挂了。
@@ -369,7 +387,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 
 	out.TS = time.Now().Unix()
 	out.Queue = readQueue(c.cfg.QueuePath)
-	out.Sched = c.collectSched()
+	out.Sched = schedState
 	out.Relay = c.collectRelay()
 
 	// 会话生命周期事件：从 shim 写的 JSONL 读尾部，聚合成会话与失败列表。
