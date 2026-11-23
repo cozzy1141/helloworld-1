@@ -556,8 +556,15 @@ class App:
         if key != self._bridge_sha_key:
             self.bridge_sha256 = lease.sha256_file(self.bridge_bin)
             self._bridge_sha_key = key
+            # bridge_url 是启动时按旧 sha 拼死的（main 里只算一次）；
+            # 二进制一换，URL 里的旧 sha 就会 404，租约 bootstrap 永远失败。
+            # sha 变了就同步改 URL，否则只修 sha 不修 URL 还是断。
+            if "/dl/bridge/" in self.bridge_url:
+                self.bridge_url = self.bridge_url.rsplit("/", 1)[0] + "/" + self.bridge_sha256
         if self.lease_config.bridge_sha256 != self.bridge_sha256:
             self.lease_config.bridge_sha256 = self.bridge_sha256
+        if getattr(self.lease_config, "bridge_url", "") != self.bridge_url:
+            self.lease_config.bridge_url = self.bridge_url
         return self.bridge_sha256
 
     def bridge_download(self, sha: str) -> tuple[str, bytes]:
