@@ -53,6 +53,9 @@ RSYNC_BASE = [
 DEFAULT_CHILD_HOME = "/tmp"
 REDISCOVER_SECONDS = 60
 RETRY_SECONDS = 5
+# 反向补缺每 N 轮跑一次（每轮约 3s，20 轮约 60s）。
+BACKFILL_EVERY_CYCLES = 20
+_cycle_count = 0
 LOG_THROTTLE_SECONDS = 60
 # 锚定 argv[0] 的完整路径，避免匹配 "ssh host pgrep -f bridge serve" 这类命令文本
 PGREP_PATTERN = r"^[^ ]*/bridge[[:space:]]serve([[:space:]]|$)"
@@ -470,12 +473,17 @@ def ensure_remote_dir(pid, root, remote_dir, uid, gid):
     return True
 
 
-def rsync_push(pid, root, remote_dir, local_path, uid, gid, contents=False):
+def rsync_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
+               only_missing=False):
     if not ensure_remote_dir(pid, root, remote_dir, uid, gid):
         return False
     src = local_path + "/" if contents else local_path
     dst = "%s:%s/%s/" % (HOST, proc_root(pid, root), remote_dir)
-    cmd = RSYNC_BASE + ["--chown=%d:%d" % (uid, gid), src, dst]
+    extra = []
+    if only_missing:
+        # 反向补缺的安全关键：只创建远端缺失的文件，绝不覆盖远端已有文件。
+        extra.append("--ignore-existing")
+    cmd = RSYNC_BASE + extra + ["--chown=%d:%d" % (uid, gid), src, dst]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
                            stdin=subprocess.DEVNULL)
@@ -491,7 +499,8 @@ def rsync_push(pid, root, remote_dir, local_path, uid, gid, contents=False):
     return True
 
 
-def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False):
+def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
+             only_missing=False):
     remote_base = root.rstrip("/") + "/" + remote_dir.strip("/")
     if contents:
         local_base = local_path
@@ -513,6 +522,11 @@ def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False):
         except OSError:
             continue
         known = remote_files.get(rel)
+        if only_missing:
+            # 反向补缺：只推远端缺失的文件，绝不覆盖已有文件。
+            if known is None:
+                changed.append(rel)
+            continue
         # 与 rsync --update 一致：只推比远端新的文件，避免覆盖执行端正在
         # 追加的新 transcript（resume 前控制面可能比执行端慢一拍）。
         if known is None or int(st.st_mtime) > known[1]:
@@ -551,10 +565,13 @@ def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False):
     return True
 
 
-def push(pid, root, mode, remote_dir, local_path, uid, gid, contents=False):
+def push(pid, root, mode, remote_dir, local_path, uid, gid, contents=False,
+         only_missing=False):
     if mode == "tar":
-        return tar_push(pid, root, remote_dir, local_path, uid, gid, contents)
-    return rsync_push(pid, root, remote_dir, local_path, uid, gid, contents)
+        return tar_push(pid, root, remote_dir, local_path, uid, gid, contents,
+                        only_missing)
+    return rsync_push(pid, root, remote_dir, local_path, uid, gid, contents,
+                      only_missing)
 
 
 def encode_cwd(cwd):
@@ -621,7 +638,38 @@ def push_session(sid, cwd):
     return 0
 
 
+def backfill_missing(target):
+    """控制面 -> 执行端反向补缺：把控制面 -work-* 目录里远端缺失的文件补回去。
+
+    只创建远端缺失的文件（rsync --ignore-existing / tar 缺失才推），绝不
+    覆盖远端已有文件——活跃 transcript 不受影响。用于执行端容器重建/清理后，
+    控制面的 transcript 副本自动补回远端，resume 不再因远端无文件而失败。
+    返回成功补缺的目录数（best-effort：单个目录失败只记日志，不抛错）。
+    """
+    if not os.path.isdir(LOCAL_ROOT):
+        return 0
+    pid = target["pid"]
+    uid, gid = target["uid"], target["gid"]
+    done = 0
+    for entry in target["roots"]:
+        root, mode = entry["path"], entry["mode"]
+        for name in sorted(os.listdir(LOCAL_ROOT)):
+            if not name.startswith("-work") or name.startswith(SKIP_PREFIXES):
+                continue
+            local_path = os.path.join(LOCAL_ROOT, name)
+            if not os.path.isdir(local_path):
+                continue
+            if push(pid, root, mode, name, local_path, uid, gid,
+                    contents=True, only_missing=True):
+                done += 1
+            else:
+                log("backfill %s -> %s failed" % (name, root), key="backfill")
+    return done
+
+
 def cycle(target):
+    global _cycle_count
+    _cycle_count += 1
     if not os.path.isdir(LOCAL_ROOT):
         return True
     pid = target["pid"]
@@ -657,6 +705,16 @@ def cycle(target):
                 if not pull(pid, root, mode, name, name):
                     ok = False
     # 控制面 -> 执行端不再批量推：resume 前由 wrapper 调 `push-session <sid> <cwd>`。
+    # 例外：反向补缺——执行端重建/清理后远端缺失的文件，由控制面副本补回。
+    # 只建缺失文件（--ignore-existing），不覆盖远端已有文件；每 20 轮跑一次。
+    if _cycle_count % BACKFILL_EVERY_CYCLES == 0:
+        try:
+            n = backfill_missing(target)
+            log("backfill cycle=%d dirs=%d" % (_cycle_count, n), key="backfill")
+        except Exception as e:
+            log("backfill error: %s: %s" % (type(e).__name__, e),
+                key="backfill-exc")
+            ok = False
     return ok
 
 

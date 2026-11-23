@@ -124,3 +124,39 @@ func TestEmptyMapperPassthrough(t *testing.T) {
 		t.Fatalf("空 mapper 改动输出：%s", out)
 	}
 }
+
+// OnRawLine 应在改写前收到原始行（本地拼写），且每行恰好触发一次。
+func TestReaderOnRawLine(t *testing.T) {
+	m := mapper(false)
+	raw1 := `{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/home/collin/bridge","mode":"resume","sessionId":"sid-1"}}`
+	raw2 := `{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"prompt":"hi"}}`
+	var seen []string
+	r := NewReader(strings.NewReader(raw1+"\n"+raw2+"\n"), m)
+	r.OnRawLine = func(line []byte) { seen = append(seen, string(line)) }
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("钩子触发 %d 次，want 2：%q", len(seen), seen)
+	}
+	if seen[0] != raw1+"\n" || seen[1] != raw2+"\n" {
+		t.Fatalf("钩子应收到改写前原始行：%q", seen)
+	}
+	if !strings.Contains(string(got), `"/work/bridge"`) {
+		t.Fatalf("改写仍应生效：%s", got)
+	}
+}
+
+// 钩子 panic 不能打断输入泵：该行仍应正常透传，后续行也不受影响。
+func TestReaderOnRawLinePanic(t *testing.T) {
+	r := NewReader(strings.NewReader("a\nb\n"), nil)
+	r.OnRawLine = func([]byte) { panic("hook boom") }
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "a\nb\n" {
+		t.Fatalf("panic 后输出应完整：%q", got)
+	}
+}

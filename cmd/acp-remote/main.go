@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -460,6 +461,97 @@ func fail(format string, args ...any) {
 	os.Exit(1)
 }
 
+// parseSessionNewResume 从一行原始 ACP JSON 里提取 resume 请求的 sid/cwd。
+//
+// 只认 method=="session/new" 且 params.mode=="resume"；其它一律忽略。
+// 返回的 cwd 是改写前的本地拼写，push-session 要的就是这个。
+func parseSessionNewResume(raw []byte) (sid, cwd string, ok bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", "", false
+	}
+	var msg struct {
+		Method string `json:"method"`
+		Params *struct {
+			Mode      string `json:"mode"`
+			SessionID string `json:"sessionId"`
+			Cwd       string `json:"cwd"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
+		return "", "", false
+	}
+	if msg.Method != "session/new" || msg.Params == nil || msg.Params.Mode != "resume" {
+		return "", "", false
+	}
+	if msg.Params.SessionID == "" || msg.Params.Cwd == "" {
+		return "", "", false
+	}
+	return msg.Params.SessionID, msg.Params.Cwd, true
+}
+
+// claudeTranscriptReady 确保执行端能 --resume 到这条会话：把控制面的
+// transcript 推到执行端（deploy/claude-transcript-sync.py 的 push-session）。
+//
+// 从 cmd/bridge/agentwrap.go 的同名函数复制，签名按 acp-remote 的 logf 改写。
+// 推不动就返回 false：没安装/执行端不可达/没有本地 transcript 都算“未就绪”。
+// stdin 保持断开（nil 即 /dev/null）；30s 超时。
+func claudeTranscriptReady(sid, cwd string, logf func(format string, args ...any)) bool {
+	if sid == "" || cwd == "" {
+		return false
+	}
+	bin := envOr("BRIDGE_CLAUDE_TRANSCRIPT_SYNC", "/home/collin/.local/bin/claude-transcript-sync")
+	if st, err := os.Stat(bin); err != nil || st.IsDir() {
+		logf("WRAP-TRANSCRIPT-SYNC-MISSING bin=%s err=%v", bin, err)
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "push-session", sid, cwd).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 240 {
+			msg = msg[:240]
+		}
+		logf("WRAP-TRANSCRIPT-PUSH-ERR sid=%s err=%v out=%s", sid, err, msg)
+		return false
+	}
+	logf("WRAP-TRANSCRIPT-PUSH-OK sid=%s", sid)
+	return true
+}
+
+// transcriptPushHook 返回 stdin 行钩子：在 session/new(mode=resume) 被转发
+// 到远端之前，先把控制面的 transcript 推过去。push 失败只记日志、继续转发
+// （本地无 transcript 是正常情况；远端可能本来就有那份文件）。
+//
+// 同步执行（最多 30s）；调用时不持任何锁，只延迟后续行的投递，
+// 不卡 stdout/websocket 泵。
+func transcriptPushHook(logf func(format string, args ...any)) func([]byte) {
+	return func(raw []byte) {
+		sid, cwd, ok := parseSessionNewResume(raw)
+		if ok {
+			if claudeTranscriptReady(sid, cwd, logf) {
+				logf("ACP-TRANSCRIPT-PUSH-OK sid=%s", sid)
+			} else {
+				logf("ACP-TRANSCRIPT-PUSH-ERR sid=%s（继续转发）", sid)
+			}
+			return
+		}
+		// 调试用：session/new 到了但没认出 resume 结构时，留一条脱敏记录，
+		// 便于按实际报文校对字段名。
+		var probe struct {
+			Method string `json:"method"`
+		}
+		if json.Unmarshal(bytes.TrimSpace(raw), &probe) == nil && probe.Method == "session/new" {
+			dump := redactSecrets(string(raw))
+			if len(dump) > 500 {
+				dump = dump[:500]
+			}
+			logf("ACP-SESSION-NEW-UNEXPECTED raw=%s", dump)
+		}
+	}
+}
+
 func main() {
 	fs := flag.NewFlagSet("acp-remote", flag.ExitOnError)
 	backend := fs.String("backend", "", "远端后端名（必填或由路由选择）")
@@ -628,12 +720,27 @@ func main() {
 		}
 	}
 
+	logf := func(format string, args ...any) {
+		if *verbose {
+			// 远端 Meta 帧会带完整 argv（含环境变量）；日志必须脱敏。
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, redactSecrets(fmt.Sprintf(format, args...)))
+		}
+	}
+
 	// stdin 只能有一个读者：跨候选/本地回退共用同一份可重放输入。
 	in := sessionclient.NewInput(8 << 20)
-	inReader := io.Reader(os.Stdin)
-	if *pathRewrite && !fwdMap.Empty() {
-		inReader = pathrewrite.NewReader(os.Stdin, fwdMap)
+	// resume 钩子：拦截 codeg -> 远端方向的 session/new(mode=resume)，
+	// 在转发前把控制面的 transcript 推到执行端（方案 A）。
+	// 始终走 pathrewrite.Reader：它按行分帧，映射为空时原样透传；
+	// 钩子拿到的是改写前的原始行（本地拼写的 cwd），正好是 push-session 要的。
+	// -path-rewrite 关掉时传空映射，只分帧、不改写路径。
+	fwd := fwdMap
+	if !*pathRewrite {
+		fwd = nil
 	}
+	rwReader := pathrewrite.NewReader(os.Stdin, fwd)
+	rwReader.OnRawLine = transcriptPushHook(logf)
+	inReader := io.Reader(rwReader)
 	go in.Feed(inReader)
 	outWriter := io.Writer(os.Stdout)
 	var flushOut func() error
@@ -832,12 +939,6 @@ func main() {
 			fatal("下发环境变量失败: %v (backend=%s trace=%s)", err, b.Name, trace)
 		}
 
-		logf := func(format string, args ...any) {
-			if *verbose {
-				// 远端 Meta 帧会带完整 argv（含环境变量）；日志必须脱敏。
-				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, redactSecrets(fmt.Sprintf(format, args...)))
-			}
-		}
 		syncPull := func() {
 			if !syncOn(*syncMode, "pull") {
 				return

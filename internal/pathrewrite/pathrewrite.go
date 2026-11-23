@@ -220,6 +220,12 @@ type Reader struct {
 	m       *Mapper
 	pending []byte
 	eof     bool
+	// OnRawLine 在每行原始字节被改写/透传前调用（可为 nil）。
+	// 调用方用它在不重新实现分帧的情况下拦截 ACP 消息（例如 resume 前
+	// 的 session/new）。回调收到的是改写前的原始行，只读，不要修改。
+	// Read 本身不持锁，回调阻塞只会延迟后续行的投递；回调 panic 会被
+	// 捕获，绝不能打断输入泵。
+	OnRawLine func([]byte)
 }
 
 // NewReader 包装 r；m 为空时仍可安全使用（原样透传）。
@@ -237,6 +243,12 @@ func (r *Reader) Read(p []byte) (int, error) {
 			r.eof = true
 		}
 		if len(line) > 0 {
+			if r.OnRawLine != nil {
+				func() {
+					defer func() { _ = recover() }()
+					r.OnRawLine(line)
+				}()
+			}
 			if r.m != nil {
 				line = r.m.RewriteLine(line)
 			}
