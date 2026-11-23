@@ -18,18 +18,16 @@ func TestDefaultManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Artifacts) != 2 {
-		t.Fatalf("artifacts=%d", len(m.Artifacts))
-	}
-	if !m.Covers("/work/acp-bun/claude-agent-acp") || !m.Covers("/work/pi-acpinator") {
-		t.Fatalf("内置清单应覆盖两个 adapter: %+v", m.Artifacts)
+	// adapter/CLI 已烘进 executor 镜像（/opt/bridge），内置清单不再预下载
+	// 宿主二进制；pre-warm 应为空操作，只保留 repo 链接。
+	if len(m.Artifacts) != 0 {
+		t.Fatalf("artifacts=%d，内置清单应为空", len(m.Artifacts))
 	}
 	if len(m.Links) != 1 || m.Links[0].Path != "/home/collin/bridge" {
 		t.Fatalf("links=%+v", m.Links)
 	}
-	specs := m.SpecsFor([]string{"/work/acp-bun/claude", "/work/pi-acpinator"})
-	if len(specs) != 2 || specs[0].Name != "claude-agent-acp" || specs[1].Name != "pi-acpinator" {
-		t.Fatalf("SpecsFor=%+v", specs)
+	if len(m.SpecsFor([]string{"/work/acp-bun/claude", "/work/pi-acpinator"})) != 0 {
+		t.Fatal("空清单的 SpecsFor 应为空")
 	}
 }
 
@@ -198,13 +196,24 @@ func TestValidateRejectsUnsafeManifest(t *testing.T) {
 }
 
 func TestSubsetKeepsLinksAndRequire(t *testing.T) {
-	m, err := Default()
-	if err != nil {
-		t.Fatal(err)
+	// 内置清单已为空（adapter 烘进镜像），Subset 语义改用合成清单验证，
+	// 不再依赖 Default() 里的 adapter。
+	m := &Manifest{
+		Version:  1,
+		CacheDir: "/work/.cache/bridge/artifacts",
+		Artifacts: []Spec{
+			{Name: "a", Dest: "/work/a", Provides: []string{"/work/a"}},
+			{Name: "b", Dest: "/work/b", Provides: []string{"/work/b"}},
+		},
+		Links:   []Link{{Path: "/home/collin/bridge", Target: "/work/bridge"}},
+		Require: []string{"a"},
 	}
-	sub := m.Subset(m.SpecsFor([]string{"/work/pi-acpinator"}))
-	if len(sub.Artifacts) != 1 || len(sub.Links) != 1 || sub.CacheDir != m.CacheDir {
+	sub := m.Subset(m.SpecsFor([]string{"/work/b"}))
+	if len(sub.Artifacts) != 1 || sub.Artifacts[0].Name != "b" || len(sub.Links) != 1 || sub.CacheDir != m.CacheDir {
 		t.Fatalf("subset=%+v", sub)
+	}
+	if len(sub.Require) != 1 || sub.Require[0] != "a" {
+		t.Fatalf("subset 应保留 require: %+v", sub)
 	}
 }
 

@@ -84,9 +84,9 @@ func defaultEnvFrom() string {
 	return ""
 }
 
-// collectEnvPairs 按白名单收集 KEY=VALUE。0600 env 文件是轮换入口，优先于
-// 进程环境；-set 仍由调用方追加在最后，可做一次性覆盖。
-func collectEnvPairs(keys []string, fileEnv map[string]string, lookup func(string) (string, bool)) []string {
+// collectEnvPairs 按白名单收集 KEY=VALUE。优先级：0600 env 文件 > settings.json
+// 原配置 > 进程环境；-set 仍由调用方追加在最后，可做一次性覆盖。
+func collectEnvPairs(keys []string, fileEnv map[string]string, settingsEnv map[string]string, lookup func(string) (string, bool)) []string {
 	out := make([]string, 0, len(keys))
 	for _, k := range keys {
 		k = strings.TrimSpace(k)
@@ -97,11 +97,72 @@ func collectEnvPairs(keys []string, fileEnv map[string]string, lookup func(strin
 			out = append(out, k+"="+v)
 			continue
 		}
+		if v, ok := settingsEnv[k]; ok {
+			out = append(out, k+"="+v)
+			continue
+		}
 		if v, ok := lookup(k); ok {
 			out = append(out, k+"="+v)
 		}
 	}
 	return out
+}
+
+// settingsSecretKeys 是绝不从 settings.json 转发的键：密钥只走 0600 env 文件。
+var settingsSecretKeys = map[string]bool{
+	"ANTHROPIC_AUTH_TOKEN": true,
+	"ANTHROPIC_API_KEY":    true,
+}
+
+// defaultSettingsPath 返回 claude 原配置 settings.json 的默认路径。
+//
+// 优先级：ACP_REMOTE_SETTINGS > ~/.claude/settings.json。空值表示不启用。
+func defaultSettingsPath() string {
+	if v := strings.TrimSpace(os.Getenv("ACP_REMOTE_SETTINGS")); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".claude", "settings.json")
+}
+
+// loadSettingsEnv 读取 claude 原配置 settings.json 的 env 块。
+//
+// 原配置配好后 remote 不用再配模型：这里读出的模型变量优先于 codeg spec 注入
+// 的进程环境，但低于 0600 env 文件；密钥键永不转发（密钥只走 env 文件）。
+// 文件不存在返回空 map（不报错，退回 spec 的进程环境）；空路径同理。
+func loadSettingsEnv(path string) (map[string]string, error) {
+	out := map[string]string{}
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return out, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out, nil
+		}
+		return nil, err
+	}
+	var doc struct {
+		Env map[string]any `json:"env"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	for k, v := range doc.Env {
+		if !envNameRe.MatchString(k) || settingsSecretKeys[k] {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok {
+			continue
+		}
+		out[k] = s
+	}
+	return out, nil
 }
 
 // loadEnvFile 读取本地 KEY=VALUE 文件（组/其他用户可读即拒绝）。
@@ -682,6 +743,7 @@ func main() {
 	tasksFlag := fs.String("tasks", tasklog.DefaultPath(), "任务历史 JSONL（off=关闭）")
 	envFile := fs.Bool("env-file", true, "敏感环境变量写入远端 0600 临时文件，不进 argv")
 	envFrom := fs.String("env-from", defaultEnvFrom(), "本地 0600 KEY=VALUE 密钥文件（默认 ~/.config/bridge/acp-remote.env；文件值优先于进程环境）")
+	settingsPath := fs.String("settings", defaultSettingsPath(), "本地 claude 原配置 settings.json（默认 ~/.claude/settings.json；其 env 块里的模型变量优先于 spec 注入的进程环境，密钥除外；空=禁用）")
 	artifactsPath := fs.String("artifacts", "", "工件清单路径（默认 ~/.config/bridge/artifacts.json，缺省用内置清单）")
 	ensure := fs.Bool("ensure", true, "启动前确保远端 adapter/CLI 存在（幂等，只做校验时很快）")
 	localAdapter := fs.String("local-adapter", os.Getenv("ACP_REMOTE_LOCAL_ADAPTER"), "远端不可用时可改跑的本地 adapter（空=不回落本地）")
@@ -743,11 +805,18 @@ func main() {
 	// 先收集要下发的环境变量：远端不可用时本地回退也要用同一份。
 	// 0600 env 文件是轮换入口：文件里的值优先于 codeg spec 注入的进程环境，
 	// 这样替换文件即可轮换密钥，不用重新创建/下发 custom agent。
+	// settings.json 是原配置：模型变量以它为准，优先于 spec 的进程环境，
+	// 但低于 env 文件；读不到/解析失败时告警并退回 spec 值，不致命。
 	fileEnv, ferr := loadEnvFile(*envFrom)
 	if ferr != nil {
 		fail("读取 %s 失败: %v", *envFrom, ferr)
 	}
-	envPairs := collectEnvPairs(strings.Split(*envKeys, ","), fileEnv, os.LookupEnv)
+	settingsEnv, serr := loadSettingsEnv(*settingsPath)
+	if serr != nil {
+		fmt.Fprintf(os.Stderr, "[acp-remote] 读原配置 %s 失败（%v），模型变量退回 spec 值\n", *settingsPath, serr)
+		settingsEnv = map[string]string{}
+	}
+	envPairs := collectEnvPairs(strings.Split(*envKeys, ","), fileEnv, settingsEnv, os.LookupEnv)
 	envPairs = append(envPairs, sets...)
 	// 远端 adapter/CLI 的日志里带上同一个 trace；它不含密钥。
 	envPairs = append(envPairs, "BRIDGE_TRACE_ID="+trace, "BRIDGE_TASK_ID="+trace)

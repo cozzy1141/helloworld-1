@@ -204,16 +204,75 @@ func TestHasSecretEnv(t *testing.T) {
 	}
 }
 
-func TestCollectEnvPairsFileWinsOverProcess(t *testing.T) {
+func TestCollectEnvPairsPriority(t *testing.T) {
 	lookup := func(k string) (string, bool) {
-		m := map[string]string{"A": "proc", "B": "proc"}
+		m := map[string]string{"A": "proc", "B": "proc", "C": "proc"}
 		v, ok := m[k]
 		return v, ok
 	}
-	got := collectEnvPairs([]string{"A", "B", "C"}, map[string]string{"A": "file"}, lookup)
-	want := []string{"A=file", "B=proc"}
+	got := collectEnvPairs([]string{"A", "B", "C", "D"},
+		map[string]string{"A": "file"},
+		map[string]string{"A": "settings", "B": "settings"},
+		lookup)
+	want := []string{"A=file", "B=settings", "C=proc"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("got=%v want=%v", got, want)
+	}
+}
+
+func TestLoadSettingsEnv(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	raw := `{"env": {"ANTHROPIC_MODEL": "claude-fable-5-2", "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash", "ANTHROPIC_AUTH_TOKEN": "sk-settings", "ANTHROPIC_API_KEY": "key-settings", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "NUM": 42, "BAD-NAME": "x"}, "other": true}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env, err := loadSettingsEnv(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["ANTHROPIC_MODEL"] != "claude-fable-5-2" || env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] != "deepseek-flash" {
+		t.Fatalf("模型变量未读出: %+v", env)
+	}
+	if env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] != "1" {
+		t.Fatalf("开关变量未读出: %+v", env)
+	}
+	if _, ok := env["ANTHROPIC_AUTH_TOKEN"]; ok {
+		t.Fatal("token 绝不能从 settings.json 转发")
+	}
+	if _, ok := env["ANTHROPIC_API_KEY"]; ok {
+		t.Fatal("API key 绝不能从 settings.json 转发")
+	}
+	if _, ok := env["NUM"]; ok {
+		t.Fatal("非字符串值应跳过")
+	}
+	if _, ok := env["BAD-NAME"]; ok {
+		t.Fatal("非法变量名应跳过")
+	}
+	if env, err := loadSettingsEnv(filepath.Join(dir, "no-such.json")); err != nil || len(env) != 0 {
+		t.Fatalf("文件不存在应返回空 map 且不报错: env=%v err=%v", env, err)
+	}
+	if env, err := loadSettingsEnv(""); err != nil || len(env) != 0 {
+		t.Fatalf("空路径应返回空 map 且不报错: env=%v err=%v", env, err)
+	}
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadSettingsEnv(path); err == nil {
+		t.Fatal("损坏的 JSON 应报错")
+	}
+}
+
+func TestDefaultSettingsPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ACP_REMOTE_SETTINGS", "")
+	t.Setenv("HOME", dir)
+	if got := defaultSettingsPath(); got != filepath.Join(dir, ".claude", "settings.json") {
+		t.Fatalf("got=%q", got)
+	}
+	t.Setenv("ACP_REMOTE_SETTINGS", "/tmp/explicit-settings.json")
+	if got := defaultSettingsPath(); got != "/tmp/explicit-settings.json" {
+		t.Fatalf("显式路径优先: %q", got)
 	}
 }
 
