@@ -20,14 +20,41 @@ pid_alive() { # pidfile pattern
   return 0
 }
 
-if ! pid_alive "$STATE/mcp-relay.pid" 'codeg-mcp-relay'; then
+# 只查进程存活不够：SSH/relay 半死（假死）时进程还在、端口已不转发，
+# 隧道会一直"活着但不可用"。这里补一层 TCP 连通性检查。
+tcp_open() { # host port
+  timeout 3 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null
+}
+
+# 执行端反向端口：从远端 root 侧连 127.0.0.1:18991，验证 -R 转发真的落地。
+remote_tcp_open() { # host port
+  timeout 8 ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+    -o ConnectTimeout=5 -o ControlMaster=auto \
+    -o ControlPath=/tmp/offload-keepalive-%r@%h:%p -o ControlPersist=120 \
+    "root@$1" "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$2'" 2>/dev/null
+}
+
+kill_pidfile() { # pidfile  description
+  local pf=$1 what=$2 p
+  [ -s "$pf" ] || return 0
+  p=$(cat "$pf" 2>/dev/null) || return 0
+  [ -n "$p" ] || return 0
+  kill "$p" 2>/dev/null && log "killed stale $what pid=$p"
+  rm -f "$pf"
+}
+
+if ! pid_alive "$STATE/mcp-relay.pid" 'codeg-mcp-relay' || ! tcp_open 127.0.0.1 18990; then
+  # 进程不在，或还在但 18990 已不接连接（假死）：清掉再拉起。
+  kill_pidfile "$STATE/mcp-relay.pid" relay
   nohup /home/collin/.local/bin/codeg-mcp-relay \
     >> "$STATE/mcp-relay.stdout" 2>&1 < /dev/null 9>&- &
   echo $! > "$STATE/mcp-relay.pid"
   log "started relay pid=$!"
 fi
 
-if ! pid_alive "$STATE/mcp-tunnel.pid" '18991'; then
+if ! pid_alive "$STATE/mcp-tunnel.pid" '18991' || ! remote_tcp_open 8.219.203.228 18991; then
+  # SSH -N 进程活着但反向端口不转发（半开/假死）也要重建，否则永远卡在"进程在"。
+  kill_pidfile "$STATE/mcp-tunnel.pid" tunnel
   nohup ssh -N -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
     -R 127.0.0.1:18991:127.0.0.1:18990 root@8.219.203.228 \

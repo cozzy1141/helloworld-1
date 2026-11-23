@@ -174,6 +174,15 @@ type ReapPolicy struct {
 	Sigkill    *bool  `json:"sigkill"`
 	MaxKills   int    `json:"max_kills"`
 	GraceS     int    `json:"grace_s"`
+
+	// 僵尸 acp-conn：adapter 已死但 codeg 线程仍在时，调用 acp_disconnect。
+	DisconnectZombies *bool `json:"disconnect_zombies"`
+	ZombieMinAgeS     int   `json:"zombie_min_age_s"`
+
+	// 排队超时兜底：adapter 还在、但它拉起的 agent 已退出时断开连接，
+	// 停止前端无限重试。QueuedTimeoutS 默认 600s（不低于 120s）。
+	DisconnectQueued *bool `json:"disconnect_queued"`
+	QueuedTimeoutS   int   `json:"queued_timeout_s"`
 }
 
 // Policy 是 sched.json 的全部内容。
@@ -244,14 +253,18 @@ func DefaultPolicy() Policy {
 			PreferStable:     boolPtr(true),
 		},
 		Reap: ReapPolicy{
-			Enabled:    boolPtr(true),
-			DryRun:     false,
-			MinAgeS:    300,
-			KeepNewest: intPtr(1),
-			Scope:      ReapScopeWrapper,
-			Sigkill:    boolPtr(true),
-			MaxKills:   20,
-			GraceS:     5,
+			Enabled:           boolPtr(true),
+			DryRun:            false,
+			MinAgeS:           300,
+			KeepNewest:        intPtr(1),
+			Scope:             ReapScopeWrapper,
+			Sigkill:           boolPtr(true),
+			MaxKills:          20,
+			GraceS:            5,
+			DisconnectZombies: boolPtr(true),
+			ZombieMinAgeS:     120,
+			DisconnectQueued:  boolPtr(true),
+			QueuedTimeoutS:    600,
 		},
 		Agents: map[string]AgentPolicy{
 			"claude":  {Home: "local", Spill: "remote", RemoteMode: "autonomous"},
@@ -423,6 +436,18 @@ func (p *Policy) normalize() {
 	}
 	if p.Reap.GraceS <= 0 {
 		p.Reap.GraceS = 5
+	}
+	if p.Reap.DisconnectZombies == nil {
+		p.Reap.DisconnectZombies = boolPtr(true)
+	}
+	if p.Reap.ZombieMinAgeS < 60 {
+		p.Reap.ZombieMinAgeS = 120
+	}
+	if p.Reap.DisconnectQueued == nil {
+		p.Reap.DisconnectQueued = boolPtr(true)
+	}
+	if p.Reap.QueuedTimeoutS < 120 {
+		p.Reap.QueuedTimeoutS = 600
 	}
 	if p.Agents == nil {
 		p.Agents = map[string]AgentPolicy{}

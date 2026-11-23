@@ -71,6 +71,8 @@ mkdir -p "$workdir" "$child_home" 2>/dev/null || true
 
 if [ "$(id -u)" = 0 ]; then
   # 只在显式要求时递归 chown workspace：宿主机目录可能很大，默认不动。
+  # 注意：镜像默认 USER bridge，本分支只有在 compose 显式 user: "0:0"
+  # （并放开 CAP_SETUID/CAP_SETGID 供 su-exec 降权）时才可达。
   if [ "${BRIDGE_CHOWN_WORK:-0}" = "1" ]; then
     log "chown -R bridge:bridge $workdir (BRIDGE_CHOWN_WORK=1)"
     chown -R bridge:bridge "$workdir" || die "chown $workdir failed"
@@ -81,6 +83,20 @@ if [ "$(id -u)" = 0 ]; then
   exec su-exec bridge:bridge /usr/local/bin/bridge "${args[@]}"
 else
   export HOME="${HOME:-/tmp}"
-  log "starting as uid=$(id -u) (no su-exec) connect=$connect name=${BRIDGE_NAME:-agent}"
+  # 非 root 改不了属主，但要让问题在启动日志里就暴露：workspace 属主不对会让
+  # 会话 chdir/解包 EACCES（表现为 `fork/exec /usr/bin/env: permission denied`），
+  # 排查代价很高。这里只做一次浅层可读性检查，不递归。
+  if [ -d "$workdir" ] && [ ! -w "$workdir" ]; then
+    log "WARN: $workdir 对 uid=$(id -u) 不可写；在宿主上执行 chown -R $(id -u):$(id -g) $workdir"
+  else
+    for d in "$workdir"/*; do
+      [ -e "$d" ] || continue
+      if [ ! -r "$d" ] || { [ -d "$d" ] && [ ! -x "$d" ]; }; then
+        log "WARN: $d 对 uid=$(id -u) 不可读/不可进入；在宿主上执行 chown -R $(id -u):$(id -g) $workdir"
+        break
+      fi
+    done
+  fi
+  log "starting as uid=$(id -u) (no su-exec) connect=$connect name=${BRIDGE_NAME:-agent} roots=${BRIDGE_ROOTS:-/work,/tmp} child_home=$child_home"
   exec /usr/local/bin/bridge "${args[@]}"
 fi

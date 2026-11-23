@@ -275,13 +275,17 @@ func cmdExec(args []string) {
 		}
 		c := client.New(b)
 		t0 := time.Now()
-		code, werr, wrote, st := execRemote(ctx, c, client.ExecReq{
+		// 暂时性启动失败（执行端 workspace 属主抖动 → chdir EACCES、fd 用光……）
+		// 在这里也值得等一会儿：一次抖动就让任务失败、再由上层重投，比等
+		// 一分钟（属主自愈 cron 周期）代价更高。只在"远端还没产生任何输出"
+		// 时重试，避免重复副作用。
+		code, werr, wrote, st := execRemoteWithStartRetry(ctx, c, client.ExecReq{
 			Argv:     argv,
 			Cwd:      *cwd,
 			Env:      traceEnv(traceID),
 			TimeoutS: *timeout,
 			Trace:    traceID,
-		}, *verbose, traceID)
+		}, *verbose, traceID, b.Name)
 		if werr == nil {
 			if isColabTarget(b, tgt.Health) {
 				mgr.NoteRemoteSuccess(b.Name)
@@ -339,6 +343,9 @@ type remoteStats struct {
 	PeakRSSMB int64
 	DurMS     int64
 	Truncated bool
+	// StartErr 是执行端"进程压根没起来"时 exit 帧带的原因（chdir EACCES、
+	// 二进制缺失……）。client.Exec 不把它变成 error，只能从事件里捞。
+	StartErr string
 }
 
 // execTargets 把“显式后端/回退/默认排序”收敛成一个可重复调用的函数，
@@ -368,6 +375,76 @@ func execTargets(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 		}
 	}
 	return targets, chosen, nil
+}
+
+// execRemoteWithStartRetry 在远端"暂时起不来"时按独立预算重试同一个后端。
+//
+// 与会话路径（internal/sessionclient）同一套判断：只有从未产生输出、
+// 且原因像属主/资源抖动时才重试；已经跑了一半再重试会重复副作用。
+func execRemoteWithStartRetry(ctx context.Context, c *client.Client, req client.ExecReq,
+	verbose bool, trace, backend string) (code int, err error, wrote bool, st remoteStats) {
+	attempts := atoiOr(envOr("BRIDGE_START_RETRY_ATTEMPTS", "10"), 10)
+	for attempt := 0; ; attempt++ {
+		code, err, wrote, st = execRemote(ctx, c, req, verbose, trace)
+		// 执行端起不来时 client.Exec 返回 code=-1 + nil error，真实原因只在
+		// exit 事件的 Err 里（见 internal/client/client.go）。两者都要看。
+		reason := st.StartErr
+		if err != nil {
+			reason = err.Error()
+		}
+		if reason == "" || wrote || attempt >= attempts || !transientExecFailure(reason) {
+			return code, err, wrote, st
+		}
+		d := startRetryDelay(attempt)
+		fmt.Fprintf(os.Stderr, "[bridge] %s 暂时起不来（%s）；%s 后重试 %d/%d (trace=%s)\n",
+			backend, reason, d, attempt+1, attempts, trace)
+		t := time.NewTimer(d)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+		case <-t.C:
+		}
+		if ctx.Err() != nil {
+			return code, err, wrote, st
+		}
+	}
+}
+
+// transientExecFailure 判断执行端返回的失败是否属于"过一会儿可能就好"。
+//
+// 执行端 EACCES 的真实原因常常是 cwd 目录不可进入（属主不对），os/exec 会把它
+// 报成 `fork/exec <argv0>: permission denied` —— argv0 会误导人，但归类仍然准确。
+func transientExecFailure(reason string) bool {
+	r := strings.ToLower(reason)
+	if r == "" {
+		return false
+	}
+	for _, mark := range []string{
+		"permission denied",
+		"operation not permitted",
+		"resource temporarily unavailable",
+		"too many open files",
+		"text file busy",
+		"no space left",
+		"device or resource busy",
+	} {
+		if strings.Contains(r, mark) {
+			return true
+		}
+	}
+	return false
+}
+
+// startRetryDelay 是启动重试的退避：0.5s 起翻倍，封顶 15s。
+func startRetryDelay(attempt int) time.Duration {
+	if attempt > 5 { // 先夹住位移，避免 Duration 溢出成任意值
+		attempt = 5
+	}
+	d := 500 * time.Millisecond << uint(attempt)
+	if d > 15*time.Second {
+		d = 15 * time.Second
+	}
+	return d
 }
 
 // execRemote 提交一次远端任务；wrote 表示远端已经产生过输出。
@@ -409,6 +486,13 @@ func execRemote(ctx context.Context, c *client.Client, req client.ExecReq,
 		case "exit":
 			st.DurMS = ev.DurMS
 			st.Truncated = ev.Truncated
+			// 执行端起不来进程时只发一条 code=-1 + Err 的 exit 帧。不打印 Err
+			// 的话控制面只看得到“exit code=-1、零输出”，真实原因（chdir EACCES、
+			// 二进制缺失）完全丢失——和会话的 start_failed 是同一类坑。
+			if ev.Err != "" {
+				st.StartErr = ev.Err
+				fmt.Fprintf(os.Stderr, "[bridge] remote exec 失败: %s (backend=%s trace=%s)\n", ev.Err, b.Name, trace)
+			}
 			if verbose {
 				fmt.Fprintf(os.Stderr, "[bridge] remote exit code=%d dur=%dms truncated=%v backend=%s trace=%s\n",
 					ev.Code, ev.DurMS, ev.Truncated, b.Name, trace)

@@ -292,9 +292,9 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 	// 远端会话只在本地加一个 adapter + shim，不需要按完整 CLI 的 safety 预留；
 	// 留 64MB 给 adapter 启动抖动即可，CLI 的大头在执行端。
 	const adapterSafetyMB = 64
-	adapterFits := !pressureHigh &&
-		adapterCount < pol.Local.MaxLocalAdapters &&
-		headroom >= adapterCost+adapterSafetyMB
+	adapterWhy := adapterBudgetWhy(adapterCount, pol.Local.MaxLocalAdapters,
+		headroom, adapterCost+adapterSafetyMB, pressureHigh, usage.Cgroup.PressureFull10)
+	adapterFits := adapterWhy == ""
 	localFits := adapterFits &&
 		cliCount < pol.Local.MaxLocalCLI &&
 		headroom >= localCost+pol.Local.SafetyMB
@@ -311,7 +311,7 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 	// 提前与运算会把「本机内存连 adapter 都放不下」错报成「没有执行端」，
 	// 排查时会照着错误方向去查 relay/后端（2026-11-22 实战踩到）。
 	d.Rejected = m.rejectReasons(req.Candidates, req.RemoteCapable,
-		remoteCost, adapterFits, now)
+		remoteCost, adapterFits, adapterWhy, now)
 
 	// 1) 活跃租约：同一会话回原处。运行中的进程不能迁移。
 	if l, ok := lf.Leases[req.Key]; ok && pidAlive(l.PID, l.StartTicks) {
@@ -383,7 +383,7 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 		}
 		c, ok := findCandidate(req.Candidates, req.Pin)
 		if ok {
-			fit, why := m.candidateAdmission(c, true, remoteCost, adapterFits, now)
+			fit, why := m.candidateAdmission(c, true, remoteCost, adapterFits, adapterWhy, now)
 			if fit {
 				d.Mode = DecisionRemote
 				d.Backend = c.Name
@@ -451,7 +451,8 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 	}
 
 	// 3) agent 默认落点。
-	ordered := m.rankCandidates(req.Candidates, req.RemoteCapable, remoteCost, adapterFits, now)
+	ordered := m.rankCandidates(req.Candidates, req.RemoteCapable, remoteCost,
+		adapterFits, adapterWhy, now)
 	d.Ordered = names(ordered)
 
 	switch ap.Home {
@@ -478,8 +479,20 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 			d.Lease = m.newLease(req, cls, "local", "local", localCost, remoteCost, now)
 			return d
 		}
+		// 原来这里只有 "no backend fits"。2026-11-23 事故里本机 headroom=0MB、
+		// adapters=6/8，日志却写"没有后端可用"，排查方向直接被带偏到 relay/执行端。
+		// 与下面 local 分支用同一个 queueReason，把真实闸门写出来。
 		d.Mode = DecisionQueue
-		d.Reason = "no backend fits"
+		d.Reason = queueReason(cls, pol, localGate{
+			CliCount:       cliCount,
+			AdapterCount:   adapterCount,
+			HeadroomMB:     headroom,
+			AdapterCostMB:  adapterCost,
+			PressureFull10: usage.Cgroup.PressureFull10,
+			PressureHigh:   pressureHigh,
+			AdapterFits:    adapterFits,
+			LocalFits:      localFits,
+		}, req.Candidates, d.Rejected)
 		return d
 
 	default: // local
@@ -562,10 +575,20 @@ func queueReason(cls string, pol Policy, g localGate, cands []Candidate, rejecte
 	} else {
 		// 只报第一个原因：候选表可能很长，日志要能一眼看完。
 		for _, c := range cands {
-			if why, ok := rejected[c.Name]; ok {
-				fmt.Fprintf(&b, "；执行端 %s 不可用：%s", c.Name, why)
-				break
+			why, ok := rejected[c.Name]
+			if !ok {
+				continue
 			}
+			// 本机 adapter 预算不够时，写成"执行端 X 不可用"是错的读法：远端明明
+			// 健康，只是远端会话也得在本机占一个 adapter。2026-11-23 就是照着这句
+			// 话去查 relay，白花时间。这种情况单独措辞。
+			if strings.HasPrefix(why, adapterBudgetPrefix) {
+				fmt.Fprintf(&b, "；远端 %s 同样进不去——远端会话仍要在本机占一个 adapter：%s",
+					c.Name, why)
+			} else {
+				fmt.Fprintf(&b, "；执行端 %s 不可用：%s", c.Name, why)
+			}
+			break
 		}
 	}
 	return b.String()
@@ -713,10 +736,38 @@ func candidateHeadrooms(c Candidate) (host, cg int64) {
 	return host, cg
 }
 
+// adapterBudgetPrefix 是"本机 adapter 预算不够"这类拒绝原因的稳定前缀。
+// 消费方（queueReason、面板、日志检索）靠它把"本地没余量"和"后端不可用"分开。
+const adapterBudgetPrefix = "local adapter budget"
+
+// adapterBudgetWhy 说明"本机连一个 adapter 都摆不下"的具体原因；返回空串表示放得下。
+//
+// 这里原来只有一个 bool，拒绝原因一律写成 "local adapter budget"。三个完全不同的
+// 处境（PSI 压力过高 / adapter 名额满 / 内存余量不够）共用一句话，排查时只能靠猜：
+// 2026-11-23 事故里就被它带偏，先怀疑 relay 和执行端，实际上是本机内存。
+// 原因串会进日志、面板和 `bridge sched why`，所以带上数字。
+func adapterBudgetWhy(adapterCount, maxAdapters int, headroomMB, needMB int64,
+	pressureHigh bool, pressureFull10 float64) string {
+	var parts []string
+	if pressureHigh {
+		parts = append(parts, fmt.Sprintf("PSI full10 %.1f", pressureFull10))
+	}
+	if maxAdapters > 0 && adapterCount >= maxAdapters {
+		parts = append(parts, fmt.Sprintf("adapters %d/%d", adapterCount, maxAdapters))
+	}
+	if headroomMB < needMB {
+		parts = append(parts, fmt.Sprintf("headroom %dMB < need %dMB", headroomMB, needMB))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return adapterBudgetPrefix + " (" + strings.Join(parts, ", ") + ")"
+}
+
 // candidateAdmission 是远端准入的唯一入口：通用资源 + Colab 租约策略。
 // 返回 (可接, 拒绝原因)。原因会进日志/面板，不能只返回 bool。
 func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int64,
-	adapterFits bool, now time.Time) (bool, string) {
+	adapterFits bool, adapterWhy string, now time.Time) (bool, string) {
 	switch {
 	case !remoteAllowed:
 		return false, "remote disabled"
@@ -725,7 +776,10 @@ func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int6
 	case !c.CanSession:
 		return false, "session unsupported"
 	case !adapterFits:
-		return false, "local adapter budget"
+		if adapterWhy == "" {
+			adapterWhy = adapterBudgetPrefix
+		}
+		return false, adapterWhy
 	case !c.Healthy:
 		return false, "unhealthy"
 	case c.Saturated:
@@ -764,10 +818,10 @@ func (m *Manager) fitForAffinity(c Candidate, estMB int64, adapterFits bool, now
 
 // rejectReasons 返回每个不可用候选的原因；可用的不出现。
 func (m *Manager) rejectReasons(cs []Candidate, remoteAllowed bool, estMB int64,
-	adapterFits bool, now time.Time) map[string]string {
+	adapterFits bool, adapterWhy string, now time.Time) map[string]string {
 	var out map[string]string
 	for _, c := range cs {
-		if ok, why := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, now); !ok {
+		if ok, why := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, adapterWhy, now); !ok {
 			if out == nil {
 				out = map[string]string{}
 			}
@@ -779,13 +833,13 @@ func (m *Manager) rejectReasons(cs []Candidate, remoteAllowed bool, estMB int64,
 
 // rankCandidates 过滤出可用的执行端并按“余量/负载/优先级”排序。
 func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64,
-	adapterFits bool, now time.Time) []Candidate {
+	adapterFits bool, adapterWhy string, now time.Time) []Candidate {
 	if !remoteAllowed {
 		return nil
 	}
 	var out []Candidate
 	for _, c := range cs {
-		if ok, _ := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, now); ok {
+		if ok, _ := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, adapterWhy, now); ok {
 			out = append(out, c)
 		}
 	}

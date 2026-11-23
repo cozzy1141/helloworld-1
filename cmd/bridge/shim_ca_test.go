@@ -11,10 +11,9 @@ func TestRemoteEnvArgv(t *testing.T) {
 	t.Setenv("UV_THREADPOOL_SIZE", "2")
 	got := remoteEnvArgv([]string{"pi", "--mode", "rpc"})
 	want := []string{
-		"/usr/bin/env",
-		"NODE_OPTIONS=--max-old-space-size=128",
-		"UV_THREADPOOL_SIZE=2",
-		"/bin/sh", "-c", caShellScript, "sh",
+		"/bin/sh", "-c",
+		"export NODE_OPTIONS='--max-old-space-size=128'; export UV_THREADPOOL_SIZE='2'; " + caShellScript,
+		"sh",
 		"pi", "--mode", "rpc",
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -27,7 +26,6 @@ func TestRemoteEnvArgvNoNodeTuning(t *testing.T) {
 	t.Setenv("UV_THREADPOOL_SIZE", "")
 	got := remoteEnvArgv([]string{"pi", "--mode", "rpc"})
 	want := []string{
-		"/usr/bin/env",
 		"/bin/sh", "-c", caShellScript, "sh",
 		"pi", "--mode", "rpc",
 	}

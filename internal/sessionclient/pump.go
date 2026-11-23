@@ -51,6 +51,13 @@ type Config struct {
 	// FirstAttempts 是会话尚未建立时的尝试次数。后端压根连不上时应尽快让位给
 	// 下一个后端或本地，而不是把完整的重连预算耗在一个死后端上。
 	FirstAttempts int
+	// StartRetryAttempts 专给"执行端拒绝启动、但原因看起来是暂时的"这一类失败
+	// （cwd 目录不可达的 EACCES/EAGAIN、fd 用光、磁盘满……）。
+	// 这类失败与 FirstAttempts 的语义相反：不该立刻让位，而应多等一会儿——
+	// 2026-11-23 事故里执行端 workspace 属主被临时改成别的 uid，chdir 返回
+	// EACCES，一次抖动就把整条会话判死并回落本地，本地内存随即被吃满。
+	// 0 表示不重试（保持旧行为）。
+	StartRetryAttempts int
 
 	// PingEvery 是保活间隔；3 倍间隔内收不到任何帧即判定链路失联。
 	PingEvery time.Duration
@@ -209,6 +216,7 @@ func Run(ctx context.Context, cfg Config) Result {
 	cfg = p.cfg
 	bo := session.NewBackoff(cfg.BaseDelay, cfg.MaxDelay, 2, time.Now().UnixNano())
 	fails, waited := 0, time.Duration(0)
+	startFails := 0 // 暂时性启动失败的独立预算（见 Config.StartRetryAttempts）
 
 	for {
 		if ctx.Err() != nil {
@@ -237,8 +245,29 @@ func Run(ctx context.Context, cfg Config) Result {
 		cfg.Event(sessionlog.KindDisconnect, out.err.Error(), !p.established)
 
 		if out.attached {
-			fails, waited = 0, 0
+			fails, waited, startFails = 0, 0, 0
 			bo.Reset()
+		}
+		// 暂时性的启动失败（见 Config.StartRetryAttempts）走独立预算：
+		// 不占用 FirstAttempts，也不因为它就把会话判死。
+		if te := (transientError{}); errors.As(out.err, &te) && cfg.StartRetryAttempts > 0 {
+			startFails++
+			if startFails <= cfg.StartRetryAttempts && waited < cfg.MaxTotalWait {
+				d := bo.Next()
+				waited += d
+				cfg.Logf("SESSION-START-RETRY attempt=%d/%d backoff=%s err=%v",
+					startFails, cfg.StartRetryAttempts, d, out.err)
+				cfg.Event(sessionlog.KindRetry, "start retry: "+out.err.Error(), false)
+				t := time.NewTimer(d)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return p.result("cancelled")
+				case <-t.C:
+				}
+				continue
+			}
+			cfg.Logf("SESSION-START-RETRY 预算用尽（%d 次）：按失败处理", startFails)
 		}
 		fails++
 		limit := cfg.MaxAttempts
@@ -522,6 +551,45 @@ type fatalError struct{ msg string }
 
 func (e fatalError) Error() string { return e.msg }
 
+// transientError 标记"对端拒绝，但过一会儿可能就好了"的失败。
+//
+// 与 fatalError 的区别只在重试策略：它不会走 fatalError 的立即放弃分支，
+// 而是由 Run 用 Config.StartRetryAttempts 的独立预算重试。
+type transientError struct{ msg string }
+
+func (e transientError) Error() string { return e.msg }
+
+// transientStartFailure 判断执行端的拒绝理由是否属于"暂时性启动失败"。
+//
+// 执行端现在把原因带在 `start_failed: <cause>` 里（见 internal/server/session.go），
+// 于是这里能区分两类完全不同的东西：
+//   - 可执行文件缺失、参数非法、cwd 不存在 → 重试无用，照旧立即放弃；
+//   - 目录/文件属主不对（EACCES）、资源暂时不足（EAGAIN/ENOSPC/ETXTBSY）→
+//     执行端侧修一下（例如属主自愈 cron）就能好，值得等几十秒。
+//
+// 2026-11-23：workspace 属主抖动 → chdir EACCES → 会话秒回落本地 → 本地内存吃满 →
+// 调度 headroom=0 → 全站排队。把这一分钟等过去，整条链路就不会崩。
+func transientStartFailure(reason string) bool {
+	r := strings.ToLower(reason)
+	if !strings.Contains(r, "start_failed") {
+		return false
+	}
+	for _, mark := range []string{
+		"permission denied",
+		"operation not permitted",
+		"resource temporarily unavailable",
+		"too many open files",
+		"text file busy",
+		"no space left",
+		"device or resource busy",
+	} {
+		if strings.Contains(r, mark) {
+			return true
+		}
+	}
+	return false
+}
+
 // handshake 发 Hello 并等待应答。
 //
 // 返回 legacy=true 表示对端回的是旧式首帧（Meta）——它没有走可恢复路径。
@@ -574,10 +642,17 @@ func (p *pump) handshake(c *conn) (wel proto.Welcome, legacy bool, err error) {
 				continue
 			}
 			if wel.Resync && wel.Reason != "replay_gap" && wel.Reason != "already_exited" {
-				// unknown_session / bad_resume_token / duplicate_session / start_failed：
+				// unknown_session / bad_resume_token / duplicate_session：
 				// 对端明确拒绝，再试多少次都一样。
 				// already_exited 是旧执行端的正常终态：会话在断线宽限期内跑完了，
 				// 它随后会补发 Exit 帧。当成致命错误会把最后几帧和退出码一起丢掉。
+				//
+				// start_failed 要分两类：执行端把原因带在 reason 里，属主/资源类的
+				// 抖动过一会儿就好（transientError，交给 StartRetryAttempts），
+				// 缺可执行文件、参数非法之类重试无用（fatalError）。
+				if transientStartFailure(wel.Reason) {
+					return wel, false, transientError{"server refused session (transient): " + wel.Reason}
+				}
 				return wel, false, fatalError{"server refused session: " + wel.Reason}
 			}
 			if wel.SessionID != "" {

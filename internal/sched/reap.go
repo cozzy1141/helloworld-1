@@ -14,6 +14,7 @@ package sched
 // 永远保留最新创建的 KeepNewest 个 adapter；扫描/状态任何异常都 fail-closed。
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,19 +32,34 @@ const (
 	ReapScopeWrapper = "wrapper"
 	ReapScopeTree    = "tree"
 
-	DefaultReapCgroup        = "system.slice/codeg.service"
-	defaultReapMinAge        = 300 * time.Second
-	defaultReapGrace         = 5 * time.Second
-	defaultReapMaxKills      = 20
-	reapStateVersion         = 1
-	reapClockTicks           = 100 // Linux x86_64 常见 USER_HZ
-	reapStateTTL             = 24 * time.Hour
-	reapStateMaxEntries      = 4096
-	reapCallerEnv            = "CODEG_CLI_CALLER"
-	reapThreadPrefix         = "acp-conn-"
-	reapIdentityHopLimit     = 64
-	reapUnlimitedKill    int = int(^uint(0) >> 1)
+	DefaultReapCgroup            = "system.slice/codeg.service"
+	defaultReapMinAge            = 300 * time.Second
+	defaultReapGrace             = 5 * time.Second
+	defaultReapMaxKills          = 20
+	defaultReapZombieMinAge      = 120 * time.Second
+	reapMinZombieMinAge          = 60 * time.Second
+	defaultReapQueuedTimeout     = 600 * time.Second
+	reapMinQueuedTimeout         = 120 * time.Second
+	reapStateVersion             = 1
+	reapClockTicks               = 100 // Linux x86_64 常见 USER_HZ
+	reapStateTTL                 = 24 * time.Hour
+	reapStateMaxEntries          = 4096
+	reapCallerEnv                = "CODEG_CLI_CALLER"
+	reapThreadPrefix             = "acp-conn-"
+	reapIdentityHopLimit         = 64
+	reapUnlimitedKill        int = int(^uint(0) >> 1)
 )
+
+// 只有这些状态属于“adapter 正在 spawn / 握手”，此时线程存在是正常的，不碰。
+// 其余状态（connected/prompting/idle/error/stopped/…）一律按“可能有僵尸线程”
+// 处理：安全边界不靠状态白名单，而靠 reapAdapterAlive——只要该 UUID 的 adapter
+// 还活着就不动。用白名单的话，codeg 新增一个状态名就会让僵尸线程重新把整组
+// 钉在 Active 上，defect-B 的死锁原样复发。
+var reapZombieSpawningStatus = map[string]bool{
+	"connecting":   true,
+	"initializing": true,
+	"starting":     true,
+}
 
 var (
 	reapThreadRe = regexp.MustCompile(`(?i)^acp-conn-([0-9a-f]{6})$`)
@@ -67,6 +83,21 @@ type ReapConfig struct {
 	MaxKills         int
 
 	StatePath string
+
+	// DisconnectZombies 对“codeg 线程还在、但 adapter 进程已经没了”的连接
+	// 调用 codeg /api/acp_disconnect。这类僵尸线程通常由 adapter 的后代继承了
+	// ACP stdout 管道、adapter 被 kill 后后代仍存活造成；codeg 自己不会回收。
+	// CodegAPI 为 nil 时从 codeg 进程环境自动发现；测试可注入假实现。
+	DisconnectZombies bool
+	ZombieMinAge      time.Duration
+
+	// DisconnectQueued 对“adapter 还活着、但它拉起的 agent 进程已经退出”的
+	// 连接调用 /api/acp_disconnect。排队超时后 agentwrap 会 os.Exit(1)，adapter
+	// 却继续挂着，前端不断重试，本地 adapter 名额被占满。健康会话的 agent 在
+	// 两次 prompt 之间仍然存活，因此不会被误判。
+	DisconnectQueued bool
+	QueuedTimeout    time.Duration
+	CodegAPI         CodegConnectionAPI
 
 	// 测试注入点。
 	Now         time.Time
@@ -93,6 +124,7 @@ func (osReapSignaler) Kill(pid int, sig syscall.Signal) error { return syscall.K
 type ReapAction struct {
 	UUID     string `json:"uuid"`
 	PID      int    `json:"pid"`
+	TID      int    `json:"tid,omitempty"`
 	Comm     string `json:"comm"`
 	AgeS     int64  `json:"age_s"`
 	Reason   string `json:"reason"`
@@ -112,6 +144,9 @@ type ReapReport struct {
 	Killed           int          `json:"killed"`
 	Sigkilled        int          `json:"sigkilled"`
 	Skipped          int          `json:"skipped"`
+	Zombies          int          `json:"zombies"`
+	Queued           int          `json:"queued"`
+	Disconnected     int          `json:"disconnected"`
 	Actions          []ReapAction `json:"actions,omitempty"`
 	Warnings         []string     `json:"warnings,omitempty"`
 	HeadroomBeforeMB int64        `json:"headroom_before_mb"`
@@ -128,6 +163,7 @@ type reapProc struct {
 	PID        int
 	PPID       int
 	UID        uint32
+	State      string
 	Comm       string
 	Argv       []string
 	Cgroup     string
@@ -137,6 +173,14 @@ type reapProc struct {
 	Adapter    bool
 	Wrapper    bool
 	Descendant bool
+}
+
+// reapThread 是 codeg-server 的 acp-conn-<uuid[:6]> 线程。
+// StartTicks 用于判断僵尸连接已经挂了多久（线程创建时间）。
+type reapThread struct {
+	Prefix     string
+	TID        int
+	StartTicks uint64
 }
 
 type reapGroup struct {
@@ -210,6 +254,18 @@ func normalizeReapConfig(cfg ReapConfig) ReapConfig {
 	if cfg.Grace < 0 {
 		cfg.Grace = 0
 	}
+	if cfg.ZombieMinAge <= 0 {
+		cfg.ZombieMinAge = defaultReapZombieMinAge
+	}
+	if cfg.ZombieMinAge < reapMinZombieMinAge {
+		cfg.ZombieMinAge = reapMinZombieMinAge
+	}
+	if cfg.QueuedTimeout <= 0 {
+		cfg.QueuedTimeout = defaultReapQueuedTimeout
+	}
+	if cfg.QueuedTimeout < reapMinQueuedTimeout {
+		cfg.QueuedTimeout = reapMinQueuedTimeout
+	}
 	if cfg.MaxKills == 0 {
 		cfg.MaxKills = defaultReapMaxKills
 	}
@@ -262,6 +318,14 @@ func ReapCodegAdapters(cfg ReapConfig) (ReapReport, error) {
 	if !ageOK {
 		rep.Warnings = append(rep.Warnings, "cannot determine boot time; refusing to kill")
 	}
+	// 僵尸 acp-conn（adapter 已死、只有 codeg 线程还挂着）必须先于分组回收：
+	// 分组是否“活跃”完全由线程是否存在决定，僵尸线程会让整组永远 Active、
+	// eligible 恒为 0，回收器形同虚设。这里先断开僵尸连接并把线程从集合里摘掉，
+	// 后续分组/判定看到的才是真实状态。
+	reclaimZombieConnections(cfg, codegPID, procs, threads, &rep)
+	// 排队超时留下的“adapter 空转”连接：僵尸回收之后再做，二者条件互斥。
+	reclaimQueueTimeouts(cfg, codegPID, procs, threads, &rep)
+
 	groups := groupReapProcs(procs, codegPID, threads, cfg, ages)
 	rep.Groups = len(groups)
 	rep.Warnings = append(rep.Warnings, reapPrefixCollisions(groups)...)
@@ -416,7 +480,7 @@ func reapDisplayName(p *reapProc) string {
 
 // scanReapProcs 扫描 /proc 中属于目标 cgroup（含嵌套子 cgroup）的进程，
 // 并读取 codeg-server 的 acp-conn 线程集合。
-func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string]bool, error) {
+func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string]reapThread, error) {
 	ents, err := os.ReadDir(procRoot)
 	if err != nil {
 		return nil, 0, 0, nil, err
@@ -435,7 +499,7 @@ func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string
 		if err != nil || len(argv) == 0 {
 			continue
 		}
-		ppid, ticks, err := reapStatAt(procRoot, pid)
+		ppid, state, ticks, err := reapStatAt(procRoot, pid)
 		if err != nil {
 			continue
 		}
@@ -449,6 +513,7 @@ func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string
 			PID:        pid,
 			PPID:       ppid,
 			UID:        uid,
+			State:      state,
 			Comm:       comm,
 			Argv:       argv,
 			Cgroup:     cg,
@@ -484,7 +549,7 @@ func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string
 		return procs, 0, 0, nil, nil
 	}
 
-	threads := map[string]bool{}
+	threads := map[string]reapThread{}
 	taskDir := filepath.Join(procRoot, strconv.Itoa(codeg.PID), "task")
 	tents, err := os.ReadDir(taskDir)
 	if err != nil {
@@ -497,9 +562,17 @@ func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string
 			continue
 		}
 		name := strings.TrimSpace(string(raw))
-		if m := reapThreadRe.FindStringSubmatch(name); m != nil {
-			threads[strings.ToLower(m[1])] = true
+		m := reapThreadRe.FindStringSubmatch(name)
+		if m == nil {
+			continue
 		}
+		tid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		prefix := strings.ToLower(m[1])
+		ticks, _ := reapThreadStartTicks(filepath.Join(taskDir, e.Name(), "stat"))
+		threads[prefix] = reapThread{Prefix: prefix, TID: tid, StartTicks: ticks}
 	}
 
 	// 环境变量被清空的子进程，按父链继承最近的 CODEG_CLI_CALLER。
@@ -554,7 +627,7 @@ func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string
 	return procs, codeg.PID, codeg.StartTicks, threads, nil
 }
 
-func groupReapProcs(procs []reapProc, codegPID int, threads map[string]bool, cfg ReapConfig, ages map[int]time.Duration) []*reapGroup {
+func groupReapProcs(procs []reapProc, codegPID int, threads map[string]reapThread, cfg ReapConfig, ages map[int]time.Duration) []*reapGroup {
 	protected := map[int]bool{codegPID: true, cfg.SelfPID: true}
 	for _, pid := range cfg.ProtectPIDs {
 		protected[pid] = true
@@ -603,8 +676,10 @@ func groupReapProcs(procs []reapProc, codegPID int, threads map[string]bool, cfg
 	out := make([]*reapGroup, 0, len(order))
 	for _, uuid := range order {
 		g := groups[uuid]
-		if len(uuid) >= 6 && threads[strings.ToLower(uuid[:6])] {
-			g.Active = true
+		if len(uuid) >= 6 {
+			if _, ok := threads[strings.ToLower(uuid[:6])]; ok {
+				g.Active = true
+			}
 		}
 		g.Newest = newest[uuid]
 		for _, p := range g.Procs {
@@ -629,6 +704,273 @@ func groupReapProcs(procs []reapProc, codegPID int, threads map[string]bool, cfg
 		out = append(out, g)
 	}
 	return out
+}
+
+// reapAdapterAlive 判断某个连接 UUID 是否仍有存活的 adapter 进程。
+//
+// codeg 直接 spawn adapter，因此“adapter”的可靠特征是 PPID == codeg-server。
+// 自定义 agent 的路径名不在 isAdapterArgv 白名单里，不能只靠 argv 判断；
+// 反过来，adapter 的后代（CLI、工具进程、shim）也可能继承 CODEG_CLI_CALLER，
+// 但它们不是 adapter，不能用来证明连接还活着。
+func reapAdapterAlive(procs []reapProc, codegPID int, uuid string) bool {
+	for i := range procs {
+		p := &procs[i]
+		if p.State == "Z" {
+			continue // 僵尸进程不持有 fd，不能算活着
+		}
+		if p.PPID == codegPID {
+			if strings.EqualFold(p.Caller, uuid) {
+				return true
+			}
+			if p.Caller == "" && reapPlausibleAdapter(p) {
+				// codeg 直系子进程但读不到 CODEG_CLI_CALLER：无法判断它属于哪条
+				// 连接。只能按“活着”处理——误断开会掐断真实会话，漏回收下一轮
+				// 还能补。（codeg 还会直接 spawn `bash -l -i` 之类与 ACP 无关的
+				// 子进程，所以不能对“任意无 Caller 直系子进程”一律否决。）
+				return true
+			}
+			continue
+		}
+		if p.Adapter && strings.EqualFold(p.Caller, uuid) {
+			return true
+		}
+	}
+	return false
+}
+
+// reapPlausibleAdapter 判断一个“拿不到 Caller”的进程是否可能是 adapter。
+// 白名单（isAdapterArgv）只覆盖内置 agent；自定义 agent 常是 node/python 起的，
+// 所以要按解释器兜底。
+func reapPlausibleAdapter(p *reapProc) bool {
+	if p.Adapter {
+		return true
+	}
+	if len(p.Argv) == 0 {
+		return false
+	}
+	switch filepath.Base(p.Argv[0]) {
+	case "node", "bun", "deno", "python", "python3", "uv", "acp-remote", "bridge":
+		return true
+	}
+	return false
+}
+
+// reclaimZombieConnections 回收“codeg 线程还在、adapter 已死”的连接。
+//
+// 复现路径：adapter 被 kill 后，它的某个后代（继承了 ACP stdout 管道）仍活着，
+// codeg 的读线程永远等不到 EOF，于是 acp-conn-<uuid[:6]> 变成僵尸线程，
+// 连接表里仍然是 connected/prompting。UI 之后对这条连接的 prompt/重连会一直
+// 转圈。codeg 没有 kill 线程的接口，但 /api/acp_disconnect 能立刻清掉它。
+//
+// 安全边界：跳过 status=connecting/initializing/starting（spawn 中）、线程不存在、
+// codeg 直系子进程里还能找到该 UUID 的 adapter、线程存活不足 ZombieMinAge 的连接；
+// 任何信息缺失（读不到 boot time、线程 stat、API）都跳过。状态白名单只用来避开
+// spawn 抢跑，真正的安全边界是“adapter 还活着就不动”。
+func reclaimZombieConnections(cfg ReapConfig, codegPID int, procs []reapProc, threads map[string]reapThread, rep *ReapReport) {
+	if !cfg.DisconnectZombies || codegPID <= 0 {
+		return
+	}
+	api := cfg.CodegAPI
+	if api == nil {
+		discovered, err := DiscoverCodegAPI(cfg.ProcRoot, codegPID)
+		if err != nil {
+			rep.Warnings = append(rep.Warnings, "zombie: "+err.Error())
+			return
+		}
+		api = discovered
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conns, err := api.ListConnections(ctx)
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, "zombie: list codeg connections: "+err.Error())
+		return
+	}
+	btime, ageOK := reapBootTime(cfg.ProcRoot, cfg.Now)
+	if !ageOK {
+		rep.Warnings = append(rep.Warnings, "zombie: cannot determine boot time; refusing to disconnect")
+		return
+	}
+
+	// 线程名只有 UUID 前 6 位；前缀冲突时无法安全判断，整组跳过。
+	prefixCount := map[string]int{}
+	for _, c := range conns {
+		id := strings.ToLower(strings.TrimSpace(c.ID))
+		if reapUUIDRe.MatchString(id) {
+			prefixCount[id[:6]]++
+		}
+	}
+
+	for _, c := range conns {
+		id := strings.ToLower(strings.TrimSpace(c.ID))
+		if !reapUUIDRe.MatchString(id) {
+			continue
+		}
+		if reapZombieSpawningStatus[strings.ToLower(strings.TrimSpace(c.Status))] {
+			continue
+		}
+		prefix := id[:6]
+		if prefixCount[prefix] != 1 {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("zombie: connection prefix collision %s; skipping", prefix))
+			continue
+		}
+		th, ok := threads[prefix]
+		if !ok || th.StartTicks == 0 {
+			continue
+		}
+		if reapAdapterAlive(procs, codegPID, id) {
+			continue
+		}
+		age := int64(cfg.Now.Unix() - btime - int64(th.StartTicks)/reapClockTicks)
+		if age < 0 {
+			age = 0
+		}
+		if time.Duration(age)*time.Second < cfg.ZombieMinAge {
+			continue
+		}
+		rep.Zombies++
+		action := ReapAction{
+			UUID:   id,
+			TID:    th.TID,
+			Comm:   "acp-conn",
+			AgeS:   age,
+			Reason: "zombie acp-conn: adapter process gone",
+		}
+		// 无论是否 dry-run，都把僵尸线程从集合里摘掉：断连之后它就不会再
+		// 让这一组被判为 Active。dry-run 也照做，否则报告里的下游判定与
+		// 真实运行不一致。
+		delete(threads, prefix)
+		if cfg.DryRun {
+			action.Signal = "DRY-RUN"
+			rep.Actions = append(rep.Actions, action)
+			continue
+		}
+		if err := api.DisconnectConnection(ctx, id); err != nil {
+			// 断连失败就把它放回去：线程确实还在，不能谎报该组已不活跃。
+			threads[prefix] = th
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("zombie: disconnect %s: %v", id, err))
+			continue
+		}
+		action.Signal = "DISCONNECT"
+		rep.Actions = append(rep.Actions, action)
+		rep.Disconnected++
+	}
+}
+
+// reclaimQueueTimeouts 回收“adapter 还活着、但它拉起的 agent 已经退出”的连接。
+//
+// 排队超时的典型后果：agentwrap 等不到名额后 os.Exit(1)，adapter（codeg 直系
+// 子进程）却还挂着，连接状态仍是 connected/prompting，前端会不断重试。codeg 的
+// 空闲清扫只看“有没有输出”，对这类空转连接无能为力，本地 adapter 名额被占满后
+// headroom 归零、整机排队（2026-11-23 死锁）。
+//
+// 判定：连接 active、线程存活超过 QueuedTimeout、adapter 仍在、且该 UUID 下
+// 找不到任何非 adapter 的存活进程（agent/CLI/shim 全没了）。此时用
+// /api/acp_disconnect 断开，停止前端重试。健康会话的 agent 进程在两次 prompt
+// 之间仍然存活，因此不会被误判。
+func reclaimQueueTimeouts(cfg ReapConfig, codegPID int, procs []reapProc, threads map[string]reapThread, rep *ReapReport) {
+	if !cfg.DisconnectQueued || codegPID <= 0 {
+		return
+	}
+	api := cfg.CodegAPI
+	if api == nil {
+		discovered, err := DiscoverCodegAPI(cfg.ProcRoot, codegPID)
+		if err != nil {
+			rep.Warnings = append(rep.Warnings, "queued: "+err.Error())
+			return
+		}
+		api = discovered
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conns, err := api.ListConnections(ctx)
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, "queued: list codeg connections: "+err.Error())
+		return
+	}
+	btime, ageOK := reapBootTime(cfg.ProcRoot, cfg.Now)
+	if !ageOK {
+		rep.Warnings = append(rep.Warnings, "queued: cannot determine boot time; refusing to disconnect")
+		return
+	}
+	prefixCount := map[string]int{}
+	for _, c := range conns {
+		id := strings.ToLower(strings.TrimSpace(c.ID))
+		if reapUUIDRe.MatchString(id) {
+			prefixCount[id[:6]]++
+		}
+	}
+	for _, c := range conns {
+		id := strings.ToLower(strings.TrimSpace(c.ID))
+		if !reapUUIDRe.MatchString(id) {
+			continue
+		}
+		if reapZombieSpawningStatus[strings.ToLower(strings.TrimSpace(c.Status))] {
+			continue // 正在 spawn/握手的连接可能还没拉起 agent，不能判为排队空转
+		}
+		prefix := id[:6]
+		if prefixCount[prefix] != 1 {
+			continue
+		}
+		th, ok := threads[prefix]
+		if !ok || th.StartTicks == 0 {
+			continue
+		}
+		if !reapAdapterAlive(procs, codegPID, id) {
+			continue // adapter 已死：由 reclaimZombieConnections 处理
+		}
+		if reapAgentAlive(procs, codegPID, id) {
+			continue // agent 还活着：健康会话
+		}
+		age := int64(cfg.Now.Unix() - btime - int64(th.StartTicks)/reapClockTicks)
+		if age < 0 {
+			age = 0
+		}
+		if time.Duration(age)*time.Second < cfg.QueuedTimeout {
+			continue
+		}
+		rep.Queued++
+		action := ReapAction{
+			UUID:   id,
+			TID:    th.TID,
+			Comm:   "acp-conn",
+			AgeS:   age,
+			Reason: "queued: adapter alive but agent process gone",
+		}
+		// 无论是否 dry-run 都摘掉线程：断连后它不会再让该组被判 Active。
+		delete(threads, prefix)
+		if cfg.DryRun {
+			action.Signal = "DRY-RUN"
+			rep.Actions = append(rep.Actions, action)
+			continue
+		}
+		if err := api.DisconnectConnection(ctx, id); err != nil {
+			threads[prefix] = th
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("queued: disconnect %s: %v", id, err))
+			continue
+		}
+		action.Signal = "DISCONNECT"
+		rep.Actions = append(rep.Actions, action)
+		rep.Disconnected++
+	}
+}
+
+// reapAgentAlive 判断某个连接是否还有非 adapter 的存活进程（agent/CLI/shim）。
+func reapAgentAlive(procs []reapProc, codegPID int, uuid string) bool {
+	for i := range procs {
+		p := &procs[i]
+		if p.State == "Z" {
+			continue
+		}
+		if !strings.EqualFold(p.Caller, uuid) {
+			continue
+		}
+		if p.PID == codegPID || p.PPID == codegPID || p.Adapter {
+			continue // adapter 本身不算 agent
+		}
+		return true
+	}
+	return false
 }
 
 // newestAdapterUUIDs 返回最新创建的 N 个 adapter 所在连接 UUID。
@@ -770,22 +1112,38 @@ func reapCommAt(procRoot string, pid int) (string, error) {
 	return strings.TrimSpace(string(raw)), nil
 }
 
-func reapStatAt(procRoot string, pid int) (int, uint64, error) {
+func reapStatAt(procRoot string, pid int) (int, string, uint64, error) {
 	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
 	if err != nil {
-		return 0, 0, err
+		return 0, "", 0, err
 	}
-	i := strings.LastIndexByte(string(raw), ')')
+	return parseReapStat(string(raw))
+}
+
+// parseReapStat 解析 /proc/<pid>/stat（或 task/<tid>/stat），返回
+// (ppid, state, starttime ticks)。state 为 R/S/D/Z/... 单字符。
+func parseReapStat(raw string) (int, string, uint64, error) {
+	i := strings.LastIndexByte(raw, ')')
 	if i < 0 {
-		return 0, 0, errors.New("bad stat: no comm")
+		return 0, "", 0, errors.New("bad stat: no comm")
 	}
-	fields := strings.Fields(string(raw[i+1:]))
+	fields := strings.Fields(raw[i+1:])
 	if len(fields) < 20 {
-		return 0, 0, errors.New("bad stat: short")
+		return 0, "", 0, errors.New("bad stat: short")
 	}
+	state := fields[0]
 	ppid, _ := strconv.Atoi(fields[1])
 	ticks, _ := strconv.ParseUint(fields[19], 10, 64)
-	return ppid, ticks, nil
+	return ppid, state, ticks, nil
+}
+
+func reapThreadStartTicks(statPath string) (uint64, error) {
+	raw, err := os.ReadFile(statPath)
+	if err != nil {
+		return 0, err
+	}
+	_, _, ticks, err := parseReapStat(string(raw))
+	return ticks, err
 }
 
 func reapUIDAt(procRoot string, pid int) (uint32, error) {

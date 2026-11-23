@@ -75,6 +75,10 @@ func cmdSchedReap(args []string) {
 	noSigkill := fs.Bool("no-sigkill", false, "只发 SIGTERM，不做 SIGKILL 兜底")
 	grace := fs.Duration("grace", time.Duration(policy.Reap.GraceS)*time.Second, "SIGTERM 后等待多久再考虑 SIGKILL")
 	maxKills := fs.Int("max-kills", policy.Reap.MaxKills, "单次最多处理的进程数；<0 表示不限")
+	noDisconnectZombies := fs.Bool("no-disconnect-zombies", false, "不清理 adapter 已死但 codeg 线程仍在的僵尸连接")
+	zombieMinAge := fs.Duration("zombie-min-age", time.Duration(policy.Reap.ZombieMinAgeS)*time.Second, "僵尸 acp-conn 的判定阈值（不低于 60s）")
+	noDisconnectQueued := fs.Bool("no-disconnect-queued", false, "不断开“adapter 空转（agent 已退出）”的排队超时连接")
+	queuedMinAge := fs.Duration("queued-min-age", time.Duration(policy.Reap.QueuedTimeoutS)*time.Second, "排队超时连接的判定阈值（不低于 120s）")
 	statePath := fs.String("state", "", "状态文件（默认 ~/.local/state/bridge/reap-state.json）")
 	logPath := fs.String("log", envOr("BRIDGE_REAP_LOG", sched.DefaultReapLogPath()), "审计日志路径")
 	logMax := fs.Int64("log-max-bytes", 5<<20, "日志超过多少字节后轮转为 .1；0 关闭")
@@ -91,6 +95,20 @@ func cmdSchedReap(args []string) {
 	if *minAge < 300*time.Second && !*allowShort {
 		fmt.Fprintf(os.Stderr, "sched reap: min-age %s 低于安全下限，已提升到 300s\n", minAge.String())
 		*minAge = 300 * time.Second
+	}
+	if *zombieMinAge <= 0 {
+		*zombieMinAge = time.Duration(policy.Reap.ZombieMinAgeS) * time.Second
+	}
+	if *zombieMinAge < 60*time.Second && !*allowShort {
+		fmt.Fprintf(os.Stderr, "sched reap: zombie-min-age %s 低于安全下限，已提升到 60s\n", zombieMinAge.String())
+		*zombieMinAge = 60 * time.Second
+	}
+	if *queuedMinAge <= 0 {
+		*queuedMinAge = time.Duration(policy.Reap.QueuedTimeoutS) * time.Second
+	}
+	if *queuedMinAge < 120*time.Second && !*allowShort {
+		fmt.Fprintf(os.Stderr, "sched reap: queued-min-age %s 低于安全下限，已提升到 120s\n", queuedMinAge.String())
+		*queuedMinAge = 120 * time.Second
 	}
 	if *scope != sched.ReapScopeTree {
 		*scope = sched.ReapScopeWrapper
@@ -128,20 +146,26 @@ func cmdSchedReap(args []string) {
 		reserve = 300
 	}
 	sigkill := !*noSigkill && reapBoolOr(policy.Reap.Sigkill, true)
+	disconnectZombies := !*noDisconnectZombies && reapBoolOr(policy.Reap.DisconnectZombies, true)
+	disconnectQueued := !*noDisconnectQueued && reapBoolOr(policy.Reap.DisconnectQueued, true)
 	leasePIDs := loadLeaseAdapterPIDs()
 
 	cfg := sched.ReapConfig{
-		CgroupPath:       *cgroup,
-		MinAge:           *minAge,
-		KeepNewest:       *keepNewest,
-		Scope:            *scope,
-		DryRun:           *dryRun,
-		BootstrapOrphans: *bootstrap,
-		Grace:            *grace,
-		Sigkill:          sigkill,
-		MaxKills:         *maxKills,
-		StatePath:        *statePath,
-		LeaseAdapterPIDs: leasePIDs,
+		CgroupPath:        *cgroup,
+		MinAge:            *minAge,
+		KeepNewest:        *keepNewest,
+		Scope:             *scope,
+		DryRun:            *dryRun,
+		BootstrapOrphans:  *bootstrap,
+		Grace:             *grace,
+		Sigkill:           sigkill,
+		MaxKills:          *maxKills,
+		StatePath:         *statePath,
+		LeaseAdapterPIDs:  leasePIDs,
+		DisconnectZombies: disconnectZombies,
+		ZombieMinAge:      *zombieMinAge,
+		DisconnectQueued:  disconnectQueued,
+		QueuedTimeout:     *queuedMinAge,
 	}
 
 	runOnce := func() error {
@@ -164,12 +188,17 @@ func cmdSchedReap(args []string) {
 			if *jsonOut {
 				printReapJSON(rep)
 			} else {
-				fmt.Printf("sched reap: codeg=%d groups=%d active=%d eligible=%d killed=%d sigkilled=%d skipped=%d headroom=%dMB->%dMB adapters=%d->%d dry_run=%v\n",
+				fmt.Printf("sched reap: codeg=%d groups=%d active=%d eligible=%d killed=%d sigkilled=%d skipped=%d zombies=%d queued=%d disconnected=%d headroom=%dMB->%dMB adapters=%d->%d dry_run=%v\n",
 					rep.CodegPID, rep.Groups, rep.Active, rep.Eligible, rep.Killed, rep.Sigkilled, rep.Skipped,
+					rep.Zombies, rep.Queued, rep.Disconnected,
 					rep.HeadroomBeforeMB, rep.HeadroomAfterMB, rep.AdapterBefore, rep.AdapterAfter, rep.DryRun)
 				for _, a := range rep.Actions {
-					fmt.Printf("  %s pid=%d comm=%s age=%ds uuid=%s%s\n",
-						a.Signal, a.PID, a.Comm, a.AgeS, a.UUID, reapLeaseSuffix(a.LeaseKey))
+					tid := ""
+					if a.TID > 0 {
+						tid = fmt.Sprintf(" tid=%d", a.TID)
+					}
+					fmt.Printf("  %s pid=%d comm=%s age=%ds uuid=%s%s%s\n",
+						a.Signal, a.PID, a.Comm, a.AgeS, a.UUID, tid, reapLeaseSuffix(a.LeaseKey))
 				}
 				for _, w := range rep.Warnings {
 					fmt.Fprintf(os.Stderr, "  warning: %s\n", w)

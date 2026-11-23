@@ -409,6 +409,154 @@ func TestPumpSessionGoneIsFatal(t *testing.T) {
 	}
 }
 
+// TestPumpRetriesTransientStartFailure 覆盖 2026-11-23 事故的核心放大环节：
+// 执行端 workspace 属主被临时改成别的 uid，chdir(cwd) 返回 EACCES，执行端
+// reject 出 `start_failed: ... permission denied`。旧行为是把它当成"后端已死"
+// 立即放弃并回落本地；本地内存被这样一次次填满后，调度器 headroom=0、全站排队。
+//
+// 这里把 cwd 先设成不可进入（chmod 000，属主也进不去），等重试发生后再放开：
+// 期望会话最终照样起来，而不是回落。
+func TestPumpRetriesTransientStartFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 不受目录权限限制，无法构造 EACCES")
+	}
+	h := newHarness(t, server.Config{SessionDetachGrace: time.Minute})
+	locked := filepath.Join(h.root, "locked")
+	if err := os.Mkdir(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	in := NewInput(1 << 20)
+	var out syncBuf
+	var lg logSink
+	argv := []string{"sh", "-c", "echo up"}
+
+	cfg := Config{
+		Dial: func(ctx context.Context) (*websocket.Conn, error) {
+			return h.cl.SessionResumable(ctx, locked, argv)
+		},
+		Resume:             true,
+		Input:              in,
+		Stdout:             &out,
+		Stderr:             &out,
+		Logf:               lg.logf,
+		BaseDelay:          5 * time.Millisecond,
+		MaxDelay:           40 * time.Millisecond,
+		MaxTotalWait:       5 * time.Second,
+		StartRetryAttempts: 10,
+		PingEvery:          200 * time.Millisecond,
+	}
+
+	done := make(chan Result, 1)
+	go func() { done <- Run(context.Background(), cfg) }()
+
+	// 至少重试过一次之后再放开目录权限。
+	waitFor(t, 5*time.Second, "出现 SESSION-START-RETRY", func() bool {
+		lg.mu.Lock()
+		defer lg.mu.Unlock()
+		for _, l := range lg.lines {
+			if strings.Contains(l, "SESSION-START-RETRY attempt=2") {
+				return true
+			}
+		}
+		return false
+	})
+	if err := os.Chmod(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	res := <-done
+	if !res.Exited || res.Fallback {
+		t.Fatalf("抖动过后应正常起会话而不是回落：%+v\n%s", res, lg.dump())
+	}
+	if got := out.String(); got != "up\n" {
+		t.Fatalf("输出=%q，期望 %q\n%s", got, "up\n", lg.dump())
+	}
+}
+
+// TestPumpTransientStartFailureGivesUp 确认重试是有界的：预算用尽后仍然回落，
+// 不能因为"可能是暂时的"就把会话永远挂在那里。
+func TestPumpTransientStartFailureGivesUp(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 不受目录权限限制，无法构造 EACCES")
+	}
+	h := newHarness(t, server.Config{SessionDetachGrace: time.Minute})
+	locked := filepath.Join(h.root, "locked")
+	if err := os.Mkdir(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	in := NewInput(1 << 20)
+	var out syncBuf
+	var lg logSink
+	argv := []string{"sh", "-c", "echo never"}
+
+	cfg := Config{
+		Dial: func(ctx context.Context) (*websocket.Conn, error) {
+			return h.cl.SessionResumable(ctx, locked, argv)
+		},
+		Resume:             true,
+		Input:              in,
+		Stdout:             &out,
+		Stderr:             &out,
+		Logf:               lg.logf,
+		BaseDelay:          5 * time.Millisecond,
+		MaxDelay:           20 * time.Millisecond,
+		MaxTotalWait:       3 * time.Second,
+		StartRetryAttempts: 3,
+		PingEvery:          200 * time.Millisecond,
+	}
+
+	res := Run(context.Background(), cfg)
+	if !res.Fallback || res.Exited {
+		t.Fatalf("预算用尽后应可安全回落本地：%+v\n%s", res, lg.dump())
+	}
+	if res.ErrorCode != "adapter_start_failed" {
+		t.Fatalf("ErrorCode=%q，期望 adapter_start_failed（分类不能被重试改掉）", res.ErrorCode)
+	}
+	if !strings.Contains(res.Reason, "start_failed") {
+		t.Fatalf("Reason=%q，应保留执行端给的原因", res.Reason)
+	}
+	if !strings.Contains(lg.dump(), "SESSION-START-RETRY 预算用尽") {
+		t.Fatalf("应在日志里说明预算用尽：\n%s", lg.dump())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("不该有输出：%q", out.String())
+	}
+}
+
+// TestTransientStartFailureClass 把"值得等"和"等也没用"分开，避免重试把
+// 真正的永久错误也拖成几十秒的静默。
+func TestTransientStartFailureClass(t *testing.T) {
+	cases := []struct {
+		reason string
+		want   bool
+	}{
+		{"server refused session (transient): start_failed: fork/exec /usr/bin/env: permission denied", true},
+		{"start_failed: chdir /work/x: permission denied", true},
+		{"start_failed: fork/exec /bin/sh: resource temporarily unavailable", true},
+		{"start_failed: no space left on device", true},
+		{"start_failed: fork/exec /opt/bridge/bin/claude: no such file or directory", false},
+		{"start_failed: 参数非法", false},
+		{"unknown_session", false},
+		{"bad_resume_token", false},
+		{"", false},
+	}
+	for _, c := range cases {
+		if got := transientStartFailure(c.reason); got != c.want {
+			t.Errorf("transientStartFailure(%q)=%v，期望 %v", c.reason, got, c.want)
+		}
+	}
+}
+
 // 调用方取消（shim 收到终止信号）：执行端应立刻回收，而不是空等一个宽限期。
 func TestPumpCancelReapsRemoteImmediately(t *testing.T) {
 	h := newHarness(t, server.Config{SessionDetachGrace: time.Minute})

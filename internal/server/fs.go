@@ -1,9 +1,11 @@
 package server
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 
 	"github.com/stickland1101/bridge/internal/archive"
@@ -35,13 +37,78 @@ func (s *Server) handleFSPut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	n, err := archive.ExtractTarGz(io.LimitReader(r.Body, maxTarBytes), dest)
+	n, err := extractInto(r.Body, dest)
 	if err != nil {
 		http.Error(w, "extract: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	writeJSON(w, map[string]any{"ok": true, "files": n, "dest": dest})
+}
+
+// extractInto 把 tar.gz 流解到 dest。
+//
+// dest 为空或不存在时（autopush 的前提就是这样），先解到 dest 同级的临时目录，
+// 全部成功后再把顶层条目搬进 dest。这样中途 EACCES/损坏只会留下一个被删掉的
+// 临时目录，dest 保持空/不存在——下一次推送不会被 Stat 的 Entries>0 挡住。
+//
+// 旧行为是直接就地解包：一旦半途失败，远端就留下一个“部分写入”的目录，
+// 而 autopush 只在 `!Exists || Entries==0` 时推送，于是缺文件的树变成永久工作区，
+// 即便后来把属主修好也不会再传。这是 2026-11-23 事故的第二个坑。
+//
+// dest 已有内容时保持旧的就地解包语义（覆盖式合并）：那种情况不是 autopush
+// 创建的，不能用“先清空再搬”的方式改写。
+func extractInto(body io.Reader, dest string) (int, error) {
+	empty, err := destEmpty(dest)
+	if err != nil || !empty {
+		// 拿不准就当非空：宁可走旧路径，也不要动已有工作区。
+		return archive.ExtractTarGz(io.LimitReader(body, maxTarBytes), dest)
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(dest), ".bridge-put-*")
+	if err != nil {
+		// 同级目录不可写（dest 是挂载点根、或父目录只读）时退回旧路径。
+		return archive.ExtractTarGz(io.LimitReader(body, maxTarBytes), dest)
+	}
+	defer os.RemoveAll(tmp)
+	n, err := archive.ExtractTarGz(io.LimitReader(body, maxTarBytes), tmp)
+	if err != nil {
+		return 0, err // dest 未被触碰
+	}
+	ents, err := os.ReadDir(tmp)
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range ents {
+		if err := os.Rename(filepath.Join(tmp, e.Name()), filepath.Join(dest, e.Name())); err != nil {
+			return 0, fmt.Errorf("move %s: %w", e.Name(), err)
+		}
+	}
+	return n, nil
+}
+
+// destEmpty 报告 dest 不存在或为空目录。
+func destEmpty(dest string) (bool, error) {
+	st, err := os.Stat(dest)
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !st.IsDir() {
+		return false, nil
+	}
+	f, err := os.Open(dest)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	if _, err := f.Readdirnames(1); err == io.EOF {
+		return true, nil
+	} else if err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 // handleFSGet 把 src 打包成 tar.gz 返回。

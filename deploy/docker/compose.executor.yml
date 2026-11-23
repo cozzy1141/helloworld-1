@@ -11,6 +11,14 @@
 # 宿主目录属主不是 10001 时先 chown：
 #   sudo chown -R 10001:10001 workspace
 # 或覆盖 user: "${UID}:${GID}"（入口不再 su-exec；HOME 用 /tmp）。
+#
+# 注意 BRIDGE_CHOWN_WORK=1：镜像默认 USER bridge，入口拿到的是 uid 10001，
+# 该分支要求容器以 root 启动才能 chown。要用它必须同时设置
+#   user: "0:0"
+#   cap_drop: [ALL] + cap_add: [SETUID, SETGID]   # su-exec 降权所需
+# 否则它什么也不做（入口会打印一行 WARN 说明 workspace 不可写）。
+# 更省事的做法是在宿主上用 root 定期执行：
+#   find /work -xdev ! -user 10001 -exec chown 10001:10001 {} +
 
 name: bridge-executor
 

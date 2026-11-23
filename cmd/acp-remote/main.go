@@ -37,6 +37,7 @@ import (
 	"github.com/stickland1101/bridge/internal/pathrewrite"
 	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/procsample"
+	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
@@ -339,6 +340,15 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// atoiOrTolerant 把配置串转成整数；空串/非法值/负数都退回 def。
+func atoiOrTolerant(s string, def int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n < 0 {
+		return def
+	}
+	return n
 }
 
 func defaultMCPSecretPath() string {
@@ -870,7 +880,13 @@ func main() {
 			},
 			MaxAttempts:   1,
 			FirstAttempts: 1,
-			PingEvery:     25 * time.Second,
+			// 执行端拒绝启动、但原因是"暂时性"的（cwd 属主抖动 → chdir EACCES、
+			// fd 用光、ENOSPC……）时多等几秒，而不是立刻换后端/回落本地。
+			// 2026-11-23：/work/bridge 属主被临时改掉，执行端 chdir 返回 EACCES，
+			// 一次抖动把会话判死；这条路径和 shim 用的是同一个 sessionclient。
+			// 0 = 关闭（保持旧的"立即让位"行为）。
+			StartRetryAttempts: atoiOrTolerant(envOr("BRIDGE_START_RETRY_ATTEMPTS", "10"), 10),
+			PingEvery:          25 * time.Second,
 		})
 		close(stopSample)
 		if flushOut != nil {
@@ -1062,11 +1078,35 @@ func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArg
 		argv = append(argv, adapterArgs...)
 		return argv, envPath, nil
 	}
-	argv = append(argv, "/usr/bin/env")
-	argv = append(argv, envPairs...)
-	argv = append(argv, adapter)
+	// 不用 /usr/bin/env（部分执行端镜像里是 busybox 软链，权限异常时报
+	// `fork/exec /usr/bin/env: permission denied`）；用 /bin/sh export 后 exec。
+	script := envExportScript(envPairs)
+	argv = append(argv, "/bin/sh", "-c", script, "acp-env", adapter)
 	argv = append(argv, adapterArgs...)
 	return argv, "", nil
+}
+
+// envExportScript 生成 `export K='V'; ...; exec "$@"` 的 POSIX sh 片段，
+// 让远端只依赖一定存在的 /bin/sh，而不是可能缺失/不可执行的 env。
+func envExportScript(envPairs []string) string {
+	var b strings.Builder
+	for _, kv := range envPairs {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		b.WriteString("export ")
+		b.WriteString(k)
+		b.WriteString("=")
+		b.WriteString(shSingleQuote(v))
+		b.WriteString("; ")
+	}
+	b.WriteString(`exec "$@"`)
+	return b.String()
+}
+
+func shSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // cleanupEnvFile 在会话没有走到子 shell 清理时兜底删除 env 文件。
@@ -1094,6 +1134,10 @@ func runLocalFallback(localAdapter, localCwd string, adapterArgs, envPairs []str
 	cmd.Dir = localCwd
 	cmd.Env = append(os.Environ(), envPairs...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	// adapter 的本进程就是 codeg 的 ACP 端。本地回退子进程如果继承了 stdout，
+	// acp-remote 被 kill 后它会继续持有 codeg 的管道，导致 acp-conn 僵尸线程。
+	// Pdeathsig 保证父进程一死子进程就被内核回收。
+	cmd.SysProcAttr = procutil.ChildSysProcAttr()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "acp-remote: 本地回退 stdin: %v (trace=%s)\n", err, trace)

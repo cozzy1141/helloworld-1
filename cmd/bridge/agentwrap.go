@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/placement"
+	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 )
@@ -326,7 +327,14 @@ func cmdAgentWrap(args []string) {
 	case sched.DecisionQueue:
 		// dec.Reason 已经写明是哪一种"排不上"（名额 / 内存 / 执行端不可用），
 		// 这里不要再自己加一句结论去覆盖它。
-		msg := fmt.Sprintf("这条会话暂时没地方跑：%s。结束一个本地 claude 会话，或把会话拖到执行端后重试。", dec.Reason)
+		//
+		// 处理建议也要跟着原因走：本机 adapter 预算不够时，"拖到执行端"根本没用
+		// ——远端会话同样要在本机占一个 adapter。只有"本地名额满"这类才适用。
+		hint := "结束一个本地 claude 会话，或把会话拖到执行端后重试。"
+		if strings.Contains(dec.Reason, "adapter") {
+			hint = "先腾出本机内存（结束一个本地会话）后重试；远端会话同样需要本机的一个 adapter，换执行端解决不了。"
+		}
+		msg := fmt.Sprintf("这条会话暂时没地方跑：%s。%s", dec.Reason, hint)
 		if strings.HasPrefix(dec.Reason, "affinity:") {
 			msg = fmt.Sprintf("会话上次运行的执行端 %s 暂不可用（%s），等待超时。可用 bridge sched forget %s 放弃亲和后重试。", dec.Backend, dec.Reason, key)
 		}
@@ -388,6 +396,11 @@ func claudeLocalBin() string {
 // runClaudeLocal 本地执行并等它结束；返回退出码。
 func runClaudeLocal(logf *logger, bin string, args []string, env []string) int {
 	cmd := exec.Command(bin, args...)
+	// wrapper 被 adapter/codeg SIGKILL 时，真 claude 不能留下继续持有管道。
+	// 但前台交互（用户在终端里跑 bridge claude）不能自成进程组：那样 claude
+	// 第一次读终端就会吃 SIGTTIN 停住，整个会话看起来卡死。
+	interactive := procutil.IsTerminal(os.Stdin)
+	cmd.SysProcAttr = procutil.ChildSysProcAttrFor(interactive)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
@@ -402,7 +415,9 @@ func runClaudeLocal(logf *logger, bin string, args []string, env []string) int {
 	defer signal.Stop(sigCh)
 	go func() {
 		for sig := range sigCh {
-			_ = cmd.Process.Signal(sig)
+			if s, ok := sig.(syscall.Signal); ok {
+				_ = procutil.SignalChild(cmd.Process.Pid, !interactive, s)
+			}
 		}
 	}()
 	err := cmd.Wait()

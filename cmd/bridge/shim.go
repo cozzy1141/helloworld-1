@@ -23,6 +23,7 @@ import (
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/preflight"
+	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
@@ -365,7 +366,12 @@ func cmdShim(args []string) {
 					logf.Printf("AUTOPUSH backend=%s %s -> %s size=%.1fMB", b.Name, cwd, remoteCwd, float64(size)/(1<<20))
 				}
 				if n, perr := c.PushDir(ctx, cwd, remoteCwd); perr != nil {
-					logf.Printf("AUTOPUSH-ERR %v", perr)
+					logf.Printf("AUTOPUSH-ERR %v%s", perr, remoteOwnershipHint(perr))
+					// 解包失败会留下"部分写入"的远端目录：绝不能拿它当工作区起会话，
+					// 否则 agent 跑在缺文件的树上，而且非空目录会让后续 autopush 永远跳过。
+					// 换下一个后端（或回落到本地），把这次失败当作该后端不可用。
+					rt.Invalidate(b.Name)
+					continue
 				} else {
 					logf.Printf("AUTOPUSH-OK bytes=%d ms=%d", n, time.Since(pushStart).Milliseconds())
 				}
@@ -421,6 +427,11 @@ func cmdShim(args []string) {
 			},
 			MaxAttempts:  atoiOr(envOr("BRIDGE_RESUME_MAX_ATTEMPTS", "240"), 240),
 			MaxTotalWait: resumeWaitBudget(&h),
+			// 执行端"暂时起不来"（workspace 属主抖动 → chdir EACCES、fd 用光等）
+			// 不该一次就把会话打到本地：本地内存一满，整条调度链都会被拖住。
+			// 默认最多等 10 次（0.5s 起翻倍，封顶 15s，合计约 90s），要覆盖执行端
+			// 属主自愈 cron 的一分钟周期 → /etc/cron.d/bridge-work-ownership。
+			StartRetryAttempts: atoiOr(envOr("BRIDGE_START_RETRY_ATTEMPTS", "10"), 10),
 			// 边缘代理 / LB 常会掐掉长时间静默的 WS；pi 思考阶段可能几十秒没有帧。
 			PingEvery: time.Duration(atoiOr(envOr("BRIDGE_WS_PING", "25"), 25)) * time.Second,
 		}
@@ -442,7 +453,7 @@ func cmdShim(args []string) {
 
 		if res.NeverConnected && gotSignalOrNil(sigDone, &gotSignal) == nil {
 			// 这个后端压根没接上：换下一个。输入一个字节都没丢（仍从 0 保留）。
-			logf.Printf("DIAL-FAIL backend=%s err=%s", b.Name, res.Reason)
+			logf.Printf("DIAL-FAIL backend=%s err=%s%s", b.Name, res.Reason, remoteOwnershipHintText(res.Reason))
 			if isColabBackend(rt, b) {
 				// 临时执行端连不上往往不是"这一条会话的问题"：记录连续失败，
 				// 冷却期内不再把新会话送给它，避免每次重试都白等一轮。
@@ -863,11 +874,37 @@ func gotSignalOrNil(done <-chan struct{}, sig *os.Signal) os.Signal {
 	}
 }
 
-// execLocal 直接在本机拉起真二进制，保证"分流失败也不中断用户会话"。不返回。
+// remoteOwnershipHint 给“远端目录属主不是执行端 uid”这一类 EACCES 加一句可操作提示。
 //
-// stdin 必须从输入日志的第 0 字节重放：分流决策（探测、推目录）期间已经收到的
-// 输入都在里面，直接把 os.Stdin 交给子进程会把这部分吞掉——表现为
-// "本地兜底后第一句话丢失"。
+// 这个坑很贵：执行端以 uid=10001 运行，如果宿主 workspace 里某个目录是别的
+// uid 建的（例如控制面 uid 1000 的 tar/rsync 留下的），解包报
+// `extract: lstat ...: permission denied`，会话启动报
+// `fork/exec /usr/bin/env: permission denied`（Go 把 chdir 失败也报成这个），
+// 两条日志都完全看不出真实原因是属主。2026-11-23 就是靠人工排查才定位到。
+//
+// 挂两处：AUTOPUSH-ERR（解包 EACCES 原文）和 DIAL-FAIL（会话启动被拒）。
+// DIAL-FAIL 原先挂不了——执行端只回一个 `start_failed`，控制面看不到原文；
+// 现在执行端会把原因带在 `start_failed: <cause>` 里回传（见 internal/server
+// 的 clipRejectReason），所以这里能真正命中。仍然按原文匹配：命不中就只是一个
+// 空串，不会有噪音。
+func remoteOwnershipHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	return remoteOwnershipHintText(err.Error())
+}
+
+// remoteOwnershipHintText 是 remoteOwnershipHint 的字符串版本：
+// DIAL-FAIL 手上只有 Result.Reason 这个字符串，没有 error。
+func remoteOwnershipHintText(msg string) string {
+	if !strings.Contains(strings.ToLower(msg), "permission denied") {
+		return ""
+	}
+	return " 提示：多半是远端工作目录被别的 uid 拥有。执行端默认以 uid 10001 运行，" +
+		"在宿主上执行 `chown -R 10001:10001 <远端 workspace>`；" +
+		"`BRIDGE_CHOWN_WORK=1` 只在容器以 root 启动时才生效，默认镜像下是空操作。"
+}
+
 // parseArgvJSON 解析 agentwrap 透传的原始 argv（JSON 数组）。格式不对就当没给，
 // 让调用方继续用当前 argv——回落路径本身不能因为一个环境变量挂掉。
 func parseArgvJSON(raw string) []string {
@@ -878,9 +915,19 @@ func parseArgvJSON(raw string) []string {
 	return a
 }
 
+// execLocal 直接在本机拉起真二进制，保证"分流失败也不中断用户会话"。不返回。
+//
+// stdin 必须从输入日志的第 0 字节重放：分流决策（探测、推目录）期间已经收到的
+// 输入都在里面，直接把 os.Stdin 交给子进程会把这部分吞掉——表现为
+// "本地兜底后第一句话丢失"。
 func execLocal(logf *logger, bin string, args []string, in *sessionclient.Input, sigCh <-chan os.Signal) {
 	logf.Printf("FALLBACK-LOCAL bin=%s", bin)
 	cmd := exec.Command(bin, args...)
+	// shim 可能被 codeg 直接 SIGKILL；本地 agent 不能变成孤儿继续持有 ACP 管道。
+	// 只有 stdin 直接是终端时才不能自成进程组（否则 SIGTTIN 卡死）；从输入日志
+	// 重放（in != nil）时子进程读的是管道，可以放心 Setpgid。
+	interactive := in == nil && procutil.IsTerminal(os.Stdin)
+	cmd.SysProcAttr = procutil.ChildSysProcAttrFor(interactive)
 	if ca := agentenv.LocalCABundle(); ca != "" {
 		cmd.Env = agentenv.WithCABundleEnv(os.Environ(), ca)
 	}
@@ -904,7 +951,9 @@ func execLocal(logf *logger, bin string, args []string, in *sessionclient.Input,
 	if sigCh != nil {
 		go func() {
 			for sig := range sigCh {
-				_ = cmd.Process.Signal(sig)
+				if s, ok := sig.(syscall.Signal); ok {
+					_ = procutil.SignalChild(cmd.Process.Pid, !interactive, s)
+				}
 			}
 		}()
 	}
@@ -925,18 +974,32 @@ func execLocal(logf *logger, bin string, args []string, in *sessionclient.Input,
 // 然后 exec 原始 argv。放在远端执行，绕开 fs API 的 workspace 限制。
 const caShellScript = `for f in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem /etc/pki/tls/certs/ca-bundle.crt /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem; do if [ -f "$f" ]; then export NODE_EXTRA_CA_CERTS="$f"; export SSL_CERT_FILE="$f"; break; fi; done; exec "$@"`
 
-// remoteEnvArgv 在远端 argv 前加 /usr/bin/env + /bin/sh，由远端 shell 注入
-// 系统 CA 以及控制面已有的 Node 资源参数（NODE_OPTIONS/UV_THREADPOOL_SIZE）。
+// remoteEnvArgv 在远端 argv 前加 /bin/sh，由远端 shell 注入系统 CA 以及控制面
+// 已有的 Node 资源参数（NODE_OPTIONS/UV_THREADPOOL_SIZE）。
+//
+// 不再用 /usr/bin/env 做前缀：有的执行端镜像里它是 busybox 软链，权限/exec 位
+// 异常时会报 `fork/exec /usr/bin/env: permission denied`（这个报错又常与 chdir
+// EACCES 混淆）。改用一定存在的 /bin/sh，先 export 再 exec，语义等价。
 func remoteEnvArgv(argv []string) []string {
-	out := []string{"/usr/bin/env"}
+	var script strings.Builder
 	for _, k := range []string{"NODE_OPTIONS", "UV_THREADPOOL_SIZE"} {
 		if v := os.Getenv(k); v != "" {
-			out = append(out, k+"="+v)
+			script.WriteString("export ")
+			script.WriteString(k)
+			script.WriteString("=")
+			script.WriteString(shSingleQuote(v))
+			script.WriteString("; ")
 		}
 	}
-	out = append(out, "/bin/sh", "-c", caShellScript, "sh")
+	script.WriteString(caShellScript)
+	out := []string{"/bin/sh", "-c", script.String(), "sh"}
 	out = append(out, argv...)
 	return out
+}
+
+// shSingleQuote 把值安全地放进 POSIX sh 的单引号里。
+func shSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // backendConfigured 判断名字是否在配置里（含 local）。

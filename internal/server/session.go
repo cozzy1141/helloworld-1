@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 
@@ -926,6 +927,24 @@ func (s *Server) legacyPingEvery() time.Duration {
 	return iv
 }
 
+// maxRejectReasonBytes 限制回传的原因长度。原因会进 Welcome 的 reason 字段、
+// 客户端日志和任务错误分类，过长的 exec 错误会把日志冲垮。
+const maxRejectReasonBytes = 512
+
+// clipRejectReason 把原因压成单行并按 rune 边界截断：文件路径可能是中文，
+// 按字节切会切出半个字符。
+func clipRejectReason(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if len(s) <= maxRejectReasonBytes {
+		return s
+	}
+	cut := maxRejectReasonBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
 func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string, trace string) {
 	reject := func(reason string) {
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -998,7 +1017,11 @@ func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string,
 		}
 		if err != nil {
 			logf("session start failed backend=%s cwd=%s err=%v", s.cfg.Name, cwd, err)
-			reject("start_failed")
+			// 不要只回一个 "start_failed"：真正的原因（chdir EACCES 被 Go 报成
+			// `fork/exec /usr/bin/env: permission denied`、二进制缺失等）只在执行端
+			// 日志里，控制面侧完全看不到，排查代价极高（2026-11-23 就靠人工 ssh 定位）。
+			// 客户端只用子串匹配 start_failed，前缀保留即兼容；原因单独裁剪长度。
+			reject("start_failed: " + clipRejectReason(err.Error()))
 			return
 		}
 		created = true

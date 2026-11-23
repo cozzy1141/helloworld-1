@@ -523,8 +523,21 @@ func TestQueueReasonNamesRealCause(t *testing.T) {
 		t.Fatalf("应指出 adapter 预算：mode=%s reason=%s", d.Mode, d.Reason)
 	}
 	// 关键：不能把「本机内存不够」错报成「没有执行端」。
-	if why := d.Rejected["agent"]; why != "local adapter budget" {
+	// 2026-11-23 事故后原因串带上了具体数字：光有 "local adapter budget"
+	// 看不出是内存、名额还是 PSI 压力，排查会照错方向走。
+	why := d.Rejected["agent"]
+	if !strings.HasPrefix(why, "local adapter budget") {
 		t.Fatalf("拒绝原因应为 adapter 预算，实际 %q", why)
+	}
+	if !strings.Contains(why, "headroom 120MB") {
+		t.Fatalf("拒绝原因应带上内存余量数字，实际 %q", why)
+	}
+	// 措辞也要跟上：不能写成"执行端 agent 不可用"，否则读起来像 relay/执行端挂了。
+	if strings.Contains(d.Reason, "执行端 agent 不可用") {
+		t.Fatalf("本机 adapter 预算不足不应说成执行端不可用：%s", d.Reason)
+	}
+	if !strings.Contains(d.Reason, "远端 agent 同样进不去") {
+		t.Fatalf("应说明远端也卡在本机 adapter 预算上：%s", d.Reason)
 	}
 
 	// B) 本地名额满、执行端健康 → 直接 spill（不排队）
