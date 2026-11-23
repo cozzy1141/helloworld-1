@@ -2,37 +2,7 @@
   "version": 1,
   "cache_dir": "/work/.cache/bridge/artifacts",
   "require": [],
-  "artifacts": [
-    {
-      "name": "claude-agent-acp",
-      "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.109.1/claude-agent-acp-linux-x64.tar.gz",
-      "sha256": "e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70",
-      "dest": "/work/acp-bun",
-      "kind": "tar",
-      "chmod": [
-        "claude-agent-acp",
-        "claude"
-      ],
-      "provides": [
-        "/work/acp-bun/claude-agent-acp",
-        "/work/acp-bun/claude"
-      ]
-    },
-    {
-      "name": "pi-acpinator",
-      "url": "https://github.com/ahmadaccino/pi-acpinator/releases/download/v0.1.0/pi-acpinator-linux-x64",
-      "sha256": "766cba2aa9fc7c08075b0fcf78a14c5a3ea3f7ca5987b2c1c486ca6e5575f310",
-      "dest": "/work/pi-acpinator",
-      "kind": "file",
-      "mode": "0755",
-      "provides": [
-        "/work/pi-acpinator"
-      ],
-      "requires": [
-        "/usr/local/bin/pi"
-      ]
-    }
-  ],
+  "artifacts": [],
   "links": [
     {
       "path": "/home/collin/bridge",

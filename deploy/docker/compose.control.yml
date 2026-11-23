@@ -1,0 +1,318 @@
+# 控制面胶水层 Docker Compose —— codeg 本体不在这里
+#
+# 一行部署（会先停掉旧的 systemd / cron 拉起源，见 run-control-compose.sh）：
+#   bash deploy/docker/run-control-compose.sh
+# 等价的手动两步：
+#   sudo docker build -f deploy/docker/Dockerfile --target control -t bridge-control:local .
+#   sudo docker compose -f deploy/docker/compose.control.yml up -d
+# 一行回滚（容器全停，cron 的 keepalive 在 1 分钟内把宿主进程拉回）：
+#   sudo docker compose -f deploy/docker/compose.control.yml down
+#
+# 设计原则
+# - 一个镜像 bridge-control:local，9 个 service 只换 command/entrypoint，不换镜像。
+# - 全部 network_mode: host，沿用原端口，外部零改动。
+#   relay 18880/18881/19001/19002，dash 8765，dash-tasks 8767，
+#   mcp-relay 18990，mcp-bridge 18995，ui-proxy 18771，codeg 3080（宿主，不在 compose 里）。
+# - 全部 restart: unless-stopped，崩了由 Docker 拉起，不再靠 cron 每分钟轮询。
+# - codeg (3080) 不进 compose：它是宿主 systemd 服务，动它会断活跃会话。
+# - 密钥不在 env 里：mcp-relay.secret / ui-proxy.auth / dash-tasks.auth 仍是
+#   ~/.local/state/bridge 下的 0600 文件，经 state volume 以原路径挂进容器。
+# - mcp-relay 必须 pid: host + 挂宿主 /tmp + 挂 /usr/local/bin/codeg-mcp：
+#   它 spawn 的 codeg-mcp-workspace 要连宿主 /tmp/codeg-delegation-<codeg-pid>.sock，
+#   --parent-pid 必须是宿主 codeg 的真实 pid，容器隔离的 pid 命名空间会让它失效。
+# - dash 必须 pid: host：/proc 与 kill 要看宿主，否则本地进程卡片失真
+#   （沿用 run-control-docker.sh 的做法；cgroupns 在 compose 里没有对应字段，
+#   所以 dash 的 codeg.service cgroup 水位在容器里可能不如宿主准，这是已知取舍）。
+# - tunnel 用 autossh：转发断了 autossh 自己退出，Docker 再拉起；
+#   健康检查直接从执行端探 18991，沿用 offload-keepalive.sh 的 remote_tcp_open 做法。
+# - path-mirror 是唯一还留着轮询的 service：每 60s 跑一次，幂等、已镜像时立即返回；
+#   不需要绝对路径镜像就 `docker compose stop path-mirror`。
+
+name: bridge-control
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-control-image: &control-image
+  image: "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}"
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+    target: control
+    args:
+      VERSION: "${BRIDGE_VERSION:-dev}"
+  restart: unless-stopped
+  init: true
+  network_mode: host
+  user: "1000:1000"
+  environment:
+    HOME: /home/bridge
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging: *default-logging
+
+services:
+  # 合并后的 relay：agent + colab 两个 group，单进程（沿用 run-control-docker.sh 的命令）
+  relay:
+    <<: *control-image
+    container_name: bridge-relay
+    environment:
+      HOME: /home/bridge
+      RELAY_HEALTH_PORTS: "18880,18881"
+    volumes:
+      - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro
+      - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+    tmpfs:
+      - /tmp
+    pids_limit: 256
+    stop_grace_period: 15s
+    entrypoint: ["/usr/local/bin/bridge"]
+    command: >
+      executor relay -all
+      -dir /home/bridge/.config/bridge/executors
+      -control /home/bridge/.local/state/bridge/relay-control.json
+      -status /home/bridge/.local/state/bridge/relay-status.json
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # dash 主面板 8765：要看宿主 /proc，必须 pid: host
+  dash:
+    <<: *control-image
+    container_name: bridge-dash
+    pid: host
+    volumes:
+      - /home/collin/.config/bridge:/home/bridge/.config/bridge:rw
+      - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+      - /home/collin/.unified-agent:/home/bridge/.unified-agent:ro
+      - /home/collin/bridge-deploy:/home/bridge/bridge-deploy:ro
+      - /home/collin/.local/state/bridge-dash-live:/home/bridge/.local/state/bridge-dash-live:ro
+      - /etc/os-release:/host-os-release:ro
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+    environment:
+      HOME: /home/bridge
+      BRIDGE_CONFIG: /home/bridge/.config/bridge/backends.json
+      BRIDGE_OS_RELEASE: /host-os-release
+    tmpfs:
+      - /tmp
+    pids_limit: 256
+    stop_grace_period: 15s
+    entrypoint: ["/usr/local/bin/bridge"]
+    command: >
+      dash -listen 127.0.0.1:8765 -interval 5 -history 90 -procs 12
+      -state /home/bridge/.local/state/bridge/dash-history.jsonl -queue-state=
+      -events-file /home/bridge/.local/state/bridge/sessions.jsonl
+      -logs-file /home/bridge/.config/bridge/logsources.json
+      -placement /home/bridge/.config/bridge/placement.json
+      -sched /home/bridge/.config/bridge/sched.json
+      -relay-control /home/bridge/.local/state/bridge/relay-control.json
+      -relay-status /home/bridge/.local/state/bridge/relay-status.json
+      -trust-proxy-auth
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "8765"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # dash 任务面板 8767：同一份快照 + /api/tasks 与 queue 票据
+  dash-tasks:
+    <<: *control-image
+    container_name: bridge-dash-tasks
+    environment:
+      HOME: /home/bridge
+      BRIDGE_CONFIG: /home/bridge/.config/bridge/backends.json
+    volumes:
+      - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+      - /home/collin/.config/bridge:/home/bridge/.config/bridge:rw
+    tmpfs:
+      - /tmp
+    pids_limit: 256
+    entrypoint: ["/usr/local/bin/entrypoint-dash-tasks.sh"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "8767"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # codeg MCP stdio relay 18990：必须 pid: host + 宿主 /tmp，见文件头注释
+  mcp-relay:
+    <<: *control-image
+    container_name: bridge-mcp-relay
+    pid: host
+    environment:
+      HOME: /home/bridge
+      CODEG_MCP_RELAY_LISTEN: "127.0.0.1:18990"
+      CODEG_MCP_RELAY_SECRET_FILE: /home/bridge/.local/state/bridge/mcp-relay.secret
+      CODEG_MCP_RELAY_LOG: /home/bridge/.local/state/bridge/mcp-relay.log
+      CODEG_MCP_BIN: /home/collin/.local/bin/codeg-mcp-workspace
+    volumes:
+      - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+      # MCP aggregator children run with HOME=/home/collin (relay spawn env):
+      # their STATE (~/.local/state/bridge) and CODEG_BRIDGE_CONFIG
+      # (~/.config/bridge/backends.json) must resolve in-container, or the
+      # aggregator dies with EROFS (read_only rootfs) and every MCP
+      # initialize times out (pi-mcp-verify-2031, 2026-11-23).
+      - /home/collin/.local/state/bridge:/home/collin/.local/state/bridge:rw
+      # codeg-mcp is a glibc binary (interpreter /lib64/ld-linux, libs in
+      # /lib/x86_64-linux-gnu); the Alpine image has neither, so exec fails
+      # with ENOENT (seen as aggregator exit 127). Mount the host loader,
+      # libs and ld.so.cache, mirroring the executor /lib64 mount.
+      - /lib64:/lib64:ro
+      - /lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro
+      - /etc/ld.so.cache:/etc/ld.so.cache:ro
+      - /home/collin/.config/bridge:/home/collin/.config/bridge:ro
+      - /home/collin/.local/bin/codeg-mcp-workspace:/home/collin/.local/bin/codeg-mcp-workspace:ro
+      - /home/collin/bridge/deploy/codeg-mcp-workspace.py:/home/collin/bridge/deploy/codeg-mcp-workspace.py:ro
+      - /usr/local/bin/codeg-mcp:/usr/local/bin/codeg-mcp:ro
+      - /tmp:/tmp
+    pids_limit: 256
+    entrypoint: ["python3", "/usr/local/bin/codeg-mcp-relay"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "18990"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # codeg-mcp WebSocket 桥 18995：公网经 Cloudflare tunnel 转发到这里
+  mcp-bridge:
+    <<: *control-image
+    container_name: bridge-mcp-bridge
+    depends_on:
+      mcp-relay:
+        condition: service_healthy
+    volumes:
+      - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+    tmpfs:
+      - /tmp
+    pids_limit: 256
+    entrypoint: ["/usr/local/bin/bridge"]
+    command: >
+      mcp-bridge -listen 127.0.0.1:18995 -target 127.0.0.1:18990
+      -secret-file /home/bridge/.local/state/bridge/mcp-relay.secret
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18995/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # SSH -R 隧道：18991 -> 18990，18996 -> 18995；autossh 断了自己退出，Docker 再拉起
+  tunnel:
+    <<: *control-image
+    container_name: bridge-tunnel
+    depends_on:
+      mcp-relay:
+        condition: service_healthy
+      mcp-bridge:
+        condition: service_healthy
+    environment:
+      HOME: /home/bridge
+      AUTOSSH_GATETIME: "0"
+    volumes:
+      - /home/collin/.ssh:/home/bridge/.ssh:rw
+    tmpfs:
+      - /tmp
+    pids_limit: 64
+    entrypoint: ["autossh"]
+    command:
+      - "-M"
+      - "0"
+      - "-N"
+      - "-o"
+      - StrictHostKeyChecking=accept-new
+      - "-o"
+      - BatchMode=yes
+      - "-o"
+      - ConnectTimeout=10
+      - "-o"
+      - ServerAliveInterval=15
+      - "-o"
+      - ServerAliveCountMax=3
+      - "-o"
+      - ExitOnForwardFailure=yes
+      - "-R"
+      - 127.0.0.1:18991:127.0.0.1:18990
+      - "-R"
+      - 127.0.0.1:18996:127.0.0.1:18995
+      - "root@8.219.203.228"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "ssh -o BatchMode=yes -o ConnectTimeout=5 root@8.219.203.228 \"timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18991'\"",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # transcript 双向同步 daemon：控制面 ~/.claude/projects <-> 执行端
+  transcript-sync:
+    <<: *control-image
+    container_name: bridge-transcript-sync
+    environment:
+      HOME: /home/bridge
+      BRIDGE_EXECUTOR: "${BRIDGE_EXECUTOR:-root@8.219.203.228}"
+    volumes:
+      - /home/collin/.claude:/home/bridge/.claude:rw
+      - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+      - /home/collin/.ssh:/home/bridge/.ssh:rw
+    tmpfs:
+      - /tmp
+    pids_limit: 64
+    entrypoint: ["python3", "/usr/local/bin/claude-transcript-sync"]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "kill -0 1 && test -s /home/bridge/.local/state/bridge/claude-transcript-sync.log",
+        ]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+
+  # codeg UI ACP 补丁代理 18771：把 3080 的静态 JS 打补丁，让 custom:* 显示 ACP 视图
+  ui-proxy:
+    <<: *control-image
+    container_name: bridge-ui-proxy
+    volumes:
+      - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+    tmpfs:
+      - /tmp
+    pids_limit: 256
+    entrypoint: ["/usr/local/bin/entrypoint-ui-proxy.sh"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck-tcp", "127.0.0.1", "18771"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # 执行端绝对路径镜像：每 60s 跑一次，幂等、已镜像时立即返回；
+  # serve 重启后 namespace 重建，下一次循环自动补好。不需要就 stop 掉它。
+  path-mirror:
+    <<: *control-image
+    container_name: bridge-path-mirror
+    depends_on:
+      tunnel:
+        condition: service_started
+    volumes:
+      - /home/collin/.ssh:/home/bridge/.ssh:rw
+      - /home/collin/bridge/deploy/exec-path-mirror.sh:/home/bridge/deploy/exec-path-mirror.sh:ro
+    tmpfs:
+      - /tmp
+    pids_limit: 64
+    entrypoint: ["/usr/local/bin/entrypoint-path-mirror.sh"]

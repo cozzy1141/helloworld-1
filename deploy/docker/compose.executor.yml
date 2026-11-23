@@ -1,56 +1,48 @@
-# 执行端（serve）Docker Compose。
+# 执行端（serve）Docker Compose —— 以当前运行容器为准（2026-11-23 实测）。
 #
-# 执行端只发起一条到 relay 的出站 WSS，不监听任何入站端口。
+# 与仓库设计版的区别（仓库版缺了这些，直接用会断会话）：
+# - 镜像直接钉住已验证的 bridge-executor:2.3.0-d9bd939，不 build
+#   （执行端没有仓库，build 上下文 ../.. 在执行端不存在）；
+# - network_mode: host：会话内的 MCP wrapper 要连宿主 127.0.0.1:18996
+#   （SSH -R 隧道口），bridge 网络下 127.0.0.1 不通；
+# - 补齐运行容器全部 10 个挂载：/work、/opt/bridge/bin、pi、python3、node、
+#   /lib64、python3.11、CA 证书。缺任何一个都会导致 preflight 或会话失败；
+# - read_only: false 且无 /tmp tmpfs：与运行容器 inspect 结果一致。
 #
-#   cp executor.env.example executor.env && chmod 600 executor.env
-#   # 填 BRIDGE_TOKEN / BRIDGE_CONNECT / BRIDGE_NAME（必须与 relay 后端名一致）
-#   mkdir -p workspace && sudo chown -R 10001:10001 workspace
-#   docker compose -f compose.executor.yml up -d --build
-#
-# 资源限额：BRIDGE_MEM_LIMIT / BRIDGE_CPUS / pids_limit 可按宿主容量调整。
-# 宿主目录属主不是 10001 时先 chown：
-#   sudo chown -R 10001:10001 workspace
-# 或覆盖 user: "${UID}:${GID}"（入口不再 su-exec；HOME 用 /tmp）。
-#
-# 注意 BRIDGE_CHOWN_WORK=1：镜像默认 USER bridge，入口拿到的是 uid 10001，
-# 该分支要求容器以 root 启动才能 chown。要用它必须同时设置
-#   user: "0:0"
-#   cap_drop: [ALL] + cap_add: [SETUID, SETGID]   # su-exec 降权所需
-# 否则它什么也不做（入口会打印一行 WARN 说明 workspace 不可写）。
-# 更省事的做法是在宿主上用 root 定期执行：
-#   find /work -xdev ! -user 10001 -exec chown 10001:10001 {} +
+#   docker compose -f /opt/bridge/docker/compose.executor.yml up -d
+# 回滚到 docker run：
+#   bash /opt/bridge/docker/run-executor.sh
 
 name: bridge-executor
 
 services:
   executor:
-    build:
-      context: ../..
-      dockerfile: deploy/docker/Dockerfile
-      target: executor
-      args:
-        VERSION: "${BRIDGE_VERSION:-dev}"
-    image: "${BRIDGE_EXECUTOR_IMAGE:-bridge-executor:local}"
+    image: bridge-executor:2.3.0-d9bd939-adapters
     container_name: bridge-executor
     restart: unless-stopped
     init: true
+    network_mode: host
     env_file:
-      - executor.env
+      - /opt/bridge/docker/executor.env
+    environment:
+      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
     volumes:
-      - "${BRIDGE_WORKSPACE:-./workspace}:/work"
-      - "bridge-home:/home/bridge"
-    read_only: true
-    tmpfs:
-      - /tmp
+      - /work:/work
+      - /opt/bridge/bin:/opt/bridge/bin:ro
+      - /lib64:/lib64:ro
+      - /usr/bin/node:/usr/bin/node:ro
+      - /usr/local/lib/node_modules:/usr/local/lib/node_modules:ro
+      - /usr/lib64/python3.11:/usr/lib64/python3.11:ro
+      - /usr/bin/python3:/usr/bin/python3.bin:ro
+      - /opt/bridge/docker/hostbin/python3:/usr/bin/python3:ro
+      - /opt/bridge/docker/hostbin/pi:/usr/local/bin/pi:ro
+      - /etc/pki/tls/certs/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     pids_limit: 512
-    # 不写死内存硬顶：serve 按容器 cgroup 余量/宿主 MemAvailable 动态准入。
-    # 要给容器留安全边界时取消注释，并设置 BRIDGE_MEM_LIMIT（如 2g）。
-    # mem_limit: "${BRIDGE_MEM_LIMIT:-2g}"
-    cpus: "${BRIDGE_CPUS:-2.0}"
+    cpus: "2.0"
     stop_grace_period: 30s
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck"]
@@ -63,6 +55,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  bridge-home:

@@ -57,8 +57,9 @@ LABEL org.opencontainers.image.title="bridge-executor" \
 
 # bash/git/ssh 是 agent 在 workspace 里工作的最低工具集；node/python/pi/claude
 # 等运行时请按需从本镜像扩展（见 docs/docker-deploy.md "扩展执行端镜像"）。
+# nodejs/npm 在此是必需的：pi-acp adapter 是 Node 包，运行时也要 node。
 RUN apk add --no-cache ca-certificates tzdata bash git openssh-client curl procps \
-        su-exec \
+        su-exec nodejs npm \
     && addgroup -g 10001 bridge \
     && adduser -D -u 10001 -G bridge -h /home/bridge -s /bin/bash bridge \
     && mkdir -p /work /home/bridge/.local/state \
@@ -68,6 +69,50 @@ COPY --from=build /out/bridge /usr/local/bin/bridge
 COPY deploy/docker/entrypoint-executor.sh /usr/local/bin/entrypoint
 COPY deploy/docker/healthcheck-executor.sh /usr/local/bin/healthcheck
 RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/entrypoint /usr/local/bin/healthcheck
+
+# ACP adapter 与 agent：烘进镜像，不再依赖执行端宿主 /work 下的二进制。
+# - claude-agent-acp + claude：GitHub release v0.109.1（与 internal/artifact/colab.json
+#   原先的版本与 sha256 一致），解到 /opt/bridge/acp-bun；
+# - pi-acp：npm pi-acp@0.0.35（与执行端 /work/pi-acp-pkg 同一版本），装到
+#   /opt/bridge/pi-acp-pkg（包根目录即 dist/index.js，与原来一致）。
+#   注意：只拷包体不够，依赖（@agentclientprotocol/sdk 等）是 node_modules
+#   下的平级包，必须一起拷到 pi-acp-pkg/node_modules，否则运行时报
+#   ERR_MODULE_NOT_FOUND（2026-11-23 切 compose 后 pi 会话起不来就是这个原因）。
+#   另外 dist/index.js 会被 MCP 补丁版覆盖（见下面的 COPY，sha 5dfa177d）。
+# 路径 /opt/bridge/*：需同步把 BRIDGE_ROOTS 加上 /opt/bridge（executor.env），
+# 否则 bridge 后端会以 403 拒绝该 adapter 路径。
+# pi CLI（/usr/local/bin/pi）仍由宿主挂载提供（与 node/python 同属 agent 运行时）。
+ARG CLAUDE_AGENT_ACP_VERSION=0.109.1
+ARG CLAUDE_AGENT_ACP_SHA256=e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70
+RUN mkdir -p /opt/bridge/acp-bun /opt/bridge/pi-acp-pkg \
+    && cd /tmp \
+    && curl -fsSL -o claude-agent-acp.tar.gz "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v${CLAUDE_AGENT_ACP_VERSION}/claude-agent-acp-linux-x64.tar.gz" \
+    && echo "${CLAUDE_AGENT_ACP_SHA256}  claude-agent-acp.tar.gz" | sha256sum -c - \
+    && tar -xzf claude-agent-acp.tar.gz -C /opt/bridge/acp-bun \
+    && chmod 0755 /opt/bridge/acp-bun/claude-agent-acp /opt/bridge/acp-bun/claude \
+    && rm -f claude-agent-acp.tar.gz \
+    && npm install --prefix /tmp/pi-acp-install --no-audit --no-fund "pi-acp@0.0.35" \
+    && cp -r /tmp/pi-acp-install/node_modules/pi-acp/. /opt/bridge/pi-acp-pkg/ \
+    && mkdir -p /opt/bridge/pi-acp-pkg/node_modules \
+    && cp -r /tmp/pi-acp-install/node_modules/. /opt/bridge/pi-acp-pkg/node_modules/ \
+    && rm -rf /tmp/pi-acp-install /opt/bridge/pi-acp-pkg/node_modules/pi-acp \
+    && test -f /opt/bridge/pi-acp-pkg/dist/index.js \
+    && node --check /opt/bridge/pi-acp-pkg/dist/index.js \
+    && chmod -R a+rX /opt/bridge
+
+# pi-acp MCP patch (2026-11-23, other chat): pristine pi-acp@0.0.35 accepts MCP
+# servers in ACP params but never wires them to pi (it stores mcpServers and
+# never reads them). The pre-built patched dist (sha256 5dfa177d...) replaces the
+# pristine one: it writes session stdio MCP servers to <cwd>/.pi/mcp.json with
+# "exposure": "direct" and spawns pi with --approve. Build context file
+# deploy/docker/pi-acp-mcp-patched-dist.js is that built dist. The two greps
+# below fail the build if the patch marker is ever lost.
+COPY deploy/docker/pi-acp-mcp-patched-dist.js /opt/bridge/pi-acp-pkg/dist/index.js
+RUN grep -q "mcp.json" /opt/bridge/pi-acp-pkg/dist/index.js \
+    && grep -q -- "--approve" /opt/bridge/pi-acp-pkg/dist/index.js \
+    && node --check /opt/bridge/pi-acp-pkg/dist/index.js \
+    && chmod 0755 /opt/bridge/pi-acp-pkg/dist/index.js \
+    && chmod -R a+rX /opt/bridge/pi-acp-pkg
 
 # 默认以 bridge 运行（与 systemd 的 User=runner 一致），因此 cap_drop: ALL 下
 # 仍可正常工作。若需要入口替你 chown workspace，可显式 --user root 并加回
@@ -79,3 +124,45 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
     CMD ["/usr/local/bin/healthcheck"]
 ENTRYPOINT ["/usr/local/bin/entrypoint"]
 CMD ["serve"]
+
+# ---------- 控制面：胶水层 ----------
+# 一个镜像供 compose.control.yml 的 9 个 service 共用，只换 command/entrypoint。
+#   docker build --target control -t bridge-control:local -f deploy/docker/Dockerfile .
+# 与 relay/executor 两个 target 的区别：
+# - 多了 python3（codeg-mcp-relay、claude-transcript-sync 都是 Python 脚本）、
+#   rsync + openssh-client + autossh（transcript-sync / tunnel 要用）、
+#   bash + curl + procps（健康检查与 entrypoint 脚本要用）；
+# - 不带 systemd：每个 service 本身就是单进程，信号由 PID 1 直接处理；
+# - 不设 USER：compose 里各 service 用 user: "1000:1000"（collin）跑，
+#   与宿主 volume 的属主一致；镜像只保证 /home/bridge 属主是 1000，
+#   并给 uid 1000 补一个 /etc/passwd 入口（collin，home /home/bridge）：
+#   没有它，Go 的 user.Current() 与 ssh 的 getpwuid 都会失败，
+#   dash 读不到 backends.json、tunnel 的 autossh 起不来。
+FROM alpine:3.20 AS control
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-control" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge control-plane glue: relay, dash, mcp-relay, tunnel, transcript-sync"
+
+RUN apk add --no-cache ca-certificates tzdata bash python3 rsync openssh-client autossh curl wget procps \
+    && mkdir -p /home/bridge \
+    && chown 1000:1000 /home/bridge \
+    && addgroup -g 1000 collin \
+    && adduser -D -u 1000 -G collin -h /home/bridge -s /bin/bash collin
+
+COPY --from=build /out/bridge /usr/local/bin/bridge
+COPY deploy/codeg-mcp-relay.py /usr/local/bin/codeg-mcp-relay
+COPY deploy/claude-transcript-sync.py /usr/local/bin/claude-transcript-sync
+COPY deploy/docker/entrypoint-ui-proxy.sh /usr/local/bin/entrypoint-ui-proxy.sh
+COPY deploy/docker/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-dash-tasks.sh
+COPY deploy/docker/entrypoint-path-mirror.sh /usr/local/bin/entrypoint-path-mirror.sh
+COPY deploy/docker/healthcheck-relay.sh /usr/local/bin/healthcheck
+COPY deploy/docker/healthcheck-tcp.sh /usr/local/bin/healthcheck-tcp
+RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/codeg-mcp-relay \
+        /usr/local/bin/claude-transcript-sync /usr/local/bin/entrypoint-ui-proxy.sh \
+        /usr/local/bin/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-path-mirror.sh \
+        /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp
+
+WORKDIR /home/bridge
+# 端口由 network_mode: host 直接用宿主网络，这里只作声明。
+EXPOSE 18880 18881 19001 19002 8765 8767 18990 18995 18771
