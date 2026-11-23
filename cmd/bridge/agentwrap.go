@@ -1,6 +1,9 @@
 // claude wrapper：让 codeg 的 claude-agent-acp 在启动 claude CLI 之前先问
-// 一次调度器。本地名额未满 → 本地跑（保留 codeg host tools 的 MCP 配置）；
-// 本地满 → 把 CLI 放到执行端（自主模式，剥掉本地 MCP）。
+// 一次调度器。只支持完全本地：本地名额未满 → 本地跑（保留 codeg host tools
+// 的 MCP 配置）；本地满 → 排队等名额，不再把 CLI 放到执行端。
+//
+// 半远程（adapter 在本地、CLI 在执行端）已于 2026-11-23 弃用：需要执行端算力
+// 请用 custom:claude-remote（adapter + CLI 都在执行端，完全远端）。
 //
 // 它是 CLAUDE_CODE_EXECUTABLE 的落点。任何调度器/配置错误都 fail-open：
 // 直接本地执行原始参数，绝不因为“调度失败”让 claude 会话起不来。
@@ -14,7 +17,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -157,6 +159,14 @@ func cmdAgentWrap(args []string) {
 			}
 		}
 	}
+	// 半远程（adapter 在本地、CLI 在执行端）已弃用：内置 agent 只支持完全本地；
+	// 需要执行端算力请用 custom:claude-remote（完全远端）。这里强制关闭远端选路，
+	// 调度器只在本地/排队/失败之间选。已有远端租约的恢复仍可能拿到 DecisionRemote，
+	// 由下面的分支明确拒绝，避免静默丢上下文。
+	if remoteOK {
+		logf.Printf("WRAP-REMOTE-DEPRECATED 半远程已弃用：adapter 本地 + CLI 远端不再支持，强制本地选路；远端请用 custom:claude-remote")
+		remoteOK = false
+	}
 	estRemote := policy.RemoteCost("claude")
 	logf.Printf("WRAP-CAPS resumed=%v continued=%v remote_ok=%v affinity=%v", resumed, continued, remoteOK, hasAff)
 
@@ -286,53 +296,25 @@ func cmdAgentWrap(args []string) {
 		os.Exit(runClaudeLocal(logf, real, args, nil))
 
 	case sched.DecisionRemote:
-		remoteBin := envOr("BRIDGE_CLAUDE_REMOTE", "/opt/bridge/bin/claude")
-		remoteArgs, mode := remoteArgsFor(policy, args, logf)
-		logf.Printf("WRAP-REMOTE backend=%s remote_bin=%s mode=%s mcp=%v reason=%q",
-			dec.Backend, remoteBin, mode, hadMCP(remoteArgs), dec.Reason)
-		// 透明模式下 argv 里的 MCP 已经被改写成执行端 relay；如果远端在"起进程"
-		// 阶段就失败（start_failed / 后端缺可执行文件）又回落本地，本地会去执行
-		// 一个不存在的 /opt/bridge/bin/codeg-mcp-relay。
-		//
-		// 但"远端坏了就把整条 ACP 会话打死"代价太大：原始 argv 就在手上，原样
-		// 带过去就能本地重跑。只有序列化失败时才退回旧的"禁止回落"语义。
-		fallback := "1"
-		var extra []string
-		if mode == "transparent" {
-			if b, jerr := json.Marshal(args); jerr == nil {
-				extra = append(extra, "BRIDGE_FALLBACK_ARGS="+string(b))
-			} else {
-				fallback = "0"
-			}
-		}
-		env := append(os.Environ(),
-			"BRIDGE_AGENT=claude",
-			"BRIDGE_REMOTE_BIN="+remoteBin,
-			"BRIDGE_LOCAL_BIN="+real,
-			"BRIDGE_FALLBACK="+fallback,
-			"BRIDGE_FORCE_BACKEND="+dec.Backend,
-		)
-		env = append(env, extra...)
-		argv := append([]string{"bridge", "shim", "--"}, remoteArgs...)
-		if exe, eerr := os.Executable(); eerr == nil {
-			argv[0] = exe
-		} else {
-			argv[0] = "/home/collin/.local/bin/bridge"
-		}
-		if eerr := syscall.Exec(argv[0], argv, env); eerr != nil {
-			logf.Printf("WRAP-REMOTE-EXEC-ERR %v（fail-open 本地）", eerr)
-			os.Exit(runClaudeLocal(logf, real, args, nil))
-		}
+		// 半远程已弃用：调度器仍可能因活跃租约给恢复中的会话返回远端，
+		// 但这里不再把 CLI 送上执行端。明确失败，不静默丢上下文。
+		logf.Printf("WRAP-REMOTE-DEPRECATED mode=%s backend=%s reason=%q sid=%s（半远程已弃用，拒绝远端）",
+			dec.Mode, dec.Backend, dec.Reason, sid)
+		fmt.Fprintf(os.Stderr, "半远程模式（adapter 在本地、CLI 在执行端）已弃用。\n"+
+			"这条会话上次跑在执行端 %s，内置 agent 不再支持恢复到那里。\n"+
+			"请用 custom:claude-remote 以完全远端方式恢复，或等 transcript 同步回本地后新开本地会话。\n",
+			dec.Backend)
+		os.Exit(1)
 
 	case sched.DecisionQueue:
 		// dec.Reason 已经写明是哪一种"排不上"（名额 / 内存 / 执行端不可用），
 		// 这里不要再自己加一句结论去覆盖它。
 		//
-		// 处理建议也要跟着原因走：本机 adapter 预算不够时，"拖到执行端"根本没用
-		// ——远端会话同样要在本机占一个 adapter。只有"本地名额满"这类才适用。
-		hint := "结束一个本地 claude 会话，或把会话拖到执行端后重试。"
+		// 处理建议也要跟着原因走：半远程已弃用，"拖到执行端"对内置 agent 不再适用；
+		// 需要执行端算力请用 custom:claude-remote 开完全远端会话。
+		hint := "结束一个本地 claude 会话后重试；如需跑在执行端，请用 custom:claude-remote 开完全远端会话。"
 		if strings.Contains(dec.Reason, "adapter") {
-			hint = "先腾出本机内存（结束一个本地会话）后重试；远端会话同样需要本机的一个 adapter，换执行端解决不了。"
+			hint = "先腾出本机内存（结束一个本地会话）后重试；内置 agent 不再支持把 CLI 送到执行端。"
 		}
 		msg := fmt.Sprintf("这条会话暂时没地方跑：%s。%s", dec.Reason, hint)
 		if strings.HasPrefix(dec.Reason, "affinity:") {
@@ -434,17 +416,7 @@ func runClaudeLocal(logf *logger, bin string, args []string, env []string) int {
 	return 127
 }
 
-// hadMCP 仅用于日志，不记录内容（里面有 codeg 的 token）。
-func hadMCP(args []string) bool {
-	for _, a := range args {
-		if a == "--mcp-config" || strings.HasPrefix(a, "--mcp-config=") {
-			return true
-		}
-	}
-	return false
-}
-
-// stripRemoteLocalPaths 为自主远端模式剥掉只在本机有意义的参数：
+// stripRemoteLocalPaths 剥掉只在本机有意义的参数（半远程已弃用，函数仅保留供测试）：
 //   - --mcp-config：里面是本地 UDS + token，远端连不上；剥掉后 claude 用自带工具。
 //
 // 其余参数（--session-id/--permission-mode/--setting-sources）保留。
@@ -466,50 +438,6 @@ func stripRemoteLocalPaths(args []string) []string {
 		out = append(out, a)
 	}
 	return out
-}
-
-// remoteArgsFor 决定远端 claude 的 MCP 策略：
-//   - transparent：保留 --mcp-config，把 codeg-mcp 换成执行端的 relay 客户端，
-//     host tools 仍在控制面执行；要求 offload-keepalive 正在跑。
-//   - autonomous：剥掉 MCP，远端 claude 用自己的工具在远端工作区跑。
-func remoteArgsFor(policy sched.Policy, args []string, logf *logger) ([]string, string) {
-	ap := policy.Agents[sched.Class("claude")]
-	if ap.RemoteMode == "transparent" {
-		if !mcpRelayAlive() {
-			logf.Printf("WRAP-MCP-RELAY-DOWN 透明模式不可用，退回 autonomous")
-			return stripRemoteLocalPaths(args), "autonomous(relay-down)"
-		}
-		if !hadMCP(args) {
-			return args, "transparent(no-mcp)"
-		}
-		relay := envOr("BRIDGE_CLAUDE_MCP_RELAY", "/opt/bridge/bin/codeg-mcp-relay")
-		return rewriteMCP(args, relay), "transparent"
-	}
-	return stripRemoteLocalPaths(args), "autonomous"
-}
-
-// mcpRelayAlive 检查控制面的 codeg-mcp-relay 与 SSH -R 隧道进程是否都在。
-// offload-keepalive.sh 用这两个 pidfile 维护它们。
-func mcpRelayAlive() bool {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return false
-	}
-	state := filepath.Join(home, ".local", "state", "bridge")
-	for _, name := range []string{"mcp-relay.pid", "mcp-tunnel.pid"} {
-		raw, err := os.ReadFile(filepath.Join(state, name))
-		if err != nil {
-			return false
-		}
-		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if err != nil || pid <= 0 {
-			return false
-		}
-		if _, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid))); err != nil {
-			return false
-		}
-	}
-	return true
 }
 
 // rewriteMCP 把 --mcp-config 里 command 为 codeg-mcp 的 server 换成 relay 客户端。
