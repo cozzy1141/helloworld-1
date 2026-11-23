@@ -28,6 +28,15 @@ PY
 )
 
 stop
+# 与 keepalive.sh 同一套语义：默认（unset）对 primary 自动 ensure，
+# COLAB_ENSURE_LEASES=off/none/0（或空串）关闭。租约 TTL 到期后无人重建，
+# relay 18881 就会一直 agents=0（2026-11-23 事故）。
+ENSURE_ARGS=()
+for acct in ${COLAB_ENSURE_LEASES-primary}; do
+  case "$acct" in off|none|0) continue ;; esac
+  ENSURE_ARGS+=(--ensure-lease "$acct")
+done
+
 setsid nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-cookie \
       --bridge-bin "$BRIDGE_BIN" \
       --bridge-public-url https://colab.uglycat.cc \
@@ -35,6 +44,7 @@ setsid nohup python3 harness/admin_app.py --port "$PORT" --trust-proxy --secure-
       --lease-state-file "$HOME/.config/bridge/colab-lease.json" \
       --lease-relay-url wss://colab.uglycat.cc/v1/tunnel/register \
       --lease-ttl 39600 \
+      ${ENSURE_ARGS[@]+"${ENSURE_ARGS[@]}"} \
       --log-dir "$LOG_DIR" --log-no-console \
       > "${LOG_DIR}/admin.log" 2>&1 &
 echo "admin      pid=$! port=$PORT log=${LOG_DIR}/admin.jsonl (stderr: admin.log)"

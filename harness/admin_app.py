@@ -337,6 +337,7 @@ class App:
         lease_accelerator: str = lease.DEFAULT_ACCELERATOR,
         lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
         lease_relay_url: str = lease.DEFAULT_RELAY_URL,
+        lease_session_mem_mb: int = 0,
         lease_state_file: str | None = None,
         bridge_bin: str | None = None,
         bridge_url: str = "",
@@ -386,12 +387,16 @@ class App:
         self.relay_token = relay_token or ""
         self.relay_token_file = str(Path(relay_token_file).expanduser()) if relay_token_file else ""
         self.bridge_sha256 = ""
+        self._bridge_sha_key: tuple[int, int] | None = None
         if self.bridge_bin and Path(self.bridge_bin).is_file():
             self.bridge_sha256 = lease.sha256_file(self.bridge_bin)
+            st = Path(self.bridge_bin).stat()
+            self._bridge_sha_key = (st.st_mtime_ns, st.st_size)
         self.lease_config = lease.LeaseConfig(
             accelerator=lease_accelerator,
             display_accelerator="CPU" if lease_accelerator == "" else lease_accelerator,
             relay_url=lease_relay_url,
+            session_mem_mb=lease_session_mem_mb,
             bridge_path=self.bridge_bin,
             bridge_url=self.bridge_url,
             bridge_sha256=self.bridge_sha256,
@@ -529,12 +534,39 @@ class App:
                                  if v and v[-1] > now - BRIDGE_DL_WINDOW_S}
             return True
 
+    def _refresh_bridge_sha(self) -> str:
+        """二进制被替换后立刻跟上它的 sha。
+
+        原来 sha 只在进程启动时算一次。替换 ~/.local/bin/bridge 之后，admin 仍对外
+        宣告旧 sha：`/dl/bridge/<旧sha>` 读到的是新字节，字节 sha 校验不过 → 新租约
+        bootstrap 直接失败（2026-11-23 替换二进制后踩到）。这里按 mtime+size 判断，
+        没变化时零开销；变了才重算，并同步给 LeaseConfig（bootstrap 用的就是它）。
+        """
+        if not self.bridge_bin:
+            return self.bridge_sha256
+        path = Path(self.bridge_bin)
+        try:
+            st = path.stat()
+        except OSError:
+            self.bridge_sha256 = ""
+            self.lease_config.bridge_sha256 = ""
+            self._bridge_sha_key = None
+            return ""
+        key = (st.st_mtime_ns, st.st_size)
+        if key != self._bridge_sha_key:
+            self.bridge_sha256 = lease.sha256_file(self.bridge_bin)
+            self._bridge_sha_key = key
+        if self.lease_config.bridge_sha256 != self.bridge_sha256:
+            self.lease_config.bridge_sha256 = self.bridge_sha256
+        return self.bridge_sha256
+
     def bridge_download(self, sha: str) -> tuple[str, bytes]:
         """返回 (文件名, 二进制)。只接受当前精确 sha，避免变成任意文件读取。
 
         二进制在进程内只保留一份（按 sha + mtime + size 缓存）。否则每个公网
         请求都 read_bytes() 一次 64 MiB，慢客户端还能把线程和内存一起占住。
         """
+        self._refresh_bridge_sha()
         path = Path(self.bridge_bin) if self.bridge_bin else None
         if not path or not self.bridge_sha256 or sha != self.bridge_sha256:
             raise NotFoundError("没有这个执行端二进制", "bridge_not_found")
@@ -650,6 +682,9 @@ class App:
         runtime。锁内同时检查 _holders 和 lease holding，才能封住 rank→占号窗口。
         """
         with self._lock:
+            # 建租约前跟上当前二进制 sha：bootstrap 脚本里的 /dl/bridge/<sha>
+            # 必须和磁盘上的字节一致，否则新租约必然 bootstrap 失败。
+            self._refresh_bridge_sha()
             if account in self._holders:
                 raise lease.LeaseConflict(
                     f"账号 {account} 正在执行 GPU 任务，不能同时建执行端租约",
@@ -674,6 +709,8 @@ class App:
         账号的 runtime 槽位。
         """
         with self._lock:
+            # 同 create_lease：bootstrap 用的 sha 必须是当前磁盘二进制的 sha。
+            self._refresh_bridge_sha()
             if not self.store.get(account):
                 raise lease.LeaseNotFound(f"没有这个账号：{account}",
                                           "unknown_account")
@@ -2037,6 +2074,8 @@ class Handler(BaseHTTPRequestHandler):
             self._pending_cookie = new_cookie
 
             if method == "GET" and path == "/api/overview":
+                # 面板要显示"当前"二进制 sha：热替换后不重启 admin 也能看到变化。
+                self.app._refresh_bridge_sha()
                 return self._json(200, self.app.overview())
 
             # —— 日志 ——
@@ -2062,9 +2101,13 @@ class Handler(BaseHTTPRequestHandler):
 
             # —— 执行端租约 ——
             if method == "GET" and path == "/api/leases":
+                self.app._refresh_bridge_sha()
                 return self._json(200, {"leases": self.app.leases.list(),
                                         "config": self.app.lease_config.as_public()})
             if method == "POST" and path == "/api/leases":
+                # 建租约前先跟上当前二进制的 sha，否则 bootstrap 会下载到
+                # 对不上 sha 的字节（见 _refresh_bridge_sha）。
+                self.app._refresh_bridge_sha()
                 body = self._body()
                 account = str(body.get("account") or "").strip()
                 known = {a.slug for a in self.app.store.accounts()}
@@ -2086,6 +2129,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and path == "/api/leases/ensure":
                 # 幂等入口：cron/keepalive 可反复调用；已有 active/starting
                 # 直接复用，不新开 runtime。返回 created 让调用方区分。
+                self.app._refresh_bridge_sha()
                 body = self._body()
                 account = str(body.get("account") or "").strip()
                 known = {a.slug for a in self.app.store.accounts()}
@@ -2367,6 +2411,10 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"执行端注册的 relay URL（默认 {lease.DEFAULT_RELAY_URL}）")
     ap.add_argument("--lease-ttl", type=float, default=DEFAULT_LEASE_TTL_S,
                     help=f"执行端租约 TTL 秒（默认 {DEFAULT_LEASE_TTL_S:g}；0 = 不自动过期）")
+    ap.add_argument("--lease-session-mem-mb", type=int,
+                    default=int(os.environ.get("COLAB_LEASE_SESSION_MEM_MB", "300")),
+                    help="执行端动态会话容量：单会话预估 MB（0=固定 max_sessions；"
+                         "env COLAB_LEASE_SESSION_MEM_MB，默认 300）")
     ap.add_argument("--lease-state-file",
                     default=str(Path.home() / ".config" / "bridge" / "colab-lease.json"),
                     help="发布给 bridge 调度器的公开租约文件（不含 token；空 = 不发布）")
@@ -2504,6 +2552,7 @@ def main(argv: list[str] | None = None) -> int:
               lease_accelerator=args.lease_accelerator,
               lease_relay_url=args.lease_relay_url,
               lease_ttl_s=(args.lease_ttl if args.lease_ttl and args.lease_ttl > 0 else None),
+              lease_session_mem_mb=args.lease_session_mem_mb,
               lease_state_file=args.lease_state_file,
               bridge_bin=args.bridge_bin,
               bridge_url=bridge_url,

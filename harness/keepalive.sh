@@ -48,10 +48,17 @@ if [ -z "$ADMIN_PID" ]; then
   echo "$(ts) admin down -> start" >>"$LOG"
   [ -x "$BRIDGE_BIN" ] || echo "$(ts) WARN bridge 二进制不可执行：$BRIDGE_BIN（/dl 与租约 bootstrap 会失败）" >>"$LOG"
   [ -f "$TOKEN_FILE" ] || echo "$(ts) WARN relay token 缺失：创建租约会被拒绝" >>"$LOG"
-  # 自动拉起是 opt-in：COLAB_ENSURE_LEASES="primary second" 时，后台每
-  # --ensure-interval 秒检查一次，没有 active/starting 租约才分配。
+  # 自动 ensure 默认开启（primary）：租约 TTL 到期后必须能自己重建，否则
+  # relay 18881 会一直 agents=0，直到下次有人/有健康检查重启 admin。
+  # 2026-11-23 事故：某个 admin 进程是"没带 --ensure-lease"的路径拉起的，
+  # 租约 06:28 到期后 4 小时无人重建，执行端整段掉线。
+  # 显式关闭写 COLAB_ENSURE_LEASES=off（或 none/0）；也接受
+  # COLAB_ENSURE_LEASES="" （空串=关闭，仅 unset 才取默认 primary）。
   ENSURE_ARGS=()
-  for acct in ${COLAB_ENSURE_LEASES:-}; do
+  for acct in ${COLAB_ENSURE_LEASES-primary}; do
+    case "$acct" in
+      off|none|0) continue ;;
+    esac
     ENSURE_ARGS+=(--ensure-lease "$acct")
   done
   # 执行端租约（CPU）所需参数；keepalive 拉起时必须一致，否则租约接口会被禁用。
@@ -69,6 +76,71 @@ if [ -z "$ADMIN_PID" ]; then
 else
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8790/api/session 2>/dev/null || true)
   [ "$code" = 200 ] || echo "$(ts) admin pid=$ADMIN_PID unhealthy http=$code" >>"$LOG"
+fi
+
+# ——— 租约看门狗（非破坏性）———
+# cron 每分钟跑一次。若"连续 2 分钟完全没有 holding 租约"（holding = starting /
+# active / stopping，与 executor_lease.HOLDING_STATUSES 对齐），就调幂等接口
+# /api/leases/ensure 重建租约。
+#
+# 为什么不用 kill 重启：starting 时 admin 正在 allocate/create_session/bootstrap
+# （1~3 分钟），stopping 时 stop worker 正在 kill+unassign；此时 SIGTERM 会中断
+# 这两条路径，远端 Colab runtime 变成孤儿占着槽位。所以这里只调接口，不动进程；
+# 只有接口这条路本身走不通时才把情况写进日志，交由人处理。
+ENSURE_ACCT=$(printf '%s' "${COLAB_ENSURE_LEASES-primary}" | awk '{print $1}')
+case "$ENSURE_ACCT" in
+  off|none|0) ENSURE_ACCT="" ;;
+esac
+if [ -n "$ENSURE_ACCT" ] && [ -x "$BRIDGE_BIN" ]; then
+  NOHOLD_FILE="$LOG_DIR/keepalive-noholding.count"
+  holding=$(python3 -I - "$LEASE_FILE" <<'PY' 2>/dev/null || echo unknown
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    print("unknown"); raise SystemExit
+holding = {"starting", "active", "stopping"}
+print("yes" if any(r.get("status") in holding for r in data.get("leases", [])) else "no")
+PY
+)
+  if [ "$holding" = "yes" ]; then
+    rm -f "$NOHOLD_FILE"
+  elif [ "$holding" = "no" ]; then
+    n=$(cat "$NOHOLD_FILE" 2>/dev/null || echo 0)
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    n=$((n + 1))
+    echo "$n" >"$NOHOLD_FILE"
+    if [ "$n" -ge 2 ]; then
+      echo "$(ts) 无 holding 租约已持续 ${n} 分钟（$ENSURE_ACCT）-> /api/leases/ensure" >>"$LOG"
+      out=$(cd "$ROOT" && timeout 60 python3 -I - "$ENSURE_ACCT" <<'PY' 2>&1
+import json, sys
+sys.path.insert(0, "harness")
+import requests
+from cred import Vault
+
+account = sys.argv[1]
+pw = Vault().get("admin/web-password")["text"]
+s = requests.Session()
+r = s.post("http://127.0.0.1:8790/api/login",
+           json={"password": pw}, timeout=5)
+if r.status_code != 200:
+    print("login failed http=%s" % r.status_code); raise SystemExit(1)
+# admin 跑在 --secure-cookie 下，Cookie 带 Secure：requests 不会在 http 上回传它。
+# 显式把 name=value 放进请求头（本地 127.0.0.1，不出机器，不降级安全）。
+cookie = r.headers.get("Set-Cookie", "").split(";", 1)[0]
+if not cookie:
+    print("login ok but no Set-Cookie"); raise SystemExit(1)
+r = s.post("http://127.0.0.1:8790/api/leases/ensure",
+           json={"account": account},
+           headers={"X-Colab-Lab": "1", "Cookie": cookie}, timeout=30)
+print("ensure http=%s body=%s" % (r.status_code, r.text[:200]))
+raise SystemExit(0 if r.status_code < 300 else 1)
+PY
+)
+      echo "$(ts) ensure 结果：$out" >>"$LOG"
+      rm -f "$NOHOLD_FILE"
+    fi
+  fi
 fi
 
 if ! pgrep -f "[c]loudflared tunnel --no-autoupdate --metrics 127.0.0.1:20242" >/dev/null; then

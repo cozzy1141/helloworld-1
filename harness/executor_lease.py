@@ -119,6 +119,9 @@ class LeaseConfig:
     roots: str = DEFAULT_ROOTS
     max_jobs: int = 2
     max_sessions: int = 2
+    #: 动态会话容量：单会话预估 MB（0=关闭，退回固定 max_sessions）。
+    #: 启用后 serve 按「当前会话数 + 余量/(实测单会话占用) - 1」计算上限。
+    session_mem_mb: int = 0
     session_idle: str = "45m"
     timeout: str = "1h"
     detach_grace: str = "90s"
@@ -194,6 +197,53 @@ def default_allocate(token: str, accelerator: str,
 
 def default_start_keepalive(token: str, endpoint: str):
     return _runtime().start_keepalive(token, endpoint)
+
+
+class _RefreshingKeepalive:
+    """每 60s 重新取账号 token 再 ping Colab keep-alive。
+
+    为什么不用 cr.start_keepalive：它把 access token 固定在启动时刻，OAuth access
+    token 1h 就过期，之后 ping 静默 401，runtime 被回收——2026-11-23 就是因此
+    9 条租约同时 "stopped"。这里用 token_for(account) 每次都取最新 token。
+    返回对象兼容 threading.Event 的 set()/is_set() 接口。
+    """
+
+    def __init__(self, token_for: Callable[[str], str], account: str,
+                 endpoint: str, initial_token: str = ""):
+        import threading as _t
+        self._event = _t.Event()
+        self._token_for = token_for
+        self._account = account
+        self._endpoint = endpoint
+        self._initial = initial_token
+        self._last_status = 0
+        self._thread = _t.Thread(target=self._run, name="lease-keepalive", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        import requests
+        from mcp_server_colab_exec import colab_runtime as cr
+        while not self._event.is_set():
+            try:
+                tok = self._token_for(self._account) or self._initial
+                headers = cr._colab_headers(tok, {"X-Colab-Tunnel": "Google"})
+                r = requests.get(f"{cr.COLAB_API}/tun/m/{self._endpoint}/keep-alive/",
+                                 headers=headers, params={"authuser": "0"}, timeout=15)
+                self._last_status = r.status_code
+            except Exception:  # noqa: BLE001 - keepalive 失败不该杀掉租约线程
+                pass
+            self._event.wait(60)
+
+    def set(self) -> None:
+        self._event.set()
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+
+def refreshing_start_keepalive(token_for: Callable[[str], str], account: str,
+                               endpoint: str) -> _RefreshingKeepalive:
+    return _RefreshingKeepalive(token_for, account, endpoint)
 
 
 def default_create_session(proxy_url: str, proxy_token: str) -> str:
@@ -291,6 +341,7 @@ NAME = @@NAME@@
 ROOTS = @@ROOTS@@
 MAX_JOBS = @@MAX_JOBS@@
 MAX_SESSIONS = @@MAX_SESSIONS@@
+SESSION_MEM_MB = @@SESSION_MEM_MB@@
 SESSION_IDLE = @@SESSION_IDLE@@
 TIMEOUT = @@TIMEOUT@@
 DETACH_GRACE = @@DETACH_GRACE@@
@@ -798,6 +849,7 @@ def start_bridge():
     args = [BRIDGE_BIN, "serve", "-connect", RELAY, "-name", NAME,
             "-roots", ROOTS, "-max-jobs", str(MAX_JOBS),
             "-max-sessions", str(MAX_SESSIONS), "-session-idle", SESSION_IDLE,
+            "-session-mem-mb", str(SESSION_MEM_MB),
             "-timeout", TIMEOUT, "-session-detach-grace", DETACH_GRACE]
     env = os.environ.copy()
     env["BRIDGE_TOKEN"] = RELAY_TOKEN
@@ -926,6 +978,7 @@ def build_bootstrap(cfg: LeaseConfig, relay_token: str, lease_id: str = "",
         "ROOTS": cfg.roots,
         "MAX_JOBS": cfg.max_jobs,
         "MAX_SESSIONS": cfg.max_sessions,
+        "SESSION_MEM_MB": cfg.session_mem_mb,
         "SESSION_IDLE": cfg.session_idle,
         "TIMEOUT": cfg.timeout,
         "DETACH_GRACE": cfg.detach_grace,
@@ -981,6 +1034,7 @@ class LeaseManager:
         self.cfg = config or LeaseConfig()
         self.allocate = allocate or default_allocate
         self.start_keepalive = start_keepalive or default_start_keepalive
+        self._custom_start_keepalive = start_keepalive is not None
         self.create_session = create_session or default_create_session
         self.execute_code = execute_code or default_execute_code
         self.unassign = unassign or default_unassign
@@ -1227,6 +1281,12 @@ class LeaseManager:
                 return existing, False
             raise
 
+    def _start_keepalive(self, token: str, endpoint: str, account: str) -> Any:
+        """默认用会刷新 token 的实现；测试注入的 start_keepalive 原样沿用。"""
+        if self._custom_start_keepalive:
+            return self.start_keepalive(token, endpoint)
+        return refreshing_start_keepalive(self.token_for, account, endpoint)
+
     def _bootstrap(self, lease_id: str, account: str) -> None:
         token = ""
         keepalive = None
@@ -1245,7 +1305,7 @@ class LeaseManager:
             endpoint = assignment.get("endpoint") or ""
             if not endpoint:
                 raise RuntimeError("allocate_runtime 没有返回 endpoint")
-            keepalive = self.start_keepalive(token, endpoint)
+            keepalive = self._start_keepalive(token, endpoint, account)
             proxy_url = assignment.get("proxy_url") or ""
             proxy_token = assignment.get("proxy_token") or ""
             with self._lock:
@@ -1519,7 +1579,7 @@ class LeaseManager:
                 # allocate 新建了另一个 runtime；它不该被留下占槽位。
                 fresh_endpoint = bool(endpoint and rec.get("endpoint"))
                 raise RuntimeError("runtime 已被回收或更换（endpoint 不一致）")
-            keepalive = self.start_keepalive(token, endpoint)
+            keepalive = self._start_keepalive(token, endpoint, rec.get("account") or "")
             proxy_url = assignment.get("proxy_url") or ""
             proxy_token = assignment.get("proxy_token") or ""
             kernel_id = self.create_session(proxy_url, proxy_token)
