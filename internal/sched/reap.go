@@ -12,6 +12,12 @@ package sched
 //
 // 安全策略：只有“曾经被观察到活跃、现在线程消失、存活超过阈值”的连接才回收；
 // 永远保留最新创建的 KeepNewest 个 adapter；扫描/状态任何异常都 fail-closed。
+//
+// 远端 adapter（agent_type 含 remote，如 custom:claude-remote）不适用
+// “本地 agent 进程是否存在”的判定：agent 在 Colab 上，本地永远没有 agent
+// 进程，旧的 queued 规则会在 QueuedTimeout 后误杀正在跑的远端会话
+// （2026-11-23 的 3 次断连）。远端连接改看 adapter 的 /proc io 计数，
+// 只有 IO 持续静默满 RemoteQueuedTimeout 才断开。
 
 import (
 	"context"
@@ -32,22 +38,24 @@ const (
 	ReapScopeWrapper = "wrapper"
 	ReapScopeTree    = "tree"
 
-	DefaultReapCgroup            = "system.slice/codeg.service"
-	defaultReapMinAge            = 300 * time.Second
-	defaultReapGrace             = 5 * time.Second
-	defaultReapMaxKills          = 20
-	defaultReapZombieMinAge      = 120 * time.Second
-	reapMinZombieMinAge          = 60 * time.Second
-	defaultReapQueuedTimeout     = 600 * time.Second
-	reapMinQueuedTimeout         = 120 * time.Second
-	reapStateVersion             = 1
-	reapClockTicks               = 100 // Linux x86_64 常见 USER_HZ
-	reapStateTTL                 = 24 * time.Hour
-	reapStateMaxEntries          = 4096
-	reapCallerEnv                = "CODEG_CLI_CALLER"
-	reapThreadPrefix             = "acp-conn-"
-	reapIdentityHopLimit         = 64
-	reapUnlimitedKill        int = int(^uint(0) >> 1)
+	DefaultReapCgroup                  = "system.slice/codeg.service"
+	defaultReapMinAge                  = 300 * time.Second
+	defaultReapGrace                   = 5 * time.Second
+	defaultReapMaxKills                = 20
+	defaultReapZombieMinAge            = 120 * time.Second
+	reapMinZombieMinAge                = 60 * time.Second
+	defaultReapQueuedTimeout           = 600 * time.Second
+	reapMinQueuedTimeout               = 120 * time.Second
+	defaultReapRemoteQueuedTimeout     = 1800 * time.Second
+	reapMinRemoteQueuedTimeout         = 300 * time.Second
+	reapStateVersion                   = 1
+	reapClockTicks                     = 100 // Linux x86_64 常见 USER_HZ
+	reapStateTTL                       = 24 * time.Hour
+	reapStateMaxEntries                = 4096
+	reapCallerEnv                      = "CODEG_CLI_CALLER"
+	reapThreadPrefix                   = "acp-conn-"
+	reapIdentityHopLimit               = 64
+	reapUnlimitedKill              int = int(^uint(0) >> 1)
 )
 
 // 只有这些状态属于“adapter 正在 spawn / 握手”，此时线程存在是正常的，不碰。
@@ -95,9 +103,18 @@ type ReapConfig struct {
 	// 连接调用 /api/acp_disconnect。排队超时后 agentwrap 会 os.Exit(1)，adapter
 	// 却继续挂着，前端不断重试，本地 adapter 名额被占满。健康会话的 agent 在
 	// 两次 prompt 之间仍然存活，因此不会被误判。
+	//
+	// 远端 adapter（agent_type 含 remote，如 custom:claude-remote）不走这条：
+	// agent 在 Colab 上，本地永远没有 agent 进程，“agent 已退出”恒成立，
+	// 按本地规则会在 QueuedTimeout 后误杀正在跑的远端会话（2026-11-23）。
+	// 远端连接改走 RemoteQueuedTimeout + adapter IO 静默判定，见 reclaimQueueTimeouts。
 	DisconnectQueued bool
 	QueuedTimeout    time.Duration
-	CodegAPI         CodegConnectionAPI
+	// RemoteQueuedTimeout 是远端连接的排队超时阈值：只有 adapter 的 /proc io
+	// 计数在整个窗口内都没动（远端 agent 既没发输出、也没收输入），且线程年龄
+	// 也超过该值，才断开。默认 1800s，不低于 300s。
+	RemoteQueuedTimeout time.Duration
+	CodegAPI            CodegConnectionAPI
 
 	// 测试注入点。
 	Now         time.Time
@@ -146,6 +163,7 @@ type ReapReport struct {
 	Skipped          int          `json:"skipped"`
 	Zombies          int          `json:"zombies"`
 	Queued           int          `json:"queued"`
+	RemoteQueued     int          `json:"remote_queued"`
 	Disconnected     int          `json:"disconnected"`
 	Actions          []ReapAction `json:"actions,omitempty"`
 	Warnings         []string     `json:"warnings,omitempty"`
@@ -266,6 +284,12 @@ func normalizeReapConfig(cfg ReapConfig) ReapConfig {
 	if cfg.QueuedTimeout < reapMinQueuedTimeout {
 		cfg.QueuedTimeout = reapMinQueuedTimeout
 	}
+	if cfg.RemoteQueuedTimeout <= 0 {
+		cfg.RemoteQueuedTimeout = defaultReapRemoteQueuedTimeout
+	}
+	if cfg.RemoteQueuedTimeout < reapMinRemoteQueuedTimeout {
+		cfg.RemoteQueuedTimeout = reapMinRemoteQueuedTimeout
+	}
 	if cfg.MaxKills == 0 {
 		cfg.MaxKills = defaultReapMaxKills
 	}
@@ -324,7 +348,7 @@ func ReapCodegAdapters(cfg ReapConfig) (ReapReport, error) {
 	// 后续分组/判定看到的才是真实状态。
 	reclaimZombieConnections(cfg, codegPID, procs, threads, &rep)
 	// 排队超时留下的“adapter 空转”连接：僵尸回收之后再做，二者条件互斥。
-	reclaimQueueTimeouts(cfg, codegPID, procs, threads, &rep)
+	reclaimQueueTimeouts(cfg, codegPID, procs, threads, st, &rep)
 
 	groups := groupReapProcs(procs, codegPID, threads, cfg, ages)
 	rep.Groups = len(groups)
@@ -864,11 +888,17 @@ func reclaimZombieConnections(cfg ReapConfig, codegPID int, procs []reapProc, th
 // 空闲清扫只看“有没有输出”，对这类空转连接无能为力，本地 adapter 名额被占满后
 // headroom 归零、整机排队（2026-11-23 死锁）。
 //
-// 判定：连接 active、线程存活超过 QueuedTimeout、adapter 仍在、且该 UUID 下
+// 判定（本地）：连接 active、线程存活超过 QueuedTimeout、adapter 仍在、且该 UUID 下
 // 找不到任何非 adapter 的存活进程（agent/CLI/shim 全没了）。此时用
 // /api/acp_disconnect 断开，停止前端重试。健康会话的 agent 进程在两次 prompt
 // 之间仍然存活，因此不会被误判。
-func reclaimQueueTimeouts(cfg ReapConfig, codegPID int, procs []reapProc, threads map[string]reapThread, rep *ReapReport) {
+//
+// 判定（远端，agent_type 含 remote）：agent 在 Colab 上，本地永远没有 agent
+// 进程，上述“找不到 agent 进程”恒成立，绝不能按本地规则断开。远端连接改看
+// adapter 的 /proc io 计数（reapRemoteSilent）：远端 agent 活着就会持续有
+// ACP 流量，rchar/wchar 必然增长；只有计数静默满 RemoteQueuedTimeout、且线程
+// 年龄也超过该值，才断开。adapter 死了仍走僵尸回收路径（120s）。
+func reclaimQueueTimeouts(cfg ReapConfig, codegPID int, procs []reapProc, threads map[string]reapThread, st *reapState, rep *ReapReport) {
 	if !cfg.DisconnectQueued || codegPID <= 0 {
 		return
 	}
@@ -919,23 +949,43 @@ func reclaimQueueTimeouts(cfg ReapConfig, codegPID int, procs []reapProc, thread
 		if !reapAdapterAlive(procs, codegPID, id) {
 			continue // adapter 已死：由 reclaimZombieConnections 处理
 		}
-		if reapAgentAlive(procs, codegPID, id) {
-			continue // agent 还活着：健康会话
-		}
 		age := int64(cfg.Now.Unix() - btime - int64(th.StartTicks)/reapClockTicks)
 		if age < 0 {
 			age = 0
 		}
-		if time.Duration(age)*time.Second < cfg.QueuedTimeout {
-			continue
+		// 本地与远端用不同的“空转”定义，原因见函数头注释。
+		remote := isRemoteAgentType(c.AgentType)
+		var reason string
+		if remote {
+			// 先观测（记基线 / 刷新活动时间），再按“静默时长 + 线程年龄”双条件判定。
+			// 观测必须先于年龄门：否则年轻连接永远建不了基线，满阈值那一刻也没有
+			// 完整的静默窗口可供判定。
+			if !reapRemoteSilent(cfg, codegPID, procs, id, st) {
+				continue
+			}
+			if time.Duration(age)*time.Second < cfg.RemoteQueuedTimeout {
+				continue
+			}
+			reason = fmt.Sprintf("queued(remote): adapter silent %ds, no traffic from remote agent", cfg.RemoteQueuedTimeout/time.Second)
+		} else {
+			if reapAgentAlive(procs, codegPID, id) {
+				continue // agent 还活着：健康会话
+			}
+			if time.Duration(age)*time.Second < cfg.QueuedTimeout {
+				continue
+			}
+			reason = "queued: adapter alive but agent process gone"
 		}
 		rep.Queued++
+		if remote {
+			rep.RemoteQueued++
+		}
 		action := ReapAction{
 			UUID:   id,
 			TID:    th.TID,
 			Comm:   "acp-conn",
 			AgeS:   age,
-			Reason: "queued: adapter alive but agent process gone",
+			Reason: reason,
 		}
 		// 无论是否 dry-run 都摘掉线程：断连后它不会再让该组被判 Active。
 		delete(threads, prefix)
@@ -971,6 +1021,116 @@ func reapAgentAlive(procs []reapProc, codegPID int, uuid string) bool {
 		return true
 	}
 	return false
+}
+
+// isRemoteAgentType 判断 codeg 连接的 agent 类型是否为远端 adapter。
+// 实测 API 返回 custom:claude-remote、custom:pi-remote；日志里也出现过
+// Custom("claude-remote") 的写法。统一按含 "remote" 判定，未知类型默认本地。
+func isRemoteAgentType(agentType string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(agentType)), "remote")
+}
+
+// reapAdapterProc 返回某个连接的 adapter 进程（与 reapAdapterAlive 同一判定，
+// 但把进程本身交出来，供远端 IO 观测用）。归属不明的进程返回 nil，调用方
+// fail-closed。
+func reapAdapterProc(procs []reapProc, codegPID int, uuid string) *reapProc {
+	for i := range procs {
+		p := &procs[i]
+		if p.State == "Z" {
+			continue
+		}
+		if p.PPID == codegPID && strings.EqualFold(p.Caller, uuid) {
+			return p
+		}
+	}
+	for i := range procs {
+		p := &procs[i]
+		if p.State == "Z" {
+			continue
+		}
+		if p.Adapter && strings.EqualFold(p.Caller, uuid) {
+			return p
+		}
+	}
+	return nil
+}
+
+// reapAdapterIO 读 /proc/<pid>/io 的 rchar/wchar 累计值。
+// rchar/wchar 包含所有读写字节（含 pipe/socket），adapter 转发 ACP 消息时
+// 必然增长；纯空闲时不动。读不到返回错误（调用方 fail-closed）。
+func reapAdapterIO(procRoot string, pid int) (uint64, uint64, error) {
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "io"))
+	if err != nil {
+		return 0, 0, err
+	}
+	var r, w uint64
+	var sawR, sawW bool
+	for _, line := range strings.Split(string(raw), "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "rchar":
+			r, sawR = n, true
+		case "wchar":
+			w, sawW = n, true
+		}
+	}
+	if !sawR || !sawW {
+		return 0, 0, fmt.Errorf("no rchar/wchar in /proc/%d/io", pid)
+	}
+	return r, w, nil
+}
+
+// reapRemoteSilent 判断一条远端连接的 adapter 是否已“静默”满 RemoteQueuedTimeout。
+//
+// 判定只看 adapter 的 /proc io 累计计数：
+//   - 计数在动 → 远端 agent 还在收发，刷新状态里的基线并返回 false；
+//   - 计数不动 → 以状态里记录的最后活动时间起算，满阈值才返回 true；
+//   - 第一次见到该连接、或 adapter 换过（start ticks 变了）→ 只记基线，
+//     本轮不判（fail-closed：必须先完整观察一个静默窗口）。
+//
+// IO 读不到、或找不到可归属的 adapter 进程时返回 false（信息缺失不杀）。
+// 本函数会写状态（基线/活动时间），由 ReapCodegAdapters 末尾统一落盘。
+func reapRemoteSilent(cfg ReapConfig, codegPID int, procs []reapProc, uuid string, st *reapState) bool {
+	adapter := reapAdapterProc(procs, codegPID, uuid)
+	if adapter == nil {
+		return false
+	}
+	r, w, err := reapAdapterIO(cfg.ProcRoot, adapter.PID)
+	if err != nil {
+		return false
+	}
+	now := cfg.Now.Unix()
+	c := st.Connections[uuid]
+	if c.RemoteAdapterTicks != adapter.StartTicks || c.RemoteIOLastMove == 0 {
+		// 首次观察或 adapter 换过：记基线，本轮不判。
+		if c.FirstSeen == 0 {
+			c.FirstSeen = now
+		}
+		c.RemoteIORead = r
+		c.RemoteIOWrite = w
+		c.RemoteIOLastMove = now
+		c.RemoteAdapterTicks = adapter.StartTicks
+		c.LastActive = now
+		st.Connections[uuid] = c
+		return false
+	}
+	if r != c.RemoteIORead || w != c.RemoteIOWrite {
+		// 还有流量：远端 agent 活着，刷新基线。
+		c.RemoteIORead = r
+		c.RemoteIOWrite = w
+		c.RemoteIOLastMove = now
+		c.LastActive = now
+		st.Connections[uuid] = c
+		return false
+	}
+	return now-c.RemoteIOLastMove >= int64(cfg.RemoteQueuedTimeout/time.Second)
 }
 
 // newestAdapterUUIDs 返回最新创建的 N 个 adapter 所在连接 UUID。
@@ -1210,6 +1370,13 @@ type reapStateConn struct {
 	FirstSeen         int64  `json:"first_seen"`
 	LastActive        int64  `json:"last_active"`
 	AdapterStartTicks uint64 `json:"adapter_start_ticks,omitempty"`
+	// RemoteIO* 只用于远端连接：adapter 的 /proc io 累计计数与最后一次
+	// “计数还在动”的时间。远端 agent 活着时 adapter 会持续转发 ACP 消息，
+	// rchar/wchar 必然增长；计数长期不动 = 远端 agent 已死或链路已断。
+	RemoteIORead       uint64 `json:"remote_io_read,omitempty"`
+	RemoteIOWrite      uint64 `json:"remote_io_write,omitempty"`
+	RemoteIOLastMove   int64  `json:"remote_io_last_move,omitempty"`
+	RemoteAdapterTicks uint64 `json:"remote_adapter_ticks,omitempty"`
 }
 
 func loadReapStateLocked(path string, codegPID int, codegStart uint64) (*reapState, func(), error) {

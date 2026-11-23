@@ -181,8 +181,11 @@ type ReapPolicy struct {
 
 	// 排队超时兜底：adapter 还在、但它拉起的 agent 已退出时断开连接，
 	// 停止前端无限重试。QueuedTimeoutS 默认 600s（不低于 120s）。
-	DisconnectQueued *bool `json:"disconnect_queued"`
-	QueuedTimeoutS   int   `json:"queued_timeout_s"`
+	// 远端连接不走这条（本地永远没有 agent 进程），改看 adapter IO 静默：
+	// RemoteQueuedTimeoutS 默认 1800s（不低于 300s）。
+	DisconnectQueued     *bool `json:"disconnect_queued"`
+	QueuedTimeoutS       int   `json:"queued_timeout_s"`
+	RemoteQueuedTimeoutS int   `json:"remote_queued_timeout_s"`
 }
 
 // Policy 是 sched.json 的全部内容。

@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -114,5 +115,93 @@ func TestReapQueuedSkipsZombie(t *testing.T) {
 	}
 	if rep.Zombies != 1 || rep.Disconnected != 1 {
 		t.Fatalf("zombie not handled: %+v", rep)
+	}
+}
+
+// 远端连接：adapter 活着、本地没有 agent 进程、线程已超本地 queued 阈值，
+// 也不得断开——远端 agent 本来就不在本地（2026-11-23 误杀回归）。
+func TestReapRemoteSkipsQueuedWhenAdapterBusy(t *testing.T) {
+	root := newFakeProcRoot(t, testNow, testBtime)
+	uuid := "55555555-6666-7777-8888-999999999999"
+	addCodeg(t, root, nil)
+	addZombieThread(t, root, 100, 150, uuid[:6], 900)
+	writeFakeProc(t, root, fakeProc{
+		PID: 300, PPID: 100, Comm: "acp-remote",
+		Argv: []string{"acp-remote", "-backend", "agent"}, Caller: uuid,
+		StartTicks: ageTicks(testNow, testBtime, 900),
+		IORead:     1000, IOWrite: 500,
+	})
+	sig := newFakeSignaler(root)
+	api := &fakeCodegAPI{conns: []CodegConnection{{ID: uuid, AgentType: "custom:claude-remote", Status: "connected"}}}
+	rep, err := ReapCodegAdapters(queuedReapConfig(root, sig, api))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Queued != 0 || rep.RemoteQueued != 0 || len(api.disconnected) != 0 {
+		t.Fatalf("remote session disconnected by local queued rule: %+v calls=%v", rep, api.disconnected)
+	}
+}
+
+// 远端连接：adapter IO 两次运行之间还在涨 → 远端 agent 活着，绝不能断开。
+func TestReapRemoteKeepsWhenAdapterIOAdvances(t *testing.T) {
+	root := newFakeProcRoot(t, testNow, testBtime)
+	uuid := "66666666-7777-8888-9999-000000000000"
+	addCodeg(t, root, nil)
+	addZombieThread(t, root, 100, 150, uuid[:6], 900)
+	writeFakeProc(t, root, fakeProc{
+		PID: 300, PPID: 100, Comm: "acp-remote",
+		Argv: []string{"acp-remote", "-backend", "agent"}, Caller: uuid,
+		StartTicks: ageTicks(testNow, testBtime, 900),
+		IORead:     1000, IOWrite: 500,
+	})
+	sig := newFakeSignaler(root)
+	api := &fakeCodegAPI{conns: []CodegConnection{{ID: uuid, AgentType: "custom:claude-remote", Status: "prompting"}}}
+	cfg := queuedReapConfig(root, sig, api)
+	if _, err := ReapCodegAdapters(cfg); err != nil {
+		t.Fatal(err)
+	}
+	// 第二轮：IO 涨了，时间也过了 remote 阈值——仍不能断。
+	if err := os.WriteFile(filepath.Join(root, "300", "io"), []byte("rchar: 2000\nwchar: 900\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Now = time.Unix(testNow+1900, 0)
+	rep, err := ReapCodegAdapters(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Queued != 0 || rep.RemoteQueued != 0 || len(api.disconnected) != 0 {
+		t.Fatalf("remote session with advancing IO disconnected: %+v calls=%v", rep, api.disconnected)
+	}
+}
+
+// 远端连接：adapter IO 满 remote 超时不动 → 断开（远端回收路径本身要工作）。
+func TestReapRemoteDisconnectsWhenAdapterSilent(t *testing.T) {
+	root := newFakeProcRoot(t, testNow, testBtime)
+	uuid := "77777777-8888-9999-0000-111111111111"
+	addCodeg(t, root, nil)
+	addZombieThread(t, root, 100, 150, uuid[:6], 900)
+	writeFakeProc(t, root, fakeProc{
+		PID: 300, PPID: 100, Comm: "acp-remote",
+		Argv: []string{"acp-remote", "-backend", "agent"}, Caller: uuid,
+		StartTicks: ageTicks(testNow, testBtime, 900),
+		IORead:     1000, IOWrite: 500,
+	})
+	sig := newFakeSignaler(root)
+	api := &fakeCodegAPI{conns: []CodegConnection{{ID: uuid, AgentType: "custom:claude-remote", Status: "connected"}}}
+	cfg := queuedReapConfig(root, sig, api)
+	if _, err := ReapCodegAdapters(cfg); err != nil {
+		t.Fatal(err)
+	}
+	// 第二轮：IO 没动，时间过了 remote 阈值（默认 1800s）→ 断开。
+	cfg.Now = time.Unix(testNow+1900, 0)
+	rep, err := ReapCodegAdapters(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Queued != 1 || rep.RemoteQueued != 1 || rep.Disconnected != 1 {
+		t.Fatalf("silent remote session not reclaimed: %+v", rep)
+	}
+	if len(api.disconnected) != 1 || api.disconnected[0] != uuid {
+		t.Fatalf("disconnect = %v, want [%s]", api.disconnected, uuid)
 	}
 }

@@ -98,6 +98,29 @@ bridge 原来的 session-idle 回收够不到它们，于是：
 
 `min_age_s < 300` 会被规范化到 300；`scope` 只接受 `wrapper` / `tree`。
 
+### 远端连接（2026-11-24）
+
+`reap` 另有两项，只对远端 adapter（`agent_type` 含 `remote`，如
+`custom:claude-remote`）生效：
+
+```json
+{
+  "reap": {
+    "disconnect_queued": true,
+    "queued_timeout_s": 300,
+    "remote_queued_timeout_s": 1800
+  }
+}
+```
+
+背景：远端 agent 在 Colab 上，本地永远没有 agent 进程，旧的 queued 规则
+（“adapter 活着但 agent 进程没了”）会在 300s 后误杀正在跑的远端会话
+（2026-11-23 的 3 次断连，`reaper.log` 里 `queued: adapter alive but agent
+process gone`）。远端连接改看 adapter 的 `/proc io` 计数（rchar/wchar）：
+远端 agent 活着就会持续有 ACP 流量；只有计数静默满
+`remote_queued_timeout_s`（默认 1800s，不低于 300s）、且线程年龄也超过
+该值，才断开。adapter 死了仍走僵尸回收路径（120s）。
+
 ## 4. 部署（无 sudo）
 
 本机没有常驻 `bridge serve`；控制面的 `bridge relay` / `dash` 在容器里，PID/cgroup

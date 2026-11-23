@@ -79,6 +79,7 @@ func cmdSchedReap(args []string) {
 	zombieMinAge := fs.Duration("zombie-min-age", time.Duration(policy.Reap.ZombieMinAgeS)*time.Second, "僵尸 acp-conn 的判定阈值（不低于 60s）")
 	noDisconnectQueued := fs.Bool("no-disconnect-queued", false, "不断开“adapter 空转（agent 已退出）”的排队超时连接")
 	queuedMinAge := fs.Duration("queued-min-age", time.Duration(policy.Reap.QueuedTimeoutS)*time.Second, "排队超时连接的判定阈值（不低于 120s）")
+	remoteQueuedMinAge := fs.Duration("remote-queued-min-age", time.Duration(policy.Reap.RemoteQueuedTimeoutS)*time.Second, "远端连接 adapter IO 静默的判定阈值（不低于 300s）")
 	statePath := fs.String("state", "", "状态文件（默认 ~/.local/state/bridge/reap-state.json）")
 	logPath := fs.String("log", envOr("BRIDGE_REAP_LOG", sched.DefaultReapLogPath()), "审计日志路径")
 	logMax := fs.Int64("log-max-bytes", 5<<20, "日志超过多少字节后轮转为 .1；0 关闭")
@@ -109,6 +110,13 @@ func cmdSchedReap(args []string) {
 	if *queuedMinAge < 120*time.Second && !*allowShort {
 		fmt.Fprintf(os.Stderr, "sched reap: queued-min-age %s 低于安全下限，已提升到 120s\n", queuedMinAge.String())
 		*queuedMinAge = 120 * time.Second
+	}
+	if *remoteQueuedMinAge <= 0 {
+		*remoteQueuedMinAge = time.Duration(policy.Reap.RemoteQueuedTimeoutS) * time.Second
+	}
+	if *remoteQueuedMinAge < 300*time.Second && !*allowShort {
+		fmt.Fprintf(os.Stderr, "sched reap: remote-queued-min-age %s 低于安全下限，已提升到 300s\n", remoteQueuedMinAge.String())
+		*remoteQueuedMinAge = 300 * time.Second
 	}
 	if *scope != sched.ReapScopeTree {
 		*scope = sched.ReapScopeWrapper
@@ -151,21 +159,22 @@ func cmdSchedReap(args []string) {
 	leasePIDs := loadLeaseAdapterPIDs()
 
 	cfg := sched.ReapConfig{
-		CgroupPath:        *cgroup,
-		MinAge:            *minAge,
-		KeepNewest:        *keepNewest,
-		Scope:             *scope,
-		DryRun:            *dryRun,
-		BootstrapOrphans:  *bootstrap,
-		Grace:             *grace,
-		Sigkill:           sigkill,
-		MaxKills:          *maxKills,
-		StatePath:         *statePath,
-		LeaseAdapterPIDs:  leasePIDs,
-		DisconnectZombies: disconnectZombies,
-		ZombieMinAge:      *zombieMinAge,
-		DisconnectQueued:  disconnectQueued,
-		QueuedTimeout:     *queuedMinAge,
+		CgroupPath:          *cgroup,
+		MinAge:              *minAge,
+		KeepNewest:          *keepNewest,
+		Scope:               *scope,
+		DryRun:              *dryRun,
+		BootstrapOrphans:    *bootstrap,
+		Grace:               *grace,
+		Sigkill:             sigkill,
+		MaxKills:            *maxKills,
+		StatePath:           *statePath,
+		LeaseAdapterPIDs:    leasePIDs,
+		DisconnectZombies:   disconnectZombies,
+		ZombieMinAge:        *zombieMinAge,
+		DisconnectQueued:    disconnectQueued,
+		QueuedTimeout:       *queuedMinAge,
+		RemoteQueuedTimeout: *remoteQueuedMinAge,
 	}
 
 	runOnce := func() error {

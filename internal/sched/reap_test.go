@@ -26,6 +26,8 @@ type fakeProc struct {
 	Cgroup     string
 	UID        uint32
 	Threads    []string // 仅 codeg-server 用
+	IORead     uint64   // /proc/<pid>/io rchar，远端 adapter 观测用
+	IOWrite    uint64   // /proc/<pid>/io wchar，远端 adapter 观测用
 }
 
 func fakeStatLine(pid int, comm string, ppid int, startTicks uint64) string {
@@ -71,6 +73,7 @@ func writeFakeProc(t *testing.T, root string, p fakeProc) {
 	writeFile(t, filepath.Join(dir, "cgroup"), "0::/"+p.Cgroup+"\n")
 	writeFile(t, filepath.Join(dir, "status"), fmt.Sprintf("Name:\t%s\nUid:\t%d\t%d\t%d\t%d\n", p.Comm, p.UID, p.UID, p.UID, p.UID))
 	writeFile(t, filepath.Join(dir, "stat"), fakeStatLine(p.PID, p.Comm, p.PPID, p.StartTicks))
+	writeFile(t, filepath.Join(dir, "io"), fmt.Sprintf("rchar: %d\nwchar: %d\n", p.IORead, p.IOWrite))
 	if p.Threads != nil {
 		taskDir := filepath.Join(dir, "task")
 		if err := os.MkdirAll(taskDir, 0o755); err != nil {
