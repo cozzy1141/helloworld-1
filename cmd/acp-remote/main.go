@@ -461,14 +461,14 @@ func fail(format string, args ...any) {
 	os.Exit(1)
 }
 
-// parseSessionNewResume 从一行原始 ACP JSON 里提取 resume 请求的 sid/cwd。
+// parseSessionNew 从一行原始 ACP JSON 里提取 session/new 请求的 mode/sid/cwd。
 //
-// 只认 method=="session/new" 且 params.mode=="resume"；其它一律忽略。
-// 返回的 cwd 是改写前的本地拼写，push-session 要的就是这个。
-func parseSessionNewResume(raw []byte) (sid, cwd string, ok bool) {
+// 只认 method=="session/new" 且 params.cwd 非空；mode/sid 为空也认（create
+// 不带 sid；mkdir 只需要 cwd）。返回的 cwd 是改写前的本地拼写。
+func parseSessionNew(raw []byte) (mode, sid, cwd string, ok bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return "", "", false
+		return "", "", "", false
 	}
 	var msg struct {
 		Method string `json:"method"`
@@ -479,15 +479,41 @@ func parseSessionNewResume(raw []byte) (sid, cwd string, ok bool) {
 		} `json:"params"`
 	}
 	if err := json.Unmarshal(trimmed, &msg); err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
-	if msg.Method != "session/new" || msg.Params == nil || msg.Params.Mode != "resume" {
-		return "", "", false
+	if msg.Method != "session/new" || msg.Params == nil || msg.Params.Cwd == "" {
+		return "", "", "", false
 	}
-	if msg.Params.SessionID == "" || msg.Params.Cwd == "" {
-		return "", "", false
+	return msg.Params.Mode, msg.Params.SessionID, msg.Params.Cwd, true
+}
+
+// ensureRemoteDir 在执行端建好 session/new 的远端 cwd（best-effort）。
+//
+// -cwd 同步只覆盖 -cwd 那个目录；codeg -w 指的全新工作区从未被推送，
+// adapter 收到 session/new 会因 cwd 不存在而拒绝（Invalid params）。
+// 建好后按父目录的属主 chown（exec 常以 root 跑，目录须归会话用户所有
+// 才能写文件）；chown 失败不影响结果（exec 本身以会话用户跑时，
+// 目录属主本来就是对的）。
+func ensureRemoteDir(ctx context.Context, c *client.Client, remoteCwd string) error {
+	if c == nil {
+		return fmt.Errorf("no active client")
 	}
-	return msg.Params.SessionID, msg.Params.Cwd, true
+	if remoteCwd == "" {
+		return fmt.Errorf("empty cwd")
+	}
+	mctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	const script = `d="$1"; mkdir -p "$d" || exit 1; chown --reference="$(dirname "$d")" "$d" 2>/dev/null || true`
+	code, err := c.Exec(mctx, client.ExecReq{
+		Argv: []string{"/bin/sh", "-c", script, "sh", remoteCwd}, Cwd: "/tmp", TimeoutS: 15,
+	}, nil)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("mkdir exit=%d", code)
+	}
+	return nil
 }
 
 // claudeTranscriptReady 确保执行端能 --resume 到这条会话：把控制面的
@@ -520,34 +546,50 @@ func claudeTranscriptReady(sid, cwd string, logf func(format string, args ...any
 	return true
 }
 
-// transcriptPushHook 返回 stdin 行钩子：在 session/new(mode=resume) 被转发
-// 到远端之前，先把控制面的 transcript 推过去。push 失败只记日志、继续转发
-// （本地无 transcript 是正常情况；远端可能本来就有那份文件）。
+// sessionNewHook 返回 stdin 行钩子，在 session/new 被转发到远端之前做两件事：
+//  1. 保证远端 cwd 存在（全新工作区从未被 -cwd 同步推送，adapter 会因
+//     cwd 不存在而拒绝 session/new）；
+//  2. mode=resume 时，先把控制面的 transcript 推过去（方案 A）。
 //
-// 同步执行（最多 30s）；调用时不持任何锁，只延迟后续行的投递，
-// 不卡 stdout/websocket 泵。
-func transcriptPushHook(logf func(format string, args ...any)) func([]byte) {
+// 两步都是 best-effort、同步执行（mkdir ≤15s、push ≤30s）；失败只记日志、
+// 继续转发。调用时不持任何锁，只延迟后续行的投递，不卡 stdout/websocket 泵。
+func sessionNewHook(logf func(format string, args ...any), fwd *pathrewrite.Mapper, mkdir func(context.Context, string) error) func([]byte) {
 	return func(raw []byte) {
-		sid, cwd, ok := parseSessionNewResume(raw)
-		if ok {
-			if claudeTranscriptReady(sid, cwd, logf) {
+		mode, sid, localCwd, ok := parseSessionNew(raw)
+		if !ok {
+			// 调试用：session/new 到了但没认出结构时，留一条脱敏记录，
+			// 便于按实际报文校对字段名。
+			var probe struct {
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(bytes.TrimSpace(raw), &probe) == nil && probe.Method == "session/new" {
+				dump := redactSecrets(string(raw))
+				if len(dump) > 500 {
+					dump = dump[:500]
+				}
+				logf("ACP-SESSION-NEW-UNEXPECTED raw=%s", dump)
+			}
+			return
+		}
+		remoteCwd := localCwd
+		if fwd != nil {
+			remoteCwd, _ = fwd.Path(localCwd)
+		}
+		if mkdir != nil {
+			mctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			if err := mkdir(mctx, remoteCwd); err != nil {
+				logf("ACP-REMOTE-MKDIR-ERR cwd=%s err=%v（继续转发）", remoteCwd, err)
+			} else {
+				logf("ACP-REMOTE-MKDIR-OK cwd=%s", remoteCwd)
+			}
+			cancel()
+		}
+		if mode == "resume" && sid != "" {
+			if claudeTranscriptReady(sid, localCwd, logf) {
 				logf("ACP-TRANSCRIPT-PUSH-OK sid=%s", sid)
 			} else {
 				logf("ACP-TRANSCRIPT-PUSH-ERR sid=%s（继续转发）", sid)
 			}
-			return
-		}
-		// 调试用：session/new 到了但没认出 resume 结构时，留一条脱敏记录，
-		// 便于按实际报文校对字段名。
-		var probe struct {
-			Method string `json:"method"`
-		}
-		if json.Unmarshal(bytes.TrimSpace(raw), &probe) == nil && probe.Method == "session/new" {
-			dump := redactSecrets(string(raw))
-			if len(dump) > 500 {
-				dump = dump[:500]
-			}
-			logf("ACP-SESSION-NEW-UNEXPECTED raw=%s", dump)
 		}
 	}
 }
@@ -729,17 +771,24 @@ func main() {
 
 	// stdin 只能有一个读者：跨候选/本地回退共用同一份可重放输入。
 	in := sessionclient.NewInput(8 << 20)
-	// resume 钩子：拦截 codeg -> 远端方向的 session/new(mode=resume)，
-	// 在转发前把控制面的 transcript 推到执行端（方案 A）。
+	// session/new 钩子：拦截 codeg -> 远端方向的 session/new，在转发前
+	// (1) 保证远端 cwd 存在（全新工作区从未被 -cwd 同步推送），
+	// (2) mode=resume 时把控制面的 transcript 推到执行端（方案 A）。
 	// 始终走 pathrewrite.Reader：它按行分帧，映射为空时原样透传；
 	// 钩子拿到的是改写前的原始行（本地拼写的 cwd），正好是 push-session 要的。
 	// -path-rewrite 关掉时传空映射，只分帧、不改写路径。
+	// mkdir 要的 client 在落点循环里才有：用 atomic 指针跨过这个时差；
+	// session/new 只在 Initialize 应答后才到，那时 client 早已就位。
+	var activeClient atomic.Pointer[client.Client]
+	mkdirRemote := func(ctx context.Context, remoteCwd string) error {
+		return ensureRemoteDir(ctx, activeClient.Load(), remoteCwd)
+	}
 	fwd := fwdMap
 	if !*pathRewrite {
 		fwd = nil
 	}
 	rwReader := pathrewrite.NewReader(os.Stdin, fwd)
-	rwReader.OnRawLine = transcriptPushHook(logf)
+	rwReader.OnRawLine = sessionNewHook(logf, fwd, mkdirRemote)
 	inReader := io.Reader(rwReader)
 	go in.Feed(inReader)
 	outWriter := io.Writer(os.Stdout)
@@ -829,6 +878,7 @@ func main() {
 				trace, b.Name, target.Reason, *estMB)
 		}
 		c := client.New(b)
+		activeClient.Store(c)
 
 		if *ensure {
 			if err := ensureArtifacts(ctx, c, *artifactsPath, *adapter,
@@ -990,6 +1040,7 @@ func main() {
 			PingEvery:          25 * time.Second,
 		})
 		close(stopSample)
+		activeClient.Store(nil)
 		if flushOut != nil {
 			_ = flushOut()
 		}

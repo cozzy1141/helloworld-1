@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stickland1101/bridge/internal/pathrewrite"
 )
 
 // mockSyncScript 写一个假的 claude-transcript-sync：把参数记到 callLog，
@@ -40,24 +44,32 @@ func readCalls(t *testing.T, callLog string) string {
 	return string(b)
 }
 
-func TestParseSessionNewResume(t *testing.T) {
+func TestParseSessionNew(t *testing.T) {
 	resume := `{"jsonrpc":"2.0","id":7,"method":"session/new","params":{"cwd":"/home/collin/acp-remote-verify","mode":"resume","sessionId":"sid-abc"}}`
-	sid, cwd, ok := parseSessionNewResume([]byte(resume + "\n"))
-	if !ok || sid != "sid-abc" || cwd != "/home/collin/acp-remote-verify" {
-		t.Fatalf("resume 应解析出 sid/cwd：ok=%v sid=%q cwd=%q", ok, sid, cwd)
+	mode, sid, cwd, ok := parseSessionNew([]byte(resume + "\n"))
+	if !ok || mode != "resume" || sid != "sid-abc" || cwd != "/home/collin/acp-remote-verify" {
+		t.Fatalf("resume 应解析出 mode/sid/cwd：ok=%v mode=%q sid=%q cwd=%q", ok, mode, sid, cwd)
+	}
+	// create 不带 sid 也认（mkdir 只需要 cwd）。
+	mode, sid, cwd, ok = parseSessionNew([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"create"}}`))
+	if !ok || mode != "create" || sid != "" || cwd != "/home/collin/x" {
+		t.Fatalf("create 应解析出 mode/cwd：ok=%v mode=%q sid=%q cwd=%q", ok, mode, sid, cwd)
+	}
+	// resume 缺 sid 也认（mkdir 照常做，push 因无 sid 跳过）。
+	mode, sid, cwd, ok = parseSessionNew([]byte(`{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"resume"}}`))
+	if !ok || mode != "resume" || sid != "" || cwd != "/home/collin/x" {
+		t.Fatalf("resume 缺 sid 也应认出 cwd：ok=%v mode=%q sid=%q cwd=%q", ok, mode, sid, cwd)
 	}
 	cases := map[string]string{
-		"create 不拦截":   `{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"create"}}`,
-		"其它方法":         `{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"prompt":"hi"}}`,
-		"resume 缺 sid": `{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"resume"}}`,
-		"resume 缺 cwd": `{"jsonrpc":"2.0","id":4,"method":"session/new","params":{"mode":"resume","sessionId":"s"}}`,
-		"无 params":     `{"jsonrpc":"2.0","id":5,"method":"session/new"}`,
-		"非 JSON":       `not json at all`,
-		"空行":           ``,
-		"结果不是请求":       `{"jsonrpc":"2.0","id":6,"result":{"sessionId":"s"}}`,
+		"其它方法":     `{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"prompt":"hi"}}`,
+		"缺 cwd":    `{"jsonrpc":"2.0","id":4,"method":"session/new","params":{"mode":"resume","sessionId":"s"}}`,
+		"无 params": `{"jsonrpc":"2.0","id":5,"method":"session/new"}`,
+		"非 JSON":   `not json at all`,
+		"空行":       ``,
+		"结果不是请求":   `{"jsonrpc":"2.0","id":6,"result":{"sessionId":"s"}}`,
 	}
 	for name, line := range cases {
-		if _, _, ok := parseSessionNewResume([]byte(line)); ok {
+		if _, _, _, ok := parseSessionNew([]byte(line)); ok {
 			t.Fatalf("%s 应被忽略", name)
 		}
 	}
@@ -105,15 +117,38 @@ func TestClaudeTranscriptReadyMockScript(t *testing.T) {
 	}
 }
 
-func TestTranscriptPushHook(t *testing.T) {
+func TestSessionNewHook(t *testing.T) {
 	dir := t.TempDir()
 	callLog := filepath.Join(dir, "calls.log")
 	mockSyncScript(t, callLog)
 	logf, logs := collectLogf()
-	hook := transcriptPushHook(logf)
+	fwd := pathrewrite.New(map[string]string{"/home/collin": "/work"}, false)
+	var mkdirCalls []string
+	mkdirErr := error(nil)
+	mkdir := func(_ context.Context, remoteCwd string) error {
+		mkdirCalls = append(mkdirCalls, remoteCwd)
+		return mkdirErr
+	}
+	hook := sessionNewHook(logf, fwd, mkdir)
 
+	// create：只建远端 cwd（本地拼写映射成远端），不推 transcript。
+	hook([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"create"}}` + "\n"))
+	if len(mkdirCalls) != 1 || mkdirCalls[0] != "/work/x" {
+		t.Fatalf("create 应建远端 cwd /work/x：%v", mkdirCalls)
+	}
+	if joined := strings.Join(*logs, "\n"); !strings.Contains(joined, "ACP-REMOTE-MKDIR-OK cwd=/work/x") {
+		t.Fatalf("应记 ACP-REMOTE-MKDIR-OK：%q", joined)
+	}
+	if got := readCalls(t, callLog); got != "" {
+		t.Fatalf("create 不应触发 push：%q", got)
+	}
+
+	// resume：先建远端 cwd，再推 transcript。
 	resume := `{"jsonrpc":"2.0","id":7,"method":"session/new","params":{"cwd":"/home/collin/acp-remote-verify","mode":"resume","sessionId":"sid-abc"}}`
 	hook([]byte(resume + "\n"))
+	if len(mkdirCalls) != 2 || mkdirCalls[1] != "/work/acp-remote-verify" {
+		t.Fatalf("resume 也应建远端 cwd：%v", mkdirCalls)
+	}
 	if got := readCalls(t, callLog); !strings.Contains(got, "push-session sid-abc /home/collin/acp-remote-verify") {
 		t.Fatalf("resume 行应触发 push：%q", got)
 	}
@@ -121,16 +156,27 @@ func TestTranscriptPushHook(t *testing.T) {
 		t.Fatalf("应记 ACP-TRANSCRIPT-PUSH-OK：%q", joined)
 	}
 
-	// create 与其它消息不触发 push。
-	nBefore := len(strings.Split(strings.TrimSpace(readCalls(t, callLog)), "\n"))
-	hook([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"create"}}` + "\n"))
+	// 其它消息不触发 mkdir/push。
+	nBefore := len(mkdirCalls)
 	hook([]byte(`{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"prompt":"hi"}}` + "\n"))
 	hook([]byte("garbage line\n"))
-	if got := readCalls(t, callLog); len(strings.Split(strings.TrimSpace(got), "\n")) != nBefore {
-		t.Fatalf("非 resume 行不应触发 push：%q", got)
+	if len(mkdirCalls) != nBefore {
+		t.Fatalf("非 session/new 不应触发 mkdir：%v", mkdirCalls)
+	}
+
+	// mkdir 失败时只记 ERR，push 照常做，不 panic、不阻断。
+	mkdirErr = errors.New("boom")
+	*logs = (*logs)[:0]
+	hook([]byte(resume + "\n"))
+	if joined := strings.Join(*logs, "\n"); !strings.Contains(joined, "ACP-REMOTE-MKDIR-ERR cwd=/work/acp-remote-verify") {
+		t.Fatalf("mkdir 失败应记 ACP-REMOTE-MKDIR-ERR：%q", joined)
+	}
+	if got := readCalls(t, callLog); !strings.Contains(got, "push-session sid-abc /home/collin/acp-remote-verify") {
+		t.Fatalf("mkdir 失败也不应阻断 push：%q", got)
 	}
 
 	// push 失败时钩子只记 ERR，不 panic、不阻断。
+	mkdirErr = nil
 	t.Setenv("MOCK_EXIT", "1")
 	*logs = (*logs)[:0]
 	hook([]byte(resume + "\n"))
@@ -140,7 +186,11 @@ func TestTranscriptPushHook(t *testing.T) {
 
 	// session/new 到了但结构认不出时，留一条脱敏的 UNEXPECTED 记录。
 	*logs = (*logs)[:0]
+	nBefore = len(mkdirCalls)
 	hook([]byte(`{"jsonrpc":"2.0","id":9,"method":"session/new","params":{"mode":"resume"}}` + "\n"))
+	if len(mkdirCalls) != nBefore {
+		t.Fatalf("无 cwd 的 session/new 不应触发 mkdir：%v", mkdirCalls)
+	}
 	if joined := strings.Join(*logs, "\n"); !strings.Contains(joined, "ACP-SESSION-NEW-UNEXPECTED") {
 		t.Fatalf("应记 ACP-SESSION-NEW-UNEXPECTED：%q", joined)
 	}
