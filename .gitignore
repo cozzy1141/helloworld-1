@@ -6,3 +6,12 @@ results/*.ipynb
 !results/TEMPLATE.md
 !results/SUMMARY.md
 .pytest_cache/
+
+# credentials, tokens & local backups - never commit
+vault.json
+master.key
+.env
+*.token
+state.json
+*.bak
+*.bak-*
