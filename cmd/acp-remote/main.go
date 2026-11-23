@@ -366,28 +366,33 @@ func defaultMCPSecretPath() string {
 // ensureMCPTunnel 把 WebSocket codeg-mcp 客户端装到执行端，并下发 URL/secret。
 //
 // 远端 /usr/local/bin 不在 bridge 的 roots 白名单里，所以客户端用一次 exec
-// 写入（执行端是 root）；secret/URL 仍走 fs/put（/tmp 在 roots 内）。
-func ensureMCPTunnel(ctx context.Context, c *client.Client, url, secretPath, wrapperPath string, verbose bool) error {
+// 写入；secret/URL 仍走 fs/put（/tmp 在 roots 内）。
+//
+// 返回实际生效的 wrapper 路径：首选 wrapperPath；装不上时（agent 后端以
+// uid 10001 跑 exec、写不了 root 所有的 /usr/local/bin）回退到工作区下的
+// 可写路径，调用方把 session/new 里 MCP 服务的启动命令改过去。
+// 未配置密钥时返回 ("", nil)，保持旧行为。
+func ensureMCPTunnel(ctx context.Context, c *client.Client, url, secretPath, wrapperPath string, verbose bool) (string, error) {
 	secret, err := os.ReadFile(secretPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil // 未配置 MCP 隧道，保持旧行为
+			return "", nil // 未配置 MCP 隧道，保持旧行为
 		}
-		return err
+		return "", err
 	}
 	secret = bytes.TrimSpace(secret)
 	if len(secret) < 16 {
-		return fmt.Errorf("密钥 %s 太短", secretPath)
+		return "", fmt.Errorf("密钥 %s 太短", secretPath)
 	}
 	if err := c.PutFile(ctx, "/tmp", ".bridge-mcp.secret", append(secret, '\n'), 0o600); err != nil {
-		return fmt.Errorf("上传 secret: %w", err)
+		return "", fmt.Errorf("上传 secret: %w", err)
 	}
 	if err := c.PutFile(ctx, "/tmp", ".bridge-mcp.url", []byte(url+"\n"), 0o600); err != nil {
-		return fmt.Errorf("上传 url: %w", err)
+		return "", fmt.Errorf("上传 url: %w", err)
 	}
 	for _, p := range []string{"/tmp/.bridge-mcp.secret", "/tmp/.bridge-mcp.url"} {
 		if err := chmodRemote(ctx, c, p, 0o600); err != nil {
-			return fmt.Errorf("收紧 %s 权限: %w", p, err)
+			return "", fmt.Errorf("收紧 %s 权限: %w", p, err)
 		}
 	}
 	// 不覆盖已有的非 bridge 客户端（例如用户自建的 codeg-mcp）。
@@ -396,11 +401,31 @@ func ensureMCPTunnel(ctx context.Context, c *client.Client, url, secretPath, wra
 	if code, err := c.Exec(ctx, client.ExecReq{
 		Argv: []string{"/bin/sh", "-c", check}, Cwd: "/tmp", TimeoutS: 10,
 	}, nil); err == nil && code == 3 {
-		return fmt.Errorf("%s 已存在且不是 bridge 客户端，保留不覆盖", wrapperPath)
+		return "", fmt.Errorf("%s 已存在且不是 bridge 客户端，保留不覆盖", wrapperPath)
 	}
+	if err := installMCPWrapper(ctx, c, wrapperPath); err != nil {
+		// 回退到工作区下的可写路径（/work 归会话用户所有；回退目录是 bridge
+		// 专用的，不做“非 bridge 客户端”检查）。
+		fallback := "/work/.bridge/bin/codeg-mcp"
+		if err2 := installMCPWrapper(ctx, c, fallback); err2 != nil {
+			return "", fmt.Errorf("安装 %s 失败 (%v)；回退 %s 也失败: %v", wrapperPath, err, fallback, err2)
+		}
+		if verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] mcp 客户端回退安装到 %s（url=%s）\n", fallback, url)
+		}
+		return fallback, nil
+	}
+	if verbose {
+		fmt.Fprintf(os.Stderr, "[acp-remote] mcp 客户端已安装 %s（url=%s）\n", wrapperPath, url)
+	}
+	return wrapperPath, nil
+}
+
+// installMCPWrapper 把 bridge-ws-mcp-client 脚本写到远端 path 并 chmod 755。
+// 包装脚本很小（几 KB），直接用 sh + base64 写入，避免依赖 roots 外的 fs/put。
+func installMCPWrapper(ctx context.Context, c *client.Client, wrapperPath string) error {
 	script := mcpbridge.ClientScript()
 	b64 := base64.StdEncoding.EncodeToString(script)
-	// 包装脚本很小（几 KB），直接用 sh + base64 写入，避免依赖 roots 外的 fs/put。
 	cmd := `mkdir -p ` + shQuote(filepath.Dir(wrapperPath)) + `; printf %s ` + shQuote(b64) +
 		` | base64 -d > ` + shQuote(wrapperPath) + `; chmod 755 ` + shQuote(wrapperPath)
 	code, err := c.Exec(ctx, client.ExecReq{
@@ -411,9 +436,6 @@ func ensureMCPTunnel(ctx context.Context, c *client.Client, url, secretPath, wra
 	}
 	if code != 0 {
 		return fmt.Errorf("安装 %s: exit=%d", wrapperPath, code)
-	}
-	if verbose {
-		fmt.Fprintf(os.Stderr, "[acp-remote] mcp 客户端已安装 %s（url=%s）\n", wrapperPath, url)
 	}
 	return nil
 }
@@ -544,6 +566,50 @@ func claudeTranscriptReady(sid, cwd string, logf func(format string, args ...any
 	}
 	logf("WRAP-TRANSCRIPT-PUSH-OK sid=%s", sid)
 	return true
+}
+
+// rewriteMCPCommand 把 session/new 里 MCP 服务的启动命令从 from 改到 to
+// （wrapper 回退安装到了可写路径时用）。不是 session/new、没有匹配的
+// command、或解析失败时，原样返回 raw（不碰其它消息一个字节）。
+func rewriteMCPCommand(raw []byte, from, to string) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || from == "" || to == "" || from == to {
+		return raw
+	}
+	var msg map[string]any
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
+		return raw
+	}
+	if msg["method"] != "session/new" {
+		return raw
+	}
+	params, _ := msg["params"].(map[string]any)
+	if params == nil {
+		return raw
+	}
+	servers, _ := params["mcpServers"].([]any)
+	changed := false
+	for _, s := range servers {
+		entry, _ := s.(map[string]any)
+		if entry == nil {
+			continue
+		}
+		if cmd, _ := entry["command"].(string); cmd == from {
+			entry["command"] = to
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(msg)
+	if err != nil {
+		return raw
+	}
+	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+		out = append(out, '\n')
+	}
+	return out
 }
 
 // sessionNewHook 返回 stdin 行钩子，在 session/new 被转发到远端之前做两件事：
@@ -789,6 +855,20 @@ func main() {
 	}
 	rwReader := pathrewrite.NewReader(os.Stdin, fwd)
 	rwReader.OnRawLine = sessionNewHook(logf, fwd, mkdirRemote)
+	// MCP wrapper 生效路径：ensureMCPTunnel 在落点循环里才定下来
+	//（canonical 装不上时回退到可写路径）；session/new 只在 Initialize
+	// 应答后才到，那时路径早已就位。生效路径与 canonical 不同时，
+	// 把 session/new 里 MCP 服务的启动命令改到实际安装位置。
+	var mcpWrapperEffective atomic.Value
+	mcpWrapperEffective.Store("")
+	mcpCanonical := *mcpWrapper
+	rwReader.Transform = func(line []byte) []byte {
+		eff, _ := mcpWrapperEffective.Load().(string)
+		if eff == "" || eff == mcpCanonical {
+			return nil
+		}
+		return rewriteMCPCommand(line, mcpCanonical, eff)
+	}
 	inReader := io.Reader(rwReader)
 	go in.Feed(inReader)
 	outWriter := io.Writer(os.Stdout)
@@ -906,10 +986,13 @@ func main() {
 		}
 
 		if *mcpTunnel {
-			if err := ensureMCPTunnel(ctx, c, *mcpURL, *mcpSecret, *mcpWrapper, *verbose); err != nil {
+			if eff, err := ensureMCPTunnel(ctx, c, *mcpURL, *mcpSecret, *mcpWrapper, *verbose); err != nil {
+				mcpWrapperEffective.Store("")
 				if *verbose {
 					fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s mcp 隧道准备失败（会话继续）: %v\n", trace, err)
 				}
+			} else {
+				mcpWrapperEffective.Store(eff)
 			}
 		}
 

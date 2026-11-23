@@ -75,6 +75,39 @@ func TestParseSessionNew(t *testing.T) {
 	}
 }
 
+func TestRewriteMCPCommand(t *testing.T) {
+	from := "/usr/local/bin/codeg-mcp"
+	to := "/work/.bridge/bin/codeg-mcp"
+	line := `{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"create","mcpServers":[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp","args":["--token","t"],"env":{}},{"name":"other","command":"/bin/other","args":[]}]}}` + "\n"
+	out := rewriteMCPCommand([]byte(line), from, to)
+	if !strings.Contains(string(out), `"command":"/work/.bridge/bin/codeg-mcp"`) {
+		t.Fatalf("应改写 codeg-mcp 的 command：%s", out)
+	}
+	if !strings.Contains(string(out), `"command":"/bin/other"`) {
+		t.Fatalf("其它 MCP 服务不应被改：%s", out)
+	}
+	if !strings.Contains(string(out), `"cwd":"/home/collin/x"`) || !strings.Contains(string(out), `"mode":"create"`) {
+		t.Fatalf("其余字段应保留：%s", out)
+	}
+	if !strings.HasSuffix(string(out), "\n") {
+		t.Fatalf("行尾换行应保留：%q", out)
+	}
+
+	// 不匹配时原样返回，一个字节都不动。
+	unchanged := []string{
+		`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"create","mcpServers":[{"name":"other","command":"/bin/other"}]}}` + "\n",
+		`{"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"create"}}` + "\n",
+		`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"prompt":"hi"}}` + "\n",
+		`not json at all` + "\n",
+		``,
+	}
+	for _, s := range unchanged {
+		if got := rewriteMCPCommand([]byte(s), from, to); string(got) != s {
+			t.Fatalf("不应改写：%q -> %q", s, got)
+		}
+	}
+}
+
 func TestClaudeTranscriptReadyMockScript(t *testing.T) {
 	dir := t.TempDir()
 	callLog := filepath.Join(dir, "calls.log")

@@ -226,6 +226,10 @@ type Reader struct {
 	// Read 本身不持锁，回调阻塞只会延迟后续行的投递；回调 panic 会被
 	// 捕获，绝不能打断输入泵。
 	OnRawLine func([]byte)
+	// Transform 在路径改写之后、行投递之前对整行再做一次改写（可为 nil）。
+	// 例如把 session/new 里 MCP 服务的启动命令指到实际安装的 wrapper 路径。
+	// 返回 nil 表示保持原行；panic 会被捕获，同样不打断输入泵。
+	Transform func([]byte) []byte
 }
 
 // NewReader 包装 r；m 为空时仍可安全使用（原样透传）。
@@ -251,6 +255,14 @@ func (r *Reader) Read(p []byte) (int, error) {
 			}
 			if r.m != nil {
 				line = r.m.RewriteLine(line)
+			}
+			if r.Transform != nil {
+				func() {
+					defer func() { _ = recover() }()
+					if out := r.Transform(line); out != nil {
+						line = out
+					}
+				}()
 			}
 			r.pending = line
 		}

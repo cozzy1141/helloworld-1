@@ -160,3 +160,24 @@ func TestReaderOnRawLinePanic(t *testing.T) {
 		t.Fatalf("panic 后输出应完整：%q", got)
 	}
 }
+
+// Transform 在路径改写后生效；返回 nil 保持原行；panic 不打断输入泵。
+func TestReaderTransform(t *testing.T) {
+	r := NewReader(strings.NewReader("aaa\nbbb\nccc\n"), nil)
+	r.Transform = func(line []byte) []byte {
+		if string(line) == "bbb\n" {
+			return []byte("BBB\n")
+		}
+		if string(line) == "ccc\n" {
+			panic("transform boom")
+		}
+		return nil
+	}
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "aaa\nBBB\nccc\n" {
+		t.Fatalf("Transform 输出不对：%q", got)
+	}
+}
