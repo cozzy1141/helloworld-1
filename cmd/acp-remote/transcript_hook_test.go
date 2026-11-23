@@ -108,6 +108,35 @@ func TestRewriteMCPCommand(t *testing.T) {
 	}
 }
 
+func TestRewriteMCPCommandBasename(t *testing.T) {
+	// 生产场景（2026-11-24）：codeg 在 session/new 里写本机客户端
+	// /usr/local/bin/codeg-mcp，而 adapter 的 canonical/effective 都是
+	// /work/.bridge/bin/codeg-mcp。from == to，但 session 的 command 是
+	// 另一条同名路径，仍必须改写——旧的精确匹配 + from==to 短路会漏掉它。
+	from := "/work/.bridge/bin/codeg-mcp"
+	to := "/work/.bridge/bin/codeg-mcp"
+	line := `{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"resume","sessionId":"s","mcpServers":[{"name":"codeg-mcp","command":"/usr/local/bin/codeg-mcp","args":["--token","t"],"env":{}},{"name":"other","command":"/bin/other","args":[]}]}}` + "\n"
+	out := rewriteMCPCommand([]byte(line), from, to)
+	if !strings.Contains(string(out), `"command":"/work/.bridge/bin/codeg-mcp"`) {
+		t.Fatalf("本机客户端路径应改到 wrapper：%s", out)
+	}
+	if !strings.Contains(string(out), `"command":"/bin/other"`) {
+		t.Fatalf("其它 MCP 服务不应被改：%s", out)
+	}
+
+	// wrapper 回退到另一路径时，本机客户端也要改到回退路径。
+	out = rewriteMCPCommand([]byte(line), from, "/work/.bridge/bin/codeg-mcp-2")
+	if !strings.Contains(string(out), `"command":"/work/.bridge/bin/codeg-mcp-2"`) {
+		t.Fatalf("回退路径应生效：%s", out)
+	}
+
+	// command 已是 to 时，一个字节都不动。
+	already := `{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"create","mcpServers":[{"name":"codeg-mcp","command":"/work/.bridge/bin/codeg-mcp"}]}}` + "\n"
+	if got := rewriteMCPCommand([]byte(already), from, to); string(got) != already {
+		t.Fatalf("已是 wrapper 时不应改写：%q -> %q", already, got)
+	}
+}
+
 func TestClaudeTranscriptReadyMockScript(t *testing.T) {
 	dir := t.TempDir()
 	callLog := filepath.Join(dir, "calls.log")

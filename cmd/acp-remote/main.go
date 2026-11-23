@@ -629,12 +629,15 @@ func claudeTranscriptReady(sid, cwd string, logf func(format string, args ...any
 	return true
 }
 
-// rewriteMCPCommand 把 session/new 里 MCP 服务的启动命令从 from 改到 to
-// （wrapper 回退安装到了可写路径时用）。不是 session/new、没有匹配的
-// command、或解析失败时，原样返回 raw（不碰其它消息一个字节）。
+// rewriteMCPCommand 把 session/new 里 MCP 服务的启动命令从 from 改到 to。
+// 按 basename 匹配：codeg 在 session/new 里写的是本机 codeg-mcp 客户端
+// （/usr/local/bin/codeg-mcp，连本机 UDS），远端根本跑不起来；必须把它
+// 换成生效的 wrapper 路径（to），不管本机客户端装在哪个目录。
+// 不是 session/new、没有匹配的 command、或解析失败时，原样返回 raw
+// （不碰其它消息一个字节）；command 已是 to 时也不动。
 func rewriteMCPCommand(raw []byte, from, to string) []byte {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' || from == "" || to == "" || from == to {
+	if len(trimmed) == 0 || trimmed[0] != '{' || from == "" || to == "" {
 		return raw
 	}
 	var msg map[string]any
@@ -655,7 +658,7 @@ func rewriteMCPCommand(raw []byte, from, to string) []byte {
 		if entry == nil {
 			continue
 		}
-		if cmd, _ := entry["command"].(string); cmd == from {
+		if cmd, _ := entry["command"].(string); cmd != "" && cmd != to && filepath.Base(cmd) == filepath.Base(from) {
 			entry["command"] = to
 			changed = true
 		}
@@ -926,14 +929,15 @@ func main() {
 	rwReader.OnRawLine = sessionNewHook(logf, fwd, mkdirRemote)
 	// MCP wrapper 生效路径：ensureMCPTunnel 在落点循环里才定下来
 	//（canonical 装不上时回退到可写路径）；session/new 只在 Initialize
-	// 应答后才到，那时路径早已就位。生效路径与 canonical 不同时，
-	// 把 session/new 里 MCP 服务的启动命令改到实际安装位置。
+	// 应答后才到，那时路径早已就位。只要 wrapper 生效就改写：codeg 在
+	// session/new 里写的是本机客户端（/usr/local/bin/codeg-mcp），不是
+	// canonical wrapper 路径，所以即使 eff == canonical 也必须改。
 	var mcpWrapperEffective atomic.Value
 	mcpWrapperEffective.Store("")
 	mcpCanonical := *mcpWrapper
 	rwReader.Transform = func(line []byte) []byte {
 		eff, _ := mcpWrapperEffective.Load().(string)
-		if eff == "" || eff == mcpCanonical {
+		if eff == "" {
 			return nil
 		}
 		return rewriteMCPCommand(line, mcpCanonical, eff)
