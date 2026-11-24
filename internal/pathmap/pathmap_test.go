@@ -66,7 +66,7 @@ func TestReverse(t *testing.T) {
 		{"no match unchanged", testRules, "/etc/passwd", "/etc/passwd"},
 		{"no slash boundary no match", testRules, "/work2/x", "/work2/x"},
 		{"no slash boundary falls to shorter rule", testRules, "/work/newapi2/x", "/home/collin/newapi2/x"},
-		{"trailing slash target never prefix-matches, falls to shorter rule", testRules, "/work/data/a.txt", "/home/collin/data/a.txt"},
+		{"trailing slash target prefix-matches after trim", testRules, "/work/data/a.txt", "/data/a.txt"},
 		{"trailing slash in source kept on exact", testRules, "/work/data/", "/data"},
 		{"empty path", testRules, "", ""},
 		{"unicode path", testRules, "/work/newapi/报告.md", "/home/collin/newapi/报告.md"},
@@ -85,6 +85,7 @@ func TestMapReverseRoundTrip(t *testing.T) {
 		"/home/collin/newapi",
 		"/home/collin/newapi/cmd/main.go",
 		"/home/collin/README.md",
+		"/data/a.txt", // 目标带尾部 "/" 的规则：往返须回到自身
 		"/etc/passwd", // 无规则：往返仍是自身
 	}
 	for _, p := range locals {
@@ -96,6 +97,7 @@ func TestMapReverseRoundTrip(t *testing.T) {
 		"/work/newapi",
 		"/work/newapi/cmd/main.go",
 		"/work/README.md",
+		"/work/data/a.txt",
 		"/etc/passwd",
 	}
 	for _, p := range remotes {
@@ -105,15 +107,14 @@ func TestMapReverseRoundTrip(t *testing.T) {
 	}
 }
 
-// 已知局限（疑似 bug，未修）：目标带尾部 "/" 的规则在 Reverse 里永远匹配不上前缀，
-// 因为前缀检查用的是 to+"/"（这里变成 "/work/data//"），而 Map 在正向时做了 TrimSuffix。
-// 结果：Map("/data/a.txt") = "/work/data/a.txt"，但 Reverse 回来却是 "/home/collin/data/a.txt"，
-// 往返不一致。下面断言的是当前实际行为；若修掉，应改为期望 "/data/a.txt"。
+// 已修复：目标带尾部 "/" 的规则在 Reverse 里先 TrimSuffix 再做前缀匹配，
+// 与 Map 正向对称。Map("/data/a.txt") = "/work/data/a.txt"，
+// Reverse 回来是 "/data/a.txt"，往返一致。
 func TestReverseTrailingSlashTargetLimitation(t *testing.T) {
 	if got := Map("/data/a.txt", testRules); got != "/work/data/a.txt" {
 		t.Fatalf("Map = %q", got)
 	}
-	if got := Reverse("/work/data/a.txt", testRules); got != "/home/collin/data/a.txt" {
+	if got := Reverse("/work/data/a.txt", testRules); got != "/data/a.txt" {
 		t.Fatalf("Reverse = %q", got)
 	}
 }

@@ -48,8 +48,13 @@ func Reverse(p string, rules map[string]string) string {
 		if p == x.to {
 			return x.from
 		}
-		if strings.HasPrefix(p, x.to+"/") {
-			return strings.TrimSuffix(x.from, "/") + p[len(x.to):]
+		// 与 Map 对称：目标尾部 "/" 先去掉再做前缀匹配，否则
+		// to+"/" 会变成 "/work/data//"，带尾部 "/" 的规则永远匹配不上前缀，
+		// Reverse(Map("/data/a.txt")) 会错走到 /work 规则。精确匹配仍用
+		// 原始 to（"/work/data/" 精确命中时返回 "/data"，见测试）。
+		to := strings.TrimSuffix(x.to, "/")
+		if strings.HasPrefix(p, to+"/") {
+			return strings.TrimSuffix(x.from, "/") + p[len(to):]
 		}
 	}
 	return p
