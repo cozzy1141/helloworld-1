@@ -69,6 +69,17 @@ type Config struct {
 	SessionMaxCeiling      int           // 动态模式绝对上限；0 用默认 256，-1 表示不设
 	SessionMin             int           // 动态容量下限（<=0 用默认 1）
 	SessionCapacityRefresh time.Duration // 内存采样 TTL
+
+	// 孤儿扫描：会话 destroy 后带走残留进程（墓碑 + 定期扫描，见 orphan.go）。
+	// OrphanScanInterval==0 时 New() 填默认 60s 并默认 dry-run；
+	// 显式配了 interval 的调用方要自己配 DryRun；传负数关闭扫描。
+	OrphanScanInterval time.Duration
+	// OrphanScanDryRun 首发 true：只记日志不杀；确认预测与人工 ps 一致后
+	// 再翻为 false。
+	OrphanScanDryRun bool
+	// OrphanScanMaxKills 是每 tick 最多杀的 PGID 数；0 用默认 10；
+	// PID 上限是其 5 倍，超了记 truncated。
+	OrphanScanMaxKills int
 }
 
 // Server 是执行端 HTTP 服务。
@@ -103,6 +114,12 @@ type Server struct {
 	// 收不到任何帧（含 pong）即判定客户端失联并 detach。测试会调小。
 	attachPing    time.Duration
 	attachTimeout time.Duration
+
+	// 孤儿扫描：stop 通道 + 启动守卫（见 orphan.go；Close() 停掉它）。
+	orphanStop      chan struct{}
+	orphanMu        sync.Mutex
+	orphanStarted   bool
+	orphanCloseOnce sync.Once
 }
 
 // New 构造服务端。
@@ -158,6 +175,15 @@ func New(cfg Config) *Server {
 	if cfg.SessionCapacityRefresh <= 0 {
 		cfg.SessionCapacityRefresh = 5 * time.Second
 	}
+	// 孤儿扫描默认值：未配置（interval==0）时用 60s + dry-run + 10，
+	// 保证零配置的调用方也不会一上来就杀进程。
+	if cfg.OrphanScanInterval == 0 {
+		cfg.OrphanScanInterval = defaultOrphanScanInterval
+		cfg.OrphanScanDryRun = true
+	}
+	if cfg.OrphanScanMaxKills == 0 {
+		cfg.OrphanScanMaxKills = defaultOrphanMaxKills
+	}
 	// 根路径统一清洗，避免 "/work/" 与 "/work" 两种写法导致前缀判断漏判。
 	for i, r := range cfg.AllowedRoots {
 		cfg.AllowedRoots[i] = filepath.Clean(r)
@@ -185,6 +211,8 @@ func New(cfg Config) *Server {
 
 		attachPing:    25 * time.Second,
 		attachTimeout: 75 * time.Second,
+
+		orphanStop: make(chan struct{}),
 	}
 }
 

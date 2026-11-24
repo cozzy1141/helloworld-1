@@ -389,6 +389,9 @@ func (s *session) run() {
 		att.shut()
 	}
 	_ = s.p.stdin.Close()
+	// 墓碑：进程退出时给进程树拍快照，供孤儿扫描复查（见 orphan.go）。
+	// 必须在 terminateGroup 之前：杀完之后后代要么死了、要么被重挂到 PID 1。
+	s.srv.smgr.recordTombstone(s.id, s.p.pid, snapshotSessionTree(s.p.pid))
 	if groupAlive(s.p.pid) {
 		terminateGroup(s.p.pid) // 进程走了但组里还有遗留的子孙
 	}
@@ -419,6 +422,9 @@ func (s *session) destroy(why string) {
 	if att != nil {
 		att.shut()
 	}
+	// 墓碑：destroy 时刻给进程树拍快照，供孤儿扫描复查（见 orphan.go）。
+	// 必须在 terminateGroup 之前；与 run() 的埋点幂等（同一 sessionID 只记一次）。
+	s.srv.smgr.recordTombstone(s.id, s.p.pid, snapshotSessionTree(s.p.pid))
 	if !exited {
 		logf("session destroy backend=%s pid=%d id=%s reason=%s", s.srv.cfg.Name, s.p.pid, s.id, why)
 		if frozen {
@@ -678,6 +684,9 @@ func (s *session) finish(a *attachment, code int) {
 type sessionManager struct {
 	mu       sync.Mutex
 	sessions map[string]*session
+	// tombs 是已销毁会话的墓碑（destroy 时刻的进程树快照），供孤儿扫描复查。
+	// 只保留最近 64 条、TTL 24h；serve 重启即丢（v1 不持久化）。见 orphan.go。
+	tombs map[string]*tombstone
 }
 
 func newSessionManager() *sessionManager {
@@ -805,6 +814,7 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, t
 
 // Close 终止所有会话（执行端退出时调用），避免把子进程留成孤儿。
 func (s *Server) Close() {
+	s.stopOrphanSweeper()
 	for _, sess := range s.smgr.all() {
 		sess.destroy("server shutdown")
 	}

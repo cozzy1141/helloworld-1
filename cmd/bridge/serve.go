@@ -52,6 +52,9 @@ func cmdServe(args []string) {
 	sessionMaxCeiling := fs.Int("session-max-ceiling", int(envInt64("BRIDGE_SESSION_MAX_CEILING", 256)), "动态容量的绝对安全上限；0 用默认 256，-1 表示不设公式上限（env BRIDGE_SESSION_MAX_CEILING）")
 	sessionMin := fs.Int("session-min", int(envInt64("BRIDGE_SESSION_MIN", 1)), "动态容量下限；内存再紧也至少允许的会话数（env BRIDGE_SESSION_MIN）")
 	capacityRefresh := fs.Duration("session-capacity-refresh", envDuration("BRIDGE_SESSION_CAPACITY_REFRESH", 5*time.Second), "动态容量内存采样 TTL（env BRIDGE_SESSION_CAPACITY_REFRESH）")
+	orphanInterval := fs.Duration("orphan-scan-interval", envDuration("BRIDGE_ORPHAN_SCAN_INTERVAL", 60*time.Second), "孤儿扫描间隔：会话 destroy 后定期复查墓碑、杀残留进程；<=0 关闭（env BRIDGE_ORPHAN_SCAN_INTERVAL）")
+	orphanDryRun := fs.Bool("orphan-dry-run", envBool("BRIDGE_ORPHAN_DRY_RUN", true), "孤儿扫描 dry-run：只记日志不杀；确认预测与人工 ps 一致后再翻为 false（env BRIDGE_ORPHAN_DRY_RUN）")
+	orphanMaxKills := fs.Int("orphan-max-kills", int(envInt64("BRIDGE_ORPHAN_MAX_KILLS", 10)), "孤儿扫描每 tick 最多杀的 PGID 数（PID 上限是其 5 倍）（env BRIDGE_ORPHAN_MAX_KILLS）")
 	timeout := fs.Duration("timeout", 15*time.Minute, "单任务默认超时")
 	maxOut := fs.Int64("max-output", 8<<20, "单任务输出上限（字节）")
 	execLinger := fs.Duration("exec-linger", 0, "任务 exit 帧后继续持有连接多久（如 250ms），给慢链路留出最后一帧的送达时间")
@@ -152,8 +155,15 @@ func cmdServe(args []string) {
 		SessionMaxCeiling:      *sessionMaxCeiling,
 		SessionMin:             *sessionMin,
 		SessionCapacityRefresh: *capacityRefresh,
+
+		OrphanScanInterval: *orphanInterval,
+		OrphanScanDryRun:   *orphanDryRun,
+		OrphanScanMaxKills: *orphanMaxKills,
 	}
 	srv := server.New(cfg)
+	// 孤儿扫描：destroy 后带走残留进程（墓碑 + 60s 定期扫描，见 internal/server/orphan.go）。
+	// 首发 dry-run（默认 true），只记日志不杀。
+	srv.StartOrphanSweeper()
 
 	// token 只放在 serve 的环境变量里，但同 uid 的子进程默认能读
 	// /proc/<ppid>/environ。关掉 dumpable 后内核会拒绝这条读取路径；
@@ -218,6 +228,19 @@ func envInt64(k string, def int64) int64 {
 		return def
 	}
 	return n
+}
+
+// envBool 读一个布尔环境变量；非法值当没写（回默认值）。
+func envBool(k string, def bool) bool {
+	s := strings.TrimSpace(os.Getenv(k))
+	if s == "" {
+		return def
+	}
+	v, err := strconv.ParseBool(s)
+	if err != nil {
+		return def
+	}
+	return v
 }
 
 func envFloat64(k string, def float64) float64 {

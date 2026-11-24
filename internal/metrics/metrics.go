@@ -29,6 +29,9 @@ type Snapshot struct {
 	ReapsZombie       int64 `json:"reaps_zombie"`
 	ReapsRemoteIdle   int64 `json:"reaps_remote_idle"`
 	RelayHealthChecks int64 `json:"relay_health_checks"`
+	OrphansScanned    int64 `json:"orphans_scanned"`
+	OrphansKilled     int64 `json:"orphans_killed"`
+	OrphansSkipped    int64 `json:"orphans_skipped"`
 }
 
 // Registry 是一组原子计数器。New 供测试隔离；生产用包级 Default。
@@ -39,6 +42,9 @@ type Registry struct {
 	reapsZombie       atomic.Int64
 	reapsRemoteIdle   atomic.Int64
 	relayHealthChecks atomic.Int64
+	orphansScanned    atomic.Int64
+	orphansKilled     atomic.Int64
+	orphansSkipped    atomic.Int64
 }
 
 // New 返回空计数器组。
@@ -73,6 +79,16 @@ func (r *Registry) Reap(reason string) {
 // 所以这个数同时是“relay 探活次数”。
 func (r *Registry) RelayHealthCheck() { r.relayHealthChecks.Add(1) }
 
+// OrphanScanned 记一次孤儿扫描 tick 里检查到的候选残留进程数。
+func (r *Registry) OrphanScanned(n int) { r.orphansScanned.Add(int64(n)) }
+
+// OrphanKilled 记一次孤儿扫描 tick 里实际发信号杀掉的进程数
+// （发信号即记，不等异步 SIGKILL 落地；dry-run 不记）。
+func (r *Registry) OrphanKilled(n int) { r.orphansKilled.Add(int64(n)) }
+
+// OrphanSkipped 记一次孤儿扫描 tick 里被 allowlist 或 dry-run 跳过的进程数。
+func (r *Registry) OrphanSkipped(n int) { r.orphansSkipped.Add(int64(n)) }
+
 // Snapshot 快照全部计数器。
 func (r *Registry) Snapshot() Snapshot {
 	return Snapshot{
@@ -82,15 +98,21 @@ func (r *Registry) Snapshot() Snapshot {
 		ReapsZombie:       r.reapsZombie.Load(),
 		ReapsRemoteIdle:   r.reapsRemoteIdle.Load(),
 		RelayHealthChecks: r.relayHealthChecks.Load(),
+		OrphansScanned:    r.orphansScanned.Load(),
+		OrphansKilled:     r.orphansKilled.Load(),
+		OrphansSkipped:    r.orphansSkipped.Load(),
 	}
 }
 
 // 包级便捷函数（写 Default，埋点处调用）。
 
-func SessionStarted()    { Default.SessionStarted() }
-func SessionEnded()      { Default.SessionEnded() }
-func Reap(reason string) { Default.Reap(reason) }
-func ReapQueued()        { Default.Reap(ReasonQueued) }
-func ReapZombie()        { Default.Reap(ReasonZombie) }
-func ReapRemoteIdle()    { Default.Reap(ReasonRemoteIdle) }
-func RelayHealthCheck()  { Default.RelayHealthCheck() }
+func SessionStarted()     { Default.SessionStarted() }
+func SessionEnded()       { Default.SessionEnded() }
+func Reap(reason string)  { Default.Reap(reason) }
+func ReapQueued()         { Default.Reap(ReasonQueued) }
+func ReapZombie()         { Default.Reap(ReasonZombie) }
+func ReapRemoteIdle()     { Default.Reap(ReasonRemoteIdle) }
+func RelayHealthCheck()   { Default.RelayHealthCheck() }
+func OrphanScanned(n int) { Default.OrphanScanned(n) }
+func OrphanKilled(n int)  { Default.OrphanKilled(n) }
+func OrphanSkipped(n int) { Default.OrphanSkipped(n) }
