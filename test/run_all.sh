@@ -15,7 +15,7 @@ BIN=$(readlink -f "${1:-$ROOT/bridge}")
 cd "$ROOT" || exit 2
 
 export GOFLAGS=${GOFLAGS:--p=1}
-export PATH="$HOME/.local/goroot/bin:$PATH"
+export PATH="$HOME/.local/go/bin:$PATH"
 export BRIDGE_SESSIONS_FILE=0
 
 STEPS=()
