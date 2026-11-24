@@ -636,6 +636,15 @@ class AdminHTTPTest(unittest.TestCase):
         conn.close()
 
     def test_check_optional_deps_reports_status(self):
+        # 自检本身不能把 OAuth 模块 import 进来（懒加载）。注意：全量运行时
+        # 其它测试模块可能已经 import 过这些模块，所以断言的是“调用前后没有
+        # 新增”，而不是“从来没 import 过”。
+        def _oauth_mods():
+            return {m for m in sys.modules
+                    if m in ("mcp_server_colab_exec", "google_auth_oauthlib")
+                    or m.startswith(("mcp_server_colab_exec.",
+                                     "google_auth_oauthlib."))}
+        before = _oauth_mods()
         deps = aa.check_optional_deps()
         self.assertIn("google_auth_oauthlib", deps)
         self.assertIn("mcp_server_colab_exec", deps)
@@ -645,9 +654,7 @@ class AdminHTTPTest(unittest.TestCase):
             self.assertNotIn("missing", status, name)
         self.assertTrue(deps["google_auth_oauthlib"].startswith("v"),
                         deps["google_auth_oauthlib"])
-        # 自检本身不能把 OAuth 模块 import 进来（懒加载）。
-        self.assertNotIn("mcp_server_colab_exec", sys.modules)
-        self.assertNotIn("google_auth_oauthlib", sys.modules)
+        self.assertEqual(before, _oauth_mods())
 
     def test_oauth_start_missing_dep_raises_actionable_error(self):
         blocked = ("google_auth_oauthlib", "google_auth_oauthlib.flow",

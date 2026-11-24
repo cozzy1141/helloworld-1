@@ -256,6 +256,10 @@ class AdminExtendedTest(unittest.TestCase):
     # —— CPU 双后端：核心断言是“绝不碰账号” ——
 
     def test_cpu_job_never_touches_accounts_or_tokens(self):
+        # CPU 任务不能新 import 账号/远端模块。注意：全量运行时其它测试模块
+        # 可能已经 import 过 mcp_server_colab_exec，所以断言“调用前后没有新增”。
+        mods_before = {m for m in sys.modules
+                       if m in ("mcp_server_colab_exec", "google.colab")}
         self.login()
         self.add_account("acc1")
         self.add_account("acc2")
@@ -289,8 +293,9 @@ class AdminExtendedTest(unittest.TestCase):
         self.assertEqual(before, after, "CPU 任务不能改任何账号状态")
         _, ov = self.req("GET", "/api/overview")
         self.assertFalse(any(a["holding"] for a in ov["accounts"]))
-        self.assertNotIn("mcp_server_colab_exec", sys.modules)
-        self.assertNotIn("google.colab", sys.modules)
+        mods_after = {m for m in sys.modules
+                      if m in ("mcp_server_colab_exec", "google.colab")}
+        self.assertEqual(mods_before, mods_after, "CPU 任务不能新 import 账号/远端模块")
 
     def test_cpu_failure_does_not_change_scheduling(self):
         self.login()
