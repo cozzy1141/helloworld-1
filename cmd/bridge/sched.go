@@ -285,7 +285,13 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if cwd == "" {
-		cwd, _ = os.Getwd()
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			// 取不到 cwd 时不静默留空：Decide 会拿空 Cwd 算亲和键，
+			// 排障时看起来像"用户没传 cwd"，必须记一笔。
+			fmt.Fprintf(os.Stderr, "sched why: 取当前目录失败：%v（cwd 留空）\n", err)
+		}
 	}
 	// dry-run：强制 observe，Decide 只预测不写租约。
 	mgr.Policy.Mode = sched.ModeObserve

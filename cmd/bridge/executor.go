@@ -245,7 +245,7 @@ func kindLabel(p executor.Policy) string {
 
 func printExecutorShow(p executor.Policy, opts executor.Options) {
 	opts.DryRun = true
-	changes, _ := executor.Check([]executor.Policy{p}, opts)
+	changes, checkErr := executor.Check([]executor.Policy{p}, opts)
 	fmt.Printf("策略    %s/%s.json\n", executor.DefaultDir(), p.Name)
 	fmt.Printf("类型    %s\n", kindLabel(p))
 	fmt.Printf("后端    %s（backends.json 里的 url）\n", p.BackendURL())
@@ -268,6 +268,11 @@ func printExecutorShow(p executor.Policy, opts executor.Options) {
 		fmt.Printf("调度    %s（写入 sched.json 的 colab 段）\n", raw)
 	}
 	fmt.Printf("启动    bridge %s\n", strings.Join(p.RelayArgs(), " "))
+	if checkErr != nil {
+		// Check 出错时 changes 为 nil：绝不能把"比对失败"报成"已同步"。
+		fmt.Printf("配置    无法比对：%v\n", checkErr)
+		return
+	}
 	if len(changes) == 0 {
 		fmt.Println("配置    已同步")
 		return
