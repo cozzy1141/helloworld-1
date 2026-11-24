@@ -25,6 +25,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/metrics"
 	"github.com/stickland1101/bridge/internal/proto"
 	lifecycle "github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sysprobe"
@@ -191,7 +192,10 @@ func New(cfg Config) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
+	// /v1/health 与 /metrics 刻意免签（取舍见 handleHealth / handleMetrics
+	// 的注释）：只读、无写操作；执行端只跑在反向隧道上，不直接暴露公网。
 	mux.HandleFunc("/v1/health", s.handleHealth)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/v1/sysinfo", s.auth(s.handleSysInfo))
 	mux.HandleFunc("/v1/procs", s.auth(s.handleProcs))
 	mux.HandleFunc("/v1/kill", s.auth(s.handleKill))
@@ -299,7 +303,15 @@ func capacityMode(sc sessionCapacity) string {
 	return "fixed"
 }
 
+// handleHealth 免签：只读健康信息。
+//
+// 取舍：该端点泄露会话数/容量/内存水位等只读信息，但不含 token、不含
+// 主机画像、不含任何写操作；执行端只跑在反向隧道上，调用方是同一内网
+// 的 relay/控制面，且健康探活必须在鉴权建立前就能跑（隧道刚接上时
+// 还没有签名上下文），因此免签在内网可信环境可接受。不要在这里加
+// token、密钥指纹或主机画像，否则免签的前提不再成立。
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	metrics.RelayHealthCheck() // relay 的健康探活就是调这个端点
 	cg := sysprobe.ReadCgroup("")
 	rt := runtimeLeaseFromEnv()
 	sessions := atomic.LoadInt64(&s.sessions)
@@ -369,6 +381,34 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"lease_status":     rt.Status,
 		"lease_expires_at": rt.ExpiresAt,
 		"accelerator":      rt.Accelerator,
+	})
+}
+
+// handleMetrics 返回进程内计数器快照（JSON，免签，仅 GET）。
+//
+// 免签取舍与 /v1/health 同款：只读计数器（会话数、回收数、探活数），
+// 不含 token、不含主机画像、不含任何写操作；执行端只跑在反向隧道上，
+// 调用方是同一内网的 relay/控制面。不要在这里加高基数标签或主机画像，
+// 否则免签的前提就不再成立。
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	snap := metrics.Default.Snapshot()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(map[string]any{
+		"name":                s.cfg.Name,
+		"uptime_s":            int(time.Since(s.started).Seconds()),
+		"sessions":            atomic.LoadInt64(&s.sessions),
+		"max_sessions":        s.capacity().Limit,
+		"sessions_current":    snap.SessionsCurrent,
+		"sessions_total":      snap.SessionsTotal,
+		"reaps_queued":        snap.ReapsQueued,
+		"reaps_zombie":        snap.ReapsZombie,
+		"reaps_remote_idle":   snap.ReapsRemoteIdle,
+		"relay_health_checks": snap.RelayHealthChecks,
 	})
 }
 

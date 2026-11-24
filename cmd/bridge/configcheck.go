@@ -16,77 +16,22 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+
+	"github.com/stickland1101/bridge/internal/config"
 	"path/filepath"
-	"strings"
 )
 
 const (
 	defaultRelayEnv  = "/etc/bridge/relay.env"
 	defaultNginxConf = "/etc/nginx/sites-available/code.stickland.top"
 	defaultCanonDir  = "/opt/canonical"
-
-	wantRelayBind  = "127.0.0.1:18880"
-	wantNginxTLS   = "listen 443 ssl"
-	wantNginxMount = "/v1/tunnel/register"
 )
 
-// hasEnvLine 判断 KEY=VALUE 是否整行存在。刻意不用子串匹配：
-// `RELAY_LISTEN=0.0.0.0:18880 # 127.0.0.1:18880` 这种注释里出现的旧值
-// 会被 grep -q 误判为合规。
-func hasEnvLine(content, key, val string) bool {
-	want := key + "=" + val
-	for _, line := range strings.Split(content, "\n") {
-		if strings.TrimRight(strings.TrimSpace(line), "\r") == want {
-			return true
-		}
-	}
-	return false
-}
-
-// relayEnvDrift 返回空串表示合规，否则返回人读的漂移原因。
-//
-// 两种合法形态：
-//   - 旧的静态模式：RELAY_LISTEN=127.0.0.1:18880；
-//   - 合并模式：RELAY_POLICY_DIR 非空，注册端口来自策略；Policy.RelayListen()
-//     固定拼 127.0.0.1，因此同样不会把 relay 暴露到公网。
-func relayEnvDrift(content string) string {
-	if hasEnvLine(content, "RELAY_LISTEN", wantRelayBind) {
-		return ""
-	}
-	if v, ok := envValue(content, "RELAY_POLICY_DIR"); ok && v != "" {
-		return ""
-	}
-	return "缺少 RELAY_LISTEN=" + wantRelayBind + " 或非空 RELAY_POLICY_DIR=（合并模式由策略保证回环）"
-}
-
-// envValue 读取 KEY=VALUE 的值（整行匹配，去掉行尾空白与成对引号）。
-func envValue(content, key string) (string, bool) {
-	prefix := key + "="
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimRight(strings.TrimSpace(line), "\r")
-		if strings.HasPrefix(line, prefix) {
-			v := strings.TrimSpace(strings.TrimPrefix(line, prefix))
-			v = strings.Trim(v, `"'`)
-			return v, true
-		}
-	}
-	return "", false
-}
-
-// nginxDrift 要求 443 监听与隧道注册入口两个标记同时存在。
-func nginxDrift(content string) string {
-	var missing []string
-	if !strings.Contains(content, wantNginxTLS) {
-		missing = append(missing, wantNginxTLS)
-	}
-	if !strings.Contains(content, wantNginxMount) {
-		missing = append(missing, wantNginxMount)
-	}
-	if len(missing) > 0 {
-		return "缺少 " + strings.Join(missing, " 与 ") + "（缺一个执行端就注册不上）"
-	}
-	return ""
-}
+// relayEnvDrift / nginxDrift 是 internal/config 对应断言的薄 wrapper：
+// 断言逻辑收敛进 internal/config，`bridge config check` 与单测共用同一份
+// 实现，行为不变（旧单测仍调这两个名字）。
+func relayEnvDrift(content string) string { return config.CheckRelayEnv(content) }
+func nginxDrift(content string) string    { return config.CheckNginx(content) }
 
 // configCheck 是一条断言的执行结果。
 type configCheck struct {
@@ -128,6 +73,14 @@ func cmdConfig(args []string) {
 		// 站点文件的黄金副本历史上固定叫 code.stickland.top；先用目标同名，
 		// 找不到再退回这个名字——两边都能覆盖，迁移域名时不必改代码。
 		checkOne("nginx", "nginx 443 隧道入口", *nginxConf, *canonDir, filepath.Base(*nginxConf), *restore, nginxDrift),
+	}
+
+	// 环境变量集中校验（internal/config）：非法 env 值 fail-closed，
+	// 在这里与文件漂移用同一格式报告。
+	if _, err := config.LoadFromEnv(); err != nil {
+		checks = append(checks, configCheck{Kind: "env", Name: "环境变量校验", File: "(environment)", Drift: err.Error()})
+	} else {
+		checks = append(checks, configCheck{Kind: "env", Name: "环境变量校验", File: "(environment)", OK: true})
 	}
 
 	failed := 0

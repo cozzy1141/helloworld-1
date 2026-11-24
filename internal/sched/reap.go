@@ -32,6 +32,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/metrics"
 )
 
 const (
@@ -878,6 +880,7 @@ func reclaimZombieConnections(cfg ReapConfig, codegPID int, procs []reapProc, th
 		action.Signal = "DISCONNECT"
 		rep.Actions = append(rep.Actions, action)
 		rep.Disconnected++
+		metrics.ReapZombie() // 只记真实断开：dry-run 与失败不记
 	}
 }
 
@@ -1003,6 +1006,11 @@ func reclaimQueueTimeouts(cfg ReapConfig, codegPID int, procs []reapProc, thread
 		action.Signal = "DISCONNECT"
 		rep.Actions = append(rep.Actions, action)
 		rep.Disconnected++
+		if remote {
+			metrics.ReapRemoteIdle() // 只记真实断开：dry-run 与失败不记
+		} else {
+			metrics.ReapQueued()
+		}
 	}
 }
 

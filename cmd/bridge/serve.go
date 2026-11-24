@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/logx"
 	"github.com/stickland1101/bridge/internal/relay"
 	"github.com/stickland1101/bridge/internal/server"
 	"github.com/stickland1101/bridge/internal/tunnel"
@@ -29,6 +30,9 @@ import (
 //   - 只有一条到 relay 的出站 WSS，适合 NAT / 防火墙 / 沙箱；
 //   - -connect 必填，缺失即 fail-fast，避免悄悄起了一个没人能连的进程。
 func cmdServe(args []string) {
+	// 结构化日志只在这里安装一次（logx.Install 幂等）；
+	// 旧 log.Printf 调用点逐步迁移，清单见 docs/observability-and-security-tradeoffs.md。
+	logger := logx.Install()
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	name := fs.String("name", "agent", "后端名（需与 relay -backend 的名字一致）")
 	tokenEnv := fs.String("token-env", "BRIDGE_TOKEN", "存放共享密钥的环境变量名")
@@ -189,6 +193,7 @@ func cmdServe(args []string) {
 
 	log.Printf("bridge serve [reverse] name=%s relay=%s roots=%v session=%v read_only=%v max_jobs=%d max_sessions=%d session_idle=%s",
 		cfg.Name, registerURL, rootList, cfg.AllowSession, cfg.ReadOnly, cfg.MaxJobs, cfg.MaxSessions, cfg.SessionIdle)
+	logger.Info("bridge serve starting", "name", cfg.Name, "relay", registerURL, "session", cfg.AllowSession, "read_only", cfg.ReadOnly, "max_jobs", cfg.MaxJobs, "max_sessions", cfg.MaxSessions, "session_idle", cfg.SessionIdle.String())
 	if cfg.SessionMemMB > 0 {
 		log.Printf("session capacity: dynamic session_mem=%dMB reserve=%dMB safety=%.2f warmup=%s ceiling=%d min=%d refresh=%s",
 			cfg.SessionMemMB, cfg.SessionMemReserveMB, cfg.SessionMemSafety, cfg.SessionMemWarmup, cfg.SessionMaxCeiling, cfg.SessionMin, cfg.SessionCapacityRefresh)

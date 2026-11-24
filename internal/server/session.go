@@ -21,6 +21,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/stickland1101/bridge/internal/metrics"
 	"github.com/stickland1101/bridge/internal/proto"
 	lifecycle "github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sysprobe"
@@ -392,6 +393,7 @@ func (s *session) run() {
 		terminateGroup(s.p.pid) // 进程走了但组里还有遗留的子孙
 	}
 	s.srv.smgr.remove(s)
+	metrics.SessionEnded()
 	logf("session end backend=%s pid=%d code=%d cwd=%s id=%s reason=%q attaches=%d age=%s trace=%s",
 		s.srv.cfg.Name, s.p.pid, s.code, s.cwd, s.id, reason, attaches,
 		time.Since(s.created).Round(time.Second), s.trace)
@@ -783,6 +785,7 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, t
 	sess.mu.Unlock()
 	s.smgr.sessions[id] = sess
 	s.smgr.mu.Unlock()
+	metrics.SessionStarted() // 与 run() 终点的 SessionEnded 严格配对
 	logf("session start backend=%s pid=%d id=%s resumable=%v cwd=%s trace=%s",
 		s.cfg.Name, p.pid, id, resumable, cwd, trace)
 
