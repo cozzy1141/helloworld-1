@@ -12,7 +12,7 @@ TEST_ENV := env -u BRIDGE_AGENT
 REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 
 .PHONY: all build test regress e2e realtest vet bundle clean \
-	docker-build docker-relay docker-executor docker-smoke
+	docker-build docker-relay docker-executor docker-smoke lint vuln
 
 all: build
 
@@ -21,6 +21,14 @@ build:
 
 vet:
 	go vet ./...
+
+# lint 基线（.golangci.yml，只记录不阻塞）与漏洞扫描。
+# 两个工具需在 PATH 中：本机在 ~/.local/bin（go install 装的）。
+lint:
+	golangci-lint run ./...
+
+vuln:
+	govulncheck ./...
 
 test:
 	go test ./...
