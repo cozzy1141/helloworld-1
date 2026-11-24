@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/dash"
 	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/relayctl"
@@ -23,7 +24,6 @@ import (
 	"github.com/stickland1101/bridge/internal/tasklog"
 	"github.com/stickland1101/bridge/internal/taskqueue"
 	"github.com/stickland1101/bridge/internal/tunnel"
-	"github.com/stickland1101/bridge/internal/client"
 )
 
 // adminTestFiles 建一对临时的账号/审计文件。
