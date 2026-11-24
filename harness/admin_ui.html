@@ -172,6 +172,14 @@
   .toast.bad { border-left-color: var(--bad); }
   @keyframes toastIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
+  /* 租约时长：剩余 <1h 黄、<30min 红（见 renderLeases 的 leaseBarClass）。 */
+  .leasebar { height: 8px; border-radius: 99px; background: rgba(255,255,255,.07);
+    overflow: hidden; min-width: 120px; }
+  .leasebar > i { display: block; height: 100%; border-radius: 99px;
+    background: var(--ok); transition: width .3s ease; }
+  .leasebar.warn > i { background: var(--warn); }
+  .leasebar.bad > i { background: var(--bad); }
+
   @media (max-width: 760px) {
     header { flex-wrap: wrap; padding: 10px 14px; gap: 8px 12px; }
     header .who { order: 4; width: 100%; }
@@ -218,6 +226,19 @@
 <main>
   <!-- 账号 -->
   <section id="tab-accounts" class="on">
+    <div class="card">
+      <h2>租约时长</h2>
+      <div class="hint" id="leaseSummary">加载中…</div>
+      <table style="margin-top:10px">
+        <thead><tr>
+          <th scope="col">租约</th><th scope="col">账号</th><th scope="col">角色</th><th scope="col">状态</th>
+          <th scope="col">总时长</th><th scope="col">已用</th><th scope="col">剩余</th>
+          <th scope="col">到期时间</th><th scope="col">进度</th>
+        </tr></thead>
+        <tbody id="leaseRows"><tr><td colspan="9" class="hint">加载中…</td></tr></tbody>
+      </table>
+      <div class="hint" id="leaseRotation" style="margin-top:8px"></div>
+    </div>
     <div class="card">
       <h2>已登记账号</h2>
       <table>
@@ -467,6 +488,84 @@ function renderSchedule(ov) {
     `最小间隔 ${c.min_interval_s}s · 加速器 ${c.accelerator} · 任务超时 ${c.job_timeout}s · 白名单 ${c.allowed_scripts.map(s => '<code>' + esc(s) + '</code>').join(' ')}`;
 }
 
+function fmtHMS(s) {
+  if (s === null || s === undefined || !isFinite(s)) return '—';
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
+  if (h) return h + 'h' + String(m).padStart(2, '0') + 'm';
+  if (m) return m + 'm' + String(sec).padStart(2, '0') + 's';
+  return sec + 's';
+}
+function fmtClock(ts) {
+  if (!ts) return '—';
+  return new Date(ts * 1000).toLocaleString();
+}
+function leaseBarClass(remaining) {
+  if (remaining === null || remaining === undefined) return '';
+  if (remaining < 1800) return 'bad';
+  if (remaining < 3600) return 'warn';
+  return '';
+}
+
+function renderLeases(ov) {
+  // 数据源就是 /api/overview 本来返回的 leases + rotation（控制器快照），
+  // 不另起状态源；只做显示，不改租约逻辑。页面每 3s 重渲染，倒计时自动走。
+  const now = ov.now || Date.now() / 1000;
+  const rows = (ov.leases || []).slice().sort((a, b) => {
+    const rank = (l) => (l.status === 'active' && l.role !== 'warm' ? 0
+      : l.status === 'active' ? 1 : l.status === 'starting' ? 2 : 3);
+    return rank(a) - rank(b) || (b.created || 0) - (a.created || 0);
+  });
+  const holding = rows.filter((l) => l.status === 'active' || l.status === 'starting');
+  $('#leaseSummary').textContent = holding.length
+    ? `当前 ${holding.length} 个执行端租约在跑（共 ${rows.length} 条记录，只显示最近 6 条）。`
+    : (rows.length ? '当前没有在跑的执行端租约。' : '还没有执行端租约。');
+  const shown = rows.slice(0, 6);
+  const tb = $('#leaseRows');
+  if (!shown.length) {
+    tb.innerHTML = '<tr><td colspan="9" class="hint">还没有租约</td></tr>';
+  } else {
+    tb.innerHTML = shown.map((l) => {
+      const total = l.expires_at && l.created ? l.expires_at - l.created
+        : (ov.config && ov.config.lease_ttl_s ? ov.config.lease_ttl_s : null);
+      const start = l.started || l.created;
+      const elapsed = start ? now - start : null;
+      const remaining = l.expires_at ? l.expires_at - now : null;
+      const pct = total && elapsed !== null
+        ? Math.min(100, Math.max(0, elapsed / total * 100)) : null;
+      const live = l.status === 'active' || l.status === 'starting';
+      const cls = live ? leaseBarClass(remaining) : '';
+      const role = l.role === 'warm' ? pill('warm', 'warn')
+        : l.role === 'active' ? pill('active', 'ok') : (l.role ? esc(l.role) : '—');
+      const st = l.status === 'active' ? pill('active', l.draining ? 'warn' : 'ok')
+        : l.status === 'starting' ? pill('starting', 'warn')
+        : l.status === 'stopped' ? pill('stopped', 'dim')
+        : pill(l.status || '—', 'bad');
+      const drain = l.draining ? ' ' + pill('排空中', 'warn') : '';
+      const remainText = remaining === null ? '—'
+        : remaining <= 0 ? '已到期' : fmtHMS(remaining);
+      const bar = pct === null ? '—'
+        : `<div class="leasebar ${cls}"><i style="width:${pct.toFixed(1)}%"></i></div>`;
+      return `<tr>
+        <td class="mono">${esc((l.id || '').slice(0, 12))}</td>
+        <td class="mono">${esc(l.account || '—')}</td>
+        <td>${role}</td>
+        <td>${st}${drain}</td>
+        <td class="mono">${total ? fmtHMS(total) : '—'}</td>
+        <td class="mono">${elapsed !== null ? fmtHMS(elapsed) : '—'}</td>
+        <td class="mono">${remainText}</td>
+        <td class="mono">${fmtClock(l.expires_at)}</td>
+        <td>${bar}</td></tr>`;
+    }).join('');
+  }
+  const rot = ov.rotation;
+  $('#leaseRotation').textContent = rot
+    ? (rot.enabled
+      ? `热轮转：已开启（lead ${fmtHMS(rot.config && rot.config.lead_s)} / 排空 ${fmtHMS(rot.config && rot.config.drain_timeout_s)}）· 代理目标 ${rot.proxy && rot.proxy.target ? rot.proxy.target : '—'}`
+      : `热轮转：未开启（dry-run，lead ${fmtHMS(rot.config && rot.config.lead_s)} / 排空 ${fmtHMS(rot.config && rot.config.drain_timeout_s)}）`)
+    : '';
+}
+
 const STATUS_PILL = { ok: ['成功', 'ok'], failed: ['失败', 'bad'], running: ['运行中', 'warn'],
                       queued: ['排队中', 'dim'], no_account: ['无账号', 'bad'],
                       cancelling: ['取消中', 'warn'], cancelled: ['已取消', 'dim'],
@@ -605,7 +704,7 @@ function render(ov) {
   const cpuRunning = (cpu.running || []).length;
   $('#who').textContent = (accs.length ? `${accs.length} 个账号 · ${accs.filter(a => a.ok).length} 个可用` : '还没有账号') +
     ` · CPU 池 ${cpuRunning}/${cpu.workers || 0}`;
-  renderAccounts(ov); renderSchedule(ov); renderJobs(ov);
+  renderAccounts(ov); renderSchedule(ov); renderLeases(ov); renderJobs(ov);
   const scripts = ov.config.allowed_scripts || [];
   const sel = $('#jobScript');
   // 每 3s 会重渲染；只有选项变了才重建，否则用户选中的脚本会被悄悄重置。

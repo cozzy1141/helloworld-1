@@ -693,8 +693,20 @@ class AdminHTTPTest(unittest.TestCase):
         self.assertIn("colab-lab", body)
         self.assertIn("修改管理员口令", body)
         self.assertIn("运行日志", body)
+        self.assertIn("租约时长", body)
+        self.assertIn("leaseRows", body)
         self.assertIn("X-Frame-Options", str(resp.getheaders()))
         conn.close()
+
+    def test_overview_includes_rotation_snapshot(self):
+        # 调度层控制器挂在 overview 的 rotation 键上；测试里没有控制器
+        # 时它是 None，但键必须在，UI 才能稳定地读同一份快照。
+        self.login()
+        _, ov = self.req("GET", "/api/overview")
+        self.assertIn("rotation", ov)
+        self.assertIsNone(ov["rotation"])
+        self.assertIn("leases", ov)
+        self.assertIsInstance(ov["leases"], list)
 
     def test_check_optional_deps_reports_status(self):
         # 自检本身不能把 OAuth 模块 import 进来（懒加载）。注意：全量运行时
