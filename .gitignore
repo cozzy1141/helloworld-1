@@ -23,3 +23,11 @@ __pycache__/
 /.offload-test/
 /.lease-port/
 /bridge.bak-*
+
+# 根目录构建产物与一次性探针：不入库（2026-11-24 清理）
+/acp-remote
+/acp-remote.b64
+/bridge.b64
+*.bak-*
+/cmd/probe-tmp/
+/.recover/
