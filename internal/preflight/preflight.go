@@ -42,6 +42,9 @@ type Options struct {
 	EstMB int64
 	// RemoteOnly 排除本机后端（acp-remote / sync 必须远端）。
 	RemoteOnly bool
+	// Routing 是分流策略（sched.json 的 routing 段）；nil 等价于零值
+	//（priority、无 Order，行为与改动前完全一致）。
+	Routing *sched.RoutingPolicy
 	// Now 便于测试注入。
 	Now time.Time
 }
@@ -137,7 +140,7 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		rows = rt.All(ctx)
 	}
 	req := router.Request{NeedSession: opts.NeedSession, Agent: opts.Agent, EstMB: opts.EstMB,
-		NeedRemote: opts.RemoteOnly}
+		NeedRemote: opts.RemoteOnly, Routing: opts.Routing}
 	now := opts.now()
 
 	for _, row := range rows {
@@ -182,15 +185,34 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		plan.Ordered = append(plan.Ordered, target)
 	}
 
-	// EstMB>0 时按“余量/负载/优先级”排序，而不是只按 backends.json 的
-	// priority：一次性任务声明了内存后，应该去真正放得下且更空闲的那台。
-	// 与 router.CandidatesFor 的排序规则保持一致，避免两处选端结果不同。
-	if opts.EstMB > 0 && want == "" && len(plan.Ordered) > 1 {
-		sort.SliceStable(plan.Ordered, func(i, j int) bool {
-			si := rt.ScoreFor(plan.Ordered[i].Backend, plan.Ordered[i].Health, req)
-			sj := rt.ScoreFor(plan.Ordered[j].Backend, plan.Ordered[j].Health, req)
-			return si > sj
-		})
+	// 排序与 router.CandidatesFor 保持一致，避免两处选端结果不同：
+	// balance 模式按 BalanceMetric，priority+Order 时 Order 分层先于打分，
+	// 无 Order 时 EstMB>0 才按余量/负载打分（EstMB==0 保持纯 priority 序，
+	// 即 rt.All 的顺序）。
+	if want == "" && len(plan.Ordered) > 1 {
+		rp := sched.RoutingPolicy{Mode: sched.RoutingModePriority, BalanceMetric: sched.BalanceMetricScore}
+		if opts.Routing != nil {
+			rp = *opts.Routing
+		}
+		if rp.IsBalance() || len(rp.Order) > 0 || opts.EstMB > 0 {
+			sort.SliceStable(plan.Ordered, func(i, j int) bool {
+				ti := router.RoutingTier(rp.Order, plan.Ordered[i].Backend.Name)
+				tj := router.RoutingTier(rp.Order, plan.Ordered[j].Backend.Name)
+				if ti != tj {
+					return ti < tj
+				}
+				if rp.IsBalance() {
+					return rt.BalanceKey(plan.Ordered[i].Backend, plan.Ordered[i].Health, req) >
+						rt.BalanceKey(plan.Ordered[j].Backend, plan.Ordered[j].Health, req)
+				}
+				if opts.EstMB > 0 {
+					si := rt.ScoreFor(plan.Ordered[i].Backend, plan.Ordered[i].Health, req)
+					sj := rt.ScoreFor(plan.Ordered[j].Backend, plan.Ordered[j].Health, req)
+					return si > sj
+				}
+				return false
+			})
+		}
 	}
 	if len(plan.Ordered) > 0 {
 		plan.Target = plan.Ordered[0]
@@ -232,8 +254,11 @@ func Wait(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 			return plan, nil
 		}
 		// 清掉健康缓存：槽位释放/租约续期后，下一轮必须是新快照。
+		// 同时清失败冷却：Wait 是带超时的显式重试循环，每轮都是一次
+		// 有意的重新探测，不应被通用失败冷却堵死（冷却只约束一次性决策）。
 		for _, b := range rt.Config().Backends {
 			rt.Invalidate(b.Name)
+			rt.ResetFailures(b.Name)
 		}
 		d := interval
 		if remaining := timeout - plan.Waited; d > remaining {

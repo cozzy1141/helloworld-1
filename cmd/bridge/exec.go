@@ -158,6 +158,7 @@ func newExecSession(f execFlags) *execSession {
 	s.opts = preflight.Options{
 		Want: s.f.backend, NeedSession: false, Agent: s.f.agent,
 		EstMB: s.estMB, RemoteOnly: s.f.remoteOnly,
+		Routing: &s.policy.Routing,
 	}
 	return s
 }

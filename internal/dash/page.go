@@ -932,6 +932,10 @@ body.modal-open .content{overflow:hidden}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v6c0 5 3.4 8.3 8 9 4.6-.7 8-4 8-9V6l-8-3z"/><path d="m9 12 2 2 4-4"/></svg>
         <span>管理</span>
       </a>
+      <a class="nav-link" data-sec="settings" href="#settings" id="navSettings" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>设置</span>
+      </a>
     </nav>
     <div class="side-foot">
       <div class="side-health">
@@ -1129,6 +1133,40 @@ body.modal-open .content{overflow:hidden}
           <div class="panel-body" id="adminAudit"></div>
         </div>
       </section>
+      <section class="view" id="settings" hidden>
+        <div class="section-bar"><h2>设置</h2><span id="settingssub"></span></div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>分流策略</h2><p>新会话立即生效；运行中的会话不迁移</p></div>
+            <button class="btn primary" id="rtSave" type="button">保存分流策略</button>
+          </div>
+          <div class="panel-body">
+            <div class="log-tools">
+              <label>模式 <select id="rtMode" class="input"><option value="priority">执行端优先 priority</option><option value="balance">负载均衡 balance</option></select></label>
+              <label>优先顺序 <input id="rtOrder" class="input" placeholder="agent,colab,local" /></label>
+              <label>均衡口径 <select id="rtMetric" class="input"><option value="score">score（余量/负载综合分）</option><option value="sessions">sessions（最少会话数）</option><option value="load">load（最低每核负载）</option></select></label>
+              <label>等待上限（秒） <input id="rtAffinityWait" class="input" type="number" min="0" step="1" value="0" /></label>
+              <label class="chk"><input type="checkbox" id="rtIncludeLocal"> 均衡时包含本地</label>
+              <label class="chk"><input type="checkbox" id="rtFailover"> 恢复时亲和后端离线立即换端</label>
+            </div>
+            <div class="notice">优先顺序为空时按 backends.json 的 priority 排序（agent &gt; colab &gt; local）；未列出的后端排最后。balance 模式下本地默认不参与均衡，只做兜底。亲和后端离线默认排队等它重连，勾选后立即换下一个在线后端；运行中掉线不切换（换后端会丢上下文）。</div>
+          </div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>后端</h2><p>列表只读；负载门可调，保存后新会话立即生效</p></div></div>
+          <div class="panel-body">
+            <div class="log-tools">
+              <label>负载门 max_load_per_cpu <input id="rtMaxLoad" class="input" type="number" min="0.1" step="0.1" value="1" /></label>
+              <button class="btn primary" id="rtMaxLoadSave" type="button">保存负载门</button>
+            </div>
+            <div class="notice">preflight 的硬门槛：执行端 Load1 &gt; CPU × 该值即拒收（与内存/槽位无关）。2026-11-24 实测：2 核 Colab、缺省 1.0 时线就是 Load1 &gt; 2.0，负载在 2.0 上下抖动时新会话一会儿能上一会儿被拒。注意 sched.json 里的 remote/colab max_load_per_cpu 是另一套（只供 sched manager 用），改那里不影响 preflight；均衡打分也绕不过这道门。</div>
+            <div class="tbl-wrap"><table class="tbl"><thead><tr><th>后端</th><th>地址</th><th>优先级</th><th>并发</th><th>状态</th><th>密钥</th></tr></thead><tbody id="stBackends"></tbody></table></div>
+          </div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>调度摘要</h2><p id="stPaths"></p></div></div>
+          <div class="panel-body"><pre class="log-view" id="stSched">加载中…</pre></div>
+        </div>
+      </section>
       <footer class="foot" id="foot">
         <span>bridge dash</span>
         <span>正在建立连接…</span>
@@ -1220,8 +1258,8 @@ body.modal-open .content{overflow:hidden}
   var modal=$('#modal'), mBody=$('#mBody'), mOk=$('#mOk'), mCancel=$('#mCancel'), mClose=$('#mClose');
   var burger=$('#burger'), scrim=$('#scrim'), sidebar=$('#sidebar');
   var sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
-  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理'};
-  var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false,relay_on:false};
+  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置'};
+  var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false,relay_on:false,settings_on:false};
   var PINS={};
   var sectionsReady=false;
 
@@ -1549,19 +1587,22 @@ body.modal-open .content{overflow:hidden}
     var showAdmin=!!(ME.admin_on&&ME.is_admin);
     var showSess=!!ME.sessions_on;
     var showRelay=!!ME.relay_on;
+    var showSettings=!!(ME.settings_on&&ME.is_admin);
     var pb=$('#placeBar'); if(pb) pb.hidden=!(showSess&&ME.placement_on);
-    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay');
+    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings');
     if(nl) nl.hidden=!showLogs;
     if(na) na.hidden=!showAdmin;
     if(ns) ns.hidden=!showSess;
     if(nf) nf.hidden=!showSess;
     if(nr) nr.hidden=!showRelay;
-    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay');
+    if(nst) nst.hidden=!showSettings;
+    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings');
     if(secLogs) secLogs.hidden=!showLogs;
     if(secAdmin) secAdmin.hidden=!showAdmin;
     if(secSess) secSess.hidden=!showSess;
     if(secFail) secFail.hidden=!showSess;
     if(secRelay) secRelay.hidden=!showRelay;
+    if(secSettings) secSettings.hidden=!showSettings;
     // viewer 隐藏所有 kill 按钮。
     document.querySelectorAll('.kill').forEach(function(b){b.hidden=!ME.is_admin});
     // 账号管理表单仅 admin 可见。
@@ -1708,6 +1749,7 @@ body.modal-open .content{overflow:hidden}
       else if(activeSec==='failures') loadFailures();
       else if(activeSec==='tasks') loadTasks();
       else if(activeSec==='admin'){loadAdmin();loadAudit()}
+      else if(activeSec==='settings') loadSettings();
       schedule(5000);
     }catch(e){
       fails++;
@@ -2296,6 +2338,74 @@ body.modal-open .content{overflow:hidden}
       var r4=await postDash('api/admin/users',{op:'add',user:un.value,pass:up.value,role:ur.value});
       var j4=await r4.json(); if(j4.ok){toast('已添加','success');loadAdmin()}else toast(j4.error||'失败','danger');
     }
+  });
+
+  /* ---------- 设置 ---------- */
+  var SETTINGS_BACKENDS=[];
+  async function loadSettings(){
+    if(!ME.is_admin) return;
+    try{
+      var r=await fetch('api/settings',{cache:'no-store'});
+      var j=await r.json();
+      var rt=j.routing||{};
+      var mode=$('#rtMode'); if(mode) mode.value=rt.mode||'priority';
+      var order=$('#rtOrder'); if(order) order.value=(rt.order||[]).join(',');
+      var metric=$('#rtMetric'); if(metric) metric.value=rt.balance_metric||'score';
+      var il=$('#rtIncludeLocal'); if(il) il.checked=!!rt.include_local;
+      var fo=$('#rtFailover'); if(fo) fo.checked=!!rt.failover_on_drop;
+      var aw=$('#rtAffinityWait'); if(aw) aw.value=rt.affinity_wait_s||0;
+      var saveBtn=$('#rtSave'); if(saveBtn) saveBtn.hidden=!ME.is_admin;
+      var sub=$('#settingssub'); if(sub) sub.textContent=(rt.mode||'priority')+' · '+(rt.order||[]).join(',')||'默认顺序';
+      SETTINGS_BACKENDS=j.backends||[];
+      var ml=$('#rtMaxLoad'); if(ml) ml.value=(j.max_load_per_cpu||1);
+      var tb=$('#stBackends');
+      if(tb){
+        tb.innerHTML=(j.backends||[]).map(function(b){
+          return '<tr><td>'+esc(b.name)+'</td><td>'+esc(b.local?'本地':(b.url||''))+'</td><td>'+b.priority+'</td><td>'+b.max_concurrent+'</td><td data-ok="'+esc(b.name)+'">…</td><td>'+(b.has_token?'有':'无')+'</td></tr>';
+        }).join('')||'<tr><td colspan="6">（无后端）</td></tr>';
+      }
+      var paths=$('#stPaths');
+      if(paths) paths.textContent='backends: '+((j.paths&&j.paths.backends)||'—')+' · sched: '+((j.paths&&j.paths.sched)||'—');
+      var pre=$('#stSched');
+      if(pre) pre.textContent=JSON.stringify({mode:j.sched&&j.sched.mode,routing:j.routing,agents:j.sched&&j.sched.agents,remote_max_load_per_cpu:j.sched&&j.sched.remote&&j.sched.remote.max_load_per_cpu,colab_max_load_per_cpu:j.sched&&j.sched.colab&&j.sched.colab.max_load_per_cpu,backends_max_load_per_cpu:j.max_load_per_cpu},null,2);
+      // 在线状态来自 /api/state 的实时快照（settings 本身不做健康探测）。
+      try{
+        var rs=await fetch('api/state',{cache:'no-store'});
+        var st2=await rs.json();
+        var okByName={};
+        (st2.backends||[]).forEach(function(b){okByName[b.name]=!!b.ok});
+        document.querySelectorAll('#stBackends [data-ok]').forEach(function(td){
+          var n=td.getAttribute('data-ok');
+          td.textContent=(n in okByName)?(okByName[n]?'在线':'离线'):'—';
+        });
+      }catch(e2){}
+    }catch(e){}
+  }
+  document.addEventListener('click',async function(e){
+    if(e.target.closest('#rtMaxLoadSave')){
+      if(!ME.is_admin) return;
+      var v=parseFloat(($('#rtMaxLoad')&&$('#rtMaxLoad').value)||'');
+      if(isNaN(v)||v<=0){toast('max_load_per_cpu 必须 > 0','danger');return}
+      try{
+        var rr=await postDash('api/settings',{op:'save_backends',backends:SETTINGS_BACKENDS,max_load_per_cpu:v});
+        var jj=await rr.json();
+        if(jj.ok){toast('负载门已保存（新会话立即生效）','success');loadSettings()}
+        else toast(jj.error||'保存失败','danger');
+      }catch(err){toast('请求失败','danger')}
+      return;
+    }
+    if(!e.target.closest('#rtSave')) return;
+    if(!ME.is_admin) return;
+    var orderVal=($('#rtOrder')&&$('#rtOrder').value||'').split(',').map(function(x){return x.trim()}).filter(function(x){return x});
+    var waitVal=parseInt(($('#rtAffinityWait')&&$('#rtAffinityWait').value)||'0',10);
+    if(isNaN(waitVal)||waitVal<0) waitVal=0;
+    var body={op:'save_routing',routing:{mode:$('#rtMode').value,order:orderVal,balance_metric:$('#rtMetric').value,include_local:!!($('#rtIncludeLocal')&&$('#rtIncludeLocal').checked),failover_on_drop:!!($('#rtFailover')&&$('#rtFailover').checked),affinity_wait_s:waitVal}};
+    try{
+      var r=await postDash('api/settings',body);
+      var j=await r.json();
+      if(j.ok){toast('分流策略已保存（新会话立即生效）','success');loadSettings()}
+      else toast(j.error||'保存失败','danger');
+    }catch(err){toast('请求失败','danger')}
   });
 
   /* ---------- 刷新 / 设备识别 ---------- */

@@ -77,6 +77,8 @@ type Viewer struct {
 	PlacementOn bool `json:"placement_on"`
 	// RelayOn 表示服务端配置了 relay 控制/状态文件：可以展示并启停 relay 域。
 	RelayOn bool `json:"relay_on"`
+	// SettingsOn 表示服务端配置了分流/后端配置文件：可以展示设置页。
+	SettingsOn bool `json:"settings_on"`
 }
 
 // Snapshot 是一次完整采集的结果。
@@ -165,6 +167,10 @@ type Config struct {
 	// ExecQueuePath 是 taskqueue 的票据文件（bridge exec/acp-remote -wait）。
 	// 空表示不展示跨进程排队。
 	ExecQueuePath string
+
+	// BackendsPath 是后端配置文件（backends.json）：设置页保存后端后
+	// 调 Router.Reload() 热重载。空表示设置页不提供后端保存。
+	BackendsPath string
 
 	// 资源调度视图：策略文件与租约文件。任一为空则关闭调度卡片/接口。
 	SchedPolicyPath string
@@ -560,6 +566,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleRelayGroups(w, r)
 		case strings.HasSuffix(p, "/api/placement"):
 			c.handlePlacement(w, r)
+		case strings.HasSuffix(p, "/api/settings"):
+			c.handleSettings(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
 			c.handleFailures(w, r)
 		case strings.HasSuffix(p, "/api/tasks"):
@@ -649,6 +657,7 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 	}
 	v.PlacementOn = c.cfg.Placement != nil
 	v.RelayOn = c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != ""
+	v.SettingsOn = c.cfg.SchedPolicyPath != "" || c.cfg.BackendsPath != ""
 	return v
 }
 

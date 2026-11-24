@@ -13,6 +13,7 @@ package sched
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,6 +190,73 @@ type ReapPolicy struct {
 	RemoteQueuedTimeoutS int   `json:"remote_queued_timeout_s"`
 }
 
+// 分流模式。
+const (
+	// RoutingModePriority 是执行端优先：按 Order（或 backends.json priority）
+	// 分层，层内再按余量/负载打分。
+	RoutingModePriority = "priority"
+	// RoutingModeBalance 是负载均衡：不分层，全体后端按 BalanceMetric 打分。
+	RoutingModeBalance = "balance"
+)
+
+// 均衡口径。
+const (
+	// BalanceMetricScore 沿用 ratio-10*load 的综合分（默认）。
+	BalanceMetricScore = "score"
+	// BalanceMetricSessions 选会话占用率最低的后端。
+	BalanceMetricSessions = "sessions"
+	// BalanceMetricLoad 选每核负载最低的后端。
+	BalanceMetricLoad = "load"
+)
+
+// RoutingPolicy 是“新建/接续会话时在多个执行端之间怎么分流”的策略。
+//
+// 在线集合的真相源永远是“已挂载 + 健康探测”：backends.json 只列候选，
+// 掉线的后端在选路时会被现探测滤掉；这里只决定在线后端之间的先后顺序，
+// 不会把会话送给一个已掉线的执行端。
+type RoutingPolicy struct {
+	// Mode 是分流模式：priority（默认）| balance。
+	Mode string `json:"mode"`
+	// Order 是优先顺序，如 ["agent","colab","local"]；nil 表示按
+	// backends.json 的 priority 排序（等价于当前 agent>colab>local）。
+	// 未列出的后端排最后（按 priority）。
+	Order []string `json:"order"`
+	// IncludeLocal 是 balance 模式下是否把 local 纳入均衡；默认 false
+	//（本地只做兜底，不参与均衡）。
+	IncludeLocal *bool `json:"include_local"`
+	// BalanceMetric 是均衡口径：score（默认）| sessions | load。
+	BalanceMetric string `json:"balance_metric"`
+	// FailoverOnDrop 是恢复/重连时 affinity 后端离线是否立即换下一个
+	// 在线后端而不是排队等它；默认 false（排队等它重连）。
+	FailoverOnDrop *bool `json:"failover_on_drop"`
+	// AffinityWaitS 是排队等待上限秒数，FailoverOnDrop=false 时生效；
+	// 0 表示用 Affinity.WaitS 的现有默认值。
+	AffinityWaitS int `json:"affinity_wait_s"`
+}
+
+// IsBalance 报告是否为负载均衡模式。
+func (r RoutingPolicy) IsBalance() bool { return r.Mode == RoutingModeBalance }
+
+// IncludeLocalEnabled 报告 balance 模式下是否把 local 纳入均衡（默认 false）。
+func (r RoutingPolicy) IncludeLocalEnabled() bool {
+	return r.IncludeLocal != nil && *r.IncludeLocal
+}
+
+// FailoverOnDropEnabled 报告 affinity 后端离线时是否立即故障转移（默认 false）。
+func (r RoutingPolicy) FailoverOnDropEnabled() bool {
+	return r.FailoverOnDrop != nil && *r.FailoverOnDrop
+}
+
+// OrderIndex 返回后端在 Order 中的位置；未列出返回 -1（调用方排最后）。
+func (r RoutingPolicy) OrderIndex(name string) int {
+	for i, n := range r.Order {
+		if n == name {
+			return i
+		}
+	}
+	return -1
+}
+
 // Policy 是 sched.json 的全部内容。
 type Policy struct {
 	Mode     string                 `json:"mode"`
@@ -198,6 +266,8 @@ type Policy struct {
 	Colab    ColabPolicy            `json:"colab"`
 	Reap     ReapPolicy             `json:"reap"`
 	Agents   map[string]AgentPolicy `json:"agents"`
+	// Routing 是多执行端分流策略；零值等价于当前行为（priority + priority 序）。
+	Routing RoutingPolicy `json:"routing"`
 }
 
 // DefaultPath 返回策略文件路径（BRIDGE_SCHED 可覆盖）。
@@ -270,6 +340,12 @@ func DefaultPolicy() Policy {
 			DisconnectQueued:  boolPtr(true),
 			QueuedTimeoutS:    600,
 		},
+		Routing: RoutingPolicy{
+			Mode:           RoutingModePriority,
+			BalanceMetric:  BalanceMetricScore,
+			IncludeLocal:   boolPtr(false),
+			FailoverOnDrop: boolPtr(false),
+		},
 		Agents: map[string]AgentPolicy{
 			"claude":  {Home: "local", Spill: "remote", RemoteMode: "autonomous"},
 			"pi":      {Home: "remote", Spill: "local", RemoteMode: "transparent"},
@@ -309,6 +385,44 @@ func LoadPolicy(path string) (Policy, error) {
 	}
 	p.normalize()
 	return p, nil
+}
+
+// SavePolicy 原子落盘策略文件：临时文件 + rename，0600。
+// 只做纯写：调用方负责先备份、并用 LoadPolicy 校验一遍再落盘。
+func SavePolicy(path string, p Policy) error {
+	if path == "" {
+		return fmt.Errorf("缺少策略文件路径")
+	}
+	raw, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".sched-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }
 
 func (p *Policy) normalize() {
@@ -452,6 +566,38 @@ func (p *Policy) normalize() {
 	}
 	if p.Reap.QueuedTimeoutS < 120 {
 		p.Reap.QueuedTimeoutS = 600
+	}
+	// routing：非法值回落默认值（不要静默吞掉——这里是显式纠正，
+	// 调用方读回文件时能看到纠正后的值）。
+	switch p.Routing.Mode {
+	case "", RoutingModePriority:
+		p.Routing.Mode = RoutingModePriority
+	case RoutingModeBalance:
+	default:
+		p.Routing.Mode = RoutingModePriority
+	}
+	switch p.Routing.BalanceMetric {
+	case "", BalanceMetricScore:
+		p.Routing.BalanceMetric = BalanceMetricScore
+	case BalanceMetricSessions, BalanceMetricLoad:
+	default:
+		p.Routing.BalanceMetric = BalanceMetricScore
+	}
+	{
+		seen := map[string]bool{}
+		order := make([]string, 0, len(p.Routing.Order))
+		for _, n := range p.Routing.Order {
+			n = strings.TrimSpace(n)
+			if n == "" || seen[n] {
+				continue
+			}
+			seen[n] = true
+			order = append(order, n)
+		}
+		p.Routing.Order = order
+	}
+	if p.Routing.AffinityWaitS < 0 {
+		p.Routing.AffinityWaitS = 0
 	}
 	if p.Agents == nil {
 		p.Agents = map[string]AgentPolicy{}

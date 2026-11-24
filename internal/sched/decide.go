@@ -491,8 +491,13 @@ func (s *decideState) affinity() (Decision, bool) {
 			// 记录失效，回默认选路。nil 表示调用方没提供配置，按“暂时离线”处理。
 			d.ForgetAffinity = true
 		case !found:
-			// 仍配置着，但现在没有候选（执行端离线/正在重连）：等它，不悄悄换地方。
-			if req.RemoteCapable {
+			// 仍配置着，但现在没有候选（执行端离线/正在重连）。
+			if pol.Routing.FailoverOnDropEnabled() {
+				// 故障转移：忘掉 affinity，回默认选路重选下一个在线后端。
+				// 只影响启动前/恢复时；运行中的会话不迁移（换后端会丢上下文）。
+				d.ForgetAffinity = true
+			} else if req.RemoteCapable {
+				// 默认：等它重连，不悄悄换地方。
 				d.Mode = DecisionQueue
 				d.Backend = aff.Backend
 				d.Reason = "affinity:backend offline"
@@ -900,7 +905,16 @@ func (m *Manager) rejectReasons(cs []Candidate, remoteAllowed bool, estMB int64,
 	return out
 }
 
-// rankCandidates 过滤出可用的执行端并按“余量/负载/优先级”排序。
+// rankCandidates 过滤出可用的执行端并排序。
+//
+//   - balance 模式：跳过分层，全体候选按 BalanceMetric 打分
+//     （score/sessions/load 三种口径）。
+//   - priority 模式 + Order 非空：按 Order 的位置分层，组内按现有
+//     candidateScore 排；未列出的后端排最后（按 priority）。
+//   - priority 模式 + Order 为空：保持现有行为（PreferStable 两层 + 层内打分）。
+//
+// per-agent 的 Home/Spill 语义在 fallback() 里，与全局 Order 正交：
+// Order 只决定“远端候选之间的先后”，不改变“本地优先还是远端优先”。
 func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64,
 	adapterFits bool, adapterWhy string, now time.Time) []Candidate {
 	if !remoteAllowed {
@@ -918,6 +932,23 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 			sj := candidateScore(list[j], estMB, m.Policy)
 			return si > sj
 		})
+	}
+	if m.Policy.Routing.IsBalance() {
+		sort.SliceStable(out, func(i, j int) bool {
+			return balanceLess(out[i], out[j], estMB, m.Policy)
+		})
+		return out
+	}
+	if order := m.Policy.Routing.Order; len(order) > 0 {
+		// 通用分层：Order 的位置就是层，组内仍按 score 排。
+		sort.SliceStable(out, func(i, j int) bool {
+			ti, tj := routingTier(order, out[i].Name), routingTier(order, out[j].Name)
+			if ti != tj {
+				return ti < tj
+			}
+			return candidateScore(out[i], estMB, m.Policy) > candidateScore(out[j], estMB, m.Policy)
+		})
+		return out
 	}
 	if m.Policy.Colab.PrefersStable() {
 		// 分层：常驻执行端是主层，Colab 是溢出层。只在主层没有可用候选时
@@ -937,6 +968,45 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 	}
 	byScore(out)
 	return out
+}
+
+// routingTier 返回后端在 Order 中的层级；未列出的排最后（Order 长度）。
+func routingTier(order []string, name string) int {
+	for i, n := range order {
+		if n == name {
+			return i
+		}
+	}
+	return len(order)
+}
+
+// balanceLess 是 balance 模式的比较：score 口径分高者优先，
+// sessions 口径占用率低者优先，load 口径每核负载低者优先。
+func balanceLess(a, b Candidate, estMB int64, pol Policy) bool {
+	switch pol.Routing.BalanceMetric {
+	case BalanceMetricSessions:
+		return sessionRatio(a) < sessionRatio(b)
+	case BalanceMetricLoad:
+		return loadPerCPU(a) < loadPerCPU(b)
+	default:
+		return candidateScore(a, estMB, pol) > candidateScore(b, estMB, pol)
+	}
+}
+
+// sessionRatio 是会话占用率；不上报上限时退回会话数本身。
+func sessionRatio(c Candidate) float64 {
+	if c.MaxSessions > 0 {
+		return float64(c.Sessions) / float64(c.MaxSessions)
+	}
+	return float64(c.Sessions)
+}
+
+// loadPerCPU 是每核 1 分钟负载；不上报核数时退回原始 Load1。
+func loadPerCPU(c Candidate) float64 {
+	if c.CPU > 0 {
+		return c.Load1 / float64(c.CPU)
+	}
+	return c.Load1
 }
 
 func candidateScore(c Candidate, estMB int64, pol Policy) float64 {
@@ -1141,10 +1211,15 @@ func (m *Manager) QueueWait() time.Duration {
 
 // WaitFor 返回本次决策的排队等待时间。affinity 排队用更短的窗口：
 // 超过它仍不可用就回默认选路（软约束），避免 codeg 的每次重试都卡满
-// 完整的 queue_wait_s。
+// 完整的 queue_wait_s。Routing.AffinityWaitS>0 时覆盖 Affinity.WaitS。
 func (m *Manager) WaitFor(d Decision) time.Duration {
-	if strings.Contains(d.Reason, "affinity:") && m.Policy.Affinity.WaitS > 0 {
-		return time.Duration(m.Policy.Affinity.WaitS) * time.Second
+	if strings.Contains(d.Reason, "affinity:") {
+		if m.Policy.Routing.AffinityWaitS > 0 {
+			return time.Duration(m.Policy.Routing.AffinityWaitS) * time.Second
+		}
+		if m.Policy.Affinity.WaitS > 0 {
+			return time.Duration(m.Policy.Affinity.WaitS) * time.Second
+		}
 	}
 	return m.QueueWait()
 }

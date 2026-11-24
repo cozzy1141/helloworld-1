@@ -274,7 +274,11 @@ func defaultConfigPath() string {
 // 只能看到一句 “Internal error”。
 func pickRemote(rt *router.Router, ctx context.Context, want string,
 	opts preflight.Options, fallback bool, trace string) (client.Backend, preflight.Target, error) {
-	mgr := sched.NewManager(acpPolicy(), sched.OpenStore(""))
+	pol := acpPolicy()
+	mgr := sched.NewManager(pol, sched.OpenStore(""))
+	if opts.Routing == nil {
+		opts.Routing = &pol.Routing
+	}
 	if want != "" {
 		plan, err := preflight.PreflightOne(ctx, rt, mgr, want, opts)
 		if err != nil {
@@ -1204,7 +1208,8 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	}
 	ctx := context.Background()
 	mgr := sched.NewManager(cfg.policy, sched.OpenStore(""))
-	opts := preflight.Options{NeedSession: true, Agent: cfg.agent, EstMB: cfg.estMB, RemoteOnly: true}
+	opts := preflight.Options{NeedSession: true, Agent: cfg.agent, EstMB: cfg.estMB, RemoteOnly: true,
+		Routing: &cfg.policy.Routing}
 	targets, rejected := remoteTargets(cfg.rt, ctx, f.backend, opts, f.fallback, cfg.trace)
 	queueStarted, targets, rejected := waitForTargets(cfg.rt, ctx, f, opts, cfg.agent, cfg.estMB, cfg.trace, targets, rejected)
 	r := newAcpRunner(f, cfg, mgr, envPairs, queueStarted, targets)
@@ -1520,7 +1525,11 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 // 显式 -backend 只有在 -fallback 时才追加其它远端。
 func remoteTargets(rt *router.Router, ctx context.Context, want string,
 	opts preflight.Options, fallback bool, trace string) ([]preflight.Target, string) {
-	mgr := sched.NewManager(acpPolicy(), sched.OpenStore(""))
+	pol := acpPolicy()
+	mgr := sched.NewManager(pol, sched.OpenStore(""))
+	if opts.Routing == nil {
+		opts.Routing = &pol.Routing
+	}
 	if want != "" {
 		plan, err := preflight.PreflightOne(ctx, rt, mgr, want, opts)
 		if err != nil {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/sched"
 )
 
 // Logf 由调用方注入（shim 写自己的日志文件），默认丢弃，避免污染协议流。
@@ -34,6 +35,11 @@ type Config struct {
 	RemoteReserveMB int64   `json:"remote_reserve_mb"` // 给执行端同机其他 workload 的余量
 	MemSafety       float64 `json:"mem_safety"`        // 会话预算安全系数
 	MaxLoadPerCPU   float64 `json:"max_load_per_cpu"`
+	// —— 通用失败冷却（不只 Colab 有；语义与 sched.ColabPolicy 同名）——
+	// 连续失败达到阈值后，该后端在冷却期内直接判不健康（跳过探测），
+	// 冷却到期自动恢复；成功一次即清零。
+	FailureThreshold int `json:"failure_threshold"`
+	FailureCooldownS int `json:"failure_cooldown_s"`
 }
 
 // Request 是一次选路请求。EstMB 为 0 时退回旧的「只看槽位」行为。
@@ -42,6 +48,9 @@ type Request struct {
 	Agent       string
 	EstMB       int64 // 该 agent 在执行端的预估常驻内存
 	NeedRemote  bool  // agent 是否具备远端能力
+	// Routing 为空时等价于零值 RoutingPolicy（priority、无 Order，
+	// 行为与改动前完全一致）。
+	Routing *sched.RoutingPolicy
 }
 
 type cached struct {
@@ -49,11 +58,20 @@ type cached struct {
 	at time.Time
 }
 
+// failureState 是单个后端的连续失败计数与冷却截止（与健康缓存分开记，
+// 失败不缓存的语义不变：冷却状态单独记，不与 health_ttl 缓存混淆）。
+type failureState struct {
+	count         int
+	cooldownUntil time.Time
+	lastErr       string // 最近一次失败的原始原因（冷却期的拒绝原因也要带上它）
+}
+
 // Router 持有后端列表与健康缓存。
 type Router struct {
-	cfg   Config
-	mu    sync.Mutex
-	cache map[string]cached
+	cfg      Config
+	mu       sync.Mutex
+	cache    map[string]cached
+	failures map[string]failureState
 	// clients 按后端名复用 http.Client/Transport。旧实现每次健康探测都
 	// client.New 新建一条 Transport：探测是无连接池的短请求，频繁新建
 	// 会不断创建/丢弃空闲连接，既增加 TIME_WAIT 也让探测更慢。
@@ -140,6 +158,12 @@ func Load(path string) (*Router, error) {
 	if cfg.MaxLoadPerCPU <= 0 {
 		cfg.MaxLoadPerCPU = 1.0
 	}
+	if cfg.FailureThreshold <= 0 {
+		cfg.FailureThreshold = 2
+	}
+	if cfg.FailureCooldownS <= 0 {
+		cfg.FailureCooldownS = 300
+	}
 	if cfg.LocalBin == "" {
 		cfg.LocalBin = "/usr/local/bin/pi"
 	}
@@ -148,6 +172,24 @@ func Load(path string) (*Router, error) {
 
 // Config 返回只读配置副本。
 func (r *Router) Config() Config { return r.cfg }
+
+// Reload 从文件重新加载配置并换掉当前 cfg，同时清空健康缓存、失败冷却
+// 计数与复用的 HTTP 客户端（token 改了也要生效）。调用方（dash Settings
+// 保存）负责先落盘；加载失败时保持原配置不变并返回错误。
+// Collector 持有 *Router 指针，换 cfg 不用重建 Collector。
+func (r *Router) Reload(path string) error {
+	nr, err := Load(path)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cfg = nr.cfg
+	r.cache = map[string]cached{}
+	r.failures = map[string]failureState{}
+	r.clients = map[string]*client.Client{}
+	return nil
+}
 
 // ordered 返回按优先级降序排列的后端。
 func (r *Router) ordered() []client.Backend {
@@ -161,7 +203,17 @@ func (r *Router) healthy(ctx context.Context, b client.Backend) (client.Health, 
 	if b.Local {
 		return client.Health{OK: true, Name: b.Name, Session: true, MaxJobs: b.MaxConcurrent}, true
 	}
+	now := time.Now()
 	r.mu.Lock()
+	// 失败冷却：连续失败达到阈值后，冷却期内直接判不健康、跳过探测。
+	if fs, ok := r.failures[b.Name]; ok && !fs.cooldownUntil.IsZero() && now.Before(fs.cooldownUntil) {
+		r.mu.Unlock()
+		errText := "failure cooldown until " + fs.cooldownUntil.Format(time.RFC3339)
+		if fs.lastErr != "" {
+			errText = fs.lastErr + " (" + errText + ")"
+		}
+		return client.Health{OK: false, Name: b.Name, ErrText: errText}, false
+	}
 	if c, ok := r.cache[b.Name]; ok && time.Since(c.at) < time.Duration(r.cfg.HealthTTLS)*time.Second {
 		r.mu.Unlock()
 		return c.h, c.h.OK
@@ -177,11 +229,49 @@ func (r *Router) healthy(ctx context.Context, b client.Backend) (client.Health, 
 	// 不会因缓存了失败/成功状态而把会话继续压给已断联的挂载。
 	if h.OK {
 		r.cache[b.Name] = cached{h: h, at: time.Now()}
+		delete(r.failures, b.Name)
 	} else {
 		delete(r.cache, b.Name)
+		r.noteFailureLocked(b.Name, h.ErrText, time.Now())
 	}
 	r.mu.Unlock()
 	return h, h.OK
+}
+
+// ResetFailures 清掉某个后端的失败计数与冷却。
+//
+// 只给“显式重试循环”用（preflight.Wait 每轮本来就会清健康缓存重探，
+// 冷却不应把它堵死）；一次性的选路决策不调它，冷却在那里正常生效。
+func (r *Router) ResetFailures(name string) {
+	r.mu.Lock()
+	delete(r.failures, name)
+	r.mu.Unlock()
+}
+
+// noteFailureLocked 记录一次探测失败；调用方须持有 r.mu。
+// 达到阈值后进入冷却（固定时长，与 Colab 的指数退避不同：通用后端
+// 不应因一次长抖动被越罚越久）。
+func (r *Router) noteFailureLocked(name string, errText string, now time.Time) {
+	threshold := r.cfg.FailureThreshold
+	if threshold <= 0 {
+		threshold = 2
+	}
+	cooldown := r.cfg.FailureCooldownS
+	if cooldown <= 0 {
+		cooldown = 300
+	}
+	if r.failures == nil {
+		r.failures = map[string]failureState{}
+	}
+	fs := r.failures[name]
+	fs.count++
+	if errText != "" {
+		fs.lastErr = errText
+	}
+	if fs.count >= threshold {
+		fs.cooldownUntil = now.Add(time.Duration(cooldown) * time.Second)
+	}
+	r.failures[name] = fs
 }
 
 // clientFor 返回后端复用的 HTTP 客户端（懒初始化，兼容零值 Router）。
@@ -268,13 +358,62 @@ func (r *Router) probeAll(ctx context.Context, bs []client.Backend) []probeResul
 	return out
 }
 
+// routingOf 返回本次请求生效的分流策略；nil 等价于零值（priority、无 Order）。
+func routingOf(req Request) sched.RoutingPolicy {
+	if req.Routing == nil {
+		return sched.RoutingPolicy{Mode: sched.RoutingModePriority, BalanceMetric: sched.BalanceMetricScore}
+	}
+	return *req.Routing
+}
+
+// RoutingTier 返回后端在 Order 中的层级；未列出的排最后（Order 长度）。
+// preflight 与 CandidatesFor 共用同一分层，保证两处选端结果一致。
+func RoutingTier(order []string, name string) int {
+	for i, n := range order {
+		if n == name {
+			return i
+		}
+	}
+	return len(order)
+}
+
+// BalanceKey 返回 balance 模式下的排序键（越大越优先）；priority 模式下
+// 等价于 score()。score 口径沿用 score()；sessions 口径取会话占用率的
+// 负值（越空越优先）；load 口径取每核负载的负值（越闲越优先）。
+func (r *Router) BalanceKey(b client.Backend, h client.Health, req Request) float64 {
+	switch routingOf(req).BalanceMetric {
+	case sched.BalanceMetricSessions:
+		if h.MaxSessions > 0 {
+			return -float64(h.Sessions) / float64(h.MaxSessions)
+		}
+		return -float64(h.Sessions)
+	case sched.BalanceMetricLoad:
+		if h.CPU > 0 {
+			return -h.Load1 / float64(h.CPU)
+		}
+		return -h.Load1
+	default:
+		return r.score(b, h, req)
+	}
+}
+
 // CandidatesFor 返回可用后端。EstMB>0 时按「余量/负载/优先级」排序，
 // 并在内存不足时跳过该后端；旧执行端没有资源字段，行为与原来一致。
+//
+// Routing 语义：
+//   - priority + Order：Order 分层先于负载打分（同层内 EstMB>0 时再按
+//     score 排），修复“priority 在 EstMB>0 时几乎失效”的问题；
+//     Order 为空且 EstMB==0 时保持纯 priority 序。
+//   - balance：全体按 BalanceMetric 打分；local 默认不参与均衡
+//     （除非 IncludeLocal=true），只做兜底。
 func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backend {
 	type scored struct {
 		b     client.Backend
-		score float64
+		score float64 // priority 口径
+		key   float64 // balance 口径
 	}
+	rp := routingOf(req)
+	balance := rp.IsBalance()
 	var eligible []client.Backend
 	for _, b := range r.ordered() {
 		if req.NeedSession && !b.Session {
@@ -282,6 +421,9 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		}
 		if !req.NeedSession && !b.Exec {
 			continue
+		}
+		if balance && b.Local && !rp.IncludeLocalEnabled() {
+			continue // balance 模式下本地默认不参与，只做兜底
 		}
 		eligible = append(eligible, b)
 	}
@@ -301,9 +443,23 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		if !r.resourceFits(h, req) {
 			continue
 		}
-		out = append(out, scored{b: b, score: r.score(b, h, req)})
+		out = append(out, scored{b: b, score: r.score(b, h, req), key: r.BalanceKey(b, h, req)})
 	}
-	if req.EstMB > 0 {
+	switch {
+	case balance:
+		sort.SliceStable(out, func(i, j int) bool { return out[i].key > out[j].key })
+	case len(rp.Order) > 0:
+		sort.SliceStable(out, func(i, j int) bool {
+			ti, tj := RoutingTier(rp.Order, out[i].b.Name), RoutingTier(rp.Order, out[j].b.Name)
+			if ti != tj {
+				return ti < tj
+			}
+			if req.EstMB > 0 {
+				return out[i].score > out[j].score
+			}
+			return false
+		})
+	case req.EstMB > 0:
 		sort.SliceStable(out, func(i, j int) bool { return out[i].score > out[j].score })
 	}
 	bs := make([]client.Backend, 0, len(out))

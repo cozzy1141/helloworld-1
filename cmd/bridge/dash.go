@@ -113,6 +113,7 @@ func cmdDash(args []string) {
 		LogStore:          logStore,
 		TrustProxy:        *trustProxy,
 		SessionEventsPath: *eventsFile,
+		BackendsPath:      *cfg,
 		SchedPolicyPath:   *schedFile,
 		LeasesPath:        *leasesFile,
 		ColabLeasePath:    *colabLease,
