@@ -401,11 +401,13 @@ func (r *Router) BalanceKey(b client.Backend, h client.Health, req Request) floa
 // 并在内存不足时跳过该后端；旧执行端没有资源字段，行为与原来一致。
 //
 // Routing 语义：
+//   - Order 非空时即为候选集全集：未列出的后端不参与派发（也不参与
+//     排队）；Order 为空时按 backends.json 的 priority 排序（全部参与）。
 //   - priority + Order：Order 分层先于负载打分（同层内 EstMB>0 时再按
 //     score 排），修复“priority 在 EstMB>0 时几乎失效”的问题；
 //     Order 为空且 EstMB==0 时保持纯 priority 序。
 //   - balance：全体按 BalanceMetric 打分；local 默认不参与均衡
-//     （除非 IncludeLocal=true），只做兜底。
+//     （除非 IncludeLocal=true），只做兜底；Order 只过滤远端后端。
 func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backend {
 	type scored struct {
 		b     client.Backend
@@ -424,6 +426,9 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		}
 		if balance && b.Local && !rp.IncludeLocalEnabled() {
 			continue // balance 模式下本地默认不参与，只做兜底
+		}
+		if len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
+			continue // Order 非空时即为候选集全集：未列出的后端不参与派发
 		}
 		eligible = append(eligible, b)
 	}
@@ -572,7 +577,9 @@ func (r *Router) QueuedCandidates(ctx context.Context, needSession bool) []clien
 
 // QueuedCandidatesFor 返回健康但槽位已满的远端后端。
 // 内存已经不够的不要排队：排队等到槽位也不会变出内存。
+// Order 非空时只对 Order 里的后端排队（未列出的后端不参与派发）。
 func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.Backend {
+	rp := routingOf(req)
 	var eligible []client.Backend
 	for _, b := range r.ordered() {
 		if b.Local {
@@ -583,6 +590,9 @@ func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.
 		}
 		if !req.NeedSession && !b.Exec {
 			continue
+		}
+		if len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
+			continue // Order 非空时即为候选集全集：未列出的后端不参与派发
 		}
 		eligible = append(eligible, b)
 	}

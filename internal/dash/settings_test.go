@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/stickland1101/bridge/internal/router"
+	"github.com/stickland1101/bridge/internal/sched"
 )
 
 // settingsServer 搭一个带 settings 接口的测试面板：admin 账号 admin:pass。
@@ -171,10 +172,29 @@ func TestSettingsSaveRoutingRejectsInvalid(t *testing.T) {
 	}
 }
 
+// TestSettingsSaveRoutingRejectsUnknownOrder：Order 非空时即为候选集全集，
+// 名字写错一个就会把后端滤掉，所以未知后端名直接拒绝落盘（并点名）。
+func TestSettingsSaveRoutingRejectsUnknownOrder(t *testing.T) {
+	srv, _, _, schedPath := settingsServer(t)
+	before, _ := os.ReadFile(schedPath)
+	code, body := postSettings(t, srv.URL+"/api/settings",
+		`{"op":"save_routing","routing":{"mode":"priority","order":["agent","nope"]}}`, true, true)
+	if code != http.StatusBadRequest {
+		t.Fatalf("未知 order 后端应 400，得到 %d %v", code, body)
+	}
+	if !strings.Contains(body["error"].(string), "nope") {
+		t.Fatalf("错误应点名未知后端，得到 %v", body)
+	}
+	after, _ := os.ReadFile(schedPath)
+	if string(before) != string(after) {
+		t.Fatalf("非法配置拒绝落盘且磁盘文件不变，文件被改了：%s", after)
+	}
+}
+
 func TestSettingsSaveRoutingRoundTrip(t *testing.T) {
 	srv, _, _, schedPath := settingsServer(t)
 	code, body := postSettings(t, srv.URL+"/api/settings",
-		`{"op":"save_routing","routing":{"mode":"balance","order":["colab","agent"],"balance_metric":"sessions","include_local":false,"failover_on_drop":true,"affinity_wait_s":60}}`,
+		`{"op":"save_routing","routing":{"mode":"balance","order":["local","agent"],"balance_metric":"sessions","include_local":false,"failover_on_drop":true,"affinity_wait_s":60}}`,
 		true, true)
 	if code != http.StatusOK || body["ok"] != true {
 		t.Fatalf("合法保存应 200，得到 %d %v", code, body)
@@ -192,6 +212,46 @@ func TestSettingsSaveRoutingRoundTrip(t *testing.T) {
 	if view.Routing.Mode != "balance" || view.Routing.BalanceMetric != "sessions" ||
 		!view.Routing.FailoverOnDropEnabled() || view.Routing.AffinityWaitS != 60 {
 		t.Fatalf("GET 未反映新 routing：%+v", view.Routing)
+	}
+	if strings.Join(view.Routing.Order, ",") != "local,agent" {
+		t.Fatalf("GET 未回显 order：%+v", view.Routing)
+	}
+}
+
+// TestSettingsSaveRoutingSchemeRoundTrip：派发方案（balance + 可用执行器）
+// 的保存/回显：POST 一次，GET 与磁盘文件都要原样反映。
+func TestSettingsSaveRoutingSchemeRoundTrip(t *testing.T) {
+	srv, _, _, schedPath := settingsServer(t)
+	code, body := postSettings(t, srv.URL+"/api/settings",
+		`{"op":"save_routing","routing":{"mode":"balance","order":["agent"],"balance_metric":"load","include_local":true,"failover_on_drop":false,"affinity_wait_s":30}}`,
+		true, true)
+	if code != http.StatusOK || body["ok"] != true {
+		t.Fatalf("派发方案保存应 200，得到 %d %v", code, body)
+	}
+	raw, _ := os.ReadFile(schedPath)
+	var onDisk sched.Policy
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatalf("落盘文件解析失败：%v：%s", err, raw)
+	}
+	if strings.Join(onDisk.Routing.Order, ",") != "agent" {
+		t.Fatalf("order 数组未落盘：%s", raw)
+	}
+	_, _, view := getSettings(t, srv.URL+"/api/settings")
+	if view.Routing.Mode != "balance" || view.Routing.BalanceMetric != "load" ||
+		!view.Routing.IncludeLocalEnabled() || view.Routing.AffinityWaitS != 30 ||
+		strings.Join(view.Routing.Order, ",") != "agent" {
+		t.Fatalf("GET 未回显派发方案：%+v", view.Routing)
+	}
+	// 再切回执行器优先：order 顺序即派发顺序。
+	code, body = postSettings(t, srv.URL+"/api/settings",
+		`{"op":"save_routing","routing":{"mode":"priority","order":["local","agent"],"balance_metric":"load","include_local":true,"failover_on_drop":false,"affinity_wait_s":0}}`,
+		true, true)
+	if code != http.StatusOK || body["ok"] != true {
+		t.Fatalf("切回 priority 应 200，得到 %d %v", code, body)
+	}
+	_, _, view = getSettings(t, srv.URL+"/api/settings")
+	if view.Routing.Mode != "priority" || strings.Join(view.Routing.Order, ",") != "local,agent" {
+		t.Fatalf("GET 未回显 priority 方案：%+v", view.Routing)
 	}
 }
 
@@ -271,7 +331,7 @@ func TestSettingsSaveMaxLoadPerCPU(t *testing.T) {
 }
 
 func TestPageHasSettingsUI(t *testing.T) {
-	for _, want := range []string{"navSettings", "api/settings", "loadSettings", "rtSave", "rtMode", "rtOrder", "rtMaxLoad", "rtMaxLoadSave", "stBackends", "settings:'设置'"} {
+	for _, want := range []string{"navSettings", "api/settings", "loadSettings", "rtSave", "rtScheme", "rtExecList", "rtMetricBox", "rtNotice", "rtMaxLoad", "rtMaxLoadSave", "stBackends", "settings:'设置'"} {
 		if !strings.Contains(Page, want) {
 			t.Fatalf("页面缺少设置 UI 片段 %q", want)
 		}

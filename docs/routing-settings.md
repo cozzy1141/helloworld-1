@@ -12,11 +12,15 @@
 | `balance` | 负载均衡：不分层，全体在线后端按 `balance_metric` 打分。 |
 
 `order`：优先顺序，如 `["agent","colab","local"]`；`nil`/空表示按 `backends.json`
-的 `priority` 排序（等价于当前 `agent > colab > local`）；未列出的后端排最后
-（按 `priority`）。`order` 为空时保留旧行为：`PreferStable` 的常驻/临时两层
-（Colab 是溢出层）+ 层内打分。
+的 `priority` 排序（等价于当前 `agent > colab > local`，全部后端参与）。
+**`order` 非空时即为候选集全集：未列出的后端不参与派发（也不参与排队）**——
+不再是旧的“未列出排最后”。`order` 为空时保留旧行为：`PreferStable` 的常驻/临时两层
+（Colab 是溢出层）+ 层内打分。改动原因：设置页的“可用执行器”多选以 `order`
+表达候选集，未勾选的后端必须真的不参与，否则复选框会撒谎；名字写错一个
+就会把后端滤掉，所以保存时服务端校验 `order` 里的名字必须在
+`backends.json` 中（未知名字直接拒绝并点名）。
 
-`balance_metric` 三种口径：
+`balance_metric` 三种口径（只在 `balance` 模式下生效，`priority` 下忽略）：
 
 - `score`（默认）：沿用综合分 `ratio - 10*load`。
 - `sessions`：会话占用率（`sessions/max_sessions`）最低者优先。
@@ -24,9 +28,32 @@
 
 `include_local`：`balance` 模式下是否把 `local` 纳入均衡，默认 `false`
 （本地只做兜底，不参与均衡；`priority` 模式下本地仍是 `Home/Spill` 语义的一部分）。
+设置页里没有单独的 `include_local` 开关：**“可用执行器”列表里 local
+的复选框就是它**——balance 下勾选=本地参与均衡，priority 下勾选=本地进入
+优先顺序；保存时 `include_local` 恒等于 local 复选框的状态。
 
 per-agent 的 `Home/Spill`（`sched.json` 的 `agents` 段）与全局 `order` 正交：
 `Home/Spill` 决定“本地优先还是远端优先”，`order` 只决定“远端候选之间的先后”。
+`local` 本身不是 `rankCandidates` 的候选（`fallback()` 里单独决策），不受
+`order` 过滤；affinity 与 pin（`placement.json`）走直取，也不经过 `order`。
+
+## 设置页的派发方案
+
+“设置”页的“分流策略”面板（保存走 `POST /api/settings` 的 `save_routing`，
+不新开接口；`order` 本来就是数组）：
+
+- **派发方案（单选）**：`执行器优先`（`mode=priority`）/ `负载均衡`（`mode=balance`）。
+  选 `balance` 时才显示“均衡口径”三选一（`score` / `sessions` / `load`）；
+  选 `priority` 时才强调顺序（上表即顺序）。
+- **可用执行器（多选 + 上下移动）**：`agent` / `colab` / `local` 三个复选框，
+  勾选的后端按表内顺序组成 `order`；未勾选的后端不进 `order`、不参与派发。
+  `↑`/`↓` 调整顺序。至少保留一个可用执行器（全不勾时前端拒绝保存；
+  服务端仍接受空 `order`，含义是“默认顺序、全部参与”，供直接调 API 的用户）。
+- **其余字段**：`failover_on_drop`（恢复时亲和后端离线立即换端）、
+  `affinity_wait_s`（亲和等待秒数）留在同一区；`max_load_per_cpu`（负载门）
+  仍在“后端”面板，不重复。
+- **保存与回显**：保存后前端重新 `GET /api/settings` 重渲染，单选/多选/口径
+  与保存值一致；刷新页面后状态不变（同一份 GET 回显）。
 
 ## 在线集合的真相源
 
@@ -113,7 +140,8 @@ Load1 > CPU × MaxLoadPerCPU
   磁盘后端视为删除）。
 - 服务端先校验再落盘：`sched` 走 `sched.LoadPolicy` 解析一遍（结构 +
   normalize）；`backends` 走 `router.Load` 解析一遍。`routing.mode` /
-  `balance_metric` 非法值直接拒绝（不静默回落）；`max_load_per_cpu <= 0`
+  `balance_metric` 非法值直接拒绝（不静默回落）；`routing.order` 含
+  `backends.json` 里没有的名字直接拒绝（点名）；`max_load_per_cpu <= 0`
   拒绝。校验失败拒绝落盘并返回错误，磁盘文件不变。
 - 落盘前写 `.bak-<时间戳>` 备份（仓库已有 `.bak-*` 人工备份先例）；
   落盘用临时文件 + rename，`0600`。

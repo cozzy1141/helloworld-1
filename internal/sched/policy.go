@@ -217,9 +217,11 @@ const (
 type RoutingPolicy struct {
 	// Mode 是分流模式：priority（默认）| balance。
 	Mode string `json:"mode"`
-	// Order 是优先顺序，如 ["agent","colab","local"]；nil 表示按
-	// backends.json 的 priority 排序（等价于当前 agent>colab>local）。
-	// 未列出的后端排最后（按 priority）。
+	// Order 是优先顺序，如 ["agent","colab","local"]；nil/空表示按
+	// backends.json 的 priority 排序（等价于当前 agent>colab>local，
+	// 全部后端参与）。Order 非空时即为候选集全集：未列出的后端不参与
+	// 派发（也不参与排队）。local 在 sched 的 Home/Spill 语义里是另一条
+	// 决策轴，不受 Order 过滤；balance 模式下 local 仍须 IncludeLocal。
 	Order []string `json:"order"`
 	// IncludeLocal 是 balance 模式下是否把 local 纳入均衡；默认 false
 	//（本地只做兜底，不参与均衡）。

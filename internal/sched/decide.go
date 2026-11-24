@@ -907,14 +907,18 @@ func (m *Manager) rejectReasons(cs []Candidate, remoteAllowed bool, estMB int64,
 
 // rankCandidates 过滤出可用的执行端并排序。
 //
+//   - Order 非空时即为候选集全集：未列出的远端后端不参与派发；
+//     Order 为空时按 backends.json 的 priority 排序（全部参与）。
 //   - balance 模式：跳过分层，全体候选按 BalanceMetric 打分
 //     （score/sessions/load 三种口径）。
 //   - priority 模式 + Order 非空：按 Order 的位置分层，组内按现有
-//     candidateScore 排；未列出的后端排最后（按 priority）。
+//     candidateScore 排。
 //   - priority 模式 + Order 为空：保持现有行为（PreferStable 两层 + 层内打分）。
 //
 // per-agent 的 Home/Spill 语义在 fallback() 里，与全局 Order 正交：
-// Order 只决定“远端候选之间的先后”，不改变“本地优先还是远端优先”。
+// Order 只决定“远端候选之间的先后”，不改变“本地优先还是远端优先”；
+// local 本身也不是这里的候选（fallback 里单独决策），不受 Order 过滤。
+// affinity 与 pin 走 findCandidate 直取，也不经过这里。
 func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64,
 	adapterFits bool, adapterWhy string, now time.Time) []Candidate {
 	if !remoteAllowed {
@@ -925,6 +929,16 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 		if ok, _ := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, adapterWhy, now); ok {
 			out = append(out, c)
 		}
+	}
+	// Order 非空时即为候选集全集：未列出的远端后端不参与派发。
+	if order := m.Policy.Routing.Order; len(order) > 0 {
+		kept := make([]Candidate, 0, len(out))
+		for _, c := range out {
+			if m.Policy.Routing.OrderIndex(c.Name) >= 0 {
+				kept = append(kept, c)
+			}
+		}
+		out = kept
 	}
 	byScore := func(list []Candidate) {
 		sort.SliceStable(list, func(i, j int) bool {

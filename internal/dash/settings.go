@@ -134,7 +134,9 @@ func (c *Collector) handleSettings(w http.ResponseWriter, r *http.Request) {
 
 // validateRouting 严格校验分流字段：非法值直接拒绝落盘（而不是静默回落——
 // 文件加载时的 normalize 回落是防御，写入口要让调用方立刻知道配错了）。
-func validateRouting(rt sched.RoutingPolicy) error {
+// known 是 backends.json 里的后端名：Order 非空时即为候选集全集，
+// 名字写错一个就会把后端滤掉，所以未知名字直接拒绝（并在错误里点名）。
+func validateRouting(rt sched.RoutingPolicy, known []string) error {
 	switch rt.Mode {
 	case "", sched.RoutingModePriority, sched.RoutingModeBalance:
 	default:
@@ -145,7 +147,31 @@ func validateRouting(rt sched.RoutingPolicy) error {
 	default:
 		return fmt.Errorf("routing.balance_metric 非法：%q（只能是 score/sessions/load）", rt.BalanceMetric)
 	}
+	for _, n := range rt.Order {
+		found := false
+		for _, k := range known {
+			if k == n {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("routing.order 含未知后端 %q（不在 backends.json 中）", n)
+		}
+	}
 	return nil
+}
+
+// knownBackendNames 返回 backends.json 里配置的后端名，供 Order 校验。
+func (c *Collector) knownBackendNames() []string {
+	var out []string
+	if c.rt == nil {
+		return out
+	}
+	for _, b := range c.rt.Config().Backends {
+		out = append(out, b.Name)
+	}
+	return out
 }
 
 // validatePolicyFile 把候选策略写进临时文件再用 LoadPolicy 解析一遍：
@@ -179,7 +205,7 @@ func (c *Collector) saveSched(pol *sched.Policy) error {
 	if pol == nil {
 		return fmt.Errorf("缺少 sched 配置")
 	}
-	if err := validateRouting(pol.Routing); err != nil {
+	if err := validateRouting(pol.Routing, c.knownBackendNames()); err != nil {
 		return err
 	}
 	checked, err := validatePolicyFile(*pol)
@@ -200,7 +226,7 @@ func (c *Collector) saveRouting(rt *sched.RoutingPolicy) error {
 	if rt == nil {
 		return fmt.Errorf("缺少 routing 配置")
 	}
-	if err := validateRouting(*rt); err != nil {
+	if err := validateRouting(*rt, c.knownBackendNames()); err != nil {
 		return err
 	}
 	pol, err := sched.LoadPolicy(c.cfg.SchedPolicyPath)

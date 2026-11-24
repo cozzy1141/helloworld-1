@@ -1141,14 +1141,22 @@ body.modal-open .content{overflow:hidden}
           </div>
           <div class="panel-body">
             <div class="log-tools">
-              <label>模式 <select id="rtMode" class="input"><option value="priority">执行端优先 priority</option><option value="balance">负载均衡 balance</option></select></label>
-              <label>优先顺序 <input id="rtOrder" class="input" placeholder="agent,colab,local" /></label>
-              <label>均衡口径 <select id="rtMetric" class="input"><option value="score">score（余量/负载综合分）</option><option value="sessions">sessions（最少会话数）</option><option value="load">load（最低每核负载）</option></select></label>
+              <span style="font-weight:600">派发方案</span>
+              <label class="chk"><input type="radio" name="rtScheme" value="priority" checked> 执行器优先</label>
+              <label class="chk"><input type="radio" name="rtScheme" value="balance"> 负载均衡</label>
+            </div>
+            <div id="rtExecList"></div>
+            <div class="log-tools" id="rtMetricBox">
+              <span style="font-weight:600">均衡口径</span>
+              <label class="chk"><input type="radio" name="rtMetric" value="score" checked> score（余量/负载综合分）</label>
+              <label class="chk"><input type="radio" name="rtMetric" value="sessions"> sessions（最少会话数）</label>
+              <label class="chk"><input type="radio" name="rtMetric" value="load"> load（最低每核负载）</label>
+            </div>
+            <div class="log-tools">
               <label>等待上限（秒） <input id="rtAffinityWait" class="input" type="number" min="0" step="1" value="0" /></label>
-              <label class="chk"><input type="checkbox" id="rtIncludeLocal"> 均衡时包含本地</label>
               <label class="chk"><input type="checkbox" id="rtFailover"> 恢复时亲和后端离线立即换端</label>
             </div>
-            <div class="notice">优先顺序为空时按 backends.json 的 priority 排序（agent &gt; colab &gt; local）；未列出的后端排最后。balance 模式下本地默认不参与均衡，只做兜底。亲和后端离线默认排队等它重连，勾选后立即换下一个在线后端；运行中掉线不切换（换后端会丢上下文）。</div>
+            <div class="notice" id="rtNotice"></div>
           </div>
         </div>
         <div class="panel" style="margin-top:12px">
@@ -2342,20 +2350,74 @@ body.modal-open .content{overflow:hidden}
 
   /* ---------- 设置 ---------- */
   var SETTINGS_BACKENDS=[];
+  // 派发方案：#rtExecList 的行顺序即 order；勾选的后端才进 order，
+  // 未勾选的后端不参与派发。local 的复选框就是 include_local：balance 下
+  // 勾选=本地参与均衡，priority 下勾选=本地进入优先顺序；不再另设开关。
+  function rtScheme(){
+    var r=document.querySelector('input[name="rtScheme"]:checked');
+    return r?r.value:'priority';
+  }
+  function rtMetricVal(){
+    var r=document.querySelector('input[name="rtMetric"]:checked');
+    return r?r.value:'score';
+  }
+  function rtExecHint(n){
+    if(n==='local') return '本机后端';
+    if(n==='agent') return '常驻执行端';
+    if(n==='colab') return 'Colab 临时执行端';
+    return '后端';
+  }
+  function renderExecList(names, checkedSet){
+    var box=$('#rtExecList'); if(!box) return;
+    box.innerHTML=names.map(function(n){
+      var on=checkedSet.indexOf(n)>=0;
+      return '<div class="rt-exec-row" data-be="'+esc(n)+'" style="display:flex;align-items:center;gap:8px;padding:3px 0">'
+        +'<label class="chk" style="margin:0"><input type="checkbox" data-exec-chk'+(on?' checked':'')+'> <b>'+esc(n)+'</b></label>'
+        +'<span style="flex:1;opacity:.75;font-size:12px">'+esc(rtExecHint(n))+(n==='local'?'（勾选=均衡时包含本地）':'')+'</span>'
+        +'<button class="btn mini-btn" type="button" data-move="-1" title="上移">↑</button>'
+        +'<button class="btn mini-btn" type="button" data-move="1" title="下移">↓</button>'
+        +'</div>';
+    }).join('');
+  }
+  function syncSchemeUI(){
+    var scheme=rtScheme();
+    var mb=$('#rtMetricBox'); if(mb) mb.style.display=(scheme==='balance')?'':'none';
+    var nt=$('#rtNotice'); if(nt) nt.textContent=(scheme==='balance')
+      ?'负载均衡：勾选的远端后端按均衡口径分流；本地后端只在勾选时参与均衡，否则只做兜底。未勾选的后端不参与派发；至少保留一个可用执行器。亲和后端离线默认排队等它重连，勾选后立即换下一个在线后端；运行中掉线不切换（换后端会丢上下文）。'
+      :'执行器优先：按上表勾选顺序依次尝试，满了或不可用再溢出到下一个；未勾选的后端不参与派发；至少保留一个可用执行器。order 为空时按 backends.json 的 priority 排序（全部参与）。亲和后端离线默认排队等它重连，勾选后立即换下一个在线后端；运行中掉线不切换（换后端会丢上下文）。';
+  }
   async function loadSettings(){
     if(!ME.is_admin) return;
     try{
       var r=await fetch('api/settings',{cache:'no-store'});
       var j=await r.json();
       var rt=j.routing||{};
-      var mode=$('#rtMode'); if(mode) mode.value=rt.mode||'priority';
-      var order=$('#rtOrder'); if(order) order.value=(rt.order||[]).join(',');
-      var metric=$('#rtMetric'); if(metric) metric.value=rt.balance_metric||'score';
-      var il=$('#rtIncludeLocal'); if(il) il.checked=!!rt.include_local;
+      var mode=rt.mode||'priority';
+      var sr=document.querySelector('input[name="rtScheme"][value="'+mode+'"]'); if(sr) sr.checked=true;
+      var mr=document.querySelector('input[name="rtMetric"][value="'+(rt.balance_metric||'score')+'"]'); if(mr) mr.checked=true;
+      // 执行器列表：backends.json 的名字 + order 里多余的名字（不丢弃）。
+      var beNames=(j.backends||[]).map(function(b){return b.name});
+      var order=(rt.order||[]).filter(function(x){return x});
+      order.forEach(function(n){ if(beNames.indexOf(n)<0) beNames.push(n); });
+      // 勾选集：order 非空即为候选集；balance 下本地由 include_local 决定
+      // （order 里有 local 但 include_local 关着时，本地实际不参与均衡）；
+      // priority 下 order 为空表示全部参与。
+      var checked=[];
+      if(mode==='balance'){
+        checked=order.length?order.filter(function(n){return n!=='local'}):beNames.filter(function(n){return n!=='local'});
+        if(rt.include_local) checked.push('local');
+      }else{
+        checked=order.length?order.slice():beNames.slice();
+      }
+      // 显示顺序：勾选的按 order 顺序（其余按 backends 顺序），未勾选的排后面。
+      var seq=checked.slice();
+      beNames.forEach(function(n){ if(seq.indexOf(n)<0) seq.push(n); });
+      renderExecList(seq, checked);
+      syncSchemeUI();
       var fo=$('#rtFailover'); if(fo) fo.checked=!!rt.failover_on_drop;
       var aw=$('#rtAffinityWait'); if(aw) aw.value=rt.affinity_wait_s||0;
       var saveBtn=$('#rtSave'); if(saveBtn) saveBtn.hidden=!ME.is_admin;
-      var sub=$('#settingssub'); if(sub) sub.textContent=(rt.mode||'priority')+' · '+(rt.order||[]).join(',')||'默认顺序';
+      var sub=$('#settingssub'); if(sub) sub.textContent=(mode==='balance'?'负载均衡':'执行器优先')+' · '+((rt.order||[]).join(' → ')||'默认顺序');
       SETTINGS_BACKENDS=j.backends||[];
       var ml=$('#rtMaxLoad'); if(ml) ml.value=(j.max_load_per_cpu||1);
       var tb=$('#stBackends');
@@ -2394,18 +2456,34 @@ body.modal-open .content{overflow:hidden}
       }catch(err){toast('请求失败','danger')}
       return;
     }
+    var mv=e.target.closest('[data-move]');
+    if(mv){
+      var row=mv.closest('.rt-exec-row');
+      if(row){
+        var dir=parseInt(mv.getAttribute('data-move'),10);
+        var sib=dir<0?row.previousElementSibling:row.nextElementSibling;
+        if(sib){ if(dir<0) row.parentNode.insertBefore(row,sib); else row.parentNode.insertBefore(sib,row); }
+      }
+      return;
+    }
     if(!e.target.closest('#rtSave')) return;
     if(!ME.is_admin) return;
-    var orderVal=($('#rtOrder')&&$('#rtOrder').value||'').split(',').map(function(x){return x.trim()}).filter(function(x){return x});
+    var rows=Array.prototype.slice.call(document.querySelectorAll('#rtExecList .rt-exec-row'));
+    var orderVal=rows.filter(function(r){ var c=r.querySelector('[data-exec-chk]'); return c&&c.checked; }).map(function(r){ return r.getAttribute('data-be'); });
+    if(!orderVal.length){ toast('至少保留一个可用执行器','danger'); return; }
     var waitVal=parseInt(($('#rtAffinityWait')&&$('#rtAffinityWait').value)||'0',10);
     if(isNaN(waitVal)||waitVal<0) waitVal=0;
-    var body={op:'save_routing',routing:{mode:$('#rtMode').value,order:orderVal,balance_metric:$('#rtMetric').value,include_local:!!($('#rtIncludeLocal')&&$('#rtIncludeLocal').checked),failover_on_drop:!!($('#rtFailover')&&$('#rtFailover').checked),affinity_wait_s:waitVal}};
+    var body={op:'save_routing',routing:{mode:rtScheme(),order:orderVal,balance_metric:rtMetricVal(),include_local:orderVal.indexOf('local')>=0,failover_on_drop:!!($('#rtFailover')&&$('#rtFailover').checked),affinity_wait_s:waitVal}};
     try{
       var r=await postDash('api/settings',body);
       var j=await r.json();
       if(j.ok){toast('分流策略已保存（新会话立即生效）','success');loadSettings()}
       else toast(j.error||'保存失败','danger');
     }catch(err){toast('请求失败','danger')}
+  });
+  // 切换派发方案时即时显隐均衡口径区与说明（不保存，只改展示）。
+  document.addEventListener('change',function(e){
+    if(e.target&&e.target.name==='rtScheme') syncSchemeUI();
   });
 
   /* ---------- 刷新 / 设备识别 ---------- */

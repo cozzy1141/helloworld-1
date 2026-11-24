@@ -128,6 +128,28 @@ func TestRankCandidatesNoOrderKeepsScore(t *testing.T) {
 	}
 }
 
+// TestRankCandidatesOrderExcludesUnchecked：Order 非空时即为候选集全集，
+// 未列出的远端后端不参与派发（不再是“排最后”）。
+func TestRankCandidatesOrderExcludesUnchecked(t *testing.T) {
+	p := testPolicy()
+	p.Routing.Order = []string{"beta"}
+	m := remotePiManager(t, p)
+	agent := testCandidate("agent", 2600, 1800, 500) // 余量大、打分高
+	beta := testCandidate("beta", 2600, 900, 100)
+	beta.Priority = 50
+	d, err := m.Decide(Request{Key: "sid:o3", Agent: "pi", RemoteCapable: true,
+		Candidates: []Candidate{agent, beta}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Backend != "beta" {
+		t.Fatalf("Order=[beta] 时应只选 beta，得到 %s ordered=%v", d.Backend, d.Ordered)
+	}
+	if strings.Join(d.Ordered, ",") != "beta" {
+		t.Fatalf("Ordered 应只有 beta，得到 %v", d.Ordered)
+	}
+}
+
 func TestRankCandidatesBalanceSessions(t *testing.T) {
 	p := testPolicy()
 	p.Routing.Mode = RoutingModeBalance

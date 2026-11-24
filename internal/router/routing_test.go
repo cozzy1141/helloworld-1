@@ -149,6 +149,64 @@ func TestCandidatesBalanceMetrics(t *testing.T) {
 	}
 }
 
+// TestCandidatesOrderExcludesUnchecked：Order 非空时即为候选集全集，
+// 未列出的后端不参与派发（priority 与 balance 都一样），也不参与排队；
+// Order 为空时恢复全部参与。
+func TestCandidatesOrderExcludesUnchecked(t *testing.T) {
+	agent := fakeHealth(t, map[string]any{"ok": true, "active": 0, "max_jobs": 4,
+		"sessions": 0, "max_sessions": 6, "session": true,
+		"load1": 0.1, "cpu": 2, "mem_total_mb": 8000, "mem_avail_mb": 5000})
+	beta := fakeHealth(t, map[string]any{"ok": true, "active": 0, "max_jobs": 4,
+		"sessions": 0, "max_sessions": 6, "session": true,
+		"load1": 0.1, "cpu": 2, "mem_total_mb": 8000, "mem_avail_mb": 5000})
+	rt := loadRouter(t, map[string]any{
+		"backends": []map[string]any{
+			{"name": "agent", "url": agent.URL, "priority": 100, "session": true, "exec": true},
+			{"name": "beta", "url": beta.URL, "priority": 50, "session": true, "exec": true},
+			{"name": "local", "local": true, "priority": 0, "session": true, "exec": true},
+		},
+		"health_ttl_s": 30,
+	})
+	ctx := context.Background()
+	// priority + Order=[agent]：beta 与 local 都不出现（不再是“排最后”）。
+	rp := sched.RoutingPolicy{Mode: sched.RoutingModePriority, Order: []string{"agent"}}
+	if got := names(rt.CandidatesFor(ctx, Request{NeedSession: true, Routing: &rp})); strings.Join(got, ",") != "agent" {
+		t.Fatalf("Order=[agent] 时候选应只有 agent：%v", got)
+	}
+	// balance + Order=[beta]：agent 被滤掉，local 本来也不参与均衡。
+	rp = sched.RoutingPolicy{Mode: sched.RoutingModeBalance, BalanceMetric: sched.BalanceMetricScore, Order: []string{"beta"}}
+	if got := names(rt.CandidatesFor(ctx, Request{NeedSession: true, Routing: &rp})); strings.Join(got, ",") != "beta" {
+		t.Fatalf("balance Order=[beta] 时候选应只有 beta：%v", got)
+	}
+	// Order 为空：三者全部参与（默认行为不变）。
+	if got := names(rt.CandidatesFor(ctx, Request{NeedSession: true})); len(got) != 3 {
+		t.Fatalf("Order 为空时应全部参与：%v", got)
+	}
+}
+
+// TestQueuedCandidatesOrderExcludesUnchecked：排队也只对 Order 里的后端排。
+func TestQueuedCandidatesOrderExcludesUnchecked(t *testing.T) {
+	busyAgent := fakeHealth(t, map[string]any{"ok": true, "active": 0, "max_jobs": 4,
+		"sessions": 6, "max_sessions": 6, "session": true})
+	busyBeta := fakeHealth(t, map[string]any{"ok": true, "active": 0, "max_jobs": 4,
+		"sessions": 6, "max_sessions": 6, "session": true})
+	rt := loadRouter(t, map[string]any{
+		"backends": []map[string]any{
+			{"name": "agent", "url": busyAgent.URL, "priority": 100, "session": true, "exec": true},
+			{"name": "beta", "url": busyBeta.URL, "priority": 50, "session": true, "exec": true},
+		},
+		"health_ttl_s": 30,
+	})
+	ctx := context.Background()
+	rp := sched.RoutingPolicy{Mode: sched.RoutingModePriority, Order: []string{"agent"}}
+	if got := names(rt.QueuedCandidatesFor(ctx, Request{NeedSession: true, Routing: &rp})); strings.Join(got, ",") != "agent" {
+		t.Fatalf("排队应只对 Order 里的 agent：%v", got)
+	}
+	if got := names(rt.QueuedCandidatesFor(ctx, Request{NeedSession: true})); len(got) != 2 {
+		t.Fatalf("Order 为空时排队应含两者：%v", got)
+	}
+}
+
 // TestFailureCooldown：连续失败达阈值后冷却期内跳过探测、到期恢复。
 func TestFailureCooldown(t *testing.T) {
 	var hits atomic.Int32
