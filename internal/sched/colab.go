@@ -28,12 +28,21 @@ type ColabLease struct {
 	Status  string `json:"status"`
 	// Degraded 是探活失败的中间态：bridge 停接新会话，但已有会话的接续
 	// 不受影响（见 colabAdmission：degraded 用普通 reject，不用 fatal）。
-	Degraded    bool   `json:"degraded,omitempty"`
-	Accelerator string `json:"accelerator,omitempty"`
-	Endpoint    string `json:"endpoint,omitempty"`
-	ExpiresAt   int64  `json:"expires_at,omitempty"`
-	Started     int64  `json:"started,omitempty"`
-	Updated     int64  `json:"updated,omitempty"`
+	Degraded bool `json:"degraded,omitempty"`
+	// Role 是热轮转角色：active / warm；空表示轮转前（单租约时代）的文件。
+	// Draining 表示该租约正在排空：控制器已把新流量切走，只等在跑的收尾。
+	// Relay 是 relay 后端名（colab-a/b/c/d），只用于排障。
+	// 三个字段由 colab-lab 的 LeaseManager._publish 逐租约发布
+	// （docs/LEASE-ROTATION.md §7.1）；旧文件没有时按零值处理。
+	Role          string `json:"role,omitempty"`
+	Draining      bool   `json:"draining,omitempty"`
+	DrainingSince int64  `json:"draining_since,omitempty"`
+	Relay         string `json:"relay,omitempty"`
+	Accelerator   string `json:"accelerator,omitempty"`
+	Endpoint      string `json:"endpoint,omitempty"`
+	ExpiresAt     int64  `json:"expires_at,omitempty"`
+	Started       int64  `json:"started,omitempty"`
+	Updated       int64  `json:"updated,omitempty"`
 }
 
 type colabLeaseFile struct {
@@ -214,10 +223,13 @@ type ColabAdmission struct {
 	// Fatal 表示租约已经不可能再接活（过期/stopped/lost/unknown）。
 	// 临期排空、保留槽位、冷却只阻止**新会话**，不应把已有 affinity 的接续
 	// 赶走；Fatal 才表示连接续也没意义。
-	Fatal  bool
-	Lease  ColabLease
-	Drain  ColabControl
-	Health ColabHealth
+	Fatal bool
+	// ViaWarm 表示本次准入按 warm 租约算：active 正在排空、warm 已就绪，
+	// 新会话经 colab_proxy 会落到 warm 上。Lease 此时就是 warm 租约。
+	ViaWarm bool
+	Lease   ColabLease
+	Drain   ColabControl
+	Health  ColabHealth
 }
 
 // IsColab 判断候选是否是临时 runtime。kind 来自 backends.json，
@@ -294,6 +306,24 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		return reject("colab lease degraded")
 	}
 
+	// 热轮转排空：active 租约进 draining 后不再接新会话；但 warm 已就绪时，
+	// 新连接经 colab_proxy（:19000）会落到 warm 上，所以改按 warm 租约
+	// 继续准入（剩余时间、degraded 都按 warm 算），而不是直接拒绝。
+	// warm 未就绪时拒绝新会话（非 fatal：已有 affinity 的接续不受影响，
+	// fitForAffinity 只看 Fatal）。
+	if lease.Draining {
+		if m.Colab == nil {
+			return reject("colab draining: rotation")
+		}
+		rot := m.Colab.RotationView(now, pol.RotationLeadS)
+		if !rot.WarmReady(now) {
+			return reject("colab draining: rotation（warm 未就绪）")
+		}
+		lease = *rot.Warm
+		adm.Lease = lease
+		adm.ViaWarm = true
+	}
+
 	if lease.ExpiresAt > 0 {
 		remain := lease.ExpiresAt - now.Unix()
 		adm.RemainingS = remain
@@ -345,6 +375,10 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 
 	adm.Admitted = true
 	switch {
+	case adm.ViaWarm && adm.RemainingS >= 0:
+		adm.Reason = "colab ready via warm（" + shortDuration(adm.RemainingS) + " left）"
+	case adm.ViaWarm:
+		adm.Reason = "colab ready via warm"
 	case adm.RemainingS >= 0:
 		adm.Reason = "colab ready（" + shortDuration(adm.RemainingS) + " left）"
 	default:
@@ -525,6 +559,104 @@ func (s *ColabRuntimeState) ColabLeases() []ColabLease {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Backend < out[j].Backend })
 	return out
+}
+
+// —— 热轮转多租约视图 ——
+//
+// 状态源只有一个：admin 发布的 colab-lease.json（LEASE-ROTATION.md §7.1），
+// _publish 按租约逐行发布 backend/role/draining。rotation.json 是控制器
+// 内部状态、admin /api/overview 的快照只给面板看，调度不另起状态源；
+// 代理目标/代际（colab-proxy.json）由 colab_proxy 自己认，bridge 不需要
+// 读它——新连接走代理，准入只关心“有没有就绪的 warm 可接”。
+//
+// 注意：LEASE-ROTATION.md §2.1 写“active 租约发布 backend=colab”，但
+// _publish 的代码实际按租约自己的 name 发布（colab-a/colab-b/…）；
+// 现网文件全是 backend="colab" 只是因为控制器还没跑过、租约没有 name。
+// 以代码为准：这里按 role 找 active/warm，不按 backend 名找；
+// role 为空的旧文件才退回 backend="colab"。
+type ColabRotation struct {
+	Active *ColabLease
+	Warm   *ColabLease
+	// WarmExpected 表示 active 剩余时间已进入轮转 lead 窗口、但文件里
+	// 还没有 warm：warm 可能正在拉起，也可能拉起失败（查 rotation.json）。
+	WarmExpected bool
+}
+
+// RotationView 从租约文件里挑出 active / warm。leadS 是轮转 lead 窗口
+// （秒），<=0 时用 3600（与 colab-lab rotation.json 的 lead_s 一致）。
+func (s *ColabRuntimeState) RotationView(now time.Time, leadS int) ColabRotation {
+	var rot ColabRotation
+	if s == nil {
+		return rot
+	}
+	if leadS <= 0 {
+		leadS = 3600
+	}
+	leases := s.ColabLeases()
+	var activeCands, warmCands []ColabLease
+	for _, l := range leases {
+		switch strings.ToLower(strings.TrimSpace(l.Role)) {
+		case "warm":
+			warmCands = append(warmCands, l)
+		case "active":
+			activeCands = append(activeCands, l)
+		}
+	}
+	// role 为空的旧文件：backend="colab" 且 active 的那条就是 active。
+	if len(activeCands) == 0 {
+		for _, l := range leases {
+			if l.Role == "" && l.Backend == "colab" &&
+				strings.EqualFold(strings.TrimSpace(l.Status), "active") {
+				activeCands = append(activeCands, l)
+			}
+		}
+	}
+	// 兜底：只有一个 active 租约时（例如单租约、backend 已是 colab-a），
+	// 它就是 active；warm 只能按 role 认，不猜。
+	if len(activeCands) == 0 {
+		for _, l := range leases {
+			if strings.EqualFold(strings.TrimSpace(l.Status), "active") &&
+				!strings.EqualFold(strings.TrimSpace(l.Role), "warm") {
+				activeCands = append(activeCands, l)
+			}
+		}
+	}
+	pickNewest := func(cands []ColabLease) *ColabLease {
+		if len(cands) == 0 {
+			return nil
+		}
+		best := cands[0]
+		for _, l := range cands[1:] {
+			if leaseVersion(l) > leaseVersion(best) {
+				best = l
+			}
+		}
+		return &best
+	}
+	rot.Active = pickNewest(activeCands)
+	rot.Warm = pickNewest(warmCands)
+	if rot.Active != nil && rot.Warm == nil && rot.Active.ExpiresAt > 0 {
+		if rot.Active.ExpiresAt-now.Unix() < int64(leadS) {
+			rot.WarmExpected = true
+		}
+	}
+	return rot
+}
+
+// WarmReady 报告 warm 是否已能接新会话：role=warm、status=active、
+// 未排空、未 degraded、未过期。starting（bootstrap 中）不算就绪。
+func (r ColabRotation) WarmReady(now time.Time) bool {
+	w := r.Warm
+	if w == nil || w.Draining || w.Degraded {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(w.Status), "active") {
+		return false
+	}
+	if w.ExpiresAt > 0 && w.ExpiresAt <= now.Unix() {
+		return false
+	}
+	return true
 }
 
 // —— 文件读写 ——

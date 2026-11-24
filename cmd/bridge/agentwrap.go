@@ -237,7 +237,7 @@ func (w *wrapState) decide(ignore bool) (sched.Decision, error) {
 		RemoteCapable:      w.remoteOK,
 		Resume:             w.resumed,
 		IgnoreAffinity:     ignore || w.ignoreAffinity,
-		Candidates:         buildSchedCandidates(dctx, w.rt, "claude"),
+		Candidates:         buildSchedCandidates(dctx, w.rt, "claude", w.mgr),
 		ConfiguredBackends: configuredBackends(w.rt),
 		EstRemoteMB:        w.estRemote,
 	})

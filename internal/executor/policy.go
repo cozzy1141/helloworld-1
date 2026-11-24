@@ -46,6 +46,9 @@ const (
 	DefaultColabRelayPort   = 18881
 	DefaultPlainBackendPort = 19001
 	DefaultPlainRelayPort   = 18880
+	// DefaultColabProxyPort 是热轮转稳定入口代理 colab_proxy 的监听端口。
+	// backends.json 的 colab.url 指向它，而不是直连 relay 的 19002。
+	DefaultColabProxyPort = 19000
 )
 
 // Policy 是一份执行端接入策略。
@@ -78,6 +81,11 @@ type Policy struct {
 
 	// Listen 是控制面本机端口。留空按 Kind 取默认值。
 	Listen Listen `json:"listen,omitempty"`
+	// ProxyPort 是 colab_proxy 稳定入口代理的端口（默认 19000，见
+	// DefaultColabProxyPort）。>0 时 apply 把 backends.json 的 url 写成
+	// 代理地址，直连地址留在 fallback_url 里（代理挂了 client 改拨直连）。
+	// 0 表示不走代理（旧行为）。只对 kind=colab 生效。
+	ProxyPort int `json:"proxy_port,omitempty"`
 	// Sched 是调度策略覆盖（合并进 sched.json）。只有 Kind=colab 有对应段，
 	// 其它 Kind 写了会被 apply 拒绝：宁可不生效，也不要写进一个没人读的地方。
 	Sched map[string]any `json:"sched,omitempty"`
@@ -101,9 +109,28 @@ type Listen struct {
 	Relay int `json:"relay,omitempty"`
 }
 
-// BackendURL 返回 backends.json 里该执行端的 url。
+// BackendURL 返回直连 relay 后端端口的 url（不走代理时的 backends.json url）。
 func (p Policy) BackendURL() string {
 	return fmt.Sprintf("http://127.0.0.1:%d", p.Listen.Backend)
+}
+
+// ProxyURL 返回稳定入口代理地址（colab_proxy）：backends.json 的 colab.url
+// 指向它而不是直连 relay 端口，租约轮转时新连接由代理按控制文件切到
+// active/warm，不用改 bridge 配置。ProxyPort 为 0 时返回 ""（不走代理）。
+func (p Policy) ProxyURL() string {
+	if p.ProxyPort <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", p.ProxyPort)
+}
+
+// EffectiveBackendURL 是 backends.json 里实际要写的 url：有代理走代理，
+// 否则直连 relay 后端端口。
+func (p Policy) EffectiveBackendURL() string {
+	if u := p.ProxyURL(); u != "" {
+		return u
+	}
+	return p.BackendURL()
 }
 
 // RelayBackendArg 返回 relay 的 -backend 参数值（name=127.0.0.1:port）。
@@ -196,6 +223,39 @@ func RelayArgsFor(group []Policy) ([]string, error) {
 	}
 	args = append(args, "-token-file", tokenFile)
 	return args, nil
+}
+
+// ColabRelayBackend 是热轮转里一个账号的 relay 后端：账号 slug → relay
+// 后端名/端口。与 colab-lab harness/rotation_controller.py 的
+// DEFAULT_BACKENDS 是同一张表，两边改动要同步。
+// 部署时每个后端对应 executors 目录里一份策略文件（name=colab-a…d，
+// listen.backend=19002…19005，同一 relay 18881 + 同一 token_file）；
+// 运行中的 `bridge executor relay -all` 经 -policy-dir 热加载挂上它们，
+// 不用重启 relay，现有会话不受影响。
+type ColabRelayBackend struct {
+	Account string
+	Name    string
+	Port    int
+}
+
+var ColabRelayBackends = []ColabRelayBackend{
+	{Account: "primary", Name: "colab-a", Port: 19002},
+	{Account: "cozzy1141", Name: "colab-b", Port: 19003},
+	{Account: "cozzy1147", Name: "colab-c", Port: 19004},
+	{Account: "cozzy1149", Name: "colab-d", Port: 19005},
+}
+
+// ColabRelayBackendArgs 返回热轮转 relay 的静态 -backend 参数
+// （每项两项：-backend name=127.0.0.1:port）：relay 必须同时挂
+// colab-a/b/c/d 四个后端，warm  standby 才成立；cozzy1149 的 colab-d
+// 是第四个后端，代理的 --upstream 也要相应加上它（见 colab-lab
+// harness/colab-proxy-keepalive.sh，目前只到 colab-c）。
+func ColabRelayBackendArgs() []string {
+	args := make([]string, 0, len(ColabRelayBackends)*2)
+	for _, b := range ColabRelayBackends {
+		args = append(args, "-backend", fmt.Sprintf("%s=127.0.0.1:%d", b.Name, b.Port))
+	}
+	return args
 }
 
 // IsColab 报告是否是带租约的临时运行时。
@@ -327,6 +387,17 @@ func (p Policy) Validate() error {
 	}
 	if p.Kind == KindColab && p.LeaseFile == "" {
 		return fmt.Errorf("kind=colab 必须给 lease_file（否则调度器无法知道租约何时到期）")
+	}
+	if p.ProxyPort != 0 {
+		if !p.IsColab() {
+			return fmt.Errorf("proxy_port 只对 kind=colab 生效（colab_proxy 是 Colab 热轮转的稳定入口）")
+		}
+		if p.ProxyPort < 1 || p.ProxyPort > 65535 {
+			return fmt.Errorf("proxy_port %d 越界", p.ProxyPort)
+		}
+		if p.ProxyPort == p.Listen.Backend || p.ProxyPort == p.Listen.Relay {
+			return fmt.Errorf("proxy_port %d 不能与 listen.backend/listen.relay 相同", p.ProxyPort)
+		}
 	}
 	// 端口只在不同时为 0 的情况下比较：直接构造的 Policy（测试/内部调用）
 	// 还没走 normalize，这里不应该因此报错。

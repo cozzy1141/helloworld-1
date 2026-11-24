@@ -71,7 +71,9 @@ func validSessionValue(v string) bool {
 // buildSchedCandidates 把 router 的健康快照转成调度器候选。
 // 用 rt.All 而不是 Candidates，是为了把“不健康/饱和”也带进去，
 // 让调度器能解释为什么没选它。
-func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string) []sched.Candidate {
+// mgr 可为 nil；非 nil 时把租约文件里的 Draining 打到 Colab 候选上
+// （执行端自报没有排空标志，见 sched.Candidate.Draining）。
+func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, mgr *sched.Manager) []sched.Candidate {
 	rows := rt.All(ctx)
 	out := make([]sched.Candidate, 0, len(rows))
 	for _, row := range rows {
@@ -80,7 +82,7 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string) 
 		}
 		h := row.Health
 		sat := h.MaxSessions > 0 && h.Sessions >= int64(h.MaxSessions)
-		out = append(out, sched.Candidate{
+		c := sched.Candidate{
 			Name:           row.Backend.Name,
 			Healthy:        row.OK,
 			Saturated:      sat,
@@ -105,7 +107,15 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string) 
 			LeaseStatus:    h.LeaseStatus,
 			LeaseExpiresAt: h.LeaseExpiresAt,
 			Accelerator:    h.Accelerator,
-		})
+		}
+		// 热轮转排空标志只存在租约文件里，执行端自报没有：按 backend 名 +
+		// runtime id 从文件里打上，供展示/排障（准入仍以 ColabAdmission 为准）。
+		if mgr != nil && mgr.Colab != nil && c.IsColab() {
+			if l, ok := mgr.Colab.LeaseFor(c.Name, c.RuntimeID); ok {
+				c.Draining = l.Draining
+			}
+		}
+		out = append(out, c)
 	}
 	return out
 }

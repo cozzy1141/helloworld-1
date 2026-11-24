@@ -248,8 +248,14 @@ func printExecutorShow(p executor.Policy, opts executor.Options) {
 	changes, checkErr := executor.Check([]executor.Policy{p}, opts)
 	fmt.Printf("策略    %s/%s.json\n", executor.DefaultDir(), p.Name)
 	fmt.Printf("类型    %s\n", kindLabel(p))
-	fmt.Printf("后端    %s（backends.json 里的 url）\n", p.BackendURL())
+	fmt.Printf("后端    %s（backends.json 里的 url）\n", p.EffectiveBackendURL())
+	if p.ProxyURL() != "" {
+		fmt.Printf("代理    %s（colab_proxy :19000，直连回退 %s）\n", p.ProxyURL(), p.BackendURL())
+	}
 	fmt.Printf("relay   -listen %s -backend %s\n", p.RelayListen(), p.RelayBackendArg())
+	if p.IsColab() {
+		fmt.Printf("轮转    relay 同时挂：%s\n", strings.Join(executor.ColabRelayBackendArgs(), " "))
+	}
 	fmt.Printf("密钥    %s（%d 字符）\n", p.TokenFile, p.SecretLen())
 	if p.LeaseFile != "" {
 		fmt.Printf("租约    %s\n", p.LeaseFile)

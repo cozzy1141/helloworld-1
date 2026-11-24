@@ -283,7 +283,7 @@ func cmdShim(args []string) {
 				Cwd:                r.cwd,
 				Pin:                r.pinBackend,
 				RemoteCapable:      r.remoteOK,
-				Candidates:         buildSchedCandidates(r.ctx, r.rt, r.agent),
+				Candidates:         buildSchedCandidates(r.ctx, r.rt, r.agent, r.schedMgr),
 				ConfiguredBackends: configuredBackends(r.rt),
 				Resume:             r.resumed,
 				IgnoreAffinity:     ignoreAffinity,

@@ -126,7 +126,7 @@ func Apply(pols []Policy, o Options) ([]Result, error) {
 		state.Executors[p.Name] = stateEntry{
 			PolicyHash: policyHash(p),
 			Kind:       p.Kind,
-			BackendURL: p.BackendURL(),
+			BackendURL: p.EffectiveBackendURL(),
 			TokenFile:  p.TokenFile,
 			Roots:      p.Roots,
 			Sessions:   p.Sessions,
@@ -252,6 +252,16 @@ func checkPortConflicts(pols []Policy) error {
 		}
 		backendPort[p.Listen.Backend] = p.Name
 		relayPort[p.Listen.Relay] = p.Name // 多个执行端共用一个 relay 端口是正常的，后写覆盖无妨
+		if p.ProxyPort != 0 {
+			// 代理端口是 shim 连的入口，不能和任何转发/监听口撞；两个 colab
+			// 策略共用同一个代理是正常的（只有一个 colab 入口），不另报错。
+			if other, ok := backendPort[p.ProxyPort]; ok && other != p.Name {
+				return fmt.Errorf("代理端口 %d 被 %s 用作后端转发口，不能再给 %s 做代理入口", p.ProxyPort, other, p.Name)
+			}
+			if relayName, ok := relayPort[p.ProxyPort]; ok && relayName != p.Name {
+				return fmt.Errorf("代理端口 %d 已被 %s 用作 relay 监听口", p.ProxyPort, relayName)
+			}
+		}
 	}
 	for port, name := range backendPort {
 		if relayName, ok := relayPort[port]; ok {
@@ -287,7 +297,14 @@ func desiredBackend(p Policy, existing map[string]any) map[string]any {
 		e[k] = v
 	}
 	e["name"] = p.Name
-	e["url"] = p.BackendURL()
+	// 有代理时 backends.json 的 url 指向代理（:19000），直连地址留在
+	// fallback_url 里：代理挂了 client 会改拨直连，而不是直接断掉 colab。
+	e["url"] = p.EffectiveBackendURL()
+	if p.ProxyURL() != "" {
+		e["fallback_url"] = p.BackendURL()
+	} else {
+		delete(e, "fallback_url")
+	}
 	e["token_file"] = p.TokenFile
 	e["priority"] = p.Priority
 	e["session"] = true
@@ -325,7 +342,7 @@ func upsertBackend(docs map[string]any, p Policy) []Change {
 
 	var changes []Change
 	if idx < 0 {
-		changes = append(changes, Change{Target: "backends", Detail: fmt.Sprintf("新增 %s -> %s", p.Name, p.BackendURL())})
+		changes = append(changes, Change{Target: "backends", Detail: fmt.Sprintf("新增 %s -> %s", p.Name, p.EffectiveBackendURL())})
 		docs["backends"] = append(list, want)
 	} else if !sameJSON(existing, want) {
 		changes = append(changes, Change{Target: "backends", Detail: fmt.Sprintf("更新 %s：%s", p.Name, diffBrief(existing, want))})

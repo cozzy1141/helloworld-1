@@ -187,17 +187,18 @@ func printSchedStatus(policy sched.Policy, mgr *sched.Manager) {
 	fmt.Println()
 	fmt.Printf("leases live: %d\n", len(st.Leases))
 	cp := policy.Colab
-	fmt.Printf("colab:       enabled=%v require_lease=%v drain_before=%s min_remaining=%s reserve=%d load/cpu=%.2f mem<=%.0f%% fail=%d/%s affinity=%s\n",
+	fmt.Printf("colab:       enabled=%v require_lease=%v drain_before=%s min_remaining=%s rotation_lead=%s reserve=%d load/cpu=%.2f mem<=%.0f%% fail=%d/%s affinity=%s\n",
 		cp.IsEnabled(), cp.RequiresLease(), time.Duration(cp.DrainBeforeS)*time.Second,
-		time.Duration(cp.MinRemainingS)*time.Second, cp.Reserved(), cp.MaxLoadPerCPU,
+		time.Duration(cp.MinRemainingS)*time.Second, time.Duration(cp.RotationLeadS)*time.Second,
+		cp.Reserved(), cp.MaxLoadPerCPU,
 		cp.MaxMemUsedPct, cp.FailureThreshold,
 		time.Duration(cp.FailureCooldownS)*time.Second, cp.AffinityScope)
 	if mgr.Colab != nil {
 		fmt.Printf("colab state: lease=%s control=%s health=%s\n",
 			mgr.Colab.LeasePath, mgr.Colab.ControlPath, mgr.Colab.HealthPath)
 		for _, l := range mgr.Colab.ColabLeases() {
-			fmt.Printf("  lease %-10s id=%-14s status=%-8s expires=%s\n",
-				l.Backend, orDash(l.ID), orDash(l.Status), expiryText(l.ExpiresAt, time.Now()))
+			fmt.Printf("  lease %-10s id=%-14s status=%-8s role=%-6s draining=%v expires=%s\n",
+				l.Backend, orDash(l.ID), orDash(l.Status), orDash(l.Role), l.Draining, expiryText(l.ExpiresAt, time.Now()))
 		}
 		for name, ctl := range mgr.Colab.Control {
 			if ctl.DrainUntil > time.Now().Unix() {
@@ -295,7 +296,7 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 	}
 	// dry-run：强制 observe，Decide 只预测不写租约。
 	mgr.Policy.Mode = sched.ModeObserve
-	cands := buildSchedCandidates(ctx, rt, agent)
+	cands := buildSchedCandidates(ctx, rt, agent, mgr)
 	d, err := mgr.Decide(sched.Request{
 		Key:                key,
 		Agent:              agent,
@@ -371,8 +372,24 @@ func printSchedColab(cfgPath string, policy *sched.Policy, mgr *sched.Manager, a
 			mgr.Colab.LeasePath, mgr.Colab.ControlPath, mgr.Colab.HealthPath)
 	}
 
-	cands := buildSchedCandidates(ctx, rt, agent)
+	cands := buildSchedCandidates(ctx, rt, agent, mgr)
 	now := time.Now()
+	if mgr.Colab != nil {
+		rot := mgr.Colab.RotationView(now, cp.RotationLeadS)
+		if rot.Active != nil {
+			fmt.Printf("rotation:   active=%s role=%s draining=%v expires=%s\n",
+				rot.Active.Backend, orDash(rot.Active.Role), rot.Active.Draining,
+				expiryText(rot.Active.ExpiresAt, now))
+		}
+		if rot.Warm != nil {
+			fmt.Printf("rotation:   warm=%s role=%s status=%s ready=%v expires=%s\n",
+				rot.Warm.Backend, orDash(rot.Warm.Role), orDash(rot.Warm.Status),
+				rot.WarmReady(now), expiryText(rot.Warm.ExpiresAt, now))
+		} else if rot.WarmExpected {
+			fmt.Printf("rotation:   warm=拉起中（active 剩余 < %s，文件里暂无 warm）\n",
+				time.Duration(cp.RotationLeadS)*time.Second)
+		}
+	}
 	found := false
 	for _, c := range cands {
 		if !c.IsColab() {
@@ -407,8 +424,8 @@ func printSchedColab(cfgPath string, policy *sched.Policy, mgr *sched.Manager, a
 	// “引擎没挂上”和“租约停了”。
 	if mgr.Colab != nil {
 		for _, l := range mgr.Colab.ColabLeases() {
-			fmt.Printf("lease %-10s id=%s status=%s endpoint=%s expires=%s\n",
-				l.Backend, orDash(l.ID), orDash(l.Status), orDash(l.Endpoint),
+			fmt.Printf("lease %-10s id=%s status=%s role=%s draining=%v endpoint=%s expires=%s\n",
+				l.Backend, orDash(l.ID), orDash(l.Status), orDash(l.Role), l.Draining, orDash(l.Endpoint),
 				expiryText(l.ExpiresAt, now))
 		}
 		for name, ctl := range mgr.Colab.Control {

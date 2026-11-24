@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,8 +37,12 @@ import (
 // 唯一的挂载方式是 relay 反向隧道：URL 指向控制面本机 relay 的后端端口，
 // 因此不需要证书钉扎，也不需要任何启停/唤醒命令。
 type Backend struct {
-	Name          string            `json:"name"`
-	URL           string            `json:"url"`        // relay 后端地址，如 http://127.0.0.1:19001；本地后端留空
+	Name string `json:"name"`
+	URL  string `json:"url"` // relay 后端地址，如 http://127.0.0.1:19001；本地后端留空
+	// FallbackURL 是主 URL 连不上时的直连回退（热轮转：url 指向 colab_proxy
+	// :19000 时，这里填直连 relay 的 http://127.0.0.1:19002）。只在 TCP
+	// 拨号失败时试一次；留空表示没有回退。
+	FallbackURL   string            `json:"fallback_url,omitempty"`
 	Token         string            `json:"token"`      // 共享密钥（不建议写盘）
 	TokenEnv      string            `json:"token_env"`  // 从环境变量读取密钥
 	TokenFile     string            `json:"token_file"` // 从文件读取密钥（推荐，避免密钥进 DB/env）
@@ -62,6 +67,9 @@ type Client struct {
 	hc *http.Client
 
 	noFileEndpoint atomic.Bool // 对端没有 /v1/fs/file（旧版执行端），之后直接走 tar
+
+	// fallbackUsed 记录本次 Client 是否曾经回退到直连（排障/面板用）。
+	fallbackUsed atomic.Bool
 
 	// token_file 的 mtime 缓存：长驻进程（dash、常驻 shim）在租约轮换 token 后
 	// 仍拿旧密钥签名，会被执行端以 401 unauthorized 顶回来——而 /v1/health 是
@@ -103,19 +111,48 @@ func (c *Client) token() string {
 
 // New 构造客户端。
 func New(b Backend) *Client {
+	c := &Client{B: b}
 	tr := &http.Transport{
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	return &Client{
-		B: b,
-		hc: &http.Client{
-			Timeout:   0, // 流式接口需要长连接，超时由 ctx 控制
-			Transport: tr,
-		},
+	if b.FallbackURL != "" {
+		// 只有配了回退的后端才换 DialContext，其它后端走默认拨号。
+		tr.DialContext = c.dialContext
 	}
+	c.hc = &http.Client{
+		Timeout:   0, // 流式接口需要长连接，超时由 ctx 控制
+		Transport: tr,
+	}
+	return c
 }
+
+// dialContext 是带直连回退的拨号：主 URL（热轮转时是 colab_proxy :19000）
+// 连不上时改拨 FallbackURL（直连 relay :19002），只重试一次。
+// 代理是新增的单点故障；回退保证代理进程挂了 colab 后端还能用，而不是
+// 直接断掉。注意：回退只发生在 TCP 拨号失败时——代理在但上游拒绝/超时
+// 不属于拨号失败，走正常健康探测/冷却；回退成功会记在 UsedFallback() 里。
+func (c *Client) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{}
+	conn, err := d.DialContext(ctx, network, addr)
+	if err == nil || c.B.FallbackURL == "" {
+		return conn, err
+	}
+	fb, ferr := url.Parse(c.B.FallbackURL)
+	if ferr != nil || fb.Host == "" || fb.Host == addr {
+		return conn, err
+	}
+	fbConn, fbErr := d.DialContext(ctx, network, fb.Host)
+	if fbErr != nil {
+		return conn, err // 返回原始错误，排障时看到的是代理的失败
+	}
+	c.fallbackUsed.Store(true)
+	return fbConn, nil
+}
+
+// UsedFallback 报告本次 Client 是否曾经回退到直连（排障/面板用）。
+func (c *Client) UsedFallback() bool { return c.fallbackUsed.Load() }
 
 // signPath 返回用于签名的路径：剥掉 base URL 里的路径前缀。
 // 若 relay 后端挂在某个路径前缀下，代理会把前缀吃掉再转发，
@@ -590,6 +627,9 @@ func (c *Client) sessionWithQuery(ctx context.Context, cwd string, argv []string
 		HandshakeTimeout: 20 * time.Second,
 		ReadBufferSize:   32 << 10,
 		WriteBufferSize:  32 << 10,
+		// 与 HTTP 共用带回退的拨号：代理挂了会话 WS 也改拨直连。
+		// 没有 FallbackURL 时 dialContext 就是普通拨号，行为不变。
+		NetDialContext: c.dialContext,
 	}
 	conn, resp, err := d.DialContext(ctx, u.String(), hdr)
 	if err != nil {

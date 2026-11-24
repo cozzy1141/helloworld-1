@@ -121,6 +121,14 @@ type ColabPolicy struct {
 	// 连续失败达到阈值后冷却 FailureCooldownS；避免反复往上送会话再失败。
 	FailureThreshold int `json:"failure_threshold"`
 	FailureCooldownS int `json:"failure_cooldown_s"`
+	// RotationLeadS 是热轮转的 lead 窗口（秒）：active 剩余时间小于它时，
+	// 控制器开始拉 warm（默认 3600，与 colab-lab rotation.json 的 lead_s
+	// 一致，即用户拍板的“排空期 1 小时”）。bridge 只用它判断 warm 是否
+	// “应已存在”（RotationView.WarmExpected，排障提示），不直接用它拒绝
+	// 新会话——排空仍以租约文件的 draining 标志为准；drain_timeout_s
+	// 仍是 300s（观察后再放宽），不要把 DrainBeforeS 也改成 3600，
+	// 否则轮转前单租约会在到期前 1 小时就无故停接新会话。
+	RotationLeadS int `json:"rotation_lead_s"`
 	// AffinityScope：lease（默认）表示 runtime 换代即忘掉 affinity；
 	// backend 表示沿用原来的"只看后端名"语义。
 	AffinityScope string `json:"affinity_scope"`
@@ -521,6 +529,9 @@ func (p *Policy) normalize() {
 	}
 	if p.Colab.FailureCooldownS <= 0 {
 		p.Colab.FailureCooldownS = 300
+	}
+	if p.Colab.RotationLeadS <= 0 {
+		p.Colab.RotationLeadS = 3600
 	}
 	switch p.Colab.AffinityScope {
 	case "backend":

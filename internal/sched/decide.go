@@ -44,6 +44,10 @@ type Candidate struct {
 	LeaseStatus    string
 	LeaseExpiresAt int64
 	Accelerator    string
+	// Draining 是租约文件里的排空标志（热轮转）：该租约不再接新会话，
+	// 但已有会话的接续不受影响。由 buildSchedCandidates 从租约文件打上；
+	// 准入本身仍以 ColabAdmission 读 lease 文件为准，这里只做展示/排障。
+	Draining bool
 }
 
 // Request 是一次放置请求。
