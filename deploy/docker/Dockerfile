@@ -9,7 +9,7 @@
 #   - 入口脚本支持 *_TOKEN_FILE，便于用 Docker secret 注入密钥；
 #   - 不带 systemd：relay/serve 本身就是单进程，信号由 PID 1 直接处理。
 
-ARG GO_VERSION=1.22
+ARG GO_VERSION=1.27
 
 # ---------- 编译 ----------
 FROM golang:${GO_VERSION}-alpine AS build
@@ -24,7 +24,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
         -o /out/bridge ./cmd/bridge
 
 # ---------- 分发端：relay ----------
-FROM alpine:3.20 AS relay
+FROM alpine:3.22 AS relay
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="bridge-relay" \
       org.opencontainers.image.version="${VERSION}" \
@@ -49,7 +49,7 @@ ENTRYPOINT ["/usr/local/bin/entrypoint"]
 CMD ["relay"]
 
 # ---------- 执行端：serve ----------
-FROM alpine:3.20 AS executor
+FROM alpine:3.22 AS executor
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="bridge-executor" \
       org.opencontainers.image.version="${VERSION}" \
@@ -138,7 +138,7 @@ CMD ["serve"]
 #   并给 uid 1000 补一个 /etc/passwd 入口（collin，home /home/bridge）：
 #   没有它，Go 的 user.Current() 与 ssh 的 getpwuid 都会失败，
 #   dash 读不到 backends.json、tunnel 的 autossh 起不来。
-FROM alpine:3.20 AS control
+FROM alpine:3.22 AS control
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="bridge-control" \
       org.opencontainers.image.version="${VERSION}" \

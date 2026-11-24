@@ -437,6 +437,21 @@ test/resource_probe.sh    空闲内存与 CPU 实测
 
 ## 5. 快速开始
 
+### 工具链
+
+唯一可信的 Go 工具链是 Go 1.27，见 go.mod（go 1.27）与 deploy/docker/Dockerfile（GO_VERSION=1.27，基础镜像 alpine:3.22）。
+本机用 ~/.local/go/bin/go（go1.27.4）：
+
+```bash
+export PATH=$HOME/.local/go/bin:$PATH
+go version   # go1.27.x
+```
+
+go 不在默认 PATH 里，每次开 shell 都要先 export 上面的 PATH。
+不要用 ~/.local/goroot（go1.21.13，旧版）：go.mod 已要求 go 1.27，
+旧工具链会触发工具链下载或直接报错；test/run_all.sh 仍引用它，
+改完引用后才能删除。
+
 ### 构建
 
 ```bash
