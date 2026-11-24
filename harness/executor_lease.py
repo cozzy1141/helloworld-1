@@ -21,6 +21,12 @@
   ``starting/active/stopping``，调度器就必须把这个账号视为 holding。
 * 停止默认不 ``unassign``：colab-lab 的经验是强制 unassign 更容易把账号推进
   412/惩罚态。需要时用 ``force_unassign=True``。
+* per-lease 热轮转：一个 LeaseManager 可同时持有 active + warm 两个租约
+  （不同账号、不同 backend 名）；bootstrap/kill/probe 与 notebook hash
+  一律按租约记录里的 name 取，不再用全局 ``cfg.name``。轮转本身由
+  ``harness/rotation_controller.py`` 的 RotationController 按
+  ``harness/rotation.py`` 的 plan() 驱动；本模块的 ``maybe_rotate``
+  只作为控制器停掉后的回退路径。
 * admin 重启后 lease 进入 active 恢复流程：重新 allocate（大概率复用同一个
   runtime）→ keepalive → probe；endpoint 变了或进程不在了就标记 lost。
 """
@@ -39,7 +45,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -617,6 +623,11 @@ class LeaseManager:
         self._stop = threading.Event()
         self._monitor: threading.Thread | None = None
         self._probing: set[str] = set()
+        #: RotationController 接管后为 True：_monitor_loop 不再跑旧的
+        #: maybe_rotate（单租约“停旧建新”），避免两套轮换互相打架。
+        #: 回退：把控制器停掉（enabled=false）并把本标志置回 False，
+        #: maybe_rotate 立即恢复为唯一的轮换路径。
+        self.rotation_managed: bool = False
 
     # —— 查询 ——
 
@@ -636,12 +647,26 @@ class LeaseManager:
             if r.get("status") in HOLDING_STATUSES and r.get("account")
         }
 
-    def _nbh(self, account: str) -> str:
-        return notebook_hash_for(account, self.cfg.name)
+    def _nbh(self, account: str, name: str | None = None) -> str:
+        return notebook_hash_for(account, name or self.cfg.name)
+
+    def _lease_cfg(self, rec: dict[str, Any]) -> LeaseConfig:
+        """per-lease 配置：bootstrap/kill/probe 模板里的 NAME 取租约自己的名。
+
+        同名热备会顶掉旧隧道（bridge relay 语义），所以 warm 必须用自己的
+        backend 名；这里只换 name，其余配置与全局一致。
+        """
+        return replace(self.cfg, name=rec.get("name") or self.cfg.name)
 
     def _holding_for(self, account: str) -> dict[str, Any] | None:
         for rec in self.store.leases():
             if rec.get("account") == account and rec.get("status") in HOLDING_STATUSES:
+                return rec
+        return None
+
+    def _holding_for_name(self, name: str) -> dict[str, Any] | None:
+        for rec in self.store.leases():
+            if rec.get("name") == name and rec.get("status") in HOLDING_STATUSES:
                 return rec
         return None
 
@@ -677,7 +702,13 @@ class LeaseManager:
             return self._cancel.get(lease_id)
 
     def _kill_remote(
-        self, proxy_url: str, proxy_token: str, kernel_id: str, token: str, endpoint: str
+        self,
+        proxy_url: str,
+        proxy_token: str,
+        kernel_id: str,
+        token: str,
+        endpoint: str,
+        cfg: LeaseConfig | None = None,
     ) -> None:
         """取消竞态兜底：bootstrap 已经拉起远端 serve 时，stop 可能已经错过了它。"""
         if not kernel_id:
@@ -687,7 +718,7 @@ class LeaseManager:
                 proxy_url,
                 proxy_token,
                 kernel_id,
-                build_kill_script(self.cfg),
+                build_kill_script(cfg or self.cfg),
                 timeout=60,
                 access_token=token,
                 endpoint=endpoint,
@@ -722,12 +753,15 @@ class LeaseManager:
         path = str(getattr(self.cfg, "state_file", "") or "")
         if not path:
             return
-        backend = str(getattr(self.cfg, "state_backend", "") or self.cfg.name)
+        # per-lease 发布（热轮转）：每行 backend 取租约自己的 name，
+        # warm 和 active 各占一行；bridge 按 role/draining 区分。
+        # 旧记录没有 name 时退回全局 state_backend/cfg.name。
+        fallback_backend = str(getattr(self.cfg, "state_backend", "") or self.cfg.name)
         rows = []
         for rec in self.store.leases():
             rows.append(
                 {
-                    "backend": backend,
+                    "backend": rec.get("name") or fallback_backend,
                     "account": rec.get("account") or "",
                     "id": rec.get("id") or "",
                     "status": rec.get("status") or "",
@@ -750,6 +784,7 @@ class LeaseManager:
                     "updated": int(rec.get("updated") or 0),
                     "role": rec.get("role") or "",
                     "draining": bool(rec.get("draining")),
+                    "draining_since": int(rec.get("draining_since") or 0),
                     "unassigned": bool(rec.get("unassigned")),
                 }
             )
@@ -782,11 +817,20 @@ class LeaseManager:
     # —— 创建 ——
 
     def create(
-        self, account: str, *, ttl_s: float | None = None, async_: bool = True
+        self,
+        account: str,
+        *,
+        name: str | None = None,
+        role: str = "active",
+        ttl_s: float | None = None,
+        async_: bool = True,
     ) -> dict[str, Any]:
         account = (account or "").strip()
         if not account:
             raise LeaseError("必须指定账号", "invalid_account")
+        if role not in ("active", "warm"):
+            raise LeaseError(f"role 只能是 active/warm：{role!r}", "invalid_role")
+        lease_name = validate_lease_name((name or self.cfg.name).strip())
         if not self.relay_token:
             raise LeaseError(
                 "未配置执行端 relay token（admin --relay-token-file，"
@@ -808,7 +852,7 @@ class LeaseManager:
             "account": account,
             "status": LEASE_STARTING,
             "accelerator": self.cfg.display_accelerator,
-            "name": self.cfg.name,
+            "name": lease_name,
             "created": now,
             "updated": now,
             "started": None,
@@ -826,6 +870,9 @@ class LeaseManager:
             "degraded": False,
             "probe_failures": 0,
             "rotation": None,
+            "role": role,
+            "draining": False,
+            "draining_since": None,
             "rotated_from": None,
             "rotated_from_endpoint": None,
             "lost_reason": None,
@@ -834,9 +881,17 @@ class LeaseManager:
         }
         # check-then-add 必须原子：两个并发 POST /api/leases 否则都能通过
         # _holding_for，给同一个账号建两个租约、抢同一个 runtime 槽位。
+        # per-lease 再加一道：同一 backend 名也只允许一个 holding 租约，
+        # 否则 warm 和 active 同名会互相顶掉 relay 隧道。
         with self._lock:
             if self._holding_for(account):
                 raise LeaseConflict(f"账号 {account} 已经被一个租约占用", "lease_conflict")
+            clash = self._holding_for_name(lease_name)
+            if clash is not None:
+                raise LeaseConflict(
+                    f"backend 名 {lease_name} 已被租约 {clash.get('id')} 占用",
+                    "lease_conflict",
+                )
             self._cancel[lease_id] = threading.Event()
             try:
                 self.store.add_lease(rec)
@@ -849,6 +904,93 @@ class LeaseManager:
         else:
             self._bootstrap(lease_id, account)
         return self.get(lease_id)
+
+    # —— 热轮转角色（RotationController 用）——
+    #
+    # 这些方法只改租约记录的状态字段，不碰远端；真正的 create/stop
+    # 仍走 create()/stop()。draining/promote 与 proxy 目标切换的顺序
+    # 见 harness/rotation_controller.py 与 docs/LEASE-ROTATION.md §2.1。
+    # 注意：release_runtime 不能叫 unassign——__init__ 里注入的远端
+    # unassign 可调用对象已经占了 self.unassign 这个属性名。
+
+    def mark_draining(self, lease_id: str) -> dict[str, Any]:
+        """把 active 租约标为 draining：不再接新流量，只等在跑的排空。"""
+        rec = self.get(lease_id)
+        if rec.get("status") != LEASE_ACTIVE:
+            raise LeaseBadState(
+                f"只有 active 租约能进 draining，当前是 {rec.get('status')}",
+                "lease_bad_state",
+            )
+        if rec.get("draining"):
+            return rec
+        return (
+            self._update(lease_id, draining=True, draining_since=self.now(), updated=self.now())
+            or rec
+        )
+
+    def clear_draining(self, lease_id: str) -> dict[str, Any]:
+        """取消 draining（后继失败时回到“继续用当前”的状态）。"""
+        rec = self.get(lease_id)
+        if not rec.get("draining"):
+            return rec
+        return (
+            self._update(lease_id, draining=False, draining_since=None, updated=self.now()) or rec
+        )
+
+    def promote(self, lease_id: str) -> dict[str, Any]:
+        """warm 接棒：role 改为 active，并清掉 draining。"""
+        rec = self.get(lease_id)
+        if rec.get("status") not in (LEASE_STARTING, LEASE_ACTIVE):
+            raise LeaseBadState(
+                f"只有 starting/active 租约能 promote，当前是 {rec.get('status')}",
+                "lease_bad_state",
+            )
+        return (
+            self._update(
+                lease_id, role="active", draining=False, draining_since=None, updated=self.now()
+            )
+            or rec
+        )
+
+    def find_by_name(self, name: str) -> dict[str, Any] | None:
+        """按 backend 名找 holding 租约（控制器把 plan 的 backend 换算成 id 用）。"""
+        for rec in self.store.leases():
+            if rec.get("name") == name and rec.get("status") in HOLDING_STATUSES:
+                return rec
+        return None
+
+    def release_runtime(self, lease_id: str) -> dict[str, Any]:
+        """释放已停止租约占用的 runtime（供 rotation.plan 的 UnassignLease 用）。
+
+        只对终态租约做 best-effort 释放：失败只记 release_error，不抛错，
+        避免控制器一个 tick 被一次 404 拖垮。holding 租约拒绝释放，
+        否则会拔掉正在服务的执行端。
+        """
+        rec = self.get(lease_id)
+        if rec.get("status") in HOLDING_STATUSES:
+            raise LeaseBadState("holding 租约不能释放 runtime", "lease_bad_state")
+        if rec.get("unassigned"):
+            return rec
+        account = rec.get("account") or ""
+        endpoint = rec.get("endpoint") or ""
+        error = None
+        if account and endpoint:
+            try:
+                token = self.token_for(account)
+                self.unassign(token, endpoint)
+            except Exception as exc:  # noqa: BLE001 — 释放失败只记日志
+                error = _redact(f"{type(exc).__name__}: {exc}")
+        # 没有 endpoint 的终态租约没什么可释放的，直接标记。
+        return (
+            self._update(
+                lease_id,
+                unassigned=True,
+                released_at=self.now(),
+                release_error=error,
+                updated=self.now(),
+            )
+            or rec
+        )
 
     def ensure(
         self, account: str, *, ttl_s: float | None = None, async_: bool = True
@@ -1003,7 +1145,7 @@ class LeaseManager:
                 return
             token = self.token_for(account)
             assignment = self.allocate(
-                token, self.cfg.accelerator, notebook_hash=self._nbh(account)
+                token, self.cfg.accelerator, notebook_hash=self._nbh(account, rec.get("name"))
             )
             endpoint = assignment.get("endpoint") or ""
             if not endpoint:
@@ -1034,7 +1176,10 @@ class LeaseManager:
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=True)
                 return
             code = build_bootstrap(
-                self.cfg, self.relay_token, lease_id=lease_id, expires_at=rec.get("expires_at")
+                self._lease_cfg(rec),
+                self.relay_token,
+                lease_id=lease_id,
+                expires_at=rec.get("expires_at"),
             )
             stdout, stderr, rc = self.execute_code(
                 proxy_url,
@@ -1046,7 +1191,9 @@ class LeaseManager:
                 endpoint=endpoint,
             )
             if cancel is not None and cancel.is_set():
-                self._kill_remote(proxy_url, proxy_token, kernel_id, token, endpoint)
+                self._kill_remote(
+                    proxy_url, proxy_token, kernel_id, token, endpoint, cfg=self._lease_cfg(rec)
+                )
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=False)
                 return
             if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
@@ -1070,7 +1217,9 @@ class LeaseManager:
                 error=None,
             )
             if updated is None:
-                self._kill_remote(proxy_url, proxy_token, kernel_id, token, endpoint)
+                self._kill_remote(
+                    proxy_url, proxy_token, kernel_id, token, endpoint, cfg=self._lease_cfg(rec)
+                )
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=False)
                 return
             # 新租约就绪：后台同步工作目录（不阻塞，失败不影响租约）。
@@ -1189,7 +1338,9 @@ class LeaseManager:
             try:
                 if not live:
                     assignment = self.allocate(
-                        token, self.cfg.accelerator, notebook_hash=self._nbh(account)
+                        token,
+                        self.cfg.accelerator,
+                        notebook_hash=self._nbh(account, rec.get("name")),
                     )
                     endpoint = assignment.get("endpoint") or endpoint
                     if rec.get("endpoint") and endpoint and endpoint != rec.get("endpoint"):
@@ -1209,7 +1360,7 @@ class LeaseManager:
                     live["kernel_id"] = self.create_session(
                         live.get("proxy_url") or "", live.get("proxy_token") or ""
                     )
-                code = build_kill_script(self.cfg)
+                code = build_kill_script(self._lease_cfg(rec))
                 stdout, stderr, rc = self.execute_code(
                     live.get("proxy_url") or "",
                     live.get("proxy_token") or "",
@@ -1336,7 +1487,9 @@ class LeaseManager:
                 return
             token = self.token_for(rec.get("account") or "")
             assignment = self.allocate(
-                token, self.cfg.accelerator, notebook_hash=self._nbh(rec.get("account") or "")
+                token,
+                self.cfg.accelerator,
+                notebook_hash=self._nbh(rec.get("account") or "", rec.get("name")),
             )
             endpoint = assignment.get("endpoint") or ""
             if not endpoint or (rec.get("endpoint") and endpoint != rec.get("endpoint")):
@@ -1351,7 +1504,7 @@ class LeaseManager:
                 proxy_url,
                 proxy_token,
                 kernel_id,
-                build_probe_script(self.cfg),
+                build_probe_script(self._lease_cfg(rec)),
                 timeout=PROBE_TIMEOUT_S,
                 access_token=token,
                 endpoint=endpoint,
@@ -1399,7 +1552,9 @@ class LeaseManager:
                 # stop 在恢复过程中接管了；别把新 serve 留在线上。
                 with self._lock:
                     self._live.pop(lease_id, None)
-                self._kill_remote(proxy_url, proxy_token, kernel_id, token, endpoint)
+                self._kill_remote(
+                    proxy_url, proxy_token, kernel_id, token, endpoint, cfg=self._lease_cfg(rec)
+                )
                 try:
                     keepalive.set()
                 except Exception:  # noqa: BLE001
@@ -1452,10 +1607,15 @@ class LeaseManager:
                     except Exception:  # noqa: BLE001 — 单个租约失败不影响其它
                         pass
                     continue
-                try:
-                    rotating = self.maybe_rotate(rec, now)
-                except Exception:  # noqa: BLE001 — 轮换失败不能拖垮监控
-                    rotating = False
+                # RotationController 接管后（rotation_managed=True）不再跑
+                # 旧的单租约 maybe_rotate；控制器自己按 plan() 决策。
+                # 回退见 LeaseManager.rotation_managed 的注释。
+                rotating = False
+                if not self.rotation_managed:
+                    try:
+                        rotating = self.maybe_rotate(rec, now)
+                    except Exception:  # noqa: BLE001 — 轮换失败不能拖垮监控
+                        rotating = False
                 if rotating:
                     continue
                 try:
@@ -1465,6 +1625,11 @@ class LeaseManager:
 
     def maybe_rotate(self, rec: dict[str, Any], now: float) -> bool:
         """到期前主动轮换。返回 True 表示已触发停旧建新，本轮跳过探活。
+
+        回退路径：RotationController 接管后 _monitor_loop 不再调用本方法；
+        控制器停掉（enabled=false 且 rotation_managed=False）后，本方法
+        立即恢复为唯一的轮换路径。新机制出问题时只关控制器配置即可回退，
+        不需要改代码。
 
         单 runtime 槽位（免费档）下无法双租约并行，采用“标记 + 到期前切
         换”：剩余 < rotate_before_s 时标记 rotation=scheduled（bridge 本
@@ -1546,7 +1711,13 @@ class LeaseManager:
             self._forget(threading.current_thread())
 
     def _probe_once(
-        self, proxy_url: str, proxy_token: str, kernel_id: str, token: str, endpoint: str
+        self,
+        proxy_url: str,
+        proxy_token: str,
+        kernel_id: str,
+        token: str,
+        endpoint: str,
+        cfg: LeaseConfig | None = None,
     ) -> tuple[bool, str, bool]:
         """执行一次探活。返回 (alive, err, runtime_alive)。
 
@@ -1560,7 +1731,7 @@ class LeaseManager:
                 proxy_url,
                 proxy_token,
                 kernel_id,
-                build_probe_script(self.cfg),
+                build_probe_script(cfg or self.cfg),
                 timeout=PROBE_TIMEOUT_S,
                 access_token=token,
                 endpoint=endpoint,
@@ -1588,7 +1759,10 @@ class LeaseManager:
         """
         try:
             code = build_bootstrap(
-                self.cfg, self.relay_token, lease_id=lease_id, expires_at=rec.get("expires_at")
+                self._lease_cfg(rec),
+                self.relay_token,
+                lease_id=lease_id,
+                expires_at=rec.get("expires_at"),
             )
             stdout, stderr, rc = self.execute_code(
                 live.get("proxy_url") or "",
@@ -1607,6 +1781,7 @@ class LeaseManager:
                 live.get("kernel_id") or "",
                 token,
                 live.get("endpoint") or rec.get("endpoint") or "",
+                cfg=self._lease_cfg(rec),
             )
             return alive
         except Exception:  # noqa: BLE001 — 重启失败只影响本次探活，不改租约状态
@@ -1651,7 +1826,7 @@ class LeaseManager:
             proxy_token = live.get("proxy_token") or ""
             kernel_id = live.get("kernel_id") or ""
             alive, err, runtime_alive = self._probe_once(
-                proxy_url, proxy_token, kernel_id, token, endpoint
+                proxy_url, proxy_token, kernel_id, token, endpoint, cfg=self._lease_cfg(rec)
             )
             if alive:
                 self._update_if(

@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+"""热轮转集成层：把 ``rotation.plan()`` 的决策接线成真实动作。
+
+只读决策在 ``harness/rotation.py``（纯函数、可离线单测）；本模块是
+有副作用的执行层：每 tick 调一次 ``plan()``，把 Action 翻译成
+LeaseManager 调用 + colab_proxy 控制文件写入 + rotation.json 状态落盘。
+
+用户拍板（2026-11-24）：
+* 调度集成层必须做；排空期 1 小时；适当并行是保持系统稳定的必须。
+* 落到参数上：``lead_s=3600``（旧租约到期前 1 小时拉起 warm）、
+  ``drain_timeout_s=300``（warm 就绪后旧租约最长再等 300 秒，观察排空
+  表现后再放宽）。注意 plan() 的语义：排空计时从 warm READY、active
+  进 draining 才开始，300 秒一到就 Promote + Stop；1 小时 lead 主要
+  是给 warm 的 bootstrap / 失败重试留缓冲，不是让旧租约多活 1 小时。
+  想让旧会话真正排空 1 小时，要把 drain_timeout_s 往 3600 放——那是
+  下一步的观察项，不是本次的默认值。
+* 克制并行：同一时间最多 1 个 warm（plan 本身保证）；账号轮换受
+  rotation.py 的 24h/7d 软预算 + 24h 启动次数（默认各 4h/20h/3 次）
+  + 冷却/最小间隔约束；失败的 warm 账号当轮不再重选。
+
+代理路由（colab_proxy :19000，TCP 透传、只认新连接）：
+* warm 未就绪：全部流量走 active；控制器不写 control 文件。
+* warm 就绪 → MarkDraining：控制器写 control target=warm 后端，
+  新连接进 warm，已建立的连接钉在旧上游直到自然关闭（会话级排空）。
+* 排空结束（proxy 旧后端连接数为 0，或 drain_timeout 到）→
+  Promote + Stop 旧租约；proxy 目标已是 warm，无需再切。
+* 后继失败 → ClearDraining：proxy 目标切回 active，继续用当前租约。
+
+回退：``rotation.json`` 里 ``enabled=false``（默认）时控制器只做
+dry-run——每 tick 用 enabled=true 的语义算 plan、写状态文件，不动
+任何租约、不写 proxy 控制文件；同时 ``LeaseManager.rotation_managed``
+被置回 False，``maybe_rotate``（单租约“停旧建新”）立即恢复为唯一的
+轮换路径。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import threading
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import config
+import rotation as rot
+
+logger = logging.getLogger(__name__)
+
+# —— 用户拍板的参数默认值（见模块 docstring）——
+DEFAULT_LEAD_S = 3600.0
+DEFAULT_DRAIN_TIMEOUT_S = 300.0
+DEFAULT_WINDOW_S = 6 * 3600.0
+DEFAULT_UNASSIGN_AFTER_S = 900.0
+DEFAULT_MIN_INTERVAL_S = 30.0
+DEFAULT_MIN_WINDOW_S = 1800.0
+DEFAULT_TICK_INTERVAL_S = 30.0
+
+#: 账号 → relay backend 名/端口的固定映射。backend 名必须稳定：它同时是
+#: lease 的 name、notebook hash 的一部分和 relay 的 -backend 名。
+#: relay 目前只挂 colab-a/b/c（见 harness/colab-proxy-keepalive.sh）；
+#: cozzy1149 的 colab-d 要等 relay 加第四个 backend 才能真正并行。
+DEFAULT_BACKENDS: dict[str, tuple[str, int]] = {
+    "primary": ("colab-a", 19002),
+    "cozzy1141": ("colab-b", 19003),
+    "cozzy1147": ("colab-c", 19004),
+    "cozzy1149": ("colab-d", 19005),
+}
+
+PROXY_HOST = "127.0.0.1"
+PROXY_STATUS_MAX_AGE_S = 120.0
+MAX_ALERTS = 20
+
+_LEASE_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+
+
+def default_config_path() -> Path:
+    """轮转配置：~/.config/colab-lab/rotation.json（不存在即默认关闭）。"""
+    return config.config_dir() / "rotation.json"
+
+
+def default_state_path() -> Path:
+    """轮转运行时状态：~/.local/state/colab-lab/rotation.json。"""
+    return config.state_dir() / "rotation.json"
+
+
+def default_proxy_control_path() -> Path:
+    return config.state_dir() / "colab-proxy.json"
+
+
+def default_proxy_status_path() -> Path:
+    return config.state_dir() / "colab-proxy-status.json"
+
+
+def _read_json(path: str | Path) -> dict[str, Any] | None:
+    try:
+        raw = Path(path).expanduser().read_text()
+    except (OSError, ValueError):
+        return None
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _atomic_write_json(path: str | Path, doc: dict[str, Any]) -> None:
+    """原子写 0600；失败会抛错，调用方决定是记日志还是让 tick 失败。"""
+    target = Path(path).expanduser()
+    parent = target.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    else:
+        parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp{os.getpid()}-{os.urandom(4).hex()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+@dataclass
+class AccountConfig:
+    backend: str
+    port: int
+    budget: rot.Budget = field(default_factory=rot.Budget)
+
+
+def _as_float(doc: dict[str, Any], key: str, default: float, warnings: list[str]) -> float:
+    raw = doc.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        warnings.append(f"rotation.json 的 {key} 非法（{raw!r}），用默认值 {default}")
+        return float(default)
+    if raw < 0:
+        warnings.append(f"rotation.json 的 {key} 为负（{raw!r}），用默认值 {default}")
+        return float(default)
+    return float(raw)
+
+
+def _as_budget(raw: Any, warnings: list[str], slug: str) -> rot.Budget:
+    if not isinstance(raw, dict):
+        return rot.Budget()
+    kwargs: dict[str, Any] = {}
+    for key in ("max_hours_24h", "max_hours_7d"):
+        value = raw.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            kwargs[key] = float(value)
+        elif value is not None:
+            warnings.append(f"账号 {slug} 的预算 {key} 非法（{value!r}），用默认值")
+    starts = raw.get("max_starts_24h")
+    if isinstance(starts, int) and not isinstance(starts, bool) and starts >= 0:
+        kwargs["max_starts_24h"] = starts
+    elif starts is not None:
+        warnings.append(f"账号 {slug} 的预算 max_starts_24h 非法（{starts!r}），用默认值")
+    return rot.Budget(**kwargs)
+
+
+def load_rotation_config(
+    path: str | Path | None = None,
+) -> tuple[rot.RotationConfig, dict[str, AccountConfig], list[str]]:
+    """读 rotation.json；文件缺失/损坏时返回默认配置（enabled=false）。
+
+    返回 (RotationConfig, 账号映射, 警告列表)。账号映射先取内置的
+    DEFAULT_BACKENDS，再用配置文件里的 accounts 段覆盖——只写
+    ``{"enabled": true}`` 也能跑，不用把四个账号再抄一遍。
+    """
+    warnings: list[str] = []
+    accounts: dict[str, AccountConfig] = {
+        slug: AccountConfig(backend=backend, port=port)
+        for slug, (backend, port) in DEFAULT_BACKENDS.items()
+    }
+    cfg = rot.RotationConfig(
+        enabled=False,
+        lead_s=DEFAULT_LEAD_S,
+        window_s=DEFAULT_WINDOW_S,
+        drain_timeout_s=DEFAULT_DRAIN_TIMEOUT_S,
+        unassign_after_s=DEFAULT_UNASSIGN_AFTER_S,
+        min_interval_s=DEFAULT_MIN_INTERVAL_S,
+        min_window_s=DEFAULT_MIN_WINDOW_S,
+    )
+    cfg_path = Path(path).expanduser() if path else default_config_path()
+    doc = _read_json(cfg_path)
+    if doc is None:
+        warnings.append(f"rotation.json 不存在或损坏（{cfg_path}）：用默认配置（enabled=false）")
+        return cfg, accounts, warnings
+    enabled = doc.get("enabled", False)
+    if not isinstance(enabled, bool):
+        warnings.append(f"rotation.json 的 enabled 非布尔（{enabled!r}），按 false 处理")
+        enabled = False
+    cfg = rot.RotationConfig(
+        enabled=enabled,
+        lead_s=_as_float(doc, "lead_s", DEFAULT_LEAD_S, warnings),
+        window_s=_as_float(doc, "window_s", DEFAULT_WINDOW_S, warnings),
+        drain_timeout_s=_as_float(doc, "drain_timeout_s", DEFAULT_DRAIN_TIMEOUT_S, warnings),
+        unassign_after_s=_as_float(doc, "unassign_after_s", DEFAULT_UNASSIGN_AFTER_S, warnings),
+        min_interval_s=_as_float(doc, "min_interval_s", DEFAULT_MIN_INTERVAL_S, warnings),
+        min_window_s=_as_float(doc, "min_window_s", DEFAULT_MIN_WINDOW_S, warnings),
+    )
+    raw_accounts = doc.get("accounts")
+    if raw_accounts is not None:
+        if not isinstance(raw_accounts, dict):
+            warnings.append("rotation.json 的 accounts 不是对象，忽略")
+        else:
+            seen_backends: dict[str, str] = {ac.backend: slug for slug, ac in accounts.items()}
+            for slug, raw in raw_accounts.items():
+                if not isinstance(slug, str) or not slug:
+                    warnings.append(f"accounts 里有非法 slug（{slug!r}），忽略")
+                    continue
+                if not isinstance(raw, dict):
+                    warnings.append(f"账号 {slug} 的配置不是对象，忽略")
+                    continue
+                backend = raw.get("backend")
+                port = raw.get("port")
+                if (
+                    not isinstance(backend, str)
+                    or not backend
+                    or any(c not in _LEASE_NAME_CHARS for c in backend)
+                ):
+                    warnings.append(f"账号 {slug} 的 backend 非法（{backend!r}），忽略")
+                    continue
+                if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+                    warnings.append(f"账号 {slug} 的 port 非法（{port!r}），忽略")
+                    continue
+                owner = seen_backends.get(backend)
+                if owner is not None and owner != slug:
+                    warnings.append(
+                        f"backend {backend} 已被账号 {owner} 占用，" f"账号 {slug} 的映射忽略"
+                    )
+                    continue
+                seen_backends[backend] = slug
+                accounts[slug] = AccountConfig(
+                    backend=backend, port=port, budget=_as_budget(raw, warnings, slug)
+                )
+    return cfg, accounts, warnings
+
+
+def _account_field(acc: Any, name: str, default: Any = None) -> Any:
+    if isinstance(acc, dict):
+        return acc.get(name, default)
+    return getattr(acc, name, default)
+
+
+class RotationController:
+    """每 tick 调 rotation.plan() 并执行 Action 的控制器。"""
+
+    def __init__(
+        self,
+        lease_manager: Any,
+        *,
+        config_path: str | Path | None = None,
+        state_path: str | Path | None = None,
+        proxy_control_path: str | Path | None = None,
+        proxy_status_path: str | Path | None = None,
+        accounts_provider: Callable[[], Iterable[Any]] | None = None,
+        session_count_provider: Callable[[str], int | None] | None = None,
+        now: Callable[[], float] | None = None,
+        tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
+    ) -> None:
+        self.lease_manager = lease_manager
+        self.config_path = Path(config_path).expanduser() if config_path else default_config_path()
+        self.state_path = Path(state_path).expanduser() if state_path else default_state_path()
+        self.proxy_control_path = (
+            Path(proxy_control_path).expanduser()
+            if proxy_control_path
+            else default_proxy_control_path()
+        )
+        self.proxy_status_path = (
+            Path(proxy_status_path).expanduser()
+            if proxy_status_path
+            else default_proxy_status_path()
+        )
+        self._accounts_provider = accounts_provider
+        self._session_count_provider = session_count_provider
+        self.now = now or time.time
+        self.tick_interval_s = max(1.0, float(tick_interval_s))
+        self.config, self.account_configs, self._config_warnings = load_rotation_config(
+            self.config_path
+        )
+        # 持久化状态：用量账本、已结算租约、proxy generation、最近告警。
+        self._ledgers: dict[str, rot.UsageLedger] = {}
+        self._settled: set[str] = set()
+        self._alerts: list[dict[str, Any]] = []
+        self._proxy_generation = 0
+        self._proxy_target = ""
+        self._state: dict[str, Any] | None = None
+        self._last_plan: dict[str, Any] | None = None
+        self._load_state()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # —— 配置与持久化状态 ——
+
+    def _load_state(self) -> None:
+        doc = _read_json(self.state_path) or {}
+        # 注意：状态文件里 "usage" 是快照摘要（小时数），账本本身在
+        # "usage_detail"（buckets/starts）；读错会把账本清零。
+        usage = doc.get("usage_detail") or {}
+        if isinstance(usage, dict):
+            for slug, raw in usage.items():
+                if isinstance(slug, str) and isinstance(raw, dict):
+                    self._ledgers[slug] = rot.UsageLedger.from_dict(raw)
+        settled = doc.get("settled_leases") or []
+        if isinstance(settled, list):
+            self._settled = {str(x) for x in settled if isinstance(x, str)}
+        generation = doc.get("proxy_generation")
+        if isinstance(generation, int) and generation > 0:
+            self._proxy_generation = generation
+        # 控制文件本身也可能比状态文件新（状态文件丢了时），取较大者，
+        # 避免 generation 倒退导致代理忽略新写入。
+        control = _read_json(self.proxy_control_path) or {}
+        control_generation = control.get("generation")
+        if isinstance(control_generation, int) and control_generation > self._proxy_generation:
+            self._proxy_generation = control_generation
+        if isinstance(control.get("target"), str):
+            self._proxy_target = control["target"]
+        alerts = doc.get("alerts") or []
+        if isinstance(alerts, list):
+            self._alerts = [a for a in alerts if isinstance(a, dict)][-MAX_ALERTS:]
+
+    def _reload_config(self) -> None:
+        try:
+            cfg, accounts, warnings = load_rotation_config(self.config_path)
+        except (OSError, ValueError) as exc:
+            self._record_alert("config_reload_failed", f"重读 rotation.json 失败：{exc}")
+            return
+        self.config, self.account_configs = cfg, accounts
+        # 配置警告只进状态文件（config_warnings），不每 tick 重复发告警。
+        self._config_warnings = warnings
+
+    def _record_alert(self, kind: str, message: str) -> None:
+        entry = {"kind": kind, "message": str(message)[:300], "at": self.now()}
+        if not self._alerts or self._alerts[-1].get("message") != entry["message"]:
+            self._alerts.append(entry)
+            self._alerts = self._alerts[-MAX_ALERTS:]
+        logger.warning("rotation alert kind=%s msg=%s", kind, entry["message"])
+
+    # —— 视图：租约 / 账号 ——
+
+    def _lease_views(self, rows: list[dict[str, Any]]) -> list[rot.LeaseView]:
+        views = []
+        for rec in rows:
+            views.append(
+                rot.LeaseView(
+                    id=str(rec.get("id") or ""),
+                    account=str(rec.get("account") or ""),
+                    name=str(rec.get("name") or ""),
+                    status=str(rec.get("status") or ""),
+                    role=str(rec.get("role") or ""),
+                    created=float(rec.get("created") or 0.0),
+                    started=rec.get("started"),
+                    expires_at=rec.get("expires_at"),
+                    draining=bool(rec.get("draining")),
+                    draining_since=rec.get("draining_since"),
+                    finished=rec.get("finished"),
+                    unassigned=bool(rec.get("unassigned")),
+                )
+            )
+        return views
+
+    def _default_accounts(self) -> list[Any]:
+        store = getattr(self.lease_manager, "store", None)
+        accounts = getattr(store, "accounts", None)
+        if callable(accounts):
+            try:
+                return list(accounts())
+            except Exception:  # noqa: BLE001 — 账号源读失败时本轮无候选
+                return []
+        return []
+
+    def _account_views(self, now: float) -> tuple[list[rot.AccountView], list[str]]:
+        provider = self._accounts_provider or self._default_accounts
+        try:
+            raw_accounts = list(provider())
+        except Exception:  # noqa: BLE001 — 账号源读失败时本轮无候选
+            raw_accounts = []
+        views: list[rot.AccountView] = []
+        unmapped: list[str] = []
+        for acc in raw_accounts:
+            slug = str(_account_field(acc, "slug", "") or "")
+            if not slug:
+                continue
+            mapping = self.account_configs.get(slug)
+            if mapping is None:
+                # 没有 backend 映射的账号进不了轮转（relay 没它的名字），
+                # 但要写进状态文件让运维看到，而不是静默丢掉。
+                unmapped.append(slug)
+                continue
+            ledger = self._ledgers.setdefault(slug, rot.UsageLedger())
+            views.append(
+                rot.AccountView(
+                    slug=slug,
+                    backend=mapping.backend,
+                    enabled=bool(_account_field(acc, "enabled", True)),
+                    cooldown_until=float(_account_field(acc, "cooldown_until", 0.0) or 0.0),
+                    consecutive_failures=int(_account_field(acc, "consecutive_failures", 0) or 0),
+                    last_used=_account_field(acc, "last_used"),
+                    usage=ledger.snapshot(now),
+                    budget=mapping.budget,
+                )
+            )
+        return views, unmapped
+
+    def _settle_ledgers(self, rows: list[dict[str, Any]]) -> None:
+        """租约终态后按实际存活时长结算进用量账本（24h/7d 预算的输入）。"""
+        for rec in rows:
+            lease_id = str(rec.get("id") or "")
+            if not lease_id or lease_id in self._settled:
+                continue
+            finished = rec.get("finished")
+            created = rec.get("created")
+            account = str(rec.get("account") or "")
+            if finished is None or created is None or not account:
+                continue
+            ledger = self._ledgers.setdefault(account, rot.UsageLedger())
+            ledger.record_runtime(float(created), float(finished))
+            self._settled.add(lease_id)
+
+    # —— 代理 ——
+
+    def proxy_upstreams(self) -> dict[str, tuple[str, int]]:
+        """relay backend 名 → (host, port)，供部署脚本/测试核对代理配置用。"""
+        return {ac.backend: (PROXY_HOST, ac.port) for ac in self.account_configs.values()}
+
+    def _proxy_connections(self, backend: str) -> int | None:
+        """读代理状态文件里某后端的当前连接数；文件缺失/过期返回 None。"""
+        doc = _read_json(self.proxy_status_path)
+        if doc is None:
+            return None
+        updated = doc.get("updated")
+        if isinstance(updated, (int, float)) and self.now() - float(updated) > (
+            PROXY_STATUS_MAX_AGE_S
+        ):
+            return None
+        connections = doc.get("connections")
+        if not isinstance(connections, dict):
+            return None
+        value = connections.get(backend)
+        return int(value) if isinstance(value, int) else None
+
+    def _set_proxy_target(self, target: str, now: float) -> bool:
+        """写 colab_proxy 控制文件；target 不在上游表里时拒绝并告警。"""
+        if target not in self.proxy_upstreams():
+            self._record_alert(
+                "proxy_unknown_target", f"代理目标 {target!r} 不在上游表里，拒绝切换"
+            )
+            return False
+        if target == self._proxy_target and self._proxy_generation > 0:
+            return True
+        self._proxy_generation += 1
+        self._proxy_target = target
+        try:
+            _atomic_write_json(
+                self.proxy_control_path,
+                {"target": target, "generation": self._proxy_generation, "updated": now},
+            )
+        except OSError as exc:
+            self._record_alert("proxy_control_write_failed", f"写代理控制文件失败：{exc}")
+            return False
+        logger.info("rotation proxy target -> %s (generation=%d)", target, self._proxy_generation)
+        return True
+
+    def _pick_warm_view(self, leases: list[rot.LeaseView]) -> rot.LeaseView | None:
+        rows = [
+            lease
+            for lease in leases
+            if lease.role == rot.ROLE_WARM and lease.status in (rot.STARTING, rot.ACTIVE)
+        ]
+        return max(rows, key=lambda lease: lease.created) if rows else None
+
+    def _ensure_proxy_target(self, plan: rot.Plan, now: float) -> None:
+        """每 tick 结束后校准代理目标：draining 时指 warm，否则指 active。
+
+        必须按**执行后**的最新租约状态算：plan 里的 active/warm 是执行前
+        的快照（刚 MarkDraining 的 active 在快照里 draining 还是 False，
+        直接用它会把目标错误地切回旧后端）。
+        """
+        try:
+            leases = self._lease_views(list(self.lease_manager.list()))
+        except Exception:  # noqa: BLE001 — 读失败时退回 plan 快照
+            leases = []
+        if leases:
+            active = self._pick_active_view(leases)
+            warm = self._pick_warm_view(leases)
+        else:
+            active, warm = plan.active, plan.warm
+        if active is None:
+            return
+        if active.draining and warm is not None and warm.status == rot.ACTIVE:
+            self._set_proxy_target(warm.name, now)
+        else:
+            self._set_proxy_target(active.name, now)
+
+    # —— 主循环 ——
+
+    def _pick_active_view(self, leases: list[rot.LeaseView]) -> rot.LeaseView | None:
+        """plan() 之前先挑 active，只为决定要不要读代理连接数做排空判断。"""
+        explicit = [lease for lease in leases if lease.role == rot.ROLE_ACTIVE]
+        if explicit:
+            holding = [lease for lease in explicit if lease.status in rot.HOLDING_STATUSES]
+            if holding:
+                return max(holding, key=lambda lease: lease.created)
+            return None
+        legacy = [
+            lease
+            for lease in leases
+            if lease.role == "" and lease.status in (rot.ACTIVE, rot.STARTING)
+        ]
+        return max(legacy, key=lambda lease: lease.created) if legacy else None
+
+    def _active_sessions(self, active: rot.LeaseView | None) -> int | None:
+        """draining 的 active 若代理旧后端连接数已归零，视为已排空（提前交接）。
+
+        注意代理连接数里可能含 bridge HTTP client 的 idle keep-alive
+        （约 90s 才消失），所以它只作为“提前结束排空”的信号，硬兜底仍是
+        plan() 的 drain_timeout_s。非 draining 时不读连接数。
+        """
+        if active is None or not active.draining:
+            return None
+        connections = self._proxy_connections(active.name)
+        if connections == 0:
+            return 0
+        if self._session_count_provider is not None:
+            try:
+                return self._session_count_provider(active.name)
+            except Exception:  # noqa: BLE001 — 会话数源失败时退回时间口径
+                return None
+        return None
+
+    def tick(self, now: float | None = None) -> rot.Plan:
+        """跑一轮决策 + 执行（enabled=false 时只算 plan、不执行）。"""
+        now = self.now() if now is None else float(now)
+        self._reload_config()
+        self._apply_managed_flag()
+        list_failed = False
+        try:
+            rows = list(self.lease_manager.list())
+        except Exception as exc:  # noqa: BLE001 — 租约源读失败时本轮跳过
+            self._record_alert("lease_list_failed", f"读租约列表失败：{exc}")
+            rows = []
+            list_failed = True
+        self._settle_ledgers(rows)
+        leases = self._lease_views(rows)
+        accounts, unmapped = self._account_views(now)
+        active = self._pick_active_view(leases)
+        sessions = self._active_sessions(active)
+        if list_failed:
+            # 租约列表读不到时绝不能按“空列表”决策——plan 会以为没有
+            # active 而从零建租约，可能和看不见的现存租约撞号/撞 backend。
+            plan = rot.Plan(now=now, reason="lease_list_failed")
+        else:
+            # dry-run（enabled=false）也要用 enabled=true 的语义算 plan，
+            # 否则 plan() 直接返回空动作、看不到“将会发生什么”；
+            # 执行与否只由 self.config.enabled 决定，与 plan 用的配置无关。
+            plan_cfg = self.config if self.config.enabled else replace(self.config, enabled=True)
+            plan = rot.plan(now, plan_cfg, accounts, leases, active_sessions=sessions)
+        self._last_plan = {
+            "reason": plan.reason,
+            "actions": [type(a).__name__ for a in plan.actions],
+            "candidates": plan.candidates,
+            "at": now,
+        }
+        if list_failed or not self.config.enabled:
+            # dry-run：只记录 plan、写状态，不动租约、不写 proxy 控制文件。
+            self._write_state(now, plan, unmapped, executed=False)
+            return plan
+        self._execute(plan, now)
+        self._ensure_proxy_target(plan, now)
+        # 状态文件里的 active/warm 要反映执行后的现实（刚建的 warm、
+        # 刚进 draining 的 active），而不是执行前的 plan 快照。
+        try:
+            fresh = self._lease_views(list(self.lease_manager.list()))
+            plan.active = self._pick_active_view(fresh)
+            plan.warm = self._pick_warm_view(fresh)
+        except Exception:  # noqa: BLE001 — 刷新失败时保留 plan 快照
+            pass
+        self._write_state(now, plan, unmapped, executed=True)
+        return plan
+
+    def _execute(self, plan: rot.Plan, now: float) -> None:
+        for action in plan.actions:
+            try:
+                self._execute_one(action, plan, now)
+            except Exception as exc:  # noqa: BLE001 — 一个 Action 失败不拖垮整轮
+                self._record_alert(
+                    "action_failed",
+                    f"{type(action).__name__} 执行失败：{type(exc).__name__}: {exc}",
+                )
+
+    def _execute_one(self, action: Any, plan: rot.Plan, now: float) -> None:
+        mgr = self.lease_manager
+        if isinstance(action, rot.CreateLease):
+            rec = mgr.create(
+                action.account, name=action.backend, role=action.role, ttl_s=action.ttl_s
+            )
+            ledger = self._ledgers.setdefault(action.account, rot.UsageLedger())
+            ledger.record_start(now)
+            logger.info(
+                "rotation create lease_id=%s account=%s backend=%s role=%s",
+                rec.get("id"),
+                action.account,
+                action.backend,
+                action.role,
+            )
+            if action.role == rot.ROLE_ACTIVE:
+                # 从零起的首个租约就是 active：代理目标直接指它。
+                self._set_proxy_target(action.backend, now)
+        elif isinstance(action, rot.MarkDraining):
+            mgr.mark_draining(action.lease_id)
+            logger.info("rotation mark draining lease_id=%s", action.lease_id)
+            if plan.warm is not None:
+                # warm 就绪：新连接进 warm，旧连接钉在旧上游自然排空。
+                self._set_proxy_target(plan.warm.name, now)
+        elif isinstance(action, rot.ClearDraining):
+            lease = mgr.find_by_name(action.backend)
+            if lease is not None:
+                mgr.clear_draining(lease["id"])
+                logger.info("rotation clear draining backend=%s", action.backend)
+            if plan.active is not None:
+                self._set_proxy_target(plan.active.name, now)
+        elif isinstance(action, rot.Promote):
+            mgr.promote(action.lease_id)
+            logger.info("rotation promote lease_id=%s backend=%s", action.lease_id, action.backend)
+            self._set_proxy_target(action.backend, now)
+        elif isinstance(action, rot.StopLease):
+            mgr.stop(action.lease_id, force_unassign=action.force_unassign, reason="rotation")
+            logger.info("rotation stop lease_id=%s", action.lease_id)
+        elif isinstance(action, rot.UnassignLease):
+            mgr.release_runtime(action.lease_id)
+            logger.info("rotation unassign lease_id=%s", action.lease_id)
+        elif isinstance(action, rot.Alert):
+            self._record_alert(action.kind, action.message)
+        else:  # pragma: no cover - plan() 只产出上面这些 Action
+            self._record_alert("unknown_action", f"未知 Action：{action!r}")
+
+    def _apply_managed_flag(self) -> None:
+        """enabled 时让 LeaseManager 停掉旧 maybe_rotate；关闭时恢复回退路径。"""
+        try:
+            self.lease_manager.rotation_managed = bool(self.config.enabled)
+        except Exception:  # noqa: BLE001 — 假 manager 没有该属性时忽略
+            pass
+
+    def _write_state(
+        self, now: float, plan: rot.Plan, unmapped: list[str], *, executed: bool
+    ) -> None:
+        def _summary(lease: rot.LeaseView | None) -> dict[str, Any] | None:
+            if lease is None:
+                return None
+            remaining = None
+            if lease.expires_at is not None:
+                remaining = max(0.0, float(lease.expires_at) - now)
+            return {
+                "id": lease.id,
+                "account": lease.account,
+                "backend": lease.name,
+                "status": lease.status,
+                "role": lease.role,
+                "draining": lease.draining,
+                "expires_at": lease.expires_at,
+                "remaining_s": remaining,
+            }
+
+        doc = {
+            "version": 1,
+            "updated": now,
+            "enabled": bool(self.config.enabled),
+            "executed": executed,
+            "config": {
+                "lead_s": self.config.lead_s,
+                "window_s": self.config.window_s,
+                "drain_timeout_s": self.config.drain_timeout_s,
+                "unassign_after_s": self.config.unassign_after_s,
+                "min_interval_s": self.config.min_interval_s,
+                "min_window_s": self.config.min_window_s,
+            },
+            "proxy": {"target": self._proxy_target, "generation": self._proxy_generation},
+            "active": _summary(plan.active),
+            "warm": _summary(plan.warm),
+            "last_plan": self._last_plan,
+            "alerts": list(self._alerts),
+            "unmapped_accounts": sorted(unmapped),
+            "config_warnings": list(self._config_warnings),
+            "usage": {
+                slug: asdict(ledger.snapshot(now)) for slug, ledger in sorted(self._ledgers.items())
+            },
+            "usage_detail": {
+                slug: ledger.to_dict() for slug, ledger in sorted(self._ledgers.items())
+            },
+            "settled_leases": sorted(self._settled),
+            "proxy_generation": self._proxy_generation,
+        }
+        self._state = doc
+        try:
+            _atomic_write_json(self.state_path, doc)
+        except OSError as exc:
+            logger.warning("rotation state write failed: %s", exc)
+
+    def snapshot(self) -> dict[str, Any]:
+        """最近一次 tick 的状态（admin overview / UI 读它，不另起状态源）。"""
+        if self._state is not None:
+            return dict(self._state)
+        return {
+            "version": 1,
+            "updated": self.now(),
+            "enabled": bool(self.config.enabled),
+            "executed": False,
+            "config": {
+                "lead_s": self.config.lead_s,
+                "window_s": self.config.window_s,
+                "drain_timeout_s": self.config.drain_timeout_s,
+                "unassign_after_s": self.config.unassign_after_s,
+                "min_interval_s": self.config.min_interval_s,
+                "min_window_s": self.config.min_window_s,
+            },
+            "proxy": {"target": self._proxy_target, "generation": self._proxy_generation},
+            "active": None,
+            "warm": None,
+            "last_plan": self._last_plan,
+            "alerts": list(self._alerts),
+            "unmapped_accounts": [],
+            "config_warnings": list(self._config_warnings),
+            "usage": {},
+            "usage_detail": {},
+            "settled_leases": sorted(self._settled),
+            "proxy_generation": self._proxy_generation,
+        }
+
+    # —— 后台线程 ——
+
+    def start(self) -> None:
+        """启动后台 tick 线程（默认 30s 一轮，与 lease monitor 同频）。"""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._apply_managed_flag()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="rotation-controller")
+        self._thread.start()
+        logger.info(
+            "rotation controller started enabled=%s lead_s=%s drain_timeout_s=%s",
+            self.config.enabled,
+            self.config.lead_s,
+            self.config.drain_timeout_s,
+        )
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.tick_interval_s):
+            try:
+                self.tick()
+            except Exception as exc:  # noqa: BLE001 — 控制器异常不能杀掉线程
+                self._record_alert("tick_failed", f"rotation tick 失败：{exc}")
+
+    def stop(self) -> None:
+        """停后台线程；租约本身不动，回退路径由 _apply_managed_flag 恢复。"""
+        self._stop.set()
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=5.0)
+        try:
+            self.lease_manager.rotation_managed = False
+        except Exception:  # noqa: BLE001 — 假 manager 没有该属性时忽略
+            pass
+        logger.info("rotation controller stopped")

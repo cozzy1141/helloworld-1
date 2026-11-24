@@ -6,6 +6,18 @@
 > 本文是设计 + 实施计划。决策层已经落地：`harness/rotation.py` +
 > `tests/test_rotation.py`（27 项离线测试）。集成层（admin 线程、bridge
 > draining、会话迁移）按下面的阶段推进。
+>
+> Phase 1 落地状态（2026-11-24）：colab-lab 侧集成层已实现并合入
+> main——`harness/rotation_controller.py`（RotationController，每
+> 30s 一轮 plan → 执行）、`LeaseManager` per-lease 改造（`create(name,
+> role)`、`mark_draining/clear_draining/promote/release_runtime`，
+> `_publish()` 按租约逐行发布 backend/role/draining）、`colab_proxy`
+> 由控制器经控制文件驱动（warm 就绪切新连接、排空看旧后端连接数）。
+> 默认参数按用户拍板：`lead_s=3600`（1 小时）、`drain_timeout_s=300`
+>（先 300s，观察后再放宽）；`enabled` 默认 false（dry-run：只算 plan、
+> 写状态，不动租约）。仍待做：bridge 侧 §7（多租约视图、draining 准入）、
+> `backends.json` colab URL 改指代理 `:19000`、relay 挂 `colab-b/c`、
+> 代理 cron 看护上线——这些是部署动作，不在本次代码改动里。
 
 ## 0. 范围与非目标
 
@@ -46,11 +58,11 @@
 
 | 缺口 | 影响 |
 |---|---|
-| `LeaseManager` 只有全局 `cfg.name` | 多账号会撞 backend 名 |
-| 没有 per-lease `role` / `draining` | 无法表达 active/warm/排空 |
-| 没有 RotationController | 不会自动提前拉起/切换 |
-| 公开租约文件只有一个 `backend` | warm 和 active 需要按角色映射 |
-| 没有会话迁移 | 轮转只能覆盖 exec-only |
+| `LeaseManager` 只有全局 `cfg.name` | 多账号会撞 backend 名 | ✅ 已解决（per-lease `name`，见 §6） |
+| 没有 per-lease `role` / `draining` | 无法表达 active/warm/排空 | ✅ 已解决（`role/draining/draining_since` 落 state） |
+| 没有 RotationController | 不会自动提前拉起/切换 | ✅ 已解决（`harness/rotation_controller.py`） |
+| 公开租约文件只有一个 `backend` | warm 和 active 需要按角色映射 | ✅ 已解决（`_publish()` 每行取租约自己的 `name`） |
+| 没有会话迁移 | 轮转只能覆盖 exec-only | ⏳ 仍缺（Phase 2，见 §8） |
 
 ## 2. 拓扑与命名
 
@@ -171,7 +183,7 @@ bridge shim ── backends.json colab=http://127.0.0.1:19000 ──┐
 ```json
 {
   "enabled": false,
-  "lead_s": 900,
+  "lead_s": 3600,
   "window_s": 21600,
   "drain_timeout_s": 300,
   "unassign_after_s": 900,
@@ -191,6 +203,23 @@ bridge shim ── backends.json colab=http://127.0.0.1:19000 ──┐
 ```
 
 `enabled` 默认 **false**：先 dry-run 观察 plan，再打开。
+`lead_s=3600`（1 小时）是用户 2026-11-24 的拍板（原设计默认 900s）；
+注意 plan() 的语义：排空计时从 warm READY、active 进 draining 才开始，
+`drain_timeout_s=300` 一到就 Promote + Stop——1 小时 lead 主要是给
+warm 的 bootstrap / 失败重试留缓冲，不是让旧租约多活 1 小时；想让旧
+会话真正排空 1 小时，要把 `drain_timeout_s` 往 3600 放（观察项）。
+
+配置文件不存在时控制器用内置默认（`enabled=false`、`lead_s=3600`、
+`drain_timeout_s=300`，账号映射 primary→colab-a、cozzy1141→colab-b、
+cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
+映射即可，不用把四个账号再抄一遍。控制器每 tick 重读配置，改
+`enabled` / `lead_s` 热生效，不用重启 admin。
+
+运行时状态是另一个文件 `~/.local/state/colab-lab/rotation.json`
+（与配置同名、不同目录）：active/warm 摘要、最近一轮 plan、告警、
+每账号用量账本（`usage_detail`）、proxy 目标与 generation。admin
+的 `/api/overview` 也返回同一份快照（`rotation` 字段），UI 不另起
+状态源。
 
 ### 3.2 lease 记录新增字段
 
@@ -204,21 +233,23 @@ bridge shim ── backends.json colab=http://127.0.0.1:19000 ──┐
 }
 ```
 
-### 3.3 `state.json` 的 `rotation`
+### 3.3 轮转状态文件里的用量账本
+
+用量账本不在 `state.json` 里（`state.json` 的账号失败/冷却状态仍由
+`scheduler.py` 管），而在轮转状态文件
+`~/.local/state/colab-lab/rotation.json` 的 `usage_detail` 段：
 
 ```json
-"rotation": {
-  "usage": {
-    "primary": {"buckets": {"495000": 3600.0}, "starts": [1795300000.0]}
-  },
-  "failures": {
-    "primary": {"consecutive_failures": 0, "cooldown_until": 0}
-  }
+"usage_detail": {
+  "primary": {"buckets": {"495000": 3600.0}, "starts": [1795300000.0]}
 }
 ```
 
 用量账本按“runtime 实际存活时长”记账，**包括 warm-up 和 stop 后未 unassign
-的时间**；Google 配额不透明，预算只是软约束。
+的时间**；Google 配额不透明，预算只是软约束。租约终态后控制器按
+`created → finished` 一次性结算进账本（已结算的 id 记在
+`settled_leases` 里，控制器重启后不重复记账）；新建租约时记一次
+`record_start`（24h 启动次数的输入）。
 
 ## 4. 状态机
 
@@ -274,7 +305,7 @@ Action：
 - 临期且没有 warm 才创建，避免长期占两个 runtime；
 - 后继失败：取消 draining，继续用当前，下一 tick 换号重试。
 
-## 6. LeaseManager 最小改动
+## 6. LeaseManager 最小改动（✅ 已实现，2026-11-24）
 
 1. `create(account, *, name=None, role=ROLE_ACTIVE, ttl_s=None)`：
    - `name = name or cfg.name`；
@@ -284,9 +315,16 @@ Action：
      `dataclasses.replace(cfg, name=name)` 生成的 per-lease 配置。
 2. `_publish()`：每行用 `rec["name"]` 作为 `backend`，并带
    `role/draining/draining_since`。**不能再用全局 `state_backend`。**
+   （旧记录没有 `name` 时退回全局 `state_backend/cfg.name`。）
 3. `_bootstrap/_recover/_stop_worker`：从记录里取 `name`，不要用 `cfg.name`。
+   （`_probe_once/_restart_serve/_kill_remote` 也按 per-lease 配置取。）
 4. `mark_draining(id)` / `clear_draining(id)` / `promote(id)`。
-5. `unassign(id)`：与 `stop` 解耦，供 `UnassignLease` 调用；失败只记日志。
+5. `release_runtime(id)`：与 `stop` 解耦，供 `UnassignLease` 调用；失败只记日志。
+   注意名字不是 `unassign`——`LeaseManager.__init__` 里注入的远端
+   unassign 可调用对象已经占了 `self.unassign` 这个属性名。
+6. `rotation_managed` 标志：控制器接管后 `_monitor_loop` 不再跑旧的
+   `maybe_rotate`；控制器停掉（`enabled=false`）后标志置回 False，
+   `maybe_rotate` 立即恢复为唯一的轮换路径（回退不需要改代码）。
 
 ## 7. bridge 侧契约（待实现）
 
@@ -406,10 +444,15 @@ Schema：
 ## 11. 测试与上线
 
 - 离线：`python3 -m unittest tests.test_rotation`（27 项，已通过）。
+- 控制器 + per-lease：`python3 -m unittest tests.test_rotation_controller`
+  （19 项，已通过：dry-run 不执行、lead 建 warm、warm 就绪切代理、
+  排空超时 Promote + Stop、代理零连接提前交接、后继失败清 draining、
+  无可用账号告警、租约列表读失败跳过执行、用量账本结算与恢复、
+  per-lease 共存/冲突/发布/释放、控制器驱动真代理只切新连接）。
 - 代理：`python3 -m unittest tests.test_colab_proxy`（10 项，已通过：
   切换只影响新连接、缺失/非法 control、启动应用 control、状态文件、stop 断连）。
-- 集成：假 LeaseManager 验证 Action → create/stop 调用、状态落盘、幂等。
-- dry-run：`enabled=false`，每 tick 只记录 plan，不动 lease。
+- dry-run：`enabled=false`，每 tick 用 enabled=true 的语义算 plan 并
+  写状态文件，不动 lease、不写 proxy 控制文件。
 - Phase 1：2 账号、exec-only；手动 `rotate_now` 测空窗与排空。
 - Phase 2：手动迁移一条 pi 会话，再自动化。
 - 指标：`remaining`、`warm_ready_age`、`handoff_s`、`migrated/failed`、

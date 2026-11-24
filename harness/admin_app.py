@@ -211,6 +211,7 @@ class App:
         relay_token_file: str = "",
         lease_deps: dict[str, Any] | None = None,
         lease_manager: Any | None = None,
+        rotation_controller: Any | None = None,
         ensure_leases: list[str] | None = None,
         ensure_interval_s: float = 300.0,
         log_dir: str | Path | None = None,
@@ -278,6 +279,10 @@ class App:
                 config=self.lease_config,
                 **(lease_deps or {}),
             )
+        # 热轮转控制器：默认 None（测试/旧部署不受影响）；生产 main() 里
+        # 用默认路径构造一个挂上来。控制器默认 enabled=false，只做
+        # dry-run + 写 rotation.json 状态，不动租约。
+        self.rotation_controller = rotation_controller
 
         self._lock = threading.RLock()
         self._upload_lock = threading.RLock()
@@ -505,6 +510,11 @@ class App:
             "chosen": chosen.slug if chosen else None,
             "jobs": self._with_job_logs(self.store.jobs(limit=40)),
             "leases": self.leases.list(),
+            "rotation": (
+                self.rotation_controller.snapshot()
+                if self.rotation_controller is not None
+                else None
+            ),
             "cpu": {
                 "workers": self.cpu_workers,
                 "running": sorted(self._cpu_running),
@@ -852,6 +862,16 @@ class App:
             self.leases.start()
         except Exception as exc:  # noqa: BLE001 — 恢复失败不能拖垮整个后台
             self.audit("lease_restore_error", error=_scrub(f"{type(exc).__name__}: {exc}"[:300]))
+        # 热轮转控制器：默认配置是 enabled=false，只做 dry-run + 写状态，
+        # 不动租约；打开 rotation.json 的 enabled 后才真正执行 plan()。
+        if self.rotation_controller is not None:
+            try:
+                self.rotation_controller.start()
+            except Exception as exc:  # noqa: BLE001 — 控制器起不来不阻塞后台
+                self.audit(
+                    "rotation_controller_error",
+                    error=_scrub(f"{type(exc).__name__}: {exc}"[:300]),
+                )
         self._worker = threading.Thread(target=self._worker_loop, name="job-worker", daemon=True)
         self._worker.start()
         if self.ensure_leases and (
@@ -873,6 +893,11 @@ class App:
     def stop_worker(self) -> None:
         self._stop.set()
         LOG.info("workers stopping", extra=logging_setup.make_extra(event="worker_stop"))
+        if self.rotation_controller is not None:
+            try:
+                self.rotation_controller.stop()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             self.leases.shutdown()
         except Exception:  # noqa: BLE001
@@ -3061,6 +3086,15 @@ def main(argv: list[str] | None = None) -> int:
         log_dir=log_dir,
         job_log_dir=log_dir / "jobs",
     )
+    # 热轮转控制器：默认读 ~/.config/colab-lab/rotation.json；文件不
+    # 存在时控制器以 enabled=false 启动（dry-run + 写状态），不动租约。
+    # 控制器起不来（例如状态目录不可写）不阻塞 admin 启动。
+    try:
+        import rotation_controller as rotation_controller_mod
+
+        app.rotation_controller = rotation_controller_mod.RotationController(app.leases)
+    except Exception as exc:  # noqa: BLE001
+        print(f"警告：轮转控制器初始化失败：{exc}", file=sys.stderr)
     if not app.auth.has_password():
         print("还没有管理员口令：先跑 `python3 harness/admin_app.py --set-password`")
         return 2

@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""RotationController + LeaseManager per-lease 改造的离线测试。
+
+全部用假租约/假 runtime/真 asyncio 代理，不碰网络、不开真实 Colab 租约。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "harness"))
+
+import colab_proxy as cp  # noqa: E402
+import executor_lease as el  # noqa: E402
+import rotation as rot  # noqa: E402
+import rotation_controller as rc  # noqa: E402
+import scheduler as sch  # noqa: E402
+
+NOW = 1_000_000.0
+TOKEN = "tok-test"
+RELAY_TOKEN = "relay-token-0123456789abcdef"
+OK_STDOUT = (
+    "__BRIDGE_PID__ 4242\n"
+    "__BRIDGE_NODE__ 22.23.4\n"
+    "__BRIDGE_PI__ 1.5.2\n"
+    "__BRIDGE_BOOTSTRAP__ ok\n"
+)
+PROBE_ALIVE = 'probe\n__BRIDGE_PROBE__ {"alive": true}\n'
+
+
+def generous_budget() -> dict:
+    return {"max_hours_24h": 8, "max_hours_7d": 40, "max_starts_24h": 10}
+
+
+def write_config(path: Path, *, enabled: bool = True, **overrides) -> None:
+    doc = {
+        "enabled": enabled,
+        "lead_s": 3600,
+        "window_s": 21600,
+        "drain_timeout_s": 300,
+        "accounts": {
+            "primary": {"backend": "colab-a", "port": 19002, **generous_budget()},
+            "cozzy1141": {"backend": "colab-b", "port": 19003, **generous_budget()},
+        },
+    }
+    doc.update(overrides)
+    path.write_text(json.dumps(doc))
+
+
+def account_dicts(*slugs: str) -> list[dict]:
+    return [
+        {
+            "slug": slug,
+            "enabled": True,
+            "cooldown_until": 0.0,
+            "consecutive_failures": 0,
+            "last_used": None,
+        }
+        for slug in slugs
+    ]
+
+
+def lease_row(
+    lid: str,
+    account: str,
+    name: str,
+    *,
+    status: str = rot.ACTIVE,
+    role: str = rot.ROLE_ACTIVE,
+    created: float = NOW - 10000,
+    expires_at: float | None = None,
+    **kw,
+) -> dict:
+    row = {
+        "id": lid,
+        "account": account,
+        "name": name,
+        "status": status,
+        "role": role,
+        "created": created,
+        "started": created,
+        "expires_at": NOW + 20000 if expires_at is None else expires_at,
+        "draining": False,
+        "draining_since": None,
+        "finished": None,
+        "unassigned": False,
+    }
+    row.update(kw)
+    return row
+
+
+class FakeLeaseManager:
+    """只记调用、不碰远端的 LeaseManager 替身。"""
+
+    def __init__(self, rows: list[dict] | None = None) -> None:
+        self.rows = [dict(r) for r in (rows or [])]
+        self.calls: list[tuple] = []
+        self.rotation_managed = False
+        self.list_error: Exception | None = None
+
+    def list(self) -> list[dict]:
+        if self.list_error is not None:
+            raise self.list_error
+        return [dict(r) for r in self.rows]
+
+    def _find(self, lease_id: str) -> dict:
+        for row in self.rows:
+            if row["id"] == lease_id:
+                return row
+        raise KeyError(lease_id)
+
+    def create(
+        self, account: str, *, name: str | None = None, role: str = "active", ttl_s=None
+    ) -> dict:
+        rec = lease_row(
+            f"new-{len(self.rows)}",
+            account,
+            name or "colab-a",
+            role=role,
+            created=NOW,
+            expires_at=NOW + (ttl_s or 0),
+        )
+        self.rows.append(rec)
+        self.calls.append(("create", account, name, role, ttl_s))
+        return dict(rec)
+
+    def stop(self, lease_id: str, *, force_unassign=False, reason="rotation", **kw) -> dict:
+        row = self._find(lease_id)
+        row["status"] = "stopped"
+        row["finished"] = NOW
+        self.calls.append(("stop", lease_id, force_unassign, reason))
+        return dict(row)
+
+    def mark_draining(self, lease_id: str) -> dict:
+        row = self._find(lease_id)
+        row["draining"] = True
+        row["draining_since"] = NOW
+        self.calls.append(("mark_draining", lease_id))
+        return dict(row)
+
+    def clear_draining(self, lease_id: str) -> dict:
+        row = self._find(lease_id)
+        row["draining"] = False
+        row["draining_since"] = None
+        self.calls.append(("clear_draining", lease_id))
+        return dict(row)
+
+    def promote(self, lease_id: str) -> dict:
+        row = self._find(lease_id)
+        row["role"] = "active"
+        row["draining"] = False
+        row["draining_since"] = None
+        self.calls.append(("promote", lease_id))
+        return dict(row)
+
+    def release_runtime(self, lease_id: str) -> dict:
+        row = self._find(lease_id)
+        row["unassigned"] = True
+        self.calls.append(("release_runtime", lease_id))
+        return dict(row)
+
+    def find_by_name(self, name: str) -> dict | None:
+        for row in self.rows:
+            if row["name"] == name and row["status"] in ("starting", "active", "stopping"):
+                return dict(row)
+        return None
+
+
+class ControllerTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.config_path = self.dir / "rotation.json"
+        self.state_path = self.dir / "state" / "rotation.json"
+        self.control_path = self.dir / "state" / "colab-proxy.json"
+        self.status_path = self.dir / "state" / "colab-proxy-status.json"
+        write_config(self.config_path)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _controller(self, mgr, **kw):
+        kw.setdefault("accounts_provider", lambda: account_dicts("primary", "cozzy1141"))
+        return rc.RotationController(
+            mgr,
+            config_path=self.config_path,
+            state_path=self.state_path,
+            proxy_control_path=self.control_path,
+            proxy_status_path=self.status_path,
+            now=lambda: NOW,
+            **kw,
+        )
+
+    def _state(self) -> dict:
+        return json.loads(self.state_path.read_text())
+
+    def _control(self) -> dict | None:
+        try:
+            return json.loads(self.control_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def test_disabled_is_dry_run(self):
+        write_config(self.config_path, enabled=False)
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 100)])
+        ctl = self._controller(mgr)
+        plan = ctl.tick(NOW)
+        self.assertTrue(any(isinstance(a, rot.CreateLease) for a in plan.actions))
+        self.assertEqual(mgr.calls, [])
+        self.assertIsNone(self._control())
+        self.assertFalse(mgr.rotation_managed)
+        state = self._state()
+        self.assertFalse(state["enabled"])
+        self.assertFalse(state["executed"])
+        self.assertEqual(state["active"]["id"], "L1")
+
+    def test_healthy_no_action(self):
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        ctl = self._controller(mgr)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.actions, [])
+        self.assertEqual(mgr.calls, [])
+        self.assertTrue(mgr.rotation_managed)
+
+    def test_lead_creates_warm_on_second_account(self):
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 3500)])
+        ctl = self._controller(mgr)
+        plan = ctl.tick(NOW)
+        self.assertEqual(len(plan.actions), 1)
+        self.assertIsInstance(plan.actions[0], rot.CreateLease)
+        self.assertEqual(mgr.calls, [("create", "cozzy1141", "colab-b", "warm", 21600.0)])
+        # warm 没就绪时代理目标仍指 active（colab-a）：控制器在首轮
+        # tick 确立目标，后续 tick 不再重复写（generation 不变）。
+        control = self._control()
+        self.assertEqual(control["target"], "colab-a")
+        self.assertEqual(control["generation"], 1)
+        state = self._state()
+        self.assertEqual(state["warm"]["backend"], "colab-b")
+        self.assertEqual(state["warm"]["account"], "cozzy1141")
+
+    def test_warm_ready_marks_draining_and_switches_proxy(self):
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a", expires_at=NOW + 3500),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr)
+        plan = ctl.tick(NOW)
+        self.assertEqual([type(a).__name__ for a in plan.actions], ["MarkDraining"])
+        self.assertIn(("mark_draining", "L1"), mgr.calls)
+        control = self._control()
+        self.assertEqual(control["target"], "colab-b")
+        self.assertEqual(control["generation"], 1)
+        state = self._state()
+        self.assertEqual(state["proxy"]["target"], "colab-b")
+        self.assertTrue(state["active"]["draining"])
+
+    def test_drain_timeout_promotes_and_stops_old(self):
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 301,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr)
+        plan = ctl.tick(NOW)
+        self.assertEqual(
+            [type(a).__name__ for a in plan.actions],
+            ["Promote", "StopLease", "ClearDraining"],
+        )
+        self.assertIn(("promote", "L2"), mgr.calls)
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+        self.assertEqual(self._control()["target"], "colab-b")
+        self.assertEqual(mgr._find("L2")["role"], "active")
+        self.assertEqual(mgr._find("L1")["status"], "stopped")
+
+    def test_proxy_zero_connections_ends_drain_early(self):
+        self.status_path.parent.mkdir(parents=True, exist_ok=True)
+        self.status_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "target": "colab-a",
+                    "generation": 1,
+                    "connections": {"colab-a": 0, "colab-b": 1},
+                    "updated": NOW,
+                }
+            )
+        )
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 10,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.reason, "handoff complete")
+        self.assertIn(("promote", "L2"), mgr.calls)
+
+    def test_warm_failed_clears_draining_and_proxy_back(self):
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 10,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM, status=rot.FAILED),
+            ]
+        )
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        self.assertIn(("clear_draining", "L1"), mgr.calls)
+        self.assertFalse(mgr._find("L1")["draining"])
+        self.assertEqual(self._control()["target"], "colab-a")
+        self.assertTrue(any(a["kind"] == "successor_failed" for a in self._state()["alerts"]))
+
+    def test_no_successor_account_alerts_but_keeps_active(self):
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 100)])
+        ctl = self._controller(mgr, accounts_provider=lambda: account_dicts("primary"))
+        plan = ctl.tick(NOW)
+        self.assertTrue(any(isinstance(a, rot.Alert) for a in plan.actions))
+        self.assertEqual(mgr.calls, [])
+        self.assertTrue(any(a["kind"] == "no_successor" for a in self._state()["alerts"]))
+
+    def test_list_failure_skips_execution(self):
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        mgr.list_error = RuntimeError("state 读失败")
+        ctl = self._controller(mgr)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.reason, "lease_list_failed")
+        self.assertEqual(plan.actions, [])
+        self.assertEqual(mgr.calls, [])
+        self.assertTrue(any(a["kind"] == "lease_list_failed" for a in self._state()["alerts"]))
+
+    def test_usage_ledger_settles_finished_lease(self):
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a"),
+                lease_row(
+                    "L0",
+                    "primary",
+                    "colab-a",
+                    status="stopped",
+                    role="",
+                    created=NOW - 7200,
+                    expires_at=NOW - 3600,
+                    finished=NOW - 3600,
+                ),
+            ]
+        )
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        state = self._state()
+        self.assertIn("L0", state["settled_leases"])
+        self.assertAlmostEqual(state["usage"]["primary"]["hours_24h"], 1.0)
+        # 新控制器实例能从状态文件恢复已结算集合，不重复记账。
+        ctl2 = self._controller(mgr)
+        self.assertIn("L0", ctl2._settled)
+        ctl2.tick(NOW)
+        self.assertAlmostEqual(self._state()["usage"]["primary"]["hours_24h"], 1.0)
+
+    def test_rotation_managed_flag_follows_enabled(self):
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        self.assertTrue(mgr.rotation_managed)
+        write_config(self.config_path, enabled=False)
+        ctl.tick(NOW)
+        self.assertFalse(mgr.rotation_managed)
+
+    def test_config_defaults_and_warnings(self):
+        missing = self.dir / "no-such.json"
+        cfg, accounts, warnings = rc.load_rotation_config(missing)
+        self.assertFalse(cfg.enabled)
+        self.assertEqual(cfg.lead_s, 3600.0)
+        self.assertEqual(cfg.drain_timeout_s, 300.0)
+        self.assertEqual(accounts["primary"].backend, "colab-a")
+        self.assertEqual(accounts["cozzy1141"].port, 19003)
+        self.assertTrue(warnings)
+        bad = self.dir / "bad.json"
+        bad.write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "lead_s": "soon",
+                    "drain_timeout_s": -5,
+                    "accounts": {
+                        "cozzy1141": {"backend": "colab-a", "port": 19003},
+                        "cozzy1147": {"backend": "colab-c", "port": "x"},
+                    },
+                }
+            )
+        )
+        cfg, accounts, warnings = rc.load_rotation_config(bad)
+        self.assertTrue(cfg.enabled)
+        self.assertEqual(cfg.lead_s, 3600.0)
+        self.assertEqual(cfg.drain_timeout_s, 300.0)
+        # colab-a 已被 primary 占：cozzy1141 的重复映射被忽略。
+        self.assertEqual(accounts["cozzy1141"].backend, "colab-b")
+        self.assertEqual(accounts["cozzy1147"].backend, "colab-c")
+        self.assertTrue(len(warnings) >= 3)
+
+
+class FakeRuntime:
+    def __init__(self):
+        self.allocate_calls: list[tuple] = []
+        self.bootstraps: list[str] = []
+        self.execs: list[str] = []
+        self.unassigns: list[tuple] = []
+        self.endpoint = "m-s-test"
+
+    def allocate(self, token, accelerator, notebook_hash=None):
+        self.allocate_calls.append((token, accelerator, notebook_hash))
+        return {
+            "endpoint": self.endpoint,
+            "proxy_url": "https://proxy.invalid",
+            "proxy_token": "proxy-tok",
+        }
+
+    def start_keepalive(self, token, endpoint):
+        return threading.Event()
+
+    def create_session(self, proxy_url, proxy_token):
+        return "kernel-1"
+
+    def execute_code(
+        self, proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint
+    ):
+        if "__BRIDGE_BOOTSTRAP__" in code:
+            self.bootstraps.append(code)
+            return OK_STDOUT, "", 0
+        if "__BRIDGE_PROBE__" in code:
+            return PROBE_ALIVE, "", 0
+        self.execs.append(code)
+        return OK_STDOUT, "", 0
+
+    def unassign(self, token, endpoint):
+        self.unassigns.append((token, endpoint))
+
+
+class PerLeaseManagerTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.rt = FakeRuntime()
+        self.cfg = el.LeaseConfig(
+            bridge_url="https://colab.example/dl/bridge/deadbeef",
+            bridge_sha256="deadbeef",
+            ttl_s=3600,
+            monitor_interval_s=60,
+            sync_workspace=False,
+            state_file=str(self.base / "colab-lease.json"),
+        )
+        self.mgr = el.LeaseManager(
+            self.store,
+            token_for=lambda slug: TOKEN,
+            relay_token=RELAY_TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=self.rt.execute_code,
+            unassign=self.rt.unassign,
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_active_and_warm_coexist_with_own_names(self):
+        active = self.mgr.create("primary", name="colab-a", role="active", async_=False)
+        warm = self.mgr.create("cozzy1141", name="colab-b", role="warm", async_=False)
+        self.assertEqual(active["status"], "active")
+        self.assertEqual(warm["status"], "active")
+        self.assertEqual(warm["role"], "warm")
+        self.assertEqual(active["name"], "colab-a")
+        # 两个租约的 notebook hash 不同：各占各的 runtime 槽位。
+        hashes = [c[2] for c in self.rt.allocate_calls]
+        self.assertEqual(len(hashes), 2)
+        self.assertNotEqual(hashes[0], hashes[1])
+        # warm 的 bootstrap 脚本里是它自己的 backend 名。
+        self.assertTrue(any("colab-b" in code for code in self.rt.bootstraps))
+        self.assertTrue(any("colab-a" in code for code in self.rt.bootstraps))
+
+    def test_same_name_conflict_and_same_account_conflict(self):
+        self.mgr.create("primary", name="colab-a", async_=False)
+        with self.assertRaises(el.LeaseConflict):
+            self.mgr.create("cozzy1141", name="colab-a", async_=False)
+        with self.assertRaises(el.LeaseConflict):
+            self.mgr.create("primary", name="colab-c", async_=False)
+
+    def test_invalid_role_rejected(self):
+        with self.assertRaises(el.LeaseError):
+            self.mgr.create("primary", name="colab-a", role="bogus", async_=False)
+
+    def test_role_methods(self):
+        rec = self.mgr.create("primary", name="colab-a", async_=False)
+        with self.assertRaises(el.LeaseNotFound):
+            self.mgr.promote("0" * 12)
+        drained = self.mgr.mark_draining(rec["id"])
+        self.assertTrue(drained["draining"])
+        self.assertIsNotNone(drained["draining_since"])
+        cleared = self.mgr.clear_draining(rec["id"])
+        self.assertFalse(cleared["draining"])
+        promoted = self.mgr.promote(rec["id"])
+        self.assertEqual(promoted["role"], "active")
+        self.assertEqual(self.mgr.find_by_name("colab-a")["id"], rec["id"])
+        self.assertIsNone(self.mgr.find_by_name("colab-z"))
+        stopped = self.mgr.stop(rec["id"], async_=False)
+        self.assertEqual(stopped["status"], "stopped")
+        with self.assertRaises(el.LeaseBadState):
+            self.mgr.mark_draining(rec["id"])
+
+    def test_publish_uses_per_lease_backend(self):
+        self.mgr.create("primary", name="colab-a", async_=False)
+        self.mgr.create("cozzy1141", name="colab-b", role="warm", async_=False)
+        doc = json.loads((self.base / "colab-lease.json").read_text())
+        by_backend = {row["backend"]: row for row in doc["leases"]}
+        self.assertEqual(set(by_backend), {"colab-a", "colab-b"})
+        self.assertEqual(by_backend["colab-a"]["role"], "active")
+        self.assertEqual(by_backend["colab-b"]["role"], "warm")
+        self.assertEqual(by_backend["colab-b"]["account"], "cozzy1141")
+
+    def test_release_runtime(self):
+        rec = self.mgr.create("primary", name="colab-a", async_=False)
+        with self.assertRaises(el.LeaseBadState):
+            self.mgr.release_runtime(rec["id"])
+        self.mgr.stop(rec["id"], async_=False)
+        released = self.mgr.release_runtime(rec["id"])
+        self.assertTrue(released["unassigned"])
+        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-test")])
+        # 已释放时幂等，不重复调远端。
+        self.mgr.release_runtime(rec["id"])
+        self.assertEqual(len(self.rt.unassigns), 1)
+
+
+class ProxyHandoffTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.config_path = self.dir / "rotation.json"
+        self.state_path = self.dir / "state" / "rotation.json"
+        self.control_path = self.dir / "state" / "colab-proxy.json"
+        self.status_path = self.dir / "state" / "colab-proxy-status.json"
+        write_config(self.config_path)
+        self.up_a, self.port_a = await self._upstream("A")
+        self.up_b, self.port_b = await self._upstream("B")
+        self.proxy = cp.ColabProxy(
+            "127.0.0.1",
+            0,
+            {
+                "colab-a": cp.Upstream("colab-a", "127.0.0.1", self.port_a),
+                "colab-b": cp.Upstream("colab-b", "127.0.0.1", self.port_b),
+            },
+            self.control_path,
+            self.status_path,
+            default_target="colab-a",
+            poll_s=0.05,
+        )
+        self.port = await self.proxy.start()
+
+    async def asyncTearDown(self) -> None:
+        await self.proxy.stop()
+        for srv in (self.up_a, self.up_b):
+            srv.close()
+            await srv.wait_closed()
+        self.tmp.cleanup()
+
+    async def _upstream(self, label: str):
+        async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            writer.write(label.encode() + b":")
+            await writer.drain()
+            try:
+                while True:
+                    data = await reader.read(1024)
+                    if not data:
+                        break
+                    writer.write(label.encode() + b":" + data)
+                    await writer.drain()
+            except (ConnectionError, asyncio.CancelledError):
+                pass
+            finally:
+                try:
+                    writer.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        srv = await asyncio.start_server(handler, "127.0.0.1", 0)
+        return srv, srv.sockets[0].getsockname()[1]
+
+    async def _wait_status(self, pred, timeout: float = 3.0) -> dict:
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        last = None
+        while loop.time() < end:
+            try:
+                last = json.loads(self.status_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                last = None
+            if last and pred(last):
+                return last
+            await asyncio.sleep(0.02)
+        self.fail(f"status condition not met; last={last}")
+
+    async def test_controller_handoff_routes_new_connections_to_warm(self):
+        # 旧连接先建立，钉在 colab-a。
+        r1, w1 = await asyncio.open_connection("127.0.0.1", self.port)
+        self.assertEqual(await r1.readexactly(2), b"A:")
+        # warm 就绪 → 控制器 tick：MarkDraining + 写 control target=colab-b。
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a", expires_at=NOW + 3500),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = rc.RotationController(
+            mgr,
+            config_path=self.config_path,
+            state_path=self.state_path,
+            proxy_control_path=self.control_path,
+            proxy_status_path=self.status_path,
+            accounts_provider=lambda: account_dicts("primary", "cozzy1141"),
+            now=lambda: NOW,
+        )
+        ctl.tick(NOW)
+        await self._wait_status(lambda d: d.get("generation") == 1)
+        # 旧连接仍走 A。
+        w1.write(b"x")
+        await w1.drain()
+        self.assertEqual(await r1.readexactly(3), b"A:x")
+        # 新连接走 B。
+        r2, w2 = await asyncio.open_connection("127.0.0.1", self.port)
+        self.assertEqual(await r2.readexactly(2), b"B:")
+        w1.close()
+        w2.close()
+        await w1.wait_closed()
+        await w2.wait_closed()
+
+
+if __name__ == "__main__":
+    unittest.main()
