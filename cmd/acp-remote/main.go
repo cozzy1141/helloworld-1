@@ -457,6 +457,8 @@ func ensureMCPTunnel(ctx context.Context, c *client.Client, url, secretPath, wra
 		}
 	}
 	// 不覆盖已有的非 bridge 客户端（例如用户自建的 codeg-mcp）。
+	// 注入面：脚本里只有固定代码；wrapperPath（-mcp-wrapper flag，运维可控）
+	// 两处出现都经 shQuote 转义，含空格/引号/分号也不会被 shell 解析。
 	check := `if [ -f ` + shQuote(wrapperPath) + ` ] && ! grep -q bridge-ws-mcp-client ` +
 		shQuote(wrapperPath) + `; then exit 3; fi`
 	if code, err := c.Exec(ctx, client.ExecReq{
@@ -484,6 +486,9 @@ func ensureMCPTunnel(ctx context.Context, c *client.Client, url, secretPath, wra
 
 // installMCPWrapper 把 bridge-ws-mcp-client 脚本写到远端 path 并 chmod 755。
 // 包装脚本很小（几 KB），直接用 sh + base64 写入，避免依赖 roots 外的 fs/put。
+//
+// 注入面：目录、base64 载荷、目标路径、chmod 目标一律经 shQuote 转义后才
+// 拼进 `sh -c`；base64 字母表本身不含 shell 元字符。禁止直接拼原始路径。
 func installMCPWrapper(ctx context.Context, c *client.Client, wrapperPath string) error {
 	script := mcpbridge.ClientScript()
 	b64 := base64.StdEncoding.EncodeToString(script)
@@ -517,6 +522,9 @@ func chmodRemote(ctx context.Context, c *client.Client, path string, mode os.Fil
 }
 
 // shQuote 生成 POSIX sh 单引号字面量。
+//
+// 注入约定：凡是拼进远端 `sh -c` 脚本的动态值，一律先过 shQuote（或走
+// $1/$@ 位置参数），禁止直接拼原始字符串；调用方须保证这一点。
 func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
@@ -577,6 +585,10 @@ func parseSessionNew(raw []byte) (mode, sid, cwd string, ok bool) {
 // 建好后按父目录的属主 chown（exec 常以 root 跑，目录须归会话用户所有
 // 才能写文件）；chown 失败不影响结果（exec 本身以会话用户跑时，
 // 目录属主本来就是对的）。
+//
+// 注入面：脚本是常量，remoteCwd（session/new 的 cwd，经 path_map 改写，
+// 来自 codeg/用户输入）只以 $1 位置参数传入，从不拼进脚本；
+// mkdir/chown 的参数都加了双引号。
 func ensureRemoteDir(ctx context.Context, c *client.Client, remoteCwd string) error {
 	if c == nil {
 		return fmt.Errorf("no active client")
@@ -1361,12 +1373,17 @@ func ensureArtifacts(ctx context.Context, c *client.Client, manifestPath, adapte
 }
 
 // buildArgv 构造远端命令。敏感环境变量走 0600 文件，避免出现在 argv/进程表；
-// 非敏感变量仍用 /usr/bin/env 前缀，保持旧行为。
+// 非敏感变量走 `sh -c` 的 export 脚本（见 envExportScript）。
+//
+// 注入约定：两条分支的 `sh -c` 脚本都是常量；动态值（env 文件路径、
+// adapter、adapterArgs）一律以 $1/$@ 位置参数传入，禁止拼进脚本正文。
+// env 文件名里的 trace 先经 envFileTrace 收敛，禁止含 "/" 的 trace
+// 让 tar 名穿越出 /tmp/.acp-env。
 func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArgs, envPairs []string,
 	envFile bool, trace string) (argv []string, envPath string, err error) {
 	if envFile && hasSecretEnv(envPairs) {
 		remoteDir := "/tmp/.acp-env"
-		name := "acp-" + trace + ".env"
+		name := "acp-" + envFileTrace(trace) + ".env"
 		payload, rerr := renderEnvFile(envPairs)
 		if rerr != nil {
 			return nil, "", fmt.Errorf("生成远端 env 文件: %w", rerr)
@@ -1381,6 +1398,8 @@ func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArg
 			return nil, "", fmt.Errorf("收紧远端 env 文件权限: %w", err)
 		}
 		// 子 shell source 后执行 adapter；正常退出时删掉 env 文件。
+		// 脚本是常量：envf/adapter/args 都是 $1/$@ 位置参数；env 文件内容
+		// 由 renderEnvFile 生成（键过白名单、值单引号转义、拒绝换行/NUL）。
 		script := `envf="$1"; shift; set -a; . "$envf"; set +a; "$@"; rc=$?; rm -f "$envf"; exit $rc`
 		argv = append(argv, "/bin/sh", "-c", script, "acp-env", envPath, adapter)
 		argv = append(argv, adapterArgs...)
@@ -1388,7 +1407,10 @@ func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArg
 	}
 	// 不用 /usr/bin/env（部分执行端镜像里是 busybox 软链，权限异常时报
 	// `fork/exec /usr/bin/env: permission denied`）；用 /bin/sh export 后 exec。
-	script := envExportScript(envPairs)
+	script, serr := envExportScript(envPairs)
+	if serr != nil {
+		return nil, "", fmt.Errorf("生成远端 env 脚本: %w", serr)
+	}
 	argv = append(argv, "/bin/sh", "-c", script, "acp-env", adapter)
 	argv = append(argv, adapterArgs...)
 	return argv, "", nil
@@ -1396,12 +1418,22 @@ func buildArgv(ctx context.Context, c *client.Client, adapter string, adapterArg
 
 // envExportScript 生成 `export K='V'; ...; exec "$@"` 的 POSIX sh 片段，
 // 让远端只依赖一定存在的 /bin/sh，而不是可能缺失/不可执行的 env。
-func envExportScript(envPairs []string) string {
+//
+// 注入面（本文件唯一的未转义插值点，已修复）：变量名 K 是直接拼进脚本的
+// （export 后不能加引号），旧代码只跳过空键，不校验——-set/-env 键名若含
+// `;`、`$()`、空格等 shell 元字符就会注入。现 K 必须过 envNameRe 白名单
+// （^[A-Za-z_][A-Za-z0-9_]*$），非法键直接报错失败，不静默跳过（静默丢
+// 变量会让远端 adapter 在缺配置的情况下继续跑）。值 V 一律经 shSingleQuote
+// 转义。K 的来源是 -env 键名与 -set K=V（均出自 codeg custom-agent spec，
+// 运维可控），以及 BRIDGE_TRACE_ID/BRIDGE_TASK_ID（常量键）；settings.json
+// 与 0600 env 文件的键在读入时已校验过（loadSettingsEnv/loadEnvFile）。
+// 调用方禁止把未经白名单校验的键拼进这里。
+func envExportScript(envPairs []string) (string, error) {
 	var b strings.Builder
 	for _, kv := range envPairs {
 		k, v, ok := strings.Cut(kv, "=")
-		if !ok || k == "" {
-			continue
+		if !ok || !envNameRe.MatchString(k) {
+			return "", fmt.Errorf("非法环境变量名: %q", k)
 		}
 		b.WriteString("export ")
 		b.WriteString(k)
@@ -1410,14 +1442,41 @@ func envExportScript(envPairs []string) string {
 		b.WriteString("; ")
 	}
 	b.WriteString(`exec "$@"`)
-	return b.String()
+	return b.String(), nil
 }
 
+// envFileTrace 把 trace 收敛成可安全拼进远端文件名的片段：只留
+// [A-Za-z0-9._-]，其余字符折成 '-'；结果为空/"."/".." 时回退到随机 id。
+// trace 来自 -trace flag（运维可控，默认是 8 位 hex）；不收敛时含 "/"
+// 的 trace 会让 PutFile 的 tar 名穿越出 /tmp/.acp-env（远端解包虽有
+// ".." 拦截，仍不在此赌第二道防线）。
+func envFileTrace(trace string) string {
+	var b strings.Builder
+	for _, r := range trace {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	s := b.String()
+	if s == "" || s == "." || s == ".." {
+		return preflight.NewTraceID()
+	}
+	return s
+}
+
+// shSingleQuote 把值安全地放进 POSIX sh 的单引号里（' -> '\”）。
+// 凡是拼进 `sh -c` 脚本的值都须过它；禁止直接拼原始值。
 func shSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // cleanupEnvFile 在会话没有走到子 shell 清理时兜底删除 env 文件。
+//
+// 注入面：脚本是常量 `rm -f -- "$1"`，path 只以 $1 位置参数传入；
+// "--" 防止以 "-" 开头的路径被当成选项。
 func cleanupEnvFile(c *client.Client, path string) {
 	if path == "" {
 		return
