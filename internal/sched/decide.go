@@ -252,12 +252,50 @@ func (m *Manager) rememberAffinity(req Request, backend, runtimeID string, snaps
 
 // decideLocked 是唯一的决策实现；调用方保证 lf 已在锁内（或只读快照）。
 func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, aff Affinity, hasAff bool) Decision {
+	s := newDecideState(m, lf, req, usage, aff, hasAff)
+	if d, ok := s.activeLease(); ok {
+		return d
+	}
+	if d, ok := s.pin(); ok {
+		return d
+	}
+	if d, ok := s.affinity(); ok {
+		return d
+	}
+	return s.fallback()
+}
+
+// decideState 是一次决策的共享状态：各阶段（活跃租约 / pin / affinity /
+// 默认落点）按顺序读它、往 d 里写结果。拆 decideLocked 用，不新增行为。
+type decideState struct {
+	m      *Manager
+	lf     *leasesFile
+	req    Request
+	usage  LocalUsage
+	aff    Affinity
+	hasAff bool
+
+	pol                                Policy
+	now                                time.Time
+	cls                                string
+	localCost, adapterCost, remoteCost int64
+	cliCount, adapterCount             int
+	headroom                           int64
+	localNeed                          int64 // 本地落点要的 headroom（新建：localCost+safety；恢复：resumeCost+resumeSafety）
+	pressureHigh                       bool
+	adapterWhy                         string
+	adapterFits, localFits             bool
+
+	d Decision
+}
+
+// newDecideState 算好各阶段共用的量：成本、名额、余量、闸门、拒绝原因表。
+func newDecideState(m *Manager, lf *leasesFile, req Request, usage LocalUsage, aff Affinity, hasAff bool) *decideState {
 	pol := m.Policy
 	now := req.Now
 	reap(lf, now)
 
 	cls := Class(req.Agent)
-	ap := pol.agentPolicy(req.Agent)
 	localCost := req.EstLocalMB
 	if localCost <= 0 {
 		localCost = pol.localCost(req.Agent)
@@ -280,31 +318,44 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 	}
 	headroom := usage.HeadroomMB(pol.Local.MemReserveMB)
 
-	d := Decision{
+	s := &decideState{
+		m: m, lf: lf, req: req, usage: usage, aff: aff, hasAff: hasAff,
+		pol: pol, now: now, cls: cls,
+		localCost: localCost, adapterCost: adapterCost, remoteCost: remoteCost,
+		cliCount: cliCount, adapterCount: adapterCount, headroom: headroom,
+	}
+	s.d = Decision{
 		LocalHeadroomMB: headroom,
 		LocalCLICount:   cliCount,
 		LocalAdapters:   adapterCount,
 		LocalWorkingMB:  usage.Cgroup.WorkingMB,
 	}
 
-	pressureHigh := pol.Local.PressureFullLimit > 0 &&
+	s.pressureHigh = pol.Local.PressureFullLimit > 0 &&
 		usage.Cgroup.PressureFull10 > pol.Local.PressureFullLimit
 	// 远端会话只在本地加一个 adapter + shim，不需要按完整 CLI 的 safety 预留；
 	// 留 64MB 给 adapter 启动抖动即可，CLI 的大头在执行端。
 	// 2026-11-24 改：adapter 预算只看内存（headroom + PSI 压力），不再看 adapter 个数——
 	// 个数是人为上限，实际每个 acp-remote 只有约 3MB RSS，6 个远端会话就能顶满上限 4。
 	const adapterSafetyMB = 64
-	adapterWhy := adapterBudgetWhy(headroom, adapterCost+adapterSafetyMB,
-		pressureHigh, usage.Cgroup.PressureFull10)
-	adapterFits := adapterWhy == ""
-	localFits := adapterFits &&
+	s.adapterWhy = adapterBudgetWhy(headroom, adapterCost+adapterSafetyMB,
+		s.pressureHigh, usage.Cgroup.PressureFull10)
+	s.adapterFits = s.adapterWhy == ""
+	s.localFits = s.adapterFits &&
 		cliCount < pol.Local.MaxLocalCLI &&
 		headroom >= localCost+pol.Local.SafetyMB
 	if req.Resume {
 		// 恢复会话不新增 adapter，只追加一个 CLI；按内存而不是名额判断，
 		// 否则 codeg 会对被拒的恢复会话反复重试。
-		localFits = adapterFits &&
+		s.localFits = s.adapterFits &&
 			headroom >= pol.Local.ResumeCostMB+pol.Local.ResumeSafetyMB
+	}
+
+	// localNeed 是本地落点要的 headroom：新建按完整 CLI 预算，恢复只按 CLI 增量。
+	// 只用于排队原因的文案——内存不够时要报内存，不能报成“名额已满”。
+	s.localNeed = localCost + pol.Local.SafetyMB
+	if req.Resume {
+		s.localNeed = pol.Local.ResumeCostMB + pol.Local.ResumeSafetyMB
 	}
 
 	// 先把"每个候选为什么不可用"算出来。即使最终能走远端，这份表也会
@@ -312,151 +363,188 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 	// 注意不要写成 req.RemoteCapable && adapterFits：adapterFits 是独立条件，
 	// 提前与运算会把「本机内存连 adapter 都放不下」错报成「没有执行端」，
 	// 排查时会照着错误方向去查 relay/后端（2026-11-22 实战踩到）。
-	d.Rejected = m.rejectReasons(req.Candidates, req.RemoteCapable,
-		remoteCost, adapterFits, adapterWhy, now)
+	s.d.Rejected = m.rejectReasons(req.Candidates, req.RemoteCapable,
+		remoteCost, s.adapterFits, s.adapterWhy, now)
+	return s
+}
 
-	// 1) 活跃租约：同一会话回原处。运行中的进程不能迁移。
-	if l, ok := lf.Leases[req.Key]; ok && pidAlive(l.PID, l.StartTicks) {
+// activeLease 处理阶段 1：活跃租约，同一会话回原处。运行中的进程不能迁移。
+func (s *decideState) activeLease() (Decision, bool) {
+	d, req := &s.d, s.req
+	if l, ok := s.lf.Leases[req.Key]; ok && pidAlive(l.PID, l.StartTicks) {
 		if l.Mode == "local" {
 			d.Mode = DecisionLocal
 			d.Backend = "local"
 			d.Reason = "affinity:local"
-			return d
+			return *d, true
 		}
 		if c, ok := findCandidate(req.Candidates, l.Backend); ok && c.Healthy {
 			d.Mode = DecisionRemote
 			d.Backend = c.Name
 			d.Reason = "affinity:remote"
 			d.Lease = l
-			return d
+			return *d, true
 		}
 		// 远端后端暂时不可用：不悄悄换地方跑，等它重连。
 		if !isLocalPin(req.Pin) {
 			d.Mode = DecisionQueue
 			d.Backend = l.Backend
 			d.Reason = "affinity backend unavailable"
-			return d
+			return *d, true
 		}
 	}
+	return *d, false
+}
 
-	// 2) 硬放置规则。
-	if req.Pin != "" {
-		if isLocalPin(req.Pin) {
-			// 用户明确要求本地：持久 affinity 同时作废，避免将来删掉 pin 后
-			// 又被旧记录拉回执行端。
-			d.ForgetAffinity = true
-			if localFits {
-				d.Mode = DecisionLocal
-				d.Backend = "local"
-				d.Reason = "pin:local"
-				d.Lease = m.newLease(req, cls, "local", "local", localCost, remoteCost, now)
-				return d
-			}
-			// 名额不足，但还没顶到 cgroup 硬上限：直接放行。
-			// 队列只会在超时后 os.Exit(1)，上层（ACP）只看到一个进程退出码，
-			// 而 pin 是用户显式意图，让会话死掉比短暂慢一点更糟。
-			// memory.high 只做节流（慢但不死），memory.max 才会 OOM 杀进程。
-			if pinLocalOverflowAllowed(pol, usage, localCost) {
-				d.Mode = DecisionLocal
-				d.Backend = "local"
-				d.Reason = "pin:local over budget (under max)"
-				d.Lease = m.newLease(req, cls, "local", "local", localCost, remoteCost, now)
-				return d
-			}
-			if len(req.Candidates) == 0 && overflowNoExecutor(pol) {
-				d.Mode = DecisionLocal
-				d.Backend = "local"
-				d.Reason = "pin:local no-executor overflow"
-				d.Lease = m.newLease(req, cls, "local", "local", localCost, remoteCost, now)
-				return d
-			}
-			d.Mode = DecisionQueue
-			d.Reason = "pin:local local full"
-			return d
+// pin 处理阶段 2：硬放置规则。
+func (s *decideState) pin() (Decision, bool) {
+	d, req, pol := &s.d, s.req, s.pol
+	if req.Pin == "" {
+		return *d, false
+	}
+	if isLocalPin(req.Pin) {
+		// 用户明确要求本地：持久 affinity 同时作废，避免将来删掉 pin 后
+		// 又被旧记录拉回执行端。
+		d.ForgetAffinity = true
+		if s.localFits {
+			d.Mode = DecisionLocal
+			d.Backend = "local"
+			d.Reason = "pin:local"
+			d.Lease = s.m.newLease(req, s.cls, "local", "local", s.localCost, s.remoteCost, s.now)
+			return *d, true
 		}
-		if !req.RemoteCapable {
-			// 用户想钉到执行端，但当前 agent 不具备远端运行条件（典型是
-			// claude resume 的 transcript 还没就绪）。宁可明确失败，也不要把
-			// 会话送上去再以 code=1 退出。
-			d.Mode = DecisionFail
-			d.Backend = req.Pin
-			d.Reason = "pin backend: agent cannot run remotely"
-			return d
+		// 名额不足，但还没顶到 cgroup 硬上限：直接放行。
+		// 队列只会在超时后 os.Exit(1)，上层（ACP）只看到一个进程退出码，
+		// 而 pin 是用户显式意图，让会话死掉比短暂慢一点更糟。
+		// memory.high 只做节流（慢但不死），memory.max 才会 OOM 杀进程。
+		if pinLocalOverflowAllowed(pol, s.usage, s.localCost) {
+			d.Mode = DecisionLocal
+			d.Backend = "local"
+			d.Reason = "pin:local over budget (under max)"
+			d.Lease = s.m.newLease(req, s.cls, "local", "local", s.localCost, s.remoteCost, s.now)
+			return *d, true
 		}
-		c, ok := findCandidate(req.Candidates, req.Pin)
-		if ok {
-			fit, why := m.candidateAdmission(c, true, remoteCost, adapterFits, adapterWhy, now)
-			if fit {
-				d.Mode = DecisionRemote
-				d.Backend = c.Name
-				d.Reason = "pin:" + c.Name
-				d.Lease = m.newLease(req, cls, c.Name, "remote", adapterCost, remoteCost, now)
-				return d
-			}
-			d.Rejected = map[string]string{c.Name: why}
+		if len(req.Candidates) == 0 && overflowNoExecutor(pol) {
+			d.Mode = DecisionLocal
+			d.Backend = "local"
+			d.Reason = "pin:local no-executor overflow"
+			d.Lease = s.m.newLease(req, s.cls, "local", "local", s.localCost, s.remoteCost, s.now)
+			return *d, true
 		}
+		d.Mode = DecisionQueue
+		d.Reason = "pin:local local full"
+		return *d, true
+	}
+	if !req.RemoteCapable {
+		// 用户想钉到执行端，但当前 agent 不具备远端运行条件（典型是
+		// claude resume 的 transcript 还没就绪）。宁可明确失败，也不要把
+		// 会话送上去再以 code=1 退出。
 		d.Mode = DecisionFail
 		d.Backend = req.Pin
-		d.Reason = "pin backend unavailable or full"
-		return d
+		d.Reason = "pin backend: agent cannot run remotely"
+		return *d, true
 	}
-
-	// 2.5) 持久 affinity：上次这条会话确实在某个执行端跑过（租约已随 shim
-	// 消失，但执行端上的会话文件/transcript 还在）。它比用户 pin 弱、比默认
-	// 排序强：能回去就回去；后端暂时不可用就先等；后端退役/不具备能力则忘掉。
-	if hasAff && !req.IgnoreAffinity && isSessionKey(req.Key) && aff.Backend != "" && !isLocalPin(aff.Backend) {
-		c, found := findCandidate(req.Candidates, aff.Backend)
-		// Colab 的上下文绑在具体 runtime 上：租约换代后旧会话文件可能已经不
-		// 在了，继续按 backend 名接续会把空上下文喂给 agent。这里直接忘掉，
-		// 回默认选路（通常还是同一个后端，只是按全新会话处理）。
-		staleRuntime := false
-		if found && c.IsColab() && pol.Colab.AffinityByLease() &&
-			aff.RuntimeID != "" && c.RuntimeID != "" && aff.RuntimeID != c.RuntimeID {
-			d.ForgetAffinity = true
-			staleRuntime = true
+	c, ok := findCandidate(req.Candidates, req.Pin)
+	if ok {
+		fit, why := s.m.candidateAdmission(c, true, s.remoteCost, s.adapterFits, s.adapterWhy, s.now)
+		if fit {
+			d.Mode = DecisionRemote
+			d.Backend = c.Name
+			d.Reason = "pin:" + c.Name
+			d.Lease = s.m.newLease(req, s.cls, c.Name, "remote", s.adapterCost, s.remoteCost, s.now)
+			return *d, true
 		}
-		if !staleRuntime {
-			switch {
-			case !found && req.ConfiguredBackends != nil && !containsString(req.ConfiguredBackends, aff.Backend):
-				// 后端已从 backends.json 移除（ConfiguredBackends 为空也表示没有远端）：
-				// 记录失效，回默认选路。nil 表示调用方没提供配置，按“暂时离线”处理。
-				d.ForgetAffinity = true
-			case !found:
-				// 仍配置着，但现在没有候选（执行端离线/正在重连）：等它，不悄悄换地方。
-				if req.RemoteCapable {
-					d.Mode = DecisionQueue
-					d.Backend = aff.Backend
-					d.Reason = "affinity:backend offline"
-					return d
-				}
-			case !c.CanSession || !c.CanAgent:
-				// 这个后端永远跑不了该 agent（能力声明变了）：忘掉。
-				d.ForgetAffinity = true
-			case !req.RemoteCapable:
-				// 当前不能远端（例如 claude transcript 还没就绪）：回默认本地。
-			case !m.fitForAffinity(c, remoteCost, adapterFits, now):
-				// 暂时没容量/链路不健康：等一下，不要因为一次抖动把上下文拉回本地。
+		d.Rejected = map[string]string{c.Name: why}
+	}
+	d.Mode = DecisionFail
+	d.Backend = req.Pin
+	d.Reason = "pin backend unavailable or full"
+	return *d, true
+}
+
+// affinity 处理阶段 2.5：持久 affinity。上次这条会话确实在某个执行端跑过
+// （租约已随 shim 消失，但执行端上的会话文件/transcript 还在）。它比用户
+// pin 弱、比默认排序强：能回去就回去；后端暂时不可用就先等；后端退役/
+// 不具备能力则忘掉。
+func (s *decideState) affinity() (Decision, bool) {
+	d, req, pol, aff := &s.d, s.req, s.pol, s.aff
+	if !s.hasAff || req.IgnoreAffinity || !isSessionKey(req.Key) || aff.Backend == "" || isLocalPin(aff.Backend) {
+		return *d, false
+	}
+	c, found := findCandidate(req.Candidates, aff.Backend)
+	// Colab 的上下文绑在具体 runtime 上：租约换代后旧会话文件可能已经不
+	// 在了，继续按 backend 名接续会把空上下文喂给 agent。这里直接忘掉，
+	// 回默认选路（通常还是同一个后端，只是按全新会话处理）。
+	staleRuntime := false
+	if found && c.IsColab() && pol.Colab.AffinityByLease() &&
+		aff.RuntimeID != "" && c.RuntimeID != "" && aff.RuntimeID != c.RuntimeID {
+		d.ForgetAffinity = true
+		staleRuntime = true
+	}
+	if !staleRuntime {
+		switch {
+		case !found && req.ConfiguredBackends != nil && !containsString(req.ConfiguredBackends, aff.Backend):
+			// 后端已从 backends.json 移除（ConfiguredBackends 为空也表示没有远端）：
+			// 记录失效，回默认选路。nil 表示调用方没提供配置，按“暂时离线”处理。
+			d.ForgetAffinity = true
+		case !found:
+			// 仍配置着，但现在没有候选（执行端离线/正在重连）：等它，不悄悄换地方。
+			if req.RemoteCapable {
 				d.Mode = DecisionQueue
 				d.Backend = aff.Backend
-				d.Reason = "affinity:backend busy"
-				return d
-			default:
-				d.Mode = DecisionRemote
-				d.Backend = c.Name
-				d.Reason = "affinity:remote"
-				// 必须写一条当前进程的租约：否则 countLiveLeases 会少算一个 adapter，
-				// 观测里的 adapter 数和排队原因都会对不上。
-				d.Lease = m.newLease(req, cls, c.Name, "remote", adapterCost, remoteCost, now)
-				return d
+				d.Reason = "affinity:backend offline"
+				return *d, true
 			}
+		case !c.CanSession || !c.CanAgent:
+			// 这个后端永远跑不了该 agent（能力声明变了）：忘掉。
+			d.ForgetAffinity = true
+		case !req.RemoteCapable:
+			// 当前不能远端（例如 claude transcript 还没就绪）：回默认本地。
+		case !s.m.fitForAffinity(c, s.remoteCost, s.adapterFits, s.now):
+			// 暂时没容量/链路不健康：等一下，不要因为一次抖动把上下文拉回本地。
+			d.Mode = DecisionQueue
+			d.Backend = aff.Backend
+			d.Reason = "affinity:backend busy"
+			return *d, true
+		default:
+			d.Mode = DecisionRemote
+			d.Backend = c.Name
+			d.Reason = "affinity:remote"
+			// 必须写一条当前进程的租约：否则 countLiveLeases 会少算一个 adapter，
+			// 观测里的 adapter 数和排队原因都会对不上。
+			d.Lease = s.m.newLease(req, s.cls, c.Name, "remote", s.adapterCost, s.remoteCost, s.now)
+			return *d, true
 		}
 	}
+	return *d, false
+}
 
-	// 3) agent 默认落点。
-	ordered := m.rankCandidates(req.Candidates, req.RemoteCapable, remoteCost,
-		adapterFits, adapterWhy, now)
+// queued 是 remote-first 与 local-first 两个分支共用的排队结论：用同一个
+// queueReason 把真实闸门（内存余量 / PSI 压力 / 执行端不可用）写出来，
+// 而不是只有一句 "no backend fits"。
+func (s *decideState) queued() Decision {
+	s.d.Mode = DecisionQueue
+	s.d.Reason = queueReason(s.cls, s.pol, localGate{
+		CliCount:       s.cliCount,
+		HeadroomMB:     s.headroom,
+		AdapterCostMB:  s.adapterCost,
+		PressureFull10: s.usage.Cgroup.PressureFull10,
+		PressureHigh:   s.pressureHigh,
+		AdapterFits:    s.adapterFits,
+		LocalNeedMB:    s.localNeed,
+		LocalFits:      s.localFits,
+	}, s.req.Candidates, s.d.Rejected)
+	return s.d
+}
+
+// fallback 处理阶段 3：agent 默认落点。
+func (s *decideState) fallback() Decision {
+	d, req, pol := &s.d, s.req, s.pol
+	ordered := s.m.rankCandidates(req.Candidates, req.RemoteCapable, s.remoteCost,
+		s.adapterFits, s.adapterWhy, s.now)
 	d.Ordered = names(ordered)
 
+	ap := pol.agentPolicy(req.Agent)
 	switch ap.Home {
 	case "remote":
 		if len(ordered) > 0 {
@@ -464,72 +552,52 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 			d.Mode = DecisionRemote
 			d.Backend = c.Name
 			d.Reason = "remote_first"
-			d.Lease = m.newLease(req, cls, c.Name, "remote", adapterCost, remoteCost, now)
-			return d
+			d.Lease = s.m.newLease(req, s.cls, c.Name, "remote", s.adapterCost, s.remoteCost, s.now)
+			return *d
 		}
-		if localFits {
+		if s.localFits {
 			d.Mode = DecisionLocal
 			d.Backend = "local"
 			d.Reason = "remote_first local fallback"
-			d.Lease = m.newLease(req, cls, "local", "local", localCost, remoteCost, now)
-			return d
+			d.Lease = s.m.newLease(req, s.cls, "local", "local", s.localCost, s.remoteCost, s.now)
+			return *d
 		}
 		if len(req.Candidates) == 0 && overflowNoExecutor(pol) {
 			d.Mode = DecisionLocal
 			d.Backend = "local"
 			d.Reason = "no executor overflow"
-			d.Lease = m.newLease(req, cls, "local", "local", localCost, remoteCost, now)
-			return d
+			d.Lease = s.m.newLease(req, s.cls, "local", "local", s.localCost, s.remoteCost, s.now)
+			return *d
 		}
 		// 原来这里只有 "no backend fits"。2026-11-23 事故里本机 headroom=0MB、
 		// adapters=6/8，日志却写"没有后端可用"，排查方向直接被带偏到 relay/执行端。
 		// 与下面 local 分支用同一个 queueReason，把真实闸门写出来。
-		d.Mode = DecisionQueue
-		d.Reason = queueReason(cls, pol, localGate{
-			CliCount:       cliCount,
-			HeadroomMB:     headroom,
-			AdapterCostMB:  adapterCost,
-			PressureFull10: usage.Cgroup.PressureFull10,
-			PressureHigh:   pressureHigh,
-			AdapterFits:    adapterFits,
-			LocalFits:      localFits,
-		}, req.Candidates, d.Rejected)
-		return d
+		return s.queued()
 
 	default: // local
-		if localFits {
+		if s.localFits {
 			d.Mode = DecisionLocal
 			d.Backend = "local"
 			d.Reason = "local_first"
-			d.Lease = m.newLease(req, cls, "local", "local", localCost, remoteCost, now)
-			return d
+			d.Lease = s.m.newLease(req, s.cls, "local", "local", s.localCost, s.remoteCost, s.now)
+			return *d
 		}
 		if ap.Spill == "remote" && len(ordered) > 0 {
 			c := ordered[0]
 			d.Mode = DecisionRemote
 			d.Backend = c.Name
 			d.Reason = "local full, spill remote"
-			d.Lease = m.newLease(req, cls, c.Name, "remote", adapterCost, remoteCost, now)
-			return d
+			d.Lease = s.m.newLease(req, s.cls, c.Name, "remote", s.adapterCost, s.remoteCost, s.now)
+			return *d
 		}
 		if len(req.Candidates) == 0 && overflowNoExecutor(pol) {
 			d.Mode = DecisionLocal
 			d.Backend = "local"
 			d.Reason = "no executor overflow"
-			d.Lease = m.newLease(req, cls, "local", "local", localCost, remoteCost, now)
-			return d
+			d.Lease = s.m.newLease(req, s.cls, "local", "local", s.localCost, s.remoteCost, s.now)
+			return *d
 		}
-		d.Mode = DecisionQueue
-		d.Reason = queueReason(cls, pol, localGate{
-			CliCount:       cliCount,
-			HeadroomMB:     headroom,
-			AdapterCostMB:  adapterCost,
-			PressureFull10: usage.Cgroup.PressureFull10,
-			PressureHigh:   pressureHigh,
-			AdapterFits:    adapterFits,
-			LocalFits:      localFits,
-		}, req.Candidates, d.Rejected)
-		return d
+		return s.queued()
 	}
 }
 
@@ -540,6 +608,7 @@ type localGate struct {
 	CliCount       int
 	HeadroomMB     int64
 	AdapterCostMB  int64
+	LocalNeedMB    int64
 	PressureFull10 float64
 	PressureHigh   bool
 	AdapterFits    bool
@@ -564,6 +633,9 @@ func queueReason(cls string, pol Policy, g localGate, cands []Candidate, rejecte
 	} else if !g.AdapterFits && g.HeadroomMB < g.AdapterCostMB+64 {
 		fmt.Fprintf(&b, "（本机内存余量不足：adapter 需 %dMB+64MB，只剩 %dMB）",
 			g.AdapterCostMB, g.HeadroomMB)
+	} else if !g.LocalFits && g.HeadroomMB < g.LocalNeedMB {
+		fmt.Fprintf(&b, "（本机内存余量不足：本地 %s 需 %dMB，只剩 %dMB）",
+			cls, g.LocalNeedMB, g.HeadroomMB)
 	} else if !g.LocalFits && pol.Local.MaxLocalCLI > 0 {
 		fmt.Fprintf(&b, "（本地 %s 名额 %d/%d 已满，余量 %dMB）",
 			cls, g.CliCount, pol.Local.MaxLocalCLI, g.HeadroomMB)

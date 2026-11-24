@@ -600,6 +600,20 @@ func TestQueueReasonNamesRealCause(t *testing.T) {
 	if !strings.Contains(d3.Reason, "agent") || !strings.Contains(d3.Reason, "unhealthy") {
 		t.Fatalf("排队原因应点名后端：%s", d3.Reason)
 	}
+
+	// D) 本地 CLI 数没满、只是内存不够：必须报余量，不能报成“名额 0/1 已满”。
+	// 候选后端用不健康的（默认策略下 claude 会溢出到健康的远端，就走不到排队原因）。
+	m4, _ := newTestManager(t, p, testUsage(500, 400, 0, 0))
+	d4, err := m4.Decide(Request{Key: "cwd:/d", Agent: "claude", RemoteCapable: true, Candidates: cands2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d4.Mode != DecisionQueue || !strings.Contains(d4.Reason, "余量不足") || !strings.Contains(d4.Reason, "需 650MB") {
+		t.Fatalf("内存不够应排队并报余量：mode=%s reason=%s", d4.Mode, d4.Reason)
+	}
+	if strings.Contains(d4.Reason, "名额") {
+		t.Fatalf("内存不够不能报成名额已满：%s", d4.Reason)
+	}
 }
 
 // TestRememberBackendAcceptsCwdKey：claude 新会话启动前没有 sid，
@@ -624,5 +638,29 @@ func TestRememberBackendAcceptsCwdKey(t *testing.T) {
 	}
 	if _, ok := m.RecordedBackend("cwd:/work/b"); ok {
 		t.Fatal("local 不应写入亲和")
+	}
+}
+
+func TestDecideStateQueuedReason(t *testing.T) {
+	// 拆分后 remote-first / local-first 共用的排队结论：余量不足时原因里
+	// 必须带 adapter 需量与剩余量，且远端候选的拒绝原因要单独措辞。
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 2))
+	s := &decideState{
+		m: m, pol: p, cls: "claude",
+		cliCount: 1, headroom: 100, adapterCost: 120,
+		adapterFits: false, localFits: false,
+		req: Request{Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}},
+	}
+	s.d.Rejected = map[string]string{"agent": "local adapter budget: headroom 100MB < need 184MB"}
+	d := s.queued()
+	if d.Mode != DecisionQueue {
+		t.Fatalf("mode 应为 queue，实际 %s", d.Mode)
+	}
+	if !strings.Contains(d.Reason, "余量不足") || !strings.Contains(d.Reason, "只剩 100MB") {
+		t.Fatalf("排队原因应写明余量不足与数字，实际 %q", d.Reason)
+	}
+	if !strings.Contains(d.Reason, "远端 agent 同样进不去") {
+		t.Fatalf("adapter 预算不足时不应写成“执行端不可用”，实际 %q", d.Reason)
 	}
 }
