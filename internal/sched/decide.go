@@ -291,9 +291,11 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 		usage.Cgroup.PressureFull10 > pol.Local.PressureFullLimit
 	// 远端会话只在本地加一个 adapter + shim，不需要按完整 CLI 的 safety 预留；
 	// 留 64MB 给 adapter 启动抖动即可，CLI 的大头在执行端。
+	// 2026-11-24 改：adapter 预算只看内存（headroom + PSI 压力），不再看 adapter 个数——
+	// 个数是人为上限，实际每个 acp-remote 只有约 3MB RSS，6 个远端会话就能顶满上限 4。
 	const adapterSafetyMB = 64
-	adapterWhy := adapterBudgetWhy(adapterCount, pol.Local.MaxLocalAdapters,
-		headroom, adapterCost+adapterSafetyMB, pressureHigh, usage.Cgroup.PressureFull10)
+	adapterWhy := adapterBudgetWhy(headroom, adapterCost+adapterSafetyMB,
+		pressureHigh, usage.Cgroup.PressureFull10)
 	adapterFits := adapterWhy == ""
 	localFits := adapterFits &&
 		cliCount < pol.Local.MaxLocalCLI &&
@@ -443,7 +445,7 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 				d.Backend = c.Name
 				d.Reason = "affinity:remote"
 				// 必须写一条当前进程的租约：否则 countLiveLeases 会少算一个 adapter，
-				// 并发起来的第二个 shim 可能越过本地名额。
+				// 观测里的 adapter 数和排队原因都会对不上。
 				d.Lease = m.newLease(req, cls, c.Name, "remote", adapterCost, remoteCost, now)
 				return d
 			}
@@ -485,7 +487,6 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 		d.Mode = DecisionQueue
 		d.Reason = queueReason(cls, pol, localGate{
 			CliCount:       cliCount,
-			AdapterCount:   adapterCount,
 			HeadroomMB:     headroom,
 			AdapterCostMB:  adapterCost,
 			PressureFull10: usage.Cgroup.PressureFull10,
@@ -521,7 +522,6 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 		d.Mode = DecisionQueue
 		d.Reason = queueReason(cls, pol, localGate{
 			CliCount:       cliCount,
-			AdapterCount:   adapterCount,
 			HeadroomMB:     headroom,
 			AdapterCostMB:  adapterCost,
 			PressureFull10: usage.Cgroup.PressureFull10,
@@ -533,10 +533,11 @@ func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, af
 	}
 }
 
-// localGate 是"本地能不能跑"的四个闸门，queueReason 用它写清楚卡在哪。
+// localGate 是"本地能不能跑"的闸门，queueReason 用它写清楚卡在哪。
+// 2026-11-24 改：只剩内存两项（余量、PSI 压力）；adapter 个数不再是闸门，
+// 只留在 Decision.LocalAdapters 里作观测。
 type localGate struct {
 	CliCount       int
-	AdapterCount   int
 	HeadroomMB     int64
 	AdapterCostMB  int64
 	PressureFull10 float64
@@ -548,8 +549,7 @@ type localGate struct {
 // queueReason 把「排队」的真实原因写清楚。
 //
 // 原来只有一句 "local full, no spill"，实际可能来自四种完全不同的处境：
-//   - 本地名额满（结束一个本地会话就能跑）
-//   - 本机内存余量不够放 adapter（先看谁在吃内存，跟名额无关）
+//   - 本机内存余量不够放 adapter（先看谁在吃内存）
 //   - 本机内存压力（PSI）过高，余量够也不该再塞一个（等压力下来）
 //   - 没有可用的执行端（查 relay/token/执行端，而不是查本机）
 //
@@ -564,8 +564,6 @@ func queueReason(cls string, pol Policy, g localGate, cands []Candidate, rejecte
 	} else if !g.AdapterFits && g.HeadroomMB < g.AdapterCostMB+64 {
 		fmt.Fprintf(&b, "（本机内存余量不足：adapter 需 %dMB+64MB，只剩 %dMB）",
 			g.AdapterCostMB, g.HeadroomMB)
-	} else if !g.AdapterFits {
-		fmt.Fprintf(&b, "（本地 adapter 数 %d 已达上限 %d）", g.AdapterCount, pol.Local.MaxLocalAdapters)
 	} else if !g.LocalFits && pol.Local.MaxLocalCLI > 0 {
 		fmt.Fprintf(&b, "（本地 %s 名额 %d/%d 已满，余量 %dMB）",
 			cls, g.CliCount, pol.Local.MaxLocalCLI, g.HeadroomMB)
@@ -742,18 +740,14 @@ const adapterBudgetPrefix = "local adapter budget"
 
 // adapterBudgetWhy 说明"本机连一个 adapter 都摆不下"的具体原因；返回空串表示放得下。
 //
-// 这里原来只有一个 bool，拒绝原因一律写成 "local adapter budget"。三个完全不同的
-// 处境（PSI 压力过高 / adapter 名额满 / 内存余量不够）共用一句话，排查时只能靠猜：
-// 2026-11-23 事故里就被它带偏，先怀疑 relay 和执行端，实际上是本机内存。
+// 只看内存：余量不足，或 PSI 压力过高。adapter 个数不再是拒绝原因——
+// 2026-11-24 事故里 6 个远端会话（每个 acp-remote 实际 RSS 约 3MB）就把
+// max_local_adapters=4 顶满，内置会话被堵死，但 headroom 仍有 423MB。
 // 原因串会进日志、面板和 `bridge sched why`，所以带上数字。
-func adapterBudgetWhy(adapterCount, maxAdapters int, headroomMB, needMB int64,
-	pressureHigh bool, pressureFull10 float64) string {
+func adapterBudgetWhy(headroomMB, needMB int64, pressureHigh bool, pressureFull10 float64) string {
 	var parts []string
 	if pressureHigh {
 		parts = append(parts, fmt.Sprintf("PSI full10 %.1f", pressureFull10))
-	}
-	if maxAdapters > 0 && adapterCount >= maxAdapters {
-		parts = append(parts, fmt.Sprintf("adapters %d/%d", adapterCount, maxAdapters))
 	}
 	if headroomMB < needMB {
 		parts = append(parts, fmt.Sprintf("headroom %dMB < need %dMB", headroomMB, needMB))

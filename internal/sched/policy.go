@@ -44,7 +44,8 @@ type LocalPolicy struct {
 	SafetyMB int64 `json:"safety_mb"`
 	// MaxLocalCLI 是本地 agent CLI 名额（“本地只留一个”）。
 	MaxLocalCLI int `json:"max_local_cli"`
-	// MaxLocalAdapters 是本地 node adapter 名额。远端会话也占一个。
+	// MaxLocalAdapters 已废弃：2026-11-24 起 adapter 预算只看内存（headroom + PSI），
+	// 不再按个数限制。字段保留只为兼容旧配置文件；adapter 个数仍会统计进观测。
 	MaxLocalAdapters int `json:"max_local_adapters"`
 	// AgentCostMB 是 agent 本地 CLI 的预算（含 CLI 自身）。
 	AgentCostMB map[string]int64 `json:"agent_cost_mb"`

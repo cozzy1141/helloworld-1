@@ -169,8 +169,8 @@ func printSchedStatus(policy sched.Policy, mgr *sched.Manager) {
 	fmt.Printf("pressure:    some10=%.2f%% full10=%.2f%%\n", cg.PressureSome10, cg.PressureFull10)
 	fmt.Printf("host:        mem_avail=%dMB load1=%.2f cpu=%d\n", u.MemAvailMB, u.Load1, u.CPU)
 	fmt.Printf("local procs: agents=%d(%dMB) adapters=%d(%dMB)\n", u.CLICount, u.CLIMB, u.AdapterCount, u.AdapterMB)
-	fmt.Printf("budget:      max_local_cli=%d max_local_adapters=%d reserve=%dMB safety=%dMB\n",
-		policy.Local.MaxLocalCLI, policy.Local.MaxLocalAdapters, policy.Local.MemReserveMB, policy.Local.SafetyMB)
+	fmt.Printf("budget:      max_local_cli=%d reserve=%dMB safety=%dMB adapter_cap=memory-only (max_local_adapters=%d ignored)\n",
+		policy.Local.MaxLocalCLI, policy.Local.MemReserveMB, policy.Local.SafetyMB, policy.Local.MaxLocalAdapters)
 	fmt.Printf("agents:      ")
 	keys := make([]string, 0, len(policy.Agents))
 	for k := range policy.Agents {

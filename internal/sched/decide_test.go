@@ -243,17 +243,41 @@ func TestDecideRemoteCandidateNeedsCgroupHeadroom(t *testing.T) {
 	}
 }
 
-func TestDecideAdapterCapBlocksRemote(t *testing.T) {
+func TestDecideAdapterCountDoesNotBlock(t *testing.T) {
+	// 2026-11-24 改：adapter 预算只看内存，不再按个数限制。
+	// 8 个 adapter、余量充足时不应排队——11-24 事故里 6 个远端会话
+	// （每个 acp-remote 实际 RSS 约 3MB）就把上限 4 顶满，堵死了内置会话。
 	p := testPolicy()
 	p.Local.MaxLocalAdapters = 2
-	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 2))
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 8))
 	d, err := m.Decide(Request{Key: "sid:i", Agent: "claude", RemoteCapable: true,
 		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Mode != DecisionQueue {
-		t.Fatalf("adapter 满时不应再开远端会话，mode=%s reason=%s", d.Mode, d.Reason)
+	if d.Mode != DecisionLocal {
+		t.Fatalf("adapter 再多、内存够就应本地跑，mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if d.LocalAdapters != 8 {
+		t.Fatalf("adapter 数应如实观测到，adapters=%d", d.LocalAdapters)
+	}
+}
+
+func TestDecideAdapterHeadroomBlocksRemote(t *testing.T) {
+	// 余量不够放 adapter 时仍应排队，且原因里要带余量数字。
+	p := testPolicy()
+	p.Local.MaxLocalAdapters = 2
+	m, _ := newTestManager(t, p, testUsage(100, 1200, 0, 8))
+	d, err := m.Decide(Request{Key: "sid:i2", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue || !strings.Contains(d.Reason, "余量不足") {
+		t.Fatalf("余量不足应排队并报余量：mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if why := d.Rejected["agent"]; !strings.HasPrefix(why, "local adapter budget") || !strings.Contains(why, "headroom 100MB") {
+		t.Fatalf("拒绝原因应为 adapter 预算并带余量数字，实际 %q", why)
 	}
 }
 
