@@ -50,9 +50,10 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import config  # noqa: E402
 from cred import PASS_ENV, VERSION, Vault, VaultError  # noqa: E402
 
-DEFAULT_REMOTE = "colab-lab-backup:vault"
+DEFAULT_REMOTE = config.DEFAULT_BACKUP_REMOTE
 STATE_VERSION = 1
 #: 凭证库应该很小；超过这个尺寸多半是拿错文件了。
 MAX_VAULT_BYTES = 16 * 1024 * 1024
@@ -68,11 +69,11 @@ class BackupError(Exception):
 # ── 路径 ────────────────────────────────────────────────────────────────────
 
 def _config_dir() -> Path:
-    return Path(os.environ.get("COLAB_LAB_CONFIG") or (Path.home() / ".config" / "colab-lab"))
+    return config.config_dir()
 
 
 def _state_dir() -> Path:
-    return Path(os.environ.get("COLAB_LAB_STATE") or (Path.home() / ".local" / "state" / "colab-lab"))
+    return config.state_dir()
 
 
 def default_vault_path() -> Path:
@@ -557,9 +558,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="凭证库异地备份 / 恢复（rclone）")
     ap.add_argument("--vault", default=None, help=f"本地仓库（默认 {default_vault_path()}）")
     ap.add_argument("--key-file", default=None, help=f"密钥文件（恢复校验用，默认 {default_key_path()}）")
-    ap.add_argument("--remote", default=os.environ.get("COLAB_LAB_BACKUP_REMOTE") or DEFAULT_REMOTE,
+    ap.add_argument("--remote", default=config.backup_remote(),
                     help=f"rclone remote（默认 {DEFAULT_REMOTE}）")
-    ap.add_argument("--rclone", default=os.environ.get("RCLONE_BIN") or "rclone")
+    ap.add_argument("--rclone", default=config.rclone_bin())
     ap.add_argument("--config", default=None, help="rclone 配置文件（必须 0600）")
     ap.add_argument("--state-file", default=None,
                     help=f"备份状态文件（默认 {default_state_path()}）")

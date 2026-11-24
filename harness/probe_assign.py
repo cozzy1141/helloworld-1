@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import urllib.error
 import urllib.parse
@@ -33,6 +32,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
+
+import config
 
 #: `/tun/m/*` 只挂在**网页前端主机**上。这条是实测结论，不是猜的：
 #:   带假 token 打 colab.research.google.com/tun/m/assignments -> 401（说明路由存在、只是没过鉴权）
@@ -102,8 +103,9 @@ def classify(status: int | None, body: str, has_assignment: bool) -> tuple[str, 
 def load_token(args: argparse.Namespace) -> str | None:
     if args.token:
         return args.token
-    if os.environ.get("COLAB_TOKEN"):
-        return os.environ["COLAB_TOKEN"]
+    token = config.colab_token()
+    if token:
+        return token
     # 优先凭证库：明文 token.json 只是历史遗留，doctor 会提醒删掉
     try:
         import colab_auth

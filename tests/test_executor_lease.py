@@ -7,13 +7,16 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
@@ -830,6 +833,48 @@ class LeaseManagerTest(unittest.TestCase):
     def test_bootstrap_rejects_bad_lease_name(self):
         with self.assertRaises(ValueError):
             el.build_bootstrap(el.LeaseConfig(name="bad name"), RELAY_TOKEN)
+
+
+class ProbeEnvTest(unittest.TestCase):
+    """COLAB_LEASE_PROBE_* 环境变量在 import 时读入常量（config.py 接线）。
+
+    用 importlib.reload 验证：改 env 后重载，LeaseConfig 的默认值跟着变；
+    非法值 / degraded > fail_limit 在重载时即抛 ValueError。
+    """
+
+    def _reload(self, env):
+        with mock.patch.dict(os.environ, env):
+            return importlib.reload(el)
+
+    def test_probe_params_from_env(self):
+        env = {"COLAB_LEASE_PROBE_INTERVAL_S": "5",
+               "COLAB_LEASE_PROBE_FAIL_LIMIT": "2",
+               "COLAB_LEASE_PROBE_DEGRADED_AT": "1",
+               "COLAB_LEASE_PROBE_TIMEOUT_S": "10"}
+        try:
+            reloaded = self._reload(env)
+            self.assertEqual(reloaded.PROBE_INTERVAL_S, 5.0)
+            self.assertEqual(reloaded.PROBE_FAIL_LIMIT, 2)
+            self.assertEqual(reloaded.PROBE_DEGRADED_AT, 1)
+            self.assertEqual(reloaded.PROBE_TIMEOUT_S, 10)
+            # LeaseConfig 的默认值跟着常量走。
+            self.assertEqual(reloaded.LeaseConfig().probe_interval_s, 5.0)
+            self.assertEqual(reloaded.LeaseConfig().probe_fail_limit, 2)
+        finally:
+            importlib.reload(el)
+        self.assertEqual(el.PROBE_INTERVAL_S, 60.0)
+        self.assertEqual(el.PROBE_FAIL_LIMIT, 4)
+
+    def test_probe_invalid_value_fails_fast(self):
+        with self.assertRaises(ValueError):
+            self._reload({"COLAB_LEASE_PROBE_FAIL_LIMIT": "abc"})
+        importlib.reload(el)
+
+    def test_probe_degraded_above_fail_limit_fails(self):
+        with self.assertRaisesRegex(ValueError, "不能大于"):
+            self._reload({"COLAB_LEASE_PROBE_FAIL_LIMIT": "2",
+                          "COLAB_LEASE_PROBE_DEGRADED_AT": "3"})
+        importlib.reload(el)
 
 
 if __name__ == "__main__":

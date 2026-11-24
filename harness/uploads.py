@@ -24,13 +24,14 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+import config
+
 MAX_UPLOAD_BYTES = 128 * 1024
 MAX_UPLOAD_BYTES_HARD = 1024 * 1024
 ALLOWED_UPLOAD_EXTS = {".py"}
 UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 UPLOAD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-DEFAULT_ROOT = Path(os.environ.get("COLAB_LAB_CONFIG")
-                    or (Path.home() / ".config" / "colab-lab")) / "uploads"
+DEFAULT_ROOT = config.config_dir() / "uploads"
 
 
 class UploadError(ValueError):

@@ -45,6 +45,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import colab_auth  # noqa: E402
+import config  # noqa: E402
 import logging_setup  # noqa: E402
 
 RELAY_LISTEN = "127.0.0.1:18881"
@@ -480,9 +481,9 @@ def main(argv=None) -> int:
     ap.add_argument("--config", default="/home/collin/.config/bridge/backends.json")
     ap.add_argument("--max-jobs", type=int, default=2)
     ap.add_argument("--once", action="store_true", help="挂上后打印状态退出（保留 runtime）")
-    ap.add_argument("--log-dir", default=os.environ.get("COLAB_LAB_LOG_DIR") or None,
+    ap.add_argument("--log-dir", default=config.log_dir(),
                     help=f"结构化日志目录（默认 {logging_setup.default_log_dir()}）")
-    ap.add_argument("--log-level", default=os.environ.get("COLAB_LAB_LOG_LEVEL")
+    ap.add_argument("--log-level", default=config.log_level_name()
                     or logging_setup.DEFAULT_LEVEL, help="日志级别（默认 INFO）")
     ap.add_argument("--log-no-console", action="store_true",
                     help="不往 stderr 打日志（后台守护用）")

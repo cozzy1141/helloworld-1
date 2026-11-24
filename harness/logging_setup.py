@@ -47,6 +47,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import config
+
 VERSION = 1
 DEFAULT_LEVEL = "INFO"
 DEFAULT_MAX_BYTES = 10 * 1024**2
@@ -253,13 +255,10 @@ class _SecureRotatingFileHandler(logging.handlers.RotatingFileHandler):
 # ── 配置 ────────────────────────────────────────────────────────────────────
 
 def default_log_dir() -> Path:
-    env = os.environ.get("COLAB_LAB_LOG_DIR")
-    if env:
-        return Path(env).expanduser()
-    state = os.environ.get("COLAB_LAB_STATE")
-    if state:
-        return Path(state).expanduser() / "logs"
-    return Path.home() / ".local" / "state" / "colab-lab" / "logs"
+    d = config.log_dir()
+    if d:
+        return d
+    return config.state_dir() / "logs"
 
 
 def _safe_component(component: str) -> str:
@@ -274,13 +273,6 @@ def get_logger(component: str = "app") -> logging.Logger:
         base._colab_lab_null_handler = True  # type: ignore[attr-defined]
         base.propagate = False
     return logging.getLogger(f"colab_lab.{component}")
-
-
-def _env_bool(name: str) -> bool | None:
-    raw = os.environ.get(name)
-    if raw is None:
-        return None
-    return raw.strip().lower() not in ("0", "false", "no", "off", "")
 
 
 def configure(
@@ -301,19 +293,19 @@ def configure(
     except OSError:
         pass
 
-    level_name = (level or os.environ.get("COLAB_LAB_LOG_LEVEL") or DEFAULT_LEVEL).upper()
+    level_name = (level or config.log_level_name() or DEFAULT_LEVEL).upper()
     level_name = LEVEL_ALIASES.get(level_name, level_name)
     if level_name not in LEVELS:
         raise ValueError(f"未知日志级别：{level_name}（可用：{'/'.join(LEVELS)}）")
 
     if console is None:
-        console = _env_bool("COLAB_LAB_LOG_CONSOLE")
+        console = config.log_console()
         if console is None:
             # 后台运行时 stderr 通常重定向到文件；此时只写 JSONL，避免双份日志。
             console = bool(getattr(sys.stderr, "isatty", lambda: False)())
 
-    raw_max = max_bytes if max_bytes is not None else os.environ.get("COLAB_LAB_LOG_MAX_BYTES")
-    raw_backups = backups if backups is not None else os.environ.get("COLAB_LAB_LOG_BACKUPS")
+    raw_max = max_bytes if max_bytes is not None else config.env_str("COLAB_LAB_LOG_MAX_BYTES")
+    raw_backups = backups if backups is not None else config.env_str("COLAB_LAB_LOG_BACKUPS")
     try:
         size = max(1024, int(raw_max or DEFAULT_MAX_BYTES))
         count = max(1, int(raw_backups or DEFAULT_BACKUPS))

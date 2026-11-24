@@ -57,6 +57,7 @@ if str(HERE) not in sys.path:
     # keepalive 用 `python3 -I` 启动；隔离模式不会把脚本目录放进 sys.path。
     sys.path.insert(0, str(HERE))
 
+import config  # noqa: E402
 import logging_setup  # noqa: E402
 
 
@@ -400,9 +401,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--default-target", default="",
                     help="control 缺失时的初始 target；默认第一个 upstream")
     ap.add_argument("--poll", type=float, default=1.0, help="control 轮询间隔（秒）")
-    ap.add_argument("--log-dir", default=os.environ.get("COLAB_LAB_LOG_DIR") or None,
+    ap.add_argument("--log-dir", default=config.log_dir(),
                     help=f"结构化日志目录（默认 {logging_setup.default_log_dir()}）")
-    ap.add_argument("--log-level", default=os.environ.get("COLAB_LAB_LOG_LEVEL")
+    ap.add_argument("--log-level", default=config.log_level_name()
                     or logging_setup.DEFAULT_LEVEL, help="日志级别（默认 INFO）")
     ap.add_argument("--log-no-console", action="store_true",
                     help="不往 stderr 打日志（后台守护用）")

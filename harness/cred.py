@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import config
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 try:  # Linux 控制面有 fcntl；Windows 上退化为纯线程锁
@@ -47,7 +48,7 @@ except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
 VERSION = 1
-CONFIG_DIR = Path(os.environ.get("COLAB_LAB_CONFIG") or (Path.home() / ".config" / "colab-lab"))
+CONFIG_DIR = config.config_dir()
 VAULT_PATH = CONFIG_DIR / "vault.json"
 KEY_PATH = CONFIG_DIR / "master.key"
 PASS_ENV = "COLAB_LAB_PASS"

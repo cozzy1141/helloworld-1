@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import config
 from colab_templates import (
     _BOOTSTRAP_TEMPLATE,
     _KILL_TEMPLATE,
@@ -76,14 +77,20 @@ DEFAULT_ROOTS = "/work,/tmp,/content"
 DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.5.2"
 DEFAULT_TTL_S = 6 * 3600
 BOOTSTRAP_TIMEOUT_S = 900
-PROBE_TIMEOUT_S = 30
+#: 探活参数可由 COLAB_LEASE_PROBE_* 环境变量覆盖（见 config.py）；非法值
+#: 在 import 时即抛 ValueError，不带病启动。
+PROBE_TIMEOUT_S = config.probe_timeout_s()
 MONITOR_INTERVAL_S = 30.0
 #: active 租约的周期探活；连续失败 PROBE_FAIL_LIMIT 次后才做完整恢复/判 lost。
-PROBE_INTERVAL_S = 60.0
-PROBE_FAIL_LIMIT = 4
+PROBE_INTERVAL_S = config.probe_interval_s()
+PROBE_FAIL_LIMIT = config.probe_fail_limit()
 #: probe_failures 达到该值时标记 degraded：bridge 停接新会话，但已有
 #: 会话的接续不受影响；达到 PROBE_FAIL_LIMIT 才走完整恢复。
-PROBE_DEGRADED_AT = 2
+PROBE_DEGRADED_AT = config.probe_degraded_at()
+if PROBE_DEGRADED_AT > PROBE_FAIL_LIMIT:
+    raise ValueError(
+        "COLAB_LEASE_PROBE_DEGRADED_AT 不能大于 COLAB_LEASE_PROBE_FAIL_LIMIT："
+        f"{PROBE_DEGRADED_AT} > {PROBE_FAIL_LIMIT}")
 #: 到期前主动轮换：剩余时间低于 ROTATE_BEFORE_S 时标记 rotation=scheduled；
 #: 低于 ROTATE_GRACE_S 时停旧建新（单 runtime 槽位，无法双租约并行）。
 ROTATE_BEFORE_S = 1800

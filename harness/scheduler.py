@@ -24,8 +24,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+import config
+
 STATE_VERSION = 1
-DEFAULT_STATE = Path(os.environ.get("COLAB_LAB_CONFIG") or (Path.home() / ".config" / "colab-lab")) / "state.json"
+DEFAULT_STATE = config.config_dir() / "state.json"
 
 #: 同一个号两次分配之间的礼貌间隔。免费号不设这条会撞 412 / 触发配额惩罚。
 DEFAULT_MIN_INTERVAL_S = 30.0

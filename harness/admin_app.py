@@ -46,6 +46,7 @@ REPO_DIR = HARNESS_DIR.parent
 RESULTS_DIR = REPO_DIR / "results"
 sys.path.insert(0, str(HARNESS_DIR))
 
+import config  # noqa: E402
 import cred  # noqa: E402
 import executor_lease as lease  # noqa: E402
 import logging_setup  # noqa: E402
@@ -98,10 +99,8 @@ DEFAULT_CPU_TIMEOUT = 300
 DEFAULT_CPU_WORKERS = 1
 DEFAULT_CPU_MEM_BYTES = 1024**3  # 控制面常是 2C2G：默认 1 GiB，按机器调大
 DEFAULT_CPU_FSIZE_BYTES = 256 * 1024**2
-CPU_WORK_ROOT = Path(os.environ.get("COLAB_LAB_CONFIG")
-                     or (Path.home() / ".config" / "colab-lab")) / "work"
-AUDIT_PATH = Path(os.environ.get("COLAB_LAB_CONFIG")
-                  or (Path.home() / ".config" / "colab-lab")) / "audit.jsonl"
+CPU_WORK_ROOT = config.config_dir() / "work"
+AUDIT_PATH = config.config_dir() / "audit.jsonl"
 TERMINAL_STATUSES = {"ok", "failed", "cancelled", "no_account"}
 ACTIVE_STATUSES = {"queued", "running", "cancelling"}
 
@@ -228,8 +227,7 @@ class App:
         self.allow_upload = bool(allow_upload)
         self.cpu_mem_bytes = max(64 * 1024**2, int(cpu_mem_bytes))
         self.cpu_fsize_bytes = max(1024**2, int(cpu_fsize_bytes))
-        config_root = Path(os.environ.get("COLAB_LAB_CONFIG")
-                           or (Path.home() / ".config" / "colab-lab"))
+        config_root = config.config_dir()
         self.cpu_work_root = Path(cpu_work_root) if cpu_work_root else config_root / "work"
         self.keep_workdir = bool(keep_workdir)
         self.uploads = uploads or upload_store.UploadStore(config_root / "uploads")
@@ -2384,7 +2382,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lease-ttl", type=float, default=DEFAULT_LEASE_TTL_S,
                     help=f"执行端租约 TTL 秒（默认 {DEFAULT_LEASE_TTL_S:g}；0 = 不自动过期）")
     ap.add_argument("--lease-session-mem-mb", type=int,
-                    default=int(os.environ.get("COLAB_LEASE_SESSION_MEM_MB", "300")),
+                    default=config.lease_session_mem_mb(),
                     help="执行端动态会话容量：单会话预估 MB（0=固定 max_sessions；"
                          "env COLAB_LEASE_SESSION_MEM_MB，默认 300）")
     ap.add_argument("--lease-state-file",
@@ -2429,9 +2427,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="信任 CF-Connecting-IP / X-Forwarded-For（挂在 Cloudflare 后面时开）")
     ap.add_argument("--secure-cookie", action="store_true",
                     help="强制 Secure Cookie（HTTPS 上或代理没传 X-Forwarded-Proto 时用）")
-    ap.add_argument("--log-dir", default=os.environ.get("COLAB_LAB_LOG_DIR") or None,
+    ap.add_argument("--log-dir", default=config.log_dir(),
                     help=f"结构化日志目录（默认 {logging_setup.default_log_dir()}）")
-    ap.add_argument("--log-level", default=os.environ.get("COLAB_LAB_LOG_LEVEL")
+    ap.add_argument("--log-level", default=config.log_level_name()
                     or logging_setup.DEFAULT_LEVEL,
                     help="日志级别 DEBUG/INFO/WARNING/ERROR（默认 INFO）")
     ap.add_argument("--log-no-console", action="store_true",
@@ -2444,7 +2442,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--import-legacy", metavar="SLUG", default=None,
                     help="把单账号时代的 colab/oauth 条目导入为具名账号")
     ap.add_argument("--import-email", default="", help="配合 --import-legacy 记录邮箱备注")
-    ap.add_argument("--password", default=os.environ.get("ADMIN_PASS"),
+    ap.add_argument("--password", default=config.admin_password(),
                     help="配合 --set-password 非交互使用（也可用 ADMIN_PASS 环境变量）")
     args = ap.parse_args(argv)
 
