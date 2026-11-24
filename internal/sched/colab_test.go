@@ -59,6 +59,23 @@ func TestColabAdmitsActiveLease(t *testing.T) {
 	}
 }
 
+func TestColabDegradedLeaseRejectsNewSessionsButKeepsAffinity(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	lease := activeLease("colab", "lease-1", 2*time.Hour)
+	lease.Degraded = true
+	m.Colab.Leases["colab"] = lease
+	c := colabCandidate("colab", 2*time.Hour)
+	adm := m.ColabAdmission(c, time.Now())
+	if adm.Admitted || adm.Fatal || !strings.Contains(adm.Reason, "degraded") {
+		t.Fatalf("degraded 应拒绝新会话但不 fatal: %+v", adm)
+	}
+	// 已有会话的接续不受影响：fitForAffinity 只看 Fatal。
+	if !m.fitForAffinity(c, 300, true, time.Now()) {
+		t.Fatalf("degraded 不应挡住已有会话的接续")
+	}
+}
+
 func TestColabExpiringLeaseRejectsNewSessions(t *testing.T) {
 	p := testPolicy()
 	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))

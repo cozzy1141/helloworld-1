@@ -22,10 +22,13 @@ import (
 
 // ColabLease 是一条执行端租约的公开元数据。
 type ColabLease struct {
-	Backend     string `json:"backend"`
-	Account     string `json:"account,omitempty"`
-	ID          string `json:"id"`
-	Status      string `json:"status"`
+	Backend string `json:"backend"`
+	Account string `json:"account,omitempty"`
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	// Degraded 是探活失败的中间态：bridge 停接新会话，但已有会话的接续
+	// 不受影响（见 colabAdmission：degraded 用普通 reject，不用 fatal）。
+	Degraded    bool   `json:"degraded,omitempty"`
 	Accelerator string `json:"accelerator,omitempty"`
 	Endpoint    string `json:"endpoint,omitempty"`
 	ExpiresAt   int64  `json:"expires_at,omitempty"`
@@ -283,6 +286,12 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		}
 	} else if status != "active" {
 		return fatal("colab lease " + status)
+	}
+
+	// degraded 是探活失败的中间态：停接新会话，但已有会话的接续不受影响
+	//（fitForAffinity 只看 Fatal，degraded 用普通 reject 即可）。
+	if lease.Degraded {
+		return reject("colab lease degraded")
 	}
 
 	if lease.ExpiresAt > 0 {
