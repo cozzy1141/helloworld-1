@@ -14,6 +14,23 @@ flock -n 9 || exit 0
 LOG="$STATE/offload-keepalive.log"
 log() { printf '%s %s\n' "$(date -Is)" "$*" >> "$LOG"; }
 
+# Host key pinning（deploy/ssh-known-hosts.sh，与脚本同目录）：
+# accept-new 已改为 StrictHostKeyChecking=yes + 已 pin 的 known_hosts。
+# ensure 已 pin 时是 no-op；未 pin 时首次运行 keyscan 写入（0600）并校验指纹。
+# pin 失败不静默回落 accept-new：本次 ssh 会因 yes 而失败，下次 cron 再试。
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/ssh-known-hosts.sh" ]; then
+  . "$SCRIPT_DIR/ssh-known-hosts.sh"
+fi
+pin_host_key() {
+  if command -v ensure_known_hosts >/dev/null 2>&1; then
+    ensure_known_hosts 8.219.203.228 22 || log "WARN host key pinning 失败（下次重试；本次 ssh 仍用 StrictHostKeyChecking=yes）"
+  else
+    log "WARN ssh-known-hosts.sh 未加载，跳过 host key pinning"
+  fi
+}
+pin_host_key
+
 pid_alive() { # pidfile pattern
   local pf=$1 pat=$2 p
   [ -s "$pf" ] || return 1
@@ -31,7 +48,7 @@ tcp_open() { # host port
 
 # 执行端反向端口：从远端 root 侧连 127.0.0.1:18991，验证 -R 转发真的落地。
 remote_tcp_open() { # host port
-  timeout 8 ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+  timeout 8 ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${SSH_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}" -o BatchMode=yes \
     -o ConnectTimeout=5 -o ControlMaster=auto \
     -o ControlPath=/tmp/offload-keepalive-%r@%h:%p -o ControlPersist=120 \
     "root@$1" "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$2'" 2>/dev/null
@@ -58,7 +75,7 @@ fi
 if ! pid_alive "$STATE/mcp-tunnel.pid" '18991' || ! remote_tcp_open 8.219.203.228 18991 || ! remote_tcp_open 8.219.203.228 18996; then
   # SSH -N 进程活着但反向端口不转发（半开/假死）也要重建，否则永远卡在"进程在"。
   kill_pidfile "$STATE/mcp-tunnel.pid" tunnel
-  nohup ssh -N -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
+  nohup ssh -N -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${SSH_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}" -o ExitOnForwardFailure=yes \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
     -R 127.0.0.1:18991:127.0.0.1:18990 \
     -R 127.0.0.1:18996:127.0.0.1:18995 root@8.219.203.228 \
@@ -78,7 +95,7 @@ fi
 # 让 CLI 原生 Bash/Read/Write/Edit 也能直接用控制面绝对路径。脚本幂等；
 # serve 重启后 namespace 会重建，这里每分钟自动补上。
 if [ -f /home/collin/bridge/deploy/exec-path-mirror.sh ]; then
-  ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=8 \
+  ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${SSH_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}" -o BatchMode=yes -o ConnectTimeout=8 \
     -o ControlMaster=auto -o ControlPath=/tmp/offload-keepalive-%r@%h:%p \
     -o ControlPersist=120 \
     root@8.219.203.228 'bash -s' \
