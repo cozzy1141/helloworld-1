@@ -1586,6 +1586,44 @@ class App:
 
 # ── HTTP ────────────────────────────────────────────────────────────────────
 
+#: 路由表：(方法, 路径正则 fullmatch, Handler 方法名, 是否要求登录)。
+#: _dispatch 先过 auth=False 的公开路由，再验登录 + CSRF，最后过 auth=True 的路由；
+#: 顺序即原 _dispatch 里的顺序。/dl/bridge/<sha> 例外，仍在 _dispatch 里单独处理
+#: （sha 不合法时要返回“没有这个文件”而不是“没有这个接口”）。
+ROUTES: list[tuple[str, str, str, bool]] = [
+    ('GET', '/', '_route_index', False),
+    ('GET', '/index\\.html', '_route_index', False),
+    ('GET', '/api/session', '_route_session', False),
+    ('POST', '/api/login', '_route_login', False),
+    ('GET', '/api/overview', '_route_overview', True),
+    ('GET', '/api/logs', '_route_logs', True),
+    ('GET', '/api/logs/download', '_route_logs_download', True),
+    ('GET', '/api/leases', '_route_leases_list', True),
+    ('POST', '/api/leases', '_route_lease_create', True),
+    ('POST', '/api/leases/ensure', '_route_lease_ensure', True),
+    ('GET', '/api/leases/([0-9a-f]{12})', '_route_lease_get', True),
+    ('DELETE', '/api/leases/([0-9a-f]{12})', '_route_lease_stop', True),
+    ('POST', '/api/logout', '_route_logout', True),
+    ('POST', '/api/password', '_route_password', True),
+    ('POST', '/api/oauth/start', '_route_oauth_start', True),
+    ('POST', '/api/oauth/finish', '_route_oauth_finish', True),
+    ('POST', '/api/uploads', '_route_upload_create', True),
+    ('GET', '/api/uploads', '_route_uploads_list', True),
+    ('GET', '/api/uploads/([0-9a-f]{12})', '_route_upload_get', True),
+    ('DELETE', '/api/uploads/([0-9a-f]{12})', '_route_upload_delete', True),
+    ('GET', '/api/jobs', '_route_jobs_list', True),
+    ('POST', '/api/jobs', '_route_job_create', True),
+    ('GET', '/api/jobs/([0-9a-f]{12})/artifact', '_route_job_artifact', True),
+    ('GET', '/api/jobs/([0-9a-f]{12})/log', '_route_job_log', True),
+    ('POST', '/api/jobs/([0-9a-f]{12})/cancel', '_route_job_cancel', True),
+    ('GET', '/api/jobs/([0-9a-f]{12})', '_route_job_get', True),
+    ('POST', '/api/accounts/([a-z0-9_-]{1,32})/toggle', '_route_account_toggle', True),
+    ('POST', '/api/accounts/([a-z0-9_-]{1,32})/test', '_route_account_test', True),
+    ('POST', '/api/accounts/([a-z0-9_-]{1,32})/reset', '_route_account_reset', True),
+    ('DELETE', '/api/accounts/([a-z0-9_-]{1,32})', '_route_account_delete', True),
+]
+
+
 class Handler(BaseHTTPRequestHandler):
     app: App
     trust_proxy = False          # 默认不信 X-Forwarded-*；挂 Cloudflare 时才开
@@ -1916,14 +1954,12 @@ class Handler(BaseHTTPRequestHandler):
             # 所有路由（包括不读 body 的公开 GET）都必须先校验报文边界，
             # 否则残留字节会被当成下一条请求解析。
             self._check_framing()
-            if method == "GET" and path in ("/", "/index.html"):
-                return self._html(200, (HARNESS_DIR / "admin_ui.html").read_text())
-            if method == "GET" and path == "/api/session":
-                return self._json(200, {"authenticated": self._authed(),
-                                        "configured": self.app.auth.has_password()})
-            if method == "POST" and path == "/api/login":
-                return self._login()
-
+            for _method, _pattern, _handler, _needs_auth in ROUTES:
+                if _needs_auth or _method != method:
+                    continue
+                _m = re.fullmatch(_pattern, path)
+                if _m:
+                    return getattr(self, _handler)(query, _m, None)
             # 执行端二进制下载：公开端点（Colab runtime 没有登录态），只认精确 sha。
             if method == "GET" and path.startswith("/dl/bridge/"):
                 m = re.fullmatch(r"/dl/bridge/([0-9a-f]{64})", path)
@@ -1954,228 +1990,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json_error(403, "csrf_missing", f"缺少 {CSRF_HEADER} 请求头")
             self._pending_cookie = new_cookie
 
-            if method == "GET" and path == "/api/overview":
-                # 面板要显示"当前"二进制 sha：热替换后不重启 admin 也能看到变化。
-                self.app._refresh_bridge_sha()
-                return self._json(200, self.app.overview())
-
-            # —— 日志 ——
-            if method == "GET" and path == "/api/logs":
-                limit = self._query_int(query, "limit", 200, 1, 1000)
-                level = (query.get("level") or [""])[0].strip().upper()
-                if level and level not in logging_setup.LEVELS:
-                    raise ApiError(f"level 只能是 {'/'.join(logging_setup.LEVELS)}",
-                                   "bad_level")
-                keyword = (query.get("q") or [""])[0][:200]
-                return self._json(200, self.app.logs_snapshot(
-                    limit=limit, level=level or None, query=keyword or None))
-            if method == "GET" and path == "/api/logs/download":
-                name = (query.get("file") or [""])[0]
-                name, data, truncated = self.app.read_log_file(name)
-                headers = {
-                    "Content-Type": "application/x-ndjson; charset=utf-8",
-                    "Content-Disposition": f'attachment; filename="{name}"',
-                }
-                if truncated:
-                    headers["X-Log-Truncated"] = "1"
-                return self._bytes(200, data, headers)
-
-            # —— 执行端租约 ——
-            if method == "GET" and path == "/api/leases":
-                self.app._refresh_bridge_sha()
-                return self._json(200, {"leases": self.app.leases.list(),
-                                        "config": self.app.lease_config.as_public()})
-            if method == "POST" and path == "/api/leases":
-                # 建租约前先跟上当前二进制的 sha，否则 bootstrap 会下载到
-                # 对不上 sha 的字节（见 _refresh_bridge_sha）。
-                self.app._refresh_bridge_sha()
-                body = self._body()
-                account = str(body.get("account") or "").strip()
-                known = {a.slug for a in self.app.store.accounts()}
-                if account not in known:
-                    return self._json_error(404, "unknown_account",
-                                            f"没有这个账号：{account or '（空）'}")
-                ttl = body.get("ttl_s")
-                if ttl is not None:
-                    try:
-                        ttl = float(ttl)
-                    except (TypeError, ValueError):
-                        raise ApiError("ttl_s 必须是数字", "bad_ttl") from None
-                    if not math.isfinite(ttl) or ttl < 0:
-                        raise ApiError("ttl_s 必须是有限非负数", "bad_ttl")
-                rec = self.app.create_lease(account, ttl_s=ttl)
-                self.app.audit("lease_create", lease=rec["id"], account=account,
-                               ip=self.client_ip())
-                return self._json(202, rec)
-            if method == "POST" and path == "/api/leases/ensure":
-                # 幂等入口：cron/keepalive 可反复调用；已有 active/starting
-                # 直接复用，不新开 runtime。返回 created 让调用方区分。
-                self.app._refresh_bridge_sha()
-                body = self._body()
-                account = str(body.get("account") or "").strip()
-                known = {a.slug for a in self.app.store.accounts()}
-                if account not in known:
-                    return self._json_error(404, "unknown_account",
-                                            f"没有这个账号：{account or '（空）'}")
-                ttl = body.get("ttl_s")
-                if ttl is not None:
-                    try:
-                        ttl = float(ttl)
-                    except (TypeError, ValueError):
-                        raise ApiError("ttl_s 必须是数字", "bad_ttl") from None
-                    if not math.isfinite(ttl) or ttl < 0:
-                        raise ApiError("ttl_s 必须是有限非负数", "bad_ttl")
-                rec, created = self.app.ensure_lease(account, ttl_s=ttl)
-                self.app.audit("lease_ensure", lease=rec["id"], account=account,
-                               created=created, ip=self.client_ip())
-                return self._json(202 if created else 200,
-                                  {"lease": rec, "created": created})
-            m = re.fullmatch(r"/api/leases/([0-9a-f]{12})", path)
-            if m and method == "GET":
-                return self._json(200, self.app.leases.get(m.group(1)))
-            if m and method == "DELETE":
-                force = (query.get("force_unassign") or ["0"])[0].lower() in ("1", "true", "yes")
-                rec = self.app.leases.stop(m.group(1), force_unassign=force,
-                                           reason="manual", async_=True)
-                self.app.audit("lease_stop", lease=m.group(1), force_unassign=force,
-                               ip=self.client_ip())
-                return self._json(202, rec)
-
-            if method == "POST" and path == "/api/logout":
-                self.app.auth.revoke(session)
-                return self._json(200, {"ok": True},
-                                  {"Set-Cookie": f"{SESSION_COOKIE}=; {self._cookie_attrs().replace(f'Max-Age={SESSION_TTL_S}', 'Max-Age=0')}"})
-            if method == "POST" and path == "/api/password":
-                return self._change_password()
-            if method == "POST" and path == "/api/oauth/start":
-                return self._json(200, self.app.oauth_start())
-            if method == "POST" and path == "/api/oauth/finish":
-                body = self._body()
-                out = self.app.oauth_finish(
-                    body.get("redirect_url", ""), body.get("slug", ""), body.get("email", ""))
-                self.app.audit("account_add", slug=out["slug"], ip=self.client_ip())
-                return self._json(200, out)
-
-            # —— 上传 ——
-            if method == "POST" and path == "/api/uploads":
-                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                if ctype != "application/json":
-                    return self._json_error(415, "unsupported_media_type",
-                                            "Content-Type 必须是 application/json")
-                max_body = self.app.max_upload_bytes * 4 + 8192
-                body = self._body(max_bytes=max_body)
-                meta = self.app.upload_code(body.get("filename", ""),
-                                            body.get("code"), body.get("code_b64"))
-                self.app.audit("upload_add", upload=meta["id"], filename=meta["filename"],
-                               size=meta["size"], ip=self.client_ip())
-                return self._json(201, meta)
-            if method == "GET" and path == "/api/uploads":
-                limit = self._query_int(query, "limit", 50, 1, 200)
-                return self._json(200, self.app.list_uploads(limit=limit))
-
-            m = re.fullmatch(r"/api/uploads/([0-9a-f]{12})", path)
-            if m and method == "GET":
-                return self._json(200, self.app.upload_detail(m.group(1)))
-            if m and method == "DELETE":
-                ok = self.app.delete_upload(m.group(1))
-                self.app.audit("upload_delete", upload=m.group(1), ip=self.client_ip())
-                return self._json(200, {"ok": ok})
-
-            # —— 任务 ——
-            if method == "GET" and path == "/api/jobs":
-                limit = self._query_int(query, "limit", 20, 1, sch.MAX_JOBS)
-                _device = query.get("device")
-                device = _device[0] if _device else None
-                _status = query.get("status")
-                status = _status[0] if _status else None
-                return self._json(200, self.app.job_list(limit=limit, device=device,
-                                                         status=status))
-            if method == "POST" and path == "/api/jobs":
-                body = self._body()
-                argv = body.get("argv") or []
-                if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
-                    raise ApiError("argv 必须是字符串数组", "invalid_argv")
-                device = body.get("device") or "gpu"
-                script = body.get("script")
-                upload_id = body.get("upload_id")
-                source = body.get("source")
-                if source is not None:
-                    if not isinstance(source, dict):
-                        raise ApiError("source 必须是对象", "bad_source")
-                    kind = source.get("kind")
-                    if kind == "script":
-                        script = source.get("script") or source.get("name")
-                        upload_id = None
-                    elif kind == "upload":
-                        upload_id = source.get("upload_id")
-                        if not upload_id:
-                            raise ApiError("source.kind=upload 时必须给 upload_id",
-                                           "unknown_upload")
-                    else:
-                        raise ApiError("source.kind 只能是 script 或 upload", "bad_source")
-                job = self.app.submit_job(script, argv, device=str(device),
-                                          upload_id=str(upload_id) if upload_id else None,
-                                          timeout_s=body.get("timeout_s"))
-                self.app.audit("job_submit", job=job["id"], device=job["device"],
-                               source=job["source"], ip=self.client_ip())
-                return self._json(200, job)
-
-            m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/artifact", path)
-            if m and method == "GET":
-                name, data = self.app.artifact_file(m.group(1))
-                return self._bytes(200, data, {
-                    "Content-Type": "application/octet-stream",
-                    "Content-Disposition": f'attachment; filename="{name}"',
-                })
-            m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/log", path)
-            if m and method == "GET":
-                name, data = self.app.job_log_file(m.group(1))
-                return self._bytes(200, data, {
-                    "Content-Type": "text/plain; charset=utf-8",
-                    "Content-Disposition": f'attachment; filename="{name}"',
-                })
-            m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/cancel", path)
-            if m and method == "POST":
-                out = self.app.cancel_job(m.group(1))
-                self.app.audit("job_cancel", job=m.group(1), result=out["status"],
-                               ip=self.client_ip())
-                return self._json(200, out)
-            m = re.fullmatch(r"/api/jobs/([0-9a-f]{12})", path)
-            if m and method == "GET":
-                return self._json(200, self.app.job_detail(m.group(1)))
-
-            # —— 账号 ——
-            m = re.fullmatch(r"/api/accounts/([a-z0-9_-]{1,32})/toggle", path)
-            if m and method == "POST":
-                enabled = bool(self._body().get("enabled", True))
-                ok = self.app.toggle_account(m.group(1), enabled)
-                self.app.audit("account_toggle", slug=m.group(1), enabled=enabled, ip=self.client_ip())
-                if not ok:
-                    return self._json_error(404, "unknown_account",
-                                            f"没有这个账号：{m.group(1)}")
-                return self._json(200, {"ok": True})
-
-            m = re.fullmatch(r"/api/accounts/([a-z0-9_-]{1,32})/test", path)
-            if m and method == "POST":
-                return self._json(200, self.app.test_account(m.group(1)))
-
-            m = re.fullmatch(r"/api/accounts/([a-z0-9_-]{1,32})/reset", path)
-            if m and method == "POST":
-                ok = self.app.reset_account(m.group(1))
-                if not ok:
-                    return self._json_error(404, "unknown_account",
-                                            f"没有这个账号：{m.group(1)}")
-                return self._json(200, {"ok": True})
-
-            m = re.fullmatch(r"/api/accounts/([a-z0-9_-]{1,32})", path)
-            if m and method == "DELETE":
-                ok = self.app.remove_account(m.group(1))
-                self.app.audit("account_delete", slug=m.group(1), ip=self.client_ip())
-                if not ok:
-                    return self._json_error(404, "unknown_account",
-                                            f"没有这个账号：{m.group(1)}")
-                return self._json(200, {"ok": True})
-
+            for _method, _pattern, _handler, _needs_auth in ROUTES:
+                if not _needs_auth or _method != method:
+                    continue
+                _m = re.fullmatch(_pattern, path)
+                if _m:
+                    return getattr(self, _handler)(query, _m, session)
             return self._json_error(404, "not_found", f"没有这个接口：{method} {path}")
         except BodyTooLarge as exc:
             self.app.audit("body_too_large", path=path, ip=self.client_ip())
@@ -2205,6 +2025,237 @@ class Handler(BaseHTTPRequestHandler):
             self._finish_body()
             self._log_access(method, path, query, self._request_started)
             logging_setup.clear_context()
+
+    def _route_index(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        return self._html(200, (HARNESS_DIR / "admin_ui.html").read_text())
+
+    def _route_session(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        return self._json(200, {"authenticated": self._authed(),
+                                "configured": self.app.auth.has_password()})
+
+    def _route_login(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        return self._login()
+
+    def _route_overview(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        # 面板要显示"当前"二进制 sha：热替换后不重启 admin 也能看到变化。
+        self.app._refresh_bridge_sha()
+        return self._json(200, self.app.overview())
+
+    def _route_logs(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        limit = self._query_int(query, "limit", 200, 1, 1000)
+        level = (query.get("level") or [""])[0].strip().upper()
+        if level and level not in logging_setup.LEVELS:
+            raise ApiError(f"level 只能是 {'/'.join(logging_setup.LEVELS)}",
+                           "bad_level")
+        keyword = (query.get("q") or [""])[0][:200]
+        return self._json(200, self.app.logs_snapshot(
+            limit=limit, level=level or None, query=keyword or None))
+
+    def _route_logs_download(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        name = (query.get("file") or [""])[0]
+        name, data, truncated = self.app.read_log_file(name)
+        headers = {
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "Content-Disposition": f'attachment; filename="{name}"',
+        }
+        if truncated:
+            headers["X-Log-Truncated"] = "1"
+        return self._bytes(200, data, headers)
+
+    def _route_leases_list(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        self.app._refresh_bridge_sha()
+        return self._json(200, {"leases": self.app.leases.list(),
+                                "config": self.app.lease_config.as_public()})
+
+    def _route_lease_create(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        # 建租约前先跟上当前二进制的 sha，否则 bootstrap 会下载到
+        # 对不上 sha 的字节（见 _refresh_bridge_sha）。
+        self.app._refresh_bridge_sha()
+        body = self._body()
+        account = str(body.get("account") or "").strip()
+        known = {a.slug for a in self.app.store.accounts()}
+        if account not in known:
+            return self._json_error(404, "unknown_account",
+                                    f"没有这个账号：{account or '（空）'}")
+        ttl = body.get("ttl_s")
+        if ttl is not None:
+            try:
+                ttl = float(ttl)
+            except (TypeError, ValueError):
+                raise ApiError("ttl_s 必须是数字", "bad_ttl") from None
+            if not math.isfinite(ttl) or ttl < 0:
+                raise ApiError("ttl_s 必须是有限非负数", "bad_ttl")
+        rec = self.app.create_lease(account, ttl_s=ttl)
+        self.app.audit("lease_create", lease=rec["id"], account=account,
+                       ip=self.client_ip())
+        return self._json(202, rec)
+
+    def _route_lease_ensure(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        # 幂等入口：cron/keepalive 可反复调用；已有 active/starting
+        # 直接复用，不新开 runtime。返回 created 让调用方区分。
+        self.app._refresh_bridge_sha()
+        body = self._body()
+        account = str(body.get("account") or "").strip()
+        known = {a.slug for a in self.app.store.accounts()}
+        if account not in known:
+            return self._json_error(404, "unknown_account",
+                                    f"没有这个账号：{account or '（空）'}")
+        ttl = body.get("ttl_s")
+        if ttl is not None:
+            try:
+                ttl = float(ttl)
+            except (TypeError, ValueError):
+                raise ApiError("ttl_s 必须是数字", "bad_ttl") from None
+            if not math.isfinite(ttl) or ttl < 0:
+                raise ApiError("ttl_s 必须是有限非负数", "bad_ttl")
+        rec, created = self.app.ensure_lease(account, ttl_s=ttl)
+        self.app.audit("lease_ensure", lease=rec["id"], account=account,
+                       created=created, ip=self.client_ip())
+        return self._json(202 if created else 200,
+                          {"lease": rec, "created": created})
+
+    def _route_lease_get(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        return self._json(200, self.app.leases.get(m.group(1)))
+
+    def _route_lease_stop(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        force = (query.get("force_unassign") or ["0"])[0].lower() in ("1", "true", "yes")
+        rec = self.app.leases.stop(m.group(1), force_unassign=force,
+                                   reason="manual", async_=True)
+        self.app.audit("lease_stop", lease=m.group(1), force_unassign=force,
+                       ip=self.client_ip())
+        return self._json(202, rec)
+
+    def _route_logout(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        self.app.auth.revoke(session)
+        return self._json(200, {"ok": True},
+                          {"Set-Cookie": f"{SESSION_COOKIE}=; {self._cookie_attrs().replace(f'Max-Age={SESSION_TTL_S}', 'Max-Age=0')}"})
+
+    def _route_password(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        return self._change_password()
+
+    def _route_oauth_start(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        return self._json(200, self.app.oauth_start())
+
+    def _route_oauth_finish(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        body = self._body()
+        out = self.app.oauth_finish(
+            body.get("redirect_url", ""), body.get("slug", ""), body.get("email", ""))
+        self.app.audit("account_add", slug=out["slug"], ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_upload_create(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return self._json_error(415, "unsupported_media_type",
+                                    "Content-Type 必须是 application/json")
+        max_body = self.app.max_upload_bytes * 4 + 8192
+        body = self._body(max_bytes=max_body)
+        meta = self.app.upload_code(body.get("filename", ""),
+                                    body.get("code"), body.get("code_b64"))
+        self.app.audit("upload_add", upload=meta["id"], filename=meta["filename"],
+                       size=meta["size"], ip=self.client_ip())
+        return self._json(201, meta)
+
+    def _route_uploads_list(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        limit = self._query_int(query, "limit", 50, 1, 200)
+        return self._json(200, self.app.list_uploads(limit=limit))
+
+    def _route_upload_get(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        return self._json(200, self.app.upload_detail(m.group(1)))
+
+    def _route_upload_delete(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        ok = self.app.delete_upload(m.group(1))
+        self.app.audit("upload_delete", upload=m.group(1), ip=self.client_ip())
+        return self._json(200, {"ok": ok})
+
+    def _route_jobs_list(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        limit = self._query_int(query, "limit", 20, 1, sch.MAX_JOBS)
+        _device = query.get("device")
+        device = _device[0] if _device else None
+        _status = query.get("status")
+        status = _status[0] if _status else None
+        return self._json(200, self.app.job_list(limit=limit, device=device,
+                                                 status=status))
+
+    def _route_job_create(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        body = self._body()
+        argv = body.get("argv") or []
+        if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+            raise ApiError("argv 必须是字符串数组", "invalid_argv")
+        device = body.get("device") or "gpu"
+        script = body.get("script")
+        upload_id = body.get("upload_id")
+        source = body.get("source")
+        if source is not None:
+            if not isinstance(source, dict):
+                raise ApiError("source 必须是对象", "bad_source")
+            kind = source.get("kind")
+            if kind == "script":
+                script = source.get("script") or source.get("name")
+                upload_id = None
+            elif kind == "upload":
+                upload_id = source.get("upload_id")
+                if not upload_id:
+                    raise ApiError("source.kind=upload 时必须给 upload_id",
+                                   "unknown_upload")
+            else:
+                raise ApiError("source.kind 只能是 script 或 upload", "bad_source")
+        job = self.app.submit_job(script, argv, device=str(device),
+                                  upload_id=str(upload_id) if upload_id else None,
+                                  timeout_s=body.get("timeout_s"))
+        self.app.audit("job_submit", job=job["id"], device=job["device"],
+                       source=job["source"], ip=self.client_ip())
+        return self._json(200, job)
+
+    def _route_job_artifact(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        name, data = self.app.artifact_file(m.group(1))
+        return self._bytes(200, data, {
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": f'attachment; filename="{name}"',
+        })
+
+    def _route_job_log(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        name, data = self.app.job_log_file(m.group(1))
+        return self._bytes(200, data, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Content-Disposition": f'attachment; filename="{name}"',
+        })
+
+    def _route_job_cancel(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        out = self.app.cancel_job(m.group(1))
+        self.app.audit("job_cancel", job=m.group(1), result=out["status"],
+                       ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_job_get(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        return self._json(200, self.app.job_detail(m.group(1)))
+
+    def _route_account_toggle(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        enabled = bool(self._body().get("enabled", True))
+        ok = self.app.toggle_account(m.group(1), enabled)
+        self.app.audit("account_toggle", slug=m.group(1), enabled=enabled, ip=self.client_ip())
+        if not ok:
+            return self._json_error(404, "unknown_account",
+                                    f"没有这个账号：{m.group(1)}")
+        return self._json(200, {"ok": True})
+
+    def _route_account_test(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        return self._json(200, self.app.test_account(m.group(1)))
+
+    def _route_account_reset(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        ok = self.app.reset_account(m.group(1))
+        if not ok:
+            return self._json_error(404, "unknown_account",
+                                    f"没有这个账号：{m.group(1)}")
+        return self._json(200, {"ok": True})
+
+    def _route_account_delete(self, query: dict[str, list[str]], m: re.Match[str], session: str | None) -> None:
+        ok = self.app.remove_account(m.group(1))
+        self.app.audit("account_delete", slug=m.group(1), ip=self.client_ip())
+        if not ok:
+            return self._json_error(404, "unknown_account",
+                                    f"没有这个账号：{m.group(1)}")
+        return self._json(200, {"ok": True})
 
     def _cookie_attrs(self) -> str:
         secure = "; Secure" if self.is_secure() else ""

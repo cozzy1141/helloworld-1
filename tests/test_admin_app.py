@@ -666,5 +666,47 @@ class AdminHTTPTest(unittest.TestCase):
                 else:
                     sys.modules[name] = mod
 
+
+class RoutesTableTest(unittest.TestCase):
+    """路由表本身的结构回归：条数、去重、pattern 可编译、handler 存在、
+    公开路由集合不变。路由行为由 test_admin_extended 等 HTTP 套件覆盖。"""
+
+    def test_routes_table_complete(self):
+        self.assertEqual(len(aa.ROUTES), 30)
+        seen = set()
+        for method, pattern, name, needs_auth in aa.ROUTES:
+            self.assertIn(method, ("GET", "POST", "DELETE"), pattern)
+            self.assertNotIn((method, pattern), seen,
+                             f"duplicate route {method} {pattern}")
+            seen.add((method, pattern))
+            re.compile(pattern)  # 无效正则会直接抛错
+            self.assertTrue(hasattr(aa.Handler, name), name)
+            self.assertIsInstance(needs_auth, bool)
+        public = {(m, p) for (m, p, _n, a) in aa.ROUTES if not a}
+        self.assertEqual(public, {
+            ("GET", "/"), ("GET", "/index\\.html"),
+            ("GET", "/api/session"), ("POST", "/api/login"),
+        })
+
+    def test_route_patterns_match_their_paths(self):
+        # 每个精确路径路由的 pattern 必须 fullmatch 它自己的路径；
+        # 正则路由至少要能匹配一个符合格式的示例路径。
+        examples = {
+            "/api/leases/([0-9a-f]{12})": "/api/leases/abcdef012345",
+            "/api/uploads/([0-9a-f]{12})": "/api/uploads/abcdef012345",
+            "/api/jobs/([0-9a-f]{12})/artifact": "/api/jobs/abcdef012345/artifact",
+            "/api/jobs/([0-9a-f]{12})/log": "/api/jobs/abcdef012345/log",
+            "/api/jobs/([0-9a-f]{12})/cancel": "/api/jobs/abcdef012345/cancel",
+            "/api/jobs/([0-9a-f]{12})": "/api/jobs/abcdef012345",
+            "/api/accounts/([a-z0-9_-]{1,32})/toggle": "/api/accounts/foo-bar_1/toggle",
+            "/api/accounts/([a-z0-9_-]{1,32})/test": "/api/accounts/foo-bar_1/test",
+            "/api/accounts/([a-z0-9_-]{1,32})/reset": "/api/accounts/foo-bar_1/reset",
+            "/api/accounts/([a-z0-9_-]{1,32})": "/api/accounts/foo-bar_1",
+        }
+        for _method, pattern, _name, _auth in aa.ROUTES:
+            sample = examples.get(pattern, pattern.replace("\\.", "."))
+            self.assertIsNotNone(re.fullmatch(pattern, sample), pattern)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
