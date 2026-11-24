@@ -1,4 +1,13 @@
-# harness/*.py 只用 stdlib；torch 在 Colab 预装，本地按需装：
+# 运行时依赖。harness 主体只用 stdlib；下面是 OAuth 登录链需要的包。
+# 安装：pip install -r requirements.txt
+# 版本以服务器实测可用的为准（Python 3.11，2026-11-24 核对）：
+google-auth==2.62.2
+google-auth-oauthlib==1.5.0
+mcp-server-colab-exec==0.1.0
+# rclone 是外部二进制依赖（vault 备份用），不是 pip 包；最低 1.60：
+#   apt install rclone 或见 https://rclone.org/downloads/
+#   本机 /usr/bin/rclone v1.60.1-DEV
+# torch 在 Colab 预装，本地按需装：
 #   pip install torch --index-url https://download.pytorch.org/whl/cu121   # 有 GPU
 #   pip install torch --index-url https://download.pytorch.org/whl/cpu     # 仅本地开发
 # Colab 侧无需安装任何额外包。

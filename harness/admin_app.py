@@ -25,6 +25,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import importlib
 import inspect
 import json
 import logging
@@ -774,8 +775,13 @@ class App:
     # —— OAuth 录入 ——
 
     def oauth_start(self) -> dict[str, str]:
-        from google_auth_oauthlib.flow import InstalledAppFlow
-        from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES
+        try:
+            from google_auth_oauthlib.flow import InstalledAppFlow
+            from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES
+        except ImportError as exc:
+            raise RuntimeError(
+                "OAuth 登录依赖未安装：pip install -r requirements.txt "
+                f"(缺 {getattr(exc, 'name', None) or exc})") from exc
 
         verifier = base64.urlsafe_b64encode(os.urandom(48)).decode().rstrip("=")
         challenge = base64.urlsafe_b64encode(
@@ -794,8 +800,13 @@ class App:
     def oauth_finish(self, redirect_url: str, slug: str, email: str = "") -> dict[str, Any]:
         from urllib.parse import parse_qs, urlparse
 
-        from google_auth_oauthlib.flow import InstalledAppFlow
-        from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES
+        try:
+            from google_auth_oauthlib.flow import InstalledAppFlow
+            from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES
+        except ImportError as exc:
+            raise RuntimeError(
+                "OAuth 登录依赖未安装：pip install -r requirements.txt "
+                f"(缺 {getattr(exc, 'name', None) or exc})") from exc
 
         if not SLUG_RE.match(slug):
             raise ValueError("slug 只能是小写字母/数字/-/_，且以字母数字开头，最长 32")
@@ -2405,6 +2416,32 @@ def make_server(host: str, port: int, app: App, *, trust_proxy: bool = False,
     return httpd
 
 
+def check_optional_deps() -> dict[str, str]:
+    """启动自检：OAuth 登录链与 rclone 是否可用。返回 {依赖名: 版本或缺失原因}。
+
+    OAuth 只在发起/完成授权时才用，缺失不阻止后台启动（口令登录仍可用），
+    但 oauth_start/oauth_finish 会在调用时报出带安装指引的 RuntimeError。
+    rclone 只在 vault 备份时用，最低 1.60。
+    """
+    import subprocess
+
+    out: dict[str, str] = {}
+    for name in ("google_auth_oauthlib", "mcp_server_colab_exec"):
+        try:
+            mod = importlib.import_module(name)
+            out[name] = getattr(mod, "__version__", "installed")
+        except ImportError as exc:
+            out[name] = f"missing ({exc})"
+    try:
+        r = subprocess.run(["rclone", "version"], capture_output=True,
+                           text=True, timeout=10)
+        first = (r.stdout or "").splitlines()[0] if r.returncode == 0 else ""
+        out["rclone"] = first or "missing (rc=%s)" % r.returncode
+    except (OSError, subprocess.SubprocessError) as exc:
+        out["rclone"] = f"missing ({exc})"
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="colab-lab 管理员后台")
     ap.add_argument("--host", default="127.0.0.1", help="默认只监听本机")
@@ -2597,6 +2634,14 @@ def main(argv: list[str] | None = None) -> int:
         upload_enabled=app.allow_upload, lease_accelerator=app.lease_config.display_accelerator,
         log_dir=str(log_dir), log_level=args.log_level,
         trust_proxy=args.trust_proxy, secure_cookie=args.secure_cookie))
+    deps = check_optional_deps()
+    for dep_name, dep_status in deps.items():
+        print(f"依赖自检: {dep_name}: {dep_status}")
+    if "missing" in deps.get("google_auth_oauthlib", ""):
+        print("警告：OAuth 登录不可用（缺 google_auth_oauthlib）："
+              "pip install -r requirements.txt", file=sys.stderr)
+    if "missing" in deps.get("rclone", ""):
+        print("警告：rclone 不可用，vault 备份会失败（最低 1.60）", file=sys.stderr)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -635,6 +635,31 @@ class AdminHTTPTest(unittest.TestCase):
         self.assertIn("X-Frame-Options", str(resp.getheaders()))
         conn.close()
 
+    def test_check_optional_deps_reports_status(self):
+        deps = aa.check_optional_deps()
+        self.assertIn("google_auth_oauthlib", deps)
+        self.assertIn("mcp_server_colab_exec", deps)
+        self.assertIn("rclone", deps)
+        # 本机三者都装了：自检应报版本而不是 missing。
+        for name, status in deps.items():
+            self.assertNotIn("missing", status, name)
+
+    def test_oauth_start_missing_dep_raises_actionable_error(self):
+        blocked = ("google_auth_oauthlib", "google_auth_oauthlib.flow",
+                   "mcp_server_colab_exec", "mcp_server_colab_exec.colab_runtime")
+        saved = {name: sys.modules.get(name) for name in blocked}
+        try:
+            for name in blocked:
+                sys.modules[name] = None
+            with self.assertRaises(RuntimeError) as ctx:
+                self.app.oauth_start()
+            self.assertIn("pip install -r requirements.txt", str(ctx.exception))
+        finally:
+            for name, mod in saved.items():
+                if mod is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = mod
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
