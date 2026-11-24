@@ -972,6 +972,9 @@ func execLocal(logf *logger, bin string, args []string, in *sessionclient.Input,
 
 // caShellScript 在远端 shell 里选第一个存在的系统 CA，导出给 Node/OpenSSL，
 // 然后 exec 原始 argv。放在远端执行，绕开 fs API 的 workspace 限制。
+//
+// 注入面：这是固定脚本，不含任何插值；原始 argv 以 "$@" 传入（见
+// remoteEnvArgv），不在脚本里拼接。改动它时禁止引入变量拼接。
 const caShellScript = `for f in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem /etc/pki/tls/certs/ca-bundle.crt /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem; do if [ -f "$f" ]; then export NODE_EXTRA_CA_CERTS="$f"; export SSL_CERT_FILE="$f"; break; fi; done; exec "$@"`
 
 // remoteEnvArgv 在远端 argv 前加 /bin/sh，由远端 shell 注入系统 CA 以及控制面
@@ -980,6 +983,10 @@ const caShellScript = `for f in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert
 // 不再用 /usr/bin/env 做前缀：有的执行端镜像里它是 busybox 软链，权限/exec 位
 // 异常时会报 `fork/exec /usr/bin/env: permission denied`（这个报错又常与 chdir
 // EACCES 混淆）。改用一定存在的 /bin/sh，先 export 再 exec，语义等价。
+//
+// 注入面：export 的键名是写死的白名单（NODE_OPTIONS/UV_THREADPOOL_SIZE），
+// 值（控制面进程环境，运维可控）一律经 shSingleQuote 转义；其余 argv 原样
+// 追加在 "sh" 之后，不进脚本正文。调用方禁止往脚本里拼用户输入。
 func remoteEnvArgv(argv []string) []string {
 	var script strings.Builder
 	for _, k := range []string{"NODE_OPTIONS", "UV_THREADPOOL_SIZE"} {
@@ -997,7 +1004,8 @@ func remoteEnvArgv(argv []string) []string {
 	return out
 }
 
-// shSingleQuote 把值安全地放进 POSIX sh 的单引号里。
+// shSingleQuote 把值安全地放进 POSIX sh 的单引号里（' -> '\”）。
+// 凡是拼进远端 `sh -c` 脚本的值都须过它；禁止直接拼原始值。
 func shSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
