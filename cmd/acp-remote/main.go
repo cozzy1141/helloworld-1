@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -727,8 +728,59 @@ func sessionNewHook(logf func(format string, args ...any), fwd *pathrewrite.Mapp
 	}
 }
 
-func main() {
-	fs := flag.NewFlagSet("acp-remote", flag.ExitOnError)
+// acpFlags 是 acp-remote 的全部命令行参数。parseAcpFlags 只做解析，
+// 不读配置、不建连接，便于单测。
+type acpFlags struct {
+	backend         string
+	cfgPath         string
+	cwd             string
+	adapter         string
+	adapterArgs     []string
+	envKeys         string
+	sets            []string
+	verbose         bool
+	fallback        bool
+	waitMax         time.Duration
+	queuePriority   int
+	queueDeadline   time.Duration
+	syncMode        string
+	syncMaxMB       int64
+	syncIfMissing   bool
+	estMB           int64
+	traceFlag       string
+	tasksFlag       string
+	envFile         bool
+	envFrom         string
+	settingsPath    string
+	artifactsPath   string
+	ensure          bool
+	localAdapter    string
+	noLocalFallback bool
+	pathRewrite     bool
+	mcpTunnel       bool
+	mcpURL          string
+	mcpSecret       string
+	mcpWrapper      string
+}
+
+var errNoAdapter = errors.New("acp-remote: 缺少 -adapter")
+
+// flagParseError 包装 flag 包的解析错误与它已输出的用法文本。
+type flagParseError struct {
+	err   error
+	usage string
+}
+
+func (e *flagParseError) Error() string { return e.err.Error() }
+func (e *flagParseError) Unwrap() error { return e.err }
+
+// parseAcpFlags 解析命令行。flag 包用 ContinueOnError + 捕获输出，
+// 这样解析失败的文案与原来 ExitOnError 时一致（错误行 + 用法），
+// 只是退出由调用方决定，便于单测。
+func parseAcpFlags(args []string) (*acpFlags, error) {
+	fs := flag.NewFlagSet("acp-remote", flag.ContinueOnError)
+	var usage bytes.Buffer
+	fs.SetOutput(&usage)
 	backend := fs.String("backend", "", "远端后端名（必填或由路由选择）")
 	cfgPath := fs.String("config", "", "backends.json 路径")
 	cwd := fs.String("cwd", "", "本地工作目录（会按 path_map 映射到远端）")
@@ -759,505 +811,709 @@ func main() {
 	mcpURL := fs.String("mcp-url", envOr("CODEG_MCP_WS_URL", "wss://colab.uglycat.cc/v1/mcp"), "codeg-mcp WebSocket 入口")
 	mcpSecret := fs.String("mcp-secret-file", defaultMCPSecretPath(), "控制面 mcp-relay 共享密钥文件（0600）")
 	mcpWrapper := fs.String("mcp-wrapper", "/usr/local/bin/codeg-mcp", "远端 codeg-mcp 客户端安装路径")
-	fs.Parse(os.Args[1:])
-
-	if *adapter == "" && fs.NArg() > 0 {
-		*adapter = fs.Arg(0)
+	if err := fs.Parse(args); err != nil {
+		return nil, &flagParseError{err: err, usage: usage.String()}
 	}
-	if *adapter == "" {
-		fmt.Fprintln(os.Stderr, "用法: acp-remote -backend NAME -adapter /remote/path [adapter args...] [-env K1,K2] [-set K=V]...")
-		os.Exit(2)
+
+	adapt := *adapter
+	if adapt == "" && fs.NArg() > 0 {
+		adapt = fs.Arg(0)
+	}
+	if adapt == "" {
+		return nil, errNoAdapter
 	}
 	adapterArgs := fs.Args()
-	if len(adapterArgs) > 0 && adapterArgs[0] == *adapter {
+	if len(adapterArgs) > 0 && adapterArgs[0] == adapt {
 		adapterArgs = adapterArgs[1:]
 	}
-	if *cfgPath == "" {
-		*cfgPath = defaultConfigPath()
+	cfg := *cfgPath
+	if cfg == "" {
+		cfg = defaultConfigPath()
 	}
-	rt, err := router.Load(*cfgPath)
+	return &acpFlags{
+		backend: *backend, cfgPath: cfg, cwd: *cwd, adapter: adapt,
+		adapterArgs: adapterArgs, envKeys: *envKeys, sets: []string(sets),
+		verbose: *verbose, fallback: *fallback, waitMax: *waitMax,
+		queuePriority: *queuePriority, queueDeadline: *queueDeadline,
+		syncMode: *syncMode, syncMaxMB: *syncMaxMB, syncIfMissing: *syncIfMissing,
+		estMB: *estMB, traceFlag: *traceFlag, tasksFlag: *tasksFlag,
+		envFile: *envFile, envFrom: *envFrom, settingsPath: *settingsPath,
+		artifactsPath: *artifactsPath, ensure: *ensure,
+		localAdapter: *localAdapter, noLocalFallback: *noLocalFallback,
+		pathRewrite: *pathRewrite, mcpTunnel: *mcpTunnel, mcpURL: *mcpURL,
+		mcpSecret: *mcpSecret, mcpWrapper: *mcpWrapper,
+	}, nil
+}
+
+func main() {
+	f, err := parseAcpFlags(os.Args[1:])
 	if err != nil {
-		fail("加载配置 %s: %v", *cfgPath, err)
+		if errors.Is(err, errNoAdapter) {
+			fmt.Fprintln(os.Stderr, "用法: acp-remote -backend NAME -adapter /remote/path [adapter args...] [-env K1,K2] [-set K=V]...")
+			os.Exit(2)
+		}
+		var fe *flagParseError
+		if errors.As(err, &fe) {
+			fmt.Fprint(os.Stderr, fe.usage)
+			if errors.Is(fe.err, flag.ErrHelp) {
+				os.Exit(0)
+			}
+		}
+		os.Exit(2)
 	}
-	localCwd := *cwd
+	code, fatalMsg := runAcp(f)
+	if fatalMsg != "" {
+		fail("%s", fatalMsg)
+	}
+	os.Exit(code)
+}
+
+// acpConfig 是运行一次会话所需的派生配置：路由、路径映射、trace、
+// 任务记录路径、agent 类型与内存预算。
+type acpConfig struct {
+	rt        *router.Router
+	localCwd  string
+	remoteCwd string
+	fwd       *pathrewrite.Mapper
+	rev       *pathrewrite.Mapper
+	trace     string
+	tasksPath string
+	agent     string
+	policy    sched.Policy
+	estMB     int64
+}
+
+// loadAcpConfig 加载路由并派生本地/远端工作目录、路径映射与 trace。
+func loadAcpConfig(f *acpFlags) (*acpConfig, error) {
+	rt, err := router.Load(f.cfgPath)
+	if err != nil {
+		return nil, fmt.Errorf("加载配置 %s: %w", f.cfgPath, err)
+	}
+	localCwd := f.cwd
 	if localCwd == "" {
 		localCwd, _ = os.Getwd()
 	}
 	localCwd = filepath.Clean(localCwd)
-	remoteCwd := pathmap.Map(localCwd, rt.Config().PathMap)
-	fwdMap := pathrewrite.New(rt.Config().PathMap, false)
-	revMap := pathrewrite.New(rt.Config().PathMap, true)
-
-	ctx := context.Background()
-	trace := *traceFlag
-	if trace == "" {
-		trace = preflight.NewTraceID()
+	cfg := &acpConfig{
+		rt:        rt,
+		localCwd:  localCwd,
+		remoteCwd: pathmap.Map(localCwd, rt.Config().PathMap),
 	}
-	tlPath := strings.TrimSpace(*tasksFlag)
+	cfg.fwd = pathrewrite.New(rt.Config().PathMap, false)
+	cfg.rev = pathrewrite.New(rt.Config().PathMap, true)
+	cfg.trace = f.traceFlag
+	if cfg.trace == "" {
+		cfg.trace = preflight.NewTraceID()
+	}
+	tlPath := strings.TrimSpace(f.tasksFlag)
 	if tlPath == "off" || tlPath == "0" {
 		tlPath = ""
 	}
-	appendTask := func(rec tasklog.Record) {
+	cfg.tasksPath = tlPath
+	cfg.agent = agentFromAdapter(f.adapter)
+	cfg.policy = acpPolicy()
+	cfg.estMB = f.estMB
+	if cfg.estMB <= 0 {
+		cfg.estMB = cfg.policy.RemoteCost(cfg.agent)
+	}
+	return cfg, nil
+}
+
+// collectAcpEnv 收集要下发到远端的环境变量。
+// 0600 env 文件是轮换入口：文件里的值优先于 codeg spec 注入的进程环境，
+// 这样替换文件即可轮换密钥，不用重新创建/下发 custom agent。
+// settings.json 是原配置：模型变量以它为准，优先于 spec 的进程环境，
+// 但低于 env 文件；读不到/解析失败时告警并退回 spec 值，不致命。
+func collectAcpEnv(f *acpFlags, trace string) ([]string, error) {
+	fileEnv, ferr := loadEnvFile(f.envFrom)
+	if ferr != nil {
+		return nil, fmt.Errorf("读取 %s 失败: %w", f.envFrom, ferr)
+	}
+	settingsEnv, serr := loadSettingsEnv(f.settingsPath)
+	if serr != nil {
+		fmt.Fprintf(os.Stderr, "[acp-remote] 读原配置 %s 失败（%v），模型变量退回 spec 值\n", f.settingsPath, serr)
+		settingsEnv = map[string]string{}
+	}
+	envPairs := collectEnvPairs(strings.Split(f.envKeys, ","), fileEnv, settingsEnv, os.LookupEnv)
+	envPairs = append(envPairs, f.sets...)
+	// 远端 adapter/CLI 的日志里带上同一个 trace；它不含密钥。
+	envPairs = append(envPairs, "BRIDGE_TRACE_ID="+trace, "BRIDGE_TASK_ID="+trace)
+	return envPairs, nil
+}
+
+// effectiveWait 是 -wait 与 -queue-deadline 的实际等待上限（取较小者）。
+func effectiveWait(waitMax, queueDeadline time.Duration) time.Duration {
+	waitFor := waitMax
+	if queueDeadline > 0 && queueDeadline < waitFor {
+		waitFor = queueDeadline
+	}
+	return waitFor
+}
+
+// waitForTargets 实现 -wait：无可用远端时排队等待。返回排队开始时间
+// （零值表示没排过队，供任务记录填 QueuedMS）与更新后的 targets/rejected。
+//
+// 与 exec 共用同一个跨进程 FIFO 票据队列。只有队首能跑预检，
+// 避免多个等待者每 2s 一起抢刚释放的槽位；执行端 max_sessions 仍是最终闸门。
+func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts preflight.Options, agent string, estMB int64, trace string, targets []preflight.Target, rejected string) (time.Time, []preflight.Target, string) {
+	if len(targets) > 0 || f.waitMax <= 0 {
+		return time.Time{}, targets, rejected
+	}
+	queueStarted := time.Now()
+	queue := taskqueue.Open("")
+	waitFor := effectiveWait(f.waitMax, f.queueDeadline)
+	ticket := taskqueue.Ticket{
+		ID: trace, PID: os.Getpid(), StartTicks: taskqueue.SelfStartTicks(),
+		EstMB: estMB, Want: f.backend, Agent: agent,
+		Priority: f.queuePriority,
+	}
+	if f.queueDeadline > 0 {
+		ticket.DeadlineMS = queueStarted.Add(f.queueDeadline).UnixMilli()
+	}
+	queued := false
+	if _, qerr := queue.Enqueue(ticket); qerr != nil {
+		if f.verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] 排队 trace=%s：队列不可用（%v），退化为独立轮询；%s；最多等 %s\n",
+				trace, qerr, rejected, waitFor.String())
+		}
+	} else {
+		queued = true
+		if f.verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] 排队 trace=%s：%s；最多等 %s（priority=%d）\n",
+				trace, rejected, waitFor.String(), f.queuePriority)
+		}
+	}
+	deadline := time.Now().Add(waitFor)
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	lastPos := -2
+	for len(targets) == 0 && time.Now().Before(deadline) {
+		<-tick.C
+		if queued {
+			head, pos, total, herr := queue.Head(trace)
+			if herr != nil {
+				if _, e := queue.Enqueue(ticket); e != nil {
+					queued = false
+				}
+				continue
+			}
+			if !head {
+				if pos != lastPos && f.verbose {
+					lastPos = pos
+					fmt.Fprintf(os.Stderr, "[acp-remote] 排队 trace=%s：前面还有 %d 个（共 %d）\n",
+						trace, pos, total)
+				}
+				continue
+			}
+			lastPos = -1
+		}
+		for _, b := range rt.Config().Backends {
+			rt.Invalidate(b.Name)
+		}
+		targets, rejected = remoteTargets(rt, ctx, f.backend, opts, f.fallback, trace)
+		if len(targets) > 0 && queued {
+			_ = queue.Leave(trace)
+		}
+	}
+	if queued && len(targets) == 0 {
+		_ = queue.Leave(trace)
+	}
+	if len(targets) > 0 && f.verbose {
+		fmt.Fprintf(os.Stderr, "[acp-remote] 排队结束 trace=%s：backend=%s reason=%s\n",
+			trace, targets[0].Backend.Name, targets[0].Reason)
+	}
+	return queueStarted, targets, rejected
+}
+
+// acpRunner 是一次 acp-remote 运行的共享状态：参数、派生配置、
+// 任务记录、可重放输入与远端会话句柄。runTargets 的各步骤是它的方法，
+// 共享同一份任务记录与日志，避免 main 里层层传参。
+type acpRunner struct {
+	f                   *acpFlags
+	cfg                 *acpConfig
+	ctx                 context.Context
+	mgr                 *sched.Manager
+	envPairs            []string
+	logf                func(format string, args ...any)
+	appendTask          func(tasklog.Record)
+	rec                 tasklog.Record
+	startedAt           time.Time
+	peakRSS             atomic.Int64
+	remotePID           atomic.Int64
+	errTail             *tasklog.TailBuffer
+	queueStarted        time.Time
+	in                  *sessionclient.Input
+	outWriter           io.Writer
+	flushOut            func() error
+	activeClient        atomic.Pointer[client.Client]
+	mcpWrapperEffective atomic.Value
+	mcpCanonical        string
+}
+
+// newAcpRunner 建 runner 并写 start 任务记录。
+func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []string, queueStarted time.Time, targets []preflight.Target) *acpRunner {
+	r := &acpRunner{
+		f: f, cfg: cfg, ctx: context.Background(), mgr: mgr,
+		envPairs: envPairs, queueStarted: queueStarted,
+		errTail:   tasklog.NewTail(4096),
+		startedAt: time.Now(),
+	}
+	r.logf = func(format string, args ...any) {
+		if f.verbose {
+			// 远端 Meta 帧会带完整 argv（含环境变量）；日志必须脱敏。
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", cfg.trace, redactSecrets(fmt.Sprintf(format, args...)))
+		}
+	}
+	tlPath := cfg.tasksPath
+	r.appendTask = func(rec tasklog.Record) {
 		if tlPath != "" {
 			_ = tasklog.Append(tlPath, rec)
 		}
 	}
-	agent := agentFromAdapter(*adapter)
-	policy := acpPolicy()
-	if *estMB <= 0 {
-		*estMB = policy.RemoteCost(agent)
+	r.rec = tasklog.Record{
+		Phase: "start", Trace: cfg.trace, Kind: "acp", Agent: cfg.agent,
+		Cwd: cfg.remoteCwd, Adapter: filepath.Base(f.adapter), EstMB: cfg.estMB,
+		StartedAt: tasklog.NowMS(),
 	}
-
-	// 先收集要下发的环境变量：远端不可用时本地回退也要用同一份。
-	// 0600 env 文件是轮换入口：文件里的值优先于 codeg spec 注入的进程环境，
-	// 这样替换文件即可轮换密钥，不用重新创建/下发 custom agent。
-	// settings.json 是原配置：模型变量以它为准，优先于 spec 的进程环境，
-	// 但低于 env 文件；读不到/解析失败时告警并退回 spec 值，不致命。
-	fileEnv, ferr := loadEnvFile(*envFrom)
-	if ferr != nil {
-		fail("读取 %s 失败: %v", *envFrom, ferr)
+	if !queueStarted.IsZero() {
+		r.rec.QueuedMS = time.Since(queueStarted).Milliseconds()
 	}
-	settingsEnv, serr := loadSettingsEnv(*settingsPath)
-	if serr != nil {
-		fmt.Fprintf(os.Stderr, "[acp-remote] 读原配置 %s 失败（%v），模型变量退回 spec 值\n", *settingsPath, serr)
-		settingsEnv = map[string]string{}
+	if len(targets) > 0 {
+		setAcpTaskTarget(&r.rec, targets[0])
 	}
-	envPairs := collectEnvPairs(strings.Split(*envKeys, ","), fileEnv, settingsEnv, os.LookupEnv)
-	envPairs = append(envPairs, sets...)
-	// 远端 adapter/CLI 的日志里带上同一个 trace；它不含密钥。
-	envPairs = append(envPairs, "BRIDGE_TRACE_ID="+trace, "BRIDGE_TASK_ID="+trace)
+	r.appendTask(r.rec)
+	r.mcpCanonical = f.mcpWrapper
+	return r
+}
 
-	mgr := sched.NewManager(policy, sched.OpenStore(""))
-	opts := preflight.Options{NeedSession: true, Agent: agent, EstMB: *estMB, RemoteOnly: true}
-	targets, rejected := remoteTargets(rt, ctx, *backend, opts, *fallback, trace)
-
-	// -wait：与 exec 共用同一个跨进程 FIFO 票据队列。只有队首能跑预检，
-	// 避免多个等待者每 2s 一起抢刚释放的槽位；执行端 max_sessions 仍是最终闸门。
-	var queueStarted time.Time
-	if len(targets) == 0 && *waitMax > 0 {
-		queueStarted = time.Now()
-		queue := taskqueue.Open("")
-		waitFor := *waitMax
-		if *queueDeadline > 0 && *queueDeadline < waitFor {
-			waitFor = *queueDeadline
-		}
-		ticket := taskqueue.Ticket{
-			ID: trace, PID: os.Getpid(), StartTicks: taskqueue.SelfStartTicks(),
-			EstMB: *estMB, Want: *backend, Agent: agent,
-			Priority: *queuePriority,
-		}
-		if *queueDeadline > 0 {
-			ticket.DeadlineMS = queueStarted.Add(*queueDeadline).UnixMilli()
-		}
-		queued := false
-		if _, qerr := queue.Enqueue(ticket); qerr != nil {
-			if *verbose {
-				fmt.Fprintf(os.Stderr, "[acp-remote] 排队 trace=%s：队列不可用（%v），退化为独立轮询；%s；最多等 %s\n",
-					trace, qerr, rejected, waitFor.String())
-			}
-		} else {
-			queued = true
-			if *verbose {
-				fmt.Fprintf(os.Stderr, "[acp-remote] 排队 trace=%s：%s；最多等 %s（priority=%d）\n",
-					trace, rejected, waitFor.String(), *queuePriority)
-			}
-		}
-		deadline := time.Now().Add(waitFor)
-		tick := time.NewTicker(2 * time.Second)
-		defer tick.Stop()
-		lastPos := -2
-		for len(targets) == 0 && time.Now().Before(deadline) {
-			<-tick.C
-			if queued {
-				head, pos, total, herr := queue.Head(trace)
-				if herr != nil {
-					if _, e := queue.Enqueue(ticket); e != nil {
-						queued = false
-					}
-					continue
-				}
-				if !head {
-					if pos != lastPos && *verbose {
-						lastPos = pos
-						fmt.Fprintf(os.Stderr, "[acp-remote] 排队 trace=%s：前面还有 %d 个（共 %d）\n",
-							trace, pos, total)
-					}
-					continue
-				}
-				lastPos = -1
-			}
-			for _, b := range rt.Config().Backends {
-				rt.Invalidate(b.Name)
-			}
-			targets, rejected = remoteTargets(rt, ctx, *backend, opts, *fallback, trace)
-			if len(targets) > 0 && queued {
-				_ = queue.Leave(trace)
-			}
-		}
-		if queued && len(targets) == 0 {
-			_ = queue.Leave(trace)
-		}
-		if len(targets) > 0 && *verbose {
-			fmt.Fprintf(os.Stderr, "[acp-remote] 排队结束 trace=%s：backend=%s reason=%s\n",
-				trace, targets[0].Backend.Name, targets[0].Reason)
-		}
-	}
-
-	logf := func(format string, args ...any) {
-		if *verbose {
-			// 远端 Meta 帧会带完整 argv（含环境变量）；日志必须脱敏。
-			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, redactSecrets(fmt.Sprintf(format, args...)))
-		}
-	}
-
+// setupIO 接 stdin/stdout：pathrewrite 分帧 + session/new 钩子 + MCP 改写。
+// stdin/stdout 以参数传入（生产传 os.Stdin/os.Stdout），便于单测。
+func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
+	f := r.f
 	// stdin 只能有一个读者：跨候选/本地回退共用同一份可重放输入。
-	in := sessionclient.NewInput(8 << 20)
+	r.in = sessionclient.NewInput(8 << 20)
 	// session/new 钩子：拦截 codeg -> 远端方向的 session/new，在转发前
 	// (1) 保证远端 cwd 存在（全新工作区从未被 -cwd 同步推送），
 	// (2) mode=resume 时把控制面的 transcript 推到执行端（方案 A）。
 	// 始终走 pathrewrite.Reader：它按行分帧，映射为空时原样透传；
 	// 钩子拿到的是改写前的原始行（本地拼写的 cwd），正好是 push-session 要的。
 	// -path-rewrite 关掉时传空映射，只分帧、不改写路径。
-	// mkdir 要的 client 在落点循环里才有：用 atomic 指针跨过这个时差；
+	// mkdir 要的 client 在落点循环里才有：用 runner 上的原子指针跨过这个时差；
 	// session/new 只在 Initialize 应答后才到，那时 client 早已就位。
-	var activeClient atomic.Pointer[client.Client]
-	mkdirRemote := func(ctx context.Context, remoteCwd string) error {
-		return ensureRemoteDir(ctx, activeClient.Load(), remoteCwd)
-	}
-	fwd := fwdMap
-	if !*pathRewrite {
+	fwd := r.cfg.fwd
+	if !f.pathRewrite {
 		fwd = nil
 	}
-	rwReader := pathrewrite.NewReader(os.Stdin, fwd)
-	rwReader.OnRawLine = sessionNewHook(logf, fwd, mkdirRemote)
+	rwReader := pathrewrite.NewReader(stdin, fwd)
+	rwReader.OnRawLine = sessionNewHook(r.logf, fwd, r.mkdirRemote)
 	// MCP wrapper 生效路径：ensureMCPTunnel 在落点循环里才定下来
 	//（canonical 装不上时回退到可写路径）；session/new 只在 Initialize
 	// 应答后才到，那时路径早已就位。只要 wrapper 生效就改写：codeg 在
 	// session/new 里写的是本机客户端（/usr/local/bin/codeg-mcp），不是
 	// canonical wrapper 路径，所以即使 eff == canonical 也必须改。
-	var mcpWrapperEffective atomic.Value
-	mcpWrapperEffective.Store("")
-	mcpCanonical := *mcpWrapper
+	r.mcpWrapperEffective.Store("")
 	rwReader.Transform = func(line []byte) []byte {
-		eff, _ := mcpWrapperEffective.Load().(string)
+		eff, _ := r.mcpWrapperEffective.Load().(string)
 		if eff == "" {
 			return nil
 		}
-		return rewriteMCPCommand(line, mcpCanonical, eff)
+		return rewriteMCPCommand(line, r.mcpCanonical, eff)
 	}
-	inReader := io.Reader(rwReader)
-	go in.Feed(inReader)
-	outWriter := io.Writer(os.Stdout)
-	var flushOut func() error
-	if *pathRewrite && !revMap.Empty() {
-		w := pathrewrite.NewWriter(os.Stdout, revMap)
-		outWriter = w
-		flushOut = w.Flush
+	go r.in.Feed(rwReader)
+	r.outWriter = stdout
+	if f.pathRewrite && !r.cfg.rev.Empty() {
+		w := pathrewrite.NewWriter(stdout, r.cfg.rev)
+		r.outWriter = w
+		r.flushOut = w.Flush
 	}
+}
 
-	startedAt := time.Now()
-	var peakRSS atomic.Int64
-	var remotePID atomic.Int64
-	errTail := tasklog.NewTail(4096)
-	rec := tasklog.Record{
-		Phase: "start", Trace: trace, Kind: "acp", Agent: agent,
-		Cwd: remoteCwd, Adapter: filepath.Base(*adapter), EstMB: *estMB,
-		StartedAt: tasklog.NowMS(),
+// mkdirRemote 是 session/new 钩子的远端建目录回调。
+func (r *acpRunner) mkdirRemote(ctx context.Context, remoteCwd string) error {
+	return ensureRemoteDir(ctx, r.activeClient.Load(), remoteCwd)
+}
+
+// endAttempt 结束当前落点但允许继续换端。
+func (r *acpRunner) endAttempt(code int, errText, errCode string) {
+	r.rec.Phase = "end"
+	r.rec.EndedAt = tasklog.NowMS()
+	r.rec.DurMS = time.Since(r.startedAt).Milliseconds()
+	r.rec.ExitCode = code
+	r.rec.Error = errText
+	r.rec.ErrorCode = errCode
+	r.rec.PeakRSSMB = r.peakRSS.Load()
+	r.rec.RemotePID = int(r.remotePID.Load())
+	r.rec.StderrTail = r.errTail.String()
+	if errText == "" && code != 0 && r.rec.StderrTail != "" {
+		r.rec.Error = "exit=" + strconv.Itoa(code) + " stderr: " + r.rec.StderrTail
 	}
-	if !queueStarted.IsZero() {
-		rec.QueuedMS = time.Since(queueStarted).Milliseconds()
+	r.appendTask(r.rec)
+}
+
+// endTask 结束后退出。
+func (r *acpRunner) endTask(code int, errText string) { r.endAttempt(code, errText, "") }
+
+// markLocal 把任务记录切换到本地回退：结束远端落点，再写一条本地 start 记录。
+func (r *acpRunner) markLocal(reason string) {
+	prev := r.rec.Backend
+	r.endAttempt(1, reason, "remote_fallback")
+	r.rec.Backend = "local"
+	r.rec.Mode = "local"
+	r.rec.Reason = reason
+	r.rec.FallbackFrom = prev
+	r.rec.Phase = "start"
+	r.rec.ExitCode = 0
+	r.rec.Error = ""
+	r.rec.ErrorCode = ""
+	r.rec.PeakRSSMB = 0
+	r.rec.RemotePID = 0
+	r.rec.StderrTail = ""
+	r.peakRSS.Store(0)
+	r.remotePID.Store(0)
+	r.appendTask(r.rec)
+}
+
+// pullWorkspace 按 -sync 把远端工作区拉回本地（只在 pull/both 时）。
+func (r *acpRunner) pullWorkspace(c *client.Client) {
+	if !syncOn(r.f.syncMode, "pull") {
+		return
 	}
-	if len(targets) > 0 {
-		setAcpTaskTarget(&rec, targets[0])
+	sctx, cancel := context.WithTimeout(r.ctx, 10*time.Minute)
+	defer cancel()
+	n, err := c.PullDir(sctx, r.cfg.remoteCwd, r.cfg.localCwd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s workspace pull 失败: %v\n", r.cfg.trace, err)
+		return
 	}
-	appendTask(rec)
-	// endAttempt 结束当前落点但允许继续换端；endTask 结束后退出。
-	endAttempt := func(code int, errText, errCode string) {
-		rec.Phase = "end"
-		rec.EndedAt = tasklog.NowMS()
-		rec.DurMS = time.Since(startedAt).Milliseconds()
-		rec.ExitCode = code
-		rec.Error = errText
-		rec.ErrorCode = errCode
-		rec.PeakRSSMB = peakRSS.Load()
-		rec.RemotePID = int(remotePID.Load())
-		rec.StderrTail = errTail.String()
-		if errText == "" && code != 0 && rec.StderrTail != "" {
-			rec.Error = "exit=" + strconv.Itoa(code) + " stderr: " + rec.StderrTail
+	if r.f.verbose {
+		fmt.Fprintf(os.Stderr, "[acp-remote] workspace pulled <- %s (%d files, trace=%s)\n",
+			r.cfg.remoteCwd, n, r.cfg.trace)
+	}
+}
+
+// runAcp 是 main 的可测试主体。返回进程退出码；fatalMsg 非空时调用方
+// 用 fail() 打印并以 1 退出（与原来 fatal() 的文案一致）。
+func runAcp(f *acpFlags) (code int, fatalMsg string) {
+	cfg, err := loadAcpConfig(f)
+	if err != nil {
+		return 1, err.Error()
+	}
+	envPairs, err := collectAcpEnv(f, cfg.trace)
+	if err != nil {
+		return 1, err.Error()
+	}
+	ctx := context.Background()
+	mgr := sched.NewManager(cfg.policy, sched.OpenStore(""))
+	opts := preflight.Options{NeedSession: true, Agent: cfg.agent, EstMB: cfg.estMB, RemoteOnly: true}
+	targets, rejected := remoteTargets(cfg.rt, ctx, f.backend, opts, f.fallback, cfg.trace)
+	queueStarted, targets, rejected := waitForTargets(cfg.rt, ctx, f, opts, cfg.agent, cfg.estMB, cfg.trace, targets, rejected)
+	r := newAcpRunner(f, cfg, mgr, envPairs, queueStarted, targets)
+	r.setupIO(os.Stdin, os.Stdout)
+	return r.runTargets(targets, rejected)
+}
+
+// noTargets 处理“一个可用远端都没有”：本地回退，否则致命。
+func (r *acpRunner) noTargets(rejected string) (int, string) {
+	f := r.f
+	if f.localAdapter != "" && !f.noLocalFallback {
+		if f.verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] remote unavailable (%s); local fallback trace=%s adapter=%s\n",
+				rejected, r.cfg.trace, f.localAdapter)
 		}
-		appendTask(rec)
+		r.markLocal("remote unavailable")
+		code := runLocalFallback(f.localAdapter, r.cfg.localCwd, f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		r.endTask(code, "")
+		return code, ""
 	}
-	endTask := func(code int, errText string) { endAttempt(code, errText, "") }
-	fatal := func(format string, args ...any) {
-		msg := fmt.Sprintf(format, args...)
-		endTask(1, msg)
-		fail("%s", msg)
-	}
-	markLocal := func(reason string) {
-		prev := rec.Backend
-		endAttempt(1, reason, "remote_fallback")
-		rec.Backend = "local"
-		rec.Mode = "local"
-		rec.Reason = reason
-		rec.FallbackFrom = prev
-		rec.Phase = "start"
-		rec.ExitCode = 0
-		rec.Error = ""
-		rec.ErrorCode = ""
-		rec.PeakRSSMB = 0
-		rec.RemotePID = 0
-		rec.StderrTail = ""
-		peakRSS.Store(0)
-		remotePID.Store(0)
-		appendTask(rec)
-	}
+	msg := fmt.Sprintf("无可用远端后端：%s（trace=%s）", rejected, r.cfg.trace)
+	r.endTask(1, msg)
+	return 1, msg
+}
 
+// stepOutcome 是 runTargets 里每一步失败后的处置。
+type stepOutcome int
+
+const (
+	stepNext  stepOutcome = iota // 换下一个远端
+	stepExit                     // 直接退出（本地回退已跑完或会话已退出）
+	stepFatal                    // 致命：end 任务记录已写，返回 fatal 文案
+)
+
+// stepResult 是 handleStepError / handleSessionResult 的返回值。
+type stepResult struct {
+	action stepOutcome
+	code   int    // action==stepExit 时的进程退出码；stepFatal 时为 1
+	fatal  string // action==stepFatal 时的文案
+}
+
+// stepSpec 描述 artifacts/push/buildArgv 三步各自的失败文案。
+type stepSpec struct {
+	nextLabel   string // 换下一个远端时的日志标签
+	localReason string // 本地回退时记到任务记录里的原因
+	localLog    string // 本地回退时的 stderr 日志（空=不打）
+	fatalFormat string // 致命文案格式（%v=错误，%s=后端，%s=trace）
+}
+
+var artifactStep = stepSpec{
+	nextLabel:   "工件准备失败",
+	localReason: "artifact ensure failed",
+	localLog:    "工件准备失败；本地回退",
+	fatalFormat: "远端工件准备失败: %v (backend=%s trace=%s)",
+}
+
+var pushStep = stepSpec{
+	nextLabel:   "workspace push 失败",
+	localReason: "workspace push failed",
+	fatalFormat: "workspace push 失败: %v (backend=%s trace=%s)",
+}
+
+var argvStep = stepSpec{
+	nextLabel:   "环境下发失败",
+	localReason: "env upload failed",
+	fatalFormat: "下发环境变量失败: %v (backend=%s trace=%s)",
+}
+
+// handleStepError 是 artifacts/push/buildArgv 三步共用的失败处置：
+// 记一次远端失败；还有下一个远端就换端；否则本地回退（跑完即退出）；
+// 否则致命。调用方按返回值继续循环 / 退出 / 返回 fatal。
+func (r *acpRunner) handleStepError(backend string, err error, errCode string, i, ntargets int, spec stepSpec) stepResult {
+	r.mgr.NoteRemoteFailure(backend, err.Error())
+	if i < ntargets-1 {
+		r.endAttempt(1, err.Error(), errCode)
+		if r.f.verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] %s %s：%v；换下一个远端 (trace=%s)\n",
+				backend, spec.nextLabel, err, r.cfg.trace)
+		}
+		return stepResult{action: stepNext}
+	}
+	if r.f.localAdapter != "" && !r.f.noLocalFallback {
+		if spec.localLog != "" && r.f.verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] %s (trace=%s)\n", spec.localLog, r.cfg.trace)
+		}
+		r.markLocal(spec.localReason)
+		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		r.endTask(code, "")
+		return stepResult{action: stepExit, code: code}
+	}
+	msg := fmt.Sprintf(spec.fatalFormat, err, backend, r.cfg.trace)
+	r.endTask(1, msg)
+	return stepResult{action: stepFatal, code: 1, fatal: msg}
+}
+
+// runTargets 按预检顺序尝试各远端；返回 (退出码, fatal 文案)。
+func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int, string) {
 	if len(targets) == 0 {
-		if *localAdapter != "" && !*noLocalFallback {
-			if *verbose {
-				fmt.Fprintf(os.Stderr, "[acp-remote] remote unavailable (%s); local fallback trace=%s adapter=%s\n",
-					rejected, trace, *localAdapter)
-			}
-			markLocal("remote unavailable")
-			code := runLocalFallback(*localAdapter, localCwd, adapterArgs, envPairs, in, trace)
-			endTask(code, "")
-			os.Exit(code)
-		}
-		fatal("无可用远端后端：%s（trace=%s）", rejected, trace)
+		return r.noTargets(rejected)
 	}
-
+	f := r.f
+	ctx := r.ctx
 	for i, target := range targets {
 		b := target.Backend
-		if *verbose {
+		if f.verbose {
 			// reason 可能包含租约剩余时间；不打印 argv，避免环境变量泄漏。
 			fmt.Fprintf(os.Stderr, "[acp-remote] preflight trace=%s backend=%s reason=%s est_mb=%d\n",
-				trace, b.Name, target.Reason, *estMB)
+				r.cfg.trace, b.Name, target.Reason, r.cfg.estMB)
 		}
 		c := client.New(b)
-		activeClient.Store(c)
+		r.activeClient.Store(c)
 
-		if *ensure {
-			if err := ensureArtifacts(ctx, c, *artifactsPath, *adapter,
-				envValue(envPairs, "CLAUDE_CODE_EXECUTABLE"), *verbose); err != nil {
-				mgr.NoteRemoteFailure(b.Name, err.Error())
-				if i < len(targets)-1 {
-					endAttempt(1, err.Error(), "artifact_failed")
-					if *verbose {
-						fmt.Fprintf(os.Stderr, "[acp-remote] %s 工件准备失败：%v；换下一个远端 (trace=%s)\n",
-							b.Name, err, trace)
-					}
-					continue
-				}
-				if *localAdapter != "" && !*noLocalFallback {
-					if *verbose {
-						fmt.Fprintf(os.Stderr, "[acp-remote] 工件准备失败；本地回退 (trace=%s)\n", trace)
-					}
-					markLocal("artifact ensure failed")
-					code := runLocalFallback(*localAdapter, localCwd, adapterArgs, envPairs, in, trace)
-					endTask(code, "")
-					os.Exit(code)
-				}
-				fatal("远端工件准备失败: %v (backend=%s trace=%s)", err, b.Name, trace)
-			}
-		}
-
-		if *mcpTunnel {
-			if eff, err := ensureMCPTunnel(ctx, c, *mcpURL, *mcpSecret, *mcpWrapper, *verbose); err != nil {
-				mcpWrapperEffective.Store("")
-				if *verbose {
-					fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s mcp 隧道准备失败（会话继续）: %v\n", trace, err)
-				}
-			} else {
-				mcpWrapperEffective.Store(eff)
-			}
-		}
-
-		// 会话前把本地 workspace 推到远端（排除 .git/node_modules 等）。
-		// -sync push 显式强制；默认只在远端 cwd 不存在时自愈（新 Colab runtime）。
-		pushWorkspace := syncOn(*syncMode, "push")
-		if !pushWorkspace && *syncIfMissing {
-			missing, serr := workspaceMissing(ctx, c, localCwd, remoteCwd)
-			if serr != nil {
-				if *verbose {
-					fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 探测远端工作区失败: %v\n", trace, serr)
-				}
-			} else if missing {
-				pushWorkspace = true
-				if *verbose {
-					fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 远端工作区缺失/为空，先推送 %s -> %s\n",
-						trace, localCwd, remoteCwd)
-				}
-			}
-		}
-		if pushWorkspace {
-			// localDirSize 返回 bytes；-sync-max-mb 是 MB，必须换算后再比较。
-			sizeBytes, szErr := localDirSize(localCwd)
-			var max int64
-			if *syncMaxMB > 0 {
-				max = *syncMaxMB << 20
-				if szErr == nil && sizeBytes > max {
-					szErr = fmt.Errorf("本地目录 %dMB 超过 -sync-max-mb=%d",
-						(sizeBytes+(1<<20)-1)>>20, *syncMaxMB)
-				}
-			}
-			if szErr == nil {
-				sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-				_, szErr = c.PushDirBuffered(sctx, localCwd, remoteCwd, max)
-				cancel()
-			}
-			if szErr != nil {
-				mgr.NoteRemoteFailure(b.Name, szErr.Error())
-				if i < len(targets)-1 {
-					endAttempt(1, szErr.Error(), "sync_failed")
-					if *verbose {
-						fmt.Fprintf(os.Stderr, "[acp-remote] %s workspace push 失败：%v；换下一个远端 (trace=%s)\n",
-							b.Name, szErr, trace)
-					}
-					continue
-				}
-				if *localAdapter != "" && !*noLocalFallback {
-					markLocal("workspace push failed")
-					code := runLocalFallback(*localAdapter, localCwd, adapterArgs, envPairs, in, trace)
-					endTask(code, "")
-					os.Exit(code)
-				}
-				fatal("workspace push 失败: %v (backend=%s trace=%s)", szErr, b.Name, trace)
-			}
-			if *verbose {
-				fmt.Fprintf(os.Stderr, "[acp-remote] workspace pushed -> %s (trace=%s)\n", remoteCwd, trace)
-			}
-		}
-
-		argv, envPath, err := buildArgv(ctx, c, *adapter, adapterArgs, envPairs, *envFile, trace)
-		if err != nil {
-			mgr.NoteRemoteFailure(b.Name, err.Error())
-			if i < len(targets)-1 {
-				endAttempt(1, err.Error(), "env_upload_failed")
-				if *verbose {
-					fmt.Fprintf(os.Stderr, "[acp-remote] %s 环境下发失败：%v；换下一个远端 (trace=%s)\n",
-						b.Name, err, trace)
+		if f.ensure {
+			if err := ensureArtifacts(ctx, c, f.artifactsPath, f.adapter,
+				envValue(r.envPairs, "CLAUDE_CODE_EXECUTABLE"), f.verbose); err != nil {
+				if s := r.handleStepError(b.Name, err, "artifact_failed", i, len(targets), artifactStep); s.action != stepNext {
+					return s.code, s.fatal
 				}
 				continue
 			}
-			if *localAdapter != "" && !*noLocalFallback {
-				markLocal("env upload failed")
-				code := runLocalFallback(*localAdapter, localCwd, adapterArgs, envPairs, in, trace)
-				endTask(code, "")
-				os.Exit(code)
-			}
-			fatal("下发环境变量失败: %v (backend=%s trace=%s)", err, b.Name, trace)
 		}
 
-		syncPull := func() {
-			if !syncOn(*syncMode, "pull") {
-				return
-			}
-			sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-			defer cancel()
-			n, err := c.PullDir(sctx, remoteCwd, localCwd)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s workspace pull 失败: %v\n", trace, err)
-				return
-			}
-			if *verbose {
-				fmt.Fprintf(os.Stderr, "[acp-remote] workspace pulled <- %s (%d files, trace=%s)\n",
-					remoteCwd, n, trace)
-			}
-		}
-		peakRSS.Store(0)
-		remotePID.Store(0)
-		stopSample := make(chan struct{})
-		pidCh := make(chan int, 1)
-		go procsample.Sample(ctx, c, pidCh, stopSample, 10*time.Second, *verbose,
-			func(format string, args ...any) {
-				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s "+format+"\n",
-					append([]any{trace}, args...)...)
-			}, &peakRSS)
-		res := sessionclient.Run(ctx, sessionclient.Config{
-			Dial: func(dctx context.Context) (*websocket.Conn, error) {
-				return c.SessionTraced(dctx, remoteCwd, argv, trace)
-			},
-			Input:  in,
-			Stdout: outWriter,
-			Stderr: io.MultiWriter(os.Stderr, errTail),
-			Logf:   logf,
-			OnMeta: func(pid int) {
-				remotePID.Store(int64(pid))
-				select {
-				case pidCh <- pid:
-				default:
+		if f.mcpTunnel {
+			if eff, err := ensureMCPTunnel(ctx, c, f.mcpURL, f.mcpSecret, f.mcpWrapper, f.verbose); err != nil {
+				r.mcpWrapperEffective.Store("")
+				if f.verbose {
+					fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s mcp 隧道准备失败（会话继续）: %v\n", r.cfg.trace, err)
 				}
-			},
-			MaxAttempts:   1,
-			FirstAttempts: 1,
-			// 执行端拒绝启动、但原因是"暂时性"的（cwd 属主抖动 → chdir EACCES、
-			// fd 用光、ENOSPC……）时多等几秒，而不是立刻换后端/回落本地。
-			// 2026-11-23：/work/bridge 属主被临时改掉，执行端 chdir 返回 EACCES，
-			// 一次抖动把会话判死；这条路径和 shim 用的是同一个 sessionclient。
-			// 0 = 关闭（保持旧的"立即让位"行为）。
-			StartRetryAttempts: atoiOrTolerant(envOr("BRIDGE_START_RETRY_ATTEMPTS", "10"), 10),
-			PingEvery:          25 * time.Second,
-		})
-		close(stopSample)
-		activeClient.Store(nil)
-		if flushOut != nil {
-			_ = flushOut()
-		}
-		cleanupEnvFile(c, envPath)
-		if res.Exited {
-			mgr.NoteRemoteSuccess(b.Name)
-			syncPull()
-			endTask(res.Code, "")
-			os.Exit(res.Code)
-		}
-		if res.NeverConnected {
-			mgr.NoteRemoteFailure(b.Name, res.Reason)
-		} else {
-			mgr.NoteRemoteSuccess(b.Name)
-		}
-		// Fallback 只有在远端没有产生任何输出、且输入从第 0 字节仍完整时才为真。
-		// 这种情况下换后端/本地重跑不会重复副作用；否则只能报错。
-		if res.Fallback && i < len(targets)-1 {
-			code := res.Code
-			if code <= 0 {
-				code = 1
+			} else {
+				r.mcpWrapperEffective.Store(eff)
 			}
-			endAttempt(code, res.Reason, res.ErrorCode)
-			rec.Backend = targets[i+1].Backend.Name
-			rec.Mode = "remote"
-			rec.Reason = targets[i+1].Reason
-			rec.FallbackFrom = b.Name
-			rec.Phase = "start"
-			rec.ExitCode = 0
-			rec.Error = ""
-			rec.ErrorCode = ""
-			rec.PeakRSSMB = 0
-			rec.RemotePID = 0
-			appendTask(rec)
-			if *verbose {
-				fmt.Fprintf(os.Stderr, "[acp-remote] %s 未建立/未产出，换下一个远端 (trace=%s code=%s): %s\n",
-					b.Name, trace, res.ErrorCode, res.Reason)
+		}
+
+		if err := r.maybePushWorkspace(ctx, c); err != nil {
+			if s := r.handleStepError(b.Name, err, "sync_failed", i, len(targets), pushStep); s.action != stepNext {
+				return s.code, s.fatal
 			}
 			continue
 		}
-		if res.Fallback && *localAdapter != "" && !*noLocalFallback {
-			if *verbose {
-				fmt.Fprintf(os.Stderr, "[acp-remote] %s 不可用；本地回退 (trace=%s code=%s): %s\n",
-					b.Name, trace, res.ErrorCode, res.Reason)
+
+		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, r.envPairs, f.envFile, r.cfg.trace)
+		if err != nil {
+			if s := r.handleStepError(b.Name, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
+				return s.code, s.fatal
 			}
-			markLocal("session start failed: " + res.ErrorCode)
-			code := runLocalFallback(*localAdapter, localCwd, adapterArgs, envPairs, in, trace)
-			endTask(code, "")
-			os.Exit(code)
+			continue
 		}
-		if !res.Fallback {
-			syncPull()
+
+		res := r.runSession(ctx, c, argv, envPath)
+		if s := r.handleSessionResult(c, res, i, targets); s.action != stepNext {
+			return s.code, s.fatal
 		}
-		endAttempt(res.Code, res.Reason, res.ErrorCode)
-		fail("远端会话异常结束: %s (error_code=%s code=%d backend=%s trace=%s)",
-			res.Reason, res.ErrorCode, res.Code, b.Name, trace)
 	}
-	fatal("所有远端后端均不可用（trace=%s）", trace)
+	msg := fmt.Sprintf("所有远端后端均不可用（trace=%s）", r.cfg.trace)
+	r.endTask(1, msg)
+	return 1, msg
+}
+
+// maybePushWorkspace 决定是否推送并执行推送；返回 error（nil=不用推或推成功）。
+//
+// 会话前把本地 workspace 推到远端（排除 .git/node_modules 等）。
+// -sync push 显式强制；默认只在远端 cwd 不存在时自愈（新 Colab runtime）。
+func (r *acpRunner) maybePushWorkspace(ctx context.Context, c *client.Client) error {
+	pushWorkspace := syncOn(r.f.syncMode, "push")
+	if !pushWorkspace && r.f.syncIfMissing {
+		missing, serr := workspaceMissing(ctx, c, r.cfg.localCwd, r.cfg.remoteCwd)
+		if serr != nil {
+			if r.f.verbose {
+				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 探测远端工作区失败: %v\n", r.cfg.trace, serr)
+			}
+		} else if missing {
+			pushWorkspace = true
+			if r.f.verbose {
+				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 远端工作区缺失/为空，先推送 %s -> %s\n",
+					r.cfg.trace, r.cfg.localCwd, r.cfg.remoteCwd)
+			}
+		}
+	}
+	if !pushWorkspace {
+		return nil
+	}
+	// localDirSize 返回 bytes；-sync-max-mb 是 MB，必须换算后再比较。
+	sizeBytes, szErr := localDirSize(r.cfg.localCwd)
+	var max int64
+	if r.f.syncMaxMB > 0 {
+		max = r.f.syncMaxMB << 20
+		if szErr == nil && sizeBytes > max {
+			szErr = fmt.Errorf("本地目录 %dMB 超过 -sync-max-mb=%d",
+				(sizeBytes+(1<<20)-1)>>20, r.f.syncMaxMB)
+		}
+	}
+	if szErr == nil {
+		sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		_, szErr = c.PushDirBuffered(sctx, r.cfg.localCwd, r.cfg.remoteCwd, max)
+		cancel()
+	}
+	if szErr != nil {
+		return szErr
+	}
+	if r.f.verbose {
+		fmt.Fprintf(os.Stderr, "[acp-remote] workspace pushed -> %s (trace=%s)\n", r.cfg.remoteCwd, r.cfg.trace)
+	}
+	return nil
+}
+
+// runSession 启动一次远端会话并返回其结果；采样与 env 文件清理在此收尾。
+func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []string, envPath string) sessionclient.Result {
+	r.peakRSS.Store(0)
+	r.remotePID.Store(0)
+	stopSample := make(chan struct{})
+	pidCh := make(chan int, 1)
+	go procsample.Sample(ctx, c, pidCh, stopSample, 10*time.Second, r.f.verbose,
+		func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s "+format+"\n",
+				append([]any{r.cfg.trace}, args...)...)
+		}, &r.peakRSS)
+	res := sessionclient.Run(ctx, sessionclient.Config{
+		Dial: func(dctx context.Context) (*websocket.Conn, error) {
+			return c.SessionTraced(dctx, r.cfg.remoteCwd, argv, r.cfg.trace)
+		},
+		Input:  r.in,
+		Stdout: r.outWriter,
+		Stderr: io.MultiWriter(os.Stderr, r.errTail),
+		Logf:   r.logf,
+		OnMeta: func(pid int) {
+			r.remotePID.Store(int64(pid))
+			select {
+			case pidCh <- pid:
+			default:
+			}
+		},
+		MaxAttempts:   1,
+		FirstAttempts: 1,
+		// 执行端拒绝启动、但原因是“暂时性”的（cwd 属主抖动 → chdir EACCES、
+		// fd 用光、ENOSPC……）时多等几秒，而不是立刻换后端/回落本地。
+		// 2026-11-23：/work/bridge 属主被临时改掉，执行端 chdir 返回 EACCES，
+		// 一次抖动把会话判死；这条路径和 shim 用的是同一个 sessionclient。
+		// 0 = 关闭（保持旧的“立即让位”行为）。
+		StartRetryAttempts: atoiOrTolerant(envOr("BRIDGE_START_RETRY_ATTEMPTS", "10"), 10),
+		PingEvery:          25 * time.Second,
+	})
+	close(stopSample)
+	r.activeClient.Store(nil)
+	if r.flushOut != nil {
+		_ = r.flushOut()
+	}
+	cleanupEnvFile(c, envPath)
+	return res
+}
+
+// handleSessionResult 处理一次 sessionclient.Run 的结果：
+// 成功退出 -> stepExit；可换端 -> stepNext；可本地回退 -> stepExit；
+// 否则 endAttempt + fatal 文案。
+//
+// Fallback 只有在远端没有产生任何输出、且输入从第 0 字节仍完整时才为真。
+// 这种情况下换后端/本地重跑不会重复副作用；否则只能报错。
+func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Result, i int, targets []preflight.Target) stepResult {
+	b := targets[i].Backend
+	if res.Exited {
+		r.mgr.NoteRemoteSuccess(b.Name)
+		r.pullWorkspace(c)
+		r.endTask(res.Code, "")
+		return stepResult{action: stepExit, code: res.Code}
+	}
+	if res.NeverConnected {
+		r.mgr.NoteRemoteFailure(b.Name, res.Reason)
+	} else {
+		r.mgr.NoteRemoteSuccess(b.Name)
+	}
+	if res.Fallback && i < len(targets)-1 {
+		code := res.Code
+		if code <= 0 {
+			code = 1
+		}
+		r.endAttempt(code, res.Reason, res.ErrorCode)
+		r.rec.Backend = targets[i+1].Backend.Name
+		r.rec.Mode = "remote"
+		r.rec.Reason = targets[i+1].Reason
+		r.rec.FallbackFrom = b.Name
+		r.rec.Phase = "start"
+		r.rec.ExitCode = 0
+		r.rec.Error = ""
+		r.rec.ErrorCode = ""
+		r.rec.PeakRSSMB = 0
+		r.rec.RemotePID = 0
+		r.appendTask(r.rec)
+		if r.f.verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] %s 未建立/未产出，换下一个远端 (trace=%s code=%s): %s\n",
+				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
+		}
+		return stepResult{action: stepNext}
+	}
+	if res.Fallback && r.f.localAdapter != "" && !r.f.noLocalFallback {
+		if r.f.verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] %s 不可用；本地回退 (trace=%s code=%s): %s\n",
+				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
+		}
+		r.markLocal("session start failed: " + res.ErrorCode)
+		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		r.endTask(code, "")
+		return stepResult{action: stepExit, code: code}
+	}
+	if !res.Fallback {
+		r.pullWorkspace(c)
+	}
+	r.endAttempt(res.Code, res.Reason, res.ErrorCode)
+	msg := fmt.Sprintf("远端会话异常结束: %s (error_code=%s code=%d backend=%s trace=%s)",
+		res.Reason, res.ErrorCode, res.Code, b.Name, r.cfg.trace)
+	return stepResult{action: stepFatal, code: 1, fatal: msg}
 }
 
 // remoteTargets 返回按预检顺序排列的可用远端；Want 为空时返回全部可用项。
