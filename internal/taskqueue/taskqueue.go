@@ -24,7 +24,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -65,7 +64,6 @@ type fileFormat struct {
 // Store 是队列文件。零值不可用；用 Open。
 type Store struct {
 	path string
-	mu   sync.Mutex
 }
 
 // Open 返回队列；path 为空时用 DefaultPath。

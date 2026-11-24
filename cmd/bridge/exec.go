@@ -676,24 +676,6 @@ func mustRouter(path string) *router.Router {
 	return rt
 }
 
-func pickBackend(rt *router.Router, ctx context.Context, want string, needSession bool) client.Backend {
-	if want != "" {
-		for _, b := range rt.Config().Backends {
-			if b.Name == want {
-				return b
-			}
-		}
-		fmt.Fprintf(os.Stderr, "未找到后端 %q\n", want)
-		os.Exit(1)
-	}
-	b, _, err := rt.Pick(ctx, needSession)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "无可用后端: %v\n", err)
-		os.Exit(1)
-	}
-	return b
-}
-
 // pickRemoteBackend 用于 sync：必须选一个真正的远端执行端。
 //
 // pickBackend(needSession=false) 会把 local 后端也算作候选；sync 的路径映射

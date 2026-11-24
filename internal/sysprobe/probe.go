@@ -35,7 +35,6 @@ type Probe struct {
 	prevCPU   cpuSample
 	prevNet   netSample
 	prevProcs map[int]procTick
-	prevAt    time.Time
 	users     map[int]string
 	now       func() time.Time // 可注入，测试里用假时钟断言速率
 }

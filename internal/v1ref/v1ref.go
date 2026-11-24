@@ -44,7 +44,6 @@ const (
 
 var (
 	ErrClosed = errors.New("tunnel: closed")
-	errEOF    = errors.New("tunnel: stream eof")
 )
 
 // Mux 是一条 WebSocket 上的多路复用器。
@@ -246,8 +245,7 @@ type Stream struct {
 	notify chan struct{} // 数据到达 / eof / 关闭时唤醒 Read（容量 1）
 	readDL time.Time     // 读截止时间，零值表示无限制
 
-	once      sync.Once
-	writeOnce sync.Once
+	once sync.Once
 }
 
 func newStream(m *Mux, id uint32) *Stream {

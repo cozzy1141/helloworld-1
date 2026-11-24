@@ -291,11 +291,6 @@ code{background:#f4f4f4;padding:2px 6px;border-radius:4px}b{color:#0a7}</style>
 		s.cfg.Name, s.cfg.MaxJobs, s.capacity().Limit, time.Since(s.started).Truncate(time.Second))
 }
 
-// fmtPct 避免把 12.000000000000002 这种浮点噪声写进页面。
-func fmtPct(v float64) string {
-	return strconv.FormatFloat(v, 'f', 1, 64)
-}
-
 func capacityMode(sc sessionCapacity) string {
 	if sc.Dynamic {
 		return "dynamic"

@@ -141,10 +141,9 @@ func addCLI(t *testing.T, root string, pid, ppid int, caller string, ageSec int6
 }
 
 type fakeSignaler struct {
-	root    string
-	killed  map[int][]syscall.Signal
-	onTerm  bool
-	sigkill bool
+	root   string
+	killed map[int][]syscall.Signal
+	onTerm bool
 }
 
 func newFakeSignaler(root string) *fakeSignaler {

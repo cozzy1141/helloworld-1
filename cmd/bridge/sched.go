@@ -353,9 +353,6 @@ func printSchedColab(cfgPath string, policy *sched.Policy, mgr *sched.Manager, a
 	rt := mustRouter(cfgPath)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if cwd == "" {
-		cwd, _ = os.Getwd()
-	}
 	cp := policy.Colab
 	fmt.Printf("policy:     enabled=%v require_lease=%v drain_before=%s min_remaining=%s reserve=%d\n",
 		cp.IsEnabled(), cp.RequiresLease(), time.Duration(cp.DrainBeforeS)*time.Second,

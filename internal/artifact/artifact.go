@@ -233,8 +233,6 @@ func (m *Manifest) validate() error {
 	return nil
 }
 
-func (s Spec) required() bool { return s.Required == nil || *s.Required }
-
 func (s Spec) mode() uint32 {
 	m, err := parseMode(s.Mode)
 	if err != nil {
@@ -626,14 +624,6 @@ fi
 echo "gc done"
 `)
 	return b.String()
-}
-
-func parentOf(p string) string {
-	i := strings.LastIndex(p, "/")
-	if i <= 0 {
-		return "/"
-	}
-	return p[:i]
 }
 
 // sq 把字符串变成 POSIX shell 单引号字面量。

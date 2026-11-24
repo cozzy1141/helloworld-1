@@ -13,7 +13,6 @@ package dash
 //   - 单行截断且反向读取时保留字节有界，防止超长单行撑爆内存/响应。
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -561,19 +560,4 @@ func clipLine(s string) string {
 		s = "…(截断)" + s[len(s)-maxLineBytes:]
 	}
 	return s
-}
-
-// scanFirstLine 读取文件首行（供测试/诊断用）。
-func scanFirstLine(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	r := bufio.NewReader(f)
-	ln, err := r.ReadString('\n')
-	if err != nil && err != io.EOF {
-		return "", err
-	}
-	return strings.TrimRight(ln, "\r\n"), nil
 }

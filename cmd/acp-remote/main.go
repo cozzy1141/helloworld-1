@@ -538,15 +538,6 @@ func setAcpTaskTarget(rec *tasklog.Record, t preflight.Target) {
 	}
 }
 
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 func fail(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "acp-remote: "+format+"\n", args...)
 	os.Exit(1)
