@@ -1344,7 +1344,8 @@ func dirSizeExceeds(dir string, limit int64) (int64, bool) {
 		}
 		if info.IsDir() {
 			switch info.Name() {
-			case "node_modules", ".git", "dist", ".next", ".cache", "__pycache__", ".venv", "venv":
+			case "node_modules", ".git", "dist", ".next", ".cache", "__pycache__", ".venv", "venv",
+				".wrangler", ".dev.vars", ".secrets":
 				return filepath.SkipDir
 			}
 			return nil

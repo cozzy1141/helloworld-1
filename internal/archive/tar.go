@@ -13,10 +13,15 @@ import (
 
 // SkipDirs 是打包时跳过的目录名。
 // 这些目录体积大、可重建，传过去只会拖慢链路。
+// 打包时还会额外读被同步目录根的 .gitignore，与 SkipDirs 合并成最终排除集
+// （见 gitignore.go）；SkipDirs 是硬编码兜底，即使没有 .gitignore 也生效。
 var SkipDirs = map[string]struct{}{
 	"node_modules": {}, ".git": {}, "dist": {}, ".next": {}, ".cache": {},
 	"__pycache__": {}, ".venv": {}, "venv": {}, ".mypy_cache": {}, ".pytest_cache": {},
 	".turbo": {}, "target": {}, ".gradle": {},
+	// 调查 A1 兜底（git-sync-investigation-20261124）：即使目录没有 .gitignore 也排除。
+	// .wrangler 是构建状态（可重建），.dev.vars 含密钥、.secrets 含敏感配置，绝不能外泄。
+	".wrangler": {}, ".dev.vars": {}, ".secrets": {},
 	// 本仓库的控制面本地状态/恢复归档：推到执行端既无用又可能含历史 transcript。
 	".recover": {}, "probe-tmp": {}, ".tools": {}, ".offload-test": {}, ".lease-port": {},
 }
@@ -53,6 +58,9 @@ func TarGz(w io.Writer, dir string, opt Options) error {
 }
 
 func walk(tw *tar.Writer, dir string, opt Options) error {
+	// 打包根目录的 .gitignore（若存在）与 SkipDirs 合并；
+	// 无 .gitignore 或读失败时退回仅 SkipDirs。
+	gi := LoadGitignore(dir)
 	return filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
@@ -62,6 +70,14 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 			return nil
 		}
 		if _, skip := SkipDirs[info.Name()]; skip {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		// .gitignore 按相对路径匹配；命中目录时整棵子树跳过。
+		// 注意 .gitignore 本身不被排除（它是源码的一部分，除非规则明确写了它）。
+		if gi != nil && gi.Match(filepath.ToSlash(rel), info.IsDir()) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}

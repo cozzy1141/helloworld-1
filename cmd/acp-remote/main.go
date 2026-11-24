@@ -371,11 +371,13 @@ func workspaceMissing(ctx context.Context, c *client.Client, localCwd, remoteCwd
 
 // syncSkipDir 是 workspace 同步的固定排除项：版本库/依赖/构建产物体积大，
 // 且远端通常不需要（或应由各自工具重建）。
+// 与 internal/archive.SkipDirs 保持一致（.wrangler/.dev.vars/.secrets 是调查 A1 兜底）。
 func syncSkipDir(name string) bool {
 	switch name {
 	case ".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache",
 		".pytest_cache", ".next", "dist", "build", "target", ".cache", ".gradle",
-		".turbo", ".recover", "probe-tmp", ".tools", ".offload-test", ".lease-port":
+		".turbo", ".recover", "probe-tmp", ".tools", ".offload-test", ".lease-port",
+		".wrangler", ".dev.vars", ".secrets":
 		return true
 	}
 	return false
