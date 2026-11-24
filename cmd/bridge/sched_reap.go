@@ -26,25 +26,7 @@ type reapLogLine struct {
 }
 
 func cmdSchedReap(args []string) {
-	// 先手工扫出 -config，再按策略值定义其余 flag 的默认值。
-	cfgPath := sched.DefaultPath()
-	explicitCfg := false
-	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "-config" || args[i] == "--config":
-			if i+1 < len(args) {
-				cfgPath = args[i+1]
-				explicitCfg = true
-				i++
-			}
-		case strings.HasPrefix(args[i], "-config="):
-			cfgPath = strings.TrimPrefix(args[i], "-config=")
-			explicitCfg = true
-		case strings.HasPrefix(args[i], "--config="):
-			cfgPath = strings.TrimPrefix(args[i], "--config=")
-			explicitCfg = true
-		}
-	}
+	cfgPath, explicitCfg := parseReapConfigFlag(args)
 	// 显式指定的策略文件不存在时必须拒绝：LoadPolicy 把“文件不存在”当成
 	// 默认策略，而默认 reap 是 enabled+enforce，一个路径打错就可能按默认
 	// 阈值杀进程。只有“没显式指定、走默认路径”时才允许缺省。
@@ -62,6 +44,89 @@ func cmdSchedReap(args []string) {
 		os.Exit(1)
 	}
 
+	opts := parseReapFlags(args, policy, cfgPath)
+	opts.clampThresholds(policy)
+	r := newReapRunner(opts, policy)
+
+	if r.disabled(policy) {
+		return
+	}
+	if !opts.watch {
+		if err := r.runOnce(); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	ticker := time.NewTicker(r.interval)
+	defer ticker.Stop()
+	for {
+		if err := r.runOnce(); err != nil {
+			fmt.Fprintf(os.Stderr, "sched reap: %v\n", err)
+		}
+		select {
+		case <-ticker.C:
+		case <-stop:
+			return
+		}
+	}
+}
+
+// parseReapConfigFlag 先手工扫出 -config：其余 flag 的默认值要按策略值定，
+// 不能先用 flag 包解析（默认值那时还不知道）。
+func parseReapConfigFlag(args []string) (cfgPath string, explicitCfg bool) {
+	cfgPath = sched.DefaultPath()
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "-config" || args[i] == "--config":
+			if i+1 < len(args) {
+				cfgPath = args[i+1]
+				explicitCfg = true
+				i++
+			}
+		case strings.HasPrefix(args[i], "-config="):
+			cfgPath = strings.TrimPrefix(args[i], "-config=")
+			explicitCfg = true
+		case strings.HasPrefix(args[i], "--config="):
+			cfgPath = strings.TrimPrefix(args[i], "--config=")
+			explicitCfg = true
+		}
+	}
+	return cfgPath, explicitCfg
+}
+
+// reapOptions 是 sched reap 的全部命令行参数（解析后的值）。
+type reapOptions struct {
+	cfgPath             string
+	cgroup              string
+	dryRun              bool
+	enforce             bool
+	minAge              time.Duration
+	allowShort          bool
+	keepNewest          int
+	scope               string
+	bootstrap           bool
+	noSigkill           bool
+	grace               time.Duration
+	maxKills            int
+	noDisconnectZombies bool
+	zombieMinAge        time.Duration
+	noDisconnectQueued  bool
+	queuedMinAge        time.Duration
+	remoteQueuedMinAge  time.Duration
+	statePath           string
+	logPath             string
+	logMax              int64
+	disabledFile        string
+	quiet               bool
+	jsonOut             bool
+	watch               bool
+	interval            time.Duration
+}
+
+func parseReapFlags(args []string, policy sched.Policy, cfgPath string) reapOptions {
 	fs := flag.NewFlagSet("sched reap", flag.ExitOnError)
 	_ = fs.String("config", cfgPath, "sched.json 路径")
 	cgroup := fs.String("cgroup", "", "codeg cgroup（默认取 sched.json local.cgroup）")
@@ -93,151 +158,160 @@ func cmdSchedReap(args []string) {
 	if *enforce {
 		*dryRun = false
 	}
-	if *minAge < 300*time.Second && !*allowShort {
-		fmt.Fprintf(os.Stderr, "sched reap: min-age %s 低于安全下限，已提升到 300s\n", minAge.String())
-		*minAge = 300 * time.Second
+	return reapOptions{
+		cfgPath: cfgPath, cgroup: *cgroup, dryRun: *dryRun, enforce: *enforce,
+		minAge: *minAge, allowShort: *allowShort, keepNewest: *keepNewest,
+		scope: *scope, bootstrap: *bootstrap, noSigkill: *noSigkill,
+		grace: *grace, maxKills: *maxKills,
+		noDisconnectZombies: *noDisconnectZombies, zombieMinAge: *zombieMinAge,
+		noDisconnectQueued: *noDisconnectQueued, queuedMinAge: *queuedMinAge,
+		remoteQueuedMinAge: *remoteQueuedMinAge, statePath: *statePath,
+		logPath: *logPath, logMax: *logMax, disabledFile: *disabledFile,
+		quiet: *quiet, jsonOut: *jsonOut, watch: *watch, interval: *interval,
 	}
-	if *zombieMinAge <= 0 {
-		*zombieMinAge = time.Duration(policy.Reap.ZombieMinAgeS) * time.Second
-	}
-	if *zombieMinAge < 60*time.Second && !*allowShort {
-		fmt.Fprintf(os.Stderr, "sched reap: zombie-min-age %s 低于安全下限，已提升到 60s\n", zombieMinAge.String())
-		*zombieMinAge = 60 * time.Second
-	}
-	if *queuedMinAge <= 0 {
-		*queuedMinAge = time.Duration(policy.Reap.QueuedTimeoutS) * time.Second
-	}
-	if *queuedMinAge < 120*time.Second && !*allowShort {
-		fmt.Fprintf(os.Stderr, "sched reap: queued-min-age %s 低于安全下限，已提升到 120s\n", queuedMinAge.String())
-		*queuedMinAge = 120 * time.Second
-	}
-	if *remoteQueuedMinAge <= 0 {
-		*remoteQueuedMinAge = time.Duration(policy.Reap.RemoteQueuedTimeoutS) * time.Second
-	}
-	if *remoteQueuedMinAge < 300*time.Second && !*allowShort {
-		fmt.Fprintf(os.Stderr, "sched reap: remote-queued-min-age %s 低于安全下限，已提升到 300s\n", remoteQueuedMinAge.String())
-		*remoteQueuedMinAge = 300 * time.Second
-	}
-	if *scope != sched.ReapScopeTree {
-		*scope = sched.ReapScopeWrapper
-	}
-	if *cgroup == "" {
-		*cgroup = policy.Local.CgroupPath
-	}
-	if *cgroup == "" {
-		*cgroup = sched.DefaultReapCgroup
-	}
-	if *statePath == "" {
-		*statePath = sched.DefaultReapStatePath()
-	}
-	if *interval <= 0 {
-		*interval = time.Minute
-	}
+}
 
-	if _, err := os.Stat(*disabledFile); err == nil {
-		logReapEvent(*logPath, *logMax, "disabled", sched.ReapReport{})
-		if !*quiet {
-			fmt.Fprintf(os.Stderr, "sched reap: 已禁用（存在 %s）\n", *disabledFile)
+// clampThresholds 把各判定阈值夹到安全下限（-allow-short-min-age 只放
+// 测试用），并把 <=0 的阈值回填策略值；scope 只认 tree，其余一律 wrapper。
+func (o *reapOptions) clampThresholds(policy sched.Policy) {
+	if o.minAge < 300*time.Second && !o.allowShort {
+		fmt.Fprintf(os.Stderr, "sched reap: min-age %s 低于安全下限，已提升到 300s\n", o.minAge.String())
+		o.minAge = 300 * time.Second
+	}
+	if o.zombieMinAge <= 0 {
+		o.zombieMinAge = time.Duration(policy.Reap.ZombieMinAgeS) * time.Second
+	}
+	if o.zombieMinAge < 60*time.Second && !o.allowShort {
+		fmt.Fprintf(os.Stderr, "sched reap: zombie-min-age %s 低于安全下限，已提升到 60s\n", o.zombieMinAge.String())
+		o.zombieMinAge = 60 * time.Second
+	}
+	if o.queuedMinAge <= 0 {
+		o.queuedMinAge = time.Duration(policy.Reap.QueuedTimeoutS) * time.Second
+	}
+	if o.queuedMinAge < 120*time.Second && !o.allowShort {
+		fmt.Fprintf(os.Stderr, "sched reap: queued-min-age %s 低于安全下限，已提升到 120s\n", o.queuedMinAge.String())
+		o.queuedMinAge = 120 * time.Second
+	}
+	if o.remoteQueuedMinAge <= 0 {
+		o.remoteQueuedMinAge = time.Duration(policy.Reap.RemoteQueuedTimeoutS) * time.Second
+	}
+	if o.remoteQueuedMinAge < 300*time.Second && !o.allowShort {
+		fmt.Fprintf(os.Stderr, "sched reap: remote-queued-min-age %s 低于安全下限，已提升到 300s\n", o.remoteQueuedMinAge.String())
+		o.remoteQueuedMinAge = 300 * time.Second
+	}
+	if o.scope != sched.ReapScopeTree {
+		o.scope = sched.ReapScopeWrapper
+	}
+	if o.cgroup == "" {
+		o.cgroup = policy.Local.CgroupPath
+	}
+	if o.cgroup == "" {
+		o.cgroup = sched.DefaultReapCgroup
+	}
+	if o.statePath == "" {
+		o.statePath = sched.DefaultReapStatePath()
+	}
+	if o.interval <= 0 {
+		o.interval = time.Minute
+	}
+}
+
+// reapRunner 是一次（或 watch 循环里每一次）回收执行的共享状态。
+type reapRunner struct {
+	opts     reapOptions
+	cfg      sched.ReapConfig
+	cgroup   string
+	reserve  int64
+	interval time.Duration
+}
+
+func newReapRunner(o reapOptions, policy sched.Policy) *reapRunner {
+	r := &reapRunner{opts: o, cgroup: o.cgroup, interval: o.interval}
+	r.reserve = policy.Local.MemReserveMB
+	if r.reserve <= 0 {
+		r.reserve = 300
+	}
+	r.cfg = sched.ReapConfig{
+		CgroupPath:          o.cgroup,
+		MinAge:              o.minAge,
+		KeepNewest:          o.keepNewest,
+		Scope:               o.scope,
+		DryRun:              o.dryRun,
+		BootstrapOrphans:    o.bootstrap,
+		Grace:               o.grace,
+		Sigkill:             !o.noSigkill && reapBoolOr(policy.Reap.Sigkill, true),
+		MaxKills:            o.maxKills,
+		StatePath:           o.statePath,
+		LeaseAdapterPIDs:    loadLeaseAdapterPIDs(),
+		DisconnectZombies:   !o.noDisconnectZombies && reapBoolOr(policy.Reap.DisconnectZombies, true),
+		ZombieMinAge:        o.zombieMinAge,
+		DisconnectQueued:    !o.noDisconnectQueued && reapBoolOr(policy.Reap.DisconnectQueued, true),
+		QueuedTimeout:       o.queuedMinAge,
+		RemoteQueuedTimeout: o.remoteQueuedMinAge,
+	}
+	return r
+}
+
+// disabled 检查两个停用开关：disabled-file 存在，或 sched.json
+// reap.enabled=false。停用时只记一条审计日志，不执行回收。
+func (r *reapRunner) disabled(policy sched.Policy) bool {
+	if _, err := os.Stat(r.opts.disabledFile); err == nil {
+		logReapEvent(r.opts.logPath, r.opts.logMax, "disabled", sched.ReapReport{})
+		if !r.opts.quiet {
+			fmt.Fprintf(os.Stderr, "sched reap: 已禁用（存在 %s）\n", r.opts.disabledFile)
 		}
-		return
+		return true
 	}
 	if policy.Reap.Enabled != nil && !*policy.Reap.Enabled {
-		logReapEvent(*logPath, *logMax, "disabled", sched.ReapReport{})
-		if !*quiet {
+		logReapEvent(r.opts.logPath, r.opts.logMax, "disabled", sched.ReapReport{})
+		if !r.opts.quiet {
 			fmt.Fprintln(os.Stderr, "sched reap: 已禁用（sched.json reap.enabled=false）")
 		}
-		return
+		return true
 	}
+	return false
+}
 
-	reserve := policy.Local.MemReserveMB
-	if reserve <= 0 {
-		reserve = 300
+// runOnce 做一次回收：前后各拍一张本地快照，算 headroom/adapters 变化，
+// 记审计日志并打印摘要。
+func (r *reapRunner) runOnce() error {
+	before := sched.SnapshotLocal(r.cgroup)
+	rep, err := sched.ReapCodegAdapters(r.cfg)
+	after := sched.SnapshotLocal(r.cgroup)
+	rep.HeadroomBeforeMB = before.HeadroomMB(r.reserve)
+	rep.HeadroomAfterMB = after.HeadroomMB(r.reserve)
+	rep.AdapterBefore = before.AdapterCount
+	rep.AdapterAfter = after.AdapterCount
+	rep.CLIBefore = before.CLICount
+	rep.CLIAfter = after.CLICount
+	if err != nil {
+		rep.Error = err.Error()
+		logReapEvent(r.opts.logPath, r.opts.logMax, "error", rep)
+		return err
 	}
-	sigkill := !*noSigkill && reapBoolOr(policy.Reap.Sigkill, true)
-	disconnectZombies := !*noDisconnectZombies && reapBoolOr(policy.Reap.DisconnectZombies, true)
-	disconnectQueued := !*noDisconnectQueued && reapBoolOr(policy.Reap.DisconnectQueued, true)
-	leasePIDs := loadLeaseAdapterPIDs()
-
-	cfg := sched.ReapConfig{
-		CgroupPath:          *cgroup,
-		MinAge:              *minAge,
-		KeepNewest:          *keepNewest,
-		Scope:               *scope,
-		DryRun:              *dryRun,
-		BootstrapOrphans:    *bootstrap,
-		Grace:               *grace,
-		Sigkill:             sigkill,
-		MaxKills:            *maxKills,
-		StatePath:           *statePath,
-		LeaseAdapterPIDs:    leasePIDs,
-		DisconnectZombies:   disconnectZombies,
-		ZombieMinAge:        *zombieMinAge,
-		DisconnectQueued:    disconnectQueued,
-		QueuedTimeout:       *queuedMinAge,
-		RemoteQueuedTimeout: *remoteQueuedMinAge,
-	}
-
-	runOnce := func() error {
-		before := sched.SnapshotLocal(*cgroup)
-		rep, err := sched.ReapCodegAdapters(cfg)
-		after := sched.SnapshotLocal(*cgroup)
-		rep.HeadroomBeforeMB = before.HeadroomMB(reserve)
-		rep.HeadroomAfterMB = after.HeadroomMB(reserve)
-		rep.AdapterBefore = before.AdapterCount
-		rep.AdapterAfter = after.AdapterCount
-		rep.CLIBefore = before.CLICount
-		rep.CLIAfter = after.CLICount
-		if err != nil {
-			rep.Error = err.Error()
-			logReapEvent(*logPath, *logMax, "error", rep)
-			return err
-		}
-		logReapEvent(*logPath, *logMax, "reap", rep)
-		if !*quiet {
-			if *jsonOut {
-				printReapJSON(rep)
-			} else {
-				fmt.Printf("sched reap: codeg=%d groups=%d active=%d eligible=%d killed=%d sigkilled=%d skipped=%d zombies=%d queued=%d disconnected=%d headroom=%dMB->%dMB adapters=%d->%d dry_run=%v\n",
-					rep.CodegPID, rep.Groups, rep.Active, rep.Eligible, rep.Killed, rep.Sigkilled, rep.Skipped,
-					rep.Zombies, rep.Queued, rep.Disconnected,
-					rep.HeadroomBeforeMB, rep.HeadroomAfterMB, rep.AdapterBefore, rep.AdapterAfter, rep.DryRun)
-				for _, a := range rep.Actions {
-					tid := ""
-					if a.TID > 0 {
-						tid = fmt.Sprintf(" tid=%d", a.TID)
-					}
-					fmt.Printf("  %s pid=%d comm=%s age=%ds uuid=%s%s%s\n",
-						a.Signal, a.PID, a.Comm, a.AgeS, a.UUID, tid, reapLeaseSuffix(a.LeaseKey))
+	logReapEvent(r.opts.logPath, r.opts.logMax, "reap", rep)
+	if !r.opts.quiet {
+		if r.opts.jsonOut {
+			printReapJSON(rep)
+		} else {
+			fmt.Printf("sched reap: codeg=%d groups=%d active=%d eligible=%d killed=%d sigkilled=%d skipped=%d zombies=%d queued=%d disconnected=%d headroom=%dMB->%dMB adapters=%d->%d dry_run=%v\n",
+				rep.CodegPID, rep.Groups, rep.Active, rep.Eligible, rep.Killed, rep.Sigkilled, rep.Skipped,
+				rep.Zombies, rep.Queued, rep.Disconnected,
+				rep.HeadroomBeforeMB, rep.HeadroomAfterMB, rep.AdapterBefore, rep.AdapterAfter, rep.DryRun)
+			for _, a := range rep.Actions {
+				tid := ""
+				if a.TID > 0 {
+					tid = fmt.Sprintf(" tid=%d", a.TID)
 				}
-				for _, w := range rep.Warnings {
-					fmt.Fprintf(os.Stderr, "  warning: %s\n", w)
-				}
+				fmt.Printf("  %s pid=%d comm=%s age=%ds uuid=%s%s%s\n",
+					a.Signal, a.PID, a.Comm, a.AgeS, a.UUID, tid, reapLeaseSuffix(a.LeaseKey))
+			}
+			for _, w := range rep.Warnings {
+				fmt.Fprintf(os.Stderr, "  warning: %s\n", w)
 			}
 		}
-		return nil
 	}
-
-	if !*watch {
-		if err := runOnce(); err != nil {
-			os.Exit(1)
-		}
-		return
-	}
-
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	ticker := time.NewTicker(*interval)
-	defer ticker.Stop()
-	for {
-		if err := runOnce(); err != nil {
-			fmt.Fprintf(os.Stderr, "sched reap: %v\n", err)
-		}
-		select {
-		case <-ticker.C:
-		case <-stop:
-			return
-		}
-	}
+	return nil
 }
 
 func loadLeaseAdapterPIDs() map[int]string {
