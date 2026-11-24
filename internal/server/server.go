@@ -80,6 +80,19 @@ type Config struct {
 	// OrphanScanMaxKills 是每 tick 最多杀的 PGID 数；0 用默认 10；
 	// PID 上限是其 5 倍，超了记 truncated。
 	OrphanScanMaxKills int
+
+	// 直接销毁（A 级，见 orphan.go destroyEscaped）：会话 destroy() 内同步补杀
+	// 逃出 leader 进程组的进程（如自己 setsid 的 codeg-mcp），不等 60 秒扫描。
+	// B 级文件删除不在此列——归属命名契约未落地，见 orphan.go 文件头说明。
+	// DestroyMaxPgids==0（未配置）时 New() 填默认：dry-run true + 10；
+	// 要 enforce：显式配 DestroyMaxPgids（哪怕配成默认值 10）并把 DestroyDryRun 设 false。
+	// DestroyDryRun 首发 true：只记日志不杀；确认预测与人工 ps 一致后再翻为 false。
+	// 注意：DestroyDryRun 只管新增的同步补杀，不管 destroy() 本就有的 terminateGroup
+	// （leader 进程组照旧立即 TERM/KILL，那是会话生命周期的一部分，不是新功能）。
+	DestroyDryRun bool
+	// DestroyMaxPgids 是每次 destroy 最多补杀的逃逸进程组数；0 用默认 10；
+	// PID 上限是其 5 倍，超了记 truncated，剩余的留给 60 秒扫描。
+	DestroyMaxPgids int
 }
 
 // Server 是执行端 HTTP 服务。
@@ -183,6 +196,12 @@ func New(cfg Config) *Server {
 	}
 	if cfg.OrphanScanMaxKills == 0 {
 		cfg.OrphanScanMaxKills = defaultOrphanMaxKills
+	}
+	// 直接销毁默认值：未配置（DestroyMaxPgids==0）时用 dry-run + 10，
+	// 保证零配置的调用方也不会一上来就杀进程。
+	if cfg.DestroyMaxPgids == 0 {
+		cfg.DestroyDryRun = true
+		cfg.DestroyMaxPgids = defaultDestroyMaxPgids
 	}
 	// 根路径统一清洗，避免 "/work/" 与 "/work" 两种写法导致前缀判断漏判。
 	for i, r := range cfg.AllowedRoots {

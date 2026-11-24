@@ -32,6 +32,9 @@ type Snapshot struct {
 	OrphansScanned    int64 `json:"orphans_scanned"`
 	OrphansKilled     int64 `json:"orphans_killed"`
 	OrphansSkipped    int64 `json:"orphans_skipped"`
+	DestroysTotal     int64 `json:"destroys_total"`
+	DestroysKilled    int64 `json:"destroys_killed"`
+	DestroysSkipped   int64 `json:"destroys_skipped"`
 }
 
 // Registry 是一组原子计数器。New 供测试隔离；生产用包级 Default。
@@ -45,6 +48,9 @@ type Registry struct {
 	orphansScanned    atomic.Int64
 	orphansKilled     atomic.Int64
 	orphansSkipped    atomic.Int64
+	destroysTotal     atomic.Int64
+	destroysKilled    atomic.Int64
+	destroysSkipped   atomic.Int64
 }
 
 // New 返回空计数器组。
@@ -89,6 +95,17 @@ func (r *Registry) OrphanKilled(n int) { r.orphansKilled.Add(int64(n)) }
 // OrphanSkipped 记一次孤儿扫描 tick 里被 allowlist 或 dry-run 跳过的进程数。
 func (r *Registry) OrphanSkipped(n int) { r.orphansSkipped.Add(int64(n)) }
 
+// DestroyTotal 记一次 destroy() 走完 A 级同步销毁（dry-run 也记；
+// 8787 预检中止也记——中止本身就是一次需要被看见的销毁事件）。
+func (r *Registry) DestroyTotal() { r.destroysTotal.Add(1) }
+
+// DestroyKilled 记 destroy 内同步补杀实际发信号的逃逸进程数
+// （发信号即记，不等异步 SIGKILL 落地；dry-run 不记）。
+func (r *Registry) DestroyKilled(n int) { r.destroysKilled.Add(int64(n)) }
+
+// DestroySkipped 记 destroy 内被 allowlist / 8787 / dry-run / 上限跳过的逃逸进程数。
+func (r *Registry) DestroySkipped(n int) { r.destroysSkipped.Add(int64(n)) }
+
 // Snapshot 快照全部计数器。
 func (r *Registry) Snapshot() Snapshot {
 	return Snapshot{
@@ -101,18 +118,24 @@ func (r *Registry) Snapshot() Snapshot {
 		OrphansScanned:    r.orphansScanned.Load(),
 		OrphansKilled:     r.orphansKilled.Load(),
 		OrphansSkipped:    r.orphansSkipped.Load(),
+		DestroysTotal:     r.destroysTotal.Load(),
+		DestroysKilled:    r.destroysKilled.Load(),
+		DestroysSkipped:   r.destroysSkipped.Load(),
 	}
 }
 
 // 包级便捷函数（写 Default，埋点处调用）。
 
-func SessionStarted()     { Default.SessionStarted() }
-func SessionEnded()       { Default.SessionEnded() }
-func Reap(reason string)  { Default.Reap(reason) }
-func ReapQueued()         { Default.Reap(ReasonQueued) }
-func ReapZombie()         { Default.Reap(ReasonZombie) }
-func ReapRemoteIdle()     { Default.Reap(ReasonRemoteIdle) }
-func RelayHealthCheck()   { Default.RelayHealthCheck() }
-func OrphanScanned(n int) { Default.OrphanScanned(n) }
-func OrphanKilled(n int)  { Default.OrphanKilled(n) }
-func OrphanSkipped(n int) { Default.OrphanSkipped(n) }
+func SessionStarted()      { Default.SessionStarted() }
+func SessionEnded()        { Default.SessionEnded() }
+func Reap(reason string)   { Default.Reap(reason) }
+func ReapQueued()          { Default.Reap(ReasonQueued) }
+func ReapZombie()          { Default.Reap(ReasonZombie) }
+func ReapRemoteIdle()      { Default.Reap(ReasonRemoteIdle) }
+func RelayHealthCheck()    { Default.RelayHealthCheck() }
+func OrphanScanned(n int)  { Default.OrphanScanned(n) }
+func OrphanKilled(n int)   { Default.OrphanKilled(n) }
+func OrphanSkipped(n int)  { Default.OrphanSkipped(n) }
+func DestroyTotal()        { Default.DestroyTotal() }
+func DestroyKilled(n int)  { Default.DestroyKilled(n) }
+func DestroySkipped(n int) { Default.DestroySkipped(n) }

@@ -403,6 +403,11 @@ func (s *session) run() {
 }
 
 // destroy 终止会话：进程组先 TERM 后 KILL，环与队列作废。
+// A 级直接销毁（见 orphan.go destroyEscaped）：拍完墓碑、terminateGroup 杀完
+// leader 进程组后，同步按快照逐 pid 补杀逃出 leader 进程组的进程，不等 60 秒扫描。
+// 8787 预检：共享 8787 的 pgid 若与本会话的 pgid 碰上，说明快照错了，
+// 整单销毁中止并告警——宁可泄漏本会话的进程，也不杀共享 8787。
+// B 级文件删除不在此列（归属命名契约未落地，见 orphan.go 文件头）。
 func (s *session) destroy(why string) {
 	s.mu.Lock()
 	if s.destroyed {
@@ -424,14 +429,44 @@ func (s *session) destroy(why string) {
 	}
 	// 墓碑：destroy 时刻给进程树拍快照，供孤儿扫描复查（见 orphan.go）。
 	// 必须在 terminateGroup 之前；与 run() 的埋点幂等（同一 sessionID 只记一次）。
-	s.srv.smgr.recordTombstone(s.id, s.p.pid, snapshotSessionTree(s.p.pid))
+	// 快照留下来给 destroyEscaped 用（识别逃出 leader 进程组的进程）。
+	snap := snapshotSessionTree(s.p.pid)
+	s.srv.smgr.recordTombstone(s.id, s.p.pid, snap)
 	if !exited {
 		logf("session destroy backend=%s pid=%d id=%s reason=%s", s.srv.cfg.Name, s.p.pid, s.id, why)
 		if frozen {
 			// 停住的进程收不到 TERM（信号会挂着），先 CONT 让它能退出。
 			_ = syscall.Kill(-s.p.pid, syscall.SIGCONT)
 		}
-		terminateGroup(s.p.pid)
+		// 8787 预检：共享 8787 的 pgid 永远不应出现在本会话的快照里；
+		// 一旦出现，说明快照错了，整单销毁中止并告警。
+		table := scanProcTable()
+		aborted := false
+		if table != nil && snap != nil {
+			pgids := shared8787Pgids(table, snap)
+			if pgids[s.p.pid] {
+				aborted = true
+			} else {
+				for pgid := range pgids {
+					if snap.pgids[pgid] {
+						aborted = true
+						break
+					}
+				}
+			}
+			if aborted {
+				logf("destroy abort: shared 8787 pgid collision backend=%s id=%s leader=%d", s.srv.cfg.Name, s.id, s.p.pid)
+			}
+		}
+		if !aborted {
+			terminateGroup(s.p.pid)
+			killed, skipped, truncated := s.srv.destroyEscaped(s.id, s.p.pid, snap, table)
+			// 审计日志：每条 destroy 必记，结构化一行。
+			logf("destroy cleanup backend=%s id=%s leader=%d reason=%s dry_run=%v escaped_killed=%d escaped_skipped=%d truncated=%v", s.srv.cfg.Name, s.id, s.p.pid, why, s.srv.cfg.DestroyDryRun, killed, skipped, truncated)
+		}
+		// 预检中止也记一次：中止本身就是需要被看见的销毁事件。
+		// 残留已记入墓碑，60 秒扫描会按原判定复查（8787 组会被跳过）。
+		metrics.DestroyTotal()
 	}
 	s.releaseSlot()
 	_ = s.p.stdin.Close()

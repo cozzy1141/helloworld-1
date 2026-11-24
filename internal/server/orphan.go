@@ -30,6 +30,30 @@
 // spawn 在执行端 pi 发行物内部，改它意味着 patch 第三方发行物，爆炸半径大。
 //
 // 不持久化墓碑到磁盘（v1 不做）：serve 重启丢墓碑的窗口由兜底扫荡覆盖。
+//
+// 直接销毁（A 级，session.destroy 内同步，见 destroyEscaped）：
+// destroy() 拍完墓碑、terminateGroup 杀完 leader 进程组后，立即按快照逐 pid
+// 补杀逃出 leader 进程组的进程（如自己 setsid 的 codeg-mcp），不等 60 秒扫描。
+// 判定与扫描一致（快照归属 + starttime 防复用 + live/8787 allowlist），
+// 上限是 DestroyMaxPgids（默认 10 组，PID 上限 5 倍），dry-run 由 DestroyDryRun
+// 控制（默认 true）。60 秒扫描降级为验证器：复查墓碑幸存者，死干净即摘除，
+// 仍活着按原判定补杀——同步销毁是主力，扫描只负责漏网之鱼。
+// destroy() 本就有的 terminateGroup（leader 组 TERM→KILL）不受 DestroyDryRun
+// 影响，那是会话生命周期的一部分，不是新功能。
+//
+// B 级（隔离目录直接删）未实现——缺口说明：
+// bridge 仓库里根本没有 ie-verify / wrangler.verify / d1- 这些串
+// （全仓库 grep 零命中），隔离目录是 newapi 验证脚本在会话内部创建的，
+// bridge 从未登记过它们，session 结构体里也没有任何路径字段。
+// 因此 destroy() 里无法证明“这个目录属于这个会话”，B 级不进 destroy()，
+// 只做 A 级。bridge 自身的 .bridge-put-* 临时文件也不行：extractInto 用
+// defer RemoveAll 自清理，且创建时不记会话 id，同样无法归属。
+// B 级落地的前置条件（归属命名契约）：验证脚本创建的全部临时路径必须嵌入
+// bridge 会话 id（例如 /tmp/ie-verify/<sessionID>/...、
+// wrangler.verify-<sessionID>-<port>.json），bridge 在 destroy() 里只删
+// “路径名含本会话 id 且位于允许前缀下”的项；名字对不上的，一律不动，
+// 留给兜底 sweep。契约由 newapi 会话侧改命名落地，bridge 侧只加校验。
+// 在此之前，不要硬编一个契约、不要按名猜着删。
 package server
 
 import (
@@ -62,6 +86,10 @@ const (
 	// 时的默认值；OrphanScanDryRun 同样默认 true（首发 dry-run，只记日志不杀）。
 	defaultOrphanScanInterval = 60 * time.Second
 	defaultOrphanMaxKills     = 10
+
+	// defaultDestroyMaxPgids 是 New() 在调用方未配置 destroy 段时的默认值：
+	// 每次 destroy 最多补杀的逃逸进程组数；DestroyDryRun 同样默认 true。
+	defaultDestroyMaxPgids = 10
 )
 
 // tombstone 是一条已销毁会话在 destroy 时刻的进程树快照。
@@ -289,6 +317,131 @@ func killOrphanPID(pid int, starttime uint64) {
 	}()
 }
 
+// liveSets 从当前 /proc 表重读 live 集合：每个未销毁会话的 leader pgid +
+// 全部后代，以及 serve 自身。冻结会话仍在 smgr 里，天生在 live 集合中。
+// 扫描与 destroy 同用一份判定，免得两边对“活着”各说各话。
+func (s *Server) liveSets(table map[int]procEntry) (livePgids, livePids map[int]bool, selfPid, selfPgid int) {
+	selfPid = os.Getpid()
+	if self, ok := table[selfPid]; ok {
+		selfPgid = self.pgid
+	}
+	livePgids = make(map[int]bool)
+	livePids = make(map[int]bool)
+	for _, sess := range s.smgr.all() {
+		sess.mu.Lock()
+		dead := sess.destroyed
+		sess.mu.Unlock()
+		if dead {
+			continue
+		}
+		livePgids[sess.p.pid] = true // leader pgid == leader pid（Setpgid）
+		livePids[sess.p.pid] = true
+		for pid := range descendantsOf(table, sess.p.pid) {
+			livePids[pid] = true
+		}
+	}
+	livePids[selfPid] = true
+	return livePgids, livePids, selfPid, selfPgid
+}
+
+// shared8787Pgids 返回 /proc 里 cmdline 含 8787、但不在本会话快照里的进程的 pgid，
+// 即共享 8787 实例及其同组进程。本会话自己的 8787 相关进程（快照里的后代，
+// 如正在 curl 8787 的子进程、会话自己的隔离 wrangler）不在其中，不会误判。
+// 找不到时返回空 map，调用方按“无共享 8787”处理（预检直接通过）。
+func shared8787Pgids(table map[int]procEntry, snap *tombstoneData) map[int]bool {
+	out := make(map[int]bool)
+	for pid, pe := range table {
+		if isZombie(pe.state) {
+			continue
+		}
+		if snap != nil {
+			if _, inSnap := snap.pids[pid]; inSnap {
+				continue
+			}
+		}
+		if strings.Contains(pe.cmdline, "8787") {
+			out[pe.pgid] = true
+		}
+	}
+	return out
+}
+
+// destroyEscaped 是 destroy() 内的 A 级同步销毁：按快照逐 pid 补杀逃出 leader
+// 进程组的进程（如自己 setsid 的 codeg-mcp）。terminateGroup 的整组信号打不到
+// 它们；不等 60 秒扫描，在 destroy 内直接处理，否则它们会泄漏到扫描才处理。
+//
+// 判定与孤儿扫描一致（宁可漏杀、不误杀）：
+//   - 归属只认快照：pid ∈ 快照 pids 且 starttime 匹配（防 PID 复用）；
+//     仍在 leader 组内的（快照后未换组）跳过，terminateGroup 已处理。
+//   - allowlist：PID 1、serve 自身、live 会话（含冻结会话）的 pgid/pid 一律跳过。
+//   - 8787：逐个检查 cmdline，含 8787 即跳过该 pid。
+//   - 上限：最多补杀 5 * DestroyMaxPgids 个 pid，超了记 truncated，剩余的留给 60 秒扫描。
+//   - dry-run（DestroyDryRun，默认 true）：只记 would kill 日志不动手，计入 skipped。
+//
+// 补杀后仍活的（D 态、收不到信号的），不阻塞 destroy() 返回：已记入墓碑，
+// 交给 60 秒兜底扫描复查。同步路径只保证“尽力一次杀干净”，不保证“杀不掉就死等”。
+// 返回（实际发信号的 pid 数，被跳过的 pid 数，是否因上限截断）。
+func (s *Server) destroyEscaped(id string, leaderPid int, snap *tombstoneData, table map[int]procEntry) (killed, skipped int, truncated bool) {
+	if snap == nil || len(snap.pids) == 0 || table == nil {
+		return 0, 0, false
+	}
+	livePgids, livePids, selfPid, selfPgid := s.liveSets(table)
+	maxPids := 5 * s.cfg.DestroyMaxPgids
+	if maxPids <= 0 {
+		maxPids = 5 * defaultDestroyMaxPgids
+	}
+	dryRun := s.cfg.DestroyDryRun
+
+	// 逃逸者按 pid 升序处理（截断时行为确定）。
+	pids := make([]int, 0, len(snap.pids))
+	for pid := range snap.pids {
+		pids = append(pids, pid)
+	}
+	sort.Ints(pids)
+	for _, pid := range pids {
+		if pid == leaderPid {
+			continue
+		}
+		start := snap.pids[pid]
+		pe, ok := table[pid]
+		if !ok || isZombie(pe.state) || pe.starttime != start {
+			continue // 已死，或 pid 被复用
+		}
+		if pe.pgid == leaderPid {
+			continue // 仍在 leader 组内，terminateGroup 已处理
+		}
+		// allowlist：PID 1、serve 自身、live 会话。
+		if pid <= 1 || pid == selfPid || pe.pgid == selfPgid || pe.pgid <= 1 || livePids[pid] || livePgids[pe.pgid] {
+			skipped++
+			continue
+		}
+		// 8787：逐个检查 cmdline，含 8787 即跳过该 pid。
+		if strings.Contains(pe.cmdline, "8787") {
+			logf("destroy: skip=shared_8787 id=%s pid=%d", id, pid)
+			skipped++
+			continue
+		}
+		if killed >= maxPids {
+			truncated = true
+			skipped++
+			continue
+		}
+		if dryRun {
+			logf("destroy: dry-run would kill escaped id=%s pid=%d pgid=%d", id, pid, pe.pgid)
+			skipped++
+			continue
+		}
+		killOrphanPID(pid, pe.starttime)
+		killed++
+	}
+	if truncated {
+		logf("destroy: truncated id=%s leader=%d max_pids=%d", id, leaderPid, maxPids)
+	}
+	metrics.DestroyKilled(killed)
+	metrics.DestroySkipped(skipped)
+	return killed, skipped, truncated
+}
+
 // StartOrphanSweeper 启动定期孤儿扫描：每 OrphanScanInterval 复查墓碑，
 // 仍存活的残留按判定杀掉。interval <= 0 时不启动。重复调用只启动一次；
 // Server.Close() 停掉它。
@@ -336,31 +489,7 @@ func (s *Server) scanOrphans() {
 		return
 	}
 	now := time.Now()
-	selfPid := os.Getpid()
-	selfPgid := 0
-	if self, ok := table[selfPid]; ok {
-		selfPgid = self.pgid
-	}
-
-	// live 集合：重读 smgr.all()，取每个未销毁会话的 leader pgid + 全部后代。
-	// 冻结会话仍在 smgr 里，天生在 live 集合中——冻结本身不产生墓碑，
-	// 这里是第二道防线（墓碑 pid 若被 live 会话复用/认领，一律跳过）。
-	livePgids := make(map[int]bool)
-	livePids := make(map[int]bool)
-	for _, sess := range s.smgr.all() {
-		sess.mu.Lock()
-		dead := sess.destroyed
-		sess.mu.Unlock()
-		if dead {
-			continue
-		}
-		livePgids[sess.p.pid] = true // leader pgid == leader pid（Setpgid）
-		livePids[sess.p.pid] = true
-		for pid := range descendantsOf(table, sess.p.pid) {
-			livePids[pid] = true
-		}
-	}
-	livePids[selfPid] = true
+	livePgids, livePids, selfPid, selfPgid := s.liveSets(table)
 
 	for _, tb := range s.smgr.tombstones() {
 		age := now.Sub(tb.destroyedAt)

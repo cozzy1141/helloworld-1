@@ -87,6 +87,10 @@ BRIDGE_SESSION_SUSPEND_TTL=30m
 BRIDGE_SESSION_IDLE=45m
 BRIDGE_TIMEOUT=20m
 BRIDGE_MAX_OUTPUT=8388608
+# 直接销毁（A 级）：会话 destroy() 内同步补杀逃出 leader 进程组的进程。
+# 默认 dry-run（只记日志不杀），先跑 7 天、人工确认预测与 ps 一致后再翻为 false。
+BRIDGE_DESTROY_DRY_RUN=true
+BRIDGE_DESTROY_MAX_PGIDS=10
 EOF
 chmod 600 /opt/bridge/bridge.env
 

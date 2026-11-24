@@ -55,6 +55,8 @@ func cmdServe(args []string) {
 	orphanInterval := fs.Duration("orphan-scan-interval", envDuration("BRIDGE_ORPHAN_SCAN_INTERVAL", 60*time.Second), "孤儿扫描间隔：会话 destroy 后定期复查墓碑、杀残留进程；<=0 关闭（env BRIDGE_ORPHAN_SCAN_INTERVAL）")
 	orphanDryRun := fs.Bool("orphan-dry-run", envBool("BRIDGE_ORPHAN_DRY_RUN", true), "孤儿扫描 dry-run：只记日志不杀；确认预测与人工 ps 一致后再翻为 false（env BRIDGE_ORPHAN_DRY_RUN）")
 	orphanMaxKills := fs.Int("orphan-max-kills", int(envInt64("BRIDGE_ORPHAN_MAX_KILLS", 10)), "孤儿扫描每 tick 最多杀的 PGID 数（PID 上限是其 5 倍）（env BRIDGE_ORPHAN_MAX_KILLS）")
+	destroyDryRun := fs.Bool("destroy-dry-run", envBool("BRIDGE_DESTROY_DRY_RUN", true), "直接销毁 dry-run：destroy 内同步补杀逃逸进程时只记日志不杀；确认预测与人工 ps 一致后再翻为 false（env BRIDGE_DESTROY_DRY_RUN）")
+	destroyMaxPgids := fs.Int("destroy-max-pgids", int(envInt64("BRIDGE_DESTROY_MAX_PGIDS", 10)), "每次 destroy 最多补杀的逃逸进程组数（PID 上限是其 5 倍）（env BRIDGE_DESTROY_MAX_PGIDS）")
 	timeout := fs.Duration("timeout", 15*time.Minute, "单任务默认超时")
 	maxOut := fs.Int64("max-output", 8<<20, "单任务输出上限（字节）")
 	execLinger := fs.Duration("exec-linger", 0, "任务 exit 帧后继续持有连接多久（如 250ms），给慢链路留出最后一帧的送达时间")
@@ -159,9 +161,14 @@ func cmdServe(args []string) {
 		OrphanScanInterval: *orphanInterval,
 		OrphanScanDryRun:   *orphanDryRun,
 		OrphanScanMaxKills: *orphanMaxKills,
+
+		DestroyDryRun:   *destroyDryRun,
+		DestroyMaxPgids: *destroyMaxPgids,
 	}
 	srv := server.New(cfg)
-	// 孤儿扫描：destroy 后带走残留进程（墓碑 + 60s 定期扫描，见 internal/server/orphan.go）。
+	// 孤儿扫描：destroy 后复查墓碑、杀残留进程（见 internal/server/orphan.go）。
+	// 同步销毁（destroy 内直接补杀逃逸进程）是主力，扫描降级为验证器：
+	// 复查墓碑幸存者，死干净即摘除，仍活着按原判定补杀。
 	// 首发 dry-run（默认 true），只记日志不杀。
 	srv.StartOrphanSweeper()
 
