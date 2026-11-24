@@ -25,8 +25,9 @@ class MainArgsTest(unittest.TestCase):
             self.assertEqual(self.lf.main(), 2)
 
     def test_url_without_code_returns_2(self):
-        with mock.patch.object(sys, "argv",
-                               ["login_finish.py", "http://localhost:8765/?state=abc"]):
+        with mock.patch.object(
+            sys, "argv", ["login_finish.py", "http://localhost:8765/?state=abc"]
+        ):
             self.assertEqual(self.lf.main(), 2)
 
     def test_empty_arg_returns_2(self):

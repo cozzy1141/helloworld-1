@@ -26,13 +26,17 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
         self.up_a, self.port_a = await self._upstream("A")
         self.up_b, self.port_b = await self._upstream("B")
         self.proxy = cp.ColabProxy(
-            "127.0.0.1", 0,
+            "127.0.0.1",
+            0,
             {
                 "colab-a": cp.Upstream("colab-a", "127.0.0.1", self.port_a),
                 "colab-b": cp.Upstream("colab-b", "127.0.0.1", self.port_b),
             },
-            self.control, self.status,
-            default_target="colab-a", poll_s=0.05)
+            self.control,
+            self.status,
+            default_target="colab-a",
+            poll_s=0.05,
+        )
         self.port = await self.proxy.start()
 
     async def asyncTearDown(self) -> None:
@@ -43,8 +47,7 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def _upstream(self, label: str):
-        async def handler(reader: asyncio.StreamReader,
-                          writer: asyncio.StreamWriter) -> None:
+        async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             writer.write(label.encode() + b":")
             await writer.drain()
             try:
@@ -66,8 +69,7 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
         return srv, srv.sockets[0].getsockname()[1]
 
     def _write_control(self, target: str, generation: int) -> None:
-        cp.write_json(self.control, {"target": target, "generation": generation,
-                                     "updated": 1.0})
+        cp.write_json(self.control, {"target": target, "generation": generation, "updated": 1.0})
 
     async def _wait_status(self, pred, timeout: float = 3.0) -> dict:
         loop = asyncio.get_running_loop()
@@ -109,7 +111,8 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await r2.readexactly(2), b"B:")
         st = await self._wait_status(
             lambda d: d.get("connections", {}).get("colab-a") == 1
-            and d.get("connections", {}).get("colab-b") == 1)
+            and d.get("connections", {}).get("colab-b") == 1
+        )
         self.assertEqual(st["target"], "colab-b")
 
         w1.close()
@@ -118,7 +121,8 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
         await w2.wait_closed()
         await self._wait_status(
             lambda d: d.get("connections", {}).get("colab-a") == 0
-            and d.get("connections", {}).get("colab-b") == 0)
+            and d.get("connections", {}).get("colab-b") == 0
+        )
 
     async def test_missing_control_uses_default(self) -> None:
         r, w = await self._connect()
@@ -143,13 +147,17 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
         await self.proxy.stop()
         self._write_control("colab-b", 7)
         proxy = cp.ColabProxy(
-            "127.0.0.1", 0,
+            "127.0.0.1",
+            0,
             {
                 "colab-a": cp.Upstream("colab-a", "127.0.0.1", self.port_a),
                 "colab-b": cp.Upstream("colab-b", "127.0.0.1", self.port_b),
             },
-            self.control, self.status,
-            default_target="colab-a", poll_s=0.05)
+            self.control,
+            self.status,
+            default_target="colab-a",
+            poll_s=0.05,
+        )
         port = await proxy.start()
         try:
             st = json.loads(self.status.read_text())
@@ -193,17 +201,23 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
 
     def test_unknown_default_target_rejected(self) -> None:
         with self.assertRaises(ValueError):
-            cp.ColabProxy("127.0.0.1", 0,
-                          {"a": cp.Upstream("a", "127.0.0.1", 1)},
-                          self.control, self.status, default_target="nope")
+            cp.ColabProxy(
+                "127.0.0.1",
+                0,
+                {"a": cp.Upstream("a", "127.0.0.1", 1)},
+                self.control,
+                self.status,
+                default_target="nope",
+            )
 
     def test_write_json_does_not_chmod_existing_parent(self) -> None:
         shared = self.dir / "shared"
         shared.mkdir()
         os.chmod(shared, 0o755)
         cp.write_json(shared / "status.json", {"ok": True})
-        self.assertEqual(os.stat(shared).st_mode & 0o777, 0o755,
-                         "不能把已存在的共享目录 chmod 0700")
+        self.assertEqual(
+            os.stat(shared).st_mode & 0o777, 0o755, "不能把已存在的共享目录 chmod 0700"
+        )
 
     async def test_stop_closes_live_connections(self) -> None:
         r, w = await self._connect()

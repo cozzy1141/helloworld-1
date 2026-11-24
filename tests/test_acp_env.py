@@ -33,20 +33,29 @@ class AcpEnvTest(unittest.TestCase):
         self.vault.put("bridge/acp-remote", payload)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = acp_env.main([
-                "render", "--entry", "bridge/acp-remote",
-                "--out", str(self.out),
-                "--vault", str(self.vault_path),
-                "--key-file", str(self.key_path),
-                *extra,
-            ])
+            rc = acp_env.main(
+                [
+                    "render",
+                    "--entry",
+                    "bridge/acp-remote",
+                    "--out",
+                    str(self.out),
+                    "--vault",
+                    str(self.vault_path),
+                    "--key-file",
+                    str(self.key_path),
+                    *extra,
+                ]
+            )
         return rc, buf.getvalue()
 
     def test_render_is_0600_and_does_not_print_secrets(self):
-        rc, out = self.render({
-            "ANTHROPIC_AUTH_TOKEN": "sk-secret-value",
-            "ANTHROPIC_BASE_URL": "https://example.invalid",
-        })
+        rc, out = self.render(
+            {
+                "ANTHROPIC_AUTH_TOKEN": "sk-secret-value",
+                "ANTHROPIC_BASE_URL": "https://example.invalid",
+            }
+        )
         self.assertEqual(rc, 0)
         self.assertNotIn("sk-secret-value", out)
         self.assertEqual(self.out.stat().st_mode & 0o777, 0o600)
@@ -78,12 +87,19 @@ class AcpEnvTest(unittest.TestCase):
     def test_missing_entry_is_error(self):
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            rc = acp_env.main([
-                "render", "--entry", "missing",
-                "--out", str(self.out),
-                "--vault", str(self.vault_path),
-                "--key-file", str(self.key_path),
-            ])
+            rc = acp_env.main(
+                [
+                    "render",
+                    "--entry",
+                    "missing",
+                    "--out",
+                    str(self.out),
+                    "--vault",
+                    str(self.vault_path),
+                    "--key-file",
+                    str(self.key_path),
+                ]
+            )
         self.assertEqual(rc, 1)
         self.assertIn("missing", buf.getvalue())
 

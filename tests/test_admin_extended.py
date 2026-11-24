@@ -40,35 +40,59 @@ class AdminExtendedTest(unittest.TestCase):
         self.run_result = {"stdout": "__PI_EXIT__ 0\n", "stderr": "", "exit_code": 0}
 
         def fake_run_code(token, code, accelerator, timeout, abort=None):
-            self.run_calls.append({"token": token, "code": code,
-                                   "accelerator": accelerator, "timeout": timeout})
+            self.run_calls.append(
+                {"token": token, "code": code, "accelerator": accelerator, "timeout": timeout}
+            )
             return self.run_result
 
         self.cpu_calls: list[dict] = []
         self.cpu_impl = self._default_cpu_impl
 
-        def fake_cpu_run(src, name, argv, *, workdir, timeout, artifact_path,
-                         limits, on_spawn, abort):
-            self.cpu_calls.append({"src": src, "name": name, "argv": list(argv),
-                                   "workdir": str(workdir), "timeout": timeout,
-                                   "limits": limits, "abort": abort})
-            return self.cpu_impl(src, name, argv, workdir=workdir, timeout=timeout,
-                                 artifact_path=artifact_path, limits=limits,
-                                 on_spawn=on_spawn, abort=abort)
+        def fake_cpu_run(
+            src, name, argv, *, workdir, timeout, artifact_path, limits, on_spawn, abort
+        ):
+            self.cpu_calls.append(
+                {
+                    "src": src,
+                    "name": name,
+                    "argv": list(argv),
+                    "workdir": str(workdir),
+                    "timeout": timeout,
+                    "limits": limits,
+                    "abort": abort,
+                }
+            )
+            return self.cpu_impl(
+                src,
+                name,
+                argv,
+                workdir=workdir,
+                timeout=timeout,
+                artifact_path=artifact_path,
+                limits=limits,
+                on_spawn=on_spawn,
+                abort=abort,
+            )
 
         self.app = aa.App(
-            vault=self.vault, store=self.store, uploads=self.uploads,
+            vault=self.vault,
+            store=self.store,
+            uploads=self.uploads,
             token_for=lambda slug: f"token-{slug}",
             run_code=fake_run_code,
             probe=lambda token: {"verdict": "AUTH_OK", "reason": "假探针", "entries": 0},
             cpu_run=fake_cpu_run,
-            min_interval_s=0.0, job_timeout=30,
-            cpu_workers=1, cpu_timeout=5,
-            max_upload_bytes=64 * 1024, upload_budget_bytes=1024 * 1024,
+            min_interval_s=0.0,
+            job_timeout=30,
+            cpu_workers=1,
+            cpu_timeout=5,
+            max_upload_bytes=64 * 1024,
+            upload_budget_bytes=1024 * 1024,
             upload_ttl_days=30,
             cpu_work_root=base / "work",
             keep_workdir=False,
-            log_dir=self.log_dir, job_log_dir=self.log_dir / "jobs",
+            log_dir=self.log_dir,
+            job_log_dir=self.log_dir / "jobs",
         )
         self.audit_path = base / "audit.jsonl"
         self._orig_audit = aa.AUDIT_PATH
@@ -90,11 +114,18 @@ class AdminExtendedTest(unittest.TestCase):
         self._tmp.cleanup()
 
     @staticmethod
-    def _default_cpu_impl(src, name, argv, *, workdir, timeout, artifact_path,
-                          limits, on_spawn, abort):
+    def _default_cpu_impl(
+        src, name, argv, *, workdir, timeout, artifact_path, limits, on_spawn, abort
+    ):
         Path(artifact_path).write_text(json.dumps({"cpu": True, "argv": argv}))
-        return {"stdout": "CPU-OK\n", "stderr": "", "exit_code": 0,
-                "timed_out": False, "duration_s": 0.01, "truncated": False}
+        return {
+            "stdout": "CPU-OK\n",
+            "stderr": "",
+            "exit_code": 0,
+            "timed_out": False,
+            "duration_s": 0.01,
+            "truncated": False,
+        }
 
     # —— HTTP 工具 ——
 
@@ -105,8 +136,11 @@ class AdminExtendedTest(unittest.TestCase):
             hdrs[aa.CSRF_HEADER] = "1"
         if self.cookie:
             hdrs["Cookie"] = self.cookie
-        payload = body if isinstance(body, bytes) else (
-            json.dumps(body).encode() if body is not None else None)
+        payload = (
+            body
+            if isinstance(body, bytes)
+            else (json.dumps(body).encode() if body is not None else None)
+        )
         conn.request(method, path, body=payload, headers=hdrs)
         resp = conn.getresponse()
         data = resp.read()
@@ -130,8 +164,9 @@ class AdminExtendedTest(unittest.TestCase):
         self.vault.put(f"colab/account/{slug}", {"token": f"tok-{slug}"})
         self.store.upsert(sch.Account(slug=slug, email=f"{slug}@x"))
 
-    def wait_status(self, job_id: str, wanted=("ok", "failed", "cancelled", "no_account"),
-                    timeout=10.0) -> dict:
+    def wait_status(
+        self, job_id: str, wanted=("ok", "failed", "cancelled", "no_account"), timeout=10.0
+    ) -> dict:
         deadline = time.time() + timeout
         while time.time() < deadline:
             job = self.store.find_job(job_id)
@@ -183,10 +218,13 @@ class AdminExtendedTest(unittest.TestCase):
 
     def test_upload_base64_and_validation_errors(self):
         import base64
+
         self.login()
-        code, meta = self.req("POST", "/api/uploads", {
-            "filename": "b64.py",
-            "code_b64": base64.b64encode(b"print(64)\n").decode()})
+        code, meta = self.req(
+            "POST",
+            "/api/uploads",
+            {"filename": "b64.py", "code_b64": base64.b64encode(b"print(64)\n").decode()},
+        )
         self.assertEqual(code, 201, meta)
         self.assertEqual(meta["size"], len("print(64)\n"))
 
@@ -194,8 +232,10 @@ class AdminExtendedTest(unittest.TestCase):
             ({"filename": "x.sh", "code": "echo hi\n"}, "invalid_ext"),
             ({"filename": "../x.py", "code": "print(1)\n"}, "invalid_filename"),
             ({"filename": "x.py", "code": " " * 3}, "empty_source"),
-            ({"filename": "x.py", "code": "a" * (self.app.max_upload_bytes + 1)},
-             "upload_too_large"),
+            (
+                {"filename": "x.py", "code": "a" * (self.app.max_upload_bytes + 1)},
+                "upload_too_large",
+            ),
         ]
         for body, expected in cases:
             code, data = self.req("POST", "/api/uploads", body)
@@ -208,17 +248,24 @@ class AdminExtendedTest(unittest.TestCase):
         self.assertIn("未登录", data["error"])
 
         self.login()
-        code, data = self.req("POST", "/api/uploads", {"filename": "a.py", "code": "x\n"},
-                              csrf=False)
+        code, data = self.req(
+            "POST", "/api/uploads", {"filename": "a.py", "code": "x\n"}, csrf=False
+        )
         self.assertEqual(code, 403)
         self.assertIn(aa.CSRF_HEADER, data["error"])
 
-        code, data = self.req("POST", "/api/uploads", {"filename": "a.py", "code": "x\n"},
-                              headers={"Content-Type": "text/plain"})
+        code, data = self.req(
+            "POST",
+            "/api/uploads",
+            {"filename": "a.py", "code": "x\n"},
+            headers={"Content-Type": "text/plain"},
+        )
         self.assertEqual(code, 415)
         self.assertEqual(data["error_code"], "unsupported_media_type")
 
-        too_big = json.dumps({"filename": "a.py", "code": "a" * (self.app.max_upload_bytes * 4 + 9000)}).encode()
+        too_big = json.dumps(
+            {"filename": "a.py", "code": "a" * (self.app.max_upload_bytes * 4 + 9000)}
+        ).encode()
         code, data = self.req("POST", "/api/uploads", too_big)
         self.assertEqual(code, 413)
         self.assertEqual(data["error_code"], "body_too_large")
@@ -243,8 +290,11 @@ class AdminExtendedTest(unittest.TestCase):
             return {"stdout": "__PI_EXIT__ 0\n", "stderr": "", "exit_code": 0}
 
         self.app._run_code = blocking
-        code, job = self.req("POST", "/api/jobs", {
-            "device": "gpu", "source": {"kind": "upload", "upload_id": meta["id"]}})
+        code, job = self.req(
+            "POST",
+            "/api/jobs",
+            {"device": "gpu", "source": {"kind": "upload", "upload_id": meta["id"]}},
+        )
         self.assertEqual(code, 200, job)
         self.wait_until(started.is_set)
         code, data = self.req("DELETE", f"/api/uploads/{meta['id']}")
@@ -258,8 +308,7 @@ class AdminExtendedTest(unittest.TestCase):
     def test_cpu_job_never_touches_accounts_or_tokens(self):
         # CPU 任务不能新 import 账号/远端模块。注意：全量运行时其它测试模块
         # 可能已经 import 过 mcp_server_colab_exec，所以断言“调用前后没有新增”。
-        mods_before = {m for m in sys.modules
-                       if m in ("mcp_server_colab_exec", "google.colab")}
+        mods_before = {m for m in sys.modules if m in ("mcp_server_colab_exec", "google.colab")}
         self.login()
         self.add_account("acc1")
         self.add_account("acc2")
@@ -268,17 +317,25 @@ class AdminExtendedTest(unittest.TestCase):
         a2.cooldown_until = time.time() + 600
         a2.last_error = "退避中"
         self.store.update(a2)
-        before = {a.slug: (a.last_used, a.consecutive_failures, a.cooldown_until, a.last_error)
-                  for a in self.store.accounts()}
+        before = {
+            a.slug: (a.last_used, a.consecutive_failures, a.cooldown_until, a.last_error)
+            for a in self.store.accounts()
+        }
 
         def bomb(*args, **kwargs):
             raise AssertionError("CPU 任务不许取 token / 调远端")
 
         self.app._token_for = bomb
         self.app._run_code = bomb
-        code, job = self.req("POST", "/api/jobs", {
-            "device": "cpu", "source": {"kind": "script", "script": "env_report.py"},
-            "argv": ["--skip-net"]})
+        code, job = self.req(
+            "POST",
+            "/api/jobs",
+            {
+                "device": "cpu",
+                "source": {"kind": "script", "script": "env_report.py"},
+                "argv": ["--skip-net"],
+            },
+        )
         self.assertEqual(code, 200, job)
         done = self.wait_status(job["id"])
         self.assertEqual(done["status"], "ok", done)
@@ -288,23 +345,32 @@ class AdminExtendedTest(unittest.TestCase):
         self.assertEqual(done["accelerator"], None)
         self.assertEqual(self.run_calls, [], "CPU 绝不能调 run_code")
 
-        after = {a.slug: (a.last_used, a.consecutive_failures, a.cooldown_until, a.last_error)
-                 for a in self.store.accounts()}
+        after = {
+            a.slug: (a.last_used, a.consecutive_failures, a.cooldown_until, a.last_error)
+            for a in self.store.accounts()
+        }
         self.assertEqual(before, after, "CPU 任务不能改任何账号状态")
         _, ov = self.req("GET", "/api/overview")
         self.assertFalse(any(a["holding"] for a in ov["accounts"]))
-        mods_after = {m for m in sys.modules
-                      if m in ("mcp_server_colab_exec", "google.colab")}
+        mods_after = {m for m in sys.modules if m in ("mcp_server_colab_exec", "google.colab")}
         self.assertEqual(mods_before, mods_after, "CPU 任务不能新 import 账号/远端模块")
 
     def test_cpu_failure_does_not_change_scheduling(self):
         self.login()
         self.add_account("acc1")
         self.cpu_impl = lambda *a, **k: {
-            "stdout": "", "stderr": "boom", "exit_code": 2,
-            "timed_out": False, "duration_s": 0.01, "truncated": False}
-        _, job = self.req("POST", "/api/jobs", {
-            "device": "cpu", "source": {"kind": "script", "script": "env_report.py"}})
+            "stdout": "",
+            "stderr": "boom",
+            "exit_code": 2,
+            "timed_out": False,
+            "duration_s": 0.01,
+            "truncated": False,
+        }
+        _, job = self.req(
+            "POST",
+            "/api/jobs",
+            {"device": "cpu", "source": {"kind": "script", "script": "env_report.py"}},
+        )
         self.assertEqual(self.wait_status(job["id"])["status"], "failed")
         acc = self.store.get("acc1")
         self.assertEqual(acc.consecutive_failures, 0)
@@ -319,9 +385,15 @@ class AdminExtendedTest(unittest.TestCase):
     def test_upload_source_runs_on_cpu_and_artifact_downloads(self):
         self.login()
         meta = self.upload("hello.py", "print('hello-cpu')\n")
-        code, job = self.req("POST", "/api/jobs", {
-            "device": "cpu", "source": {"kind": "upload", "upload_id": meta["id"]},
-            "timeout_s": 3})
+        code, job = self.req(
+            "POST",
+            "/api/jobs",
+            {
+                "device": "cpu",
+                "source": {"kind": "upload", "upload_id": meta["id"]},
+                "timeout_s": 3,
+            },
+        )
         self.assertEqual(code, 200, job)
         done = self.wait_status(job["id"])
         self.assertEqual(done["status"], "ok")
@@ -350,8 +422,7 @@ class AdminExtendedTest(unittest.TestCase):
         peak = 0
         lock = threading.Lock()
 
-        def slow(src, name, argv, *, workdir, timeout, artifact_path,
-                 limits, on_spawn, abort):
+        def slow(src, name, argv, *, workdir, timeout, artifact_path, limits, on_spawn, abort):
             nonlocal active, peak
             with lock:
                 active += 1
@@ -360,14 +431,23 @@ class AdminExtendedTest(unittest.TestCase):
             Path(artifact_path).write_text(json.dumps({"ok": True}))
             with lock:
                 active -= 1
-            return {"stdout": "slow-ok\n", "stderr": "", "exit_code": 0,
-                    "timed_out": False, "duration_s": 0.3, "truncated": False}
+            return {
+                "stdout": "slow-ok\n",
+                "stderr": "",
+                "exit_code": 0,
+                "timed_out": False,
+                "duration_s": 0.3,
+                "truncated": False,
+            }
 
         self.app._cpu_run = slow
         ids = []
         for _ in range(3):
-            code, job = self.req("POST", "/api/jobs", {
-                "device": "cpu", "source": {"kind": "script", "script": "env_report.py"}})
+            code, job = self.req(
+                "POST",
+                "/api/jobs",
+                {"device": "cpu", "source": {"kind": "script", "script": "env_report.py"}},
+            )
             self.assertEqual(code, 200)
             ids.append(job["id"])
         for job_id in ids:
@@ -379,21 +459,32 @@ class AdminExtendedTest(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def blocking(src, name, argv, *, workdir, timeout, artifact_path,
-                     limits, on_spawn, abort):
+        def blocking(src, name, argv, *, workdir, timeout, artifact_path, limits, on_spawn, abort):
             self.cpu_calls.append({"src": src, "argv": list(argv)})
             started.set()
             release.wait(5)
             Path(artifact_path).write_text(json.dumps({"first": True}))
-            return {"stdout": "first\n", "stderr": "", "exit_code": 0,
-                    "timed_out": False, "duration_s": 0.1, "truncated": False}
+            return {
+                "stdout": "first\n",
+                "stderr": "",
+                "exit_code": 0,
+                "timed_out": False,
+                "duration_s": 0.1,
+                "truncated": False,
+            }
 
         self.app._cpu_run = blocking
-        _, first = self.req("POST", "/api/jobs", {
-            "device": "cpu", "source": {"kind": "script", "script": "env_report.py"}})
+        _, first = self.req(
+            "POST",
+            "/api/jobs",
+            {"device": "cpu", "source": {"kind": "script", "script": "env_report.py"}},
+        )
         self.wait_until(started.is_set)
-        _, second = self.req("POST", "/api/jobs", {
-            "device": "cpu", "source": {"kind": "script", "script": "env_report.py"}})
+        _, second = self.req(
+            "POST",
+            "/api/jobs",
+            {"device": "cpu", "source": {"kind": "script", "script": "env_report.py"}},
+        )
         self.assertEqual(self.store.find_job(second["id"])["status"], "queued")
 
         code, data = self.req("POST", f"/api/jobs/{second['id']}/cancel", {})
@@ -408,17 +499,25 @@ class AdminExtendedTest(unittest.TestCase):
         self.login()
         started = threading.Event()
 
-        def waiting(src, name, argv, *, workdir, timeout, artifact_path,
-                    limits, on_spawn, abort):
+        def waiting(src, name, argv, *, workdir, timeout, artifact_path, limits, on_spawn, abort):
             started.set()
             while not abort.wait(0.05):
                 pass
-            return {"stdout": "", "stderr": "", "exit_code": -15,
-                    "timed_out": False, "duration_s": 0.1, "truncated": False}
+            return {
+                "stdout": "",
+                "stderr": "",
+                "exit_code": -15,
+                "timed_out": False,
+                "duration_s": 0.1,
+                "truncated": False,
+            }
 
         self.app._cpu_run = waiting
-        _, job = self.req("POST", "/api/jobs", {
-            "device": "cpu", "source": {"kind": "script", "script": "env_report.py"}})
+        _, job = self.req(
+            "POST",
+            "/api/jobs",
+            {"device": "cpu", "source": {"kind": "script", "script": "env_report.py"}},
+        )
         self.wait_until(started.is_set)
         code, data = self.req("POST", f"/api/jobs/{job['id']}/cancel", {})
         self.assertEqual((code, data["status"]), (200, "cancelled"))
@@ -450,18 +549,27 @@ class AdminExtendedTest(unittest.TestCase):
         release.set()
         done = self.wait_status(job["id"])
         self.assertEqual(done["status"], "cancelled")
-        self.assertEqual(self.store.get("acc1").consecutive_failures, acc_before,
-                         "取消不算账号失败")
+        self.assertEqual(
+            self.store.get("acc1").consecutive_failures, acc_before, "取消不算账号失败"
+        )
         self.assertEqual(self.app._holders, {})
         self.assertEqual(self.store.get("acc1").last_error, "")
 
     def test_cancel_terminal_and_unknown(self):
         self.login()
         self.cpu_impl = lambda *a, **k: {
-            "stdout": "ok\n", "stderr": "", "exit_code": 0,
-            "timed_out": False, "duration_s": 0.01, "truncated": False}
-        _, job = self.req("POST", "/api/jobs", {
-            "device": "cpu", "source": {"kind": "script", "script": "env_report.py"}})
+            "stdout": "ok\n",
+            "stderr": "",
+            "exit_code": 0,
+            "timed_out": False,
+            "duration_s": 0.01,
+            "truncated": False,
+        }
+        _, job = self.req(
+            "POST",
+            "/api/jobs",
+            {"device": "cpu", "source": {"kind": "script", "script": "env_report.py"}},
+        )
         self.assertEqual(self.wait_status(job["id"])["status"], "ok")
         code, data = self.req("POST", f"/api/jobs/{job['id']}/cancel", {})
         self.assertEqual(code, 409)
@@ -475,7 +583,9 @@ class AdminExtendedTest(unittest.TestCase):
     def test_legacy_gpu_body_still_uses_account_and_t4(self):
         self.login()
         self.add_account("acc1")
-        code, job = self.req("POST", "/api/jobs", {"script": "env_report.py", "argv": ["--size", "8"]})
+        code, job = self.req(
+            "POST", "/api/jobs", {"script": "env_report.py", "argv": ["--size", "8"]}
+        )
         self.assertEqual(code, 200)
         done = self.wait_status(job["id"])
         self.assertEqual(done["status"], "ok")
@@ -490,8 +600,11 @@ class AdminExtendedTest(unittest.TestCase):
         self.login()
         self.add_account("acc1")
         meta = self.upload("train.py", "print('gpu-upload')\n")
-        code, job = self.req("POST", "/api/jobs", {
-            "device": "gpu", "source": {"kind": "upload", "upload_id": meta["id"]}})
+        code, job = self.req(
+            "POST",
+            "/api/jobs",
+            {"device": "gpu", "source": {"kind": "upload", "upload_id": meta["id"]}},
+        )
         self.assertEqual(code, 200, job)
         done = self.wait_status(job["id"])
         self.assertEqual(done["status"], "ok")
@@ -502,10 +615,18 @@ class AdminExtendedTest(unittest.TestCase):
     def test_artifact_path_traversal_is_rejected(self):
         self.login()
         self.cpu_impl = lambda *a, **k: {
-            "stdout": "", "stderr": "", "exit_code": 0,
-            "timed_out": False, "duration_s": 0.01, "truncated": False}
-        _, job = self.req("POST", "/api/jobs", {
-            "device": "cpu", "source": {"kind": "script", "script": "env_report.py"}})
+            "stdout": "",
+            "stderr": "",
+            "exit_code": 0,
+            "timed_out": False,
+            "duration_s": 0.01,
+            "truncated": False,
+        }
+        _, job = self.req(
+            "POST",
+            "/api/jobs",
+            {"device": "cpu", "source": {"kind": "script", "script": "env_report.py"}},
+        )
         self.assertEqual(self.wait_status(job["id"])["status"], "ok")
         self.store.update_job(job["id"], artifact="/etc/passwd")
         code, data = self.req("GET", f"/api/jobs/{job['id']}/artifact")
@@ -517,10 +638,18 @@ class AdminExtendedTest(unittest.TestCase):
     def test_job_without_artifact_returns_no_artifact(self):
         self.login()
         self.cpu_impl = lambda *a, **k: {
-            "stdout": "", "stderr": "", "exit_code": 0,
-            "timed_out": False, "duration_s": 0.01, "truncated": False}
-        _, job = self.req("POST", "/api/jobs", {
-            "device": "cpu", "source": {"kind": "script", "script": "env_report.py"}})
+            "stdout": "",
+            "stderr": "",
+            "exit_code": 0,
+            "timed_out": False,
+            "duration_s": 0.01,
+            "truncated": False,
+        }
+        _, job = self.req(
+            "POST",
+            "/api/jobs",
+            {"device": "cpu", "source": {"kind": "script", "script": "env_report.py"}},
+        )
         self.assertEqual(self.wait_status(job["id"])["status"], "ok")
         code, data = self.req("GET", f"/api/jobs/{job['id']}/artifact")
         self.assertEqual(code, 404)
@@ -555,8 +684,11 @@ class AdminExtendedTest(unittest.TestCase):
     def test_job_list_filters_and_overview_config(self):
         self.login()
         self.add_account("acc1")
-        _, cpu_job = self.req("POST", "/api/jobs", {
-            "device": "cpu", "source": {"kind": "script", "script": "env_report.py"}})
+        _, cpu_job = self.req(
+            "POST",
+            "/api/jobs",
+            {"device": "cpu", "source": {"kind": "script", "script": "env_report.py"}},
+        )
         self.assertEqual(self.wait_status(cpu_job["id"])["status"], "ok")
         _, gpu_job = self.req("POST", "/api/jobs", {"script": "env_report.py"})
         self.assertEqual(self.wait_status(gpu_job["id"])["status"], "ok")
@@ -577,16 +709,19 @@ class AdminExtendedTest(unittest.TestCase):
         code, headers, body = self.req("GET", "/", raw=True)
         self.assertEqual(code, 200)
         text = body.decode()
-        for marker in ('id="jobDevice"', 'id="uploadFile"', 'data-cancel', 'id="sourceKind"'):
+        for marker in ('id="jobDevice"', 'id="uploadFile"', "data-cancel", 'id="sourceKind"'):
             self.assertIn(marker, text)
         self.assertIn("CPU", text)
 
     def test_error_response_closes_connection(self):
         """错误响应必须关闭连接：未读的请求体不能被当成下一条请求。"""
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        conn.request("POST", "/api/uploads",
-                     body=b'{"filename":"a.py","code":"print(1)"}',
-                     headers={"Content-Type": "application/json"})
+        conn.request(
+            "POST",
+            "/api/uploads",
+            body=b'{"filename":"a.py","code":"print(1)"}',
+            headers={"Content-Type": "application/json"},
+        )
         resp = conn.getresponse()
         self.assertEqual(resp.status, 401)
         self.assertEqual(resp.getheader("Connection"), "close")
@@ -601,8 +736,7 @@ class AdminExtendedTest(unittest.TestCase):
         """
         self.login()
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        hdrs = {"Content-Type": "application/json", aa.CSRF_HEADER: "1",
-                "Cookie": self.cookie}
+        hdrs = {"Content-Type": "application/json", aa.CSRF_HEADER: "1", "Cookie": self.cookie}
         conn.request("POST", "/api/logout", body=b'{"pad":"0123456789"}', headers=hdrs)
         resp = conn.getresponse()
         self.assertEqual(resp.status, 200)

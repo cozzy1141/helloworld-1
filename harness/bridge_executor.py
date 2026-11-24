@@ -63,8 +63,7 @@ def now() -> str:
 LOG = logging_setup.get_logger("bridge-executor")
 
 
-def log(msg: str, *, level: int = logging.INFO, event: str = "provider",
-        **fields: Any) -> None:
+def log(msg: str, *, level: int = logging.INFO, event: str = "provider", **fields: Any) -> None:
     LOG.log(level, msg, extra=logging_setup.make_extra(event=event, **fields))
 
 
@@ -97,13 +96,18 @@ class Keepalive(threading.Thread):
                 headers = cr._colab_headers(self.last_token, {"X-Colab-Tunnel": "Google"})
                 r = requests.get(
                     f"{cr.COLAB_API}/tun/m/{self.endpoint}/keep-alive/",
-                    headers=headers, params={"authuser": "0"}, timeout=15,
+                    headers=headers,
+                    params={"authuser": "0"},
+                    timeout=15,
                 )
                 if r.status_code < 400:
                     self.last_ok = time.time()
             except Exception as exc:  # noqa: BLE001
-                log(f"keepalive error: {type(exc).__name__}: {exc}",
-                    level=logging.ERROR, event="keepalive_error")
+                log(
+                    f"keepalive error: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR,
+                    event="keepalive_error",
+                )
             self.stop.wait(60)
 
 
@@ -128,7 +132,8 @@ class Mount:
         # 固定 notebook hash：provider 重启时 allocate_runtime 能复用仍活着的
         # runtime，而不是每次换一个 hash 再占一份免费额度。
         stable = hashlib.sha1(
-            f"bridge-executor:{self.args.account}:{self.args.name}".encode()).hexdigest()[:32]
+            f"bridge-executor:{self.args.account}:{self.args.name}".encode()
+        ).hexdigest()[:32]
         cr.generate_notebook_hash = lambda: stable + "." * (44 - len(stable))
         self.token = colab_auth.get_account_token(self.args.account)
         log(f"allocating {self.args.accelerator} (account={self.args.account})")
@@ -145,8 +150,11 @@ class Mount:
             names = {e.get("name") for e in (root.get("content") or [])}
             self.contents_prefix = "content/.bridge" if "content" in names else ".bridge"
         except Exception as exc:  # noqa: BLE001
-            log(f"contents root probe failed: {exc}; assuming /",
-                level=logging.WARNING, event="contents_probe")
+            log(
+                f"contents root probe failed: {exc}; assuming /",
+                level=logging.WARNING,
+                event="contents_probe",
+            )
             self.contents_prefix = "content/.bridge"
         log(f"kernel={self.kernel} contents_prefix={self.contents_prefix}")
 
@@ -163,15 +171,17 @@ class Mount:
         last: Exception | None = None
         for attempt in range(4):
             try:
-                r = requests.request(method, url, headers=self._headers(),
-                                     timeout=180, **kw)
+                r = requests.request(method, url, headers=self._headers(), timeout=180, **kw)
                 if r.status_code >= 500 and attempt < 3:
                     time.sleep(1.5 * (attempt + 1))
                     continue
                 r.raise_for_status()
                 return r.json() if r.content else {}
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
-                    requests.exceptions.SSLError) as exc:
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                requests.exceptions.SSLError,
+            ) as exc:
                 last = exc
                 if attempt < 3:
                     time.sleep(1.5 * (attempt + 1))
@@ -180,8 +190,11 @@ class Mount:
         raise RuntimeError(f"contents {method} {path}: retries exhausted")
 
     def upload(self, path: str, data: bytes, mode: int = 0o600) -> None:
-        body = {"type": "file", "format": "base64",
-                "content": base64.b64encode(data).decode("ascii")}
+        body = {
+            "type": "file",
+            "format": "base64",
+            "content": base64.b64encode(data).decode("ascii"),
+        }
         self._contents("PUT", path, json=body)
         # contents path 可能相对 "/" 或 "/content"，但执行端固定用 /content/.bridge。
         real = REMOTE_BASE + "/" + path.rsplit("/", 1)[-1]
@@ -201,19 +214,29 @@ class Mount:
         # token 可能刚被 keepalive 线程刷新；优先用最新值。
         if self.keepalive and self.keepalive.last_token:
             self.token = self.keepalive.last_token
-        return cr.execute_code(self.proxy_url, self.proxy_token, self.kernel, code,
-                               timeout=timeout, access_token=self.token,
-                               endpoint=self.endpoint)
+        return cr.execute_code(
+            self.proxy_url,
+            self.proxy_token,
+            self.kernel,
+            code,
+            timeout=timeout,
+            access_token=self.token,
+            endpoint=self.endpoint,
+        )
 
     # ---- bridge 侧 ----
     def start_serve(self) -> None:
         tok = Path(self.args.token_file).read_text().strip()
         if len(tok) < 24:
             raise RuntimeError(f"{self.args.token_file} 里没有有效 BRIDGE_TOKEN")
-        env = (f"BRIDGE_TOKEN={tok}\n"
-               f"BRIDGE_CONFIG={self.args.config}\n"
-               f"LD_LIBRARY_PATH=/usr/lib64-nvidia\n").encode()
-        self.exec(f"import os; os.makedirs('{REMOTE_BASE}', mode=0o700, exist_ok=True); print('ok')")
+        env = (
+            f"BRIDGE_TOKEN={tok}\n"
+            f"BRIDGE_CONFIG={self.args.config}\n"
+            f"LD_LIBRARY_PATH=/usr/lib64-nvidia\n"
+        ).encode()
+        self.exec(
+            f"import os; os.makedirs('{REMOTE_BASE}', mode=0o700, exist_ok=True); print('ok')"
+        )
         # 必须用 contents API 建目录；只在文件系统 mkdir 的话 Jupyter 的
         # contents manager 看不到，PUT 子文件会 500。
         try:
@@ -225,9 +248,8 @@ class Mount:
         sha = hashlib.sha256(data).hexdigest()
         if self._remote_sha() != sha:
             self.upload(self.contents_prefix + "/bridge", data, 0o755)
-            self.upload(self.contents_prefix + "/bridge.sha256",
-                        (sha + "\n").encode(), 0o644)
-        code = f'''
+            self.upload(self.contents_prefix + "/bridge.sha256", (sha + "\n").encode(), 0o644)
+        code = f"""
 import os, signal, subprocess, time
 base = {REMOTE_BASE!r}
 # 同一 runtime 上旧 serve 可能还活着：同名注册会互相踢（relay 会关掉旧隧道），
@@ -268,19 +290,22 @@ p = subprocess.Popen(cmd, cwd="/content", env={{**os.environ, **env}},
 open(base + "/serve.pid", "w").write(str(p.pid))
 time.sleep(1.2)
 print("BRIDGE_PID", p.pid, "ALIVE", p.poll() is None)
-'''
+"""
         out, err, rc = self.exec(code, timeout=60)
-        log(f"serve start rc={rc} out={out.strip()[:300]} err={err.strip()[:300]}",
+        log(
+            f"serve start rc={rc} out={out.strip()[:300]} err={err.strip()[:300]}",
             level=logging.INFO if rc == 0 else logging.ERROR,
-            event="serve_start", rc=rc)
+            event="serve_start",
+            rc=rc,
+        )
         self.serve_pid = self._read_pid()
         if self.serve_pid <= 0:
             raise RuntimeError("bridge serve 没有留下 pid")
 
     def _read_pid(self) -> int:
         out, _, _ = self.exec(
-            f"import re;print(re.sub(r'\\D','',open('{REMOTE_BASE}/serve.pid').read()))",
-            timeout=30)
+            f"import re;print(re.sub(r'\\D','',open('{REMOTE_BASE}/serve.pid').read()))", timeout=30
+        )
         try:
             return int(out.strip().splitlines()[-1])
         except Exception:  # noqa: BLE001
@@ -289,8 +314,7 @@ print("BRIDGE_PID", p.pid, "ALIVE", p.poll() is None)
     def runtime_alive(self) -> bool:
         """代理还能应答就说明 runtime 没死；只是 serve/relay 链路的问题。"""
         try:
-            r = requests.get(f"{self.proxy_url}/api/contents/",
-                             headers=self._headers(), timeout=8)
+            r = requests.get(f"{self.proxy_url}/api/contents/", headers=self._headers(), timeout=8)
             return r.status_code < 500
         except Exception:  # noqa: BLE001
             return False
@@ -300,21 +324,27 @@ print("BRIDGE_PID", p.pid, "ALIVE", p.poll() is None)
             return False
         out, _, rc = self.exec(
             f"import os; pid={self.serve_pid}; "
-            f"print('YES' if os.path.exists(f'/proc/{{pid}}') else 'NO')", timeout=30)
+            f"print('YES' if os.path.exists(f'/proc/{{pid}}') else 'NO')",
+            timeout=30,
+        )
         return rc == 0 and "YES" in out
 
     def serve_log_tail(self, n: int = 40) -> str:
         out, _, _ = self.exec(
             f"print(''.join(open('{REMOTE_BASE}/serve.log', errors='replace').readlines()[-{n}:]))",
-            timeout=30)
+            timeout=30,
+        )
         return out
 
     def stop(self, unassign: bool = True) -> None:
         try:
             if self.serve_pid > 0:
-                self.exec(f"import os,signal\n"
-                          f"try: os.kill({self.serve_pid}, signal.SIGTERM)\n"
-                          f"except Exception: pass\nprint('stopped')", timeout=30)
+                self.exec(
+                    f"import os,signal\n"
+                    f"try: os.kill({self.serve_pid}, signal.SIGTERM)\n"
+                    f"except Exception: pass\nprint('stopped')",
+                    timeout=30,
+                )
         except Exception as exc:  # noqa: BLE001
             log(f"stop serve error: {exc}", level=logging.WARNING, event="serve_stop")
         if self.keepalive:
@@ -322,16 +352,19 @@ print("BRIDGE_PID", p.pid, "ALIVE", p.poll() is None)
         if unassign and self.endpoint:
             try:
                 from mcp_server_colab_exec import colab_runtime as cr
+
                 cr.unassign_runtime(self.token, self.endpoint)
             except Exception as exc:  # noqa: BLE001
-                log(f"unassign error: {exc}", level=logging.WARNING,
-                    event="unassign_error")
+                log(f"unassign error: {exc}", level=logging.WARNING, event="unassign_error")
 
     def state(self) -> dict:
         return {
-            "name": self.args.name, "endpoint": self.endpoint,
-            "proxy_url": self.proxy_url, "kernel": self.kernel,
-            "serve_pid": self.serve_pid, "accelerator": self.args.accelerator,
+            "name": self.args.name,
+            "endpoint": self.endpoint,
+            "proxy_url": self.proxy_url,
+            "kernel": self.kernel,
+            "serve_pid": self.serve_pid,
+            "accelerator": self.args.accelerator,
             "started_at": now(),
         }
 
@@ -373,8 +406,9 @@ RELAY_SPAWN_AT = 0.0
 def _listener_pid(port: int) -> int:
     """找出监听该端口的本机进程：relay 可能是 systemd/上一会话起的，没有 pidfile。"""
     try:
-        out = subprocess.run(["ss", "-ltnp", f"sport = :{port}"],
-                             capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run(
+            ["ss", "-ltnp", f"sport = :{port}"], capture_output=True, text=True, timeout=5
+        ).stdout
         m = re.search(r"pid=(\d+)", out)
         return int(m.group(1)) if m else 0
     except Exception:  # noqa: BLE001
@@ -419,8 +453,11 @@ def ensure_relay(bridge: str, token_file: str) -> None:
             time.sleep(0.3)
             if relay_agents() is not None:
                 return
-        log(f"relay pid={pid} alive but /v1/agents unresponsive; restarting it",
-            level=logging.WARNING, event="relay_unresponsive")
+        log(
+            f"relay pid={pid} alive but /v1/agents unresponsive; restarting it",
+            level=logging.WARNING,
+            event="relay_unresponsive",
+        )
         _stop_pid(pid)
     if time.time() - RELAY_SPAWN_AT < 30:
         raise RuntimeError("relay 刚重启过仍不可用，下轮再试")
@@ -428,10 +465,23 @@ def ensure_relay(bridge: str, token_file: str) -> None:
     tok = Path(token_file).read_text().strip()
     log_file = open(STATE_DIR / "relay.log", "ab")
     env = dict(os.environ, RELAY_TOKEN=tok)
-    proc = subprocess.Popen([bridge, "relay", "-listen", RELAY_LISTEN,
-                             "-backend", RELAY_BACKEND, "-token-env", "RELAY_TOKEN"],
-                            stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
-                            start_new_session=True, env=env)
+    proc = subprocess.Popen(
+        [
+            bridge,
+            "relay",
+            "-listen",
+            RELAY_LISTEN,
+            "-backend",
+            RELAY_BACKEND,
+            "-token-env",
+            "RELAY_TOKEN",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=log_file,
+        stderr=log_file,
+        start_new_session=True,
+        env=env,
+    )
     RELAY_PID.write_text(str(proc.pid))
     for _ in range(20):
         time.sleep(0.3)
@@ -465,8 +515,11 @@ def mount_until_healthy(m: Mount, timeout: float = 90) -> bool:
             write_state(m)
             return True
         time.sleep(2)
-    log("tunnel 未在时限内出现；serve 日志尾部：\n" + m.serve_log_tail(),
-        level=logging.ERROR, event="tunnel_timeout")
+    log(
+        "tunnel 未在时限内出现；serve 日志尾部：\n" + m.serve_log_tail(),
+        level=logging.ERROR,
+        event="tunnel_timeout",
+    )
     return False
 
 
@@ -481,21 +534,32 @@ def main(argv=None) -> int:
     ap.add_argument("--config", default="/home/collin/.config/bridge/backends.json")
     ap.add_argument("--max-jobs", type=int, default=2)
     ap.add_argument("--once", action="store_true", help="挂上后打印状态退出（保留 runtime）")
-    ap.add_argument("--log-dir", default=config.log_dir(),
-                    help=f"结构化日志目录（默认 {logging_setup.default_log_dir()}）")
-    ap.add_argument("--log-level", default=config.log_level_name()
-                    or logging_setup.DEFAULT_LEVEL, help="日志级别（默认 INFO）")
-    ap.add_argument("--log-no-console", action="store_true",
-                    help="不往 stderr 打日志（后台守护用）")
+    ap.add_argument(
+        "--log-dir",
+        default=config.log_dir(),
+        help=f"结构化日志目录（默认 {logging_setup.default_log_dir()}）",
+    )
+    ap.add_argument(
+        "--log-level",
+        default=config.log_level_name() or logging_setup.DEFAULT_LEVEL,
+        help="日志级别（默认 INFO）",
+    )
+    ap.add_argument(
+        "--log-no-console", action="store_true", help="不往 stderr 打日志（后台守护用）"
+    )
     ap.add_argument("--log-max-bytes", type=int, default=None, help="单个日志文件上限")
     ap.add_argument("--log-backups", type=int, default=None, help="轮转保留份数")
     args = ap.parse_args(argv)
 
     try:
         logging_setup.configure(
-            "bridge-executor", log_dir=args.log_dir, level=args.log_level,
+            "bridge-executor",
+            log_dir=args.log_dir,
+            level=args.log_level,
             console=False if args.log_no_console else None,
-            max_bytes=args.log_max_bytes, backups=args.log_backups)
+            max_bytes=args.log_max_bytes,
+            backups=args.log_backups,
+        )
     except (OSError, ValueError) as exc:
         print(f"日志配置失败：{exc}", file=sys.stderr)
         return 2
@@ -507,15 +571,21 @@ def main(argv=None) -> int:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        log("another provider holds provider.lock; refusing to start",
-            level=logging.WARNING, event="lock_busy")
+        log(
+            "another provider holds provider.lock; refusing to start",
+            level=logging.WARNING,
+            event="lock_busy",
+        )
         return 3
     # 自己写 pid：外层用 setsid/nohup 启动时 $! 可能只是包装 shell 的 pid。
     (STATE_DIR / "provider.pid").write_text(str(os.getpid()))
     backend_name = RELAY_BACKEND.split("=", 1)[0]
     if args.name != backend_name:
-        log(f"--name {args.name!r} != relay backend {backend_name!r}; refusing to start",
-            level=logging.ERROR, event="name_mismatch")
+        log(
+            f"--name {args.name!r} != relay backend {backend_name!r}; refusing to start",
+            level=logging.ERROR,
+            event="name_mismatch",
+        )
         return 2
     ensure_relay(args.binary, args.token_file)
 
@@ -542,8 +612,11 @@ def main(argv=None) -> int:
                         return 0
                     break
             except Exception as exc:  # noqa: BLE001
-                log(f"mount failed: {type(exc).__name__}: {exc}",
-                    level=logging.ERROR, event="mount_failed")
+                log(
+                    f"mount failed: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR,
+                    event="mount_failed",
+                )
                 if m.runtime_alive():
                     log("runtime reachable; retrying on the same runtime")
                 else:
@@ -564,19 +637,29 @@ def main(argv=None) -> int:
             try:
                 ensure_relay(args.binary, args.token_file)
             except Exception as exc:  # noqa: BLE001
-                log(f"ensure relay failed: {type(exc).__name__}: {exc}",
-                    level=logging.ERROR, event="relay_failed")
+                log(
+                    f"ensure relay failed: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR,
+                    event="relay_failed",
+                )
                 continue
             if has_colab_agent(args.name):
                 misses = 0
                 continue
             misses += 1
-            log(f"colab agent missing ({misses}/3)", level=logging.WARNING,
-                event="agent_missing", misses=misses)
+            log(
+                f"colab agent missing ({misses}/3)",
+                level=logging.WARNING,
+                event="agent_missing",
+                misses=misses,
+            )
             if misses < 3:
                 continue
-            log("health lost -> restart relay + bridge serve",
-                level=logging.WARNING, event="health_lost")
+            log(
+                "health lost -> restart relay + bridge serve",
+                level=logging.WARNING,
+                event="health_lost",
+            )
             try:
                 # 3 次缺失也可能是 relay token 过期/隧道挂死；先把它重启掉。
                 rpid = _read_pid(RELAY_PID)
@@ -588,32 +671,43 @@ def main(argv=None) -> int:
                     misses = 0
                     continue
             except Exception as exc:  # noqa: BLE001
-                log(f"restart serve failed: {type(exc).__name__}: {exc}",
-                    level=logging.ERROR, event="serve_restart_failed")
+                log(
+                    f"restart serve failed: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR,
+                    event="serve_restart_failed",
+                )
             # runtime 还响应就绝不 unassign：释放是唯一必然造成停机和烧配额的动作。
             if m.runtime_alive():
                 log("runtime still reachable; keeping it, will retry")
                 misses = 0
                 stop.wait(10)
                 continue
-            log("runtime unreachable -> reallocate", level=logging.WARNING,
-                event="runtime_lost")
+            log("runtime unreachable -> reallocate", level=logging.WARNING, event="runtime_lost")
             try:
                 m.stop(unassign=True)
             except Exception as exc:  # noqa: BLE001
-                log(f"stop old runtime failed: {type(exc).__name__}: {exc}",
-                    level=logging.ERROR, event="runtime_stop_failed")
+                log(
+                    f"stop old runtime failed: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR,
+                    event="runtime_stop_failed",
+                )
             m = Mount(args)
             misses = 0
             try:
                 m.allocate()
                 m.start_serve()
                 if not mount_until_healthy(m):
-                    log("reallocated but tunnel not healthy", level=logging.ERROR,
-                        event="tunnel_unhealthy")
+                    log(
+                        "reallocated but tunnel not healthy",
+                        level=logging.ERROR,
+                        event="tunnel_unhealthy",
+                    )
             except Exception as exc:  # noqa: BLE001
-                log(f"reallocate failed: {type(exc).__name__}: {exc}",
-                    level=logging.ERROR, event="reallocate_failed")
+                log(
+                    f"reallocate failed: {type(exc).__name__}: {exc}",
+                    level=logging.ERROR,
+                    event="reallocate_failed",
+                )
                 try:
                     m.stop(unassign=True)
                 except Exception:  # noqa: BLE001

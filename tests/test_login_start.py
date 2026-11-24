@@ -25,8 +25,11 @@ class PkceTest(unittest.TestCase):
 
     def test_pair_consistent(self):
         verifier, challenge = self.ls.pkce_pair()
-        expect = base64.urlsafe_b64encode(
-            hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        expect = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
         self.assertEqual(challenge, expect)
 
     def test_charset_and_length(self):

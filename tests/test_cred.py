@@ -146,11 +146,16 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(self.v.get("b"), {"token": "t2"})
         doc = json.loads(self.vault_path.read_text())
         self.assertNotEqual(doc["entries"]["a"]["ct"], old_ct)
-        self.assertEqual(doc["entries"]["a"]["meta"].get("account"), "a@example.com",
-                         "rotate 不能丢掉 Cloudflare account_id / 账号标签等 meta")
+        self.assertEqual(
+            doc["entries"]["a"]["meta"].get("account"),
+            "a@example.com",
+            "rotate 不能丢掉 Cloudflare account_id / 账号标签等 meta",
+        )
         self.assertEqual(doc["entries"]["a"]["created"], old_created)
-        for p in (self.key_path.with_name(self.key_path.name + ".rotate.bak"),
-                  self.vault_path.with_name(self.vault_path.name + ".rotate.bak")):
+        for p in (
+            self.key_path.with_name(self.key_path.name + ".rotate.bak"),
+            self.vault_path.with_name(self.vault_path.name + ".rotate.bak"),
+        ):
             self.assertTrue(p.exists(), f"旋转前必须留备份：{p}")
             self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
 
@@ -193,8 +198,12 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(cred.main(argv + ["init"]), 0)
         src = self.dir / "in.json"
         src.write_text(json.dumps({"token": "ya29.tok", "refresh_token": "1//r"}))
-        self.assertEqual(cred.main(argv + ["put", "colab/oauth", "--from-file", str(src),
-                                          "--meta", "account=x@y"]), 0)
+        self.assertEqual(
+            cred.main(
+                argv + ["put", "colab/oauth", "--from-file", str(src), "--meta", "account=x@y"]
+            ),
+            0,
+        )
         self.assertEqual(cred.main(argv + ["get", "colab/oauth", "--field", "token"]), 0)
         self.assertEqual(cred.main(argv + ["list"]), 0)
         self.assertEqual(cred.main(argv + ["doctor"]), 0)

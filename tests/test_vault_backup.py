@@ -34,15 +34,22 @@ class FakeRclone:
 
     def _parse(self, argv: list[str]) -> tuple[str, list[str]]:
         i = 1
-        value_flags = {"--config", "--log-level", "--retries", "--low-level-retries",
-                       "--timeout", "--contimeout", "--backup-dir"}
+        value_flags = {
+            "--config",
+            "--log-level",
+            "--retries",
+            "--low-level-retries",
+            "--timeout",
+            "--contimeout",
+            "--backup-dir",
+        }
         while i < len(argv):
             if argv[i] in value_flags:
                 i += 2
             elif argv[i].startswith("-"):
                 i += 1
             else:
-                return argv[i], argv[i + 1:]
+                return argv[i], argv[i + 1 :]
         raise AssertionError(f"no command in {argv}")
 
     def __call__(self, argv, **kwargs):
@@ -84,7 +91,8 @@ class FakeRclone:
             if data is None:
                 return subprocess.CompletedProcess(argv, 1, "", "not found")
             return subprocess.CompletedProcess(
-                argv, 0, json.dumps({"Size": len(data), "ModTime": "2026-11-22T00:00:00Z"}), "")
+                argv, 0, json.dumps({"Size": len(data), "ModTime": "2026-11-22T00:00:00Z"}), ""
+            )
         if cmd == "delete":
             return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(f"unexpected command {cmd}")
@@ -101,13 +109,20 @@ class BackupTest(unittest.TestCase):
         self.config.write_text("[fake]\ntype = drive\n")
         os.chmod(self.config, 0o600)
         self._saved_pass = os.environ.pop(cred.PASS_ENV, None)
-        self._saved_env = {k: os.environ.pop(k, None) for k in
-                           ("COLAB_LAB_CONFIG", "COLAB_LAB_STATE", "RCLONE_CONFIG",
-                            "COLAB_LAB_BACKUP_REMOTE")}
+        self._saved_env = {
+            k: os.environ.pop(k, None)
+            for k in (
+                "COLAB_LAB_CONFIG",
+                "COLAB_LAB_STATE",
+                "RCLONE_CONFIG",
+                "COLAB_LAB_BACKUP_REMOTE",
+            )
+        }
         cred.LEGACY_TOKEN = self.dir / "legacy-token.json"
         self.v = cred.Vault.init(self.vault_path, self.key_path)
-        self.v.put("colab/account/a", {"refresh_token": "r1", "token": "t1"},
-                   {"account": "a@example.com"})
+        self.v.put(
+            "colab/account/a", {"refresh_token": "r1", "token": "t1"}, {"account": "a@example.com"}
+        )
         self.fake = FakeRclone()
 
     def tearDown(self) -> None:
@@ -182,29 +197,43 @@ class BackupTest(unittest.TestCase):
         self.assertIsNotNone(res["history_file"])
         self.assertTrue(res["history_file"].startswith("fake:vault/history/"))
         self.assertEqual(self.fake.files[res["history_file"]], old)
-        self.assertEqual(self.fake.files["fake:vault/vault.json"],
-                         self.vault_path.read_bytes())
+        self.assertEqual(self.fake.files["fake:vault/vault.json"], self.vault_path.read_bytes())
 
     def test_backup_refuses_plaintext_token_json(self):
         bad = self.dir / "token.json"
         bad.write_text(json.dumps({"refresh_token": "r", "token": "t"}))
         with self.assertRaises(vault_backup.BackupError):
-            vault_backup.backup(bad, remote="fake:vault", config=str(self.config),
-                                state_file=self.state_path, runner=self.fake)
+            vault_backup.backup(
+                bad,
+                remote="fake:vault",
+                config=str(self.config),
+                state_file=self.state_path,
+                runner=self.fake,
+            )
         self.assertEqual(self.fake.files, {})
 
     def test_backup_refuses_key_file(self):
         with self.assertRaises(vault_backup.BackupError):
-            vault_backup.backup(self.key_path, remote="fake:vault", config=str(self.config),
-                                state_file=self.state_path, runner=self.fake)
+            vault_backup.backup(
+                self.key_path,
+                remote="fake:vault",
+                config=str(self.config),
+                state_file=self.state_path,
+                runner=self.fake,
+            )
         self.assertEqual(self.fake.files, {})
 
     def test_backup_refuses_rotate_backup(self):
         bak = self.dir / "vault.json.rotate.bak"
         bak.write_bytes(self.vault_path.read_bytes())
         with self.assertRaises(vault_backup.BackupError):
-            vault_backup.backup(bak, remote="fake:vault", config=str(self.config),
-                                state_file=self.state_path, runner=self.fake)
+            vault_backup.backup(
+                bak,
+                remote="fake:vault",
+                config=str(self.config),
+                state_file=self.state_path,
+                runner=self.fake,
+            )
         self.assertEqual(self.fake.files, {})
 
     def test_backup_skips_unchanged_and_force_reuploads(self):
@@ -242,8 +271,7 @@ class BackupTest(unittest.TestCase):
         res = self._backup(verify=False)
         self.assertEqual(res["status"], "uploaded")
         self.assertFalse(res["verified"])
-        downloads = [c for c in self.fake.calls
-                     if "copyto" in c and c[-2].startswith("fake:")]
+        downloads = [c for c in self.fake.calls if "copyto" in c and c[-2].startswith("fake:")]
         self.assertEqual(downloads, [], "verify=False 时不应下载回验")
 
     def test_backup_refuses_loose_config_permissions(self):
@@ -371,9 +399,13 @@ class BackupTest(unittest.TestCase):
 
     def test_status_in_sync(self):
         self._backup()
-        res = vault_backup.status(remote="fake:vault", vault_path=self.vault_path,
-                                  config=str(self.config), state_file=self.state_path,
-                                  runner=self.fake)
+        res = vault_backup.status(
+            remote="fake:vault",
+            vault_path=self.vault_path,
+            config=str(self.config),
+            state_file=self.state_path,
+            runner=self.fake,
+        )
         self.assertTrue(res["in_sync"])
         self.assertEqual(res["local"]["size"], self.vault_path.stat().st_size)
         self.assertEqual(res["remote_stat"]["size"], self.vault_path.stat().st_size)
@@ -381,36 +413,68 @@ class BackupTest(unittest.TestCase):
     def test_status_reports_missing_remote(self):
         self._backup()
         self.fake.files.clear()
-        res = vault_backup.status(remote="fake:vault", vault_path=self.vault_path,
-                                  config=str(self.config), state_file=self.state_path,
-                                  runner=self.fake)
+        res = vault_backup.status(
+            remote="fake:vault",
+            vault_path=self.vault_path,
+            config=str(self.config),
+            state_file=self.state_path,
+            runner=self.fake,
+        )
         self.assertFalse(res["in_sync"])
         self.assertIn("error", res["remote_stat"])
 
     def test_cli_backup_dry_run_without_rclone(self):
-        rc = vault_backup.main([
-            "--vault", str(self.vault_path), "--remote", "fake:vault",
-            "--config", str(self.config), "--state-file", str(self.state_path),
-            "backup", "--dry-run",
-        ])
+        rc = vault_backup.main(
+            [
+                "--vault",
+                str(self.vault_path),
+                "--remote",
+                "fake:vault",
+                "--config",
+                str(self.config),
+                "--state-file",
+                str(self.state_path),
+                "backup",
+                "--dry-run",
+            ]
+        )
         self.assertEqual(rc, 0)
 
     def test_cli_restore_dry_run_without_rclone(self):
-        rc = vault_backup.main([
-            "--vault", str(self.vault_path), "--key-file", str(self.key_path),
-            "--remote", "fake:vault", "--config", str(self.config),
-            "restore", "--to", str(self.dir / "x.json"), "--dry-run",
-        ])
+        rc = vault_backup.main(
+            [
+                "--vault",
+                str(self.vault_path),
+                "--key-file",
+                str(self.key_path),
+                "--remote",
+                "fake:vault",
+                "--config",
+                str(self.config),
+                "restore",
+                "--to",
+                str(self.dir / "x.json"),
+                "--dry-run",
+            ]
+        )
         self.assertEqual(rc, 0)
 
     def test_cli_reports_error_as_nonzero(self):
         bad = self.dir / "bad.json"
         bad.write_text("{}")
-        rc = vault_backup.main([
-            "--vault", str(bad), "--remote", "fake:vault",
-            "--config", str(self.config), "--state-file", str(self.state_path),
-            "backup",
-        ])
+        rc = vault_backup.main(
+            [
+                "--vault",
+                str(bad),
+                "--remote",
+                "fake:vault",
+                "--config",
+                str(self.config),
+                "--state-file",
+                str(self.state_path),
+                "backup",
+            ]
+        )
         self.assertEqual(rc, 3)
 
 

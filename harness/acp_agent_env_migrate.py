@@ -121,7 +121,9 @@ def write_secure(path: Path, data: bytes) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="迁移 custom-agent spec 密钥")
-    ap.add_argument("--spec", action="append", default=[], help="spec JSON（可重复；默认 custom-agent-*.json）")
+    ap.add_argument(
+        "--spec", action="append", default=[], help="spec JSON（可重复；默认 custom-agent-*.json）"
+    )
     ap.add_argument("--entry", default=DEFAULT_ENTRY, help=f"凭证库条目（默认 {DEFAULT_ENTRY}）")
     ap.add_argument("--env-out", default=str(acp_env.DEFAULT_OUT), help="acp-remote env 输出")
     ap.add_argument("--vault", default="", help="凭证库路径（默认 cred.VAULT_PATH）")
@@ -153,13 +155,20 @@ def main(argv: list[str] | None = None) -> int:
             found += len(secrets)
             for key, value in secrets.items():
                 if key in all_secrets and all_secrets[key] != value and not args.force:
-                    print(f"冲突：{key} 在两个 spec 里值不同；加 --force 以最后一份为准", file=sys.stderr)
+                    print(
+                        f"冲突：{key} 在两个 spec 里值不同；加 --force 以最后一份为准",
+                        file=sys.stderr,
+                    )
                     return 1
                 all_secrets[key] = value
             all_plain.update(plain)
-        report.append({"spec": str(p), "secret_keys": sorted({
-            k for _, env in iter_envs(spec) for k in split_env(env)[0]
-        }), "secrets": found})
+        report.append(
+            {
+                "spec": str(p),
+                "secret_keys": sorted({k for _, env in iter_envs(spec) for k in split_env(env)[0]}),
+                "secrets": found,
+            }
+        )
 
     result = {
         "specs": report,
@@ -176,7 +185,9 @@ def main(argv: list[str] | None = None) -> int:
             print()
             return
         for row in report:
-            print(f"{row['spec']}: {row['secrets']} 个密钥 -> {', '.join(row['secret_keys']) or '（无）'}")
+            print(
+                f"{row['spec']}: {row['secrets']} 个密钥 -> {', '.join(row['secret_keys']) or '（无）'}"
+            )
         print(f"vault 条目: {args.entry}（{len(all_secrets)} 个 key）")
         print(f"env 输出: {env_out}")
         for path in result["written"]:
@@ -215,8 +226,10 @@ def main(argv: list[str] | None = None) -> int:
         write_secure(target, json.dumps(clean, indent=2, ensure_ascii=False).encode() + b"\n")
         result["written"].append(str(target))
     emit()
-    print("注意：codeg 的实际 agent 定义需用其管理接口/UI 重新保存 .migrated.json。",
-          file=sys.stderr if args.json else sys.stdout)
+    print(
+        "注意：codeg 的实际 agent 定义需用其管理接口/UI 重新保存 .migrated.json。",
+        file=sys.stderr if args.json else sys.stdout,
+    )
     return 0
 
 

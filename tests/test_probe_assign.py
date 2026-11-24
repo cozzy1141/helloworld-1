@@ -46,23 +46,19 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(v, "UNREACHABLE")
 
     def test_keyword_scope(self):
-        self.assertEqual(pa.classify(403, "SCOPE_NOT_PERMITTED", False)[0],
-                         "SCOPE_MISSING")
+        self.assertEqual(pa.classify(403, "SCOPE_NOT_PERMITTED", False)[0], "SCOPE_MISSING")
         self.assertEqual(
-            pa.classify(403, "insufficient authentication scopes", False)[0],
-            "SCOPE_MISSING")
+            pa.classify(403, "insufficient authentication scopes", False)[0], "SCOPE_MISSING"
+        )
 
     def test_keyword_entitlement(self):
-        self.assertEqual(pa.classify(400, "user is not entitled", False)[0],
-                         "NOT_ENTITLED")
+        self.assertEqual(pa.classify(400, "user is not entitled", False)[0], "NOT_ENTITLED")
 
     def test_keyword_too_many(self):
-        self.assertEqual(pa.classify(200, "TooManyAssignments", False)[0],
-                         "TOO_MANY_ASSIGNMENTS")
+        self.assertEqual(pa.classify(200, "TooManyAssignments", False)[0], "TOO_MANY_ASSIGNMENTS")
 
     def test_keyword_quota(self):
-        self.assertEqual(pa.classify(403, "QUOTA_EXCEEDED for project", False)[0],
-                         "QUOTA_EXCEEDED")
+        self.assertEqual(pa.classify(403, "QUOTA_EXCEEDED for project", False)[0], "QUOTA_EXCEEDED")
 
     def test_403_fallback_scope(self):
         self.assertEqual(pa.classify(403, "something else", False)[0], "SCOPE_MISSING")
@@ -79,20 +75,25 @@ class ClassifyTest(unittest.TestCase):
 
 class ParseHelpersTest(unittest.TestCase):
     def test_strip_xssi(self):
-        self.assertEqual(pa.strip_xssi(")]}'\n{\"a\": 1}"), '{"a": 1}')
+        self.assertEqual(pa.strip_xssi(')]}\'\n{"a": 1}'), '{"a": 1}')
         self.assertEqual(pa.strip_xssi('{"a": 1}'), '{"a": 1}')
 
     def test_parse_json(self):
-        self.assertEqual(pa.parse_json(")]}'\n{\"a\": 1}"), {"a": 1})
+        self.assertEqual(pa.parse_json(')]}\'\n{"a": 1}'), {"a": 1})
         self.assertEqual(pa.parse_json("[1, 2]"), {"_raw": [1, 2]})
         out = pa.parse_json("not json")
         self.assertTrue(out["_parse_error"])
         self.assertEqual(pa.parse_json(""), {"_parse_error": True, "_raw": ""})
 
     def test_assignment_summary(self):
-        data = {"endpoint": "ep", "runtimeProxyInfo": {"url": "https://p/", "token": "t"},
-                "accelerator": "T4", "variant": "GPU", "machineShape": "n1",
-                "_reused": True}
+        data = {
+            "endpoint": "ep",
+            "runtimeProxyInfo": {"url": "https://p/", "token": "t"},
+            "accelerator": "T4",
+            "variant": "GPU",
+            "machineShape": "n1",
+            "_reused": True,
+        }
         s = pa.assignment_summary(data)
         self.assertEqual(s["endpoint"], "ep")
         self.assertEqual(s["proxy_url"], "https://p")
@@ -131,10 +132,11 @@ class LoadTokenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "token.json"
             f.write_text(json.dumps({"access_token": "file-tok"}))
-            with mock.patch.dict(sys.modules, {"colab_auth": fake_auth}), \
-                    mock.patch.dict(os.environ, {}, clear=True):
-                self.assertEqual(pa.load_token(self._args(token_file=str(f))),
-                                 "file-tok")
+            with (
+                mock.patch.dict(sys.modules, {"colab_auth": fake_auth}),
+                mock.patch.dict(os.environ, {}, clear=True),
+            ):
+                self.assertEqual(pa.load_token(self._args(token_file=str(f))), "file-tok")
 
     def test_token_file_bad_json(self):
         import tempfile
@@ -144,15 +146,19 @@ class LoadTokenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "token.json"
             f.write_text("{not json")
-            with mock.patch.dict(sys.modules, {"colab_auth": fake_auth}), \
-                    mock.patch.dict(os.environ, {}, clear=True):
+            with (
+                mock.patch.dict(sys.modules, {"colab_auth": fake_auth}),
+                mock.patch.dict(os.environ, {}, clear=True),
+            ):
                 self.assertIsNone(pa.load_token(self._args(token_file=str(f))))
 
     def test_no_token_anywhere(self):
         fake_auth = mock.MagicMock()
         fake_auth.load_authorized_user.side_effect = SystemExit("no vault")
-        with mock.patch.dict(sys.modules, {"colab_auth": fake_auth}), \
-                mock.patch.dict(os.environ, {}, clear=True):
+        with (
+            mock.patch.dict(sys.modules, {"colab_auth": fake_auth}),
+            mock.patch.dict(os.environ, {}, clear=True),
+        ):
             self.assertIsNone(pa.load_token(self._args(token_file="/nonexistent/x.json")))
 
 
@@ -170,8 +176,7 @@ class HttpTest(unittest.TestCase):
     def test_http_error(self):
         import io
 
-        err = urllib.error.HTTPError("https://x", 401, "unauth", {},
-                                     io.BytesIO(b"nope"))
+        err = urllib.error.HTTPError("https://x", 401, "unauth", {}, io.BytesIO(b"nope"))
         with mock.patch.object(pa.urllib.request, "urlopen", side_effect=err):
             st, body = pa.http("GET", "/tun/m/assignments", {"authuser": "0"}, "tok")
         self.assertEqual((st, body), (401, "nope"))

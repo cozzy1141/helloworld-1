@@ -45,9 +45,17 @@ class EnvHelpersTest(unittest.TestCase):
                 config.env_float("X_TEST_F", 60.0, min=1.0)
 
     def test_bool(self):
-        for raw, want in (("1", True), ("true", True), ("yes", True), ("on", True),
-                          ("0", False), ("false", False), ("no", False),
-                          ("off", False), ("", False)):
+        for raw, want in (
+            ("1", True),
+            ("true", True),
+            ("yes", True),
+            ("on", True),
+            ("0", False),
+            ("false", False),
+            ("no", False),
+            ("off", False),
+            ("", False),
+        ):
             with mock.patch.dict(os.environ, {"X_TEST_B": raw}):
                 self.assertIs(config.env_bool("X_TEST_B"), want, raw)
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -61,8 +69,7 @@ class EnvHelpersTest(unittest.TestCase):
             self.assertEqual(config.env_path("X_TEST_P", Path("/d")), Path("/d"))
         with mock.patch.dict(os.environ, {"X_TEST_S": "", "X_TEST_P": "~/x"}):
             self.assertEqual(config.env_str("X_TEST_S", "d"), "d")
-            self.assertEqual(config.env_path("X_TEST_P", Path("/d")),
-                             Path.home() / "x")
+            self.assertEqual(config.env_path("X_TEST_P", Path("/d")), Path.home() / "x")
 
 
 class NamedAccessorsTest(unittest.TestCase):
@@ -86,13 +93,17 @@ class NamedAccessorsTest(unittest.TestCase):
             self.assertEqual(config.probe_timeout_s(), 30)
 
     def test_overrides(self):
-        env = {"COLAB_LAB_CONFIG": "/tmp/cfg", "COLAB_LAB_STATE": "/tmp/st",
-               "COLAB_LAB_LOG_DIR": "~/logs", "COLAB_LAB_LOG_LEVEL": "debug",
-               "COLAB_LEASE_SESSION_MEM_MB": "512",
-               "COLAB_LEASE_PROBE_INTERVAL_S": "5",
-               "COLAB_LEASE_PROBE_FAIL_LIMIT": "2",
-               "COLAB_LEASE_PROBE_DEGRADED_AT": "1",
-               "COLAB_LEASE_PROBE_TIMEOUT_S": "10"}
+        env = {
+            "COLAB_LAB_CONFIG": "/tmp/cfg",
+            "COLAB_LAB_STATE": "/tmp/st",
+            "COLAB_LAB_LOG_DIR": "~/logs",
+            "COLAB_LAB_LOG_LEVEL": "debug",
+            "COLAB_LEASE_SESSION_MEM_MB": "512",
+            "COLAB_LEASE_PROBE_INTERVAL_S": "5",
+            "COLAB_LEASE_PROBE_FAIL_LIMIT": "2",
+            "COLAB_LEASE_PROBE_DEGRADED_AT": "1",
+            "COLAB_LEASE_PROBE_TIMEOUT_S": "10",
+        }
         with mock.patch.dict(os.environ, env):
             self.assertEqual(config.config_dir(), Path("/tmp/cfg"))
             self.assertEqual(config.state_dir(), Path("/tmp/st"))
@@ -120,26 +131,30 @@ class SettingsRegistryTest(unittest.TestCase):
         for row in config.SETTINGS:
             self.assertEqual(len(row), 5, row)
             self.assertIn(row[1], ("path", "str", "int", "float", "bool"), row)
-            self.assertTrue(row[0] in ("COLAB_TOKEN", "RCLONE_BIN")
-                            or row[0].startswith(("COLAB_LAB_", "COLAB_LEASE_",
-                                                  "ADMIN_")),
-                            row)
+            self.assertTrue(
+                row[0] in ("COLAB_TOKEN", "RCLONE_BIN")
+                or row[0].startswith(("COLAB_LAB_", "COLAB_LEASE_", "ADMIN_")),
+                row,
+            )
             self.assertTrue(row[3], row)  # 说明不能为空
 
     def test_probe_defaults_match_registry(self):
         # SETTINGS 里的默认值字符串必须和访问器的默认值一致，避免两处漂移。
         by_name = {row[0]: row[2] for row in config.SETTINGS}
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(str(config.probe_interval_s()),
-                             by_name["COLAB_LEASE_PROBE_INTERVAL_S"])
-            self.assertEqual(str(config.probe_fail_limit()),
-                             by_name["COLAB_LEASE_PROBE_FAIL_LIMIT"])
-            self.assertEqual(str(config.probe_degraded_at()),
-                             by_name["COLAB_LEASE_PROBE_DEGRADED_AT"])
-            self.assertEqual(str(config.probe_timeout_s()),
-                             by_name["COLAB_LEASE_PROBE_TIMEOUT_S"])
-            self.assertEqual(str(config.lease_session_mem_mb()),
-                             by_name["COLAB_LEASE_SESSION_MEM_MB"])
+            self.assertEqual(
+                str(config.probe_interval_s()), by_name["COLAB_LEASE_PROBE_INTERVAL_S"]
+            )
+            self.assertEqual(
+                str(config.probe_fail_limit()), by_name["COLAB_LEASE_PROBE_FAIL_LIMIT"]
+            )
+            self.assertEqual(
+                str(config.probe_degraded_at()), by_name["COLAB_LEASE_PROBE_DEGRADED_AT"]
+            )
+            self.assertEqual(str(config.probe_timeout_s()), by_name["COLAB_LEASE_PROBE_TIMEOUT_S"])
+            self.assertEqual(
+                str(config.lease_session_mem_mb()), by_name["COLAB_LEASE_SESSION_MEM_MB"]
+            )
 
 
 if __name__ == "__main__":

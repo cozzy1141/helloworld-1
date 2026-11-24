@@ -55,8 +55,14 @@ CLASSIFIERS: list[tuple[str, tuple[str, ...]]] = [
     ("SCOPE_MISSING", ("SCOPE_NOT_PERMITTED", "insufficient authentication scopes", "scope")),
     (
         "NOT_ENTITLED",
-        ("not entitled", "entitlement", "accelerator is not", "no accelerator",
-         "unsupported accelerator", "permission_denied_accelerator"),
+        (
+            "not entitled",
+            "entitlement",
+            "accelerator is not",
+            "no accelerator",
+            "unsupported accelerator",
+            "permission_denied_accelerator",
+        ),
     ),
     ("TOO_MANY_ASSIGNMENTS", ("TooManyAssignments", "too many assignments", "already assigned")),
     ("QUOTA_EXCEEDED", ("QUOTA_EXCEEDED", "quota", "compute units", "rate limit")),
@@ -74,7 +80,10 @@ def classify(status: int | None, body: str, has_assignment: bool) -> tuple[str, 
     if has_assignment:
         return "OK_ASSIGNED", "response contains endpoint + runtimeProxyInfo"
     if status == 404 and _is_html(blob):
-        return "WRONG_HOST", "HTTP 404 HTML — 该 host 上没有这条路径（换 colab.research.google.com）"
+        return (
+            "WRONG_HOST",
+            "HTTP 404 HTML — 该 host 上没有这条路径（换 colab.research.google.com）",
+        )
     if status == 401 and _is_html(blob):
         return "NO_TOKEN", "HTTP 401 HTML — 路由存在但 token 无效/过期（这是好事：说明路径对）"
     # 下面两条是实测出来的，不是猜：免费号请求 L4 -> 400 空 HTML；已持 runtime 再请求 -> 412。
@@ -128,8 +137,14 @@ def load_token(args: argparse.Namespace) -> str | None:
     return None
 
 
-def http(method: str, path: str, params: dict[str, str], token: str,
-         extra: dict[str, str] | None = None, host: str | None = None) -> tuple[int | None, str]:
+def http(
+    method: str,
+    path: str,
+    params: dict[str, str],
+    token: str,
+    extra: dict[str, str] | None = None,
+    host: str | None = None,
+) -> tuple[int | None, str]:
     url = f"{host or WEB_HOST}{path}?{urllib.parse.urlencode(params)}"
     headers = {**BASE_HEADERS, "Authorization": f"Bearer {token}"}
     if extra:
@@ -145,7 +160,7 @@ def http(method: str, path: str, params: dict[str, str], token: str,
 
 
 def strip_xssi(raw: str) -> str:
-    return raw[len(XSSI_PREFIX):] if raw.startswith(XSSI_PREFIX) else raw
+    return raw[len(XSSI_PREFIX) :] if raw.startswith(XSSI_PREFIX) else raw
 
 
 def parse_json(raw: str) -> dict[str, Any]:
@@ -181,8 +196,9 @@ def main() -> int:
     ap.add_argument("--token-file", default="~/.config/colab-exec/token.json")
     ap.add_argument("--accelerator", default="T4", help="T4=免费档 / L4、A100=付费档")
     ap.add_argument("--list-only", action="store_true", help="只列现有分配（默认行为）")
-    ap.add_argument("--allocate", action="store_true",
-                    help="真的发起分配；会在账号上留下一个 runtime")
+    ap.add_argument(
+        "--allocate", action="store_true", help="真的发起分配；会在账号上留下一个 runtime"
+    )
     ap.add_argument("--out", default="results/probe.json")
     args = ap.parse_args()
 
@@ -219,10 +235,14 @@ def main() -> int:
     data = parse_json(raw)
     existing = data.get("assignments") or []
     verdict, reason = classify(status, raw, has_assignment=False)
-    print(f"[assignments] HTTP {status}  entries={len(existing) if isinstance(existing, list) else '?'}")
+    print(
+        f"[assignments] HTTP {status}  entries={len(existing) if isinstance(existing, list) else '?'}"
+    )
     for a in existing if isinstance(existing, list) else []:
-        print(f"   - {a.get('endpoint')}  accel={a.get('accelerator')}  "
-              f"variant={a.get('variant')}")
+        print(
+            f"   - {a.get('endpoint')}  accel={a.get('accelerator')}  "
+            f"variant={a.get('variant')}"
+        )
     result["assignments_listing"] = {
         "status": status,
         "count": len(existing) if isinstance(existing, list) else None,
@@ -236,8 +256,7 @@ def main() -> int:
         result["verdict"], result["reason"] = verdict, reason
         print(f"\nverdict: {verdict}\nreason : {reason}")
         if existing:
-            print("\n账号上已有 runtime 占用 —— 免费号一次只能挂一个，"
-                  "先 detach/stop 再谈分配。")
+            print("\n账号上已有 runtime 占用 —— 免费号一次只能挂一个，" "先 detach/stop 再谈分配。")
         _write(args.out, result)
         return 0
 
@@ -278,8 +297,10 @@ def main() -> int:
     if summary["proxy_url"]:
         print(f"  proxy  {summary['proxy_url']}")
         print(f"  accel  {summary['accelerator']}  shape={summary['machine_shape']}")
-        print("\n现在可以用这个 runtime 做后续测试；结束后记得停掉"
-              "（`colab stop` 或对应工具的 detach），免费号一次只能挂一个。")
+        print(
+            "\n现在可以用这个 runtime 做后续测试；结束后记得停掉"
+            "（`colab stop` 或对应工具的 detach），免费号一次只能挂一个。"
+        )
     _write(args.out, result)
     return 0 if verdict == "OK_ASSIGNED" else 1
 

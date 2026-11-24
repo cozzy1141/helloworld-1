@@ -24,8 +24,7 @@ class FakeCR:
         self.fail_execute = False
 
     def allocate_runtime(self, token, accelerator):
-        return {"endpoint": "ep-1", "proxy_url": "https://p/",
-                "proxy_token": "pt"}
+        return {"endpoint": "ep-1", "proxy_url": "https://p/", "proxy_token": "pt"}
 
     def start_keepalive(self, token, endpoint):
         stop = mock.Mock()
@@ -35,8 +34,9 @@ class FakeCR:
     def create_session(self, proxy_url, proxy_token):
         return "kernel-1"
 
-    def execute_code(self, proxy_url, proxy_token, kernel, code, timeout=None,
-                     access_token=None, endpoint=None):
+    def execute_code(
+        self, proxy_url, proxy_token, kernel, code, timeout=None, access_token=None, endpoint=None
+    ):
         if self.fail_execute:
             raise RuntimeError("execute boom")
         return ("ran-ok", "", 0)
@@ -59,7 +59,8 @@ class RunCodeTest(unittest.TestCase):
             start_keepalive=fake.start_keepalive,
             create_session=fake.create_session,
             execute_code=fake.execute_code,
-            unassign_runtime=fake.unassign_runtime)
+            unassign_runtime=fake.unassign_runtime,
+        )
 
     def test_success_releases(self):
         fake = FakeCR()
@@ -147,23 +148,35 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(out["rc"], -1)
 
     def test_artifact_json(self):
-        out = rr.extract({"stdout": "__PI_ARTIFACT__ /tmp/o.json\n"
-                                    '{"a": 1}\n__PI_ARTIFACT_END__\n'
-                                    "__PI_EXIT__ 0\n", "exit_code": 0})
+        out = rr.extract(
+            {
+                "stdout": "__PI_ARTIFACT__ /tmp/o.json\n"
+                '{"a": 1}\n__PI_ARTIFACT_END__\n'
+                "__PI_EXIT__ 0\n",
+                "exit_code": 0,
+            }
+        )
         self.assertEqual(out["artifact"], {"a": 1})
         self.assertEqual(out["rc"], 0)
 
     def test_artifact_unparsed(self):
-        out = rr.extract({"stdout": "__PI_ARTIFACT__ /tmp/o.json\n"
-                                    "not json\n__PI_ARTIFACT_END__\n",
-                          "exit_code": 0})
+        out = rr.extract(
+            {
+                "stdout": "__PI_ARTIFACT__ /tmp/o.json\n" "not json\n__PI_ARTIFACT_END__\n",
+                "exit_code": 0,
+            }
+        )
         self.assertEqual(out["artifact"], {"_unparsed": "not json"})
 
     def test_artifact_truncated(self):
         big = "x" * 3000
-        out = rr.extract({"stdout": f"__PI_ARTIFACT__ /tmp/o.json\n{big}\n"
-                                    "__PI_ARTIFACT_END__\n", "exit_code": 0},
-                         max_artifact_bytes=100)
+        out = rr.extract(
+            {
+                "stdout": f"__PI_ARTIFACT__ /tmp/o.json\n{big}\n" "__PI_ARTIFACT_END__\n",
+                "exit_code": 0,
+            },
+            max_artifact_bytes=100,
+        )
         self.assertTrue(out["artifact"]["_truncated"])
         self.assertEqual(len(out["artifact"]["_unparsed"]), 2000)
 
@@ -180,10 +193,8 @@ class ProbeAssignmentsTest(unittest.TestCase):
         return r
 
     def test_auth_ok_with_assignments(self):
-        body = ")]}'\n" + json.dumps({"assignments": [
-            {"endpoint": "ep-1"}, {"endpoint": "ep-2"}]})
-        with mock.patch("requests.get",
-                        return_value=self._resp(200, body)):
+        body = ")]}'\n" + json.dumps({"assignments": [{"endpoint": "ep-1"}, {"endpoint": "ep-2"}]})
+        with mock.patch("requests.get", return_value=self._resp(200, body)):
             out = rr.probe_assignments("tok")
         self.assertEqual(out["verdict"], "AUTH_OK")
         self.assertEqual(out["entries"], 2)
@@ -192,15 +203,13 @@ class ProbeAssignmentsTest(unittest.TestCase):
     def test_unreachable(self):
         import requests
 
-        with mock.patch("requests.get",
-                        side_effect=requests.RequestException("down")):
+        with mock.patch("requests.get", side_effect=requests.RequestException("down")):
             out = rr.probe_assignments("tok")
         self.assertEqual(out["verdict"], "UNREACHABLE")
         self.assertEqual(out["entries"], 0)
 
     def test_401_no_token(self):
-        with mock.patch("requests.get",
-                        return_value=self._resp(401, "<html>login</html>")):
+        with mock.patch("requests.get", return_value=self._resp(401, "<html>login</html>")):
             out = rr.probe_assignments("tok")
         self.assertEqual(out["verdict"], "NO_TOKEN")
 

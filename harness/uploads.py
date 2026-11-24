@@ -120,7 +120,9 @@ class UploadStore:
         except OSError:
             return None
 
-    def save(self, filename: str, text: str, *, max_bytes: int = MAX_UPLOAD_BYTES) -> dict[str, Any]:
+    def save(
+        self, filename: str, text: str, *, max_bytes: int = MAX_UPLOAD_BYTES
+    ) -> dict[str, Any]:
         name = validate_filename(filename)
         if not isinstance(text, str):
             raise UploadError("code 必须是字符串", "bad_request")
@@ -150,8 +152,9 @@ class UploadStore:
         }
         try:
             _write_private(self.path_for(upload_id), raw)
-            _write_private(self._meta_path(upload_id), json.dumps(
-                meta, ensure_ascii=False, indent=2).encode())
+            _write_private(
+                self._meta_path(upload_id), json.dumps(meta, ensure_ascii=False, indent=2).encode()
+            )
         except Exception:
             # 半写成的目录没有 meta.json，list/gc 看不见；直接清掉。
             shutil.rmtree(target, ignore_errors=True)
@@ -183,8 +186,14 @@ class UploadStore:
         shutil.rmtree(target)
         return True
 
-    def gc(self, budget_bytes: int | None = None, ttl_days: float | None = None,
-           *, keep_ids: Iterable[str] = (), now: float | None = None) -> int:
+    def gc(
+        self,
+        budget_bytes: int | None = None,
+        ttl_days: float | None = None,
+        *,
+        keep_ids: Iterable[str] = (),
+        now: float | None = None,
+    ) -> int:
         """按 TTL 与预算剪最旧的上传；`keep_ids` 里的永不删除。返回删除数量。"""
         now = time.time() if now is None else now
         keep = set(keep_ids)

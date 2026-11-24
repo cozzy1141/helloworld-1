@@ -34,8 +34,9 @@ class MainTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             art = Path(d) / "out.json"
             art.write_text('{"v": 7}')
-            code = self.rm.REMOTE_TEMPLATE.format(src="print('hi')", name="s.py",
-                                             argv=["--out", str(art)])
+            code = self.rm.REMOTE_TEMPLATE.format(
+                src="print('hi')", name="s.py", argv=["--out", str(art)]
+            )
             buf = io.StringIO()
             with redirect_stdout(buf):
                 exec(compile(code, "remote", "exec"), {"__name__": "__main__"})
@@ -51,12 +52,13 @@ class MainTest(unittest.TestCase):
             old = os.getcwd()
             os.chdir(d)
             try:
-                with mock.patch.object(sys, "argv",
-                                       ["run_remote.py", str(script), "--quick"]), \
-                        mock.patch.object(self.rm, "get_credentials",
-                                          return_value=creds), \
-                        mock.patch.object(self.rm, "_run_on_colab",
-                                          return_value=(stdout, "", exit_code)):
+                with (
+                    mock.patch.object(sys, "argv", ["run_remote.py", str(script), "--quick"]),
+                    mock.patch.object(self.rm, "get_credentials", return_value=creds),
+                    mock.patch.object(
+                        self.rm, "_run_on_colab", return_value=(stdout, "", exit_code)
+                    ),
+                ):
                     return self.rm.main(), Path(d)
             finally:
                 os.chdir(old)
@@ -78,11 +80,14 @@ class MainTest(unittest.TestCase):
             old = os.getcwd()
             os.chdir(d)
             try:
-                stdout = "__PI_ARTIFACT__ /tmp/out.json\n{\"k\": 1}\n__PI_ARTIFACT_END__\n__PI_EXIT__ 0\n"
-                with mock.patch.object(sys, "argv", ["run_remote.py", str(script)]), \
-                        mock.patch.object(self.rm, "get_credentials", return_value=creds), \
-                        mock.patch.object(self.rm, "_run_on_colab",
-                                          return_value=(stdout, "", 0)):
+                stdout = (
+                    '__PI_ARTIFACT__ /tmp/out.json\n{"k": 1}\n__PI_ARTIFACT_END__\n__PI_EXIT__ 0\n'
+                )
+                with (
+                    mock.patch.object(sys, "argv", ["run_remote.py", str(script)]),
+                    mock.patch.object(self.rm, "get_credentials", return_value=creds),
+                    mock.patch.object(self.rm, "_run_on_colab", return_value=(stdout, "", 0)),
+                ):
                     rc = self.rm.main()
                 self.assertEqual(rc, 0)
                 saved = json.loads((Path(d) / "results" / "job.remote.json").read_text())

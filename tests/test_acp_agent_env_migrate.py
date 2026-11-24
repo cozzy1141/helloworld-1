@@ -27,19 +27,27 @@ class MigrateTest(unittest.TestCase):
         self.vault = cred.Vault.init(path=self.vault_path, key_path=self.key_path)
         self.env_out = self.base / "acp-remote.env"
         self.spec = self.base / "custom-agent-claude.json"
-        self.spec.write_text(json.dumps({
-            "name": "Claude Remote",
-            "spec": {"binary": {"linux-x86_64": {
-                "cmd": "./acp-remote",
-                "args": ["-backend", "colab", "-set", "HOME=/tmp"],
-                "env": {
-                    "ANTHROPIC_AUTH_TOKEN": "sk-secret",
-                    "ANTHROPIC_BASE_URL": "https://example.invalid",
-                    "HOME": "/tmp",
-                    "NODE_OPTIONS": "--max-old-space-size=128",
-                },
-            }}},
-        }))
+        self.spec.write_text(
+            json.dumps(
+                {
+                    "name": "Claude Remote",
+                    "spec": {
+                        "binary": {
+                            "linux-x86_64": {
+                                "cmd": "./acp-remote",
+                                "args": ["-backend", "colab", "-set", "HOME=/tmp"],
+                                "env": {
+                                    "ANTHROPIC_AUTH_TOKEN": "sk-secret",
+                                    "ANTHROPIC_BASE_URL": "https://example.invalid",
+                                    "HOME": "/tmp",
+                                    "NODE_OPTIONS": "--max-old-space-size=128",
+                                },
+                            }
+                        }
+                    },
+                }
+            )
+        )
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -47,14 +55,21 @@ class MigrateTest(unittest.TestCase):
     def run_migrate(self, *extra):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = mig.main([
-                "--spec", str(self.spec),
-                "--entry", "bridge/acp-remote",
-                "--env-out", str(self.env_out),
-                "--vault", str(self.vault_path),
-                "--key-file", str(self.key_path),
-                *extra,
-            ])
+            rc = mig.main(
+                [
+                    "--spec",
+                    str(self.spec),
+                    "--entry",
+                    "bridge/acp-remote",
+                    "--env-out",
+                    str(self.env_out),
+                    "--vault",
+                    str(self.vault_path),
+                    "--key-file",
+                    str(self.key_path),
+                    *extra,
+                ]
+            )
         return rc, buf.getvalue()
 
     def test_dry_run_writes_nothing(self):
@@ -90,19 +105,38 @@ class MigrateTest(unittest.TestCase):
 
     def test_conflict_requires_force(self):
         second = self.base / "custom-agent-other.json"
-        second.write_text(json.dumps({
-            "spec": {"binary": {"linux-x86_64": {"env": {
-                "ANTHROPIC_AUTH_TOKEN": "different",
-            }}}},
-        }))
+        second.write_text(
+            json.dumps(
+                {
+                    "spec": {
+                        "binary": {
+                            "linux-x86_64": {
+                                "env": {
+                                    "ANTHROPIC_AUTH_TOKEN": "different",
+                                }
+                            }
+                        }
+                    },
+                }
+            )
+        )
         buf = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(buf):
-            rc = mig.main([
-                "--spec", str(self.spec), "--spec", str(second),
-                "--env-out", str(self.env_out),
-                "--vault", str(self.vault_path), "--key-file", str(self.key_path),
-                "--apply",
-            ])
+            rc = mig.main(
+                [
+                    "--spec",
+                    str(self.spec),
+                    "--spec",
+                    str(second),
+                    "--env-out",
+                    str(self.env_out),
+                    "--vault",
+                    str(self.vault_path),
+                    "--key-file",
+                    str(self.key_path),
+                    "--apply",
+                ]
+            )
         self.assertEqual(rc, 1)
         self.assertIn("冲突", buf.getvalue())
 

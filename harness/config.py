@@ -23,38 +23,94 @@ from pathlib import Path
 
 #: （变量名，类型，默认值，说明，用处）
 SETTINGS: list[tuple[str, str, str, str, str]] = [
-    ("COLAB_LAB_CONFIG", "path", "~/.config/colab-lab",
-     "凭证库/状态/审计等配置根目录", "cred, scheduler, uploads, vault_backup, admin_app"),
-    ("COLAB_LAB_STATE", "path", "~/.local/state/colab-lab",
-     "运行时状态与日志根目录", "logging_setup, vault_backup"),
-    ("COLAB_LAB_LOG_DIR", "path", "（跟随 COLAB_LAB_STATE/logs）",
-     "日志目录（优先于 COLAB_LAB_STATE）", "logging_setup, admin_app, bridge_executor, colab_proxy"),
-    ("COLAB_LAB_LOG_LEVEL", "str", "INFO",
-     "日志级别 DEBUG/INFO/WARNING/ERROR/CRITICAL", "logging_setup 及各入口"),
-    ("COLAB_LAB_LOG_MAX_BYTES", "int", "10485760",
-     "单个日志文件上限（字节，至少 1024）", "logging_setup"),
-    ("COLAB_LAB_LOG_BACKUPS", "int", "10",
-     "日志轮转保留份数（至少 1）", "logging_setup"),
-    ("COLAB_LAB_LOG_CONSOLE", "bool", "（跟随 stderr 是否 tty）",
-     "强制日志是否同时打到 stderr", "logging_setup"),
-    ("COLAB_LEASE_SESSION_MEM_MB", "int", "300",
-     "每个 codeg 会话的内存预算（MiB）", "admin_app"),
-    ("ADMIN_PASS", "str", "（空：启动时要求 --password 或交互输入）",
-     "管理员初始口令", "admin_app"),
-    ("COLAB_TOKEN", "str", "（空：走凭证库/文件）",
-     "Colab OAuth access token（探测用）", "probe_assign"),
-    ("COLAB_LAB_BACKUP_REMOTE", "str", "colab-lab-backup:vault",
-     "vault 备份的 rclone 远端", "vault_backup"),
-    ("RCLONE_BIN", "str", "rclone",
-     "rclone 可执行文件路径", "vault_backup"),
-    ("COLAB_LEASE_PROBE_INTERVAL_S", "float", "60.0",
-     "active 租约探活间隔（秒，至少 1）", "executor_lease"),
-    ("COLAB_LEASE_PROBE_FAIL_LIMIT", "int", "4",
-     "探活连续失败多少次后完整恢复/判 lost（至少 1）", "executor_lease"),
-    ("COLAB_LEASE_PROBE_DEGRADED_AT", "int", "2",
-     "探活失败多少次标记 degraded（至少 1，不大于 FAIL_LIMIT）", "executor_lease"),
-    ("COLAB_LEASE_PROBE_TIMEOUT_S", "int", "30",
-     "单次探活超时（秒，至少 1）", "executor_lease"),
+    (
+        "COLAB_LAB_CONFIG",
+        "path",
+        "~/.config/colab-lab",
+        "凭证库/状态/审计等配置根目录",
+        "cred, scheduler, uploads, vault_backup, admin_app",
+    ),
+    (
+        "COLAB_LAB_STATE",
+        "path",
+        "~/.local/state/colab-lab",
+        "运行时状态与日志根目录",
+        "logging_setup, vault_backup",
+    ),
+    (
+        "COLAB_LAB_LOG_DIR",
+        "path",
+        "（跟随 COLAB_LAB_STATE/logs）",
+        "日志目录（优先于 COLAB_LAB_STATE）",
+        "logging_setup, admin_app, bridge_executor, colab_proxy",
+    ),
+    (
+        "COLAB_LAB_LOG_LEVEL",
+        "str",
+        "INFO",
+        "日志级别 DEBUG/INFO/WARNING/ERROR/CRITICAL",
+        "logging_setup 及各入口",
+    ),
+    (
+        "COLAB_LAB_LOG_MAX_BYTES",
+        "int",
+        "10485760",
+        "单个日志文件上限（字节，至少 1024）",
+        "logging_setup",
+    ),
+    ("COLAB_LAB_LOG_BACKUPS", "int", "10", "日志轮转保留份数（至少 1）", "logging_setup"),
+    (
+        "COLAB_LAB_LOG_CONSOLE",
+        "bool",
+        "（跟随 stderr 是否 tty）",
+        "强制日志是否同时打到 stderr",
+        "logging_setup",
+    ),
+    ("COLAB_LEASE_SESSION_MEM_MB", "int", "300", "每个 codeg 会话的内存预算（MiB）", "admin_app"),
+    (
+        "ADMIN_PASS",
+        "str",
+        "（空：启动时要求 --password 或交互输入）",
+        "管理员初始口令",
+        "admin_app",
+    ),
+    (
+        "COLAB_TOKEN",
+        "str",
+        "（空：走凭证库/文件）",
+        "Colab OAuth access token（探测用）",
+        "probe_assign",
+    ),
+    (
+        "COLAB_LAB_BACKUP_REMOTE",
+        "str",
+        "colab-lab-backup:vault",
+        "vault 备份的 rclone 远端",
+        "vault_backup",
+    ),
+    ("RCLONE_BIN", "str", "rclone", "rclone 可执行文件路径", "vault_backup"),
+    (
+        "COLAB_LEASE_PROBE_INTERVAL_S",
+        "float",
+        "60.0",
+        "active 租约探活间隔（秒，至少 1）",
+        "executor_lease",
+    ),
+    (
+        "COLAB_LEASE_PROBE_FAIL_LIMIT",
+        "int",
+        "4",
+        "探活连续失败多少次后完整恢复/判 lost（至少 1）",
+        "executor_lease",
+    ),
+    (
+        "COLAB_LEASE_PROBE_DEGRADED_AT",
+        "int",
+        "2",
+        "探活失败多少次标记 degraded（至少 1，不大于 FAIL_LIMIT）",
+        "executor_lease",
+    ),
+    ("COLAB_LEASE_PROBE_TIMEOUT_S", "int", "30", "单次探活超时（秒，至少 1）", "executor_lease"),
 ]
 
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "colab-lab"
@@ -72,8 +128,7 @@ def env_str(name: str, default: str | None = None) -> str | None:
     return raw
 
 
-def env_int(name: str, default: int, *, min: int | None = None,
-            max: int | None = None) -> int:
+def env_int(name: str, default: int, *, min: int | None = None, max: int | None = None) -> int:
     raw = os.environ.get(name)
     if raw is None or raw == "":
         return default
@@ -88,8 +143,9 @@ def env_int(name: str, default: int, *, min: int | None = None,
     return value
 
 
-def env_float(name: str, default: float, *, min: float | None = None,
-              max: float | None = None) -> float:
+def env_float(
+    name: str, default: float, *, min: float | None = None, max: float | None = None
+) -> float:
     raw = os.environ.get(name)
     if raw is None or raw == "":
         return default

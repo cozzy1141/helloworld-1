@@ -43,8 +43,7 @@ class FakeTorch:
             is_available=lambda: True,
             synchronize=lambda: None,
             get_device_name=lambda i: "Tesla T4",
-            get_device_properties=lambda i: SimpleNamespace(
-                total_memory=16 * 1024**3),
+            get_device_properties=lambda i: SimpleNamespace(total_memory=16 * 1024**3),
         )
         self.version = SimpleNamespace(cuda="12.1")
 
@@ -108,15 +107,19 @@ class BenchTest(unittest.TestCase):
 
 class MainTest(unittest.TestCase):
     def test_main_no_torch_returns_3(self):
-        with mock.patch.dict(sys.modules, {"torch": None}), \
-                mock.patch.object(sys, "argv", ["bench_matmul.py", "--quick"]):
+        with (
+            mock.patch.dict(sys.modules, {"torch": None}),
+            mock.patch.object(sys, "argv", ["bench_matmul.py", "--quick"]),
+        ):
             self.assertEqual(bm.main(), 3)
 
     def test_main_no_cuda_returns_3(self):
         torch = FakeTorch()
         torch.cuda.is_available = lambda: False
-        with mock.patch.dict(sys.modules, {"torch": torch}), \
-                mock.patch.object(sys, "argv", ["bench_matmul.py", "--quick"]):
+        with (
+            mock.patch.dict(sys.modules, {"torch": torch}),
+            mock.patch.object(sys, "argv", ["bench_matmul.py", "--quick"]),
+        ):
             self.assertEqual(bm.main(), 3)
 
 

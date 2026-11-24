@@ -42,8 +42,11 @@ class FakeRuntime:
 
     def allocate(self, token, accelerator, notebook_hash=None):
         self.allocate_calls.append((token, accelerator, notebook_hash))
-        return {"endpoint": self.endpoint, "proxy_url": "https://proxy.invalid",
-                "proxy_token": "proxy-token"}
+        return {
+            "endpoint": self.endpoint,
+            "proxy_url": "https://proxy.invalid",
+            "proxy_token": "proxy-token",
+        }
 
     def start_keepalive(self, token, endpoint):
         ev = threading.Event()
@@ -53,8 +56,9 @@ class FakeRuntime:
     def create_session(self, proxy_url, proxy_token):
         return "kernel-1"
 
-    def execute_code(self, proxy_url, proxy_token, kernel_id, code,
-                     *, timeout, access_token, endpoint):
+    def execute_code(
+        self, proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint
+    ):
         if "__BRIDGE_PROBE__" in code:
             return 'probe\n__BRIDGE_PROBE__ {"alive": true}\n', "", 0
         if "__BRIDGE_KILLED__" in code:
@@ -78,24 +82,35 @@ class AdminLeaseRoutesTest(unittest.TestCase):
         self.bridge.write_bytes(b"#!/bin/sh\necho bridge\n")
         self.rt = FakeRuntime()
         self.app = aa.App(
-            vault=self.vault, store=self.store, uploads=self.uploads,
+            vault=self.vault,
+            store=self.store,
+            uploads=self.uploads,
             token_for=lambda slug: f"token-{slug}",
             run_code=lambda *a, **k: {"stdout": "", "stderr": "", "exit_code": 0},
             cpu_run=lambda *a, **k: {"stdout": "", "stderr": "", "exit_code": 0},
-            min_interval_s=0.0, job_timeout=30, cpu_timeout=5,
+            min_interval_s=0.0,
+            job_timeout=30,
+            cpu_timeout=5,
             cpu_work_root=base / "work",
             bridge_bin=str(self.bridge),
             bridge_url="https://example.invalid/dl/bridge/" + el.sha256_file(self.bridge),
             lease_manager=el.LeaseManager(
-                self.store, token_for=lambda slug: f"token-{slug}",
+                self.store,
+                token_for=lambda slug: f"token-{slug}",
                 relay_token=RELAY_TOKEN,
                 config=el.LeaseConfig(
                     bridge_path=str(self.bridge),
-                    bridge_url="", bridge_sha256=el.sha256_file(self.bridge),
-                    ttl_s=3600, monitor_interval_s=0.02),
-                allocate=self.rt.allocate, start_keepalive=self.rt.start_keepalive,
+                    bridge_url="",
+                    bridge_sha256=el.sha256_file(self.bridge),
+                    ttl_s=3600,
+                    monitor_interval_s=0.02,
+                ),
+                allocate=self.rt.allocate,
+                start_keepalive=self.rt.start_keepalive,
                 create_session=self.rt.create_session,
-                execute_code=self.rt.execute_code, unassign=self.rt.unassign),
+                execute_code=self.rt.execute_code,
+                unassign=self.rt.unassign,
+            ),
         )
         self.sha = el.sha256_file(self.bridge)
         self.audit_path = base / "audit.jsonl"
@@ -166,14 +181,16 @@ class AdminLeaseRoutesTest(unittest.TestCase):
         self.assertEqual(rec["accelerator"], "CPU")
         rec = self.wait_status(rec["id"], el.LEASE_ACTIVE)
         self.assertEqual(rec["account"], "primary")
-        self.assertEqual(self.rt.allocate_calls[0][:2], ("token-primary", ""),
-                         "必须用 CPU：accelerator=''")
-        self.assertEqual(self.rt.allocate_calls[0][2],
-                         el.notebook_hash_for("primary", "colab"))
-        self.assertIn(RELAY_TOKEN, self.rt.execs[-1],
-                      "bootstrap 的 BRIDGE_TOKEN 必须是 relay 共享密钥")
-        self.assertNotIn("token-primary", self.rt.execs[-1],
-                         "Colab OAuth token 不应进入 kernel 代码")
+        self.assertEqual(
+            self.rt.allocate_calls[0][:2], ("token-primary", ""), "必须用 CPU：accelerator=''"
+        )
+        self.assertEqual(self.rt.allocate_calls[0][2], el.notebook_hash_for("primary", "colab"))
+        self.assertIn(
+            RELAY_TOKEN, self.rt.execs[-1], "bootstrap 的 BRIDGE_TOKEN 必须是 relay 共享密钥"
+        )
+        self.assertNotIn(
+            "token-primary", self.rt.execs[-1], "Colab OAuth token 不应进入 kernel 代码"
+        )
 
         code, listing = self.req("GET", "/api/leases")
         self.assertEqual(code, 200)
@@ -208,8 +225,7 @@ class AdminLeaseRoutesTest(unittest.TestCase):
 
         code, body = self.req("POST", "/api/leases/ensure", {"account": "nope"})
         self.assertEqual(code, 404)
-        code, body = self.req("POST", "/api/leases/ensure",
-                              {"account": "primary", "ttl_s": -1})
+        code, body = self.req("POST", "/api/leases/ensure", {"account": "primary", "ttl_s": -1})
         self.assertEqual(code, 400)
         self.assertEqual(body["error_code"], "bad_ttl")
 
@@ -243,8 +259,7 @@ class AdminLeaseRoutesTest(unittest.TestCase):
     def test_non_finite_ttl_rejected(self):
         self.login()
         for bad in (float("nan"), float("inf"), -1):
-            code, body = self.req("POST", "/api/leases",
-                                  {"account": "primary", "ttl_s": bad})
+            code, body = self.req("POST", "/api/leases", {"account": "primary", "ttl_s": bad})
             self.assertEqual(code, 400, body)
             self.assertEqual(body["error_code"], "bad_ttl")
         self.assertEqual(self.store.leases(), [])
@@ -283,8 +298,7 @@ class AdminLeaseRoutesTest(unittest.TestCase):
     # —— 二进制下载 ——
 
     def test_bridge_download_public_and_exact_sha(self):
-        code, headers, data = self.req("GET", f"/dl/bridge/{self.sha}", csrf=False,
-                                       raw=True)
+        code, headers, data = self.req("GET", f"/dl/bridge/{self.sha}", csrf=False, raw=True)
         self.assertEqual(code, 200)
         self.assertEqual(data, self.bridge.read_bytes())
         self.assertEqual(headers["x-bridge-sha256"], self.sha)
@@ -317,8 +331,9 @@ class AdminLeaseRoutesTest(unittest.TestCase):
         code, rec = self.req("POST", "/api/leases", {"account": "primary"})
         self.assertEqual(code, 202, rec)
         self.wait_status(rec["id"], el.LEASE_ACTIVE)
-        self.assertIn("n" * 32, self.rt.execs[-1],
-                      "token 轮换后 admin 不能继续用启动时缓存的旧 relay token")
+        self.assertIn(
+            "n" * 32, self.rt.execs[-1], "token 轮换后 admin 不能继续用启动时缓存的旧 relay token"
+        )
 
 
 if __name__ == "__main__":

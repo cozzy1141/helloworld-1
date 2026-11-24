@@ -28,8 +28,9 @@ class RunTest(unittest.TestCase):
         self.assertIn("not found", out)
 
     def test_timeout(self):
-        with mock.patch.object(er.subprocess, "run",
-                               side_effect=subprocess.TimeoutExpired("x", 20)):
+        with mock.patch.object(
+            er.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 20)
+        ):
             rc, out = er._run(["sleep", "30"], timeout=20)
         self.assertEqual(rc, -2)
         self.assertIn("timeout", out)
@@ -51,11 +52,13 @@ class RunTest(unittest.TestCase):
 
 class CollectNvidiaTest(unittest.TestCase):
     def test_parses_rows(self):
-        smi = ("Tesla T4, 535.54, 15360 MiB, 100 MiB, 30, 10 W, "
-               "1000 MHz, 7.5\n")
-        with mock.patch.object(er.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
-                mock.patch.object(er, "_run", side_effect=[
-                    (0, smi), (0, "GPU 0: Tesla T4 (UUID: GPU-x)")]):
+        smi = "Tesla T4, 535.54, 15360 MiB, 100 MiB, 30, 10 W, " "1000 MHz, 7.5\n"
+        with (
+            mock.patch.object(er.shutil, "which", return_value="/usr/bin/nvidia-smi"),
+            mock.patch.object(
+                er, "_run", side_effect=[(0, smi), (0, "GPU 0: Tesla T4 (UUID: GPU-x)")]
+            ),
+        ):
             out = er.collect_nvidia()
         self.assertTrue(out["nvidia_smi_present"])
         self.assertEqual(len(out["gpus"]), 1)
@@ -64,8 +67,10 @@ class CollectNvidiaTest(unittest.TestCase):
         self.assertEqual(out["gpus"][0]["memory_total"], "15360 MiB")
 
     def test_malformed_rows_skipped(self):
-        with mock.patch.object(er.shutil, "which", return_value=None), \
-                mock.patch.object(er, "_run", side_effect=[(0, "only, two\n"), (-1, "")]):
+        with (
+            mock.patch.object(er.shutil, "which", return_value=None),
+            mock.patch.object(er, "_run", side_effect=[(0, "only, two\n"), (-1, "")]),
+        ):
             out = er.collect_nvidia()
         self.assertFalse(out["nvidia_smi_present"])
         self.assertEqual(out["gpus"], [])
@@ -101,17 +106,31 @@ class CollectTorchTest(unittest.TestCase):
 class CollectHostTest(unittest.TestCase):
     def test_keys_present(self):
         out = er.collect_host()
-        for key in ("hostname", "python", "platform", "machine", "cpu_count",
-                    "ram_total_mib", "disk_root_total_gib", "disk_root_free_gib",
-                    "colab_env", "evidence_sources"):
+        for key in (
+            "hostname",
+            "python",
+            "platform",
+            "machine",
+            "cpu_count",
+            "ram_total_mib",
+            "disk_root_total_gib",
+            "disk_root_free_gib",
+            "colab_env",
+            "evidence_sources",
+        ):
             self.assertIn(key, out)
         self.assertEqual(out["cpu_count"], __import__("os").cpu_count())
         self.assertTrue(out["python"].startswith("3.11"))
 
     def test_runtime_quirks_keys(self):
         out = er.collect_runtime_quirks()
-        for key in ("content_dir_exists", "content_writable", "passwordless_sudo",
-                    "nvcc_present", "pip_freeze_count"):
+        for key in (
+            "content_dir_exists",
+            "content_writable",
+            "passwordless_sudo",
+            "nvcc_present",
+            "pip_freeze_count",
+        ):
             self.assertIn(key, out)
         self.assertFalse(out["content_dir_exists"])  # 本机没有 /content
 

@@ -77,6 +77,7 @@ class VaultError(Exception):
 
 # ── 基础工具 ────────────────────────────────────────────────────────────────
 
+
 def _b64e(raw: bytes) -> str:
     return base64.b64encode(raw).decode()
 
@@ -111,6 +112,7 @@ def _aad(name: str) -> bytes:
 
 
 # ── 密钥 ────────────────────────────────────────────────────────────────────
+
 
 def _key_id(key: bytes) -> str:
     return hashlib.sha256(key).hexdigest()[:16]
@@ -200,12 +202,12 @@ class Vault:
         if kdf["algo"] == "keyfile":
             key = _read_keyfile(self.key_path)
             if kdf.get("key_id") != _key_id(key):
-                raise VaultError("密钥文件与仓库不匹配（换过密钥？改用 `cred.py rotate` 而不是直接删密钥）")
+                raise VaultError(
+                    "密钥文件与仓库不匹配（换过密钥？改用 `cred.py rotate` 而不是直接删密钥）"
+                )
             return key
         if kdf["algo"] == "scrypt":
-            return _derive_from_passphrase(
-                _b64d(kdf["salt"]), {k: kdf[k] for k in ("n", "r", "p")}
-            )
+            return _derive_from_passphrase(_b64d(kdf["salt"]), {k: kdf[k] for k in ("n", "r", "p")})
         raise VaultError(f"未知 KDF：{kdf['algo']}")
 
     # —— 条目操作 ——
@@ -231,7 +233,9 @@ class Vault:
         doc = self._load()
         entry = doc["entries"].get(name)
         if not entry:
-            raise VaultError(f"没有这个条目：{name}（现有：{', '.join(sorted(doc['entries'])) or '空'}）")
+            raise VaultError(
+                f"没有这个条目：{name}（现有：{', '.join(sorted(doc['entries'])) or '空'}）"
+            )
         key = self._key(doc)
         try:
             raw = AESGCM(key).decrypt(_b64d(entry["nonce"]), _b64d(entry["ct"]), _aad(name))
@@ -279,20 +283,22 @@ class Vault:
 
             if os.environ.get(PASS_ENV):
                 salt = os.urandom(16)
-                new_doc: dict[str, Any] = {"version": VERSION,
-                           "kdf": {"algo": "scrypt", "salt": _b64e(salt), **SCRYPT_PARAMS},
-                           "entries": {}}
+                new_doc: dict[str, Any] = {
+                    "version": VERSION,
+                    "kdf": {"algo": "scrypt", "salt": _b64e(salt), **SCRYPT_PARAMS},
+                    "entries": {},
+                }
             else:
                 # 先备份旧 key/vault；旋转失败时至少可以人工回滚。
-                for src, suffix in ((self.key_path, ".rotate.bak"),
-                                    (self.path, ".rotate.bak")):
+                for src, suffix in ((self.key_path, ".rotate.bak"), (self.path, ".rotate.bak")):
                     if src.exists():
                         _write_secure(src.with_name(src.name + suffix), src.read_bytes())
                 _write_secure(self.key_path, os.urandom(32))
-                new_doc = {"version": VERSION,
-                           "kdf": {"algo": "keyfile",
-                                   "key_id": _key_id(_read_keyfile(self.key_path))},
-                           "entries": {}}
+                new_doc = {
+                    "version": VERSION,
+                    "kdf": {"algo": "keyfile", "key_id": _key_id(_read_keyfile(self.key_path))},
+                    "entries": {},
+                }
 
             new_key = self._key(new_doc)
             for name, payload in plain.items():
@@ -325,11 +331,18 @@ class Vault:
 
         if self.path.parent.exists():
             mode = stat.S_IMODE(self.path.parent.stat().st_mode)
-            row("ok" if mode == 0o700 else "warn", "config_dir",
-                f"{self.path.parent} 权限 {oct(mode)}")
+            row(
+                "ok" if mode == 0o700 else "warn",
+                "config_dir",
+                f"{self.path.parent} 权限 {oct(mode)}",
+            )
         if self.key_path.exists():
             mode = stat.S_IMODE(self.key_path.stat().st_mode)
-            row("ok" if mode == 0o600 else "BLOCK", "master_key", f"{self.key_path} 权限 {oct(mode)}")
+            row(
+                "ok" if mode == 0o600 else "BLOCK",
+                "master_key",
+                f"{self.key_path} 权限 {oct(mode)}",
+            )
         else:
             row("info", "master_key", "无密钥文件（口令模式）")
         if self.path.exists():
@@ -348,12 +361,16 @@ class Vault:
             except VaultError as exc:
                 row("FAIL", f"entry:{name}", str(exc)[:120])
         if LEGACY_TOKEN.exists():
-            row("warn", "legacy_plaintext",
-                f"{LEGACY_TOKEN} 还在（明文 refresh_token），导入仓库后删掉它")
+            row(
+                "warn",
+                "legacy_plaintext",
+                f"{LEGACY_TOKEN} 还在（明文 refresh_token），导入仓库后删掉它",
+            )
         return rows
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
+
 
 def _payload_from_args(args: argparse.Namespace) -> Any:
     if args.from_file:

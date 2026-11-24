@@ -48,9 +48,11 @@ def main() -> int:
     assert isinstance(creds, Credentials)
 
     if not creds.refresh_token:
-        print("警告：没有拿到 refresh_token —— 令牌 1 小时后就会失效。"
-              "（通常是该账号此前已授权过同 scope；可去 "
-              "https://myaccount.google.com/permissions 撤销后重来）")
+        print(
+            "警告：没有拿到 refresh_token —— 令牌 1 小时后就会失效。"
+            "（通常是该账号此前已授权过同 scope；可去 "
+            "https://myaccount.google.com/permissions 撤销后重来）"
+        )
 
     creds.refresh(GoogleRequest())
 

@@ -92,8 +92,7 @@ class RelayHelpersTest(unittest.TestCase):
     def test_has_colab_agent(self):
         with mock.patch.object(be, "relay_agents", return_value=None):
             self.assertFalse(be.has_colab_agent("colab"))
-        with mock.patch.object(be, "relay_agents",
-                               return_value={"agents": [{"name": "colab"}]}):
+        with mock.patch.object(be, "relay_agents", return_value={"agents": [{"name": "colab"}]}):
             self.assertTrue(be.has_colab_agent("colab"))
             self.assertFalse(be.has_colab_agent("other"))
 
@@ -116,15 +115,19 @@ class EnsureRelayTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_responsive_relay_returns(self):
-        with mock.patch.object(be, "relay_agents", return_value={"agents": []}), \
-                mock.patch.object(be, "_read_pid", return_value=9999):
+        with (
+            mock.patch.object(be, "relay_agents", return_value={"agents": []}),
+            mock.patch.object(be, "_read_pid", return_value=9999),
+        ):
             be.ensure_relay("/bin/true", "/nonexistent-token")
         self.assertFalse(be.RELAY_PID.exists())
 
     def test_adopts_external_relay_pid(self):
-        with mock.patch.object(be, "relay_agents", return_value={"agents": []}), \
-                mock.patch.object(be, "_read_pid", return_value=0), \
-                mock.patch.object(be, "_listener_pid", return_value=777):
+        with (
+            mock.patch.object(be, "relay_agents", return_value={"agents": []}),
+            mock.patch.object(be, "_read_pid", return_value=0),
+            mock.patch.object(be, "_listener_pid", return_value=777),
+        ):
             be.ensure_relay("/bin/true", "/nonexistent-token")
         self.assertEqual(be.RELAY_PID.read_text(), "777")
 
@@ -135,11 +138,13 @@ class EnsureRelayTest(unittest.TestCase):
         先抛 UnboundLocalError；新代码必须走到 _stop_pid 再抛 RuntimeError。
         """
         stopped = []
-        with mock.patch.object(be, "relay_agents", return_value=None), \
-                mock.patch.object(be, "_read_pid", return_value=1234), \
-                mock.patch.object(be, "_pid_alive", return_value=True), \
-                mock.patch.object(be, "_stop_pid", lambda pid, grace=3.0: stopped.append(pid)), \
-                mock.patch("time.sleep"):
+        with (
+            mock.patch.object(be, "relay_agents", return_value=None),
+            mock.patch.object(be, "_read_pid", return_value=1234),
+            mock.patch.object(be, "_pid_alive", return_value=True),
+            mock.patch.object(be, "_stop_pid", lambda pid, grace=3.0: stopped.append(pid)),
+            mock.patch("time.sleep"),
+        ):
             be.RELAY_SPAWN_AT = time.time()
             with self.assertRaisesRegex(RuntimeError, "刚重启过"):
                 be.ensure_relay("/bin/true", "/nonexistent-token")
@@ -158,12 +163,14 @@ class EnsureRelayTest(unittest.TestCase):
             return FakeProc()
 
         seq = [None, {"agents": [{"name": "colab"}]}]
-        with mock.patch.object(be, "relay_agents", side_effect=seq), \
-                mock.patch.object(be, "_read_pid", return_value=0), \
-                mock.patch.object(be, "_listener_pid", return_value=0), \
-                mock.patch.object(be, "_pid_alive", return_value=False), \
-                mock.patch.object(be.subprocess, "Popen", fake_popen), \
-                mock.patch("time.sleep"):
+        with (
+            mock.patch.object(be, "relay_agents", side_effect=seq),
+            mock.patch.object(be, "_read_pid", return_value=0),
+            mock.patch.object(be, "_listener_pid", return_value=0),
+            mock.patch.object(be, "_pid_alive", return_value=False),
+            mock.patch.object(be.subprocess, "Popen", fake_popen),
+            mock.patch("time.sleep"),
+        ):
             be.ensure_relay("/home/collin/bridge/bridge", str(token))
         self.assertEqual(be.RELAY_PID.read_text(), "4242")
         self.assertIn("relay", calls[0])
@@ -173,9 +180,14 @@ class EnsureRelayTest(unittest.TestCase):
 class MountTest(unittest.TestCase):
     def _mount(self):
         m = object.__new__(be.Mount)
-        m.args = Namespace(name="colab", accelerator="T4", account="primary",
-                           token_file="/nonexistent", binary="/bin/true",
-                           config="/nonexistent")
+        m.args = Namespace(
+            name="colab",
+            accelerator="T4",
+            account="primary",
+            token_file="/nonexistent",
+            binary="/bin/true",
+            config="/nonexistent",
+        )
         m.token = "tok"
         m.endpoint = "ep-1"
         m.proxy_url = "https://proxy.example"
@@ -195,17 +207,22 @@ class MountTest(unittest.TestCase):
     def test_contents_retries_500_then_ok(self):
         m = self._mount()
         seq = [FakeResponse(500, None, b"err"), FakeResponse(200, {"content": []}, b"{}")]
-        with mock.patch.object(be.requests, "request", side_effect=seq) as req, \
-                mock.patch("time.sleep"):
+        with (
+            mock.patch.object(be.requests, "request", side_effect=seq) as req,
+            mock.patch("time.sleep"),
+        ):
             out = m._contents("GET", "")
         self.assertEqual(out, {"content": []})
         self.assertEqual(req.call_count, 2)
 
     def test_contents_raises_after_retries(self):
         m = self._mount()
-        with mock.patch.object(be.requests, "request",
-                               side_effect=be.requests.exceptions.ConnectionError("down")), \
-                mock.patch("time.sleep"):
+        with (
+            mock.patch.object(
+                be.requests, "request", side_effect=be.requests.exceptions.ConnectionError("down")
+            ),
+            mock.patch("time.sleep"),
+        ):
             with self.assertRaises(be.requests.exceptions.ConnectionError):
                 m._contents("GET", "")
 
@@ -213,8 +230,7 @@ class MountTest(unittest.TestCase):
         m = self._mount()
         with mock.patch.object(m, "_contents", side_effect=RuntimeError("404")):
             self.assertEqual(m._remote_sha(), "")
-        with mock.patch.object(m, "_contents",
-                               return_value={"content": "abc\n"}):
+        with mock.patch.object(m, "_contents", return_value={"content": "abc\n"}):
             self.assertEqual(m._remote_sha(), "abc")
 
     def test_write_state_and_mount_until_healthy(self):
@@ -234,15 +250,16 @@ class MountTest(unittest.TestCase):
                 fake = mock.Mock()
                 fake.args.name = "colab"
                 fake.serve_log_tail.return_value = "tail"
-                with mock.patch.object(be, "has_colab_agent", return_value=False), \
-                        mock.patch("time.sleep"):
+                with (
+                    mock.patch.object(be, "has_colab_agent", return_value=False),
+                    mock.patch("time.sleep"),
+                ):
                     self.assertFalse(be.mount_until_healthy(fake, timeout=0.01))
             finally:
                 be.STATE_DIR, be.RELAY_PID = old_state, old_pid
 
     def test_keepalive_token_cached(self):
-        with mock.patch.object(be.colab_auth, "get_account_token",
-                               return_value="tok123") as get:
+        with mock.patch.object(be.colab_auth, "get_account_token", return_value="tok123") as get:
             k = be.Keepalive("primary", "ep-1")
             self.assertEqual(k.token(), "tok123")
             self.assertEqual(k.token(), "tok123")

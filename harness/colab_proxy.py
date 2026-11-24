@@ -68,8 +68,7 @@ def now() -> float:
 LOG = logging_setup.get_logger("colab-proxy")
 
 
-def log(msg: str, *, level: int = logging.INFO, event: str = "proxy",
-        **fields: Any) -> None:
+def log(msg: str, *, level: int = logging.INFO, event: str = "proxy", **fields: Any) -> None:
     LOG.log(level, msg, extra=logging_setup.make_extra(event=event, **fields))
 
 
@@ -86,8 +85,7 @@ def write_json(path: str | Path, doc: dict[str, Any]) -> None:
             pass
     else:
         parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(
-        f".{target.name}.tmp{os.getpid()}-{os.urandom(4).hex()}")
+    tmp = target.with_name(f".{target.name}.tmp{os.getpid()}-{os.urandom(4).hex()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w") as f:
@@ -168,16 +166,17 @@ class ColabProxy:
     # —— 生命周期 ——
 
     async def start(self) -> int:
-        self._server = await asyncio.start_server(
-            self._handle, self.listen_host, self.listen_port)
+        self._server = await asyncio.start_server(self._handle, self.listen_host, self.listen_port)
         sock = self._server.sockets[0]
         self.listen_port = int(sock.getsockname()[1])
         self._poll_once()  # 启动时先应用一次 control，避免 status generation 滞后
         self._applied_at = now()
         self._write_status()
         self._poll_task = asyncio.create_task(self._poll_loop())
-        log(f"listening {self.listen_host}:{self.listen_port} "
-            f"target={self._target.name} upstreams={','.join(self.upstreams)}")
+        log(
+            f"listening {self.listen_host}:{self.listen_port} "
+            f"target={self._target.name} upstreams={','.join(self.upstreams)}"
+        )
         return self.listen_port
 
     async def stop(self) -> None:
@@ -260,8 +259,7 @@ class ColabProxy:
 
     # —— 转发 ——
 
-    async def _handle(self, creader: asyncio.StreamReader,
-                      cwriter: asyncio.StreamWriter) -> None:
+    async def _handle(self, creader: asyncio.StreamReader, cwriter: asyncio.StreamWriter) -> None:
         target = self._target
         up = self.upstreams.get(target.name)
         if up is None or self._closed:
@@ -342,8 +340,11 @@ class ColabProxy:
             write_json(self.status_path, doc)
         except OSError as exc:
             if self._last_error != str(exc):
-                log(f"write status failed: {exc}", level=logging.WARNING,
-                    event="status_write_failed")
+                log(
+                    f"write status failed: {exc}",
+                    level=logging.WARNING,
+                    event="status_write_failed",
+                )
                 self._last_error = str(exc)
 
 
@@ -368,11 +369,21 @@ async def serve(args: argparse.Namespace) -> None:
     upstreams = {u.name: u for u in args.upstream}
     host, port = args.listen
     proxy = ColabProxy(
-        host, port, upstreams, args.control, args.status,
-        default_target=args.default_target, poll_s=args.poll)
+        host,
+        port,
+        upstreams,
+        args.control,
+        args.status,
+        default_target=args.default_target,
+        poll_s=args.poll,
+    )
     await proxy.start()
-    log(f"listening on {host}:{port}", event="proxy_start",
-        upstreams=sorted(upstreams), default_target=args.default_target)
+    log(
+        f"listening on {host}:{port}",
+        event="proxy_start",
+        upstreams=sorted(upstreams),
+        default_target=args.default_target,
+    )
 
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
@@ -388,33 +399,58 @@ async def serve(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Colab backend 稳定入口 TCP 代理")
-    ap.add_argument("--listen", type=parse_listen, default=("127.0.0.1", 19000),
-                    help="监听地址，默认 127.0.0.1:19000")
-    ap.add_argument("--upstream", type=parse_upstream, action="append", required=True,
-                    help="name=host:port，可重复；如 colab-a=127.0.0.1:19002")
-    ap.add_argument("--control", default=str(Path.home() / ".local" / "state" /
-                                             "colab-lab" / "colab-proxy.json"),
-                    help="RotationController 写入的 target 控制文件")
-    ap.add_argument("--status", default=str(Path.home() / ".local" / "state" /
-                                            "colab-lab" / "colab-proxy-status.json"),
-                    help="代理写出的生效状态/连接数")
-    ap.add_argument("--default-target", default="",
-                    help="control 缺失时的初始 target；默认第一个 upstream")
+    ap.add_argument(
+        "--listen",
+        type=parse_listen,
+        default=("127.0.0.1", 19000),
+        help="监听地址，默认 127.0.0.1:19000",
+    )
+    ap.add_argument(
+        "--upstream",
+        type=parse_upstream,
+        action="append",
+        required=True,
+        help="name=host:port，可重复；如 colab-a=127.0.0.1:19002",
+    )
+    ap.add_argument(
+        "--control",
+        default=str(Path.home() / ".local" / "state" / "colab-lab" / "colab-proxy.json"),
+        help="RotationController 写入的 target 控制文件",
+    )
+    ap.add_argument(
+        "--status",
+        default=str(Path.home() / ".local" / "state" / "colab-lab" / "colab-proxy-status.json"),
+        help="代理写出的生效状态/连接数",
+    )
+    ap.add_argument(
+        "--default-target", default="", help="control 缺失时的初始 target；默认第一个 upstream"
+    )
     ap.add_argument("--poll", type=float, default=1.0, help="control 轮询间隔（秒）")
-    ap.add_argument("--log-dir", default=config.log_dir(),
-                    help=f"结构化日志目录（默认 {logging_setup.default_log_dir()}）")
-    ap.add_argument("--log-level", default=config.log_level_name()
-                    or logging_setup.DEFAULT_LEVEL, help="日志级别（默认 INFO）")
-    ap.add_argument("--log-no-console", action="store_true",
-                    help="不往 stderr 打日志（后台守护用）")
+    ap.add_argument(
+        "--log-dir",
+        default=config.log_dir(),
+        help=f"结构化日志目录（默认 {logging_setup.default_log_dir()}）",
+    )
+    ap.add_argument(
+        "--log-level",
+        default=config.log_level_name() or logging_setup.DEFAULT_LEVEL,
+        help="日志级别（默认 INFO）",
+    )
+    ap.add_argument(
+        "--log-no-console", action="store_true", help="不往 stderr 打日志（后台守护用）"
+    )
     ap.add_argument("--log-max-bytes", type=int, default=None, help="单个日志文件上限")
     ap.add_argument("--log-backups", type=int, default=None, help="轮转保留份数")
     args = ap.parse_args(argv)
     try:
         logging_setup.configure(
-            "colab-proxy", log_dir=args.log_dir, level=args.log_level,
+            "colab-proxy",
+            log_dir=args.log_dir,
+            level=args.log_level,
             console=False if args.log_no_console else None,
-            max_bytes=args.log_max_bytes, backups=args.log_backups)
+            max_bytes=args.log_max_bytes,
+            backups=args.log_backups,
+        )
     except (OSError, ValueError) as exc:
         print(f"日志配置失败：{exc}", file=sys.stderr)
         return 2

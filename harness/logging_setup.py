@@ -82,29 +82,56 @@ _TEXT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     # 会话 Cookie
     (re.compile(r"(?i)(cl_session=)[^;\s]+"), r"\1[redacted]"),
     # 命令行参数：--token secret / --password=secret
-    (re.compile(
-        r"(?i)(--?(?:password|passwd|token|secret|api[_-]?key|cookie)(?:=|\s+))(\S+)"),
-        r"\1[redacted]"),
+    (
+        re.compile(r"(?i)(--?(?:password|passwd|token|secret|api[_-]?key|cookie)(?:=|\s+))(\S+)"),
+        r"\1[redacted]",
+    ),
     # key=value / "key": "value" 形式的常见秘密（含 access_token / refresh_token）
-    (re.compile(
-        r"(?i)((?:\b[\w-]*(?:password|passwd|token|secret|authorization|cookie|"
-        r"api[_-]?key)[\w-]*\b)\s*[:=]\s*[\"']?)[^\"'\s,;&}]+"),
-        r"\1[redacted]"),
+    (
+        re.compile(
+            r"(?i)((?:\b[\w-]*(?:password|passwd|token|secret|authorization|cookie|"
+            r"api[_-]?key)[\w-]*\b)\s*[:=]\s*[\"']?)[^\"'\s,;&}]+"
+        ),
+        r"\1[redacted]",
+    ),
 )
 
 #: LogRecord 自带字段；输出 extras 时要跳过，避免把 args/exc_info 之类塞进 JSON。
-_RESERVED = frozenset({
-    "name", "msg", "args", "levelname", "levelno", "pathname", "filename",
-    "module", "exc_info", "exc_text", "stack_info", "lineno", "funcName",
-    "created", "msecs", "relativeCreated", "thread", "threadName",
-    "processName", "process", "taskName", "message", "asctime",
-})
+_RESERVED = frozenset(
+    {
+        "name",
+        "msg",
+        "args",
+        "levelname",
+        "levelno",
+        "pathname",
+        "filename",
+        "module",
+        "exc_info",
+        "exc_text",
+        "stack_info",
+        "lineno",
+        "funcName",
+        "created",
+        "msecs",
+        "relativeCreated",
+        "thread",
+        "threadName",
+        "processName",
+        "process",
+        "taskName",
+        "message",
+        "asctime",
+    }
+)
 
 _context: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
-    "colab_lab_log_context", default=None)
+    "colab_lab_log_context", default=None
+)
 
 
 # ── 上下文（request_id / job / account）─────────────────────────────────────
+
 
 def bind_context(**fields: Any) -> None:
     """给当前线程后续日志附加字段；同名字段由显式 extra 覆盖。"""
@@ -117,8 +144,9 @@ def clear_context() -> None:
     _context.set({})
 
 
-def make_extra(*, event: str | None = None, component: str | None = None,
-               **fields: Any) -> dict[str, Any]:
+def make_extra(
+    *, event: str | None = None, component: str | None = None, **fields: Any
+) -> dict[str, Any]:
     """构造安全的 `extra=`：LogRecord 保留字段改名，避免 logging 抛 KeyError。
 
     例如 `filename` 是 LogRecord 自带字段，直接放进 `extra` 会报
@@ -138,6 +166,7 @@ def make_extra(*, event: str | None = None, component: str | None = None,
 
 
 # ── 脱敏 ────────────────────────────────────────────────────────────────────
+
 
 def _truncate(text: str, limit: int = MAX_VALUE_CHARS) -> str:
     return text if len(text) <= limit else text[:limit] + "…(truncated)"
@@ -174,6 +203,7 @@ def redact_data(value: Any, *, _depth: int = 0) -> Any:
 
 # ── 格式化 ──────────────────────────────────────────────────────────────────
 
+
 def _iso(created: float) -> str:
     dt = datetime.fromtimestamp(created, UTC)
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
@@ -196,18 +226,15 @@ class JsonFormatter(logging.Formatter):
         }
         # 先放上下文，再放显式 extra：extra 优先。
         for key, value in (_context.get() or {}).items():
-            doc[key] = ("[redacted]" if _SENSITIVE_KEY.search(str(key))
-                        else redact_data(value))
+            doc[key] = "[redacted]" if _SENSITIVE_KEY.search(str(key)) else redact_data(value)
         for key, value in record.__dict__.items():
             if key in _RESERVED or key in ("event", "component"):
                 continue
             if key.startswith("_"):
                 continue
-            doc[key] = ("[redacted]" if _SENSITIVE_KEY.search(str(key))
-                        else redact_data(value))
+            doc[key] = "[redacted]" if _SENSITIVE_KEY.search(str(key)) else redact_data(value)
         if record.exc_info:
-            doc["exc"] = redact_text(
-                self.formatException(record.exc_info), limit=MAX_EXC_CHARS)
+            doc["exc"] = redact_text(self.formatException(record.exc_info), limit=MAX_EXC_CHARS)
         return json.dumps(doc, ensure_ascii=False, default=str)
 
 
@@ -221,22 +248,30 @@ class PlainFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         component = getattr(record, "component", self.component)
         event = getattr(record, "event", "log")
-        line = (f"{_iso(record.created)} {record.levelname:<7} "
-                f"{component} {event} {redact_text(record.getMessage())}")
+        line = (
+            f"{_iso(record.created)} {record.levelname:<7} "
+            f"{component} {event} {redact_text(record.getMessage())}"
+        )
         extras: list[str] = []
         context = dict(_context.get() or {})
-        context.update({k: v for k, v in record.__dict__.items()
-                        if k not in _RESERVED and k not in ("event", "component")
-                        and not k.startswith("_")})
+        context.update(
+            {
+                k: v
+                for k, v in record.__dict__.items()
+                if k not in _RESERVED and k not in ("event", "component") and not k.startswith("_")
+            }
+        )
         for key, value in context.items():
-            rendered = ("\"[redacted]\"" if _SENSITIVE_KEY.search(str(key))
-                        else json.dumps(redact_data(value), ensure_ascii=False, default=str))
+            rendered = (
+                '"[redacted]"'
+                if _SENSITIVE_KEY.search(str(key))
+                else json.dumps(redact_data(value), ensure_ascii=False, default=str)
+            )
             extras.append(f"{key}={rendered}")
         if extras:
             line += " " + " ".join(extras)
         if record.exc_info:
-            line += "\n" + redact_text(
-                self.formatException(record.exc_info), limit=MAX_EXC_CHARS)
+            line += "\n" + redact_text(self.formatException(record.exc_info), limit=MAX_EXC_CHARS)
         return line
 
 
@@ -253,6 +288,7 @@ class _SecureRotatingFileHandler(logging.handlers.RotatingFileHandler):
 
 
 # ── 配置 ────────────────────────────────────────────────────────────────────
+
 
 def default_log_dir() -> Path:
     d = config.log_dir()
@@ -327,7 +363,8 @@ def configure(
             pass
 
     file_handler = _SecureRotatingFileHandler(
-        root / name, maxBytes=size, backupCount=count, encoding="utf-8")
+        root / name, maxBytes=size, backupCount=count, encoding="utf-8"
+    )
     file_handler.setLevel(LEVELS[level_name])
     file_handler.setFormatter(JsonFormatter(component))
     logger.addHandler(file_handler)
@@ -347,8 +384,11 @@ def reset(component: str | None = None) -> None:
     if component is not None:
         names = [f"colab_lab.{component}"]
     else:
-        names = [name for name in list(logging.Logger.manager.loggerDict)
-                 if name.startswith("colab_lab.")]
+        names = [
+            name
+            for name in list(logging.Logger.manager.loggerDict)
+            if name.startswith("colab_lab.")
+        ]
     for name in names:
         logger = logging.getLogger(name)
         for handler in list(logger.handlers):
@@ -366,6 +406,7 @@ def reset(component: str | None = None) -> None:
 
 # ── 读取 / 下载 ─────────────────────────────────────────────────────────────
 
+
 def _read_tail_bytes(path: Path, max_bytes: int = TAIL_MAX_BYTES) -> bytes:
     try:
         with path.open("rb") as handle:
@@ -379,7 +420,7 @@ def _read_tail_bytes(path: Path, max_bytes: int = TAIL_MAX_BYTES) -> bytes:
     if start > 0:
         # 丢掉第一条不完整的行。
         newline = raw.find(b"\n")
-        raw = raw[newline + 1:] if newline >= 0 else b""
+        raw = raw[newline + 1 :] if newline >= 0 else b""
     return raw
 
 
@@ -439,7 +480,7 @@ def read_entries_many(
     for path in paths:
         merged.extend(read_entries(path, limit=limit, level=level, query=query))
     merged.sort(key=lambda row: str(row.get("ts", "")))
-    return merged[-max(1, int(limit)):]
+    return merged[-max(1, int(limit)) :]
 
 
 def list_files(log_dir: str | Path | None = None) -> list[dict[str, Any]]:
@@ -490,8 +531,9 @@ def resolve_file(log_dir: str | Path | None, name: str) -> Path | None:
     return target
 
 
-def read_file(log_dir: str | Path | None, name: str,
-              max_bytes: int = MAX_LOG_DOWNLOAD_BYTES) -> tuple[bytes, bool] | None:
+def read_file(
+    log_dir: str | Path | None, name: str, max_bytes: int = MAX_LOG_DOWNLOAD_BYTES
+) -> tuple[bytes, bool] | None:
     target = resolve_file(log_dir, name)
     if target is None:
         return None
@@ -508,6 +550,7 @@ def read_file(log_dir: str | Path | None, name: str,
 
 
 # ── 任务日志 ────────────────────────────────────────────────────────────────
+
 
 def job_log_dir(log_dir: str | Path | None = None) -> Path:
     root = Path(log_dir).expanduser() if log_dir else default_log_dir()
@@ -546,8 +589,7 @@ def write_job_log(
     for key, value in (header or {}).items():
         if value is None:
             continue
-        rendered = ("[redacted]" if _SENSITIVE_KEY.search(str(key))
-                    else redact_text(value))
+        rendered = "[redacted]" if _SENSITIVE_KEY.search(str(key)) else redact_text(value)
         lines.append(f"{key}: {rendered}")
     if error:
         lines.append(f"error: {redact_text(error)}")
@@ -590,12 +632,12 @@ def job_log_meta(root: str | Path | None, job_id: str) -> dict[str, Any] | None:
         stat = target.stat()
     except (OSError, ValueError):
         return None
-    return {"available": True, "size": stat.st_size,
-            "url": f"/api/jobs/{job_id}/log"}
+    return {"available": True, "size": stat.st_size, "url": f"/api/jobs/{job_id}/log"}
 
 
-def read_job_log(root: str | Path | None, job_id: str,
-                 max_bytes: int = MAX_JOB_LOG_BYTES) -> bytes | None:
+def read_job_log(
+    root: str | Path | None, job_id: str, max_bytes: int = MAX_JOB_LOG_BYTES
+) -> bytes | None:
     if not root:
         return None
     try:
@@ -617,9 +659,11 @@ def prune_job_logs(
     """按数量 + 总大小清理最旧任务日志，返回删除数。"""
     target_root = Path(root).expanduser()
     try:
-        entries = [p for p in target_root.iterdir()
-                   if p.is_file() and not p.is_symlink()
-                   and re.fullmatch(r"[0-9a-f]{12}\.log", p.name)]
+        entries = [
+            p
+            for p in target_root.iterdir()
+            if p.is_file() and not p.is_symlink() and re.fullmatch(r"[0-9a-f]{12}\.log", p.name)
+        ]
     except OSError:
         return 0
     stats = []

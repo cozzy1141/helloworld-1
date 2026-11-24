@@ -44,12 +44,15 @@ class AdminHTTPTest(unittest.TestCase):
             return self.run_result
 
         self.app = aa.App(
-            vault=self.vault, store=self.store,
+            vault=self.vault,
+            store=self.store,
             token_for=lambda slug: f"token-{slug}",
             run_code=fake_run_code,
             probe=lambda token: {"verdict": "AUTH_OK", "reason": "假探针", "entries": 0},
-            min_interval_s=0.0, job_timeout=30,
-            log_dir=self.log_dir, job_log_dir=self.job_log_dir,
+            min_interval_s=0.0,
+            job_timeout=30,
+            log_dir=self.log_dir,
+            job_log_dir=self.job_log_dir,
         )
         aa.logging_setup.configure("admin", log_dir=self.log_dir, console=False)
         self.audit_path = base / "audit.jsonl"
@@ -74,8 +77,14 @@ class AdminHTTPTest(unittest.TestCase):
 
     # —— HTTP 小工具 ——
 
-    def req(self, method: str, path: str, body: dict | None = None,
-            csrf: bool = True, headers_ip: str | None = None) -> tuple[int, dict]:
+    def req(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        csrf: bool = True,
+        headers_ip: str | None = None,
+    ) -> tuple[int, dict]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         headers = {"Content-Type": "application/json"}
         if csrf:
@@ -150,8 +159,7 @@ class AdminHTTPTest(unittest.TestCase):
         self.login()
         old_cookie = self.cookie
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        conn.request("POST", "/api/logout",
-                     headers={"Cookie": old_cookie, aa.CSRF_HEADER: "1"})
+        conn.request("POST", "/api/logout", headers={"Cookie": old_cookie, aa.CSRF_HEADER: "1"})
         resp = conn.getresponse()
         resp.read()
         set_cookie = resp.getheader("Set-Cookie") or ""
@@ -212,7 +220,9 @@ class AdminHTTPTest(unittest.TestCase):
     def test_job_runs_on_scheduled_account(self):
         self.login()
         self.add_account("acc1", "a1@x")
-        code, job = self.req("POST", "/api/jobs", {"script": "env_report.py", "argv": ["--size", "8"]})
+        code, job = self.req(
+            "POST", "/api/jobs", {"script": "env_report.py", "argv": ["--size", "8"]}
+        )
         self.assertEqual(code, 200)
         done = self.wait_job(job["id"])
         self.assertEqual(done["status"], "ok")
@@ -285,7 +295,11 @@ class AdminHTTPTest(unittest.TestCase):
     def test_failure_sets_backoff(self):
         self.login()
         self.add_account("acc1")
-        self.run_result = {"stdout": "__PI_EXIT__ 1\n", "stderr": "CUDA out of memory", "exit_code": 1}
+        self.run_result = {
+            "stdout": "__PI_EXIT__ 1\n",
+            "stderr": "CUDA out of memory",
+            "exit_code": 1,
+        }
         _, job = self.req("POST", "/api/jobs", {"script": "bench_matmul.py"})
         done = self.wait_job(job["id"])
         self.assertEqual(done["status"], "failed")
@@ -320,8 +334,7 @@ class AdminHTTPTest(unittest.TestCase):
 
     def test_non_string_script_is_400_not_500(self):
         self.login()
-        for source in ({"kind": "script", "script": {"a": 1}},
-                       {"kind": "script", "script": ["x"]}):
+        for source in ({"kind": "script", "script": {"a": 1}}, {"kind": "script", "script": ["x"]}):
             code, data = self.req("POST", "/api/jobs", {"source": source})
             self.assertEqual(code, 400, data)
             self.assertNotEqual(data.get("error_code"), "internal")
@@ -351,7 +364,11 @@ class AdminHTTPTest(unittest.TestCase):
         _, ov = self.req("GET", "/api/overview")
         self.assertFalse(any(a["holding"] for a in ov["accounts"]))
 
-        self.app._run_code = lambda *a, **k: {"stdout": "__PI_EXIT__ 0\n", "stderr": "", "exit_code": 0}
+        self.app._run_code = lambda *a, **k: {
+            "stdout": "__PI_EXIT__ 0\n",
+            "stderr": "",
+            "exit_code": 0,
+        }
         acc = self.store.get("acc1")
         acc.cooldown_until = 0.0
         self.store.update(acc)
@@ -365,8 +382,11 @@ class AdminHTTPTest(unittest.TestCase):
         """脚本万一打印了 token，日志里必须是打码的。"""
         self.login()
         self.add_account("acc1")
-        self.run_result = {"stdout": "leaked ya29.SECRETVALUE1234567890abc\n__PI_EXIT__ 0\n",
-                           "stderr": "", "exit_code": 0}
+        self.run_result = {
+            "stdout": "leaked ya29.SECRETVALUE1234567890abc\n__PI_EXIT__ 0\n",
+            "stderr": "",
+            "exit_code": 0,
+        }
         _, job = self.req("POST", "/api/jobs", {"script": "env_report.py"})
         done = self.wait_job(job["id"])
         self.assertNotIn("SECRETVALUE", json.dumps(done))
@@ -384,12 +404,18 @@ class AdminHTTPTest(unittest.TestCase):
         csp = hdrs["content-security-policy"]
         m = re.search(r"script-src 'nonce-([^']+)'", csp)
         self.assertIsNotNone(
-            m, "CSP 的 nonce 必须带单引号（'nonce-xxx'）；裸 nonce-xxx 浏览器不认，内联脚本会被拦掉")
+            m, "CSP 的 nonce 必须带单引号（'nonce-xxx'）；裸 nonce-xxx 浏览器不认，内联脚本会被拦掉"
+        )
         nonce = m.group(1)
         self.assertIn(f"style-src 'nonce-{nonce}'", csp, "style-src 的 nonce 同样必须带单引号")
-        self.assertIn("style-src-attr 'unsafe-inline'", csp,
-                      "页面用 style=\"...\" 属性，CSP3 下必须单独放行 style-src-attr")
-        self.assertIn(f'<script nonce="{nonce}">', body, "CSP nonce 必须真的挂在 script 上，否则页面会白屏")
+        self.assertIn(
+            "style-src-attr 'unsafe-inline'",
+            csp,
+            '页面用 style="..." 属性，CSP3 下必须单独放行 style-src-attr',
+        )
+        self.assertIn(
+            f'<script nonce="{nonce}">', body, "CSP nonce 必须真的挂在 script 上，否则页面会白屏"
+        )
         self.assertIn(f'<style nonce="{nonce}">', body)
         self.assertEqual(hdrs["x-frame-options"], "DENY")
         self.assertEqual(hdrs["referrer-policy"], "no-referrer")
@@ -400,8 +426,12 @@ class AdminHTTPTest(unittest.TestCase):
     def test_hsts_and_secure_cookie_behind_https_proxy(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         body = json.dumps({"password": PASSWORD}).encode()
-        conn.request("POST", "/api/login", body=body,
-                     headers={"Content-Type": "application/json", "X-Forwarded-Proto": "https"})
+        conn.request(
+            "POST",
+            "/api/login",
+            body=body,
+            headers={"Content-Type": "application/json", "X-Forwarded-Proto": "https"},
+        )
         resp = conn.getresponse()
         resp.read()
         cookie = resp.getheader("Set-Cookie")
@@ -415,10 +445,19 @@ class AdminHTTPTest(unittest.TestCase):
     def test_body_too_large_rejected(self):
         self.login()
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        payload = json.dumps({"script": "env_report.py", "argv": ["x" * (aa.MAX_BODY_BYTES + 100)]}).encode()
-        conn.request("POST", "/api/jobs", body=payload,
-                     headers={"Content-Type": "application/json", aa.CSRF_HEADER: "1",
-                              "Cookie": self.cookie})
+        payload = json.dumps(
+            {"script": "env_report.py", "argv": ["x" * (aa.MAX_BODY_BYTES + 100)]}
+        ).encode()
+        conn.request(
+            "POST",
+            "/api/jobs",
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                aa.CSRF_HEADER: "1",
+                "Cookie": self.cookie,
+            },
+        )
         resp = conn.getresponse()
         resp.read()
         conn.close()
@@ -445,7 +484,9 @@ class AdminHTTPTest(unittest.TestCase):
         code, _ = self.req("POST", "/api/login", {"password": PASSWORD}, headers_ip="203.0.113.7")
         self.assertEqual(code, 429, "同一真实 IP 反复失败必须被锁")
         code, _ = self.req("POST", "/api/login", {"password": PASSWORD}, headers_ip="198.51.100.9")
-        self.assertEqual(code, 200, "另一个真实 IP 不该被连坐（拿不到 CF 头就都是 127.0.0.1，那样会一起锁死）")
+        self.assertEqual(
+            code, 200, "另一个真实 IP 不该被连坐（拿不到 CF 头就都是 127.0.0.1，那样会一起锁死）"
+        )
 
     def test_login_attempt_reservation_is_atomic(self):
         """并发请求不能同时挤过 login_allowed；名额必须在校验前原子占用。"""
@@ -462,8 +503,11 @@ class AdminHTTPTest(unittest.TestCase):
             t.start()
         for t in threads:
             t.join(10)
-        self.assertEqual(sum(results), aa.LOGIN_MAX_FAILS,
-                         f"最多只应有 {aa.LOGIN_MAX_FAILS} 个并发尝试被放行：{results}")
+        self.assertEqual(
+            sum(results),
+            aa.LOGIN_MAX_FAILS,
+            f"最多只应有 {aa.LOGIN_MAX_FAILS} 个并发尝试被放行：{results}",
+        )
 
     def test_method_not_allowed_does_not_leak_pending_cookie(self):
         self.login()
@@ -480,15 +524,18 @@ class AdminHTTPTest(unittest.TestCase):
         resp2 = conn.getresponse()
         resp2.read()
         self.assertEqual(resp2.status, 405)
-        self.assertIsNone(resp2.getheader("Set-Cookie"),
-                          "405 不能把上一条请求的续期 Cookie 再发一次")
+        self.assertIsNone(
+            resp2.getheader("Set-Cookie"), "405 不能把上一条请求的续期 Cookie 再发一次"
+        )
         conn.close()
 
     def test_idle_session_rejected(self):
         self.login()
         issued = int(time.time()) - aa.SESSION_IDLE_S - 60
         expires = int(time.time()) + 3600
-        self.cookie = f"{aa.SESSION_COOKIE}={issued}.{expires}.{self.app.auth._sign(issued, expires)}"
+        self.cookie = (
+            f"{aa.SESSION_COOKIE}={issued}.{expires}.{self.app.auth._sign(issued, expires)}"
+        )
         code, data = self.req("GET", "/api/overview")
         self.assertEqual(code, 401)
         self.assertIn("会话已失效", data["error"])
@@ -517,15 +564,19 @@ class AdminHTTPTest(unittest.TestCase):
         renewed = self.app.auth.renew(old)
         self.assertEqual(self.app.auth.check(old), "ok")
         self.app.auth.revoke(renewed)
-        self.assertIn(self.app.auth.check(old), ("revoked", "bad"),
-                      "登出必须撤销同一会话续期前的副本，而不只是当前 Cookie 字符串")
+        self.assertIn(
+            self.app.auth.check(old),
+            ("revoked", "bad"),
+            "登出必须撤销同一会话续期前的副本，而不只是当前 Cookie 字符串",
+        )
 
     def test_logout_revocation_survives_process_restart(self):
         cookie = self.app.auth.issue()
         self.app.auth.revoke(cookie)
         fresh = aa.Auth(self.vault)  # 模拟 admin 重启后新建 Auth
-        self.assertEqual(fresh.check(cookie), "bad",
-                         "登出后轮换签名密钥，旧 Cookie 在重启后也必须失效")
+        self.assertEqual(
+            fresh.check(cookie), "bad", "登出后轮换签名密钥，旧 Cookie 在重启后也必须失效"
+        )
 
     def test_short_password_rejected(self):
         with self.assertRaises(ValueError):
@@ -534,24 +585,32 @@ class AdminHTTPTest(unittest.TestCase):
     # —— 改口令 ——
 
     def test_change_password_requires_login(self):
-        code, _ = self.req("POST", "/api/password",
-                           {"current_password": PASSWORD, "new_password": "new-password-456"})
+        code, _ = self.req(
+            "POST",
+            "/api/password",
+            {"current_password": PASSWORD, "new_password": "new-password-456"},
+        )
         self.assertEqual(code, 401)
 
     def test_change_password_requires_csrf(self):
         self.login()
-        code, data = self.req("POST", "/api/password",
-                              {"current_password": PASSWORD, "new_password": "new-password-456"},
-                              csrf=False)
+        code, data = self.req(
+            "POST",
+            "/api/password",
+            {"current_password": PASSWORD, "new_password": "new-password-456"},
+            csrf=False,
+        )
         self.assertEqual(code, 403)
         self.assertEqual(data["error_code"], "csrf_missing")
         self.assertTrue(self.app.auth.verify_password(PASSWORD), "CSRF 失败不能改口令")
 
     def test_change_password_rejects_wrong_current(self):
         self.login()
-        code, data = self.req("POST", "/api/password",
-                              {"current_password": "not-the-password",
-                               "new_password": "new-password-456"})
+        code, data = self.req(
+            "POST",
+            "/api/password",
+            {"current_password": "not-the-password", "new_password": "new-password-456"},
+        )
         self.assertEqual(code, 403)
         self.assertEqual(data["error_code"], "wrong_password")
         self.assertTrue(self.app.auth.verify_password(PASSWORD), "旧口令错误不能改口令")
@@ -565,8 +624,9 @@ class AdminHTTPTest(unittest.TestCase):
             ("x" * (aa.MAX_PASSWORD_LEN + 1), "password_too_long"),
         ]
         for new, expected in cases:
-            code, data = self.req("POST", "/api/password",
-                                  {"current_password": PASSWORD, "new_password": new})
+            code, data = self.req(
+                "POST", "/api/password", {"current_password": PASSWORD, "new_password": new}
+            )
             self.assertEqual(code, 400, data)
             self.assertEqual(data["error_code"], expected)
             self.assertTrue(self.app.auth.verify_password(PASSWORD), "校验失败不能改口令")
@@ -579,8 +639,9 @@ class AdminHTTPTest(unittest.TestCase):
         old_cookie = self.cookie
         self.assertIsNotNone(old_cookie)
 
-        code, data = self.req("POST", "/api/password",
-                              {"current_password": PASSWORD, "new_password": new_password})
+        code, data = self.req(
+            "POST", "/api/password", {"current_password": PASSWORD, "new_password": new_password}
+        )
         self.assertEqual(code, 200, data)
         self.assertTrue(self.app.auth.verify_password(new_password))
         self.assertFalse(self.app.auth.verify_password(PASSWORD))
@@ -640,10 +701,13 @@ class AdminHTTPTest(unittest.TestCase):
         # 其它测试模块可能已经 import 过这些模块，所以断言的是“调用前后没有
         # 新增”，而不是“从来没 import 过”。
         def _oauth_mods():
-            return {m for m in sys.modules
-                    if m in ("mcp_server_colab_exec", "google_auth_oauthlib")
-                    or m.startswith(("mcp_server_colab_exec.",
-                                     "google_auth_oauthlib."))}
+            return {
+                m
+                for m in sys.modules
+                if m in ("mcp_server_colab_exec", "google_auth_oauthlib")
+                or m.startswith(("mcp_server_colab_exec.", "google_auth_oauthlib."))
+            }
+
         before = _oauth_mods()
         deps = aa.check_optional_deps()
         self.assertIn("google_auth_oauthlib", deps)
@@ -652,13 +716,16 @@ class AdminHTTPTest(unittest.TestCase):
         # 本机三者都装了：自检应报版本而不是 missing。
         for name, status in deps.items():
             self.assertNotIn("missing", status, name)
-        self.assertTrue(deps["google_auth_oauthlib"].startswith("v"),
-                        deps["google_auth_oauthlib"])
+        self.assertTrue(deps["google_auth_oauthlib"].startswith("v"), deps["google_auth_oauthlib"])
         self.assertEqual(before, _oauth_mods())
 
     def test_oauth_start_missing_dep_raises_actionable_error(self):
-        blocked = ("google_auth_oauthlib", "google_auth_oauthlib.flow",
-                   "mcp_server_colab_exec", "mcp_server_colab_exec.colab_runtime")
+        blocked = (
+            "google_auth_oauthlib",
+            "google_auth_oauthlib.flow",
+            "mcp_server_colab_exec",
+            "mcp_server_colab_exec.colab_runtime",
+        )
         saved = {name: sys.modules.get(name) for name in blocked}
         try:
             for name in blocked:
@@ -683,17 +750,21 @@ class RoutesTableTest(unittest.TestCase):
         seen = set()
         for method, pattern, name, needs_auth in aa.ROUTES:
             self.assertIn(method, ("GET", "POST", "DELETE"), pattern)
-            self.assertNotIn((method, pattern), seen,
-                             f"duplicate route {method} {pattern}")
+            self.assertNotIn((method, pattern), seen, f"duplicate route {method} {pattern}")
             seen.add((method, pattern))
             re.compile(pattern)  # 无效正则会直接抛错
             self.assertTrue(hasattr(aa.Handler, name), name)
             self.assertIsInstance(needs_auth, bool)
         public = {(m, p) for (m, p, _n, a) in aa.ROUTES if not a}
-        self.assertEqual(public, {
-            ("GET", "/"), ("GET", "/index\\.html"),
-            ("GET", "/api/session"), ("POST", "/api/login"),
-        })
+        self.assertEqual(
+            public,
+            {
+                ("GET", "/"),
+                ("GET", "/index\\.html"),
+                ("GET", "/api/session"),
+                ("POST", "/api/login"),
+            },
+        )
 
     def test_route_patterns_match_their_paths(self):
         # 每个精确路径路由的 pattern 必须 fullmatch 它自己的路径；

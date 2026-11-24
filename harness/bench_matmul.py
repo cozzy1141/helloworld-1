@@ -140,9 +140,11 @@ def main() -> int:
     try:
         import torch  # noqa: PLC0415
     except Exception as exc:  # noqa: BLE001
-        print(f"torch unavailable ({type(exc).__name__}: {exc}) — 这不是基准失败，"
-              f"是环境里没有 torch；先 `pip install torch --index-url "
-              f"https://download.pytorch.org/whl/cu121`")
+        print(
+            f"torch unavailable ({type(exc).__name__}: {exc}) — 这不是基准失败，"
+            f"是环境里没有 torch；先 `pip install torch --index-url "
+            f"https://download.pytorch.org/whl/cu121`"
+        )
         return 3
 
     if not torch.cuda.is_available():
@@ -179,19 +181,25 @@ def main() -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
 
-    print(f"gpu    {report['env']['gpu']}  ({report['env']['total_memory_gib']} GiB, "
-          f"torch {report['env']['torch']}, cuda {report['env']['cuda']})")
+    print(
+        f"gpu    {report['env']['gpu']}  ({report['env']['total_memory_gib']} GiB, "
+        f"torch {report['env']['torch']}, cuda {report['env']['cuda']})"
+    )
     for row in report["matmul"]:
         if "skipped" in row:
             print(f"  {row['size']:>5} skip: {row['skipped']}")
             continue
-        print(f"  {row['size']:>5} {row['dtype']:<9} "
-              f"best {row['best_ms']:>8.3f} ms  {row['best_tflops']:>6.2f} TFLOP/s")
+        print(
+            f"  {row['size']:>5} {row['dtype']:<9} "
+            f"best {row['best_ms']:>8.3f} ms  {row['best_tflops']:>6.2f} TFLOP/s"
+        )
     if report["bandwidth"] and "effective_gib_per_s" in report["bandwidth"]:
         print(f"hbm    {report['bandwidth']['effective_gib_per_s']} GiB/s effective copy")
     if report["launch_overhead"]:
         lo = report["launch_overhead"]
-        print(f"launch {lo['us_per_launch']} us/kernel (warm)   first-call {lo['first_call_ms']} ms")
+        print(
+            f"launch {lo['us_per_launch']} us/kernel (warm)   first-call {lo['first_call_ms']} ms"
+        )
     print(f"-> {out}")
     return 0
 

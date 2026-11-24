@@ -162,8 +162,7 @@ def run_source(
     artifact = Path(artifact_path) if artifact_path is not None else None
     pairs = _limit_pairs(limits, timeout)
     if pairs is not None:
-        cmd = [sys.executable, "-I", "-B", "-u", "-c",
-               _LIMIT_LAUNCHER % (pairs,), *(argv or [])]
+        cmd = [sys.executable, "-I", "-B", "-u", "-c", _LIMIT_LAUNCHER % (pairs,), *(argv or [])]
     else:
         cmd = [sys.executable, "-I", "-B", "-u", "source.py", *(argv or [])]
     stdout_path = workdir / "stdout.log"
@@ -264,8 +263,9 @@ def read_artifact(path: str | Path, max_bytes: int = MAX_ARTIFACT_BYTES) -> Any:
         return {"_unparsed": text[:2000]}
 
 
-def extract_local(result: dict[str, Any],
-                  artifact_path: str | Path | None = None) -> dict[str, Any]:
+def extract_local(
+    result: dict[str, Any], artifact_path: str | Path | None = None
+) -> dict[str, Any]:
     """与 `remote_runner.extract` 同形状：{rc, artifact, tail}。
 
     `run_source` 的结果里带 `artifact_path`，所以只传 result 也能读产物。

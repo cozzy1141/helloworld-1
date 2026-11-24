@@ -80,7 +80,9 @@ def install() -> None:
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "check":
         creds = get_credentials()
-        print(f"vault 取到 token，过期时间 {creds.expiry}，有 refresh_token={bool(creds.refresh_token)}")
+        print(
+            f"vault 取到 token，过期时间 {creds.expiry}，有 refresh_token={bool(creds.refresh_token)}"
+        )
     else:
         print(__doc__)
 
@@ -101,7 +103,7 @@ def list_account_slugs() -> list[str]:
         names = Vault().names()
     except VaultError:
         return []
-    return [n[len(ACCOUNT_PREFIX):] for n in names if n.startswith(ACCOUNT_PREFIX)]
+    return [n[len(ACCOUNT_PREFIX) :] for n in names if n.startswith(ACCOUNT_PREFIX)]
 
 
 def has_account_token(slug: str) -> bool:
@@ -129,8 +131,11 @@ def get_account_token(slug: str) -> str:
         if not creds.refresh_token:
             raise VaultError(f"账号 {slug} 的凭据已过期且没有 refresh_token，请重新授权")
         creds.refresh(GoogleRequest())
-        vault.put(account_entry(slug), json.loads(creds.to_json()),
-                  {"refreshed_at": _now(), "source": "admin-app"})
+        vault.put(
+            account_entry(slug),
+            json.loads(creds.to_json()),
+            {"refreshed_at": _now(), "source": "admin-app"},
+        )
     if not creds.token:
         raise VaultError(f"账号 {slug} 没有可用 token（也没有 refresh_token？）")
     return creds.token

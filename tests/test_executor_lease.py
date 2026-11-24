@@ -63,8 +63,11 @@ class FakeRuntime:
             self.gate.wait(5)
         if self.allocate_error is not None:
             raise self.allocate_error
-        return {"endpoint": self.endpoint, "proxy_url": "https://proxy.invalid",
-                "proxy_token": PROXY_TOKEN}
+        return {
+            "endpoint": self.endpoint,
+            "proxy_url": "https://proxy.invalid",
+            "proxy_token": PROXY_TOKEN,
+        }
 
     def start_keepalive(self, token, endpoint):
         ev = threading.Event()
@@ -75,8 +78,9 @@ class FakeRuntime:
         self.sessions.append((proxy_url, proxy_token))
         return "kernel-1"
 
-    def execute_code(self, proxy_url, proxy_token, kernel_id, code,
-                     *, timeout, access_token, endpoint):
+    def execute_code(
+        self, proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint
+    ):
         if "__BRIDGE_BOOTSTRAP__" in code:
             self.bootstrap_started.set()
             if self.restart_fixes_serve:
@@ -101,14 +105,22 @@ class LeaseManagerTest(unittest.TestCase):
         self.rt = FakeRuntime()
         self.cfg = el.LeaseConfig(
             bridge_url="https://colab.example/dl/bridge/deadbeef",
-            bridge_sha256="deadbeef", ttl_s=3600, monitor_interval_s=0.02,
-            sync_workspace=False)  # 默认关同步钩子；同步测试里单独打开
+            bridge_sha256="deadbeef",
+            ttl_s=3600,
+            monitor_interval_s=0.02,
+            sync_workspace=False,
+        )  # 默认关同步钩子；同步测试里单独打开
         self.mgr = el.LeaseManager(
-            self.store, token_for=lambda slug: TOKEN, relay_token=RELAY_TOKEN,
+            self.store,
+            token_for=lambda slug: TOKEN,
+            relay_token=RELAY_TOKEN,
             config=self.cfg,
-            allocate=self.rt.allocate, start_keepalive=self.rt.start_keepalive,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
             create_session=self.rt.create_session,
-            execute_code=self.rt.execute_code, unassign=self.rt.unassign)
+            execute_code=self.rt.execute_code,
+            unassign=self.rt.unassign,
+        )
 
     def tearDown(self):
         self.mgr.shutdown()
@@ -125,10 +137,14 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(rec["pi_version"], "1.5.2")
         self.assertEqual(len(self.rt.allocate_calls), 1)
         tok, acc, nbh = self.rt.allocate_calls[0]
-        self.assertEqual((tok, acc), (TOKEN, ""),
-                         "CPU 必须走 accelerator=''；传 'CPU' 会变成 GPU variant")
-        self.assertEqual(nbh, el.notebook_hash_for("primary", "colab"),
-                         "必须用稳定的 notebook hash，恢复时才能复用同一个 runtime")
+        self.assertEqual(
+            (tok, acc), (TOKEN, ""), "CPU 必须走 accelerator=''；传 'CPU' 会变成 GPU variant"
+        )
+        self.assertEqual(
+            nbh,
+            el.notebook_hash_for("primary", "colab"),
+            "必须用稳定的 notebook hash，恢复时才能复用同一个 runtime",
+        )
         self.assertEqual(len(self.rt.sessions), 1)
         # bridge serve 的 BRIDGE_TOKEN 必须是 relay 共享密钥，不是 Colab OAuth token。
         self.assertIn(RELAY_TOKEN, self.rt.execs[-1]["code"])
@@ -136,10 +152,15 @@ class LeaseManagerTest(unittest.TestCase):
 
     def test_create_requires_relay_token(self):
         mgr = el.LeaseManager(
-            self.store, token_for=lambda slug: TOKEN, config=self.cfg,
-            allocate=self.rt.allocate, start_keepalive=self.rt.start_keepalive,
+            self.store,
+            token_for=lambda slug: TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
             create_session=self.rt.create_session,
-            execute_code=self.rt.execute_code, unassign=self.rt.unassign)
+            execute_code=self.rt.execute_code,
+            unassign=self.rt.unassign,
+        )
         with self.assertRaises(el.LeaseError) as ctx:
             mgr.create("primary", async_=False)
         self.assertEqual(ctx.exception.error_code, "relay_token_missing")
@@ -285,8 +306,9 @@ class LeaseManagerTest(unittest.TestCase):
         deadline = time.time() + 5
         while time.time() < deadline:
             # 等 bootstrap 线程走完 finally
-            if not any(t.name == "lease-_bootstrap" and t.is_alive()
-                       for t in threading.enumerate()):
+            if not any(
+                t.name == "lease-_bootstrap" and t.is_alive() for t in threading.enumerate()
+            ):
                 break
             time.sleep(0.01)
         self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_STOPPED)
@@ -297,16 +319,22 @@ class LeaseManagerTest(unittest.TestCase):
         self.rt.endpoint = "m-s-other"
         out = self.mgr.stop(rec["id"], async_=False)
         self.assertEqual(out["status"], el.LEASE_STOPPED)
-        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-other")],
-                         "为停止而新分配的 runtime 必须释放，不能留孤儿")
+        self.assertEqual(
+            self.rt.unassigns,
+            [(TOKEN, "m-s-other")],
+            "为停止而新分配的 runtime 必须释放，不能留孤儿",
+        )
 
     def test_force_unassign_works_for_failed_lease(self):
         self.rt.exec_rc = 1
         rec = self.mgr.create("primary", async_=False)
         self.assertEqual(rec["status"], el.LEASE_FAILED)
         out = self.mgr.stop(rec["id"], force_unassign=True, async_=False)
-        self.assertEqual(self.rt.unassigns, [(TOKEN, "m-s-test")],
-                         "failed 租约的 force_unassign 不能被终态早退吞掉")
+        self.assertEqual(
+            self.rt.unassigns,
+            [(TOKEN, "m-s-test")],
+            "failed 租约的 force_unassign 不能被终态早退吞掉",
+        )
         self.assertTrue(out.get("unassigned"))
 
     def test_concurrent_stop_only_one_worker(self):
@@ -335,13 +363,26 @@ class LeaseManagerTest(unittest.TestCase):
     def _seed(self, **overrides):
         now = time.time()
         rec = {
-            "id": "aabbccddeeff", "account": "primary", "status": el.LEASE_ACTIVE,
-            "accelerator": "CPU", "name": "colab", "created": now - 60,
-            "updated": now - 60, "started": now - 60, "finished": None,
-            "expires_at": now + 3600, "endpoint": "m-s-test", "pid": 4242,
-            "log": "/tmp/bridge-serve.log", "bridge_sha256": "deadbeef",
-            "pi_version": "1.5.2", "node_version": "22.23.4", "error": None,
-            "reason": None, "recovered": False, "last_probe_at": None,
+            "id": "aabbccddeeff",
+            "account": "primary",
+            "status": el.LEASE_ACTIVE,
+            "accelerator": "CPU",
+            "name": "colab",
+            "created": now - 60,
+            "updated": now - 60,
+            "started": now - 60,
+            "finished": None,
+            "expires_at": now + 3600,
+            "endpoint": "m-s-test",
+            "pid": 4242,
+            "log": "/tmp/bridge-serve.log",
+            "bridge_sha256": "deadbeef",
+            "pi_version": "1.5.2",
+            "node_version": "22.23.4",
+            "error": None,
+            "reason": None,
+            "recovered": False,
+            "last_probe_at": None,
         }
         rec.update(overrides)
         self.store.add_lease(rec)
@@ -354,8 +395,7 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(out["status"], el.LEASE_ACTIVE)
         self.assertTrue(out["recovered"])
         self.assertEqual(self.rt.allocate_calls[0][:2], (TOKEN, ""))
-        self.assertEqual(self.rt.allocate_calls[0][2],
-                         el.notebook_hash_for("primary", "colab"))
+        self.assertEqual(self.rt.allocate_calls[0][2], el.notebook_hash_for("primary", "colab"))
         self.assertEqual(len(self.rt.keepalives), 1)
 
     def test_restore_endpoint_changed_marks_lost(self):
@@ -460,12 +500,17 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertIn("User-Agent", code)
 
     def test_bootstrap_carries_runtime_lease_metadata(self):
-        code = el.build_bootstrap(self.cfg, RELAY_TOKEN, lease_id="lease-abc",
-                                  expires_at=1795299999)
+        code = el.build_bootstrap(
+            self.cfg, RELAY_TOKEN, lease_id="lease-abc", expires_at=1795299999
+        )
         # 执行端 /v1/health 会自报这些值；调度器据此做临期排空/affinity 隔离。
-        for key in ("BRIDGE_RUNTIME_KIND", "BRIDGE_RUNTIME_ID",
-                    "BRIDGE_LEASE_STATUS", "BRIDGE_LEASE_EXPIRES_AT",
-                    "BRIDGE_ACCELERATOR"):
+        for key in (
+            "BRIDGE_RUNTIME_KIND",
+            "BRIDGE_RUNTIME_ID",
+            "BRIDGE_LEASE_STATUS",
+            "BRIDGE_LEASE_EXPIRES_AT",
+            "BRIDGE_ACCELERATOR",
+        ):
             self.assertIn(key, code)
         self.assertIn("lease-abc", code)
         self.assertIn("1795299999", code)
@@ -520,7 +565,7 @@ class LeaseManagerTest(unittest.TestCase):
         code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
         self.assertIn("PI_VERSION", code)
         self.assertIn('"cached:" + have', code)
-        self.assertIn('env -i PATH=/usr/local/bin', code)
+        self.assertIn("env -i PATH=/usr/local/bin", code)
 
     def test_artifacts_can_be_disabled(self):
         self.cfg.artifacts_enabled = False
@@ -535,8 +580,9 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(doc["cache_dir"], el.DEFAULT_ARTIFACT_CACHE)
 
     def test_pi_version_from_package(self):
-        self.assertEqual(el._pi_version_from_package("@earendil-works/pi-coding-agent@1.5.2"),
-                         "1.5.2")
+        self.assertEqual(
+            el._pi_version_from_package("@earendil-works/pi-coding-agent@1.5.2"), "1.5.2"
+        )
         self.assertEqual(el._pi_version_from_package("pi"), "")
 
     def test_publishes_public_lease_state_without_tokens(self):
@@ -717,14 +763,15 @@ class LeaseManagerTest(unittest.TestCase):
         sync_execs = [e for e in self.rt.execs if "__WORKSPACE_SYNC__" in e["code"]]
         chunks = [e for e in sync_execs if "chunk" in e["code"]]
         self.assertEqual(len(chunks), 3)
-        self.assertTrue(any("tarfile" in e["code"] and "'/work'" in e["code"]
-                            for e in sync_execs), "最后一步应解压到 /work")
+        self.assertTrue(
+            any("tarfile" in e["code"] and "'/work'" in e["code"] for e in sync_execs),
+            "最后一步应解压到 /work",
+        )
         self.assertTrue(any("init" in e["code"] for e in sync_execs))
 
     def test_sync_workspace_failure_does_not_break_lease(self):
         rec = self.mgr.create("primary", async_=False)
-        self.mgr.workspace_fetch = lambda: (_ for _ in ()).throw(
-            RuntimeError("ssh boom"))
+        self.mgr.workspace_fetch = lambda: (_ for _ in ()).throw(RuntimeError("ssh boom"))
         self.assertFalse(self.mgr.sync_workspace(rec["id"]))
         self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_ACTIVE)
 
@@ -765,8 +812,7 @@ class LeaseManagerTest(unittest.TestCase):
         rec = self.mgr.create("primary", async_=False)
         self.rt.probe_stdout = PROBE_DEAD
         for i in range(4):
-            self.mgr._probe_active(self.mgr.get(rec["id"]),
-                                   time.time() + 1000 * (i + 1))
+            self.mgr._probe_active(self.mgr.get(rec["id"]), time.time() + 1000 * (i + 1))
         doc = json.loads(state_file.read_text())
         row = doc["leases"][0]
         self.assertEqual(row["status"], el.LEASE_LOST)
@@ -779,14 +825,30 @@ class LeaseManagerTest(unittest.TestCase):
         import lease_health as lh
 
         now = 1795500000
-        doc = {"version": 1, "leases": [
-            {"id": "old", "status": "lost", "updated": 100,
-             "expires_at": now - 100, "lost_reason": "endpoint_changed"},
-            {"id": "new", "status": "active", "updated": 200,
-             "expires_at": now + 3600, "degraded": True, "probe_failures": 2,
-             "last_probe_at": now - 60, "last_error": "探活失败：x",
-             "endpoint": "m-s-test", "account": "primary"},
-        ]}
+        doc = {
+            "version": 1,
+            "leases": [
+                {
+                    "id": "old",
+                    "status": "lost",
+                    "updated": 100,
+                    "expires_at": now - 100,
+                    "lost_reason": "endpoint_changed",
+                },
+                {
+                    "id": "new",
+                    "status": "active",
+                    "updated": 200,
+                    "expires_at": now + 3600,
+                    "degraded": True,
+                    "probe_failures": 2,
+                    "last_probe_at": now - 60,
+                    "last_error": "探活失败：x",
+                    "endpoint": "m-s-test",
+                    "account": "primary",
+                },
+            ],
+        }
         out = lh.summarize(doc, now=now)
         self.assertEqual(out["lease_id"], "new", "应取 updated 最大的租约")
         self.assertEqual(out["status"], "active")
@@ -800,8 +862,19 @@ class LeaseManagerTest(unittest.TestCase):
     # —— 租约名 / npm 包名白名单（防 shell 注入） ——
 
     def test_lease_name_rejects_shell_metachars(self):
-        bad = ["x'; id; echo '", "a b", "a/b", "", "a\nb",
-               "a$b", "a`id`", "a|id", "a$(id)", "a\nb", "-x;id"]
+        bad = [
+            "x'; id; echo '",
+            "a b",
+            "a/b",
+            "",
+            "a\nb",
+            "a$b",
+            "a`id`",
+            "a|id",
+            "a$(id)",
+            "a\nb",
+            "-x;id",
+        ]
         for name in bad:
             with self.subTest(name=name):
                 with self.assertRaises(ValueError):
@@ -819,14 +892,13 @@ class LeaseManagerTest(unittest.TestCase):
                     el.LeaseConfig(pi_package=package)
         self.assertEqual(
             el.LeaseConfig(pi_package="@earendil-works/pi-coding-agent@1.5.2").pi_package,
-            "@earendil-works/pi-coding-agent@1.5.2")
+            "@earendil-works/pi-coding-agent@1.5.2",
+        )
 
     def test_bootstrap_kill_old_uses_list_form_pkill(self):
         self.cfg.artifacts_enabled = False
         code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
-        self.assertIn(
-            'subprocess.run(["pkill", "-f", "bridge serve .* -name " + NAME]',
-            code)
+        self.assertIn('subprocess.run(["pkill", "-f", "bridge serve .* -name " + NAME]', code)
         self.assertNotIn("pkill -f 'bridge serve", code)
         self.assertNotIn('sh("pkill', code)
 
@@ -847,10 +919,12 @@ class ProbeEnvTest(unittest.TestCase):
             return importlib.reload(el)
 
     def test_probe_params_from_env(self):
-        env = {"COLAB_LEASE_PROBE_INTERVAL_S": "5",
-               "COLAB_LEASE_PROBE_FAIL_LIMIT": "2",
-               "COLAB_LEASE_PROBE_DEGRADED_AT": "1",
-               "COLAB_LEASE_PROBE_TIMEOUT_S": "10"}
+        env = {
+            "COLAB_LEASE_PROBE_INTERVAL_S": "5",
+            "COLAB_LEASE_PROBE_FAIL_LIMIT": "2",
+            "COLAB_LEASE_PROBE_DEGRADED_AT": "1",
+            "COLAB_LEASE_PROBE_TIMEOUT_S": "10",
+        }
         try:
             reloaded = self._reload(env)
             self.assertEqual(reloaded.PROBE_INTERVAL_S, 5.0)
@@ -872,8 +946,9 @@ class ProbeEnvTest(unittest.TestCase):
 
     def test_probe_degraded_above_fail_limit_fails(self):
         with self.assertRaisesRegex(ValueError, "不能大于"):
-            self._reload({"COLAB_LEASE_PROBE_FAIL_LIMIT": "2",
-                          "COLAB_LEASE_PROBE_DEGRADED_AT": "3"})
+            self._reload(
+                {"COLAB_LEASE_PROBE_FAIL_LIMIT": "2", "COLAB_LEASE_PROBE_DEGRADED_AT": "3"}
+            )
         importlib.reload(el)
 
 

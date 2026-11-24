@@ -101,7 +101,9 @@ def collect_torch() -> dict[str, Any]:
         "version": torch.__version__,
         "cuda_available": bool(torch.cuda.is_available()),
         "cuda_version": getattr(torch.version, "cuda", None),
-        "cudnn_version": torch.backends.cudnn.version() if hasattr(torch.backends, "cudnn") else None,
+        "cudnn_version": (
+            torch.backends.cudnn.version() if hasattr(torch.backends, "cudnn") else None
+        ),
         "device_count": torch.cuda.device_count(),
         "devices": [],
     }
@@ -209,9 +211,7 @@ def collect_runtime_quirks() -> dict[str, Any]:
         "content_write_error": probe_err,
         "passwordless_sudo": rc_sudo == 0,
         "nvcc_present": rc_nvcc == 0,
-        "nvcc_version_line": next(
-            (ln for ln in nvcc.splitlines() if "release" in ln), None
-        ),
+        "nvcc_version_line": next((ln for ln in nvcc.splitlines() if "release" in ln), None),
         "pip_freeze_count": len(_run(["pip", "freeze"], timeout=60)[1].splitlines()),
     }
 
@@ -274,18 +274,28 @@ def main() -> int:
     if not args.quiet:
         v = report["verdict"]
         h = report["host"]
-        print(f"host          {h['hostname']}  ({h['machine']}, {h['cpu_count']} cpu, "
-              f"{h['ram_total_mib']} MiB ram, cgroup {h['cgroup_memory_limit_mib']} MiB)")
+        print(
+            f"host          {h['hostname']}  ({h['machine']}, {h['cpu_count']} cpu, "
+            f"{h['ram_total_mib']} MiB ram, cgroup {h['cgroup_memory_limit_mib']} MiB)"
+        )
         print(f"python        {h['python']}  torch={report['torch'].get('version', 'n/a')}")
-        print(f"gpu           {v['gpu_name'] or '(none)'}  cuda={report['torch'].get('cuda_version')}")
-        print(f"smoke matmul  {report['torch'].get('smoke_matmul_ok')} "
-              f"{report['torch'].get('smoke_matmul_seconds', '')}")
-        print(f"content/{'' if report['runtime']['content_writable'] else ' NOT'} writable   "
-              f"sudo={report['runtime']['passwordless_sudo']}   nvcc={report['runtime']['nvcc_present']}")
+        print(
+            f"gpu           {v['gpu_name'] or '(none)'}  cuda={report['torch'].get('cuda_version')}"
+        )
+        print(
+            f"smoke matmul  {report['torch'].get('smoke_matmul_ok')} "
+            f"{report['torch'].get('smoke_matmul_seconds', '')}"
+        )
+        print(
+            f"content/{'' if report['runtime']['content_writable'] else ' NOT'} writable   "
+            f"sudo={report['runtime']['passwordless_sudo']}   nvcc={report['runtime']['nvcc_present']}"
+        )
         if "network" in report:
             n = report["network"]
-            print(f"egress        {n.get('mib_per_s', 'FAIL')} MiB/s "
-                  f"{'' if n.get('ok') else n.get('error', '')}")
+            print(
+                f"egress        {n.get('mib_per_s', 'FAIL')} MiB/s "
+                f"{'' if n.get('ok') else n.get('error', '')}"
+            )
         print(f"-> {out}   usable={v['usable']}")
 
     return 0 if report["verdict"]["is_gpu_runtime"] else 3

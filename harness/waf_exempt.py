@@ -17,6 +17,7 @@
   python3 harness/waf_exempt.py revert --host colab.uglycat.cc   # 撤 skip
   python3 harness/waf_exempt.py status --host colab.uglycat.cc   # 端到端探 / 与 /api/session
 """
+
 from __future__ import annotations
 
 import argparse
@@ -84,7 +85,9 @@ def cmd_list(api: d.Api, host: str) -> int:
         mark = ""
         if clause(host) in expr:
             mark = " ← 已放行该 host"
-        print(f"  [{i}] {r.get('action'):18} {r.get('description')!r} 表达式 {len(expr)} 字符{mark}")
+        print(
+            f"  [{i}] {r.get('action'):18} {r.get('description')!r} 表达式 {len(expr)} 字符{mark}"
+        )
     return 0
 
 
@@ -128,16 +131,16 @@ def cmd_revert(api: d.Api, host: str) -> int:
 def cmd_status(api: d.Api, host: str) -> int:
     rc = 0
     for path, note in [("/", "页面"), ("/api/session", "接口")]:
-        req = urllib.request.Request(f"https://{host}{path}",
-                                     headers={"User-Agent": "colab-lab-deploy/1"})
+        req = urllib.request.Request(
+            f"https://{host}{path}", headers={"User-Agent": "colab-lab-deploy/1"}
+        )
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 print(f"  {path:14} {note} {resp.status}")
         except urllib.error.HTTPError as exc:
             body = exc.read(200)
             challenged = "Just a moment" in body.decode("utf-8", "replace")
-            print(f"  {path:14} {note} {exc.code}"
-                  f"{'（Cloudflare 挑战）' if challenged else ''}")
+            print(f"  {path:14} {note} {exc.code}" f"{'（Cloudflare 挑战）' if challenged else ''}")
             rc = 1
         except Exception as exc:  # noqa: BLE001
             print(f"  {path:14} {note} 失败 {type(exc).__name__}: {exc}")
@@ -152,8 +155,9 @@ def main() -> int:
     args = ap.parse_args()
     token, _account = d._creds()
     api = d.Api(token)
-    return {"list": cmd_list, "apply": cmd_apply, "revert": cmd_revert,
-            "status": cmd_status}[args.action](api, args.host)
+    return {"list": cmd_list, "apply": cmd_apply, "revert": cmd_revert, "status": cmd_status}[
+        args.action
+    ](api, args.host)
 
 
 if __name__ == "__main__":

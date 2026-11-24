@@ -27,12 +27,29 @@ class CpuRunnerTest(unittest.TestCase):
         cpu_runner.cleanup_workdir(self.work)
         self._tmp.cleanup()
 
-    def run_src(self, src: str, argv=None, *, timeout=5, artifact=True, limits=None,
-                abort=None, on_spawn=None):
+    def run_src(
+        self,
+        src: str,
+        argv=None,
+        *,
+        timeout=5,
+        artifact=True,
+        limits=None,
+        abort=None,
+        on_spawn=None,
+    ):
         out = self.work / "out.json" if artifact else None
         return cpu_runner.run_source(
-            src, "source.py", argv or [], workdir=self.work, timeout=timeout,
-            artifact_path=out, limits=limits, abort=abort, on_spawn=on_spawn)
+            src,
+            "source.py",
+            argv or [],
+            workdir=self.work,
+            timeout=timeout,
+            artifact_path=out,
+            limits=limits,
+            abort=abort,
+            on_spawn=on_spawn,
+        )
 
     def test_print_ok(self):
         r = self.run_src("print('hello-cpu')\n")
@@ -157,17 +174,16 @@ class CpuRunnerTest(unittest.TestCase):
         old = os.environ.get("PYTHONPATH")
         os.environ["PYTHONPATH"] = str(evil)
         try:
-            src = (
-                "import sitecustomize\n"
-                "print(sitecustomize.__file__)\n"
-            )
+            src = "import sitecustomize\n" "print(sitecustomize.__file__)\n"
             r = self.run_src(src)
         finally:
             if old is None:
                 os.environ.pop("PYTHONPATH", None)
             else:
                 os.environ["PYTHONPATH"] = old
-        self.assertNotIn("LEAKED-SITE", r["stdout"], "父进程 PYTHONPATH 里的 sitecustomize 不能被执行")
+        self.assertNotIn(
+            "LEAKED-SITE", r["stdout"], "父进程 PYTHONPATH 里的 sitecustomize 不能被执行"
+        )
         self.assertNotIn(str(evil), r["stdout"], "-I 必须忽略外部 PYTHONPATH")
         self.assertEqual(r["exit_code"], 0)
 
@@ -223,12 +239,13 @@ class CpuRunnerTest(unittest.TestCase):
         self.assertEqual(parsed["rc"], 0)
         self.assertIsNone(parsed["artifact"])
 
-
     def test_background_child_is_reaped_after_normal_exit(self):
         """主进程正常退出后，后台子孙也必须被收掉（它们仍在同一进程组）。"""
-        src = ("import subprocess, sys\n"
-               "p = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'])\n"
-               "print(p.pid, flush=True)\n")
+        src = (
+            "import subprocess, sys\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'])\n"
+            "print(p.pid, flush=True)\n"
+        )
         r = self.run_src(src, artifact=False)
         self.assertEqual(r["exit_code"], 0)
         pid = int(r["stdout"].strip().splitlines()[-1])
@@ -243,8 +260,11 @@ class CpuRunnerTest(unittest.TestCase):
 
     def test_limits_apply_via_launcher(self):
         """rlimit 由启动器在 exec 前设置，不依赖 preexec_fn。"""
-        r = self.run_src("import resource\nprint(resource.getrlimit(resource.RLIMIT_NOFILE)[0])\n",
-                         limits={"nofile": 64, "mem_bytes": 512 * 1024**2}, artifact=False)
+        r = self.run_src(
+            "import resource\nprint(resource.getrlimit(resource.RLIMIT_NOFILE)[0])\n",
+            limits={"nofile": 64, "mem_bytes": 512 * 1024**2},
+            artifact=False,
+        )
         self.assertEqual(r["exit_code"], 0)
         self.assertEqual(r["stdout"].strip(), "64")
 

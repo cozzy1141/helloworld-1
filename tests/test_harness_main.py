@@ -20,7 +20,11 @@ class HarnessMainTest(unittest.TestCase):
     def _run(self, *args):
         return subprocess.run(
             [sys.executable, "-m", "harness", *args],
-            cwd=REPO_DIR, capture_output=True, text=True, timeout=60)
+            cwd=REPO_DIR,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
 
     def test_no_args_usage(self):
         r = self._run()
@@ -44,9 +48,21 @@ class HarnessMainTest(unittest.TestCase):
         self.assertEqual(hm.main(["nosuchtool"]), 2)
 
     def test_tools_table_covers_runnable_scripts(self):
-        for tool in ("admin", "bridge-executor", "deploy-cf", "env-report",
-                     "bench", "login-start", "login-finish", "probe",
-                     "run-remote", "waf", "cred", "vault-backup", "proxy"):
+        for tool in (
+            "admin",
+            "bridge-executor",
+            "deploy-cf",
+            "env-report",
+            "bench",
+            "login-start",
+            "login-finish",
+            "probe",
+            "run-remote",
+            "waf",
+            "cred",
+            "vault-backup",
+            "proxy",
+        ):
             self.assertIn(tool, hm.TOOLS)
             module = REPO_DIR / "harness" / f"{hm.TOOLS[tool]}.py"
             self.assertTrue(module.exists(), tool)

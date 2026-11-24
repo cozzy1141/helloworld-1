@@ -56,9 +56,11 @@ class Auth:
             raise ValueError(f"口令至少 {MIN_PASSWORD_LEN} 位（这个页面可能对公网）")
         salt = os.urandom(16)
         digest = hashlib.scrypt(password.encode(), salt=salt, dklen=32, **SCRYPT)
-        self.vault.put("admin/password",
-                       {"algo": "scrypt", **SCRYPT, "salt": _b64e(salt), "hash": _b64e(digest)},
-                       {"set_at": _now_iso()})
+        self.vault.put(
+            "admin/password",
+            {"algo": "scrypt", **SCRYPT, "salt": _b64e(salt), "hash": _b64e(digest)},
+            {"set_at": _now_iso()},
+        )
         # 轮换口令同时轮换会话签名密钥：旧 Cookie 立即失效。
         self.vault.put("admin/secret", {"value": _b64e(os.urandom(32))}, {"created": _now_iso()})
         # 如果运维维护了明文条目（docs/ADMIN.md 的取回方式），一并更新，
@@ -66,8 +68,11 @@ class Auth:
         # 不把「明文入库」强加给不需要它的人。
         try:
             if "admin/web-password" in self.vault.names():
-                self.vault.put("admin/web-password", {"text": password},
-                               {"set_at": _now_iso(), "note": "随管理员口令轮换同步"})
+                self.vault.put(
+                    "admin/web-password",
+                    {"text": password},
+                    {"set_at": _now_iso(), "note": "随管理员口令轮换同步"},
+                )
         except Exception:  # noqa: BLE001 — 哈希已经写好，明文同步失败不应让改口令整体失败
             pass
 
@@ -78,15 +83,18 @@ class Auth:
         if not self.has_password():
             return False
         rec = self.vault.get("admin/password")
-        digest = hashlib.scrypt(password.encode(), salt=_b64d(rec["salt"]), dklen=32,
-                                n=rec["n"], r=rec["r"], p=rec["p"])
+        digest = hashlib.scrypt(
+            password.encode(), salt=_b64d(rec["salt"]), dklen=32, n=rec["n"], r=rec["r"], p=rec["p"]
+        )
         return hmac.compare_digest(_b64e(digest), rec["hash"])
 
     # 会话
     def _secret(self) -> bytes:
         names = self.vault.names()
         if "admin/secret" not in names:
-            self.vault.put("admin/secret", {"value": _b64e(os.urandom(32))}, {"created": _now_iso()})
+            self.vault.put(
+                "admin/secret", {"value": _b64e(os.urandom(32))}, {"created": _now_iso()}
+            )
         return _b64d(self.vault.get("admin/secret")["value"])
 
     def _sign(self, issued: int, expires: int) -> str:
@@ -145,12 +153,14 @@ class Auth:
             # 签名 Cookie 最长 4h；过期条目可以安全清掉，避免无限增长。
             if len(self._revoked) > 4096:
                 now = int(time.time())
-                self._revoked = {c for c in self._revoked
-                                 if self._expiry_of(c) > now}
+                self._revoked = {c for c in self._revoked if self._expiry_of(c) > now}
                 self._revoked_expiries = {e for e in self._revoked_expiries if e > now}
         try:
-            self.vault.put("admin/secret", {"value": _b64e(os.urandom(32))},
-                           {"created": _now_iso(), "reason": "logout"})
+            self.vault.put(
+                "admin/secret",
+                {"value": _b64e(os.urandom(32))},
+                {"created": _now_iso(), "reason": "logout"},
+            )
         except Exception:  # noqa: BLE001 — 凭证库写失败时仍保留内存吊销
             pass
 

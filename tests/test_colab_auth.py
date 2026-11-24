@@ -40,8 +40,7 @@ class FakeVault:
 
 
 class FakeCreds:
-    def __init__(self, *, expired=False, valid=True, refresh_token="rt",
-                 token="access-1"):
+    def __init__(self, *, expired=False, valid=True, refresh_token="rt", token="access-1"):
         self.expired = expired
         self.valid = valid
         self.refresh_token = refresh_token
@@ -80,8 +79,7 @@ class ColabAuthTest(unittest.TestCase):
         self.assertEqual(ca.list_account_slugs(), [])
 
     def test_list_slugs_ignores_other_entries(self):
-        FakeVault.store = {"colab/account/a": {}, "colab/oauth": {},
-                           "cloudflare/api-token": {}}
+        FakeVault.store = {"colab/account/a": {}, "colab/oauth": {}, "cloudflare/api-token": {}}
         self.assertEqual(ca.list_account_slugs(), ["a"])
 
     def test_load_authorized_user_missing_raises_system_exit(self):

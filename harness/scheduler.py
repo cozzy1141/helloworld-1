@@ -97,20 +97,33 @@ def eligibility(
     return True, "可用"
 
 
-def rank(accounts: Iterable[Account], now: float, *,
-         min_interval_s: float = DEFAULT_MIN_INTERVAL_S,
-         holding: Iterable[str] = ()) -> tuple[Account | None, list[dict[str, Any]]]:
+def rank(
+    accounts: Iterable[Account],
+    now: float,
+    *,
+    min_interval_s: float = DEFAULT_MIN_INTERVAL_S,
+    holding: Iterable[str] = (),
+) -> tuple[Account | None, list[dict[str, Any]]]:
     """挑一个号，并返回完整的候选评估表（给调度页面用）。"""
     accounts = list(accounts)  # 调用方可能传生成器；先物化，避免二次遍历为空
     holding_set = set(holding)
     rows: list[dict[str, Any]] = []
     usable: list[Account] = []
     for acc in accounts:
-        ok, reason = eligibility(acc, now, min_interval_s=min_interval_s,
-                                 holding=acc.slug in holding_set)
-        rows.append({"slug": acc.slug, "email": acc.email, "ok": ok, "reason": reason,
-                     "consecutive_failures": acc.consecutive_failures,
-                     "last_used": acc.last_used, "cooldown_until": acc.cooldown_until})
+        ok, reason = eligibility(
+            acc, now, min_interval_s=min_interval_s, holding=acc.slug in holding_set
+        )
+        rows.append(
+            {
+                "slug": acc.slug,
+                "email": acc.email,
+                "ok": ok,
+                "reason": reason,
+                "consecutive_failures": acc.consecutive_failures,
+                "last_used": acc.last_used,
+                "cooldown_until": acc.cooldown_until,
+            }
+        )
         if ok:
             usable.append(acc)
 
@@ -170,9 +183,11 @@ class StateStore:
                     accounts = parsed.get("accounts") or {}
                     leases = parsed.get("leases") or {}
                     jobs = parsed.get("jobs") or []
-                    bad = (any(not isinstance(v, dict) for v in accounts.values())
-                           or any(not isinstance(v, dict) for v in leases.values())
-                           or any(not isinstance(v, dict) for v in jobs))
+                    bad = (
+                        any(not isinstance(v, dict) for v in accounts.values())
+                        or any(not isinstance(v, dict) for v in leases.values())
+                        or any(not isinstance(v, dict) for v in jobs)
+                    )
                 if bad:
                     self._quarantine()
                 else:
@@ -190,7 +205,8 @@ class StateStore:
         """坏文件先改名保留，再以空状态启动；绝不静默覆盖原文件。"""
         try:
             backup = self.path.with_name(
-                f"{self.path.name}.corrupt-{int(time.time())}-{os.getpid()}")
+                f"{self.path.name}.corrupt-{int(time.time())}-{os.getpid()}"
+            )
             os.replace(self.path, backup)
         except OSError:
             pass
@@ -199,8 +215,7 @@ class StateStore:
         doc = self._load()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(self.path.parent, 0o700)
-        tmp = self.path.with_name(
-            f".{self.path.name}.tmp{os.getpid()}-{threading.get_ident()}")
+        tmp = self.path.with_name(f".{self.path.name}.tmp{os.getpid()}-{threading.get_ident()}")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(fd, "w") as f:
@@ -262,8 +277,9 @@ class StateStore:
 
     # —— 任务 ——
 
-    def jobs(self, limit: int = 50, *, device: str | None = None,
-             status: str | None = None) -> list[dict[str, Any]]:
+    def jobs(
+        self, limit: int = 50, *, device: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._load()["jobs"]
             if device is not None:
@@ -331,8 +347,9 @@ class StateStore:
             self._flush()
             return dict(lease)
 
-    def update_lease_if(self, lease_id: str, expected_status: str,
-                        **fields: Any) -> dict[str, Any] | None:
+    def update_lease_if(
+        self, lease_id: str, expected_status: str, **fields: Any
+    ) -> dict[str, Any] | None:
         """仅当租约仍处于 expected_status 时更新（compare-and-set）。
 
         bootstrap / recover 与 stop 并发时，前者不能把已经 stopping/stopped
@@ -354,8 +371,12 @@ class StateStore:
         if excess <= 0:
             return
         terminal = sorted(
-            ((float(v.get("created") or 0.0), k) for k, v in leases.items()
-             if v.get("status") in TERMINAL_LEASE_STATUSES))
+            (
+                (float(v.get("created") or 0.0), k)
+                for k, v in leases.items()
+                if v.get("status") in TERMINAL_LEASE_STATUSES
+            )
+        )
         for _, lease_id in terminal[:excess]:
             leases.pop(lease_id, None)
 

@@ -50,8 +50,12 @@ class LoggingSetupTest(unittest.TestCase):
         self.logger.info(
             "login password=hunter2 cookie=cl_session=abc.def refresh_token=xyz "
             "--token cli-secret token: ya29.abcdefghijklmnopqrstuvwxyz",
-            extra={"event": "login", "password": "hunter2", "nested": {"api_key": "k-1"},
-                   "cookie": "cl_session=abc"},
+            extra={
+                "event": "login",
+                "password": "hunter2",
+                "nested": {"api_key": "k-1"},
+                "cookie": "cl_session=abc",
+            },
         )
         row = self._lines()[0]
         self.assertEqual(row["password"], "[redacted]")
@@ -77,16 +81,19 @@ class LoggingSetupTest(unittest.TestCase):
         self.logger.info("job started", extra={"event": "job_start"})
         self.logger.warning("job failed", extra={"event": "job_finish"})
         path = self.dir / f"{self.component}.jsonl"
-        self.assertEqual([r["event"] for r in ls.read_entries(path, level="WARNING")],
-                         ["job_finish"])
-        self.assertEqual([r["event"] for r in ls.read_entries(path, query="started")],
-                         ["job_start"])
+        self.assertEqual(
+            [r["event"] for r in ls.read_entries(path, level="WARNING")], ["job_finish"]
+        )
+        self.assertEqual(
+            [r["event"] for r in ls.read_entries(path, query="started")], ["job_start"]
+        )
         self.assertEqual(len(ls.read_entries(path, limit=1)), 1)
 
     def test_rotation_keeps_backups(self):
         ls.reset(self.component)
-        self.logger = ls.configure(self.component, log_dir=self.dir, console=False,
-                                   max_bytes=1024, backups=2)
+        self.logger = ls.configure(
+            self.component, log_dir=self.dir, console=False, max_bytes=1024, backups=2
+        )
         for i in range(80):
             self.logger.info("x" * 200, extra={"event": "rot", "i": i})
         names = sorted(p.name for p in self.dir.glob(f"{self.component}.jsonl*"))
@@ -97,8 +104,9 @@ class LoggingSetupTest(unittest.TestCase):
     def test_list_resolve_and_download(self):
         self.logger.info("x", extra={"event": "unit"})
         files = ls.list_files(self.dir)
-        self.assertIn({"name": f"{self.component}.jsonl"},
-                      [{k: f[k] for k in ("name",)} for f in files])
+        self.assertIn(
+            {"name": f"{self.component}.jsonl"}, [{k: f[k] for k in ("name",)} for f in files]
+        )
         path = ls.resolve_file(self.dir, f"{self.component}.jsonl")
         self.assertIsNotNone(path)
         self.assertIsNone(ls.resolve_file(self.dir, "../admin.jsonl"))
@@ -122,7 +130,8 @@ class LoggingSetupTest(unittest.TestCase):
     def test_job_log_redacts_and_truncates(self):
         root = self.dir / "jobs"
         meta = ls.write_job_log(
-            root, "0123456789ab",
+            root,
+            "0123456789ab",
             header={"job": "0123456789ab", "password": "hunter2"},
             stdout="ok token=abc123\n" + "x" * 500,
             stderr="warn ya29.abcdefghijklmnopqrstuvwxyz\n",
@@ -150,12 +159,14 @@ class LoggingSetupTest(unittest.TestCase):
             os.utime(path, (1000 + index, 1000 + index))
         removed = ls.prune_job_logs(root, max_files=3, max_bytes=10**9)
         self.assertEqual(removed, 2)
-        self.assertEqual(sorted(p.name for p in root.glob("*.log")),
-                         [f"{job_id}.log" for job_id in ids[2:]])
+        self.assertEqual(
+            sorted(p.name for p in root.glob("*.log")), [f"{job_id}.log" for job_id in ids[2:]]
+        )
         removed = ls.prune_job_logs(root, max_files=10, max_bytes=1)
         self.assertEqual(removed, 2)
-        self.assertEqual([p.name for p in root.glob("*.log")], [f"{ids[-1]}.log"],
-                         "最旧的一份始终保留")
+        self.assertEqual(
+            [p.name for p in root.glob("*.log")], [f"{ids[-1]}.log"], "最旧的一份始终保留"
+        )
 
     def test_unknown_level_rejected(self):
         with self.assertRaises(ValueError):

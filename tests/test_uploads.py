@@ -37,6 +37,7 @@ class UploadStoreTest(unittest.TestCase):
         self.assertEqual(got, meta)
         self.assertEqual(self.store.read_source(meta["id"]), "print('hi')\n")
         import hashlib
+
         self.assertEqual(meta["sha256"], hashlib.sha256(b"print('hi')\n").hexdigest())
 
     def test_permissions_are_private(self):
@@ -46,8 +47,18 @@ class UploadStoreTest(unittest.TestCase):
         self.assertEqual(oct(self.store._meta_path(meta["id"]).stat().st_mode & 0o777), "0o600")
 
     def test_rejects_path_like_and_non_py_filenames(self):
-        bad = ["../x.py", "a/b.py", "a\\b.py", ".hidden.py", "x.exe", "x.sh", "x",
-               "x" * 65 + ".py", "x y.py", "c:evil.py"]
+        bad = [
+            "../x.py",
+            "a/b.py",
+            "a\\b.py",
+            ".hidden.py",
+            "x.exe",
+            "x.sh",
+            "x",
+            "x" * 65 + ".py",
+            "x y.py",
+            "c:evil.py",
+        ]
         for name in bad:
             with self.assertRaises(uploads.UploadError, msg=name) as ctx:
                 self.store.save(name, "print(1)\n")
@@ -126,12 +137,21 @@ class UploadStoreTest(unittest.TestCase):
     def test_referenced_only_by_active_jobs(self):
         meta = self.store.save("a.py", "x\n")
         uid = meta["id"]
-        self.assertTrue(self.store.referenced(uid, [{"status": "queued", "source": {
-            "kind": "upload", "upload_id": uid}}]))
-        self.assertFalse(self.store.referenced(uid, [{"status": "ok", "source": {
-            "kind": "upload", "upload_id": uid}}]))
-        self.assertFalse(self.store.referenced(uid, [{"status": "queued", "source": {
-            "kind": "script", "name": "env_report.py"}}]))
+        self.assertTrue(
+            self.store.referenced(
+                uid, [{"status": "queued", "source": {"kind": "upload", "upload_id": uid}}]
+            )
+        )
+        self.assertFalse(
+            self.store.referenced(
+                uid, [{"status": "ok", "source": {"kind": "upload", "upload_id": uid}}]
+            )
+        )
+        self.assertFalse(
+            self.store.referenced(
+                uid, [{"status": "queued", "source": {"kind": "script", "name": "env_report.py"}}]
+            )
+        )
 
 
 if __name__ == "__main__":

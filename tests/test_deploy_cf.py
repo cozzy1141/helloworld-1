@@ -35,10 +35,8 @@ class FakeApi:
 
 class ParseRoutesTest(unittest.TestCase):
     def test_valid(self):
-        out = d.parse_routes(["Example.COM=http://127.0.0.1:8790",
-                              "a.b.cc=https://x/"])
-        self.assertEqual(out, {"example.com": "http://127.0.0.1:8790",
-                               "a.b.cc": "https://x/"})
+        out = d.parse_routes(["Example.COM=http://127.0.0.1:8790", "a.b.cc=https://x/"])
+        self.assertEqual(out, {"example.com": "http://127.0.0.1:8790", "a.b.cc": "https://x/"})
 
     def test_empty(self):
         self.assertEqual(d.parse_routes(None), {})
@@ -60,67 +58,98 @@ class ParseRoutesTest(unittest.TestCase):
 class CatchallTest(unittest.TestCase):
     def test_terminal(self):
         self.assertTrue(d._is_terminal_catchall({"service": "http_status:404"}))
-        self.assertFalse(d._is_terminal_catchall(
-            {"hostname": "a", "service": "http_status:404"}))
-        self.assertFalse(d._is_terminal_catchall(
-            {"path": "/x", "service": "http_status:404"}))
+        self.assertFalse(d._is_terminal_catchall({"hostname": "a", "service": "http_status:404"}))
+        self.assertFalse(d._is_terminal_catchall({"path": "/x", "service": "http_status:404"}))
         self.assertFalse(d._is_terminal_catchall({"service": "http_status:403"}))
 
 
 class BuildIngressTest(unittest.TestCase):
     def test_empty_plus_routes(self):
-        out = d.build_ingress([], {"a.example.com": "http://127.0.0.1:8790"},
-                              None, replace=False)
-        self.assertEqual(out, [{"hostname": "a.example.com",
-                                "service": "http://127.0.0.1:8790"},
-                               {"service": "http_status:404"}])
+        out = d.build_ingress([], {"a.example.com": "http://127.0.0.1:8790"}, None, replace=False)
+        self.assertEqual(
+            out,
+            [
+                {"hostname": "a.example.com", "service": "http://127.0.0.1:8790"},
+                {"service": "http_status:404"},
+            ],
+        )
 
     def test_terminal_catchall_replaced(self):
-        existing = [{"hostname": "keep.example.com", "service": "http://127.0.0.1:1"},
-                    {"service": "http_status:404"}]
-        out = d.build_ingress(existing, {"a.example.com": "http://127.0.0.1:8790"},
-                              None, replace=False)
-        self.assertEqual(out[0], {"hostname": "keep.example.com",
-                                  "service": "http://127.0.0.1:1"})
+        existing = [
+            {"hostname": "keep.example.com", "service": "http://127.0.0.1:1"},
+            {"service": "http_status:404"},
+        ]
+        out = d.build_ingress(
+            existing, {"a.example.com": "http://127.0.0.1:8790"}, None, replace=False
+        )
+        self.assertEqual(out[0], {"hostname": "keep.example.com", "service": "http://127.0.0.1:1"})
         self.assertEqual(out[-1], {"service": "http_status:404"})
         self.assertEqual(len(out), 3)
 
     def test_replace_drops_everything(self):
         existing = [{"hostname": "keep.example.com", "service": "http://127.0.0.1:1"}]
-        out = d.build_ingress(existing, {"a.example.com": "http://127.0.0.1:8790"},
-                              None, replace=True)
-        self.assertEqual(out, [{"hostname": "a.example.com",
-                                "service": "http://127.0.0.1:8790"},
-                               {"service": "http_status:404"}])
+        out = d.build_ingress(
+            existing, {"a.example.com": "http://127.0.0.1:8790"}, None, replace=True
+        )
+        self.assertEqual(
+            out,
+            [
+                {"hostname": "a.example.com", "service": "http://127.0.0.1:8790"},
+                {"service": "http_status:404"},
+            ],
+        )
 
     def test_target_host_old_rule_replaced(self):
-        existing = [{"hostname": "a.example.com", "service": "http://old"},
-                    {"hostname": "b.example.com", "service": "http://b"}]
-        out = d.build_ingress(existing, {"a.example.com": "http://new"},
-                              None, replace=False)
+        existing = [
+            {"hostname": "a.example.com", "service": "http://old"},
+            {"hostname": "b.example.com", "service": "http://b"},
+        ]
+        out = d.build_ingress(existing, {"a.example.com": "http://new"}, None, replace=False)
         hosts = [e.get("hostname") for e in out if e.get("hostname")]
         self.assertEqual(hosts, ["b.example.com", "a.example.com"])
         self.assertEqual(out[-2]["service"], "http://new")
 
     def test_bridge_rule_before_hosts_and_path_first(self):
-        existing = [{"hostname": "x.example.com", "path": "/api", "service": "http://x"},
-                    {"hostname": "y.example.com", "service": "http://y"}]
-        out = d.build_ingress(existing, {"a.example.com": "http://127.0.0.1:8790"},
-                              "http://127.0.0.1:18881", replace=False)
-        self.assertEqual(out[0], {"hostname": "x.example.com", "path": "/api",
-                                  "service": "http://x"})
-        self.assertEqual(out[1], {"hostname": "colab.uglycat.cc",
-                                  "path": "/v1/tunnel/register",
-                                  "service": "http://127.0.0.1:18881"})
+        existing = [
+            {"hostname": "x.example.com", "path": "/api", "service": "http://x"},
+            {"hostname": "y.example.com", "service": "http://y"},
+        ]
+        out = d.build_ingress(
+            existing,
+            {"a.example.com": "http://127.0.0.1:8790"},
+            "http://127.0.0.1:18881",
+            replace=False,
+        )
+        self.assertEqual(
+            out[0], {"hostname": "x.example.com", "path": "/api", "service": "http://x"}
+        )
+        self.assertEqual(
+            out[1],
+            {
+                "hostname": "colab.uglycat.cc",
+                "path": "/v1/tunnel/register",
+                "service": "http://127.0.0.1:18881",
+            },
+        )
         self.assertEqual(out[-1], {"service": "http_status:404"})
 
     def test_old_bridge_rule_dropped(self):
-        existing = [{"hostname": "colab.uglycat.cc", "path": "/v1/tunnel/register",
-                     "service": "http://old-relay"}]
+        existing = [
+            {
+                "hostname": "colab.uglycat.cc",
+                "path": "/v1/tunnel/register",
+                "service": "http://old-relay",
+            }
+        ]
         out = d.build_ingress(existing, {}, "http://127.0.0.1:18881", replace=False)
-        self.assertEqual(out[0], {"hostname": "colab.uglycat.cc",
-                                  "path": "/v1/tunnel/register",
-                                  "service": "http://127.0.0.1:18881"})
+        self.assertEqual(
+            out[0],
+            {
+                "hostname": "colab.uglycat.cc",
+                "path": "/v1/tunnel/register",
+                "service": "http://127.0.0.1:18881",
+            },
+        )
 
     def test_non_terminal_fallback_kept_and_no_extra_404(self):
         existing = [{"service": "http_status:403"}]
@@ -129,11 +158,11 @@ class BuildIngressTest(unittest.TestCase):
 
     def test_path_404_rule_kept(self):
         # 带 path 的 404 是有意的拒绝规则，必须保留。
-        existing = [{"hostname": "a.example.com", "path": "/blocked",
-                     "service": "http_status:404"}]
+        existing = [{"hostname": "a.example.com", "path": "/blocked", "service": "http_status:404"}]
         out = d.build_ingress(existing, {}, None, replace=False)
-        self.assertIn({"hostname": "a.example.com", "path": "/blocked",
-                       "service": "http_status:404"}, out)
+        self.assertIn(
+            {"hostname": "a.example.com", "path": "/blocked", "service": "http_status:404"}, out
+        )
 
 
 class ApiTest(unittest.TestCase):
@@ -152,8 +181,7 @@ class ApiTest(unittest.TestCase):
         api = d.Api("tok")
         err = self._http_error(403, b'{"success": false, "errors": ["nope"]}')
         with mock.patch.object(d.urllib.request, "urlopen", side_effect=err):
-            self.assertEqual(api("GET", "/zones"),
-                             {"success": False, "errors": ["nope"]})
+            self.assertEqual(api("GET", "/zones"), {"success": False, "errors": ["nope"]})
 
     def test_call_http_error_non_json(self):
         api = d.Api("tok")
@@ -165,8 +193,7 @@ class ApiTest(unittest.TestCase):
 
     def test_need_raises_on_failure(self):
         api = d.Api("tok")
-        with mock.patch.object(api, "__call__",
-                               return_value={"success": False, "errors": ["x"]}):
+        with mock.patch.object(api, "__call__", return_value={"success": False, "errors": ["x"]}):
             with self.assertRaises(SystemExit):
                 api.need("GET", "/zones")
 
@@ -188,10 +215,15 @@ class ApiTest(unittest.TestCase):
 
 class LookupTest(unittest.TestCase):
     def test_zone_found_and_missing(self):
-        api = FakeApi({("GET", "/zones?name=example.com"):
-                       {"success": True, "result": [{"id": "z1", "name": "example.com"}]},
-                       ("GET", "/zones?name=other.com"):
-                       {"success": True, "result": []}})
+        api = FakeApi(
+            {
+                ("GET", "/zones?name=example.com"): {
+                    "success": True,
+                    "result": [{"id": "z1", "name": "example.com"}],
+                },
+                ("GET", "/zones?name=other.com"): {"success": True, "result": []},
+            }
+        )
         self.assertEqual(d.zone(api, "example.com")["id"], "z1")
         self.assertIsNone(d.zone(api, "other.com"))
 
@@ -200,16 +232,31 @@ class LookupTest(unittest.TestCase):
         self.assertIsNone(d.zone(api, "x.com"))
 
     def test_find_tunnel(self):
-        table = {("GET", "/accounts/acc/cfd_tunnel?is_deleted=false&name=colab-lab"):
-                 {"success": True, "result": [{"name": "colab-lab", "id": "t1"},
-                                              {"name": "other", "id": "t2"}]}}
+        table = {
+            ("GET", "/accounts/acc/cfd_tunnel?is_deleted=false&name=colab-lab"): {
+                "success": True,
+                "result": [{"name": "colab-lab", "id": "t1"}, {"name": "other", "id": "t2"}],
+            }
+        }
         api = FakeApi(table)
         self.assertEqual(d.find_tunnel(api, "acc", "colab-lab")["id"], "t1")
-        api2 = FakeApi({("GET", "/accounts/acc/cfd_tunnel?is_deleted=false&name=colab-lab"):
-                        {"success": True, "result": []}})
+        api2 = FakeApi(
+            {
+                ("GET", "/accounts/acc/cfd_tunnel?is_deleted=false&name=colab-lab"): {
+                    "success": True,
+                    "result": [],
+                }
+            }
+        )
         self.assertIsNone(d.find_tunnel(api2, "acc", "colab-lab"))
-        api3 = FakeApi({("GET", "/accounts/acc/cfd_tunnel?is_deleted=false&name=colab-lab"):
-                        {"success": False, "errors": ["e"]}})
+        api3 = FakeApi(
+            {
+                ("GET", "/accounts/acc/cfd_tunnel?is_deleted=false&name=colab-lab"): {
+                    "success": False,
+                    "errors": ["e"],
+                }
+            }
+        )
         with self.assertRaises(SystemExit):
             d.find_tunnel(api3, "acc", "colab-lab")
 
@@ -228,13 +275,25 @@ class LookupTest(unittest.TestCase):
         self.assertEqual(calls, ["a.b.example.co.uk", "b.example.co.uk", "example.co.uk"])
 
     def test_existing_ingress(self):
-        api = FakeApi({("GET", "/accounts/acc/cfd_tunnel/t1/configurations"):
-                       {"success": True, "result": {"config": {"ingress": [
-                           {"hostname": "h", "service": "http://x"}]}}}})
-        self.assertEqual(d.existing_ingress(api, "acc", "t1"),
-                         [{"hostname": "h", "service": "http://x"}])
-        api2 = FakeApi({("GET", "/accounts/acc/cfd_tunnel/t1/configurations"):
-                        {"success": False, "errors": ["e"]}})
+        api = FakeApi(
+            {
+                ("GET", "/accounts/acc/cfd_tunnel/t1/configurations"): {
+                    "success": True,
+                    "result": {"config": {"ingress": [{"hostname": "h", "service": "http://x"}]}},
+                }
+            }
+        )
+        self.assertEqual(
+            d.existing_ingress(api, "acc", "t1"), [{"hostname": "h", "service": "http://x"}]
+        )
+        api2 = FakeApi(
+            {
+                ("GET", "/accounts/acc/cfd_tunnel/t1/configurations"): {
+                    "success": False,
+                    "errors": ["e"],
+                }
+            }
+        )
         with self.assertRaises(SystemExit):
             d.existing_ingress(api2, "acc", "t1")
 
@@ -242,20 +301,23 @@ class LookupTest(unittest.TestCase):
 class CmdPlanTest(unittest.TestCase):
     def test_plan_all_visible(self):
         table = {
-            ("GET", "/zones?per_page=50"):
-                {"success": True, "result": [{"name": "example.com"}]},
-            ("GET", "/accounts/acc/cfd_tunnel?is_deleted=false&name=colab-lab"):
-                {"success": True, "result": [{"id": "t1", "name": "colab-lab",
-                                              "status": "active", "connections": []}]},
-            ("GET", "/accounts/acc/cfd_tunnel/t1/configurations"):
-                {"success": True, "result": {"config": {"ingress": []}}},
-            ("GET", "/zones?name=a.example.com"):
-                {"success": True, "result": []},
-            ("GET", "/zones?name=example.com"):
-                {"success": True, "result": [{"id": "z1", "name": "example.com",
-                                              "status": "active"}]},
-            ("GET", "/zones/z1/dns_records?name=a.example.com"):
-                {"success": True, "result": []},
+            ("GET", "/zones?per_page=50"): {"success": True, "result": [{"name": "example.com"}]},
+            ("GET", "/accounts/acc/cfd_tunnel?is_deleted=false&name=colab-lab"): {
+                "success": True,
+                "result": [
+                    {"id": "t1", "name": "colab-lab", "status": "active", "connections": []}
+                ],
+            },
+            ("GET", "/accounts/acc/cfd_tunnel/t1/configurations"): {
+                "success": True,
+                "result": {"config": {"ingress": []}},
+            },
+            ("GET", "/zones?name=a.example.com"): {"success": True, "result": []},
+            ("GET", "/zones?name=example.com"): {
+                "success": True,
+                "result": [{"id": "z1", "name": "example.com", "status": "active"}],
+            },
+            ("GET", "/zones/z1/dns_records?name=a.example.com"): {"success": True, "result": []},
         }
         api = FakeApi(table)
         rc = d.cmd_plan(api, "acc", {"a.example.com": "http://127.0.0.1:8790"})
@@ -264,8 +326,10 @@ class CmdPlanTest(unittest.TestCase):
     def test_plan_blocked_zone_invisible(self):
         table = {
             ("GET", "/zones?per_page=50"): {"success": True, "result": []},
-            ("GET", "/accounts/acc/cfd_tunnel?is_deleted=false&name=colab-lab"):
-                {"success": True, "result": []},
+            ("GET", "/accounts/acc/cfd_tunnel?is_deleted=false&name=colab-lab"): {
+                "success": True,
+                "result": [],
+            },
             ("GET", "/zones?name=a.example.com"): {"success": True, "result": []},
             ("GET", "/zones?name=example.com"): {"success": True, "result": []},
         }

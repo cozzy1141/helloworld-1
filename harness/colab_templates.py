@@ -586,7 +586,7 @@ print("__BRIDGE_REAP__", json.dumps(reap_state, sort_keys=True))
 print("__BRIDGE_BOOTSTRAP__ ok")
 '''
 
-_KILL_TEMPLATE = r'''
+_KILL_TEMPLATE = r"""
 import os, signal, subprocess, time
 NAME = @@NAME@@
 PIDFILE = @@PIDFILE@@
@@ -618,13 +618,13 @@ try:
 except OSError:
     pass
 print("__BRIDGE_KILLED__", len(set(pids)))
-'''
+"""
 
-_PROBE_TEMPLATE = r'''
+_PROBE_TEMPLATE = r"""
 import json, subprocess
 NAME = @@NAME@@
 r = subprocess.run(["pgrep", "-af", "bridge serve .* -name " + NAME],
                    capture_output=True, text=True, timeout=15)
 print("__BRIDGE_PROBE__", json.dumps({"alive": r.returncode == 0,
                                       "output": (r.stdout or "")[-300:]}))
-'''
+"""

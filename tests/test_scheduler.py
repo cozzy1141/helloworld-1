@@ -96,8 +96,7 @@ class RankTest(unittest.TestCase):
 
     def test_accepts_generator_input(self):
         # rank() 内部要遍历两遍；生成器在第二遍会为空，必须在这里物化。
-        chosen, rows = sch.rank((a for a in [acc("a", last_used=T0 - 10)]), T0,
-                                min_interval_s=0)
+        chosen, rows = sch.rank((a for a in [acc("a", last_used=T0 - 10)]), T0, min_interval_s=0)
         self.assertIsNotNone(chosen, rows)
         self.assertEqual(chosen.slug, "a")
 
@@ -156,8 +155,10 @@ class StateStoreTest(unittest.TestCase):
         for i in range(sch.MAX_JOBS + 5):
             self.store.add_job({"id": f"j{i}", "status": "ok"})
         jobs = self.store.jobs(limit=3)
-        self.assertEqual([j["id"] for j in jobs], [f"j{sch.MAX_JOBS + 4}", f"j{sch.MAX_JOBS + 3}",
-                                                   f"j{sch.MAX_JOBS + 2}"])
+        self.assertEqual(
+            [j["id"] for j in jobs],
+            [f"j{sch.MAX_JOBS + 4}", f"j{sch.MAX_JOBS + 3}", f"j{sch.MAX_JOBS + 2}"],
+        )
         self.assertEqual(len(json.loads(self.path.read_text())["jobs"]), sch.MAX_JOBS)
 
     def test_corrupt_state_is_quarantined_not_silently_overwritten(self):
@@ -183,8 +184,7 @@ class StateStoreTest(unittest.TestCase):
     def test_leases_are_capped_but_holding_records_survive(self):
         self.store.add_lease({"id": "a" * 12, "status": "active", "created": 0})
         for i in range(sch.MAX_LEASES + 5):
-            self.store.add_lease({"id": f"{i:012x}", "status": "stopped",
-                                  "created": 1000 + i})
+            self.store.add_lease({"id": f"{i:012x}", "status": "stopped", "created": 1000 + i})
         leases = self.store.leases()
         self.assertLessEqual(len(leases), sch.MAX_LEASES)
         self.assertIn("a" * 12, {r["id"] for r in leases}, "holding 租约不能被历史清理掉")

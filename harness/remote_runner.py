@@ -52,8 +52,9 @@ def wrap_script(path: str | Path, argv: list[str]) -> str:
     return wrap_source(p.read_text(), p.name, argv)
 
 
-def run_code(token: str, code: str, accelerator: str = "T4", timeout: int = 900,
-             abort: Any = None) -> dict[str, Any]:
+def run_code(
+    token: str, code: str, accelerator: str = "T4", timeout: int = 900, abort: Any = None
+) -> dict[str, Any]:
     """分配 → 执行 → 释放。异常也会走 finally 释放。
 
     `abort` 只为把“用户已请求取消”传给调用方；mcp 的 execute_code 是阻塞调用、
@@ -68,8 +69,13 @@ def run_code(token: str, code: str, accelerator: str = "T4", timeout: int = 900,
         stop = cr.start_keepalive(token, assignment["endpoint"])
         kernel_id = cr.create_session(assignment["proxy_url"], assignment["proxy_token"])
         stdout, stderr, exit_code = cr.execute_code(
-            assignment["proxy_url"], assignment["proxy_token"], kernel_id, code,
-            timeout=timeout, access_token=token, endpoint=assignment["endpoint"],
+            assignment["proxy_url"],
+            assignment["proxy_token"],
+            kernel_id,
+            code,
+            timeout=timeout,
+            access_token=token,
+            endpoint=assignment["endpoint"],
         )
     finally:
         if stop is not None:
@@ -91,7 +97,11 @@ def extract(result: dict[str, Any], max_artifact_bytes: int = MAX_ARTIFACT_BYTES
     """从执行结果里拆出 (远端退出码, 产物 JSON, 输出尾巴)。"""
     out = result.get("stdout") or ""
     m = re.search(r"^__PI_EXIT__ (\d+)$", out, re.M)
-    rc = int(m.group(1)) if m else (result.get("exit_code") if result.get("exit_code") is not None else -1)
+    rc = (
+        int(m.group(1))
+        if m
+        else (result.get("exit_code") if result.get("exit_code") is not None else -1)
+    )
     art = re.search(r"^__PI_ARTIFACT__ ([^\n]+)\n(.*?)\n__PI_ARTIFACT_END__", out, re.M | re.S)
     payload = None
     if art:
@@ -117,8 +127,11 @@ def probe_assignments(token: str, timeout: int = 20) -> dict[str, Any]:
         r = requests.get(
             f"{COLAB_WEB}/tun/m/assignments",
             params={"authuser": "0"},
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json",
-                     "X-Colab-Client-Agent": "colab-lab-admin"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "X-Colab-Client-Agent": "colab-lab-admin",
+            },
             timeout=timeout,
         )
     except requests.RequestException as exc:
@@ -126,7 +139,7 @@ def probe_assignments(token: str, timeout: int = 20) -> dict[str, Any]:
     body = r.text or ""
     data: dict[str, Any] = {}
     if body.startswith(")]}'"):
-        body = body[body.index("\n") + 1:]
+        body = body[body.index("\n") + 1 :]
     try:
         data = json.loads(body)
     except json.JSONDecodeError:
@@ -135,5 +148,9 @@ def probe_assignments(token: str, timeout: int = 20) -> dict[str, Any]:
     verdict, reason = classify(r.status_code, r.text or "", has_assignment=bool(entries))
     if r.status_code == 200:
         verdict, reason = "AUTH_OK", f"认证有效，当前 {len(entries)} 个 runtime"
-    return {"verdict": verdict, "reason": reason, "entries": len(entries),
-            "endpoints": [e.get("endpoint") for e in entries if isinstance(e, dict)]}
+    return {
+        "verdict": verdict,
+        "reason": reason,
+        "entries": len(entries),
+        "endpoints": [e.get("endpoint") for e in entries if isinstance(e, dict)],
+    }

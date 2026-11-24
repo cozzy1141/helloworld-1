@@ -35,11 +35,18 @@ class FakeApi:
 def _rules():
     anchor = w.ANCHOR
     return [
-        {"id": "r1", "action": "managed_challenge",
-         "description": "geo challenge",
-         "expression": f'(ip.geoip.country ne "CN"){anchor}'},
-        {"id": "r2", "action": "block", "description": "other",
-         "expression": 'http.request.uri.path eq "/x"'},
+        {
+            "id": "r1",
+            "action": "managed_challenge",
+            "description": "geo challenge",
+            "expression": f'(ip.geoip.country ne "CN"){anchor}',
+        },
+        {
+            "id": "r2",
+            "action": "block",
+            "description": "other",
+            "expression": 'http.request.uri.path eq "/x"',
+        },
     ]
 
 
@@ -47,7 +54,8 @@ class ClauseTest(unittest.TestCase):
     def test_clause(self):
         self.assertEqual(
             w.clause("colab.uglycat.cc"),
-            ' and not http.request.full_uri contains "https://colab.uglycat.cc"')
+            ' and not http.request.full_uri contains "https://colab.uglycat.cc"',
+        )
 
     def test_target_rule(self):
         rules = _rules()
@@ -76,7 +84,8 @@ class ApplyRevertTest(unittest.TestCase):
         self._dir_patch = mock.patch.object(w, "BACKUP_DIR", Path(self._tmp.name))
         self._dir_patch.start()
         self._zone_patch = mock.patch.object(
-            w.d, "_zone_of", return_value={"id": "z1", "name": "uglycat.cc"})
+            w.d, "_zone_of", return_value={"id": "z1", "name": "uglycat.cc"}
+        )
         self._zone_patch.start()
 
     def tearDown(self):
@@ -124,8 +133,9 @@ class StatusTest(unittest.TestCase):
             self.assertEqual(w.cmd_status(mock.Mock(), "h.example.com"), 0)
 
     def test_status_challenged(self):
-        err = urllib.error.HTTPError("https://h/", 403, "forbidden", {},
-                                     io.BytesIO(b"Just a moment..."))
+        err = urllib.error.HTTPError(
+            "https://h/", 403, "forbidden", {}, io.BytesIO(b"Just a moment...")
+        )
         with mock.patch.object(w.urllib.request, "urlopen", side_effect=err):
             self.assertEqual(w.cmd_status(mock.Mock(), "h.example.com"), 1)
 

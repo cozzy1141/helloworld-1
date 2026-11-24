@@ -62,8 +62,14 @@ LEASE_STOPPED = "stopped"
 LEASE_FAILED = "failed"
 LEASE_LOST = "lost"
 
-LEASE_STATUSES = (LEASE_STARTING, LEASE_ACTIVE, LEASE_STOPPING,
-                  LEASE_STOPPED, LEASE_FAILED, LEASE_LOST)
+LEASE_STATUSES = (
+    LEASE_STARTING,
+    LEASE_ACTIVE,
+    LEASE_STOPPING,
+    LEASE_STOPPED,
+    LEASE_FAILED,
+    LEASE_LOST,
+)
 #: 这些状态仍然占着账号的 runtime 槽位，GPU 调度必须把它们视为 holding。
 HOLDING_STATUSES = frozenset({LEASE_STARTING, LEASE_ACTIVE, LEASE_STOPPING})
 TERMINAL_STATUSES = frozenset({LEASE_STOPPED, LEASE_FAILED, LEASE_LOST})
@@ -90,7 +96,8 @@ PROBE_DEGRADED_AT = config.probe_degraded_at()
 if PROBE_DEGRADED_AT > PROBE_FAIL_LIMIT:
     raise ValueError(
         "COLAB_LEASE_PROBE_DEGRADED_AT 不能大于 COLAB_LEASE_PROBE_FAIL_LIMIT："
-        f"{PROBE_DEGRADED_AT} > {PROBE_FAIL_LIMIT}")
+        f"{PROBE_DEGRADED_AT} > {PROBE_FAIL_LIMIT}"
+    )
 #: 到期前主动轮换：剩余时间低于 ROTATE_BEFORE_S 时标记 rotation=scheduled；
 #: 低于 ROTATE_GRACE_S 时停旧建新（单 runtime 槽位，无法双租约并行）。
 ROTATE_BEFORE_S = 1800
@@ -98,8 +105,13 @@ ROTATE_GRACE_S = 300
 #: 三档：新租约就绪后从执行端同步工作目录（执行端才是最新的；控制面滞后）。
 #: 只同步这几个路径，不含 node_modules。
 WORKSPACE_EXEC_HOST = "8.219.203.228"
-WORKSPACE_PATHS = ("newapi/src", "newapi/tests", "newapi/reports",
-                   "newapi/package.json", "newapi/DESIGN.md")
+WORKSPACE_PATHS = (
+    "newapi/src",
+    "newapi/tests",
+    "newapi/reports",
+    "newapi/package.json",
+    "newapi/DESIGN.md",
+)
 WORKSPACE_CHUNK_CHARS = 131072  # base64 分片，每片 128KB
 WORKSPACE_SYNC_TIMEOUT_S = 300
 MAX_ERROR_CHARS = 500
@@ -153,8 +165,7 @@ NPM_PACKAGE_RE = re.compile(r"^(@[A-Za-z0-9_.-]+/)?[A-Za-z0-9_.-]+(@[0-9][0-9A-Z
 def validate_lease_name(name: str) -> str:
     """校验租约名；非法时 raise ValueError。"""
     if not isinstance(name, str) or not LEASE_NAME_RE.fullmatch(name):
-        raise ValueError(
-            f"invalid lease name {name!r}: only [A-Za-z0-9_.-] allowed")
+        raise ValueError(f"invalid lease name {name!r}: only [A-Za-z0-9_.-] allowed")
     return name
 
 
@@ -175,7 +186,7 @@ class LeaseConfig:
         validate_lease_name(self.name)
         validate_npm_package(self.pi_package)
 
-    accelerator: str = DEFAULT_ACCELERATOR       # allocate_runtime 的第二个参数
+    accelerator: str = DEFAULT_ACCELERATOR  # allocate_runtime 的第二个参数
     display_accelerator: str = DEFAULT_DISPLAY_ACCELERATOR
     name: str = DEFAULT_NAME
     relay_url: str = DEFAULT_RELAY_URL
@@ -247,14 +258,16 @@ class LeaseConfig:
 
 # —— 默认远端依赖（真实现，测试全部替换）——
 
+
 def _runtime():
     from mcp_server_colab_exec import colab_runtime as cr
 
     return cr
 
 
-def default_allocate(token: str, accelerator: str,
-                     notebook_hash: str | None = None) -> dict[str, Any]:
+def default_allocate(
+    token: str, accelerator: str, notebook_hash: str | None = None
+) -> dict[str, Any]:
     cr = _runtime()
     if not notebook_hash:
         return cr.allocate_runtime(token, accelerator)
@@ -282,9 +295,11 @@ class _RefreshingKeepalive:
     返回对象兼容 threading.Event 的 set()/is_set() 接口。
     """
 
-    def __init__(self, token_for: Callable[[str], str], account: str,
-                 endpoint: str, initial_token: str = ""):
+    def __init__(
+        self, token_for: Callable[[str], str], account: str, endpoint: str, initial_token: str = ""
+    ):
         import threading as _t
+
         self._event = _t.Event()
         self._token_for = token_for
         self._account = account
@@ -297,12 +312,17 @@ class _RefreshingKeepalive:
     def _run(self) -> None:
         import requests
         from mcp_server_colab_exec import colab_runtime as cr
+
         while not self._event.is_set():
             try:
                 tok = self._token_for(self._account) or self._initial
                 headers = cr._colab_headers(tok, {"X-Colab-Tunnel": "Google"})
-                r = requests.get(f"{cr.COLAB_API}/tun/m/{self._endpoint}/keep-alive/",
-                                 headers=headers, params={"authuser": "0"}, timeout=15)
+                r = requests.get(
+                    f"{cr.COLAB_API}/tun/m/{self._endpoint}/keep-alive/",
+                    headers=headers,
+                    params={"authuser": "0"},
+                    timeout=15,
+                )
                 self._last_status = r.status_code
             except Exception:  # noqa: BLE001 - keepalive 失败不该杀掉租约线程
                 pass
@@ -315,8 +335,9 @@ class _RefreshingKeepalive:
         return self._event.is_set()
 
 
-def refreshing_start_keepalive(token_for: Callable[[str], str], account: str,
-                               endpoint: str) -> _RefreshingKeepalive:
+def refreshing_start_keepalive(
+    token_for: Callable[[str], str], account: str, endpoint: str
+) -> _RefreshingKeepalive:
     return _RefreshingKeepalive(token_for, account, endpoint)
 
 
@@ -324,12 +345,25 @@ def default_create_session(proxy_url: str, proxy_token: str) -> str:
     return _runtime().create_session(proxy_url, proxy_token)
 
 
-def default_execute_code(proxy_url: str, proxy_token: str, kernel_id: str,
-                         code: str, *, timeout: int, access_token: str,
-                         endpoint: str) -> tuple[str, str, int]:
+def default_execute_code(
+    proxy_url: str,
+    proxy_token: str,
+    kernel_id: str,
+    code: str,
+    *,
+    timeout: int,
+    access_token: str,
+    endpoint: str,
+) -> tuple[str, str, int]:
     return _runtime().execute_code(
-        proxy_url, proxy_token, kernel_id, code,
-        timeout=timeout, access_token=access_token, endpoint=endpoint)
+        proxy_url,
+        proxy_token,
+        kernel_id,
+        code,
+        timeout=timeout,
+        access_token=access_token,
+        endpoint=endpoint,
+    )
 
 
 def default_unassign(token: str, endpoint: str) -> Any:
@@ -342,14 +376,29 @@ def default_workspace_fetch(exec_host: str = WORKSPACE_EXEC_HOST) -> bytes:
     执行端容器里的 /work/newapi 才是最新的；控制面滞后，不能当源。
     只取 WORKSPACE_PATHS 点名的路径，不含 node_modules。
     """
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
-           f"root@{exec_host}", "docker", "exec", "bridge-executor", "tar",
-           "-czf", "-", "-C", "/work", *WORKSPACE_PATHS]
+    cmd = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=no",
+        f"root@{exec_host}",
+        "docker",
+        "exec",
+        "bridge-executor",
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        "/work",
+        *WORKSPACE_PATHS,
+    ]
     r = subprocess.run(cmd, capture_output=True, timeout=WORKSPACE_SYNC_TIMEOUT_S)
     if r.returncode != 0:
         raise RuntimeError(
             f"workspace fetch failed rc={r.returncode} "
-            f"{(r.stderr or b'')[-200:].decode('utf-8', 'replace')}")
+            f"{(r.stderr or b'')[-200:].decode('utf-8', 'replace')}"
+        )
     if not r.stdout:
         raise RuntimeError("workspace fetch returned empty tarball")
     return r.stdout
@@ -380,8 +429,13 @@ def _lost_reason_from(exc: Exception) -> str:
     if "bridge serve 不在了" in msg:
         return "serve_unresponsive"
     name = type(exc).__name__
-    if name in ("ConnectionError", "TimeoutError", "ConnectTimeout",
-                "ReadTimeout", "ConnectionResetError"):
+    if name in (
+        "ConnectionError",
+        "TimeoutError",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "ConnectionResetError",
+    ):
         return "colab_api_error:" + name
     return "recover_failed:" + name
 
@@ -407,9 +461,13 @@ def load_artifacts(path: str = "") -> dict[str, Any]:
     清单本身不含秘密，只描述“从哪下载、期望 sha256、装到哪”。下载失败不应
     让整个 lease 失败：bridge/pi 仍然可用，只是 ACP adapter 暂时不可用。
     """
-    empty = {"version": 1, "cache_dir": DEFAULT_ARTIFACT_CACHE,
-             "manifest_path": DEFAULT_ARTIFACT_MANIFEST,
-             "artifacts": [], "links": []}
+    empty = {
+        "version": 1,
+        "cache_dir": DEFAULT_ARTIFACT_CACHE,
+        "manifest_path": DEFAULT_ARTIFACT_MANIFEST,
+        "artifacts": [],
+        "links": [],
+    }
     try:
         doc = json.loads(Path(path or default_artifacts_path()).read_text())
     except (OSError, ValueError):
@@ -417,15 +475,17 @@ def load_artifacts(path: str = "") -> dict[str, Any]:
     if not isinstance(doc, dict):
         return empty
     out = dict(empty)
-    out.update({k: doc[k] for k in ("version", "cache_dir", "manifest_path")
-                if k in doc})
+    out.update({k: doc[k] for k in ("version", "cache_dir", "manifest_path") if k in doc})
     rows = doc.get("artifacts")
     if isinstance(rows, list):
         out["artifacts"] = [r for r in rows if isinstance(r, dict) and r.get("name")]
     links = doc.get("links")
     if isinstance(links, list):
-        out["links"] = [link for link in links
-                        if isinstance(link, dict) and link.get("path") and link.get("target")]
+        out["links"] = [
+            link
+            for link in links
+            if isinstance(link, dict) and link.get("path") and link.get("target")
+        ]
     return out
 
 
@@ -450,46 +510,56 @@ def _render(template: str, values: dict[str, Any]) -> str:
     return out
 
 
-def build_bootstrap(cfg: LeaseConfig, relay_token: str, lease_id: str = "",
-                    expires_at: float | None = None) -> str:
+def build_bootstrap(
+    cfg: LeaseConfig, relay_token: str, lease_id: str = "", expires_at: float | None = None
+) -> str:
     """生成 Colab 侧执行的 Python。**只在内存里存在，不落 state/日志。**
 
     ``relay_token`` 是 bridge relay 的共享密钥（与 relay 的 RELAY_TOKEN 一致），
     不是 Colab 账号的 OAuth token。账号 token 只用于 allocate/execute API。
     """
-    manifest = (load_artifacts(cfg.artifacts_path) if cfg.artifacts_enabled
-                else {"cache_dir": DEFAULT_ARTIFACT_CACHE,
-                      "manifest_path": DEFAULT_ARTIFACT_MANIFEST,
-                      "artifacts": [], "links": []})
-    return _render(_BOOTSTRAP_TEMPLATE, {
-        "BRIDGE_URL": cfg.bridge_url,
-        "BRIDGE_SHA": cfg.bridge_sha256,
-        "BRIDGE_BIN": cfg.bridge_install_path,
-        "RELAY": cfg.relay_url,
-        "NAME": cfg.name,
-        "ROOTS": cfg.roots,
-        "MAX_JOBS": cfg.max_jobs,
-        "MAX_SESSIONS": cfg.max_sessions,
-        "SESSION_MEM_MB": cfg.session_mem_mb,
-        "SESSION_IDLE": cfg.session_idle,
-        "TIMEOUT": cfg.timeout,
-        "DETACH_GRACE": cfg.detach_grace,
-        "LOG": cfg.log_path,
-        "PIDFILE": cfg.pid_path,
-        "RELAY_TOKEN": relay_token,
-        "PI_PACKAGE": cfg.pi_package,
-        "PI_ENABLED": bool(cfg.pi_enabled),
-        "PI_VERSION": _pi_version_from_package(cfg.pi_package),
-        "ARTIFACT_CACHE": manifest["cache_dir"],
-        "ARTIFACT_MANIFEST": manifest["manifest_path"],
-        "ARTIFACTS": manifest["artifacts"],
-        "LINKS": manifest.get("links") or [],
-        "REAP_ENFORCE": bool(cfg.reap_enforce),
-        "REAP_MIN_AGE": int(cfg.reap_min_age_s),
-        "RUNTIME_ID": lease_id,
-        "LEASE_EXPIRES": int(expires_at or 0),
-        "ACCELERATOR": cfg.display_accelerator,
-    })
+    manifest = (
+        load_artifacts(cfg.artifacts_path)
+        if cfg.artifacts_enabled
+        else {
+            "cache_dir": DEFAULT_ARTIFACT_CACHE,
+            "manifest_path": DEFAULT_ARTIFACT_MANIFEST,
+            "artifacts": [],
+            "links": [],
+        }
+    )
+    return _render(
+        _BOOTSTRAP_TEMPLATE,
+        {
+            "BRIDGE_URL": cfg.bridge_url,
+            "BRIDGE_SHA": cfg.bridge_sha256,
+            "BRIDGE_BIN": cfg.bridge_install_path,
+            "RELAY": cfg.relay_url,
+            "NAME": cfg.name,
+            "ROOTS": cfg.roots,
+            "MAX_JOBS": cfg.max_jobs,
+            "MAX_SESSIONS": cfg.max_sessions,
+            "SESSION_MEM_MB": cfg.session_mem_mb,
+            "SESSION_IDLE": cfg.session_idle,
+            "TIMEOUT": cfg.timeout,
+            "DETACH_GRACE": cfg.detach_grace,
+            "LOG": cfg.log_path,
+            "PIDFILE": cfg.pid_path,
+            "RELAY_TOKEN": relay_token,
+            "PI_PACKAGE": cfg.pi_package,
+            "PI_ENABLED": bool(cfg.pi_enabled),
+            "PI_VERSION": _pi_version_from_package(cfg.pi_package),
+            "ARTIFACT_CACHE": manifest["cache_dir"],
+            "ARTIFACT_MANIFEST": manifest["manifest_path"],
+            "ARTIFACTS": manifest["artifacts"],
+            "LINKS": manifest.get("links") or [],
+            "REAP_ENFORCE": bool(cfg.reap_enforce),
+            "REAP_MIN_AGE": int(cfg.reap_min_age_s),
+            "RUNTIME_ID": lease_id,
+            "LEASE_EXPIRES": int(expires_at or 0),
+            "ACCELERATOR": cfg.display_accelerator,
+        },
+    )
 
 
 def build_kill_script(cfg: LeaseConfig) -> str:
@@ -501,6 +571,7 @@ def build_probe_script(cfg: LeaseConfig) -> str:
 
 
 # —— 租约管理器 ——
+
 
 class LeaseManager:
     """状态机 + 持久化 + 后台线程。所有远端副作用都可注入。"""
@@ -531,9 +602,9 @@ class LeaseManager:
         self.create_session = create_session or default_create_session
         self.execute_code = execute_code or default_execute_code
         self.unassign = unassign or default_unassign
-        self.workspace_fetch = (
-            workspace_fetch
-            or (lambda: default_workspace_fetch(self.cfg.workspace_exec_host)))
+        self.workspace_fetch = workspace_fetch or (
+            lambda: default_workspace_fetch(self.cfg.workspace_exec_host)
+        )
         self.now = now or time.time
         self._lock = threading.RLock()
         self._live: dict[str, dict[str, Any]] = {}
@@ -559,8 +630,11 @@ class LeaseManager:
         return rec
 
     def holding_slugs(self) -> set[str]:
-        return {r["account"] for r in self.store.leases()
-                if r.get("status") in HOLDING_STATUSES and r.get("account")}
+        return {
+            r["account"]
+            for r in self.store.leases()
+            if r.get("status") in HOLDING_STATUSES and r.get("account")
+        }
 
     def _nbh(self, account: str) -> str:
         return notebook_hash_for(account, self.cfg.name)
@@ -574,8 +648,7 @@ class LeaseManager:
     # —— 线程 ——
 
     def _spawn(self, target: Callable[..., Any], *args: Any) -> threading.Thread:
-        t = threading.Thread(target=target, args=args, daemon=True,
-                             name=f"lease-{target.__name__}")
+        t = threading.Thread(target=target, args=args, daemon=True, name=f"lease-{target.__name__}")
         with self._lock:
             self._threads.add(t)
         t.start()
@@ -603,20 +676,28 @@ class LeaseManager:
         with self._lock:
             return self._cancel.get(lease_id)
 
-    def _kill_remote(self, proxy_url: str, proxy_token: str, kernel_id: str,
-                     token: str, endpoint: str) -> None:
+    def _kill_remote(
+        self, proxy_url: str, proxy_token: str, kernel_id: str, token: str, endpoint: str
+    ) -> None:
         """取消竞态兜底：bootstrap 已经拉起远端 serve 时，stop 可能已经错过了它。"""
         if not kernel_id:
             return
         try:
-            self.execute_code(proxy_url, proxy_token, kernel_id,
-                              build_kill_script(self.cfg), timeout=60,
-                              access_token=token, endpoint=endpoint)
+            self.execute_code(
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                build_kill_script(self.cfg),
+                timeout=60,
+                access_token=token,
+                endpoint=endpoint,
+            )
         except Exception:  # noqa: BLE001 — 清理失败只影响远端进程，不能改租约状态
             pass
 
-    def _abort_bootstrap(self, lease_id: str, keepalive: Any, token: str,
-                         endpoint: str, *, unassign_runtime: bool) -> None:
+    def _abort_bootstrap(
+        self, lease_id: str, keepalive: Any, token: str, endpoint: str, *, unassign_runtime: bool
+    ) -> None:
         """bootstrap 发现自己被取消后的收尾：停续命、清 live、按需释放 runtime。"""
         if keepalive is not None:
             try:
@@ -644,32 +725,34 @@ class LeaseManager:
         backend = str(getattr(self.cfg, "state_backend", "") or self.cfg.name)
         rows = []
         for rec in self.store.leases():
-            rows.append({
-                "backend": backend,
-                "account": rec.get("account") or "",
-                "id": rec.get("id") or "",
-                "status": rec.get("status") or "",
-                "accelerator": rec.get("accelerator") or "",
-                # degraded 是独立布尔字段（不是 status 值）：bridge 看到它只停
-                # 接新会话，不影响已有会话接续；status 仍为 active 才能继续探活。
-                "degraded": bool(rec.get("degraded")),
-                "rotation": rec.get("rotation") or "",
-                "rotated_from": rec.get("rotated_from") or "",
-                "rotated_from_endpoint": rec.get("rotated_from_endpoint") or "",
-                "probe_failures": int(rec.get("probe_failures") or 0),
-                "last_probe_at": int(rec.get("last_probe_at") or 0),
-                "last_error": (rec.get("error") or "")[:MAX_ERROR_CHARS],
-                "lost_reason": rec.get("lost_reason") or "",
-                "endpoint": rec.get("endpoint") or "",
-                # bridge 侧按 int64 解析（docs/LEASE-ROTATION.md §7.1）；浮点
-                # 时间戳会让 Go 的 encoding/json 直接拒绝整个文件。
-                "expires_at": int(rec.get("expires_at") or 0),
-                "started": int(rec.get("started") or 0),
-                "updated": int(rec.get("updated") or 0),
-                "role": rec.get("role") or "",
-                "draining": bool(rec.get("draining")),
-                "unassigned": bool(rec.get("unassigned")),
-            })
+            rows.append(
+                {
+                    "backend": backend,
+                    "account": rec.get("account") or "",
+                    "id": rec.get("id") or "",
+                    "status": rec.get("status") or "",
+                    "accelerator": rec.get("accelerator") or "",
+                    # degraded 是独立布尔字段（不是 status 值）：bridge 看到它只停
+                    # 接新会话，不影响已有会话接续；status 仍为 active 才能继续探活。
+                    "degraded": bool(rec.get("degraded")),
+                    "rotation": rec.get("rotation") or "",
+                    "rotated_from": rec.get("rotated_from") or "",
+                    "rotated_from_endpoint": rec.get("rotated_from_endpoint") or "",
+                    "probe_failures": int(rec.get("probe_failures") or 0),
+                    "last_probe_at": int(rec.get("last_probe_at") or 0),
+                    "last_error": (rec.get("error") or "")[:MAX_ERROR_CHARS],
+                    "lost_reason": rec.get("lost_reason") or "",
+                    "endpoint": rec.get("endpoint") or "",
+                    # bridge 侧按 int64 解析（docs/LEASE-ROTATION.md §7.1）；浮点
+                    # 时间戳会让 Go 的 encoding/json 直接拒绝整个文件。
+                    "expires_at": int(rec.get("expires_at") or 0),
+                    "started": int(rec.get("started") or 0),
+                    "updated": int(rec.get("updated") or 0),
+                    "role": rec.get("role") or "",
+                    "draining": bool(rec.get("draining")),
+                    "unassigned": bool(rec.get("unassigned")),
+                }
+            )
         doc = {"version": 1, "updated": int(self.now()), "leases": rows}
         # _publish 会被 bootstrap / stop / probe 多个线程同时调用；共用
         # pid-only 临时文件会让两次写互相截断，最终 replace 一份半截 JSON。
@@ -678,13 +761,11 @@ class LeaseManager:
                 target = Path(path).expanduser()
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.chmod(target.parent, 0o700)
-                tmp = target.with_name(
-                    f".{target.name}.tmp{os.getpid()}-{threading.get_ident()}")
+                tmp = target.with_name(f".{target.name}.tmp{os.getpid()}-{threading.get_ident()}")
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 try:
                     with os.fdopen(fd, "w") as f:
-                        json.dump(doc, f, ensure_ascii=False, indent=2,
-                                  allow_nan=False)
+                        json.dump(doc, f, ensure_ascii=False, indent=2, allow_nan=False)
                         f.flush()
                         os.fsync(f.fileno())
                     os.replace(tmp, target)
@@ -700,15 +781,18 @@ class LeaseManager:
 
     # —— 创建 ——
 
-    def create(self, account: str, *, ttl_s: float | None = None,
-               async_: bool = True) -> dict[str, Any]:
+    def create(
+        self, account: str, *, ttl_s: float | None = None, async_: bool = True
+    ) -> dict[str, Any]:
         account = (account or "").strip()
         if not account:
             raise LeaseError("必须指定账号", "invalid_account")
         if not self.relay_token:
             raise LeaseError(
                 "未配置执行端 relay token（admin --relay-token-file，"
-                "必须与 relay 的 RELAY_TOKEN 一致）", "relay_token_missing")
+                "必须与 relay 的 RELAY_TOKEN 一致）",
+                "relay_token_missing",
+            )
         ttl = self.cfg.ttl_s if ttl_s is None else ttl_s
         if ttl is not None:
             ttl = float(ttl)
@@ -766,8 +850,9 @@ class LeaseManager:
             self._bootstrap(lease_id, account)
         return self.get(lease_id)
 
-    def ensure(self, account: str, *, ttl_s: float | None = None,
-               async_: bool = True) -> tuple[dict[str, Any], bool]:
+    def ensure(
+        self, account: str, *, ttl_s: float | None = None, async_: bool = True
+    ) -> tuple[dict[str, Any], bool]:
         """幂等创建：已有 starting/active 租约直接复用，返回 (rec, created)。
 
         用于「提交任务前确保执行端在线」：cron/keepalive 可以反复调用，
@@ -782,8 +867,8 @@ class LeaseManager:
             if existing.get("status") in (LEASE_STARTING, LEASE_ACTIVE):
                 return existing, False
             raise LeaseConflict(
-                f"账号 {account} 的租约正在 {existing.get('status')}，不能重建",
-                "lease_conflict")
+                f"账号 {account} 的租约正在 {existing.get('status')}，不能重建", "lease_conflict"
+            )
         try:
             return self.create(account, ttl_s=ttl_s, async_=async_), True
         except LeaseConflict:
@@ -810,35 +895,52 @@ class LeaseManager:
         live = dict(self._live.get(lease_id) or {})
         kernel_id = live.get("kernel_id") or ""
         if not kernel_id:
-            logger.warning("workspace_sync_skip lease_id=%s reason=no-kernel",
-                           lease_id)
+            logger.warning("workspace_sync_skip lease_id=%s reason=no-kernel", lease_id)
             return False
         try:
             blob = self.workspace_fetch()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("workspace_sync_failed lease_id=%s stage=fetch error=%s",
-                           lease_id, type(exc).__name__)
+            logger.warning(
+                "workspace_sync_failed lease_id=%s stage=fetch error=%s",
+                lease_id,
+                type(exc).__name__,
+            )
             return False
         b64 = base64.b64encode(blob).decode("ascii")
-        chunk = int(getattr(self.cfg, "workspace_chunk_chars", WORKSPACE_CHUNK_CHARS)
-                    or WORKSPACE_CHUNK_CHARS)
+        chunk = int(
+            getattr(self.cfg, "workspace_chunk_chars", WORKSPACE_CHUNK_CHARS)
+            or WORKSPACE_CHUNK_CHARS
+        )
         proxy_url = live.get("proxy_url") or ""
         proxy_token = live.get("proxy_token") or ""
         token = live.get("token") or ""
         endpoint = live.get("endpoint") or ""
         try:
             self.execute_code(
-                proxy_url, proxy_token, kernel_id,
+                proxy_url,
+                proxy_token,
+                kernel_id,
                 "open('/tmp/newapi-sync.tar.gz.b64','w').close()\n"
                 "print('__WORKSPACE_SYNC__ init')",
-                timeout=60, access_token=token, endpoint=endpoint)
+                timeout=60,
+                access_token=token,
+                endpoint=endpoint,
+            )
             for i in range(0, len(b64), chunk):
-                part = b64[i:i + chunk]
-                code = (f"open('/tmp/newapi-sync.tar.gz.b64','a').write({part!r})\n"
-                        f"print('__WORKSPACE_SYNC__ chunk {i // chunk}')")
+                part = b64[i : i + chunk]
+                code = (
+                    f"open('/tmp/newapi-sync.tar.gz.b64','a').write({part!r})\n"
+                    f"print('__WORKSPACE_SYNC__ chunk {i // chunk}')"
+                )
                 _o, _e, rc = self.execute_code(
-                    proxy_url, proxy_token, kernel_id, code,
-                    timeout=120, access_token=token, endpoint=endpoint)
+                    proxy_url,
+                    proxy_token,
+                    kernel_id,
+                    code,
+                    timeout=120,
+                    access_token=token,
+                    endpoint=endpoint,
+                )
                 if rc != 0:
                     raise RuntimeError(f"chunk {i // chunk} rc={rc}")
             done_code = (
@@ -853,19 +955,32 @@ class LeaseManager:
                 "import os\n"
                 "os.unlink('/tmp/newapi-sync.tar.gz.b64')\n"
                 "os.unlink('/tmp/newapi-sync.tar.gz')\n"
-                "print('__WORKSPACE_SYNC__ ok')\n")
+                "print('__WORKSPACE_SYNC__ ok')\n"
+            )
             stdout, stderr, rc = self.execute_code(
-                proxy_url, proxy_token, kernel_id, done_code,
-                timeout=120, access_token=token, endpoint=endpoint)
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                done_code,
+                timeout=120,
+                access_token=token,
+                endpoint=endpoint,
+            )
             if rc != 0:
-                raise RuntimeError(
-                    f"extract rc={rc} {(stderr or stdout or '')[-200:]}")
-            logger.info("workspace_synced lease_id=%s bytes=%d chunks=%d",
-                        lease_id, len(blob), (len(b64) + chunk - 1) // chunk)
+                raise RuntimeError(f"extract rc={rc} {(stderr or stdout or '')[-200:]}")
+            logger.info(
+                "workspace_synced lease_id=%s bytes=%d chunks=%d",
+                lease_id,
+                len(blob),
+                (len(b64) + chunk - 1) // chunk,
+            )
             return True
         except Exception as exc:  # noqa: BLE001
-            logger.warning("workspace_sync_failed lease_id=%s stage=upload error=%s",
-                           lease_id, type(exc).__name__)
+            logger.warning(
+                "workspace_sync_failed lease_id=%s stage=upload error=%s",
+                lease_id,
+                type(exc).__name__,
+            )
             return False
 
     def _sync_workspace_worker(self, lease_id: str) -> None:
@@ -887,8 +1002,9 @@ class LeaseManager:
             if rec is None or rec.get("status") != LEASE_STARTING:
                 return
             token = self.token_for(account)
-            assignment = self.allocate(token, self.cfg.accelerator,
-                                       notebook_hash=self._nbh(account))
+            assignment = self.allocate(
+                token, self.cfg.accelerator, notebook_hash=self._nbh(account)
+            )
             endpoint = assignment.get("endpoint") or ""
             if not endpoint:
                 raise RuntimeError("allocate_runtime 没有返回 endpoint")
@@ -897,15 +1013,17 @@ class LeaseManager:
             proxy_token = assignment.get("proxy_token") or ""
             with self._lock:
                 self._live[lease_id] = {
-                    "token": token, "endpoint": endpoint,
-                    "proxy_url": proxy_url, "proxy_token": proxy_token,
-                    "kernel_id": None, "keepalive": keepalive,
+                    "token": token,
+                    "endpoint": endpoint,
+                    "proxy_url": proxy_url,
+                    "proxy_token": proxy_token,
+                    "kernel_id": None,
+                    "keepalive": keepalive,
                 }
             # stop 可能发生在 allocate / create_session 之间：尽快让出，别再把
             # 一个用户已经取消的 runtime 引导起来。
             if cancel is not None and cancel.is_set():
-                self._abort_bootstrap(lease_id, keepalive, token, endpoint,
-                                      unassign_runtime=True)
+                self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=True)
                 return
             kernel_id = self.create_session(proxy_url, proxy_token)
             with self._lock:
@@ -913,29 +1031,39 @@ class LeaseManager:
                     self._live[lease_id]["kernel_id"] = kernel_id
             if cancel is not None and cancel.is_set():
                 # 远端 serve 还没启动；释放刚分配的 runtime，避免孤儿。
-                self._abort_bootstrap(lease_id, keepalive, token, endpoint,
-                                      unassign_runtime=True)
+                self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=True)
                 return
-            code = build_bootstrap(self.cfg, self.relay_token, lease_id=lease_id,
-                                   expires_at=rec.get("expires_at"))
+            code = build_bootstrap(
+                self.cfg, self.relay_token, lease_id=lease_id, expires_at=rec.get("expires_at")
+            )
             stdout, stderr, rc = self.execute_code(
-                proxy_url, proxy_token, kernel_id, code,
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                code,
                 timeout=self.cfg.bootstrap_timeout_s,
-                access_token=token, endpoint=endpoint)
+                access_token=token,
+                endpoint=endpoint,
+            )
             if cancel is not None and cancel.is_set():
                 self._kill_remote(proxy_url, proxy_token, kernel_id, token, endpoint)
-                self._abort_bootstrap(lease_id, keepalive, token, endpoint,
-                                      unassign_runtime=False)
+                self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=False)
                 return
             if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
-                raise RuntimeError("bootstrap 失败：" + _redact(
-                    (stderr or stdout or "")[-MAX_ERROR_CHARS:], token, self.relay_token))
+                raise RuntimeError(
+                    "bootstrap 失败："
+                    + _redact((stderr or stdout or "")[-MAX_ERROR_CHARS:], token, self.relay_token)
+                )
             now = self.now()
             # compare-and-set：stop 若已把状态改成 stopping/stopped，这里必须失败，
             # 不能把租约“复活”成 active。远端 serve 已经起来，补一刀 kill。
             updated = self._update_if(
-                lease_id, LEASE_STARTING,
-                status=LEASE_ACTIVE, endpoint=endpoint, updated=now, started=now,
+                lease_id,
+                LEASE_STARTING,
+                status=LEASE_ACTIVE,
+                endpoint=endpoint,
+                updated=now,
+                started=now,
                 pid=_marker(stdout or "", "__BRIDGE_PID__"),
                 node_version=_marker(stdout or "", "__BRIDGE_NODE__"),
                 pi_version=_marker(stdout or "", "__BRIDGE_PI__"),
@@ -943,8 +1071,7 @@ class LeaseManager:
             )
             if updated is None:
                 self._kill_remote(proxy_url, proxy_token, kernel_id, token, endpoint)
-                self._abort_bootstrap(lease_id, keepalive, token, endpoint,
-                                      unassign_runtime=False)
+                self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=False)
                 return
             # 新租约就绪：后台同步工作目录（不阻塞，失败不影响租约）。
             if self.cfg.sync_workspace:
@@ -959,21 +1086,32 @@ class LeaseManager:
                 self._live.pop(lease_id, None)
             # 只有仍处于 starting 才记 failed；已被 stop 接管的租约由 stop 收尾。
             self._update_if(
-                lease_id, LEASE_STARTING, status=LEASE_FAILED, finished=self.now(),
-                updated=self.now(), endpoint=endpoint or None,
-                error=_redact(f"{type(exc).__name__}: {exc}", token, self.relay_token))
+                lease_id,
+                LEASE_STARTING,
+                status=LEASE_FAILED,
+                finished=self.now(),
+                updated=self.now(),
+                endpoint=endpoint or None,
+                error=_redact(f"{type(exc).__name__}: {exc}", token, self.relay_token),
+            )
         finally:
             self._forget(threading.current_thread())
 
     # —— 停止 ——
 
-    def stop(self, lease_id: str, *, force_unassign: bool = False,
-             reason: str = "manual", async_: bool = True) -> dict[str, Any]:
+    def stop(
+        self,
+        lease_id: str,
+        *,
+        force_unassign: bool = False,
+        reason: str = "manual",
+        async_: bool = True,
+    ) -> dict[str, Any]:
         rec = self.get(lease_id)
         if rec.get("status") in TERMINAL_STATUSES:
             # failed/lost 租约没有 stop 可做，但 force_unassign 仍应生效：
             # 否则调用方以为释放了，实际留下一个孤儿 runtime。
-            if (force_unassign and rec.get("endpoint") and not rec.get("unassigned")):
+            if force_unassign and rec.get("endpoint") and not rec.get("unassigned"):
                 if async_:
                     self._spawn(self._release_terminal_worker, lease_id)
                 else:
@@ -984,8 +1122,10 @@ class LeaseManager:
         # 第一个 worker 很快跑完后把 _stopping 清掉，第二个若只看旧 rec 会再杀一次。
         with self._lock:
             cur = self.store.find_lease(lease_id) or rec
-            if (lease_id in self._stopping
-                    or cur.get("status") in (LEASE_STOPPING, *TERMINAL_STATUSES)):
+            if lease_id in self._stopping or cur.get("status") in (
+                LEASE_STOPPING,
+                *TERMINAL_STATUSES,
+            ):
                 return self.get(lease_id)
             self._stopping.add(lease_id)
             cancel = self._cancel.get(lease_id)
@@ -993,8 +1133,12 @@ class LeaseManager:
                 cancel.set()
         try:
             self._update(
-                lease_id, status=LEASE_STOPPING, reason=reason,
-                updated=self.now(), force_unassign=bool(force_unassign))
+                lease_id,
+                status=LEASE_STOPPING,
+                reason=reason,
+                updated=self.now(),
+                force_unassign=bool(force_unassign),
+            )
         except Exception:
             with self._lock:
                 self._stopping.discard(lease_id)
@@ -1014,11 +1158,13 @@ class LeaseManager:
         try:
             token = self.token_for(rec.get("account") or "")
             self.unassign(token, rec.get("endpoint") or "")
-            self._update(lease_id, unassigned=True, released_at=self.now(),
-                         updated=self.now())
+            self._update(lease_id, unassigned=True, released_at=self.now(), updated=self.now())
         except Exception as exc:  # noqa: BLE001
-            self._update(lease_id, release_error=_redact(
-                f"{type(exc).__name__}: {exc}", token), updated=self.now())
+            self._update(
+                lease_id,
+                release_error=_redact(f"{type(exc).__name__}: {exc}", token),
+                updated=self.now(),
+            )
 
     def _release_terminal_worker(self, lease_id: str) -> None:
         try:
@@ -1042,30 +1188,41 @@ class LeaseManager:
             endpoint = live.get("endpoint") or rec.get("endpoint") or ""
             try:
                 if not live:
-                    assignment = self.allocate(token, self.cfg.accelerator,
-                                               notebook_hash=self._nbh(account))
+                    assignment = self.allocate(
+                        token, self.cfg.accelerator, notebook_hash=self._nbh(account)
+                    )
                     endpoint = assignment.get("endpoint") or endpoint
                     if rec.get("endpoint") and endpoint and endpoint != rec.get("endpoint"):
                         # allocate 给了一个新 runtime；它不是我们要杀的那个，
                         # 记下来在 finally 里释放，否则会留一个孤儿 runtime。
                         fresh_endpoint = True
                         raise RuntimeError("账号上已经换成另一个 runtime，旧执行端不可达")
-                    live = {"proxy_url": assignment.get("proxy_url") or "",
-                            "proxy_token": assignment.get("proxy_token") or "",
-                            "kernel_id": None, "keepalive": None,
-                            "endpoint": endpoint, "token": token}
+                    live = {
+                        "proxy_url": assignment.get("proxy_url") or "",
+                        "proxy_token": assignment.get("proxy_token") or "",
+                        "kernel_id": None,
+                        "keepalive": None,
+                        "endpoint": endpoint,
+                        "token": token,
+                    }
                 if not live.get("kernel_id"):
                     live["kernel_id"] = self.create_session(
-                        live.get("proxy_url") or "", live.get("proxy_token") or "")
+                        live.get("proxy_url") or "", live.get("proxy_token") or ""
+                    )
                 code = build_kill_script(self.cfg)
                 stdout, stderr, rc = self.execute_code(
-                    live.get("proxy_url") or "", live.get("proxy_token") or "",
-                    live.get("kernel_id") or "", code, timeout=60,
-                    access_token=token, endpoint=endpoint)
+                    live.get("proxy_url") or "",
+                    live.get("proxy_token") or "",
+                    live.get("kernel_id") or "",
+                    code,
+                    timeout=60,
+                    access_token=token,
+                    endpoint=endpoint,
+                )
                 if rc != 0:
                     raise RuntimeError(
-                        f"kill script rc={rc} "
-                        f"{_redact((stderr or stdout or '')[-200:], token)}")
+                        f"kill script rc={rc} " f"{_redact((stderr or stdout or '')[-200:], token)}"
+                    )
             except Exception as exc:  # noqa: BLE001 — 远端进程杀不掉不阻塞状态收尾
                 cleanup_error = _redact(f"{type(exc).__name__}: {exc}", token)
             keepalive = live.get("keepalive")
@@ -1078,17 +1235,26 @@ class LeaseManager:
                 try:
                     self.unassign(token, endpoint)
                 except Exception as exc:  # noqa: BLE001
-                    cleanup_error = (cleanup_error + "；" if cleanup_error else "") + \
-                        _redact(f"unassign: {type(exc).__name__}: {exc}", token)
+                    cleanup_error = (cleanup_error + "；" if cleanup_error else "") + _redact(
+                        f"unassign: {type(exc).__name__}: {exc}", token
+                    )
             self._update(
-                lease_id, status=LEASE_STOPPED, finished=self.now(),
-                updated=self.now(), endpoint=endpoint or rec.get("endpoint"),
-                error=cleanup_error, cleanup_error=cleanup_error)
+                lease_id,
+                status=LEASE_STOPPED,
+                finished=self.now(),
+                updated=self.now(),
+                endpoint=endpoint or rec.get("endpoint"),
+                error=cleanup_error,
+                cleanup_error=cleanup_error,
+            )
         except Exception as exc:  # noqa: BLE001
             self._update(
-                lease_id, status=LEASE_STOPPED, finished=self.now(),
+                lease_id,
+                status=LEASE_STOPPED,
+                finished=self.now(),
                 updated=self.now(),
-                error=_redact(f"{type(exc).__name__}: {exc}", token))
+                error=_redact(f"{type(exc).__name__}: {exc}", token),
+            )
         finally:
             with self._lock:
                 self._live.pop(lease_id, None)
@@ -1107,8 +1273,9 @@ class LeaseManager:
         """
         self._stop.clear()
         if not (self._monitor and self._monitor.is_alive()):
-            self._monitor = threading.Thread(target=self._monitor_loop, daemon=True,
-                                             name="lease-monitor")
+            self._monitor = threading.Thread(
+                target=self._monitor_loop, daemon=True, name="lease-monitor"
+            )
             self._monitor.start()
         self._spawn(self._restore_all)
 
@@ -1140,15 +1307,17 @@ class LeaseManager:
                 self._stop_worker(rec["id"], bool(rec.get("force_unassign")), "restore")
             elif status == LEASE_STARTING:
                 self._update(
-                    rec["id"], status=LEASE_LOST, finished=self.now(),
+                    rec["id"],
+                    status=LEASE_LOST,
+                    finished=self.now(),
                     updated=self.now(),
                     lost_reason="restart_while_starting",
-                    error="admin 重启时租约仍在 starting，无法确认远端状态")
+                    error="admin 重启时租约仍在 starting，无法确认远端状态",
+                )
             elif status == LEASE_ACTIVE:
                 self._recover(rec)
 
-    def _recover(self, rec: dict[str, Any], *,
-                 lost_reason: str | None = None) -> None:
+    def _recover(self, rec: dict[str, Any], *, lost_reason: str | None = None) -> None:
         lease_id = rec["id"]
         token = ""
         keepalive = None
@@ -1166,8 +1335,9 @@ class LeaseManager:
             if cancel is not None and cancel.is_set():
                 return
             token = self.token_for(rec.get("account") or "")
-            assignment = self.allocate(token, self.cfg.accelerator,
-                                       notebook_hash=self._nbh(rec.get("account") or ""))
+            assignment = self.allocate(
+                token, self.cfg.accelerator, notebook_hash=self._nbh(rec.get("account") or "")
+            )
             endpoint = assignment.get("endpoint") or ""
             if not endpoint or (rec.get("endpoint") and endpoint != rec.get("endpoint")):
                 # allocate 新建了另一个 runtime；它不该被留下占槽位。
@@ -1178,8 +1348,14 @@ class LeaseManager:
             proxy_token = assignment.get("proxy_token") or ""
             kernel_id = self.create_session(proxy_url, proxy_token)
             stdout, stderr, rc = self.execute_code(
-                proxy_url, proxy_token, kernel_id, build_probe_script(self.cfg),
-                timeout=PROBE_TIMEOUT_S, access_token=token, endpoint=endpoint)
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                build_probe_script(self.cfg),
+                timeout=PROBE_TIMEOUT_S,
+                access_token=token,
+                endpoint=endpoint,
+            )
             alive = False
             if rc == 0:
                 raw = _marker(stdout or "", "__BRIDGE_PROBE__") or "{}"
@@ -1193,9 +1369,12 @@ class LeaseManager:
                 old = self._live.get(lease_id) or {}
                 old_keepalive = old.get("keepalive")
                 self._live[lease_id] = {
-                    "token": token, "endpoint": endpoint,
-                    "proxy_url": proxy_url, "proxy_token": proxy_token,
-                    "kernel_id": kernel_id, "keepalive": keepalive,
+                    "token": token,
+                    "endpoint": endpoint,
+                    "proxy_url": proxy_url,
+                    "proxy_token": proxy_token,
+                    "kernel_id": kernel_id,
+                    "keepalive": keepalive,
                 }
             # 旧 keepalive 不能继续给旧 runtime 续命（probe 恢复会走到这里）。
             if old_keepalive is not None and old_keepalive is not keepalive:
@@ -1204,10 +1383,18 @@ class LeaseManager:
                 except Exception:  # noqa: BLE001
                     pass
             updated = self._update_if(
-                lease_id, LEASE_ACTIVE, status=LEASE_ACTIVE, endpoint=endpoint,
-                updated=self.now(), last_probe_at=self.now(),
-                probe_failures=0, degraded=False, recovered=True, error=None,
-                lost_reason=None)
+                lease_id,
+                LEASE_ACTIVE,
+                status=LEASE_ACTIVE,
+                endpoint=endpoint,
+                updated=self.now(),
+                last_probe_at=self.now(),
+                probe_failures=0,
+                degraded=False,
+                recovered=True,
+                error=None,
+                lost_reason=None,
+            )
             if updated is None:
                 # stop 在恢复过程中接管了；别把新 serve 留在线上。
                 with self._lock:
@@ -1239,10 +1426,14 @@ class LeaseManager:
                 except Exception:  # noqa: BLE001
                     pass
             self._update_if(
-                lease_id, LEASE_ACTIVE, status=LEASE_LOST, finished=self.now(),
+                lease_id,
+                LEASE_ACTIVE,
+                status=LEASE_LOST,
+                finished=self.now(),
                 updated=self.now(),
                 lost_reason=lost_reason or _lost_reason_from(exc),
-                error=_redact(f"恢复失败：{type(exc).__name__}: {exc}", token))
+                error=_redact(f"恢复失败：{type(exc).__name__}: {exc}", token),
+            )
 
     def _monitor_loop(self) -> None:
         while not self._stop.wait(max(1.0, float(self.cfg.monitor_interval_s))):
@@ -1289,10 +1480,8 @@ class LeaseManager:
         if not expires:
             return False
         remaining = float(expires) - now
-        before = float(getattr(self.cfg, "rotate_before_s", ROTATE_BEFORE_S)
-                       or ROTATE_BEFORE_S)
-        grace = float(getattr(self.cfg, "rotate_grace_s", ROTATE_GRACE_S)
-                      or ROTATE_GRACE_S)
+        before = float(getattr(self.cfg, "rotate_before_s", ROTATE_BEFORE_S) or ROTATE_BEFORE_S)
+        grace = float(getattr(self.cfg, "rotate_grace_s", ROTATE_GRACE_S) or ROTATE_GRACE_S)
         if remaining > before:
             return False
         rotation = rec.get("rotation")
@@ -1300,19 +1489,20 @@ class LeaseManager:
             return rotation == "in_progress"
         if remaining > grace:
             if rotation != "scheduled":
-                self._update_if(lease_id, LEASE_ACTIVE, rotation="scheduled",
-                                updated=self.now())
-                logger.info("lease_rotate_scheduled lease_id=%s remaining_s=%.0f",
-                            lease_id, remaining)
+                self._update_if(lease_id, LEASE_ACTIVE, rotation="scheduled", updated=self.now())
+                logger.info(
+                    "lease_rotate_scheduled lease_id=%s remaining_s=%.0f", lease_id, remaining
+                )
             return False
-        updated = self._update_if(lease_id, LEASE_ACTIVE, rotation="in_progress",
-                                  updated=self.now())
+        updated = self._update_if(
+            lease_id, LEASE_ACTIVE, rotation="in_progress", updated=self.now()
+        )
         if updated is None:
             return False  # stop 已接管
-        logger.info("lease_rotate_start lease_id=%s remaining_s=%.0f",
-                    lease_id, remaining)
-        self._spawn(self._rotate_worker, lease_id, rec.get("account") or "",
-                    rec.get("endpoint") or "")
+        logger.info("lease_rotate_start lease_id=%s remaining_s=%.0f", lease_id, remaining)
+        self._spawn(
+            self._rotate_worker, lease_id, rec.get("account") or "", rec.get("endpoint") or ""
+        )
         return True
 
     def _rotate_worker(self, old_id: str, account: str, old_endpoint: str) -> None:
@@ -1333,17 +1523,21 @@ class LeaseManager:
                 if existing is None:
                     raise
                 new_rec = existing
-            self._update(new_rec["id"], rotated_from=old_id,
-                         rotated_from_endpoint=old_endpoint or None)
+            self._update(
+                new_rec["id"], rotated_from=old_id, rotated_from_endpoint=old_endpoint or None
+            )
             try:
                 self._update(old_id, rotation="done", updated=self.now())
             except Exception:  # noqa: BLE001 — 旧租约已终态，标记失败不影响轮换
                 pass
-            logger.info("lease_rotated old_id=%s new_id=%s endpoint=%s",
-                        old_id, new_rec["id"], old_endpoint or "")
+            logger.info(
+                "lease_rotated old_id=%s new_id=%s endpoint=%s",
+                old_id,
+                new_rec["id"],
+                old_endpoint or "",
+            )
         except Exception as exc:  # noqa: BLE001 — 轮换失败不致命，ensure 线程会补建
-            logger.warning("lease_rotate_failed old_id=%s error=%s",
-                           old_id, type(exc).__name__)
+            logger.warning("lease_rotate_failed old_id=%s error=%s", old_id, type(exc).__name__)
             try:
                 self._update(old_id, rotation="failed", updated=self.now())
             except Exception:  # noqa: BLE001
@@ -1351,8 +1545,9 @@ class LeaseManager:
         finally:
             self._forget(threading.current_thread())
 
-    def _probe_once(self, proxy_url: str, proxy_token: str, kernel_id: str,
-                    token: str, endpoint: str) -> tuple[bool, str, bool]:
+    def _probe_once(
+        self, proxy_url: str, proxy_token: str, kernel_id: str, token: str, endpoint: str
+    ) -> tuple[bool, str, bool]:
         """执行一次探活。返回 (alive, err, runtime_alive)。
 
         runtime_alive 表示 kernel 通路本身是通的（execute_code 正常返回）：
@@ -1362,11 +1557,16 @@ class LeaseManager:
             return False, "no kernel", False
         try:
             stdout, stderr, rc = self.execute_code(
-                proxy_url, proxy_token, kernel_id, build_probe_script(self.cfg),
-                timeout=PROBE_TIMEOUT_S, access_token=token, endpoint=endpoint)
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                build_probe_script(self.cfg),
+                timeout=PROBE_TIMEOUT_S,
+                access_token=token,
+                endpoint=endpoint,
+            )
         except Exception as exc:  # noqa: BLE001
-            return False, _redact(f"{type(exc).__name__}: {exc}",
-                                  token, self.relay_token), False
+            return False, _redact(f"{type(exc).__name__}: {exc}", token, self.relay_token), False
         if rc == 0:
             raw = _marker(stdout or "", "__BRIDGE_PROBE__") or "{}"
             try:
@@ -1377,8 +1577,9 @@ class LeaseManager:
         err = _redact((stderr or stdout or "")[-160:], token, self.relay_token)
         return False, f"probe rc={rc} {err}", True
 
-    def _restart_serve(self, lease_id: str, rec: dict[str, Any],
-                       live: dict[str, Any], token: str) -> bool:
+    def _restart_serve(
+        self, lease_id: str, rec: dict[str, Any], live: dict[str, Any], token: str
+    ) -> bool:
         """runtime 活着但 serve 死了：原地重跑 bootstrap（kill_old + start_bridge）。
 
         返回 True 表示重启后探活通过。任何异常/超时都返回 False，调用方继续
@@ -1386,20 +1587,27 @@ class LeaseManager:
         runtime 上 artifacts/pi 都有缓存，通常 1 分钟内完成。
         """
         try:
-            code = build_bootstrap(self.cfg, self.relay_token, lease_id=lease_id,
-                                   expires_at=rec.get("expires_at"))
+            code = build_bootstrap(
+                self.cfg, self.relay_token, lease_id=lease_id, expires_at=rec.get("expires_at")
+            )
             stdout, stderr, rc = self.execute_code(
-                live.get("proxy_url") or "", live.get("proxy_token") or "",
-                live.get("kernel_id") or "", code,
+                live.get("proxy_url") or "",
+                live.get("proxy_token") or "",
+                live.get("kernel_id") or "",
+                code,
                 timeout=min(int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S), 300),
                 access_token=token,
-                endpoint=live.get("endpoint") or rec.get("endpoint") or "")
+                endpoint=live.get("endpoint") or rec.get("endpoint") or "",
+            )
             if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
                 return False
             alive, _err, _runtime_alive = self._probe_once(
-                live.get("proxy_url") or "", live.get("proxy_token") or "",
-                live.get("kernel_id") or "", token,
-                live.get("endpoint") or rec.get("endpoint") or "")
+                live.get("proxy_url") or "",
+                live.get("proxy_token") or "",
+                live.get("kernel_id") or "",
+                token,
+                live.get("endpoint") or rec.get("endpoint") or "",
+            )
             return alive
         except Exception:  # noqa: BLE001 — 重启失败只影响本次探活，不改租约状态
             return False
@@ -1415,12 +1623,15 @@ class LeaseManager:
         probe），仍然探不到才标记 lost。探活本身不杀远端、不 unassign。
         """
         lease_id = rec["id"]
-        interval = float(getattr(self.cfg, "probe_interval_s", PROBE_INTERVAL_S)
-                         or PROBE_INTERVAL_S)
-        degraded_at = int(getattr(self.cfg, "probe_degraded_at", PROBE_DEGRADED_AT)
-                          or PROBE_DEGRADED_AT)
-        fail_limit = int(getattr(self.cfg, "probe_fail_limit", PROBE_FAIL_LIMIT)
-                         or PROBE_FAIL_LIMIT)
+        interval = float(
+            getattr(self.cfg, "probe_interval_s", PROBE_INTERVAL_S) or PROBE_INTERVAL_S
+        )
+        degraded_at = int(
+            getattr(self.cfg, "probe_degraded_at", PROBE_DEGRADED_AT) or PROBE_DEGRADED_AT
+        )
+        fail_limit = int(
+            getattr(self.cfg, "probe_fail_limit", PROBE_FAIL_LIMIT) or PROBE_FAIL_LIMIT
+        )
         last = float(rec.get("last_probe_at") or 0)
         if now - last < interval:
             return
@@ -1440,20 +1651,30 @@ class LeaseManager:
             proxy_token = live.get("proxy_token") or ""
             kernel_id = live.get("kernel_id") or ""
             alive, err, runtime_alive = self._probe_once(
-                proxy_url, proxy_token, kernel_id, token, endpoint)
+                proxy_url, proxy_token, kernel_id, token, endpoint
+            )
             if alive:
-                self._update_if(lease_id, LEASE_ACTIVE,
-                                last_probe_at=self.now(), updated=self.now(),
-                                probe_failures=0, degraded=False, error=None)
+                self._update_if(
+                    lease_id,
+                    LEASE_ACTIVE,
+                    last_probe_at=self.now(),
+                    updated=self.now(),
+                    probe_failures=0,
+                    degraded=False,
+                    error=None,
+                )
                 return
             failures = int(rec.get("probe_failures") or 0) + 1
             degraded = failures >= degraded_at
             updated = self._update_if(
-                lease_id, LEASE_ACTIVE,
-                last_probe_at=self.now(), updated=self.now(),
+                lease_id,
+                LEASE_ACTIVE,
+                last_probe_at=self.now(),
+                updated=self.now(),
                 probe_failures=failures,
                 degraded=degraded,
-                error="探活失败：" + (err or "bridge serve 不在了"))
+                error="探活失败：" + (err or "bridge serve 不在了"),
+            )
             if updated is None:
                 return  # stop 已接管，别再触发恢复
             if degraded and failures == degraded_at and runtime_alive and kernel_id:
@@ -1461,9 +1682,15 @@ class LeaseManager:
                 # 则清零失败计数、取消 degraded，不必走完整恢复。每个失败
                 # 周期只试一次（failures==degraded_at 时），避免反复重跑。
                 if self._restart_serve(lease_id, rec, live, token):
-                    self._update_if(lease_id, LEASE_ACTIVE,
-                                    last_probe_at=self.now(), updated=self.now(),
-                                    probe_failures=0, degraded=False, error=None)
+                    self._update_if(
+                        lease_id,
+                        LEASE_ACTIVE,
+                        last_probe_at=self.now(),
+                        updated=self.now(),
+                        probe_failures=0,
+                        degraded=False,
+                        error=None,
+                    )
                     return
             if failures >= fail_limit:
                 # kernel 可能已经死了：完整恢复一次。_recover 会重新探活，

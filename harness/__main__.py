@@ -35,8 +35,7 @@ def main(argv: list[str] | None = None) -> int:
         print("可用工具：", file=sys.stderr)
         for name in TOOLS:
             print(f"  {name}", file=sys.stderr)
-        print("各工具也可直接跑：python3 harness/<tool>.py [args...]",
-              file=sys.stderr)
+        print("各工具也可直接跑：python3 harness/<tool>.py [args...]", file=sys.stderr)
         return 2
     tool = argv[0]
     module = TOOLS[tool]

@@ -51,8 +51,7 @@ def main(argv: list[str]) -> int:
     try:
         doc = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
-        print(json.dumps({"status": "unreadable", "error": type(exc).__name__},
-                         ensure_ascii=False))
+        print(json.dumps({"status": "unreadable", "error": type(exc).__name__}, ensure_ascii=False))
         return 1
     print(json.dumps(summarize(doc), ensure_ascii=False))
     return 0
