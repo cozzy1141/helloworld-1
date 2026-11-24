@@ -334,17 +334,45 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 		bg.Wait() // 后台协程全部退出后才返回：下一条连接开始时没有上一条的残留写入方
 	}()
 
-	// 握手。
-	seqMode, ackMode := false, false
-	stdinOff := p.sentOff
+	seqMode, ackMode, stdinOff, out, ok := p.serveHandshake(c)
+	if !ok {
+		return out
+	}
+	out.attached = true
+
+	// 链路探活。
+	//
+	// 可恢复会话（seqMode）必须用**应用层心跳**判断数据路径是否活着：
+	// WS 的 ping/pong 由 gorilla 的读循环直接应答，完全不经过执行端的
+	// 输出 sink。旧执行端在写失败或旧附件 detach 后会出现「读循环还在、
+	// sink 已死」的状态——此时 pong 照常返回，但业务数据永远不再下发。
+	// 只用 pong 续命会让 shim 永远发现不了，用户看到的就是静默断流。
+	//
+	// TypeHeartbeat 的应答走执行端的真实输出路径（sink / writeLoop），
+	// 收不到就说明数据面死了：读 deadline 到期 -> 重连 -> 重新 attach。
+	// 旧式直通会话没有恢复点，且旧执行端不一定回应心跳，保持原行为。
+	appHeartbeat := seqMode
+	alive := setupHeartbeat(ws, appHeartbeat, cfg.PingEvery)
+	p.startStdinSender(&bg, done, c, ws, stdinOff)
+	p.startKeepalive(&bg, done, ctx, c, ws, seqMode, appHeartbeat, ackMode)
+	out = p.readLoop(c, ws, seqMode, ackMode, alive)
+	out.attached = true
+	return out
+}
+
+// serveHandshake 做握手并处理 legacy / resync / 已建立会话的恢复记账。
+// ok=false 时调用方应直接返回 out（握手失败，连接未 attach）。
+func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, out outcome, ok bool) {
+	cfg := p.cfg
+	stdinOff = p.sentOff
 	if cfg.Resume && !p.legacy {
 		wel, legacy, err := p.handshake(c)
 		if err != nil {
 			var fe fatalError
 			if errors.As(err, &fe) {
-				return outcome{kind: outFatal, err: err}
+				return false, false, stdinOff, outcome{kind: outFatal, err: err}, false
 			}
-			return outcome{kind: outRetry, err: err}
+			return false, false, stdinOff, outcome{kind: outRetry, err: err}, false
 		}
 		if legacy {
 			// 对端没走可恢复路径（未配置 grace，或是不认识 resume=1 的旧版本）。
@@ -357,8 +385,8 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 				// 对端报了它收下的 stdin 偏移：从那里接着发，不丢不重。
 				stdinOff = wel.StdinOff
 				if stdinOff < cfg.Input.Base() || stdinOff > cfg.Input.End() {
-					return outcome{kind: outFatal, err: fatalError{fmt.Sprintf(
-						"stdin offset %d outside retained range [%d,%d]", stdinOff, cfg.Input.Base(), cfg.Input.End())}}
+					return false, false, stdinOff, outcome{kind: outFatal, err: fatalError{fmt.Sprintf(
+						"stdin offset %d outside retained range [%d,%d]", stdinOff, cfg.Input.Base(), cfg.Input.End())}}, false
 				}
 			}
 			if wel.Resync && wel.Reason != "already_exited" {
@@ -386,21 +414,13 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 		}
 		cfg.Event(sessionlog.KindConnect, note, false)
 	}
-	out.attached = true
+	return seqMode, ackMode, stdinOff, outcome{}, true
+}
 
-	// 链路探活。
-	//
-	// 可恢复会话（seqMode）必须用**应用层心跳**判断数据路径是否活着：
-	// WS 的 ping/pong 由 gorilla 的读循环直接应答，完全不经过执行端的
-	// 输出 sink。旧执行端在写失败或旧附件 detach 后会出现「读循环还在、
-	// sink 已死」的状态——此时 pong 照常返回，但业务数据永远不再下发。
-	// 只用 pong 续命会让 shim 永远发现不了，用户看到的就是静默断流。
-	//
-	// TypeHeartbeat 的应答走执行端的真实输出路径（sink / writeLoop），
-	// 收不到就说明数据面死了：读 deadline 到期 -> 重连 -> 重新 attach。
-	// 旧式直通会话没有恢复点，且旧执行端不一定回应心跳，保持原行为。
-	appHeartbeat := seqMode
-	alive := func() { _ = ws.SetReadDeadline(time.Now().Add(3 * cfg.PingEvery)) }
+// setupHeartbeat 装好读 deadline 与 ping/pong 处理，返回续命函数。
+// 可恢复会话不用 pong 续命（见 serve 的注释），只靠应用层心跳。
+func setupHeartbeat(ws *websocket.Conn, appHeartbeat bool, pingEvery time.Duration) (alive func()) {
+	alive = func() { _ = ws.SetReadDeadline(time.Now().Add(3 * pingEvery)) }
 	alive()
 	ws.SetPongHandler(func(string) error {
 		if !appHeartbeat {
@@ -414,8 +434,13 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 		}
 		return ws.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(5*time.Second))
 	})
+	return alive
+}
 
-	// stdin -> 对端。每条连接一个发送协程，从约定的偏移开始读输入日志。
+// startStdinSender 起 stdin -> 对端发送协程。每条连接一个，从约定的偏移
+// 开始读输入日志。
+func (p *pump) startStdinSender(bg *sync.WaitGroup, done chan struct{}, c *conn, ws *websocket.Conn, stdinOff uint64) {
+	cfg := p.cfg
 	bg.Add(1)
 	go func() {
 		defer bg.Done()
@@ -441,8 +466,11 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 			}
 		}
 	}()
+}
 
-	// 保活 ping；可恢复会话顺带周期性确认输出。
+// startKeepalive 起保活 ping 协程；可恢复会话顺带周期性确认输出。
+func (p *pump) startKeepalive(bg *sync.WaitGroup, done chan struct{}, ctx context.Context, c *conn, ws *websocket.Conn, seqMode, appHeartbeat, ackMode bool) {
+	cfg := p.cfg
 	bg.Add(1)
 	go func() {
 		defer bg.Done()
@@ -469,7 +497,7 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 				return
 			case <-ping.C:
 				// WS 控制帧给中间设备/NAT 续命；应用层心跳用来验证
-				// 执行端的输出路径（见上面的 appHeartbeat 注释）。
+				// 执行端的输出路径（见 serve 上面的注释）。
 				if ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)) != nil {
 					ws.Close()
 					return
@@ -491,8 +519,11 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 			}
 		}
 	}()
+}
 
-	// 对端 -> stdout/stderr。
+// readLoop 把对端帧转发到 stdout/stderr，直到收到 Exit 帧或读失败。
+func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, alive func()) (out outcome) {
+	cfg := p.cfg
 	var pending uint64
 	hasSeq := false
 	unacked := 0
