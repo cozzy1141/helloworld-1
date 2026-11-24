@@ -27,12 +27,14 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
 import math
 import os
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -79,6 +81,13 @@ PROBE_DEGRADED_AT = 2
 #: 低于 ROTATE_GRACE_S 时停旧建新（单 runtime 槽位，无法双租约并行）。
 ROTATE_BEFORE_S = 1800
 ROTATE_GRACE_S = 300
+#: 三档：新租约就绪后从执行端同步工作目录（执行端才是最新的；控制面滞后）。
+#: 只同步这几个路径，不含 node_modules。
+WORKSPACE_EXEC_HOST = "8.219.203.228"
+WORKSPACE_PATHS = ("newapi/src", "newapi/tests", "newapi/reports",
+                   "newapi/package.json", "newapi/DESIGN.md")
+WORKSPACE_CHUNK_CHARS = 131072  # base64 分片，每片 128KB
+WORKSPACE_SYNC_TIMEOUT_S = 300
 MAX_ERROR_CHARS = 500
 #: Colab 用 notebook hash 识别“同一个 runtime 申请”。必须稳定，否则每次恢复都会
 #: 新开一份 runtime；命名空间和 GPU provider 区分开，避免误复用 GPU runtime。
@@ -166,6 +175,10 @@ class LeaseConfig:
     #: 到期前轮换阈值（秒）：见 maybe_rotate。
     rotate_before_s: int = ROTATE_BEFORE_S
     rotate_grace_s: int = ROTATE_GRACE_S
+    #: 三档：新租约就绪后从执行端同步工作目录。
+    sync_workspace: bool = True
+    workspace_exec_host: str = WORKSPACE_EXEC_HOST
+    workspace_chunk_chars: int = WORKSPACE_CHUNK_CHARS
     #: 失败/停止时是否强制 unassign。默认 False，见模块文档。
     unassign_on_stop: bool = False
     #: 发布给 bridge 调度器的公开租约文件（不含 token）。
@@ -278,6 +291,24 @@ def default_execute_code(proxy_url: str, proxy_token: str, kernel_id: str,
 
 def default_unassign(token: str, endpoint: str) -> Any:
     return _runtime().unassign_runtime(token, endpoint)
+
+
+def default_workspace_fetch(exec_host: str = WORKSPACE_EXEC_HOST) -> bytes:
+    """从执行端取工作目录 tarball（gzip）。失败抛异常，由调用方消化。
+
+    执行端容器里的 /work/newapi 才是最新的；控制面滞后，不能当源。
+    只取 WORKSPACE_PATHS 点名的路径，不含 node_modules。
+    """
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+           f"root@{exec_host}", "docker", "exec", "bridge-executor", "tar",
+           "-czf", "-", "-C", "/work", *WORKSPACE_PATHS]
+    r = subprocess.run(cmd, capture_output=True, timeout=WORKSPACE_SYNC_TIMEOUT_S)
+    if r.returncode != 0:
+        raise RuntimeError("workspace fetch failed rc=%s %s" % (
+            r.returncode, (r.stderr or b"")[-200:].decode("utf-8", "replace")))
+    if not r.stdout:
+        raise RuntimeError("workspace fetch returned empty tarball")
+    return r.stdout
 
 
 def sha256_file(path: str | Path) -> str:
@@ -1058,6 +1089,7 @@ class LeaseManager:
         create_session: Callable[[str, str], str] | None = None,
         execute_code: Callable[..., tuple] | None = None,
         unassign: Callable[[str, str], Any] | None = None,
+        workspace_fetch: Callable[[], bytes] | None = None,
         now: Callable[[], float] | None = None,
     ) -> None:
         self.store = store
@@ -1071,6 +1103,9 @@ class LeaseManager:
         self.create_session = create_session or default_create_session
         self.execute_code = execute_code or default_execute_code
         self.unassign = unassign or default_unassign
+        self.workspace_fetch = (
+            workspace_fetch
+            or (lambda: default_workspace_fetch(self.cfg.workspace_exec_host)))
         self.now = now or time.time
         self._lock = threading.RLock()
         self._live: dict[str, dict[str, Any]] = {}
@@ -1336,6 +1371,81 @@ class LeaseManager:
             return self.start_keepalive(token, endpoint)
         return refreshing_start_keepalive(self.token_for, account, endpoint)
 
+    def sync_workspace(self, lease_id: str) -> bool:
+        """新租约就绪后：把执行端最新 /work/newapi 推到 Colab runtime。
+
+        同步失败返回 False（记日志，不阻塞租约）。分片 base64 经
+        execute_code 写入远端，再解码解压到 /work/newapi。只在 bootstrap
+        成功后由后台线程调用；此时租约已是 active、还没有会话在上面跑，
+        覆盖是安全的。_recover 不调它（同一 runtime，/work 还在）。
+        """
+        live = dict(self._live.get(lease_id) or {})
+        kernel_id = live.get("kernel_id") or ""
+        if not kernel_id:
+            logger.warning("workspace_sync_skip lease_id=%s reason=no-kernel",
+                           lease_id)
+            return False
+        try:
+            blob = self.workspace_fetch()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("workspace_sync_failed lease_id=%s stage=fetch error=%s",
+                           lease_id, type(exc).__name__)
+            return False
+        b64 = base64.b64encode(blob).decode("ascii")
+        chunk = int(getattr(self.cfg, "workspace_chunk_chars", WORKSPACE_CHUNK_CHARS)
+                    or WORKSPACE_CHUNK_CHARS)
+        proxy_url = live.get("proxy_url") or ""
+        proxy_token = live.get("proxy_token") or ""
+        token = live.get("token") or ""
+        endpoint = live.get("endpoint") or ""
+        try:
+            self.execute_code(
+                proxy_url, proxy_token, kernel_id,
+                "open('/tmp/newapi-sync.tar.gz.b64','w').close()\n"
+                "print('__WORKSPACE_SYNC__ init')",
+                timeout=60, access_token=token, endpoint=endpoint)
+            for i in range(0, len(b64), chunk):
+                part = b64[i:i + chunk]
+                code = ("open('/tmp/newapi-sync.tar.gz.b64','a').write(%r)\n"
+                        "print('__WORKSPACE_SYNC__ chunk %d')" % (part, i // chunk))
+                _o, _e, rc = self.execute_code(
+                    proxy_url, proxy_token, kernel_id, code,
+                    timeout=120, access_token=token, endpoint=endpoint)
+                if rc != 0:
+                    raise RuntimeError("chunk %d rc=%s" % (i // chunk, rc))
+            done_code = (
+                "import base64, tarfile\n"
+                "raw = open('/tmp/newapi-sync.tar.gz.b64','rb').read()\n"
+                "open('/tmp/newapi-sync.tar.gz','wb').write(base64.b64decode(raw))\n"
+                "with tarfile.open('/tmp/newapi-sync.tar.gz','r:gz') as tf:\n"
+                "    for m in tf.getmembers():\n"
+                "        if m.name.startswith('/') or '..' in m.name.split('/'):\n"
+                "            continue\n"
+                "        tf.extract(m, '/work')\n"
+                "import os\n"
+                "os.unlink('/tmp/newapi-sync.tar.gz.b64')\n"
+                "os.unlink('/tmp/newapi-sync.tar.gz')\n"
+                "print('__WORKSPACE_SYNC__ ok')\n")
+            stdout, stderr, rc = self.execute_code(
+                proxy_url, proxy_token, kernel_id, done_code,
+                timeout=120, access_token=token, endpoint=endpoint)
+            if rc != 0:
+                raise RuntimeError("extract rc=%s %s" % (
+                    rc, (stderr or stdout or "")[-200:]))
+            logger.info("workspace_synced lease_id=%s bytes=%d chunks=%d",
+                        lease_id, len(blob), (len(b64) + chunk - 1) // chunk)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("workspace_sync_failed lease_id=%s stage=upload error=%s",
+                           lease_id, type(exc).__name__)
+            return False
+
+    def _sync_workspace_worker(self, lease_id: str) -> None:
+        try:
+            self.sync_workspace(lease_id)
+        finally:
+            self._forget(threading.current_thread())
+
     def _bootstrap(self, lease_id: str, account: str) -> None:
         token = ""
         keepalive = None
@@ -1408,6 +1518,9 @@ class LeaseManager:
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint,
                                       unassign_runtime=False)
                 return
+            # 新租约就绪：后台同步工作目录（不阻塞，失败不影响租约）。
+            if self.cfg.sync_workspace:
+                self._spawn(self._sync_workspace_worker, lease_id)
         except Exception as exc:  # noqa: BLE001 — 租约失败必须留下可诊断状态
             if keepalive is not None:
                 try:

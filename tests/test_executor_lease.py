@@ -98,7 +98,8 @@ class LeaseManagerTest(unittest.TestCase):
         self.rt = FakeRuntime()
         self.cfg = el.LeaseConfig(
             bridge_url="https://colab.example/dl/bridge/deadbeef",
-            bridge_sha256="deadbeef", ttl_s=3600, monitor_interval_s=0.02)
+            bridge_sha256="deadbeef", ttl_s=3600, monitor_interval_s=0.02,
+            sync_workspace=False)  # 默认关同步钩子；同步测试里单独打开
         self.mgr = el.LeaseManager(
             self.store, token_for=lambda slug: TOKEN, relay_token=RELAY_TOKEN,
             config=self.cfg,
@@ -701,6 +702,41 @@ class LeaseManagerTest(unittest.TestCase):
         rec = self._seed(expires_at=time.time() + 100, rotation="failed")
         self.assertFalse(self.mgr.maybe_rotate(rec, time.time()))
         self.assertEqual(len(self.store.leases()), 1, "失败过的轮换不再重复触发")
+
+    # —— 工作目录同步 ——
+
+    def test_sync_workspace_pushes_chunks(self):
+        self.cfg.workspace_chunk_chars = 100
+        rec = self.mgr.create("primary", async_=False)
+        blob = b"x" * 200  # base64 后约 268 字符 -> 3 片
+        self.mgr.workspace_fetch = lambda: blob
+        self.assertTrue(self.mgr.sync_workspace(rec["id"]))
+        sync_execs = [e for e in self.rt.execs if "__WORKSPACE_SYNC__" in e["code"]]
+        chunks = [e for e in sync_execs if "chunk" in e["code"]]
+        self.assertEqual(len(chunks), 3)
+        self.assertTrue(any("tarfile" in e["code"] and "'/work'" in e["code"]
+                            for e in sync_execs), "最后一步应解压到 /work")
+        self.assertTrue(any("init" in e["code"] for e in sync_execs))
+
+    def test_sync_workspace_failure_does_not_break_lease(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.mgr.workspace_fetch = lambda: (_ for _ in ()).throw(
+            RuntimeError("ssh boom"))
+        self.assertFalse(self.mgr.sync_workspace(rec["id"]))
+        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_ACTIVE)
+
+    def test_bootstrap_spawns_workspace_sync(self):
+        self.cfg.sync_workspace = True
+        self.mgr.workspace_fetch = lambda: b"y" * 50
+        rec = self.mgr.create("primary", async_=False)
+        deadline = time.time() + 5
+        done = False
+        while time.time() < deadline:
+            if any("__WORKSPACE_SYNC__ ok" in e["code"] for e in self.rt.execs):
+                done = True
+                break
+            time.sleep(0.01)
+        self.assertTrue(done, "bootstrap 成功后应后台同步工作目录")
 
     # —— 可观测性 ——
 
