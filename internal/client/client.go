@@ -136,7 +136,7 @@ func (c *Client) signPath(path string) string {
 func (c *Client) signHeader(method, path, query, bodyHash string) (http.Header, error) {
 	nonce, err := auth.NewNonce()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("new nonce: %w", err)
 	}
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	sig := auth.Sign(c.token(), ts, nonce, method, c.signPath(path), query, bodyHash)
@@ -153,7 +153,7 @@ func (c *Client) signHeader(method, path, query, bodyHash string) (http.Header, 
 func (c *Client) sign(req *http.Request, bodyHash string) error {
 	hdr, err := c.signHeader(req.Method, req.URL.Path, req.URL.RawQuery, bodyHash)
 	if err != nil {
-		return err
+		return fmt.Errorf("sign request: %w", err)
 	}
 	for k, v := range hdr {
 		req.Header[k] = v
@@ -355,11 +355,11 @@ func (c *Client) Kill(ctx context.Context, pid int, signal string) error {
 	}
 	body, err := json.Marshal(killReq{PID: pid, Signal: signal})
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal kill request: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.B.URL+"/v1/kill", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return fmt.Errorf("new kill request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if err := c.sign(req, auth.BodyHash(body)); err != nil {
@@ -367,7 +367,7 @@ func (c *Client) Kill(ctx context.Context, pid int, signal string) error {
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("kill %d on %s: %w", pid, c.B.Name, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -410,11 +410,11 @@ func (c *Client) Sessions(ctx context.Context) Sessions {
 func (c *Client) KillSession(ctx context.Context, id string) error {
 	body, err := json.Marshal(map[string]string{"id": id})
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal kill-session request: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.B.URL+"/v1/sessions/kill", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return fmt.Errorf("new kill-session request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if err := c.sign(req, auth.BodyHash(body)); err != nil {
@@ -422,7 +422,7 @@ func (c *Client) KillSession(ctx context.Context, id string) error {
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("kill session %s on %s: %w", id, c.B.Name, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -481,7 +481,7 @@ func (c *Client) Exec(ctx context.Context, r ExecReq, onEvent func(Event)) (int,
 	body, _ := json.Marshal(r)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.B.URL+"/v1/exec", strings.NewReader(string(body)))
 	if err != nil {
-		return -1, err
+		return -1, fmt.Errorf("new exec request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if r.Trace != "" {
@@ -492,7 +492,7 @@ func (c *Client) Exec(ctx context.Context, r ExecReq, onEvent func(Event)) (int,
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return -1, err
+		return -1, fmt.Errorf("exec on %s: %w", c.B.Name, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -514,7 +514,10 @@ func (c *Client) Exec(ctx context.Context, r ExecReq, onEvent func(Event)) (int,
 			code = ev.Code
 		}
 	}
-	return code, sc.Err()
+	if err := sc.Err(); err != nil {
+		return code, fmt.Errorf("exec on %s: stream read: %w", c.B.Name, err)
+	}
+	return code, nil
 }
 
 // Session 建立双工会话，返回已连接的 WS。
@@ -556,7 +559,7 @@ func traceQuery(extra map[string]string, trace string) map[string]string {
 func (c *Client) sessionWithQuery(ctx context.Context, cwd string, argv []string, extra map[string]string) (*websocket.Conn, error) {
 	u, err := url.Parse(c.B.URL)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse backend url %q: %w", c.B.URL, err)
 	}
 	switch u.Scheme {
 	case "https":
@@ -593,7 +596,7 @@ func (c *Client) sessionWithQuery(ctx context.Context, cwd string, argv []string
 		if resp != nil {
 			return nil, fmt.Errorf("dial %s: %w (http %d)", u.Host, err, resp.StatusCode)
 		}
-		return nil, err
+		return nil, fmt.Errorf("dial %s: %w", u.Host, err)
 	}
 	return conn, nil
 }
@@ -603,7 +606,7 @@ func (c *Client) PutTar(ctx context.Context, dest string, r io.Reader) error {
 	u := c.B.URL + "/v1/fs/put?dest=" + url.QueryEscape(dest)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, r)
 	if err != nil {
-		return err
+		return fmt.Errorf("new put request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/gzip")
 	if err := c.sign(req, ""); err != nil {
@@ -611,7 +614,7 @@ func (c *Client) PutTar(ctx context.Context, dest string, r io.Reader) error {
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("put tar to %s: %w", dest, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -626,14 +629,14 @@ func (c *Client) GetTar(ctx context.Context, src string) (io.ReadCloser, error) 
 	u := c.B.URL + "/v1/fs/get?src=" + url.QueryEscape(src)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("new get request: %w", err)
 	}
 	if err := c.sign(req, ""); err != nil {
 		return nil, err
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("get tar %s: %w", src, err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -659,14 +662,14 @@ func (c *Client) Stat(ctx context.Context, p string) (StatResp, error) {
 	u := c.B.URL + "/v1/fs/stat?path=" + url.QueryEscape(p)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return StatResp{}, err
+		return StatResp{}, fmt.Errorf("new stat request: %w", err)
 	}
 	if err := c.sign(req, ""); err != nil {
 		return StatResp{}, err
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return StatResp{}, err
+		return StatResp{}, fmt.Errorf("stat %s: %w", p, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -674,8 +677,10 @@ func (c *Client) Stat(ctx context.Context, p string) (StatResp, error) {
 		return StatResp{}, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
 	}
 	var out StatResp
-	err = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out)
-	return out, err
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
+		return StatResp{}, fmt.Errorf("decode stat response for %s: %w", p, err)
+	}
+	return out, nil
 }
 
 // countingReader 统计实际传输字节。
@@ -708,7 +713,7 @@ func (c *Client) PushDir(ctx context.Context, localDir, remoteDir string) (int64
 func (c *Client) PushDirBuffered(ctx context.Context, localDir, remoteDir string, maxBytes int64) (int64, error) {
 	var buf bytes.Buffer
 	if err := archive.TarGz(&buf, localDir, archive.Options{MaxFileSize: 256 << 20}); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("archive %s: %w", localDir, err)
 	}
 	size := int64(buf.Len())
 	if maxBytes > 0 && size > maxBytes {
@@ -724,7 +729,11 @@ func (c *Client) PullDir(ctx context.Context, remoteDir, localDir string) (int, 
 		return 0, err
 	}
 	defer body.Close()
-	return archive.ExtractTarGz(body, localDir)
+	n, err := archive.ExtractTarGz(body, localDir)
+	if err != nil {
+		return 0, fmt.Errorf("extract tar to %s: %w", localDir, err)
+	}
+	return n, nil
 }
 
 // ErrNotFound 表示执行端上没有这个文件。
@@ -768,14 +777,14 @@ func (c *Client) getFileDirect(ctx context.Context, path string, offset int64) (
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.B.URL+"/v1/fs/file?"+q.Encode(), nil)
 	if err != nil {
-		return nil, true, err
+		return nil, true, fmt.Errorf("new file request: %w", err)
 	}
 	if err := c.sign(req, ""); err != nil {
 		return nil, true, err
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, true, err
+		return nil, true, fmt.Errorf("get file %s: %w", path, err)
 	}
 	defer resp.Body.Close()
 	if resp.Header.Get(fileHeader) == "" {
@@ -784,7 +793,10 @@ func (c *Client) getFileDirect(ctx context.Context, path string, offset int64) (
 	switch resp.StatusCode {
 	case http.StatusOK:
 		data, err = io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-		return data, true, err
+		if err != nil {
+			return nil, true, fmt.Errorf("read file %s: %w", path, err)
+		}
+		return data, true, nil
 	case http.StatusNotFound:
 		return nil, true, fmt.Errorf("%w: %s", ErrNotFound, path)
 	default:
@@ -806,7 +818,7 @@ func (c *Client) getFileViaTar(ctx context.Context, path string) ([]byte, error)
 
 	gz, err := gzip.NewReader(body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open tar for %s: %w", dir, err)
 	}
 	defer gz.Close()
 
@@ -817,7 +829,7 @@ func (c *Client) getFileViaTar(ctx context.Context, path string) ([]byte, error)
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read tar for %s: %w", dir, err)
 		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
@@ -825,7 +837,11 @@ func (c *Client) getFileViaTar(ctx context.Context, path string) ([]byte, error)
 		if filepath.Base(hdr.Name) != base {
 			continue
 		}
-		return io.ReadAll(io.LimitReader(tr, 64<<20))
+		data, err := io.ReadAll(io.LimitReader(tr, 64<<20))
+		if err != nil {
+			return nil, fmt.Errorf("read %s from tar: %w", base, err)
+		}
+		return data, nil
 	}
 	return nil, fmt.Errorf("%w: %s not in %s", ErrNotFound, base, dir)
 }
@@ -841,16 +857,16 @@ func (c *Client) PutFile(ctx context.Context, remoteDir, name string, data []byt
 		Mode:     mode,
 		Size:     int64(len(data)),
 	}); err != nil {
-		return err
+		return fmt.Errorf("write tar header for %s: %w", name, err)
 	}
 	if _, err := tw.Write(data); err != nil {
-		return err
+		return fmt.Errorf("write tar entry %s: %w", name, err)
 	}
 	if err := tw.Close(); err != nil {
-		return err
+		return fmt.Errorf("close tar for %s: %w", name, err)
 	}
 	if err := gz.Close(); err != nil {
-		return err
+		return fmt.Errorf("close gzip for %s: %w", name, err)
 	}
 	return c.PutTar(ctx, remoteDir, &buf)
 }

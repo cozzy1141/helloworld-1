@@ -55,7 +55,7 @@ func DiscoverCodegAPI(procRoot string, codegPID int) (*CodegHTTPAPI, error) {
 	}
 	env, err := reapEnvironAt(procRoot, codegPID)
 	if err != nil {
-		return nil, fmt.Errorf("read codeg environ: %w", err)
+		return nil, err
 	}
 	token := strings.TrimSpace(env["CODEG_TOKEN"])
 	if token == "" {
@@ -66,7 +66,7 @@ func DiscoverCodegAPI(procRoot string, codegPID int) (*CodegHTTPAPI, error) {
 		port = "3080"
 	}
 	if _, err := strconv.Atoi(port); err != nil {
-		return nil, fmt.Errorf("invalid CODEG_PORT %q", port)
+		return nil, fmt.Errorf("invalid CODEG_PORT %q: %w", port, err)
 	}
 	host := strings.TrimSpace(env["CODEG_HOST"])
 	switch host {
@@ -81,9 +81,10 @@ func DiscoverCodegAPI(procRoot string, codegPID int) (*CodegHTTPAPI, error) {
 }
 
 func reapEnvironAt(procRoot string, pid int) (map[string]string, error) {
-	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "environ"))
+	p := filepath.Join(procRoot, strconv.Itoa(pid), "environ")
+	raw, err := os.ReadFile(p)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read codeg environ %s: %w", p, err)
 	}
 	out := map[string]string{}
 	for _, kv := range strings.Split(string(raw), "\x00") {
@@ -107,11 +108,11 @@ func (c *CodegHTTPAPI) endpoint(path string) string {
 func (c *CodegHTTPAPI) post(ctx context.Context, path string, body any, out any) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal codeg request %s: %w", path, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(path), bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return fmt.Errorf("new codeg request %s: %w", path, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.Token)
@@ -121,7 +122,7 @@ func (c *CodegHTTPAPI) post(ctx context.Context, path string, body any, out any)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("codeg api %s: %w", path, err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -141,7 +142,7 @@ func (c *CodegHTTPAPI) post(ctx context.Context, path string, body any, out any)
 func (c *CodegHTTPAPI) ListConnections(ctx context.Context) ([]CodegConnection, error) {
 	var out []CodegConnection
 	if err := c.post(ctx, "acp_list_connections", struct{}{}, &out); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list codeg connections: %w", err)
 	}
 	return out, nil
 }
@@ -152,5 +153,8 @@ func (c *CodegHTTPAPI) DisconnectConnection(ctx context.Context, connectionID st
 	if err != nil && strings.Contains(strings.ToLower(err.Error()), "connection not found") {
 		return nil
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("disconnect codeg connection %s: %w", connectionID, err)
+	}
+	return nil
 }

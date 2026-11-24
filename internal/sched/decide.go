@@ -154,7 +154,10 @@ func (m *Manager) Decide(req Request) (Decision, error) {
 			return nil
 		})
 		m.applyAffinity(req, d, aff, affExpired)
-		return d, err
+		if err != nil {
+			return d, fmt.Errorf("decide %s: %w", req.Key, err)
+		}
+		return d, nil
 	}
 
 	// observe：用快照里的租约算“会怎么选”，但不写。
@@ -988,7 +991,10 @@ func (m *Manager) SetBackend(key, backend, mode string) error {
 	if err == nil && isSessionKey(key) && backend != "" && !isLocalPin(backend) {
 		_ = m.Affinity.UpdateBackend(key, backend, time.Now())
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("update lease backend for %s: %w", key, err)
+	}
+	return nil
 }
 
 // SetLocal 标记会话已回落本地（或删除远端租约）。
@@ -1000,7 +1006,7 @@ func (m *Manager) SetLocal(key string) error {
 	if m.Policy.Mode != ModeEnforce {
 		return nil
 	}
-	return m.Store.Update(func(lf *leasesFile) error {
+	err := m.Store.Update(func(lf *leasesFile) error {
 		l, ok := lf.Leases[key]
 		if !ok {
 			return errNoWrite
@@ -1011,6 +1017,10 @@ func (m *Manager) SetLocal(key string) error {
 		lf.Leases[key] = l
 		return nil
 	})
+	if err != nil {
+		return fmt.Errorf("mark lease %s local: %w", key, err)
+	}
+	return nil
 }
 
 // Clear 删除一条租约和它的持久 affinity（会话彻底结束/放弃分流）。管理操作，不受 mode 限制。
@@ -1025,12 +1035,18 @@ func (m *Manager) Clear(key string) error {
 	if aerr := m.Affinity.Delete(key); err == nil {
 		err = aerr
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("clear lease %s: %w", key, err)
+	}
+	return nil
 }
 
 // ForgetAffinity 只删除持久 affinity，保留租约（运维手动“别再回这个后端”）。
 func (m *Manager) ForgetAffinity(key string) error {
-	return m.Affinity.Delete(key)
+	if err := m.Affinity.Delete(key); err != nil {
+		return fmt.Errorf("forget affinity %s: %w", key, err)
+	}
+	return nil
 }
 
 // RememberBackend 把某条会话的亲和落点写回指定执行端（安全兜底/手工修复）。
@@ -1038,7 +1054,10 @@ func (m *Manager) RememberBackend(key, backend string) error {
 	if m.Affinity == nil || !isAffinityKey(key) || backend == "" || isLocalPin(backend) {
 		return nil
 	}
-	return m.Affinity.Put(Affinity{Key: key, Backend: backend, UpdatedAt: time.Now().Unix()})
+	if err := m.Affinity.Put(Affinity{Key: key, Backend: backend, UpdatedAt: time.Now().Unix()}); err != nil {
+		return fmt.Errorf("remember backend %s for %s: %w", backend, key, err)
+	}
+	return nil
 }
 
 // RecordedBackend 直接读落点记录，不走会话键/有效期筛选。
@@ -1064,7 +1083,10 @@ func (m *Manager) PruneAffinity() (int, error) {
 	if err == nil {
 		err = lerr
 	}
-	return len(list), err
+	if err != nil {
+		return len(list), fmt.Errorf("prune affinity: %w", err)
+	}
+	return len(list), nil
 }
 
 // Has 报告某个 key 是否还有租约或持久 affinity（CLI 用来避免“清了个不存在的东西
