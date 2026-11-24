@@ -643,6 +643,11 @@ class AdminHTTPTest(unittest.TestCase):
         # 本机三者都装了：自检应报版本而不是 missing。
         for name, status in deps.items():
             self.assertNotIn("missing", status, name)
+        self.assertTrue(deps["google_auth_oauthlib"].startswith("v"),
+                        deps["google_auth_oauthlib"])
+        # 自检本身不能把 OAuth 模块 import 进来（懒加载）。
+        self.assertNotIn("mcp_server_colab_exec", sys.modules)
+        self.assertNotIn("google_auth_oauthlib", sys.modules)
 
     def test_oauth_start_missing_dep_raises_actionable_error(self):
         blocked = ("google_auth_oauthlib", "google_auth_oauthlib.flow",
