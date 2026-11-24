@@ -24,7 +24,7 @@ target-version = "py311"
 select = ["E", "F", "W", "B", "UP", "I"]
 ignore = [
     # 模板字符串里的大段 Colab 侧代码、长 URL/正则：black 也不会拆，
-    # 行宽只做提醒，不阻塞。见 docs/LINT.md（如有）。
+    # 行宽只做提醒，不阻塞。见 docs/LINT.md。
     "E501",
 ]
 # 脚本式入口：harness/*.py 直接当脚本跑，裸 import 是既有约定（见 docs）。

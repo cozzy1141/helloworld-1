@@ -111,9 +111,12 @@ starting ──bootstrap ok──► active ──stop/TTL──► stopping ─
   probe；endpoint 变了或进程不在则标记 `lost`。`starting` 直接 `lost`，`stopping`
   继续完成停止流程。
 - TTL 到期由监控线程按 `reason=ttl` 停止。
-- **周期探活**：`active` 租约每 60s 用原 kernel 跑一次 `pgrep`；连续失败 2 次后做一次
+- **周期探活**：`active` 租约每 60s 用原 kernel 跑一次 `pgrep`；失败 2 次标记
+  `degraded`（bridge 停接新会话，已有会话接续不受影响），失败 4 次后做一次
   完整恢复（重新 allocate + 新 kernel + probe），仍探不到才标记 `lost` 并发布。
-  这避免 admin 在 runtime 被回收后继续对外宣称 active。
+  这避免 admin 在 runtime 被回收后继续对外宣称 active。参数可配，见
+  `docs/CONFIG.md`（`COLAB_LEASE_PROBE_*`）；一行健康摘要见
+  `harness/lease_health.py`。
 
 ## 4. Admin 接口
 

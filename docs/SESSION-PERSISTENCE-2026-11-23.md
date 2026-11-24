@@ -129,7 +129,7 @@ SESSION-PULL-SKIP remote file not found: /tmp/.pi/agent/sessions/--work-bridge--
 - 租约记录原子写入 `~/.config/colab-lab/state.json`；admin 启动时 `restore()`：
   `starting` → `lost`，`stopping` → 继续收尾，`active` → `_recover()`（重新
   allocate + 复用 kernel + probe），endpoint 变了则 `lost`
-- 周期 probe（默认 60s，连续失败 2 次做完整恢复）把「runtime 已被回收」暴露成 `lost`
+- 周期 probe（默认 60s；失败 2 次标记 degraded，失败 4 次做完整恢复）把「runtime 已被回收」暴露成 `lost`
 - TTL 到期由监控线程按 `reason=ttl` 停止；停止默认不 unassign
 - runtime 本身不是持久资源：当前 production 租约约 11h，Google 可提前回收
 
