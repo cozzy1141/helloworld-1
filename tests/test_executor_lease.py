@@ -728,7 +728,7 @@ class LeaseManagerTest(unittest.TestCase):
     def test_bootstrap_spawns_workspace_sync(self):
         self.cfg.sync_workspace = True
         self.mgr.workspace_fetch = lambda: b"y" * 50
-        rec = self.mgr.create("primary", async_=False)
+        self.mgr.create("primary", async_=False)
         deadline = time.time() + 5
         done = False
         while time.time() < deadline:

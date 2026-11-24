@@ -1,0 +1,9 @@
+# 开发依赖：lint / 格式化 / 类型检查 / 覆盖率 / pytest。
+# 安装（用户环境，不动系统 Python；Debian 12 需 --break-system-packages）：
+#   python3 -m pip install --user --break-system-packages -r requirements-dev.txt
+# 版本以 2026-11-24 服务器实测安装的为准：
+ruff==0.17.6
+black==26.10.1
+mypy==2.4.1
+coverage==7.17.5
+pytest==9.2.0

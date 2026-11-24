@@ -20,7 +20,6 @@ import secrets
 from pathlib import Path
 
 from google_auth_oauthlib.flow import InstalledAppFlow
-
 from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES, TOKEN_CACHE_PATH
 
 STATE = Path(__file__).with_name("oauth_state.json")

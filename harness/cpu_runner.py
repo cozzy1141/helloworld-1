@@ -24,8 +24,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 CPU_LOG_CAP_BYTES = 1024 * 1024
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024

@@ -44,7 +44,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 try:  # Linux 控制面有 fcntl；Windows 上退化为纯线程锁
     import fcntl
 except ImportError:  # pragma: no cover
-    fcntl = None
+    fcntl = None  # type: ignore[assignment]
 
 VERSION = 1
 CONFIG_DIR = Path(os.environ.get("COLAB_LAB_CONFIG") or (Path.home() / ".config" / "colab-lab"))
@@ -165,7 +165,7 @@ class Vault:
     # —— 生命周期 ——
 
     @classmethod
-    def init(cls, path: Path | None = None, key_path: Path | None = None) -> "Vault":
+    def init(cls, path: Path | None = None, key_path: Path | None = None) -> Vault:
         v = cls(path, key_path)
         if os.environ.get(PASS_ENV):
             pass  # 口令模式：没有密钥文件，直接建空仓库
@@ -278,7 +278,7 @@ class Vault:
 
             if os.environ.get(PASS_ENV):
                 salt = os.urandom(16)
-                new_doc = {"version": VERSION,
+                new_doc: dict[str, Any] = {"version": VERSION,
                            "kdf": {"algo": "scrypt", "salt": _b64e(salt), **SCRYPT_PARAMS},
                            "entries": {}}
             else:
@@ -432,8 +432,8 @@ def main(argv: list[str] | None = None) -> int:
             doc = vault._load()
             for name in sorted(doc["entries"]):
                 entry = doc["entries"][name]
-                meta = json.dumps(entry.get("meta") or {}, ensure_ascii=False)
-                print(f"{name:<24} {entry.get('created', '?')}  {meta}")
+                meta_json = json.dumps(entry.get("meta") or {}, ensure_ascii=False)
+                print(f"{name:<24} {entry.get('created', '?')}  {meta_json}")
             return 0
 
         if args.cmd == "rm":

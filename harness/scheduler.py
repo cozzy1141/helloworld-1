@@ -19,9 +19,10 @@ import json
 import os
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 STATE_VERSION = 1
 DEFAULT_STATE = Path(os.environ.get("COLAB_LAB_CONFIG") or (Path.home() / ".config" / "colab-lab")) / "state.json"
@@ -61,8 +62,8 @@ class Account:
     last_error: str = ""
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "Account":
-        known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+    def from_dict(cls, d: dict[str, Any]) -> Account:
+        known = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in d.items() if k in known})
 
     def to_dict(self) -> dict[str, Any]:

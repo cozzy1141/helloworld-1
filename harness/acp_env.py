@@ -25,7 +25,6 @@ non-secret 的 `-set`，不再包含 token。
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import sys

@@ -36,11 +36,11 @@ import sys
 import threading
 import time
 import uuid
-from http import HTTPStatus
+from collections.abc import Callable
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 HARNESS_DIR = Path(__file__).resolve().parent
@@ -336,7 +336,7 @@ class App:
         cpu_work_root: str | Path | None = None,
         keep_workdir: bool = False,
         lease_accelerator: str = lease.DEFAULT_ACCELERATOR,
-        lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+        lease_ttl_s: float | None = DEFAULT_LEASE_TTL_S,
         lease_relay_url: str = lease.DEFAULT_RELAY_URL,
         lease_session_mem_mb: int = 0,
         lease_state_file: str | None = None,
@@ -885,7 +885,7 @@ class App:
             if not isinstance(timeout_s, int) or isinstance(timeout_s, bool) or not (1 <= timeout_s <= 86400):
                 raise ApiError("timeout_s 必须是 1..86400 的整数", "invalid_timeout")
         name = source.get("filename") if source["kind"] == "upload" else source["name"]
-        job = {
+        job: dict[str, Any] = {
             "id": uuid.uuid4().hex[:12],
             "device": device,
             "executor": "local" if device == "cpu" else "colab",
@@ -1119,7 +1119,7 @@ class App:
         try:
             src, name = self._source_payload(job)
         except Exception as exc:  # noqa: BLE001 - 源不存在是本地失败，不碰账号
-            error = _scrub(str(exc)[:300])
+            error: str | None = _scrub(str(exc)[:300])
             self.store.update_job(job_id, status="failed", finished=time.time(),
                                   error=error)
             self._write_job_log(job, status="failed", error=error)
@@ -1297,7 +1297,7 @@ class App:
         try:
             src, _name = self._source_payload(job)
         except Exception as exc:  # noqa: BLE001 - 源不存在就是本地失败
-            error = _scrub(str(exc)[:300])
+            error: str | None = _scrub(str(exc)[:300])
             self.store.update_job(job_id, status="failed", finished=time.time(),
                                   error=error)
             self._write_job_log(job, status="failed", error=error)
@@ -2221,8 +2221,10 @@ class Handler(BaseHTTPRequestHandler):
             # —— 任务 ——
             if method == "GET" and path == "/api/jobs":
                 limit = self._query_int(query, "limit", 20, 1, sch.MAX_JOBS)
-                device = (query.get("device") or [None])[0]
-                status = (query.get("status") or [None])[0]
+                _device = query.get("device")
+                device = _device[0] if _device else None
+                _status = query.get("status")
+                status = _status[0] if _status else None
                 return self._json(200, self.app.job_list(limit=limit, device=device,
                                                          status=status))
             if method == "POST" and path == "/api/jobs":
@@ -2345,8 +2347,10 @@ class Handler(BaseHTTPRequestHandler):
         secure = "; Secure" if self.is_secure() else ""
         return f"Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_S}{secure}"
 
-    def _renew_cookie(self, session: str) -> str | None:
+    def _renew_cookie(self, session: str | None) -> str | None:
         """只在需要时下发新 Cookie，避免每个请求都 Set-Cookie。"""
+        if not session:
+            return None
         issued = int(session.split(".")[0])
         if time.time() - issued < SESSION_IDLE_S / 3:
             return None
@@ -2436,7 +2440,7 @@ def check_optional_deps() -> dict[str, str]:
         r = subprocess.run(["rclone", "version"], capture_output=True,
                            text=True, timeout=10)
         first = (r.stdout or "").splitlines()[0] if r.returncode == 0 else ""
-        out["rclone"] = first or "missing (rc=%s)" % r.returncode
+        out["rclone"] = first or f"missing (rc={r.returncode})"
     except (OSError, subprocess.SubprocessError) as exc:
         out["rclone"] = f"missing ({exc})"
     return out

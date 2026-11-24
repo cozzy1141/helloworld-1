@@ -21,8 +21,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any
 
 # 租约状态（与 executor_lease.py 保持一致）
 STARTING = "starting"
@@ -166,28 +167,28 @@ def _warm_stuck(warm: LeaseView, now: float, cfg: RotationConfig) -> bool:
 
 def _pick_active(leases: Iterable[LeaseView]) -> LeaseView | None:
     rows = list(leases)
-    explicit = [l for l in rows if l.role == ROLE_ACTIVE]
+    explicit = [lease for lease in rows if lease.role == ROLE_ACTIVE]
     if explicit:
         # 只有 holding 的才算“当前在服务”；failed/lost 要返回给上层做故障转移；
         # 全是 stopped 时返回 None，让 plan 走“重新起一个 active”的路径。
-        holding = [l for l in explicit if _still_holding(l)]
+        holding = [lease for lease in explicit if _still_holding(lease)]
         if holding:
-            return max(holding, key=lambda l: l.created)
-        failed = [l for l in explicit if l.status in (FAILED, LOST)]
+            return max(holding, key=lambda lease: lease.created)
+        failed = [lease for lease in explicit if lease.status in (FAILED, LOST)]
         if failed:
-            return max(failed, key=lambda l: l.created)
+            return max(failed, key=lambda lease: lease.created)
         return None
     # 兼容旧记录：没有 role 时，把 active/starting 视为当前。
-    legacy = [l for l in rows if l.role == "" and l.status in (ACTIVE, STARTING)]
+    legacy = [lease for lease in rows if lease.role == "" and lease.status in (ACTIVE, STARTING)]
     if legacy:
-        return max(legacy, key=lambda l: l.created)
+        return max(legacy, key=lambda lease: lease.created)
     return None
 
 
 def _pick_warm(leases: Iterable[LeaseView]) -> LeaseView | None:
     # STOPPING 的 warm 已经在收尾，不能拿来当“后继已就绪/正在拉起”的证据。
-    rows = [l for l in leases if l.role == ROLE_WARM and l.status in (STARTING, ACTIVE)]
-    return max(rows, key=lambda l: l.created) if rows else None
+    rows = [lease for lease in leases if lease.role == ROLE_WARM and lease.status in (STARTING, ACTIVE)]
+    return max(rows, key=lambda lease: lease.created) if rows else None
 
 
 def _granted_window(acc: AccountView, cfg: RotationConfig) -> tuple[float, float] | None:
@@ -228,7 +229,7 @@ def pick_account(now: float, cfg: RotationConfig, accounts: Iterable[AccountView
                  leases: Iterable[LeaseView], *,
                  exclude: Iterable[str] = ()) -> tuple[AccountView | None, list[dict[str, Any]]]:
     """按调度器同款语义挑号；返回 (账号, 候选评估表)。"""
-    holding = {l.account for l in leases if _still_holding(l)}
+    holding = {lease.account for lease in leases if _still_holding(lease)}
     exclude_set = set(exclude)
     rows: list[dict[str, Any]] = []
     usable: list[AccountView] = []
@@ -279,27 +280,27 @@ def plan(now: float, cfg: RotationConfig, accounts: Iterable[AccountView],
     # 近期失败过的 warm 账号不能在同一条决策里被再次选中；否则 warm bootstrap
     # 失败后会立即在同一账号上重试，连续撞 412/惩罚态。
     failed_warm_accounts = {
-        l.account for l in leases
-        if l.role == ROLE_WARM and l.status in (FAILED, LOST) and l.account
+        lease.account for lease in leases
+        if lease.role == ROLE_WARM and lease.status in (FAILED, LOST) and lease.account
     }
 
     # 旧租约 stop 后按策略释放 runtime；幂等，由执行器标记 unassigned。
     # 同一账号上已经有新的 holding 租约时绝不能 unassign：那会拔掉新执行端。
-    live_accounts = {l.account for l in leases if _still_holding(l) and l.account}
+    live_accounts = {lease.account for lease in leases if _still_holding(lease) and lease.account}
     if cfg.unassign_after_s > 0:
-        for l in leases:
-            if (l.status == STOPPED and not l.unassigned and l.finished is not None
-                    and l.account not in live_accounts
-                    and now - l.finished >= cfg.unassign_after_s):
-                out.actions.append(UnassignLease(l.id))
+        for lease in leases:
+            if (lease.status == STOPPED and not lease.unassigned and lease.finished is not None
+                    and lease.account not in live_accounts
+                    and now - lease.finished >= cfg.unassign_after_s):
+                out.actions.append(UnassignLease(lease.id))
 
     # 部分完成的 handoff：Promote 落盘后会有两个 role=active；停掉旧的 holding
     # active，保证 StopLease 跨 tick 幂等地重试。
     if active is not None:
-        for l in leases:
-            if (l.role == ROLE_ACTIVE and l.id != active.id
-                    and _still_holding(l) and l.status != STOPPING):
-                out.actions.append(StopLease(l.id, False))
+        for lease in leases:
+            if (lease.role == ROLE_ACTIVE and lease.id != active.id
+                    and _still_holding(lease) and lease.status != STOPPING):
+                out.actions.append(StopLease(lease.id, False))
         if active.status == STOPPING:
             out.reason = "active stopping"
             return out
@@ -358,10 +359,10 @@ def plan(now: float, cfg: RotationConfig, accounts: Iterable[AccountView],
         return out
 
     # 后继已经没救：清掉 draining，回到“继续用当前”的状态。
-    failed_warm = [l for l in leases if l.role == ROLE_WARM and l.status in (FAILED, LOST)]
+    failed_warm = [lease for lease in leases if lease.role == ROLE_WARM and lease.status in (FAILED, LOST)]
     if failed_warm:
-        l = failed_warm[-1]
-        out.actions.append(Alert("successor_failed", f"warm {l.id} {l.status}"))
+        lease = failed_warm[-1]
+        out.actions.append(Alert("successor_failed", f"warm {lease.id} {lease.status}"))
     if active.draining and not (warm and warm.status in (STARTING, ACTIVE)):
         out.actions.append(Alert("draining_without_successor",
                                  "后继失败，取消 draining，继续使用当前 lease"))
@@ -478,6 +479,6 @@ class UsageLedger:
                 "starts": list(self.starts)}
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any] | None) -> "UsageLedger":
+    def from_dict(cls, d: dict[str, Any] | None) -> UsageLedger:
         d = d or {}
         return cls(buckets=d.get("buckets") or {}, starts=d.get("starts") or ())

@@ -42,7 +42,8 @@ import re
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -97,15 +98,15 @@ _RESERVED = frozenset({
     "processName", "process", "taskName", "message", "asctime",
 })
 
-_context: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
-    "colab_lab_log_context", default={})
+_context: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "colab_lab_log_context", default=None)
 
 
 # ── 上下文（request_id / job / account）─────────────────────────────────────
 
 def bind_context(**fields: Any) -> None:
     """给当前线程后续日志附加字段；同名字段由显式 extra 覆盖。"""
-    merged = dict(_context.get())
+    merged = dict(_context.get() or {})
     merged.update(fields)
     _context.set(merged)
 
@@ -172,7 +173,7 @@ def redact_data(value: Any, *, _depth: int = 0) -> Any:
 # ── 格式化 ──────────────────────────────────────────────────────────────────
 
 def _iso(created: float) -> str:
-    dt = datetime.fromtimestamp(created, timezone.utc)
+    dt = datetime.fromtimestamp(created, UTC)
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
 
@@ -192,7 +193,7 @@ class JsonFormatter(logging.Formatter):
             "thread": record.threadName,
         }
         # 先放上下文，再放显式 extra：extra 优先。
-        for key, value in _context.get().items():
+        for key, value in (_context.get() or {}).items():
             doc[key] = ("[redacted]" if _SENSITIVE_KEY.search(str(key))
                         else redact_data(value))
         for key, value in record.__dict__.items():
@@ -221,7 +222,7 @@ class PlainFormatter(logging.Formatter):
         line = (f"{_iso(record.created)} {record.levelname:<7} "
                 f"{component} {event} {redact_text(record.getMessage())}")
         extras: list[str] = []
-        context = dict(_context.get())
+        context = dict(_context.get() or {})
         context.update({k: v for k, v in record.__dict__.items()
                         if k not in _RESERVED and k not in ("event", "component")
                         and not k.startswith("_")})
@@ -240,7 +241,7 @@ class PlainFormatter(logging.Formatter):
 class _SecureRotatingFileHandler(logging.handlers.RotatingFileHandler):
     """轮转后新文件也保持 0600（默认会跟随 umask）。"""
 
-    def _open(self):  # type: ignore[override]
+    def _open(self):
         stream = super()._open()
         try:
             os.chmod(self.baseFilename, 0o600)
@@ -435,7 +436,7 @@ def read_entries(
 
 
 def read_entries_many(
-    paths: list[str | Path],
+    paths: Sequence[str | Path],
     *,
     limit: int = 200,
     level: str | None = None,

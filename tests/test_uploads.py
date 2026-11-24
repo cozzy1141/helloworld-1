@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import tempfile
 import unittest
@@ -38,7 +37,7 @@ class UploadStoreTest(unittest.TestCase):
         self.assertEqual(got, meta)
         self.assertEqual(self.store.read_source(meta["id"]), "print('hi')\n")
         import hashlib
-        self.assertEqual(meta["sha256"], hashlib.sha256("print('hi')\n".encode()).hexdigest())
+        self.assertEqual(meta["sha256"], hashlib.sha256(b"print('hi')\n").hexdigest())
 
     def test_permissions_are_private(self):
         meta = self.store.save("a.py", "x = 1\n")

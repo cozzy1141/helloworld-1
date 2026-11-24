@@ -97,7 +97,7 @@ def cmd_apply(api: d.Api, host: str) -> int:
         return 0
     rule = target_rule(rules, host)
     if not rule:
-        print(f"没找到带锚点的 challenge 规则，拒绝猜测修改。先跑 list/-h 看规则集。")
+        print("没找到带锚点的 challenge 规则，拒绝猜测修改。先跑 list/-h 看规则集。")
         return 2
 
     path = backup(zid, {"host": host, "id": rs["id"], "rules": rules})

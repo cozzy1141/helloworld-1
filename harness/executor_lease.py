@@ -38,9 +38,10 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 #: 结构化日志进 admin 日志（admin 用 logging_setup 配根日志器）。
 logger = logging.getLogger(__name__)
@@ -140,14 +141,14 @@ def validate_lease_name(name: str) -> str:
     """校验租约名；非法时 raise ValueError。"""
     if not isinstance(name, str) or not LEASE_NAME_RE.fullmatch(name):
         raise ValueError(
-            "invalid lease name %r: only [A-Za-z0-9_.-] allowed" % (name,))
+            f"invalid lease name {name!r}: only [A-Za-z0-9_.-] allowed")
     return name
 
 
 def validate_npm_package(package: str) -> str:
     """校验 npm 包名（scope/name@version）；非法时 raise ValueError。"""
     if not isinstance(package, str) or not NPM_PACKAGE_RE.fullmatch(package):
-        raise ValueError("invalid npm package %r" % (package,))
+        raise ValueError(f"invalid npm package {package!r}")
     return package
 
 
@@ -333,8 +334,9 @@ def default_workspace_fetch(exec_host: str = WORKSPACE_EXEC_HOST) -> bytes:
            "-czf", "-", "-C", "/work", *WORKSPACE_PATHS]
     r = subprocess.run(cmd, capture_output=True, timeout=WORKSPACE_SYNC_TIMEOUT_S)
     if r.returncode != 0:
-        raise RuntimeError("workspace fetch failed rc=%s %s" % (
-            r.returncode, (r.stderr or b"")[-200:].decode("utf-8", "replace")))
+        raise RuntimeError(
+            f"workspace fetch failed rc={r.returncode} "
+            f"{(r.stderr or b'')[-200:].decode('utf-8', 'replace')}")
     if not r.stdout:
         raise RuntimeError("workspace fetch returned empty tarball")
     return r.stdout
@@ -409,8 +411,8 @@ def load_artifacts(path: str = "") -> dict[str, Any]:
         out["artifacts"] = [r for r in rows if isinstance(r, dict) and r.get("name")]
     links = doc.get("links")
     if isinstance(links, list):
-        out["links"] = [l for l in links
-                        if isinstance(l, dict) and l.get("path") and l.get("target")]
+        out["links"] = [link for link in links
+                        if isinstance(link, dict) and link.get("path") and link.get("target")]
     return out
 
 
@@ -1116,7 +1118,7 @@ class LeaseManager:
         token_for: Callable[[str], str],
         relay_token: str = "",
         config: LeaseConfig | None = None,
-        allocate: Callable[[str, str], dict] | None = None,
+        allocate: Callable[..., dict[str, Any]] | None = None,
         start_keepalive: Callable[[str, str], Any] | None = None,
         create_session: Callable[[str, str], str] | None = None,
         execute_code: Callable[..., tuple] | None = None,
@@ -1438,13 +1440,13 @@ class LeaseManager:
                 timeout=60, access_token=token, endpoint=endpoint)
             for i in range(0, len(b64), chunk):
                 part = b64[i:i + chunk]
-                code = ("open('/tmp/newapi-sync.tar.gz.b64','a').write(%r)\n"
-                        "print('__WORKSPACE_SYNC__ chunk %d')" % (part, i // chunk))
+                code = (f"open('/tmp/newapi-sync.tar.gz.b64','a').write({part!r})\n"
+                        f"print('__WORKSPACE_SYNC__ chunk {i // chunk}')")
                 _o, _e, rc = self.execute_code(
                     proxy_url, proxy_token, kernel_id, code,
                     timeout=120, access_token=token, endpoint=endpoint)
                 if rc != 0:
-                    raise RuntimeError("chunk %d rc=%s" % (i // chunk, rc))
+                    raise RuntimeError(f"chunk {i // chunk} rc={rc}")
             done_code = (
                 "import base64, tarfile\n"
                 "raw = open('/tmp/newapi-sync.tar.gz.b64','rb').read()\n"
@@ -1462,8 +1464,8 @@ class LeaseManager:
                 proxy_url, proxy_token, kernel_id, done_code,
                 timeout=120, access_token=token, endpoint=endpoint)
             if rc != 0:
-                raise RuntimeError("extract rc=%s %s" % (
-                    rc, (stderr or stdout or "")[-200:]))
+                raise RuntimeError(
+                    f"extract rc={rc} {(stderr or stdout or '')[-200:]}")
             logger.info("workspace_synced lease_id=%s bytes=%d chunks=%d",
                         lease_id, len(blob), (len(b64) + chunk - 1) // chunk)
             return True
@@ -1667,8 +1669,9 @@ class LeaseManager:
                     live.get("kernel_id") or "", code, timeout=60,
                     access_token=token, endpoint=endpoint)
                 if rc != 0:
-                    raise RuntimeError("kill script rc=%s %s" % (
-                        rc, _redact((stderr or stdout or "")[-200:], token)))
+                    raise RuntimeError(
+                        f"kill script rc={rc} "
+                        f"{_redact((stderr or stdout or '')[-200:], token)}")
             except Exception as exc:  # noqa: BLE001 — 远端进程杀不掉不阻塞状态收尾
                 cleanup_error = _redact(f"{type(exc).__name__}: {exc}", token)
             keepalive = live.get("keepalive")
@@ -1829,7 +1832,7 @@ class LeaseManager:
             # 恢复失败 = 租约即将 lost：旧 keepalive 必须停掉，_live 不能继续
             # 指向一个已经不可达的 runtime。
             with self._lock:
-                old = self._live.pop(lease_id, None) or {}
+                old = self._live.pop(lease_id, {})
             old_keepalive = old.get("keepalive")
             if old_keepalive is not None and old_keepalive is not keepalive:
                 try:
@@ -1977,8 +1980,8 @@ class LeaseManager:
             except (json.JSONDecodeError, AttributeError):
                 alive = False
             return alive, "" if alive else "bridge serve 不在了", True
-        return False, "probe rc=%s %s" % (rc, _redact(
-            (stderr or stdout or "")[-160:], token, self.relay_token)), True
+        err = _redact((stderr or stdout or "")[-160:], token, self.relay_token)
+        return False, f"probe rc={rc} {err}", True
 
     def _restart_serve(self, lease_id: str, rec: dict[str, Any],
                        live: dict[str, Any], token: str) -> bool:

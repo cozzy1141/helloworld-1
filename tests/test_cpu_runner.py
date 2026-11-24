@@ -110,7 +110,7 @@ class CpuRunnerTest(unittest.TestCase):
         src = (
             "import os, sys\n"
             "p = sys.argv[sys.argv.index('--out') + 1]\n"
-            "os.symlink(%r, p)\n" % str(target)
+            f"os.symlink({str(target)!r}, p)\n"
         )
         self.run_src(src, ["--out", str(self.work / "out.json")])
         self.assertIsNone(cpu_runner.read_artifact(self.work / "out.json"))

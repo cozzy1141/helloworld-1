@@ -20,8 +20,9 @@ import secrets
 import shutil
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 MAX_UPLOAD_BYTES = 128 * 1024
 MAX_UPLOAD_BYTES_HARD = 1024 * 1024

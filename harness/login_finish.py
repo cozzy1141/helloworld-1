@@ -21,7 +21,6 @@ os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
-
 from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES
 
 STATE = Path(__file__).with_name("oauth_state.json")

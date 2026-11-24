@@ -37,6 +37,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
+from typing import Any
 
 import requests
 
@@ -62,7 +63,7 @@ LOG = logging_setup.get_logger("bridge-executor")
 
 
 def log(msg: str, *, level: int = logging.INFO, event: str = "provider",
-        **fields: object) -> None:
+        **fields: Any) -> None:
     LOG.log(level, msg, extra=logging_setup.make_extra(event=event, **fields))
 
 
@@ -424,17 +425,18 @@ def ensure_relay(bridge: str, token_file: str) -> None:
         raise RuntimeError("relay 刚重启过仍不可用，下轮再试")
     RELAY_SPAWN_AT = time.time()
     tok = Path(token_file).read_text().strip()
-    log = open(STATE_DIR / "relay.log", "ab")
+    log_file = open(STATE_DIR / "relay.log", "ab")
     env = dict(os.environ, RELAY_TOKEN=tok)
     proc = subprocess.Popen([bridge, "relay", "-listen", RELAY_LISTEN,
                              "-backend", RELAY_BACKEND, "-token-env", "RELAY_TOKEN"],
-                            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
                             start_new_session=True, env=env)
     RELAY_PID.write_text(str(proc.pid))
     for _ in range(20):
         time.sleep(0.3)
         if relay_agents() is not None:
-            log.write(b"[bridge-executor] relay ready\n"); log.flush()
+            log_file.write(b"[bridge-executor] relay ready\n")
+            log_file.flush()
             return
     raise RuntimeError("第二 relay 起不来")
 

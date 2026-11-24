@@ -34,6 +34,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -138,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     env_out = str(Path(args.env_out).expanduser())
     all_secrets: dict[str, str] = {}
     all_plain: dict[str, str] = {}
-    report = []
+    report: list[dict[str, Any]] = []
     for spec_path in specs:
         p = Path(spec_path).expanduser()
         try:
@@ -147,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{p}: 读取/解析失败：{type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
         found = 0
-        for path, env in iter_envs(spec):
+        for _path, env in iter_envs(spec):
             secrets, plain = split_env(env)
             found += len(secrets)
             for key, value in secrets.items():
