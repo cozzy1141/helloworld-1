@@ -41,7 +41,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    pids_limit: 512
+    pids_limit: 1024
     cpus: "2.0"
     stop_grace_period: 30s
     healthcheck:
