@@ -103,6 +103,11 @@ class LoggingSetupTest(unittest.TestCase):
         path = ls.resolve_file(self.dir, f"{self.component}.jsonl")
         self.assertIsNotNone(path)
         self.assertIsNone(ls.resolve_file(self.dir, "../admin.jsonl"))
+        self.assertIsNone(ls.resolve_file(self.dir, "../../etc.jsonl"))
+        self.assertIsNone(ls.resolve_file(self.dir, "/etc/passwd"))
+        self.assertIsNone(ls.resolve_file(self.dir, ""))
+        self.assertIsNone(ls.read_file(self.dir, "../admin.jsonl"))
+        self.assertIsNone(ls.read_file(self.dir, "/etc/passwd"))
         self.assertIsNone(ls.resolve_file(self.dir, "not-a-log.txt"))
         link = self.dir / "evil.jsonl"
         try:

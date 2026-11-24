@@ -794,6 +794,43 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(out["last_error"], "探活失败：x")
         self.assertEqual(lh.summarize({"leases": []})["status"], "none")
 
+    # —— 租约名 / npm 包名白名单（防 shell 注入） ——
+
+    def test_lease_name_rejects_shell_metachars(self):
+        bad = ["x'; id; echo '", "a b", "a/b", "", "a\nb",
+               "a$b", "a`id`", "a|id", "a$(id)", "a\nb", "-x;id"]
+        for name in bad:
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    el.LeaseConfig(name=name)
+
+    def test_lease_name_accepts_normal_names(self):
+        for name in ("colab", "colab-gpu-1", "a.b_c", "x"):
+            with self.subTest(name=name):
+                self.assertEqual(el.LeaseConfig(name=name).name, name)
+
+    def test_pi_package_rejects_shell_metachars(self):
+        for package in ("x; id", "x | id", "x y", "@scope/pkg@1.2.3;id"):
+            with self.subTest(package=package):
+                with self.assertRaises(ValueError):
+                    el.LeaseConfig(pi_package=package)
+        self.assertEqual(
+            el.LeaseConfig(pi_package="@earendil-works/pi-coding-agent@1.5.2").pi_package,
+            "@earendil-works/pi-coding-agent@1.5.2")
+
+    def test_bootstrap_kill_old_uses_list_form_pkill(self):
+        self.cfg.artifacts_enabled = False
+        code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
+        self.assertIn(
+            'subprocess.run(["pkill", "-f", "bridge serve .* -name " + NAME]',
+            code)
+        self.assertNotIn("pkill -f 'bridge serve", code)
+        self.assertNotIn('sh("pkill', code)
+
+    def test_bootstrap_rejects_bad_lease_name(self):
+        with self.assertRaises(ValueError):
+            el.build_bootstrap(el.LeaseConfig(name="bad name"), RELAY_TOKEN)
+
 
 if __name__ == "__main__":
     unittest.main()

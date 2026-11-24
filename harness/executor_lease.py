@@ -128,9 +128,38 @@ class LeaseBadState(LeaseError):
 
 # —— 配置 ——
 
+#: 租约名白名单：只允许字母/数字/_/./-。name 会进 Colab 侧 bootstrap 模板
+#: 的 pkill/pgrep 命令行（见 kill_old），含 shell 元字符（引号、分号、$ 等）
+#: 的名字可突破单引号引用执行任意命令；创建/加载时即拒绝。
+LEASE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+#: npm 包名白名单（同理进模板的 `npm i -g` 命令行）。
+NPM_PACKAGE_RE = re.compile(r"^(@[A-Za-z0-9_.-]+/)?[A-Za-z0-9_.-]+(@[0-9][0-9A-Za-z.-]*)?$")
+
+
+def validate_lease_name(name: str) -> str:
+    """校验租约名；非法时 raise ValueError。"""
+    if not isinstance(name, str) or not LEASE_NAME_RE.fullmatch(name):
+        raise ValueError(
+            "invalid lease name %r: only [A-Za-z0-9_.-] allowed" % (name,))
+    return name
+
+
+def validate_npm_package(package: str) -> str:
+    """校验 npm 包名（scope/name@version）；非法时 raise ValueError。"""
+    if not isinstance(package, str) or not NPM_PACKAGE_RE.fullmatch(package):
+        raise ValueError("invalid npm package %r" % (package,))
+    return package
+
+
 @dataclass
 class LeaseConfig:
     """非敏感配置。真正的 token 永远由 token_for 在运行时取。"""
+
+    def __post_init__(self) -> None:
+        # name / pi_package 会渲染进 Colab 侧模板的 shell 命令行，创建时即
+        # 做白名单校验（见 validate_lease_name / validate_npm_package）。
+        validate_lease_name(self.name)
+        validate_npm_package(self.pi_package)
 
     accelerator: str = DEFAULT_ACCELERATOR       # allocate_runtime 的第二个参数
     display_accelerator: str = DEFAULT_DISPLAY_ACCELERATOR
@@ -883,7 +912,10 @@ def install_pi(node_version):
 
 
 def kill_old():
-    sh("pkill -f 'bridge serve .* -name %s' || true" % NAME, timeout=30)
+    # 列表形式调 pkill（不用 shell）：NAME 即便含元字符也不会被解释；
+    # 另有 LeaseConfig.__post_init__ 的白名单做第一道防线。
+    subprocess.run(["pkill", "-f", "bridge serve .* -name " + NAME],
+                   capture_output=True, text=True, timeout=30)
     try:
         if os.path.exists(PIDFILE):
             os.unlink(PIDFILE)
