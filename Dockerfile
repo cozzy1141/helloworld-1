@@ -1,0 +1,54 @@
+# colab-lab 管理员后台镜像：python3 -m harness admin（stdlib http.server）。
+#
+#   docker build -t colab-lab:local .
+#   docker run --rm -p 8790:8790 \
+#     -v ~/.config/colab-lab:/home/colab/.config/colab-lab \
+#     -v ~/.local/state/colab-lab:/home/colab/.local/state/colab-lab \
+#     -v ~/.config/bridge:/home/colab/.config/bridge \
+#     ghcr.io/stickland1101/colab-lab:latest \
+#     admin --host 0.0.0.0 --port 8790 --trust-proxy --secure-cookie \
+#       --bridge-bin /usr/local/bin/bridge \
+#       --bridge-public-url https://colab.uglycat.cc \
+#       --relay-token-file /home/colab/.config/bridge/colab.token \
+#       --lease-state-file /home/colab/.config/bridge/colab-lease.json \
+#       --lease-relay-url wss://colab.uglycat.cc/v1/tunnel/register \
+#       --lease-ttl 39600 --ensure-lease primary
+#
+# 运行时参数（bridge-bin、token/lease 文件、ensure-lease 等）不要烘进镜像，
+# 用挂载卷 + 命令行传入；cloudflared tunnel 另起（token 是秘密，不进镜像）。
+# python:3.11-slim 是 Debian 12，与服务器 Python 3.11.2 / Debian 12 对齐。
+
+FROM python:3.11-slim
+
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="colab-lab" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="Colab GPU runtime lease manager + admin backend"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+# rclone 是 vault 备份的外部二进制依赖（不是 pip 包）；curl 供 HEALTHCHECK 用。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates bash rclone \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 colab \
+    && useradd -m -u 1000 -g colab -s /bin/bash colab \
+    && mkdir -p /app/results /home/colab/.config /home/colab/.local/state \
+    && chown -R colab:colab /app /home/colab
+
+WORKDIR /app
+COPY requirements.txt pyproject.toml ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY harness/ ./harness/
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint
+RUN chmod 0755 /usr/local/bin/entrypoint
+
+USER colab
+EXPOSE 8790
+# /api/session 是公开路由（无需登录），run_lab.sh 也是这么探活的。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["curl", "-f", "http://127.0.0.1:8790/api/session"]
+ENTRYPOINT ["/usr/local/bin/entrypoint"]
+CMD ["admin", "--host", "0.0.0.0", "--port", "8790"]

@@ -1,0 +1,31 @@
+# Docker 构建上下文裁剪：只保留镜像运行需要的文件。
+# 敏感文件绝不能进镜像：.env、vault.json、master.key、*.token、state.json、
+# *.bak、results/*.json（与 .gitignore 一致）。
+.git
+.gitignore
+.github
+.dockerignore
+Dockerfile
+docker/*
+!docker/entrypoint.sh
+__pycache__/
+**/__pycache__/
+*.pyc
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.env
+vault.json
+master.key
+*.token
+state.json
+*.bak
+*.bak-*
+results/
+notebooks/
+patches/
+docs/
+tests/
+README.md
+requirements-dev.txt
