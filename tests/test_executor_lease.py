@@ -656,6 +656,52 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertTrue(row["degraded"])
         self.assertEqual(row["status"], el.LEASE_ACTIVE)
 
+    # —— 到期前轮换 ——
+
+    def test_maybe_rotate_noop_when_plenty_remaining(self):
+        rec = self._seed(expires_at=time.time() + 7200)
+        self.assertFalse(self.mgr.maybe_rotate(rec, time.time()))
+        self.assertIsNone(self.mgr.get(rec["id"]).get("rotation"))
+
+    def test_maybe_rotate_marks_scheduled(self):
+        state_file = self.base / "colab-lease.json"
+        self.cfg.state_file = str(state_file)
+        rec = self._seed(expires_at=time.time() + 1000)
+        self.assertFalse(self.mgr.maybe_rotate(rec, time.time()))
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out.get("rotation"), "scheduled")
+        doc = json.loads(state_file.read_text())
+        self.assertEqual(doc["leases"][0]["rotation"], "scheduled")
+
+    def test_maybe_rotate_switches_before_expiry(self):
+        rec = self._seed(expires_at=time.time() + 100)
+        self.assertTrue(self.mgr.maybe_rotate(rec, time.time()))
+        deadline = time.time() + 10
+        new_rec = None
+        while time.time() < deadline:
+            leases = self.store.leases()
+            olds = [r for r in leases if r["id"] == rec["id"]]
+            news = [r for r in leases if r.get("rotated_from") == rec["id"]]
+            if olds and olds[0]["status"] == el.LEASE_STOPPED and news:
+                new_rec = news[0]
+                break
+            time.sleep(0.01)
+        self.assertIsNotNone(new_rec, "轮换应停旧建新")
+        self.assertEqual(new_rec["rotated_from_endpoint"], "m-s-test")
+        self.assertEqual(self.mgr.get(rec["id"])["reason"], "rotate")
+        # 新租约 bootstrap 跑完变 active（FakeRuntime 全程假执行）。
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if self.mgr.get(new_rec["id"])["status"] == el.LEASE_ACTIVE:
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.mgr.get(new_rec["id"])["status"], el.LEASE_ACTIVE)
+
+    def test_maybe_rotate_skips_when_failed(self):
+        rec = self._seed(expires_at=time.time() + 100, rotation="failed")
+        self.assertFalse(self.mgr.maybe_rotate(rec, time.time()))
+        self.assertEqual(len(self.store.leases()), 1, "失败过的轮换不再重复触发")
+
     # —— 可观测性 ——
 
     def test_restore_endpoint_changed_marks_lost_with_reason(self):

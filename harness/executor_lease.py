@@ -75,6 +75,10 @@ PROBE_FAIL_LIMIT = 4
 #: probe_failures 达到该值时标记 degraded：bridge 停接新会话，但已有
 #: 会话的接续不受影响；达到 PROBE_FAIL_LIMIT 才走完整恢复。
 PROBE_DEGRADED_AT = 2
+#: 到期前主动轮换：剩余时间低于 ROTATE_BEFORE_S 时标记 rotation=scheduled；
+#: 低于 ROTATE_GRACE_S 时停旧建新（单 runtime 槽位，无法双租约并行）。
+ROTATE_BEFORE_S = 1800
+ROTATE_GRACE_S = 300
 MAX_ERROR_CHARS = 500
 #: Colab 用 notebook hash 识别“同一个 runtime 申请”。必须稳定，否则每次恢复都会
 #: 新开一份 runtime；命名空间和 GPU provider 区分开，避免误复用 GPU runtime。
@@ -159,6 +163,9 @@ class LeaseConfig:
     #: probe_fail_limit 才走完整恢复（见 _probe_active）。
     probe_fail_limit: int = PROBE_FAIL_LIMIT
     probe_degraded_at: int = PROBE_DEGRADED_AT
+    #: 到期前轮换阈值（秒）：见 maybe_rotate。
+    rotate_before_s: int = ROTATE_BEFORE_S
+    rotate_grace_s: int = ROTATE_GRACE_S
     #: 失败/停止时是否强制 unassign。默认 False，见模块文档。
     unassign_on_stop: bool = False
     #: 发布给 bridge 调度器的公开租约文件（不含 token）。
@@ -1713,9 +1720,94 @@ class LeaseManager:
                         pass
                     continue
                 try:
+                    rotating = self.maybe_rotate(rec, now)
+                except Exception:  # noqa: BLE001 — 轮换失败不能拖垮监控
+                    rotating = False
+                if rotating:
+                    continue
+                try:
                     self._probe_active(rec, now)
                 except Exception:  # noqa: BLE001 — 探活失败不能拖垮监控
                     pass
+
+    def maybe_rotate(self, rec: dict[str, Any], now: float) -> bool:
+        """到期前主动轮换。返回 True 表示已触发停旧建新，本轮跳过探活。
+
+        单 runtime 槽位（免费档）下无法双租约并行，采用“标记 + 到期前切
+        换”：剩余 < rotate_before_s 时标记 rotation=scheduled（bridge 本
+        来就在 <900s 停接新会话、<600s 排空）；剩余 <= rotate_grace_s 时
+        停旧建新——stop 不 unassign，bootstrap 用稳定 notebook hash 大概率
+        复用同一 runtime，新会话暂停约一个 bootstrap 的时间（热缓存通常
+        1 分钟内）。新租约记录 rotated_from/endpoint，方便回滚。
+        轮换失败不致命：admin 的 ensure 线程（5 分钟一轮）会在旧租约终态
+        后补建；rotation=failed 时不再重复触发。
+        """
+        lease_id = rec["id"]
+        expires = rec.get("expires_at")
+        if not expires:
+            return False
+        remaining = float(expires) - now
+        before = float(getattr(self.cfg, "rotate_before_s", ROTATE_BEFORE_S)
+                       or ROTATE_BEFORE_S)
+        grace = float(getattr(self.cfg, "rotate_grace_s", ROTATE_GRACE_S)
+                      or ROTATE_GRACE_S)
+        if remaining > before:
+            return False
+        rotation = rec.get("rotation")
+        if rotation in ("in_progress", "done", "failed"):
+            return rotation == "in_progress"
+        if remaining > grace:
+            if rotation != "scheduled":
+                self._update_if(lease_id, LEASE_ACTIVE, rotation="scheduled",
+                                updated=self.now())
+                logger.info("lease_rotate_scheduled lease_id=%s remaining_s=%.0f",
+                            lease_id, remaining)
+            return False
+        updated = self._update_if(lease_id, LEASE_ACTIVE, rotation="in_progress",
+                                  updated=self.now())
+        if updated is None:
+            return False  # stop 已接管
+        logger.info("lease_rotate_start lease_id=%s remaining_s=%.0f",
+                    lease_id, remaining)
+        self._spawn(self._rotate_worker, lease_id, rec.get("account") or "",
+                    rec.get("endpoint") or "")
+        return True
+
+    def _rotate_worker(self, old_id: str, account: str, old_endpoint: str) -> None:
+        """轮换后台线程：停旧租约（同步），再建新租约（异步 bootstrap）。"""
+        try:
+            try:
+                self.stop(old_id, reason="rotate", async_=False)
+            except Exception:
+                # 旧租约可能已被 stop/TTL 接管；只要它已终态就继续建新。
+                cur = self.store.find_lease(old_id)
+                if cur is not None and cur.get("status") not in TERMINAL_STATUSES:
+                    raise
+            try:
+                new_rec = self.create(account, async_=True)
+            except LeaseConflict:
+                # 并发 ensure/create 已建了新的；复用它。
+                existing = self._holding_for(account)
+                if existing is None:
+                    raise
+                new_rec = existing
+            self._update(new_rec["id"], rotated_from=old_id,
+                         rotated_from_endpoint=old_endpoint or None)
+            try:
+                self._update(old_id, rotation="done", updated=self.now())
+            except Exception:  # noqa: BLE001 — 旧租约已终态，标记失败不影响轮换
+                pass
+            logger.info("lease_rotated old_id=%s new_id=%s endpoint=%s",
+                        old_id, new_rec["id"], old_endpoint or "")
+        except Exception as exc:  # noqa: BLE001 — 轮换失败不致命，ensure 线程会补建
+            logger.warning("lease_rotate_failed old_id=%s error=%s",
+                           old_id, type(exc).__name__)
+            try:
+                self._update(old_id, rotation="failed", updated=self.now())
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            self._forget(threading.current_thread())
 
     def _probe_once(self, proxy_url: str, proxy_token: str, kernel_id: str,
                     token: str, endpoint: str) -> tuple[bool, str, bool]:
