@@ -118,11 +118,12 @@ func (u LocalUsage) CLIFor(agent string) int {
 }
 
 // isAdapterArgv 只看可执行名：claude CLI 的路径里也含 claude-agent-acp，
-// 按整条 cmd 匹配会把 CLI 误记成 adapter。
+// 按整条 cmd 匹配会把 CLI 误记成 adapter。acp-remote 是远端 adapter 的
+// 本地代理进程，同样计为 adapter（进清理分组、计入 adapter 预算）。
 func isAdapterArgv(argv []string) bool {
 	for i := 0; i < len(argv) && i < 2; i++ {
 		switch filepath.Base(argv[i]) {
-		case "claude-agent-acp", "pi-acp":
+		case "claude-agent-acp", "pi-acp", "acp-remote":
 			return true
 		}
 	}

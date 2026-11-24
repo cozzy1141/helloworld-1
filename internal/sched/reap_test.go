@@ -476,3 +476,74 @@ func TestReapPolicyDefaultsAndFloor(t *testing.T) {
 		t.Fatalf("grace/max = %d/%d, want 5/20", got.Reap.GraceS, got.Reap.MaxKills)
 	}
 }
+
+func TestIsAdapterArgvRemote(t *testing.T) {
+	if !isAdapterArgv([]string{"/work/.bridge/bin/acp-remote", "-backend", "agent"}) {
+		t.Fatal("isAdapterArgv should match acp-remote")
+	}
+	if !isAdapterArgv([]string{"acp-remote"}) {
+		t.Fatal("isAdapterArgv should match bare acp-remote")
+	}
+	if isAdapterArgv([]string{"/usr/local/bin/codeg-server"}) {
+		t.Fatal("isAdapterArgv should not match codeg-server")
+	}
+}
+
+func TestIsReapWrapperArgvRemote(t *testing.T) {
+	if !isReapWrapperArgv([]string{"/work/.bridge/bin/acp-remote", "-backend", "agent"}) {
+		t.Fatal("isReapWrapperArgv should match acp-remote")
+	}
+}
+
+func addRemoteAdapter(t *testing.T, root string, pid int, caller string, ageSec int64) fakeProc {
+	t.Helper()
+	p := fakeProc{
+		PID:        pid,
+		PPID:       100,
+		Comm:       "acp-remote",
+		Argv:       []string{"/work/.bridge/bin/acp-remote", "-backend", "agent", "-adapter", "/work/acp-bun/claude-agent-acp"},
+		Caller:     caller,
+		StartTicks: ageTicks(testNow, testBtime, ageSec),
+	}
+	writeFakeProc(t, root, p)
+	return p
+}
+
+func TestReapKillsRemoteAdapterAfterSeenActive(t *testing.T) {
+	root := newFakeProcRoot(t, testNow, testBtime)
+	statePath := filepath.Join(root, "state.json")
+	uuid := "a1b2c3d4-1111-2222-3333-444455556666"
+	addCodeg(t, root, []string{"acp-conn-a1b2c3"})
+	addRemoteAdapter(t, root, 200, uuid, 900)
+	sig := newFakeSignaler(root)
+	cfg := baseReapConfig(root, statePath, sig)
+
+	// 第一轮：观察到活跃，写入状态；远端 adapter 应被计数、进分组。
+	rep, err := ReapCodegAdapters(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Adapters != 1 {
+		t.Fatalf("adapters=%d, want 1; rep=%+v", rep.Adapters, rep)
+	}
+	if rep.Groups != 1 || rep.Active != 1 {
+		t.Fatalf("groups/active = %d/%d, want 1/1; rep=%+v", rep.Groups, rep.Active, rep)
+	}
+	if len(sig.killed) != 0 {
+		t.Fatalf("active remote session killed on first run: %v", sig.killed)
+	}
+
+	// 第二轮：codeg 已断连（线程消失），adapter 仍在且够老，应被回收。
+	cfg.KeepNewest = 0
+	writeFile(t, filepath.Join(root, "100", "task", "1", "comm"), "tokio-runtime-w\n")
+	rep, err = ReapCodegAdapters(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Killed != 1 {
+		t.Fatalf("killed=%d, want 1; rep=%+v", rep.Killed, rep)
+	}
+	if got := sig.killed[200]; len(got) != 1 || got[0] != syscall.SIGTERM {
+		t.Fatalf("remote adapter signals = %v, want [TERM]", got)
+	}
+}

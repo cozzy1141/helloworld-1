@@ -205,3 +205,28 @@ func TestReapRemoteDisconnectsWhenAdapterSilent(t *testing.T) {
 		t.Fatalf("disconnect = %v, want [%s]", api.disconnected, uuid)
 	}
 }
+
+// agent_type 没写 remote、但 adapter 是 acp-remote：应按远端处理，
+// 不能走本地“找不到 agent 进程就断开”的规则（否则未来 agent_type 改名就误杀）。
+func TestReapRemoteByAdapterBinaryWhenAgentTypeLacksRemote(t *testing.T) {
+	root := newFakeProcRoot(t, testNow, testBtime)
+	uuid := "55555555-6666-7777-8888-999999999999"
+	addCodeg(t, root, nil)
+	addZombieThread(t, root, 100, 150, uuid[:6], 900)
+	// adapter 是 acp-remote（远端 adapter 的本地代理），但 agent_type 没写 remote。
+	writeFakeProc(t, root, fakeProc{
+		PID: 300, PPID: 100, Comm: "acp-remote",
+		Argv: []string{"acp-remote", "-backend", "agent"}, Caller: uuid,
+		StartTicks: ageTicks(testNow, testBtime, 900),
+		IORead:     1000, IOWrite: 2000,
+	})
+	sig := newFakeSignaler(root)
+	api := &fakeCodegAPI{conns: []CodegConnection{{ID: uuid, AgentType: "custom:claude", Status: "connected"}}}
+	rep, err := ReapCodegAdapters(queuedReapConfig(root, sig, api))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Queued != 0 || len(api.disconnected) != 0 {
+		t.Fatalf("remote-by-binary session disconnected by local queued rule: %+v calls=%v", rep, api.disconnected)
+	}
+}

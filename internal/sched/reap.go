@@ -954,7 +954,8 @@ func reclaimQueueTimeouts(cfg ReapConfig, codegPID int, procs []reapProc, thread
 			age = 0
 		}
 		// 本地与远端用不同的“空转”定义，原因见函数头注释。
-		remote := isRemoteAgentType(c.AgentType)
+		// 远端判定看 agent_type，也看 adapter 二进制（acp-remote），两者任一命中即远端。
+		remote := reapConnectionIsRemote(codegPID, procs, c.AgentType, id)
 		var reason string
 		if remote {
 			// 先观测（记基线 / 刷新活动时间），再按“静默时长 + 线程年龄”双条件判定。
@@ -1028,6 +1029,32 @@ func reapAgentAlive(procs []reapProc, codegPID int, uuid string) bool {
 // Custom("claude-remote") 的写法。统一按含 "remote" 判定，未知类型默认本地。
 func isRemoteAgentType(agentType string) bool {
 	return strings.Contains(strings.ToLower(strings.TrimSpace(agentType)), "remote")
+}
+
+// isRemoteAdapterArgv 判断 adapter 命令行是否为远端 adapter 的本地代理进程
+// （acp-remote）。二进制名才是执行位置的可靠信号：acp-remote 拉起的 agent
+// 一定在远端，跟 agent_type 字符串写什么没关系。
+func isRemoteAdapterArgv(argv []string) bool {
+	for i := 0; i < len(argv) && i < 2; i++ {
+		if filepath.Base(argv[i]) == "acp-remote" {
+			return true
+		}
+	}
+	return false
+}
+
+// reapConnectionIsRemote 判断一条 codeg 连接是否为远端 adapter。
+// 两个信号任一命中即远端：agent_type 含 "remote"，或 adapter 进程的二进制
+// 是远端 adapter（acp-remote）。前者是字符串约定，改名就失效；后者是执行
+// 位置的可靠信号，两者结合互为兜底。
+func reapConnectionIsRemote(codegPID int, procs []reapProc, agentType, id string) bool {
+	if isRemoteAgentType(agentType) {
+		return true
+	}
+	if adapter := reapAdapterProc(procs, codegPID, id); adapter != nil && isRemoteAdapterArgv(adapter.Argv) {
+		return true
+	}
+	return false
 }
 
 // reapAdapterProc 返回某个连接的 adapter 进程（与 reapAdapterAlive 同一判定，
@@ -1350,7 +1377,7 @@ func isReapWrapperArgv(argv []string) bool {
 		return false
 	}
 	switch filepath.Base(argv[0]) {
-	case "claude", "claude-real", "pi", "bridge", "codeg-mcp":
+	case "claude", "claude-real", "pi", "bridge", "codeg-mcp", "acp-remote":
 		return true
 	}
 	return false
