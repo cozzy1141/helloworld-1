@@ -51,6 +51,8 @@ class FakeRuntime:
         self.exec_errors: list[str] = []
         self.endpoint = "m-s-test"
         self.probe_stdout = PROBE_ALIVE
+        # 置 True 时：一次 bootstrap 执行会让 serve 重新活过来（模拟原地重启成功）。
+        self.restart_fixes_serve = False
 
     def allocate(self, token, accelerator, notebook_hash=None):
         self.allocate_calls.append((token, accelerator, notebook_hash))
@@ -74,6 +76,9 @@ class FakeRuntime:
                      *, timeout, access_token, endpoint):
         if "__BRIDGE_BOOTSTRAP__" in code:
             self.bootstrap_started.set()
+            if self.restart_fixes_serve:
+                # 原地重启 serve：bootstrap 跑完后探活恢复。
+                self.probe_stdout = PROBE_ALIVE
             if self.exec_gate is not None:
                 self.exec_gate.wait(5)
         if "__BRIDGE_PROBE__" in code:
@@ -572,19 +577,140 @@ class LeaseManagerTest(unittest.TestCase):
         self.cfg.probe_interval_s = 0.001
         rec = self.mgr.create("primary", async_=False)
         self.rt.probe_stdout = PROBE_DEAD
-        # 第一次只记失败，不立刻判死（给瞬时抖动留窗口）。
+        # 第 1 次只记失败，不立刻判死（给瞬时抖动留窗口）。
         self.mgr._probe_active(rec, time.time() + 1000)
         mid = self.mgr.get(rec["id"])
         self.assertEqual(mid["status"], el.LEASE_ACTIVE)
         self.assertEqual(mid.get("probe_failures"), 1)
-        # 第二次失败后做完整恢复；恢复探活仍死 -> lost，并发布给调度器。
+        self.assertFalse(mid.get("degraded"))
+        # 第 2 次失败标记 degraded（bridge 停接新会话），同时原地重启 serve；
+        # FakeRuntime 里 serve 仍死，重启失败，继续计数。
+        self.mgr._probe_active(mid, time.time() + 2000)
+        mid2 = self.mgr.get(rec["id"])
+        self.assertEqual(mid2["status"], el.LEASE_ACTIVE)
+        self.assertEqual(mid2.get("probe_failures"), 2)
+        self.assertTrue(mid2.get("degraded"))
+        # 第 3 次失败仍只计数，不恢复。
+        self.mgr._probe_active(mid2, time.time() + 3000)
+        mid3 = self.mgr.get(rec["id"])
+        self.assertEqual(mid3["status"], el.LEASE_ACTIVE)
+        self.assertEqual(mid3.get("probe_failures"), 3)
+        self.assertTrue(mid3.get("degraded"))
+        # 第 4 次失败后做完整恢复；恢复探活仍死 -> lost，并发布给调度器。
         state_file = self.base / "colab-lease.json"
         self.cfg.state_file = str(state_file)
-        self.mgr._probe_active(mid, time.time() + 2000)
+        self.mgr._probe_active(mid3, time.time() + 4000)
         final = self.mgr.get(rec["id"])
         self.assertEqual(final["status"], el.LEASE_LOST)
+        self.assertEqual(final.get("lost_reason"), "probe_failed_4x")
         doc = json.loads(state_file.read_text())
         self.assertEqual(doc["leases"][0]["status"], el.LEASE_LOST)
+        self.assertEqual(doc["leases"][0]["lost_reason"], "probe_failed_4x")
+        self.assertEqual(doc["leases"][0]["probe_failures"], 4)
+
+    def test_probe_degraded_restart_serve_recovers(self):
+        self.cfg.probe_interval_s = 0.001
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.probe_stdout = PROBE_DEAD
+        self.rt.restart_fixes_serve = True
+        self.mgr._probe_active(rec, time.time() + 1000)
+        mid = self.mgr.get(rec["id"])
+        self.assertEqual(mid.get("probe_failures"), 1)
+        self.assertFalse(mid.get("degraded"))
+        # 第 2 次失败标记 degraded 并原地重启 serve；重启后探活通过，清零。
+        self.mgr._probe_active(mid, time.time() + 2000)
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertEqual(out.get("probe_failures"), 0)
+        self.assertFalse(out.get("degraded"))
+        self.assertIsNone(out.get("error"))
+        boots = [e for e in self.rt.execs if "__BRIDGE_BOOTSTRAP__" in e["code"]]
+        self.assertEqual(len(boots), 2, "degraded 时应原地重跑一次 bootstrap（1 创建 + 1 重启）")
+
+    def test_probe_success_clears_degraded(self):
+        self.cfg.probe_interval_s = 0.001
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.probe_stdout = PROBE_DEAD
+        self.mgr._probe_active(rec, time.time() + 1000)
+        mid = self.mgr.get(rec["id"])
+        self.mgr._probe_active(mid, time.time() + 2000)
+        deg = self.mgr.get(rec["id"])
+        self.assertTrue(deg.get("degraded"))
+        # serve 恢复后探活通过，degraded 取消、计数清零。
+        self.rt.probe_stdout = PROBE_ALIVE
+        self.mgr._probe_active(deg, time.time() + 3000)
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out.get("probe_failures"), 0)
+        self.assertFalse(out.get("degraded"))
+
+    def test_probe_degraded_is_published(self):
+        state_file = self.base / "colab-lease.json"
+        self.cfg.state_file = str(state_file)
+        self.cfg.probe_interval_s = 0.001
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.probe_stdout = PROBE_DEAD
+        self.mgr._probe_active(rec, time.time() + 1000)
+        self.mgr._probe_active(self.mgr.get(rec["id"]), time.time() + 2000)
+        doc = json.loads(state_file.read_text())
+        row = doc["leases"][0]
+        self.assertTrue(row["degraded"])
+        self.assertEqual(row["status"], el.LEASE_ACTIVE)
+
+    # —— 可观测性 ——
+
+    def test_restore_endpoint_changed_marks_lost_with_reason(self):
+        rec = self._seed()
+        self.rt.endpoint = "m-s-other"
+        self.mgr.restore()
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out["status"], el.LEASE_LOST)
+        self.assertEqual(out.get("lost_reason"), "endpoint_changed")
+
+    def test_restore_starting_is_lost_with_reason(self):
+        rec = self._seed(status=el.LEASE_STARTING)
+        self.mgr.restore()
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out["status"], el.LEASE_LOST)
+        self.assertEqual(out.get("lost_reason"), "restart_while_starting")
+
+    def test_publish_includes_probe_and_lost_fields(self):
+        state_file = self.base / "colab-lease.json"
+        self.cfg.state_file = str(state_file)
+        self.cfg.probe_interval_s = 0.001
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.probe_stdout = PROBE_DEAD
+        for i in range(4):
+            self.mgr._probe_active(self.mgr.get(rec["id"]),
+                                   time.time() + 1000 * (i + 1))
+        doc = json.loads(state_file.read_text())
+        row = doc["leases"][0]
+        self.assertEqual(row["status"], el.LEASE_LOST)
+        self.assertEqual(row["probe_failures"], 4)
+        self.assertTrue(row["last_probe_at"] > 0)
+        self.assertIn("恢复失败", row["last_error"])
+        self.assertEqual(row["lost_reason"], "probe_failed_4x")
+
+    def test_lease_health_summary(self):
+        import lease_health as lh
+
+        now = 1795500000
+        doc = {"version": 1, "leases": [
+            {"id": "old", "status": "lost", "updated": 100,
+             "expires_at": now - 100, "lost_reason": "endpoint_changed"},
+            {"id": "new", "status": "active", "updated": 200,
+             "expires_at": now + 3600, "degraded": True, "probe_failures": 2,
+             "last_probe_at": now - 60, "last_error": "探活失败：x",
+             "endpoint": "m-s-test", "account": "primary"},
+        ]}
+        out = lh.summarize(doc, now=now)
+        self.assertEqual(out["lease_id"], "new", "应取 updated 最大的租约")
+        self.assertEqual(out["status"], "active")
+        self.assertEqual(out["remaining_s"], 3600)
+        self.assertTrue(out["degraded"])
+        self.assertEqual(out["probe_failures"], 2)
+        self.assertEqual(out["last_probe_at"], now - 60)
+        self.assertEqual(out["last_error"], "探活失败：x")
+        self.assertEqual(lh.summarize({"leases": []})["status"], "none")
 
 
 if __name__ == "__main__":

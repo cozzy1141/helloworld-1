@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -38,6 +39,9 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+
+#: 结构化日志进 admin 日志（admin 用 logging_setup 配根日志器）。
+logger = logging.getLogger(__name__)
 
 # —— 状态机 ——
 
@@ -67,7 +71,10 @@ PROBE_TIMEOUT_S = 30
 MONITOR_INTERVAL_S = 30.0
 #: active 租约的周期探活；连续失败 PROBE_FAIL_LIMIT 次后才做完整恢复/判 lost。
 PROBE_INTERVAL_S = 60.0
-PROBE_FAIL_LIMIT = 2
+PROBE_FAIL_LIMIT = 4
+#: probe_failures 达到该值时标记 degraded：bridge 停接新会话，但已有
+#: 会话的接续不受影响；达到 PROBE_FAIL_LIMIT 才走完整恢复。
+PROBE_DEGRADED_AT = 2
 MAX_ERROR_CHARS = 500
 #: Colab 用 notebook hash 识别“同一个 runtime 申请”。必须稳定，否则每次恢复都会
 #: 新开一份 runtime；命名空间和 GPU provider 区分开，避免误复用 GPU runtime。
@@ -148,6 +155,10 @@ class LeaseConfig:
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
+    #: 探活失败阈值：达到 probe_degraded_at 标记 degraded，达到
+    #: probe_fail_limit 才走完整恢复（见 _probe_active）。
+    probe_fail_limit: int = PROBE_FAIL_LIMIT
+    probe_degraded_at: int = PROBE_DEGRADED_AT
     #: 失败/停止时是否强制 unassign。默认 False，见模块文档。
     unassign_on_stop: bool = False
     #: 发布给 bridge 调度器的公开租约文件（不含 token）。
@@ -276,6 +287,21 @@ def _redact(text: Any, *secrets: str) -> str:
         if secret:
             out = out.replace(secret, "…")
     return out[:MAX_ERROR_CHARS]
+
+
+def _lost_reason_from(exc: Exception) -> str:
+    """把恢复异常归类成稳定的 lost_reason（只用异常类型和已知常量子串，
+    不含 token/敏感信息；colab_api_error 后只跟异常类型名，不跟原文）。"""
+    msg = str(exc)
+    if "endpoint 不一致" in msg:
+        return "endpoint_changed"
+    if "bridge serve 不在了" in msg:
+        return "serve_unresponsive"
+    name = type(exc).__name__
+    if name in ("ConnectionError", "TimeoutError", "ConnectTimeout",
+                "ReadTimeout", "ConnectionResetError"):
+        return "colab_api_error:" + name
+    return "recover_failed:" + name
 
 
 def _marker(stdout: str, name: str) -> str | None:
@@ -1154,6 +1180,16 @@ class LeaseManager:
                 "id": rec.get("id") or "",
                 "status": rec.get("status") or "",
                 "accelerator": rec.get("accelerator") or "",
+                # degraded 是独立布尔字段（不是 status 值）：bridge 看到它只停
+                # 接新会话，不影响已有会话接续；status 仍为 active 才能继续探活。
+                "degraded": bool(rec.get("degraded")),
+                "rotation": rec.get("rotation") or "",
+                "rotated_from": rec.get("rotated_from") or "",
+                "rotated_from_endpoint": rec.get("rotated_from_endpoint") or "",
+                "probe_failures": int(rec.get("probe_failures") or 0),
+                "last_probe_at": int(rec.get("last_probe_at") or 0),
+                "last_error": (rec.get("error") or "")[:MAX_ERROR_CHARS],
+                "lost_reason": rec.get("lost_reason") or "",
                 "endpoint": rec.get("endpoint") or "",
                 # bridge 侧按 int64 解析（docs/LEASE-ROTATION.md §7.1）；浮点
                 # 时间戳会让 Go 的 encoding/json 直接拒绝整个文件。
@@ -1233,6 +1269,12 @@ class LeaseManager:
             "error": None,
             "reason": None,
             "recovered": False,
+            "degraded": False,
+            "probe_failures": 0,
+            "rotation": None,
+            "rotated_from": None,
+            "rotated_from_endpoint": None,
+            "lost_reason": None,
             "last_probe_at": None,
             "unassigned": False,
         }
@@ -1550,11 +1592,14 @@ class LeaseManager:
             elif status == LEASE_STARTING:
                 self._update(
                     rec["id"], status=LEASE_LOST, finished=self.now(),
-                    updated=self.now(), error="admin 重启时租约仍在 starting，无法确认远端状态")
+                    updated=self.now(),
+                    lost_reason="restart_while_starting",
+                    error="admin 重启时租约仍在 starting，无法确认远端状态")
             elif status == LEASE_ACTIVE:
                 self._recover(rec)
 
-    def _recover(self, rec: dict[str, Any]) -> None:
+    def _recover(self, rec: dict[str, Any], *,
+                 lost_reason: str | None = None) -> None:
         lease_id = rec["id"]
         token = ""
         keepalive = None
@@ -1612,7 +1657,8 @@ class LeaseManager:
             updated = self._update_if(
                 lease_id, LEASE_ACTIVE, status=LEASE_ACTIVE, endpoint=endpoint,
                 updated=self.now(), last_probe_at=self.now(),
-                probe_failures=0, recovered=True, error=None)
+                probe_failures=0, degraded=False, recovered=True, error=None,
+                lost_reason=None)
             if updated is None:
                 # stop 在恢复过程中接管了；别把新 serve 留在线上。
                 with self._lock:
@@ -1646,6 +1692,7 @@ class LeaseManager:
             self._update_if(
                 lease_id, LEASE_ACTIVE, status=LEASE_LOST, finished=self.now(),
                 updated=self.now(),
+                lost_reason=lost_reason or _lost_reason_from(exc),
                 error=_redact(f"恢复失败：{type(exc).__name__}: {exc}", token))
 
     def _monitor_loop(self) -> None:
@@ -1670,17 +1717,76 @@ class LeaseManager:
                 except Exception:  # noqa: BLE001 — 探活失败不能拖垮监控
                     pass
 
+    def _probe_once(self, proxy_url: str, proxy_token: str, kernel_id: str,
+                    token: str, endpoint: str) -> tuple[bool, str, bool]:
+        """执行一次探活。返回 (alive, err, runtime_alive)。
+
+        runtime_alive 表示 kernel 通路本身是通的（execute_code 正常返回）：
+        此时 serve 死了可以原地重启；反之 kernel 都不通，runtime 很可能已死。
+        """
+        if not kernel_id:
+            return False, "no kernel", False
+        try:
+            stdout, stderr, rc = self.execute_code(
+                proxy_url, proxy_token, kernel_id, build_probe_script(self.cfg),
+                timeout=PROBE_TIMEOUT_S, access_token=token, endpoint=endpoint)
+        except Exception as exc:  # noqa: BLE001
+            return False, _redact(f"{type(exc).__name__}: {exc}",
+                                  token, self.relay_token), False
+        if rc == 0:
+            raw = _marker(stdout or "", "__BRIDGE_PROBE__") or "{}"
+            try:
+                alive = bool(json.loads(raw).get("alive"))
+            except (json.JSONDecodeError, AttributeError):
+                alive = False
+            return alive, "" if alive else "bridge serve 不在了", True
+        return False, "probe rc=%s %s" % (rc, _redact(
+            (stderr or stdout or "")[-160:], token, self.relay_token)), True
+
+    def _restart_serve(self, lease_id: str, rec: dict[str, Any],
+                       live: dict[str, Any], token: str) -> bool:
+        """runtime 活着但 serve 死了：原地重跑 bootstrap（kill_old + start_bridge）。
+
+        返回 True 表示重启后探活通过。任何异常/超时都返回 False，调用方继续
+        走失败计数（不会因此丢租约）。阻塞 monitor 线程最多 300 秒；热
+        runtime 上 artifacts/pi 都有缓存，通常 1 分钟内完成。
+        """
+        try:
+            code = build_bootstrap(self.cfg, self.relay_token, lease_id=lease_id,
+                                   expires_at=rec.get("expires_at"))
+            stdout, stderr, rc = self.execute_code(
+                live.get("proxy_url") or "", live.get("proxy_token") or "",
+                live.get("kernel_id") or "", code,
+                timeout=min(int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S), 300),
+                access_token=token,
+                endpoint=live.get("endpoint") or rec.get("endpoint") or "")
+            if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
+                return False
+            alive, _err, _runtime_alive = self._probe_once(
+                live.get("proxy_url") or "", live.get("proxy_token") or "",
+                live.get("kernel_id") or "", token,
+                live.get("endpoint") or rec.get("endpoint") or "")
+            return alive
+        except Exception:  # noqa: BLE001 — 重启失败只影响本次探活，不改租约状态
+            return False
+
     def _probe_active(self, rec: dict[str, Any], now: float) -> None:
         """周期探活：lease 说 active，但远端 serve 可能已经消失。
 
         只靠 TTL 会让 admin 在最长 6 小时内继续发布 active，bridge 调度器
-        会把它当成可接活的执行端。这里每 PROBE_INTERVAL_S 探一次；连续失败
-        两次后走一次完整恢复（重新 allocate + 新 kernel + probe），仍然探不到
-        才标记 lost。探活本身不杀远端、不 unassign。
+        会把它当成可接活的执行端。这里每 PROBE_INTERVAL_S 探一次。
+        失败计数达到 probe_degraded_at 时先标记 degraded（bridge 停接新会
+        话、已有会话可接续），并在 runtime 还活着时原地重启一次 serve；
+        达到 probe_fail_limit 才走完整恢复（重新 allocate + 新 kernel +
+        probe），仍然探不到才标记 lost。探活本身不杀远端、不 unassign。
         """
         lease_id = rec["id"]
         interval = float(getattr(self.cfg, "probe_interval_s", PROBE_INTERVAL_S)
                          or PROBE_INTERVAL_S)
+        degraded_at = int(getattr(self.cfg, "probe_degraded_at", PROBE_DEGRADED_AT)
+                          or PROBE_DEGRADED_AT)
+        fail_limit = int(getattr(self.cfg, "probe_fail_limit", PROBE_FAIL_LIMIT)
+                         or PROBE_FAIL_LIMIT)
         last = float(rec.get("last_probe_at") or 0)
         if now - last < interval:
             return
@@ -1699,43 +1805,36 @@ class LeaseManager:
             proxy_url = live.get("proxy_url") or ""
             proxy_token = live.get("proxy_token") or ""
             kernel_id = live.get("kernel_id") or ""
-            alive = False
-            err = ""
-            if kernel_id:
-                try:
-                    stdout, stderr, rc = self.execute_code(
-                        proxy_url, proxy_token, kernel_id, build_probe_script(self.cfg),
-                        timeout=PROBE_TIMEOUT_S, access_token=token, endpoint=endpoint)
-                    if rc == 0:
-                        raw = _marker(stdout or "", "__BRIDGE_PROBE__") or "{}"
-                        try:
-                            alive = bool(json.loads(raw).get("alive"))
-                        except (json.JSONDecodeError, AttributeError):
-                            alive = False
-                    else:
-                        err = "probe rc=%s %s" % (rc, _redact(
-                            (stderr or stdout or "")[-160:], token, self.relay_token))
-                except Exception as exc:  # noqa: BLE001
-                    err = _redact(f"{type(exc).__name__}: {exc}", token, self.relay_token)
-            else:
-                err = "no kernel"
+            alive, err, runtime_alive = self._probe_once(
+                proxy_url, proxy_token, kernel_id, token, endpoint)
             if alive:
                 self._update_if(lease_id, LEASE_ACTIVE,
                                 last_probe_at=self.now(), updated=self.now(),
-                                probe_failures=0, error=None)
+                                probe_failures=0, degraded=False, error=None)
                 return
             failures = int(rec.get("probe_failures") or 0) + 1
+            degraded = failures >= degraded_at
             updated = self._update_if(
                 lease_id, LEASE_ACTIVE,
                 last_probe_at=self.now(), updated=self.now(),
                 probe_failures=failures,
+                degraded=degraded,
                 error="探活失败：" + (err or "bridge serve 不在了"))
             if updated is None:
                 return  # stop 已接管，别再触发恢复
-            if failures >= PROBE_FAIL_LIMIT:
+            if degraded and failures == degraded_at and runtime_alive and kernel_id:
+                # runtime 还活着，只是 serve 死了：原地重启一次 serve；成功
+                # 则清零失败计数、取消 degraded，不必走完整恢复。每个失败
+                # 周期只试一次（failures==degraded_at 时），避免反复重跑。
+                if self._restart_serve(lease_id, rec, live, token):
+                    self._update_if(lease_id, LEASE_ACTIVE,
+                                    last_probe_at=self.now(), updated=self.now(),
+                                    probe_failures=0, degraded=False, error=None)
+                    return
+            if failures >= fail_limit:
                 # kernel 可能已经死了：完整恢复一次。_recover 会重新探活，
                 # 仍然失败才把 lease 标记 lost（并发布给 bridge 调度器）。
-                self._recover(rec)
+                self._recover(rec, lost_reason="probe_failed_4x")
         finally:
             with self._lock:
                 self._probing.discard(lease_id)
