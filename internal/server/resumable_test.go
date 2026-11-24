@@ -51,9 +51,16 @@ func websocketHeaders(t *testing.T, rawURL, ts string) http.Header {
 
 func dialResumable(t *testing.T, tsURL, cwd, sessionID, token string, lastSeen uint64) *websocket.Conn {
 	t.Helper()
+	return dialResumableCmd(t, tsURL, cwd, sessionID, token, lastSeen, "printf A; sleep 1.2; printf B; sleep 30")
+}
+
+// dialResumableCmd 与 dialResumable 同款，但允许指定会话命令
+// （destroy 测试用它起一个带 setsid 逃逸子进程的会话）。
+func dialResumableCmd(t *testing.T, tsURL, cwd, sessionID, token string, lastSeen uint64, script string) *websocket.Conn {
+	t.Helper()
 	u := "ws" + tsURL[len("http"):] + "/v1/session?resume=1&cwd=" + url.QueryEscape(cwd) +
 		"&arg=" + url.QueryEscape("sh") + "&arg=" + url.QueryEscape("-c") +
-		"&arg=" + url.QueryEscape("printf A; sleep 1.2; printf B; sleep 30")
+		"&arg=" + url.QueryEscape(script)
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	h := websocketHeaders(t, u, ts)
 	d := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
