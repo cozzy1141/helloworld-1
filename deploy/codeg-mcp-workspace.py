@@ -11,7 +11,10 @@
       workspace_sync      控制面 <-> 执行端双向同步
   - 路径按 bridge path_map 翻译（/home/collin/<x> <-> /work/<x>）；
   - workspace_bash 执行前后做增量同步（较新者胜，不删除）；
-  - codeg-mcp 的 --parent-pid / token 原样传递，host tools 语义不变。
+  - codeg-mcp 的 --token 原样传递，host tools 语义不变；--parent-pid 在拉起
+    codeg-mcp 前去掉：relay 容器与宿主共享 PID 命名空间（PidMode=host），
+    codeg 的 pid 在宿主上通常不存在，codeg-mcp 会误判父进程已死而立即退出
+    （"parent process exited, shutting down"），导致 MCP 请求 60 秒超时。
 
 环境（由 codeg-mcp-relay.py 注入）：
   CODEG_REMOTE_CWD   执行端 CLI 的 cwd，例如 /work/bridge
@@ -624,6 +627,33 @@ if not CONTROL_BASH:
 WORKSPACE_NAMES = {t["name"] for t in WORKSPACE_TOOLS}
 
 
+def _strip_parent_pid(argv):
+    """Drop --parent-pid (and its value) before spawning codeg-mcp.
+
+    The relay passes --parent-pid=<codeg pid> through, but the relay
+    container shares the host PID namespace (PidMode=host), so the pid
+    codeg-mcp sees is a host pid that usually does not exist; codeg-mcp
+    then concludes its parent died and exits immediately
+    ("parent process exited, shutting down"), which makes every MCP
+    request time out after 60s. The relay already kills this proxy when
+    the connection ends, so codeg-mcp needs no parent watch here.
+    Handles both "--parent-pid 9" and "--parent-pid=9".
+    """
+    out = []
+    skip_next = False
+    for a in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if a == "--parent-pid":
+            skip_next = True
+            continue
+        if a.startswith("--parent-pid="):
+            continue
+        out.append(a)
+    return out
+
+
 class Proxy:
     def __init__(self):
         self.out_lock = threading.Lock()
@@ -638,8 +668,11 @@ class Proxy:
         env = dict(os.environ)
         env["HOME"] = LOCAL_HOME
         env.setdefault("WORKSPACE_ALLOW_CONTROL_BASH", "1" if CONTROL_BASH else "0")
+        child_argv = _strip_parent_pid(sys.argv[1:])
+        if len(child_argv) != len(sys.argv[1:]):
+            log("stripped --parent-pid from codeg-mcp argv (host PID namespace)")
         self.child = subprocess.Popen(
-            [MCP_BIN] + sys.argv[1:],
+            [MCP_BIN] + child_argv,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
             bufsize=0, close_fds=True, cwd=LOCAL_HOME, env=env,
         )
