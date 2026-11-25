@@ -9,7 +9,10 @@
       "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.109.1/claude-agent-acp-linux-x64.tar.gz",
       "sha256": "e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70",
       "dest_dir": "/work/acp-bun",
-      "members": ["claude-agent-acp", "claude"],
+      "members": [
+        "claude-agent-acp",
+        "claude"
+      ],
       "required": false
     },
     {
@@ -18,6 +21,14 @@
       "url": "https://github.com/ahmadaccino/pi-acpinator/releases/download/v0.1.0/pi-acpinator-linux-x64",
       "sha256": "766cba2aa9fc7c08075b0fcf78a14c5a3ea3f7ca5987b2c1c486ca6e5575f310",
       "dest": "/work/pi-acpinator",
+      "required": false
+    },
+    {
+      "name": "pi-acp-pkg",
+      "kind": "file",
+      "url": "https://github.com/stickland1101/bridge-artifacts/releases/download/pi-acp-pkg-v0.0.35-mcp1/pi-acp-pkg.mjs",
+      "sha256": "f85d2176474605f468691661a14d0135a663c67b89e3ad065db8e1e23fd853e2",
+      "dest": "/work/pi-acp-pkg.mjs",
       "required": false
     }
   ],
