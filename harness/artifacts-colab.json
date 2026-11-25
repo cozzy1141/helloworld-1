@@ -30,6 +30,17 @@
       "sha256": "c3834966465803081d543f184d1ed3aaf1fc11e6a767e29dda733a42f57f9602",
       "dest": "/work/pi-acp-pkg.cjs",
       "required": false
+    },
+    {
+      "name": "opencode",
+      "kind": "tar",
+      "url": "https://github.com/anomalyco/opencode/releases/download/v2.3.0/opencode-linux-x64.tar.gz",
+      "sha256": "fc0f81522aceeabac47693d88389efa2bc517ce74c2c38fd6967819fcc6e4d3b",
+      "dest_dir": "/work",
+      "members": [
+        "opencode"
+      ],
+      "required": false
     }
   ],
   "links": [
