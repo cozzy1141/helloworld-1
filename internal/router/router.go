@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -38,13 +39,27 @@ type Config struct {
 	MaxLoadPerCPU   float64 `json:"max_load_per_cpu"`
 	// —— 通用失败冷却（不只 Colab 有；语义与 sched.ColabPolicy 同名）——
 	// 连续失败达到阈值后，该后端在冷却期内直接判不健康（跳过探测），
-	// 冷却到期自动恢复；成功一次即清零。
+	// 冷却到期自动恢复；成功一次即清零（已被健康去抖标 unhealthy 的除外，
+	// 见 health_debounce：恢复需连续 N 次成功）。
 	// 例外：ws 1006 类“后端级瞬断”不计入阈值（见 IsTransientDisconnect），
 	// 只给 TransientCooldownS 的短冷却，避免一次集群闪断换来 5 分钟不可用。
 	FailureThreshold int `json:"failure_threshold"`
 	FailureCooldownS int `json:"failure_cooldown_s"`
 	// TransientCooldownS 是瞬断失败后的冷却秒数（默认 30）。
 	TransientCooldownS int `json:"transient_cooldown_s"`
+	// —— 健康去抖（2026-11-25 Colab 掉线 P1）——
+	// agent 健康曾因单次探测失败就翻转 unhealthy，把新会话误逼到 Colab。
+	// healthy() 每次判定内连续探测 HealthDebounce 次：单次失败只记一次
+	// 告警并立即重探，全部失败才判 unhealthy；已被标 unhealthy 的后端，
+	// 恢复时也要连续 HealthDebounce 次成功才标回 healthy。
+	// 代价只在失败路径：真故障时本次判定最多多等 (N-1)×(4s 单次超时+间隔)，
+	// 默认约 10s；健康路径首探即成功，零额外开销。判定内完成去抖，所以
+	// 一次性进程（acp-remote 预检、bridge sched why，每次新建 Router）
+	// 同样生效；长驻进程（dash 每 5s 采集、成功缓存 health_ttl_s）里，
+	// 真故障也在一次采集内即被标 unhealthy，不会拖到 N 个缓存周期。
+	HealthDebounce int `json:"health_debounce"`
+	// 两次去抖探测之间的等待，毫秒。默认 1000。
+	HealthDebounceIntervalMS int `json:"health_debounce_interval_ms"`
 	// —— 远端 adapter 路径准入（P0，Colab 掉线调查 §2.2/§4）——
 	// AllowedRoots 是后端名 -> 该后端执行端允许的 adapter/cwd 前缀，
 	// 与执行端 serve -roots 对应（如 colab 的 /work,/tmp,/content）。
@@ -84,12 +99,53 @@ type failureState struct {
 	lastErr       string // 最近一次失败的原始原因（冷却期的拒绝原因也要带上它）
 }
 
+// healthState 是单个后端的去抖标记：是否已被判 unhealthy，以及自标记后
+// 连续成功的探测次数。只在 Router 进程内有效；一次性进程每轮新建 Router，
+// 去抖靠 healthy() 判定内的连续重探完成（见 probeDebounced）。
+type healthState struct {
+	unhealthy bool // 已被去抖判定为 unhealthy（需连续 N 次 ok 才恢复）
+	okStreak  int  // 自 unhealthy 标记后连续成功的探测次数
+}
+
+// debouncedStateLocked 取（不存在则建）后端的去抖状态；调用方须持有 r.mu。
+func (r *Router) debouncedStateLocked(name string) *healthState {
+	if r.debounce == nil {
+		r.debounce = map[string]*healthState{}
+	}
+	st, ok := r.debounce[name]
+	if !ok {
+		st = &healthState{}
+		r.debounce[name] = st
+	}
+	return st
+}
+
+// debounceAttempts 返回每次健康判定内的连续探测次数（默认 3；
+// 零值 Router 也按默认走，不依赖 Load 的默认值填充）。
+func (r *Router) debounceAttempts() int {
+	if r.cfg.HealthDebounce <= 0 {
+		return 3
+	}
+	return r.cfg.HealthDebounce
+}
+
+// debounceInterval 返回两次去抖探测之间的等待（默认 1s）。
+func (r *Router) debounceInterval() time.Duration {
+	if r.cfg.HealthDebounceIntervalMS <= 0 {
+		return time.Second
+	}
+	return time.Duration(r.cfg.HealthDebounceIntervalMS) * time.Millisecond
+}
+
 // Router 持有后端列表与健康缓存。
 type Router struct {
 	cfg      Config
 	mu       sync.Mutex
 	cache    map[string]cached
 	failures map[string]failureState
+	// debounce 是各后端的去抖标记（见 healthState）；与健康缓存、失败冷
+	// 却分开记。Reload / ResetFailures 会随失败状态一起清掉。
+	debounce map[string]*healthState
 	// clients 按后端名复用 http.Client/Transport。旧实现每次健康探测都
 	// client.New 新建一条 Transport：探测是无连接池的短请求，频繁新建
 	// 会不断创建/丢弃空闲连接，既增加 TIME_WAIT 也让探测更慢。
@@ -185,6 +241,12 @@ func Load(path string) (*Router, error) {
 	if cfg.TransientCooldownS <= 0 {
 		cfg.TransientCooldownS = defaultTransientCooldownS
 	}
+	if cfg.HealthDebounce <= 0 {
+		cfg.HealthDebounce = 3
+	}
+	if cfg.HealthDebounceIntervalMS <= 0 {
+		cfg.HealthDebounceIntervalMS = 1000
+	}
 	for name, roots := range cfg.AllowedRoots {
 		cleaned := roots[:0]
 		for _, r := range roots {
@@ -197,7 +259,7 @@ func Load(path string) (*Router, error) {
 	if cfg.LocalBin == "" {
 		cfg.LocalBin = "/usr/local/bin/pi"
 	}
-	return &Router{cfg: cfg, cache: map[string]cached{}}, nil
+	return &Router{cfg: cfg, cache: map[string]cached{}, debounce: map[string]*healthState{}}, nil
 }
 
 // Config 返回只读配置副本。
@@ -217,6 +279,7 @@ func (r *Router) Reload(path string) error {
 	r.cfg = nr.cfg
 	r.cache = map[string]cached{}
 	r.failures = map[string]failureState{}
+	r.debounce = map[string]*healthState{}
 	r.clients = map[string]*client.Client{}
 	return nil
 }
@@ -228,7 +291,39 @@ func (r *Router) ordered() []client.Backend {
 	return bs
 }
 
+// probeDebounced 在一次 healthy() 判定内连续探测后端至多 attempts 次。
+// 单次失败只记一次告警（Logf）并立即重探；任一次成功即返回成功结果；
+// 全部失败才返回失败结果。重试间隔内若调用方 ctx 已到期，立即返回失败，
+// 本次判定的总耗时因此受调用方超时约束（如 sched why 的 10s）。
+func (r *Router) probeDebounced(ctx context.Context, b client.Backend, attempts int, interval time.Duration) (client.Health, bool) {
+	var h client.Health
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return client.Health{OK: false, Name: b.Name, ErrText: ctx.Err().Error()}, false
+			case <-time.After(interval):
+			}
+		}
+		hctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		h = r.clientFor(b).Health(hctx)
+		cancel()
+		if h.OK {
+			return h, true
+		}
+		Logf("health probe %s failed (attempt %d/%d): %s", b.Name, i+1, attempts, h.ErrText)
+	}
+	return h, false
+}
+
 // healthy 返回后端可用性，带 TTL 缓存，避免每个会话都打一次健康检查。
+//
+// 去抖（2026-11-25 Colab 掉线 P1）：单次探测失败不再立刻判 unhealthy——
+// 一次判定内连续探测 HealthDebounce 次（默认 3），单次失败只记一次告警
+// 并立即重探，全部失败才判 unhealthy；已被标 unhealthy 的后端，恢复时
+// 也要连续 HealthDebounce 次成功才标回 healthy。一次判定内完成去抖，
+// 所以一次性进程（acp-remote 预检、bridge sched why，每次新建 Router）
+// 同样生效；真故障的代价只是本次判定多等 (N-1)×(4s 单次超时+间隔)。
 func (r *Router) healthy(ctx context.Context, b client.Backend) (client.Health, bool) {
 	if b.Local {
 		return client.Health{OK: true, Name: b.Name, Session: true, MaxJobs: b.MaxConcurrent}, true
@@ -248,33 +343,52 @@ func (r *Router) healthy(ctx context.Context, b client.Backend) (client.Health, 
 		r.mu.Unlock()
 		return c.h, c.h.OK
 	}
+	attempts := r.debounceAttempts()
+	interval := r.debounceInterval()
 	r.mu.Unlock()
 
-	hctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	h := r.clientFor(b).Health(hctx)
+	h, ok := r.probeDebounced(ctx, b, attempts, interval)
+
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ok {
+		if st := r.debouncedStateLocked(b.Name); st.unhealthy {
+			// 恢复去抖：本次成功只计一次，仍报 unhealthy（带恢复进度），
+			// 且不写成功缓存——否则下次调用命中缓存会跳过计数。
+			st.okStreak++
+			if st.okStreak < attempts {
+				return client.Health{OK: false, Name: b.Name, ErrText: fmt.Sprintf("recovering: %d/%d ok", st.okStreak, attempts)}, false
+			}
+			st.unhealthy = false
+			st.okStreak = 0
+		}
+		r.cache[b.Name] = cached{h: h, at: time.Now()}
+		delete(r.failures, b.Name)
+		return h, true
+	}
 	// 断联即时感知：失败不缓存，下一次探测必定重来。
 	// 这样执行端掉线后，最多一个探测周期就会被判空载并回落本地，
 	// 不会因缓存了失败/成功状态而把会话继续压给已断联的挂载。
-	if h.OK {
-		r.cache[b.Name] = cached{h: h, at: time.Now()}
-		delete(r.failures, b.Name)
-	} else {
-		delete(r.cache, b.Name)
-		r.noteFailureLocked(b.Name, h.ErrText, time.Now())
-	}
-	r.mu.Unlock()
-	return h, h.OK
+	// 注意：这里的“失败”是判定内 N 次连续探测全败，冷却计数按“次判定”
+	// 累加（见 noteFailureLocked），语义与改动前一致，只是每次判定
+	// 本身已经过去抖。
+	delete(r.cache, b.Name)
+	st := r.debouncedStateLocked(b.Name)
+	st.unhealthy = true
+	st.okStreak = 0
+	r.noteFailureLocked(b.Name, h.ErrText, time.Now())
+	return h, false
 }
 
-// ResetFailures 清掉某个后端的失败计数与冷却。
+// ResetFailures 清掉某个后端的失败计数与冷却，同时清去抖标记。
 //
 // 只给“显式重试循环”用（preflight.Wait 每轮本来就会清健康缓存重探，
 // 冷却不应把它堵死）；一次性的选路决策不调它，冷却在那里正常生效。
+// 去抖标记同理：Wait 每轮都是有意的重新探测，恢复不应被“连续 N 次 ok”拖住。
 func (r *Router) ResetFailures(name string) {
 	r.mu.Lock()
 	delete(r.failures, name)
+	delete(r.debounce, name)
 	r.mu.Unlock()
 }
 

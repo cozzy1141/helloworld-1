@@ -220,17 +220,18 @@ func TestFailureCooldown(t *testing.T) {
 			{"name": "flaky", "url": srv.URL, "priority": 10, "session": true, "exec": true},
 		},
 		"health_ttl_s": 30, "failure_threshold": 2, "failure_cooldown_s": 1,
+		"health_debounce_interval_ms": 1,
 	})
 	ctx := context.Background()
 	rt.Candidates(ctx, true) // 第 1 次失败
 	rt.Candidates(ctx, true) // 第 2 次失败 → 进入冷却
 	rt.Candidates(ctx, true) // 冷却期内应跳过探测
-	if hits.Load() != 2 {
+	if hits.Load() != 6 {
 		t.Fatalf("冷却期内应跳过探测，hits=%d", hits.Load())
 	}
 	time.Sleep(1100 * time.Millisecond)
 	rt.Candidates(ctx, true) // 冷却到期，重新探测
-	if hits.Load() != 3 {
+	if hits.Load() != 9 {
 		t.Fatalf("冷却到期后应恢复探测，hits=%d", hits.Load())
 	}
 	// 成功一次即清零：换成健康的后端后不应再冷却。

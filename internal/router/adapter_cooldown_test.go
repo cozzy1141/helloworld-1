@@ -92,7 +92,7 @@ func TestFailureCooldownByErrorType(t *testing.T) {
 
 	// 瞬断：每次失败只冷却 transient_cooldown_s；两次瞬断之间隔开短冷却，
 	// 第三次调用仍能重新探测（旧逻辑：第二次失败即进入 300s 长冷却，
-	// 第三次调用会被跳过，hits 停在 2）。
+	// 第三次调用会被跳过，hits 停在 6（去抖后每次失败判定探 3 次）。
 	var hits1006 atomic.Int32
 	srv1006 := newFlaky("ws read: websocket: close 1006 (abnormal closure): unexpected EOF", &hits1006)
 	t.Cleanup(srv1006.Close)
@@ -101,24 +101,24 @@ func TestFailureCooldownByErrorType(t *testing.T) {
 			{"name": "colab", "url": srv1006.URL, "priority": 50, "session": true, "exec": true},
 		},
 		"health_ttl_s": 30, "failure_threshold": 2, "failure_cooldown_s": 300,
-		"transient_cooldown_s": 1,
+		"transient_cooldown_s": 1, "health_debounce_interval_ms": 1,
 	})
 	rt.Candidates(ctx, true) // 第 1 次 1006 → 短冷却 1s
-	if hits1006.Load() != 1 {
-		t.Fatalf("第 1 次调用应探测一次，hits=%d", hits1006.Load())
+	if hits1006.Load() != 3 {
+		t.Fatalf("第 1 次调用应探测 3 次（去抖），hits=%d", hits1006.Load())
 	}
 	rt.Candidates(ctx, true) // 短冷却期内应跳过探测
-	if hits1006.Load() != 1 {
+	if hits1006.Load() != 3 {
 		t.Fatalf("短冷却期内应跳过探测，hits=%d", hits1006.Load())
 	}
 	time.Sleep(1200 * time.Millisecond)
 	rt.Candidates(ctx, true) // 短冷却到期，第 2 次 1006 → 仍只给短冷却
-	if hits1006.Load() != 2 {
+	if hits1006.Load() != 6 {
 		t.Fatalf("短冷却到期后应恢复探测，hits=%d", hits1006.Load())
 	}
 	time.Sleep(1200 * time.Millisecond)
 	rt.Candidates(ctx, true) // 两次瞬断后仍无长冷却，应继续探测
-	if hits1006.Load() != 3 {
+	if hits1006.Load() != 9 {
 		t.Fatalf("两次 1006 后不应进入 300s 长冷却，hits=%d", hits1006.Load())
 	}
 
@@ -131,12 +131,12 @@ func TestFailureCooldownByErrorType(t *testing.T) {
 			{"name": "colab", "url": srv403.URL, "priority": 50, "session": true, "exec": true},
 		},
 		"health_ttl_s": 30, "failure_threshold": 2, "failure_cooldown_s": 300,
-		"transient_cooldown_s": 1,
+		"transient_cooldown_s": 1, "health_debounce_interval_ms": 1,
 	})
 	rt2.Candidates(ctx, true) // 第 1 次 403
 	rt2.Candidates(ctx, true) // 第 2 次 403 → 进入 300s 冷却
 	rt2.Candidates(ctx, true) // 冷却期内应跳过探测
-	if hits403.Load() != 2 {
+	if hits403.Load() != 6 {
 		t.Fatalf("长冷却期内应跳过探测，hits=%d", hits403.Load())
 	}
 }

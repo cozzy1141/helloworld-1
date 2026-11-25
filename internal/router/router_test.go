@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -344,5 +345,118 @@ func TestClientForReusesTransport(t *testing.T) {
 	other := rt.clientFor(client.Backend{Name: "other", URL: "http://127.0.0.1:2"})
 	if other == c1 {
 		t.Fatal("不同后端复用了同一个 HTTP 客户端")
+	}
+}
+
+// flakyHealth 起一个前 failTimes 次返回 500、之后返回 ok 的假执行端，
+// 返回每次请求的计数（调用方用 atomic.LoadInt32 读）。
+func flakyHealth(t *testing.T, failTimes int32) (*httptest.Server, *int32) {
+	t.Helper()
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		if atomic.AddInt32(&n, 1) <= failTimes {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true, "session": true, "sessions": 0, "max_sessions": 4, "max_jobs": 4,
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &n
+}
+
+func debounceRouter(t *testing.T, srv *httptest.Server, extra map[string]any) *Router {
+	t.Helper()
+	cfg := map[string]any{
+		"backends": []map[string]any{{
+			"name": "b", "url": srv.URL, "priority": 10,
+			"session": true, "exec": true,
+		}},
+		"health_ttl_s":                30,
+		"health_debounce_interval_ms": 1, // 测试里快进重试间隔
+	}
+	for k, v := range extra {
+		cfg[k] = v
+	}
+	return loadRouter(t, cfg)
+}
+
+// 单次探测失败不应翻转：重探成功后后端仍可选，且只记一次告警。
+func TestHealthDebounceSingleFailure(t *testing.T) {
+	srv, hits := flakyHealth(t, 1)
+	rt := debounceRouter(t, srv, nil)
+	var warnings []string
+	old := Logf
+	Logf = func(format string, a ...any) { warnings = append(warnings, fmt.Sprintf(format, a...)) }
+	t.Cleanup(func() { Logf = old })
+
+	if got := rt.Candidates(context.Background(), true); len(got) != 1 {
+		t.Fatalf("单次探测失败后后端被排除: %+v", got)
+	}
+	if n := atomic.LoadInt32(hits); n != 2 {
+		t.Fatalf("单次失败应重探 1 次（共 2 次探测），实际 %d 次", n)
+	}
+	if len(warnings) != 1 {
+		t.Fatalf("单次失败应记 1 次告警，实际 %d 次：%v", len(warnings), warnings)
+	}
+}
+
+// 连续 N 次失败才判 unhealthy；阈值可配（health_debounce=2 时只探 2 次）。
+func TestHealthDebounceConsecutiveFailures(t *testing.T) {
+	srv, hits := flakyHealth(t, 1<<30) // 一直失败
+	rt := debounceRouter(t, srv, nil)
+	if got := rt.Candidates(context.Background(), true); len(got) != 0 {
+		t.Fatalf("连续失败仍被选中: %+v", got)
+	}
+	if n := atomic.LoadInt32(hits); n != 3 {
+		t.Fatalf("默认去抖应连续探测 3 次才判 unhealthy，实际 %d 次", n)
+	}
+
+	srv2, hits2 := flakyHealth(t, 1<<30)
+	rt2 := debounceRouter(t, srv2, map[string]any{"health_debounce": 2})
+	if got := rt2.Candidates(context.Background(), true); len(got) != 0 {
+		t.Fatalf("health_debounce=2 时连续失败仍被选中: %+v", got)
+	}
+	if n := atomic.LoadInt32(hits2); n != 2 {
+		t.Fatalf("health_debounce=2 应连续探测 2 次，实际 %d 次", n)
+	}
+}
+
+// 恢复需连续 N 次 ok：前两次成功仍报 unhealthy，第 3 次才标回 healthy。
+func TestHealthDebounceRecoveryNeedsConsecutiveOK(t *testing.T) {
+	var fail int32 = 1 // 1=失败，0=成功
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		if atomic.LoadInt32(&fail) == 1 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true, "session": true, "sessions": 0, "max_sessions": 4, "max_jobs": 4,
+		})
+	}))
+	t.Cleanup(srv.Close)
+	rt := debounceRouter(t, srv, nil)
+	ctx := context.Background()
+
+	if got := rt.Candidates(ctx, true); len(got) != 0 {
+		t.Fatalf("连续失败仍被选中: %+v", got)
+	}
+	atomic.StoreInt32(&fail, 0)
+	for i := 1; i <= 2; i++ {
+		if got := rt.Candidates(ctx, true); len(got) != 0 {
+			t.Fatalf("恢复第 %d 次成功就被标回 healthy", i)
+		}
+	}
+	if got := rt.Candidates(ctx, true); len(got) != 1 {
+		t.Fatalf("连续 3 次成功仍未标回 healthy: %+v", got)
 	}
 }
