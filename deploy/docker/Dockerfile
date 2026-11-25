@@ -119,6 +119,14 @@ RUN grep -q "mcp.json" /opt/bridge/pi-acp-pkg/dist/index.js \
 # 的文件，所以不能直接烘到 /work/opencode。entrypoint 在容器启动时把它同步
 # 到 /work/opencode（spec 的 -adapter 指向 /work/opencode，spec 本身不动）。
 # 版本标记文件 /opt/bridge/opencode.version 供 entrypoint 做幂等比对。
+# 注意：不要在这里执行 opencode 做冒烟检查。v2.3.0 linux-x64 是动态链接
+# glibc 的 ELF（interpreter /lib64/ld-linux-x86-64.so.2），Alpine（musl）
+# 构建环境没有 glibc，执行即报 not found、exit 127（Actions run
+# 45574402692 实证）；apk add gcompat 也跑不起来（Error relocating:
+# __pthread_key_create: symbol not found，Bun 产物要真 glibc）。运行时靠
+# compose.executor.yml 的 /lib64:/lib64:ro 宿主挂载提供 glibc，live 容器
+# 内 /work/opencode --version 实测正常。所以构建期只做 sha256 校验 +
+# 解压 + test -x，不执行二进制。
 ARG OPENCODE_VERSION=2.3.0
 ARG OPENCODE_SHA256=fc0f81522aceeabac47693d88389efa2bc517ce74c2c38fd6967819fcc6e4d3b
 RUN mkdir -p /opt/bridge/opencode \
@@ -129,7 +137,8 @@ RUN mkdir -p /opt/bridge/opencode \
     && chmod 0755 /opt/bridge/opencode/opencode \
     && printf '%s\n' "${OPENCODE_VERSION}" > /opt/bridge/opencode.version \
     && rm -f opencode.tar.gz \
-    && /opt/bridge/opencode/opencode --version
+    && test -x /opt/bridge/opencode/opencode \
+    && test -s /opt/bridge/opencode.version
 
 # 默认以 bridge 运行（与 systemd 的 User=runner 一致），因此 cap_drop: ALL 下
 # 仍可正常工作。若需要入口替你 chown workspace，可显式 --user root 并加回
