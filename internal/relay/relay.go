@@ -417,7 +417,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if old != nil {
 		// 同名重连：新隧道顶替旧隧道。关掉旧的会 RST 它上面所有流，
 		// 挂在旧隧道上的请求立即失败而不是等超时。
+		// 顶替是“多会话同时 1006”的候选触发源之一：记下旧隧道死时
+		// 还挂着多少条流，事后能从日志里数出这一顶替杀了几个会话。
+		st := old.mux.Stats()
 		old.mux.Close()
+		s.cfg.Logf("REGISTER-REPLACED name=%s old_remote=%s old_uptime=%s old_streams=%d old_opened=%d",
+			msg.Name, old.remote, time.Since(old.since).Round(time.Second), st.Streams, st.Opened)
 	}
 	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d", msg.Name, ag.remote, muxVer(v2))
 
@@ -427,7 +432,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		delete(s.agents, msg.Name)
 	}
 	s.mu.Unlock()
-	s.cfg.Logf("DISCONNECT name=%s remote=%s err=%v (空载，后端暂停挂载)", msg.Name, ag.remote, ag.mux.Err())
+	// 隧道断开时的快照：streams 是断开瞬间还挂在隧道上的流数（= 同时被
+	// 断掉的会话/请求数），uptime 与 err 用于判断是“刚建就死”还是“跑了
+	// 很久后闪断”。Stats() 在隧道死后仍返回关闭瞬间快照到的流数。
+	st := ag.mux.Stats()
+	s.cfg.Logf("DISCONNECT name=%s remote=%s uptime=%s streams=%d opened=%d rtt_ms=%d err=%v (空载，后端暂停挂载)",
+		msg.Name, ag.remote, time.Since(ag.since).Round(time.Second), st.Streams, st.Opened, st.RTT.Milliseconds(), ag.mux.Err())
 }
 
 func muxVer(v2 bool) int {
@@ -607,6 +617,11 @@ func (s *Server) handleConn(conn net.Conn, name string) {
 	select {
 	case <-st.Done():
 		// 流被复位或隧道断了：两个方向都没有意义了，直接收尾（defer 关 conn 会叫醒上行）。
+		// 干净的半关闭（对端正常结束）走不到这里：remoteEOF 只会让 copyBuf
+		// 读到 EOF，不会关 doneCh。所以这一行只在“流异常死亡”时出现——
+		// 隧道/relay 一抖，同后端所有会话在同一秒各记一行，事后数行数
+		// 就能确认是不是集群断开、死了几个。
+		s.cfg.Logf("RELAY-STREAM-DROP backend=%s remote=%s err=%v", name, conn.RemoteAddr(), ag.mux.Err())
 		return
 	default:
 	}

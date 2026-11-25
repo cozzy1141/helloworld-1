@@ -59,6 +59,25 @@ func (l *logBuf) count(sub string) int {
 	return n
 }
 
+// find 返回第一行包含 sub 的日志，找不到返回 ""。
+func (l *logBuf) find(sub string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, s := range l.b {
+		if strings.Contains(s, sub) {
+			return s
+		}
+	}
+	return ""
+}
+
+// dump 返回全部日志行（加锁快照，供失败信息打印）。
+func (l *logBuf) dump() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.b, "\n")
+}
+
 func newFixture(t *testing.T, cfg Config) *fixture {
 	t.Helper()
 	lb := &logBuf{}
@@ -697,4 +716,68 @@ func TestDisableRejectsRegistrationsAndClosesAgents(t *testing.T) {
 	}
 	t.Cleanup(m.Close)
 	f.waitAgents(1)
+}
+
+// P2：隧道断开时 DISCONNECT 日志必须记下断开瞬间挂着的流数（= 同时被断掉的
+// 会话数），而不是事后只能看到的 0；同名执行端重注册顶替旧隧道时记一行
+// REGISTER-REPLACED；每条被复位的流记一行 RELAY-STREAM-DROP。
+// 这三行是事后判断“是不是集群断开、死了几个、谁先动手”的最小证据。
+func TestRelayDisconnectLogsLiveStreams(t *testing.T) {
+	f := newFixture(t, Config{})
+	m1 := f.executor(echoHandler())
+	_ = m1
+
+	// 挂两条 /hang 连接，占住两条流。
+	var held []net.Conn
+	for i := 0; i < 2; i++ {
+		c, err := net.Dial("tcp", f.backend)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprint(c, "GET /hang HTTP/1.1\r\nHost: x\r\n\r\n")
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Read(make([]byte, 64)); err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	defer func() {
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if len(f.rs.Agents()) == 1 && f.rs.Agents()[0].Streams == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("两条流未挂上隧道，当前 agents=%v", f.rs.Agents())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 第二个执行端同名注册，顶替旧隧道：旧隧道上的两条流应同时被复位。
+	m2 := f.executor(echoHandler())
+	_ = m2
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		if f.logs.count("REGISTER-REPLACED") == 1 &&
+			f.logs.count("DISCONNECT name=agent") == 1 &&
+			f.logs.count("RELAY-STREAM-DROP") == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("集群断开日志不全：REPLACED=%d DISCONNECT=%d STREAM-DROP=%d\n%s",
+				f.logs.count("REGISTER-REPLACED"), f.logs.count("DISCONNECT name=agent"),
+				f.logs.count("RELAY-STREAM-DROP"), f.logs.dump())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if line := f.logs.find("DISCONNECT name=agent"); !strings.Contains(line, "streams=2") {
+		t.Fatalf("DISCONNECT 应记下断开瞬间流数 streams=2，实际：%q", line)
+	}
+	if line := f.logs.find("REGISTER-REPLACED"); !strings.Contains(line, "old_streams=2") {
+		t.Fatalf("REGISTER-REPLACED 应记下旧隧道流数 old_streams=2，实际：%q", line)
+	}
 }

@@ -620,3 +620,41 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	c.writes.Add(1)
 	return c.Conn.Write(p)
 }
+
+// P2：隧道关闭后 Stats().Streams 必须返回关闭瞬间快照到的流数，
+// 而不是被清空的流表（0）——relay 的 DISCONNECT 日志靠它数出
+// “这次断开同时杀了几个会话”。
+func TestMuxStatsStreamsAtClose(t *testing.T) {
+	opener, acceptor := muxPair(t, Options{V2: true})
+	echoAccept(acceptor)
+
+	var streams []*Stream
+	for i := 0; i < 2; i++ {
+		s, err := opener.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		streams = append(streams, s)
+	}
+	for _, s := range streams {
+		if _, err := s.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, time.Second, "两条流挂上", func() bool { return opener.Stats().Streams == 2 })
+
+	opener.Close()
+	if n := opener.Stats().Streams; n != 2 {
+		t.Fatalf("关闭后应快照到 2 条流，实际 %d", n)
+	}
+
+	// 零流关闭时快照为 0，不凭空造数。
+	a2, b2 := wsPair(t)
+	m := NewWithOptions(a2, false, Options{})
+	n := NewWithOptions(b2, true, Options{})
+	m.Close()
+	n.Close()
+	if got := m.Stats().Streams; got != 0 {
+		t.Fatalf("零流关闭应为 0，实际 %d", got)
+	}
+}

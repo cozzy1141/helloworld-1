@@ -33,6 +33,10 @@ type Config struct {
 	Stdout io.Writer
 	Stderr io.Writer
 
+	// Backend 是本次会话的目标后端名（acp-remote/shim 填 targets 里的名字），
+	// 只用于断开日志里的定位字段；为空时日志里不带 backend。
+	Backend string
+
 	Logf func(format string, args ...any)
 	// Event 记录生命周期事件（sessionlog 的 Kind*）；可为 nil。
 	Event func(kind, reason string, fail bool)
@@ -59,6 +63,22 @@ type Config struct {
 	// 0 表示不重试（保持旧行为）。
 	StartRetryAttempts int
 
+	// AbnormalCloseRetries 是 ws 1006（abnormal closure）专用的重连预算：
+	// 已建立的可恢复会话在传输层异常断开时，按 AbnormalCloseDelays 退避重连，
+	// 而不是像其它失败那样直接走 MaxAttempts/FirstAttempts 的通用预算。
+	//
+	// 只对 1006 这类异常断开生效，不对正常关闭（正常 close 帧、TypeExit 帧）
+	// 生效；且只在 Resume 且非 legacy 时生效——没有恢复点时重拨会新建会话、
+	// 重发 prompt，等同于把工具调用再执行一遍，所以宁可直接放弃。
+	//
+	// 0 表示关闭（默认：shim 等调用方保持原有通用预算行为）。
+	// 预算在每次成功接回（attached）后清零，长会话不会因零星抖动被判死。
+	AbnormalCloseRetries int
+	// AbnormalCloseDelays 是每次异常断开重连前的等待时长，按 attempt 顺序取，
+	// 超出表长时取最后一项。默认 5s/15s/30s：三者合计 50s，小于执行端默认的
+	// 90s detach grace，重连时服务端会话一般还在，可原样接回。
+	AbnormalCloseDelays []time.Duration
+
 	// PingEvery 是保活间隔；3 倍间隔内收不到任何帧即判定链路失联。
 	PingEvery time.Duration
 	// Retain 是已发送 stdin 的保留量，用于断线后按对端偏移重发。
@@ -83,6 +103,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.PingEvery <= 0 {
 		c.PingEvery = 25 * time.Second
+	}
+	if len(c.AbnormalCloseDelays) == 0 {
+		c.AbnormalCloseDelays = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
 	}
 	if c.Retain <= 0 {
 		c.Retain = 4 << 20
@@ -147,10 +170,48 @@ func ClassifyError(reason string, neverConnected bool) string {
 		return "backend_unavailable"
 	case strings.Contains(r, "cancelled"), strings.Contains(r, "context canceled"):
 		return "cancelled"
+	case strings.Contains(r, "abnormal closure"), strings.Contains(r, "abnormal close"), strings.Contains(r, "close 1006"):
+		// ws 1006 异常断开：传输层闪断，不是 agent 报错也不是后端拒绝。
+		// 单独成码，供 tasks.jsonl 聚合与后续“冷却按错误类型区分”使用。
+		return "transport_abnormal_close"
 	case neverConnected:
 		return "connect_failed"
 	}
 	return "remote_error"
+}
+
+// IsAbnormalClose 判断一次传输失败是否属于 ws 1006（abnormal closure）类异常断开。
+//
+// 1006 表示 TCP/WebSocket 在没有正常 close 帧的情况下断了：relay 重启、
+// 隧道被顶替、Colab runtime 抖动、控制面到后端的网络闪断都会长这样。
+// 这类断开只断传输层：执行端进程一般还活着（grace 内），重拨 + resume 令牌
+// 就能接回，不会重复提交已发出的 prompt，所以值得用专用预算重试。
+//
+// gorilla 在对端无 close 帧就断开时返回 Code=1006 的 *CloseError；
+// TCP RST（connection reset by peer）与半截帧（unexpected EOF）是同一类
+// 现象在更底层的表现，也算进来。正常 close（1000/1001）、读超时、
+// 上下文取消都不属于此类。
+func IsAbnormalClose(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ce *websocket.CloseError
+	if errors.As(err, &ce) {
+		return ce.Code == websocket.CloseAbnormalClosure
+	}
+	s := strings.ToLower(err.Error())
+	for _, mark := range []string{
+		"close 1006", "abnormal closure", "abnormal close",
+		"connection reset by peer", "unexpected eof", "broken pipe",
+		// 本地 ws.Close() 只发生在写路径传输失败或 ctx 取消时（见 noteWriteErr）；
+		// ctx 取消会在 Run 里先被拦截，所以走到重连判定时它只可能是前者。
+		"use of closed network connection",
+	} {
+		if strings.Contains(s, mark) {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -186,6 +247,85 @@ type pump struct {
 	remotePID   int
 	seen        atomic.Uint64 // 已交付下游的最大输出序号
 	sentOff     uint64        // 已写进连接的 stdin 字节数（对端不报偏移时用）
+
+	lastFrameUnixNano atomic.Int64 // 最近一次收到对端帧（握手/业务帧）的 UnixNano；0=从未收到
+	abnFails          int          // 当前异常断开恢复期内的连续失败次数
+	abnormalRecovery  bool         // 正在 1006 恢复期内：后续失败也计入同一预算
+	abnormalErr       error        // 本恢复期第一次异常断开的原始错误（耗尽时写入结果）
+
+	wmu      sync.Mutex // 保护 writeErr
+	writeErr error      // 某条写路径先看到的传输失败（见 noteWriteErr）
+}
+
+// noteWriteErr 记下某条写路径（stdin/心跳/ping）先看到的传输失败。
+//
+// 为什么需要它：写失败后发送方会立刻 ws.Close()，读循环随后读到的就不再是
+// 真正的死因（1006/RST），而是 "use of closed network connection"。
+// 不记下来，重连判定就会把一次真正的 1006 误判成“本地关掉的连接”而不重试——
+// 2026-11-25 全量 -race 回测里正是这个竞态让断线后回显测试超时：
+// stdin 写 "after-cut" 先撞上 RST，读循环只剩本地关闭错误。
+// 只记第一次失败；"use of closed network connection" 本身不是死因，不覆盖。
+func (p *pump) noteWriteErr(err error) {
+	if err == nil || strings.Contains(strings.ToLower(err.Error()), "use of closed network connection") {
+		return
+	}
+	p.wmu.Lock()
+	if p.writeErr == nil {
+		p.writeErr = err
+	}
+	p.wmu.Unlock()
+}
+
+// takeWriteErr 取出已记录的写失败（读循环构造 outcome 时优先用它）。
+func (p *pump) takeWriteErr() error {
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	return p.writeErr
+}
+
+// resetWriteErr 在每条新连接开始时清空写失败记录：上一条连接的死因
+// 不能污染下一条连接的读错误判定。
+func (p *pump) resetWriteErr() {
+	p.wmu.Lock()
+	p.writeErr = nil
+	p.wmu.Unlock()
+}
+
+// noteFrame 记下“刚收到对端一帧”的时间，供断开日志定位“死前最后一次活动”。
+func (p *pump) noteFrame() {
+	p.lastFrameUnixNano.Store(time.Now().UnixNano())
+}
+
+// lastFrameAgo 返回距最后一次收到帧的时间；从未收到过帧时为 "n/a"。
+func (p *pump) lastFrameAgo() string {
+	if v := p.lastFrameUnixNano.Load(); v != 0 {
+		return time.Since(time.Unix(0, v)).Round(time.Millisecond).String()
+	}
+	return "n/a"
+}
+
+// logPrefix 是断开/重连日志的定位前缀：后端（调用方提供时）+ 远端会话 id。
+// 远端会话 id 与服务端 "session detached ... id=" 是同一个值，两边能对上。
+func (p *pump) logPrefix() string {
+	if p.cfg.Backend != "" {
+		return "backend=" + p.cfg.Backend + " id=" + p.id
+	}
+	return "id=" + p.id
+}
+
+// abnormalDelay 取第 n（1 起）次异常断开重连前的等待时长，超出表长取最后一项。
+func (c Config) abnormalDelay(n int) time.Duration {
+	delays := c.AbnormalCloseDelays
+	if len(delays) == 0 {
+		return 5 * time.Second
+	}
+	if n <= 1 {
+		return delays[0]
+	}
+	if n > len(delays) {
+		return delays[len(delays)-1]
+	}
+	return delays[n-1]
 }
 
 func (p *pump) noteRemoteMeta(data []byte) {
@@ -241,12 +381,55 @@ func Run(ctx context.Context, cfg Config) Result {
 		if ctx.Err() != nil {
 			return p.result("cancelled")
 		}
-		cfg.Logf("SESSION-DISCONNECT established=%v err=%v", p.established, out.err)
+		cfg.Logf("SESSION-DISCONNECT %s established=%v last_frame_ago=%s err=%v",
+			p.logPrefix(), p.established, p.lastFrameAgo(), out.err)
 		cfg.Event(sessionlog.KindDisconnect, out.err.Error(), !p.established)
 
 		if out.attached {
 			fails, waited, startFails = 0, 0, 0
+			p.abnFails, p.abnormalRecovery, p.abnormalErr = 0, false, nil
 			bo.Reset()
+		}
+		// ws 1006 异常断开的专用恢复（见 Config.AbnormalCloseRetries）。
+		//
+		// 只重连传输层：重拨时握手带 resume 令牌，服务端从 last_seen 重放输出、
+		// 从 StdinOff 续发 stdin，已发出的 prompt 不会重提交，工具调用不会
+		// 重执行——“断点续跑”，不是“从头重跑”。2026-11-25 Wave 3/4 的
+		// 4 会话同秒全死、3 会话 3ms 内全死都是这类断开：relay/隧道一抖，
+		// 共享传输上的全部会话同时 1006，没有重连就只能人工重派。
+		//
+		// 恢复期内（relay 重启时重拨也可能被拒）后续失败同样计入本预算，
+		// 直到一次成功接回（attached）清零。预算用尽后不直接返回，而是把
+		// 原始异常原因包进 out.err 再走通用路径：MaxAttempts=1 的调用方
+		// （acp-remote）会就此放弃并以 transport_abnormal_close 上报，
+		// 通用预算更大的调用方（shim）则继续按原有预算重试。
+		if cfg.Resume && !p.legacy && p.established && cfg.AbnormalCloseRetries > 0 {
+			var te transientError
+			if !errors.As(out.err, &te) && (IsAbnormalClose(out.err) || p.abnormalRecovery) {
+				if p.abnFails < cfg.AbnormalCloseRetries {
+					p.abnFails++
+					p.abnormalRecovery = true
+					if p.abnormalErr == nil {
+						p.abnormalErr = out.err
+					}
+					d := cfg.abnormalDelay(p.abnFails)
+					cfg.Logf("SESSION-ABNORMAL-CLOSE %s attempt=%d/%d backoff=%s last_frame_ago=%s err=%v",
+						p.logPrefix(), p.abnFails, cfg.AbnormalCloseRetries, d, p.lastFrameAgo(), out.err)
+					cfg.Event(sessionlog.KindRetry, "abnormal close: "+out.err.Error(), false)
+					t := time.NewTimer(d)
+					select {
+					case <-ctx.Done():
+						t.Stop()
+						return p.result("cancelled")
+					case <-t.C:
+					}
+					continue
+				}
+				cfg.Logf("SESSION-ABNORMAL-CLOSE-GIVEUP %s attempts=%d last_frame_ago=%s err=%v",
+					p.logPrefix(), p.abnFails, p.lastFrameAgo(), p.abnormalErr)
+				out.err = fmt.Errorf("abnormal close (1006) after %d retries: %w", p.abnFails, p.abnormalErr)
+				p.abnormalRecovery = false
+			}
 		}
 		// 暂时性的启动失败（见 Config.StartRetryAttempts）走独立预算：
 		// 不占用 FirstAttempts，也不因为它就把会话判死。
@@ -323,6 +506,7 @@ func (c *conn) write(b []byte) error {
 // serve 在一条连接上完成握手并转发，直到它结束。
 func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 	cfg := p.cfg
+	p.resetWriteErr()
 	c := &conn{ws: ws}
 	ws.SetReadLimit(proto.MaxFrame + 1024)
 
@@ -455,7 +639,8 @@ func (p *pump) startStdinSender(bg *sync.WaitGroup, done chan struct{}, c *conn,
 				_ = c.write(proto.CtrlFrame(proto.Ctrl{EOF: true}))
 				return
 			}
-			if c.write(proto.New(proto.TypeStdin, data)) != nil {
+			if err := c.write(proto.New(proto.TypeStdin, data)); err != nil {
+				p.noteWriteErr(err)
 				ws.Close()
 				return
 			}
@@ -498,12 +683,14 @@ func (p *pump) startKeepalive(bg *sync.WaitGroup, done chan struct{}, ctx contex
 			case <-ping.C:
 				// WS 控制帧给中间设备/NAT 续命；应用层心跳用来验证
 				// 执行端的输出路径（见 serve 上面的注释）。
-				if ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)) != nil {
+				if err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err != nil {
+					p.noteWriteErr(err)
 					ws.Close()
 					return
 				}
 				if appHeartbeat {
-					if c.write(proto.HeartbeatFrame(proto.Heartbeat{TS: time.Now().UnixNano()})) != nil {
+					if err := c.write(proto.HeartbeatFrame(proto.Heartbeat{TS: time.Now().UnixNano()})); err != nil {
+						p.noteWriteErr(err)
 						ws.Close()
 						return
 					}
@@ -530,10 +717,17 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 	for {
 		_, data, err := ws.ReadMessage()
 		if err != nil {
-			out.kind, out.err = outRetry, fmt.Errorf("ws read: %w", err)
+			// 写路径可能先撞上真正的死因（RST/1006）并已记录：读循环这里
+			// 读到的常常只是随后本地 Close 带来的附带错误，用写错误为准。
+			if werr := p.takeWriteErr(); werr != nil {
+				out.kind, out.err = outRetry, fmt.Errorf("ws write: %w", werr)
+			} else {
+				out.kind, out.err = outRetry, fmt.Errorf("ws read: %w", err)
+			}
 			return out
 		}
 		alive()
+		p.noteFrame()
 		f, err := proto.Parse(data)
 		if err != nil {
 			continue
@@ -654,6 +848,7 @@ func (p *pump) handshake(c *conn) (wel proto.Welcome, legacy bool, err error) {
 			}
 			return wel, false, fmt.Errorf("wait welcome: %w", err)
 		}
+		p.noteFrame()
 		f, err := proto.Parse(data)
 		if err != nil {
 			continue

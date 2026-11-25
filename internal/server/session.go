@@ -200,6 +200,11 @@ type attachment struct {
 	done     chan struct{}
 	shutOnce sync.Once
 	written  chan struct{} // 写协程退出时关闭
+
+	// lastActive 是最近一次“对端还活着”的 UnixNano（收到帧/pong 时由 extend 刷新）。
+	// detach 日志用它算 last_active_ago：与客户端的 last_frame_ago 对照，
+	// 就能判断 1006 是“两端同时死”（共享传输断了）还是“只有一端先看到断开”。
+	lastActive atomic.Int64
 }
 
 func newAttachment(conn *websocket.Conn) *attachment {
@@ -526,7 +531,13 @@ func (s *session) detach(a *attachment, why string) {
 		s.destroy(why)
 		return
 	}
-	logf("session detached backend=%s pid=%d id=%s reason=%s grace=%s", s.srv.cfg.Name, s.p.pid, s.id, why, s.grace)
+	// reason 里已带原始错误（含 "close 1006 (abnormal closure)" 这类文本）；
+	// trace 用于与控制面 tasks.jsonl / acp-remote 日志对上同一条会话。
+	ago := "n/a"
+	if v := a.lastActive.Load(); v != 0 {
+		ago = time.Since(time.Unix(0, v)).Round(time.Millisecond).String()
+	}
+	logf("session detached backend=%s pid=%d id=%s reason=%s grace=%s trace=%s last_active_ago=%s", s.srv.cfg.Name, s.p.pid, s.id, why, s.grace, s.trace, ago)
 	go s.reclaim(gen)
 }
 
@@ -1123,8 +1134,12 @@ func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string,
 // idle>0 时启用读超时：超过 idle 没收到任何帧（含 pong）即判定客户端失联。
 func (s *Server) serve(sess *session, a *attachment, idle, pingEvery time.Duration, legacy bool) {
 	conn := a.conn
+	a.lastActive.Store(time.Now().UnixNano())
 	if idle > 0 {
-		a.extend = func() { _ = conn.SetReadDeadline(time.Now().Add(idle)) }
+		a.extend = func() {
+			a.lastActive.Store(time.Now().UnixNano())
+			_ = conn.SetReadDeadline(time.Now().Add(idle))
+		}
 		a.extend()
 	}
 	conn.SetPongHandler(func(string) error { a.extend(); return nil })

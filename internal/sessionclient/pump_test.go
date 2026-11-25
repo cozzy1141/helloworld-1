@@ -836,11 +836,143 @@ func TestClassifyError(t *testing.T) {
 		{"connect: connection refused", true, "connect_failed"},
 		{"http 503: empty backend", true, "backend_unavailable"},
 		{"context canceled", false, "cancelled"},
+		{"ws read: websocket: close 1006 (abnormal closure): unexpected EOF", false, "transport_abnormal_close"},
+		{"abnormal close (1006) after 3 retries: ws read: websocket: close 1006 (abnormal closure)", false, "transport_abnormal_close"},
 		{"weird transport error", false, "remote_error"},
 	}
 	for _, c := range cases {
 		if got := ClassifyError(c.reason, c.never); got != c.want {
 			t.Fatalf("ClassifyError(%q)=%q want %q", c.reason, got, c.want)
 		}
+	}
+}
+
+// IsAbnormalClose 只认“传输层无正常 close 帧就断了”：1006 本体、
+// 以及 RST/半截帧在底层的表现。正常关闭、读超时、取消都不算。
+func TestIsAbnormalClose(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"1006 CloseError", &websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"}, true},
+		{"1006 文本（Wave 3/4 原样）", errors.New("ws read: websocket: close 1006 (abnormal closure): unexpected EOF"), true},
+		{"TCP RST", errors.New("ws read: read tcp 127.0.0.1:1->127.0.0.1:2: read: connection reset by peer"), true},
+		{"半截帧", errors.New("ws read: unexpected EOF"), true},
+		{"写侧断管", errors.New("ws write: write tcp: broken pipe"), true},
+		{"写失败后本地关连接", errors.New("ws read: read tcp: use of closed network connection"), true},
+		{"正常关闭 1000", &websocket.CloseError{Code: websocket.CloseNormalClosure}, false},
+		{"服务端离开 1001", &websocket.CloseError{Code: websocket.CloseGoingAway}, false},
+		{"排队拒绝 1013", &websocket.CloseError{Code: websocket.CloseTryAgainLater, Text: "busy"}, false},
+		{"读超时", errors.New("ws read: read tcp: i/o timeout"), false},
+		{"拨号被拒", errors.New("dial: connect: connection refused"), false},
+		{"上下文取消", errors.New("context canceled"), false},
+		{"nil", nil, false},
+	}
+	for _, c := range cases {
+		if got := IsAbnormalClose(c.err); got != c.want {
+			t.Errorf("%s: IsAbnormalClose=%v want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// P1：已建立的可恢复会话被 1006 掐断一次后，必须靠异常断开专用预算接回，
+// 而不是像 MaxAttempts=1 的旧行为那样直接判死。
+// 关键点：通用预算故意只给 1——能活下来只能是异常断开预算在起作用。
+func TestPumpAbnormalCloseRetriesThenResumes(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: 10 * time.Second})
+	in := NewInput(1 << 20)
+	pr, pw := io.Pipe()
+	go in.Feed(pr)
+	var out syncBuf
+	var lg logSink
+	cfg := h.config(true, []string{"cat"}, in, &out, &lg)
+	cfg.MaxAttempts = 1
+	cfg.FirstAttempts = 1
+	cfg.AbnormalCloseRetries = 3
+	cfg.AbnormalCloseDelays = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond}
+
+	done := make(chan Result, 1)
+	go func() { done <- Run(context.Background(), cfg) }()
+	fmt.Fprint(pw, "before-cut\n")
+	waitFor(t, 3*time.Second, "首行回显", func() bool { return out.String() == "before-cut\n" })
+	h.proxy.cut() // 模拟 Wave 3/4：传输层瞬间断开（对端无 close 帧）
+	fmt.Fprint(pw, "after-cut\n")
+	// 断线后回显要走“重拨 + 握手 + 重放”全程，负载大的 -race 回测里会慢，
+	// 给足 10s（仍在测试服务端 10s grace 内）；断言的是最终能接回，不是速度。
+	waitFor(t, 10*time.Second, "断线后回显", func() bool { return strings.HasSuffix(out.String(), "after-cut\n") })
+	pw.Close()
+	res := <-done
+	if !res.Exited || res.Code != 0 {
+		t.Fatalf("1006 后应接回并正常退出：%+v\n%s", res, lg.dump())
+	}
+	if got := out.String(); got != "before-cut\nafter-cut\n" {
+		t.Fatalf("字节流不一致：got %q", got)
+	}
+	if lg.count("SESSION-ABNORMAL-CLOSE ") < 1 {
+		t.Fatalf("应记录异常断开重连：\n%s", lg.dump())
+	}
+	if lg.count("SESSION-RESUMED") < 1 {
+		t.Fatalf("应记录成功接回：\n%s", lg.dump())
+	}
+}
+
+// P1：1006 后恢复期内重拨也失败（relay 重启中），预算用尽必须放弃，
+// 且结果要保留原始 1006 原因（error_code=transport_abnormal_close），
+// 不能被最后一轮的拨号错误（connect_failed）掩盖。
+func TestPumpAbnormalCloseExhaustion(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: 10 * time.Second})
+	in := NewInput(1 << 20)
+	pr, pw := io.Pipe()
+	go in.Feed(pr)
+	defer pw.Close()
+	var out syncBuf
+	var lg logSink
+	cfg := h.config(true, []string{"sh", "-c", "echo up; cat"}, in, &out, &lg)
+	cfg.MaxAttempts = 1
+	cfg.FirstAttempts = 1
+	cfg.AbnormalCloseRetries = 2
+	cfg.AbnormalCloseDelays = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+
+	done := make(chan Result, 1)
+	go func() { done <- Run(context.Background(), cfg) }()
+	waitFor(t, 3*time.Second, "会话建立", func() bool { return out.String() == "up\n" })
+	h.proxy.cut()
+	h.proxy.block(true) // 恢复期内新连接也被拒：模拟 relay 重启窗口
+	res := <-done
+	if res.Exited || res.Code != 255 {
+		t.Fatalf("预算用尽应以 255 退出：%+v\n%s", res, lg.dump())
+	}
+	if res.NeverConnected {
+		t.Fatalf("会话已建立过，NeverConnected 应为 false：%+v", res)
+	}
+	if res.ErrorCode != "transport_abnormal_close" {
+		t.Fatalf("ErrorCode 应为 transport_abnormal_close，实际 %q（reason=%q）\n%s", res.ErrorCode, res.Reason, lg.dump())
+	}
+	if lg.count("SESSION-ABNORMAL-CLOSE-GIVEUP") != 1 {
+		t.Fatalf("应恰好记录一次预算用尽：\n%s", lg.dump())
+	}
+}
+
+// P1：正常退出（TypeExit 帧）绝不能触发异常断开重连：
+// 远端进程已经正常结束，重拨只会建一个新会话。
+func TestPumpNormalCloseDoesNotAbnormalRetry(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: 10 * time.Second})
+	in := NewInput(1 << 20)
+	go in.Feed(strings.NewReader(""))
+	var out syncBuf
+	var lg logSink
+	cfg := h.config(true, []string{"sh", "-c", "exit 0"}, in, &out, &lg)
+	cfg.MaxAttempts = 1
+	cfg.FirstAttempts = 1
+	cfg.AbnormalCloseRetries = 3
+	cfg.AbnormalCloseDelays = []time.Duration{5 * time.Millisecond}
+
+	res := Run(context.Background(), cfg)
+	if !res.Exited || res.Code != 0 {
+		t.Fatalf("正常退出应交付退出码 0：%+v\n%s", res, lg.dump())
+	}
+	if n := lg.count("SESSION-ABNORMAL-CLOSE"); n != 0 {
+		t.Fatalf("正常关闭不应触发异常断开重连，实际 %d 行：\n%s", n, lg.dump())
 	}
 }

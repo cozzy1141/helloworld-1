@@ -1360,7 +1360,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			continue
 		}
 
-		res := r.runSession(ctx, c, argv, envPath)
+		res := r.runSession(ctx, c, argv, envPath, b.Name)
 		if s := r.handleSessionResult(c, res, i, targets); s.action != stepNext {
 			return s.code, s.fatal
 		}
@@ -1418,7 +1418,14 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c *client.Client) er
 }
 
 // runSession 启动一次远端会话并返回其结果；采样与 env 文件清理在此收尾。
-func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []string, envPath string) sessionclient.Result {
+//
+// 会话走可恢复路径（resume=1 + Resume: true）：执行端 grace 90s 内保活，
+// 传输层 1006 异常断开时 sessionclient 用专用预算（默认 3 次，5s/15s/30s）
+// 重拨接回，不丢 transcript、不重发已发出的 prompt。旧执行端（无 grace）
+// 会回 legacy 首帧，pump 自动降级为直通，行为与改动前一致。
+// MaxAttempts 仍为 1：非 1006 的失败（拨号失败、读超时、服务端拒绝等）
+// 不在这里重试，交给 handleSessionResult 的换后端/本地回落逻辑。
+func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []string, envPath string, backend string) sessionclient.Result {
 	r.peakRSS.Store(0)
 	r.remotePID.Store(0)
 	stopSample := make(chan struct{})
@@ -1430,12 +1437,14 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		}, &r.peakRSS)
 	res := sessionclient.Run(ctx, sessionclient.Config{
 		Dial: func(dctx context.Context) (*websocket.Conn, error) {
-			return c.SessionTraced(dctx, r.cfg.remoteCwd, argv, r.cfg.trace)
+			return c.SessionResumableTraced(dctx, r.cfg.remoteCwd, argv, r.cfg.trace)
 		},
-		Input:  r.in,
-		Stdout: r.outWriter,
-		Stderr: io.MultiWriter(os.Stderr, r.errTail),
-		Logf:   r.logf,
+		Resume:  true,
+		Backend: backend,
+		Input:   r.in,
+		Stdout:  r.outWriter,
+		Stderr:  io.MultiWriter(os.Stderr, r.errTail),
+		Logf:    r.logf,
 		OnMeta: func(pid int) {
 			r.remotePID.Store(int64(pid))
 			select {
@@ -1445,6 +1454,11 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		},
 		MaxAttempts:   1,
 		FirstAttempts: 1,
+		// ws 1006 异常断开的专用重连预算（见 sessionclient.Config）。
+		// 2026-11-25 Wave 3/4：同后端多会话毫秒级同时 1006 全死，之前
+		// MaxAttempts=1 让 acp-remote 一断就 exit，只能人工重派。
+		// 0 关闭（回旧行为）；退避 5s/15s/30s 合计 50s < 执行端 90s grace。
+		AbnormalCloseRetries: atoiOrTolerant(envOr("BRIDGE_ABNORMAL_CLOSE_RETRIES", "3"), 3),
 		// 执行端拒绝启动、但原因是“暂时性”的（cwd 属主抖动 → chdir EACCES、
 		// fd 用光、ENOSPC……）时多等几秒，而不是立刻换后端/回落本地。
 		// 2026-11-23：/work/bridge 属主被临时改掉，执行端 chdir 返回 EACCES，

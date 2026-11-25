@@ -158,6 +158,10 @@ type Mux struct {
 	bytesIn   atomic.Uint64
 	bytesOut  atomic.Uint64
 	rttNanos  atomic.Int64
+	// closedStreams 是隧道关闭瞬间流表里的流数。closeWith 会把流表换成空表，
+	// 不快照的话事后永远只能看到 0，relay 的 DISCONNECT 日志也就数不出
+	// “这次断开同时杀了几个会话”。
+	closedStreams atomic.Int64
 }
 
 // New 以 v1 兼容模式包装一条已建立的 WS 连接。
@@ -379,6 +383,7 @@ func (m *Mux) closeWith(err error) {
 		m.err = err
 		streams := m.streams
 		m.streams = make(map[uint32]*Stream)
+		m.closedStreams.Store(int64(len(streams)))
 		m.mu.Unlock()
 		close(m.done)
 		// 先关底层连接再去抢写锁：若有写正卡在 TCP 上，关连接能让它立刻返回。
@@ -403,10 +408,18 @@ func (m *Mux) Err() error {
 func (m *Mux) V2() bool { return m.opt.V2 }
 
 // Stats 返回累计计数快照。
+//
+// Streams 是当前存活的流；隧道已关闭时返回关闭瞬间快照到的流数，
+// 这样调用方在 mux.Done() 之后仍能知道“断开时挂了多少条流”。
 func (m *Mux) Stats() Stats {
 	m.mu.Lock()
 	n := len(m.streams)
 	m.mu.Unlock()
+	if n == 0 {
+		if cs := m.closedStreams.Load(); cs > 0 {
+			n = int(cs)
+		}
+	}
 	return Stats{
 		Streams:   n,
 		Opened:    m.opened.Load(),
