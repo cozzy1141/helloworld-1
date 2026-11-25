@@ -8,6 +8,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -38,9 +39,21 @@ type Config struct {
 	// —— 通用失败冷却（不只 Colab 有；语义与 sched.ColabPolicy 同名）——
 	// 连续失败达到阈值后，该后端在冷却期内直接判不健康（跳过探测），
 	// 冷却到期自动恢复；成功一次即清零。
+	// 例外：ws 1006 类“后端级瞬断”不计入阈值（见 IsTransientDisconnect），
+	// 只给 TransientCooldownS 的短冷却，避免一次集群闪断换来 5 分钟不可用。
 	FailureThreshold int `json:"failure_threshold"`
 	FailureCooldownS int `json:"failure_cooldown_s"`
+	// TransientCooldownS 是瞬断失败后的冷却秒数（默认 30）。
+	TransientCooldownS int `json:"transient_cooldown_s"`
+	// —— 远端 adapter 路径准入（P0，Colab 掉线调查 §2.2/§4）——
+	// AllowedRoots 是后端名 -> 该后端执行端允许的 adapter/cwd 前缀，
+	// 与执行端 serve -roots 对应（如 colab 的 /work,/tmp,/content）。
+	// 未配置的后端不做检查（fail-open，服务端 resolvePath 仍是最终防线）。
+	AllowedRoots map[string][]string `json:"allowed_roots"`
 }
+
+// defaultTransientCooldownS 是瞬断短冷却的默认值（秒）。
+const defaultTransientCooldownS = 30
 
 // Request 是一次选路请求。EstMB 为 0 时退回旧的「只看槽位」行为。
 type Request struct {
@@ -48,6 +61,11 @@ type Request struct {
 	Agent       string
 	EstMB       int64 // 该 agent 在执行端的预估常驻内存
 	NeedRemote  bool  // agent 是否具备远端能力
+	// AdapterPath 是本次会话要用的远端 adapter 绝对路径（spec -adapter，
+	// 如 /work/pi-acp-pkg.mjs）。非空时 CandidatesFor 在准入阶段做
+	// allowed-roots 可达性检查（见 AdapterFits）；为空表示调用方未提供，
+	// 不做检查（保持旧行为，服务端 resolvePath 仍是最终防线）。
+	AdapterPath string
 	// Routing 为空时等价于零值 RoutingPolicy（priority、无 Order，
 	// 行为与改动前完全一致）。
 	Routing *sched.RoutingPolicy
@@ -164,6 +182,18 @@ func Load(path string) (*Router, error) {
 	if cfg.FailureCooldownS <= 0 {
 		cfg.FailureCooldownS = 300
 	}
+	if cfg.TransientCooldownS <= 0 {
+		cfg.TransientCooldownS = defaultTransientCooldownS
+	}
+	for name, roots := range cfg.AllowedRoots {
+		cleaned := roots[:0]
+		for _, r := range roots {
+			if r = strings.TrimSpace(r); r != "" {
+				cleaned = append(cleaned, filepath.Clean(r))
+			}
+		}
+		cfg.AllowedRoots[name] = cleaned
+	}
 	if cfg.LocalBin == "" {
 		cfg.LocalBin = "/usr/local/bin/pi"
 	}
@@ -248,9 +278,31 @@ func (r *Router) ResetFailures(name string) {
 	r.mu.Unlock()
 }
 
+// IsTransientDisconnect 判断一次失败是否属于“后端级瞬断”：WebSocket
+// 1006 异常关闭（abnormal closure / unexpected EOF）这类传输层瞬间断开。
+//
+// 依据是 Colab 掉线调查 §2.1：30 次 ws 1006 全部成簇出现（同一后端多会话
+// 毫秒级同死），是共享传输通道闪断，不是单个会话或后端本身坏掉。
+// 这类失败只配短冷却（见 noteFailureLocked），不计入 FailureThreshold。
+//
+// 注意：只放宽这一类。403、资源不足、健康检查持续失败、租约丢失等
+// “真正的后端错误”不在此列，仍走阈值 + 300s 长冷却。
+func IsTransientDisconnect(errText string) bool {
+	s := strings.ToLower(errText)
+	return strings.Contains(s, "1006") ||
+		strings.Contains(s, "abnormal closure") ||
+		strings.Contains(s, "unexpected eof")
+}
+
 // noteFailureLocked 记录一次探测失败；调用方须持有 r.mu。
 // 达到阈值后进入冷却（固定时长，与 Colab 的指数退避不同：通用后端
 // 不应因一次长抖动被越罚越久）。
+//
+// 瞬断（IsTransientDisconnect 为真）不计入连续失败计数，只给
+// TransientCooldownS 的短冷却：一次 ws 1006 集群失败不应让后端
+// 5 分钟不可用；短冷却到期后下一次探测即恢复。反复瞬断只会不断
+// 刷新短冷却窗口，不会累积成长冷却；真正坏掉的后端（持续报 403 等
+// 硬错误）仍按阈值进入长冷却。
 func (r *Router) noteFailureLocked(name string, errText string, now time.Time) {
 	threshold := r.cfg.FailureThreshold
 	if threshold <= 0 {
@@ -264,10 +316,19 @@ func (r *Router) noteFailureLocked(name string, errText string, now time.Time) {
 		r.failures = map[string]failureState{}
 	}
 	fs := r.failures[name]
-	fs.count++
 	if errText != "" {
 		fs.lastErr = errText
 	}
+	if IsTransientDisconnect(errText) {
+		transient := r.cfg.TransientCooldownS
+		if transient <= 0 {
+			transient = defaultTransientCooldownS
+		}
+		fs.cooldownUntil = now.Add(time.Duration(transient) * time.Second)
+		r.failures[name] = fs
+		return
+	}
+	fs.count++
 	if fs.count >= threshold {
 		fs.cooldownUntil = now.Add(time.Duration(cooldown) * time.Second)
 	}
@@ -448,6 +509,13 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		if !r.resourceFits(h, req) {
 			continue
 		}
+		// P0：adapter 路径准入。不通过的后端直接跳过、不进入候选，
+		// 也不消耗该后端的失败计数（这里不碰 r.failures），避免
+		// “放进来、远端工件准备才 403、还触发冷却”（trace a2d919bf）。
+		if !r.adapterFits(b, req.AdapterPath) {
+			Logf("router: backend %s skipped: adapter %s outside allowed roots", b.Name, req.AdapterPath)
+			continue
+		}
 		out = append(out, scored{b: b, score: r.score(b, h, req), key: r.BalanceKey(b, h, req)})
 	}
 	switch {
@@ -519,6 +587,134 @@ func (r *Router) resourceFits(h client.Health, req Request) bool {
 
 func hasResource(h client.Health) bool {
 	return h.MemTotalMB > 0 || h.MemAvailMB > 0 || h.MemHighMB > 0 || h.MemMaxMB > 0
+}
+
+// AdapterFits 报告 adapterPath 是否在后端 b 的 allowed roots 内，供
+// preflight 与选路共用同一套路径判断（与 ResourceFits 的暴露方式一致）。
+// 调用方尚未接线传 adapter 时（AdapterPath 为空）或该后端未配置
+// AllowedRoots 时返回 true（fail-open，服务端 resolvePath 仍是最终防线）。
+func (r *Router) AdapterFits(b client.Backend, adapterPath string) bool {
+	return r.adapterFits(b, adapterPath)
+}
+
+// adapterFits 是 AdapterFits 的实现：复用服务端 resolvePath
+// （internal/server/server.go:486）的清洗与 allowed-roots 前缀判断逻辑。
+//
+//   - filepath.Clean：/work/ 与 /work 等价，/work/../work/x 归一化；
+//   - 按路径组件比较（pathWithin），不是字符串前缀：/workx 不在 /work 内；
+//   - 软链：resolveExistingPath 逐级展开已存在部分的软链（目标不存在也展开，
+//     悬空软链不被当成普通不存在目录），软链环按 ELOOP 拒绝。
+//     解析失败（软链环等）时 fail-closed，返回 false。
+//   - 相对路径无法对应远端根目录，直接拒绝（服务端同样要求绝对路径）。
+//
+// 轻量：纯路径判断，只做本地 Lstat（远端路径通常不存在，直接按字面拼接，
+// 不发网络、不读远端文件），每次建会话调用一次的开销可忽略。
+//
+// 局限：软链解析只看得到运行 router 的本机文件系统；远端独有的软链
+// （本机不存在）在本层按字面路径判断，仍由服务端 resolvePath 在远端
+// 执行时兜底拒绝。本层挡的是“配置即错”的情况（如 a2d919bf 的
+// /opt/bridge/pi-acp-pkg/dist/index.js 发往只允许 /work 的 Colab）。
+func (r *Router) adapterFits(b client.Backend, adapterPath string) bool {
+	if adapterPath == "" {
+		return true
+	}
+	roots := r.cfg.AllowedRoots[b.Name]
+	if len(roots) == 0 {
+		return true
+	}
+	if !filepath.IsAbs(adapterPath) {
+		return false
+	}
+	clean := filepath.Clean(adapterPath)
+	resolved, err := resolveExistingPath(clean)
+	if err != nil {
+		return false
+	}
+	for _, root := range roots {
+		rootResolved, err := resolveExistingPath(root)
+		if err != nil {
+			// 根目录本身此刻不可解析时退回字面值，避免把“暂时读不到”
+			// 变成拒绝所有请求；候选路径仍然必须与字面根目录同前缀。
+			rootResolved = root
+		}
+		if pathWithin(rootResolved, resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveExistingPath 返回 p 的软链真实路径。p 的尾部可以尚不存在。
+//
+// 与 internal/server/server.go 的同名函数同一实现（router 不能 import
+// server，会形成引入环，故移植；改动一处时请同步另一处）。
+//
+// 不能简单地“对最长存在前缀 EvalSymlinks”：如果前缀本身是一个指向不存在
+// 目标的悬空软链，EvalSymlinks 会返回 ENOENT，我们就把它当成“普通不存在
+// 目录”原样拼回去，校验时看路径在根内、访问时内核却跟着软链跑到根外。
+// 所以这里逐级走：遇到软链就展开目标（目标不存在也照样展开），只有真正
+// 不存在的普通组件才按字面拼接。软链环按 ELOOP 拒绝。
+func resolveExistingPath(p string) (string, error) {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return "", err
+	}
+	resolved := string(filepath.Separator)
+	rest := strings.Split(strings.TrimPrefix(abs, string(filepath.Separator)), string(filepath.Separator))
+	hops := 0
+	for len(rest) > 0 {
+		comp := rest[0]
+		rest = rest[1:]
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, comp)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return "", err
+			}
+			// 不存在的普通组件（内核不会把它当软链），余下部分按字面拼接。
+			return filepath.Join(append([]string{next}, rest...)...), nil
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > 255 {
+				return "", errors.New("too many levels of symbolic links")
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			var targetParts []string
+			target = filepath.Clean(target)
+			if filepath.IsAbs(target) {
+				resolved = string(filepath.Separator)
+				targetParts = strings.Split(strings.TrimPrefix(target, string(filepath.Separator)), string(filepath.Separator))
+			} else {
+				targetParts = strings.Split(target, string(filepath.Separator))
+			}
+			// 软链目标里的 .. 交给下一轮统一处理，才能正确抵消已解析的层级。
+			rest = append(targetParts, rest...)
+			continue
+		}
+		resolved = next
+	}
+	return resolved, nil
+}
+
+// pathWithin 报告 p 是否等于 root 或位于 root 之下（按路径组件，不按字符串）。
+// 与 internal/server/server.go 的同名函数同一实现。
+func pathWithin(root, p string) bool {
+	rel, err := filepath.Rel(root, p)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
 // Saturated 暴露槽位判定，供 preflight 生成“为什么没选它”的原因。
