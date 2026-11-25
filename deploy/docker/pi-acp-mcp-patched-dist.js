@@ -929,6 +929,14 @@ var PiAcpSession = class {
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
   cancelRequested = false;
+  // Terminal error of the current turn, captured from pi's `turn_end`
+  // event (assistant message stopReason "error" + errorMessage). Set
+  // when pi's agent loop ends in error (e.g. the model call was
+  // rejected by the gateway); cleared on each new turn and on a later
+  // non-error turn_end (a retry can recover). Without this,
+  // settleTurn() reported every such turn as a normal end_turn and
+  // the error was invisible to the client.
+  turnError = null;
   // Current in-flight turn (if any). Additional prompts are queued.
   pendingTurn = null;
   turnQueue = [];
@@ -1089,8 +1097,23 @@ var PiAcpSession = class {
   }
   async settleTurn() {
     await this.publishContextUsage();
-    const reason = this.cancelRequested ? "cancelled" : "end_turn";
-    this.pendingTurn?.resolve(reason);
+    // Surface a terminal pi error to the client instead of masking it
+    // as a normal end_turn: emit the error text (so it is visible in
+    // the transcript) and resolve the turn as "error". Cancel keeps
+    // its existing "cancelled" behaviour.
+    const errorText = !this.cancelRequested ? this.turnError : null;
+    this.turnError = null;
+    if (errorText) {
+      this.emit({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `Pi agent ended with an error: ${errorText}` }
+      });
+      await this.flushEmits();
+      this.pendingTurn?.resolve("error");
+    } else {
+      const reason = this.cancelRequested ? "cancelled" : "end_turn";
+      this.pendingTurn?.resolve(reason);
+    }
     this.pendingTurn = null;
     this.inAgentLoop = false;
     const next = this.turnQueue.shift();
@@ -1144,6 +1167,7 @@ var PiAcpSession = class {
   }
   startTurn(t) {
     this.cancelRequested = false;
+    this.turnError = null;
     this.inAgentLoop = false;
     this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject };
     void this.maybeAutoTitle(t.title);
@@ -1435,6 +1459,21 @@ var PiAcpSession = class {
         break;
       }
       case "turn_end": {
+        // pi emits turn_end per turn with the full assistant message;
+        // on a failed model call its stopReason is "error" and
+        // errorMessage carries the provider error (e.g. "400: ...
+        // MissingSessionID..."). Record it so settleTurn() can surface
+        // it instead of masking the turn as a normal end_turn. A
+        // later non-error turn_end clears it (pi may retry after an
+        // error and succeed).
+        const msg = ev.message;
+        if (msg?.role === "assistant" && msg?.stopReason === "error") {
+          this.turnError = typeof msg.errorMessage === "string" && msg.errorMessage
+            ? msg.errorMessage
+            : "Pi agent ended with an error (no details).";
+        } else {
+          this.turnError = null;
+        }
         break;
       }
       case "agent_end": {
@@ -2663,7 +2702,11 @@ ${JSON.stringify(stats, null, 2)}`;
       }
     }
     const result = await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? void 0);
-    const stopReason = result === "error" ? session.wasCancelRequested() ? "cancelled" : "end_turn" : result;
+    // Do not mask an "error" result as end_turn: the adapter now reports
+    // a terminal pi error (e.g. a rejected model call) as stopReason
+    // "error" so the client can tell a failed turn from a normal one.
+    // Only a concurrent cancel still maps error -> "cancelled".
+    const stopReason = result === "error" && session.wasCancelRequested() ? "cancelled" : result;
     return { stopReason };
   }
   async cancel(params) {
