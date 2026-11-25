@@ -390,6 +390,15 @@ func TestEnsurePiAuthRepushesChangedContent(t *testing.T) {
 	if got, err := c.GetFile(context.Background(), remote); err != nil || string(got) != `{"v":2,"compat":true}` {
 		t.Fatalf("changed content was not pushed: %q %v", got, err)
 	}
+	// settings.json also syncs: defaultModel picks the model for new sessions; skipping it drifts.
+	if err := os.WriteFile(filepath.Join(agentDir, "settings.json"), []byte(`{"defaultModel":"hy4-flash-free"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ensurePiAuth(context.Background(), c, filepath.Join(remoteRoot, "agent"), &logger{})
+	remoteSettings := filepath.Join(remoteRoot, "agent", "settings.json")
+	if got, err := c.GetFile(context.Background(), remoteSettings); err != nil || string(got) != `{"defaultModel":"hy4-flash-free"}` {
+		t.Fatalf("settings.json was not pushed: %q %v", got, err)
+	}
 }
 
 // 会话 HOME 分区必须能被执行端上报，否则控制面看不见 tmpfs 写满。

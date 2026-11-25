@@ -1297,7 +1297,7 @@ func remoteSessionHome(h client.Health) string {
 	return "/tmp"
 }
 
-// ensurePiAuth 把控制面的 pi 配置（auth.json / models.json）同步到执行端。
+// ensurePiAuth 把控制面的 pi 配置（auth.json / models.json / settings.json）同步到执行端。
 //
 // 判据必须是「内容是否一致」而不是「目录里条目够不够」：后者只在首次部署时
 // 成立，之后控制面改了模型配置（例如补 compat 字段）执行端永远拿不到旧副本，
@@ -1317,7 +1317,7 @@ func ensurePiAuth(ctx context.Context, c *client.Client, remoteDir string, logf 
 	if remoteDir == "" {
 		remoteDir = "/tmp/.pi/agent"
 	}
-	files := []string{"auth.json", "models.json"}
+	files := []string{"auth.json", "models.json", "settings.json"}
 
 	for _, name := range files {
 		data, err := os.ReadFile(filepath.Join(home, ".pi", "agent", name))

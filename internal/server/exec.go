@@ -221,7 +221,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 // piAgentDirFor 返回指定子进程 HOME 下 pi 的配置目录。
 //
 // 必须与 shim 的同步目标保持一致：控制面会通过 /v1/health 拿到
-// child_home/pi_agent_dir，再把 auth.json/models.json 推到这里。
+// child_home/pi_agent_dir，再把 auth.json/models.json/settings.json 推到这里。
 // BRIDGE_REMOTE_AGENT_DIR 可覆盖（执行端与 shim 用同名变量，便于自定义
 // 部署）；两端必须一起改，否则会退回「配置推到 A、pi 读 B」的事故。
 func piAgentDirFor(home string) string {
