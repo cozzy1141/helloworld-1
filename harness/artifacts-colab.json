@@ -26,9 +26,9 @@
     {
       "name": "pi-acp-pkg",
       "kind": "file",
-      "url": "https://github.com/stickland1101/bridge-artifacts/releases/download/pi-acp-pkg-v0.0.35-mcp1/pi-acp-pkg.mjs",
-      "sha256": "f85d2176474605f468691661a14d0135a663c67b89e3ad065db8e1e23fd853e2",
-      "dest": "/work/pi-acp-pkg.mjs",
+      "url": "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/pi-acp-pkg.cjs",
+      "sha256": "c3834966465803081d543f184d1ed3aaf1fc11e6a767e29dda733a42f57f9602",
+      "dest": "/work/pi-acp-pkg.cjs",
       "required": false
     }
   ],
