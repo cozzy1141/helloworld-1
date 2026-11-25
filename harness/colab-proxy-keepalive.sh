@@ -28,6 +28,7 @@ echo "$(date '+%F %T') colab proxy down -> start" >>"$STATE/keepalive.log"
     --upstream colab-a=127.0.0.1:19002 \
     --upstream colab-b=127.0.0.1:19003 \
     --upstream colab-c=127.0.0.1:19004 \
+    --upstream colab-d=127.0.0.1:19005 \
     --default-target colab-a \
     --log-dir "$LOG_DIR" --log-no-console \
     >>"$LOG" 2>&1 </dev/null

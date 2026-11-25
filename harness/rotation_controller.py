@@ -62,8 +62,9 @@ DEFAULT_TICK_INTERVAL_S = 30.0
 
 #: 账号 → relay backend 名/端口的固定映射。backend 名必须稳定：它同时是
 #: lease 的 name、notebook hash 的一部分和 relay 的 -backend 名。
-#: relay 目前只挂 colab-a/b/c（见 harness/colab-proxy-keepalive.sh）；
-#: cozzy1149 的 colab-d 要等 relay 加第四个 backend 才能真正并行。
+#: relay 挂 colab-a/b/c/d（harness/relay-backends/*.json，经 -policy-dir
+#: 热加载）；colab-a 与旧 colab 策略同占 19002，relay 会跳过它直到
+#: colab.json 退役——代理按端口拨号，不受影响。
 DEFAULT_BACKENDS: dict[str, tuple[str, int]] = {
     "primary": ("colab-a", 19002),
     "cozzy1141": ("colab-b", 19003),
@@ -484,6 +485,21 @@ class RotationController:
         ]
         return max(rows, key=lambda lease: lease.created) if rows else None
 
+    def _resolve_proxy_target(self, name: str, account: str = "") -> str:
+        """把租约名解析成代理认识的上游名。
+
+        旧租约的名是 legacy 的 ``colab``（不在上游表里）：按账号映射到它
+        应有的 relay 后端（primary → colab-a）。代理按端口拨号，两者是
+        同一条 19002；解析只是让控制文件与状态不再每 tick 报
+        proxy_unknown_target。
+        """
+        if name in self.proxy_upstreams():
+            return name
+        mapping = self.account_configs.get(account)
+        if mapping is not None and mapping.backend in self.proxy_upstreams():
+            return mapping.backend
+        return name
+
     def _ensure_proxy_target(self, plan: rot.Plan, now: float) -> None:
         """每 tick 结束后校准代理目标：draining 时指 warm，否则指 active。
 
@@ -505,7 +521,7 @@ class RotationController:
         if active.draining and warm is not None and warm.status == rot.ACTIVE:
             self._set_proxy_target(warm.name, now)
         else:
-            self._set_proxy_target(active.name, now)
+            self._set_proxy_target(self._resolve_proxy_target(active.name, active.account), now)
 
     # —— 主循环 ——
 
@@ -633,7 +649,9 @@ class RotationController:
                 mgr.clear_draining(lease["id"])
                 logger.info("rotation clear draining backend=%s", action.backend)
             if plan.active is not None:
-                self._set_proxy_target(plan.active.name, now)
+                self._set_proxy_target(
+                    self._resolve_proxy_target(plan.active.name, plan.active.account), now
+                )
         elif isinstance(action, rot.Promote):
             mgr.promote(action.lease_id)
             logger.info("rotation promote lease_id=%s backend=%s", action.lease_id, action.backend)

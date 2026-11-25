@@ -35,6 +35,11 @@ POLICY_DIR="$HOME/.config/bridge/executors"
 POLICY="$POLICY_DIR/colab.json"
 mkdir -p "$POLICY_DIR"; chmod 700 "$POLICY_DIR"
 install -m 600 "$ROOT/harness/executor-colab.json" "$POLICY"
+# relay 后端策略（colab-a…d）：与 colab.json 同源，relay 经 -policy-dir 热加载。
+# colab-a 与旧 colab 策略同占 19002——relay 会跳过它直到 colab.json 退役；代理按端口拨号，不受影响。
+for _relay_policy in "$ROOT"/harness/relay-backends/*.json; do
+  install -m 600 "$_relay_policy" "$POLICY_DIR/$(basename "$_relay_policy")"
+done
 policy_field() {
   python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));v=d.get(sys.argv[2]) or "";print(v)' "$POLICY" "$1" 2>/dev/null
 }
@@ -43,7 +48,10 @@ LEASE_FILE=$(policy_field lease_file)
 TOKEN_FILE=${TOKEN_FILE/#\~/$HOME}
 LEASE_FILE=${LEASE_FILE/#\~/$HOME}
 
-ADMIN_PID=$(pgrep -f "[a]dmin_app.py --port 8790" | head -1)
+# admin 现跑在容器里，入口是 `python3 -m harness admin`（见 docker/entrypoint.sh），
+# 命令行里根本没有 "admin_app.py"：旧模式永远匹配不到，每分钟误报 down -> start，
+# 还白白起一个因 8790 被占而 bind 失败的进程（admin.out 里 1135 次 Address already in use）。
+ADMIN_PID=$(pgrep -f "[h]arness admin --host 127.0.0.1 --port 8790" | head -1)
 if [ -z "$ADMIN_PID" ]; then
   echo "$(ts) admin down -> start" >>"$LOG"
   [ -x "$BRIDGE_BIN" ] || echo "$(ts) WARN bridge 二进制不可执行：$BRIDGE_BIN（/dl 与租约 bootstrap 会失败）" >>"$LOG"
@@ -62,7 +70,7 @@ if [ -z "$ADMIN_PID" ]; then
     ENSURE_ARGS+=(--ensure-lease "$acct")
   done
   # 执行端租约（CPU）所需参数；keepalive 拉起时必须一致，否则租约接口会被禁用。
-  ( cd "$ROOT" && exec setsid nohup python3 harness/admin_app.py --port 8790 \
+  ( cd "$ROOT" && exec setsid nohup python3 -m harness admin --host 127.0.0.1 --port 8790 \
       --trust-proxy --secure-cookie \
       --bridge-bin "$BRIDGE_BIN" \
       --bridge-public-url https://colab.uglycat.cc \

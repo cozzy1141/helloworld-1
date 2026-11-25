@@ -77,7 +77,8 @@ Colab A ─ bridge serve -name colab-a ─┐
 Colab B ─ bridge serve -name colab-b ─┼─► relay :18881
                                       │    -backend colab-a=127.0.0.1:19002
                                       │    -backend colab-b=127.0.0.1:19003
-                                      │    -backend colab-c=127.0.0.1:19004 (预留)
+                                      │    -backend colab-c=127.0.0.1:19004
+│    -backend colab-d=127.0.0.1:19005
                                       ▼
                             colab_proxy 127.0.0.1:19000
                                       ▲
@@ -108,7 +109,8 @@ bridge shim ── backends.json colab=http://127.0.0.1:19000 ──┐
                                                       │ 新连接按 control.target
                                                       ├─► 127.0.0.1:19002 (colab-a)
                                                       ├─► 127.0.0.1:19003 (colab-b)
-                                                      └─► 127.0.0.1:19004 (colab-c)
+                                                      ├─► 127.0.0.1:19004 (colab-c)
+                                                      └─► 127.0.0.1:19005 (colab-d)
 ```
 
 - bridge 的 URL、健康检查、租约视图都不随账号变化；
@@ -403,22 +405,15 @@ Schema：
    ```
    并确保 `state.json` 的 `accounts` 有 `second`。
 2. 在 `rotation.json` 里映射：`second → colab-b`。
-3. relay keepalive 增加 `colab-b`/`colab-c` 并重启。**环境变量名必须和
-   keepalive 的漂移检查一致**（`RELAY_TOKEN`），否则 systemd 里的旧值会让
-   执行端注册一直 401：
+3. relay 后端来自 `harness/relay-backends/colab-a…d.json`，容器里的
+   `bridge executor relay -all` 经 `-policy-dir` 热加载（2s 重扫），不用
+   重启 relay，现有会话不受影响。端口表核对（静态命令，只用于核对）：
    ```bash
-   RELAY_TOKEN="$(cat ~/.config/bridge/colab.token)" \
-   /usr/local/bin/bridge relay -listen 127.0.0.1:18881 \
-     -backend colab-a=127.0.0.1:19002 \
-     -backend colab-b=127.0.0.1:19003 \
-     -backend colab-c=127.0.0.1:19004 \
-     -token-env RELAY_TOKEN
+   bridge executor relay -all -print
+   # 应含 -backend colab-a=127.0.0.1:19002 … -backend colab-d=127.0.0.1:19005
    ```
-   现有 agent 会在 ≤30s 内重连。`harness/keepalive.sh` 重启 relay 时默认只有
-   `colab=127.0.0.1:19002`；要让它保留多 backend，把同样三行写进
-   `~/.config/colab-lab/relay-backends`（每行 `name=host:port`），或用
-   `RELAY_BACKENDS='colab-a=... colab-b=...'` 覆盖。否则 relay 崩溃一次后，
-   `colab-b`/`colab-c` 会永久消失。
+   注意：`colab-a` 与旧 `colab` 策略同占 19002，relay 会跳过它直到
+   `colab.json` 退役（见 §2）；`colab-b/c/d` 应已挂上。
 4. 启动稳定入口代理（先默认 `colab-a`）：
    ```bash
    python3 harness/colab_proxy.py --listen 127.0.0.1:19000 \
@@ -427,6 +422,7 @@ Schema：
      --upstream colab-a=127.0.0.1:19002 \
      --upstream colab-b=127.0.0.1:19003 \
      --upstream colab-c=127.0.0.1:19004 \
+     --upstream colab-d=127.0.0.1:19005 \
      --default-target colab-a
    ```
    用 `harness/colab-proxy-keepalive.sh` 交给 cron 守护。

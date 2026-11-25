@@ -2,6 +2,7 @@
   "version": 1,
   "name": "colab",
   "kind": "colab",
+  "proxy_port": 19000,
   "tunnel": "wss://colab.uglycat.cc/v1/tunnel/register",
   "token_file": "~/.config/bridge/colab.token",
   "lease_file": "~/.config/bridge/colab-lease.json",

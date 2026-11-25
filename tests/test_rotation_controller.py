@@ -245,6 +245,29 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(state["warm"]["backend"], "colab-b")
         self.assertEqual(state["warm"]["account"], "cozzy1141")
 
+    def test_legacy_active_name_resolves_to_mapped_proxy_target(self):
+        # 旧租约名是 legacy 的 "colab"：代理目标应按账号映射到 colab-a，
+        # 而不是每 tick 报 proxy_unknown_target。
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab")])
+        ctl = self._controller(mgr)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.actions, [])
+        control = self._control()
+        self.assertEqual(control["target"], "colab-a")
+        self.assertEqual(control["generation"], 1)
+        self.assertEqual(self._state()["alerts"], [])
+
+    def test_legacy_active_lead_creates_warm_on_cozzy1141(self):
+        # 旧租约临期时，第一个 warm 仍落在 cozzy1141（colab-b）。
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab", expires_at=NOW + 3500)])
+        ctl = self._controller(mgr)
+        plan = ctl.tick(NOW)
+        self.assertEqual(len(plan.actions), 1)
+        self.assertIsInstance(plan.actions[0], rot.CreateLease)
+        self.assertEqual(mgr.calls, [("create", "cozzy1141", "colab-b", "warm", 21600.0)])
+        control = self._control()
+        self.assertEqual(control["target"], "colab-a")
+
     def test_warm_ready_marks_draining_and_switches_proxy(self):
         mgr = FakeLeaseManager(
             [
