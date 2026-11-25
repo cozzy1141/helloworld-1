@@ -69,6 +69,28 @@ bool_opt -read-only           "${BRIDGE_READ_ONLY:-}"
 
 mkdir -p "$workdir" "$child_home" 2>/dev/null || true
 
+# opencode adapter（镜像已烘入 /opt/bridge/opencode）：/work 是宿主 bind mount，
+# 会遮住镜像里 /work 下的文件，而 opencode-remote 的 spec 把 -adapter 指向
+# /work/opencode，所以启动时把烘入的二进制同步到 /work/opencode。
+# 幂等：只在版本标记不一致或二进制缺失/不可执行时复制，已同步时不做任何事。
+if [ -x /opt/bridge/opencode/opencode ] && [ -f /opt/bridge/opencode.version ]; then
+  _want_opencode="$(cat /opt/bridge/opencode.version)"
+  _have_opencode="$(cat /work/opencode.version 2>/dev/null || true)"
+  if [ "$_have_opencode" != "$_want_opencode" ] || [ ! -x /work/opencode ]; then
+    log "syncing opencode $_want_opencode to /work/opencode"
+    if cp /opt/bridge/opencode/opencode "/work/opencode.tmp.$$" \
+        && chmod 0755 "/work/opencode.tmp.$$" \
+        && mv "/work/opencode.tmp.$$" /work/opencode \
+        && printf '%s\n' "$_want_opencode" > /work/opencode.version; then
+      /work/opencode --version >/dev/null 2>&1 || log "WARN: /work/opencode --version failed after sync"
+    else
+      log "WARN: opencode sync to /work/opencode failed"
+      rm -f "/work/opencode.tmp.$$" 2>/dev/null || true
+    fi
+  fi
+  unset _want_opencode _have_opencode
+fi
+
 if [ "$(id -u)" = 0 ]; then
   # 只在显式要求时递归 chown workspace：宿主机目录可能很大，默认不动。
   # 注意：镜像默认 USER bridge，本分支只有在 compose 显式 user: "0:0"

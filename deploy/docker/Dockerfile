@@ -114,6 +114,23 @@ RUN grep -q "mcp.json" /opt/bridge/pi-acp-pkg/dist/index.js \
     && chmod 0755 /opt/bridge/pi-acp-pkg/dist/index.js \
     && chmod -R a+rX /opt/bridge/pi-acp-pkg
 
+# opencode CLI v2.3.0 (anomalyco/opencode)：opencode-remote 的 adapter。
+# 烘在 /opt/bridge/opencode；/work 是宿主 bind mount，会遮住镜像里 /work 下
+# 的文件，所以不能直接烘到 /work/opencode。entrypoint 在容器启动时把它同步
+# 到 /work/opencode（spec 的 -adapter 指向 /work/opencode，spec 本身不动）。
+# 版本标记文件 /opt/bridge/opencode.version 供 entrypoint 做幂等比对。
+ARG OPENCODE_VERSION=2.3.0
+ARG OPENCODE_SHA256=fc0f81522aceeabac47693d88389efa2bc517ce74c2c38fd6967819fcc6e4d3b
+RUN mkdir -p /opt/bridge/opencode \
+    && cd /tmp \
+    && curl -fsSL -o opencode.tar.gz "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" \
+    && echo "${OPENCODE_SHA256}  opencode.tar.gz" | sha256sum -c - \
+    && tar -xzf opencode.tar.gz -C /opt/bridge/opencode \
+    && chmod 0755 /opt/bridge/opencode/opencode \
+    && printf '%s\n' "${OPENCODE_VERSION}" > /opt/bridge/opencode.version \
+    && rm -f opencode.tar.gz \
+    && /opt/bridge/opencode/opencode --version
+
 # 默认以 bridge 运行（与 systemd 的 User=runner 一致），因此 cap_drop: ALL 下
 # 仍可正常工作。若需要入口替你 chown workspace，可显式 --user root 并加回
 # SETUID/SETGID/CHOWN 能力；普通部署建议直接 chown 宿主目录。
