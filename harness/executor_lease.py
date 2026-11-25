@@ -658,6 +658,17 @@ class LeaseManager:
         """
         return replace(self.cfg, name=rec.get("name") or self.cfg.name)
 
+    def any_holding(self) -> dict[str, Any] | None:
+        """全系统任意账号的 holding 租约（不按账号过滤）。
+
+        ``ensure`` 的轮转门用它：接管后 active 合法地住在非 primary 账号上，
+        只按账号看会把“primary 没租约”误判成需要新建。
+        """
+        for rec in self.store.leases():
+            if rec.get("status") in HOLDING_STATUSES:
+                return rec
+        return None
+
     def _holding_for(self, account: str) -> dict[str, Any] | None:
         for rec in self.store.leases():
             if rec.get("account") == account and rec.get("status") in HOLDING_STATUSES:
@@ -1000,6 +1011,9 @@ class LeaseManager:
         用于「提交任务前确保执行端在线」：cron/keepalive 可以反复调用，
         不会每次新开 runtime。stopping 的租约仍占着账号槽位，不能在这里
         重建（会与正在收尾的 kill/keepalive 抢同一台 runtime）。
+
+        轮转接管中（``rotation_managed=True``）只看“全系统有没有 holding
+        租约”：有就复用/跳过，绝不新建。未接管时保持原来的按账号行为。
         """
         account = (account or "").strip()
         if not account:
@@ -1011,6 +1025,21 @@ class LeaseManager:
             raise LeaseConflict(
                 f"账号 {account} 的租约正在 {existing.get('status')}，不能重建", "lease_conflict"
             )
+        # 轮转接管后（rotation_managed=True）active 合法地住在别的账号上，
+        # 只按账号查会把“primary 没租约”误判成要新建，于是造出第二个
+        # role=active，被 plan() 的重复 active 清理停掉（2026-11-25 事故）。
+        # 接管期间只要全系统还有 holding 租约就跳过；回退：rotation.json
+        # enabled=false → rotation_managed=False，恢复旧的按账号行为。
+        if self.rotation_managed:
+            other = self.any_holding()
+            if other is not None:
+                logger.debug(
+                    "lease ensure skipped account=%s: rotation managed, holding lease=%s account=%s",
+                    account,
+                    other.get("id"),
+                    other.get("account"),
+                )
+                return other, False
         try:
             return self.create(account, ttl_s=ttl_s, async_=async_), True
         except LeaseConflict:

@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "harness"))
 
 import colab_proxy as cp  # noqa: E402
 import executor_lease as el  # noqa: E402
+import logging_setup  # noqa: E402
 import rotation as rot  # noqa: E402
 import rotation_controller as rc  # noqa: E402
 import scheduler as sch  # noqa: E402
@@ -184,6 +185,7 @@ class ControllerTest(unittest.TestCase):
         write_config(self.config_path)
 
     def tearDown(self):
+        logging_setup.reset("rotation")
         self._tmp.cleanup()
 
     def _controller(self, mgr, **kw):
@@ -311,6 +313,72 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(self._control()["target"], "colab-b")
         self.assertEqual(mgr._find("L2")["role"], "active")
         self.assertEqual(mgr._find("L1")["status"], "stopped")
+
+    def test_actions_are_logged_to_rotation_jsonl_and_action_history(self):
+        # R1：执行的 Promote/StopLease 必须进 logs/rotation.jsonl，并且
+        # rotation.json 的 action_history 里留一条带时间戳的记录
+        # （last_plan 每 tick 被覆盖，不能作为唯一的动作记录）。
+        logging_setup.configure("rotation", log_dir=self.dir / "logs", console=False)
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 301,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+
+        log_path = self.dir / "logs" / "rotation.jsonl"
+        self.assertTrue(log_path.is_file(), "控制器日志必须落到 logs/rotation.jsonl")
+        rows = logging_setup.read_entries(log_path)
+        actions = [r for r in rows if r.get("event") == "rotation_action"]
+        self.assertEqual([r["action"] for r in actions], ["Promote", "StopLease", "ClearDraining"])
+        promote = actions[0]
+        self.assertIn("rotation action=Promote", promote["msg"])
+        self.assertEqual(promote["lease_id"], "L2")
+        self.assertEqual(promote["backend"], "colab-b")
+        self.assertEqual(promote["role"], "active")
+        self.assertEqual(promote["status_before"], "active")
+        self.assertEqual(promote["status_after"], "active")
+        stop = actions[1]
+        self.assertEqual(stop["lease_id"], "L1")
+        self.assertEqual(stop["backend"], "colab-a")
+        self.assertEqual(stop["status_before"], "active")
+        self.assertEqual(stop["status_after"], "stopped")
+
+        history = self._state()["action_history"]
+        self.assertEqual([h["action"] for h in history], ["Promote", "StopLease", "ClearDraining"])
+        self.assertEqual(history[1]["lease_id"], "L1")
+        self.assertEqual(history[1]["at"], NOW)
+        self.assertEqual(history[1]["status_before"], "active")
+
+    def test_duplicate_active_cleanup_is_warned(self):
+        # 两个 role=active 的 holding 租约：plan 按最新 created 挑 active，
+        # 停另一个。控制器必须留一条 WARNING，带上两个租约的 id/created/status
+        # （2026-11-25 事故就是这条路径杀了健康的 warm）。
+        logging_setup.configure("rotation", log_dir=self.dir / "logs", console=False)
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L_old", "primary", "colab-a", created=NOW - 5000),
+                lease_row("L_new", "cozzy1141", "colab-b", created=NOW - 100),
+            ]
+        )
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        self.assertIn(("stop", "L_old", False, "rotation"), mgr.calls)
+        rows = logging_setup.read_entries(self.dir / "logs" / "rotation.jsonl", level="WARNING")
+        warnings = [r for r in rows if "duplicate active cleanup" in r["msg"]]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("L_old", warnings[0]["msg"])
+        self.assertIn("L_new", warnings[0]["msg"])
+        self.assertEqual([h["action"] for h in self._state()["action_history"]], ["StopLease"])
 
     def test_proxy_zero_connections_ends_drain_early(self):
         self.status_path.parent.mkdir(parents=True, exist_ok=True)

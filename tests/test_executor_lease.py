@@ -213,6 +213,35 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(len({r[0]["id"] for r in results}), 1)
         self.assertEqual(sum(1 for _, created in results if created), 1)
 
+    def test_ensure_skips_when_rotation_managed_and_other_account_holds(self):
+        # 轮转接管后 active 合法地住在别的账号上：ensure("primary") 只按账号查
+        # 会误判“primary 没租约”而新建，造出第二个 role=active，被 plan() 的
+        # 重复 active 清理停掉（2026-11-25 事故）。接管期间必须跳过。
+        warm = self.mgr.create("cozzy1141", name="colab-b", role="warm", async_=False)
+        self.mgr.rotation_managed = True
+        got, created = self.mgr.ensure("primary", async_=False)
+        self.assertFalse(created)
+        self.assertEqual(got["id"], warm["id"], "应复用全系统已有的 holding 租约")
+        self.assertEqual([r["id"] for r in self.store.leases()], [warm["id"]])
+        self.assertEqual(len(self.rt.allocate_calls), 1, "不能新 allocate runtime")
+
+    def test_ensure_creates_when_rotation_managed_without_any_holding(self):
+        # 接管期间也不能把 ensure 彻底废掉：全系统无 holding 租约时仍要新建
+        # （轮转交接后没有任何 active 的紧急情况）。
+        self.mgr.rotation_managed = True
+        got, created = self.mgr.ensure("primary", async_=False)
+        self.assertTrue(created)
+        self.assertEqual(got["account"], "primary")
+        self.assertEqual(got["status"], el.LEASE_ACTIVE)
+
+    def test_ensure_keeps_per_account_behavior_when_rotation_not_managed(self):
+        # 未接管时行为不变：别的账号有租约不影响本账号 ensure。
+        self.mgr.create("cozzy1141", name="colab-b", role="warm", async_=False)
+        self.assertFalse(self.mgr.rotation_managed)
+        got, created = self.mgr.ensure("primary", async_=False)
+        self.assertTrue(created)
+        self.assertEqual(got["account"], "primary")
+
     def test_duplicate_account_is_conflict(self):
         self.mgr.create("primary", async_=False)
         with self.assertRaises(el.LeaseConflict):

@@ -36,7 +36,6 @@ dry-run——每 tick 用 enabled=true 的语义算 plan、写状态文件，不
 from __future__ import annotations
 
 import json
-import logging
 import math
 import os
 import threading
@@ -47,9 +46,10 @@ from pathlib import Path
 from typing import Any
 
 import config
+import logging_setup
 import rotation as rot
 
-logger = logging.getLogger(__name__)
+logger = logging_setup.get_logger("rotation")
 
 # —— 用户拍板的参数默认值（见模块 docstring）——
 DEFAULT_LEAD_S = 3600.0
@@ -75,6 +75,9 @@ DEFAULT_BACKENDS: dict[str, tuple[str, int]] = {
 PROXY_HOST = "127.0.0.1"
 PROXY_STATUS_MAX_AGE_S = 120.0
 MAX_ALERTS = 20
+#: rotation.json 的 action_history 环形缓冲长度：last_plan 只活一个 tick，
+#: 动作历史是事后复盘“谁在什么时候停了哪个租约”的唯一持久记录。
+MAX_ACTION_HISTORY = 50
 
 _LEASE_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 
@@ -302,6 +305,7 @@ class RotationController:
         self._proxy_target = ""
         self._state: dict[str, Any] | None = None
         self._last_plan: dict[str, Any] | None = None
+        self._action_history: list[dict[str, Any]] = []
         self._load_state()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -334,6 +338,9 @@ class RotationController:
         alerts = doc.get("alerts") or []
         if isinstance(alerts, list):
             self._alerts = [a for a in alerts if isinstance(a, dict)][-MAX_ALERTS:]
+        history = doc.get("action_history") or []
+        if isinstance(history, list):
+            self._action_history = [h for h in history if isinstance(h, dict)][-MAX_ACTION_HISTORY:]
 
     def _reload_config(self) -> None:
         try:
@@ -596,7 +603,7 @@ class RotationController:
             # dry-run：只记录 plan、写状态，不动租约、不写 proxy 控制文件。
             self._write_state(now, plan, unmapped, executed=False)
             return plan
-        self._execute(plan, now)
+        self._execute(plan, now, {view.id: view for view in leases})
         self._ensure_proxy_target(plan, now)
         # 状态文件里的 active/warm 要反映执行后的现实（刚建的 warm、
         # 刚进 draining 的 active），而不是执行前的 plan 快照。
@@ -609,63 +616,145 @@ class RotationController:
         self._write_state(now, plan, unmapped, executed=True)
         return plan
 
-    def _execute(self, plan: rot.Plan, now: float) -> None:
+    def _execute(
+        self, plan: rot.Plan, now: float, before: dict[str, rot.LeaseView] | None = None
+    ) -> None:
+        """执行 plan 里的动作；``before`` 是执行前的租约快照（只用于记“前后状态”）。"""
+        before = before or {}
         for action in plan.actions:
             try:
-                self._execute_one(action, plan, now)
+                self._execute_one(action, plan, now, before)
             except Exception as exc:  # noqa: BLE001 — 一个 Action 失败不拖垮整轮
                 self._record_alert(
                     "action_failed",
                     f"{type(action).__name__} 执行失败：{type(exc).__name__}: {exc}",
                 )
 
-    def _execute_one(self, action: Any, plan: rot.Plan, now: float) -> None:
+    def _record_action(
+        self,
+        now: float,
+        action: Any,
+        detail: dict[str, Any],
+        before: dict[str, rot.LeaseView],
+    ) -> None:
+        """执行过的 Action 统一记 INFO（进 rotation.jsonl）+ 进 action_history。"""
+        lease_id = str(detail.get("lease_id") or "")
+        prev = before.get(lease_id)
+        entry = {
+            "at": now,
+            "action": type(action).__name__,
+            "lease_id": lease_id,
+            "backend": str(detail.get("backend") or (prev.name if prev else "")),
+            "role": str(detail.get("role") or (prev.role if prev else "")),
+            "status_before": prev.status if prev else "",
+            "status_after": str(detail.get("status_after") or ""),
+        }
+        self._action_history.append(entry)
+        self._action_history = self._action_history[-MAX_ACTION_HISTORY:]
+        logger.info(
+            "rotation action=%s lease_id=%s backend=%s role=%s status_before=%s status_after=%s",
+            entry["action"],
+            entry["lease_id"],
+            entry["backend"],
+            entry["role"],
+            entry["status_before"],
+            entry["status_after"],
+            extra=logging_setup.make_extra(event="rotation_action", **entry),
+        )
+
+    def _warn_duplicate_active(
+        self, action: rot.StopLease, plan: rot.Plan, before: dict[str, rot.LeaseView]
+    ) -> None:
+        """plan() 的“重复 active 清理”没有专属 Action 类型，用快照识别：
+        被停的不是本轮选中的 active，而它自己也是 role=active。"""
+        if plan.active is None or action.lease_id == plan.active.id:
+            return
+        stopped = before.get(action.lease_id)
+        if stopped is None or stopped.role != rot.ROLE_ACTIVE:
+            return
+        kept = plan.active
+        logger.warning(
+            "rotation duplicate active cleanup: stop lease_id=%s created=%s status=%s "
+            "keep lease_id=%s created=%s status=%s",
+            stopped.id,
+            stopped.created,
+            stopped.status,
+            kept.id,
+            kept.created,
+            kept.status,
+        )
+
+    def _execute_one(
+        self,
+        action: Any,
+        plan: rot.Plan,
+        now: float,
+        before: dict[str, rot.LeaseView] | None = None,
+    ) -> None:
         mgr = self.lease_manager
+        detail: dict[str, Any] = {}
         if isinstance(action, rot.CreateLease):
             rec = mgr.create(
                 action.account, name=action.backend, role=action.role, ttl_s=action.ttl_s
             )
             ledger = self._ledgers.setdefault(action.account, rot.UsageLedger())
             ledger.record_start(now)
-            logger.info(
-                "rotation create lease_id=%s account=%s backend=%s role=%s",
-                rec.get("id"),
-                action.account,
-                action.backend,
-                action.role,
-            )
+            detail = {
+                "lease_id": rec.get("id"),
+                "backend": action.backend,
+                "role": action.role,
+                "status_after": rec.get("status"),
+            }
             if action.role == rot.ROLE_ACTIVE:
                 # 从零起的首个租约就是 active：代理目标直接指它。
                 self._set_proxy_target(action.backend, now)
         elif isinstance(action, rot.MarkDraining):
-            mgr.mark_draining(action.lease_id)
-            logger.info("rotation mark draining lease_id=%s", action.lease_id)
+            rec = mgr.mark_draining(action.lease_id)
+            detail = {
+                "lease_id": action.lease_id,
+                "backend": action.backend,
+                "status_after": (rec or {}).get("status"),
+            }
             if plan.warm is not None:
                 # warm 就绪：新连接进 warm，旧连接钉在旧上游自然排空。
                 self._set_proxy_target(plan.warm.name, now)
         elif isinstance(action, rot.ClearDraining):
             lease = mgr.find_by_name(action.backend)
+            detail = {"backend": action.backend}
             if lease is not None:
-                mgr.clear_draining(lease["id"])
-                logger.info("rotation clear draining backend=%s", action.backend)
+                rec = mgr.clear_draining(lease["id"])
+                detail.update(lease_id=lease["id"], status_after=(rec or {}).get("status"))
             if plan.active is not None:
                 self._set_proxy_target(
                     self._resolve_proxy_target(plan.active.name, plan.active.account), now
                 )
         elif isinstance(action, rot.Promote):
-            mgr.promote(action.lease_id)
-            logger.info("rotation promote lease_id=%s backend=%s", action.lease_id, action.backend)
+            rec = mgr.promote(action.lease_id)
+            detail = {
+                "lease_id": action.lease_id,
+                "backend": action.backend,
+                "role": rot.ROLE_ACTIVE,
+                "status_after": (rec or {}).get("status"),
+            }
             self._set_proxy_target(action.backend, now)
         elif isinstance(action, rot.StopLease):
-            mgr.stop(action.lease_id, force_unassign=action.force_unassign, reason="rotation")
-            logger.info("rotation stop lease_id=%s", action.lease_id)
+            rec = mgr.stop(action.lease_id, force_unassign=action.force_unassign, reason="rotation")
+            detail = {
+                "lease_id": action.lease_id,
+                "status_after": (rec or {}).get("status"),
+            }
+            self._warn_duplicate_active(action, plan, before or {})
         elif isinstance(action, rot.UnassignLease):
-            mgr.release_runtime(action.lease_id)
-            logger.info("rotation unassign lease_id=%s", action.lease_id)
+            rec = mgr.release_runtime(action.lease_id)
+            detail = {
+                "lease_id": action.lease_id,
+                "status_after": (rec or {}).get("status"),
+            }
         elif isinstance(action, rot.Alert):
             self._record_alert(action.kind, action.message)
         else:  # pragma: no cover - plan() 只产出上面这些 Action
             self._record_alert("unknown_action", f"未知 Action：{action!r}")
+        self._record_action(now, action, detail, before or {})
 
     def _apply_managed_flag(self) -> None:
         """enabled 时让 LeaseManager 停掉旧 maybe_rotate；关闭时恢复回退路径。"""
@@ -711,6 +800,7 @@ class RotationController:
             "active": _summary(plan.active),
             "warm": _summary(plan.warm),
             "last_plan": self._last_plan,
+            "action_history": list(self._action_history),
             "alerts": list(self._alerts),
             "unmapped_accounts": sorted(unmapped),
             "config_warnings": list(self._config_warnings),
@@ -750,6 +840,7 @@ class RotationController:
             "active": None,
             "warm": None,
             "last_plan": self._last_plan,
+            "action_history": list(self._action_history),
             "alerts": list(self._alerts),
             "unmapped_accounts": [],
             "config_warnings": list(self._config_warnings),

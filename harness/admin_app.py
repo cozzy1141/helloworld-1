@@ -631,6 +631,11 @@ class App:
 
         只在“没有 holding lease”时分配；已有租约原样复用，所以这个循环
         不会因为 cron 每分钟跑一次就新开 runtime。
+
+        轮转接管中（``leases.rotation_managed=True``）由 ``LeaseManager.ensure``
+        做全系统检查：只要还有 holding 租约就跳过；这里跳过时不写
+        ``lease_ensure_auto`` 审计（否则审计会记一条“primary 的 ensure 复用了
+        别的账号的租约”这种误导性记录）。
         """
         first = True
         while not self._stop.is_set():
@@ -641,6 +646,15 @@ class App:
             for account in list(self.ensure_leases):
                 try:
                     rec, created = self.ensure_lease(account)
+                    if not created and rec.get("account") != account:
+                        # 轮转接管中、别的账号已经有 holding 租约：ensure 只跳过。
+                        LOG.debug(
+                            "ensure skipped account=%s: rotation managed, holding lease=%s account=%s",
+                            account,
+                            rec.get("id"),
+                            rec.get("account"),
+                        )
+                        continue
                     self.audit(
                         "lease_ensure_auto", lease=rec["id"], account=account, created=created
                     )
@@ -3089,6 +3103,19 @@ def main(argv: list[str] | None = None) -> int:
     # 热轮转控制器：默认读 ~/.config/colab-lab/rotation.json；文件不
     # 存在时控制器以 enabled=false 启动（dry-run + 写状态），不动租约。
     # 控制器起不来（例如状态目录不可写）不阻塞 admin 启动。
+    # 控制器的日志单独写 logs/rotation.jsonl（与 admin.jsonl 同目录、
+    # 同轮转策略）：它的每个动作都要有 durable 记录，不能只靠 last_plan。
+    try:
+        logging_setup.configure(
+            "rotation",
+            log_dir=log_dir,
+            level=args.log_level,
+            console=False if args.log_no_console else None,
+            max_bytes=args.log_max_bytes,
+            backups=args.log_backups,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"轮转日志配置失败（控制器仍会运行，但只写状态文件）：{exc}", file=sys.stderr)
     try:
         import rotation_controller as rotation_controller_mod
 
