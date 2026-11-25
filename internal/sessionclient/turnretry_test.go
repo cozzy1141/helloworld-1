@@ -1,0 +1,396 @@
+package sessionclient
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestIsRetryableTurnFailure(t *testing.T) {
+	cases := []struct {
+		name       string
+		stopReason string
+		errText    string
+		want       bool
+	}{
+		{"504 rejected", "rejected", "API Error: 504 Gateway time-out", true},
+		{"502 rejected", "rejected", "API Error: 502 Bad Gateway", true},
+		{"503 rejected", "rejected", "503 Service Unavailable", true},
+		{"429 rejected", "rejected", "API Error: 429 too many requests", true},
+		{"overloaded rejected", "rejected", "the model is overloaded, try again", true},
+		{"529 overloaded keyword", "rejected", "API Error: 529 overloaded", true},
+		{"gateway timeout words", "rejected", "gateway time-out after 100s", true},
+		{"error stopReason 504", "error", "Pi agent ended with an error: 504", true},
+		{"400 not retried", "rejected", "API Error: 400 Bad Request", false},
+		{"401 not retried", "rejected", "API Error: 401 Unauthorized", false},
+		{"403 not retried", "rejected", "API Error: 403 Forbidden", false},
+		{"404 not retried", "error", "API Error: 404 Not Found", false},
+		{"end_turn never retried even with 504 text", "end_turn", "API Error: 504", false},
+		{"cancelled never retried", "cancelled", "API Error: 504", false},
+		{"rejected without marker not retried", "rejected", "content policy refusal", false},
+		{"empty", "rejected", "", false},
+		{"empty stopReason", "", "API Error: 504", false},
+	}
+	for _, c := range cases {
+		if got := IsRetryableTurnFailure(c.stopReason, c.errText); got != c.want {
+			t.Errorf("%s: IsRetryableTurnFailure(%q, %q) = %v, want %v",
+				c.name, c.stopReason, c.errText, got, c.want)
+		}
+	}
+}
+
+func TestRetryableCause(t *testing.T) {
+	if got := RetryableCause("API Error: 504 Gateway time-out"); got != "HTTP 504" {
+		t.Fatalf("cause = %q", got)
+	}
+	if got := RetryableCause("overloaded, retry later"); got == "" {
+		t.Fatal("overloaded 应有 cause")
+	}
+	if got := RetryableCause("API Error: 403 Forbidden"); got != "" {
+		t.Fatalf("403 不应有 cause，got %q", got)
+	}
+}
+
+func TestTurnRetryConfigFromEnv(t *testing.T) {
+	def := DefaultTurnRetryConfig()
+	if def.Attempts != 3 || def.BaseDelay != 120*time.Second || def.MaxDelay != 480*time.Second {
+		t.Fatalf("默认值不对：%+v", def)
+	}
+	get := func(m map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
+	}
+	cfg := TurnRetryConfigFromEnv(get(map[string]string{
+		"BRIDGE_TURN_RETRY_ATTEMPTS":   "2",
+		"BRIDGE_TURN_RETRY_BASE_DELAY": "30s",
+		"BRIDGE_TURN_RETRY_MAX_DELAY":  "90",
+	}))
+	if cfg.Attempts != 2 || cfg.BaseDelay != 30*time.Second || cfg.MaxDelay != 90*time.Second {
+		t.Fatalf("环境变量解析不对：%+v", cfg)
+	}
+	// 非法值退回默认；0 关闭；负数按 0；上限 10。
+	cfg = TurnRetryConfigFromEnv(get(map[string]string{
+		"BRIDGE_TURN_RETRY_ATTEMPTS":   "abc",
+		"BRIDGE_TURN_RETRY_BASE_DELAY": "nope",
+	}))
+	if cfg.Attempts != 3 || cfg.BaseDelay != 120*time.Second {
+		t.Fatalf("非法值应退回默认：%+v", cfg)
+	}
+	cfg = TurnRetryConfigFromEnv(get(map[string]string{"BRIDGE_TURN_RETRY_ATTEMPTS": "0"}))
+	if cfg.Attempts != 0 {
+		t.Fatalf("0 应关闭：%+v", cfg)
+	}
+	cfg = TurnRetryConfigFromEnv(get(map[string]string{"BRIDGE_TURN_RETRY_ATTEMPTS": "99"}))
+	if cfg.Attempts != 10 {
+		t.Fatalf("应钳到 10：%+v", cfg)
+	}
+	if got := TurnRetryConfigFromEnv(nil); got != def {
+		t.Fatalf("nil getenv 应回默认：%+v", got)
+	}
+}
+
+func TestParseClientRequestAndCancel(t *testing.T) {
+	req, ok := parseClientRequest([]byte("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"sess-1\",\"prompt\":[]}}\n"))
+	if !ok || req.id != "7" || req.method != "session/prompt" || req.sessionID != "sess-1" {
+		t.Fatalf("prompt 请求解析不对：%+v %v", req, ok)
+	}
+	if _, ok := parseClientRequest([]byte("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"sess-1\"}}\n")); ok {
+		t.Fatal("通知（无 id）不应被认作请求")
+	}
+	if !isClientCancel([]byte("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"sess-1\"}}\n")) {
+		t.Fatal("session/cancel 没认出来")
+	}
+	if isClientCancel([]byte("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{}}\n")) {
+		t.Fatal("prompt 不应被认作 cancel")
+	}
+}
+
+func TestParseServerResponse(t *testing.T) {
+	resp, ok := parseServerResponse([]byte("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"rejected\"}}\n"))
+	if !ok || resp.id != "7" || resp.stopReason != "rejected" {
+		t.Fatalf("prompt 响应解析不对：%+v %v", resp, ok)
+	}
+	resp, ok = parseServerResponse([]byte("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"sessionId\":\"sess-9\"}}\n"))
+	if !ok || resp.sessionID != "sess-9" {
+		t.Fatalf("session/new 响应解析不对：%+v %v", resp, ok)
+	}
+	resp, ok = parseServerResponse([]byte("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"API Error: 503\"}}\n"))
+	if !ok || !resp.hasError || resp.errMsg != "API Error: 503" {
+		t.Fatalf("error 响应解析不对：%+v %v", resp, ok)
+	}
+	if _, ok := parseServerResponse([]byte("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}\n")); ok {
+		t.Fatal("通知不应被认作响应")
+	}
+	if _, ok := parseServerResponse([]byte("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{}}\n")); ok {
+		t.Fatal("请求不应被认作响应")
+	}
+}
+
+func TestParseAgentMessageChunk(t *testing.T) {
+	line := []byte("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"API Error: 504\"}}}}\n")
+	text, ok := parseAgentMessageChunk(line)
+	if !ok || text != "API Error: 504" {
+		t.Fatalf("chunk 解析不对：%q %v", text, ok)
+	}
+	// tool_call_update 里含 504 也不算 agent 文本（假阳性防护）。
+	tool := []byte("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"content\":[{\"type\":\"text\",\"text\":\"504\"}]}}}\n")
+	if _, ok := parseAgentMessageChunk(tool); ok {
+		t.Fatal("tool_call_update 不应被认作 agent 文本")
+	}
+}
+
+// retryHarness 是 TurnRetrier 的测试支架：短退避 + 捕获注入。
+type retryHarness struct {
+	tr     *TurnRetrier
+	mu     sync.Mutex
+	inject []string
+	ch     chan string
+}
+
+func newRetryHarness(t *testing.T, attempts int) *retryHarness {
+	t.Helper()
+	h := &retryHarness{ch: make(chan string, 16)}
+	cfg := TurnRetryConfig{Attempts: attempts, BaseDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond}
+	h.tr = NewTurnRetrier(cfg, func(string, ...any) {}, func(line []byte) {
+		h.mu.Lock()
+		h.inject = append(h.inject, string(line))
+		h.mu.Unlock()
+		h.ch <- string(line)
+	})
+	t.Cleanup(func() { h.tr.Flush() })
+	return h
+}
+
+func (h *retryHarness) waitInject(t *testing.T) string {
+	t.Helper()
+	select {
+	case line := <-h.ch:
+		return line
+	case <-time.After(5 * time.Second):
+		t.Fatal("超时：没等到注入的继续 prompt")
+		return ""
+	}
+}
+
+func (h *retryHarness) noInject(t *testing.T, d time.Duration) {
+	t.Helper()
+	select {
+	case line := <-h.ch:
+		t.Fatalf("不应注入，却注入了：%s", line)
+	case <-time.After(d):
+	}
+}
+
+const (
+	promptReq = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"sess-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"do work\"}]}}\n"
+	chunk504  = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"API Error: 504 Gateway time-out\"}}}}\n"
+	rejected7 = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"rejected\"}}\n"
+)
+
+func TestTurnRetrierRetryFlow(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	if fwd := h.tr.ObserveClientLine([]byte(promptReq)); fwd != nil {
+		t.Fatalf("首个 prompt 不应有放行：%s", fwd)
+	}
+	if got := h.tr.ObserveServerLine([]byte(chunk504)); string(got) != chunk504 {
+		t.Fatalf("chunk 应原样放行，got %q", got)
+	}
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("可重试的 rejected 响应应被扣住，got %q", got)
+	}
+	injected := h.waitInject(t)
+	var req map[string]any
+	if err := json.Unmarshal([]byte(injected), &req); err != nil {
+		t.Fatalf("注入的行不是 JSON：%v", err)
+	}
+	if req["method"] != "session/prompt" || req["id"] != "bridge-turn-retry-1" {
+		t.Fatalf("注入的请求不对：%v", req)
+	}
+	params := req["params"].(map[string]any)
+	if params["sessionId"] != "sess-1" {
+		t.Fatalf("注入的 sessionId 不对：%v", params)
+	}
+	prompt := params["prompt"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(prompt, "504") || !strings.Contains(prompt, "继续") {
+		t.Fatalf("继续 prompt 应提及原因与继续语义：%q", prompt)
+	}
+	if strings.Contains(prompt, "do work") {
+		t.Fatalf("继续 prompt 不应原样重放原 prompt：%q", prompt)
+	}
+	// 重试 turn 正常结束：响应 id 改回原 id 再放行。
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-1\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	got := h.tr.ObserveServerLine([]byte(endTurn))
+	if got == nil || !bytes.Contains(got, []byte(`"id":7`)) || !bytes.Contains(got, []byte("end_turn")) {
+		t.Fatalf("重试成功响应应改回原 id 放行，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+func TestTurnRetrierExhausts(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine([]byte(chunk504))
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("第 1 次 rejected 应扣住，got %q", got)
+	}
+	// 3 次重试 turn 全部 rejected：每次都注入一次。
+	for i := 1; i <= 3; i++ {
+		injected := h.waitInject(t)
+		if !strings.Contains(injected, "bridge-turn-retry-"+string(rune('0'+i))) {
+			t.Fatalf("第 %d 次注入 id 不对：%s", i, injected)
+		}
+		h.tr.ObserveServerLine([]byte(chunk504))
+		resp := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-" + string(rune('0'+i)) + "\",\"result\":{\"stopReason\":\"rejected\"}}\n"
+		got := h.tr.ObserveServerLine([]byte(resp))
+		if i < 3 && got != nil {
+			t.Fatalf("第 %d 次重试 rejected 应扣住，got %q", i, got)
+		}
+		if i == 3 && got == nil {
+			t.Fatal("预算用尽后应放行，不应再扣")
+		}
+		if i == 3 && !bytes.Contains(got, []byte(`"id":7`)) {
+			t.Fatalf("用尽后放行的响应应改回原 id，got %q", got)
+		}
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+func TestTurnRetrierNonRetryable(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	chunk400 := "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"API Error: 400 Bad Request\"}}}}\n"
+	h.tr.ObserveServerLine([]byte(chunk400))
+	got := h.tr.ObserveServerLine([]byte(rejected7))
+	if got == nil || string(got) != rejected7 {
+		t.Fatalf("400 的 rejected 应原样放行，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+func TestTurnRetrierEndTurnNotRetried(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine([]byte(chunk504))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
+		t.Fatalf("end_turn 应原样放行，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+func TestTurnRetrierToolOutput504NotRetried(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	// 工具输出里含 504（假阳性）：agent 文本里没有，turn 不应重试。
+	tool := "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"grep 504\"}}]}}}\n"
+	h.tr.ObserveServerLine([]byte(tool))
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); string(got) != rejected7 {
+		t.Fatalf("仅工具输出含 504 时不应重试，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+func TestTurnRetrierJSONRPCErrorRetried(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	errResp := "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"API Error: 503 Service Unavailable\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(errResp)); got != nil {
+		t.Fatalf("503 的 error 响应应扣住重试，got %q", got)
+	}
+	injected := h.waitInject(t)
+	if !strings.Contains(injected, "bridge-turn-retry-1") {
+		t.Fatalf("应注入继续 prompt，got %s", injected)
+	}
+}
+
+func TestTurnRetrierCancelAborts(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine([]byte(chunk504))
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("rejected 应扣住，got %q", got)
+	}
+	cancel := "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"sess-1\"}}\n"
+	fwd := h.tr.ObserveClientLine([]byte(cancel))
+	if fwd == nil || string(fwd) != rejected7 {
+		t.Fatalf("cancel 应放行扣住的原响应，got %q", fwd)
+	}
+	// 退避到期也不应再注入（定时器已停）。
+	h.noInject(t, 300*time.Millisecond)
+}
+
+func TestTurnRetrierDisabled(t *testing.T) {
+	tr := NewTurnRetrier(TurnRetryConfig{Attempts: 0}, nil, nil)
+	tr.ObserveClientLine([]byte(promptReq))
+	tr.ObserveServerLine([]byte(chunk504))
+	if got := tr.ObserveServerLine([]byte(rejected7)); string(got) != rejected7 {
+		t.Fatalf("关闭时应原样放行，got %q", got)
+	}
+	var nilTr *TurnRetrier
+	if got := nilTr.ObserveServerLine([]byte(rejected7)); string(got) != rejected7 {
+		t.Fatalf("nil retrier 应原样放行，got %q", got)
+	}
+	if fwd := nilTr.ObserveClientLine([]byte(promptReq)); fwd != nil {
+		t.Fatalf("nil retrier 客户端行应返回 nil，got %q", fwd)
+	}
+}
+
+func TestTurnRetryWriterSplitsAndFlushes(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	var out bytes.Buffer
+	w := NewTurnRetryWriter(&out, h.tr)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	// 分两次写 chunk 行：行不完整时不出，补齐后放行。
+	if _, err := w.Write([]byte(chunk504[:40])); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != 0 {
+		t.Fatal("不完整的行不应输出")
+	}
+	if _, err := w.Write([]byte(chunk504[40:])); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != chunk504 {
+		t.Fatalf("补齐后应放行整行，got %q", out.String())
+	}
+	// rejected 响应被扣住；Flush 时放行。
+	if _, err := w.Write([]byte(rejected7)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(out.String(), chunk504) {
+		t.Fatalf("rejected 响应被扣住前不应多出输出，got %q", out.String())
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(out.String(), rejected7) {
+		t.Fatalf("Flush 应放行扣住的响应，got %q", out.String())
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+func TestRewriteResponseID(t *testing.T) {
+	line := []byte("{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-2\",\"result\":{\"stopReason\":\"end_turn\"}}\n")
+	got := rewriteResponseID(line, `"bridge-turn-retry-2"`, "7")
+	if !bytes.Contains(got, []byte(`"id":7`)) || !bytes.Contains(got, []byte("end_turn")) {
+		t.Fatalf("id 改写不对：%q", got)
+	}
+	if rewriteResponseID(line, `"bridge-turn-retry-9"`, "7") != nil {
+		t.Fatal("找不到 id 时应返回 nil")
+	}
+}
+
+func TestInputAppend(t *testing.T) {
+	in := NewInput(1 << 20)
+	in.Append([]byte("hello "))
+	in.Append([]byte("world"))
+	p, eof, err := in.Read(0, 100, nil)
+	if err != nil || eof || string(p) != "hello world" {
+		t.Fatalf("Append 后应能读到：%q eof=%v err=%v", p, eof, err)
+	}
+	if end := in.End(); end != 11 {
+		t.Fatalf("End 应为 11，got %d", end)
+	}
+}

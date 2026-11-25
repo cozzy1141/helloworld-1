@@ -152,6 +152,19 @@ func (in *Input) Base() uint64 {
 	return in.base
 }
 
+// Append 把 p 追加到输入日志末尾（供 turn 重试等内部注入使用）。
+//
+// 与 Feed 共用同一把锁串行化；注入的只有几百字节的“继续”prompt，
+// 不走 Feed 的背压等待（满了也追加，避免重试 prompt 永远进不去）。
+// 追加的字节同样可按偏移重放：断线重连时按对端确认的偏移续发，
+// 已确认收下的不会重复提交。
+func (in *Input) Append(p []byte) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.buf = append(in.buf, p...)
+	in.broadcastLocked()
+}
+
 // End 返回已读入的总字节数。
 func (in *Input) End() uint64 {
 	in.mu.Lock()

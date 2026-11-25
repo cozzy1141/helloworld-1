@@ -1050,7 +1050,9 @@ type acpRunner struct {
 	queueStarted        time.Time
 	in                  *sessionclient.Input
 	outWriter           io.Writer
+	rawOutWriter        io.Writer // turn 重试 writer 下游：放弃重试时扣住的响应绕开重试 writer 从这里放行
 	flushOut            func() error
+	turnRetry           *sessionclient.TurnRetrier
 	activeClient        atomic.Pointer[client.Client]
 	mcpWrapperEffective atomic.Value
 	mcpCanonical        string
@@ -1088,6 +1090,18 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 		setAcpTaskTarget(&r.rec, targets[0])
 	}
 	r.appendTask(r.rec)
+	// turn 级重试（B 层，2026-11-25）：默认开启，预算走 BRIDGE_TURN_RETRY_*。
+	// 注入回调把“继续”prompt 追加到 stdin 日志，由发送协程发给远端；
+	// 只有同一 agent 上的继续，不走换后端/本地回落（见 turnretry.go）。
+	r.turnRetry = sessionclient.NewTurnRetrier(
+		sessionclient.TurnRetryConfigFromEnv(os.LookupEnv),
+		r.logf,
+		func(line []byte) {
+			if r.in != nil {
+				r.in.Append(line)
+			}
+		},
+	)
 	r.mcpCanonical = f.mcpWrapper
 	return r
 }
@@ -1111,7 +1125,18 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		fwd = nil
 	}
 	rwReader := pathrewrite.NewReader(stdin, fwd)
-	rwReader.OnRawLine = sessionNewHook(r.logf, fwd, r.mkdirRemote)
+	sessionHook := sessionNewHook(r.logf, fwd, r.mkdirRemote)
+	rwReader.OnRawLine = func(line []byte) {
+		if sessionHook != nil {
+			sessionHook(line)
+		}
+		// turn 级重试：记 prompt 请求 id/sessionId；cancel 或新 prompt 到达
+		// 时若有待重试，先把扣住的 rejected 响应放行。放行必须绕开重试
+		// writer（写 rawOutWriter），否则它会被再次扣住。
+		if fwd := r.turnRetry.ObserveClientLine(line); fwd != nil && r.rawOutWriter != nil {
+			_, _ = r.rawOutWriter.Write(fwd)
+		}
+	}
 	// MCP wrapper 生效路径：ensureMCPTunnel 在落点循环里才定下来
 	//（canonical 装不上时回退到可写路径）；session/new 只在 Initialize
 	// 应答后才到，那时路径早已就位。只要 wrapper 生效就改写：codeg 在
@@ -1125,13 +1150,29 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		}
 		return rewriteMCPCommand(line, r.mcpCanonical, eff)
 	}
-	go r.in.Feed(rwReader)
-	r.outWriter = stdout
+	// stdout 链：pump -> turn 重试 writer（看改写前的行）-> pathrewrite writer -> 真实 stdout。
+	// 重试 writer 在最外层：扣住/改写 prompt 响应；残行与会话结束时扣住的
+	// 响应由 Flush 放行。先建链再起 Feed，stdin 钩子用到的 rawOutWriter 已就绪。
+	var inner io.Writer = stdout
+	var innerFlush func() error
 	if f.pathRewrite && !r.cfg.rev.Empty() {
 		w := pathrewrite.NewWriter(stdout, r.cfg.rev)
-		r.outWriter = w
-		r.flushOut = w.Flush
+		inner = w
+		innerFlush = w.Flush
 	}
+	r.rawOutWriter = inner
+	trw := sessionclient.NewTurnRetryWriter(inner, r.turnRetry)
+	r.outWriter = trw
+	r.flushOut = func() error {
+		if err := trw.Flush(); err != nil {
+			return err
+		}
+		if innerFlush != nil {
+			return innerFlush()
+		}
+		return nil
+	}
+	go r.in.Feed(rwReader)
 }
 
 // mkdirRemote 是 session/new 钩子的远端建目录回调。
