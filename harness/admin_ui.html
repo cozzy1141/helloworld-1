@@ -120,6 +120,20 @@
   .kv dd { margin: 2px 0 0; font-size: 13px; word-break: break-word; }
   .shared-rows { margin-top: 12px; }
 
+  /* 次要信息折叠：默认只露必填 + 一眼状态，说明/维护收进 <details>。 */
+  details.advanced { margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 10px; }
+  details.advanced > summary {
+    cursor: pointer; color: var(--muted); font-size: 12px; font-weight: 600;
+    letter-spacing: .4px; user-select: none;
+  }
+  details.advanced > summary:hover { color: var(--fg); }
+  details.advanced[open] > summary { color: var(--fg); }
+  .account-head .quota { color: var(--dim); white-space: nowrap; }
+  .account-detail[hidden] { display: none; }
+  button.act.ghost { background: transparent; border-color: var(--line); color: var(--dim);
+    padding: 4px 9px; }
+  button.act.ghost:hover { color: var(--fg); }
+
   table { width: 100%; border-collapse: collapse; min-width: 620px; }
   th, td { text-align: left; padding: 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
   th { color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .8px; text-transform: uppercase; white-space: nowrap; }
@@ -220,6 +234,30 @@
     th, td { padding: 8px 7px; }
     #overlay form { padding: 22px; }
   }
+  /* 手机紧凑：卡片单行（邮箱 + 主账号 + token + 配额），点「详情」才展开其余。 */
+  @media (max-width: 480px) {
+    main { padding: 10px 10px 36px; }
+    .card { padding: 12px; margin-top: 10px; }
+    .card-head { gap: 8px; }
+    .card-head .row { margin-left: 0; width: 100%; }
+    .card-head .row button.act { flex: 1; padding: 6px 8px; }
+    .account-list { gap: 8px; margin-top: 8px; }
+    .account-card { padding: 8px 10px; }
+    .account-head { gap: 6px; flex-wrap: nowrap; }
+    .account-head .email { font-size: 12px; line-height: 1.35; flex: 1 1 auto; min-width: 0;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .account-head .pill { font-size: 10px; padding: 1px 7px; }
+    .account-head .spacer { display: none; }
+    .account-head .quota { font-size: 11px; }
+    .account-head button.act.ghost { padding: 3px 7px; font-size: 11px; }
+    .kv { grid-template-columns: 1fr; gap: 6px; margin-top: 8px; }
+    table { min-width: 0; font-size: 11px; }
+    th, td { padding: 6px 4px; }
+    th { white-space: normal; }
+    .row { gap: 8px; }
+    input, select { min-height: 34px; padding: 6px 9px; font-size: 13px; }
+    .hint { font-size: 11px; line-height: 1.45; }
+  }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
   }
@@ -311,70 +349,67 @@
       </div>
       <div class="hint" id="driveSummary">加载中…</div>
       <div class="account-list" id="driveAccounts"></div>
-      <table class="shared-rows" style="margin-top:12px">
-        <thead><tr>
-          <th scope="col">项目</th><th scope="col">状态</th><th scope="col">详情</th>
-        </tr></thead>
-        <tbody id="driveSharedRows"><tr><td colspan="3" class="hint">加载中…</td></tr></tbody>
-      </table>
-      <div class="row" style="margin-top:12px">
-        <button class="act" id="driveTest">测试连通</button>
-        <button class="act" id="driveRevoke">删除 / 吊销主账号凭证</button>
-      </div>
-      <div class="hint" style="margin-top:8px">
-        测试与删除针对主账号；每张账号卡片上还有单账号的测试 / 设为主账号 / 删除。
-        唯一事实来源是凭证库 <code>drive/oauth/&lt;slug&gt;</code> + <code>drive/crypt</code>；
-        <code>rclone.conf</code> 由它们生成（0600），主账号同时保留 <code>[gdrive]</code> /
-        <code>[colab-lab-backup]</code> 别名段，可随时删掉重建。
-      </div>
-      <h2 style="margin-top:16px">添加 / 更新授权</h2>
-      <div class="row">
-        <input id="driveClientId" placeholder="client_id（留空用 vault 已有）" size="34">
-        <input id="driveClientSecret" placeholder="client_secret（留空用 vault 已有）" size="34" type="password">
-      </div>
-      <div class="row" style="margin-top:10px">
-        <input id="driveAccount" placeholder="账号邮箱（新账号请填写）" size="30">
-        <button class="act" id="driveOpenAuth" style="display:none">打开授权页</button>
-      </div>
-      <div class="row" id="driveFinishRow" style="display:none; margin-top:10px">
+      <div class="row" id="driveFinishRow" style="display:none; margin-top:12px">
         <input id="driveRedirectUrl" placeholder="粘贴跳转后的整条 URL（http://localhost:8765/?code=...）" size="70">
         <button class="act primary" id="driveFinishOauth">完成</button>
       </div>
-      <div class="hint" style="margin-top:8px">
-        浏览器会跳到 <code>localhost:8765</code> 并显示打不开 —— 这是预期的，把地址栏整条 URL 粘回来即可。
-        token 不回显。
-      </div>
+
+      <details class="advanced">
+        <summary>高级 / 维护</summary>
+        <div class="row" style="margin-top:10px">
+          <button class="act" id="driveTest">测试主账号连通</button>
+          <button class="act" id="driveRevoke">删除主账号凭证</button>
+          <button class="act" id="driveCryptRotate">crypt 密码轮换</button>
+        </div>
+        <table class="shared-rows" style="margin-top:12px">
+          <thead><tr>
+            <th scope="col">项目</th><th scope="col">状态</th><th scope="col">详情</th>
+          </tr></thead>
+          <tbody id="driveSharedRows"><tr><td colspan="3" class="hint">加载中…</td></tr></tbody>
+        </table>
+      </details>
+
+      <details class="advanced">
+        <summary>OAuth 客户端（可选）</summary>
+        <div class="row" style="margin-top:10px">
+          <input id="driveClientId" placeholder="client_id（留空用凭证库已有）" size="34">
+          <input id="driveClientSecret" placeholder="client_secret（留空用凭证库已有）" size="34" type="password">
+        </div>
+        <div class="hint" style="margin-top:8px">默认复用凭证库里已授权账号的 OAuth client；仅在没有可用 client 时才需要填写。</div>
+      </details>
+
+      <details class="advanced">
+        <summary>说明</summary>
+        <div class="hint" style="margin-top:8px">
+          点「发起授权」会打开 Google；授权后会跳到 <code>localhost:8765</code> 并显示打不开 —— 这是预期的，
+          把地址栏整条 URL 粘回上面的输入框点「完成」即可。邮箱会自动从 Google 获取，无需手填。
+          唯一事实来源是 <code>drive/oauth/&lt;slug&gt;</code> + <code>drive/crypt</code>，<code>rclone.conf</code> 由它们生成（0600）。
+        </div>
+      </details>
     </div>
     <div class="card">
       <h2>业务数据同步（Phase 2）</h2>
       <div class="hint" id="driveDataSummary">加载中…</div>
-      <table style="margin-top:10px">
-        <thead><tr>
-          <th scope="col">项目</th><th scope="col">状态</th><th scope="col">详情</th>
-        </tr></thead>
-        <tbody id="driveDataRows"><tr><td colspan="3" class="hint">加载中…</td></tr></tbody>
-      </table>
       <div class="row" style="margin-top:10px">
-        <button class="act primary" id="driveSyncNow">立即同步（T5）</button>
-        <button class="act" id="driveSyncDryRun">预估流量（dry-run）</button>
+        <button class="act primary" id="driveSyncNow">立即同步</button>
       </div>
-      <div class="hint" style="margin-top:8px">
-        快照走内容寻址（sha256）去重：未变文件不重复上传；manifest 记录相对路径/字节/sha256/行数。
-        配额 15 GiB，同步前用 <code>rclone about</code> + 本次增量评估，投影超 5 GiB 阈值会
-        <b>告警并拒绝写入</b>。源目录由 <code>COLAB_LAB_DATA_DIR</code> / <code>--drive-data-dir</code> 指定。
-      </div>
-    </div>
-    <div class="card">
-      <h2>维护</h2>
-      <div class="row">
-        <button class="act" id="driveCryptRotate">crypt 密码轮换</button>
-      </div>
-      <div class="hint" style="margin-top:8px">
-        crypt 密码轮换会重新生成 password/password2 并重写 rclone.conf：
-        <b>已有的 crypt 远端数据将无法解密</b>，仅在确认远端为空或已迁移时使用。
-        删除凭证会移除 vault 里对应账号的 <code>drive/oauth/&lt;slug&gt;</code>；删到没有账号时清空
-        rclone.conf 的 <code>[gdrive]</code> 段。
-      </div>
+      <details class="advanced">
+        <summary>同步明细 / 说明</summary>
+        <table style="margin-top:10px">
+          <thead><tr>
+            <th scope="col">项目</th><th scope="col">状态</th><th scope="col">详情</th>
+          </tr></thead>
+          <tbody id="driveDataRows"><tr><td colspan="3" class="hint">加载中…</td></tr></tbody>
+        </table>
+        <div class="row" style="margin-top:10px">
+          <button class="act" id="driveSyncDryRun">预估流量（dry-run）</button>
+        </div>
+        <div class="hint" style="margin-top:8px">
+          快照走内容寻址（sha256）去重：未变文件不重复上传；manifest 记录相对路径/字节/sha256/行数。
+          配额 15 GiB，同步前用 <code>rclone about</code> + 本次增量评估，投影超 5 GiB 阈值会
+          <b>告警并拒绝写入</b>。源目录由 <code>COLAB_LAB_DATA_DIR</code> / <code>--drive-data-dir</code> 指定。
+        </div>
+      </details>
     </div>
   </section>
 
@@ -769,9 +804,10 @@ const LOG_PILL = { DEBUG: 'dim', INFO: 'dim', WARNING: 'warn', ERROR: 'bad', CRI
 
 function fmtBytes(n) {
   if (!n) return '0 B';
-  if (n < 1024) return n + ' B';
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
-  return (n / 1024 / 1024).toFixed(1) + ' MiB';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  let v = n, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+  return (i === 0 ? v : v.toFixed(1)) + ' ' + units[i];
 }
 
 function logFieldText(row) {
@@ -1013,29 +1049,36 @@ function renderDriveAccount(a) {
   const q = a.quota;
   const email = a.email || a.account || '';
   const slug = a.slug || '';
-  const quotaText = q
-    ? `已用 ${fmtBytes(q.used)} / 总量 ${fmtBytes(q.total)}（剩余 ${fmtBytes(q.free)}）`
-    : (a.quota_error || '不可读');
+  const name = email || slug || 'Drive 账号';
+  const quotaText = q ? `已用 ${fmtBytes(q.used)}`
+    : (a.quota_stale ? '配额待刷新' : '配额未知');
+  const quotaTitle = q
+    ? `总量 ${fmtBytes(q.total)} · 剩余 ${fmtBytes(q.free)}` +
+      (a.quota_checked_at ? ` · 更新于 ${new Date(a.quota_checked_at * 1000).toLocaleString()}` : '')
+    : (a.quota_error || '点卡片里的「测试」获取真实配额');
   const actions = slug ? `<div class="row card-actions">
       <button class="act" data-drive-test="${esc(slug)}">测试</button>
-      ${a.primary ? pill('主账号', 'ok')
+      ${a.primary ? pill('当前主账号', 'ok')
         : `<button class="act" data-drive-primary="${esc(slug)}">设为主账号</button>`}
       <button class="act" data-drive-delete="${esc(slug)}">删除</button>
     </div>` : '';
+  const info = [];
+  if (slug && slug !== email) info.push(`<div><dt>slug</dt><dd class="mono">${esc(slug)}</dd></div>`);
+  info.push(`<div><dt>token 过期</dt><dd class="mono">${esc(a.token_expiry) || '—'}</dd></div>`);
+  info.push(`<div><dt>配额</dt><dd class="mono">${esc(quotaTitle)}</dd></div>`);
   return `<article class="account-card">
     <div class="account-head">
-      <span class="email">${esc(email) || '（未记录邮箱）'}</span>
-      ${a.primary ? pill('主账号', 'ok') : pill('普通账号', 'dim')}
+      <span class="email" title="${esc(email || slug)}">${esc(name)}</span>
+      ${a.primary ? pill('主账号', 'ok') : ''}
       ${a.token_expired ? pill('token 已过期', 'bad') : pill('token 有效', 'ok')}
       <span class="spacer"></span>
-      <span class="hint mono">${esc(slug) ? 'slug: ' + esc(slug) : 'Drive 账号'}</span>
+      <span class="hint mono quota" title="${esc(quotaTitle)}">${esc(quotaText)}</span>
+      <button class="act ghost" data-drive-toggle aria-expanded="false">详情</button>
     </div>
-    <dl class="kv">
-      <div><dt>token 过期时间</dt><dd class="mono">${esc(a.token_expiry) || '—'}</dd></div>
-      <div><dt>配额</dt><dd>${q ? pill('可读', 'ok') : pill('不可读', 'warn')}
-        <span class="hint mono">${esc(quotaText)}</span></dd></div>
-    </dl>
-    ${actions}
+    <div class="account-detail" hidden>
+      <dl class="kv">${info.join('')}</dl>
+      ${actions}
+    </div>
   </article>`;
 }
 function renderDriveStatus(s) {
@@ -1065,7 +1108,8 @@ function renderDriveStatus(s) {
     `<tr><th style="width:120px">${esc(k)}</th><td>${st}</td>` +
     `<td class="hint mono" style="word-break:break-word">${d || '—'}</td></tr>`).join('');
   const primaryAcct = accounts.find(a => a.primary) || accounts[0];
-  const primaryEmail = primaryAcct ? (primaryAcct.email || primaryAcct.account || '（未记录）') : '';
+  const primaryEmail = primaryAcct
+    ? (primaryAcct.email || primaryAcct.account || primaryAcct.slug || '未命名') : '';
   $('#driveSummary').textContent = s.has_oauth
     ? `${accounts.length} 个账号 · 主账号 ${primaryEmail} · ${s.crypt_ok ? 'crypt 已配置' : 'crypt 未配置'}`
     : '还没有 Drive OAuth 凭证';
@@ -1073,7 +1117,8 @@ function renderDriveStatus(s) {
 }
 function renderDriveData(s) {
   const ds = s.data_sync;
-  const q = (s.sync && s.sync.quota) || null;
+  const sq = (s.sync && s.sync.quota) || null;
+  const q = s.quota || sq;
   const alert = (s.sync && s.sync.alert) || (q && q.alert);
   const rows = [];
   rows.push(['源目录', s.data_dir ? pill('已配置', 'ok') : pill('未配置', 'dim'),
@@ -1092,13 +1137,16 @@ function renderDriveData(s) {
     esc(`保留最近 7 个 · latest ${(s.sync && s.sync.latest_snapshot) || (ds && ds.snapshot) || '—'}`)]);
   const used = q ? q.used : (s.quota && s.quota.used);
   const total = q ? q.total : (s.quota && s.quota.total);
-  const proj = q ? q.projected : null;
+  const proj = sq ? sq.projected : null;
   rows.push(['配额', alert ? pill('超阈值', 'bad') : (q ? pill('正常', 'ok') : pill('未知', 'warn')),
     q ? esc(`已用 ${fmtBytes(used)} / ${fmtBytes(total)}` +
-      (proj != null ? ` · 投影 ${fmtBytes(proj)} / 阈值 ${fmtBytes(q.threshold)}` : '')) : '—']);
+      (s.quota_checked_at
+        ? ` · 更新于 ${new Date(s.quota_checked_at * 1000).toLocaleString()}` : '') +
+      (s.quota_stale ? ' · 已过期' : '') +
+      (proj != null ? ` · 投影 ${fmtBytes(proj)} / 阈值 ${fmtBytes(sq.threshold)}` : '')) : '—']);
   if (alert) {
     rows.push(['告警', pill('配额告警', 'bad'),
-      esc(q && q.projected != null
+      esc(proj != null
         ? `投影用量超过 5 GiB 阈值，已拒绝写入；需人工评估对象存储或用 --allow-over-quota`
         : '上次同步触发配额告警')]);
   }
@@ -1123,9 +1171,16 @@ async function refreshDrive() {
 let driveAuthUrl = null;
 $('#driveRefresh').addEventListener('click', refreshDrive);
 $('#driveAddAccount').addEventListener('click', () => {
-  $('#driveAccount').value = '';
-  $('#driveAccount').focus();
-  toast('填新账号邮箱 → 点「发起授权」→ 授权后把跳转 URL 粘回来完成');
+  toast('邮箱会自动从 Google 获取；点「发起授权」→ 授权后把跳转 URL 粘回来完成');
+  $('#driveStartOauth').click();
+});
+$('#driveAccounts').addEventListener('click', (e) => {
+  const t = e.target.closest('button[data-drive-toggle]');
+  if (!t) return;
+  const card = t.closest('.account-card');
+  const open = card.classList.toggle('open');
+  card.querySelectorAll('.account-detail').forEach((d) => { d.hidden = !open; });
+  t.setAttribute('aria-expanded', open ? 'true' : 'false');
 });
 $('#driveAccounts').addEventListener('click', async (e) => {
   const btn = e.target.closest('button[data-drive-test],button[data-drive-primary],button[data-drive-delete]');
@@ -1160,29 +1215,37 @@ $('#driveTest').addEventListener('click', async () => {
   } catch (e) { toast(e.message, true); }
 });
 $('#driveStartOauth').addEventListener('click', async () => {
+  const btn = $('#driveStartOauth');
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = '打开中…';
   try {
     const r = await api('/api/drive/oauth/start', { method: 'POST', body: {
       client_id: $('#driveClientId').value.trim(),
       client_secret: $('#driveClientSecret').value.trim(),
     }});
     driveAuthUrl = r.auth_url;
-    $('#driveOpenAuth').style.display = ''; $('#driveFinishRow').style.display = '';
+    $('#driveFinishRow').style.display = '';
     window.open(driveAuthUrl, '_blank', 'noopener');
     toast('已打开授权页；授权后把地址栏整条 URL 粘回来');
   } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; btn.textContent = label; }
 });
-$('#driveOpenAuth').addEventListener('click', () => driveAuthUrl && window.open(driveAuthUrl, '_blank', 'noopener'));
+let driveFinishing = false;
 $('#driveFinishOauth').addEventListener('click', async () => {
+  if (driveFinishing) return;
+  const btn = $('#driveFinishOauth');
+  driveFinishing = true;
+  btn.disabled = true; btn.textContent = '处理中…';
   try {
     const r = await api('/api/drive/oauth/finish', { method: 'POST', body: {
       redirect_url: $('#driveRedirectUrl').value.trim(),
-      account: $('#driveAccount').value.trim(),
     }});
     toast('Drive 凭证已保存' + (r.account ? '：' + r.account : ''));
-    $('#driveFinishRow').style.display = 'none'; $('#driveOpenAuth').style.display = 'none';
+    $('#driveFinishRow').style.display = 'none';
     $('#driveRedirectUrl').value = '';
     await refreshDrive();
   } catch (e) { toast(e.message, true); }
+  finally { driveFinishing = false; btn.disabled = false; btn.textContent = '完成'; }
 });
 $('#driveCryptRotate').addEventListener('click', async () => {
   if (!confirm('重新生成 crypt 密码？已有 crypt 远端数据将无法解密。')) return;
