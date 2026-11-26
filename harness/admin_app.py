@@ -46,12 +46,15 @@ REPO_DIR = HARNESS_DIR.parent
 RESULTS_DIR = REPO_DIR / "results"
 sys.path.insert(0, str(HARNESS_DIR))
 
+from datetime import UTC
+
 import config  # noqa: E402
 import cred  # noqa: E402
 import executor_lease as lease  # noqa: E402
 import logging_setup  # noqa: E402
 import scheduler as sch  # noqa: E402
 import uploads as upload_store  # noqa: E402
+import vault_backup  # noqa: E402
 from admin_auth import (  # noqa: E402
     CSRF_HEADER,
     MIN_PASSWORD_LEN,
@@ -103,6 +106,14 @@ CPU_WORK_ROOT = config.config_dir() / "work"
 AUDIT_PATH = config.config_dir() / "audit.jsonl"
 TERMINAL_STATUSES = {"ok", "failed", "cancelled", "no_account"}
 ACTIVE_STATUSES = {"queued", "running", "cancelling"}
+
+#: Drive 凭证统一到 vault（`drive/oauth` + `drive/crypt`）后，rclone.conf 是生成物。
+DRIVE_OAUTH_ENTRY = "drive/oauth"
+DRIVE_CRYPT_ENTRY = "drive/crypt"
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+DRIVE_REDIRECT_URI = "http://localhost:8765/"
+#: crypt 密码长度与现网一致（base64url 32 字符），够随机即可。
+CRYPT_PASSWORD_LEN = 32
 
 
 # ── 认证 ────────────────────────────────────────────────────────────────────
@@ -216,6 +227,9 @@ class App:
         ensure_interval_s: float = 300.0,
         log_dir: str | Path | None = None,
         job_log_dir: str | Path | None = None,
+        drive_rclone_bin: str | None = None,
+        drive_rclone_config: str | Path | None = None,
+        rclone_runner: Any | None = None,
     ) -> None:
         self.vault = vault or cred.Vault()
         self.store = store or sch.StateStore()
@@ -240,6 +254,15 @@ class App:
         self.log_dir = Path(log_dir).expanduser() if log_dir else logging_setup.default_log_dir()
         self.job_log_dir = Path(job_log_dir).expanduser() if job_log_dir else None
         self.job_log_max_bytes = logging_setup.MAX_JOB_LOG_BYTES
+
+        # Drive 凭证管理：rclone.conf 是 vault 的生成物。runner 可注入以便离线测试。
+        self.rclone_bin = drive_rclone_bin or config.rclone_bin()
+        self.rclone_config = str(
+            Path(drive_rclone_config).expanduser()
+            if drive_rclone_config
+            else vault_backup.default_rclone_config()
+        )
+        self._rclone_runner = rclone_runner
 
         self._token_for = token_for or self._default_token_for
         self._run_code = run_code or self._default_run_code
@@ -294,6 +317,7 @@ class App:
         self._remote_abort: dict[str, threading.Event] = {}
         self._cancel_requested: set[str] = set()
         self._oauth_states: dict[str, dict[str, Any]] = {}
+        self._drive_oauth_states: dict[str, dict[str, Any]] = {}
         self._login_fails: dict[str, list[float]] = {}
         self._dl_hits: dict[str, list[float]] = {}
         self._bridge_cache: tuple[str, int, int, bytes] | None = None
@@ -762,6 +786,262 @@ class App:
         except Exception as exc:  # noqa: BLE001
             return {"verdict": "TOKEN_ERROR", "reason": str(exc)[:300], "entries": 0}
         return self._probe(token)
+
+    # —— Drive 凭证管理（vault 是唯一事实来源，rclone.conf 由它生成）——
+
+    def _rclone(self) -> vault_backup.Rclone:
+        return vault_backup.Rclone(
+            self.rclone_bin, config=self.rclone_config, runner=self._rclone_runner
+        )
+
+    @staticmethod
+    def _token_expired(expiry: str) -> bool:
+        if not expiry:
+            return False
+        try:
+            from datetime import datetime
+
+            text = expiry.replace("Z", "+00:00")
+            when = datetime.fromisoformat(text)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=UTC)
+            return when <= datetime.now(UTC)
+        except (ValueError, TypeError):
+            return False
+
+    @staticmethod
+    def _drive_account_hint(token: str) -> str:
+        """尽力从 userinfo 取邮箱；失败就当未知，绝不影响 token 保存。"""
+        if not token:
+            return ""
+        try:
+            import urllib.request
+
+            req = urllib.request.Request(
+                "https://www.googleapis.com/oauth2/v2/userinfo",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310 - 固定 https URL
+                data = json.loads(resp.read().decode("utf-8"))
+            return str(data.get("email") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def drive_status(self) -> dict[str, Any]:
+        names = self.vault.names()
+        has_oauth = DRIVE_OAUTH_ENTRY in names
+        payload: dict[str, Any] = {}
+        if has_oauth:
+            try:
+                payload = self.vault.get(DRIVE_OAUTH_ENTRY)
+            except cred.VaultError:
+                payload = {}
+        meta = self.vault.meta(DRIVE_OAUTH_ENTRY) if has_oauth else {}
+        account = payload.get("account") or meta.get("account", "")
+        expiry = payload.get("expiry", "")
+        crypt_ok = DRIVE_CRYPT_ENTRY in names
+        quota_sizes = None
+        quota_error = None
+        if has_oauth:
+            tested = self.drive_test()
+            quota_sizes = tested["quota"]
+            quota_error = tested["error"]
+        backup = None
+        backup_error = None
+        try:
+            value = vault_backup.status(
+                remote=config.backup_remote(),
+                vault_path=str(self.vault.path),
+                config=self.rclone_config,
+                rclone=self.rclone_bin,
+                runner=self._rclone_runner,
+            )
+            state = value.get("state") or {}
+            backup = {
+                "in_sync": value.get("in_sync"),
+                "uploaded_at": state.get("uploaded_at"),
+                "sha256": state.get("sha256"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            backup_error = _scrub(str(exc)[:300])
+        sync: dict[str, Any] | None = None
+        try:
+            import drive_scheduler
+
+            state = drive_scheduler.read_state()
+            sync = {
+                "last_sync_at": state.get("last_sync_at"),
+                "last_trigger": state.get("last_trigger"),
+                "result": state.get("result"),
+                "consecutive_failures": state.get("consecutive_failures"),
+                "last_error": state.get("last_error"),
+                "latest_snapshot": state.get("latest_snapshot"),
+            }
+        except Exception:  # noqa: BLE001
+            sync = None
+        return {
+            "account": account,
+            "has_oauth": has_oauth,
+            "token_expiry": expiry,
+            "token_expired": self._token_expired(expiry),
+            "crypt_ok": crypt_ok,
+            "quota": quota_sizes,
+            "quota_error": quota_error,
+            "backup": backup,
+            "backup_error": backup_error,
+            "sync": sync,
+        }
+
+    def drive_test(self) -> dict[str, Any]:
+        try:
+            rc = self._rclone()
+            rc.run("lsd", "gdrive:")
+            about = rc.run("about", "gdrive:")
+            return {
+                "ok": True,
+                "quota": vault_backup.parse_about(about.stdout or ""),
+                "error": None,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "quota": None, "error": _scrub(str(exc)[:300])}
+
+    @staticmethod
+    def _drive_client_config(client_id: str, client_secret: str, redirect_uri: str) -> dict:
+        return {
+            "installed": {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": [redirect_uri],
+            }
+        }
+
+    def drive_oauth_start(self, client_id: str = "", client_secret: str = "") -> dict[str, str]:
+        cid = (client_id or "").strip()
+        secret = (client_secret or "").strip()
+        if not cid or not secret:
+            try:
+                payload = self.vault.get(DRIVE_OAUTH_ENTRY)
+                cid = cid or str(payload.get("client_id") or "")
+                secret = secret or str(payload.get("client_secret") or "")
+            except cred.VaultError:
+                pass
+        if not cid or not secret:
+            raise ApiError(
+                "缺少 Drive OAuth client_id/client_secret（vault 里也没有 drive/oauth）",
+                "drive_client_missing",
+            )
+        try:
+            from google_auth_oauthlib.flow import InstalledAppFlow
+        except ImportError as exc:
+            raise RuntimeError(
+                "OAuth 登录依赖未安装：pip install -r requirements.txt "
+                f"(缺 {getattr(exc, 'name', None) or exc})"
+            ) from exc
+
+        verifier = base64.urlsafe_b64encode(os.urandom(48)).decode().rstrip("=")
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+        flow = InstalledAppFlow.from_client_config(
+            self._drive_client_config(cid, secret, DRIVE_REDIRECT_URI), DRIVE_SCOPES
+        )
+        flow.redirect_uri = DRIVE_REDIRECT_URI
+        url, state = flow.authorization_url(
+            access_type="offline",
+            prompt="consent",
+            code_challenge=challenge,
+            code_challenge_method="S256",
+        )
+        with self._lock:
+            self._drive_oauth_states[state] = {
+                "verifier": verifier,
+                "redirect_uri": DRIVE_REDIRECT_URI,
+                "client_id": cid,
+                "client_secret": secret,
+                "created": time.time(),
+            }
+        return {"auth_url": url, "state": state}
+
+    def drive_oauth_finish(self, redirect_url: str, account: str = "") -> dict[str, Any]:
+        from urllib.parse import parse_qs, urlparse
+
+        try:
+            from google_auth_oauthlib.flow import InstalledAppFlow
+        except ImportError as exc:
+            raise RuntimeError(
+                "OAuth 登录依赖未安装：pip install -r requirements.txt "
+                f"(缺 {getattr(exc, 'name', None) or exc})"
+            ) from exc
+
+        qs = parse_qs(urlparse(redirect_url or "").query)
+        state = (qs.get("state") or [""])[0]
+        with self._lock:
+            info = self._drive_oauth_states.pop(state, None)
+        if not info:
+            raise ValueError("state 不匹配或已过期，请重新发起授权")
+        if "code=" not in (redirect_url or ""):
+            raise ValueError("粘贴的 URL 里没有 code= 参数")
+
+        os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
+        flow = InstalledAppFlow.from_client_config(
+            self._drive_client_config(
+                info["client_id"], info["client_secret"], info["redirect_uri"]
+            ),
+            DRIVE_SCOPES,
+        )
+        flow.redirect_uri = info["redirect_uri"]
+        flow.fetch_token(authorization_response=redirect_url, code_verifier=info["verifier"])
+        credentials = flow.credentials
+        expiry = credentials.expiry.strftime("%Y-%m-%dT%H:%M:%S.%fZ") if credentials.expiry else ""
+        resolved_account = (account or "").strip() or self._drive_account_hint(
+            credentials.token or ""
+        )
+        payload = {
+            "client_id": info["client_id"],
+            "client_secret": info["client_secret"],
+            "access_token": credentials.token or "",
+            "refresh_token": credentials.refresh_token or "",
+            "expiry": expiry,
+            "token_type": "Bearer",
+            "scope": "drive.file",
+            "account": resolved_account,
+        }
+        meta = {"source": "admin-ui"}
+        if resolved_account:
+            meta["account"] = resolved_account
+        self.vault.put(DRIVE_OAUTH_ENTRY, payload, meta)
+        try:
+            vault_backup.materialize_rclone(config_path=self.rclone_config, vault=self.vault)
+        except vault_backup.BackupError:
+            pass  # 还没有 crypt 条目时只保存 token；下次物化再补齐
+        return {"ok": True, "account": resolved_account}
+
+    def drive_crypt_rotate(self) -> dict[str, Any]:
+        def new_password() -> str:
+            return (
+                base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")[:CRYPT_PASSWORD_LEN]
+            )
+
+        self.vault.put(
+            DRIVE_CRYPT_ENTRY,
+            {"password": new_password(), "password2": new_password()},
+            {"source": "admin-ui", "rotated_at": _now_iso()},
+        )
+        result = vault_backup.materialize_rclone(config_path=self.rclone_config, vault=self.vault)
+        return {"ok": True, "sections": result["sections"]}
+
+    def drive_revoke(self) -> dict[str, Any]:
+        deleted = self.vault.delete(DRIVE_OAUTH_ENTRY)
+        try:
+            vault_backup.materialize_rclone(config_path=self.rclone_config, vault=self.vault)
+        except vault_backup.BackupError:
+            # 没有剩下任何 drive/* 条目：显式写空配置，清掉 [gdrive] 段。
+            vault_backup._write_file_0600(Path(self.rclone_config), b"")
+        return {"ok": True, "deleted": deleted}
 
     # —— 任务 ——
 
@@ -1939,6 +2219,12 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("POST", "/api/accounts/([a-z0-9_-]{1,32})/test", "_route_account_test", True),
     ("POST", "/api/accounts/([a-z0-9_-]{1,32})/reset", "_route_account_reset", True),
     ("DELETE", "/api/accounts/([a-z0-9_-]{1,32})", "_route_account_delete", True),
+    ("GET", "/api/drive/status", "_route_drive_status", True),
+    ("POST", "/api/drive/oauth/start", "_route_drive_oauth_start", True),
+    ("POST", "/api/drive/oauth/finish", "_route_drive_oauth_finish", True),
+    ("POST", "/api/drive/test", "_route_drive_test", True),
+    ("POST", "/api/drive/crypt/rotate", "_route_drive_crypt_rotate", True),
+    ("POST", "/api/drive/revoke", "_route_drive_revoke", True),
 ]
 
 
@@ -2702,6 +2988,52 @@ class Handler(BaseHTTPRequestHandler):
         if not ok:
             return self._json_error(404, "unknown_account", f"没有这个账号：{m.group(1)}")
         return self._json(200, {"ok": True})
+
+    def _route_drive_status(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        return self._json(200, self.app.drive_status())
+
+    def _route_drive_oauth_start(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        out = self.app.drive_oauth_start(
+            str(body.get("client_id") or ""), str(body.get("client_secret") or "")
+        )
+        self.app.audit("drive_oauth_start", ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_drive_oauth_finish(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        out = self.app.drive_oauth_finish(
+            str(body.get("redirect_url") or ""), str(body.get("account") or "")
+        )
+        self.app.audit("drive_oauth_finish", account=out.get("account", ""), ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_drive_test(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        out = self.app.drive_test()
+        self.app.audit("drive_test", ok=out.get("ok"), ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_drive_crypt_rotate(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        out = self.app.drive_crypt_rotate()
+        self.app.audit("drive_crypt_rotate", ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_drive_revoke(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        out = self.app.drive_revoke()
+        self.app.audit("drive_revoke", deleted=out.get("deleted"), ip=self.client_ip())
+        return self._json(200, out)
 
     def _cookie_attrs(self) -> str:
         secure = "; Secure" if self.is_secure() else ""

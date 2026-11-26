@@ -413,6 +413,12 @@ def main(argv: list[str] | None = None) -> int:
     p_rm = sub.add_parser("rm", help="删除条目")
     p_rm.add_argument("name")
     sub.add_parser("rotate", help="换密钥并重加密全部条目")
+    p_mat = sub.add_parser(
+        "materialize-rclone", help="从 vault 的 drive/* 条目生成 rclone.conf（0600）"
+    )
+    p_mat.add_argument(
+        "--config", default=None, help="rclone.conf 输出路径（默认 rclone 默认路径）"
+    )
     p_doc = sub.add_parser("doctor", help="自检：权限、KDF、逐条解密、明文残留")
     p_doc.add_argument("--strict", action="store_true", help="出现 warn/BLOCK/FAIL 时返回非 0")
 
@@ -460,6 +466,20 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "rotate":
             print(f"已换密钥，重加密 {vault.rotate()} 个条目")
+            return 0
+
+        if args.cmd == "materialize-rclone":
+            import vault_backup
+
+            try:
+                result = vault_backup.materialize_rclone(vault.path, args.config, vault=vault)
+            except vault_backup.BackupError as exc:
+                print(f"错误：{exc}", file=sys.stderr)
+                return 3
+            print(
+                f"已生成 {result['config']}（{result['bytes']} 字节，"
+                f"sections: {', '.join(result['sections']) or '空'}）"
+            )
             return 0
 
         if args.cmd == "doctor":

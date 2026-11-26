@@ -758,7 +758,7 @@ class RoutesTableTest(unittest.TestCase):
     公开路由集合不变。路由行为由 test_admin_extended 等 HTTP 套件覆盖。"""
 
     def test_routes_table_complete(self):
-        self.assertEqual(len(aa.ROUTES), 30)
+        self.assertEqual(len(aa.ROUTES), 36)
         seen = set()
         for method, pattern, name, needs_auth in aa.ROUTES:
             self.assertIn(method, ("GET", "POST", "DELETE"), pattern)

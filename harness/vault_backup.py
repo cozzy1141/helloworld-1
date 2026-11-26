@@ -35,6 +35,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import hashlib
 import json
 import os
@@ -58,6 +59,16 @@ STATE_VERSION = 1
 #: 凭证库应该很小；超过这个尺寸多半是拿错文件了。
 MAX_VAULT_BYTES = 16 * 1024 * 1024
 RCLONE_TIMEOUT_S = 180.0
+
+#: Drive 凭证统一到 vault 后用的条目前缀；rclone.conf 是纯生成物。
+DRIVE_OAUTH_ENTRY = "drive/oauth"
+DRIVE_CRYPT_ENTRY = "drive/crypt"
+DRIVE_SECTION = "gdrive"
+CRYPT_SECTION = "colab-lab-backup"
+CRYPT_REMOTE = "gdrive:colab-lab-backup"
+DEFAULT_DRIVE_SCOPE = "drive.file"
+#: 迁移时要一并备份成 .bak 的明文 crypt 密码文件（相对 COLAB_LAB_CONFIG）。
+CRYPT_PASSWORD_FILES = ("crypt-password.txt", "crypt-password2.txt")
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -166,15 +177,21 @@ def _reject_key_like(path: Path) -> None:
         raise BackupError(f"拒绝把密钥/回滚文件当仓库备份：{path}（只允许 vault.json）")
 
 
+def default_rclone_config() -> Path:
+    """rclone 默认配置路径（显式 --config / RCLONE_CONFIG 优先）。"""
+    raw = os.environ.get("RCLONE_CONFIG")
+    if raw:
+        return Path(raw).expanduser()
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return xdg / "rclone" / "rclone.conf"
+
+
 def _check_config(config: str | None) -> None:
     """rclone.conf 里有 Drive 的 refresh_token，权限必须收紧。"""
     if config:
         candidate: str | None = config
-    elif os.environ.get("RCLONE_CONFIG"):
-        candidate = os.environ["RCLONE_CONFIG"]
     else:
-        xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-        default = xdg / "rclone" / "rclone.conf"
+        default = default_rclone_config()
         candidate = str(default) if default.exists() else None
     if not candidate:
         return
@@ -290,8 +307,14 @@ class Rclone:
         return value
 
     def download(self, remote: str, dest: Path, *, timeout: float | None = None) -> None:
-        # --max-size 先把超大对象挡在磁盘外；之后还会再 stat 一次。
-        self.run("copyto", "--max-size", str(MAX_VAULT_BYTES), remote, str(dest), timeout=timeout)
+        # 先 stat 挡超大对象：copyto 不接受 --max-size 这类 filter 旗标，
+        # rclone v1.60 会报 "can't limit to single files when using filters"。
+        # （调用处的 _check_size 在下载后再验一次，这里是下载前的第一道关。）
+        info = self.stat(remote)
+        size = info.get("Size")
+        if isinstance(size, int) and size > MAX_VAULT_BYTES:
+            raise BackupError(f"远端对象异常大（{size} 字节 > {MAX_VAULT_BYTES}），拒绝处理")
+        self.run("copyto", remote, str(dest), timeout=timeout)
 
 
 # ── 状态文件 ────────────────────────────────────────────────────────────────
@@ -391,6 +414,15 @@ def backup(
     remote_file, _remote_dir, history_root = remote_paths(remote)
     state_path = Path(state_file or default_state_path()).expanduser()
     state = _read_state(state_path)
+
+    # rclone.conf 现在是纯生成物：缺失时从 vault 现物化一份（仅默认路径，
+    # 显式 --config 时由调用方负责）。物化失败不阻断备份——没有 Drive 条目的
+    # 老部署照样能备份，只是 rclone 仍用其它已有配置。
+    if config is None:
+        try:
+            ensure_rclone_config(vault_path=source)
+        except (BackupError, VaultError, OSError):
+            pass
 
     _check_config(config)
     rc = Rclone(rclone, config=config, timeout=timeout, runner=runner, check_binary=not dry_run)
@@ -623,6 +655,248 @@ def status(
     return result
 
 
+# ── Drive 凭证物化 / 迁移 ────────────────────────────────────────────────────
+#
+# 唯一事实来源是 vault：`drive/oauth` + `drive/crypt`。rclone.conf 只是从 vault
+# 生成的产物（0600），随时可删。物化与迁移都不把任何 secret 打到 stdout/日志。
+
+_ABOUT_UNITS = {
+    "B": 1,
+    "Bytes": 1,
+    "KiB": 1024,
+    "MiB": 1024**2,
+    "GiB": 1024**3,
+    "TiB": 1024**4,
+    "PiB": 1024**5,
+}
+
+_ABOUT_KEYS = {
+    "total": "total",
+    "used": "used",
+    "free": "free",
+    "trashed": "trashed",
+    "other": "other",
+}
+
+
+def _parse_size(value: str) -> int | None:
+    parts = value.strip().split()
+    if not parts:
+        return None
+    try:
+        number = float(parts[0])
+    except ValueError:
+        return None
+    unit = parts[1] if len(parts) > 1 else "B"
+    factor = _ABOUT_UNITS.get(unit)
+    if factor is None:
+        return None
+    return int(number * factor)
+
+
+def parse_about(text: str) -> dict[str, int]:
+    """把 `rclone about` 的人类输出解析成字节数（只识别常见键）。"""
+    out: dict[str, int] = {}
+    for line in (text or "").splitlines():
+        if ":" not in line:
+            continue
+        key, raw = line.split(":", 1)
+        canon = _ABOUT_KEYS.get(key.strip().lower())
+        if not canon:
+            continue
+        size = _parse_size(raw)
+        if size is not None:
+            out[canon] = size
+    return out
+
+
+def _render_rclone_conf(oauth: dict[str, Any] | None, crypt: dict[str, Any] | None) -> str:
+    blocks: list[list[str]] = []
+    if oauth is not None:
+        token = {
+            "access_token": oauth.get("access_token", ""),
+            "token_type": oauth.get("token_type") or "Bearer",
+            "refresh_token": oauth.get("refresh_token", ""),
+            "expiry": oauth.get("expiry", ""),
+        }
+        blocks.append(
+            [
+                f"[{DRIVE_SECTION}]",
+                "type = drive",
+                f"scope = {oauth.get('scope') or DEFAULT_DRIVE_SCOPE}",
+                f"token = {json.dumps(token, separators=(',', ':'), ensure_ascii=False)}",
+                f"client_id = {oauth.get('client_id', '')}",
+                f"client_secret = {oauth.get('client_secret', '')}",
+            ]
+        )
+    if crypt is not None:
+        # rclone 的 crypt 密码在配置里既可是 obscure 后的串，也可原样存放：
+        # Reveal 解不开时返回输入本身，所以这里写 vault 里的原值即可。
+        blocks.append(
+            [
+                f"[{CRYPT_SECTION}]",
+                "type = crypt",
+                f"remote = {CRYPT_REMOTE}",
+                f"password = {crypt.get('password', '')}",
+                f"password2 = {crypt.get('password2', '')}",
+            ]
+        )
+    if not blocks:
+        raise BackupError("vault 里没有 drive/oauth 或 drive/crypt，无法生成 rclone.conf")
+    return "\n\n".join("\n".join(block) for block in blocks) + "\n"
+
+
+def materialize_rclone(
+    vault_path: str | Path | None = None,
+    config_path: str | Path | None = None,
+    *,
+    vault: Vault | None = None,
+) -> dict[str, Any]:
+    """从 vault 的 drive/* 条目生成 rclone.conf（原子写，0600）。
+
+    返回的字典只含非敏感信息（路径、字节数、section 名、account）。
+    """
+    v = vault or Vault(vault_path or default_vault_path(), default_key_path())
+    target = Path(config_path or default_rclone_config()).expanduser()
+    names = v.names()
+    oauth = v.get(DRIVE_OAUTH_ENTRY) if DRIVE_OAUTH_ENTRY in names else None
+    crypt = v.get(DRIVE_CRYPT_ENTRY) if DRIVE_CRYPT_ENTRY in names else None
+    data = _render_rclone_conf(oauth, crypt).encode("utf-8")
+    _write_file_0600(target, data)
+    sections = [
+        name for name, present in ((DRIVE_SECTION, oauth), (CRYPT_SECTION, crypt)) if present
+    ]
+    return {
+        "config": str(target),
+        "bytes": len(data),
+        "sections": sections,
+        "account": (oauth or {}).get("account", ""),
+    }
+
+
+def ensure_rclone_config(
+    vault_path: str | Path | None = None, config_path: str | Path | None = None
+) -> Path | None:
+    """rclone.conf 缺失且 vault 有 Drive 条目时按需物化；否则什么都不做。"""
+    target = Path(config_path or default_rclone_config()).expanduser()
+    if target.exists():
+        return None
+    try:
+        v = Vault(vault_path or default_vault_path(), default_key_path())
+        names = v.names()
+    except (VaultError, OSError):
+        return None
+    if DRIVE_OAUTH_ENTRY not in names and DRIVE_CRYPT_ENTRY not in names:
+        return None
+    materialize_rclone(config_path=target, vault=v)
+    return target
+
+
+def _read_secret_file(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _backup_original(path: Path) -> str | None:
+    """把明文原文件备份成 <name>.bak（已存在则保留，不覆盖）。返回备份路径。"""
+    if not path.exists():
+        return None
+    backup = path.with_name(path.name + ".bak")
+    if backup.exists():
+        return str(backup)
+    _write_file_0600(backup, path.read_bytes())
+    return str(backup)
+
+
+def migrate_drive(
+    *,
+    config_path: str | Path | None = None,
+    vault_path: str | Path | None = None,
+    crypt_dir: str | Path | None = None,
+    account: str = "",
+    backup_originals: bool = True,
+    delete_plaintext: bool = False,
+) -> dict[str, Any]:
+    """把现 rclone.conf 的 [gdrive] + 两个 crypt 密码文件一次性迁入 vault。
+
+    步骤与设计 §2 一致：读 → 写 vault → 备份 .bak → 从 vault 重新物化。
+    `delete_plaintext=True` 时在物化成功后删除 crypt-password*.txt（vault 成为唯一来源）。
+    """
+    cfg = Path(config_path or default_rclone_config()).expanduser()
+    if not cfg.exists():
+        raise BackupError(f"rclone 配置文件不存在：{cfg}")
+    cp = configparser.RawConfigParser()
+    cp.read(cfg)
+    if not cp.has_section(DRIVE_SECTION):
+        raise BackupError(f"rclone.conf 缺少 [{DRIVE_SECTION}] 段")
+    section = cp[DRIVE_SECTION]
+    try:
+        token = json.loads(section.get("token") or "{}")
+    except json.JSONDecodeError as exc:
+        raise BackupError("rclone.conf 的 [gdrive] token 不是合法 JSON") from exc
+    if not isinstance(token, dict):
+        raise BackupError("rclone.conf 的 [gdrive] token 不是对象")
+
+    cdir = Path(crypt_dir or config.config_dir())
+    pw_files = [cdir / name for name in CRYPT_PASSWORD_FILES]
+    passwords = [_read_secret_file(p) for p in pw_files]
+    if not any(passwords) and cp.has_section(CRYPT_SECTION):
+        # 回退：直接从现有 crypt 段取值（老部署可能没有那两个文件）。
+        csec = cp[CRYPT_SECTION]
+        passwords = [csec.get("password", ""), csec.get("password2", "")]
+
+    v = Vault(vault_path or default_vault_path(), default_key_path())
+    oauth = {
+        "client_id": section.get("client_id", ""),
+        "client_secret": section.get("client_secret", ""),
+        "access_token": token.get("access_token", ""),
+        "refresh_token": token.get("refresh_token", ""),
+        "expiry": token.get("expiry", ""),
+        "token_type": token.get("token_type") or "Bearer",
+        "scope": section.get("scope") or DEFAULT_DRIVE_SCOPE,
+        "account": account,
+    }
+    v.put(
+        DRIVE_OAUTH_ENTRY,
+        oauth,
+        {"source": "rclone-migration", **({"account": account} if account else {})},
+    )
+    v.put(
+        DRIVE_CRYPT_ENTRY,
+        {"password": passwords[0], "password2": passwords[1]},
+        {"source": "rclone-migration"},
+    )
+
+    backed_up: list[str] = []
+    if backup_originals:
+        for path in [cfg, *pw_files]:
+            made = _backup_original(path)
+            if made:
+                backed_up.append(made)
+
+    materialized = materialize_rclone(config_path=cfg, vault=v)
+
+    deleted: list[str] = []
+    if delete_plaintext:
+        for path in pw_files:
+            try:
+                path.unlink()
+                deleted.append(str(path))
+            except FileNotFoundError:
+                continue
+
+    return {
+        "vault": str(v.path),
+        "config": materialized["config"],
+        "account": account,
+        "backed_up": backed_up,
+        "deleted_plaintext": deleted,
+        "entries": [DRIVE_OAUTH_ENTRY, DRIVE_CRYPT_ENTRY],
+    }
+
+
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
 
@@ -690,8 +964,49 @@ def main(argv: list[str] | None = None) -> int:
     p_status = sub.add_parser("status", help="显示本地/远端/上次备份状态")
     p_status.add_argument("--json", action="store_true")
 
+    sub.add_parser("materialize", help="从 vault 的 drive/* 条目生成 rclone.conf（0600）")
+
+    p_migrate = sub.add_parser("migrate-drive", help="把现 rclone.conf 的 Drive 凭证迁入 vault")
+    p_migrate.add_argument("--account", default="", help="Drive 账号邮箱（仅备注，可空）")
+    p_migrate.add_argument(
+        "--crypt-dir", default=None, help="crypt-password*.txt 所在目录（默认 COLAB_LAB_CONFIG）"
+    )
+    p_migrate.add_argument(
+        "--no-backup", action="store_true", help="不把旧 rclone.conf / crypt 密码文件备份成 .bak"
+    )
+    p_migrate.add_argument(
+        "--delete-plaintext",
+        action="store_true",
+        help="物化成功后删除 crypt-password*.txt（确认验证通过后再用）",
+    )
+
     args = ap.parse_args(argv)
     try:
+        if args.cmd == "materialize":
+            result = materialize_rclone(args.vault, args.config)
+            print(
+                f"已生成 {result['config']}（{result['bytes']} 字节，"
+                f"sections: {', '.join(result['sections']) or '空'}）"
+            )
+            return 0
+
+        if args.cmd == "migrate-drive":
+            result = migrate_drive(
+                config_path=args.config,
+                vault_path=args.vault,
+                crypt_dir=args.crypt_dir,
+                account=args.account,
+                backup_originals=not args.no_backup,
+                delete_plaintext=args.delete_plaintext,
+            )
+            print(f"已迁入 {result['vault']}：{', '.join(result['entries'])}")
+            print(f"已从 vault 重新生成 {result['config']}")
+            if result["backed_up"]:
+                print(f"已备份原文件：{', '.join(result['backed_up'])}")
+            if result["deleted_plaintext"]:
+                print(f"已删除明文：{', '.join(result['deleted_plaintext'])}")
+            return 0
+
         if args.cmd == "backup":
             result = backup(
                 args.vault,

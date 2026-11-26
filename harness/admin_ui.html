@@ -217,6 +217,7 @@
 
 <nav aria-label="主导航">
   <button data-tab="accounts" class="on">账号</button>
+  <button data-tab="drive">Drive</button>
   <button data-tab="schedule">调度</button>
   <button data-tab="jobs">任务</button>
   <button data-tab="logs">日志</button>
@@ -264,6 +265,60 @@
       <div class="hint" style="margin-top:8px">
         授权后浏览器会跳到 <code>localhost:8765</code> 并显示打不开 —— 这是预期的，把地址栏整条 URL 粘回来即可。
         凭据写入仓库 <code>colab/account/&lt;slug&gt;</code>，token 不回显。
+      </div>
+    </div>
+  </section>
+
+  <!-- Drive 凭证 -->
+  <section id="tab-drive">
+    <div class="card">
+      <h2>Drive 状态</h2>
+      <div class="hint" id="driveSummary">加载中…</div>
+      <table style="margin-top:10px">
+        <thead><tr>
+          <th scope="col">项目</th><th scope="col">状态</th><th scope="col">详情</th>
+        </tr></thead>
+        <tbody id="driveRows"><tr><td colspan="3" class="hint">加载中…</td></tr></tbody>
+      </table>
+      <div class="row" style="margin-top:10px">
+        <button class="act" id="driveRefresh">刷新</button>
+        <button class="act" id="driveTest">测试连通</button>
+      </div>
+      <div class="hint" style="margin-top:8px">
+        唯一事实来源是凭证库 <code>drive/oauth</code> + <code>drive/crypt</code>；
+        <code>rclone.conf</code> 由它们生成（0600），可随时删掉重建。
+      </div>
+    </div>
+    <div class="card">
+      <h2>添加 / 更新 Drive 授权</h2>
+      <div class="row">
+        <input id="driveClientId" placeholder="client_id（留空用 vault 已有）" size="34">
+        <input id="driveClientSecret" placeholder="client_secret（留空用 vault 已有）" size="34" type="password">
+      </div>
+      <div class="row" style="margin-top:10px">
+        <input id="driveAccount" placeholder="账号邮箱（可选，仅备注）" size="30">
+        <button class="act primary" id="driveStartOauth">发起授权</button>
+        <button class="act" id="driveOpenAuth" style="display:none">打开授权页</button>
+      </div>
+      <div class="row" id="driveFinishRow" style="display:none; margin-top:10px">
+        <input id="driveRedirectUrl" placeholder="粘贴跳转后的整条 URL（http://localhost:8765/?code=...）" size="70">
+        <button class="act primary" id="driveFinishOauth">完成</button>
+      </div>
+      <div class="hint" style="margin-top:8px">
+        浏览器会跳到 <code>localhost:8765</code> 并显示打不开 —— 这是预期的，把地址栏整条 URL 粘回来即可。
+        token 不回显。
+      </div>
+    </div>
+    <div class="card">
+      <h2>维护</h2>
+      <div class="row">
+        <button class="act" id="driveCryptRotate">crypt 密码轮换</button>
+        <button class="act" id="driveRevoke">删除 / 吊销 Drive 凭证</button>
+      </div>
+      <div class="hint" style="margin-top:8px">
+        crypt 密码轮换会重新生成 password/password2 并重写 rclone.conf：
+        <b>已有的 crypt 远端数据将无法解密</b>，仅在确认远端为空或已迁移时使用。
+        删除凭证会移除 vault <code>drive/oauth</code> 并清空 rclone.conf 的 <code>[gdrive]</code> 段。
       </div>
     </div>
   </section>
@@ -780,6 +835,7 @@ document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click
   document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
   document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + b.dataset.tab));
   if (state.tab === 'logs') refreshLogs();
+  if (state.tab === 'drive') refreshDrive();
 }));
 
 $('#logRefresh').addEventListener('click', refreshLogs);
@@ -862,6 +918,96 @@ $('#finishOauth').addEventListener('click', async () => {
     $('#finishRow').style.display = 'none'; $('#openAuth').style.display = 'none';
     $('#redirectUrl').value = ''; $('#newSlug').value = ''; $('#newEmail').value = '';
     await refresh();
+  } catch (e) { toast(e.message, true); }
+});
+
+// Drive 凭证管理
+function renderDriveStatus(s) {
+  const rows = [];
+  rows.push(['账号', s.has_oauth ? pill('已配置', 'ok') : pill('缺失', 'bad'),
+    esc(s.account) || '—']);
+  rows.push(['token', !s.has_oauth ? pill('缺失', 'dim')
+    : (s.token_expired ? pill('已过期', 'bad') : pill('有效', 'ok')),
+    esc(s.token_expiry) || '—']);
+  rows.push(['crypt', s.crypt_ok ? pill('已配置', 'ok') : pill('缺失', 'bad'), '']);
+  const q = s.quota;
+  rows.push(['配额', q ? pill('可读', 'ok') : pill('不可读', 'warn'),
+    q ? esc(`已用 ${fmtBytes(q.used)} / 总量 ${fmtBytes(q.total)}（剩余 ${fmtBytes(q.free)}）`)
+      : esc(s.quota_error)]);
+  const b = s.backup;
+  rows.push(['vault 备份', b ? (b.in_sync ? pill('in sync', 'ok') : pill('stale', 'warn'))
+    : pill('未知', 'warn'),
+    b ? esc(`上次 ${b.uploaded_at || '?'} · sha ${(b.sha256 || '').slice(0, 16)}`)
+      : esc(s.backup_error)]);
+  const sy = s.sync;
+  rows.push(['存储同步', !sy ? pill('未运行', 'dim')
+    : (sy.result === 'ok' ? pill('ok', 'ok') : pill(sy.result || 'fail', 'bad')),
+    sy ? esc(`${sy.last_sync_at || '?'} · ${sy.last_trigger || '?'}` +
+      `${sy.latest_snapshot ? ' · 快照 ' + sy.latest_snapshot : ''}` +
+      `${sy.consecutive_failures ? ' · 连续失败 ' + sy.consecutive_failures : ''}` +
+      `${sy.last_error ? ' · ' + sy.last_error : ''}`) : 'drive_scheduler 还没跑过']);
+  $('#driveRows').innerHTML = rows.map(([k, st, d]) =>
+    `<tr><th style="width:120px">${esc(k)}</th><td>${st}</td>` +
+    `<td class="hint mono" style="word-break:break-word">${d || '—'}</td></tr>`).join('');
+  $('#driveSummary').textContent = s.has_oauth
+    ? `账号 ${s.account || '（未记录）'} · ${s.crypt_ok ? 'crypt 已配置' : 'crypt 未配置'}`
+    : '还没有 Drive OAuth 凭证';
+}
+async function refreshDrive() {
+  if (!state.authed) return;
+  try { renderDriveStatus(await api('/api/drive/status')); }
+  catch (e) { if (e.message !== '未登录') $('#driveSummary').textContent = '加载失败：' + e.message; }
+}
+
+let driveAuthUrl = null;
+$('#driveRefresh').addEventListener('click', refreshDrive);
+$('#driveTest').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/drive/test', { method: 'POST' });
+    if (r.ok) toast('Drive 连通 · 已用 ' + fmtBytes(r.quota && r.quota.used));
+    else toast('测试失败：' + r.error, true);
+    await refreshDrive();
+  } catch (e) { toast(e.message, true); }
+});
+$('#driveStartOauth').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/drive/oauth/start', { method: 'POST', body: {
+      client_id: $('#driveClientId').value.trim(),
+      client_secret: $('#driveClientSecret').value.trim(),
+    }});
+    driveAuthUrl = r.auth_url;
+    $('#driveOpenAuth').style.display = ''; $('#driveFinishRow').style.display = '';
+    window.open(driveAuthUrl, '_blank', 'noopener');
+    toast('已打开授权页；授权后把地址栏整条 URL 粘回来');
+  } catch (e) { toast(e.message, true); }
+});
+$('#driveOpenAuth').addEventListener('click', () => driveAuthUrl && window.open(driveAuthUrl, '_blank', 'noopener'));
+$('#driveFinishOauth').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/drive/oauth/finish', { method: 'POST', body: {
+      redirect_url: $('#driveRedirectUrl').value.trim(),
+      account: $('#driveAccount').value.trim(),
+    }});
+    toast('Drive 凭证已保存' + (r.account ? '：' + r.account : ''));
+    $('#driveFinishRow').style.display = 'none'; $('#driveOpenAuth').style.display = 'none';
+    $('#driveRedirectUrl').value = '';
+    await refreshDrive();
+  } catch (e) { toast(e.message, true); }
+});
+$('#driveCryptRotate').addEventListener('click', async () => {
+  if (!confirm('重新生成 crypt 密码？已有 crypt 远端数据将无法解密。')) return;
+  try {
+    await api('/api/drive/crypt/rotate', { method: 'POST' });
+    toast('crypt 密码已轮换并物化 rclone.conf');
+    await refreshDrive();
+  } catch (e) { toast(e.message, true); }
+});
+$('#driveRevoke').addEventListener('click', async () => {
+  if (!confirm('删除 Drive OAuth 凭证并从 rclone.conf 清空 [gdrive]？')) return;
+  try {
+    await api('/api/drive/revoke', { method: 'POST' });
+    toast('Drive 凭证已删除');
+    await refreshDrive();
   } catch (e) { toast(e.message, true); }
 });
 
