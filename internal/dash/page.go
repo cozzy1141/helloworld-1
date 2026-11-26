@@ -936,6 +936,10 @@ body.modal-open .content{overflow:hidden}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         <span>设置</span>
       </a>
+      <a class="nav-link" data-sec="agents" href="#agents" id="navAgents" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 8V4M9 4h6M8 13h.01M16 13h.01"/></svg>
+        <span>Agents</span>
+      </a>
     </nav>
     <div class="side-foot">
       <div class="side-health">
@@ -1175,6 +1179,24 @@ body.modal-open .content{overflow:hidden}
           <div class="panel-body"><pre class="log-view" id="stSched">加载中…</pre></div>
         </div>
       </section>
+      <section class="view" id="agents" hidden>
+        <div class="section-bar"><h2>Agents</h2><span id="agentssub"></span></div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>Remote agent 驱动</h2><p>manifest 期望态 · codeg 注册态 · 本地/远端安装态 · 冒烟结果。操作写入意向队列，由 <code>bridge agent reconcile</code> 消费执行（面板不直接调 codeg API）。</p></div>
+            <button class="btn" id="agentsReload" type="button">刷新</button>
+          </div>
+          <div class="panel-body">
+            <div class="tbl-wrap"><table class="tbl"><thead>
+              <tr><th>Agent</th><th>常驻</th><th>注册态</th><th>安装态</th><th>Pin</th><th>最近使用</th><th>冒烟</th><th>认证</th><th>操作</th></tr>
+            </thead><tbody id="agentsRows"><tr><td colspan="9" class="tl-muted">加载中…</td></tr></tbody></table></div>
+            <p class="tl-muted" id="agentsPaths" style="margin-top:8px"></p>
+          </div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>操作队列</h2><p>agent-ops.jsonl（最近 50 条；pending 等待 reconcile 消费）</p></div></div>
+          <div class="panel-body"><div id="agentsOps" class="qlist"><div class="tl-muted">暂无操作</div></div></div>
+        </div>
+      </section>
       <footer class="foot" id="foot">
         <span>bridge dash</span>
         <span>正在建立连接…</span>
@@ -1266,7 +1288,7 @@ body.modal-open .content{overflow:hidden}
   var modal=$('#modal'), mBody=$('#mBody'), mOk=$('#mOk'), mCancel=$('#mCancel'), mClose=$('#mClose');
   var burger=$('#burger'), scrim=$('#scrim'), sidebar=$('#sidebar');
   var sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
-  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置'};
+  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置',agents:'Agents'};
   var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false,relay_on:false,settings_on:false};
   var PINS={};
   var sectionsReady=false;
@@ -1596,21 +1618,24 @@ body.modal-open .content{overflow:hidden}
     var showSess=!!ME.sessions_on;
     var showRelay=!!ME.relay_on;
     var showSettings=!!(ME.settings_on&&ME.is_admin);
+    var showAgents=!!ME.agents_on;
     var pb=$('#placeBar'); if(pb) pb.hidden=!(showSess&&ME.placement_on);
-    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings');
+    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings'), nag=$('#navAgents');
     if(nl) nl.hidden=!showLogs;
     if(na) na.hidden=!showAdmin;
     if(ns) ns.hidden=!showSess;
     if(nf) nf.hidden=!showSess;
     if(nr) nr.hidden=!showRelay;
     if(nst) nst.hidden=!showSettings;
-    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings');
+    if(nag) nag.hidden=!showAgents;
+    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings'), secAgents=$('#agents');
     if(secLogs) secLogs.hidden=!showLogs;
     if(secAdmin) secAdmin.hidden=!showAdmin;
     if(secSess) secSess.hidden=!showSess;
     if(secFail) secFail.hidden=!showSess;
     if(secRelay) secRelay.hidden=!showRelay;
     if(secSettings) secSettings.hidden=!showSettings;
+    if(secAgents) secAgents.hidden=!showAgents;
     // viewer 隐藏所有 kill 按钮。
     document.querySelectorAll('.kill').forEach(function(b){b.hidden=!ME.is_admin});
     // 账号管理表单仅 admin 可见。
@@ -1808,6 +1833,7 @@ body.modal-open .content{overflow:hidden}
     }else{
       logAuto(false);
     }
+    if(id==='agents') loadAgents();
   }
   function spy(){
     spyTick=false;
@@ -2513,6 +2539,124 @@ body.modal-open .content{overflow:hidden}
       spy();
     },150);
   },{passive:true});
+
+  /* ---------- Agents ---------- */
+  // 面板不直接调 codeg API：读 /api/agents（manifest+状态），写操作追加进
+  // agent-ops.jsonl，由 bridge agent reconcile 消费。写仅 admin。
+  function agentRegLabel(r){
+    if(r==='loaded') return '<span class="badge badge-xs badge-success"><span class="dot"></span>已加载</span>';
+    if(r==='unloaded') return '<span class="badge badge-xs badge-outline">已卸载</span>';
+    return '<span class="badge badge-xs badge-outline">未知</span>';
+  }
+  function agentSmokeLabel(sm){
+    if(!sm) return '<span class="tl-muted">—</span>';
+    if(sm.ok) return '<span class="badge badge-xs badge-success">通过</span> <span class="tl-muted">'+esc(sm.tool_calls||0)+' tool</span>';
+    return '<span class="badge badge-xs badge-danger" title="'+esc(sm.error||'')+'">失败</span>';
+  }
+  function agentResidentLabel(r){
+    if(!r.has_manifest) return '<span class="tl-muted">—</span>';
+    return r.resident? '<span class="badge badge-xs badge-info">常驻</span>' : '<span class="badge badge-xs badge-outline">按需</span>';
+  }
+  function agentInstallLabel(r){
+    if(r.installed){
+      var v=r.installed_version? (' '+esc(r.installed_version)):'';
+      return '<span class="badge badge-xs badge-success">本机已装</span>'+v;
+    }
+    return '<span class="badge badge-xs badge-outline">未装</span>';
+  }
+  function agentOps(r){
+    if(!ME.is_admin) return '<span class="tl-muted">只读</span>';
+    if(!r.has_driver) return '<span class="tl-muted">—</span>';
+    var id=esc(r.registry_id);
+    var btns=[];
+    btns.push('<button class="btn small" data-agent-op="create" data-rid="'+id+'" type="button">创建</button>');
+    btns.push('<button class="btn small" data-agent-op="load" data-rid="'+id+'" type="button">加载</button>');
+    btns.push('<button class="btn small" data-agent-op="unload" data-rid="'+id+'" type="button">卸载</button>');
+    btns.push('<button class="btn small" data-agent-op="purge" data-rid="'+id+'" type="button">清理</button>');
+    var resLabel=r.resident?'取消常驻':'设常驻';
+    btns.push('<button class="btn small" data-agent-op="resident" data-rid="'+id+'" data-resident="'+(r.resident?'false':'true')+'" type="button">'+resLabel+'</button>');
+    return btns.join(' ');
+  }
+  function renderAgents(v){
+    var box=$('#agentsRows'), sub=$('#agentssub'), paths=$('#agentsPaths'), ops=$('#agentsOps');
+    if(!box) return;
+    if(!v){ box.innerHTML='<tr><td colspan="9" class="tl-muted">加载中…</td></tr>'; return; }
+    if(!v.enabled){
+      sub&&(sub.textContent=''); box.innerHTML='<tr><td colspan="9" class="tl-muted">未启用（bridge dash -agents）</td></tr>';
+      return;
+    }
+    var rows=v.rows||[];
+    if(sub) sub.textContent=rows.length+' 个已知 agent'+(v.error?(' · '+v.error):'');
+    if(paths&&v.paths) paths.textContent='manifest '+esc(v.paths.manifest||'—')+' · ops '+esc(v.paths.ops||'—')+' · status '+esc(v.paths.status||'—');
+    if(!rows.length){
+      box.innerHTML='<tr><td colspan="9" class="tl-muted">暂无 agent</td></tr>';
+    }else{
+      box.innerHTML=rows.map(function(r){
+        var name='<div style="font-weight:600">'+esc(r.display_name||r.registry_id)+'</div><div class="tl-muted mono" style="font-size:11px">'+esc(r.registry_id)+'</div>';
+        var last=r.last_used?fmtAge(Math.floor(Date.now()/1000)-r.last_used):'—';
+        var auth=r.auth_kind?('<span class="badge badge-xs badge-outline" title="'+esc(r.auth_note||'')+'">'+esc(r.auth_kind)+'</span>'):'<span class="tl-muted">—</span>';
+        return '<tr>'+
+          '<td>'+name+'</td>'+
+          '<td>'+agentResidentLabel(r)+'</td>'+
+          '<td>'+agentRegLabel(r.registration)+'</td>'+
+          '<td>'+agentInstallLabel(r)+'</td>'+
+          '<td class="mono">'+esc(r.pin||'—')+'</td>'+
+          '<td class="tl-muted">'+last+'</td>'+
+          '<td>'+agentSmokeLabel(r.smoke)+'</td>'+
+          '<td>'+auth+'</td>'+
+          '<td>'+agentOps(r)+'</td>'+
+        '</tr>';
+      }).join('');
+    }
+    if(ops){
+      var list=v.ops||[];
+      if(!list.length){ ops.innerHTML='<div class="tl-muted">暂无操作</div>'; }
+      else ops.innerHTML=list.map(function(o){
+        var tone=o.status==='failed'?'bad':(o.status==='pending'?'warn':'');
+        var st='<span class="badge badge-xs '+(o.status==='failed'?'badge-danger':(o.status==='done'?'badge-success':'badge-outline'))+'">'+esc(o.status||'pending')+'</span>';
+        var bits=[st,'<span class="src-name">'+esc(o.kind)+' '+esc(o.registry_id)+'</span>',
+          '<span class="tl-muted">'+esc(o.actor||'—')+' · '+fmtTime(o.ts)+'</span>'];
+        if(o.error) bits.push('<span class="bad">'+esc(String(o.error).slice(0,120))+'</span>');
+        return '<div class="src-row'+(tone?(' '+tone):'')+'">'+bits.join(' ')+'</div>';
+      }).join('');
+    }
+  }
+  async function loadAgents(){
+    try{
+      var r=await fetch('api/agents',{cache:'no-store'});
+      var v=await r.json();
+      if(!r.ok&&v&&v.ok===false){ renderAgents({enabled:false}); return; }
+      renderAgents(v);
+    }catch(e){
+      var box=$('#agentsRows');
+      if(box) box.innerHTML='<tr><td colspan="9" class="bad">加载失败：'+esc(e&&e.message?e.message:e)+'</td></tr>';
+    }
+  }
+  async function queueAgentOp(kind,rid,args){
+    var r=await postDash('api/agents',{kind:kind,registry_id:rid,args:args||{}});
+    var v=await r.json();
+    if(!r.ok||v.ok===false){ toast(v.error||('HTTP '+r.status),'danger'); return; }
+    toast('已入队 '+kind+' '+rid+'（等待 reconcile）','success');
+    renderAgents(v);
+  }
+  if($('#agentsReload')) $('#agentsReload').addEventListener('click',loadAgents);
+  document.addEventListener('click',function(e){
+    var btn=e.target.closest('[data-agent-op]');
+    if(!btn) return;
+    var kind=btn.getAttribute('data-agent-op'), rid=btn.getAttribute('data-rid');
+    if(kind==='create'){
+      if(!confirm('创建 '+rid+'？将走自动创建流水线（装 adapter + 配认证 + 注册 + 冒烟），认证不通会干净失败。')) return;
+      queueAgentOp('create',rid,{});
+    }else if(kind==='resident'){
+      var want=btn.getAttribute('data-resident')==='true';
+      queueAgentOp('resident',rid,{resident:want});
+    }else if(kind==='purge'){
+      if(!confirm('清理 '+rid+'？会在卸载基础上清理本地缓存/远端产物。')) return;
+      queueAgentOp('purge',rid,{});
+    }else{
+      queueAgentOp(kind,rid,{});
+    }
+  });
 
   spy();
   tick();

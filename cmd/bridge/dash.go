@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/agents"
 	"github.com/stickland1101/bridge/internal/dash"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
@@ -55,6 +56,10 @@ func cmdDash(args []string) {
 	execQueueFile := fs.String("exec-queue", taskqueue.DefaultPath(), "bridge exec/acp-remote 跨进程排队票据文件（空表示不展示）")
 	relayControl := fs.String("relay-control", relayctl.DefaultControlPath(), "relay 域控制文件（面板写入，relay 读取；空表示关闭启停视图）")
 	relayStatus := fs.String("relay-status", relayctl.DefaultStatusPath(), "relay 域状态文件（relay 写入，面板读取；空表示关闭启停视图）")
+	agentsOn := fs.Bool("agents", true, "启用 Agents 视图（remote agent 驱动状态 + 意向队列）")
+	agentsManifest := fs.String("agents-manifest", agents.DefaultManifestPath(), "remote agent manifest 路径（期望态）")
+	agentOps := fs.String("agent-ops", agents.DefaultOpsPath(), "agent 意向队列文件（面板只写不消费）")
+	agentStatus := fs.String("agent-status", agents.DefaultStatusPath(), "agent 状态文件（reconcile 写、面板读）")
 	fs.Parse(args)
 
 	opts := dash.Options{Listen: *listen, Interval: time.Duration(*interval) * time.Second, Auth: *auth}
@@ -103,27 +108,31 @@ func cmdDash(args []string) {
 	}
 
 	col := dash.New(rt, dash.Config{
-		Placement:         placeStore,
-		History:           *hist,
-		ProcsLimit:        *procs,
-		StatePath:         *state,
-		QueuePath:         *queuePath,
-		Version:           "v" + Version,
-		AdminStore:        adminStore,
-		LogStore:          logStore,
-		TrustProxy:        *trustProxy,
-		SessionEventsPath: *eventsFile,
-		BackendsPath:      *cfg,
-		SchedPolicyPath:   *schedFile,
-		LeasesPath:        *leasesFile,
-		ColabLeasePath:    *colabLease,
-		ColabControlPath:  *colabControl,
-		ColabHealthPath:   *colabHealth,
-		TasksPath:         *tasksFile,
-		TasksN:            *tasksN,
-		ExecQueuePath:     *execQueueFile,
-		RelayControlPath:  *relayControl,
-		RelayStatusPath:   *relayStatus,
+		Placement:          placeStore,
+		History:            *hist,
+		ProcsLimit:         *procs,
+		StatePath:          *state,
+		QueuePath:          *queuePath,
+		Version:            "v" + Version,
+		AdminStore:         adminStore,
+		LogStore:           logStore,
+		TrustProxy:         *trustProxy,
+		SessionEventsPath:  *eventsFile,
+		BackendsPath:       *cfg,
+		SchedPolicyPath:    *schedFile,
+		LeasesPath:         *leasesFile,
+		ColabLeasePath:     *colabLease,
+		ColabControlPath:   *colabControl,
+		ColabHealthPath:    *colabHealth,
+		TasksPath:          *tasksFile,
+		TasksN:             *tasksN,
+		ExecQueuePath:      *execQueueFile,
+		RelayControlPath:   *relayControl,
+		RelayStatusPath:    *relayStatus,
+		AgentsOn:           *agentsOn,
+		AgentsManifestPath: *agentsManifest,
+		AgentOpsPath:       *agentOps,
+		AgentStatusPath:    *agentStatus,
 		LocalSys: func() proto.SysInfo {
 			return server.CollectSysInfo("local", "/")
 		},
