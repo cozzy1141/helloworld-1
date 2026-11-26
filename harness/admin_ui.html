@@ -1334,7 +1334,7 @@ function renderOnedriveAccount(a) {
 }
 function renderOnedriveStatus(s) {
   $('#onedriveAccounts').innerHTML = s.accounts.length ? s.accounts.map(renderOnedriveAccount).join('')
-    : '<div class="account-card empty"><div class="hint">还没有 OneDrive 账号 — 展开「添加 / 授权账号」导入 rclone 授权结果。</div></div>';
+    : '<div class="account-card empty"><div class="hint">还没有 OneDrive 账号 — 在下方导入 rclone 授权结果。</div></div>';
   $('#onedriveSummary').textContent = s.has_oauth
     ? `${s.accounts.length} 个账号 · 主账号 ${s.primary} · 目标 ${s.target.provider === 'onedrive' ? 'OneDrive' : 'Google Drive'}`
     : '还没有 OneDrive 凭证（与 Drive 凭证互不干扰）';
