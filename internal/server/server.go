@@ -404,8 +404,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"pi_session_dir": piSessionDirFor(piAgentDirFor(s.cfg.ChildHome)),
 
 		// —— 资源水位：调度器/路由的准入依据（旧客户端忽略）——
-		"mem_total_mb":    sysprobe.MemTotalMB(),
-		"mem_avail_mb":    sysprobe.MemAvailableMB(),
+		"mem_total_mb": sysprobe.MemTotalMB(),
+		"mem_avail_mb": sysprobe.MemAvailableMB(),
+		// cgroup_readable=false 时下面四个 mem_*_mb 不可信（执行端容器里
+		// 路径解析失败/旧内核），控制面展示要写 "-"，准入退回宿主内存。
+		"cgroup_readable": cg.Readable(),
+		"cgroup_path":     cg.Path,
 		"mem_working_mb":  cg.WorkingMB,
 		"mem_high_mb":     cg.HighMB,
 		"mem_max_mb":      cg.MaxMB,

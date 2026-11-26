@@ -676,13 +676,7 @@ func (r *Router) resourceFits(h client.Health, req Request) bool {
 	if maxLoad <= 0 {
 		maxLoad = 1.0
 	}
-	host, cg := h.MemAvailMB, int64(0)
-	switch {
-	case h.MemHighMB > 0:
-		cg = h.MemHighMB - h.MemWorkingMB
-	case h.MemMaxMB > 0:
-		cg = h.MemMaxMB - h.MemWorkingMB
-	}
+	host, cg := h.MemAvailMB, cgroupHeadroom(h)
 	need := int64(float64(req.EstMB) * safety)
 	if host > 0 && host-reserve < need {
 		return false
@@ -701,6 +695,33 @@ func (r *Router) resourceFits(h client.Health, req Request) bool {
 
 func hasResource(h client.Health) bool {
 	return h.MemTotalMB > 0 || h.MemAvailMB > 0 || h.MemHighMB > 0 || h.MemMaxMB > 0
+}
+
+// cgroupHeadroom 返回执行端 cgroup 到 high（未设置则 max）的余量。
+//
+// 返回 0 表示"没有可用的 cgroup 约束"，调用方只按宿主 MemAvailable 判。
+// 两份调用（resourceFits/score）以前各抄一遍减法，且默认把 cgroup 视为有约束；
+// 执行端 cgroup 读不到时 mem_working_mb 是假的 0，减出来等于满额余量——把
+// "未知"当成"无约束"。这里统一：显式报 cgroup_readable=false 或一个限制都没
+// 设时都返回 0，绝不拿不可信的 working 去减。
+func cgroupHeadroom(h client.Health) int64 {
+	if h.CgroupReadable != nil && !*h.CgroupReadable {
+		return 0
+	}
+	var limit int64
+	switch {
+	case h.MemHighMB > 0:
+		limit = h.MemHighMB
+	case h.MemMaxMB > 0:
+		limit = h.MemMaxMB
+	default:
+		return 0
+	}
+	cg := limit - h.MemWorkingMB
+	if cg < 0 {
+		cg = 0
+	}
+	return cg
 }
 
 // AdapterFits 报告 adapterPath 是否在后端 b 的 allowed roots 内，供
@@ -855,13 +876,7 @@ func (r *Router) score(b client.Backend, h client.Health, req Request) float64 {
 	if maxLoad <= 0 {
 		maxLoad = 1.0
 	}
-	host, cg := h.MemAvailMB, int64(0)
-	switch {
-	case h.MemHighMB > 0:
-		cg = h.MemHighMB - h.MemWorkingMB
-	case h.MemMaxMB > 0:
-		cg = h.MemMaxMB - h.MemWorkingMB
-	}
+	host, cg := h.MemAvailMB, cgroupHeadroom(h)
 	usable := int64(0)
 	if host > 0 {
 		usable = host - reserve

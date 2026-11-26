@@ -162,13 +162,30 @@ func printSchedStatus(policy sched.Policy, mgr *sched.Manager) {
 	if st.AffinityPath != "" {
 		fmt.Printf("affinity:    %s (%d 条)\n", st.AffinityPath, len(st.Affinities))
 	}
-	fmt.Printf("cgroup:      %s\n", cg.Path)
-	fmt.Printf("memory:      current=%dMB working=%dMB high=%dMB max=%dMB headroom=%dMB\n",
-		cg.CurrentMB, cg.WorkingMB, cg.HighMB, cg.MaxMB, st.HeadroomMB)
-	fmt.Printf("events:      high=%d max=%d oom_kill=%d\n", cg.HighEvents, cg.MaxEvents, cg.OOMKills)
-	fmt.Printf("pressure:    some10=%.2f%% full10=%.2f%%\n", cg.PressureSome10, cg.PressureFull10)
+	fmt.Printf("cgroup:      %s\n", orDash(cg.Path))
+	if !cg.Readable() {
+		// 读不到时整栏都不可信：显示 "-"，绝不显示 0MB（那会让人以为
+		// 这个 cgroup 一点内存都没用）。
+		fmt.Printf("memory:      current=- working=- high=- max=- headroom=%s（cgroup 读不到，headroom 按宿主内存）\n",
+			mbOrDash(st.HeadroomMB))
+		fmt.Printf("events:      high=- max=- oom_kill=-\n")
+		fmt.Printf("pressure:    some10=- full10=-\n")
+		fmt.Printf("cgroup note: %s\n", cg.Unknown)
+	} else {
+		if cg.Note != "" {
+			fmt.Printf("cgroup note: %s\n", cg.Note)
+		}
+		fmt.Printf("memory:      current=%dMB working=%dMB high=%s max=%s headroom=%s\n",
+			cg.CurrentMB, cg.WorkingMB, mbOrUnset(cg.HighMB), mbOrUnset(cg.MaxMB), mbOrDash(st.HeadroomMB))
+		fmt.Printf("events:      high=%d max=%d oom_kill=%d\n", cg.HighEvents, cg.MaxEvents, cg.OOMKills)
+		fmt.Printf("pressure:    some10=%.2f%% full10=%.2f%%\n", cg.PressureSome10, cg.PressureFull10)
+	}
 	fmt.Printf("host:        mem_avail=%dMB load1=%.2f cpu=%d\n", u.MemAvailMB, u.Load1, u.CPU)
-	fmt.Printf("local procs: agents=%d(%dMB) adapters=%d(%dMB)\n", u.CLICount, u.CLIMB, u.AdapterCount, u.AdapterMB)
+	fmt.Printf("local procs: agents=%d(%dMB) adapters=%d(%dMB) filter=%s\n",
+		u.CLICount, u.CLIMB, u.AdapterCount, u.AdapterMB, orDash(u.ScanFilter))
+	if u.ScanErr != "" {
+		fmt.Printf("procs note:  %s\n", u.ScanErr)
+	}
 	fmt.Printf("budget:      max_local_cli=%d reserve=%dMB safety=%dMB adapter_cap=memory-only (max_local_adapters=%d ignored)\n",
 		policy.Local.MaxLocalCLI, policy.Local.MemReserveMB, policy.Local.SafetyMB, policy.Local.MaxLocalAdapters)
 	fmt.Printf("agents:      ")
@@ -326,8 +343,9 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 	fmt.Printf("would be:   %s / %s\n", d.PredictedMode, d.PredictedBackend)
 	fmt.Printf("reason:     %s\n", strings.TrimPrefix(d.Reason, "observe: "))
 	fmt.Printf("wait:       %s\n", mgr.WaitFor(d))
-	fmt.Printf("local:      headroom=%dMB cli=%d adapters=%d working=%dMB\n",
-		d.LocalHeadroomMB, d.LocalCLICount, d.LocalAdapters, d.LocalWorkingMB)
+	fmt.Printf("local:      headroom=%s cli=%d adapters=%d working=%s\n",
+		mbOrDash(d.LocalHeadroomMB), d.LocalCLICount, d.LocalAdapters,
+		workingMBText(d.LocalWorkingMB, d.LocalWorkingKnown))
 	if len(d.Ordered) > 0 {
 		fmt.Printf("remote order: %v\n", d.Ordered)
 	}
@@ -342,9 +360,11 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 		}
 	}
 	for _, c := range cands {
-		fmt.Printf("backend %-12s ok=%v sessions=%d/%d mem_avail=%dMB working=%dMB high=%dMB max=%dMB load=%.2f cpu=%d can_%s=%v kind=%s\n",
-			c.Name, c.Healthy, c.Sessions, c.MaxSessions, c.MemAvailMB, c.MemWorkingMB,
-			c.MemHighMB, c.MemMaxMB, c.Load1, c.CPU, sched.Class(agent), c.CanAgent, orDash(c.Kind))
+		fmt.Printf("backend %-12s ok=%v sessions=%d/%d mem_avail=%dMB working=%s high=%s max=%s load=%.2f cpu=%d can_%s=%v kind=%s\n",
+			c.Name, c.Healthy, c.Sessions, c.MaxSessions, c.MemAvailMB,
+			workingMBText(c.MemWorkingMB, c.CgroupKnown),
+			cgroupLimitText(c.MemHighMB, c.CgroupKnown), cgroupLimitText(c.MemMaxMB, c.CgroupKnown),
+			c.Load1, c.CPU, sched.Class(agent), c.CanAgent, orDash(c.Kind))
 		if c.IsColab() {
 			adm := mgr.ColabAdmission(c, time.Now())
 			fmt.Printf("        colab runtime=%s id=%s lease=%s expires=%s remaining=%s admit=%v reason=%s\n",
@@ -443,6 +463,42 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// mbOrDash 把余量数字渲染成显示串：-1 表示"未知/没有约束"，显示 "-"，
+// 不能显示成 -1MB 或 0MB。
+func mbOrDash(mb int64) string {
+	if mb < 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%dMB", mb)
+}
+
+// mbOrUnset 渲染 cgroup 的 high/max：0 表示内核里是 "max"（未设上限），
+// 显示 "max" 而不是 "0MB"，避免被读成"上限为 0"。
+func mbOrUnset(mb int64) string {
+	if mb <= 0 {
+		return "max"
+	}
+	return fmt.Sprintf("%dMB", mb)
+}
+
+// workingMBText 渲染 cgroup 工作集。known=false 表示读不到（执行端 cgroup
+// 解析失败/旧执行端不报），显示 "-" 而不是 0MB。
+func workingMBText(mb int64, known bool) string {
+	if !known {
+		return "-"
+	}
+	return fmt.Sprintf("%dMB", mb)
+}
+
+// cgroupLimitText 渲染执行端的 high/max。读不到显示 "-"；读到但为 0
+// 表示内核里是 "max"（执行端没设限），显示 "max" 而不是 "0MB"。
+func cgroupLimitText(mb int64, known bool) string {
+	if !known {
+		return "-"
+	}
+	return mbOrUnset(mb)
 }
 
 func firstNonEmpty(vals ...string) string {

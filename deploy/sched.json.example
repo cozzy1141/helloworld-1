@@ -1,7 +1,7 @@
 {
   "mode": "observe",
   "local": {
-    "cgroup": "system.slice/codeg.service",
+    "cgroup": "",
     "mem_reserve_mb": 300,
     "safety_mb": 200,
     "max_local_cli": 1,

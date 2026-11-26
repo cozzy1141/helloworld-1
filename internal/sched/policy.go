@@ -36,8 +36,11 @@ type AgentPolicy struct {
 
 // LocalPolicy 是控制面本机的预算。
 type LocalPolicy struct {
-	// CgroupPath 留空时读 /proc/self/cgroup。必须指向 codeg.service，
-	// 因为 shim/adapter/CLI 都在这个 cgroup 里。
+	// CgroupPath 是可选覆盖：留空（推荐）时按 /proc/self/cgroup + mountinfo
+	// 动态解析当前进程所属的 cgroup。**不要写死 scope id**——systemd 的
+	// codeg.service 或 docker 的 docker-<id>.scope 会随重启变化，写死会指向
+	// 一个不存在的路径，读出来是全 0 的假象（2026-11-26 事故）。
+	// 显式给出的路径不存在时也自动回退到动态解析，并在 sched status 里提示。
 	CgroupPath string `json:"cgroup"`
 	// MemReserveMB 是留给 codeg/web/OS 的余量；从 MemAvailable 里扣。
 	MemReserveMB int64 `json:"mem_reserve_mb"`

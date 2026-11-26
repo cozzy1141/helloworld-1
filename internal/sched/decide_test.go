@@ -20,6 +20,7 @@ func testPolicy() Policy {
 
 func testUsage(headroom, working, cli, adapters int64) LocalUsage {
 	return LocalUsage{
+		// Unknown 为空 => 视为"读到了 cgroup"，High = working+headroom 才是有效约束。
 		Cgroup:       sysprobe.CgroupStats{WorkingMB: working, HighMB: working + headroom},
 		MemAvailMB:   0, // 0 = 不参与，只测 cgroup
 		CPU:          2,
@@ -40,10 +41,13 @@ func testCandidate(name string, memAvail, memHigh, memWorking int64) Candidate {
 		MemAvailMB:   memAvail,
 		MemHighMB:    memHigh,
 		MemWorkingMB: memWorking,
-		CPU:          2,
-		Load1:        0.2,
-		Sessions:     1,
-		MaxSessions:  6,
+		// 明确给出数字的用例都视作"执行端读到了 cgroup"；只有
+		// CgroupKnown=false 才表示读不到、跳过 cgroup 闸。
+		CgroupKnown: true,
+		CPU:         2,
+		Load1:       0.2,
+		Sessions:    1,
+		MaxSessions: 6,
 	}
 }
 

@@ -241,9 +241,13 @@ type Health struct {
 	PiSessionDir string `json:"pi_session_dir,omitempty"`
 
 	// —— 资源水位（新执行端才报；旧执行端为零，路由自动退回槽位口径）——
-	FreeSessions   int     `json:"free_sessions,omitempty"`
-	MemTotalMB     int64   `json:"mem_total_mb,omitempty"`
-	MemAvailMB     int64   `json:"mem_avail_mb,omitempty"`
+	FreeSessions int   `json:"free_sessions,omitempty"`
+	MemTotalMB   int64 `json:"mem_total_mb,omitempty"`
+	MemAvailMB   int64 `json:"mem_avail_mb,omitempty"`
+	// CgroupReadable 是新执行端才报的显式标志。nil（旧执行端不报）时保持
+	// "有数字就当可用"的旧口径；非 nil 且为 false 时 MemWorkingMB/High/Max
+	// 都不可信，展示写 "-"，准入只看 MemAvailMB。
+	CgroupReadable *bool   `json:"cgroup_readable,omitempty"`
 	MemWorkingMB   int64   `json:"mem_working_mb,omitempty"`
 	MemHighMB      int64   `json:"mem_high_mb,omitempty"`
 	MemMaxMB       int64   `json:"mem_max_mb,omitempty"`

@@ -19,17 +19,20 @@ const (
 
 // Candidate 是一个执行端候选（由 shim 从 router 的 health 构造）。
 type Candidate struct {
-	Name           string
-	Healthy        bool
-	Saturated      bool
-	Priority       int
-	CanSession     bool
-	CanAgent       bool // 该后端是否具备运行本 agent 的条件（如 claude 二进制/MCP 模式）
-	MemTotalMB     int64
-	MemAvailMB     int64
-	MemWorkingMB   int64
-	MemHighMB      int64
-	MemMaxMB       int64
+	Name         string
+	Healthy      bool
+	Saturated    bool
+	Priority     int
+	CanSession   bool
+	CanAgent     bool // 该后端是否具备运行本 agent 的条件（如 claude 二进制/MCP 模式）
+	MemTotalMB   int64
+	MemAvailMB   int64
+	MemWorkingMB int64
+	MemHighMB    int64
+	MemMaxMB     int64
+	// CgroupKnown 表示执行端真的读到了自己的 cgroup。false 时 MemWorkingMB
+	// 等数字不可信（旧执行端不报或容器内解析失败），展示要写 "-"。
+	CgroupKnown    bool
 	Load1          float64
 	CPU            int
 	Sessions       int64
@@ -94,6 +97,9 @@ type Decision struct {
 	LocalCLICount   int
 	LocalAdapters   int
 	LocalWorkingMB  int64
+	// LocalWorkingKnown 表示 LocalWorkingMB 是实测还是读不到。读不到时
+	// 展示要写 "-"，不能把"没读到"显示成 0MB。
+	LocalWorkingKnown bool
 	// ForgetAffinity 表示本次决策认定持久 affinity 已失效（后端退役、
 	// 不具备运行该 agent 的能力、或用户 pin 到本地），调用方应删除记录。
 	ForgetAffinity bool
@@ -332,10 +338,11 @@ func newDecideState(m *Manager, lf *leasesFile, req Request, usage LocalUsage, a
 		cliCount: cliCount, adapterCount: adapterCount, headroom: headroom,
 	}
 	s.d = Decision{
-		LocalHeadroomMB: headroom,
-		LocalCLICount:   cliCount,
-		LocalAdapters:   adapterCount,
-		LocalWorkingMB:  usage.Cgroup.WorkingMB,
+		LocalHeadroomMB:   headroom,
+		LocalCLICount:     cliCount,
+		LocalAdapters:     adapterCount,
+		LocalWorkingMB:    usage.Cgroup.WorkingMB,
+		LocalWorkingKnown: usage.Cgroup.Readable(),
 	}
 
 	s.pressureHigh = pol.Local.PressureFullLimit > 0 &&
@@ -752,13 +759,20 @@ func countLiveLocalLeasesFor(lf *leasesFile, cls string) int {
 // 判据是 cgroup 硬上限而不是 high 水位：high 只让内核节流（慢），
 // 越过 max 才真的会 OOM 杀进程。没有硬上限时退回宿主可用内存判断；
 // 两个数都拿不到就保守拒绝，交回原有排队/失败路径。
+//
+// 2026-11-26 修复：cgroup 读不到时 MaxMB 是假的 0，以前会落到 MemAvailable
+// 分支——那本身不算错，但必须显式写出来，且不能让"读不到"被误读成
+// "没有上限"。这里用 Readable() 区分：读不到就只用宿主内存这一条账。
 func pinLocalOverflowAllowed(pol Policy, usage LocalUsage, localCost int64) bool {
 	if pol.Local.PinOverflowMax != nil && !*pol.Local.PinOverflowMax {
 		return false
 	}
-	if max := usage.Cgroup.MaxMB; max > 0 {
-		return usage.Cgroup.CurrentMB+localCost <= max
+	if usage.Cgroup.Readable() {
+		if max := usage.Cgroup.MaxMB; max > 0 {
+			return usage.Cgroup.CurrentMB+localCost <= max
+		}
 	}
+	// cgroup 没有硬上限（或读不到）：退回宿主可用内存。拿不到就拒绝。
 	if usage.MemAvailMB <= 0 {
 		return false
 	}
@@ -806,6 +820,12 @@ func remoteFits(c Candidate, estMB int64, pol Policy) bool {
 
 func candidateHeadrooms(c Candidate) (host, cg int64) {
 	host = c.MemAvailMB
+	// 执行端没读到自己的 cgroup 时，mem_working_mb 是不可信的 0；此时
+	// 用 high/max 减它会把余量算成"满额"，等于把"未知"当成"无约束"。
+	// 返回 -1 让 remoteFits 跳过 cgroup 那道闸，只按宿主 MemAvailable 判。
+	if !c.CgroupKnown {
+		return host, -1
+	}
 	switch {
 	case c.MemHighMB > 0:
 		cg = c.MemHighMB - c.MemWorkingMB

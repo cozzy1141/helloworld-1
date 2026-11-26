@@ -24,10 +24,17 @@ type LocalUsage struct {
 	// 各自一个」：全局总数会让一个 pi 会话把 claude 的名额吃掉，于是 pin:local
 	// 的 claude 会话永远排不上，最后以 code=1 死掉（ACP 只看到进程退出）。
 	CLIByAgent map[string]int
+	// ScanFilter 记录 scanProcs 用的过滤口径：cgroup 路径，或"全机"。
+	// 排障时要能区分"cgroup 里确实没有 agent"和"过滤口径把进程筛掉了"。
+	ScanFilter string
 	ScanErr    string
 }
 
-// SnapshotLocal 采集本机账本。cgroupPath 为空时用当前进程的 cgroup。
+// SnapshotLocal 采集本机账本。cgroupPath 为空时自动解析当前进程的 cgroup。
+//
+// 这里不再用 "Path == \"\"" 判断"没解析出来"：根 cgroup 的 Path 是 "/"，
+// 是否读到由 Cgroup.Readable() 决定。读不到时 scanProcs 退回全机计数，
+// 准入退回宿主内存（见 HeadroomMB），两条路都不把"未知"当成"0"。
 func SnapshotLocal(cgroupPath string) LocalUsage {
 	u := LocalUsage{
 		Cgroup:     sysprobe.ReadCgroup(cgroupPath),
@@ -35,15 +42,16 @@ func SnapshotLocal(cgroupPath string) LocalUsage {
 		Load1:      sysprobe.Load1(),
 		CPU:        runtime.NumCPU(),
 	}
-	if u.Cgroup.Path == "" && cgroupPath == "" {
-		u.Cgroup.Path = sysprobe.SelfCgroupPath()
-	}
-	scanProcs(&u, u.Cgroup.Path)
+	scanProcs(&u, u.Cgroup)
 	return u
 }
 
 // HeadroomMB 返回本机还能安全使用的内存：
 // min(cgroup 到 high 的余量, MemAvailable - 调用方传入的 reserve)。
+//
+// cgroup 读不到或没有设置 high/max 时 cg < 0，只用宿主 MemAvailable；
+// 反过来宿主读不到时用 cgroup。两者都拿不到返回 -1（未知），调用方必须
+// 把它当成"不能确认有余量"，而不是"没有约束、随便放行"。
 func (u LocalUsage) HeadroomMB(reserveMB int64) int64 {
 	cg := u.Cgroup.HeadroomMB()
 	host := int64(-1)
@@ -67,20 +75,40 @@ func (u LocalUsage) HeadroomMB(reserveMB int64) int64 {
 
 // scanProcs 统计同一 cgroup 里的 adapter 与 CLI。
 // 这是“本地名额”的兜底：非 bridge 启动的 agent 也会被看见。
-func scanProcs(u *LocalUsage, cgroupPath string) {
+//
+// 过滤口径（2026-11-26 修复）：
+//   - cgroup 读到了：只数同一 cgroup 的进程。
+//   - cgroup 读不到（Unknown）：退回全机计数，并在 ScanErr 里注明。
+//     绝不能因为"读不到 cgroup"就把所有进程筛掉——那会显示 adapters=0，
+//     让 MaxLocalCLI 的门多放一个会话进来（当时 1 个 acp-remote 在跑却
+//     显示 0）。
+//
+// 根 cgroup（"/"）与普通 cgroup 用同一个归一函数比较，避免 "/" vs ""
+// 的口径错位。
+func scanProcs(u *LocalUsage, cg sysprobe.CgroupStats) {
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
 		u.ScanErr = err.Error()
 		return
+	}
+	filter := ""
+	allProcs := false
+	if cg.Readable() {
+		filter = sysprobe.NormalizeCgroupPath(cg.Path)
+		u.ScanFilter = filter
+	} else {
+		allProcs = true
+		u.ScanFilter = "全机（cgroup 未知：" + cg.Unknown + "）"
+		u.ScanErr = "cgroup 读不到，进程计数退回全机口径：" + cg.Unknown
 	}
 	for _, e := range ents {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 0 {
 			continue
 		}
-		if cgroupPath != "" {
-			cg, err := procCgroupPath(pid)
-			if err != nil || cg != cgroupPath {
+		if !allProcs {
+			got, err := procCgroupPath(pid)
+			if err != nil || sysprobe.NormalizeCgroupPath(got) != filter {
 				continue
 			}
 		}
