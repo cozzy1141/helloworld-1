@@ -260,6 +260,51 @@ class RcloneClientConsistencyTest(_AppCase):
         self.assertEqual(json.loads(cp["gdrive"]["token"])["access_token"], "fresh-access")
 
 
+    def test_drive_oauth_state_survives_restart(self):
+        """start 后 state 落盘；内存清空（模拟重启）后 load 能恢复，finish 仍能走通。"""
+        self.login()
+        code, started = self.req("POST", "/api/drive/oauth/start", {})
+        self.assertEqual(code, 200, started)
+        state = started["state"]
+        # state 已落盘，且文件 0600
+        p = self.base / "oauth-states.json"
+        self.assertTrue(p.exists(), "oauth-states.json not written")
+        self.assertEqual(oct(p.stat().st_mode & 0o777), "0o600")
+        saved = json.loads(p.read_text())
+        self.assertIn(state, saved.get("drive", {}))
+        # 模拟重启：清空内存，再 load
+        self.app._drive_oauth_states.clear()
+        self.app._oauth_states_load()
+        self.assertIn(state, self.app._drive_oauth_states)
+
+        class _Creds:
+            token = "fresh-access"
+            refresh_token = "fresh-refresh"
+            expiry = datetime.now(UTC) + timedelta(hours=1)
+
+        class _Flow:
+            credentials = _Creds()
+
+            def __init__(self) -> None:
+                self.redirect_uri = ""
+
+            @classmethod
+            def from_client_config(cls, config, scopes):
+                return cls()
+
+            def fetch_token(self, authorization_response=None, code_verifier=None):
+                return None
+
+        self.app._drive_userinfo_fn = lambda token: "fresh@example.com"
+        with mock.patch("google_auth_oauthlib.flow.InstalledAppFlow", _Flow):
+            code, finished = self.req(
+                "POST",
+                "/api/drive/oauth/finish",
+                {"redirect_url": f"http://localhost:8765/?code=x&state={state}"},
+            )
+        self.assertEqual(code, 200, finished)
+
+
 class OneDriveTest(_AppCase):
     def test_remote_sections_are_generated_alongside_drive(self):
         self.seed_drive("d1")

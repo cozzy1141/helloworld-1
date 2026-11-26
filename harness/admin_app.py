@@ -113,6 +113,8 @@ DRIVE_OAUTH_ENTRY = "drive/oauth"
 DRIVE_CRYPT_ENTRY = "drive/crypt"
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 DRIVE_REDIRECT_URI = "http://localhost:8765/"
+#: OAuth 授权 state 在磁盘上的存活时间（秒）；超过则视为过期丢弃。
+OAUTH_STATE_TTL_S = 600
 # 授权默认走 rclone 官方客户端；其 client_secret 留在 rclone 内部，仓库/vault 都不存。
 # rclone 官方已宣布共享 client_id 在 2026 年内退役，长期要换成自己的 GCP 项目。
 RCLONE_DRIVE_CLIENT_ID = vault_backup.RCLONE_OFFICIAL_CLIENT_ID
@@ -370,6 +372,7 @@ class App:
         self._oauth_states: dict[str, dict[str, Any]] = {}
         self._drive_oauth_states: dict[str, dict[str, Any]] = {}
         self._onedrive_oauth_states: dict[str, dict[str, Any]] = {}
+        self._oauth_states_load()
         self._login_fails: dict[str, list[float]] = {}
         self._dl_hits: dict[str, list[float]] = {}
         self._bridge_cache: tuple[str, int, int, bytes] | None = None
@@ -1286,6 +1289,66 @@ class App:
                 self._drive_refresh_snapshots()
         return result
 
+    def _oauth_states_path(self) -> "Path":
+        """OAuth state 持久化文件（0600），放在 state 目录（log_dir 的父目录）。"""
+        return Path(self.log_dir).parent / "oauth-states.json"
+
+    def _oauth_states_load(self) -> None:
+        """启动时从磁盘恢复未过期的 OAuth state；损坏或过期则丢弃。"""
+        try:
+            raw = self._oauth_states_path().read_text()
+            data = json.loads(raw) if raw.strip() else {}
+        except (OSError, ValueError):
+            return
+        now = time.time()
+        for kind, attr in (
+            ("oauth", "_oauth_states"),
+            ("drive", "_drive_oauth_states"),
+            ("onedrive", "_onedrive_oauth_states"),
+        ):
+            saved = data.get(kind) or {}
+            keep = {
+                k: v
+                for k, v in saved.items()
+                if isinstance(v, dict) and now - float(v.get("created", 0) or 0) < OAUTH_STATE_TTL_S
+            }
+            if keep:
+                getattr(self, attr).update(keep)
+
+    def _oauth_states_save(self) -> None:
+        """把三类 OAuth state 写盘（0600）；写失败不阻塞授权流程。"""
+        try:
+            p = self._oauth_states_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "oauth": self._oauth_states,
+                "drive": self._drive_oauth_states,
+                "onedrive": self._onedrive_oauth_states,
+            }
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, p)
+        except OSError:
+            pass
+
+    def _oauth_states_pop(self, kind: str, state: str) -> dict[str, Any] | None:
+        """先从内存取，取不到再从磁盘恢复一次（覆盖容器重启丢 state 的情况）。"""
+        attr = {
+            "oauth": "_oauth_states",
+            "drive": "_drive_oauth_states",
+            "onedrive": "_onedrive_oauth_states",
+        }[kind]
+        with self._lock:
+            info = getattr(self, attr).pop(state, None)
+        if info is None:
+            self._oauth_states_load()
+            with self._lock:
+                info = getattr(self, attr).pop(state, None)
+            if info is not None:
+                self._oauth_states_save()
+        return info
+
     @staticmethod
     def _drive_client_config(client_id: str, client_secret: str, redirect_uri: str) -> dict:
         # 空 secret 也要留 key：google_auth_oauthlib 会直接下标取它。官方 client
@@ -1347,6 +1410,7 @@ class App:
                 "slug": (slug or "").strip(),
                 "created": time.time(),
             }
+        self._oauth_states_save()
         return {"auth_url": url, "state": state}
 
     def drive_oauth_finish(
@@ -1365,8 +1429,7 @@ class App:
 
         qs = parse_qs(urlparse(redirect_url or "").query)
         state = (qs.get("state") or [""])[0]
-        with self._lock:
-            info = self._drive_oauth_states.pop(state, None)
+        info = self._oauth_states_pop("drive", state)
         if not info:
             raise ValueError("state 不匹配或已过期，请重新发起授权")
         if "code=" not in (redirect_url or ""):
@@ -1615,6 +1678,7 @@ class App:
                 "slug": (slug or "").strip(),
                 "created": time.time(),
             }
+        self._oauth_states_save()
         return {"mode": "browser", "auth_url": url, "state": state}
 
     def onedrive_oauth_finish(
@@ -1640,8 +1704,7 @@ class App:
             from urllib.parse import parse_qs, urlparse
 
             state = (parse_qs(urlparse(redirect_url).query).get("state") or [""])[0]
-            with self._lock:
-                info = self._onedrive_oauth_states.pop(state, None)
+            info = self._oauth_states_pop("onedrive", state)
             if not info:
                 raise ValueError("state 不匹配或已过期，请重新发起授权")
             if "code=" not in redirect_url:
