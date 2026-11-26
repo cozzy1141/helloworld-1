@@ -43,7 +43,7 @@ func init() {
 		},
 		// CodeBuddy 要求 Node ≥ 18.20（package engines 未强制，但运行需要）。
 		NeedsNode:   ">=18.20.0",
-		AdapterPath: "/work/codebuddy",
+		AdapterPath: "/work/codebuddy/node_modules/.bin/codebuddy",
 		// 位置参数放末尾：acp-remote 用 flag 解析，遇首个非 flag 即停，
 		// 之后的都当 adapter 参数（opencode 已踩过同样的坑）。
 		ACPArgs: []string{"--acp", "--model", codebuddyModel, "--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"},
