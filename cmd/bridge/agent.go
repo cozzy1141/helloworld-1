@@ -12,6 +12,7 @@ package main
 //	                                        守卫活会话后注销，spec 归档不删除
 //	bridge agent status <id>                单个 agent 的全量状态
 //	bridge agent reconcile                  常驻 agent 的 spec 与注册表对账
+//	bridge agent create <id> [flags]          自动创建：探环境→装 adapter→配认证→渲染 spec→注册→冒烟→登记（P0）
 //
 // 两条安全线：
 //   - unload 必须先确认没有活会话。acp_list_connections 会漏报，因此再用
@@ -36,9 +37,14 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/stickland1101/bridge/internal/agents"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/sched"
 )
+
+// agentUsage 是 bridge agent 子命令的用法说明：通用层热装载
+// （list/load/unload/status/reconcile）+ P0 自动创建（create）。
+const agentUsage = "用法: bridge agent create <id> [flags]|list|load <id>|unload [--drain] [--purge] <id>|status <id>|reconcile [-manifest PATH] [-config PATH] [-backend NAME] [-force] [-no-smoke] [-skip-remote-check] [-stale-after 15m] [-drain-timeout 30m] [-json]"
 
 // remoteAgentEntry 是 remote-agents.yaml 里的一条。
 type remoteAgentEntry struct {
@@ -466,10 +472,16 @@ func (d *agentDeps) isEnabled(ctx context.Context, id string) (bool, bool, error
 
 // cmdAgent 解析并分派 bridge agent。
 func cmdAgent(args []string) {
-	const usage = "用法: bridge agent list|load <id>|unload [--drain] [--purge] <id>|status <id>|reconcile [-manifest PATH] [-config PATH] [-backend NAME] [-force] [-no-smoke] [-skip-remote-check] [-stale-after 15m] [-drain-timeout 30m] [-json]"
+	const usage = agentUsage
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
+	}
+	// create 由 P0 的自动创建流水线处理：id 紧跟 create、其后才是 flag
+	// （与通用层的 flag 解析约定不同，必须在通用解析之前分派）。
+	if args[0] == "create" {
+		cmdAgentCreate(args[1:])
+		return
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("agent "+sub, flag.ExitOnError)
@@ -1221,5 +1233,85 @@ func defaultPurgeRemote(cfgPath, backend string) func(context.Context, string) e
 			return fmt.Errorf("rm -rf %s 退出码 %d", adapter, code)
 		}
 		return nil
+	}
+}
+
+// cmdAgentCreate 执行自动创建流水线。
+//
+// 参数约定与 executor/session 一致：子命令之后第一个 token 是 agent id，
+// 其余是 flag（`bridge agent create codebuddy-remote -dry-run`）。
+// 不能用 "parse 全部再取 fs.Arg(0)"：Go flag 遇首个非 flag 即停，
+// id 之后的 flag 会被静默吞掉（曾导致 -dry-run 失效、误注册到真实 codeg）。
+func cmdAgentCreate(args []string) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		fmt.Fprintln(os.Stderr, "用法: bridge agent create <id> [flags]（id 必须紧跟 create）")
+		os.Exit(2)
+	}
+	id := args[0]
+	fs := flag.NewFlagSet("agent create", flag.ExitOnError)
+	resident := fs.Bool("resident", false, "登记为常驻（默认按需）")
+	skipRegister := fs.Bool("skip-register", false, "只渲染 spec，不注册")
+	dryRun := fs.Bool("dry-run", false, "只探测与打印计划，不安装/不注册/不写盘")
+	apiKey := fs.String("api-key", "", "直接提供网关 key（否则读环境或 env 文件）")
+	prefix := fs.String("prefix", "", "隔离安装前缀")
+	manifest := fs.String("manifest", "", "manifest 路径")
+	timeout := fs.Duration("timeout", 8*time.Minute, "整体超时")
+	fs.Parse(args[1:])
+
+	if _, err := agents.MustGet(id); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(2)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+
+	opts := agents.CreateOptions{
+		Prefix:       *prefix,
+		AuthKey:      *apiKey,
+		SkipRegister: *skipRegister,
+		DryRun:       *dryRun,
+		Resident:     *resident,
+		ManifestPath: *manifest,
+		Logf:         func(format string, a ...any) { fmt.Printf("  "+format+"\n", a...) },
+	}
+
+	// 注册后端：dry-run / skip-register 不需要 codeg；需要时再发现（发现不了就报错）。
+	if !*dryRun && !*skipRegister {
+		reg, err := agents.DiscoverCodeg("/proc")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "无法连接本地 codeg API（:3080 服务 token）：%v\n", err)
+			fmt.Fprintln(os.Stderr, "提示：注册步骤需要 codeg-server 在本机运行；离线只想验证到 spec 可用 -skip-register。")
+			os.Exit(1)
+		}
+		opts.Registrar = reg
+	}
+
+	fmt.Printf("bridge agent create %s\n", id)
+	res, err := agents.Create(ctx, id, opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "\n创建失败: %v\n", err)
+		os.Exit(1)
+	}
+
+	// 摘要。
+	fmt.Printf("\n完成：\n")
+	fmt.Printf("  adapter   : %s\n", res.Installed)
+	if res.NodeVer != "" {
+		fmt.Printf("  node      : %s\n", res.NodeVer)
+	}
+	fmt.Printf("  spec      : %s\n", res.SpecPath)
+	if res.Registered {
+		fmt.Printf("  注册      : 已注册（已在 acp_list_custom_agents 核对）\n")
+	} else {
+		fmt.Printf("  注册      : 跳过\n")
+	}
+	if res.Smoke.OK {
+		fmt.Printf("  冒烟      : 通过（tool_calls=%d, stop=%s）\n", res.Smoke.ToolCalls, res.Smoke.StopReason)
+	} else if res.Manifest != "" {
+		fmt.Printf("  冒烟      : —\n")
+	}
+	if res.Manifest != "" {
+		fmt.Printf("  manifest  : %s\n", res.Manifest)
 	}
 }

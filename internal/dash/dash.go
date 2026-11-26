@@ -79,6 +79,8 @@ type Viewer struct {
 	RelayOn bool `json:"relay_on"`
 	// SettingsOn 表示服务端配置了分流/后端配置文件：可以展示设置页。
 	SettingsOn bool `json:"settings_on"`
+	// AgentsOn 表示服务端配置了 remote agent 相关路径：可以展示 Agents 页。
+	AgentsOn bool `json:"agents_on"`
 }
 
 // Snapshot 是一次完整采集的结果。
@@ -193,6 +195,15 @@ type Config struct {
 
 	// Placement 是会话放置规则存储（可为 nil，表示面板不提供拖拽放置）。
 	Placement *placement.Store
+
+	// AgentsOn 表示启用 Agents 视图（remote agent 驱动管理）。
+	AgentsOn bool
+	// AgentsManifestPath 是 remote-agents.yaml（期望态）。
+	AgentsManifestPath string
+	// AgentOpsPath 是意向队列 agent-ops.jsonl（面板只写不消费）。
+	AgentOpsPath string
+	// AgentStatusPath 是 reconcile/status 写回的状态文件（面板只读）。
+	AgentStatusPath string
 }
 
 // Collector 定时采集并保留环形历史。
@@ -568,6 +579,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handlePlacement(w, r)
 		case strings.HasSuffix(p, "/api/settings"):
 			c.handleSettings(w, r)
+		case strings.HasSuffix(p, "/api/agents"):
+			c.handleAgents(w, r)
 		case strings.HasSuffix(p, "/api/failures"):
 			c.handleFailures(w, r)
 		case strings.HasSuffix(p, "/api/tasks"):
@@ -658,6 +671,7 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 	v.PlacementOn = c.cfg.Placement != nil
 	v.RelayOn = c.cfg.RelayControlPath != "" || c.cfg.RelayStatusPath != ""
 	v.SettingsOn = c.cfg.SchedPolicyPath != "" || c.cfg.BackendsPath != ""
+	v.AgentsOn = c.agentsEnabled()
 	return v
 }
 
