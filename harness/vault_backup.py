@@ -906,20 +906,6 @@ def set_drive_primary(vault: Vault, slug: str) -> None:
     vault.put(DRIVE_PRIMARY_ENTRY, {"slug": slug}, {"source": "admin"})
 
 
-def _account_slug_for(vault: Vault, account: str) -> str:
-    """为账号挑 slug：邮箱 local 清洗优先，冲突时加数字后缀；空账号落遗留 slug。"""
-    base = drive_slug_from_email(account) or LEGACY_DEFAULT_SLUG
-    taken = set(drive_account_slugs(vault))
-    if base not in taken:
-        return base
-    # 同一邮箱重复授权视为同一账号（覆盖）；只有 slug 撞车但邮箱不同才加后缀，
-    # 这里拿不到邮箱差异，为避免把别家的数据改写，统一加后缀。
-    idx = 2
-    while f"{base}-{idx}" in taken:
-        idx += 1
-    return f"{base}-{idx}"
-
-
 def migrate_drive_oauth(vault: Vault) -> str | None:
     """把遗留单账号 `drive/oauth` 迁移成 `drive/oauth/<slug>`，返回迁到的 slug。
 
