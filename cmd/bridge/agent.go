@@ -36,6 +36,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/stickland1101/bridge/internal/agents"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/sched"
 )
@@ -466,12 +467,18 @@ func (d *agentDeps) isEnabled(ctx context.Context, id string) (bool, bool, error
 
 // cmdAgent 解析并分派 bridge agent。
 func cmdAgent(args []string) {
-	const usage = "用法: bridge agent list|load <id>|unload [--drain] [--purge] <id>|status <id>|reconcile [-manifest PATH] [-config PATH] [-backend NAME] [-force] [-no-smoke] [-skip-remote-check] [-stale-after 15m] [-drain-timeout 30m] [-json]"
+	const usage = "用法: bridge agent create <id> | list|load <id>|unload [--drain] [--purge] <id>|status <id>|reconcile [-manifest PATH] [-config PATH] [-backend NAME] [-force] [-no-smoke] [-skip-remote-check] [-stale-after 15m] [-drain-timeout 30m] [-json]"
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
 	sub := args[0]
+	// create 走独立的 flag 集合（-resident/-dry-run/-api-key/-prefix/...），
+	// 必须在通用 flagset 之前分派，否则 create 的 flag 会被误解析。
+	if sub == "create" {
+		cmdAgentCreate(args[1:])
+		return
+	}
 	fs := flag.NewFlagSet("agent "+sub, flag.ExitOnError)
 	manifestPath := fs.String("manifest", "", "清单路径（默认 ~/.config/bridge/remote-agents.yaml）")
 	cfgPath := fs.String("config", "", "后端配置文件")
@@ -1201,7 +1208,84 @@ func defaultRemoteCheck(cfgPath, backend string, now func() time.Time) func(cont
 	}
 }
 
-// defaultPurgeRemote 删除执行端的 /work/<adapter>；只允许 /work/ 下的路径。
+// ---------------- create（自动创建流水线） ----------------
+
+// cmdAgentCreate 执行自动创建流水线：
+// 探环境→装 adapter→配认证→渲染 spec→注册→冒烟→登记。
+//
+// 参数约定：子命令之后第一个 token 是 agent id，其余是 flag
+// （`bridge agent create codex-remote -dry-run`）。不能先 parse 再取 Arg(0)：
+// Go flag 遇首个非 flag 即停，id 之后的 flag 会被静默吞掉。
+func cmdAgentCreate(args []string) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		fmt.Fprintln(os.Stderr, "用法: bridge agent create <id> [flags]（id 必须紧跟 create）")
+		os.Exit(2)
+	}
+	id := args[0]
+	fs := flag.NewFlagSet("agent create", flag.ExitOnError)
+	resident := fs.Bool("resident", false, "登记为常驻（默认按需）")
+	skipRegister := fs.Bool("skip-register", false, "只渲染 spec，不注册")
+	dryRun := fs.Bool("dry-run", false, "只探测与打印计划，不安装/不注册/不写盘")
+	apiKey := fs.String("api-key", "", "直接提供网关 key（否则读环境或 env 文件）")
+	prefix := fs.String("prefix", "", "隔离安装前缀（默认 ~/.local/share/bridge/agents/<id>）")
+	manifest := fs.String("manifest", "", "manifest 路径")
+	timeout := fs.Duration("timeout", 8*time.Minute, "整体超时")
+	fs.Parse(args[1:])
+
+	if _, err := agents.MustGet(id); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(2)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+
+	opts := agents.CreateOptions{
+		Prefix:       *prefix,
+		AuthKey:      *apiKey,
+		SkipRegister: *skipRegister,
+		DryRun:       *dryRun,
+		Resident:     *resident,
+		ManifestPath: *manifest,
+		Logf:         func(format string, a ...any) { fmt.Printf("  "+format+"\n", a...) },
+	}
+
+	// 注册后端：dry-run / skip-register 不需要 codeg；需要时再发现（发现不了就报错）。
+	if !*dryRun && !*skipRegister {
+		reg, err := agents.DiscoverCodeg("/proc")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "无法连接本地 codeg API（:3080 服务 token）：%v\n", err)
+			fmt.Fprintln(os.Stderr, "提示：注册步骤需要 codeg-server 在本机运行；离线只想验证到 spec 可用 -skip-register。")
+			os.Exit(1)
+		}
+		opts.Registrar = reg
+	}
+
+	fmt.Printf("bridge agent create %s\n", id)
+	res, err := agents.Create(ctx, id, opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "\n创建失败: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("\n完成：\n")
+	fmt.Printf("  adapter   : %s\n", res.Installed)
+	if res.NodeVer != "" {
+		fmt.Printf("  node      : %s\n", res.NodeVer)
+	}
+	fmt.Printf("  spec      : %s\n", res.SpecPath)
+	if res.Registered {
+		fmt.Printf("  注册      : 已注册（已在 acp_list_custom_agents 核对）\n")
+	} else {
+		fmt.Printf("  注册      : 跳过\n")
+	}
+	if res.Smoke.OK {
+		fmt.Printf("  冒烟      : 通过（tool_calls=%d, stop=%s）\n", res.Smoke.ToolCalls, res.Smoke.StopReason)
+	}
+	if res.Manifest != "" {
+		fmt.Printf("  manifest  : %s\n", res.Manifest)
+	}
+}
 func defaultPurgeRemote(cfgPath, backend string) func(context.Context, string) error {
 	return func(ctx context.Context, adapter string) error {
 		adapter = strings.TrimSpace(adapter)

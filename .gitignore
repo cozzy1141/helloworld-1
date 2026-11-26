@@ -31,3 +31,6 @@ __pycache__/
 *.bak-*
 /cmd/probe-tmp/
 /.recover/
+
+# P1 Codex 落地临时材料（控制面 prompt 副本/探针），不入库
+/.codex-landing/
