@@ -156,6 +156,8 @@ CMD ["serve"]
 #   docker build --target control -t bridge-control:local -f deploy/docker/Dockerfile .
 # 与 relay/executor 两个 target 的区别：
 # - 多了 python3（codeg-mcp-relay、claude-transcript-sync 都是 Python 脚本）、
+#   nodejs + npm（bridge agent create 要 npm install 驱动，如 command-code 要求 Node >=22；
+#   alpine:3.22 自带 node 22.23.5，满足要求）、
 #   rsync + openssh-client + autossh（transcript-sync / tunnel 要用）、
 #   bash + curl + procps（健康检查与 entrypoint 脚本要用）；
 # - 不带 systemd：每个 service 本身就是单进程，信号由 PID 1 直接处理；
@@ -170,7 +172,7 @@ LABEL org.opencontainers.image.title="bridge-control" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.description="bridge control-plane glue: relay, dash, mcp-relay, tunnel, transcript-sync"
 
-RUN apk add --no-cache ca-certificates tzdata bash python3 rsync openssh-client autossh curl wget procps \
+RUN apk add --no-cache ca-certificates tzdata bash python3 rsync openssh-client autossh curl wget procps nodejs npm \
     && mkdir -p /home/bridge \
     && chown 1000:1000 /home/bridge \
     && addgroup -g 1000 collin \
