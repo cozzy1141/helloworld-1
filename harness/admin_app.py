@@ -51,6 +51,7 @@ from datetime import UTC
 import config  # noqa: E402
 import cred  # noqa: E402
 import executor_lease as lease  # noqa: E402
+import gpu  # noqa: E402
 import logging_setup  # noqa: E402
 import scheduler as sch  # noqa: E402
 import uploads as upload_store  # noqa: E402
@@ -1089,9 +1090,26 @@ class App:
         device: str = "gpu",
         upload_id: str | None = None,
         timeout_s: int | None = None,
+        account: str | None = None,
+        accelerator: str | None = None,
     ) -> dict[str, Any]:
         if device not in DEVICES:
             raise ApiError(f"设备只能是 {' / '.join(DEVICES)}", "invalid_device")
+        # GPU 任务可指定账号与加速器；CPU 任务忽略这两个字段。
+        account_pin: str | None = None
+        job_accelerator: str | None = None
+        if device == "gpu":
+            if account is not None:
+                if not isinstance(account, str) or not SLUG_RE.fullmatch(account):
+                    raise ApiError(f"账号格式不合法：{account!r}", "unknown_account")
+                if self.store.get(account) is None:
+                    raise ApiError(f"没有这个账号：{account}", "unknown_account")
+                account_pin = account
+            if accelerator is not None:
+                try:
+                    job_accelerator = gpu.validate_accelerator(accelerator)
+                except ValueError as exc:
+                    raise ApiError(str(exc), "invalid_accelerator") from exc
         with self._upload_lock:
             argv = self._validate_argv(argv)
             source = self._validate_source(script, upload_id)
@@ -1109,7 +1127,8 @@ class App:
             "executor": "local" if device == "cpu" else "colab",
             "script": name,
             "source": source,
-            "accelerator": None if device == "cpu" else self.accelerator,
+            "accelerator": None if device == "cpu" else (job_accelerator or self.accelerator),
+            "account_pin": account_pin,
             "argv": argv,
             "timeout_s": timeout_s,
             "status": "queued",
@@ -1123,6 +1142,7 @@ class App:
             "artifact_size": None,
             "tail": "",
             "candidates": [],
+            "attempts": [],
             "timed_out": False,
             "duration_s": None,
             "cancel_requested": False,
@@ -1141,6 +1161,187 @@ class App:
             else:
                 self._queue.append(job["id"])
         return job
+
+    # —— GPU 直跑（同步）：开 T4 → 传代码 → 跑 → 直接返回结果 ——
+
+    def gpu_accounts(self) -> dict[str, Any]:
+        """GPU 可用账号一览（只读，不占额度、不碰 token）。"""
+        now = time.time()
+        accounts = self.store.accounts()
+        holding = self._holding_slugs()
+        _chosen, rows = sch.rank(accounts, now, min_interval_s=self.min_interval_s, holding=holding)
+        by_slug = {a.slug: a for a in accounts}
+        for row in rows:
+            a = by_slug[row["slug"]]
+            row.update(
+                {
+                    "enabled": a.enabled,
+                    "has_token": self.has_token(a.slug),
+                    "last_error": a.last_error,
+                    "holding": a.slug in holding,
+                }
+            )
+        return {
+            "default_accelerator": self.accelerator,
+            "accelerators": list(gpu.ACCELERATORS),
+            "accounts": rows,
+        }
+
+    def run_gpu_now(
+        self,
+        *,
+        account: str | None = None,
+        accelerator: str = "T4",
+        code: str | None = None,
+        upload_id: str | None = None,
+        script: str | None = None,
+        argv: list[str] | None = None,
+        timeout_s: int | None = None,
+    ) -> dict[str, Any]:
+        """同步在 T4 上跑一段代码并直接返回 stdout/stderr/退出码。
+
+        与队列任务共用同一套候选与换号逻辑：指定账号只试该账号；不指定则
+        按 rank 顺序逐个试；分配/取 token 失败换下一个号，远端代码 rc != 0
+        不换号。跑完写一条已终态的 job 记录，管理页任务列表可见。
+        长任务请走队列（POST /api/jobs），不要用同步接口等几十分钟。
+        """
+        try:
+            accel = (
+                gpu.validate_accelerator(accelerator)
+                if accelerator is not None
+                else self.accelerator
+            )
+        except ValueError as exc:
+            raise ApiError(str(exc), "invalid_accelerator") from exc
+        if timeout_s is not None:
+            if (
+                not isinstance(timeout_s, int)
+                or isinstance(timeout_s, bool)
+                or not (1 <= timeout_s <= 86400)
+            ):
+                raise ApiError("timeout_s 必须是 1..86400 的整数", "invalid_timeout")
+        argv = self._validate_argv(argv)
+        if code is not None:
+            if not isinstance(code, str) or not code.strip():
+                raise ApiError("code 不能为空", "bad_source")
+            if len(code.encode("utf-8")) > MAX_UPLOAD_BYTES:
+                raise ApiError(
+                    f"内联代码不能超过 {MAX_UPLOAD_BYTES // 1024} KiB，请走上传接口",
+                    "too_large",
+                )
+            src, name = code, "source.py"
+        else:
+            source = self._validate_source(script, upload_id)
+            src, name = self._source_payload({"source": source, "script": source.get("name")})
+        timeout = timeout_s if timeout_s is not None else self.job_timeout
+        now = time.time()
+        accounts = self.store.accounts()
+        holding = self._holding_slugs()
+        candidates, rows = gpu.order_candidates(
+            accounts, now, account=account, holding=holding, min_interval_s=self.min_interval_s
+        )
+        if account and not any(r["slug"] == account for r in rows):
+            raise ApiError(f"没有这个账号：{account}", "unknown_account")
+        if not candidates:
+            reasons = "；".join(f"{r['slug']}: {r['reason']}" for r in rows) or "没有任何账号"
+            raise ApiError(f"没有可用账号 —— {reasons}", "no_account")
+        job_id = uuid.uuid4().hex[:12]
+        attempts: list[dict[str, Any]] = []
+        for cand in candidates:
+            with self._lock:
+                if cand.slug in self._holders or cand.slug in self.leases.holding_slugs():
+                    attempts.append(
+                        {
+                            "account": cand.slug,
+                            "status": "skipped",
+                            "error": "被占用：该号当前还有一个 runtime",
+                        }
+                    )
+                    continue
+                self._holders[cand.slug] = f"gpu-now-{job_id}"
+            started = time.time()
+            try:
+                token = self._token_for(cand.slug)
+                import remote_runner
+
+                wrapped = remote_runner.wrap_source(
+                    src, name, list(argv) + ["--out", f"/tmp/{job_id}.json"]
+                )
+                result = self._run_code(token, wrapped, accel, timeout)
+                parsed = remote_runner.extract(result)
+                duration = round(time.time() - started, 3)
+                sch.on_success(cand)
+                self.store.update(cand)
+                record = {
+                    "id": job_id,
+                    "device": "gpu",
+                    "executor": "colab",
+                    "script": name,
+                    "source": {
+                        "kind": "upload" if upload_id else "script",
+                        "name": name,
+                        **({"upload_id": upload_id} if upload_id else {}),
+                    },
+                    "accelerator": accel,
+                    "account_pin": account,
+                    "account": cand.slug,
+                    "argv": list(argv),
+                    "timeout_s": timeout_s,
+                    "status": "ok" if parsed["rc"] == 0 else "failed",
+                    "created": now,
+                    "started": started,
+                    "finished": time.time(),
+                    "exit_code": parsed["rc"],
+                    "error": None,
+                    "artifact": None,
+                    "artifact_size": None,
+                    "tail": _scrub(parsed["tail"]),
+                    "candidates": rows,
+                    "attempts": attempts + [{"account": cand.slug, "status": "ran", "error": None}],
+                    "timed_out": False,
+                    "duration_s": duration,
+                    "cancel_requested": False,
+                    "cancel_reason": None,
+                }
+                self.store.add_job(record)
+                return {
+                    "ok": parsed["rc"] == 0,
+                    "job_id": job_id,
+                    "account": cand.slug,
+                    "accelerator": accel,
+                    "exit_code": parsed["rc"],
+                    "rc": parsed["rc"],
+                    "stdout": result.get("stdout") or "",
+                    "stderr": result.get("stderr") or "",
+                    "duration_s": duration,
+                    "attempts": record["attempts"],
+                }
+            except Exception as exc:  # noqa: BLE001 — 分配失败就换下一个号
+                kind = gpu.classify_error(exc)
+                error = _scrub(f"{type(exc).__name__}: {exc}"[:300])
+                sch.on_failure(cand, f"{kind}: {exc}")
+                self.store.update(cand)
+                attempts.append(
+                    {"account": cand.slug, "status": "failed", "error": error, "kind": kind}
+                )
+                LOG.warning(
+                    "gpu direct run attempt failed, trying next account",
+                    extra=logging_setup.make_extra(
+                        event="gpu_run_attempt_failed",
+                        job=job_id,
+                        device="gpu",
+                        account=cand.slug,
+                        accelerator=accel,
+                        error=error,
+                    ),
+                )
+            finally:
+                with self._lock:
+                    self._holders.pop(cand.slug, None)
+        error = "全部候选账号都失败了 —— " + "；".join(
+            f"{a['account']}: {a.get('error') or a['status']}" for a in attempts
+        )
+        raise ApiError(_scrub(error[:300]), "gpu_run_failed")
 
     def start_worker(self) -> None:
         if self._worker and self._worker.is_alive():
@@ -1389,9 +1590,20 @@ class App:
         now = time.time()
         accounts = self.store.accounts()
         holding = self._holding_slugs()
-        chosen, rows = sch.rank(accounts, now, min_interval_s=self.min_interval_s, holding=holding)
-
-        if not chosen:
+        accelerator = job.get("accelerator") or self.accelerator
+        pin = job.get("account_pin")
+        candidates, rows = gpu.order_candidates(
+            accounts, now, account=pin, holding=holding, min_interval_s=self.min_interval_s
+        )
+        if pin and not any(r["slug"] == pin for r in rows):
+            error = f"指定账号不存在：{pin}"
+            self.store.update_job(
+                job_id, status="failed", finished=now, error=error, candidates=rows
+            )
+            self._write_job_log(job, status="failed", error=error)
+            self._cleanup_tracking(job_id)
+            return
+        if not candidates:
             reasons = "；".join(f"{r['slug']}: {r['reason']}" for r in rows) or "没有任何账号"
             error = f"没有可用账号 —— {reasons}"
             self.store.update_job(
@@ -1412,91 +1624,145 @@ class App:
             self._cleanup_tracking(job_id)
             return
 
-        with self._lock:
-            if job_id in self._cancel_requested:
-                cancelled_early = True
-                requeued = False
-            elif chosen.slug in self._holders or chosen.slug in self.leases.holding_slugs():
-                # rank 之后、占号之前，另一个线程给这个号建了执行端租约。
-                # 放回队首，等租约状态稳定后重新 rank；不要硬抢唯一 runtime。
-                self._queue.insert(0, job_id)
-                cancelled_early = False
-                requeued = True
-            else:
-                cancelled_early = False
-                requeued = False
-                self._holders[chosen.slug] = job_id
-        if cancelled_early:
-            self._mark_cancelled(job_id)
-            self._write_job_log(job, status="cancelled", error="cancelled before start")
-            LOG.info(
-                "job cancelled before start",
-                extra=logging_setup.make_extra(
-                    event="job_finish", job=job_id, device="gpu", status="cancelled"
-                ),
-            )
-            self._cleanup_tracking(job_id)
-            return
-        if requeued:
-            LOG.debug(
-                "job requeued due to account contention",
-                extra=logging_setup.make_extra(
-                    event="job_requeue", job=job_id, device="gpu", account=chosen.slug
-                ),
-            )
-            self._stop.wait(0.5)
-            return
-
-        try:
-            self.store.update_job(
-                job_id, status="running", account=chosen.slug, started=now, candidates=rows
-            )
-        except Exception:
-            # 占号成功但写状态失败：必须自己释放，不能把账号永久标成 holding。
-            with self._lock:
-                self._holders.pop(chosen.slug, None)
-            self._cleanup_tracking(job_id)
-            raise
-        LOG.info(
-            "job started",
-            extra=logging_setup.make_extra(
-                event="job_start",
-                job=job_id,
-                device="gpu",
-                account=chosen.slug,
-                accelerator=self.accelerator,
-                timeout_s=self._effective_timeout(job, self.job_timeout),
-            ),
-        )
-        job["account"] = chosen.slug
-        job["started"] = now
-        # 极小窗口：上一步刚占住号，用户就取消了。这里在取 token/申请 runtime 前
-        # 再确认一次，避免“已取消却仍去烧配额”。
-        if self._is_cancelled(job_id):
-            with self._lock:
-                self._holders.pop(chosen.slug, None)
-            self._mark_cancelled(job_id)
-            self._write_job_log(
-                job, status="cancelled", error="cancelled before runtime allocation"
-            )
-            self._cleanup_tracking(job_id)
-            return
         out_path = f"/tmp/{job_id}.json"
         timeout = self._effective_timeout(job, self.job_timeout)
+        attempts: list[dict[str, Any]] = []
+        chosen: sch.Account | None = None
+        result: dict[str, Any] | None = None
+        for cand in candidates:
+            if self._is_cancelled(job_id):
+                self._mark_cancelled(job_id)
+                self._write_job_log(job, status="cancelled", error="cancelled before start")
+                self._cleanup_tracking(job_id)
+                return
+            with self._lock:
+                if cand.slug in self._holders or cand.slug in self.leases.holding_slugs():
+                    # rank 之后、占号之前，另一个线程给这个号建了执行端租约
+                    # 或正在跑别的 GPU 任务：不要硬抢唯一 runtime，换下一个号。
+                    attempts.append(
+                        {
+                            "account": cand.slug,
+                            "status": "skipped",
+                            "error": "被占用：该号当前还有一个 runtime",
+                        }
+                    )
+                    continue
+                self._holders[cand.slug] = job_id
+            try:
+                self.store.update_job(
+                    job_id, status="running", account=cand.slug, started=now, candidates=rows
+                )
+            except Exception:
+                # 占号成功但写状态失败：必须自己释放，不能把账号永久标成 holding。
+                with self._lock:
+                    self._holders.pop(cand.slug, None)
+                self._cleanup_tracking(job_id)
+                raise
+            LOG.info(
+                "job started",
+                extra=logging_setup.make_extra(
+                    event="job_start",
+                    job=job_id,
+                    device="gpu",
+                    account=cand.slug,
+                    accelerator=accelerator,
+                    timeout_s=timeout,
+                ),
+            )
+            job["account"] = cand.slug
+            job["started"] = now
+            # 极小窗口：上一步刚占住号，用户就取消了。这里在取 token/申请 runtime 前
+            # 再确认一次，避免“已取消却仍去烧配额”。
+            if self._is_cancelled(job_id):
+                with self._lock:
+                    self._holders.pop(cand.slug, None)
+                self._mark_cancelled(job_id)
+                self._write_job_log(
+                    job, status="cancelled", error="cancelled before runtime allocation"
+                )
+                self._cleanup_tracking(job_id)
+                return
+            try:
+                token = self._token_for(cand.slug)
+                import remote_runner
+
+                # 上传代码的落盘名也是 source.py；远端 sys.argv[0]/compile 文件名保持同一约定。
+                remote_name = (
+                    "source.py" if (job.get("source") or {}).get("kind") == "upload" else name
+                )
+                code = remote_runner.wrap_source(
+                    src, remote_name, job["argv"] + ["--out", out_path]
+                )
+                abort = self._remote_abort.get(job_id)
+                kwargs = {"abort": abort} if self._accepts_kwarg(self._run_code, "abort") else {}
+                result = self._run_code(token, code, accelerator, timeout, **kwargs)
+                chosen = cand
+                attempts.append({"account": cand.slug, "status": "ran", "error": None})
+                break
+            except Exception as exc:  # noqa: BLE001 — 分配失败就换下一个号
+                kind = gpu.classify_error(exc)
+                error = _scrub(f"{type(exc).__name__}: {exc}"[:300])
+                sch.on_failure(cand, f"{kind}: {exc}")
+                self.store.update(cand)
+                attempts.append(
+                    {"account": cand.slug, "status": "failed", "error": error, "kind": kind}
+                )
+                with self._lock:
+                    self._holders.pop(cand.slug, None)
+                LOG.warning(
+                    "job attempt failed, trying next account",
+                    extra=logging_setup.make_extra(
+                        event="job_attempt_failed",
+                        job=job_id,
+                        device="gpu",
+                        account=cand.slug,
+                        accelerator=accelerator,
+                        error=error,
+                    ),
+                )
+                continue
+        if result is None or chosen is None:
+            if attempts and all(a["status"] == "skipped" for a in attempts):
+                # 全部候选都只是瞬时被占（租约刚建/别的任务刚占号）：放回队首，
+                # 等状态稳定后重新挑号，不要把瞬时竞争记成任务失败。
+                self._queue.insert(0, job_id)
+                LOG.debug(
+                    "job requeued due to account contention",
+                    extra=logging_setup.make_extra(event="job_requeue", job=job_id, device="gpu"),
+                )
+                self._stop.wait(0.5)
+                return
+            error = "全部候选账号都失败了 —— " + "；".join(
+                f"{a['account']}: {a.get('error') or a['status']}" for a in attempts
+            )
+            self.store.update_job(
+                job_id,
+                status="failed",
+                finished=time.time(),
+                error=_scrub(error[:300]),
+                candidates=rows,
+                attempts=attempts,
+            )
+            self._write_job_log(job, status="failed", error=error)
+            LOG.error(
+                "job failed",
+                extra=logging_setup.make_extra(
+                    event="job_finish",
+                    job=job_id,
+                    device="gpu",
+                    status="failed",
+                    error=error,
+                ),
+            )
+            self._cleanup_tracking(job_id)
+            return
+
         rc: int | None = None
         tail = ""
         duration = None
-        result: dict[str, Any] | None = None
         try:
-            token = self._token_for(chosen.slug)
             import remote_runner
 
-            # 上传代码的落盘名也是 source.py；远端 sys.argv[0]/compile 文件名保持同一约定。
-            remote_name = "source.py" if (job.get("source") or {}).get("kind") == "upload" else name
-            code = remote_runner.wrap_source(src, remote_name, job["argv"] + ["--out", out_path])
-            abort = self._remote_abort.get(job_id)
-            kwargs = {"abort": abort} if self._accepts_kwarg(self._run_code, "abort") else {}
-            result = self._run_code(token, code, self.accelerator, timeout, **kwargs)
             parsed = remote_runner.extract(result)
             rc, tail = parsed["rc"], _scrub(parsed["tail"])
             duration = round(time.time() - now, 3)
@@ -1514,6 +1780,7 @@ class App:
                 status = "ok"
                 error = None
             else:
+                # 远端代码本身返回非 0：是代码失败，不换号重试。
                 status = "failed"
                 error = _scrub(stderr_hint[-1][:300] if stderr_hint else f"rc={rc}")
             self._write_job_log(
@@ -1565,6 +1832,7 @@ class App:
                     artifact=str(artifact_path) if artifact_path else None,
                     artifact_size=artifact_size,
                     error=None if ok else error,
+                    attempts=attempts,
                 )
         except Exception as exc:  # noqa: BLE001 — 任何异常都要把号放回池子并记失败
             if self._is_cancelled(job_id):
@@ -1603,6 +1871,7 @@ class App:
                     error=error,
                     tail=tail,
                     duration_s=duration,
+                    attempts=attempts,
                 )
                 self._write_job_log(
                     job, status="failed", rc=rc, duration_s=duration, result=result, error=error
@@ -2215,6 +2484,8 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("GET", "/api/jobs/([0-9a-f]{12})/log", "_route_job_log", True),
     ("POST", "/api/jobs/([0-9a-f]{12})/cancel", "_route_job_cancel", True),
     ("GET", "/api/jobs/([0-9a-f]{12})", "_route_job_get", True),
+    ("GET", "/api/gpu/accounts", "_route_gpu_accounts", True),
+    ("POST", "/api/gpu/run", "_route_gpu_run", True),
     ("POST", "/api/accounts/([a-z0-9_-]{1,32})/toggle", "_route_account_toggle", True),
     ("POST", "/api/accounts/([a-z0-9_-]{1,32})/test", "_route_account_test", True),
     ("POST", "/api/accounts/([a-z0-9_-]{1,32})/reset", "_route_account_reset", True),
@@ -2909,6 +3180,8 @@ class Handler(BaseHTTPRequestHandler):
             device=str(device),
             upload_id=str(upload_id) if upload_id else None,
             timeout_s=body.get("timeout_s"),
+            account=body.get("account"),
+            accelerator=body.get("accelerator"),
         )
         self.app.audit(
             "job_submit",
@@ -2956,6 +3229,56 @@ class Handler(BaseHTTPRequestHandler):
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None
     ) -> None:
         return self._json(200, self.app.job_detail(m.group(1)))
+
+    def _route_gpu_accounts(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        return self._json(200, self.app.gpu_accounts())
+
+    def _route_gpu_run(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        argv = body.get("argv") or []
+        if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+            raise ApiError("argv 必须是字符串数组", "invalid_argv")
+        code = body.get("code")
+        upload_id = body.get("upload_id")
+        script = body.get("script")
+        source = body.get("source")
+        if source is not None:
+            if not isinstance(source, dict):
+                raise ApiError("source 必须是对象", "bad_source")
+            kind = source.get("kind")
+            if kind == "script":
+                script = source.get("script") or source.get("name")
+                upload_id = None
+            elif kind == "upload":
+                upload_id = source.get("upload_id")
+                if not upload_id:
+                    raise ApiError("source.kind=upload 时必须给 upload_id", "unknown_upload")
+            else:
+                raise ApiError("source.kind 只能是 script 或 upload", "bad_source")
+        if code is not None and (upload_id or script):
+            raise ApiError("code 与 upload_id/script 只能二选一", "bad_source")
+        result = self.app.run_gpu_now(
+            account=body.get("account"),
+            accelerator=body.get("accelerator") or "T4",
+            code=code,
+            upload_id=str(upload_id) if upload_id else None,
+            script=script,
+            argv=argv,
+            timeout_s=body.get("timeout_s"),
+        )
+        self.app.audit(
+            "gpu_run",
+            job=result["job_id"],
+            account=result["account"],
+            accelerator=result["accelerator"],
+            rc=result["rc"],
+            ip=self.client_ip(),
+        )
+        return self._json(200, result)
 
     def _route_account_toggle(
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None
@@ -3467,8 +3790,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"管理员后台: http://{args.host}:{args.port}   (Ctrl-C 退出)")
     print(
-        f"CPU 池: {app.cpu_workers} worker · 超时 {app.cpu_timeout}s · "
-        f"工作目录 {app.cpu_work_root}"
+        f"CPU 池: {app.cpu_workers} worker · 超时 {app.cpu_timeout}s · 工作目录 {app.cpu_work_root}"
     )
     print(
         f"上传: {'开启' if app.allow_upload else '关闭'} · 单文件 {app.max_upload_bytes} 字节 · "
@@ -3511,7 +3833,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"依赖自检: {dep_name}: {dep_status}")
     if "missing" in deps.get("google_auth_oauthlib", ""):
         print(
-            "警告：OAuth 登录不可用（缺 google_auth_oauthlib）：" "pip install -r requirements.txt",
+            "警告：OAuth 登录不可用（缺 google_auth_oauthlib）：pip install -r requirements.txt",
             file=sys.stderr,
         )
     if "missing" in deps.get("rclone", ""):

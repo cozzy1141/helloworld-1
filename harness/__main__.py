@@ -21,6 +21,7 @@ TOOLS: dict[str, str] = {
     "login-finish": "login_finish",
     "probe": "probe_assign",
     "run-remote": "run_remote",
+    "gpu-run": "run_remote",
     "waf": "waf_exempt",
     "cred": "cred",
     "vault-backup": "vault_backup",

@@ -378,6 +378,28 @@
       <div class="hint" id="cpuSummary" style="margin-top:6px">CPU 池：—</div>
     </div>
     <div class="card">
+      <h2>GPU 直跑（T4）</h2>
+      <div class="row">
+        <select id="gpuAccount"><option value="">自动选号</option></select>
+        <select id="gpuAccelerator">
+          <option value="T4">T4（免费档）</option>
+          <option value="L4">L4（付费档）</option>
+          <option value="A100">A100（付费档）</option>
+        </select>
+        <input id="gpuTimeout" placeholder="超时（秒，默认 900）" size="18">
+        <button class="act primary" id="gpuRunBtn">在 GPU 上运行</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <textarea id="gpuCode" rows="6" placeholder="粘贴要跑的 Python 代码（单文件；大代码请走上传 + 任务队列）" style="flex:1; min-width:320px"></textarea>
+      </div>
+      <div class="hint err" id="gpuErr" style="margin-top:6px"></div>
+      <pre id="gpuResult" style="display:none; margin-top:8px; white-space:pre-wrap"></pre>
+      <div class="hint" style="margin-top:8px">
+        同步直跑：按顺序试号，分配失败自动换下一个账号；远端代码本身报错不换号。
+        账号被租约/任务占用时会跳过。长任务请用上面的任务队列，不要在这里等几十分钟。
+      </div>
+    </div>
+    <div class="card">
       <h2>最近任务</h2>
       <table>
         <thead><tr>
@@ -768,6 +790,15 @@ function render(ov) {
     sel.innerHTML = scripts.map(s => `<option>${esc(s)}</option>`).join('');
     sel.dataset.sig = sig;
   }
+  const gsel = $('#gpuAccount');
+  const gsig = accs.map(a => a.slug).join('\u0000');
+  if (gsel.dataset.sig !== gsig) {
+    const keep = gsel.value;
+    gsel.innerHTML = '<option value="">自动选号</option>' + accs.map(a =>
+      `<option value="${esc(a.slug)}">${esc(a.slug)}${a.email ? ' · ' + esc(a.email) : ''}${a.ok ? '' : '（暂不可用）'}</option>`).join('');
+    gsel.dataset.sig = gsig;
+    if ([...gsel.options].some(o => o.value === keep)) gsel.value = keep;
+  }
   $('#cpuSummary').textContent =
     `CPU 池：${cpu.workers || 0} worker · 运行 ${cpuRunning} · 排队 ${cpu.queue_len || 0} · ` +
     `Python ${cpu.python || '?'} · 超时 ${ov.config.cpu_timeout}s；CPU 任务不占用 Colab 账号/配额。`;
@@ -1072,6 +1103,35 @@ $('#submitJob').addEventListener('click', async () => {
     $('#jobErr').textContent = '';
     await refresh();
   } catch (e) { $('#jobErr').textContent = e.message; toast(e.message, true); }
+});
+$('#gpuRunBtn').addEventListener('click', async () => {
+  const code = $('#gpuCode').value;
+  if (!code.trim()) { toast('先粘贴要跑的代码', true); return; }
+  const timeoutRaw = $('#gpuTimeout').value.trim();
+  const body = { code, accelerator: $('#gpuAccelerator').value, argv: [] };
+  const account = $('#gpuAccount').value;
+  if (account) body.account = account;
+  if (timeoutRaw) {
+    const t = Number(timeoutRaw);
+    if (!Number.isInteger(t) || t < 1) { toast('超时必须是正整数秒', true); return; }
+    body.timeout_s = t;
+  }
+  const btn = $('#gpuRunBtn');
+  btn.disabled = true;
+  $('#gpuErr').textContent = '';
+  const pre = $('#gpuResult');
+  pre.style.display = 'block';
+  pre.textContent = '运行中…（同步等待远端返回，长任务请用任务队列）';
+  try {
+    const r = await api('/api/gpu/run', { method: 'POST', body });
+    const tries = (r.attempts || []).map(a => `${a.account}: ${a.status}`).join(' → ');
+    pre.textContent =
+      `账号 ${r.account} · ${r.accelerator} · rc=${r.rc} · ${r.duration_s}s · 尝试 ${tries}\n` +
+      `----- stdout -----\n${r.stdout || '(空)'}\n----- stderr -----\n${r.stderr || '(空)'}`;
+    toast(r.ok ? `直跑完成 rc=0（${r.account}）` : `直跑结束 rc=${r.rc}（${r.account}）`, !r.ok);
+    await refresh();
+  } catch (e) { $('#gpuErr').textContent = e.message; toast(e.message, true); pre.style.display = 'none'; }
+  finally { btn.disabled = false; }
 });
 $('#jobRows').addEventListener('click', async (e) => {
   if (e.target.dataset.log) { state.openJob = state.openJob === e.target.dataset.log ? null : e.target.dataset.log; render(state.overview); return; }
