@@ -12,6 +12,7 @@ package agents
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -188,4 +189,111 @@ func ReadOps(path string, n int) ([]Op, error) {
 		out[len(all)-1-i] = op
 	}
 	return out, nil
+}
+
+// UpdateOpStatus 按 id 把一条 op 的 status/result/error/updated_at 写回 JSONL。
+//
+// 语义与安全边界：
+//   - 只改 id 匹配的那一行（同 id 出现多次时全部更新，天然幂等）；
+//   - 其他行按原字节保留，包括无法解析的坏行——队列是 append-only 审计留痕，
+//     消费方没有资格丢弃或重排别人的记录；
+//   - 先写同目录临时文件再 rename，读者永远看到完整文件；
+//   - 文件不存在视为无操作（返回 found=false, err=nil），与 ReadOps 的语义一致。
+//
+// 并发说明：dash 只追加、reconcile 只改写；读取与 rename 之间若恰好有一次追加，
+// 那一条会落进被 rename 替换掉的旧 inode 里。当前部署是单消费者 + 每分钟一次，
+// 这个窗口可以接受；若将来有多个写者，需要换成文件锁 + 原地改写。
+func UpdateOpStatus(path, id string, status OpStatus, result, errMsg string) (found bool, err error) {
+	if path == "" {
+		return false, fmt.Errorf("ops 路径为空")
+	}
+	if id == "" {
+		return false, fmt.Errorf("op id 为空")
+	}
+	if status == "" {
+		return false, fmt.Errorf("op 状态为空")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("读取队列 %s: %w", path, err)
+	}
+
+	lines := bytes.Split(raw, []byte("\n"))
+	now := time.Now().Unix()
+	for i, line := range lines {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var op Op
+		if err := json.Unmarshal(trimmed, &op); err != nil {
+			continue
+		}
+		if op.ID != id {
+			continue
+		}
+		op.Status = status
+		op.Result = result
+		op.Error = errMsg
+		op.UpdatedAt = now
+		updated, err := json.Marshal(op)
+		if err != nil {
+			return false, fmt.Errorf("序列化 op %s: %w", id, err)
+		}
+		lines[i] = updated
+		found = true
+	}
+	if !found {
+		return false, nil
+	}
+	if err := writeOpsAtomic(path, lines); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// writeOpsAtomic 把按 '\n' 切开的原始行原子写回 path。
+// 用 Split/Join 而不是逐行 Marshal，是为了让未命中的行连行尾空白都保持原样。
+func writeOpsAtomic(path string, lines [][]byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".agent-ops-*.jsonl")
+	if err != nil {
+		return fmt.Errorf("创建临时队列文件: %w", err)
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	w := bufio.NewWriter(tmp)
+	for i, line := range lines {
+		if i > 0 {
+			if err := w.WriteByte('\n'); err != nil {
+				tmp.Close()
+				return err
+			}
+		}
+		if _, err := w.Write(line); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
+	if err := w.Flush(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		return fmt.Errorf("替换队列 %s: %w", path, err)
+	}
+	return nil
 }
