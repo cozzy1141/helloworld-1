@@ -419,11 +419,9 @@
       <div class="hint" id="onedriveSummary">加载中…</div>
       <div class="account-list" id="onedriveAccounts"></div>
       <div class="hint" id="onedriveCapacity" style="margin-top:10px">容量未知 — 点「测试容量」获取已用 / 总额。</div>
-      <details class="advanced">
-        <summary>添加 / 授权账号</summary>
-        <div class="row" style="margin-top:10px">
-          <button class="act" id="onedriveAuthStart">获取授权方式</button>
-        </div>
+      <div class="row" style="margin-top:10px">
+        <button class="act" id="onedriveAuthStart">获取授权方式</button>
+      </div>
         <div class="hint" id="onedriveAuthHint" style="margin-top:8px">
           默认走 rclone 内置客户端：本机运行 <code>rclone authorize onedrive</code>，把输出的整段 JSON 粘到下面。
         </div>
@@ -435,10 +433,9 @@
           </select>
         </div>
         <textarea id="onedriveTokenJson" rows="3" placeholder="粘贴 rclone authorize 输出，或自有 Microsoft 应用回调 URL" style="width:100%; margin-top:10px"></textarea>
-        <div class="row" style="margin-top:8px">
-          <button class="act primary" id="onedriveAuthFinish">保存凭证</button>
-        </div>
-      </details>
+      <div class="row" style="margin-top:8px">
+        <button class="act primary" id="onedriveAuthFinish">保存凭证</button>
+      </div>
     </div>
     <div class="card">
       <h2>备份目标</h2>
@@ -1382,6 +1379,9 @@ $('#onedriveTest').addEventListener('click', async () => {
   } catch (e) { toast(e.message, true); }
 });
 $('#onedriveAuthStart').addEventListener('click', async () => {
+  const btn = $('#onedriveAuthStart');
+  if (btn.disabled) return;
+  btn.disabled = true; btn.textContent = '请求中…';
   try {
     const r = await api('/api/onedrive/oauth/start', { method: 'POST', body: {} });
     if (r.mode === 'browser') {
@@ -1391,6 +1391,7 @@ $('#onedriveAuthStart').addEventListener('click', async () => {
       $('#onedriveAuthHint').textContent = r.hint + '：' + r.command;
     }
   } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; btn.textContent = '获取授权方式'; }
 });
 $('#onedriveAuthFinish').addEventListener('click', async () => {
   const raw = $('#onedriveTokenJson').value.trim();
