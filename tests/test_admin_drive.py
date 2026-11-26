@@ -528,6 +528,7 @@ class AdminDriveUiTest(unittest.TestCase):
             "driveAccounts",
             "driveSharedRows",
             "driveRefresh",
+            "driveAddAccount",
             "driveTest",
             "driveRevoke",
             "driveOpenAuth",
@@ -537,6 +538,10 @@ class AdminDriveUiTest(unittest.TestCase):
             "driveAccount",
         ):
             self.assertIn(f'id="{element_id}"', html, element_id)
+        # 添加账号入口 + 每卡的单账号动作（测试 / 设主账号 / 删除）。
+        self.assertIn("添加账号", drive)
+        for marker in ("data-drive-test", "data-drive-primary", "data-drive-delete"):
+            self.assertIn(marker, html, marker)
         # 旧的状态表 #driveRows 已被账号卡片取代，不应残留。
         self.assertNotIn("driveRows", html)
         # 全页 id 不重复。

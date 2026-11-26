@@ -3565,8 +3565,18 @@ class Handler(BaseHTTPRequestHandler):
     def _route_drive_test(
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None
     ) -> None:
-        out = self.app.drive_test()
-        self.app.audit("drive_test", ok=out.get("ok"), ip=self.client_ip())
+        body = self._body()
+        slug = str(body.get("slug") or "")
+        remote = "gdrive:"
+        if slug:
+            slugs = vault_backup.drive_account_slugs(self.app.vault)
+            primary = vault_backup.resolve_primary_slug(self.app.vault, slugs)
+            if slug in slugs and slug != primary:
+                remote = f"{vault_backup.DRIVE_SECTION}-{slug}:"
+        out = self.app.drive_test(remote=remote)
+        out["slug"] = slug
+        out["remote"] = remote
+        self.app.audit("drive_test", slug=slug or None, ok=out.get("ok"), ip=self.client_ip())
         return self._json(200, out)
 
     def _route_drive_crypt_rotate(

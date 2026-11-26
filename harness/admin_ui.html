@@ -106,6 +106,8 @@
   .account-card { border: 1px solid var(--line); border-radius: var(--radius);
     background: var(--bg-2); padding: 14px 16px; }
   .account-card.empty { color: var(--dim); }
+  .account-card .card-actions { margin-top: 12px; padding-top: 10px;
+    border-top: 1px dashed var(--line); gap: 8px; }
   .account-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .account-head .email { font-family: var(--mono); font-size: 13px; font-weight: 600;
     word-break: break-all; }
@@ -303,6 +305,7 @@
         <h2>Drive 账号</h2>
         <div class="row">
           <button class="act" id="driveRefresh">刷新</button>
+          <button class="act" id="driveAddAccount">添加账号</button>
           <button class="act primary" id="driveStartOauth">发起授权</button>
         </div>
       </div>
@@ -316,11 +319,13 @@
       </table>
       <div class="row" style="margin-top:12px">
         <button class="act" id="driveTest">测试连通</button>
-        <button class="act" id="driveRevoke">删除 / 吊销 Drive 凭证</button>
+        <button class="act" id="driveRevoke">删除 / 吊销主账号凭证</button>
       </div>
       <div class="hint" style="margin-top:8px">
-        测试与删除针对当前账号。唯一事实来源是凭证库 <code>drive/oauth</code> + <code>drive/crypt</code>；
-        <code>rclone.conf</code> 由它们生成（0600），可随时删掉重建。
+        测试与删除针对主账号；每张账号卡片上还有单账号的测试 / 设为主账号 / 删除。
+        唯一事实来源是凭证库 <code>drive/oauth/&lt;slug&gt;</code> + <code>drive/crypt</code>；
+        <code>rclone.conf</code> 由它们生成（0600），主账号同时保留 <code>[gdrive]</code> /
+        <code>[colab-lab-backup]</code> 别名段，可随时删掉重建。
       </div>
       <h2 style="margin-top:16px">添加 / 更新授权</h2>
       <div class="row">
@@ -328,7 +333,7 @@
         <input id="driveClientSecret" placeholder="client_secret（留空用 vault 已有）" size="34" type="password">
       </div>
       <div class="row" style="margin-top:10px">
-        <input id="driveAccount" placeholder="账号邮箱（可选，仅备注）" size="30">
+        <input id="driveAccount" placeholder="账号邮箱（新账号请填写）" size="30">
         <button class="act" id="driveOpenAuth" style="display:none">打开授权页</button>
       </div>
       <div class="row" id="driveFinishRow" style="display:none; margin-top:10px">
@@ -367,7 +372,8 @@
       <div class="hint" style="margin-top:8px">
         crypt 密码轮换会重新生成 password/password2 并重写 rclone.conf：
         <b>已有的 crypt 远端数据将无法解密</b>，仅在确认远端为空或已迁移时使用。
-        删除凭证会移除 vault <code>drive/oauth</code> 并清空 rclone.conf 的 <code>[gdrive]</code> 段。
+        删除凭证会移除 vault 里对应账号的 <code>drive/oauth/&lt;slug&gt;</code>；删到没有账号时清空
+        rclone.conf 的 <code>[gdrive]</code> 段。
       </div>
     </div>
   </section>
@@ -1002,29 +1008,40 @@ $('#finishOauth').addEventListener('click', async () => {
 });
 
 // Drive 凭证管理：账号纵向列表。s.accounts 有内容时按数组渲染（多账号直接往下排）；
-// 目前后端只返回单个账号时，由现有字段拼成单元素数组，行为与原来一致。
+// 后端只返回单账号时代字段时由它们拼成单元素数组，行为与原来一致。
 function renderDriveAccount(a) {
   const q = a.quota;
+  const email = a.email || a.account || '';
+  const slug = a.slug || '';
   const quotaText = q
     ? `已用 ${fmtBytes(q.used)} / 总量 ${fmtBytes(q.total)}（剩余 ${fmtBytes(q.free)}）`
     : (a.quota_error || '不可读');
+  const actions = slug ? `<div class="row card-actions">
+      <button class="act" data-drive-test="${esc(slug)}">测试</button>
+      ${a.primary ? pill('主账号', 'ok')
+        : `<button class="act" data-drive-primary="${esc(slug)}">设为主账号</button>`}
+      <button class="act" data-drive-delete="${esc(slug)}">删除</button>
+    </div>` : '';
   return `<article class="account-card">
     <div class="account-head">
-      <span class="email">${esc(a.account) || '（未记录邮箱）'}</span>
+      <span class="email">${esc(email) || '（未记录邮箱）'}</span>
+      ${a.primary ? pill('主账号', 'ok') : pill('普通账号', 'dim')}
       ${a.token_expired ? pill('token 已过期', 'bad') : pill('token 有效', 'ok')}
       <span class="spacer"></span>
-      <span class="hint">Drive 账号</span>
+      <span class="hint mono">${esc(slug) ? 'slug: ' + esc(slug) : 'Drive 账号'}</span>
     </div>
     <dl class="kv">
       <div><dt>token 过期时间</dt><dd class="mono">${esc(a.token_expiry) || '—'}</dd></div>
       <div><dt>配额</dt><dd>${q ? pill('可读', 'ok') : pill('不可读', 'warn')}
         <span class="hint mono">${esc(quotaText)}</span></dd></div>
     </dl>
+    ${actions}
   </article>`;
 }
 function renderDriveStatus(s) {
   const accounts = Array.isArray(s.accounts) && s.accounts.length ? s.accounts
-    : (s.has_oauth ? [{ account: s.account, token_expiry: s.token_expiry,
+    : (s.has_oauth ? [{ slug: s.primary || '', email: s.account, account: s.account,
+        primary: true, token_expiry: s.token_expiry,
         token_expired: s.token_expired, quota: s.quota, quota_error: s.quota_error }] : []);
   $('#driveAccounts').innerHTML = accounts.length
     ? accounts.map(renderDriveAccount).join('')
@@ -1047,8 +1064,10 @@ function renderDriveStatus(s) {
   $('#driveSharedRows').innerHTML = shared.map(([k, st, d]) =>
     `<tr><th style="width:120px">${esc(k)}</th><td>${st}</td>` +
     `<td class="hint mono" style="word-break:break-word">${d || '—'}</td></tr>`).join('');
+  const primaryAcct = accounts.find(a => a.primary) || accounts[0];
+  const primaryEmail = primaryAcct ? (primaryAcct.email || primaryAcct.account || '（未记录）') : '';
   $('#driveSummary').textContent = s.has_oauth
-    ? `账号 ${s.account || '（未记录）'} · ${s.crypt_ok ? 'crypt 已配置' : 'crypt 未配置'}`
+    ? `${accounts.length} 个账号 · 主账号 ${primaryEmail} · ${s.crypt_ok ? 'crypt 已配置' : 'crypt 未配置'}`
     : '还没有 Drive OAuth 凭证';
   renderDriveData(s);
 }
@@ -1103,6 +1122,35 @@ async function refreshDrive() {
 
 let driveAuthUrl = null;
 $('#driveRefresh').addEventListener('click', refreshDrive);
+$('#driveAddAccount').addEventListener('click', () => {
+  $('#driveAccount').value = '';
+  $('#driveAccount').focus();
+  toast('填新账号邮箱 → 点「发起授权」→ 授权后把跳转 URL 粘回来完成');
+});
+$('#driveAccounts').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-drive-test],button[data-drive-primary],button[data-drive-delete]');
+  if (!btn) return;
+  try {
+    if (btn.dataset.driveTest) {
+      const slug = btn.dataset.driveTest;
+      const r = await api('/api/drive/test', { method: 'POST', body: { slug } });
+      if (r.ok) toast(`账号 ${slug} 连通 · 已用 ` + fmtBytes(r.quota && r.quota.used));
+      else toast(`账号 ${slug} 测试失败：` + r.error, true);
+      await refreshDrive();
+    } else if (btn.dataset.drivePrimary) {
+      const slug = btn.dataset.drivePrimary;
+      await api('/api/drive/accounts/primary', { method: 'POST', body: { slug } });
+      toast('已切换主账号：' + slug);
+      await refreshDrive();
+    } else if (btn.dataset.driveDelete) {
+      const slug = btn.dataset.driveDelete;
+      if (!confirm(`删除账号 ${slug} 的 Drive 凭证？远端数据不会被删除。`)) return;
+      await api('/api/drive/accounts/delete', { method: 'POST', body: { slug } });
+      toast('账号已删除：' + slug);
+      await refreshDrive();
+    }
+  } catch (e) { toast(e.message, true); }
+});
 $('#driveTest').addEventListener('click', async () => {
   try {
     const r = await api('/api/drive/test', { method: 'POST' });
@@ -1145,10 +1193,10 @@ $('#driveCryptRotate').addEventListener('click', async () => {
   } catch (e) { toast(e.message, true); }
 });
 $('#driveRevoke').addEventListener('click', async () => {
-  if (!confirm('删除 Drive OAuth 凭证并从 rclone.conf 清空 [gdrive]？')) return;
+  if (!confirm('删除主账号的 Drive OAuth 凭证并从 rclone.conf 清空对应段？')) return;
   try {
-    await api('/api/drive/revoke', { method: 'POST' });
-    toast('Drive 凭证已删除');
+    const r = await api('/api/drive/revoke', { method: 'POST' });
+    toast('Drive 凭证已删除' + (r.slug ? '：' + r.slug : ''));
     await refreshDrive();
   } catch (e) { toast(e.message, true); }
 });
