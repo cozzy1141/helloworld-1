@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -61,8 +62,14 @@ MAX_VAULT_BYTES = 16 * 1024 * 1024
 RCLONE_TIMEOUT_S = 180.0
 
 #: Drive 凭证统一到 vault 后用的条目前缀；rclone.conf 是纯生成物。
+#: 单账号时代是 `drive/oauth`；多账号后每账号一条 `drive/oauth/<slug>`。
 DRIVE_OAUTH_ENTRY = "drive/oauth"
 DRIVE_CRYPT_ENTRY = "drive/crypt"
+DRIVE_ACCOUNT_PREFIX = "drive/oauth/"
+#: 记录主账号 slug 的小条目（非秘密）。缺省时回退到 cozzy1147 / 字典序第一个。
+DRIVE_PRIMARY_ENTRY = "drive/primary"
+#: 老单账号时代的账号 slug，迁移时兜底沿用，保证 cozzy1147 凭证不丢。
+LEGACY_DEFAULT_SLUG = "cozzy1147"
 DRIVE_SECTION = "gdrive"
 CRYPT_SECTION = "colab-lab-backup"
 CRYPT_REMOTE = "gdrive:colab-lab-backup"
@@ -710,39 +717,115 @@ def parse_about(text: str) -> dict[str, int]:
     return out
 
 
+def drive_slugify(value: str) -> str:
+    """把任意标识清洗成段名/条目名可用的 slug（小写，仅 [a-z0-9._-]）。"""
+    text = re.sub(r"[^a-z0-9._-]+", "-", (value or "").strip().lower()).strip("-._")
+    return text[:40]
+
+
+def drive_slug_from_email(email: str) -> str:
+    """邮箱取 local 部分清洗成 slug；没有 @ 时就地清洗。"""
+    value = (email or "").strip()
+    local = value.split("@", 1)[0] if "@" in value else value
+    return drive_slugify(local)
+
+
+def drive_account_slugs(vault: Vault) -> list[str]:
+    """vault 里现存的账号 slug（不含遗留的单账号 drive/oauth）。"""
+    return sorted(
+        name[len(DRIVE_ACCOUNT_PREFIX) :]
+        for name in vault.names()
+        if name.startswith(DRIVE_ACCOUNT_PREFIX)
+    )
+
+
+def resolve_primary_slug(vault: Vault, slugs: list[str] | None = None) -> str:
+    """主账号 slug：显式 drive/primary 优先，其次遗留的 cozzy1147，最后字典序首个。"""
+    if slugs is not None:
+        slugs = sorted(slugs)
+    else:
+        slugs = drive_account_slugs(vault)
+    if not slugs:
+        return ""
+    if DRIVE_PRIMARY_ENTRY in vault.names():
+        try:
+            chosen = str(vault.get(DRIVE_PRIMARY_ENTRY).get("slug") or "")
+        except VaultError:
+            chosen = ""
+        if chosen in slugs:
+            return chosen
+    if LEGACY_DEFAULT_SLUG in slugs:
+        return LEGACY_DEFAULT_SLUG
+    return slugs[0]
+
+
+def _drive_section(oauth: dict[str, Any], section: str) -> list[str]:
+    token = {
+        "access_token": oauth.get("access_token", ""),
+        "token_type": oauth.get("token_type") or "Bearer",
+        "refresh_token": oauth.get("refresh_token", ""),
+        "expiry": oauth.get("expiry", ""),
+    }
+    return [
+        f"[{section}]",
+        "type = drive",
+        f"scope = {oauth.get('scope') or DEFAULT_DRIVE_SCOPE}",
+        f"token = {json.dumps(token, separators=(',', ':'), ensure_ascii=False)}",
+        f"client_id = {oauth.get('client_id', '')}",
+        f"client_secret = {oauth.get('client_secret', '')}",
+    ]
+
+
+def _crypt_section(crypt: dict[str, Any], section: str, remote: str) -> list[str]:
+    # rclone 的 crypt 密码在配置里既可是 obscure 后的串，也可原样存放：
+    # Reveal 解不开时返回输入本身，所以这里写 vault 里的原值即可。
+    return [
+        f"[{section}]",
+        "type = crypt",
+        f"remote = {remote}",
+        f"password = {crypt.get('password', '')}",
+        f"password2 = {crypt.get('password2', '')}",
+    ]
+
+
 def _render_rclone_conf(oauth: dict[str, Any] | None, crypt: dict[str, Any] | None) -> str:
+    """单账号（遗留 drive/oauth）渲染：产出与多账号改造前完全一致。"""
     blocks: list[list[str]] = []
     if oauth is not None:
-        token = {
-            "access_token": oauth.get("access_token", ""),
-            "token_type": oauth.get("token_type") or "Bearer",
-            "refresh_token": oauth.get("refresh_token", ""),
-            "expiry": oauth.get("expiry", ""),
-        }
-        blocks.append(
-            [
-                f"[{DRIVE_SECTION}]",
-                "type = drive",
-                f"scope = {oauth.get('scope') or DEFAULT_DRIVE_SCOPE}",
-                f"token = {json.dumps(token, separators=(',', ':'), ensure_ascii=False)}",
-                f"client_id = {oauth.get('client_id', '')}",
-                f"client_secret = {oauth.get('client_secret', '')}",
-            ]
-        )
+        blocks.append(_drive_section(oauth, DRIVE_SECTION))
     if crypt is not None:
-        # rclone 的 crypt 密码在配置里既可是 obscure 后的串，也可原样存放：
-        # Reveal 解不开时返回输入本身，所以这里写 vault 里的原值即可。
-        blocks.append(
-            [
-                f"[{CRYPT_SECTION}]",
-                "type = crypt",
-                f"remote = {CRYPT_REMOTE}",
-                f"password = {crypt.get('password', '')}",
-                f"password2 = {crypt.get('password2', '')}",
-            ]
-        )
+        blocks.append(_crypt_section(crypt, CRYPT_SECTION, CRYPT_REMOTE))
     if not blocks:
         raise BackupError("vault 里没有 drive/oauth 或 drive/crypt，无法生成 rclone.conf")
+    return "\n\n".join("\n".join(block) for block in blocks) + "\n"
+
+
+def _render_rclone_conf_multi(
+    accounts: list[tuple[str, dict[str, Any]]],
+    crypt: dict[str, Any] | None,
+    primary: str,
+) -> str:
+    """多账号渲染：每账号 [gdrive-<slug>]/[colab-lab-backup-<slug>]，
+    末尾再附主账号别名 [gdrive]/[colab-lab-backup]，让 drive_scheduler 的
+    `gdrive:` / `colab-lab-backup:` 同步链路语义保持不变。"""
+    blocks: list[list[str]] = []
+    for slug, oauth in accounts:
+        blocks.append(_drive_section(oauth, f"{DRIVE_SECTION}-{slug}"))
+        if crypt is not None:
+            blocks.append(
+                _crypt_section(
+                    crypt,
+                    f"{CRYPT_SECTION}-{slug}",
+                    f"{DRIVE_SECTION}-{slug}:colab-lab-backup",
+                )
+            )
+    if not blocks:
+        raise BackupError("vault 里没有 drive/oauth/<slug> 或 drive/crypt，无法生成 rclone.conf")
+    primary_oauth = next((oauth for slug, oauth in accounts if slug == primary), None)
+    if primary_oauth is not None:
+        blocks.append(_drive_section(primary_oauth, DRIVE_SECTION))
+        if crypt is not None:
+            blocks.append(_crypt_section(crypt, CRYPT_SECTION, CRYPT_REMOTE))
     return "\n\n".join("\n".join(block) for block in blocks) + "\n"
 
 
@@ -754,23 +837,46 @@ def materialize_rclone(
 ) -> dict[str, Any]:
     """从 vault 的 drive/* 条目生成 rclone.conf（原子写，0600）。
 
-    返回的字典只含非敏感信息（路径、字节数、section 名、account）。
+    多账号时每个 `drive/oauth/<slug>` 生成一组 `<slug>` 段，并按主账号补别名段。
+    只有遗留 `drive/oauth`（单账号时代）时，产出与改造前完全一致。
+    返回的字典只含非敏感信息（路径、字节数、section 名、account、primary）。
     """
     v = vault or Vault(vault_path or default_vault_path(), default_key_path())
     target = Path(config_path or default_rclone_config()).expanduser()
     names = v.names()
-    oauth = v.get(DRIVE_OAUTH_ENTRY) if DRIVE_OAUTH_ENTRY in names else None
     crypt = v.get(DRIVE_CRYPT_ENTRY) if DRIVE_CRYPT_ENTRY in names else None
-    data = _render_rclone_conf(oauth, crypt).encode("utf-8")
+    slugs = sorted(
+        name[len(DRIVE_ACCOUNT_PREFIX) :] for name in names if name.startswith(DRIVE_ACCOUNT_PREFIX)
+    )
+    if slugs:
+        accounts = [(slug, v.get(DRIVE_ACCOUNT_PREFIX + slug)) for slug in slugs]
+        primary = resolve_primary_slug(v, slugs)
+        data = _render_rclone_conf_multi(accounts, crypt, primary).encode("utf-8")
+        sections: list[str] = []
+        for slug, _oauth in accounts:
+            sections.append(f"{DRIVE_SECTION}-{slug}")
+            if crypt is not None:
+                sections.append(f"{CRYPT_SECTION}-{slug}")
+        if primary:
+            sections.append(DRIVE_SECTION)
+            if crypt is not None:
+                sections.append(CRYPT_SECTION)
+        account = next((o.get("account", "") for s, o in accounts if s == primary), "")
+    else:
+        oauth = v.get(DRIVE_OAUTH_ENTRY) if DRIVE_OAUTH_ENTRY in names else None
+        primary = ""
+        data = _render_rclone_conf(oauth, crypt).encode("utf-8")
+        sections = [
+            name for name, present in ((DRIVE_SECTION, oauth), (CRYPT_SECTION, crypt)) if present
+        ]
+        account = (oauth or {}).get("account", "")
     _write_file_0600(target, data)
-    sections = [
-        name for name, present in ((DRIVE_SECTION, oauth), (CRYPT_SECTION, crypt)) if present
-    ]
     return {
         "config": str(target),
         "bytes": len(data),
         "sections": sections,
-        "account": (oauth or {}).get("account", ""),
+        "account": account,
+        "primary": primary,
     }
 
 
@@ -786,10 +892,72 @@ def ensure_rclone_config(
         names = v.names()
     except (VaultError, OSError):
         return None
-    if DRIVE_OAUTH_ENTRY not in names and DRIVE_CRYPT_ENTRY not in names:
+    has_account = any(name.startswith(DRIVE_ACCOUNT_PREFIX) for name in names)
+    if not has_account and DRIVE_OAUTH_ENTRY not in names and DRIVE_CRYPT_ENTRY not in names:
         return None
     materialize_rclone(config_path=target, vault=v)
     return target
+
+
+def set_drive_primary(vault: Vault, slug: str) -> None:
+    """把主账号指向 slug；slug 不属于现有账号时抛 BackupError。"""
+    if slug not in drive_account_slugs(vault):
+        raise BackupError(f"没有这个 Drive 账号：{slug}")
+    vault.put(DRIVE_PRIMARY_ENTRY, {"slug": slug}, {"source": "admin"})
+
+
+def _account_slug_for(vault: Vault, account: str) -> str:
+    """为账号挑 slug：邮箱 local 清洗优先，冲突时加数字后缀；空账号落遗留 slug。"""
+    base = drive_slug_from_email(account) or LEGACY_DEFAULT_SLUG
+    taken = set(drive_account_slugs(vault))
+    if base not in taken:
+        return base
+    # 同一邮箱重复授权视为同一账号（覆盖）；只有 slug 撞车但邮箱不同才加后缀，
+    # 这里拿不到邮箱差异，为避免把别家的数据改写，统一加后缀。
+    idx = 2
+    while f"{base}-{idx}" in taken:
+        idx += 1
+    return f"{base}-{idx}"
+
+
+def migrate_drive_oauth(vault: Vault) -> str | None:
+    """把遗留单账号 `drive/oauth` 迁移成 `drive/oauth/<slug>`，返回迁到的 slug。
+
+    只在没有分账号条目时执行，迁移成功后删除遗留键；重复调用幂等。
+    """
+    names = vault.names()
+    if DRIVE_OAUTH_ENTRY not in names or drive_account_slugs(vault):
+        return None
+    oauth = vault.get(DRIVE_OAUTH_ENTRY)
+    slug = drive_slug_from_email(oauth.get("account", "")) or LEGACY_DEFAULT_SLUG
+    vault.put(DRIVE_ACCOUNT_PREFIX + slug, oauth, vault.meta(DRIVE_OAUTH_ENTRY))
+    vault.delete(DRIVE_OAUTH_ENTRY)
+    if DRIVE_PRIMARY_ENTRY not in vault.names():
+        vault.put(DRIVE_PRIMARY_ENTRY, {"slug": slug}, {"source": "migration"})
+    return slug
+
+
+def get_drive_oauth(vault: Vault, slug: str) -> dict[str, Any] | None:
+    """取指定账号的 oauth 记录；分账号条目优先，遗留键仅在 slug 缺省时兜底。"""
+    name = DRIVE_ACCOUNT_PREFIX + slug
+    if name in vault.names():
+        return vault.get(name)
+    if not slug and DRIVE_OAUTH_ENTRY in vault.names():
+        return vault.get(DRIVE_OAUTH_ENTRY)
+    return None
+
+
+def delete_drive_account(vault: Vault, slug: str) -> bool:
+    """删除某账号的 oauth 条目；被删的是主账号时顺带把主账号让给剩余首个。"""
+    removed = vault.delete(DRIVE_ACCOUNT_PREFIX + slug)
+    remaining = drive_account_slugs(vault)
+    if removed:
+        if remaining:
+            if resolve_primary_slug(vault, remaining) not in remaining:
+                vault.put(DRIVE_PRIMARY_ENTRY, {"slug": remaining[0]}, {"source": "admin"})
+        elif DRIVE_PRIMARY_ENTRY in vault.names():
+            vault.delete(DRIVE_PRIMARY_ENTRY)
+    return removed
 
 
 def _read_secret_file(path: Path) -> str:
@@ -858,11 +1026,14 @@ def migrate_drive(
         "scope": section.get("scope") or DEFAULT_DRIVE_SCOPE,
         "account": account,
     }
+    slug = drive_slug_from_email(account) or LEGACY_DEFAULT_SLUG
     v.put(
-        DRIVE_OAUTH_ENTRY,
+        DRIVE_ACCOUNT_PREFIX + slug,
         oauth,
         {"source": "rclone-migration", **({"account": account} if account else {})},
     )
+    if DRIVE_PRIMARY_ENTRY not in v.names():
+        v.put(DRIVE_PRIMARY_ENTRY, {"slug": slug}, {"source": "rclone-migration"})
     v.put(
         DRIVE_CRYPT_ENTRY,
         {"password": passwords[0], "password2": passwords[1]},
@@ -891,9 +1062,11 @@ def migrate_drive(
         "vault": str(v.path),
         "config": materialized["config"],
         "account": account,
+        "slug": slug,
+        "primary": materialized.get("primary", slug),
         "backed_up": backed_up,
         "deleted_plaintext": deleted,
-        "entries": [DRIVE_OAUTH_ENTRY, DRIVE_CRYPT_ENTRY],
+        "entries": [DRIVE_ACCOUNT_PREFIX + slug, DRIVE_CRYPT_ENTRY],
     }
 
 

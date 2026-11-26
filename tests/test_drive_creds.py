@@ -138,9 +138,10 @@ class DriveCredsTest(unittest.TestCase):
             crypt_dir=self.crypt_dir,
             account="user@example.com",
         )
-        self.assertIn(vault_backup.DRIVE_OAUTH_ENTRY, self.v.names())
+        self.assertIn("drive/oauth/user", self.v.names())
+        self.assertIn(vault_backup.DRIVE_PRIMARY_ENTRY, self.v.names())
         self.assertIn(vault_backup.DRIVE_CRYPT_ENTRY, self.v.names())
-        oauth = self.v.get(vault_backup.DRIVE_OAUTH_ENTRY)
+        oauth = self.v.get("drive/oauth/user")
         self.assertEqual(oauth["access_token"], "OLD_ACC")
         self.assertEqual(oauth["client_id"], "cid-123")
         self.assertEqual(oauth["account"], "user@example.com")
@@ -194,6 +195,85 @@ class DriveCredsTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertTrue(self.config_path.exists())
+
+    # ---- 多账号 ----
+
+    def _seed_account(self, slug: str, email: str, access: str) -> None:
+        self.v.put(
+            f"drive/oauth/{slug}",
+            {
+                "client_id": "cid",
+                "client_secret": "sec",
+                "access_token": access,
+                "refresh_token": f"ref-{slug}",
+                "expiry": "2030-01-01T00:00:00.000000Z",
+                "scope": "drive.file",
+                "account": email,
+            },
+            {"source": "test", "account": email},
+        )
+
+    def test_migrate_legacy_oauth_to_per_account_key(self):
+        self._seed_vault()
+        migrated = vault_backup.migrate_drive_oauth(self.v)
+        self.assertEqual(migrated, "user")
+        self.assertNotIn(vault_backup.DRIVE_OAUTH_ENTRY, self.v.names())
+        self.assertIn("drive/oauth/user", self.v.names())
+        self.assertEqual(self.v.get("drive/oauth/user")["access_token"], "acc")
+        # 主账号跟着落位；重复调用幂等
+        self.assertEqual(self.v.get(vault_backup.DRIVE_PRIMARY_ENTRY), {"slug": "user"})
+        self.assertIsNone(vault_backup.migrate_drive_oauth(self.v))
+
+    def test_migrate_legacy_falls_back_to_default_slug_without_account(self):
+        self.v.put(vault_backup.DRIVE_OAUTH_ENTRY, {"access_token": "x", "account": ""})
+        migrated = vault_backup.migrate_drive_oauth(self.v)
+        self.assertEqual(migrated, vault_backup.LEGACY_DEFAULT_SLUG)
+        self.assertIn(f"drive/oauth/{vault_backup.LEGACY_DEFAULT_SLUG}", self.v.names())
+
+    def test_materialize_multi_account_emits_sections_and_primary_alias(self):
+        self._seed_account("cozzy1147", "cozzy1147@gmail.com", "acc-a")
+        self._seed_account("backup2", "backup2@gmail.com", "acc-b")
+        self.v.put(vault_backup.DRIVE_CRYPT_ENTRY, {"password": "p1", "password2": "p2"})
+        vault_backup.set_drive_primary(self.v, "cozzy1147")
+
+        result = vault_backup.materialize_rclone(self.vault_path, self.config_path, vault=self.v)
+        self.assertEqual(result["primary"], "cozzy1147")
+        cp = configparser.RawConfigParser()
+        cp.read(self.config_path)
+        self.assertIn("gdrive-cozzy1147", cp.sections())
+        self.assertIn("colab-lab-backup-cozzy1147", cp.sections())
+        self.assertIn("gdrive-backup2", cp.sections())
+        self.assertIn("colab-lab-backup-backup2", cp.sections())
+        # 主账号别名段仍存在，drive_scheduler 的 gdrive:/colab-lab-backup: 不断链
+        self.assertIn("gdrive", cp.sections())
+        self.assertIn("colab-lab-backup", cp.sections())
+        self.assertEqual(
+            cp["colab-lab-backup-backup2"]["remote"], "gdrive-backup2:colab-lab-backup"
+        )
+        self.assertEqual(cp["colab-lab-backup"]["remote"], "gdrive:colab-lab-backup")
+        self.assertEqual(
+            json.loads(cp["gdrive"]["token"])["access_token"],
+            json.loads(cp["gdrive-cozzy1147"]["token"])["access_token"],
+        )
+        self.assertEqual(json.loads(cp["gdrive-backup2"]["token"])["access_token"], "acc-b")
+
+    def test_primary_defaults_to_legacy_slug_then_first(self):
+        self._seed_account("zeta", "zeta@gmail.com", "z")
+        self._seed_account("alpha", "alpha@gmail.com", "a")
+        self.assertEqual(vault_backup.resolve_primary_slug(self.v), "alpha")
+        vault_backup.set_drive_primary(self.v, "zeta")
+        self.assertEqual(vault_backup.resolve_primary_slug(self.v), "zeta")
+        self._seed_account("cozzy1147", "cozzy1147@gmail.com", "c")
+        self.v.delete(vault_backup.DRIVE_PRIMARY_ENTRY)
+        self.assertEqual(vault_backup.resolve_primary_slug(self.v), "cozzy1147")
+
+    def test_delete_account_reassigns_primary(self):
+        self._seed_account("a", "a@x.com", "1")
+        self._seed_account("b", "b@x.com", "2")
+        vault_backup.set_drive_primary(self.v, "a")
+        self.assertTrue(vault_backup.delete_drive_account(self.v, "a"))
+        self.assertEqual(vault_backup.resolve_primary_slug(self.v), "b")
+        self.assertNotIn("drive/oauth/a", self.v.names())
 
 
 if __name__ == "__main__":
