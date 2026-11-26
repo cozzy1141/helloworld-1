@@ -26,6 +26,12 @@ LeaseManager 调用 + colab_proxy 控制文件写入 + rotation.json 状态落�
   Promote + Stop 旧租约；proxy 目标已是 warm，无需再切。
 * 后继失败 → ClearDraining：proxy 目标切回 active，继续用当前租约。
 
+兜底（2026-11-26）：active 剩余寿命低于 ``lead_s``、没有 STARTING/ACTIVE
+的 warm、且本轮 ``pick_account`` 找不到可用账号时，``plan()`` 会发出一次
+``FallbackRescue``：控制器在旧租约自然断掉前 best-effort 拉回工作区。每个
+租约只抢救一次（状态文件 ``rescued_leases``），失败只记救援日志，不影响
+轮转/Stop/tick。阈值直接复用 ``lead_s``，不引入新配置。
+
 回退：``rotation.json`` 里 ``enabled=false``（默认）时控制器只做
 dry-run——每 tick 用 enabled=true 的语义算 plan、写状态文件，不动
 任何租约、不写 proxy 控制文件；同时 ``LeaseManager.rotation_managed``
@@ -310,6 +316,8 @@ class RotationController:
         self._state: dict[str, Any] | None = None
         self._last_plan: dict[str, Any] | None = None
         self._action_history: list[dict[str, Any]] = []
+        #: 已抢救过的租约 id（兜底与前 Stop 共用；持久化到状态文件）。
+        self._rescued_leases: set[str] = set()
         self._load_state()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -345,6 +353,9 @@ class RotationController:
         history = doc.get("action_history") or []
         if isinstance(history, list):
             self._action_history = [h for h in history if isinstance(h, dict)][-MAX_ACTION_HISTORY:]
+        rescued = doc.get("rescued_leases") or []
+        if isinstance(rescued, list):
+            self._rescued_leases = {str(x) for x in rescued if isinstance(x, str)}
 
     def _reload_config(self) -> None:
         try:
@@ -604,7 +615,14 @@ class RotationController:
             # 否则 plan() 直接返回空动作、看不到“将会发生什么”；
             # 执行与否只由 self.config.enabled 决定，与 plan 用的配置无关。
             plan_cfg = self.config if self.config.enabled else replace(self.config, enabled=True)
-            plan = rot.plan(now, plan_cfg, accounts, leases, active_sessions=sessions)
+            plan = rot.plan(
+                now,
+                plan_cfg,
+                accounts,
+                leases,
+                active_sessions=sessions,
+                rescued_leases=self._rescued_leases,
+            )
         self._last_plan = {
             "reason": plan.reason,
             "actions": [type(a).__name__ for a in plan.actions],
@@ -749,6 +767,10 @@ class RotationController:
                 "status_after": (rec or {}).get("status"),
             }
             self._set_proxy_target(action.backend, now)
+        elif isinstance(action, rot.FallbackRescue):
+            # 临期且后继无望：best-effort 抢救工作区，不动租约、不切代理。
+            self._rescue_lease(action.lease_id, before or {}, trigger="fallback")
+            detail = {"lease_id": action.lease_id, "backend": action.backend}
         elif isinstance(action, rot.StopLease):
             # Stop 前抢救旧 runtime 上的未提交工作：失败绝不阻塞 Stop。
             self._rescue_before_stop(action.lease_id, before or {})
@@ -771,25 +793,49 @@ class RotationController:
         self._record_action(now, action, detail, before or {})
 
     def _rescue_before_stop(self, lease_id: str, before: dict[str, rot.LeaseView]) -> None:
-        """Stop 前拉回旧 runtime 工作区；任何失败都吞掉，只为不阻塞 Stop。
+        """Stop 前拉回旧 runtime 工作区（每租约最多一次）。"""
+        self._rescue_lease(lease_id, before, trigger="stop")
 
-        ``pre_stop_rescue`` 自身也应内部容错，这里再包一层：抢救代码异常、
-        超时、提供方缺失都只记告警，随后照常执行 Stop。用 ``before`` 里的租约名
-        （backend 名，如 ``colab-c``）作为数据源键；没有快照时跳过。
+    def _rescue_lease(
+        self, lease_id: str, before: dict[str, rot.LeaseView], *, trigger: str
+    ) -> None:
+        """best-effort 抢救租约工作区；失败只记日志，绝不阻塞调用方。
+
+        ``trigger=stop`` 是原有 StopLease 前抢救，``trigger=fallback`` 是临期
+        且后继无望时的兜底。两者共用 ``_rescued_leases``（持久化到状态文件）
+        去重：同一租约只抢救一次，兜底拉过就不再在 Stop 时重复拉。
+
+        ``pre_stop_rescue`` 自身也应内部容错，这里再包一层：异常、超时、
+        提供方缺失都只记救援日志/告警，随后照常 Stop 或进入下一轮 tick。
+        数据源键取 ``before`` 里的租约名（backend 名，如 ``colab-c``）。
         """
-        if self._pre_stop_rescue is None:
+        if lease_id in self._rescued_leases:
+            logger.info(
+                "rescue_skip lease_id=%s trigger=%s reason=already-rescued", lease_id, trigger
+            )
             return
+        # 先占位再调用：失败的租约也不再每 30 秒重试一次昂贵抢救。
+        self._rescued_leases.add(lease_id)
         view = before.get(lease_id)
         backend = view.name if view is not None else ""
         if not backend:
+            logger.info("rescue_skip lease_id=%s trigger=%s reason=no-backend", lease_id, trigger)
+            return
+        if self._pre_stop_rescue is None:
+            logger.info(
+                "rescue_skip lease_id=%s backend=%s trigger=%s reason=no-rescue-provider",
+                lease_id,
+                backend,
+                trigger,
+            )
             return
         try:
             self._pre_stop_rescue(lease_id, backend)
-        except Exception as exc:  # noqa: BLE001 — 抢救失败绝不能阻塞 Stop
+        except Exception as exc:  # noqa: BLE001 — 抢救失败绝不能阻塞轮转/Stop
             self._record_alert(
                 "rescue_failed",
-                f"Stop 前抢救失败（继续 Stop）：lease_id={lease_id} "
-                f"{type(exc).__name__}: {exc}",
+                f"{trigger} 抢救失败（不阻塞轮转）：lease_id={lease_id} "
+                f"backend={backend} {type(exc).__name__}: {exc}",
             )
 
     def _apply_managed_flag(self) -> None:
@@ -847,6 +893,7 @@ class RotationController:
                 slug: ledger.to_dict() for slug, ledger in sorted(self._ledgers.items())
             },
             "settled_leases": sorted(self._settled),
+            "rescued_leases": sorted(self._rescued_leases),
             "proxy_generation": self._proxy_generation,
         }
         self._state = doc
@@ -883,6 +930,7 @@ class RotationController:
             "usage": {},
             "usage_detail": {},
             "settled_leases": sorted(self._settled),
+            "rescued_leases": sorted(self._rescued_leases),
             "proxy_generation": self._proxy_generation,
         }
 

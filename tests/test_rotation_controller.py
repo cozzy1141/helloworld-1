@@ -597,6 +597,84 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(mgr.calls, [])
         self.assertTrue(any(a["kind"] == "no_successor" for a in self._state()["alerts"]))
 
+    def test_fallback_rescue_runs_once_and_survives_restart(self):
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 100)])
+        seen: list[tuple[str, str]] = []
+        rescue = lambda lid, backend: seen.append((lid, backend))
+        ctl = self._controller(
+            mgr,
+            accounts_provider=lambda: account_dicts("primary"),
+            pre_stop_rescue=rescue,
+        )
+        first = ctl.tick(NOW)
+        self.assertTrue(any(isinstance(a, rot.FallbackRescue) for a in first.actions))
+        self.assertEqual(seen, [("L1", "colab-a")])
+        self.assertEqual(mgr.calls, [], "兜底抢救不能动租约/停租约")
+        state = self._state()
+        self.assertEqual(state["rescued_leases"], ["L1"])
+        self.assertIn("FallbackRescue", state["last_plan"]["actions"])
+
+        second = ctl.tick(NOW + 30)
+        self.assertFalse(any(isinstance(a, rot.FallbackRescue) for a in second.actions))
+        self.assertEqual(seen, [("L1", "colab-a")], "同一租约不能每 30s 重复抢救")
+
+        # 进程重启后从 rotation.json 状态文件恢复去重集合。
+        restarted = self._controller(
+            mgr,
+            accounts_provider=lambda: account_dicts("primary"),
+            pre_stop_rescue=rescue,
+        )
+        third = restarted.tick(NOW + 60)
+        self.assertFalse(any(isinstance(a, rot.FallbackRescue) for a in third.actions))
+        self.assertEqual(seen, [("L1", "colab-a")])
+
+    def test_fallback_rescue_failure_only_alerts_and_keeps_active(self):
+        def boom(lease_id, backend):
+            raise RuntimeError("sync pull exploded")
+
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 100)])
+        ctl = self._controller(
+            mgr, accounts_provider=lambda: account_dicts("primary"), pre_stop_rescue=boom
+        )
+        first = ctl.tick(NOW)
+        self.assertEqual(first.reason, "no successor account")
+        self.assertEqual(mgr.calls, [])
+        self.assertEqual(mgr._find("L1")["status"], "active")
+        failed = [a for a in self._state()["alerts"] if a["kind"] == "rescue_failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("L1", failed[0]["message"])
+
+        # 失败也只抢救一次，并且下一轮 tick 不抛异常。
+        second = ctl.tick(NOW + 30)
+        self.assertFalse(any(isinstance(a, rot.FallbackRescue) for a in second.actions))
+        self.assertEqual(
+            len([a for a in self._state()["alerts"] if a["kind"] == "rescue_failed"]), 1
+        )
+
+    def test_fallback_rescue_skips_later_pre_stop_rescue_for_same_lease(self):
+        # 兜底已经拉过 L1：之后 warm 就绪走正常 handoff 时不再重复拉。
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(json.dumps({"rescued_leases": ["L1"]}))
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 100,
+                    draining=True,
+                    draining_since=NOW - 400,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        seen: list[tuple[str, str]] = []
+        ctl = self._controller(mgr, pre_stop_rescue=lambda lid, b: seen.append((lid, b)))
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.reason, "handoff complete")
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+        self.assertEqual(seen, [])
+
     def test_list_failure_skips_execution(self):
         mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
         mgr.list_error = RuntimeError("state 读失败")
