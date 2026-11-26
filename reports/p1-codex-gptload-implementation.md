@@ -59,6 +59,16 @@ $ go test -count=1 ./internal/agents/         # ok  30.7s
 $ go test -count=1 ./cmd/bridge/              # ok  24.6s
 ```
 
+复核（control-plane 用 `go1.27.4`，`PATH=/home/collin/.local/go/bin`）：
+
+```
+$ go build ./...                 # BUILD OK
+$ go vet ./...                   # 无输出
+$ go test ./internal/agents/ ./cmd/bridge/
+ok  github.com/stickland1101/bridge/internal/agents   39.5s
+ok  github.com/stickland1101/bridge/cmd/bridge        25.3s
+```
+
 ## 四、本地冒烟（注册前确认命令形态）
 
 用控制面测试前缀 `/home/collin/.local/codexacp-test`（已装 2.12.0），按 spec 命令形态跑
@@ -129,20 +139,60 @@ conversation: codeg://session/637
 transcript 路径：`~/.local/share/codeg/acp-transcripts/codex-remote/01a21667-....jsonl`
 （header 记 `cwd=/home/collin/codex-verify`；update 含 tool_call / usage / turn_end）。
 
+> 说明：`tasks.jsonl` 的 `agent` 字段是**本地内存开销分类**，不是身份字段。
+> `cmd/acp-remote` 的 `agentFromAdapter` 只识别 `claude` / `pi`，未知 adapter 一律
+> 归为 `pi`（codex-acp 的 `dist/index.js` 就落在这个默认分支），所以该行显示
+> `agent:"pi"` 属预期。身份以 codeg 会话 / transcript header 的
+> `agent:"custom:codex-remote"` 为准。
+
+### 独立复核（06:31 由本会话重跑一次，非复用上面那次）
+
+派同一个 `custom:codex-remote` 读 `/home/collin/codex-verify-independent/marker.txt`
+（远端 `/work/codex-verify-independent`），回复原样返回标记：
+
+```
+CODEX-GPTLOAD-VERIFY-INDEPENDENT
+
+CODEX-GPTLOAD-VERIFY
+```
+
+| 项 | 值 |
+|---|---|
+| external id（ACP session） | `01a2168d-416a-78f2-a07a-064956b9a33a` |
+| transcript header agent | `custom:codex-remote` |
+| 后端 | **colab**（tasks.jsonl `kind=acp backend=colab cwd=/work/codex-verify-independent`） |
+| 模型 | **deepseek-flash**（`turn_end.model`） |
+| 工具调用 | `tool_call` `exec_command` kind=read，`exit_code=0`，terminal 输出即标记 token |
+| turn 结束 | `stopReason=end_turn`，`durationMs=9832` |
+| token | `usage_update` used=`15243` / window `258400` |
+| disconnect | 结束后 `agent status` 的 `liveSessions=[]`，`acp_list_connections` 中 codex 连接 0 条 |
+
+同一时刻复核 Colab 实际产物：`/work/codexacp/.../dist/index.js`（2.12.0，755）、
+`/work/.codex/config.toml`（0600，UUID `9a4fe655-275c-4c9d-8ccf-47eb85a6f651`，
+两份 header 齐全，含 `[projects."/work"] trust_level="trusted"`）、`/work` 余量 104G、
+Node v22.23.4 / npm 10.8.2。codeg 注册表实查 `codex-remote`：`launchable=true`、
+adapter 指向 `/work/codexacp/.../dist/index.js`、env 含两个 key 占位、sha 前缀
+`c24af523a24b66a8`。
+
 ## 六、执行端（后做）— 仍阻塞，未做
 
-收尾前重查：
+06:31 收尾前再查一次（本会话复核，输出原文）：
 
 ```
 $ bridge exec -why -backend agent
+trace=7add3286 backend=- reason=-
+order=
 rejected=agent: http 503: empty body
+
 $ bridge sched why codex
-rejected agent  unhealthy
-backend agent   ok=false sessions=0/0 mem_avail=0MB
+reason: local full（本机内存余量不足：adapter 需 120MB+64MB，只剩 49MB）；
+        远端 agent 同样进不去——远端会话仍要在本机占一个 adapter
+rejected agent  local adapter budget (headroom 49MB < need 184MB)
 ```
 
-relay agent 组 agents 仍为 0，直连 22 超时，通路未恢复。**未硬派、未安装、未验证执行端**，
-不谎称完成。待通路恢复后按以下清单补做（`AGENT=<执行端后端名>`，先确认磁盘）：
+relay `18880/agent` 组 `agents` 仍为 0（`18881/colab` 组为 1）。执行端通路未恢复，
+**未硬派、未安装、未验证执行端**，不谎称完成。待通路恢复后按以下清单补做
+（`AGENT=<执行端后端名>`，先确认磁盘）：
 
 ```
 # 0) 确认执行端可用与磁盘余量（codex-acp 约 442M，之前执行端只剩 2.9G）
