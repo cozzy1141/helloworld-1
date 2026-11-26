@@ -350,7 +350,7 @@
       </div>
       <div class="hint" id="driveSummary">加载中…</div>
       <div class="account-list" id="driveAccounts"></div>
-      <div class="row" id="driveFinishRow" style="display:none; margin-top:12px">
+      <div class="row" id="driveFinishRow" style="margin-top:12px">
         <input id="driveRedirectUrl" placeholder="粘贴跳转后的整条 URL（http://localhost:8765/?code=...）" size="70">
         <button class="act primary" id="driveFinishOauth">完成</button>
       </div>
@@ -1278,7 +1278,6 @@ $('#driveFinishOauth').addEventListener('click', async () => {
       redirect_url: $('#driveRedirectUrl').value.trim(),
     }});
     toast('Drive 凭证已保存' + (r.account ? '：' + r.account : ''));
-    $('#driveFinishRow').style.display = 'none';
     $('#driveRedirectUrl').value = '';
     await refreshDrive();
   } catch (e) { toast(e.message, true); }
