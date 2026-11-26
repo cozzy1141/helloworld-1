@@ -205,7 +205,9 @@ func Create(ctx context.Context, id string, opts CreateOptions) (CreateResult, e
 	// 6. 冒烟。
 	smoke := opts.Smoke
 	if smoke == nil {
-		smoke = defaultSmoke
+		smoke = func(ctx context.Context, d Driver, spec Spec) SmokeResult {
+			return defaultSmoke(ctx, d, spec, prefix)
+		}
 	}
 	sm := smoke(ctx, d, spec)
 	res.Smoke = sm
@@ -291,13 +293,18 @@ func sameStrings(a, b []string) bool {
 // 直接跑 adapter 上会把 CodeBuddy 的 Node 堆压到 OOM 崩掉（实测 core dump，
 // stdout 提前关闭）。因此本地冒烟只带「驱动自己的」认证/模型 env，
 // 不继承模板外壳变量；远端路径类目录 env 重定向到临时目录。
-func defaultSmoke(ctx context.Context, d Driver, spec Spec) SmokeResult {
+func defaultSmoke(ctx context.Context, d Driver, spec Spec, prefix string) SmokeResult {
 	env := driverSmokeEnv(d, spec)
+	// 驱动的冒烟专用 env 最后覆盖（如把 CODEX_HOME 指到控制面可用目录）。
+	for k, v := range d.SmokeEnv {
+		env[k] = expandHome(v)
+	}
 	return RunSmoke(ctx, SmokeOptions{
-		Bin:    installedBin(AgentPrefix(d.RegistryID), d),
-		Args:   d.ACPArgs,
-		Env:    env,
-		Prompt: d.SmokeTest,
+		Bin:          installedBin(prefix, d),
+		Args:         d.ACPArgs,
+		Env:          env,
+		Authenticate: d.SmokeAuth,
+		Prompt:       d.SmokeTest,
 	})
 }
 
@@ -323,6 +330,9 @@ func driverSmokeEnv(d Driver, spec Spec) map[string]string {
 	}
 	if d.Auth.Kind == AuthGatewayKey {
 		take(d.Auth.EnvKey)
+		for _, k := range d.Auth.ExtraKeyEnvs {
+			take(k)
+		}
 		take(d.Auth.BaseURLEnv)
 	}
 	if d.ModelConfig.Kind == ModelEnv {

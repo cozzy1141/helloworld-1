@@ -46,6 +46,9 @@ type SmokeOptions struct {
 	Env map[string]string
 	// Prompt 是冒烟任务文本（驱动 SmokeTest）。
 	Prompt string
+	// Authenticate 非空时，在 initialize 之后调用 ACP authenticate(methodId)。
+	// codex-acp 走 "api-key"（配合 CODEX_API_KEY）；CodeBuddy 留空。
+	Authenticate string
 	// Cwd 是会话工作目录（放一个已知内容的探针文件）。
 	Cwd string
 	// Timeout 是整体超时（默认 3 分钟）。
@@ -170,6 +173,14 @@ func RunSmoke(ctx context.Context, opts SmokeOptions) SmokeResult {
 	sc.Buffer(make([]byte, 0, 64*1024), 8<<20)
 
 	var sessionID string
+	// id 分配：initialize 恒为 1；有 authenticate 时它为 2，session/new 顺延。
+	authID := 0
+	newID := 2
+	if opts.Authenticate != "" {
+		authID = 2
+		newID = 3
+	}
+	promptID := newID + 1
 	promptSent := false
 	var assistant strings.Builder
 
@@ -233,22 +244,38 @@ func RunSmoke(ctx context.Context, opts SmokeOptions) SmokeResult {
 				}
 				continue
 			}
-			// 响应：按 id 分派。
+			// 响应：按 id 分派。id 取决于是否插入 authenticate 步。
 			if len(m.ID) > 0 && len(m.Result) > 0 {
 				var idNum int
 				if json.Unmarshal(m.ID, &idNum) != nil {
 					continue
 				}
 				switch idNum {
-				case 1: // initialize 完成 → session/new
-					if err := send(map[string]any{
-						"jsonrpc": "2.0", "id": 2, "method": "session/new",
+				case 1: // initialize 完成 → authenticate（可选）或 session/new
+					if authID > 0 {
+						if err := send(map[string]any{
+							"jsonrpc": "2.0", "id": authID, "method": "authenticate",
+							"params": map[string]any{"methodId": opts.Authenticate},
+						}); err != nil {
+							res.Error = "发送 authenticate 失败: " + err.Error()
+							return finish()
+						}
+					} else if err := send(map[string]any{
+						"jsonrpc": "2.0", "id": newID, "method": "session/new",
 						"params": map[string]any{"cwd": cwd, "mcpServers": []any{}},
 					}); err != nil {
 						res.Error = "发送 session/new 失败: " + err.Error()
 						return finish()
 					}
-				case 2: // session/new 返回 sessionId → prompt
+				case authID: // authenticate 完成 → session/new
+					if err := send(map[string]any{
+						"jsonrpc": "2.0", "id": newID, "method": "session/new",
+						"params": map[string]any{"cwd": cwd, "mcpServers": []any{}},
+					}); err != nil {
+						res.Error = "发送 session/new 失败: " + err.Error()
+						return finish()
+					}
+				case newID: // session/new 返回 sessionId → prompt
 					var r struct {
 						SessionID string `json:"sessionId"`
 					}
@@ -261,7 +288,7 @@ func RunSmoke(ctx context.Context, opts SmokeOptions) SmokeResult {
 					opts.logf("冒烟：session %s", sessionID)
 					promptSent = true
 					if err := send(map[string]any{
-						"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+						"jsonrpc": "2.0", "id": promptID, "method": "session/prompt",
 						"params": map[string]any{
 							"sessionId": sessionID,
 							"prompt":    []map[string]any{{"type": "text", "text": prompt}},
@@ -270,7 +297,7 @@ func RunSmoke(ctx context.Context, opts SmokeOptions) SmokeResult {
 						res.Error = "发送 session/prompt 失败: " + err.Error()
 						return finish()
 					}
-				case 3: // prompt 结束 → 判定
+				case promptID: // prompt 结束 → 判定
 					var r struct {
 						StopReason string `json:"stopReason"`
 					}

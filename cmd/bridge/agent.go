@@ -1253,7 +1253,7 @@ func cmdAgentCreate(args []string) {
 	skipRegister := fs.Bool("skip-register", false, "只渲染 spec，不注册")
 	dryRun := fs.Bool("dry-run", false, "只探测与打印计划，不安装/不注册/不写盘")
 	apiKey := fs.String("api-key", "", "直接提供网关 key（否则读环境或 env 文件）")
-	prefix := fs.String("prefix", "", "隔离安装前缀")
+	prefix := fs.String("prefix", "", "隔离安装前缀（默认 ~/.local/share/bridge/agents/<id>）")
 	manifest := fs.String("manifest", "", "manifest 路径")
 	timeout := fs.Duration("timeout", 8*time.Minute, "整体超时")
 	fs.Parse(args[1:])

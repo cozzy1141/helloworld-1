@@ -89,6 +89,10 @@ type AuthSpec struct {
 	GatewayEnvFile string
 	// GatewayKeyVar 是 GatewayEnvFile 里承载 key 的变量名。
 	GatewayKeyVar string
+	// ExtraKeyEnvs 是需要写入同一个网关 key 的额外环境变量名。
+	// 例如 codex 同时读 CODEX_GPTLOAD_API_KEY（config.toml 的 env_key）和
+	// CODEX_API_KEY（ACP authenticate 的 api-key）。仅 gateway-key 类生效。
+	ExtraKeyEnvs []string
 	// Note 写清前置条件，create 失败时原样报给用户。
 	Note string
 }
@@ -108,8 +112,15 @@ type Driver struct {
 	Auth        AuthSpec          // 认证方式与前条件
 	BypassProbe string            // 如何探测权限模式（文档化）
 	MCPMode     string            // wrapper | native-passthrough | none
-	HistoryDir  string            // agent 历史目录（如 ~/.codebuddy/projects/）
-	SmokeTest   string            // 冒烟任务描述
+	// SmokeAuth 是本地冒烟在 initialize 之后要调用的 ACP authenticate methodId
+	// （如 codex 的 "api-key"）。空表示不调用 authenticate。
+	SmokeAuth string
+	// SmokeEnv 是仅本地冒烟使用的额外环境变量（非密钥），在驱动 Env 之后覆盖。
+	// 用于把远端路径类变量（如 CODEX_HOME=/work/.codex）改指到控制面可用的
+	// 目录；值支持前导 ~ 展开。
+	SmokeEnv   map[string]string
+	HistoryDir string // agent 历史目录（如 ~/.codebuddy/projects/）
+	SmokeTest  string // 冒烟任务描述
 	// Resident 是 manifest 默认常驻标记（create 默认 false=按需）。
 	Resident bool
 }

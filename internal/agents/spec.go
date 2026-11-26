@@ -316,6 +316,9 @@ func driverEnvWhitelist(d Driver) string {
 	}
 	if d.Auth.Kind == AuthGatewayKey {
 		add(d.Auth.EnvKey)
+		for _, k := range d.Auth.ExtraKeyEnvs {
+			add(k)
+		}
 		add(d.Auth.BaseURLEnv)
 	}
 	return strings.Join(keys, ",")
@@ -333,8 +336,15 @@ func mergeEnv(base map[string]string, d Driver, authKey string) map[string]strin
 	}
 	// 认证（gateway-key）：写 key 与 baseURL。
 	if d.Auth.Kind == AuthGatewayKey {
-		if d.Auth.EnvKey != "" && authKey != "" {
-			out[d.Auth.EnvKey] = authKey
+		if authKey != "" {
+			if d.Auth.EnvKey != "" {
+				out[d.Auth.EnvKey] = authKey
+			}
+			for _, k := range d.Auth.ExtraKeyEnvs {
+				if k != "" {
+					out[k] = authKey
+				}
+			}
 		}
 		if d.Auth.BaseURLEnv != "" && d.Auth.BaseURL != "" {
 			out[d.Auth.BaseURLEnv] = d.Auth.BaseURL
