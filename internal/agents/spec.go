@@ -72,9 +72,14 @@ func RenderAntigravitySpec(registryID string) ([]byte, error) {
 	for _, k := range setKeys {
 		args = append(args, "-set", k+"="+d.Env[k])
 	}
+	// 注意：这里故意不写 -mcp-url。acp-remote 的默认值是公网 relay
+	// wss://colab.uglycat.cc/v1/mcp，远端 wrapper（bridge-ws-mcp-client）
+	// 拨它才能通。之前模板里的 ws://127.0.0.1:18996/v1/mcp 是控制面
+	// 回环地址，远端根本没人在听：Antigravity 的 harness 会在 MCP
+	// 连接上卡 5 分钟然后整个 turn 失败（2026-11-26 Colab 实测），
+	// 而 Pi（丢弃 MCP）/ Qoder（不阻塞）碰巧不受影响。不要把它加回来。
 	args = append(args,
 		"-log",
-		"-mcp-url", "ws://127.0.0.1:18996/v1/mcp",
 		"-mcp-wrapper", "/work/.bridge/bin/codeg-mcp",
 		"-fallback",
 		"--",

@@ -135,6 +135,14 @@ func TestRenderAntigravitySpec(t *testing.T) {
 	if !hasArg(args, "-mcp-wrapper", "/work/.bridge/bin/codeg-mcp") {
 		t.Errorf("args 缺少 -mcp-wrapper：%v", args)
 	}
+	// -mcp-url 绝不能是控制面回环地址：远端 wrapper 拨不通会让
+	// Antigravity 的 turn 在 MCP 上卡 5 分钟后失败；留空走
+	// acp-remote 默认的公网 relay wss://colab.uglycat.cc/v1/mcp。
+	for i, a := range args {
+		if a == "-mcp-url" {
+			t.Errorf("args 不应覆盖 -mcp-url（第 %d 个参数后是 %q）：%v", i, args[i+1], args)
+		}
+	}
 	if !hasArg(args, "-fallback") {
 		t.Errorf("args 缺少 -fallback")
 	}
