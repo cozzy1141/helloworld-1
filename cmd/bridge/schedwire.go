@@ -94,6 +94,7 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 			MemWorkingMB:   h.MemWorkingMB,
 			MemHighMB:      h.MemHighMB,
 			MemMaxMB:       h.MemMaxMB,
+			CgroupKnown:    backendCgroupKnown(row.OK, h),
 			Load1:          h.Load1,
 			CPU:            h.CPU,
 			Sessions:       h.Sessions,
@@ -118,6 +119,26 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 		out = append(out, c)
 	}
 	return out
+}
+
+// backendCgroupKnown 判断一个后端上报的 cgroup 数字是否可信。
+//
+// 三种"不可信"：
+//   - 后端不健康（拉不到 health）：数字全是零值，不是"用了 0MB"；
+//   - 新执行端显式报 cgroup_readable=false（容器里路径解析失败）；
+//   - 旧执行端压根不报 cgroup 字段（working/high/max 全 0 且健康）。
+//
+// 只有"健康 + 没被显式否定 + 确实报了数字"才算已知。这样 sched why 里
+// 离线的 agent 和读不到 cgroup 的 colab 都会显示 "-"，而不是骗人的 0MB。
+func backendCgroupKnown(ok bool, h client.Health) bool {
+	if !ok {
+		return false
+	}
+	if h.CgroupReadable != nil {
+		return *h.CgroupReadable
+	}
+	// 旧执行端不报 cgroup_readable：以"是否报了任何 cgroup 数字"为准。
+	return h.MemWorkingMB > 0 || h.MemHighMB > 0 || h.MemMaxMB > 0
 }
 
 // configuredBackends 返回 backends.json 里配置的全部远端后端名。

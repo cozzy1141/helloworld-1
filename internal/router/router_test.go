@@ -460,3 +460,56 @@ func TestHealthDebounceRecoveryNeedsConsecutiveOK(t *testing.T) {
 		t.Fatalf("连续 3 次成功仍未标回 healthy: %+v", got)
 	}
 }
+
+// 执行端报 cgroup_readable=false 时，即使带 high/max 也不能拿假的 working
+// 算余量——否则等于把"读不到"当成"满额余量"。
+func TestCgroupHeadroomRespectsReadableFlag(t *testing.T) {
+	no := false
+	h := client.Health{
+		MemHighMB: 1000, MemWorkingMB: 0, CgroupReadable: &no,
+	}
+	if got := cgroupHeadroom(h); got != 0 {
+		t.Fatalf("cgroup_readable=false 时余量应为 0（无可用约束），得到 %d", got)
+	}
+
+	yes := true
+	h.CgroupReadable = &yes
+	if got := cgroupHeadroom(h); got != 1000 {
+		t.Fatalf("可读时应为 1000-0=1000，得到 %d", got)
+	}
+
+	// 旧执行端不报 cgroup_readable（nil）：保持旧口径。
+	h.CgroupReadable = nil
+	if got := cgroupHeadroom(h); got != 1000 {
+		t.Fatalf("nil 时应沿用旧口径 1000，得到 %d", got)
+	}
+}
+
+// 报可读=false 的执行端不能被选去跑 300MB 会话（除非宿主内存够且有量）。
+func TestCandidatesSkipUnknownCgroupOnlyByHost(t *testing.T) {
+	srv := fakeHealth(t, map[string]any{
+		"ok": true, "session": true, "sessions": 0, "max_sessions": 6,
+		"mem_total_mb": 1024, "mem_high_mb": 1024, "mem_working_mb": 0,
+		"cgroup_readable": false,
+		// 宿主只剩 100MB：扣 reserve 512 后为负，不能接 300MB。
+		"mem_avail_mb": 100, "load1": 0.1, "cpu": 2,
+	})
+	cfg := Config{HealthTTLS: 30, Backends: []client.Backend{
+		{Name: "blinded", URL: srv.URL, Priority: 100, Session: true},
+	}}
+	rt := &Router{cfg: cfg, cache: map[string]cached{}}
+	if got := names(rt.CandidatesFor(context.Background(), Request{NeedSession: true, EstMB: 300})); len(got) != 0 {
+		t.Fatalf("宿主内存不够时不应选它，got=%v", got)
+	}
+	// 给足宿主内存：应当可接（cgroup 那道闸被跳过）。
+	roomy := fakeHealth(t, map[string]any{
+		"ok": true, "session": true, "sessions": 0, "max_sessions": 6,
+		"mem_total_mb": 1024, "mem_high_mb": 1024, "mem_working_mb": 0,
+		"cgroup_readable": false, "mem_avail_mb": 4000, "load1": 0.1, "cpu": 2,
+	})
+	cfg.Backends = []client.Backend{{Name: "roomy", URL: roomy.URL, Priority: 100, Session: true}}
+	rt = &Router{cfg: cfg, cache: map[string]cached{}}
+	if got := names(rt.CandidatesFor(context.Background(), Request{NeedSession: true, EstMB: 300})); len(got) != 1 {
+		t.Fatalf("宿主内存充足时应可接，got=%v", got)
+	}
+}
