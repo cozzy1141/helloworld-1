@@ -274,6 +274,7 @@ class RotationController:
         proxy_status_path: str | Path | None = None,
         accounts_provider: Callable[[], Iterable[Any]] | None = None,
         session_count_provider: Callable[[str], int | None] | None = None,
+        pre_stop_rescue: Callable[[str, str], None] | None = None,
         now: Callable[[], float] | None = None,
         tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
     ) -> None:
@@ -292,6 +293,9 @@ class RotationController:
         )
         self._accounts_provider = accounts_provider
         self._session_count_provider = session_count_provider
+        #: Stop 旧租约前的 best-effort 抢救（拉回工作区）。任何失败都不能阻塞
+        #: Stop，调用处已包 try/except；None 表示不抢救。
+        self._pre_stop_rescue = pre_stop_rescue
         self.now = now or time.time
         self.tick_interval_s = max(1.0, float(tick_interval_s))
         self.config, self.account_configs, self._config_warnings = load_rotation_config(
@@ -548,22 +552,30 @@ class RotationController:
         return max(legacy, key=lambda lease: lease.created) if legacy else None
 
     def _active_sessions(self, active: rot.LeaseView | None) -> int | None:
-        """draining 的 active 若代理旧后端连接数已归零，视为已排空（提前交接）。
+        """draining 的 active 上的真实会话数；0 才算排空（提前交接）。
 
-        注意代理连接数里可能含 bridge HTTP client 的 idle keep-alive
-        （约 90s 才消失），所以它只作为“提前结束排空”的信号，硬兜底仍是
-        plan() 的 drain_timeout_s。非 draining 时不读连接数。
+        配置了 ``session_count_provider`` 时以它为准：它读执行端 ``/v1/health``
+        的真实会话计数，能区分“代理还有 idle keep-alive 残留连接（约 90s 才消失）”
+        和“真的还有会话”。只有真实会话数为 0 才判定排空；提供方读不到（连不上/
+        超时/未知 backend）时返回 None，退回 plan() 的 ``drain_timeout_s`` 时间口径。
+
+        未配置提供方时保持旧逻辑：代理旧后端连接数为 0 视为提前排空，否则按时间。
+        非 draining 时不读任何计数。
         """
         if active is None or not active.draining:
+            return None
+        if self._session_count_provider is not None:
+            try:
+                real = self._session_count_provider(active.name)
+            except Exception:  # noqa: BLE001 — 会话数源失败时退回时间口径
+                real = None
+            if real is not None:
+                return real
+            # 提供方失败：按时间口径，绝不用代理连接数（含 keep-alive 残留）误判。
             return None
         connections = self._proxy_connections(active.name)
         if connections == 0:
             return 0
-        if self._session_count_provider is not None:
-            try:
-                return self._session_count_provider(active.name)
-            except Exception:  # noqa: BLE001 — 会话数源失败时退回时间口径
-                return None
         return None
 
     def tick(self, now: float | None = None) -> rot.Plan:
@@ -738,6 +750,8 @@ class RotationController:
             }
             self._set_proxy_target(action.backend, now)
         elif isinstance(action, rot.StopLease):
+            # Stop 前抢救旧 runtime 上的未提交工作：失败绝不阻塞 Stop。
+            self._rescue_before_stop(action.lease_id, before or {})
             rec = mgr.stop(action.lease_id, force_unassign=action.force_unassign, reason="rotation")
             detail = {
                 "lease_id": action.lease_id,
@@ -755,6 +769,28 @@ class RotationController:
         else:  # pragma: no cover - plan() 只产出上面这些 Action
             self._record_alert("unknown_action", f"未知 Action：{action!r}")
         self._record_action(now, action, detail, before or {})
+
+    def _rescue_before_stop(self, lease_id: str, before: dict[str, rot.LeaseView]) -> None:
+        """Stop 前拉回旧 runtime 工作区；任何失败都吞掉，只为不阻塞 Stop。
+
+        ``pre_stop_rescue`` 自身也应内部容错，这里再包一层：抢救代码异常、
+        超时、提供方缺失都只记告警，随后照常执行 Stop。用 ``before`` 里的租约名
+        （backend 名，如 ``colab-c``）作为数据源键；没有快照时跳过。
+        """
+        if self._pre_stop_rescue is None:
+            return
+        view = before.get(lease_id)
+        backend = view.name if view is not None else ""
+        if not backend:
+            return
+        try:
+            self._pre_stop_rescue(lease_id, backend)
+        except Exception as exc:  # noqa: BLE001 — 抢救失败绝不能阻塞 Stop
+            self._record_alert(
+                "rescue_failed",
+                f"Stop 前抢救失败（继续 Stop）：lease_id={lease_id} "
+                f"{type(exc).__name__}: {exc}",
+            )
 
     def _apply_managed_flag(self) -> None:
         """enabled 时让 LeaseManager 停掉旧 maybe_rotate；关闭时恢复回退路径。"""
