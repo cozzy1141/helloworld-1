@@ -3545,8 +3545,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"轮转日志配置失败（控制器仍会运行，但只写状态文件）：{exc}", file=sys.stderr)
     try:
         import rotation_controller as rotation_controller_mod
+        import rotation_rescue as rotation_rescue_mod
 
-        app.rotation_controller = rotation_controller_mod.RotationController(app.leases)
+        # 真实会话数：读旧后端 relay 端口 /v1/health，让排空按“还有没有会话”
+        # 判断，而不是代理连接数（含约 90s 的 idle keep-alive 残留）。提供方
+        # 读不到时控制器退回 drain_timeout_s 时间口径，绝不让排空判断崩掉。
+        session_count_provider = rotation_rescue_mod.make_session_count_provider()
+        # Stop 前抢救：把旧 runtime 的工作区拉回控制面带时间戳目录；失败只记
+        # 日志、绝不阻塞 Stop。bridge 二进制缺失时提供方内部跳过。
+        pre_stop_rescue = rotation_rescue_mod.make_pre_stop_rescue(
+            bridge_bin=app.bridge_bin,
+            token_file=app.relay_token_file,
+            dest_root=config.state_dir() / rotation_rescue_mod.RESCUE_DIRNAME,
+        )
+        app.rotation_controller = rotation_controller_mod.RotationController(
+            app.leases,
+            session_count_provider=session_count_provider,
+            pre_stop_rescue=pre_stop_rescue,
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"警告：轮转控制器初始化失败：{exc}", file=sys.stderr)
     if not app.auth.has_password():

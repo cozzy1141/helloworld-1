@@ -411,6 +411,163 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(plan.reason, "handoff complete")
         self.assertIn(("promote", "L2"), mgr.calls)
 
+    def test_real_sessions_block_early_handoff_even_if_proxy_zero(self):
+        # 核心回归：代理连接数已归零（keep-alive 残留也可能 0），但真实会话
+        # 仍 > 0 时绝不能提前交接——否则旧 runtime 上的会话被断。
+        self.status_path.parent.mkdir(parents=True, exist_ok=True)
+        self.status_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "target": "colab-a",
+                    "generation": 1,
+                    "connections": {"colab-a": 0, "colab-b": 1},
+                    "updated": NOW,
+                }
+            )
+        )
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 10,  # 远未到 drain_timeout
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr, session_count_provider=lambda backend: 2)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.reason, "draining")
+        self.assertNotIn(("stop", "L1", False, "rotation"), mgr.calls)
+
+    def test_real_sessions_zero_ends_drain_even_if_proxy_busy(self):
+        # 反向：代理还挂着残留连接（keep-alive > 0），但真实会话已为 0，
+        # 应视为已排空、提前交接。
+        self.status_path.parent.mkdir(parents=True, exist_ok=True)
+        self.status_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "target": "colab-a",
+                    "generation": 1,
+                    "connections": {"colab-a": 3, "colab-b": 1},
+                    "updated": NOW,
+                }
+            )
+        )
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 10,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr, session_count_provider=lambda backend: 0)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.reason, "handoff complete")
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+
+    def test_session_provider_failure_falls_back_to_time(self):
+        # 提供方失败（返回 None）必须退回时间口径：未到 drain_timeout 时不交接，
+        # 也绝不能因为异常把 tick 搞崩。
+        def boom(backend):
+            raise RuntimeError("health endpoint down")
+
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 10,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr, session_count_provider=boom)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.reason, "draining")
+        self.assertNotIn(("stop", "L1", False, "rotation"), mgr.calls)
+
+    def test_session_provider_none_falls_back_to_time_then_timeout_hands_off(self):
+        # 提供方持续读不到（None）：到 drain_timeout 后仍应按时交接。
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 301,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr, session_count_provider=lambda backend: None)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.reason, "handoff complete")
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+
+    def test_pre_stop_rescue_runs_before_stop_with_backend(self):
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 301,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        seen: list[tuple[str, str]] = []
+        ctl = self._controller(
+            mgr, pre_stop_rescue=lambda lid, backend: seen.append((lid, backend))
+        )
+        ctl.tick(NOW)
+        self.assertEqual(seen, [("L1", "colab-a")])
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+
+    def test_rescue_failure_does_not_block_stop(self):
+        # 硬要求：抢救抛异常时 Stop 仍必须执行，且留一条告警。
+        def boom(lease_id, backend):
+            raise RuntimeError("sync pull exploded")
+
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 301,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr, pre_stop_rescue=boom)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.reason, "handoff complete")
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+        self.assertEqual(mgr._find("L1")["status"], "stopped")
+        self.assertTrue(any(a["kind"] == "rescue_failed" for a in self._state()["alerts"]))
+
     def test_warm_failed_clears_draining_and_proxy_back(self):
         mgr = FakeLeaseManager(
             [
