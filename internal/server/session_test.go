@@ -232,3 +232,117 @@ func TestHealthReportsChildHomeAndPiDirs(t *testing.T) {
 		t.Fatalf("pi_session_dir=%q want %q", h.PiSessionDir, want)
 	}
 }
+
+// 轮转后全新运行时缺 cwd 时，拨号应就地建目录后 101，而不是 400。
+func TestHandleSessionCreatesMissingCwd(t *testing.T) {
+	root := t.TempDir()
+	srv := newTestServer(t, Config{MaxJobs: 2, MaxSessions: 4, AllowSession: true, AllowedRoots: []string{root}})
+
+	missing := filepath.Join(root, "new", "nested", "work")
+	// 1. 缺失的 cwd：握手成功，且目录被建出来。
+	u, hdr := signedSessionURL(srv, missing, []string{"sleep", "30"})
+	conn, resp, err := websocket.DefaultDialer.Dial(u, hdr)
+	if err != nil {
+		code := 0
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		t.Fatalf("缺失 cwd 握手失败: %v (http %d)", err, code)
+	}
+	conn.Close()
+	if st, err := os.Stat(missing); err != nil || !st.IsDir() {
+		t.Fatalf("缺失的 cwd 未被创建: %v", err)
+	}
+	// 2. 再拨一次同一 cwd：幂等，同样成功。
+	u2, hdr2 := signedSessionURL(srv, missing, []string{"sleep", "30"})
+	conn2, resp2, err := websocket.DefaultDialer.Dial(u2, hdr2)
+	if err != nil {
+		code := 0
+		if resp2 != nil {
+			code = resp2.StatusCode
+		}
+		t.Fatalf("已存在 cwd 二次握手失败: %v (http %d)", err, code)
+	}
+	conn2.Close()
+	// 3. 越界 cwd：仍 403。
+	other := t.TempDir()
+	outside := filepath.Join(other, "work")
+	u3, hdr3 := signedSessionURL(srv, outside, []string{"sleep", "30"})
+	conn3, resp3, err := websocket.DefaultDialer.Dial(u3, hdr3)
+	if err == nil {
+		conn3.Close()
+		t.Fatal("越界 cwd 握手竟然成功")
+	}
+	if resp3 == nil || resp3.StatusCode != http.StatusForbidden {
+		got := 0
+		if resp3 != nil {
+			got = resp3.StatusCode
+		}
+		t.Fatalf("越界 cwd 期望 403，得到 %d (%v)", got, err)
+	}
+	// 4. 已存在文件作 cwd：仍 400。
+	f := filepath.Join(root, "afile")
+	if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u4, hdr4 := signedSessionURL(srv, f, []string{"sleep", "30"})
+	conn4, resp4, err := websocket.DefaultDialer.Dial(u4, hdr4)
+	if err == nil {
+		conn4.Close()
+		t.Fatal("文件作 cwd 握手竟然成功")
+	}
+	if resp4 == nil || resp4.StatusCode != http.StatusBadRequest {
+		got := 0
+		if resp4 != nil {
+			got = resp4.StatusCode
+		}
+		t.Fatalf("文件作 cwd 期望 400，得到 %d (%v)", got, err)
+	}
+	// 5. 未签名：401，且目录不能被建出来（鉴权在建目录之前）。
+	missing2 := filepath.Join(root, "noauth", "work")
+	q := url.Values{}
+	q.Set("cwd", missing2)
+	q.Add("arg", "sleep")
+	q.Add("arg", "30")
+	plain := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/session?" + q.Encode()
+	conn5, resp5, err := websocket.DefaultDialer.Dial(plain, nil)
+	if err == nil {
+		conn5.Close()
+		t.Fatal("未签名握手竟然成功")
+	}
+	if resp5 == nil || resp5.StatusCode != http.StatusUnauthorized {
+		got := 0
+		if resp5 != nil {
+			got = resp5.StatusCode
+		}
+		t.Fatalf("未签名期望 401，得到 %d (%v)", got, err)
+	}
+	if _, err := os.Stat(missing2); !os.IsNotExist(err) {
+		t.Fatalf("未签名请求竟然建出了目录: %v", err)
+	}
+}
+
+// exec 同款：缺失的 cwd 应就地建目录后执行，而不是 400。
+func TestExecCreatesMissingCwd(t *testing.T) {
+	root := t.TempDir()
+	srv := newTestServer(t, Config{MaxJobs: 2, MaxSessions: 4, AllowSession: true, AllowedRoots: []string{root}})
+	missing := filepath.Join(root, "exec", "work")
+	c := client.New(client.Backend{Name: "t", URL: srv.URL, Token: testToken})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var out strings.Builder
+	code, err := c.Exec(ctx, client.ExecReq{Argv: []string{"echo", "hi"}, Cwd: missing}, func(ev client.Event) {
+		if ev.T == "out" {
+			out.Write(ev.Bytes())
+		}
+	})
+	if err != nil {
+		t.Fatalf("缺失 cwd 的 exec 失败: %v", err)
+	}
+	if code != 0 || !strings.Contains(out.String(), "hi") {
+		t.Fatalf("exec 结果异常: code=%d out=%q", code, out.String())
+	}
+	if st, err := os.Stat(missing); err != nil || !st.IsDir() {
+		t.Fatalf("缺失的 cwd 未被创建: %v", err)
+	}
+}

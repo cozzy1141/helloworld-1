@@ -126,7 +126,21 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
-	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
+	// 轮转后的全新运行时 /work 可能为空：目录不存在时就地创建，而不是 400。
+	// resolvePath 已把路径限定在 AllowedRoots 内；只读/会话禁用检查在前。
+	// 与 handleFSPut 的 MkdirAll 同款语义；建失败才 400；已存在文件仍 400。
+	if st, err := os.Stat(cwd); err != nil {
+		if os.IsNotExist(err) {
+			if mkerr := os.MkdirAll(cwd, 0o755); mkerr != nil {
+				http.Error(w, mkerr.Error(), http.StatusBadRequest)
+				return
+			}
+			logf("exec cwd created: %s", cwd)
+		} else {
+			http.Error(w, "cwd not a directory", http.StatusBadRequest)
+			return
+		}
+	} else if !st.IsDir() {
 		http.Error(w, "cwd not a directory", http.StatusBadRequest)
 		return
 	}
