@@ -123,6 +123,47 @@ class RotationPlanTest(unittest.TestCase):
         self.assertFalse(row["ok"])
         self.assertIn("预算", row["reason"])
 
+    def test_no_warm_no_account_near_expiry_emits_fallback_rescue(self):
+        exhausted = acc(
+            "b", "colab-b", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget()
+        )
+        leases = [lease("L1", "a", "colab-a", expires_at=NOW + 3500)]
+        p = rot.plan(
+            NOW, cfg(lead_s=3600), [acc("a", "colab-a"), exhausted], leases
+        )
+        self.assertIsNone(p.warm)
+        self.assertEqual(p.reason, "no successor account")
+        rescues = [a for a in p.actions if isinstance(a, rot.FallbackRescue)]
+        self.assertEqual([(a.lease_id, a.backend) for a in rescues], [("L1", "colab-a")])
+        self.assertTrue(
+            any(isinstance(a, rot.Alert) and a.kind == "no_successor" for a in p.actions)
+        )
+        self.assertFalse(any(isinstance(a, rot.StopLease) for a in p.actions))
+
+        # 控制器状态里已抢救过：同一租约下一轮（30s 后）不再发动作。
+        p2 = rot.plan(
+            NOW + 30,
+            cfg(lead_s=3600),
+            [acc("a", "colab-a"), exhausted],
+            leases,
+            rescued_leases={"L1"},
+        )
+        self.assertFalse(any(isinstance(a, rot.FallbackRescue) for a in p2.actions))
+
+    def test_fallback_threshold_follows_lead_s(self):
+        # 阈值复用 lead_s：把它调小后同样的剩余寿命不再触发兜底。
+        exhausted = acc(
+            "b", "colab-b", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget()
+        )
+        p = rot.plan(
+            NOW,
+            cfg(lead_s=600),
+            [acc("a", "colab-a"), exhausted],
+            [lease("L1", "a", "colab-a", expires_at=NOW + 3500)],
+        )
+        self.assertEqual(p.actions, [])
+        self.assertIn("healthy", p.reason)
+
     def test_cooldown_and_min_interval(self):
         cooling = acc("b", "colab-b", cooldown_until=NOW + 100)
         p = rot.plan(

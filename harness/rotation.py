@@ -7,6 +7,8 @@
   真正的副作用（LeaseManager.create/stop、bridge draining、affinity 改写）
   由 RotationController 执行；本模块因此可以完全离线单测。
 * 硬不变量：**后继 lease 到 READY（active）之前，绝不停旧的 active lease。**
+* 兜底：临期且既没有 warm、又没有可用账号时，发出一次 FallbackRescue，
+  让控制器在旧租约自然断掉前把工作区拉回来（best-effort、每租约仅一次）。
 * 账号选择复用 scheduler 的语义：停用 / 冷却 / 最小间隔 / 失败退避，再叠加
   24h / 7d 的滚动预算。Google 不公布真实配额，所以预算只是软约束，靠
   412/429 反馈修正。
@@ -137,6 +139,14 @@ class StopLease:
 @dataclass(frozen=True)
 class UnassignLease:
     lease_id: str
+
+
+@dataclass(frozen=True)
+class FallbackRescue:
+    """临期且后继无望时的 last-resort 抢救；只拉工作区，不动租约。"""
+
+    lease_id: str
+    backend: str
 
 
 @dataclass(frozen=True)
@@ -280,11 +290,15 @@ def plan(
     leases: Iterable[LeaseView],
     *,
     active_sessions: int | None = None,
+    rescued_leases: Iterable[str] = (),
 ) -> Plan:
     """给出一轮轮转应该执行的动作。
 
     ``active_sessions``：当前 active 后端上的会话/任务数；None 表示未知，
     此时 draining 只按 ``drain_timeout_s`` 计时（Phase 1 exec-only 的用法）。
+
+    ``rescued_leases``：控制器状态里已经抢救过的 lease id；同一租约不再
+    发兜底动作，避免每 30 秒重复拉一次工作区。
     """
     accounts = list(accounts)
     leases = list(leases)
@@ -446,6 +460,13 @@ def plan(
         out.reason = f"create successor, remaining={remaining:.0f}s"
     else:
         out.actions.append(Alert("no_successor", "临期但没有可用账号"))
+        # 兜底：本轮 pick_account 没拿到账号，且没有 STARTING/ACTIVE 的 warm
+        # （走到这里 warm 必为空），旧租约会在 lead_s 内自然断掉。此时先
+        # best-effort 抢救工作区，宁可多拉一次也不要白白丢掉未提交内容。
+        # 阈值就是 lead_s，不再引入新配置；去重由控制器传入的已抢救集合做。
+        done = set(rescued_leases)
+        if warm is None and active.id and active.name and active.id not in done:
+            out.actions.append(FallbackRescue(active.id, active.name))
         out.reason = "no successor account"
     return out
 
