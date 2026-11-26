@@ -158,6 +158,7 @@ class AdminDriveTest(unittest.TestCase):
             rclone_runner=self.fake,
             drive_quota_cache_path=self.base / "drive-quota-cache.json",
             drive_backup_state_path=self.base / "backup-state.json",
+            drive_sync_state_path=self.base / "drive-sync.json",
         )
         self.audit_path = base / "audit.jsonl"
         self._orig_audit = aa.AUDIT_PATH
@@ -817,6 +818,7 @@ class AdminDriveWireTest(unittest.TestCase):
             rclone_runner=FakeRclone(),
             drive_quota_cache_path=self.base / "drive-quota-cache.json",
             drive_backup_state_path=self.base / "backup-state.json",
+            drive_sync_state_path=self.base / "drive-sync-state.json",
             drive_userinfo_url=self.stub.userinfo_url,
             drive_token_url=self.stub.token_url,
         )

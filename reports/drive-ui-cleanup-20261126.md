@@ -154,4 +154,19 @@ Google 官方端点的网络可达性与 cozzy1147 的 refresh_token 是否仍�
 
 本次改动不含任何凭证、token 或密钥。
 
+
+## 复核补记（控制面，2026-11-26 23:48 CST）
+
+分支拉回控制面后复跑 `tests/test_admin_drive.py`：30/32，
+`test_status_with_oauth_reports_local_state_without_rclone` 与
+`test_status_without_oauth` 失败，断言首屏 quota 为 None，但返回了
+13:46 全量同步落盘的 quota（used 150.9 MiB）。根因不是产品逻辑：
+`drive_status` 会用上次同步落盘的 quota 给顶层配额兜底（本地读盘，
+不跑 rclone，符合要求 3），而测试只隔离了 quota 缓存路径，没隔离
+`drive_sync_state_path`，于是读到了控制面真实的
+`drive-sync.json`。Colab 沙箱里没有这个文件，所以当时 32/32。
+修复：两处 `aa.App(...)` 构造都补上隔离的 `drive_sync_state_path`
+（临时目录内），与已隔离的 `_app_with_data` 一致。补完后控制面复跑
+32/32。
+
 DRIVE-UI-CLEANUP-DONE
