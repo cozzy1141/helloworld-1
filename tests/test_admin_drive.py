@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import configparser
 import http.client
+import http.server
 import json
 import os
 import re
@@ -16,7 +17,9 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
@@ -24,8 +27,31 @@ sys.path.insert(0, str(ROOT / "harness"))
 import admin_app as aa  # noqa: E402
 import cred  # noqa: E402
 import scheduler as sch  # noqa: E402
+import vault_backup  # noqa: E402
 
 PASSWORD = "test-password-123"
+
+
+class _FakeCredentials:
+    def __init__(self) -> None:
+        self.token = "tok-new"
+        self.refresh_token = "ref-new"
+        self.expiry = None
+
+
+class _FakeFlow:
+    """替代 InstalledAppFlow：不联网，直接给一个成功换来的 token。"""
+
+    def __init__(self) -> None:
+        self.redirect_uri = ""
+        self.credentials: _FakeCredentials | None = None
+
+    @classmethod
+    def from_client_config(cls, config, scopes):
+        return cls()
+
+    def fetch_token(self, authorization_response=None, code_verifier=None):
+        self.credentials = _FakeCredentials()
 
 
 class FakeRclone:
@@ -130,6 +156,9 @@ class AdminDriveTest(unittest.TestCase):
             drive_rclone_bin="rclone",
             drive_rclone_config=self.config,
             rclone_runner=self.fake,
+            drive_quota_cache_path=self.base / "drive-quota-cache.json",
+            drive_backup_state_path=self.base / "backup-state.json",
+            drive_sync_state_path=self.base / "drive-sync.json",
         )
         self.audit_path = base / "audit.jsonl"
         self._orig_audit = aa.AUDIT_PATH
@@ -237,7 +266,7 @@ class AdminDriveTest(unittest.TestCase):
         self.assertNotIn("gdrive", cp.sections())
         self.assertIn("colab-lab-backup", cp.sections())
 
-    def test_status_with_oauth_reports_quota_and_expiry(self):
+    def test_status_with_oauth_reports_local_state_without_rclone(self):
         self.vault.put(
             "drive/oauth",
             {
@@ -259,13 +288,35 @@ class AdminDriveTest(unittest.TestCase):
         self.assertTrue(data["crypt_ok"])
         self.assertEqual(data["account"], "u@example.com")
         self.assertFalse(data["token_expired"])
-        self.assertEqual(data["quota"]["total"], 15 * 1024**3)
+        # 首屏只读本地 vault：配额未知、且一次 rclone 都没跑。
+        self.assertIsNone(data["quota"])
+        self.assertIsNone(data["accounts"][0]["quota"])
+        self.assertEqual(self.fake.calls, [])
+        # 点「测试」才实时探测并写缓存，之后 status 用缓存秒回。
+        _, tested = self.req("POST", "/api/drive/test", {})
+        self.assertTrue(tested["ok"])
+        self.assertEqual(tested["quota"]["total"], 15 * 1024**3)
+        _, data2 = self.req("GET", "/api/drive/status")
+        self.assertEqual(data2["quota"]["total"], 15 * 1024**3)
+        self.assertEqual(data2["accounts"][0]["quota"]["total"], 15 * 1024**3)
+        self.assertIsNotNone(data2["quota_checked_at"])
+        self.assertFalse(data2["quota_stale"])
 
-    def test_oauth_start_requires_client(self):
+    def test_oauth_start_defaults_to_rclone_official_client(self):
+        # 不再要求手填 client，也不复用 vault 里已停用项目的 client。
+        self.vault.put(
+            "drive/oauth/old",
+            {"client_id": "1014160490159-old.apps.googleusercontent.com",
+             "client_secret": "OLDSECRET", "account": "old@example.com"},
+        )
         self.login()
         code, data = self.req("POST", "/api/drive/oauth/start", {})
-        self.assertEqual(code, 400, data)
-        self.assertEqual(data["error_code"], "drive_client_missing")
+        self.assertEqual(code, 200, data)
+        self.assertIn(aa.RCLONE_DRIVE_CLIENT_ID, data["auth_url"])
+        self.assertNotIn("1014160490159", data["auth_url"])
+        state = self.app._drive_oauth_states[data["state"]]
+        self.assertEqual(state["client_id"], aa.RCLONE_DRIVE_CLIENT_ID)
+        self.assertNotIn("OLDSECRET", json.dumps(data))
 
     def test_oauth_start_builds_auth_url(self):
         import importlib.util
@@ -327,6 +378,7 @@ class AdminDriveTest(unittest.TestCase):
             drive_data_dir=data_dir,
             drive_data_remote="fake:data",
             drive_sync_state_path=self.base / "drive-sync.json",
+            drive_quota_cache_path=self.base / "drive-quota-cache-2.json",
         )
         app.auth.set_password(PASSWORD)
         httpd = aa.make_server("127.0.0.1", 0, app)
@@ -442,8 +494,18 @@ class AdminDriveTest(unittest.TestCase):
         self.assertEqual(data["account"], "cozzy1147@gmail.com")
         for entry in accounts:
             self.assertTrue(entry["has_oauth"])
-            self.assertEqual(entry["quota"]["total"], 15 * 1024**3)
+            # 配额走缓存：没点「测试」前不探测（status 不跑 rclone）。
+            self.assertIsNone(entry["quota"])
             self.assertFalse(entry["token_expired"])
+        self.assertEqual(self.fake.calls, [])
+        # 单账号「测试」只刷新该账号缓存，其它账号仍保持未知。
+        _, tested = self.req("POST", "/api/drive/test", {"slug": "backup2"})
+        self.assertTrue(tested["ok"], tested)
+        self.assertEqual(tested["remote"], "gdrive-backup2:")
+        _, data2 = self.req("GET", "/api/drive/status")
+        by_slug = {a["slug"]: a for a in data2["accounts"]}
+        self.assertEqual(by_slug["backup2"]["quota"]["total"], 15 * 1024**3)
+        self.assertIsNone(by_slug["cozzy1147"]["quota"])
 
     def test_delete_account_endpoint(self):
         self._seed_account("a", "a@example.com")
@@ -510,9 +572,321 @@ class AdminDriveTest(unittest.TestCase):
         for secret in ("ACCESSTOKEN", "SUPERSECRET1", "SUPERSECRET2", "sec-u", "ref-u"):
             self.assertNotIn(secret, blob)
 
+    # —— 「未记录邮箱」修复：userinfo 补全 / OAuth finish / 本地缓存 ——
+
+    def test_status_backfills_missing_email_via_userinfo(self):
+        self._seed_account("cozzy1147", "")
+        calls: list[str] = []
+
+        def userinfo(token):
+            calls.append(token)
+            return "cozzy1147@gmail.com"
+
+        self.app._drive_userinfo_fn = userinfo
+        self.login()
+        code, data = self.req("GET", "/api/drive/status")
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["account"], "cozzy1147@gmail.com")
+        self.assertEqual(data["accounts"][0]["email"], "cozzy1147@gmail.com")
+        self.assertEqual(
+            vault_backup.get_drive_oauth(self.vault, "cozzy1147")["account"],
+            "cozzy1147@gmail.com",
+        )
+        self.assertEqual(self.vault.meta("drive/oauth/cozzy1147")["account"], "cozzy1147@gmail.com")
+        self.assertEqual(calls, ["a"])
+        # 邮箱已在本地后不再打 userinfo（即便函数改成会报错）。
+        self.app._drive_userinfo_fn = lambda token: (_ for _ in ()).throw(RuntimeError("boom"))
+        _, data2 = self.req("GET", "/api/drive/status")
+        self.assertEqual(data2["account"], "cozzy1147@gmail.com")
+        self.assertEqual(len(calls), 1)
+
+    def test_status_migrates_and_backfills_legacy_record_without_email(self):
+        self.vault.put(
+            "drive/oauth",
+            {
+                "client_id": "cid",
+                "client_secret": "sec",
+                "access_token": "a",
+                "refresh_token": "r",
+                "expiry": "2030-01-01T00:00:00.000000Z",
+                "scope": "drive.file",
+                "account": "",
+            },
+            {"account": ""},
+        )
+        self.app._drive_userinfo_fn = lambda token: "cozzy1147@gmail.com"
+        self.login()
+        code, data = self.req("GET", "/api/drive/status")
+        self.assertEqual(code, 200, data)
+        self.assertNotIn("drive/oauth", self.vault.names())
+        self.assertEqual([a["slug"] for a in data["accounts"]], ["cozzy1147"])
+        self.assertEqual(data["account"], "cozzy1147@gmail.com")
+        payload = vault_backup.get_drive_oauth(self.vault, "cozzy1147")
+        self.assertEqual(payload["account"], "cozzy1147@gmail.com")
+
+    def test_status_backfill_refreshes_expired_token_first(self):
+        self._seed_account("legacy", "", access="old", expiry="2000-01-01T00:00:00.000000Z")
+        refreshed: list[str] = []
+
+        def refresh(payload):
+            refreshed.append(payload["refresh_token"])
+            return {"access_token": "fresh", "expiry": "2030-01-01T00:00:00.000000Z"}
+
+        self.app._drive_refresh_fn = refresh
+        self.app._drive_userinfo_fn = lambda token: "legacy@gmail.com" if token == "fresh" else ""
+        self.login()
+        _, data = self.req("GET", "/api/drive/status")
+        self.assertEqual(data["account"], "legacy@gmail.com")
+        self.assertEqual(refreshed, ["ref-legacy"])
+        payload = vault_backup.get_drive_oauth(self.vault, "legacy")
+        self.assertEqual(payload["access_token"], "fresh")
+        self.assertFalse(data["token_expired"])
+
+    def _inject_oauth_state(self, state: str = "st1") -> None:
+        with self.app._lock:
+            self.app._drive_oauth_states[state] = {
+                "verifier": "v",
+                "redirect_uri": aa.DRIVE_REDIRECT_URI,
+                "client_id": "cid",
+                "client_secret": "sec",
+                "account": "",
+                "slug": "",
+                "created": 0,
+            }
+
+    def _finish_oauth(self, state: str = "st1"):
+        return self.req(
+            "POST",
+            "/api/drive/oauth/finish",
+            {"redirect_url": f"http://localhost:8765/?code=abc&state={state}"},
+        )
+
+    def test_oauth_finish_writes_real_email_from_userinfo(self):
+        try:
+            import google_auth_oauthlib.flow as gflow
+        except ImportError:
+            self.skipTest("google_auth_oauthlib 未安装")
+        self.app._drive_userinfo_fn = lambda token: (
+            "newuser@gmail.com" if token == "tok-new" else ""
+        )
+        self._inject_oauth_state()
+        self.login()
+        with mock.patch.object(gflow, "InstalledAppFlow", _FakeFlow):
+            code, data = self._finish_oauth()
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["account"], "newuser@gmail.com")
+        self.assertEqual(data["slug"], "newuser")
+        payload = vault_backup.get_drive_oauth(self.vault, "newuser")
+        self.assertEqual(payload["account"], "newuser@gmail.com")
+        self.assertEqual(self.vault.meta("drive/oauth/newuser")["account"], "newuser@gmail.com")
+        _, status = self.req("GET", "/api/drive/status")
+        self.assertEqual(status["account"], "newuser@gmail.com")
+
+    def test_oauth_finish_never_writes_empty_account(self):
+        try:
+            import google_auth_oauthlib.flow as gflow
+        except ImportError:
+            self.skipTest("google_auth_oauthlib 未安装")
+        self.app._drive_userinfo_fn = lambda token: ""  # userinfo 解析不到
+        self._inject_oauth_state()
+        self.login()
+        with mock.patch.object(gflow, "InstalledAppFlow", _FakeFlow):
+            code, data = self._finish_oauth()
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["account"])
+        self.assertEqual(data["slug"], "cozzy1147")  # 无邮箱时沿用遗留默认 slug 兜底
+        self.assertEqual(data["account"], "cozzy1147")
+        payload = vault_backup.get_drive_oauth(self.vault, "cozzy1147")
+        self.assertEqual(payload["account"], "cozzy1147")
+        _, status = self.req("GET", "/api/drive/status")
+        self.assertEqual(status["account"], "cozzy1147")
+
+    def test_oauth_finish_same_email_overwrites_existing_account(self):
+        try:
+            import google_auth_oauthlib.flow as gflow
+        except ImportError:
+            self.skipTest("google_auth_oauthlib 未安装")
+        self._seed_account("cozzy1147", "cozzy1147@gmail.com")
+        self.app._drive_userinfo_fn = lambda token: "cozzy1147@gmail.com"
+        self._inject_oauth_state()
+        self.login()
+        with mock.patch.object(gflow, "InstalledAppFlow", _FakeFlow):
+            code, data = self._finish_oauth()
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["slug"], "cozzy1147")
+        self.assertEqual(vault_backup.drive_account_slugs(self.vault), ["cozzy1147"])
+        self.assertEqual(
+            vault_backup.get_drive_oauth(self.vault, "cozzy1147")["access_token"], "tok-new"
+        )
+
+    def test_status_backup_in_sync_from_local_state_without_rclone(self):
+        self.vault.put("marker", {"v": 1})
+        sha = vault_backup._sha256((self.base / "vault.json").read_bytes())
+        remote_file, _, _ = vault_backup.remote_paths(aa.config.backup_remote())
+        vault_backup._write_state(
+            self.base / "backup-state.json",
+            {"sha256": sha, "remote_file": remote_file, "uploaded_at": "2026-11-26T00:00:00Z"},
+        )
+        self.login()
+        code, data = self.req("GET", "/api/drive/status")
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["backup"]["in_sync"])
+        self.assertEqual(data["backup"]["uploaded_at"], "2026-11-26T00:00:00Z")
+        self.assertIsNone(data["backup_error"])
+        self.assertEqual(self.fake.calls, [])
+
+
+class _LocalGoogleStub:
+    """本地 HTTP 服务：让补全链路（refresh + userinfo）真实走 urllib，而不是注入函数。"""
+
+    def __init__(self, email="wire@gmail.com", new_token="tok-wire", userinfo_status=200):
+        self.email = email
+        self.new_token = new_token
+        self.userinfo_status = userinfo_status
+        self.userinfo_auth: list[str] = []
+        self.token_forms: list[dict[str, list[str]]] = []
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):  # noqa: D401 - 静音测试日志
+                return
+
+            def _send(self, status, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path != "/userinfo":
+                    self.send_error(404)
+                    return
+                stub.userinfo_auth.append(self.headers.get("Authorization", ""))
+                if stub.userinfo_status != 200:
+                    self._send(stub.userinfo_status, {"error": "unauthorized"})
+                    return
+                self._send(200, {"email": stub.email})
+
+            def do_POST(self):
+                if self.path != "/token":
+                    self.send_error(404)
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8")
+                stub.token_forms.append(urllib.parse.parse_qs(raw))
+                self._send(200, {"access_token": stub.new_token, "expires_in": 3600})
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def userinfo_url(self):
+        return f"http://127.0.0.1:{self.port}/userinfo"
+
+    @property
+    def token_url(self):
+        return f"http://127.0.0.1:{self.port}/token"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+
+class AdminDriveWireTest(unittest.TestCase):
+    """端到端验证邮箱补全：真实 HTTP 请求打到本地 stub（只替换 Google 端点）。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.vault = cred.Vault.init(
+            path=self.base / "vault.json", key_path=self.base / "master.key"
+        )
+        self.store = sch.StateStore(self.base / "state.json")
+        self.config = self.base / "rclone.conf"
+        self.config.write_text("[fake]\ntype = drive\n")
+        os.chmod(self.config, 0o600)
+        self.stub = _LocalGoogleStub()
+
+    def tearDown(self):
+        self.stub.close()
+        self._tmp.cleanup()
+
+    def _app(self):
+        return aa.App(
+            vault=self.vault,
+            store=self.store,
+            min_interval_s=0.0,
+            log_dir=self.base / "logs",
+            job_log_dir=self.base / "logs" / "jobs",
+            drive_rclone_bin="rclone",
+            drive_rclone_config=self.base / "rclone.conf",
+            rclone_runner=FakeRclone(),
+            drive_quota_cache_path=self.base / "drive-quota-cache.json",
+            drive_backup_state_path=self.base / "backup-state.json",
+            drive_sync_state_path=self.base / "drive-sync-state.json",
+            drive_userinfo_url=self.stub.userinfo_url,
+            drive_token_url=self.stub.token_url,
+        )
+
+    def _seed(self, slug, email="", access="tok-old", expiry="2030-01-01T00:00:00.000000Z"):
+        self.vault.put(
+            f"drive/oauth/{slug}",
+            {
+                "client_id": f"cid-{slug}",
+                "client_secret": f"sec-{slug}",
+                "access_token": access,
+                "refresh_token": f"ref-{slug}",
+                "expiry": expiry,
+                "scope": "drive.file",
+                "account": email,
+            },
+            {"account": email},
+        )
+
+    def test_status_backfill_over_real_userinfo_http(self):
+        self._seed("cozzy1147", "")
+        status = self._app().drive_status()
+        self.assertEqual(status["account"], "wire@gmail.com")
+        self.assertEqual(status["accounts"][0]["email"], "wire@gmail.com")
+        payload = vault_backup.get_drive_oauth(self.vault, "cozzy1147")
+        self.assertEqual(payload["account"], "wire@gmail.com")
+        self.assertEqual(self.vault.meta("drive/oauth/cozzy1147")["account"], "wire@gmail.com")
+        # 真发了带 Bearer 的 GET；token 未过期所以不该换票。
+        self.assertEqual(self.stub.userinfo_auth, ["Bearer tok-old"])
+        self.assertEqual(self.stub.token_forms, [])
+
+    def test_status_backfill_refreshes_via_real_token_http(self):
+        self._seed("cozzy1147", "", access="stale", expiry="2000-01-01T00:00:00.000000Z")
+        status = self._app().drive_status()
+        self.assertEqual(status["account"], "wire@gmail.com")
+        self.assertFalse(status["token_expired"])
+        payload = vault_backup.get_drive_oauth(self.vault, "cozzy1147")
+        self.assertEqual(payload["access_token"], "tok-wire")
+        self.assertTrue(payload["expiry"].startswith("20"), payload["expiry"])
+        form = self.stub.token_forms[0]
+        self.assertEqual(form["grant_type"], ["refresh_token"])
+        self.assertEqual(form["refresh_token"], ["ref-cozzy1147"])
+        self.assertEqual(form["client_id"], ["cid-cozzy1147"])
+        self.assertEqual(self.stub.userinfo_auth, ["Bearer tok-wire"])
+
+    def test_status_backfill_never_writes_empty_email_when_userinfo_rejects(self):
+        self.stub.userinfo_status = 401
+        self._seed("cozzy1147", "")
+        status = self._app().drive_status()
+        self.assertEqual(status["accounts"][0]["email"], "")
+        # 卡片层用 slug 兜底，vault 里绝不写入空账号。
+        self.assertEqual(status["accounts"][0]["slug"], "cozzy1147")
+        self.assertEqual(vault_backup.get_drive_oauth(self.vault, "cozzy1147")["account"], "")
+        self.assertEqual(self.stub.userinfo_auth, ["Bearer tok-old"])
+
 
 class AdminDriveUiTest(unittest.TestCase):
-    """Drive tab 静态结构：多账号纵向列表 + 全 tab 只有一个“发起授权”按钮。"""
+    """Drive tab 静态结构：精简后的纵向账号卡 + 折叠的高级项 + 手机紧凑样式。"""
 
     def test_drive_tab_layout(self):
         html = (ROOT / "harness" / "admin_ui.html").read_text(encoding="utf-8")
@@ -523,25 +897,54 @@ class AdminDriveUiTest(unittest.TestCase):
         self.assertIn('id="driveStartOauth"', buttons[0])
         # Colab 账号 tab 的发起授权（#startOauth）是另一个 tab 的，不动它。
         self.assertIn('id="startOauth"', html)
-        # 多账号列表容器 + 共享区 + 授权流程元素都在。
+        # 精简后保留的元素：账号列表 / 共享区 / 授权流程 / 折叠的高级项 / 同步卡。
+        # OAuth client 输入与重复的删除入口已移除：默认 rclone 官方客户端，
+        # 每卡头部直接有删除按钮。
         for element_id in (
             "driveAccounts",
             "driveSharedRows",
             "driveRefresh",
-            "driveAddAccount",
             "driveTest",
-            "driveRevoke",
-            "driveOpenAuth",
+            "driveCryptRotate",
             "driveFinishRow",
-            "driveClientId",
-            "driveClientSecret",
-            "driveAccount",
+            "driveRedirectUrl",
+            "driveFinishOauth",
+            "onedriveAccounts",
+            "onedriveAuthStart",
+            "onedriveTokenJson",
+            "backupTarget",
+            "backupRunOnce",
+            "driveDataSummary",
+            "driveDataRows",
+            "driveSyncNow",
+            "driveSyncDryRun",
         ):
             self.assertIn(f'id="{element_id}"', html, element_id)
-        # 添加账号入口 + 每卡的单账号动作（测试 / 设主账号 / 删除）。
-        self.assertIn("添加账号", drive)
+        # 手填邮箱 / 单独打开授权按钮已移除：邮箱自动从 Google 获取。
+        self.assertNotIn('id="driveAccount"', html)
+        self.assertNotIn('id="driveOpenAuth"', html)
+        self.assertNotIn("未记录邮箱", html)
+        # 辅助说明折叠进 <details class="advanced">，不占首屏。
+        self.assertGreaterEqual(drive.count('class="advanced"'), 3)
+        # 每张卡默认单行，其余细节靠 data-drive-toggle 展开。
+        self.assertIn("data-drive-toggle", html)
+        # 每卡的单账号动作（测试 / 设主账号 / 删除，删除在卡头不必展开详情）。
+        self.assertNotIn("driveAddAccount", html)
+        self.assertNotIn("driveRevoke", html)
+        self.assertNotIn("driveClientId", html)
+        self.assertNotIn("driveClientSecret", html)
         for marker in ("data-drive-test", "data-drive-primary", "data-drive-delete"):
             self.assertIn(marker, html, marker)
+        self.assertIn('data-tab="onedrive"', html)
+        # 手机紧凑样式（360px 宽可用）与配额单位到 GiB/TiB。
+        self.assertIn("@media (max-width: 480px)", html)
+        mobile = html[html.index("@media (max-width: 480px)") :]
+        mobile = mobile[: mobile.index("@media (prefers-reduced-motion")]
+        self.assertIn("flex-wrap: nowrap", mobile)  # 卡片头保持单行
+        self.assertIn("text-overflow: ellipsis", mobile)  # 长邮箱截断不换行
+        self.assertIn(".account-card { padding: 8px 10px", mobile)  # 收紧卡片内边距
+        self.assertIn('class="account-detail" hidden', html)  # 细节默认折叠
+        self.assertIn("'GiB'", html)
         # 旧的状态表 #driveRows 已被账号卡片取代，不应残留。
         self.assertNotIn("driveRows", html)
         # 全页 id 不重复。

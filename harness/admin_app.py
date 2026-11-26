@@ -113,6 +113,17 @@ DRIVE_OAUTH_ENTRY = "drive/oauth"
 DRIVE_CRYPT_ENTRY = "drive/crypt"
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 DRIVE_REDIRECT_URI = "http://localhost:8765/"
+# 授权默认走 rclone 官方客户端；其 client_secret 留在 rclone 内部，仓库/vault 都不存。
+# rclone 官方已宣布共享 client_id 在 2026 年内退役，长期要换成自己的 GCP 项目。
+RCLONE_DRIVE_CLIENT_ID = vault_backup.RCLONE_OFFICIAL_CLIENT_ID
+DRIVE_CLIENT_SECRET_ENV = "COLAB_LAB_DRIVE_CLIENT_SECRET"
+#: OneDrive 走 rclone 的 onedrive 后端；client 留空时用 rclone 内置，
+#: 需要自有 Microsoft 应用登记时用 COLAB_LAB_ONEDRIVE_CLIENT_ID 覆盖。
+ONEDRIVE_CLIENT_ID_ENV = "COLAB_LAB_ONEDRIVE_CLIENT_ID"
+ONEDRIVE_REDIRECT_URI = "http://localhost:53682/"
+ONEDRIVE_AUTH_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+ONEDRIVE_TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+ONEDRIVE_SCOPES = vault_backup.ONEDRIVE_DEFAULT_SCOPE.split(",")
 #: crypt 密码长度与现网一致（base64url 32 字符），够随机即可。
 CRYPT_PASSWORD_LEN = 32
 
@@ -234,6 +245,14 @@ class App:
         drive_data_dir: str | Path | None = None,
         drive_data_remote: str | None = None,
         drive_sync_state_path: str | Path | None = None,
+        drive_userinfo: Callable[[str], str] | None = None,
+        drive_refresh: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        drive_userinfo_url: str | None = None,
+        drive_token_url: str | None = None,
+        drive_quota_cache_path: str | Path | None = None,
+        drive_backup_state_path: str | Path | None = None,
+        drive_quota_ttl_s: float = 600.0,
+        drive_email_ttl_s: float = 6 * 3600.0,
     ) -> None:
         self.vault = vault or cred.Vault()
         self.store = store or sch.StateStore()
@@ -275,6 +294,26 @@ class App:
         self.drive_sync_state_path = (
             str(Path(drive_sync_state_path).expanduser()) if drive_sync_state_path else None
         )
+        # 配额/快照走缓存：status 只读本地 vault + 缓存，绝不触发 rclone 子进程；
+        # 缓存由「测试」按需刷新，另在磁盘上留一份，重启后首屏也能秒开。
+        self.drive_quota_cache_path = (
+            Path(drive_quota_cache_path).expanduser()
+            if drive_quota_cache_path
+            else config.state_dir() / "drive_quota_cache.json"
+        )
+        self.drive_backup_state_path = (
+            Path(drive_backup_state_path).expanduser() if drive_backup_state_path else None
+        )
+        self.drive_quota_ttl_s = max(0.0, float(drive_quota_ttl_s))
+        self.drive_email_ttl_s = max(0.0, float(drive_email_ttl_s))
+        self._drive_cache_data: dict[str, Any] | None = None
+        self._drive_userinfo_fn = drive_userinfo
+        self._drive_refresh_fn = drive_refresh
+        # 端点可覆盖：便于用本地 HTTP 服务做真实链路的端到端验证。
+        self.drive_userinfo_url = drive_userinfo_url or (
+            "https://www.googleapis.com/oauth2/v2/userinfo"
+        )
+        self.drive_token_url = drive_token_url or "https://oauth2.googleapis.com/token"
 
         self._token_for = token_for or self._default_token_for
         self._run_code = run_code or self._default_run_code
@@ -330,6 +369,7 @@ class App:
         self._cancel_requested: set[str] = set()
         self._oauth_states: dict[str, dict[str, Any]] = {}
         self._drive_oauth_states: dict[str, dict[str, Any]] = {}
+        self._onedrive_oauth_states: dict[str, dict[str, Any]] = {}
         self._login_fails: dict[str, list[float]] = {}
         self._dl_hits: dict[str, list[float]] = {}
         self._bridge_cache: tuple[str, int, int, bytes] | None = None
@@ -821,8 +861,7 @@ class App:
         except (ValueError, TypeError):
             return False
 
-    @staticmethod
-    def _drive_account_hint(token: str) -> str:
+    def _drive_account_hint(self, token: str) -> str:
         """尽力从 userinfo 取邮箱；失败就当未知，绝不影响 token 保存。"""
         if not token:
             return ""
@@ -830,7 +869,7 @@ class App:
             import urllib.request
 
             req = urllib.request.Request(
-                "https://www.googleapis.com/oauth2/v2/userinfo",
+                self.drive_userinfo_url,
                 headers={"Authorization": f"Bearer {token}"},
             )
             with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310 - 固定 https URL
@@ -838,6 +877,229 @@ class App:
             return str(data.get("email") or "")
         except Exception:  # noqa: BLE001
             return ""
+
+    # —— Drive 本地缓存 / 邮箱补全 / 配额按需刷新 ——
+    #
+    # 需求：/api/drive/status 每次加载都不许同步跑 rclone 子进程。配额（`rclone about`）
+    # 与快照列表（`rclone lsf`）改走缓存：点「测试」时刷新，写入磁盘后重启也能秒回。
+    # status 只读 vault 本地字段 + 缓存，token 过期与否用本地 expiry 判断。
+
+    def _drive_cache(self) -> dict[str, Any]:
+        if self._drive_cache_data is None:
+            data: Any = {}
+            try:
+                data = json.loads(Path(self.drive_quota_cache_path).read_text())
+            except (OSError, ValueError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            accounts = data.get("accounts")
+            data["accounts"] = accounts if isinstance(accounts, dict) else {}
+            snapshots = data.get("snapshots")
+            data["snapshots"] = snapshots if isinstance(snapshots, dict) else {}
+            self._drive_cache_data = data
+        return self._drive_cache_data
+
+    def _drive_cache_save(self) -> None:
+        data = self._drive_cache_data or {"accounts": {}, "snapshots": {}}
+        data["version"] = 1
+        try:
+            vault_backup._write_file_0600(
+                Path(self.drive_quota_cache_path),
+                json.dumps(data, ensure_ascii=False).encode("utf-8"),
+            )
+        except OSError:
+            pass  # 缓存写失败只影响下次首屏速度，不影响正确性
+
+    def _drive_cache_store_quota(
+        self, slug: str, quota: dict[str, int] | None, error: str | None
+    ) -> None:
+        if not slug:
+            return
+        cache = self._drive_cache()
+        record = cache["accounts"].setdefault(slug, {})
+        record.update({"quota": quota, "error": error, "checked_at": time.time()})
+        self._drive_cache_save()
+
+    def _drive_cache_store_snapshots(self, count: int) -> None:
+        cache = self._drive_cache()
+        cache["snapshots"] = {"count": int(count), "checked_at": time.time()}
+        self._drive_cache_save()
+
+    def _drive_cache_forget(self, slug: str) -> None:
+        """删号后同步清缓存，避免刷新页面时残留旧账号的配额/邮箱快照。"""
+        cache = self._drive_cache()
+        if cache["accounts"].pop(slug, None) is not None:
+            self._drive_cache_save()
+
+    def _drive_primary_slug(self) -> str:
+        slugs = vault_backup.drive_account_slugs(self.vault)
+        return vault_backup.resolve_primary_slug(self.vault, slugs)
+
+    def _drive_userinfo_email(self, token: str) -> str:
+        if not token:
+            return ""
+        try:
+            fn = self._drive_userinfo_fn or self._drive_account_hint
+            return (fn(token) or "").strip()
+        except Exception:  # noqa: BLE001 — 邮箱解析失败绝不影响 token 保存
+            return ""
+
+    def _drive_refresh(self, payload: dict[str, Any]) -> tuple[str, str]:
+        """用 refresh_token 换新的 access_token，返回 (token, expiry)；失败返回空。"""
+        if not payload.get("refresh_token"):
+            return "", ""
+        try:
+            if self._drive_refresh_fn is not None:
+                out = self._drive_refresh_fn(dict(payload)) or {}
+            else:
+                out = self._default_drive_refresh(payload)
+        except Exception:  # noqa: BLE001
+            return "", ""
+        return str(out.get("access_token") or ""), str(out.get("expiry") or "")
+
+    @staticmethod
+    def _drive_client_credentials() -> tuple[str, str]:
+        """默认用 rclone 官方 client；secret 只从进程环境读，不进仓库/vault。"""
+        return (
+            RCLONE_DRIVE_CLIENT_ID,
+            os.environ.get(DRIVE_CLIENT_SECRET_ENV, "").strip(),
+        )
+
+    def _default_drive_refresh(self, payload: dict[str, Any]) -> dict[str, Any]:
+        import urllib.parse
+        import urllib.request
+
+        cid = str(payload.get("client_id") or "")
+        secret = str(payload.get("client_secret") or "")
+        if not cid or vault_backup._is_suspended_client_id(cid):
+            cid, secret = self._drive_client_credentials()
+        body = urllib.parse.urlencode(
+            {
+                "client_id": cid,
+                "client_secret": secret,
+                "refresh_token": payload.get("refresh_token") or "",
+                "grant_type": "refresh_token",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            self.drive_token_url,
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310 - 固定 https URL
+            out = json.loads(resp.read().decode("utf-8"))
+        expiry = ""
+        try:
+            from datetime import datetime, timedelta
+
+            seconds = int(out.get("expires_in") or 0)
+            if seconds > 0:
+                expiry = (datetime.now(UTC) + timedelta(seconds=seconds)).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                )
+        except (TypeError, ValueError):
+            expiry = ""
+        return {"access_token": str(out.get("access_token") or ""), "expiry": expiry}
+
+    @staticmethod
+    def _allocate_drive_slug(existing: list[str], preferred: str = "") -> str:
+        base = vault_backup.drive_slug_from_email(preferred) or vault_backup.drive_slugify(
+            preferred
+        )
+        if not base:
+            base = vault_backup.LEGACY_DEFAULT_SLUG if not existing else "drive"
+        if base not in existing:
+            return base
+        idx = 2
+        while f"{base}-{idx}" in existing:
+            idx += 1
+        return f"{base}-{idx}"
+
+    def _drive_backup_local(self) -> tuple[dict[str, Any] | None, str | None]:
+        """只用本地 vault + 备份 state 文件推断 in_sync，不跑 rclone（status 要快）。"""
+        try:
+            state_path = self.drive_backup_state_path or vault_backup.default_state_path()
+            state = vault_backup._read_state(Path(state_path))
+            local = Path(self.vault.path)
+            sha = vault_backup._sha256(local.read_bytes()) if local.exists() else ""
+            target = vault_backup.get_backup_target(self.vault)
+            remote_file, _remote_dir, _history = vault_backup.remote_paths(target["backup_remote"])
+            in_sync = bool(
+                sha and state.get("sha256") == sha and state.get("remote_file") == remote_file
+            )
+            return {
+                "in_sync": in_sync,
+                "uploaded_at": state.get("uploaded_at"),
+                "sha256": state.get("sha256"),
+            }, None
+        except Exception as exc:  # noqa: BLE001
+            return None, _scrub(str(exc)[:300])
+
+    def _drive_complete_emails(self, accounts: list[dict[str, Any]]) -> None:
+        """遗留账号缺邮箱时，用已存凭证（必要时 refresh）调 userinfo 补全并写回 vault。
+
+        失败静默跳过，不影响 status 返回；每个账号按 `drive_email_ttl_s` 节流，避免
+        每次加载都打 Google。补全成功后邮箱进 payload+meta，后续加载不再联网。
+        """
+        cache = self._drive_cache()
+        now = time.time()
+        dirty = False
+        for entry in accounts:
+            if entry.get("email") or not entry.get("has_oauth"):
+                continue
+            slug = entry["slug"]
+            name = vault_backup.DRIVE_ACCOUNT_PREFIX + slug
+            record = cache["accounts"].setdefault(slug, {})
+            last = float(record.get("email_checked_at") or 0)
+            if now - last < self.drive_email_ttl_s:
+                continue
+            try:
+                payload = vault_backup.get_drive_oauth(self.vault, slug) or {}
+            except cred.VaultError:
+                payload = {}
+            token = str(payload.get("access_token") or "")
+            if token and self._token_expired(str(payload.get("expiry") or "")):
+                new_token, new_expiry = self._drive_refresh(payload)
+                if new_token:
+                    payload = dict(payload)
+                    payload["access_token"] = new_token
+                    if new_expiry:
+                        payload["expiry"] = new_expiry
+                        entry["token_expiry"] = new_expiry
+                        entry["token_expired"] = self._token_expired(new_expiry)
+                    try:
+                        meta = self.vault.meta(name)
+                        self.vault.put(name, payload, meta)
+                    except cred.VaultError:
+                        pass  # 刷新落盘失败也继续尝试用新 token 取邮箱
+                    token = new_token
+                else:
+                    token = ""
+            email = self._drive_userinfo_email(token)
+            if email and "@" in email:
+                try:
+                    meta = self.vault.meta(name)
+                    meta["account"] = email
+                    payload["account"] = email
+                    self.vault.put(name, payload, meta)
+                    entry["email"] = email
+                except cred.VaultError:
+                    pass
+            record["email_checked_at"] = now
+            dirty = True
+        if dirty:
+            self._drive_cache_save()
+
+    def _drive_refresh_snapshots(self) -> int | None:
+        try:
+            import drive_scheduler
+
+            snaps = drive_scheduler.list_snapshots(self._rclone(), self.drive_data_remote)
+        except Exception:  # noqa: BLE001 — 列目录失败保留旧缓存
+            return None
+        self._drive_cache_store_snapshots(len(snaps))
+        return len(snaps)
 
     def _drive_ready(self) -> None:
         """进 Drive 接口前把遗留 `drive/oauth` 迁成 `drive/oauth/<slug>`（幂等）。"""
@@ -877,50 +1139,33 @@ class App:
         return out
 
     def drive_status(self) -> dict[str, Any]:
+        """只读本地状态 + 缓存，不跑 rclone。
+
+        配额/快照由 `/api/drive/test` 按需刷新后写入缓存（内存 + 磁盘 TTL）。这样首屏
+        不会因为 4+ 次 `lsd`/`about`/`lsjson`/`lsf` 子进程（含 token 重换）而卡 3-5s。
+        """
         self._drive_ready()
         names = self.vault.names()
         accounts = self._drive_accounts()
+        self._drive_complete_emails(accounts)
         has_oauth = bool(accounts)
         primary = next((a["slug"] for a in accounts if a["primary"]), "")
         account = next((a["email"] for a in accounts if a["primary"]), "")
         expiry = next((a["token_expiry"] for a in accounts if a["primary"]), "")
         crypt_ok = DRIVE_CRYPT_ENTRY in names
-        quota_sizes = None
-        quota_error = None
-        if has_oauth:
-            tested = self.drive_test()
-            quota_sizes = tested["quota"]
-            quota_error = tested["error"]
-            for entry in accounts:
-                if entry["primary"]:
-                    entry["quota"] = tested["quota"]
-                    entry["quota_error"] = tested["error"]
-                    continue
-                remote = f"{vault_backup.DRIVE_SECTION}-{entry['slug']}:"
-                extra = self.drive_test(remote=remote)
-                entry["quota"] = extra["quota"]
-                entry["quota_error"] = extra["error"]
-        backup = None
-        backup_error = None
-        try:
-            value = vault_backup.status(
-                remote=config.backup_remote(),
-                vault_path=str(self.vault.path),
-                config=self.rclone_config,
-                rclone=self.rclone_bin,
-                runner=self._rclone_runner,
-            )
-            state = value.get("state") or {}
-            backup = {
-                "in_sync": value.get("in_sync"),
-                "uploaded_at": state.get("uploaded_at"),
-                "sha256": state.get("sha256"),
-            }
-        except Exception as exc:  # noqa: BLE001
-            backup_error = _scrub(str(exc)[:300])
+
+        cache = self._drive_cache()
+        now = time.time()
+        for entry in accounts:
+            cached = (cache.get("accounts") or {}).get(entry["slug"]) or {}
+            checked = cached.get("checked_at")
+            entry["quota"] = cached.get("quota")
+            entry["quota_error"] = cached.get("error")
+            entry["quota_checked_at"] = checked
+            entry["quota_stale"] = bool(checked and now - float(checked) > self.drive_quota_ttl_s)
+
         sync: dict[str, Any] | None = None
         data_sync: dict[str, Any] | None = None
-        snapshots: list[str] | None = None
         try:
             import drive_scheduler
 
@@ -936,14 +1181,33 @@ class App:
                 "quota": state.get("quota"),
             }
             data_sync = state.get("data_sync")
-            if has_oauth:
-                try:
-                    rc = self._rclone()
-                    snapshots = drive_scheduler.list_snapshots(rc, self.drive_data_remote)
-                except Exception:  # noqa: BLE001 — 列目录失败不影响其它状态
-                    snapshots = None
         except Exception:  # noqa: BLE001
             sync = None
+
+        # 顶层配额：优先主账号缓存，其次上次同步落盘的 quota（同为 rclone about 结果）。
+        quota_summary: dict[str, Any] | None = None
+        quota_error: str | None = None
+        quota_checked_at: float | None = None
+        if primary:
+            cached = (cache.get("accounts") or {}).get(primary) or {}
+            if cached.get("checked_at"):
+                quota_summary = cached.get("quota")
+                quota_error = cached.get("error")
+                quota_checked_at = cached.get("checked_at")
+        if quota_summary is None and isinstance(sync, dict):
+            seeded = sync.get("quota")
+            if isinstance(seeded, dict) and seeded:
+                quota_summary = seeded
+                quota_error = seeded.get("error")
+        quota_stale = bool(
+            quota_checked_at and now - float(quota_checked_at) > self.drive_quota_ttl_s
+        )
+
+        snaps = cache.get("snapshots") or {}
+        snapshot_count = snaps.get("count")
+        snapshot_checked_at = snaps.get("checked_at")
+        backup, backup_error = self._drive_backup_local()
+        target = vault_backup.get_backup_target(self.vault)
         return {
             "account": account,
             "accounts": accounts,
@@ -952,15 +1216,20 @@ class App:
             "token_expiry": expiry,
             "token_expired": self._token_expired(expiry),
             "crypt_ok": crypt_ok,
-            "quota": quota_sizes,
+            "quota": quota_summary,
             "quota_error": quota_error,
+            "quota_checked_at": quota_checked_at,
+            "quota_stale": quota_stale,
             "backup": backup,
             "backup_error": backup_error,
             "sync": sync,
             "data_sync": data_sync,
             "data_dir": str(self.drive_data_dir) if self.drive_data_dir else None,
-            "data_remote": self.drive_data_remote,
-            "snapshot_count": len(snapshots) if snapshots is not None else None,
+            "data_remote": target["data_remote"],
+            "backup_target": target,
+            "onedrive_accounts": len(vault_backup.onedrive_account_slugs(self.vault)),
+            "snapshot_count": snapshot_count,
+            "snapshot_checked_at": snapshot_checked_at,
         }
 
     def drive_sync_now(self, trigger: str = "t5", dry_run: bool = False) -> dict[str, Any]:
@@ -979,11 +1248,14 @@ class App:
             }
         if trigger not in ("t2", "t5"):
             trigger = "t5"
+        target = vault_backup.get_backup_target(self.vault)
         out = drive_scheduler.sync_once(
             trigger=trigger,
             vault_path=str(self.vault.path),
             data_dir=self.drive_data_dir,
-            data_remote=self.drive_data_remote,
+            data_remote=target["data_remote"],
+            backup_remote=target["backup_remote"],
+            quota_remote=target["quota_remote"],
             rclone_bin=self.rclone_bin,
             config_path=self.rclone_config,
             runner=self._rclone_runner,
@@ -994,25 +1266,35 @@ class App:
         result["configured"] = True
         return result
 
-    def drive_test(self, remote: str = "gdrive:") -> dict[str, Any]:
+    def drive_test(self, remote: str = "gdrive:", slug: str = "") -> dict[str, Any]:
+        """实时探测某个账号（lsd + about），并把配额写进缓存供 status 复用。"""
         try:
             rc = self._rclone()
             rc.run("lsd", remote)
             about = rc.run("about", remote)
-            return {
+            result: dict[str, Any] = {
                 "ok": True,
                 "quota": vault_backup.parse_about(about.stdout or ""),
                 "error": None,
             }
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "quota": None, "error": _scrub(str(exc)[:300])}
+            result = {"ok": False, "quota": None, "error": _scrub(str(exc)[:300])}
+        target = (slug or "").strip() or self._drive_primary_slug()
+        if target:
+            self._drive_cache_store_quota(target, result["quota"], result["error"])
+            if result["ok"] and target == self._drive_primary_slug():
+                self._drive_refresh_snapshots()
+        return result
 
     @staticmethod
     def _drive_client_config(client_id: str, client_secret: str, redirect_uri: str) -> dict:
+        # 空 secret 也要留 key：google_auth_oauthlib 会直接下标取它。官方 client
+        # 的 secret 由 rclone 自带，我们既不写进仓库也不存进 vault。
+        cid = (client_id or "").strip() or RCLONE_DRIVE_CLIENT_ID
         return {
             "installed": {
-                "client_id": client_id,
-                "client_secret": client_secret,
+                "client_id": cid,
+                "client_secret": (client_secret or "").strip(),
                 "auth_uri": "https://accounts.google.com/o/oauth2/auth",
                 "token_uri": "https://oauth2.googleapis.com/token",
                 "redirect_uris": [redirect_uri],
@@ -1025,15 +1307,12 @@ class App:
         self._drive_ready()
         cid = (client_id or "").strip()
         secret = (client_secret or "").strip()
-        if not cid or not secret:
-            existing = self._drive_oauth_client(slug)
-            cid = cid or existing[0]
-            secret = secret or existing[1]
-        if not cid or not secret:
-            raise ApiError(
-                "缺少 Drive OAuth client_id/client_secret（vault 里也没有已授权的账号）",
-                "drive_client_missing",
-            )
+        default_id, default_secret = self._drive_client_credentials()
+        cid = cid or default_id
+        secret = secret or default_secret
+        # 已停用项目的 client 永远不再参与授权；即使调用方显式传入也强制换成官方。
+        if vault_backup._is_suspended_client_id(cid):
+            cid, secret = default_id, default_secret
         try:
             from google_auth_oauthlib.flow import InstalledAppFlow
         except ImportError as exc:
@@ -1070,20 +1349,6 @@ class App:
             }
         return {"auth_url": url, "state": state}
 
-    def _drive_oauth_client(self, slug: str = "") -> tuple[str, str]:
-        """复用已有账号的 OAuth client（Google 的 client 是项目级的，账号间通用）。"""
-        names = self.vault.names()
-        candidates = [slug] if slug else []
-        candidates += [s for s in vault_backup.drive_account_slugs(self.vault) if s != slug]
-        for candidate in candidates:
-            payload = vault_backup.get_drive_oauth(self.vault, candidate)
-            if payload and payload.get("client_id") and payload.get("client_secret"):
-                return str(payload["client_id"]), str(payload["client_secret"])
-        if vault_backup.DRIVE_OAUTH_ENTRY in names:
-            payload = self.vault.get(vault_backup.DRIVE_OAUTH_ENTRY)
-            return str(payload.get("client_id") or ""), str(payload.get("client_secret") or "")
-        return "", ""
-
     def drive_oauth_finish(
         self, redirect_url: str, account: str = "", slug: str = ""
     ) -> dict[str, Any]:
@@ -1118,41 +1383,33 @@ class App:
         flow.fetch_token(authorization_response=redirect_url, code_verifier=info["verifier"])
         credentials = flow.credentials
         expiry = credentials.expiry.strftime("%Y-%m-%dT%H:%M:%S.%fZ") if credentials.expiry else ""
-        resolved_account = (account or info.get("account") or "").strip()
-        if not resolved_account:
-            resolved_account = self._drive_account_hint(credentials.token or "")
+        # 邮箱只信 Google userinfo，绝不用用户手填/历史值；解析不到时用 slug 兜底，
+        # 保证落库的 account 永不为空（修复「未记录邮箱」）。
+        email = self._drive_userinfo_email(credentials.token or "")
         existing = vault_backup.drive_account_slugs(self.vault)
-        target = (slug or info.get("slug") or "").strip()
-        label = resolved_account or target
-        if not label:
-            # 邮箱和 slug 都拿不到时绝不写空账号——让用户补邮箱再提交。
-            raise ApiError(
-                "无法确定账号邮箱：请填写账号邮箱后重新完成授权",
-                "drive_account_unknown",
-            )
-        if resolved_account:
-            for known in existing:
-                known_payload = vault_backup.get_drive_oauth(self.vault, known)
-                if known_payload and known_payload.get("account") == resolved_account:
-                    target = known  # 同一邮箱重新授权 → 覆盖原账号，不新增
-                    break
-        if not target:
-            target = vault_backup.drive_slug_from_email(label) or vault_backup.LEGACY_DEFAULT_SLUG
-        if target not in existing:
-            clash = vault_backup.get_drive_oauth(self.vault, target)
-            if (
-                clash
-                and clash.get("account")
-                and resolved_account
-                and clash["account"] != resolved_account
-            ):
-                base, idx = target, 2
-                while f"{base}-{idx}" in existing:
-                    idx += 1
-                target = f"{base}-{idx}"
+        explicit = (slug or info.get("slug") or "").strip()
+        if explicit:
+            target = explicit  # 卡片上「重新授权」指定了账号，原位覆盖
+        else:
+            target = ""
+            if email:
+                for known in existing:
+                    known_payload = vault_backup.get_drive_oauth(self.vault, known)
+                    if known_payload and known_payload.get("account") == email:
+                        target = known  # 同一邮箱重新授权 → 覆盖原账号，不新增
+                        break
+                if not target:
+                    target = vault_backup.drive_slug_from_email(email) or ""
+            if not target:
+                target = self._allocate_drive_slug(existing, email)
+            if email and target not in existing:
+                clash = vault_backup.get_drive_oauth(self.vault, target)
+                if clash and clash.get("account") and clash["account"] != email:
+                    target = self._allocate_drive_slug(existing, target)
+        label = email or target  # target 一定非空；label 只会是真实邮箱或 slug
+        # 只存 token：rclone.conf 的 [gdrive] 不写 client_id/client_secret 时由 rclone
+        # 内置官方 client 接管，令牌与配置天然一致；secret 不落 vault。
         payload = {
-            "client_id": info["client_id"],
-            "client_secret": info["client_secret"],
             "access_token": credentials.token or "",
             "refresh_token": credentials.refresh_token or "",
             "expiry": expiry,
@@ -1160,6 +1417,13 @@ class App:
             "scope": "drive.file",
             "account": label,
         }
+        cid = str(info.get("client_id") or "")
+        if (
+            cid
+            and cid != RCLONE_DRIVE_CLIENT_ID
+            and not vault_backup._is_suspended_client_id(cid)
+        ):
+            payload["client_id"] = cid  # 自有 client 的 id 不是秘密，便于后续 refresh
         meta = {"source": "admin-ui", "account": label}
         self.vault.put(vault_backup.DRIVE_ACCOUNT_PREFIX + target, payload, meta)
         if not existing:
@@ -1204,6 +1468,8 @@ class App:
             deleted = vault_backup.delete_drive_account(self.vault, target)
         else:
             deleted = self.vault.delete(vault_backup.DRIVE_OAUTH_ENTRY)
+        if deleted:
+            self._drive_cache_forget(target)
         self._rematerialize_drive()
         return {
             "ok": True,
@@ -1220,6 +1486,7 @@ class App:
         deleted = vault_backup.delete_drive_account(self.vault, target)
         if not deleted:
             raise NotFoundError(f"没有这个 Drive 账号：{target}")
+        self._drive_cache_forget(target)
         self._rematerialize_drive()
         return {
             "ok": True,
@@ -1239,6 +1506,312 @@ class App:
             raise NotFoundError(str(exc)) from exc
         self._rematerialize_drive()
         return {"ok": True, "primary": target}
+
+    # —— OneDrive（rclone onedrive 后端，token 与 Drive 完全隔离）——
+
+    def _rematerialize_remotes(self) -> None:
+        try:
+            vault_backup.materialize_rclone(config_path=self.rclone_config, vault=self.vault)
+        except vault_backup.BackupError:
+            # 没有任何 drive/onedrive 账号时写空配置，避免旧段复活。
+            vault_backup._write_file_0600(Path(self.rclone_config), b"")
+
+    def _onedrive_remote(self, slug: str = "") -> str:
+        slugs = vault_backup.onedrive_account_slugs(self.vault)
+        target = (slug or "").strip() or vault_backup.resolve_onedrive_slug(self.vault, slugs)
+        if not target:
+            raise ApiError("还没有 OneDrive 账号，请先授权", "onedrive_account_missing")
+        if target not in slugs:
+            raise NotFoundError(f"没有这个 OneDrive 账号：{target}")
+        if target == vault_backup.resolve_onedrive_slug(self.vault, slugs):
+            return f"{vault_backup.ONEDRIVE_SECTION}:"
+        return f"{vault_backup.ONEDRIVE_SECTION}-{target}:"
+
+    def _onedrive_cache_store_quota(
+        self, slug: str, quota: dict[str, int] | None, error: str | None
+    ) -> None:
+        cache = self._drive_cache()
+        record = cache["accounts"].setdefault(f"onedrive:{slug}", {})
+        record.update({"quota": quota, "error": error, "checked_at": time.time()})
+        self._drive_cache_save()
+
+    def onedrive_status(self) -> dict[str, Any]:
+        """只读 vault + 本地缓存：账号、状态、配额、当前备份目标。"""
+        self._drive_ready()
+        slugs = vault_backup.onedrive_account_slugs(self.vault)
+        primary = vault_backup.resolve_onedrive_slug(self.vault, slugs)
+        cache = self._drive_cache()["accounts"]
+        accounts: list[dict[str, Any]] = []
+        for slug in slugs:
+            payload = vault_backup.get_onedrive_oauth(self.vault, slug) or {}
+            meta = self.vault.meta(vault_backup.ONEDRIVE_ACCOUNT_PREFIX + slug)
+            record = cache.get(f"onedrive:{slug}") or {}
+            accounts.append(
+                {
+                    "slug": slug,
+                    "email": str(payload.get("account") or meta.get("account") or ""),
+                    "primary": slug == primary,
+                    "has_oauth": bool(payload.get("refresh_token")),
+                    "quota": record.get("quota"),
+                    "quota_error": record.get("error"),
+                    "quota_checked_at": record.get("checked_at"),
+                }
+            )
+        return {
+            "accounts": accounts,
+            "primary": primary,
+            "has_oauth": bool(accounts),
+            "target": vault_backup.get_backup_target(self.vault),
+            "free_limit_bytes": vault_backup.ONEDRIVE_FREE_LIMIT_BYTES,
+        }
+
+    def onedrive_oauth_start(self, client_id: str = "", slug: str = "") -> dict[str, str]:
+        """授权入口。rclone 内置 client 时用 `rclone authorize onedrive` 拿 token；
+        用户自有 Microsoft 应用可用浏览器回调（PKCE，无需 client_secret）。"""
+        self._drive_ready()
+        cid = (client_id or "").strip() or os.environ.get(ONEDRIVE_CLIENT_ID_ENV, "").strip()
+        if not cid:
+            return {
+                "mode": "rclone",
+                "command": "rclone authorize onedrive",
+                "hint": "在本机运行命令，浏览器完成 Microsoft 授权后把输出的整段 JSON 粘回来",
+            }
+        try:
+            from google_auth_oauthlib.flow import InstalledAppFlow
+        except ImportError as exc:
+            raise RuntimeError(
+                "OAuth 登录依赖未安装：pip install -r requirements.txt "
+                f"(缺 {getattr(exc, 'name', None) or exc})"
+            ) from exc
+        verifier = base64.urlsafe_b64encode(os.urandom(48)).decode().rstrip("=")
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+        flow = InstalledAppFlow.from_client_config(
+            {
+                "installed": {
+                    "client_id": cid,
+                    "client_secret": "",
+                    "auth_uri": ONEDRIVE_AUTH_URL,
+                    "token_uri": ONEDRIVE_TOKEN_URL,
+                    "redirect_uris": [ONEDRIVE_REDIRECT_URI],
+                }
+            },
+            ONEDRIVE_SCOPES,
+        )
+        flow.redirect_uri = ONEDRIVE_REDIRECT_URI
+        url, state = flow.authorization_url(
+            access_type="offline",
+            prompt="consent",
+            code_challenge=challenge,
+            code_challenge_method="S256",
+        )
+        with self._lock:
+            self._onedrive_oauth_states[state] = {
+                "verifier": verifier,
+                "client_id": cid,
+                "slug": (slug or "").strip(),
+                "created": time.time(),
+            }
+        return {"mode": "browser", "auth_url": url, "state": state}
+
+    def onedrive_oauth_finish(
+        self,
+        token_json: str = "",
+        redirect_url: str = "",
+        account: str = "",
+        slug: str = "",
+        drive_type: str = "personal",
+    ) -> dict[str, Any]:
+        """保存 OneDrive token：接受 rclone authorize 的 JSON 或浏览器回调 URL。"""
+        self._drive_ready()
+        payload: dict[str, Any] = {}
+        if token_json:
+            try:
+                decoded = json.loads(token_json)
+            except json.JSONDecodeError as exc:
+                raise ApiError("token JSON 不是合法 JSON", "onedrive_bad_token") from exc
+            if not isinstance(decoded, dict):
+                raise ApiError("token JSON 必须是对象", "onedrive_bad_token")
+            payload = dict(decoded)
+        elif redirect_url:
+            from urllib.parse import parse_qs, urlparse
+
+            state = (parse_qs(urlparse(redirect_url).query).get("state") or [""])[0]
+            with self._lock:
+                info = self._onedrive_oauth_states.pop(state, None)
+            if not info:
+                raise ValueError("state 不匹配或已过期，请重新发起授权")
+            if "code=" not in redirect_url:
+                raise ValueError("粘贴的 URL 里没有 code= 参数")
+            try:
+                from google_auth_oauthlib.flow import InstalledAppFlow
+            except ImportError as exc:
+                raise RuntimeError(
+                    "OAuth 登录依赖未安装：pip install -r requirements.txt "
+                    f"(缺 {getattr(exc, 'name', None) or exc})"
+                ) from exc
+            flow = InstalledAppFlow.from_client_config(
+                {
+                    "installed": {
+                        "client_id": info["client_id"],
+                        "client_secret": "",
+                        "auth_uri": ONEDRIVE_AUTH_URL,
+                        "token_uri": ONEDRIVE_TOKEN_URL,
+                        "redirect_uris": [ONEDRIVE_REDIRECT_URI],
+                    }
+                },
+                ONEDRIVE_SCOPES,
+            )
+            flow.redirect_uri = ONEDRIVE_REDIRECT_URI
+            flow.fetch_token(authorization_response=redirect_url, code_verifier=info["verifier"])
+            credentials = flow.credentials
+            payload = {
+                "access_token": credentials.token or "",
+                "refresh_token": credentials.refresh_token or "",
+                "expiry": (
+                    credentials.expiry.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                    if credentials.expiry
+                    else ""
+                ),
+                "token_type": "Bearer",
+            }
+            slug = slug or info.get("slug") or ""
+        else:
+            raise ApiError("需要 token JSON 或回调 URL", "onedrive_bad_token")
+        access = str(payload.get("access_token") or "")
+        refresh = str(payload.get("refresh_token") or "")
+        if not access or not refresh:
+            raise ApiError("token 里缺少 access_token/refresh_token", "onedrive_bad_token")
+        label = (account or payload.get("account") or "").strip()
+        existing = vault_backup.onedrive_account_slugs(self.vault)
+        explicit = (slug or "").strip()
+        target = explicit or vault_backup.drive_slug_from_email(label) or "onedrive"
+        base = target
+        idx = 2
+        while target in existing and target != explicit:
+            target = f"{base}-{idx}"
+            idx += 1
+        record = {
+            "access_token": access,
+            "refresh_token": refresh,
+            "expiry": str(payload.get("expiry") or ""),
+            "token_type": str(payload.get("token_type") or "Bearer"),
+            "scope": str(payload.get("scope") or vault_backup.ONEDRIVE_DEFAULT_SCOPE),
+            "drive_type": (
+                "business" if str(drive_type).lower() in ("business", "m365") else "personal"
+            ),
+            "account": label or target,
+        }
+        self.vault.put(
+            vault_backup.ONEDRIVE_ACCOUNT_PREFIX + target,
+            record,
+            {"source": "admin-ui", "account": record["account"]},
+        )
+        if not existing:
+            vault_backup.set_onedrive_primary(self.vault, target)
+        self._rematerialize_remotes()
+        return {
+            "ok": True,
+            "slug": target,
+            "account": record["account"],
+            "primary": vault_backup.resolve_onedrive_slug(self.vault),
+        }
+
+    def onedrive_test(self, slug: str = "") -> dict[str, Any]:
+        """实时探测 OneDrive：`lsd` + `about`，配额写入缓存供状态页复用。"""
+        remote = self._onedrive_remote(slug)
+        target = (slug or "").strip() or vault_backup.resolve_onedrive_slug(self.vault)
+        result: dict[str, Any] = {"ok": False, "remote": remote, "slug": target, "quota": None, "error": None}
+        try:
+            rc = self._rclone()
+            rc.run("lsd", remote)
+            about = rc.run("about", remote)
+            result.update(ok=True, quota=vault_backup.parse_about(about.stdout or ""))
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = _scrub(str(exc)[:300])
+        self._onedrive_cache_store_quota(target, result["quota"], result["error"])
+        return result
+
+    def onedrive_delete(self, slug: str) -> dict[str, Any]:
+        target = (slug or "").strip()
+        if not target:
+            raise ApiError("缺少要删除的 OneDrive 账号 slug", "onedrive_account_missing")
+        if not vault_backup.delete_onedrive_account(self.vault, target):
+            raise NotFoundError(f"没有这个 OneDrive 账号：{target}")
+        self._drive_cache_forget(f"onedrive:{target}")
+        # 删光账号后不能让备份目标继续指向不存在的 onedrive 段。
+        if not vault_backup.onedrive_account_slugs(self.vault):
+            if vault_backup.BACKUP_TARGET_ENTRY in self.vault.names():
+                if str(
+                    (self.vault.get(vault_backup.BACKUP_TARGET_ENTRY) or {}).get("provider")
+                    or ""
+                ) == "onedrive":
+                    self.vault.delete(vault_backup.BACKUP_TARGET_ENTRY)
+        self._rematerialize_remotes()
+        return {"ok": True, "slug": target, "primary": vault_backup.resolve_onedrive_slug(self.vault)}
+
+    def set_backup_target(self, provider: str = "") -> dict[str, Any]:
+        """把备份目标切到 gdrive / onedrive；容量在 run-once 前再次校验。"""
+        self._drive_ready()
+        choice = (provider or "").strip() or "gdrive"
+        if choice == "onedrive" and not vault_backup.onedrive_account_slugs(self.vault):
+            raise ApiError("请先授权 OneDrive 账号，再切换备份目标", "onedrive_account_missing")
+        try:
+            target = vault_backup.set_backup_target(self.vault, choice)
+        except vault_backup.BackupError as exc:
+            raise ApiError(str(exc), "backup_target_invalid") from exc
+        return {"ok": True, "target": target}
+
+    def backup_run_once(self, dry_run: bool = False) -> dict[str, Any]:
+        """按当前目标跑一次备份（drive_scheduler），OneDrive 前先做容量预估。"""
+        import drive_scheduler
+
+        self._drive_ready()
+        target = vault_backup.get_backup_target(self.vault)
+        out: dict[str, Any] = {"configured": bool(self.drive_data_dir), "target": target}
+        if target["provider"] == "onedrive":
+            slug = vault_backup.resolve_onedrive_slug(self.vault)
+            cached = self._drive_cache()["accounts"].get(f"onedrive:{slug}") or {}
+            quota = cached.get("quota")
+            if not quota:
+                try:
+                    rc = self._rclone()
+                    about = rc.run("about", target["quota_remote"])
+                    quota = vault_backup.parse_about(about.stdout or "")
+                except Exception as exc:  # noqa: BLE001
+                    out.update(status="capacity_unknown", error=_scrub(str(exc)[:300]))
+                    return out
+            estimate = vault_backup.estimate_backup_bytes(
+                self.vault.path, self.drive_data_dir if self.drive_data_dir else None
+            )
+            plan = vault_backup.check_capacity(quota, estimate["required_bytes"])
+            out["estimate"] = estimate
+            out["capacity"] = plan
+            if not plan["ok"]:
+                out.update(status="capacity_alert", message=plan["message"])
+                return out
+        try:
+            result = drive_scheduler.sync_once(
+                trigger="t5",
+                vault_path=str(self.vault.path),
+                data_dir=self.drive_data_dir,
+                data_remote=target["data_remote"],
+                backup_remote=target["backup_remote"],
+                quota_remote=target["quota_remote"],
+                rclone_bin=self.rclone_bin,
+                config_path=self.rclone_config,
+                runner=self._rclone_runner,
+                state_path=self.drive_sync_state_path,
+                dry_run=dry_run,
+            )
+        except Exception as exc:  # noqa: BLE001
+            out.update(status="failed", error=_scrub(str(exc)[:300]))
+            return out
+        out.update(result["result"])
+        return out
 
     # —— 任务 ——
 
@@ -2695,6 +3268,13 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("POST", "/api/drive/crypt/rotate", "_route_drive_crypt_rotate", True),
     ("POST", "/api/drive/revoke", "_route_drive_revoke", True),
     ("POST", "/api/drive/sync", "_route_drive_sync", True),
+    ("GET", "/api/onedrive/status", "_route_onedrive_status", True),
+    ("POST", "/api/onedrive/oauth/start", "_route_onedrive_oauth_start", True),
+    ("POST", "/api/onedrive/oauth/finish", "_route_onedrive_oauth_finish", True),
+    ("POST", "/api/onedrive/test", "_route_onedrive_test", True),
+    ("POST", "/api/onedrive/accounts/delete", "_route_onedrive_account_delete", True),
+    ("POST", "/api/backup/target", "_route_backup_target", True),
+    ("POST", "/api/backup/run-once", "_route_backup_run_once", True),
 ]
 
 
@@ -3562,6 +4142,75 @@ class Handler(BaseHTTPRequestHandler):
         self.app.audit("drive_set_primary", slug=out.get("primary"), ip=self.client_ip())
         return self._json(200, out)
 
+    def _route_onedrive_status(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        return self._json(200, self.app.onedrive_status())
+
+    def _route_onedrive_oauth_start(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        out = self.app.onedrive_oauth_start(
+            str(body.get("client_id") or ""), str(body.get("slug") or "")
+        )
+        self.app.audit("onedrive_oauth_start", ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_onedrive_oauth_finish(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        out = self.app.onedrive_oauth_finish(
+            str(body.get("token_json") or ""),
+            str(body.get("redirect_url") or ""),
+            str(body.get("account") or ""),
+            str(body.get("slug") or ""),
+            str(body.get("drive_type") or "personal"),
+        )
+        self.app.audit(
+            "onedrive_oauth_finish", slug=out.get("slug"), account=out.get("account"), ip=self.client_ip()
+        )
+        return self._json(200, out)
+
+    def _route_onedrive_test(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        slug = str(body.get("slug") or "")
+        out = self.app.onedrive_test(slug)
+        self.app.audit("onedrive_test", slug=slug or None, ok=out.get("ok"), ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_onedrive_account_delete(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        out = self.app.onedrive_delete(str(body.get("slug") or ""))
+        self.app.audit("onedrive_account_delete", slug=out.get("slug"), ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_backup_target(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        out = self.app.set_backup_target(str(body.get("provider") or ""))
+        self.app.audit("backup_target", provider=out["target"]["provider"], ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_backup_run_once(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        out = self.app.backup_run_once(bool(body.get("dry_run")))
+        self.app.audit(
+            "backup_run_once",
+            provider=out.get("target", {}).get("provider"),
+            status=out.get("status"),
+            ip=self.client_ip(),
+        )
+        return self._json(200, out)
+
     def _route_drive_test(
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None
     ) -> None:
@@ -3573,7 +4222,7 @@ class Handler(BaseHTTPRequestHandler):
             primary = vault_backup.resolve_primary_slug(self.app.vault, slugs)
             if slug in slugs and slug != primary:
                 remote = f"{vault_backup.DRIVE_SECTION}-{slug}:"
-        out = self.app.drive_test(remote=remote)
+        out = self.app.drive_test(remote=remote, slug=slug)
         out["slug"] = slug
         out["remote"] = remote
         self.app.audit("drive_test", slug=slug or None, ok=out.get("ok"), ip=self.client_ip())
