@@ -232,7 +232,7 @@ class AdminHTTPTest(unittest.TestCase):
         self.assertEqual(len(self.run_calls), 1)
         self.assertEqual(self.run_calls[0]["token"], "token-acc1")
         self.assertIn("__PI_EXIT__", self.run_calls[0]["code"])
-        self.assertIn(f'/tmp/{job["id"]}.json', self.run_calls[0]["code"])
+        self.assertIn(f"/tmp/{job['id']}.json", self.run_calls[0]["code"])
 
     def test_job_log_persisted_and_served(self):
         self.login()
@@ -291,6 +291,87 @@ class AdminHTTPTest(unittest.TestCase):
         self.assertEqual(done["status"], "no_account")
         self.assertIn("没有可用账号", done["error"])
         self.assertEqual(self.run_calls, [], "没号可用时绝不能真去分配 runtime")
+
+    # —— GPU 直跑 ——
+
+    def test_gpu_accounts_lists_candidates(self):
+        self.login()
+        self.add_account("acc1", "a1@x")
+        self.add_account("acc2", "a2@x")
+        code, data = self.req("GET", "/api/gpu/accounts")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["default_accelerator"], "T4")
+        self.assertEqual(data["accelerators"], ["T4", "L4", "A100"])
+        self.assertEqual([a["slug"] for a in data["accounts"]], ["acc1", "acc2"])
+        self.assertTrue(all(a["has_token"] for a in data["accounts"]))
+        self.assertNotIn("tok-acc1", json.dumps(data))
+
+    def test_gpu_run_direct_returns_result(self):
+        self.login()
+        self.add_account("acc1", "a1@x")
+        code, data = self.req(
+            "POST",
+            "/api/gpu/run",
+            {"code": "print('hi')\n", "account": "acc1", "accelerator": "T4"},
+        )
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["account"], "acc1")
+        self.assertEqual(data["rc"], 0)
+        self.assertEqual(len(self.run_calls), 1)
+        self.assertEqual(self.run_calls[0]["token"], "token-acc1")
+        self.assertEqual(self.run_calls[0]["accelerator"], "T4")
+        # 直跑也写一条终态 job 记录，任务列表可见
+        _, ov = self.req("GET", "/api/overview")
+        self.assertEqual(ov["jobs"][0]["id"], data["job_id"])
+        self.assertEqual(ov["jobs"][0]["status"], "ok")
+
+    def test_gpu_run_fails_over_to_next_account(self):
+        self.login()
+        self.add_account("acc1")
+        self.add_account("acc2")
+        orig = self.app._run_code
+
+        def flaky(token, code, accelerator, timeout):
+            if token == "token-acc1":
+                raise RuntimeError("QUOTA_EXCEEDED: quota exhausted")
+            return orig(token, code, accelerator, timeout)
+
+        self.app._run_code = flaky
+        code, data = self.req("POST", "/api/gpu/run", {"code": "print('hi')\n"})
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["account"], "acc2")
+        self.assertEqual(data["attempts"][0]["account"], "acc1")
+        self.assertEqual(data["attempts"][0]["kind"], "quota_exceeded")
+        self.assertEqual(self.store.get("acc1").consecutive_failures, 1)
+
+    def test_gpu_run_rejects_bad_account_and_accelerator(self):
+        self.login()
+        self.add_account("acc1")
+        code, data = self.req("POST", "/api/gpu/run", {"code": "print(1)\n", "account": "zzz"})
+        self.assertEqual(code, 400)
+        self.assertEqual(data["error_code"], "unknown_account")
+        code, data = self.req("POST", "/api/gpu/run", {"code": "print(1)\n", "accelerator": "V100"})
+        self.assertEqual(code, 400)
+        self.assertEqual(data["error_code"], "invalid_accelerator")
+
+    def test_job_create_with_pinned_account_and_accelerator(self):
+        self.login()
+        self.add_account("acc1")
+        self.add_account("acc2")
+        code, job = self.req(
+            "POST",
+            "/api/jobs",
+            {"script": "env_report.py", "account": "acc2", "accelerator": "L4"},
+        )
+        self.assertEqual(code, 200)
+        done = self.wait_job(job["id"])
+        self.assertEqual(done["status"], "ok")
+        self.assertEqual(done["account"], "acc2")
+        self.assertEqual(self.run_calls[0]["accelerator"], "L4")
+        code, data = self.req("POST", "/api/jobs", {"script": "env_report.py", "account": "zzz"})
+        self.assertEqual(code, 400)
+        self.assertEqual(data["error_code"], "unknown_account")
 
     def test_failure_sets_backoff(self):
         self.login()
@@ -758,7 +839,7 @@ class RoutesTableTest(unittest.TestCase):
     公开路由集合不变。路由行为由 test_admin_extended 等 HTTP 套件覆盖。"""
 
     def test_routes_table_complete(self):
-        self.assertEqual(len(aa.ROUTES), 37)
+        self.assertEqual(len(aa.ROUTES), 39)
         seen = set()
         for method, pattern, name, needs_auth in aa.ROUTES:
             self.assertIn(method, ("GET", "POST", "DELETE"), pattern)
