@@ -379,6 +379,137 @@ class AdminDriveTest(unittest.TestCase):
         self.assertEqual(code, 403)
         self.assertEqual(data["error_code"], "csrf_missing")
 
+    # —— 多账号 ——
+
+    def _seed_account(self, slug, email, access="a", expiry="2030-01-01T00:00:00.000000Z"):
+        self.vault.put(
+            f"drive/oauth/{slug}",
+            {
+                "client_id": f"cid-{slug}",
+                "client_secret": f"sec-{slug}",
+                "access_token": access,
+                "refresh_token": f"ref-{slug}",
+                "expiry": expiry,
+                "scope": "drive.file",
+                "account": email,
+            },
+            {"account": email},
+        )
+
+    def _config(self):
+        cp = configparser.RawConfigParser()
+        cp.read(self.config)
+        return cp
+
+    def test_status_migrates_legacy_oauth_to_slug(self):
+        self.vault.put(
+            "drive/oauth",
+            {
+                "client_id": "cid",
+                "client_secret": "sec",
+                "access_token": "a",
+                "refresh_token": "r",
+                "expiry": "2030-01-01T00:00:00.000000Z",
+                "scope": "drive.file",
+                "account": "u@example.com",
+            },
+        )
+        self.login()
+        code, data = self.req("GET", "/api/drive/status")
+        self.assertEqual(code, 200, data)
+        self.assertNotIn("drive/oauth", self.vault.names())
+        self.assertIn("drive/oauth/u", self.vault.names())
+        self.assertEqual([a["slug"] for a in data["accounts"]], ["u"])
+        self.assertEqual(data["accounts"][0]["email"], "u@example.com")
+        self.assertTrue(data["accounts"][0]["primary"])
+        # 迁移后配置立即物化成多段（含遗留允许的别名段）
+        self.assertIn("gdrive-u", self._config().sections())
+
+    def test_status_reports_accounts_array(self):
+        self._seed_account("cozzy1147", "cozzy1147@gmail.com")
+        self._seed_account("backup2", "backup2@gmail.com", access="b")
+        self.vault.put("drive/crypt", {"password": "p1", "password2": "p2"})
+        self.login()
+        code, data = self.req("GET", "/api/drive/status")
+        self.assertEqual(code, 200, data)
+        accounts = data["accounts"]
+        self.assertEqual([a["slug"] for a in accounts], ["backup2", "cozzy1147"])
+        # 遗留默认账号优先当主账号
+        primary = [a for a in accounts if a["primary"]]
+        self.assertEqual(len(primary), 1)
+        self.assertEqual(primary[0]["slug"], "cozzy1147")
+        self.assertEqual(data["primary"], "cozzy1147")
+        self.assertEqual(data["account"], "cozzy1147@gmail.com")
+        for entry in accounts:
+            self.assertTrue(entry["has_oauth"])
+            self.assertEqual(entry["quota"]["total"], 15 * 1024**3)
+            self.assertFalse(entry["token_expired"])
+
+    def test_delete_account_endpoint(self):
+        self._seed_account("a", "a@example.com")
+        self._seed_account("b", "b@example.com", access="b")
+        self.vault.put("drive/crypt", {"password": "p1", "password2": "p2"})
+        self.login()
+        code, data = self.req("POST", "/api/drive/accounts/delete", {"slug": "a"})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["deleted"])
+        self.assertNotIn("drive/oauth/a", self.vault.names())
+        self.assertIn("drive/oauth/b", self.vault.names())
+        cp = self._config()
+        self.assertNotIn("gdrive-a", cp.sections())
+        self.assertIn("gdrive-b", cp.sections())
+        _, status = self.req("GET", "/api/drive/status")
+        self.assertEqual([e["slug"] for e in status["accounts"]], ["b"])
+        self.assertTrue(status["accounts"][0]["primary"])
+
+    def test_delete_unknown_account_is_404(self):
+        self.login()
+        code, data = self.req("POST", "/api/drive/accounts/delete", {"slug": "nope"})
+        self.assertEqual(code, 404, data)
+
+    def test_set_primary_endpoint_rewrites_alias(self):
+        self._seed_account("cozzy1147", "cozzy1147@gmail.com", access="acc-a")
+        self._seed_account("backup2", "backup2@gmail.com", access="acc-b")
+        self.vault.put("drive/crypt", {"password": "p1", "password2": "p2"})
+        self.login()
+        code, data = self.req("POST", "/api/drive/accounts/primary", {"slug": "backup2"})
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["primary"], "backup2")
+        cp = self._config()
+        # 主账号别名段指向 backup2
+        self.assertEqual(json.loads(cp["gdrive"]["token"])["access_token"], "acc-b")
+        self.assertEqual(cp["colab-lab-backup"]["remote"], "gdrive:colab-lab-backup")
+        _, status = self.req("GET", "/api/drive/status")
+        self.assertEqual(status["primary"], "backup2")
+        self.assertEqual(status["account"], "backup2@gmail.com")
+
+    def test_set_primary_unknown_is_404(self):
+        self._seed_account("a", "a@example.com")
+        self.login()
+        code, data = self.req("POST", "/api/drive/accounts/primary", {"slug": "zzz"})
+        self.assertEqual(code, 404, data)
+
+    def test_revoke_specific_account_keeps_others(self):
+        self._seed_account("a", "a@example.com")
+        self._seed_account("b", "b@example.com", access="b")
+        self.vault.put("drive/crypt", {"password": "p1", "password2": "p2"})
+        self.login()
+        code, data = self.req("POST", "/api/drive/revoke", {"slug": "b"})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["deleted"])
+        self.assertEqual(data["slug"], "b")
+        self.assertIn("drive/oauth/a", self.vault.names())
+        self.assertNotIn("drive/oauth/b", self.vault.names())
+
+    def test_accounts_array_never_leaks_secrets(self):
+        self._seed_account("u", "u@example.com", access="ACCESSTOKEN")
+        self.vault.put("drive/crypt", {"password": "SUPERSECRET1", "password2": "SUPERSECRET2"})
+        self.login()
+        _, data = self.req("GET", "/api/drive/status")
+        blob = json.dumps(data)
+        for secret in ("ACCESSTOKEN", "SUPERSECRET1", "SUPERSECRET2", "sec-u", "ref-u"):
+            self.assertNotIn(secret, blob)
+
 
 class AdminDriveUiTest(unittest.TestCase):
     """Drive tab 静态结构：多账号纵向列表 + 全 tab 只有一个“发起授权”按钮。"""

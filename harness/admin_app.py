@@ -839,18 +839,51 @@ class App:
         except Exception:  # noqa: BLE001
             return ""
 
-    def drive_status(self) -> dict[str, Any]:
-        names = self.vault.names()
-        has_oauth = DRIVE_OAUTH_ENTRY in names
-        payload: dict[str, Any] = {}
-        if has_oauth:
+    def _drive_ready(self) -> None:
+        """进 Drive 接口前把遗留 `drive/oauth` 迁成 `drive/oauth/<slug>`（幂等）。"""
+        try:
+            migrated = vault_backup.migrate_drive_oauth(self.vault)
+        except (cred.VaultError, OSError):
+            return
+        if migrated:
             try:
-                payload = self.vault.get(DRIVE_OAUTH_ENTRY)
+                vault_backup.materialize_rclone(config_path=self.rclone_config, vault=self.vault)
+            except vault_backup.BackupError:
+                pass  # 还没有 crypt 条目，等下次物化补齐
+
+    def _drive_accounts(self) -> list[dict[str, Any]]:
+        """枚举 vault 里的 Drive 账号（只含非敏感字段）。"""
+        slugs = vault_backup.drive_account_slugs(self.vault)
+        primary = vault_backup.resolve_primary_slug(self.vault, slugs)
+        out: list[dict[str, Any]] = []
+        for slug in slugs:
+            name = vault_backup.DRIVE_ACCOUNT_PREFIX + slug
+            try:
+                payload = self.vault.get(name)
+                meta = self.vault.meta(name)
             except cred.VaultError:
-                payload = {}
-        meta = self.vault.meta(DRIVE_OAUTH_ENTRY) if has_oauth else {}
-        account = payload.get("account") or meta.get("account", "")
-        expiry = payload.get("expiry", "")
+                payload, meta = {}, {}
+            expiry = str(payload.get("expiry") or "")
+            out.append(
+                {
+                    "slug": slug,
+                    "email": str(payload.get("account") or meta.get("account") or ""),
+                    "has_oauth": bool(payload),
+                    "token_expiry": expiry,
+                    "token_expired": self._token_expired(expiry),
+                    "primary": slug == primary,
+                }
+            )
+        return out
+
+    def drive_status(self) -> dict[str, Any]:
+        self._drive_ready()
+        names = self.vault.names()
+        accounts = self._drive_accounts()
+        has_oauth = bool(accounts)
+        primary = next((a["slug"] for a in accounts if a["primary"]), "")
+        account = next((a["email"] for a in accounts if a["primary"]), "")
+        expiry = next((a["token_expiry"] for a in accounts if a["primary"]), "")
         crypt_ok = DRIVE_CRYPT_ENTRY in names
         quota_sizes = None
         quota_error = None
@@ -858,6 +891,15 @@ class App:
             tested = self.drive_test()
             quota_sizes = tested["quota"]
             quota_error = tested["error"]
+            for entry in accounts:
+                if entry["primary"]:
+                    entry["quota"] = tested["quota"]
+                    entry["quota_error"] = tested["error"]
+                    continue
+                remote = f"{vault_backup.DRIVE_SECTION}-{entry['slug']}:"
+                extra = self.drive_test(remote=remote)
+                entry["quota"] = extra["quota"]
+                entry["quota_error"] = extra["error"]
         backup = None
         backup_error = None
         try:
@@ -904,6 +946,8 @@ class App:
             sync = None
         return {
             "account": account,
+            "accounts": accounts,
+            "primary": primary,
             "has_oauth": has_oauth,
             "token_expiry": expiry,
             "token_expired": self._token_expired(expiry),
@@ -950,11 +994,11 @@ class App:
         result["configured"] = True
         return result
 
-    def drive_test(self) -> dict[str, Any]:
+    def drive_test(self, remote: str = "gdrive:") -> dict[str, Any]:
         try:
             rc = self._rclone()
-            rc.run("lsd", "gdrive:")
-            about = rc.run("about", "gdrive:")
+            rc.run("lsd", remote)
+            about = rc.run("about", remote)
             return {
                 "ok": True,
                 "quota": vault_backup.parse_about(about.stdout or ""),
@@ -975,19 +1019,19 @@ class App:
             }
         }
 
-    def drive_oauth_start(self, client_id: str = "", client_secret: str = "") -> dict[str, str]:
+    def drive_oauth_start(
+        self, client_id: str = "", client_secret: str = "", account: str = "", slug: str = ""
+    ) -> dict[str, str]:
+        self._drive_ready()
         cid = (client_id or "").strip()
         secret = (client_secret or "").strip()
         if not cid or not secret:
-            try:
-                payload = self.vault.get(DRIVE_OAUTH_ENTRY)
-                cid = cid or str(payload.get("client_id") or "")
-                secret = secret or str(payload.get("client_secret") or "")
-            except cred.VaultError:
-                pass
+            existing = self._drive_oauth_client(slug)
+            cid = cid or existing[0]
+            secret = secret or existing[1]
         if not cid or not secret:
             raise ApiError(
-                "缺少 Drive OAuth client_id/client_secret（vault 里也没有 drive/oauth）",
+                "缺少 Drive OAuth client_id/client_secret（vault 里也没有已授权的账号）",
                 "drive_client_missing",
             )
         try:
@@ -1020,13 +1064,32 @@ class App:
                 "redirect_uri": DRIVE_REDIRECT_URI,
                 "client_id": cid,
                 "client_secret": secret,
+                "account": (account or "").strip(),
+                "slug": (slug or "").strip(),
                 "created": time.time(),
             }
         return {"auth_url": url, "state": state}
 
-    def drive_oauth_finish(self, redirect_url: str, account: str = "") -> dict[str, Any]:
+    def _drive_oauth_client(self, slug: str = "") -> tuple[str, str]:
+        """复用已有账号的 OAuth client（Google 的 client 是项目级的，账号间通用）。"""
+        names = self.vault.names()
+        candidates = [slug] if slug else []
+        candidates += [s for s in vault_backup.drive_account_slugs(self.vault) if s != slug]
+        for candidate in candidates:
+            payload = vault_backup.get_drive_oauth(self.vault, candidate)
+            if payload and payload.get("client_id") and payload.get("client_secret"):
+                return str(payload["client_id"]), str(payload["client_secret"])
+        if vault_backup.DRIVE_OAUTH_ENTRY in names:
+            payload = self.vault.get(vault_backup.DRIVE_OAUTH_ENTRY)
+            return str(payload.get("client_id") or ""), str(payload.get("client_secret") or "")
+        return "", ""
+
+    def drive_oauth_finish(
+        self, redirect_url: str, account: str = "", slug: str = ""
+    ) -> dict[str, Any]:
         from urllib.parse import parse_qs, urlparse
 
+        self._drive_ready()
         try:
             from google_auth_oauthlib.flow import InstalledAppFlow
         except ImportError as exc:
@@ -1055,9 +1118,38 @@ class App:
         flow.fetch_token(authorization_response=redirect_url, code_verifier=info["verifier"])
         credentials = flow.credentials
         expiry = credentials.expiry.strftime("%Y-%m-%dT%H:%M:%S.%fZ") if credentials.expiry else ""
-        resolved_account = (account or "").strip() or self._drive_account_hint(
-            credentials.token or ""
-        )
+        resolved_account = (account or info.get("account") or "").strip()
+        if not resolved_account:
+            resolved_account = self._drive_account_hint(credentials.token or "")
+        existing = vault_backup.drive_account_slugs(self.vault)
+        target = (slug or info.get("slug") or "").strip()
+        label = resolved_account or target
+        if not label:
+            # 邮箱和 slug 都拿不到时绝不写空账号——让用户补邮箱再提交。
+            raise ApiError(
+                "无法确定账号邮箱：请填写账号邮箱后重新完成授权",
+                "drive_account_unknown",
+            )
+        if resolved_account:
+            for known in existing:
+                known_payload = vault_backup.get_drive_oauth(self.vault, known)
+                if known_payload and known_payload.get("account") == resolved_account:
+                    target = known  # 同一邮箱重新授权 → 覆盖原账号，不新增
+                    break
+        if not target:
+            target = vault_backup.drive_slug_from_email(label) or vault_backup.LEGACY_DEFAULT_SLUG
+        if target not in existing:
+            clash = vault_backup.get_drive_oauth(self.vault, target)
+            if (
+                clash
+                and clash.get("account")
+                and resolved_account
+                and clash["account"] != resolved_account
+            ):
+                base, idx = target, 2
+                while f"{base}-{idx}" in existing:
+                    idx += 1
+                target = f"{base}-{idx}"
         payload = {
             "client_id": info["client_id"],
             "client_secret": info["client_secret"],
@@ -1066,17 +1158,22 @@ class App:
             "expiry": expiry,
             "token_type": "Bearer",
             "scope": "drive.file",
-            "account": resolved_account,
+            "account": label,
         }
-        meta = {"source": "admin-ui"}
-        if resolved_account:
-            meta["account"] = resolved_account
-        self.vault.put(DRIVE_OAUTH_ENTRY, payload, meta)
+        meta = {"source": "admin-ui", "account": label}
+        self.vault.put(vault_backup.DRIVE_ACCOUNT_PREFIX + target, payload, meta)
+        if not existing:
+            vault_backup.set_drive_primary(self.vault, target)
         try:
             vault_backup.materialize_rclone(config_path=self.rclone_config, vault=self.vault)
         except vault_backup.BackupError:
             pass  # 还没有 crypt 条目时只保存 token；下次物化再补齐
-        return {"ok": True, "account": resolved_account}
+        return {
+            "ok": True,
+            "account": label,
+            "slug": target,
+            "primary": vault_backup.resolve_primary_slug(self.vault),
+        }
 
     def drive_crypt_rotate(self) -> dict[str, Any]:
         def new_password() -> str:
@@ -1084,6 +1181,7 @@ class App:
                 base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")[:CRYPT_PASSWORD_LEN]
             )
 
+        self._drive_ready()
         self.vault.put(
             DRIVE_CRYPT_ENTRY,
             {"password": new_password(), "password2": new_password()},
@@ -1092,14 +1190,55 @@ class App:
         result = vault_backup.materialize_rclone(config_path=self.rclone_config, vault=self.vault)
         return {"ok": True, "sections": result["sections"]}
 
-    def drive_revoke(self) -> dict[str, Any]:
-        deleted = self.vault.delete(DRIVE_OAUTH_ENTRY)
+    def _rematerialize_drive(self) -> None:
         try:
             vault_backup.materialize_rclone(config_path=self.rclone_config, vault=self.vault)
         except vault_backup.BackupError:
             # 没有剩下任何 drive/* 条目：显式写空配置，清掉 [gdrive] 段。
             vault_backup._write_file_0600(Path(self.rclone_config), b"")
-        return {"ok": True, "deleted": deleted}
+
+    def drive_revoke(self, slug: str = "") -> dict[str, Any]:
+        self._drive_ready()
+        target = (slug or "").strip() or vault_backup.resolve_primary_slug(self.vault)
+        if target:
+            deleted = vault_backup.delete_drive_account(self.vault, target)
+        else:
+            deleted = self.vault.delete(vault_backup.DRIVE_OAUTH_ENTRY)
+        self._rematerialize_drive()
+        return {
+            "ok": True,
+            "deleted": deleted,
+            "slug": target,
+            "primary": vault_backup.resolve_primary_slug(self.vault),
+        }
+
+    def drive_account_delete(self, slug: str) -> dict[str, Any]:
+        self._drive_ready()
+        target = (slug or "").strip()
+        if not target:
+            raise ApiError("缺少要删除的账号 slug", "drive_account_missing")
+        deleted = vault_backup.delete_drive_account(self.vault, target)
+        if not deleted:
+            raise NotFoundError(f"没有这个 Drive 账号：{target}")
+        self._rematerialize_drive()
+        return {
+            "ok": True,
+            "deleted": True,
+            "slug": target,
+            "primary": vault_backup.resolve_primary_slug(self.vault),
+        }
+
+    def drive_set_primary(self, slug: str) -> dict[str, Any]:
+        self._drive_ready()
+        target = (slug or "").strip()
+        if not target:
+            raise ApiError("缺少要设为主账号的 slug", "drive_account_missing")
+        try:
+            vault_backup.set_drive_primary(self.vault, target)
+        except vault_backup.BackupError as exc:
+            raise NotFoundError(str(exc)) from exc
+        self._rematerialize_drive()
+        return {"ok": True, "primary": target}
 
     # —— 任务 ——
 
@@ -2550,6 +2689,8 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("GET", "/api/drive/status", "_route_drive_status", True),
     ("POST", "/api/drive/oauth/start", "_route_drive_oauth_start", True),
     ("POST", "/api/drive/oauth/finish", "_route_drive_oauth_finish", True),
+    ("POST", "/api/drive/accounts/delete", "_route_drive_account_delete", True),
+    ("POST", "/api/drive/accounts/primary", "_route_drive_account_primary", True),
     ("POST", "/api/drive/test", "_route_drive_test", True),
     ("POST", "/api/drive/crypt/rotate", "_route_drive_crypt_rotate", True),
     ("POST", "/api/drive/revoke", "_route_drive_revoke", True),
@@ -3380,7 +3521,10 @@ class Handler(BaseHTTPRequestHandler):
     ) -> None:
         body = self._body()
         out = self.app.drive_oauth_start(
-            str(body.get("client_id") or ""), str(body.get("client_secret") or "")
+            str(body.get("client_id") or ""),
+            str(body.get("client_secret") or ""),
+            str(body.get("account") or ""),
+            str(body.get("slug") or ""),
         )
         self.app.audit("drive_oauth_start", ip=self.client_ip())
         return self._json(200, out)
@@ -3390,9 +3534,32 @@ class Handler(BaseHTTPRequestHandler):
     ) -> None:
         body = self._body()
         out = self.app.drive_oauth_finish(
-            str(body.get("redirect_url") or ""), str(body.get("account") or "")
+            str(body.get("redirect_url") or ""),
+            str(body.get("account") or ""),
+            str(body.get("slug") or ""),
         )
-        self.app.audit("drive_oauth_finish", account=out.get("account", ""), ip=self.client_ip())
+        self.app.audit(
+            "drive_oauth_finish",
+            account=out.get("account", ""),
+            slug=out.get("slug"),
+            ip=self.client_ip(),
+        )
+        return self._json(200, out)
+
+    def _route_drive_account_delete(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        out = self.app.drive_account_delete(str(body.get("slug") or ""))
+        self.app.audit("drive_account_delete", slug=out.get("slug"), ip=self.client_ip())
+        return self._json(200, out)
+
+    def _route_drive_account_primary(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        out = self.app.drive_set_primary(str(body.get("slug") or ""))
+        self.app.audit("drive_set_primary", slug=out.get("primary"), ip=self.client_ip())
         return self._json(200, out)
 
     def _route_drive_test(
@@ -3412,8 +3579,14 @@ class Handler(BaseHTTPRequestHandler):
     def _route_drive_revoke(
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None
     ) -> None:
-        out = self.app.drive_revoke()
-        self.app.audit("drive_revoke", deleted=out.get("deleted"), ip=self.client_ip())
+        body = self._body()
+        out = self.app.drive_revoke(str(body.get("slug") or ""))
+        self.app.audit(
+            "drive_revoke",
+            slug=out.get("slug"),
+            deleted=out.get("deleted"),
+            ip=self.client_ip(),
+        )
         return self._json(200, out)
 
     def _route_drive_sync(
