@@ -81,12 +81,12 @@ vault 现有条目（只列名，不含值）：`admin/password`、`admin/secret
 
 - 布局：Drive 上一个顶层目录（如 `colab-lab-backup/`，crypt 远端之下）分两类内容：
   - `vault/`：vault.json 密文 + `history/<stamp>/vault.json`（已实现，见 `vault_backup.py`，只追加）。
-  - `data/`（Phase 2）：业务数据快照。每个快照一个目录 `data/snapshots/<YYYYMMDDTHHMMSSZ>-<rand>/`，目录内是原样文件（parquet / jsonl 等）+ 一个 `manifest.json`。
+  - `data/`（Phase 2）：业务数据快照。内容寻址布局：`data/blobs/<sha[:2]>/<sha256>` 存文件内容（同一 sha256 只存一份），每个快照一个目录 `data/snapshots/<YYYYMMDDTHHMMSSZ>-<rand>/` 只放 `manifest.json`（记录每个文件的相对路径、字节、sha256、行数、指向的 blob）。未变整棵树的重复同步不发布新快照。
 - manifest：每个快照自带 `manifest.json`，列出该快照内每个文件的相对路径、字节数、sha256、行数（parquet/jsonl 适用时）。manifest 是快照的自描述，恢复时先读 manifest 再校验。
 - latest 指针：`data/latest.json` 只由控制面更新，内容是 `{snapshot: <目录名>, manifest_sha256, updated_at}`。读取方只认 latest.json 指到的快照，不直接扫目录。更新 latest.json 是“发布”一个快照的最后一步，必须是原子写（先写临时文件再 rename）。
 - 只追加、不原地改：快照目录一旦写完就不再改；新数据产生新快照，不覆盖旧快照。删除只由 GC 做。
-- 内容寻址去重（可选，Phase 2 再定）：同一份文件内容（同一 sha256）只存一份，快照内用相对路径引用；先实现“快照 + manifest + latest”最小闭环，去重作为后续优化，不阻塞 Phase 1。
-- 配额与 GC：监控 Drive 用量，到 5G 评估对象存储；GC 保留最近 7 个快照（按 latest.json 与快照时间），删快照前先确认它不是 latest 指到的那一个。
+- 内容寻址去重（Phase 2 已实现）：同一份文件内容（同一 sha256）只存一份于 `data/blobs/`，快照 manifest 用相对路径 + blob sha 引用；未变文件不重复上传，整棵树未变时不发布新快照。
+- 配额与 GC：监控 Drive 用量，到 5G 评估对象存储；GC 保留最近 7 个快照（按 latest.json 与快照时间），删快照前先确认它不是 latest 指到的那一个；`prune_blobs` 只删没有任何存活快照引用的 blob。同步前用 `rclone about` + 本次增量做投影，超过 5 GiB 阈值告警并默认拒绝写入（`--allow-over-quota` 可越过，但持续标记告警）。
 
 状态与观测：
 

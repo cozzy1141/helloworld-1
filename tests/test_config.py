@@ -87,6 +87,8 @@ class NamedAccessorsTest(unittest.TestCase):
             self.assertIsNone(config.colab_token())
             self.assertEqual(config.backup_remote(), "colab-lab-backup:vault")
             self.assertEqual(config.rclone_bin(), "rclone")
+            self.assertIsNone(config.data_dir())
+            self.assertEqual(config.data_remote(), "colab-lab-backup:data")
             self.assertEqual(config.probe_interval_s(), 60.0)
             self.assertEqual(config.probe_fail_limit(), 4)
             self.assertEqual(config.probe_degraded_at(), 2)

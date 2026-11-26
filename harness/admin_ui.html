@@ -310,6 +310,25 @@
       </div>
     </div>
     <div class="card">
+      <h2>业务数据同步（Phase 2）</h2>
+      <div class="hint" id="driveDataSummary">加载中…</div>
+      <table style="margin-top:10px">
+        <thead><tr>
+          <th scope="col">项目</th><th scope="col">状态</th><th scope="col">详情</th>
+        </tr></thead>
+        <tbody id="driveDataRows"><tr><td colspan="3" class="hint">加载中…</td></tr></tbody>
+      </table>
+      <div class="row" style="margin-top:10px">
+        <button class="act primary" id="driveSyncNow">立即同步（T5）</button>
+        <button class="act" id="driveSyncDryRun">预估流量（dry-run）</button>
+      </div>
+      <div class="hint" style="margin-top:8px">
+        快照走内容寻址（sha256）去重：未变文件不重复上传；manifest 记录相对路径/字节/sha256/行数。
+        配额 15 GiB，同步前用 <code>rclone about</code> + 本次增量评估，投影超 5 GiB 阈值会
+        <b>告警并拒绝写入</b>。源目录由 <code>COLAB_LAB_DATA_DIR</code> / <code>--drive-data-dir</code> 指定。
+      </div>
+    </div>
+    <div class="card">
       <h2>维护</h2>
       <div class="row">
         <button class="act" id="driveCryptRotate">crypt 密码轮换</button>
@@ -952,6 +971,50 @@ function renderDriveStatus(s) {
   $('#driveSummary').textContent = s.has_oauth
     ? `账号 ${s.account || '（未记录）'} · ${s.crypt_ok ? 'crypt 已配置' : 'crypt 未配置'}`
     : '还没有 Drive OAuth 凭证';
+  renderDriveData(s);
+}
+function renderDriveData(s) {
+  const ds = s.data_sync;
+  const q = (s.sync && s.sync.quota) || null;
+  const alert = (s.sync && s.sync.alert) || (q && q.alert);
+  const rows = [];
+  rows.push(['源目录', s.data_dir ? pill('已配置', 'ok') : pill('未配置', 'dim'),
+    esc(s.data_dir || '设置 COLAB_LAB_DATA_DIR 或 --drive-data-dir 后启用')]);
+  rows.push(['远端', pill('已配置', 'ok'), esc(s.data_remote || '—')]);
+  if (!ds) {
+    rows.push(['上次同步', pill('未运行', 'dim'), s.data_dir ? '还没有业务数据快照' : '—']);
+  } else {
+    const ok = ds.status === 'ok' || ds.status === 'unchanged';
+    rows.push(['上次同步', ok ? pill(ds.status, 'ok') : pill(ds.status || '?', 'warn'),
+      esc(`${ds.at || '?'} · 文件 ${ds.files ?? '?'}（新传 ${ds.uploaded_files ?? 0} / 复用 ${ds.reused_files ?? 0}）`)]);
+    rows.push(['快照大小', pill('—', 'dim'),
+      esc(`${fmtBytes(ds.total_bytes)}（去重后 ${fmtBytes(ds.unique_bytes)}，本次上传 ${fmtBytes(ds.uploaded_bytes)}）`)]);
+  }
+  rows.push(['快照数', pill(String(s.snapshot_count ?? '?'), 'dim'),
+    esc(`保留最近 7 个 · latest ${(s.sync && s.sync.latest_snapshot) || (ds && ds.snapshot) || '—'}`)]);
+  const used = q ? q.used : (s.quota && s.quota.used);
+  const total = q ? q.total : (s.quota && s.quota.total);
+  const proj = q ? q.projected : null;
+  rows.push(['配额', alert ? pill('超阈值', 'bad') : (q ? pill('正常', 'ok') : pill('未知', 'warn')),
+    q ? esc(`已用 ${fmtBytes(used)} / ${fmtBytes(total)}` +
+      (proj != null ? ` · 投影 ${fmtBytes(proj)} / 阈值 ${fmtBytes(q.threshold)}` : '')) : '—']);
+  if (alert) {
+    rows.push(['告警', pill('配额告警', 'bad'),
+      esc(q && q.projected != null
+        ? `投影用量超过 5 GiB 阈值，已拒绝写入；需人工评估对象存储或用 --allow-over-quota`
+        : '上次同步触发配额告警')]);
+  }
+  if (s.sync && s.sync.last_error && s.sync.result !== 'ok') {
+    rows.push(['错误', pill(s.sync.result || 'fail', 'bad'), esc(s.sync.last_error)]);
+  }
+  $('#driveDataRows').innerHTML = rows.map(([k, st, d]) =>
+    `<tr><th style="width:120px">${esc(k)}</th><td>${st}</td>` +
+    `<td class="hint mono" style="word-break:break-word">${d || '—'}</td></tr>`).join('');
+  $('#driveDataSummary').textContent = !s.data_dir
+    ? '业务数据同步未配置（只跑 vault 备份）'
+    : (alert ? '配额投影超过 5 GiB 阈值，写入已拒绝' :
+      `源 ${s.data_dir} · 快照 ${s.snapshot_count ?? '?'} 个` +
+      (ds ? ` · 上次 ${ds.at || '?'}（${ds.status || '?'}）` : ' · 还没同步过'));
 }
 async function refreshDrive() {
   if (!state.authed) return;
@@ -1010,6 +1073,25 @@ $('#driveRevoke').addEventListener('click', async () => {
     await refreshDrive();
   } catch (e) { toast(e.message, true); }
 });
+async function runDriveSync(dryRun) {
+  const btn = dryRun ? $('#driveSyncDryRun') : $('#driveSyncNow');
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = dryRun ? '预估中…' : '同步中…';
+  try {
+    const r = await api('/api/drive/sync', { method: 'POST', body: { trigger: 't5', dry_run: dryRun } });
+    if (r.configured === false) toast('未配置数据源目录：' + (r.message || ''), true);
+    else if (r.status === 'quota_alert') toast('配额投影超 5 GiB，已拒绝写入（见告警）', true);
+    else if (r.status === 'unchanged') toast('数据未变化，未发布新快照');
+    else if (dryRun) {
+      const d = r.data || {};
+      toast(`预估：新传 ${d.uploaded_files ?? '?'} 个文件 / ${fmtBytes(d.uploaded_bytes)}`);
+    } else toast('同步完成：' + (r.status || 'ok'));
+    await refreshDrive();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; btn.textContent = label; }
+}
+$('#driveSyncNow').addEventListener('click', () => runDriveSync(false));
+$('#driveSyncDryRun').addEventListener('click', () => runDriveSync(true));
 
 $('#sourceKind').addEventListener('change', () => {
   const upload = $('#sourceKind').value === 'upload';

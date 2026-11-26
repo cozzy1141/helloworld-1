@@ -35,6 +35,8 @@ class FakeRclone:
         "--low-level-retries",
         "--timeout",
         "--contimeout",
+        "--transfers",
+        "--checkers",
     }
 
     def __init__(self) -> None:
@@ -77,7 +79,28 @@ class FakeRclone:
             else:
                 self.files[dst] = Path(src).read_bytes()
             return subprocess.CompletedProcess(argv, 0, "", "")
-        if cmd in ("moveto", "purge", "delete"):
+        if cmd == "moveto":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if cmd == "copy":
+            positional = [a for a in rest if not a.startswith("-")]
+            src, dst = positional[0], positional[1].rstrip("/")
+            src_dir = Path(src)
+            if src_dir.is_dir():
+                for path in sorted(src_dir.rglob("*")):
+                    if path.is_file():
+                        rel = path.relative_to(src_dir).as_posix()
+                        self.files[f"{dst}/{rel}"] = path.read_bytes()
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if cmd == "lsf":
+            prefix = [a for a in rest if not a.startswith("-")][0].rstrip("/")
+            out = [
+                key[len(prefix) + 1 :]
+                for key in self.files
+                if key.startswith(prefix + "/")
+                and ("/" not in key[len(prefix) + 1 :] or "-R" in rest)
+            ]
+            return subprocess.CompletedProcess(argv, 0, "\n".join(sorted(out)), "")
+        if cmd in ("purge", "delete", "deletefile"):
             return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(f"unexpected {cmd}")
 
@@ -284,6 +307,76 @@ class AdminDriveTest(unittest.TestCase):
             "REFRESHTOKEN",
         ):
             self.assertNotIn(secret, blob)
+
+    # —— Phase 2：业务数据同步 ——
+
+    def _app_with_data(self, data_dir):
+        app = aa.App(
+            vault=self.vault,
+            store=self.store,
+            token_for=lambda slug: f"token-{slug}",
+            run_code=lambda *a, **k: {"stdout": "__PI_EXIT__ 0\n", "stderr": "", "exit_code": 0},
+            probe=lambda token: {"verdict": "AUTH_OK", "reason": "x", "entries": 0},
+            min_interval_s=0.0,
+            log_dir=self.log_dir,
+            job_log_dir=self.log_dir / "jobs",
+            drive_rclone_bin="rclone",
+            drive_rclone_config=self.config,
+            rclone_runner=self.fake,
+            drive_data_dir=data_dir,
+            drive_data_remote="fake:data",
+            drive_sync_state_path=self.base / "drive-sync.json",
+        )
+        app.auth.set_password(PASSWORD)
+        httpd = aa.make_server("127.0.0.1", 0, app)
+        return app, httpd
+
+    def test_drive_status_reports_data_sync_section(self):
+        self.login()
+        code, data = self.req("GET", "/api/drive/status")
+        self.assertEqual(code, 200, data)
+        self.assertIn("data_sync", data)
+        self.assertEqual(data["data_remote"], "colab-lab-backup:data")
+
+    def test_drive_sync_not_configured_when_no_data_dir(self):
+        self.login()
+        code, data = self.req("POST", "/api/drive/sync", {})
+        self.assertEqual(code, 200, data)
+        self.assertFalse(data["configured"])
+        self.assertEqual(data["status"], "not_configured")
+
+    def test_drive_sync_runs_and_updates_state(self):
+        src = self.base / "bizdata"
+        src.mkdir()
+        (src / "rows.jsonl").write_text("a\nb\n")
+        app, httpd = self._app_with_data(src)
+        self.app = app
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        old_port = self.port
+        self.port = port
+        try:
+            self.login()
+            code, data = self.req("POST", "/api/drive/sync", {"trigger": "t5"})
+            self.assertEqual(code, 200, data)
+            self.assertTrue(data["configured"])
+            self.assertIn(data["status"], ("ok", "unchanged"))
+            # 状态文件已写，并在 status 里体现
+            _, status = self.req("GET", "/api/drive/status")
+            self.assertIsNotNone(status["data_sync"])
+            self.assertEqual(status["data_sync"]["files"], 1)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+            self.port = old_port
+
+    def test_drive_sync_requires_csrf(self):
+        self.login()
+        code, data = self.req("POST", "/api/drive/sync", csrf=False)
+        self.assertEqual(code, 403)
+        self.assertEqual(data["error_code"], "csrf_missing")
 
 
 if __name__ == "__main__":

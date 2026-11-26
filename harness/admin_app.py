@@ -230,6 +230,9 @@ class App:
         drive_rclone_bin: str | None = None,
         drive_rclone_config: str | Path | None = None,
         rclone_runner: Any | None = None,
+        drive_data_dir: str | Path | None = None,
+        drive_data_remote: str | None = None,
+        drive_sync_state_path: str | Path | None = None,
     ) -> None:
         self.vault = vault or cred.Vault()
         self.store = store or sch.StateStore()
@@ -263,6 +266,14 @@ class App:
             else vault_backup.default_rclone_config()
         )
         self._rclone_runner = rclone_runner
+        # Phase 2 业务数据同步：源目录 / 远端只作为配置，缺失时手动同步返回未配置。
+        self.drive_data_dir = (
+            Path(drive_data_dir).expanduser() if drive_data_dir else config.data_dir()
+        )
+        self.drive_data_remote = drive_data_remote or config.data_remote()
+        self.drive_sync_state_path = (
+            str(Path(drive_sync_state_path).expanduser()) if drive_sync_state_path else None
+        )
 
         self._token_for = token_for or self._default_token_for
         self._run_code = run_code or self._default_run_code
@@ -865,10 +876,12 @@ class App:
         except Exception as exc:  # noqa: BLE001
             backup_error = _scrub(str(exc)[:300])
         sync: dict[str, Any] | None = None
+        data_sync: dict[str, Any] | None = None
+        snapshots: list[str] | None = None
         try:
             import drive_scheduler
 
-            state = drive_scheduler.read_state()
+            state = drive_scheduler.read_state(self.drive_sync_state_path)
             sync = {
                 "last_sync_at": state.get("last_sync_at"),
                 "last_trigger": state.get("last_trigger"),
@@ -876,7 +889,16 @@ class App:
                 "consecutive_failures": state.get("consecutive_failures"),
                 "last_error": state.get("last_error"),
                 "latest_snapshot": state.get("latest_snapshot"),
+                "alert": state.get("alert"),
+                "quota": state.get("quota"),
             }
+            data_sync = state.get("data_sync")
+            if has_oauth:
+                try:
+                    rc = self._rclone()
+                    snapshots = drive_scheduler.list_snapshots(rc, self.drive_data_remote)
+                except Exception:  # noqa: BLE001 — 列目录失败不影响其它状态
+                    snapshots = None
         except Exception:  # noqa: BLE001
             sync = None
         return {
@@ -890,7 +912,42 @@ class App:
             "backup": backup,
             "backup_error": backup_error,
             "sync": sync,
+            "data_sync": data_sync,
+            "data_dir": str(self.drive_data_dir) if self.drive_data_dir else None,
+            "data_remote": self.drive_data_remote,
+            "snapshot_count": len(snapshots) if snapshots is not None else None,
         }
+
+    def drive_sync_now(self, trigger: str = "t5", dry_run: bool = False) -> dict[str, Any]:
+        """管理页面手动触发一次数据同步（T5）。
+
+        未配置 `drive_data_dir` 时返回 `configured=False`（不报错）。配额投影超阈值
+        时 drive_scheduler 会拒绝写入并在状态里记 `quota_alert`，这里如实返回。
+        """
+        import drive_scheduler
+
+        if not self.drive_data_dir:
+            return {
+                "configured": False,
+                "status": "not_configured",
+                "message": "未配置 COLAB_LAB_DATA_DIR / --data-dir，跳过业务数据同步",
+            }
+        if trigger not in ("t2", "t5"):
+            trigger = "t5"
+        out = drive_scheduler.sync_once(
+            trigger=trigger,
+            vault_path=str(self.vault.path),
+            data_dir=self.drive_data_dir,
+            data_remote=self.drive_data_remote,
+            rclone_bin=self.rclone_bin,
+            config_path=self.rclone_config,
+            runner=self._rclone_runner,
+            state_path=self.drive_sync_state_path,
+            dry_run=dry_run,
+        )
+        result = dict(out["result"])
+        result["configured"] = True
+        return result
 
     def drive_test(self) -> dict[str, Any]:
         try:
@@ -2225,6 +2282,7 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("POST", "/api/drive/test", "_route_drive_test", True),
     ("POST", "/api/drive/crypt/rotate", "_route_drive_crypt_rotate", True),
     ("POST", "/api/drive/revoke", "_route_drive_revoke", True),
+    ("POST", "/api/drive/sync", "_route_drive_sync", True),
 ]
 
 
@@ -3035,6 +3093,24 @@ class Handler(BaseHTTPRequestHandler):
         self.app.audit("drive_revoke", deleted=out.get("deleted"), ip=self.client_ip())
         return self._json(200, out)
 
+    def _route_drive_sync(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        body = self._body()
+        trigger = "t2" if str(body.get("trigger") or "").lower() == "t2" else "t5"
+        dry_run = bool(body.get("dry_run"))
+        out = self.app.drive_sync_now(trigger=trigger, dry_run=dry_run)
+        self.app.audit(
+            "drive_sync",
+            trigger=trigger,
+            dry_run=dry_run,
+            status=out.get("status"),
+            snapshot=out.get("latest_snapshot"),
+            alert=out.get("alert"),
+            ip=self.client_ip(),
+        )
+        return self._json(200, out)
+
     def _cookie_attrs(self) -> str:
         secure = "; Secure" if self.is_secure() else ""
         return f"Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_S}{secure}"
@@ -3322,6 +3398,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--set-password", action="store_true", help="设置/重置管理员口令")
     ap.add_argument(
+        "--drive-data-dir",
+        default=config.data_dir(),
+        help="Drive Phase 2 业务数据快照源目录（默认 COLAB_LAB_DATA_DIR；空则不同步）",
+    )
+    ap.add_argument(
+        "--drive-data-remote",
+        default=config.data_remote(),
+        help="Drive 业务数据快照远端根（默认 colab-lab-backup:data）",
+    )
+    ap.add_argument(
+        "--drive-sync-state",
+        default=None,
+        help="drive-sync 状态文件（默认 ~/.local/state/colab-lab/drive-sync.json）",
+    )
+    ap.add_argument(
         "--import-legacy",
         metavar="SLUG",
         default=None,
@@ -3431,6 +3522,10 @@ def main(argv: list[str] | None = None) -> int:
         ensure_interval_s=args.ensure_interval,
         log_dir=log_dir,
         job_log_dir=log_dir / "jobs",
+        rclone_runner=None,
+        drive_data_dir=getattr(args, "drive_data_dir", None),
+        drive_data_remote=getattr(args, "drive_data_remote", None),
+        drive_sync_state_path=getattr(args, "drive_sync_state", None),
     )
     # 热轮转控制器：默认读 ~/.config/colab-lab/rotation.json；文件不
     # 存在时控制器以 enabled=false 启动（dry-run + 写状态），不动租约。
