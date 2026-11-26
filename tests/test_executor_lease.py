@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import importlib
+import io
 import json
 import os
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -800,9 +802,12 @@ class LeaseManagerTest(unittest.TestCase):
 
     def test_sync_workspace_failure_does_not_break_lease(self):
         rec = self.mgr.create("primary", async_=False)
-        self.mgr.workspace_fetch = lambda: (_ for _ in ()).throw(RuntimeError("ssh boom"))
-        self.assertFalse(self.mgr.sync_workspace(rec["id"]))
+        self.mgr.workspace_fetch = lambda: (_ for _ in ()).throw(RuntimeError("tar boom"))
+        with self.assertLogs(el.logger, level="WARNING") as logs:
+            self.assertFalse(self.mgr.sync_workspace(rec["id"]))
         self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_ACTIVE)
+        self.assertIn("stage=fetch", logs.output[0])
+        self.assertIn("tar boom", logs.output[0])
 
     def test_bootstrap_spawns_workspace_sync(self):
         self.cfg.sync_workspace = True
@@ -934,6 +939,65 @@ class LeaseManagerTest(unittest.TestCase):
     def test_bootstrap_rejects_bad_lease_name(self):
         with self.assertRaises(ValueError):
             el.build_bootstrap(el.LeaseConfig(name="bad name"), RELAY_TOKEN)
+
+
+class WorkspaceFetchTest(unittest.TestCase):
+    """默认 fetch 从控制面本地目录打包：不需要 ssh，也不碰旧执行端。"""
+
+    def _source(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for rel in ("newapi/src", "newapi/tests", "newapi/reports"):
+            (root / rel).mkdir(parents=True)
+        (root / "newapi/src/app.py").write_text("print('app')\n")
+        (root / "newapi/tests/test_app.py").write_text("ok\n")
+        (root / "newapi/reports/summary.md").write_text("# report\n")
+        (root / "newapi/package.json").write_text('{"name":"newapi"}\n')
+        (root / "newapi/DESIGN.md").write_text("# design\n")
+        # 任意层级的 node_modules 都不能进 tarball。
+        (root / "newapi/node_modules/big").mkdir(parents=True)
+        (root / "newapi/node_modules/big/index.js").write_text("x" * 1024)
+        (root / "newapi/src/node_modules").mkdir()
+        (root / "newapi/src/node_modules/dep.js").write_text("y" * 1024)
+        return root
+
+    def test_default_fetch_packages_only_workspace_paths(self):
+        root = self._source()
+        blob = el.default_workspace_fetch(str(root))
+        self.assertTrue(blob.startswith(b"\x1f\x8b"), "tarball 必须是 gzip")
+        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
+            names = tf.getnames()
+            app = tf.extractfile("newapi/src/app.py").read()
+        self.assertEqual(app, b"print('app')\n")
+        for rel in el.WORKSPACE_PATHS:
+            self.assertTrue(
+                any(n == rel or n.startswith(rel + "/") for n in names),
+                f"tarball 缺少 {rel}: {names}",
+            )
+        self.assertFalse(any("node_modules" in n for n in names), names)
+        self.assertEqual(
+            sorted(n for n in names if n.endswith((".md", ".json", ".py"))),
+            [
+                "newapi/DESIGN.md",
+                "newapi/package.json",
+                "newapi/reports/summary.md",
+                "newapi/src/app.py",
+                "newapi/tests/test_app.py",
+            ],
+        )
+
+    def test_default_fetch_fails_clearly_when_source_missing(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with self.assertRaisesRegex(RuntimeError, "workspace source missing"):
+            el.default_workspace_fetch(tmp.name)
+
+    def test_manager_default_fetch_uses_configured_local_root(self):
+        root = self._source()
+        cfg = el.LeaseConfig(workspace_src_root=str(root), sync_workspace=False)
+        mgr = el.LeaseManager(sch.StateStore(root / "state.json"), token_for=lambda _: "t", config=cfg)
+        self.assertEqual(mgr.workspace_fetch(), el.default_workspace_fetch(str(root)))
 
 
 class ProbeEnvTest(unittest.TestCase):

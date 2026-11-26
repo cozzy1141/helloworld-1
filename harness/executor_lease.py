@@ -108,9 +108,10 @@ if PROBE_DEGRADED_AT > PROBE_FAIL_LIMIT:
 #: 低于 ROTATE_GRACE_S 时停旧建新（单 runtime 槽位，无法双租约并行）。
 ROTATE_BEFORE_S = 1800
 ROTATE_GRACE_S = 300
-#: 三档：新租约就绪后从执行端同步工作目录（执行端才是最新的；控制面滞后）。
-#: 只同步这几个路径，不含 node_modules。
-WORKSPACE_EXEC_HOST = "8.219.203.228"
+#: 新租约就绪后从控制面工作目录同步：控制面（~/newapi）才是最新源，
+#: 旧执行端 IP 已解绑，不再作为同步源。admin 容器只读挂载
+#: /home/collin/newapi 后，在这里本地打包下列路径（不含 node_modules）。
+WORKSPACE_SRC_ROOT = "/home/collin"
 WORKSPACE_PATHS = (
     "newapi/src",
     "newapi/tests",
@@ -235,9 +236,9 @@ class LeaseConfig:
     #: 到期前轮换阈值（秒）：见 maybe_rotate。
     rotate_before_s: int = ROTATE_BEFORE_S
     rotate_grace_s: int = ROTATE_GRACE_S
-    #: 三档：新租约就绪后从执行端同步工作目录。
+    #: 新租约就绪后从控制面工作目录同步（本地 tar，不需要 ssh/远端执行端）。
     sync_workspace: bool = True
-    workspace_exec_host: str = WORKSPACE_EXEC_HOST
+    workspace_src_root: str = WORKSPACE_SRC_ROOT
     workspace_chunk_chars: int = WORKSPACE_CHUNK_CHARS
     #: 失败/停止时是否强制 unassign。默认 False，见模块文档。
     unassign_on_stop: bool = False
@@ -376,27 +377,26 @@ def default_unassign(token: str, endpoint: str) -> Any:
     return _runtime().unassign_runtime(token, endpoint)
 
 
-def default_workspace_fetch(exec_host: str = WORKSPACE_EXEC_HOST) -> bytes:
-    """从执行端取工作目录 tarball（gzip）。失败抛异常，由调用方消化。
+def default_workspace_fetch(root: str = WORKSPACE_SRC_ROOT) -> bytes:
+    """从控制面本地工作目录打 tarball（gzip）。失败抛异常，由调用方消化。
 
-    执行端容器里的 /work/newapi 才是最新的；控制面滞后，不能当源。
-    只取 WORKSPACE_PATHS 点名的路径，不含 node_modules。
+    源是 admin 容器里只读挂载的控制面目录（默认 /home/collin，newapi 在
+    它下面）。不再 ssh 到执行端：那台机器已下线，而且控制面才是最新源。
+    只取 WORKSPACE_PATHS 点名的路径，且排除任意层级的 node_modules。
     """
+    src_root = Path(root).expanduser()
+    missing = [p for p in WORKSPACE_PATHS if not (src_root / p).exists()]
+    if missing:
+        raise RuntimeError(f"workspace source missing: {', '.join(missing)} under {src_root}")
     cmd = [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=no",
-        f"root@{exec_host}",
-        "docker",
-        "exec",
-        "bridge-executor",
         "tar",
         "-czf",
         "-",
         "-C",
-        "/work",
+        str(src_root),
+        "--exclude=node_modules",
+        "--exclude=*/node_modules",
+        "--",
         *WORKSPACE_PATHS,
     ]
     r = subprocess.run(cmd, capture_output=True, timeout=WORKSPACE_SYNC_TIMEOUT_S)
@@ -609,7 +609,7 @@ class LeaseManager:
         self.execute_code = execute_code or default_execute_code
         self.unassign = unassign or default_unassign
         self.workspace_fetch = workspace_fetch or (
-            lambda: default_workspace_fetch(self.cfg.workspace_exec_host)
+            lambda: default_workspace_fetch(self.cfg.workspace_src_root)
         )
         self.now = now or time.time
         self._lock = threading.RLock()
@@ -1056,7 +1056,7 @@ class LeaseManager:
         return refreshing_start_keepalive(self.token_for, account, endpoint)
 
     def sync_workspace(self, lease_id: str) -> bool:
-        """新租约就绪后：把执行端最新 /work/newapi 推到 Colab runtime。
+        """新租约就绪后：把控制面最新 /home/collin/newapi 推到 Colab runtime。
 
         同步失败返回 False（记日志，不阻塞租约）。分片 base64 经
         execute_code 写入远端，再解码解压到 /work/newapi。只在 bootstrap
@@ -1074,7 +1074,7 @@ class LeaseManager:
             logger.warning(
                 "workspace_sync_failed lease_id=%s stage=fetch error=%s",
                 lease_id,
-                type(exc).__name__,
+                _redact(f"{type(exc).__name__}: {exc}"),
             )
             return False
         b64 = base64.b64encode(blob).decode("ascii")
@@ -1150,7 +1150,7 @@ class LeaseManager:
             logger.warning(
                 "workspace_sync_failed lease_id=%s stage=upload error=%s",
                 lease_id,
-                type(exc).__name__,
+                _redact(f"{type(exc).__name__}: {exc}"),
             )
             return False
 

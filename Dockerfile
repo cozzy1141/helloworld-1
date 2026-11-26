@@ -29,9 +29,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
-# rclone 是 vault 备份的外部二进制依赖（不是 pip 包）；curl 供 HEALTHCHECK 用。
+# rclone 是 vault 备份的外部二进制依赖（不是 pip 包）；curl 供 HEALTHCHECK 用；
+# openssh-client 提供 ssh/scp，供运维和远端同步通道使用（镜像里原先没有 ssh）。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates bash rclone \
+    && apt-get install -y --no-install-recommends curl ca-certificates bash rclone openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 colab \
     && useradd -m -u 1000 -g colab -s /bin/bash colab \
