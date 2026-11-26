@@ -58,7 +58,7 @@ STATE_VERSION = 2
 SYNC_STATE_NAME = "drive-sync.json"
 #: 本地 sha256 缓存，按 (size, mtime_ns) 命中，避免每次都重读整棵树。
 DATA_CACHE_NAME = "drive-sync-index.json"
-DEFAULT_DATA_REMOTE = "colab-lab-backup:data"
+DEFAULT_DATA_REMOTE = "gdrive:colab-lab-data"
 #: T1 间隔：与 cron 保持一致（每 30 分钟）。这里只作为文档/常量，不内建线程。
 T1_INTERVAL_S = 30 * 60
 #: 保留最近多少个快照。GC 永远跳过 latest.json 指向的那一个。

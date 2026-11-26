@@ -337,7 +337,7 @@ class AdminDriveTest(unittest.TestCase):
         code, data = self.req("GET", "/api/drive/status")
         self.assertEqual(code, 200, data)
         self.assertIn("data_sync", data)
-        self.assertEqual(data["data_remote"], "colab-lab-backup:data")
+        self.assertEqual(data["data_remote"], "gdrive:colab-lab-data")
 
     def test_drive_sync_not_configured_when_no_data_dir(self):
         self.login()

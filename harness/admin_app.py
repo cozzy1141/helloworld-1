@@ -3911,7 +3911,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--drive-data-remote",
         default=config.data_remote(),
-        help="Drive 业务数据快照远端根（默认 colab-lab-backup:data）",
+        help="Drive 业务数据快照远端根（默认 gdrive:colab-lab-data）",
     )
     ap.add_argument(
         "--drive-sync-state",

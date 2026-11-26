@@ -99,7 +99,7 @@ SETTINGS: list[tuple[str, str, str, str, str]] = [
     (
         "COLAB_LAB_DATA_REMOTE",
         "str",
-        "colab-lab-backup:data",
+        "gdrive:colab-lab-data",
         "业务数据快照的 rclone 远端根",
         "drive_scheduler, admin_app",
     ),
@@ -133,7 +133,7 @@ DEFAULT_LOG_MAX_BYTES = 10 * 1024**2
 DEFAULT_LOG_BACKUPS = 10
 DEFAULT_LOG_LEVEL = "INFO"
 DEFAULT_BACKUP_REMOTE = "colab-lab-backup:vault"
-DEFAULT_DATA_REMOTE = "colab-lab-backup:data"
+DEFAULT_DATA_REMOTE = "gdrive:colab-lab-data"
 
 
 def env_str(name: str, default: str | None = None) -> str | None:
