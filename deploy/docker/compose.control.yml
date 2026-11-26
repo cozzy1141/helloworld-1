@@ -114,6 +114,7 @@ services:
       -logs-file /home/bridge/.config/bridge/logsources.json
       -placement /home/bridge/.config/bridge/placement.json
       -sched /home/bridge/.config/bridge/sched.json
+      -config /home/bridge/.config/bridge/backends.json
       -relay-control /home/bridge/.local/state/bridge/relay-control.json
       -relay-status /home/bridge/.local/state/bridge/relay-status.json
       -trust-proxy-auth

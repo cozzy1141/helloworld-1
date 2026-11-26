@@ -8,6 +8,7 @@ set -- dash -listen 127.0.0.1:8767 -interval 5 -procs 8 \
   -events-file /home/bridge/.local/state/bridge/sessions.jsonl \
   -relay-control /home/bridge/.local/state/bridge/relay-control.json \
   -relay-status /home/bridge/.local/state/bridge/relay-status.json
+  -config /home/bridge/.config/bridge/backends.json \
 
 auth_file="/home/bridge/.local/state/bridge/dash-tasks.auth"
 if [ -s "$auth_file" ]; then
