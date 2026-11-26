@@ -133,6 +133,7 @@
   button.act.ghost { background: transparent; border-color: var(--line); color: var(--dim);
     padding: 4px 9px; }
   button.act.ghost:hover { color: var(--fg); }
+  button.act.danger { color: var(--bad); border-color: rgba(255,138,128,.35); }
 
   table { width: 100%; border-collapse: collapse; min-width: 620px; }
   th, td { text-align: left; padding: 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
@@ -285,6 +286,7 @@
 <nav aria-label="主导航">
   <button data-tab="accounts" class="on">账号</button>
   <button data-tab="drive">Drive</button>
+  <button data-tab="onedrive">OneDrive</button>
   <button data-tab="schedule">调度</button>
   <button data-tab="jobs">任务</button>
   <button data-tab="logs">日志</button>
@@ -343,7 +345,6 @@
         <h2>Drive 账号</h2>
         <div class="row">
           <button class="act" id="driveRefresh">刷新</button>
-          <button class="act" id="driveAddAccount">添加账号</button>
           <button class="act primary" id="driveStartOauth">发起授权</button>
         </div>
       </div>
@@ -358,7 +359,6 @@
         <summary>高级 / 维护</summary>
         <div class="row" style="margin-top:10px">
           <button class="act" id="driveTest">测试主账号连通</button>
-          <button class="act" id="driveRevoke">删除主账号凭证</button>
           <button class="act" id="driveCryptRotate">crypt 密码轮换</button>
         </div>
         <table class="shared-rows" style="margin-top:12px">
@@ -370,19 +370,12 @@
       </details>
 
       <details class="advanced">
-        <summary>OAuth 客户端（可选）</summary>
-        <div class="row" style="margin-top:10px">
-          <input id="driveClientId" placeholder="client_id（留空用凭证库已有）" size="34">
-          <input id="driveClientSecret" placeholder="client_secret（留空用凭证库已有）" size="34" type="password">
-        </div>
-        <div class="hint" style="margin-top:8px">默认复用凭证库里已授权账号的 OAuth client；仅在没有可用 client 时才需要填写。</div>
-      </details>
-
-      <details class="advanced">
         <summary>说明</summary>
         <div class="hint" style="margin-top:8px">
           点「发起授权」会打开 Google；授权后会跳到 <code>localhost:8765</code> 并显示打不开 —— 这是预期的，
           把地址栏整条 URL 粘回上面的输入框点「完成」即可。邮箱会自动从 Google 获取，无需手填。
+          授权默认用 rclone 官方客户端，token 不匹配旧 GCP 项目，旧凭证需重新授权。
+          注意 rclone 官方共享 client_id 正在退役，长期应改用自建 GCP 项目。
           唯一事实来源是 <code>drive/oauth/&lt;slug&gt;</code> + <code>drive/crypt</code>，<code>rclone.conf</code> 由它们生成（0600）。
         </div>
       </details>
@@ -410,6 +403,56 @@
           <b>告警并拒绝写入</b>。源目录由 <code>COLAB_LAB_DATA_DIR</code> / <code>--drive-data-dir</code> 指定。
         </div>
       </details>
+    </div>
+  </section>
+
+  <!-- OneDrive：与 Drive 并列的 rclone 备份远端；token 单独存 onedrive/* -->
+  <section id="tab-onedrive">
+    <div class="card">
+      <div class="card-head">
+        <h2>OneDrive 账号</h2>
+        <div class="row">
+          <button class="act" id="onedriveRefresh">刷新</button>
+          <button class="act" id="onedriveTest">测试容量</button>
+        </div>
+      </div>
+      <div class="hint" id="onedriveSummary">加载中…</div>
+      <div class="account-list" id="onedriveAccounts"></div>
+      <div class="hint" id="onedriveCapacity" style="margin-top:10px">容量未知 — 点「测试容量」获取已用 / 总额。</div>
+      <details class="advanced">
+        <summary>添加 / 授权账号</summary>
+        <div class="row" style="margin-top:10px">
+          <button class="act" id="onedriveAuthStart">获取授权方式</button>
+        </div>
+        <div class="hint" id="onedriveAuthHint" style="margin-top:8px">
+          默认走 rclone 内置客户端：本机运行 <code>rclone authorize onedrive</code>，把输出的整段 JSON 粘到下面。
+        </div>
+        <div class="row" style="margin-top:10px">
+          <input id="onedriveEmail" placeholder="邮箱（可选，用于列表显示）" size="28">
+          <select id="onedriveDriveType">
+            <option value="personal">个人版（5 GiB）</option>
+            <option value="business">M365 / 商业版（通常 1 TB）</option>
+          </select>
+        </div>
+        <textarea id="onedriveTokenJson" rows="3" placeholder="粘贴 rclone authorize 输出，或自有 Microsoft 应用回调 URL" style="width:100%; margin-top:10px"></textarea>
+        <div class="row" style="margin-top:8px">
+          <button class="act primary" id="onedriveAuthFinish">保存凭证</button>
+        </div>
+      </details>
+    </div>
+    <div class="card">
+      <h2>备份目标</h2>
+      <div class="hint" id="backupTargetSummary">加载中…</div>
+      <div class="row" style="margin-top:10px">
+        <select id="backupTarget">
+          <option value="gdrive">Google Drive（原目标）</option>
+          <option value="onedrive">OneDrive（需先授权）</option>
+        </select>
+        <button class="act" id="backupTargetApply">切换</button>
+        <button class="act primary" id="backupRunOnce">备份一次</button>
+        <button class="act" id="backupDryRun">预估容量</button>
+      </div>
+      <div class="hint" id="backupRunSummary" style="margin-top:8px">备份前会按 vault + 数据目录估算体积；免费 OneDrive 超过 5 GiB 会直接拒绝。</div>
     </div>
   </section>
 
@@ -958,6 +1001,7 @@ document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click
   document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + b.dataset.tab));
   if (state.tab === 'logs') refreshLogs();
   if (state.tab === 'drive') refreshDrive();
+  if (state.tab === 'onedrive') refreshOnedrive();
 }));
 
 $('#logRefresh').addEventListener('click', refreshLogs);
@@ -1060,7 +1104,6 @@ function renderDriveAccount(a) {
       <button class="act" data-drive-test="${esc(slug)}">测试</button>
       ${a.primary ? pill('当前主账号', 'ok')
         : `<button class="act" data-drive-primary="${esc(slug)}">设为主账号</button>`}
-      <button class="act" data-drive-delete="${esc(slug)}">删除</button>
     </div>` : '';
   const info = [];
   if (slug && slug !== email) info.push(`<div><dt>slug</dt><dd class="mono">${esc(slug)}</dd></div>`);
@@ -1074,6 +1117,7 @@ function renderDriveAccount(a) {
       <span class="spacer"></span>
       <span class="hint mono quota" title="${esc(quotaTitle)}">${esc(quotaText)}</span>
       <button class="act ghost" data-drive-toggle aria-expanded="false">详情</button>
+      ${slug ? `<button class="act ghost danger" data-drive-delete="${esc(slug)}">删除</button>` : ''}
     </div>
     <div class="account-detail" hidden>
       <dl class="kv">${info.join('')}</dl>
@@ -1170,10 +1214,6 @@ async function refreshDrive() {
 
 let driveAuthUrl = null;
 $('#driveRefresh').addEventListener('click', refreshDrive);
-$('#driveAddAccount').addEventListener('click', () => {
-  toast('邮箱会自动从 Google 获取；点「发起授权」→ 授权后把跳转 URL 粘回来完成');
-  $('#driveStartOauth').click();
-});
 $('#driveAccounts').addEventListener('click', (e) => {
   const t = e.target.closest('button[data-drive-toggle]');
   if (!t) return;
@@ -1219,10 +1259,7 @@ $('#driveStartOauth').addEventListener('click', async () => {
   const label = btn.textContent;
   btn.disabled = true; btn.textContent = '打开中…';
   try {
-    const r = await api('/api/drive/oauth/start', { method: 'POST', body: {
-      client_id: $('#driveClientId').value.trim(),
-      client_secret: $('#driveClientSecret').value.trim(),
-    }});
+    const r = await api('/api/drive/oauth/start', { method: 'POST', body: {} });
     driveAuthUrl = r.auth_url;
     $('#driveFinishRow').style.display = '';
     window.open(driveAuthUrl, '_blank', 'noopener');
@@ -1255,14 +1292,6 @@ $('#driveCryptRotate').addEventListener('click', async () => {
     await refreshDrive();
   } catch (e) { toast(e.message, true); }
 });
-$('#driveRevoke').addEventListener('click', async () => {
-  if (!confirm('删除主账号的 Drive OAuth 凭证并从 rclone.conf 清空对应段？')) return;
-  try {
-    const r = await api('/api/drive/revoke', { method: 'POST' });
-    toast('Drive 凭证已删除' + (r.slug ? '：' + r.slug : ''));
-    await refreshDrive();
-  } catch (e) { toast(e.message, true); }
-});
 async function runDriveSync(dryRun) {
   const btn = dryRun ? $('#driveSyncDryRun') : $('#driveSyncNow');
   const label = btn.textContent;
@@ -1282,6 +1311,128 @@ async function runDriveSync(dryRun) {
 }
 $('#driveSyncNow').addEventListener('click', () => runDriveSync(false));
 $('#driveSyncDryRun').addEventListener('click', () => runDriveSync(true));
+
+// OneDrive：账号 / 容量 / 备份目标。所有状态为中文，不展示 token。
+function localStatus(s) {
+  return ({ ok: '正常', unchanged: '无变化', 'dry-run': '预估', backoff: '退避中',
+    failed: '失败', quota_alert: '容量告警', capacity_alert: '容量不足',
+    capacity_unknown: '容量未知', not_configured: '未配置' })[s] || s || '未知';
+}
+function renderOnedriveAccount(a) {
+  const q = a.quota;
+  const used = q && q.total ? `已用 ${fmtBytes(q.used)} / ${fmtBytes(q.total)}`
+    : (q && q.used != null ? `已用 ${fmtBytes(q.used)}` : '容量未测试');
+  const over = q && q.total && q.total <= 6 * 1024**3 && q.used > 5 * 1024**3;
+  return `<article class="account-card">
+    <div class="account-head">
+      <span class="email" title="${esc(a.email || a.slug)}">${esc(a.email || a.slug || 'OneDrive 账号')}</span>
+      ${a.primary ? pill('主账号', 'ok') : pill('备用', 'dim')}
+      ${a.has_oauth ? pill('已授权', 'ok') : pill('未授权', 'bad')}
+      ${over ? pill('免费额度已超 5 GiB', 'bad') : ''}
+      <span class="spacer"></span>
+      <span class="hint mono quota" title="${esc(a.quota_error || '点测试容量刷新')}">${esc(used)}</span>
+      ${a.slug ? `<button class="act ghost" data-onedrive-test="${esc(a.slug)}">测试</button>
+      <button class="act ghost danger" data-onedrive-delete="${esc(a.slug)}">删除</button>` : ''}
+    </div>
+  </article>`;
+}
+function renderOnedriveStatus(s) {
+  $('#onedriveAccounts').innerHTML = s.accounts.length ? s.accounts.map(renderOnedriveAccount).join('')
+    : '<div class="account-card empty"><div class="hint">还没有 OneDrive 账号 — 展开「添加 / 授权账号」导入 rclone 授权结果。</div></div>';
+  $('#onedriveSummary').textContent = s.has_oauth
+    ? `${s.accounts.length} 个账号 · 主账号 ${s.primary} · 目标 ${s.target.provider === 'onedrive' ? 'OneDrive' : 'Google Drive'}`
+    : '还没有 OneDrive 凭证（与 Drive 凭证互不干扰）';
+  const primary = s.accounts.find(a => a.primary) || s.accounts[0];
+  const q = primary && primary.quota;
+  $('#onedriveCapacity').textContent = !q ? '容量未知 — 点「测试容量」获取已用 / 总额。'
+    : `已用 ${fmtBytes(q.used)} / 总额 ${fmtBytes(q.total)} · 剩余 ${fmtBytes(q.free)}` +
+      (q.total && q.total <= 6 * 1024**3 ? ' · 免费版上限 5 GiB，超限会拒绝备份' : '');
+  $('#backupTarget').value = s.target.provider;
+  const names = { gdrive: 'Google Drive', onedrive: 'OneDrive' };
+  $('#backupTargetSummary').textContent = `当前备份目标：${names[s.target.provider] || s.target.provider}` +
+    ` · 数据 ${s.target.data_remote} · 凭证库 ${s.target.backup_remote}`;
+}
+async function refreshOnedrive() {
+  if (!state.authed) return;
+  try { renderOnedriveStatus(await api('/api/onedrive/status')); }
+  catch (e) { if (e.message !== '未登录') $('#onedriveSummary').textContent = '加载失败：' + e.message; }
+}
+$('#onedriveRefresh').addEventListener('click', refreshOnedrive);
+$('#onedriveAccounts').addEventListener('click', async (e) => {
+  const del = e.target.closest('button[data-onedrive-delete]');
+  const test = e.target.closest('button[data-onedrive-test]');
+  if (!del && !test) return;
+  try {
+    if (del) {
+      if (!confirm(`删除 OneDrive 账号 ${del.dataset.onedriveDelete} 的凭证？远端文件不会删除。`)) return;
+      const r = await api('/api/onedrive/accounts/delete', { method: 'POST', body: { slug: del.dataset.onedriveDelete } });
+      toast('已删除账号：' + r.slug);
+    } else {
+      const r = await api('/api/onedrive/test', { method: 'POST', body: { slug: test.dataset.onedriveTest } });
+      toast(r.ok ? '容量已更新：已用 ' + fmtBytes(r.quota && r.quota.used) : '测试失败：' + r.error, !r.ok);
+    }
+    await refreshOnedrive();
+  } catch (err) { toast(err.message, true); }
+});
+$('#onedriveTest').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/onedrive/test', { method: 'POST', body: {} });
+    toast(r.ok ? '已用 ' + fmtBytes(r.quota && r.quota.used) + ' / 总额 ' + fmtBytes(r.quota && r.quota.total)
+      : '测试失败：' + r.error, !r.ok);
+    await refreshOnedrive();
+  } catch (e) { toast(e.message, true); }
+});
+$('#onedriveAuthStart').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/onedrive/oauth/start', { method: 'POST', body: {} });
+    if (r.mode === 'browser') {
+      $('#onedriveAuthHint').textContent = '自有 Microsoft 应用授权页已打开；把跳转后的整条 URL 粘到下面保存。';
+      window.open(r.auth_url, '_blank', 'noopener');
+    } else {
+      $('#onedriveAuthHint').textContent = r.hint + '：' + r.command;
+    }
+  } catch (e) { toast(e.message, true); }
+});
+$('#onedriveAuthFinish').addEventListener('click', async () => {
+  const raw = $('#onedriveTokenJson').value.trim();
+  if (!raw) { toast('先粘贴 rclone 授权 JSON 或回调 URL', true); return; }
+  const body = {
+    account: $('#onedriveEmail').value.trim(),
+    drive_type: $('#onedriveDriveType').value,
+  };
+  if (/^https?:\/\//i.test(raw)) body.redirect_url = raw;
+  else body.token_json = raw;
+  try {
+    const r = await api('/api/onedrive/oauth/finish', { method: 'POST', body });
+    toast('OneDrive 凭证已保存：' + (r.account || r.slug));
+    $('#onedriveTokenJson').value = '';
+    await refreshOnedrive();
+  } catch (e) { toast(e.message, true); }
+});
+$('#backupTargetApply').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/backup/target', { method: 'POST', body: { provider: $('#backupTarget').value } });
+    toast('备份目标已切换为：' + r.target.provider);
+    await refreshOnedrive();
+  } catch (e) { toast(e.message, true); }
+});
+async function runBackup(dryRun) {
+  try {
+    const r = await api('/api/backup/run-once', { method: 'POST', body: { dry_run: dryRun } });
+    if (r.status === 'capacity_alert' || r.status === 'capacity_unknown') {
+      toast(r.message || r.error || '容量检查未通过，已拒绝备份', true);
+    } else if (r.status === 'unchanged') toast('数据未变化，未发布新快照');
+    else if (r.status === 'dry-run') toast('预估完成：需要 ' + fmtBytes(r.capacity && r.capacity.required_bytes));
+    else if (r.status === 'ok') toast('备份完成');
+    else toast('备份状态：' + localStatus(r.status), r.status !== 'ok');
+    $('#backupRunSummary').textContent = r.capacity
+      ? `预估 ${fmtBytes(r.capacity.required_bytes)} · 可用 ${fmtBytes(r.capacity.free_bytes)} · ${r.capacity.ok ? '可写入' : r.capacity.message}`
+      : '状态：' + localStatus(r.status);
+    await refreshOnedrive();
+  } catch (e) { toast(e.message, true); }
+}
+$('#backupRunOnce').addEventListener('click', () => runBackup(false));
+$('#backupDryRun').addEventListener('click', () => runBackup(true));
 
 $('#sourceKind').addEventListener('change', () => {
   const upload = $('#sourceKind').value === 'upload';

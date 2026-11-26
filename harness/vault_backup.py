@@ -74,6 +74,28 @@ DRIVE_SECTION = "gdrive"
 CRYPT_SECTION = "colab-lab-backup"
 CRYPT_REMOTE = "gdrive:colab-lab-backup"
 DEFAULT_DRIVE_SCOPE = "drive.file"
+#: rclone 官方安装的 OAuth client。rclone 在 client_id/client_secret 都留空时会
+#: 自动用它；不要在配置或 vault 里复制内置 client_secret。注意 rclone 官方已宣布
+#: 共享 client_id 在 2026 年内退役——本实现只是过渡，长期应注册自己的 GCP 项目
+#: 与 Microsoft 应用登记，并通过环境变量注入自己的 client 信息。
+RCLONE_OFFICIAL_CLIENT_ID = "202264815644.apps.googleusercontent.com"
+SUSPENDED_GCP_PROJECT_ID = "329602659191"
+#: OneDrive 也交给 rclone 自己的 onedrive 后端（Microsoft Graph），vault 只存 token。
+ONEDRIVE_SECTION = "onedrive"
+ONEDRIVE_CRYPT_SECTION = "colab-lab-backup-onedrive"
+ONEDRIVE_ACCOUNT_PREFIX = "onedrive/oauth/"
+ONEDRIVE_PRIMARY_ENTRY = "onedrive/primary"
+ONEDRIVE_DEFAULT_SCOPE = "Files.ReadWrite,Files.ReadWrite.AppFolder,offline_access"
+ONEDRIVE_REMOTE = "onedrive:colab-lab-backup"
+ONEDRIVE_DATA_REMOTE = "onedrive:colab-lab-data"
+ONEDRIVE_BACKUP_REMOTE = f"{ONEDRIVE_CRYPT_SECTION}:vault"
+#: OneDrive 免费版 5 GiB；M365 版 1 TB，以 rclone about 的 total 为准。
+ONEDRIVE_FREE_LIMIT_BYTES = 5 * 1024**3
+#: 备份目标（非秘密）落 vault，切换后 drive_scheduler 用这里指定的远端。
+BACKUP_TARGET_ENTRY = "backup/target"
+#: 未切换目标时沿用现有配置（COLAB_LAB_DATA_REMOTE / COLAB_LAB_BACKUP_REMOTE）。
+DEFAULT_DATA_REMOTE = config.DEFAULT_DATA_REMOTE
+DEFAULT_QUOTA_REMOTE = "gdrive:"
 #: 迁移时要一并备份成 .bak 的明文 crypt 密码文件（相对 COLAB_LAB_CONFIG）。
 CRYPT_PASSWORD_FILES = ("crypt-password.txt", "crypt-password2.txt")
 
@@ -759,7 +781,61 @@ def resolve_primary_slug(vault: Vault, slugs: list[str] | None = None) -> str:
     return slugs[0]
 
 
+def _is_suspended_client_id(client_id: str) -> bool:
+    return SUSPENDED_GCP_PROJECT_ID in str(client_id or "")
+
+
+def strip_suspended_drive_clients(vault: Vault) -> list[str]:
+    """把已被谷歌停用的 GCP 项目 client 从 vault 条目里抹掉（幂等）。
+
+    只改 client_id/client_secret 两个字段，token/crypt/加密结构一律不动。
+    返回被清理的条目名，便于审计（不含任何 secret）。
+    """
+    cleaned: list[str] = []
+    for name in sorted(vault.names()):
+        if name != DRIVE_OAUTH_ENTRY and not name.startswith(DRIVE_ACCOUNT_PREFIX):
+            continue
+        payload = vault.get(name)
+        if not isinstance(payload, dict):
+            continue
+        if not _is_suspended_client_id(str(payload.get("client_id") or "")):
+            continue
+        payload.pop("client_id", None)
+        payload.pop("client_secret", None)
+        vault.put(name, payload, vault.meta(name))
+        cleaned.append(name)
+    return cleaned
+
+
 def _drive_section(oauth: dict[str, Any], section: str) -> list[str]:
+    token = {
+        "access_token": oauth.get("access_token", ""),
+        "token_type": oauth.get("token_type") or "Bearer",
+        "refresh_token": oauth.get("refresh_token", ""),
+        "expiry": oauth.get("expiry", ""),
+    }
+    lines = [
+        f"[{section}]",
+        "type = drive",
+        f"scope = {oauth.get('scope') or DEFAULT_DRIVE_SCOPE}",
+        f"token = {json.dumps(token, separators=(',', ':'), ensure_ascii=False)}",
+    ]
+    client_id = str(oauth.get("client_id") or "")
+    client_secret = str(oauth.get("client_secret") or "")
+    # 只有用户显式提供的自有 client 才写进 conf；官方 client 留空由 rclone 内置，
+    # 被封项目的 client 永远不再出现。官方 client_secret 绝不写仓库。
+    if (
+        client_id
+        and client_secret
+        and client_id != RCLONE_OFFICIAL_CLIENT_ID
+        and not _is_suspended_client_id(client_id)
+    ):
+        lines += [f"client_id = {client_id}", f"client_secret = {client_secret}"]
+    return lines
+
+
+def _onedrive_section(oauth: dict[str, Any], section: str) -> list[str]:
+    """rclone onedrive 段：token 来自 vault，client 留空走 rclone 内置 OAuth。"""
     token = {
         "access_token": oauth.get("access_token", ""),
         "token_type": oauth.get("token_type") or "Bearer",
@@ -768,11 +844,10 @@ def _drive_section(oauth: dict[str, Any], section: str) -> list[str]:
     }
     return [
         f"[{section}]",
-        "type = drive",
-        f"scope = {oauth.get('scope') or DEFAULT_DRIVE_SCOPE}",
+        "type = onedrive",
+        f"scope = {oauth.get('scope') or ONEDRIVE_DEFAULT_SCOPE}",
+        f"drive_type = {oauth.get('drive_type') or 'personal'}",
         f"token = {json.dumps(token, separators=(',', ':'), ensure_ascii=False)}",
-        f"client_id = {oauth.get('client_id', '')}",
-        f"client_secret = {oauth.get('client_secret', '')}",
     ]
 
 
@@ -788,26 +863,59 @@ def _crypt_section(crypt: dict[str, Any], section: str, remote: str) -> list[str
     ]
 
 
-def _render_rclone_conf(oauth: dict[str, Any] | None, crypt: dict[str, Any] | None) -> str:
+def _render_rclone_conf(
+    oauth: dict[str, Any] | None,
+    crypt: dict[str, Any] | None,
+    onedrive_accounts: list[tuple[str, dict[str, Any]]] | None = None,
+    onedrive_primary: str = "",
+) -> str:
     """单账号（遗留 drive/oauth）渲染：产出与多账号改造前完全一致。"""
     blocks: list[list[str]] = []
     if oauth is not None:
         blocks.append(_drive_section(oauth, DRIVE_SECTION))
     if crypt is not None:
         blocks.append(_crypt_section(crypt, CRYPT_SECTION, CRYPT_REMOTE))
+    blocks += _onedrive_blocks(onedrive_accounts or [], onedrive_primary, crypt)
     if not blocks:
         raise BackupError("vault 里没有 drive/oauth 或 drive/crypt，无法生成 rclone.conf")
     return "\n\n".join("\n".join(block) for block in blocks) + "\n"
+
+
+def _onedrive_blocks(
+    accounts: list[tuple[str, dict[str, Any]]],
+    primary: str,
+    crypt: dict[str, Any] | None,
+) -> list[list[str]]:
+    """OneDrive 段：[onedrive-<slug>] + 主账号别名 [onedrive]，crypt 与 Drive 并列。"""
+    blocks: list[list[str]] = []
+    for slug, oauth in accounts:
+        blocks.append(_onedrive_section(oauth, f"{ONEDRIVE_SECTION}-{slug}"))
+        if crypt is not None:
+            blocks.append(
+                _crypt_section(
+                    crypt,
+                    f"{ONEDRIVE_CRYPT_SECTION}-{slug}",
+                    f"{ONEDRIVE_SECTION}-{slug}:colab-lab-backup",
+                )
+            )
+    primary_oauth = next((oauth for slug, oauth in accounts if slug == primary), None)
+    if primary_oauth is not None:
+        blocks.append(_onedrive_section(primary_oauth, ONEDRIVE_SECTION))
+        if crypt is not None:
+            blocks.append(_crypt_section(crypt, ONEDRIVE_CRYPT_SECTION, ONEDRIVE_REMOTE))
+    return blocks
 
 
 def _render_rclone_conf_multi(
     accounts: list[tuple[str, dict[str, Any]]],
     crypt: dict[str, Any] | None,
     primary: str,
+    onedrive_accounts: list[tuple[str, dict[str, Any]]] | None = None,
+    onedrive_primary: str = "",
 ) -> str:
     """多账号渲染：每账号 [gdrive-<slug>]/[colab-lab-backup-<slug>]，
     末尾再附主账号别名 [gdrive]/[colab-lab-backup]，让 drive_scheduler 的
-    `gdrive:` / `colab-lab-backup:` 同步链路语义保持不变。"""
+    `gdrive:` / `colab-lab-backup:` 同步链路语义保持不变。OneDrive 同理并列。"""
     blocks: list[list[str]] = []
     for slug, oauth in accounts:
         blocks.append(_drive_section(oauth, f"{DRIVE_SECTION}-{slug}"))
@@ -819,13 +927,14 @@ def _render_rclone_conf_multi(
                     f"{DRIVE_SECTION}-{slug}:colab-lab-backup",
                 )
             )
-    if not blocks:
-        raise BackupError("vault 里没有 drive/oauth/<slug> 或 drive/crypt，无法生成 rclone.conf")
     primary_oauth = next((oauth for slug, oauth in accounts if slug == primary), None)
     if primary_oauth is not None:
         blocks.append(_drive_section(primary_oauth, DRIVE_SECTION))
         if crypt is not None:
             blocks.append(_crypt_section(crypt, CRYPT_SECTION, CRYPT_REMOTE))
+    blocks += _onedrive_blocks(onedrive_accounts or [], onedrive_primary, crypt)
+    if not blocks:
+        raise BackupError("vault 里没有 drive/onedrive 凭证或 crypt，无法生成 rclone.conf")
     return "\n\n".join("\n".join(block) for block in blocks) + "\n"
 
 
@@ -843,16 +952,23 @@ def materialize_rclone(
     """
     v = vault or Vault(vault_path or default_vault_path(), default_key_path())
     target = Path(config_path or default_rclone_config()).expanduser()
+    # 物化前先抹掉已停用 GCP 项目的 client：vault 与生成的 conf 都不再带它们。
+    strip_suspended_drive_clients(v)
     names = v.names()
     crypt = v.get(DRIVE_CRYPT_ENTRY) if DRIVE_CRYPT_ENTRY in names else None
+    od_slugs = onedrive_account_slugs(v)
+    od_accounts = [(slug, v.get(ONEDRIVE_ACCOUNT_PREFIX + slug)) for slug in od_slugs]
+    od_primary = resolve_onedrive_slug(v, od_slugs)
     slugs = sorted(
         name[len(DRIVE_ACCOUNT_PREFIX) :] for name in names if name.startswith(DRIVE_ACCOUNT_PREFIX)
     )
+    sections: list[str] = []
     if slugs:
         accounts = [(slug, v.get(DRIVE_ACCOUNT_PREFIX + slug)) for slug in slugs]
         primary = resolve_primary_slug(v, slugs)
-        data = _render_rclone_conf_multi(accounts, crypt, primary).encode("utf-8")
-        sections: list[str] = []
+        data = _render_rclone_conf_multi(
+            accounts, crypt, primary, od_accounts, od_primary
+        ).encode("utf-8")
         for slug, _oauth in accounts:
             sections.append(f"{DRIVE_SECTION}-{slug}")
             if crypt is not None:
@@ -865,11 +981,19 @@ def materialize_rclone(
     else:
         oauth = v.get(DRIVE_OAUTH_ENTRY) if DRIVE_OAUTH_ENTRY in names else None
         primary = ""
-        data = _render_rclone_conf(oauth, crypt).encode("utf-8")
+        data = _render_rclone_conf(oauth, crypt, od_accounts, od_primary).encode("utf-8")
         sections = [
             name for name, present in ((DRIVE_SECTION, oauth), (CRYPT_SECTION, crypt)) if present
         ]
         account = (oauth or {}).get("account", "")
+    for slug, _oauth in od_accounts:
+        sections.append(f"{ONEDRIVE_SECTION}-{slug}")
+        if crypt is not None:
+            sections.append(f"{ONEDRIVE_CRYPT_SECTION}-{slug}")
+    if od_primary:
+        sections.append(ONEDRIVE_SECTION)
+        if crypt is not None:
+            sections.append(ONEDRIVE_CRYPT_SECTION)
     _write_file_0600(target, data)
     return {
         "config": str(target),
@@ -877,6 +1001,10 @@ def materialize_rclone(
         "sections": sections,
         "account": account,
         "primary": primary,
+        "onedrive_account": next(
+            (o.get("account", "") for s, o in od_accounts if s == od_primary), ""
+        ),
+        "onedrive_primary": od_primary,
     }
 
 
@@ -893,7 +1021,13 @@ def ensure_rclone_config(
     except (VaultError, OSError):
         return None
     has_account = any(name.startswith(DRIVE_ACCOUNT_PREFIX) for name in names)
-    if not has_account and DRIVE_OAUTH_ENTRY not in names and DRIVE_CRYPT_ENTRY not in names:
+    has_onedrive = any(name.startswith(ONEDRIVE_ACCOUNT_PREFIX) for name in names)
+    if (
+        not has_account
+        and not has_onedrive
+        and DRIVE_OAUTH_ENTRY not in names
+        and DRIVE_CRYPT_ENTRY not in names
+    ):
         return None
     materialize_rclone(config_path=target, vault=v)
     return target
@@ -944,6 +1078,174 @@ def delete_drive_account(vault: Vault, slug: str) -> bool:
         elif DRIVE_PRIMARY_ENTRY in vault.names():
             vault.delete(DRIVE_PRIMARY_ENTRY)
     return removed
+
+
+# ── OneDrive：vault 存储 / rclone 目标选择 ──────────────────────────────────
+#
+# OneDrive 的 token 单独放在 `onedrive/oauth/<slug>`，与 drive/* 完全隔离；
+# rclone.conf 里 [onedrive] 段的 client 留空，授权走 rclone 的 onedrive 后端
+# （Microsoft Graph），实际上传/下载也只走 rclone，不另写 Graph 客户端。
+
+
+def onedrive_account_slugs(vault: Vault) -> list[str]:
+    return sorted(
+        name[len(ONEDRIVE_ACCOUNT_PREFIX) :]
+        for name in vault.names()
+        if name.startswith(ONEDRIVE_ACCOUNT_PREFIX)
+    )
+
+
+def resolve_onedrive_slug(vault: Vault, slugs: list[str] | None = None) -> str:
+    slugs = sorted(slugs) if slugs is not None else onedrive_account_slugs(vault)
+    if not slugs:
+        return ""
+    if ONEDRIVE_PRIMARY_ENTRY in vault.names():
+        try:
+            chosen = str(vault.get(ONEDRIVE_PRIMARY_ENTRY).get("slug") or "")
+        except VaultError:
+            chosen = ""
+        if chosen in slugs:
+            return chosen
+    return slugs[0]
+
+
+def get_onedrive_oauth(vault: Vault, slug: str) -> dict[str, Any] | None:
+    name = ONEDRIVE_ACCOUNT_PREFIX + slug
+    return vault.get(name) if name in vault.names() else None
+
+
+def set_onedrive_primary(vault: Vault, slug: str) -> None:
+    if slug not in onedrive_account_slugs(vault):
+        raise BackupError(f"没有这个 OneDrive 账号：{slug}")
+    vault.put(ONEDRIVE_PRIMARY_ENTRY, {"slug": slug}, {"source": "admin"})
+
+
+def delete_onedrive_account(vault: Vault, slug: str) -> bool:
+    """删除 OneDrive 账号；主账号被删时顺手让位，不碰任何 drive/* 条目。"""
+    removed = vault.delete(ONEDRIVE_ACCOUNT_PREFIX + slug)
+    remaining = onedrive_account_slugs(vault)
+    if removed:
+        if remaining:
+            if resolve_onedrive_slug(vault, remaining) not in remaining:
+                vault.put(
+                    ONEDRIVE_PRIMARY_ENTRY, {"slug": remaining[0]}, {"source": "admin"}
+                )
+        elif ONEDRIVE_PRIMARY_ENTRY in vault.names():
+            vault.delete(ONEDRIVE_PRIMARY_ENTRY)
+    return removed
+
+
+def get_backup_target(vault: Vault | None = None) -> dict[str, str]:
+    """当前备份目标；默认仍是 gdrive:colab-lab-data（行为不变）。"""
+    v = vault or Vault(default_vault_path(), default_key_path())
+    target = {
+        "provider": "gdrive",
+        "data_remote": config.data_remote(),
+        "backup_remote": config.backup_remote(),
+        "quota_remote": DEFAULT_QUOTA_REMOTE,
+    }
+    if BACKUP_TARGET_ENTRY not in v.names():
+        return target
+    try:
+        stored = v.get(BACKUP_TARGET_ENTRY)
+    except VaultError:
+        return target
+    provider = str(stored.get("provider") or "gdrive")
+    if provider == "onedrive" and onedrive_account_slugs(v):
+        target.update(
+            provider="onedrive",
+            data_remote=ONEDRIVE_DATA_REMOTE,
+            backup_remote=ONEDRIVE_BACKUP_REMOTE,
+            quota_remote=f"{ONEDRIVE_SECTION}:",
+        )
+    return target
+
+
+def set_backup_target(
+    vault: Vault, provider: str, *, data_remote: str = "", backup_remote: str = ""
+) -> dict[str, str]:
+    if provider not in ("gdrive", "onedrive"):
+        raise BackupError(f"未知备份目标：{provider!r}（只支持 gdrive / onedrive）")
+    if provider == "onedrive" and not onedrive_account_slugs(vault):
+        raise BackupError("还没有 OneDrive 账号，先授权再切换备份目标")
+    if data_remote:
+        _split_remote(data_remote)
+    if backup_remote:
+        _split_remote(backup_remote)
+    value = {
+        "provider": provider,
+        "data_remote": data_remote
+        or (ONEDRIVE_DATA_REMOTE if provider == "onedrive" else config.data_remote()),
+        "backup_remote": backup_remote
+        or (ONEDRIVE_BACKUP_REMOTE if provider == "onedrive" else config.backup_remote()),
+        "quota_remote": (
+            f"{ONEDRIVE_SECTION}:" if provider == "onedrive" else DEFAULT_QUOTA_REMOTE
+        ),
+    }
+    vault.put(BACKUP_TARGET_ENTRY, value, {"source": "admin"})
+    return value
+
+
+def estimate_backup_bytes(
+    vault_path: str | Path | None = None, data_dir: str | Path | None = None
+) -> dict[str, int]:
+    """备份前估算要上传的字节数（vault 本体 + 业务数据目录，不读任何 secret）。"""
+    vault_bytes = 0
+    vault_file = Path(vault_path or default_vault_path()).expanduser()
+    if vault_file.is_file():
+        vault_bytes = vault_file.stat().st_size
+    data_bytes = 0
+    if data_dir:
+        root = Path(data_dir).expanduser()
+        if root.is_dir():
+            for path in root.rglob("*"):
+                if path.is_file() and not path.is_symlink():
+                    data_bytes += path.stat().st_size
+    return {
+        "vault_bytes": vault_bytes,
+        "data_bytes": data_bytes,
+        "required_bytes": vault_bytes + data_bytes,
+    }
+
+
+def check_capacity(
+    quota: dict[str, int] | None, required_bytes: int, *, free_limit: int | None = None
+) -> dict[str, Any]:
+    """OneDrive 容量预估：可用空间不足或免费版投影超 5 GiB 就拒绝。
+
+    `quota` 来自 `rclone about onedrive:`；M365 账号 total 通常是 1 TB，这时只按
+    实际 free 判断；免费账号（total <= 6 GiB）再叠一层 5 GiB 上限提示。
+    """
+    quota = quota or {}
+    used = max(int(quota.get("used") or 0), 0)
+    total = max(int(quota.get("total") or 0), 0)
+    free = int(quota.get("free") if quota.get("free") is not None else max(total - used, 0))
+    free = max(free, 0)
+    personal = 0 < total <= int(ONEDRIVE_FREE_LIMIT_BYTES * 1.2)
+    budget = free
+    message = ""
+    if personal:
+        budget = min(budget, max(ONEDRIVE_FREE_LIMIT_BYTES - used, 0))
+        if used + required_bytes > ONEDRIVE_FREE_LIMIT_BYTES:
+            message = "OneDrive 免费版只有 5 GiB，预估写入后会超限；请清理远端或改用 M365/其他远端"
+    if required_bytes > budget:
+        ok = False
+        if not message:
+            message = f"OneDrive 可用空间不足：需要 {required_bytes} 字节，只有 {budget} 字节"
+    else:
+        ok = True
+    return {
+        "ok": ok,
+        "personal": personal,
+        "required_bytes": int(required_bytes),
+        "free_bytes": free,
+        "budget_bytes": budget,
+        "total_bytes": total,
+        "used_bytes": used,
+        "projected_used_bytes": used + int(required_bytes),
+        "limit_bytes": ONEDRIVE_FREE_LIMIT_BYTES if personal else None,
+        "message": message,
+    }
 
 
 def _read_secret_file(path: Path) -> str:
@@ -1002,9 +1304,14 @@ def migrate_drive(
         passwords = [csec.get("password", ""), csec.get("password2", "")]
 
     v = Vault(vault_path or default_vault_path(), default_key_path())
+    client_id = section.get("client_id", "")
+    client_secret = section.get("client_secret", "")
+    if _is_suspended_client_id(client_id):
+        # 已停用的 GCP 项目 client 不再进 vault；token 也需重新授权才能用。
+        client_id, client_secret = "", ""
     oauth = {
-        "client_id": section.get("client_id", ""),
-        "client_secret": section.get("client_secret", ""),
+        "client_id": client_id,
+        "client_secret": client_secret,
         "access_token": token.get("access_token", ""),
         "refresh_token": token.get("refresh_token", ""),
         "expiry": token.get("expiry", ""),

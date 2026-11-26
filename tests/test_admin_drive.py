@@ -302,11 +302,21 @@ class AdminDriveTest(unittest.TestCase):
         self.assertIsNotNone(data2["quota_checked_at"])
         self.assertFalse(data2["quota_stale"])
 
-    def test_oauth_start_requires_client(self):
+    def test_oauth_start_defaults_to_rclone_official_client(self):
+        # 不再要求手填 client，也不复用 vault 里已停用项目的 client。
+        self.vault.put(
+            "drive/oauth/old",
+            {"client_id": "1014160490159-old.apps.googleusercontent.com",
+             "client_secret": "OLDSECRET", "account": "old@example.com"},
+        )
         self.login()
         code, data = self.req("POST", "/api/drive/oauth/start", {})
-        self.assertEqual(code, 400, data)
-        self.assertEqual(data["error_code"], "drive_client_missing")
+        self.assertEqual(code, 200, data)
+        self.assertIn(aa.RCLONE_DRIVE_CLIENT_ID, data["auth_url"])
+        self.assertNotIn("1014160490159", data["auth_url"])
+        state = self.app._drive_oauth_states[data["state"]]
+        self.assertEqual(state["client_id"], aa.RCLONE_DRIVE_CLIENT_ID)
+        self.assertNotIn("OLDSECRET", json.dumps(data))
 
     def test_oauth_start_builds_auth_url(self):
         import importlib.util
@@ -888,19 +898,22 @@ class AdminDriveUiTest(unittest.TestCase):
         # Colab 账号 tab 的发起授权（#startOauth）是另一个 tab 的，不动它。
         self.assertIn('id="startOauth"', html)
         # 精简后保留的元素：账号列表 / 共享区 / 授权流程 / 折叠的高级项 / 同步卡。
+        # OAuth client 输入与重复的删除入口已移除：默认 rclone 官方客户端，
+        # 每卡头部直接有删除按钮。
         for element_id in (
             "driveAccounts",
             "driveSharedRows",
             "driveRefresh",
-            "driveAddAccount",
             "driveTest",
-            "driveRevoke",
             "driveCryptRotate",
             "driveFinishRow",
             "driveRedirectUrl",
             "driveFinishOauth",
-            "driveClientId",
-            "driveClientSecret",
+            "onedriveAccounts",
+            "onedriveAuthStart",
+            "onedriveTokenJson",
+            "backupTarget",
+            "backupRunOnce",
             "driveDataSummary",
             "driveDataRows",
             "driveSyncNow",
@@ -915,10 +928,14 @@ class AdminDriveUiTest(unittest.TestCase):
         self.assertGreaterEqual(drive.count('class="advanced"'), 3)
         # 每张卡默认单行，其余细节靠 data-drive-toggle 展开。
         self.assertIn("data-drive-toggle", html)
-        # 添加账号入口 + 每卡的单账号动作（测试 / 设主账号 / 删除）。
-        self.assertIn("添加账号", drive)
+        # 每卡的单账号动作（测试 / 设主账号 / 删除，删除在卡头不必展开详情）。
+        self.assertNotIn("driveAddAccount", html)
+        self.assertNotIn("driveRevoke", html)
+        self.assertNotIn("driveClientId", html)
+        self.assertNotIn("driveClientSecret", html)
         for marker in ("data-drive-test", "data-drive-primary", "data-drive-delete"):
             self.assertIn(marker, html, marker)
+        self.assertIn('data-tab="onedrive"', html)
         # 手机紧凑样式（360px 宽可用）与配额单位到 GiB/TiB。
         self.assertIn("@media (max-width: 480px)", html)
         mobile = html[html.index("@media (max-width: 480px)") :]
