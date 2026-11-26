@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/piauth"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
@@ -537,7 +538,7 @@ func TestShimSmallHelpers(t *testing.T) {
 	t.Setenv("BRIDGE_REMOTE_AGENT_DIR", "")
 	t.Setenv("BRIDGE_REMOTE_SESSION_DIR", "")
 	h := client.Health{PiAgentDir: "/x/agent", PiSessionDir: "/x/sessions", ChildHome: "/home/c"}
-	if got := remoteAgentDir(h); got != "/x/agent" {
+	if got := piauth.RemoteAgentDir(h); got != "/x/agent" {
 		t.Fatalf("agentDir = %q", got)
 	}
 	if got := remoteSessionsDir(h); got != "/x/sessions" {
@@ -546,20 +547,20 @@ func TestShimSmallHelpers(t *testing.T) {
 	if got := remoteSessionHome(h); got != "/home/c" {
 		t.Fatalf("sessionHome = %q", got)
 	}
-	if got := remoteAgentDir(client.Health{ChildHome: "/home/c"}); got != "/home/c/.pi/agent" {
+	if got := piauth.RemoteAgentDir(client.Health{ChildHome: "/home/c"}); got != "/home/c/.pi/agent" {
 		t.Fatalf("child_home 推导错误: %q", got)
 	}
 	if got := remoteSessionsDir(client.Health{ChildHome: "/home/c"}); got != "/home/c/.pi/agent/sessions" {
 		t.Fatalf("sessions 推导错误: %q", got)
 	}
-	if got := remoteAgentDir(client.Health{}); got != "/tmp/.pi/agent" {
+	if got := piauth.RemoteAgentDir(client.Health{}); got != "/tmp/.pi/agent" {
 		t.Fatalf("兜底错误: %q", got)
 	}
 	if got := remoteSessionHome(client.Health{}); got != "/tmp" {
 		t.Fatalf("兜底错误: %q", got)
 	}
 	t.Setenv("BRIDGE_REMOTE_AGENT_DIR", "/env/agent/")
-	if got := remoteAgentDir(h); got != "/env/agent" {
+	if got := piauth.RemoteAgentDir(h); got != "/env/agent" {
 		t.Fatalf("环境变量应优先: %q", got)
 	}
 	// dirSizeExceeds：跳过重目录。

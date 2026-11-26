@@ -21,6 +21,7 @@ import (
 	"github.com/stickland1101/bridge/internal/agentenv"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/pathmap"
+	"github.com/stickland1101/bridge/internal/piauth"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/procutil"
@@ -531,7 +532,7 @@ func (r *shimRun) prepareBackend(c *client.Client, b client.Backend) (client.Hea
 	if !ok {
 		h = c.Health(r.ctx)
 	}
-	agentDir := remoteAgentDir(h)
+	agentDir := piauth.RemoteAgentDir(h)
 	sessionsDir := remoteSessionsDir(h)
 	// 远端（沙箱/临时磁盘）工作目录可能为空，先探测再按需推送，
 	// 避免每次都白传几十 MB。
@@ -561,7 +562,7 @@ func (r *shimRun) prepareBackend(c *client.Client, b client.Backend) (client.Hea
 	}
 	if r.cfg.SyncPiAuth && sched.Class(r.agent) == "pi" {
 		r.logf.Printf("AUTH-DIR backend=%s child_home=%q agent_dir=%s sessions=%s", b.Name, h.ChildHome, agentDir, sessionsDir)
-		ensurePiAuth(r.ctx, c, agentDir, r.logf)
+		piauth.Sync(r.ctx, c, agentDir, r.logf.Printf)
 	}
 	if !ensureRemoteDisk(r.ctx, c, b.Name, remoteSessionHome(h), sessionsDir, r.logf) {
 		r.rt.Invalidate(b.Name)
@@ -1260,24 +1261,6 @@ func hasRemote(cands []client.Backend) bool {
 	return false
 }
 
-// remoteAgentDir 选出执行端 pi 的配置目录。
-//
-// 优先级：显式环境变量 > 执行端 health 上报 > 从 child_home 推导 > /tmp。
-// 旧执行端 health 没有这些字段，自然回退 /tmp，与旧行为一致；新执行端
-// -child-home 改到持久盘时，health 会带回真实路径，避免配置推错目录。
-func remoteAgentDir(h client.Health) string {
-	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_AGENT_DIR")); v != "" {
-		return filepath.Clean(v)
-	}
-	if v := strings.TrimSpace(h.PiAgentDir); v != "" && filepath.IsAbs(v) {
-		return filepath.Clean(v)
-	}
-	if v := strings.TrimSpace(h.ChildHome); v != "" && filepath.IsAbs(v) {
-		return filepath.Join(filepath.Clean(v), ".pi", "agent")
-	}
-	return "/tmp/.pi/agent"
-}
-
 // remoteSessionsDir 选出执行端 pi 的 sessions 根。
 func remoteSessionsDir(h client.Health) string {
 	if v := strings.TrimSpace(os.Getenv("BRIDGE_REMOTE_SESSION_DIR")); v != "" {
@@ -1286,7 +1269,7 @@ func remoteSessionsDir(h client.Health) string {
 	if v := strings.TrimSpace(h.PiSessionDir); v != "" && filepath.IsAbs(v) {
 		return filepath.Clean(v)
 	}
-	return filepath.Join(remoteAgentDir(h), "sessions")
+	return filepath.Join(piauth.RemoteAgentDir(h), "sessions")
 }
 
 // remoteSessionHome 是磁盘回收要看的执行端 HOME；拿不到就回退 /tmp。
@@ -1295,44 +1278,6 @@ func remoteSessionHome(h client.Health) string {
 		return filepath.Clean(v)
 	}
 	return "/tmp"
-}
-
-// ensurePiAuth 把控制面的 pi 配置（auth.json / models.json / settings.json）同步到执行端。
-//
-// 判据必须是「内容是否一致」而不是「目录里条目够不够」：后者只在首次部署时
-// 成立，之后控制面改了模型配置（例如补 compat 字段）执行端永远拿不到旧副本，
-// 表现为配置改完不生效、只能手工 docker cp。
-//
-// remoteDir 由调用方按后端 health 计算（见 remoteAgentDir），不再假设 /tmp。
-func ensurePiAuth(ctx context.Context, c *client.Client, remoteDir string, logf *logger) {
-	home := os.Getenv("HOME")
-	if home == "" {
-		if u, err := user.Current(); err == nil {
-			home = u.HomeDir
-		}
-	}
-	if home == "" {
-		return
-	}
-	if remoteDir == "" {
-		remoteDir = "/tmp/.pi/agent"
-	}
-	files := []string{"auth.json", "models.json", "settings.json"}
-
-	for _, name := range files {
-		data, err := os.ReadFile(filepath.Join(home, ".pi", "agent", name))
-		if err != nil {
-			continue
-		}
-		if cur, gerr := c.GetFile(ctx, remoteDir+"/"+name); gerr == nil && bytes.Equal(cur, data) {
-			continue
-		}
-		if err := c.PutFile(ctx, remoteDir, name, data, 0o600); err != nil {
-			logf.Printf("AUTH-PUSH-ERR %s: %v", name, err)
-			return
-		}
-		logf.Printf("AUTH-PUSH %s bytes=%d", name, len(data))
-	}
 }
 
 // dirSizeExceeds 估算目录体积，超过 limit 立即返回，避免遍历巨大目录。

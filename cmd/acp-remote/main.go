@@ -37,6 +37,7 @@ import (
 	"github.com/stickland1101/bridge/internal/mcpbridge"
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/pathrewrite"
+	"github.com/stickland1101/bridge/internal/piauth"
 	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/procsample"
 	"github.com/stickland1101/bridge/internal/procutil"
@@ -1391,6 +1392,13 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				return s.code, s.fatal
 			}
 			continue
+		}
+
+		// ACP 会话不走 shim：轮转后的全新运行时上没有 pi 认证时，建会话前
+		// 在这里同步一次，否则 Pi 在 session/new 报 authRequired 起不来。
+		// 与 shim 的 prepareBackend 同款门控；失败只记日志、不阻塞建会话。
+		if r.cfg.rt != nil && r.cfg.rt.Config().SyncPiAuth && sched.Class(r.cfg.agent) == "pi" {
+			piauth.Sync(ctx, c, piauth.RemoteAgentDir(target.Health), r.logf)
 		}
 
 		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, r.envPairs, f.envFile, r.cfg.trace)

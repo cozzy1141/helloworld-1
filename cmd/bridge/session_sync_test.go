@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/piauth"
 	"github.com/stickland1101/bridge/internal/server"
 	"github.com/stickland1101/bridge/internal/sessionfile"
 )
@@ -379,14 +380,14 @@ func TestEnsurePiAuthRepushesChangedContent(t *testing.T) {
 		}
 	}
 	write(`{"v":1}`)
-	ensurePiAuth(context.Background(), c, filepath.Join(remoteRoot, "agent"), &logger{})
+	piauth.Sync(context.Background(), c, filepath.Join(remoteRoot, "agent"), (&logger{}).Printf)
 	remote := filepath.Join(remoteRoot, "agent", "models.json")
 	if got, err := c.GetFile(context.Background(), remote); err != nil || string(got) != `{"v":1}` {
 		t.Fatalf("first push failed: %q %v", got, err)
 	}
 	// 内容变了：必须覆盖执行端旧副本（旧实现只在「目录条目不足」时才推）。
 	write(`{"v":2,"compat":true}`)
-	ensurePiAuth(context.Background(), c, filepath.Join(remoteRoot, "agent"), &logger{})
+	piauth.Sync(context.Background(), c, filepath.Join(remoteRoot, "agent"), (&logger{}).Printf)
 	if got, err := c.GetFile(context.Background(), remote); err != nil || string(got) != `{"v":2,"compat":true}` {
 		t.Fatalf("changed content was not pushed: %q %v", got, err)
 	}
@@ -394,7 +395,7 @@ func TestEnsurePiAuthRepushesChangedContent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(agentDir, "settings.json"), []byte(`{"defaultModel":"hy4-flash-free"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ensurePiAuth(context.Background(), c, filepath.Join(remoteRoot, "agent"), &logger{})
+	piauth.Sync(context.Background(), c, filepath.Join(remoteRoot, "agent"), (&logger{}).Printf)
 	remoteSettings := filepath.Join(remoteRoot, "agent", "settings.json")
 	if got, err := c.GetFile(context.Background(), remoteSettings); err != nil || string(got) != `{"defaultModel":"hy4-flash-free"}` {
 		t.Fatalf("settings.json was not pushed: %q %v", got, err)
