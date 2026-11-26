@@ -1,0 +1,1225 @@
+package main
+
+// bridge agent：codeg 自定义 agent 的热装载 / 热卸载 / 常驻对账。
+//
+// 背景见 docs/remote-agent-hotload-design.md：pi-remote 与 claude-remote 常驻，
+// 其余按需。codeg 只暴露了三个注册表端点（list/save/delete），save 即热生效，
+// 不需要重启 codeg-server 或重建容器。因此运维只需要这一组子命令：
+//
+//	bridge agent list                       清单 + 注册态 + 开启态 + 活会话
+//	bridge agent load <id>                  注册（含 spec 校验、远端产物检查、核对、冒烟）
+//	bridge agent unload [--drain] [--purge] <id>
+//	                                        守卫活会话后注销，spec 归档不删除
+//	bridge agent status <id>                单个 agent 的全量状态
+//	bridge agent reconcile                  常驻 agent 的 spec 与注册表对账
+//
+// 两条安全线：
+//   - unload 必须先确认没有活会话。acp_list_connections 会漏报，因此再用
+//     transcript 的最后一条记录兜底：不是 turn_end 且文件仍然新鲜即视为活。
+//   - load 失败要回滚。原本不存在的就 delete 刚注册的；原本存在的就恢复旧 spec，
+//     绝不能把一条已在工作的注册项删掉。
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/sched"
+)
+
+// remoteAgentEntry 是 remote-agents.yaml 里的一条。
+type remoteAgentEntry struct {
+	RegistryID          string `yaml:"registryId"`
+	Resident            bool   `yaml:"resident"`
+	Adapter             string `yaml:"adapter"`
+	AutoUnloadAfterDays int    `yaml:"autoUnloadAfterDays"`
+}
+
+// remoteAgentManifest 是清单文件。
+type remoteAgentManifest struct {
+	Agents []remoteAgentEntry `yaml:"agents"`
+}
+
+func (m remoteAgentManifest) find(id string) (remoteAgentEntry, bool) {
+	id = normalizeAgentID(id)
+	for _, a := range m.Agents {
+		if normalizeAgentID(a.RegistryID) == id {
+			return a, true
+		}
+	}
+	return remoteAgentEntry{}, false
+}
+
+// normalizeAgentID 去掉可选的 custom: 前缀，统一成 registry id。
+func normalizeAgentID(id string) string {
+	id = strings.TrimSpace(id)
+	return strings.TrimPrefix(id, "custom:")
+}
+
+// normalizeAgentType 是 codeg 侧的 agent_type。
+func normalizeAgentType(id string) string {
+	return sched.AgentTypeForRegistry(normalizeAgentID(id))
+}
+
+// agentAPI 是 codeg 注册表的最小接口，单测注入假实现。
+type agentAPI interface {
+	ListCustomAgents(ctx context.Context) ([]sched.CodegCustomAgent, error)
+	SaveCustomAgent(ctx context.Context, raw json.RawMessage) error
+	DeleteCustomAgent(ctx context.Context, registryID string) error
+	ListAgents(ctx context.Context) ([]sched.CodegAgent, error)
+	SetAgentEnabled(ctx context.Context, agentType string, enabled bool) error
+	ListConnections(ctx context.Context) ([]sched.CodegConnection, error)
+}
+
+// agentDeps 把路径、时钟、外部动作都收进来，方便单测。
+type agentDeps struct {
+	API agentAPI
+	Now func() time.Time
+	Out io.Writer
+
+	Home           string
+	StateDir       string
+	ConfigDir      string
+	ManifestPath   string
+	DisabledDir    string
+	TranscriptsDir string
+	BinariesDir    string
+
+	// RemoteCheck 检查执行端上 adapter 是否存在。返回 exists / 描述 / 错误。
+	RemoteCheck func(ctx context.Context, adapter string) (bool, string, error)
+	// Smoke 派一个只读小任务，确认新会话能跑完一轮。
+	Smoke func(ctx context.Context, agentID string, timeout time.Duration) error
+	// PurgeRemote 删除执行端上的 /work/<adapter>。
+	PurgeRemote func(ctx context.Context, adapter string) error
+	// Poll 是 drain 等待的轮询间隔。
+	Poll time.Duration
+}
+
+// agentPaths 是 defaultAgentDeps 计算出的路径集合。
+func agentPaths(home, stateDir, configDir string) (manifestPath, disabldDir, transcriptsDir, binariesDir string) {
+	return filepath.Join(configDir, "remote-agents.yaml"),
+		filepath.Join(stateDir, "disabled"),
+		filepath.Join(home, ".local", "share", "codeg", "acp-transcripts"),
+		filepath.Join(home, ".local", "share", "codeg", "acp-binaries")
+}
+
+func defaultAgentDeps() (*agentDeps, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("取 home 失败: %w", err)
+	}
+	stateDir := os.Getenv("BRIDGE_STATE_DIR")
+	if stateDir == "" {
+		stateDir = filepath.Join(home, ".local", "state", "bridge")
+	}
+	configDir := filepath.Join(home, ".config")
+	if d, err := os.UserConfigDir(); err == nil && d != "" {
+		configDir = d
+	}
+	configDir = filepath.Join(configDir, "bridge")
+	manifestPath, disabledDir, transcriptsDir, binariesDir := agentPaths(home, stateDir, configDir)
+
+	api, err := sched.NewCodegAPI(home)
+	if err != nil {
+		return nil, err
+	}
+	deps := &agentDeps{
+		API:            api,
+		Now:            time.Now,
+		Out:            os.Stdout,
+		Home:           home,
+		StateDir:       stateDir,
+		ConfigDir:      configDir,
+		ManifestPath:   manifestPath,
+		DisabledDir:    disabledDir,
+		TranscriptsDir: transcriptsDir,
+		BinariesDir:    binariesDir,
+		Poll:           5 * time.Second,
+	}
+	deps.RemoteCheck = defaultRemoteCheck("", "", deps.Now)
+	deps.Smoke = defaultSmoke
+	deps.PurgeRemote = defaultPurgeRemote("", "")
+	return deps, nil
+}
+
+// specPath 是活跃 spec 文件位置。
+func (d *agentDeps) specPath(id string) string {
+	return filepath.Join(d.StateDir, "custom-agent-"+normalizeAgentID(id)+".json")
+}
+
+// disabledPath 是卸载后归档位置。
+func (d *agentDeps) disabledPath(id string) string {
+	return filepath.Join(d.DisabledDir, "custom-agent-"+normalizeAgentID(id)+".json")
+}
+
+func (d *agentDeps) cachePath(id string) string {
+	return filepath.Join(d.BinariesDir, normalizeAgentID(id))
+}
+
+func (d *agentDeps) transcriptPath(id string) string {
+	return filepath.Join(d.TranscriptsDir, normalizeAgentID(id))
+}
+
+// loadManifest 读取清单；不存在时返回空清单与 exists=false。
+func loadManifest(path string) (remoteAgentManifest, bool, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return remoteAgentManifest{}, false, nil
+	}
+	if err != nil {
+		return remoteAgentManifest{}, false, fmt.Errorf("读取清单 %s: %w", path, err)
+	}
+	var m remoteAgentManifest
+	if err := yaml.Unmarshal(raw, &m); err != nil {
+		return remoteAgentManifest{}, true, fmt.Errorf("解析清单 %s: %w", path, err)
+	}
+	return m, true, nil
+}
+
+// defaultManifest 是首次 reconcile 时写出的清单。
+func defaultManifest() remoteAgentManifest {
+	// 只列本会话负责的 agent。qoder-remote 由另一位协调员落地，这里不写，
+	// 避免 reconcile 生成的默认清单碰到别人的工作。
+	return remoteAgentManifest{Agents: []remoteAgentEntry{
+		{RegistryID: "pi-remote", Resident: true, Adapter: "/work/pi-acp-pkg.cjs"},
+		{RegistryID: "claude-remote", Resident: true, Adapter: "/work/acp-bun/claude-agent-acp"},
+		{RegistryID: "opencode-remote", Resident: false, Adapter: "/work/opencode", AutoUnloadAfterDays: 14},
+	}}
+}
+
+func writeManifest(path string, m remoteAgentManifest) error {
+	raw, err := yaml.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("生成清单: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// readSpec 读取并校验一份 spec 文件。
+func readSpec(path string) (json.RawMessage, sched.CustomAgentSpecInfo, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, sched.CustomAgentSpecInfo{}, err
+	}
+	if !json.Valid(raw) {
+		return nil, sched.CustomAgentSpecInfo{}, fmt.Errorf("%s 不是合法 JSON", path)
+	}
+	info, err := sched.SummarizeCustomAgentSpec(raw)
+	if err != nil {
+		return nil, sched.CustomAgentSpecInfo{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return json.RawMessage(raw), info, nil
+}
+
+// resolveSpec 找 spec：优先活跃位置；不在则把 disabled/ 里的归档移回。
+func (d *agentDeps) resolveSpec(id string) (json.RawMessage, sched.CustomAgentSpecInfo, string, error) {
+	id = normalizeAgentID(id)
+	if raw, info, err := readSpec(d.specPath(id)); err == nil {
+		return raw, info, d.specPath(id), nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, sched.CustomAgentSpecInfo{}, "", err
+	}
+	arc := d.disabledPath(id)
+	raw, info, err := readSpec(arc)
+	if err != nil {
+		return nil, sched.CustomAgentSpecInfo{}, "", fmt.Errorf("未找到 %s 的 spec（活跃位置与 disabled/ 都没有）", id)
+	}
+	if err := os.MkdirAll(d.StateDir, 0o755); err != nil {
+		return nil, sched.CustomAgentSpecInfo{}, "", err
+	}
+	if err := os.Rename(arc, d.specPath(id)); err != nil {
+		return nil, sched.CustomAgentSpecInfo{}, "", fmt.Errorf("从 disabled/ 恢复 spec 失败: %w", err)
+	}
+	name := filepath.Base(d.specPath(id))
+	fmt.Fprintf(d.Out, "已从 disabled/ 恢复 spec: %s\n", name)
+	return raw, info, d.specPath(id), nil
+}
+
+func (d *agentDeps) archiveSpec(id string) (string, error) {
+	id = normalizeAgentID(id)
+	src := d.specPath(id)
+	if _, err := os.Stat(src); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	if err := os.MkdirAll(d.DisabledDir, 0o755); err != nil {
+		return "", err
+	}
+	dst := d.disabledPath(id)
+	if _, err := os.Stat(dst); err == nil {
+		// 已有归档就留一份带时间戳的，绝不覆盖历史。
+		dst = dst + ".bak-" + d.Now().Format("20060102-150405")
+	}
+	if err := os.Rename(src, dst); err != nil {
+		return "", fmt.Errorf("归档 spec 失败: %w", err)
+	}
+	return dst, nil
+}
+
+// findRegistered 在注册表里按 registry id 查一项。
+func findRegistered(list []sched.CodegCustomAgent, id string) (sched.CodegCustomAgent, bool) {
+	id = normalizeAgentID(id)
+	for _, a := range list {
+		if normalizeAgentID(a.RegistryID) == id {
+			return a, true
+		}
+	}
+	return sched.CodegCustomAgent{}, false
+}
+
+// buildSaveBody 把一条已注册项还原成 save 需要的完整 body（回滚用）。
+func buildSaveBody(a sched.CodegCustomAgent) (json.RawMessage, error) {
+	body := map[string]any{
+		"registryId":        a.RegistryID,
+		"name":              a.Name,
+		"description":       a.Description,
+		"version":           a.Version,
+		"distributionKind":  a.DistributionKind,
+		"spec":              json.RawMessage(a.Spec),
+		"iconUrl":           nil,
+		"source":            "custom",
+		"skillsSharedStore": false,
+		"skillsDir":         nil,
+		"supportsMcp":       a.SupportsMcp,
+		"versionProbe":      nil,
+	}
+	if strings.TrimSpace(a.Source) != "" {
+		body["source"] = a.Source
+	}
+	return json.Marshal(body)
+}
+
+// liveSession 是一条被判活着的会话。
+type liveSession struct {
+	ID     string
+	Source string
+}
+
+// liveFromConnections 找出属于该 agent 的连接。
+func liveFromConnections(conns []sched.CodegConnection, id string) []liveSession {
+	var out []liveSession
+	for _, c := range conns {
+		if sched.ConnectionMatchesAgent(c, id) {
+			out = append(out, liveSession{ID: c.ID, Source: "connection"})
+		}
+	}
+	return out
+}
+
+// liveFromTranscripts 补 list 的漏报：最后一条记录不是 turn_end 且文件仍新鲜，
+// 说明这一轮还没结束。
+func liveFromTranscripts(dir string, now time.Time, staleAfter time.Duration) ([]liveSession, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []liveSession
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		st, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if staleAfter > 0 && now.Sub(st.ModTime()) > staleAfter {
+			continue
+		}
+		kind, ok := lastTranscriptKind(p)
+		if !ok {
+			continue
+		}
+		if kind == "turn_end" {
+			continue
+		}
+		out = append(out, liveSession{ID: strings.TrimSuffix(e.Name(), ".jsonl"), Source: "transcript(" + kind + ")"})
+	}
+	return out, nil
+}
+
+// lastTranscriptKind 读 transcript 最后一条非空记录的 k/kind 字段。
+func lastTranscriptKind(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", false
+	}
+	const window = 64 << 10
+	start := st.Size() - window
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, st.Size()-start)
+	if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
+		return "", false
+	}
+	lines := strings.Split(strings.TrimSpace(string(buf)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		// 窗口可能从一行中间开始，第一条不是合法 JSON 就放弃。
+		var rec struct {
+			K    string `json:"k"`
+			Kind string `json:"kind"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			return "", false
+		}
+		if rec.Kind != "" {
+			return rec.Kind, true
+		}
+		return rec.K, true
+	}
+	return "", false
+}
+
+// collectLive 合并连接与 transcript 两路结果，按 id 去重。
+func (d *agentDeps) collectLive(ctx context.Context, id string, staleAfter time.Duration) ([]liveSession, error) {
+	conns, err := d.API.ListConnections(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("查询 codeg 连接失败: %w", err)
+	}
+	live := liveFromConnections(conns, id)
+	seen := map[string]bool{}
+	for _, s := range live {
+		seen[s.ID] = true
+	}
+	fromTx, txErr := liveFromTranscripts(d.transcriptPath(id), d.Now(), staleAfter)
+	if txErr != nil {
+		return live, fmt.Errorf("检查 transcript 失败: %w", txErr)
+	}
+	for _, s := range fromTx {
+		if !seen[s.ID] {
+			live = append(live, s)
+			seen[s.ID] = true
+		}
+	}
+	sort.Slice(live, func(i, j int) bool { return live[i].ID < live[j].ID })
+	return live, nil
+}
+
+func (d *agentDeps) lastUsed(id string) (time.Time, bool) {
+	entries, err := os.ReadDir(d.transcriptPath(id))
+	if err != nil {
+		return time.Time{}, false
+	}
+	var newest time.Time
+	for _, e := range entries {
+		st, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if st.ModTime().After(newest) {
+			newest = st.ModTime()
+		}
+	}
+	return newest, !newest.IsZero()
+}
+
+func (d *agentDeps) isEnabled(ctx context.Context, id string) (bool, bool, error) {
+	agents, err := d.API.ListAgents(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	at := normalizeAgentType(id)
+	for _, a := range agents {
+		if a.AgentType == at {
+			return a.Enabled, true, nil
+		}
+	}
+	return false, false, nil
+}
+
+// ---------------- 子命令 ----------------
+
+// cmdAgent 解析并分派 bridge agent。
+func cmdAgent(args []string) {
+	const usage = "用法: bridge agent list|load <id>|unload [--drain] [--purge] <id>|status <id>|reconcile [-manifest PATH] [-config PATH] [-backend NAME] [-force] [-no-smoke] [-skip-remote-check] [-stale-after 15m] [-drain-timeout 30m] [-json]"
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(2)
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("agent "+sub, flag.ExitOnError)
+	manifestPath := fs.String("manifest", "", "清单路径（默认 ~/.config/bridge/remote-agents.yaml）")
+	cfgPath := fs.String("config", "", "后端配置文件")
+	backend := fs.String("backend", "", "远端后端名（默认取 spec 的 -backend）")
+	force := fs.Bool("force", false, "允许卸载常驻 agent")
+	noSmoke := fs.Bool("no-smoke", false, "跳过 load 的冒烟")
+	skipRemote := fs.Bool("skip-remote-check", false, "跳过远端产物检查")
+	purge := fs.Bool("purge", false, "unload 时同时清本地缓存与远端产物")
+	purgeRemote := fs.Bool("purge-remote", false, "unload 时清远端产物")
+	drain := fs.Bool("drain", false, "先禁新建会话，等活会话结束后再卸")
+	staleAfter := fs.Duration("stale-after", 15*time.Minute, "transcript 判活的时效窗口")
+	drainTimeout := fs.Duration("drain-timeout", 30*time.Minute, "drain 最长等待")
+	jsonOut := fs.Bool("json", false, "机器可读输出")
+	flags, rest := splitFlags(args[1:], "force", "no-smoke", "skip-remote-check", "purge", "purge-remote", "drain", "json")
+	fs.Parse(flags)
+
+	deps, err := defaultAgentDeps()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bridge agent:", err)
+		os.Exit(1)
+	}
+	if *manifestPath != "" {
+		deps.ManifestPath = *manifestPath
+	}
+	if *cfgPath != "" || *backend != "" {
+		deps.RemoteCheck = defaultRemoteCheck(*cfgPath, *backend, deps.Now)
+		deps.PurgeRemote = defaultPurgeRemote(*cfgPath, *backend)
+	}
+
+	opts := agentOptions{
+		Force:           *force,
+		NoSmoke:         *noSmoke,
+		SkipRemoteCheck: *skipRemote,
+		Purge:           *purge,
+		PurgeRemote:     *purgeRemote,
+		Drain:           *drain,
+		StaleAfter:      *staleAfter,
+		DrainTimeout:    *drainTimeout,
+		JSON:            *jsonOut,
+		Backend:         *backend,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	defer cancel()
+
+	switch sub {
+	case "list":
+		if err := agentList(ctx, deps, opts); err != nil {
+			fmt.Fprintln(os.Stderr, "bridge agent list:", err)
+			os.Exit(1)
+		}
+	case "load":
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, usage)
+			os.Exit(2)
+		}
+		if err := agentLoad(ctx, deps, rest[0], opts); err != nil {
+			fmt.Fprintln(os.Stderr, "bridge agent load:", err)
+			os.Exit(1)
+		}
+	case "unload":
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, usage)
+			os.Exit(2)
+		}
+		if err := agentUnload(ctx, deps, rest[0], opts); err != nil {
+			fmt.Fprintln(os.Stderr, "bridge agent unload:", err)
+			os.Exit(1)
+		}
+	case "status":
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, usage)
+			os.Exit(2)
+		}
+		if err := agentStatus(ctx, deps, rest[0], opts); err != nil {
+			fmt.Fprintln(os.Stderr, "bridge agent status:", err)
+			os.Exit(1)
+		}
+	case "reconcile":
+		if err := agentReconcile(ctx, deps, opts); err != nil {
+			fmt.Fprintln(os.Stderr, "bridge agent reconcile:", err)
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "未知 agent 子命令: %s\n%s\n", sub, usage)
+		os.Exit(2)
+	}
+}
+
+// agentOptions 是各子命令共用的开关。
+type agentOptions struct {
+	Force           bool
+	NoSmoke         bool
+	SkipRemoteCheck bool
+	Purge           bool
+	PurgeRemote     bool
+	Drain           bool
+	StaleAfter      time.Duration
+	DrainTimeout    time.Duration
+	JSON            bool
+	Backend         string
+}
+
+func agentList(ctx context.Context, deps *agentDeps, opts agentOptions) error {
+	m, haveManifest, err := loadManifest(deps.ManifestPath)
+	if err != nil {
+		return err
+	}
+	registered, regErr := deps.API.ListCustomAgents(ctx)
+	agents, agentsErr := deps.API.ListAgents(ctx)
+	if regErr != nil {
+		fmt.Fprintf(os.Stderr, "警告: 读取 codeg 注册表失败: %v\n", regErr)
+	}
+	if agentsErr != nil {
+		fmt.Fprintf(os.Stderr, "警告: 读取 codeg agent 开关失败: %v\n", agentsErr)
+	}
+
+	enabled := map[string]bool{}
+	for _, a := range agents {
+		enabled[a.AgentType] = a.Enabled
+	}
+
+	type row struct {
+		ID         string `json:"id"`
+		Resident   bool   `json:"resident"`
+		Registered bool   `json:"registered"`
+		Enabled    *bool  `json:"enabled"`
+		SpecFile   bool   `json:"specFile"`
+		Live       int    `json:"live"`
+		LastUsed   string `json:"lastUsed"`
+		Cache      bool   `json:"cache"`
+	}
+	var rows []row
+	seen := map[string]bool{}
+	add := func(id string, resident bool) {
+		id = normalizeAgentID(id)
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		r := row{ID: id, Resident: resident}
+		_, r.Registered = findRegistered(registered, id)
+		if v, ok := enabled[normalizeAgentType(id)]; ok {
+			r.Enabled = &v
+		}
+		if _, err := os.Stat(deps.specPath(id)); err == nil {
+			r.SpecFile = true
+		}
+		if live, err := deps.collectLive(ctx, id, opts.StaleAfter); err == nil {
+			r.Live = len(live)
+		}
+		if t, ok := deps.lastUsed(id); ok {
+			r.LastUsed = humanAge(deps.Now().Sub(t))
+		} else {
+			r.LastUsed = "-"
+		}
+		if _, err := os.Stat(deps.cachePath(id)); err == nil {
+			r.Cache = true
+		}
+		rows = append(rows, r)
+	}
+	for _, a := range m.Agents {
+		add(a.RegistryID, a.Resident)
+	}
+	for _, a := range registered {
+		add(a.RegistryID, false)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Resident != rows[j].Resident {
+			return rows[i].Resident
+		}
+		return rows[i].ID < rows[j].ID
+	})
+
+	if opts.JSON {
+		enc := json.NewEncoder(deps.Out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rows)
+	}
+	if !haveManifest {
+		fmt.Fprintf(deps.Out, "清单: %s（不存在，按注册表现状列出）\n", deps.ManifestPath)
+	} else {
+		fmt.Fprintf(deps.Out, "清单: %s（%d 条）\n", deps.ManifestPath, len(m.Agents))
+	}
+	w := tabwriter.NewWriter(deps.Out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tRESIDENT\tREGISTERED\tENABLED\tSPEC\tLIVE\tLAST_USED\tCACHE")
+	for _, r := range rows {
+		en := "-"
+		if r.Enabled != nil {
+			en = fmt.Sprintf("%v", *r.Enabled)
+		}
+		fmt.Fprintf(w, "%s\t%v\t%v\t%s\t%s\t%d\t%s\t%s\n",
+			r.ID, r.Resident, r.Registered, en, yesno(r.SpecFile), r.Live, r.LastUsed, yesno(r.Cache))
+	}
+	return w.Flush()
+}
+
+func yesno(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
+
+func humanAge(d time.Duration) string {
+	if d < 0 {
+		return "0s"
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	if d < 24*time.Hour {
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd", int(d.Hours()/24))
+}
+
+// agentLoad 热装载：校验 spec → 远端产物 → save → 核对 → 冒烟；失败回滚。
+func agentLoad(ctx context.Context, deps *agentDeps, id string, opts agentOptions) error {
+	id = normalizeAgentID(id)
+	raw, info, specFile, err := deps.resolveSpec(id)
+	if err != nil {
+		return err
+	}
+	if err := validateSpecMatchesID(raw, id); err != nil {
+		return fmt.Errorf("%s: %w", specFile, err)
+	}
+	fmt.Fprintf(deps.Out, "spec: %s（%s, sha=%s）\n", specFile, info.Platform, shortSHA(info.SHA256))
+
+	if !opts.SkipRemoteCheck && info.Adapter != "" {
+		exists, detail, err := deps.RemoteCheck(ctx, info.Adapter)
+		if err != nil {
+			return fmt.Errorf("远端产物检查失败（可用 -skip-remote-check 跳过）: %w", err)
+		}
+		if !exists {
+			return fmt.Errorf("远端产物不存在: %s（%s）；先跑 bridge artifacts ensure 或补装", info.Adapter, detail)
+		}
+		fmt.Fprintf(deps.Out, "远端产物: %s 存在（%s）\n", info.Adapter, detail)
+	}
+
+	before, regErr := deps.API.ListCustomAgents(ctx)
+	if regErr != nil {
+		return fmt.Errorf("读取现有注册表失败: %w", regErr)
+	}
+	prior, existed := findRegistered(before, id)
+
+	saved := false
+	if existed && sameSpec(prior, info) {
+		fmt.Fprintf(deps.Out, "%s 已注册且 sha/args 一致，跳过 save\n", id)
+	} else {
+		if err := deps.API.SaveCustomAgent(ctx, raw); err != nil {
+			return err
+		}
+		saved = true
+		fmt.Fprintf(deps.Out, "已 save %s（%s）\n", id, normalizeAgentType(id))
+	}
+
+	rollback := func(reason error) error {
+		if !saved {
+			return reason
+		}
+		if existed {
+			body, berr := buildSaveBody(prior)
+			if berr != nil {
+				return fmt.Errorf("%w；回滚也失败（还原旧 spec）: %v", reason, berr)
+			}
+			if serr := deps.API.SaveCustomAgent(ctx, body); serr != nil {
+				return fmt.Errorf("%w；回滚也失败（还原旧 spec）: %v", reason, serr)
+			}
+			return fmt.Errorf("%w；已回滚到原注册", reason)
+		}
+		if derr := deps.API.DeleteCustomAgent(ctx, id); derr != nil {
+			return fmt.Errorf("%w；回滚也失败（delete）: %v", reason, derr)
+		}
+		return fmt.Errorf("%w；已回滚（删除刚注册的 %s）", reason, id)
+	}
+
+	after, err := deps.API.ListCustomAgents(ctx)
+	if err != nil {
+		return rollback(fmt.Errorf("核对注册结果失败: %w", err))
+	}
+	got, ok := findRegistered(after, id)
+	if !ok {
+		return rollback(fmt.Errorf("save 后注册表里仍看不到 %s", id))
+	}
+	gotInfo, err := sched.SummarizeCustomAgentSpec(got.Spec)
+	if err != nil {
+		return rollback(fmt.Errorf("解析已注册 spec 失败: %w", err))
+	}
+	if !gotInfo.SameRuntime(info) {
+		return rollback(fmt.Errorf("注册后的 sha256/args 与 spec 文件不一致（远端 sha=%s args=%d，本地 sha=%s args=%d）",
+			shortSHA(gotInfo.SHA256), len(gotInfo.Args), shortSHA(info.SHA256), len(info.Args)))
+	}
+	fmt.Fprintf(deps.Out, "核对通过: sha=%s args=%d\n", shortSHA(gotInfo.SHA256), len(gotInfo.Args))
+
+	if !opts.NoSmoke {
+		timeout := 3 * time.Minute
+		if err := deps.Smoke(ctx, id, timeout); err != nil {
+			return rollback(fmt.Errorf("冒烟失败: %w", err))
+		}
+		fmt.Fprintln(deps.Out, "冒烟通过: 新会话完成一轮")
+	}
+	fmt.Fprintf(deps.Out, "已装载 %s\n", id)
+	return nil
+}
+
+func sameSpec(a sched.CodegCustomAgent, want sched.CustomAgentSpecInfo) bool {
+	info, err := sched.SummarizeCustomAgentSpec(a.Spec)
+	if err != nil {
+		return false
+	}
+	return info.SameRuntime(want)
+}
+
+func validateSpecMatchesID(raw json.RawMessage, id string) error {
+	var doc struct {
+		RegistryID string `json:"registryId"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("解析 registryId 失败: %w", err)
+	}
+	if doc.RegistryID == "" {
+		return fmt.Errorf("spec 缺少 registryId")
+	}
+	if normalizeAgentID(doc.RegistryID) != id {
+		return fmt.Errorf("spec 的 registryId=%q 与请求的 %q 不一致", doc.RegistryID, id)
+	}
+	return nil
+}
+
+func shortSHA(s string) string {
+	if len(s) <= 12 {
+		return s
+	}
+	return s[:12]
+}
+
+// agentUnload 热卸载：守卫活会话 → delete → 核对 → 归档 spec；--purge 才清缓存/远端。
+func agentUnload(ctx context.Context, deps *agentDeps, id string, opts agentOptions) error {
+	id = normalizeAgentID(id)
+	m, haveManifest, err := loadManifest(deps.ManifestPath)
+	if err != nil {
+		return err
+	}
+	resident := false
+	if haveManifest {
+		if e, ok := m.find(id); ok {
+			resident = e.Resident
+		}
+	}
+	if resident && !opts.Force {
+		return fmt.Errorf("%s 是常驻 agent，拒绝卸载（确需卸载请加 -force）", id)
+	}
+	if resident && opts.Force {
+		fmt.Fprintf(os.Stderr, "警告: 正在卸载常驻 agent %s\n", id)
+	}
+
+	if opts.Drain {
+		if err := drainAgent(ctx, deps, id, opts); err != nil {
+			return err
+		}
+	}
+
+	live, err := deps.collectLive(ctx, id, opts.StaleAfter)
+	if err != nil {
+		return err
+	}
+	if len(live) > 0 {
+		return fmt.Errorf("拒绝卸载 %s：仍有 %d 条活会话 %s；等它们结束，或用 --drain",
+			id, len(live), formatLive(live))
+	}
+
+	before, err := deps.API.ListCustomAgents(ctx)
+	if err != nil {
+		return fmt.Errorf("读取注册表失败: %w", err)
+	}
+	_, existed := findRegistered(before, id)
+	if existed {
+		if err := deps.API.DeleteCustomAgent(ctx, id); err != nil {
+			return err
+		}
+		fmt.Fprintf(deps.Out, "已注销 %s\n", id)
+	} else {
+		fmt.Fprintf(deps.Out, "%s 未注册，跳过注销\n", id)
+	}
+
+	after, err := deps.API.ListCustomAgents(ctx)
+	if err != nil {
+		return fmt.Errorf("核对注销结果失败: %w", err)
+	}
+	if _, still := findRegistered(after, id); still {
+		return fmt.Errorf("注销后 %s 仍在注册表中", id)
+	}
+
+	archived, err := deps.archiveSpec(id)
+	if err != nil {
+		return err
+	}
+	if archived != "" {
+		fmt.Fprintf(deps.Out, "spec 已归档: %s（未删除）\n", archived)
+	} else {
+		fmt.Fprintln(deps.Out, "没有活跃 spec 可归档")
+	}
+
+	if opts.Purge || opts.PurgeRemote {
+		var adapter string
+		if _, info, serr := readSpec(deps.disabledPath(id)); serr == nil {
+			adapter = info.Adapter
+		}
+		if opts.Purge {
+			cache := deps.cachePath(id)
+			if _, err := os.Stat(cache); err == nil {
+				if err := os.RemoveAll(cache); err != nil {
+					return fmt.Errorf("清理缓存 %s 失败: %w", cache, err)
+				}
+				fmt.Fprintf(deps.Out, "已清缓存: %s\n", cache)
+			} else {
+				fmt.Fprintf(deps.Out, "无缓存可清: %s\n", cache)
+			}
+		}
+		if adapter != "" && (opts.Purge || opts.PurgeRemote) {
+			if err := deps.PurgeRemote(ctx, adapter); err != nil {
+				return fmt.Errorf("清理远端产物 %s 失败: %w", adapter, err)
+			}
+			fmt.Fprintf(deps.Out, "已清远端产物: %s\n", adapter)
+		}
+	}
+	fmt.Fprintf(deps.Out, "已卸载 %s（重装: bridge agent load %s）\n", id, id)
+	return nil
+}
+
+// drainAgent 先禁新建会话，轮询到没有活会话为止。
+func drainAgent(ctx context.Context, deps *agentDeps, id string, opts agentOptions) error {
+	if err := deps.API.SetAgentEnabled(ctx, normalizeAgentType(id), false); err != nil {
+		return fmt.Errorf("禁新建会话失败: %w", err)
+	}
+	fmt.Fprintf(deps.Out, "已禁新建会话（%s），等待活会话结束…\n", normalizeAgentType(id))
+	deadline := deps.Now().Add(opts.DrainTimeout)
+	poll := deps.Poll
+	if poll <= 0 {
+		poll = 5 * time.Second
+	}
+	for {
+		live, err := deps.collectLive(ctx, id, opts.StaleAfter)
+		if err != nil {
+			return err
+		}
+		if len(live) == 0 {
+			return nil
+		}
+		if !deps.Now().Before(deadline) {
+			return fmt.Errorf("drain 超时（%s）仍有活会话 %s；%s 仍处于禁新建状态，可稍后重试 unload --drain",
+				opts.DrainTimeout, formatLive(live), id)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(poll):
+		}
+	}
+}
+
+func formatLive(live []liveSession) string {
+	parts := make([]string, 0, len(live))
+	for _, s := range live {
+		parts = append(parts, fmt.Sprintf("%s[%s]", s.ID, s.Source))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// agentStatus 打印一个 agent 的全量状态。
+func agentStatus(ctx context.Context, deps *agentDeps, id string, opts agentOptions) error {
+	id = normalizeAgentID(id)
+	m, haveManifest, err := loadManifest(deps.ManifestPath)
+	if err != nil {
+		return err
+	}
+	entry, inManifest := remoteAgentEntry{}, false
+	if haveManifest {
+		entry, inManifest = m.find(id)
+	}
+
+	out := map[string]any{"id": id}
+	specFile := deps.specPath(id)
+	if _, info, serr := readSpec(specFile); serr == nil {
+		out["specFile"] = specFile
+		out["adapter"] = info.Adapter
+		out["sha256"] = info.SHA256
+		out["args"] = info.Args
+	} else if _, info, derr := readSpec(deps.disabledPath(id)); derr == nil {
+		out["specFile"] = deps.disabledPath(id) + "（已归档）"
+		out["adapter"] = info.Adapter
+		out["sha256"] = info.SHA256
+	} else {
+		out["specFile"] = nil
+	}
+	if inManifest {
+		out["resident"] = entry.Resident
+		if entry.AutoUnloadAfterDays > 0 {
+			out["autoUnloadAfterDays"] = entry.AutoUnloadAfterDays
+		}
+	}
+	reg, regErr := deps.API.ListCustomAgents(ctx)
+	if regErr == nil {
+		if _, ok := findRegistered(reg, id); ok {
+			out["registered"] = true
+		} else {
+			out["registered"] = false
+		}
+	} else {
+		out["registered"] = "unknown(" + regErr.Error() + ")"
+	}
+	if en, ok, eerr := deps.isEnabled(ctx, id); eerr == nil {
+		if ok {
+			out["enabled"] = en
+		} else {
+			out["enabled"] = nil
+		}
+	}
+	if live, lerr := deps.collectLive(ctx, id, opts.StaleAfter); lerr == nil {
+		ids := make([]string, 0, len(live))
+		for _, s := range live {
+			ids = append(ids, s.ID)
+		}
+		out["liveSessions"] = ids
+	}
+	if t, ok := deps.lastUsed(id); ok {
+		out["lastUsed"] = t.UTC().Format(time.RFC3339)
+		out["idle"] = humanAge(deps.Now().Sub(t))
+	}
+	if _, err := os.Stat(deps.cachePath(id)); err == nil {
+		out["cache"] = deps.cachePath(id)
+	} else {
+		out["cache"] = nil
+	}
+
+	if opts.JSON {
+		enc := json.NewEncoder(deps.Out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+	keys := make([]string, 0, len(out))
+	for k := range out {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	w := tabwriter.NewWriter(deps.Out, 0, 4, 2, ' ', 0)
+	for _, k := range keys {
+		fmt.Fprintf(w, "%s:\t%v\n", k, out[k])
+	}
+	return w.Flush()
+}
+
+// agentReconcile 只核对常驻 agent：spec 文件是事实来源，注册表缺失或不一致就重写。
+func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) error {
+	m, haveManifest, err := loadManifest(deps.ManifestPath)
+	if err != nil {
+		return err
+	}
+	if !haveManifest {
+		m = defaultManifest()
+		if err := writeManifest(deps.ManifestPath, m); err != nil {
+			return fmt.Errorf("写入默认清单失败: %w", err)
+		}
+		fmt.Fprintf(deps.Out, "已生成默认清单: %s\n", deps.ManifestPath)
+	}
+
+	reg, err := deps.API.ListCustomAgents(ctx)
+	if err != nil {
+		return fmt.Errorf("读取注册表失败: %w", err)
+	}
+	agents, err := deps.API.ListAgents(ctx)
+	if err != nil {
+		return fmt.Errorf("读取 agent 开关失败: %w", err)
+	}
+	enabled := map[string]bool{}
+	for _, a := range agents {
+		enabled[a.AgentType] = a.Enabled
+	}
+
+	var problems int
+	for _, a := range m.Agents {
+		if !a.Resident {
+			continue
+		}
+		id := normalizeAgentID(a.RegistryID)
+		registered, isReg := findRegistered(reg, id)
+
+		raw, info, specFile, serr := deps.readSpecOrRestore(&registered, isReg, id)
+		if serr != nil {
+			fmt.Fprintf(deps.Out, "%-16s ERROR %v\n", id, serr)
+			problems++
+			continue
+		}
+
+		action := ""
+		switch {
+		case !isReg:
+			if err := deps.API.SaveCustomAgent(ctx, raw); err != nil {
+				fmt.Fprintf(deps.Out, "%-16s ERROR save: %v\n", id, err)
+				problems++
+				continue
+			}
+			action = "registered"
+		default:
+			gotInfo, perr := sched.SummarizeCustomAgentSpec(registered.Spec)
+			if perr != nil || !gotInfo.SameRuntime(info) {
+				if err := deps.API.SaveCustomAgent(ctx, raw); err != nil {
+					fmt.Fprintf(deps.Out, "%-16s ERROR save: %v\n", id, err)
+					problems++
+					continue
+				}
+				action = "updated"
+			}
+		}
+		if !enabled[normalizeAgentType(id)] {
+			if err := deps.API.SetAgentEnabled(ctx, normalizeAgentType(id), true); err != nil {
+				fmt.Fprintf(deps.Out, "%-16s ERROR enable: %v\n", id, err)
+				problems++
+				continue
+			}
+			if action == "" {
+				action = "enabled"
+			} else {
+				action += "+enabled"
+			}
+		}
+
+		after, lerr := deps.API.ListCustomAgents(ctx)
+		if lerr != nil {
+			fmt.Fprintf(deps.Out, "%-16s ERROR verify: %v\n", id, lerr)
+			problems++
+			continue
+		}
+		got, ok := findRegistered(after, id)
+		if !ok {
+			fmt.Fprintf(deps.Out, "%-16s ERROR 核对失败：save 后仍不在注册表\n", id)
+			problems++
+			continue
+		}
+		gotInfo, perr := sched.SummarizeCustomAgentSpec(got.Spec)
+		if perr != nil || !gotInfo.SameRuntime(info) {
+			fmt.Fprintf(deps.Out, "%-16s ERROR 核对失败：sha/args 不一致\n", id)
+			problems++
+			continue
+		}
+		if action == "" {
+			action = "ok"
+		}
+		fmt.Fprintf(deps.Out, "%-16s %-16s spec=%s sha=%s args=%d\n",
+			id, action, filepath.Base(specFile), shortSHA(info.SHA256), len(info.Args))
+	}
+	if problems > 0 {
+		return fmt.Errorf("reconcile 完成，%d 项失败", problems)
+	}
+	fmt.Fprintln(deps.Out, "reconcile 完成，常驻 agent 全部一致")
+	return nil
+}
+
+// readSpecOrRestore 读常驻 agent 的 spec；文件缺失时用注册表里的 spec 反写回文件。
+func (d *agentDeps) readSpecOrRestore(registered *sched.CodegCustomAgent, isReg bool, id string) (json.RawMessage, sched.CustomAgentSpecInfo, string, error) {
+	path := d.specPath(id)
+	if raw, info, err := readSpec(path); err == nil {
+		return raw, info, path, nil
+	}
+	if !isReg {
+		return nil, sched.CustomAgentSpecInfo{}, "", fmt.Errorf("spec 文件与注册表都缺失")
+	}
+	body, err := buildSaveBody(*registered)
+	if err != nil {
+		return nil, sched.CustomAgentSpecInfo{}, "", fmt.Errorf("从注册表重建 spec 失败: %w", err)
+	}
+	info, err := sched.SummarizeCustomAgentSpec(registered.Spec)
+	if err != nil {
+		return nil, sched.CustomAgentSpecInfo{}, "", err
+	}
+	if err := os.MkdirAll(d.StateDir, 0o755); err != nil {
+		return nil, sched.CustomAgentSpecInfo{}, "", err
+	}
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		return nil, sched.CustomAgentSpecInfo{}, "", fmt.Errorf("回写 spec 文件失败: %w", err)
+	}
+	fmt.Fprintf(d.Out, "已从注册表恢复 spec 文件: %s\n", path)
+	return json.RawMessage(body), info, path, nil
+}
+
+// defaultSmoke 用 codeg-cli 派一个只读小任务，确认新会话能跑完一轮。
+func defaultSmoke(ctx context.Context, agentID string, timeout time.Duration) error {
+	bin, err := exec.LookPath("codeg-cli")
+	if err != nil {
+		return fmt.Errorf("未找到 codeg-cli，无法冒烟（可用 -no-smoke 跳过）: %w", err)
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, bin, "run",
+		"-a", normalizeAgentType(agentID),
+		"-w", os.TempDir(),
+		"--timeout", timeout.String(),
+		"--no-stdin", "--no-color", "-q",
+		"-p", "Reply with exactly: OK")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("codeg-cli 退出失败: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// defaultRemoteCheck 用预检选端，再 stat 远端 adapter 路径。
+func defaultRemoteCheck(cfgPath, backend string, now func() time.Time) func(context.Context, string) (bool, string, error) {
+	return func(ctx context.Context, adapter string) (bool, string, error) {
+		if strings.TrimSpace(adapter) == "" {
+			return true, "spec 未声明 adapter", nil
+		}
+		target, why, err := chooseArtifactBackend(cfgPath, backend, true)
+		if err != nil {
+			return false, "", fmt.Errorf("选择执行端失败: %w（%s）", err, why)
+		}
+		c := client.New(target.Backend)
+		st, err := c.Stat(ctx, adapter)
+		if err != nil {
+			return false, target.Backend.Name, fmt.Errorf("检查 %s 失败: %w", adapter, err)
+		}
+		return st.Exists, target.Backend.Name, nil
+	}
+}
+
+// defaultPurgeRemote 删除执行端的 /work/<adapter>；只允许 /work/ 下的路径。
+func defaultPurgeRemote(cfgPath, backend string) func(context.Context, string) error {
+	return func(ctx context.Context, adapter string) error {
+		adapter = strings.TrimSpace(adapter)
+		if !strings.HasPrefix(adapter, "/work/") {
+			return fmt.Errorf("拒绝删除 %q：只允许 /work/ 下的远端产物", adapter)
+		}
+		target, why, err := chooseArtifactBackend(cfgPath, backend, true)
+		if err != nil {
+			return fmt.Errorf("选择执行端失败: %w（%s）", err, why)
+		}
+		c := client.New(target.Backend)
+		code, err := c.Exec(ctx, client.ExecReq{Argv: []string{"rm", "-rf", adapter}, Cwd: "/tmp", TimeoutS: 60}, nil)
+		if err != nil {
+			return err
+		}
+		if code != 0 {
+			return fmt.Errorf("rm -rf %s 退出码 %d", adapter, code)
+		}
+		return nil
+	}
+}
