@@ -10,6 +10,7 @@ import configparser
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -377,6 +378,39 @@ class AdminDriveTest(unittest.TestCase):
         code, data = self.req("POST", "/api/drive/sync", csrf=False)
         self.assertEqual(code, 403)
         self.assertEqual(data["error_code"], "csrf_missing")
+
+
+class AdminDriveUiTest(unittest.TestCase):
+    """Drive tab 静态结构：多账号纵向列表 + 全 tab 只有一个“发起授权”按钮。"""
+
+    def test_drive_tab_layout(self):
+        html = (ROOT / "harness" / "admin_ui.html").read_text(encoding="utf-8")
+        drive = html.split("<!-- Drive")[1].split("<!-- 调度")[0]
+        # Drive tab 里只有一个发起授权按钮（卡头的 #driveStartOauth）。
+        buttons = re.findall(r"<button[^>]*>发起授权</button>", drive)
+        self.assertEqual(len(buttons), 1, buttons)
+        self.assertIn('id="driveStartOauth"', buttons[0])
+        # Colab 账号 tab 的发起授权（#startOauth）是另一个 tab 的，不动它。
+        self.assertIn('id="startOauth"', html)
+        # 多账号列表容器 + 共享区 + 授权流程元素都在。
+        for element_id in (
+            "driveAccounts",
+            "driveSharedRows",
+            "driveRefresh",
+            "driveTest",
+            "driveRevoke",
+            "driveOpenAuth",
+            "driveFinishRow",
+            "driveClientId",
+            "driveClientSecret",
+            "driveAccount",
+        ):
+            self.assertIn(f'id="{element_id}"', html, element_id)
+        # 旧的状态表 #driveRows 已被账号卡片取代，不应残留。
+        self.assertNotIn("driveRows", html)
+        # 全页 id 不重复。
+        ids = re.findall(r'id="([^"]+)"', html)
+        self.assertEqual(len(ids), len(set(ids)), sorted({i for i in ids if ids.count(i) > 1}))
 
 
 if __name__ == "__main__":
