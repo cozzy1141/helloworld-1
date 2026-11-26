@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive 存储调度层测试：快照 + manifest + latest 原子发布 + GC + 状态退避。
+"""Drive 存储调度层测试：快照 + 内容寻址 blob + manifest + latest 原子发布 + GC + 状态退避。
 
 rclone 用 FakeRclone 注入，不依赖真 rclone / 网络。
 """
@@ -22,7 +22,11 @@ import vault_backup  # noqa: E402
 
 
 class FakeRclone:
-    """最小 rclone：copyto / lsjson --stat / lsf --dirs-only / moveto / purge / about。"""
+    """最小 rclone：copyto / lsjson --stat / lsf / moveto / purge / deletefile / about。
+
+    远端文件存在 `files[remote]`（形如 `fake:data/...`）；目录由文件路径反推，
+    这样 `lsf --dirs-only` 与 `lsf -R --files-only` 的结果自洽。
+    """
 
     _VALUE_FLAGS = {
         "--config",
@@ -31,11 +35,12 @@ class FakeRclone:
         "--low-level-retries",
         "--timeout",
         "--contimeout",
+        "--transfers",
+        "--checkers",
     }
 
     def __init__(self, about_text: str = "Total: 15 GiB\nUsed: 1 GiB\nFree: 14 GiB\n") -> None:
         self.files: dict[str, bytes] = {}
-        self.dirs: set[str] = set()
         self.about_text = about_text
         self.calls: list[list[str]] = []
         self.fail = False
@@ -51,19 +56,22 @@ class FakeRclone:
                 return argv[i], argv[i + 1 :]
         raise AssertionError(f"no command in {argv}")
 
-    def _remember_dirs(self, path: str) -> None:
-        idx = path.rfind("/")
-        while idx > 0 and ":" in path[:idx]:
-            self.dirs.add(path[:idx])
-            idx = path[:idx].rfind("/")
+    def _dirs(self) -> set[str]:
+        dirs: set[str] = set()
+        for path in self.files:
+            name, _, p = path.partition(":")
+            segs = p.split("/")
+            for i in range(1, len(segs)):
+                dirs.add(f"{name}:" + "/".join(segs[:i]))
+        return dirs
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
         if self.fail:
             return subprocess.CompletedProcess(argv, 1, "", "boom")
         cmd, rest = self._parse(argv)
+        positional = [a for a in rest if not a.startswith("-")]
         if cmd == "copyto":
-            positional = [a for a in rest if not a.startswith("-")]
             src, dst = positional[0], positional[-1]
             if ":" in src and not Path(src).exists():
                 data = self.files.get(src)
@@ -71,47 +79,86 @@ class FakeRclone:
                     return subprocess.CompletedProcess(argv, 1, "", "not found")
                 Path(dst).write_bytes(data)
             else:
-                data = Path(src).read_bytes()
-                self.files[dst] = data
-                self._remember_dirs(dst)
+                self.files[dst] = Path(src).read_bytes()
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if cmd == "copy":
+            # rclone copy <src> <dst> [flags…]；既能上传 stage 目录，也能按
+            # --files-from 从远端下载。按两侧是否带冒号区分方向。
+            src, dst = positional[0], positional[1].rstrip("/")
+            files_from = None
+            for i, tok in enumerate(rest):
+                if tok == "--files-from" and i + 1 < len(rest):
+                    files_from = Path(rest[i + 1])
+            if ":" in src and ":" not in dst:
+                wanted = files_from.read_text().split() if files_from else []
+                for rel in wanted:
+                    data = self.files.get(f"{src}/{rel}")
+                    if data is None:
+                        continue
+                    dest = Path(dst) / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(data)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            src_dir = Path(src)
+            ignore_existing = "--ignore-existing" in rest
+            for path in sorted(src_dir.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(src_dir).as_posix()
+                dest = f"{dst}/{rel}"
+                if ignore_existing and dest in self.files:
+                    continue
+                self.files[dest] = path.read_bytes()
             return subprocess.CompletedProcess(argv, 0, "", "")
         if cmd == "moveto":
-            positional = [a for a in rest if not a.startswith("-")]
             src, dst = positional[0], positional[-1]
             if src not in self.files:
                 return subprocess.CompletedProcess(argv, 1, "", "not found")
             self.files[dst] = self.files.pop(src)
-            self._remember_dirs(dst)
             return subprocess.CompletedProcess(argv, 0, "", "")
         if cmd == "lsjson":
-            remote = [a for a in rest if not a.startswith("-")][0]
-            data = self.files.get(remote)
+            data = self.files.get(positional[0])
             if data is None:
                 return subprocess.CompletedProcess(argv, 1, "", "not found")
             return subprocess.CompletedProcess(
                 argv, 0, json.dumps({"Size": len(data), "ModTime": "2026-11-26T00:00:00Z"}), ""
             )
         if cmd == "lsf":
-            prefix = [a for a in rest if not a.startswith("-")][0]
-            children = set()
-            for d in self.dirs:
-                if d.startswith(prefix.rstrip("/") + "/"):
-                    tail = d[len(prefix.rstrip("/")) + 1 :]
-                    if tail and "/" not in tail:
-                        children.add(tail)
-            return subprocess.CompletedProcess(argv, 0, "\n".join(sorted(children)), "")
+            prefix = positional[0].rstrip("/")
+            out: list[str] = []
+            if "--files-only" in rest:
+                recursive = "-R" in rest
+                for key in self.files:
+                    if not key.startswith(prefix + "/"):
+                        continue
+                    rel = key[len(prefix) + 1 :]
+                    if recursive or "/" not in rel:
+                        out.append(rel)
+            else:
+                for d in self._dirs():
+                    if d.startswith(prefix + "/") and "/" not in d[len(prefix) + 1 :]:
+                        out.append(d[len(prefix) + 1 :])
+            return subprocess.CompletedProcess(argv, 0, "\n".join(sorted(out)), "")
         if cmd == "purge":
-            target = [a for a in rest if not a.startswith("-")][0]
-            prefix = target.rstrip("/") + "/"
-            for key in [k for k in self.files if k.startswith(prefix)]:
+            target = positional[0].rstrip("/")
+            prefix = target + "/"
+            for key in [k for k in self.files if k == target or k.startswith(prefix)]:
                 self.files.pop(key)
-            self.dirs = {d for d in self.dirs if d != target and not d.startswith(prefix)}
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if cmd == "deletefile":
+            self.files.pop(positional[0], None)
             return subprocess.CompletedProcess(argv, 0, "", "")
         if cmd == "about":
             return subprocess.CompletedProcess(argv, 0, self.about_text, "")
         if cmd == "delete":
             return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(f"unexpected command {cmd}")
+
+    # —— 测试便利方法 ——
+
+    def blob_copies(self) -> list[str]:
+        """返回当前远端存在的 blob 键（用于断言去重后不重复上传）。"""
+        return sorted(k for k in self.files if "/blobs/" in k)
 
 
 class SnapshotTest(unittest.TestCase):
@@ -134,22 +181,29 @@ class SnapshotTest(unittest.TestCase):
         (sub / "b.bin").write_bytes(b"\x00\x01\x02")
         return src
 
-    def test_snapshot_writes_files_manifest_and_latest(self):
+    def test_snapshot_writes_blobs_manifest_and_latest(self):
         src = self._make_src()
         out = ds.snapshot_from_dir(self.rc, self.data_remote, src, stamp="20261126T000000Z-abc123")
+        self.assertEqual(out["status"], "ok")
+        sha_a = ds._hash_file(src / "a.jsonl")[0]
+        sha_b = ds._hash_file(src / "sub" / "b.bin")[0]
+        # 内容寻址：blob 存在，snapshot 目录只有 manifest
+        self.assertIn(f"fake:data/blobs/{sha_a[:2]}/{sha_a}", self.fake.files)
+        self.assertIn(f"fake:data/blobs/{sha_b[:2]}/{sha_b}", self.fake.files)
+        self.assertNotIn("fake:data/snapshots/20261126T000000Z-abc123/a.jsonl", self.fake.files)
         snap_dir = "fake:data/snapshots/20261126T000000Z-abc123"
-        self.assertIn(f"{snap_dir}/a.jsonl", self.fake.files)
-        self.assertIn(f"{snap_dir}/sub/b.bin", self.fake.files)
         manifest = json.loads(self.fake.files[f"{snap_dir}/manifest.json"])
         paths = {f["path"]: f for f in manifest["files"]}
         self.assertEqual(paths["a.jsonl"]["lines"], 2)
         self.assertIsNone(paths["sub/b.bin"]["lines"])
-        self.assertEqual(len(paths["a.jsonl"]["sha256"]), 64)
+        self.assertEqual(paths["a.jsonl"]["sha256"], sha_a)
+        self.assertEqual(paths["a.jsonl"]["blob"], sha_a)
+        self.assertEqual(manifest["version"], ds.MANIFEST_VERSION)
+        self.assertEqual(manifest["sync"]["uploaded_files"], 2)
         # latest.json 已发布且指向该快照
         latest = json.loads(self.fake.files["fake:data/latest.json"])
         self.assertEqual(latest["snapshot"], out["snapshot"])
         self.assertEqual(latest["manifest_sha256"], ds.manifest_sha256(manifest))
-        # 临时发布对象不应残留
         self.assertNotIn("fake:data/.latest.json.tmp-20261126T000000Z-abc123", self.fake.files)
 
     def test_manifest_sha_is_canonical(self):
@@ -160,16 +214,12 @@ class SnapshotTest(unittest.TestCase):
         self.assertIsNone(ds.read_latest(self.rc, self.data_remote))
 
     def test_gc_keeps_recent_and_protects_latest(self):
-        # 造 10 个快照目录
         for i in range(10):
             stamp = f"20261126T0000{i:02d}Z-aaaaaa"
             self.fake.files[f"fake:data/snapshots/{stamp}/manifest.json"] = b"{}"
-            self.fake._remember_dirs(f"fake:data/snapshots/{stamp}/manifest.json")
-        # latest 指向最老那个（异常情形）：GC 也不能删它
         ds.publish_latest(self.rc, self.data_remote, "20261126T000000Z-aaaaaa", "deadbeef")
         removed = ds.gc_snapshots(self.rc, self.data_remote, keep=7)
         remaining = ds.list_snapshots(self.rc, self.data_remote)
-        # 保留最近 7 个 + 被 latest 保护的最老那个 = 8；只删了 2 个
         self.assertEqual(len(remaining), 8)
         self.assertIn("20261126T000000Z-aaaaaa", remaining, "绝不能删 latest 指向的快照")
         self.assertEqual(len(removed), 2)
@@ -180,6 +230,22 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(sizes["total"], 15 * 1024**3)
         self.assertFalse(ds.quota_needs_object_storage(sizes))
         self.assertTrue(ds.quota_needs_object_storage({"used": 6 * 1024**3}))
+
+    def test_scan_dir_excludes_logs_and_git(self):
+        src = self._make_src()
+        (src / "app.log").write_text("noise\n")
+        (src / "logs").mkdir()
+        (src / "logs" / "run.jsonl").write_text("{}\n")
+        (src / ".git").mkdir()
+        (src / ".git" / "HEAD").write_text("ref\n")
+        entries = ds.scan_dir(src)
+        paths = {e["path"] for e in entries}
+        self.assertEqual(paths, {"a.jsonl", "sub/b.bin"})
+
+    def test_scan_dir_include_filter(self):
+        src = self._make_src()
+        entries = ds.scan_dir(src, includes=["*.jsonl"])
+        self.assertEqual({e["path"] for e in entries}, {"a.jsonl"})
 
 
 class SyncOnceTest(unittest.TestCase):
@@ -204,6 +270,7 @@ class SyncOnceTest(unittest.TestCase):
         self.config.write_text("[fake]\ntype = drive\n")
         os.chmod(self.config, 0o600)
         self.state_file = self.base / "drive-sync.json"
+        self.cache_file = self.base / "index.json"
         self.v = cred.Vault.init(self.vault_path, self.key_path)
         self.v.put("colab/account/a", {"token": "t"})
         self.fake = FakeRclone()
@@ -224,6 +291,7 @@ class SyncOnceTest(unittest.TestCase):
         kw.setdefault("rclone_bin", "rclone")
         kw.setdefault("runner", self.fake)
         kw.setdefault("state_path", self.state_file)
+        kw.setdefault("cache_path", self.cache_file)
         return ds.sync_once(trigger=trigger, **kw)
 
     def test_sync_ok_records_state(self):
@@ -243,10 +311,8 @@ class SyncOnceTest(unittest.TestCase):
         self.assertEqual(state["consecutive_failures"], 1)
         self.assertGreater(state["next_retry_at"], 0)
         self.assertTrue(state["last_error"])
-        # T1 在退避窗口内直接跳过
         out2 = self._sync(trigger="t1")
         self.assertEqual(out2["result"]["status"], "backoff")
-        # T5 手动不受退避阻挡（能真正重试）
         self.fake.fail = False
         out3 = self._sync(trigger="t5")
         self.assertEqual(out3["result"]["status"], "ok")
@@ -260,6 +326,7 @@ class SyncOnceTest(unittest.TestCase):
         self.assertEqual(out["result"]["status"], "ok")
         state = json.loads(self.state_file.read_text())
         self.assertIsNotNone(state["latest_snapshot"])
+        self.assertEqual(state["data_sync"]["dir"], str(src.resolve()))
         latest = json.loads(self.fake.files["fake:data/latest.json"])
         self.assertEqual(latest["snapshot"], state["latest_snapshot"])
 

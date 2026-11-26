@@ -90,6 +90,20 @@ SETTINGS: list[tuple[str, str, str, str, str]] = [
     ),
     ("RCLONE_BIN", "str", "rclone", "rclone 可执行文件路径", "vault_backup"),
     (
+        "COLAB_LAB_DATA_DIR",
+        "path",
+        "（空：不同步业务数据）",
+        "Drive Phase 2 业务数据快照的本地源目录",
+        "drive_scheduler, admin_app",
+    ),
+    (
+        "COLAB_LAB_DATA_REMOTE",
+        "str",
+        "colab-lab-backup:data",
+        "业务数据快照的 rclone 远端根",
+        "drive_scheduler, admin_app",
+    ),
+    (
         "COLAB_LEASE_PROBE_INTERVAL_S",
         "float",
         "60.0",
@@ -119,6 +133,7 @@ DEFAULT_LOG_MAX_BYTES = 10 * 1024**2
 DEFAULT_LOG_BACKUPS = 10
 DEFAULT_LOG_LEVEL = "INFO"
 DEFAULT_BACKUP_REMOTE = "colab-lab-backup:vault"
+DEFAULT_DATA_REMOTE = "colab-lab-backup:data"
 
 
 def env_str(name: str, default: str | None = None) -> str | None:
@@ -222,6 +237,16 @@ def backup_remote() -> str:
 
 def rclone_bin() -> str:
     return env_str("RCLONE_BIN", "rclone") or "rclone"
+
+
+def data_dir() -> Path | None:
+    """业务数据快照源目录；未配置返回 None（T1/手动只跑 vault 备份）。"""
+    raw = env_str("COLAB_LAB_DATA_DIR")
+    return Path(raw).expanduser() if raw else None
+
+
+def data_remote() -> str:
+    return env_str("COLAB_LAB_DATA_REMOTE", DEFAULT_DATA_REMOTE) or DEFAULT_DATA_REMOTE
 
 
 def probe_interval_s() -> float:
