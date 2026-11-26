@@ -47,11 +47,7 @@ func init() {
 		AdapterPath: "/work/commandcode/node_modules/.bin/command-code",
 		// acp-remote 用 flag 解析，遇首个非 flag 即停；adapter 参数在 spec 里放在
 		// `--` 之后，这里只记传给 adapter 的部分：子命令 acp。
-		// --local-only 不可少：默认 CLI 会把请求发往自家云 api.commandcode.ai
-	// （POST /alpha/generate），拿网关 key 当云 token 直接 401；加了它才只走
-	// providers.json 里的 BYOK provider（gptload），不产生 Command Code 流量
-	//（等价 CMD_LOCAL_ONLY=1；见 `command-code --help`）。
-	ACPArgs: []string{"acp", "--local-only"},
+		ACPArgs: []string{"acp"},
 		Env:     map[string]string{},
 		ModelConfig: ModelSpec{
 			Kind:  ModelConfig,
