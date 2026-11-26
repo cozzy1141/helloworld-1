@@ -103,6 +103,10 @@ type agentDeps struct {
 	DisabledDir    string
 	TranscriptsDir string
 	BinariesDir    string
+	// OpsPath 是 dash 写入的意向队列（agent-ops.jsonl）。
+	OpsPath string
+	// StatusPath 是 reconcile/status 写回、dash 只读的运行态文件。
+	StatusPath string
 
 	// RemoteCheck 检查执行端上 adapter 是否存在。返回 exists / 描述 / 错误。
 	RemoteCheck func(ctx context.Context, adapter string) (bool, string, error)
@@ -153,6 +157,8 @@ func defaultAgentDeps() (*agentDeps, error) {
 		DisabledDir:    disabledDir,
 		TranscriptsDir: transcriptsDir,
 		BinariesDir:    binariesDir,
+		OpsPath:        agents.DefaultOpsPath(),
+		StatusPath:     agents.DefaultStatusPath(),
 		Poll:           5 * time.Second,
 	}
 	deps.RemoteCheck = defaultRemoteCheck("", "", deps.Now)
@@ -177,6 +183,22 @@ func (d *agentDeps) cachePath(id string) string {
 
 func (d *agentDeps) transcriptPath(id string) string {
 	return filepath.Join(d.TranscriptsDir, normalizeAgentID(id))
+}
+
+// opsPath 返回意向队列路径；测试只设 StateDir 时也能落到隔离目录。
+func (d *agentDeps) opsPath() string {
+	if d.OpsPath != "" {
+		return d.OpsPath
+	}
+	return filepath.Join(d.StateDir, "agent-ops.jsonl")
+}
+
+// statusPath 返回 dash 只读的运行态文件路径。
+func (d *agentDeps) statusPath() string {
+	if d.StatusPath != "" {
+		return d.StatusPath
+	}
+	return filepath.Join(d.StateDir, "agent-status.json")
 }
 
 // loadManifest 读取清单；不存在时返回空清单与 exists=false。
@@ -1040,8 +1062,22 @@ func agentStatus(ctx context.Context, deps *agentDeps, id string, opts agentOpti
 	return w.Flush()
 }
 
-// agentReconcile 只核对常驻 agent：spec 文件是事实来源，注册表缺失或不一致就重写。
+// agentReconcile 先消费 dash 写入的意向队列，再核对常驻 agent：
+// spec 文件是事实来源，注册表缺失或不一致就重写；最后把注册态写回 status 文件，
+// 让 dash 的 Agents 页不必直接调 codeg API 也能显示真实安装/加载状态。
 func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) error {
+	// 1) 消费队列。文件不存在时 ReadOps 返回空，视为无操作。
+	st, stErr := agents.LoadStatusFile(deps.statusPath())
+	if stErr != nil {
+		st = &agents.AgentStatusFile{}
+	}
+	problems := consumeAgentOps(ctx, deps, opts, st)
+	if err := agents.SaveStatusFile(deps.statusPath(), st); err != nil {
+		fmt.Fprintf(deps.Out, "写状态文件 %s 失败: %v\n", deps.statusPath(), err)
+		problems++
+	}
+
+	// 2) 原有常驻对账。
 	m, haveManifest, err := loadManifest(deps.ManifestPath)
 	if err != nil {
 		return err
@@ -1058,16 +1094,16 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 	if err != nil {
 		return fmt.Errorf("读取注册表失败: %w", err)
 	}
-	agents, err := deps.API.ListAgents(ctx)
+	agentList, err := deps.API.ListAgents(ctx)
 	if err != nil {
 		return fmt.Errorf("读取 agent 开关失败: %w", err)
 	}
 	enabled := map[string]bool{}
-	for _, a := range agents {
+	for _, a := range agentList {
 		enabled[a.AgentType] = a.Enabled
 	}
 
-	var problems int
+	residentErrs := map[string]string{}
 	for _, a := range m.Agents {
 		if !a.Resident {
 			continue
@@ -1078,6 +1114,7 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 		raw, info, specFile, serr := deps.readSpecOrRestore(&registered, isReg, id)
 		if serr != nil {
 			fmt.Fprintf(deps.Out, "%-16s ERROR %v\n", id, serr)
+			residentErrs[id] = serr.Error()
 			problems++
 			continue
 		}
@@ -1087,6 +1124,7 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 		case !isReg:
 			if err := deps.API.SaveCustomAgent(ctx, raw); err != nil {
 				fmt.Fprintf(deps.Out, "%-16s ERROR save: %v\n", id, err)
+				residentErrs[id] = "save: " + err.Error()
 				problems++
 				continue
 			}
@@ -1096,6 +1134,7 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 			if perr != nil || !gotInfo.SameRuntime(info) {
 				if err := deps.API.SaveCustomAgent(ctx, raw); err != nil {
 					fmt.Fprintf(deps.Out, "%-16s ERROR save: %v\n", id, err)
+					residentErrs[id] = "save: " + err.Error()
 					problems++
 					continue
 				}
@@ -1105,6 +1144,7 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 		if !enabled[normalizeAgentType(id)] {
 			if err := deps.API.SetAgentEnabled(ctx, normalizeAgentType(id), true); err != nil {
 				fmt.Fprintf(deps.Out, "%-16s ERROR enable: %v\n", id, err)
+				residentErrs[id] = "enable: " + err.Error()
 				problems++
 				continue
 			}
@@ -1118,18 +1158,21 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 		after, lerr := deps.API.ListCustomAgents(ctx)
 		if lerr != nil {
 			fmt.Fprintf(deps.Out, "%-16s ERROR verify: %v\n", id, lerr)
+			residentErrs[id] = "verify: " + lerr.Error()
 			problems++
 			continue
 		}
 		got, ok := findRegistered(after, id)
 		if !ok {
 			fmt.Fprintf(deps.Out, "%-16s ERROR 核对失败：save 后仍不在注册表\n", id)
+			residentErrs[id] = "核对失败：save 后仍不在注册表"
 			problems++
 			continue
 		}
 		gotInfo, perr := sched.SummarizeCustomAgentSpec(got.Spec)
 		if perr != nil || !gotInfo.SameRuntime(info) {
 			fmt.Fprintf(deps.Out, "%-16s ERROR 核对失败：sha/args 不一致\n", id)
+			residentErrs[id] = "核对失败：sha/args 不一致"
 			problems++
 			continue
 		}
@@ -1139,11 +1182,215 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 		fmt.Fprintf(deps.Out, "%-16s %-16s spec=%s sha=%s args=%d\n",
 			id, action, filepath.Base(specFile), shortSHA(info.SHA256), len(info.Args))
 	}
+
+	// 3) 用最新注册表刷新所有已知 agent 的注册态，dash 只读 status 文件。
+	if finalReg, ferr := deps.API.ListCustomAgents(ctx); ferr == nil {
+		for _, a := range m.Agents {
+			id := normalizeAgentID(a.RegistryID)
+			regState := agents.RegUnloaded
+			if _, ok := findRegistered(finalReg, id); ok {
+				regState = agents.RegLoaded
+			}
+			resident := a.Resident
+			errMsg, hasErr := residentErrs[id]
+			upsertAgentStatus(st, id, func(r *agents.AgentStatusRec) {
+				r.Registration = regState
+				if resident {
+					if hasErr {
+						r.Error = errMsg
+					} else {
+						r.Error = ""
+					}
+				}
+			})
+		}
+		for _, a := range finalReg {
+			upsertAgentStatus(st, normalizeAgentID(a.RegistryID), func(r *agents.AgentStatusRec) {
+				r.Registration = agents.RegLoaded
+			})
+		}
+	} else {
+		fmt.Fprintf(deps.Out, "刷新注册态失败: %v\n", ferr)
+		problems++
+	}
+	if err := agents.SaveStatusFile(deps.statusPath(), st); err != nil {
+		fmt.Fprintf(deps.Out, "写状态文件 %s 失败: %v\n", deps.statusPath(), err)
+		problems++
+	}
+
 	if problems > 0 {
 		return fmt.Errorf("reconcile 完成，%d 项失败", problems)
 	}
 	fmt.Fprintln(deps.Out, "reconcile 完成，常驻 agent 全部一致")
 	return nil
+}
+
+// consumeAgentOps 按文件顺序消费所有 pending op；跳过其他状态以实现幂等。
+// 返回失败条数（成功执行的 op 不影响 reconcile 的退出码）。
+func consumeAgentOps(ctx context.Context, deps *agentDeps, opts agentOptions, st *agents.AgentStatusFile) int {
+	path := deps.opsPath()
+	ops, err := agents.ReadOps(path, 0)
+	if err != nil {
+		fmt.Fprintf(deps.Out, "读取 op 队列失败: %v\n", err)
+		return 1
+	}
+	if len(ops) == 0 {
+		return 0
+	}
+	// ReadOps 返回新在前；执行要按入队顺序。
+	for i, j := 0, len(ops)-1; i < j; i, j = i+1, j-1 {
+		ops[i], ops[j] = ops[j], ops[i]
+	}
+
+	var problems int
+	for _, op := range ops {
+		if op.Status != agents.OpPending {
+			continue
+		}
+		id := normalizeAgentID(op.RegistryID)
+		found, err := agents.UpdateOpStatus(path, op.ID, agents.OpRunning, "", "")
+		if err != nil {
+			fmt.Fprintf(deps.Out, "%-16s op %s 标记 running 失败: %v\n", id, op.ID, err)
+			problems++
+			continue
+		}
+		if !found {
+			// 队列被重写/该条已消失：跳过，保持幂等。
+			continue
+		}
+
+		result, runErr := executeAgentOp(ctx, deps, opts, op)
+		if runErr != nil {
+			if _, uerr := agents.UpdateOpStatus(path, op.ID, agents.OpFailed, "", runErr.Error()); uerr != nil {
+				fmt.Fprintf(deps.Out, "%-16s op %s 写回 failed 失败: %v\n", id, op.ID, uerr)
+			}
+			fmt.Fprintf(deps.Out, "%-16s op %s %s FAILED: %v\n", id, op.ID, op.Kind, runErr)
+			upsertAgentStatus(st, id, func(r *agents.AgentStatusRec) { r.Error = runErr.Error() })
+			problems++
+			continue
+		}
+		if _, uerr := agents.UpdateOpStatus(path, op.ID, agents.OpDone, result, ""); uerr != nil {
+			fmt.Fprintf(deps.Out, "%-16s op %s 写回 done 失败: %v\n", id, op.ID, uerr)
+			problems++
+		}
+		regState := ""
+		switch op.Kind {
+		case agents.OpCreate, agents.OpLoad:
+			regState = agents.RegLoaded
+		case agents.OpUnload, agents.OpPurge:
+			regState = agents.RegUnloaded
+		}
+		upsertAgentStatus(st, id, func(r *agents.AgentStatusRec) {
+			if regState != "" {
+				r.Registration = regState
+			}
+			r.Error = ""
+		})
+		fmt.Fprintf(deps.Out, "%-16s op %s %s done %s\n", id, op.ID, op.Kind, result)
+	}
+	return problems
+}
+
+// executeAgentOp 把一条 op 分派到既有实现；不另写安装/注册/卸载逻辑。
+func executeAgentOp(ctx context.Context, deps *agentDeps, opts agentOptions, op agents.Op) (string, error) {
+	id := normalizeAgentID(op.RegistryID)
+	switch op.Kind {
+	case agents.OpCreate:
+		return runCreateOp(ctx, deps, op)
+	case agents.OpLoad:
+		if err := agentLoad(ctx, deps, id, opts); err != nil {
+			return "", err
+		}
+		return "loaded", nil
+	case agents.OpUnload:
+		o := opts
+		o.Drain = boolArg(op.Args, "drain")
+		o.Purge = boolArg(op.Args, "purge")
+		o.PurgeRemote = boolArg(op.Args, "purge_remote") || boolArg(op.Args, "purge-remote")
+		if err := agentUnload(ctx, deps, id, o); err != nil {
+			return "", err
+		}
+		return "unloaded", nil
+	case agents.OpPurge:
+		o := opts
+		o.Drain = boolArg(op.Args, "drain")
+		o.Purge = true // unload + 清本地缓存/远端产物
+		if err := agentUnload(ctx, deps, id, o); err != nil {
+			return "", err
+		}
+		return "purged", nil
+	case agents.OpResident:
+		want, ok := op.Args["resident"].(bool)
+		if !ok {
+			return "", fmt.Errorf("resident 操作需要 args.resident=true/false")
+		}
+		if err := deps.setResident(id, want); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("resident=%v", want), nil
+	default:
+		return "", fmt.Errorf("未知操作类型 %q", op.Kind)
+	}
+}
+
+// runCreateOp 走与 CLI 相同的自动创建流水线，并把 manifest 指向当前 deps。
+func runCreateOp(ctx context.Context, deps *agentDeps, op agents.Op) (string, error) {
+	resident, _ := op.Args["resident"].(bool)
+	opts := agents.CreateOptions{
+		Resident:     resident,
+		ManifestPath: deps.ManifestPath,
+		Logf:         func(format string, a ...any) { fmt.Fprintf(deps.Out, "  "+format+"\n", a...) },
+	}
+	// API key 可以由 op 显式提供（测试/排障），否则走既有的 env/文件解析。
+	if key, ok := op.Args["api_key"].(string); ok {
+		opts.AuthKey = key
+	}
+	res, err := runAgentCreate(ctx, normalizeAgentID(op.RegistryID), opts)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("adapter=%s spec=%s registered=%v", res.Installed, res.SpecPath, res.Registered), nil
+}
+
+// setResident 只改 manifest 的 resident 字段，保留 adapter/pin/note 等其他列。
+func (d *agentDeps) setResident(id string, want bool) error {
+	mf, err := agents.LoadManifest(d.ManifestPath)
+	if err != nil {
+		return err
+	}
+	entry, ok := mf.Get(id)
+	if !ok {
+		entry = agents.ManifestAgent{RegistryID: id}
+		if _, info, serr := readSpec(d.specPath(id)); serr == nil {
+			entry.Adapter = info.Adapter
+		}
+	}
+	entry.Resident = want
+	mf.Upsert(entry)
+	return agents.SaveManifest(d.ManifestPath, mf)
+}
+
+// upsertAgentStatus 按 registry id 合并一条状态记录，保留未涉及的字段。
+func upsertAgentStatus(st *agents.AgentStatusFile, id string, mutate func(*agents.AgentStatusRec)) {
+	id = normalizeAgentID(id)
+	for i := range st.Agents {
+		if normalizeAgentID(st.Agents[i].RegistryID) == id {
+			mutate(&st.Agents[i])
+			return
+		}
+	}
+	rec := agents.AgentStatusRec{RegistryID: id}
+	mutate(&rec)
+	st.Agents = append(st.Agents, rec)
+}
+
+// boolArg 读取 op.Args 里的布尔参数，缺失或类型不对都按 false。
+func boolArg(args map[string]any, key string) bool {
+	if args == nil {
+		return false
+	}
+	v, ok := args[key].(bool)
+	return ok && v
 }
 
 // readSpecOrRestore 读常驻 agent 的 spec；文件缺失时用注册表里的 spec 反写回文件。
@@ -1276,19 +1523,8 @@ func cmdAgentCreate(args []string) {
 		Logf:         func(format string, a ...any) { fmt.Printf("  "+format+"\n", a...) },
 	}
 
-	// 注册后端：dry-run / skip-register 不需要 codeg；需要时再发现（发现不了就报错）。
-	if !*dryRun && !*skipRegister {
-		reg, err := agents.DiscoverCodeg("/proc")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "无法连接本地 codeg API（:3080 服务 token）：%v\n", err)
-			fmt.Fprintln(os.Stderr, "提示：注册步骤需要 codeg-server 在本机运行；离线只想验证到 spec 可用 -skip-register。")
-			os.Exit(1)
-		}
-		opts.Registrar = reg
-	}
-
 	fmt.Printf("bridge agent create %s\n", id)
-	res, err := agents.Create(ctx, id, opts)
+	res, err := runAgentCreate(ctx, id, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\n创建失败: %v\n", err)
 		os.Exit(1)
@@ -1314,4 +1550,21 @@ func cmdAgentCreate(args []string) {
 	if res.Manifest != "" {
 		fmt.Printf("  manifest  : %s\n", res.Manifest)
 	}
+}
+
+// runAgentCreate 是 CLI 与 reconcile 共用的创建入口：补上注册后端后跑完整流水线。
+// 复用 agents.Create，绝不另写一套安装/注册逻辑。
+func runAgentCreate(ctx context.Context, id string, opts agents.CreateOptions) (agents.CreateResult, error) {
+	if _, err := agents.MustGet(id); err != nil {
+		return agents.CreateResult{}, err
+	}
+	// 注册后端：dry-run / skip-register 不需要 codeg；需要时再发现（发现不了就报错）。
+	if !opts.DryRun && !opts.SkipRegister && opts.Registrar == nil {
+		reg, err := agents.DiscoverCodeg("/proc")
+		if err != nil {
+			return agents.CreateResult{}, fmt.Errorf("无法连接本地 codeg API（:3080 服务 token）：%w；提示：注册步骤需要 codeg-server 在本机运行，离线只想验证到 spec 可用 -skip-register", err)
+		}
+		opts.Registrar = reg
+	}
+	return agents.Create(ctx, id, opts)
 }

@@ -788,3 +788,183 @@ func containsStr(s, sub string) bool {
 	}
 	return false
 }
+
+// ---------------- agent-ops 消费 ----------------
+
+// queueOp 往 deps 的意向队列写一条 op。
+func queueOp(t *testing.T, deps *agentDeps, op agents.Op) agents.Op {
+	t.Helper()
+	got, err := agents.AppendOp(deps.opsPath(), op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// opByID 从队列里取一条 op（队列新在前，顺序无关）。
+func opByID(t *testing.T, deps *agentDeps, id string) agents.Op {
+	t.Helper()
+	ops, err := agents.ReadOps(deps.opsPath(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range ops {
+		if op.ID == id {
+			return op
+		}
+	}
+	t.Fatalf("队列里找不到 op %s", id)
+	return agents.Op{}
+}
+
+func statusRec(t *testing.T, deps *agentDeps, id string) agents.AgentStatusRec {
+	t.Helper()
+	st, err := agents.LoadStatusFile(deps.statusPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range st.Agents {
+		if normalizeAgentID(r.RegistryID) == id {
+			return r
+		}
+	}
+	t.Fatalf("状态文件里找不到 %s: %+v", id, st.Agents)
+	return agents.AgentStatusRec{}
+}
+
+func TestAgentReconcileConsumesLoadOp(t *testing.T) {
+	deps := newTestDeps(t)
+	writeSpecFile(t, deps, "TEST-load-op", shaA, []string{"-adapter", "/work/test"})
+	if err := writeManifest(deps.ManifestPath, remoteAgentManifest{Agents: []remoteAgentEntry{
+		{RegistryID: "TEST-load-op", Resident: false, Adapter: "/work/test"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	api := deps.API.(*fakeAgentAPI)
+	api.agents = []sched.CodegAgent{{AgentType: "custom:TEST-load-op", Enabled: true}}
+
+	op := queueOp(t, deps, agents.Op{Kind: agents.OpLoad, RegistryID: "TEST-load-op", Actor: "tester"})
+
+	if err := agentReconcile(context.Background(), deps, baseOpts()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(api.registered) != 1 || api.registered[0].RegistryID != "TEST-load-op" {
+		t.Fatalf("load op 应真正注册: %+v", api.registered)
+	}
+	got := opByID(t, deps, op.ID)
+	if got.Status != agents.OpDone || got.Result != "loaded" || got.UpdatedAt == 0 {
+		t.Fatalf("op 应写回 done: %+v", got)
+	}
+	if rec := statusRec(t, deps, "TEST-load-op"); rec.Registration != agents.RegLoaded {
+		t.Fatalf("状态文件应写回 loaded: %+v", rec)
+	}
+
+	// 第二次 reconcile：done 的 op 不再执行（幂等）。
+	saves := len(api.saves)
+	if err := agentReconcile(context.Background(), deps, baseOpts()); err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	if len(api.saves) != saves {
+		t.Fatalf("done 的 op 不应再执行（save 次数 %d -> %d）", saves, len(api.saves))
+	}
+}
+
+func TestAgentReconcileUnloadOpBlockedByLiveSession(t *testing.T) {
+	deps := newTestDeps(t)
+	writeSpecFile(t, deps, "TEST-unload-live", shaA, []string{"-adapter", "/work/live"})
+	if err := writeManifest(deps.ManifestPath, remoteAgentManifest{Agents: []remoteAgentEntry{
+		{RegistryID: "TEST-unload-live", Resident: false, Adapter: "/work/live"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	api := deps.API.(*fakeAgentAPI)
+	api.registered = []sched.CodegCustomAgent{{
+		RegistryID: "TEST-unload-live", AgentType: "custom:TEST-unload-live",
+		Spec: mustSpecJSON(t, "TEST-unload-live", shaA, []string{"-adapter", "/work/live"}),
+	}}
+	api.conns = []sched.CodegConnection{{
+		ID: "sess-live-1", AgentType: "custom:TEST-unload-live", Status: "prompting",
+	}}
+
+	op := queueOp(t, deps, agents.Op{Kind: agents.OpUnload, RegistryID: "TEST-unload-live"})
+
+	err := agentReconcile(context.Background(), deps, baseOpts())
+	if err == nil {
+		t.Fatal("活会话挡住 unload 时 reconcile 应报失败")
+	}
+	got := opByID(t, deps, op.ID)
+	if got.Status != agents.OpFailed || !strings.Contains(got.Error, "活会话") {
+		t.Fatalf("unload op 应 failed 且说明活会话: %+v", got)
+	}
+	if api.deleteCount() != 0 {
+		t.Fatal("被活会话挡住时绝不能 delete")
+	}
+	if len(api.registered) != 1 {
+		t.Fatal("注册项应保持不变")
+	}
+	if rec := statusRec(t, deps, "TEST-unload-live"); rec.Error == "" {
+		t.Fatalf("状态文件应记录失败原因: %+v", rec)
+	}
+}
+
+func TestAgentReconcileResidentOpUpdatesManifest(t *testing.T) {
+	deps := newTestDeps(t)
+	writeSpecFile(t, deps, "TEST-resident", shaA, []string{"-adapter", "/work/res"})
+	if err := writeManifest(deps.ManifestPath, remoteAgentManifest{Agents: []remoteAgentEntry{
+		{RegistryID: "TEST-resident", Resident: false, Adapter: "/work/res"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	op := queueOp(t, deps, agents.Op{
+		Kind: agents.OpResident, RegistryID: "TEST-resident",
+		Args: map[string]any{"resident": true},
+	})
+	if err := agentReconcile(context.Background(), deps, baseOpts()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got := opByID(t, deps, op.ID)
+	if got.Status != agents.OpDone || got.Result != "resident=true" {
+		t.Fatalf("resident op 应 done: %+v", got)
+	}
+	mf, err := agents.LoadManifest(deps.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := mf.Get("TEST-resident")
+	if !ok || !entry.Resident || entry.Adapter != "/work/res" {
+		t.Fatalf("manifest 应保留 adapter 并置 resident: %+v ok=%v", entry, ok)
+	}
+}
+
+func TestAgentReconcileSkipsNonPendingOps(t *testing.T) {
+	deps := newTestDeps(t)
+	if err := writeManifest(deps.ManifestPath, remoteAgentManifest{Agents: []remoteAgentEntry{
+		{RegistryID: "TEST-done", Resident: false},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	api := deps.API.(*fakeAgentAPI)
+	queueOp(t, deps, agents.Op{Kind: agents.OpUnload, RegistryID: "TEST-done", Status: agents.OpDone})
+
+	if err := agentReconcile(context.Background(), deps, baseOpts()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(api.ops) != 0 {
+		t.Fatalf("非 pending 的 op 不应执行: %v", api.ops)
+	}
+}
+
+func TestAgentReconcileMissingOpsFileIsNoop(t *testing.T) {
+	deps := newTestDeps(t)
+	writeSpecFile(t, deps, "pi-remote", shaA, []string{"-adapter", "/work/pi"})
+	if err := writeManifest(deps.ManifestPath, remoteAgentManifest{Agents: []remoteAgentEntry{
+		{RegistryID: "pi-remote", Resident: true, Adapter: "/work/pi"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	api := deps.API.(*fakeAgentAPI)
+	api.agents = []sched.CodegAgent{{AgentType: "custom:pi-remote", Enabled: true}}
+	if err := agentReconcile(context.Background(), deps, baseOpts()); err != nil {
+		t.Fatalf("没有队列文件时 reconcile 不应报错: %v", err)
+	}
+}
