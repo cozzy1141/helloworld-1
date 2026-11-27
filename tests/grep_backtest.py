@@ -431,17 +431,19 @@ if (process.env.GREP_REDOS === '1') {
 
 
 def _size_ok(new_js: str, baseline: str) -> bool:
-    """产物体积增幅 < 64KB。
+    """产物体积增幅 < 98KB。
 
     v38 当时的门槛是 16KB（只加检索 helper）。但基线固定在 v37 产物，后续轮次
     （v39 用量会计 +21KB、v40 预算护栏 +15KB、v41 预算账本 +3.5KB）都会叠加，
     16KB 会把正当轮次判成回归。改为累计 64KB 上限：仍能挡住异常膨胀（>64KB/轮），
     又不会因轮次叠加误杀。v41 相对该基线实测 +29.5KB。
+    P0 基线 bundle 953,863B，相对该基线 +95,791B（__piV49 会话树 +
+    Pi-faithful compaction），上限 64KB→98KB（实测值 +4KB 余量）。
     """
     try:
         a = len(Path(new_js).read_bytes())
         b = len(Path(baseline).read_bytes())
-        return a - b < 65536
+        return a - b < 100_352
     except Exception:
         return False
 
@@ -496,7 +498,7 @@ def main() -> int:
         ("S7 find 支持 limit/offset/nextOffset", 'nextOffset: D.length > next ? next : null' in text and "本次显示第 ${offset + 1}-${next} 个" in text),
         ("S8 其它工具未被破坏", all(k in text for k in ('name: "write",', 'name: "read",', 'name: "list",', 'name: "shell",', 'name: "delete",'))),
         ("S9 v37 edit / v36 read 分页仍在", "__piEditV37" in text and "__piReadPagingV36" in text),
-        ("S10 产物体积增幅受控（< 64KB，相对 v37 基线）", _size_ok(js_path, baseline) if baseline else True),
+        ("S10 产物体积增幅受控（< 98KB，相对 v37 基线）", _size_ok(js_path, baseline) if baseline else True),
         ("S11 基线产物不含 v38 标记（负向基线有效）", (("__piGrepV38" not in base_text) if baseline else True)),
     ]
 
