@@ -10,6 +10,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/dispatch"
 	"github.com/stickland1101/bridge/internal/tasklog"
 )
 
@@ -115,12 +116,17 @@ func writeTaskDetail(w io.Writer, r tasklog.Record) {
 		{"exit_code", optInt(r.ExitCode)}, {"error_code", r.ErrorCode},
 		{"error", r.Error}, {"stderr_tail", r.StderrTail}, {"remote_pid", optInt(r.RemotePID)},
 		{"peak_rss_mb", optInt64(r.PeakRSSMB)}, {"fallback_from", r.FallbackFrom},
+		// A-v1 收据复用相位：Phase receipt-reuse 时这两行说明复用了哪份完成。
+		{"dispatch_id", r.DispatchID}, {"receipt_id", r.ReceiptID},
 	}
 	for _, row := range rows {
 		if strings.TrimSpace(row[1]) == "" || row[1] == "-" {
 			continue
 		}
 		fmt.Fprintf(w, "%-18s %s\n", row[0], row[1])
+	}
+	if r.Phase == "receipt-reuse" {
+		fmt.Fprintln(w, "收据复用：本次运行未启动 agent，直接复用了已有完成收据。")
 	}
 }
 
@@ -183,4 +189,109 @@ func firstNonEmptyStr(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// dispatchStatus 是 bridge dispatch show 的展示结构。
+type dispatchStatus struct {
+	DispatchID   string            `json:"dispatch_id"`
+	ExecutionRef string            `json:"execution_ref"`
+	Status       string            `json:"status"` // completed | running | abandoned | ended-no-receipt | unknown
+	Receipt      *dispatch.Receipt `json:"receipt,omitempty"`
+	Events       []dispatch.Event  `json:"events"`
+}
+
+// dispatchState 由 ledger 事件 + 收据判定 dispatch 状态。
+// 终结只认 receipt/abandoned 行；started 之后出现 turn_end 且无收据
+// 说明会话已结束但未完成（rejected/error），不是 running。
+func dispatchState(events []dispatch.Event, rcpt *dispatch.Receipt) string {
+	if rcpt != nil {
+		return "completed"
+	}
+	for _, e := range events {
+		if e.Kind == dispatch.KindAbandoned {
+			return "abandoned"
+		}
+	}
+	lastStarted := -1
+	for i, e := range events {
+		if e.Kind == dispatch.KindStarted {
+			lastStarted = i
+		}
+	}
+	if lastStarted < 0 {
+		if len(events) > 0 {
+			return "ended-no-receipt"
+		}
+		return "unknown"
+	}
+	for _, e := range events[lastStarted+1:] {
+		if e.Kind == dispatch.KindTurnEnd {
+			return "ended-no-receipt"
+		}
+	}
+	return "running"
+}
+
+// cmdDispatch 读 ledger + 收据，纯展示，不写任何东西。
+//
+//	bridge dispatch show <dispatch_id> [-json] [-ledger PATH] [-receipts PATH]
+func cmdDispatch(args []string) {
+	fs := flag.NewFlagSet("dispatch", flag.ExitOnError)
+	ledgerPath := fs.String("ledger", dispatch.DefaultLedgerPath(), "派发 ledger JSONL")
+	receiptsPath := fs.String("receipts", dispatch.DefaultReceiptsPath(), "收据 JSONL")
+	jsonOut := fs.Bool("json", false, "输出 JSON")
+	flagArgs, rest := splitFlags(args, "json")
+	fs.Parse(flagArgs)
+	if len(rest) == 0 || rest[0] != "show" {
+		fmt.Fprintln(os.Stderr, "用法: bridge dispatch show <dispatch_id> [-json]")
+		os.Exit(2)
+	}
+	if len(rest) < 2 {
+		fmt.Fprintln(os.Stderr, "用法: bridge dispatch show <dispatch_id> [-json]")
+		os.Exit(2)
+	}
+	id := dispatch.CleanDispatchID(rest[1])
+	if id == "" {
+		fmt.Fprintf(os.Stderr, "dispatch_id 不合法: %q\n", rest[1])
+		os.Exit(2)
+	}
+	events, err := dispatch.ReadEvents(*ledgerPath, id)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bridge dispatch: %v\n", err)
+		os.Exit(1)
+	}
+	rcpt, _ := dispatch.LookupReceipt(*receiptsPath, id)
+	st := dispatchStatus{
+		DispatchID: id, ExecutionRef: dispatch.ExecutionRef(id),
+		Status: dispatchState(events, rcpt), Receipt: rcpt, Events: events,
+	}
+	if *jsonOut {
+		writeJSON(os.Stdout, st)
+		return
+	}
+	if st.Status == "unknown" {
+		fmt.Fprintf(os.Stderr, "没有 dispatch_id=%s 的派发记录\n", id)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stdout, "dispatch_id    %s\n", st.DispatchID)
+	fmt.Fprintf(os.Stdout, "execution_ref  %s\n", st.ExecutionRef)
+	fmt.Fprintf(os.Stdout, "status         %s\n", st.Status)
+	if rcpt != nil {
+		fmt.Fprintf(os.Stdout, "receipt_id     %s\n", rcpt.ReceiptID)
+		fmt.Fprintf(os.Stdout, "receipt_turn   %d\n", rcpt.Turn)
+		fmt.Fprintf(os.Stdout, "receipt_lines  %d\n", rcpt.TranscriptLines)
+		fmt.Fprintf(os.Stdout, "transcript     %s\n", rcpt.TranscriptPath)
+		fmt.Fprintf(os.Stdout, "completed_at   %s\n", fmtTaskTime(rcpt.CompletedAtMS))
+	}
+	if len(events) == 0 {
+		fmt.Fprintln(os.Stdout, "暂无 ledger 事件")
+		return
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "SEQ\tTIME\tKIND\tTRACE\tATTEMPT\tDETAIL")
+	for _, e := range events {
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n",
+			e.Seq, fmtTaskTime(e.TsMS), e.Kind, e.Trace, optInt(e.Attempt), trimTaskText(e.Detail, 80))
+	}
+	_ = tw.Flush()
 }

@@ -39,6 +39,7 @@ import (
 	"github.com/stickland1101/bridge/internal/agents"
 	"github.com/stickland1101/bridge/internal/artifact"
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/dispatch"
 	"github.com/stickland1101/bridge/internal/mcpbridge"
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/pathrewrite"
@@ -46,6 +47,7 @@ import (
 	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/procsample"
 	"github.com/stickland1101/bridge/internal/procutil"
+	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
@@ -584,6 +586,387 @@ func parseSessionNew(raw []byte) (mode, sid, cwd string, ok bool) {
 	return msg.Params.Mode, msg.Params.SessionID, msg.Params.Cwd, true
 }
 
+// dispatchTokenRe 是 claim 绑定 token 的格式：8–32 位字母数字。
+var dispatchTokenRe = regexp.MustCompile(`^[A-Za-z0-9]{8,32}$`)
+
+// extractDispatchMarker 从 prompt 文本首行取 dispatch 标记；没有时返回 "",""。
+// 标记形如 [dispatch:<id>] 或 [dispatch:<id>:<token>]。id 本身可含冒号，
+// 所以 token 按最后一个冒号切分：后缀是 8–32 位 alnum 且前缀是合法
+// dispatch_id 时才认 token，否则整段都是 id。
+func extractDispatchMarker(text string) (id, token string) {
+	first := strings.TrimSpace(text)
+	if i := strings.IndexByte(first, '\n'); i >= 0 {
+		first = first[:i]
+	}
+	first = strings.TrimSpace(first)
+	if !strings.HasPrefix(first, "[dispatch:") {
+		return "", ""
+	}
+	end := strings.IndexByte(first, ']')
+	if end < 0 {
+		return "", ""
+	}
+	inner := first[len("[dispatch:"):end]
+	if inner == "" {
+		return "", ""
+	}
+	if i := strings.LastIndexByte(inner, ':'); i >= 0 {
+		if head, tail := inner[:i], inner[i+1:]; dispatchTokenRe.MatchString(tail) && dispatch.CleanDispatchID(head) != "" {
+			return head, tail
+		}
+	}
+	if dispatch.CleanDispatchID(inner) == "" {
+		return "", ""
+	}
+	return inner, ""
+}
+
+// parseSessionPrompt 从一行原始 ACP JSON 里提取 session/prompt 的文本
+// （全部 text 块拼接）。不是 session/prompt 时返回 false。
+func parseSessionPrompt(raw []byte) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", false
+	}
+	var msg struct {
+		Method string `json:"method"`
+		Params *struct {
+			Prompt []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"prompt"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(trimmed, &msg); err != nil || msg.Method != "session/prompt" || msg.Params == nil {
+		return "", false
+	}
+	var b strings.Builder
+	for _, blk := range msg.Params.Prompt {
+		if blk.Type == "text" {
+			b.WriteString(blk.Text)
+		}
+	}
+	return b.String(), true
+}
+
+// findTranscript 按 external_id 在全部 agent 的 transcript 目录里找文件
+// （acp-remote 不知道 codeg 注册表 id，只能 glob 匹配；返回排序后的第一个）。
+func findTranscript(externalID string) string {
+	if externalID == "" {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	matches, _ := filepath.Glob(filepath.Join(home, ".local", "share", "codeg", "acp-transcripts", "*", externalID+".jsonl"))
+	if len(matches) == 0 {
+		return ""
+	}
+	return matches[0]
+}
+
+// gitHead 取工作区当前 HEAD（best-effort，失败返回 ""，5s 超时）。
+func gitHead(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// checkStartupDispatch 是 runAcp 启动时（preflight 之前）的显式
+// dispatch_id 检查：只在 BRIDGE_DISPATCH_ID 设置时才有事可做。
+// 返回 (done, code)：done=true 表示 runAcp 应立即以 code 退出。
+//   - 已完成有收据 → 复用收据退出（exit 0，不启动 agent，
+//     tasks.jsonl 记 Phase receipt-reuse）；
+//   - 已 claim 未完成 → 拒绝新派发（exit 2 + 文案 + ledger duplicate 行）；
+//   - 其余（无 claim、无收据、收据不可复用）→ 返回 false，继续正常流程。
+//
+// ledger/receipts 读失败时 fail-open：只记日志、不拦截派发。
+func checkStartupDispatch(cfg *acpConfig, dispID string, verbose bool) (bool, int) {
+	logf := func(format string, args ...any) {
+		if verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s "+format+"\n", append([]any{cfg.trace}, args...)...)
+		}
+	}
+	// 1. 收据复用。
+	if rcpt, err := dispatch.LookupReceipt(dispatch.DefaultReceiptsPath(), dispID); err == nil && rcpt != nil {
+		info, ierr := dispatch.InspectTranscript(rcpt.TranscriptPath)
+		if ierr == nil {
+			_, reuseStatus := dispatch.FindReusableReceipt(dispatch.DefaultReceiptsPath(), dispID, info)
+			if reuseStatus == "ok" {
+				rec := tasklog.Record{
+					Phase: "receipt-reuse", Trace: cfg.trace, Kind: "acp",
+					Agent: cfg.agent, Cwd: cfg.remoteCwd,
+					StartedAt: tasklog.NowMS(), EndedAt: tasklog.NowMS(),
+					ExitCode: 0, DispatchID: rcpt.DispatchID, ReceiptID: rcpt.ReceiptID,
+				}
+				if cfg.tasksPath != "" {
+					_ = tasklog.Append(cfg.tasksPath, rec)
+				}
+				fmt.Fprintf(os.Stderr, "acp-remote: 收据复用 dispatch_id=%s receipt_id=%s turn=%d（不启动 agent，trace=%s）\n",
+					rcpt.DispatchID, rcpt.ReceiptID, rcpt.Turn, cfg.trace)
+				return true, 0
+			}
+			logf("DISPATCH-RECEIPT-%s dispatch=%s（判未知，走正常派发）", reuseStatus, dispID)
+		}
+	}
+	// 2. 未终结的 claim → 拒绝。
+	st, err := dispatch.UnfinishedStarted(dispatch.DefaultLedgerPath(), dispID)
+	if err != nil {
+		logf("DISPATCH-STARTUP-CHECK-ERR dispatch=%s err=%v（fail-open，继续派发）", dispID, err)
+		return false, 0
+	}
+	if st != nil {
+		_, _ = dispatch.AppendEvent(dispatch.DefaultLedgerPath(), dispatch.Event{
+			DispatchID: dispID, Kind: dispatch.KindDuplicate, Trace: cfg.trace,
+			Agent: cfg.agent, WorkingDir: cfg.remoteCwd,
+			Detail: fmt.Sprintf("已有进行中的派发 dispatch_id=%s trace=%s seq=%d", st.DispatchID, st.Trace, st.Seq),
+		})
+		fmt.Fprintf(os.Stderr, "acp-remote: 拒绝派发：该任务已有进行中的派发 dispatch_id=%s trace=%s（trace=%s）\n",
+			dispID, st.Trace, cfg.trace)
+		return true, 2
+	}
+	return false, 0
+}
+
+// reusableReceipt 查某 dispatch 的收据是否可复用（调用方须已确认 dispatchID 非空）。
+// 返回 (receipt, status)：status 见 dispatch.FindReusableReceipt。
+func (r *acpRunner) reusableReceipt(dispID string) (*dispatch.Receipt, string) {
+	rcpt, err := dispatch.LookupReceipt(dispatch.DefaultReceiptsPath(), dispID)
+	if err != nil || rcpt == nil {
+		return nil, "none"
+	}
+	info, err := dispatch.InspectTranscript(rcpt.TranscriptPath)
+	if err != nil {
+		return nil, "unverifiable"
+	}
+	rcpt2, status := dispatch.FindReusableReceipt(dispatch.DefaultReceiptsPath(), dispID, info)
+	return rcpt2, status
+}
+
+// welcomeDetailLocked 返回已存 Welcome 的摘要（调用方须持 dispatchMu）。
+func (r *acpRunner) welcomeDetailLocked() string {
+	if r.welcome == nil {
+		return ""
+	}
+	return fmt.Sprintf("welcome stdin_off=%d resumed=%v head=%d", r.welcome.StdinOff, r.welcome.Resumed, r.welcome.Head)
+}
+
+// checkDispatchFirstPrompt 在首个 session/prompt 到达时做 dispatch 检查。
+// 调用时首个 prompt 还在 stdin 分帧回调里、尚未追加进 Input：
+// 拒绝/复用时直接 os.Exit，prompt 永不送达 agent，也就不会产生重复工作。
+// 只做一次（dispatchChecked guard）；ledger/receipts 写失败时 fail-open。
+func (r *acpRunner) checkDispatchFirstPrompt(promptText string) {
+	r.dispatchMu.Lock()
+	defer r.dispatchMu.Unlock()
+	if r.dispatchChecked {
+		return
+	}
+	r.dispatchChecked = true
+	markerID, markerToken := extractDispatchMarker(promptText)
+	if markerID != "" {
+		r.dispatchID = markerID
+		r.dispatchToken = markerToken
+	}
+	hash := dispatch.PromptSHA256(promptText)
+	// 1. 收据复用（显式 dispatch_id 才有收据）。
+	if r.dispatchID != "" {
+		if rcpt, status := r.reusableReceipt(r.dispatchID); status == "ok" {
+			r.reuseReceipt(rcpt) // os.Exit(0)，不返回
+		} else if status == "unverifiable" || status == "stale-turn" {
+			// 判“未知”：走正常派发，但在 ledger 留一笔（detail 带状态）。
+			_, _ = dispatch.AppendEvent(dispatch.DefaultLedgerPath(), dispatch.Event{
+				DispatchID: r.dispatchID, Kind: dispatch.KindAccepted, Trace: r.cfg.trace,
+				Agent: r.cfg.agent, WorkingDir: r.cfg.remoteCwd,
+				ExternalID: r.dispatchExternalID,
+				Detail:     "receipt-" + status + " dispatch_id=" + r.dispatchID,
+			})
+			r.logf("DISPATCH-RECEIPT-%s dispatch=%s（判未知，走正常派发）", status, r.dispatchID)
+		}
+	}
+	// 2. claim：check-then-claim 在同一把 flock 内原子完成。
+	res, err := dispatch.Claim(dispatch.DefaultLedgerPath(), dispatch.ClaimRequest{
+		DispatchID: r.dispatchID, ClaimToken: r.dispatchToken,
+		Agent: r.cfg.agent, WorkingDir: r.cfg.remoteCwd, Backend: r.backend,
+		ExternalID: r.dispatchExternalID, PromptSHA256: hash, Trace: r.cfg.trace,
+		WelcomeDetail: r.welcomeDetailLocked(),
+	})
+	if err != nil {
+		// fail-open：ledger 写失败只观测、不拦截。
+		r.logf("DISPATCH-CLAIM-ERR dispatch=%s err=%v（fail-open，继续派发）", r.dispatchID, err)
+	} else if res.Status == dispatch.ClaimDuplicate {
+		reason := fmt.Sprintf("该任务已有进行中的派发 dispatch_id=%s trace=%s", res.Existing.DispatchID, res.Existing.Trace)
+		r.refuseDispatch(reason) // os.Exit(2)，不返回
+	} else {
+		r.logf("DISPATCH-CLAIM dispatch=%s status=%s", r.dispatchID, res.Status)
+	}
+	// 3. Welcome accepted 行（adopted 路径 Claim 已写 claim-adopted 行；
+	// started 路径在这里补；Welcome 比 prompt 先到时 OnWelcome 已写过，
+	// welcomeAccepted  guard 保证只写一行）。
+	if r.welcome != nil && !r.welcomeAccepted {
+		r.welcomeAccepted = true
+		_, _ = dispatch.AppendEvent(dispatch.DefaultLedgerPath(), dispatch.Event{
+			DispatchID: r.dispatchID, Kind: dispatch.KindAccepted, Trace: r.cfg.trace,
+			Agent: r.cfg.agent, WorkingDir: r.cfg.remoteCwd, Backend: r.backend,
+			ExternalID: r.dispatchExternalID,
+			Detail:     r.welcomeDetailLocked(),
+		})
+	}
+	// 4. TurnRetrier：从 ledger 恢复 attempts、装 unknown 清单。
+	// 恢复只恢复次数，不恢复 held 响应；超过上限不再注入。
+	if r.dispatchID != "" {
+		if n, err := dispatch.TurnRetryCount(dispatch.DefaultLedgerPath(), r.dispatchID); err == nil && n > 0 {
+			r.turnRetry.RestoreAttempts(n)
+			r.logf("DISPATCH-RETRY-RESTORED dispatch=%s attempts=%d", r.dispatchID, n)
+		}
+		if items, err := dispatch.LatestUnknown(dispatch.DefaultLedgerPath(), r.dispatchID); err == nil && len(items) > 0 {
+			r.turnRetry.SetUnknown(items)
+			r.logf("DISPATCH-UNKNOWN dispatch=%s items=%d", r.dispatchID, len(items))
+		}
+	}
+}
+
+// refuseDispatch 拒绝本次派发：写 tasks end 记录（退出码 2），打印拒绝文案，
+// 然后直接退出进程。直接 os.Exit 是故意的：此时首个 prompt 正在 stdin
+// 分帧回调里，正常返回会让它继续流向 agent——只有立刻退出才能保证
+// prompt 永不送达 agent，也就不会产生重复工作。远端 0600 env 文件
+// 来不及清理（小泄漏，随 Colab 轮转消失），ledger duplicate 行已落盘。
+// 调用方须持 dispatchMu（锁在退出时丢弃，无需解锁）。
+func (r *acpRunner) refuseDispatch(reason string) {
+	r.dispatchRefused = true
+	r.rec.Phase = "end"
+	r.rec.EndedAt = tasklog.NowMS()
+	r.rec.DurMS = time.Since(r.startedAt).Milliseconds()
+	r.rec.ExitCode = 2
+	r.rec.Error = reason
+	r.rec.ErrorCode = "dispatch_duplicate"
+	r.appendTask(r.rec)
+	fmt.Fprintf(os.Stderr, "acp-remote: 拒绝派发：%s（trace=%s）\n", reason, r.cfg.trace)
+	os.Exit(2)
+}
+
+// reuseReceipt 复用收据退出：写 tasks.jsonl Phase receipt-reuse 记录，
+// 打印复用信息，退出码 0，不启动 agent。调用方须持 dispatchMu。
+func (r *acpRunner) reuseReceipt(rcpt *dispatch.Receipt) {
+	rec := r.rec
+	rec.Phase = "receipt-reuse"
+	rec.EndedAt = tasklog.NowMS()
+	rec.DurMS = time.Since(r.startedAt).Milliseconds()
+	rec.ExitCode = 0
+	rec.DispatchID = rcpt.DispatchID
+	rec.ReceiptID = rcpt.ReceiptID
+	r.appendTask(rec)
+	fmt.Fprintf(os.Stderr, "acp-remote: 收据复用 dispatch_id=%s receipt_id=%s turn=%d（不启动 agent，trace=%s）\n",
+		rcpt.DispatchID, rcpt.ReceiptID, rcpt.Turn, r.cfg.trace)
+	os.Exit(0)
+}
+
+// maybeWriteReceipt 在会话结束时尝试写完成收据与 turn_end 事件。
+// 写入条件（A §3.5，缺一不可）：transcript 最后一行是 turn_end 且
+// stopReason 为 end_turn；turn 序号为该 dispatch 的累计 turn 数。
+// 只有显式 dispatch_id 才写（为空时不享受幂等，只记观测）。
+// codeg 写 transcript 可能比 acp-remote 退出慢半拍：transcript 已有
+// turn 但最后一行还不是 turn_end 时，最多等 2 秒再看一次；
+// 仍不满足就放弃（fail-open，不产生收据、不拦截任何东西）。
+func (r *acpRunner) maybeWriteReceipt() {
+	r.dispatchMu.Lock()
+	dispID, extID := r.dispatchID, r.dispatchExternalID
+	backend := r.backend
+	r.dispatchMu.Unlock()
+	if dispID == "" || extID == "" {
+		return
+	}
+	txPath := findTranscript(extID)
+	if txPath == "" {
+		return
+	}
+	info, err := dispatch.InspectTranscript(txPath)
+	if err != nil || !info.Exists {
+		return
+	}
+	if info.Turns > 0 && !(info.LastKind == "turn_end" && info.LastStop == "end_turn") {
+		// codeg 可能还没把最后的 turn_end 刷进 transcript：等一等再看。
+		for i := 0; i < 2; i++ {
+			time.Sleep(time.Second)
+			if info2, err := dispatch.InspectTranscript(txPath); err == nil && info2.Exists {
+				info = info2
+				if info.LastKind == "turn_end" && info.LastStop == "end_turn" {
+					break
+				}
+			}
+		}
+	}
+	if info.LastKind == "turn_end" {
+		_, _ = dispatch.AppendEvent(dispatch.DefaultLedgerPath(), dispatch.Event{
+			DispatchID: dispID, Kind: dispatch.KindTurnEnd, Trace: r.cfg.trace,
+			Agent: r.cfg.agent, WorkingDir: r.cfg.remoteCwd, Backend: backend,
+			ExternalID: extID, Detail: "stopReason=" + info.LastStop,
+		})
+	}
+	if info.LastStop != "end_turn" {
+		return
+	}
+	rcpt, status, err := dispatch.TryWriteReceipt(dispatch.DefaultLedgerPath(), dispatch.DefaultReceiptsPath(), dispatch.ReceiptRequest{
+		DispatchID: dispID, Trace: r.cfg.trace, Agent: r.cfg.agent, Backend: backend,
+		ExternalID: extID, TranscriptPath: txPath,
+		WorkingDir: r.cfg.remoteCwd, GitHead: gitHead(r.cfg.localCwd),
+	})
+	if err != nil {
+		r.logf("DISPATCH-RECEIPT-ERR dispatch=%s err=%v", dispID, err)
+		return
+	}
+	if status == "written" && rcpt != nil {
+		r.logf("DISPATCH-RECEIPT dispatch=%s receipt=%s turn=%d", dispID, rcpt.ReceiptID, rcpt.Turn)
+	} else {
+		r.logf("DISPATCH-RECEIPT dispatch=%s status=%s", dispID, status)
+	}
+}
+
+// maybeWriteUnknown 在 accepted 后因 outcome unknown 结束时记 unknown 行。
+// 判定（A §3.6）：Welcome 已收到且至少一个 prompt 已转发（accepted），
+// 结束原因是 resume_expired / transport_abnormal_close / 1006 预算耗尽。
+// 未 accepted 时不记（not accepted 可安全重发，不是 unknown）。
+// detail 为 transcript 尾部未闭合 turn 的 tool_call 清单。
+func (r *acpRunner) maybeWriteUnknown(res sessionclient.Result) {
+	r.dispatchMu.Lock()
+	dispID, extID := r.dispatchID, r.dispatchExternalID
+	accepted := r.welcome != nil && r.promptForwarded
+	backend := r.backend
+	r.dispatchMu.Unlock()
+	if dispID == "" || !accepted || !isOutcomeUnknown(res.Reason) {
+		return
+	}
+	items := []string(nil)
+	if tx := findTranscript(extID); tx != "" {
+		if info, err := dispatch.InspectTranscript(tx); err == nil {
+			items = info.UnclosedToolCalls
+		}
+	}
+	_, _ = dispatch.AppendEvent(dispatch.DefaultLedgerPath(), dispatch.Event{
+		DispatchID: dispID, Kind: dispatch.KindUnknown, Trace: r.cfg.trace,
+		Agent: r.cfg.agent, WorkingDir: r.cfg.remoteCwd, Backend: backend,
+		ExternalID: extID,
+		Detail:     dispatch.UnknownDetail(items, res.Reason),
+	})
+	r.logf("DISPATCH-UNKNOWN dispatch=%s reason=%s items=%d", dispID, res.Reason, len(items))
+}
+
+// isOutcomeUnknown 判断会话结束原因是否属于“已接受、结果未知”
+// （grace 过 / 冻结过 / resume_expired / 1006 预算耗尽）。
+func isOutcomeUnknown(reason string) bool {
+	r := strings.ToLower(reason)
+	return strings.Contains(r, "resume_expired") ||
+		strings.Contains(r, "transport_abnormal_close") ||
+		strings.Contains(r, "abnormal close (1006)")
+}
+
 // ensureRemoteDir 在执行端建好 session/new 的远端 cwd（best-effort）。
 //
 // -cwd 同步只覆盖 -cwd 那个目录；codeg -w 指的全新工作区从未被推送，
@@ -694,14 +1077,16 @@ func rewriteMCPCommand(raw []byte, from, to string) []byte {
 	return out
 }
 
-// sessionNewHook 返回 stdin 行钩子，在 session/new 被转发到远端之前做两件事：
+// sessionNewHook 返回 stdin 行钩子，在 session/new 被转发到远端之前做三件事：
 //  1. 保证远端 cwd 存在（全新工作区从未被 -cwd 同步推送，adapter 会因
 //     cwd 不存在而拒绝 session/new）；
-//  2. mode=resume 时，先把控制面的 transcript 推过去（方案 A）。
+//  2. mode=resume 时，先把控制面的 transcript 推过去（方案 A）；
+//  3. 把 sessionId（codeg external_id）交给 onSession（可为 nil）：
+//     dispatch claim 的 v1 回退键要靠它。
 //
-// 两步都是 best-effort、同步执行（mkdir ≤15s、push ≤30s）；失败只记日志、
+// 前两步都是 best-effort、同步执行（mkdir ≤15s、push ≤30s）；失败只记日志、
 // 继续转发。调用时不持任何锁，只延迟后续行的投递，不卡 stdout/websocket 泵。
-func sessionNewHook(logf func(format string, args ...any), fwd *pathrewrite.Mapper, mkdir func(context.Context, string) error) func([]byte) {
+func sessionNewHook(logf func(format string, args ...any), fwd *pathrewrite.Mapper, mkdir func(context.Context, string) error, onSession func(mode, sid string)) func([]byte) {
 	return func(raw []byte) {
 		mode, sid, localCwd, ok := parseSessionNew(raw)
 		if !ok {
@@ -718,6 +1103,9 @@ func sessionNewHook(logf func(format string, args ...any), fwd *pathrewrite.Mapp
 				logf("ACP-SESSION-NEW-UNEXPECTED raw=%s", dump)
 			}
 			return
+		}
+		if onSession != nil {
+			onSession(mode, sid)
 		}
 		remoteCwd := localCwd
 		if fwd != nil {
@@ -1089,6 +1477,20 @@ type acpRunner struct {
 	activeClient        atomic.Pointer[client.Client]
 	mcpWrapperEffective atomic.Value
 	mcpCanonical        string
+	backend             string // 当前落点后端名（runSession 设置）
+	// dispatch 幂等状态（A-v1）。首个 prompt 到达前不知道 external_id 与
+	// prompt 文本，claim 只能在那时做；启动时只查显式 BRIDGE_DISPATCH_ID。
+	// OnWelcome（pump goroutine）与 OnRawLine（Feed goroutine）都会碰
+	// 这些字段，用 dispatchMu 串行化；ledger/receipts 文件本身另有 flock。
+	dispatchMu         sync.Mutex
+	dispatchID         string         // prompt 首行 [dispatch:id:token] 标记里的 id
+	dispatchToken      string         // 同标记里的 token（绑定派发脚本那次调用）
+	dispatchExternalID string         // session/new 的 sessionId（codeg external_id）
+	dispatchChecked    bool           // 首个 prompt 的 claim 已做
+	dispatchRefused    bool           // 已拒绝（duplicate/收据复用），进程即将退出
+	promptForwarded    bool           // 至少一个 session/prompt 已到达（accepted 判定用）
+	welcome            *proto.Welcome // 首个 Welcome（OnWelcome 存）
+	welcomeAccepted    bool           // Welcome accepted 行已写
 }
 
 // openTurnRetryLog 给 TurnRetrier 的判定日志开一个落盘通道（B 层可观测性，2026-11-27）。
@@ -1177,6 +1579,39 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 	)
 	// 决策日志带 run 级 trace=，便于按 run 归因（F §4.3(a)）。
 	r.turnRetry.SetTraceID(cfg.trace)
+	// A-v1：注入前查收据（已有收据不注入）与注入后落盘 turn_retry 事件。
+	// 回调在 TurnRetrier 状态机锁内调用，只读 ledger/receipts 文件，
+	// 不再调 TurnRetrier 的方法；读失败时 fail-open（允许注入）。
+	r.turnRetry.SetOnBeforeInject(func(attempt int) bool {
+		r.dispatchMu.Lock()
+		dispID := r.dispatchID
+		r.dispatchMu.Unlock()
+		if dispID == "" {
+			return true
+		}
+		if _, status := r.reusableReceipt(dispID); status == "ok" {
+			r.logf("TURN-RETRY-VETOED dispatch=%s（已有完成收据，不注入）", dispID)
+			return false
+		}
+		return true
+	})
+	r.turnRetry.SetOnRetryScheduled(func(attempt int, cause string) {
+		r.dispatchMu.Lock()
+		dispID, extID := r.dispatchID, r.dispatchExternalID
+		r.dispatchMu.Unlock()
+		if dispID == "" {
+			return
+		}
+		// 落盘先于注入（A §3.4）：崩溃后恢复能查到这次排期。
+		// 写失败只记日志、不拦截注入（fail-open）。
+		if _, err := dispatch.AppendEvent(dispatch.DefaultLedgerPath(), dispatch.Event{
+			DispatchID: dispID, Kind: dispatch.KindTurnRetry, Trace: cfg.trace,
+			Agent: cfg.agent, WorkingDir: cfg.remoteCwd, ExternalID: extID,
+			Attempt: attempt, Detail: cause,
+		}); err != nil {
+			r.logf("DISPATCH-TURN-RETRY-ERR dispatch=%s err=%v", dispID, err)
+		}
+	})
 	r.mcpCanonical = f.mcpWrapper
 	return r
 }
@@ -1200,7 +1635,14 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		fwd = nil
 	}
 	rwReader := pathrewrite.NewReader(stdin, fwd)
-	sessionHook := sessionNewHook(r.logf, fwd, r.mkdirRemote)
+	sessionHook := sessionNewHook(r.logf, fwd, r.mkdirRemote, func(mode, sid string) {
+		if sid == "" {
+			return
+		}
+		r.dispatchMu.Lock()
+		r.dispatchExternalID = sid
+		r.dispatchMu.Unlock()
+	})
 	rwReader.OnRawLine = func(line []byte) {
 		if sessionHook != nil {
 			sessionHook(line)
@@ -1210,6 +1652,18 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		// writer（写 rawOutWriter），否则它会被再次扣住。
 		if fwd := r.turnRetry.ObserveClientLine(line); fwd != nil && r.rawOutWriter != nil {
 			_, _ = r.rawOutWriter.Write(fwd)
+		}
+		// dispatch 幂等（A-v1）：首个 session/prompt 到达时才能 claim——
+		// external_id 来自 session/new，prompt 哈希要看 prompt 文本，
+		// 两者在此之前都不知道。
+		if text, ok := parseSessionPrompt(line); ok {
+			r.dispatchMu.Lock()
+			r.promptForwarded = true
+			checked := r.dispatchChecked
+			r.dispatchMu.Unlock()
+			if !checked {
+				r.checkDispatchFirstPrompt(text)
+			}
 		}
 	}
 	// MCP wrapper 生效路径：ensureMCPTunnel 在落点循环里才定下来
@@ -1273,7 +1727,10 @@ func (r *acpRunner) endAttempt(code int, errText, errCode string) {
 }
 
 // endTask 结束后退出。
-func (r *acpRunner) endTask(code int, errText string) { r.endAttempt(code, errText, "") }
+func (r *acpRunner) endTask(code int, errText string) {
+	r.maybeWriteReceipt()
+	r.endAttempt(code, errText, "")
+}
 
 // markLocal 把任务记录切换到本地回退：结束远端落点，再写一条本地 start 记录。
 func (r *acpRunner) markLocal(reason string) {
@@ -1323,6 +1780,16 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	envPairs, err := collectAcpEnv(f, cfg.trace)
 	if err != nil {
 		return 1, err.Error()
+	}
+	// A-v1 启动时 dispatch 检查（preflight 之前）：只有显式
+	// BRIDGE_DISPATCH_ID 才能查——首个 prompt 到达前不知道 external_id
+	// 与 prompt 文本，完整的 claim 检查在首个 prompt 处做
+	//（见 checkDispatchFirstPrompt）。ledger/receipts 读失败时
+	// fail-open：只记日志、不拦截派发。
+	if dispID := dispatch.CleanDispatchID(os.Getenv("BRIDGE_DISPATCH_ID")); dispID != "" {
+		if done, code := checkStartupDispatch(cfg, dispID, f.verbose); done {
+			return code, ""
+		}
 	}
 	ctx := context.Background()
 	mgr := sched.NewManager(cfg.policy, sched.OpenStore(""))
@@ -1591,6 +2058,9 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c *client.Client) er
 // MaxAttempts 仍为 1：非 1006 的失败（拨号失败、读超时、服务端拒绝等）
 // 不在这里重试，交给 handleSessionResult 的换后端/本地回落逻辑。
 func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []string, envPath string, backend string) sessionclient.Result {
+	r.dispatchMu.Lock()
+	r.backend = backend
+	r.dispatchMu.Unlock()
 	r.peakRSS.Store(0)
 	r.remotePID.Store(0)
 	stopSample := make(chan struct{})
@@ -1616,6 +2086,30 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 			case pidCh <- pid:
 			default:
 			}
+		},
+		// A-v1：Welcome 收到即 accepted 的一部分——首个 Welcome 的
+		// stdin_off/resumed 记进 ledger accepted 行（首个 prompt 到达后
+		// 才知道 dispatch_id，所以 Welcome 比 prompt 先到时只存下来，
+		// 等 claim 时再写；prompt 已先到时在这里直接写）。
+		OnWelcome: func(wel proto.Welcome) {
+			r.dispatchMu.Lock()
+			r.welcome = &wel
+			claimed := r.dispatchChecked
+			already := r.welcomeAccepted
+			dispID, extID := r.dispatchID, r.dispatchExternalID
+			r.dispatchMu.Unlock()
+			if !claimed || already {
+				return
+			}
+			r.dispatchMu.Lock()
+			r.welcomeAccepted = true
+			r.dispatchMu.Unlock()
+			_, _ = dispatch.AppendEvent(dispatch.DefaultLedgerPath(), dispatch.Event{
+				DispatchID: dispID, Kind: dispatch.KindAccepted, Trace: r.cfg.trace,
+				Agent: r.cfg.agent, WorkingDir: r.cfg.remoteCwd, Backend: backend,
+				ExternalID: extID,
+				Detail:     fmt.Sprintf("welcome stdin_off=%d resumed=%v head=%d", wel.StdinOff, wel.Resumed, wel.Head),
+			})
 		},
 		MaxAttempts:   1,
 		FirstAttempts: 1,
@@ -1696,6 +2190,10 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	if !res.Fallback {
 		r.pullWorkspace(c)
 	}
+	// 会话异常结束也可能已完成工作（turn_end 已写 transcript、exit 帧没回来）：
+	// 收据按 transcript 判定，不按退出码。accepted 后 outcome unknown 时记 unknown 行。
+	r.maybeWriteReceipt()
+	r.maybeWriteUnknown(res)
 	r.endAttempt(res.Code, res.Reason, res.ErrorCode)
 	msg := fmt.Sprintf("远端会话异常结束: %s (error_code=%s code=%d backend=%s trace=%s)",
 		res.Reason, res.ErrorCode, res.Code, b.Name, r.cfg.trace)

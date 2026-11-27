@@ -321,7 +321,7 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		adm.ViaPool = true
 		// 已过期的 pool 成员留给下面的过期检查（fatal），这里只停还能续命的新会话。
 		if lease.Draining && (lease.ExpiresAt <= 0 || lease.ExpiresAt > now.Unix()) {
-			return reject("colab draining: pool（pool 成员排空中）")
+			return reject(WaitReasonLeaseDraining, "colab draining: pool（pool 成员排空中）")
 		}
 	}
 

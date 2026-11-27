@@ -45,6 +45,11 @@ type Config struct {
 	// OnMeta 在收到远端 Meta 帧时调用（含远端 PID）；可为 nil。
 	// acp-remote 用它启动 RSS 采样，任务日志据此记录峰值内存。
 	OnMeta func(pid int)
+	// OnWelcome 在每次成功握手（首连或重连接回）后调用，带 Welcome
+	//（StdinOff/Resumed/Head）；可为 nil。acp-remote 用它写 ledger
+	// accepted 行（A §3.4：Welcome 收到即 accepted）。legacy 直通
+	// 没有 Welcome，不调用。
+	OnWelcome func(wel proto.Welcome)
 
 	// 重连预算：连续失败 MaxAttempts 次或累计等待超过 MaxTotalWait 即放弃。
 	// 每次成功接回后清零——长会话不会因为一天里零星抖动几十次而被判死。
@@ -549,8 +554,11 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, out outcome, ok bool) {
 	cfg := p.cfg
 	stdinOff = p.sentOff
+	var wel proto.Welcome
+	welOK := false
 	if cfg.Resume && !p.legacy {
-		wel, legacy, err := p.handshake(c)
+		handshakeWel, legacy, err := p.handshake(c)
+		wel, welOK = handshakeWel, err == nil
 		if err != nil {
 			var fe fatalError
 			if errors.As(err, &fe) {
@@ -597,6 +605,9 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 			note = "remote=" + p.id
 		}
 		cfg.Event(sessionlog.KindConnect, note, false)
+	}
+	if cfg.OnWelcome != nil && welOK {
+		cfg.OnWelcome(wel)
 	}
 	return seqMode, ackMode, stdinOff, outcome{}, true
 }

@@ -363,6 +363,38 @@ func continuePromptText(cause string) string {
 	return fmt.Sprintf("上一个 turn 因网关错误（%s）未能完成。请从停下的地方继续完成任务，不要从头重做已完成的工作；已写入磁盘的内容以磁盘现状为准。", cause)
 }
 
+// UnknownNoticeText 是 unknown 通知（A §3.6）：上一次执行在传输中断时
+// 丢失联系，以下命令可能已经执行、结果未知。无清单时返回 ""，
+// 调用方此时用 continuePromptText 的原有文案，不做任何改动（防回归）。
+//
+// 清单取自 transcript 尾部未闭合的 turn，可能不全——文本里写明这一点，
+// agent 自查的第一步就是先读全 transcript 尾部再动手。
+func UnknownNoticeText(items []string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("上一次执行在传输中断时丢失联系，以下命令**可能已经执行、结果未知**，请勿直接重做：")
+	for _, it := range items {
+		b.WriteString("\n- " + it)
+	}
+	b.WriteString("\n（清单取自 transcript 尾部未闭合的 turn，截至最后可见帧，可能不全；请先读全 transcript 尾部再动手。）")
+	b.WriteString("请先只读核查（`git status`、相关文件是否存在与内容、相关进程是否还在），然后如实报告：哪些已完成、哪些未完成、哪些无法确认；只对确认未完成的做下一步；对无法确认的，说明你是怎么判断的，不要猜。")
+	b.WriteString(" destructive 命令（删除、覆盖、提交、推送、部署）禁止在 unknown 状态下凭推测重做，须先报出计划等下一条指令。")
+	return b.String()
+}
+
+// ContinuePromptTextWithUnknown 是带 unknown 清单的“继续”prompt：
+// 有清单时 prompt 首段即 unknown 通知（A §3.6），再接原有继续文案；
+// 无清单时与 continuePromptText 完全一致。
+func ContinuePromptTextWithUnknown(cause string, unknown []string) string {
+	base := continuePromptText(cause)
+	if len(unknown) == 0 {
+		return base
+	}
+	return UnknownNoticeText(unknown) + "\n\n" + base
+}
+
 // buildContinuePrompt 拼一个 session/prompt 请求行（带换行）。
 func buildContinuePrompt(id, sessionID, text string) []byte {
 	req := map[string]any{
@@ -530,6 +562,17 @@ type TurnRetrier struct {
 	retryCause    string            // 本次重试的原因
 	timer         *time.Timer
 	gen           int // 代际：每次放弃/新 prompt +1，过期定时器靠它认出自己已失效
+	// unknown 是已接受命令中断后的未闭合 tool_call 清单（A §3.6）：
+	// 注入“继续”prompt 时首段即 unknown 通知。由 acp-remote 在首个
+	// prompt 到达时从 ledger 读入；为空时注入文案与原来完全一致。
+	unknown []string
+	// onBeforeInject 在注入排期前调用：返回 false 即否决本次注入
+	//（例如该 dispatch 已有完成收据），原响应直接放行。回调在状态机
+	// 锁内调用，不得再调 TurnRetrier 的方法。
+	onBeforeInject func(attempt int) bool
+	// onRetryScheduled 在注入排期成功后调用（attempt 为本次次数）：
+	// 调用方据此把 turn_retry 事件落盘。同样在锁内调用。
+	onRetryScheduled func(attempt int, cause string)
 }
 
 // NewTurnRetrier 构造重试器。logf 为 nil 时不打日志；inject 为 nil 时不注入
@@ -564,6 +607,69 @@ func (t *TurnRetrier) SetTraceID(id string) {
 	t.mu.Lock()
 	t.traceID = id
 	t.mu.Unlock()
+}
+
+// SetUnknown 记 unknown 清单：注入“继续”prompt 时首段即 unknown 通知。
+// 由 cmd/acp-remote 在首个 prompt 到达时从 ledger 读入；
+// 清单为空时注入文案不变。
+func (t *TurnRetrier) SetUnknown(items []string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.unknown = append([]string(nil), items...)
+	t.mu.Unlock()
+}
+
+// SetOnBeforeInject 注册注入前否决回调：返回 false 即否决本次注入，
+// 原响应直接放行（例如该 dispatch 已有完成收据时不注入）。
+// 回调在状态机锁内调用，不得再调 TurnRetrier 的方法。
+func (t *TurnRetrier) SetOnBeforeInject(fn func(attempt int) bool) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.onBeforeInject = fn
+	t.mu.Unlock()
+}
+
+// SetOnRetryScheduled 注册注入排期成功回调：调用方据此把 turn_retry
+// 事件落盘（A §3.4：落盘先于注入，崩溃后恢复能查到）。
+// 回调在状态机锁内调用，不得再调 TurnRetrier 的方法。
+func (t *TurnRetrier) SetOnRetryScheduled(fn func(attempt int, cause string)) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.onRetryScheduled = fn
+	t.mu.Unlock()
+}
+
+// RestoreAttempts 从 ledger 恢复已注入次数（A §3.3 L3）：
+// 只恢复次数，不恢复 held 响应；重启后的第一次重试视为新 turn 的重试，
+// held 为空即不扣响应、直接注入。恢复后的次数计入预算：
+// 已达上限时不再注入。n<=0 时不做任何事。
+// 注意 v1 按 dispatch 恢复（不是按 turn）：resume 后的首个新 turn
+// 会继承已耗尽的预算——宁可少重试一次，不多重试一次。
+func (t *TurnRetrier) RestoreAttempts(n int) {
+	if t == nil || n <= 0 {
+		return
+	}
+	t.mu.Lock()
+	if n > t.attempts {
+		t.attempts = n
+	}
+	t.mu.Unlock()
+}
+
+// Attempts 返回当前 prompt 已注入的重试次数（测试与日志用）。
+func (t *TurnRetrier) Attempts() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.attempts
 }
 
 // ObserveClientLine 处理一行客户端发来的原始行。返回需要立即转发给 codeg
@@ -695,6 +801,15 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 				t.attempts, t.cfg.Attempts, t.sessionID, dec.rule, traceSuffix)
 			return line
 		}
+		if t.onBeforeInject != nil && !t.onBeforeInject(t.attempts+1) {
+			// 注入前否决（A §3.3 L3：该 turn 已有收据，或 ledger 恢复的
+			// attempts 已达上限）：原响应直接放行，不扣、不排期。
+			t.logf("TURN-RETRY-SKIP stopReason=%s cause=%s rule=%s session=%s%s（注入前否决）",
+				stopReason, dec.cause, dec.rule, t.sessionID, traceSuffix)
+			t.logf("TURN-RETRY-OUTCOME skipped attempts=%d/%d session=%s rule=%s%s",
+				t.attempts, t.cfg.Attempts, t.sessionID, dec.rule, traceSuffix)
+			return line
+		}
 		t.attempts++
 		t.retryCause = dec.cause
 		t.held = append([]byte(nil), line...)
@@ -704,6 +819,10 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 		t.timer = time.AfterFunc(delay, func() { t.fireRetry(gen) })
 		t.logf("TURN-RETRY-SCHEDULED attempt=%d/%d delay=%s stopReason=%s cause=%s rule=%s form=%s session=%s%s",
 			t.attempts, t.cfg.Attempts, delay, stopReason, dec.cause, rule, form, t.sessionID, traceSuffix)
+		if t.onRetryScheduled != nil {
+			// 落盘先于注入（A §3.4）：崩溃后恢复能查到这次排期。
+			t.onRetryScheduled(t.attempts, dec.cause)
+		}
 		return nil
 	}
 	if dec.retry && t.attempts >= t.cfg.Attempts {
@@ -819,6 +938,7 @@ func (t *TurnRetrier) fireRetry(gen int) {
 	cause := t.retryCause
 	attempt := t.attempts
 	sid := t.sessionID
+	unknown := append([]string(nil), t.unknown...)
 	traceSuffix := ""
 	if t.traceID != "" {
 		traceSuffix = " trace=" + t.traceID
@@ -834,7 +954,7 @@ func (t *TurnRetrier) fireRetry(gen int) {
 	id := turnRetryIDPrefix + strconv.Itoa(attempt)
 	t.pendingMethod[strconv.Quote(id)] = "session/prompt"
 	t.mu.Unlock()
-	line := buildContinuePrompt(id, sid, continuePromptText(cause))
+	line := buildContinuePrompt(id, sid, ContinuePromptTextWithUnknown(cause, unknown))
 	t.logf("TURN-RETRY-INJECT attempt=%d session=%s cause=%s%s", attempt, sid, cause, traceSuffix)
 	if t.inject != nil {
 		t.inject(line)

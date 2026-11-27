@@ -880,3 +880,141 @@ func TestTurnRetrierEndTurnOutcomeSkipped(t *testing.T) {
 	}
 	h.noInject(t, 100*time.Millisecond)
 }
+
+// A-v1：无 unknown 清单时继续 prompt 文案与原来完全一致（防回归）。
+func TestContinuePromptTextWithUnknownNoList(t *testing.T) {
+	if got, want := ContinuePromptTextWithUnknown("HTTP 504", nil), continuePromptText("HTTP 504"); got != want {
+		t.Fatalf("无清单时文案变了：\n got %q\nwant %q", got, want)
+	}
+	if got, want := ContinuePromptTextWithUnknown("HTTP 504", []string{}), continuePromptText("HTTP 504"); got != want {
+		t.Fatalf("空清单时文案变了：\n got %q\nwant %q", got, want)
+	}
+}
+
+// A-v1：有 unknown 清单时 prompt 首段即 unknown 通知，再接继续文案。
+func TestContinuePromptTextWithUnknown(t *testing.T) {
+	items := []string{"tool_call abc (rm -rf /tmp/x)", "tool_call def"}
+	got := ContinuePromptTextWithUnknown("HTTP 504", items)
+	if !strings.HasPrefix(got, "上一次执行在传输中断时丢失联系") {
+		t.Fatalf("首段不是 unknown 通知：%q", got)
+	}
+	for _, it := range items {
+		if !strings.Contains(got, it) {
+			t.Fatalf("unknown 通知缺清单项 %q：%q", it, got)
+		}
+	}
+	for _, want := range []string{"只读核查", "哪些已完成", "哪些未完成", "哪些无法确认", "禁止在 unknown 状态下凭推测重做", "请从停下的地方继续"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("unknown 通知缺 %q：%q", want, got)
+		}
+	}
+	if got := UnknownNoticeText(nil); got != "" {
+		t.Fatalf("无清单的 unknown 通知应为空，got %q", got)
+	}
+}
+
+// A-v1：SetUnknown 后注入的继续 prompt 带 unknown 通知。
+func TestTurnRetrierUnknownInjected(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.SetUnknown([]string{"tool_call abc (rm -rf /tmp/x)"})
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine([]byte(chunk504))
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("可重试的 rejected 响应应被扣住，got %q", got)
+	}
+	injected := h.waitInject(t)
+	if !strings.Contains(injected, "可能已经执行、结果未知") || !strings.Contains(injected, "tool_call abc") {
+		t.Fatalf("注入的继续 prompt 应带 unknown 通知：%s", injected)
+	}
+	if !strings.HasPrefix(extractPromptText(t, injected), "上一次执行在传输中断时丢失联系") {
+		t.Fatalf("unknown 通知应在 prompt 首段：%s", injected)
+	}
+}
+
+func extractPromptText(t *testing.T, line string) string {
+	t.Helper()
+	var req map[string]any
+	if err := json.Unmarshal([]byte(line), &req); err != nil {
+		t.Fatalf("注入的行不是 JSON：%v", err)
+	}
+	params := req["params"].(map[string]any)
+	return params["prompt"].([]any)[0].(map[string]any)["text"].(string)
+}
+
+// A-v1：注入前否决（已有收据）时不扣响应、不排期，原响应直接放行。
+func TestTurnRetrierOnBeforeInjectVeto(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.SetOnBeforeInject(func(attempt int) bool { return false })
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine([]byte(chunk504))
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); string(got) != rejected7 {
+		t.Fatalf("否决后 rejected 响应应原样放行，got %q", got)
+	}
+	if !h.hasLog("注入前否决") {
+		t.Fatalf("应记注入前否决日志，现有日志：%v", h.logs)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// A-v1：注入排期成功回调拿到 attempt 与原因（ledger turn_retry 落盘用）。
+func TestTurnRetrierOnRetryScheduled(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	var scheduled []int
+	h.tr.SetOnRetryScheduled(func(attempt int, cause string) {
+		scheduled = append(scheduled, attempt)
+		if cause != "HTTP 504" {
+			t.Errorf("排期回调原因 = %q，想要 HTTP 504", cause)
+		}
+	})
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine([]byte(chunk504))
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("可重试的 rejected 响应应被扣住，got %q", got)
+	}
+	h.waitInject(t)
+	if len(scheduled) != 1 || scheduled[0] != 1 {
+		t.Fatalf("排期回调 = %v，想要 [1]", scheduled)
+	}
+}
+
+// A-v1：从 ledger 恢复 attempts=3（已达上限）后不再注入；
+// 恢复 attempts=2 后只注入 1 次即用尽。
+func TestTurnRetrierRestoreAttempts(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.RestoreAttempts(3)
+	if got := h.tr.Attempts(); got != 3 {
+		t.Fatalf("恢复后 attempts=%d，想要 3", got)
+	}
+	h.tr.ObserveServerLine([]byte(chunk504))
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); got == nil {
+		t.Fatal("恢复 3 次后 rejected 应直接放行，不再扣住")
+	}
+	h.noInject(t, 100*time.Millisecond)
+
+	h2 := newRetryHarness(t, 3)
+	h2.tr.ObserveClientLine([]byte(promptReq))
+	h2.tr.RestoreAttempts(2)
+	h2.tr.ObserveServerLine([]byte(chunk504))
+	if got := h2.tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("恢复 2 次后第 1 次 rejected 应扣住（第 3 次注入），got %q", got)
+	}
+	injected := h2.waitInject(t)
+	if !strings.Contains(injected, "bridge-turn-retry-3") {
+		t.Fatalf("恢复 2 次后的注入 id 应为 bridge-turn-retry-3：%s", injected)
+	}
+	h2.noInject(t, 100*time.Millisecond)
+}
+
+// T5 回归：504 重试、401 不重试（B 层判定不变）。
+func TestIsRetryableTurnFailureDispatchRegression(t *testing.T) {
+	if !IsRetryableTurnFailure("rejected", "API Error: 504 Gateway time-out") {
+		t.Fatal("504 rejected 应重试")
+	}
+	if IsRetryableTurnFailure("rejected", "API Error: 401 Unauthorized") {
+		t.Fatal("401 rejected 不应重试")
+	}
+	if IsRetryableTurnFailure("end_turn", "API Error: 504 Gateway time-out") {
+		t.Fatal("end_turn 不应重试")
+	}
+}

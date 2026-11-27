@@ -181,8 +181,8 @@ func Create(ctx context.Context, id string, opts CreateOptions) (CreateResult, e
 	var rendered map[string][]byte
 	if len(d.Configs) > 0 {
 		auth := AuthMaterial{Key: authKey, BaseURL: baseURL}
-		dRender.ExtraArgs = append(append(append([]string{}, d.ExtraArgs...),
-			"-config-dir", cfgDir, "-config-manifest", AgentConfigManifest))
+		dRender.ExtraArgs = append(append([]string{}, d.ExtraArgs...),
+			"-config-dir", cfgDir, "-config-manifest", AgentConfigManifest)
 		if opts.DryRun {
 			var cerr error
 			rendered, cerr = RenderConfigs(d, auth)

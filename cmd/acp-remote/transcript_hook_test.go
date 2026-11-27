@@ -191,7 +191,12 @@ func TestSessionNewHook(t *testing.T) {
 		mkdirCalls = append(mkdirCalls, remoteCwd)
 		return mkdirErr
 	}
-	hook := sessionNewHook(logf, fwd, mkdir)
+	var seenSessions []string
+	hook := sessionNewHook(logf, fwd, mkdir, func(mode, sid string) {
+		if sid != "" {
+			seenSessions = append(seenSessions, mode+":"+sid)
+		}
+	})
 
 	// create：只建远端 cwd（本地拼写映射成远端），不推 transcript。
 	hook([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/home/collin/x","mode":"create"}}` + "\n"))

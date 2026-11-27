@@ -59,6 +59,8 @@ func main() {
 		cmdArtifacts(os.Args[2:])
 	case "tasks":
 		cmdTasks(os.Args[2:])
+	case "dispatch":
+		cmdDispatch(os.Args[2:])
 	case "queue":
 		cmdQueue(os.Args[2:])
 	case "mcp-bridge":
@@ -108,6 +110,7 @@ func usage() {
   bridge exec     -cwd DIR [-timeout 300] [--why] [--fallback] [-wait 5m] -- <cmd> [args...]
   bridge artifacts list|ensure|gc [-backend colab]   # 幂等安装/校验/清理远端工件
   bridge tasks    list|show <trace> [-limit 20] [-json]   # trace 级任务历史
+  bridge dispatch show <dispatch_id> [-json]              # 派发幂等：ledger 事件 + 完成收据（只读）
   bridge queue    list [-json]                           # exec/acp-remote 排队票据
   bridge mcp-bridge [-listen :18995] [-target 127.0.0.1:18990]  # Colab ↔ codeg-mcp WebSocket 桥
   bridge ui-proxy  [-listen 127.0.0.1:18771] [-target http://127.0.0.1:3080]  # 本地 codeg UI ACP 视图补丁代理
