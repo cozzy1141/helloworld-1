@@ -68,7 +68,13 @@ func cmdDash(args []string) {
 		os.Exit(2)
 	}
 
-	rt := mustRouter(*cfg)
+	// -config 为空时保存路径也要回退到默认配置（与 mustRouter 的读路径一致），
+	// 否则 BackendsPath 为空，设置页 save_backends 永远报“未配置后端文件”。
+	cfgPath := *cfg
+	if cfgPath == "" {
+		cfgPath = defaultConfigPath()
+	}
+	rt := mustRouter(cfgPath)
 	localProbe := sysprobe.New()
 
 	// 管理员/审计：账号文件不存在时自动回退到 -auth 单账号（admin），现有部署零改动。
@@ -118,7 +124,7 @@ func cmdDash(args []string) {
 		LogStore:           logStore,
 		TrustProxy:         *trustProxy,
 		SessionEventsPath:  *eventsFile,
-		BackendsPath:       *cfg,
+		BackendsPath:       cfgPath,
 		SchedPolicyPath:    *schedFile,
 		LeasesPath:         *leasesFile,
 		ColabLeasePath:     *colabLease,

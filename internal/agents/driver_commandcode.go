@@ -17,7 +17,7 @@ package agents
 //	    CLI 只给 opencode.ai 域名自动加这个头，gptload 须在 providers.json 的 headers
 //	    里显式写一个固定 UUID（与 Pi 的 models.json 做法相同）。
 //	  - 默认模型走 ~/.commandcode/config.json 的 model 键（实测不调 set_model 也能命中
-//	    gptload/deepseek-flash）；COMMAND_CODE_API_KEY 由 spec 的 -env + acp-remote.env 下发。
+//	    gptload/deepseek-flash）；COMMAND_CODE_API_KEY（官方 key）与 COMMAND_CODE_GPTLOAD_API_KEY（网关 key）由 spec 的 -env + acp-remote.env 下发；providers.json 的 gptload apiKey 引用 $COMMAND_CODE_GPTLOAD_API_KEY。
 //	(c) 本地 ACP 探针与 Colab 冒烟均通过：tool_call Read + 正常 end_turn，模型
 //	    gptload/deepseek-flash；无 403、无 MCP 挂起。
 //	(d) 执行端验证待通路恢复后补做（2026-11-26 13:29–13:45 relay agent 组 agents=0、
@@ -61,10 +61,19 @@ func init() {
 			BaseURL:        "https://gptload.stickland.top/v1",
 			GatewayEnvFile: "~/.config/bridge/acp-remote.env",
 			GatewayKeyVar:  "ANTHROPIC_AUTH_TOKEN",
+			// 双 key 分工（2026-11-26 换 access 后）：COMMAND_CODE_API_KEY 是 Command CLI 官方 access key
+			//（原生 /alpha/generate 认证 + `command-code status` 的 Source），COMMAND_CODE_GPTLOAD_API_KEY
+			// 是网关 key。ExtraKeyEnvs 在这里只起一个作用：把网关变量名加进 spec 的 -env 白名单，让
+			// acp-remote 把它从 acp-remote.env 下发到远端。注意与 codex 不同：codex 的两个名字是同一个
+			// 网关 key，而这里两个变量的值不同；mergeEnv 仍会把同一个 authKey 烘进 spec env 的两个位置当
+			// 回退值，运行时以 acp-remote.env 文件为准（collectEnvPairs：文件 > settings.json > spec env），
+			// 不要依赖 spec env 里的回退值。
+			ExtraKeyEnvs: []string{"COMMAND_CODE_GPTLOAD_API_KEY"},
 			Note: "独立 CLI 不读 COMMAND_CODE_BASE_URL；自定义 endpoint 走 ~/.commandcode/providers.json " +
-				"的 gptload provider（baseURL + apiKey \"$COMMAND_CODE_API_KEY\" 引用 + headers " +
-				"x-opencode-session 固定 UUID）。网关 key 由 acp-remote.env 的 ANTHROPIC_AUTH_TOKEN " +
-				"复制一份 COMMAND_CODE_API_KEY 下发。拿不到 key 就干净失败，不注册半成品。",
+				"的 gptload provider（baseURL + apiKey \"$COMMAND_CODE_GPTLOAD_API_KEY\" 引用 + headers " +
+				"x-opencode-session 固定 UUID）。COMMAND_CODE_API_KEY 是官方 access key，" +
+				"COMMAND_CODE_GPTLOAD_API_KEY 是网关 key，两者都在 acp-remote.env 里，缺一不可；" +
+				"拿不到 key 就干净失败，不注册半成品。",
 		},
 		BypassProbe: "读快照 available_modes，选含 Bypass 的项；实测 command-code-remote 报 bypass（Bypass Permissions），设完须隔几秒重读快照核对。",
 		MCPMode:     MCPWrapper,
