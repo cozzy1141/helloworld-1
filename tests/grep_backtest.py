@@ -251,7 +251,10 @@ const MD = ['# a\n', '# b\n', '# c\n'];
 if (process.env.GREP_REDOS === '1') {
   (async () => {
     const C = makeCaller(makeSandbox(NEW_JS));
-    await C.call('write', { path: '/workspace/redos.txt', content: 'a'.repeat(26) + '!' });
+    // 32 个 a：(a|a)*$ 回溯量 2^32，相对 26 个 a（2^26）慢 64 倍。
+    // 26 个 a 在快 runner 上只需 4.5s < 8s 超时，负向基线会误判通过（run 46009629186）；
+    // 控制面实测 26 个 a 已 9.2s，32 个 a 在任何 runner 上都远超 8s，探针仍在 8s 被杀，CI 耗时不变。
+    await C.call('write', { path: '/workspace/redos.txt', content: 'a'.repeat(32) + '!' });
     const t0 = Date.now();
     const r = await C.call('grep', { pattern: '(a|a)*$' });
     process.stdout.write(
