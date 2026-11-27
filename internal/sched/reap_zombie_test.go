@@ -18,10 +18,22 @@ type fakeCodegAPI struct {
 	listErr       error
 	disconnectErr error
 	disconnected  []string
+	snapshots     map[string]*CodegSessionSnapshot
+	snapshotErr   error
 }
 
 func (f *fakeCodegAPI) ListConnections(context.Context) ([]CodegConnection, error) {
 	return f.conns, f.listErr
+}
+
+func (f *fakeCodegAPI) GetSessionSnapshot(_ context.Context, id string) (*CodegSessionSnapshot, error) {
+	if f.snapshotErr != nil {
+		return nil, f.snapshotErr
+	}
+	if s, ok := f.snapshots[id]; ok {
+		return s, nil
+	}
+	return &CodegSessionSnapshot{}, nil
 }
 
 func (f *fakeCodegAPI) DisconnectConnection(_ context.Context, id string) error {

@@ -33,10 +33,20 @@ type CodegConnection struct {
 	Status    string `json:"status"`
 }
 
+// CodegSessionSnapshot 是 /api/acp_get_session_snapshot 的最小子集：
+// 只要“这条连接是否挂了会话、有没有消耗过 token”。
+type CodegSessionSnapshot struct {
+	ConversationID *int64 `json:"conversation_id"`
+	Usage          struct {
+		Used int64 `json:"used"`
+	} `json:"usage"`
+}
+
 // CodegConnectionAPI 让单测可以注入假的 codeg API。
 type CodegConnectionAPI interface {
 	ListConnections(ctx context.Context) ([]CodegConnection, error)
 	DisconnectConnection(ctx context.Context, connectionID string) error
+	GetSessionSnapshot(ctx context.Context, connectionID string) (*CodegSessionSnapshot, error)
 }
 
 // CodegHTTPAPI 是 codeg-server 本地 API 的 HTTP 实现。
@@ -145,6 +155,15 @@ func (c *CodegHTTPAPI) ListConnections(ctx context.Context) ([]CodegConnection, 
 		return nil, fmt.Errorf("list codeg connections: %w", err)
 	}
 	return out, nil
+}
+
+// GetSessionSnapshot 返回一条连接的会话快照（conversation/usage）。
+func (c *CodegHTTPAPI) GetSessionSnapshot(ctx context.Context, connectionID string) (*CodegSessionSnapshot, error) {
+	var out CodegSessionSnapshot
+	if err := c.post(ctx, "acp_get_session_snapshot", map[string]string{"connectionId": connectionID}, &out); err != nil {
+		return nil, fmt.Errorf("get session snapshot %s: %w", connectionID, err)
+	}
+	return &out, nil
 }
 
 // DisconnectConnection 关闭一条连接。连接已经不存在时视为成功（幂等）。
