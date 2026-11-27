@@ -1014,7 +1014,10 @@ func TestIsRetryableTurnFailureDispatchRegression(t *testing.T) {
 	if IsRetryableTurnFailure("rejected", "API Error: 401 Unauthorized") {
 		t.Fatal("401 rejected 不应重试")
 	}
-	if IsRetryableTurnFailure("end_turn", "API Error: 504 Gateway time-out") {
-		t.Fatal("end_turn 不应重试")
+	if !IsRetryableTurnFailure("end_turn", "API Error: 504 Gateway time-out") {
+		t.Fatal("end_turn 带明确 504 文本应重试（Step 7/8，live 已证实）")
+	}
+	if IsRetryableTurnFailure("end_turn", "Done. Crawl is running in the background.") {
+		t.Fatal("end_turn 普通总结不应重试")
 	}
 }
