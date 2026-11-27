@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -1079,6 +1080,46 @@ type acpRunner struct {
 	mcpCanonical        string
 }
 
+// openTurnRetryLog 给 TurnRetrier 的判定日志开一个落盘通道（B 层可观测性，2026-11-27）。
+//
+// 背景：TurnRetrier 的日志之前只走 r.logf，而 r.logf 只在 -log（verbose）
+// 时写 stderr；生产 spec 不带 -log，于是判定日志在生产上完全不可见，
+// 11-27 的可控 504 实测因此无法区分“prompt 没被跟踪”与“sessionId 为空”。
+// 本函数返回的 logf 把每一行同时写进落盘文件与 stderr（不再受 verbose 门控）：
+// 文件与 tasks JSONL 同目录（turn-retry.log），tasks 关掉时退回
+// $HOME/.local/state/bridge/turn-retry.log；写文件失败时只写 stderr，不致命。
+// 每行带 trace，便于多会话并发时按会话区分；内容只含判定字段，不含 prompt 文本。
+func openTurnRetryLog(tasksPath, trace string) func(string, ...any) {
+	path := ""
+	if tl := strings.TrimSpace(tasksPath); tl != "" {
+		if dir := filepath.Dir(tl); dir != "." && dir != "" {
+			path = filepath.Join(dir, "turn-retry.log")
+		}
+	}
+	if path == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			path = filepath.Join(home, ".local", "state", "bridge", "turn-retry.log")
+		}
+	}
+	var mu sync.Mutex
+	var f *os.File
+	if path != "" {
+		_ = os.MkdirAll(filepath.Dir(path), 0o755)
+		if fh, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			f = fh
+		}
+	}
+	return func(format string, args ...any) {
+		line := fmt.Sprintf("[turn-retry] %s trace=%s %s\n", time.Now().Format(time.RFC3339), trace, fmt.Sprintf(format, args...))
+		mu.Lock()
+		if f != nil {
+			_, _ = f.WriteString(line)
+		}
+		mu.Unlock()
+		_, _ = fmt.Fprint(os.Stderr, line)
+	}
+}
+
 // newAcpRunner 建 runner 并写 start 任务记录。
 func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []string, queueStarted time.Time, targets []preflight.Target) *acpRunner {
 	r := &acpRunner{
@@ -1116,7 +1157,7 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 	// 只有同一 agent 上的继续，不走换后端/本地回落（见 turnretry.go）。
 	r.turnRetry = sessionclient.NewTurnRetrier(
 		sessionclient.TurnRetryConfigFromEnv(os.LookupEnv),
-		r.logf,
+		openTurnRetryLog(cfg.tasksPath, cfg.trace),
 		func(line []byte) {
 			if r.in != nil {
 				r.in.Append(line)
