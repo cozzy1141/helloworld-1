@@ -352,6 +352,7 @@
       <div class="account-list" id="driveAccounts"></div>
       <div class="row" id="driveFinishRow" style="margin-top:12px">
         <input id="driveRedirectUrl" placeholder="粘贴跳转后的整条 URL（http://localhost:8765/?code=...）" size="70">
+        <input id="driveFinishSlug" placeholder="slug（选填，如 drive-2，确认是哪个账号）" size="30">
         <button class="act primary" id="driveFinishOauth">完成</button>
       </div>
 
@@ -1271,11 +1272,15 @@ $('#driveFinishOauth').addEventListener('click', async () => {
   driveFinishing = true;
   btn.disabled = true; btn.textContent = '处理中…';
   try {
+    const slugRaw = ($('#driveFinishSlug').value || '').trim();
+    const slug = slugRaw.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[-._]+|[-._]+$/g, '').slice(0, 40);
     const r = await api('/api/drive/oauth/finish', { method: 'POST', body: {
       redirect_url: $('#driveRedirectUrl').value.trim(),
+      slug,
     }});
     toast('Drive 凭证已保存' + (r.account ? '：' + r.account : ''));
     $('#driveRedirectUrl').value = '';
+    $('#driveFinishSlug').value = '';
     await refreshDrive();
   } catch (e) { toast(e.message, true); }
   finally { driveFinishing = false; btn.disabled = false; btn.textContent = '完成'; }
