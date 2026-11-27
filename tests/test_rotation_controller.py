@@ -47,8 +47,8 @@ def write_config(path: Path, *, enabled: bool = True, **overrides) -> None:
         "window_s": 21600,
         "drain_timeout_s": 300,
         "accounts": {
-            "primary": {"backend": "colab-a", "port": 19002, **generous_budget()},
-            "cozzy1141": {"backend": "colab-b", "port": 19003, **generous_budget()},
+            "primary": {"backend": "colab-a", "port": 19002, "budget": generous_budget()},
+            "cozzy1141": {"backend": "colab-b", "port": 19003, "budget": generous_budget()},
         },
     }
     doc.update(overrides)
@@ -752,6 +752,60 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(accounts["cozzy1141"].backend, "colab-b")
         self.assertEqual(accounts["cozzy1147"].backend, "colab-c")
         self.assertTrue(len(warnings) >= 3)
+
+    def test_config_parses_nested_budget_and_grants_configured_ttl(self):
+        # rotation.json 的预算嵌在 accounts.<slug>.budget 子键下。旧实现把
+        # 整个账号 dict 传给 _as_budget，顶层找不到 max_hours_*，静默回落
+        # Budget(4/20/3)，新租约 TTL 被砍到 4h。这里用线上同款结构断言
+        # 预算解析正确，且 _granted_window 给出配置的 11h TTL（39600s）。
+        # 不读线上真实 rotation.json：全部用临时文件构造。
+        path = self.dir / "nested-budget.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "lead_s": 3600,
+                    "window_s": 39600,  # 11h
+                    "accounts": {
+                        "primary": {
+                            "backend": "colab-a",
+                            "port": 19002,
+                            "budget": {
+                                "max_hours_24h": 24,
+                                "max_hours_7d": 168,
+                                "max_starts_24h": 5,
+                            },
+                        },
+                    },
+                }
+            )
+        )
+        cfg, accounts, warnings = rc.load_rotation_config(path)
+        self.assertEqual(warnings, [])
+        self.assertEqual(accounts["primary"].budget, rot.Budget(24.0, 168.0, 5))
+        view = rot.AccountView(
+            slug="primary", backend="colab-a", budget=accounts["primary"].budget
+        )
+        grant = rot._granted_window(view, cfg)
+        self.assertIsNotNone(grant)
+        self.assertEqual(grant[0], 39600.0)  # lease TTL = 11h
+        self.assertEqual(grant[1], 36000.0)  # 可服务 10h（扣掉 1h lead）
+
+    def test_legacy_account_without_budget_subkey_keeps_defaults(self):
+        # 没有 budget 子键的旧账号仍回落默认预算（不改变 _as_budget 语义）。
+        path = self.dir / "legacy-no-budget.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "accounts": {
+                        "primary": {"backend": "colab-a", "port": 19002},
+                    },
+                }
+            )
+        )
+        _cfg, accounts, _warnings = rc.load_rotation_config(path)
+        self.assertEqual(accounts["primary"].budget, rot.Budget(4.0, 20.0, 3))
 
 
 class FakeRuntime:

@@ -256,7 +256,11 @@ def load_rotation_config(
                     continue
                 seen_backends[backend] = slug
                 accounts[slug] = AccountConfig(
-                    backend=backend, port=port, budget=_as_budget(raw, warnings, slug)
+                    backend=backend,
+                    port=port,
+                    # 预算嵌在 accounts.<slug>.budget 子键下；传整个账号 dict 会
+                    # 在顶层找不到 max_hours_*，静默回落默认 4h/20h/3。
+                    budget=_as_budget(raw.get("budget"), warnings, slug),
                 )
     return cfg, accounts, warnings
 
