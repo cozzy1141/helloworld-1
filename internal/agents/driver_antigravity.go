@@ -121,7 +121,19 @@ func init() {
 		},
 		BypassProbe: "读 ACP session/new 的 modes.available_modes，选 yolo " +
 			"（Auto-approve all tools）；default/auto_edit 需人工确认工具，不设。",
-		MCPMode:    MCPWrapper,
+		MCPMode: MCPWrapper,
+		Configs: []ConfigFile{
+			{
+				RemotePath: "~/.gemini/antigravity-acp/settings.json",
+				LocalName:  "settings.json",
+				Format:     "json",
+				Template:   antigravitySettingsJSON,
+				Validate:   validateAntigravitySettings,
+			},
+		},
+		// antigravity 没有只读的模型列举命令；auth.type 由 settings.json
+		// schema 校验，模型列表只能靠 ACP session/new，故 Argv 留空。
+		Probe:      Probe{},
 		HistoryDir: "~/.gemini/antigravity-acp/conversations/",
 		SmokeTest:  "读一个已知内容的临时文件并回报其中的 token；transcript 需见 tool_call + 正常 turn_end。",
 		Resident:   false,

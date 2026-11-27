@@ -40,6 +40,11 @@ type CreateOptions struct {
 	Install InstallOptions
 	// ManifestPath 是登记 manifest 的路径（空=默认）。
 	ManifestPath string
+	// RemoteEnsure 在本地安装/认证之后、注册之前确保远端工件与配置。
+	// 生产由 cmd/bridge 注入；nil 表示不做远端检查（仅离线/dry-run）。
+	RemoteEnsure func(ctx context.Context, d Driver) error
+	// RemoteProbe 在冒烟前对远端做功能探针；nil 表示不探。
+	RemoteProbe func(ctx context.Context, d Driver) error
 	// Resident 指定登记为常驻（默认 false=按需）。
 	Resident bool
 	// DryRun=true 只探测与打印计划，不安装/不注册/不写盘。
@@ -71,6 +76,7 @@ const (
 	StepProbe    = "probe"
 	StepInstall  = "install"
 	StepAuth     = "auth"
+	StepConfig   = "config"
 	StepRender   = "render"
 	StepRegister = "register"
 	StepSmoke    = "smoke"
@@ -138,6 +144,18 @@ func Create(ctx context.Context, id string, opts CreateOptions) (CreateResult, e
 		res.Installed = bin
 	}
 
+	// 2.5 远端工件：本地装好之后、认证/注册之前 ensure 远端 adapter，
+	// 失败即返回，不注册“控制面成功、远端不可用”的半成品。
+	if opts.RemoteEnsure != nil {
+		if opts.DryRun {
+			opts.logf("②.5 远端工件：dry-run 跳过安装")
+		} else if err := opts.RemoteEnsure(ctx, d); err != nil {
+			return res, stepErr(StepInstall, fmt.Errorf("远端工件: %w", err))
+		} else {
+			opts.logf("②.5 远端工件已 ensure（%s）", d.AdapterPath)
+		}
+	}
+
 	// 3. 配认证：gateway-key 必须拿到 key，否则干净失败（绝不伪造通过）。
 	authKey := opts.AuthKey
 	var baseURL string
@@ -156,15 +174,45 @@ func Create(ctx context.Context, id string, opts CreateOptions) (CreateResult, e
 	}
 	opts.logf("③ 认证：%s（base=%s）", d.Auth.Kind, baseURL)
 
+	// 3.5 渲染/校验配置：写控制面 agent-configs 目录（0600 + manifest），
+	// 并把 -config-dir/-config-manifest 注入 spec，供 acp-remote 会话前推送。
+	dRender := d
+	cfgDir := AgentConfigDir(d.RegistryID)
+	var rendered map[string][]byte
+	if len(d.Configs) > 0 {
+		auth := AuthMaterial{Key: authKey, BaseURL: baseURL}
+		dRender.ExtraArgs = append(append(append([]string{}, d.ExtraArgs...),
+			"-config-dir", cfgDir, "-config-manifest", AgentConfigManifest))
+		if opts.DryRun {
+			var cerr error
+			rendered, cerr = RenderConfigs(d, auth)
+			if cerr != nil {
+				return res, stepErr(StepConfig, cerr)
+			}
+			opts.logf("③.5 配置校验通过（dry-run 不落盘）：%s", cfgDir)
+		} else {
+			var cerr error
+			rendered, cerr = WriteAgentConfigs(d, auth, cfgDir)
+			if cerr != nil {
+				return res, stepErr(StepConfig, cerr)
+			}
+			opts.logf("③.5 配置已写：%s（%d 个文件）", cfgDir, len(rendered))
+		}
+	}
+
 	// 4. 渲染 spec。
 	tplPath := templatePath()
 	tpl, err := LoadSpec(tplPath)
 	if err != nil {
 		return res, stepErr(StepRender, fmt.Errorf("读模板 %s: %w", tplPath, err))
 	}
-	spec, err := RenderSpec(tpl, d, authKey)
+	spec, err := RenderSpec(tpl, dRender, authKey)
 	if err != nil {
 		return res, stepErr(StepRender, err)
+	}
+	// spec 渲染后再校验一遍配置内容，防止渲染过程改坏。
+	if err := ValidateConfigs(d, rendered); err != nil {
+		return res, stepErr(StepConfig, err)
 	}
 	res.Spec = spec
 	res.SpecPath = opts.SpecPath
@@ -201,6 +249,15 @@ func Create(ctx context.Context, id string, opts CreateOptions) (CreateResult, e
 	}
 	res.Registered = true
 	opts.logf("⑤ 已注册并在 list 中核对通过")
+
+	// 5.5 远端功能探针（冒烟前）：失败即注销，不留下远端不可用的注册项。
+	if opts.RemoteProbe != nil {
+		if err := opts.RemoteProbe(ctx, d); err != nil {
+			_ = reg.DeleteCustomAgent(ctx, d.RegistryID)
+			return res, stepErr(StepSmoke, fmt.Errorf("远端探针: %w", err))
+		}
+		opts.logf("⑤.5 远端探针通过")
+	}
 
 	// 6. 冒烟。
 	smoke := opts.Smoke

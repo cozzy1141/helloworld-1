@@ -15,7 +15,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -24,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -33,6 +36,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/stickland1101/bridge/internal/agents"
 	"github.com/stickland1101/bridge/internal/artifact"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/mcpbridge"
@@ -761,6 +765,8 @@ type acpFlags struct {
 	envFrom         string
 	settingsPath    string
 	artifactsPath   string
+	configDir       string
+	configManifest  string
 	ensure          bool
 	localAdapter    string
 	noLocalFallback bool
@@ -811,6 +817,8 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 	envFrom := fs.String("env-from", defaultEnvFrom(), "本地 0600 KEY=VALUE 密钥文件（默认 ~/.config/bridge/acp-remote.env；文件值优先于进程环境）")
 	settingsPath := fs.String("settings", defaultSettingsPath(), "本地 claude 原配置 settings.json（默认 ~/.claude/settings.json；其 env 块里的模型变量优先于 spec 注入的进程环境，密钥除外；空=禁用）")
 	artifactsPath := fs.String("artifacts", "", "工件清单路径（默认 ~/.config/bridge/artifacts.json，缺省用内置清单）")
+	configDir := fs.String("config-dir", "", "控制面 agent 配置目录（含 agent-configs.json manifest；空=不推送）")
+	configManifest := fs.String("config-manifest", "agent-configs.json", "配置 manifest 文件名")
 	ensure := fs.Bool("ensure", true, "启动前确保远端 adapter/CLI 存在（幂等，只做校验时很快）")
 	localAdapter := fs.String("local-adapter", os.Getenv("ACP_REMOTE_LOCAL_ADAPTER"), "远端不可用时可改跑的本地 adapter（空=不回落本地）")
 	noLocalFallback := fs.Bool("no-local-fallback", false, "禁用本地 adapter 回退")
@@ -847,6 +855,7 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 		estMB: *estMB, traceFlag: *traceFlag, tasksFlag: *tasksFlag,
 		envFile: *envFile, envFrom: *envFrom, settingsPath: *settingsPath,
 		artifactsPath: *artifactsPath, ensure: *ensure,
+		configDir: *configDir, configManifest: *configManifest,
 		localAdapter: *localAdapter, noLocalFallback: *noLocalFallback,
 		pathRewrite: *pathRewrite, mcpTunnel: *mcpTunnel, mcpURL: *mcpURL,
 		mcpSecret: *mcpSecret, mcpWrapper: *mcpWrapper,
@@ -1314,7 +1323,7 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	ctx := context.Background()
 	mgr := sched.NewManager(cfg.policy, sched.OpenStore(""))
 	opts := preflight.Options{NeedSession: true, Agent: cfg.agent, EstMB: cfg.estMB, RemoteOnly: true,
-		Routing: &cfg.policy.Routing}
+		Routing: &cfg.policy.Routing, AdapterPath: f.adapter}
 	targets, rejected := remoteTargets(cfg.rt, ctx, f.backend, opts, f.fallback, cfg.trace)
 	queueStarted, targets, rejected := waitForTargets(cfg.rt, ctx, f, opts, cfg.agent, cfg.estMB, cfg.trace, targets, rejected)
 	r := newAcpRunner(f, cfg, mgr, envPairs, queueStarted, targets)
@@ -1374,6 +1383,22 @@ var artifactStep = stepSpec{
 	localReason: "artifact ensure failed",
 	localLog:    "工件准备失败；本地回退",
 	fatalFormat: "远端工件准备失败: %v (backend=%s trace=%s)",
+	adapterStep: true,
+}
+
+var configStep = stepSpec{
+	nextLabel:   "配置推送失败",
+	localReason: "agent config failed",
+	localLog:    "agent 配置校验/推送失败；本地回退",
+	fatalFormat: "agent 配置校验/推送失败: %v (backend=%s trace=%s)",
+	adapterStep: true,
+}
+
+var probeStep = stepSpec{
+	nextLabel:   "功能探针失败",
+	localReason: "agent probe failed",
+	localLog:    "agent 功能探针失败；本地回退",
+	fatalFormat: "agent 功能探针失败: %v (backend=%s trace=%s)",
 	adapterStep: true,
 }
 
@@ -1439,6 +1464,24 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			if err := ensureArtifacts(ctx, c, f.artifactsPath, f.adapter,
 				envValue(r.envPairs, "CLAUDE_CODE_EXECUTABLE"), f.verbose); err != nil {
 				if s := r.handleStepError(b.Name, err, "artifact_failed", i, len(targets), artifactStep); s.action != stepNext {
+					return s.code, s.fatal
+				}
+				continue
+			}
+		}
+
+		if f.configDir != "" {
+			if err := ensureAgentConfig(ctx, c, f.configDir, f.configManifest); err != nil {
+				if s := r.handleStepError(b.Name, err, "agent_config_invalid", i, len(targets), configStep); s.action != stepNext {
+					return s.code, s.fatal
+				}
+				continue
+			}
+		}
+
+		if drv, ok := driverForAdapter(f.adapter); ok && len(drv.Probe.Argv) > 0 {
+			if err := runAgentProbe(ctx, c, f.adapter, drv.Probe); err != nil {
+				if s := r.handleStepError(b.Name, err, "agent_probe_failed", i, len(targets), probeStep); s.action != stepNext {
 					return s.code, s.fatal
 				}
 				continue
@@ -1697,6 +1740,170 @@ func remoteTargets(rt *router.Router, ctx context.Context, want string,
 	return plan.Ordered, plan.RejectedText()
 }
 
+// tailText 截取末尾 max 字节（探针输出进错误用）。
+func tailText(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= max {
+		return s
+	}
+	return "…" + s[len(s)-max:]
+}
+
+// driverForAdapter 按远端 adapter 路径找驱动（探针/配置只对已知驱动生效）。
+func driverForAdapter(adapter string) (agents.Driver, bool) {
+	for _, d := range agents.All() {
+		if d.AdapterPath == adapter {
+			return d, true
+		}
+	}
+	return agents.Driver{}, false
+}
+
+// remoteHome 读取执行端 HOME（配置文件的 ~ 按它展开）。
+func remoteHome(ctx context.Context, c *client.Client) (string, error) {
+	var out strings.Builder
+	code, err := c.Exec(ctx, client.ExecReq{
+		Argv: []string{"/bin/sh", "-c", `printf %s "$HOME"`}, Cwd: "/tmp", TimeoutS: 30,
+	}, func(ev client.Event) {
+		if ev.T == "out" {
+			out.Write(ev.Bytes())
+		}
+	})
+	if err != nil {
+		return "", err
+	}
+	if code != 0 || strings.TrimSpace(out.String()) == "" {
+		return "", fmt.Errorf("读取远端 HOME 失败 (exit=%d)", code)
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+type agentConfigEntry struct {
+	Remote string `json:"remote"`
+	File   string `json:"file"`
+	Mode   string `json:"mode"`
+	SHA256 string `json:"sha256"`
+}
+
+// ensureAgentConfig 把控制面 agent-configs 目录里的配置推送到远端：
+// 校验本地 sha256 → 比较远端内容 → 临时名 + chmod + mv 原子替换 → 回读校验。
+func ensureAgentConfig(ctx context.Context, c *client.Client, localDir, manifestName string) error {
+	if strings.TrimSpace(localDir) == "" {
+		return nil
+	}
+	if manifestName == "" {
+		manifestName = agents.AgentConfigManifest
+	}
+	raw, err := os.ReadFile(filepath.Join(localDir, manifestName))
+	if err != nil {
+		return fmt.Errorf("读配置清单: %w", err)
+	}
+	var entries []agentConfigEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return fmt.Errorf("解析配置清单 %s: %w", manifestName, err)
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	home, err := remoteHome(ctx, c)
+	if err != nil {
+		return fmt.Errorf("展开远端 ~: %w", err)
+	}
+	for _, e := range entries {
+		remote := e.Remote
+		if strings.HasPrefix(remote, "~/") {
+			remote = path.Join(home, remote[2:])
+		} else if remote == "~" {
+			remote = home
+		}
+		if !path.IsAbs(remote) || strings.ContainsAny(remote, "\x00\n\r") {
+			return fmt.Errorf("非法的远端配置路径 %q", e.Remote)
+		}
+		local := filepath.Join(localDir, filepath.Base(e.File))
+		data, err := os.ReadFile(local)
+		if err != nil {
+			return fmt.Errorf("读本地配置 %s: %w", local, err)
+		}
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); got != e.SHA256 {
+			return fmt.Errorf("%s 本地 sha256 不匹配（期望 %s 得到 %s），先重跑 bridge agent create", e.File, e.SHA256, got)
+		}
+		if cur, gerr := c.GetFile(ctx, remote); gerr == nil {
+			curSum := sha256.Sum256(cur)
+			if hex.EncodeToString(curSum[:]) == e.SHA256 {
+				continue
+			}
+		}
+		dir := path.Dir(remote)
+		mode := int64(0o600)
+		if e.Mode != "" {
+			if m, perr := strconv.ParseInt(strings.TrimPrefix(e.Mode, "0o"), 8, 32); perr == nil {
+				mode = m
+			}
+		}
+		if code, xerr := c.Exec(ctx, client.ExecReq{
+			Argv: []string{"/bin/sh", "-c", `mkdir -p "$1"`, "cfg-mkdir", dir}, Cwd: "/tmp", TimeoutS: 30,
+		}, nil); xerr != nil || code != 0 {
+			return fmt.Errorf("创建远端配置目录 %s 失败: %v (exit=%d)", dir, xerr, code)
+		}
+		tmpName := "." + path.Base(remote) + ".tmp"
+		if err := c.PutFile(ctx, dir, tmpName, data, mode); err != nil {
+			return fmt.Errorf("写入远端配置 %s: %w", remote, err)
+		}
+		if err := chmodRemote(ctx, c, path.Join(dir, tmpName), os.FileMode(mode)); err != nil {
+			return fmt.Errorf("收紧远端配置权限 %s: %w", remote, err)
+		}
+		if code, xerr := c.Exec(ctx, client.ExecReq{
+			Argv: []string{"/bin/sh", "-c", `mv -f "$1" "$2"`, "cfg-mv", path.Join(dir, tmpName), remote},
+			Cwd:  "/tmp", TimeoutS: 30,
+		}, nil); xerr != nil || code != 0 {
+			return fmt.Errorf("原子替换远端配置 %s 失败: %v (exit=%d)", remote, xerr, code)
+		}
+		got, gerr := c.GetFile(ctx, remote)
+		if gerr != nil {
+			return fmt.Errorf("回读远端配置 %s: %w", remote, gerr)
+		}
+		gotSum := sha256.Sum256(got)
+		if hex.EncodeToString(gotSum[:]) != e.SHA256 {
+			return fmt.Errorf("远端配置 %s 推送后 sha256 不匹配", remote)
+		}
+	}
+	return nil
+}
+
+// runAgentProbe 在远端执行只读功能探针；退出码 0 且 ExpectAll 全命中才通过。
+func runAgentProbe(ctx context.Context, c *client.Client, adapter string, p agents.Probe) error {
+	if len(p.Argv) == 0 {
+		return nil
+	}
+	timeout := p.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	argv := append([]string{adapter}, p.Argv...)
+	var out strings.Builder
+	code, err := c.Exec(ctx, client.ExecReq{
+		Argv: argv, Cwd: "/tmp", TimeoutS: int(timeout / time.Second),
+	}, func(ev client.Event) {
+		if ev.T == "out" || ev.T == "err" {
+			out.Write(ev.Bytes())
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("执行探针 %v: %w", p.Argv, err)
+	}
+	text := out.String()
+	if code != 0 {
+		return fmt.Errorf("探针 %v 退出码 %d: %s", p.Argv, code, tailText(redactSecrets(text), 300))
+	}
+	for _, want := range p.ExpectAll {
+		if !strings.Contains(text, want) {
+			return fmt.Errorf("探针输出缺少 %q: %s", want, tailText(redactSecrets(text), 300))
+		}
+	}
+	return nil
+}
+
 // ensureArtifacts 在会话启动前确保 adapter/CLI 存在。清单没声明的 adapter
 // 不擅自下载，只做存在性检查，避免把用户自建路径覆盖掉。
 func ensureArtifacts(ctx context.Context, c *client.Client, manifestPath, adapter, claudeExe string, verbose bool) error {
@@ -1749,6 +1956,19 @@ func ensureArtifacts(ctx context.Context, c *client.Client, manifestPath, adapte
 	}
 	if _, err := artifact.Ensure(ctx, c, m.Subset(specs), opts); err != nil {
 		return err
+	}
+	// required=false 的工件失败只告警，Ensure 仍返回 nil；这里复核 provides，
+	// 缺一个就 fail-closed，不能让会话带着缺失的 adapter 启动。
+	for _, s := range specs {
+		for _, p := range s.Provides {
+			st, err := c.Stat(ctx, p)
+			if err != nil {
+				return fmt.Errorf("探测远端 %s: %w", p, err)
+			}
+			if !st.Exists {
+				return fmt.Errorf("artifact ensure 后仍缺少 %s（清单 %s 声明 required=%v）", p, src, s.Required == nil || *s.Required)
+			}
+		}
 	}
 	if claudeExe != "" && !m.Covers(claudeExe) {
 		st, err := c.Stat(ctx, claudeExe)

@@ -275,6 +275,9 @@ func rewriteArgs(args []string, d Driver) []string {
 	for _, kv := range sortedSets(d) {
 		out = append(out, "-set", kv)
 	}
+	// acp-remote 外壳参数（如 -config-dir/-config-manifest），必须在 ACP
+	// 位置参数之前，否则会被 flag 解析当成 adapter 参数。
+	out = append(out, d.ExtraArgs...)
 	// 驱动的位置参数（放末尾）。
 	if len(d.ACPArgs) > 0 {
 		if strings.HasPrefix(d.ACPArgs[0], "-") {

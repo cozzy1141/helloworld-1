@@ -42,6 +42,8 @@ type Options struct {
 	EstMB int64
 	// RemoteOnly 排除本机后端（acp-remote / sync 必须远端）。
 	RemoteOnly bool
+	// AdapterPath 是远端 adapter 路径；非空时走 router 的 allowed-roots 检查。
+	AdapterPath string
 	// Routing 是分流策略（sched.json 的 routing 段）；nil 等价于零值
 	//（priority、无 Order，行为与改动前完全一致）。
 	Routing *sched.RoutingPolicy
@@ -140,7 +142,7 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		rows = rt.All(ctx)
 	}
 	req := router.Request{NeedSession: opts.NeedSession, Agent: opts.Agent, EstMB: opts.EstMB,
-		NeedRemote: opts.RemoteOnly, Routing: opts.Routing}
+		NeedRemote: opts.RemoteOnly, Routing: opts.Routing, AdapterPath: opts.AdapterPath}
 	now := opts.now()
 
 	for _, row := range rows {

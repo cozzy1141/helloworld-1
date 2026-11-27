@@ -70,6 +70,20 @@ func init() {
 		},
 		BypassProbe: "codex-acp 的权限/审批策略由 config.toml 与 ACP session 配置决定；冒烟只看 tool_call 是否发生，不依赖权限模式。",
 		MCPMode:     MCPWrapper,
+		Configs: []ConfigFile{
+			{
+				// codex 从 CODEX_HOME 读 config.toml；驱动 Env 把 CODEX_HOME
+				// 指到 /work/.codex，因此远端路径固定。
+				RemotePath: "/work/.codex/config.toml",
+				LocalName:  "config.toml",
+				Format:     "toml",
+				Render:     renderCodexConfig,
+				Validate:   validateCodexConfig,
+			},
+		},
+		// codex-acp 没有只读的 --list-models；模型是否生效只能靠
+		// session/new + config.toml schema 校验，故 Argv 留空。
+		Probe: Probe{},
 		// 本地冒烟在 initialize 后先 authenticate(api-key)，再 session/new。
 		SmokeAuth: "api-key",
 		// 本地冒烟把远端 CODEX_HOME 指到控制面可用目录（内含同一份 config.toml）。

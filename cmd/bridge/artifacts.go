@@ -133,8 +133,18 @@ func printArtifactList(m *artifact.Manifest, src string, jsonOut bool) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "NAME\tKIND\tDEST\tSHA256\tPROVIDES")
 	for _, s := range m.Artifacts {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", s.Name, s.Kind, s.Dest,
-			s.SHA256[:12], strings.Join(s.Provides, ","))
+		dest := s.Dest
+		if dest == "" {
+			dest = s.Prefix
+		}
+		sha := s.SHA256
+		if len(sha) >= 12 {
+			sha = sha[:12]
+		} else if sha == "" {
+			sha = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", s.Name, s.Kind, dest, sha,
+			strings.Join(s.Provides, ","))
 	}
 	w.Flush()
 	for _, l := range m.Links {

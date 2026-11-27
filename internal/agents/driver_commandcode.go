@@ -22,6 +22,8 @@ package agents
 //	    gptload/deepseek-flash；无 403、无 MCP 挂起。
 //	(d) 执行端验证待通路恢复后补做（2026-11-26 13:29–13:45 relay agent 组 agents=0、
 //	    ping 全丢、agent 503）。
+import "time"
+
 const (
 	commandCodePackage = "command-code"
 	// commandCodePin 是实测可用的固定版本。升级须重走 create 的 2–6 步验证。
@@ -77,8 +79,29 @@ func init() {
 		},
 		BypassProbe: "读快照 available_modes，选含 Bypass 的项；实测 command-code-remote 报 bypass（Bypass Permissions），设完须隔几秒重读快照核对。",
 		MCPMode:     MCPWrapper,
-		HistoryDir:  "~/.commandcode/projects/",
-		SmokeTest:   "读一个已知内容的临时文件并回报其中的 token；transcript 需见 tool_call + 正常 end_turn。",
-		Resident:    false,
+		Configs: []ConfigFile{
+			{
+				RemotePath: "~/.commandcode/providers.json",
+				LocalName:  "providers.json",
+				Format:     "json",
+				Render:     renderCommandCodeProviders,
+				Validate:   validateCommandCodeProviders,
+			},
+			{
+				RemotePath: "~/.commandcode/config.json",
+				LocalName:  "config.json",
+				Format:     "json",
+				Template:   `{"model": "` + commandCodeModel + `"}`,
+				Validate:   validateCommandCodeConfig,
+			},
+		},
+		Probe: Probe{
+			Argv:      []string{"--list-models"},
+			ExpectAll: []string{"GPTLoad gateway", "gptload/deepseek-flash"},
+			Timeout:   30 * time.Second,
+		},
+		HistoryDir: "~/.commandcode/projects/",
+		SmokeTest:  "读一个已知内容的临时文件并回报其中的 token；transcript 需见 tool_call + 正常 end_turn。",
+		Resident:   false,
 	})
 }

@@ -51,6 +51,11 @@ type SmokeOptions struct {
 	Authenticate string
 	// Cwd 是会话工作目录（放一个已知内容的探针文件）。
 	Cwd string
+	// ExpectModel / ExpectProvider 非空时，断言 session/new 返回的模型列表
+	// 含目标 model id / provider（适用于 pi/opencode/qoder/antigravity 等能
+	// 在 session/new 里看到模型列表的 agent）。
+	ExpectModel    string
+	ExpectProvider string
 	// Timeout 是整体超时（默认 3 分钟）。
 	Timeout time.Duration
 	// Logf 接收进度（可为 nil）。
@@ -278,12 +283,38 @@ func RunSmoke(ctx context.Context, opts SmokeOptions) SmokeResult {
 				case newID: // session/new 返回 sessionId → prompt
 					var r struct {
 						SessionID string `json:"sessionId"`
+						Models    []struct {
+							ModelID  string `json:"modelId"`
+							ID       string `json:"id"`
+							Name     string `json:"name"`
+							Provider string `json:"provider"`
+						} `json:"models"`
 					}
 					_ = json.Unmarshal(m.Result, &r)
 					sessionID = r.SessionID
 					if sessionID == "" {
 						res.Error = "session/new 没返回 sessionId: " + tail(string(m.Result), 300)
 						return finish()
+					}
+					if opts.ExpectModel != "" || opts.ExpectProvider != "" {
+						if len(r.Models) == 0 {
+							res.Error = fmt.Sprintf("session/new 未返回模型列表，无法断言 provider/model（期望 %s/%s）",
+								opts.ExpectProvider, opts.ExpectModel)
+							return finish()
+						}
+						var hay strings.Builder
+						for _, mod := range r.Models {
+							hay.WriteString(mod.ModelID + " " + mod.ID + " " + mod.Name + " " + mod.Provider + "\n")
+						}
+						list := hay.String()
+						if opts.ExpectModel != "" && !strings.Contains(list, opts.ExpectModel) {
+							res.Error = fmt.Sprintf("session/new 模型列表缺少 %q: %s", opts.ExpectModel, tail(list, 300))
+							return finish()
+						}
+						if opts.ExpectProvider != "" && !strings.Contains(list, opts.ExpectProvider) {
+							res.Error = fmt.Sprintf("session/new 模型列表缺少 provider %q: %s", opts.ExpectProvider, tail(list, 300))
+							return finish()
+						}
 					}
 					opts.logf("冒烟：session %s", sessionID)
 					promptSent = true

@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -38,7 +39,9 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/stickland1101/bridge/internal/agents"
+	"github.com/stickland1101/bridge/internal/artifact"
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/sched"
 )
 
@@ -110,6 +113,10 @@ type agentDeps struct {
 
 	// RemoteCheck 检查执行端上 adapter 是否存在。返回 exists / 描述 / 错误。
 	RemoteCheck func(ctx context.Context, adapter string) (bool, string, error)
+	// RemoteVerify 遍历全部远端后端，报告每个后端的 adapter 状态。
+	RemoteVerify func(ctx context.Context, adapter string) ([]agents.RemoteStatus, error)
+	// RemoteEnsure 在缺失时确保远端 adapter 存在（安装）。
+	RemoteEnsure func(ctx context.Context, adapter string) error
 	// Smoke 派一个只读小任务，确认新会话能跑完一轮。
 	Smoke func(ctx context.Context, agentID string, timeout time.Duration) error
 	// PurgeRemote 删除执行端上的 /work/<adapter>。
@@ -162,6 +169,8 @@ func defaultAgentDeps() (*agentDeps, error) {
 		Poll:           5 * time.Second,
 	}
 	deps.RemoteCheck = defaultRemoteCheck("", "", deps.Now)
+	deps.RemoteVerify = defaultRemoteVerify("", "", deps.Now)
+	deps.RemoteEnsure = defaultRemoteEnsure("", "")
 	deps.Smoke = defaultSmoke
 	deps.PurgeRemote = defaultPurgeRemote("", "")
 	return deps, nil
@@ -532,6 +541,8 @@ func cmdAgent(args []string) {
 	}
 	if *cfgPath != "" || *backend != "" {
 		deps.RemoteCheck = defaultRemoteCheck(*cfgPath, *backend, deps.Now)
+		deps.RemoteVerify = defaultRemoteVerify(*cfgPath, *backend, deps.Now)
+		deps.RemoteEnsure = defaultRemoteEnsure(*cfgPath, *backend)
 		deps.PurgeRemote = defaultPurgeRemote(*cfgPath, *backend)
 	}
 
@@ -739,14 +750,32 @@ func agentLoad(ctx context.Context, deps *agentDeps, id string, opts agentOption
 	fmt.Fprintf(deps.Out, "spec: %s（%s, sha=%s）\n", specFile, info.Platform, shortSHA(info.SHA256))
 
 	if !opts.SkipRemoteCheck && info.Adapter != "" {
-		exists, detail, err := deps.RemoteCheck(ctx, info.Adapter)
-		if err != nil {
-			return fmt.Errorf("远端产物检查失败（可用 -skip-remote-check 跳过）: %w", err)
+		if deps.RemoteEnsure != nil {
+			if err := deps.RemoteEnsure(ctx, info.Adapter); err != nil {
+				return fmt.Errorf("远端工件 ensure 失败（可用 -skip-remote-check 跳过）: %w", err)
+			}
 		}
-		if !exists {
-			return fmt.Errorf("远端产物不存在: %s（%s）；先跑 bridge artifacts ensure 或补装", info.Adapter, detail)
+		if deps.RemoteVerify != nil {
+			stats, err := deps.RemoteVerify(ctx, info.Adapter)
+			if err != nil {
+				return fmt.Errorf("远端产物检查失败（可用 -skip-remote-check 跳过）: %w", err)
+			}
+			for _, s := range stats {
+				if !s.Exists {
+					return fmt.Errorf("远端产物不存在: %s（backend=%s）；先跑 bridge artifacts ensure 或补装", info.Adapter, s.Backend)
+				}
+			}
+			fmt.Fprintf(deps.Out, "远端产物: %s 在 %d 个后端存在\n", info.Adapter, len(stats))
+		} else {
+			exists, detail, err := deps.RemoteCheck(ctx, info.Adapter)
+			if err != nil {
+				return fmt.Errorf("远端产物检查失败（可用 -skip-remote-check 跳过）: %w", err)
+			}
+			if !exists {
+				return fmt.Errorf("远端产物不存在: %s（%s）；先跑 bridge artifacts ensure 或补装", info.Adapter, detail)
+			}
+			fmt.Fprintf(deps.Out, "远端产物: %s 存在（%s）\n", info.Adapter, detail)
 		}
-		fmt.Fprintf(deps.Out, "远端产物: %s 存在（%s）\n", info.Adapter, detail)
 	}
 
 	before, regErr := deps.API.ListCustomAgents(ctx)
@@ -993,17 +1022,32 @@ func agentStatus(ctx context.Context, deps *agentDeps, id string, opts agentOpti
 
 	out := map[string]any{"id": id}
 	specFile := deps.specPath(id)
+	adapter := ""
 	if _, info, serr := readSpec(specFile); serr == nil {
 		out["specFile"] = specFile
 		out["adapter"] = info.Adapter
+		adapter = info.Adapter
 		out["sha256"] = info.SHA256
 		out["args"] = info.Args
 	} else if _, info, derr := readSpec(deps.disabledPath(id)); derr == nil {
 		out["specFile"] = deps.disabledPath(id) + "（已归档）"
 		out["adapter"] = info.Adapter
+		adapter = info.Adapter
 		out["sha256"] = info.SHA256
 	} else {
 		out["specFile"] = nil
+	}
+	if adapter == "" {
+		if d, ok := agents.Get(id); ok {
+			adapter = d.AdapterPath
+		}
+	}
+	if adapter != "" && deps.RemoteVerify != nil {
+		if stats, verr := deps.RemoteVerify(ctx, adapter); verr == nil {
+			out["remote"] = stats
+		} else {
+			out["remote"] = "error: " + verr.Error()
+		}
 	}
 	if inManifest {
 		out["resident"] = entry.Resident
@@ -1104,8 +1148,43 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 	}
 
 	residentErrs := map[string]string{}
+	remoteErrs := map[string]string{}
 	for _, a := range m.Agents {
 		if !a.Resident {
+			// 非 resident：只做轻量 verify（adapter stat），只报不装，
+			// 避免按需 agent 被 reconcile 意外拉起。
+			id := normalizeAgentID(a.RegistryID)
+			adapter := a.Adapter
+			if adapter == "" {
+				if d, ok := agents.Get(id); ok {
+					adapter = d.AdapterPath
+				}
+			}
+			if adapter == "" || deps.RemoteVerify == nil {
+				continue
+			}
+			stats, verr := deps.RemoteVerify(ctx, adapter)
+			if verr != nil {
+				fmt.Fprintf(deps.Out, "%-16s REMOTE ERROR %v\n", id, verr)
+				remoteErrs[id] = verr.Error()
+				problems++
+				continue
+			}
+			ok := false
+			for _, s := range stats {
+				if s.Exists {
+					ok = true
+				}
+			}
+			if !ok {
+				msg := fmt.Sprintf("远端 adapter 缺失: %s（只报不装）", adapter)
+				fmt.Fprintf(deps.Out, "%-16s REMOTE %s\n", id, msg)
+				remoteErrs[id] = msg
+				problems++
+			} else {
+				fmt.Fprintf(deps.Out, "%-16s REMOTE ok（%d 个后端）\n", id, len(stats))
+			}
+			upsertAgentStatus(st, id, func(r *agents.AgentStatusRec) { r.Remote = stats })
 			continue
 		}
 		id := normalizeAgentID(a.RegistryID)
@@ -1201,6 +1280,8 @@ func agentReconcile(ctx context.Context, deps *agentDeps, opts agentOptions) err
 					} else {
 						r.Error = ""
 					}
+				} else if msg, bad := remoteErrs[id]; bad {
+					r.Error = msg
 				}
 			})
 		}
@@ -1420,6 +1501,19 @@ func (d *agentDeps) readSpecOrRestore(registered *sched.CodegCustomAgent, isReg 
 	return json.RawMessage(body), info, path, nil
 }
 
+// codegCLITimeout 把 Go duration 转成 codeg-cli 接受的单一单位（秒）。
+// 不要用 timeout.String()：3 分钟会输出 3m0s，被 codeg-cli 拒绝（exit 2）。
+func codegCLITimeout(d time.Duration) string {
+	if d <= 0 {
+		d = 3 * time.Minute
+	}
+	secs := int64(d / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	return strconv.FormatInt(secs, 10) + "s"
+}
+
 // defaultSmoke 用 codeg-cli 派一个只读小任务，确认新会话能跑完一轮。
 func defaultSmoke(ctx context.Context, agentID string, timeout time.Duration) error {
 	bin, err := exec.LookPath("codeg-cli")
@@ -1431,7 +1525,7 @@ func defaultSmoke(ctx context.Context, agentID string, timeout time.Duration) er
 	cmd := exec.CommandContext(cctx, bin, "run",
 		"-a", normalizeAgentType(agentID),
 		"-w", os.TempDir(),
-		"--timeout", timeout.String(),
+		"--timeout", codegCLITimeout(timeout),
 		"--no-stdin", "--no-color", "-q",
 		"-p", "Reply with exactly: OK")
 	out, err := cmd.CombinedOutput()
@@ -1439,6 +1533,102 @@ func defaultSmoke(ctx context.Context, agentID string, timeout time.Duration) er
 		return fmt.Errorf("codeg-cli 退出失败: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// defaultRemoteVerify 遍历预检出的全部远端后端，逐端 stat adapter。
+func defaultRemoteVerify(cfgPath, backend string, now func() time.Time) func(context.Context, string) ([]agents.RemoteStatus, error) {
+	return func(ctx context.Context, adapter string) ([]agents.RemoteStatus, error) {
+		if strings.TrimSpace(adapter) == "" {
+			return nil, nil
+		}
+		rt := mustRouter(cfgPath)
+		mgr := sched.NewManager(loadExecPolicy(), sched.OpenStore(""))
+		opts := preflight.Options{Want: backend, NeedSession: false, RemoteOnly: true}
+		plan, err := preflight.Choose(ctx, rt, mgr, opts)
+		if err != nil {
+			return nil, err
+		}
+		if len(plan.Ordered) == 0 {
+			return nil, fmt.Errorf("没有可用的远端后端：%s", plan.RejectedText())
+		}
+		names := make([]string, 0, len(plan.Ordered))
+		stats := map[string]bool{}
+		statErrs := map[string]error{}
+		for _, target := range plan.Ordered {
+			c := client.New(target.Backend)
+			st, serr := c.Stat(ctx, adapter)
+			if serr != nil {
+				statErrs[target.Backend.Name] = serr
+			} else {
+				stats[target.Backend.Name] = st.Exists
+			}
+			names = append(names, target.Backend.Name)
+		}
+		out, firstErr := verifyAdapters(adapter, names, func(name string) (bool, error) {
+			return stats[name], statErrs[name]
+		})
+		return out, firstErr
+	}
+}
+
+// verifyAdapters 把多个后端的 stat 结果聚合成 RemoteStatus（纯函数便于单测）。
+func verifyAdapters(adapter string, backends []string, stat func(string) (bool, error)) ([]agents.RemoteStatus, error) {
+	out := make([]agents.RemoteStatus, 0, len(backends))
+	var firstErr error
+	for _, name := range backends {
+		rs := agents.RemoteStatus{Backend: name, Adapter: adapter}
+		exists, err := stat(name)
+		if err != nil {
+			rs.Error = err.Error()
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			rs.Exists = exists
+			if !exists {
+				rs.Error = "adapter 不存在"
+			}
+		}
+		out = append(out, rs)
+	}
+	return out, firstErr
+}
+
+// defaultRemoteEnsure 按内嵌工件清单 ensure 远端 adapter；已存在时只 stat。
+func defaultRemoteEnsure(cfgPath, backend string) func(context.Context, string) error {
+	return func(ctx context.Context, adapter string) error {
+		adapter = strings.TrimSpace(adapter)
+		if adapter == "" {
+			return nil
+		}
+		m, src, err := artifact.LoadOrDefault("")
+		if err != nil {
+			return fmt.Errorf("读取工件清单: %w", err)
+		}
+		specs := m.SpecsFor([]string{adapter})
+		if len(specs) == 0 {
+			return fmt.Errorf("%s 不在 agent 工件清单 %s 中；请把它加入 internal/artifact/agents.json 或修正 driver AdapterPath", adapter, src)
+		}
+		target, why, err := chooseArtifactBackend(cfgPath, backend, true)
+		if err != nil {
+			return fmt.Errorf("选择执行端失败: %w（%s）", err, why)
+		}
+		c := client.New(target.Backend)
+		if st, serr := c.Stat(ctx, adapter); serr == nil && st.Exists {
+			return nil
+		}
+		if _, err := artifact.Ensure(ctx, c, m.Subset(specs), artifact.EnsureOptions{Cwd: "/tmp", Timeout: 20 * time.Minute}); err != nil {
+			return err
+		}
+		st, err := c.Stat(ctx, adapter)
+		if err != nil {
+			return fmt.Errorf("安装后探测 %s: %w", adapter, err)
+		}
+		if !st.Exists {
+			return fmt.Errorf("安装后仍找不到 %s", adapter)
+		}
+		return nil
+	}
 }
 
 // defaultRemoteCheck 用预检选端，再 stat 远端 adapter 路径。
@@ -1521,6 +1711,11 @@ func cmdAgentCreate(args []string) {
 		Resident:     *resident,
 		ManifestPath: *manifest,
 		Logf:         func(format string, a ...any) { fmt.Printf("  "+format+"\n", a...) },
+	}
+	// 远端工件：注册前 ensure，失败不注册。
+	remoteEnsure := defaultRemoteEnsure("", "")
+	opts.RemoteEnsure = func(ctx context.Context, d agents.Driver) error {
+		return remoteEnsure(ctx, d.AdapterPath)
 	}
 
 	fmt.Printf("bridge agent create %s\n", id)

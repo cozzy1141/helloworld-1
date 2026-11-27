@@ -21,6 +21,18 @@ const (
 	RegUnknown  = "unknown"  // 未知（没跑过 status/reconcile）
 )
 
+// RemoteStatus 是某个远端后端上的 agent 运行时状态。
+type RemoteStatus struct {
+	Backend string `json:"backend"`
+	Adapter string `json:"adapter"`
+	Exists  bool   `json:"exists"`
+	Version string `json:"version,omitempty"`
+	// ConfigsOK/ProbeOK 为 nil 表示未检查（轻量 verify 不下载、不探针）。
+	ConfigsOK *bool  `json:"configs_ok,omitempty"`
+	ProbeOK   *bool  `json:"probe_ok,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
 // AgentRow 是 Agents 表格的一行。
 type AgentRow struct {
 	RegistryID  string `json:"registry_id"`
@@ -35,6 +47,8 @@ type AgentRow struct {
 	// Installed 是本地隔离前缀是否已装 adapter（代表“执行端/本机”安装态）。
 	Installed        bool   `json:"installed"`
 	InstalledVersion string `json:"installed_version,omitempty"`
+	// Remote 是远端各后端的 adapter 存在性（status/reconcile 写入状态文件）。
+	Remote []RemoteStatus `json:"remote,omitempty"`
 	// Pin 是驱动/manifest 约定的版本 pin。
 	Pin string `json:"pin,omitempty"`
 	// AdapterPath 是远端 adapter 落点（/work/<x>）。
@@ -57,11 +71,12 @@ type AgentStatusFile struct {
 
 // AgentStatusRec 是单个 agent 的运行态记录。
 type AgentStatusRec struct {
-	RegistryID   string       `json:"registry_id"`
-	Registration string       `json:"registration"`
-	Smoke        *SmokeResult `json:"smoke,omitempty"`
-	LastUsed     int64        `json:"last_used,omitempty"`
-	Error        string       `json:"error,omitempty"`
+	RegistryID   string         `json:"registry_id"`
+	Registration string         `json:"registration"`
+	Smoke        *SmokeResult   `json:"smoke,omitempty"`
+	LastUsed     int64          `json:"last_used,omitempty"`
+	Error        string         `json:"error,omitempty"`
+	Remote       []RemoteStatus `json:"remote,omitempty"`
 }
 
 // DefaultStatusPath 返回 agent 状态文件路径（~/.local/state/bridge/agent-status.json）。
@@ -186,6 +201,7 @@ func BuildRows(mf *Manifest, status *AgentStatusFile) []AgentRow {
 			}
 			row.Smoke = s.Smoke
 			row.LastUsed = s.LastUsed
+			row.Remote = s.Remote
 		}
 		rows = append(rows, row)
 	}

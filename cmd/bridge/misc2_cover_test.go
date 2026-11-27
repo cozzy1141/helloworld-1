@@ -249,11 +249,11 @@ func TestCmdArtifactsList(t *testing.T) {
 	// 指向不存在的清单路径，强制走内置清单（不依赖服务器现状）。
 	t.Setenv("BRIDGE_ARTIFACTS", filepath.Join(t.TempDir(), "nope.json"))
 	out := captureStdout(t, func() { cmdArtifacts([]string{"list"}) })
-	if !strings.Contains(out, "manifest: (embedded)") {
+	if !strings.Contains(out, "manifest: (embedded agents)") {
 		t.Fatalf("默认应列出内置清单:\n%s", out)
 	}
 	jout := captureStdout(t, func() { cmdArtifacts([]string{"list", "-json"}) })
-	if !strings.Contains(jout, `"source": "(embedded)"`) {
+	if !strings.Contains(jout, `"source": "(embedded agents)"`) {
 		t.Fatalf("artifacts list -json 不对:\n%s", jout)
 	}
 	dir := t.TempDir()

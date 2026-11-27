@@ -1,0 +1,389 @@
+package agents
+
+// 配置渲染 + schema 校验：把远端配置文件（providers.json / config.json /
+// config.toml / settings.json）的生成与校验收敛到驱动声明里。
+//
+// 原则：写入前校验、失败信息只带 key 路径不带值；任何配置缺失/格式漂移都
+// fail-closed，不注册半成品。
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// AuthMaterial 是渲染配置时可用的认证材料（密钥值不进错误/日志）。
+type AuthMaterial struct {
+	Key     string
+	BaseURL string
+}
+
+// RenderConfigs 逐个渲染并校验驱动的配置文件，返回 localName -> 内容。
+func RenderConfigs(d Driver, auth AuthMaterial) (map[string][]byte, error) {
+	out := make(map[string][]byte, len(d.Configs))
+	for _, cf := range d.Configs {
+		if strings.TrimSpace(cf.LocalName) == "" {
+			return nil, fmt.Errorf("%s: 配置缺少 LocalName", d.RegistryID)
+		}
+		var raw []byte
+		var err error
+		if cf.Render != nil {
+			raw, err = cf.Render(auth, d)
+		} else {
+			raw = []byte(cf.Template)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", cf.LocalName, err)
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return nil, fmt.Errorf("%s: 内容为空", cf.LocalName)
+		}
+		if cf.Validate != nil {
+			if err := cf.Validate(raw); err != nil {
+				return nil, fmt.Errorf("%s: %w", cf.LocalName, err)
+			}
+		}
+		out[cf.LocalName] = raw
+	}
+	return out, nil
+}
+
+// ValidateConfigs 对已渲染的内容再校验一遍（spec 渲染后再走一次，防止改坏）。
+func ValidateConfigs(d Driver, rendered map[string][]byte) error {
+	for _, cf := range d.Configs {
+		if cf.Validate == nil {
+			continue
+		}
+		raw, ok := rendered[cf.LocalName]
+		if !ok {
+			return fmt.Errorf("%s: 缺少渲染结果", cf.LocalName)
+		}
+		if err := cf.Validate(raw); err != nil {
+			return fmt.Errorf("%s: %w", cf.LocalName, err)
+		}
+	}
+	return nil
+}
+
+// AgentConfigDir 返回控制面配置文件目录：~/.local/state/bridge/agent-configs/<id>/。
+func AgentConfigDir(id string) string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".local", "state", "bridge", "agent-configs", id)
+}
+
+// AgentConfigManifest 是 acp-remote 读取的配置清单文件名。
+const AgentConfigManifest = "agent-configs.json"
+
+// configManifestEntry 是配置清单的一行；sha256 用于推送前后校验。
+type configManifestEntry struct {
+	Remote string `json:"remote"`
+	File   string `json:"file"`
+	Mode   string `json:"mode"`
+	SHA256 string `json:"sha256"`
+}
+
+// WriteAgentConfigs 渲染并写盘（0600），同时写 manifest（含 sha256）。
+func WriteAgentConfigs(d Driver, auth AuthMaterial, dir string) (map[string][]byte, error) {
+	rendered, err := RenderConfigs(d, auth)
+	if err != nil {
+		return nil, err
+	}
+	if dir == "" {
+		return nil, fmt.Errorf("配置目录为空")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("创建配置目录 %s: %w", dir, err)
+	}
+	entries := make([]configManifestEntry, 0, len(d.Configs))
+	for _, cf := range d.Configs {
+		raw := rendered[cf.LocalName]
+		mode := cf.Mode
+		if mode == "" {
+			mode = "0600"
+		}
+		path := filepath.Join(dir, cf.LocalName)
+		if err := writeFileAtomic(path, raw, 0o600); err != nil {
+			return nil, fmt.Errorf("写配置 %s: %w", path, err)
+		}
+		sum := sha256.Sum256(raw)
+		entries = append(entries, configManifestEntry{
+			Remote: cf.RemotePath,
+			File:   cf.LocalName,
+			Mode:   mode,
+			SHA256: hex.EncodeToString(sum[:]),
+		})
+	}
+	manifest, err := json.MarshalIndent(entries, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(filepath.Join(dir, AgentConfigManifest), append(manifest, '\n'), 0o600); err != nil {
+		return nil, fmt.Errorf("写配置清单: %w", err)
+	}
+	return rendered, nil
+}
+
+func writeFileAtomic(path string, raw []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".cfg-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+// ---- JSON helpers ----
+
+func decodeJSONObject(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, fmt.Errorf("JSON 解析失败: %w", err)
+	}
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("顶层必须是对象")
+	}
+	return obj, nil
+}
+
+func jsonObject(m map[string]any, key string) (map[string]any, bool) {
+	v, ok := m[key].(map[string]any)
+	return v, ok
+}
+
+func isEnvRef(s string) bool {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "$") && len(s) > 1 {
+		return true
+	}
+	return strings.HasPrefix(s, "{env:") && strings.HasSuffix(s, "}") && len(s) > len("{env:}")
+}
+
+// ---- command-code ----
+
+const commandCodeBaseURL = "https://gptload.stickland.top/v1"
+
+func validateCommandCodeProviders(raw []byte) error {
+	root, err := decodeJSONObject(raw)
+	if err != nil {
+		return err
+	}
+	provs, ok := jsonObject(root, "providers")
+	if !ok {
+		return fmt.Errorf("providers 必须是对象")
+	}
+	gp, ok := jsonObject(provs, "gptload")
+	if !ok {
+		return fmt.Errorf("providers.gptload 必须是对象")
+	}
+	models, ok := jsonObject(gp, "models")
+	if !ok {
+		return fmt.Errorf("providers.gptload.models 必须是对象（CLI 只解析对象式 models；数组式会被静默跳过）")
+	}
+	if _, ok := models["deepseek-flash"]; !ok {
+		return fmt.Errorf("providers.gptload.models 缺少 deepseek-flash")
+	}
+	apiKey, _ := gp["apiKey"].(string)
+	if !isEnvRef(apiKey) {
+		return fmt.Errorf("providers.gptload.apiKey 必须是 $ENV_VAR 或 {env:VAR} 引用，不能是裸密钥")
+	}
+	headers, ok := jsonObject(gp, "headers")
+	if !ok {
+		return fmt.Errorf("providers.gptload.headers 必须是对象")
+	}
+	if v, _ := headers["x-opencode-session"].(string); strings.TrimSpace(v) == "" {
+		return fmt.Errorf("providers.gptload.headers.x-opencode-session 必须存在且非空")
+	}
+	base, _ := gp["baseURL"].(string)
+	if strings.TrimSpace(base) != commandCodeBaseURL {
+		return fmt.Errorf("providers.gptload.baseURL 必须等于驱动的网关入口")
+	}
+	return nil
+}
+
+func validateCommandCodeConfig(raw []byte) error {
+	root, err := decodeJSONObject(raw)
+	if err != nil {
+		return err
+	}
+	if got, _ := root["model"].(string); got != commandCodeModel {
+		return fmt.Errorf("model 必须等于 %s", commandCodeModel)
+	}
+	return nil
+}
+
+func renderCommandCodeProviders(auth AuthMaterial, _ Driver) ([]byte, error) {
+	base := strings.TrimSpace(auth.BaseURL)
+	if base == "" {
+		base = commandCodeBaseURL
+	}
+	cfg := map[string]any{
+		"providers": map[string]any{
+			"gptload": map[string]any{
+				"api":     "openai-completions",
+				"baseURL": base,
+				"apiKey":  "$COMMAND_CODE_GPTLOAD_API_KEY",
+				"headers": map[string]string{
+					"x-opencode-session": commandCodeSession,
+				},
+				"models": map[string]any{
+					"deepseek-flash": map[string]any{},
+				},
+			},
+		},
+	}
+	return json.MarshalIndent(cfg, "", "  ")
+}
+
+// commandCodeSession 是 gptload 要求的固定会话头（非密钥）。
+const commandCodeSession = "00000000-0000-4000-8000-000000000001"
+
+// ---- pi ----
+//
+// pi 的 models 在该 schema 下是数组（与 command-code 相反），必须按 agent 分开校验。
+
+func validatePiModels(raw []byte) error {
+	root, err := decodeJSONObject(raw)
+	if err != nil {
+		return err
+	}
+	provs, ok := jsonObject(root, "providers")
+	if !ok {
+		return fmt.Errorf("providers 必须是对象")
+	}
+	gp, ok := jsonObject(provs, "gptload")
+	if !ok {
+		return fmt.Errorf("providers.gptload 必须是对象")
+	}
+	if _, ok := gp["models"].([]any); !ok {
+		return fmt.Errorf("providers.gptload.models 必须是数组（pi schema）")
+	}
+	headers, ok := jsonObject(gp, "headers")
+	if !ok {
+		return fmt.Errorf("providers.gptload.headers 必须是对象")
+	}
+	if v, _ := headers["x-opencode-session"].(string); strings.TrimSpace(v) == "" {
+		return fmt.Errorf("providers.gptload.headers.x-opencode-session 必须存在且非空")
+	}
+	return nil
+}
+
+func validatePiSettings(raw []byte) error {
+	root, err := decodeJSONObject(raw)
+	if err != nil {
+		return err
+	}
+	for _, k := range []string{"defaultProvider", "defaultModel"} {
+		if v, _ := root[k].(string); strings.TrimSpace(v) == "" {
+			return fmt.Errorf("%s 必须非空", k)
+		}
+	}
+	return nil
+}
+
+func validatePiAuth(raw []byte) error {
+	root, err := decodeJSONObject(raw)
+	if err != nil {
+		return err
+	}
+	if len(root) == 0 {
+		return fmt.Errorf("auth.json 至少需要一个 provider 条目")
+	}
+	return nil
+}
+
+// ---- codex ----
+
+func validateCodexConfig(raw []byte) error {
+	s := string(raw)
+	for _, key := range []string{"model_provider", "model", "base_url", "wire_api", "env_key", "http_headers"} {
+		if !tomlHasKey(s, key) {
+			return fmt.Errorf("config.toml 缺少 %s", key)
+		}
+	}
+	for _, h := range []string{"x-opencode-session", "User-Agent"} {
+		if !strings.Contains(s, h) {
+			return fmt.Errorf("config.toml 的 http_headers 缺少 %s", h)
+		}
+	}
+	return nil
+}
+
+func tomlHasKey(s, key string) bool {
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, key) {
+			rest := strings.TrimSpace(strings.TrimPrefix(line, key))
+			if strings.HasPrefix(rest, "=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func renderCodexConfig(auth AuthMaterial, _ Driver) ([]byte, error) {
+	base := strings.TrimSpace(auth.BaseURL)
+	if base == "" {
+		base = "https://gptload.stickland.top/v1"
+	}
+	var b strings.Builder
+	b.WriteString("model_provider = \"gptload\"\n")
+	b.WriteString("model = \"" + codexModel + "\"\n\n")
+	b.WriteString("[model_providers.gptload]\n")
+	b.WriteString("name = \"gptload\"\n")
+	b.WriteString("base_url = \"" + base + "\"\n")
+	b.WriteString("wire_api = \"responses\"\n")
+	b.WriteString("env_key = \"CODEX_GPTLOAD_API_KEY\"\n")
+	b.WriteString("http_headers = { \"x-opencode-session\" = \"" + commandCodeSession + "\", \"User-Agent\" = \"pi/1.0\" }\n")
+	return []byte(b.String()), nil
+}
+
+// ---- antigravity ----
+
+func validateAntigravitySettings(raw []byte) error {
+	root, err := decodeJSONObject(raw)
+	if err != nil {
+		return err
+	}
+	auth, ok := jsonObject(root, "auth")
+	if !ok {
+		return fmt.Errorf("auth 必须是对象")
+	}
+	if got, _ := auth["type"].(string); got != "gateway" {
+		return fmt.Errorf("auth.type 必须是 gateway")
+	}
+	return nil
+}
+
+// probeTimeout 返回探针超时（默认 30s）。
+func probeTimeout(p Probe) time.Duration {
+	if p.Timeout > 0 {
+		return p.Timeout
+	}
+	return 30 * time.Second
+}

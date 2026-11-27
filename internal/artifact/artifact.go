@@ -33,14 +33,24 @@ import (
 //go:embed colab.json
 var embeddedManifest []byte
 
+//go:embed agents.json
+var embeddedAgentsManifest []byte
+
 // Spec 是一个需要存在于执行端的工件。
 type Spec struct {
 	Name   string `json:"name"`
 	URL    string `json:"url"`
 	SHA256 string `json:"sha256"`
 	Dest   string `json:"dest"`
-	// Kind: file（单个文件）或 tar（.tar.gz）。空值按 file 处理。
+	// Kind: file（单个文件）或 tar（.tar.gz）或 npm 或 script。空值按 file 处理。
 	Kind string `json:"kind,omitempty"`
+	// Kind=npm 时使用；Package/Pin/Prefix/Bin 均为远端语义。
+	Package string `json:"package,omitempty"`
+	Pin     string `json:"pin,omitempty"`
+	Prefix  string `json:"prefix,omitempty"`
+	Bin     string `json:"bin,omitempty"`
+	// Kind=script 时使用：Script 是内联 POSIX sh 片段（不得含密钥）。
+	Script string `json:"script,omitempty"`
 	// Mode 是 file 工件的权限（八进制字符串，默认 "0755"）。
 	Mode string `json:"mode,omitempty"`
 	// Chmod 是 tar 解包后需要 chmod 0755 的相对路径。
@@ -105,7 +115,7 @@ func Load(path string) (*Manifest, error) {
 	return &m, nil
 }
 
-// Default 返回随二进制打包的 Colab 清单。
+// Default 返回随二进制打包的 Colab 兼容清单（预烘空清单）。
 func Default() (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(embeddedManifest, &m); err != nil {
@@ -113,6 +123,18 @@ func Default() (*Manifest, error) {
 	}
 	if err := m.validate(); err != nil {
 		return nil, fmt.Errorf("内置清单无效: %w", err)
+	}
+	return &m, nil
+}
+
+// DefaultAgents 返回内嵌的 agent 工件权威清单（会话前按需 ensure）。
+func DefaultAgents() (*Manifest, error) {
+	var m Manifest
+	if err := json.Unmarshal(embeddedAgentsManifest, &m); err != nil {
+		return nil, fmt.Errorf("内置 agent 清单损坏: %w", err)
+	}
+	if err := m.validate(); err != nil {
+		return nil, fmt.Errorf("内置 agent 清单无效: %w", err)
 	}
 	return &m, nil
 }
@@ -146,6 +168,11 @@ func LoadOrDefault(path string) (*Manifest, string, error) {
 	if explicit {
 		return nil, path, fmt.Errorf("清单 %s 不存在", path)
 	}
+	// 顺序：覆盖文件 > agents.json > colab.json。agents.json 是权威清单；
+	// colab.json 只在没有内嵌 agents 清单时兜底（当前始终有）。
+	if m, err := DefaultAgents(); err == nil {
+		return m, "(embedded agents)", nil
+	}
 	m, err := Default()
 	return m, "(embedded)", err
 }
@@ -171,19 +198,47 @@ func (m *Manifest) validate() error {
 			return fmt.Errorf("artifact %q 重复", s.Name)
 		}
 		seen[s.Name] = true
-		if s.URL == "" {
-			return fmt.Errorf("artifact %q: 缺少 url", s.Name)
-		}
-		if !strings.HasPrefix(s.URL, "https://") && !strings.HasPrefix(s.URL, "http://") &&
-			!strings.HasPrefix(s.URL, "file://") {
-			return fmt.Errorf("artifact %q: 不支持的 url 协议", s.Name)
-		}
-		s.SHA256 = strings.ToLower(strings.TrimSpace(s.SHA256))
-		if !shaRe.MatchString(s.SHA256) {
-			return fmt.Errorf("artifact %q: sha256 必须是 64 位十六进制", s.Name)
-		}
-		if !isAbsClean(s.Dest) {
-			return fmt.Errorf("artifact %q: dest 必须是绝对路径: %q", s.Name, s.Dest)
+		switch s.Kind {
+		case "", "file", "tar":
+			if s.URL == "" {
+				return fmt.Errorf("artifact %q: 缺少 url", s.Name)
+			}
+			if !strings.HasPrefix(s.URL, "https://") && !strings.HasPrefix(s.URL, "http://") &&
+				!strings.HasPrefix(s.URL, "file://") {
+				return fmt.Errorf("artifact %q: 不支持的 url 协议", s.Name)
+			}
+			s.SHA256 = strings.ToLower(strings.TrimSpace(s.SHA256))
+			if !shaRe.MatchString(s.SHA256) {
+				return fmt.Errorf("artifact %q: sha256 必须是 64 位十六进制", s.Name)
+			}
+			if !isAbsClean(s.Dest) {
+				return fmt.Errorf("artifact %q: dest 必须是绝对路径: %q", s.Name, s.Dest)
+			}
+		case "npm":
+			if strings.TrimSpace(s.Package) == "" {
+				return fmt.Errorf("artifact %q: npm 工件缺少 package", s.Name)
+			}
+			if !isAbsClean(s.Prefix) {
+				return fmt.Errorf("artifact %q: npm prefix 必须是绝对路径: %q", s.Name, s.Prefix)
+			}
+			if !isRelClean(s.Bin) || s.Bin == "" {
+				return fmt.Errorf("artifact %q: npm bin 必须是相对路径: %q", s.Name, s.Bin)
+			}
+			if len(s.Provides) == 0 {
+				s.Provides = []string{cleanSlash(s.Prefix + "/" + s.Bin)}
+			}
+		case "script":
+			if !isAbsClean(s.Dest) {
+				return fmt.Errorf("artifact %q: script dest 必须是绝对路径: %q", s.Name, s.Dest)
+			}
+			if strings.TrimSpace(s.Script) == "" {
+				return fmt.Errorf("artifact %q: script 工件缺少 script", s.Name)
+			}
+			if len(s.Provides) == 0 {
+				return fmt.Errorf("artifact %q: script 工件必须声明 provides", s.Name)
+			}
+		default:
+			return fmt.Errorf("artifact %q: 未知 kind %q", s.Name, s.Kind)
 		}
 		switch s.Kind {
 		case "", "file":
@@ -201,8 +256,6 @@ func (m *Manifest) validate() error {
 			if s.StripComponents < 0 {
 				return fmt.Errorf("artifact %q: strip_components 不能为负", s.Name)
 			}
-		default:
-			return fmt.Errorf("artifact %q: 未知 kind %q", s.Name, s.Kind)
 		}
 		for _, c := range s.Chmod {
 			if !isRelClean(c) {
@@ -240,6 +293,8 @@ func (s Spec) mode() uint32 {
 	}
 	return m
 }
+
+func (s Spec) required() bool { return s.Required == nil || *s.Required }
 
 func parseMode(v string) (uint32, error) {
 	n, err := strconv.ParseUint(strings.TrimPrefix(strings.TrimSpace(v), "0o"), 8, 32)
@@ -497,6 +552,20 @@ ensure_tar() {
   printf '%s\n' "$sha" > "$marker"
   echo "installed $name $dest"
 }
+ensure_npm() {
+  name=$1; pkg=$2; pin=$3; prefix=$4; bin=$5
+  pkgdir="$prefix/node_modules/$pkg"
+  if [ -x "$prefix/$bin" ] && [ -f "$pkgdir/package.json" ]; then
+    ver=$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' "$pkgdir/package.json" | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
+    if [ -z "$pin" ] || [ "$ver" = "$pin" ]; then echo "ok $name $prefix/$bin"; return 0; fi
+  fi
+  command -v npm >/dev/null 2>&1 || { echo "missing tool npm" >&2; return 4; }
+  mkdir -p "$prefix"
+  spec="$pkg"; [ -n "$pin" ] && spec="$pkg@$pin"
+  npm install --prefix "$prefix" --no-audit --no-fund "$spec" >/dev/null 2>&1 || { echo "npm install $spec failed" >&2; return 4; }
+  [ -x "$prefix/$bin" ] || { echo "missing $prefix/$bin after npm install" >&2; return 4; }
+  echo "installed $name $prefix/$bin"
+}
 `)
 	b.WriteString("ensure_link() {\n  path=$1; target=$2\n  pd=$(dirname \"$path\"); mkdir -p \"$pd\"\n  pp=$(cd \"$pd\" && pwd -P) || pp=\"\"\n  td=$(dirname \"$target\")\n  tp=$(cd \"$td\" 2>/dev/null && pwd -P) || tp=\"\"\n  if [ -n \"$tp\" ] && [ \"$pp\" = \"$tp\" ] && [ \"$(basename \"$path\")\" = \"$(basename \"$target\")\" ]; then\n    if [ -L \"$path\" ]; then rm -f \"$path\"; echo \"removed self-referential link $path -> $target\"; else echo \"warning $path and $target are the same entry; skipped\" >&2; fi\n    return 0\n  fi\n  if [ -L \"$path\" ] && [ \"$(readlink \"$path\")\" = \"$target\" ]; then echo \"ok link $path\"; return 0; fi\n  if [ -L \"$path\" ] || [ ! -e \"$path\" ]; then\n    ln -sfn \"$target\" \"$path\"\n    echo \"link $path -> $target\"\n  else\n    echo \"warning $path exists and is not a symlink; skipped\" >&2\n  fi\n}\n")
 	for _, p := range m.Require {
@@ -524,38 +593,69 @@ ensure_tar() {
 			b.WriteString(sq("missing required path " + p + " for " + s.Name))
 			b.WriteString(" >&2; exit 4; fi\n")
 		}
-		if s.Kind == "tar" {
-			b.WriteString("ensure_tar ")
-			b.WriteString(sq(s.Name))
-			b.WriteString(" ")
-			b.WriteString(sq(s.URL))
-			b.WriteString(" ")
-			b.WriteString(sq(s.SHA256))
-			b.WriteString(" ")
-			b.WriteString(sq(s.Dest))
-			b.WriteString(" ")
-			b.WriteString(strconv.Itoa(s.StripComponents))
-			b.WriteString(" ")
-			b.WriteString(sq(strings.Join(s.Chmod, " ")))
-			b.WriteString("\n")
-		} else {
-			b.WriteString("ensure_file ")
-			b.WriteString(sq(s.Name))
-			b.WriteString(" ")
-			b.WriteString(sq(s.URL))
-			b.WriteString(" ")
-			b.WriteString(sq(s.SHA256))
-			b.WriteString(" ")
-			b.WriteString(sq(s.Dest))
-			b.WriteString(fmt.Sprintf(" %04o\n", s.mode()))
+		var body strings.Builder
+		switch s.Kind {
+		case "tar":
+			body.WriteString("ensure_tar ")
+			body.WriteString(sq(s.Name))
+			body.WriteString(" ")
+			body.WriteString(sq(s.URL))
+			body.WriteString(" ")
+			body.WriteString(sq(s.SHA256))
+			body.WriteString(" ")
+			body.WriteString(sq(s.Dest))
+			body.WriteString(" ")
+			body.WriteString(strconv.Itoa(s.StripComponents))
+			body.WriteString(" ")
+			body.WriteString(sq(strings.Join(s.Chmod, " ")))
+			body.WriteString("\n")
+		case "npm":
+			body.WriteString("ensure_npm ")
+			body.WriteString(sq(s.Name))
+			body.WriteString(" ")
+			body.WriteString(sq(s.Package))
+			body.WriteString(" ")
+			body.WriteString(sq(s.Pin))
+			body.WriteString(" ")
+			body.WriteString(sq(s.Prefix))
+			body.WriteString(" ")
+			body.WriteString(sq(s.Bin))
+			body.WriteString("\n")
+		case "script":
+			body.WriteString("(\n")
+			body.WriteString(s.Script)
+			if !strings.HasSuffix(s.Script, "\n") {
+				body.WriteString("\n")
+			}
+			body.WriteString(")\n")
+		default:
+			body.WriteString("ensure_file ")
+			body.WriteString(sq(s.Name))
+			body.WriteString(" ")
+			body.WriteString(sq(s.URL))
+			body.WriteString(" ")
+			body.WriteString(sq(s.SHA256))
+			body.WriteString(" ")
+			body.WriteString(sq(s.Dest))
+			body.WriteString(fmt.Sprintf(" %04o\n", s.mode()))
 		}
 		// 每个工件安装后校验 provides：dest 写得对但解包缺文件时不能算成功。
 		for _, p := range s.Provides {
-			b.WriteString("if [ ! -e ")
-			b.WriteString(sq(p))
-			b.WriteString(" ]; then echo ")
-			b.WriteString(sq("missing " + p))
-			b.WriteString(" >&2; exit 4; fi\n")
+			body.WriteString("if [ ! -e ")
+			body.WriteString(sq(p))
+			body.WriteString(" ]; then echo ")
+			body.WriteString(sq("missing " + p))
+			body.WriteString(" >&2; exit 4; fi\n")
+		}
+		if s.required() {
+			b.WriteString(body.String())
+		} else {
+			// required=false：失败只告警，不整体退出（与 colab-lab 对齐）。
+			b.WriteString("if (\n")
+			b.WriteString(body.String())
+			b.WriteString("); then :; else echo ")
+			b.WriteString(sq("warning artifact " + s.Name + " failed (required=false)"))
+			b.WriteString(" >&2; fi\n")
 		}
 	}
 	for _, l := range m.Links {

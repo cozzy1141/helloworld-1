@@ -15,7 +15,36 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 )
+
+// ConfigFile 描述一个远端配置文件：内容由 Render/Template 生成，写入前 Validate。
+type ConfigFile struct {
+	// RemotePath 是远端绝对路径；支持前导 ~（按执行端 HOME 展开）。
+	RemotePath string
+	// LocalName 是控制面 ~/.local/state/bridge/agent-configs/<id>/ 下的文件名。
+	LocalName string
+	// Format: json | jsonc | toml | yaml | text
+	Format string
+	// Mode: 默认 0600。
+	Mode string
+	// Validate 在写入前校验内容；错误只含 key 路径，不含值。
+	Validate func([]byte) error
+	// Render 可基于 auth/model 生成内容；nil 表示用静态 Template。
+	Render func(auth AuthMaterial, d Driver) ([]byte, error)
+	// Template 是静态模板（非密钥）。
+	Template string
+}
+
+// Probe 是会话前的功能探针：在远端执行 Argv，要求退出码 0 且 ExpectAll 全命中。
+type Probe struct {
+	// Argv 在远端执行；空表示不做功能探针。
+	Argv []string
+	// ExpectAll 是必须全部出现的子串（大小写敏感）；空表示只看退出码。
+	ExpectAll []string
+	// Timeout 默认 30s。
+	Timeout time.Duration
+}
 
 // ACP 形态。决定 ACP 进程是 agent 本身还是适配器。
 const (
@@ -110,8 +139,15 @@ type Driver struct {
 	Env         map[string]string // 额外下发的环境变量（非密钥）
 	ModelConfig ModelSpec         // 默认模型怎么设
 	Auth        AuthSpec          // 认证方式与前条件
-	BypassProbe string            // 如何探测权限模式（文档化）
-	MCPMode     string            // wrapper | native-passthrough | none
+	// Configs 是远端配置文件（providers.json / config.toml / settings.json 等）。
+	Configs []ConfigFile
+	// ExtraArgs 是 acp-remote 外壳参数（如 -config-dir/-config-manifest），
+	// 放在 -fallback 与驱动 -set 之后、ACP 位置参数之前。
+	ExtraArgs []string
+	// Probe 是会话前的远端功能探针。
+	Probe       Probe
+	BypassProbe string // 如何探测权限模式（文档化）
+	MCPMode     string // wrapper | native-passthrough | none
 	// SmokeAuth 是本地冒烟在 initialize 之后要调用的 ACP authenticate methodId
 	// （如 codex 的 "api-key"）。空表示不调用 authenticate。
 	SmokeAuth string
