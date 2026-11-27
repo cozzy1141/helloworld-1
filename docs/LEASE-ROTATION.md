@@ -217,6 +217,49 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
 映射即可，不用把四个账号再抄一遍。控制器每 tick 重读配置，改
 `enabled` / `lead_s` 热生效，不用重启 admin。
 
+### 3.1.1 `pool` 段：轮转之外的额外算力池
+
+```json
+"pool": {
+  "enabled": false,
+  "scale_out_load_per_cpu": 3.5,
+  "scale_out_ticks": 3,
+  "scale_in_load_per_cpu": 1.5,
+  "scale_in_minutes": 10,
+  "drain_timeout_s": 600
+}
+```
+
+`pool.enabled` 默认 **false**；打开后控制器额外管理 `role="pool"` 的租约
+（不参与 active/warm 选择，也永远不会被缩容路径当成 active 停掉）。负载
+口径是 `load1 / cpu`（每核 load），数据源优先为各后端 relay 端口上的执行端
+`/v1/health`（`load1`/`cpu`/`sessions`/`max_sessions` 等字段），读不到时退回
+`colab-proxy-status.json` 的 `connections`（此时只能用于排空判断，不触发扩缩容）。
+
+- **扩容**：只要全部在池后端连续 `scale_out_ticks` 个 tick 每核 load 超过
+  `scale_out_load_per_cpu`，或任一后端连续 2 个 tick 因 load 拒新会话，就开
+  1 台（每 tick 最多 1 台）。前提：有 pool 成员处于 starting 时不扩容、有
+  空闲账号且预算够、不在轮转 lead 窗口内。**池不设固定上限**，扩容上限就
+  是空闲账号数 = 账号总数 − active − warm − 已有 pool 成员（4 个账号时：
+  无 warm 最多 3 个 pool 成员，有 warm 最多 2 个）；账号耗尽时静默不扩。
+  新建租约 role=pool，后端加入代理 `targets`（control v2，
+  `generation+1`），**不改** `target`。
+- **缩容**：全部 pool 后端每核 load 低于 `scale_in_load_per_cpu` 持续
+  `scale_in_minutes` 分钟，且各自会话数低于 `max_sessions` 一半时，挑最闲的
+  成员 `MarkDraining`：先从代理 `targets` 摘掉，再等其连接数归 0 或
+  `drain_timeout_s` 超时后 `StopLease`。同一时间只缩一个；active 永不因此被停。
+- **让路**：控制器先算轮转。本轮只要有任何轮转动作（建 warm、drain、
+  promote、stop、告警等），pool 扩缩容整轮跳过；`backend_load` 缺失时 pool
+  分支整体跳过，轮转不受影响。
+
+控制文件升级为 v2（旧代理仍只读 `target`/`generation`，向后兼容）：
+
+```json
+{"version": 2, "mode": "pool", "target": "colab-a",
+ "targets": ["colab-a", "colab-b"], "weights": {"colab-a": 1.0, "colab-b": 1.0},
+ "generation": 8, "updated": 1795300000.0}
+```
+
 运行时状态是另一个文件 `~/.local/state/colab-lab/rotation.json`
 （与配置同名、不同目录）：active/warm 摘要、最近一轮 plan、告警、
 每账号用量账本（`usage_detail`）、proxy 目标与 generation。admin

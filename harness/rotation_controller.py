@@ -46,6 +46,8 @@ import math
 import os
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -65,6 +67,19 @@ DEFAULT_UNASSIGN_AFTER_S = 900.0
 DEFAULT_MIN_INTERVAL_S = 30.0
 DEFAULT_MIN_WINDOW_S = 1800.0
 DEFAULT_TICK_INTERVAL_S = 30.0
+
+# —— pool（额外算力池）默认值；rotation.json 的 pool 段可覆盖 ——
+DEFAULT_POOL_ENABLED = False
+DEFAULT_SCALE_OUT_LOAD_PER_CPU = 3.5
+DEFAULT_SCALE_OUT_TICKS = 3
+DEFAULT_SCALE_IN_LOAD_PER_CPU = 1.5
+DEFAULT_SCALE_IN_MINUTES = 10.0
+DEFAULT_POOL_DRAIN_TIMEOUT_S = 600.0
+
+#: 后端 /v1/health 探测超时；每 tick 一次，必须短。
+HEALTH_TIMEOUT_S = 3.0
+#: 代理控制文件版本：v2 增加 mode/targets/weights，同时保留 target 兼容旧代理。
+PROXY_CONTROL_VERSION = 2
 
 #: 账号 → relay backend 名/端口的固定映射。backend 名必须稳定：它同时是
 #: lease 的 name、notebook hash 的一部分和 relay 的 -backend 名。
@@ -182,6 +197,50 @@ def _as_budget(raw: Any, warnings: list[str], slug: str) -> rot.Budget:
     return rot.Budget(**kwargs)
 
 
+def _as_int(
+    doc: dict[str, Any], key: str, default: int, warnings: list[str], *, minimum: int = 0
+) -> int:
+    raw = doc.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        warnings.append(f"rotation.json 的 {key} 非法（{raw!r}），用默认值 {default}")
+        return int(default)
+    if raw < minimum:
+        warnings.append(f"rotation.json 的 {key} 小于 {minimum}（{raw!r}），用默认值 {default}")
+        return int(default)
+    return int(raw)
+
+
+def _as_bool(doc: dict[str, Any], key: str, default: bool, warnings: list[str]) -> bool:
+    raw = doc.get(key, default)
+    if not isinstance(raw, bool):
+        warnings.append(f"rotation.json 的 {key} 非布尔（{raw!r}），用默认值 {default}")
+        return bool(default)
+    return raw
+
+
+def _parse_pool(raw: Any, warnings: list[str]) -> rot.PoolConfig:
+    """解析 ``pool`` 段；缺省/非法字段一律退回安全默认（enabled=false）。"""
+    if raw is None:
+        return rot.PoolConfig()
+    if not isinstance(raw, dict):
+        warnings.append("rotation.json 的 pool 不是对象，忽略（pool.enabled=false）")
+        return rot.PoolConfig()
+    return rot.PoolConfig(
+        enabled=_as_bool(raw, "enabled", DEFAULT_POOL_ENABLED, warnings),
+        scale_out_load_per_cpu=_as_float(
+            raw, "scale_out_load_per_cpu", DEFAULT_SCALE_OUT_LOAD_PER_CPU, warnings
+        ),
+        scale_out_ticks=_as_int(
+            raw, "scale_out_ticks", DEFAULT_SCALE_OUT_TICKS, warnings, minimum=1
+        ),
+        scale_in_load_per_cpu=_as_float(
+            raw, "scale_in_load_per_cpu", DEFAULT_SCALE_IN_LOAD_PER_CPU, warnings
+        ),
+        scale_in_minutes=_as_float(raw, "scale_in_minutes", DEFAULT_SCALE_IN_MINUTES, warnings),
+        drain_timeout_s=_as_float(raw, "drain_timeout_s", DEFAULT_POOL_DRAIN_TIMEOUT_S, warnings),
+    )
+
+
 def load_rotation_config(
     path: str | Path | None = None,
 ) -> tuple[rot.RotationConfig, dict[str, AccountConfig], list[str]]:
@@ -222,6 +281,7 @@ def load_rotation_config(
         unassign_after_s=_as_float(doc, "unassign_after_s", DEFAULT_UNASSIGN_AFTER_S, warnings),
         min_interval_s=_as_float(doc, "min_interval_s", DEFAULT_MIN_INTERVAL_S, warnings),
         min_window_s=_as_float(doc, "min_window_s", DEFAULT_MIN_WINDOW_S, warnings),
+        pool=_parse_pool(doc.get("pool"), warnings),
     )
     raw_accounts = doc.get("accounts")
     if raw_accounts is not None:
@@ -284,9 +344,11 @@ class RotationController:
         proxy_status_path: str | Path | None = None,
         accounts_provider: Callable[[], Iterable[Any]] | None = None,
         session_count_provider: Callable[[str], int | None] | None = None,
+        backend_load_provider: Callable[[], dict[str, dict[str, Any]]] | None = None,
         pre_stop_rescue: Callable[[str, str], None] | None = None,
         now: Callable[[], float] | None = None,
         tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
+        health_timeout_s: float = HEALTH_TIMEOUT_S,
     ) -> None:
         self.lease_manager = lease_manager
         self.config_path = Path(config_path).expanduser() if config_path else default_config_path()
@@ -303,6 +365,10 @@ class RotationController:
         )
         self._accounts_provider = accounts_provider
         self._session_count_provider = session_count_provider
+        #: pool 负载快照的注入点（测试用）；None 时读各后端 /v1/health，
+        #: 读不到再退回代理状态文件的连接数。
+        self._backend_load_provider = backend_load_provider
+        self._health_timeout_s = max(0.1, float(health_timeout_s))
         #: Stop 旧租约前的 best-effort 抢救（拉回工作区）。任何失败都不能阻塞
         #: Stop，调用处已包 try/except；None 表示不抢救。
         self._pre_stop_rescue = pre_stop_rescue
@@ -317,11 +383,20 @@ class RotationController:
         self._alerts: list[dict[str, Any]] = []
         self._proxy_generation = 0
         self._proxy_target = ""
+        #: 代理 control v2：targets = 轮转 target + pool 后端；mode 记录
+        #: single/pool。旧代理只读 target/generation，v2 字段向后兼容。
+        self._proxy_targets: list[str] = []
+        self._proxy_weights: dict[str, float] = {}
+        self._proxy_mode = "single"
         self._state: dict[str, Any] | None = None
         self._last_plan: dict[str, Any] | None = None
         self._action_history: list[dict[str, Any]] = []
         #: 已抢救过的租约 id（兜底与前 Stop 共用；持久化到状态文件）。
         self._rescued_leases: set[str] = set()
+        #: pool 连续计数（进程内状态；重启后重新累计，宁可晚扩容也不误判）。
+        self._pool_hot_ticks: dict[str, int] = {}
+        self._pool_reject_ticks: dict[str, int] = {}
+        self._pool_low_since: dict[str, float] = {}
         self._load_state()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -351,6 +426,11 @@ class RotationController:
             self._proxy_generation = control_generation
         if isinstance(control.get("target"), str):
             self._proxy_target = control["target"]
+        self._load_proxy_targets(control)
+        if not self._proxy_targets:
+            # 状态文件里有、控制文件丢了/还是 v1 时，用状态文件补齐 targets。
+            state_proxy = doc.get("proxy") if isinstance(doc.get("proxy"), dict) else {}
+            self._load_proxy_targets(state_proxy or {})
         alerts = doc.get("alerts") or []
         if isinstance(alerts, list):
             self._alerts = [a for a in alerts if isinstance(a, dict)][-MAX_ALERTS:]
@@ -360,6 +440,40 @@ class RotationController:
         rescued = doc.get("rescued_leases") or []
         if isinstance(rescued, list):
             self._rescued_leases = {str(x) for x in rescued if isinstance(x, str)}
+
+    def _load_proxy_targets(self, doc: dict[str, Any]) -> None:
+        """从 control/state 的 proxy 段恢复 targets/weights/mode（v1 兼容）。"""
+        mode = doc.get("mode")
+        if isinstance(mode, str) and mode in ("single", "pool"):
+            self._proxy_mode = mode
+        raw_targets = doc.get("targets")
+        targets: list[str] = []
+        if isinstance(raw_targets, list):
+            for item in raw_targets:
+                if isinstance(item, str) and item and item not in targets:
+                    targets.append(item)
+        target = doc.get("target")
+        if isinstance(target, str) and target and target not in targets:
+            targets.insert(0, target)
+        elif self._proxy_target and self._proxy_target not in targets:
+            targets.insert(0, self._proxy_target)
+        if targets:
+            self._proxy_targets = targets
+            if not self._proxy_target:
+                self._proxy_target = targets[0]
+        raw_weights = doc.get("weights")
+        if isinstance(raw_weights, dict):
+            weights: dict[str, float] = {}
+            for name, value in raw_weights.items():
+                if (
+                    isinstance(name, str)
+                    and isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                    and value > 0
+                ):
+                    weights[name] = float(value)
+            self._proxy_weights = weights
 
     def _reload_config(self) -> None:
         try:
@@ -481,27 +595,279 @@ class RotationController:
         value = connections.get(backend)
         return int(value) if isinstance(value, int) else None
 
+    def _proxy_status_connections(self) -> dict[str, int]:
+        """代理状态文件里的连接数快照；缺失/过期返回空 dict。"""
+        doc = _read_json(self.proxy_status_path)
+        if doc is None:
+            return {}
+        updated = doc.get("updated")
+        if isinstance(updated, (int, float)) and self.now() - float(updated) > (
+            PROXY_STATUS_MAX_AGE_S
+        ):
+            return {}
+        connections = doc.get("connections")
+        if not isinstance(connections, dict):
+            return {}
+        out: dict[str, int] = {}
+        for name, value in connections.items():
+            if isinstance(name, str) and isinstance(value, int) and not isinstance(value, bool):
+                out[name] = int(value)
+        return out
+
+    def _read_backend_health(self, host: str, port: int) -> dict[str, Any] | None:
+        """读某后端 relay 端口的执行端 ``/v1/health``；任何失败返回 None。"""
+        url = f"http://{host}:{int(port)}/v1/health"
+        try:
+            with urllib.request.urlopen(  # noqa: S310 — 只连本机回环
+                url, timeout=self._health_timeout_s
+            ) as resp:
+                raw = resp.read(65536)
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        try:
+            doc = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    @staticmethod
+    def _health_sessions(doc: dict[str, Any]) -> int | None:
+        values: list[int] = []
+        for key in ("sessions", "suspended", "resumable_sessions"):
+            raw = doc.get(key)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                continue
+            values.append(int(raw))
+        return max(values) if values else None
+
+    @staticmethod
+    def _rejected_by_load(entry: dict[str, Any]) -> bool:
+        """后端是否因负载拒新会话：显式标志，或会话数已达上限。"""
+        for key in ("rejected", "load_rejected", "overloaded", "at_capacity"):
+            if entry.get(key) is True:
+                return True
+        sessions = entry.get("sessions")
+        max_sessions = entry.get("max_sessions")
+        if (
+            isinstance(sessions, (int, float))
+            and not isinstance(sessions, bool)
+            and isinstance(max_sessions, (int, float))
+            and not isinstance(max_sessions, bool)
+            and max_sessions > 0
+        ):
+            return float(sessions) >= float(max_sessions)
+        return False
+
+    def _update_pool_load_state(self, backend: str, entry: dict[str, Any], now: float) -> None:
+        """更新连续计数：hot_ticks / reject_ticks / low_since。"""
+        pool_cfg = self.config.pool
+        ratio = rot.load_per_cpu(entry)
+        entry["load_per_cpu"] = ratio
+        if ratio is not None and ratio > pool_cfg.scale_out_load_per_cpu:
+            self._pool_hot_ticks[backend] = self._pool_hot_ticks.get(backend, 0) + 1
+        else:
+            self._pool_hot_ticks[backend] = 0
+        if self._rejected_by_load(entry):
+            self._pool_reject_ticks[backend] = self._pool_reject_ticks.get(backend, 0) + 1
+        else:
+            self._pool_reject_ticks[backend] = 0
+        if ratio is not None and ratio < pool_cfg.scale_in_load_per_cpu:
+            self._pool_low_since.setdefault(backend, now)
+        else:
+            self._pool_low_since.pop(backend, None)
+        entry["hot_ticks"] = self._pool_hot_ticks[backend]
+        entry["reject_ticks"] = self._pool_reject_ticks[backend]
+        entry["low_since"] = self._pool_low_since.get(backend)
+
+    def _backend_load(self, now: float) -> dict[str, dict[str, Any]] | None:
+        """构造 ``plan(backend_load=...)`` 的负载快照。
+
+        优先逐后端查询执行端 ``/v1/health``（load1/cpu/sessions/max_sessions
+        等）；读不到时退回代理状态文件的连接数（只有 connections，不能触发
+        扩缩容，只能用于 pool draining 的提前结束判断）。pool 未启用时返回
+        None，避免每 tick 白打健康检查。
+        """
+        if not self.config.pool.enabled:
+            return None
+        if self._backend_load_provider is not None:
+            try:
+                provided = self._backend_load_provider()
+            except Exception:  # noqa: BLE001 — 负载源失败时本轮按未知处理
+                return None
+            if not isinstance(provided, dict):
+                return None
+            # 注入的快照可能只有原始 load1/cpu/sessions；连续计数仍由控制
+            # 器维护。调用方显式给了 hot_ticks/low_since 时尊重它（离线
+            # 测试/回放），用 ``_controller_ticks`` 标记“由本控制器累计”。
+            for backend, entry in provided.items():
+                if not (isinstance(backend, str) and isinstance(entry, dict)):
+                    continue
+                managed = bool(entry.get("_controller_ticks"))
+                explicit = "hot_ticks" in entry or "low_since" in entry
+                if managed or not explicit:
+                    self._update_pool_load_state(backend, entry, now)
+                    entry["_controller_ticks"] = True
+            return provided
+
+        connections = self._proxy_status_connections()
+        out: dict[str, dict[str, Any]] = {}
+        for backend, (host, port) in self.proxy_upstreams().items():
+            entry: dict[str, Any] = {}
+            health = self._read_backend_health(host, port)
+            if health is not None:
+                for key in (
+                    "load1",
+                    "cpu",
+                    "max_sessions",
+                    "rejected",
+                    "load_rejected",
+                    "overloaded",
+                    "at_capacity",
+                ):
+                    if key in health:
+                        entry[key] = health[key]
+                sessions = self._health_sessions(health)
+                if sessions is not None:
+                    entry["sessions"] = sessions
+                entry["source"] = "health"
+            connections_for_backend = connections.get(backend)
+            if connections_for_backend is not None:
+                entry["connections"] = connections_for_backend
+            if health is None:
+                entry["source"] = "proxy"
+                if connections_for_backend is not None:
+                    # 退回连接数：只当会话数的近似，不含 load/cpu，不会触发扩缩容。
+                    entry["sessions"] = connections_for_backend
+            self._update_pool_load_state(backend, entry, now)
+            out[backend] = entry
+        return out
+
+    def _set_proxy_targets(
+        self, mode: str, targets: Iterable[str], weights: dict[str, float], now: float | None = None
+    ) -> bool:
+        """写 colab_proxy control v2（target + targets + weights）。
+
+        ``target`` 始终保留为轮转单目标（旧代理只读它），``targets`` 是完整
+        转发集合（轮转 target + pool 后端）。任何未知上游都整体拒绝，不做
+        部分写入。内容没变化时不 bump generation。
+        """
+        now = self.now() if now is None else float(now)
+        upstreams = self.proxy_upstreams()
+        clean: list[str] = []
+        for name in targets:
+            if not isinstance(name, str) or not name:
+                continue
+            if name not in upstreams:
+                self._record_alert(
+                    "proxy_unknown_target", f"代理目标 {name!r} 不在上游表里，拒绝切换"
+                )
+                return False
+            if name not in clean:
+                clean.append(name)
+        if not clean:
+            self._record_alert("proxy_no_targets", "代理目标集合为空，拒绝写入")
+            return False
+        clean_weights: dict[str, float] = {}
+        for name in clean:
+            raw = weights.get(name, 1.0)
+            if not isinstance(raw, (int, float)) or isinstance(raw, bool) or not math.isfinite(raw):
+                raw = 1.0
+            clean_weights[name] = max(0.0, float(raw))
+        # 轮转 target 必须留在 targets 里；调用方传了完整集合时以它为准，
+        # 但控制文件的 target 字段保持“轮转单目标”不变（pool 不改它）。
+        if self._proxy_target not in clean:
+            self._proxy_target = clean[0]
+        if (
+            self._proxy_generation > 0
+            and mode == self._proxy_mode
+            and clean == self._proxy_targets
+            and clean_weights == self._proxy_weights
+        ):
+            return True
+        self._proxy_mode = mode
+        self._proxy_targets = clean
+        self._proxy_weights = clean_weights
+        self._proxy_generation += 1
+        try:
+            _atomic_write_json(
+                self.proxy_control_path,
+                {
+                    "version": PROXY_CONTROL_VERSION,
+                    "mode": mode,
+                    "target": self._proxy_target,
+                    "targets": list(clean),
+                    "weights": dict(clean_weights),
+                    "generation": self._proxy_generation,
+                    "updated": now,
+                },
+            )
+        except OSError as exc:
+            self._record_alert("proxy_control_write_failed", f"写代理控制文件失败：{exc}")
+            return False
+        logger.info(
+            "rotation proxy targets -> %s (mode=%s target=%s generation=%d)",
+            ",".join(clean),
+            mode,
+            self._proxy_target,
+            self._proxy_generation,
+        )
+        return True
+
+    def _pool_target_names(self) -> list[str]:
+        return [name for name in self._proxy_targets if name != self._proxy_target]
+
     def _set_proxy_target(self, target: str, now: float) -> bool:
-        """写 colab_proxy 控制文件；target 不在上游表里时拒绝并告警。"""
+        """轮转单 target 路径：切 target，同时保留已入池的 pool 后端。"""
         if target not in self.proxy_upstreams():
             self._record_alert(
                 "proxy_unknown_target", f"代理目标 {target!r} 不在上游表里，拒绝切换"
             )
             return False
-        if target == self._proxy_target and self._proxy_generation > 0:
+        targets = [target] + [name for name in self._pool_target_names() if name != target]
+        mode = "pool" if len(targets) > 1 else "single"
+        weights = {name: self._proxy_weights.get(name, 1.0) for name in targets}
+        if (
+            self._proxy_generation > 0
+            and target == self._proxy_target
+            and targets == self._proxy_targets
+            and all(weights[name] == self._proxy_weights.get(name) for name in targets)
+        ):
             return True
-        self._proxy_generation += 1
         self._proxy_target = target
-        try:
-            _atomic_write_json(
-                self.proxy_control_path,
-                {"target": target, "generation": self._proxy_generation, "updated": now},
+        return self._set_proxy_targets(mode, targets, weights, now)
+
+    def _add_pool_target(self, backend: str, now: float, *, target: str = "") -> bool:
+        """把 pool 后端加进 targets；**不改** target（active 的指向不变）。
+
+        ``target`` 仅用于控制文件里还没有任何 target 时（首个 tick）补上轮转
+        target；已有 target 时以它为准。
+        """
+        if backend not in self.proxy_upstreams():
+            self._record_alert(
+                "proxy_unknown_target", f"代理目标 {backend!r} 不在上游表里，拒绝入池"
             )
-        except OSError as exc:
-            self._record_alert("proxy_control_write_failed", f"写代理控制文件失败：{exc}")
             return False
-        logger.info("rotation proxy target -> %s (generation=%d)", target, self._proxy_generation)
-        return True
+        rotation_target = self._proxy_target or target
+        targets = list(self._proxy_targets)
+        if not targets and rotation_target:
+            targets = [rotation_target]
+        elif rotation_target and rotation_target not in targets:
+            targets.insert(0, rotation_target)
+        if backend not in targets:
+            targets.append(backend)
+        weights = {name: self._proxy_weights.get(name, 1.0) for name in targets}
+        return self._set_proxy_targets("pool", targets, weights, now)
+
+    def _remove_pool_target(self, backend: str, now: float) -> bool:
+        """缩容前先把 pool 后端从 targets 摘掉（target 本身不动）。"""
+        if backend not in self._proxy_targets or backend == self._proxy_target:
+            return False
+        targets = [name for name in self._proxy_targets if name != backend]
+        if not targets:
+            return False
+        weights = {name: self._proxy_weights.get(name, 1.0) for name in targets}
+        mode = "pool" if len(targets) > 1 else "single"
+        return self._set_proxy_targets(mode, targets, weights, now)
 
     def _pick_warm_view(self, leases: list[rot.LeaseView]) -> rot.LeaseView | None:
         rows = [
@@ -619,6 +985,8 @@ class RotationController:
             # 否则 plan() 直接返回空动作、看不到“将会发生什么”；
             # 执行与否只由 self.config.enabled 决定，与 plan 用的配置无关。
             plan_cfg = self.config if self.config.enabled else replace(self.config, enabled=True)
+            # pool 关闭时返回 None，plan() 会整体跳过 pool 分支。
+            backend_load = self._backend_load(now)
             plan = rot.plan(
                 now,
                 plan_cfg,
@@ -626,6 +994,7 @@ class RotationController:
                 leases,
                 active_sessions=sessions,
                 rescued_leases=self._rescued_leases,
+                backend_load=backend_load,
             )
         self._last_plan = {
             "reason": plan.reason,
@@ -645,6 +1014,7 @@ class RotationController:
             fresh = self._lease_views(list(self.lease_manager.list()))
             plan.active = self._pick_active_view(fresh)
             plan.warm = self._pick_warm_view(fresh)
+            plan.pool = rot._pick_pool(fresh)
         except Exception:  # noqa: BLE001 — 刷新失败时保留 plan 快照
             pass
         self._write_state(now, plan, unmapped, executed=True)
@@ -742,7 +1112,19 @@ class RotationController:
             if action.role == rot.ROLE_ACTIVE:
                 # 从零起的首个租约就是 active：代理目标直接指它。
                 self._set_proxy_target(action.backend, now)
+            elif action.role == rot.ROLE_POOL:
+                # pool 后端加入 targets；**不动** target（active 的指向不变）。
+                # 首个 tick 控制文件还没有 target 时用 plan 的 active 补位。
+                rotation_target = self._proxy_target
+                if not rotation_target and plan.active is not None:
+                    rotation_target = self._resolve_proxy_target(
+                        plan.active.name, plan.active.account
+                    )
+                self._add_pool_target(action.backend, now, target=rotation_target)
         elif isinstance(action, rot.MarkDraining):
+            # 缩容 pool 成员：先从 targets 摘掉，再标 draining。
+            if action.backend in self._proxy_targets and action.backend != self._proxy_target:
+                self._remove_pool_target(action.backend, now)
             rec = mgr.mark_draining(action.lease_id)
             detail = {
                 "lease_id": action.lease_id,
@@ -776,6 +1158,11 @@ class RotationController:
             self._rescue_lease(action.lease_id, before or {}, trigger="fallback")
             detail = {"lease_id": action.lease_id, "backend": action.backend}
         elif isinstance(action, rot.StopLease):
+            view = (before or {}).get(action.lease_id)
+            if view is not None and view.role == rot.ROLE_POOL:
+                # pool 成员下线：先摘 targets，再 stop（Idempotent：MarkDraining
+                # 已经摘过一次，这里兜底）。
+                self._remove_pool_target(view.name, now)
             # Stop 前抢救旧 runtime 上的未提交工作：失败绝不阻塞 Stop。
             self._rescue_before_stop(action.lease_id, before or {})
             rec = mgr.stop(action.lease_id, force_unassign=action.force_unassign, reason="rotation")
@@ -881,10 +1268,18 @@ class RotationController:
                 "unassign_after_s": self.config.unassign_after_s,
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
+                "pool": asdict(self.config.pool),
             },
-            "proxy": {"target": self._proxy_target, "generation": self._proxy_generation},
+            "proxy": {
+                "target": self._proxy_target,
+                "targets": list(self._proxy_targets),
+                "weights": dict(self._proxy_weights),
+                "mode": self._proxy_mode,
+                "generation": self._proxy_generation,
+            },
             "active": _summary(plan.active),
             "warm": _summary(plan.warm),
+            "pool": [_summary(lease) for lease in plan.pool],
             "last_plan": self._last_plan,
             "action_history": list(self._action_history),
             "alerts": list(self._alerts),
@@ -922,10 +1317,18 @@ class RotationController:
                 "unassign_after_s": self.config.unassign_after_s,
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
+                "pool": asdict(self.config.pool),
             },
-            "proxy": {"target": self._proxy_target, "generation": self._proxy_generation},
+            "proxy": {
+                "target": self._proxy_target,
+                "targets": list(self._proxy_targets),
+                "weights": dict(self._proxy_weights),
+                "mode": self._proxy_mode,
+                "generation": self._proxy_generation,
+            },
             "active": None,
             "warm": None,
+            "pool": [],
             "last_plan": self._last_plan,
             "action_history": list(self._action_history),
             "alerts": list(self._alerts),

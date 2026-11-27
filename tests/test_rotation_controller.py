@@ -1045,5 +1045,270 @@ class ProxyHandoffTest(unittest.IsolatedAsyncioTestCase):
         await w2.wait_closed()
 
 
+class PoolControllerTest(unittest.TestCase):
+    """pool 控制面接线：control v2、targets 摘挂、负载源退回。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.config_path = self.dir / "rotation.json"
+        self.state_path = self.dir / "state" / "rotation.json"
+        self.control_path = self.dir / "state" / "colab-proxy.json"
+        self.status_path = self.dir / "state" / "colab-proxy-status.json"
+        write_config(self.config_path)
+
+    def tearDown(self):
+        logging_setup.reset("rotation")
+        self._tmp.cleanup()
+
+    def _controller(self, mgr, **kw):
+        kw.setdefault(
+            "accounts_provider", lambda: account_dicts("primary", "cozzy1141", "cozzy1147")
+        )
+        return rc.RotationController(
+            mgr,
+            config_path=self.config_path,
+            state_path=self.state_path,
+            proxy_control_path=self.control_path,
+            proxy_status_path=self.status_path,
+            now=lambda: NOW,
+            **kw,
+        )
+
+    def _write_control(self, *, target="colab-a", targets=None, generation=1, mode=None):
+        targets = targets or [target]
+        self.control_path.parent.mkdir(parents=True, exist_ok=True)
+        self.control_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "mode": mode or ("pool" if len(targets) > 1 else "single"),
+                    "target": target,
+                    "targets": targets,
+                    "weights": {name: 1.0 for name in targets},
+                    "generation": generation,
+                    "updated": NOW,
+                }
+            )
+        )
+
+    def _control(self) -> dict:
+        return json.loads(self.control_path.read_text())
+
+    def _state(self) -> dict:
+        return json.loads(self.state_path.read_text())
+
+    def test_config_pool_defaults_and_overrides(self):
+        cfg, _accounts, _warnings = rc.load_rotation_config(self.config_path)
+        self.assertFalse(cfg.pool.enabled)
+        self.assertFalse(hasattr(cfg.pool, "max_pool"), "池不设固定上限，配置里没有 max_pool")
+        self.assertEqual(cfg.pool.scale_out_load_per_cpu, 3.5)
+        self.assertEqual(cfg.pool.scale_out_ticks, 3)
+        self.assertEqual(cfg.pool.scale_in_load_per_cpu, 1.5)
+        self.assertEqual(cfg.pool.scale_in_minutes, 10.0)
+        self.assertEqual(cfg.pool.drain_timeout_s, 600.0)
+
+        write_config(
+            self.config_path,
+            pool={
+                "enabled": True,
+                "scale_out_load_per_cpu": 2.5,
+                "scale_out_ticks": 5,
+                "scale_in_load_per_cpu": 1.0,
+                "scale_in_minutes": 20,
+                "drain_timeout_s": 450,
+            },
+        )
+        cfg, _accounts, warnings = rc.load_rotation_config(self.config_path)
+        self.assertTrue(cfg.pool.enabled)
+        self.assertEqual(cfg.pool.scale_out_load_per_cpu, 2.5)
+        self.assertEqual(cfg.pool.scale_out_ticks, 5)
+        self.assertEqual(cfg.pool.scale_in_load_per_cpu, 1.0)
+        self.assertEqual(cfg.pool.scale_in_minutes, 20.0)
+        self.assertEqual(cfg.pool.drain_timeout_s, 450.0)
+        self.assertEqual(warnings, [])
+
+    def test_config_pool_invalid_fields_warn_and_default(self):
+        write_config(
+            self.config_path,
+            pool={"enabled": "yes", "scale_out_ticks": 0, "scale_in_minutes": "soon"},
+        )
+        cfg, _accounts, warnings = rc.load_rotation_config(self.config_path)
+        self.assertFalse(cfg.pool.enabled)
+        self.assertEqual(cfg.pool.scale_out_ticks, 3)
+        self.assertEqual(cfg.pool.scale_in_minutes, 10.0)
+        self.assertTrue(len(warnings) >= 3)
+
+    def test_backend_load_reads_health_then_falls_back_to_proxy_connections(self):
+        write_config(self.config_path, pool={"enabled": True})
+        self.status_path.parent.mkdir(parents=True, exist_ok=True)
+        self.status_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "target": "colab-a",
+                    "generation": 1,
+                    "connections": {"colab-a": 2, "colab-b": 0},
+                    "updated": NOW,
+                }
+            )
+        )
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        ctl = self._controller(mgr)
+        ctl._read_backend_health = lambda host, port: (
+            {"load1": 4.0, "cpu": 2.0, "sessions": 3, "max_sessions": 8} if port == 19002 else None
+        )
+        load = ctl._backend_load(NOW)
+        self.assertEqual(load["colab-a"]["source"], "health")
+        self.assertEqual(load["colab-a"]["load_per_cpu"], 2.0)
+        self.assertEqual(load["colab-a"]["sessions"], 3)
+        self.assertEqual(load["colab-a"]["max_sessions"], 8)
+        self.assertEqual(load["colab-a"]["connections"], 2)
+        self.assertEqual(load["colab-b"]["source"], "proxy")
+        self.assertEqual(load["colab-b"]["connections"], 0)
+        self.assertIsNone(load["colab-b"].get("load1"))
+
+    def test_backend_load_is_none_when_pool_disabled(self):
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        ctl = self._controller(mgr)
+        self.assertIsNone(ctl._backend_load(NOW))
+
+    def test_scale_out_creates_pool_lease_and_adds_proxy_target(self):
+        write_config(self.config_path, pool={"enabled": True, "scale_out_ticks": 3})
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        load = {
+            "colab-a": {
+                "load1": 8.0,
+                "cpu": 1.0,
+                "sessions": 4,
+                "max_sessions": 8,
+                "hot_ticks": 3,
+                "reject_ticks": 0,
+            }
+        }
+        ctl = self._controller(mgr, backend_load_provider=lambda: load)
+        plan = ctl.tick(NOW)
+
+        creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].role, rot.ROLE_POOL)
+        self.assertEqual(mgr.calls, [("create", "cozzy1141", "colab-b", "pool", 21600.0)])
+        control = self._control()
+        self.assertEqual(control["version"], 2)
+        self.assertEqual(control["target"], "colab-a", "扩容不能改 active 的 target")
+        self.assertEqual(control["targets"], ["colab-a", "colab-b"])
+        self.assertEqual(control["mode"], "pool")
+        self.assertEqual(control["generation"], 1)
+        state = self._state()
+        self.assertEqual([p["backend"] for p in state["pool"]], ["colab-b"])
+        self.assertTrue(state["config"]["pool"]["enabled"])
+
+    def test_scale_out_after_three_consecutive_hot_ticks(self):
+        # 原始健康快照只有 load1/cpu：连续计数必须由控制器跨 tick 维护。
+        write_config(self.config_path, pool={"enabled": True, "scale_out_ticks": 3})
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        load = {"colab-a": {"load1": 8.0, "cpu": 1.0, "sessions": 1, "max_sessions": 8}}
+        ctl = self._controller(mgr, backend_load_provider=lambda: load)
+
+        ctl.tick(NOW)
+        ctl.tick(NOW + 30)
+        self.assertEqual(mgr.calls, [], "热 2 个 tick 不能扩容")
+        ctl.tick(NOW + 60)
+        self.assertIn(("create", "cozzy1141", "colab-b", "pool", 21600.0), mgr.calls)
+        self.assertEqual(self._control()["targets"], ["colab-a", "colab-b"])
+
+    def test_rotation_actions_preserve_pool_targets(self):
+        # 轮转建 warm 时 pool 让路，但 control 里已有的 pool target 不能丢。
+        write_config(self.config_path, pool={"enabled": True})
+        self._write_control(target="colab-a", targets=["colab-a", "colab-b"])
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a", expires_at=NOW + 3500),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL),
+            ]
+        )
+        ctl = self._controller(mgr, backend_load_provider=lambda: {})
+        plan = ctl.tick(NOW)
+        creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([(c.account, c.role) for c in creates], [("cozzy1147", rot.ROLE_WARM)])
+        control = self._control()
+        self.assertEqual(control["target"], "colab-a")
+        self.assertEqual(control["targets"], ["colab-a", "colab-b"])
+        self.assertEqual(control["generation"], 1, "没有变化时不应 bump generation")
+
+    def test_scale_in_removes_target_before_marking_draining(self):
+        write_config(self.config_path, pool={"enabled": True, "scale_in_minutes": 10})
+        self._write_control(target="colab-a", targets=["colab-a", "colab-b"])
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a", expires_at=NOW + 20000),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL),
+            ]
+        )
+        load = {
+            "colab-a": {"load1": 0.2, "cpu": 1.0, "sessions": 0, "max_sessions": 8},
+            "colab-b": {
+                "load1": 0.5,
+                "cpu": 1.0,
+                "sessions": 1,
+                "max_sessions": 8,
+                "low_since": NOW - 700,
+            },
+        }
+        ctl = self._controller(mgr, backend_load_provider=lambda: load)
+        plan = ctl.tick(NOW)
+
+        self.assertEqual([type(a).__name__ for a in plan.actions], ["MarkDraining"])
+        self.assertIn(("mark_draining", "L2"), mgr.calls)
+        control = self._control()
+        self.assertEqual(control["target"], "colab-a")
+        self.assertEqual(control["targets"], ["colab-a"])
+        self.assertEqual(control["generation"], 2)
+        self.assertEqual(mgr._find("L2")["draining"], True)
+        self.assertFalse(mgr._find("L1")["draining"], "active 不能因为缩容被 drain")
+
+    def test_pool_stop_removes_target_before_stop(self):
+        write_config(self.config_path, pool={"enabled": True, "drain_timeout_s": 600})
+        self._write_control(target="colab-a", targets=["colab-a", "colab-b"])
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a", expires_at=NOW + 20000),
+                lease_row(
+                    "L2",
+                    "cozzy1141",
+                    "colab-b",
+                    role=rot.ROLE_POOL,
+                    draining=True,
+                    draining_since=NOW - 601,
+                ),
+            ]
+        )
+        load = {"colab-b": {"connections": 5}}
+        ctl = self._controller(mgr, backend_load_provider=lambda: load)
+        plan = ctl.tick(NOW)
+
+        self.assertEqual([type(a).__name__ for a in plan.actions], ["StopLease"])
+        self.assertIn(("stop", "L2", False, "rotation"), mgr.calls)
+        control = self._control()
+        self.assertEqual(control["target"], "colab-a")
+        self.assertEqual(control["targets"], ["colab-a"])
+        self.assertEqual(control["generation"], 2)
+        self.assertEqual(mgr._find("L1")["status"], "active", "active 永不因 pool 缩容被停")
+
+    def test_pool_leases_do_not_trigger_duplicate_active_cleanup(self):
+        # 两个 pool 成员 + 一个 active：pool 不能被当成重复 active 停掉。
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a", created=NOW - 5000),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL),
+                lease_row("L3", "cozzy1147", "colab-c", role=rot.ROLE_POOL),
+            ]
+        )
+        ctl = self._controller(mgr)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.actions, [])
+        self.assertEqual(mgr.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
