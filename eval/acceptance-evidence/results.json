@@ -1,0 +1,158 @@
+{
+  "meta": {
+    "startedAt": "2026-11-27T12:52:40.276Z",
+    "base": "http://127.0.0.1:42575",
+    "bundle": "assets/wave3-app-Cvq9KQYX.js",
+    "url": "http://127.0.0.1:42575/"
+  },
+  "checks": [
+    {
+      "id": "1.nav",
+      "desc": "preview page served 200",
+      "pass": true,
+      "detail": "status=200"
+    },
+    {
+      "id": "1.bundle",
+      "desc": "bundle request 200",
+      "pass": true,
+      "detail": "failedRequests=0"
+    },
+    {
+      "id": "2.mount",
+      "desc": "React root rendered inside #app (non-blank)",
+      "pass": true,
+      "detail": "#app innerHTML length=14350"
+    },
+    {
+      "id": "2.header",
+      "desc": "Wave3 app header visible",
+      "pass": true,
+      "detail": "h1=\"one-agent · Wave 3 App shell\""
+    },
+    {
+      "id": "2.banner",
+      "desc": "preview banner present",
+      "pass": true,
+      "detail": "banner=\"预览构建 · public/index.html 未切换\""
+    },
+    {
+      "id": "1.noPageError",
+      "desc": "no uncaught page errors",
+      "pass": true,
+      "detail": "pageErrors=0"
+    },
+    {
+      "id": "1.noFailedReq",
+      "desc": "no failed network requests",
+      "pass": true,
+      "detail": "failedRequests=0"
+    },
+    {
+      "id": "3.composer.visible",
+      "desc": "Composer visible",
+      "pass": true
+    },
+    {
+      "id": "3.composer.interactive",
+      "desc": "Composer Enter appends a session entry",
+      "pass": true,
+      "detail": "entries 1 -> 2"
+    },
+    {
+      "id": "3.sessiontree.visible",
+      "desc": "SessionTree visible with message nodes",
+      "pass": true,
+      "detail": "message nodes=2"
+    },
+    {
+      "id": "3.taskpanel.visible",
+      "desc": "TaskPanel visible",
+      "pass": true
+    },
+    {
+      "id": "3.approval.visible",
+      "desc": "Approval panel visible",
+      "pass": true
+    },
+    {
+      "id": "3.approval.interactive",
+      "desc": "Approval demo creates + approves a request",
+      "pass": true,
+      "detail": "items=1 counts \"0 pending · 0 approved · 0 rejected\" -> approved=true"
+    },
+    {
+      "id": "3.diffpreview.visible",
+      "desc": "DiffPreview panel visible",
+      "pass": true,
+      "detail": "files=0 (default options inject 0 proposedChanges)"
+    },
+    {
+      "id": "3.terminal.visible",
+      "desc": "Terminal visible",
+      "pass": true
+    },
+    {
+      "id": "3.terminal.interactive",
+      "desc": "Terminal run shows honest 'no execution backend' message",
+      "pass": true,
+      "detail": "history has 未接入执行后端=true"
+    },
+    {
+      "id": "4.budget.visible",
+      "desc": "BudgetGate visible (within budget)",
+      "pass": true
+    },
+    {
+      "id": "4.budget.interactive",
+      "desc": "budget-demo increments tool calls",
+      "pass": true,
+      "detail": "tools 0/200 -> 1/200"
+    },
+    {
+      "id": "4.gate",
+      "desc": "BudgetGate shows approval gate counts",
+      "pass": true,
+      "detail": "\"gate: 0 pending · 2 ok · 0 rejected\""
+    },
+    {
+      "id": "8.cron.honesty",
+      "desc": "honest cron text '页关了不运行' visible",
+      "pass": true
+    },
+    {
+      "id": "4.cron.visible",
+      "desc": "CronPanel visible",
+      "pass": true
+    },
+    {
+      "id": "4.cron.interactive",
+      "desc": "Cron add-plan creates a schedule row",
+      "pass": true,
+      "detail": "rows=1 header \"0 plan(s) · tab-only scheduler\" -> \"1 plan(s) · tab-only scheduler\""
+    },
+    {
+      "id": "4.mcp.visible",
+      "desc": "McpToolsPanel visible",
+      "pass": true
+    },
+    {
+      "id": "4.mcp.gate",
+      "desc": "MCP default read-only hard gate: 0 exposed tools, empty state shown",
+      "pass": true,
+      "detail": "count=\"0 tools\" tools=0 empty=true"
+    }
+  ],
+  "console": [],
+  "pageErrors": [],
+  "failedRequests": [],
+  "summary": {
+    "totalChecks": 24,
+    "passed": 24,
+    "failed": [],
+    "consoleErrorCount": 0,
+    "pageErrorCount": 0,
+    "failedRequestCount": 0,
+    "finishedAt": "2026-11-27T12:52:46.498Z"
+  }
+}

@@ -1,0 +1,20 @@
+# OA-Wave3-Acceptance 交付 md5 清单  2026-11-27T13:04:27Z
+## report
+74a590cf35bae99595cf5ee5641c66a1  reports/iteration-oa-wave3-acceptance-20261127.md
+## eval scripts
+096c3216ecd5d6d0d3589cc2141d4993  eval/acceptance-wave3.md
+7d23121bde0f9c5553cfeec29074006d  eval/e2e/acceptance.e2e.mjs
+db552aec24f93047e11afa96d2cea8dc  eval/e2e/render-probe.tsx
+9b2a651ba7a0a34b3ce1bb96ea93ce20  eval/e2e/backtests.sh
+## evidence
+eval/acceptance-evidence/394f70060622253fabbe84e9ab709b40  01-initial.png
+eval/acceptance-evidence/c115625233725008ab8645ebce631360  02-final.png
+eval/acceptance-evidence/a7e8119927d1d994a724c93954842104  03-approval.png
+eval/acceptance-evidence/6369ac2a857fd545f4b2452fe8c77f6d  04-terminal.png
+eval/acceptance-evidence/c115625233725008ab8645ebce631360  05-cron.png
+eval/acceptance-evidence/68c380e01aee3f6ba35522f7bbeac9bc  backtests.log
+eval/acceptance-evidence/9b11526bbf845e5c539d4af2b1f8d391  console.log
+eval/acceptance-evidence/89e56cb8b9baeb7671f94c19c1fd54bd  diff-preview.html
+eval/acceptance-evidence/f95f96bbdcfd4a101f9687dc1719c3a9  render-probe.json
+eval/acceptance-evidence/b1eba3b6a8fe760980d805486e6f6c00  results.json
+eval/acceptance-evidence/28f507098cf1f68d0cf66780b3719cb9  session-tree-11types.html
