@@ -15,6 +15,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/agents"
 	"github.com/stickland1101/bridge/internal/dash"
+	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/placement"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/relayctl"
@@ -56,6 +57,8 @@ func cmdDash(args []string) {
 	execQueueFile := fs.String("exec-queue", taskqueue.DefaultPath(), "bridge exec/acp-remote 跨进程排队票据文件（空表示不展示）")
 	relayControl := fs.String("relay-control", relayctl.DefaultControlPath(), "relay 域控制文件（面板写入，relay 读取；空表示关闭启停视图）")
 	relayStatus := fs.String("relay-status", relayctl.DefaultStatusPath(), "relay 域状态文件（relay 写入，面板读取；空表示关闭启停视图）")
+	executorsState := fs.String("executors", executor.DefaultStatePath(), "executor apply 状态文件 executors.json（面板只读；空表示不按执行端展开服务器卡片）")
+	proxyStatus := fs.String("proxy-status", defaultProxyStatusPath(), "colab_proxy 状态文件（面板只读：连接数/权重/模式；空表示不展示）")
 	agentsOn := fs.Bool("agents", true, "启用 Agents 视图（remote agent 驱动状态 + 意向队列）")
 	agentsManifest := fs.String("agents-manifest", agents.DefaultManifestPath(), "remote agent manifest 路径（期望态）")
 	agentOps := fs.String("agent-ops", agents.DefaultOpsPath(), "agent 意向队列文件（面板只写不消费）")
@@ -135,6 +138,8 @@ func cmdDash(args []string) {
 		ExecQueuePath:      *execQueueFile,
 		RelayControlPath:   *relayControl,
 		RelayStatusPath:    *relayStatus,
+		ExecutorsPath:      *executorsState,
+		ProxyStatusPath:    *proxyStatus,
 		AgentsOn:           *agentsOn,
 		AgentsManifestPath: *agentsManifest,
 		AgentOpsPath:       *agentOps,
@@ -236,6 +241,21 @@ func defaultStatePath() string {
 		return ""
 	}
 	return dir + "/.local/state/bridge/dash-history.jsonl"
+}
+
+// defaultProxyStatusPath 返回 colab_proxy 的状态文件默认路径，与 colab-lab
+// 的 config.state_dir() 保持一致（COLAB_LAB_STATE 可覆盖）。
+// 文件不存在时租约卡只是不显示代理连接数，不影响面板。
+func defaultProxyStatusPath() string {
+	dir := os.Getenv("COLAB_LAB_STATE")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
+		dir = filepath.Join(home, ".local", "state", "colab-lab")
+	}
+	return filepath.Join(dir, "colab-proxy-status.json")
 }
 
 // defaultQueuePath 指向既有 heavy-queue 的状态文件；文件不存在时面板自动隐藏该卡片。

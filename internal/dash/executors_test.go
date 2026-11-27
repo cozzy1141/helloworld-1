@@ -1,0 +1,463 @@
+package dash
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/relayctl"
+	"github.com/stickland1101/bridge/internal/sched"
+)
+
+// —— 测试夹具 ——
+
+// newHealthServer 返回一个总能通过 /v1/health 的最小执行端。
+func newHealthServer(t *testing.T, load float64, sessions int64, maxSessions int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"ok":true,"active":1,"max_jobs":4,"sessions":%d,"max_sessions":%d,`+
+			`"load1":%g,"cpu":2,"mem_total_mb":1024,"mem_avail_mb":700}`, sessions, maxSessions, load)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// newDownServer 返回一个探活必失败的执行端（503）。
+func newDownServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeSchedBase 写最小的 sched.json / leases.json，让 collectSched 生效。
+func writeSchedBase(t *testing.T, dir string) (policy, leases string) {
+	t.Helper()
+	policy = filepath.Join(dir, "sched.json")
+	leases = filepath.Join(dir, "leases.json")
+	writeFile(t, policy, `{"mode":"observe"}`)
+	writeFile(t, leases, `{"version":1,"leases":{}}`)
+	return policy, leases
+}
+
+// colabFixture 是一次 colab 租约采集的输入。
+type colabFixture struct {
+	cfg     Config
+	proxy   string
+	leaseAt string
+}
+
+func newColabFixture(t *testing.T, leaseJSON, controlJSON, healthJSON string, urls map[string]string) colabFixture {
+	t.Helper()
+	dir := t.TempDir()
+	policy, leases := writeSchedBase(t, dir)
+	leasePath := filepath.Join(dir, "colab-lease.json")
+	controlPath := filepath.Join(dir, "colab-control.json")
+	healthPath := filepath.Join(dir, "colab-health.json")
+	writeFile(t, leasePath, leaseJSON)
+	writeFile(t, controlPath, controlJSON)
+	writeFile(t, healthPath, healthJSON)
+	proxy := filepath.Join(dir, "colab-proxy-status.json")
+	cfg := Config{
+		History:          5,
+		SchedPolicyPath:  policy,
+		LeasesPath:       leases,
+		ColabLeasePath:   leasePath,
+		ColabControlPath: controlPath,
+		ColabHealthPath:  healthPath,
+		ProxyStatusPath:  proxy,
+		LeaseURL:         func(l sched.ColabLease) string { return urls[l.Backend] },
+	}
+	return colabFixture{cfg: cfg, proxy: proxy, leaseAt: leasePath}
+}
+
+func cardsByName(snap Snapshot) map[string]Backend {
+	out := map[string]Backend{}
+	for _, b := range snap.Backends {
+		out[b.Name] = b
+	}
+	return out
+}
+
+// TestColabLeaseCardsExpand 覆盖"租约 → 卡片"的映射：
+// 一条 live 租约一张卡、角色徽章、账号/剩余时间、探不到画像仍保留卡片。
+func TestColabLeaseCardsExpand(t *testing.T) {
+	now := time.Now().Unix()
+	healthy := newHealthServer(t, 2.5, 3, 8)
+	idle := newHealthServer(t, 0.4, 1, 8)
+	down := newDownServer(t)
+
+	leaseJSON := fmt.Sprintf(`{"version":1,"leases":[
+		{"backend":"colab-a","account":"primary","id":"l-a","status":"active","role":"active","expires_at":%d,"relay":"colab-a"},
+		{"backend":"colab-b","account":"cozzy1141","id":"l-b","status":"active","role":"warm","expires_at":%d,"relay":"colab-b"},
+		{"backend":"colab-c","account":"cozzy1147","id":"l-c","status":"active","role":"pool","expires_at":%d,"relay":"colab-c"},
+		{"backend":"colab-d","account":"cozzy1149","id":"l-d","status":"active","role":"active","draining":true,"draining_since":%d,"expires_at":%d,"relay":"colab-d"},
+		{"backend":"colab-e","account":"retired","id":"l-e","status":"stopped","expires_at":%d}
+	]}`, now+3600, now+1800, now+600, now-10, now-5, now-600)
+	controlJSON := fmt.Sprintf(`{"version":1,"backends":{"colab-d":{"drain_until":%d,"reason":"maintenance"}}}`, now+600)
+	healthJSON := fmt.Sprintf(`{"version":1,"backends":{"colab-b":{"consecutive_failures":2,"cooldown_until":%d,"last_error":"http 503"}}}`, now+300)
+
+	fx := newColabFixture(t, leaseJSON, controlJSON, healthJSON, map[string]string{
+		"colab-a": healthy.URL,
+		"colab-b": down.URL,
+		"colab-c": idle.URL,
+		// colab-d 故意给一个不可达地址：卡片必须保留，画像区标不可用。
+		"colab-d": "http://127.0.0.1:1",
+	})
+	writeFile(t, fx.proxy, fmt.Sprintf(`{"version":1,"mode":"balance","targets":["colab-a","colab-b"],`+
+		`"weights":{"colab-a":2,"colab-b":1},"generation":8,"connections":{"colab-a":3,"colab-b":0},`+
+		`"updated":%d}`, now))
+
+	c := New(loadRouter(t, ""), fx.cfg)
+	snap := c.Refresh(context.Background())
+	by := cardsByName(snap)
+
+	if len(by) != 4 {
+		t.Fatalf("应展开 4 条 live 租约卡（stopped 的 colab-e 不算），得到 %d: %+v", len(by), by)
+	}
+	for _, name := range []string{"colab-a", "colab-b", "colab-c", "colab-d"} {
+		if b, ok := by[name]; !ok || b.Kind != "colab" {
+			t.Fatalf("%s 应有 kind=colab 卡片，得到 %+v", name, b)
+		}
+	}
+	if _, ok := by["colab-e"]; ok {
+		t.Fatal("stopped 租约不应出卡片")
+	}
+
+	a := by["colab-a"]
+	if a.Account != "primary" || a.RoleBadge != "active" || a.Status != "active" {
+		t.Fatalf("colab-a 元数据不对：%+v", a)
+	}
+	if !a.OK || a.Sessions != 3 || a.MaxSessions != 8 || a.Load1 != 2.5 || a.CPU != 2 {
+		t.Fatalf("colab-a 画像未从租约 relay 探活填充：%+v", a)
+	}
+	if a.RemainingS <= 3500 || a.RemainingS > 3600 || a.Expired {
+		t.Fatalf("colab-a 剩余时间不对：%d", a.RemainingS)
+	}
+	if a.Proxy == nil || a.Proxy.Mode != "balance" || a.Proxy.Connections != 3 || a.Proxy.Weight != 2 {
+		t.Fatalf("colab-a 代理信息不对：%+v", a.Proxy)
+	}
+
+	b := by["colab-b"]
+	if b.RoleBadge != "warm" {
+		t.Fatalf("colab-b 角色徽章应为 warm，得到 %q", b.RoleBadge)
+	}
+	if b.OK {
+		t.Fatal("colab-b 探活应失败")
+	}
+	if b.Err == "" {
+		t.Fatal("colab-b 画像不可用时应保留错误说明")
+	}
+	if b.CooldownUntil == 0 {
+		t.Fatalf("colab-b 冷却标记丢失：%+v", b)
+	}
+
+	cc := by["colab-c"]
+	if cc.RoleBadge != "pool" {
+		t.Fatalf("colab-c 角色徽章应为 pool，得到 %q", cc.RoleBadge)
+	}
+	if !cc.OK || cc.Load1 != 0.4 {
+		t.Fatalf("colab-c 画像不对：%+v", cc)
+	}
+
+	d := by["colab-d"]
+	if !d.Draining || d.RoleBadge != "draining" {
+		t.Fatalf("colab-d 应为排空卡：%+v", d)
+	}
+	if d.DrainUntil == 0 {
+		t.Fatalf("colab-d 排空截止时间丢失：%+v", d)
+	}
+	if !d.Expired || d.RemainingS >= 0 {
+		t.Fatalf("colab-d 应标记已过期：expired=%v remain=%d", d.Expired, d.RemainingS)
+	}
+	if d.OK || d.Err == "" {
+		t.Fatalf("colab-d 探不到时应保留卡片并标画像不可用：%+v", d)
+	}
+
+	// 池子汇总：4 台里 2 台在线（a、c），总负载 2.9，最闲 colab-c。
+	pool := snap.Sched.ColabPool
+	if pool == nil {
+		t.Fatal("Sched 应带 colab 池子汇总")
+	}
+	if pool.Total != 4 || pool.Online != 2 {
+		t.Fatalf("池子在线数不对：%+v", pool)
+	}
+	if pool.Load1 < 2.89 || pool.Load1 > 2.91 {
+		t.Fatalf("池子总负载 = %v，期望 2.9", pool.Load1)
+	}
+	if pool.IdleBackend != "colab-c" || pool.IdleLoad1 != 0.4 {
+		t.Fatalf("最闲的一台不对：%+v", pool)
+	}
+	if pool.Draining != 1 || pool.Expired != 1 {
+		t.Fatalf("排空/过期计数不对：%+v", pool)
+	}
+}
+
+// TestServerExecutorCardsMergeRelayAndExecutors 覆盖服务器执行端一卡一台：
+// executors.json 元数据 + relay-status 成员合并，colab 成员交给租约卡。
+func TestServerExecutorCardsMergeRelayAndExecutors(t *testing.T) {
+	now := time.Now().Unix()
+	agentSrv := newHealthServer(t, 0.8, 2, 6)
+	ecsSrv := newHealthServer(t, 1.2, 0, 4)
+	colabSrv := newHealthServer(t, 0.3, 1, 2)
+	legacySrv := newHealthServer(t, 0.1, 0, 1)
+
+	dir := t.TempDir()
+	exPath := filepath.Join(dir, "executors.json")
+	writeFile(t, exPath, fmt.Sprintf(`{"version":1,"executors":{
+		"agent":{"kind":"","backend_url":%q,"roots":["/work","/tmp"],"sessions":{"max":8,"idle":"30m"},"applied_at":%d},
+		"ecs2":{"backend_url":%q,"roots":["/data"],"sessions":{"max":4},"applied_at":%d},
+		"colab-a":{"kind":"colab","backend_url":"http://127.0.0.1:19002","sessions":{"max":2},"applied_at":%d}
+	}}`, agentSrv.URL, now, ecsSrv.URL, now, now))
+
+	control := filepath.Join(dir, "relay-control.json")
+	writeFile(t, control, `{"version":1,"groups":{"18880":{"enabled":true},"18881":{"enabled":true}}}`)
+	status := filepath.Join(dir, "relay-status.json")
+	if err := relayctl.WriteStatus(status, &relayctl.StatusFile{
+		PID: 42, Updated: now, Groups: []relayctl.GroupStatus{
+			{ID: "18880", Listen: "127.0.0.1:18880", Enabled: true, Agents: 1,
+				Members: []string{"agent", "ecs2"}, Backends: []string{"agent"}, Updated: now},
+			{ID: "18881", Listen: "127.0.0.1:18881", Enabled: true,
+				Members: []string{"colab-a"}, Backends: []string{"colab-a"}, Updated: now},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	policy, leases := writeSchedBase(t, dir)
+	leasePath := filepath.Join(dir, "colab-lease.json")
+	writeFile(t, leasePath, fmt.Sprintf(`{"version":1,"leases":[
+		{"backend":"colab-a","account":"primary","id":"l-a","status":"active","role":"active","expires_at":%d}]}`, now+3600))
+
+	cfg := Config{
+		History:          5,
+		SchedPolicyPath:  policy,
+		LeasesPath:       leases,
+		ColabLeasePath:   leasePath,
+		ExecutorsPath:    exPath,
+		RelayControlPath: control,
+		RelayStatusPath:  status,
+		LeaseURL:         func(l sched.ColabLease) string { return colabSrv.URL },
+	}
+	// backends.json 里保留 agent（旧卡）与一个无关后端 legacy1：
+	// agent 应让位给 server 卡，legacy1 仍是传统卡片。
+	rt := loadRouter(t, fmt.Sprintf(`{"name":"agent","url":%q,"local":false},`+
+		`{"name":"legacy1","url":%q,"local":false}`, legacySrv.URL, legacySrv.URL))
+	c := New(rt, cfg)
+	snap := c.Refresh(context.Background())
+	by := cardsByName(snap)
+
+	agent := by["agent"]
+	if agent.Kind != "server" {
+		t.Fatalf("agent 应为 server 卡，得到 %q", agent.Kind)
+	}
+	if agent.URL != agentSrv.URL {
+		t.Fatalf("agent URL 应取 executors.json：%q", agent.URL)
+	}
+	if strings.Join(agent.Roots, ",") != "/work,/tmp" {
+		t.Fatalf("agent roots = %+v", agent.Roots)
+	}
+	if agent.MaxSessions != 8 || agent.Sessions != 2 || !agent.OK || agent.Load1 != 0.8 {
+		t.Fatalf("agent 实测健康/上限不对：%+v", agent)
+	}
+	ecs := by["ecs2"]
+	if ecs.Kind != "server" || ecs.URL != ecsSrv.URL || !ecs.OK || ecs.MaxSessions != 4 {
+		t.Fatalf("ecs2 卡片不对：%+v", ecs)
+	}
+	if c, ok := by["colab-a"]; !ok || c.Kind != "colab" {
+		t.Fatalf("colab-a 应由租约卡表示，得到 %+v", c)
+	}
+	if _, ok := by["colab"]; ok {
+		t.Fatal("colab 成员不应再生成 server 卡")
+	}
+	legacy := by["legacy1"]
+	if legacy.Kind != "" {
+		t.Fatalf("无关后端应保持传统卡片：%+v", legacy)
+	}
+	for _, b := range snap.Backends {
+		if b.Name == "agent" && b.Kind == "" {
+			t.Fatal("同一个 agent 出现了两张卡")
+		}
+	}
+	if snap.Relay == nil || !snap.Relay.Reported {
+		t.Fatalf("relay 上报标记丢失：%+v", snap.Relay)
+	}
+}
+
+// TestServerCardsStaleRelayStillShown：心跳过期只打标记，不隐藏。
+func TestServerCardsStaleRelayStillShown(t *testing.T) {
+	old := time.Now().Add(-2 * time.Minute).Unix()
+	agentSrv := newHealthServer(t, 0.5, 1, 4)
+
+	dir := t.TempDir()
+	exPath := filepath.Join(dir, "executors.json")
+	writeFile(t, exPath, fmt.Sprintf(`{"version":1,"executors":{"agent":{"backend_url":%q,"applied_at":%d}}}`,
+		agentSrv.URL, old))
+	control := filepath.Join(dir, "relay-control.json")
+	writeFile(t, control, `{"version":1,"groups":{"18880":{"enabled":true}}}`)
+	status := filepath.Join(dir, "relay-status.json")
+	if err := relayctl.WriteStatus(status, &relayctl.StatusFile{
+		Updated: old,
+		Groups: []relayctl.GroupStatus{{ID: "18880", Enabled: true,
+			Members: []string{"agent"}, Updated: old}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := New(loadRouter(t, ""), Config{
+		History: 5, ExecutorsPath: exPath,
+		RelayControlPath: control, RelayStatusPath: status,
+	})
+	snap := c.Refresh(context.Background())
+	by := cardsByName(snap)
+	agent, ok := by["agent"]
+	if !ok || agent.Kind != "server" {
+		t.Fatalf("relay 状态过期仍应展示 server 卡：%+v", by)
+	}
+	if !agent.Stale {
+		t.Fatalf("relay 心跳过期应打 stale 标记：%+v", agent)
+	}
+	if snap.Relay == nil || !snap.Relay.Stale {
+		t.Fatalf("RelayState.Stale 应为 true：%+v", snap.Relay)
+	}
+}
+
+// TestServerCardsFallbackWithoutRelayStatus：relay 状态缺失时回到
+// backends.json 的旧行为，不合成 server 卡。
+func TestServerCardsFallbackWithoutRelayStatus(t *testing.T) {
+	agentSrv := newHealthServer(t, 0.5, 1, 4)
+	dir := t.TempDir()
+	exPath := filepath.Join(dir, "executors.json")
+	writeFile(t, exPath, fmt.Sprintf(`{"version":1,"executors":{"agent":{"backend_url":%q},"ecs2":{"backend_url":%q}}}`,
+		agentSrv.URL, agentSrv.URL))
+
+	c := New(loadRouter(t, fmt.Sprintf(`{"name":"agent","url":%q,"local":false}`, agentSrv.URL)), Config{
+		History:       5,
+		ExecutorsPath: exPath,
+		// relay 状态文件不存在：LoadStatus 返回空 groups。
+		RelayStatusPath: filepath.Join(dir, "missing-relay-status.json"),
+	})
+	snap := c.Refresh(context.Background())
+	by := cardsByName(snap)
+	agent, ok := by["agent"]
+	if !ok {
+		t.Fatal("回落到 backends.json 后 agent 旧卡应存在")
+	}
+	if agent.Kind != "" {
+		t.Fatalf("relay 状态缺失时不应合成 server 卡：%+v", agent)
+	}
+	if _, ok := by["ecs2"]; ok {
+		t.Fatal("relay 状态缺失时不应凭空出现 executors-only 卡片")
+	}
+}
+
+// TestColabCardsProxyMissingDegrades：proxy 状态缺失只是不显示代理信息。
+func TestColabCardsProxyMissingDegrades(t *testing.T) {
+	now := time.Now().Unix()
+	srv := newHealthServer(t, 1, 1, 4)
+	leaseJSON := fmt.Sprintf(`{"version":1,"leases":[
+		{"backend":"colab-a","account":"primary","id":"l-a","status":"active","role":"active","expires_at":%d}]}`, now+600)
+	fx := newColabFixture(t, leaseJSON, `{"version":1,"backends":{}}`, `{"version":1,"backends":{}}`,
+		map[string]string{"colab-a": srv.URL})
+	// 不写 fx.proxy：文件缺失。
+	c := New(loadRouter(t, ""), fx.cfg)
+	snap := c.Refresh(context.Background())
+	by := cardsByName(snap)
+	a, ok := by["colab-a"]
+	if !ok || !a.OK {
+		t.Fatalf("proxy 缺失不应影响租约卡：%+v", by)
+	}
+	if a.Proxy != nil {
+		t.Fatalf("proxy 状态缺失时不应有代理信息：%+v", a.Proxy)
+	}
+	if snap.Sched == nil || snap.Sched.ColabPool == nil || snap.Sched.ColabPool.Online != 1 {
+		t.Fatalf("池子汇总应仍可用：%+v", snap.Sched)
+	}
+}
+
+// TestColabFallbackKeepsLegacyCardWhenLeasesMissing：租约文件缺失/为空时
+// 不能把 backends.json 里的 colab 卡整块抑制掉，应保持今天的单卡展示。
+func TestColabFallbackKeepsLegacyCardWhenLeasesMissing(t *testing.T) {
+	srv := newHealthServer(t, 0.9, 1, 4)
+	dir := t.TempDir()
+	policy, leases := writeSchedBase(t, dir)
+	c := New(loadRouter(t, fmt.Sprintf(`{"name":"colab","url":%q,"kind":"colab","local":false}`, srv.URL)), Config{
+		History:         5,
+		SchedPolicyPath: policy,
+		LeasesPath:      leases,
+		// 租约文件不存在：没有可展开的租约卡。
+		ColabLeasePath: filepath.Join(dir, "missing-colab-lease.json"),
+	})
+	snap := c.Refresh(context.Background())
+	by := cardsByName(snap)
+	colab, ok := by["colab"]
+	if !ok {
+		t.Fatalf("租约缺失时应回落到 backends.json 的 colab 卡：%+v", by)
+	}
+	if colab.Kind != "" {
+		t.Fatalf("回落卡应是传统卡片，得到 %+v", colab)
+	}
+	if snap.Sched != nil && snap.Sched.ColabPool != nil {
+		t.Fatalf("没有租约时不应有池子汇总：%+v", snap.Sched.ColabPool)
+	}
+}
+
+// TestSnapshotDeepCopiesDynamicCards 确认动态卡片的切片/指针被深拷贝，
+// 调用方改快照不会污染采集缓存。
+func TestSnapshotDeepCopiesDynamicCards(t *testing.T) {
+	now := time.Now().Unix()
+	srv := newHealthServer(t, 1, 1, 4)
+	leaseJSON := fmt.Sprintf(`{"version":1,"leases":[
+		{"backend":"colab-a","account":"primary","id":"l-a","status":"active","role":"active","expires_at":%d}]}`, now+600)
+	fx := newColabFixture(t, leaseJSON, `{"version":1,"backends":{}}`, `{"version":1,"backends":{}}`,
+		map[string]string{"colab-a": srv.URL})
+	writeFile(t, fx.proxy, fmt.Sprintf(`{"version":1,"mode":"balance","weights":{"colab-a":2},"connections":{"colab-a":1},"updated":%d}`, now))
+	c := New(loadRouter(t, ""), fx.cfg)
+	c.Refresh(context.Background())
+
+	s1 := c.Snapshot()
+	for i := range s1.Backends {
+		if s1.Backends[i].Name != "colab-a" {
+			continue
+		}
+		if s1.Backends[i].Proxy != nil {
+			s1.Backends[i].Proxy.Connections = 99
+		}
+	}
+	s2 := c.Snapshot()
+	for _, b := range s2.Backends {
+		if b.Name == "colab-a" && b.Proxy != nil && b.Proxy.Connections == 99 {
+			t.Fatal("Snapshot 未深拷贝 Proxy")
+		}
+	}
+	if s2.Sched != nil && s2.Sched.ColabPool != nil {
+		s2.Sched.ColabPool.Online = 99
+		if s3 := c.Snapshot(); s3.Sched.ColabPool.Online == 99 {
+			t.Fatal("Snapshot 未深拷贝 ColabPool")
+		}
+	}
+	if _, err := json.Marshal(s2); err != nil {
+		t.Fatal(err)
+	}
+}

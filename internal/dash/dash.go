@@ -63,6 +63,36 @@ type Backend struct {
 	Procs      []proto.Proc `json:"procs"`
 	ProcsTotal int          `json:"procs_total"`
 	ProcsErr   string       `json:"procs_err"`
+
+	// —— 动态执行端卡片 ——
+	// Kind 区分卡片来源：空 = backends.json 的传统卡片；"colab" = 一条
+	// Colab 租约；"server" = 一台常驻服务器执行端。前端据此选择渲染方式，
+	// 并且只对传统卡片保留"离线隐藏"规则。
+	Kind string `json:"kind,omitempty"`
+	// Colab 租约元数据。
+	Account       string `json:"account,omitempty"`
+	Role          string `json:"role,omitempty"`
+	RoleBadge     string `json:"role_badge,omitempty"` // active/warm/pool/draining
+	Status        string `json:"status,omitempty"`
+	ExpiresAt     int64  `json:"expires_at,omitempty"`
+	RemainingS    int64  `json:"remaining_s,omitempty"` // 负数表示已过期
+	Expired       bool   `json:"expired,omitempty"`
+	Draining      bool   `json:"draining,omitempty"`
+	DrainUntil    int64  `json:"drain_until,omitempty"`
+	CooldownUntil int64  `json:"cooldown_until,omitempty"`
+	Degraded      bool   `json:"degraded,omitempty"`
+	// Stale 表示元数据来源（relay 心跳）已过期，卡片仍展示。
+	Stale bool `json:"stale,omitempty"`
+	// Roots 是服务器执行端允许访问的根目录（executors.json）。
+	Roots []string `json:"roots,omitempty"`
+	// Proxy 是 colab_proxy 状态里与这条租约相关的连接数/权重/模式。
+	Proxy *ProxyInfo `json:"proxy,omitempty"`
+	// 负载/会话/内存画像：动态卡片用一次有界 /v1/health 探测填充，
+	// 不依赖 sysinfo（租约探不到时只留元数据）。
+	Load1      float64 `json:"load1,omitempty"`
+	CPU        int     `json:"cpu,omitempty"`
+	MemTotalMB int64   `json:"mem_total_mb,omitempty"`
+	MemAvailMB int64   `json:"mem_avail_mb,omitempty"`
 }
 
 // Viewer 是当前访问者的身份信息，下发到前端做权限控制。
@@ -135,6 +165,9 @@ type SchedState struct {
 	AffinityPath string           `json:"affinity_path"`
 	// Colab 是临时执行端的租约/排空/失败冷却视图。没有配置/没有文件时为 nil。
 	Colab *ColabState `json:"colab,omitempty"`
+	// ColabPool 是租约池汇总（在线台数、总负载、最闲的一台），
+	// Sched 卡片用它替代"只贴第一条租约"的旧展示。
+	ColabPool *ColabPoolSummary `json:"colab_pool,omitempty"`
 }
 
 // ColabState 是面板用的 Colab 生命周期快照（不含任何 token）。
@@ -186,6 +219,16 @@ type Config struct {
 	// 任一为空则关闭面板的“Relay 域”启停视图。
 	RelayControlPath string
 	RelayStatusPath  string
+
+	// ExecutorsPath 是 `bridge executor apply` 写的摘要文件（executors.json）。
+	// 空表示不按执行端展开服务器卡片（回落到 backends.json 的旧行为）。
+	ExecutorsPath string
+	// ProxyStatusPath 是 colab_proxy 写的状态文件（连接数/权重/模式）。
+	// 空表示租约卡不展示代理信息。
+	ProxyStatusPath string
+	// LeaseURL 可覆盖租约健康探测地址（测试或多实例部署用）。
+	// 为空时按 colab-a…d → 127.0.0.1:19002…19005 的固定表推导。
+	LeaseURL func(sched.ColabLease) string
 
 	// TrustProxy 信任反向代理透传的 X-Forwarded-User（仅当请求来自回环）。
 	// 用于「nginx 已做 basic auth、dash 只负责角色映射」的部署：
@@ -276,6 +319,10 @@ func (c *Collector) Snapshot() Snapshot {
 	if c.snap.Sched != nil {
 		s := *c.snap.Sched
 		s.Leases = append([]sched.Lease{}, c.snap.Sched.Leases...)
+		if c.snap.Sched.ColabPool != nil {
+			cp := *c.snap.Sched.ColabPool
+			s.ColabPool = &cp
+		}
 		if c.snap.Sched.Colab != nil {
 			s.Colab = &ColabState{
 				Leases:  append([]sched.ColabLease{}, c.snap.Sched.Colab.Leases...),
@@ -308,6 +355,11 @@ func (c *Collector) Snapshot() Snapshot {
 	for i := range out.Backends {
 		out.Backends[i].History = append([]Sample{}, c.snap.Backends[i].History...)
 		out.Backends[i].Procs = append([]proto.Proc{}, c.snap.Backends[i].Procs...)
+		out.Backends[i].Roots = append([]string{}, c.snap.Backends[i].Roots...)
+		if c.snap.Backends[i].Proxy != nil {
+			pi := *c.snap.Backends[i].Proxy
+			out.Backends[i].Proxy = &pi
+		}
 	}
 	out.Queue.Running = append([]QueueItem{}, c.snap.Queue.Running...)
 	out.Queue.Queued = append([]QueueItem{}, c.snap.Queue.Queued...)
@@ -348,7 +400,45 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out := Snapshot{TS: time.Now().Unix(), Version: c.cfg.Version, Backends: make([]Backend, 0, len(ordered))}
 	// 调度快照先算：local 卡片的会话数从这里取（见下）。
 	schedState := c.collectSched()
+	// 动态执行端视图：colab 租约展开成一条一卡，服务器执行端一台一卡。
+	// 两者都在这里一次性算好，旧 backends.json 卡片只负责"没被展开的部分"。
+	relayState := c.collectRelay()
+	execs := loadExecutorsReadOnly(c.cfg.ExecutorsPath)
+	proxy := loadProxyStatusReadOnly(c.cfg.ProxyStatusPath)
+	colabCards, colabNames := c.collectColabCards(ctx, schedState, proxy)
+	serverCards, serverNames := c.collectServerCards(ctx, relayState, execs, colabNames)
+	colabExecs := map[string]bool{}
+	for name, e := range execs {
+		if strings.EqualFold(strings.TrimSpace(e.Kind), "colab") {
+			colabExecs[name] = true
+		}
+	}
+	// suppressed 决定一条 backends.json 旧卡片是否让位给动态卡片：
+	//   - 已被租约卡/per-执行端卡覆盖的名字；
+	//   - backends.json 里 kind=colab 的代理入口；
+	//   - 有租约卡时那条历史遗留的 "colab" 单卡。
+	// server 视图只在 relay 有实际上报时生效；relay 状态缺失时保持今天的
+	// backends.json 行为（不合成 server 卡，也不抑制旧卡）。
+	suppressed := func(name, kind string) bool {
+		// 没有任何租约卡时（租约文件缺失/全为终态），旧 colab 卡片保持
+		// 今天的展示，不能因为 backends.json 写了 kind=colab 就整块消失。
+		if len(colabCards) > 0 {
+			if colabNames[name] || colabExecs[name] {
+				return true
+			}
+			if strings.EqualFold(strings.TrimSpace(kind), "colab") || name == "colab" {
+				return true
+			}
+		}
+		if len(serverCards) > 0 && serverNames[name] {
+			return true
+		}
+		return false
+	}
 	for _, b := range ordered {
+		if suppressed(b.Name, b.Kind) {
+			continue
+		}
 		row := byName[b.Name]
 		e := Backend{
 			Name:         b.Name,
@@ -402,10 +492,18 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		out.Backends = append(out.Backends, e)
 	}
 
+	// 动态卡片排在旧卡片之后：概览先给 backends.json 的主执行端，
+	// 再列 colab 租约与服务器执行端。
+	out.Backends = append(out.Backends, colabCards...)
+	out.Backends = append(out.Backends, serverCards...)
+	if schedState != nil {
+		schedState.ColabPool = summarizeColabPool(colabCards)
+	}
+
 	out.TS = time.Now().Unix()
 	out.Queue = readQueue(c.cfg.QueuePath)
 	out.Sched = schedState
-	out.Relay = c.collectRelay()
+	out.Relay = relayState
 
 	// 会话生命周期事件：从 shim 写的 JSONL 读尾部，聚合成会话与失败列表。
 	out.Sessions = []sessionlog.Session{}

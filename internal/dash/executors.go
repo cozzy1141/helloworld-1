@@ -1,0 +1,544 @@
+package dash
+
+// 本文件把"动态执行端"展开成卡片：
+//
+//   - Colab 租约（colab-lease.json）：一条 live 租约一张卡，backend 名
+//     （colab-a/b/c/d）做 key；负载/会话/内存画像直接探该租约的 relay 端口
+//     （19002…19005），探不到也保留租约元数据，只把画像区标成不可用。
+//   - 服务器执行端（executors.json + relay-status.json）：一台一张卡，
+//     与 relay 上报的 groups/members 合并，只收非 colab 的成员。
+//
+// 为什么不在 Refresh 的 backends.json 循环里做：backends.json 是"派发用的
+// 后端表"，热轮转后 colab 只有一个代理入口（:19000），按它一张卡既看不出
+// 哪个账号在线，也看不到每条租约的剩余时间。租约/执行端元数据在别的文件
+// 里，只有把它们展开才能回答"现在到底有哪几台在接活"。
+//
+// 降级原则：任何文件缺失都只是"这类卡片少一点/元数据少一点"，绝不阻塞
+// 面板、也不让 Refresh 报错。
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/executor"
+	"github.com/stickland1101/bridge/internal/sched"
+)
+
+// leaseProbeTimeout 是单条租约/执行端健康探测的上限。采集间隔是 5s，
+// 探测并发执行，最慢一轮也只多等这么久；黑洞端口不会把 Refresh 拖长。
+const leaseProbeTimeout = 2 * time.Second
+
+// ProxyInfo 是 colab_proxy 状态文件里与某个后端相关的一小块。
+type ProxyInfo struct {
+	Mode        string  `json:"mode,omitempty"`
+	Target      string  `json:"target,omitempty"`
+	Connections int     `json:"connections"`
+	Weight      float64 `json:"weight"`
+	Generation  int64   `json:"generation,omitempty"`
+	Updated     int64   `json:"updated,omitempty"`
+	Stale       bool    `json:"stale,omitempty"`
+}
+
+// ProxyStatusFile 是 ~/.local/state/colab-lab/colab-proxy-status.json 的
+// 只读视图（colab_proxy.py 写）。字段与 python 侧的 status 文档一致。
+type ProxyStatusFile struct {
+	Version     int                `json:"version"`
+	Mode        string             `json:"mode"`
+	Target      string             `json:"target"`
+	Targets     []string           `json:"targets"`
+	Weights     map[string]float64 `json:"weights"`
+	Generation  int64              `json:"generation"`
+	AppliedAt   float64            `json:"applied_at"`
+	Connections map[string]int     `json:"connections"`
+	Updated     float64            `json:"updated"`
+}
+
+// ColabPoolSummary 是 Sched 卡片上的池子汇总。
+type ColabPoolSummary struct {
+	Total       int     `json:"total"`
+	Online      int     `json:"online"`
+	Draining    int     `json:"draining,omitempty"`
+	Expired     int     `json:"expired,omitempty"`
+	Load1       float64 `json:"load1"`
+	Sessions    int64   `json:"sessions"`
+	Active      int64   `json:"active"`
+	MaxSessions int     `json:"max_sessions,omitempty"`
+	MaxJobs     int     `json:"max_jobs,omitempty"`
+	// IdleBackend 是当前最闲的一台（在线租约里 Load1 最小，平局按名字）。
+	IdleBackend  string  `json:"idle_backend,omitempty"`
+	IdleLoad1    float64 `json:"idle_load1,omitempty"`
+	IdleSessions int64   `json:"idle_sessions,omitempty"`
+}
+
+// executorEntry 对应 executors.json 里的一条（internal/executor 的
+// stateEntry 未导出，这里按同样的 JSON 字段只读解析）。
+type executorEntry struct {
+	PolicyHash string   `json:"policy_hash"`
+	Kind       string   `json:"kind,omitempty"`
+	BackendURL string   `json:"backend_url"`
+	TokenFile  string   `json:"token_file"`
+	Roots      []string `json:"roots,omitempty"`
+	Sessions   struct {
+		Max  int    `json:"max,omitempty"`
+		Idle string `json:"idle,omitempty"`
+	} `json:"sessions,omitempty"`
+	LeaseFile  string `json:"lease_file,omitempty"`
+	AppliedAt  int64  `json:"applied_at"`
+	PolicyPath string `json:"policy_path,omitempty"`
+}
+
+type executorsFile struct {
+	Version   int                      `json:"version"`
+	Updated   int64                    `json:"updated,omitempty"`
+	Executors map[string]executorEntry `json:"executors"`
+}
+
+// loadExecutorsReadOnly 读取 executor apply 的状态文件。
+// 路径为空/文件缺失/损坏都按"没有元数据"处理：卡片仍可由 relay-status
+// 与 backends.json 合成，只是少 backend_url/roots。
+func loadExecutorsReadOnly(path string) map[string]executorEntry {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var f executorsFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil
+	}
+	if f.Executors == nil {
+		return nil
+	}
+	return f.Executors
+}
+
+// loadProxyStatusReadOnly 读取 colab_proxy 状态文件；缺失/损坏返回 nil。
+func loadProxyStatusReadOnly(path string) *ProxyStatusFile {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var f ProxyStatusFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil
+	}
+	return &f
+}
+
+// infoFor 取某个 relay 后端在代理状态里的连接数/权重/模式。
+// 名字先按租约 backend，再按 lease.relay（两者都可能是 colab-a…d）。
+func (p *ProxyStatusFile) infoFor(names []string, now time.Time) *ProxyInfo {
+	if p == nil {
+		return nil
+	}
+	name := ""
+	for _, n := range names {
+		if n = strings.TrimSpace(n); n == "" {
+			continue
+		}
+		if _, ok := p.Connections[n]; ok {
+			name = n
+			break
+		}
+		if _, ok := p.Weights[n]; ok && name == "" {
+			name = n
+		}
+	}
+	if name == "" {
+		for _, n := range names {
+			if n = strings.TrimSpace(n); n != "" {
+				name = n
+				break
+			}
+		}
+	}
+	weight := 1.0
+	if w, ok := p.Weights[name]; ok {
+		weight = w
+	}
+	updated := int64(p.Updated)
+	stale := updated == 0 || now.Sub(time.Unix(updated, 0)) > relayStaleAfter
+	return &ProxyInfo{
+		Mode:        p.Mode,
+		Target:      p.Target,
+		Connections: p.Connections[name],
+		Weight:      weight,
+		Generation:  p.Generation,
+		Updated:     updated,
+		Stale:       stale,
+	}
+}
+
+// leaseProbeURL 解析一条租约的直连健康探测地址。
+//
+// 优先用调用方注入的解析器（测试/特殊部署），否则按 colab-lab 的固定
+// 后端表推导 relay 后端端口（colab-a→19002 … colab-d→19005）。租约的
+// endpoint 只有是 http(s) 地址时才兜底使用，避免把 wss 注册地址当健康地址。
+func (c *Collector) leaseProbeURL(l sched.ColabLease) string {
+	if c.cfg.LeaseURL != nil {
+		if u := strings.TrimSpace(c.cfg.LeaseURL(l)); u != "" {
+			return u
+		}
+	}
+	for _, n := range []string{l.Backend, l.Relay} {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		for _, b := range executor.ColabRelayBackends {
+			if strings.EqualFold(n, b.Name) {
+				return fmt.Sprintf("http://127.0.0.1:%d", b.Port)
+			}
+		}
+	}
+	if ep := strings.TrimSpace(l.Endpoint); strings.HasPrefix(ep, "http://") || strings.HasPrefix(ep, "https://") {
+		return ep
+	}
+	return ""
+}
+
+// colabLeaseNames 返回租约文件里出现过的全部 backend 名（含终态租约）。
+// 这些名字对应的 backends.json 旧卡片必须让位给租约卡，避免同一账号两张卡。
+func colabLeaseNames(st *SchedState) map[string]bool {
+	out := map[string]bool{}
+	if st == nil || st.Colab == nil {
+		return out
+	}
+	for _, l := range st.Colab.Leases {
+		if n := strings.TrimSpace(l.Backend); n != "" {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+// leaseRecency 用于同一 backend 出现多条租约时保留最新的一条。
+func leaseRecency(l sched.ColabLease) int64 {
+	switch {
+	case l.Updated > 0:
+		return l.Updated
+	case l.Started > 0:
+		return l.Started
+	default:
+		return l.ExpiresAt
+	}
+}
+
+// liveColabLeases 过滤终态租约并按 backend 去重（保留最新）。
+//
+// expired 仍保留：租约过期是运维要知道的状态，卡片上用"已过期"标记，
+// 而不是让它凭空消失。stopped/lost/terminated 才是真正结束的租约。
+func liveColabLeases(leases []sched.ColabLease) []sched.ColabLease {
+	best := map[string]sched.ColabLease{}
+	for _, l := range leases {
+		name := strings.TrimSpace(l.Backend)
+		if name == "" {
+			name = strings.TrimSpace(l.Relay)
+		}
+		if name == "" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(l.Status)) {
+		case "stopped", "lost", "terminated":
+			continue
+		}
+		if prev, ok := best[name]; !ok || leaseRecency(l) > leaseRecency(prev) {
+			best[name] = l
+		}
+	}
+	names := make([]string, 0, len(best))
+	for n := range best {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]sched.ColabLease, 0, len(names))
+	for _, n := range names {
+		out = append(out, best[n])
+	}
+	return out
+}
+
+// colabRoleBadge 给出卡片上的角色徽章：排空优先显示 draining，
+// 其余按 lease.role（active/warm/pool）；旧文件没有 role 时退回 status。
+func colabRoleBadge(l sched.ColabLease, draining bool) string {
+	if draining {
+		return "draining"
+	}
+	if r := strings.ToLower(strings.TrimSpace(l.Role)); r != "" {
+		return r
+	}
+	if s := strings.ToLower(strings.TrimSpace(l.Status)); s != "" {
+		return s
+	}
+	return "unknown"
+}
+
+// healthTarget 是一次有界健康探测的目标。
+type healthTarget struct {
+	name string
+	url  string
+}
+
+// probeHealthTargets 并发探测一批目标，每个目标独立超时。
+// 探测本身复用 client 的 /v1/health（router 的健康判定走的也是这条路径，
+// 这里不经过 Router 的失败冷却/去抖缓存，避免面板采集反过来影响派发状态）。
+func probeHealthTargets(ctx context.Context, targets []healthTarget, timeout time.Duration) map[string]client.Health {
+	out := make(map[string]client.Health, len(targets))
+	if len(targets) == 0 {
+		return out
+	}
+	if timeout <= 0 {
+		timeout = leaseProbeTimeout
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, t := range targets {
+		t := t
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			h := client.New(client.Backend{Name: t.name, URL: t.url}).Health(pctx)
+			mu.Lock()
+			out[t.name] = h
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+// applyHealth 把一次健康探测的结果写进卡片。
+// 失败时保留卡片已有元数据，只在 Err 里写明"画像不可用"。
+func applyHealth(card *Backend, h client.Health) {
+	card.OK = h.OK
+	card.LatencyMS = h.LatencyM
+	if !h.OK {
+		card.Err = orDefault(h.ErrText, "画像不可用（探活失败）")
+		return
+	}
+	card.Active = h.Active
+	card.MaxJobs = h.MaxJobs
+	card.Sessions = h.Sessions
+	card.MaxSessions = h.MaxSessions
+	card.SessionIdleS = h.SessionIdleS
+	card.Load1 = h.Load1
+	card.CPU = h.CPU
+	card.MemTotalMB = h.MemTotalMB
+	card.MemAvailMB = h.MemAvailMB
+	card.Err = ""
+}
+
+// collectColabCards 把 Sched.Colab.Leases 展开成一条租约一张卡。
+// 同时返回租约文件里出现过的 backend 名，供 Refresh 抑制重复的旧卡片。
+func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy *ProxyStatusFile) ([]Backend, map[string]bool) {
+	names := colabLeaseNames(st)
+	if st == nil || st.Colab == nil {
+		return nil, names
+	}
+	now := time.Now()
+	nowUnix := now.Unix()
+	leases := liveColabLeases(st.Colab.Leases)
+	cards := make([]Backend, 0, len(leases))
+	targets := make([]healthTarget, 0, len(leases))
+	for _, l := range leases {
+		name := strings.TrimSpace(l.Backend)
+		if name == "" {
+			name = strings.TrimSpace(l.Relay)
+		}
+		if name == "" {
+			continue
+		}
+		ctl, ok := st.Colab.Control[name]
+		if !ok {
+			// 旧文件可能只按 backend="colab" 记控制项。
+			ctl = st.Colab.Control["colab"]
+		}
+		hl, ok := st.Colab.Health[name]
+		if !ok {
+			hl = st.Colab.Health["colab"]
+		}
+		draining := l.Draining || ctl.DrainUntil > nowUnix
+		expires := l.ExpiresAt
+		card := Backend{
+			Name:          name,
+			Kind:          "colab",
+			Account:       l.Account,
+			Role:          l.Role,
+			RoleBadge:     colabRoleBadge(l, draining),
+			Status:        l.Status,
+			ExpiresAt:     expires,
+			RemainingS:    expires - nowUnix,
+			Expired:       expires > 0 && expires <= nowUnix,
+			Draining:      draining,
+			DrainUntil:    ctl.DrainUntil,
+			CooldownUntil: hl.CooldownUntil,
+			Degraded:      l.Degraded,
+			Proxy:         proxy.infoFor([]string{l.Backend, l.Relay}, now),
+		}
+		if expires == 0 {
+			card.RemainingS = 0
+		}
+		if url := c.leaseProbeURL(l); url != "" {
+			card.URL = url
+			targets = append(targets, healthTarget{name: name, url: url})
+		} else {
+			card.Err = "找不到租约 relay 端口，画像不可用"
+		}
+		cards = append(cards, card)
+	}
+	if len(targets) > 0 {
+		health := probeHealthTargets(ctx, targets, leaseProbeTimeout)
+		for i := range cards {
+			if h, ok := health[cards[i].Name]; ok {
+				applyHealth(&cards[i], h)
+			}
+		}
+	}
+	return cards, names
+}
+
+// summarizeColabPool 计算 Sched 卡片要展示的池子汇总。
+// 只统计在线租约的负载；最闲的一台也在在线租约里挑。
+func summarizeColabPool(cards []Backend) *ColabPoolSummary {
+	if len(cards) == 0 {
+		return nil
+	}
+	s := &ColabPoolSummary{Total: len(cards)}
+	best := -1
+	for i, b := range cards {
+		if b.Expired {
+			s.Expired++
+		}
+		if b.Draining {
+			s.Draining++
+		}
+		if !b.OK {
+			continue
+		}
+		s.Online++
+		s.Load1 += b.Load1
+		s.Sessions += b.Sessions
+		s.Active += b.Active
+		s.MaxSessions += b.MaxSessions
+		s.MaxJobs += b.MaxJobs
+		if best < 0 || b.Load1 < cards[best].Load1 ||
+			(b.Load1 == cards[best].Load1 && b.Name < cards[best].Name) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		s.IdleBackend = cards[best].Name
+		s.IdleLoad1 = cards[best].Load1
+		s.IdleSessions = cards[best].Sessions
+	}
+	return s
+}
+
+// collectServerCards 把 executors.json 与 relay-status 的 groups/members
+// 合并成"一台服务器一张卡"。relay 状态缺失时不合成（调用方回落到
+// backends.json 的旧卡片），状态过期仍保留，只打 stale 标记。
+func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, execs map[string]executorEntry, colabNames map[string]bool) ([]Backend, map[string]bool) {
+	names := map[string]bool{}
+	if relay == nil || !relay.Reported {
+		return nil, names
+	}
+	members := map[string]bool{}
+	for _, g := range relay.Groups {
+		for _, m := range g.Members {
+			if m = strings.TrimSpace(m); m != "" {
+				members[m] = true
+			}
+		}
+		for _, b := range g.Backends {
+			if b = strings.TrimSpace(b); b != "" {
+				members[b] = true
+			}
+		}
+	}
+	for name := range execs {
+		if name = strings.TrimSpace(name); name != "" {
+			members[name] = true
+		}
+	}
+	// 非 colab 才做服务器卡：colab 租约由 collectColabCards 负责。
+	for name := range members {
+		if strings.EqualFold(name, "colab") || colabNames[name] {
+			delete(members, name)
+			continue
+		}
+		if e, ok := execs[name]; ok && strings.EqualFold(strings.TrimSpace(e.Kind), "colab") {
+			delete(members, name)
+		}
+	}
+	legacy := map[string]client.Backend{}
+	if c.rt != nil {
+		for _, b := range c.rt.Config().Backends {
+			legacy[b.Name] = b
+		}
+	}
+	sorted := make([]string, 0, len(members))
+	for name := range members {
+		sorted = append(sorted, name)
+	}
+	sort.Strings(sorted)
+	cards := make([]Backend, 0, len(sorted))
+	targets := make([]healthTarget, 0, len(sorted))
+	for _, name := range sorted {
+		e := execs[name]
+		card := Backend{
+			Name:        name,
+			Kind:        "server",
+			URL:         strings.TrimSpace(e.BackendURL),
+			Roots:       append([]string{}, e.Roots...),
+			MaxSessions: e.Sessions.Max,
+			Stale:       relay.Stale,
+		}
+		if card.URL == "" {
+			if lb, ok := legacy[name]; ok {
+				card.URL = lb.URL
+			}
+		}
+		known := true
+		if card.URL == "" {
+			known = false
+			card.Err = "缺少 backend_url（executors.json 与 backends.json 都没有）"
+		}
+		// 卡片已经代表这台执行端，旧卡片一律让位（即使暂时没有 URL）。
+		names[name] = true
+		cards = append(cards, card)
+		if known {
+			targets = append(targets, healthTarget{name: name, url: card.URL})
+		}
+	}
+	if len(targets) > 0 {
+		health := probeHealthTargets(ctx, targets, leaseProbeTimeout)
+		for i := range cards {
+			if h, ok := health[cards[i].Name]; ok {
+				declaredMax := cards[i].MaxSessions
+				applyHealth(&cards[i], h)
+				// executors.json 声明的会话上限是配置事实，优先于执行端
+				// 动态容量（后者会随内存水位浮动）；没声明时才用实测值。
+				if declaredMax > 0 {
+					cards[i].MaxSessions = declaredMax
+				}
+			}
+		}
+	}
+	return cards, names
+}
