@@ -16,16 +16,38 @@ relay 侧仍然是“每个账号一个 backend 名/端口”：
 
 控制面文件
 ----------
-control（RotationController 原子写）::
+control（RotationController 原子写，v1 单目标，向后兼容）::
 
     {"target": "colab-b", "generation": 7, "updated": 1795300000.0}
 
+control v2（均衡模式）::
+
+    {"mode": "balance",
+     "targets": ["colab-a", "colab-b", "colab-c"],
+     "weights": {"colab-a": 1, "colab-b": 2, "colab-c": 0},
+     "generation": 8, "updated": 1795300000.0}
+
+含 ``mode == "balance"`` 时按均衡模式；否则只要含 ``target`` 就按 v1 单目标
+模式跑（旧 controller 不需要改）。``generation`` 单调递增：低于已生效值的
+写入被忽略，防止 stale writer 把流量切回去。
+
+均衡模式下每条**新** TCP 连接独立选目标：权重 ``<= 0`` 的目标摘掉，在剩余
+目标里取 ``_counts``（实时连接数）最少的；平局取名字字典序首个。代理只做
+TCP 透传，不解析 HTTP/WebSocket。选中目标拨号失败时直接关闭该客户端连接、
+记日志，不自动换到另一个上游。若一次 control 里所有目标权重都 <= 0（或目标
+列表为空/非法），保持上一个有效目标集不变并告警，绝不切空。
+
 status（本代理写）::
 
-    {"version": 1, "target": "colab-b", "generation": 7,
+    {"version": 1, "mode": "balance",
+     "target": "", "generation": 8,
+     "targets": ["colab-a", "colab-b", "colab-c"],
+     "weights": {"colab-a": 1, "colab-b": 2, "colab-c": 0},
      "applied_at": 1795300000.1,
-     "connections": {"colab-a": 0, "colab-b": 2},
+     "connections": {"colab-a": 0, "colab-b": 2, "colab-c": 0},
      "updated": 1795300001.2}
+
+``connections`` 始终是 per-backend 实时连接数；``target`` 只在单目标模式有值。
 
 Controller 的交接顺序：
 
@@ -127,8 +149,19 @@ class Target:
     generation: int = 0
 
 
+@dataclass
+class TargetSet:
+    """一次 control 解析出的有效目标集。"""
+
+    mode: str  # "single" | "balance"
+    targets: list[str]  # 配置里的目标（含权重 0），用于状态展示
+    weights: dict[str, int | float]
+    active: list[str]  # 权重 > 0、可参与选择的目标
+    single_target: str = ""  # 仅 single 模式使用
+
+
 class ColabProxy:
-    """单端口 TCP 代理；target 由 control 文件驱动。"""
+    """单端口 TCP 代理；目标集由 control 文件驱动（v1 单目标 / v2 均衡）。"""
 
     def __init__(
         self,
@@ -154,6 +187,10 @@ class ColabProxy:
             # 之外抛异常，已接受的客户端连接永远挂着。
             raise ValueError(f"default-target 不在 upstream 里：{default_target!r}")
         self._target = Target(default_target or next(iter(self.upstreams)))
+        self._mode = "single"
+        self._targets: list[str] = [self._target.name]
+        self._weights: dict[str, int | float] = {self._target.name: 1}
+        self._active: list[str] = [self._target.name]
         self._generation = 0
         self._server: asyncio.AbstractServer | None = None
         self._poll_task: asyncio.Task | None = None
@@ -175,7 +212,8 @@ class ColabProxy:
         self._poll_task = asyncio.create_task(self._poll_loop())
         log(
             f"listening {self.listen_host}:{self.listen_port} "
-            f"target={self._target.name} upstreams={','.join(self.upstreams)}"
+            f"mode={self._mode} targets={','.join(self._targets)} "
+            f"upstreams={','.join(self.upstreams)}"
         )
         return self.listen_port
 
@@ -188,10 +226,12 @@ class ColabProxy:
             except (asyncio.CancelledError, Exception):
                 pass
             self._poll_task = None
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
+        server = self._server
+        self._server = None
+        if server is not None:
+            server.close()
+        # Python 3.12+ 的 Server.wait_closed() 会等所有 handler 退出。必须先关闭
+        # 现有连接，否则 handler 还在 pump，stop() 会永久挂在这里。
         for cw, uw in list(self._conns):
             for w in (cw, uw):
                 try:
@@ -201,11 +241,18 @@ class ColabProxy:
         self._conns.clear()
         for name in self._counts:
             self._counts[name] = 0
+        if server is not None:
+            await server.wait_closed()
         self._write_status()
 
     @property
     def target(self) -> str:
-        return self._target.name
+        """当前单目标名；均衡模式没有单一 target，返回空串。"""
+        return self._target.name if self._mode == "single" else ""
+
+    @property
+    def mode(self) -> str:
+        return self._mode
 
     # —— target 轮询 ——
 
@@ -220,20 +267,84 @@ class ColabProxy:
                     log(msg)
                     self._last_error = msg
 
+    def _state_desc(self) -> str:
+        if self._mode == "balance":
+            return "balance:" + ",".join(self._targets)
+        return self._target.name
+
+    def _reject_control(self, msg: str, *, level: int = logging.INFO) -> None:
+        """坏 control / 全 0 权重：记一次日志并保持上一个有效目标集。"""
+        if self._last_error != msg:
+            log(
+                f"{msg}（保持 {self._state_desc()}）",
+                level=level,
+                event="control_invalid",
+            )
+            self._last_error = msg
+
+    def _parse_single(self, doc: dict[str, Any]) -> TargetSet | None:
+        name = str(doc.get("target") or "").strip()
+        if not name or name not in self.upstreams:
+            self._reject_control(f"invalid target {name!r}")
+            return None
+        return TargetSet(
+            mode="single",
+            targets=[name],
+            weights={name: 1},
+            active=[name],
+            single_target=name,
+        )
+
+    def _parse_balance(self, doc: dict[str, Any]) -> TargetSet | None:
+        raw_targets = doc.get("targets")
+        if not isinstance(raw_targets, list) or not raw_targets:
+            self._reject_control("invalid balance targets（空或不是列表）")
+            return None
+        raw_weights = doc.get("weights")
+        if raw_weights is None:
+            raw_weights = {}
+        if not isinstance(raw_weights, dict):
+            self._reject_control("invalid balance weights（不是对象）")
+            return None
+
+        targets: list[str] = []
+        weights: dict[str, int | float] = {}
+        for item in raw_targets:
+            if not isinstance(item, str):
+                self._reject_control(f"invalid balance target {item!r}")
+                return None
+            name = item.strip()
+            if not name or name not in self.upstreams:
+                self._reject_control(f"unknown balance target {name!r}")
+                return None
+            if name in weights:
+                continue  # 重复目标只保留第一次出现
+            raw_weight = raw_weights.get(name, 1)
+            if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)):
+                self._reject_control(f"invalid weight for {name!r}: {raw_weight!r}")
+                return None
+            weights[name] = raw_weight
+            targets.append(name)
+
+        active = [name for name in targets if weights[name] > 0]
+        if not active:
+            # 全 0 权重是运维显式“暂时摘掉所有上游”还是坏配置？不猜：不切空。
+            self._reject_control(
+                "all balance weights <= 0，拒绝切换到空目标集",
+                level=logging.WARNING,
+            )
+            return None
+        return TargetSet(mode="balance", targets=targets, weights=weights, active=active)
+
     def _poll_once(self) -> None:
         doc = read_json(self.control_path)
         if doc is None:
-            # 控制文件缺失/损坏：保持上一个有效 target（fail-safe）。
+            # 控制文件缺失/损坏：保持上一个有效目标集（fail-safe）。
             if self._last_error != "control missing":
-                log(f"control missing/invalid: {self.control_path}（保持 {self._target.name}）")
+                log(
+                    f"control missing/invalid: {self.control_path}（保持 {self._state_desc()}）"
+                )
                 self._last_error = "control missing"
-            return
-        name = str(doc.get("target") or "").strip()
-        if not name or name not in self.upstreams:
-            msg = f"invalid target {name!r}"
-            if self._last_error != msg:
-                log(f"{msg}（保持 {self._target.name}）")
-                self._last_error = msg
             return
         try:
             generation = int(doc.get("generation") or 0)
@@ -244,24 +355,63 @@ class ColabProxy:
         if generation < self._generation:
             msg = f"stale generation {generation} < {self._generation}"
             if self._last_error != msg:
-                log(f"{msg}（保持 {self._target.name}）")
+                log(f"{msg}（保持 {self._state_desc()}）")
                 self._last_error = msg
             return
-        if name == self._target.name and generation == self._generation:
+
+        mode = str(doc.get("mode") or "").strip().lower()
+        if mode == "balance":
+            plan = self._parse_balance(doc)
+        else:
+            # v1：只要含 target 就按单目标跑，旧 controller 无需改。
+            plan = self._parse_single(doc)
+        if plan is None:
+            return  # 具体原因已在 _parse_* 里记录
+
+        unchanged = (
+            plan.mode == self._mode
+            and plan.targets == self._targets
+            and plan.weights == self._weights
+            and generation == self._generation
+            and (plan.mode != "single" or plan.single_target == self._target.name)
+        )
+        if unchanged:
             self._last_error = ""
             return
-        self._target = Target(name, generation)
+
+        self._mode = plan.mode
+        self._targets = plan.targets
+        self._weights = plan.weights
+        self._active = plan.active
+        if plan.mode == "single":
+            self._target = Target(plan.single_target, generation)
         self._generation = generation
         self._applied_at = now()
         self._last_error = ""
-        log(f"target -> {name} (generation={generation})")
+        if plan.mode == "balance":
+            log(
+                "targets -> balance "
+                f"[{','.join(plan.targets)}] active=[{','.join(plan.active)}] "
+                f"weights={plan.weights} (generation={generation})"
+            )
+        else:
+            log(f"target -> {plan.single_target} (generation={generation})")
         self._write_status()
+
+    def _select_target(self) -> str | None:
+        """为一条**新**连接选上游：最少实时连接，平局取字典序首个。"""
+        if self._mode == "single":
+            return self._target.name
+        if not self._active:
+            # 正常不会发生（全 0 权重被拒绝），防御性兜底。
+            return None
+        return min(self._active, key=lambda name: (self._counts.get(name, 0), name))
 
     # —— 转发 ——
 
     async def _handle(self, creader: asyncio.StreamReader, cwriter: asyncio.StreamWriter) -> None:
-        target = self._target
-        up = self.upstreams.get(target.name)
+        name = self._select_target()
+        up = self.upstreams.get(name) if name is not None else None
         if up is None or self._closed:
             cwriter.close()
             try:
@@ -272,7 +422,14 @@ class ColabProxy:
         try:
             ureader, uwriter = await asyncio.open_connection(up.host, up.port)
         except (OSError, ValueError, OverflowError) as exc:
-            log(f"connect {up.name} {up.host}:{up.port} failed: {exc}")
+            # 只关闭当前连接；不自动重试到另一个上游（避免掩盖后端故障）。
+            log(
+                f"connect {up.name} {up.host}:{up.port} failed: {exc}"
+                "（关闭当前连接，不切换到其他上游）",
+                level=logging.WARNING,
+                event="upstream_connect_failed",
+                upstream=up.name,
+            )
             cwriter.close()
             try:
                 await cwriter.wait_closed()
@@ -329,7 +486,10 @@ class ColabProxy:
     def _write_status(self) -> None:
         doc = {
             "version": 1,
-            "target": self._target.name,
+            "mode": self._mode,
+            "target": self._target.name if self._mode == "single" else "",
+            "targets": list(self._targets),
+            "weights": dict(self._weights),
             "generation": self._generation,
             "applied_at": self._applied_at or now(),
             "connections": dict(self._counts),
