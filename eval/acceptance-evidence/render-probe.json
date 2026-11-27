@@ -1,0 +1,63 @@
+{
+  "nodeCount": 11,
+  "perType": [
+    {
+      "type": "message",
+      "hasNode": true,
+      "label": "· user: hello entry"
+    },
+    {
+      "type": "compaction",
+      "hasNode": true,
+      "label": "∑ compaction: compaction summary text"
+    },
+    {
+      "type": "branch_summary",
+      "hasNode": true,
+      "label": "⑂ branch_summary: branch summary text"
+    },
+    {
+      "type": "custom_message",
+      "hasNode": true,
+      "label": "✦ custom_message: custom message body"
+    },
+    {
+      "type": "context_edit",
+      "hasNode": true,
+      "label": "✎ context_edit"
+    },
+    {
+      "type": "model_change",
+      "hasNode": true,
+      "label": "⚙ model_change"
+    },
+    {
+      "type": "thinking_level_change",
+      "hasNode": true,
+      "label": "? thinking_level_change"
+    },
+    {
+      "type": "label",
+      "hasNode": true,
+      "label": "? label"
+    },
+    {
+      "type": "session_info",
+      "hasNode": true,
+      "label": "ℹ session_info"
+    },
+    {
+      "type": "custom",
+      "hasNode": true,
+      "label": "? custom"
+    },
+    {
+      "type": "system_checkpoint",
+      "hasNode": true,
+      "label": "? system_checkpoint"
+    }
+  ],
+  "diffFileCount": 2,
+  "diffHunkCount": 2,
+  "diffLineCount": 5
+}
