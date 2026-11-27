@@ -51,6 +51,9 @@ type Record struct {
 	Adapter string `json:"adapter,omitempty"`
 	EstMB   int64  `json:"est_mb,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	// RejectedCode 是本次预检/决策里每个被拒后端的 waitReason 码
+	//（与 Reason 自由文本并存；只追加字段，不改名）。
+	RejectedCode map[string]string `json:"rejected_code,omitempty"`
 	// LeaseRemainingS 是提交时 Colab 租约剩余秒数；-1/0 表示没有租约元数据。
 	LeaseRemainingS int64  `json:"lease_remaining_s,omitempty"`
 	QueuedMS        int64  `json:"queued_ms,omitempty"`

@@ -75,6 +75,10 @@ type Plan struct {
 	Ordered []Target
 	// Rejected 是后端名 -> 拒绝原因。
 	Rejected map[string]string
+	// RejectedCode 与 Rejected 并存：后端名 -> waitReason 码（sched 枚举）。
+	// 只有码能确定的拒绝才填：内存/负载合查（ResourceFits）拆不开，不填；
+	// Colab 准入的码直接取 ColabAdmission.Code。
+	RejectedCode map[string]string
 	// Waited 是 Wait() 为等容量实际花的时间；TimedOut 表示等到超时仍没有目标。
 	// 两者只在 Wait() 里设置，Choose() 保持零值。
 	Waited   time.Duration
@@ -101,12 +105,39 @@ func (p Plan) RejectedText() string {
 	return strings.Join(parts, "; ")
 }
 
-// Choose 按优先级评估全部后端并返回首个可用目标。
-//
+// RejectedTextWithCodes 在拒绝原因后追加 code=<waitReason>，供 -why 输出用；
+// RejectedText 保持原样（失败文案不进 codeg，不改）。
+func (p Plan) RejectedTextWithCodes() string {
+	if len(p.Rejected) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(p.Rejected))
+	for name := range p.Rejected {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		part := name + ": " + p.Rejected[name]
+		if code := p.RejectedCode[name]; code != "" {
+			part += " [code=" + code + "]"
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, "; ")
+}
+
 // Want 非空时只评估该后端；返回 error 仅表示“配置里没有这个后端”，
 // 后端存在但不可用时通过 Plan.Rejected 解释。
 func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Options) (Plan, error) {
-	plan := Plan{Rejected: map[string]string{}}
+	plan := Plan{Rejected: map[string]string{}, RejectedCode: map[string]string{}}
+	// reject 同时写自由文本与码；code 为空表示这个拒绝拆不出确定的码。
+	reject := func(name, reason, code string) {
+		plan.Rejected[name] = reason
+		if code != "" {
+			plan.RejectedCode[name] = code
+		}
+	}
 	if rt == nil {
 		return plan, errors.New("router 未初始化")
 	}
@@ -151,7 +182,7 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			continue
 		}
 		if reason, ok := capabilityReason(b, h, opts); !ok {
-			plan.Rejected[b.Name] = reason
+			reject(b.Name, reason, sched.WaitReasonAgentUnsupported)
 			continue
 		}
 		if !row.OK {
@@ -159,15 +190,15 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			if reason == "" {
 				reason = "health check failed"
 			}
-			plan.Rejected[b.Name] = reason
+			reject(b.Name, reason, sched.WaitReasonBackendUnhealthy)
 			continue
 		}
 		if rt.Saturated(h, opts.NeedSession) {
-			plan.Rejected[b.Name] = fmt.Sprintf("saturated %s", slotText(h, opts.NeedSession))
+			reject(b.Name, fmt.Sprintf("saturated %s", slotText(h, opts.NeedSession)), sched.WaitReasonExecutionSlot)
 			continue
 		}
 		if !rt.ResourceFits(h, req) {
-			plan.Rejected[b.Name] = "insufficient memory/load for EstMB=" + fmt.Sprint(opts.EstMB)
+			reject(b.Name, "insufficient memory/load for EstMB="+fmt.Sprint(opts.EstMB), "")
 			continue
 		}
 
@@ -177,7 +208,7 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			target.Lease = adm.Lease
 			target.RemainingS = adm.RemainingS
 			if !adm.Admitted {
-				plan.Rejected[b.Name] = adm.Reason
+				reject(b.Name, adm.Reason, adm.Code)
 				continue
 			}
 			if adm.Reason != "" {
@@ -336,7 +367,7 @@ func colabAdmission(mgr *sched.Manager, b client.Backend, h client.Health,
 		Accelerator:    h.Accelerator,
 	}
 	if mgr == nil {
-		return sched.ColabAdmission{Admitted: true, RemainingS: -1, Reason: "colab ready"}
+		return sched.ColabAdmission{Admitted: true, RemainingS: -1, Reason: "colab ready", Code: sched.WaitReasonOK}
 	}
 	if needSession {
 		return mgr.ColabAdmission(c, now)

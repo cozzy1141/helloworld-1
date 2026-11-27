@@ -378,10 +378,10 @@ func TestPrintWhyFallbackAndRejected(t *testing.T) {
 	s := newExecSession(execFlags{cwd: "/tmp", cfg: cfg, tasks: "off", trace: "why-2"})
 	defer s.cancel()
 	tgt := preflight.Target{Backend: client.Backend{Name: "colab"}, Reason: "ok", RemainingS: -1}
-	s.chosen = preflight.Plan{Target: preflight.Target{}, Rejected: map[string]string{"agent": "down"}}
+	s.chosen = preflight.Plan{Target: preflight.Target{}, Rejected: map[string]string{"agent": "down"}, RejectedCode: map[string]string{"agent": "backend_unhealthy"}}
 	s.targets = []preflight.Target{tgt}
 	out := captureStdout(t, func() { s.printWhy() })
-	for _, want := range []string{"backend=colab", "reason=fallback: ok", "order=colab", "rejected=agent: down"} {
+	for _, want := range []string{"backend=colab", "reason=fallback: ok", "order=colab", "rejected=agent: down [code=backend_unhealthy]"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("printWhy 输出缺少 %q:\n%s", want, out)
 		}

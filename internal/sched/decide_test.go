@@ -668,3 +668,333 @@ func TestDecideStateQueuedReason(t *testing.T) {
 		t.Fatalf("adapter 预算不足时不应写成“执行端不可用”，实际 %q", d.Reason)
 	}
 }
+
+// —— waitReason 只读可解释化（B §3.1，Tier 1 1-2，2026-11-27）——
+// 约定：Reason 中文串与 Rejected 自由文本与改前逐字一致（基线见当日的
+// probe_baseline 探针输出）；只追加 WaitReason/WaitSeconds/RejectedCode。
+
+func testColabCandidate(t *testing.T, now time.Time, leaseLeft time.Duration) Candidate {
+	t.Helper()
+	c := testCandidate("colab", 9621, 11600, 2673)
+	c.Kind = "colab"
+	c.RuntimeKind = "colab"
+	c.LeaseStatus = "active"
+	c.LeaseExpiresAt = now.Add(leaseLeft).Unix()
+	c.MaxSessions = 29 // P0-2 已钉死：live 计算值，非配置
+	return c
+}
+
+// TestWaitReasonLocalHeadroomClaude ①：本机 headroom 不足放 claude →
+// resource_pressure_mem；Reason 与改前逐字一致。
+func TestWaitReasonLocalHeadroomClaude(t *testing.T) {
+	now := time.Now()
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(500, 400, 0, 0))
+	c := testCandidate("agent", 2600, 1800, 500)
+	c.Healthy = false
+	d, err := m.Decide(Request{Key: "cwd:/w1", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{c}, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if d.WaitReason != WaitReasonResourcePressureMem {
+		t.Fatalf("WaitReason=%q，期望 %q", d.WaitReason, WaitReasonResourcePressureMem)
+	}
+	if d.WaitSeconds != 30 {
+		t.Fatalf("WaitSeconds=%d，期望 30", d.WaitSeconds)
+	}
+	if got := m.WaitFor(d); got != 30*time.Second {
+		t.Fatalf("WaitFor=%s，期望 30s", got)
+	}
+	wantReason := "local full（本机内存余量不足：本地 claude 需 650MB，只剩 500MB）；执行端 agent 不可用：unhealthy"
+	if d.Reason != wantReason {
+		t.Fatalf("Reason 改前逐字应为 %q，实际 %q", wantReason, d.Reason)
+	}
+	if d.RejectedCode["agent"] != WaitReasonBackendUnhealthy {
+		t.Fatalf("RejectedCode[agent]=%q，期望 %q", d.RejectedCode["agent"], WaitReasonBackendUnhealthy)
+	}
+	if d.Rejected["agent"] != "unhealthy" {
+		t.Fatalf("Rejected 自由文本应逐字保留，实际 %q", d.Rejected["agent"])
+	}
+}
+
+// TestWaitReasonColabCooldown ②：Colab 冷却中 → cooldown（带剩余秒）。
+// 优先级：本地内存码先于冷却码，所以 Decision.WaitReason 仍是
+// resource_pressure_mem；冷却码进 RejectedCode["colab"] 与 ColabAdmission.Code。
+func TestWaitReasonColabCooldown(t *testing.T) {
+	now := time.Now()
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(500, 400, 0, 0))
+	c := testColabCandidate(t, now, 2*time.Hour)
+	m.Colab.Health["colab"] = ColabHealth{ConsecutiveFailures: 2, CooldownUntil: now.Add(120 * time.Second).Unix()}
+	d, err := m.Decide(Request{Key: "cwd:/w2", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{c}, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if d.RejectedCode["colab"] != WaitReasonCooldown {
+		t.Fatalf("RejectedCode[colab]=%q，期望 %q", d.RejectedCode["colab"], WaitReasonCooldown)
+	}
+	if d.WaitReason != WaitReasonResourcePressureMem {
+		t.Fatalf("本地内存码应优先于冷却码，WaitReason=%q", d.WaitReason)
+	}
+	wantReason := "local full（本机内存余量不足：本地 claude 需 650MB，只剩 500MB）；执行端 colab 不可用：colab cooldown: 2m0s left"
+	if d.Reason != wantReason {
+		t.Fatalf("Reason 改前逐字应为 %q，实际 %q", wantReason, d.Reason)
+	}
+	if d.Rejected["colab"] != "colab cooldown: 2m0s left" {
+		t.Fatalf("Rejected 自由文本应逐字保留，实际 %q", d.Rejected["colab"])
+	}
+	adm := m.ColabAdmission(c, now)
+	if adm.Admitted || adm.Code != WaitReasonCooldown {
+		t.Fatalf("ColabAdmission 应拒且码为 cooldown：%+v", adm)
+	}
+}
+
+// TestWaitReasonLeaseExpiring ③：租约剩余 600s（<900s）→ lease_expiring。
+func TestWaitReasonLeaseExpiring(t *testing.T) {
+	now := time.Now()
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(500, 400, 0, 0))
+	c := testColabCandidate(t, now, 600*time.Second)
+	d, err := m.Decide(Request{Key: "cwd:/w3", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{c}, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if d.RejectedCode["colab"] != WaitReasonLeaseExpiring {
+		t.Fatalf("RejectedCode[colab]=%q，期望 %q", d.RejectedCode["colab"], WaitReasonLeaseExpiring)
+	}
+	wantReason := "local full（本机内存余量不足：本地 claude 需 650MB，只剩 500MB）；执行端 colab 不可用：colab lease expiring: 10m0s left < 15m0s"
+	if d.Reason != wantReason {
+		t.Fatalf("Reason 改前逐字应为 %q，实际 %q", wantReason, d.Reason)
+	}
+	if d.Rejected["colab"] != "colab lease expiring: 10m0s left < 15m0s" {
+		t.Fatalf("Rejected 自由文本应逐字保留，实际 %q", d.Rejected["colab"])
+	}
+	adm := m.ColabAdmission(c, now)
+	if adm.Admitted || adm.Code != WaitReasonLeaseExpiring {
+		t.Fatalf("ColabAdmission 应拒且码为 lease_expiring：%+v", adm)
+	}
+}
+
+// TestWaitReasonLocalSlotsFull ④：本地名额满 → execution_slot；Reason 逐字一致。
+func TestWaitReasonLocalSlotsFull(t *testing.T) {
+	now := time.Now()
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 1, 1))
+	c := testCandidate("agent", 2600, 1800, 500)
+	c.Healthy = false
+	d, err := m.Decide(Request{Key: "cwd:/w4", Agent: "claude", RemoteCapable: true,
+		Candidates: []Candidate{c}, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if d.WaitReason != WaitReasonExecutionSlot {
+		t.Fatalf("WaitReason=%q，期望 %q", d.WaitReason, WaitReasonExecutionSlot)
+	}
+	if d.WaitSeconds != 30 {
+		t.Fatalf("WaitSeconds=%d，期望 30", d.WaitSeconds)
+	}
+	wantReason := "local full（本地 claude 名额 1/1 已满，余量 800MB）；执行端 agent 不可用：unhealthy"
+	if d.Reason != wantReason {
+		t.Fatalf("Reason 改前逐字应为 %q，实际 %q", wantReason, d.Reason)
+	}
+}
+
+// TestWaitReasonAffinityWait：活跃租约后端离线 → affinity_wait，15s。
+func TestWaitReasonAffinityWait(t *testing.T) {
+	now := time.Now()
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	if err := m.Store.Update(func(lf *leasesFile) error {
+		lf.Leases["sid:gw"] = Lease{
+			Key: "sid:gw", Agent: "pi", Mode: "remote", Backend: "agent",
+			PID: os.Getpid(), StartTicks: SelfStartTicks(),
+			CreatedAt: time.Now().Unix(),
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := m.Decide(Request{Key: "sid:gw", Agent: "pi", RemoteCapable: true,
+		Candidates: nil, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if d.WaitReason != WaitReasonAffinityWait {
+		t.Fatalf("WaitReason=%q，期望 %q", d.WaitReason, WaitReasonAffinityWait)
+	}
+	if d.WaitSeconds != 15 {
+		t.Fatalf("WaitSeconds=%d，期望 15", d.WaitSeconds)
+	}
+	if got := m.WaitFor(d); got != 15*time.Second {
+		t.Fatalf("WaitFor=%s，期望 15s", got)
+	}
+	if d.Reason != "affinity backend unavailable" {
+		t.Fatalf("Reason 改前逐字应为 %q，实际 %q", "affinity backend unavailable", d.Reason)
+	}
+}
+
+// TestRemoteFitsCodes：remoteFits 五种失败拆开，只拆返回值、不改阈值。
+func TestRemoteFitsCodes(t *testing.T) {
+	p := testPolicy()
+	cases := []struct {
+		name string
+		mut  func(*Candidate)
+		want string
+	}{
+		{"mem_host", func(c *Candidate) { c.MemAvailMB = 100 }, "mem_host"},
+		{"mem_cgroup", func(c *Candidate) {
+			c.MemAvailMB = 5000
+			c.MemHighMB = 1000
+			c.MemWorkingMB = 900
+		}, "mem_cgroup"},
+		{"load", func(c *Candidate) { c.Load1 = 4.0 }, "load"},
+		{"slots", func(c *Candidate) { c.Sessions = 6 }, "slots"},
+		{"psi", func(c *Candidate) { c.PressureFull10 = 42 }, "psi"},
+	}
+	for _, tc := range cases {
+		c := testCandidate("agent", 2600, 1800, 500)
+		tc.mut(&c)
+		ok, code := remoteFits(c, 300, p)
+		if ok || code != tc.want {
+			t.Errorf("%s：remoteFits=(%v,%q)，期望 (false,%q)", tc.name, ok, code, tc.want)
+		}
+	}
+	c := testCandidate("agent", 2600, 1800, 500)
+	if ok, code := remoteFits(c, 300, p); !ok || code != "" {
+		t.Errorf("通过时应为 (true,\"\")，实际 (%v,%q)", ok, code)
+	}
+	// 映射表（B §3.3）。
+	mapCases := map[string]string{
+		"mem_host":   WaitReasonResourcePressureMem,
+		"mem_cgroup": WaitReasonResourcePressureMem,
+		"load":       WaitReasonResourcePressureCPU,
+		"slots":      WaitReasonExecutionSlot,
+		"psi":        WaitReasonResourcePressurePsi,
+	}
+	for in, want := range mapCases {
+		if got := remoteFitsCode(in); got != want {
+			t.Errorf("remoteFitsCode(%q)=%q，期望 %q", in, got, want)
+		}
+	}
+}
+
+// TestQueueWaitSeconds：等待时长与原因绑定（B §3.1）。
+func TestQueueWaitSeconds(t *testing.T) {
+	now := time.Now()
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(500, 400, 0, 0))
+	c := testColabCandidate(t, now, 2*time.Hour)
+	s := &decideState{m: m, pol: p, now: now, req: Request{Candidates: []Candidate{c}}}
+
+	// cooldown 120s → 120s；900s → 封顶 300s。
+	m.Colab.Health["colab"] = ColabHealth{ConsecutiveFailures: 2, CooldownUntil: now.Add(120 * time.Second).Unix()}
+	if got := s.queueWaitSeconds(WaitReasonCooldown); got != 120 {
+		t.Fatalf("冷却剩 120s 应等 120s，实际 %d", got)
+	}
+	m.Colab.Health["colab"] = ColabHealth{ConsecutiveFailures: 3, CooldownUntil: now.Add(900 * time.Second).Unix()}
+	if got := s.queueWaitSeconds(WaitReasonCooldown); got != 300 {
+		t.Fatalf("冷却剩 900s 应封顶 300s，实际 %d", got)
+	}
+	// lease_expiring/draining 且 warm 未就绪 → 60s（warm 无预计就绪时间字段）。
+	if got := s.queueWaitSeconds(WaitReasonLeaseExpiring); got != 60 {
+		t.Fatalf("临期且 warm 未就绪应等 60s，实际 %d", got)
+	}
+	if got := s.queueWaitSeconds(WaitReasonLeaseDraining); got != 60 {
+		t.Fatalf("排空且 warm 未就绪应等 60s，实际 %d", got)
+	}
+	// affinity → 15s；其余 → 30s。
+	if got := s.queueWaitSeconds(WaitReasonAffinityWait); got != 15 {
+		t.Fatalf("affinity 应等 15s，实际 %d", got)
+	}
+	if got := s.queueWaitSeconds(WaitReasonResourcePressureMem); got != 30 {
+		t.Fatalf("普通排队应等 30s，实际 %d", got)
+	}
+}
+
+// TestWaitForReadsWaitSeconds：WaitFor 优先读 WaitSeconds；没带的旧决策
+// 仍按老规则（affinity 15s、其余 30s），调用方现造的 Decision 不被缩短成 0。
+func TestWaitForReadsWaitSeconds(t *testing.T) {
+	m, _ := newTestManager(t, testPolicy(), testUsage(800, 400, 0, 0))
+	if got := m.WaitFor(Decision{Mode: DecisionQueue, WaitReason: WaitReasonCooldown, WaitSeconds: 120}); got != 120*time.Second {
+		t.Fatalf("带 WaitSeconds=120 应返回 120s，实际 %s", got)
+	}
+	if got := m.WaitFor(Decision{Mode: DecisionQueue}); got != 30*time.Second {
+		t.Fatalf("旧决策应返回 30s，实际 %s", got)
+	}
+	if got := m.WaitFor(Decision{Mode: DecisionQueue, Reason: "affinity:backend offline"}); got != 15*time.Second {
+		t.Fatalf("affinity 旧决策应返回 15s，实际 %s", got)
+	}
+}
+
+// TestWaitReasonPinLocalFull：pin:local 排队也带码（本地内存）。
+func TestWaitReasonPinLocalFull(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(200, 1000, 1, 1))
+	d, err := m.Decide(Request{Key: "sid:wp", Agent: "claude", Pin: "local", RemoteCapable: true,
+		Candidates: []Candidate{testCandidate("agent", 2600, 1800, 500)}, Now: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Mode != DecisionQueue {
+		t.Fatalf("mode=%s reason=%s", d.Mode, d.Reason)
+	}
+	if d.WaitReason != WaitReasonResourcePressureMem {
+		t.Fatalf("WaitReason=%q，期望 %q", d.WaitReason, WaitReasonResourcePressureMem)
+	}
+	if d.Reason != "pin:local local full" {
+		t.Fatalf("Reason 改前逐字应为 %q，实际 %q", "pin:local local full", d.Reason)
+	}
+}
+
+// TestColabAdmissionCodes：Colab 准入各拒绝点的码（B §3.1）。
+func TestColabAdmissionCodes(t *testing.T) {
+	now := time.Now()
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	c := testColabCandidate(t, now, 2*time.Hour)
+
+	adm := m.ColabAdmission(c, now)
+	if !adm.Admitted || adm.Code != WaitReasonOK {
+		t.Fatalf("准入通过时码应为 ok：%+v", adm)
+	}
+	m.Colab.Health["colab"] = ColabHealth{ConsecutiveFailures: 2, CooldownUntil: now.Add(120 * time.Second).Unix()}
+	adm = m.ColabAdmission(c, now)
+	if adm.Admitted || adm.Code != WaitReasonCooldown {
+		t.Fatalf("冷却时码应为 cooldown：%+v", adm)
+	}
+	m.Colab.Health = map[string]ColabHealth{}
+	expired := testColabCandidate(t, now, -10*time.Second)
+	adm = m.ColabAdmission(expired, now)
+	if adm.Admitted || adm.Code != WaitReasonLeaseExpired || !adm.Fatal {
+		t.Fatalf("过期时码应为 lease_expired 且 fatal：%+v", adm)
+	}
+	expiring := testColabCandidate(t, now, 600*time.Second)
+	adm = m.ColabAdmission(expiring, now)
+	if adm.Admitted || adm.Code != WaitReasonLeaseExpiring {
+		t.Fatalf("临期时码应为 lease_expiring：%+v", adm)
+	}
+	unknown := testColabCandidate(t, now, 2*time.Hour)
+	unknown.LeaseStatus = ""
+	adm = m.ColabAdmission(unknown, now)
+	if adm.Admitted || adm.Code != WaitReasonLeaseUnknown || !adm.Fatal {
+		t.Fatalf("租约未知时码应为 lease_unknown 且 fatal：%+v", adm)
+	}
+}

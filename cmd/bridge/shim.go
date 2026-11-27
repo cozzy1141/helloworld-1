@@ -170,9 +170,9 @@ func resolveSchedRoute(
 		logf.Printf("SCHED-ERR %v（fail-open，沿用旧选路）", derr)
 		return routeUndecided, cands, sched.Decision{}
 	}
-	logf.Printf("SCHED-DECISION mode=%s backend=%s reason=%q predicted=%s/%s headroom=%dMB local_cli=%d adapters=%d working=%dMB",
+	logf.Printf("SCHED-DECISION mode=%s backend=%s reason=%q predicted=%s/%s headroom=%dMB local_cli=%d adapters=%d working=%dMB wait_reason=%q wait_s=%d",
 		dec.Mode, dec.Backend, dec.Reason, dec.PredictedMode, dec.PredictedBackend,
-		dec.LocalHeadroomMB, dec.LocalCLICount, dec.LocalAdapters, dec.LocalWorkingMB)
+		dec.LocalHeadroomMB, dec.LocalCLICount, dec.LocalAdapters, dec.LocalWorkingMB, dec.WaitReason, dec.WaitSeconds)
 	// observe 只写 shim 日志，不往 sessionlog 里塞 PLACE 事件：
 	// 否则面板的放置事件计数会变，回归/运维都以为真的改了选路。
 	if enforce {

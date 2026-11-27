@@ -320,7 +320,7 @@ func (s *execSession) printWhy() {
 		names = append(names, t.Backend.Name)
 	}
 	fmt.Printf("order=%s\n", strings.Join(names, ","))
-	if rej := s.chosen.RejectedText(); rej != "" {
+	if rej := s.chosen.RejectedTextWithCodes(); rej != "" {
 		fmt.Printf("rejected=%s\n", rej)
 	}
 }
@@ -337,6 +337,9 @@ func (s *execSession) startRecord() {
 	}
 	if len(s.targets) > 0 {
 		setTaskTarget(&s.rec, s.targets[0])
+	}
+	if len(s.chosen.RejectedCode) > 0 {
+		s.rec.RejectedCode = s.chosen.RejectedCode
 	}
 	s.appendTask(s.rec)
 }

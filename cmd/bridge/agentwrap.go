@@ -267,9 +267,9 @@ func (w *wrapState) run() {
 	if err != nil {
 		w.failOpenLocal(err)
 	}
-	w.logf.Printf("WRAP-DECISION mode=%s backend=%s reason=%q predicted=%s/%s headroom=%dMB cli=%d adapters=%d",
+	w.logf.Printf("WRAP-DECISION mode=%s backend=%s reason=%q predicted=%s/%s headroom=%dMB cli=%d adapters=%d wait_reason=%q wait_s=%d",
 		dec.Mode, dec.Backend, dec.Reason, dec.PredictedMode, dec.PredictedBackend,
-		dec.LocalHeadroomMB, dec.LocalCLICount, dec.LocalAdapters)
+		dec.LocalHeadroomMB, dec.LocalCLICount, dec.LocalAdapters, dec.WaitReason, dec.WaitSeconds)
 
 	if w.policy.Mode != sched.ModeEnforce {
 		// observe/off：不改行为，本地执行（与接入前一致）。

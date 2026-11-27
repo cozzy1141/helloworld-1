@@ -17,6 +17,125 @@ const (
 	DecisionObserve = "observe"
 )
 
+// waitReason 原因码（B §3.1）：Decision.WaitReason / RejectedCode /
+// ColabAdmission.Code 的取值。只读可解释化：Reason 中文串与 Rejected 的
+// 自由文本逐字不动，这些码只供日志检索与面板过滤；A/C 两路复用同一套枚举，
+// 不许再发明新码。
+const (
+	WaitReasonOK                   = "ok"
+	WaitReasonResourcePressureMem  = "resource_pressure_mem"
+	WaitReasonResourcePressurePsi  = "resource_pressure_psi"
+	WaitReasonResourcePressureCPU  = "resource_pressure_cpu"
+	WaitReasonExecutionSlot        = "execution_slot"
+	WaitReasonAdapterBudget        = "adapter_budget"
+	WaitReasonBackendUnhealthy     = "backend_unhealthy"
+	WaitReasonBackendOffline       = "backend_offline"
+	WaitReasonBackendNotConfigured = "backend_not_configured"
+	WaitReasonLeaseUnknown         = "lease_unknown"
+	WaitReasonLeaseExpired         = "lease_expired"
+	WaitReasonLeaseExpiring        = "lease_expiring"
+	WaitReasonLeaseDraining        = "lease_draining"
+	WaitReasonLeaseDegraded        = "lease_degraded"
+	WaitReasonCooldown             = "cooldown"
+	WaitReasonAgentUnsupported     = "agent_unsupported"
+	WaitReasonRemoteDisabled       = "remote_disabled"
+	WaitReasonAffinityWait         = "affinity_wait"
+)
+
+// waitReasonText 是原因码的一句话中文说明（sched why 的 wait_reason 行用）。
+func WaitReasonText(code string) string {
+	switch code {
+	case WaitReasonOK:
+		return "无需等待，可直接运行"
+	case WaitReasonResourcePressureMem:
+		return "内存余量不足"
+	case WaitReasonResourcePressurePsi:
+		return "内存压力过高"
+	case WaitReasonResourcePressureCPU:
+		return "负载过高"
+	case WaitReasonExecutionSlot:
+		return "名额/槽位已满"
+	case WaitReasonAdapterBudget:
+		return "本机连一个 adapter 都摆不下"
+	case WaitReasonBackendUnhealthy:
+		return "后端本次探测不健康"
+	case WaitReasonBackendOffline:
+		return "后端已确认离线"
+	case WaitReasonBackendNotConfigured:
+		return "没有配置任何执行端"
+	case WaitReasonLeaseUnknown:
+		return "Colab 租约未知"
+	case WaitReasonLeaseExpired:
+		return "Colab 租约已过期"
+	case WaitReasonLeaseExpiring:
+		return "Colab 租约临期"
+	case WaitReasonLeaseDraining:
+		return "Colab 租约正在排空"
+	case WaitReasonLeaseDegraded:
+		return "Colab 租约已降级"
+	case WaitReasonCooldown:
+		return "后端冷却中"
+	case WaitReasonAgentUnsupported:
+		return "后端跑不了该 agent"
+	case WaitReasonRemoteDisabled:
+		return "远端已被禁用"
+	case WaitReasonAffinityWait:
+		return "在等 affinity 后端恢复"
+	default:
+		return "未知原因"
+	}
+}
+
+// waitReasonPriority 是 Decision.WaitReason 的取值优先级（B §3.1 第 3 条，
+// 只取一个主因）：本机原因先于远端原因；remote_disabled 与
+// backend_not_configured 不在 B 的原表里，排在末尾（只有它们是唯一原因时才胜出）。
+var waitReasonPriority = []string{
+	WaitReasonAdapterBudget,
+	WaitReasonResourcePressurePsi,
+	WaitReasonResourcePressureMem,
+	WaitReasonResourcePressureCPU,
+	WaitReasonExecutionSlot,
+	WaitReasonBackendOffline,
+	WaitReasonBackendUnhealthy,
+	WaitReasonLeaseUnknown,
+	WaitReasonLeaseExpired,
+	WaitReasonLeaseExpiring,
+	WaitReasonLeaseDraining,
+	WaitReasonLeaseDegraded,
+	WaitReasonCooldown,
+	WaitReasonRemoteDisabled,
+	WaitReasonAgentUnsupported,
+	WaitReasonBackendNotConfigured,
+}
+
+// pickWaitReasonCode 按优先级从一组原因码里取主因；没有码时返回 ""。
+func pickWaitReasonCode(codes map[string]bool) string {
+	for _, c := range waitReasonPriority {
+		if codes[c] {
+			return c
+		}
+	}
+	return ""
+}
+
+// queueLocalCode 把 queueReason 的四个本地分支映射成原因码。
+// 条件与 queueReason 逐行对应（queueReason 本身不动），只取码不改文案。
+func queueLocalCode(pol Policy, g localGate) string {
+	if g.PressureHigh {
+		return WaitReasonResourcePressurePsi
+	}
+	if !g.AdapterFits && g.HeadroomMB < g.AdapterCostMB+64 {
+		return WaitReasonAdapterBudget
+	}
+	if !g.LocalFits && g.HeadroomMB < g.LocalNeedMB {
+		return WaitReasonResourcePressureMem
+	}
+	if !g.LocalFits && pol.Local.MaxLocalCLI > 0 {
+		return WaitReasonExecutionSlot
+	}
+	return ""
+}
+
 // Candidate 是一个执行端候选（由 shim 从 router 的 health 构造）。
 type Candidate struct {
 	Name         string
@@ -91,7 +210,14 @@ type Decision struct {
 	// Rejected 记录每个不可用候选的原因（后端名 -> 人类可读原因）。
 	// "为什么没去 Colab"是运维最常问的问题，不能只留一个空列表。
 	Rejected map[string]string
-	Lease    Lease
+	// RejectedCode 与 Rejected 并存：后端名 -> waitReason 原因码（B §3.1）。
+	// Reason/Rejected 的中文/自由文本逐字不动，码只供日志检索与面板过滤。
+	RejectedCode map[string]string
+	// WaitReason 是本次决策的排队原因码（B §3.1 枚举）；"" 表示不排队。
+	// WaitSeconds 是建议等待秒数，与 WaitFor() 一致；0 表示未排队/未计算。
+	WaitReason  string
+	WaitSeconds int
+	Lease       Lease
 	// 观测数据，写进 shim 日志/面板。
 	LocalHeadroomMB int64
 	LocalCLICount   int
@@ -377,7 +503,7 @@ func newDecideState(m *Manager, lf *leasesFile, req Request, usage LocalUsage, a
 	// 注意不要写成 req.RemoteCapable && adapterFits：adapterFits 是独立条件，
 	// 提前与运算会把「本机内存连 adapter 都放不下」错报成「没有执行端」，
 	// 排查时会照着错误方向去查 relay/后端（2026-11-22 实战踩到）。
-	s.d.Rejected = m.rejectReasons(req.Candidates, req.RemoteCapable,
+	s.d.Rejected, s.d.RejectedCode = m.rejectReasons(req.Candidates, req.RemoteCapable,
 		remoteCost, s.adapterFits, s.adapterWhy, now)
 	return s
 }
@@ -404,6 +530,8 @@ func (s *decideState) activeLease() (Decision, bool) {
 			d.Mode = DecisionQueue
 			d.Backend = l.Backend
 			d.Reason = "affinity backend unavailable"
+			d.WaitReason = WaitReasonAffinityWait
+			d.WaitSeconds = s.m.affinityWaitSeconds()
 			return *d, true
 		}
 	}
@@ -447,6 +575,8 @@ func (s *decideState) pin() (Decision, bool) {
 		}
 		d.Mode = DecisionQueue
 		d.Reason = "pin:local local full"
+		d.WaitReason = s.queueWaitReason()
+		d.WaitSeconds = s.queueWaitSeconds(d.WaitReason)
 		return *d, true
 	}
 	if !req.RemoteCapable {
@@ -456,11 +586,12 @@ func (s *decideState) pin() (Decision, bool) {
 		d.Mode = DecisionFail
 		d.Backend = req.Pin
 		d.Reason = "pin backend: agent cannot run remotely"
+		d.WaitReason = WaitReasonAgentUnsupported
 		return *d, true
 	}
 	c, ok := findCandidate(req.Candidates, req.Pin)
 	if ok {
-		fit, why := s.m.candidateAdmission(c, true, s.remoteCost, s.adapterFits, s.adapterWhy, s.now)
+		fit, code, why := s.m.candidateAdmission(c, true, s.remoteCost, s.adapterFits, s.adapterWhy, s.now)
 		if fit {
 			d.Mode = DecisionRemote
 			d.Backend = c.Name
@@ -469,6 +600,11 @@ func (s *decideState) pin() (Decision, bool) {
 			return *d, true
 		}
 		d.Rejected = map[string]string{c.Name: why}
+		d.RejectedCode = map[string]string{c.Name: code}
+		d.WaitReason = code
+	} else {
+		// pin 指向的后端不在候选列表里：调度侧看来它没有挂载/配置。
+		d.WaitReason = WaitReasonBackendNotConfigured
 	}
 	d.Mode = DecisionFail
 	d.Backend = req.Pin
@@ -512,6 +648,8 @@ func (s *decideState) affinity() (Decision, bool) {
 				d.Mode = DecisionQueue
 				d.Backend = aff.Backend
 				d.Reason = "affinity:backend offline"
+				d.WaitReason = WaitReasonAffinityWait
+				d.WaitSeconds = s.m.affinityWaitSeconds()
 				return *d, true
 			}
 		case !c.CanSession || !c.CanAgent:
@@ -524,6 +662,8 @@ func (s *decideState) affinity() (Decision, bool) {
 			d.Mode = DecisionQueue
 			d.Backend = aff.Backend
 			d.Reason = "affinity:backend busy"
+			d.WaitReason = WaitReasonAffinityWait
+			d.WaitSeconds = s.m.affinityWaitSeconds()
 			return *d, true
 		default:
 			d.Mode = DecisionRemote
@@ -538,12 +678,9 @@ func (s *decideState) affinity() (Decision, bool) {
 	return *d, false
 }
 
-// queued 是 remote-first 与 local-first 两个分支共用的排队结论：用同一个
-// queueReason 把真实闸门（内存余量 / PSI 压力 / 执行端不可用）写出来，
-// 而不是只有一句 "no backend fits"。
-func (s *decideState) queued() Decision {
-	s.d.Mode = DecisionQueue
-	s.d.Reason = queueReason(s.cls, s.pol, localGate{
+// queueGate 返回与 queued() 共用的本地闸门快照。
+func (s *decideState) queueGate() localGate {
+	return localGate{
 		CliCount:       s.cliCount,
 		HeadroomMB:     s.headroom,
 		AdapterCostMB:  s.adapterCost,
@@ -552,7 +689,85 @@ func (s *decideState) queued() Decision {
 		AdapterFits:    s.adapterFits,
 		LocalNeedMB:    s.localNeed,
 		LocalFits:      s.localFits,
-	}, s.req.Candidates, s.d.Rejected)
+	}
+}
+
+// queueWaitReason 按 B §3.1 的优先级，从本地闸门 + 各后端拒绝码里取主因。
+// 注意：本地码永远先于远端码（2026-11-23 教训：先报本机原因），所以
+// Colab 冷却/临期只在本地没有更高优先级的闸门时才成为 WaitReason；
+// 远端码本身仍进 RejectedCode，sched why 的 rejected/backend 行照常展示。
+func (s *decideState) queueWaitReason() string {
+	codes := map[string]bool{}
+	if c := queueLocalCode(s.pol, s.queueGate()); c != "" {
+		codes[c] = true
+	}
+	for _, c := range s.d.RejectedCode {
+		codes[c] = true
+	}
+	if len(s.req.Candidates) == 0 {
+		codes[WaitReasonBackendNotConfigured] = true
+	}
+	return pickWaitReasonCode(codes)
+}
+
+// queueWaitSeconds 按 B §3.1 把等待时长与原因绑定：affinity 15s、普通排队
+// 30s 不变；cooldown 取 min(剩余冷却秒, 300)；lease_expiring/draining 且
+// warm 未就绪取 60s（warm 没有预计就绪时间字段，未知时取 60s）；其余 30s。
+func (s *decideState) queueWaitSeconds(code string) int {
+	switch code {
+	case WaitReasonAffinityWait:
+		return s.m.affinityWaitSeconds()
+	case WaitReasonCooldown:
+		if left := s.cooldownLeftSeconds(); left > 0 {
+			if left > 300 {
+				return 300
+			}
+			return left
+		}
+	case WaitReasonLeaseExpiring, WaitReasonLeaseDraining:
+		if !s.warmReady() {
+			return 60
+		}
+	}
+	if q := s.m.QueueWait(); q > 0 {
+		return int(q.Seconds())
+	}
+	return 30
+}
+
+// cooldownLeftSeconds 返回被拒的 Colab 候选中最长的剩余冷却秒数；没有冷却返回 0。
+func (s *decideState) cooldownLeftSeconds() int {
+	left := 0
+	for _, c := range s.req.Candidates {
+		if !c.IsColab() {
+			continue
+		}
+		adm := s.m.ColabAdmission(c, s.now)
+		if adm.Health.CooldownUntil > s.now.Unix() {
+			if n := int(adm.Health.CooldownUntil - s.now.Unix()); n > left {
+				left = n
+			}
+		}
+	}
+	return left
+}
+
+// warmReady 报告轮转 warm 是否已能接新会话；没有轮转状态时返回 false。
+func (s *decideState) warmReady() bool {
+	if s.m.Colab == nil {
+		return false
+	}
+	return s.m.Colab.RotationView(s.now, s.pol.Colab.RotationLeadS).WarmReady(s.now)
+}
+
+// queued 是 remote-first 与 local-first 两个分支共用的排队结论：用同一个
+// queueReason 把真实闸门（内存余量 / PSI 压力 / 执行端不可用）写出来，
+// 而不是只有一句 "no backend fits"。
+func (s *decideState) queued() Decision {
+	s.d.Mode = DecisionQueue
+	s.d.Reason = queueReason(s.cls, s.pol, s.queueGate(), s.req.Candidates, s.d.Rejected)
+	s.d.WaitReason = s.queueWaitReason()
+	s.d.WaitSeconds = s.queueWaitSeconds(s.d.WaitReason)
 	return s.d
 }
 
@@ -788,34 +1003,63 @@ func findCandidate(cs []Candidate, name string) (Candidate, bool) {
 	return Candidate{}, false
 }
 
-// remoteFits 判断执行端是否能立即接一个会话。
+// remoteFits 判断执行端是否能立即接一个会话。返回 (可接, 失败码)：
+// ""（通过）、"mem_host"（宿主内存）、"mem_cgroup"（cgroup 余量）、
+// "load"（负载）、"slots"（会话数满）、"psi"（PSI 压力）、"unhealthy"
+// （不健康）、"session"（跑不了会话）。只拆返回值，不改任何阈值（B §3.3）。
 //
 // 两本账分开算，不能把 reserve 从“已经扣掉 reserve 的 min(headroom)”里
 // 再扣一次：
 //   - 宿主 MemAvailable：留 Remote.MemReserveMB 给同机其他 workload；
 //   - 执行端 cgroup 的 high/max：留 64MB 作为进程启动抖动。
-func remoteFits(c Candidate, estMB int64, pol Policy) bool {
-	if !c.Healthy || c.Saturated || !c.CanSession {
-		return false
+func remoteFits(c Candidate, estMB int64, pol Policy) (bool, string) {
+	if !c.Healthy {
+		return false, "unhealthy"
+	}
+	if c.Saturated {
+		return false, "slots"
+	}
+	if !c.CanSession {
+		return false, "session"
 	}
 	hostHeadroom, cgHeadroom := candidateHeadrooms(c)
 	need := int64(float64(estMB) * pol.Remote.Safety)
 	if hostHeadroom > 0 && hostHeadroom-pol.Remote.MemReserveMB < need {
-		return false
+		return false, "mem_host"
 	}
 	if cgHeadroom > 0 && cgHeadroom-64 < need {
-		return false
+		return false, "mem_cgroup"
 	}
 	if c.CPU > 0 && c.Load1 > float64(c.CPU)*pol.Remote.MaxLoadPerCPU {
-		return false
+		return false, "load"
 	}
 	if c.MaxSessions > 0 && c.Sessions >= int64(c.MaxSessions) {
-		return false
+		return false, "slots"
 	}
 	if pol.Local.PressureFullLimit > 0 && c.PressureFull10 > pol.Local.PressureFullLimit {
-		return false
+		return false, "psi"
 	}
-	return true
+	return true, ""
+}
+
+// remoteFitsCode 把 remoteFits 的失败码映射为 waitReason（B §3.3）。
+func remoteFitsCode(code string) string {
+	switch code {
+	case "mem_host", "mem_cgroup":
+		return WaitReasonResourcePressureMem
+	case "load":
+		return WaitReasonResourcePressureCPU
+	case "slots":
+		return WaitReasonExecutionSlot
+	case "psi":
+		return WaitReasonResourcePressurePsi
+	case "unhealthy":
+		return WaitReasonBackendUnhealthy
+	case "session":
+		return WaitReasonAgentUnsupported
+	default:
+		return ""
+	}
 }
 
 func candidateHeadrooms(c Candidate) (host, cg int64) {
@@ -863,35 +1107,38 @@ func adapterBudgetWhy(headroomMB, needMB int64, pressureHigh bool, pressureFull1
 }
 
 // candidateAdmission 是远端准入的唯一入口：通用资源 + Colab 租约策略。
-// 返回 (可接, 拒绝原因)。原因会进日志/面板，不能只返回 bool。
+// 返回 (可接, 原因码, 拒绝原因)。原因会进日志/面板，不能只返回 bool；
+// 原因码是 B §3.1 的 waitReason 枚举，详情串保持原样（逐字不动）。
 func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int64,
-	adapterFits bool, adapterWhy string, now time.Time) (bool, string) {
+	adapterFits bool, adapterWhy string, now time.Time) (bool, string, string) {
+	// remoteFits 是纯计算，提前算好不影响 switch 的检查顺序。
+	fit, fcode := remoteFits(c, estMB, m.Policy)
 	switch {
 	case !remoteAllowed:
-		return false, "remote disabled"
+		return false, WaitReasonRemoteDisabled, "remote disabled"
 	case !c.CanAgent:
-		return false, "agent unsupported"
+		return false, WaitReasonAgentUnsupported, "agent unsupported"
 	case !c.CanSession:
-		return false, "session unsupported"
+		return false, WaitReasonAgentUnsupported, "session unsupported"
 	case !adapterFits:
 		if adapterWhy == "" {
 			adapterWhy = adapterBudgetPrefix
 		}
-		return false, adapterWhy
+		return false, WaitReasonAdapterBudget, adapterWhy
 	case !c.Healthy:
-		return false, "unhealthy"
+		return false, WaitReasonBackendUnhealthy, "unhealthy"
 	case c.Saturated:
-		return false, "saturated"
-	case !remoteFits(c, estMB, m.Policy):
-		return false, "resource"
+		return false, WaitReasonExecutionSlot, "saturated"
+	case !fit:
+		return false, remoteFitsCode(fcode), "resource"
 	}
 	if c.IsColab() {
 		adm := m.ColabAdmission(c, now)
 		if !adm.Admitted {
-			return false, adm.Reason
+			return false, adm.Code, adm.Reason
 		}
 	}
-	return true, ""
+	return true, WaitReasonOK, ""
 }
 
 // fitForAffinity 用于"会话本来就该回这里"的场景：通用资源仍然要满足，
@@ -900,7 +1147,7 @@ func (m *Manager) fitForAffinity(c Candidate, estMB int64, adapterFits bool, now
 	if !c.Healthy || c.Saturated || !adapterFits {
 		return false
 	}
-	if !remoteFits(c, estMB, m.Policy) {
+	if fit, _ := remoteFits(c, estMB, m.Policy); !fit {
 		return false
 	}
 	// 租约已经失效/到期（不是临期）时，接续也接不上，按不可用处理。
@@ -914,19 +1161,23 @@ func (m *Manager) fitForAffinity(c Candidate, estMB int64, adapterFits bool, now
 	return true
 }
 
-// rejectReasons 返回每个不可用候选的原因；可用的不出现。
+// rejectReasons 返回每个不可用候选的原因与原因码；可用的不出现。
+// 两张表并存：Rejected 是人类可读的自由文本（逐字不动），
+// RejectedCode 是 B §3.1 的 waitReason 码。
 func (m *Manager) rejectReasons(cs []Candidate, remoteAllowed bool, estMB int64,
-	adapterFits bool, adapterWhy string, now time.Time) map[string]string {
-	var out map[string]string
+	adapterFits bool, adapterWhy string, now time.Time) (map[string]string, map[string]string) {
+	var out, codes map[string]string
 	for _, c := range cs {
-		if ok, why := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, adapterWhy, now); !ok {
+		if ok, code, why := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, adapterWhy, now); !ok {
 			if out == nil {
 				out = map[string]string{}
+				codes = map[string]string{}
 			}
 			out[c.Name] = why
+			codes[c.Name] = code
 		}
 	}
-	return out
+	return out, codes
 }
 
 // rankCandidates 过滤出可用的执行端并排序。
@@ -950,7 +1201,7 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 	}
 	var out []Candidate
 	for _, c := range cs {
-		if ok, _ := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, adapterWhy, now); ok {
+		if ok, _, _ := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, adapterWhy, now); ok {
 			out = append(out, c)
 		}
 	}
@@ -1250,16 +1501,30 @@ func (m *Manager) QueueWait() time.Duration {
 // WaitFor 返回本次决策的排队等待时间。affinity 排队用更短的窗口：
 // 超过它仍不可用就回默认选路（软约束），避免 codeg 的每次重试都卡满
 // 完整的 queue_wait_s。Routing.AffinityWaitS>0 时覆盖 Affinity.WaitS。
+//
+// WaitSeconds 优先：Decide 算好的等待秒数（已按 WaitReason 绑定冷却剩余/
+// warm 就绪，见 queueWaitSeconds）直接采用；没带的旧决策（例如调用方现造
+// 的 Decision{Mode: queue}）仍按原来的规则算，避免等待被意外缩短成 0。
 func (m *Manager) WaitFor(d Decision) time.Duration {
+	if d.WaitSeconds > 0 {
+		return time.Duration(d.WaitSeconds) * time.Second
+	}
 	if strings.Contains(d.Reason, "affinity:") {
-		if m.Policy.Routing.AffinityWaitS > 0 {
-			return time.Duration(m.Policy.Routing.AffinityWaitS) * time.Second
-		}
-		if m.Policy.Affinity.WaitS > 0 {
-			return time.Duration(m.Policy.Affinity.WaitS) * time.Second
-		}
+		return time.Duration(m.affinityWaitSeconds()) * time.Second
 	}
 	return m.QueueWait()
+}
+
+// affinityWaitSeconds 返回 affinity 排队的等待秒数：Routing.AffinityWaitS
+// 覆盖 Affinity.WaitS；两者都未设时默认 15s（与 WaitFor 的旧行为一致）。
+func (m *Manager) affinityWaitSeconds() int {
+	if m.Policy.Routing.AffinityWaitS > 0 {
+		return m.Policy.Routing.AffinityWaitS
+	}
+	if m.Policy.Affinity.WaitS > 0 {
+		return m.Policy.Affinity.WaitS
+	}
+	return 15
 }
 
 // Status 汇总给 CLI/面板用。

@@ -214,8 +214,9 @@ func printSchedStatus(policy sched.Policy, mgr *sched.Manager) {
 		fmt.Printf("colab state: lease=%s control=%s health=%s\n",
 			mgr.Colab.LeasePath, mgr.Colab.ControlPath, mgr.Colab.HealthPath)
 		for _, l := range mgr.Colab.ColabLeases() {
-			fmt.Printf("  lease %-10s id=%-14s status=%-8s role=%-6s draining=%v expires=%s\n",
-				l.Backend, orDash(l.ID), orDash(l.Status), orDash(l.Role), l.Draining, expiryText(l.ExpiresAt, time.Now()))
+			fmt.Printf("  lease %-10s id=%-14s status=%-8s role=%-6s draining=%v expires=%s wait_reason=%s\n",
+				l.Backend, orDash(l.ID), orDash(l.Status), orDash(l.Role), l.Draining, expiryText(l.ExpiresAt, time.Now()),
+				colabLeaseWaitReason(l, mgr.Colab.Control[l.Backend], mgr.Colab.Health[l.Backend], time.Now(), cp.MinRemainingS))
 		}
 		for name, ctl := range mgr.Colab.Control {
 			if ctl.DrainUntil > time.Now().Unix() {
@@ -342,7 +343,9 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 	}
 	fmt.Printf("would be:   %s / %s\n", d.PredictedMode, d.PredictedBackend)
 	fmt.Printf("reason:     %s\n", strings.TrimPrefix(d.Reason, "observe: "))
-	fmt.Printf("wait:       %s\n", mgr.WaitFor(d))
+	waitCode := waitReasonOrOK(d.WaitReason)
+	fmt.Printf("wait_reason: %s（%s）\n", waitCode, sched.WaitReasonText(waitCode))
+	fmt.Printf("wait:       %s（原因：%s）\n", mgr.WaitFor(d), waitCode)
 	fmt.Printf("local:      headroom=%s cli=%d adapters=%d working=%s\n",
 		mbOrDash(d.LocalHeadroomMB), d.LocalCLICount, d.LocalAdapters,
 		workingMBText(d.LocalWorkingMB, d.LocalWorkingKnown))
@@ -356,21 +359,25 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			fmt.Printf("rejected %-12s %s\n", name, d.Rejected[name])
+			fmt.Printf("rejected %-12s %s code=%s\n", name, d.Rejected[name], orDash(d.RejectedCode[name]))
 		}
 	}
 	for _, c := range cands {
-		fmt.Printf("backend %-12s ok=%v sessions=%d/%d mem_avail=%dMB working=%s high=%s max=%s load=%.2f cpu=%d can_%s=%v kind=%s\n",
+		line := fmt.Sprintf("backend %-12s ok=%v sessions=%d/%d mem_avail=%dMB working=%s high=%s max=%s load=%.2f cpu=%d can_%s=%v kind=%s",
 			c.Name, c.Healthy, c.Sessions, c.MaxSessions, c.MemAvailMB,
 			workingMBText(c.MemWorkingMB, c.CgroupKnown),
 			cgroupLimitText(c.MemHighMB, c.CgroupKnown), cgroupLimitText(c.MemMaxMB, c.CgroupKnown),
 			c.Load1, c.CPU, sched.Class(agent), c.CanAgent, orDash(c.Kind))
+		if code, ok := d.RejectedCode[c.Name]; ok && code != "" {
+			line += " wait=" + code
+		}
+		fmt.Println(line)
 		if c.IsColab() {
 			adm := mgr.ColabAdmission(c, time.Now())
-			fmt.Printf("        colab runtime=%s id=%s lease=%s expires=%s remaining=%s admit=%v reason=%s\n",
+			fmt.Printf("        colab runtime=%s id=%s lease=%s expires=%s remaining=%s admit=%v reason=%s wait_reason=%s\n",
 				orDash(c.RuntimeKind), orDash(c.RuntimeID), orDash(c.LeaseStatus),
 				expiryText(c.LeaseExpiresAt, time.Now()), remainingText(adm.RemainingS),
-				adm.Admitted, adm.Reason)
+				adm.Admitted, adm.Reason, waitReasonOrOK(adm.Code))
 		}
 	}
 }
@@ -425,7 +432,7 @@ func printSchedColab(cfgPath string, policy *sched.Policy, mgr *sched.Manager, a
 			remainingText(adm.RemainingS))
 		fmt.Printf("  capacity: sessions=%d/%d load=%.2f cpu=%d mem=%d/%dMB\n",
 			c.Sessions, c.MaxSessions, c.Load1, c.CPU, c.MemAvailMB, c.MemTotalMB)
-		fmt.Printf("  admit:    %v reason=%s\n", adm.Admitted, adm.Reason)
+		fmt.Printf("  admit:    %v reason=%s wait_reason=%s\n", adm.Admitted, adm.Reason, waitReasonOrOK(adm.Code))
 		if adm.Drain.DrainUntil > now.Unix() {
 			fmt.Printf("  drain:    until=%s reason=%s\n",
 				time.Unix(adm.Drain.DrainUntil, 0).Format(time.RFC3339), orDash(adm.Drain.Reason))
@@ -463,6 +470,46 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// waitReasonOrOK 把空原因码显示成 ok（不排队的决策 WaitReason 为 ""）。
+func waitReasonOrOK(code string) string {
+	if strings.TrimSpace(code) == "" {
+		return sched.WaitReasonOK
+	}
+	return code
+}
+
+// colabLeaseWaitReason 从租约/排空/冷却快照推导 wait_reason（status 视图
+// 不做探测，只读已落盘的状态；检查顺序与 ColabAdmission 一致）。
+func colabLeaseWaitReason(l sched.ColabLease, ctl sched.ColabControl, h sched.ColabHealth, now time.Time, minRemainingS int) string {
+	status := strings.ToLower(strings.TrimSpace(l.Status))
+	if status == "" {
+		return sched.WaitReasonLeaseUnknown
+	}
+	if status != "active" {
+		return sched.WaitReasonLeaseExpired
+	}
+	if l.Degraded {
+		return sched.WaitReasonLeaseDegraded
+	}
+	if l.Draining {
+		return sched.WaitReasonLeaseDraining
+	}
+	if l.ExpiresAt > 0 {
+		if remain := l.ExpiresAt - now.Unix(); remain <= 0 {
+			return sched.WaitReasonLeaseExpired
+		} else if remain < int64(minRemainingS) {
+			return sched.WaitReasonLeaseExpiring
+		}
+	}
+	if ctl.DrainUntil > now.Unix() {
+		return sched.WaitReasonLeaseDraining
+	}
+	if h.CooldownUntil > now.Unix() {
+		return sched.WaitReasonCooldown
+	}
+	return sched.WaitReasonOK
 }
 
 // mbOrDash 把余量数字渲染成显示串：-1 表示"未知/没有约束"，显示 "-"，

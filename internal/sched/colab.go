@@ -217,8 +217,11 @@ func (s *ColabRuntimeState) LeaseFor(backend, runtimeID string) (ColabLease, boo
 
 // ColabAdmission 是 Colab 候选的准入结论。Reason 同时用于日志/面板。
 type ColabAdmission struct {
-	Admitted   bool
-	Reason     string
+	Admitted bool
+	Reason   string
+	// Code 是 Reason 对应的 waitReason 码（B §3.1）；准入通过时为 "ok"。
+	// 详情串保持原样，只追加码，不改名。
+	Code       string
 	RemainingS int64 // <0 表示租约没有到期时间
 	// Fatal 表示租约已经不可能再接活（过期/stopped/lost/unknown）。
 	// 临期排空、保留槽位、冷却只阻止**新会话**，不应把已有 affinity 的接续
@@ -261,10 +264,10 @@ func (m *Manager) ColabExecAdmission(c Candidate, now time.Time) ColabAdmission 
 func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) ColabAdmission {
 	pol := m.Policy.Colab
 	if !c.IsColab() {
-		return ColabAdmission{Admitted: true, RemainingS: -1}
+		return ColabAdmission{Admitted: true, RemainingS: -1, Code: WaitReasonOK}
 	}
 	if !pol.IsEnabled() {
-		return ColabAdmission{Admitted: false, Reason: "colab disabled", RemainingS: -1}
+		return ColabAdmission{Admitted: false, Reason: "colab disabled", RemainingS: -1, Code: WaitReasonRemoteDisabled}
 	}
 	lease := ColabLease{
 		Backend:     c.Name,
@@ -283,13 +286,14 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		health = m.Colab.Health[c.Name]
 	}
 	adm := ColabAdmission{Lease: lease, Drain: ctl, Health: health, RemainingS: -1}
-	reject := func(reason string) ColabAdmission {
+	reject := func(code, reason string) ColabAdmission {
 		adm.Admitted = false
+		adm.Code = code
 		adm.Reason = reason
 		return adm
 	}
-	fatal := func(reason string) ColabAdmission {
-		adm = reject(reason)
+	fatal := func(code, reason string) ColabAdmission {
+		adm = reject(code, reason)
 		adm.Fatal = true
 		return adm
 	}
@@ -297,16 +301,16 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	status := strings.ToLower(strings.TrimSpace(lease.Status))
 	if status == "" {
 		if pol.RequiresLease() {
-			return fatal("colab lease unknown")
+			return fatal(WaitReasonLeaseUnknown, "colab lease unknown")
 		}
 	} else if status != "active" {
-		return fatal("colab lease " + status)
+		return fatal(WaitReasonLeaseExpired, "colab lease "+status)
 	}
 
 	// degraded 是探活失败的中间态：停接新会话，但已有会话的接续不受影响
 	//（fitForAffinity 只看 Fatal，degraded 用普通 reject 即可）。
 	if lease.Degraded {
-		return reject("colab lease degraded")
+		return reject(WaitReasonLeaseDegraded, "colab lease degraded")
 	}
 
 	// pool 是轮转之外的扩容租约：和 active 一样接新会话，但不参与
@@ -329,11 +333,11 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	// pool 不参与 active→warm 的切换，draining 只按上面的 pool 分支处理。
 	if lease.Draining && !isPool {
 		if m.Colab == nil {
-			return reject("colab draining: rotation")
+			return reject(WaitReasonLeaseDraining, "colab draining: rotation")
 		}
 		rot := m.Colab.RotationView(now, pol.RotationLeadS)
 		if !rot.WarmReady(now) {
-			return reject("colab draining: rotation（warm 未就绪）")
+			return reject(WaitReasonLeaseDraining, "colab draining: rotation（warm 未就绪）")
 		}
 		lease = *rot.Warm
 		adm.Lease = lease
@@ -344,14 +348,14 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		remain := lease.ExpiresAt - now.Unix()
 		adm.RemainingS = remain
 		if remain <= 0 {
-			return fatal("colab lease expired")
+			return fatal(WaitReasonLeaseExpired, "colab lease expired")
 		}
 		if remain < int64(pol.MinRemainingS) {
-			return reject(fmt.Sprintf("colab lease expiring: %s left < %s",
+			return reject(WaitReasonLeaseExpiring, fmt.Sprintf("colab lease expiring: %s left < %s",
 				shortDuration(remain), shortDuration(int64(pol.MinRemainingS))))
 		}
 		if remain < int64(pol.DrainBeforeS) {
-			return reject(fmt.Sprintf("colab draining: %s left < %s",
+			return reject(WaitReasonLeaseDraining, fmt.Sprintf("colab draining: %s left < %s",
 				shortDuration(remain), shortDuration(int64(pol.DrainBeforeS))))
 		}
 	}
@@ -361,19 +365,19 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		if reason == "" {
 			reason = "manual"
 		}
-		return reject("colab drain: " + reason + "（" +
-			shortDuration(ctl.DrainUntil-now.Unix()) + " left）")
+		return reject(WaitReasonLeaseDraining, "colab drain: "+reason+"（"+
+			shortDuration(ctl.DrainUntil-now.Unix())+" left）")
 	}
 
 	if health.CooldownUntil > now.Unix() {
-		return reject("colab cooldown: " + shortDuration(health.CooldownUntil-now.Unix()) + " left")
+		return reject(WaitReasonCooldown, "colab cooldown: "+shortDuration(health.CooldownUntil-now.Unix())+" left")
 	}
 
 	if sessionSlots && c.MaxSessions > 0 {
 		reserved := pol.Reserved()
 		free := int64(c.MaxSessions) - c.Sessions
 		if free <= int64(reserved) {
-			return reject(fmt.Sprintf("colab reserve: %d/%d sessions, %d reserved",
+			return reject(WaitReasonExecutionSlot, fmt.Sprintf("colab reserve: %d/%d sessions, %d reserved",
 				c.Sessions, c.MaxSessions, reserved))
 		}
 	}
@@ -381,15 +385,16 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	if c.MemTotalMB > 0 && c.MemAvailMB > 0 {
 		usedPct := float64(c.MemTotalMB-c.MemAvailMB) * 100 / float64(c.MemTotalMB)
 		if usedPct > pol.MaxMemUsedPct {
-			return reject(fmt.Sprintf("colab memory %.0f%% > %.0f%%", usedPct, pol.MaxMemUsedPct))
+			return reject(WaitReasonResourcePressureMem, fmt.Sprintf("colab memory %.0f%% > %.0f%%", usedPct, pol.MaxMemUsedPct))
 		}
 	}
 	if c.CPU > 0 && c.Load1 > float64(c.CPU)*pol.MaxLoadPerCPU {
-		return reject(fmt.Sprintf("colab load %.2f > %.2f", c.Load1,
+		return reject(WaitReasonResourcePressureCPU, fmt.Sprintf("colab load %.2f > %.2f", c.Load1,
 			float64(c.CPU)*pol.MaxLoadPerCPU))
 	}
 
 	adm.Admitted = true
+	adm.Code = WaitReasonOK
 	switch {
 	case adm.ViaPool && adm.RemainingS >= 0:
 		adm.Reason = "colab ready via pool（" + shortDuration(adm.RemainingS) + " left）"
