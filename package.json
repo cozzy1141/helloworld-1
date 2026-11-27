@@ -4,7 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "build:wave3": "vite build --config vite.config.ts",
+    "typecheck:app": "tsc -p tsconfig.app.json"
   },
   "keywords": [],
   "author": "",
@@ -12,5 +14,18 @@
   "type": "commonjs",
   "dependencies": {
     "wrangler": "^4.162.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.6.1",
+    "@earendil-works/pi-ai": "1.6.1",
+    "@earendil-works/pi-codemode": "1.6.1",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "js-tiktoken": "1.0.21",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "^5.9.3",
+    "vite": "^5.4.21"
   }
 }
