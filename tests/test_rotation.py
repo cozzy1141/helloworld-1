@@ -561,7 +561,7 @@ class PoolPlanTest(unittest.TestCase):
         ]
         p = rot.plan(
             NOW,
-            cfg_pool(pool={"max_pool": 3}),
+            cfg_pool(),
             [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c"), acc("d", "colab-d")],
             leases,
             backend_load={
@@ -597,7 +597,8 @@ class PoolPlanTest(unittest.TestCase):
         )
         self.assertEqual(p.actions, [])
 
-    def test_scale_out_respects_max_pool(self):
+    def test_scale_out_not_capped_by_fixed_pool_size(self):
+        # 没有固定 max_pool：已有 2 个成员（旧口径的上限）仍可继续扩到第 3 个。
         leases = [
             self._active(),
             pool_lease("L2", "b", "colab-b"),
@@ -605,7 +606,7 @@ class PoolPlanTest(unittest.TestCase):
         ]
         p = rot.plan(
             NOW,
-            cfg_pool(pool={"max_pool": 2}),
+            cfg_pool(),
             [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c"), acc("d", "colab-d")],
             leases,
             backend_load={
@@ -613,7 +614,29 @@ class PoolPlanTest(unittest.TestCase):
                 "colab-c": load_entry(load1=9, cpu=1, hot_ticks=9),
             },
         )
-        self.assertFalse(any(isinstance(a, rot.CreateLease) for a in p.actions))
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(
+            [(c.account, c.backend, c.role) for c in creates], [("d", "colab-d", rot.ROLE_POOL)]
+        )
+
+    def test_scale_out_stops_when_accounts_exhausted(self):
+        # 账号耗尽（active 1 + pool 2，无空闲号）= 池到自然上限，不再扩容。
+        leases = [
+            self._active(),
+            pool_lease("L2", "b", "colab-b"),
+            pool_lease("L3", "c", "colab-c"),
+        ]
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(load1=9, cpu=1, hot_ticks=9),
+                "colab-c": load_entry(load1=9, cpu=1, hot_ticks=9),
+            },
+        )
+        self.assertEqual(p.actions, [])
 
     def test_scale_out_budget_exhausted_no_create(self):
         exhausted = acc("b", "colab-b", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget())
@@ -629,7 +652,8 @@ class PoolPlanTest(unittest.TestCase):
             any(isinstance(a, rot.Alert) and a.kind == "pool_no_account" for a in p.actions)
         )
 
-    def test_scale_out_no_idle_account_alerts(self):
+    def test_scale_out_no_idle_account_does_not_expand(self):
+        # 唯一账号已经接 active：没有空闲号就是自然上限，静默不扩（不刷告警）。
         p = rot.plan(
             NOW,
             cfg_pool(),
@@ -637,10 +661,7 @@ class PoolPlanTest(unittest.TestCase):
             [self._active()],
             backend_load={"colab-a": load_entry(load1=9, cpu=1, hot_ticks=9)},
         )
-        self.assertFalse(any(isinstance(a, rot.CreateLease) for a in p.actions))
-        self.assertTrue(
-            any(isinstance(a, rot.Alert) and a.kind == "pool_no_account" for a in p.actions)
-        )
+        self.assertEqual(p.actions, [])
 
     def test_scale_out_blocked_in_rotation_lead_window(self):
         p = rot.plan(

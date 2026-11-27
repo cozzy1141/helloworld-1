@@ -45,9 +45,6 @@ ROLE_ACTIVE = "active"
 ROLE_WARM = "warm"
 ROLE_POOL = "pool"
 
-#: pool 的在册租约硬上限（含 starting/stopping 的重叠窗口）。max_pool 再大也
-#: 不会同时 holding 超过这个数，避免缩容/扩容交错时把账号占满。
-POOL_HOLDING_MAX = 3
 #: “任一后端因 load 被拒新会话”的连续 tick 数（固定 2，不做成配置）。
 POOL_REJECT_TICKS = 2
 
@@ -108,8 +105,8 @@ class PoolConfig:
     """
 
     #: 默认关闭：pool 会额外占 runtime，必须由运维显式打开。
+    #: 池成员数没有固定上限，只受空闲账号数约束。
     enabled: bool = False
-    max_pool: int = 2
     scale_out_load_per_cpu: float = 3.5
     scale_out_ticks: int = 3
     scale_in_load_per_cpu: float = 1.5
@@ -712,11 +709,11 @@ def _pool_scale_out(
     触发条件（任一）：
     * 全部在池后端每核 load 连续 ``scale_out_ticks`` 个 tick 超阈值；
     * 任一在池后端连续 ``POOL_REJECT_TICKS`` 个 tick 因 load 拒新会话。
-    任何 pool 成员还在 starting、池已满、或轮转 lead 窗口内都不扩容。
+
+    pool 不设固定上限：成员数只受空闲账号数约束（账号总数 - active -
+    warm - 已有 pool 成员），所以 4 个账号时无 warm 最多 3 个成员、有 warm
+    最多 2 个。任何 pool 成员还在 starting 或轮转 lead 窗口内都不扩容。
     """
-    hard_cap = min(cfg.pool.max_pool, POOL_HOLDING_MAX)
-    if len(pool) >= hard_cap:
-        return []
     if any(lease.status == STARTING for lease in pool):
         return []
     if _in_rotation_lead_window(active, _pick_warm(leases), now, cfg):
@@ -740,6 +737,12 @@ def _pool_scale_out(
     }
     acc, rows = pick_account(now, cfg, accounts, leases, exclude=failed_pool_accounts)
     if acc is None:
+        # 账号已经全部被 active/warm/pool 占满 = 池到自然上限，静默不扩；
+        # 还有空闲账号但不可用（冷却/预算/停用）才值得告警。
+        occupied = {lease.account for lease in leases if _still_holding(lease)}
+        has_idle = any(acc_view.enabled and acc_view.slug not in occupied for acc_view in accounts)
+        if not has_idle:
+            return []
         return [Alert("pool_no_account", "池负载高但没有可用账号")]
     grant = _granted_window(acc, cfg)
     if grant is None:  # pragma: no cover - pick_account 已过滤预算不足

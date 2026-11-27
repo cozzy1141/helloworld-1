@@ -1046,7 +1046,7 @@ class PoolControllerTest(unittest.TestCase):
     def test_config_pool_defaults_and_overrides(self):
         cfg, _accounts, _warnings = rc.load_rotation_config(self.config_path)
         self.assertFalse(cfg.pool.enabled)
-        self.assertEqual(cfg.pool.max_pool, 2)
+        self.assertFalse(hasattr(cfg.pool, "max_pool"), "池不设固定上限，配置里没有 max_pool")
         self.assertEqual(cfg.pool.scale_out_load_per_cpu, 3.5)
         self.assertEqual(cfg.pool.scale_out_ticks, 3)
         self.assertEqual(cfg.pool.scale_in_load_per_cpu, 1.5)
@@ -1057,7 +1057,6 @@ class PoolControllerTest(unittest.TestCase):
             self.config_path,
             pool={
                 "enabled": True,
-                "max_pool": 3,
                 "scale_out_load_per_cpu": 2.5,
                 "scale_out_ticks": 5,
                 "scale_in_load_per_cpu": 1.0,
@@ -1067,7 +1066,6 @@ class PoolControllerTest(unittest.TestCase):
         )
         cfg, _accounts, warnings = rc.load_rotation_config(self.config_path)
         self.assertTrue(cfg.pool.enabled)
-        self.assertEqual(cfg.pool.max_pool, 3)
         self.assertEqual(cfg.pool.scale_out_load_per_cpu, 2.5)
         self.assertEqual(cfg.pool.scale_out_ticks, 5)
         self.assertEqual(cfg.pool.scale_in_load_per_cpu, 1.0)
@@ -1078,12 +1076,12 @@ class PoolControllerTest(unittest.TestCase):
     def test_config_pool_invalid_fields_warn_and_default(self):
         write_config(
             self.config_path,
-            pool={"enabled": "yes", "max_pool": -1, "scale_out_ticks": 0},
+            pool={"enabled": "yes", "scale_out_ticks": 0, "scale_in_minutes": "soon"},
         )
         cfg, _accounts, warnings = rc.load_rotation_config(self.config_path)
         self.assertFalse(cfg.pool.enabled)
-        self.assertEqual(cfg.pool.max_pool, 2)
         self.assertEqual(cfg.pool.scale_out_ticks, 3)
+        self.assertEqual(cfg.pool.scale_in_minutes, 10.0)
         self.assertTrue(len(warnings) >= 3)
 
     def test_backend_load_reads_health_then_falls_back_to_proxy_connections(self):

@@ -70,7 +70,6 @@ DEFAULT_TICK_INTERVAL_S = 30.0
 
 # —— pool（额外算力池）默认值；rotation.json 的 pool 段可覆盖 ——
 DEFAULT_POOL_ENABLED = False
-DEFAULT_MAX_POOL = 2
 DEFAULT_SCALE_OUT_LOAD_PER_CPU = 3.5
 DEFAULT_SCALE_OUT_TICKS = 3
 DEFAULT_SCALE_IN_LOAD_PER_CPU = 1.5
@@ -228,7 +227,6 @@ def _parse_pool(raw: Any, warnings: list[str]) -> rot.PoolConfig:
         return rot.PoolConfig()
     return rot.PoolConfig(
         enabled=_as_bool(raw, "enabled", DEFAULT_POOL_ENABLED, warnings),
-        max_pool=_as_int(raw, "max_pool", DEFAULT_MAX_POOL, warnings),
         scale_out_load_per_cpu=_as_float(
             raw, "scale_out_load_per_cpu", DEFAULT_SCALE_OUT_LOAD_PER_CPU, warnings
         ),

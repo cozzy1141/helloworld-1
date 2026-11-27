@@ -222,7 +222,6 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
 ```json
 "pool": {
   "enabled": false,
-  "max_pool": 2,
   "scale_out_load_per_cpu": 3.5,
   "scale_out_ticks": 3,
   "scale_in_load_per_cpu": 1.5,
@@ -239,9 +238,11 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
 
 - **扩容**：只要全部在池后端连续 `scale_out_ticks` 个 tick 每核 load 超过
   `scale_out_load_per_cpu`，或任一后端连续 2 个 tick 因 load 拒新会话，就开
-  1 台（每 tick 最多 1 台）。前提：有 pool 成员处于 starting 时不扩容、池
-  不超过 `max_pool`（在册硬上限 3）、有可用账号且预算够、不在轮转 lead
-  窗口内。新建租约 role=pool，后端加入代理 `targets`（control v2，
+  1 台（每 tick 最多 1 台）。前提：有 pool 成员处于 starting 时不扩容、有
+  空闲账号且预算够、不在轮转 lead 窗口内。**池不设固定上限**，扩容上限就
+  是空闲账号数 = 账号总数 − active − warm − 已有 pool 成员（4 个账号时：
+  无 warm 最多 3 个 pool 成员，有 warm 最多 2 个）；账号耗尽时静默不扩。
+  新建租约 role=pool，后端加入代理 `targets`（control v2，
   `generation+1`），**不改** `target`。
 - **缩容**：全部 pool 后端每核 load 低于 `scale_in_load_per_cpu` 持续
   `scale_in_minutes` 分钟，且各自会话数低于 `max_sessions` 一半时，挑最闲的
