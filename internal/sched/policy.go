@@ -317,7 +317,7 @@ func DefaultPolicy() Policy {
 			Safety:        1.3,
 			MaxLoadPerCPU: 1.0,
 			QueueWaitS:    30,
-			EstMB:         map[string]int64{"claude": 300, "pi": 200, "default": 300},
+			EstMB:         map[string]int64{"claude": 300, "pi": 200, "qoder": 410, "default": 300},
 		},
 		Affinity: AffinityPolicy{
 			Enabled:    boolPtr(true),
