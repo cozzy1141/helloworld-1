@@ -1,0 +1,296 @@
+/**
+ * JSONL session tree manager.
+ *
+ * A thin, in-memory (and JSONL-serialisable) owner of a Pi-style session: a flat
+ * list of append-only entries linked by `parentId`, a movable `leafId`, tree
+ * navigation (revert), and branching (fork) that records a `BranchSummaryEntry`
+ * for the abandoned continuation.
+ *
+ * Entry shapes are reused verbatim from `src/compaction/entries.ts`
+ * (`CompactionEntry` / `BranchSummaryEntry` / `MessageEntry` …), so a session
+ * written here is the same JSONL the compaction runtime consumes and the Wave 0
+ * backtest validates. Nothing here duplicates that projection logic — transcript
+ * rebuild and branch walking delegate to `entries.ts`.
+ *
+ * `SessionManager.inMemory()` backs tests and the UI without touching disk.
+ *
+ * Ownership: UI group (session manager).
+ */
+
+import {
+  appendEntry,
+  appendJsonlLine,
+  createBranchSummaryEntry,
+  getBranchEntries,
+  rebuildTranscript,
+  parseSessionJsonl,
+  serializeSessionEntry,
+  type BranchSummaryEntry,
+  type EntryTimestamp,
+  type MessageEntry,
+  type SessionEntry,
+  type SessionState,
+  type TranscriptMessage,
+} from "../compaction/entries.ts";
+
+export interface SessionTreeNode {
+  entry: SessionEntry;
+  children: SessionTreeNode[];
+  /** On the path from a root to the current leaf. */
+  active: boolean;
+  /** The current leaf. */
+  leaf: boolean;
+}
+
+export interface NavigateResult {
+  fromLeafId: string | null;
+  toEntryId: string;
+  /** Number of children of the target entry — >1 means it is a branch point. */
+  branches: number;
+}
+
+export interface ForkOptions {
+  /** Summary text; auto-derived from the abandoned branch when omitted. */
+  summary?: string;
+  /** Entry to attach the new branch to. Defaults to the current leaf. */
+  atId?: string | null;
+  /** Tip of the abandoned branch being summarised. Defaults to the reverted tip. */
+  fromId?: string;
+  parentId?: string | null;
+  timestamp?: EntryTimestamp;
+}
+
+function newId(prefix: string): string {
+  const cryptoApi = globalThis.crypto as Crypto | undefined;
+  if (cryptoApi?.randomUUID) return cryptoApi.randomUUID();
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function textOfContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  let text = "";
+  for (const block of content) {
+    if (block && typeof block === "object" && "type" in block) {
+      const typed = block as { type?: string; text?: string };
+      if (typed.type === "text" && typeof typed.text === "string") text += typed.text;
+    }
+  }
+  return text;
+}
+
+function entryText(entry: SessionEntry): string {
+  switch (entry.type) {
+    case "message":
+      return textOfContent(entry.message?.content);
+    case "custom_message":
+      return textOfContent(entry.content);
+    case "branch_summary":
+    case "compaction":
+      return entry.summary;
+    default:
+      return "";
+  }
+}
+
+export interface SessionManagerOptions {
+  systemPrompt?: string;
+  entries?: SessionEntry[];
+  header?: Record<string, unknown>;
+}
+
+export class SessionManager {
+  readonly state: SessionState;
+  private readonly systemPrompt: string;
+  private abandonedTip: string | null = null;
+
+  private constructor(state: SessionState, systemPrompt: string) {
+    this.state = state;
+    this.systemPrompt = systemPrompt;
+  }
+
+  static inMemory(options: SessionManagerOptions = {}): SessionManager {
+    const entries = (options.entries ?? []).slice();
+    const leafId = entries.length > 0 ? entries[entries.length - 1].id : null;
+    const state: SessionState = {
+      entries,
+      leafId,
+      ...(options.header ? { header: options.header } : {}),
+    };
+    return new SessionManager(state, options.systemPrompt ?? "");
+  }
+
+  static fromJsonl(jsonl: string, systemPrompt = ""): SessionManager {
+    const parsed = parseSessionJsonl(jsonl);
+    return SessionManager.inMemory({
+      systemPrompt,
+      entries: parsed.entries,
+      ...(parsed.header ? { header: parsed.header } : {}),
+    });
+  }
+
+  get entries(): SessionEntry[] {
+    return this.state.entries.slice();
+  }
+
+  get leafId(): string | null {
+    return this.state.leafId;
+  }
+
+  get header(): Record<string, unknown> | undefined {
+    return this.state.header;
+  }
+
+  hasEntry(id: string): boolean {
+    return this.state.entries.some((entry) => entry.id === id);
+  }
+
+  /** Append an already-built entry, defaulting its parent to the current leaf. */
+  append(entry: SessionEntry): SessionEntry {
+    const stored = appendEntry(this.state, {
+      ...entry,
+      parentId: entry.parentId ?? this.state.leafId,
+    } as SessionEntry);
+    return stored;
+  }
+
+  appendMessage(message: TranscriptMessage): MessageEntry {
+    const entry: MessageEntry = {
+      type: "message",
+      id: newId("msg"),
+      parentId: this.state.leafId,
+      timestamp: new Date().toISOString(),
+      message,
+    };
+    appendEntry(this.state, entry);
+    return entry;
+  }
+
+  appendBranchSummary(input: { summary: string; fromId: string; atId?: string | null }): BranchSummaryEntry {
+    const entry = createBranchSummaryEntry({
+      summary: input.summary,
+      fromId: input.fromId,
+      parentId: input.atId ?? this.state.leafId,
+    });
+    appendEntry(this.state, entry);
+    return entry;
+  }
+
+  /**
+   * Move the write pointer to `entryId` (revert). Subsequent appends branch from
+   * there. Records the tip we left so `fork()` can summarise the abandoned path.
+   */
+  navigateTree(entryId: string): NavigateResult {
+    if (!this.hasEntry(entryId)) throw new Error(`navigateTree: unknown entry ${entryId}`);
+    const fromLeafId = this.state.leafId;
+    this.abandonedTip = fromLeafId && fromLeafId !== entryId ? fromLeafId : null;
+    this.state.leafId = entryId;
+    return { fromLeafId, toEntryId: entryId, branches: this.childCount(entryId) };
+  }
+
+  /**
+   * Fork at the current leaf (or `atId`): record a branch summary for the
+   * abandoned continuation, then move the leaf onto the new branch so future
+   * messages grow it.
+   */
+  fork(options: ForkOptions = {}): BranchSummaryEntry {
+    const atId = options.atId !== undefined ? options.atId : this.state.leafId;
+    const fromId = options.fromId ?? this.abandonedTip ?? null;
+    if (!fromId) throw new Error("fork: no abandoned tip (call navigateTree first or pass fromId)");
+    const summary = options.summary ?? this.summarizeBranch(atId, fromId);
+    const entry = createBranchSummaryEntry({
+      summary,
+      fromId,
+      parentId: options.parentId !== undefined ? options.parentId : atId,
+      ...(options.timestamp !== undefined ? { timestamp: options.timestamp } : {}),
+    });
+    appendEntry(this.state, entry);
+    this.abandonedTip = null;
+    return entry;
+  }
+
+  /** Build the parent/child tree, marking the active branch and current leaf. */
+  buildTree(): SessionTreeNode[] {
+    const byParent = new Map<string | null, SessionEntry[]>();
+    for (const entry of this.state.entries) {
+      const key = entry.parentId ?? null;
+      const list = byParent.get(key);
+      if (list) list.push(entry);
+      else byParent.set(key, [entry]);
+    }
+    const activeIds = new Set(getBranchEntries(this.state.entries, this.state.leafId).map((entry) => entry.id));
+
+    const build = (entry: SessionEntry, seen: Set<string>): SessionTreeNode => {
+      seen.add(entry.id);
+      const children = (byParent.get(entry.id) ?? [])
+        .filter((child) => !seen.has(child.id))
+        .map((child) => build(child, seen));
+      return {
+        entry,
+        children,
+        active: activeIds.has(entry.id),
+        leaf: entry.id === this.state.leafId,
+      };
+    };
+
+    return (byParent.get(null) ?? []).map((entry) => build(entry, new Set<string>()));
+  }
+
+  /** Every node whose children count exceeds one (a branch point). */
+  branchPoints(): Array<{ id: string; children: number }> {
+    const counts = new Map<string, number>();
+    for (const entry of this.state.entries) {
+      if (entry.parentId) counts.set(entry.parentId, (counts.get(entry.parentId) ?? 0) + 1);
+    }
+    const points: Array<{ id: string; children: number }> = [];
+    for (const [id, children] of counts) if (children > 1) points.push({ id, children });
+    return points;
+  }
+
+  /** Model-visible transcript for the current leaf (system + branch). */
+  transcript(): TranscriptMessage[] {
+    return rebuildTranscript({ systemPrompt: this.systemPrompt, entries: this.state.entries, leafId: this.state.leafId }).messages;
+  }
+
+  /** Entries on the path from root to the current leaf. */
+  activeBranch(): SessionEntry[] {
+    return getBranchEntries(this.state.entries, this.state.leafId);
+  }
+
+  toJsonl(): string {
+    let jsonl = "";
+    if (this.state.header) jsonl = `${JSON.stringify(this.state.header)}\n`;
+    for (const entry of this.state.entries) jsonl = appendJsonlLine(jsonl, entry);
+    return jsonl;
+  }
+
+  private childCount(id: string): number {
+    return this.state.entries.filter((entry) => entry.parentId === id).length;
+  }
+
+  private summarizeBranch(atId: string | null | undefined, fromId: string): string {
+    const branch = getBranchEntries(this.state.entries, fromId);
+    let start = 0;
+    if (atId) {
+      const index = branch.findIndex((entry) => entry.id === atId);
+      if (index >= 0) start = index + 1;
+    }
+    const abandoned = branch.slice(start);
+    const text = abandoned
+      .map((entry) => entryText(entry))
+      .filter((value) => value.length > 0)
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 240);
+    const fromLabel = atId ?? "root";
+    return text ? `回退到 ${fromLabel} 的分支摘要：${text}` : `回退到 ${fromLabel} 的空分支摘要`;
+  }
+
+  /** Round-trips one entry through JSON to mirror what lands on disk. */
+  static normalize(entry: SessionEntry): SessionEntry {
+    return JSON.parse(serializeSessionEntry(entry)) as SessionEntry;
+  }
+}
+
+export default SessionManager;

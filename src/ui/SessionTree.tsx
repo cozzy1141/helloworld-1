@@ -1,0 +1,160 @@
+/**
+ * Session tree view.
+ *
+ * Renders the JSONL session as a parent/child tree: the active branch (root to
+ * current leaf) is highlighted, branch points are labelled with their child
+ * count, and `branch_summary` / `compaction` entries render their summary text
+ * inline so a revert+fork is visible in the tree.
+ *
+ * Pure projection over `SessionManager.buildTree()`; ownership: UI group.
+ */
+
+import { useMemo } from "react";
+import type { ReactElement } from "react";
+
+import type { SessionEntry } from "../compaction/entries.ts";
+import { SessionManager, type SessionTreeNode } from "../session/manager.ts";
+
+const TYPE_MARKER: Record<string, string> = {
+  message: "·",
+  compaction: "∑",
+  branch_summary: "⑂",
+  custom_message: "✦",
+  context_edit: "✎",
+  model_change: "⚙",
+  session_info: "ℹ",
+};
+
+function roleOf(entry: SessionEntry): string {
+  if (entry.type === "message") return entry.message?.role ?? "message";
+  return entry.type;
+}
+
+function previewOf(entry: SessionEntry): string {
+  let text = "";
+  if (entry.type === "message") {
+    const content = entry.message?.content;
+    if (typeof content === "string") text = content;
+    else if (Array.isArray(content)) {
+      text = content
+        .filter((block): block is { type: "text"; text: string } => Boolean(block) && (block as { type?: string }).type === "text")
+        .map((block) => block.text)
+        .join("");
+    }
+  } else if (entry.type === "branch_summary" || entry.type === "compaction") {
+    text = entry.summary;
+  } else if (entry.type === "custom_message") {
+    text = typeof entry.content === "string" ? entry.content : "";
+  }
+  return text.replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+/** One-line label for a tree row (used by the renderer and tests). */
+export function treeNodeLabel(entry: SessionEntry): string {
+  const marker = TYPE_MARKER[entry.type] ?? "?";
+  const preview = previewOf(entry);
+  return `${marker} ${roleOf(entry)}${preview ? `: ${preview}` : ""}`;
+}
+
+export interface SessionTreeProps {
+  manager: SessionManager;
+  title?: string;
+  showIds?: boolean;
+}
+
+export function SessionTree(props: SessionTreeProps): ReactElement {
+  const { manager, title = "Session tree", showIds = false } = props;
+  const roots = useMemo(() => manager.buildTree(), [manager, manager.entries.length, manager.leafId]);
+  const branches = useMemo(() => manager.branchPoints(), [manager, manager.entries.length]);
+
+  return (
+    <section data-testid="session-tree" style={styles.root}>
+      <header style={styles.header}>
+        <h3 style={styles.title}>{title}</h3>
+        <span data-testid="session-tree-meta" style={styles.muted}>
+          {manager.entries.length} entries · {branches.length} branch point{branches.length === 1 ? "" : "s"}
+        </span>
+      </header>
+      {roots.length === 0 ? (
+        <p style={styles.muted} data-testid="session-tree-empty">
+          会话为空。
+        </p>
+      ) : (
+        <ul style={styles.list}>
+          {roots.map((node) => (
+            <TreeBranch key={node.entry.id} node={node} depth={0} showIds={showIds} />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function TreeBranch({ node, depth, showIds }: { node: SessionTreeNode; depth: number; showIds: boolean }): ReactElement {
+  const entry = node.entry;
+  const marker = TYPE_MARKER[entry.type] ?? "?";
+  const isSummary = entry.type === "branch_summary" || entry.type === "compaction";
+  return (
+    <li style={styles.node}>
+      <div
+        data-testid="tree-node"
+        data-type={entry.type}
+        data-active={node.active}
+        data-leaf={node.leaf}
+        data-branch-count={node.children.length}
+        style={{
+          display: "flex",
+          alignItems: "baseline",
+          gap: 6,
+          paddingLeft: depth * 16,
+          opacity: node.active ? 1 : 0.6,
+        }}
+      >
+        <span style={styles.marker}>{marker}</span>
+        <span style={{ ...styles.role, fontWeight: node.leaf ? 700 : 400 }}>{roleOf(entry)}</span>
+        {node.leaf ? (
+          <span data-testid="tree-leaf" style={styles.leafBadge}>
+            leaf
+          </span>
+        ) : null}
+        {node.children.length > 1 ? (
+          <span data-testid="tree-branch" style={styles.branchBadge}>
+            {node.children.length} branches
+          </span>
+        ) : null}
+        {showIds ? <code style={styles.id}>{entry.id.slice(0, 8)}</code> : null}
+        <span
+          data-testid={isSummary ? "tree-summary" : "tree-preview"}
+          style={isSummary ? styles.summary : styles.preview}
+        >
+          {previewOf(entry) || <span style={styles.muted}>（无文本）</span>}
+        </span>
+      </div>
+      {node.children.length > 0 ? (
+        <ul style={styles.list}>
+          {node.children.map((child) => (
+            <TreeBranch key={child.entry.id} node={child} depth={depth + 1} showIds={showIds} />
+          ))}
+        </ul>
+      ) : null}
+    </li>
+  );
+}
+
+const styles = {
+  root: { font: "13px/1.45 ui-sans-serif, system-ui, sans-serif", color: "#111827" } as const,
+  header: { display: "flex", alignItems: "baseline", gap: 12, marginBottom: 6 } as const,
+  title: { margin: 0, fontSize: 15 } as const,
+  muted: { color: "#6b7280", fontSize: 12 } as const,
+  list: { listStyle: "none", margin: 0, padding: 0 } as const,
+  node: { margin: "2px 0" } as const,
+  marker: { width: 14, color: "#6b7280" } as const,
+  role: { fontFamily: "ui-monospace, monospace", color: "#374151", whiteSpace: "nowrap" as const } as const,
+  leafBadge: { fontSize: 10, color: "#15803d", border: "1px solid #bbf7d0", borderRadius: 4, padding: "0 4px" } as const,
+  branchBadge: { fontSize: 10, color: "#92400e", border: "1px solid #fcd34d", borderRadius: 4, padding: "0 4px" } as const,
+  id: { fontFamily: "ui-monospace, monospace", fontSize: 11, color: "#9ca3af" } as const,
+  preview: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "#4b5563" } as const,
+  summary: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "#92400e", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 4, padding: "0 4px" } as const,
+};
+
+export default SessionTree;

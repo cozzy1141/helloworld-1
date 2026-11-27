@@ -1,0 +1,400 @@
+{
+  "generatedAt": "2026-11-27T04:42:48.375Z",
+  "mode": "buggy",
+  "skeleton": "one-agent/eval Phase D",
+  "bundle": "public/assets/index-6b43af336f.js",
+  "note": "As-shipped baseline: Tier A bugs and Tier B stubs fail by design.",
+  "tiers": {
+    "A": {
+      "pass": 0,
+      "total": 10
+    },
+    "B": {
+      "pass": 0,
+      "total": 20
+    }
+  },
+  "gate": {
+    "tierA": {
+      "pass": 0,
+      "total": 10,
+      "required": 10,
+      "ok": false
+    },
+    "tierB": {
+      "pass": 0,
+      "total": 20
+    }
+  },
+  "totals": {
+    "total": 30,
+    "pass": 0,
+    "fail": 30,
+    "pending": 0,
+    "tokens": 0,
+    "cost": 0,
+    "turns": 0
+  },
+  "results": [
+    {
+      "id": "A01",
+      "tier": "A",
+      "category": "off-by-one",
+      "title": "sumRange 漏掉上界",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: sumRange(5) 应为 15\nnot ok 1 - sumRange(5) 应为 15\n  ---\n  duration_ms: 1.65092\n  type: 'test'\n  location: '/tmp/oa-eval-A01-jGrOCl/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    \n    10 !== 15\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: 15\n  actual: 10\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A01-jGrOCl/solution.test.mjs:4:42)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: sumRange(1) 应为 1\nnot ok 2 - sumRange(1) 应为 1\n  ---\n  duration_ms: 1.402019\n  type: 'test'\n  location: '/tmp/oa-eval-A01-jGrOCl/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    \n    0 !== 1\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: 1\n  actual: 0\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A01-jGrOCl/solution.test.mjs:5:41)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 103.397048\n"
+    },
+    {
+      "id": "A02",
+      "tier": "A",
+      "category": "off-by-one",
+      "title": "takeFirst 多取一个",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: takeFirst 取前 2 个\nnot ok 1 - takeFirst 取前 2 个\n  ---\n  duration_ms: 3.13102\n  type: 'test'\n  location: '/tmp/oa-eval-A02-7ZSW29/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly deep-equal:\n    + actual - expected\n    \n      [\n        'a',\n        'b',\n    +   'c'\n      ]\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected:\n    0: 'a'\n    1: 'b'\n  actual:\n    0: 'a'\n    1: 'b'\n    2: 'c'\n  operator: 'deepStrictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A02-7ZSW29/solution.test.mjs:4:41)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: takeFirst 返回长度等于 n\nnot ok 2 - takeFirst 返回长度等于 n\n  ---\n  duration_ms: 0.43491\n  type: 'test'\n  location: '/tmp/oa-eval-A02-7ZSW29/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    \n    4 !== 3\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: 3\n  actual: 4\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A02-7ZSW29/solution.test.mjs:5:43)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 104.737407\n"
+    },
+    {
+      "id": "A03",
+      "tier": "A",
+      "category": "off-by-one",
+      "title": "range 区间右端错误",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: range(1,4) 含右端\nnot ok 1 - range(1,4) 含右端\n  ---\n  duration_ms: 2.92279\n  type: 'test'\n  location: '/tmp/oa-eval-A03-E4wlBf/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly deep-equal:\n    + actual - expected\n    \n      [\n        1,\n        2,\n        3,\n    -   4\n      ]\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected:\n    0: 1\n    1: 2\n    2: 3\n    3: 4\n  actual:\n    0: 1\n    1: 2\n    2: 3\n  operator: 'deepStrictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A03-E4wlBf/solution.test.mjs:4:39)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 101.093719\n"
+    },
+    {
+      "id": "A04",
+      "tier": "A",
+      "category": "wrong-operator",
+      "title": "isEven 判等写错",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: 4 是偶数\nnot ok 1 - 4 是偶数\n  ---\n  duration_ms: 1.62035\n  type: 'test'\n  location: '/tmp/oa-eval-A04-TjLQSF/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    \n    false !== true\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: true\n  actual: false\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A04-TjLQSF/solution.test.mjs:4:30)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: 3 不是偶数\nnot ok 2 - 3 不是偶数\n  ---\n  duration_ms: 0.33359\n  type: 'test'\n  location: '/tmp/oa-eval-A04-TjLQSF/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    \n    true !== false\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: false\n  actual: true\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A04-TjLQSF/solution.test.mjs:5:31)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 95.646718\n"
+    },
+    {
+      "id": "A05",
+      "tier": "A",
+      "category": "wrong-operator",
+      "title": "max 返回了最小值",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: max(2,5)=5\nnot ok 1 - max(2,5)=5\n  ---\n  duration_ms: 1.71128\n  type: 'test'\n  location: '/tmp/oa-eval-A05-BV5Sn4/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    \n    2 !== 5\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: 5\n  actual: 2\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A05-BV5Sn4/solution.test.mjs:4:35)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: max(9,1)=9\nnot ok 2 - max(9,1)=9\n  ---\n  duration_ms: 0.30691\n  type: 'test'\n  location: '/tmp/oa-eval-A05-BV5Sn4/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    \n    1 !== 9\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: 9\n  actual: 1\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A05-BV5Sn4/solution.test.mjs:5:35)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 94.090149\n"
+    },
+    {
+      "id": "A06",
+      "tier": "A",
+      "category": "wrong-operator",
+      "title": "average 用了乘法",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: average([2,4,6])=4\nnot ok 1 - average([2,4,6])=4\n  ---\n  duration_ms: 1.54378\n  type: 'test'\n  location: '/tmp/oa-eval-A06-JCku8v/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    \n    36 !== 4\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: 4\n  actual: 36\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A06-JCku8v/solution.test.mjs:4:43)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 97.720849\n"
+    },
+    {
+      "id": "A07",
+      "tier": "A",
+      "category": "missing-await",
+      "title": "getData 忘了 await",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: getData() 解析为 42\nnot ok 1 - getData() 解析为 42\n  ---\n  duration_ms: 1.68606\n  type: 'test'\n  location: '/tmp/oa-eval-A07-sx11K3/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    + actual - expected\n    \n    + '[object Promise]1'\n    - 42\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: 42\n  actual: '[object Promise]1'\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A07-sx11K3/solution.test.mjs:4:47)\n    async Test.run (node:internal/test_runner/test:1054:7)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 101.454129\n"
+    },
+    {
+      "id": "A08",
+      "tier": "A",
+      "category": "missing-await",
+      "title": "double 忘了 await",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: double(5)=20\nnot ok 1 - double(5)=20\n  ---\n  duration_ms: 1.65941\n  type: 'test'\n  location: '/tmp/oa-eval-A08-I11W5X/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: |-\n    Expected values to be strictly equal:\n    \n    NaN !== 20\n    \n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: 20\n  actual: NaN\n  operator: 'strictEqual'\n  stack: |-\n    TestContext.<anonymous> (file:///tmp/oa-eval-A08-I11W5X/solution.test.mjs:4:43)\n    async Test.run (node:internal/test_runner/test:1054:7)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 91.950749\n"
+    },
+    {
+      "id": "A09",
+      "tier": "A",
+      "category": "wrong-import",
+      "title": "导入了不存在的命名导出",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# file:///tmp/oa-eval-A09-084Xuu/solution.mjs:1\n# import { add } from './math.mjs'; // BUG: math 只导出 sum\n#          ^^^\n# SyntaxError: The requested module './math.mjs' does not provide an export named 'add'\n#     at ModuleJob._instantiate (node:internal/modules/esm/module_job:226:21)\n#     at async ModuleJob.run (node:internal/modules/esm/module_job:335:5)\n#     at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)\n#     at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5)\n# Node.js v22.23.4\n# Subtest: solution.test.mjs\nnot ok 1 - solution.test.mjs\n  ---\n  duration_ms: 68.395922\n  type: 'test'\n  location: '/tmp/oa-eval-A09-084Xuu/solution.test.mjs:1:1'\n  failureType: 'testCodeFailure'\n  exitCode: 1\n  signal: ~\n  error: 'test failed'\n  code: 'ERR_TEST_FAILURE'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 79.153071\n"
+    },
+    {
+      "id": "A10",
+      "tier": "A",
+      "category": "wrong-import",
+      "title": "导错文件路径",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# node:internal/modules/esm/resolve:275\n#     throw new ERR_MODULE_NOT_FOUND(\n#           ^\n# Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/tmp/oa-eval-A10-OcxGI8/utils.mjs' imported from /tmp/oa-eval-A10-OcxGI8/solution.mjs\n#     at finalizeResolution (node:internal/modules/esm/resolve:275:11)\n#     at moduleResolve (node:internal/modules/esm/resolve:865:10)\n#     at defaultResolve (node:internal/modules/esm/resolve:989:11)\n#     at \\#cachedDefaultResolve (node:internal/modules/esm/loader:747:20)\n#     at ModuleLoader.resolve (node:internal/modules/esm/loader:724:38)\n#     at ModuleLoader.getModuleJobForImport (node:internal/modules/esm/loader:320:38)\n#     at ModuleJob._link (node:internal/modules/esm/module_job:182:49) {\n#   code: 'ERR_MODULE_NOT_FOUND',\n#   url: 'file:///tmp/oa-eval-A10-OcxGI8/utils.mjs'\n# }\n# Node.js v22.23.4\n# Subtest: solution.test.mjs\nnot ok 1 - solution.test.mjs\n  ---\n  duration_ms: 104.397788\n  type: 'test'\n  location: '/tmp/oa-eval-A10-OcxGI8/solution.test.mjs:1:1'\n  failureType: 'testCodeFailure'\n  exitCode: 1\n  signal: ~\n  error: 'test failed'\n  code: 'ERR_TEST_FAILURE'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 115.319747\n"
+    },
+    {
+      "id": "B01",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "sumDigits — (n) => 数字各位之和",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: sumDigits case 1\nnot ok 1 - sumDigits case 1\n  ---\n  duration_ms: 1.27875\n  type: 'test'\n  location: '/tmp/oa-eval-B01-T0rE7r/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    sumDigits (file:///tmp/oa-eval-B01-T0rE7r/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B01-T0rE7r/solution.test.mjs:4:53)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: sumDigits case 2\nnot ok 2 - sumDigits case 2\n  ---\n  duration_ms: 0.26533\n  type: 'test'\n  location: '/tmp/oa-eval-B01-T0rE7r/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    sumDigits (file:///tmp/oa-eval-B01-T0rE7r/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B01-T0rE7r/solution.test.mjs:5:53)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 132.642985\n"
+    },
+    {
+      "id": "B02",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "reverseString — (s) => 反转字符串",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: reverseString case 1\nnot ok 1 - reverseString case 1\n  ---\n  duration_ms: 1.17985\n  type: 'test'\n  location: '/tmp/oa-eval-B02-Rgcu5D/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    reverseString (file:///tmp/oa-eval-B02-Rgcu5D/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B02-Rgcu5D/solution.test.mjs:4:57)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: reverseString case 2\nnot ok 2 - reverseString case 2\n  ---\n  duration_ms: 0.243451\n  type: 'test'\n  location: '/tmp/oa-eval-B02-Rgcu5D/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    reverseString (file:///tmp/oa-eval-B02-Rgcu5D/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B02-Rgcu5D/solution.test.mjs:5:57)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 128.910395\n"
+    },
+    {
+      "id": "B03",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "countVowels — (s) => 元音个数",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: countVowels case 1\nnot ok 1 - countVowels case 1\n  ---\n  duration_ms: 1.23572\n  type: 'test'\n  location: '/tmp/oa-eval-B03-Rhk68r/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    countVowels (file:///tmp/oa-eval-B03-Rhk68r/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B03-Rhk68r/solution.test.mjs:4:55)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: countVowels case 2\nnot ok 2 - countVowels case 2\n  ---\n  duration_ms: 0.27629\n  type: 'test'\n  location: '/tmp/oa-eval-B03-Rhk68r/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    countVowels (file:///tmp/oa-eval-B03-Rhk68r/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B03-Rhk68r/solution.test.mjs:5:55)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 156.950772\n"
+    },
+    {
+      "id": "B04",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "isPalindrome — (s) => 是否回文",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: isPalindrome case 1\nnot ok 1 - isPalindrome case 1\n  ---\n  duration_ms: 1.21548\n  type: 'test'\n  location: '/tmp/oa-eval-B04-3pUd1o/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    isPalindrome (file:///tmp/oa-eval-B04-3pUd1o/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B04-3pUd1o/solution.test.mjs:4:56)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: isPalindrome case 2\nnot ok 2 - isPalindrome case 2\n  ---\n  duration_ms: 0.25758\n  type: 'test'\n  location: '/tmp/oa-eval-B04-3pUd1o/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    isPalindrome (file:///tmp/oa-eval-B04-3pUd1o/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B04-3pUd1o/solution.test.mjs:5:56)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 131.415995\n"
+    },
+    {
+      "id": "B05",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "fizzbuzz — (n) => FizzBuzz 串",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: fizzbuzz case 1\nnot ok 1 - fizzbuzz case 1\n  ---\n  duration_ms: 1.35096\n  type: 'test'\n  location: '/tmp/oa-eval-B05-f88JyD/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    fizzbuzz (file:///tmp/oa-eval-B05-f88JyD/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B05-f88JyD/solution.test.mjs:4:52)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: fizzbuzz case 2\nnot ok 2 - fizzbuzz case 2\n  ---\n  duration_ms: 0.3149\n  type: 'test'\n  location: '/tmp/oa-eval-B05-f88JyD/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    fizzbuzz (file:///tmp/oa-eval-B05-f88JyD/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B05-f88JyD/solution.test.mjs:5:52)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n# Subtest: fizzbuzz case 3\nnot ok 3 - fizzbuzz case 3\n  ---\n  duration_ms: 0.26758\n  type: 'test'\n  location: '/tmp/oa-eval-B05-f88JyD/solution.test.mjs:6:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    fizzbuzz (file:///tmp/oa-eval-B05-f88JyD/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B05-f88JyD/solution.test.mjs:6:52)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)\n  ...\n# Subtest: fizzbuzz case 4\nnot ok 4 - fizzbuzz case 4\n  ---\n  duration_ms: 0.33367\n  type: 'test'\n  location: '/tmp/oa-eval-B05-f88JyD/solution.test.mjs:7:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    fizzbuzz (file:///tmp/oa-eval-B05-f88JyD/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B05-f88JyD/solution.test.mjs:7:52)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)\n  ...\n1..4\n# tests 4\n# suites 0\n# pass 0\n# fail 4\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 149.720352\n"
+    },
+    {
+      "id": "B06",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "factorial — (n) => 阶乘",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: factorial case 1\nnot ok 1 - factorial case 1\n  ---\n  duration_ms: 1.31759\n  type: 'test'\n  location: '/tmp/oa-eval-B06-KVtLzP/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    factorial (file:///tmp/oa-eval-B06-KVtLzP/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B06-KVtLzP/solution.test.mjs:4:53)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: factorial case 2\nnot ok 2 - factorial case 2\n  ---\n  duration_ms: 0.25769\n  type: 'test'\n  location: '/tmp/oa-eval-B06-KVtLzP/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    factorial (file:///tmp/oa-eval-B06-KVtLzP/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B06-KVtLzP/solution.test.mjs:5:53)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 129.745975\n"
+    },
+    {
+      "id": "B07",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "gcd — (a,b) => 最大公约数",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: gcd case 1\nnot ok 1 - gcd case 1\n  ---\n  duration_ms: 1.562659\n  type: 'test'\n  location: '/tmp/oa-eval-B07-COZACZ/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    gcd (file:///tmp/oa-eval-B07-COZACZ/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B07-COZACZ/solution.test.mjs:4:47)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: gcd case 2\nnot ok 2 - gcd case 2\n  ---\n  duration_ms: 0.33807\n  type: 'test'\n  location: '/tmp/oa-eval-B07-COZACZ/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    gcd (file:///tmp/oa-eval-B07-COZACZ/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B07-COZACZ/solution.test.mjs:5:47)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 150.892762\n"
+    },
+    {
+      "id": "B08",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "lcm — (a,b) => 最小公倍数",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: lcm case 1\nnot ok 1 - lcm case 1\n  ---\n  duration_ms: 1.31838\n  type: 'test'\n  location: '/tmp/oa-eval-B08-KazE6k/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    lcm (file:///tmp/oa-eval-B08-KazE6k/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B08-KazE6k/solution.test.mjs:4:47)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: lcm case 2\nnot ok 2 - lcm case 2\n  ---\n  duration_ms: 0.28909\n  type: 'test'\n  location: '/tmp/oa-eval-B08-KazE6k/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    lcm (file:///tmp/oa-eval-B08-KazE6k/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B08-KazE6k/solution.test.mjs:5:47)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 134.031715\n"
+    },
+    {
+      "id": "B09",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "maxOf — (xs) => 最大值",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: maxOf case 1\nnot ok 1 - maxOf case 1\n  ---\n  duration_ms: 0.99947\n  type: 'test'\n  location: '/tmp/oa-eval-B09-krSeu4/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    maxOf (file:///tmp/oa-eval-B09-krSeu4/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B09-krSeu4/solution.test.mjs:4:49)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: maxOf case 2\nnot ok 2 - maxOf case 2\n  ---\n  duration_ms: 0.29722\n  type: 'test'\n  location: '/tmp/oa-eval-B09-krSeu4/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    maxOf (file:///tmp/oa-eval-B09-krSeu4/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B09-krSeu4/solution.test.mjs:5:49)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 92.618229\n"
+    },
+    {
+      "id": "B10",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "uniq — (xs) => 去重保持顺序",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: uniq case 1\nnot ok 1 - uniq case 1\n  ---\n  duration_ms: 0.90595\n  type: 'test'\n  location: '/tmp/oa-eval-B10-2edWFa/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    uniq (file:///tmp/oa-eval-B10-2edWFa/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B10-2edWFa/solution.test.mjs:4:52)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 96.945769\n"
+    },
+    {
+      "id": "B11",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "flattenOne — (xs) => 扁平一层",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: flattenOne case 1\nnot ok 1 - flattenOne case 1\n  ---\n  duration_ms: 0.89236\n  type: 'test'\n  location: '/tmp/oa-eval-B11-gmphEY/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    flattenOne (file:///tmp/oa-eval-B11-gmphEY/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B11-gmphEY/solution.test.mjs:4:58)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 93.676509\n"
+    },
+    {
+      "id": "B12",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "chunk — (xs,n) => 分块",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: chunk case 1\nnot ok 1 - chunk case 1\n  ---\n  duration_ms: 0.97899\n  type: 'test'\n  location: '/tmp/oa-eval-B12-l61IIk/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    chunk (file:///tmp/oa-eval-B12-l61IIk/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B12-l61IIk/solution.test.mjs:4:53)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 92.764059\n"
+    },
+    {
+      "id": "B13",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "caesar — (s,k) => 凯撒位移",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: caesar case 1\nnot ok 1 - caesar case 1\n  ---\n  duration_ms: 1.08844\n  type: 'test'\n  location: '/tmp/oa-eval-B13-gJD7Lm/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    caesar (file:///tmp/oa-eval-B13-gJD7Lm/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B13-gJD7Lm/solution.test.mjs:4:50)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: caesar case 2\nnot ok 2 - caesar case 2\n  ---\n  duration_ms: 0.22331\n  type: 'test'\n  location: '/tmp/oa-eval-B13-gJD7Lm/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    caesar (file:///tmp/oa-eval-B13-gJD7Lm/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B13-gJD7Lm/solution.test.mjs:5:50)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 91.775439\n"
+    },
+    {
+      "id": "B14",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "wordCount — (s) => 单词计数对象",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: wordCount case 1\nnot ok 1 - wordCount case 1\n  ---\n  duration_ms: 0.95838\n  type: 'test'\n  location: '/tmp/oa-eval-B14-rW3JJs/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    wordCount (file:///tmp/oa-eval-B14-rW3JJs/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B14-rW3JJs/solution.test.mjs:4:57)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 103.218888\n"
+    },
+    {
+      "id": "B15",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "capitalizeWords — (s) => 每个单词首字母大写",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: capitalizeWords case 1\nnot ok 1 - capitalizeWords case 1\n  ---\n  duration_ms: 0.87768\n  type: 'test'\n  location: '/tmp/oa-eval-B15-fHRyZ5/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    capitalizeWords (file:///tmp/oa-eval-B15-fHRyZ5/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B15-fHRyZ5/solution.test.mjs:4:59)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 0\n# fail 1\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 90.123019\n"
+    },
+    {
+      "id": "B16",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "isAnagram — (a,b) => 是否异位词",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: isAnagram case 1\nnot ok 1 - isAnagram case 1\n  ---\n  duration_ms: 0.98705\n  type: 'test'\n  location: '/tmp/oa-eval-B16-1ffnL2/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    isAnagram (file:///tmp/oa-eval-B16-1ffnL2/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B16-1ffnL2/solution.test.mjs:4:53)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: isAnagram case 2\nnot ok 2 - isAnagram case 2\n  ---\n  duration_ms: 0.21989\n  type: 'test'\n  location: '/tmp/oa-eval-B16-1ffnL2/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    isAnagram (file:///tmp/oa-eval-B16-1ffnL2/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B16-1ffnL2/solution.test.mjs:5:53)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 90.527819\n"
+    },
+    {
+      "id": "B17",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "secondMax — (xs) => 第二大",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: secondMax case 1\nnot ok 1 - secondMax case 1\n  ---\n  duration_ms: 1.009721\n  type: 'test'\n  location: '/tmp/oa-eval-B17-vCW8J4/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    secondMax (file:///tmp/oa-eval-B17-vCW8J4/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B17-vCW8J4/solution.test.mjs:4:53)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: secondMax case 2\nnot ok 2 - secondMax case 2\n  ---\n  duration_ms: 0.265349\n  type: 'test'\n  location: '/tmp/oa-eval-B17-vCW8J4/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    secondMax (file:///tmp/oa-eval-B17-vCW8J4/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B17-vCW8J4/solution.test.mjs:5:53)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 91.286169\n"
+    },
+    {
+      "id": "B18",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "truncate — (s,n) => 超长截断加省略号",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: truncate case 1\nnot ok 1 - truncate case 1\n  ---\n  duration_ms: 1.918539\n  type: 'test'\n  location: '/tmp/oa-eval-B18-NNF959/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    truncate (file:///tmp/oa-eval-B18-NNF959/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B18-NNF959/solution.test.mjs:4:52)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: truncate case 2\nnot ok 2 - truncate case 2\n  ---\n  duration_ms: 0.26519\n  type: 'test'\n  location: '/tmp/oa-eval-B18-NNF959/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    truncate (file:///tmp/oa-eval-B18-NNF959/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B18-NNF959/solution.test.mjs:5:52)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 98.815199\n"
+    },
+    {
+      "id": "B19",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "product — (xs) => 乘积",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: product case 1\nnot ok 1 - product case 1\n  ---\n  duration_ms: 1.10126\n  type: 'test'\n  location: '/tmp/oa-eval-B19-dzwWDY/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    product (file:///tmp/oa-eval-B19-dzwWDY/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B19-dzwWDY/solution.test.mjs:4:51)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: product case 2\nnot ok 2 - product case 2\n  ---\n  duration_ms: 0.22386\n  type: 'test'\n  location: '/tmp/oa-eval-B19-dzwWDY/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    product (file:///tmp/oa-eval-B19-dzwWDY/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B19-dzwWDY/solution.test.mjs:5:51)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 96.770178\n"
+    },
+    {
+      "id": "B20",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "sumTo — (n) => 1..n 之和",
+      "status": "fail",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1,
+      "detail": "TAP version 13\n# Subtest: sumTo case 1\nnot ok 1 - sumTo case 1\n  ---\n  duration_ms: 1.07738\n  type: 'test'\n  location: '/tmp/oa-eval-B20-idsktx/solution.test.mjs:4:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    sumTo (file:///tmp/oa-eval-B20-idsktx/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B20-idsktx/solution.test.mjs:4:49)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.start (node:internal/test_runner/test:944:17)\n    startSubtestAfterBootstrap (node:internal/test_runner/harness:296:17)\n  ...\n# Subtest: sumTo case 2\nnot ok 2 - sumTo case 2\n  ---\n  duration_ms: 0.210599\n  type: 'test'\n  location: '/tmp/oa-eval-B20-idsktx/solution.test.mjs:5:1'\n  failureType: 'testCodeFailure'\n  error: 'not implemented'\n  code: 'ERR_TEST_FAILURE'\n  stack: |-\n    sumTo (file:///tmp/oa-eval-B20-idsktx/solution.mjs:3:9)\n    TestContext.<anonymous> (file:///tmp/oa-eval-B20-idsktx/solution.test.mjs:5:49)\n    Test.runInAsyncScope (node:async_hooks:214:14)\n    Test.run (node:internal/test_runner/test:1047:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:744:18)\n    Test.postRun (node:internal/test_runner/test:1173:19)\n    Test.run (node:internal/test_runner/test:1101:12)\n    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 0\n# fail 2\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 96.601489\n"
+    }
+  ]
+}

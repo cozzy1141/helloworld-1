@@ -1,0 +1,49 @@
+{
+  "bundle": "public/assets/index-6b43af336f.js",
+  "bundleBytes": 953863,
+  "generatedBy": "scripts/prompt_extract.mjs",
+  "prompts": {
+    "system": {
+      "file": "prompts/system.md",
+      "symbol": "Ug",
+      "bundleOffset": 590124,
+      "chars": 501,
+      "sha256": "b5e08f9585a1bc557ed3c1a28e36fb4d008ad149b2366accfd70a4d8f6dadefa"
+    },
+    "compaction": {
+      "file": "prompts/compaction-summary.md",
+      "symbol": "__piV49BranchPrompt",
+      "bundleOffset": 841255,
+      "chars": 689,
+      "sha256": "76cf34f4204cc5465282460c9a3099301d9c8c0a672eda0e9d48ee7af422cec1"
+    },
+    "toolCall": {
+      "file": "prompts/tool-call-format.md",
+      "symbol": "dg",
+      "bundleOffset": 493973,
+      "chars": 264,
+      "sha256": "d46eeec186bb6e6f1c3c87dd95b2502cbc23f32da0acd7695ad693a5fadef98f"
+    }
+  },
+  "companions": {
+    "summarySystem": {
+      "symbol": "__piV49SummarySystemPrompt",
+      "bundleOffset": 842150,
+      "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.",
+      "sha256": "c464889dcfa60441e642f291445b49523f263e6fb2725d0c25075543a2ec3f8f"
+    },
+    "preamble": {
+      "symbol": "__piV49BranchPreamble",
+      "bundleOffset": 841993,
+      "text": "The user explored a different conversation branch before returning here.\nSummary of that exploration:\n\n",
+      "sha256": "8cec318a8d7b328ea984295f5a59325e2f8736059661b70a1b9e957e69788e16"
+    },
+    "branchTextPrefix": {
+      "prefix": "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n",
+      "suffix": "</summary>"
+    },
+    "conversationWrapper": {
+      "text": "<conversation>\n${conversation}\n</conversation>\n\n"
+    }
+  }
+}
