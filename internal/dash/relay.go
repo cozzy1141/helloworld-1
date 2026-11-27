@@ -32,14 +32,17 @@ type RelayGroup struct {
 
 // RelayState 是 /api/state 与 /api/relay/groups 的下发结构。
 type RelayState struct {
-	OK          bool         `json:"ok"`
-	ControlPath string       `json:"control_path,omitempty"`
-	StatusPath  string       `json:"status_path,omitempty"`
-	PID         int          `json:"pid,omitempty"`
-	Updated     int64        `json:"updated,omitempty"`
-	Stale       bool         `json:"stale,omitempty"`
-	Groups      []RelayGroup `json:"groups"`
-	Error       string       `json:"error,omitempty"`
+	OK          bool   `json:"ok"`
+	ControlPath string `json:"control_path,omitempty"`
+	StatusPath  string `json:"status_path,omitempty"`
+	PID         int    `json:"pid,omitempty"`
+	Updated     int64  `json:"updated,omitempty"`
+	Stale       bool   `json:"stale,omitempty"`
+	// Reported 表示状态文件确实上报过内容（有 groups）。面板据此决定是否
+	// 按 relay 成员合成服务器卡片；缺失时回落到 backends.json 的旧行为。
+	Reported bool         `json:"reported,omitempty"`
+	Groups   []RelayGroup `json:"groups"`
+	Error    string       `json:"error,omitempty"`
 }
 
 // relayStaleAfter 是状态文件心跳的有效期。relay 每 5s 刷一次状态，
@@ -79,6 +82,9 @@ func (c *Collector) collectRelay() *RelayState {
 	st.Updated = status.Updated
 	staleAll := status.Updated == 0 || now.Sub(time.Unix(status.Updated, 0)) > relayStaleAfter
 	st.Stale = staleAll
+	// 只有拿到 status 错误以外的真实内容才算"上报过"；文件缺失时
+	// LoadStatus 返回空 groups + nil error，Reported 保持 false。
+	st.Reported = err == nil && len(status.Groups) > 0
 
 	groups := map[string]RelayGroup{}
 	for _, g := range status.Groups {

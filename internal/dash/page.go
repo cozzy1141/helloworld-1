@@ -1393,7 +1393,109 @@ body.modal-open .content{overflow:hidden}
     }).join('')+'</dl>';
   }
 
+  // 动态卡片：colab 一条租约一张、server 一台执行端一张。
+  // 两者都保留"离线/过期也展示"的语义，只有 backends.json 的传统卡片
+  // 继续按"离线隐藏"处理（见 render）。
+  function remainTxt(b){
+    if(!b.expires_at) return '无到期时间';
+    var remain=Number(b.remaining_s);
+    if(!isFinite(remain)) remain=Number(b.expires_at)-Math.floor(Date.now()/1000);
+    return remain>0?(dur(remain)+' 后到期'):'已过期';
+  }
+  function roleTone(role){
+    switch(String(role||'').toLowerCase()){
+      case 'active': return 'badge-success';
+      case 'warm': case 'pool': return 'badge-info';
+      case 'draining': return 'badge-warning';
+      default: return 'badge-outline';
+    }
+  }
+  function dynMeters(b){
+    var jobPct=(Number(b.max_jobs)||0)?(Number(b.active)||0)/(Number(b.max_jobs)||1)*100:0;
+    var sessPct=(Number(b.max_sessions)||0)?(Number(b.sessions)||0)/(Number(b.max_sessions)||1)*100:0;
+    var memTotal=Number(b.mem_total_mb)||0, memAvail=Number(b.mem_avail_mb)||0;
+    var memUsed=Math.max(0,memTotal-memAvail);
+    var memPct=memTotal?memUsed/memTotal*100:0;
+    var load=Number(b.load1)||0, cores=Number(b.cpu)||1;
+    var loadPct=load/cores*100;
+    return '<div class="meters">'+
+      meter('任务槽',(b.active||0)+' / '+(b.max_jobs||0),jobPct,tone(jobPct))+
+      meter('会话',(Number(b.max_sessions)||0)?((b.sessions||0)+' / '+b.max_sessions):'—',sessPct,tone(sessPct))+
+      (memTotal?meter('内存',Math.round(memUsed)+' / '+Math.round(memTotal)+' MB',memPct,tone(memPct)):'')+
+      meter('负载',load.toFixed(2),loadPct,tone(loadPct))+
+      '</div>';
+  }
+  function colabCard(b){
+    var role=b.role_badge||b.role||b.status||'unknown';
+    var nowS=Math.floor(Date.now()/1000);
+    var chips=badge(b.ok?'在线':'离线', b.ok?'badge-success':'badge-danger', true)+
+      badge(role, roleTone(role), false);
+    if(b.expired) chips+=badge('已过期','badge-danger',false);
+    if(b.draining&&String(role).toLowerCase()!=='draining') chips+=badge('排空中','badge-warning',false);
+    if(b.degraded) chips+=badge('降级','badge-warning',false);
+    if(Number(b.cooldown_until)>nowS) chips+=badge('冷却中','badge-warning',false);
+    var head='<header class="card-head"><div class="card-id">'+
+      '<div class="card-name"><h2>'+esc(b.name)+'</h2>'+chips+'</div>'+
+      '<div class="card-endpoint mono">'+esc(b.account||'—')+' · '+esc(b.status||role)+'</div></div>'+
+      '<div class="card-side"><span class="mono">'+esc(remainTxt(b))+'</span>'+
+      (b.url?'<span class="mono" title="'+esc(b.url)+'">'+esc(b.url)+'</span>':'')+'</div></header>';
+    var body='<div class="card-body">';
+    body+='<div class="card-meta">'+
+      '<span>账号 <b>'+esc(b.account||'—')+'</b></span>'+
+      '<span>角色 <b>'+esc(role)+'</b></span>'+
+      '<span>状态 <b>'+esc(b.status||'—')+'</b></span>'+
+      (b.drain_until>nowS?'<span>排空至 '+esc(fmtTime(b.drain_until))+'</span>':'')+
+      '</div>';
+    if(b.proxy){
+      var p=b.proxy;
+      body+='<div class="card-meta">'+
+        '<span>代理 <b>'+esc(p.mode||'single')+'</b></span>'+
+        '<span>连接 <b>'+esc(p.connections||0)+'</b></span>'+
+        '<span>权重 <b>'+esc(p.weight)+'</b></span>'+
+        (p.stale?badge('代理状态过期','badge-warning',false):'')+
+        '</div>';
+    }else{
+      body+='<div class="card-meta"><span class="tl-muted">代理状态未上报</span></div>';
+    }
+    if(b.ok){
+      body+=dynMeters(b);
+    }else{
+      body+='<div class="notice warning">'+IC.alert+'<span class="grow">画像不可用：'+esc(b.err||b.note||'租约 relay 端口探活失败')+'</span></div>';
+    }
+    body+='</div>';
+    return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
+  }
+
+  function serverCard(b){
+    var chips=badge(b.ok?'在线':'离线', b.ok?'badge-success':'badge-danger', true)+
+      badge('server','badge-outline',false);
+    if(b.stale) chips+=badge('状态过期','badge-warning',false);
+    var head='<header class="card-head"><div class="card-id">'+
+      '<div class="card-name"><h2>'+esc(b.name)+'</h2>'+chips+'</div>'+
+      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(b.url||'—')+'</div></div>'+
+      '<div class="card-side"><span>'+(b.ok?(Math.round(Number(b.latency_ms)||0)+' ms'):'—')+'</span></div></header>';
+    var body='<div class="card-body">';
+    var roots=(b.roots||[]).join(' · ');
+    body+='<div class="card-meta">'+
+      '<span>kind <b>server</b></span>'+
+      '<span>会话上限 <b>'+esc(b.max_sessions||'—')+'</b></span>'+
+      '<span title="'+esc(roots)+'">roots <b>'+esc(roots||'—')+'</b></span>'+
+      '</div>';
+    if(b.ok){
+      body+=dynMeters(b);
+    }else{
+      body+='<div class="notice warning">'+IC.alert+'<span class="grow">'+esc(b.err||b.note||'探活失败')+'</span></div>';
+    }
+    body+='</div>';
+    return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
+  }
+
   function card(b){
+    if(b.kind==='colab') return colabCard(b);
+    if(b.kind==='server') return serverCard(b);
+    return legacyCard(b);
+  }
+  function legacyCard(b){
     var s=b.sys||{};
     var live=!!(b.ok&&s&&s.ok);
     var agents=(b.procs||[]).filter(function(p){return p.agent}).length;
@@ -1491,8 +1593,11 @@ body.modal-open .content{overflow:hidden}
 
   function render(st){
     var all=(st&&st.backends)||[];
-    // 离线的执行端直接不展示：不占卡片、不点亮红色状态、不进标题告警。
-    var bs=all.filter(function(b){return b.ok});
+    // 离线隐藏只针对 backends.json 的传统卡片（kind 为空）：colab 租约卡
+    // 与 server 执行端卡即使探活失败也保留，租约/元数据本身仍有排障价值。
+    var shown=all.filter(function(b){return b.ok||!!b.kind});
+    // bs 只含在线卡片：概览计数、容量汇总、标题状态都按在线口径。
+    var bs=shown.filter(function(b){return b.ok});
     var live=bs.filter(function(b){return b.sys&&b.sys.ok});
     var okN=bs.length;
     var total=all.length;
@@ -1549,19 +1654,30 @@ body.modal-open .content{overflow:hidden}
       var cliN=Number(sc.local_cli)||0, cliMax=Number(sc.max_local_cli)||0;
       var adapterN=Number(sc.local_adapters)||0, adapterMax=Number(sc.max_local_adapters)||0;
       var schedTone=cliMax>0&&cliN>=cliMax?'warn':tone(cliMax?cliN/cliMax*100:0);
-      // Colab 是临时执行端：把租约剩余/排空/冷却直接放进 Sched 卡片，
-      // 否则“为什么没去 Colab”只能去翻日志。expires_at 是 unix 秒。
+      // Colab 是临时执行端：Sched 卡片展示池子汇总（在线台数、总负载、
+      // 最闲的一台），而不是只贴第一条租约。租约细节在各自的卡片上。
       var colabTxt='', colabWarn=false;
-      var cleases=(sc.colab&&sc.colab.leases)||[];
-      if(cleases.length){
-        var cl=cleases[0], nowS=Math.floor(Date.now()/1000);
-        var remain=cl.expires_at?cl.expires_at-nowS:0;
-        colabTxt=' · colab '+esc(cl.status||'?')+(remain>0?(' '+Math.round(remain/60)+'m'):'');
-        if(remain<=0&&cl.expires_at) colabWarn=true;
-        var ctl=sc.colab.control&&sc.colab.control[cl.backend];
-        if(ctl&&ctl.drain_until>nowS){colabTxt+=' drain';colabWarn=true}
-        var hl=sc.colab.health&&sc.colab.health[cl.backend];
-        if(hl&&hl.cooldown_until>nowS){colabTxt+=' cool';colabWarn=true}
+      var pool=sc.colab_pool;
+      if(pool&&Number(pool.total)>0){
+        colabTxt=' · colab 在线 '+esc(pool.online)+'/'+esc(pool.total);
+        colabTxt+=' 负载 '+(Number(pool.load1)||0).toFixed(2);
+        if(pool.idle_backend) colabTxt+=' · 最闲 '+esc(pool.idle_backend)+' '+(Number(pool.idle_load1)||0).toFixed(2);
+        if(Number(pool.draining)>0) colabTxt+=' · 排空 '+esc(pool.draining);
+        if(Number(pool.expired)>0) colabTxt+=' · 过期 '+esc(pool.expired);
+        if(Number(pool.draining)>0||Number(pool.expired)>0||Number(pool.online)<Number(pool.total)) colabWarn=true;
+      }else{
+        // 未配置 colab 租约文件时保持旧展示：单条租约状态 + 排空/冷却标记。
+        var cleases=(sc.colab&&sc.colab.leases)||[];
+        if(cleases.length){
+          var cl=cleases[0], nowS=Math.floor(Date.now()/1000);
+          var remain=cl.expires_at?cl.expires_at-nowS:0;
+          colabTxt=' · colab '+esc(cl.status||'?')+(remain>0?(' '+Math.round(remain/60)+'m'):'');
+          if(remain<=0&&cl.expires_at) colabWarn=true;
+          var ctl=sc.colab.control&&sc.colab.control[cl.backend];
+          if(ctl&&ctl.drain_until>nowS){colabTxt+=' drain';colabWarn=true}
+          var hl=sc.colab.health&&sc.colab.health[cl.backend];
+          if(hl&&hl.cooldown_until>nowS){colabTxt+=' cool';colabWarn=true}
+        }
       }
       if(colabWarn) schedTone='warn';
       var eq=(st&&st.exec_queue)||[];
@@ -1579,8 +1695,8 @@ body.modal-open .content{overflow:hidden}
     refreshAt.textContent=fmtTime(st&&st.ts);
     ver.textContent=(st&&st.version)||'bridge';
 
-    patch(grid,bs.length?bs.map(card).join(''):emptyBackends(total));
-    bs.forEach(function(b){
+    patch(grid,shown.length?shown.map(card).join(''):emptyBackends(total));
+    shown.forEach(function(b){
       if(!(b.ok&&b.sys&&b.sys.ok)) return;
       var el=grid.querySelector('[data-b="'+String(b.name).replace(/"/g,'\\"')+'"]');
       if(!el) return;
@@ -1605,7 +1721,8 @@ body.modal-open .content{overflow:hidden}
     applyMe(st&&st.me);
     renderRelay(st&&st.relay);
     renderTasks(st);
-    renderPlaceTargets(bs);
+    // 放置规则的目标仍是 backends.json 的后端名：动态卡片不参与拖拽。
+    renderPlaceTargets(bs.filter(function(b){return !b.kind}));
     if(!sectionsReady){sectionsReady=true;refreshSections()}
     spy();
   }
