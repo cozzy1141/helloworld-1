@@ -1,0 +1,44 @@
+{
+  "endpoint": "https://jpn.cdn.moxuna.com/v1/chat/completions",
+  "model": "deepseek-flash",
+  "cases": [
+    {
+      "case": "旧文案（v47 基线）",
+      "status": 200,
+      "answer": "能立刻重试，代码不用改，只需给 shell 加大 timeout（如 120 秒），因为首次 `import matplotlib` 在 Pyodide 里初始化较慢，超时是环境加载导致的。",
+      "usage": {
+        "prompt_tokens": 179,
+        "completion_tokens": 133,
+        "total_tokens": 312,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 86
+        },
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 179
+      },
+      "pass": true
+    },
+    {
+      "case": "新文案（v48）",
+      "status": 200,
+      "answer": "现在可以先等几秒再重试；代码不用改，沙箱只是还在安装依赖，重试会复用已加载的运行时。",
+      "usage": {
+        "prompt_tokens": 200,
+        "completion_tokens": 79,
+        "total_tokens": 279,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 49
+        },
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 200
+      },
+      "pass": true
+    }
+  ]
+}

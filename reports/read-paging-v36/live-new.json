@@ -1,0 +1,183 @@
+{
+  "passed": 4,
+  "total": 4,
+  "rows": [
+    {
+      "case": "E1",
+      "calls": [
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/big.txt",
+            "offset": 4900,
+            "limit": 11
+          },
+          "isError": false,
+          "textLen": 393
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 2752,
+      "turns": 2,
+      "answer": "\nid=wfugyh",
+      "toolTexts": [
+        "文件 /workspace/big.txt：\n4900 | line-4900 | id=q19s6c\n4901 | line-4901 | id=1xxnjx1\n4902 | line-4902 | id=16sx9om\n4903 | line-4903 | id=fo6zg7\n4904 | line-4904 | id=1nkkr6w\n4905 | line-4905 | id=wfugyh\n4906 | line-4906 | id=5b46q2\n4907 | line-4907 | id=1d7hygr\n4908 | line-4908 | id=m2ro8c\n4909 | line-4909 | id=1tz5fz1\n4910 | line-4910 | id=12uf5qm\n…(本段 4900-4910 行，共 5000 行；用 offset=4911 继续读取)"
+      ],
+      "assert": {
+        "line-4905": true
+      },
+      "assertCalls": [
+        {
+          "name": "read",
+          "hit": 1,
+          "okArgs": true,
+          "args": [
+            {
+              "path": "/workspace/big.txt",
+              "offset": 4900,
+              "limit": 11
+            }
+          ]
+        }
+      ],
+      "prompt": "用 read 工具读取 /workspace/big.txt 第 4900 到 4910 行（含首尾），然后只回答第 4905 行的 id 值（形如 id=xxxxx）。不要读取整份文件。"
+    },
+    {
+      "case": "E2",
+      "calls": [
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/big.txt",
+            "limit": 1
+          },
+          "isError": false,
+          "textLen": 138
+        },
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/big.txt",
+            "offset": 4995,
+            "limit": 10
+          },
+          "isError": false,
+          "textLen": 199
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 5337,
+      "turns": 3,
+      "answer": "\n\n已用 read 工具确认：\n\n- **总行数：5000 行**（首次读取时工具提示「共 5000 行」）\n- **最后一行（第 5000 行）内容**：`line-5000 | id=c2jfuw`\n- **最后一行 id 值：`c2jfuw`**\n\n（第 4999 行是 `id=1379q3b`，可确认 5000 行确实是文件末尾。）",
+      "toolTexts": [
+        "文件 /workspace/big.txt：\n   1 | line-1 | id=17wdrqp | padding-padding-padding-padding-padding-padding-0\n…(本段 1-1 行，共 5000 行；用 offset=2 继续读取)",
+        "文件 /workspace/big.txt：\n4995 | line-4995 | id=5nyr2r\n4996 | line-4996 | id=1dkcitg\n4997 | line-4997 | id=mfm8l1\n4998 | line-4998 | id=1uc00bq\n4999 | line-4999 | id=1379q3b\n5000 | line-5000 | id=c2jfuw"
+      ],
+      "assert": {
+        "line-5000": true
+      },
+      "assertCalls": [
+        {
+          "name": "read",
+          "hit": 2,
+          "okArgs": true,
+          "args": [
+            {
+              "path": "/workspace/big.txt",
+              "limit": 1
+            },
+            {
+              "path": "/workspace/big.txt",
+              "offset": 4995,
+              "limit": 10
+            }
+          ]
+        }
+      ],
+      "prompt": "文件 /workspace/big.txt 一共有多少行？最后一行的 id 值是什么？请用 read 工具确认，不要猜测。"
+    },
+    {
+      "case": "E3",
+      "calls": [
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/big.txt",
+            "limit": 3
+          },
+          "isError": false,
+          "textLen": 191
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 3198,
+      "turns": 2,
+      "answer": "\n/workspace/big.txt 前 3 行（原样，含行号）：\n\n```\n   1 | line-1 | id=17wdrqp | padding-padding-padding-padding-padding-padding-0\n   2 | line-2 | id=grnhia\n   3 | line-3 | id=1oo198z\n```\n\n文件共 5000 行，如需继续读取可用 offset=4。",
+      "toolTexts": [
+        "文件 /workspace/big.txt：\n   1 | line-1 | id=17wdrqp | padding-padding-padding-padding-padding-padding-0\n   2 | line-2 | id=grnhia\n   3 | line-3 | id=1oo198z\n…(本段 1-3 行，共 5000 行；用 offset=4 继续读取)"
+      ],
+      "assert": {
+        "line-1": true,
+        "line-3": true
+      },
+      "assertCalls": [
+        {
+          "name": "read",
+          "hit": 1,
+          "okArgs": true,
+          "args": [
+            {
+              "path": "/workspace/big.txt",
+              "limit": 3
+            }
+          ]
+        }
+      ],
+      "prompt": "用 read 工具读取 /workspace/big.txt 的前 3 行，逐行原样列出（含 id）。"
+    },
+    {
+      "case": "E4",
+      "calls": [
+        {
+          "name": "read",
+          "args": {
+            "path": "/workspace/big.txt",
+            "offset": 4800,
+            "limit": 101
+          },
+          "isError": false,
+          "textLen": 3100
+        }
+      ],
+      "ok": true,
+      "detail": "",
+      "ms": 3268,
+      "turns": 2,
+      "answer": "\nid=x0myc2",
+      "toolTexts": [
+        "文件 /workspace/big.txt：\n4800 | line-4800 | id=14004hs\n4801 | line-4801 | id=cv9u9d\n4802 | line-4802 | id=1krnm02\n4803 | line-4803 | id=tmxbrn\n4804 | line-4804 | id=2i71j8\n4805 | line-4805 | id=1aekt9x\n4806 | line-4806 | id=j9uj1i\n4807 | line-4807 | id=1r68as7\n4808 | line-4808 | id=101i0js\n4809 | line-4809 | id=8wrqbd\n4810 | line-4810 | id=1gt5i22\n4811 | line-4811 | id=pof7tn\n4812 | line-4812 | id=1"
+      ],
+      "assert": {
+        "line-4850": true
+      },
+      "assertCalls": [
+        {
+          "name": "read",
+          "hit": 1,
+          "okArgs": true,
+          "args": [
+            {
+              "path": "/workspace/big.txt",
+              "offset": 4800,
+              "limit": 101
+            }
+          ]
+        }
+      ],
+      "prompt": "读取 /workspace/big.txt 第 4800 行到第 4900 行，只回答第 4850 行的 id 值（形如 id=xxxxx）。"
+    }
+  ]
+}

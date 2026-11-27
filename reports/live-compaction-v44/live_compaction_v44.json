@@ -1,0 +1,185 @@
+{
+  "passed": 8,
+  "total": 8,
+  "results": [
+    {
+      "name": "L1 v44 压缩后 after ≤ target < trigger（预算守住）；基线 after > trigger",
+      "pass": true,
+      "detail": "v44 20236→9549 target=9830 trigger=12288 | base 20236→12502 trigger=12288"
+    },
+    {
+      "name": "L2 v44 Ng(after)=false，基线 Ng(after)=true",
+      "pass": true,
+      "detail": "v44=false base=true"
+    },
+    {
+      "name": "L3 v44 下一次请求不再压缩（0 次摘要请求）；基线再压一次且几乎零收益",
+      "pass": true,
+      "detail": "v44={\"skipped\":true,\"reason\":\"Ng(after)=false\",\"requests\":0} base={\"ms\":2503,\"before\":12502,\"after\":12332,\"gain\":170,\"requests\":1,\"error\":\"\"}"
+    },
+    {
+      "name": "L4 真实摘要 5/5 事实（v44 未因预算收紧而丢事实）",
+      "pass": true,
+      "detail": "{\"fileOnly\":true,\"failingTest\":true,\"expected\":true,\"command\":true,\"port\":true} = 5/5"
+    },
+    {
+      "name": "L5 压缩后追问答案 ≥4/5 且不差于基线",
+      "pass": true,
+      "detail": "v44=5/5(err=-) base=5/5(err=-)"
+    },
+    {
+      "name": "L6 压缩后上下文（摘要+保留消息）含全部 5 条事实",
+      "pass": true,
+      "detail": "5/5 {\"fileOnly\":true,\"failingTest\":true,\"expected\":true,\"command\":true,\"port\":true}"
+    },
+    {
+      "name": "L7 无压缩错误、无 http 非 200",
+      "pass": true,
+      "detail": "base=- v44=- status=[200,200,200,200,200,200,200]"
+    },
+    {
+      "name": "L8 请求预算内（≤ 10 次真实请求，串行）",
+      "pass": true,
+      "detail": "total=7 compact=3 chat=4"
+    }
+  ],
+  "out": {
+    "baseline": {
+      "label": "base",
+      "has44": false,
+      "compact": {
+        "ms": 3702,
+        "compacted": true,
+        "before": 20236,
+        "after": 12502,
+        "error": "",
+        "trigger": 12288,
+        "target": null,
+        "reserve": null,
+        "requests": 1,
+        "retrim": null
+      },
+      "after": 12502,
+      "summaryLen": 1349,
+      "ngAfter": true,
+      "facts": {
+        "fileOnly": true,
+        "failingTest": true,
+        "expected": true,
+        "command": true,
+        "port": true
+      },
+      "factScore": "5/5",
+      "second": {
+        "ms": 2503,
+        "before": 12502,
+        "after": 12332,
+        "gain": 170,
+        "requests": 1,
+        "error": ""
+      },
+      "answer": "(a) src/index.js\n(b) test_window_reset\n(c) 31 == 30\n(d) python3 tests/proxy_ratelimit_backtest.py --src src/index.js\n(e) 8791",
+      "answerErr": "",
+      "ans": {
+        "fileOnly": true,
+        "failingTest": true,
+        "expected": true,
+        "command": true,
+        "port": true
+      },
+      "ansScore": "5/5",
+      "ctx": {
+        "fileOnly": true,
+        "failingTest": true,
+        "expected": true,
+        "command": true,
+        "port": true
+      },
+      "ctxScore": "5/5",
+      "tokens": 12332
+    },
+    "v44": {
+      "label": "v44",
+      "has44": true,
+      "compact": {
+        "ms": 3843,
+        "compacted": true,
+        "before": 20236,
+        "after": 9549,
+        "error": "",
+        "trigger": 12288,
+        "target": 9830,
+        "reserve": 2752,
+        "requests": 1,
+        "retrim": {
+          "target": 9830,
+          "reserve": 2752,
+          "keep": 7078,
+          "trimmedTail": 0,
+          "summaryTokens": 768,
+          "capped": 0,
+          "rebased": 10,
+          "afterPredicted": 9549,
+          "overTarget": false
+        }
+      },
+      "after": 9549,
+      "summaryLen": 1494,
+      "ngAfter": false,
+      "facts": {
+        "fileOnly": true,
+        "failingTest": true,
+        "expected": true,
+        "command": true,
+        "port": true
+      },
+      "factScore": "5/5",
+      "second": {
+        "skipped": true,
+        "reason": "Ng(after)=false",
+        "requests": 0
+      },
+      "answer": "(a) src/index.js\n(b) test_window_reset\n(c) assert 31 == 30\n(d) python3 tests/proxy_ratelimit_backtest.py --src src/index.js\n(e) 8791",
+      "answerErr": "",
+      "ans": {
+        "fileOnly": true,
+        "failingTest": true,
+        "expected": true,
+        "command": true,
+        "port": true
+      },
+      "ansScore": "5/5",
+      "ctx": {
+        "fileOnly": true,
+        "failingTest": true,
+        "expected": true,
+        "command": true,
+        "port": true
+      },
+      "ctxScore": "5/5",
+      "tokens": 9549
+    },
+    "counts": {
+      "baselineFacts": 5,
+      "v44Facts": 5,
+      "baselineAns": 5,
+      "v44Ans": 5
+    },
+    "net": {
+      "total": 7,
+      "compact": 3,
+      "chat": 4,
+      "statuses": [
+        200,
+        200,
+        200,
+        200,
+        200,
+        200,
+        200
+      ],
+      "maxMs": 3832,
+      "avgMs": 2411
+    }
+  }
+}

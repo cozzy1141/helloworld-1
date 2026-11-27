@@ -87,6 +87,47 @@ jobs:
       - name: 可视化任务清单回测（v28 · 三态/别名/去重/乱序/XSS/不默认挂载）
         run: python3 tests/todo_v28_backtest.py --js ${{ steps.mainjs.outputs.js }}
 
+      - name: 代理 TTFB 超时与客户端取消回测（v29）
+        run: python3 tests/proxy_timeout_backtest.py --src src/index.js
+
+      - name: 流式 body 空闲看门狗回测（v32）
+        run: python3 tests/stream_idle_backtest.py --js ${{ steps.mainjs.outputs.js }} --out reports/stream-idle-backtest-v32
+
+      - name: read 分页回测（v36 · offset/limit/续读提示/无损还原）
+        run: python3 tests/read_paging_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-b6279fe4db.js --out reports/read-paging-backtest-v36
+
+      - name: edit 容错/批量回测（v37 · 行号/CRLF/缩进/replace_all/批量原子）
+        run: python3 tests/edit_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-62d421990d.js --size-baseline-js public/assets/index-d174332543.js --out reports/edit-backtest-v37
+
+      - name: edit 离线端到端（v37 · 脚本化模型重放 baseline 实测调用序列）
+        run: python3 tests/offline_edit_e2e.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-62d421990d.js --out reports/edit-offline-e2e-v37
+      - name: grep/find 检索工具回测（v38）
+        run: python3 tests/grep_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-d174332543.js --out reports/grep-backtest-v38
+
+      - name: 用量会计回测（v39 · 终态回填/回合会话汇总/费用口径）
+        run: python3 tests/usage_ledger_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-12fa006187.js --out reports/usage-ledger-v39
+
+      - name: 会话预算护栏回测（v40 · token/USD 预算/max_tokens 压缩/零网络拦截）
+        run: python3 tests/budget_guard_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-481e4c4e49.js --out reports/budget-guard-v40
+
+      - name: 会话预算账本回测（v41 · 压缩不归零/会话分桶/去重/持久化）
+        run: python3 tests/budget_ledger_v41_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-8bb9e939e2.js --out reports/budget-ledger-v41
+
+      - name: 会话级用量归属回测（v42 · 并发交错/预算隔离/压缩/子代理/重试）
+        run: python3 tests/session_accounting_v42_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-bf013bef6d.js --out reports/session-accounting-v42
+
+      - name: 工具输出预算回测（v45 · 头尾保真/代理对/零回归/1MB 性能）
+        run: python3 tests/tool_budget_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-01cb5d1829.js --out reports/tool-budget-v45
+
+      - name: 出站工具消息配对回测（v46 · 悬空/零结果/孤立/重复 tool 消息不再 400）
+        run: python3 tests/tool_pair_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-10b4d2a6ac.js --out reports/tool-pair-v46
+
+      - name: 同路径写工具串行化回测（v47 · 并行批次内 edit/write 不丢改动）
+        run: python3 tests/fs_lock_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-69e5b409b3.js --out reports/fs-lock-v47
+
+      - name: Pyodide 沙箱预热/阶段化超时回测（v48 · issue #14 P0）
+        run: python3 tests/py_warm_backtest.py --js ${{ steps.mainjs.outputs.js }} --baseline-js public/assets/index-3228728831.js --sandbox-src src/index.js --index-html public/index.html --out reports/py-warm-v48
+
   # ── 生产部署：仅 main 分支 ──
   deploy-production:
     needs: ci

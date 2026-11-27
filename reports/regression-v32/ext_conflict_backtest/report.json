@@ -1,0 +1,190 @@
+{
+  "summary": {
+    "passed": 11,
+    "total": 11,
+    "js": "index-b6279fe4db.js",
+    "sha256": "b6279fe4db4717e462cc94f9816d00468262086954137f64d9106b8002a69271"
+  },
+  "integrity": {
+    "resolver 唯一": true,
+    "manifest 唯一": true,
+    "Ha long-task": true,
+    "Gi resolver": true,
+    "Rs resolver": true,
+    "$p resolver": true,
+    "toggle 联动": true,
+    "Ms 冲突提示": true,
+    "v18 evidence-check 保留": true,
+    "内核 Gl 保留": true,
+    "chain finishTurn 保留": true
+  },
+  "cases": [
+    {
+      "name": "zero_ext",
+      "pass": true,
+      "active": [],
+      "expected_active": [],
+      "suppressed": [],
+      "expected_suppressed_ids": []
+    },
+    {
+      "name": "single_ext",
+      "pass": true,
+      "active": [
+        "a"
+      ],
+      "expected_active": [
+        "a"
+      ],
+      "suppressed": [],
+      "expected_suppressed_ids": []
+    },
+    {
+      "name": "no_group_distinct_prompt",
+      "pass": true,
+      "active": [
+        "a",
+        "b"
+      ],
+      "expected_active": [
+        "a",
+        "b"
+      ],
+      "suppressed": [],
+      "expected_suppressed_ids": []
+    },
+    {
+      "name": "group_conflict_longtask_wins",
+      "pass": true,
+      "active": [
+        "long-task"
+      ],
+      "expected_active": [
+        "long-task"
+      ],
+      "suppressed": [
+        "concise<-同组互斥 → 长程任务"
+      ],
+      "expected_suppressed_ids": [
+        "concise"
+      ]
+    },
+    {
+      "name": "group_high_priority_wins",
+      "pass": true,
+      "active": [
+        "y"
+      ],
+      "expected_active": [
+        "y"
+      ],
+      "suppressed": [
+        "z<-同组互斥 → Y",
+        "x<-同组互斥 → Y"
+      ],
+      "expected_suppressed_ids": [
+        "x",
+        "z"
+      ]
+    },
+    {
+      "name": "prompt_dedup",
+      "pass": true,
+      "active": [
+        "a"
+      ],
+      "expected_active": [
+        "a"
+      ],
+      "suppressed": [
+        "b<-prompt 重复 → A"
+      ],
+      "expected_suppressed_ids": [
+        "b"
+      ]
+    },
+    {
+      "name": "disabled_ignored",
+      "pass": true,
+      "active": [
+        "b"
+      ],
+      "expected_active": [
+        "b"
+      ],
+      "suppressed": [],
+      "expected_suppressed_ids": []
+    },
+    {
+      "name": "untrusted_ignored",
+      "pass": true,
+      "active": [
+        "b"
+      ],
+      "expected_active": [
+        "b"
+      ],
+      "suppressed": [],
+      "expected_suppressed_ids": []
+    },
+    {
+      "name": "dedup_punct_and_space",
+      "pass": true,
+      "active": [
+        "a"
+      ],
+      "expected_active": [
+        "a"
+      ],
+      "suppressed": [
+        "b<-prompt 重复 → A"
+      ],
+      "expected_suppressed_ids": [
+        "b"
+      ]
+    },
+    {
+      "name": "mixed_group_and_dedup",
+      "pass": true,
+      "active": [
+        "review",
+        "long-task",
+        "compact"
+      ],
+      "expected_active": [
+        "review",
+        "long-task",
+        "compact"
+      ],
+      "suppressed": [
+        "concise<-同组互斥 → 上下文压缩"
+      ],
+      "expected_suppressed_ids": [
+        "concise"
+      ]
+    }
+  ],
+  "manifest": {
+    "id": "long-task",
+    "apiVersion": 1,
+    "enabled": true,
+    "trusted": true,
+    "points": [
+      "getSteeringMessages",
+      "getSteeringMessages",
+      "transformContext",
+      "beforeToolCall",
+      "finishTurn",
+      "finishTurn"
+    ],
+    "uses": [
+      "counter",
+      "checklist-init",
+      "summarize",
+      "step-gate",
+      "evidence-check",
+      "delivery-check"
+    ],
+    "checklistItemIsObject": true
+  }
+}

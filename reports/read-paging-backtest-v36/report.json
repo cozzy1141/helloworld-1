@@ -1,0 +1,231 @@
+{
+  "passed": 45,
+  "total": 45,
+  "checks": [
+    {
+      "name": "S1 read 参数声明 offset/limit",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S2 分页 helper 存在",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S3 旧硬截断不再出现",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S4 截断提示含可执行 offset",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S5 details 暴露 nextOffset",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S6 行号格式与默认路径一致（padStart(4)）",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S7 工具描述提示大文件分段",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S8 未破坏其它工具",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S9 v32 流式空闲看门狗仍在",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S10 产物体量增幅受控（< 8KB）",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "T1 默认路径小文件文本正确",
+      "pass": true,
+      "detail": "\"文件 /workspace/small.txt：\\n   1 | a\\n   2 | b\\n   3 | c\""
+    },
+    {
+      "name": "T1 默认路径 details.bytes=5",
+      "pass": true,
+      "detail": "{\"path\":\"/workspace/small.txt\",\"bytes\":5}"
+    },
+    {
+      "name": "T1 默认路径输出与旧产物逐字节一致",
+      "pass": true,
+      "detail": "\"文件 /workspace/small.txt：\\n   1 | a\\n   2 | b\\n   3 | c\""
+    },
+    {
+      "name": "T2 offset=3&limit=2 首行是第 3 行",
+      "pass": true,
+      "detail": "[\"文件 /workspace/big.txt：\",\"   3 | line-3\"]"
+    },
+    {
+      "name": "T2 行号绝对且含第 4 行",
+      "pass": true,
+      "detail": "\"文件 /workspace/big.txt：\\n   3 | line-3\\n   4 | line-4\\n…(本段 3-4 行，共 5000 行；用 offset=5 继续读取)\""
+    },
+    {
+      "name": "T2 details 元数据",
+      "pass": true,
+      "detail": "{\"path\":\"/workspace/big.txt\",\"bytes\":48892,\"totalLines\":5000,\"startLine\":3,\"endLine\":4,\"truncated\":true,\"nextOffset\":5}"
+    },
+    {
+      "name": "T2 附 nextOffset 续读提示",
+      "pass": true,
+      "detail": "\"…(本段 3-4 行，共 5000 行；用 offset=5 继续读取)\""
+    },
+    {
+      "name": "T3 读到第 4900 行",
+      "pass": true,
+      "detail": "[\"文件 /workspace/big.txt：\",\"4900 | line-4900\"]"
+    },
+    {
+      "name": "T3 读到第 4949 行",
+      "pass": true,
+      "detail": "\"4949 | line-4949\""
+    },
+    {
+      "name": "T3 nextOffset=4950",
+      "pass": true,
+      "detail": "{\"path\":\"/workspace/big.txt\",\"bytes\":48892,\"totalLines\":5000,\"startLine\":4900,\"endLine\":4949,\"truncated\":true,\"nextOffset\":4950}"
+    },
+    {
+      "name": "T3 负向基线：旧产物忽略 offset，读不到尾部",
+      "pass": true,
+      "detail": "old_has_tail=false len=64427"
+    },
+    {
+      "name": "T4 循环分页还原 5000 行",
+      "pass": true,
+      "detail": "lines=5000 pages=5"
+    },
+    {
+      "name": "T4 内容与原文一致",
+      "pass": true,
+      "detail": "sha_equal=true"
+    },
+    {
+      "name": "T5 越界给出可执行提示",
+      "pass": true,
+      "detail": "\"文件 /workspace/big.txt：\\n(offset=6000 超出文件末尾：文件共 5000 行，可用 1..5000)\""
+    },
+    {
+      "name": "T5 越界不报错",
+      "pass": true,
+      "detail": "isError=undefined"
+    },
+    {
+      "name": "T6 非法/越界参数夹取",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T7 分页受 60000 字符上限约束",
+      "pass": true,
+      "detail": "len=60024 truncated=true"
+    },
+    {
+      "name": "T7 字符截断仍给 nextOffset",
+      "pass": true,
+      "detail": "{\"path\":\"/workspace/long.txt\",\"bytes\":192892,\"totalLines\":2000,\"startLine\":1,\"endLine\":583,\"truncated\":true,\"nextOffset\":584}"
+    },
+    {
+      "name": "T8 单行超长前进一行",
+      "pass": true,
+      "detail": "{\"path\":\"/workspace/huge.txt\",\"bytes\":70012,\"totalLines\":2,\"startLine\":1,\"endLine\":1,\"truncated\":true,\"nextOffset\":2}"
+    },
+    {
+      "name": "T8 单行超长标注字符上限",
+      "pass": true,
+      "detail": "\"…(本段 1-1 行，共 2 行；单行或本段超过 60000 字符上限；用 offset=2 继续读取)\""
+    },
+    {
+      "name": "T9 emoji 行完整",
+      "pass": true,
+      "detail": "\"文件 /workspace/unicode.txt：\\n   2 | 第二行😀\\n   3 | 第三行\""
+    },
+    {
+      "name": "T9 CRLF 行内容不被改写",
+      "pass": true,
+      "detail": "\"文件 /workspace/unicode.txt：\\n   2 | 第二行😀\\n   3 | 第三行\""
+    },
+    {
+      "name": "T10 空文件明确提示",
+      "pass": true,
+      "detail": "\"文件 /workspace/empty.txt：\\n(空文件)\""
+    },
+    {
+      "name": "T10b 空文件默认路径不变",
+      "pass": true,
+      "detail": "\"文件 /workspace/empty.txt：\\n   1 | \""
+    },
+    {
+      "name": "T11 文件不存在 isError",
+      "pass": true,
+      "detail": "\"错误：文件不存在：/workspace/nope.txt\""
+    },
+    {
+      "name": "T12 默认截断仍保留 60000 字符",
+      "pass": true,
+      "detail": "len=64482"
+    },
+    {
+      "name": "T12 默认截断给出 offset 续读提示",
+      "pass": true,
+      "detail": "\"…(已在 60000 字符处截断，共 2000 行；用 offset=627 继续读取，或用 offset/limit 分段读取大文件)\""
+    },
+    {
+      "name": "T12 负向基线：旧产物无续读提示",
+      "pass": true,
+      "detail": "\" 628 | …(已截断)\""
+    },
+    {
+      "name": "T13 二进制分支保留",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T14 默认路径 details 无分页字段",
+      "pass": true,
+      "detail": "{\"path\":\"/workspace/small.txt\",\"bytes\":5}"
+    },
+    {
+      "name": "T14 分页 details 字段齐全",
+      "pass": true,
+      "detail": "{\"path\":\"/workspace/big.txt\",\"bytes\":48892,\"totalLines\":5000,\"startLine\":3,\"endLine\":4,\"truncated\":true,\"nextOffset\":5}"
+    },
+    {
+      "name": "T15 只传 offset 默认 400 行",
+      "pass": true,
+      "detail": "{\"path\":\"/workspace/big.txt\",\"bytes\":48892,\"totalLines\":5000,\"startLine\":1,\"endLine\":400,\"truncated\":true,\"nextOffset\":401}"
+    },
+    {
+      "name": "T16 工具清单完整",
+      "pass": true,
+      "detail": "missing="
+    },
+    {
+      "name": "T17 read schema 含 offset/limit",
+      "pass": true,
+      "detail": "[\"path\",\"offset\",\"limit\"]"
+    },
+    {
+      "name": "T17 read 描述提示分段读取",
+      "pass": true,
+      "detail": "读取虚拟文件系统中的文本文件（返回带行号的内容）。文件按会话隔离，共享引导文件只读可见。大文件用 offset/limi"
+    }
+  ]
+}

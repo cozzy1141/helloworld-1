@@ -1,0 +1,366 @@
+{
+  "passed": 72,
+  "total": 72,
+  "checks": [
+    {
+      "name": "S1 v38 helper 齐全",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S2 旧的 200 条硬截断已移除",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S3 grep schema 含 context/outputMode/limit/offset/glob/allowComplexRegex",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S4 上下文/长行窗口渲染存在",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S5 回溯风险静态检查存在",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S6 补丁幂等标记唯一",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S7 find 支持 limit/offset/nextOffset",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S8 其它工具未被破坏",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S9 v37 edit / v36 read 分页仍在",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S10 产物体积增幅受控（< 16KB）",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "S11 基线产物不含 v38 标记（负向基线有效）",
+      "pass": true,
+      "detail": "静态"
+    },
+    {
+      "name": "T1 默认输出 2 条命中",
+      "pass": true,
+      "detail": "\"/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\\n/workspace/pricing.js:10:   const total = calculateDiscount(lines, 0.2);\""
+    },
+    {
+      "name": "T1 行格式 path:line: text",
+      "pass": true,
+      "detail": "\"/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\""
+    },
+    {
+      "name": "T1 默认无上下文/无 footer",
+      "pass": true,
+      "detail": "\"/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\\n/workspace/pricing.js:10:   const total = calculateDiscount(lines, 0.2);\""
+    },
+    {
+      "name": "T1 details total/count",
+      "pass": true,
+      "detail": "{\"count\":2,\"matched\":2,\"total\":2,\"fileHits\":1,\"offset\":0,\"nextOffset\":null,\"truncated\":false,\"mode\":\"content\",\"context\":0,\"literal\":false,\"glob\":\"\"}"
+    },
+    {
+      "name": "T1 与旧产物输出逐字节一致",
+      "pass": true,
+      "detail": "{\"new\":\"/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\\n/workspace/pricing.js:10:   const total = calculateDiscount(lines, 0.2);\",\"old\":\"/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\\n/workspace/pricing.js:10:   const total = calculateDiscount(lines, 0.2);\"}"
+    },
+    {
+      "name": "T2 含匹配行上下文",
+      "pass": true,
+      "detail": "\"/workspace/pricing.js-3-   const base = cart.total;\\n/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\\n/workspace/pricing.js-5-   return base - off;\\n--\\n/workspace/pricing.js-9-   const lines = cart.items;\\n/workspace/pricing.js:10:   const total = calculateDiscount(lines, 0.2);\\n/workspace/pricing.js-11-   return total;\""
+    },
+    {
+      "name": "T2 含匹配行本身（:4:）",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T2 含第二处匹配与上下文",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T2 分组之间有 --",
+      "pass": true,
+      "detail": "\"/workspace/pricing.js-3-   const base = cart.total;\\n/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\\n/workspace/pricing.js-5-   return base - off;\\n--\\n/workspace/pricing.js-9-   const lines = cart.items;\\n/workspace/pricing.js:10:   const total = calculateDiscount(lines, 0.2);\\n/workspace/pricing.js-11-   return total;\""
+    },
+    {
+      "name": "T2 details.context=1",
+      "pass": true,
+      "detail": "{\"count\":2,\"matched\":2,\"total\":2,\"fileHits\":1,\"offset\":0,\"nextOffset\":null,\"truncated\":false,\"mode\":\"content\",\"context\":1,\"literal\":false,\"glob\":\"\"}"
+    },
+    {
+      "name": "T2 负向基线：旧实现忽略 context，无上下文行",
+      "pass": true,
+      "detail": "\"/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\\n/workspace/pricing.js:10:   const total = calculateDiscount(lines, 0.2);\""
+    },
+    {
+      "name": "T3 合并后上下文行只出现一次",
+      "pass": true,
+      "detail": "\"/workspace/pricing.js-1- // pricing\\n/workspace/pricing.js-2- function applyCoupon(cart) {\\n/workspace/pricing.js-3-   const base = cart.total;\\n/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\\n/workspace/pricing.js-5-   return base - off;\\n/workspace/pricing.js-6- }\\n/workspace/pricing.js-7- \\n/workspace/pricing.js-8- function renderCart(cart) {\\n/workspace/pricing.js-9-   const lines = cart.items;\\n/workspace/pricing.js:10:   const total = calculateDiscount(lines, 0.2);\\n/workspace/pricing.js-11-   return total;\\n/workspace/pricing.js-12- }\\n/workspace/pricing.js-13- \""
+    },
+    {
+      "name": "T3 两处命中行都保留",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T3 输出行不重复",
+      "pass": true,
+      "detail": "\"/workspace/pricing.js-1- // pricing\\n/workspace/pricing.js-2- function applyCoupon(cart) {\\n/workspace/pricing.js-3-   const base = cart.total;\\n/workspace/pricing.js:4:   const off = calculateDiscount(base, 0.1);\\n/workspace/pricing.js-5-   return base - off;\\n/workspace/pricing.js-6- }\\n/workspace/pricing.js-7- \\n/workspace/pricing.js-8- function renderCart(cart) {\\n/workspace/pricing.js-9-   const lines = cart.items;\\n/workspace/pricing.js:10:   const total = calculateDiscount(lines, 0.2);\\n/workspace/pricing.js-11-   return total;\\n/workspace/pricing.js-12- }\\n/workspace/pricing.js-13- \""
+    },
+    {
+      "name": "T4 files 模式只列文件",
+      "pass": true,
+      "detail": "\"/workspace/config.json  ·  1 处命中\\n/workspace/keys.js  ·  2 处命中\\n…(合计 3 处命中 / 2 个文件)\""
+    },
+    {
+      "name": "T4 files 模式带命中数",
+      "pass": true,
+      "detail": "\"/workspace/config.json  ·  1 处命中\\n/workspace/keys.js  ·  2 处命中\\n…(合计 3 处命中 / 2 个文件)\""
+    },
+    {
+      "name": "T4 details.count=文件数 2 / total=命中数 3",
+      "pass": true,
+      "detail": "{\"count\":2,\"matched\":3,\"total\":3,\"fileHits\":2,\"offset\":0,\"nextOffset\":null,\"truncated\":false,\"mode\":\"files\",\"context\":0,\"literal\":false,\"glob\":\"\"}"
+    },
+    {
+      "name": "T4 glob 过滤掉 config.json",
+      "pass": true,
+      "detail": "\"/workspace/keys.js  ·  2 处命中\\n…(合计 2 处命中 / 1 个文件)\""
+    },
+    {
+      "name": "T4 glob 逗号多模式",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T5 count 每文件命中数",
+      "pass": true,
+      "detail": "\"/workspace/config.json: 1 处\\n/workspace/keys.js: 2 处\\n…(合计 3 处命中 / 2 个文件)\""
+    },
+    {
+      "name": "T5 count 合计行",
+      "pass": true,
+      "detail": "\"/workspace/config.json: 1 处\\n/workspace/keys.js: 2 处\\n…(合计 3 处命中 / 2 个文件)\""
+    },
+    {
+      "name": "T5 非法 outputMode 报错",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T6 offset=200 命中第 201 条",
+      "pass": true,
+      "detail": "\"/workspace/big.txt:201: ROW-0201 TODO payload 201\\n/workspace/big.txt:202: ROW-0202 TODO payload 202\\n/workspace/big.txt:203: ROW-0203 TODO payload 203\\n/workspace/big.txt:204: ROW-0204 TODO payload 204\\n\""
+    },
+    {
+      "name": "T6 limit=5 只回 5 条",
+      "pass": true,
+      "detail": "\"/workspace/big.txt:201: ROW-0201 TODO payload 201\\n/workspace/big.txt:202: ROW-0202 TODO payload 202\\n/workspace/big.txt:203: ROW-0203 TODO payload 203\\n/workspace/big.txt:204: ROW-0204 TODO payload 204\\n/workspace/big.txt:205: ROW-0205 TODO payload 205\\n…(共 300 处命中 / 1 个文件；本次显示第 201-205 条；继续用 offset=205)\""
+    },
+    {
+      "name": "T6 footer 给 total 与 nextOffset",
+      "pass": true,
+      "detail": "\"/workspace/big.txt:201: ROW-0201 TODO payload 201\\n/workspace/big.txt:202: ROW-0202 TODO payload 202\\n/workspace/big.txt:203: ROW-0203 TODO payload 203\\n/workspace/big.txt:204: ROW-0204 TODO payload 204\\n/workspace/big.txt:205: ROW-0205 TODO payload 205\\n…(共 300 处命中 / 1 个文件；本次显示第 201-205 条；继续用 offset=205)\""
+    },
+    {
+      "name": "T6 details.nextOffset=205",
+      "pass": true,
+      "detail": "{\"count\":5,\"matched\":300,\"total\":300,\"fileHits\":1,\"offset\":200,\"nextOffset\":205,\"truncated\":true,\"mode\":\"content\",\"context\":0,\"literal\":false,\"glob\":\"\"}"
+    },
+    {
+      "name": "T6 默认 200 条 + 分页提示",
+      "pass": true,
+      "detail": "{\"count\":200,\"matched\":300,\"total\":300,\"fileHits\":1,\"offset\":0,\"nextOffset\":200,\"truncated\":true,\"mode\":\"content\",\"context\":0,\"literal\":false,\"glob\":\"\"}"
+    },
+    {
+      "name": "T6 offset 超界给明确提示",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T6 负向基线：旧实现忽略 offset，拿不到第 201 条",
+      "pass": true,
+      "detail": "\"/workspace/big.txt:1: ROW-0001 TODO payload 1\\n/workspace/big.txt:2: ROW-0002 TODO payload 2\\n/workspace/big.txt:3: ROW-00\""
+    },
+    {
+      "name": "T7 长行能看到命中处的值",
+      "pass": true,
+      "detail": "\"/workspace/min.js:1: …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxSECRET_TOKEN='abc123' yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\""
+    },
+    {
+      "name": "T7 有前后省略标记",
+      "pass": true,
+      "detail": "\"/workspace/min.js:1: …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxSECRET_TOKEN='abc123' yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy…(+3842 字符)\""
+    },
+    {
+      "name": "T7 输出长度受控（<600）",
+      "pass": true,
+      "detail": "len=333"
+    },
+    {
+      "name": "T7 负向基线：旧实现只给行首 300 字，看不到值",
+      "pass": true,
+      "detail": "len=321"
+    },
+    {
+      "name": "T8 非法正则不报错、降级字面量",
+      "pass": true,
+      "detail": "\"[grep] pattern 不是合法正则（Invalid regular expression: /console.log(/i: Unterminated group），已按字面量搜索\\n/workspace/lit.js:1: console.log('x');\\n/workspace/lit.js:2: console.log(`y`);\""
+    },
+    {
+      "name": "T8 字面量命中 2 行",
+      "pass": true,
+      "detail": "\"[grep] pattern 不是合法正则（Invalid regular expression: /console.log(/i: Unterminated group），已按字面量搜索\\n/workspace/lit.js:1: console.log('x');\\n/workspace/lit.js:2: console.log(`y`);\""
+    },
+    {
+      "name": "T8 details.literal=true",
+      "pass": true,
+      "detail": "{\"count\":2,\"matched\":2,\"total\":2,\"fileHits\":1,\"offset\":0,\"nextOffset\":null,\"truncated\":false,\"mode\":\"content\",\"context\":0,\"literal\":true,\"glob\":\"\"}"
+    },
+    {
+      "name": "T8 空 pattern 报错",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T9 拒绝危险正则 (a|a)*$",
+      "pass": true,
+      "detail": "ms=0 错误：已拒绝执行存在回溯爆炸风险的正则：分组内的分支可匹配相同文本。请简化模式（避免「分组+重复」、重叠分支与多个 .* 串联），或显式传 allowComplexRegex=true。"
+    },
+    {
+      "name": "T9 拒绝危险正则 ^(a+)+$",
+      "pass": true,
+      "detail": "ms=0 错误：已拒绝执行存在回溯爆炸风险的正则：分组内部已有量词，外层又重复（嵌套量词）。请简化模式（避免「分组+重复」、重叠分支与多个 .* 串联），或显式传 allowComplexRegex=true。"
+    },
+    {
+      "name": "T9 拒绝危险正则 (foo|foobar)+$",
+      "pass": true,
+      "detail": "ms=0 错误：已拒绝执行存在回溯爆炸风险的正则：分组内的分支可匹配相同文本。请简化模式（避免「分组+重复」、重叠分支与多个 .* 串联），或显式传 allowComplexRegex=true。"
+    },
+    {
+      "name": "T9 拒绝危险正则 .*.*x",
+      "pass": true,
+      "detail": "ms=0 错误：已拒绝执行存在回溯爆炸风险的正则：多个 .* / .+ 串联会指数回溯。请简化模式（避免「分组+重复」、重叠分支与多个 .* 串联），或显式传 allowComplexRegex=true。"
+    },
+    {
+      "name": "T9 安全分组不误伤 (foo|bar)+",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T9 安全分组不误伤 console\\.(log|error)",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T9 危险正则 allowComplexRegex=true 放行",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T10 find limit=1 只回 1 个",
+      "pass": true,
+      "detail": "\"/workspace/aa.md  ·  4 B\\n…(共 3 个匹配文件；本次显示第 1-1 个；继续用 offset=1)\""
+    },
+    {
+      "name": "T10 find footer 给总数与 offset",
+      "pass": true,
+      "detail": "\"/workspace/aa.md  ·  4 B\\n…(共 3 个匹配文件；本次显示第 1-1 个；继续用 offset=1)\""
+    },
+    {
+      "name": "T10 find details total=3 nextOffset=1",
+      "pass": true,
+      "detail": "{\"count\":1,\"matched\":3,\"total\":3,\"offset\":0,\"nextOffset\":1,\"truncated\":true}"
+    },
+    {
+      "name": "T10 find offset=2 取到第 3 个",
+      "pass": true,
+      "detail": "\"/workspace/cc.md  ·  4 B\\n…(共 3 个匹配文件；本次显示第 3-3 个)\""
+    },
+    {
+      "name": "T10 负向基线：旧 find 忽略 limit/offset",
+      "pass": true,
+      "detail": "\"/workspace/aa.md  ·  4 B\\n/workspace/bb.md  ·  4 B\\n/workspace/cc.md  ·  4 B\""
+    },
+    {
+      "name": "T10 find 单结果与旧产物逐字节一致",
+      "pass": true,
+      "detail": "{\"n\":\"/workspace/pricing.js  ·  256 B\",\"o\":\"/workspace/pricing.js  ·  256 B\"}"
+    },
+    {
+      "name": "T11 grep schema 含 context",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T11 grep schema 含 outputMode",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T11 grep schema 含 limit",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T11 grep schema 含 offset",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T11 grep schema 含 glob",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T11 grep schema 含 allowComplexRegex",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T11 grep 描述提示 files/count",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T11 find schema 含 limit/offset",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T11 find 描述提示翻页",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T9 负向基线：旧实现遇到 (a|a)*$ 8s 内不返回（UI 冻结）",
+      "pass": true,
+      "detail": "timeout=True ms=8094"
+    },
+    {
+      "name": "T9 新实现毫秒级拒绝 (a|a)*$ 且给出原因",
+      "pass": true,
+      "detail": "{\"ms\": 2, \"isError\": true, \"text\": \"错误：已拒绝执行存在回溯爆炸风险的正则：分组内的分支可匹配相同文本。请简化模式（避免「分组+重复」、重叠分支与多个 .* 串联），或显式传 allowComplexRegex=true。\"} ms=241"
+    }
+  ]
+}

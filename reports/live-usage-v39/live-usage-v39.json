@@ -1,0 +1,42 @@
+[
+  {
+    "name": "L0 端点 SSE 直连可用",
+    "pass": true,
+    "detail": "{\"status\":200,\"dt\":1662,\"head\":\"data: {\\\"id\\\":\\\"995994ba-bc1a-4824-9b7f-38811995222f\\\",\\\"object\\\":\\\"chat.completion.chunk\\\",\\\"created\\\":1794962287,\\\"model\\\":\\\"deepseek-flash\\\",\\\"system_fingerprint\\\":\\\"bc19ba97cbe016479903222bb1578db6\\\",\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"role\\\":\\\"assistant\\\",\\\"content\\\":null,\\\"reasoning_content\\\":\\\"\\\"},\\\"logprobs\\\":null,\\\"finish_r\"}"
+  },
+  {
+    "name": "L1 消息 usage = 上游 usage",
+    "pass": true,
+    "detail": "{\"up\":{\"input\":13,\"output\":18,\"cacheRead\":0,\"cacheWrite\":0},\"msg\":{\"input\":13,\"output\":18,\"cacheRead\":0,\"cacheWrite\":0},\"src\":\"upstream\",\"rawTail\":\"2288,\\\"model\\\":\\\"deepseek-flash\\\",\\\"system_fingerprint\\\":\\\"bc19ba97cbe016479903222bb1578db6\\\",\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"content\\\":\\\"\\\"},\\\"logprobs\\\":null,\\\"finish_reason\\\":\\\"stop\\\"}],\\\"usage\\\":{\\\"prompt_tokens\\\":13,\\\"completion_tokens\\\":18,\\\"total_tokens\\\":31,\\\"prompt_tokens_details\\\":{\\\"cached_tokens\\\":0},\\\"prompt_cache_hit_tokens\\\":0,\\"
+  },
+  {
+    "name": "L1b 本轮/会话 label 有数值",
+    "pass": true,
+    "detail": "{\"input\":13,\"output\":18,\"totalTokens\":31,\"cost\":0,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"source\":\"upstream\",\"promptTokens\":13,\"billedTokens\":31,\"costKnown\":false}"
+  },
+  {
+    "name": "L2 两会话求和 = 上游之和",
+    "pass": true,
+    "detail": "{\"tot\":{\"requests\":2,\"input\":38,\"output\":110,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"prompt\":38,\"billed\":148,\"cost\":0,\"costKnown\":false,\"estimate\":0,\"upstream\":2,\"unknown\":0},\"up\":{\"input\":13,\"output\":18,\"cacheRead\":0,\"cacheWrite\":0},\"up2\":{\"input\":25,\"output\":92,\"cacheRead\":0,\"cacheWrite\":0},\"mu2\":{\"input\":25,\"output\":92,\"cacheRead\":0,\"cacheWrite\":0}}"
+  },
+  {
+    "name": "L2b label 输出本轮+会话",
+    "pass": true,
+    "detail": "{\"text\":\" · 本轮 38↑/110↓ · 会话 148 tok\",\"title\":\"本轮：请求 2 次 / 输入 38 / 输出 110 / 缓存读 0\\n会话：请求 2 次 / 输入 38 / 输出 110 / 缓存读 0 / 计费 token 148\\n费用：未配置单价（window.__piPricing），不显示金额\"}"
+  },
+  {
+    "name": "L3 401 → source=none 且 0 计费",
+    "pass": true,
+    "detail": "{\"usage\":{\"input\":0,\"output\":0,\"totalTokens\":0,\"cost\":0,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"source\":\"none\",\"promptTokens\":0,\"billedTokens\":0,\"costKnown\":false},\"err\":\"Invalid token (request id: 202611180038121991686408268d9d65WnGlgtI)\"}"
+  },
+  {
+    "name": "L4 真实端点缓存字段（信息项）",
+    "pass": true,
+    "detail": "{\"up\":{\"input\":13,\"output\":18,\"cacheRead\":0,\"cacheWrite\":0},\"up2\":{\"input\":25,\"output\":92,\"cacheRead\":0,\"cacheWrite\":0},\"cacheHit\":false}"
+  },
+  {
+    "name": "L5 真实缓存命中写回 cacheRead",
+    "pass": true,
+    "detail": "{\"hit\":384,\"raw\":{\"input\":609,\"output\":1,\"cacheRead\":384,\"cacheWrite\":0},\"msg\":{\"input\":609,\"output\":1,\"cacheRead\":384,\"cacheWrite\":0},\"note\":\"\"}"
+  }
+]

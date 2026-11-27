@@ -1,0 +1,78 @@
+# grep/find 检索工具升级回测（v38）
+
+- 产物：`index-12fa006187.js`
+- 基线：`index-d174332543.js`
+- 结果：**72/72 PASS**
+
+- ✅ S1 v38 helper 齐全
+- ✅ S2 旧的 200 条硬截断已移除
+- ✅ S3 grep schema 含 context/outputMode/limit/offset/glob/allowComplexRegex
+- ✅ S4 上下文/长行窗口渲染存在
+- ✅ S5 回溯风险静态检查存在
+- ✅ S6 补丁幂等标记唯一
+- ✅ S7 find 支持 limit/offset/nextOffset
+- ✅ S8 其它工具未被破坏
+- ✅ S9 v37 edit / v36 read 分页仍在
+- ✅ S10 产物体积增幅受控（< 16KB）
+- ✅ S11 基线产物不含 v38 标记（负向基线有效）
+- ✅ T1 默认输出 2 条命中
+- ✅ T1 行格式 path:line: text
+- ✅ T1 默认无上下文/无 footer
+- ✅ T1 details total/count
+- ✅ T1 与旧产物输出逐字节一致
+- ✅ T2 含匹配行上下文
+- ✅ T2 含匹配行本身（:4:）
+- ✅ T2 含第二处匹配与上下文
+- ✅ T2 分组之间有 --
+- ✅ T2 details.context=1
+- ✅ T2 负向基线：旧实现忽略 context，无上下文行
+- ✅ T3 合并后上下文行只出现一次
+- ✅ T3 两处命中行都保留
+- ✅ T3 输出行不重复
+- ✅ T4 files 模式只列文件
+- ✅ T4 files 模式带命中数
+- ✅ T4 details.count=文件数 2 / total=命中数 3
+- ✅ T4 glob 过滤掉 config.json
+- ✅ T4 glob 逗号多模式
+- ✅ T5 count 每文件命中数
+- ✅ T5 count 合计行
+- ✅ T5 非法 outputMode 报错
+- ✅ T6 offset=200 命中第 201 条
+- ✅ T6 limit=5 只回 5 条
+- ✅ T6 footer 给 total 与 nextOffset
+- ✅ T6 details.nextOffset=205
+- ✅ T6 默认 200 条 + 分页提示
+- ✅ T6 offset 超界给明确提示
+- ✅ T6 负向基线：旧实现忽略 offset，拿不到第 201 条
+- ✅ T7 长行能看到命中处的值
+- ✅ T7 有前后省略标记
+- ✅ T7 输出长度受控（<600）
+- ✅ T7 负向基线：旧实现只给行首 300 字，看不到值
+- ✅ T8 非法正则不报错、降级字面量
+- ✅ T8 字面量命中 2 行
+- ✅ T8 details.literal=true
+- ✅ T8 空 pattern 报错
+- ✅ T9 拒绝危险正则 (a|a)*$
+- ✅ T9 拒绝危险正则 ^(a+)+$
+- ✅ T9 拒绝危险正则 (foo|foobar)+$
+- ✅ T9 拒绝危险正则 .*.*x
+- ✅ T9 安全分组不误伤 (foo|bar)+
+- ✅ T9 安全分组不误伤 console\.(log|error)
+- ✅ T9 危险正则 allowComplexRegex=true 放行
+- ✅ T10 find limit=1 只回 1 个
+- ✅ T10 find footer 给总数与 offset
+- ✅ T10 find details total=3 nextOffset=1
+- ✅ T10 find offset=2 取到第 3 个
+- ✅ T10 负向基线：旧 find 忽略 limit/offset
+- ✅ T10 find 单结果与旧产物逐字节一致
+- ✅ T11 grep schema 含 context
+- ✅ T11 grep schema 含 outputMode
+- ✅ T11 grep schema 含 limit
+- ✅ T11 grep schema 含 offset
+- ✅ T11 grep schema 含 glob
+- ✅ T11 grep schema 含 allowComplexRegex
+- ✅ T11 grep 描述提示 files/count
+- ✅ T11 find schema 含 limit/offset
+- ✅ T11 find 描述提示翻页
+- ✅ T9 负向基线：旧实现遇到 (a|a)*$ 8s 内不返回（UI 冻结）
+- ✅ T9 新实现毫秒级拒绝 (a|a)*$ 且给出原因

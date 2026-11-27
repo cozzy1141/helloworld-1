@@ -550,3 +550,429 @@ execute 回显、set/get/subscribe/setFactory、乱序保护、不默认挂载�
 multisession 15/15、subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11。
 
 **最终产物**：`index-104b65a7f1.js`（由 `index-bce50394f8.js` 增量生成）。
+
+---
+
+## v29 · /api/proxy 首字节超时 + 客户端断连取消
+
+**现象**：模型请求与 `crawl` 都走同源 `POST /api/proxy`，但 Worker 侧 `fetch` 既没有超时、也没有把
+客户端断连传给上游。上游 TCP 建连后迟迟不回响应头时，前端只能自己 45s 硬中止；用户点「停止」/
+关页后，浏览器已放弃，Worker 仍在等一个没人要的响应（白耗子请求与执行时间）。
+
+**修复**（`src/index.js`，只改代理生命周期，不碰业务语义）：
+- **TTFB 超时**：新增 `PROXY_TTFB_TIMEOUT_MS`（默认 `30000`，夹取 `[1000,120000]`）。计时器只覆盖
+  「发请求 → 收到响应头」；`fetch` 一返回就 `clearTimeout`，**不限制后续 body 流式传输**，长回答不会被腰斩。
+- **客户端取消**：把 `request.signal` 桥接到上游 `AbortController`；请求结束/失败时移除监听，避免泄漏。
+- **可区分错误**：上游超时 → `504 {"error":{"message":"upstream timeout after 30000ms"}}`；
+  客户端先断 → `499 client closed request`；其他网络错误仍为 `502`。日志分别记 warn/error，带 `timeout_ms`。
+- **不重试**：代理保持透明，重试仍由前端 `__piRetryCfg` 统一负责，避免两层重试放大流量与重复副作用。
+
+**可观测**：日志台可查 `kind=proxy`、`msg=upstream ttfb timeout` / `client aborted`，`status=504/499`。
+
+**回测**：`python3 tests/proxy_timeout_backtest.py --src src/index.js` → **32/32 行为回放 + 7 项静态校验全 PASS**
+（正常透传、卡住 1s→504、断连 60ms→499、预中止、响应头后慢 body 仍读完、网络错误只请求 1 次、
+配置夹取）。CI 已接入。
+
+**回滚**：`git revert <commit>` 即可；未改 `wrangler.toml`、未改前端产物、未改依赖。
+
+---
+
+## v32 · 流式 body 空闲看门狗（SSE 半开连接不再无限转圈）
+
+**现象**：上游返回首字节后如果连接半开/静默（TCP 未断开、`reader.read()` 永不 resolve），页面会一直
+显示“正在思考”，用户只能手动停止；45s 定时器在**首字节到达时就被清掉**，实际只保护了 TTFB。
+
+**根因**：`Eg()` 里 `const P=setTimeout(...,vg)`，`ha()` 的进度回调是 `() => clearTimeout(P)`；
+首 chunk 后定时器消失，后续 body 不再有任何空闲超时。旧超时分支还把“超时 + 已有内容”误判成
+用户 abort（保留半截回答），把“超时 + 无内容”降级成非流式重发（双请求）。
+
+**修复**（`scripts/patch_stream_idle_v32.py`，4 个唯一锚点，只改流式生命周期）：
+- 每个 chunk 到达后**重新计时**：`P && clearTimeout(P); P = setTimeout(..., idle)`，默认仍为 45s；
+  可用 `window.__piStreamIdleMs` 覆盖，夹取 `[250, 300000]`。
+- `ha()` 暴露同一个 `ni()` 的 `emitError`，超时错误与已流出文本落在同一条 assistant 消息。
+- 超时统一走显式 `error` 终态：保留已收到的部分内容，**不**降级非流式、**不**重发、**不**提交残缺工具参数；
+  用户主动 abort 仍为 `aborted`。首字节前静默文案为“响应超时”，首字节后为“响应流空闲超时”。
+
+**回测**：`python3 tests/stream_idle_backtest.py --js public/assets/index-b6279fe4db.js --out reports/stream-idle-backtest-v32`
+→ **26/26 PASS**（真实 Node HTTP/1.1 socket：完整流、分片流、首字节后静默、工具参数静默、首字节前静默、
+用户 abort、阈值夹取 + 8 项静态检查）。旧产物同一 T3 用例 4s 仍未结束，作为负向基线。
+真实 API（deepseek-flash）9 类场景通过，长上下文 28019 tokens、两步工具闭环、usage/cache 字段正常。
+
+**回归**：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、multisession 15/15、
+subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11、todo 30/30、deploy 45/45、
+proxy-timeout 32/32；`wrangler deploy --dry-run` 通过。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
+
+
+## v36 · read 分页（大文件可寻址读取）
+
+**现象**：让 agent 读日志/大文件的尾部，它只能看到开头。> 60000 字符的文件，`read` 在 6e4 处
+硬截断并只回一句「…(已截断)」——不告诉模型文件有多少行、截断在第几行，也没有任何续读入口。
+叠加默认开启的 context-budget（`maxToolChars=5000`）投影截断，模型实际只能看到文件开头几 KB。
+
+**根因**：`read` 工具参数只有 `path`；执行体 `T.content.length > 6e4 ? slice(0,6e4) : ...`，
+截断是终态而非可续读状态。模型侧的替代手段只有 `grep`（要能猜到正则）或 `shell`
+（浏览器 Pyodide，代价高、单次 90s），对「读第 4900-4910 行」「最后一行是什么」这类请求没有稳定解法。
+
+**上游对标**：Claude Code `Read` 有 `offset`/`limit`（默认 2000 行，截断时提示续读）；OpenAI Codex CLI
+`read_file` 为行窗口；Aider `/read` 按 token 预算切片；SWE-agent `open` 带行窗口 + "view next lines"。
+四者都把「截断」设计成**可继续的状态**，one-agent 之前是终止状态。
+
+**修复**（`scripts/patch_read_paging_v36.py`，只改 `read` 工具 + 2 个 helper）：
+- 新增可选 `offset`（1 起行号）/ `limit`（默认 400 行，夹取 `[1,2000]`）；行号用**文件绝对行号**，
+  与默认路径同一格式（`padStart(4)` 空格对齐），续读后模型引用的行号不漂移。
+- 单次返回受 60000 字符上限约束；截断时追加 `…(本段 a-b 行，共 N 行；用 offset=<next> 继续读取)`。
+- 默认路径（不传 `offset`/`limit`）行为不变；只有在真的发生 60000 字符截断时，才把原来的
+  「…(已截断)」换成带 `offset=<next>` 的可执行提示；单行超长时明确说明「无法整行返回」。
+- `details` 增加 `totalLines/startLine/endLine/truncated/nextOffset`（UI/日志可核对）。
+- 参数容错：`offset` 0/负数/NaN → 1；`limit` 0/负数/NaN → 默认 400；`limit>2000` → 2000；
+  `offset` 越界 → 明确提示而非报错；空文件 → `(空文件)`。
+
+**回测**：`python3 tests/read_paging_backtest.py --js public/assets/index-<hash>.js --baseline-js public/assets/index-b6279fe4db.js`
+→ **45/45 PASS**（真实产物 + 真实 `ig()` 工具 + 最小 IndexedDB，跑真实 write→IndexedDB→read 链路）：
+默认路径与旧产物**逐字节一致**、绝对行号、循环分页**无损还原 5000 行**、越界/空文件/emoji/CRLF/超长单行、
+60000 字符上限、`details` 元数据、schema 暴露 `offset/limit`，外加 10 项静态检查。
+负向基线：旧产物同一 192KB 文件带 `offset` 仍返回开头 60000 字符（参数被静默忽略）。
+
+**真实端点**（`tests/live_read_paging_e2e.py`，deepseek-flash，真实 `Um` 循环 + 真实工具，每行带不可推断 token）：
+
+| 场景 | 旧产物 | 本版 |
+|---|---|---|
+| 读第 4900-4910 行并答第 4905 行 id | 2 轮，`read` 无 offset，答错 | 2 轮，`read{offset:4900,limit:11}`，答对，2.8s |
+| 总行数 + 最后一行 id | 2 轮，模型自述「被截断，无法确认」 | 3 轮，`read{limit:1}` 拿 totalLines → `read{offset:4995,limit:10}`，答对 |
+| 前 3 行 | 通过 | 通过，`read{limit:3}` |
+| 读第 4800-4900 行并答第 4850 行 | 5 轮 20.6s，退回 shell/grep | 2 轮 3.3s，`read{offset:4800,limit:101}` |
+
+**场景矩阵**：`python3 tests/live_matrix_v36.py --js ...` → **15/15 PASS**（真实端点：基础对话、流式 SSE、
+工具调用带 offset/limit、长上下文、401/400/未知模型、并发 3 路、多步工具回灌、usage 字段；
+真实产物 + 本机 mock：429+Retry-After 重试成功、连续 500 重试上限、非 JSON 响应归一化、首字节前静默快速失败）。
+
+**回归**：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、multisession 15/15、
+subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11、todo 30/30、stream-idle 26/26、
+proxy-timeout 32/32；`wrangler deploy --dry-run` + catalog 2311 models + 主 JS 引用一致性通过。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
+
+## v38 · grep/find 检索工具升级（上下文 / 输出模式 / 分页 / 长行窗口 / 正则安全）
+
+**问题（真实产物 + 真实端点基线，不是纸面推断）**：`grep` 只回 `路径:行号: 行`。
+- 问「每处调用在哪个函数」时没有上下文行，模型只能再 `grep` 一次函数定义（基线 3 请求 / 2 次 grep），
+  而 Claude Code `Grep` 支持 `-A/-B/-C`、Cline `search_files` 先用 `file_pattern` 收窄文件集。
+- 命中 300 条时仍硬截断在 200 条且不可分页。基线问「一共多少处 TODO」，模型答 **200**（实际 300）。
+- 命中行只 `slice(0,300)`，长行命中在 15000 字符处时模型只看到 300 个 `x`，基线明确回答
+  「拿不到 SECRET_TOKEN 的值」；也没有任何省略标记。
+- 没有 `files/count` 输出模式，只想问「哪些文件包含 apiKey」也要灌全部命中行
+  （基线 `prompt_tokens=6309`，count 模式 `2962`）。
+- 正则直接在主线程 `new RegExp(pattern)` 同步执行：`(a|a)*$` 在 29 字符行上实测 **43 秒**，
+  整页 UI 冻结且无法取消；非法正则（模型常写 `console.log(`）只报错不降级。
+
+**改动**（只碰 `grep`/`find` 两个工具 + 新增 `__piGrepV38*` helper；默认参数逐字节不变）：
+- `grep` 新增 `context`（0–10；匹配 `path:line:`、上下文 `path-line-`、分组 `--`）、
+  `outputMode=content|files|count`、`limit`（1–500，默认 200）/`offset` 分页（尾部给
+  `total`/文件数/`nextOffset`）、`glob` 路径过滤。
+- 长行按命中位置取 300 字符窗口，前后标 `…` / `…(+N 字符)`，不再静默截断。
+- 正则安全：编译失败→字面量降级（`literal=true` + note）；嵌套量词/重叠分支/多个 `.*` 串联
+  → 直接拒绝并给修改建议，`allowComplexRegex=true` 可显式放行；扫描总量 8M 字符预算。
+- `find` 新增 `limit`（默认 200）/`offset` + `total`/`nextOffset`，避免一次灌入数千行路径。
+
+**回测**：`python3 tests/grep_backtest.py --js public/assets/index-12fa006187.js --baseline-js public/assets/index-d174332543.js --out reports/grep-v38`
+→ **72/72 PASS**（11 静态 + 61 行为；真实产物 `ig()` + 最小 IndexedDB）：
+默认输出与旧产物逐字节一致、上下文/区间合并、files/count/glob、300 条第 201–205 条分页、
+长行窗口、非法正则降级、4 类危险正则拒绝（旧产物 8s 超时 = 冻结）、find 分页、schema。
+旧产物负向基线：忽略 `context/offset/outputMode`、长行看不到值、`find` 不分页。
+
+**真实端点**（deepseek-flash，真实 `Um` 循环 + 真实工具；`tests/live_grep_e2e.py`）：
+
+| 场景 | 旧产物 | 本版 |
+|---|---|---|
+| 每处 calculateDiscount 在哪个函数 | 3 请求 / 2 次 grep，二次 grep 猜函数定义 | 2 请求 / 1 次 grep `context:2`，答对 |
+| 300 条 TODO 总数 | 答 **200**（被截断） | `outputMode=count` → 答 **300** |
+| 15000 字符处长行取 SECRET_TOKEN | 明确回答「拿不到值」 | 1 次 grep 直接答 `abc123` |
+| 哪些文件包含 apiKey | 返回全部命中行（含技能文档） | `outputMode=files` 只回文件名 |
+
+**回归**：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、multisession 15/15、
+subagent 21/21、cache 9/9、multisession-ui 23/23、catalog 11/11、todo 30/30、stream-idle 26/26、
+proxy-timeout 32/32、read-paging 45/45、edit 75/75、deploy 45/45；`wrangler deploy --dry-run` 通过；
+场景矩阵 `live_matrix_v36.py` **15/15**。
+
+**回滚**：`git revert <commit>`；只新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
+
+## v39 · 用量会计（终态回填 / 回合与会话汇总 / 可选费用）
+
+**问题（真实产物 + 真实端点，不是纸面推断）**：v17 建了两阶段 token 账本，但结果只写进
+`globalThis.__piTokenLedger`，既不累计也不回填消息。
+- 上游省略 `usage`（用户中止、网关裁剪、错误终态）时，assistant 消息 `usage` 保持 `lg()` 的全 0；
+  子代理 `errMsg()` 更是硬编码 0。日志里无法区分「真的 0」与「未知」——Codex 在
+  `thread_usage.rs` 用 `Option<i64>` 表达「None means unknown, not zero」，这里无条件写 0。
+- 没有回合/会话口径：上下文占用是 `ht()` 估算，缓存率只显示**最后一条**消息；多轮工具调用的
+  累计消耗、中止那一轮的输入、整个会话总量都不可见。Aider `calculate_and_show_tokens_and_cost()`
+  同时给 message/session 两个口径，并把 cache read/write 与估算回退分开报告。
+- `usage.cost` 恒为 0（`lg()` 写死 0），UI 没有任何金额入口。
+- **缓存命中在真实端点上恒为 0**：OpenAI 流式分支只读 `prompt_tokens_details.cached_tokens`，
+  而 DeepSeek 把命中放在顶层 `prompt_cache_hit_tokens`；实测同一段 609 token 前缀第二次请求
+  上游回报 `prompt_cache_hit_tokens=384`，旧产物消息里 `cacheRead=0`。
+
+**改动**（只碰请求收尾 / 用量 helper + `context-label` 一处；工具与网络行为不变）：
+- `Ps()` 请求入口统一 `__piTokenPreflight`（原先只在 `Eg()` 主路径做，子代理裸 `ha()` 会沿用
+  上一次估算），2xx 后打 `accepted` 标记。
+- 新增 `__piUsageSettle()`：`finish` 与 `error`（中止 / HTTP 错误 / 空闲超时）两条终态都结算。
+  上游有 `usage` → `source=upstream`；2xx 无 `usage` → 用请求前估算（输出按已产出正文估算）→
+  `source=estimate`；请求未成功 → `source=none` 且保持 0（不伪造计费）。
+- 新口径 `promptTokens`/`billedTokens` 格式感知：Anthropic 的 `input_tokens` 不含缓存读写，
+  加回 `cacheRead+cacheWrite`；OpenAI 兼容网关的 `prompt_tokens` 已含缓存读，不再重复计数。
+- 新增 `__piUsageTotals()`/`__piUsageTurnSlice()`/`__piUsageLabel()`：从消息本身求和
+  （消息已持久化，刷新/切会话后仍成立）；`#context-label` 增加「本轮 / 会话」，tooltip 展开
+  输入/输出/缓存读/计费 token 与「估算/未知」来源。
+- 新增 `globalThis.__piUsageBook` 请求级累计（requests/upstream/estimate/unknown）便于日志取证。
+- 可选费用：配置 `window.__piPricing = { "模型名": { input, output, cacheRead?, cacheWrite? } }`
+  （USD / 百万 token）后按「非缓存输入 / 缓存读 / 缓存写 / 输出」分档计费；未配置时明确显示
+  「未配置单价」，不显示 `$0`。默认不内置单价，避免把猜测写成账单。
+
+**回测**：`python3 tests/usage_ledger_backtest.py --js public/assets/index-<hash>.js --baseline-js public/assets/index-12fa006187.js`
+→ **23/23 PASS**（7 静态 + 16 行为；真实产物 → 真实 `Eg()`/`Ps()`/`ni()` → 本机 SSE 上游）：
+上游 usage 逐字段一致、会话求和幂等、回合切片、label 文案、无 usage 估算回填、abort 回填、
+401 保持 0、Anthropic/OpenAI 两种口径、分档单价、未配置单价不显示 $0、持久化 round-trip、
+`__piUsageBook` 分类计数。旧产物负向基线：无 helper，且中止/无 usage 场景 usage 全 0。
+
+**真实端点**（`tests/live_usage_v39.py`，deepseek-flash，8/8）：消息 usage 与上游逐字段相等
+（13/17、25/37）；两轮会话求和 = 两次上游之和（38/54）；真实 401 → `source=none` 且 0 计费；
+同一段长前缀第二次请求上游回报 `cacheHit=384`，消息 `cacheRead=384`（旧产物此处为 0）。
+
+**回归**：cache 9/9、hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、multisession-ui 23/23、catalog 11/11、todo 30/30、
+stream-idle 26/26、proxy-timeout 32/32、read-paging 45/45（CI 基线 b6279）、edit 75/75（CI 参数）、
+offline_edit 3/3、deploy 45/45；`wrangler deploy --dry-run` 通过。
+
+**回滚**：`git revert <commit>`；新增一个产物文件并切换 `index.html` 引用，未改依赖/Worker/内核。
+
+## v40 · 会话预算护栏（token / USD）
+
+v39 只把用量显示出来，请求路径的硬上限仍只有 `requestCount >= 80`。v40 在 `Ps()` 发请求前
+插入 `__piBudgetV40Guard()`：用「消息历史已用 + 本次预扣输入」判断 token / USD 预算，
+不足时通过既有 `ni()` 事件流直接报错、**不发网络请求**；余额足够时把本次 `maxTokens`
+压到剩余额度，避免单次输出打穿预算。`Cg()` 摘要同样过 guard，`Fg()` 的本地摘要兜底
+保证预算不足时压缩仍可用。设置页新增「会话 TOKEN 预算」「会话费用预算 USD」，
+默认 0 = 不限，未配置单价时只用已定价的历史费用判断，不伪造 `$0`。
+标记 `__piBudgetGuardV40`，补丁 `scripts/patch_budget_guard_v40.py`。
+
+回测 `tests/budget_guard_backtest.py` 覆盖 token/USD 拦截、零网络、max_tokens 压缩、
+恰好用尽、默认零回归；负向基线为无 helper 的 `index-481e4c4e49.js`。
+
+## v41 · 会话预算账本（压缩/裁剪后不归零）
+
+v40 用 `__piUsageTotals(messages)` 算「已花多少」，但压缩 `Fg()` 会把 40 条消息换成
+「摘要 + 尾部 5 条」，带 usage 的 assistant 消息 20 → 2 条，预算随之“回血”：
+花掉 10,000 后压缩到 1,000，预算 10,000 仍放行。v41 在 `__piUsageSettle()` 终态结算后，
+把计费 token / 费用累加到按 `sessionId` 分桶的账本（WeakSet 去重，同一消息只记一次），
+guard 与 label 的「已用」改为 `max(消息求和, 账本)`；账本落 localStorage，最多保留
+50 个会话桶，`__piBudgetV41Reset()` 可清空当前桶。标记 `__piBudgetLedgerV41`，
+补丁 `scripts/patch_budget_ledger_v41.py`。
+
+回测 `tests/budget_ledger_v41_backtest.py`（20/20）覆盖压缩后仍拦截、used 取 max 不双倍、
+会话分桶、去重、持久化/恢复、裁剪、无用量不记账、未配置预算零回归。
+负向基线 `index-8bb9e939e2.js` 没有 v41 helper，压缩后放行。
+
+## v42 · 会话级用量归属（并发交错不串账）
+
+**缺陷（真实产物确定性复现）**：v41 的 `__piBudgetV41Accrue()` 在 `__piUsageSettle()` 内
+读取全局 `__piActiveSessionId` 分桶，而该全局由 `Eg()` 在**每个请求启动时**改写。
+两个会话并发时，后启动者把全局改成自己的 id；先启动者结算时就把用量记到别人的桶。
+探针 `/tmp/probe_race.js` 在 `index-bf013bef6d.js` 上复现：A 延迟 250ms、B 延迟 20ms，
+中途把全局切到 C，结果 `bookA=0, bookB=330 (requests=2)`——A 的预算护栏直接失效，
+B 被叠加他人消耗。真实端点同样复现：两个各 15 billed 的请求结束后，旧产物
+`bA=30, bB=30, bI=30`。
+
+**修复**：请求创建时把 `sessionId` 固定到本次配置对象，后续只认这个 sid，不再读全局。
+
+- A. 新增 `__piAccountV42Sid(cfg)` / `__piAccountV42Cfg(cfg, store)`：`undefined` 回退
+  全局（兼容旧调用），显式空串落 `default` 桶（不继承全局）。
+- B. `__piBudgetV41Key/Accrue/Book/Merge` 接受显式 sid；`__piBudgetV40Label` /
+  `__piUsageLabel` 同样按传入 sid 读账本。
+- C. `Eg()` 在创建流时写 `r.__piAccountSession = __sid`，settle / guard 只读配置。
+- D. `Fg()` 压缩请求用 `__piAccountV42Cfg(n, e)` 继承父会话；子代理
+  `hostCfg.__piAccountSession = __sid`，用量归父会话。
+- E. UI label 传 `w.activeSessionId`，切换会话时显示各自用量。
+
+标记 `__piSessionAccountingV42`，补丁 `scripts/patch_session_accounting_v42.py`；
+产物 `public/assets/index-a53b9e082d.js`，`public/index.html` 已切换引用。
+
+**回测**（`tests/session_accounting_v42_backtest.py`，22/22 + 基线 2/2）：
+
+- S1–S9 静态门禁：helper、显式 sid、settle/guard 读取点、Eg 固定、压缩继承、子代理继承、
+  UI label、版本标记。
+- T1 双会话交错 + 第三方改写全局：A/B 各记各的，第三方 0，总账 = 两者之和。
+- T2 5 路并发各自成桶；T3 预算隔离（未超放行 / 超限只算自己）；T4 显式空 sid → default；
+  T5 429 重试后只记成功请求且归属发起会话；T6 `Cg()` 压缩归属；T7 子代理归属父会话；
+  T8 label 按 sid 显示且超限。
+- 负向基线 `index-bf013bef6d.js`：B1 A 账本为 0；B2 两笔都记到最后改写的全局会话。
+
+**真实端点**（`tests/live_session_accounting_v42.py`，deepseek-flash，6/6）：两请求并发，
+运行中切全局到 `live-intruder`；A/B 各 `billed=15`、`requests=1`，第三方 0，
+guard 读到自己会话的 15。同一脚本跑旧产物为 2/6：`bA=30/bB=30/bI=30`。
+
+**回归**（新产物）：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、cache 通过、multisession-ui 23/23、catalog 通过、
+todo 通过、proxy-timeout 通过、stream-idle 26/26、read-paging 45/45、edit 75/75、
+offline_edit 3/3、grep 72/72、usage-ledger 通过、budget-guard 通过、budget-ledger 20/20、
+live matrix 15/15。
+
+**回滚**：`git revert <commit>`；只新增一个产物并切换 `index.html` 引用，未改依赖 /
+Worker / 服务端。
+
+## v45 · 工具输出预算（头尾保真投影：失败与报错不再被截掉）
+
+**缺陷（真实产物 + 真实端点复现）**：产物里 4 处「工具结果投影」全部是 head-only
+`slice(0, max)`：
+
+| # | 位置 | 触发条件 | 预算 |
+| --- | --- | --- | --- |
+| 1 | `transformContext` 的内置 `context` 扩展（concise，**默认开启**） | 每个请求都走 | `maxToolChars` 默认 5000 |
+| 2 | HookBus 内置 action `truncate-context` | manifest 挂 `transformContext` | `maxChars` 默认 5000 |
+| 3 | HookBus 内核 `__hbTruncate()` | 长程任务 `summarize` | 同上 |
+| 4 | 子代理早期结果投影 | 子代理上下文超 6 条前 | `toolResultChars` |
+
+而工具大输出里**结论几乎都在尾部**：测试日志最后一行才是 `FAILED ... assert 42 == 41`，
+部署日志末尾才是报错，traceback 的出错行在末尾。结果是模型拿到 5000 字「历次成功」的日志、
+看不到最后一行失败，只能答「不知道」或凭开头臆测。
+
+实测（`index-01cb5d1829.js` + 真实 `qg.transformContext`）：toolResult 8,123~9,845 字符、
+结尾是 `FAILED ... test_window_reset - assert 42 == 41` → 投影后 5,015 字符、尾部整段丢失，
+出站请求里不含 `test_window_reset` / `42 == 41` → 真实端点（deepseek-flash）答「不知道」。
+
+上游对照：OpenHands `src/utils/automation-debug-prompt.ts` 恰好相反 ——
+`MAX_ERROR_CHARS = 4000`，`keepTail()` 只保留结尾，注释写明
+「A traceback's most useful part is the tail (the actual error)」，
+单测用 `HEAD_MARKER`/`TAIL_MARKER` 断言头部被丢弃。本补丁取中：头尾都留。
+
+**修复**：新增 `__piToolBudgetV45(text, limit, tag)`，四处投影统一改调它：
+
+- 未超预算 → **原样返回**（逐字节零回归，不新增任何字符）；
+- 超预算 → 开头 60% + 结尾 40%，总长仍 ≤ `limit`（**不增加 token 成本**）；
+- 中间插入**可数**省略标记：`原文 N 字符 / 约 M 行；保留开头 H + 结尾 T 字符，
+  中间省略 O 字符 / 约 m 行`，并提示「错误与失败通常在结尾；中段请用 grep/read 定位或缩小输出后重跑」；
+- 切点优先对齐换行（±200 字符内），不把一行日志/一行代码劈成两半；
+- 切点避开 UTF-16 代理对，不会切出半个 emoji（旧实现会在边界产出 lone surrogate）；
+- 极小预算（<400）退回纯头部，保证标记本身放得下；
+- 可观测：`globalThis.__piToolBudgetV45Stat = {calls, charsIn, charsKept, dropped, lastLimit, lastIn, lastOmitted}`。
+
+标记 `__piToolBudgetV45`，补丁 `scripts/patch_tool_budget_v45.py`（4 锚点 + 幂等）；
+产物 `public/assets/index-10b4d2a6ac.js`，`public/index.html` 已切换引用。
+
+**回测**（`tests/tool_budget_backtest.py`，真实产物 × 双产物对照，**20/20**）：
+
+- S1/S2 静态门禁：新产物四处 head-only 调用点清零；基线仍是四处 head-only（负对照）。
+- B1 负对照：基线在同一输入上丢尾部（投影 5,015 字符、无 `test_window_reset`）。
+- E1/E1b 端到端：真实 `transformContext` 投影 ≤ 5000 且尾部断言逐字保留、开头仍在。
+- H2 保真不变量（独立 oracle）：`out[:H] == 原文[:H]`、`out[-T:] == 原文[-T:]`、
+  `H + O + T == 原文长度`，标记里的数字不许编。
+- E2 零回归：未超预算（2150 / 恰好 5000 / 4999）双产物投影**逐字节一致**。
+- E3 多 text 块各自投影；E4 空文本 / 无 toolResult / `content` 为字符串时双产物行为完全一致
+  （不引入崩溃）；E5 CRLF；H1 预算扫描 {200,500,1200,5000,60000} 恒 ≤ limit。
+- H3 未超限零改动；H4 基线切出半个 emoji（`loneSurrogate=true`）、新产物没有；
+  H5 切点落在整行边界；H6 极小预算回退；H7 统计累计；H8 1MB 输入 8ms（回归护栏）。
+
+**真实端点**（`tests/live_tool_budget_v45.py`，4 请求串行，需 `MOX_API_KEY` 环境变量）：
+A1 基线问尾部 → 答不出；A2 v45 同一问题 → 答出用例名与 `42 / 41`；A3/A4 双方都答对首行。
+
+**回归**（新产物）：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、cache 通过、multisession-ui 23/23、catalog 通过、
+todo 通过、proxy-timeout 通过、stream-idle 26/26、read-paging 通过（体积预算 906,000 → 912,000）、
+edit 通过、offline_edit 通过、grep 72/72、usage-ledger 23/23、budget-guard 21/21、
+budget-ledger 20/20、session-accounting 22/22、compaction v43 20/20、compaction v44 22/22。
+
+**回滚**：`git revert <commit>`；只新增一个产物 + 一处 `index.html` 引用 + 一个 helper，
+未改依赖 / Worker / 服务端 / 协议。
+
+---
+
+## v46 · 出站工具消息配对修复（悬空 tool_call 不再把会话卡死）
+
+**问题**：`ss()` 是唯一的线上 payload 构造点（主对话 / 压缩摘要 / 连通性探针 /
+工具支持探针 / 标题生成全部经过它），它把内核消息直接摊平，**不校验
+`tool_calls` ↔ `tool` 的配对**。内核真实会产生三类不配对历史，同一端点分别 400，
+而且**永久性**——历史已在会话里，用户之后每次提问都失败：
+
+| 形态 | 来源（内核真实路径） | 端点响应（deepseek-flash 实测） |
+|---|---|---|
+| `assistant(tool_calls c1,c2,c3)` 只有 c1 结果 | `Om()`/`Lm()` 里 `if (i?.aborted) break;`：用户点「停止」时批次正在执行；子代理/长程任务固定 `sequential` | 400 `An assistant message with 'tool_calls' must be followed by tool messages …` |
+| `assistant(tool_calls)` 后直接 `user`（零结果） | 流式在吐出 toolCall 块之后 `error/aborted`：`Pm()` 把该消息推进 messages，`Gl()` 见 `stopReason=error/aborted` 立即 return | 400 同上 |
+| 孤立 / 重复的 `toolResult` | 压缩投影 `sc()` 切头、会话导入、分支切换、重复落盘 | 400 `Messages with role 'tool' must be a response to a preceding message with 'tool_calls'` |
+
+**改法**（一个函数、一个调用点，出站边界统一兜底，不持久化）：
+`ss()` 入口调用 `__piToolPairV46(messages)`：
+缺失结果的 `toolCall` 补一条 `isError` 合成结果（如实写明「未执行/被中止」，不伪造输出）；
+孤立/重复的 `toolResult` 降级成 `user` 文本（内容逐字保留）；
+**合法会话逐字节零改动**（返回同一批对象，不 clone、不重排）；
+统计落 `globalThis.__piToolPairV46Stat = {runs, synthesized, orphaned, duplicated}`。
+
+标记 `__piToolPairV46`，补丁 `scripts/patch_tool_pair_v46.py`（单锚点 + 幂等）；
+产物 `public/assets/index-69e5b409b3.js`（911,941B），`public/index.html` 已切换引用。
+
+**回测**（`tests/tool_pair_backtest.py`，真实产物 × 双产物对照，**61/61**）：
+S1 静态门禁；B1–B5 基线在四类形态上产出非法 payload（负对照）；E1/E1b/E1c 零结果与部分结果
+补齐且紧跟 assistant、文案如实；E2 真实 `$m()` + sequential 中止（只回 1 条结果）→ 出站补到 3 条；
+E3/E4 孤立与重复降级且内容不丢；E5 合法历史 payload 与基线**逐字节一致**（含 prompt 协议、
+anthropic 格式）；E6 幂等；E7 出站修复不改 `state.messages`；E8–E10 交错多块顺序；
+E11 缺 `toolCallId`；E12/E13 prompt 协议与 anthropic 一一对应；E14 边界；E15 2000 条 < 150ms。
+
+**真实端点**（`tests/live_tool_pair_v46.py`，10 请求串行，需 `MOX_API_KEY`）：**16/16**
+——基线 L1/L2/L3/L4 全部 400，v46 同一历史全部 200；L1 的回答如实说明 b/c「未成功读取」
+且不编造 `BETA/GAMMA`；合法历史对照双方 200 且三份内容齐全。
+
+**回归**（新产物）：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、cache 通过、multisession-ui 23/23、catalog 通过、
+todo 通过、proxy-timeout 通过、stream-idle 26/26、read-paging 45/45（体积预算 912,000→916,000）、
+edit 通过、offline_edit 通过、grep 通过、usage-ledger 通过、budget-guard 通过、
+budget-ledger 通过、session-accounting 通过、compaction v43/v44 通过、deploy 45/45、
+`wrangler deploy --dry-run` 通过、真实端点场景矩阵 15/15。
+
+**回滚**：`git revert <commit>`；只新增一个产物 + 一处 `index.html` 引用 + 一个 helper，
+未改依赖 / Worker / 服务端 / 协议 / 会话存储格式。
+
+## v48 · Pyodide 沙箱预热失效 + 阶段化超时（issue #14 P0）
+
+**问题**（issue #14，真实用户 `matplotlib` 任务反复失败）：执行超时把沙箱 kill 之后，
+`Nn()` 只清 `Mn/Jt`，**没有让预热状态失效**——`__piWarmState` 仍是 `"ready"`，
+所以下一次重试的 `__piWarmup()` 直接 `resolve(true)` 不发 `pi-warmup`，新 iframe 从零冷启动，
+再次撞同一个 30s 预算 →「越重试越慢，永远失败」。同时超时不区分阶段：Pyodide 还在
+`boot`（WASM 编译阻塞消息循环）或 `packages`（下载安装依赖）时同样被 `Nn()` 销毁，
+已加载的运行时白丢；软超时保留沙箱后第一次重试又必然撞「沙箱忙」，旧逻辑无条件销毁，
+再次白丢。旧文案「沙箱已终止；请检查代码或加大 timeout 参数」还会把模型引向错误动作
+（真实端点实测：模型建议「把 timeout 加到 120 秒」）。
+
+**改法**：
+预热状态与 iframe 身份绑定（`__piWarmWin` + 代际守卫 `__piWarmGen`），`Nn()` 调 `__piWarmInvalidate()`；
+`da()` 接收 `phaseRef` 并识别 `pi-phase`，`boot`/`packages` 阶段超时**保留沙箱**并带
+`softTimeout/phase`，`execute` 超时文案与语义**逐字不变**；沙箱级软超时计数 `__piSoftCount`
+跨调用累加，连续第二次才 kill 兜底；「沙箱忙」按阶段决策（仍在加载且未超 120s 预算 → 保留并如实告知，
+已在 execute / 阶段未知 / 超预算 → 销毁陈旧沙箱）；阶段跟踪改为常驻监听 `__piPhaseOnMsg`
+（软超时后本次调用的监听已移除，但沙箱仍在推进）。`/sandbox` 页面在 `boot` / `packages` /
+`execute` 三个边界 post `pi-phase`。
+
+标记 `__piWarmGen` / `__piPhaseOnMsg`，补丁 `scripts/patch_py_warm_v48.py`（产物 5 锚点 +
+页面 3 锚点，幂等）；产物 `public/assets/index-96f833cf00.js`（921,912B，+5,407B），
+`public/index.html` 已切换引用。
+
+**回测**（`tests/py_warm_backtest.py`，真实产物 × 双产物对照，**38/38**）：
+S1–S11 静态门禁；B1–B3 基线负对照（kill 后仍 `ready` / 重试不预热且再冷启动 / 旧 iframe 覆盖新 `ready`）；
+E1–E10 行为（execute 超时零回归、kill 后重试重新预热无冷启动、boot 超时保留沙箱并同一 iframe 成功、
+packages 撞忙保留且文案如实、execute 撞忙才销毁、连续第二次软超时兜底、成功清零、代际守卫、
+`pi-progress` 不提前结束、JS 路径零回归、真实 `ig()` 把软超时错误回传模型）。
+
+**真实端点**（`tests/live_py_warm_v48.py` 2 请求 + `tests/live_matrix_v36.py` 15 请求，需 `MOX_API_KEY`）：
+**2/2 + 15/15** —— 旧文案让模型建议「加大 timeout」（错误动作），新文案让模型回答
+「先等几秒再重试，代码不用改，重试会复用已加载的运行时」。
+
+**回归**（新产物）：hook 14/14、ext 11/11、delivery 10/10、longtask 7/7、compact 21/21、
+multisession 15/15、subagent 21/21、cache 通过、multisession-ui 23/23、catalog 通过、
+todo 通过、proxy-timeout 通过、stream-idle 26/26、read-paging 45/45（体积预算 921,000→926,000）、
+edit 75/75、offline_edit 通过、grep 72/72、usage-ledger 23/23、budget-guard 21/21、
+budget-ledger 20/20、session-accounting 22/22、tool-budget 20/20、tool-pair 61/61、fs-lock 38/38、
+compaction v43 20/20 · v44 22/22、deploy 45/45、`node --check` 通过、真实端点场景矩阵 15/15。
+
+**回滚**：`git revert <commit>`；只新增一个产物 + 一处 `index.html` 引用 + 预热/超时 helper，
+`/sandbox` 页面仅新增 `pi-phase` post（下游无消费者时不产生行为变化），未改依赖 / Worker /
+服务端 / 协议 / 会话存储格式。
+
+详见 `reports/py-warm-v48/README.md`（含真实短板证据、未验证项与 7 条待决策问题）。

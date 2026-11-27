@@ -1,0 +1,79 @@
+{
+  "summary": {
+    "passed": 14,
+    "failed": 0,
+    "total": 14
+  },
+  "cases": [
+    {
+      "name": "tool_round_skip",
+      "ok": true,
+      "detail": "[PASS] tool_round_skip: action=None(exp None), msgs_delta=0(exp 0)"
+    },
+    {
+      "name": "all_done_no_expect",
+      "ok": true,
+      "detail": "[PASS] all_done_no_expect: action=None(exp None), msgs_delta=0(exp 0)"
+    },
+    {
+      "name": "undone_continue",
+      "ok": true,
+      "detail": "[PASS] undone_continue: action=continue(exp continue), msgs_delta=1(exp 1)"
+    },
+    {
+      "name": "evidence_hit",
+      "ok": true,
+      "detail": "[PASS] evidence_hit: action=None(exp None), msgs_delta=0(exp 0)"
+    },
+    {
+      "name": "evidence_missing",
+      "ok": true,
+      "detail": "[PASS] evidence_missing: action=continue(exp continue), msgs_delta=1(exp 1)"
+    },
+    {
+      "name": "retry_circuit_break",
+      "ok": true,
+      "detail": "[PASS] retry_circuit_break: action=None(exp None), msgs_delta=0(exp 0)"
+    },
+    {
+      "name": "counter_increment",
+      "ok": true,
+      "detail": "[PASS] counter_increment: action=None(exp None), msgs_delta=0(exp 0), evidenceChecks=1"
+    },
+    {
+      "name": "empty_todo",
+      "ok": true,
+      "detail": "[PASS] empty_todo: action=None(exp None), msgs_delta=0(exp 0)"
+    },
+    {
+      "name": "string_content_evidence",
+      "ok": true,
+      "detail": "[PASS] string_content_evidence: action=None(exp None), msgs_delta=0(exp 0)"
+    },
+    {
+      "name": "static::handler 唯一",
+      "ok": true,
+      "detail": "handler 唯一"
+    },
+    {
+      "name": "static::USE 注册表完整",
+      "ok": true,
+      "detail": "USE 注册表完整"
+    },
+    {
+      "name": "static::内核循环未改",
+      "ok": true,
+      "detail": "内核循环未改"
+    },
+    {
+      "name": "static::零扩展快返回锚点",
+      "ok": true,
+      "detail": "零扩展快返回锚点"
+    },
+    {
+      "name": "static::chain original 优先",
+      "ok": true,
+      "detail": "chain original 优先"
+    }
+  ]
+}

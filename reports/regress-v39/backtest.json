@@ -1,0 +1,48 @@
+{
+  "meta": {
+    "base": "http://127.0.0.1:8787",
+    "mode": "local",
+    "seed": 20261115,
+    "events": 400,
+    "days": 7,
+    "started": "2026-11-18T00:08:00.757000+00:00"
+  },
+  "summary": {
+    "total": 6,
+    "passed": 0,
+    "failed": 6,
+    "pass_rate": 0.0
+  },
+  "checks": [
+    {
+      "name": "health 200 且 D1 可用",
+      "ok": false,
+      "detail": "status=404 rows=None"
+    },
+    {
+      "name": "health 反映查询密钥开关",
+      "ok": false,
+      "detail": "query_key_required=None"
+    },
+    {
+      "name": "查询接口无 key 时拒绝",
+      "ok": false,
+      "detail": "status=404"
+    },
+    {
+      "name": "本地 D1 清空（仅 local 模式）",
+      "ok": false,
+      "detail": "[Errno 2] No such file or directory: '/workspace'"
+    },
+    {
+      "name": "回放批次全部被接受",
+      "ok": false,
+      "detail": "batches=0 written=0"
+    },
+    {
+      "name": "查询接口可分页取回全部历史事件",
+      "ok": false,
+      "detail": "count=404 expected=400 total={\"success\":false,\"message\":\"not found\"}"
+    }
+  ]
+}

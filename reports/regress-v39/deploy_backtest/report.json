@@ -1,0 +1,474 @@
+{
+  "summary": {
+    "passed": 45,
+    "total": 45,
+    "js": "index-481e4c4e49.js",
+    "worker": "index.js",
+    "js_sha256": "481e4c4e49c9475eab623b600aadd883d832dabc663ecafb0407095ce7271c15",
+    "worker_sha256": "a0420bbfeaedbf98e458192670ef3f6bc6208ffff0dcd9b19eb600018f72f285"
+  },
+  "integrity": {
+    "v25::无容器弹窗跳转": true,
+    "v25::隐藏 iframe 桥": true,
+    "v25::桥用 iframe.contentWindow": true,
+    "v26::内联对话流": true,
+    "v26::抗重渲染": true,
+    "v26::默认内联非全屏": true,
+    "v25::预览小窗": true,
+    "v25::按钮精简_放大": true,
+    "v25::按钮精简_关闭": true,
+    "v25::配色随主题": true,
+    "worker::主页面 credentialless": true,
+    "bundle::deploy 工具唯一": true,
+    "bundle::白名单#1": true,
+    "bundle::白名单#2": true,
+    "bundle::白名单#3": true,
+    "bundle::白名单#4": true,
+    "bundle::宿主桥唯一": true,
+    "bundle::部署预览面板": true,
+    "bundle::面板 open": true,
+    "bundle::面板 ready": true,
+    "bundle::面板 error": true,
+    "bundle::提示词已更新": true,
+    "worker::CSP 放行 webcontainer": true,
+    "worker::serve 唯一": true,
+    "worker::serve 消息接线": true,
+    "worker::stop 消息接线": true,
+    "worker::serve 导出": true,
+    "worker::部署舞台": true,
+    "worker::预览 iframe": true,
+    "worker::成功切换到预览": true,
+    "worker::失败展示错误": true
+  },
+  "tool_cases": [
+    {
+      "name": "missing_package",
+      "pass": true,
+      "got": {
+        "name": "missing_package",
+        "isError": true,
+        "text": "错误：未找到 /workspace/package.json，无法部署",
+        "previewUrl": null,
+        "installCalls": 0,
+        "deployCalls": 0,
+        "seCalls": 0,
+        "installCmd": null,
+        "deployCmd": null,
+        "mountedPaths": [],
+        "seIframe": false,
+        "panelActions": [
+          "open",
+          "error"
+        ],
+        "panelReadyUrl": null,
+        "threw": null
+      },
+      "expected": {
+        "isError": true,
+        "install": 0,
+        "deploy": 0,
+        "se": 0,
+        "url": null,
+        "mounted": [],
+        "cmd": null,
+        "panel": [
+          "open",
+          "error"
+        ],
+        "panelUrl": null
+      }
+    },
+    {
+      "name": "install_fail",
+      "pass": true,
+      "got": {
+        "name": "install_fail",
+        "isError": true,
+        "text": "错误：依赖安装失败：E404 package not found\n",
+        "previewUrl": null,
+        "installCalls": 1,
+        "deployCalls": 0,
+        "seCalls": 0,
+        "installCmd": [
+          "npm",
+          "install"
+        ],
+        "deployCmd": null,
+        "mountedPaths": [],
+        "seIframe": false,
+        "panelActions": [
+          "open",
+          "error"
+        ],
+        "panelReadyUrl": null,
+        "threw": null
+      },
+      "expected": {
+        "isError": true,
+        "install": 1,
+        "deploy": 0,
+        "se": 0,
+        "url": null,
+        "mounted": [],
+        "cmd": null,
+        "panel": [
+          "open",
+          "error"
+        ],
+        "panelUrl": null
+      }
+    },
+    {
+      "name": "success_default",
+      "pass": true,
+      "got": {
+        "name": "success_default",
+        "isError": false,
+        "text": "已启动 WebContainer 预览：https://abc.webcontainer.io（端口 5173）",
+        "previewUrl": "https://abc.webcontainer.io",
+        "installCalls": 1,
+        "deployCalls": 1,
+        "seCalls": 0,
+        "installCmd": [
+          "npm",
+          "install"
+        ],
+        "deployCmd": [
+          "npm",
+          "run",
+          "dev"
+        ],
+        "mountedPaths": [
+          "/workspace/package.json",
+          "/workspace/src/a.js"
+        ],
+        "seIframe": false,
+        "panelActions": [
+          "open",
+          "ready"
+        ],
+        "panelReadyUrl": "https://abc.webcontainer.io",
+        "threw": null
+      },
+      "expected": {
+        "isError": false,
+        "install": 1,
+        "deploy": 1,
+        "se": 0,
+        "url": "https://abc.webcontainer.io",
+        "mounted": [
+          "/workspace/package.json",
+          "/workspace/src/a.js"
+        ],
+        "cmd": [
+          "npm",
+          "run",
+          "dev"
+        ],
+        "panel": [
+          "open",
+          "ready"
+        ],
+        "panelUrl": "https://abc.webcontainer.io"
+      }
+    },
+    {
+      "name": "install_false",
+      "pass": true,
+      "got": {
+        "name": "install_false",
+        "isError": false,
+        "text": "已启动 WebContainer 预览：https://abc.webcontainer.io（端口 5173）",
+        "previewUrl": "https://abc.webcontainer.io",
+        "installCalls": 0,
+        "deployCalls": 1,
+        "seCalls": 0,
+        "installCmd": null,
+        "deployCmd": [
+          "npm",
+          "run",
+          "dev"
+        ],
+        "mountedPaths": [
+          "/workspace/package.json",
+          "/workspace/src/a.js"
+        ],
+        "seIframe": false,
+        "panelActions": [
+          "open",
+          "ready"
+        ],
+        "panelReadyUrl": "https://abc.webcontainer.io",
+        "threw": null
+      },
+      "expected": {
+        "isError": false,
+        "install": 0,
+        "deploy": 1,
+        "se": 0,
+        "url": "https://abc.webcontainer.io",
+        "mounted": [
+          "/workspace/package.json",
+          "/workspace/src/a.js"
+        ],
+        "cmd": [
+          "npm",
+          "run",
+          "dev"
+        ],
+        "panel": [
+          "open",
+          "ready"
+        ],
+        "panelUrl": "https://abc.webcontainer.io"
+      }
+    },
+    {
+      "name": "custom_command",
+      "pass": true,
+      "got": {
+        "name": "custom_command",
+        "isError": false,
+        "text": "已启动 WebContainer 预览：https://abc.webcontainer.io（端口 3000）",
+        "previewUrl": "https://abc.webcontainer.io",
+        "installCalls": 0,
+        "deployCalls": 1,
+        "seCalls": 0,
+        "installCmd": null,
+        "deployCmd": [
+          "pnpm",
+          "dev"
+        ],
+        "mountedPaths": [
+          "/workspace/package.json",
+          "/workspace/src/a.js"
+        ],
+        "seIframe": false,
+        "panelActions": [
+          "open",
+          "ready"
+        ],
+        "panelReadyUrl": "https://abc.webcontainer.io",
+        "threw": null
+      },
+      "expected": {
+        "isError": false,
+        "install": 0,
+        "deploy": 1,
+        "se": 0,
+        "url": "https://abc.webcontainer.io",
+        "mounted": [
+          "/workspace/package.json",
+          "/workspace/src/a.js"
+        ],
+        "cmd": [
+          "pnpm",
+          "dev"
+        ],
+        "panel": [
+          "open",
+          "ready"
+        ],
+        "panelUrl": "https://abc.webcontainer.io"
+      }
+    },
+    {
+      "name": "deploy_no_url",
+      "pass": true,
+      "got": {
+        "name": "deploy_no_url",
+        "isError": true,
+        "text": "错误：部署失败：server did not start",
+        "previewUrl": null,
+        "installCalls": 1,
+        "deployCalls": 1,
+        "seCalls": 0,
+        "installCmd": [
+          "npm",
+          "install"
+        ],
+        "deployCmd": [
+          "npm",
+          "run",
+          "dev"
+        ],
+        "mountedPaths": [
+          "/workspace/package.json",
+          "/workspace/src/a.js"
+        ],
+        "seIframe": false,
+        "panelActions": [
+          "open",
+          "error"
+        ],
+        "panelReadyUrl": null,
+        "threw": null
+      },
+      "expected": {
+        "isError": true,
+        "install": 1,
+        "deploy": 1,
+        "se": 0,
+        "url": null,
+        "mounted": [
+          "/workspace/package.json",
+          "/workspace/src/a.js"
+        ],
+        "cmd": [
+          "npm",
+          "run",
+          "dev"
+        ],
+        "panel": [
+          "open",
+          "error"
+        ],
+        "panelUrl": null
+      }
+    }
+  ],
+  "serve_cases": [
+    {
+      "name": "server_ready",
+      "pass": true,
+      "got": {
+        "name": "server_ready",
+        "url": "https://abc.webcontainer.io",
+        "error": null,
+        "type": "pi-container-server",
+        "mountFiles": 1,
+        "spawnCmd": [
+          "npm",
+          "run",
+          "dev"
+        ],
+        "serverMsg": true,
+        "stageMode": "ready",
+        "stageUrl": "https://abc.webcontainer.io",
+        "logCollected": true,
+        "tokensAllMatch": true
+      }
+    },
+    {
+      "name": "boot_error",
+      "pass": true,
+      "got": {
+        "name": "boot_error",
+        "url": null,
+        "error": "boot fail",
+        "type": "pi-container-server",
+        "mountFiles": null,
+        "spawnCmd": null,
+        "serverMsg": true,
+        "stageMode": "error",
+        "stageUrl": "boot fail",
+        "logCollected": false,
+        "tokensAllMatch": true
+      }
+    },
+    {
+      "name": "spawn_error",
+      "pass": true,
+      "got": {
+        "name": "spawn_error",
+        "url": null,
+        "error": "spawn fail",
+        "type": "pi-container-server",
+        "mountFiles": 0,
+        "spawnCmd": null,
+        "serverMsg": true,
+        "stageMode": "error",
+        "stageUrl": "spawn fail",
+        "logCollected": false,
+        "tokensAllMatch": true
+      }
+    },
+    {
+      "name": "timeout",
+      "pass": true,
+      "got": {
+        "name": "timeout",
+        "url": null,
+        "error": "server-ready timeout",
+        "type": "pi-container-server",
+        "mountFiles": 0,
+        "spawnCmd": [
+          "npm",
+          "run",
+          "dev"
+        ],
+        "serverMsg": true,
+        "stageMode": "error",
+        "stageUrl": "server-ready timeout",
+        "logCollected": true,
+        "tokensAllMatch": true
+      }
+    }
+  ],
+  "bridge_cases": [
+    {
+      "name": "run_ok",
+      "pass": true,
+      "got": {
+        "name": "run_ok",
+        "frameCreated": true,
+        "frameSrc": "/container?standalone=1&embed=1",
+        "coiAllow": "cross-origin-isolated",
+        "postCount": 1,
+        "postKind": "run",
+        "postTokenMatch": true,
+        "resolvedUrl": "https://abc.webcontainer.io",
+        "resolvedError": null,
+        "listenersCleared": true
+      }
+    },
+    {
+      "name": "run_wrong_source",
+      "pass": true,
+      "got": {
+        "name": "run_wrong_source",
+        "frameCreated": true,
+        "frameSrc": "/container?standalone=1&embed=1",
+        "coiAllow": "cross-origin-isolated",
+        "postCount": 1,
+        "postKind": "run",
+        "postTokenMatch": true,
+        "resolvedUrl": null,
+        "resolvedError": "WebContainer 运行超时（180s）",
+        "listenersCleared": true
+      }
+    },
+    {
+      "name": "deploy_ok",
+      "pass": true,
+      "got": {
+        "name": "deploy_ok",
+        "frameCreated": true,
+        "frameSrc": "/container?standalone=1&embed=1",
+        "coiAllow": "cross-origin-isolated",
+        "postCount": 1,
+        "postKind": "serve",
+        "postTokenMatch": true,
+        "resolvedUrl": "https://abc.webcontainer.io",
+        "resolvedError": null,
+        "listenersCleared": true
+      }
+    },
+    {
+      "name": "deploy_no_reply",
+      "pass": true,
+      "got": {
+        "name": "deploy_no_reply",
+        "frameCreated": true,
+        "frameSrc": "/container?standalone=1&embed=1",
+        "coiAllow": "cross-origin-isolated",
+        "postCount": 1,
+        "postKind": "serve",
+        "postTokenMatch": true,
+        "resolvedUrl": null,
+        "resolvedError": "WebContainer 部署超时（180s）",
+        "listenersCleared": true
+      }
+    }
+  ]
+}

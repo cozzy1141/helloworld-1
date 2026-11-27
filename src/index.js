@@ -315,6 +315,7 @@ var SANDBOX_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>one 
           return;
         }
       }
+      if (d.language !== 'python') post({ type: 'pi-phase', token: d.token, phase: 'execute' });
       var task = (d.language === 'python') ? runPython(d) : runJs(d);
       task.then(function (r) {
         busy = false;
@@ -563,6 +564,8 @@ var SANDBOX_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>one 
   }
 
   function runPython(d) {
+    // v48: 分阶段上报，宿主据此区分「运行时加载 / 依赖安装 / 用户代码」超时
+    if (!pyodide) post({ type: 'pi-phase', token: d.token, phase: 'boot' });
     return ensurePyodide(d.token).then(function (py) {
       var logs = [];
       syncFsToPyodide(py);
@@ -571,12 +574,16 @@ var SANDBOX_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>one 
       py.setStderr({ batched: function (s) { if (s) logs.push(s); } });
       return Promise.resolve()
         .then(function () {
+          post({ type: 'pi-phase', token: d.token, phase: 'packages' });
           return py.loadPackagesFromImports(d.code, {
             messageCallback: function (msg) { progress(d.token, String(msg)); },
             errorCallback: function () {}
           });
         })
-        .then(function () { return py.runPythonAsync(d.code); })
+        .then(function () {
+          post({ type: 'pi-phase', token: d.token, phase: 'execute' });
+          return py.runPythonAsync(d.code);
+        })
         .then(function (result) { if (result !== undefined && result !== null) logs.push(String(result)); })
         .catch(function (e) {
           var msg = String(e && e.message || e);
@@ -648,6 +655,18 @@ __name(forwardableHeaders, "forwardableHeaders");
 __name2(forwardableHeaders, "forwardableHeaders");
 __name22(forwardableHeaders, "forwardableHeaders");
 var MAX_PROXY_BODY = 2e6;
+// v29: /api/proxy 首字节超时。模型请求也走这里，只限制「发出请求 → 收到响应头」
+// 的阶段；拿到响应头后立即清除计时器，流式输出不受影响（避免长回答被腰斩）。
+// 0 / 非法值回落到默认值；下限 1s 防止误配成 1ms 直接全站 504。
+var PROXY_TTFB_TIMEOUT_DEFAULT = 30000;
+function proxyTtfbTimeoutMs(env) {
+  var raw = Number(env && env.PROXY_TTFB_TIMEOUT_MS);
+  if (!Number.isFinite(raw) || raw <= 0) return PROXY_TTFB_TIMEOUT_DEFAULT;
+  return Math.min(Math.max(Math.floor(raw), 1000), 120000);
+}
+__name(proxyTtfbTimeoutMs, "proxyTtfbTimeoutMs");
+__name2(proxyTtfbTimeoutMs, "proxyTtfbTimeoutMs");
+__name22(proxyTtfbTimeoutMs, "proxyTtfbTimeoutMs");
 async function handleProxy(request, env, logger) {
   const __t0 = Date.now();
   const __sp = logger.child("proxy");
@@ -684,17 +703,52 @@ async function handleProxy(request, env, logger) {
   const headers = new Headers();
   for (const [k, v] of Object.entries(payload.headers || {})) headers.set(k, String(v));
   if (method === "POST" && !headers.has("content-type")) headers.set("content-type", "application/json");
+  let timedOut = false;
   try {
-    const upstream = await fetch(target.toString(), {
-      method,
-      headers,
-      body: method === "POST" ? JSON.stringify(payload.body) : void 0
-    });
+    // 客户端断连（用户点“停止”/关页）时 request.signal 会 abort；把它桥接到上游，
+    // 避免浏览器已放弃、Worker 还在等一个没人要的响应。
+    const ctl = new AbortController();
+    const reqSignal = request.signal;
+    const onClientAbort = () => {
+      try { ctl.abort(reqSignal && reqSignal.reason); } catch { ctl.abort(); }
+    };
+    if (reqSignal) {
+      if (reqSignal.aborted) onClientAbort();
+      else if (reqSignal.addEventListener) reqSignal.addEventListener("abort", onClientAbort, { once: true });
+    }
+    const ttfbMs = proxyTtfbTimeoutMs(env);
+    const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, ttfbMs);
+    let upstream;
+    try {
+      upstream = await fetch(target.toString(), {
+        method,
+        headers,
+        body: method === "POST" ? JSON.stringify(payload.body) : void 0,
+        signal: ctl.signal
+      });
+    } finally {
+      // 只覆盖 TTFB：响应头一到就停表，后续 body 流式传输不设墙钟上限。
+      clearTimeout(timer);
+      if (reqSignal && reqSignal.removeEventListener) reqSignal.removeEventListener("abort", onClientAbort);
+    }
     logger.info("proxy", "upstream response", { upstream: safeUrl(target.toString()), status: upstream.status }, { spanId: __sp.spanId, parentSpanId: __sp.parentSpanId, status: upstream.status, durMs: Date.now() - __t0 });
     return new Response(upstream.body, { status: upstream.status, headers: forwardableHeaders(upstream) });
   } catch (e) {
-    logger.error("proxy", "upstream fetch failed", { reason: String(e?.message || e) }, { spanId: __sp.spanId, parentSpanId: __sp.parentSpanId, status: 502, durMs: Date.now() - __t0, force: true });
-    return jsonReply({ error: { message: `upstream fetch failed: ${e?.message || e}` } }, 502);
+    const clientAborted = !!(request.signal && request.signal.aborted);
+    const ttfbMs = proxyTtfbTimeoutMs(env);
+    const status = clientAborted ? 499 : timedOut ? 504 : 502;
+    const message = clientAborted
+      ? "client closed request"
+      : timedOut
+        ? `upstream timeout after ${ttfbMs}ms`
+        : `upstream fetch failed: ${e?.message || e}`;
+    const attrs = { reason: String(e?.message || e), timeout_ms: ttfbMs };
+    if (clientAborted || timedOut) {
+      logger.warn("proxy", timedOut ? "upstream ttfb timeout" : "client aborted", attrs, { spanId: __sp.spanId, parentSpanId: __sp.parentSpanId, status, durMs: Date.now() - __t0, force: true });
+    } else {
+      logger.error("proxy", "upstream fetch failed", attrs, { spanId: __sp.spanId, parentSpanId: __sp.parentSpanId, status, durMs: Date.now() - __t0, force: true });
+    }
+    return jsonReply({ error: { message } }, status);
   }
 }
 __name(handleProxy, "handleProxy");

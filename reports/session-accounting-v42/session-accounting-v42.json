@@ -1,0 +1,117 @@
+{
+  "v42": {
+    "results": [
+      {
+        "name": "S1 sid 解析 helper",
+        "pass": true,
+        "detail": ""
+      },
+      {
+        "name": "S2 Key 接受显式 sid",
+        "pass": true,
+        "detail": ""
+      },
+      {
+        "name": "S3 settle 用配置 sid",
+        "pass": true,
+        "detail": ""
+      },
+      {
+        "name": "S4 guard 用配置 sid",
+        "pass": true,
+        "detail": ""
+      },
+      {
+        "name": "S5 Eg 创建时固定 sid",
+        "pass": true,
+        "detail": ""
+      },
+      {
+        "name": "S6 压缩继承会话",
+        "pass": true,
+        "detail": ""
+      },
+      {
+        "name": "S7 子代理继承父会话",
+        "pass": true,
+        "detail": ""
+      },
+      {
+        "name": "S8 UI label 指定会话",
+        "pass": true,
+        "detail": ""
+      },
+      {
+        "name": "S9 v42 标记",
+        "pass": true,
+        "detail": ""
+      },
+      {
+        "name": "T1a A 只记自己的用量",
+        "pass": true,
+        "detail": "{\"ra\":{\"sid\":\"session-A\",\"billed\":110,\"stop\":\"stop\",\"err\":\"\"},\"bookA\":{\"billed\":110,\"cost\":0,\"costKnown\":false,\"requests\":1}}"
+      },
+      {
+        "name": "T1b B 只记自己的用量",
+        "pass": true,
+        "detail": "{\"rb\":{\"sid\":\"session-B\",\"billed\":220,\"stop\":\"stop\",\"err\":\"\"},\"bookB\":{\"billed\":220,\"cost\":0,\"costKnown\":false,\"requests\":1}}"
+      },
+      {
+        "name": "T1c 第三方会话不被串账",
+        "pass": true,
+        "detail": "{\"bookC\":{\"billed\":0,\"cost\":0,\"costKnown\":true,\"requests\":0}}"
+      },
+      {
+        "name": "T1d 总账 = 两会话之和",
+        "pass": true,
+        "detail": "{\"a\":110,\"b\":220,\"ra\":110,\"rb\":220}"
+      },
+      {
+        "name": "T2 5 会话并发各自成桶",
+        "pass": true,
+        "detail": "{\"rs\":[{\"sid\":\"m1\",\"billed\":11,\"stop\":\"stop\",\"err\":\"\"},{\"sid\":\"m2\",\"billed\":22,\"stop\":\"stop\",\"err\":\"\"},{\"sid\":\"m3\",\"billed\":33,\"stop\":\"stop\",\"err\":\"\"},{\"sid\":\"m4\",\"billed\":44,\"stop\":\"stop\",\"err\":\"\"},{\"sid\":\"m5\",\"billed\":55,\"stop\":\"stop\",\"err\":\"\"}],\"books\":[{\"billed\":11,\"cost\":0,\"costKnown\":false,\"requests\":1},{\"billed\":22,\"cost\":0,\"costKnown\":false,\"requests\":1},{\"billed\":33,\"cost\":0,\"costKnown\":false,\"requests\":1},{\"billed\":44,\"cost\":0,\"costKnown\":false,\"requests\":1},{\"billed\":55,\"cost\":0,\"costKnown\":false,\"requests\":1}]}"
+      },
+      {
+        "name": "T3a 未超会话放行",
+        "pass": true,
+        "detail": "{\"gA\":{\"ok\":true,\"maxTokens\":74,\"capped\":true,\"used\":110,\"usedCost\":0,\"limit\":219,\"limitCost\":0}}"
+      },
+      {
+        "name": "T3b 超限会话拦截且只算自己",
+        "pass": true,
+        "detail": "{\"gB\":{\"ok\":false,\"message\":\"预算护栏已拦截本次请求：token 预算已用尽（已用 220 / 上限 219，本次预计输入 35）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\",\"used\":220,\"usedCost\":0,\"limit\":219,\"limitCost\":0,\"maxTokens\":128,\"tokenOver\":true,\"costOver\":false}}"
+      },
+      {
+        "name": "T4 显式空 sid 落 default 桶",
+        "pass": true,
+        "detail": "{\"d\":10,\"x\":0}"
+      },
+      {
+        "name": "T5 重试后仅记成功请求且归属发起会话",
+        "pass": true,
+        "detail": "{\"rr\":{\"sid\":\"retry-A\",\"billed\":44,\"stop\":\"stop\",\"err\":\"\"},\"br\":{\"billed\":44,\"cost\":0,\"costKnown\":false,\"requests\":1}}"
+      },
+      {
+        "name": "T6 压缩请求归属传入会话",
+        "pass": true,
+        "detail": "{\"sum\":\"摘要内容\",\"a\":{\"billed\":165,\"cost\":0,\"costKnown\":false,\"requests\":2},\"b\":{\"billed\":220,\"cost\":0,\"costKnown\":false,\"requests\":1}}"
+      },
+      {
+        "name": "T7 子代理用量归属父会话",
+        "pass": true,
+        "detail": "{\"sub\":{\"subagent\":{\"task\":\"子代理任务：读取并总结\",\"turns\":1,\"toolCalls\":0,\"transcriptChars\":28,\"summaryChars\":4,\"compact\":\"skipped\",\"elapsedMs\":24,\"error\":\"\",\"timedOut\":false}},\"a\":{\"billed\":33,\"cost\":0,\"costKnown\":false,\"requests\":1},\"b\":{\"billed\":0,\"cost\":0,\"costKnown\":true,\"requests\":0}}"
+      },
+      {
+        "name": "T8a label A 只显示 A",
+        "pass": true,
+        "detail": "{\"text\":\" · 预算 100/150 tok\",\"line\":\"预算：token 100 / 150（67%）\",\"over\":false}"
+      },
+      {
+        "name": "T8b label B 显示 B 且超限",
+        "pass": true,
+        "detail": "{\"text\":\" · 预算 200/150 tok（已用尽）\",\"line\":\"预算：token 200 / 150（133%）\",\"over\":true}"
+      }
+    ]
+  },
+  "baseline": null
+}

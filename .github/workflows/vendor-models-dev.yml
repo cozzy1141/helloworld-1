@@ -1,0 +1,50 @@
+name: models.dev catalog refresh
+
+# 每周重新抓取 https://models.dev/api.json，生成 src/providers/models.dev.json + _meta.json。
+# 只创建 PR，不部署、不动 live bundle；合并前由人工确认模型数与价格漂移。
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: models-dev-refresh
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 抓取并构建快照
+        run: node scripts/vendor-models-dev.mjs
+
+      - name: 校验快照（模型数护栏 / sha256 / 0 价占位符 / 五个 provider）
+        run: node scripts/vendor-models-dev.mjs --check
+
+      - name: 快照契约测试
+        run: node --test tests/vendor_models_dev.test.ts
+
+      - name: 打开刷新 PR
+        uses: peter-evans/create-pull-request@v6
+        with:
+          commit-message: 'chore(catalog): refresh models.dev snapshot'
+          title: 'chore(catalog): weekly models.dev refresh'
+          body: |
+            由 `.github/workflows/vendor-models-dev.yml` 每周自动生成。
+            请检查 `src/providers/models.dev.json` / `_meta.json` 的模型数、抓取日期与价格漂移，
+            合并后重新构建 bundle 生效（本流程不部署）。
+          branch: chore/models-dev-refresh
+          delete-branch: true
+          add-paths: |
+            src/providers/models.dev.json
+            src/providers/_meta.json

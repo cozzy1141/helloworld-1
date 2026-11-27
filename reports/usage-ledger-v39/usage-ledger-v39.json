@@ -1,0 +1,117 @@
+[
+  {
+    "name": "S1 标记 __piUsageLedgerV39",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "S2 终态结算挂在 finish 路径",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "S3 终态结算挂在 error 路径",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "S4 预扣统一在 Ps（Eg 不再重复）",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "S5 2xx 打 accepted 标记",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "S6 context-label 接回合/会话",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "S7 基线产物无 v39 helper（负基线）",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "T1 上游 usage 写入消息",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"text_start\",\"text_delta\",\"text_delta\",\"text_end\",\"done\"],\"usage\":{\"input\":1200,\"output\":340,\"totalTokens\":1540,\"cost\":0,\"cacheRead\":800,\"cacheWrite\":0,\"reasoning\":0,\"source\":\"upstream\",\"promptTokens\":1200,\"billedTokens\":1540,\"costKnown\":false}}"
+  },
+  {
+    "name": "T9 OpenAI 口径不重复计缓存",
+    "pass": true,
+    "detail": "{\"prompt\":1200,\"billed\":1540}"
+  },
+  {
+    "name": "T2 会话求和幂等",
+    "pass": true,
+    "detail": "{\"requests\":2,\"input\":1300,\"output\":360,\"cacheRead\":800,\"cacheWrite\":0,\"reasoning\":0,\"prompt\":1300,\"billed\":1660,\"cost\":0,\"costKnown\":false,\"estimate\":0,\"upstream\":1,\"unknown\":1}"
+  },
+  {
+    "name": "T3 回合切片=最后一条 user 之后",
+    "pass": true,
+    "detail": "{\"turn\":{\"requests\":1,\"input\":100,\"output\":20,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"prompt\":100,\"billed\":120,\"cost\":0,\"costKnown\":false,\"estimate\":0,\"upstream\":0,\"unknown\":1},\"slice\":2}"
+  },
+  {
+    "name": "T3b 多轮工具合并统计",
+    "pass": true,
+    "detail": "{\"requests\":2,\"input\":1300,\"output\":360,\"cacheRead\":800,\"cacheWrite\":0,\"reasoning\":0,\"prompt\":1300,\"billed\":1660,\"cost\":0,\"costKnown\":false,\"estimate\":0,\"upstream\":1,\"unknown\":1}"
+  },
+  {
+    "name": "T4 label 本轮/会话/title/未配置单价",
+    "pass": true,
+    "detail": "{\"text\":\" · 本轮 1.3k↑/360↓ · 会话 1.7k tok\",\"title\":\"本轮：请求 2 次 / 输入 1.3k / 输出 360 / 缓存读 800\\n会话：请求 2 次 / 输入 1.3k / 输出 360 / 缓存读 800 / 计费 token 1.7k\\n其中 1 次请求未成功，无用量可结算\\n费用：未配置单价（window.__piPricing），不显示金额\"}"
+  },
+  {
+    "name": "T4b 空输入不产出 NaN/0 token",
+    "pass": true,
+    "detail": "{\"text\":\"\",\"title\":\"\"}"
+  },
+  {
+    "name": "T5 无 usage 时按估算回填",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"text_start\",\"text_delta\",\"text_end\",\"done\"],\"usage\":{\"input\":12,\"output\":17,\"totalTokens\":29,\"cost\":0,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"source\":\"estimate\",\"promptTokens\":12,\"billedTokens\":29,\"costKnown\":false},\"text\":\"无 usage 的回答内容。\"}"
+  },
+  {
+    "name": "T6 abort → 估算回填且不伪造 upstream",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"error\"],\"usage\":{\"input\":12,\"output\":1,\"totalTokens\":13,\"cost\":0,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"source\":\"estimate\",\"promptTokens\":12,\"billedTokens\":13,\"costKnown\":false}}"
+  },
+  {
+    "name": "T7 401 → source=none 且保持 0",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"error\"],\"usage\":{\"input\":0,\"output\":0,\"totalTokens\":0,\"cost\":0,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"source\":\"none\",\"promptTokens\":0,\"billedTokens\":0,\"costKnown\":false},\"err\":\"invalid api key\"}"
+  },
+  {
+    "name": "T8 Anthropic 加回缓存读写",
+    "pass": true,
+    "detail": "{\"input\":100,\"output\":20,\"cacheRead\":900,\"cacheWrite\":50,\"reasoning\":0,\"source\":\"estimate\",\"totalTokens\":120,\"promptTokens\":1050,\"billedTokens\":1070,\"costKnown\":false,\"cost\":0}"
+  },
+  {
+    "name": "T10 分档单价计算",
+    "pass": true,
+    "detail": "{\"got\":0.00027719999999999996,\"want\":0.00027719999999999996}"
+  },
+  {
+    "name": "T11 未配置单价不显示 $0",
+    "pass": true,
+    "detail": "{\"usage\":{\"input\":10,\"output\":2,\"source\":\"estimate\",\"totalTokens\":12,\"promptTokens\":10,\"billedTokens\":12,\"costKnown\":false,\"cost\":0},\"title\":\"会话：请求 1 次 / 输入 10 / 输出 2 / 缓存读 0 / 计费 token 12\\n其中 1 次上游未回报 usage，按请求前估算结算\\n费用：未配置单价（window.__piPricing），不显示金额\"}"
+  },
+  {
+    "name": "T12 __piUsageBook 分类累计",
+    "pass": true,
+    "detail": "{\"requests\":7,\"input\":2534,\"output\":720,\"cacheRead\":2500,\"cacheWrite\":50,\"reasoning\":0,\"prompt\":3484,\"billed\":4204,\"cost\":0.00027719999999999996,\"estimate\":5,\"upstream\":1,\"unknown\":1,\"last\":{\"model\":\"deepseek-flash\",\"format\":\"openai\",\"source\":\"estimate\",\"input\":10,\"output\":2,\"prompt\":10,\"billed\":12,\"cost\":0,\"costKnown\":false,\"at\":1794962349983},\"model\":\"deepseek-flash\",\"format\":\"openai\"}"
+  },
+  {
+    "name": "T13 JSON round-trip 后 totals 不变",
+    "pass": true,
+    "detail": "{\"requests\":2,\"input\":1300,\"output\":360,\"cacheRead\":800,\"cacheWrite\":0,\"reasoning\":0,\"prompt\":1300,\"billed\":1660,\"cost\":0,\"costKnown\":false,\"estimate\":0,\"upstream\":1,\"unknown\":1}"
+  },
+  {
+    "name": "T14 结算函数可从产物导出",
+    "pass": true,
+    "detail": "exported"
+  }
+]

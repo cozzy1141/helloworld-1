@@ -1,0 +1,107 @@
+[
+  {
+    "name": "B1 默认 0 = 不限且不改 maxTokens",
+    "pass": true,
+    "detail": "{\"ok\":true,\"maxTokens\":256,\"used\":0,\"usedCost\":0,\"limit\":0,\"limitCost\":0}"
+  },
+  {
+    "name": "B1b 默认预算不改变真实请求",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"text_start\",\"text_delta\",\"text_end\",\"done\"],\"calls\":1,\"max\":256}"
+  },
+  {
+    "name": "B2 token 预算压缩输出额度",
+    "pass": true,
+    "detail": "{\"ok\":true,\"maxTokens\":43,\"capped\":true,\"used\":0,\"usedCost\":0,\"limit\":100,\"limitCost\":0}"
+  },
+  {
+    "name": "B2b 真实请求 max_tokens 被压缩且不超预算",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"text_start\",\"text_delta\",\"text_end\",\"done\"],\"calls\":1,\"max\":66,\"usage\":{\"input\":30,\"output\":40,\"totalTokens\":70,\"cost\":0,\"cacheRead\":0,\"cacheWrite\":0,\"reasoning\":0,\"source\":\"upstream\",\"promptTokens\":30,\"billedTokens\":70,\"costKnown\":false}}"
+  },
+  {
+    "name": "B3 预算不足直接拦截（helper）",
+    "pass": true,
+    "detail": "{\"ok\":false,\"message\":\"预算护栏已拦截本次请求：token 预算已用尽（已用 0 / 上限 5，本次预计输入 57）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\",\"used\":0,\"usedCost\":0,\"limit\":5,\"limitCost\":0,\"maxTokens\":256,\"tokenOver\":true,\"costOver\":false}"
+  },
+  {
+    "name": "B3b 真实请求零网络 + error 文案",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"error\"],\"calls\":0,\"err\":\"预算护栏已拦截本次请求：token 预算已用尽（已用 0 / 上限 5，本次预计输入 982）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\"}"
+  },
+  {
+    "name": "B4 历史已用尽阻断下一轮",
+    "pass": true,
+    "detail": "{\"ok\":false,\"message\":\"预算护栏已拦截本次请求：token 预算已用尽（已用 90 / 上限 100，本次预计输入 57）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\",\"used\":90,\"usedCost\":0,\"limit\":100,\"limitCost\":0,\"maxTokens\":256,\"tokenOver\":true,\"costOver\":false}"
+  },
+  {
+    "name": "B4b 真实请求零网络",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"error\"],\"calls\":0}"
+  },
+  {
+    "name": "B5 USD 预算压缩输出额度",
+    "pass": true,
+    "detail": "{\"ok\":true,\"maxTokens\":21,\"capped\":true,\"used\":0,\"usedCost\":0,\"limit\":0,\"limitCost\":0.0001}"
+  },
+  {
+    "name": "B5b 真实请求按 USD 压缩 max_tokens",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"text_start\",\"text_delta\",\"text_end\",\"done\"],\"calls\":1,\"max\":34}"
+  },
+  {
+    "name": "B6 USD 不足拦截",
+    "pass": true,
+    "detail": "{\"ok\":false,\"message\":\"预算护栏已拦截本次请求：费用预算已用尽（已用 $0.0001 / 上限 $0.0000）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\",\"used\":64,\"usedCost\":0.000098,\"limit\":0,\"limitCost\":0.000001,\"maxTokens\":256,\"tokenOver\":false,\"costOver\":true}"
+  },
+  {
+    "name": "B6b 真实请求零网络",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"error\"],\"calls\":0}"
+  },
+  {
+    "name": "B7 未配置单价不误杀",
+    "pass": true,
+    "detail": "{\"types\":[\"start\",\"text_start\",\"text_delta\",\"text_end\",\"done\"],\"calls\":1}"
+  },
+  {
+    "name": "B8 label 预算进度/明细",
+    "pass": true,
+    "detail": "{\"text\":\" · 预算 500/1.0k tok · $0.0020/$1.0000\",\"line\":\"预算：token 500 / 1,000（50%）\\n预算：费用 $0.0020 / $1.0000\",\"over\":false}"
+  },
+  {
+    "name": "B8b 超预算标记",
+    "pass": true,
+    "detail": "{\"text\":\" · 预算 1.2k/1.0k tok · $1.2000/$1.0000（已用尽）\",\"line\":\"预算：token 1,200 / 1,000（120%）\\n预算：费用 $1.2000 / $1.0000\",\"over\":true}"
+  },
+  {
+    "name": "B9 Ps/Cg 均在构造请求前接 guard",
+    "pass": true,
+    "detail": "{\"psAt\":526338,\"ssAt\":526657,\"cgAt\":535936,\"cgSsAt\":536157}"
+  },
+  {
+    "name": "B9b 拦截分支 terminal=true",
+    "pass": true,
+    "detail": "terminal branch"
+  },
+  {
+    "name": "B9c 设置字段与持久化收集存在",
+    "pass": true,
+    "detail": "settings"
+  },
+  {
+    "name": "B10 Cg 预算不足抛错（Fg 可本地摘要兜底）",
+    "pass": true,
+    "detail": "预算护栏已拦截本次请求：token 预算已用尽（已用 70 / 上限 1，本次预计输入 33）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。"
+  },
+  {
+    "name": "B11 剩余额度恰好等于预计输入视为用尽",
+    "pass": true,
+    "detail": "{\"ok\":false,\"message\":\"预算护栏已拦截本次请求：token 预算已用尽（已用 70 / 上限 100，本次预计输入 57）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\",\"used\":70,\"usedCost\":0,\"limit\":100,\"limitCost\":0,\"maxTokens\":256,\"tokenOver\":true,\"costOver\":false}"
+  },
+  {
+    "name": "B12 默认 prefs 含 0 预算字段",
+    "pass": true,
+    "detail": "defaults"
+  }
+]

@@ -1,0 +1,147 @@
+{
+  "new": [
+    {
+      "name": "T1a 账本 helper 存在",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T1b 终态结算后记账",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T1c guard 读取 max(消息, 账本)",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T1d label 读取 max(消息, 账本)",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T1e Eg 注入会话 id",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T1f 启动恢复账本",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "T2 真实 settle ×20 全部入账",
+      "pass": true,
+      "detail": "{\"beforeBilled\":1400,\"bookBefore\":{\"billed\":1400,\"cost\":0,\"costKnown\":false,\"requests\":20}}"
+    },
+    {
+      "name": "T3a 真实压缩生效且消息求和下降",
+      "pass": true,
+      "detail": "{\"compacted\":true,\"error\":\"\",\"beforeBilled\":1400,\"afterBilled\":700,\"msgs\":20}"
+    },
+    {
+      "name": "T3b 压缩后账本保持全量",
+      "pass": true,
+      "detail": "{\"bookAfter\":{\"billed\":1400,\"cost\":0,\"costKnown\":false,\"requests\":20}}"
+    },
+    {
+      "name": "T4a 压缩后预算仍拦截",
+      "pass": true,
+      "detail": "{\"ok\":false,\"used\":1400,\"message\":\"预算护栏已拦截本次请求：token 预算已用尽（已用 1.4k / 上限 1.4k，本次预计输入 3.3k）。请在「设置 → 运行偏好」提高预算，或新建会话后重试；本次未向上游发送请求。\"}"
+    },
+    {
+      "name": "T4b used 取 max 不双倍",
+      "pass": true,
+      "detail": "{\"used\":1400,\"beforeBilled\":1400,\"afterBilled\":700}"
+    },
+    {
+      "name": "T5 账本按会话分桶（新会话只算自己的消息）",
+      "pass": true,
+      "detail": "{\"book\":{\"billed\":0,\"cost\":0,\"costKnown\":true,\"requests\":0},\"used\":700,\"afterBilled\":700}"
+    },
+    {
+      "name": "T6 同一消息只记一次",
+      "pass": true,
+      "detail": "{\"b0\":1400,\"b1\":1550,\"b2\":1550}"
+    },
+    {
+      "name": "T7a 账本落 localStorage 且可恢复",
+      "pass": true,
+      "detail": "{\"keys\":1,\"loaded\":true,\"afterLoad\":1550,\"b2\":1550}"
+    },
+    {
+      "name": "T7b Reset 清空当前桶并写回",
+      "pass": true,
+      "detail": "{\"raw\":\"{}\"}"
+    },
+    {
+      "name": "T8 压缩后 label 显示真实已用并用尽",
+      "pass": true,
+      "detail": "{\"text\":\" · 预算 700/700 tok（已用尽）\",\"line\":\"预算：token 700 / 700（100%）\",\"over\":true}"
+    },
+    {
+      "name": "T9 无用量请求不记账",
+      "pass": true,
+      "detail": "{\"beforeNone\":0,\"after\":0}"
+    },
+    {
+      "name": "T10 未配置预算零回归",
+      "pass": true,
+      "detail": "{\"ok\":true,\"maxTokens\":1024,\"limit\":0}"
+    },
+    {
+      "name": "T11 会话桶裁剪到 50",
+      "pass": true,
+      "detail": "{\"keys\":0}"
+    },
+    {
+      "name": "T12 消息与账本一致时取 max",
+      "pass": true,
+      "detail": "{\"billed\":100,\"book\":{\"billed\":0,\"cost\":0,\"costKnown\":true,\"requests\":0}}"
+    }
+  ],
+  "baseline": {
+    "js": "index-8bb9e939e2.js",
+    "pass": 0,
+    "total": 7,
+    "results": [
+      {
+        "name": "T1a 账本 helper 存在",
+        "pass": false,
+        "detail": ""
+      },
+      {
+        "name": "T1b 终态结算后记账",
+        "pass": false,
+        "detail": ""
+      },
+      {
+        "name": "T1c guard 读取 max(消息, 账本)",
+        "pass": false,
+        "detail": ""
+      },
+      {
+        "name": "T1d label 读取 max(消息, 账本)",
+        "pass": false,
+        "detail": ""
+      },
+      {
+        "name": "T1e Eg 注入会话 id",
+        "pass": false,
+        "detail": ""
+      },
+      {
+        "name": "T1f 启动恢复账本",
+        "pass": false,
+        "detail": ""
+      },
+      {
+        "name": "harness 执行",
+        "pass": false,
+        "detail": "TypeError: T.__piBudgetV41Book is not a function\n    at [eval]:79:26\n    at [eval]:176:3\n    at [eval]:177:4\n    at runScriptInThisContext (node:internal/vm:219:10)\n    at node:internal/process/execution:451:12\n    at [eval]-wrapper:6:24\n    at runScriptInContext (node:internal/process/execution:449:60)\n    at evalFunction (node:internal/process/execution:283:30)\n    at evalTypeScript (node:internal/process/execution:295:3)\n    at node:internal/main/eval_string:71:3"
+      }
+    ],
+    "note": "旧产物无 v41 helper：T1b–T1f/T3b/T4b 必然失败；关键是 T3a（压缩生效）成立而 T4a（压缩后仍拦截）不成立"
+  }
+}

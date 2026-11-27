@@ -1,0 +1,370 @@
+{
+  "generatedAt": "2026-11-27T04:42:40.335Z",
+  "mode": "reference",
+  "skeleton": "one-agent/eval Phase D",
+  "bundle": "public/assets/index-6b43af336f.js",
+  "note": "Deterministic reference baseline (tokens/cost/turns are 0; pass --metrics to merge a real agent run).",
+  "tiers": {
+    "A": {
+      "pass": 10,
+      "total": 10
+    },
+    "B": {
+      "pass": 20,
+      "total": 20
+    }
+  },
+  "gate": {
+    "tierA": {
+      "pass": 10,
+      "total": 10,
+      "required": 10,
+      "ok": true
+    },
+    "tierB": {
+      "pass": 20,
+      "total": 20
+    }
+  },
+  "totals": {
+    "total": 30,
+    "pass": 30,
+    "fail": 0,
+    "pending": 0,
+    "tokens": 0,
+    "cost": 0,
+    "turns": 0
+  },
+  "results": [
+    {
+      "id": "A01",
+      "tier": "A",
+      "category": "off-by-one",
+      "title": "sumRange 漏掉上界",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "A02",
+      "tier": "A",
+      "category": "off-by-one",
+      "title": "takeFirst 多取一个",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "A03",
+      "tier": "A",
+      "category": "off-by-one",
+      "title": "range 区间右端错误",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "A04",
+      "tier": "A",
+      "category": "wrong-operator",
+      "title": "isEven 判等写错",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "A05",
+      "tier": "A",
+      "category": "wrong-operator",
+      "title": "max 返回了最小值",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "A06",
+      "tier": "A",
+      "category": "wrong-operator",
+      "title": "average 用了乘法",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "A07",
+      "tier": "A",
+      "category": "missing-await",
+      "title": "getData 忘了 await",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "A08",
+      "tier": "A",
+      "category": "missing-await",
+      "title": "double 忘了 await",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "A09",
+      "tier": "A",
+      "category": "wrong-import",
+      "title": "导入了不存在的命名导出",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "A10",
+      "tier": "A",
+      "category": "wrong-import",
+      "title": "导错文件路径",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B01",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "sumDigits — (n) => 数字各位之和",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B02",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "reverseString — (s) => 反转字符串",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B03",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "countVowels — (s) => 元音个数",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B04",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "isPalindrome — (s) => 是否回文",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B05",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "fizzbuzz — (n) => FizzBuzz 串",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B06",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "factorial — (n) => 阶乘",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B07",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "gcd — (a,b) => 最大公约数",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B08",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "lcm — (a,b) => 最小公倍数",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B09",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "maxOf — (xs) => 最大值",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B10",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "uniq — (xs) => 去重保持顺序",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B11",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "flattenOne — (xs) => 扁平一层",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B12",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "chunk — (xs,n) => 分块",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B13",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "caesar — (s,k) => 凯撒位移",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B14",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "wordCount — (s) => 单词计数对象",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B15",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "capitalizeWords — (s) => 每个单词首字母大写",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B16",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "isAnagram — (a,b) => 是否异位词",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B17",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "secondMax — (xs) => 第二大",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B18",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "truncate — (s,n) => 超长截断加省略号",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B19",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "product — (xs) => 乘积",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    },
+    {
+      "id": "B20",
+      "tier": "B",
+      "category": "aider-polyglot-js-stub",
+      "title": "sumTo — (n) => 1..n 之和",
+      "status": "pass",
+      "tokens": 0,
+      "cost": 0,
+      "turns": 0,
+      "attempts": 1
+    }
+  ]
+}
