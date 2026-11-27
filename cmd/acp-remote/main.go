@@ -901,10 +901,30 @@ func loadAcpConfig(f *acpFlags) (*acpConfig, error) {
 		localCwd, _ = os.Getwd()
 	}
 	localCwd = filepath.Clean(localCwd)
+	if localCwd == string(filepath.Separator) {
+		// “加载配置项”等无会话操作派生 adapter 时，codeg 把子进程 cwd
+		// 设为自身的 "/"（容器根），它不是工作区：path_map 映不出去，
+		// 远端 resolvePath 会以 403 拒绝 Stat 与 session/new，describe
+		// 因此失败；"/" 下也没有可同步的工程。用 $HOME 作本地占位目录
+		//（path_map 会把它映成 /work），拿不到可用 HOME 时远端仍钳到
+		// /work（与 relay 空 cwd 的默认值一致），绝不把 "/" 发往远端。
+		if home, err := os.UserHomeDir(); err == nil {
+			if clean := filepath.Clean(home); clean != string(filepath.Separator) {
+				if fi, err := os.Stat(clean); err == nil && fi.IsDir() {
+					localCwd = clean
+				}
+			}
+		}
+	}
+	remoteCwd := pathmap.Map(localCwd, rt.Config().PathMap)
+	if remoteCwd == string(filepath.Separator) {
+		// path_map 没有任何规则能覆盖 "/"：钳到 /work。
+		remoteCwd = "/work"
+	}
 	cfg := &acpConfig{
 		rt:        rt,
 		localCwd:  localCwd,
-		remoteCwd: pathmap.Map(localCwd, rt.Config().PathMap),
+		remoteCwd: remoteCwd,
 	}
 	cfg.fwd = pathrewrite.New(rt.Config().PathMap, false)
 	cfg.rev = pathrewrite.New(rt.Config().PathMap, true)

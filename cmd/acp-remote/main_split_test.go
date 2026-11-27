@@ -199,6 +199,35 @@ func TestLoadAcpConfig(t *testing.T) {
 	}
 }
 
+func TestLoadAcpConfigRootCwd(t *testing.T) {
+	// 回归：codeg 为“加载配置项”等无会话操作派生 adapter 时，进程 cwd
+	// 是 "/"（见 trace 11e48e52，cwd="/" 时远端 Stat 与 session/new 双双
+	// 403）。根目录不是工作区，必须被钳住，绝不能原样发往远端。
+	isolateAcpFlagsEnv(t)
+	isolateColabState(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	agent := healthServer(t, client.Health{OK: true, Name: "agent", Session: true,
+		MaxJobs: 4, SessionResume: true})
+	cfgPath := writeBackendsWithPathMap(t, map[string]string{home: "/work"}, []map[string]any{
+		{"name": "agent", "url": agent.URL, "session": true, "exec": true},
+	})
+	f, err := parseAcpFlags([]string{
+		"-adapter", "/work/acp-bun/claude-agent-acp", "-config", cfgPath,
+		"-cwd", "/", "-trace", "t-root", "-tasks", "off",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadAcpConfig(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.localCwd != home || cfg.remoteCwd != "/work" {
+		t.Fatalf("根目录 cwd 应回落到 $HOME/远端 /work：localCwd/remoteCwd = %q/%q", cfg.localCwd, cfg.remoteCwd)
+	}
+}
+
 func TestCollectAcpEnv(t *testing.T) {
 	dir := t.TempDir()
 	envFile := filepath.Join(dir, "acp.env")
