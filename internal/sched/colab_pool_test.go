@@ -167,6 +167,22 @@ func TestColabPoolSameGatesAsActive(t *testing.T) {
 			t.Fatalf("过期的 pool 成员应 fatal: %+v", adm)
 		}
 	})
+	t.Run("draining but expired", func(t *testing.T) {
+		p := testPolicy()
+		m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+		l := poolLease("colab-p", "lease-1", -time.Hour)
+		l.Draining = true
+		m.Colab.Leases["colab-p"] = l
+
+		c := colabCandidate("colab-p", -time.Hour)
+		adm := m.ColabAdmission(c, now)
+		if adm.Admitted || !adm.Fatal || !strings.Contains(adm.Reason, "expired") {
+			t.Fatalf("过期的 pool 成员即使 draining 也应 fatal: %+v", adm)
+		}
+		if m.fitForAffinity(c, 300, true, now) {
+			t.Fatal("过期的 pool 成员不应接续")
+		}
+	})
 	t.Run("reserved slot", func(t *testing.T) {
 		p := testPolicy()
 		m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))

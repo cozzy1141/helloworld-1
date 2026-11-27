@@ -312,9 +312,11 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	// pool 是轮转之外的扩容租约：和 active 一样接新会话，但不参与
 	// active→warm 的切换。draining 的 pool 成员只停新会话，已有 affinity
 	// 的接续不受影响（普通 reject，不 fatal），也不在这里改走 warm。
-	if isPoolRole(lease.Role) {
+	isPool := isPoolRole(lease.Role)
+	if isPool {
 		adm.ViaPool = true
-		if lease.Draining {
+		// 已过期的 pool 成员留给下面的过期检查（fatal），这里只停还能续命的新会话。
+		if lease.Draining && (lease.ExpiresAt <= 0 || lease.ExpiresAt > now.Unix()) {
 			return reject("colab draining: pool（pool 成员排空中）")
 		}
 	}
@@ -324,7 +326,8 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	// 继续准入（剩余时间、degraded 都按 warm 算），而不是直接拒绝。
 	// warm 未就绪时拒绝新会话（非 fatal：已有 affinity 的接续不受影响，
 	// fitForAffinity 只看 Fatal）。
-	if lease.Draining {
+	// pool 不参与 active→warm 的切换，draining 只按上面的 pool 分支处理。
+	if lease.Draining && !isPool {
 		if m.Colab == nil {
 			return reject("colab draining: rotation")
 		}
