@@ -728,7 +728,9 @@ func TestSchedEndpoint(t *testing.T) {
 	if err := os.WriteFile(leasesPath, []byte(leases), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c := New(loadRouter(t, ""), Config{History: 10, SchedPolicyPath: policyPath, LeasesPath: leasesPath})
+	cfg := Config{History: 10, SchedPolicyPath: policyPath, LeasesPath: leasesPath}
+	isolateColabStatePaths(t, &cfg)
+	c := New(loadRouter(t, ""), cfg)
 	c.Refresh(context.Background())
 	srv := httptest.NewServer(c.Handler(""))
 	defer srv.Close()
@@ -912,9 +914,13 @@ func TestRefreshFillsLocalSessions(t *testing.T) {
 	if err := os.WriteFile(leasesPath, []byte(leases), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c := New(rt, Config{History: 10, SchedPolicyPath: polPath, LeasesPath: leasesPath, LocalSys: func() proto.SysInfo {
+	cfg := Config{History: 10, SchedPolicyPath: polPath, LeasesPath: leasesPath, LocalSys: func() proto.SysInfo {
 		return proto.SysInfo{OK: true, Name: "local", MemTotalM: 1806, MemAvailM: 546, MemUsedP: 69.7, Procs: 150}
-	}})
+	}}
+	// 隔离 colab 状态文件：否则会读到控制面线上的 colab-lease.json，
+	// 多出一张 colab 卡，把"只数本地租约"的断言带偏。
+	isolateColabStatePaths(t, &cfg)
+	c := New(rt, cfg)
 
 	c.Refresh(context.Background())
 	snap := c.Snapshot()

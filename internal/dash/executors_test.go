@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/relayctl"
 	"github.com/stickland1101/bridge/internal/sched"
 )
@@ -42,6 +43,24 @@ func newDownServer(t *testing.T) *httptest.Server {
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// isolateColabStatePaths 把 Collector 里没显式配置的 colab 状态文件指到
+// 临时目录下的不存在文件。collectColab 在路径为空时会回落到
+// ~/.config/bridge/colab-lease.json 等生产默认路径——单测必须隔离，
+// 否则控制面线上的一条 live 租约会让 Refresh 凭空多出卡片。
+func isolateColabStatePaths(t *testing.T, cfg *Config) {
+	t.Helper()
+	dir := t.TempDir()
+	if cfg.ColabLeasePath == "" {
+		cfg.ColabLeasePath = filepath.Join(dir, "colab-lease.json")
+	}
+	if cfg.ColabControlPath == "" {
+		cfg.ColabControlPath = filepath.Join(dir, "colab-control.json")
+	}
+	if cfg.ColabHealthPath == "" {
+		cfg.ColabHealthPath = filepath.Join(dir, "colab-health.json")
+	}
 }
 
 func writeFile(t *testing.T, path, body string) {
@@ -260,6 +279,7 @@ func TestServerExecutorCardsMergeRelayAndExecutors(t *testing.T) {
 		RelayStatusPath:  status,
 		LeaseURL:         func(l sched.ColabLease) string { return colabSrv.URL },
 	}
+	isolateColabStatePaths(t, &cfg)
 	// backends.json 里保留 agent（旧卡）与一个无关后端 legacy1：
 	// agent 应让位给 server 卡，legacy1 仍是传统卡片。
 	rt := loadRouter(t, fmt.Sprintf(`{"name":"agent","url":%q,"local":false},`+
@@ -402,13 +422,15 @@ func TestColabFallbackKeepsLegacyCardWhenLeasesMissing(t *testing.T) {
 	srv := newHealthServer(t, 0.9, 1, 4)
 	dir := t.TempDir()
 	policy, leases := writeSchedBase(t, dir)
-	c := New(loadRouter(t, fmt.Sprintf(`{"name":"colab","url":%q,"kind":"colab","local":false}`, srv.URL)), Config{
+	cfg := Config{
 		History:         5,
 		SchedPolicyPath: policy,
 		LeasesPath:      leases,
 		// 租约文件不存在：没有可展开的租约卡。
 		ColabLeasePath: filepath.Join(dir, "missing-colab-lease.json"),
-	})
+	}
+	isolateColabStatePaths(t, &cfg)
+	c := New(loadRouter(t, fmt.Sprintf(`{"name":"colab","url":%q,"kind":"colab","local":false}`, srv.URL)), cfg)
 	snap := c.Refresh(context.Background())
 	by := cardsByName(snap)
 	colab, ok := by["colab"]
@@ -420,6 +442,61 @@ func TestColabFallbackKeepsLegacyCardWhenLeasesMissing(t *testing.T) {
 	}
 	if snap.Sched != nil && snap.Sched.ColabPool != nil {
 		t.Fatalf("没有租约时不应有池子汇总：%+v", snap.Sched.ColabPool)
+	}
+}
+
+// TestLiveColabLeaseAddsCardWithoutTouchingLocal 用临时租约文件放一条
+// live 的 colab-d 租约，确认 Refresh 确实多出一张 colab 卡，而 local 卡
+// 的字段仍来自 backends.json/sched，不被租约卡影响。
+func TestLiveColabLeaseAddsCardWithoutTouchingLocal(t *testing.T) {
+	health := newHealthServer(t, 1.5, 2, 6)
+	dir := t.TempDir()
+	policy, leases := writeSchedBase(t, dir)
+	// local 的上限来自策略（3），与 colab 租约卡的 max_sessions 无关。
+	writeFile(t, policy, `{"mode":"observe","local":{"max_local_cli":3}}`)
+	leasePath := filepath.Join(dir, "colab-lease.json")
+	writeFile(t, leasePath, fmt.Sprintf(`{"version":1,"leases":[
+		{"backend":"colab-d","account":"cozzy1149","id":"l-d","status":"active","role":"active","expires_at":%d}]}`,
+		time.Now().Unix()+3600))
+
+	cfg := Config{
+		History:         10,
+		SchedPolicyPath: policy,
+		LeasesPath:      leases,
+		ColabLeasePath:  leasePath,
+		LocalSys: func() proto.SysInfo {
+			return proto.SysInfo{OK: true, Name: "local", MemTotalM: 1806, MemAvailM: 546, MemUsedP: 69.7, Procs: 150}
+		},
+		LeaseURL: func(l sched.ColabLease) string {
+			if l.Backend == "colab-d" {
+				return health.URL
+			}
+			return ""
+		},
+	}
+	isolateColabStatePaths(t, &cfg) // 只补 control/health；租约文件用上面这条
+	c := New(loadRouter(t, `{"name":"local","local":true,"priority":0}`), cfg)
+	snap := c.Refresh(context.Background())
+	if len(snap.Backends) != 2 {
+		t.Fatalf("应恰好 2 张卡（local + colab-d），得到 %d: %+v", len(snap.Backends), snap.Backends)
+	}
+	by := cardsByName(snap)
+	local, ok := by["local"]
+	if !ok || local.Kind != "" {
+		t.Fatalf("local 卡应保持传统卡片：%+v", local)
+	}
+	if !local.OK || local.Sessions != 0 || local.MaxSessions != 3 {
+		t.Fatalf("local 卡字段被租约卡带偏：%+v", local)
+	}
+	cd, ok := by["colab-d"]
+	if !ok || cd.Kind != "colab" || cd.Account != "cozzy1149" {
+		t.Fatalf("colab-d 卡未按租约生成：%+v", cd)
+	}
+	if !cd.OK || cd.Sessions != 2 || cd.MaxSessions != 6 || cd.Load1 != 1.5 {
+		t.Fatalf("colab-d 画像不对：%+v", cd)
+	}
+	if snap.Sched == nil || snap.Sched.ColabPool == nil || snap.Sched.ColabPool.Online != 1 {
+		t.Fatalf("池子汇总应包含这张在线租约：%+v", snap.Sched)
 	}
 }
 
