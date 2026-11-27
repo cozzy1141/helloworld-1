@@ -227,6 +227,9 @@ type ColabAdmission struct {
 	// ViaWarm 表示本次准入按 warm 租约算：active 正在排空、warm 已就绪，
 	// 新会话经 colab_proxy 会落到 warm 上。Lease 此时就是 warm 租约。
 	ViaWarm bool
+	// ViaPool 表示本次准入用的是 role=pool 的扩容租约：pool 不参与
+	// active/warm 轮转，但和 active 一样接新会话。
+	ViaPool bool
 	Lease   ColabLease
 	Drain   ColabControl
 	Health  ColabHealth
@@ -306,6 +309,16 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		return reject("colab lease degraded")
 	}
 
+	// pool 是轮转之外的扩容租约：和 active 一样接新会话，但不参与
+	// active→warm 的切换。draining 的 pool 成员只停新会话，已有 affinity
+	// 的接续不受影响（普通 reject，不 fatal），也不在这里改走 warm。
+	if isPoolRole(lease.Role) {
+		adm.ViaPool = true
+		if lease.Draining {
+			return reject("colab draining: pool（pool 成员排空中）")
+		}
+	}
+
 	// 热轮转排空：active 租约进 draining 后不再接新会话；但 warm 已就绪时，
 	// 新连接经 colab_proxy（:19000）会落到 warm 上，所以改按 warm 租约
 	// 继续准入（剩余时间、degraded 都按 warm 算），而不是直接拒绝。
@@ -375,6 +388,10 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 
 	adm.Admitted = true
 	switch {
+	case adm.ViaPool && adm.RemainingS >= 0:
+		adm.Reason = "colab ready via pool（" + shortDuration(adm.RemainingS) + " left）"
+	case adm.ViaPool:
+		adm.Reason = "colab ready via pool"
 	case adm.ViaWarm && adm.RemainingS >= 0:
 		adm.Reason = "colab ready via warm（" + shortDuration(adm.RemainingS) + " left）"
 	case adm.ViaWarm:
@@ -595,6 +612,7 @@ func (s *ColabRuntimeState) RotationView(now time.Time, leadS int) ColabRotation
 	leases := s.ColabLeases()
 	var activeCands, warmCands []ColabLease
 	for _, l := range leases {
+		// 只认轮转角色 active/warm；pool 是扩容角色，绝不能被当成 active/warm。
 		switch strings.ToLower(strings.TrimSpace(l.Role)) {
 		case "warm":
 			warmCands = append(warmCands, l)
@@ -612,11 +630,12 @@ func (s *ColabRuntimeState) RotationView(now time.Time, leadS int) ColabRotation
 		}
 	}
 	// 兜底：只有一个 active 租约时（例如单租约、backend 已是 colab-a），
-	// 它就是 active；warm 只能按 role 认，不猜。
+	// 它就是 active。这里只认 role 为空的旧记录：pool 等其它角色不参与
+	// 轮转，绝不能被当成 active（warm 同理，warm 只能按 role 认）。
 	if len(activeCands) == 0 {
 		for _, l := range leases {
-			if strings.EqualFold(strings.TrimSpace(l.Status), "active") &&
-				!strings.EqualFold(strings.TrimSpace(l.Role), "warm") {
+			if l.Role == "" &&
+				strings.EqualFold(strings.TrimSpace(l.Status), "active") {
 				activeCands = append(activeCands, l)
 			}
 		}
@@ -657,6 +676,65 @@ func (r ColabRotation) WarmReady(now time.Time) bool {
 		return false
 	}
 	return true
+}
+
+// —— pool 角色 ——
+//
+// pool 是轮转之外的扩容租约：由 colab-lab 的 LeaseManager 发布在
+// colab-lease.json 的 role=pool。它不参与 active/warm 轮转（RotationView
+// 不认 pool），但和 active 一样接新会话；draining 的 pool 成员只停新会话，
+// 已有 affinity 的接续不受影响。
+
+// isPoolRole 判断租约角色是否是 pool（大小写/空白不敏感）。
+func isPoolRole(role string) bool {
+	return strings.EqualFold(strings.TrimSpace(role), "pool")
+}
+
+// PoolLeases 从租约文件里挑出 role=pool 且 status=active 的租约，
+// 按后端名排序。starting/stopped/lost 的 pool 成员不算数：它们既不能
+// 接新会话，也不该出现在面板的“可扩容”列表里。
+func (s *ColabRuntimeState) PoolLeases() []ColabLease {
+	if s == nil {
+		return nil
+	}
+	out := make([]ColabLease, 0)
+	for _, l := range s.ColabLeases() {
+		if !isPoolRole(l.Role) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(l.Status), "active") {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+// ColabPool 是 pool 角色租约的视图。pool 成员不是轮转角色：RotationView
+// 永远不会把 role=pool 的租约当成 active/warm。
+type ColabPool struct {
+	Members []ColabLease
+}
+
+// PoolView 返回当前 pool 成员快照（role=pool 且 status=active）。
+func (s *ColabRuntimeState) PoolView() ColabPool {
+	return ColabPool{Members: s.PoolLeases()}
+}
+
+// Ready 报告是否至少有一个 pool 成员现在能接新会话：未排空、未 degraded、
+// 未过期。口径与 WarmReady 一致，供面板/排障用；真正的准入仍走
+// colabAdmission（还要看 load/mem/sessions 与排空/冷却文件）。
+func (p ColabPool) Ready(now time.Time) bool {
+	for _, l := range p.Members {
+		if l.Draining || l.Degraded {
+			continue
+		}
+		if l.ExpiresAt > 0 && l.ExpiresAt <= now.Unix() {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // —— 文件读写 ——
