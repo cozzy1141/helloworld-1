@@ -1150,6 +1150,20 @@ class PoolControllerTest(unittest.TestCase):
         self.assertEqual([p["backend"] for p in state["pool"]], ["colab-b"])
         self.assertTrue(state["config"]["pool"]["enabled"])
 
+    def test_scale_out_after_three_consecutive_hot_ticks(self):
+        # 原始健康快照只有 load1/cpu：连续计数必须由控制器跨 tick 维护。
+        write_config(self.config_path, pool={"enabled": True, "scale_out_ticks": 3})
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        load = {"colab-a": {"load1": 8.0, "cpu": 1.0, "sessions": 1, "max_sessions": 8}}
+        ctl = self._controller(mgr, backend_load_provider=lambda: load)
+
+        ctl.tick(NOW)
+        ctl.tick(NOW + 30)
+        self.assertEqual(mgr.calls, [], "热 2 个 tick 不能扩容")
+        ctl.tick(NOW + 60)
+        self.assertIn(("create", "cozzy1141", "colab-b", "pool", 21600.0), mgr.calls)
+        self.assertEqual(self._control()["targets"], ["colab-a", "colab-b"])
+
     def test_rotation_actions_preserve_pool_targets(self):
         # 轮转建 warm 时 pool 让路，但 control 里已有的 pool target 不能丢。
         write_config(self.config_path, pool={"enabled": True})

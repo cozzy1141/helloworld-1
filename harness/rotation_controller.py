@@ -692,7 +692,20 @@ class RotationController:
                 provided = self._backend_load_provider()
             except Exception:  # noqa: BLE001 — 负载源失败时本轮按未知处理
                 return None
-            return provided if isinstance(provided, dict) else None
+            if not isinstance(provided, dict):
+                return None
+            # 注入的快照可能只有原始 load1/cpu/sessions；连续计数仍由控制
+            # 器维护。调用方显式给了 hot_ticks/low_since 时尊重它（离线
+            # 测试/回放），用 ``_controller_ticks`` 标记“由本控制器累计”。
+            for backend, entry in provided.items():
+                if not (isinstance(backend, str) and isinstance(entry, dict)):
+                    continue
+                managed = bool(entry.get("_controller_ticks"))
+                explicit = "hot_ticks" in entry or "low_since" in entry
+                if managed or not explicit:
+                    self._update_pool_load_state(backend, entry, now)
+                    entry["_controller_ticks"] = True
+            return provided
 
         connections = self._proxy_status_connections()
         out: dict[str, dict[str, Any]] = {}
