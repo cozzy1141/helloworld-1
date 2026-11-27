@@ -124,13 +124,9 @@ class RotationPlanTest(unittest.TestCase):
         self.assertIn("预算", row["reason"])
 
     def test_no_warm_no_account_near_expiry_emits_fallback_rescue(self):
-        exhausted = acc(
-            "b", "colab-b", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget()
-        )
+        exhausted = acc("b", "colab-b", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget())
         leases = [lease("L1", "a", "colab-a", expires_at=NOW + 3500)]
-        p = rot.plan(
-            NOW, cfg(lead_s=3600), [acc("a", "colab-a"), exhausted], leases
-        )
+        p = rot.plan(NOW, cfg(lead_s=3600), [acc("a", "colab-a"), exhausted], leases)
         self.assertIsNone(p.warm)
         self.assertEqual(p.reason, "no successor account")
         rescues = [a for a in p.actions if isinstance(a, rot.FallbackRescue)]
@@ -152,9 +148,7 @@ class RotationPlanTest(unittest.TestCase):
 
     def test_fallback_threshold_follows_lead_s(self):
         # 阈值复用 lead_s：把它调小后同样的剩余寿命不再触发兜底。
-        exhausted = acc(
-            "b", "colab-b", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget()
-        )
+        exhausted = acc("b", "colab-b", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget())
         p = rot.plan(
             NOW,
             cfg(lead_s=600),
@@ -432,6 +426,393 @@ class RotationPlanTest(unittest.TestCase):
         self.assertTrue(
             any(isinstance(a, rot.Alert) and a.kind == "successor_stuck" for a in p.actions)
         )
+
+
+def pool_cfg(**kw) -> rot.PoolConfig:
+    kw.setdefault("enabled", True)
+    return rot.PoolConfig(**kw)
+
+
+def cfg_pool(**kw) -> rot.RotationConfig:
+    pool_kw = kw.pop("pool", {})
+    return cfg(pool=pool_cfg(**pool_kw), **kw)
+
+
+def load_entry(
+    *,
+    load1: float | None = None,
+    cpu: float | None = None,
+    sessions: int | None = None,
+    max_sessions: int | None = None,
+    hot_ticks: int = 0,
+    reject_ticks: int = 0,
+    low_since: float | None = None,
+    connections: int | None = None,
+) -> dict:
+    entry: dict = {"hot_ticks": hot_ticks, "reject_ticks": reject_ticks}
+    if load1 is not None:
+        entry["load1"] = load1
+    if cpu is not None:
+        entry["cpu"] = cpu
+    if sessions is not None:
+        entry["sessions"] = sessions
+    if max_sessions is not None:
+        entry["max_sessions"] = max_sessions
+    if low_since is not None:
+        entry["low_since"] = low_since
+    if connections is not None:
+        entry["connections"] = connections
+    return entry
+
+
+def pool_lease(lid: str, account: str, name: str, **kw) -> rot.LeaseView:
+    kw.setdefault("status", rot.ACTIVE)
+    return lease(lid, account, name, role=rot.ROLE_POOL, **kw)
+
+
+class PoolPlanTest(unittest.TestCase):
+    """pool 扩容/缩容分支（纯决策、无网络）。"""
+
+    def _active(self, **kw):
+        kw.setdefault("expires_at", NOW + 6 * HOUR)
+        return lease("L1", "a", "colab-a", **kw)
+
+    def test_pool_disabled_by_default(self):
+        self.assertFalse(rot.PoolConfig().enabled)
+        p = rot.plan(
+            NOW,
+            cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [self._active()],
+            backend_load={"colab-a": load_entry(load1=8, cpu=1, hot_ticks=9)},
+        )
+        self.assertEqual(p.actions, [], "pool 默认关闭时不能扩容")
+
+    def test_pool_branch_skipped_without_backend_load(self):
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [self._active()],
+            backend_load=None,
+        )
+        self.assertEqual(p.actions, [])
+        self.assertIn("healthy", p.reason)
+
+    def test_missing_backend_load_does_not_break_rotation(self):
+        # 轮转临期仍要照常建 warm，即使 pool 拿不到负载信号。
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [self._active(expires_at=NOW + 600)],
+            backend_load=None,
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].role, rot.ROLE_WARM)
+
+    def test_scale_out_from_empty_pool_uses_active_load(self):
+        # 池为空时看当前 active 的负载，否则 pool 永远无法从 0 扩起来。
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [self._active()],
+            backend_load={
+                "colab-a": load_entry(load1=5, cpu=1, sessions=3, max_sessions=8, hot_ticks=3)
+            },
+        )
+        self.assertEqual(p.reason, "pool scale out")
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(
+            (creates[0].account, creates[0].backend, creates[0].role),
+            ("b", "colab-b", rot.ROLE_POOL),
+        )
+
+    def test_scale_out_needs_consecutive_hot_ticks(self):
+        p = rot.plan(
+            NOW,
+            cfg_pool(pool={"scale_out_ticks": 3}),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [self._active()],
+            backend_load={"colab-a": load_entry(load1=9, cpu=1, hot_ticks=2)},
+        )
+        self.assertEqual(p.actions, [], "只热 2 个 tick 不能扩容")
+
+    def test_scale_out_on_rejected_new_sessions(self):
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [self._active()],
+            backend_load={"colab-a": load_entry(load1=1, cpu=1, reject_ticks=2)},
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].role, rot.ROLE_POOL)
+
+    def test_scale_out_all_pool_members_must_be_hot(self):
+        leases = [
+            self._active(),
+            pool_lease("L2", "b", "colab-b"),
+            pool_lease("L3", "c", "colab-c"),
+        ]
+        p = rot.plan(
+            NOW,
+            cfg_pool(pool={"max_pool": 3}),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c"), acc("d", "colab-d")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(load1=9, cpu=1, hot_ticks=5),
+                "colab-c": load_entry(load1=1, cpu=1, hot_ticks=0),
+            },
+        )
+        self.assertFalse(any(isinstance(a, rot.CreateLease) for a in p.actions))
+
+    def test_scale_out_yields_to_rotation_warm(self):
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [self._active(expires_at=NOW + 600)],
+            backend_load={
+                "colab-a": load_entry(load1=9, cpu=1, hot_ticks=9),
+                "colab-b": load_entry(load1=9, cpu=1, hot_ticks=9),
+            },
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([c.role for c in creates], [rot.ROLE_WARM])
+        self.assertNotEqual(p.reason, "pool scale out")
+
+    def test_scale_out_blocked_while_pool_member_starting(self):
+        leases = [self._active(), pool_lease("L2", "b", "colab-b", status=rot.STARTING)]
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            leases,
+            backend_load={"colab-b": load_entry(load1=9, cpu=1, hot_ticks=9)},
+        )
+        self.assertEqual(p.actions, [])
+
+    def test_scale_out_respects_max_pool(self):
+        leases = [
+            self._active(),
+            pool_lease("L2", "b", "colab-b"),
+            pool_lease("L3", "c", "colab-c"),
+        ]
+        p = rot.plan(
+            NOW,
+            cfg_pool(pool={"max_pool": 2}),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c"), acc("d", "colab-d")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(load1=9, cpu=1, hot_ticks=9),
+                "colab-c": load_entry(load1=9, cpu=1, hot_ticks=9),
+            },
+        )
+        self.assertFalse(any(isinstance(a, rot.CreateLease) for a in p.actions))
+
+    def test_scale_out_budget_exhausted_no_create(self):
+        exhausted = acc("b", "colab-b", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget())
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), exhausted],
+            [self._active()],
+            backend_load={"colab-a": load_entry(load1=9, cpu=1, hot_ticks=9)},
+        )
+        self.assertFalse(any(isinstance(a, rot.CreateLease) for a in p.actions))
+        self.assertTrue(
+            any(isinstance(a, rot.Alert) and a.kind == "pool_no_account" for a in p.actions)
+        )
+
+    def test_scale_out_no_idle_account_alerts(self):
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a")],
+            [self._active()],
+            backend_load={"colab-a": load_entry(load1=9, cpu=1, hot_ticks=9)},
+        )
+        self.assertFalse(any(isinstance(a, rot.CreateLease) for a in p.actions))
+        self.assertTrue(
+            any(isinstance(a, rot.Alert) and a.kind == "pool_no_account" for a in p.actions)
+        )
+
+    def test_scale_out_blocked_in_rotation_lead_window(self):
+        p = rot.plan(
+            NOW,
+            cfg_pool(lead_s=3600),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [self._active(status=rot.STARTING)],
+            backend_load={"colab-a": load_entry(load1=9, cpu=1, hot_ticks=9)},
+        )
+        self.assertEqual(p.actions, [])
+        self.assertIn("lead", p.reason)
+
+    def test_scale_in_picks_idlest_pool_member(self):
+        leases = [
+            self._active(),
+            pool_lease("L2", "b", "colab-b"),
+            pool_lease("L3", "c", "colab-c"),
+        ]
+        low_since = NOW - 11 * 60
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(
+                    load1=0.5, cpu=1, sessions=1, max_sessions=8, low_since=low_since
+                ),
+                "colab-c": load_entry(
+                    load1=1.2, cpu=1, sessions=2, max_sessions=8, low_since=low_since
+                ),
+            },
+        )
+        self.assertEqual(p.reason, "pool scale in")
+        self.assertEqual(len(p.actions), 1)
+        self.assertIsInstance(p.actions[0], rot.MarkDraining)
+        self.assertEqual(p.actions[0].lease_id, "L2")
+
+    def test_scale_in_requires_full_window(self):
+        leases = [self._active(), pool_lease("L2", "b", "colab-b")]
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(
+                    load1=0.5, cpu=1, sessions=1, max_sessions=8, low_since=NOW - 5 * 60
+                )
+            },
+        )
+        self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+
+    def test_scale_in_requires_sessions_below_half(self):
+        leases = [self._active(), pool_lease("L2", "b", "colab-b")]
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(
+                    load1=0.5, cpu=1, sessions=4, max_sessions=8, low_since=NOW - 11 * 60
+                )
+            },
+        )
+        self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+
+    def test_scale_in_waits_for_existing_drain(self):
+        leases = [
+            self._active(),
+            pool_lease(
+                "L2",
+                "b",
+                "colab-b",
+                draining=True,
+                draining_since=NOW - 10,
+            ),
+            pool_lease("L3", "c", "colab-c"),
+        ]
+        low_since = NOW - 11 * 60
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(
+                    load1=0.5,
+                    cpu=1,
+                    sessions=0,
+                    max_sessions=8,
+                    low_since=low_since,
+                    connections=2,
+                ),
+                "colab-c": load_entry(
+                    load1=0.5, cpu=1, sessions=0, max_sessions=8, low_since=low_since
+                ),
+            },
+        )
+        self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+
+    def test_pool_drain_stops_on_zero_connections(self):
+        leases = [
+            self._active(),
+            pool_lease("L2", "b", "colab-b", draining=True, draining_since=NOW - 10),
+        ]
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            leases,
+            backend_load={"colab-b": load_entry(connections=0)},
+        )
+        self.assertEqual(p.reason, "pool drain complete")
+        stops = [a for a in p.actions if isinstance(a, rot.StopLease)]
+        self.assertEqual([a.lease_id for a in stops], ["L2"])
+
+    def test_pool_drain_stops_after_timeout(self):
+        leases = [
+            self._active(),
+            pool_lease("L2", "b", "colab-b", draining=True, draining_since=NOW - 601),
+        ]
+        p = rot.plan(
+            NOW,
+            cfg_pool(pool={"drain_timeout_s": 600}),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            leases,
+            backend_load={"colab-b": load_entry(connections=5)},
+        )
+        self.assertTrue(any(isinstance(a, rot.StopLease) and a.lease_id == "L2" for a in p.actions))
+
+    def test_pool_drain_waits_before_timeout(self):
+        leases = [
+            self._active(),
+            pool_lease("L2", "b", "colab-b", draining=True, draining_since=NOW - 10),
+        ]
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            leases,
+            backend_load={"colab-b": load_entry(connections=5)},
+        )
+        self.assertFalse(any(isinstance(a, rot.StopLease) for a in p.actions))
+
+    def test_pool_never_marks_active_draining(self):
+        # active 低负载也不在缩容候选里。
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a")],
+            [self._active()],
+            backend_load={
+                "colab-a": load_entry(
+                    load1=0.1, cpu=1, sessions=0, max_sessions=8, low_since=NOW - 3600
+                )
+            },
+        )
+        self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+        self.assertFalse(any(isinstance(a, rot.StopLease) for a in p.actions))
+
+    def test_pool_leases_are_not_active_or_warm(self):
+        pool = [pool_lease("L2", "b", "colab-b")]
+        self.assertIsNone(rot._pick_active(pool))
+        self.assertIsNone(rot._pick_warm(pool))
+        self.assertEqual([item.id for item in rot._pick_pool(pool)], ["L2"])
+        # plan 也不会把 pool 租约误认成 active/warm：会从零建 active。
+        p = rot.plan(NOW, cfg_pool(), [acc("a", "colab-a")], pool, backend_load={})
+        self.assertIsNone(p.active)
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([c.role for c in creates], [rot.ROLE_ACTIVE])
 
 
 class UsageLedgerTest(unittest.TestCase):

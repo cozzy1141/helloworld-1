@@ -17,6 +17,8 @@
 ----
 * active：当前接流量的 lease（``role="active"``）。
 * warm：提前拉起、等待接棒的后继 lease（``role="warm"``）。
+* pool：在轮转之外额外分担流量的池成员（``role="pool"``）。``plan()`` 只在
+  本轮没有任何轮转动作时才计算 pool 的扩容/缩容；轮转优先，pool 让路。
 * draining：active 已确定要下线，新流量不应再进入；等人/时间排空后 stop。
 """
 
@@ -41,6 +43,13 @@ TERMINAL_STATUSES = {STOPPED, FAILED, LOST}
 # 租约角色
 ROLE_ACTIVE = "active"
 ROLE_WARM = "warm"
+ROLE_POOL = "pool"
+
+#: pool 的在册租约硬上限（含 starting/stopping 的重叠窗口）。max_pool 再大也
+#: 不会同时 holding 超过这个数，避免缩容/扩容交错时把账号占满。
+POOL_HOLDING_MAX = 3
+#: “任一后端因 load 被拒新会话”的连续 tick 数（固定 2，不做成配置）。
+POOL_REJECT_TICKS = 2
 
 
 # ── 账号用量与预算 ──────────────────────────────────────────────────────────
@@ -91,6 +100,24 @@ class LeaseView:
 
 
 @dataclass(frozen=True)
+class PoolConfig:
+    """轮转之外的额外算力池（``role="pool"``）的扩容/缩容参数。
+
+    负载口径是 ``load1 / cpu``（每核 load）。缩容永远只挑 pool 成员，active
+    不在候选里；扩容在轮转动作存在的 tick 让路。
+    """
+
+    #: 默认关闭：pool 会额外占 runtime，必须由运维显式打开。
+    enabled: bool = False
+    max_pool: int = 2
+    scale_out_load_per_cpu: float = 3.5
+    scale_out_ticks: int = 3
+    scale_in_load_per_cpu: float = 1.5
+    scale_in_minutes: float = 10.0
+    drain_timeout_s: float = 600.0
+
+
+@dataclass(frozen=True)
 class RotationConfig:
     #: 默认关闭：轮转会在两个账号上同时占 runtime，必须由运维显式打开。
     enabled: bool = False
@@ -100,6 +127,7 @@ class RotationConfig:
     unassign_after_s: float = 900.0  # stop 后多久释放 runtime（0 = 不自动释放）
     min_interval_s: float = 30.0  # 同账号两次分配的礼貌间隔
     min_window_s: float = 1800.0  # 预算不足 30 分钟就不用这个号
+    pool: PoolConfig = field(default_factory=PoolConfig)
 
 
 # ── Action：决策层唯一输出 ──────────────────────────────────────────────────
@@ -160,6 +188,7 @@ class Plan:
     now: float
     active: LeaseView | None = None
     warm: LeaseView | None = None
+    pool: list[LeaseView] = field(default_factory=list)
     actions: list[Any] = field(default_factory=list)
     candidates: list[dict[str, Any]] = field(default_factory=list)
     reason: str = ""
@@ -204,6 +233,108 @@ def _pick_warm(leases: Iterable[LeaseView]) -> LeaseView | None:
         lease for lease in leases if lease.role == ROLE_WARM and lease.status in (STARTING, ACTIVE)
     ]
     return max(rows, key=lambda lease: lease.created) if rows else None
+
+
+def _pick_pool(leases: Iterable[LeaseView]) -> list[LeaseView]:
+    """holding 的 pool 租约（按 created 升序）。
+
+    pool 是多实例，和 ``_pick_active`` / ``_pick_warm`` 不同，这里返回列表。
+    终态（stopped/failed/lost）的 pool 租约不算在册，不占池容量。
+    """
+    rows = [lease for lease in leases if lease.role == ROLE_POOL and _still_holding(lease)]
+    return sorted(rows, key=lambda lease: lease.created)
+
+
+def load_per_cpu(entry: Any) -> float | None:
+    """从 ``backend_load[backend]`` 取每核 load。
+
+    优先用调用方预计算好的 ``load_per_cpu``；否则用 ``load1 / cpu``。
+    缺失、非数值、``cpu <= 0`` 一律返回 None（未知），调用方必须保守处理。
+    """
+    if not isinstance(entry, dict):
+        return None
+    raw = entry.get("load_per_cpu")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+        return float(raw)
+    load = entry.get("load1")
+    cpu = entry.get("cpu")
+    if isinstance(load, bool) or isinstance(cpu, bool):
+        return None
+    if not isinstance(load, (int, float)) or not isinstance(cpu, (int, float)):
+        return None
+    if not math.isfinite(load) or not math.isfinite(cpu) or cpu <= 0:
+        return None
+    return float(load) / float(cpu)
+
+
+def _entry_number(entry: Any, key: str) -> float | None:
+    if not isinstance(entry, dict):
+        return None
+    raw = entry.get(key)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return None
+    return float(raw)
+
+
+def _pool_hot(entry: Any, cfg: RotationConfig) -> bool:
+    """该后端连续 ``scale_out_ticks`` 个 tick 每核 load 都超扩容阈值。"""
+    ratio = load_per_cpu(entry)
+    ticks = _entry_number(entry, "hot_ticks")
+    return (
+        ratio is not None
+        and ratio > cfg.pool.scale_out_load_per_cpu
+        and ticks is not None
+        and ticks >= cfg.pool.scale_out_ticks
+    )
+
+
+def _pool_rejected(entry: Any) -> bool:
+    """该后端连续 ``POOL_REJECT_TICKS`` 个 tick 因 load 拒掉新会话。"""
+    ticks = _entry_number(entry, "reject_ticks")
+    return ticks is not None and ticks >= POOL_REJECT_TICKS
+
+
+def _pool_low_enough(entry: Any, cfg: RotationConfig, now: float) -> bool:
+    """缩容的单后端条件：每核 load 低、持续够久、会话数低于上限一半。"""
+    ratio = load_per_cpu(entry)
+    if ratio is None or ratio >= cfg.pool.scale_in_load_per_cpu:
+        return False
+    low_since = _entry_number(entry, "low_since")
+    if low_since is None or now - low_since < cfg.pool.scale_in_minutes * 60.0:
+        return False
+    sessions = _entry_number(entry, "sessions")
+    max_sessions = _entry_number(entry, "max_sessions")
+    if sessions is None or max_sessions is None or max_sessions <= 0:
+        return False
+    return sessions < max_sessions / 2.0
+
+
+def _pool_serving_backends(active: LeaseView | None, pool: list[LeaseView]) -> list[str]:
+    """负载判断要看“当前在接流量的后端”。
+
+    有 pool 成员时只看非 draining 的成员（缩容中的成员正在退出，不参与
+    “全部 hot / 全部 low” 的判断）；pool 为空时退回当前 active——否则池
+    永远无法从 0 扩起来。
+    """
+    members = [lease.name for lease in pool if lease.status == ACTIVE and not lease.draining]
+    if members:
+        return members
+    if not pool and active is not None and active.name:
+        return [active.name]
+    return []
+
+
+def _in_rotation_lead_window(
+    active: LeaseView | None, warm: LeaseView | None, now: float, cfg: RotationConfig
+) -> bool:
+    """是否处于轮转的 lead/交接窗口；此时不启动新的 pool 扩缩容动作。"""
+    if active is None or active.status == STARTING:
+        return True
+    if warm is not None:
+        return True
+    if active.expires_at is not None and active.expires_at - now <= cfg.lead_s:
+        return True
+    return False
 
 
 def _granted_window(acc: AccountView, cfg: RotationConfig) -> tuple[float, float] | None:
@@ -291,17 +422,56 @@ def plan(
     *,
     active_sessions: int | None = None,
     rescued_leases: Iterable[str] = (),
+    backend_load: dict[str, dict[str, Any]] | None = None,
 ) -> Plan:
-    """给出一轮轮转应该执行的动作。
+    """给出一轮轮转 + pool 应该执行的动作。
 
     ``active_sessions``：当前 active 后端上的会话/任务数；None 表示未知，
     此时 draining 只按 ``drain_timeout_s`` 计时（Phase 1 exec-only 的用法）。
 
     ``rescued_leases``：控制器状态里已经抢救过的 lease id；同一租约不再
     发兜底动作，避免每 30 秒重复拉一次工作区。
+
+    ``backend_load``：backend 名 → 负载快照（``load1`` / ``cpu`` /
+    ``sessions`` / ``max_sessions``，以及控制器维护的连续计数
+    ``hot_ticks`` / ``reject_ticks`` / ``low_since`` 和 ``connections``）。
+    为 None 时 pool 分支整体跳过，轮转分支完全不受影响。
+
+    顺序：先算轮转；本轮有任何轮转动作时 pool 让路（不扩容也不缩容）。
+    只有轮转无动作时才计算 pool：先收尾已 draining 的成员（连接数归 0 或
+    drain 超时 → StopLease），再缩容，最后扩容（每 tick 最多 1 台）。
     """
     accounts = list(accounts)
     leases = list(leases)
+    out = _plan_rotation(
+        now,
+        cfg,
+        accounts,
+        leases,
+        active_sessions=active_sessions,
+        rescued_leases=rescued_leases,
+    )
+    if not cfg.enabled or not cfg.pool.enabled:
+        return out
+    # 轮转优先：只要本轮有动作（建 warm、drain、promote、stop、告警等），
+    # pool 就整轮让路。缺负载信号时同样跳过，不影响任何轮转决策。
+    if out.actions or backend_load is None:
+        return out
+    out.pool = _pick_pool(leases)
+    _apply_pool(out, now, cfg, accounts, leases, backend_load)
+    return out
+
+
+def _plan_rotation(
+    now: float,
+    cfg: RotationConfig,
+    accounts: list[AccountView],
+    leases: list[LeaseView],
+    *,
+    active_sessions: int | None = None,
+    rescued_leases: Iterable[str] = (),
+) -> Plan:
+    """纯轮转决策（原来的 ``plan()`` 主体）。"""
     out = Plan(now=now)
     if not cfg.enabled:
         out.reason = "rotation disabled"
@@ -469,6 +639,146 @@ def plan(
             out.actions.append(FallbackRescue(active.id, active.name))
         out.reason = "no successor account"
     return out
+
+
+# ── pool 扩缩容 ─────────────────────────────────────────────────────────────
+
+
+def _pool_drain_actions(
+    now: float,
+    cfg: RotationConfig,
+    pool: list[LeaseView],
+    backend_load: dict[str, dict[str, Any]],
+) -> list[Any]:
+    """已 draining 的 pool 成员：连接数归 0 或超时后 Stop。
+
+    active 永远不在这个列表里（pool 由 ``_pick_pool`` 限定 role=pool）。
+    连接数未知时只按 pool.drain_timeout_s 计时，宁可多等。
+    """
+    actions: list[Any] = []
+    for lease in pool:
+        if not lease.draining:
+            continue
+        connections = _entry_number(backend_load.get(lease.name), "connections")
+        drained = connections is not None and connections <= 0
+        if not drained and lease.draining_since is not None:
+            drained = now - lease.draining_since >= cfg.pool.drain_timeout_s
+        if drained:
+            actions.append(StopLease(lease.id, False))
+    return actions
+
+
+def _pool_scale_in(
+    now: float,
+    cfg: RotationConfig,
+    pool: list[LeaseView],
+    backend_load: dict[str, dict[str, Any]],
+) -> MarkDraining | None:
+    """全部 pool 后端持续低负载且会话数低于上限一半 → 挑最闲的成员 drain。
+
+    同一时间只允许一个 pool 成员处于 draining/stopping，避免连续缩容把池
+    抽空；active 不在候选里，所以轮转主链路不受影响。
+    """
+    candidates = [lease for lease in pool if lease.status == ACTIVE and not lease.draining]
+    if not candidates:
+        return None
+    # 已有成员在退出：先等它走完，本轮不再挑第二个。
+    if any(lease.draining or lease.status == STOPPING for lease in pool):
+        return None
+    if not all(_pool_low_enough(backend_load.get(lease.name), cfg, now) for lease in candidates):
+        return None
+
+    def _cost(lease: LeaseView) -> tuple[float, float, str]:
+        entry = backend_load.get(lease.name)
+        ratio = load_per_cpu(entry)
+        sessions = _entry_number(entry, "sessions")
+        return (ratio if ratio is not None else 0.0, sessions or 0.0, lease.name)
+
+    target = min(candidates, key=_cost)
+    return MarkDraining(target.id, target.name)
+
+
+def _pool_scale_out(
+    now: float,
+    cfg: RotationConfig,
+    accounts: list[AccountView],
+    leases: list[LeaseView],
+    pool: list[LeaseView],
+    active: LeaseView | None,
+    backend_load: dict[str, dict[str, Any]],
+) -> list[Any]:
+    """扩容 1 台 pool（每 tick 最多 1 台）。
+
+    触发条件（任一）：
+    * 全部在池后端每核 load 连续 ``scale_out_ticks`` 个 tick 超阈值；
+    * 任一在池后端连续 ``POOL_REJECT_TICKS`` 个 tick 因 load 拒新会话。
+    任何 pool 成员还在 starting、池已满、或轮转 lead 窗口内都不扩容。
+    """
+    hard_cap = min(cfg.pool.max_pool, POOL_HOLDING_MAX)
+    if len(pool) >= hard_cap:
+        return []
+    if any(lease.status == STARTING for lease in pool):
+        return []
+    if _in_rotation_lead_window(active, _pick_warm(leases), now, cfg):
+        return []
+
+    serving = _pool_serving_backends(active, pool)
+    if not serving:
+        return []
+    entries = [backend_load.get(name) for name in serving]
+    hot_all = all(_pool_hot(entry, cfg) for entry in entries)
+    rejected_any = any(_pool_rejected(entry) for entry in entries)
+    if not hot_all and not rejected_any:
+        return []
+
+    # pool 扩张失败过的账号当轮不重选，避免连续撞 412。holding 的账号
+    # 由 pick_account 自己排除（pool 租约也是 holding）。
+    failed_pool_accounts = {
+        lease.account
+        for lease in leases
+        if lease.role == ROLE_POOL and lease.status in (FAILED, LOST) and lease.account
+    }
+    acc, rows = pick_account(now, cfg, accounts, leases, exclude=failed_pool_accounts)
+    if acc is None:
+        return [Alert("pool_no_account", "池负载高但没有可用账号")]
+    grant = _granted_window(acc, cfg)
+    if grant is None:  # pragma: no cover - pick_account 已过滤预算不足
+        return [Alert("pool_no_account", "池负载高但没有可用账号（预算不足）")]
+    return [CreateLease(acc.slug, acc.backend, grant[0], ROLE_POOL)]
+
+
+def _apply_pool(
+    out: Plan,
+    now: float,
+    cfg: RotationConfig,
+    accounts: list[AccountView],
+    leases: list[LeaseView],
+    backend_load: dict[str, dict[str, Any]],
+) -> None:
+    """在轮转无动作时计算 pool 动作，直接写进 ``out``。"""
+    pool = out.pool
+    stops = _pool_drain_actions(now, cfg, pool, backend_load)
+    if stops:
+        out.actions += stops
+        out.reason = "pool drain complete"
+        return
+
+    if _in_rotation_lead_window(out.active, out.warm, now, cfg):
+        out.reason = "pool yield to rotation lead"
+        return
+
+    draining = _pool_scale_in(now, cfg, pool, backend_load)
+    if draining is not None:
+        out.actions.append(draining)
+        out.reason = "pool scale in"
+        return
+
+    scale_out = _pool_scale_out(now, cfg, accounts, leases, pool, out.active, backend_load)
+    if scale_out:
+        out.actions += scale_out
+        out.reason = "pool scale out"
+        return
+    # 没有 pool 动作时保留轮转给出的 reason（通常是 healthy）。
 
 
 # ── 滚动用量账本 ────────────────────────────────────────────────────────────
