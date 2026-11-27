@@ -21,12 +21,16 @@ func TestIsRetryableTurnFailure(t *testing.T) {
 		{"502 rejected", "rejected", "API Error: 502 Bad Gateway", true},
 		{"503 rejected", "rejected", "503 Service Unavailable", true},
 		{"429 rejected", "rejected", "API Error: 429 too many requests", true},
+		{"500 rejected (D 新增)", "rejected", "API Error: 500 Internal Server Error", true},
+		{"408 rejected (D 新增)", "rejected", "API Error: 408 Request Timeout", true},
+		{"409 not retried (D 不加)", "rejected", "API Error: 409 Conflict", false},
 		{"overloaded rejected", "rejected", "the model is overloaded, try again", true},
 		{"529 overloaded keyword", "rejected", "API Error: 529 overloaded", true},
 		{"gateway timeout words", "rejected", "gateway time-out after 100s", true},
 		{"error stopReason 504", "error", "Pi agent ended with an error: 504", true},
 		{"400 not retried", "rejected", "API Error: 400 Bad Request", false},
 		{"401 not retried", "rejected", "API Error: 401 Unauthorized", false},
+		{"402 not retried (D 新增)", "rejected", "API Error: 402 Payment Required", false},
 		{"403 not retried", "rejected", "API Error: 403 Forbidden", false},
 		{"404 not retried", "error", "API Error: 404 Not Found", false},
 		{"end_turn with explicit 504 retried", "end_turn", "API Error: 504", true},
@@ -41,6 +45,17 @@ func TestIsRetryableTurnFailure(t *testing.T) {
 		{"end_turn plain summary not retried", "end_turn", "Done. Crawl is running in the background.", false},
 		{"rejected 1504 not retried", "rejected", "Catalog works — 1,504 instruments.", false},
 		{"rejected version 2.504 not retried", "rejected", "version 2.504 released", false},
+		{"context window veto beats 504", "rejected", "API Error: 504 context window exceeded", false},
+		{"prompt too long veto beats 504", "rejected", "prompt too long, API Error: 504", false},
+		{"token limit veto beats 429", "rejected", "token limit reached, 429", false},
+		{"exceeds context veto beats 504", "rejected", "input exceeds maximum context length, 504", false},
+		{"413 veto beats 504", "rejected", "API Error: 413 Payload Too Large, 504", false},
+		{"budget exhausted 429 veto (F 1-1)", "rejected", "API Error: 429 Budget exhausted", false},
+		{"insufficient_quota veto", "rejected", "insufficient_quota", false},
+		{"quota exceeded veto", "rejected", "You exceeded your quota", false},
+		{"credit depleted veto", "rejected", "credit balance depleted", false},
+		{"bare budget word is not a veto", "rejected", "API Error: 504, check budget settings later", true},
+		{"unknown not retried", "rejected", "something unexpected happened", false},
 		{"cancelled never retried", "cancelled", "API Error: 504", false},
 		{"rejected without marker not retried", "rejected", "content policy refusal", false},
 		{"empty", "rejected", "", false},
@@ -115,6 +130,16 @@ func TestTurnRetrierNoRetryCauseMatchesDecision(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("应记 NO-RETRY，现有日志：%v", lines)
+	}
+	// 否决感知的 cause：被否决的 504/429 不是可重试原因，cause 为空。
+	if got := RetryableCause("rejected", "API Error: 504 context window exceeded"); got != "" {
+		t.Fatalf("上下文耗尽否决后不应有 cause，got %q", got)
+	}
+	if got := RetryableCause("rejected", "API Error: 429 Budget exhausted"); got != "" {
+		t.Fatalf("预算耗尽否决后不应有 cause，got %q", got)
+	}
+	if got := RetryableCause("rejected", "API Error: 500 Internal Server Error"); got != "HTTP 500" {
+		t.Fatalf("500 的 cause 应为 HTTP 500，got %q", got)
 	}
 }
 
@@ -205,11 +230,12 @@ func TestParseAgentMessageChunk(t *testing.T) {
 	}
 }
 
-// retryHarness 是 TurnRetrier 的测试支架：短退避 + 捕获注入。
+// retryHarness 是 TurnRetrier 的测试支架：短退避 + 捕获注入 + 捕获日志。
 type retryHarness struct {
 	tr     *TurnRetrier
 	mu     sync.Mutex
 	inject []string
+	logs   []string
 	ch     chan string
 }
 
@@ -217,7 +243,11 @@ func newRetryHarness(t *testing.T, attempts int) *retryHarness {
 	t.Helper()
 	h := &retryHarness{ch: make(chan string, 16)}
 	cfg := TurnRetryConfig{Attempts: attempts, BaseDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond}
-	h.tr = NewTurnRetrier(cfg, func(string, ...any) {}, func(line []byte) {
+	h.tr = NewTurnRetrier(cfg, func(format string, args ...any) {
+		h.mu.Lock()
+		h.logs = append(h.logs, fmt.Sprintf(format, args...))
+		h.mu.Unlock()
+	}, func(line []byte) {
 		h.mu.Lock()
 		h.inject = append(h.inject, string(line))
 		h.mu.Unlock()
@@ -225,6 +255,24 @@ func newRetryHarness(t *testing.T, attempts int) *retryHarness {
 	})
 	t.Cleanup(func() { h.tr.Flush() })
 	return h
+}
+
+// hasLog 断言决策日志里出现过含 substr 的行。
+func (h *retryHarness) hasLog(substr string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, l := range h.logs {
+		if strings.Contains(l, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// chunkTextLine 拼一行 agent_message_chunk（agent 文本，参与判定）。
+func chunkTextLine(text string) []byte {
+	t, _ := json.Marshal(text)
+	return []byte("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":" + string(t) + "}}}}\n")
 }
 
 func (h *retryHarness) waitInject(t *testing.T) string {
@@ -596,4 +644,239 @@ func TestInputAppend(t *testing.T) {
 	if end := in.End(); end != 11 {
 		t.Fatalf("End 应为 11，got %d", end)
 	}
+}
+
+// TestDecideTurnRetryRules：D §3.1 翻译总表 + §7 阴性对照，判定级。
+func TestDecideTurnRetryRules(t *testing.T) {
+	cases := []struct {
+		name       string
+		stopReason string
+		errText    string
+		wantRetry  bool
+		wantRule   string
+	}{
+		{"504", "rejected", "API Error: 504 Gateway time-out", true, "code:504"},
+		{"500 新增", "rejected", "API Error: 500 Internal Server Error", true, "code:500"},
+		{"408 新增", "rejected", "API Error: 408 Request Timeout", true, "code:408"},
+		{"409 不加", "rejected", "API Error: 409 Conflict", false, "no-signal"},
+		{"402 新增", "rejected", "API Error: 402 Payment Required", false, "non-retryable:402"},
+		{"401", "rejected", "API Error: 401 Unauthorized", false, "non-retryable:401"},
+		{"403", "rejected", "API Error: 403 Forbidden", false, "non-retryable:403"},
+		{"overloaded 关键词", "rejected", "the model is overloaded", true, "keyword:overloaded"},
+		{"gateway timeout 关键词", "rejected", "Gateway Time-Out after 100s", true, "keyword:gateway time out"},
+		{"rate limit 关键词", "rejected", "rate limit exceeded, try later", true, "keyword:rate limit"},
+		{"上下文耗尽否决 504", "rejected", "API Error: 504 context window exceeded", false, "veto:context-window"},
+		{"prompt too long 否决", "rejected", "prompt too long, API Error: 504", false, "veto:context-window"},
+		{"token limit 否决 429", "rejected", "token limit reached, 429", false, "veto:context-window"},
+		{"exceeds context 否决", "rejected", "input exceeds maximum context length, 504", false, "veto:context-window"},
+		{"413 否决 504", "rejected", "API Error: 413 Payload Too Large, 504", false, "veto:payload-too-large"},
+		{"预算耗尽否决 429", "rejected", "API Error: 429 Budget exhausted", false, "veto:budget-exhausted"},
+		{"insufficient_quota 否决", "rejected", "insufficient_quota", false, "veto:budget-exhausted"},
+		{"quota exceeded 否决", "rejected", "You exceeded your quota", false, "veto:budget-exhausted"},
+		{"credit depleted 否决", "rejected", "credit balance depleted", false, "veto:budget-exhausted"},
+		{"unknown 不重试", "rejected", "something unexpected happened", false, "no-signal"},
+		{"end_turn 不参与判定", "end_turn", "API Error: 504", false, "not-failed"},
+	}
+	for _, c := range cases {
+		dec := decideTurnRetry(c.stopReason, c.errText)
+		if dec.retry != c.wantRetry || dec.rule != c.wantRule {
+			t.Errorf("%s: decideTurnRetry = (%v, %q), want (%v, %q)",
+				c.name, dec.retry, dec.rule, c.wantRetry, c.wantRule)
+		}
+	}
+}
+
+// TestDeterministicTurnBackoff：D §3.2 收敛值——默认 120s/480s 时
+// 第 1/2/3 次等待落在 96–144 / 192–288 / 384–576 秒，且同一输入确定。
+func TestDeterministicTurnBackoff(t *testing.T) {
+	cfg := DefaultTurnRetryConfig()
+	ranges := []struct {
+		attempt int
+		lo, hi  time.Duration
+	}{
+		{1, 96 * time.Second, 144 * time.Second},
+		{2, 192 * time.Second, 288 * time.Second},
+		{3, 384 * time.Second, 576 * time.Second},
+		{4, 384 * time.Second, 576 * time.Second}, // 标称封顶 480s，第 4 次仍在同一区间
+	}
+	for _, r := range ranges {
+		d := deterministicTurnBackoff(cfg.BaseDelay, cfg.MaxDelay, r.attempt, "sess-1")
+		if d < r.lo || d > r.hi {
+			t.Errorf("attempt %d: backoff = %s, want [%s, %s]", r.attempt, d, r.lo, r.hi)
+		}
+		if d2 := deterministicTurnBackoff(cfg.BaseDelay, cfg.MaxDelay, r.attempt, "sess-1"); d2 != d {
+			t.Errorf("attempt %d: 同一输入两次结果不同：%s vs %s", r.attempt, d, d2)
+		}
+	}
+	// 不同会话的种子不同，但都落在同一区间内（区间本身与种子无关）。
+	for _, sid := range []string{"a", "b", "sess-xyz", "01a21d0e-0000-4000-8000-000000000000", ""} {
+		d := deterministicTurnBackoff(cfg.BaseDelay, cfg.MaxDelay, 1, sid)
+		if d < 96*time.Second || d > 144*time.Second {
+			t.Errorf("session %q: attempt 1 backoff = %s, want [96s, 144s]", sid, d)
+		}
+	}
+}
+
+// TestComputeRetryDelayRetryAfter：D §3.3——Retry-After 取大者且封顶 480s。
+func TestComputeRetryDelayRetryAfter(t *testing.T) {
+	cfg := DefaultTurnRetryConfig()
+	dec := decideTurnRetry("rejected", "API Error: 504 Gateway time-out")
+	if !dec.retry || dec.rule != "code:504" {
+		t.Fatalf("前置判定不对：%+v", dec)
+	}
+	// 无 retry_after：本地退避 96–144s，rule 不变。
+	if d, rule := computeRetryDelay(cfg, 1, "sess-1", "API Error: 504", dec); d < 96*time.Second || d > 144*time.Second || rule != "code:504" {
+		t.Errorf("无 retry_after: delay=%s rule=%q, want [96s,144s] code:504", d, rule)
+	}
+	// retry_after=130：sess-1 第 1 次本地退避为 122.4s（确定性），130 更大
+	// 则取大者，delay=130s，rule=retry-after:130。
+	if d, rule := computeRetryDelay(cfg, 1, "sess-1", "API Error: 504 retry_after=130", dec); d != 130*time.Second || rule != "retry-after:130" {
+		t.Errorf("retry_after=130: delay=%s rule=%q, want 130s retry-after:130", d, rule)
+	}
+	// retry_after=200：大于本地上限 144s，取大者，delay=200s。
+	if d, rule := computeRetryDelay(cfg, 1, "sess-1", "API Error: 504 retry_after=200", dec); d != 200*time.Second || rule != "retry-after:200" {
+		t.Errorf("retry_after=200: delay=%s rule=%q, want 200s retry-after:200", d, rule)
+	}
+	// retry_after=30：小于本地退避，不生效。
+	if d, rule := computeRetryDelay(cfg, 1, "sess-1", "API Error: 504 retry_after=30", dec); d < 96*time.Second || d > 144*time.Second || rule != "code:504" {
+		t.Errorf("retry_after=30: delay=%s rule=%q, want [96s,144s] code:504", d, rule)
+	}
+	// retry_after=3600：封顶 480s，rule=retry-after:480。
+	if d, rule := computeRetryDelay(cfg, 1, "sess-1", "API Error: 504 retry-after: 3600", dec); d != 480*time.Second || rule != "retry-after:480" {
+		t.Errorf("retry-after=3600: delay=%s rule=%q, want 480s retry-after:480", d, rule)
+	}
+	// 第 2 次 retry_after=250：sess-1 第 2 次本地退避为 211.2s（确定性），
+	// 250 更大则取大者，delay=250s，rule=retry-after:250。
+	if d, rule := computeRetryDelay(cfg, 2, "sess-1", "API Error: 504 retry_after=250", dec); d != 250*time.Second || rule != "retry-after:250" {
+		t.Errorf("第 2 次 retry_after=250: delay=%s rule=%q, want 250s retry-after:250", d, rule)
+	}
+}
+
+// TestTurnRetrierScheduledRuleAndOutcomeSaved：D §7 验收 1–3——504 排期
+// 记 rule=code:504 + trace=，重试 turn 以 end_turn 结束记 OUTCOME saved。
+func TestTurnRetrierScheduledRuleAndOutcomeSaved(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.SetTraceID("trace-1")
+	h.tr.ObserveClientLine([]byte(promptReq))
+	if got := h.tr.ObserveServerLine([]byte(chunk504)); string(got) != chunk504 {
+		t.Fatalf("chunk 应原样放行，got %q", got)
+	}
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("可重试的 rejected 应扣住，got %q", got)
+	}
+	if !h.hasLog("TURN-RETRY-SCHEDULED") || !h.hasLog("rule=code:504") {
+		t.Fatalf("排期应记 rule=code:504，现有日志：%v", h.logs)
+	}
+	if !h.hasLog("trace=trace-1") {
+		t.Fatalf("决策日志应带 trace=trace-1，现有日志：%v", h.logs)
+	}
+	h.waitInject(t)
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-1\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	got := h.tr.ObserveServerLine([]byte(endTurn))
+	if got == nil || !bytes.Contains(got, []byte(`"id":7`)) || !bytes.Contains(got, []byte("end_turn")) {
+		t.Fatalf("重试成功响应应改回原 id 放行，got %q", got)
+	}
+	if !h.hasLog("TURN-RETRY-OUTCOME saved") {
+		t.Fatalf("重试 turn 以 end_turn 结束应记 OUTCOME saved，现有日志：%v", h.logs)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// TestTurnRetrier500Scheduled：500 新增可重试码，排期 rule=code:500。
+func TestTurnRetrier500Scheduled(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine(chunkTextLine("API Error: 500 Internal Server Error"))
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("500 的 rejected 应扣住，got %q", got)
+	}
+	if !h.hasLog("rule=code:500") {
+		t.Fatalf("排期应记 rule=code:500，现有日志：%v", h.logs)
+	}
+	h.waitInject(t)
+}
+
+// TestTurnRetrierExhaustedOutcome：3 次重试 turn 全部 rejected 后，
+// 原 rejected 放行（id 改回 7）且记 OUTCOME exhausted。
+func TestTurnRetrierExhaustedOutcome(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine([]byte(chunk504))
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("第 1 次 rejected 应扣住，got %q", got)
+	}
+	var last []byte
+	for i := 1; i <= 3; i++ {
+		h.waitInject(t)
+		h.tr.ObserveServerLine([]byte(chunk504))
+		resp := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-" + string(rune('0'+i)) + "\",\"result\":{\"stopReason\":\"rejected\"}}\n"
+		last = h.tr.ObserveServerLine([]byte(resp))
+		if i < 3 && last != nil {
+			t.Fatalf("第 %d 次重试 rejected 应扣住，got %q", i, last)
+		}
+	}
+	if last == nil || !bytes.Contains(last, []byte(`"id":7`)) {
+		t.Fatalf("预算用尽后应放行改回原 id 的响应，got %q", last)
+	}
+	if !h.hasLog("TURN-RETRY-OUTCOME exhausted") {
+		t.Fatalf("预算用尽应记 OUTCOME exhausted，现有日志：%v", h.logs)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// TestTurnRetrierSkipRules：D §7 阴性对照——401/403、402、上下文耗尽否决、
+// 预算耗尽否决、unknown 一律 SKIP（带 rule=）+ OUTCOME skipped，不注入。
+func TestTurnRetrierSkipRules(t *testing.T) {
+	cases := []struct {
+		name     string
+		errText  string
+		wantRule string
+	}{
+		{"401", "API Error: 401 Unauthorized", "non-retryable:401"},
+		{"403", "API Error: 403 Forbidden", "non-retryable:403"},
+		{"402 新增", "API Error: 402 Payment Required", "non-retryable:402"},
+		{"上下文耗尽否决", "API Error: 504 context window exceeded", "veto:context-window"},
+		{"预算耗尽否决", "API Error: 429 Budget exhausted", "veto:budget-exhausted"},
+		{"unknown 无信号", "something unexpected happened", "no-signal"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newRetryHarness(t, 3)
+			h.tr.SetTraceID("trace-1")
+			h.tr.ObserveClientLine([]byte(promptReq))
+			h.tr.ObserveServerLine(chunkTextLine(c.errText))
+			got := h.tr.ObserveServerLine([]byte(rejected7))
+			if got == nil || string(got) != rejected7 {
+				t.Fatalf("不可重试的 rejected 应原样放行，got %q", got)
+			}
+			if !h.hasLog("TURN-RETRY-SKIP") || !h.hasLog("rule="+c.wantRule) {
+				t.Fatalf("应记 SKIP rule=%s，现有日志：%v", c.wantRule, h.logs)
+			}
+			if !h.hasLog("TURN-RETRY-OUTCOME skipped") {
+				t.Fatalf("应记 OUTCOME skipped，现有日志：%v", h.logs)
+			}
+			if !h.hasLog("trace=trace-1") {
+				t.Fatalf("决策日志应带 trace=trace-1，现有日志：%v", h.logs)
+			}
+			h.noInject(t, 100*time.Millisecond)
+		})
+	}
+}
+
+// TestTurnRetrierEndTurnOutcomeSkipped：正常 end_turn 不重试，记 OUTCOME skipped。
+func TestTurnRetrierEndTurnOutcomeSkipped(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine(chunkTextLine("Done. Crawl is running in the background."))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
+		t.Fatalf("end_turn 应原样放行，got %q", got)
+	}
+	if h.hasLog("TURN-RETRY-SCHEDULED") {
+		t.Fatalf("end_turn 不应排期，现有日志：%v", h.logs)
+	}
+	if !h.hasLog("TURN-RETRY-OUTCOME skipped") {
+		t.Fatalf("正常 end_turn 应记 OUTCOME skipped，现有日志：%v", h.logs)
+	}
+	h.noInject(t, 100*time.Millisecond)
 }

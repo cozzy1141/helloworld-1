@@ -1175,6 +1175,8 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 			}
 		},
 	)
+	// 决策日志带 run 级 trace=，便于按 run 归因（F §4.3(a)）。
+	r.turnRetry.SetTraceID(cfg.trace)
 	r.mcpCanonical = f.mcpWrapper
 	return r
 }
