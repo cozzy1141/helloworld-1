@@ -1098,7 +1098,6 @@ function renderDriveAccount(a) {
       (a.quota_checked_at ? ` · 更新于 ${new Date(a.quota_checked_at * 1000).toLocaleString()}` : '')
     : (a.quota_error || '点卡片里的「测试」获取真实配额');
   const actions = slug ? `<div class="row card-actions">
-      <button class="act" data-drive-test="${esc(slug)}">测试</button>
       ${a.primary ? pill('当前主账号', 'ok')
         : `<button class="act" data-drive-primary="${esc(slug)}">设为主账号</button>`}
     </div>` : '';
@@ -1113,6 +1112,7 @@ function renderDriveAccount(a) {
       ${a.token_expired ? pill('token 已过期', 'bad') : pill('token 有效', 'ok')}
       <span class="spacer"></span>
       <span class="hint mono quota" title="${esc(quotaTitle)}">${esc(quotaText)}</span>
+      ${slug ? `<button class="act ghost" data-drive-test="${esc(slug)}">测试</button>` : ''}
       <button class="act ghost" data-drive-toggle aria-expanded="false">详情</button>
       ${slug ? `<button class="act ghost danger" data-drive-delete="${esc(slug)}">删除</button>` : ''}
     </div>
