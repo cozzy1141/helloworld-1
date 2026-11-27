@@ -13,6 +13,7 @@ package relay
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -68,6 +69,15 @@ type BackendSpec struct {
 	Addr string
 }
 
+// listenRetryBackoff 是绑端口失败后的最短重试间隔。策略是每 2 秒扫一次的，
+// 没有退避时一个坏地址会把日志刷屏（2026-11-27 的 19002 双绑事故）。
+const listenRetryBackoff = 30 * time.Second
+
+type listenFailure struct {
+	addr string
+	at   time.Time
+}
+
 // Server 持有已注册的执行端并负责转发。
 type Server struct {
 	cfg      Config
@@ -82,9 +92,11 @@ type Server struct {
 
 	// 动态后端：specMu 保护 specs/listeners，不与上面的 agents 锁混用，
 	// 避免「关监听」时阻塞注册/转发。
-	specMu    sync.Mutex
-	specs     map[string]string // 后端名 -> 本机监听地址
-	listeners map[string]net.Listener
+	specMu     sync.Mutex
+	specs      map[string]string // 后端名 -> 本机监听地址
+	listeners  map[string]net.Listener
+	addrs      map[string]string        // 本机地址 -> 占用它的后端名（"" = 本进程保留，如 group 注册端口）
+	listenFail map[string]listenFailure // 后端名 -> 最近一次绑端口失败（退避用）
 
 	emptyLog sync.Map // 后端名 -> *rateLog，空载拒绝日志限频
 }
@@ -156,75 +168,241 @@ func (s *Server) SyncBackends() (added, removed []string) {
 	}
 
 	s.specMu.Lock()
+	defer s.specMu.Unlock()
+
 	for name, ln := range s.listeners {
 		if _, ok := want[name]; ok {
 			continue
 		}
+		addr := s.specs[name]
+		if s.sharedByOther(name, ln) {
+			// 地址被别的后端复用：只摘掉自己的条目，别关共享的 socket。
+			delete(s.listeners, name)
+			delete(s.specs, name)
+			if cur, ok := s.addrs[addr]; ok && cur == name {
+				for other, oln := range s.listeners {
+					if oln == ln {
+						s.addrs[addr] = other
+						break
+					}
+				}
+			}
+			s.detachBackend(name)
+			removed = append(removed, name)
+			continue
+		}
 		// 后端被移除：先关监听（新请求立即失败），再踢掉已挂载的执行端。
-		_ = ln.Close()
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			// 关不掉就保留条目，下一轮再试；不能让 map 与实际 socket 脱节。
+			s.cfg.Logf("BACKEND %s 关闭监听 %s 失败：%v（保留条目，稍后重试）", name, addr, err)
+			continue
+		}
 		delete(s.listeners, name)
 		delete(s.specs, name)
-		s.mu.Lock()
-		delete(s.allowed, name)
-		delete(s.slots, name)
-		ag := s.agents[name]
-		delete(s.agents, name)
-		s.mu.Unlock()
-		if ag != nil {
-			ag.mux.Close()
+		delete(s.listenFail, name)
+		if cur, ok := s.addrs[addr]; ok && cur == name {
+			delete(s.addrs, addr)
 		}
+		s.detachBackend(name)
 		removed = append(removed, name)
 	}
 	for name, addr := range want {
-		if old, ok := s.listeners[name]; ok {
-			if s.specs[name] == addr {
-				continue
-			}
-			// 同名后端改了监听地址：先在新地址开监听，成功后再关旧端口。
-			// 这样端口写错时旧后端仍然可用，不会因为一次坏配置把在线执行端断掉。
-			ln, err := net.Listen("tcp", addr)
-			if err != nil {
-				s.cfg.Logf("BACKEND %s 改地址 %s -> %s: %v（保留旧监听）", name, s.specs[name], addr, err)
-				continue
-			}
-			s.listeners[name] = ln
-			s.specs[name] = addr
-			_ = old.Close()
-			s.cfg.Logf("relay backend %s -> %s（地址热更新，旧端口已关闭）", name, ln.Addr())
-			go s.ServeBackend(ln, name)
-			added = append(added, name)
+		curAddr, listening := s.specs[name]
+		ln, hasLn := s.listeners[name]
+		if hasLn && listening && sameAddr(curAddr, addr) {
 			continue
 		}
-		ln, err := net.Listen("tcp", addr)
+
+		// 目标地址已被本进程持有：别的后端绑着就复用它的 listener；被保留
+		// （group 注册端口）就静默跳过。两者都不调 net.Listen、不记错误。
+		if holder, ok := s.holderOf(addr); ok {
+			if holder == "" {
+				continue
+			}
+			if hln := s.listeners[holder]; hln != nil {
+				s.listeners[name] = hln
+				s.specs[name] = addr
+				s.attachBackend(name)
+				delete(s.listenFail, name)
+				if hasLn && ln != hln {
+					s.closeOld(name, curAddr, ln)
+				}
+				s.cfg.Logf("BACKEND %s 复用本进程已绑定的地址 %s（由后端 %s 持有）", name, addr, holder)
+				added = append(added, name)
+				continue
+			}
+			delete(s.addrs, addr) // 索引陈旧：持有者的监听已经不在了
+		}
+
+		// 同名后端改了监听地址、或首次开端口。先在新地址开监听，成功后再关
+		// 旧端口：端口写错时旧后端仍然可用，不会因为一次坏配置把在线执行端断掉。
+		if !s.mayListen(name, addr) {
+			continue
+		}
+		nln, err := net.Listen("tcp", addr)
 		if err != nil {
-			s.cfg.Logf("BACKEND %s listen %s: %v（跳过，其它后端不受影响）", name, addr, err)
+			s.listenFail[name] = listenFailure{addr: addr, at: time.Now()}
+			s.cfg.Logf("BACKEND %s listen %s: %v（%s 后重试）", name, addr, err, listenRetryBackoff)
 			continue
 		}
-		s.listeners[name] = ln
+		s.listeners[name] = nln
 		s.specs[name] = addr
-		s.mu.Lock()
-		s.allowed[name] = true
-		if s.slots[name] == nil {
-			s.slots[name] = make(chan struct{}, s.cfg.MaxConns)
+		s.addrs[addr] = name
+		s.attachBackend(name)
+		delete(s.listenFail, name)
+		if hasLn && ln != nil {
+			s.closeOld(name, curAddr, ln)
+			s.cfg.Logf("relay backend %s -> %s（地址热更新，旧端口 %s 已释放）", name, nln.Addr(), curAddr)
+		} else {
+			s.cfg.Logf("relay backend %s -> %s（热加载）", name, nln.Addr())
 		}
-		s.mu.Unlock()
-		s.cfg.Logf("relay backend %s -> %s（热加载）", name, ln.Addr())
-		go s.ServeBackend(ln, name)
+		go s.ServeBackend(nln, name)
 		added = append(added, name)
 	}
-	s.specMu.Unlock()
 	sort.Strings(added)
 	sort.Strings(removed)
 	return added, removed
 }
 
+// ReserveAddr 把 addr 记为本进程已持有的地址（例如 group 自己的注册端口）。
+// 之后任何期望绑定同一地址的动态后端都会被静默跳过，不会再每 2 秒
+// net.Listen 失败一次刷日志。
+func (s *Server) ReserveAddr(addr string) {
+	if addr == "" {
+		return
+	}
+	s.specMu.Lock()
+	if s.addrs == nil {
+		s.addrs = map[string]string{}
+	}
+	s.addrs[addr] = ""
+	s.specMu.Unlock()
+}
+
+// attachBackend 放开注册白名单并准备连接配额。
+func (s *Server) attachBackend(name string) {
+	s.mu.Lock()
+	s.allowed[name] = true
+	if s.slots[name] == nil {
+		s.slots[name] = make(chan struct{}, s.cfg.MaxConns)
+	}
+	s.mu.Unlock()
+}
+
+// detachBackend 撤销白名单、配额，并踢掉挂在该名下的执行端。
+func (s *Server) detachBackend(name string) {
+	s.mu.Lock()
+	delete(s.allowed, name)
+	delete(s.slots, name)
+	ag := s.agents[name]
+	delete(s.agents, name)
+	s.mu.Unlock()
+	if ag != nil {
+		ag.mux.Close()
+	}
+}
+
+// sharedByOther 报告除 name 之外是否还有后端用着同一个 listener。
+func (s *Server) sharedByOther(name string, ln net.Listener) bool {
+	for other, oln := range s.listeners {
+		if other != name && oln == ln {
+			return true
+		}
+	}
+	return false
+}
+
+// holderOf 返回本进程已经占用 addr 的后端名；"" 表示已被保留但不是后端。
+func (s *Server) holderOf(addr string) (string, bool) {
+	for a, name := range s.addrs {
+		if sameAddr(a, addr) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// mayListen 实现绑端口失败的退避：同一地址失败后 30 秒内不再重试；期望
+// 地址变了则立即重试。
+func (s *Server) mayListen(name, addr string) bool {
+	f, ok := s.listenFail[name]
+	if !ok {
+		return true
+	}
+	if !sameAddr(f.addr, addr) {
+		return true
+	}
+	return time.Since(f.at) >= listenRetryBackoff
+}
+
+// closeOld 关闭改地址前的旧监听；失败只记日志、不动新条目。
+func (s *Server) closeOld(name, addr string, ln net.Listener) {
+	if ln == nil {
+		return
+	}
+	if s.sharedByOther(name, ln) {
+		// 还有别的后端在用它：不关 socket，但要把地址归属转给仍在用的后端，
+		// 否则索引会指向已改地址的 name。
+		if cur, ok := s.addrs[addr]; ok && cur == name {
+			for other, oln := range s.listeners {
+				if other != name && oln == ln {
+					s.addrs[addr] = other
+					break
+				}
+			}
+		}
+		return
+	}
+	if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		s.cfg.Logf("BACKEND %s 关闭旧监听 %s 失败：%v（保留地址索引）", name, addr, err)
+		return
+	}
+	if cur, ok := s.addrs[addr]; ok && cur == name {
+		delete(s.addrs, addr)
+	}
+}
+
+// sameAddr 判断两个监听地址是否指向同一端口。空 host / 0.0.0.0 / :: 视为
+// 通配，和任何 host 的同端口地址都算冲突。
+func sameAddr(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ah, ap, err1 := net.SplitHostPort(a)
+	bh, bp, err2 := net.SplitHostPort(b)
+	if err1 != nil || err2 != nil || ap != bp {
+		return false
+	}
+	return ah == bh || isWildcardHost(ah) || isWildcardHost(bh)
+}
+
+func isWildcardHost(h string) bool {
+	return h == "" || h == "0.0.0.0" || h == "::"
+}
+
 // CloseBackends 关掉动态后端的所有监听（静态后端由调用方自己管）。
+// 关不掉的条目保留在 map 里，避免与实际 socket 脱节。
 func (s *Server) CloseBackends() {
 	s.specMu.Lock()
 	defer s.specMu.Unlock()
+	seen := make(map[net.Listener]bool)
 	for name, ln := range s.listeners {
-		_ = ln.Close()
+		if seen[ln] {
+			delete(s.listeners, name)
+			delete(s.specs, name)
+			continue
+		}
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			s.cfg.Logf("BACKEND %s 关闭监听失败：%v（保留条目）", name, err)
+			continue
+		}
+		seen[ln] = true
+		addr := s.specs[name]
 		delete(s.listeners, name)
+		delete(s.specs, name)
+		if cur, ok := s.addrs[addr]; ok && cur == name {
+			delete(s.addrs, addr)
+		}
 	}
 }
 
@@ -304,13 +482,15 @@ func New(cfg Config) *Server {
 		cfg.Logf = log.Printf
 	}
 	s := &Server{
-		cfg:       cfg,
-		allowed:   make(map[string]bool, len(cfg.Backends)),
-		replay:    auth.NewReplayCache(),
-		agents:    make(map[string]*agent),
-		slots:     make(map[string]chan struct{}, len(cfg.Backends)),
-		specs:     make(map[string]string, len(cfg.Backends)),
-		listeners: make(map[string]net.Listener, len(cfg.Backends)),
+		cfg:        cfg,
+		allowed:    make(map[string]bool, len(cfg.Backends)),
+		replay:     auth.NewReplayCache(),
+		agents:     make(map[string]*agent),
+		slots:      make(map[string]chan struct{}, len(cfg.Backends)),
+		specs:      make(map[string]string, len(cfg.Backends)),
+		listeners:  make(map[string]net.Listener, len(cfg.Backends)),
+		addrs:      make(map[string]string, len(cfg.Backends)),
+		listenFail: make(map[string]listenFailure),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  32 << 10,
 			WriteBufferSize: 32 << 10,

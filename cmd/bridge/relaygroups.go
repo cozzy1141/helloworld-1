@@ -83,6 +83,10 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 	if err != nil {
 		return nil, fmt.Errorf("group %s listen %s: %w", id, pols[0].RelayListen(), err)
 	}
+	// 注册端口已被本 group 持有。策略里若有人把 listen.backend 也写成这
+	// 个端口（19002 双绑事故），SyncBackends 会静默跳过而不是反复报错。
+	rs.ReserveAddr(pols[0].RelayListen())
+	rs.ReserveAddr(ln.Addr().String())
 	g := &relayGroup{
 		id:     id,
 		port:   port,

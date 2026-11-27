@@ -660,6 +660,124 @@ func TestSyncBackendsSkipsBusyPort(t *testing.T) {
 	}
 }
 
+// 两个后端争同一个地址：只绑一次，第二个复用，不再 net.Listen 报错；
+// 重复同步保持幂等。
+func TestSyncBackendsSharedAddrNotRebound(t *testing.T) {
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	lb := &logBuf{}
+	s := New(Config{Token: testToken, Logf: lb.logf,
+		BackendsSource: func() []BackendSpec {
+			return []BackendSpec{
+				{Name: "group", Addr: addr},
+				{Name: "colab-a", Addr: addr},
+			}
+		}})
+	defer s.CloseBackends()
+
+	added, removed := s.SyncBackends()
+	if len(added) != 2 || len(removed) != 0 {
+		t.Fatalf("两个后端都应挂上: +%v -%v", added, removed)
+	}
+	if !s.allowedName("group") || !s.allowedName("colab-a") {
+		t.Fatal("复用同一地址的两个后端都应放行注册")
+	}
+	if n := lb.count("address already in use"); n != 0 {
+		t.Fatalf("同址不应再报 address already in use，实际 %d 行\n%s", n, lb.dump())
+	}
+	if len(s.listeners) != 2 {
+		t.Fatalf("两个名字都应有 listener 条目，实际 %d", len(s.listeners))
+	}
+
+	// 二次同步必须幂等：不重复绑定、不报错。
+	if a, r := s.SyncBackends(); len(a) != 0 || len(r) != 0 {
+		t.Fatalf("重复同步不应有变化: +%v -%v", a, r)
+	}
+	if n := lb.count("listen "); n != 0 {
+		t.Fatalf("不应出现绑端口失败日志，实际 %d 行\n%s", n, lb.dump())
+	}
+	if !dialOK(addr) {
+		t.Fatal("共享地址应处于监听状态")
+	}
+}
+
+// 模拟 19002 双绑：group 的注册端口先被本进程占住并 ReserveAddr，策略里
+// 再出现同址后端时应静默跳过（不 net.Listen、不报错、连续多轮都不刷日志）。
+func TestSyncBackendsSkipsReservedAddr(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	addr := ln.Addr().String()
+	lb := &logBuf{}
+	s := New(Config{Token: testToken, Logf: lb.logf,
+		BackendsSource: func() []BackendSpec {
+			return []BackendSpec{{Name: "colab-a", Addr: addr}}
+		}})
+	defer s.CloseBackends()
+
+	s.ReserveAddr(addr)
+	for i := 0; i < 3; i++ {
+		if a, r := s.SyncBackends(); len(a) != 0 || len(r) != 0 {
+			t.Fatalf("第 %d 轮不应有变更: +%v -%v", i, a, r)
+		}
+	}
+	if s.allowedName("colab-a") {
+		t.Fatal("落在保留地址上的后端没有可用 listener，不应放行注册")
+	}
+	if n := lb.count("listen "); n != 0 {
+		t.Fatalf("保留地址不应触发绑端口失败日志，实际 %d 行\n%s", n, lb.dump())
+	}
+	if n := lb.count("地址缺少端口"); n != 0 {
+		t.Fatalf("不应有其它告警：\n%s", lb.dump())
+	}
+	if !dialOK(addr) {
+		t.Fatal("被保留的 listener 不应被关掉")
+	}
+}
+
+// 绑端口失败后退避：30 秒内重复同步不再重试、不再刷日志；期望地址变了
+// 则立即重试。
+func TestSyncBackendsListenFailureBackoff(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	busy2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy2.Close()
+
+	var mu sync.Mutex
+	addr := busy.Addr().String()
+	lb := &logBuf{}
+	s := New(Config{Token: testToken, Logf: lb.logf,
+		BackendsSource: func() []BackendSpec {
+			mu.Lock()
+			defer mu.Unlock()
+			return []BackendSpec{{Name: "colab-a", Addr: addr}}
+		}})
+	defer s.CloseBackends()
+
+	for i := 0; i < 4; i++ {
+		s.SyncBackends()
+	}
+	if n := lb.count("listen "); n != 1 {
+		t.Fatalf("退避期内应只记 1 次失败，实际 %d 行\n%s", n, lb.dump())
+	}
+
+	// 期望地址变化（仍被占）应立即重试并记一次新失败。
+	mu.Lock()
+	addr = busy2.Addr().String()
+	mu.Unlock()
+	s.SyncBackends()
+	if n := lb.count("listen "); n != 2 {
+		t.Fatalf("地址变化后应立即重试，失败日志应为 2 行，实际 %d\n%s", n, lb.dump())
+	}
+}
+
 func freePort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

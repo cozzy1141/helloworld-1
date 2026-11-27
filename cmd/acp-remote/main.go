@@ -1301,6 +1301,11 @@ type stepSpec struct {
 	localReason string // 本地回退时记到任务记录里的原因
 	localLog    string // 本地回退时的 stderr 日志（空=不打）
 	fatalFormat string // 致命文案格式（%v=错误，%s=后端，%s=trace）
+	// adapterStep 表示这一步失败属于 adapter/工件类（清单未声明、二进制
+	// 缺失、工件下载失败），不能说明后端本身连不上。计进 backend 连续
+	// 失败会把整个 Colab 后端指数冷却，冷却期内所有 agent 的新拨号都被
+	// preflight 0ms 拒掉（2026-11-27 事故）。
+	adapterStep bool
 }
 
 var artifactStep = stepSpec{
@@ -1308,6 +1313,7 @@ var artifactStep = stepSpec{
 	localReason: "artifact ensure failed",
 	localLog:    "工件准备失败；本地回退",
 	fatalFormat: "远端工件准备失败: %v (backend=%s trace=%s)",
+	adapterStep: true,
 }
 
 var pushStep = stepSpec{
@@ -1326,7 +1332,9 @@ var argvStep = stepSpec{
 // 记一次远端失败；还有下一个远端就换端；否则本地回退（跑完即退出）；
 // 否则致命。调用方按返回值继续循环 / 退出 / 返回 fatal。
 func (r *acpRunner) handleStepError(backend string, err error, errCode string, i, ntargets int, spec stepSpec) stepResult {
-	r.mgr.NoteRemoteFailure(backend, err.Error())
+	if !spec.adapterStep {
+		r.mgr.NoteRemoteFailure(backend, err.Error())
+	}
 	if i < ntargets-1 {
 		r.endAttempt(1, err.Error(), errCode)
 		if r.f.verbose {

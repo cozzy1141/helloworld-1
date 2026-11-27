@@ -122,12 +122,18 @@ func cmdRelay(args []string) {
 	if err != nil {
 		log.Fatalf("register listen: %v", err)
 	}
+	// 注册端口是本进程自己占着的：若某份策略把 listen.backend 也写成这个
+	// 端口，SyncBackends 会静默跳过而不是每轮 net.Listen 失败刷日志。
+	rs.ReserveAddr(*listen)
+	rs.ReserveAddr(regLn.Addr().String())
 	var backendLns []net.Listener
 	for _, s := range specs {
 		ln, err := net.Listen("tcp", s.Addr)
 		if err != nil {
 			log.Fatalf("backend %s listen %s: %v", s.Name, s.Addr, err)
 		}
+		rs.ReserveAddr(s.Addr)
+		rs.ReserveAddr(ln.Addr().String())
 		backendLns = append(backendLns, ln)
 		log.Printf("relay backend %s -> %s", s.Name, ln.Addr())
 		go rs.ServeBackend(ln, s.Name)
