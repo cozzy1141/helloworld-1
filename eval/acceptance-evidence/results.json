@@ -1,9 +1,9 @@
 {
   "meta": {
-    "startedAt": "2026-11-27T12:52:40.276Z",
-    "base": "http://127.0.0.1:42575",
-    "bundle": "assets/wave3-app-Cvq9KQYX.js",
-    "url": "http://127.0.0.1:42575/"
+    "startedAt": "2026-11-27T14:20:33.234Z",
+    "base": "http://127.0.0.1:40719",
+    "bundle": "assets/wave3-app-CIgYGLr8.js",
+    "url": "http://127.0.0.1:40719/"
   },
   "checks": [
     {
@@ -22,7 +22,7 @@
       "id": "2.mount",
       "desc": "React root rendered inside #app (non-blank)",
       "pass": true,
-      "detail": "#app innerHTML length=14350"
+      "detail": "#app innerHTML length=18072"
     },
     {
       "id": "2.header",
@@ -57,13 +57,43 @@
       "id": "3.composer.interactive",
       "desc": "Composer Enter appends a session entry",
       "pass": true,
-      "detail": "entries 1 -> 2"
+      "detail": "entries 5 -> 6"
     },
     {
       "id": "3.sessiontree.visible",
       "desc": "SessionTree visible with message nodes",
       "pass": true,
       "detail": "message nodes=2"
+    },
+    {
+      "id": "5.thinking_level_change",
+      "desc": "thinking_level_change has its own marker/copy (no ? fallback)",
+      "pass": true,
+      "detail": "count=1 fallback=false text=\"◐ thinking_level_change demo-thi 思考级别 high\""
+    },
+    {
+      "id": "5.label",
+      "desc": "label has its own marker/copy (no ? fallback)",
+      "pass": true,
+      "detail": "count=1 fallback=false text=\"# label demo-lab 标签 wave4-entry-rendering\""
+    },
+    {
+      "id": "5.custom",
+      "desc": "custom has its own marker/copy (no ? fallback)",
+      "pass": true,
+      "detail": "count=1 fallback=false text=\"◈ custom demo-cus 扩展状态 wave4.demo · {\"source\":\"preview shell\"}\""
+    },
+    {
+      "id": "5.system_checkpoint",
+      "desc": "system_checkpoint has its own marker/copy (no ? fallback)",
+      "pass": true,
+      "detail": "count=1 fallback=false text=\"⚑ system_checkpoint demo-sys 系统配置检查点 · Wave 4 演示系统提示快照\""
+    },
+    {
+      "id": "5.metaKinds",
+      "desc": "all four metadata nodes are tagged data-kind=meta",
+      "pass": true,
+      "detail": "meta nodes=4"
     },
     {
       "id": "3.taskpanel.visible",
@@ -147,12 +177,12 @@
   "pageErrors": [],
   "failedRequests": [],
   "summary": {
-    "totalChecks": 24,
-    "passed": 24,
+    "totalChecks": 29,
+    "passed": 29,
     "failed": [],
     "consoleErrorCount": 0,
     "pageErrorCount": 0,
     "failedRequestCount": 0,
-    "finishedAt": "2026-11-27T12:52:46.498Z"
+    "finishedAt": "2026-11-27T14:20:41.889Z"
   }
 }

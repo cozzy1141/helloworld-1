@@ -10,7 +10,7 @@
  */
 
 import { useMemo } from "react";
-import type { ReactElement } from "react";
+import type { CSSProperties, ReactElement } from "react";
 
 import type { SessionEntry } from "../compaction/entries.ts";
 import { SessionManager, type SessionTreeNode } from "../session/manager.ts";
@@ -22,7 +22,35 @@ const TYPE_MARKER: Record<string, string> = {
   custom_message: "✦",
   context_edit: "✎",
   model_change: "⚙",
+  thinking_level_change: "◐",
+  label: "#",
   session_info: "ℹ",
+  custom: "◈",
+  system_checkpoint: "⚑",
+};
+
+/**
+ * Metadata entries are informational nodes, not transcript turns. Each paired
+ * type gets its own accent so the four payload kinds stay distinguishable at a
+ * glance (same row shape as the other seven markers).
+ */
+const META_ACCENT: Record<string, { marker: string; preview: CSSProperties }> = {
+  thinking_level_change: {
+    marker: "#7c3aed",
+    preview: { color: "#5b21b6", background: "#f5f3ff", border: "1px solid #ddd6fe" },
+  },
+  label: {
+    marker: "#1d4ed8",
+    preview: { color: "#1e40af", background: "#eff6ff", border: "1px solid #bfdbfe" },
+  },
+  custom: {
+    marker: "#0f766e",
+    preview: { color: "#115e59", background: "#f0fdfa", border: "1px solid #99f6e4" },
+  },
+  system_checkpoint: {
+    marker: "#475569",
+    preview: { color: "#334155", background: "#f1f5f9", border: "1px solid #cbd5e1" },
+  },
 };
 
 function roleOf(entry: SessionEntry): string {
@@ -30,21 +58,43 @@ function roleOf(entry: SessionEntry): string {
   return entry.type;
 }
 
+function textOfContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block): block is { type: "text"; text: string } => Boolean(block) && (block as { type?: string }).type === "text")
+    .map((block) => block.text)
+    .join("");
+}
+
+/** `system_checkpoint.message` is a full system message in Pi sessions. */
+function textOfCheckpointMessage(message: unknown): string {
+  if (typeof message === "string") return message;
+  if (message && typeof message === "object" && "content" in message) {
+    return textOfContent((message as { content?: unknown }).content);
+  }
+  return "";
+}
+
 function previewOf(entry: SessionEntry): string {
   let text = "";
   if (entry.type === "message") {
-    const content = entry.message?.content;
-    if (typeof content === "string") text = content;
-    else if (Array.isArray(content)) {
-      text = content
-        .filter((block): block is { type: "text"; text: string } => Boolean(block) && (block as { type?: string }).type === "text")
-        .map((block) => block.text)
-        .join("");
-    }
+    text = textOfContent(entry.message?.content);
   } else if (entry.type === "branch_summary" || entry.type === "compaction") {
     text = entry.summary;
   } else if (entry.type === "custom_message") {
-    text = typeof entry.content === "string" ? entry.content : "";
+    text = typeof entry.content === "string" ? entry.content : textOfContent(entry.content);
+  } else if (entry.type === "thinking_level_change") {
+    text = `思考级别 ${typeof entry.thinkingLevel === "string" && entry.thinkingLevel ? entry.thinkingLevel : "off"}`;
+  } else if (entry.type === "label") {
+    text = `标签 ${typeof entry.label === "string" && entry.label ? entry.label : "（清除）"}`;
+  } else if (entry.type === "custom") {
+    const customType = typeof entry.customType === "string" && entry.customType ? entry.customType : "（未命名）";
+    const data = entry.data === undefined ? "" : ` · ${JSON.stringify(entry.data)}`;
+    text = `扩展状态 ${customType}${data}`;
+  } else if (entry.type === "system_checkpoint") {
+    const message = textOfCheckpointMessage(entry.message);
+    text = message ? `系统配置检查点 · ${message}` : "系统配置检查点（未标记）";
   }
   return text.replace(/\s+/g, " ").trim().slice(0, 120);
 }
@@ -93,12 +143,14 @@ export function SessionTree(props: SessionTreeProps): ReactElement {
 function TreeBranch({ node, depth, showIds }: { node: SessionTreeNode; depth: number; showIds: boolean }): ReactElement {
   const entry = node.entry;
   const marker = TYPE_MARKER[entry.type] ?? "?";
+  const accent = META_ACCENT[entry.type];
   const isSummary = entry.type === "branch_summary" || entry.type === "compaction";
   return (
     <li style={styles.node}>
       <div
         data-testid="tree-node"
         data-type={entry.type}
+        data-kind={accent ? "meta" : "entry"}
         data-active={node.active}
         data-leaf={node.leaf}
         data-branch-count={node.children.length}
@@ -110,7 +162,7 @@ function TreeBranch({ node, depth, showIds }: { node: SessionTreeNode; depth: nu
           opacity: node.active ? 1 : 0.6,
         }}
       >
-        <span style={styles.marker}>{marker}</span>
+        <span style={accent ? { ...styles.marker, color: accent.marker } : styles.marker}>{marker}</span>
         <span style={{ ...styles.role, fontWeight: node.leaf ? 700 : 400 }}>{roleOf(entry)}</span>
         {node.leaf ? (
           <span data-testid="tree-leaf" style={styles.leafBadge}>
@@ -125,7 +177,7 @@ function TreeBranch({ node, depth, showIds }: { node: SessionTreeNode; depth: nu
         {showIds ? <code style={styles.id}>{entry.id.slice(0, 8)}</code> : null}
         <span
           data-testid={isSummary ? "tree-summary" : "tree-preview"}
-          style={isSummary ? styles.summary : styles.preview}
+          style={accent ? { ...styles.preview, ...accent.preview, borderRadius: 4, padding: "0 4px" } : isSummary ? styles.summary : styles.preview}
         >
           {previewOf(entry) || <span style={styles.muted}>（无文本）</span>}
         </span>
