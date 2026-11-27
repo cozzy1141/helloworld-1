@@ -402,7 +402,7 @@ const hugeLine = 'y'.repeat(70000) + '\nsecond-line';
 """
 
 
-BUNDLE_BUDGET = 926_000  # 单文件产物体积预算（字节）
+BUNDLE_BUDGET = 958_000  # 单文件产物体积预算（字节）
 # 历次实测：v36 844.0KB → v39 869KB → v40 884KB → v41 887.6KB → v43 898,161B(877.1KB)
 #          → v44 903,283B(882.1KB)   ← 压缩目标预算 +5,122B（helpers + 尾部弹性复核），
 #            仅此一轮永久抬升；新增逻辑约 4.6KB 源码，注释已按最小化保留。
@@ -416,6 +416,9 @@ BUNDLE_BUDGET = 926_000  # 单文件产物体积预算（字节）
 #          → v48 921,912B(900.3KB)   ← Pyodide 预热状态失效 + 阶段化超时 +5,407B
 #            （预热状态机/阶段常驻监听/软超时预算，约 140 行源码），
 #            绝对预算 921,000→926,000（实测值 +4KB 余量）；v36 增量 77,639B 未超 76KB 上限。
+#          → P0 953,863B(931.5KB)   ← Wave 0+1 P0 基线 bundle：__piV49 会话树（fork/clone/navigate/
+#            branch summary）+ Pi-faithful compaction（reserveTokens 16384），+31,951B；
+#            绝对预算 926,000→958,000（实测值 +4KB 余量）；v36 增量 109,590B，上限 76KB→112KB。
 
 
 def _size_ok(new_js: str, baseline: str) -> bool:
@@ -429,9 +432,9 @@ def _size_ok(new_js: str, baseline: str) -> bool:
     if not size < BUNDLE_BUDGET:
         return False
     if baseline:
-        # 基线固定在 v36 产物（844KB），新轮次叠加后 45KB 内属正常增量；
-        # 超过 64KB 说明本轮引入了不该有的体积回归。
-        return size - Path(baseline).stat().st_size < 77_824
+        # 基线固定在 v36 产物（844KB），新轮次叠加后 112KB 内属正常增量；
+        # 超过 112KB 说明本轮引入了不该有的体积回归。
+        return size - Path(baseline).stat().st_size < 114_688
     return True
 
 
@@ -456,7 +459,7 @@ def main() -> int:
         ("S7 工具描述提示大文件分段", "大文件用 offset/limit 分段读取" in text),
         ("S8 未破坏其它工具", all(k in text for k in ('name: "write",', 'name: "grep",', 'name: "list",', 'name: "shell",'))),
         ("S9 v32 流式空闲看门狗仍在", "__piStreamIdleMs" in text),
-        (f"S10 产物体积在预算内（< {BUNDLE_BUDGET // 1000}KB 且较基线 < 64KB）", len(text.encode("utf-8")) < len(Path(js_path).read_bytes()) + 1 if False else _size_ok(js_path, baseline)),
+        (f"S10 产物体积在预算内（< {BUNDLE_BUDGET // 1000}KB 且较基线 < 112KB）", len(text.encode("utf-8")) < len(Path(js_path).read_bytes()) + 1 if False else _size_ok(js_path, baseline)),
     ]
 
     p = subprocess.run(["node", "-e", HARNESS, js_path, baseline], capture_output=True, text=True, timeout=300)
