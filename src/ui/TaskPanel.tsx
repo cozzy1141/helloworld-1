@@ -57,7 +57,7 @@ const SUMMARY_LABEL: Record<TaskSummaryState, string> = {
   unknown: "",
 };
 
-export function TaskPanel(props: TaskPanelProps): JSX.Element {
+export function TaskPanel(props: TaskPanelProps): React.JSX.Element {
   const { store, summary = "", readOnly = false, title = "Task ledger", emptyText = "No tasks yet." } = props;
   const tasks = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
   const progress = deriveProgress(tasks);
