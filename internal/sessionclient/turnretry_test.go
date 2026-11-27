@@ -29,7 +29,18 @@ func TestIsRetryableTurnFailure(t *testing.T) {
 		{"401 not retried", "rejected", "API Error: 401 Unauthorized", false},
 		{"403 not retried", "rejected", "API Error: 403 Forbidden", false},
 		{"404 not retried", "error", "API Error: 404 Not Found", false},
-		{"end_turn never retried even with 504 text", "end_turn", "API Error: 504", false},
+		{"end_turn with explicit 504 retried", "end_turn", "API Error: 504", true},
+		{"end_turn cloudflare 504 body", "end_turn", `{"title":"Error 504: Gateway time-out","error_name":"origin_gateway_timeout","status":504}`, true},
+		{"end_turn 504 gateway timeout words", "end_turn", "request failed: 504 Gateway Time-out", true},
+		{"end_turn origin_gateway_timeout only", "end_turn", "upstream error origin_gateway_timeout, retry later", true},
+		{"end_turn 1504 not retried", "end_turn", "Catalog works — 1,504 instruments.", false},
+		{"end_turn bare 1504 not retried", "end_turn", "processed 1504 rows", false},
+		{"end_turn gateway timeout without code not retried", "end_turn", "hit a gateway time-out, continuing", false},
+		{"end_turn overloaded word not retried", "end_turn", "the model is overloaded, try again later", false},
+		{"end_turn 403 not retried", "end_turn", "API Error: 403 Forbidden", false},
+		{"end_turn plain summary not retried", "end_turn", "Done. Crawl is running in the background.", false},
+		{"rejected 1504 not retried", "rejected", "Catalog works — 1,504 instruments.", false},
+		{"rejected version 2.504 not retried", "rejected", "version 2.504 released", false},
 		{"cancelled never retried", "cancelled", "API Error: 504", false},
 		{"rejected without marker not retried", "rejected", "content policy refusal", false},
 		{"empty", "rejected", "", false},
@@ -52,6 +63,15 @@ func TestRetryableCause(t *testing.T) {
 	}
 	if got := RetryableCause("API Error: 403 Forbidden"); got != "" {
 		t.Fatalf("403 不应有 cause，got %q", got)
+	}
+	if got := RetryableCause("Catalog works — 1,504 instruments."); got != "" {
+		t.Fatalf("千分位 1,504 不应有 cause，got %q", got)
+	}
+	if got := RetryableCause("1,404 errors in log"); got != "" {
+		t.Fatalf("千分位 1,404 不应有 cause，got %q", got)
+	}
+	if got := RetryableCause("env has CLAUDE_CODE_OVERLOADED_RETRY set"); got != "" {
+		t.Fatalf("变量名里的 OVERLOADED 不应有 cause，got %q", got)
 	}
 }
 
@@ -335,13 +355,87 @@ func TestTurnRetrierNonRetryable(t *testing.T) {
 	h.noInject(t, 100*time.Millisecond)
 }
 
-func TestTurnRetrierEndTurnNotRetried(t *testing.T) {
+func TestTurnRetrierEndTurn504Retried(t *testing.T) {
 	h := newRetryHarness(t, 3)
 	h.tr.ObserveClientLine([]byte(promptReq))
 	h.tr.ObserveServerLine([]byte(chunk504))
 	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); got != nil {
+		t.Fatalf("带着明确 504 文本正常结束的 turn 应扣住重试，got %q", got)
+	}
+	injected := h.waitInject(t)
+	var req map[string]any
+	if err := json.Unmarshal([]byte(injected), &req); err != nil {
+		t.Fatalf("注入的行不是 JSON：%v", err)
+	}
+	if req["id"] != "bridge-turn-retry-1" {
+		t.Fatalf("注入 id 不对：%v", req)
+	}
+	prompt := req["params"].(map[string]any)["prompt"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(prompt, "504") || !strings.Contains(prompt, "继续") {
+		t.Fatalf("继续 prompt 应提及原因与继续语义：%q", prompt)
+	}
+	// 重试 turn 正常结束：响应 id 改回原 id 再放行。
+	endTurnRetry := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-1\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	got := h.tr.ObserveServerLine([]byte(endTurnRetry))
+	if got == nil || !bytes.Contains(got, []byte(`"id":7`)) {
+		t.Fatalf("重试成功响应应改回原 id 放行，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+func TestTurnRetrierEndTurn1504NotRetried(t *testing.T) {
+	// 2026-11-27 ce3fce98 的真实形态：正常 turn 的文本里含 "1,504
+	// instruments"，绝不能当成 504 重试（那次 turn 的爬虫已在跑）。
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	chunk := "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Catalog works — 1,504 instruments.\"}}}}\n"
+	h.tr.ObserveServerLine([]byte(chunk))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
 	if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
-		t.Fatalf("end_turn 应原样放行，got %q", got)
+		t.Fatalf("含 1,504 的正常 end_turn 应原样放行，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+func TestTurnRetrierEndTurn403NotRetried(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	chunk403 := "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"API Error: 403 Forbidden\"}}}}\n"
+	h.tr.ObserveServerLine([]byte(chunk403))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
+		t.Fatalf("403 文本的 end_turn 应原样放行，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+func TestTurnRetrierEndTurn504Exhausts(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine([]byte(chunk504))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); got != nil {
+		t.Fatalf("第 1 次 end_turn+504 应扣住，got %q", got)
+	}
+	// 3 次重试 turn 全部 end_turn+504：每次都注入一次。
+	for i := 1; i <= 3; i++ {
+		injected := h.waitInject(t)
+		if !strings.Contains(injected, "bridge-turn-retry-"+string(rune('0'+i))) {
+			t.Fatalf("第 %d 次注入 id 不对：%s", i, injected)
+		}
+		h.tr.ObserveServerLine([]byte(chunk504))
+		resp := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-" + string(rune('0'+i)) + "\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+		got := h.tr.ObserveServerLine([]byte(resp))
+		if i < 3 && got != nil {
+			t.Fatalf("第 %d 次重试 end_turn+504 应扣住，got %q", i, got)
+		}
+		if i == 3 && got == nil {
+			t.Fatal("预算用尽后应放行，不应再扣")
+		}
+		if i == 3 && !bytes.Contains(got, []byte(`"id":7`)) {
+			t.Fatalf("用尽后放行的响应应改回原 id，got %q", got)
+		}
 	}
 	h.noInject(t, 100*time.Millisecond)
 }

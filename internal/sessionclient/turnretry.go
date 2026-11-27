@@ -14,6 +14,13 @@
 // 关键不变量：
 // - 只重试 stopReason 为 "rejected"/"error" 且错误文本含 504/502/503/
 // 429/overloaded 的 turn；400/401/403 一律不重试。
+// - 例外：stopReason 为 "end_turn" 时，只有 agent 文本含明确的 504 错误
+// 信号（"API Error: 504" / origin_gateway_timeout / 504 紧邻 gateway
+// time-out）才重试——agent 把 504 当文本输出、turn 却正常结束的形态
+// （2026-11-27）。裸 "504"、"1,504"、"overloaded" 一词都不算；
+// 响应自带的 error.message 也不算：qoder 响应常带几百字符的 routine
+// error.message（内容不可考），turn 成功做完工作时它也可能在场，
+// 按它重试会重复副作用（见 isEndTurn504Text）。
 // - 绝不走 handleSessionResult 的换后端/本地回落逻辑：504 时 agent 往往
 // 已写文件，换后端重跑会重复副作用；只在同一 agent 上继续。
 // - 退避复用 internal/session.Backoff（full-jitter，factor 2），但用
@@ -109,39 +116,77 @@ func parseRetryDelay(s string) (time.Duration, bool) {
 var (
 	// retryableCodeRe：明确的瞬时/过载状态码。529（Claude overloaded）
 	// 不在这里，由下面的 overloaded 关键词覆盖。
-	retryableCodeRe = regexp.MustCompile(`\b(429|502|503|504)\b`)
+	// 状态码前一位不能是字母/数字/下划线/逗号/点："1,504"/"1504"/
+	// "2.504" 里的 504 是千分位/版本号，不是 HTTP 状态码（2026-11-27
+	// ce3fce98 的 "1,504 instruments" 曾被误认成 HTTP 504）。
+	// RE2 没有 lookbehind，用 (?:^|[^\w,.]) 前缀 + 子组取码。
+	retryableCodeRe = regexp.MustCompile(`(?:^|[^\w,.])(429|502|503|504)\b`)
 	// nonRetryableCodeRe：客户端确定性错误。出现时只要没有可重试码就不重试。
-	nonRetryableCodeRe = regexp.MustCompile(`\b(400|401|403|404|422)\b`)
+	nonRetryableCodeRe = regexp.MustCompile(`(?:^|[^\w,.])(400|401|403|404|422)\b`)
 	// retryableKeywordRe：状态码之外的过载/网关超时表述。
-	retryableKeywordRe = regexp.MustCompile(`(?i)overloaded|gateway\s*time-?out|service unavailable|too many requests|rate[ _-]?limit`)
+	// overloaded 要整词：CLAUDE_CODE_OVERLOADED_RETRY 这样的变量名里
+	// 也含 OVERLOADED（2026-11-27 cb851f84 的正常 turn 曾被误认）。
+	retryableKeywordRe = regexp.MustCompile(`(?i)\boverloaded\b|gateway\s*time-?out|service unavailable|too many requests|rate[ _-]?limit`)
 )
+
+// end_turn 文本里才认的明确 504 信号（严格版，见 isEndTurn504Text）：
+//   - "API Error: 504"（Claude 式错误前缀）；
+//   - origin_gateway_timeout（Cloudflare error_name）；
+//   - 504 与 gateway time-out 在 120 字符内相邻（Cloudflare 标题
+//     "Error 504: Gateway time-out" / "504 Gateway Time-out"）。
+//
+// 裸 "504"、"1,504"、"overloaded"、单独的 "gateway time-out"
+// 都不算——正常 turn 的文本里常出现这些（2026-11-27 ce3fce98 的
+// "1,504 instruments"、cb851f84 的 CLAUDE_CODE_OVERLOADED_RETRY）。
+var (
+	endTurnAPIError504Re = regexp.MustCompile(`(?i)api\s+error:\s*504\b`)
+	endTurnOriginGwRe    = regexp.MustCompile(`(?i)origin_gateway_timeout`)
+	endTurn504NearGwRe   = regexp.MustCompile(`(?i)504[\s\S]{0,120}?gateway\s*time-?out|gateway\s*time-?out[\s\S]{0,120}?504`)
+)
+
+// isEndTurn504Text 判断 end_turn 的 agent 文本是否含明确的 504 错误信号。
+// 只看 agent 文本（调用方须传 agent 文本，不要传 combined）：响应自带
+// 的 error.message 不算，见文件头注释。
+func isEndTurn504Text(errText string) bool {
+	return endTurnAPIError504Re.MatchString(errText) ||
+		endTurnOriginGwRe.MatchString(errText) ||
+		endTurn504NearGwRe.MatchString(errText)
+}
 
 // IsRetryableTurnFailure 判断一个已结束的 turn 是否值得重试。
 //
-// 只有 stopReason 为 "rejected"/"error"（turn 失败）且错误文本里含可重试
-// 信号时才重试；"end_turn"/"cancelled" 等正常结束一律不重试，400/401/
-// 403/404/422 这类客户端错误一律不重试。errText 是本 turn 内 agent 发出
-// 的 agent_message_chunk 文本 + 响应自带的错误消息。
+// stopReason 为 "rejected"/"error"（turn 失败）且错误文本里含可重试
+// 信号时重试；"cancelled" 等一律不重试；400/401/403/404/422 这类客户端
+// 错误一律不重试。errText 是本 turn 内 agent 发出的 agent_message_chunk
+// 文本 + 响应自带的错误消息。
+// 例外：stopReason 为 "end_turn" 时，只有 agent 文本含明确的 504 错误
+// 信号才重试（isEndTurn504Text）；此时调用方应保证 errText 就是 agent
+// 文本（ObserveServerLine 对 end_turn 传 agent 文本，不传 combined）。
 func IsRetryableTurnFailure(stopReason, errText string) bool {
 	switch stopReason {
 	case "rejected", "error":
+		if retryableCodeRe.MatchString(errText) {
+			return true
+		}
+		if nonRetryableCodeRe.MatchString(errText) {
+			return false
+		}
+		return retryableKeywordRe.MatchString(errText)
+	case "end_turn":
+		return isEndTurn504Text(errText)
 	default:
 		return false
 	}
-	if retryableCodeRe.MatchString(errText) {
-		return true
-	}
-	if nonRetryableCodeRe.MatchString(errText) {
-		return false
-	}
-	return retryableKeywordRe.MatchString(errText)
 }
 
 // RetryableCause 返回 errText 里命中的可重试原因（"HTTP 504" 或关键词），
 // 用于日志与“继续”prompt；空表示不可重试。
 func RetryableCause(errText string) string {
-	if m := retryableCodeRe.FindString(errText); m != "" {
-		return "HTTP " + m
+	if m := retryableCodeRe.FindStringSubmatch(errText); m != nil {
+		return "HTTP " + m[1]
+	}
+	if isEndTurn504Text(errText) {
+		return "HTTP 504"
 	}
 	if m := retryableKeywordRe.FindString(errText); m != "" {
 		return m
@@ -163,7 +208,7 @@ func continuePromptText(cause string) string {
 	if cause == "" {
 		cause = "网关错误"
 	}
-	return fmt.Sprintf("上一个 turn 因网关错误（%s）被拒绝，未能完成。请从停下的地方继续完成任务，不要从头重做已完成的工作；已写入磁盘的内容以磁盘现状为准。", cause)
+	return fmt.Sprintf("上一个 turn 因网关错误（%s）未能完成。请从停下的地方继续完成任务，不要从头重做已完成的工作；已写入磁盘的内容以磁盘现状为准。", cause)
 }
 
 // buildContinuePrompt 拼一个 session/prompt 请求行（带换行）。
@@ -458,13 +503,28 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 	if resp.errMsg != "" {
 		combined += "\n" + resp.errMsg
 	}
-	if IsRetryableTurnFailure(stopReason, combined) && t.attempts < t.cfg.Attempts {
+	// end_turn 只按 agent 文本判定（不含 errMsg）：响应 error.message
+	// 里可能带陈旧的 turn 中错误，而 turn 本身已成功（见文件头注释）。
+	// 其余 stopReason 沿用 combined（含 errMsg）。
+	retryable := false
+	if stopReason == "end_turn" {
+		retryable = isEndTurn504Text(t.errText.String())
+	} else {
+		retryable = IsRetryableTurnFailure(stopReason, combined)
+	}
+	if retryable && t.attempts < t.cfg.Attempts {
 		if t.sessionID == "" {
 			// 没有 sessionId 拼不出“继续”prompt：不扣，直接放行。
 			t.logf("TURN-RETRY-SKIP stopReason=%s cause=%s（无 sessionId）", stopReason, RetryableCause(combined))
 			return line
 		}
 		cause := RetryableCause(combined)
+		// form 区分触发形态：被拒收的 turn 与带着 504 文本正常
+		// 结束的 turn（2026-11-27 缺口），便于日志里区分。
+		form := "rejected"
+		if stopReason == "end_turn" {
+			form = "end_turn_text_504"
+		}
 		t.attempts++
 		t.retryCause = cause
 		t.held = append([]byte(nil), line...)
@@ -472,8 +532,8 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 		delay := t.backoff.Next()
 		gen := t.gen
 		t.timer = time.AfterFunc(delay, func() { t.fireRetry(gen) })
-		t.logf("TURN-RETRY-SCHEDULED attempt=%d/%d delay=%s stopReason=%s cause=%s session=%s",
-			t.attempts, t.cfg.Attempts, delay, stopReason, cause, t.sessionID)
+		t.logf("TURN-RETRY-SCHEDULED attempt=%d/%d delay=%s stopReason=%s cause=%s form=%s session=%s",
+			t.attempts, t.cfg.Attempts, delay, stopReason, cause, form, t.sessionID)
 		return nil
 	}
 	if injected {
@@ -492,7 +552,7 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 	// 原 prompt 的响应：成功或不可重试/预算用尽，原样放行。
 	// 留一行判定日志：否则“不可重试”与“根本没走到判定”无法区分。
 	t.logf("TURN-RETRY-NO-RETRY stopReason=%s cause=%s retryable=%v attempts=%d/%d session=%v errTextLen=%d injected=%v",
-		stopReason, RetryableCause(combined), IsRetryableTurnFailure(stopReason, combined), t.attempts, t.cfg.Attempts, t.sessionID != "", len(combined), injected)
+		stopReason, RetryableCause(combined), retryable, t.attempts, t.cfg.Attempts, t.sessionID != "", len(combined), injected)
 	return line
 }
 
