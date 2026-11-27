@@ -180,18 +180,39 @@ func IsRetryableTurnFailure(stopReason, errText string) bool {
 }
 
 // RetryableCause 返回 errText 里命中的可重试原因（"HTTP 504" 或关键词），
-// 用于日志与“继续”prompt；空表示不可重试。
-func RetryableCause(errText string) string {
-	if m := retryableCodeRe.FindStringSubmatch(errText); m != nil {
-		return "HTTP " + m[1]
+// 用于日志与"继续"prompt；空表示不可重试。
+//
+// stopReason 决定用哪套信号，必须与 IsRetryableTurnFailure 的判定一致
+// （调用方须传判定用的同一份文本：end_turn 传 agent 文本，其余传
+// combined）：
+//   - end_turn：只有 isEndTurn504Text 的明确 504 信号才有 cause；
+//   - rejected/error：状态码 > 非重试码（403 等优先于关键词）> 关键词；
+//   - 其余 stopReason 一律无 cause。
+//
+// isEndTurn504Text 的兜底（裸 origin_gateway_timeout）只在 end_turn 分支
+// 有效；以前不分 stopReason 地调用，会在 error turn 上写出
+// "cause=HTTP 504 + retryable=false" 的自相矛盾日志（2026-11-27 探针 5）。
+func RetryableCause(stopReason, errText string) string {
+	switch stopReason {
+	case "end_turn":
+		if isEndTurn504Text(errText) {
+			return "HTTP 504"
+		}
+		return ""
+	case "rejected", "error":
+		if m := retryableCodeRe.FindStringSubmatch(errText); m != nil {
+			return "HTTP " + m[1]
+		}
+		if nonRetryableCodeRe.MatchString(errText) {
+			return ""
+		}
+		if m := retryableKeywordRe.FindString(errText); m != "" {
+			return m
+		}
+		return ""
+	default:
+		return ""
 	}
-	if isEndTurn504Text(errText) {
-		return "HTTP 504"
-	}
-	if m := retryableKeywordRe.FindString(errText); m != "" {
-		return m
-	}
-	return ""
 }
 
 // errTextCap 是每 turn 累积的 agent 文本上限：只用来找错误信号，不必全留。
@@ -512,13 +533,19 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 	} else {
 		retryable = IsRetryableTurnFailure(stopReason, combined)
 	}
+	// cause 与判定用同一份文本、同一套信号（见 RetryableCause）：
+	// end_turn 只看 agent 文本，其余看 combined。
+	causeText := combined
+	if stopReason == "end_turn" {
+		causeText = t.errText.String()
+	}
 	if retryable && t.attempts < t.cfg.Attempts {
 		if t.sessionID == "" {
 			// 没有 sessionId 拼不出“继续”prompt：不扣，直接放行。
-			t.logf("TURN-RETRY-SKIP stopReason=%s cause=%s（无 sessionId）", stopReason, RetryableCause(combined))
+			t.logf("TURN-RETRY-SKIP stopReason=%s cause=%s（无 sessionId）", stopReason, RetryableCause(stopReason, causeText))
 			return line
 		}
-		cause := RetryableCause(combined)
+		cause := RetryableCause(stopReason, causeText)
 		// form 区分触发形态：被拒收的 turn 与带着 504 文本正常
 		// 结束的 turn（2026-11-27 缺口），便于日志里区分。
 		form := "rejected"
@@ -552,7 +579,7 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 	// 原 prompt 的响应：成功或不可重试/预算用尽，原样放行。
 	// 留一行判定日志：否则“不可重试”与“根本没走到判定”无法区分。
 	t.logf("TURN-RETRY-NO-RETRY stopReason=%s cause=%s retryable=%v attempts=%d/%d session=%v errTextLen=%d injected=%v",
-		stopReason, RetryableCause(combined), retryable, t.attempts, t.cfg.Attempts, t.sessionID != "", len(combined), injected)
+		stopReason, RetryableCause(stopReason, causeText), retryable, t.attempts, t.cfg.Attempts, t.sessionID != "", len(combined), injected)
 	return line
 }
 

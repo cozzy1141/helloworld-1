@@ -55,23 +55,66 @@ func TestIsRetryableTurnFailure(t *testing.T) {
 }
 
 func TestRetryableCause(t *testing.T) {
-	if got := RetryableCause("API Error: 504 Gateway time-out"); got != "HTTP 504" {
-		t.Fatalf("cause = %q", got)
+	cases := []struct {
+		name       string
+		stopReason string
+		errText    string
+		want       string
+	}{
+		{"rejected 504", "rejected", "API Error: 504 Gateway time-out", "HTTP 504"},
+		{"error 504", "error", "Pi agent ended with an error: 504", "HTTP 504"},
+		{"rejected overloaded keyword", "rejected", "overloaded, retry later", "overloaded"},
+		{"rejected 403", "rejected", "API Error: 403 Forbidden", ""},
+		{"rejected 403 beats keyword", "rejected", "API Error: 403 overloaded", ""},
+		{"rejected 1504", "rejected", "Catalog works — 1,504 instruments.", ""},
+		{"rejected 1404", "rejected", "1,404 errors in log", ""},
+		{"rejected var name", "rejected", "env has CLAUDE_CODE_OVERLOADED_RETRY set", ""},
+		{"error bare origin_gateway_timeout", "error", "upstream error origin_gateway_timeout, retry later", ""},
+		{"end_turn explicit 504", "end_turn", "API Error: 504", "HTTP 504"},
+		{"end_turn origin_gateway_timeout only", "end_turn", "upstream error origin_gateway_timeout, retry later", "HTTP 504"},
+		{"end_turn 1504", "end_turn", "Catalog works — 1,504 instruments.", ""},
+		{"end_turn plain summary", "end_turn", "Done. Crawl is running in the background.", ""},
+		{"cancelled 504", "cancelled", "API Error: 504", ""},
 	}
-	if got := RetryableCause("overloaded, retry later"); got == "" {
-		t.Fatal("overloaded 应有 cause")
+	for _, c := range cases {
+		if got := RetryableCause(c.stopReason, c.errText); got != c.want {
+			t.Errorf("%s: RetryableCause(%q, %q) = %q, want %q", c.name, c.stopReason, c.errText, got, c.want)
+		}
 	}
-	if got := RetryableCause("API Error: 403 Forbidden"); got != "" {
-		t.Fatalf("403 不应有 cause，got %q", got)
+}
+
+// 探针 5 回归：error turn + 裸 origin_gateway_timeout 时，NO-RETRY 行的
+// cause 必须为空（与 retryable=false 一致），不能写 HTTP 504。
+func TestTurnRetrierNoRetryCauseMatchesDecision(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+		mu.Unlock()
 	}
-	if got := RetryableCause("Catalog works — 1,504 instruments."); got != "" {
-		t.Fatalf("千分位 1,504 不应有 cause，got %q", got)
+	cfg := TurnRetryConfig{Attempts: 3, BaseDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond}
+	tr := NewTurnRetrier(cfg, logf, func([]byte) {})
+	tr.ObserveClientLine([]byte(promptReq))
+	ogw := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"upstream error origin_gateway_timeout, retry later"}}}}` + "\n"
+	if got := tr.ObserveServerLine([]byte(ogw)); string(got) != ogw {
+		t.Fatalf("chunk 应原样放行，got %q", got)
 	}
-	if got := RetryableCause("1,404 errors in log"); got != "" {
-		t.Fatalf("千分位 1,404 不应有 cause，got %q", got)
+	errResp := `{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"Internal error"}}` + "\n"
+	if got := tr.ObserveServerLine([]byte(errResp)); got == nil {
+		t.Fatal("不可重试的 error 响应应放行")
 	}
-	if got := RetryableCause("env has CLAUDE_CODE_OVERLOADED_RETRY set"); got != "" {
-		t.Fatalf("变量名里的 OVERLOADED 不应有 cause，got %q", got)
+	found := false
+	for _, l := range lines {
+		if strings.Contains(l, "TURN-RETRY-NO-RETRY") {
+			found = true
+			if !strings.Contains(l, "cause= retryable=false") {
+				t.Fatalf("NO-RETRY 行 cause 应为空且 retryable=false，got %q", l)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("应记 NO-RETRY，现有日志：%v", lines)
 	}
 }
 
