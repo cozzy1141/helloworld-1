@@ -1,5 +1,6 @@
 import { Logger, safeUrl } from "./logger.js";
 import { handleLogsApi } from "./log-api.js";
+import { withMcpProxy } from "../worker/src/mcp-entry.ts";
 
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
@@ -1903,8 +1904,7 @@ function withTraceHeader(response, traceId) {
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers: h });
   }
 }
-var index_default = {
-  async fetch(request, env, ctx) {
+const baseFetch = async (request, env, ctx) => {
     const path = new URL(request.url).pathname;
     const isLogPath = path.startsWith("/api/logs/");
     const logger = new Logger(request, env, ctx, { isAsset: isStaticPath(path) });
@@ -1941,7 +1941,11 @@ var index_default = {
     if (isLogPath) await logger.flush();
     else await logger.finish(response, { attrs: { route_kind: routeKind }, err: pendingErr });
     return response;
-  }
+  };
+// P8 MCP gateway: `/api/mcp/*` goes to handleMcpProxy; every other request is
+// delegated to the existing handler above, byte-for-byte unchanged.
+var index_default = {
+  fetch: withMcpProxy(baseFetch),
 };
 export {
   assertGithubUrl,

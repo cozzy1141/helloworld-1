@@ -24,6 +24,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 
 import { AgentQueues } from "../agent/queues.ts";
 import { TaskStore, createMemoryTaskPersistence } from "../agent/taskStore.ts";
+import type { SessionEntry } from "../compaction/entries.ts";
 import { CronStore, createMemoryCronPersistence, type CreateScheduleInput } from "../cron/schedules.ts";
 import { createCronTicker, type CronTicker } from "../cron/wake.ts";
 import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
@@ -83,6 +84,41 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     content: [{ type: "text", text: "Wave 3 App 外壳已挂载（预览构建，首页未切换）。" }],
     timestamp: new Date().toISOString(),
   });
+  // Demo metadata entries so the preview shell exercises the four Pi entry
+  // kinds that previously fell back to the generic "?" node.
+  const metaDemo: SessionEntry[] = [
+    {
+      type: "thinking_level_change",
+      id: "demo-thinking-level",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      thinkingLevel: "high",
+    },
+    {
+      type: "label",
+      id: "demo-label",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      label: "wave4-entry-rendering",
+    },
+    {
+      type: "custom",
+      id: "demo-custom",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      customType: "wave4.demo",
+      data: { source: "preview shell" },
+    },
+    {
+      type: "system_checkpoint",
+      id: "demo-system-checkpoint",
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      message: { role: "system", content: "Wave 4 演示系统提示快照" },
+      meta: { checkpoint: true },
+    },
+  ];
+  for (const entry of metaDemo) manager.append(entry);
 
   const queues = new AgentQueues<AgentMessage>();
   const taskStore = await TaskStore.open({ persistence: createMemoryTaskPersistence() });

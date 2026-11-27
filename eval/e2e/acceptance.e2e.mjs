@@ -18,7 +18,7 @@ const { chromium } = require("/work/oa-e2e/node_modules/playwright");
 const HERE = dirname(fileURLToPath(import.meta.url));          // .../eval/e2e
 const REPO = normalize(join(HERE, "..", ".."));                // repo root
 const PUBLIC = join(REPO, "public");
-const BUNDLE = "assets/wave3-app-Cvq9KQYX.js";
+const BUNDLE = process.env.OA_E2E_BUNDLE || "assets/wave3-app-CIgYGLr8.js";
 const EVID = join(REPO, "eval", "acceptance-evidence");
 mkdirSync(EVID, { recursive: true });
 
@@ -134,6 +134,29 @@ check("3.composer.interactive", "Composer Enter appends a session entry", Number
 const treeVisible = await page.locator('[data-testid="session-tree"]').isVisible().catch(() => false);
 const msgNodes = await page.locator('[data-testid="tree-node"][data-type="message"]').count();
 check("3.sessiontree.visible", "SessionTree visible with message nodes", treeVisible && msgNodes > 0, `message nodes=${msgNodes}`);
+
+// Wave 4: the four metadata kinds must render dedicated nodes (never "?").
+const META_CASES = [
+  { type: "thinking_level_change", marker: "◐", text: /思考级别 high/ },
+  { type: "label", marker: "#", text: /标签 wave4-entry-rendering/ },
+  { type: "custom", marker: "◈", text: /扩展状态 wave4\.demo/ },
+  { type: "system_checkpoint", marker: "⚑", text: /系统配置检查点 · Wave 4 演示系统提示快照/ },
+];
+for (const meta of META_CASES) {
+  const row = page.locator(`[data-testid="tree-node"][data-type="${meta.type}"]`);
+  const count = await row.count();
+  const text = count > 0 ? (await row.first().innerText()).replace(/\s+/g, " ") : "";
+  const fallback = count > 0 ? (await row.first().locator("span").first().textContent()) === "?" : true;
+  check(
+    `5.${meta.type}`,
+    `${meta.type} has its own marker/copy (no ? fallback)`,
+    count === 1 && text.includes(meta.marker) && meta.text.test(text) && !fallback,
+    `count=${count} fallback=${fallback} text="${text.slice(0, 90)}"`,
+  );
+}
+const metaKinds = await page.locator('[data-testid="tree-node"][data-kind="meta"]').count();
+check("5.metaKinds", "all four metadata nodes are tagged data-kind=meta", metaKinds === 4, `meta nodes=${metaKinds}`);
+await page.screenshot({ path: join(EVID, "06-entry-rendering.png"), fullPage: true });
 
 // TaskPanel (visible; aria-label="Task ledger", default)
 const taskPanel = await page.locator('section[aria-label="Task ledger"]').isVisible().catch(() => false);

@@ -1,0 +1,13 @@
+317037aa1b0747f337bb57ee2b678778  ./diffs/index-entry.diff
+9b11526bbf845e5c539d4af2b1f8d391  ./evidence/console.log
+5691570e72dd34606216db0ae5d36793  ./evidence/results.json
+8c895cb06b74374889f8e442a8c25dbd  ./logs/app-backtest.log
+dd66c13dcef29fb81d71014c75e817da  ./logs/e2e.log
+5ab21e2710f59be8f52afabf2c0ce8d8  ./logs/eval.log
+5360991b267b8063d1456db14f73d518  ./logs/full-suite.log
+9da5fa7b7f2081f8b3d9f436481883c5  ./logs/p0.log
+7effb6b25e577a16bbc2adfda4f238cc  ./logs/tsc-app.log
+d6366678803b362b136d82fdb13ceb84  ./logs/tsc-project.log
+b46d5d847ee256a146fe033db8357069  ./logs/tsc-worker.log
+87ef0404b54a761bece44ab01d095dee  ./STATUS.md
+ebe0dfb366e776b879a63e9353dc3c00  ./SYNC-TO-CONTROL.md
