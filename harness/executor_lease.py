@@ -111,16 +111,34 @@ ROTATE_GRACE_S = 300
 #: 新租约就绪后从控制面工作目录同步：控制面（~/newapi）才是最新源，
 #: 旧执行端 IP 已解绑，不再作为同步源。admin 容器只读挂载
 #: /home/collin/newapi 后，在这里本地打包下列路径（不含 node_modules）。
+#: 清单须完整：.git 供会话 commit/push；scripts/schema.sql/wrangler.toml
+#: 供回测搭 D1、跑 wrangler dev；package-lock.json 供 npm ci 可复现。
+#: node_modules 绝不同步（245MB），由 sync 后台跑 npm ci 重建。
 WORKSPACE_SRC_ROOT = "/home/collin"
 WORKSPACE_PATHS = (
     "newapi/src",
     "newapi/tests",
     "newapi/reports",
     "newapi/package.json",
+    "newapi/package-lock.json",
     "newapi/DESIGN.md",
+    "newapi/scripts",
+    "newapi/schema.sql",
+    "newapi/wrangler.toml",
+    "newapi/.gitignore",
+    "newapi/README.md",
+    "newapi/.git",
 )
 WORKSPACE_CHUNK_CHARS = 131072  # base64 分片，每片 128KB
 WORKSPACE_SYNC_TIMEOUT_S = 300
+#: git 凭证源（相对 WORKSPACE_SRC_ROOT）：容器只挂载了 newapi 目录，
+#: 读不到宿主 ~/.git-credentials。宿主侧把凭证副本放到
+#: newapi/.secrets/git-credentials（.gitignore 已排除 .secrets/），
+#: 同步时经 execute_code 写到远端 /work/gitcred-stage/.git-credentials。
+GIT_CREDENTIALS_SRC = "newapi/.secrets/git-credentials"
+GIT_CREDENTIALS_DST = "/work/gitcred-stage/.git-credentials"
+#: npm ci 后台日志（远端）。
+NPM_CI_LOG = "/tmp/npm-ci.log"
 MAX_ERROR_CHARS = 500
 #: Colab 用 notebook hash 识别“同一个 runtime 申请”。必须稳定，否则每次恢复都会
 #: 新开一份 runtime；命名空间和 GPU provider 区分开，避免误复用 GPU runtime。
@@ -1062,6 +1080,8 @@ class LeaseManager:
         execute_code 写入远端，再解码解压到 /work/newapi。只在 bootstrap
         成功后由后台线程调用；此时租约已是 active、还没有会话在上面跑，
         覆盖是安全的。_recover 不调它（同一 runtime，/work 还在）。
+        解压成功后另做两步（尽力而为，失败不影响返回值）：同步 git 凭证
+        到 /work/gitcred-stage，并后台跑 npm ci 重建 node_modules。
         """
         live = dict(self._live.get(lease_id) or {})
         kernel_id = live.get("kernel_id") or ""
@@ -1145,6 +1165,10 @@ class LeaseManager:
                 len(blob),
                 (len(b64) + chunk - 1) // chunk,
             )
+            # P0：工作区解压成功后，尽力而为地同步 git 凭证并后台跑 npm ci。
+            # 这两步失败只记 warning，不影响 sync_workspace 的返回值。
+            self._sync_git_credentials(lease_id, live)
+            self._start_npm_ci(lease_id, live)
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -1153,6 +1177,104 @@ class LeaseManager:
                 _redact(f"{type(exc).__name__}: {exc}"),
             )
             return False
+
+    def _sync_git_credentials(self, lease_id: str, live: dict) -> bool:
+        """把控制面 git 凭证送到远端（尽力而为，失败只记 warning）。
+
+        读本地 newapi/.secrets/git-credentials（容器只挂载了 newapi 目录，
+        读不到宿主 ~/.git-credentials），经 execute_code 写到远端
+        /work/gitcred-stage/.git-credentials（600），并配 credential.helper。
+        失败不影响工作区同步本身。
+        """
+        proxy_url = live.get("proxy_url") or ""
+        proxy_token = live.get("proxy_token") or ""
+        access_token = live.get("access_token") or ""
+        kernel_id = live.get("kernel_id") or ""
+        endpoint = live.get("endpoint") or ""
+        if not kernel_id:
+            return False
+        try:
+            cred_path = Path(self.cfg.workspace_src_root) / GIT_CREDENTIALS_SRC
+            raw = cred_path.read_bytes()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "gitcred_sync_skip lease_id=%s reason=no-local-cred error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
+            return False
+        b64 = base64.b64encode(raw).decode("ascii")
+        code = (
+            "import base64, os, subprocess\n"
+            "os.makedirs('/work/gitcred-stage', exist_ok=True)\n"
+            f"open({GIT_CREDENTIALS_DST!r}, 'wb').write(base64.b64decode({b64!r}))\n"
+            f"os.chmod({GIT_CREDENTIALS_DST!r}, 0o600)\n"
+            "subprocess.run(['git', 'config', '--global', 'credential.helper', "
+            f"'store --file {GIT_CREDENTIALS_DST}'], check=True)\n"
+            "print('__GITCRED__ ok')\n"
+        )
+        try:
+            _o, _e, rc = self.execute_code(
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                code,
+                timeout=60,
+                access_token=access_token,
+                endpoint=endpoint,
+            )
+            if rc != 0:
+                raise RuntimeError(f"gitcred rc={rc} {(_e or _o or '')[-200:]}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "gitcred_sync_failed lease_id=%s error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
+            return False
+        logger.info("gitcred_synced lease_id=%s bytes=%d", lease_id, len(raw))
+        return True
+
+    def _start_npm_ci(self, lease_id: str, live: dict) -> bool:
+        """在远端 /work/newapi 后台跑 npm ci（不阻塞，失败只记 warning）。
+
+        用 Popen 脱离（start_new_session），execute_code 立刻返回，
+        npm ci 在远端后台继续跑，日志写 /tmp/npm-ci.log。
+        """
+        proxy_url = live.get("proxy_url") or ""
+        proxy_token = live.get("proxy_token") or ""
+        access_token = live.get("access_token") or ""
+        kernel_id = live.get("kernel_id") or ""
+        endpoint = live.get("endpoint") or ""
+        if not kernel_id:
+            return False
+        code = (
+            "import subprocess\n"
+            "subprocess.Popen(['npm', 'ci'], cwd='/work/newapi', "
+            f"stdout=open({NPM_CI_LOG!r}, 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
+            "print('__NPM_CI__ started')\n"
+        )
+        try:
+            _o, _e, rc = self.execute_code(
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                code,
+                timeout=60,
+                access_token=access_token,
+                endpoint=endpoint,
+            )
+            if rc != 0:
+                raise RuntimeError(f"npm-ci rc={rc} {(_e or _o or '')[-200:]}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "npm_ci_start_failed lease_id=%s error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
+            return False
+        logger.info("npm_ci_started lease_id=%s log=%s", lease_id, NPM_CI_LOG)
+        return True
 
     def _sync_workspace_worker(self, lease_id: str) -> None:
         try:

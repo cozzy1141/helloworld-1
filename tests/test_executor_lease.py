@@ -954,7 +954,16 @@ class WorkspaceFetchTest(unittest.TestCase):
         (root / "newapi/tests/test_app.py").write_text("ok\n")
         (root / "newapi/reports/summary.md").write_text("# report\n")
         (root / "newapi/package.json").write_text('{"name":"newapi"}\n')
+        (root / "newapi/package-lock.json").write_text('{"name":"newapi","lockfileVersion":3}\n')
         (root / "newapi/DESIGN.md").write_text("# design\n")
+        (root / "newapi/README.md").write_text("# newapi\n")
+        (root / "newapi/scripts").mkdir(parents=True)
+        (root / "newapi/scripts/seed.py").write_text("print('seed')\n")
+        (root / "newapi/schema.sql").write_text("CREATE TABLE t (id INTEGER);\n")
+        (root / "newapi/wrangler.toml").write_text('name = "newapi"\n')
+        (root / "newapi/.gitignore").write_text("node_modules/\n")
+        (root / "newapi/.git").mkdir(parents=True)
+        (root / "newapi/.git/HEAD").write_text("ref: refs/heads/main\n")
         # 任意层级的 node_modules 都不能进 tarball。
         (root / "newapi/node_modules/big").mkdir(parents=True)
         (root / "newapi/node_modules/big/index.js").write_text("x" * 1024)
@@ -980,8 +989,11 @@ class WorkspaceFetchTest(unittest.TestCase):
             sorted(n for n in names if n.endswith((".md", ".json", ".py"))),
             [
                 "newapi/DESIGN.md",
+                "newapi/README.md",
+                "newapi/package-lock.json",
                 "newapi/package.json",
                 "newapi/reports/summary.md",
+                "newapi/scripts/seed.py",
                 "newapi/src/app.py",
                 "newapi/tests/test_app.py",
             ],
