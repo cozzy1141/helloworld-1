@@ -161,29 +161,65 @@ def _install_file(src, dest):
     os.replace(tmp, dest)
 
 
+def _safe_join(dest_dir, rel):
+    root = os.path.realpath(dest_dir)
+    dest = os.path.realpath(os.path.join(root, rel))
+    if dest != root and not dest.startswith(root + os.sep):
+        raise RuntimeError("tar 成员越界: " + rel)
+    return dest
+
+
 def _install_tar(tar_path, dest_dir, members):
-    """只取清单里点名的成员，按 basename 落盘；不做 extractall（避免路径穿越）。"""
+    """只取清单点名的成员，不做 extractall（避免路径穿越）。
+
+    成员两种写法：
+    - 纯名字（不含 /，如 "opencode"）：按 basename 匹配并平铺到 dest_dir，
+      兼容只含平铺二进制的旧清单；
+    - 归档内路径（如 "pkg/node_modules"）：精确匹配文件或其下整个子树，
+      保留相对结构。若归档有唯一顶层目录且与 dest_dir 同名（npm 包打成
+      qoderclicn/… 的形式），先剥掉它，内容直接落在 dest_dir 下。
+    """
     os.makedirs(dest_dir, mode=0o700, exist_ok=True)
-    wanted = {os.path.basename(m) for m in members}
-    found = set()
+    wanted = [str(m).strip().strip("/") for m in members if str(m).strip()]
+    plain = {m for m in wanted if "/" not in m}
+    paths = [m for m in wanted if "/" in m]
+    base = os.path.basename(os.path.normpath(dest_dir))
+    found_plain, found_paths = set(), set()
     with tarfile.open(tar_path, "r:gz") as tf:
-        for m in tf.getmembers():
-            base = os.path.basename(m.name)
-            if base not in wanted or not m.isfile():
+        entries = tf.getmembers()
+        tops = {m.name.split("/", 1)[0] for m in entries if m.name}
+        strip = base + "/" if len(tops) == 1 and base in tops else ""
+        for m in entries:
+            if not m.isfile():
+                continue
+            name = m.name
+            rel = name[len(strip):] if strip and name.startswith(strip) else name
+            hit = None
+            for p in paths:
+                if name == p or name.startswith(p + "/"):
+                    hit = rel
+                    found_paths.add(p)
+                    break
+            if hit is None and os.path.basename(name) in plain:
+                hit = os.path.basename(name)
+                found_plain.add(hit)
+            if hit is None:
                 continue
             src = tf.extractfile(m)
             if src is None:
                 continue
-            dest = os.path.join(dest_dir, base)
+            dest = _safe_join(dest_dir, hit)
+            d = os.path.dirname(dest)
+            if d:
+                os.makedirs(d, mode=0o700, exist_ok=True)
             tmp = dest + ".tmp"
             with open(tmp, "wb") as out:
                 shutil.copyfileobj(src, out)
             os.chmod(tmp, 0o755)
             os.replace(tmp, dest)
-            found.add(base)
-    missing = wanted - found
+    missing = sorted((plain - found_plain) | (set(paths) - found_paths))
     if missing:
-        raise RuntimeError("tar 缺少成员: " + ",".join(sorted(missing)))
+        raise RuntimeError("tar 缺少成员: " + ",".join(missing))
 
 
 def ensure_artifact(a):
