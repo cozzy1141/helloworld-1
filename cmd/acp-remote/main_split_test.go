@@ -20,6 +20,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/preflight"
+	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
 )
 
@@ -627,6 +628,30 @@ func TestEnvValueAgentAtoi(t *testing.T) {
 	if atoiOrTolerant("12", 7) != 12 || atoiOrTolerant("", 7) != 7 ||
 		atoiOrTolerant("abc", 7) != 7 || atoiOrTolerant("-1", 7) != 7 {
 		t.Fatal("atoiOrTolerant 语义错误")
+	}
+}
+
+// TestAgentFromAdapterQoder: qoder 两路 live adapter 路径都必须映射到
+// "qoder"，否则 RemoteCost 会取 pi 的 200，est_mb.qoder=410 永不生效。
+// 反例锁定 claude/pi/未知默认映射不受本次改动影响。
+func TestAgentFromAdapterQoder(t *testing.T) {
+	cases := []struct{ path, want string }{
+		{"/work/qodercli/node_modules/.bin/qoder", "qoder"},
+		{"/work/qoderclicn/node_modules/.bin/qoderclicn", "qoder"},
+		{"/work/qoder-cli/bin/qoder", "qoder"},
+		{"/work/QoderCLI/node_modules/.bin/Qoder", "qoder"},
+		{"/work/acp-bun/claude-agent-acp", "claude"},
+		{"/work/pi-acp-pkg.cjs", "pi"},
+		{"/work/unknown", "pi"},
+	}
+	for _, c := range cases {
+		if got := agentFromAdapter(c.path); got != c.want {
+			t.Fatalf("agentFromAdapter(%q) = %q, want %q", c.path, got, c.want)
+		}
+	}
+	// 映射链收尾：qoder 键在默认策略里是 410，不是 pi 的 200。
+	if got := sched.DefaultPolicy().RemoteCost("qoder"); got != 410 {
+		t.Fatalf("RemoteCost(qoder) = %d, want 410", got)
 	}
 }
 

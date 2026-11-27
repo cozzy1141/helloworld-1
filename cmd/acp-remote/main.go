@@ -334,6 +334,8 @@ func agentFromAdapter(path string) string {
 	switch {
 	case strings.Contains(p, "claude"):
 		return "claude"
+	case strings.Contains(p, "qoder"):
+		return "qoder"
 	case strings.Contains(p, "pi"):
 		return "pi"
 	}
