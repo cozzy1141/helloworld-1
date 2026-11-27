@@ -174,6 +174,53 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(ctx.exception.error_code, "bad_ttl")
         self.assertEqual(self.store.leases(), [])
 
+    # —— pool 角色 ——
+
+    def test_create_pool_role_succeeds_with_warm_ttl(self):
+        # pool 成员走和 warm 完全一样的 create/bootstrap 流程，不另起路径；
+        # TTL window 也与 warm 相同（都取 cfg.ttl_s）。
+        rec = self.mgr.create("primary", role="pool", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+        self.assertEqual(rec["role"], "pool")
+        self.assertAlmostEqual(rec["expires_at"] - rec["created"], 3600.0)
+        self.assertEqual(len(self.rt.allocate_calls), 1)
+        self.assertEqual(len(self.rt.sessions), 1)
+        self.assertTrue(
+            any("__BRIDGE_BOOTSTRAP__" in e["code"] for e in self.rt.execs),
+            "pool 必须走常规 bootstrap 路径",
+        )
+
+        warm = self.mgr.create("secondary", name="colab-b", role="warm", async_=False)
+        self.assertAlmostEqual(
+            rec["expires_at"] - rec["created"], warm["expires_at"] - warm["created"]
+        )
+
+    def test_create_rejects_unknown_role(self):
+        for role in ("bogus", "stopped", "pool2", ""):
+            with self.subTest(role=role):
+                with self.assertRaises(el.LeaseError) as ctx:
+                    self.mgr.create("primary", role=role, async_=False)
+                self.assertEqual(ctx.exception.error_code, "invalid_role")
+        self.assertEqual(self.store.leases(), [], "非法 role 不能留下租约")
+
+    def test_publish_includes_pool_role_and_contract_fields(self):
+        state_file = self.base / "colab-lease.json"
+        self.cfg.state_file = str(state_file)
+        rec = self.mgr.create("primary", role="pool", async_=False)
+        doc = json.loads(state_file.read_text())
+        self.assertEqual(len(doc["leases"]), 1)
+        row = doc["leases"][0]
+        for key in ("backend", "account", "id", "status", "expires_at", "role", "draining"):
+            self.assertIn(key, row)
+        self.assertEqual(row["backend"], "colab")
+        self.assertEqual(row["account"], "primary")
+        self.assertEqual(row["id"], rec["id"])
+        self.assertEqual(row["status"], el.LEASE_ACTIVE)
+        self.assertEqual(row["role"], "pool")
+        self.assertIs(row["draining"], False)
+        self.assertIsInstance(row["expires_at"], int, "bridge 按 int64 解析 expires_at")
+        self.assertGreater(row["expires_at"], int(time.time()))
+
     def test_create_is_async_by_default(self):
         self.rt.gate = threading.Event()
         rec = self.mgr.create("primary")
@@ -480,6 +527,46 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertTrue(old_keepalive.is_set(), "恢复后旧 keepalive 不能继续给旧 runtime 续命")
         self.assertEqual(len(self.rt.keepalives), 2)
         self.assertFalse(self.rt.keepalives[1].is_set())
+
+    # —— 接棒 / 排空（pool 与 warm 的差异） ——
+
+    def test_promote_rejects_non_warm_and_never_activates_pool(self):
+        active = self.mgr.create("primary", async_=False)
+        with self.assertRaises(el.LeaseBadState) as ctx:
+            self.mgr.promote(active["id"])
+        self.assertEqual(ctx.exception.error_code, "lease_bad_state")
+        self.assertEqual(self.mgr.get(active["id"])["role"], "active")
+
+        pool = self.mgr.create("secondary", name="colab-pool", role="pool", async_=False)
+        with self.assertRaises(el.LeaseBadState):
+            self.mgr.promote(pool["id"])
+        out = self.mgr.get(pool["id"])
+        self.assertEqual(out["role"], "pool", "pool 租约绝不能经 promote 变成 active")
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+
+    def test_promote_warm_still_hands_off(self):
+        warm = self.mgr.create("secondary", name="colab-b", role="warm", async_=False)
+        out = self.mgr.promote(warm["id"])
+        self.assertEqual(out["role"], "active")
+        self.assertFalse(out["draining"])
+
+    def test_pool_draining_and_stop_are_role_agnostic(self):
+        state_file = self.base / "colab-lease.json"
+        self.cfg.state_file = str(state_file)
+        rec = self.mgr.create("primary", role="pool", async_=False)
+
+        marked = self.mgr.mark_draining(rec["id"])
+        self.assertTrue(marked["draining"])
+        row = json.loads(state_file.read_text())["leases"][0]
+        self.assertTrue(row["draining"], "pool 的 draining 必须原样发布")
+
+        cleared = self.mgr.clear_draining(rec["id"])
+        self.assertFalse(cleared["draining"])
+
+        stopped = self.mgr.stop(rec["id"], async_=False)
+        self.assertEqual(stopped["status"], el.LEASE_STOPPED)
+        self.assertIn("SIGTERM", self.rt.execs[-1]["code"])
+        self.assertEqual(self.rt.unassigns, [], "pool 与其它角色一样默认不 unassign")
 
     # —— 占用 / TTL ——
 

@@ -857,8 +857,10 @@ class LeaseManager:
         account = (account or "").strip()
         if not account:
             raise LeaseError("必须指定账号", "invalid_account")
-        if role not in ("active", "warm"):
-            raise LeaseError(f"role 只能是 active/warm：{role!r}", "invalid_role")
+        # pool 是资源池成员：与 warm 一样走完整的 create/bootstrap 流程
+        # （不另起 bootstrap 路径），只是不能被 promote 接棒成 active。
+        if role not in ("active", "warm", "pool"):
+            raise LeaseError(f"role 只能是 active/warm/pool：{role!r}", "invalid_role")
         lease_name = validate_lease_name((name or self.cfg.name).strip())
         if not self.relay_token:
             raise LeaseError(
@@ -866,6 +868,8 @@ class LeaseManager:
                 "必须与 relay 的 RELAY_TOKEN 一致）",
                 "relay_token_missing",
             )
+        # pool 成员与 warm 共用同一 TTL window：都按 cfg.ttl_s（或显式
+        # ttl_s）算 expires_at，没有按角色区分的过期策略。
         ttl = self.cfg.ttl_s if ttl_s is None else ttl_s
         if ttl is not None:
             ttl = float(ttl)
@@ -967,8 +971,17 @@ class LeaseManager:
         )
 
     def promote(self, lease_id: str) -> dict[str, Any]:
-        """warm 接棒：role 改为 active，并清掉 draining。"""
+        """warm 接棒：role 改为 active，并清掉 draining。
+
+        只有 role=warm 的租约能接棒；active/pool 等其他角色一律拒绝。
+        pool 成员的生命周期由池自己管理，绝不能经 promote 变成 active。
+        """
         rec = self.get(lease_id)
+        if rec.get("role") != "warm":
+            raise LeaseBadState(
+                f"只有 warm 租约能 promote，当前 role 是 {rec.get('role')!r}",
+                "lease_bad_state",
+            )
         if rec.get("status") not in (LEASE_STARTING, LEASE_ACTIVE):
             raise LeaseBadState(
                 f"只有 starting/active 租约能 promote，当前是 {rec.get('status')}",
@@ -1533,9 +1546,11 @@ class LeaseManager:
                     keepalive.set()
                 except Exception:  # noqa: BLE001
                     pass
+            released = bool(rec.get("unassigned"))
             if (fresh_endpoint or force_unassign) and token and endpoint:
                 try:
                     self.unassign(token, endpoint)
+                    released = True
                 except Exception as exc:  # noqa: BLE001
                     cleanup_error = (cleanup_error + "；" if cleanup_error else "") + _redact(
                         f"unassign: {type(exc).__name__}: {exc}", token
@@ -1548,6 +1563,9 @@ class LeaseManager:
                 endpoint=endpoint or rec.get("endpoint"),
                 error=cleanup_error,
                 cleanup_error=cleanup_error,
+                # 标记已释放：并发的第二次 stop（或 rotation 的 UnassignLease）
+                # 看到它就不会对同一 runtime 重复 unassign。
+                unassigned=released,
             )
         except Exception as exc:  # noqa: BLE001
             self._update(
