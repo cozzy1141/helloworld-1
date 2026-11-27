@@ -847,7 +847,8 @@ class PerLeaseManagerTest(unittest.TestCase):
             self.mgr.create("primary", name="colab-a", role="bogus", async_=False)
 
     def test_role_methods(self):
-        rec = self.mgr.create("primary", name="colab-a", async_=False)
+        # promote 的契约是“只有 warm 能接棒”；这里用 warm 租约验证接棒路径。
+        rec = self.mgr.create("primary", name="colab-a", role="warm", async_=False)
         with self.assertRaises(el.LeaseNotFound):
             self.mgr.promote("0" * 12)
         drained = self.mgr.mark_draining(rec["id"])
