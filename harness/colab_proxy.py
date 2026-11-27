@@ -230,8 +230,9 @@ class ColabProxy:
         self._server = None
         if server is not None:
             server.close()
-        # Python 3.12+ 的 Server.wait_closed() 会等所有 handler 退出。必须先关闭
-        # 现有连接，否则 handler 还在 pump，stop() 会永久挂在这里。
+        # 先关闭现有连接再等 server 关闭：handler 还在 pump 时 wait_closed()
+        # 可能等待 handler 退出。3.12+ 上是否会挂起未在控制面（3.11）复现，
+        # 这里按防御性写法处理。
         for cw, uw in list(self._conns):
             for w in (cw, uw):
                 try:

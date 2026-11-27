@@ -255,7 +255,7 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
 控制文件升级为 v2（旧代理仍只读 `target`/`generation`，向后兼容）：
 
 ```json
-{"version": 2, "mode": "pool", "target": "colab-a",
+{"version": 2, "mode": "balance", "target": "colab-a",
  "targets": ["colab-a", "colab-b"], "weights": {"colab-a": 1.0, "colab-b": 1.0},
  "generation": 8, "updated": 1795300000.0}
 ```

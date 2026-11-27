@@ -1082,7 +1082,7 @@ class PoolControllerTest(unittest.TestCase):
             json.dumps(
                 {
                     "version": 2,
-                    "mode": mode or ("pool" if len(targets) > 1 else "single"),
+                    "mode": mode or ("balance" if len(targets) > 1 else "single"),
                     "target": target,
                     "targets": targets,
                     "weights": {name: 1.0 for name in targets},
@@ -1197,7 +1197,7 @@ class PoolControllerTest(unittest.TestCase):
         self.assertEqual(control["version"], 2)
         self.assertEqual(control["target"], "colab-a", "扩容不能改 active 的 target")
         self.assertEqual(control["targets"], ["colab-a", "colab-b"])
-        self.assertEqual(control["mode"], "pool")
+        self.assertEqual(control["mode"], "balance")
         self.assertEqual(control["generation"], 1)
         state = self._state()
         self.assertEqual([p["backend"] for p in state["pool"]], ["colab-b"])

@@ -444,7 +444,7 @@ class RotationController:
     def _load_proxy_targets(self, doc: dict[str, Any]) -> None:
         """从 control/state 的 proxy 段恢复 targets/weights/mode（v1 兼容）。"""
         mode = doc.get("mode")
-        if isinstance(mode, str) and mode in ("single", "pool"):
+        if isinstance(mode, str) and mode in ("single", "balance"):
             self._proxy_mode = mode
         raw_targets = doc.get("targets")
         targets: list[str] = []
@@ -824,7 +824,7 @@ class RotationController:
             )
             return False
         targets = [target] + [name for name in self._pool_target_names() if name != target]
-        mode = "pool" if len(targets) > 1 else "single"
+        mode = "balance" if len(targets) > 1 else "single"
         weights = {name: self._proxy_weights.get(name, 1.0) for name in targets}
         if (
             self._proxy_generation > 0
@@ -856,7 +856,7 @@ class RotationController:
         if backend not in targets:
             targets.append(backend)
         weights = {name: self._proxy_weights.get(name, 1.0) for name in targets}
-        return self._set_proxy_targets("pool", targets, weights, now)
+        return self._set_proxy_targets("balance", targets, weights, now)
 
     def _remove_pool_target(self, backend: str, now: float) -> bool:
         """缩容前先把 pool 后端从 targets 摘掉（target 本身不动）。"""
@@ -866,7 +866,7 @@ class RotationController:
         if not targets:
             return False
         weights = {name: self._proxy_weights.get(name, 1.0) for name in targets}
-        mode = "pool" if len(targets) > 1 else "single"
+        mode = "balance" if len(targets) > 1 else "single"
         return self._set_proxy_targets(mode, targets, weights, now)
 
     def _pick_warm_view(self, leases: list[rot.LeaseView]) -> rot.LeaseView | None:
