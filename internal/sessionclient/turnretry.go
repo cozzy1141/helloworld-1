@@ -341,6 +341,12 @@ func NewTurnRetrier(cfg TurnRetryConfig, logf func(string, ...any), inject func(
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	if cfg.Attempts <= 0 {
+		// 关闭状态也要留一行：否则“一次都没触发”与“根本没开启”无法区分。
+		logf("TURN-RETRY-DISABLED attempts=%d", cfg.Attempts)
+	} else {
+		logf("TURN-RETRY-CONFIG attempts=%d base=%s max=%s", cfg.Attempts, cfg.BaseDelay, cfg.MaxDelay)
+	}
 	return &TurnRetrier{
 		cfg:           cfg,
 		logf:          logf,
@@ -385,7 +391,9 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 		t.retryCause = ""
 		t.backoff = session.NewBackoff(t.cfg.BaseDelay, t.cfg.MaxDelay, 2, time.Now().UnixNano())
 		t.pendingMethod[req.id] = "session/prompt"
+		sid := t.sessionID
 		t.mu.Unlock()
+		t.logf("TURN-RETRY-TRACK method=session/prompt id=%s session=%s held=%v", req.id, sid, fwd != nil)
 		return fwd
 	case "session/new":
 		t.mu.Lock()
@@ -393,7 +401,9 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 			t.sessionID = req.sessionID
 		}
 		t.pendingMethod[req.id] = "session/new"
+		sid := t.sessionID
 		t.mu.Unlock()
+		t.logf("TURN-RETRY-TRACK method=session/new id=%s session=%s", req.id, sid)
 	}
 	return nil
 }
@@ -426,13 +436,15 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 	delete(t.pendingMethod, resp.id)
 	if method == "" {
 		// 不是跟踪中的请求（例如 agent 主动发的请求响应、或注入 id 没对上）：
-		// 不碰，直接放行。
+		// 不碰，直接放行。留行：否则“响应没被跟踪”在生产上完全不可见。
+		t.logf("TURN-RETRY-UNTRACKED id=%s stopReason=%s hasError=%v", resp.id, resp.stopReason, resp.hasError)
 		return line
 	}
 	if method == "session/new" {
 		if resp.sessionID != "" {
 			t.sessionID = resp.sessionID
 		}
+		t.logf("TURN-RETRY-SESSION id=%s session=%s", resp.id, t.sessionID)
 		return line
 	}
 	// method == "session/prompt"：turn 边界。
@@ -478,6 +490,9 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 		return rewritten
 	}
 	// 原 prompt 的响应：成功或不可重试/预算用尽，原样放行。
+	// 留一行判定日志：否则“不可重试”与“根本没走到判定”无法区分。
+	t.logf("TURN-RETRY-NO-RETRY stopReason=%s cause=%s retryable=%v attempts=%d/%d session=%v errTextLen=%d injected=%v",
+		stopReason, RetryableCause(combined), IsRetryableTurnFailure(stopReason, combined), t.attempts, t.cfg.Attempts, t.sessionID != "", len(combined), injected)
 	return line
 }
 

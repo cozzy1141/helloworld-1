@@ -3,6 +3,7 @@ package sessionclient
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -188,6 +189,71 @@ const (
 	chunk504  = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"API Error: 504 Gateway time-out\"}}}}\n"
 	rejected7 = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"rejected\"}}\n"
 )
+
+// TestTurnRetrierDecisionLogs：判定日志在关键分支都要留行，否则
+// “没触发”与“没走到判定”无法区分（2026-11-27 可控 504 实测的教训）。
+func TestTurnRetrierDecisionLogs(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	has := func(substr string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, l := range lines {
+			if strings.Contains(l, substr) {
+				return true
+			}
+		}
+		return false
+	}
+	newHarness := func(attempts int) *TurnRetrier {
+		cfg := TurnRetryConfig{Attempts: attempts, BaseDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond}
+		return NewTurnRetrier(cfg, logf, func([]byte) {})
+	}
+	// 关闭状态也要留行。
+	newHarness(0)
+	if !has("TURN-RETRY-DISABLED") {
+		t.Fatalf("关闭时应记 DISABLED，现有日志：%v", lines)
+	}
+	// 正常流程：CONFIG → TRACK → SCHEDULED。
+	tr := newHarness(3)
+	if !has("TURN-RETRY-CONFIG attempts=3") {
+		t.Fatalf("启动应记 CONFIG，现有日志：%v", lines)
+	}
+	tr.ObserveClientLine([]byte(promptReq))
+	if !has("TURN-RETRY-TRACK method=session/prompt id=7 session=sess-1") {
+		t.Fatalf("prompt 应记 TRACK，现有日志：%v", lines)
+	}
+	tr.ObserveServerLine([]byte(chunk504))
+	// 未跟踪的响应 id 应记 UNTRACKED 而不是静默放行。
+	untracked := "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"stopReason\":\"rejected\"}}\n"
+	if got := tr.ObserveServerLine([]byte(untracked)); got == nil {
+		t.Fatal("未跟踪响应应原样放行")
+	}
+	if !has("TURN-RETRY-UNTRACKED id=99") {
+		t.Fatalf("未跟踪响应应记 UNTRACKED，现有日志：%v", lines)
+	}
+	if got := tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("可重试的 rejected 应扣住，got %q", got)
+	}
+	if !has("TURN-RETRY-SCHEDULED") {
+		t.Fatalf("扣住时应记 SCHEDULED，现有日志：%v", lines)
+	}
+	// 成功结束的原 prompt 应记 NO-RETRY（证明走到了判定）。
+	tr2 := newHarness(3)
+	tr2.ObserveClientLine([]byte(promptReq))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := tr2.ObserveServerLine([]byte(endTurn)); got == nil {
+		t.Fatal("end_turn 应放行")
+	}
+	if !has("TURN-RETRY-NO-RETRY stopReason=end_turn") {
+		t.Fatalf("end_turn 应记 NO-RETRY，现有日志：%v", lines)
+	}
+}
 
 func TestTurnRetrierRetryFlow(t *testing.T) {
 	h := newRetryHarness(t, 3)
