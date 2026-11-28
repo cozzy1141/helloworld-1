@@ -1,0 +1,608 @@
+{
+  "meta": {
+    "startedAt": "2026-11-28T07:19:49.648Z",
+    "finishedAt": "2026-11-28T07:20:08.195Z",
+    "branch": "oa-int-i3-20261128",
+    "head": "12a608b8911bc9b7ac10346aa62ec6714f4559e2",
+    "base": "http://127.0.0.1:36824",
+    "harness": "eval/i3/harness.ts (branch source, no live entry change)",
+    "browser": "Chromium build 1255 / Playwright 1.65.1 (159.0.8154.6)",
+    "runtimes": {
+      "webcontainer": "esm.sh @webcontainer/api@1.6.4, WebContainer.boot({coep:'require-corp'})",
+      "pyodide": "cdn.jsdelivr.net/pyodide/v0.27.7/full (real WASM Python + micropip)",
+      "quickjs": "quickjs-wasi 3.6.2 quickjs.wasm compiled in browser"
+    }
+  },
+  "paths": {
+    "webcontainer": "pass",
+    "pyodide": "pass",
+    "quickjs": "pass",
+    "truncation": "pass",
+    "opfs": "pass"
+  },
+  "checks": [
+    {
+      "id": "0.serve",
+      "desc": "harness served with cross-origin isolation",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "status": 200,
+        "crossOriginIsolated": true,
+        "opfs": true
+      },
+      "durationMs": 0
+    },
+    {
+      "id": "1.webcontainer.real",
+      "desc": "shell tool routes into real WebContainer/jsh and returns real output",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "calls": [
+          {
+            "name": "shell",
+            "command": "echo I3_WC_JSH_OK"
+          },
+          {
+            "name": "shell",
+            "command": "node --version"
+          }
+        ],
+        "output": {
+          "echo": {
+            "exitCode": 0,
+            "text": "I3_WC_JSH_OK\r\n",
+            "durationMs": 3960
+          },
+          "nodeVersion": {
+            "exitCode": 0,
+            "text": "v24.22.2\r\n"
+          }
+        },
+        "note": "WebContainer 1.6.x emits raw string chunks; harness adapter normalizes them to the branch's {stream,data} contract. jsh does not implement node -e, so echo + node --version are used.",
+        "backendBoot": {
+          "ready": true,
+          "crossOriginIsolated": true,
+          "wcBoot": {
+            "booted": true,
+            "crossOriginIsolated": true,
+            "url": null,
+            "module": "https://esm.sh/@webcontainer/api@1.6.4"
+          },
+          "pyBoot": null,
+          "qjBoot": null,
+          "events": [
+            {
+              "type": "route",
+              "toolCallId": "i3-wc-echo-1",
+              "kind": "webcontainer",
+              "language": "shell"
+            },
+            {
+              "type": "sync",
+              "phase": "before",
+              "toolCallId": "i3-wc-echo-1"
+            },
+            {
+              "type": "overflow",
+              "toolCallId": "i3-wc-echo-1",
+              "bytes": 0,
+              "lines": 0
+            },
+            {
+              "type": "sync",
+              "phase": "after",
+              "toolCallId": "i3-wc-echo-1"
+            },
+            {
+              "type": "route",
+              "toolCallId": "i3-wc-node-version-1",
+              "kind": "webcontainer",
+              "language": "shell"
+            },
+            {
+              "type": "sync",
+              "phase": "before",
+              "toolCallId": "i3-wc-node-version-1"
+            },
+            {
+              "type": "overflow",
+              "toolCallId": "i3-wc-node-version-1",
+              "bytes": 0,
+              "lines": 0
+            },
+            {
+              "type": "sync",
+              "phase": "after",
+              "toolCallId": "i3-wc-node-version-1"
+            }
+          ],
+          "opfs": true
+        }
+      },
+      "durationMs": 4950
+    },
+    {
+      "id": "1.webcontainer.caps",
+      "desc": "git returns exit 127 + ECAP (jsh has no real git/pip)",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "call": {
+          "name": "shell",
+          "command": "git status"
+        },
+        "output": {
+          "exitCode": 127,
+          "text": "--- stderr ---\nECAP: WebContainer uses jsh (browser Node) with no real bash/git/pip. Use Node/jsh-compatible commands, Python via Pyodide, or wasm wheels via micropip.",
+          "durationMs": 2
+        }
+      },
+      "durationMs": 15
+    },
+    {
+      "id": "1.webcontainer.bash-degradation",
+      "desc": "bash -c degrades to jsh argv (known behavior, recorded)",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "knownBehavior": "bash -c is stripped to its jsh argv by webcontainerArgv()",
+        "call": {
+          "name": "shell",
+          "command": "bash -c \"echo I3_BASH_DEGRADED\""
+        },
+        "output": {
+          "exitCode": 0,
+          "text": "I3_BASH_DEGRADED\r\n"
+        }
+      },
+      "durationMs": 1279
+    },
+    {
+      "id": "2.pyodide.stdlib",
+      "desc": "python tool runs real Pyodide stdlib",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "call": {
+          "name": "python",
+          "code": "import math\nprint(\"I3_PY_STDLIB\", math.factorial(10))"
+        },
+        "output": {
+          "exitCode": 0,
+          "text": "I3_PY_STDLIB 3628800\n",
+          "durationMs": 6451
+        }
+      },
+      "durationMs": 6462
+    },
+    {
+      "id": "2.pyodide.wasm-wheel",
+      "desc": "micropip installs a real wasm wheel and calls it",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "wheel": "regex-2024.9.11-cp312-cp312-pyodide_2024_0_wasm32.whl (Pyodide wasm32 wheel)",
+        "call": {
+          "name": "python",
+          "code": "import micropip\nawait micropip.install(\"https://cdn.jsdelivr.net/pyodide/v0.27.7/full/regex-2024.9.11-cp312-cp312-pyodide_2024_0_wasm32.whl\")\nimport importlib\nrx = importlib.import_module(\"regex\")\nprint(\"I3_WASM_WHEEL\", rx.search(r\"\\d+\", \"answer=42\").group())",
+          "wheelUrl": "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/regex-2024.9.11-cp312-cp312-pyodide_2024_0_wasm32.whl"
+        },
+        "output": {
+          "exitCode": 0,
+          "head": "Loading micropip, packaging\nLoaded micropip, packaging\nI3_WASM_WHEEL 42\n",
+          "tail": "Loading micropip, packaging\nLoaded micropip, packaging\nI3_WASM_WHEEL 42\n",
+          "durationMs": 2748
+        }
+      },
+      "durationMs": 2764
+    },
+    {
+      "id": "2.pyodide.caps",
+      "desc": "native subprocess/socket/multiprocessing/ctypes/pip/os.system denied with ECAP",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "calls": [
+          {
+            "code": "import subprocess",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: Python execution is stdlib + micropip WASM wheels only; native subprocess/socket/pip CLI are unavailable.",
+            "pass": true
+          },
+          {
+            "code": "import socket",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: Python execution is stdlib + micropip WASM wheels only; native subprocess/socket/pip CLI are unavailable.",
+            "pass": true
+          },
+          {
+            "code": "import multiprocessing",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: Python execution is stdlib + micropip WASM wheels only; native subprocess/socket/pip CLI are unavailable.",
+            "pass": true
+          },
+          {
+            "code": "import ctypes",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: Python execution is stdlib + micropip WASM wheels only; native subprocess/socket/pip CLI are unavailable.",
+            "pass": true
+          },
+          {
+            "code": "pip install regex",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: Python execution is stdlib + micropip WASM wheels only; native subprocess/socket/pip CLI are unavailable.",
+            "pass": true
+          },
+          {
+            "code": "import os\nos.system(\"echo I3_BAD\")",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: Python execution is stdlib + micropip WASM wheels only; native subprocess/socket/pip CLI are unavailable.",
+            "pass": true
+          }
+        ]
+      },
+      "durationMs": 90
+    },
+    {
+      "id": "3.quickjs.real",
+      "desc": "codemode tool evaluates pure computation in real QuickJS wasm",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "call": {
+          "name": "codemode",
+          "code": "(() => { const fib = (n) => n < 2 ? n : fib(n-1)+fib(n-2); return \"I3_QJ_FIB_\" + fib(18); })()"
+        },
+        "output": {
+          "exitCode": 0,
+          "text": "I3_QJ_FIB_2584\n",
+          "runtime": null
+        }
+      },
+      "durationMs": 108
+    },
+    {
+      "id": "3.quickjs.runtime-probe",
+      "desc": "QuickJS VM itself exposes no process/require/fetch/WebAssembly",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "note": "QuickJS standard built-ins globalThis/eval/Function exist inside the VM; the tool-layer source gate denies their use (see 3.quickjs.caps). process/require/fetch/WebAssembly are absent from the VM itself.",
+        "probe": {
+          "code": "JSON.stringify({process: typeof process, require: typeof require, fetch: typeof fetch, globalThis: typeof globalThis, eval: typeof eval, Function: typeof Function, WebAssembly: typeof WebAssembly})",
+          "output": "{\"process\":\"undefined\",\"require\":\"undefined\",\"fetch\":\"undefined\",\"globalThis\":\"object\",\"eval\":\"function\",\"Function\":\"function\",\"WebAssembly\":\"undefined\"}\n"
+        }
+      },
+      "durationMs": 104
+    },
+    {
+      "id": "3.quickjs.caps",
+      "desc": "process/require/fetch/globalThis/eval/Function/WebAssembly/import() denied with ECAP",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "calls": [
+          {
+            "code": "process.exit(0)",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: codemode evaluates restricted JavaScript (pure computation). process/require/fetch/globalThis/eval/Function are unavailable; use WebContainer for Node and Pyodide for Python.",
+            "pass": true
+          },
+          {
+            "code": "require(\"fs\")",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: codemode evaluates restricted JavaScript (pure computation). process/require/fetch/globalThis/eval/Function are unavailable; use WebContainer for Node and Pyodide for Python.",
+            "pass": true
+          },
+          {
+            "code": "fetch(\"https://example.com\")",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: codemode evaluates restricted JavaScript (pure computation). process/require/fetch/globalThis/eval/Function are unavailable; use WebContainer for Node and Pyodide for Python.",
+            "pass": true
+          },
+          {
+            "code": "globalThis.i3 = 1",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: codemode evaluates restricted JavaScript (pure computation). process/require/fetch/globalThis/eval/Function are unavailable; use WebContainer for Node and Pyodide for Python.",
+            "pass": true
+          },
+          {
+            "code": "eval(\"1+1\")",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: codemode evaluates restricted JavaScript (pure computation). process/require/fetch/globalThis/eval/Function are unavailable; use WebContainer for Node and Pyodide for Python.",
+            "pass": true
+          },
+          {
+            "code": "Function(\"return 1\")()",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: codemode evaluates restricted JavaScript (pure computation). process/require/fetch/globalThis/eval/Function are unavailable; use WebContainer for Node and Pyodide for Python.",
+            "pass": true
+          },
+          {
+            "code": "WebAssembly.compile(new Uint8Array())",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: codemode evaluates restricted JavaScript (pure computation). process/require/fetch/globalThis/eval/Function are unavailable; use WebContainer for Node and Pyodide for Python.",
+            "pass": true
+          },
+          {
+            "code": "import(\"https://example.com/mod.js\")",
+            "exitCode": 127,
+            "output": "--- stderr ---\nECAP: codemode evaluates restricted JavaScript (pure computation). process/require/fetch/globalThis/eval/Function are unavailable; use WebContainer for Node and Pyodide for Python.",
+            "pass": true
+          }
+        ]
+      },
+      "durationMs": 221
+    },
+    {
+      "id": "4.truncation.backend-tail",
+      "desc": "backend keeps UTF-8 tail, sets truncated flag and dropped byte count",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "call": {
+          "name": "codemode",
+          "code": "\"I3_HEAD_MARKER\" + \"x\".repeat(4000) + \"I3_TAIL_MARKER\"",
+          "maxOutputBytes": 64
+        },
+        "output": {
+          "exitCode": 0,
+          "textTail": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxI3_TAIL_MARKER\n",
+          "backendTruncated": {
+            "stdout": true,
+            "stderr": false,
+            "stdoutDroppedBytes": 3965,
+            "stderrDroppedBytes": 0,
+            "backend": "codemode"
+          },
+          "projection": false
+        }
+      },
+      "durationMs": 10
+    },
+    {
+      "id": "4.truncation.lines",
+      "desc": "2000-line projection keeps head, flags truncation, spills full output",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "note": "2100 data lines + backend trailing newline = 2101; 2101 - 101 dropped = 2000 kept lines; the last kept line is I3LINE-1999.",
+        "call": {
+          "name": "codemode",
+          "code": "Array.from({length:2100},(_,i)=>\"I3LINE-\"+i).join(\"\\n\")"
+        },
+        "output": {
+          "lines": 2101,
+          "droppedLines": 101,
+          "truncated": true,
+          "overflowPath": "/workspace/.oa/tool-overflow/codemode-i3-trunc-lines-1-23.txt",
+          "textTail": "3LINE-1961\nI3LINE-1962\nI3LINE-1963\nI3LINE-1964\nI3LINE-1965\nI3LINE-1966\nI3LINE-1967\nI3LINE-1968\nI3LINE-1969\nI3LINE-1970\nI3LINE-1971\nI3LINE-1972\nI3LINE-1973\nI3LINE-1974\nI3LINE-1975\nI3LINE-1976\nI3LINE-1977\nI3LINE-1978\nI3LINE-1979\nI3LINE-1980\nI3LINE-1981\nI3LINE-1982\nI3LINE-1983\nI3LINE-1984\nI3LINE-1985\nI3LINE-1986\nI3LINE-1987\nI3LINE-1988\nI3LINE-1989\nI3LINE-1990\nI3LINE-1991\nI3LINE-1992\nI3LINE-1993\nI3LINE-1994\nI3LINE-1995\nI3LINE-1996\nI3LINE-1997\nI3LINE-1998\nI3LINE-1999\n…[tool output truncated: 101 lines / 1201 bytes omitted; full output: /workspace/.oa/tool-overflow/codemode-i3-trunc-lines-1-23.txt]…"
+        }
+      },
+      "durationMs": 48
+    },
+    {
+      "id": "4.truncation.bytes",
+      "desc": "50 KiB projection keeps head, flags truncation, reports dropped bytes",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "note": "51200 'a' + 12-byte marker + backend trailing newline = 51213 bytes; 51213 - 13 dropped = 51200 kept bytes.",
+        "call": {
+          "name": "codemode",
+          "code": "\"a\".repeat(50*1024) + \"I3_BYTES_END\""
+        },
+        "output": {
+          "bytes": 51213,
+          "droppedBytes": 13,
+          "truncated": true,
+          "overflowPath": "/workspace/.oa/tool-overflow/codemode-i3-trunc-bytes-1-24.txt",
+          "textTail": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n…[tool output truncated: 1 lines / 13 bytes omitted; full output: /workspace/.oa/tool-overflow/codemode-i3-trunc-bytes-1-24.txt]…"
+        }
+      },
+      "durationMs": 33
+    },
+    {
+      "id": "4.truncation.boundary",
+      "desc": "exactly 2000 lines / 50 KiB is not truncated",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "note": "1999 data lines + backend trailing newline = exactly 2000 lines, at the limit without truncation.",
+        "output": {
+          "lines": 2000,
+          "bytes": 10884,
+          "truncated": false
+        }
+      },
+      "durationMs": 35
+    },
+    {
+      "id": "5.opfs.overflow-files",
+      "desc": "full overflow text persisted in real OPFS via ToolLoop VFS",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "lineFile": {
+          "path": "/workspace/.oa/tool-overflow/codemode-i3-trunc-lines-1-23.txt",
+          "size": 24126,
+          "lines": 2102,
+          "head": "[tool=codemode id=i3-trunc-lines-1]\nI3LINE-0\nI3LINE-1\nI3LINE-2\nI3LINE-3\nI3LINE-4\nI3LINE-5\nI3LINE-6\nI3LINE-7\nI3LINE-8\nI3LINE-9\nI3LINE-10\nI3LINE-11\nI3LINE-12\nI3LINE-13\nI3LINE-14\nI3LINE-15\nI3LINE-16\nI3LI",
+          "tail": "NE-2083\nI3LINE-2084\nI3LINE-2085\nI3LINE-2086\nI3LINE-2087\nI3LINE-2088\nI3LINE-2089\nI3LINE-2090\nI3LINE-2091\nI3LINE-2092\nI3LINE-2093\nI3LINE-2094\nI3LINE-2095\nI3LINE-2096\nI3LINE-2097\nI3LINE-2098\nI3LINE-2099\n"
+        },
+        "byteFile": {
+          "path": "/workspace/.oa/tool-overflow/codemode-i3-trunc-bytes-1-24.txt",
+          "size": 51249,
+          "byteLength": 51249,
+          "head": "[tool=codemode id=i3-trunc-bytes-1]\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tail": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaI3_BYTES_END\n"
+        }
+      },
+      "durationMs": 22
+    },
+    {
+      "id": "5.opfs.no-overflow-under-limit",
+      "desc": "short output produces no overflowPath",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "output": {
+          "text": "I3_SMALL\n",
+          "details": {
+            "stage": "result",
+            "toolCallId": "i3-opfs-small-1",
+            "backend": "codemode",
+            "language": "codemode",
+            "exitCode": 0,
+            "timedOut": false,
+            "cancelled": false,
+            "durationMs": 0,
+            "lines": 2,
+            "bytes": 9,
+            "droppedLines": 0,
+            "droppedBytes": 0,
+            "truncated": false,
+            "backendTruncated": {
+              "stdout": false,
+              "stderr": false,
+              "stdoutDroppedBytes": 0,
+              "stderrDroppedBytes": 0,
+              "backend": "codemode"
+            },
+            "budget": {
+              "limits": {
+                "maxToolCalls": 1000,
+                "maxWallClockMs": 1200000,
+                "maxTokens": 2000000,
+                "maxTestRunsPerTask": 20
+              },
+              "usage": {
+                "toolCalls": 26,
+                "wallClockMs": 17109,
+                "tokens": 0,
+                "testRuns": 0
+              },
+              "remaining": {
+                "toolCalls": 974,
+                "wallClockMs": 1182891,
+                "tokens": 2000000,
+                "testRuns": 20
+              },
+              "exhausted": false,
+              "startedAt": 1795850390313
+            }
+          }
+        }
+      },
+      "durationMs": 5
+    },
+    {
+      "id": "5.opfs.persist-after-reload",
+      "desc": "overflow file readable by a fresh harness instance after navigation (OPFS authoritative)",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "path": "/workspace/.oa/tool-overflow/codemode-i3-trunc-lines-1-23.txt",
+        "size": 24126,
+        "tail": "NE-2083\nI3LINE-2084\nI3LINE-2085\nI3LINE-2086\nI3LINE-2087\nI3LINE-2088\nI3LINE-2089\nI3LINE-2090\nI3LINE-2091\nI3LINE-2092\nI3LINE-2093\nI3LINE-2094\nI3LINE-2095\nI3LINE-2096\nI3LINE-2097\nI3LINE-2098\nI3LINE-2099\n"
+      },
+      "durationMs": 17
+    },
+    {
+      "id": "6.clean.console",
+      "desc": "console.error count = 0",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "count": 0,
+        "errors": []
+      },
+      "durationMs": 0
+    },
+    {
+      "id": "6.clean.pageerrors",
+      "desc": "pageerror count = 0",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "count": 0,
+        "errors": []
+      },
+      "durationMs": 1
+    },
+    {
+      "id": "6.clean.requests",
+      "desc": "requestfailed count = 0",
+      "pass": true,
+      "status": "pass",
+      "detail": {
+        "pass": true,
+        "count": 0,
+        "failures": []
+      },
+      "durationMs": 0
+    }
+  ],
+  "screenshots": [
+    "i3-01-boot.png",
+    "i3-02-webcontainer.png",
+    "i3-03-pyodide.png",
+    "i3-04-quickjs.png",
+    "i3-05-truncation.png",
+    "i3-06-opfs.png"
+  ],
+  "consoleErrors": [],
+  "pageErrors": [],
+  "failedRequests": [],
+  "navigationAborts": {
+    "note": "WebContainer preload requests cancelled by the deliberate navigation used for the OPFS-persistence check; logged in i3-browser.log, not runtime failures.",
+    "count": 2,
+    "requests": [
+      "requestfailed: https://w-corp-staticblitz.com/storage_slab_bg.ca94085c.wasm :: net::ERR_ABORTED",
+      "requestfailed: https://stackblitz.com/.localservice@preview.shared_worker.ca94085c.js :: net::ERR_ABORTED"
+    ]
+  },
+  "summary": {
+    "totalChecks": 20,
+    "passed": 20,
+    "failed": [],
+    "consoleErrorCount": 0,
+    "pageErrorCount": 0,
+    "failedRequestCount": 0,
+    "finishedAt": "2026-11-28T07:20:08.195Z"
+  },
+  "gates": {
+    "tscProject": "0 errors",
+    "typecheckApp": "0 errors",
+    "tscWorker": "0 errors",
+    "fullTsSuite": {
+      "exitCode": 0,
+      "tests": 214,
+      "pass": 214,
+      "fail": 0
+    },
+    "suiteAuxTypecheckNote": "5 pre-existing test-only TS nits reported by the suite helper (non-fatal per tests/run_oa_wave3_full_suite.sh)",
+    "log": "i3-gates.log"
+  }
+}
