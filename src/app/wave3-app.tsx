@@ -549,7 +549,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [rightOpen, setRightOpen] = useState(false);
   const [rightFull, setRightFull] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [activeTab, setActiveTab] = useState<"new" | "library" | "experts">("new");
+  const [activeTab, setActiveTab] = useState<"new">("new");
   const [activeTask, setActiveTask] = useState(0);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -639,8 +639,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
 
         <div className="wb-tabs" role="tablist" aria-label="侧边栏视图">
           <button type="button" role="tab" className="wb-tab" data-testid="tab-new" data-active={activeTab === "new"} onClick={() => setActiveTab("new")}>新建任务</button>
-          <button type="button" role="tab" className="wb-tab" data-testid="tab-library" data-active={activeTab === "library"} onClick={() => setActiveTab("library")}>资料库</button>
-          <button type="button" role="tab" className="wb-tab" data-testid="tab-experts" data-active={activeTab === "experts"} onClick={() => setActiveTab("experts")}>专家·技能·连接器</button>
         </div>
 
         <div className="wb-tab-panel" data-active={activeTab === "new"}>
@@ -670,32 +668,9 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           </section>
         </div>
 
-        <div className="wb-tab-panel" data-active={activeTab === "library"}>
-          <div className="wb-group-label">我的资料</div>
-          <table className="wb-library-table">
-            <thead><tr><th>名称</th><th>所有者</th><th>位置</th><th>访问时间</th></tr></thead>
-            <tbody>
-              <tr><td>one-agent 设计说明.md</td><td>我</td><td>我的资料</td><td>刚刚</td></tr>
-              <tr><td>wave3-app.tsx</td><td>我</td><td>src/app</td><td>11月19日</td></tr>
-            </tbody>
-          </table>
-          <div className="wb-storage"><span>已使用 0 B / 5 GB</span><span className="wb-storage-bar"><span /></span></div>
-        </div>
 
-        <div className="wb-tab-panel" data-active={activeTab === "experts"}>
-          <div className="wb-group-label">专家 · 技能 · 连接器</div>
-          <div className="wb-expert-grid">
-            <div className="wb-expert-card"><span className="wb-expert-avatar">UI</span><strong>UI设计师</strong><span className="wb-expert-desc">界面与交互设计</span><span className="wb-expert-tags">界面 设计</span></div>
-            <div className="wb-expert-card"><span className="wb-expert-avatar">DEV</span><strong>代码开发</strong><span className="wb-expert-desc">前端与后端实现</span><span className="wb-expert-tags">代码 调试</span></div>
-            <div className="wb-expert-card"><span className="wb-expert-avatar">DOC</span><strong>文档助手</strong><span className="wb-expert-desc">写作与整理资料</span><span className="wb-expert-tags">写作 分析</span></div>
-          </div>
-        </div>
 
         <div className="wb-sidebar-bottom">
-          <div className="wb-invite">
-            <strong>好友加入，积分上涨</strong>
-            <span>邀请一位好友可获得 <em>100</em> 积分</span>
-          </div>
           <div className="wb-user-row" data-testid="user-row">
             <span className="wb-avatar" aria-hidden="true">stick</span>
             <span className="wb-user-name">stickland1101</span>
@@ -755,18 +730,18 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               isRunning={false}
               onSend={onSend}
               storageKey={false}
-              placeholder="今天帮你做些什么？@ 添加上下文，/调用技能与指令"
+              placeholder="今天帮你做些什么？@ 添加上下文"
             />
             <div className="wb-composer-tools">
               <div className="wb-plus-wrap">
                 <button type="button" className="wb-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}>＋</button>
                 {plusOpen ? (
                   <div className="wb-popover wb-plus-menu" data-testid="composer-plus-menu">
-                    <span>添加文件</span><span>模式</span><span>专家</span><span>技能</span><span>连接器</span>
+                    <span>添加文件</span><span>模式</span>
                   </div>
                 ) : null}
               </div>
-              <span className="wb-composer-hint">@ 添加上下文 · / 调用技能与指令</span>
+              <span className="wb-composer-hint">@ 添加上下文</span>
               <div className="wb-model-wrap">
                 <button type="button" className="wb-model-btn" data-testid="model-selector" aria-label="模型选择器" onClick={() => setModelOpen((value) => !value)}>{model} ⌄</button>
                 {modelOpen ? (
@@ -960,7 +935,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           <div className="wb-search-dialog" role="dialog" aria-label="全局搜索" onKeyDown={(event) => { if (event.key === "Escape") setSearchOpen(false); }}>
             <div className="wb-search-input-row">
               <span aria-hidden="true">⌕</span>
-              <input autoFocus aria-label="搜索任务、分组、产物、项目、资料库" placeholder="搜索任务、分组、产物、项目、资料库" value={query} onChange={(event) => setQuery(event.target.value)} />
+              <input autoFocus aria-label="搜索任务、分组、产物、项目" placeholder="搜索任务、分组、产物、项目" value={query} onChange={(event) => setQuery(event.target.value)} />
               <button type="button" className="wb-text-btn" onClick={() => setSearchOpen(false)}>ESC</button>
             </div>
             <div className="wb-search-tabs"><span data-active="true">全部</span><span>任务</span><span>产物</span></div>
