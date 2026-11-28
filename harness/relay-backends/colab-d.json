@@ -11,14 +11,14 @@
     "/content"
   ],
   "sessions": {
-    "max": 2,
+    "max": 5,
     "idle": "45m"
   },
   "path_map": {
     "/home/collin": "/work"
   },
   "priority": 50,
-  "max_concurrent": 2,
+  "max_concurrent": 5,
   "agents": [
     "pi",
     "claude"
