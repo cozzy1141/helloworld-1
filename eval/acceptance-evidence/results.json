@@ -1,9 +1,9 @@
 {
   "meta": {
-    "startedAt": "2026-11-27T19:59:00.033Z",
-    "base": "http://127.0.0.1:45683",
-    "bundle": "assets/wave3-app-CIgYGLr8.js",
-    "url": "http://127.0.0.1:45683/"
+    "startedAt": "2026-11-28T06:09:00.038Z",
+    "base": "http://127.0.0.1:36823",
+    "bundle": "assets/wave3-app-BW0wmHNY.js",
+    "url": "http://127.0.0.1:36823/"
   },
   "checks": [
     {
@@ -22,7 +22,7 @@
       "id": "2.mount",
       "desc": "React root rendered inside #app (non-blank)",
       "pass": true,
-      "detail": "#app innerHTML length=18072"
+      "detail": "#app innerHTML length=70254"
     },
     {
       "id": "2.header",
@@ -57,13 +57,13 @@
       "id": "3.composer.interactive",
       "desc": "Composer Enter appends a session entry",
       "pass": true,
-      "detail": "entries 5 -> 6"
+      "detail": "entries 5 -> 7"
     },
     {
       "id": "3.sessiontree.visible",
       "desc": "SessionTree visible with message nodes",
       "pass": true,
-      "detail": "message nodes=2"
+      "detail": "message nodes=3"
     },
     {
       "id": "5.thinking_level_change",
@@ -183,6 +183,6 @@
     "consoleErrorCount": 0,
     "pageErrorCount": 0,
     "failedRequestCount": 0,
-    "finishedAt": "2026-11-27T19:59:03.990Z"
+    "finishedAt": "2026-11-28T06:09:12.365Z"
   }
 }

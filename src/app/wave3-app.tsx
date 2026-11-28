@@ -17,17 +17,30 @@
  * Ownership: App shell (Wave 3).
  */
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
 import { createRoot } from "react-dom/client";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 
+import { runGenerationTurn } from "../agent/turn.ts";
 import { AgentQueues } from "../agent/queues.ts";
 import { TaskStore, createMemoryTaskPersistence } from "../agent/taskStore.ts";
 import type { SessionEntry } from "../compaction/entries.ts";
 import { CronStore, createMemoryCronPersistence, type CreateScheduleInput } from "../cron/schedules.ts";
 import { createCronTicker, type CronTicker } from "../cron/wake.ts";
 import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
+import { makePriceCost, type CatalogSnapshot } from "../providers/catalog.ts";
+import { createGatewayStreamFn } from "../providers/gateway-stream.ts";
+import { attemptUsageId, UsageLedger } from "../providers/metering.ts";
+import { createProviderRegistry, type ProviderRegistry } from "../providers/registry.ts";
+import {
+  catalogMeta,
+  catalogSnapshot,
+  loadSettings,
+  modelOptions,
+  saveSettings,
+  type AppSettings,
+} from "../providers/settings.ts";
 import { SessionManager } from "../session/manager.ts";
 import { Approval, ApprovalController } from "../ui/Approval.tsx";
 import { BudgetGate } from "../ui/BudgetGate.tsx";
@@ -67,6 +80,14 @@ export interface Wave3Services {
   terminal: TerminalBuffer;
   mcp: McpToolRegistry;
   proposedChanges: FileChange[];
+  /** Browser-side provider registry — built only from providers/* subpaths. */
+  registry: ProviderRegistry;
+  /** models.dev snapshot (vendored, never fetched at runtime). */
+  catalog: CatalogSnapshot;
+  catalogAsOf: string;
+  /** Frozen usage/cost ledger fed by every Pi assistant message. */
+  usage: UsageLedger;
+  systemPrompt: string;
   runCommand?: (command: string, buffer: TerminalBuffer) => Promise<void>;
 }
 
@@ -128,6 +149,10 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     tasks: taskStore,
   });
   const budget = new Budget(options.budgetLimits ?? {});
+  const registry = createProviderRegistry();
+  const catalog = catalogSnapshot();
+  const catalogAsOf = catalogMeta().fetchDate;
+  const usage = new UsageLedger();
   const approvals = new ApprovalController({ mode: "ask" });
   const terminal = new TerminalBuffer();
   terminal.pushLine("system", "Wave 3 shell ready · MCP via Worker (Streamable HTTP) · sandbox = WebContainer/Pyodide");
@@ -154,6 +179,11 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     terminal,
     mcp,
     proposedChanges: options.proposedChanges ?? [],
+    registry,
+    catalog,
+    catalogAsOf,
+    usage,
+    systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     ...(runCommand ? { runCommand } : {}),
   };
 }
@@ -162,10 +192,50 @@ export interface Wave3AppProps {
   services: Wave3Services;
 }
 
+interface GenerationState {
+  phase: "idle" | "streaming" | "done" | "error";
+  text: string;
+  status: string;
+  model: string;
+  firstTokenMs: number | null;
+  totalMs: number | null;
+  usage: { input: number; output: number; cost: number; costSource: string };
+}
+
+const idleGeneration = (): GenerationState => ({
+  phase: "idle",
+  text: "",
+  status: "未发起生成",
+  model: "",
+  firstTokenMs: null,
+  totalMs: null,
+  usage: { input: 0, output: 0, cost: 0, costSource: "none" },
+});
+
+/** Never surface key material in the UI, terminal, or evidence. */
+function safeError(error: unknown, apiKey: string): string {
+  let message = error instanceof Error ? error.message : String(error);
+  if (apiKey) message = message.split(apiKey).join("[redacted]");
+  return message.slice(0, 300) || "未知错误";
+}
+
+function assistantText(message: AgentMessage | undefined): string {
+  if (!message || message.role !== "assistant") return "";
+  return (message.content as Array<{ type?: string; text?: string }>)
+    .filter((block) => block?.type === "text" && typeof block.text === "string")
+    .map((block) => block.text ?? "")
+    .join("");
+}
+
 export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const { manager, queues, taskStore, cronStore, ticker, budget, approvals, terminal, mcp } = services;
   const [budgetSnapshot, setBudgetSnapshot] = useState<BudgetSnapshot>(() => budget.snapshot());
   const [, setSessionRev] = useState(0);
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [generation, setGeneration] = useState<GenerationState>(idleGeneration);
+  const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
+  const busyRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
 
   const subscribeApprovals = useCallback((listener: () => void) => approvals.subscribe(listener), [approvals]);
   const approvalSnapshot = useSyncExternalStore(
@@ -183,12 +253,165 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     return () => clearInterval(handle);
   }, [budget]);
 
+  const updateSettings = (patch: Partial<AppSettings>) => {
+    setSettings((previous) => {
+      const next = { ...previous, ...patch };
+      saveSettings(next);
+      return next;
+    });
+  };
+
   const onSend = async (text: string) => {
-    manager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: new Date().toISOString() });
+    const user = userMessage(text);
+    manager.appendMessage({
+      role: "user",
+      content: [{ type: "text", text }],
+      timestamp: new Date().toISOString(),
+    });
     terminal.pushLine("system", `user ▸ ${text}`);
     budget.recordTokens(Math.ceil(text.length / 4));
     setBudgetSnapshot(budget.snapshot());
     setSessionRev((value) => value + 1);
+
+    if (busyRef.current) {
+      const note = "上一条生成仍在进行；当前输入已记入会话，但未排队发送给模型。";
+      manager.appendMessage({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
+      setGeneration((current) => ({ ...current, phase: "error", status: note }));
+      setSessionRev((value) => value + 1);
+      return;
+    }
+
+    const active = { ...settings, baseUrl: settings.baseUrl.replace(/\/$/, "") };
+    const label = `${active.provider}/${active.modelId}`;
+    const startedAt = Date.now();
+    const turnId = `wave6-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
+    setGeneration({
+      phase: "streaming",
+      text: "",
+      status: active.apiKey.trim() ? "等待首 token…" : "未配置 API key",
+      model: label,
+      firstTokenMs: null,
+      totalMs: null,
+      usage: { input: 0, output: 0, cost: 0, costSource: "none" },
+    });
+
+    if (!active.apiKey.trim()) {
+      const note = "生成未发起：请在「模型与网关」填入自己的 API key（仅保存在浏览器 localStorage）。";
+      manager.appendMessage({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
+      setGeneration((current) => ({ ...current, phase: "error", status: note, totalMs: Date.now() - startedAt }));
+      setSessionRev((value) => value + 1);
+      return;
+    }
+
+    busyRef.current = true;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const prior = manager.transcript().slice(0, -1) as AgentMessage[];
+    let streamText = "";
+    let firstTokenMs: number | null = null;
+    let providerError = "";
+
+    const handleEvent = (event: AgentEvent) => {
+      if (event.type === "message_update") {
+        const update = event.assistantMessageEvent;
+        if (update.type === "text_delta" && update.delta) {
+          if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
+          streamText += update.delta;
+          const observed = firstTokenMs;
+          setGeneration((current) => ({ ...current, text: streamText, firstTokenMs: observed, status: "流式生成中…" }));
+        }
+      }
+      if (event.type === "message_end" && event.message.role === "assistant") {
+        const assistant = event.message;
+        if (assistant.stopReason === "error" || assistant.stopReason === "aborted") {
+          providerError = safeError(assistant.errorMessage || `provider stopped: ${assistant.stopReason}`, active.apiKey);
+          const detail = `模型请求失败（${assistant.stopReason}）：${providerError}`;
+          manager.appendMessage({
+            role: "assistant",
+            content: [{ type: "text", text: detail }],
+            timestamp: new Date().toISOString(),
+          });
+          setSessionRev((value) => value + 1);
+          return;
+        }
+        const mapped = services.usage.recordPi({
+          usageId: attemptUsageId(turnId, 1),
+          kind: "turn",
+          turnId,
+          provider: active.provider,
+          model: active.modelId,
+          attempt: 1,
+          piUsage: assistant.usage,
+          priceCost: makePriceCost(services.catalog, active.provider, active.modelId, {}),
+        });
+        setUsageSnapshot(services.usage.snapshot());
+        budget.recordTokens(assistant.usage?.output ?? 0);
+        setBudgetSnapshot(budget.snapshot());
+        setGeneration((current) => ({
+          ...current,
+          usage: {
+            input: mapped.usage.input,
+            output: mapped.usage.output,
+            cost: mapped.usage.cost,
+            costSource: mapped.costSource,
+          },
+        }));
+      }
+    };
+
+    try {
+      const provider = services.registry.models.getProvider(active.provider);
+      if (!provider) throw new Error(`provider ${active.provider} 未注册`);
+      const model = services.registry.getModel(active.provider, active.modelId);
+      if (!model) throw new Error(`model ${label} 不在注册表中`);
+      const streamFn = createGatewayStreamFn(provider, active);
+      const produced = await runGenerationTurn({
+        model,
+        systemPrompt: services.systemPrompt,
+        messages: prior,
+        prompt: user,
+        apiKey: active.apiKey,
+        streamFn,
+        signal: controller.signal,
+        onEvent: handleEvent,
+      });
+      if (providerError) throw new Error(providerError);
+      const finalText = produced.map((message) => assistantText(message)).join("").trim();
+      const textToShow = finalText || streamText.trim();
+      if (!textToShow) throw new Error("模型返回空内容（没有可展示的生成文本）");
+      manager.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: textToShow }],
+        timestamp: new Date().toISOString(),
+      });
+      setGeneration((current) => ({
+        ...current,
+        phase: "done",
+        text: textToShow,
+        status: "生成完成",
+        firstTokenMs,
+        totalMs: Date.now() - startedAt,
+      }));
+      setSessionRev((value) => value + 1);
+    } catch (error) {
+      const message = safeError(error, active.apiKey);
+      manager.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: `生成失败：${message}` }],
+        timestamp: new Date().toISOString(),
+      });
+      setGeneration((current) => ({
+        ...current,
+        phase: "error",
+        text: current.text,
+        status: message,
+        totalMs: Date.now() - startedAt,
+      }));
+      setSessionRev((value) => value + 1);
+    } finally {
+      busyRef.current = false;
+      abortRef.current = null;
+    }
   };
 
   const onTerminal = async (command: string) => {
@@ -205,6 +428,17 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   };
 
   const tools = mcp.exposed;
+  const pickerOptions = modelOptions(services.catalog);
+  const selectedKey = `${settings.provider}/${settings.modelId}`;
+  if (!pickerOptions.some((option) => `${option.provider}/${option.id}` === selectedKey)) {
+    pickerOptions.unshift({
+      provider: settings.provider,
+      id: settings.modelId,
+      name: settings.modelId,
+      label: selectedKey,
+    });
+  }
+  const observed = generation.phase === "done" && generation.text.trim().length > 0;
 
   return (
     <div data-testid="wave3-app" style={styles.app}>
@@ -214,6 +448,83 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           预览构建 · public/index.html 未切换
         </span>
       </header>
+
+      <section data-testid="generation-settings" style={styles.panel}>
+        <div style={styles.panelTitle}>模型与网关 · 真实生成（models.dev 快照 {services.catalogAsOf}）</div>
+        <div style={styles.toolbar}>
+          <label>
+            模型{' '}
+            <select
+              data-testid="model-select"
+              aria-label="Model"
+              value={selectedKey}
+              onChange={(event) => {
+                const [provider, ...rest] = event.target.value.split("/");
+                updateSettings({ provider, modelId: rest.join("/") });
+              }}
+              style={styles.input}
+            >
+              {pickerOptions.map((option) => (
+                <option key={`${option.provider}/${option.id}`} value={`${option.provider}/${option.id}`}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            网关 Base URL{' '}
+            <input
+              data-testid="gateway-base"
+              aria-label="Gateway base URL"
+              value={settings.baseUrl}
+              onChange={(event) => updateSettings({ baseUrl: event.target.value })}
+              style={{ ...styles.input, width: 260 }}
+            />
+          </label>
+          <label>
+            API key（只存 localStorage）{' '}
+            <input
+              data-testid="api-key"
+              type="password"
+              autoComplete="off"
+              aria-label="API key"
+              value={settings.apiKey}
+              onChange={(event) => updateSettings({ apiKey: event.target.value })}
+              style={{ ...styles.input, width: 220 }}
+            />
+          </label>
+        </div>
+        <div data-testid="provider-status" style={styles.hint}>
+          注册表：{services.registry.status().map((status) => `${status.id}${status.enabled ? "✓" : "×"}`).join(' · ')}；
+          目录快照模型 {Object.values(services.catalog.providers).reduce((sum, provider) => sum + Object.keys(provider.models).length, 0)} 个
+        </div>
+      </section>
+
+      <section data-testid="generation-panel" data-state={generation.phase} style={styles.panel}>
+        <div style={styles.panelTitle}>
+          生成 · {generation.model || "—"} ·{' '}
+          <span data-testid="generation-status" data-state={generation.phase}>
+            {generation.status}
+          </span>
+        </div>
+        <pre data-testid="generation-stream" style={styles.stream}>
+          {generation.text || "（尚无生成内容）"}
+        </pre>
+        <div data-testid="generation-usage" style={styles.hint}>
+          usage in={generation.usage.input} out={generation.usage.output} cost=${generation.usage.cost.toFixed(6)} (
+          {generation.usage.costSource}) · session in={usageSnapshot.total.input} out={usageSnapshot.total.output}
+          cost=${usageSnapshot.total.cost.toFixed(6)} (catalog {services.catalogAsOf})
+        </div>
+        <div
+          data-testid="generation-metrics"
+          data-generation-observed={observed ? "true" : "false"}
+          data-first-token-ms={generation.firstTokenMs ?? ""}
+          data-total-ms={generation.totalMs ?? ""}
+          style={styles.hint}
+        >
+          首 token {generation.firstTokenMs ?? "—"} ms · 总耗时 {generation.totalMs ?? "—"} ms
+        </div>
+      </section>
 
       <BudgetGate
         budget={budgetSnapshot}
@@ -307,8 +618,13 @@ const styles = {
   banner: { fontSize: 12, color: "#92400e", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 6, padding: "2px 8px" } as const,
   grid: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1.1fr)", gap: 16, alignItems: "start" } as const,
   column: { display: "flex", flexDirection: "column" as const, gap: 14 } as const,
-  toolbar: { display: "flex", gap: 8 } as const,
+  toolbar: { display: "flex", gap: 8, flexWrap: "wrap" as const, alignItems: "center" as const } as const,
   button: { padding: "3px 8px", borderRadius: 6, border: "1px solid #d1d5db", background: "#fff", cursor: "pointer", font: "inherit" } as const,
+  panel: { border: "1px solid #e5e7eb", borderRadius: 8, padding: 10, background: "#fff" } as const,
+  panelTitle: { fontWeight: 600, marginBottom: 6 } as const,
+  hint: { fontSize: 11, color: "#6b7280", marginTop: 4 } as const,
+  input: { font: "inherit", padding: "3px 6px", border: "1px solid #d1d5db", borderRadius: 6 } as const,
+  stream: { margin: "6px 0", padding: 8, minHeight: 44, maxHeight: 180, overflow: "auto", background: "#f9fafb", border: "1px solid #e5e7eb", borderRadius: 6, whiteSpace: "pre-wrap" as const } as const,
 };
 
 export default Wave3App;

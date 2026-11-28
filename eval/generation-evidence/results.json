@@ -1,0 +1,99 @@
+{
+  "meta": {
+    "startedAt": "2026-11-28T06:09:25.613Z",
+    "bundle": "assets/wave3-app-BW0wmHNY.js",
+    "proxy": "local /api/proxy -> POST https://agent.stickland.top/api/proxy (live Worker, unchanged)",
+    "gateway": "https://gptload.stickland.top/v1",
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "keyId": "TEST-wave6-smoke",
+    "keyName": "5",
+    "keyIsControl": false,
+    "base": "http://127.0.0.1:45015",
+    "generationObserved": false,
+    "firstTokenMs": null,
+    "totalMs": 1573,
+    "wallMs": 30708,
+    "responsePreview100": "（尚无生成内容）",
+    "status": "400: {\"type\":\"MissingSessionID\",\"message\":\"Request is missing x-opencode-session and cannot be routed efficiently. Please see https://opencode.ai/v2/docs/console/go/#where-can-i-use-it\"}",
+    "usage": "usage in=0 out=0 cost=$0.000000 (none) · session in=0 out=0cost=$0.000000 (catalog 2026-11-26)"
+  },
+  "checks": [
+    {
+      "id": "1.nav",
+      "desc": "new bundle mounted in Chromium",
+      "pass": true,
+      "detail": "status=200"
+    },
+    {
+      "id": "2.model",
+      "desc": "selected model is deepseek/deepseek-flash",
+      "pass": true,
+      "detail": "selected=\"deepseek/deepseek-flash\""
+    },
+    {
+      "id": "3.key.injection",
+      "desc": "test key injected into localStorage only",
+      "pass": true,
+      "detail": "present=true"
+    },
+    {
+      "id": "4.generationObserved",
+      "desc": "real generation observed",
+      "pass": false,
+      "detail": "observed=false status=\"400: {\"type\":\"MissingSessionID\",\"message\":\"Request is missing x-opencode-session and cannot be routed efficiently. Please see https://opencode.ai/v2/docs/console/go/#where-can-i-use-it\"}\""
+    },
+    {
+      "id": "5.content",
+      "desc": "generated content non-empty",
+      "pass": false,
+      "detail": "chars=8"
+    },
+    {
+      "id": "6.usage",
+      "desc": "usage/cost recorded from models.dev snapshot",
+      "pass": true,
+      "detail": "usage in=0 out=0 cost=$0.000000 (none) · session in=0 out=0cost=$0.000000 (catalog 2026-11-26)"
+    },
+    {
+      "id": "7.noPageError",
+      "desc": "no uncaught page errors",
+      "pass": true,
+      "detail": "pageErrors=0"
+    },
+    {
+      "id": "8.noFailedReq",
+      "desc": "no failed browser requests",
+      "pass": true,
+      "detail": "failedRequests=0"
+    }
+  ],
+  "console": [
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 400 (Bad Request)"
+    }
+  ],
+  "pageErrors": [],
+  "failedRequests": [],
+  "proxy": [
+    {
+      "status": 400,
+      "preview": "{\"type\":\"error\",\"error\":{\"type\":\"MissingSessionID\",\"message\":\"Request is missing x-opencode-session and cannot be routed efficiently. Please see https://opencode.ai/v2/docs/console/go/#where-can-i-use-it\"}}",
+      "headerNames": [
+        "accept",
+        "authorization",
+        "content-type",
+        "user-agent",
+        "x-stainless-arch",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version"
+      ],
+      "authorizationSent": true
+    }
+  ]
+}
