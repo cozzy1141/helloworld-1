@@ -27,7 +27,9 @@ const LIVE_PROXY = "https://agent.stickland.top/api/proxy";
 const SETTINGS_KEY = "oa-wave3-settings-v1";
 const MODEL = "deepseek-flash";
 const PROVIDER = "deepseek";
-const GATEWAY = "https://jpn.cdn.moxuna.com/v1";
+// Default stays the App's existing gateway; OA_SMOKE_GATEWAY only overrides
+// the gateway used by this E2E harness (App code / defaults are untouched).
+const GATEWAY = process.env.OA_SMOKE_GATEWAY || "https://jpn.cdn.moxuna.com/v1";
 const KEY = (process.env.SMOKE_KEY || "").trim();
 
 mkdirSync(EVID, { recursive: true });
