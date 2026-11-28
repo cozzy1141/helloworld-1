@@ -15,9 +15,13 @@ import {
   type AgentEvent,
   type AgentLoopConfig,
   type AgentMessage,
+  type AgentTool,
   type StreamFn,
 } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
+
+import { adaptTool } from "./agent.ts";
+import type { Tool } from "../contracts/tool.ts";
 
 export interface GenerationTurnInput {
   model: Model<any>;
@@ -29,9 +33,16 @@ export interface GenerationTurnInput {
   streamFn: StreamFn;
   onEvent: (event: AgentEvent) => void;
   signal?: AbortSignal;
+  /** Contract tools (e.g. ToolLoop.asTool()) or native Pi tools for this turn. */
+  tools?: readonly (AgentTool<any> | Tool)[];
 }
 
 export async function runGenerationTurn(input: GenerationTurnInput): Promise<AgentMessage[]> {
+  // The App passes frozen contract tools (ToolLoop.asTool()); pi-agent-core
+  // needs its own AgentTool shape for execution and tool declarations.
+  const tools = (input.tools ?? []).map((tool) =>
+    "paramsSchema" in tool ? adaptTool(tool) : tool,
+  );
   // AgentLoop context carries system messages inside the transcript; pi-ai's
   // default convertToLlm promotes them to LLM system messages.
   const messages =
@@ -52,6 +63,7 @@ export async function runGenerationTurn(input: GenerationTurnInput): Promise<Age
       model: input.model,
       thinkingLevel: "off",
       messages,
+      tools,
     },
     streamFn: input.streamFn,
     getApiKey: () => input.apiKey,
@@ -68,7 +80,13 @@ export async function runGenerationTurn(input: GenerationTurnInput): Promise<Age
     transport: agent.transport,
   };
 
-  const stream = agentLoop([input.prompt], { messages }, config, input.signal, input.streamFn);
+  const stream = agentLoop(
+    [input.prompt],
+    { messages, tools },
+    config,
+    input.signal,
+    input.streamFn,
+  );
   for await (const event of stream) input.onEvent(event);
   const produced = await stream.result();
   agent.state.messages = [...messages, ...produced];

@@ -22,6 +22,8 @@ import type { ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 
+import { createExecutionBackends } from "../execution/backends.ts";
+import { createToolLoop, type ToolLoop } from "../agent/toolLoop.ts";
 import { runGenerationTurn } from "../agent/turn.ts";
 import { AgentQueues } from "../agent/queues.ts";
 import { TaskStore, createMemoryTaskPersistence } from "../agent/taskStore.ts";
@@ -51,7 +53,9 @@ import { McpToolsPanel } from "../ui/McpToolsPanel.tsx";
 import { SessionTree } from "../ui/SessionTree.tsx";
 import { TaskPanel } from "../ui/TaskPanel.tsx";
 import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx";
-import type { ExecutionBackend } from "../contracts/execution-backend.ts";
+import type { ExecutionBackend, ExecutionBackendKind } from "../contracts/execution-backend.ts";
+import type { Tool } from "../contracts/tool.ts";
+import type { VFS } from "../contracts/vfs.ts";
 import type { McpToolSource } from "../tools/mcpTools.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
 
@@ -59,6 +63,12 @@ export interface Wave3AppOptions {
   systemPrompt?: string;
   /** Pure-frontend backend (WebContainer / Pyodide / QuickJS). None → command echo. */
   executionBackend?: ExecutionBackend;
+  /** Browser-only backends exposed to model tool calls, keyed by contract kind. */
+  executionBackends?: Partial<Record<ExecutionBackendKind, ExecutionBackend>>;
+  /** Host-owned VFS used by ToolLoop for OPFS overflow (optional). */
+  vfs?: VFS;
+  /** Post-write lint/test gate options for ToolLoop (optional). */
+  lintTest?: ConstructorParameters<typeof ToolLoop>[0]["lintTest"];
   /** Files whose diffs the agent proposed; rendered for accept/reject review. */
   proposedChanges?: FileChange[];
   /** Connected MCP clients (Streamable HTTP through the Worker proxy). */
@@ -89,6 +99,10 @@ export interface Wave3Services {
   usage: UsageLedger;
   systemPrompt: string;
   runCommand?: (command: string, buffer: TerminalBuffer) => Promise<void>;
+  /** Tool-call loop bound to the injected browser backends and this session's budget. */
+  toolLoop?: ToolLoop;
+  /** Contract tools declared to the generation turn (empty when no backend). */
+  generationTools: Tool[];
 }
 
 const SYSTEM_PROMPT =
@@ -167,7 +181,44 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     ? (command: string, buffer: TerminalBuffer) => runCommandToBuffer(options.executionBackend!, command, buffer)
     : undefined;
 
-  if (options.executionBackend) budget.start();
+  // One backend is enough for manual terminal commands; model tool calls need
+  // all three browser runtimes, created lazily from host-injected factories.
+  // An injected map replaces the defaults (used by tests / host overrides).
+  const backends: Partial<Record<ExecutionBackendKind, ExecutionBackend>> =
+    options.executionBackends && Object.keys(options.executionBackends).length > 0
+      ? { ...options.executionBackends }
+      : createExecutionBackends();
+  if (options.executionBackend) backends[options.executionBackend.kind] = options.executionBackend;
+  if (Object.keys(backends).length > 0) budget.start();
+  const toolLoop = Object.keys(backends).length > 0
+    ? createToolLoop({
+        backends,
+        budget,
+        ...(options.vfs ? { vfs: options.vfs } : {}),
+        ...(options.lintTest ? { lintTest: options.lintTest } : {}),
+        onEvent: (event) => {
+          switch (event.type) {
+            case "route":
+              terminal.pushLine("system", `tool ${event.toolCallId} → ${event.kind}/${event.language}`);
+              break;
+            case "route-error":
+              terminal.pushLine("stderr", `tool ${event.toolCallId} route error: ${event.code}`);
+              break;
+            case "budget-denied":
+              terminal.pushLine("stderr", `tool ${event.toolCallId} budget denied (${event.dimension ?? "budget"})`);
+              break;
+            case "overflow":
+              if (event.path) terminal.pushLine("system", `tool output overflow → ${event.path}`);
+              break;
+            case "lint-gate":
+              terminal.pushLine("system", `lint/test gate ${event.ok ? "PASS" : "FAIL"} (${event.toolCallId})`);
+              break;
+          }
+        },
+      })
+    : undefined;
+  const generationTools: Tool[] = toolLoop ? [toolLoop.asTool()] : [];
+
   return {
     manager,
     queues,
@@ -185,6 +236,8 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     usage,
     systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     ...(runCommand ? { runCommand } : {}),
+    ...(toolLoop ? { toolLoop } : {}),
+    generationTools,
   };
 }
 
@@ -217,6 +270,15 @@ function safeError(error: unknown, apiKey: string): string {
   let message = error instanceof Error ? error.message : String(error);
   if (apiKey) message = message.split(apiKey).join("[redacted]");
   return message.slice(0, 300) || "未知错误";
+}
+
+function toolResultText(value: unknown): string {
+  const content = (value as { content?: Array<{ type?: string; text?: string }> } | undefined)?.content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block) => block?.type === "text" && typeof block.text === "string")
+    .map((block) => block.text ?? "")
+    .join("\n");
 }
 
 function assistantText(message: AgentMessage | undefined): string {
@@ -312,6 +374,13 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     let providerError = "";
 
     const handleEvent = (event: AgentEvent) => {
+      if (event.type === "tool_execution_start") {
+        terminal.pushLine("command", `$ tool ${event.toolName} ${JSON.stringify(event.args)}`);
+      }
+      if (event.type === "tool_execution_end") {
+        const output = safeError(toolResultText(event.result), active.apiKey).slice(0, 500);
+        terminal.pushLine(event.isError ? "stderr" : "stdout", `[tool:${event.toolName}] ${output || (event.isError ? "failed" : "ok")}`);
+      }
       if (event.type === "message_update") {
         const update = event.assistantMessageEvent;
         if (update.type === "text_delta" && update.delta) {
@@ -374,6 +443,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         streamFn,
         signal: controller.signal,
         onEvent: handleEvent,
+        tools: services.generationTools,
       });
       if (providerError) throw new Error(providerError);
       const finalText = produced.map((message) => assistantText(message)).join("").trim();
