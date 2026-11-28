@@ -49,13 +49,26 @@
 - ACP 冒烟：装完的 binary `acp` 子命令可答 `initialize`（protocolVersion 1，rc 0）。
 - 全仓测试：`pytest tests/` **714 passed**，1 warning，23 subtests passed（115.99s）。
 
-### 合入与部署
+### 合入与部署（2026-11-28 19:56–20:01 CST，已完成并验证）
 
-- （待填）分支提交、合 main 提交、workflow 镜像 id、控制器重建与健康验证。
+- 分支提交 `628a67f`（清单 + 本报告初版）推 `origin/closeout-artifacts-turnretry-20261128`；
+  `--no-ff` 合 main：colab-lab main `32358d8 → a558d51`（ls-remote 核实）。
+- GitHub workflow（docker.yml，推 main 触发）建镜像 `2523979e95e1`，
+  digest `sha256:5f3ac59a4c1b36812b3502f1c0b07143ce02855c8f98bae6dbcb7d158361e196`，
+  revision label `a558d51`，创建 2026-11-28 19:53:38 +0800。
+- 控制器重建（脚本 `/tmp/redeploy_controller.sh`，本地副本 `~/workspace/f1-redeploy-controller.sh`）：
+  旧容器 `603ddf3dba2a`（镜像 78e335166661）停/删；新容器 `4a75dc7a4fe6` 跑 `2523979e95e1`，
+  约 15s 内 healthy；admin 复用既有 runtime（endpoint `m-s-use1d10-3kzgkp5lshc9`，kernel ready）；
+  bridge-relay 未动。
+- 部署前后状态：部署前 sessions 11/34、load 10.59、租约剩 7h22m29s；部署后 sessions 11/35、
+  租约 `8ef89a2a3852` active、剩约 7h21m。容器内 `/app/harness/artifacts-colab.json` 已核实含 6 项，
+  command-code 条目 sha 与清单一致。
 
 ### Live 验证（租约 8ef89a2a3852，至 2026-11-29 03:21）
 
-- （待填）探针删除 `/work/commandcode` 后走新清单 `ensure_artifacts` 恢复并验 `--version`。
+- （待填，容量窗口排队中）探针删除 `/work/commandcode` 后走新清单 `ensure_artifacts` 恢复并验 `--version`。
+  探针脚本 `/tmp/f1-probe.sh`（控制面，pid 234475，日志 `/tmp/f1-probe.log`）：等 F2 批处理跑完后，
+  按 `admit=true` 开窗派一个 qoder-cn-remote 会话执行；marker `F1-COMMANDCODE-ENSURE-DONE`。
 - 验证限度：本次不等轮转（租约剩 ~7h）；轮转后是否自动恢复**未实测**，待下次轮转复核。
   本次验证的是“新租约预同步/ensureArtifacts 路径”本身（与 bootstrap 同款代码 + 同款 tarball URL/sha）。
 
