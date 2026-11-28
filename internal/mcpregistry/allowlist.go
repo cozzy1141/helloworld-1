@@ -15,6 +15,8 @@ const (
 	ReasonHostOnly DenyReason = "host-only tool (deploy/secret/credential class); remote agents may not call it"
 	// ReasonNotAllowed 表示工具不在该 endpoint 的白名单里。
 	ReasonNotAllowed DenyReason = "tool not in endpoint allow-list"
+	// ReasonUnknownTool 表示工具不在注册表里（Decide 的记录存在性判定）。
+	ReasonUnknownTool DenyReason = "unknown tool (not in registry)"
 	// ReasonBackendNotAllowed 表示 backend 不在该 endpoint 允许范围。
 	ReasonBackendNotAllowed DenyReason = "backend not allowed for endpoint"
 	// ReasonRuntimeNotAllowed 表示 runtime 不在该 endpoint 允许范围。
