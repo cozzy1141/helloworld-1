@@ -606,6 +606,7 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(seen, [("L1", "colab-a", "primary")])
         self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
 
+    # P0-2：新语义下须过硬上限才交接——draining 3601 秒（过 drain_max_s 3600 秒），抢救随之运行。
     def _handoff_mgr(self):
         return FakeLeaseManager(
             [
@@ -615,13 +616,14 @@ class ControllerTest(unittest.TestCase):
                     "colab-a",
                     expires_at=NOW + 3500,
                     draining=True,
-                    draining_since=NOW - 301,
+                    draining_since=NOW - 3601,
                 ),
                 lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
             ]
         )
 
     def test_rescue_outcome_recorded_in_state(self):
+        # P0-2：新语义下须过硬上限才交接（_handoff_mgr：draining 3601 秒，过 drain_max_s）。
         summary = {
             "ok": ["repo-a"],
             "failed": [],
@@ -651,6 +653,7 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(entry["cwd_source"], "session-ps")
 
     def test_rescue_partial_outcome(self):
+        # P0-2：新语义下须过硬上限才交接（_handoff_mgr：draining 3601 秒，过 drain_max_s）。
         summary = {
             "ok": ["repo-a"],
             "failed": ["repo-b"],
@@ -672,6 +675,7 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(entry["workspaces_failed"], ["repo-b"])
 
     def test_rescue_failed_outcome_when_nothing_ok(self):
+        # P0-2：新语义下须过硬上限才交接（_handoff_mgr：draining 3601 秒，过 drain_max_s）。
         summary = {
             "ok": [],
             "failed": ["repo-a"],
@@ -690,6 +694,7 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(self._state()["rescue_outcomes"]["L1"]["outcome"], "failed")
 
     def test_rescue_none_records_skipped(self):
+        # P0-2：新语义下须过硬上限才交接（_handoff_mgr：draining 3601 秒，过 drain_max_s）。
         mgr = self._handoff_mgr()
         ctl = self._controller(
             mgr, pre_stop_rescue=lambda lid, backend, account: None
@@ -701,6 +706,7 @@ class ControllerTest(unittest.TestCase):
         self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
 
     def test_rescue_exception_records_failed_and_still_stops(self):
+        # P0-2：新语义下须过硬上限才交接（_handoff_mgr：draining 3601 秒，过 drain_max_s）。
         def boom(lease_id, backend, account=""):
             raise RuntimeError("sync pull exploded")
 
