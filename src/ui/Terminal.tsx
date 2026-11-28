@@ -249,7 +249,9 @@ const styles = {
   screen: { margin: 0, minHeight: 160, maxHeight: 320, overflow: "auto", padding: "8px 10px", fontFamily: "ui-monospace, monospace", fontSize: 12 } as const,
   line: { display: "flex", gap: 6, whiteSpace: "pre-wrap" as const } as const,
   prompt: { color: "#6b7280", userSelect: "none" as const } as const,
-  text: { flex: 1, minWidth: 0 } as const,
+  // Long one-line payloads (tool JSON, eval reports) wrap instead of forcing
+  // the terminal into horizontal scrolling.
+  text: { flex: 1, minWidth: 0, overflowWrap: "anywhere" as const, wordBreak: "break-word" as const } as const,
   stdout: { color: "#e5e7eb" } as const,
   stderr: { color: "#fca5a5" } as const,
   system: { color: "#93c5fd" } as const,
