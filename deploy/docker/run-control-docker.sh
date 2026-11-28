@@ -55,6 +55,8 @@ log "=== 3. 启动合并后的 relay 容器 (18880+18881 / 19001+19002) ==="
 $SUDO docker run -d --name bridge-relay \
   --restart unless-stopped --init --network host \
   --user 1000:1000 -e HOME=/home/bridge \
+  # 注意：本脚本前置要求 agent.json 存在（缺失即 exit 2），此时 18880 组存在，故此处保留 18880,18881；
+  # agent.json 已删时本脚本不可用，线上实际只剩 18881（见 compose.control.yml，2026-11-28 C6）。
   -e RELAY_HEALTH_PORTS=18880,18881 \
   -v /home/collin/.config/bridge:/home/bridge/.config/bridge:ro \
   -v /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw \
