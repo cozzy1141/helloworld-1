@@ -19,7 +19,7 @@
 * warm：提前拉起、等待接棒的后继 lease（``role="warm"``）。
 * pool：在轮转之外额外分担流量的池成员（``role="pool"``）。``plan()`` 只在
   本轮没有任何轮转动作时才计算 pool 的扩容/缩容；轮转优先，pool 让路。
-* draining：active 已确定要下线，新流量不应再进入；等人/时间排空后 stop。
+* draining：active 已确定要下线，新流量不应再进入；等会话数归零或硬上限到后 stop。
 """
 
 from __future__ import annotations
@@ -120,7 +120,9 @@ class RotationConfig:
     enabled: bool = False
     lead_s: float = 900.0  # 提前多久拉起后继（bootstrap + probe + 排空）
     window_s: float = 6 * 3600.0  # 一次租约计划服务时长
-    drain_timeout_s: float = 300.0  # draining 最长等待
+    drain_timeout_s: float = 300.0  # draining 预期排空时长；超期只告警，不触发 Stop（P0-2）
+    drain_max_s: float = 3600.0  # 自 draining 起的绝对最长等待；到点即 Stop（即使还有会话）
+    drain_min_remaining_s: float = 600.0  # 旧租约剩余寿命低于此值即 Stop（即使还有会话）
     unassign_after_s: float = 900.0  # stop 后多久释放 runtime（0 = 不自动释放）
     min_interval_s: float = 30.0  # 同账号两次分配的礼貌间隔
     min_window_s: float = 1800.0  # 预算不足 30 分钟就不用这个号
@@ -424,7 +426,8 @@ def plan(
     """给出一轮轮转 + pool 应该执行的动作。
 
     ``active_sessions``：当前 active 后端上的会话/任务数；None 表示未知，
-    此时 draining 只按 ``drain_timeout_s`` 计时（Phase 1 exec-only 的用法）。
+    此时 draining 只等硬上限（P0-2：``drain_timeout_s`` 不再触发 Stop，
+    只作超期告警的预期时长）。
 
     ``rescued_leases``：控制器状态里已经抢救过的 lease id；同一租约不再
     发兜底动作，避免每 30 秒重复拉一次工作区。
@@ -596,9 +599,18 @@ def _plan_rotation(
             out.actions.append(MarkDraining(active.id, active.name))
             out.reason = "successor ready -> drain"
             return out
-        drained = active_sessions is not None and active_sessions <= 0
-        if not drained and active.draining_since is not None:
-            drained = now - active.draining_since >= cfg.drain_timeout_s
+        # P0-2：drain_timeout_s 不再触发 Stop，只是“预期排空时长”。
+        # 交接条件只剩两条：会话数归零（任何时刻），或硬上限到点。
+        elapsed = (now - active.draining_since) if active.draining_since is not None else 0.0
+        by_count = active_sessions is not None and active_sessions <= 0
+        hard_cap: float | None = None
+        if active.draining_since is not None:
+            hard_cap = active.draining_since + cfg.drain_max_s
+        if active.expires_at is not None:
+            expiry_cap = active.expires_at - cfg.drain_min_remaining_s
+            hard_cap = expiry_cap if hard_cap is None else min(hard_cap, expiry_cap)
+        over_cap = hard_cap is not None and now >= hard_cap
+        drained = by_count or over_cap
         if drained:
             out.actions += [
                 Promote(warm.id, warm.name),
@@ -608,6 +620,16 @@ def _plan_rotation(
             out.reason = "handoff complete"
         else:
             out.reason = "draining"
+            if active.draining_since is not None and elapsed >= cfg.drain_timeout_s:
+                # 超过预期排空时长仍有会话（或读不到数）：告警，不停。
+                # 消息里不带 elapsed 秒数，借 _record_alert 的连续去重。
+                out.actions.append(
+                    Alert(
+                        "draining_overdue",
+                        f"draining 超时未排空 lease={active.id} backend={active.name} "
+                        f"sessions={active_sessions}",
+                    )
+                )
         return out
 
     # 没有 ready 的后继：临期才拉起，避免长期占两个 runtime。

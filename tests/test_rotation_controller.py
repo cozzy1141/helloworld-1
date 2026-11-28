@@ -288,7 +288,11 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(state["proxy"]["target"], "colab-b")
         self.assertTrue(state["active"]["draining"])
 
-    def test_drain_timeout_promotes_and_stops_old(self):
+    def test_drain_overdue_without_sessions_keeps_draining(self):
+        # P0-2 改名/改断言：drain_timeout_s 不再触发 Stop。无 provider
+        # （会话数读不到，active_sessions=None）且未到硬上限时，超期只发
+        # draining_overdue 告警，不 Promote、不 Stop。旧名
+        # test_drain_timeout_promotes_and_stops_old。
         mgr = FakeLeaseManager(
             [
                 lease_row(
@@ -304,20 +308,25 @@ class ControllerTest(unittest.TestCase):
         )
         ctl = self._controller(mgr)
         plan = ctl.tick(NOW)
+        self.assertEqual(plan.reason, "draining")
+        self.assertEqual([type(a).__name__ for a in plan.actions], ["Alert"])
+        alert = plan.actions[0]
+        self.assertEqual(alert.kind, "draining_overdue")
         self.assertEqual(
-            [type(a).__name__ for a in plan.actions],
-            ["Promote", "StopLease", "ClearDraining"],
+            alert.message, "draining 超时未排空 lease=L1 backend=colab-a sessions=None"
         )
-        self.assertIn(("promote", "L2"), mgr.calls)
-        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
-        self.assertEqual(self._control()["target"], "colab-b")
-        self.assertEqual(mgr._find("L2")["role"], "active")
-        self.assertEqual(mgr._find("L1")["status"], "stopped")
+        self.assertNotIn(("promote", "L2"), mgr.calls)
+        self.assertNotIn(("stop", "L1", False, "rotation"), mgr.calls)
+        self.assertEqual(mgr._find("L1")["status"], "active")
+        state = self._state()
+        self.assertTrue(any(a.get("kind") == "draining_overdue" for a in state["alerts"]))
 
     def test_actions_are_logged_to_rotation_jsonl_and_action_history(self):
         # R1：执行的 Promote/StopLease 必须进 logs/rotation.jsonl，并且
         # rotation.json 的 action_history 里留一条带时间戳的记录
         # （last_plan 每 tick 被覆盖，不能作为唯一的动作记录）。
+        # P0-2：交接触发条件由 drain_timeout 改为硬上限，本用例把 draining
+        # 时长改到 3601 秒（过 drain_max_s），其余断言不变。
         logging_setup.configure("rotation", log_dir=self.dir / "logs", console=False)
         mgr = FakeLeaseManager(
             [
@@ -327,7 +336,7 @@ class ControllerTest(unittest.TestCase):
                     "colab-a",
                     expires_at=NOW + 3500,
                     draining=True,
-                    draining_since=NOW - 301,
+                    draining_since=NOW - 3601,
                 ),
                 lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
             ]
@@ -507,8 +516,8 @@ class ControllerTest(unittest.TestCase):
         self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
 
     def test_session_provider_failure_falls_back_to_time(self):
-        # 提供方失败（返回 None）必须退回时间口径：未到 drain_timeout 时不交接，
-        # 也绝不能因为异常把 tick 搞崩。
+        # 提供方失败（返回 None）必须退回硬上限口径（P0-2：drain_timeout 不再
+        # 触发交接）：未到硬上限时不交接，也绝不能因为异常把 tick 搞崩。
         def boom(backend, account=""):
             raise RuntimeError("health endpoint down")
 
@@ -530,27 +539,51 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(plan.reason, "draining")
         self.assertNotIn(("stop", "L1", False, "rotation"), mgr.calls)
 
-    def test_session_provider_none_falls_back_to_time_then_timeout_hands_off(self):
-        # 提供方持续读不到（None）：到 drain_timeout 后仍应按时交接。
-        mgr = FakeLeaseManager(
-            [
-                lease_row(
-                    "L1",
-                    "primary",
-                    "colab-a",
-                    expires_at=NOW + 3500,
-                    draining=True,
-                    draining_since=NOW - 301,
-                ),
-                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
-            ]
+    def test_session_provider_none_hands_off_only_at_hard_cap(self):
+        # P0-2 改写：提供方持续读不到（None）时，drain_timeout 不再触发交接；
+        # 只有到硬上限才交接：自 draining 起 drain_max_s（3600 秒），或租约
+        # 剩余寿命低于 drain_min_remaining_s（600 秒）。旧名
+        # test_session_provider_none_falls_back_to_time_then_timeout_hands_off。
+        def _run(draining_since, expires_at):
+            mgr = FakeLeaseManager(
+                [
+                    lease_row(
+                        "L1",
+                        "primary",
+                        "colab-a",
+                        expires_at=expires_at,
+                        draining=True,
+                        draining_since=draining_since,
+                    ),
+                    lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+                ]
+            )
+            ctl = self._controller(
+                mgr, session_count_provider=lambda backend, account: None
+            )
+            return ctl.tick(NOW), mgr
+
+        # 301 秒：过 drain_timeout（300）但未到任何硬上限 → 继续 draining。
+        plan, mgr = _run(NOW - 301, NOW + 3500)
+        self.assertEqual(plan.reason, "draining")
+        self.assertNotIn(("stop", "L1", False, "rotation"), mgr.calls)
+        self.assertTrue(
+            any(
+                isinstance(a, rot.Alert) and a.kind == "draining_overdue"
+                for a in plan.actions
+            )
         )
-        ctl = self._controller(mgr, session_count_provider=lambda backend, account: None)
-        plan = ctl.tick(NOW)
+        # 3601 秒：过 drain_max_s（3600）→ 交接。
+        plan, mgr = _run(NOW - 3601, NOW + 3500)
+        self.assertEqual(plan.reason, "handoff complete")
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+        # 租约只剩 500 秒：低于 drain_min_remaining_s（600）→ 交接。
+        plan, mgr = _run(NOW - 10, NOW + 500)
         self.assertEqual(plan.reason, "handoff complete")
         self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
 
     def test_pre_stop_rescue_runs_before_stop_with_backend(self):
+        # P0-2：draining 3601 秒（过 drain_max_s）才触发 Stop，抢救随之运行。
         mgr = FakeLeaseManager(
             [
                 lease_row(
@@ -559,7 +592,7 @@ class ControllerTest(unittest.TestCase):
                     "colab-a",
                     expires_at=NOW + 3500,
                     draining=True,
-                    draining_since=NOW - 301,
+                    draining_since=NOW - 3601,
                 ),
                 lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
             ]
@@ -575,6 +608,7 @@ class ControllerTest(unittest.TestCase):
 
     def test_rescue_failure_does_not_block_stop(self):
         # 硬要求：抢救抛异常时 Stop 仍必须执行，且留一条告警。
+        # P0-2：draining 3601 秒（过 drain_max_s）才触发 Stop。
         def boom(lease_id, backend, account=""):
             raise RuntimeError("sync pull exploded")
 
@@ -586,7 +620,7 @@ class ControllerTest(unittest.TestCase):
                     "colab-a",
                     expires_at=NOW + 3500,
                     draining=True,
-                    draining_since=NOW - 301,
+                    draining_since=NOW - 3601,
                 ),
                 lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
             ]
@@ -759,6 +793,8 @@ class ControllerTest(unittest.TestCase):
         self.assertFalse(cfg.enabled)
         self.assertEqual(cfg.lead_s, 3600.0)
         self.assertEqual(cfg.drain_timeout_s, 300.0)
+        self.assertEqual(cfg.drain_max_s, 3600.0)
+        self.assertEqual(cfg.drain_min_remaining_s, 600.0)
         self.assertEqual(accounts["primary"].backend, "colab-a")
         self.assertEqual(accounts["cozzy1141"].port, 19003)
         self.assertTrue(warnings)
@@ -769,6 +805,8 @@ class ControllerTest(unittest.TestCase):
                     "enabled": True,
                     "lead_s": "soon",
                     "drain_timeout_s": -5,
+                    "drain_max_s": "x",
+                    "drain_min_remaining_s": -10,
                     "accounts": {
                         "cozzy1141": {"backend": "colab-a", "port": 19003},
                         "cozzy1147": {"backend": "colab-c", "port": "x"},
@@ -780,6 +818,8 @@ class ControllerTest(unittest.TestCase):
         self.assertTrue(cfg.enabled)
         self.assertEqual(cfg.lead_s, 3600.0)
         self.assertEqual(cfg.drain_timeout_s, 300.0)
+        self.assertEqual(cfg.drain_max_s, 3600.0)
+        self.assertEqual(cfg.drain_min_remaining_s, 600.0)
         # colab-a 已被 primary 占：cozzy1141 的重复映射被忽略。
         self.assertEqual(accounts["cozzy1141"].backend, "colab-b")
         self.assertEqual(accounts["cozzy1147"].backend, "colab-c")

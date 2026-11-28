@@ -8,12 +8,11 @@ LeaseManager 调用 + colab_proxy 控制文件写入 + rotation.json 状态落�
 用户拍板（2026-11-24）：
 * 调度集成层必须做；排空期 1 小时；适当并行是保持系统稳定的必须。
 * 落到参数上：``lead_s=3600``（旧租约到期前 1 小时拉起 warm）、
-  ``drain_timeout_s=300``（warm 就绪后旧租约最长再等 300 秒，观察排空
-  表现后再放宽）。注意 plan() 的语义：排空计时从 warm READY、active
-  进 draining 才开始，300 秒一到就 Promote + Stop；1 小时 lead 主要
-  是给 warm 的 bootstrap / 失败重试留缓冲，不是让旧租约多活 1 小时。
-  想让旧会话真正排空 1 小时，要把 drain_timeout_s 往 3600 放——那是
-  下一步的观察项，不是本次的默认值。
+  ``drain_timeout_s=300``（warm 就绪后旧租约的预期排空时长；超期只
+  发 draining_overdue 告警，不再触发 Stop——P0-2 改语义）。交接只看
+  会话数归零或硬上限（drain_max_s=3600 / 租约到期前
+  drain_min_remaining_s=600）；1 小时 lead 主要是给 warm 的
+  bootstrap / 失败重试留缓冲，不是让旧租约多活 1 小时。
 * 克制并行：同一时间最多 1 个 warm（plan 本身保证）；账号轮换受
   rotation.py 的 24h/7d 软预算 + 24h 启动次数（默认各 4h/20h/3 次）
   + 冷却/最小间隔约束；失败的 warm 账号当轮不再重选。
@@ -22,8 +21,9 @@ LeaseManager 调用 + colab_proxy 控制文件写入 + rotation.json 状态落�
 * warm 未就绪：全部流量走 active；控制器不写 control 文件。
 * warm 就绪 → MarkDraining：控制器写 control target=warm 后端，
   新连接进 warm，已建立的连接钉在旧上游直到自然关闭（会话级排空）。
-* 排空结束（proxy 旧后端连接数为 0，或 drain_timeout 到）→
-  Promote + Stop 旧租约；proxy 目标已是 warm，无需再切。
+* 排空结束（真实会话数为 0，或硬上限到：drain_max_s / 租约到期前
+  drain_min_remaining_s）→ Promote + Stop 旧租约；proxy 目标已是
+  warm，无需再切。drain_timeout_s 超期只告警，不触发交接（P0-2）。
 * 后继失败 → ClearDraining：proxy 目标切回 active，继续用当前租约。
 
 兜底（2026-11-26）：active 剩余寿命低于 ``lead_s``、没有 STARTING/ACTIVE
@@ -62,6 +62,8 @@ logger = logging_setup.get_logger("rotation")
 # —— 用户拍板的参数默认值（见模块 docstring）——
 DEFAULT_LEAD_S = 3600.0
 DEFAULT_DRAIN_TIMEOUT_S = 300.0
+DEFAULT_DRAIN_MAX_S = 3600.0
+DEFAULT_DRAIN_MIN_REMAINING_S = 600.0
 DEFAULT_WINDOW_S = 6 * 3600.0
 DEFAULT_UNASSIGN_AFTER_S = 900.0
 DEFAULT_MIN_INTERVAL_S = 30.0
@@ -260,6 +262,8 @@ def load_rotation_config(
         lead_s=DEFAULT_LEAD_S,
         window_s=DEFAULT_WINDOW_S,
         drain_timeout_s=DEFAULT_DRAIN_TIMEOUT_S,
+        drain_max_s=DEFAULT_DRAIN_MAX_S,
+        drain_min_remaining_s=DEFAULT_DRAIN_MIN_REMAINING_S,
         unassign_after_s=DEFAULT_UNASSIGN_AFTER_S,
         min_interval_s=DEFAULT_MIN_INTERVAL_S,
         min_window_s=DEFAULT_MIN_WINDOW_S,
@@ -278,6 +282,10 @@ def load_rotation_config(
         lead_s=_as_float(doc, "lead_s", DEFAULT_LEAD_S, warnings),
         window_s=_as_float(doc, "window_s", DEFAULT_WINDOW_S, warnings),
         drain_timeout_s=_as_float(doc, "drain_timeout_s", DEFAULT_DRAIN_TIMEOUT_S, warnings),
+        drain_max_s=_as_float(doc, "drain_max_s", DEFAULT_DRAIN_MAX_S, warnings),
+        drain_min_remaining_s=_as_float(
+            doc, "drain_min_remaining_s", DEFAULT_DRAIN_MIN_REMAINING_S, warnings
+        ),
         unassign_after_s=_as_float(doc, "unassign_after_s", DEFAULT_UNASSIGN_AFTER_S, warnings),
         min_interval_s=_as_float(doc, "min_interval_s", DEFAULT_MIN_INTERVAL_S, warnings),
         min_window_s=_as_float(doc, "min_window_s", DEFAULT_MIN_WINDOW_S, warnings),
@@ -938,7 +946,8 @@ class RotationController:
         配置了 ``session_count_provider`` 时以它为准：它读执行端 ``/v1/health``
         的真实会话计数，能区分“代理还有 idle keep-alive 残留连接（约 90s 才消失）”
         和“真的还有会话”。只有真实会话数为 0 才判定排空；提供方读不到（连不上/
-        超时/未知 backend）时返回 None，退回 plan() 的 ``drain_timeout_s`` 时间口径。
+        超时/未知 backend）时返回 None，退回 plan() 的硬上限口径（P0-2：
+        ``drain_timeout_s`` 不再触发 Stop，只作超期告警的预期时长）。
 
         未配置提供方时保持旧逻辑：代理旧后端连接数为 0 视为提前排空，否则按时间。
         非 draining 时不读任何计数。
@@ -950,11 +959,11 @@ class RotationController:
                 # legacy 租约名（如 colab）靠 account 解析到 relay 端口；
                 # 提供方内部做解析，控制器只透传。
                 real = self._session_count_provider(active.name, active.account)
-            except Exception:  # noqa: BLE001 — 会话数源失败时退回时间口径
+            except Exception:  # noqa: BLE001 — 会话数源失败时退回硬上限口径
                 real = None
             if real is not None:
                 return real
-            # 提供方失败：按时间口径，绝不用代理连接数（含 keep-alive 残留）误判。
+            # 提供方失败：按硬上限口径，绝不用代理连接数（含 keep-alive 残留）误判。
             return None
         connections = self._proxy_connections(active.name)
         if connections == 0:
@@ -1269,6 +1278,8 @@ class RotationController:
                 "lead_s": self.config.lead_s,
                 "window_s": self.config.window_s,
                 "drain_timeout_s": self.config.drain_timeout_s,
+                "drain_max_s": self.config.drain_max_s,
+                "drain_min_remaining_s": self.config.drain_min_remaining_s,
                 "unassign_after_s": self.config.unassign_after_s,
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
@@ -1318,6 +1329,8 @@ class RotationController:
                 "lead_s": self.config.lead_s,
                 "window_s": self.config.window_s,
                 "drain_timeout_s": self.config.drain_timeout_s,
+                "drain_max_s": self.config.drain_max_s,
+                "drain_min_remaining_s": self.config.drain_min_remaining_s,
                 "unassign_after_s": self.config.unassign_after_s,
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
@@ -1356,10 +1369,13 @@ class RotationController:
         self._thread = threading.Thread(target=self._loop, daemon=True, name="rotation-controller")
         self._thread.start()
         logger.info(
-            "rotation controller started enabled=%s lead_s=%s drain_timeout_s=%s",
+            "rotation controller started enabled=%s lead_s=%s drain_timeout_s=%s "
+            "drain_max_s=%s drain_min_remaining_s=%s",
             self.config.enabled,
             self.config.lead_s,
             self.config.drain_timeout_s,
+            self.config.drain_max_s,
+            self.config.drain_min_remaining_s,
         )
 
     def _loop(self) -> None:

@@ -205,6 +205,10 @@ class RotationPlanTest(unittest.TestCase):
         self.assertEqual(p.actions[0].backend, "colab-a")
 
     def test_draining_waits_for_timeout(self):
+        # P0-2：租约剩余 3000 秒（高于 drain_min_remaining_s=600 的硬上限线），
+        # draining 仅 10 秒（未过 drain_timeout=300 的预期时长）→ 继续等，
+        # 无动作、无告警。旧 fixture 的剩余 600 秒恰好撞上 expiry_cap，
+        # 新语义下会直接交接，故把剩余寿命改到 3000 秒。
         p = rot.plan(
             NOW,
             cfg(),
@@ -214,7 +218,7 @@ class RotationPlanTest(unittest.TestCase):
                     "L1",
                     "a",
                     "colab-a",
-                    expires_at=NOW + 600,
+                    expires_at=NOW + 3000,
                     draining=True,
                     draining_since=NOW - 10,
                 ),
@@ -247,7 +251,10 @@ class RotationPlanTest(unittest.TestCase):
         self.assertEqual(p.actions[0].lease_id, "L2")
         self.assertEqual(p.actions[1].lease_id, "L1")
 
-    def test_drain_complete_by_timeout_hands_off(self):
+    # P0-2：drain_timeout 不再触发交接。本用例仍交接，原因是租约只剩 600 秒，
+    # 已到 expiry_cap（expires_at - drain_min_remaining_s），与超时无关。
+    # 旧名 test_drain_complete_by_timeout_hands_off。
+    def test_drain_complete_by_expiry_cap_hands_off(self):
         p = rot.plan(
             NOW,
             cfg(drain_timeout_s=300),
@@ -267,6 +274,88 @@ class RotationPlanTest(unittest.TestCase):
         kinds = [type(a).__name__ for a in p.actions]
         self.assertIn("Promote", kinds)
         self.assertIn("StopLease", kinds)
+
+    # P0-2 新增：drain_timeout_s 只作超期告警的预期时长，交接只看会话数
+    # 归零或硬上限（drain_max_s / expiry_cap）。
+    def _draining_plan(self, *, sessions, draining_since, expires_at, **cfg_kw):
+        return rot.plan(
+            NOW,
+            cfg(**cfg_kw),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [
+                lease(
+                    "L1",
+                    "a",
+                    "colab-a",
+                    expires_at=expires_at,
+                    draining=True,
+                    draining_since=draining_since,
+                ),
+                lease("L2", "b", "colab-b", role=rot.ROLE_WARM),
+            ],
+            active_sessions=sessions,
+        )
+
+    def test_drain_overdue_with_live_sessions_only_alerts(self):
+        # 会话数 2、draining 2000 秒（过预期 1800、未过硬上限 3600）、租约
+        # 还剩 3000 秒 → draining + draining_overdue 告警，不 Stop。
+        p = self._draining_plan(
+            sessions=2, draining_since=NOW - 2000, expires_at=NOW + 3000,
+            drain_timeout_s=1800,
+        )
+        self.assertEqual(p.reason, "draining")
+        self.assertEqual([type(a).__name__ for a in p.actions], ["Alert"])
+        self.assertEqual(p.actions[0].kind, "draining_overdue")
+        self.assertEqual(
+            p.actions[0].message,
+            "draining 超时未排空 lease=L1 backend=colab-a sessions=2",
+        )
+
+    def test_drain_past_max_hands_off_with_live_sessions(self):
+        # 会话数 2、draining 3601 秒（过 drain_max_s=3600）→ handoff complete。
+        p = self._draining_plan(
+            sessions=2, draining_since=NOW - 3601, expires_at=NOW + 3000,
+        )
+        self.assertEqual(p.reason, "handoff complete")
+        self.assertEqual(
+            [type(a).__name__ for a in p.actions],
+            ["Promote", "StopLease", "ClearDraining"],
+        )
+
+    def test_drain_near_expiry_hands_off_with_live_sessions(self):
+        # 会话数 2、租约只剩 500 秒（低于 drain_min_remaining_s=600）→
+        # expiry_cap 先到，handoff complete。
+        p = self._draining_plan(
+            sessions=2, draining_since=NOW - 10, expires_at=NOW + 500,
+        )
+        self.assertEqual(p.reason, "handoff complete")
+        self.assertEqual(
+            [type(a).__name__ for a in p.actions],
+            ["Promote", "StopLease", "ClearDraining"],
+        )
+
+    def test_drain_unknown_sessions_only_alerts(self):
+        # 会话数读不到（None）、draining 2000 秒 → 保守处理：draining +
+        # 告警，不 Stop（只有硬上限能停）。
+        p = self._draining_plan(
+            sessions=None, draining_since=NOW - 2000, expires_at=NOW + 3000,
+            drain_timeout_s=1800,
+        )
+        self.assertEqual(p.reason, "draining")
+        self.assertEqual([type(a).__name__ for a in p.actions], ["Alert"])
+        self.assertEqual(p.actions[0].kind, "draining_overdue")
+        self.assertIn("sessions=None", p.actions[0].message)
+
+    def test_drain_zero_sessions_hands_off_early(self):
+        # 会话数 0、只 draining 10 秒 → 提前交接（by_count 回归锚）。
+        p = self._draining_plan(
+            sessions=0, draining_since=NOW - 10, expires_at=NOW + 3000,
+        )
+        self.assertEqual(p.reason, "handoff complete")
+        self.assertEqual(
+            [type(a).__name__ for a in p.actions],
+            ["Promote", "StopLease", "ClearDraining"],
+        )
 
     def test_failed_successor_cancels_draining(self):
         p = rot.plan(
