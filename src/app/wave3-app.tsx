@@ -1315,7 +1315,7 @@ const WORKBUDDY_CSS = `
   .wb-right {
     position: fixed; top: auto; right: 0; bottom: 0; left: 0; z-index: 70;
     width: 100%; max-width: 100%; height: 62vh; height: 62dvh;
-    max-height: 62dvh; border-left: 0; border-top: 1px solid #ECECEA;
+    min-height: 0; max-height: 62dvh; border-left: 0; border-top: 1px solid #ECECEA;
     border-radius: 18px 18px 0 0; box-shadow: 0 -12px 32px rgba(15,23,42,.16);
   }
   .wb-app[data-right-full="true"] .wb-right { width: 100%; max-width: 100%; height: 62dvh; }

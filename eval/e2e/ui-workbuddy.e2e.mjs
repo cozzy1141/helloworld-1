@@ -124,13 +124,19 @@ const INJECT_ENTRIES = () => {
   walk(root[key]);
   if (!services) return "no services fiber";
   const ts = new Date().toISOString();
+  // The four metadata kinds used to be seeded by the app as fake demo rows.
+  // The E2E test now injects them itself, so the shipped UI stays honest.
   const extras = [
     { type: "compaction", summary: "E2E compaction summary", firstKeptEntryId: "none", tokensBefore: 12 },
     { type: "branch_summary", summary: "E2E branch summary", fromId: "none" },
     { type: "custom_message", customType: "note", content: "E2E custom message" },
-    { type: "context_edit", targetId: "demo-label", replacement: "E2E replacement" },
+    { type: "context_edit", targetId: "e2e-entry-4", replacement: "E2E replacement" },
     { type: "model_change", modelId: "hy4-flash-free" },
     { type: "session_info", name: "E2E session" },
+    { type: "thinking_level_change", thinkingLevel: "high" },
+    { type: "label", label: "e2e-entry-rendering" },
+    { type: "custom", customType: "e2e.probe", data: { source: "browser e2e" } },
+    { type: "system_checkpoint", message: { role: "system", content: "E2E checkpoint" } },
   ];
   let parentId = services.manager.leafId ?? null;
   for (const [index, extra] of extras.entries()) {
@@ -167,7 +173,10 @@ try {
   for (const vp of VIEWPORTS) {
     const scope = vp.scope;
     results.viewports[scope] = { viewport: { width: vp.width, height: vp.height }, checks: [] };
-    const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+    const context = await browser.newContext({
+      viewport: { width: vp.width, height: vp.height },
+      permissions: ["clipboard-read", "clipboard-write"],
+    });
     const page = await context.newPage();
     page.on("console", (msg) => results.console.push({ scope, type: msg.type(), text: msg.text() }));
     page.on("pageerror", (err) => results.pageErrors.push(`${scope}: ${String(err)}`));
@@ -195,6 +204,18 @@ try {
     check(scope, "body-font", "body copy is 15px", bodyFont === "15px", `fontSize=${bodyFont}`);
     const radius = await page.locator('[data-testid="composer"]').evaluate((el) => getComputedStyle(el).borderRadius);
     check(scope, "composer-radius", "composer uses 24px capsule radius", radius === "24px", `radius=${radius}`);
+    // P0 de-faking: none of the audited decorative controls may exist.
+    for (const fake of [
+      ["wave3-banner", '[data-testid="wave3-banner"]'],
+      ["sidebar-search", '[data-testid="sidebar-search"]'],
+      ["recent-more", '[data-testid="recent-more"]'],
+      ["bell-badge", ".wb-bell-badge"],
+      ["search-overlay", '[data-testid="search-overlay"]'],
+      ["dead-plus-label", '[data-testid="composer-plus-menu"]'],
+    ]) {
+      check(scope, `no-fake-${fake[0]}`, `${fake[0]} removed`, (await page.locator(fake[1]).count()) === 0);
+    }
+    check(scope, "honest-empty", "empty state explains setup instead of seeded chat", await page.locator('[data-testid="empty-state"]').isVisible());
 
     // Sidebar / drawer ----------------------------------------------------
     if (vp.width < 768) {
@@ -234,8 +255,6 @@ try {
     // 11 entry kinds -------------------------------------------------------
     const inject = await page.evaluate(INJECT_ENTRIES);
     check(scope, "entry-inject", "all 11 entry kinds present in session", inject === "ok", `inject=${inject}`);
-    if (vp.width < 768) await page.locator('[data-testid="mobile-hamburger"]').click();
-    await page.locator('[data-testid="tab-new"]').click();
     // Any parent state update re-projects SessionTree over the injected entries.
     await page.locator('[data-testid="composer"] textarea').fill('entry probe');
     await page.locator('[data-testid="composer"] textarea').press('Enter');
@@ -256,6 +275,12 @@ try {
     await page.locator('[data-testid="right-toggle"]').click();
     await page.waitForTimeout(200);
     check(scope, "right-panel", "right panel opens on demand", await page.locator(".wb-right").isVisible());
+    const rightBox = await page.locator(".wb-right").boundingBox();
+    if (vp.width < 768) {
+      check(scope, "right-bottom-sheet", "narrow screen uses a <=62vh bottom sheet", rightBox.height <= vp.height * 0.62 + 2 && rightBox.y >= vp.height * 0.37, `h=${Math.round(rightBox.height)} y=${Math.round(rightBox.y)}`);
+    } else {
+      check(scope, "right-width", "desktop workspace panel is 320-380px", rightBox.width >= 320 && rightBox.width <= 380, `w=${Math.round(rightBox.width)}`);
+    }
     const surfaceChecks = [
       ["budget", '[data-testid="budget-gate"]'],
       ["mcp", '[data-testid="mcp-tools"]'],
@@ -290,11 +315,39 @@ try {
     await page.waitForTimeout(150);
     check(scope, "right-close", "right panel collapses", !(await page.locator(".wb-right").isVisible()));
 
-    // Code must be literal, never entity-escaped ---------------------------
-    const codeText = (await page.locator('[data-testid="code-block"] code').textContent()) || "";
-    check(scope, "code-literal", "code block renders __main__ verbatim", codeText.includes('if __name__ == "__main__":'), codeText.split("\n").find((line) => line.includes("__main__")) || "");
+    // Fenced assistant code must render as a code card, never as literal backticks.
+    await page.evaluate(() => {
+      const services = window.__oaUiServices;
+      services.manager.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: '```python\nif __name__ == "__main__":\n    print("ok")\n```' }],
+        timestamp: new Date().toISOString(),
+      });
+    });
+    await page.locator('[data-testid="composer"] textarea').fill("render code block");
+    await page.locator('[data-testid="composer"] textarea').press("Enter");
+    await page.waitForTimeout(250);
+    const codeText = (await page.locator('[data-testid="code-block"] .wb-code-pre code').textContent()) || "";
+    check(scope, "code-literal", "fenced code renders __main__ verbatim", codeText.includes('if __name__ == "__main__":'), codeText.split("\n").find((line) => line.includes("__main__")) || "");
+    check(scope, "code-language", "code card has a language header", (await page.locator('[data-testid="code-block"]').getAttribute("data-language")) === "python");
+    await page.locator('[data-testid="code-copy"]').click();
+    const copyLabel = (await page.locator('[data-testid="code-copy"]').textContent()) || "";
+    check(scope, "copy-feedback", "copy button reports a result", /已复制|复制失败/.test(copyLabel), copyLabel);
     const bodyHTML = await page.locator("body").innerHTML();
     check(scope, "code-no-entity", "no &#8203; or zero-width char in code", !bodyHTML.includes("&#8203;") && !codeText.includes("\u200b"));
+    check(scope, "code-no-raw-fence", "no raw fence markers in message body", !((await page.locator(".wb-assistant-body").last().textContent()) || "").includes("```"));
+
+    // ＋新建任务 must create a real session, not just focus the composer.
+    if (vp.width < 768) {
+      await page.locator('[data-testid="mobile-hamburger"]').click();
+      await page.waitForTimeout(200);
+    }
+    const sessionBefore = (await page.locator('[data-testid="active-session-id"]').textContent()) || "";
+    await page.locator('[data-testid="new-task"]').click();
+    await page.waitForTimeout(200);
+    const sessionAfter = (await page.locator('[data-testid="active-session-id"]').textContent()) || "";
+    check(scope, "new-session", "new task creates a fresh session id", sessionAfter !== sessionBefore, `${sessionBefore.trim()} -> ${sessionAfter.trim()}`);
+    check(scope, "new-session-empty", "new session starts with an empty conversation", await page.locator('[data-testid="empty-state"]').isVisible());
 
     await page.screenshot({ path: join(EVID, `ui-workbuddy-${vp.width}x${vp.height}.png`), fullPage: false });
     await context.close();

@@ -1,10 +1,10 @@
 {
   "meta": {
-    "startedAt": "2026-11-28T09:25:59.784Z",
-    "bundle": "assets/wave3-app-LylrnWbN.js",
-    "repo": "/work/one-agent-ui",
-    "base": "http://127.0.0.1:41483",
-    "finishedAt": "2026-11-28T09:26:19.551Z"
+    "startedAt": "2026-11-28T17:41:54.636Z",
+    "bundle": "assets/wave3-app-D1XVzN0s.js",
+    "repo": "/work/one-agent-ui-beautify",
+    "base": "http://127.0.0.1:45121",
+    "finishedAt": "2026-11-28T17:42:40.962Z"
   },
   "viewports": {
     "desktop-1920x1080": {
@@ -69,6 +69,41 @@
           "detail": "radius=24px"
         },
         {
+          "id": "no-fake-wave3-banner",
+          "desc": "wave3-banner removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-sidebar-search",
+          "desc": "sidebar-search removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-recent-more",
+          "desc": "recent-more removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-bell-badge",
+          "desc": "bell-badge removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-search-overlay",
+          "desc": "search-overlay removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-dead-plus-label",
+          "desc": "dead-plus-label removed",
+          "pass": true
+        },
+        {
+          "id": "honest-empty",
+          "desc": "empty state explains setup instead of seeded chat",
+          "pass": true
+        },
+        {
           "id": "sidebar-280",
           "desc": "sidebar is 280px wide",
           "pass": true
@@ -88,7 +123,7 @@
           "id": "composer-send",
           "desc": "Enter sends and grows the session",
           "pass": true,
-          "detail": "5 entries · 0 branch points -> 6 entries · 0 branch points"
+          "detail": "0 entries · 0 branch points -> 2 entries · 0 branch points"
         },
         {
           "id": "user-bubble",
@@ -117,6 +152,12 @@
           "id": "right-panel",
           "desc": "right panel opens on demand",
           "pass": true
+        },
+        {
+          "id": "right-width",
+          "desc": "desktop workspace panel is 320-380px",
+          "pass": true,
+          "detail": "w=380"
         },
         {
           "id": "surface-budget",
@@ -177,13 +218,40 @@
         },
         {
           "id": "code-literal",
-          "desc": "code block renders __main__ verbatim",
+          "desc": "fenced code renders __main__ verbatim",
           "pass": true,
           "detail": "if __name__ == \"__main__\":"
         },
         {
+          "id": "code-language",
+          "desc": "code card has a language header",
+          "pass": true
+        },
+        {
+          "id": "copy-feedback",
+          "desc": "copy button reports a result",
+          "pass": true,
+          "detail": "✓ 已复制"
+        },
+        {
           "id": "code-no-entity",
           "desc": "no &#8203; or zero-width char in code",
+          "pass": true
+        },
+        {
+          "id": "code-no-raw-fence",
+          "desc": "no raw fence markers in message body",
+          "pass": true
+        },
+        {
+          "id": "new-session",
+          "desc": "new task creates a fresh session id",
+          "pass": true,
+          "detail": "会话 d36c6b73 -> 会话 e42dab17"
+        },
+        {
+          "id": "new-session-empty",
+          "desc": "new session starts with an empty conversation",
           "pass": true
         }
       ]
@@ -250,6 +318,41 @@
           "detail": "radius=24px"
         },
         {
+          "id": "no-fake-wave3-banner",
+          "desc": "wave3-banner removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-sidebar-search",
+          "desc": "sidebar-search removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-recent-more",
+          "desc": "recent-more removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-bell-badge",
+          "desc": "bell-badge removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-search-overlay",
+          "desc": "search-overlay removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-dead-plus-label",
+          "desc": "dead-plus-label removed",
+          "pass": true
+        },
+        {
+          "id": "honest-empty",
+          "desc": "empty state explains setup instead of seeded chat",
+          "pass": true
+        },
+        {
           "id": "sidebar-280",
           "desc": "sidebar is 280px wide",
           "pass": true
@@ -269,7 +372,7 @@
           "id": "composer-send",
           "desc": "Enter sends and grows the session",
           "pass": true,
-          "detail": "5 entries · 0 branch points -> 6 entries · 0 branch points"
+          "detail": "0 entries · 0 branch points -> 2 entries · 0 branch points"
         },
         {
           "id": "user-bubble",
@@ -298,6 +401,12 @@
           "id": "right-panel",
           "desc": "right panel opens on demand",
           "pass": true
+        },
+        {
+          "id": "right-width",
+          "desc": "desktop workspace panel is 320-380px",
+          "pass": true,
+          "detail": "w=380"
         },
         {
           "id": "surface-budget",
@@ -358,13 +467,40 @@
         },
         {
           "id": "code-literal",
-          "desc": "code block renders __main__ verbatim",
+          "desc": "fenced code renders __main__ verbatim",
           "pass": true,
           "detail": "if __name__ == \"__main__\":"
         },
         {
+          "id": "code-language",
+          "desc": "code card has a language header",
+          "pass": true
+        },
+        {
+          "id": "copy-feedback",
+          "desc": "copy button reports a result",
+          "pass": true,
+          "detail": "✓ 已复制"
+        },
+        {
           "id": "code-no-entity",
           "desc": "no &#8203; or zero-width char in code",
+          "pass": true
+        },
+        {
+          "id": "code-no-raw-fence",
+          "desc": "no raw fence markers in message body",
+          "pass": true
+        },
+        {
+          "id": "new-session",
+          "desc": "new task creates a fresh session id",
+          "pass": true,
+          "detail": "会话 389fab7f -> 会话 d30d6fd8"
+        },
+        {
+          "id": "new-session-empty",
+          "desc": "new session starts with an empty conversation",
           "pass": true
         }
       ]
@@ -431,6 +567,41 @@
           "detail": "radius=24px"
         },
         {
+          "id": "no-fake-wave3-banner",
+          "desc": "wave3-banner removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-sidebar-search",
+          "desc": "sidebar-search removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-recent-more",
+          "desc": "recent-more removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-bell-badge",
+          "desc": "bell-badge removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-search-overlay",
+          "desc": "search-overlay removed",
+          "pass": true
+        },
+        {
+          "id": "no-fake-dead-plus-label",
+          "desc": "dead-plus-label removed",
+          "pass": true
+        },
+        {
+          "id": "honest-empty",
+          "desc": "empty state explains setup instead of seeded chat",
+          "pass": true
+        },
+        {
           "id": "drawer-hidden",
           "desc": "sidebar off-screen before hamburger",
           "pass": true,
@@ -457,7 +628,7 @@
           "id": "composer-send",
           "desc": "Enter sends and grows the session",
           "pass": true,
-          "detail": "5 entries · 0 branch points -> 6 entries · 0 branch points"
+          "detail": "0 entries · 0 branch points -> 2 entries · 0 branch points"
         },
         {
           "id": "user-bubble",
@@ -486,6 +657,12 @@
           "id": "right-panel",
           "desc": "right panel opens on demand",
           "pass": true
+        },
+        {
+          "id": "right-bottom-sheet",
+          "desc": "narrow screen uses a <=62vh bottom sheet",
+          "pass": true,
+          "detail": "h=523 y=321"
         },
         {
           "id": "surface-budget",
@@ -546,13 +723,40 @@
         },
         {
           "id": "code-literal",
-          "desc": "code block renders __main__ verbatim",
+          "desc": "fenced code renders __main__ verbatim",
           "pass": true,
           "detail": "if __name__ == \"__main__\":"
         },
         {
+          "id": "code-language",
+          "desc": "code card has a language header",
+          "pass": true
+        },
+        {
+          "id": "copy-feedback",
+          "desc": "copy button reports a result",
+          "pass": true,
+          "detail": "✓ 已复制"
+        },
+        {
           "id": "code-no-entity",
           "desc": "no &#8203; or zero-width char in code",
+          "pass": true
+        },
+        {
+          "id": "code-no-raw-fence",
+          "desc": "no raw fence markers in message body",
+          "pass": true
+        },
+        {
+          "id": "new-session",
+          "desc": "new task creates a fresh session id",
+          "pass": true,
+          "detail": "会话 b41eb6f5 -> 会话 2071269d"
+        },
+        {
+          "id": "new-session-empty",
+          "desc": "new session starts with an empty conversation",
           "pass": true
         }
       ]
@@ -562,8 +766,8 @@
   "pageErrors": [],
   "failedRequests": [],
   "summary": {
-    "total": 97,
-    "passed": 97,
+    "total": 136,
+    "passed": 136,
     "failed": [],
     "pageErrors": 0,
     "failedRequests": 0
