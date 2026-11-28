@@ -30,13 +30,14 @@
 //     stream is recovered by resubscribing or polling GetTask, never by failing
 //     the task.
 //
-// Boundary with the artifact-sync package (internal/a2a on branch
-// a2a-artifact-sync-20261128): this package takes the official
-// a2asrv/taskstore.Store interface directly (artifact-sync's FileTaskStore is
-// passed as-is), and defines the narrow ArtifactFileStore interface that
-// artifact-sync's FileStore satisfies (VerifyURL + Open). It does not import or
-// modify internal/a2a. The FileStore HTTP handler the artifact-sync report left
-// unwired is mounted here.
+// Boundary with the artifact-sync package (internal/a2a): this package takes
+// the official a2asrv/taskstore.Store interface directly (artifact-sync's
+// FileTaskStore is passed as-is), and defines the narrow ArtifactFileStore
+// interface that artifact-sync's FileStore satisfies (VerifyURL + Open). The
+// FileStore HTTP handler the artifact-sync report left unwired is mounted
+// here, and AdaptSnapshotter bridges the two packages' SnapshotReason types
+// (identical string values, distinct named types). Nothing else in this
+// package imports internal/a2a.
 //
 // The ACP host itself (spawning claude-agent-acp / pi-acp / opencode / codex
 // and speaking Zed ACP over stdio) is deliberately outside this package: the

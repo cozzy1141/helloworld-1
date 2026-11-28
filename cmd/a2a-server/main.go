@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	bridgea2a "github.com/stickland1101/bridge/internal/a2a"
 	"github.com/stickland1101/bridge/internal/a2aserver"
 )
 
@@ -38,18 +41,58 @@ func (unwiredRunner) RunTurn(context.Context, a2aserver.TurnRequest) iter.Seq2[a
 
 func (unwiredRunner) CancelTurn(context.Context, string) error { return nil }
 
+// openStores builds the durable task/file stores when their directories are
+// configured. An empty directory means "not configured" (nil store, SDK
+// in-memory behaviour). A file store without an explicit signing key gets an
+// ephemeral random key: its signed URLs are only valid for this process, so
+// pass -file-store-signing-key for any store that must survive a restart.
+func openStores(taskDir, fileDir, signingKey, fileBaseURL string) (taskstore.Store, *bridgea2a.FileStore, error) {
+	var ts taskstore.Store
+	if taskDir != "" {
+		s, err := bridgea2a.NewFileTaskStore(taskDir, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		ts = s
+	}
+	var fs *bridgea2a.FileStore
+	if fileDir != "" {
+		key := []byte(signingKey)
+		if len(key) == 0 {
+			key = make([]byte, 32)
+			if _, err := rand.Read(key); err != nil {
+				return nil, nil, err
+			}
+			slog.Warn("a2a-server: no -file-store-signing-key; using an ephemeral key, signed URLs die with this process")
+		}
+		s, err := bridgea2a.NewFileStore(bridgea2a.FileStoreConfig{
+			Root:       fileDir,
+			SigningKey: key,
+			BaseURL:    fileBaseURL,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		fs = s
+	}
+	return ts, fs, nil
+}
+
 func main() {
 	var (
-		addr           = flag.String("addr", ":8080", "listen address")
-		publicURL      = flag.String("public-url", "", "externally reachable base URL (default derived from -addr)")
-		backend        = flag.String("backend", "claude", "backend: claude|pi|opencode|codex")
-		backendVersion = flag.String("backend-version", "", "backend version to prefix onto the card version")
-		runtimeID      = flag.String("runtime-id", "", "runtime or lease identifier")
-		runtimeKind    = flag.String("runtime-kind", "colab", "runtime kind: control|exec|colab")
-		runtimeURL     = flag.String("runtime-url", "", "JSON-RPC base URL advertised in the card (default -public-url)")
-		rpcPath        = flag.String("rpc-path", "/", "JSON-RPC mount path")
-		cwd            = flag.String("cwd", "", "ACP session working directory")
-		printCard      = flag.Bool("print-card", false, "print the public AgentCard JSON and exit")
+		addr             = flag.String("addr", ":8080", "listen address")
+		publicURL        = flag.String("public-url", "", "externally reachable base URL (default derived from -addr)")
+		backend          = flag.String("backend", "claude", "backend: claude|pi|opencode|codex")
+		backendVersion   = flag.String("backend-version", "", "backend version to prefix onto the card version")
+		runtimeID        = flag.String("runtime-id", "", "runtime or lease identifier")
+		runtimeKind      = flag.String("runtime-kind", "colab", "runtime kind: control|exec|colab")
+		runtimeURL       = flag.String("runtime-url", "", "JSON-RPC base URL advertised in the card (default -public-url)")
+		rpcPath          = flag.String("rpc-path", "/", "JSON-RPC mount path")
+		cwd              = flag.String("cwd", "", "ACP session working directory")
+		printCard        = flag.Bool("print-card", false, "print the public AgentCard JSON and exit")
+		taskStoreDir     = flag.String("task-store-dir", "", "durable task store directory (empty: SDK in-memory store)")
+		fileStoreDir     = flag.String("file-store-dir", "", "artifact file store directory (empty: no /files/ route)")
+		fileStoreSignKey = flag.String("file-store-signing-key", "", "signing key for artifact URLs (empty: ephemeral random key)")
 	)
 	flag.Parse()
 
@@ -96,6 +139,11 @@ func main() {
 		return
 	}
 
+	taskStore, fileStore, err := openStores(*taskStoreDir, *fileStoreDir, *fileStoreSignKey, strings.TrimRight(base, "/")+"/files")
+	if err != nil {
+		fatal(err)
+	}
+
 	executor, err := a2aserver.NewExecutor(a2aserver.ExecutorConfig{
 		Backend: string(cardCfg.Backend),
 		Runtime: *runtimeID,
@@ -108,6 +156,8 @@ func main() {
 	srv, err := a2aserver.NewServer(a2aserver.Config{
 		Card:      cardCfg,
 		Executor:  executor,
+		TaskStore: taskStore,
+		FileStore: fileStore,
 		RPCPath:   *rpcPath,
 		PublicURL: base,
 	})
