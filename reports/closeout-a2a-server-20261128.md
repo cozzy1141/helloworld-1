@@ -3,8 +3,9 @@
 - 实施员：bridge a2a-server 收尾 B 组（remote / qoder-cn-remote）
 - 分支：`closeout-a2a-server-20261128`（本组新建；远端此前无此分支）
 - 基线：远端 bridge main `de2fc632ee9eb7f6716b59b49f217d4e507bfea6`（= origin/main，动手前 `git ls-remote` 核实）
-- 本批提交：`f4792d7`（`a2a-server: deploy Dockerfile stage, compose service, key-file flag`）
-- 推送后远端头：`f4792d7cce350470a70fa9d8da5d78fe1a460112`（`git ls-remote origin closeout-a2a-server-20261128` 核实，与本地 HEAD 一致）
+- 本批代码提交：`f4792d7`（`a2a-server: deploy Dockerfile stage, compose service, key-file flag`）
+- 本报告提交：`33821aa`（`docs(reports): closeout B1-B3 report for a2a-server`）
+- 推送后远端头：`33821aa350d076e45a32746cdeb6f8e3e4b134a4`（`git ls-remote origin closeout-a2a-server-20261128` 核实，与本地 HEAD 一致；其上即代码批 `f4792d7`）
 - 选定端口：**compose 服务 18993**，**live 冒烟 18997**（均避开已占 3080/8765/8767/18771/18880/18881/18990/18995/19001/19002；本机 `ss -tln` 核实两端口 FREE）
 - 未部署：未 `docker compose up`、未重启任何线上服务；合入与部署由协调员做。
 
