@@ -369,6 +369,76 @@ func TestServerExecutorCardsMergeRelayAndExecutors(t *testing.T) {
 	}
 }
 
+// TestServerCardsSkipColabPoolMembers 覆盖幽灵卡：relay 18881 组上报了
+// Colab 池成员，但 executors.json 与租约文件都没有 colab-a 的记录，
+// 这些成员不能合成服务器卡；普通 agent/ecs2 卡保持不变。
+func TestServerCardsSkipColabPoolMembers(t *testing.T) {
+	now := time.Now().Unix()
+	agentSrv := newHealthServer(t, 0.8, 2, 6)
+	ecsSrv := newHealthServer(t, 1.2, 0, 4)
+
+	dir := t.TempDir()
+	exPath := filepath.Join(dir, "executors.json")
+	writeFile(t, exPath, fmt.Sprintf(`{"version":1,"executors":{
+		"agent":{"backend_url":%q,"roots":["/work"],"sessions":{"max":8},"applied_at":%d},
+		"ecs2":{"backend_url":%q,"roots":["/data"],"sessions":{"max":4},"applied_at":%d}
+	}}`, agentSrv.URL, now, ecsSrv.URL, now))
+
+	control := filepath.Join(dir, "relay-control.json")
+	writeFile(t, control, `{"version":1,"groups":{"18880":{"enabled":true},"18881":{"enabled":true}}}`)
+	status := filepath.Join(dir, "relay-status.json")
+	if err := relayctl.WriteStatus(status, &relayctl.StatusFile{
+		PID: 42, Updated: now, Groups: []relayctl.GroupStatus{
+			{ID: "18880", Listen: "127.0.0.1:18880", Enabled: true, Agents: 1,
+				Members: []string{"agent", "ecs2"}, Backends: []string{"agent"}, Updated: now},
+			{ID: "18881", Listen: "127.0.0.1:18881", Enabled: true,
+				Members:  []string{"colab-a", "colab-b", "colab-c", "colab-d"},
+				Backends: []string{"colab-a"}, Updated: now},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	policy, leases := writeSchedBase(t, dir)
+	leasePath := filepath.Join(dir, "colab-lease.json")
+	writeFile(t, leasePath, `{"version":1,"leases":[]}`)
+
+	cfg := Config{
+		History:          5,
+		SchedPolicyPath:  policy,
+		LeasesPath:       leases,
+		ColabLeasePath:   leasePath,
+		ExecutorsPath:    exPath,
+		RelayControlPath: control,
+		RelayStatusPath:  status,
+	}
+	isolateColabStatePaths(t, &cfg)
+	// backends.json 里没有池中任何一台：若冒出 colab-* 卡只能是 relay 成员误合成。
+	c := New(loadRouter(t, ""), cfg)
+	snap := c.Refresh(context.Background())
+	by := cardsByName(snap)
+
+	for _, name := range []string{"colab-a", "colab-b", "colab-c", "colab-d"} {
+		if b, ok := by[name]; ok {
+			t.Fatalf("%s 是 Colab 池成员，不应出现服务器卡：%+v", name, b)
+		}
+	}
+	if len(snap.Backends) != 2 {
+		t.Fatalf("应恰好 2 张卡（agent、ecs2），得到 %d: %+v", len(snap.Backends), snap.Backends)
+	}
+	agent := by["agent"]
+	if agent.Kind != "server" || agent.URL != agentSrv.URL || strings.Join(agent.Roots, ",") != "/work" {
+		t.Fatalf("agent 卡应保持不变：%+v", agent)
+	}
+	if !agent.OK || agent.MaxSessions != 8 || agent.Sessions != 2 || agent.Load1 != 0.8 {
+		t.Fatalf("agent 探活/上限不对：%+v", agent)
+	}
+	ecs := by["ecs2"]
+	if ecs.Kind != "server" || ecs.URL != ecsSrv.URL || !ecs.OK || ecs.MaxSessions != 4 {
+		t.Fatalf("ecs2 卡应保持不变：%+v", ecs)
+	}
+}
+
 // TestServerCardsStaleRelayStillShown：心跳过期只打标记，不隐藏。
 func TestServerCardsStaleRelayStillShown(t *testing.T) {
 	old := time.Now().Add(-2 * time.Minute).Unix()

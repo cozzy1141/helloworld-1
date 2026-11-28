@@ -485,9 +485,16 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, e
 			members[name] = true
 		}
 	}
+	// Colab 池成员（colab-a…d）只由租约卡负责：它们可能只在 relay 的
+	// 18881 组里出现，executors.json 和租约文件里都没有记录；若按普通
+	// 成员合成，就会得到一张没有 backend_url 的幽灵服务器卡。
+	colabPoolNames := make(map[string]bool, len(executor.ColabRelayBackends))
+	for _, b := range executor.ColabRelayBackends {
+		colabPoolNames[strings.ToLower(b.Name)] = true
+	}
 	// 非 colab 才做服务器卡：colab 租约由 collectColabCards 负责。
 	for name := range members {
-		if strings.EqualFold(name, "colab") || colabNames[name] {
+		if strings.EqualFold(name, "colab") || colabNames[name] || colabPoolNames[strings.ToLower(name)] {
 			delete(members, name)
 			continue
 		}
