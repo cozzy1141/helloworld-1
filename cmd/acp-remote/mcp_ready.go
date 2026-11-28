@@ -61,6 +61,10 @@ type mcpProbeConfig struct {
 	delays  []time.Duration
 	sleep   func(time.Duration)
 	logf    func(string, ...any)
+	// sessionEnv 是会话 -env 解析出的 KEY=VALUE（collectAcpEnv：白名单
+	// 收集 + -set + trace ID）。探活时合并进 server 自身的 Env，让只靠
+	// 会话 -env 才能启动的 server（如网关/认证 key）不再被误判未就绪。
+	sessionEnv []string
 }
 
 // mcpProbeError 带上 server 名与失败步骤，供最终错误文案直接定位。
@@ -84,6 +88,45 @@ func mcpProbeStep(err error) string {
 	return "unknown"
 }
 
+// mergeProbeEnv 把会话 -env（KEY=VALUE 串）合并进 server 自身的 Env。
+//
+// 冲突规则：同名键以 server 自身的 Env 为准。server 的 Env 写在 mcp.json
+// 里，是给这个 server 的专属配置；会话 -env 是会话级转发（本为 adapter
+// 准备的白名单 + -set），范围更宽。探活要复现 server 真实启动环境，
+// 专属配置优先；会话 -env 只补 server 没写的键。会话 -env 内部重复时
+// 后出现的为准（与 -set 覆盖 -env 的语义一致）。
+//
+// 返回合并后的 Env，以及补进的会话键名（added）与被 server 覆盖掉的
+// 会话键名（overridden）：只记键名，绝不记值（会话 -env 里常有密钥）。
+// 格式错误的条目（无 "="、空键名）直接跳过。
+func mergeProbeEnv(serverEnv map[string]string, sessionEnv []string) (merged map[string]string, added, overridden []string) {
+	merged = make(map[string]string, len(serverEnv)+len(sessionEnv))
+	for k, v := range serverEnv {
+		merged[k] = v
+	}
+	seenAdded := make(map[string]struct{})
+	seenOverridden := make(map[string]struct{})
+	for _, kv := range sessionEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if _, exists := serverEnv[k]; exists {
+			if _, seen := seenOverridden[k]; !seen {
+				seenOverridden[k] = struct{}{}
+				overridden = append(overridden, k)
+			}
+			continue
+		}
+		if _, seen := seenAdded[k]; !seen {
+			seenAdded[k] = struct{}{}
+			added = append(added, k)
+		}
+		merged[k] = v
+	}
+	return merged, added, overridden
+}
+
 // waitMCPReady 按 2s/4s 节拍重试，直到全部 server 就绪或第三次仍失败。
 // 返回最后一次失败（含 server 名与步骤）。
 func waitMCPReady(ctx context.Context, servers []mcpServerConfig, cfg mcpProbeConfig) error {
@@ -104,6 +147,21 @@ func waitMCPReady(ctx context.Context, servers []mcpServerConfig, cfg mcpProbeCo
 	sleep := cfg.sleep
 	if sleep == nil {
 		sleep = time.Sleep
+	}
+
+	// 会话 -env 只合并一次（重试复用同一份），且不改调用方的 servers：
+	// 每次重试都重新合并会重复记日志，且原地改写会污染上层持有的配置。
+	if len(cfg.sessionEnv) > 0 {
+		mergedServers := make([]mcpServerConfig, len(servers))
+		for i, srv := range servers {
+			mergedServers[i] = srv
+			env, added, overridden := mergeProbeEnv(srv.Env, cfg.sessionEnv)
+			mergedServers[i].Env = env
+			if cfg.logf != nil && (len(added) > 0 || len(overridden) > 0) {
+				cfg.logf("MCP-READY-ENV server=%q session_keys=%q overridden=%q", srv.Name, added, overridden)
+			}
+		}
+		servers = mergedServers
 	}
 
 	var lastErr error
@@ -337,10 +395,11 @@ func (r *acpRunner) mcpReadyGate(raw []byte) error {
 		return nil
 	}
 	cfg := mcpProbeConfig{
-		exec:    c.Exec,
-		cwd:     r.cfg.remoteCwd,
-		timeout: mcpProbeTimeout,
-		logf:    r.logf,
+		exec:       c.Exec,
+		cwd:        r.cfg.remoteCwd,
+		timeout:    mcpProbeTimeout,
+		sessionEnv: r.envPairs,
+		logf:       r.logf,
 	}
 	if err := waitMCPReady(r.ctx, probe, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "[acp-remote] MCP-READY-FAIL trace=%s %v\n", r.cfg.trace, err)
