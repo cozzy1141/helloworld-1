@@ -1,0 +1,118 @@
+{
+  "bundle": "assets/wave3-app-Dp6pdQwr.js",
+  "base": "http://127.0.0.1:37381",
+  "totals": {
+    "total": 16,
+    "passed": 16,
+    "failed": []
+  },
+  "toolsCalled": [
+    {
+      "name": "read_file",
+      "args": {}
+    },
+    {
+      "name": "write_file",
+      "args": {}
+    }
+  ],
+  "gatewayRequests": 8,
+  "results": [
+    {
+      "id": "1.mount",
+      "desc": "Wave3 app mounted",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "1.gate",
+      "desc": "default read-only gate shows no tools",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "2.connect",
+      "desc": "Worker-proxy handshake reached via /api/mcp",
+      "pass": true,
+      "detail": "POST /api/mcp/demo observed"
+    },
+    {
+      "id": "2.tools",
+      "desc": "connected server tools listed",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "2.domSecret",
+      "desc": "auth value never rendered in DOM",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "2.wireSecret",
+      "desc": "auth value never sent to gateway",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "3.search",
+      "desc": "search filters tools by name (case-insensitive)",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "3.searchDesc",
+      "desc": "search filters tools by description",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "4.readonly",
+      "desc": "read-only tool called directly",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "5.approvalDialog",
+      "desc": "approval modal shows tool / server / args",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "5.cancel",
+      "desc": "cancelling approval sends no tools/call",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "5.confirm",
+      "desc": "confirmed write call dispatches exactly once",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "6.httpFailure",
+      "desc": "HTTP failure classified and displayed",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "6.deleteConfirm",
+      "desc": "delete needs a second confirmation",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "6.delete",
+      "desc": "confirmed delete removes config",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "7.noPageErrors",
+      "desc": "no page errors",
+      "pass": true,
+      "detail": ""
+    }
+  ]
+}

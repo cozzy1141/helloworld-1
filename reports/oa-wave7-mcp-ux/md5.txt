@@ -1,0 +1,11 @@
+0d19b8ea50b71c78658ac6adf87ab54a  src/mcp/serverConfig.ts
+2b970c4e06445c7d20b86944d05e9d5b  src/app/mcp-registry.ts
+28909d0619b82c468db165868f957896  src/ui/McpToolsPanel.tsx
+5ad57996ef3fc1a91618a662dbc96e04  src/ui/McpServerConfig.tsx
+6cfab943e1a95539c948166aeaa087bb  tests/mcp_ui.test.ts
+3582eb905d8cfef0752b1deab90b3939  tests/run_oa_wave7_mcp_ui_backtest.sh
+6770f5facf53816f1fce569f29ac88e2  e2e-mcp-probe.mjs
+8293ac74ebf6e6561168e43c539bdc49  iteration-oa-wave7-mcp-ux-20261128.md
+d056bdff55c49fecb9225ab450333088  mcp-ux-e2e.json
+1e9ef33b5c7a16913fcc2bc3495540a9  mcp-ux-e2e.log
+abbfa8eaa06fc0504a3e659770631c8c  mcp-ux-e2e.png
