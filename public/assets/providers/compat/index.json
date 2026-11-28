@@ -1,0 +1,191 @@
+{
+  "files": {
+    "amazon-bedrock.json": {
+      "bytes": 181768,
+      "sha256": "8258fb112479778db61357bbcf7026d01d9c061cc04565f057925d9b8b83eabb"
+    },
+    "ant-ling.json": {
+      "bytes": 2396,
+      "sha256": "bf6a69dd691fc2debe873e8248b53f3fb26c9fbbd9c98c8cfbc3a82d248bd61e"
+    },
+    "anthropic.json": {
+      "bytes": 20886,
+      "sha256": "299f07bc282cb0351260225bc841459fcf723e94817e662d9268add28e773246"
+    },
+    "azure.json": {
+      "bytes": 34124,
+      "sha256": "761ed44071fb49323e4c570a12ebcb546f0330692a726853a20b3a6456174d4c"
+    },
+    "baseten.json": {
+      "bytes": 21945,
+      "sha256": "f86fce6f0656ced05d4cf3a94411e5e04a632a55dfdac7af8fcd09b5d65a313e"
+    },
+    "cerebras.json": {
+      "bytes": 1729,
+      "sha256": "c782e50ef2c68806411b825962a69a1ffe8f4cd0739357c72bb5af81a99ee0c2"
+    },
+    "cloudflare-ai-gateway.json": {
+      "bytes": 65654,
+      "sha256": "ac536d1d30efb7aa7377bd648581aec17f7d593822dfeaa4df914c8bca5c8c25"
+    },
+    "cloudflare-workers-ai.json": {
+      "bytes": 23006,
+      "sha256": "2fd391ab0617a20c0dbfb0244e27710dfa66ab9038e205bddaa89bc2f9b474c0"
+    },
+    "deepseek.json": {
+      "bytes": 2051,
+      "sha256": "3d013cf8f977e7e2eb1706ecfd68905c560ae43b78d92b93ce2c1694325187a6"
+    },
+    "embedded.json": {
+      "bytes": 102757,
+      "sha256": "fadac7cfce7158bd4d996cb5fd0edf201575ffd6be7d69264599b335ddee9eac"
+    },
+    "fireworks.json": {
+      "bytes": 42018,
+      "sha256": "64999dc534af316a8c582ee7be9658c33c978a0a031a0733bdeee24877b8967a"
+    },
+    "github-copilot.json": {
+      "bytes": 46337,
+      "sha256": "a2becbfa5c9795a8263857d7b12f2d21f54e1dfa56c1f0d30b14715498eb52cf"
+    },
+    "google-vertex.json": {
+      "bytes": 15528,
+      "sha256": "a71fa4096cbb6a8d7c309102cb87ad43216f4b5b34fdba017f30a15b59491b46"
+    },
+    "google.json": {
+      "bytes": 24717,
+      "sha256": "6601e23afcf01792c71d3ad8d07394b460b7b269c3b2cec482e408dab1fac202"
+    },
+    "groq.json": {
+      "bytes": 3271,
+      "sha256": "789dd9a5a0aef22d99299fcffe60ee5f505031995eced469c0e982a016fd362e"
+    },
+    "huggingface.json": {
+      "bytes": 80254,
+      "sha256": "27388128628f529019a7b68ff918efdc48243483797fe541803082f4f535a917"
+    },
+    "kimi-coding.json": {
+      "bytes": 7477,
+      "sha256": "f83077869f8836b4bd726f70c94153d0b9a78080da9fac6e0f99a823f09528ff"
+    },
+    "meta.json": {
+      "bytes": 6697,
+      "sha256": "ad513cf1ea16c7ed98230820c3a69f535a9c0efcf52362cbe8578a7861633b77"
+    },
+    "minimax-cn.json": {
+      "bytes": 2996,
+      "sha256": "02e15012d6f4240370b4c1b105cb687e19ecdefbbaa127f3bdc4300a6dfb5126"
+    },
+    "minimax.json": {
+      "bytes": 2936,
+      "sha256": "07ef93159ba0f6dc267b02a7ee0e41061a5fe30e0efa13cb818ae4c51ab4d0de"
+    },
+    "mistral.json": {
+      "bytes": 17358,
+      "sha256": "90b00245fa2608c4f722072b84eec8853c5893d96cda4f59f5c01ee3e30424db"
+    },
+    "moonshotai-cn.json": {
+      "bytes": 7001,
+      "sha256": "bc772a3eeb07eeff935a6ea860b91485ef82da0d6834b08581ce7d53c7887943"
+    },
+    "moonshotai.json": {
+      "bytes": 6929,
+      "sha256": "b076878340233acb21bf7457fcdb89be0a645732b1da7f529a6dfc7c864baff9"
+    },
+    "nvidia.json": {
+      "bytes": 10679,
+      "sha256": "7bac19df6d2e1a5e58cedda596264017b0724e3ed6517325e49b9403d8a639ff"
+    },
+    "openai-codex.json": {
+      "bytes": 13249,
+      "sha256": "4393ae8256a133b1910a91c1e1e1fbe9f360b1224ffc725f52220ae35e5cbad8"
+    },
+    "openai.json": {
+      "bytes": 44354,
+      "sha256": "f3a64dd00c1d69f1e101ba43cb55d5ef1e8be3a2ef68e2acc0ee1be1aedd7b9e"
+    },
+    "opencode-go.json": {
+      "bytes": 30123,
+      "sha256": "86547f10e036266618bb6010ac56fbc59b2cd7b94f2ad1b84cb49ee39119471f"
+    },
+    "opencode.json": {
+      "bytes": 83702,
+      "sha256": "6bb8044d1ff014502c769c6d694d2e3d29eea53ad2ac0fe09b80f0b0fead1048"
+    },
+    "openrouter.json": {
+      "bytes": 486977,
+      "sha256": "67bce92673c59da7c7cbf547df59f3637b18ee238b45e1f147523e283f3d1cc1"
+    },
+    "qwen-token-plan-cn.json": {
+      "bytes": 19645,
+      "sha256": "3729bae7578250117871579e2e826b2b9601ffdefe51f55226716a4d6ee2d185"
+    },
+    "qwen-token-plan-individual-cn.json": {
+      "bytes": 12707,
+      "sha256": "b5e0923f919940354f0c83d673ca8e487be048efe355ffcd701d0a2b4ff128b9"
+    },
+    "qwen-token-plan-individual.json": {
+      "bytes": 12668,
+      "sha256": "a1ebb76f8cea755f5d168d1b1a0c96d1ef6738da7b4bd0e088412b9e8add7ffa"
+    },
+    "qwen-token-plan.json": {
+      "bytes": 19582,
+      "sha256": "9f53403df4177d1836f12d1718adb73170fea9d5bebee058ed1ccfec97e9aacc"
+    },
+    "radius.json": {
+      "bytes": 45186,
+      "sha256": "722215d51f090bb38bb9d9460569f83196e8ee53168129aab38f38781049042e"
+    },
+    "together.json": {
+      "bytes": 26646,
+      "sha256": "33e9f932e2254322db11742ebd109903c43008dd88808d2d8990a3a32e1c0dff"
+    },
+    "typesafe.json": {
+      "bytes": 558,
+      "sha256": "a33595d8dd7ada4b803d50b13f3bda562e0cfaf0060d03f4d80512f699e31474"
+    },
+    "vercel-ai-gateway.json": {
+      "bytes": 263424,
+      "sha256": "92f7c6a4cdedb29c61ec285ec06fb1297eb0a8a6e4e0bf533cc03886dea2d90e"
+    },
+    "xai.json": {
+      "bytes": 4643,
+      "sha256": "d40bef725a344c4d7c7a06913f83c056302475b86d77d6ee8e41d7c4e38fa217"
+    },
+    "xiaomi-token-plan-ams.json": {
+      "bytes": 2299,
+      "sha256": "b272d56a07d9d7cd8fb4bc8a4754df2b83c2f36de400e9e469cf29ed39200b9d"
+    },
+    "xiaomi-token-plan-cn.json": {
+      "bytes": 2295,
+      "sha256": "18b626bf806a9b1e558810f84e29d6f32610802c4d2d53e51c1e7969c029e28e"
+    },
+    "xiaomi-token-plan-sgp.json": {
+      "bytes": 2299,
+      "sha256": "46dd8e3fbbae249151daae2fd09fcdf7885ae3cb382f527c530a13607c4d6273"
+    },
+    "xiaomi.json": {
+      "bytes": 3416,
+      "sha256": "6f31379734df48a5dfc8189dd880f5dff44b381adb1a300fe5f07febb7f9868b"
+    },
+    "zai-coding-cn.json": {
+      "bytes": 5154,
+      "sha256": "a579ace2bbc25e0dd43104870cef4a67c3f3f3a6159a63e688a802f8f390acbe"
+    },
+    "zai.json": {
+      "bytes": 7351,
+      "sha256": "53ce5d43342a816653c9ff6559ca55ce4fc660e0551150dba4e8f9876f9a412f"
+    }
+  },
+  "schemaVersion": 2,
+  "source": "@earendil-works/pi-ai@1.6.1",
+  "stats": {
+    "ambiguousHosts": 3,
+    "apis": 14,
+    "compat": 1549,
+    "hosts": 40,
+    "models": 1851,
+    "providers": 43,
+    "sourceVersion": "1.6.1"
+  }
+}

@@ -1,0 +1,84 @@
+{
+  "openai-completions": {
+    "chat:deepseek-flash": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.deepseek.com",
+      "compat": {
+        "maxTokensField": "max_tokens",
+        "requiresReasoningContentOnAssistantMessages": true,
+        "supportsStore": false,
+        "supportsStrictMode": true,
+        "thinkingFormat": "deepseek"
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.006,
+        "cacheWrite": 0,
+        "input": 0.3,
+        "output": 1.2
+      },
+      "id": "deepseek-flash",
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimits": {
+        "images": {
+          "resize": {
+            "jpegQuality": 80,
+            "maxBytes": 4718592,
+            "maxHeight": 2000,
+            "maxWidth": 2000
+          }
+        }
+      },
+      "maxTokens": 384000,
+      "name": "DeepSeek V4.1 Flash",
+      "provider": "deepseek",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "high": "high",
+        "low": "low",
+        "max": "max",
+        "medium": null,
+        "minimal": null
+      },
+      "type": "chat"
+    },
+    "chat:deepseek-v4-pro": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.deepseek.com",
+      "compat": {
+        "maxTokensField": "max_tokens",
+        "requiresReasoningContentOnAssistantMessages": true,
+        "supportsMidConvoSystemMessages": true,
+        "supportsStore": false,
+        "supportsStrictMode": true,
+        "thinkingFormat": "deepseek"
+      },
+      "contextWindow": 1000000,
+      "cost": {
+        "cacheRead": 0.044,
+        "cacheWrite": 0,
+        "input": 1.32,
+        "output": 3.96
+      },
+      "id": "deepseek-v4-pro",
+      "input": [
+        "text"
+      ],
+      "maxTokens": 384000,
+      "name": "DeepSeek V4 Pro",
+      "provider": "deepseek",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "high": "high",
+        "low": null,
+        "max": "max",
+        "medium": null,
+        "minimal": null
+      },
+      "type": "chat"
+    }
+  }
+}

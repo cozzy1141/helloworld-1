@@ -1,0 +1,277 @@
+{
+  "openai-completions": {
+    "chat:kimi-k2.6": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.moonshot.cn/v1",
+      "compat": {
+        "maxTokensField": "max_tokens",
+        "supportsMidConvoSystemMessages": true,
+        "supportsReasoningEffort": false,
+        "supportsStore": false,
+        "supportsStrictMode": false,
+        "thinkingFormat": "deepseek"
+      },
+      "contextWindow": 262144,
+      "cost": {
+        "cacheRead": 0.1643,
+        "cacheWrite": 0,
+        "input": 0.9711,
+        "output": 4.0337
+      },
+      "id": "kimi-k2.6",
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimits": {
+        "images": {
+          "resize": {
+            "jpegQuality": 80,
+            "maxBytes": 4718592,
+            "maxHeight": 2000,
+            "maxWidth": 2000
+          }
+        }
+      },
+      "maxTokens": 262144,
+      "name": "Kimi K2.6",
+      "provider": "moonshotai-cn",
+      "reasoning": true,
+      "type": "chat"
+    },
+    "chat:kimi-k2.7-code": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.moonshot.cn/v1",
+      "compat": {
+        "maxTokensField": "max_tokens",
+        "supportsMidConvoSystemMessages": true,
+        "supportsReasoningEffort": false,
+        "supportsStore": false,
+        "supportsStrictMode": false,
+        "thinkingFormat": "deepseek"
+      },
+      "contextWindow": 262144,
+      "cost": {
+        "cacheRead": 0.1942,
+        "cacheWrite": 0,
+        "input": 0.9711,
+        "output": 4.0337
+      },
+      "id": "kimi-k2.7-code",
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimits": {
+        "images": {
+          "resize": {
+            "jpegQuality": 80,
+            "maxBytes": 4718592,
+            "maxHeight": 2000,
+            "maxWidth": 2000
+          }
+        }
+      },
+      "maxTokens": 262144,
+      "name": "Kimi K2.7 Code",
+      "provider": "moonshotai-cn",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null
+      },
+      "type": "chat"
+    },
+    "chat:kimi-k2.7-code-highspeed": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.moonshot.cn/v1",
+      "compat": {
+        "maxTokensField": "max_tokens",
+        "supportsMidConvoSystemMessages": true,
+        "supportsReasoningEffort": false,
+        "supportsStore": false,
+        "supportsStrictMode": false,
+        "thinkingFormat": "deepseek"
+      },
+      "contextWindow": 262144,
+      "cost": {
+        "cacheRead": 0.3884,
+        "cacheWrite": 0,
+        "input": 1.9421,
+        "output": 8.0673
+      },
+      "id": "kimi-k2.7-code-highspeed",
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimits": {
+        "images": {
+          "resize": {
+            "jpegQuality": 80,
+            "maxBytes": 4718592,
+            "maxHeight": 2000,
+            "maxWidth": 2000
+          }
+        }
+      },
+      "maxTokens": 262144,
+      "name": "Kimi K2.7 Code HighSpeed",
+      "provider": "moonshotai-cn",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null
+      },
+      "type": "chat"
+    },
+    "chat:kimi-k3": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.moonshot.cn/v1",
+      "compat": {
+        "maxTokensField": "max_tokens",
+        "requiresReasoningContentOnAssistantMessages": true,
+        "supportsMidConvoSystemMessages": true,
+        "supportsMidConvoToolAdditions": true,
+        "supportsReasoningEffort": true,
+        "supportsStore": false,
+        "supportsStrictMode": false,
+        "thinkingFormat": "openai"
+      },
+      "contextWindow": 1048576,
+      "cost": {
+        "cacheRead": 0.3,
+        "cacheWrite": 0,
+        "input": 3,
+        "output": 15
+      },
+      "id": "kimi-k3",
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimits": {
+        "images": {
+          "resize": {
+            "jpegQuality": 80,
+            "maxBytes": 4718592,
+            "maxHeight": 2000,
+            "maxWidth": 2000
+          }
+        }
+      },
+      "maxTokens": 1048576,
+      "name": "Kimi K3",
+      "provider": "moonshotai-cn",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "high": "high",
+        "low": "low",
+        "max": "max",
+        "medium": null,
+        "minimal": null,
+        "off": null,
+        "xhigh": null
+      },
+      "type": "chat"
+    },
+    "chat:kimi-k3.1-pro": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.moonshot.cn/v1",
+      "compat": {
+        "maxTokensField": "max_tokens",
+        "requiresReasoningContentOnAssistantMessages": true,
+        "supportsMidConvoSystemMessages": true,
+        "supportsMidConvoToolAdditions": true,
+        "supportsReasoningEffort": true,
+        "supportsStore": false,
+        "supportsStrictMode": false,
+        "thinkingFormat": "openai"
+      },
+      "contextWindow": 1048576,
+      "cost": {
+        "cacheRead": 0.1944,
+        "cacheWrite": 0,
+        "input": 1.9437,
+        "output": 10.1671
+      },
+      "id": "kimi-k3.1-pro",
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimits": {
+        "images": {
+          "resize": {
+            "jpegQuality": 80,
+            "maxBytes": 4718592,
+            "maxHeight": 2000,
+            "maxWidth": 2000
+          }
+        }
+      },
+      "maxTokens": 1048576,
+      "name": "Kimi K3.1 Pro",
+      "provider": "moonshotai-cn",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "high": "high",
+        "low": "low",
+        "max": "max",
+        "medium": null,
+        "minimal": null,
+        "off": null,
+        "xhigh": null
+      },
+      "type": "chat"
+    },
+    "chat:kimi-k3.1-pro-highspeed": {
+      "api": "openai-completions",
+      "baseUrl": "https://api.moonshot.cn/v1",
+      "compat": {
+        "maxTokensField": "max_tokens",
+        "requiresReasoningContentOnAssistantMessages": true,
+        "supportsMidConvoSystemMessages": true,
+        "supportsMidConvoToolAdditions": true,
+        "supportsReasoningEffort": true,
+        "supportsStore": false,
+        "supportsStrictMode": false,
+        "thinkingFormat": "openai"
+      },
+      "contextWindow": 1048576,
+      "cost": {
+        "cacheRead": 0.1944,
+        "cacheWrite": 0,
+        "input": 3.8874,
+        "output": 20.3342
+      },
+      "id": "kimi-k3.1-pro-highspeed",
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimits": {
+        "images": {
+          "resize": {
+            "jpegQuality": 80,
+            "maxBytes": 4718592,
+            "maxHeight": 2000,
+            "maxWidth": 2000
+          }
+        }
+      },
+      "maxTokens": 1048576,
+      "name": "Kimi K3.1 Pro Highspeed",
+      "provider": "moonshotai-cn",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "high": "high",
+        "low": "low",
+        "max": "max",
+        "medium": null,
+        "minimal": null,
+        "off": null,
+        "xhigh": null
+      },
+      "type": "chat"
+    }
+  }
+}
