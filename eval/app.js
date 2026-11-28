@@ -10,6 +10,7 @@
   var tasks = window.EVAL_TASKS && Array.isArray(window.EVAL_TASKS.tasks) ? window.EVAL_TASKS.tasks : null;
   var state = Object.create(null); // id -> { status, tokens, cost, turns }
   var TIER_A_REQUIRED = 10;
+  var TIER_B_REQUIRED = 40;
 
   function initState() {
     state = Object.create(null);
@@ -127,13 +128,26 @@
   }
 
   function gateInfo() {
-    var aTotal = 0, aPass = 0;
+    var aTotal = 0, aPass = 0, bTotal = 0, bPass = 0;
     if (tasks) tasks.forEach(function (t) {
-      if (t.tier !== 'A') return;
-      aTotal++;
-      if (state[t.id] && state[t.id].status === 'pass') aPass++;
+      if (t.tier === 'A') {
+        aTotal++;
+        if (state[t.id] && state[t.id].status === 'pass') aPass++;
+      } else if (t.tier === 'B') {
+        bTotal++;
+        if (state[t.id] && state[t.id].status === 'pass') bPass++;
+      }
     });
-    return { pass: aPass, total: aTotal, required: TIER_A_REQUIRED, ok: aPass >= TIER_A_REQUIRED };
+    var tierA = { pass: aPass, total: aTotal, required: TIER_A_REQUIRED, ok: aPass >= TIER_A_REQUIRED };
+    var tierB = { pass: bPass, total: bTotal, required: TIER_B_REQUIRED, ok: bPass >= TIER_B_REQUIRED };
+    return {
+      pass: aPass + bPass,
+      total: aTotal + bTotal,
+      required: TIER_A_REQUIRED + TIER_B_REQUIRED,
+      ok: tierA.ok && tierB.ok,
+      tierA: tierA,
+      tierB: tierB,
+    };
   }
 
   function renderGate() {
@@ -141,8 +155,10 @@
     if (!gate) return;
     var g = gateInfo();
     gate.className = 'banner' + (g.ok ? ' ok' : '');
-    gate.textContent = '回归门（Tier A 必须 ' + g.required + '/' + g.total + '）：'
-      + g.pass + '/' + g.total + ' → ' + (g.ok ? 'PASS（允许合入）' : 'FAIL（回滚当阶段）');
+    gate.textContent = '回归门（Tier A ' + g.tierA.required + '/' + g.tierA.total
+      + ' + Tier B ' + g.tierB.required + '/' + g.tierB.total + '）：'
+      + g.tierA.pass + '/' + g.tierA.total + ' + ' + g.tierB.pass + '/' + g.tierB.total
+      + ' → ' + (g.ok ? 'PASS（允许合入）' : 'FAIL（回滚当阶段）');
   }
 
   function refresh() {
