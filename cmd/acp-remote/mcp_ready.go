@@ -1,0 +1,343 @@
+package main
+
+// mcp_ready.go 是 session/new 之前的 MCP initialize 就绪门。
+//
+// 背景：MCP server 启动 + initialize 需 1.6–2.2s；Pi 头两次连不上、第三次
+// 才接上，而 bridge 层没有就绪门，第一批会话直接退回 bash（17 次调用 0 次
+// MCP）。这里在放行 session/new 之前，对每个 MCP server 做一次 stdio
+// initialize 握手探活：
+//
+//   - 在**执行端**用一次性 exec 起 server，stdin 喂 initialize 请求，
+//     收到 id 匹配的 result 即视为就绪；看到 error 响应则按失败处理；
+//   - 握手成功立刻取消 exec（执行端按请求断开杀进程组），失败/超时由
+//     exec 的 TimeoutS 兜底杀进程组，绝不留僵尸进程；
+//   - 不假设 MCP server 有 HTTP 健康端点。
+//
+// 重试节拍照既往核实：首次失败后等 2s、再等 4s（共 6s 重试周期），第三次
+// 仍失败就报明确错误（含 server 名与失败步骤），不静默退回 bash。
+//
+// BRIDGE_MCP_READY_GATE=off|0|false|no 可临时关闭本门（运维逃生口）。
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/client"
+)
+
+// mcpInitializeRequest 是探活用的最小 initialize 请求；协议版本取广泛
+// 兼容的 2024-11-05，server 会在 result 里回报它支持的版本。
+const mcpInitializeRequest = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"acp-remote-mcp-ready","version":"1.0"}}}` + "\n"
+
+// mcpReadyRetryDelays 是首次失败后的重试等待（共 6s 重试周期）。
+var mcpReadyRetryDelays = []time.Duration{2 * time.Second, 4 * time.Second}
+
+const (
+	mcpProbeTimeout   = 3 * time.Second
+	mcpReadyGateEnv   = "BRIDGE_MCP_READY_GATE"
+	mcpProbeStderrMax = 240
+)
+
+// mcpExecFunc 与 (*client.Client).Exec 同签名，便于单测注入 fake server。
+type mcpExecFunc func(context.Context, client.ExecReq, func(client.Event)) (int, error)
+
+type mcpProbeConfig struct {
+	exec    mcpExecFunc
+	cwd     string
+	timeout time.Duration
+	delays  []time.Duration
+	sleep   func(time.Duration)
+	logf    func(string, ...any)
+}
+
+// mcpProbeError 带上 server 名与失败步骤，供最终错误文案直接定位。
+type mcpProbeError struct {
+	Server string
+	Step   string
+	Err    error
+}
+
+func (e *mcpProbeError) Error() string {
+	return fmt.Sprintf("MCP server %q initialize failed at step=%s: %v", e.Server, e.Step, e.Err)
+}
+
+func (e *mcpProbeError) Unwrap() error { return e.Err }
+
+func mcpProbeStep(err error) string {
+	var pe *mcpProbeError
+	if errors.As(err, &pe) {
+		return pe.Step
+	}
+	return "unknown"
+}
+
+// waitMCPReady 按 2s/4s 节拍重试，直到全部 server 就绪或第三次仍失败。
+// 返回最后一次失败（含 server 名与步骤）。
+func waitMCPReady(ctx context.Context, servers []mcpServerConfig, cfg mcpProbeConfig) error {
+	if len(servers) == 0 {
+		return nil
+	}
+	if cfg.exec == nil {
+		return fmt.Errorf("mcp ready: no exec runner")
+	}
+	timeout := cfg.timeout
+	if timeout <= 0 {
+		timeout = mcpProbeTimeout
+	}
+	delays := cfg.delays
+	if delays == nil {
+		delays = mcpReadyRetryDelays
+	}
+	sleep := cfg.sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+
+	var lastErr error
+	for attempt := 0; attempt <= len(delays); attempt++ {
+		if attempt > 0 {
+			if cfg.logf != nil {
+				cfg.logf("MCP-READY-RETRY attempt=%d wait=%s", attempt+1, delays[attempt-1])
+			}
+			sleep(delays[attempt-1])
+		}
+		lastErr = nil
+		for _, srv := range servers {
+			if err := probeMCPInitialize(ctx, cfg.exec, srv, cfg.cwd, timeout); err != nil {
+				lastErr = err
+				if cfg.logf != nil {
+					cfg.logf("MCP-READY-FAIL server=%q step=%s err=%v", srv.Name, mcpProbeStep(err), err)
+				}
+				break
+			}
+			if cfg.logf != nil {
+				cfg.logf("MCP-READY-OK server=%q", srv.Name)
+			}
+		}
+		if lastErr == nil {
+			return nil
+		}
+	}
+	return lastErr
+}
+
+// probeMCPInitialize 对单个 server 做一次 stdio initialize 握手。
+func probeMCPInitialize(ctx context.Context, run mcpExecFunc, srv mcpServerConfig, defaultCwd string, timeout time.Duration) error {
+	name := srv.Name
+	if name == "" {
+		name = srv.Command
+	}
+	if strings.TrimSpace(srv.Command) == "" {
+		return &mcpProbeError{Server: name, Step: "config", Err: errors.New("empty command")}
+	}
+	if timeout <= 0 {
+		timeout = mcpProbeTimeout
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
+	defer cancel()
+
+	req := client.ExecReq{
+		Argv:     append([]string{srv.Command}, srv.Args...),
+		Cwd:      srv.Cwd,
+		Env:      srv.Env,
+		Stdin:    mcpInitializeRequest,
+		TimeoutS: int(timeout / time.Second),
+	}
+	if req.Cwd == "" {
+		req.Cwd = defaultCwd
+	}
+	if req.TimeoutS < 1 {
+		req.TimeoutS = 1
+	}
+
+	var mu sync.Mutex
+	var stdout, stderr bytes.Buffer
+	ready := false
+	var rpcErr error
+	onEvent := func(ev client.Event) {
+		switch ev.T {
+		case "out":
+			mu.Lock()
+			_, _ = stdout.Write(ev.Bytes())
+			if !ready && rpcErr == nil {
+				if ok, err := scanInitializeResponse(stdout.Bytes()); ok {
+					ready = true
+				} else if err != nil {
+					rpcErr = err
+				}
+			}
+			done := ready || rpcErr != nil
+			mu.Unlock()
+			if done {
+				cancel() // 握手完成即关；执行端按请求断开杀进程组
+			}
+		case "err":
+			mu.Lock()
+			if stderr.Len() < mcpProbeStderrMax {
+				n := mcpProbeStderrMax - stderr.Len()
+				b := ev.Bytes()
+				if len(b) > n {
+					b = b[:n]
+				}
+				_, _ = stderr.Write(b)
+			}
+			mu.Unlock()
+		}
+	}
+
+	code, execErr := run(pctx, req, onEvent)
+
+	mu.Lock()
+	ok, scanErr := scanInitializeResponse(stdout.Bytes())
+	if ready || ok {
+		mu.Unlock()
+		return nil
+	}
+	if rpcErr != nil {
+		mu.Unlock()
+		return &mcpProbeError{Server: name, Step: "response", Err: rpcErr}
+	}
+	if scanErr != nil {
+		mu.Unlock()
+		return &mcpProbeError{Server: name, Step: "response", Err: scanErr}
+	}
+	se := strings.TrimSpace(stderr.String())
+	mu.Unlock()
+
+	suffix := ""
+	if se != "" {
+		suffix = ": " + se
+	}
+	if execErr != nil && !errors.Is(execErr, context.Canceled) && !errors.Is(execErr, context.DeadlineExceeded) && pctx.Err() == nil {
+		return &mcpProbeError{Server: name, Step: "start", Err: execErr}
+	}
+	if code == 124 || errors.Is(execErr, context.DeadlineExceeded) {
+		return &mcpProbeError{Server: name, Step: "initialize",
+			Err: fmt.Errorf("no initialize response within %s%s", timeout, suffix)}
+	}
+	return &mcpProbeError{Server: name, Step: "initialize",
+		Err: fmt.Errorf("process exited code=%d before initialize response%s", code, suffix)}
+}
+
+// scanInitializeResponse 在已收到的 stdout 里找 id==1 的 JSON-RPC 响应。
+// result 存在 → 就绪；error 存在 → 返回该错误。
+func scanInitializeResponse(buf []byte) (bool, error) {
+	for len(buf) > 0 {
+		i := bytes.IndexByte(buf, '\n')
+		var line []byte
+		if i < 0 {
+			line, buf = buf, nil
+		} else {
+			line, buf = buf[:i], buf[i+1:]
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(line, &msg) != nil {
+			continue
+		}
+		if string(bytes.TrimSpace(msg.ID)) != "1" {
+			continue
+		}
+		if msg.Error != nil {
+			return false, fmt.Errorf("initialize error %d: %s", msg.Error.Code, msg.Error.Message)
+		}
+		if len(msg.Result) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// mcpReadyGateDisabled 读运维逃生口。
+func mcpReadyGateDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(mcpReadyGateEnv))) {
+	case "off", "0", "false", "no":
+		return true
+	}
+	return false
+}
+
+// mcpReadyGate 在放行一行 session/new 之前做就绪探活；无 MCP server、
+// 已关闭门、或无活动执行端时放行（本地回退没有远端可探）。
+func (r *acpRunner) mcpReadyGate(raw []byte) error {
+	if mcpReadyGateDisabled() {
+		return nil
+	}
+	servers := parseMCPServers(raw)
+	if len(servers) == 0 {
+		return nil
+	}
+	c := r.activeClient.Load()
+	if c == nil {
+		if r.logf != nil {
+			r.logf("MCP-READY-SKIP servers=%d reason=no active client", len(servers))
+		}
+		return nil
+	}
+	cfg := mcpProbeConfig{
+		exec:    c.Exec,
+		cwd:     r.cfg.remoteCwd,
+		timeout: mcpProbeTimeout,
+		logf:    r.logf,
+	}
+	if err := waitMCPReady(r.ctx, servers, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "[acp-remote] MCP-READY-FAIL trace=%s %v\n", r.cfg.trace, err)
+		return err
+	}
+	return nil
+}
+
+// rejectSessionNew 把 session/new 的 id 原样带回一条 JSON-RPC 错误响应，
+// 明确告诉客户端 MCP initialize 未就绪；调用方随后丢弃原始行（不转发）。
+func (r *acpRunner) rejectSessionNew(raw []byte, cause error) {
+	var msg struct {
+		ID json.RawMessage `json:"id"`
+	}
+	_ = json.Unmarshal(bytes.TrimSpace(raw), &msg)
+	id := msg.ID
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	resp := struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Error   struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}{JSONRPC: "2.0", ID: id}
+	resp.Error.Code = -32603
+	resp.Error.Message = "MCP initialize not ready: " + cause.Error()
+	out, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	out = append(out, '\n')
+	w := r.rawOutWriter
+	if w == nil {
+		w = r.outWriter
+	}
+	if w != nil {
+		_, _ = w.Write(out)
+	}
+	if r.logf != nil {
+		r.logf("ACP-MCP-READY-REJECT trace=%s err=%v", r.cfg.trace, cause)
+	}
+}

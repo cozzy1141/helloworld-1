@@ -1036,44 +1036,10 @@ func claudeTranscriptReady(sid, cwd string, logf func(format string, args ...any
 // 换成生效的 wrapper 路径（to），不管本机客户端装在哪个目录。
 // 不是 session/new、没有匹配的 command、或解析失败时，原样返回 raw
 // （不碰其它消息一个字节）；command 已是 to 时也不动。
+//
+// 保留旧入口/旧语义；mcp.json 全量路径改写见 rewriteMCPServers。
 func rewriteMCPCommand(raw []byte, from, to string) []byte {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' || from == "" || to == "" {
-		return raw
-	}
-	var msg map[string]any
-	if err := json.Unmarshal(trimmed, &msg); err != nil {
-		return raw
-	}
-	if msg["method"] != "session/new" {
-		return raw
-	}
-	params, _ := msg["params"].(map[string]any)
-	if params == nil {
-		return raw
-	}
-	servers, _ := params["mcpServers"].([]any)
-	changed := false
-	for _, s := range servers {
-		entry, _ := s.(map[string]any)
-		if entry == nil {
-			continue
-		}
-		if cmd, _ := entry["command"].(string); cmd != "" && cmd != to && filepath.Base(cmd) == filepath.Base(from) {
-			entry["command"] = to
-			changed = true
-		}
-	}
-	if !changed {
-		return raw
-	}
-	out, err := json.Marshal(msg)
-	if err != nil {
-		return raw
-	}
-	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
-		out = append(out, '\n')
-	}
+	out, _ := rewriteMCPServers(raw, nil, from, to, nil)
 	return out
 }
 
@@ -1477,6 +1443,7 @@ type acpRunner struct {
 	activeClient        atomic.Pointer[client.Client]
 	mcpWrapperEffective atomic.Value
 	mcpCanonical        string
+	mcpPathMap          map[string]string
 	backend             string // 当前落点后端名（runSession 设置）
 	// dispatch 幂等状态（A-v1）。首个 prompt 到达前不知道 external_id 与
 	// prompt 文本，claim 只能在那时做；启动时只查显式 BRIDGE_DISPATCH_ID。
@@ -1613,6 +1580,9 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 		}
 	})
 	r.mcpCanonical = f.mcpWrapper
+	if cfg != nil && cfg.rt != nil {
+		r.mcpPathMap = cfg.rt.Config().PathMap
+	}
 	return r
 }
 
@@ -1647,6 +1617,13 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		if sessionHook != nil {
 			sessionHook(line)
 		}
+		// MCP 改写预览：只按原始行算一遍留日志（哪个 server/字段/旧值→新值），
+		// 不消费结果。真正转发的行在 pathrewrite 之后由 Transform 幂等改写；
+		// 这样 pathrewrite 先改掉 command/args/cwd 时，日志仍能看到原始值。
+		if bytes.Contains(line, []byte("session/new")) {
+			eff, _ := r.mcpWrapperEffective.Load().(string)
+			_, _ = rewriteMCPServers(line, r.mcpPathMap, r.mcpCanonical, eff, r.logf)
+		}
 		// turn 级重试：记 prompt 请求 id/sessionId；cancel 或新 prompt 到达
 		// 时若有待重试，先把扣住的 rejected 响应放行。放行必须绕开重试
 		// writer（写 rawOutWriter），否则它会被再次扣住。
@@ -1666,18 +1643,28 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 			}
 		}
 	}
-	// MCP wrapper 生效路径：ensureMCPTunnel 在落点循环里才定下来
-	//（canonical 装不上时回退到可写路径）；session/new 只在 Initialize
-	// 应答后才到，那时路径早已就位。只要 wrapper 生效就改写：codeg 在
-	// session/new 里写的是本机客户端（/usr/local/bin/codeg-mcp），不是
-	// canonical wrapper 路径，所以即使 eff == canonical 也必须改。
+	// MCP 改写（mcp.json 全量路径）：command/args/cwd/env 里的控制面绝对
+	// 路径按 path_map 改为运行时路径；wrapper 生效时再做 codeg-mcp basename
+	// 替换。wrapper 未生效也要做路径改写（Pi 原生 MCP 不经过 wrapper）。
+	// 随后在 session/new 放行前做 initialize 就绪门：失败回一条 JSON-RPC
+	// 错误并丢弃该行，绝不静默退回 bash。
 	r.mcpWrapperEffective.Store("")
 	rwReader.Transform = func(line []byte) []byte {
 		eff, _ := r.mcpWrapperEffective.Load().(string)
-		if eff == "" {
+		out, changed := rewriteMCPServers(line, r.mcpPathMap, r.mcpCanonical, eff, nil)
+		if changed > 0 {
+			line = out
+		}
+		if bytes.Contains(line, []byte("session/new")) {
+			if err := r.mcpReadyGate(line); err != nil {
+				r.rejectSessionNew(line, err)
+				return []byte{}
+			}
+		}
+		if changed == 0 {
 			return nil
 		}
-		return rewriteMCPCommand(line, r.mcpCanonical, eff)
+		return line
 	}
 	// stdout 链：pump -> turn 重试 writer（看改写前的行）-> pathrewrite writer -> 真实 stdout。
 	// 重试 writer 在最外层：扣住/改写 prompt 响应；残行与会话结束时扣住的
