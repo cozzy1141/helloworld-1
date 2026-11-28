@@ -1,9 +1,9 @@
 {
   "meta": {
-    "startedAt": "2026-11-28T06:09:00.038Z",
-    "base": "http://127.0.0.1:36823",
-    "bundle": "assets/wave3-app-BW0wmHNY.js",
-    "url": "http://127.0.0.1:36823/"
+    "startedAt": "2026-11-28T07:45:27.029Z",
+    "base": "http://127.0.0.1:38237",
+    "bundle": "assets/wave3-app-2P5dUjSc.js",
+    "url": "http://127.0.0.1:38237/"
   },
   "checks": [
     {
@@ -183,6 +183,6 @@
     "consoleErrorCount": 0,
     "pageErrorCount": 0,
     "failedRequestCount": 0,
-    "finishedAt": "2026-11-28T06:09:12.365Z"
+    "finishedAt": "2026-11-28T07:46:16.630Z"
   }
 }

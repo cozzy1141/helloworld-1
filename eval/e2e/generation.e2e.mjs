@@ -47,8 +47,9 @@ const results = {
     gateway: GATEWAY,
     provider: PROVIDER,
     model: MODEL,
-    keyId: process.env.OA_SMOKE_KEY_ID || "TEST-wave6-smoke",
-    keyName: process.env.OA_SMOKE_KEY_ID ? "control" : "5",
+    // Numeric key id vs. human-readable name (never the key value itself).
+    keyId: process.env.OA_SMOKE_KEY_ID || "7",
+    keyName: process.env.OA_SMOKE_KEY_NAME || "TEST-wave6-smoke",
     keyIsControl: process.env.OA_SMOKE_KEY_CONTROL === "1",
   },
   checks: [],
@@ -77,9 +78,16 @@ function startServer() {
           const chunks = [];
           for await (const chunk of req) chunks.push(chunk);
           let headerNames = [];
+          let sessionHeader = null;
           try {
             const envelope = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-            headerNames = Object.keys(envelope.headers || {}).map((name) => name.toLowerCase());
+            const lowerHeaders = Object.fromEntries(
+              Object.entries(envelope.headers || {}).map(([name, value]) => [name.toLowerCase(), value]),
+            );
+            headerNames = Object.keys(lowerHeaders);
+            // x-opencode-session is a random session UUID, not a secret. The
+            // key itself is never recorded here (only authorization presence).
+            sessionHeader = lowerHeaders["x-opencode-session"] ?? null;
           } catch {}
           const upstream = await fetch(LIVE_PROXY, {
             method: "POST",
@@ -105,6 +113,7 @@ function startServer() {
             status: upstream.status,
             preview: redact(preview),
             headerNames,
+            sessionHeader,
             authorizationSent: headerNames.includes("authorization"),
           });
           res.end();
@@ -182,23 +191,28 @@ const hasKey = await page.evaluate((key) => {
 }, SETTINGS_KEY);
 check("3.key.injection", "test key injected into localStorage only", hasKey, `present=${hasKey}`);
 
-const sentAt = Date.now();
-await page.locator('textarea[aria-label="Message"]').fill("Reply with OK.");
-await page.locator('textarea[aria-label="Message"]').press("Enter");
-
-let observed = false;
-try {
+async function sendAndObserve(prompt) {
+  await page.locator('textarea[aria-label="Message"]').fill(prompt);
+  await page.locator('textarea[aria-label="Message"]').press("Enter");
+  // Wait for the new turn to render before waiting on its completion flag,
+  // otherwise the previous turn's `true` would satisfy the wait immediately.
   await page.waitForFunction(
-    () => {
-      const el = document.querySelector('[data-testid="generation-metrics"]');
-      return el?.getAttribute("data-generation-observed") === "true";
-    },
-    { timeout: 90000, polling: 200 },
-  );
-  observed = true;
-} catch {
-  observed = false;
+    () => document.querySelector('[data-testid="generation-panel"]')?.getAttribute("data-state") === "streaming",
+    undefined, { timeout: 10000, polling: 50 },
+  ).catch(() => {});
+  try {
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="generation-metrics"]')?.getAttribute("data-generation-observed") === "true",
+      undefined, { timeout: 90000, polling: 200 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
+
+const sentAt = Date.now();
+const observed = await sendAndObserve("Reply with OK.");
 const wallMs = Date.now() - sentAt;
 const metrics = await page.locator('[data-testid="generation-metrics"]').evaluate((el) => ({
   observed: el.getAttribute("data-generation-observed"),
@@ -222,6 +236,36 @@ check("6.usage", "usage/cost recorded from models.dev snapshot", /cost=\$/.test(
 check("7.noPageError", "no uncaught page errors", results.pageErrors.length === 0, `pageErrors=${results.pageErrors.length}`);
 check("8.noFailedReq", "no failed browser requests", results.failedRequests.length === 0, `failedRequests=${results.failedRequests.length}`);
 
+// Second turn in the SAME browser session: every proxied request must reuse
+// the same x-opencode-session UUID generated when the session was created.
+const proxyCountBeforeSecond = results.proxy.length;
+const secondObserved = await sendAndObserve("Reply with OK again.");
+const secondStatus = await page.locator('[data-testid="generation-status"]').textContent().catch(() => "");
+const secondStream = await page.locator('[data-testid="generation-stream"]').textContent().catch(() => "");
+results.meta.secondTurn = {
+  observed: secondObserved,
+  status: redact((secondStatus || "").trim()),
+  responsePreview100: redact((secondStream || "").trim().slice(0, 100)),
+  proxyRequestsAdded: results.proxy.length - proxyCountBeforeSecond,
+};
+
+const sessionValues = results.proxy.map((entry) => entry.sessionHeader).filter((value) => typeof value === "string" && value);
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const allUuid = sessionValues.length > 0 && sessionValues.every((value) => uuid.test(value));
+const allStable = sessionValues.length >= 2 && sessionValues.every((value) => value === sessionValues[0]);
+results.meta.opencodeSession = {
+  header: "x-opencode-session",
+  proxyRequestCount: results.proxy.length,
+  observedHeaderValues: [...new Set(sessionValues)],
+  sameValueWithinSession: allStable,
+  allValuesAreUuid: allUuid,
+};
+check("9.sessionHeader", "proxy requests carry x-opencode-session as a UUID", allUuid,
+  `requests=${results.proxy.length} values=${JSON.stringify(results.meta.opencodeSession.observedHeaderValues)}`);
+check("10.sessionStable", "same session UUID across multiple requests in one session", allStable,
+  `values=${JSON.stringify(results.meta.opencodeSession.observedHeaderValues)}`);
+
+await page.waitForTimeout(300);
 await page.screenshot({ path: join(EVID, "generation.png"), fullPage: true }).catch(() => {});
 writeFileSync(join(EVID, "results.json"), JSON.stringify(results, null, 2) + "\n");
 await browser.close();
