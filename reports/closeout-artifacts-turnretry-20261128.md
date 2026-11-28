@@ -33,7 +33,7 @@
 | 场景 | 预期 | 结果 |
 |---|---|---|
 | F2-504-THEN-OK（attempt 1） | 504→SCHEDULED code:504，延迟=确定性值，注入后成功、OUTCOME saved | **部分通过**：SCHEDULED `delay=1.68s rule=code:504`，与 FNV 预测 `1.680s`（nominal 2s×84%）**精确一致**；INJECT 已发；DONE marker 已进 transcript。但 stub 首版用 spaced JSON，`TURN-RETRY-ID-REWRITE-MISS`，重试响应未改回原 id，codeg 侧无 turn_end（见下）。已修 stub 为 compact JSON 并重推，批处理重跑。 |
-| F2-504-THEN-OK（attempt 1 重跑） | 同上 + OUTCOME saved + turn_end | 待批处理 |
+| F2-504-THEN-OK（attempt 1 重跑） | 同上 + OUTCOME saved + turn_end | **通过（2026-11-28 20:03–20:04 CST）**：会话 `stub-067df0d2`（conv 953，trace `75cf5c5c`）。SCHEDULED `delay=2.16s` 与 FNV 预测 `2.160s`（nominal 2s×108%）**精确一致**；INJECT 后 OUTCOME `saved attempts=1/3`；transcript：504 chunk → DONE marker chunk → `turn_end stopReason=end_turn durationMs=2632`，codeg 侧一次正常 turn。 |
 | F2-504-ALWAYS | 3 次重试延迟 1.68s/4.64s/5.35s 量级（按 session 定），第 4 次失败后 OUTCOME exhausted | 待批处理 |
 | F2-401 / F2-403 | SKIP rule=non-retryable:401/403，无注入 | 待批处理 |
 | F2-CTX-VETO | SKIP rule=veto:context-window（否决优先于 504） | 待批处理 |
