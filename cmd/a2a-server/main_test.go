@@ -1,9 +1,14 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	bridgea2a "github.com/stickland1101/bridge/internal/a2a"
+	"github.com/stickland1101/bridge/internal/a2aserver"
 )
 
 func TestOpenStoresEmptyMeansUnconfigured(t *testing.T) {
@@ -115,5 +120,54 @@ func TestResolveSigningKeyBothSetErrors(t *testing.T) {
 	}
 	if _, err := resolveSigningKey("inline-key", path); err == nil {
 		t.Error("resolveSigningKey(inline+file) = nil error, want error")
+	}
+}
+
+func TestWorkspaceResolverUsesStoredBinding(t *testing.T) {
+	ctx := context.Background()
+	tasks, err := bridgea2a.NewFileTaskStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewFileTaskStore: %v", err)
+	}
+	task := &a2a.Task{
+		ID:        "task-1",
+		ContextID: "ctx-1",
+		Status:    a2a.TaskStatus{State: a2a.TaskStateWorking},
+	}
+	if _, err := tasks.Create(ctx, task); err != nil {
+		t.Fatalf("Create task: %v", err)
+	}
+	sessions := a2aserver.NewInMemorySessionStore()
+	if err := sessions.Put(ctx, a2aserver.SessionBinding{
+		ContextID: "ctx-1", SessionID: "sess-1", Cwd: "/work/project", Backend: "claude",
+	}); err != nil {
+		t.Fatalf("Put binding: %v", err)
+	}
+
+	resolve := workspaceResolver(tasks, sessions, "/fallback")
+	ws, err := resolve(ctx, "task-1")
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if ws.Root != "/work/project" || ws.Backend != "claude" {
+		t.Errorf("workspace = %+v, want root /work/project backend claude", ws)
+	}
+}
+
+func TestWorkspaceResolverFallsBackToCwd(t *testing.T) {
+	resolve := workspaceResolver(nil, a2aserver.NewInMemorySessionStore(), "/work/fallback")
+	ws, err := resolve(context.Background(), "unknown-task")
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if ws.Root != "/work/fallback" {
+		t.Errorf("workspace root = %q, want /work/fallback", ws.Root)
+	}
+}
+
+func TestWorkspaceResolverErrorsWithoutWorkspace(t *testing.T) {
+	resolve := workspaceResolver(nil, a2aserver.NewInMemorySessionStore(), "")
+	if _, err := resolve(context.Background(), "task-x"); err == nil {
+		t.Error("resolve without binding or cwd = nil error, want error")
 	}
 }

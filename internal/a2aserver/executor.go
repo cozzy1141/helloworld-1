@@ -340,7 +340,10 @@ func (e *Executor) snapshot(ctx context.Context, taskID a2a.TaskID, reason Snaps
 	if e.cfg.Snapshotter == nil {
 		return
 	}
-	_ = e.cfg.Snapshotter.Snapshot(ctx, taskID, reason)
+	// The client can receive the terminal/input_required event and cancel the
+	// request context while the snapshot is still running; the snapshot must
+	// outlive the request or the paused/final tree is lost.
+	_ = e.cfg.Snapshotter.Snapshot(context.WithoutCancel(ctx), taskID, reason)
 }
 
 func agentMessage(execCtx a2a.TaskInfoProvider, text string) *a2a.Message {
