@@ -44,7 +44,7 @@ test("wave3 shell mounts Composer/SessionTree/TaskPanel/Approval/DiffPreview/Cro
   assert.ok(html.includes("Cron schedules"), "CronPanel (Wave 2) not mounted");
   assert.ok(html.includes("Wave 3 App 外壳已挂载"), "session entry not projected into tree");
   assert.ok(html.includes("data-testid=\"tree-leaf\""), "active leaf not marked");
-  assert.ok(html.includes("预览构建"), "index.html not-switched banner missing");
+  assert.ok(html.includes("首页已切换至新 bundle"), "switched banner missing");
 
   services.ticker.stop();
 });

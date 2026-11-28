@@ -174,6 +174,9 @@ let navStatus = 0;
 try {
   const resp = await page.goto(`${base}/`, { waitUntil: "networkidle", timeout: 30000 });
   navStatus = resp ? resp.status() : 0;
+  // Generation panel lives in the right panel (WorkBuddy layout): open it first.
+  await page.locator('[data-testid="right-toggle"]').click().catch(() => {});
+  await page.waitForTimeout(300);
   await page.waitForSelector('[data-testid="generation-panel"]', { timeout: 15000 });
 } catch (error) {
   results.pageErrors.push("navigation: " + redact(error && error.message ? error.message : error));

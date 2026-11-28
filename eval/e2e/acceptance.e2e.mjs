@@ -216,7 +216,7 @@ check("2.mount", "React root rendered inside #app (non-blank)", mounted && appHT
 const headerText = await page.locator('[data-testid="wave3-app"] h1').textContent().catch(() => "");
 check("2.header", "Wave3 app header visible", /Wave 3 App shell/i.test(headerText || ""), `h1="${(headerText || "").trim()}"`);
 const banner = await page.locator('[data-testid="wave3-banner"]').textContent().catch(() => "");
-check("2.banner", "preview banner present", /public\/index\.html/.test(banner || ""), `banner="${(banner || "").trim()}"`);
+check("2.banner", "switched banner present", /首页已切换至新 bundle/.test(banner || ""), `banner="${(banner || "").trim()}"`);
 
 // 1) uncaught exceptions / resource failures
 check("1.noPageError", "no uncaught page errors", results.pageErrors.length === 0, `pageErrors=${results.pageErrors.length}`);
@@ -426,6 +426,9 @@ const modelSelect = modelPage ? modelPage.locator('[data-testid="model-select"]'
 let modelUiReady = false;
 if (modelPage) {
   try {
+    // Generation settings live in the right panel (WorkBuddy layout): open it first.
+    await modelPage.locator('[data-testid="right-toggle"]').click().catch(() => {});
+    await modelPage.waitForTimeout(300);
     await modelPage.waitForSelector('[data-testid="model-select"]', { timeout: 15000 });
     modelUiReady = (await modelSelect.count()) === 1;
   } catch { modelUiReady = false; }
@@ -545,6 +548,9 @@ if (!MODEL_BUNDLE || !SMOKE.key) {
   try {
     const resp = await genPage.goto(`${base}/generation-preview`, { waitUntil: "networkidle", timeout: 30000 });
     genNav = resp ? resp.status() : 0;
+    // Generation panel lives in the right panel (WorkBuddy layout): open it first.
+    await genPage.locator('[data-testid="right-toggle"]').click().catch(() => {});
+    await genPage.waitForTimeout(300);
     await genPage.waitForSelector('[data-testid="generation-panel"]', { timeout: 15000 });
   } catch (error) {
     results.pageErrors.push("generation-preview navigation: " + redact(error && error.message ? error.message : error));
