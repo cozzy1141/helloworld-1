@@ -638,9 +638,13 @@ if (!MODEL_BUNDLE || !SMOKE.key) {
     const inN = genUsage ? Number(genUsage[1]) : -1;
     const outN = genUsage ? Number(genUsage[2]) : -1;
     const costN = genUsage ? Number(genUsage[3]) : -1;
+    // costN is parsed from the UI's toFixed(6) display string while storeCost
+    // is full precision: display rounding alone can differ by up to 5e-7,
+    // so 1e-6 is the correct bound (in/out integer equality still guards
+    // real mismatches).
     const storeMatches = state.storeModel === GEN_MODEL &&
       Number(state.storeIn) === inN && Number(state.storeOut) === outN &&
-      Math.abs(Number(state.storeCost) - costN) < 1e-9;
+      Math.abs(Number(state.storeCost) - costN) < 1e-6;
     check(GEN_IDS[1], GEN_DESC[GEN_IDS[1]],
       inN > 0 && outN > 0 && costN >= 0 && storeMatches,
       `message_end usage in=${inN} out=${outN} cost=${costN}; ledger ${state.storeModel} in=${state.storeIn} out=${state.storeOut} cost=${state.storeCost}`);
