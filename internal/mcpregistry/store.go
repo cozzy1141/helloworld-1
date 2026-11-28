@@ -1,6 +1,7 @@
 package mcpregistry
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -91,6 +92,11 @@ func (s *FileStore) Load() ([]Record, error) {
 
 // Save 原子写入：先写同目录临时文件再 rename，避免半截文件。
 // 输出顺序按 (serverId, toolName) 排序，保证文件内容可复现。
+//
+// 这里不用 json.MarshalIndent：encoding/json 会对 json.RawMessage 重新
+// 缩进/压缩，破坏 inputSchema 的原始字节。改为手工拼接数组，schema 原文
+// 直接嵌入；Load 用 json.Unmarshal 读回时 RawMessage 拿到的是文件里的
+// 原始字节，因此“保存→重载”字节级一致。
 func (s *FileStore) Save(records []Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -106,11 +112,21 @@ func (s *FileStore) Save(records []Record) error {
 		return sorted[i].ToolName < sorted[j].ToolName
 	})
 
-	data, err := json.MarshalIndent(sorted, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal records: %w", err)
+	var buf bytes.Buffer
+	buf.WriteString("[\n")
+	for i, rec := range sorted {
+		obj, err := marshalRecord(rec)
+		if err != nil {
+			return err
+		}
+		buf.Write(obj)
+		if i < len(sorted)-1 {
+			buf.WriteString(",\n")
+		} else {
+			buf.WriteByte('\n')
+		}
 	}
-	data = append(data, '\n')
+	buf.WriteString("]\n")
 
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -125,7 +141,7 @@ func (s *FileStore) Save(records []Record) error {
 		// rename 成功后 tmpName 已不存在，Remove 会返回 ENOENT，可忽略。
 		_ = os.Remove(tmpName)
 	}()
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
 		tmp.Close()
 		return fmt.Errorf("write temp file: %w", err)
 	}
@@ -140,4 +156,50 @@ func (s *FileStore) Save(records []Record) error {
 		return fmt.Errorf("rename temp file to %s: %w", s.path, err)
 	}
 	return nil
+}
+
+// marshalRecord 手工序列化一条记录，inputSchema 原字节直接拼接。
+func marshalRecord(rec Record) ([]byte, error) {
+	if len(rec.InputSchema) == 0 || !json.Valid(rec.InputSchema) {
+		return nil, fmt.Errorf("mcpregistry: record %q from %q has invalid inputSchema", rec.ToolName, rec.ServerID)
+	}
+	var buf bytes.Buffer
+	buf.WriteString(`{"toolName":`)
+	name, err := json.Marshal(rec.ToolName)
+	if err != nil {
+		return nil, err
+	}
+	buf.Write(name)
+	buf.WriteString(`,"inputSchema":`)
+	buf.Write(rec.InputSchema)
+	buf.WriteString(`,"serverId":`)
+	id, err := json.Marshal(rec.ServerID)
+	if err != nil {
+		return nil, err
+	}
+	buf.Write(id)
+	if len(rec.BackendAllowList) > 0 {
+		buf.WriteString(`,"backendAllowList":`)
+		list, err := json.Marshal(rec.BackendAllowList)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(list)
+	}
+	if len(rec.RuntimeAllowList) > 0 {
+		buf.WriteString(`,"runtimeAllowList":`)
+		list, err := json.Marshal(rec.RuntimeAllowList)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(list)
+	}
+	buf.WriteString(`,"version":`)
+	ver, err := json.Marshal(rec.Version)
+	if err != nil {
+		return nil, err
+	}
+	buf.Write(ver)
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
 }
