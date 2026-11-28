@@ -14,7 +14,7 @@
 （不 mock 被测函数，走真实 `ng()` / `da()` / `Nn()` / `__piWarmup()`）：
 
   S1-S10 静态锚点：__piWarmWin/__piWarmGen/__piWarmInvalidate、phaseRef、softTimeout、
-         /sandbox 阶段上报（src/index.js）、index.html 引用新产物
+         /sandbox 阶段上报（src/index.js）、index.html 引用的 live 入口文件在位（旧 bundle 已下线）
   B1-B3  基线负对照：kill 后 state 仍 ready / 重试不发 pi-warmup + 冷启动 / 旧 iframe
          的预热结果覆盖新 iframe
   E1     kill 后 state=idle，重试重新 pi-warmup 并复用运行时（无冷启动）
@@ -282,10 +282,14 @@ function makeSandbox(jsPath, host) {
   }
   if (INDEX_HTML) {
     const html = fs.readFileSync(INDEX_HTML, 'utf8');
-    const cur = (html.match(/assets\/(index-[0-9a-f]+\.js)/) || [])[1];
-    check('S10 index.html 引用本次新产物',
-      'assets/' + cur === 'assets/' + require('path').basename(NEW_JS),
-      'html=' + cur + ' new=' + require('path').basename(NEW_JS));
+    // 2026-11-28 live 已切到 wave3-app bundle，被测的旧 bundle 不再是 live 入口：
+    // S10 不再断言“本次新产物是 live 入口”，改为断言 live 入口文件在位（页面不挂）
+    // 且被测 bundle 仍随 public/assets 部署（回测对象还在）。
+    const live = (html.match(/<script type="module"[^>]*src="\/assets\/([^"]+\.js)"/) || [])[1];
+    const liveOk = !!live && fs.existsSync(require('path').join('public', 'assets', live));
+    check('S10 index.html 引用的 live 入口文件在位（旧 bundle 已下线）',
+      liveOk && fs.existsSync(NEW_JS),
+      'live=' + live + ' tested=' + require('path').basename(NEW_JS));
   }
 
   // ── 基线负对照 ────────────────────────────────────────────────────────
