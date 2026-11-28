@@ -67,6 +67,11 @@ export interface Wave3AppOptions {
   mcpReadOnlyMode?: boolean;
   mcpAllowWriteTools?: string[];
   budgetLimits?: ConstructorParameters<typeof Budget>[0];
+  /**
+   * Stored per-session id to reuse on restore (from the session JSONL header).
+   * Omitted for a brand-new session, which generates a fresh UUID.
+   */
+  opencodeSessionId?: string;
 }
 
 export interface Wave3Services {
@@ -101,10 +106,11 @@ const userMessage = (text: string): AgentMessage =>
   ({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }) as AgentMessage;
 
 export async function createWave3Services(options: Wave3AppOptions = {}): Promise<Wave3Services> {
-  // Generated once at session creation. The SessionManager header is the JSONL
-  // persistence channel for session metadata (toJsonl/fromJsonl round-trip), so
-  // a restored session keeps its id and a new session gets a new one.
-  const opencodeSessionId = globalThis.crypto.randomUUID();
+  // One stable id per session, sent as x-opencode-session. The SessionManager
+  // header is the JSONL persistence channel for session metadata
+  // (toJsonl/fromJsonl round-trip): a restored session reuses its stored id,
+  // a new session generates a fresh UUID.
+  const opencodeSessionId = options.opencodeSessionId ?? globalThis.crypto.randomUUID();
   const manager = SessionManager.inMemory({
     systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     header: { opencodeSessionId },
