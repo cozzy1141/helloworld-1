@@ -48,6 +48,11 @@ ROLE_POOL = "pool"
 #: “任一后端因 load 被拒新会话”的连续 tick 数（固定 2，不做成配置）。
 POOL_REJECT_TICKS = 2
 
+#: pool 租约 TTL（秒）；expires_at - TTL 即建租约时间。
+POOL_LEASE_TTL_S = 11 * 3600
+#: 新建池成员的最短寿命：躲过 scale_in_minutes(10min) 的“出生即低负载”窗口。
+POOL_MIN_AGE_S = 30 * 60
+
 
 # ── 账号用量与预算 ──────────────────────────────────────────────────────────
 
@@ -294,7 +299,13 @@ def _pool_rejected(entry: Any) -> bool:
 
 
 def _pool_low_enough(entry: Any, cfg: RotationConfig, now: float) -> bool:
-    """缩容的单后端条件：每核 load 低、持续够久、会话数低于上限一半。"""
+    """缩容的单后端条件：低负载、持续够久、会话少、且没有活连接。
+
+    连接数读不到也按“不知道有没有连接”保守不缩（不猜 0）。
+    """
+    connections = _entry_number(entry, "connections")
+    if connections is None or connections != 0:
+        return False
     ratio = load_per_cpu(entry)
     if ratio is None or ratio >= cfg.pool.scale_in_load_per_cpu:
         return False
@@ -687,18 +698,61 @@ def _pool_drain_actions(
     return actions
 
 
+def _pool_globally_hot(
+    active: LeaseView | None,
+    pool: list[LeaseView],
+    backend_load: dict[str, dict[str, Any]],
+    cfg: RotationConfig,
+) -> bool:
+    """全局门：active 或任一在池后端还热/在拒接时，一律不缩容。
+
+    与扩容的 OR 门对称——热就扩，热就不缩。只看后端快照证据（连续 tick
+    超阈值或连续拒接），读不到时返回 False（未知不算热证据）。
+    """
+    names = [active.name] if active is not None and active.name else []
+    names += [lease.name for lease in pool]
+    return any(
+        _pool_hot(backend_load.get(name), cfg) or _pool_rejected(backend_load.get(name))
+        for name in names
+    )
+
+
+def _pool_age_s(lease: LeaseView, now: float) -> float | None:
+    """由 expires_at 反推建租约时间（TTL 11h）后的年龄；推不出返回 None。"""
+    if lease.expires_at is None:
+        return None
+    expires = float(lease.expires_at)
+    if not math.isfinite(expires):
+        return None
+    return now - (expires - POOL_LEASE_TTL_S)
+
+
 def _pool_scale_in(
     now: float,
     cfg: RotationConfig,
+    active: LeaseView | None,
     pool: list[LeaseView],
     backend_load: dict[str, dict[str, Any]],
 ) -> MarkDraining | None:
     """全部 pool 后端持续低负载且会话数低于上限一半 → 挑最闲的成员 drain。
 
+    三条守门（全部满足才缩）：
+    1. 全局不热（active 与所有在池后端都不 hot / rejected）；
+    2. 成员寿命 >= 30 分钟（expires_at - 11h 反推，推算不到就不缩）；
+    3. 候选没有活连接（connections == 0，未知也不缩）。
+
     同一时间只允许一个 pool 成员处于 draining/stopping，避免连续缩容把池
     抽空；active 不在候选里，所以轮转主链路不受影响。
     """
-    candidates = [lease for lease in pool if lease.status == ACTIVE and not lease.draining]
+    if _pool_globally_hot(active, pool, backend_load, cfg):
+        return None
+    candidates: list[LeaseView] = []
+    for lease in pool:
+        if lease.status != ACTIVE or lease.draining:
+            continue
+        age = _pool_age_s(lease, now)
+        if age is not None and age >= POOL_MIN_AGE_S:
+            candidates.append(lease)
     if not candidates:
         return None
     # 已有成员在退出：先等它走完，本轮不再挑第二个。
@@ -796,7 +850,7 @@ def _apply_pool(
         out.reason = "pool yield to rotation lead"
         return
 
-    draining = _pool_scale_in(now, cfg, pool, backend_load)
+    draining = _pool_scale_in(now, cfg, out.active, pool, backend_load)
     if draining is not None:
         out.actions.append(draining)
         out.reason = "pool scale in"

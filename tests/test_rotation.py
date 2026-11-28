@@ -556,6 +556,8 @@ def load_entry(
 
 def pool_lease(lid: str, account: str, name: str, **kw) -> rot.LeaseView:
     kw.setdefault("status", rot.ACTIVE)
+    # 默认“老成员”（expires_at - 11h 反推已活 1 小时）；新成员用例显式覆盖。
+    kw.setdefault("expires_at", NOW + 36000)
     return lease(lid, account, name, role=rot.ROLE_POOL, **kw)
 
 
@@ -816,10 +818,20 @@ class PoolPlanTest(unittest.TestCase):
             leases,
             backend_load={
                 "colab-b": load_entry(
-                    load1=0.5, cpu=1, sessions=1, max_sessions=8, low_since=low_since
+                    load1=0.5,
+                    cpu=1,
+                    sessions=1,
+                    max_sessions=8,
+                    low_since=low_since,
+                    connections=0,
                 ),
                 "colab-c": load_entry(
-                    load1=1.2, cpu=1, sessions=2, max_sessions=8, low_since=low_since
+                    load1=1.2,
+                    cpu=1,
+                    sessions=2,
+                    max_sessions=8,
+                    low_since=low_since,
+                    connections=0,
                 ),
             },
         )
@@ -837,7 +849,12 @@ class PoolPlanTest(unittest.TestCase):
             leases,
             backend_load={
                 "colab-b": load_entry(
-                    load1=0.5, cpu=1, sessions=1, max_sessions=8, low_since=NOW - 5 * 60
+                    load1=0.5,
+                    cpu=1,
+                    sessions=1,
+                    max_sessions=8,
+                    low_since=NOW - 5 * 60,
+                    connections=0,
                 )
             },
         )
@@ -852,11 +869,131 @@ class PoolPlanTest(unittest.TestCase):
             leases,
             backend_load={
                 "colab-b": load_entry(
-                    load1=0.5, cpu=1, sessions=4, max_sessions=8, low_since=NOW - 11 * 60
+                    load1=0.5,
+                    cpu=1,
+                    sessions=4,
+                    max_sessions=8,
+                    low_since=NOW - 11 * 60,
+                    connections=0,
                 )
             },
         )
         self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+
+    def test_scale_in_skips_member_younger_than_30_minutes(self):
+        # 06:36 建、06:47 停的那类租约：10 分钟低负载窗口刚到，寿命只有 10 分钟。
+        leases = [
+            self._active(),
+            pool_lease(
+                "L2", "b", "colab-b", expires_at=NOW - 600 + rot.POOL_LEASE_TTL_S
+            ),
+        ]
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(
+                    load1=0.5,
+                    cpu=1,
+                    sessions=1,
+                    max_sessions=8,
+                    low_since=NOW - 600,
+                    connections=0,
+                )
+            },
+        )
+        self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+
+    def test_scale_in_skips_unknown_age(self):
+        # expires_at 推算不到寿命时按未知、保守不缩，绝不猜。
+        leases = [self._active(), pool_lease("L2", "b", "colab-b", expires_at=None)]
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(
+                    load1=0.5,
+                    cpu=1,
+                    sessions=1,
+                    max_sessions=8,
+                    low_since=NOW - 900,
+                    connections=0,
+                )
+            },
+        )
+        self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+
+    def test_scale_in_blocked_while_active_hot(self):
+        leases = [self._active(), pool_lease("L2", "b", "colab-b")]
+        low_member = load_entry(
+            load1=0.5, cpu=1, sessions=1, max_sessions=8, low_since=NOW - 900, connections=0
+        )
+        for active_entry in (
+            load_entry(load1=9, cpu=1, hot_ticks=3, reject_ticks=0),
+            load_entry(load1=1, cpu=1, hot_ticks=0, reject_ticks=2),
+        ):
+            p = rot.plan(
+                NOW,
+                cfg_pool(pool={"scale_out_load_per_cpu": 7.5}),
+                [acc("a", "colab-a"), acc("b", "colab-b")],
+                leases,
+                backend_load={"colab-a": active_entry, "colab-b": low_member},
+            )
+            self.assertFalse(
+                any(isinstance(a, rot.MarkDraining) for a in p.actions),
+                f"active hot/rejecting must block scale-in: {active_entry}",
+            )
+
+    def test_scale_in_skips_member_with_live_connections(self):
+        leases = [self._active(), pool_lease("L2", "b", "colab-b")]
+        p = rot.plan(
+            NOW,
+            cfg_pool(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(
+                    load1=0.5,
+                    cpu=1,
+                    sessions=1,
+                    max_sessions=8,
+                    low_since=NOW - 900,
+                    connections=2,
+                )
+            },
+        )
+        self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+
+    def test_scale_in_allows_old_idle_member_when_everything_cool(self):
+        # 回归：全局都凉 < 1.5/核 超过 10 分钟、成员超 30 分钟寿命、无连接、
+        # 会话数低于上限一半 → 正常 drain 一个成员。
+        leases = [
+            self._active(),
+            pool_lease("L2", "b", "colab-b", expires_at=NOW - 3600 + rot.POOL_LEASE_TTL_S),
+        ]
+        p = rot.plan(
+            NOW,
+            cfg_pool(pool={"scale_out_load_per_cpu": 7.5}),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            leases,
+            backend_load={
+                "colab-a": load_entry(load1=1.0, cpu=1, hot_ticks=3, reject_ticks=0),
+                "colab-b": load_entry(
+                    load1=0.5,
+                    cpu=1,
+                    sessions=1,
+                    max_sessions=8,
+                    low_since=NOW - 11 * 60,
+                    connections=0,
+                ),
+            },
+        )
+        self.assertEqual(p.reason, "pool scale in")
+        self.assertEqual([a.lease_id for a in p.actions if isinstance(a, rot.MarkDraining)], ["L2"])
 
     def test_scale_in_waits_for_existing_drain(self):
         leases = [
@@ -886,7 +1023,12 @@ class PoolPlanTest(unittest.TestCase):
                     connections=2,
                 ),
                 "colab-c": load_entry(
-                    load1=0.5, cpu=1, sessions=0, max_sessions=8, low_since=low_since
+                    load1=0.5,
+                    cpu=1,
+                    sessions=0,
+                    max_sessions=8,
+                    low_since=low_since,
+                    connections=0,
                 ),
             },
         )
