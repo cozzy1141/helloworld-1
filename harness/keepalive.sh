@@ -61,6 +61,9 @@ LEASE_FILE=${LEASE_FILE/#\~/$HOME}
 # docker start 拉起来；刚拉起来的容器给它机会，别立刻在宿主起副本抢端口
 # （2026-11-28 教训：容器 crash-loop 时看门狗在宿主拉起 admin 占住 8790，
 # 之后容器再也绑不上，只能人工 kill 宿主进程才能交还）。
+# 待办（2026-11-28）：容器持续 crash-loop 时，宿主兜底 admin 会一直占住
+# 8790，容器无法自行交还。自动交还有来回抖动风险，本次未做；部署时按
+# “先 kill 宿主 admin 再重建容器”的顺序手动交还。
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8790/api/session 2>/dev/null || true)
 if [ "$code" != 200 ]; then
   ADMIN_PID=$(pgrep -f "[h]arness admin --host 127.0.0.1 --port 8790" | head -1)
