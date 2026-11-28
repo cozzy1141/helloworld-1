@@ -6,7 +6,7 @@
 // agent's own edits instead (see eval/runner.mjs --mode patch).
 //
 // Tier A: fixes for the 10 synthetic bugs.
-// Tier B: implementations for the 20 JS exercises.
+// Tier B: implementations for the 40 JS exercises (20 baseline + 20 Wave 7).
 //
 // LICENSE: authored for this repo (no third-party code).
 
@@ -167,6 +167,103 @@ export function lcm(a, b) {
 `,
   B20: `export function sumTo(n) {
   return (n * (n + 1)) / 2;
+}
+`,
+
+  // ----- Tier B Wave 7: string / array / regex / async / error-handling -----
+  B21: `export function padLeft(s, n, ch) {
+  return s.padStart(n, ch || ' ');
+}
+`,
+  B22: `export function countChars(s, ch) {
+  let count = 0;
+  for (const c of s) if (c === ch) count++;
+  return count;
+}
+`,
+  B23: `export function collapseSpaces(s) {
+  return s.trim().replace(/\\s+/g, ' ');
+}
+`,
+  B24: `export function containsIgnoreCase(s, part) {
+  return s.toLowerCase().includes(part.toLowerCase());
+}
+`,
+  B25: `export function sumEven(xs) {
+  return xs.filter((x) => x % 2 === 0).reduce((a, b) => a + b, 0);
+}
+`,
+  B26: `export function tail(xs) {
+  return xs.slice(1);
+}
+`,
+  B27: `export function zip(a, b) {
+  return a.map((x, i) => [x, b[i]]);
+}
+`,
+  B28: `export function partition(xs, predicate) {
+  const yes = [];
+  const no = [];
+  for (const x of xs) (predicate(x) ? yes : no).push(x);
+  return [yes, no];
+}
+`,
+  B29: `export function extractDigits(s) {
+  const m = s.match(/\\d+/g);
+  return m ? m.join('') : '';
+}
+`,
+  B30: `export function isEmailLike(s) {
+  return /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(s);
+}
+`,
+  B31: `export function stripTags(s) {
+  return s.replace(/<[^>]*>/g, '');
+}
+`,
+  B32: `export function matchWords(s) {
+  const m = s.toLowerCase().match(/[a-z]+/g);
+  return m ? m : [];
+}
+`,
+  B33: `async function addSelf(x) { return x + x; }
+export async function asyncDouble(x) {
+  return await addSelf(x);
+}
+`,
+  B34: `export async function resolveAll(xs) {
+  return await Promise.all(xs.map(async (x) => x * 2));
+}
+`,
+  B35: `export async function withDelay(value, ms) {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+  return value;
+}
+`,
+  B36: `export async function firstResolved(promises) {
+  return await Promise.race(promises);
+}
+`,
+  B37: `export function safeParseInt(s) {
+  const n = Number.parseInt(s, 10);
+  return Number.isNaN(n) ? null : n;
+}
+`,
+  B38: `export function throwIfNegative(n) {
+  if (n < 0) throw new RangeError('negative not allowed');
+  return n;
+}
+`,
+  B39: `export async function safeCall(fn, fallback) {
+  try {
+    return await fn();
+  } catch {
+    return fallback;
+  }
+}
+`,
+  B40: `export function normalizeError(err) {
+  return err instanceof Error ? err.message : String(err);
 }
 `,
 };

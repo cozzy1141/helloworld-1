@@ -139,6 +139,10 @@ export interface LedgerSnapshot {
   total: Usage;
   turnCount: number;
   condenserCount: number;
+  /** Model currently selected in the app (`provider/modelId`), for per-model spend. */
+  activeModel: string;
+  /** Ledger spend attributed to `activeModel` only; no fabricated usage. */
+  activeModelUsage: Usage;
 }
 
 export function turnUsageId(turnId: string): string {
@@ -164,6 +168,22 @@ function sum(entries: LedgerEntry[]): Usage {
  */
 export class UsageLedger {
   private readonly entries = new Map<string, LedgerEntry>();
+  private activeModelRef: { provider: string; modelId: string } | undefined;
+
+  /** Switch the model this usage store reports on; does not invent entries. */
+  setActiveModel(provider: string, modelId: string): LedgerSnapshot {
+    this.activeModelRef = { provider, modelId };
+    return this.snapshot();
+  }
+
+  /** Real recorded spend for one provider/model pair (turns + condensers). */
+  usageForModel(provider: string, modelId: string): Usage {
+    return sum(
+      [...this.entries.values()].filter(
+        (entry) => entry.provider === provider && entry.model === modelId,
+      ),
+    );
+  }
 
   record(entry: LedgerEntry): void {
     this.entries.set(entry.usageId, { ...entry, at: entry.at ?? Date.now() });
@@ -240,12 +260,15 @@ export class UsageLedger {
   }
 
   snapshot(): LedgerSnapshot {
+    const active = this.activeModelRef;
     return {
       turns: this.turns(),
       condensers: this.condensers(),
       total: this.total(),
       turnCount: this.turns().length,
       condenserCount: this.condensers().length,
+      activeModel: active ? `${active.provider}/${active.modelId}` : "",
+      activeModelUsage: active ? this.usageForModel(active.provider, active.modelId) : EMPTY_USAGE,
     };
   }
 
