@@ -24,5 +24,8 @@
 //   - Snapshots happen at three points: INPUT_REQUIRED, task completion and
 //     periodically for long tasks. Snapshotter/SnapshotReason express the hook;
 //     the ACP main loop is responsible for calling it (this package does not
-//     modify cmd/acp-remote).
+//     modify cmd/acp-remote). WorkspaceSnapshotter is the reference
+//     implementation: it walks the resolved workspace, stores every file and the
+//     manifest object in the FileStore, and writes an idempotent index record
+//     keyed by (taskID, reason).
 package a2a

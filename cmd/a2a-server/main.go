@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	bridgea2a "github.com/stickland1101/bridge/internal/a2a"
 	"github.com/stickland1101/bridge/internal/a2aserver"
@@ -100,6 +101,32 @@ func openStores(taskDir, fileDir, signingKey, fileBaseURL string) (taskstore.Sto
 	return ts, fs, nil
 }
 
+// workspaceResolver maps a task to the workspace it ran in. The Snapshotter
+// contract carries only a task ID, so the mapping is assembled here:
+//
+//	taskID -> TaskStore.Get -> Task.ContextID -> SessionStore.Get -> Cwd
+//
+// The executor stores the binding with the process -cwd (ExecutorConfig.Cwd),
+// so a single-cwd runtime resolves trivially; the chain keeps working if a
+// future SessionStore is per-context. A missing record or binding falls back to
+// the process -cwd. With neither available the resolver fails rather than
+// guessing a directory.
+func workspaceResolver(tasks taskstore.Store, sessions a2aserver.SessionStore, fallbackCwd string) bridgea2a.WorkspaceResolver {
+	return func(ctx context.Context, taskID a2a.TaskID) (bridgea2a.Workspace, error) {
+		if tasks != nil {
+			if stored, err := tasks.Get(ctx, taskID); err == nil && stored != nil && stored.Task != nil {
+				if b, ok, err := sessions.Get(ctx, stored.Task.ContextID); err == nil && ok && b.Cwd != "" {
+					return bridgea2a.Workspace{Root: b.Cwd, Backend: b.Backend}, nil
+				}
+			}
+		}
+		if fallbackCwd != "" {
+			return bridgea2a.Workspace{Root: fallbackCwd}, nil
+		}
+		return bridgea2a.Workspace{}, fmt.Errorf("a2a-server: no workspace for task %s (no stored binding and -cwd is empty)", taskID)
+	}
+}
+
 func main() {
 	var (
 		addr             = flag.String("addr", ":8080", "listen address")
@@ -173,11 +200,32 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+
+	// Snapshots need both a FileStore (artifact bytes) and a workspace. The
+	// session store is shared with the executor so the resolver can read the
+	// binding the executor writes; without a FileStore snapshots stay disabled.
+	sessions := a2aserver.NewInMemorySessionStore()
+	var snapshotter a2aserver.Snapshotter
+	if fileStore != nil && *cwd != "" {
+		snap, err := bridgea2a.NewWorkspaceSnapshotter(bridgea2a.WorkspaceSnapshotterConfig{
+			FileStore: fileStore,
+			Resolve:   workspaceResolver(taskStore, sessions, *cwd),
+		})
+		if err != nil {
+			fatal(err)
+		}
+		snapshotter = a2aserver.AdaptSnapshotter(snap)
+	} else if fileStore != nil {
+		slog.Warn("a2a-server: -file-store-dir is set but -cwd is empty; workspace snapshots are disabled")
+	}
+
 	executor, err := a2aserver.NewExecutor(a2aserver.ExecutorConfig{
-		Backend: string(cardCfg.Backend),
-		Runtime: *runtimeID,
-		Cwd:     *cwd,
-		Runner:  unwiredRunner{},
+		Backend:     string(cardCfg.Backend),
+		Runtime:     *runtimeID,
+		Cwd:         *cwd,
+		Runner:      unwiredRunner{},
+		Sessions:    sessions,
+		Snapshotter: snapshotter,
 	})
 	if err != nil {
 		fatal(err)
@@ -213,6 +261,7 @@ func main() {
 		"runtime", *runtimeID,
 		"kind", string(kind),
 		"acp_runner", "unwired",
+		"snapshots", snapshotter != nil,
 	)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fatal(fmt.Errorf("listen: %w", err))
