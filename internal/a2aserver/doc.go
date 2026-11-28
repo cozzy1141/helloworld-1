@@ -26,6 +26,14 @@
 //     as 0.3 and rejected with error -32009 (VERSION_NOT_SUPPORTED); we do not
 //     silently serve 0.3.
 //
+//   - Transport bindings (Bindings): JSON-RPC is always served; gRPC is
+//     opt-in via a listen address and served on a separate grpc.Server wired
+//     to the same transport-agnostic RequestHandler; HTTP+JSON is opt-in via
+//     a path prefix and mounted on the HTTP mux. BuildCard advertises exactly
+//     the enabled set. Cards declare a bearer scheme, but this package does
+//     not enforce it: authentication is the A2 work and is intentionally out
+//     of scope here.
+//
 //   - A reconnection helper (WaitForTask / ResubscribeOrPoll) so a dropped SSE
 //     stream is recovered by resubscribing or polling GetTask, never by failing
 //     the task.
