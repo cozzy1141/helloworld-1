@@ -1,8 +1,7 @@
 // Command a2a-server serves one (backend, runtime) pair over A2A v1.0.
 // JSON-RPC is always mounted; gRPC (-grpc-addr) and HTTP+JSON (-rest-path) are
-// opt-in and share the same SDK RequestHandler. The ACP host is deliberately
-// not wired here yet: this scaffold mounts the card and bindings, and reports
-// every turn as failed until an ACPRunner is supplied (A2 work).
+// opt-in and share the same SDK RequestHandler. Serving requires a real ACP
+// adapter (-acp-command) and a bearer credential (-bearer-token-file).
 package main
 
 import (
@@ -12,11 +11,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"iter"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -24,27 +23,20 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	bridgea2a "github.com/stickland1101/bridge/internal/a2a"
+	"github.com/stickland1101/bridge/internal/a2aacp"
 	"github.com/stickland1101/bridge/internal/a2aserver"
 	"google.golang.org/grpc"
 )
 
-var errACPUnwired = errors.New("a2a-server: no ACP host wired into this scaffold")
+// stringList is a repeatable string flag (-acp-arg, -acp-env).
+type stringList []string
 
-// unwiredRunner is a placeholder ACPRunner. Replace it with the per-backend
-// ACP adapter before using this binary for real tasks.
-type unwiredRunner struct{}
+func (s *stringList) String() string { return strings.Join(*s, ",") }
 
-func (unwiredRunner) EnsureSession(context.Context, a2aserver.SessionRequest) (string, error) {
-	return "", errACPUnwired
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
 }
-
-func (unwiredRunner) RunTurn(context.Context, a2aserver.TurnRequest) iter.Seq2[a2aserver.TurnUpdate, error] {
-	return func(yield func(a2aserver.TurnUpdate, error) bool) {
-		yield(a2aserver.TurnUpdate{}, errACPUnwired)
-	}
-}
-
-func (unwiredRunner) CancelTurn(context.Context, string) error { return nil }
 
 // resolveSigningKey returns the artifact-URL signing key from either the inline
 // flag or a file. The file form keeps the secret out of `ps`. An unreadable or
@@ -152,7 +144,19 @@ func main() {
 		// so the value never shows up in `ps`. Whitespace/newlines are trimmed.
 		// Mutually exclusive with -file-store-signing-key.
 		fileStoreSignKeyFile = flag.String("file-store-signing-key-file", "", "read the artifact URL signing key from this file (alternative to -file-store-signing-key)")
+		sessionStoreDir      = flag.String("session-store-dir", "", "durable contextId↔ACP session index directory (empty: in-memory only)")
+		bearerToken          = flag.String("bearer-token", "", "bearer token for all A2A routes (prefer -bearer-token-file)")
+		bearerTokenFile      = flag.String("bearer-token-file", "", "file with one or more bearer tokens, one per line (0600)")
+		acpCommand           = flag.String("acp-command", "", "ACP adapter executable that serves real agent turns (required unless -print-card)")
+		acpArgs              stringList
+		acpEnv               stringList
+		acpEnvFile           = flag.String("acp-env-file", "", "0600 KEY=VALUE file forwarded to the ACP adapter (secrets stay out of argv)")
+		acpModelOption       = flag.String("acp-model-option", "", "optional session/set_config_option value for configId=model")
+		acpAuthMethod        = flag.String("acp-auth-method", "", "optional ACP authenticate methodId")
+		acpTimeout           = flag.Duration("acp-timeout", 5*time.Minute, "timeout for each ACP adapter call")
 	)
+	flag.Var(&acpArgs, "acp-arg", "extra argument for the ACP adapter (repeatable)")
+	flag.Var(&acpEnv, "acp-env", "KEY=VALUE override for the ACP adapter (repeatable; prefer -acp-env-file for secrets)")
 	flag.Parse()
 
 	kind, err := parseRuntimeKind(*runtimeKind)
@@ -208,6 +212,29 @@ func main() {
 		return
 	}
 
+	tokens, err := resolveBearerTokens(*bearerToken, *bearerTokenFile)
+	if err != nil {
+		fatal(err)
+	}
+	if *acpCommand == "" {
+		fatal(errors.New("a2a-server: -acp-command is required to serve real ACP turns"))
+	}
+	runner, err := a2aacp.New(a2aacp.Config{
+		Command:          *acpCommand,
+		Args:             append([]string(nil), acpArgs...),
+		Env:              append([]string(nil), acpEnv...),
+		EnvFile:          *acpEnvFile,
+		Cwd:              *cwd,
+		ModelOption:      *acpModelOption,
+		AuthMethod:       *acpAuthMethod,
+		PermissionPolicy: "approve-first",
+		Timeout:          *acpTimeout,
+	})
+	if err != nil {
+		fatal(err)
+	}
+	defer func() { _ = runner.Close() }()
+
 	signKey, err := resolveSigningKey(*fileStoreSignKey, *fileStoreSignKeyFile)
 	if err != nil {
 		fatal(err)
@@ -220,7 +247,16 @@ func main() {
 	// Snapshots need both a FileStore (artifact bytes) and a workspace. The
 	// session store is shared with the executor so the resolver can read the
 	// binding the executor writes; without a FileStore snapshots stay disabled.
-	sessions := a2aserver.NewInMemorySessionStore()
+	var sessions a2aserver.SessionStore = a2aserver.NewInMemorySessionStore()
+	sessionStoreKind := "memory"
+	if *sessionStoreDir != "" {
+		durable, err := a2aserver.NewFileSessionStore(filepath.Join(*sessionStoreDir, "sessions.json"))
+		if err != nil {
+			fatal(err)
+		}
+		sessions = durable
+		sessionStoreKind = "file"
+	}
 	var snapshotter a2aserver.Snapshotter
 	if fileStore != nil && *cwd != "" {
 		snap, err := bridgea2a.NewWorkspaceSnapshotter(bridgea2a.WorkspaceSnapshotterConfig{
@@ -239,7 +275,7 @@ func main() {
 		Backend:     string(cardCfg.Backend),
 		Runtime:     *runtimeID,
 		Cwd:         *cwd,
-		Runner:      unwiredRunner{},
+		Runner:      runner,
 		Sessions:    sessions,
 		Snapshotter: snapshotter,
 	})
@@ -264,7 +300,10 @@ func main() {
 		if err != nil {
 			fatal(fmt.Errorf("listen grpc %q: %w", bindings.GRPCAddr, err))
 		}
-		grpcSrv := grpc.NewServer()
+		grpcSrv := grpc.NewServer(
+			grpc.ChainUnaryInterceptor(unaryBearerInterceptor(tokens)),
+			grpc.ChainStreamInterceptor(streamBearerInterceptor(tokens)),
+		)
 		a2agrpc.NewHandler(srv.RequestHandler()).RegisterWith(grpcSrv)
 		go func() {
 			if err := grpcSrv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
@@ -279,10 +318,14 @@ func main() {
 		_, _ = w.Write([]byte("ok\n"))
 	}))
 	mux.Handle("/", srv.Handler())
+	guard, err := newBearerGuard(tokens, mux)
+	if err != nil {
+		fatal(err)
+	}
 
 	httpSrv := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           guard,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	slog.Info("a2a-server listening",
@@ -294,7 +337,9 @@ func main() {
 		"backend", string(cardCfg.Backend),
 		"runtime", *runtimeID,
 		"kind", string(kind),
-		"acp_runner", "unwired",
+		"acp_runner", *acpCommand,
+		"session_store", sessionStoreKind,
+		"bearer_required", true,
 		"snapshots", snapshotter != nil,
 	)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
