@@ -53,6 +53,18 @@ class KeepaliveScriptsTest(unittest.TestCase):
         # 旧的直接脚本路径也不应再作为启动命令出现。
         self.assertNotIn("python3 harness/admin_app.py", text)
 
+    def test_admin_health_check_is_http_first_and_container_first(self):
+        """admin 保活以 HTTP 为准、容器优先：/api/session 200 就什么都不做；
+        HTTP 不通且容器只是退出了，先 docker start 拉容器，宿主进程只兜底。"""
+        text = KEEPALIVE.read_text()
+        curl_at = text.index("curl -s -o /dev/null -w '%{http_code}'")
+        pgrep_at = text.index("pgrep -f")
+        self.assertLess(curl_at, pgrep_at)
+        self.assertIn("docker start colab-colab-lab-1", text)
+        self.assertIn("admin down -> start", text)
+        self.assertIn("nohup python3 -m harness admin", text)
+        self.assertIn("_container_took_over", text)
+
     def test_proxy_keepalive_covers_all_four_upstreams(self):
         expected = {backend: port for backend, port in rc.DEFAULT_BACKENDS.values()}
         self.assertEqual(_upstreams(PROXY_KEEPALIVE), expected)

@@ -48,42 +48,74 @@ LEASE_FILE=$(policy_field lease_file)
 TOKEN_FILE=${TOKEN_FILE/#\~/$HOME}
 LEASE_FILE=${LEASE_FILE/#\~/$HOME}
 
-# admin 现跑在容器里，入口是 `python3 -m harness admin`（见 docker/entrypoint.sh），
-# 命令行里根本没有 "admin_app.py"：旧模式永远匹配不到，每分钟误报 down -> start，
-# 还白白起一个因 8790 被占而 bind 失败的进程（admin.out 里 1135 次 Address already in use）。
-ADMIN_PID=$(pgrep -f "[h]arness admin --host 127.0.0.1 --port 8790" | head -1)
-if [ -z "$ADMIN_PID" ]; then
-  echo "$(ts) admin down -> start" >>"$LOG"
-  [ -x "$BRIDGE_BIN" ] || echo "$(ts) WARN bridge 二进制不可执行：$BRIDGE_BIN（/dl 与租约 bootstrap 会失败）" >>"$LOG"
-  [ -f "$TOKEN_FILE" ] || echo "$(ts) WARN relay token 缺失：创建租约会被拒绝" >>"$LOG"
-  # 自动 ensure 默认开启（primary）：租约 TTL 到期后必须能自己重建，否则
-  # relay 18881 会一直 agents=0，直到下次有人/有健康检查重启 admin。
-  # 2026-11-23 事故：某个 admin 进程是"没带 --ensure-lease"的路径拉起的，
-  # 租约 06:28 到期后 4 小时无人重建，执行端整段掉线。
-  # 显式关闭写 COLAB_ENSURE_LEASES=off（或 none/0）；也接受
-  # COLAB_ENSURE_LEASES="" （空串=关闭，仅 unset 才取默认 primary）。
-  ENSURE_ARGS=()
-  for acct in ${COLAB_ENSURE_LEASES-primary}; do
-    case "$acct" in
-      off|none|0) continue ;;
+# —— admin 保活：HTTP 为准，容器优先，宿主兜底 ——
+#
+# 健康以 HTTP 为准：只要 8790 上的 /api/session 返回 200，就说明有人在提供
+# 服务（容器里还是宿主上都一样），不要再起一个。pgrep 只能看到命令行，看不
+# 到端口到底通不通——旧模式（匹配 admin_app.py）就因为这个每分钟误报
+# down -> start，还白白起一个因 8790 被占而 bind 失败的进程（admin.out 里
+# 1135 次 Address already in use）。
+#
+# 容器是正经部署（compose：project colab + service colab-lab，容器名
+# colab-colab-lab-1），宿主进程只是兜底：HTTP 不通时先看容器——退出了就
+# docker start 拉起来；刚拉起来的容器给它机会，别立刻在宿主起副本抢端口
+# （2026-11-28 教训：容器 crash-loop 时看门狗在宿主拉起 admin 占住 8790，
+# 之后容器再也绑不上，只能人工 kill 宿主进程才能交还）。
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8790/api/session 2>/dev/null || true)
+if [ "$code" != 200 ]; then
+  ADMIN_PID=$(pgrep -f "[h]arness admin --host 127.0.0.1 --port 8790" | head -1)
+  if [ -n "$ADMIN_PID" ]; then
+    echo "$(ts) admin pid=$ADMIN_PID unhealthy http=$code" >>"$LOG"
+  else
+    _cstat=$(docker inspect colab-colab-lab-1 --format '{{.State.Status}}' 2>/dev/null || true)
+    _container_took_over=0
+    case "$_cstat" in
+      exited|created|dead)
+        echo "$(ts) admin 容器 $_cstat -> docker start" >>"$LOG"
+        if docker start colab-colab-lab-1 >/dev/null 2>&1; then
+          for _i in $(seq 1 15); do
+            sleep 2
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8790/api/session 2>/dev/null || true)
+            [ "$code" = 200 ] && break
+          done
+          _cstat=$(docker inspect colab-colab-lab-1 --format '{{.State.Status}}' 2>/dev/null || true)
+          case "$_cstat" in
+            running|restarting) _container_took_over=1 ;;
+          esac
+        fi
+        ;;
     esac
-    ENSURE_ARGS+=(--ensure-lease "$acct")
-  done
-  # 执行端租约（CPU）所需参数；keepalive 拉起时必须一致，否则租约接口会被禁用。
-  ( cd "$ROOT" && exec setsid nohup python3 -m harness admin --host 127.0.0.1 --port 8790 \
-      --trust-proxy --secure-cookie \
-      --bridge-bin "$BRIDGE_BIN" \
-      --bridge-public-url https://colab.uglycat.cc \
-      --relay-token-file "$TOKEN_FILE" \
-      --lease-state-file "$LEASE_FILE" \
-      --lease-relay-url "$(policy_field tunnel)" \
-      --lease-ttl 39600 \
-      ${ENSURE_ARGS[@]+"${ENSURE_ARGS[@]}"} \
-      --log-dir "$LOG_DIR" --log-no-console \
-      >>"$LOG_DIR/admin.out" 2>&1 </dev/null ) 9>&- &
-else
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8790/api/session 2>/dev/null || true)
-  [ "$code" = 200 ] || echo "$(ts) admin pid=$ADMIN_PID unhealthy http=$code" >>"$LOG"
+    if [ "$code" != 200 ] && [ "$_container_took_over" = 0 ]; then
+      echo "$(ts) admin down -> start" >>"$LOG"
+      [ -x "$BRIDGE_BIN" ] || echo "$(ts) WARN bridge 二进制不可执行：$BRIDGE_BIN（/dl 与租约 bootstrap 会失败）" >>"$LOG"
+      [ -f "$TOKEN_FILE" ] || echo "$(ts) WARN relay token 缺失：创建租约会被拒绝" >>"$LOG"
+      # 自动 ensure 默认开启（primary）：租约 TTL 到期后必须能自己重建，否则
+      # relay 18881 会一直 agents=0，直到下次有人/有健康检查重启 admin。
+      # 2026-11-23 事故：某个 admin 进程是"没带 --ensure-lease"的路径拉起的，
+      # 租约 06:28 到期后 4 小时无人重建，执行端整段掉线。
+      # 显式关闭写 COLAB_ENSURE_LEASES=off（或 none/0）；也接受
+      # COLAB_ENSURE_LEASES="" （空串=关闭，仅 unset 才取默认 primary）。
+      ENSURE_ARGS=()
+      for acct in ${COLAB_ENSURE_LEASES-primary}; do
+        case "$acct" in
+          off|none|0) continue ;;
+        esac
+        ENSURE_ARGS+=(--ensure-lease "$acct")
+      done
+      # 执行端租约（CPU）所需参数；keepalive 拉起时必须一致，否则租约接口会被禁用。
+      ( cd "$ROOT" && exec setsid nohup python3 -m harness admin --host 127.0.0.1 --port 8790 \
+          --trust-proxy --secure-cookie \
+          --bridge-bin "$BRIDGE_BIN" \
+          --bridge-public-url https://colab.uglycat.cc \
+          --relay-token-file "$TOKEN_FILE" \
+          --lease-state-file "$LEASE_FILE" \
+          --lease-relay-url "$(policy_field tunnel)" \
+          --lease-ttl 39600 \
+          ${ENSURE_ARGS[@]+"${ENSURE_ARGS[@]}"} \
+          --log-dir "$LOG_DIR" --log-no-console \
+          >>"$LOG_DIR/admin.out" 2>&1 </dev/null ) 9>&- &
+    fi
+  fi
 fi
 
 # ——— 租约看门狗（非破坏性）———
