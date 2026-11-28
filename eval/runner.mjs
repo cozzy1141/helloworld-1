@@ -30,6 +30,7 @@ import { REFERENCES } from "./references.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TIER_A_REQUIRED = 10;
+const TIER_B_REQUIRED = 40;
 
 function parseArgs(argv) {
   const args = { mode: "reference", dir: null, out: null, metrics: null };
@@ -135,7 +136,12 @@ function main() {
       required: TIER_A_REQUIRED,
       ok: passA >= TIER_A_REQUIRED,
     },
-    tierB: { pass: passB, total: tierB.length },
+    tierB: {
+      pass: passB,
+      total: tierB.length,
+      required: TIER_B_REQUIRED,
+      ok: passB >= TIER_B_REQUIRED,
+    },
   };
   const report = {
     generatedAt: new Date().toISOString(),
@@ -165,10 +171,12 @@ function main() {
   if (failing.length) console.log(`failing: ${failing.join(", ")}`);
   console.log(`report: ${reportPath}`);
   console.log(
-    `regression gate (Tier A ${TIER_A_REQUIRED}/${tierA.length}): ${gate.tierA.ok ? "PASS" : "FAIL"}`,
+    `regression gate (Tier A ${TIER_A_REQUIRED}/${tierA.length} + Tier B ${TIER_B_REQUIRED}/${tierB.length}): ${
+      gate.tierA.ok && gate.tierB.ok ? "PASS" : "FAIL"
+    }`,
   );
 
-  if (args.mode === "reference" && !gate.tierA.ok) process.exitCode = 1;
+  if (args.mode === "reference" && (!gate.tierA.ok || !gate.tierB.ok)) process.exitCode = 1;
 }
 
 main();

@@ -1,9 +1,9 @@
-// Generates the /eval skeleton: task manifest (Tier A 10 + Tier B 20),
+// Generates the /eval skeleton: task manifest (Tier A 10 + Tier B 40),
 // a browser-loadable tasks.js, and per-task stub + failing/passing test files.
 //
 // Phase 0 scope: this is a *skeleton*. Tier A tasks are real synthetic bugs with
 // failing tests (fixable). Tier B entries are self-authored placeholders for the
-// Aider polyglot JS subset (20) that the D group replaces with the real corpus.
+// Aider polyglot JS subset (40: 20 baseline + 20 Wave 7) that can be replaced with the real corpus.
 //
 //   node eval/gen_skeleton.mjs
 //
@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { TIER_B_WAVE7 } from './tier-b-wave7-specs.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -177,7 +178,7 @@ test('周长 r=1', () => { assert.ok(Math.abs(circumference(1) - 6.28318) < 1e-3
   },
 ];
 
-// ── Tier B: 20 self-authored JS exercises (placeholders for Aider polyglot JS) ─
+// ── Tier B baseline: 20 self-authored JS exercises (placeholders for Aider polyglot JS) ─
 // Each stub throws "not implemented"; the test asserts the intended behavior.
 // D group swaps these for the real Aider polyglot JS subset.
 const TIER_B_SPECS = [
@@ -273,13 +274,37 @@ function main() {
     });
   }
 
+  // Wave 7: five categories x 4 exercises, with reference solutions in references.mjs.
+  for (const spec of TIER_B_WAVE7) {
+    const rel = path.join('tier-b', spec.id);
+    writeTask(path.join(DIR, rel), {
+      'solution.mjs': `// ${spec.desc}\nexport function ${spec.name}(/* args */) {\n  throw new Error('not implemented');\n}\n`,
+      'solution.test.mjs': `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { ${spec.name} } from './solution.mjs';\n${spec.tests.join('\n')}\n`,
+    });
+    tasks.push({
+      id: spec.id,
+      tier: 'B',
+      category: spec.category,
+      language: 'js',
+      dir: rel,
+      entry: 'solution.mjs',
+      test: 'solution.test.mjs',
+      testCmd: `node --test ${rel}/solution.test.mjs`,
+      buggy: false,
+      title: `${spec.name} — ${spec.desc}`,
+      prompt: `实现 ${rel}/solution.mjs 中的 ${spec.name}，使 ${rel}/solution.test.mjs 通过。`,
+      expect: 'stub 抛 not implemented → 实现后通过',
+      placeholder: true,
+    });
+  }
+
   const manifest = {
     version: 1,
-    generated: '2026-11-26',
-    note: 'Phase 0 skeleton. Tier A = 10 synthetic bugs (off-by-one/wrong-operator/missing-await/wrong-import). Tier B = 20 placeholder JS exercises standing in for the Aider polyglot JS subset; the D group replaces these with the real corpus.',
+    generated: '2026-11-28',
+    note: 'Tier A = 10 synthetic bugs (off-by-one/wrong-operator/missing-await/wrong-import). Tier B = 40 JS exercises: 20 baseline + Wave 7 string/array/regex/async/error-handling (4 each).',
     tiers: {
       A: { label: '合成 bug（自家）', count: 10, categories: ['off-by-one', 'wrong-operator', 'missing-await', 'wrong-import'] },
-      B: { label: 'Aider polyglot JS 子集（骨架占位）', count: 20 },
+      B: { label: 'JS 练习（20 基线 + Wave 7 五类各 4）', count: 40, categories: ['aider-polyglot-js-stub', 'string', 'array', 'regex', 'async', 'error-handling'] },
     },
     tasks,
   };
