@@ -43,7 +43,6 @@ test("wave3 shell mounts Composer/SessionTree/TaskPanel/Approval/DiffPreview/Cro
   assert.ok(html.includes("Task ledger"), "TaskPanel (Wave 1) not mounted");
   assert.ok(html.includes("Cron schedules"), "CronPanel (Wave 2) not mounted");
   assert.ok(html.includes("data-testid=\"session-tree-empty\""), "empty session tree not rendered");
-  assert.ok(html.includes("data-testid=\"chat-empty\""), "honest chat empty state not rendered");
 
   services.ticker.stop();
 });

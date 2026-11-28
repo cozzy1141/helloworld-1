@@ -185,7 +185,6 @@ try {
     const main = page.locator('[data-testid="wave3-app"] .wb-main');
     check(scope, "main", "center conversation column present", await main.isVisible());
     check(scope, "no-topbar", "no global top bar", (await page.locator('[data-testid="wave3-app"] > header').count()) === 0);
-    check(scope, "title", "20px conversation title present", await page.locator(".wb-chat-title").isVisible());
     check(scope, "composer", "floating composer visible", await page.locator('[data-testid="composer"]').isVisible());
     const sidebarBg = await sidebar.evaluate((el) => getComputedStyle(el).backgroundColor);
     check(scope, "sidebar-color", "sidebar uses warm #F7F7F5", sidebarBg === "rgb(247, 247, 245)", `bg=${sidebarBg}`);
@@ -213,7 +212,7 @@ try {
     } else {
       check(scope, "sidebar-280", "sidebar is 280px wide", Math.round((await sidebar.boundingBox()).width) === 280);
       const brandVisible = await page.locator(".wb-brand-name").isVisible();
-      check(scope, "sidebar-brand", "brand/user row visible", brandVisible && (await page.locator('[data-testid="user-row"]').isVisible()));
+      check(scope, "sidebar-brand", "brand row visible", brandVisible);
       await page.locator('[data-testid="sidebar-collapse"]').click();
       await page.waitForTimeout(220);
       const collapsedWidth = Math.round((await sidebar.boundingBox()).width);

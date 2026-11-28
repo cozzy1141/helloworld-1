@@ -510,7 +510,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [model, setModel] = useState("Auto");
 
@@ -594,21 +593,11 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
             <SessionTree manager={manager} showIds />
           </section>
         </div>
-
-        <div className="wb-sidebar-bottom">
-          <div className="wb-user-row" data-testid="user-row">
-            <span className="wb-avatar" aria-hidden="true">stick</span>
-            <span className="wb-user-name">stickland1101</span>
-          </div>
-        </div>
       </aside>
 
       <main className="wb-main">
         <div className="wb-center">
           <header className="wb-chat-header">
-            <div className="wb-chat-heading">
-              <h1 className="wb-chat-title">one-agent · Wave 3 App shell</h1>
-            </div>
             <div className="wb-chat-actions">
               <button type="button" className="wb-icon-btn wb-mobile-menu" data-testid="mobile-hamburger" aria-label="打开侧边栏" onClick={() => setDrawerOpen(true)}>☰</button>
               <button type="button" className="wb-icon-btn" data-testid="chat-search" aria-label="对话内搜索" onClick={() => setSearchOpen(true)}>⌕</button>
@@ -617,13 +606,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           </header>
 
           <div className="wb-messages" data-testid="message-list">
-            {messages.length === 0 ? (
-              <section className="wb-empty" data-testid="chat-empty">
-                <h2 className="wb-empty-title">开始你的第一条消息</h2>
-                <p className="wb-empty-line">在下方输入框写下想做的事，按 Enter 发送。</p>
-                <p className="wb-empty-line">首次生成前，点右上角 ▤ 打开「模型与网关」，填入自己的 API key（只保存在浏览器 localStorage）。</p>
-              </section>
-            ) : messages.map((entry) => {
+            {messages.map((entry) => {
               const isUser = entry.message.role === "user";
               const text = messageText(entry.message.content);
               return isUser ? (
@@ -654,14 +637,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               placeholder="今天帮你做些什么？"
             />
             <div className="wb-composer-tools">
-              <div className="wb-plus-wrap">
-                <button type="button" className="wb-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}>＋</button>
-                {plusOpen ? (
-                  <div className="wb-popover wb-plus-menu" data-testid="composer-plus-menu">
-                    <span>添加文件</span><span>模式</span>
-                  </div>
-                ) : null}
-              </div>
               <div className="wb-model-wrap">
                 <button type="button" className="wb-model-btn" data-testid="model-selector" aria-label="模型选择器" onClick={() => setModelOpen((value) => !value)}>{model} ⌄</button>
                 {modelOpen ? (
@@ -929,8 +904,7 @@ const WORKBUDDY_CSS = `
 }
 .wb-app[data-sidebar-collapsed="true"] .wb-sidebar { flex-basis: 64px; width: 64px; padding-left: 10px; padding-right: 10px; }
 .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-brand-name,
-.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab-panel,
-.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-sidebar-bottom { display: none; }
+.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab-panel { display: none; }
 .wb-brand-row { display: flex; align-items: center; gap: 8px; min-height: 32px; }
 .wb-logo {
   display: inline-flex; align-items: center; justify-content: center;
@@ -957,33 +931,12 @@ const WORKBUDDY_CSS = `
 }
 .wb-plus { font-size: 17px; line-height: 1; }
 .wb-tree-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid #E6E6E2; max-height: 34vh; overflow: auto; }
-.wb-library-table { width: 100%; border-collapse: collapse; font-size: 11px; color: #4B5563; }
-.wb-library-table th { text-align: left; color: #9A9EA6; font-weight: 500; padding: 6px 2px; }
-.wb-library-table td { border-top: 1px solid #E6E6E2; padding: 7px 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 64px; }
-.wb-storage { margin-top: 12px; color: #8A8F98; font-size: 11px; }
-.wb-storage-bar { display: block; height: 4px; margin-top: 6px; border-radius: 2px; background: #E6E6E2; }
-.wb-storage-bar span { display: block; width: 4%; height: 100%; border-radius: 2px; background: #0E9F8E; }
-.wb-expert-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
-.wb-expert-card { display: grid; grid-template-columns: 34px 1fr; gap: 2px 8px; padding: 10px; border: 1px solid #E6E6E2; border-radius: 12px; background: #fff; font-size: 12px; }
-.wb-expert-avatar { grid-row: span 3; display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 9px; background: #E6F6F3; color: #0E9F8E; font-weight: 700; }
-.wb-expert-desc, .wb-expert-tags { color: #8A8F98; }
-.wb-sidebar-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
-.wb-invite { display: flex; flex-direction: column; gap: 4px; padding: 12px; border: 1px solid #E6E6E2; border-radius: 14px; background: #fff; box-shadow: 0 2px 8px rgba(15,23,42,.04); font-size: 12px; }
-.wb-invite em { color: #0E9F8E; font-style: normal; font-weight: 700; }
-.wb-user-row { display: flex; align-items: center; gap: 8px; padding: 4px 2px; }
-.wb-avatar { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: #DDEAE7; color: #0E6E62; font-size: 10px; font-weight: 700; }
-.wb-user-name { flex: 1; font-size: 13px; }
 
 .wb-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
 .wb-center { flex: 1; width: 100%; max-width: 935px; margin: 0 auto; padding: 28px 32px 232px; }
-.wb-chat-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 28px; }
-.wb-chat-heading { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.wb-chat-title { font-size: 20px; font-weight: 700; letter-spacing: -.2px; }
+.wb-chat-header { display: flex; align-items: flex-start; justify-content: flex-end; gap: 16px; margin-bottom: 28px; }
 .wb-chat-actions { display: flex; gap: 4px; flex: none; }
 .wb-messages { display: flex; flex-direction: column; }
-.wb-empty { margin: 8vh auto 0; max-width: 520px; text-align: center; color: #6B7280; }
-.wb-empty-title { margin: 0 0 10px; font-size: 18px; font-weight: 700; color: #1F2328; }
-.wb-empty-line { margin: 6px 0; font-size: 13px; }
 .wb-turn { max-width: 100%; }
 .wb-turn-user { align-items: flex-end; margin-bottom: 24px; }
 .wb-user-bubble { max-width: 82%; padding: 9px 14px; border-radius: 12px; background: #F3F3F1; color: #1F2328; overflow-wrap: anywhere; }
@@ -1016,13 +969,9 @@ const WORKBUDDY_CSS = `
 }
 .wb-composer-shell [data-testid="composer"] button:disabled { opacity: .45; cursor: not-allowed; }
 .wb-composer-tools { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 4px 2px; }
-.wb-round-tool { width: 32px; height: 32px; border-radius: 50%; border: 1px solid #E5E7EB; background: #fff; font-size: 18px; line-height: 1; }
 .wb-model-btn { border: 1px solid #E5E7EB; border-radius: 999px; background: #fff; padding: 4px 10px; font-size: 12px; color: #374151; }
-.wb-plus-wrap, .wb-model-wrap { position: relative; }
+.wb-model-wrap { position: relative; }
 .wb-popover { position: absolute; bottom: calc(100% + 8px); z-index: 25; border: 1px solid #E5E7EB; border-radius: 12px; background: #fff; box-shadow: 0 10px 30px rgba(15,23,42,.1); }
-.wb-plus-menu { left: 0; display: flex; flex-direction: column; min-width: 132px; padding: 6px; font-size: 13px; }
-.wb-plus-menu span { padding: 6px 8px; border-radius: 8px; }
-.wb-plus-menu span:hover { background: #F3F7F5; }
 .wb-model-menu { right: 0; display: flex; flex-direction: column; width: 220px; max-height: 260px; overflow: auto; padding: 6px; }
 .wb-model-menu button { display: flex; justify-content: space-between; gap: 8px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; font-size: 13px; text-align: left; }
 .wb-model-menu button:hover { background: #F3F7F5; }
@@ -1073,14 +1022,12 @@ const WORKBUDDY_CSS = `
   .wb-app[data-drawer-open="true"] .wb-sidebar { transform: translateX(0); }
   .wb-app[data-sidebar-collapsed="true"] .wb-sidebar { width: min(84vw, 320px); padding-left: 14px; padding-right: 14px; }
   .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-brand-name,
-  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab-panel,
-  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-sidebar-bottom { display: revert; }
+  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab-panel { display: revert; }
   .wb-hamburger, .wb-mobile-menu { display: inline-flex; }
   .wb-collapse-btn { display: none; }
   .wb-app[data-drawer-open="true"] .wb-backdrop { display: block; position: fixed; inset: 0; z-index: 55; border: 0; background: rgba(17,24,39,.34); }
   .wb-main { width: 100%; }
   .wb-center { padding: 18px 16px 224px; }
-  .wb-chat-title { font-size: 18px; }
   .wb-chat-header { margin-bottom: 20px; }
   .wb-composer-dock { padding: 10px 12px 14px; }
   .wb-composer-shell { width: 100%; }
