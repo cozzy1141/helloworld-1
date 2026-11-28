@@ -108,13 +108,17 @@ func TestLiveGlobalSkillsInventory(t *testing.T) {
 		}
 	}
 
-	// 别名钉死：test-driven-development-copy 目录的卡 id 是
-	// test-driven-development（frontmatter name），不是目录名。
-	// 若有人改了 frontmatter name，卡 id 会变，这里第一时间发现。
+	// 别名钉死：test-driven-development-copy 目录的卡 id 就是目录名
+	// （Scan 用 DirName 做 id，frontmatter name 只用于展示），
+	// 而 Name 是 frontmatter 里的 test-driven-development。
+	// 若有人改了其中任一，卡 id/展示名会变，这里第一时间发现。
 	for _, s := range bySource[SourceGlobalPi] {
 		if s.DirName == "test-driven-development-copy" {
-			if s.ID != "test-driven-development" {
-				t.Errorf("test-driven-development-copy 的 id = %q，想要 %q", s.ID, "test-driven-development")
+			if s.ID != "test-driven-development-copy" {
+				t.Errorf("test-driven-development-copy 的 id = %q，想要 %q（目录名）", s.ID, "test-driven-development-copy")
+			}
+			if s.Name != "test-driven-development" {
+				t.Errorf("test-driven-development-copy 的 name = %q，想要 %q（frontmatter）", s.Name, "test-driven-development")
 			}
 		}
 	}
