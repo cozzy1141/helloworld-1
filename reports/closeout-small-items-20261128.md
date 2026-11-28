@@ -130,7 +130,35 @@ c. 日志位：`MCP-READY-OK` / `MCP-READY-ENV` / `MCP-READY-SKIP` / `MCP-READY-
   - 注意：派发脚本的 attempt-1 JSON（`/tmp/pi-smoke-attempt-1.json`）写的是 `external_id: null`、`status_after_prompt: connecting`、转录不存在——那是脚本在 prompt 后 300s 才写出、且未拿到 external_id 的过时快照，与实际（7.75s 初始化、66s 内 end_turn）不符，以 codeg.db + server 日志 + 转录为准。
 - **C7（bridge-tunnel unhealthy）**：旧 closeout 分支提交 `0a08277`（C6 之上的 C7 代码+live 处理）。根因已诊断：隧道目标 8.219.203.228 是用户 2026-11-27 主动断开的旧阿里云执行端，autossh 全部连接超时；live 已 `docker stop` + `docker rm bridge-tunnel`，compose 里 tunnel service 与 path-mirror 的 `depends_on: tunnel` 已移除。**按范围调整，C7 不合入 main**（`0a08277` 仍留在旧分支历史上，live 容器移除不撤销）；主聊已定论“执行端断开、设计如此”。遗留观察（未动）：`bridge-path-mirror` 日志每 ~60s 重复同一 SSH 超时；`transcript-sync` 的 `BRIDGE_EXECUTOR` 默认值仍为 `root@8.219.203.228`。
 
-## 合入与部署验证（合入分支组装时状态；部署后更新）
+## 合入与部署验证（2026-11-28 20:32–20:35 核实）
 
-- 分支 `closeout-c456-20261128` 已组装完成（`a45160c` + C6 `bd03859` + c5 merge `174069b` + c4 merge 本提交）；离线单测 + `go vet` 在合入分支上复核后见下节。
-- main 合入、GitHub 推送、部署、部署后验证、C4 e2e：待后续步骤完成后补记。
+### 合入
+
+- 分支 `closeout-c456-20261128` @ `3780a2e` 已合入 main：merge 提交 `65b99c7`（`merge closeout-c456-20261128 (C4/C5/C6) into main`）。
+- 合入前 fast-forward 核对：GitHub main 当时仍为 `a45160c`（控制面 `git ls-remote` 核实）；控制面仓库本地 main 滞后在 `e7c2ab1`（祖先），推送为 fast-forward `e7c2ab1..65b99c7`。
+- 推送过程：首次直推被拒（main 正被 `/tmp/bridge-cwdfix` worktree 检出，e7c2ab1）；按既定 workaround：该 worktree 干净（status 空）→ `checkout --detach HEAD` → 推送成功 → 重新 `checkout main`（现为 65b99c7）。
+- GitHub main 已更新：`a45160c..65b99c7`，`git ls-remote` 核实为 `65b99c7`。
+- 合入分支离线验证（本机 Go 1.27.4，合入分支上复核）：`gofmt` 全净；`go vet ./internal/skills/... ./internal/mcpregistry/... ./cmd/acp-remote/...` 全净；`go test -count=1` 三包全绿（skills 0.098s、mcpregistry 0.016s、acp-remote 22.135s）。
+
+### 部署前状态（2026-11-28 20:33）
+
+- 控制面内存：free 91MB、available 222MB；`bridge sched why colab` 本机 headroom **0MB**（local full）；Colab 后端 admit=true、load 6.62、会话 15/33、租约 `8ef89a2a3852`（剩 6h48m，到 2026-11-29 03:21:29）。
+- codeg 会话：37 个 in_progress（共 970 行）。
+- 容器：12 个运行中；bridge-a2a-server Up 26 分钟 (healthy)，其余 bridge 容器 Up 2 小时 (healthy)。
+
+### 部署验证（live）
+
+- **compose**：main（65b99c7）的 `deploy/docker/compose.control.yml` 在控制面 `docker compose config -q` 通过（COMPOSE-MAIN-OK）。含 B1–B3 的 a2a-server service 与 C6 的 `RELAY_HEALTH_PORTS=18881`。
+- **健康端点**：relay `/v1/health` → `{"agents":1,"enabled":true,"ok":true,"role":"relay"}`；mcp-bridge `/healthz` → ok；a2a-server `/healthz` → ok。
+- **bridge-a2a-server**：运行中（healthy），由 `/tmp/closeout-merge-b1b3/deploy/docker/compose.control.yml` 创建（compose 标签核实），镜像 `bridge-control:local`，创建于 2026-11-28T12:06:53Z（即 a45160c 合入后），user 1000:1000。**未从 65b99c7 重建**——见下节“暂缓”。
+- **C6**：DONE。live 18880 stale 记录已清（19:41，见 6.1）；compose 文件在 main 中为 18881-only（config -q 通过）；live relay 环境变量本就为 18881，容器无需重建。`/tmp/bridge-audit-20261128` 的 compose 副本仍为 C6 时期快照（live a2a-server 的实际来源是 `/tmp/closeout-merge-b1b3` 的 compose 文件），未覆盖——以免篡改来源记录。
+- **宿主 bridge 二进制**：仍为 `2.3.0-3a049ec`（未重建，见下节）。
+- **a2a-server 宿主二进制**：`~/.local/bin/a2a-server` 存在，8,507,552 B，2026-11-28 20:03（B1–B3 协调员所建）。
+
+### 暂缓的部署项（明确原因，不硬部）
+
+- **docker 镜像重建（bridge-control:local）+ 容器重建**：暂缓。控制面 headroom 0MB、available 仅 222MB、swap 已用 1537/2047MB、37 个会话在跑；此时跑 `docker build` 有 OOM 风险，可能误伤 live 会话。而 C5 的改动在二进制重建前无 live 调用方（Decide 尚未被调用；skills 扫描改动只影响下次 bridge 二进制重建后的 configsync），收益不抵风险。待容量窗口（headroom ≥124MB 量级）或主聊 remediation 轨道的部署窗口再做。
+- **宿主 bridge 二进制重建**：同上暂缓（同为内存原因）。影响：下次 Colab 租约轮转（租约到 2026-11-29 03:21）时，若仍用旧二进制做重装 manifest，4 个链接 skill（tdd 等）仍会被漏掉——部署时须优先重建此二进制。
+- **acp-remote dist 重建 + spec sha 更新 + 重注册**：暂缓，且**不由 C 组手工做**。dist 构建/分发流程缺失是主聊 A1 项，A1 lane 此刻正在做（`/tmp/prompt-a1-dist-flow-20261128.txt`、`/tmp/dist-merge-20261128` worktree、20:09 已建出新 tarball；但其 full test 刚 FAIL，`FULL_EXIT=1`，见 `/tmp/dist-fulltest.log`）。dist 服务本身正常：18766 端口监听中（python3 pid 1755640，cwd `/home/collin`，即 spec 里 `18766/acp-remote.tar.gz` 的来源）；当前在服的仍是 11-28 03:22 旧版 dist（不含 C4 的 `529128c`）。
+- **C4 e2e：BLOCKED**。原因链：需含 `529128c` 的新 dist（A1 流程出新 dist 后、从含 65b99c7 的 main 重建、spec sha 更新并重注册）→ 再等 `admit=true` 窗口派发。20:33 时窗口本是开的（Colab admit=true、load 6.62），但旧 dist 下跑 e2e 只能验证旧代码，无意义，故未派发。e2e 步骤见上文 4 节，待 dist 落地后由协调员/主聊轨道执行。
+- **C5 live 重装 e2e**（新租约上 4 个链接 skill 是否落盘）：同样待部署 + 租约轮转时验证（租约到 2026-11-29 03:21）。
