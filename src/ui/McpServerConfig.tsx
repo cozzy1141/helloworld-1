@@ -1,0 +1,268 @@
+/**
+ * MCP server configuration UI (Wave 7 / MCP UX).
+ *
+ * Streamable HTTP only: a browser tab cannot spawn a stdio child process. The
+ * page stores name/URL/auth-header metadata in localStorage and only ever
+ * talks to the Worker route `/api/mcp/<server-id>` — the upstream URL is never
+ * dialed by the browser (no CORS workaround, no direct fetch).
+ *
+ * The optional auth header value is a local secret: it is written ONLY to
+ * localStorage, rendered as a mask, and never added to a browser request. The
+ * Worker gateway adds its own allowlisted upstream headers.
+ *
+ * Ownership: MCP UX (Wave 7).
+ */
+
+import { useCallback, useState, useSyncExternalStore } from "react";
+import type { FormEvent, ReactElement } from "react";
+
+import {
+  maskMcpSecret,
+  type McpServerConfigInput,
+  type McpUiRegistryApi,
+} from "../mcp/serverConfig.ts";
+
+export interface McpServerConfigProps {
+  registry: McpUiRegistryApi;
+}
+
+const MASK = maskMcpSecret("saved");
+
+export function McpServerConfig(props: McpServerConfigProps): ReactElement {
+  const { registry } = props;
+  const subscribe = useCallback((listener: () => void) => registry.subscribe(listener), [registry]);
+  const snapshot = useCallback(() => registry.getSnapshot(), [registry]);
+  // Forces a re-render whenever configs/statuses/tool catalogue change.
+  useSyncExternalStore(subscribe, snapshot, snapshot);
+
+  const configs = registry.getConfigs();
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("");
+  const [headerName, setHeaderName] = useState("");
+  const [headerValue, setHeaderValue] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  function resetForm(): void {
+    setName("");
+    setUrl("");
+    setHeaderName("");
+    setHeaderValue("");
+    setEditingId(null);
+    setFormError(null);
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    let input: McpServerConfigInput;
+    try {
+      const existing = editingId ? registry.getConfigs().find((item) => item.id === editingId) : undefined;
+      const authHeader =
+        headerName.trim() || headerValue || existing?.authHeader
+          ? {
+              name: headerName.trim() || existing?.authHeader?.name || "",
+              // A blank edit field keeps the previously stored secret.
+              value: headerValue || existing?.authHeader?.value || "",
+            }
+          : undefined;
+      input = { name, url, ...(authHeader ? { authHeader } : {}) };
+      if (editingId) registry.updateConfig(editingId, input);
+      else registry.addConfig(input);
+      resetForm();
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  return (
+    <section data-testid="mcp-server-config" style={styles.root}>
+      <h4 style={styles.heading}>MCP 服务器配置</h4>
+      <p data-testid="mcp-transport-note" style={styles.note}>
+        仅支持 Streamable HTTP（浏览器不支持 stdio）。页面只请求 Worker 的 /api/mcp/&lt;id&gt; 代理握手；
+        上游 URL 与鉴权头由 Worker 白名单配置，鉴权值只保存在本机 localStorage，不会写入代码或浏览器请求。
+      </p>
+
+      {configs.length === 0 ? (
+        <p data-testid="mcp-config-empty" style={styles.note}>尚未配置服务器。</p>
+      ) : (
+        <ul data-testid="mcp-config-list" style={styles.list}>
+          {configs.map((config) => {
+            const status = registry.getStatus(config.id);
+            return (
+              <li key={config.id} data-testid="mcp-config-item" data-server={config.id} style={styles.item}>
+                <div style={styles.row}>
+                  <strong style={styles.name}>{config.name}</strong>
+                  <code style={styles.code}>{config.id}</code>
+                  <span
+                    data-testid="mcp-server-status"
+                    data-state={status.state}
+                    data-reason={status.reason ?? ""}
+                    style={status.state === "connected" ? styles.connected : status.state === "failed" ? styles.failed : styles.idle}
+                  >
+                    {status.state === "connected"
+                      ? "已连接"
+                      : status.state === "failed"
+                        ? `失败：${status.message ?? ""}`
+                        : status.state === "testing"
+                          ? "测试中…"
+                          : "未测试"}
+                  </span>
+                </div>
+                <div style={styles.note}>URL：{config.url}</div>
+                <div style={styles.note}>
+                  鉴权头：{config.authHeader?.name ?? "无"} · {config.authHeader ? MASK : "未配置"}
+                </div>
+                <div style={styles.row}>
+                  <button
+                    type="button"
+                    data-testid="mcp-server-test"
+                    disabled={busyId === config.id}
+                    style={styles.button}
+                    onClick={() => {
+                      setBusyId(config.id);
+                      void registry.testConnection(config.id).finally(() => setBusyId(null));
+                    }}
+                  >
+                    {busyId === config.id ? "握手中…" : "连接测试"}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mcp-server-edit"
+                    style={styles.button}
+                    onClick={() => {
+                      setEditingId(config.id);
+                      setName(config.name);
+                      setUrl(config.url);
+                      setHeaderName(config.authHeader?.name ?? "");
+                      setHeaderValue("");
+                      setFormError(null);
+                      setDeleteId(null);
+                    }}
+                  >
+                    编辑
+                  </button>
+                  {deleteId === config.id ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="mcp-server-delete-confirm"
+                        style={styles.danger}
+                        onClick={() => {
+                          registry.removeConfig(config.id, { confirmed: true });
+                          setDeleteId(null);
+                          if (editingId === config.id) resetForm();
+                        }}
+                      >
+                        确认删除
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="mcp-server-delete-cancel"
+                        style={styles.button}
+                        onClick={() => setDeleteId(null)}
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="mcp-server-delete"
+                      style={styles.button}
+                      onClick={() => setDeleteId(config.id)}
+                    >
+                      删除
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      <form data-testid="mcp-config-form" onSubmit={submit} style={styles.form}>
+        <label style={styles.label}>
+          名称
+          <input
+            data-testid="mcp-config-name"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="例如 demo"
+            style={styles.input}
+          />
+        </label>
+        <label style={styles.label}>
+          Streamable HTTP URL
+          <input
+            data-testid="mcp-config-url"
+            value={url}
+            onChange={(event) => setUrl(event.target.value)}
+            placeholder="https://mcp.example.com/mcp"
+            style={styles.input}
+          />
+        </label>
+        <label style={styles.label}>
+          鉴权头名称（可选）
+          <input
+            data-testid="mcp-config-auth-name"
+            value={headerName}
+            onChange={(event) => setHeaderName(event.target.value)}
+            placeholder="X-API-Key"
+            style={styles.input}
+          />
+        </label>
+        <label style={styles.label}>
+          鉴权头值（可选，仅存 localStorage）
+          <input
+            data-testid="mcp-config-auth-value"
+            type="password"
+            autoComplete="off"
+            value={headerValue}
+            onChange={(event) => setHeaderValue(event.target.value)}
+            placeholder={editingId ? "留空则保留原值" : "仅保存在本机"}
+            style={styles.input}
+          />
+        </label>
+        <div style={styles.row}>
+          <button type="submit" data-testid="mcp-config-save" style={styles.button}>
+            {editingId ? "保存修改" : "添加服务器"}
+          </button>
+          {editingId ? (
+            <button type="button" data-testid="mcp-config-cancel" style={styles.button} onClick={resetForm}>
+              取消编辑
+            </button>
+          ) : null}
+        </div>
+        {formError ? (
+          <p data-testid="mcp-config-error" style={styles.failed}>
+            {formError}
+          </p>
+        ) : null}
+      </form>
+    </section>
+  );
+}
+
+const styles = {
+  root: { borderTop: "1px solid #e5e7eb", marginTop: 12, paddingTop: 8 } as const,
+  heading: { margin: "0 0 4px", fontSize: 13 } as const,
+  note: { color: "#6b7280", fontSize: 11, margin: "2px 0" } as const,
+  list: { listStyle: "none", margin: "6px 0", padding: 0, display: "flex", flexDirection: "column" as const, gap: 6 } as const,
+  item: { border: "1px solid #e5e7eb", borderRadius: 6, padding: 6 } as const,
+  row: { display: "flex", flexWrap: "wrap" as const, gap: 6, alignItems: "center" } as const,
+  name: { fontSize: 12 } as const,
+  code: { fontFamily: "ui-monospace, monospace", fontSize: 11, color: "#374151" } as const,
+  connected: { fontSize: 11, color: "#15803d" } as const,
+  failed: { fontSize: 11, color: "#b91c1c" } as const,
+  idle: { fontSize: 11, color: "#6b7280" } as const,
+  button: { font: "inherit", fontSize: 11, padding: "2px 6px", cursor: "pointer" } as const,
+  danger: { font: "inherit", fontSize: 11, padding: "2px 6px", cursor: "pointer", color: "#b91c1c" } as const,
+  form: { display: "grid", gap: 4, marginTop: 6 } as const,
+  label: { display: "grid", gap: 2, fontSize: 11, color: "#374151" } as const,
+  input: { font: "inherit", fontSize: 12, padding: "3px 5px", maxWidth: 360 } as const,
+};
+
+export default McpServerConfig;

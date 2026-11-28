@@ -8,40 +8,158 @@
  * it exposes agent-facing tools via `createMcpTools`, with the read-only hard
  * gate from `selectExposedTools` applied consistently.
  *
- * Nothing here opens a transport. The shell injects sources; a source that fails
- * to list contributes no tools (same contract as `createMcpTools`).
+ * Wave 7 adds the UI half: localStorage-backed server configs, a Worker-proxy
+ * handshake test, a write-capable tool catalogue that stays OUT of the
+ * agent-facing tools, and human approval before a UI tool call is dispatched.
+ * The default `readOnlyMode: true` hard gate is unchanged: write tools are
+ * hidden from the model unless explicitly allowlisted, and the UI never calls
+ * one without a confirmed approval.
  *
- * Ownership: App shell (Wave 3).
+ * Nothing here opens a transport to the upstream URL. The shell injects
+ * sources; a source that fails to list contributes no tools (same contract as
+ * `createMcpTools`).
+ *
+ * Ownership: App shell (Wave 3) + MCP UX (Wave 7).
  */
 
 import type { Tool } from "../contracts/tool.ts";
-import { createMcpTools, selectExposedTools, type McpToolSource } from "../tools/mcpTools.ts";
+import { McpClient, type McpInitializeResult, type McpInputSchema } from "../mcp/client.ts";
+import {
+  McpServerConfigStore,
+  classifyMcpError,
+  mcpServerId,
+  type McpFailureReason,
+  type McpServerConfig,
+  type McpServerConfigInput,
+  type McpServerStatus,
+  type McpStorageLike,
+  type McpUiCallRequest,
+  type McpUiCallResult,
+  type McpUiRegistryApi,
+  type UiMcpTool,
+} from "../mcp/serverConfig.ts";
+import {
+  createMcpTools,
+  isReadOnlyTool,
+  mcpToolName,
+  selectExposedTools,
+  type McpClientLike,
+  type McpToolSource,
+} from "../tools/mcpTools.ts";
+import type { McpToolDef } from "../mcp/client.ts";
 
 export interface ExposedMcpTool {
   server: string;
   /** Agent-facing name (`mcp__<server>__<tool>`). */
   name: string;
   readOnly: boolean;
+  /** Raw server-side tool name (added in Wave 7; optional for old callers). */
+  tool?: string;
+  description?: string;
+  inputSchema?: McpInputSchema;
 }
 
 export interface McpRegistryOptions {
-  /** When true (default), write-capable tools are never exposed. */
+  /** When true (default), write tools are never exposed. */
   readOnlyMode?: boolean;
   /** Explicit allowlist of write tools; ignored while readOnlyMode is true. */
   allowWriteTools?: string[];
+  /** localStorage adapter for UI server configs (in-memory no-op under SSR). */
+  storage?: McpStorageLike;
+  /** localStorage key; defaults to `oa.mcp.servers.v1`. */
+  configKey?: string;
+  /** fetch used by the proxy client; defaults to global fetch. */
+  fetchImpl?: typeof fetch;
+  /** Worker origin/prefix; "" for same-origin. */
+  workerBase?: string;
+  /** Gateway route; defaults to `/api/mcp`. */
+  route?: string;
+  /** Per-request proxy timeout in ms (tests can shorten). */
+  timeoutMs?: number;
+  /** Immediately refresh newly added/edited configs. Default true. */
+  autoConnect?: boolean;
 }
 
-export class McpToolRegistry {
+const RESULT_PREVIEW_CHARS = 240;
+
+function formatResult(result: { content?: Array<{ type: string; text?: string }>; isError?: boolean; structuredContent?: unknown }): {
+  text: string;
+  truncated: boolean;
+} {
+  const blocks = Array.isArray(result?.content) ? result.content : [];
+  const parts: string[] = [];
+  for (const block of blocks) {
+    if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
+    else if (block) {
+      try {
+        parts.push(`[${block.type}] ${JSON.stringify(block).slice(0, 400)}`);
+      } catch {
+        parts.push(`[${block.type}]`);
+      }
+    }
+  }
+  let text = parts.filter(Boolean).join("\n\n");
+  if (!text && result?.structuredContent !== undefined) {
+    try {
+      text = JSON.stringify(result.structuredContent);
+    } catch {
+      text = String(result.structuredContent);
+    }
+  }
+  if (!text) text = result?.isError ? "MCP tool reported an error" : "(empty MCP result)";
+  return { text, truncated: text.length > RESULT_PREVIEW_CHARS };
+}
+
+function toUiTools(server: string, defs: McpToolDef[], source: UiMcpTool["source"]): UiMcpTool[] {
+  const out: UiMcpTool[] = [];
+  const used = new Set<string>();
+  for (const def of defs ?? []) {
+    if (!def || typeof def.name !== "string" || !def.name) continue;
+    if (used.has(def.name)) continue;
+    used.add(def.name);
+    out.push({
+      name: mcpToolName(server, def.name),
+      tool: def.name,
+      server,
+      description: typeof def.description === "string" ? def.description : "",
+      readOnly: isReadOnlyTool(def),
+      source,
+    });
+  }
+  return out;
+}
+
+export class McpToolRegistry implements McpUiRegistryApi {
   private readonly readOnlyMode: boolean;
   private readonly allowWriteTools: string[];
   private readonly toolsByName = new Map<string, Tool>();
   private readonly exposedList: ExposedMcpTool[] = [];
-  private readonly errors: Array<{ server: string; message: string }> = [];
+  private readonly errors: Array<{ server: string; message: string; reason?: McpFailureReason }> = [];
   private readonly listeners = new Set<() => void>();
+  private readonly configStore: McpServerConfigStore;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly workerBase: string;
+  private readonly route: string;
+  private readonly timeoutMs: number;
+  private readonly autoConnect: boolean;
+  private readonly clients = new Map<string, McpClient>();
+  private readonly sources = new Map<string, McpToolSource>();
+  private readonly connectedUiTools = new Map<string, UiMcpTool[]>();
+  private readonly sharedUiTools = new Map<string, UiMcpTool[]>();
+  private readonly statuses = new Map<string, McpServerStatus>();
+  private version = 0;
 
   constructor(options: McpRegistryOptions = {}) {
     this.readOnlyMode = options.readOnlyMode ?? true;
     this.allowWriteTools = (options.allowWriteTools ?? []).slice();
+    this.configStore = new McpServerConfigStore(options.storage, options.configKey);
+    // Bind the default: an unbound global `fetch` throws "Illegal invocation"
+    // when called as `this.fetchImpl(...)` inside McpClient in a browser.
+    this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.workerBase = (options.workerBase ?? "").replace(/\/+$/, "");
+    this.route = options.route ?? "/api/mcp";
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.autoConnect = options.autoConnect ?? true;
   }
 
   get tools(): Tool[] {
@@ -53,7 +171,7 @@ export class McpToolRegistry {
   }
 
   get failures(): Array<{ server: string; message: string }> {
-    return this.errors.slice();
+    return this.errors.map(({ server, message }) => ({ server, message }));
   }
 
   subscribe(listener: () => void): () => void {
@@ -63,13 +181,26 @@ export class McpToolRegistry {
     };
   }
 
+  /** Stable scalar for `useSyncExternalStore` (no new object identity per read). */
+  getSnapshot(): number {
+    return this.version;
+  }
+
+  private notify(): void {
+    this.version++;
+    for (const listener of this.listeners) listener();
+  }
+
   /** List a source through the Worker, then register its exposed tools. */
   async addSource(source: McpToolSource): Promise<ExposedMcpTool[]> {
     let defs;
     try {
       defs = await source.client.listTools();
     } catch (error) {
-      this.errors.push({ server: source.server, message: error instanceof Error ? error.message : String(error) });
+      this.errors.push({
+        server: source.server,
+        message: error instanceof Error ? error.message : String(error),
+      });
       this.notify();
       return [];
     }
@@ -83,12 +214,29 @@ export class McpToolRegistry {
       allowWriteTools: this.allowWriteTools,
     });
     for (const tool of tools) this.toolsByName.set(tool.name.toLowerCase(), tool);
+    const byName = new Map(exposed.map((item) => [item.name, item]));
     const added: ExposedMcpTool[] = [];
-    for (const item of exposed) {
-      if (this.exposedList.some((existing) => existing.name === item.name)) continue;
-      const record: ExposedMcpTool = { server: source.server, name: item.name, readOnly: item.readOnly };
+    for (const tool of tools) {
+      const item = byName.get(tool.name);
+      if (!item || this.exposedList.some((existing) => existing.name === item.name)) continue;
+      const record: ExposedMcpTool = {
+        server: source.server,
+        name: item.name,
+        readOnly: item.readOnly,
+        tool: item.def.name,
+        description: item.def.description ?? "",
+        inputSchema: item.def.inputSchema,
+      };
       this.exposedList.push(record);
       added.push(record);
+    }
+    this.sources.set(mcpServerId(source.server), source);
+    this.sharedUiTools.set(
+      mcpServerId(source.server),
+      toUiTools(source.server, defs, "shared"),
+    );
+    if (!this.statuses.has(mcpServerId(source.server))) {
+      this.statuses.set(mcpServerId(source.server), { state: "connected", message: "已连接（注入源）" });
     }
     this.notify();
     return added;
@@ -100,7 +248,214 @@ export class McpToolRegistry {
     return added;
   }
 
-  private notify(): void {
-    for (const listener of this.listeners) listener();
+  // ---- Wave 7: localStorage-backed server configs ------------------------
+
+  getConfigs(): McpServerConfig[] {
+    return this.configStore.list();
+  }
+
+  getStatus(server: string): McpServerStatus {
+    return this.statuses.get(mcpServerId(server)) ?? { state: "idle" };
+  }
+
+  addConfig(input: McpServerConfigInput): McpServerConfig {
+    const config = this.configStore.add(input);
+    this.statuses.set(config.id, { state: "idle" });
+    this.notify();
+    if (this.autoConnect) void this.refreshServer(config.id).catch(() => undefined);
+    return config;
+  }
+
+  updateConfig(server: string, patch: Partial<McpServerConfigInput>): McpServerConfig {
+    const id = mcpServerId(server);
+    const config = this.configStore.update(id, patch);
+    this.clearServerTools(id);
+    this.statuses.set(id, { state: "idle" });
+    this.notify();
+    if (this.autoConnect) void this.refreshServer(id).catch(() => undefined);
+    return config;
+  }
+
+  removeConfig(server: string, options: { confirmed?: boolean } = {}): boolean {
+    if (options.confirmed !== true) return false;
+    const id = mcpServerId(server);
+    if (!this.configStore.remove(id, options)) return false;
+    this.clearServerTools(id);
+    this.statuses.delete(id);
+    this.notify();
+    return true;
+  }
+
+  /** Handshake through the Worker proxy only; never dials the upstream URL. */
+  async testConnection(server: string): Promise<McpServerStatus> {
+    const id = mcpServerId(server);
+    const config = this.configStore.get(id);
+    if (!config) {
+      return this.setStatus(id, {
+        state: "failed",
+        reason: "invalid",
+        message: "连接失败：服务器配置不存在",
+      });
+    }
+    this.setStatus(id, { state: "testing", message: "正在通过 /api/mcp 握手…" });
+    const client = new McpClient({
+      server: id,
+      workerBase: this.workerBase,
+      route: this.route,
+      fetchImpl: this.fetchImpl,
+      timeoutMs: this.timeoutMs,
+    });
+    try {
+      const info = await client.initialize();
+      this.assertHandshake(info);
+      this.clients.set(id, client);
+      return this.setStatus(id, {
+        state: "connected",
+        message: `已连接 · ${info.protocolVersion}（经 /api/mcp 代理）`,
+      });
+    } catch (error) {
+      this.clients.delete(id);
+      const failure = classifyMcpError(error);
+      return this.setStatus(id, { state: "failed", ...failure });
+    }
+  }
+
+  private assertHandshake(info: McpInitializeResult | undefined): void {
+    if (!info || typeof info.protocolVersion !== "string" || !info.protocolVersion) {
+      throw new Error("握手失败：initialize 响应缺少 protocolVersion");
+    }
+  }
+
+  /** Refresh the tool catalogue after a config change / successful handshake. */
+  async refreshServer(server: string): Promise<UiMcpTool[]> {
+    const id = mcpServerId(server);
+    const status = await this.testConnection(id);
+    if (status.state !== "connected") {
+      this.connectedUiTools.delete(id);
+      this.pushFailure(id, status.message ?? "连接失败");
+      return [];
+    }
+    const client = this.clients.get(id);
+    if (!client) return [];
+    try {
+      const defs = await client.listTools();
+      const tools = toUiTools(id, defs, "connected");
+      this.connectedUiTools.set(id, tools);
+      this.errors.splice(0, this.errors.length, ...this.errors.filter((item) => item.server !== id));
+      await this.addSource({ server: id, client });
+      this.notify();
+      return tools;
+    } catch (error) {
+      const failure = classifyMcpError(error);
+      this.setStatus(id, { state: "failed", ...failure });
+      this.connectedUiTools.delete(id);
+      this.pushFailure(id, failure.message);
+      return [];
+    }
+  }
+
+  /** All tools visible to the UI (write tools included, but never auto-called). */
+  uiTools(): UiMcpTool[] {
+    const out: UiMcpTool[] = [];
+    const seen = new Set<string>();
+    for (const [server, tools] of [...this.connectedUiTools, ...this.sharedUiTools]) {
+      for (const tool of tools) {
+        const key = `${server}\u0000${tool.tool}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(tool);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Dispatch a UI tool call. Write-capable tools require `approved: true`; the
+   * confirmation is supplied by the modal only after the human clicks it.
+   */
+  async callTool(request: McpUiCallRequest): Promise<McpUiCallResult> {
+    const id = mcpServerId(request.server);
+    const found = this.uiTools().find(
+      (tool) =>
+        tool.server === id &&
+        (tool.tool === request.tool || tool.name === request.tool || tool.name.toLowerCase() === String(request.tool).toLowerCase()),
+    );
+    if (!found) {
+      return { ok: false, text: "", error: "工具未注册或服务器未连接", truncated: false };
+    }
+    if (!found.readOnly && request.approved !== true) {
+      return {
+        ok: false,
+        text: "",
+        error: `写操作 ${found.name} 需要用户确认，确认前不会发出调用`,
+        truncated: false,
+      };
+    }
+    const client = this.clients.get(id) ?? this.sources.get(id)?.client;
+    if (!client) {
+      return { ok: false, text: "", error: `服务器 ${id} 未连接，请先测试连接`, truncated: false };
+    }
+    try {
+      const result = await client.callTool(found.tool, request.args ?? {});
+      const formatted = formatResult(result);
+      return {
+        ok: result?.isError !== true,
+        text: formatted.text,
+        isError: result?.isError === true,
+        error: result?.isError === true ? formatted.text : undefined,
+        truncated: formatted.truncated,
+      };
+    } catch (error) {
+      const failure = classifyMcpError(error);
+      return { ok: false, text: "", error: failure.message, truncated: false };
+    }
+  }
+
+  private setStatus(server: string, status: McpServerStatus): McpServerStatus {
+    this.statuses.set(server, { ...status, at: Date.now() });
+    this.notify();
+    return this.getStatus(server);
+  }
+
+  private pushFailure(server: string, message: string, reason?: McpFailureReason): void {
+    this.errors.push({ server, message, ...(reason ? { reason } : {}) });
+    this.notify();
+  }
+
+  private clearServerTools(server: string): void {
+    const id = mcpServerId(server);
+    const prefix = `mcp__${id}__`;
+    for (let i = this.exposedList.length - 1; i >= 0; i--) {
+      if (this.exposedList[i].server === id || this.exposedList[i].name.toLowerCase().startsWith(prefix)) {
+        this.exposedList.splice(i, 1);
+      }
+    }
+    for (const name of Array.from(this.toolsByName.keys())) {
+      if (name.startsWith(prefix)) this.toolsByName.delete(name);
+    }
+    this.connectedUiTools.delete(id);
+    this.sharedUiTools.delete(id);
+    this.clients.delete(id);
+    this.sources.delete(id);
+    this.errors.splice(0, this.errors.length, ...this.errors.filter((item) => item.server !== id));
   }
 }
+
+/** Lazy, SSR-safe singleton used by the mounted panel (Wave 3 mount passes no registry prop). */
+let sharedUiRegistry: McpToolRegistry | undefined;
+export function getSharedMcpRegistry(): McpToolRegistry {
+  if (!sharedUiRegistry) sharedUiRegistry = new McpToolRegistry();
+  return sharedUiRegistry;
+}
+
+export type {
+  McpFailureReason,
+  McpServerConfig,
+  McpServerConfigInput,
+  McpServerStatus,
+  McpStorageLike,
+  McpUiCallRequest,
+  McpUiCallResult,
+  UiMcpTool,
+} from "../mcp/serverConfig.ts";
+export { McpServerConfigStore, classifyMcpError, maskMcpSecret } from "../mcp/serverConfig.ts";
