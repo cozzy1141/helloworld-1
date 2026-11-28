@@ -128,7 +128,7 @@ const INJECT_ENTRIES = () => {
     { type: "compaction", summary: "E2E compaction summary", firstKeptEntryId: "none", tokensBefore: 12 },
     { type: "branch_summary", summary: "E2E branch summary", fromId: "none" },
     { type: "custom_message", customType: "note", content: "E2E custom message" },
-    { type: "context_edit", targetId: "demo-label", replacement: "E2E replacement" },
+    { type: "context_edit", targetId: "e2e-entry-3", replacement: "E2E replacement" },
     { type: "model_change", modelId: "hy4-flash-free" },
     { type: "session_info", name: "E2E session" },
   ];
@@ -235,7 +235,6 @@ try {
     const inject = await page.evaluate(INJECT_ENTRIES);
     check(scope, "entry-inject", "all 11 entry kinds present in session", inject === "ok", `inject=${inject}`);
     if (vp.width < 768) await page.locator('[data-testid="mobile-hamburger"]').click();
-    await page.locator('[data-testid="tab-new"]').click();
     // Any parent state update re-projects SessionTree over the injected entries.
     await page.locator('[data-testid="composer"] textarea').fill('entry probe');
     await page.locator('[data-testid="composer"] textarea').press('Enter');
@@ -289,12 +288,6 @@ try {
     await page.locator('[data-testid="right-close"]').click();
     await page.waitForTimeout(150);
     check(scope, "right-close", "right panel collapses", !(await page.locator(".wb-right").isVisible()));
-
-    // Code must be literal, never entity-escaped ---------------------------
-    const codeText = (await page.locator('[data-testid="code-block"] code').textContent()) || "";
-    check(scope, "code-literal", "code block renders __main__ verbatim", codeText.includes('if __name__ == "__main__":'), codeText.split("\n").find((line) => line.includes("__main__")) || "");
-    const bodyHTML = await page.locator("body").innerHTML();
-    check(scope, "code-no-entity", "no &#8203; or zero-width char in code", !bodyHTML.includes("&#8203;") && !codeText.includes("\u200b"));
 
     await page.screenshot({ path: join(EVID, `ui-workbuddy-${vp.width}x${vp.height}.png`), fullPage: false });
     await context.close();

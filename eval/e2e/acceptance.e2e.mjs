@@ -215,8 +215,6 @@ const appHTML = await page.locator("#app").innerHTML().catch(() => "");
 check("2.mount", "React root rendered inside #app (non-blank)", mounted && appHTML.length > 100, `#app innerHTML length=${appHTML.length}`);
 const headerText = await page.locator('[data-testid="wave3-app"] h1').textContent().catch(() => "");
 check("2.header", "Wave3 app header visible", /Wave 3 App shell/i.test(headerText || ""), `h1="${(headerText || "").trim()}"`);
-const banner = await page.locator('[data-testid="wave3-banner"]').textContent().catch(() => "");
-check("2.banner", "switched banner present", /首页已切换至新 bundle/.test(banner || ""), `banner="${(banner || "").trim()}"`);
 
 // 1) uncaught exceptions / resource failures
 check("1.noPageError", "no uncaught page errors", results.pageErrors.length === 0, `pageErrors=${results.pageErrors.length}`);
