@@ -835,6 +835,18 @@ body.modal-open .content{overflow:hidden}
 .role-admin{background:var(--accent-soft);color:var(--accent)}
 .role-viewer{background:var(--info-soft);color:var(--info)}
 .mini-btn{min-height:26px;padding:2px 9px;font-size:11px}
+/* —— 设置页：调度策略表单 / 三道负载门 —— */
+.sched-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 16px;margin:8px 0}
+.sched-grid label{display:flex;flex-direction:column;gap:2px;min-width:0;color:var(--muted);font-size:12px}
+.sched-grid .input{width:100%}
+.sched-group{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+.sched-group h3{font-size:13px;font-weight:600;margin-bottom:4px}
+.sched-group textarea{width:100%;min-height:74px;resize:vertical;font-family:var(--font-mono);font-size:11px}
+.gate-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;padding:7px 0;font-size:12px;border-bottom:1px solid var(--line)}
+.gate-row:last-child{border-bottom:0}
+.gate-row b{font-variant-numeric:tabular-nums;color:var(--accent)}
+.gate-row span{color:var(--muted);overflow-wrap:anywhere}
+.sched-inline{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px}
 
 /* —— 会话生命周期 / 失败事件 —— */
 .sess-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px;align-items:start}
@@ -1164,7 +1176,7 @@ body.modal-open .content{overflow:hidden}
           </div>
         </div>
         <div class="panel" style="margin-top:12px">
-          <div class="panel-head"><div><h2>后端</h2><p>列表只读；负载门可调，保存后新会话立即生效</p></div></div>
+          <div class="panel-head"><div><h2>后端</h2><p>列表只读；顶层负载门是 preflight 硬门 <span id="rtMaxLoadHint" class="mono"></span></p></div></div>
           <div class="panel-body">
             <div class="log-tools">
               <label>负载门 max_load_per_cpu <input id="rtMaxLoad" class="input" type="number" min="0.1" step="0.1" value="1" /></label>
@@ -1172,6 +1184,97 @@ body.modal-open .content{overflow:hidden}
             </div>
             <div class="notice">preflight 的硬门槛：执行端 Load1 &gt; CPU × 该值即拒收（与内存/槽位无关）。2026-11-24 实测：2 核 Colab、缺省 1.0 时线就是 Load1 &gt; 2.0，负载在 2.0 上下抖动时新会话一会儿能上一会儿被拒。注意 sched.json 里的 remote/colab max_load_per_cpu 是另一套（只供 sched manager 用），改那里不影响 preflight；均衡打分也绕不过这道门。</div>
             <div class="tbl-wrap"><table class="tbl"><thead><tr><th>后端</th><th>地址</th><th>优先级</th><th>并发</th><th>状态</th><th>密钥</th></tr></thead><tbody id="stBackends"></tbody></table></div>
+          </div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>负载门总览</h2><p>三处 max_load_per_cpu 同名不同职；下面的值都来自磁盘当前生效配置</p></div></div>
+          <div class="panel-body"><div id="stGates"></div>
+            <div class="notice">backends.json 顶层管 preflight 拒收（Load1 &gt; CPU × 阈值）；sched.json remote/colab 只管调度器准入，改它们不会放开或收紧 preflight。均衡打分也绕不过 preflight 硬门。</div>
+          </div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>调度策略</h2><p>local / remote / affinity / colab / reap 全部可编辑；未修改的字段保存时保留磁盘原值</p></div>
+            <button class="btn primary" id="schedSave" type="button">保存调度策略</button>
+          </div>
+          <div class="panel-body">
+            <div class="sched-grid">
+              <label>调度模式
+                <select id="scMode" class="input"><option value="off">off（旧行为）</option><option value="observe">observe（只记录）</option><option value="enforce">enforce（执行）</option></select>
+              </label>
+            </div>
+            <div class="sched-group"><h3>远程执行端（sched manager 准入）</h3>
+              <div class="notice" id="scRemoteHint"></div>
+              <div class="sched-grid">
+                <label>max_load_per_cpu <input id="scRemoteMaxLoad" class="input" type="number" min="0.1" step="0.1"></label>
+                <label>mem_reserve_mb <input id="scRemoteMemReserve" class="input" type="number" min="0" step="1"></label>
+                <label>safety <input id="scRemoteSafety" class="input" type="number" min="1" step="0.1"></label>
+                <label>queue_wait_s <input id="scRemoteQueueWait" class="input" type="number" min="0" step="1"></label>
+              </div>
+              <label style="color:var(--muted);font-size:12px">est_mb（按 agent 的远端内存预算，JSON 对象） <textarea id="scRemoteEst" class="input" spellcheck="false"></textarea></label>
+            </div>
+            <div class="sched-group"><h3>Colab 临时执行端（独立的更保守准入）</h3>
+              <div class="notice" id="scColabHint"></div>
+              <div class="sched-grid">
+                <label>max_load_per_cpu <input id="scColabMaxLoad" class="input" type="number" min="0.1" step="0.1"></label>
+                <label>enabled <span class="sched-inline"><input id="scColabEnabled" type="checkbox"> 启用</span></label>
+                <label>require_lease <span class="sched-inline"><input id="scColabRequireLease" type="checkbox"> 必须有效租约</span></label>
+                <label>drain_before_s <input id="scColabDrain" class="input" type="number" min="0" step="1"></label>
+                <label>min_remaining_s <input id="scColabMinRemaining" class="input" type="number" min="0" step="1"></label>
+                <label>reserve_slots <input id="scColabReserveSlots" class="input" type="number" step="1"></label>
+                <label>max_mem_used_pct <input id="scColabMaxMem" class="input" type="number" min="0" step="1"></label>
+                <label>failure_threshold <input id="scColabFailThreshold" class="input" type="number" min="1" step="1"></label>
+                <label>failure_cooldown_s <input id="scColabCoolS" class="input" type="number" min="0" step="1"></label>
+                <label>rotation_lead_s <input id="scColabRotationLead" class="input" type="number" min="0" step="1"></label>
+                <label>affinity_scope <select id="scColabAffinityScope" class="input"><option value="lease">lease（租约换代即遗忘）</option><option value="backend">backend（只看后端名）</option></select></label>
+                <label>prefer_stable <span class="sched-inline"><input id="scColabPreferStable" type="checkbox"> 常驻执行端优先</span></label>
+              </div>
+            </div>
+            <div class="sched-group"><h3>本地预算（local）</h3>
+              <div class="sched-grid">
+                <label>cgroup <input id="scLocalCgroup" class="input" type="text" placeholder="留空=自动探测"></label>
+                <label>mem_reserve_mb <input id="scLocalMemReserve" class="input" type="number" min="0" step="1"></label>
+                <label>safety_mb <input id="scLocalSafetyMB" class="input" type="number" min="0" step="1"></label>
+                <label>max_local_cli <input id="scLocalMaxCLI" class="input" type="number" min="0" step="1"></label>
+                <label>max_local_adapters（已废弃，兼容用） <input id="scLocalMaxAdapters" class="input" type="number" min="0" step="1"></label>
+                <label>pressure_full_limit <input id="scLocalPressure" class="input" type="number" min="0" step="0.1"></label>
+                <label>resume_cost_mb <input id="scLocalResumeCost" class="input" type="number" min="0" step="1"></label>
+                <label>resume_safety_mb <input id="scLocalResumeSafety" class="input" type="number" min="0" step="1"></label>
+                <label>overflow_no_executor <span class="sched-inline"><input id="scLocalOverflow" type="checkbox"> 无执行端可溢出本地</span></label>
+                <label>pin_overflow_max <span class="sched-inline"><input id="scLocalPinOverflow" type="checkbox"> pin:local 允许越名额</span></label>
+              </div>
+              <label style="color:var(--muted);font-size:12px">agent_cost_mb（JSON 对象） <textarea id="scLocalAgentCost" class="input" spellcheck="false"></textarea></label>
+              <label style="color:var(--muted);font-size:12px">adapter_cost_mb（JSON 对象） <textarea id="scLocalAdapterCost" class="input" spellcheck="false"></textarea></label>
+            </div>
+            <div class="sched-group"><h3>会话亲和（affinity）</h3>
+              <div class="sched-grid">
+                <label>enabled <span class="sched-inline"><input id="scAffEnabled" type="checkbox"> 启用</span></label>
+                <label>ttl_hours <input id="scAffTTL" class="input" type="number" min="0" step="1"></label>
+                <label>max_entries <input id="scAffMaxEntries" class="input" type="number" min="0" step="1"></label>
+                <label>wait_s <input id="scAffWait" class="input" type="number" min="0" step="1"></label>
+                <label>strict <span class="sched-inline"><input id="scAffStrict" type="checkbox"> 严格（不悄悄换端）</span></label>
+              </div>
+            </div>
+            <div class="sched-group"><h3>残留回收（reap）</h3>
+              <div class="sched-grid">
+                <label>enabled <span class="sched-inline"><input id="scReapEnabled" type="checkbox"> 启用</span></label>
+                <label>dry_run <span class="sched-inline"><input id="scReapDryRun" type="checkbox"> 只观察</span></label>
+                <label>min_age_s <input id="scReapMinAge" class="input" type="number" min="300" step="1"></label>
+                <label>keep_newest <input id="scReapKeepNewest" class="input" type="number" min="0" step="1"></label>
+                <label>scope <select id="scReapScope" class="input"><option value="wrapper">wrapper</option><option value="tree">tree</option></select></label>
+                <label>sigkill <span class="sched-inline"><input id="scReapSigkill" type="checkbox"> 超时 SIGKILL</span></label>
+                <label>max_kills <input id="scReapMaxKills" class="input" type="number" min="0" step="1"></label>
+                <label>grace_s <input id="scReapGrace" class="input" type="number" min="0" step="1"></label>
+                <label>disconnect_zombies <span class="sched-inline"><input id="scReapZombie" type="checkbox"> 断连僵尸 acp-conn</span></label>
+                <label>zombie_min_age_s <input id="scReapZombieAge" class="input" type="number" min="0" step="1"></label>
+                <label>disconnect_queued <span class="sched-inline"><input id="scReapQueued" type="checkbox"> 排队超时断连</span></label>
+                <label>queued_timeout_s <input id="scReapQueuedTimeout" class="input" type="number" min="120" step="1"></label>
+                <label>remote_queued_timeout_s <input id="scReapRemoteQueuedTimeout" class="input" type="number" min="300" step="1"></label>
+              </div>
+            </div>
+            <div class="sched-group"><h3>Agent 默认落点（agents，JSON 对象）</h3>
+              <textarea id="scAgents" class="input" spellcheck="false"></textarea>
+              <div class="notice">保存走 save_sched 的既有校验链；表单没覆盖到的字段（如未来新增字段）保持磁盘原值。保存后本实例立即生效，另一个 dash 实例会在 2s 内自动同步。</div>
+            </div>
           </div>
         </div>
         <div class="panel" style="margin-top:12px">
@@ -2492,7 +2595,50 @@ body.modal-open .content{overflow:hidden}
   });
 
   /* ---------- 设置 ---------- */
-  var SETTINGS_BACKENDS=[];
+  // 两份配置的磁盘版本（ETag）：每次保存都回送，服务端做乐观锁校验。
+  var SETTINGS_BACKENDS=[], SETTINGS_VERSIONS={};
+  function scSet(id,v){var el=document.getElementById(id);if(el)el.value=(v===null||v===undefined)?'':String(v)}
+  function scChk(id,v){var el=document.getElementById(id);if(el)el.checked=!!v}
+  function scNum(id,def){var el=document.getElementById(id);var n=parseFloat(el?el.value:'');return isFinite(n)?n:def}
+  function scInt(id,def){var n=scNum(id,def);return Math.round(n)}
+  function scStr(id){var el=document.getElementById(id);return el?el.value:''}
+  function scObj(id,label){
+    var el=document.getElementById(id);var v=JSON.parse((el&&el.value)||'{}');
+    if(!v||typeof v!=='object'||Array.isArray(v)) throw new Error(label+' 必须是 JSON 对象');
+    return v;
+  }
+  function schedPayload(){
+    return {mode:scStr('scMode'),
+      local:{cgroup:scStr('scLocalCgroup'),mem_reserve_mb:scInt('scLocalMemReserve',0),safety_mb:scInt('scLocalSafetyMB',0),
+        max_local_cli:scInt('scLocalMaxCLI',0),max_local_adapters:scInt('scLocalMaxAdapters',0),
+        pressure_full_limit:scNum('scLocalPressure',0),resume_cost_mb:scInt('scLocalResumeCost',0),
+        resume_safety_mb:scInt('scLocalResumeSafety',0),overflow_no_executor:!!(document.getElementById('scLocalOverflow')||{}).checked,
+        pin_overflow_max:!!(document.getElementById('scLocalPinOverflow')||{}).checked,
+        agent_cost_mb:scObj('scLocalAgentCost','agent_cost_mb'),adapter_cost_mb:scObj('scLocalAdapterCost','adapter_cost_mb')},
+      remote:{mem_reserve_mb:scInt('scRemoteMemReserve',0),safety:scNum('scRemoteSafety',0),
+        max_load_per_cpu:scNum('scRemoteMaxLoad',0),queue_wait_s:scInt('scRemoteQueueWait',0),
+        est_mb:scObj('scRemoteEst','est_mb')},
+      affinity:{enabled:!!(document.getElementById('scAffEnabled')||{}).checked,ttl_hours:scInt('scAffTTL',0),
+        max_entries:scInt('scAffMaxEntries',0),wait_s:scInt('scAffWait',0),strict:!!(document.getElementById('scAffStrict')||{}).checked},
+      colab:{enabled:!!(document.getElementById('scColabEnabled')||{}).checked,
+        require_lease:!!(document.getElementById('scColabRequireLease')||{}).checked,
+        drain_before_s:scInt('scColabDrain',0),min_remaining_s:scInt('scColabMinRemaining',0),
+        reserve_slots:scInt('scColabReserveSlots',0),max_load_per_cpu:scNum('scColabMaxLoad',0),
+        max_mem_used_pct:scNum('scColabMaxMem',0),failure_threshold:scInt('scColabFailThreshold',0),
+        failure_cooldown_s:scInt('scColabCoolS',0),rotation_lead_s:scInt('scColabRotationLead',0),
+        affinity_scope:scStr('scColabAffinityScope'),prefer_stable:!!(document.getElementById('scColabPreferStable')||{}).checked},
+      reap:{enabled:!!(document.getElementById('scReapEnabled')||{}).checked,dry_run:!!(document.getElementById('scReapDryRun')||{}).checked,
+        min_age_s:scInt('scReapMinAge',0),keep_newest:scInt('scReapKeepNewest',0),scope:scStr('scReapScope'),
+        sigkill:!!(document.getElementById('scReapSigkill')||{}).checked,max_kills:scInt('scReapMaxKills',0),
+        grace_s:scInt('scReapGrace',0),disconnect_zombies:!!(document.getElementById('scReapZombie')||{}).checked,
+        zombie_min_age_s:scInt('scReapZombieAge',0),disconnect_queued:!!(document.getElementById('scReapQueued')||{}).checked,
+        queued_timeout_s:scInt('scReapQueuedTimeout',0),remote_queued_timeout_s:scInt('scReapRemoteQueuedTimeout',0)},
+      agents:scObj('scAgents','agents')};
+  }
+  function saveErr(jj){
+    if(jj&&jj.conflict) return '保存冲突：配置已被其他实例或页面修改，请刷新后重试（'+(jj.error||'')+'）';
+    return (jj&&jj.error)||'保存失败';
+  }
   // 派发方案：#rtExecList 的行顺序即 order；勾选的后端才进 order，
   // 未勾选的后端不参与派发。local 的复选框就是 include_local：balance 下
   // 勾选=本地参与均衡，priority 下勾选=本地进入优先顺序；不再另设开关。
@@ -2534,6 +2680,7 @@ body.modal-open .content{overflow:hidden}
     try{
       var r=await fetch('api/settings',{cache:'no-store'});
       var j=await r.json();
+      SETTINGS_VERSIONS=j.versions||{};
       var rt=j.routing||{};
       var mode=rt.mode||'priority';
       var sr=document.querySelector('input[name="rtScheme"][value="'+mode+'"]'); if(sr) sr.checked=true;
@@ -2563,6 +2710,43 @@ body.modal-open .content{overflow:hidden}
       var sub=$('#settingssub'); if(sub) sub.textContent=(mode==='balance'?'负载均衡':'执行器优先')+' · '+((rt.order||[]).join(' → ')||'默认顺序');
       SETTINGS_BACKENDS=j.backends||[];
       var ml=$('#rtMaxLoad'); if(ml) ml.value=(j.max_load_per_cpu||1);
+      var hint=$('#rtMaxLoadHint'); if(hint) hint.textContent='当前生效 '+((j.gates||[])[0]||{}).value+' （CPU×阈值）';
+      // 三道负载门逐条展示：值来自磁盘，不再拿本实例内存里的旧值冒充。
+      var gb=$('#stGates');
+      if(gb) gb.innerHTML=(j.gates||[]).map(function(g){
+        return '<div class="gate-row"><span class="mono">'+esc(g.source)+'</span><b>'+esc(g.value)+'</b><span>'+esc(g.effect)+'</span></div>';
+      }).join('')||'<div class="tl-muted">暂无负载门数据</div>';
+      // 调度策略表单：全部字段从磁盘回显；文本型 JSON 对象是唯一需要手工编辑的字段。
+      var sd=j.sched||{}, sl=sd.local||{}, sr=sd.remote||{}, sa=sd.affinity||{}, sc=sd.colab||{}, sp=sd.reap||{};
+      scSet('scMode',sd.mode||'observe');
+      scSet('scRemoteMaxLoad',sr.max_load_per_cpu); scSet('scRemoteMemReserve',sr.mem_reserve_mb);
+      scSet('scRemoteSafety',sr.safety); scSet('scRemoteQueueWait',sr.queue_wait_s);
+      scSet('scRemoteEst',JSON.stringify(sr.est_mb||{},null,2));
+      scSet('scColabMaxLoad',sc.max_load_per_cpu); scChk('scColabEnabled',!!sc.enabled);
+      scChk('scColabRequireLease',!!sc.require_lease); scSet('scColabDrain',sc.drain_before_s);
+      scSet('scColabMinRemaining',sc.min_remaining_s); scSet('scColabReserveSlots',sc.reserve_slots);
+      scSet('scColabMaxMem',sc.max_mem_used_pct); scSet('scColabFailThreshold',sc.failure_threshold);
+      scSet('scColabCoolS',sc.failure_cooldown_s); scSet('scColabRotationLead',sc.rotation_lead_s);
+      scSet('scColabAffinityScope',sc.affinity_scope||'lease'); scChk('scColabPreferStable',!!sc.prefer_stable);
+      scSet('scLocalCgroup',sl.cgroup||''); scSet('scLocalMemReserve',sl.mem_reserve_mb);
+      scSet('scLocalSafetyMB',sl.safety_mb); scSet('scLocalMaxCLI',sl.max_local_cli);
+      scSet('scLocalMaxAdapters',sl.max_local_adapters); scSet('scLocalPressure',sl.pressure_full_limit);
+      scSet('scLocalResumeCost',sl.resume_cost_mb); scSet('scLocalResumeSafety',sl.resume_safety_mb);
+      scChk('scLocalOverflow',!!sl.overflow_no_executor); scChk('scLocalPinOverflow',!!sl.pin_overflow_max);
+      scSet('scLocalAgentCost',JSON.stringify(sl.agent_cost_mb||{},null,2));
+      scSet('scLocalAdapterCost',JSON.stringify(sl.adapter_cost_mb||{},null,2));
+      scChk('scAffEnabled',!!sa.enabled); scSet('scAffTTL',sa.ttl_hours);
+      scSet('scAffMaxEntries',sa.max_entries); scSet('scAffWait',sa.wait_s); scChk('scAffStrict',!!sa.strict);
+      scChk('scReapEnabled',!!sp.enabled); scChk('scReapDryRun',!!sp.dry_run);
+      scSet('scReapMinAge',sp.min_age_s); scSet('scReapKeepNewest',sp.keep_newest);
+      scSet('scReapScope',sp.scope||'wrapper'); scChk('scReapSigkill',!!sp.sigkill);
+      scSet('scReapMaxKills',sp.max_kills); scSet('scReapGrace',sp.grace_s);
+      scChk('scReapZombie',!!sp.disconnect_zombies); scSet('scReapZombieAge',sp.zombie_min_age_s);
+      scChk('scReapQueued',!!sp.disconnect_queued); scSet('scReapQueuedTimeout',sp.queued_timeout_s);
+      scSet('scReapRemoteQueuedTimeout',sp.remote_queued_timeout_s);
+      scSet('scAgents',JSON.stringify(sd.agents||{},null,2));
+      var rh=$('#scRemoteHint'); if(rh) rh.textContent='当前生效 '+((j.gates||[])[1]||{}).value+'：sched manager 的远端准入，preflight 不认这里。';
+      var ch=$('#scColabHint'); if(ch) ch.textContent='当前生效 '+((j.gates||[])[2]||{}).value+'：仅 Colab 的调度准入，与 backends.json 的负载门无关。';
       var tb=$('#stBackends');
       if(tb){
         tb.innerHTML=(j.backends||[]).map(function(b){
@@ -2572,7 +2756,7 @@ body.modal-open .content{overflow:hidden}
       var paths=$('#stPaths');
       if(paths) paths.textContent='backends: '+((j.paths&&j.paths.backends)||'—')+' · sched: '+((j.paths&&j.paths.sched)||'—');
       var pre=$('#stSched');
-      if(pre) pre.textContent=JSON.stringify({mode:j.sched&&j.sched.mode,routing:j.routing,agents:j.sched&&j.sched.agents,remote_max_load_per_cpu:j.sched&&j.sched.remote&&j.sched.remote.max_load_per_cpu,colab_max_load_per_cpu:j.sched&&j.sched.colab&&j.sched.colab.max_load_per_cpu,backends_max_load_per_cpu:j.max_load_per_cpu},null,2);
+      if(pre) pre.textContent=JSON.stringify({sched:j.sched,routing:j.routing,gates:j.gates,versions:j.versions},null,2);
       // 在线状态来自 /api/state 的实时快照（settings 本身不做健康探测）。
       try{
         var rs=await fetch('api/state',{cache:'no-store'});
@@ -2592,10 +2776,26 @@ body.modal-open .content{overflow:hidden}
       var v=parseFloat(($('#rtMaxLoad')&&$('#rtMaxLoad').value)||'');
       if(isNaN(v)||v<=0){toast('max_load_per_cpu 必须 > 0','danger');return}
       try{
-        var rr=await postDash('api/settings',{op:'save_backends',backends:SETTINGS_BACKENDS,max_load_per_cpu:v});
+        var rr=await postDash('api/settings',{op:'save_backends',backends:SETTINGS_BACKENDS,max_load_per_cpu:v,expected:SETTINGS_VERSIONS});
         var jj=await rr.json();
-        if(jj.ok){toast('负载门已保存（新会话立即生效）','success');loadSettings()}
-        else toast(jj.error||'保存失败','danger');
+        if(jj.ok){SETTINGS_BACKENDS=jj.backends||[];SETTINGS_VERSIONS=jj.versions||{};toast('preflight 负载门已保存（新会话立即生效）','success');loadSettings()}
+        else toast(saveErr(jj),'danger');
+      }catch(err){toast('请求失败','danger')}
+      return;
+    }
+    if(e.target.closest('#schedSave')){
+      if(!ME.is_admin) return;
+      var payload;
+      try{ payload=schedPayload(); }
+      catch(pe){ toast('调度 JSON 字段格式错误：'+(pe.message||pe),'danger'); return; }
+      if(!(payload.remote.max_load_per_cpu>0)||!(payload.colab.max_load_per_cpu>0)){
+        toast('remote/colab max_load_per_cpu 必须 > 0','danger'); return;
+      }
+      try{
+        var sr2=await postDash('api/settings',{op:'save_sched',sched:payload,expected:SETTINGS_VERSIONS});
+        var sj=await sr2.json();
+        if(sj.ok){SETTINGS_VERSIONS=sj.versions||{};toast('调度策略已保存并生效（其他 dash 实例 2s 内同步）','success');loadSettings()}
+        else toast(saveErr(sj),'danger');
       }catch(err){toast('请求失败','danger')}
       return;
     }
@@ -2616,12 +2816,12 @@ body.modal-open .content{overflow:hidden}
     if(!orderVal.length){ toast('至少保留一个可用执行器','danger'); return; }
     var waitVal=parseInt(($('#rtAffinityWait')&&$('#rtAffinityWait').value)||'0',10);
     if(isNaN(waitVal)||waitVal<0) waitVal=0;
-    var body={op:'save_routing',routing:{mode:rtScheme(),order:orderVal,balance_metric:rtMetricVal(),include_local:orderVal.indexOf('local')>=0,failover_on_drop:!!($('#rtFailover')&&$('#rtFailover').checked),affinity_wait_s:waitVal}};
+    var body={op:'save_routing',routing:{mode:rtScheme(),order:orderVal,balance_metric:rtMetricVal(),include_local:orderVal.indexOf('local')>=0,failover_on_drop:!!($('#rtFailover')&&$('#rtFailover').checked),affinity_wait_s:waitVal},expected:SETTINGS_VERSIONS};
     try{
       var r=await postDash('api/settings',body);
       var j=await r.json();
-      if(j.ok){toast('分流策略已保存（新会话立即生效）','success');loadSettings()}
-      else toast(j.error||'保存失败','danger');
+      if(j.ok){SETTINGS_VERSIONS=j.versions||{};toast('分流策略已保存（新会话立即生效）','success');loadSettings()}
+      else toast(saveErr(j),'danger');
     }catch(err){toast('请求失败','danger')}
   });
   // 切换派发方案时即时显隐均衡口径区与说明（不保存，只改展示）。
