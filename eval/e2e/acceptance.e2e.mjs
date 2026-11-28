@@ -284,15 +284,23 @@ for (const meta of META_CASES) {
 }
 await page.screenshot({ path: join(EVID, "06-entry-rendering.png"), fullPage: true });
 
-// TaskPanel (visible; aria-label="Task ledger", default)
+// TaskPanel and Approval live in the right panel (WorkBuddy layout): open it first.
+await page.locator('[data-testid="right-toggle"]').click().catch(() => {});
+await page.waitForTimeout(200);
+
+// TaskPanel (visible once the right panel is open; aria-label="Task ledger")
 const taskPanel = await page.locator('section[aria-label="Task ledger"]').isVisible().catch(() => false);
 check("3.taskpanel.visible", "TaskPanel visible", taskPanel);
 
 // Approval (interactable: demo request -> item appears -> approve)
 const approvalVisible = await page.locator('[data-testid="approval"]').isVisible().catch(() => false);
 const countsBefore = (await page.locator('[data-testid="approval-counts"]').textContent().catch(() => "")) || "";
-await page.locator('[data-testid="approval-demo"]').click();
-await page.waitForTimeout(200);
+// Guard: if the demo button is not visible, skip the click so the script
+// records an honest FAIL instead of crashing on an uncaught TimeoutError.
+if (await page.locator('[data-testid="approval-demo"]').isVisible().catch(() => false)) {
+  await page.locator('[data-testid="approval-demo"]').click();
+  await page.waitForTimeout(200);
+}
 const itemsAfter = await page.locator('[data-testid="approval-item"]').count();
 let approved = false;
 if (itemsAfter > 0) {
