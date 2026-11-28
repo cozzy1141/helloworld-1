@@ -231,6 +231,7 @@ func RenderSpec(template Spec, d Driver, authKey string) (Spec, error) {
 //   - 外壳里 "-env" 的值改成驱动的认证 env 白名单（逗号分隔）。
 //   - 外壳里的 "-set"（及其值）整段丢弃：那是模板 agent（opencode）专属的配置，
 //     属于驱动差异，改由驱动自己的 -set 提供。
+//   - 外壳里的 "-cwd"（及其值）：仅 d.DropCwd（pi）时丢弃，避免写死工作目录。
 //   - 末尾追加驱动的 -set K=V（非密钥静态 env），再追加 ACPArgs；若首个 ACP 参数
 //     以 '-' 开头，先补 "--"，让 acp-remote 的 flag 解析在此停止。
 func rewriteArgs(args []string, d Driver) []string {
@@ -260,6 +261,14 @@ func rewriteArgs(args []string, d Driver) []string {
 		case "-set":
 			// 丢弃模板专属的 -set 及其值。
 			i++
+		case "-cwd":
+			// 仅 pi 丢弃：模板写死的工作目录会让 acp-remote 同步错目录，
+			// cwd 必须由 acp_connect 的 workingDir 决定。其它驱动保持原样。
+			if d.DropCwd {
+				i++ // 丢弃值
+				continue
+			}
+			out = append(out, a)
 		default:
 			out = append(out, a)
 		}

@@ -144,6 +144,11 @@ type Driver struct {
 	// ExtraArgs 是 acp-remote 外壳参数（如 -config-dir/-config-manifest），
 	// 放在 -fallback 与驱动 -set 之后、ACP 位置参数之前。
 	ExtraArgs []string
+	// DropCwd 让 rewriteArgs 丢弃模板外壳里的 -cwd 及其值（仅 pi 置位）。
+	// 2026-11-24 事故：pi-remote spec 写死 -cwd /home/collin/bridge，
+	// acp-remote 按它同步，会话真正的工作区反而没推。cwd 只应由
+	// acp_connect 的 workingDir 决定，见 docs/acp-remote-sync-cwd-fix.md。
+	DropCwd bool
 	// Probe 是会话前的远端功能探针。
 	Probe       Probe
 	BypassProbe string // 如何探测权限模式（文档化）
