@@ -71,6 +71,8 @@ export interface Wave3AppOptions {
 
 export interface Wave3Services {
   manager: SessionManager;
+  /** Stable per-session id sent as x-opencode-session on every proxy request. */
+  opencodeSessionId: string;
   queues: AgentQueues<AgentMessage>;
   taskStore: TaskStore;
   cronStore: CronStore;
@@ -99,7 +101,14 @@ const userMessage = (text: string): AgentMessage =>
   ({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }) as AgentMessage;
 
 export async function createWave3Services(options: Wave3AppOptions = {}): Promise<Wave3Services> {
-  const manager = SessionManager.inMemory({ systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT });
+  // Generated once at session creation. The SessionManager header is the JSONL
+  // persistence channel for session metadata (toJsonl/fromJsonl round-trip), so
+  // a restored session keeps its id and a new session gets a new one.
+  const opencodeSessionId = globalThis.crypto.randomUUID();
+  const manager = SessionManager.inMemory({
+    systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
+    header: { opencodeSessionId },
+  });
   manager.appendMessage({
     role: "assistant",
     content: [{ type: "text", text: "Wave 3 App 外壳已挂载（预览构建，首页未切换）。" }],
@@ -172,6 +181,7 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   if (options.executionBackend) budget.start();
   return {
     manager,
+    opencodeSessionId,
     queues,
     taskStore,
     cronStore,
@@ -230,7 +240,7 @@ function assistantText(message: AgentMessage | undefined): string {
 }
 
 export function Wave3App({ services }: Wave3AppProps): ReactElement {
-  const { manager, queues, taskStore, cronStore, ticker, budget, approvals, terminal, mcp } = services;
+  const { manager, opencodeSessionId, queues, taskStore, cronStore, ticker, budget, approvals, terminal, mcp } = services;
   const [budgetSnapshot, setBudgetSnapshot] = useState<BudgetSnapshot>(() => budget.snapshot());
   const [, setSessionRev] = useState(0);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -380,7 +390,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       if (!provider) throw new Error(`provider ${active.provider} 未注册`);
       const model = services.registry.getModel(active.provider, active.modelId);
       if (!model) throw new Error(`model ${label} 不在注册表中`);
-      const streamFn = createGatewayStreamFn(provider, active);
+      const streamFn = createGatewayStreamFn(provider, active, undefined, undefined, opencodeSessionId);
       const produced = await runGenerationTurn({
         model,
         systemPrompt: services.systemPrompt,
