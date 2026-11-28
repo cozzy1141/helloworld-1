@@ -1,0 +1,571 @@
+{
+  "meta": {
+    "startedAt": "2026-11-28T09:25:59.784Z",
+    "bundle": "assets/wave3-app-LylrnWbN.js",
+    "repo": "/work/one-agent-ui",
+    "base": "http://127.0.0.1:41483",
+    "finishedAt": "2026-11-28T09:26:19.551Z"
+  },
+  "viewports": {
+    "desktop-1920x1080": {
+      "viewport": {
+        "width": 1920,
+        "height": 1080
+      },
+      "checks": [
+        {
+          "id": "nav",
+          "desc": "preview page served 200",
+          "pass": true,
+          "detail": "status=200"
+        },
+        {
+          "id": "shell",
+          "desc": "wave3-app root mounted",
+          "pass": true
+        },
+        {
+          "id": "main",
+          "desc": "center conversation column present",
+          "pass": true
+        },
+        {
+          "id": "no-topbar",
+          "desc": "no global top bar",
+          "pass": true
+        },
+        {
+          "id": "title",
+          "desc": "20px conversation title present",
+          "pass": true
+        },
+        {
+          "id": "composer",
+          "desc": "floating composer visible",
+          "pass": true
+        },
+        {
+          "id": "sidebar-color",
+          "desc": "sidebar uses warm #F7F7F5",
+          "pass": true,
+          "detail": "bg=rgb(247, 247, 245)"
+        },
+        {
+          "id": "center-cap",
+          "desc": "conversation column capped at 935px",
+          "pass": true,
+          "detail": "maxWidth=935px"
+        },
+        {
+          "id": "body-font",
+          "desc": "body copy is 15px",
+          "pass": true,
+          "detail": "fontSize=15px"
+        },
+        {
+          "id": "composer-radius",
+          "desc": "composer uses 24px capsule radius",
+          "pass": true,
+          "detail": "radius=24px"
+        },
+        {
+          "id": "sidebar-280",
+          "desc": "sidebar is 280px wide",
+          "pass": true
+        },
+        {
+          "id": "sidebar-brand",
+          "desc": "brand/user row visible",
+          "pass": true
+        },
+        {
+          "id": "sidebar-collapse",
+          "desc": "collapse icon narrows sidebar to 64px",
+          "pass": true,
+          "detail": "width=64"
+        },
+        {
+          "id": "composer-send",
+          "desc": "Enter sends and grows the session",
+          "pass": true,
+          "detail": "5 entries · 0 branch points -> 6 entries · 0 branch points"
+        },
+        {
+          "id": "user-bubble",
+          "desc": "user message rendered as right bubble",
+          "pass": true
+        },
+        {
+          "id": "entry-inject",
+          "desc": "all 11 entry kinds present in session",
+          "pass": true,
+          "detail": "inject=ok"
+        },
+        {
+          "id": "entries-11",
+          "desc": "all 11 entry kinds render in SessionTree",
+          "pass": true,
+          "detail": "found=11 missing=none"
+        },
+        {
+          "id": "entries-no-fallback",
+          "desc": "no '?' fallback marker",
+          "pass": true,
+          "detail": "fallback=0"
+        },
+        {
+          "id": "right-panel",
+          "desc": "right panel opens on demand",
+          "pass": true
+        },
+        {
+          "id": "surface-budget",
+          "desc": "budget surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-mcp",
+          "desc": "mcp surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-terminal",
+          "desc": "terminal surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-approval",
+          "desc": "approval surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-diff",
+          "desc": "diff surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-cron",
+          "desc": "cron surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-tasks",
+          "desc": "tasks surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "terminal-usable",
+          "desc": "Terminal accepts commands",
+          "pass": true,
+          "detail": "y probe$$ echo ui-workbuddy （未接入执行后端：mountWave3App 传入 executionBackend 后命令将真正执行）"
+        },
+        {
+          "id": "budget-usable",
+          "desc": "budget gate reacts to tool calls",
+          "pass": true,
+          "detail": "0/200 -> 1/200"
+        },
+        {
+          "id": "mcp-empty",
+          "desc": "MCP read-only gate shows empty state",
+          "pass": true
+        },
+        {
+          "id": "right-close",
+          "desc": "right panel collapses",
+          "pass": true
+        },
+        {
+          "id": "code-literal",
+          "desc": "code block renders __main__ verbatim",
+          "pass": true,
+          "detail": "if __name__ == \"__main__\":"
+        },
+        {
+          "id": "code-no-entity",
+          "desc": "no &#8203; or zero-width char in code",
+          "pass": true
+        }
+      ]
+    },
+    "desktop-1280x800": {
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "checks": [
+        {
+          "id": "nav",
+          "desc": "preview page served 200",
+          "pass": true,
+          "detail": "status=200"
+        },
+        {
+          "id": "shell",
+          "desc": "wave3-app root mounted",
+          "pass": true
+        },
+        {
+          "id": "main",
+          "desc": "center conversation column present",
+          "pass": true
+        },
+        {
+          "id": "no-topbar",
+          "desc": "no global top bar",
+          "pass": true
+        },
+        {
+          "id": "title",
+          "desc": "20px conversation title present",
+          "pass": true
+        },
+        {
+          "id": "composer",
+          "desc": "floating composer visible",
+          "pass": true
+        },
+        {
+          "id": "sidebar-color",
+          "desc": "sidebar uses warm #F7F7F5",
+          "pass": true,
+          "detail": "bg=rgb(247, 247, 245)"
+        },
+        {
+          "id": "center-cap",
+          "desc": "conversation column capped at 935px",
+          "pass": true,
+          "detail": "maxWidth=935px"
+        },
+        {
+          "id": "body-font",
+          "desc": "body copy is 15px",
+          "pass": true,
+          "detail": "fontSize=15px"
+        },
+        {
+          "id": "composer-radius",
+          "desc": "composer uses 24px capsule radius",
+          "pass": true,
+          "detail": "radius=24px"
+        },
+        {
+          "id": "sidebar-280",
+          "desc": "sidebar is 280px wide",
+          "pass": true
+        },
+        {
+          "id": "sidebar-brand",
+          "desc": "brand/user row visible",
+          "pass": true
+        },
+        {
+          "id": "sidebar-collapse",
+          "desc": "collapse icon narrows sidebar to 64px",
+          "pass": true,
+          "detail": "width=64"
+        },
+        {
+          "id": "composer-send",
+          "desc": "Enter sends and grows the session",
+          "pass": true,
+          "detail": "5 entries · 0 branch points -> 6 entries · 0 branch points"
+        },
+        {
+          "id": "user-bubble",
+          "desc": "user message rendered as right bubble",
+          "pass": true
+        },
+        {
+          "id": "entry-inject",
+          "desc": "all 11 entry kinds present in session",
+          "pass": true,
+          "detail": "inject=ok"
+        },
+        {
+          "id": "entries-11",
+          "desc": "all 11 entry kinds render in SessionTree",
+          "pass": true,
+          "detail": "found=11 missing=none"
+        },
+        {
+          "id": "entries-no-fallback",
+          "desc": "no '?' fallback marker",
+          "pass": true,
+          "detail": "fallback=0"
+        },
+        {
+          "id": "right-panel",
+          "desc": "right panel opens on demand",
+          "pass": true
+        },
+        {
+          "id": "surface-budget",
+          "desc": "budget surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-mcp",
+          "desc": "mcp surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-terminal",
+          "desc": "terminal surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-approval",
+          "desc": "approval surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-diff",
+          "desc": "diff surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-cron",
+          "desc": "cron surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-tasks",
+          "desc": "tasks surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "terminal-usable",
+          "desc": "Terminal accepts commands",
+          "pass": true,
+          "detail": "y probe$$ echo ui-workbuddy （未接入执行后端：mountWave3App 传入 executionBackend 后命令将真正执行）"
+        },
+        {
+          "id": "budget-usable",
+          "desc": "budget gate reacts to tool calls",
+          "pass": true,
+          "detail": "0/200 -> 1/200"
+        },
+        {
+          "id": "mcp-empty",
+          "desc": "MCP read-only gate shows empty state",
+          "pass": true
+        },
+        {
+          "id": "right-close",
+          "desc": "right panel collapses",
+          "pass": true
+        },
+        {
+          "id": "code-literal",
+          "desc": "code block renders __main__ verbatim",
+          "pass": true,
+          "detail": "if __name__ == \"__main__\":"
+        },
+        {
+          "id": "code-no-entity",
+          "desc": "no &#8203; or zero-width char in code",
+          "pass": true
+        }
+      ]
+    },
+    "mobile-390x844": {
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "checks": [
+        {
+          "id": "nav",
+          "desc": "preview page served 200",
+          "pass": true,
+          "detail": "status=200"
+        },
+        {
+          "id": "shell",
+          "desc": "wave3-app root mounted",
+          "pass": true
+        },
+        {
+          "id": "main",
+          "desc": "center conversation column present",
+          "pass": true
+        },
+        {
+          "id": "no-topbar",
+          "desc": "no global top bar",
+          "pass": true
+        },
+        {
+          "id": "title",
+          "desc": "20px conversation title present",
+          "pass": true
+        },
+        {
+          "id": "composer",
+          "desc": "floating composer visible",
+          "pass": true
+        },
+        {
+          "id": "sidebar-color",
+          "desc": "sidebar uses warm #F7F7F5",
+          "pass": true,
+          "detail": "bg=rgb(247, 247, 245)"
+        },
+        {
+          "id": "center-cap",
+          "desc": "conversation column capped at 935px",
+          "pass": true,
+          "detail": "maxWidth=935px"
+        },
+        {
+          "id": "body-font",
+          "desc": "body copy is 15px",
+          "pass": true,
+          "detail": "fontSize=15px"
+        },
+        {
+          "id": "composer-radius",
+          "desc": "composer uses 24px capsule radius",
+          "pass": true,
+          "detail": "radius=24px"
+        },
+        {
+          "id": "drawer-hidden",
+          "desc": "sidebar off-screen before hamburger",
+          "pass": true,
+          "detail": "x=-320"
+        },
+        {
+          "id": "drawer-open",
+          "desc": "hamburger opens sidebar drawer",
+          "pass": true,
+          "detail": "x=0"
+        },
+        {
+          "id": "mobile-composer-width",
+          "desc": "composer spans mobile width",
+          "pass": true,
+          "detail": "width=366"
+        },
+        {
+          "id": "drawer-close",
+          "desc": "backdrop closes drawer",
+          "pass": true
+        },
+        {
+          "id": "composer-send",
+          "desc": "Enter sends and grows the session",
+          "pass": true,
+          "detail": "5 entries · 0 branch points -> 6 entries · 0 branch points"
+        },
+        {
+          "id": "user-bubble",
+          "desc": "user message rendered as right bubble",
+          "pass": true
+        },
+        {
+          "id": "entry-inject",
+          "desc": "all 11 entry kinds present in session",
+          "pass": true,
+          "detail": "inject=ok"
+        },
+        {
+          "id": "entries-11",
+          "desc": "all 11 entry kinds render in SessionTree",
+          "pass": true,
+          "detail": "found=11 missing=none"
+        },
+        {
+          "id": "entries-no-fallback",
+          "desc": "no '?' fallback marker",
+          "pass": true,
+          "detail": "fallback=0"
+        },
+        {
+          "id": "right-panel",
+          "desc": "right panel opens on demand",
+          "pass": true
+        },
+        {
+          "id": "surface-budget",
+          "desc": "budget surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-mcp",
+          "desc": "mcp surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-terminal",
+          "desc": "terminal surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-approval",
+          "desc": "approval surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-diff",
+          "desc": "diff surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-cron",
+          "desc": "cron surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "surface-tasks",
+          "desc": "tasks surface visible in right panel",
+          "pass": true
+        },
+        {
+          "id": "terminal-usable",
+          "desc": "Terminal accepts commands",
+          "pass": true,
+          "detail": "y probe$$ echo ui-workbuddy （未接入执行后端：mountWave3App 传入 executionBackend 后命令将真正执行）"
+        },
+        {
+          "id": "budget-usable",
+          "desc": "budget gate reacts to tool calls",
+          "pass": true,
+          "detail": "0/200 -> 1/200"
+        },
+        {
+          "id": "mcp-empty",
+          "desc": "MCP read-only gate shows empty state",
+          "pass": true
+        },
+        {
+          "id": "right-close",
+          "desc": "right panel collapses",
+          "pass": true
+        },
+        {
+          "id": "code-literal",
+          "desc": "code block renders __main__ verbatim",
+          "pass": true,
+          "detail": "if __name__ == \"__main__\":"
+        },
+        {
+          "id": "code-no-entity",
+          "desc": "no &#8203; or zero-width char in code",
+          "pass": true
+        }
+      ]
+    }
+  },
+  "console": [],
+  "pageErrors": [],
+  "failedRequests": [],
+  "summary": {
+    "total": 97,
+    "passed": 97,
+    "failed": [],
+    "pageErrors": 0,
+    "failedRequests": 0
+  }
+}
