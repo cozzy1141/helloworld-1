@@ -22,6 +22,11 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w -X main.Version=${VERSION}" \
         -o /out/bridge ./cmd/bridge
+# cmd/a2a-server has no main.Version symbol (see cmd/a2a-server/main.go), so it
+# must NOT get -X main.Version here or the build fails; keep only -s -w.
+RUN CGO_ENABLED=0 GOOS=linux go build \
+        -trimpath -ldflags "-s -w" \
+        -o /out/a2a-server ./cmd/a2a-server
 
 # ---------- 分发端：relay ----------
 FROM alpine:3.22 AS relay
@@ -151,6 +156,36 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/entrypoint"]
 CMD ["serve"]
 
+# ---------- A2A 服务端：a2a-server ----------
+# 每个 (backend, runtime) 一个 A2A v1.0 JSON-RPC 端点（card + JSON-RPC + 可选 /files/）。
+#   docker build --target a2a-server -t bridge-a2a-server:local -f deploy/docker/Dockerfile .
+# 独立镜像仅用于单进程试跑；控制面实际由 compose.control.yml 复用 control 镜像、
+# 换 entrypoint-a2a-server.sh 启动（见下方 control 阶段）。
+FROM alpine:3.22 AS a2a-server
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-a2a-server" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge A2A v1.0 server for one (backend, runtime) pair"
+
+# curl 供 HEALTHCHECK 探 /healthz；tzdata/ca-certificates 与其它阶段一致。
+RUN apk add --no-cache ca-certificates tzdata curl \
+    && addgroup -g 10001 bridge \
+    && adduser -D -u 10001 -G bridge -h /home/bridge -s /sbin/nologin bridge \
+    && mkdir -p /home/bridge/.local/state \
+    && chown -R bridge:bridge /home/bridge
+
+COPY --from=build /out/a2a-server /usr/local/bin/a2a-server
+COPY deploy/docker/entrypoint-a2a-server.sh /usr/local/bin/entrypoint-a2a-server.sh
+RUN chmod 0755 /usr/local/bin/a2a-server /usr/local/bin/entrypoint-a2a-server.sh
+
+USER bridge
+WORKDIR /home/bridge
+# 18993: 控制面 a2a-server 监听端口（与 compose.control.yml 的 a2a-server 对齐）。
+EXPOSE 18993
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:18993/healthz || exit 1
+ENTRYPOINT ["/usr/local/bin/entrypoint-a2a-server.sh"]
+
 # ---------- 控制面：胶水层 ----------
 # 一个镜像供 compose.control.yml 的 9 个 service 共用，只换 command/entrypoint。
 #   docker build --target control -t bridge-control:local -f deploy/docker/Dockerfile .
@@ -179,18 +214,21 @@ RUN apk add --no-cache ca-certificates tzdata bash python3 rsync openssh-client 
     && adduser -D -u 1000 -G collin -h /home/bridge -s /bin/bash collin
 
 COPY --from=build /out/bridge /usr/local/bin/bridge
+COPY --from=build /out/a2a-server /usr/local/bin/a2a-server
 COPY deploy/codeg-mcp-relay.py /usr/local/bin/codeg-mcp-relay
 COPY deploy/claude-transcript-sync.py /usr/local/bin/claude-transcript-sync
 COPY deploy/docker/entrypoint-ui-proxy.sh /usr/local/bin/entrypoint-ui-proxy.sh
 COPY deploy/docker/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-dash-tasks.sh
 COPY deploy/docker/entrypoint-path-mirror.sh /usr/local/bin/entrypoint-path-mirror.sh
+COPY deploy/docker/entrypoint-a2a-server.sh /usr/local/bin/entrypoint-a2a-server.sh
 COPY deploy/docker/healthcheck-relay.sh /usr/local/bin/healthcheck
 COPY deploy/docker/healthcheck-tcp.sh /usr/local/bin/healthcheck-tcp
-RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/codeg-mcp-relay \
+RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/codeg-mcp-relay \
         /usr/local/bin/claude-transcript-sync /usr/local/bin/entrypoint-ui-proxy.sh \
         /usr/local/bin/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-path-mirror.sh \
+        /usr/local/bin/entrypoint-a2a-server.sh \
         /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp
 
 WORKDIR /home/bridge
 # 端口由 network_mode: host 直接用宿主网络，这里只作声明。
-EXPOSE 18880 18881 19001 19002 8765 8767 18990 18995 18771
+EXPOSE 18880 18881 19001 19002 8765 8767 18990 18995 18771 18993

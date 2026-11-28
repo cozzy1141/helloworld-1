@@ -41,6 +41,28 @@ func (unwiredRunner) RunTurn(context.Context, a2aserver.TurnRequest) iter.Seq2[a
 
 func (unwiredRunner) CancelTurn(context.Context, string) error { return nil }
 
+// resolveSigningKey returns the artifact-URL signing key from either the inline
+// flag or a file. The file form keeps the secret out of `ps`. An unreadable or
+// empty file is a hard error. The key value is never logged nor echoed in an
+// error message; only the file path appears.
+func resolveSigningKey(inline, filePath string) (string, error) {
+	if filePath == "" {
+		return inline, nil
+	}
+	if inline != "" {
+		return "", errors.New("a2a-server: set only one of -file-store-signing-key or -file-store-signing-key-file")
+	}
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", fmt.Errorf("a2a-server: read -file-store-signing-key-file: %w", err)
+	}
+	key := strings.TrimSpace(string(raw))
+	if key == "" {
+		return "", fmt.Errorf("a2a-server: -file-store-signing-key-file %q is empty", filePath)
+	}
+	return key, nil
+}
+
 // openStores builds the durable task/file stores when their directories are
 // configured. An empty directory means "not configured" (nil store, SDK
 // in-memory behaviour). A file store without an explicit signing key gets an
@@ -93,6 +115,10 @@ func main() {
 		taskStoreDir     = flag.String("task-store-dir", "", "durable task store directory (empty: SDK in-memory store)")
 		fileStoreDir     = flag.String("file-store-dir", "", "artifact file store directory (empty: no /files/ route)")
 		fileStoreSignKey = flag.String("file-store-signing-key", "", "signing key for artifact URLs (empty: ephemeral random key)")
+		// -file-store-signing-key-file reads the key from a file instead of argv
+		// so the value never shows up in `ps`. Whitespace/newlines are trimmed.
+		// Mutually exclusive with -file-store-signing-key.
+		fileStoreSignKeyFile = flag.String("file-store-signing-key-file", "", "read the artifact URL signing key from this file (alternative to -file-store-signing-key)")
 	)
 	flag.Parse()
 
@@ -139,11 +165,14 @@ func main() {
 		return
 	}
 
-	taskStore, fileStore, err := openStores(*taskStoreDir, *fileStoreDir, *fileStoreSignKey, strings.TrimRight(base, "/")+"/files")
+	signKey, err := resolveSigningKey(*fileStoreSignKey, *fileStoreSignKeyFile)
 	if err != nil {
 		fatal(err)
 	}
-
+	taskStore, fileStore, err := openStores(*taskStoreDir, *fileStoreDir, signKey, strings.TrimRight(base, "/")+"/files")
+	if err != nil {
+		fatal(err)
+	}
 	executor, err := a2aserver.NewExecutor(a2aserver.ExecutorConfig{
 		Backend: string(cardCfg.Backend),
 		Runtime: *runtimeID,
