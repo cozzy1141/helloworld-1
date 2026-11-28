@@ -183,6 +183,35 @@ class DiscoverReposTest(unittest.TestCase):
         self.assertEqual(rr.discover_workspace_repos("/no/such/dir"), [])
 
 
+class ParseSessionPsCwdsTest(unittest.TestCase):
+    PS_TABLE = (
+        "BACKEND  ID      STATE      PID   AGE    ATTACH  DETAIL              OUT    STDIN  CWD                  CMD\n"
+        "colab-c  abc123  ACTIVE     4242  5m03s  1       已连接              12/34  0      /work/one-agent/sub  pi\n"
+        "colab-c  def456  SUSPENDED  4243  2m00s  2       断线 30s，45s 后回收  5/6    0      /work/newapi         pi\n"
+        "colab-c  ghi789  QUEUED     -     10s    0       排队第 3 位         0/0    0      /work/queued-dir     pi\n"
+        "colab-c  jkl012  EXITED     -     1m00s  1       已退出，待取走       0/0    0      /work/exited-dir     pi\n"
+        "colab-c  mno345  ACTIVE     4244  1m00s  1       已连接              1/2    0      /tmp/other           pi\n"
+        "colab-c  pqr678  ACTIVE     4245  30s    1       已重连 2 次         3/4    0      /work/one-agent/x    pi\n"
+        "colab-c  -       (无会话 2/5)  -    -      -       -                   -      -      -                    -\n"
+    )
+
+    def test_takes_active_and_suspended_work_tops_only(self):
+        # QUEUED/EXITED、/work 之外、空表行一律排除；同一顶层目录去重。
+        self.assertEqual(rr.parse_session_ps_cwds(self.PS_TABLE), ["newapi", "one-agent"])
+
+    def test_empty_and_header_only_return_empty(self):
+        self.assertEqual(rr.parse_session_ps_cwds(""), [])
+        self.assertEqual(rr.parse_session_ps_cwds("BACKEND  ID  STATE  CWD\n"), [])
+        self.assertEqual(rr.parse_session_ps_cwds(None), [])
+
+
+class LoggerTest(unittest.TestCase):
+    def test_logger_is_colab_lab_rotation(self):
+        # 抢救日志必须进 rotation.jsonl：日志器是 colab_lab.rotation，
+        # 不是无接收器的 rotation_rescue。
+        self.assertEqual(rr.logger.name, "colab_lab.rotation")
+
+
 class RescueWorkspaceTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -221,13 +250,26 @@ class RescueWorkspaceTest(unittest.TestCase):
         self.assertIsNotNone(summary)
         self.assertEqual(summary["ok"], ["repo-a", "repo-b"])
         self.assertEqual(summary["failed"], [])
-        # 落点带 UTC 时间戳目录，且按仓库分子目录。
+        # 落点带租约 id + UTC 时间戳目录；Pi 会话文件先拉，再拉工作区。
         stamp = rr._utc_stamp(NOW)
-        self.assertEqual(summary["dest"], str(self.dest / stamp))
-        self.assertTrue((self.dest / stamp / "repo-a").is_dir())
-        # 每个仓库一条 sync pull，精确指向旧后端端口 + /work/<repo>。
-        self.assertEqual(len(calls), 2)
-        first = calls[0]
+        self.assertEqual(summary["dest"], str(self.dest / "L1" / stamp))
+        self.assertTrue((self.dest / "L1" / stamp / "pi-sessions").is_dir())
+        self.assertTrue((self.dest / "L1" / stamp / "workspaces" / "repo-a").is_dir())
+        self.assertTrue(summary["pi_sessions_ok"])
+        self.assertEqual(summary["pi_sessions_status"], "ok")
+        self.assertEqual(summary["cwd_source"], "explicit")
+        manifest = json.loads((self.dest / "L1" / stamp / "MANIFEST.json").read_text())
+        self.assertEqual(manifest["dest"], summary["dest"])
+        self.assertEqual(manifest["ok"], ["repo-a", "repo-b"])
+        # 3 次调用：pi-sessions pull + 每个仓库一条 sync pull，精确指向旧后端
+        # 端口 + /work/<repo> / /tmp/.pi/agent/sessions。
+        self.assertEqual(len(calls), 3)
+        pi_call = calls[0]
+        self.assertEqual(pi_call[0], "/usr/bin/bridge")
+        self.assertEqual(pi_call[1:3], ["sync", "pull"])
+        self.assertTrue(pi_call[3].endswith("pi-sessions"))
+        self.assertEqual(pi_call[pi_call.index("-from") + 1], "/tmp/.pi/agent/sessions")
+        first = calls[1]
         self.assertEqual(first[0], "/usr/bin/bridge")
         self.assertEqual(first[1:3], ["sync", "pull"])
         self.assertIn("-backend", first)
@@ -236,6 +278,123 @@ class RescueWorkspaceTest(unittest.TestCase):
         # 临时配置直连旧后端 :19004，而不是代理 :19000。
         cfg_path = Path(first[first.index("-config") + 1])
         self.assertFalse(cfg_path.exists(), "临时配置应在结束后清理")
+
+    def test_pi_sessions_pull_failure_does_not_block_workspace_pulls(self):
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[cmd.index("-from") + 1] == "/tmp/.pi/agent/sessions":
+                return _FakeProc(returncode=1)
+            return _FakeProc(returncode=0)
+
+        summary = rr.rescue_workspace_before_stop(
+            "L1",
+            "colab-c",
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.token),
+            port=19004,
+            dest_root=self.dest,
+            repo_names=["repo-a"],
+            run=fake_run,
+            clock=lambda: NOW,
+        )
+        self.assertIsNotNone(summary)
+        self.assertFalse(summary["pi_sessions_ok"])
+        self.assertEqual(summary["pi_sessions_status"], "failed")
+        self.assertEqual(summary["pi_sessions_files"], 0)
+        # Pi 拉失败也不阻断工作区。
+        self.assertEqual(summary["ok"], ["repo-a"])
+
+    def test_session_ps_cwds_join_repo_list(self):
+        home = self.base / "home"
+        (home / "repo-a" / ".git").mkdir(parents=True)
+        ps_table = (
+            "BACKEND  ID      STATE      PID   AGE    ATTACH  DETAIL  OUT    STDIN  CWD  CMD\n"
+            "colab-c  abc123  ACTIVE     4242  5m03s  1       已连接  12/34  0      /work/one-agent/sub  pi\n"
+            "colab-c  def456  SUSPENDED  4243  2m00s  2       断线 30s  5/6    0      /work/newapi  pi\n"
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[1] == "session":
+                return _FakeProc(returncode=0, stdout=ps_table.encode())
+            return _FakeProc(returncode=0)
+
+        summary = rr.rescue_workspace_before_stop(
+            "L1",
+            "colab-c",
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.token),
+            port=19004,
+            dest_root=self.dest,
+            home_root=home,
+            run=fake_run,
+            clock=lambda: NOW,
+        )
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["cwd_source"], "session-ps")
+        # CWD 顶层目录 ∪ 仓库清单，去重排序。
+        self.assertEqual(summary["ok"], ["newapi", "one-agent", "repo-a"])
+        pulls = [c for c in calls if c[1:3] == ["sync", "pull"]]
+        froms = [c[c.index("-from") + 1] for c in pulls]
+        self.assertEqual(
+            froms,
+            ["/tmp/.pi/agent/sessions", "/work/newapi", "/work/one-agent", "/work/repo-a"],
+        )
+        self.assertEqual(len([c for c in calls if c[1] == "session"]), 1)
+
+    def test_session_ps_failure_falls_back_to_repos(self):
+        home = self.base / "home"
+        (home / "repo-a" / ".git").mkdir(parents=True)
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[1] == "session":
+                return _FakeProc(returncode=1, stdout=b"boom")
+            return _FakeProc(returncode=0)
+
+        summary = rr.rescue_workspace_before_stop(
+            "L1",
+            "colab-c",
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.token),
+            port=19004,
+            dest_root=self.dest,
+            home_root=home,
+            run=fake_run,
+            clock=lambda: NOW,
+        )
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["cwd_source"], "fallback-repos")
+        self.assertEqual(summary["ok"], ["repo-a"])
+
+    def test_too_many_dirs_skips_excess(self):
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            return _FakeProc(returncode=0)
+
+        repos = [f"dir-{i:02d}" for i in range(22)]
+        summary = rr.rescue_workspace_before_stop(
+            "L1",
+            "colab-c",
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.token),
+            port=19004,
+            dest_root=self.dest,
+            repo_names=repos,
+            run=fake_run,
+            clock=lambda: NOW,
+        )
+        self.assertIsNotNone(summary)
+        self.assertEqual(len(summary["ok"]), 20)
+        self.assertEqual(summary["skipped"], ["dir-20", "dir-21"])
+        # pi pull + 20 个工作区 pull。
+        self.assertEqual(len(calls), 21)
 
     def test_no_bridge_bin_returns_none(self):
         summary = rr.rescue_workspace_before_stop(
@@ -280,13 +439,13 @@ class RescueWorkspaceTest(unittest.TestCase):
             run=fake_run,
         )
         self.assertEqual(summary["failed"], ["repo-a", "repo-b"])
-        self.assertEqual(len(calls), 2)  # 单个失败不阻断下一个
+        self.assertEqual(len(calls), 3)  # pi pull + 每个仓库一条，单个失败不阻断下一个
 
     def test_deadline_skips_remaining_repos(self):
         calls: list[list[str]] = []
-        # clock 调用顺序：时间戳(1) → deadline 基准(2) → repo-a 剩余(3) →
-        # repo-b 剩余(4)。让 #3 在预算内、#4 超预算。
-        times = iter([NOW, NOW, NOW, NOW + 999])
+        # clock 调用顺序：时间戳(1) → deadline 基准(2) → pi 剩余(3) →
+        # repo-a 剩余(4) → repo-b 剩余(5)。让 #4 在预算内、#5 超预算。
+        times = iter([NOW, NOW, NOW, NOW, NOW + 999])
 
         def fake_run(cmd, **kw):
             calls.append(list(cmd))
@@ -306,7 +465,8 @@ class RescueWorkspaceTest(unittest.TestCase):
         )
         self.assertEqual(summary["ok"], ["repo-a"])
         self.assertEqual(summary["skipped"], ["repo-b"])
-        self.assertEqual(len(calls), 1)
+        # pi pull + repo-a pull；repo-b 到点放弃，不再调 bridge。
+        self.assertEqual(len(calls), 2)
 
     def test_does_not_overwrite_existing_control_plane_content(self):
         # 落点是新时间戳目录：已有同名仓库的控制面内容不受影响。
@@ -327,7 +487,9 @@ class RescueWorkspaceTest(unittest.TestCase):
         )
         self.assertTrue((existing / "keep.txt").is_file())
         self.assertEqual((existing / "keep.txt").read_text(), "control-plane")
-        self.assertTrue((self.dest / rr._utc_stamp(NOW) / "colab-lab").is_dir())
+        self.assertTrue(
+            (self.dest / "L1" / rr._utc_stamp(NOW) / "workspaces" / "colab-lab").is_dir()
+        )
 
 
 class PreStopRescueFactoryTest(unittest.TestCase):
@@ -385,15 +547,24 @@ class PreStopRescueFactoryTest(unittest.TestCase):
             run=fake_run,
         )
         summary = rescue("L1", "colab", "primary")
-        self.assertEqual(len(calls), 1)
+        # 三次调用：先 pi-sessions pull，再 session ps（取活会话 CWD），最后 sync pull。
+        self.assertEqual(len(calls), 3)
+        _pi_call, ps_call, first = calls
+        self.assertEqual(ps_call[1:3], ["session", "ps"])
+        self.assertEqual(ps_call[ps_call.index("-backend") + 1], "colab")
         # 临时配置直连 primary 的 relay 端口 19002，而不是代理 :19000。
-        self.assertEqual(cfg_urls, ["http://127.0.0.1:19002"])
-        first = calls[0]
+        self.assertEqual(
+            cfg_urls,
+            ["http://127.0.0.1:19002", "http://127.0.0.1:19002", "http://127.0.0.1:19002"],
+        )
         self.assertEqual(first[first.index("-backend") + 1], "colab")
         self.assertEqual(first[first.index("-from") + 1], "/work/repo-a")
         # rescue 现在原样返回 summary（P0-1 只改返回，清单本身不动）。
         self.assertIsNotNone(summary)
         self.assertEqual(summary["ok"], ["repo-a"])
+        self.assertTrue(summary["pi_sessions_ok"])
+        # ps 输出为空 → 回退到仓库清单。
+        self.assertEqual(summary["cwd_source"], "fallback-repos")
 
 
 if __name__ == "__main__":

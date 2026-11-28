@@ -13,16 +13,25 @@
    session ps`` 只能经代理看到“当前 target”那一台，Stop 时旧 runtime 已不是
    target，拿不到它的会话。
 
-2. ``make_pre_stop_rescue``：StopLease 之前的 best-effort 抢救。用
-   ``bridge sync pull`` 把旧运行时 ``/work/<repo>`` 的工作区拉回控制面一个
-   带时间戳的目录（**不覆盖**控制面已有内容）。任何失败只记日志，绝不阻塞
-   Stop；只拉工作区，不拉整个 runtime；有总超时上限。
+2. ``make_pre_stop_rescue``：StopLease 之前的 best-effort 抢救。先拉旧运行时
+   ``/tmp/.pi/agent/sessions`` 的 Pi 会话文件（``bridge sync pull``，不走准入），
+   再按活会话 CWD（``bridge session ps``，拿不到时回退到控制面仓库清单）把
+   ``/work/<dir>`` 的工作区拉回控制面 ``<dest_root>/<lease_id>/<UTC 时间戳>/``
+   （下含 ``pi-sessions/``、``workspaces/<dir>/``、``MANIFEST.json``）。任何失败
+   只记日志，绝不阻塞 Stop；只拉清单内的目录，不拉整个 runtime；有总超时上限。
+   sync pull 底层是流式 tar.gz，不是原子的：在途追加的 JSONL 可能截断尾行——
+   会话发现只读首行 header，不受影响；恢复最多丢在途尾行。
+
+恢复（手动流程，预热自动化是 P2 的活）：先把工作区推回新 runtime，再把
+``pi-sessions/*.jsonl`` 推到新 runtime ``/tmp/.pi/agent/sessions/``，校验每
+个 JSONL 首行能解析出 ``sessionId``，经 ``codeg_sessions.py resume`` 或 ACP
+``session/load`` 续接；失败则走 P1 转录重建。
 """
 
 from __future__ import annotations
 
 import json
-import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -33,7 +42,9 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger(__name__)
+import logging_setup
+
+logger = logging_setup.get_logger("rotation")
 
 PROXY_HOST = "127.0.0.1"
 #: 单次 /v1/health 探测超时；排空判断是每 tick（30s）做的事，必须短。
@@ -41,8 +52,21 @@ HEALTH_TIMEOUT_S = 3.0
 #: 抢救总预算 + 单个仓库预算；两者取小，整体到点即放弃。
 DEFAULT_RESCUE_TIMEOUT_S = 120.0
 DEFAULT_PER_REPO_TIMEOUT_S = 60.0
-#: 抢救回来的落点：<state>/rescue/<UTC 时间戳>/<repo>/。
+#: 抢救回来的落点：<state>/rescue/<lease_id>/<UTC 时间戳>/，下含 pi-sessions/、
+#: workspaces/<repo>/、MANIFEST.json。旧结构（无租约 id、仓库直接挂时间戳下）
+#: 是有意的破坏性变更：按旧路径读抢救结果的工具改走 summary 的 dest 字段。
 RESCUE_DIRNAME = "rescue"
+#: Pi 会话文件在旧 runtime 上的目录；sync pull 要求源是目录。
+#: session-map.json（同目录下的单文件）明确不拉：只是 pi-acp 的内存会话表
+#: 缓存，查不到它时会再遍历 JSONL 首行 header，只要 JSONL 在就能找回会话。
+PI_SESSIONS_REMOTE_DIR = "/tmp/.pi/agent/sessions"
+PI_SESSIONS_DIRNAME = "pi-sessions"
+WORKSPACES_DIRNAME = "workspaces"
+MANIFEST_FILENAME = "MANIFEST.json"
+#: 单次抢救最多拉的工作区目录数；超了记 skipped（too-many-dirs）。
+MAX_RESCUE_DIRS = 20
+#: `bridge session ps` 的单次超时；bridge 内部另有 10 秒上下文超时。
+SESSION_PS_TIMEOUT_S = 15.0
 
 
 # ── 后端名 → relay 端口 ────────────────────────────────────────────────────
@@ -219,6 +243,114 @@ def discover_workspace_repos(root: str | Path) -> list[str]:
     return sorted(names)
 
 
+#: `bridge session ps` 行尾的 OUT/STDIN/CWD 三列（`%d/%d %d %s %s` 格式，
+#: 其后是 CMD，可空）。ps 输出是 tabwriter 表格、无 JSON 模式，用行尾正则
+#: 取 CWD，不依赖列对齐空格。
+_PS_TAIL_RE = re.compile(r"(\d+/\d+)\s+(\d+)\s+(\S+)(?:\s+.*)?$")
+
+
+def parse_session_ps_cwds(text: str) -> list[str]:
+    """从 `bridge session ps` 的表格输出里取活会话的顶层 ``/work`` 目录。
+
+    只取 ``ACTIVE`` / ``SUSPENDED`` 会话的 CWD（STATE 在前三列，无空格）；
+    ``/work/one-agent/sub`` → ``one-agent``。去重、排序。``/work`` 之外的
+    CWD、表头、空表行、ERR 行一律跳过。
+    """
+    tops: set[str] = set()
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("BACKEND"):
+            continue
+        tokens = stripped.split()
+        if len(tokens) < 3 or tokens[2] not in ("ACTIVE", "SUSPENDED"):
+            continue
+        match = _PS_TAIL_RE.search(stripped)
+        if match is None:
+            continue
+        cwd = match.group(3)
+        if not cwd.startswith("/work/"):
+            continue
+        top = cwd[len("/work/"):].split("/", 1)[0]
+        if top:
+            tops.add(top)
+    return sorted(tops)
+
+
+def _session_ps_cwds(
+    *,
+    run: Callable[..., Any],
+    bridge_bin: str,
+    cfg_path: Path,
+    backend: str,
+    timeout_s: float,
+) -> list[str]:
+    """跑 `bridge session ps` 取活会话 CWD 顶层目录；任何失败返回 []。
+
+    用抢救已有的临时配置直连旧 relay 端口（ps 经代理只能看到当前 target
+    那台）。失败/超时/空表都只意味着调用方回退到仓库清单，绝不抛出。
+    """
+    try:
+        proc = run(
+            [bridge_bin, "session", "ps", "-config", str(cfg_path), "-backend", backend],
+            capture_output=True,
+            timeout=timeout_s,
+        )
+    except Exception:  # noqa: BLE001 — ps 失败只回退，不阻塞抢救
+        return []
+    if int(getattr(proc, "returncode", 1)) != 0:
+        return []
+    raw = getattr(proc, "stdout", b"") or b""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    try:
+        return parse_session_ps_cwds(text)
+    except Exception:  # noqa: BLE001 — 解析失败也只回退
+        return []
+
+
+def _sync_pull(
+    *,
+    run: Callable[..., Any],
+    bridge_bin: str,
+    dest: Path,
+    cfg_path: Path,
+    backend: str,
+    source: str,
+    timeout_s: float,
+) -> int:
+    """一次 `bridge sync pull <dest> -from <source>`，返回退出码。"""
+    cmd = [
+        bridge_bin,
+        "sync",
+        "pull",
+        str(dest),
+        "-config",
+        str(cfg_path),
+        "-backend",
+        backend,
+        "-from",
+        source,
+    ]
+    proc = run(cmd, capture_output=True, timeout=timeout_s)
+    return int(getattr(proc, "returncode", 1))
+
+
+def _count_tree(root: Path) -> tuple[int, int]:
+    """统计目录下 regular 文件数与总字节数（拉到的 Pi 会话文件量）。"""
+    files = 0
+    nbytes = 0
+    try:
+        for path in root.rglob("*"):
+            try:
+                if path.is_file():
+                    files += 1
+                    nbytes += path.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return files, nbytes
+
+
 def _utc_stamp(ts: float) -> str:
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(ts))
 
@@ -260,19 +392,42 @@ def rescue_workspace_before_stop(
     run: Callable[..., Any] | None = None,
     clock: Callable[[], float] | None = None,
 ) -> dict[str, Any] | None:
-    """Stop 旧租约前，把旧 runtime ``/work/<repo>`` 的工作区拉回控制面。
+    """Stop 旧租约前，把旧 runtime 的 Pi 会话文件与工作区拉回控制面。
 
-    落点：``<dest_root>/<UTC 时间戳>/<repo>/``——**带时间戳的新目录，不写控制面
-    在用的工作区**，因此绝不会覆盖控制面已有的（可能更新的）内容。
+    执行顺序：Pi 会话文件先拉（体积小、价值最高），再拉工作区；共用同一个
+    总 deadline（``timeout_s``），到点即放弃余项。
 
-    只逐个拉工作区仓库，不拉整个 ``/work``。总预算 ``timeout_s``，单仓
+    落点：``<dest_root>/<lease_id>/<UTC 时间戳>/``——**带租约 id 与时间戳的新
+    目录，不写控制面在用的工作区**，因此绝不会覆盖控制面已有的（可能更新的）
+    内容。下含 ``pi-sessions/``（``/tmp/.pi/agent/sessions`` 的原样拉取）、
+    ``workspaces/<dir>/``（每个工作区一个子目录）、``MANIFEST.json``（与
+    summary 同内容，供人工/后续工具直接读）。
+
+    工作区清单：``repo_names`` 显式给出时只用它（``cwd_source="explicit"``）；
+    否则主路径是 ``bridge session ps`` 的活会话 CWD 顶层目录，与
+    ``discover_workspace_repos`` 的结果取并集（``cwd_source="session-ps"``）；
+    ps 拿不到（失败、超时、空表）时回退到只用仓库清单（``cwd_source=
+    "fallback-repos"``）。清单上限 20 个目录，超了记 ``skipped``（too-many-dirs）。
+
+    只拉清单内的目录，不拉整个 ``/work``。总预算 ``timeout_s``，单项
     ``per_repo_timeout_s``，到点即放弃。任何失败（超时、目录过大、网络断、
     远端没响应、bridge 二进制缺失）只记日志并继续下一个/直接返回，**绝不抛出**。
+    返回的 summary 供控制器记 outcome；bridge 二进制缺失或整体异常时返回 None。
     """
     run = run or subprocess.run
     clock = clock or time.time
     dest_root = Path(dest_root).expanduser()
-    summary: dict[str, Any] = {"ok": [], "failed": [], "skipped": [], "dest": ""}
+    summary: dict[str, Any] = {
+        "ok": [],
+        "failed": [],
+        "skipped": [],
+        "dest": "",
+        "cwd_source": "fallback-repos",
+        "pi_sessions_ok": False,
+        "pi_sessions_status": "skipped",
+        "pi_sessions_files": 0,
+        "pi_sessions_bytes": 0,
+    }
     tmpdir: Path | None = None
     try:
         if not bridge_bin:
@@ -280,21 +435,120 @@ def rescue_workspace_before_stop(
                 "rescue_skip lease_id=%s backend=%s reason=no-bridge-bin", lease_id, backend
             )
             return None
-        repos = [r for r in (repo_names or ()) if r]
-        if not repos:
-            root = Path(home_root).expanduser() if home_root else Path.home()
-            repos = discover_workspace_repos(root)
-        if not repos:
-            logger.info("rescue_skip lease_id=%s backend=%s reason=no-repos", lease_id, backend)
-            return summary
-
-        dest = dest_root / _utc_stamp(clock())
+        dest = dest_root / str(lease_id) / _utc_stamp(clock())
         summary["dest"] = str(dest)
         tmpdir = Path(tempfile.mkdtemp(prefix="colab-rescue-"))
         cfg_path = tmpdir / "backends.json"
         _write_backend_config(cfg_path, backend=backend, port=port, token_file=token_file)
 
         deadline = clock() + max(0.0, float(timeout_s))
+
+        # ① Pi 会话文件先拉：sync pull 不走准入（显式 -backend 直接取后端，
+        # 不做 preflight、不占会话槽位），执行端 AllowedRoots 含 /tmp。
+        pi_dest = dest / PI_SESSIONS_DIRNAME
+        remaining = deadline - clock()
+        if remaining <= 0:
+            logger.warning(
+                "rescue_skip lease_id=%s backend=%s item=pi-sessions reason=deadline",
+                lease_id,
+                backend,
+            )
+        else:
+            try:
+                pi_dest.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                summary["pi_sessions_status"] = "failed"
+                logger.warning(
+                    "rescue_failed lease_id=%s backend=%s item=pi-sessions stage=mkdir error=%s",
+                    lease_id,
+                    backend,
+                    type(exc).__name__,
+                )
+            else:
+                try:
+                    rc = _sync_pull(
+                        run=run,
+                        bridge_bin=bridge_bin,
+                        dest=pi_dest,
+                        cfg_path=cfg_path,
+                        backend=backend,
+                        source=PI_SESSIONS_REMOTE_DIR,
+                        timeout_s=min(float(per_repo_timeout_s), max(1.0, remaining)),
+                    )
+                except subprocess.TimeoutExpired:
+                    summary["pi_sessions_status"] = "failed"
+                    logger.warning(
+                        "rescue_failed lease_id=%s backend=%s item=pi-sessions reason=timeout",
+                        lease_id,
+                        backend,
+                    )
+                except Exception as exc:  # noqa: BLE001 — 单项失败不影响工作区
+                    summary["pi_sessions_status"] = "failed"
+                    logger.warning(
+                        "rescue_failed lease_id=%s backend=%s item=pi-sessions error=%s",
+                        lease_id,
+                        backend,
+                        type(exc).__name__,
+                    )
+                else:
+                    if rc == 0:
+                        summary["pi_sessions_ok"] = True
+                        summary["pi_sessions_status"] = "ok"
+                        files, nbytes = _count_tree(pi_dest)
+                        summary["pi_sessions_files"] = files
+                        summary["pi_sessions_bytes"] = nbytes
+                        logger.info(
+                            "rescue_ok lease_id=%s backend=%s item=pi-sessions files=%s bytes=%s",
+                            lease_id,
+                            backend,
+                            files,
+                            nbytes,
+                        )
+                    else:
+                        summary["pi_sessions_status"] = "failed"
+                        logger.warning(
+                            "rescue_failed lease_id=%s backend=%s item=pi-sessions rc=%s",
+                            lease_id,
+                            backend,
+                            rc,
+                        )
+
+        # ② 工作区清单：活会话 CWD 为主，控制面仓库清单为辅/回退。
+        if repo_names is not None:
+            repos = [r for r in repo_names if r]
+            summary["cwd_source"] = "explicit"
+        else:
+            root = Path(home_root).expanduser() if home_root else Path.home()
+            discovered = discover_workspace_repos(root)
+            remaining = deadline - clock()
+            cwds: list[str] = []
+            if remaining > 0:
+                cwds = _session_ps_cwds(
+                    run=run,
+                    bridge_bin=bridge_bin,
+                    cfg_path=cfg_path,
+                    backend=backend,
+                    timeout_s=min(SESSION_PS_TIMEOUT_S, max(1.0, remaining)),
+                )
+            if cwds:
+                summary["cwd_source"] = "session-ps"
+                repos = sorted(set(cwds) | set(discovered))
+            else:
+                summary["cwd_source"] = "fallback-repos"
+                repos = discovered
+        if len(repos) > MAX_RESCUE_DIRS:
+            excess = repos[MAX_RESCUE_DIRS:]
+            repos = repos[:MAX_RESCUE_DIRS]
+            summary["skipped"].extend(excess)
+            logger.warning(
+                "rescue_skip lease_id=%s backend=%s reason=too-many-dirs count=%s",
+                lease_id,
+                backend,
+                len(excess),
+            )
+        if not repos:
+            logger.info("rescue_skip lease_id=%s backend=%s reason=no-repos", lease_id, backend)
+
         for repo in repos:
             remaining = deadline - clock()
             if remaining <= 0:
@@ -306,7 +560,7 @@ def rescue_workspace_before_stop(
                     repo,
                 )
                 continue
-            repo_dest = dest / repo
+            repo_dest = dest / WORKSPACES_DIRNAME / repo
             try:
                 repo_dest.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
@@ -319,25 +573,16 @@ def rescue_workspace_before_stop(
                     type(exc).__name__,
                 )
                 continue
-            cmd = [
-                bridge_bin,
-                "sync",
-                "pull",
-                str(repo_dest),
-                "-config",
-                str(cfg_path),
-                "-backend",
-                backend,
-                "-from",
-                f"/work/{repo}",
-            ]
             try:
-                proc = run(
-                    cmd,
-                    capture_output=True,
-                    timeout=min(float(per_repo_timeout_s), max(1.0, remaining)),
+                rc = _sync_pull(
+                    run=run,
+                    bridge_bin=bridge_bin,
+                    dest=repo_dest,
+                    cfg_path=cfg_path,
+                    backend=backend,
+                    source=f"/work/{repo}",
+                    timeout_s=min(float(per_repo_timeout_s), max(1.0, remaining)),
                 )
-                rc = int(getattr(proc, "returncode", 1))
                 if rc == 0:
                     summary["ok"].append(repo)
                     logger.info("rescue_ok lease_id=%s backend=%s repo=%s", lease_id, backend, repo)
@@ -367,6 +612,18 @@ def rescue_workspace_before_stop(
                     repo,
                     type(exc).__name__,
                 )
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / MANIFEST_FILENAME).write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2)
+            )
+        except OSError as exc:
+            logger.warning(
+                "rescue_manifest_failed lease_id=%s backend=%s error=%s",
+                lease_id,
+                backend,
+                type(exc).__name__,
+            )
         return summary
     except Exception as exc:  # noqa: BLE001 — 抢救整体失败也绝不能向上抛
         logger.warning(
@@ -393,7 +650,8 @@ def make_pre_stop_rescue(
 
     legacy 租约名（如 ``colab``）按 account 解析到 relay 端口（见
     ``resolve_backend_port``）。返回 ``rescue_workspace_before_stop`` 的
-    summary（原样，供控制器记录 outcome）；未知后端/异常时返回 ``None``。
+    summary（原样，供控制器记录 outcome；含 Pi 会话文件拉取结果与工作区清单）；
+    未知后端/异常时返回 ``None``。
 
     内部已做整体 try/except：任何异常只记日志。控制器侧还会再包一层，
     两道保险保证抢救失败不会阻塞 Stop。

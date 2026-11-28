@@ -606,6 +606,113 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(seen, [("L1", "colab-a", "primary")])
         self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
 
+    def _handoff_mgr(self):
+        return FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 301,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+
+    def test_rescue_outcome_recorded_in_state(self):
+        summary = {
+            "ok": ["repo-a"],
+            "failed": [],
+            "skipped": [],
+            "dest": "/state/rescue/L1/20261128T000000Z",
+            "cwd_source": "session-ps",
+            "pi_sessions_ok": True,
+            "pi_sessions_files": 3,
+            "pi_sessions_bytes": 1234,
+        }
+        mgr = self._handoff_mgr()
+        ctl = self._controller(
+            mgr, pre_stop_rescue=lambda lid, backend, account: summary
+        )
+        ctl.tick(NOW)
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+        entry = self._state()["rescue_outcomes"]["L1"]
+        self.assertEqual(entry["outcome"], "ok")
+        self.assertEqual(entry["trigger"], "stop")
+        self.assertEqual(entry["at"], NOW)
+        self.assertEqual(entry["dest"], "/state/rescue/L1/20261128T000000Z")
+        self.assertIsNone(entry["reason"])
+        self.assertEqual(entry["pi_sessions_files"], 3)
+        self.assertEqual(entry["pi_sessions_bytes"], 1234)
+        self.assertEqual(entry["workspaces_ok"], ["repo-a"])
+        self.assertEqual(entry["workspaces_failed"], [])
+        self.assertEqual(entry["cwd_source"], "session-ps")
+
+    def test_rescue_partial_outcome(self):
+        summary = {
+            "ok": ["repo-a"],
+            "failed": ["repo-b"],
+            "skipped": [],
+            "dest": "/state/rescue/L1/20261128T000000Z",
+            "cwd_source": "fallback-repos",
+            "pi_sessions_ok": True,
+            "pi_sessions_files": 2,
+            "pi_sessions_bytes": 100,
+        }
+        mgr = self._handoff_mgr()
+        ctl = self._controller(
+            mgr, pre_stop_rescue=lambda lid, backend, account: summary
+        )
+        ctl.tick(NOW)
+        entry = self._state()["rescue_outcomes"]["L1"]
+        self.assertEqual(entry["outcome"], "partial")
+        self.assertEqual(entry["workspaces_ok"], ["repo-a"])
+        self.assertEqual(entry["workspaces_failed"], ["repo-b"])
+
+    def test_rescue_failed_outcome_when_nothing_ok(self):
+        summary = {
+            "ok": [],
+            "failed": ["repo-a"],
+            "skipped": [],
+            "dest": "/state/rescue/L1/20261128T000000Z",
+            "cwd_source": "session-ps",
+            "pi_sessions_ok": False,
+            "pi_sessions_files": 0,
+            "pi_sessions_bytes": 0,
+        }
+        mgr = self._handoff_mgr()
+        ctl = self._controller(
+            mgr, pre_stop_rescue=lambda lid, backend, account: summary
+        )
+        ctl.tick(NOW)
+        self.assertEqual(self._state()["rescue_outcomes"]["L1"]["outcome"], "failed")
+
+    def test_rescue_none_records_skipped(self):
+        mgr = self._handoff_mgr()
+        ctl = self._controller(
+            mgr, pre_stop_rescue=lambda lid, backend, account: None
+        )
+        ctl.tick(NOW)
+        entry = self._state()["rescue_outcomes"]["L1"]
+        self.assertEqual(entry["outcome"], "skipped")
+        self.assertEqual(entry["reason"], "rescue returned None")
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+
+    def test_rescue_exception_records_failed_and_still_stops(self):
+        def boom(lease_id, backend, account=""):
+            raise RuntimeError("sync pull exploded")
+
+        mgr = self._handoff_mgr()
+        ctl = self._controller(mgr, pre_stop_rescue=boom)
+        ctl.tick(NOW)
+        entry = self._state()["rescue_outcomes"]["L1"]
+        self.assertEqual(entry["outcome"], "failed")
+        self.assertEqual(entry["reason"], "RuntimeError")
+        self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
+        self.assertTrue(any(a["kind"] == "rescue_failed" for a in self._state()["alerts"]))
+
     def test_rescue_failure_does_not_block_stop(self):
         # 硬要求：抢救抛异常时 Stop 仍必须执行，且留一条告警。
         # P0-2：draining 3601 秒（过 drain_max_s）才触发 Stop。
