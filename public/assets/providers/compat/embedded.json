@@ -1,0 +1,2863 @@
+{
+  "ambiguousHosts": {
+    "opencode.ai": [
+      "opencode",
+      "opencode-go"
+    ],
+    "token-plan.maas.qianwenaiapi.com": [
+      "qwen-token-plan-cn",
+      "qwen-token-plan-individual-cn"
+    ],
+    "token-plan.maas.qwencloudapi.com": [
+      "qwen-token-plan",
+      "qwen-token-plan-individual"
+    ]
+  },
+  "apis": [
+    "anthropic-messages",
+    "azure-openai-responses",
+    "bedrock-converse-stream",
+    "cloudflare-workers-ai-system-one",
+    "google-generative-ai",
+    "google-vertex",
+    "mistral-conversations",
+    "openai-codex-responses",
+    "openai-completions",
+    "openai-decisions",
+    "openai-responses",
+    "openrouter-images",
+    "pi-messages",
+    "typesafe-system-one"
+  ],
+  "hosts": {
+    "ai-gateway.vercel.sh": "vercel-ai-gateway",
+    "api.ant-ling.com": "ant-ling",
+    "api.anthropic.com": "anthropic",
+    "api.cerebras.ai": "cerebras",
+    "api.cloudflare.com": "cloudflare-workers-ai",
+    "api.deepseek.com": "deepseek",
+    "api.fireworks.ai": "fireworks",
+    "api.groq.com": "groq",
+    "api.individual.githubcopilot.com": "github-copilot",
+    "api.kimi.com": "kimi-coding",
+    "api.meta.ai": "meta",
+    "api.minimax.io": "minimax",
+    "api.minimaxi.com": "minimax-cn",
+    "api.mistral.ai": "mistral",
+    "api.moonshot.ai": "moonshotai",
+    "api.moonshot.cn": "moonshotai-cn",
+    "api.openai.com": "openai",
+    "api.together.ai": "together",
+    "api.typesafe.ai": "typesafe",
+    "api.x.ai": "xai",
+    "api.xiaomimimo.com": "xiaomi",
+    "api.z.ai": "zai",
+    "bedrock-runtime.eu-central-1.amazonaws.com": "amazon-bedrock",
+    "bedrock-runtime.us-east-1.amazonaws.com": "amazon-bedrock",
+    "chatgpt.com": "openai-codex",
+    "gateway.ai.cloudflare.com": "cloudflare-ai-gateway",
+    "generativelanguage.googleapis.com": "google",
+    "inference.baseten.co": "baseten",
+    "integrate.api.nvidia.com": "nvidia",
+    "open.bigmodel.cn": "zai-coding-cn",
+    "opencode.ai": "opencode",
+    "openrouter.ai": "openrouter",
+    "radius.pi.dev": "radius",
+    "router.huggingface.co": "huggingface",
+    "token-plan-ams.xiaomimimo.com": "xiaomi-token-plan-ams",
+    "token-plan-cn.xiaomimimo.com": "xiaomi-token-plan-cn",
+    "token-plan-sgp.xiaomimimo.com": "xiaomi-token-plan-sgp",
+    "token-plan.maas.qianwenaiapi.com": "qwen-token-plan-cn",
+    "token-plan.maas.qwencloudapi.com": "qwen-token-plan",
+    "{location}-aiplatform.googleapis.com": "google-vertex"
+  },
+  "providers": {
+    "amazon-bedrock": {
+      "bedrock-converse-stream": {
+        "defaults": {
+          "supportsStrictMode": true
+        },
+        "known": [
+          "chat:amazon.nova-2-lite-v1:0",
+          "chat:amazon.nova-lite-v1:0",
+          "chat:amazon.nova-micro-v1:0",
+          "chat:amazon.nova-pro-v1:0",
+          "chat:anthropic.claude-fable-5",
+          "chat:anthropic.claude-fable-5-1",
+          "chat:anthropic.claude-fable-5-2",
+          "chat:anthropic.claude-haiku-4-5-20251001-v1:0",
+          "chat:anthropic.claude-haiku-5-5",
+          "chat:anthropic.claude-opus-4-1-20250805-v1:0",
+          "chat:anthropic.claude-opus-4-5-20251101-v1:0",
+          "chat:anthropic.claude-opus-4-6-v1",
+          "chat:anthropic.claude-opus-4-7",
+          "chat:anthropic.claude-opus-4-8",
+          "chat:anthropic.claude-opus-5-5",
+          "chat:anthropic.claude-sonnet-4-5-20250929-v1:0",
+          "chat:anthropic.claude-sonnet-4-6",
+          "chat:anthropic.claude-sonnet-5",
+          "chat:anthropic.claude-sonnet-5-5",
+          "chat:apac.amazon.nova-lite-v1:0",
+          "chat:apac.amazon.nova-micro-v1:0",
+          "chat:apac.amazon.nova-pro-v1:0",
+          "chat:apac.anthropic.claude-sonnet-4-20250514-v1:0",
+          "chat:au.anthropic.claude-haiku-4-5-20251001-v1:0",
+          "chat:au.anthropic.claude-haiku-5-5",
+          "chat:au.anthropic.claude-opus-4-6-v1",
+          "chat:au.anthropic.claude-opus-4-7",
+          "chat:au.anthropic.claude-opus-4-8",
+          "chat:au.anthropic.claude-opus-5",
+          "chat:au.anthropic.claude-opus-5-5",
+          "chat:au.anthropic.claude-sonnet-4-5-20250929-v1:0",
+          "chat:au.anthropic.claude-sonnet-4-6",
+          "chat:au.anthropic.claude-sonnet-5",
+          "chat:au.anthropic.claude-sonnet-5-5",
+          "chat:ca.amazon.nova-lite-v1:0",
+          "chat:deepseek.v3-v1:0",
+          "chat:deepseek.v3.2",
+          "chat:eu.amazon.nova-2-lite-v1:0",
+          "chat:eu.amazon.nova-lite-v1:0",
+          "chat:eu.amazon.nova-micro-v1:0",
+          "chat:eu.amazon.nova-pro-v1:0",
+          "chat:eu.anthropic.claude-fable-5",
+          "chat:eu.anthropic.claude-haiku-4-5-20251001-v1:0",
+          "chat:eu.anthropic.claude-haiku-5-5",
+          "chat:eu.anthropic.claude-opus-4-5-20251101-v1:0",
+          "chat:eu.anthropic.claude-opus-4-6-v1",
+          "chat:eu.anthropic.claude-opus-4-7",
+          "chat:eu.anthropic.claude-opus-4-8",
+          "chat:eu.anthropic.claude-opus-5",
+          "chat:eu.anthropic.claude-opus-5-5",
+          "chat:eu.anthropic.claude-sonnet-4-20250514-v1:0",
+          "chat:eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
+          "chat:eu.anthropic.claude-sonnet-4-6",
+          "chat:eu.anthropic.claude-sonnet-5",
+          "chat:eu.anthropic.claude-sonnet-5-5",
+          "chat:eu.mistral.pixtral-large-2502-v1:0",
+          "chat:global.amazon.nova-2-lite-v1:0",
+          "chat:global.anthropic.claude-fable-5",
+          "chat:global.anthropic.claude-fable-5-1",
+          "chat:global.anthropic.claude-fable-5-2",
+          "chat:global.anthropic.claude-haiku-4-5-20251001-v1:0",
+          "chat:global.anthropic.claude-haiku-5-5",
+          "chat:global.anthropic.claude-opus-4-5-20251101-v1:0",
+          "chat:global.anthropic.claude-opus-4-6-v1",
+          "chat:global.anthropic.claude-opus-4-7",
+          "chat:global.anthropic.claude-opus-4-8",
+          "chat:global.anthropic.claude-opus-5",
+          "chat:global.anthropic.claude-opus-5-5",
+          "chat:global.anthropic.claude-sonnet-4-20250514-v1:0",
+          "chat:global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+          "chat:global.anthropic.claude-sonnet-4-6",
+          "chat:global.anthropic.claude-sonnet-5",
+          "chat:global.anthropic.claude-sonnet-5-5",
+          "chat:global.moonshotai.kimi-k3",
+          "chat:global.moonshotai.kimi-k3.1",
+          "chat:global.openai.gpt-5.6-luna",
+          "chat:global.openai.gpt-5.6-sol",
+          "chat:global.openai.gpt-5.6-terra",
+          "chat:global.openai.gpt-6-astra",
+          "chat:global.openai.gpt-6-luna",
+          "chat:global.openai.gpt-6-sol",
+          "chat:global.openai.gpt-6.1-sol",
+          "chat:global.openai.gpt-6.1-terra",
+          "chat:global.openai.gpt-6.2-astra",
+          "chat:global.openai.gpt-6.2-sol",
+          "chat:global.xai.grok-4.6",
+          "chat:global.xai.grok-4.7",
+          "chat:global.zai.glm-5.3",
+          "chat:google.gemma-4-26b-a4b",
+          "chat:google.gemma-4-31b",
+          "chat:google.gemma-4-e2b",
+          "chat:in.anthropic.claude-haiku-4-5-20251001-v1:0",
+          "chat:in.anthropic.claude-opus-5",
+          "chat:in.anthropic.claude-sonnet-5",
+          "chat:in.openai.gpt-5.6-luna",
+          "chat:in.openai.gpt-5.6-terra",
+          "chat:jp.amazon.nova-2-lite-v1:0",
+          "chat:jp.anthropic.claude-haiku-4-5-20251001-v1:0",
+          "chat:jp.anthropic.claude-haiku-5-5",
+          "chat:jp.anthropic.claude-opus-4-7",
+          "chat:jp.anthropic.claude-opus-4-8",
+          "chat:jp.anthropic.claude-opus-5",
+          "chat:jp.anthropic.claude-opus-5-5",
+          "chat:jp.anthropic.claude-sonnet-4-5-20250929-v1:0",
+          "chat:jp.anthropic.claude-sonnet-4-6",
+          "chat:jp.anthropic.claude-sonnet-5",
+          "chat:meta.llama3-1-70b-instruct-v1:0",
+          "chat:meta.llama3-1-8b-instruct-v1:0",
+          "chat:meta.llama3-3-70b-instruct-v1:0",
+          "chat:meta.llama4-maverick-17b-instruct-v1:0",
+          "chat:meta.llama4-scout-17b-instruct-v1:0",
+          "chat:minimax.minimax-m2",
+          "chat:minimax.minimax-m2.1",
+          "chat:minimax.minimax-m2.5",
+          "chat:mistral.devstral-2-123b",
+          "chat:mistral.magistral-small-2509",
+          "chat:mistral.ministral-3-14b-instruct",
+          "chat:mistral.ministral-3-3b-instruct",
+          "chat:mistral.ministral-3-8b-instruct",
+          "chat:mistral.mistral-large-3-675b-instruct",
+          "chat:mistral.pixtral-large-2502-v1:0",
+          "chat:mistral.voxtral-mini-3b-2507",
+          "chat:mistral.voxtral-small-24b-2507",
+          "chat:moonshot.kimi-k2-thinking",
+          "chat:moonshotai.kimi-k2.5",
+          "chat:nvidia.nemotron-nano-12b-v2",
+          "chat:nvidia.nemotron-nano-3-30b",
+          "chat:nvidia.nemotron-nano-9b-v2",
+          "chat:nvidia.nemotron-super-3-120b",
+          "chat:openai.gpt-5.4",
+          "chat:openai.gpt-5.5",
+          "chat:openai.gpt-5.6-luna",
+          "chat:openai.gpt-5.6-sol",
+          "chat:openai.gpt-5.6-terra",
+          "chat:openai.gpt-6-astra",
+          "chat:openai.gpt-6-luna",
+          "chat:openai.gpt-6-sol",
+          "chat:openai.gpt-6.1-sol",
+          "chat:openai.gpt-6.1-terra",
+          "chat:openai.gpt-6.2-astra",
+          "chat:openai.gpt-6.2-sol",
+          "chat:openai.gpt-oss-120b",
+          "chat:openai.gpt-oss-120b-1:0",
+          "chat:openai.gpt-oss-20b",
+          "chat:openai.gpt-oss-20b-1:0",
+          "chat:openai.gpt-oss-safeguard-120b",
+          "chat:openai.gpt-oss-safeguard-20b",
+          "chat:qwen.qwen3-235b-a22b-2507-v1:0",
+          "chat:qwen.qwen3-32b-v1:0",
+          "chat:qwen.qwen3-coder-30b-a3b-v1:0",
+          "chat:qwen.qwen3-coder-480b-a35b-v1:0",
+          "chat:qwen.qwen3-coder-next",
+          "chat:qwen.qwen3-next-80b-a3b",
+          "chat:qwen.qwen3-vl-235b-a22b",
+          "chat:us-gov.openai.gpt-oss-120b-1:0",
+          "chat:us-gov.openai.gpt-oss-20b-1:0",
+          "chat:us.amazon.nova-2-lite-v1:0",
+          "chat:us.amazon.nova-lite-v1:0",
+          "chat:us.amazon.nova-micro-v1:0",
+          "chat:us.amazon.nova-premier-v1:0",
+          "chat:us.amazon.nova-pro-v1:0",
+          "chat:us.anthropic.claude-fable-5",
+          "chat:us.anthropic.claude-fable-5-1",
+          "chat:us.anthropic.claude-fable-5-2",
+          "chat:us.anthropic.claude-haiku-4-5-20251001-v1:0",
+          "chat:us.anthropic.claude-haiku-5-5",
+          "chat:us.anthropic.claude-opus-4-1-20250805-v1:0",
+          "chat:us.anthropic.claude-opus-4-5-20251101-v1:0",
+          "chat:us.anthropic.claude-opus-4-6-v1",
+          "chat:us.anthropic.claude-opus-4-7",
+          "chat:us.anthropic.claude-opus-4-8",
+          "chat:us.anthropic.claude-opus-5",
+          "chat:us.anthropic.claude-opus-5-5",
+          "chat:us.anthropic.claude-sonnet-4-20250514-v1:0",
+          "chat:us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+          "chat:us.anthropic.claude-sonnet-4-6",
+          "chat:us.anthropic.claude-sonnet-5",
+          "chat:us.anthropic.claude-sonnet-5-5",
+          "chat:us.meta.llama3-1-70b-instruct-v1:0",
+          "chat:us.meta.llama3-1-8b-instruct-v1:0",
+          "chat:us.meta.llama3-3-70b-instruct-v1:0",
+          "chat:us.meta.llama4-maverick-17b-instruct-v1:0",
+          "chat:us.meta.llama4-scout-17b-instruct-v1:0",
+          "chat:us.mistral.pixtral-large-2502-v1:0",
+          "chat:us.moonshotai.kimi-k3",
+          "chat:us.moonshotai.kimi-k3.1",
+          "chat:us.openai.gpt-5.6-luna",
+          "chat:us.openai.gpt-5.6-sol",
+          "chat:us.openai.gpt-5.6-terra",
+          "chat:us.openai.gpt-6-astra",
+          "chat:us.openai.gpt-6-luna",
+          "chat:us.openai.gpt-6-sol",
+          "chat:us.openai.gpt-6.1-sol",
+          "chat:us.openai.gpt-6.1-terra",
+          "chat:us.openai.gpt-6.2-astra",
+          "chat:us.openai.gpt-6.2-sol",
+          "chat:us.writer.palmyra-x4-v1:0",
+          "chat:us.writer.palmyra-x5-v1:0",
+          "chat:us.xai.grok-4.6",
+          "chat:us.xai.grok-4.7",
+          "chat:us.zai.glm-5.3",
+          "chat:writer.palmyra-x4-v1:0",
+          "chat:writer.palmyra-x5-v1:0",
+          "chat:xai.grok-4.3",
+          "chat:xai.grok-4.6",
+          "chat:zai.glm-4.7",
+          "chat:zai.glm-4.7-flash",
+          "chat:zai.glm-5"
+        ],
+        "overrides": {}
+      }
+    },
+    "ant-ling": {
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "supportsLongCacheRetention": false,
+          "supportsReasoningEffort": false,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "ant-ling"
+        },
+        "known": [
+          "chat:Ling-2.6-1T",
+          "chat:Ling-2.6-flash",
+          "chat:Ring-2.6-1T"
+        ],
+        "overrides": {}
+      }
+    },
+    "anthropic": {
+      "anthropic-messages": {
+        "defaults": {
+          "allowedFallbackModels": [
+            {
+              "cost": {
+                "cacheRead": 0.5,
+                "cacheWrite": 6.25,
+                "input": 5,
+                "output": 25
+              },
+              "model": "claude-opus-4-8",
+              "provider": "anthropic"
+            },
+            {
+              "cost": {
+                "cacheRead": 0.5,
+                "cacheWrite": 6.25,
+                "input": 5,
+                "output": 25
+              },
+              "model": "claude-opus-5",
+              "provider": "anthropic"
+            }
+          ],
+          "forceAdaptiveThinking": true,
+          "supportsMidConvoEffort": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsMidConvoToolChanges": true,
+          "supportsStrictTools": true,
+          "supportsTemperature": false
+        },
+        "known": [
+          "chat:claude-fable-5",
+          "chat:claude-fable-5-1",
+          "chat:claude-fable-5-2",
+          "chat:claude-haiku-4-5",
+          "chat:claude-haiku-4-5-20251001",
+          "chat:claude-haiku-5-5",
+          "chat:claude-opus-4-5",
+          "chat:claude-opus-4-5-20251101",
+          "chat:claude-opus-4-6",
+          "chat:claude-opus-4-7",
+          "chat:claude-opus-4-8",
+          "chat:claude-opus-5",
+          "chat:claude-opus-5-5",
+          "chat:claude-sonnet-4-5",
+          "chat:claude-sonnet-4-5-20250929",
+          "chat:claude-sonnet-4-6",
+          "chat:claude-sonnet-5",
+          "chat:claude-sonnet-5-5"
+        ],
+        "overrides": {
+          "chat:claude-fable-5-2": {
+            "allowedFallbackModels": [
+              {
+                "cost": {
+                  "cacheRead": 0.5,
+                  "cacheWrite": 6.25,
+                  "input": 5,
+                  "output": 25
+                },
+                "model": "claude-opus-5",
+                "provider": "anthropic"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "azure": {
+      "azure-openai-responses": {
+        "defaults": {
+          "supportsOpenAIGrammarTools": true
+        },
+        "known": [
+          "chat:chat-latest",
+          "chat:gpt-4.1",
+          "chat:gpt-4.1-mini",
+          "chat:gpt-4o",
+          "chat:gpt-4o-2024-08-06",
+          "chat:gpt-4o-2024-11-20",
+          "chat:gpt-4o-mini",
+          "chat:gpt-5",
+          "chat:gpt-5-mini",
+          "chat:gpt-5-nano",
+          "chat:gpt-5-pro",
+          "chat:gpt-5.1",
+          "chat:gpt-5.2",
+          "chat:gpt-5.2-pro",
+          "chat:gpt-5.3-codex",
+          "chat:gpt-5.4",
+          "chat:gpt-5.4-mini",
+          "chat:gpt-5.4-nano",
+          "chat:gpt-5.4-pro",
+          "chat:gpt-5.5",
+          "chat:gpt-5.5-pro",
+          "chat:gpt-5.6-cyber",
+          "chat:gpt-5.6-luna",
+          "chat:gpt-5.6-sol",
+          "chat:gpt-5.6-terra",
+          "chat:gpt-6-astra",
+          "chat:gpt-6-cyber",
+          "chat:gpt-6-luna",
+          "chat:gpt-6-sol",
+          "chat:gpt-6.1-sol",
+          "chat:gpt-6.1-terra",
+          "chat:gpt-6.2-astra",
+          "chat:gpt-6.2-sol",
+          "chat:gpt-daybreak-blue-latest",
+          "chat:gpt-daybreak-red-latest",
+          "chat:o3",
+          "chat:o3-pro"
+        ],
+        "overrides": {}
+      },
+      "openai-completions": {
+        "defaults": {
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsLongCacheRetention": false,
+          "supportsMidConvoSystemMessages": true,
+          "supportsStrictMode": true,
+          "thinkingFormat": "openai"
+        },
+        "known": [
+          "chat:deepseek-v4-pro"
+        ],
+        "overrides": {}
+      }
+    },
+    "baseten": {
+      "openai-completions": {
+        "defaults": {
+          "chatTemplateArgs": {
+            "enable_thinking": {
+              "$var": "thinking.enabled"
+            }
+          },
+          "maxTokensField": "max_tokens",
+          "sendSessionAffinityHeaders": true,
+          "supportsLongCacheRetention": false,
+          "supportsReasoningEffort": true,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "supportsUsageInStreaming": true,
+          "thinkingFormat": "openai"
+        },
+        "known": [
+          "chat:deepseek-ai/DeepSeek-V4-Flash-0731",
+          "chat:deepseek-ai/DeepSeek-V4-Pro-0813",
+          "chat:deepseek-ai/DeepSeek-V4.1-Flash",
+          "chat:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+          "chat:deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast",
+          "chat:deepseek-ai/DeepSeek-V4.1-Flash-Fast",
+          "chat:meta-models/muse-spark-open",
+          "chat:moonshotai/Kimi-K3",
+          "chat:moonshotai/Kimi-K3.1-Pro",
+          "chat:nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
+          "chat:nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B",
+          "chat:openai/gpt-oss-120b",
+          "chat:reflection/Beam-1.0",
+          "chat:zai-org/GLM-5.2",
+          "chat:zai-org/GLM-5.2-Fast",
+          "chat:zai-org/GLM-5.3",
+          "chat:zai-org/GLM-5.3-Fast",
+          "chat:zai-org/GLM-5.3-Flash"
+        ],
+        "overrides": {
+          "chat:nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B": {
+            "supportsReasoningEffort": false,
+            "thinkingFormat": "baseten"
+          },
+          "chat:zai-org/GLM-5.2": {
+            "thinkingFormat": "baseten"
+          },
+          "chat:zai-org/GLM-5.2-Fast": {
+            "thinkingFormat": "baseten"
+          }
+        }
+      }
+    },
+    "cerebras": {
+      "openai-completions": {
+        "defaults": {
+          "supportsStore": false
+        },
+        "known": [
+          "chat:gpt-oss-120b",
+          "chat:qwen-3.8-27b"
+        ],
+        "overrides": {}
+      }
+    },
+    "cloudflare-ai-gateway": {
+      "anthropic-messages": {
+        "defaults": {
+          "forceAdaptiveThinking": true,
+          "sendSessionAffinityHeaders": true,
+          "supportsTemperature": false
+        },
+        "known": [
+          "chat:claude-fable-5",
+          "chat:claude-fable-5-1",
+          "chat:claude-fable-5-2",
+          "chat:claude-haiku-4-5",
+          "chat:claude-haiku-5-5",
+          "chat:claude-opus-4-5",
+          "chat:claude-opus-4-6",
+          "chat:claude-opus-4-7",
+          "chat:claude-opus-4-8",
+          "chat:claude-opus-5",
+          "chat:claude-opus-5-5",
+          "chat:claude-sonnet-4-5",
+          "chat:claude-sonnet-4-6",
+          "chat:claude-sonnet-5",
+          "chat:claude-sonnet-5-5"
+        ],
+        "overrides": {}
+      },
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "requiresReasoningContentOnAssistantMessages": true,
+          "sendSessionAffinityHeaders": true,
+          "supportsLongCacheRetention": false,
+          "supportsReasoningEffort": false,
+          "supportsStore": false,
+          "thinkingFormat": "deepseek"
+        },
+        "known": [
+          "chat:workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731",
+          "chat:workers-ai/@cf/deepseek-ai/deepseek-v4-pro-0813",
+          "chat:workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+          "chat:workers-ai/@cf/google/gemma-4-26b-a4b-it",
+          "chat:workers-ai/@cf/ibm-granite/granite-4.0-h-micro",
+          "chat:workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+          "chat:workers-ai/@cf/meta/llama-4-scout-17b-16e-instruct",
+          "chat:workers-ai/@cf/mistralai/mistral-small-3.1-24b-instruct",
+          "chat:workers-ai/@cf/moonshotai/kimi-k2.6",
+          "chat:workers-ai/@cf/moonshotai/kimi-k2.7-code",
+          "chat:workers-ai/@cf/nvidia/nemotron-3-120b-a12b",
+          "chat:workers-ai/@cf/openai/gpt-oss-120b",
+          "chat:workers-ai/@cf/openai/gpt-oss-20b",
+          "chat:workers-ai/@cf/qwen/qwen3-30b-a3b-fp8",
+          "chat:workers-ai/@cf/qwen/qwen3.8-27b",
+          "chat:workers-ai/@cf/thinkingmachines/inkling-2-small",
+          "chat:workers-ai/@cf/zai-org/glm-4.7-flash",
+          "chat:workers-ai/@cf/zai-org/glm-5.2",
+          "chat:workers-ai/@cf/zai-org/glm-5.3",
+          "chat:workers-ai/@cf/zai-org/glm-5.3-flash"
+        ],
+        "overrides": {}
+      },
+      "openai-responses": {
+        "defaults": {
+          "supportsOpenAIGrammarTools": true,
+          "supportsStrictMode": true
+        },
+        "known": [
+          "chat:gpt-4.1",
+          "chat:gpt-4.1-mini",
+          "chat:gpt-4.1-nano",
+          "chat:gpt-4o",
+          "chat:gpt-4o-mini",
+          "chat:gpt-5",
+          "chat:gpt-5-mini",
+          "chat:gpt-5-nano",
+          "chat:gpt-5.1",
+          "chat:gpt-5.4",
+          "chat:gpt-5.4-mini",
+          "chat:gpt-5.4-nano",
+          "chat:gpt-5.4-pro",
+          "chat:gpt-5.5",
+          "chat:gpt-5.5-pro",
+          "chat:gpt-5.6-luna",
+          "chat:gpt-5.6-sol",
+          "chat:gpt-5.6-terra",
+          "chat:gpt-6-astra",
+          "chat:gpt-6-luna",
+          "chat:gpt-6-sol",
+          "chat:gpt-6.1-sol",
+          "chat:gpt-6.1-terra",
+          "chat:gpt-6.2-astra",
+          "chat:gpt-6.2-sol",
+          "chat:o3",
+          "chat:o3-mini",
+          "chat:o4-mini"
+        ],
+        "overrides": {}
+      }
+    },
+    "cloudflare-workers-ai": {
+      "cloudflare-workers-ai-system-one": {
+        "defaults": {
+          "imageInput": "images"
+        },
+        "known": [
+          "classifier:@cf/cloudflare/clef",
+          "classifier:@cf/cloudflare/clef-flash",
+          "classifier:@cf/cloudflare/clef-omni",
+          "classifier:typesafe/jev",
+          "classifier:typesafe/jev-1.14.0"
+        ],
+        "overrides": {
+          "classifier:typesafe/jev": {
+            "imageInput": "assets"
+          },
+          "classifier:typesafe/jev-1.14.0": {
+            "imageInput": "assets"
+          }
+        }
+      },
+      "openai-completions": {
+        "defaults": {
+          "requiresNonNullAssistantContent": true,
+          "requiresReasoningContentOnAssistantMessages": true,
+          "sendSessionAffinityHeaders": true,
+          "supportsLongCacheRetention": false,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "deepseek"
+        },
+        "known": [
+          "chat:@cf/deepseek-ai/deepseek-v4-flash-0731",
+          "chat:@cf/deepseek-ai/deepseek-v4-pro-0813",
+          "chat:@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+          "chat:@cf/google/gemma-4-26b-a4b-it",
+          "chat:@cf/ibm-granite/granite-4.0-h-micro",
+          "chat:@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+          "chat:@cf/meta/llama-4-scout-17b-16e-instruct",
+          "chat:@cf/mistralai/mistral-small-3.1-24b-instruct",
+          "chat:@cf/moonshotai/kimi-k2.6",
+          "chat:@cf/moonshotai/kimi-k2.7-code",
+          "chat:@cf/nvidia/nemotron-3-120b-a12b",
+          "chat:@cf/openai/gpt-oss-120b",
+          "chat:@cf/openai/gpt-oss-20b",
+          "chat:@cf/qwen/qwen3-30b-a3b-fp8",
+          "chat:@cf/qwen/qwen3.8-27b",
+          "chat:@cf/thinkingmachines/inkling-2-small",
+          "chat:@cf/zai-org/glm-4.7-flash",
+          "chat:@cf/zai-org/glm-5.2",
+          "chat:@cf/zai-org/glm-5.3",
+          "chat:@cf/zai-org/glm-5.3-flash"
+        ],
+        "overrides": {}
+      }
+    },
+    "deepseek": {
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "deepseek"
+        },
+        "known": [
+          "chat:deepseek-flash",
+          "chat:deepseek-v4-pro"
+        ],
+        "overrides": {}
+      }
+    },
+    "fireworks": {
+      "anthropic-messages": {
+        "defaults": {
+          "allowEmptySignature": true,
+          "forceAdaptiveThinking": true,
+          "sendSessionAffinityHeaders": true,
+          "supportsCacheControlOnTools": false,
+          "supportsEagerToolInputStreaming": false,
+          "supportsLongCacheRetention": false
+        },
+        "known": [
+          "chat:accounts/fireworks/models/deepseek-v4p1-flash",
+          "chat:accounts/fireworks/models/deepseek-v4p1-flash-1017",
+          "chat:accounts/fireworks/models/ember-1",
+          "chat:accounts/fireworks/models/hy4-flash",
+          "chat:accounts/fireworks/models/minimax-m3",
+          "chat:accounts/fireworks/models/minimax-m3p1-flash",
+          "chat:accounts/fireworks/models/muse-spark-open",
+          "chat:accounts/fireworks/models/qwen3p8-2p4t-a95b",
+          "chat:accounts/fireworks/models/qwen3p8-max",
+          "chat:accounts/fireworks/models/qwen4-max",
+          "chat:accounts/fireworks/models/ultramarine-1-flash-us",
+          "chat:accounts/fireworks/routers/deepseek-flash-latest",
+          "chat:accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+          "chat:accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot",
+          "chat:accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+          "chat:accounts/fireworks/routers/deepseek-v4p1-flash-1017-us",
+          "chat:accounts/fireworks/routers/deepseek-v4p1-flash-spot",
+          "chat:accounts/fireworks/routers/deepseek-v4p1-flash-us",
+          "chat:accounts/fireworks/routers/kimi-fast-latest",
+          "chat:accounts/fireworks/routers/kimi-latest",
+          "chat:accounts/fireworks/routers/minimax-latest",
+          "chat:accounts/fireworks/routers/qwen-max-latest"
+        ],
+        "overrides": {}
+      },
+      "openai-completions": {
+        "defaults": {
+          "requiresReasoningContentOnAssistantMessages": true,
+          "sendSessionAffinityHeaders": true,
+          "supportsLongCacheRetention": false,
+          "supportsMidConvoSystemMessages": true,
+          "supportsMidConvoToolAdditions": true,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "openai"
+        },
+        "known": [
+          "chat:accounts/fireworks/models/glm-5p3",
+          "chat:accounts/fireworks/models/glm-5p3-flash",
+          "chat:accounts/fireworks/models/kimi-k3",
+          "chat:accounts/fireworks/models/kimi-k3p1-pro",
+          "chat:accounts/fireworks/routers/glm-5p3-fast",
+          "chat:accounts/fireworks/routers/glm-5p3-spot",
+          "chat:accounts/fireworks/routers/glm-5p3-us",
+          "chat:accounts/fireworks/routers/glm-fast-latest",
+          "chat:accounts/fireworks/routers/glm-flash-latest",
+          "chat:accounts/fireworks/routers/glm-latest",
+          "chat:accounts/fireworks/routers/kimi-k3-fast",
+          "chat:accounts/fireworks/routers/kimi-k3-us",
+          "chat:accounts/fireworks/routers/kimi-k3p1-pro-us"
+        ],
+        "overrides": {}
+      }
+    },
+    "github-copilot": {
+      "anthropic-messages": {
+        "defaults": {
+          "forceAdaptiveThinking": true,
+          "supportsEagerToolInputStreaming": false,
+          "supportsMidConvoSystemMessages": true,
+          "supportsStrictTools": true,
+          "supportsTemperature": false
+        },
+        "known": [
+          "chat:claude-fable-5",
+          "chat:claude-fable-5.1",
+          "chat:claude-fable-5.2",
+          "chat:claude-haiku-4.5",
+          "chat:claude-haiku-5.5",
+          "chat:claude-opus-4.8",
+          "chat:claude-opus-5.5",
+          "chat:claude-sonnet-4.6",
+          "chat:claude-sonnet-5",
+          "chat:claude-sonnet-5.5"
+        ],
+        "overrides": {}
+      },
+      "openai-completions": {
+        "defaults": {
+          "supportsMidConvoSystemMessages": true,
+          "supportsReasoningEffort": true,
+          "supportsStore": false,
+          "supportsStrictMode": true
+        },
+        "known": [
+          "chat:gemini-3.8-flash",
+          "chat:gemini-4-argon",
+          "chat:gemini-4-carbon",
+          "chat:gemini-4-hydrogen",
+          "chat:gemini-4-neon",
+          "chat:kimi-k3"
+        ],
+        "overrides": {}
+      },
+      "openai-decisions": {
+        "defaults": {},
+        "known": [
+          "classifier:gpt-6-luna-decisions"
+        ],
+        "overrides": {}
+      },
+      "openai-responses": {
+        "defaults": {
+          "supportsAdditionalTools": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsOpenAIGrammarTools": true,
+          "supportsStrictMode": true
+        },
+        "known": [
+          "chat:gpt-5.3-codex",
+          "chat:gpt-5.4-nano",
+          "chat:gpt-5.6-luna",
+          "chat:gpt-5.6-sol",
+          "chat:gpt-6-astra",
+          "chat:gpt-6-luna",
+          "chat:gpt-6-sol",
+          "chat:gpt-6.1-sol",
+          "chat:gpt-6.1-terra",
+          "chat:gpt-6.2-astra",
+          "chat:gpt-6.2-sol",
+          "chat:grok-4.5",
+          "chat:grok-4.6",
+          "chat:grok-4.7",
+          "chat:mai-code-1.1-flash",
+          "chat:mai-code-2",
+          "chat:mai-code-2-flash"
+        ],
+        "overrides": {}
+      },
+      "typesafe-system-one": {
+        "defaults": {},
+        "known": [
+          "classifier:microsoft-decision-1"
+        ],
+        "overrides": {}
+      }
+    },
+    "google": {
+      "google-generative-ai": {
+        "defaults": {},
+        "known": [
+          "chat:deep-research-max-preview-04-2026",
+          "chat:deep-research-preview-04-2026",
+          "chat:gemini-2.5-flash",
+          "chat:gemini-2.5-flash-lite",
+          "chat:gemini-2.5-pro",
+          "chat:gemini-3-flash-preview",
+          "chat:gemini-3.1-flash-lite",
+          "chat:gemini-3.1-pro-preview",
+          "chat:gemini-3.1-pro-preview-customtools",
+          "chat:gemini-3.5-flash",
+          "chat:gemini-3.5-flash-lite",
+          "chat:gemini-3.6-flash",
+          "chat:gemini-3.7-flash",
+          "chat:gemini-3.8-flash",
+          "chat:gemini-4-argon",
+          "chat:gemini-4-carbon",
+          "chat:gemini-4-hydrogen",
+          "chat:gemini-4-neon",
+          "chat:gemini-flash-latest",
+          "chat:gemini-flash-lite-latest",
+          "chat:gemini-pro-latest",
+          "chat:gemini-robotics-er-2-preview",
+          "chat:gemma-4-26b-a4b-it",
+          "chat:gemma-4-31b-it"
+        ],
+        "overrides": {}
+      }
+    },
+    "google-vertex": {
+      "google-vertex": {
+        "defaults": {},
+        "known": [
+          "chat:gemini-2.5-flash",
+          "chat:gemini-2.5-flash-lite",
+          "chat:gemini-2.5-pro",
+          "chat:gemini-3-flash-preview",
+          "chat:gemini-3.1-flash-lite",
+          "chat:gemini-3.1-pro-preview",
+          "chat:gemini-3.1-pro-preview-customtools",
+          "chat:gemini-3.5-flash",
+          "chat:gemini-3.5-flash-lite",
+          "chat:gemini-3.6-flash",
+          "chat:gemini-3.7-flash",
+          "chat:gemini-3.8-flash",
+          "chat:gemini-4-argon",
+          "chat:gemini-4-carbon",
+          "chat:gemini-4-hydrogen",
+          "chat:gemini-4-neon",
+          "chat:gemini-robotics-er-2-preview"
+        ],
+        "overrides": {}
+      }
+    },
+    "groq": {
+      "openai-completions": {
+        "defaults": {
+          "supportsStrictMode": true
+        },
+        "known": [
+          "chat:openai/gpt-oss-120b",
+          "chat:openai/gpt-oss-20b",
+          "chat:openai/gpt-oss-safeguard-20b",
+          "chat:qwen/qwen3.8-27b"
+        ],
+        "overrides": {}
+      }
+    },
+    "huggingface": {
+      "openai-completions": {
+        "defaults": {
+          "supportsStrictMode": true
+        },
+        "known": [
+          "chat:CohereLabs/command-a-plus-05-2026-bf16",
+          "chat:MiniMaxAI/MiniMax-M2",
+          "chat:MiniMaxAI/MiniMax-M2.1",
+          "chat:MiniMaxAI/MiniMax-M2.5",
+          "chat:MiniMaxAI/MiniMax-M2.7",
+          "chat:MiniMaxAI/MiniMax-M3",
+          "chat:MiniMaxAI/MiniMax-M3.1-Flash",
+          "chat:NousResearch/Hermes-3-Llama-3.1-70B",
+          "chat:Qwen/Qwen2.5-Coder-32B-Instruct",
+          "chat:Qwen/Qwen3-235B-A22B-Instruct-2507",
+          "chat:Qwen/Qwen3-235B-A22B-Thinking-2507",
+          "chat:Qwen/Qwen3-30B-A3B",
+          "chat:Qwen/Qwen3-30B-A3B-Instruct-2507",
+          "chat:Qwen/Qwen3-32B",
+          "chat:Qwen/Qwen3-8B",
+          "chat:Qwen/Qwen3-Coder-30B-A3B-Instruct",
+          "chat:Qwen/Qwen3-Coder-480B-A35B-Instruct",
+          "chat:Qwen/Qwen3-Coder-Next",
+          "chat:Qwen/Qwen3-Next-80B-A3B-Instruct",
+          "chat:Qwen/Qwen3-VL-235B-A22B-Instruct",
+          "chat:Qwen/Qwen3-VL-30B-A3B-Instruct",
+          "chat:Qwen/Qwen3.5-122B-A10B",
+          "chat:Qwen/Qwen3.5-27B",
+          "chat:Qwen/Qwen3.5-35B-A3B",
+          "chat:Qwen/Qwen3.5-397B-A17B",
+          "chat:Qwen/Qwen3.5-9B",
+          "chat:Qwen/Qwen3.6-27B",
+          "chat:Qwen/Qwen3.6-35B-A3B",
+          "chat:Qwen/Qwen3.8-2.4T-A95B",
+          "chat:Qwen/Qwen3.8-27B",
+          "chat:Qwen/Qwen3.8-Flash-Next",
+          "chat:Qwen/Qwen3.8-Flash-Next-FP8",
+          "chat:XiaomiMiMo/MiMo-V2.5",
+          "chat:XiaomiMiMo/MiMo-V2.5-Pro",
+          "chat:deepseek-ai/DeepSeek-R1",
+          "chat:deepseek-ai/DeepSeek-R1-0528",
+          "chat:deepseek-ai/DeepSeek-V3",
+          "chat:deepseek-ai/DeepSeek-V3-0324",
+          "chat:deepseek-ai/DeepSeek-V3.1",
+          "chat:deepseek-ai/DeepSeek-V3.2",
+          "chat:deepseek-ai/DeepSeek-V4-Flash",
+          "chat:deepseek-ai/DeepSeek-V4-Flash-0731",
+          "chat:deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
+          "chat:deepseek-ai/DeepSeek-V4-Pro",
+          "chat:deepseek-ai/DeepSeek-V4-Pro-0813",
+          "chat:deepseek-ai/DeepSeek-V4.1-Flash",
+          "chat:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+          "chat:google/gemma-3-12b-it",
+          "chat:google/gemma-3-27b-it",
+          "chat:google/gemma-3-4b-it",
+          "chat:google/gemma-4-26B-A4B-it",
+          "chat:google/gemma-4-31B-it",
+          "chat:ibm-granite/granite-4.2-8b",
+          "chat:inclusionAI/Ling-3.0-flash",
+          "chat:inclusionAI/Ling-3.0-flash-Fin",
+          "chat:inclusionAI/Ling-3.0-flash-VL",
+          "chat:inclusionAI/Ling-3.1-flash",
+          "chat:meta-llama/Llama-3.1-70B-Instruct",
+          "chat:meta-llama/Llama-3.1-8B-Instruct",
+          "chat:meta-llama/Llama-3.2-1B-Instruct",
+          "chat:meta-llama/Llama-3.2-3B-Instruct",
+          "chat:meta-llama/Llama-3.3-70B-Instruct",
+          "chat:meta-llama/Llama-4-Maverick-17B-128E-Instruct",
+          "chat:meta-llama/Llama-4-Scout-17B-16E-Instruct",
+          "chat:meta-models/Muse-Glimmer-30B",
+          "chat:meta-models/Muse-Spark-Open-816B-A42B",
+          "chat:mistralai/Mistral-Large-4-1T-A52B",
+          "chat:moonshotai/Kimi-K2-Instruct",
+          "chat:moonshotai/Kimi-K2-Instruct-0905",
+          "chat:moonshotai/Kimi-K2-Thinking",
+          "chat:moonshotai/Kimi-K2.5",
+          "chat:moonshotai/Kimi-K2.6",
+          "chat:moonshotai/Kimi-K2.7-Code",
+          "chat:moonshotai/Kimi-K3",
+          "chat:moonshotai/Kimi-K3.1-Pro",
+          "chat:nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+          "chat:nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8",
+          "chat:nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16",
+          "chat:nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+          "chat:nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+          "chat:nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
+          "chat:openai/gpt-oss-120b",
+          "chat:openai/gpt-oss-20b",
+          "chat:openai/gpt-oss-safeguard-20b",
+          "chat:reflection/Beam-1.0-501B-A23B",
+          "chat:stepfun-ai/Step-3.5-Flash",
+          "chat:stepfun-ai/Step-3.7-Flash",
+          "chat:tencent/Hy3",
+          "chat:tencent/Hy4",
+          "chat:tencent/Hy4-flash",
+          "chat:tencent/Hy4-preview",
+          "chat:thinkingmachines/Inkling",
+          "chat:thinkingmachines/Inkling-2-Mini",
+          "chat:thinkingmachines/Inkling-2-Small",
+          "chat:thinkingmachines/Inkling-Small",
+          "chat:zai-org/GLM-4.5",
+          "chat:zai-org/GLM-4.5-Air",
+          "chat:zai-org/GLM-4.5V",
+          "chat:zai-org/GLM-4.6",
+          "chat:zai-org/GLM-4.6V",
+          "chat:zai-org/GLM-4.6V-Flash",
+          "chat:zai-org/GLM-4.7",
+          "chat:zai-org/GLM-4.7-Flash",
+          "chat:zai-org/GLM-5",
+          "chat:zai-org/GLM-5.1",
+          "chat:zai-org/GLM-5.2",
+          "chat:zai-org/GLM-5.3",
+          "chat:zai-org/GLM-5.3-Flash"
+        ],
+        "overrides": {}
+      }
+    },
+    "kimi-coding": {
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsMidConvoToolAdditions": true,
+          "supportsReasoningEffort": true,
+          "supportsStore": false,
+          "supportsStrictMode": false,
+          "thinkingFormat": "openai"
+        },
+        "known": [
+          "chat:k3",
+          "chat:k3-256k",
+          "chat:k3.1-pro",
+          "chat:k3.1-pro-highspeed",
+          "chat:kimi-for-coding",
+          "chat:kimi-for-coding-highspeed"
+        ],
+        "overrides": {
+          "chat:kimi-for-coding-highspeed": {
+            "supportsReasoningEffort": false,
+            "thinkingFormat": "deepseek"
+          }
+        }
+      }
+    },
+    "meta": {
+      "openai-responses": {
+        "defaults": {},
+        "known": [
+          "chat:muse-ember-1.0",
+          "chat:muse-spark-1.1",
+          "chat:muse-spark-1.2",
+          "chat:muse-spark-1.2-contributor",
+          "chat:muse-spark-1.3",
+          "chat:muse-spark-1.3-contributor",
+          "chat:muse-wonder-1.0"
+        ],
+        "overrides": {}
+      }
+    },
+    "minimax": {
+      "anthropic-messages": {
+        "defaults": {
+          "forceAdaptiveThinking": true
+        },
+        "known": [
+          "chat:MiniMax-M2.7",
+          "chat:MiniMax-M2.7-highspeed",
+          "chat:MiniMax-M3",
+          "chat:MiniMax-M3.1-Flash"
+        ],
+        "overrides": {}
+      }
+    },
+    "minimax-cn": {
+      "anthropic-messages": {
+        "defaults": {
+          "forceAdaptiveThinking": true
+        },
+        "known": [
+          "chat:MiniMax-M2.7",
+          "chat:MiniMax-M2.7-highspeed",
+          "chat:MiniMax-M3",
+          "chat:MiniMax-M3.1-Flash"
+        ],
+        "overrides": {}
+      }
+    },
+    "mistral": {
+      "mistral-conversations": {
+        "defaults": {},
+        "known": [
+          "chat:codestral-2508",
+          "chat:codestral-latest",
+          "chat:deepseek-v4-1-flash-1017",
+          "chat:glm-5-2",
+          "chat:magistral-medium-latest",
+          "chat:ministral-14b-2512",
+          "chat:ministral-14b-latest",
+          "chat:ministral-3b-2512",
+          "chat:ministral-3b-latest",
+          "chat:ministral-8b-2512",
+          "chat:ministral-8b-latest",
+          "chat:mistral-large-2512",
+          "chat:mistral-large-4",
+          "chat:mistral-large-latest",
+          "chat:mistral-medium-2604",
+          "chat:mistral-medium-latest",
+          "chat:mistral-small-2603",
+          "chat:mistral-small-latest",
+          "chat:voxtral-small-2507",
+          "chat:voxtral-small-latest",
+          "chat:zai-glm-5-2",
+          "chat:zai-glm-5-3",
+          "chat:zai-glm-5-3-flash"
+        ],
+        "overrides": {}
+      }
+    },
+    "moonshotai": {
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsMidConvoToolAdditions": true,
+          "supportsReasoningEffort": false,
+          "supportsStore": false,
+          "supportsStrictMode": false,
+          "thinkingFormat": "deepseek"
+        },
+        "known": [
+          "chat:kimi-k2.6",
+          "chat:kimi-k2.7-code",
+          "chat:kimi-k2.7-code-highspeed",
+          "chat:kimi-k3",
+          "chat:kimi-k3.1-pro",
+          "chat:kimi-k3.1-pro-highspeed"
+        ],
+        "overrides": {
+          "chat:kimi-k3": {
+            "supportsReasoningEffort": true,
+            "thinkingFormat": "openai"
+          },
+          "chat:kimi-k3.1-pro": {
+            "supportsReasoningEffort": true,
+            "thinkingFormat": "openai"
+          },
+          "chat:kimi-k3.1-pro-highspeed": {
+            "supportsReasoningEffort": true,
+            "thinkingFormat": "openai"
+          }
+        }
+      }
+    },
+    "moonshotai-cn": {
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsMidConvoToolAdditions": true,
+          "supportsReasoningEffort": false,
+          "supportsStore": false,
+          "supportsStrictMode": false,
+          "thinkingFormat": "deepseek"
+        },
+        "known": [
+          "chat:kimi-k2.6",
+          "chat:kimi-k2.7-code",
+          "chat:kimi-k2.7-code-highspeed",
+          "chat:kimi-k3",
+          "chat:kimi-k3.1-pro",
+          "chat:kimi-k3.1-pro-highspeed"
+        ],
+        "overrides": {
+          "chat:kimi-k3": {
+            "supportsReasoningEffort": true,
+            "thinkingFormat": "openai"
+          },
+          "chat:kimi-k3.1-pro": {
+            "supportsReasoningEffort": true,
+            "thinkingFormat": "openai"
+          },
+          "chat:kimi-k3.1-pro-highspeed": {
+            "supportsReasoningEffort": true,
+            "thinkingFormat": "openai"
+          }
+        }
+      }
+    },
+    "nvidia": {
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "supportsLongCacheRetention": false,
+          "supportsReasoningEffort": false,
+          "supportsStore": false,
+          "supportsStrictMode": false
+        },
+        "known": [
+          "chat:google/gemma-3-12b-it",
+          "chat:google/gemma-3-4b-it",
+          "chat:minimaxai/minimax-m3.1-flash",
+          "chat:nvidia/cosmos-reason2-8b",
+          "chat:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+          "chat:nvidia/nemotron-3-ultra-550b-a55b",
+          "chat:nvidia/nemotron-3.5-lightning-30b-a3b",
+          "chat:nvidia/nemotron-3.5-super-vl-120b-a12b",
+          "chat:poolside/laguna-xs-2.1",
+          "chat:stepfun-ai/step-5-preview",
+          "chat:z-ai/glm-5.3-flash"
+        ],
+        "overrides": {}
+      }
+    },
+    "openai": {
+      "openai-decisions": {
+        "defaults": {},
+        "known": [
+          "classifier:gpt-6-luna"
+        ],
+        "overrides": {}
+      },
+      "openai-responses": {
+        "defaults": {
+          "supportsAdditionalTools": true,
+          "supportsExplicitPromptCacheMode": true,
+          "supportsMidConvoEffort": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsOpenAIGrammarTools": true,
+          "supportsStrictMode": true,
+          "supportsToolSearch": true
+        },
+        "known": [
+          "chat:chat-latest",
+          "chat:gpt-4.1",
+          "chat:gpt-4.1-mini",
+          "chat:gpt-4o",
+          "chat:gpt-4o-2024-08-06",
+          "chat:gpt-4o-2024-11-20",
+          "chat:gpt-4o-mini",
+          "chat:gpt-5",
+          "chat:gpt-5-mini",
+          "chat:gpt-5-nano",
+          "chat:gpt-5-pro",
+          "chat:gpt-5.1",
+          "chat:gpt-5.2",
+          "chat:gpt-5.2-pro",
+          "chat:gpt-5.3-codex",
+          "chat:gpt-5.4",
+          "chat:gpt-5.4-mini",
+          "chat:gpt-5.4-nano",
+          "chat:gpt-5.4-pro",
+          "chat:gpt-5.5",
+          "chat:gpt-5.5-pro",
+          "chat:gpt-5.6-cyber",
+          "chat:gpt-5.6-luna",
+          "chat:gpt-5.6-sol",
+          "chat:gpt-5.6-terra",
+          "chat:gpt-6-astra",
+          "chat:gpt-6-cyber",
+          "chat:gpt-6-luna",
+          "chat:gpt-6-sol",
+          "chat:gpt-6.1-sol",
+          "chat:gpt-6.1-terra",
+          "chat:gpt-6.2-astra",
+          "chat:gpt-6.2-sol",
+          "chat:gpt-daybreak-blue-latest",
+          "chat:gpt-daybreak-red-latest",
+          "chat:o3",
+          "chat:o3-pro"
+        ],
+        "overrides": {}
+      }
+    },
+    "openai-codex": {
+      "openai-codex-responses": {
+        "defaults": {
+          "supportsAdditionalTools": true,
+          "supportsMidConvoEffort": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsOpenAIGrammarTools": true,
+          "supportsToolSearch": true
+        },
+        "known": [
+          "chat:gpt-5.6-luna",
+          "chat:gpt-5.6-sol",
+          "chat:gpt-5.6-terra",
+          "chat:gpt-6-astra",
+          "chat:gpt-6-luna",
+          "chat:gpt-6-sol",
+          "chat:gpt-6.1-sol",
+          "chat:gpt-6.1-terra",
+          "chat:gpt-6.2-astra",
+          "chat:gpt-6.2-sol"
+        ],
+        "overrides": {}
+      }
+    },
+    "opencode": {
+      "anthropic-messages": {
+        "defaults": {
+          "allowEmptySignature": true,
+          "forceAdaptiveThinking": true,
+          "supportsMidConvoEffort": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsTemperature": false
+        },
+        "known": [
+          "chat:claude-fable-5",
+          "chat:claude-fable-5-1",
+          "chat:claude-fable-5-2",
+          "chat:claude-haiku-4-5",
+          "chat:claude-haiku-5-5",
+          "chat:claude-opus-4-5",
+          "chat:claude-opus-4-6",
+          "chat:claude-opus-4-7",
+          "chat:claude-opus-4-8",
+          "chat:claude-opus-5",
+          "chat:claude-opus-5-5",
+          "chat:claude-sonnet-4-5",
+          "chat:claude-sonnet-4-6",
+          "chat:claude-sonnet-5",
+          "chat:claude-sonnet-5-5",
+          "chat:qwen3.5-plus",
+          "chat:qwen3.6-plus",
+          "chat:qwen3.8-flash"
+        ],
+        "overrides": {}
+      },
+      "google-generative-ai": {
+        "defaults": {},
+        "known": [
+          "chat:gemini-3.5-flash",
+          "chat:gemini-3.5-flash-lite",
+          "chat:gemini-3.6-flash",
+          "chat:gemini-3.7-flash",
+          "chat:gemini-3.8-flash",
+          "chat:gemini-4-argon",
+          "chat:gemini-4-carbon",
+          "chat:gemini-4-hydrogen",
+          "chat:gemini-4-neon"
+        ],
+        "overrides": {}
+      },
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsLongCacheRetention": false,
+          "supportsMidConvoSystemMessages": true,
+          "supportsMidConvoToolAdditions": true,
+          "supportsStore": false,
+          "supportsStrictMode": true
+        },
+        "known": [
+          "chat:beam-free",
+          "chat:big-pickle",
+          "chat:deepseek-v4-pro",
+          "chat:deepseek-v4.1-flash",
+          "chat:deepseek-v4.1-flash-free",
+          "chat:flint-40b-free",
+          "chat:glm-5.3",
+          "chat:glm-5.3-flash",
+          "chat:hy4-flash-free",
+          "chat:iceman-free",
+          "chat:kimi-k2.7-code",
+          "chat:kimi-k3",
+          "chat:kimi-k3.1-pro",
+          "chat:mimo-v2.6-flash-free",
+          "chat:minimax-m2.5",
+          "chat:minimax-m2.7",
+          "chat:minimax-m3",
+          "chat:mistral-large-4",
+          "chat:nemotron-3.5-lightning-free",
+          "chat:nemotron-3.5-super-vl-free",
+          "chat:qwen3.8-max",
+          "chat:tidepool-alpha-free"
+        ],
+        "overrides": {}
+      },
+      "openai-responses": {
+        "defaults": {
+          "sessionAffinityFormat": "openai-nosession",
+          "supportsAdditionalTools": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsOpenAIGrammarTools": true,
+          "supportsReasoningEffort": false
+        },
+        "known": [
+          "chat:gpt-5",
+          "chat:gpt-5-codex",
+          "chat:gpt-5-nano",
+          "chat:gpt-5.1",
+          "chat:gpt-5.1-codex",
+          "chat:gpt-5.1-codex-max",
+          "chat:gpt-5.1-codex-mini",
+          "chat:gpt-5.2",
+          "chat:gpt-5.2-codex",
+          "chat:gpt-5.3-codex",
+          "chat:gpt-5.4",
+          "chat:gpt-5.4-mini",
+          "chat:gpt-5.4-nano",
+          "chat:gpt-5.4-pro",
+          "chat:gpt-5.5",
+          "chat:gpt-5.5-pro",
+          "chat:gpt-5.6-luna",
+          "chat:gpt-5.6-sol",
+          "chat:gpt-5.6-terra",
+          "chat:gpt-6-astra",
+          "chat:gpt-6-luna",
+          "chat:gpt-6-sol",
+          "chat:gpt-6.1-sol",
+          "chat:gpt-6.2-astra",
+          "chat:gpt-6.2-sol",
+          "chat:grok-4.5",
+          "chat:grok-4.6",
+          "chat:grok-4.7",
+          "chat:grok-build-0.1",
+          "chat:muse-ember-1.0",
+          "chat:muse-spark-1.2",
+          "chat:muse-spark-1.3",
+          "chat:muse-wonder-1.0"
+        ],
+        "overrides": {}
+      },
+      "typesafe-system-one": {
+        "defaults": {},
+        "known": [
+          "classifier:jev-1.13",
+          "classifier:jev-1.13-free"
+        ],
+        "overrides": {}
+      }
+    },
+    "opencode-go": {
+      "anthropic-messages": {
+        "defaults": {
+          "allowEmptySignature": true,
+          "forceAdaptiveThinking": true,
+          "supportsMidConvoEffort": true,
+          "supportsTemperature": false
+        },
+        "known": [
+          "chat:claude-haiku-5-5",
+          "chat:minimax-m3",
+          "chat:qwen3.7-plus",
+          "chat:qwen3.8-flash",
+          "chat:qwen3.8-max",
+          "chat:qwen4-max"
+        ],
+        "overrides": {}
+      },
+      "google-generative-ai": {
+        "defaults": {},
+        "known": [
+          "chat:gemini-4-argon"
+        ],
+        "overrides": {}
+      },
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsMidConvoToolAdditions": true,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "deepseek"
+        },
+        "known": [
+          "chat:beam-free",
+          "chat:deepseek-v4-pro",
+          "chat:deepseek-v4.1-flash",
+          "chat:glm-5.3",
+          "chat:glm-5.3-flash",
+          "chat:hungerg-free",
+          "chat:hy3",
+          "chat:hy4",
+          "chat:hy4-flash-free",
+          "chat:hy4-preview",
+          "chat:iceman-contributor-free",
+          "chat:kimi-k2.7-code",
+          "chat:kimi-k3",
+          "chat:kimi-k3.1-pro",
+          "chat:longcat-2.5",
+          "chat:mimo-v2.6-flash",
+          "chat:mimo-v2.6-pro",
+          "chat:minimax-m3.1-flash",
+          "chat:step-5-preview"
+        ],
+        "overrides": {}
+      },
+      "openai-responses": {
+        "defaults": {
+          "sessionAffinityFormat": "openai-nosession",
+          "supportsAdditionalTools": true,
+          "supportsMidConvoSystemMessages": true
+        },
+        "known": [
+          "chat:gpt-5.6-luna",
+          "chat:gpt-6-luna",
+          "chat:grok-4.7",
+          "chat:muse-spark-1.2-contributor",
+          "chat:muse-spark-1.3-contributor"
+        ],
+        "overrides": {}
+      }
+    },
+    "openrouter": {
+      "anthropic-messages": {
+        "defaults": {
+          "forceAdaptiveThinking": true,
+          "supportsMidConvoEffort": true,
+          "supportsTemperature": false
+        },
+        "known": [
+          "chat:anthropic/claude-fable-5",
+          "chat:anthropic/claude-fable-5.1",
+          "chat:anthropic/claude-fable-5.2",
+          "chat:anthropic/claude-haiku-4.5",
+          "chat:anthropic/claude-haiku-5.5",
+          "chat:anthropic/claude-opus-4.1",
+          "chat:anthropic/claude-opus-4.5",
+          "chat:anthropic/claude-opus-4.6",
+          "chat:anthropic/claude-opus-4.7",
+          "chat:anthropic/claude-opus-4.8",
+          "chat:anthropic/claude-opus-5",
+          "chat:anthropic/claude-opus-5.5",
+          "chat:anthropic/claude-sonnet-4.5",
+          "chat:anthropic/claude-sonnet-4.6",
+          "chat:anthropic/claude-sonnet-5",
+          "chat:anthropic/claude-sonnet-5.5",
+          "chat:~anthropic/claude-fable-latest",
+          "chat:~anthropic/claude-haiku-latest",
+          "chat:~anthropic/claude-opus-latest",
+          "chat:~anthropic/claude-sonnet-latest"
+        ],
+        "overrides": {}
+      },
+      "openai-completions": {
+        "defaults": {
+          "cacheControlFormat": "anthropic",
+          "requiresReasoningContentOnAssistantMessages": true,
+          "sendSessionAffinityHeaders": true,
+          "supportsMidConvoSystemMessages": true,
+          "supportsStrictMode": true,
+          "thinkingFormat": "openrouter"
+        },
+        "known": [
+          "chat:aion-labs/aion-2.0",
+          "chat:aion-labs/aion-3.0",
+          "chat:aion-labs/aion-3.0-mini",
+          "chat:aion-labs/aion-3.5",
+          "chat:aion-labs/aion-3.5-mini",
+          "chat:amazon/nova-2-lite-v1",
+          "chat:amazon/nova-lite-v1",
+          "chat:amazon/nova-micro-v1",
+          "chat:amazon/nova-premier-v1",
+          "chat:amazon/nova-pro-v1",
+          "chat:anthropic/claude-fable-5.1:batch",
+          "chat:anthropic/claude-fable-5.2:batch",
+          "chat:anthropic/claude-fable-5:batch",
+          "chat:anthropic/claude-haiku-4.5:batch",
+          "chat:anthropic/claude-haiku-5.5:batch",
+          "chat:anthropic/claude-opus-4.1:batch",
+          "chat:anthropic/claude-opus-4.5:batch",
+          "chat:anthropic/claude-opus-4.6:batch",
+          "chat:anthropic/claude-opus-4.7:batch",
+          "chat:anthropic/claude-opus-4.8:batch",
+          "chat:anthropic/claude-opus-5.5:batch",
+          "chat:anthropic/claude-opus-5:batch",
+          "chat:anthropic/claude-sonnet-4.5:batch",
+          "chat:anthropic/claude-sonnet-4.6:batch",
+          "chat:anthropic/claude-sonnet-5.5:batch",
+          "chat:anthropic/claude-sonnet-5:batch",
+          "chat:auto",
+          "chat:baidu/ernie-5.5-flash-preview:free",
+          "chat:baidu/ernie-light-dt-1.0-intl",
+          "chat:bytedance-seed/seed-2-1-turbo",
+          "chat:bytedance-seed/seed-2.0-lite",
+          "chat:bytedance-seed/seed-2.0-mini",
+          "chat:cohere/command-a",
+          "chat:cohere/command-a-plus",
+          "chat:cohere/command-r-08-2024",
+          "chat:cohere/command-r-plus-08-2024",
+          "chat:cohere/command-r7b-12-2024",
+          "chat:deepseek/deepseek-chat",
+          "chat:deepseek/deepseek-chat-v3-0324",
+          "chat:deepseek/deepseek-chat-v3.1",
+          "chat:deepseek/deepseek-r1-0528",
+          "chat:deepseek/deepseek-v3.1-terminus",
+          "chat:deepseek/deepseek-v3.2",
+          "chat:deepseek/deepseek-v3.2-exp",
+          "chat:deepseek/deepseek-v4-flash",
+          "chat:deepseek/deepseek-v4-flash-0731",
+          "chat:deepseek/deepseek-v4-flash-0731:batch",
+          "chat:deepseek/deepseek-v4-flash-vision-exp",
+          "chat:deepseek/deepseek-v4-pro",
+          "chat:deepseek/deepseek-v4-pro-0813",
+          "chat:deepseek/deepseek-v4.1-flash",
+          "chat:deepseek/deepseek-v4.1-flash-1017",
+          "chat:deepseek/deepseek-v4.1-flash-1017:batch",
+          "chat:deepseek/deepseek-v4.1-flash:batch",
+          "chat:elorian/glimpse",
+          "chat:fireworks/ember-1",
+          "chat:google/gemini-2.5-flash",
+          "chat:google/gemini-2.5-flash-lite",
+          "chat:google/gemini-2.5-pro",
+          "chat:google/gemini-2.5-pro-preview",
+          "chat:google/gemini-3-flash-preview",
+          "chat:google/gemini-3-flash-preview:batch",
+          "chat:google/gemini-3-pro-image",
+          "chat:google/gemini-3.1-flash-lite",
+          "chat:google/gemini-3.1-flash-lite-preview",
+          "chat:google/gemini-3.1-flash-lite:batch",
+          "chat:google/gemini-3.1-pro-preview",
+          "chat:google/gemini-3.1-pro-preview-customtools",
+          "chat:google/gemini-3.1-pro-preview:batch",
+          "chat:google/gemini-3.5-flash",
+          "chat:google/gemini-3.5-flash-lite",
+          "chat:google/gemini-3.5-flash-lite:batch",
+          "chat:google/gemini-3.5-flash:batch",
+          "chat:google/gemini-3.6-flash",
+          "chat:google/gemini-3.6-flash:batch",
+          "chat:google/gemini-3.7-flash",
+          "chat:google/gemini-3.7-flash:batch",
+          "chat:google/gemini-3.8-flash",
+          "chat:google/gemini-3.8-flash:batch",
+          "chat:google/gemini-4-argon",
+          "chat:google/gemini-4-argon:batch",
+          "chat:google/gemini-4-carbon",
+          "chat:google/gemini-4-carbon:batch",
+          "chat:google/gemini-4-hydrogen",
+          "chat:google/gemini-4-hydrogen:batch",
+          "chat:google/gemini-4-neon",
+          "chat:google/gemini-4-neon:batch",
+          "chat:google/gemini-nano-banana-2.1",
+          "chat:google/gemma-3-12b-it",
+          "chat:google/gemma-3-27b-it",
+          "chat:google/gemma-4-26b-a4b-it",
+          "chat:google/gemma-4-26b-a4b-it:free",
+          "chat:google/gemma-4-31b-it",
+          "chat:google/gemma-4-31b-it:free",
+          "chat:ibm-granite/granite-4.2-8b",
+          "chat:inclusionai/ling-3.0-flash",
+          "chat:inclusionai/ling-3.0-flash-vl",
+          "chat:inclusionai/ling-3.0-tiny",
+          "chat:inclusionai/ling-3.1-flash",
+          "chat:inclusionai/ling-3.2-flash:free",
+          "chat:kt/midm-k-3.0-pro",
+          "chat:liquid/lfm-2.5-24b-a2b",
+          "chat:liquid/lfm-3-1.7b",
+          "chat:liquid/lfm-3-1.7b:free",
+          "chat:meta-llama/llama-3.1-70b-instruct",
+          "chat:meta-llama/llama-3.1-8b-instruct",
+          "chat:meta-llama/llama-3.3-70b-instruct",
+          "chat:meta-llama/llama-4-maverick",
+          "chat:meta-llama/llama-4-scout",
+          "chat:meta/muse-ember",
+          "chat:meta/muse-glimmer-30b",
+          "chat:meta/muse-glimmer-30b:batch",
+          "chat:meta/muse-spark-1.1",
+          "chat:meta/muse-spark-1.2",
+          "chat:meta/muse-spark-1.2-contributor",
+          "chat:meta/muse-spark-1.3",
+          "chat:meta/muse-spark-1.3-contributor",
+          "chat:meta/muse-spark-open",
+          "chat:meta/muse-wonder",
+          "chat:minimax/minimax-m2.5",
+          "chat:minimax/minimax-m2.7",
+          "chat:minimax/minimax-m3",
+          "chat:minimax/minimax-m3.1-flash",
+          "chat:minimax/minimax-m3:batch",
+          "chat:mistralai/codestral-2508",
+          "chat:mistralai/devstral-2512",
+          "chat:mistralai/ministral-14b-2512",
+          "chat:mistralai/ministral-3b-2512",
+          "chat:mistralai/ministral-8b-2512",
+          "chat:mistralai/mistral-large",
+          "chat:mistralai/mistral-large-2407",
+          "chat:mistralai/mistral-large-2512",
+          "chat:mistralai/mistral-large-4-0",
+          "chat:mistralai/mistral-medium-3-5",
+          "chat:mistralai/mistral-medium-3-5:batch",
+          "chat:mistralai/mistral-nemo",
+          "chat:mistralai/mistral-saba",
+          "chat:mistralai/mistral-small-2603",
+          "chat:mistralai/mistral-small-3.1-24b-instruct",
+          "chat:mistralai/mistral-small-3.2-24b-instruct",
+          "chat:mistralai/mixtral-8x22b-instruct",
+          "chat:mistralai/voxtral-small-24b-2507",
+          "chat:moonshotai/kimi-k2.5",
+          "chat:moonshotai/kimi-k2.6",
+          "chat:moonshotai/kimi-k2.7-code",
+          "chat:moonshotai/kimi-k3",
+          "chat:moonshotai/kimi-k3.1-pro",
+          "chat:moonshotai/kimi-k3.1-pro:batch",
+          "chat:moonshotai/kimi-k3:batch",
+          "chat:motif-technologies/motif-3",
+          "chat:nex-agi/nex-n2.5-pro",
+          "chat:nex-agi/nex-n2.6",
+          "chat:nvidia/nemotron-3-nano-30b-a3b",
+          "chat:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+          "chat:nvidia/nemotron-3-super-120b-a12b",
+          "chat:nvidia/nemotron-3-ultra-550b-a55b",
+          "chat:nvidia/nemotron-3-ultra-550b-a55b:free",
+          "chat:nvidia/nemotron-3.5-lightning",
+          "chat:nvidia/nemotron-3.5-lightning:free",
+          "chat:nvidia/nemotron-3.5-super-vl",
+          "chat:nvidia/nemotron-3.5-super-vl:free",
+          "chat:openai/gpt-3.5-turbo-0613",
+          "chat:openai/gpt-3.5-turbo-16k",
+          "chat:openai/gpt-4",
+          "chat:openai/gpt-4-turbo:batch",
+          "chat:openai/gpt-4.1",
+          "chat:openai/gpt-4.1-mini",
+          "chat:openai/gpt-4.1-mini:batch",
+          "chat:openai/gpt-4.1-nano",
+          "chat:openai/gpt-4.1-nano:batch",
+          "chat:openai/gpt-4.1:batch",
+          "chat:openai/gpt-4o",
+          "chat:openai/gpt-4o-2024-05-13",
+          "chat:openai/gpt-4o-2024-08-06",
+          "chat:openai/gpt-4o-2024-11-20",
+          "chat:openai/gpt-4o-mini",
+          "chat:openai/gpt-4o-mini-2024-07-18",
+          "chat:openai/gpt-4o-mini:batch",
+          "chat:openai/gpt-4o:batch",
+          "chat:openai/gpt-5",
+          "chat:openai/gpt-5-mini",
+          "chat:openai/gpt-5-mini:batch",
+          "chat:openai/gpt-5-nano",
+          "chat:openai/gpt-5-nano:batch",
+          "chat:openai/gpt-5-pro",
+          "chat:openai/gpt-5-pro:batch",
+          "chat:openai/gpt-5.1",
+          "chat:openai/gpt-5.1-codex",
+          "chat:openai/gpt-5.1-codex-max",
+          "chat:openai/gpt-5.1-codex-mini",
+          "chat:openai/gpt-5.1:batch",
+          "chat:openai/gpt-5.2",
+          "chat:openai/gpt-5.2-chat",
+          "chat:openai/gpt-5.2-codex",
+          "chat:openai/gpt-5.2-pro",
+          "chat:openai/gpt-5.2-pro:batch",
+          "chat:openai/gpt-5.2:batch",
+          "chat:openai/gpt-5.3-codex",
+          "chat:openai/gpt-5.4",
+          "chat:openai/gpt-5.4-mini",
+          "chat:openai/gpt-5.4-mini:batch",
+          "chat:openai/gpt-5.4-nano",
+          "chat:openai/gpt-5.4-nano:batch",
+          "chat:openai/gpt-5.4-pro",
+          "chat:openai/gpt-5.4-pro:batch",
+          "chat:openai/gpt-5.4:batch",
+          "chat:openai/gpt-5.5",
+          "chat:openai/gpt-5.5-pro",
+          "chat:openai/gpt-5.5-pro:batch",
+          "chat:openai/gpt-5.5:batch",
+          "chat:openai/gpt-5.6-luna",
+          "chat:openai/gpt-5.6-luna-pro",
+          "chat:openai/gpt-5.6-luna-pro:batch",
+          "chat:openai/gpt-5.6-luna:batch",
+          "chat:openai/gpt-5.6-sol",
+          "chat:openai/gpt-5.6-sol-pro",
+          "chat:openai/gpt-5.6-sol-pro:batch",
+          "chat:openai/gpt-5.6-sol:batch",
+          "chat:openai/gpt-5.6-terra",
+          "chat:openai/gpt-5.6-terra-pro",
+          "chat:openai/gpt-5.6-terra-pro:batch",
+          "chat:openai/gpt-5.6-terra:batch",
+          "chat:openai/gpt-5:batch",
+          "chat:openai/gpt-6-astra",
+          "chat:openai/gpt-6-astra-pro",
+          "chat:openai/gpt-6-astra-pro:batch",
+          "chat:openai/gpt-6-astra:batch",
+          "chat:openai/gpt-6-luna",
+          "chat:openai/gpt-6-luna-pro",
+          "chat:openai/gpt-6-luna-pro:batch",
+          "chat:openai/gpt-6-luna:batch",
+          "chat:openai/gpt-6-sol",
+          "chat:openai/gpt-6-sol-pro",
+          "chat:openai/gpt-6-sol-pro:batch",
+          "chat:openai/gpt-6-sol:batch",
+          "chat:openai/gpt-6.1-sol",
+          "chat:openai/gpt-6.1-sol-pro",
+          "chat:openai/gpt-6.1-sol-pro:batch",
+          "chat:openai/gpt-6.1-sol:batch",
+          "chat:openai/gpt-6.1-terra",
+          "chat:openai/gpt-6.1-terra-pro",
+          "chat:openai/gpt-6.1-terra-pro:batch",
+          "chat:openai/gpt-6.1-terra:batch",
+          "chat:openai/gpt-6.2-astra",
+          "chat:openai/gpt-6.2-astra-pro",
+          "chat:openai/gpt-6.2-astra-pro:batch",
+          "chat:openai/gpt-6.2-astra:batch",
+          "chat:openai/gpt-6.2-sol",
+          "chat:openai/gpt-6.2-sol-pro",
+          "chat:openai/gpt-6.2-sol-pro:batch",
+          "chat:openai/gpt-6.2-sol:batch",
+          "chat:openai/gpt-audio",
+          "chat:openai/gpt-audio-mini",
+          "chat:openai/gpt-chat-latest",
+          "chat:openai/gpt-oss-120b",
+          "chat:openai/gpt-oss-120b:batch",
+          "chat:openai/gpt-oss-20b",
+          "chat:openai/gpt-oss-20b:batch",
+          "chat:openai/gpt-oss-safeguard-20b",
+          "chat:openai/o3",
+          "chat:openai/o3-mini:batch",
+          "chat:openai/o3-pro",
+          "chat:openai/o3:batch",
+          "chat:openai/o4-mini:batch",
+          "chat:openrouter/auto",
+          "chat:openrouter/auto-beta",
+          "chat:openrouter/auto-code",
+          "chat:openrouter/free",
+          "chat:openrouter/fusion",
+          "chat:openrouter/pareto-code",
+          "chat:particle-ai/particle-1",
+          "chat:particle-ai/particle-1:free",
+          "chat:perceptron/perceptron-mk1.5",
+          "chat:prism-ml/ternary-bonsai-2-27b",
+          "chat:prism-ml/ternary-bonsai-2-9b",
+          "chat:qwen/qwen-2.5-72b-instruct",
+          "chat:qwen/qwen-plus",
+          "chat:qwen/qwen3-14b",
+          "chat:qwen/qwen3-235b-a22b-2507",
+          "chat:qwen/qwen3-235b-a22b-thinking-2507",
+          "chat:qwen/qwen3-30b-a3b",
+          "chat:qwen/qwen3-30b-a3b-instruct-2507",
+          "chat:qwen/qwen3-32b",
+          "chat:qwen/qwen3-coder",
+          "chat:qwen/qwen3-coder-30b-a3b-instruct",
+          "chat:qwen/qwen3-coder-flash",
+          "chat:qwen/qwen3-coder-next",
+          "chat:qwen/qwen3-next-80b-a3b-instruct",
+          "chat:qwen/qwen3-vl-235b-a22b-instruct",
+          "chat:qwen/qwen3-vl-30b-a3b-instruct",
+          "chat:qwen/qwen3-vl-8b-instruct",
+          "chat:qwen/qwen3.5-122b-a10b",
+          "chat:qwen/qwen3.5-27b",
+          "chat:qwen/qwen3.5-35b-a3b",
+          "chat:qwen/qwen3.5-397b-a17b",
+          "chat:qwen/qwen3.5-9b",
+          "chat:qwen/qwen3.5-flash-02-23",
+          "chat:qwen/qwen3.5-plus-02-15",
+          "chat:qwen/qwen3.5-plus-20260420",
+          "chat:qwen/qwen3.6-27b",
+          "chat:qwen/qwen3.6-35b-a3b",
+          "chat:qwen/qwen3.6-flash",
+          "chat:qwen/qwen3.6-plus",
+          "chat:qwen/qwen3.7-flash",
+          "chat:qwen/qwen3.7-max",
+          "chat:qwen/qwen3.7-plus",
+          "chat:qwen/qwen3.7-plus:batch",
+          "chat:qwen/qwen3.8-2.4t-a95b",
+          "chat:qwen/qwen3.8-27b",
+          "chat:qwen/qwen3.8-27b:batch",
+          "chat:qwen/qwen3.8-flash",
+          "chat:qwen/qwen3.8-max-0902",
+          "chat:qwen/qwen3.8-max-0902:batch",
+          "chat:qwen/qwen3.8-max-prime",
+          "chat:qwen/qwen3.8-omni-flash",
+          "chat:qwen/qwen4-max",
+          "chat:radixark/daisyrose-27b",
+          "chat:recursive/flint-v1.0:free",
+          "chat:reflection/beam-1.0-501b-a23b",
+          "chat:rekaai/reka-edge",
+          "chat:relace/relace-search",
+          "chat:ricursiveai/ripple-65b-preview",
+          "chat:sakana/fugu-max",
+          "chat:sakana/fugu-ultra",
+          "chat:sakana/fugu-ultra-v2",
+          "chat:sakana/sakana-namazu",
+          "chat:stepfun/step-3.7-flash",
+          "chat:stepfun/step-5-preview",
+          "chat:tencent/hy3",
+          "chat:tencent/hy4",
+          "chat:tencent/hy4-flash",
+          "chat:tencent/hy4-preview",
+          "chat:thinkingmachines/inkling",
+          "chat:thinkingmachines/inkling-2-mini",
+          "chat:thinkingmachines/inkling-2-small",
+          "chat:thinkingmachines/inkling-small",
+          "chat:thinkingmachines/inkling-small:batch",
+          "chat:typesafe/jev-router",
+          "chat:unbiased/pareto-26.10",
+          "chat:unbiased/pareto-26.10-preview",
+          "chat:unbiased/pareto-26.9",
+          "chat:upstage/solar-mini-4-5",
+          "chat:upstage/solar-mini4",
+          "chat:upstage/solar-pro-4-contributor",
+          "chat:upstage/solar-pro4",
+          "chat:x-ai/grok-4.20",
+          "chat:x-ai/grok-4.3",
+          "chat:x-ai/grok-4.3:batch",
+          "chat:x-ai/grok-4.5",
+          "chat:x-ai/grok-4.6",
+          "chat:x-ai/grok-4.6:batch",
+          "chat:x-ai/grok-4.7",
+          "chat:x-ai/grok-4.7:batch",
+          "chat:xiaomi/mimo-v2.6-flash",
+          "chat:xiaomi/mimo-v2.6-flash-mopd",
+          "chat:xiaomi/mimo-v2.6-pro",
+          "chat:xiaomi/mimo-v2.6-pro-ultraspeed",
+          "chat:z-ai/glm-4.5",
+          "chat:z-ai/glm-4.5-air",
+          "chat:z-ai/glm-4.5v",
+          "chat:z-ai/glm-4.6",
+          "chat:z-ai/glm-4.6v",
+          "chat:z-ai/glm-4.7",
+          "chat:z-ai/glm-4.7-flash",
+          "chat:z-ai/glm-5",
+          "chat:z-ai/glm-5-turbo",
+          "chat:z-ai/glm-5.1",
+          "chat:z-ai/glm-5.2",
+          "chat:z-ai/glm-5.2:batch",
+          "chat:z-ai/glm-5.3",
+          "chat:z-ai/glm-5.3-flash",
+          "chat:z-ai/glm-5.3-flash:batch",
+          "chat:z-ai/glm-5.3-flashx",
+          "chat:z-ai/glm-5.3-flashx-legal",
+          "chat:z-ai/glm-5.3-prime",
+          "chat:z-ai/glm-5.3:batch",
+          "chat:z-ai/glm-5v-turbo",
+          "chat:~deepseek/deepseek-flash-latest",
+          "chat:~deepseek/deepseek-pro-latest",
+          "chat:~deepseek/deepseek-v4-flash-latest",
+          "chat:~google/gemini-flash-latest",
+          "chat:~google/gemini-pro-latest",
+          "chat:~moonshotai/kimi-latest",
+          "chat:~openai/gpt-astra-latest",
+          "chat:~openai/gpt-luna-latest",
+          "chat:~openai/gpt-mini-latest",
+          "chat:~openai/gpt-sol-latest",
+          "chat:~openai/gpt-terra-latest",
+          "chat:~unbiased/pareto-latest",
+          "chat:~x-ai/grok-latest",
+          "chat:~z-ai/glm-flash-latest",
+          "chat:~z-ai/glm-latest"
+        ],
+        "overrides": {}
+      },
+      "openrouter-images": {
+        "defaults": {},
+        "known": [
+          "image:black-forest-labs/flux-3-image",
+          "image:black-forest-labs/flux-3-image-klein",
+          "image:black-forest-labs/flux.2-flex",
+          "image:black-forest-labs/flux.2-klein-4b",
+          "image:black-forest-labs/flux.2-max",
+          "image:black-forest-labs/flux.2-pro",
+          "image:bytedance-seed/seedream-4.5",
+          "image:bytedance-seed/seedream-5-0-flash",
+          "image:bytedance-seed/seedream-5-0-lite",
+          "image:bytedance-seed/seedream-5-0-pro",
+          "image:bytedance-seed/seedream-5-5",
+          "image:google/gemini-2.5-flash-image",
+          "image:google/gemini-3-pro-image",
+          "image:google/gemini-3-pro-image-preview",
+          "image:google/gemini-3.1-flash-image",
+          "image:google/gemini-3.1-flash-image-preview",
+          "image:google/gemini-3.1-flash-lite-image",
+          "image:google/gemini-nano-banana-2.1",
+          "image:krea/k3-edit",
+          "image:krea/krea-2-large",
+          "image:krea/krea-2-medium",
+          "image:krea/krea-2-medium-turbo",
+          "image:meta/muse-image",
+          "image:microsoft/mai-image-2.5",
+          "image:microsoft/mai-image-2.5-pro",
+          "image:microsoft/mai-image-2.6",
+          "image:microsoft/mai-image-2.6-flash",
+          "image:microsoft/mai-image-2.7",
+          "image:microsoft/mai-image-2.7-flash",
+          "image:minimax/minimax-h3-image",
+          "image:minimax/minimax-h3-image-highspeed",
+          "image:openai/gpt-5-image",
+          "image:openai/gpt-5-image-mini",
+          "image:openai/gpt-5.4-image-2",
+          "image:openai/gpt-image-1",
+          "image:openai/gpt-image-1-mini",
+          "image:openai/gpt-image-2",
+          "image:openai/gpt-image-2.5-flare",
+          "image:openai/gpt-image-2.5-sunburst",
+          "image:openai/gpt-image-2.6-flare",
+          "image:openai/gpt-image-2.6-sunburst",
+          "image:openrouter/auto",
+          "image:openrouter/auto-beta",
+          "image:openrouter/auto-code",
+          "image:qwen/qwen-image-2.1-pro",
+          "image:qwen/qwen-image-2.1-turbo",
+          "image:qwen/qwen-image-3",
+          "image:qwen/qwen-image-3-pro",
+          "image:recraft/recraft-v3",
+          "image:recraft/recraft-v4",
+          "image:recraft/recraft-v4-pro",
+          "image:recraft/recraft-v4-pro-vector",
+          "image:recraft/recraft-v4-styles",
+          "image:recraft/recraft-v4-styles-pro",
+          "image:recraft/recraft-v4-styles-pro-vector",
+          "image:recraft/recraft-v4-styles-vector",
+          "image:recraft/recraft-v4-vector",
+          "image:recraft/recraft-v4.1",
+          "image:recraft/recraft-v4.1-flash",
+          "image:recraft/recraft-v4.1-flash-v2",
+          "image:recraft/recraft-v4.1-flash-v2:free",
+          "image:recraft/recraft-v4.1-pro",
+          "image:recraft/recraft-v4.1-pro-vector",
+          "image:recraft/recraft-v4.1-utility",
+          "image:recraft/recraft-v4.1-utility-pro",
+          "image:recraft/recraft-v4.1-vector",
+          "image:sourceful/riverflow-v2-fast",
+          "image:sourceful/riverflow-v2-pro",
+          "image:sourceful/riverflow-v2.5-fast",
+          "image:sourceful/riverflow-v2.5-pro",
+          "image:sourceful/riverflow-v2.6-pro",
+          "image:tencent/hy-image-v3.5-preview",
+          "image:tencent/hy-world-2.1-panorama",
+          "image:x-ai/grok-imagine-image-2.0"
+        ],
+        "overrides": {}
+      },
+      "typesafe-system-one": {
+        "defaults": {
+          "imageInput": "state-image-urls",
+          "sendImageOptInHeader": false
+        },
+        "known": [
+          "classifier:baseten/bison-1",
+          "classifier:baseten/elephant-1",
+          "classifier:baseten/groundhog-1",
+          "classifier:baseten/joey-1",
+          "classifier:baseten/mammoth-1",
+          "classifier:cloudflare/clairic",
+          "classifier:cloudflare/clef",
+          "classifier:cloudflare/clef-flash",
+          "classifier:cloudflare/clef-omni",
+          "classifier:google/gemini-decision-1",
+          "classifier:heygen/heygen-decision-1",
+          "classifier:heygen/heygen-decision-1-turbo",
+          "classifier:jaredpalmer/kev-4b",
+          "classifier:liquid/d1-ultra",
+          "classifier:liquid/d1.2",
+          "classifier:liquid/d1.2-ultra",
+          "classifier:microsoft/microsoft-decision-1",
+          "classifier:microsoft/microsoft-decision-1.1",
+          "classifier:morph/reflex",
+          "classifier:nace-ai/drex-max",
+          "classifier:nace-ai/drex-max-finance",
+          "classifier:nace-ai/drex-v1.5",
+          "classifier:nace-ai/drex-v2.0",
+          "classifier:openai/gpt-6-luna-decisions",
+          "classifier:parallel/decisions-fast",
+          "classifier:perplexity/pplx-decider-flash-v1.2",
+          "classifier:perplexity/pplx-decider-flash-v1.3:free",
+          "classifier:perplexity/pplx-decider-v1.2",
+          "classifier:perplexity/pplx-decider-v1.3:free",
+          "classifier:respan/span-01",
+          "classifier:respan/span-01-lite",
+          "classifier:respan/span-01-lite:free",
+          "classifier:respan/span-02",
+          "classifier:scaledown/classify-1",
+          "classifier:togethercomputer/tev1-4b-experimental",
+          "classifier:typesafe/jev-1.13",
+          "classifier:typesafe/jev-1.14",
+          "classifier:upstage/solar-decide",
+          "classifier:upstage/solar-decide-flash",
+          "classifier:~liquid/d1-latest",
+          "classifier:~liquid/d1-ultra-latest",
+          "classifier:~perplexity/pplx-decider-flash-latest",
+          "classifier:~perplexity/pplx-decider-latest",
+          "classifier:~typesafe/jev-latest"
+        ],
+        "overrides": {}
+      }
+    },
+    "qwen-token-plan": {
+      "openai-completions": {
+        "defaults": {
+          "supportsReasoningEffort": true,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "qwen"
+        },
+        "known": [
+          "chat:MiniMax-M2.5",
+          "chat:deepseek-v4-flash-0731",
+          "chat:deepseek-v4-pro",
+          "chat:deepseek-v4-pro-0813",
+          "chat:deepseek-v4.1-flash",
+          "chat:deepseek-v4.1-flash-1017",
+          "chat:glm-5",
+          "chat:glm-5.1",
+          "chat:glm-5.2",
+          "chat:glm-5.3",
+          "chat:kimi-k2.5",
+          "chat:kimi-k2.6",
+          "chat:kimi-k2.7-code",
+          "chat:qwen3.6-flash",
+          "chat:qwen3.6-plus",
+          "chat:qwen3.7-max",
+          "chat:qwen3.7-plus",
+          "chat:qwen3.8-flash",
+          "chat:qwen3.8-max",
+          "chat:qwen4-max",
+          "chat:qwen4-max-preview"
+        ],
+        "overrides": {
+          "chat:MiniMax-M2.5": {
+            "supportsReasoningEffort": false
+          },
+          "chat:kimi-k2.5": {
+            "supportsReasoningEffort": false
+          },
+          "chat:kimi-k2.6": {
+            "supportsReasoningEffort": false
+          },
+          "chat:kimi-k2.7-code": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.6-flash": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.6-plus": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.7-max": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.7-plus": {
+            "supportsReasoningEffort": false
+          }
+        }
+      }
+    },
+    "qwen-token-plan-cn": {
+      "openai-completions": {
+        "defaults": {
+          "supportsReasoningEffort": true,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "qwen"
+        },
+        "known": [
+          "chat:MiniMax-M2.5",
+          "chat:deepseek-v4-flash-0731",
+          "chat:deepseek-v4-pro",
+          "chat:deepseek-v4-pro-0813",
+          "chat:deepseek-v4.1-flash",
+          "chat:deepseek-v4.1-flash-1017",
+          "chat:glm-5",
+          "chat:glm-5.1",
+          "chat:glm-5.2",
+          "chat:glm-5.3",
+          "chat:kimi-k2.5",
+          "chat:kimi-k2.6",
+          "chat:kimi-k2.7-code",
+          "chat:qwen3.6-flash",
+          "chat:qwen3.6-plus",
+          "chat:qwen3.7-max",
+          "chat:qwen3.7-plus",
+          "chat:qwen3.8-flash",
+          "chat:qwen3.8-max",
+          "chat:qwen4-max",
+          "chat:qwen4-max-preview"
+        ],
+        "overrides": {
+          "chat:MiniMax-M2.5": {
+            "supportsReasoningEffort": false
+          },
+          "chat:kimi-k2.5": {
+            "supportsReasoningEffort": false
+          },
+          "chat:kimi-k2.6": {
+            "supportsReasoningEffort": false
+          },
+          "chat:kimi-k2.7-code": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.6-flash": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.6-plus": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.7-max": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.7-plus": {
+            "supportsReasoningEffort": false
+          }
+        }
+      }
+    },
+    "qwen-token-plan-individual": {
+      "openai-completions": {
+        "defaults": {
+          "supportsReasoningEffort": true,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "qwen"
+        },
+        "known": [
+          "chat:deepseek-v4-flash-0731",
+          "chat:deepseek-v4-pro",
+          "chat:deepseek-v4-pro-0813",
+          "chat:deepseek-v4.1-flash",
+          "chat:deepseek-v4.1-flash-1017",
+          "chat:glm-5.2",
+          "chat:glm-5.3",
+          "chat:qwen3.6-flash",
+          "chat:qwen3.7-max",
+          "chat:qwen3.7-plus",
+          "chat:qwen3.8-flash",
+          "chat:qwen3.8-max",
+          "chat:qwen4-max-preview"
+        ],
+        "overrides": {
+          "chat:qwen3.6-flash": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.7-max": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.7-plus": {
+            "supportsReasoningEffort": false
+          }
+        }
+      }
+    },
+    "qwen-token-plan-individual-cn": {
+      "openai-completions": {
+        "defaults": {
+          "supportsReasoningEffort": true,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "qwen"
+        },
+        "known": [
+          "chat:deepseek-v4-flash-0731",
+          "chat:deepseek-v4-pro",
+          "chat:deepseek-v4-pro-0813",
+          "chat:deepseek-v4.1-flash",
+          "chat:deepseek-v4.1-flash-1017",
+          "chat:glm-5.2",
+          "chat:glm-5.3",
+          "chat:qwen3.6-flash",
+          "chat:qwen3.7-max",
+          "chat:qwen3.7-plus",
+          "chat:qwen3.8-flash",
+          "chat:qwen3.8-max",
+          "chat:qwen4-max-preview"
+        ],
+        "overrides": {
+          "chat:qwen3.6-flash": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.7-max": {
+            "supportsReasoningEffort": false
+          },
+          "chat:qwen3.7-plus": {
+            "supportsReasoningEffort": false
+          }
+        }
+      }
+    },
+    "radius": {
+      "pi-messages": {
+        "defaults": {},
+        "known": [
+          "chat:balanced",
+          "chat:cheap",
+          "chat:claude-fable-5",
+          "chat:claude-fable-5-1",
+          "chat:claude-fable-5-2",
+          "chat:claude-haiku-4-5",
+          "chat:claude-haiku-5-5",
+          "chat:claude-opus-4-5",
+          "chat:claude-opus-4-8",
+          "chat:claude-opus-5",
+          "chat:claude-opus-5-5",
+          "chat:claude-sonnet-4-5",
+          "chat:claude-sonnet-5",
+          "chat:claude-sonnet-5-5",
+          "chat:deepseek-v4.1-flash",
+          "chat:gemini-3.8-flash",
+          "chat:gemini-4-argon",
+          "chat:gemini-4-hydrogen",
+          "chat:gemini-4-neon",
+          "chat:glm-5.3",
+          "chat:glm-5.3-flash",
+          "chat:gpt-5.6-luna",
+          "chat:gpt-5.6-sol",
+          "chat:gpt-5.6-terra",
+          "chat:gpt-6-astra",
+          "chat:gpt-6-luna",
+          "chat:gpt-6-sol",
+          "chat:gpt-6.1-sol",
+          "chat:gpt-6.1-terra",
+          "chat:gpt-6.2-astra",
+          "chat:gpt-6.2-sol",
+          "chat:grok-4.7",
+          "chat:kimi-k3",
+          "chat:kimi-k3.1-pro",
+          "chat:minimax-m3",
+          "chat:minimax-m3.1-flash",
+          "chat:mistral-large-4",
+          "chat:precise",
+          "chat:recursive/flint"
+        ],
+        "overrides": {}
+      }
+    },
+    "together": {
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "supportsLongCacheRetention": false,
+          "supportsReasoningEffort": false,
+          "supportsStore": false,
+          "supportsStrictMode": false,
+          "thinkingFormat": "together"
+        },
+        "known": [
+          "chat:MiniMaxAI/MiniMax-M3.1-Flash",
+          "chat:Prism-ML/Ternary-Bonsai-27B",
+          "chat:Qwen/Qwen3.5-9B",
+          "chat:Qwen/Qwen3.6-Plus",
+          "chat:Qwen/Qwen3.7-Max",
+          "chat:Qwen/Qwen3.7-Plus",
+          "chat:Qwen/Qwen3.8-Flash",
+          "chat:Qwen/Qwen4-Max",
+          "chat:deepseek-ai/DeepSeek-V4-Pro-0813",
+          "chat:deepseek-ai/DeepSeek-V4.1-Flash",
+          "chat:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+          "chat:deepseek-ai/DeepSeek-V4.1-Flash-1017-fast",
+          "chat:elorian-labs/glimpse-1.0",
+          "chat:meta-models/Muse-Glimmer-30B",
+          "chat:meta-models/Muse-Spark-Open-816B-A42B",
+          "chat:moonshotai/Kimi-K3",
+          "chat:moonshotai/Kimi-K3.1-Pro",
+          "chat:nvidia/NVIDIA-Nemotron-3.5-Super-VL",
+          "chat:openai/gpt-oss-120b",
+          "chat:reflection/Beam-1.0-501B-A23B",
+          "chat:ricursive-ai/Ripple-65B-Preview",
+          "chat:tencent/Hy4",
+          "chat:thinkingmachines/Inkling-2-Small",
+          "chat:zai-org/GLM-5.2",
+          "chat:zai-org/GLM-5.3",
+          "chat:zai-org/GLM-5.3-Flash"
+        ],
+        "overrides": {
+          "chat:deepseek-ai/DeepSeek-V4-Pro-0813": {
+            "supportsReasoningEffort": true
+          },
+          "chat:openai/gpt-oss-120b": {
+            "supportsReasoningEffort": true,
+            "thinkingFormat": "openai"
+          }
+        }
+      }
+    },
+    "typesafe": {
+      "typesafe-system-one": {
+        "defaults": {
+          "imageInput": "assets",
+          "sendImageOptInHeader": true
+        },
+        "known": [
+          "classifier:jev-latest"
+        ],
+        "overrides": {}
+      }
+    },
+    "vercel-ai-gateway": {
+      "anthropic-messages": {
+        "defaults": {
+          "allowEmptySignature": true,
+          "forceAdaptiveThinking": true,
+          "supportsTemperature": false
+        },
+        "known": [
+          "chat:alibaba/qwen-3-14b",
+          "chat:alibaba/qwen-3-30b",
+          "chat:alibaba/qwen-3-32b",
+          "chat:alibaba/qwen3-coder-30b-a3b",
+          "chat:alibaba/qwen3-coder-next",
+          "chat:alibaba/qwen3-next-80b-a3b-instruct",
+          "chat:alibaba/qwen3-vl-instruct",
+          "chat:alibaba/qwen3.5-flash",
+          "chat:alibaba/qwen3.5-plus",
+          "chat:alibaba/qwen3.6-27b",
+          "chat:alibaba/qwen3.6-35b-a3b",
+          "chat:alibaba/qwen3.6-plus",
+          "chat:alibaba/qwen3.7-flash",
+          "chat:alibaba/qwen3.7-max",
+          "chat:alibaba/qwen3.7-plus",
+          "chat:alibaba/qwen3.8-2.4t-a95b",
+          "chat:alibaba/qwen3.8-27b",
+          "chat:alibaba/qwen3.8-flash",
+          "chat:alibaba/qwen3.8-max",
+          "chat:alibaba/qwen3.8-max-0902",
+          "chat:alibaba/qwen3.8-max-prime",
+          "chat:alibaba/qwen3.8-omni-flash",
+          "chat:alibaba/qwen4-max",
+          "chat:amazon/nova-2-lite",
+          "chat:amazon/nova-lite",
+          "chat:amazon/nova-micro",
+          "chat:amazon/nova-pro",
+          "chat:anthropic/claude-fable-5",
+          "chat:anthropic/claude-fable-5-batch",
+          "chat:anthropic/claude-fable-5.1",
+          "chat:anthropic/claude-fable-5.1-batch",
+          "chat:anthropic/claude-fable-5.2",
+          "chat:anthropic/claude-fable-5.2-batch",
+          "chat:anthropic/claude-fable-5.2-fast",
+          "chat:anthropic/claude-haiku-4.5",
+          "chat:anthropic/claude-haiku-4.5-batch",
+          "chat:anthropic/claude-haiku-5.5",
+          "chat:anthropic/claude-haiku-5.5-batch",
+          "chat:anthropic/claude-opus-4.5",
+          "chat:anthropic/claude-opus-4.5-batch",
+          "chat:anthropic/claude-opus-4.6",
+          "chat:anthropic/claude-opus-4.6-batch",
+          "chat:anthropic/claude-opus-4.7",
+          "chat:anthropic/claude-opus-4.7-batch",
+          "chat:anthropic/claude-opus-4.8",
+          "chat:anthropic/claude-opus-4.8-batch",
+          "chat:anthropic/claude-opus-4.8-fast",
+          "chat:anthropic/claude-opus-5",
+          "chat:anthropic/claude-opus-5-batch",
+          "chat:anthropic/claude-opus-5-fast",
+          "chat:anthropic/claude-opus-5.5",
+          "chat:anthropic/claude-opus-5.5-batch",
+          "chat:anthropic/claude-opus-5.5-fast",
+          "chat:anthropic/claude-sonnet-4.5",
+          "chat:anthropic/claude-sonnet-4.6",
+          "chat:anthropic/claude-sonnet-4.6-batch",
+          "chat:anthropic/claude-sonnet-5",
+          "chat:anthropic/claude-sonnet-5-batch",
+          "chat:anthropic/claude-sonnet-5.5",
+          "chat:anthropic/claude-sonnet-5.5-batch",
+          "chat:bytedance/seed-2.1-turbo",
+          "chat:callstack/apex",
+          "chat:cohere/command-a",
+          "chat:deepseek/deepseek-r1",
+          "chat:deepseek/deepseek-v3.1",
+          "chat:deepseek/deepseek-v3.2",
+          "chat:deepseek/deepseek-v3.2-thinking",
+          "chat:deepseek/deepseek-v4-flash",
+          "chat:deepseek/deepseek-v4-flash-0731",
+          "chat:deepseek/deepseek-v4-flash-vision-exp",
+          "chat:deepseek/deepseek-v4-pro",
+          "chat:deepseek/deepseek-v4-pro-0813",
+          "chat:deepseek/deepseek-v4.1-flash",
+          "chat:deepseek/deepseek-v4.1-flash-1017",
+          "chat:deepseek/deepseek-v4.1-flash-1017-fast",
+          "chat:deepseek/deepseek-v4.1-flash-1017-ultrafast",
+          "chat:deepseek/deepseek-v4.1-flash-fast",
+          "chat:fireworks/ember-1",
+          "chat:google/gemini-2.5-flash",
+          "chat:google/gemini-2.5-flash-batch",
+          "chat:google/gemini-2.5-flash-lite",
+          "chat:google/gemini-2.5-flash-lite-batch",
+          "chat:google/gemini-2.5-pro",
+          "chat:google/gemini-2.5-pro-batch",
+          "chat:google/gemini-3-flash",
+          "chat:google/gemini-3-flash-batch",
+          "chat:google/gemini-3.1-flash-lite",
+          "chat:google/gemini-3.1-flash-lite-batch",
+          "chat:google/gemini-3.1-pro-preview",
+          "chat:google/gemini-3.1-pro-preview-batch",
+          "chat:google/gemini-3.5-flash",
+          "chat:google/gemini-3.5-flash-lite",
+          "chat:google/gemini-3.5-flash-lite-batch",
+          "chat:google/gemini-3.6-flash",
+          "chat:google/gemini-3.6-flash-batch",
+          "chat:google/gemini-3.7-flash",
+          "chat:google/gemini-3.8-flash",
+          "chat:google/gemini-4-argon",
+          "chat:google/gemini-4-carbon",
+          "chat:google/gemini-4-hydrogen",
+          "chat:google/gemini-4-neon",
+          "chat:google/gemini-4-neon-fast",
+          "chat:google/gemma-4-26b-a4b-it",
+          "chat:google/gemma-4-31b-it",
+          "chat:humansand/ampersand-v0.1",
+          "chat:inception/mercury-3",
+          "chat:inclusionai/ling-3.0-flash",
+          "chat:inclusionai/ling-3.0-flash-fin",
+          "chat:inclusionai/ling-3.0-flash-sante",
+          "chat:inclusionai/ling-3.0-flash-vl",
+          "chat:inclusionai/ling-3.1-flash",
+          "chat:inclusionai/ling-3.1-flash-1019",
+          "chat:interfaze/interfaze-beta",
+          "chat:liquid/lfm2.5-24b-a2b",
+          "chat:meituan/longcat-2.5",
+          "chat:meta/llama-3.1-70b",
+          "chat:meta/llama-3.1-8b",
+          "chat:meta/llama-3.3-70b",
+          "chat:meta/llama-4-maverick",
+          "chat:meta/llama-4-scout",
+          "chat:meta/muse-ember",
+          "chat:meta/muse-glimmer-30b",
+          "chat:meta/muse-spark-1.1",
+          "chat:meta/muse-spark-1.2",
+          "chat:meta/muse-spark-1.2-contributor",
+          "chat:meta/muse-spark-1.3",
+          "chat:meta/muse-spark-1.3-contributor",
+          "chat:meta/muse-spark-open",
+          "chat:meta/muse-wonder-1.0",
+          "chat:minimax/minimax-m2.1",
+          "chat:minimax/minimax-m2.5",
+          "chat:minimax/minimax-m2.7",
+          "chat:minimax/minimax-m3",
+          "chat:minimax/minimax-m3.1-flash",
+          "chat:mistral/codestral",
+          "chat:mistral/ministral-14b",
+          "chat:mistral/ministral-3b",
+          "chat:mistral/ministral-8b",
+          "chat:mistral/mistral-large-3",
+          "chat:mistral/mistral-large-4",
+          "chat:mistral/mistral-medium-3.5",
+          "chat:mistral/mistral-nemo",
+          "chat:mistral/mistral-small",
+          "chat:mixedbread/toast-1",
+          "chat:moonshotai/kimi-k2",
+          "chat:moonshotai/kimi-k2.5",
+          "chat:moonshotai/kimi-k2.6",
+          "chat:moonshotai/kimi-k2.7-code",
+          "chat:moonshotai/kimi-k2.7-code-highspeed",
+          "chat:moonshotai/kimi-k3",
+          "chat:moonshotai/kimi-k3-fast",
+          "chat:moonshotai/kimi-k3.1-pro",
+          "chat:moonshotai/kimi-k3.1-pro-highspeed",
+          "chat:nvidia/nemotron-3-super-120b-a12b",
+          "chat:nvidia/nemotron-3-ultra-550b-a55b",
+          "chat:nvidia/nemotron-3.5-lightning",
+          "chat:nvidia/nemotron-3.5-lightning-free",
+          "chat:nvidia/nemotron-3.5-super-vl",
+          "chat:nvidia/nemotron-nano-12b-v2-vl",
+          "chat:nvidia/nemotron-nano-9b-v2",
+          "chat:openai/gpt-4.1",
+          "chat:openai/gpt-4.1-batch",
+          "chat:openai/gpt-4.1-fast",
+          "chat:openai/gpt-4.1-mini",
+          "chat:openai/gpt-4.1-mini-batch",
+          "chat:openai/gpt-4.1-mini-fast",
+          "chat:openai/gpt-4.1-nano",
+          "chat:openai/gpt-4o",
+          "chat:openai/gpt-4o-batch",
+          "chat:openai/gpt-4o-fast",
+          "chat:openai/gpt-4o-mini",
+          "chat:openai/gpt-4o-mini-batch",
+          "chat:openai/gpt-4o-mini-fast",
+          "chat:openai/gpt-5",
+          "chat:openai/gpt-5-batch",
+          "chat:openai/gpt-5-codex",
+          "chat:openai/gpt-5-fast",
+          "chat:openai/gpt-5-mini",
+          "chat:openai/gpt-5-mini-batch",
+          "chat:openai/gpt-5-mini-fast",
+          "chat:openai/gpt-5-nano",
+          "chat:openai/gpt-5-nano-batch",
+          "chat:openai/gpt-5-pro",
+          "chat:openai/gpt-5-pro-batch",
+          "chat:openai/gpt-5.1-codex",
+          "chat:openai/gpt-5.1-codex-max",
+          "chat:openai/gpt-5.1-codex-mini",
+          "chat:openai/gpt-5.1-thinking",
+          "chat:openai/gpt-5.1-thinking-fast",
+          "chat:openai/gpt-5.2",
+          "chat:openai/gpt-5.2-batch",
+          "chat:openai/gpt-5.2-codex",
+          "chat:openai/gpt-5.2-fast",
+          "chat:openai/gpt-5.2-pro",
+          "chat:openai/gpt-5.3-codex",
+          "chat:openai/gpt-5.3-codex-fast",
+          "chat:openai/gpt-5.4",
+          "chat:openai/gpt-5.4-batch",
+          "chat:openai/gpt-5.4-fast",
+          "chat:openai/gpt-5.4-mini",
+          "chat:openai/gpt-5.4-mini-batch",
+          "chat:openai/gpt-5.4-mini-fast",
+          "chat:openai/gpt-5.4-nano",
+          "chat:openai/gpt-5.4-nano-batch",
+          "chat:openai/gpt-5.4-pro",
+          "chat:openai/gpt-5.5",
+          "chat:openai/gpt-5.5-batch",
+          "chat:openai/gpt-5.5-fast",
+          "chat:openai/gpt-5.5-pro",
+          "chat:openai/gpt-5.5-pro-batch",
+          "chat:openai/gpt-5.6-luna",
+          "chat:openai/gpt-5.6-luna-batch",
+          "chat:openai/gpt-5.6-luna-fast",
+          "chat:openai/gpt-5.6-sol",
+          "chat:openai/gpt-5.6-sol-batch",
+          "chat:openai/gpt-5.6-sol-fast",
+          "chat:openai/gpt-5.6-terra",
+          "chat:openai/gpt-5.6-terra-batch",
+          "chat:openai/gpt-5.6-terra-fast",
+          "chat:openai/gpt-6-astra",
+          "chat:openai/gpt-6-astra-batch",
+          "chat:openai/gpt-6-astra-fast",
+          "chat:openai/gpt-6-luna",
+          "chat:openai/gpt-6-luna-batch",
+          "chat:openai/gpt-6-luna-fast",
+          "chat:openai/gpt-6-sol",
+          "chat:openai/gpt-6-sol-batch",
+          "chat:openai/gpt-6-sol-fast",
+          "chat:openai/gpt-6.1-sol",
+          "chat:openai/gpt-6.1-sol-batch",
+          "chat:openai/gpt-6.1-sol-fast",
+          "chat:openai/gpt-6.1-terra",
+          "chat:openai/gpt-6.1-terra-fast",
+          "chat:openai/gpt-6.2-astra",
+          "chat:openai/gpt-6.2-astra-fast",
+          "chat:openai/gpt-6.2-sol",
+          "chat:openai/gpt-6.2-sol-fast",
+          "chat:openai/gpt-oss-120b",
+          "chat:openai/gpt-oss-20b",
+          "chat:openai/gpt-oss-safeguard-120b",
+          "chat:openai/gpt-oss-safeguard-20b",
+          "chat:openai/o1",
+          "chat:openai/o3",
+          "chat:openai/o3-fast",
+          "chat:openai/o3-mini",
+          "chat:openai/o3-pro",
+          "chat:openai/o4-mini",
+          "chat:paperinstruments/ultramarine-1-flash",
+          "chat:particle/particle-1",
+          "chat:quiverai/arrow-2",
+          "chat:quiverai/arrow-2-telos",
+          "chat:recursive/flint-v1.0",
+          "chat:reflection/beam",
+          "chat:reflection/beam-free",
+          "chat:sakana/fugu-max",
+          "chat:sakana/fugu-ultra",
+          "chat:sakana/fugu-ultra-v2",
+          "chat:sakana/namazu",
+          "chat:spacexai/grok-4.20-multi-agent",
+          "chat:spacexai/grok-4.20-multi-agent-batch",
+          "chat:spacexai/grok-4.20-multi-agent-beta",
+          "chat:spacexai/grok-4.20-non-reasoning",
+          "chat:spacexai/grok-4.20-non-reasoning-batch",
+          "chat:spacexai/grok-4.20-non-reasoning-beta",
+          "chat:spacexai/grok-4.20-reasoning",
+          "chat:spacexai/grok-4.20-reasoning-batch",
+          "chat:spacexai/grok-4.20-reasoning-beta",
+          "chat:spacexai/grok-4.3",
+          "chat:spacexai/grok-4.3-batch",
+          "chat:spacexai/grok-4.5",
+          "chat:spacexai/grok-4.6",
+          "chat:spacexai/grok-4.7",
+          "chat:spacexai/grok-voice-3.0",
+          "chat:stealth/glyph-cluster",
+          "chat:stepfun/step-3.7-flash",
+          "chat:stepfun/step-5-preview",
+          "chat:tencent/hy3",
+          "chat:tencent/hy4",
+          "chat:tencent/hy4-flash",
+          "chat:tencent/hy4-preview",
+          "chat:thinkingmachines/inkling",
+          "chat:thinkingmachines/inkling-2-mini",
+          "chat:thinkingmachines/inkling-2-small",
+          "chat:thinkingmachines/inkling-small",
+          "chat:xiaomi/mimo-v2.6-flash",
+          "chat:xiaomi/mimo-v2.6-pro",
+          "chat:xiaomi/mimo-v2.6-pro-ultraspeed",
+          "chat:zai/glm-4.5",
+          "chat:zai/glm-4.5-air",
+          "chat:zai/glm-4.5v",
+          "chat:zai/glm-4.6",
+          "chat:zai/glm-4.7",
+          "chat:zai/glm-4.7-flash",
+          "chat:zai/glm-4.7-flashx",
+          "chat:zai/glm-5",
+          "chat:zai/glm-5-turbo",
+          "chat:zai/glm-5.1",
+          "chat:zai/glm-5.2",
+          "chat:zai/glm-5.2-fast",
+          "chat:zai/glm-5.3",
+          "chat:zai/glm-5.3-fast",
+          "chat:zai/glm-5.3-flash",
+          "chat:zai/glm-5.3-flashx",
+          "chat:zai/glm-5.3-flashx-legal",
+          "chat:zai/glm-5v-turbo"
+        ],
+        "overrides": {}
+      },
+      "typesafe-system-one": {
+        "defaults": {},
+        "known": [
+          "classifier:baseten/bison-1",
+          "classifier:baseten/elephant-1",
+          "classifier:baseten/groundhog-1",
+          "classifier:baseten/joey-1",
+          "classifier:baseten/mammoth-1",
+          "classifier:convaiinnovations/laya",
+          "classifier:google/gemini-decision-1",
+          "classifier:heygen/heygen-decision-1",
+          "classifier:heygen/heygen-decision-1-turbo",
+          "classifier:liquid/d1.2",
+          "classifier:liquid/d1.2-ultra",
+          "classifier:microsoft/decision-1.1",
+          "classifier:microsoft/microsoft-decision-1",
+          "classifier:modaic/mo",
+          "classifier:nace-ai/drex-max-finance",
+          "classifier:nace-ai/drex-max-v1.1",
+          "classifier:openai/gpt-6-luna-decisions",
+          "classifier:parallel/parallel-decisions-fast",
+          "classifier:perplexity/pplx-decider-flash-v1.2",
+          "classifier:perplexity/pplx-decider-flash-v1.3",
+          "classifier:perplexity/pplx-decider-v1.2",
+          "classifier:perplexity/pplx-decider-v1.3",
+          "classifier:scaledown/scaledown-classify-1",
+          "classifier:typesafe-ai/jev",
+          "classifier:typesafe-ai/jev-1.13.0",
+          "classifier:typesafe-ai/jev-1.14.0"
+        ],
+        "overrides": {}
+      }
+    },
+    "xai": {
+      "openai-responses": {
+        "defaults": {
+          "supportsLongCacheRetention": false
+        },
+        "known": [
+          "chat:grok-4.3",
+          "chat:grok-4.5",
+          "chat:grok-4.6",
+          "chat:grok-4.7"
+        ],
+        "overrides": {}
+      }
+    },
+    "xiaomi": {
+      "openai-completions": {
+        "defaults": {
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsReasoningEffort": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "deepseek"
+        },
+        "known": [
+          "chat:mimo-v2.6-flash",
+          "chat:mimo-v2.6-pro",
+          "chat:mimo-v2.6-pro-ultraspeed"
+        ],
+        "overrides": {}
+      }
+    },
+    "xiaomi-token-plan-ams": {
+      "openai-completions": {
+        "defaults": {
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsReasoningEffort": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "deepseek"
+        },
+        "known": [
+          "chat:mimo-v2.6-flash",
+          "chat:mimo-v2.6-pro"
+        ],
+        "overrides": {}
+      }
+    },
+    "xiaomi-token-plan-cn": {
+      "openai-completions": {
+        "defaults": {
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsReasoningEffort": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "deepseek"
+        },
+        "known": [
+          "chat:mimo-v2.6-flash",
+          "chat:mimo-v2.6-pro"
+        ],
+        "overrides": {}
+      }
+    },
+    "xiaomi-token-plan-sgp": {
+      "openai-completions": {
+        "defaults": {
+          "requiresReasoningContentOnAssistantMessages": true,
+          "supportsReasoningEffort": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "deepseek"
+        },
+        "known": [
+          "chat:mimo-v2.6-flash",
+          "chat:mimo-v2.6-pro"
+        ],
+        "overrides": {}
+      }
+    },
+    "zai": {
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "supportsReasoningEffort": true,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "zai",
+          "zaiToolStream": true
+        },
+        "known": [
+          "chat:glm-4.7",
+          "chat:glm-5-turbo",
+          "chat:glm-5.2",
+          "chat:glm-5.2-highspeed",
+          "chat:glm-5.3",
+          "chat:glm-5.3-flash",
+          "chat:glm-5.3-highspeed",
+          "chat:glm-5.4"
+        ],
+        "overrides": {
+          "chat:glm-4.7": {
+            "supportsReasoningEffort": false
+          },
+          "chat:glm-5-turbo": {
+            "supportsReasoningEffort": false
+          }
+        }
+      }
+    },
+    "zai-coding-cn": {
+      "openai-completions": {
+        "defaults": {
+          "maxTokensField": "max_tokens",
+          "supportsReasoningEffort": true,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "zai",
+          "zaiToolStream": true
+        },
+        "known": [
+          "chat:glm-4.6v",
+          "chat:glm-5.3",
+          "chat:glm-5.3-flash",
+          "chat:glm-5.3-highspeed",
+          "chat:glm-5.4"
+        ],
+        "overrides": {
+          "chat:glm-4.6v": {
+            "supportsReasoningEffort": false
+          }
+        }
+      }
+    }
+  },
+  "schemaVersion": 2,
+  "source": "@earendil-works/pi-ai@1.6.1",
+  "stats": {
+    "ambiguousHosts": 3,
+    "apis": 14,
+    "compat": 1549,
+    "hosts": 40,
+    "models": 1851,
+    "providers": 43,
+    "sourceVersion": "1.6.1"
+  }
+}

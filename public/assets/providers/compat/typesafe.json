@@ -1,0 +1,27 @@
+{
+  "typesafe-system-one": {
+    "classifier:jev-latest": {
+      "api": "typesafe-system-one",
+      "baseUrl": "https://api.typesafe.ai/v1/",
+      "compat": {
+        "imageInput": "assets",
+        "sendImageOptInHeader": true
+      },
+      "contextWindow": 64000,
+      "cost": {
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "input": 0,
+        "output": 0
+      },
+      "id": "jev-latest",
+      "input": [
+        "text",
+        "image"
+      ],
+      "name": "Jev",
+      "provider": "typesafe",
+      "type": "classifier"
+    }
+  }
+}
