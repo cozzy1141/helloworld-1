@@ -642,7 +642,8 @@ class PoolPlanTest(unittest.TestCase):
         self.assertEqual(len(creates), 1)
         self.assertEqual(creates[0].role, rot.ROLE_POOL)
 
-    def test_scale_out_all_pool_members_must_be_hot(self):
+    def test_scale_out_any_pool_member_hot_is_enough(self):
+        # OR 门：b 热、c 凉，不能因为 c 凉就否决扩容。
         leases = [
             self._active(),
             pool_lease("L2", "b", "colab-b"),
@@ -658,7 +659,45 @@ class PoolPlanTest(unittest.TestCase):
                 "colab-c": load_entry(load1=1, cpu=1, hot_ticks=0),
             },
         )
-        self.assertFalse(any(isinstance(a, rot.CreateLease) for a in p.actions))
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(
+            [(c.account, c.backend, c.role) for c in creates], [("d", "colab-d", rot.ROLE_POOL)]
+        )
+
+    def test_scale_out_requires_a_hot_or_rejected_backend(self):
+        # 两端都凉（< 7.5/核、无拒接）时不扩容，即使 hot_ticks 已攒够。
+        leases = [self._active(), pool_lease("L2", "b", "colab-b")]
+        p = rot.plan(
+            NOW,
+            cfg_pool(pool={"scale_out_load_per_cpu": 7.5}),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(load1=1, cpu=1, hot_ticks=9, reject_ticks=0),
+            },
+        )
+        self.assertEqual(p.actions, [])
+        self.assertNotEqual(p.reason, "pool scale out")
+
+    def test_scale_out_on_reject_while_other_backend_cool(self):
+        # 拒接 OR 门：一个后端连续 2 tick 拒新会话即可扩容，另一端不热也照扩。
+        leases = [
+            self._active(),
+            pool_lease("L2", "b", "colab-b"),
+            pool_lease("L3", "c", "colab-c"),
+        ]
+        p = rot.plan(
+            NOW,
+            cfg_pool(pool={"scale_out_load_per_cpu": 7.5}),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c"), acc("d", "colab-d")],
+            leases,
+            backend_load={
+                "colab-b": load_entry(load1=1, cpu=1, reject_ticks=2, hot_ticks=0),
+                "colab-c": load_entry(load1=1, cpu=1, reject_ticks=0, hot_ticks=0),
+            },
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([(c.account, c.role) for c in creates], [("d", rot.ROLE_POOL)])
 
     def test_scale_out_yields_to_rotation_warm(self):
         p = rot.plan(

@@ -729,8 +729,12 @@ def _pool_scale_out(
     """扩容 1 台 pool（每 tick 最多 1 台）。
 
     触发条件（任一）：
-    * 全部在池后端每核 load 连续 ``scale_out_ticks`` 个 tick 超阈值；
+    * 任一在池后端每核 load 连续 ``scale_out_ticks`` 个 tick 超阈值；
     * 任一在池后端连续 ``POOL_REJECT_TICKS`` 个 tick 因 load 拒新会话。
+
+    从 hot_all 改为 hot_any：热端必须能单独拉起池，不能被一个凉端否决。
+    starting / lead 窗口 / 每 tick 1 台 / 账号天花板 / 失败账号不重选等
+    守门全部保留，一条不松。
 
     pool 不设固定上限：成员数只受空闲账号数约束（账号总数 - active -
     warm - 已有 pool 成员），所以 4 个账号时无 warm 最多 3 个成员、有 warm
@@ -745,9 +749,9 @@ def _pool_scale_out(
     if not serving:
         return []
     entries = [backend_load.get(name) for name in serving]
-    hot_all = all(_pool_hot(entry, cfg) for entry in entries)
+    hot_any = any(_pool_hot(entry, cfg) for entry in entries)
     rejected_any = any(_pool_rejected(entry) for entry in entries)
-    if not hot_all and not rejected_any:
+    if not hot_any and not rejected_any:
         return []
 
     # pool 扩张失败过的账号当轮不重选，避免连续撞 412。holding 的账号
