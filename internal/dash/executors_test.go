@@ -119,6 +119,50 @@ func cardsByName(snap Snapshot) map[string]Backend {
 	return out
 }
 
+// TestLeaseProbeURLByAccount 覆盖主租约（backend="colab"）按账号定位
+// relay 端口，以及账号不匹配时退回按名匹配、都没有时返回空串。
+func TestLeaseProbeURLByAccount(t *testing.T) {
+	c := &Collector{cfg: Config{}}
+	cases := []struct {
+		name  string
+		lease sched.ColabLease
+		want  string
+	}{
+		{
+			name:  "primary account with generic backend",
+			lease: sched.ColabLease{Backend: "colab", Account: "primary", Relay: "colab-lab", Endpoint: "colab-lab-machine-id"},
+			want:  "http://127.0.0.1:19002",
+		},
+		{
+			name:  "cozzy1141 account",
+			lease: sched.ColabLease{Backend: "colab-b", Account: "cozzy1141"},
+			want:  "http://127.0.0.1:19003",
+		},
+		{
+			name:  "account wins over backend name",
+			lease: sched.ColabLease{Backend: "colab-b", Account: "cozzy1147"},
+			want:  "http://127.0.0.1:19004",
+		},
+		{
+			name:  "unknown account falls back to name",
+			lease: sched.ColabLease{Backend: "colab-d", Account: "retired"},
+			want:  "http://127.0.0.1:19005",
+		},
+		{
+			name:  "no account and unknown backend",
+			lease: sched.ColabLease{Backend: "colab", Endpoint: "machine-id"},
+			want:  "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := c.leaseProbeURL(tc.lease); got != tc.want {
+				t.Fatalf("leaseProbeURL(%+v) = %q，期望 %q", tc.lease, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestColabLeaseCardsExpand 覆盖"租约 → 卡片"的映射：
 // 一条 live 租约一张卡、角色徽章、账号/剩余时间、探不到画像仍保留卡片。
 func TestColabLeaseCardsExpand(t *testing.T) {

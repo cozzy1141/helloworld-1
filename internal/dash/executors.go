@@ -185,13 +185,22 @@ func (p *ProxyStatusFile) infoFor(names []string, now time.Time) *ProxyInfo {
 
 // leaseProbeURL 解析一条租约的直连健康探测地址。
 //
-// 优先用调用方注入的解析器（测试/特殊部署），否则按 colab-lab 的固定
-// 后端表推导 relay 后端端口（colab-a→19002 … colab-d→19005）。租约的
-// endpoint 只有是 http(s) 地址时才兜底使用，避免把 wss 注册地址当健康地址。
+// 优先用调用方注入的解析器（测试/特殊部署）；否则先按租约账号查固定
+// 后端表（primary→colab-a:19002 … cozzy1149→colab-d:19005），因为主租约
+// 的 backend 只是 "colab"、relay 字段也不一定是后端名。账号匹配不到再
+// 退回按后端名/relay 名匹配。endpoint 只有是 http(s) 地址时才兜底使用，
+// 避免把机器 id 或 wss 注册地址当健康地址；不会回落到代理入口地址。
 func (c *Collector) leaseProbeURL(l sched.ColabLease) string {
 	if c.cfg.LeaseURL != nil {
 		if u := strings.TrimSpace(c.cfg.LeaseURL(l)); u != "" {
 			return u
+		}
+	}
+	if account := strings.TrimSpace(l.Account); account != "" {
+		for _, b := range executor.ColabRelayBackends {
+			if strings.EqualFold(account, b.Account) {
+				return fmt.Sprintf("http://127.0.0.1:%d", b.Port)
+			}
 		}
 	}
 	for _, n := range []string{l.Backend, l.Relay} {
