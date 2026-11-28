@@ -192,16 +192,36 @@ func resolveTokenFile(configPath, tokenFile string) string {
 	return tokenFile
 }
 
+// LoadConfig 从文件读取并归一化配置，不构造 Router、不发起健康探测。
+// 设置页用它取“磁盘上的生效值”：手改文件或其他实例保存后，GET 不再
+// 拿本进程内存里的旧配置冒充当前值。
+func LoadConfig(path string) (Config, error) {
+	var cfg Config
+	if path == "" {
+		return cfg, fmt.Errorf("缺少后端配置文件路径")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, err
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return cfg, err
+	}
+	normalizeConfig(&cfg, path)
+	return cfg, nil
+}
+
 // Load 从文件加载配置；支持 token_env 间接引用，避免密钥落盘。
 func Load(path string) (*Router, error) {
-	raw, err := os.ReadFile(path)
+	cfg, err := LoadConfig(path)
 	if err != nil {
 		return nil, err
 	}
-	var cfg Config
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, err
-	}
+	return &Router{cfg: cfg, cache: map[string]cached{}, debounce: map[string]*healthState{}}, nil
+}
+
+// normalizeConfig 填入缺省值并解析 token 来源，Load/LoadConfig 共用。
+func normalizeConfig(cfg *Config, path string) {
 	for i := range cfg.Backends {
 		b := &cfg.Backends[i]
 		if b.Token == "" && b.TokenEnv != "" {
@@ -259,7 +279,6 @@ func Load(path string) (*Router, error) {
 	if cfg.LocalBin == "" {
 		cfg.LocalBin = "/usr/local/bin/pi"
 	}
-	return &Router{cfg: cfg, cache: map[string]cached{}, debounce: map[string]*healthState{}}, nil
 }
 
 // Config 返回只读配置副本。
