@@ -3,6 +3,7 @@ package agents
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,6 +96,16 @@ func mkInstalledDir(t *testing.T, prefix string, d Driver) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho fake\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// package.json 必须与 pin 一致，否则 Create 会判定版本不符并真的跑 npm，
+	// 单测就依赖 npm registry / 缓存状态（CI 上曾因 npm cache ENOENT 失败）。
+	pkgDir := filepath.Join(prefix, "node_modules", filepath.FromSlash(installPkgDir(d.Install.Package)))
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	meta := fmt.Sprintf(`{"name": %q, "version": %q}`, d.Install.Package, d.Install.Pin)
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(meta), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }

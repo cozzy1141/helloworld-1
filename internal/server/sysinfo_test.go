@@ -134,20 +134,17 @@ func TestProcsEndpoint(t *testing.T) {
 	if !pr.OK || pr.Name != "t" || pr.Total < 1 || len(pr.List) < 1 {
 		t.Fatalf("进程快照不完整: ok=%v name=%s total=%d len=%d", pr.OK, pr.Name, pr.Total, len(pr.List))
 	}
-	found := false
-	for _, p := range pr.List {
-		if p.PID == os.Getpid() {
-			found = true
-			if p.Cmd == "" {
-				t.Fatalf("命令行为空: %+v", p)
-			}
-			if p.User == "" {
-				t.Fatalf("用户名为空: %+v", p)
-			}
-		}
+	// 全局列表是 Top-N（按 CPU/RSS），繁忙宿主机上测试进程可能掉出前 50；
+	// 用 pid 过滤明确取自身，既稳定又顺带覆盖 ProcsFor 的 PID 树路径。
+	self := c.ProcsFor(context.Background(), os.Getpid(), 1)
+	if self.ErrText != "" || len(self.List) != 1 || self.List[0].PID != os.Getpid() {
+		t.Fatalf("进程表里没有测试进程自身（pid=%d）: %+v", os.Getpid(), self)
 	}
-	if !found {
-		t.Fatalf("进程表里没有测试进程自身（pid=%d）", os.Getpid())
+	if self.List[0].Cmd == "" {
+		t.Fatalf("命令行为空: %+v", self.List[0])
+	}
+	if self.List[0].User == "" {
+		t.Fatalf("用户名为空: %+v", self.List[0])
 	}
 
 	// limit 生效且不超过上限。

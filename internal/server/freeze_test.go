@@ -21,8 +21,10 @@ func TestDetachFreezesLiveSession(t *testing.T) {
 	if !waitFrozen(t, sess) {
 		t.Fatal("宽限期过后会话应被冻结（SIGSTOP），而不是销毁")
 	}
-	if got := stateOf(t, sess.p.pid); got != 'T' {
-		t.Fatalf("冻结后进程应为 stopped(T)，实际 %q", got)
+	// frozen 标记由管理器先置位，内核 SIGSTOP 生效稍晚；轮询进程组状态，
+	// 避免繁忙宿主上偶发读到 'R'（曾因 150ms 宽限期内调度延迟误报）。
+	if !waitProcState(t, sess.p.pid, 'T') {
+		t.Fatalf("冻结后进程应为 stopped(T)，实际 %q", stateOf(t, sess.p.pid))
 	}
 	// 冻结的会话不占槽位：新会话能进来。
 	if used := sessionsUsed(srv); used != 0 {
