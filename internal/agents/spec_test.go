@@ -232,3 +232,54 @@ func indexOf(args []string, v string) int {
 	}
 	return -1
 }
+
+// templateWithCwd 在模板外壳里插入 pi 旧 spec 的写死 -cwd /home/collin/bridge。
+func templateWithCwd() Spec {
+	tpl := opencodeTemplate()
+	tgt := tpl.Spec.Binary["linux-x86_64"]
+	args := make([]string, 0, len(tgt.Args)+2)
+	for _, a := range tgt.Args {
+		if a == "-fallback" {
+			args = append(args, "-cwd", "/home/collin/bridge")
+		}
+		args = append(args, a)
+	}
+	tgt.Args = args
+	tpl.Spec.Binary["linux-x86_64"] = tgt
+	return tpl
+}
+
+// pi 渲染必须丢掉写死的 -cwd（cwd 只由 acp_connect 的 workingDir 决定），
+// 其余驱动渲染路径保持不变。
+func TestRenderSpecPiDropsCwd(t *testing.T) {
+	pi := Driver{
+		RegistryID:  "pi-remote",
+		DisplayName: "Pi Remote",
+		AdapterPath: "/work/pi-acpinator",
+		DropCwd:     true,
+	}
+	spec, err := RenderSpec(templateWithCwd(), pi, "sk-pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := spec.Spec.Binary["linux-x86_64"].Args
+	if contains(args, "-cwd") || contains(args, "/home/collin/bridge") {
+		t.Fatalf("pi 渲染结果不应含 -cwd: %v", args)
+	}
+	if !hasPair(args, "-adapter", "/work/pi-acpinator") || !contains(args, "-fallback") {
+		t.Fatalf("pi 外壳被改坏: %v", args)
+	}
+	for _, id := range []string{"codebuddy-remote", "codex-remote", "command-code-remote"} {
+		d, ok := Get(id)
+		if !ok {
+			t.Fatalf("驱动 %s 未注册", id)
+		}
+		s, err := RenderSpec(templateWithCwd(), d, "k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasPair(s.Spec.Binary["linux-x86_64"].Args, "-cwd", "/home/collin/bridge") {
+			t.Errorf("%s 的渲染路径不应被 pi 的修复影响: %v", id, s.Spec.Binary["linux-x86_64"].Args)
+		}
+	}
+}
