@@ -6,6 +6,12 @@
 // and /assets/* is read from ./public/assets (read only).
 //
 // Run: NODE=/path node eval/e2e/acceptance.e2e.mjs
+//
+// I2: the six model/usage cases run against the WAVE6 bundle (env override or
+// newest auto-scanned candidate). The three generation cases use the same
+// gpt-load gateway smoke path as eval/e2e/generation.e2e.mjs: browser settings
+// are injected into an isolated context; /api/proxy forwards unchanged to the
+// live Worker. No key is ever logged, persisted in evidence, or committed.
 import { createServer } from "node:http";
 import { createReadStream, readdirSync, readFileSync, mkdirSync, writeFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -20,6 +26,10 @@ const REPO = normalize(join(HERE, "..", ".."));                // repo root
 const PUBLIC = join(REPO, "public");
 const BUNDLE = process.env.OA_E2E_BUNDLE || "assets/wave3-app-CIgYGLr8.js";
 const EVID = join(REPO, "eval", "acceptance-evidence");
+const LIVE_PROXY = "https://agent.stickland.top/api/proxy";
+const GATEWAY = process.env.OA_E2E_GATEWAY || "https://gptload.stickland.top/v1";
+const GEN_MODEL = process.env.OA_E2E_MODEL || "deepseek/deepseek-flash";
+const SETTINGS_KEY = "oa-wave3-settings-v1";
 mkdirSync(EVID, { recursive: true });
 
 // The shipped preview bundle predates the model/usage surface in src/app/. When a
@@ -30,15 +40,38 @@ function findModelBundle() {
   const dir = join(PUBLIC, "assets");
   let names = [];
   try { names = readdirSync(dir).filter((n) => /^wave3-app-[A-Za-z0-9_-]+\.js$/.test(n)); } catch { return null; }
+  const candidates = [];
   for (const name of names.sort()) {
     try {
-      const text = readFileSync(join(dir, name), "utf8");
-      if (text.includes("model-select") && text.includes("generation-usage")) return `assets/${name}`;
+      const abs = join(dir, name);
+      const text = readFileSync(abs, "utf8");
+      if (text.includes("model-select") && text.includes("generation-usage")) {
+        candidates.push({ name, mtime: statSync(abs).mtimeMs });
+      }
     } catch { /* ignore unreadable candidate */ }
   }
-  return null;
+  // Newest built bundle wins: a locally rebuilt Wave 6 bundle must not lose to
+  // an older archived candidate merely because of its hash ordering.
+  candidates.sort((a, b) => b.mtime - a.mtime || a.name.localeCompare(b.name));
+  return candidates.length ? `assets/${candidates[0].name}` : null;
 }
 const MODEL_BUNDLE = process.env.OA_E2E_WAVE6_BUNDLE || findModelBundle();
+
+// Smoke key: prefer an explicitly staged SMOKE_KEY; otherwise reuse the
+// gpt-load key already configured for this remote session (read at runtime,
+// never echoed). An explicit empty SMOKE_KEY disables generation honestly.
+function smokeKey() {
+  const staged = process.env.SMOKE_KEY;
+  if (staged !== undefined) return { key: staged.trim(), source: "SMOKE_KEY" };
+  try {
+    const doc = JSON.parse(readFileSync("/tmp/.pi/agent/models.json", "utf8"));
+    const key = String(doc?.providers?.gptload?.apiKey || "").trim();
+    return { key, source: key ? "pi models.json (gptload)" : "none" };
+  } catch {
+    return { key: "", source: "none" };
+  }
+}
+const SMOKE = smokeKey();
 
 function previewHtml(bundle) {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -54,11 +87,50 @@ const MIME = { ".js": "text/javascript", ".mjs": "text/javascript", ".css": "tex
 
 function startServer() {
   return new Promise((resolve) => {
-    const server = createServer((req, res) => {
+    const server = createServer(async (req, res) => {
       const url = req.url.split("?")[0];
-      if (url === "/model-preview" && MODEL_HTML) {
+      if ((url === "/model-preview" || url === "/generation-preview") && MODEL_HTML) {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(MODEL_HTML);
+        return;
+      }
+      if (url === "/api/proxy" && req.method === "POST") {
+        try {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          const body = Buffer.concat(chunks);
+          let headerNames = [];
+          try { headerNames = Object.keys(JSON.parse(body.toString("utf8")).headers || {}).map((n) => n.toLowerCase()); } catch { /* not an envelope */ }
+          // Same passthrough as generation.e2e.mjs: no Origin header, no rewrite.
+          const upstream = await fetch(LIVE_PROXY, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body,
+          });
+          res.writeHead(upstream.status, {
+            "content-type": upstream.headers.get("content-type") || "application/json",
+          });
+          let preview = "";
+          if (upstream.body) {
+            const reader = upstream.body.getReader();
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (preview.length < 300) preview += Buffer.from(value).toString("utf8").slice(0, 300 - preview.length);
+              res.write(Buffer.from(value));
+            }
+          }
+          results.proxy.push({
+            status: upstream.status,
+            preview: redact(preview),
+            headerNames,
+            authorizationSent: headerNames.includes("authorization"),
+          });
+          res.end();
+        } catch (error) {
+          res.writeHead(502, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: redact(error && error.message ? error.message : error) } }));
+        }
         return;
       }
       if (url === "/" || url === "/index.html") {
@@ -87,12 +159,15 @@ function startServer() {
   });
 }
 
-const results = { meta: {}, checks: [], console: [], pageErrors: [], failedRequests: [] };
+const results = { meta: {}, checks: [], console: [], pageErrors: [], failedRequests: [], proxy: [] };
 const startedAt = new Date().toISOString();
 function check(id, desc, pass, detail) {
   results.checks.push({ id, desc, pass: !!pass, detail });
   console.log(`${pass ? "PASS" : "FAIL"}  [${id}] ${desc}${detail ? " — " + detail : ""}`);
 }
+const redact = (text) =>
+  SMOKE.key ? String(text ?? "").split(SMOKE.key).join("[redacted]") : String(text ?? "");
+
 // Explicit scaffold/TODO: never counted as a pass or a failure.
 function skip(id, desc, reason) {
   results.checks.push({ id, desc, pass: null, status: "skip", detail: reason });
@@ -365,7 +440,22 @@ if (modelUiReady) {
 
   const initial = await modelSelect.inputValue();
   const values = await modelSelect.locator("option").evaluateAll((opts) => opts.map((o) => o.value));
-  const target = values.find((v) => v && v !== initial);
+  const budgetEl = modelPage.locator('[data-testid="budget-store"]');
+  const usageStoreEl = modelPage.locator('[data-testid="usage-store"]');
+  const budgetBefore = (await budgetEl.getAttribute("data-max-tokens").catch(() => "")) || "";
+  const sessionBefore =
+    (await modelPage.locator('[data-testid="generation-usage"]').innerText().catch(() => "")) || "";
+  // Prefer a catalog model with a different token ceiling so the budget
+  // re-scope is observable instead of coincidentally identical.
+  let target = values.find((v) => v && v !== initial);
+  let budgetAfter = budgetBefore;
+  for (const candidate of values.filter((v) => v && v !== initial)) {
+    await modelSelect.selectOption(candidate);
+    await modelPage.waitForTimeout(160);
+    const limit = (await budgetEl.getAttribute("data-max-tokens").catch(() => "")) || "";
+    if (!budgetAfter || budgetAfter === budgetBefore) budgetAfter = limit;
+    if (limit && limit !== budgetBefore) { target = candidate; budgetAfter = limit; break; }
+  }
   await modelSelect.selectOption(target);
   await modelPage.waitForTimeout(200);
   const after = await modelSelect.inputValue();
@@ -394,10 +484,21 @@ if (modelUiReady) {
   check("6.usage.panel.sessionTotals", "Usage panel renders numeric session totals",
     !!totals, `session in=${totals ? totals[1] : "?"} out=${totals ? totals[2] : "?"} cost=${totals ? totals[3] : "?"}`);
 
-  skip("6.model.budgetStoreUpdate", "Switching model updates the budget store",
-    "TODO: src/app/wave3-app.tsx updateSettings() only saves settings; budget snapshot is unchanged on switch. Enable after Wave 6 wiring.");
-  skip("6.model.usageStoreUpdate", "Switching model updates the usage store",
-    "TODO: src/app/wave3-app.tsx updateSettings() only saves settings; UsageLedger is unchanged on switch. Enable after Wave 6 wiring.");
+  const budgetModel = (await budgetEl.getAttribute("data-model").catch(() => "")) || "";
+  check("6.model.budgetStoreUpdate", "Switching model updates the budget store",
+    Number(budgetAfter) > 0 && budgetAfter !== budgetBefore && budgetModel === target,
+    `data-model=${budgetModel} tokens ${budgetBefore} -> ${budgetAfter}`);
+
+  const usModel = (await usageStoreEl.getAttribute("data-model").catch(() => "")) || "";
+  const usIn = (await usageStoreEl.getAttribute("data-input").catch(() => "")) || "";
+  const usOut = (await usageStoreEl.getAttribute("data-output").catch(() => "")) || "";
+  const usCost = (await usageStoreEl.getAttribute("data-cost").catch(() => "")) || "";
+  const sessionAfter =
+    (await modelPage.locator('[data-testid="generation-usage"]').innerText().catch(() => "")) || "";
+  check("6.model.usageStoreUpdate", "Switching model updates the usage store",
+    usModel === target && [usIn, usOut, usCost].every((v) => /^\d+(\.\d+)?$/.test(v)) &&
+      sessionAfter === sessionBefore,
+    `data-model=${usModel} model in=${usIn} out=${usOut} cost=${usCost}; session totals unchanged=${sessionAfter === sessionBefore}`);
   await modelPage.screenshot({ path: join(EVID, "07-model-usage.png"), fullPage: true });
 } else {
   for (const id of MODEL_CHECK_IDS) {
@@ -406,14 +507,136 @@ if (modelUiReady) {
   }
 }
 
-// ---- Wave 7: generation assertions are scaffolding only --------------------
-// Never assert a pass on the in-flight Wave 6 generation chain.
-skip("8.generation.streaming.text", "Real streamed generation text appears",
-  "TODO: Wave 6 生成链路落地后启用：断言 generation-stream 含真实流式文本且 data-generation-observed=true（当前 bundle 无真实生成）。");
-skip("8.generation.usage.recorded", "message_end records usage into the ledger",
-  "TODO: Wave 6 生成链路落地后启用：断言 message_end 后 generation-usage 的 in/out/cost 与 UsageLedger snapshot 一致。");
-skip("8.generation.metrics.observed", "First-token / total latency metrics observed",
-  "TODO: Wave 6 生成链路落地后启用：断言 generation-metrics 的 data-first-token-ms / data-total-ms 来自真实流事件。");
+// ---- Generation: real gpt-load smoke path ---------------------------------
+// Uses the same key/gateway/proxy routing as eval/e2e/generation.e2e.mjs.
+// A known upstream 400 MissingSessionID is recorded as an explicit skip; it is
+// never counted as a pass and never papered over with a stub.
+const GEN_IDS = [
+  "8.generation.streaming.text",
+  "8.generation.usage.recorded",
+  "8.generation.metrics.observed",
+];
+const GEN_DESC = {
+  [GEN_IDS[0]]: "Real streamed generation text appears",
+  [GEN_IDS[1]]: "message_end records usage into the ledger",
+  [GEN_IDS[2]]: "First-token / total latency metrics observed",
+};
+if (!MODEL_BUNDLE || !SMOKE.key) {
+  const reason = !MODEL_BUNDLE
+    ? `TODO: no Wave 6 bundle (${BUNDLE}) with model-select / generation-usage is available`
+    : "TODO: no gpt-load smoke key staged (SMOKE_KEY empty and pi models.json has none); generation not attempted";
+  results.meta.generation = { attempted: false, reason, keySource: SMOKE.source, gateway: GATEWAY, model: GEN_MODEL };
+  for (const id of GEN_IDS) skip(id, GEN_DESC[id], reason);
+} else {
+  const [genProvider, ...genModelParts] = GEN_MODEL.split("/");
+  const genContext = await browser.newContext({ viewport: { width: 1280, height: 1400 } });
+  await genContext.addInitScript(({ settingsKey, settings }) => {
+    try { localStorage.setItem(settingsKey, JSON.stringify(settings)); } catch { /* private mode */ }
+  }, {
+    settingsKey: SETTINGS_KEY,
+    settings: { provider: genProvider, modelId: genModelParts.join("/"), baseUrl: GATEWAY, apiKey: SMOKE.key },
+  });
+  const genPage = await genContext.newPage();
+  genPage.on("console", (msg) => results.console.push({ type: msg.type(), text: redact(msg.text()) }));
+  genPage.on("pageerror", (err) => results.pageErrors.push(redact(err && err.stack ? err.stack : err)));
+  genPage.on("requestfailed", (req) => results.failedRequests.push({ url: req.url(), failure: req.failure() ? req.failure().errorText : "unknown" }));
+
+  let genNav = 0;
+  try {
+    const resp = await genPage.goto(`${base}/generation-preview`, { waitUntil: "networkidle", timeout: 30000 });
+    genNav = resp ? resp.status() : 0;
+    await genPage.waitForSelector('[data-testid="generation-panel"]', { timeout: 15000 });
+  } catch (error) {
+    results.pageErrors.push("generation-preview navigation: " + redact(error && error.message ? error.message : error));
+  }
+
+  const readGenState = () => genPage.evaluate(() => {
+    const panel = document.querySelector('[data-testid="generation-panel"]');
+    const stream = document.querySelector('[data-testid="generation-stream"]');
+    const metrics = document.querySelector('[data-testid="generation-metrics"]');
+    const usage = document.querySelector('[data-testid="generation-usage"]');
+    const store = document.querySelector('[data-testid="usage-store"]');
+    return {
+      phase: panel?.getAttribute("data-state") || "",
+      text: (stream?.textContent || "").trim(),
+      observed: metrics?.getAttribute("data-generation-observed") || "",
+      first: metrics?.getAttribute("data-first-token-ms") || "",
+      total: metrics?.getAttribute("data-total-ms") || "",
+      status: (document.querySelector('[data-testid="generation-status"]')?.textContent || "").trim(),
+      usage: (usage?.textContent || "").replace(/\s+/g, " "),
+      storeModel: store?.getAttribute("data-model") || "",
+      storeIn: store?.getAttribute("data-input") || "",
+      storeOut: store?.getAttribute("data-output") || "",
+      storeCost: store?.getAttribute("data-cost") || "",
+    };
+  }).catch(() => ({ phase: "", text: "", observed: "", first: "", total: "", status: "", usage: "", storeModel: "", storeIn: "", storeOut: "", storeCost: "" }));
+
+  const sentAt = Date.now();
+  await genPage.locator('textarea[aria-label="Message"]').fill("Reply with OK.");
+  await genPage.locator('textarea[aria-label="Message"]').press("Enter");
+  let sawDelta = false;
+  let observed = false;
+  let state = await readGenState();
+  for (let i = 0; i < 180; i++) {
+    state = await readGenState();
+    if (state.text.length > 0 && !/尚无生成内容/.test(state.text)) sawDelta = true;
+    if (state.observed === "true") { observed = true; break; }
+    if (state.phase === "error") break;
+    await genPage.waitForTimeout(400);
+  }
+  const wallMs = Date.now() - sentAt;
+  state = await readGenState();
+  const upstream = results.proxy.map((p) => ({ status: p.status, preview: redact(p.preview).slice(0, 180) }));
+  const missingSessionId = upstream.some(
+    (p) => p.status === 400 && /MissingSessionID|x-opencode-session/i.test(p.preview),
+  );
+  const firstTokenMs = Number(state.first) || 0;
+  const totalMs = Number(state.total) || 0;
+  const genUsage = state.usage.match(/in=(\d+) out=(\d+) cost=\$([\d.]+)/);
+  results.meta.generation = {
+    attempted: true,
+    keySource: SMOKE.source,
+    gateway: GATEWAY,
+    model: GEN_MODEL,
+    bundle: MODEL_BUNDLE,
+    navStatus: genNav,
+    observed,
+    sawDelta,
+    firstTokenMs,
+    totalMs,
+    wallMs,
+    status: redact(state.status),
+    streamChars: state.text.length,
+    streamPreview100: redact(state.text.slice(0, 100)),
+    usage: redact(state.usage),
+    usageStore: { model: state.storeModel, input: state.storeIn, output: state.storeOut, cost: state.storeCost },
+    upstream,
+  };
+
+  if (missingSessionId) {
+    const reason = `上游 gpt-load 网关返回 400 MissingSessionID（缺少 x-opencode-session），Wave 6 第四回合由另一 track 修复；本 track 未伪造通过，保持 skip。status="${redact(state.status).slice(0, 160)}"`;
+    for (const id of GEN_IDS) skip(id, GEN_DESC[id], reason);
+  } else {
+    const realText = state.text.length > 0 && !/尚无生成内容|生成失败|模型请求失败/.test(state.text);
+    check(GEN_IDS[0], GEN_DESC[GEN_IDS[0]],
+      observed && sawDelta && realText && state.phase === "done",
+      `observed=${state.observed} sawDelta=${sawDelta} phase=${state.phase} chars=${state.text.length} preview="${redact(state.text.slice(0, 60))}"`);
+    const inN = genUsage ? Number(genUsage[1]) : -1;
+    const outN = genUsage ? Number(genUsage[2]) : -1;
+    const costN = genUsage ? Number(genUsage[3]) : -1;
+    const storeMatches = state.storeModel === GEN_MODEL &&
+      Number(state.storeIn) === inN && Number(state.storeOut) === outN &&
+      Math.abs(Number(state.storeCost) - costN) < 1e-9;
+    check(GEN_IDS[1], GEN_DESC[GEN_IDS[1]],
+      inN > 0 && outN > 0 && costN >= 0 && storeMatches,
+      `message_end usage in=${inN} out=${outN} cost=${costN}; ledger ${state.storeModel} in=${state.storeIn} out=${state.storeOut} cost=${state.storeCost}`);
+    check(GEN_IDS[2], GEN_DESC[GEN_IDS[2]],
+      observed && sawDelta && firstTokenMs > 0 && totalMs >= firstTokenMs,
+      `observed=${state.observed} firstTokenMs=${firstTokenMs} totalMs=${totalMs} (from real stream events)`);
+  }
+  await genPage.screenshot({ path: join(EVID, "08-generation.png"), fullPage: true }).catch(() => {});
+  await genContext.close();
+}
 
 // summary console classification
 const consoleErrors = results.console.filter((c) => c.type === "error");

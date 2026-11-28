@@ -29,7 +29,7 @@ import type { SessionEntry } from "../compaction/entries.ts";
 import { CronStore, createMemoryCronPersistence, type CreateScheduleInput } from "../cron/schedules.ts";
 import { createCronTicker, type CronTicker } from "../cron/wake.ts";
 import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
-import { makePriceCost, type CatalogSnapshot } from "../providers/catalog.ts";
+import { lookupModel, makePriceCost, type CatalogSnapshot } from "../providers/catalog.ts";
 import { createGatewayStreamFn } from "../providers/gateway-stream.ts";
 import { attemptUsageId, UsageLedger } from "../providers/metering.ts";
 import { createProviderRegistry, type ProviderRegistry } from "../providers/registry.ts";
@@ -153,6 +153,8 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   const catalog = catalogSnapshot();
   const catalogAsOf = catalogMeta().fetchDate;
   const usage = new UsageLedger();
+  const initialSettings = loadSettings();
+  usage.setActiveModel(initialSettings.provider, initialSettings.modelId);
   const approvals = new ApprovalController({ mode: "ask" });
   const terminal = new TerminalBuffer();
   terminal.pushLine("system", "Wave 3 shell ready · MCP via Worker (Streamable HTTP) · sandbox = WebContainer/Pyodide");
@@ -253,12 +255,26 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     return () => clearInterval(handle);
   }, [budget]);
 
+  const applySettings = (next: AppSettings) => {
+    saveSettings(next);
+    const modelChanged =
+      next.provider !== settings.provider || next.modelId !== settings.modelId;
+    if (modelChanged) {
+      // Wave 6 wiring: a model switch re-scopes both stores. The budget takes
+      // the selected model's catalog output ceiling; the usage ledger switches
+      // to reporting only that model's *recorded* spend (never synthetic usage).
+      const model = lookupModel(services.catalog, next.provider, next.modelId);
+      if (model && model.maxTokens > 0) {
+        services.budget.extend({ maxTokens: model.maxTokens });
+        setBudgetSnapshot(services.budget.snapshot());
+      }
+      setUsageSnapshot(services.usage.setActiveModel(next.provider, next.modelId));
+    }
+    setSettings(next);
+  };
+
   const updateSettings = (patch: Partial<AppSettings>) => {
-    setSettings((previous) => {
-      const next = { ...previous, ...patch };
-      saveSettings(next);
-      return next;
-    });
+    applySettings({ ...settings, ...patch });
   };
 
   const onSend = async (text: string) => {
@@ -498,6 +514,15 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           注册表：{services.registry.status().map((status) => `${status.id}${status.enabled ? "✓" : "×"}`).join(' · ')}；
           目录快照模型 {Object.values(services.catalog.providers).reduce((sum, provider) => sum + Object.keys(provider.models).length, 0)} 个
         </div>
+        <div
+          data-testid="budget-store"
+          data-model={selectedKey}
+          data-max-tokens={budgetSnapshot.limits.maxTokens}
+          style={styles.hint}
+        >
+          budget store · {selectedKey} · tokens 上限{' '}
+          {Number.isFinite(budgetSnapshot.limits.maxTokens) ? budgetSnapshot.limits.maxTokens : '∞'}
+        </div>
       </section>
 
       <section data-testid="generation-panel" data-state={generation.phase} style={styles.panel}>
@@ -514,6 +539,17 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           usage in={generation.usage.input} out={generation.usage.output} cost=${generation.usage.cost.toFixed(6)} (
           {generation.usage.costSource}) · session in={usageSnapshot.total.input} out={usageSnapshot.total.output}
           cost=${usageSnapshot.total.cost.toFixed(6)} (catalog {services.catalogAsOf})
+        </div>
+        <div
+          data-testid="usage-store"
+          data-model={usageSnapshot.activeModel}
+          data-input={usageSnapshot.activeModelUsage.input}
+          data-output={usageSnapshot.activeModelUsage.output}
+          data-cost={usageSnapshot.activeModelUsage.cost}
+          style={styles.hint}
+        >
+          usage store · {usageSnapshot.activeModel || '—'} · in={usageSnapshot.activeModelUsage.input} out={' '}
+          {usageSnapshot.activeModelUsage.output} cost=${usageSnapshot.activeModelUsage.cost.toFixed(6)}
         </div>
         <div
           data-testid="generation-metrics"
