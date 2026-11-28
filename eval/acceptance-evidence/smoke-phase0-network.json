@@ -1,0 +1,47 @@
+{
+  "meta": {
+    "base": "http://127.0.0.1:37463",
+    "bundle": "assets/wave3-app-CIgYGLr8.js",
+    "startedAt": "2026-11-27T20:05:34.770Z",
+    "finishedAt": "2026-11-27T20:05:39.414Z"
+  },
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/",
+      "host": "127.0.0.1:37463",
+      "hasAuthorizationHeader": false
+    },
+    {
+      "method": "GET",
+      "path": "/assets/pi-tiktoken.js",
+      "host": "127.0.0.1:37463",
+      "hasAuthorizationHeader": false
+    },
+    {
+      "method": "GET",
+      "path": "/assets/pi-logger-c5fd8d090d.js",
+      "host": "127.0.0.1:37463",
+      "hasAuthorizationHeader": false
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-CIgYGLr8.js",
+      "host": "127.0.0.1:37463",
+      "hasAuthorizationHeader": false
+    },
+    {
+      "method": "GET",
+      "path": "/assets/index-7282b95bd7.css",
+      "host": "127.0.0.1:37463",
+      "hasAuthorizationHeader": false
+    }
+  ],
+  "conclusion": {
+    "proxyCalls": 0,
+    "authorizationHeaders": 0,
+    "generationObserved": false,
+    "reason": "新 bundle 是纯前端外壳：src/app/main.tsx → src/app/wave3-app.tsx 不引入 providers/registry、completeSimple、apiKey 或 /api/proxy；Composer 的 onSend 只 appendMessage + 记 budget，不发模型请求。"
+  },
+  "requestsAfterComposer": []
+}

@@ -1,9 +1,9 @@
 {
   "meta": {
-    "startedAt": "2026-11-27T14:20:33.234Z",
-    "base": "http://127.0.0.1:40719",
+    "startedAt": "2026-11-27T19:59:00.033Z",
+    "base": "http://127.0.0.1:45683",
     "bundle": "assets/wave3-app-CIgYGLr8.js",
-    "url": "http://127.0.0.1:40719/"
+    "url": "http://127.0.0.1:45683/"
   },
   "checks": [
     {
@@ -183,6 +183,6 @@
     "consoleErrorCount": 0,
     "pageErrorCount": 0,
     "failedRequestCount": 0,
-    "finishedAt": "2026-11-27T14:20:41.889Z"
+    "finishedAt": "2026-11-27T19:59:03.990Z"
   }
 }
