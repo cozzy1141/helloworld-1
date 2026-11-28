@@ -37,6 +37,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/stickland1101/bridge/internal/agents"
+	"github.com/stickland1101/bridge/internal/archive"
 	"github.com/stickland1101/bridge/internal/artifact"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/dispatch"
@@ -348,35 +349,77 @@ func syncOn(mode, want string) bool {
 	return mode == want || mode == "both"
 }
 
-// workspaceMissing 判断远端 workspace 是否真的“没有内容”。
+// syncModePushIfManifestMismatch 是会话级默认预同步：远端工作区存在但清单
+// 与本地不一致时重推（见 workspaceNeedsSync）。
+const syncModePushIfManifestMismatch = "push-if-manifest-mismatch"
+
+// workspaceSyncClient 是预同步所需的最小 client 能力，便于单测替换。
+type workspaceSyncClient interface {
+	Stat(ctx context.Context, p string) (client.StatResp, error)
+	GetFile(ctx context.Context, path string) ([]byte, error)
+	PutFile(ctx context.Context, remoteDir, name string, data []byte, mode int64) error
+	PushDirBuffered(ctx context.Context, localDir, remoteDir string, maxBytes int64) (int64, error)
+	Exec(ctx context.Context, r client.ExecReq, onEvent func(client.Event)) (int, error)
+}
+
+// workspaceManifestMaxFileBytes 与 PushDirBuffered 的单文件上限一致，
+// 保证 manifest 描述的就是实际会打包的文件集合。
+const workspaceManifestMaxFileBytes = 256 << 20
+
+func buildLocalWorkspaceManifest(localCwd string) (*archive.WorkspaceManifest, error) {
+	return archive.BuildWorkspaceManifest(localCwd, archive.Options{MaxFileSize: workspaceManifestMaxFileBytes})
+}
+
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}
+
+// workspaceNeedsSync 判断远端工作区是否必须重推。
 //
-// 只看 cwd 是否存在不够：codeg/agent 可能先建一个空目录或只放
-// .pi-cwd-placeholder，此时 Stat 说 exists=true，但仓库文件一个都没有。
-// 这里同时检查空目录和本地顶层项目标记（go.mod/package.json/...）是否缺失。
-func workspaceMissing(ctx context.Context, c *client.Client, localCwd, remoteCwd string) (bool, error) {
+// 上一版只看“目录是否存在 / 是否为空 / 本地顶层 marker 在不在”，远端只要
+// 非空就当成已有；2026-11-24 的事故里，旧树缺 src/tests 却被静默复用。
+// 现在以 manifest 为准：远端非空但清单对不上同样视为缺失。
+//
+// 返回本地 manifest 供推送后写回远端，结论原因用于 -log 诊断。
+func workspaceNeedsSync(ctx context.Context, c workspaceSyncClient, localCwd, remoteCwd string) (bool, *archive.WorkspaceManifest, string, error) {
 	st, err := c.Stat(ctx, remoteCwd)
 	if err != nil {
-		return false, err
+		return false, nil, "", err
 	}
-	if !st.Exists {
-		return true, nil
+	local, err := buildLocalWorkspaceManifest(localCwd)
+	if err != nil {
+		return false, nil, "", err
 	}
-	if st.IsDir && st.Entries == 0 {
-		return true, nil
+	if !st.Exists || !st.IsDir || st.Entries == 0 {
+		return true, local, "远端工作区不存在/为空", nil
 	}
-	for _, marker := range []string{"go.mod", "package.json", "pyproject.toml", "Cargo.toml", "Makefile"} {
-		if _, err := os.Stat(filepath.Join(localCwd, marker)); err != nil {
-			continue
+	if len(local.Manifest) == 0 {
+		return false, local, "本地工作区为空，无需推送", nil
+	}
+	remoteManifestPath := path.Join(strings.TrimRight(remoteCwd, "/"), archive.WorkspaceManifestFile)
+	raw, err := c.GetFile(ctx, remoteManifestPath)
+	if err != nil {
+		if errors.Is(err, client.ErrNotFound) {
+			return true, local, "远端没有 workspace manifest（旧执行端或从未按清单推送）", nil
 		}
-		rst, err := c.Stat(ctx, strings.TrimRight(remoteCwd, "/")+"/"+marker)
-		if err != nil {
-			return false, err
-		}
-		if !rst.Exists {
-			return true, nil
-		}
+		return false, nil, "", err
 	}
-	return false, nil
+	remote, err := archive.ParseWorkspaceManifest(raw)
+	if err != nil {
+		return true, local, "远端 workspace manifest 无效: " + err.Error(), nil
+	}
+	rh, err := remote.ComputeHash()
+	if err != nil {
+		return true, local, "远端 manifest 无法计算 hash: " + err.Error(), nil
+	}
+	if rh != local.Hash {
+		return true, local, fmt.Sprintf("manifest 不一致（local=%s remote=%s）",
+			shortHash(local.Hash), shortHash(rh)), nil
+	}
+	return false, local, "manifest 一致", nil
 }
 
 // syncSkipDir 是 workspace 同步的固定排除项：版本库/依赖/构建产物体积大，
@@ -2005,25 +2048,41 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 // maybePushWorkspace 决定是否推送并执行推送；返回 error（nil=不用推或推成功）。
 //
 // 会话前把本地 workspace 推到远端（排除 .git/node_modules 等）。
-// -sync push 显式强制；默认只在远端 cwd 不存在时自愈（新 Colab runtime）。
-func (r *acpRunner) maybePushWorkspace(ctx context.Context, c *client.Client) error {
+// -sync push 显式强制；会话级默认只按 manifest 判断：远端缺失/为空，或
+// 远端非空但清单与本地不一致时才推（不再“非空即已有”）。
+//
+// 推送成功后把本地 manifest 写回远端，并以远端 ls + 读回清单做核对；
+// 这是租约就绪、接会话前的预同步入口（runTargets 在 preflight 通过后调用）。
+func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClient) error {
 	pushWorkspace := syncOn(r.f.syncMode, "push")
-	if !pushWorkspace && r.f.syncIfMissing {
-		missing, serr := workspaceMissing(ctx, c, r.cfg.localCwd, r.cfg.remoteCwd)
-		if serr != nil {
+	manifestMode := r.f.syncMode == syncModePushIfManifestMismatch
+	var local *archive.WorkspaceManifest
+	if !pushWorkspace && (r.f.syncIfMissing || manifestMode) {
+		need, lman, reason, merr := workspaceNeedsSync(ctx, c, r.cfg.localCwd, r.cfg.remoteCwd)
+		switch {
+		case merr != nil:
 			if r.f.verbose {
-				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 探测远端工作区失败: %v\n", r.cfg.trace, serr)
+				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 探测远端工作区失败: %v\n", r.cfg.trace, merr)
 			}
-		} else if missing {
-			pushWorkspace = true
+		case need:
+			pushWorkspace, local = true, lman
 			if r.f.verbose {
-				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 远端工作区缺失/为空，先推送 %s -> %s\n",
-					r.cfg.trace, r.cfg.localCwd, r.cfg.remoteCwd)
+				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 需要预同步（%s）：%s -> %s\n",
+					r.cfg.trace, reason, r.cfg.localCwd, r.cfg.remoteCwd)
 			}
+		case r.f.verbose:
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 跳过预同步（%s）\n", r.cfg.trace, reason)
 		}
 	}
 	if !pushWorkspace {
 		return nil
+	}
+	if local == nil {
+		lman, err := buildLocalWorkspaceManifest(r.cfg.localCwd)
+		if err != nil {
+			return err
+		}
+		local = lman
 	}
 	// localDirSize 返回 bytes；-sync-max-mb 是 MB，必须换算后再比较。
 	sizeBytes, szErr := localDirSize(r.cfg.localCwd)
@@ -2043,8 +2102,69 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c *client.Client) er
 	if szErr != nil {
 		return szErr
 	}
+	if err := publishWorkspaceManifest(ctx, c, r.cfg.remoteCwd, local); err != nil {
+		return err
+	}
+	if err := verifyRemoteWorkspace(ctx, c, r.cfg.remoteCwd, local); err != nil {
+		return err
+	}
 	if r.f.verbose {
 		fmt.Fprintf(os.Stderr, "[acp-remote] workspace pushed -> %s (trace=%s)\n", r.cfg.remoteCwd, r.cfg.trace)
+	}
+	return nil
+}
+
+// publishWorkspaceManifest 把本地清单写到远端工作区根目录，供下次预同步比对。
+func publishWorkspaceManifest(ctx context.Context, c workspaceSyncClient, remoteCwd string, m *archive.WorkspaceManifest) error {
+	raw, err := json.MarshalIndent(m, "", " ")
+	if err != nil {
+		return fmt.Errorf("序列化 workspace manifest: %w", err)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := c.PutFile(pctx, remoteCwd, archive.WorkspaceManifestFile, raw, 0o644); err != nil {
+		return fmt.Errorf("写远端 workspace manifest: %w", err)
+	}
+	return nil
+}
+
+// verifyRemoteWorkspace 推送后在远端核对：ls 能看到条目，且读回的清单整体
+// hash 与刚推的一致。脚本是常量，remoteCwd 只经 "$1" 传入，不拼接。
+func verifyRemoteWorkspace(ctx context.Context, c workspaceSyncClient, remoteCwd string, local *archive.WorkspaceManifest) error {
+	vctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	code, err := c.Exec(vctx, client.ExecReq{
+		Argv: []string{"/bin/sh", "-c", `ls -A "$1"`, "sh", remoteCwd},
+		Cwd:  "/tmp", TimeoutS: 15,
+	}, func(ev client.Event) {
+		if ev.T == "out" {
+			out.Write(ev.Bytes())
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("远端 ls 核对失败: %w", err)
+	}
+	if code != 0 {
+		return fmt.Errorf("远端 ls 核对失败 exit=%d", code)
+	}
+	if strings.TrimSpace(out.String()) == "" {
+		return fmt.Errorf("远端工作区 ls 为空: %s", remoteCwd)
+	}
+	raw, err := c.GetFile(vctx, path.Join(remoteCwd, archive.WorkspaceManifestFile))
+	if err != nil {
+		return fmt.Errorf("读回远端 workspace manifest: %w", err)
+	}
+	remote, err := archive.ParseWorkspaceManifest(raw)
+	if err != nil {
+		return fmt.Errorf("远端 workspace manifest 校验失败: %w", err)
+	}
+	rh, err := remote.ComputeHash()
+	if err != nil {
+		return err
+	}
+	if local != nil && rh != local.Hash {
+		return fmt.Errorf("远端清单读回不一致（local=%s remote=%s）", shortHash(local.Hash), shortHash(rh))
 	}
 	return nil
 }
