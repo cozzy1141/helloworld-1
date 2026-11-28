@@ -66,6 +66,58 @@ def backend_ports(rotation_config_path: str | Path | None = None) -> dict[str, i
     return ports
 
 
+def _load_accounts(rotation_config_path: str | Path | None = None) -> dict[str, Any]:
+    """账号映射（slug -> AccountConfig），供名字解析用。
+
+    与 ``backend_ports`` 同源：先取内置 ``DEFAULT_BACKENDS``，再用
+    ``rotation.json`` 的 accounts 覆盖。读失败时只用内置默认。
+    """
+    import rotation_controller as rcmod
+
+    try:
+        _cfg, accounts, _warnings = rcmod.load_rotation_config(rotation_config_path)
+    except Exception:  # noqa: BLE001 — 配置读不了就只用内置默认
+        return {
+            slug: rcmod.AccountConfig(backend=backend, port=port)
+            for slug, (backend, port) in rcmod.DEFAULT_BACKENDS.items()
+        }
+    return accounts
+
+
+def resolve_backend_port(
+    name: str,
+    account: str = "",
+    *,
+    ports: dict[str, int] | None = None,
+    accounts: dict[str, Any] | None = None,
+) -> int | None:
+    """租约名/后端名 -> relay 端口。解析顺序：
+
+    1. name 本身就是 relay 名（在 ports 里）-> 直接返回；
+    2. 否则按 account 查 ``accounts[account].backend``，再查 ports；
+    3. 都查不到 -> None（调用方按“未知”处理，绝不猜端口）。
+
+    ``ports`` / ``accounts`` 为 None 时用内置默认 + rotation.json 现值
+    （与 ``backend_ports`` 同源）。关键不变量：``colab`` + 空 account
+    必须返回 None，不能默认 primary——租约名与账号的绑定关系只在租约行里，
+    不在名字里。
+    """
+    if ports is None:
+        ports = backend_ports()
+    if accounts is None:
+        accounts = _load_accounts()
+    name = str(name)
+    if name in ports:
+        return ports[name]
+    account = str(account or "")
+    if account:
+        cfg = accounts.get(account)
+        backend = getattr(cfg, "backend", None) if cfg is not None else None
+        if backend is not None and backend in ports:
+            return ports[backend]
+    return None
+
+
 # ── 真实会话数 ──────────────────────────────────────────────────────────────
 
 
@@ -120,17 +172,19 @@ def make_session_count_provider(
     host: str = PROXY_HOST,
     timeout_s: float = HEALTH_TIMEOUT_S,
     rotation_config_path: str | Path | None = None,
-) -> Callable[[str], int | None]:
-    """构造 ``session_count_provider(backend_name) -> int | None``。
+) -> Callable[[str, str], int | None]:
+    """构造 ``session_count_provider(backend_name, account="") -> int | None``。
 
-    端口映射在构造时读取一次（与控制器一致）；失败时返回 ``None``，
-    控制器据此退回 ``drain_timeout_s`` 时间口径。
+    端口映射与账号映射在构造时各读取一次（与控制器一致）；legacy 租约名
+    （如 ``colab``）按 account 解析到 relay 端口（见 ``resolve_backend_port``）。
+    失败时返回 ``None``，控制器据此退回 ``drain_timeout_s`` 时间口径。
     """
     ports = backend_ports(rotation_config_path)
+    accounts = _load_accounts(rotation_config_path)
 
-    def provider(backend: str) -> int | None:
+    def provider(backend: str, account: str = "") -> int | None:
         try:
-            port = ports.get(str(backend))
+            port = resolve_backend_port(backend, account, ports=ports, accounts=accounts)
             if port is None:
                 return None
             return read_backend_session_count(port, host=host, timeout_s=timeout_s)
@@ -334,24 +388,29 @@ def make_pre_stop_rescue(
     per_repo_timeout_s: float = DEFAULT_PER_REPO_TIMEOUT_S,
     rotation_config_path: str | Path | None = None,
     run: Callable[..., Any] | None = None,
-) -> Callable[[str, str], None]:
-    """构造 ``pre_stop_rescue(lease_id, backend)``，供控制器在 Stop 前调用。
+) -> Callable[[str, str, str], dict[str, Any] | None]:
+    """构造 ``pre_stop_rescue(lease_id, backend, account="") -> dict | None``，供控制器在 Stop 前调用。
+
+    legacy 租约名（如 ``colab``）按 account 解析到 relay 端口（见
+    ``resolve_backend_port``）。返回 ``rescue_workspace_before_stop`` 的
+    summary（原样，供控制器记录 outcome）；未知后端/异常时返回 ``None``。
 
     内部已做整体 try/except：任何异常只记日志。控制器侧还会再包一层，
     两道保险保证抢救失败不会阻塞 Stop。
     """
     ports = backend_ports(rotation_config_path)
+    accounts = _load_accounts(rotation_config_path)
     token_file = token_file or str(Path.home() / ".config" / "bridge" / "colab.token")
 
-    def rescue(lease_id: str, backend: str) -> None:
+    def rescue(lease_id: str, backend: str, account: str = "") -> dict[str, Any] | None:
         try:
-            port = ports.get(str(backend))
+            port = resolve_backend_port(backend, account, ports=ports, accounts=accounts)
             if port is None:
                 logger.warning(
                     "rescue_skip lease_id=%s backend=%s reason=unknown-backend", lease_id, backend
                 )
-                return
-            rescue_workspace_before_stop(
+                return None
+            return rescue_workspace_before_stop(
                 lease_id,
                 backend,
                 bridge_bin=bridge_bin,
@@ -369,5 +428,6 @@ def make_pre_stop_rescue(
                 backend,
                 type(exc).__name__,
             )
+            return None
 
     return rescue

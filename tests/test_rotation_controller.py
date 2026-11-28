@@ -439,8 +439,37 @@ class ControllerTest(unittest.TestCase):
                 lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
             ]
         )
-        ctl = self._controller(mgr, session_count_provider=lambda backend: 2)
+        ctl = self._controller(mgr, session_count_provider=lambda backend, account: 2)
         plan = ctl.tick(NOW)
+        self.assertEqual(plan.reason, "draining")
+        self.assertNotIn(("stop", "L1", False, "rotation"), mgr.calls)
+
+    def test_legacy_lease_name_resolves_sessions_via_account(self):
+        # P0-1：旧租约名 colab 不在 relay 表里，控制器把 account 一并传给
+        # 提供方，由提供方按 primary → colab-a 解析；会话数 2 时 draining
+        # 中不 Stop（与 P0-2 联合验证的部分只做到“不 Stop”）。
+        seen: list[tuple[str, str]] = []
+
+        def provider(backend: str, account: str = "") -> int:
+            seen.append((backend, account))
+            return 2
+
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 10,  # 远未到 drain_timeout
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr, session_count_provider=provider)
+        plan = ctl.tick(NOW)
+        self.assertEqual(seen, [("colab", "primary")])
         self.assertEqual(plan.reason, "draining")
         self.assertNotIn(("stop", "L1", False, "rotation"), mgr.calls)
 
@@ -472,7 +501,7 @@ class ControllerTest(unittest.TestCase):
                 lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
             ]
         )
-        ctl = self._controller(mgr, session_count_provider=lambda backend: 0)
+        ctl = self._controller(mgr, session_count_provider=lambda backend, account: 0)
         plan = ctl.tick(NOW)
         self.assertEqual(plan.reason, "handoff complete")
         self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
@@ -480,7 +509,7 @@ class ControllerTest(unittest.TestCase):
     def test_session_provider_failure_falls_back_to_time(self):
         # 提供方失败（返回 None）必须退回时间口径：未到 drain_timeout 时不交接，
         # 也绝不能因为异常把 tick 搞崩。
-        def boom(backend):
+        def boom(backend, account=""):
             raise RuntimeError("health endpoint down")
 
         mgr = FakeLeaseManager(
@@ -516,7 +545,7 @@ class ControllerTest(unittest.TestCase):
                 lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
             ]
         )
-        ctl = self._controller(mgr, session_count_provider=lambda backend: None)
+        ctl = self._controller(mgr, session_count_provider=lambda backend, account: None)
         plan = ctl.tick(NOW)
         self.assertEqual(plan.reason, "handoff complete")
         self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
@@ -535,17 +564,18 @@ class ControllerTest(unittest.TestCase):
                 lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
             ]
         )
-        seen: list[tuple[str, str]] = []
+        seen: list[tuple[str, str, str]] = []
         ctl = self._controller(
-            mgr, pre_stop_rescue=lambda lid, backend: seen.append((lid, backend))
+            mgr,
+            pre_stop_rescue=lambda lid, backend, account: seen.append((lid, backend, account)),
         )
         ctl.tick(NOW)
-        self.assertEqual(seen, [("L1", "colab-a")])
+        self.assertEqual(seen, [("L1", "colab-a", "primary")])
         self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)
 
     def test_rescue_failure_does_not_block_stop(self):
         # 硬要求：抢救抛异常时 Stop 仍必须执行，且留一条告警。
-        def boom(lease_id, backend):
+        def boom(lease_id, backend, account=""):
             raise RuntimeError("sync pull exploded")
 
         mgr = FakeLeaseManager(
@@ -599,8 +629,8 @@ class ControllerTest(unittest.TestCase):
 
     def test_fallback_rescue_runs_once_and_survives_restart(self):
         mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 100)])
-        seen: list[tuple[str, str]] = []
-        rescue = lambda lid, backend: seen.append((lid, backend))
+        seen: list[tuple[str, str, str]] = []
+        rescue = lambda lid, backend, account: seen.append((lid, backend, account))
         ctl = self._controller(
             mgr,
             accounts_provider=lambda: account_dicts("primary"),
@@ -608,7 +638,7 @@ class ControllerTest(unittest.TestCase):
         )
         first = ctl.tick(NOW)
         self.assertTrue(any(isinstance(a, rot.FallbackRescue) for a in first.actions))
-        self.assertEqual(seen, [("L1", "colab-a")])
+        self.assertEqual(seen, [("L1", "colab-a", "primary")])
         self.assertEqual(mgr.calls, [], "兜底抢救不能动租约/停租约")
         state = self._state()
         self.assertEqual(state["rescued_leases"], ["L1"])
@@ -616,7 +646,7 @@ class ControllerTest(unittest.TestCase):
 
         second = ctl.tick(NOW + 30)
         self.assertFalse(any(isinstance(a, rot.FallbackRescue) for a in second.actions))
-        self.assertEqual(seen, [("L1", "colab-a")], "同一租约不能每 30s 重复抢救")
+        self.assertEqual(seen, [("L1", "colab-a", "primary")], "同一租约不能每 30s 重复抢救")
 
         # 进程重启后从 rotation.json 状态文件恢复去重集合。
         restarted = self._controller(
@@ -626,10 +656,10 @@ class ControllerTest(unittest.TestCase):
         )
         third = restarted.tick(NOW + 60)
         self.assertFalse(any(isinstance(a, rot.FallbackRescue) for a in third.actions))
-        self.assertEqual(seen, [("L1", "colab-a")])
+        self.assertEqual(seen, [("L1", "colab-a", "primary")])
 
     def test_fallback_rescue_failure_only_alerts_and_keeps_active(self):
-        def boom(lease_id, backend):
+        def boom(lease_id, backend, account=""):
             raise RuntimeError("sync pull exploded")
 
         mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 100)])
@@ -669,7 +699,9 @@ class ControllerTest(unittest.TestCase):
             ]
         )
         seen: list[tuple[str, str]] = []
-        ctl = self._controller(mgr, pre_stop_rescue=lambda lid, b: seen.append((lid, b)))
+        ctl = self._controller(
+            mgr, pre_stop_rescue=lambda lid, b, account="": seen.append((lid, b))
+        )
         plan = ctl.tick(NOW)
         self.assertEqual(plan.reason, "handoff complete")
         self.assertIn(("stop", "L1", False, "rotation"), mgr.calls)

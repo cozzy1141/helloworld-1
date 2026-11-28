@@ -64,7 +64,10 @@ class ParseHealthTest(unittest.TestCase):
 
 class SessionCountProviderTest(unittest.TestCase):
     def _patch_health(self, body: bytes | None, *, raises: bool = False):
+        self.urls: list[str] = []
+
         def fake_urlopen(url, timeout=None):  # noqa: ANN001
+            self.urls.append(url)
             if raises:
                 raise OSError("connection refused")
             return _FakeHTTPResponse(body)
@@ -96,6 +99,74 @@ class SessionCountProviderTest(unittest.TestCase):
         self._patch_health(b"not json")
         provider = rr.make_session_count_provider(rotation_config_path="/nonexistent.json")
         self.assertIsNone(provider("colab-a"))
+
+    def test_provider_resolves_legacy_name_via_account(self):
+        self._patch_health(json.dumps({"sessions": 4}).encode())
+        provider = rr.make_session_count_provider(rotation_config_path="/nonexistent.json")
+        self.assertEqual(provider("colab", "primary"), 4)
+        self.assertEqual(self.urls, ["http://127.0.0.1:19002/v1/health"])
+
+    def test_provider_direct_relay_name_unchanged(self):
+        self._patch_health(json.dumps({"sessions": 7}).encode())
+        provider = rr.make_session_count_provider(rotation_config_path="/nonexistent.json")
+        self.assertEqual(provider("colab-b", "cozzy1141"), 7)
+        self.assertEqual(provider("colab-c", "cozzy1147"), 7)
+        self.assertEqual(provider("colab-d", "cozzy1149"), 7)
+        # 名字与账号不一致时名字优先：colab-b 仍命中 19003 而非账号的 19004。
+        self.assertEqual(provider("colab-b", "cozzy1147"), 7)
+        self.assertEqual(
+            self.urls,
+            [
+                "http://127.0.0.1:19003/v1/health",
+                "http://127.0.0.1:19004/v1/health",
+                "http://127.0.0.1:19005/v1/health",
+                "http://127.0.0.1:19003/v1/health",
+            ],
+        )
+
+    def test_provider_legacy_name_without_account_returns_none(self):
+        self._patch_health(json.dumps({"sessions": 4}).encode())
+        provider = rr.make_session_count_provider(rotation_config_path="/nonexistent.json")
+        # colab + 空 account 必须返回 None，不能默认 primary（不猜端口）。
+        self.assertIsNone(provider("colab", ""))
+        self.assertIsNone(provider("colab"))
+        self.assertEqual(self.urls, [])
+
+    def test_provider_account_wins_when_name_unknown(self):
+        self._patch_health(json.dumps({"sessions": 3}).encode())
+        provider = rr.make_session_count_provider(rotation_config_path="/nonexistent.json")
+        self.assertEqual(provider("colab", "cozzy1141"), 3)
+        self.assertEqual(self.urls, ["http://127.0.0.1:19003/v1/health"])
+
+    def test_provider_unknown_name_and_account_returns_none(self):
+        self._patch_health(json.dumps({"sessions": 1}).encode())
+        provider = rr.make_session_count_provider(rotation_config_path="/nonexistent.json")
+        self.assertIsNone(provider("colab-zzz", "no-such-account"))
+        self.assertEqual(self.urls, [])
+
+
+class BackendPortsTest(unittest.TestCase):
+    def test_backend_ports_keys_unchanged(self):
+        # backend_ports 本身不改语义：键仍只有 relay 名，不含 legacy 名 colab；
+        # 解析在 resolve_backend_port 里做。
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "rotation.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "accounts": {
+                            "primary": {"backend": "colab-a", "port": 19002},
+                            "cozzy1141": {"backend": "colab-b", "port": 19003},
+                            "cozzy1147": {"backend": "colab-c", "port": 19004},
+                            "cozzy1149": {"backend": "colab-d", "port": 19005},
+                        },
+                    }
+                )
+            )
+            ports = rr.backend_ports(cfg_path)
+        self.assertEqual(set(ports), {"colab-a", "colab-b", "colab-c", "colab-d"})
+        self.assertNotIn("colab", ports)
 
 
 class DiscoverReposTest(unittest.TestCase):
@@ -294,6 +365,35 @@ class PreStopRescueFactoryTest(unittest.TestCase):
         )
         rescue("L1", "colab-zzz")
         self.assertEqual(calls, [])
+
+    def test_rescue_resolves_legacy_name_via_account(self):
+        calls: list[list[str]] = []
+        cfg_urls: list[str] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            cfg_path = Path(cmd[cmd.index("-config") + 1])
+            doc = json.loads(cfg_path.read_text())
+            cfg_urls.append(doc["backends"][0]["url"])
+            return _FakeProc(returncode=0)
+
+        rescue = rr.make_pre_stop_rescue(
+            bridge_bin="/usr/bin/bridge",
+            token_file=str(self.base / "tok"),
+            dest_root=self.base / "rescue",
+            rotation_config_path="/nonexistent.json",
+            run=fake_run,
+        )
+        summary = rescue("L1", "colab", "primary")
+        self.assertEqual(len(calls), 1)
+        # 临时配置直连 primary 的 relay 端口 19002，而不是代理 :19000。
+        self.assertEqual(cfg_urls, ["http://127.0.0.1:19002"])
+        first = calls[0]
+        self.assertEqual(first[first.index("-backend") + 1], "colab")
+        self.assertEqual(first[first.index("-from") + 1], "/work/repo-a")
+        # rescue 现在原样返回 summary（P0-1 只改返回，清单本身不动）。
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["ok"], ["repo-a"])
 
 
 if __name__ == "__main__":

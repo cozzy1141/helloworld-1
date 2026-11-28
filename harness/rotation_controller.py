@@ -343,9 +343,9 @@ class RotationController:
         proxy_control_path: str | Path | None = None,
         proxy_status_path: str | Path | None = None,
         accounts_provider: Callable[[], Iterable[Any]] | None = None,
-        session_count_provider: Callable[[str], int | None] | None = None,
+        session_count_provider: Callable[[str, str], int | None] | None = None,
         backend_load_provider: Callable[[], dict[str, dict[str, Any]]] | None = None,
-        pre_stop_rescue: Callable[[str, str], None] | None = None,
+        pre_stop_rescue: Callable[[str, str, str], dict[str, Any] | None] | None = None,
         now: Callable[[], float] | None = None,
         tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
         health_timeout_s: float = HEALTH_TIMEOUT_S,
@@ -947,7 +947,9 @@ class RotationController:
             return None
         if self._session_count_provider is not None:
             try:
-                real = self._session_count_provider(active.name)
+                # legacy 租约名（如 colab）靠 account 解析到 relay 端口；
+                # 提供方内部做解析，控制器只透传。
+                real = self._session_count_provider(active.name, active.account)
             except Exception:  # noqa: BLE001 — 会话数源失败时退回时间口径
                 real = None
             if real is not None:
@@ -1221,7 +1223,9 @@ class RotationController:
             )
             return
         try:
-            self._pre_stop_rescue(lease_id, backend)
+            # legacy 租约名（如 colab）靠 view.account 解析到 relay 端口；
+            # 抢救内部做解析，控制器只透传（account 为空时传 ""，不猜）。
+            self._pre_stop_rescue(lease_id, backend, view.account or "")
         except Exception as exc:  # noqa: BLE001 — 抢救失败绝不能阻塞轮转/Stop
             self._record_alert(
                 "rescue_failed",
