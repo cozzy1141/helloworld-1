@@ -54,6 +54,18 @@
         "qoderclicn/node_modules"
       ],
       "required": false
+    },
+    {
+      "name": "command-code",
+      "kind": "tar",
+      "url": "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/commandcode.tar.gz",
+      "sha256": "15de5afb555a40966cc3fa55c7688bf92fe31e702505ea60e6b0d8f15586acbf",
+      "dest_dir": "/work/commandcode",
+      "members": [
+        "commandcode/package.json",
+        "commandcode/node_modules"
+      ],
+      "required": false
     }
   ],
   "links": [
