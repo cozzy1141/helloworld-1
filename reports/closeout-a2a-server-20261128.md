@@ -171,3 +171,12 @@ PID 132434 alive
 - `deploy/docker/compose.control.yml`：新增 `a2a-server` service（127.0.0.1:18993）。
 - `deploy/docker/entrypoint-a2a-server.sh`：新增（0755）。
 - `reports/closeout-a2a-server-20261128.md`：本报告。
+
+## 协调员核实补记（2026-11-28 20:03–20:06，控制面实测）
+
+- 分支基线：merge-base(origin/main, 本分支) = de2fc63；分支 3 提交 f4792d7/33821aa/87df775（87df775 仅改报告头行）。
+- go vet + go test -count=1（cmd/a2a-server、internal/a2aserver、internal/a2a）全绿；go build ./... 通过。
+- docker build --target a2a-server（镜像 b3f03ec0d）与 --target control（镜像 7e5cabac8）均 exit 0；docker compose config --quiet 通过。
+- 宿主二进制已安装 ~/.local/bin/a2a-server（8,507,552 B，静态）；真实 key live 冒烟（端口 18997）：healthz 200、agent-card 200（claude-code @ control-1）、未签名 /files/ 403、签名 URL 200 且 51 字节逐字节一致。
+- 独立镜像试跑发现并已在 Dockerfile 注释：挂载 state volume 时须 --user 1000:1000，否则 uid 10001 建 a2a/ 子目录报 permission denied 退出；加该 flag 后 healthz/card 均 200、entrypoint 正常读到 key 文件（只记路径不记值）。
+- 本补记随协调员 fix 提交入分支；合入与部署见总协调员总表。

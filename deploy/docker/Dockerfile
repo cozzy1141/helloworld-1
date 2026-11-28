@@ -1,9 +1,12 @@
-# bridge 单二进制镜像：分发端（relay）与执行端（serve）共用同一个构建产物。
+# bridge 镜像：分发端（relay）、执行端（serve）、A2A 服务端（a2a-server）与控制面
+# （control）共用同一个构建产物；build 阶段构建 cmd/bridge 与 cmd/a2a-server 两个静态二进制。
 #
 #   docker build --target relay    -t bridge-relay:local    -f deploy/docker/Dockerfile .
 #   docker build --target executor -t bridge-executor:local -f deploy/docker/Dockerfile .
+#   docker build --target a2a-server -t bridge-a2a-server:local -f deploy/docker/Dockerfile .
+#   docker build --target control  -t bridge-control:local  -f deploy/docker/Dockerfile .
 #
-# 两个最终阶段都：
+# 各最终阶段都：
 #   - 静态链接（CGO_ENABLED=0），运行时不依赖 libc/Go 工具链；
 #   - 以非 root 用户 (uid/gid 10001) 运行；
 #   - 入口脚本支持 *_TOKEN_FILE，便于用 Docker secret 注入密钥；
@@ -161,6 +164,10 @@ CMD ["serve"]
 #   docker build --target a2a-server -t bridge-a2a-server:local -f deploy/docker/Dockerfile .
 # 独立镜像仅用于单进程试跑；控制面实际由 compose.control.yml 复用 control 镜像、
 # 换 entrypoint-a2a-server.sh 启动（见下方 control 阶段）。
+# 注意：单进程试跑挂载 collin 的 state volume 时须加 --user 1000:1000，否则 state
+# 目录（0700）与签名 key 文件（0600）对镜像默认的 uid 10001 不可读，建 a2a/ 子目录
+# 会报 permission denied 退出（2026-11-28 协调员实测）；compose 服务本身以
+# user: "1000:1000" 跑，不受影响。
 FROM alpine:3.22 AS a2a-server
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="bridge-a2a-server" \
