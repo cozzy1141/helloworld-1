@@ -2,10 +2,12 @@ package dash
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +41,15 @@ type settingsBackendIn struct {
 	Token string `json:"token,omitempty"`
 }
 
+// maxLoadGate 描述一个 max_load_per_cpu 真正管哪道门，供设置页逐条标注，
+// 避免把三处同名阈值混为一谈。Value 取自磁盘（含缺省归一化）。
+type maxLoadGate struct {
+	Key    string  `json:"key"`    // backends | remote | colab
+	Source string  `json:"source"` // 配置文件与字段路径
+	Value  float64 `json:"value"`  // 当前生效值
+	Effect string  `json:"effect"` // 这道门作用在哪条链路上
+}
+
 // settingsView 是 /api/settings 的返回体。
 type settingsView struct {
 	OK       bool                `json:"ok"`
@@ -47,20 +58,33 @@ type settingsView struct {
 	Routing  sched.RoutingPolicy `json:"routing"`
 	// MaxLoadPerCPU 是 backends.json 顶层的 max_load_per_cpu：preflight
 	// 的负载门阈值（Load1 > CPU × 该值即拒收），缺省 1.0。
-	MaxLoadPerCPU float64           `json:"max_load_per_cpu"`
-	Paths         map[string]string `json:"paths"`
-	Error         string            `json:"error,omitempty"`
+	MaxLoadPerCPU float64       `json:"max_load_per_cpu"`
+	Gates         []maxLoadGate `json:"gates"`
+	// Versions 是两份配置文件的当前磁盘版本（mtime-大小-inode ETag）。
+	// 保存时原样回送到 expected，服务端据此做乐观锁校验。
+	Versions map[string]string `json:"versions"`
+	Paths    map[string]string `json:"paths"`
+	Error    string            `json:"error,omitempty"`
 }
 
 // settingsViewOf 读当前磁盘配置拼视图：后端列表脱敏，sched 全量返回
 // （sched.json 不含密钥）；routing 单独抽出来方便前端渲染表单。
+// 单一事实源是磁盘，不是本实例内存：手改文件或另一个实例保存后，
+// 即使本实例还没轮询到，GET 也会立刻反映磁盘上的生效值。
 func (c *Collector) settingsViewOf() settingsView {
 	v := settingsView{
 		OK:       true,
 		Backends: []settingsBackend{},
+		Versions: c.configVersions(),
 		Paths:    map[string]string{"backends": c.cfg.BackendsPath, "sched": c.cfg.SchedPolicyPath},
 	}
-	for _, b := range c.rt.Config().Backends {
+	cfg, err := router.LoadConfig(c.cfg.BackendsPath)
+	if err != nil {
+		// 文件暂时读不到时退回内存，并在视图里明确报错，不伪装成磁盘值。
+		v.Error = "读取 backends.json 失败：" + err.Error()
+		cfg = c.rt.Config()
+	}
+	for _, b := range cfg.Backends {
 		v.Backends = append(v.Backends, settingsBackend{
 			Name: b.Name, URL: b.URL, Priority: b.Priority,
 			MaxConcurrent: b.MaxConcurrent, Local: b.Local, Kind: b.Kind,
@@ -71,12 +95,26 @@ func (c *Collector) settingsViewOf() settingsView {
 	}
 	pol, err := sched.LoadPolicy(c.cfg.SchedPolicyPath)
 	if err != nil {
-		v.Error = "读取 sched.json 失败：" + err.Error()
+		v.Error += " 读取 sched.json 失败：" + err.Error()
 		pol = sched.DefaultPolicy()
 	}
 	v.Sched = pol
 	v.Routing = pol.Routing
-	v.MaxLoadPerCPU = c.rt.Config().MaxLoadPerCPU
+	v.MaxLoadPerCPU = cfg.MaxLoadPerCPU
+	v.Gates = []maxLoadGate{
+		{
+			Key: "backends", Source: "backends.json 顶层 max_load_per_cpu", Value: cfg.MaxLoadPerCPU,
+			Effect: "preflight 硬门：执行端 Load1 > CPU × 该值直接拒收；均衡打分也绕不过",
+		},
+		{
+			Key: "remote", Source: "sched.json remote.max_load_per_cpu", Value: pol.Remote.MaxLoadPerCPU,
+			Effect: "sched manager 的远端执行端准入：只影响调度决策，preflight 不认这道门",
+		},
+		{
+			Key: "colab", Source: "sched.json colab.max_load_per_cpu", Value: pol.Colab.MaxLoadPerCPU,
+			Effect: "sched manager 的 Colab 临时执行端专用准入：租约/槽位之外再看每核负载",
+		},
+	}
 	return v
 }
 
@@ -88,6 +126,11 @@ func (c *Collector) settingsViewOf() settingsView {
 func (c *Collector) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		// 按需同步：其他实例刚保存的 backends.json 在本实例立即生效，
+		// 不必等到 2s 的后台轮询，也不要求重启 dash。
+		if err := c.SyncConfigsFromDisk(); err != nil {
+			fmt.Fprintf(os.Stderr, "dash: 设置页同步配置失败: %v\n", err)
+		}
 		writeJSON(w, c.settingsViewOf())
 		return
 	case http.MethodPost:
@@ -101,10 +144,13 @@ func (c *Collector) handleSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Op       string               `json:"op"` // save_sched | save_backends | save_routing
 		Routing  *sched.RoutingPolicy `json:"routing"`
-		Sched    *sched.Policy        `json:"sched"`
+		Sched    json.RawMessage      `json:"sched"` // 局部字段即可，未传字段保留磁盘值
 		Backends []settingsBackendIn  `json:"backends"`
 		// MaxLoadPerCPU 只在 save_backends 时用；nil 表示保持磁盘原值。
 		MaxLoadPerCPU *float64 `json:"max_load_per_cpu"`
+		// Expected 是 GET /api/settings 返回的 versions；不传表示跳过版本校验
+		//（兼容脚本），传了就必须与落盘前的磁盘版本一致，否则 409。
+		Expected map[string]string `json:"expected"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad json"})
@@ -113,11 +159,13 @@ func (c *Collector) handleSettings(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch req.Op {
 	case "save_sched":
-		err = c.saveSched(req.Sched)
+		err = c.withConfigWrite("sched", req.Expected, func() error { return c.saveSched(req.Sched) })
 	case "save_routing":
-		err = c.saveRouting(req.Routing)
+		err = c.withConfigWrite("sched", req.Expected, func() error { return c.saveRouting(req.Routing) })
 	case "save_backends":
-		err = c.saveBackends(req.Backends, req.MaxLoadPerCPU)
+		err = c.withConfigWrite("backends", req.Expected, func() error {
+			return c.saveBackends(req.Backends, req.MaxLoadPerCPU)
+		})
 	default:
 		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false,
 			"error": "op 只能是 save_sched/save_backends/save_routing"})
@@ -125,7 +173,14 @@ func (c *Collector) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		c.audit(r, "settings", req.Op, false, err.Error())
-		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		status := http.StatusBadRequest
+		if errors.Is(err, errConfigConflict) {
+			status = http.StatusConflict
+		}
+		writeJSONStatus(w, status, map[string]any{
+			"ok": false, "error": err.Error(),
+			"conflict": status == http.StatusConflict, "versions": c.configVersions(),
+		})
 		return
 	}
 	c.audit(r, "settings", req.Op, true, "")
@@ -197,18 +252,33 @@ func validatePolicyFile(pol sched.Policy) (sched.Policy, error) {
 	return sched.LoadPolicy(name)
 }
 
-// saveSched 全量保存 sched.json（含 routing 段）。
-func (c *Collector) saveSched(pol *sched.Policy) error {
+// saveSched 保存 sched.json：请求体可以是局部字段，未传字段一律保留磁盘
+// 原值（含 remote/colab 的 max_load_per_cpu）。复用 validatePolicyFile 的
+// 既有校验链路：结构/normalize 都走 LoadPolicy，不让非法值静默落盘。
+func (c *Collector) saveSched(raw json.RawMessage) error {
 	if c.cfg.SchedPolicyPath == "" {
 		return fmt.Errorf("未配置调度策略文件")
 	}
-	if pol == nil {
+	if len(raw) == 0 || string(raw) == "null" {
 		return fmt.Errorf("缺少 sched 配置")
+	}
+	pol, err := sched.LoadPolicy(c.cfg.SchedPolicyPath)
+	if err != nil {
+		return fmt.Errorf("读取现有 sched.json 失败：%w", err)
+	}
+	if err := json.Unmarshal(raw, &pol); err != nil {
+		return fmt.Errorf("sched 配置非法：%w", err)
+	}
+	// 两处 max_load_per_cpu 是不同调度门；normalize 会把 <=0 悄悄改成
+	// 1.0，写入口要显式拒绝，避免用户以为保存成功但值被改掉。
+	if pol.Remote.MaxLoadPerCPU <= 0 || pol.Colab.MaxLoadPerCPU <= 0 {
+		return fmt.Errorf("sched remote/colab.max_load_per_cpu 必须 > 0（remote=%v, colab=%v）",
+			pol.Remote.MaxLoadPerCPU, pol.Colab.MaxLoadPerCPU)
 	}
 	if err := validateRouting(pol.Routing, c.knownBackendNames()); err != nil {
 		return err
 	}
-	checked, err := validatePolicyFile(*pol)
+	checked, err := validatePolicyFile(pol)
 	if err != nil {
 		return fmt.Errorf("sched 配置非法：%w", err)
 	}
@@ -388,7 +458,56 @@ func backupFile(path string) (string, error) {
 	if err := os.WriteFile(bak, raw, 0o600); err != nil {
 		return "", err
 	}
+	pruneBackups(path, maxBackups)
 	return bak, nil
+}
+
+// maxBackups 是每份配置保留的最近备份数。线上曾积累 30+ 个 .bak，
+// 只清理备份文件，绝不碰配置本身或 .lock。
+const maxBackups = 10
+
+// pruneBackups 按修改时间保留最近 keep 个备份，其余删除。
+// 用目录枚举而不是 Glob，避免路径里的 []*? 被当成通配符误删配置。
+func pruneBackups(path string, keep int) {
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type bak struct {
+		path string
+		mod  time.Time
+	}
+	var baks []bak
+	for _, e := range ents {
+		name := e.Name()
+		if name == base || !strings.HasPrefix(name, base+".bak") {
+			continue
+		}
+		if e.IsDir() {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		baks = append(baks, bak{path: filepath.Join(dir, name), mod: fi.ModTime()})
+	}
+	if len(baks) <= keep {
+		return
+	}
+	sort.Slice(baks, func(i, j int) bool {
+		if baks[i].mod.Equal(baks[j].mod) {
+			return baks[i].path < baks[j].path
+		}
+		return baks[i].mod.After(baks[j].mod)
+	})
+	for _, old := range baks[keep:] {
+		_ = os.Remove(old.path)
+	}
 }
 
 // atomicWriteFile 原子写文件：临时文件 + rename，0600。

@@ -259,6 +259,11 @@ type Collector struct {
 	mu   sync.RWMutex
 	snap Snapshot
 	ring map[string][]Sample
+
+	// syncMu 串行化配置保存与 mtime 轮询；stamps 记录本实例上次同步到的
+	// 磁盘版本（backends/sched），避免每次 GET 都无条件 Reload 健康缓存。
+	syncMu sync.Mutex
+	stamps map[string]fileStamp
 }
 
 // principalFrom 从请求上下文取认证主体。
@@ -279,11 +284,18 @@ func New(rt *router.Router, cfg Config) *Collector {
 		cfg.ProcsLimit = 12
 	}
 	c := &Collector{
-		rt:   rt,
-		cfg:  cfg,
-		hist: newHistoryStore(cfg.StatePath),
-		ring: map[string][]Sample{},
-		snap: Snapshot{TS: time.Now().Unix()},
+		rt:     rt,
+		cfg:    cfg,
+		hist:   newHistoryStore(cfg.StatePath),
+		ring:   map[string][]Sample{},
+		snap:   Snapshot{TS: time.Now().Unix()},
+		stamps: map[string]fileStamp{},
+	}
+	// 起始指纹：构造时的 Router 刚从同一份文件加载，不必再 Reload 一次。
+	for _, kind := range []string{"backends", "sched"} {
+		if st, err := fileStampOf(c.configPath(kind)); err == nil {
+			c.stamps[kind] = st
+		}
 	}
 	// 先把上次运行的历史读回来，重启后曲线是接上的而不是从零开始。
 	c.hist.load(func(name string, s Sample) {
@@ -373,6 +385,8 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	st := time.NewTicker(configSyncInterval)
+	defer st.Stop()
 	c.Refresh(ctx)
 	for {
 		select {
@@ -380,6 +394,12 @@ func (c *Collector) Run(ctx context.Context, interval time.Duration) {
 			return
 		case <-t.C:
 			c.Refresh(ctx)
+		case <-st.C:
+			// 另一个 dash 实例/手工改了配置时，本实例的 Router 内存也要
+			// 跟上；失败只记日志，下一轮继续试。
+			if err := c.SyncConfigsFromDisk(); err != nil {
+				fmt.Fprintf(os.Stderr, "dash: 配置同步失败: %v\n", err)
+			}
 		}
 	}
 }
