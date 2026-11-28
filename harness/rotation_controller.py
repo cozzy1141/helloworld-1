@@ -77,6 +77,9 @@ DEFAULT_SCALE_OUT_TICKS = 3
 DEFAULT_SCALE_IN_LOAD_PER_CPU = 1.5
 DEFAULT_SCALE_IN_MINUTES = 10.0
 DEFAULT_POOL_DRAIN_TIMEOUT_S = 600.0
+#: 动态代理权重的上下限：负载信号再极端也不让某端彻底饿死/独占。
+POOL_WEIGHT_MIN = 0.1
+POOL_WEIGHT_MAX = 10.0
 
 #: 后端 /v1/health 探测超时；每 tick 一次，必须短。
 HEALTH_TIMEOUT_S = 3.0
@@ -416,6 +419,8 @@ class RotationController:
         #: single/pool。旧代理只读 target/generation，v2 字段向后兼容。
         self._proxy_targets: list[str] = []
         self._proxy_weights: dict[str, float] = {}
+        #: 最近一次权重计算的输入（load/free_sessions）随状态文件回显，便于排障。
+        self._proxy_weight_inputs: dict[str, dict[str, Any]] = {}
         self._proxy_mode = "single"
         self._state: dict[str, Any] | None = None
         self._last_plan: dict[str, Any] | None = None
@@ -778,6 +783,59 @@ class RotationController:
             out[backend] = entry
         return out
 
+    @staticmethod
+    def _dynamic_weight(entry: Any) -> tuple[float, dict[str, Any]]:
+        """``free_sessions / (1 + load_per_cpu)``，钳到 [0.1, 10]。
+
+        load 读不到（entry 缺失 / load_per_cpu 为 None）时该端权重回落 1.0，
+        绝不根据连接数或其他信号猜负载。free_sessions 优先取健康快照的显式
+        字段；没有时由 sessions/max_sessions 派生，二者也读不到同样回落 1.0。
+        返回 (weight, inputs) 供状态文件回显。
+        """
+        ratio = rot.load_per_cpu(entry)
+        free = rot._entry_number(entry, "free_sessions")
+        if free is None:
+            sessions = rot._entry_number(entry, "sessions")
+            max_sessions = rot._entry_number(entry, "max_sessions")
+            if sessions is not None and max_sessions is not None and max_sessions > 0:
+                free = max(0.0, max_sessions - sessions)
+        inputs: dict[str, Any] = {"load_per_cpu": ratio, "free_sessions": free}
+        if ratio is None or free is None:
+            inputs["weight"] = 1.0
+            return 1.0, inputs
+        weight = max(POOL_WEIGHT_MIN, min(POOL_WEIGHT_MAX, free / (1.0 + ratio)))
+        inputs["weight"] = weight
+        return weight, inputs
+
+    def _apply_dynamic_weights(
+        self, now: float, backend_load: dict[str, dict[str, Any]] | None
+    ) -> bool:
+        """把当前负载快照换算成代理权重写进 control v2。
+
+        只对已经在 targets 里的后端算权重；pool 未启用/负载快照不可用时跳过，
+        保持上一组有效权重。计算出的权重若全部无效（<=0 或非有限）同样拒绝
+        写入，避免把代理切成空候选集。
+        """
+        if not backend_load or len(self._proxy_targets) < 2:
+            return False
+        weights: dict[str, float] = {}
+        inputs: dict[str, dict[str, Any]] = {}
+        for name in self._proxy_targets:
+            weight, detail = self._dynamic_weight(backend_load.get(name))
+            weights[name] = weight
+            inputs[name] = detail
+        if not any(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value > 0
+            for value in weights.values()
+        ):
+            self._record_alert("proxy_all_zero_weights", "动态权重全 0，拒绝写入并保持上一组")
+            return False
+        self._proxy_weight_inputs = inputs
+        return self._set_proxy_targets(self._proxy_mode, self._proxy_targets, weights, now)
+
     def _set_proxy_targets(
         self, mode: str, targets: Iterable[str], weights: dict[str, float], now: float | None = None
     ) -> bool:
@@ -809,6 +867,11 @@ class RotationController:
             if not isinstance(raw, (int, float)) or isinstance(raw, bool) or not math.isfinite(raw):
                 raw = 1.0
             clean_weights[name] = max(0.0, float(raw))
+        if not any(value > 0 for value in clean_weights.values()):
+            # 代理侧 _parse_balance 也会拒绝全 0；控制器这边先守住，连
+            # generation 都不 bump，保持上一组有效权重不变。
+            self._record_alert("proxy_all_zero_weights", "代理权重全 0，拒绝写入并保持上一组")
+            return False
         # 轮转 target 必须留在 targets 里；调用方传了完整集合时以它为准，
         # 但控制文件的 target 字段保持“轮转单目标”不变（pool 不改它）。
         if self._proxy_target not in clean:
@@ -1015,6 +1078,7 @@ class RotationController:
         accounts, unmapped = self._account_views(now)
         active = self._pick_active_view(leases)
         sessions = self._active_sessions(active)
+        backend_load: dict[str, dict[str, Any]] | None = None
         if list_failed:
             # 租约列表读不到时绝不能按“空列表”决策——plan 会以为没有
             # active 而从零建租约，可能和看不见的现存租约撞号/撞 backend。
@@ -1047,6 +1111,9 @@ class RotationController:
             return plan
         self._execute(plan, now, {view.id: view for view in leases})
         self._ensure_proxy_target(plan, now)
+        # 动态权重在 target 校准之后写：这样刚建好的 pool target 也在本轮
+        # 的权重集合里， control 只 bump 一次 generation。
+        self._apply_dynamic_weights(now, backend_load)
         # 状态文件里的 active/warm 要反映执行后的现实（刚建的 warm、
         # 刚进 draining 的 active），而不是执行前的 plan 快照。
         try:
@@ -1406,6 +1473,9 @@ class RotationController:
                 "target": self._proxy_target,
                 "targets": list(self._proxy_targets),
                 "weights": dict(self._proxy_weights),
+                "weight_inputs": {
+                    name: dict(values) for name, values in self._proxy_weight_inputs.items()
+                },
                 "mode": self._proxy_mode,
                 "generation": self._proxy_generation,
             },
@@ -1458,6 +1528,9 @@ class RotationController:
                 "target": self._proxy_target,
                 "targets": list(self._proxy_targets),
                 "weights": dict(self._proxy_weights),
+                "weight_inputs": {
+                    name: dict(values) for name, values in self._proxy_weight_inputs.items()
+                },
                 "mode": self._proxy_mode,
                 "generation": self._proxy_generation,
             },

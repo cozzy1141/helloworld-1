@@ -228,7 +228,8 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
 
     # —— v2 均衡模式 ——
 
-    async def test_balance_picks_least_connections(self) -> None:
+    async def test_balance_picks_least_connections_with_equal_weights(self) -> None:
+        # 等权是加权选择 (counts / weight) 的退化情形：必须与旧版“最少连接”一致。
         self._write_balance(["colab-a", "colab-b"], {"colab-a": 1, "colab-b": 1}, 1)
         st = await self._wait_status(lambda d: d.get("mode") == "balance")
         self.assertEqual(st["targets"], ["colab-a", "colab-b"])
@@ -254,6 +255,28 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
             and d.get("connections", {}).get("colab-c") == 0
         )
         await self._close(w1, w2, w3, w4)
+
+    async def test_balance_heavy_weight_attracts_new_connections(self) -> None:
+        # 权重悬殊（1:10）且初始连接数相同时，新连接应明显倾向高权重端。
+        self._write_balance(["colab-a", "colab-b"], {"colab-a": 1, "colab-b": 10}, 1)
+        await self._wait_status(lambda d: d.get("mode") == "balance")
+
+        writers = []
+        labels: list[bytes] = []
+        for _ in range(11):
+            r, w = await self._connect()
+            labels.append(await r.readexactly(2))
+            writers.append(w)
+        # 稳态 counts_a:counts_b ≈ 1:10；首个连接平局按字典序给 a。
+        self.assertGreaterEqual(labels.count(b"B:"), 8, f"连接分布未倾斜：{labels}")
+        self.assertLessEqual(labels.count(b"A:"), 3)
+        st = await self._wait_status(
+            lambda d: d.get("connections", {}).get("colab-a")
+            + d.get("connections", {}).get("colab-b")
+            == 11
+        )
+        self.assertEqual(st["weights"], {"colab-a": 1, "colab-b": 10})
+        await self._close(*writers)
 
     async def test_balance_zero_weight_target_is_removed(self) -> None:
         self._write_balance(["colab-a", "colab-b"], {"colab-a": 0, "colab-b": 1}, 1)

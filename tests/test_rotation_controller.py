@@ -1283,6 +1283,17 @@ class PoolControllerTest(unittest.TestCase):
     def _state(self) -> dict:
         return json.loads(self.state_path.read_text())
 
+    def _enable_pool_three_accounts(self, **pool_cfg) -> None:
+        # b/c 同时入池；cozzy1147 不在 write_config 的默认账号表里，补上。
+        doc = json.loads(self.config_path.read_text())
+        doc["accounts"]["cozzy1147"] = {
+            "backend": "colab-c",
+            "port": 19004,
+            "budget": generous_budget(),
+        }
+        doc["pool"] = {"enabled": True, "scale_out_load_per_cpu": 7.5, **pool_cfg}
+        self.config_path.write_text(json.dumps(doc))
+
     def test_config_pool_defaults_and_overrides(self):
         cfg, _accounts, _warnings = rc.load_rotation_config(self.config_path)
         self.assertFalse(cfg.pool.enabled)
@@ -1383,7 +1394,10 @@ class PoolControllerTest(unittest.TestCase):
         self.assertEqual(control["target"], "colab-a", "扩容不能改 active 的 target")
         self.assertEqual(control["targets"], ["colab-a", "colab-b"])
         self.assertEqual(control["mode"], "balance")
-        self.assertEqual(control["generation"], 1)
+        # 动态权重随负载一起写入：targets 变化 + weights 变化各 bump 一次。
+        self.assertEqual(control["generation"], 2)
+        self.assertAlmostEqual(control["weights"]["colab-a"], 4 / 9)
+        self.assertEqual(control["weights"]["colab-b"], 1.0)  # 新成员无负载信号
         state = self._state()
         self.assertEqual([p["backend"] for p in state["pool"]], ["colab-b"])
         self.assertTrue(state["config"]["pool"]["enabled"])
@@ -1401,6 +1415,75 @@ class PoolControllerTest(unittest.TestCase):
         ctl.tick(NOW + 60)
         self.assertIn(("create", "cozzy1141", "colab-b", "pool", 21600.0), mgr.calls)
         self.assertEqual(self._control()["targets"], ["colab-a", "colab-b"])
+
+    def test_dynamic_weights_follow_load_and_are_echoed(self):
+        # 15:51 实测口径：b 13 核负载/13 空闲 → 0.93；c 2.6/23 → 6.39（未到上限）。
+        self._enable_pool_three_accounts()
+        self._write_control(
+            target="colab-a", targets=["colab-a", "colab-b", "colab-c"], generation=1
+        )
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a", expires_at=NOW + 20000),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL),
+                lease_row("L3", "cozzy1147", "colab-c", role=rot.ROLE_POOL),
+            ]
+        )
+        load = {
+            "colab-a": {"load1": 0.2, "cpu": 1.0, "sessions": 1, "max_sessions": 8},
+            "colab-b": {"load1": 26.0, "cpu": 2.0, "sessions": 1, "max_sessions": 14},
+            "colab-c": {"load1": 5.2, "cpu": 2.0, "sessions": 3, "max_sessions": 26},
+        }
+        ctl = self._controller(mgr, backend_load_provider=lambda: load)
+        plan = ctl.tick(NOW)
+        self.assertEqual(plan.actions, [], "1 个热 tick 不足以扩容")
+
+        control = self._control()
+        weights = control["weights"]
+        self.assertAlmostEqual(weights["colab-b"], 13 / 14)
+        self.assertAlmostEqual(weights["colab-c"], 23 / 3.6)
+        self.assertLess(weights["colab-b"], weights["colab-c"])
+        state = self._state()
+        self.assertEqual(state["proxy"]["weights"], weights)
+        self.assertEqual(
+            state["proxy"]["weight_inputs"]["colab-b"]["load_per_cpu"], 13.0
+        )
+        self.assertEqual(
+            state["proxy"]["weight_inputs"]["colab-c"]["free_sessions"], 23.0
+        )
+
+    def test_missing_load_falls_back_to_weight_one(self):
+        self._enable_pool_three_accounts()
+        self._write_control(target="colab-a", targets=["colab-a", "colab-b"], generation=1)
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a", expires_at=NOW + 20000),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL),
+            ]
+        )
+        # colab-b 完全没有负载快照：绝不猜，权重回落 1.0。
+        load = {"colab-a": {"load1": 1.0, "cpu": 1.0, "sessions": 2, "max_sessions": 8}}
+        ctl = self._controller(mgr, backend_load_provider=lambda: load)
+        ctl.tick(NOW)
+        self.assertEqual(self._control()["weights"]["colab-b"], 1.0)
+        self.assertIsNone(self._state()["proxy"]["weight_inputs"]["colab-b"]["load_per_cpu"])
+
+    def test_all_zero_weights_keep_previous_set(self):
+        self._enable_pool_three_accounts()
+        self._write_control(target="colab-a", targets=["colab-a", "colab-b"], generation=1)
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        ctl = self._controller(mgr)
+        self.assertFalse(
+            ctl._set_proxy_targets(
+                "balance", ["colab-a", "colab-b"], {"colab-a": 0, "colab-b": 0}, NOW
+            )
+        )
+        control = self._control()
+        self.assertEqual(control["generation"], 1)
+        self.assertEqual(control["weights"], {"colab-a": 1.0, "colab-b": 1.0})
+        self.assertTrue(
+            any(a["kind"] == "proxy_all_zero_weights" for a in ctl._alerts)
+        )
 
     def test_rotation_actions_preserve_pool_targets(self):
         # 轮转建 warm 时 pool 让路，但 control 里已有的 pool target 不能丢。
@@ -1438,6 +1521,7 @@ class PoolControllerTest(unittest.TestCase):
                 "sessions": 1,
                 "max_sessions": 8,
                 "low_since": NOW - 700,
+                "connections": 0,
             },
         }
         ctl = self._controller(mgr, backend_load_provider=lambda: load)

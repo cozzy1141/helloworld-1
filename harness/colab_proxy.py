@@ -32,7 +32,9 @@ control v2（均衡模式）::
 写入被忽略，防止 stale writer 把流量切回去。
 
 均衡模式下每条**新** TCP 连接独立选目标：权重 ``<= 0`` 的目标摘掉，在剩余
-目标里取 ``_counts``（实时连接数）最少的；平局取名字字典序首个。代理只做
+目标里取 ``_counts / weight``（实时连接数除以权重）最小的；平局取名字字典序
+首个。等权时退化为“最少连接”，权重大的后端在同等连接数下更容易被选中。
+代理只做
 TCP 透传，不解析 HTTP/WebSocket。选中目标拨号失败时直接关闭该客户端连接、
 记日志，不自动换到另一个上游。若一次 control 里所有目标权重都 <= 0（或目标
 列表为空/非法），保持上一个有效目标集不变并告警，绝不切空。
@@ -66,6 +68,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -400,13 +403,31 @@ class ColabProxy:
         self._write_status()
 
     def _select_target(self) -> str | None:
-        """为一条**新**连接选上游：最少实时连接，平局取字典序首个。"""
+        """为一条**新**连接选上游：最小 ``连接数 / 权重``，平局取字典序首个。
+
+        等权 (1:1) 时退化为原来的“最少连接”，旧行为不变；权重越大，同样
+        连接数下比值越小，新连接越倾向它。权重 ``<= 0`` 的目标由
+        ``_parse_balance`` 摘出 ``_active``，这里再防御性跳过一次。
+        """
         if self._mode == "single":
             return self._target.name
         if not self._active:
             # 正常不会发生（全 0 权重被拒绝），防御性兜底。
             return None
-        return min(self._active, key=lambda name: (self._counts.get(name, 0), name))
+
+        def _cost(name: str) -> tuple[float, str]:
+            weight = self._weights.get(name, 1.0)
+            # 权重无效时按无穷大处理：绝不把新连接送给权重 <= 0 的目标。
+            if (
+                isinstance(weight, bool)
+                or not isinstance(weight, (int, float))
+                or not math.isfinite(weight)
+                or weight <= 0
+            ):
+                return (float("inf"), name)
+            return (self._counts.get(name, 0) / float(weight), name)
+
+        return min(self._active, key=_cost)
 
     # —— 转发 ——
 
