@@ -43,6 +43,7 @@ import {
   saveSettings,
   type AppSettings,
 } from "../providers/settings.ts";
+import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelLabel } from "../providers/composerModels.ts";
 import { SessionManager } from "../session/manager.ts";
 import { Approval, ApprovalController } from "../ui/Approval.tsx";
 import { BudgetGate } from "../ui/BudgetGate.tsx";
@@ -555,7 +556,9 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [query, setQuery] = useState("");
   const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
-  const [model, setModel] = useState("Auto");
+  // The chip mirrors real settings (which are what generation reads) instead
+  // of keeping a decorative local label.
+  const model = composerModelLabel(settings);
 
   const recentTasks = [
     { title: "Wave 3 App shell 布局改版（聊天优先）", date: "刚刚" },
@@ -746,9 +749,19 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                 <button type="button" className="wb-model-btn" data-testid="model-selector" aria-label="模型选择器" onClick={() => setModelOpen((value) => !value)}>{model} ⌄</button>
                 {modelOpen ? (
                   <div className="wb-popover wb-model-menu" data-testid="model-menu">
-                    {["Auto", "Max", "Hy4", "Hy4 flash"].map((name) => (
-                      <button type="button" key={name} data-active={model === name} onClick={() => { setModel(name); setModelOpen(false); }}>
-                        <span>{name}</span><span className="wb-model-meta">{(name === "Auto" && "0.15x") || (name === "Max" && "1.33x") || (name === "Hy4" && "0.29x") || "0.00x"}</span>
+                    {COMPOSER_MODEL_PRESETS.map((preset) => (
+                      <button
+                        type="button"
+                        key={preset.label}
+                        data-active={model === preset.label}
+                        data-model-id={`${preset.provider}/${preset.modelId}`}
+                        onClick={() => {
+                          const next = applyComposerModelPreset(settings, preset.label);
+                          if (next) applySettings(next);
+                          setModelOpen(false);
+                        }}
+                      >
+                        <span>{preset.label}</span><span className="wb-model-meta">{preset.hint}</span>
                       </button>
                     ))}
                   </div>
