@@ -3,6 +3,11 @@ VERSION ?= 1.0.0
 DOCKER_VERSION ?= $(VERSION)
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 DIST    := dist/bridge-$(VERSION)
+# acp-remote 分发：tarball 是 sha 的唯一事实源，b64 必须与它逐字节一致。
+ACP_TAR := dist/acp-remote.tar.gz
+ACP_B64 := dist/acp-remote.b64
+# 9 个 codeg remote spec 的持久化目录，可用 make specs SPEC_DIR=... 覆盖。
+SPEC_DIR ?= $(HOME)/.local/state/bridge
 
 # e2e 端口：默认避开线上 18880/18881/19001/19002。
 RELAY_PORT   ?= 18891
@@ -12,7 +17,7 @@ TEST_ENV := env -u BRIDGE_AGENT
 REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 
 .PHONY: all build test regress e2e realtest vet bundle clean \
-	docker-build docker-relay docker-executor docker-smoke lint vuln
+	docker-build docker-relay docker-executor docker-smoke lint vuln dist specs
 
 all: build
 
@@ -54,6 +59,24 @@ e2e: build
 realtest: build
 	@: $${MOX_KEY:?需要 MOX_KEY 环境变量}
 	bash test/real_agent_test.sh ./$(BIN)
+
+# acp-remote/codeg 分发链：
+#   make dist  -> 新构建 acp-remote + bridge，确定性 tarball 与其 base64；
+#   make specs -> 以 tarball 的 sha256 重渲染 9 个 remote spec（可重复跑）。
+# tar 固定 mtime/owner 并用 gzip -n，保证同样源码重复构建 sha 不变。
+dist:
+	@mkdir -p dist
+	CGO_ENABLED=0 go build -trimpath -o dist/acp-remote ./cmd/acp-remote
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/bridge ./cmd/bridge
+	tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
+		-cf - -C dist acp-remote | gzip -n > $(ACP_TAR)
+	base64 -w0 $(ACP_TAR) > $(ACP_B64)
+	@sha256sum $(ACP_TAR) | awk '{print $$1}' > dist/acp-remote.sha256
+	@echo "dist: sha256=$$(cat dist/acp-remote.sha256)"
+	@echo "dist: tarball=$$(stat -c%s $(ACP_TAR)) B b64=$$(stat -c%s $(ACP_B64)) B"
+
+specs: dist
+	python3 scripts/update-remote-specs.py --dist dist --spec-dir "$(SPEC_DIR)"
 
 # 二进制分发包：bridge + systemd unit（执行端/控制面）+ env 模板 + 安装器。
 # 全部是纯二进制，不依赖 Docker / 容器运行时，也没有任何云厂商启停脚本。
