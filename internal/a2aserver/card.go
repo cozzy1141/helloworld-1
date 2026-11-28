@@ -109,6 +109,9 @@ type CardConfig struct {
 	Runtime        RuntimeInfo
 	ProviderOrg    string
 	ProviderURL    string
+	// Bindings selects the transports advertised on the card. The zero value
+	// keeps the historical JSON-RPC-only card.
+	Bindings Bindings
 	// Extensions overrides the default extension URIs. Empty means the default
 	// set (mcp-tools + acp-session).
 	Extensions []string
@@ -127,7 +130,7 @@ func (c CardConfig) validate() error {
 	if c.Runtime.Kind == "" {
 		return fmt.Errorf("a2aserver: runtime kind is required")
 	}
-	return nil
+	return c.Bindings.Validate()
 }
 
 // skill is the code-free advertisement of a capability. It maps 1:1 onto
@@ -229,14 +232,16 @@ func BuildCard(ctx context.Context, cfg CardConfig) (*a2a.AgentCard, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	interfaces, err := cfg.Bindings.interfaces(cfg.Runtime.URL)
+	if err != nil {
+		return nil, err
+	}
 	display, _ := cfg.Backend.displayName()
 	card := &a2a.AgentCard{
-		Name:        fmt.Sprintf("%s @ %s", display, cfg.Runtime.label()),
-		Description: fmt.Sprintf("%s via ACP in a %s runtime. %s", display, cfg.Runtime.Kind, backendDescription(cfg.Backend)),
-		Version:     cardVersion(cfg),
-		SupportedInterfaces: []*a2a.AgentInterface{
-			a2a.NewAgentInterface(cfg.Runtime.URL, a2a.TransportProtocolJSONRPC),
-		},
+		Name:                fmt.Sprintf("%s @ %s", display, cfg.Runtime.label()),
+		Description:         fmt.Sprintf("%s via ACP in a %s runtime. %s", display, cfg.Runtime.Kind, backendDescription(cfg.Backend)),
+		Version:             cardVersion(cfg),
+		SupportedInterfaces: interfaces,
 		Capabilities: a2a.AgentCapabilities{
 			Streaming:         true,
 			PushNotifications: false,

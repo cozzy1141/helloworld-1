@@ -11,7 +11,7 @@
 # 设计原则
 # - 一个镜像 bridge-control:local，9 个 service 只换 command/entrypoint，不换镜像。
 # - 全部 network_mode: host，沿用原端口，外部零改动。
-#   relay 18880/18881/19001/19002，dash 8765，dash-tasks 8767，
+#   relay 18881/19002/19003/19004/19005（18880/19001 随 agent.json 删除已停用；恢复 agent.json 时改回），dash 8765，dash-tasks 8767，
 #   mcp-relay 18990，mcp-bridge 18995，ui-proxy 18771，codeg 3080（宿主，不在 compose 里）。
 # - 全部 restart: unless-stopped，崩了由 Docker 拉起，不再靠 cron 每分钟轮询。
 # - codeg (3080) 不进 compose：它是宿主 systemd 服务，动它会断活跃会话。
@@ -64,7 +64,8 @@ services:
     container_name: bridge-relay
     environment:
       HOME: /home/bridge
-      RELAY_HEALTH_PORTS: "18880,18881"
+      # 18880 随 agent.json 删除已停用（2026-11-28 C6，线上只剩 18881）；恢复 agent.json 时改回 "18880,18881"。
+      RELAY_HEALTH_PORTS: "18881"
     volumes:
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw

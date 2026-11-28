@@ -123,15 +123,17 @@ JSON-RPC 边界（同端口）：
 
 **“快照在任务终态真实触发的端到端 live 验证” BLOCKED**：live 二进制仍是 `unwiredRunner`，`Execute` 在 `bind()→EnsureSession` 即失败（上条 -32603），根本走不到 `RunTurn`/快照调用点。需要真实 ACPRunner（B4 / 主聊 A2），不在 B5 范围，未实现。当前证据链：单测（快照语义）+ 集成测（真实 HTTP + 真实 FileStore 上快照在两处触发）+ live（接线不坏启动、版本/未接线边界），三级分明，不把集成测当 live 端到端。
 
-## 4. 测试汇总（本次分支，离线）
+## 4. 测试汇总（merge 最新 main 后重跑，离线）
 
 | 命令 | 结果 |
 |---|---|
 | `go build ./...` | exit 0 |
-| `go vet ./internal/a2a/ ./internal/a2aserver/ ./cmd/a2a-server/` | clean |
+| `go vet ./internal/a2a/ ./internal/a2aserver/ ./cmd/a2a-server/ ./internal/mcpregistry/ ./internal/skills/ ./cmd/acp-remote/` | clean |
 | `gofmt -l`（改动文件） | 无输出 |
-| `go test ./internal/a2a/ ./internal/a2aserver/ ./cmd/a2a-server/ -count=1` | ok / ok / ok |
-| `go test ./test/a2a/ -count=1` | ok 42.6s（无回归） |
+| `go test -count=1 ./internal/a2a/ ./internal/a2aserver/ ./cmd/a2a-server/ ./internal/mcpregistry/ ./internal/skills/` | 全 ok |
+| `go test -count=1 ./test/a2a/` | ok（无回归） |
+| `go test -count=1 ./cmd/acp-remote/` | ok 22.3s（无回归） |
+| `git diff --cached --stat origin/main` 自查 | 仅 8 个 B5 文件，+1047/−6 |
 
 ## 5. 遗留项
 
@@ -140,4 +142,32 @@ JSON-RPC 边界（同端口）：
 3. **快照源 = a2a-server 进程本地 cwd**：与设计“运行时内 server”一致；跨控制面/执行端的快照需远端树读取（同 §2）。
 4. **SessionStore 仍为内存**（B4 范围）：重启后 task→binding 解析回退到 `-cwd`，单 cwd 下不影响结果。
 5. **默认跳过目录仅 `.git`**（可经 `SkipDirs` 覆盖）：未复用 `internal/archive.SkipDirs` 全表，避免把 tar 同步的排除策略硬绑进快照；如需与同步口径一致可后续对齐。
-6. 未部署、未重建 dist、未重启线上服务；`deploy/docker/*` 未动；线上 `bridge-a2a-server` 仍跑旧镜像（unwiredRunner），本次仅代码 + 离线验证 + 分支推送。
+6. 未部署、未重建 dist、未重启线上服务；线上 `bridge-a2a-server` 仍跑旧镜像（unwiredRunner），本次仅代码 + 离线验证 + 分支推送。**本分支自身从未修改 `deploy/docker/*`**；第一版相对最新 main 出现的 `deploy/docker` 差异是分支基点落后所致，已通过 merge 最新 main 消除（见 §6）。
+
+## 6. 事故复盘：第一版提交相对最新 main 显示“大面积回退”
+
+### 6.1 现象
+
+协调员复核第一版 `1b55f8f` 时，相对**最新** main 看到大量非 B5 文件被删/被改回旧版：`internal/a2aserver/bindings*.go`、`server.go`/`card.go` 的 Bindings、`cmd/a2a-server` 的 `-grpc-addr`/`-rest-path`/gRPC 启动、`go.mod/go.sum` 的 grpc 依赖、`internal/mcpregistry`、`internal/skills`、`cmd/acp-remote/mcp_ready*`、`deploy/docker` 的 C6 18880→18881、两份 reports。
+
+### 6.2 事实核实（提交对象层面）
+
+- `1b55f8f` 的 parent 就是 `a45160c`；`git diff --stat a45160c..1b55f8f` = 8 个文件、**+1047/−6**；`git show --stat 1b55f8f` 同样只有 6 行删除。提交对象里**从未包含**上述删除。
+- 真正的变化是：派发基线 `a45160c` 之后 **main 又前进了**（`git ls-remote origin main` = `bd8cbd7`，包含 E2 bindings、C4/C5/C6 共 8 个提交）。拿 `1b55f8f` 与**最新** main 相比，24 个“后合入”的文件自然显示为删除/旧版。
+
+### 6.3 根因
+
+不是“把 `/work/a2a-server-checkout` 旧文件拷进工作区覆盖”——该 worktree 是 `git worktree add … a45160c` 新建、`git status` 全程干净，提交 diff 可证。根因是**分支基点落后于最新 main**，而我在合并前只与本地（同样陈旧的）`origin/main=a45160c` 自查，没先 fetch 最新 main。
+
+### 6.4 修复
+
+1. `git fetch origin main`（`a45160c..bd8cbd7`），确认后合入内容与协调员所列一致。
+2. `git merge --no-ff origin/main`（**非 rebase、非 force**）。仅 `cmd/a2a-server/main.go` 冲突：取最新 main 版，再重新加回 B5 三样（`workspaceResolver`、snapshotter 构造段、`ExecutorConfig` 的 `Sessions`/`Snapshotter`），`-grpc-addr`/`-rest-path`/`Bindings`/gRPC 启动一行未删；其余文件由合并自动取 main 版（bindings、mcpregistry、skills、mcp_ready、go.mod/go.sum、deploy/docker、reports 全部回到 main 版本）。
+3. `internal/a2a/doc.go` 只保留 Snapshotter 相关文档行；`internal/a2aserver/doc.go` 合并取 main 版（本分支未改）。
+4. 重跑全套（§4）全绿；`git diff --cached --stat origin/main` 仅 8 个 B5 文件，符合“只应出现 B5 文件”。
+
+### 6.5 教训（已执行）
+
+- 提交前自查一律用**最新** `origin/main`：先 `git fetch origin main`，再 `git diff --stat origin/main`。
+- 派发基线可能在你开工后前进；分支落后时先 merge 最新 main，再提交，避免把上游工作显示成“回退”。
+

@@ -1,7 +1,8 @@
-// Command a2a-server serves one (backend, runtime) pair as an A2A v1.0
-// JSON-RPC endpoint. The ACP host is deliberately not wired here yet: this
-// scaffold mounts the card, the JSON-RPC binding and an optional artifact file
-// handler, and reports every turn as failed until an ACPRunner is supplied.
+// Command a2a-server serves one (backend, runtime) pair over A2A v1.0.
+// JSON-RPC is always mounted; gRPC (-grpc-addr) and HTTP+JSON (-rest-path) are
+// opt-in and share the same SDK RequestHandler. The ACP host is deliberately
+// not wired here yet: this scaffold mounts the card and bindings, and reports
+// every turn as failed until an ACPRunner is supplied (A2 work).
 package main
 
 import (
@@ -13,15 +14,18 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	bridgea2a "github.com/stickland1101/bridge/internal/a2a"
 	"github.com/stickland1101/bridge/internal/a2aserver"
+	"google.golang.org/grpc"
 )
 
 var errACPUnwired = errors.New("a2a-server: no ACP host wired into this scaffold")
@@ -137,6 +141,8 @@ func main() {
 		runtimeKind      = flag.String("runtime-kind", "colab", "runtime kind: control|exec|colab")
 		runtimeURL       = flag.String("runtime-url", "", "JSON-RPC base URL advertised in the card (default -public-url)")
 		rpcPath          = flag.String("rpc-path", "/", "JSON-RPC mount path")
+		grpcAddr         = flag.String("grpc-addr", "", "gRPC listen address, e.g. 127.0.0.1:18994 (empty: disabled)")
+		restPath         = flag.String("rest-path", "", "HTTP+JSON path prefix, e.g. /rest (empty: disabled)")
 		cwd              = flag.String("cwd", "", "ACP session working directory")
 		printCard        = flag.Bool("print-card", false, "print the public AgentCard JSON and exit")
 		taskStoreDir     = flag.String("task-store-dir", "", "durable task store directory (empty: SDK in-memory store)")
@@ -166,6 +172,15 @@ func main() {
 		cardURL = base
 	}
 
+	bindings := a2aserver.Bindings{
+		GRPCAddr: *grpcAddr,
+		RESTPath: *restPath,
+		BaseURL:  base,
+	}
+	if err := bindings.Validate(); err != nil {
+		fatal(err)
+	}
+
 	cardCfg := a2aserver.CardConfig{
 		Backend:        a2aserver.Backend(*backend),
 		BackendVersion: *backendVersion,
@@ -177,6 +192,7 @@ func main() {
 		},
 		ProviderOrg: "bridge",
 		ProviderURL: "https://github.com/stickland1101/bridge",
+		Bindings:    bindings,
 	}
 
 	if *printCard {
@@ -236,10 +252,25 @@ func main() {
 		TaskStore: taskStore,
 		FileStore: fileStore,
 		RPCPath:   *rpcPath,
+		Bindings:  bindings,
 		PublicURL: base,
 	})
 	if err != nil {
 		fatal(err)
+	}
+
+	if bindings.GRPCEnabled() {
+		lis, err := net.Listen("tcp", bindings.GRPCAddr)
+		if err != nil {
+			fatal(fmt.Errorf("listen grpc %q: %w", bindings.GRPCAddr, err))
+		}
+		grpcSrv := grpc.NewServer()
+		a2agrpc.NewHandler(srv.RequestHandler()).RegisterWith(grpcSrv)
+		go func() {
+			if err := grpcSrv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+				slog.Error("a2a-server grpc serve", "error", err)
+			}
+		}()
 	}
 
 	mux := http.NewServeMux()
@@ -256,6 +287,9 @@ func main() {
 	}
 	slog.Info("a2a-server listening",
 		"addr", *addr,
+		"bindings", bindings.Enabled(),
+		"grpc_addr", bindings.GRPCAddr,
+		"rest_path", bindings.RESTPath,
 		"endpoint", srv.EndpointURL(),
 		"backend", string(cardCfg.Backend),
 		"runtime", *runtimeID,

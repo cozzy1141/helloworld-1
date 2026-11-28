@@ -38,6 +38,11 @@ type Config struct {
 	FileStore ArtifactFileStore
 	// RPCPath is where the JSON-RPC binding is mounted. Empty means "/".
 	RPCPath string
+	// Bindings selects the opt-in transports mounted by this server. The
+	// JSON-RPC binding is always mounted at RPCPath; gRPC is served by the
+	// caller on GRPCAddr using RequestHandler, and HTTP+JSON is mounted under
+	// RESTPath. The card advertises exactly what is mounted here.
+	Bindings Bindings
 	// FileBasePath is where the FileStore handler is mounted. Defaults to
 	// "/files/" when FileStore is set.
 	FileBasePath string
@@ -68,9 +73,24 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.Executor == nil {
 		return nil, errors.New("a2aserver: server requires an executor")
 	}
+	if err := cfg.Bindings.Validate(); err != nil {
+		return nil, err
+	}
+	restPath, err := normalizeRESTPath(cfg.Bindings.RESTPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Bindings.RESTPath = restPath
 	cfg.RPCPath = normalizeRPCPath(cfg.RPCPath)
 	if cfg.FileStore != nil && cfg.FileBasePath == "" {
 		cfg.FileBasePath = "/files/"
+	}
+	if restPath != "" {
+		for _, reserved := range []string{cfg.RPCPath, a2asrv.WellKnownAgentCardPath, cfg.FileBasePath} {
+			if reserved != "" && restPath == strings.TrimRight(reserved, "/") {
+				return nil, fmt.Errorf("a2aserver: rest path %q conflicts with an existing route", restPath)
+			}
+		}
 	}
 
 	s := &Server{cfg: cfg}
@@ -97,6 +117,11 @@ func NewServer(cfg Config) (*Server, error) {
 	})
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewAgentCardHandler(cardProducer))
 	mux.Handle(cfg.RPCPath, a2asrv.NewJSONRPCHandler(s.handler))
+	if restPath != "" {
+		// The SDK's REST handler is rooted at /; StripPrefix makes every A2A
+		// REST route (e.g. /message:send, /tasks/{id}) live under the prefix.
+		mux.Handle(restPath+"/", http.StripPrefix(restPath, a2asrv.NewRESTHandler(s.handler)))
+	}
 	if cfg.FileStore != nil && cfg.FileBasePath != "" {
 		mux.Handle(cfg.FileBasePath, s.fileHandler())
 	}
@@ -108,7 +133,9 @@ func NewServer(cfg Config) (*Server, error) {
 // Handler returns the mounted http.Handler.
 func (s *Server) Handler() http.Handler { return s.mux }
 
-// RequestHandler returns the transport-agnostic handler (useful for tests).
+// RequestHandler returns the transport-agnostic SDK handler. It backs every
+// binding: JSON-RPC and HTTP+JSON are mounted here, and the gRPC server is
+// wired with a2agrpc.NewHandler(s.RequestHandler()).RegisterWith(grpcServer).
 func (s *Server) RequestHandler() a2asrv.RequestHandler { return s.handler }
 
 // SetPublicURL updates the base URL used to build card interfaces. Safe to call
@@ -121,6 +148,10 @@ func (s *Server) EndpointURL() string { return s.endpointURL() }
 func (s *Server) cardConfig() CardConfig {
 	c := s.cfg.Card
 	c.Runtime.URL = s.endpointURL()
+	c.Bindings = s.cfg.Bindings
+	if c.Bindings.BaseURL == "" {
+		c.Bindings.BaseURL = s.publicURL.Load().(string)
+	}
 	return c
 }
 

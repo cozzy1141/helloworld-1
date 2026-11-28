@@ -251,3 +251,168 @@ func TestRejectSessionNewErrorResponse(t *testing.T) {
 		t.Fatalf("错误消息应含 server 与步骤：%q", resp.Error.Message)
 	}
 }
+
+func TestMergeProbeEnv(t *testing.T) {
+	cases := []struct {
+		name       string
+		serverEnv  map[string]string
+		sessionEnv []string
+		wantEnv    map[string]string
+		wantAdded  []string
+		wantOver   []string
+	}{
+		{
+			name:       "会话键补进空 server Env",
+			serverEnv:  nil,
+			sessionEnv: []string{"GPTLOAD_AUTH_KEY=k", "LINUXDO_TOKEN=t"},
+			wantEnv:    map[string]string{"GPTLOAD_AUTH_KEY": "k", "LINUXDO_TOKEN": "t"},
+			wantAdded:  []string{"GPTLOAD_AUTH_KEY", "LINUXDO_TOKEN"},
+		},
+		{
+			name:       "同名键 server 优先",
+			serverEnv:  map[string]string{"SHARED": "server"},
+			sessionEnv: []string{"SHARED=session", "EXTRA=x"},
+			wantEnv:    map[string]string{"SHARED": "server", "EXTRA": "x"},
+			wantAdded:  []string{"EXTRA"},
+			wantOver:   []string{"SHARED"},
+		},
+		{
+			name:       "会话内部重复以后者为准",
+			serverEnv:  nil,
+			sessionEnv: []string{"K=first", "K=second"},
+			wantEnv:    map[string]string{"K": "second"},
+			wantAdded:  []string{"K"},
+		},
+		{
+			name:       "值里含等号只切第一个",
+			serverEnv:  nil,
+			sessionEnv: []string{"JSON={\"a\":\"b=c\"}"},
+			wantEnv:    map[string]string{"JSON": "{\"a\":\"b=c\"}"},
+			wantAdded:  []string{"JSON"},
+		},
+		{
+			name:       "格式错误条目跳过",
+			serverEnv:  nil,
+			sessionEnv: []string{"NOEQUALS", "=empty-key", "", "OK=v"},
+			wantEnv:    map[string]string{"OK": "v"},
+			wantAdded:  []string{"OK"},
+		},
+		{
+			name:       "两者都空",
+			serverEnv:  nil,
+			sessionEnv: nil,
+			wantEnv:    map[string]string{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, added, over := mergeProbeEnv(tc.serverEnv, tc.sessionEnv)
+			if len(got) != len(tc.wantEnv) {
+				t.Fatalf("合并后 Env = %v，想要 %v", got, tc.wantEnv)
+			}
+			for k, v := range tc.wantEnv {
+				if got[k] != v {
+					t.Fatalf("合并后 Env[%q] = %q，想要 %q", k, got[k], v)
+				}
+			}
+			if strings.Join(added, ",") != strings.Join(tc.wantAdded, ",") {
+				t.Fatalf("added = %v，想要 %v", added, tc.wantAdded)
+			}
+			if strings.Join(over, ",") != strings.Join(tc.wantOver, ",") {
+				t.Fatalf("overridden = %v，想要 %v", over, tc.wantOver)
+			}
+		})
+	}
+}
+
+func TestWaitMCPReadyMergesSessionEnv(t *testing.T) {
+	fe := &fakeMCPExec{out: fakeInitOK, waitOnCancel: true}
+	cfg := testProbeCfg(fe.run)
+	cfg.sessionEnv = []string{
+		"GPTLOAD_AUTH_KEY=sk-secret-value",
+		"LINUXDO_TOKEN=tok-secret-value",
+		"SHARED=session-value",
+		"BRIDGE_TRACE_ID=trace-1",
+	}
+	logf, logs := collectLogf()
+	cfg.logf = logf
+	servers := []mcpServerConfig{{
+		Name:    "linuxdo",
+		Command: "/work/bin/linuxdo-mcp",
+		Env:     map[string]string{"SHARED": "server-value"},
+	}}
+	if err := waitMCPReady(context.Background(), servers, cfg); err != nil {
+		t.Fatalf("应就绪：%v", err)
+	}
+	if len(fe.requests) != 1 {
+		t.Fatalf("应探活 1 次，实际 %d", len(fe.requests))
+	}
+	env := fe.requests[0].Env
+	if env["GPTLOAD_AUTH_KEY"] != "sk-secret-value" || env["LINUXDO_TOKEN"] != "tok-secret-value" {
+		t.Fatalf("会话 -env 未进探活 Env：%v", env)
+	}
+	if env["SHARED"] != "server-value" {
+		t.Fatalf("同名键应以 server Env 为准：SHARED=%q", env["SHARED"])
+	}
+	if env["BRIDGE_TRACE_ID"] != "trace-1" {
+		t.Fatalf("trace ID 也应随会话 -env 进探活：%v", env)
+	}
+	// 调用方的 servers 不应被原地改写。
+	if len(servers[0].Env) != 1 || servers[0].Env["SHARED"] != "server-value" {
+		t.Fatalf("调用方 servers 被改写：%v", servers[0].Env)
+	}
+	joined := strings.Join(*logs, "\n")
+	if !strings.Contains(joined, `MCP-READY-ENV server="linuxdo"`) {
+		t.Fatalf("应记合并日志：%v", *logs)
+	}
+	for _, name := range []string{"GPTLOAD_AUTH_KEY", "LINUXDO_TOKEN", "SHARED"} {
+		if !strings.Contains(joined, name) {
+			t.Fatalf("合并日志应含键名 %s：%v", name, *logs)
+		}
+	}
+	for _, secret := range []string{"sk-secret-value", "tok-secret-value"} {
+		if strings.Contains(joined, secret) {
+			t.Fatalf("日志绝不能含密钥值 %q：%v", secret, *logs)
+		}
+	}
+}
+
+func TestWaitMCPReadyNoSessionEnv(t *testing.T) {
+	fe := &fakeMCPExec{out: fakeInitOK, waitOnCancel: true}
+	cfg := testProbeCfg(fe.run)
+	servers := []mcpServerConfig{{
+		Name:    "linuxdo",
+		Command: "/work/bin/linuxdo-mcp",
+		Env:     map[string]string{"A": "b"},
+	}}
+	if err := waitMCPReady(context.Background(), servers, cfg); err != nil {
+		t.Fatalf("应就绪：%v", err)
+	}
+	env := fe.requests[0].Env
+	if len(env) != 1 || env["A"] != "b" {
+		t.Fatalf("无会话 -env 时探活 Env 应与原来一致：%v", env)
+	}
+}
+
+// wrapper 有意排除的钉死用例：mcpReadyGate 必须跳过 codeg-mcp 且打
+// MCP-READY-SKIP 日志，绝不探活它；原生 server 照常进探活名单
+// （本用例无活动执行端，故在 no-client 一步放行，只验跳过与日志）。
+func TestMCPReadyGateSkipsWrapperLogsSkip(t *testing.T) {
+	line := []byte(`{"jsonrpc":"2.0","id":7,"method":"session/new","params":{"mcpServers":[{"name":"codeg-mcp","command":"codeg-mcp"},{"name":"linuxdo","command":"/work/.local/bin/linuxdo-mcp"}]}}`)
+	logf, logs := collectLogf()
+	r := &acpRunner{cfg: &acpConfig{remoteCwd: "/work"}, logf: logf}
+	t.Setenv(mcpReadyGateEnv, "")
+	if err := r.mcpReadyGate(line); err != nil {
+		t.Fatalf("无活动执行端应放行：%v", err)
+	}
+	joined := strings.Join(*logs, "\n")
+	if !strings.Contains(joined, `MCP-READY-SKIP server="codeg-mcp" reason=bridge-wrapper`) {
+		t.Fatalf("应记 wrapper 跳过日志：%v", *logs)
+	}
+	if strings.Contains(joined, `MCP-READY-OK server="codeg-mcp"`) || strings.Contains(joined, `MCP-READY-FAIL server="codeg-mcp"`) {
+		t.Fatalf("wrapper 不应被探活：%v", *logs)
+	}
+	if !strings.Contains(joined, "MCP-READY-SKIP servers=1 reason=no active client") {
+		t.Fatalf("原生 server 无执行端时应记跳过（只剩 1 个待探）：%v", *logs)
+	}
+}
