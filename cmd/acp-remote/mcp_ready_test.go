@@ -177,6 +177,27 @@ func TestProbeEmptyCommand(t *testing.T) {
 	}
 }
 
+func TestProbeableMCPServersSkipsBridgeWrapper(t *testing.T) {
+	servers := []mcpServerConfig{
+		{Name: "codeg-mcp", Command: "/work/.bridge/bin/codeg-mcp"},
+		{Name: "linuxdo", Command: "/work/.local/bin/linuxdo-mcp"},
+		{Name: "canonical", Command: "/custom/wrapper"},
+	}
+	probe, skipped := probeableMCPServers(servers, "/custom/wrapper")
+	if len(probe) != 1 || probe[0].Name != "linuxdo" {
+		t.Fatalf("只应探原生 server：%+v", probe)
+	}
+	if len(skipped) != 2 {
+		t.Fatalf("应跳过两个 bridge wrapper：%+v", skipped)
+	}
+	if !isBridgeWrapper("codeg-mcp") || !isBridgeWrapper("/usr/local/bin/codeg-mcp") {
+		t.Fatal("basename codeg-mcp 应识别为 wrapper")
+	}
+	if isBridgeWrapper("/work/.local/bin/linuxdo-mcp") {
+		t.Fatal("原生 server 不应识别为 wrapper")
+	}
+}
+
 func TestWaitMCPReadyNoServers(t *testing.T) {
 	if err := waitMCPReady(context.Background(), nil, mcpProbeConfig{}); err != nil {
 		t.Fatalf("无 server 应直接通过：%v", err)

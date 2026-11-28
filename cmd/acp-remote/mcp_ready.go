@@ -13,6 +13,11 @@ package main
 //     exec 的 TimeoutS 兜底杀进程组，绝不留僵尸进程；
 //   - 不假设 MCP server 有 HTTP 健康端点。
 //
+// codeg-mcp 隧道 wrapper 不参与探活：它是一次性 exec 结构上不兼容的
+// 对象——stdin 关闭后 0.2s 就主动关闭 WS（client.py），而 initialize
+// 要 1.6–2.2s，一次性探活必然误报。wrapper 的安装/secret 下发已由
+// ensureMCPTunnel 负责，这里只探真正的原生 MCP server。
+//
 // 重试节拍照既往核实：首次失败后等 2s、再等 4s（共 6s 重试周期），第三次
 // 仍失败就报明确错误（含 server 名与失败步骤），不静默退回 bash。
 //
@@ -25,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -274,6 +280,35 @@ func mcpReadyGateDisabled() bool {
 	return false
 }
 
+// isBridgeWrapper 判断 command 是否 bridge 自己的 codeg-mcp 隧道客户端。
+func isBridgeWrapper(command string, wrappers ...string) bool {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return false
+	}
+	if filepath.Base(command) == "codeg-mcp" {
+		return true
+	}
+	for _, w := range wrappers {
+		if w != "" && command == w {
+			return true
+		}
+	}
+	return false
+}
+
+// probeableMCPServers 拆出可探活的 server 与被跳过的 bridge wrapper。
+func probeableMCPServers(servers []mcpServerConfig, wrappers ...string) (probe, skipped []mcpServerConfig) {
+	for _, s := range servers {
+		if isBridgeWrapper(s.Command, wrappers...) {
+			skipped = append(skipped, s)
+			continue
+		}
+		probe = append(probe, s)
+	}
+	return probe, skipped
+}
+
 // mcpReadyGate 在放行一行 session/new 之前做就绪探活；无 MCP server、
 // 已关闭门、或无活动执行端时放行（本地回退没有远端可探）。
 func (r *acpRunner) mcpReadyGate(raw []byte) error {
@@ -284,10 +319,20 @@ func (r *acpRunner) mcpReadyGate(raw []byte) error {
 	if len(servers) == 0 {
 		return nil
 	}
+	eff, _ := r.mcpWrapperEffective.Load().(string)
+	probe, skipped := probeableMCPServers(servers, r.mcpCanonical, eff)
+	for _, s := range skipped {
+		if r.logf != nil {
+			r.logf("MCP-READY-SKIP server=%q reason=bridge-wrapper command=%s", s.Name, s.Command)
+		}
+	}
+	if len(probe) == 0 {
+		return nil
+	}
 	c := r.activeClient.Load()
 	if c == nil {
 		if r.logf != nil {
-			r.logf("MCP-READY-SKIP servers=%d reason=no active client", len(servers))
+			r.logf("MCP-READY-SKIP servers=%d reason=no active client", len(probe))
 		}
 		return nil
 	}
@@ -297,7 +342,7 @@ func (r *acpRunner) mcpReadyGate(raw []byte) error {
 		timeout: mcpProbeTimeout,
 		logf:    r.logf,
 	}
-	if err := waitMCPReady(r.ctx, servers, cfg); err != nil {
+	if err := waitMCPReady(r.ctx, probe, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "[acp-remote] MCP-READY-FAIL trace=%s %v\n", r.cfg.trace, err)
 		return err
 	}
