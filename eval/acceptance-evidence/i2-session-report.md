@@ -101,3 +101,15 @@ git ls-remote --heads origin oa-int-i2-20261128
 2. 未合 main、未部署、未改 `public/index.html` live 入口、未动 live Worker。
 3. 新 bundle 只作为分支内预览资产提交；live 仍指向 `wave3-app-CIgYGLr8.js`。
 4. E2E 的 `consoleErrorCount=1` 为上游 400 引起的浏览器资源错误，未计为 pageError；`failedRequests=0`。
+
+## 8. 补充核对（报告 push 后）
+
+```
+report_commit=8219d29735f8bd5445784598af31327d915d01f5
+git push origin oa-int-i2-20261128
+939de8e..8219d29  oa-int-i2-20261128 -> oa-int-i2-20261128
+git ls-remote --heads origin oa-int-i2-20261128
+8219d29735f8bd5445784598af31327d915d01f5  refs/heads/oa-int-i2-20261128
+```
+
+本地与远端一致。随后对该报告追加本补充段并再次 push；最终远端头在会话汇总中给出，避免报告递归自引用。
