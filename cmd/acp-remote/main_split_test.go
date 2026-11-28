@@ -91,6 +91,10 @@ func TestParseAcpFlagsDefaults(t *testing.T) {
 	if f.mcpSecret == "" || f.mcpWrapper != "/usr/local/bin/codeg-mcp" {
 		t.Fatalf("mcpSecret/mcpWrapper = %q/%q", f.mcpSecret, f.mcpWrapper)
 	}
+	// §3.3：-sync 默认会话级按 manifest 判断，而不是 none。
+	if f.syncMode != syncModePushIfManifestMismatch {
+		t.Fatalf("sync 默认应为 %q，实际 %q", syncModePushIfManifestMismatch, f.syncMode)
+	}
 }
 
 func TestParseAcpFlagsPositionalAdapter(t *testing.T) {

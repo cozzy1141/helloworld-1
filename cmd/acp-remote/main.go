@@ -1240,7 +1240,7 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 	waitMax := fs.Duration("wait", 0, "无可用远端时最多排队等待多久（0=不等待）")
 	queuePriority := fs.Int("queue-priority", 0, "排队优先级（越大越先）")
 	queueDeadline := fs.Duration("queue-deadline", 0, "排队截止时间（从启动起算；0=只用 -wait）")
-	syncMode := fs.String("sync", "none", "工作区同步：none|push|pull|both（默认 none）")
+	syncMode := fs.String("sync", syncModePushIfManifestMismatch, "工作区同步：none|push|pull|both|push-if-manifest-mismatch（默认会话级按 manifest 判断）")
 	syncMaxMB := fs.Int64("sync-max-mb", 64, "push 前本地目录大小上限（MB，0=不限）")
 	syncIfMissing := fs.Bool("sync-if-missing", true, "远端 cwd 不存在时先把本地工作区推上去（新 runtime 自愈）")
 	estMB := fs.Int64("est-mb", 0, "远端进程预估常驻内存 MB（0=按 agent 策略值）")
