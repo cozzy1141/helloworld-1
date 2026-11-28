@@ -85,6 +85,33 @@ services:
       retries: 3
       start_period: 5s
 
+  # A2A v1.0 服务端：控制面 runtime（backend=claude, runtime=control-1）。
+  # 每个 (backend, runtime) 一个端点，这里先起 control-1 一个。签名 key 走
+  # state volume 里的 0600 文件，由 -file-store-signing-key-file 读取：key 值
+  # 不进 argv/ps，也不写进本文件。key 文件不可读时退回临时随机 key（重启失效）。
+  # 端口 18993：与其它 service 的 8765/8767/18990/18995 等不冲突。
+  a2a-server:
+    <<: *control-image
+    container_name: bridge-a2a-server
+    volumes:
+      - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro
+      - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+    tmpfs:
+      - /tmp
+    pids_limit: 256
+    stop_grace_period: 15s
+    entrypoint: ["/usr/local/bin/entrypoint-a2a-server.sh"]
+    command: >
+      -addr 127.0.0.1:18993 -backend claude -runtime-kind control -runtime-id control-1
+      -task-store-dir /home/bridge/.local/state/bridge/a2a/taskstore
+      -file-store-dir /home/bridge/.local/state/bridge/a2a/filestore
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18993/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
   # dash 主面板 8765：要看宿主 /proc，必须 pid: host
   dash:
     <<: *control-image

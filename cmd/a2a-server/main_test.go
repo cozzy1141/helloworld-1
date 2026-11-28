@@ -56,3 +56,64 @@ func TestOpenStoresBadDirErrors(t *testing.T) {
 		t.Error("openStores(file under a file) = nil error, want error")
 	}
 }
+
+func TestResolveSigningKeyInline(t *testing.T) {
+	got, err := resolveSigningKey("inline-key", "")
+	if err != nil {
+		t.Fatalf("resolveSigningKey(inline): %v", err)
+	}
+	if got != "inline-key" {
+		t.Errorf("key = %q, want %q", got, "inline-key")
+	}
+}
+
+func TestResolveSigningKeyEmptyStaysEmpty(t *testing.T) {
+	got, err := resolveSigningKey("", "")
+	if err != nil {
+		t.Fatalf("resolveSigningKey(empty): %v", err)
+	}
+	if got != "" {
+		t.Errorf("key = %q, want empty", got)
+	}
+}
+
+func TestResolveSigningKeyFromFileTrimsWhitespace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "signing.key")
+	if err := os.WriteFile(path, []byte("  file-key-0123456789abcdef\r\n"), 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+	got, err := resolveSigningKey("", path)
+	if err != nil {
+		t.Fatalf("resolveSigningKey(file): %v", err)
+	}
+	if got != "file-key-0123456789abcdef" {
+		t.Errorf("key = %q, want trimmed value", got)
+	}
+}
+
+func TestResolveSigningKeyFileMissingErrors(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nope.key")
+	if _, err := resolveSigningKey("", missing); err == nil {
+		t.Error("resolveSigningKey(missing file) = nil error, want error")
+	}
+}
+
+func TestResolveSigningKeyFileEmptyErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.key")
+	if err := os.WriteFile(path, []byte(" \n\t\r\n"), 0o600); err != nil {
+		t.Fatalf("write empty key: %v", err)
+	}
+	if _, err := resolveSigningKey("", path); err == nil {
+		t.Error("resolveSigningKey(empty file) = nil error, want error")
+	}
+}
+
+func TestResolveSigningKeyBothSetErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "signing.key")
+	if err := os.WriteFile(path, []byte("file-key"), 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+	if _, err := resolveSigningKey("inline-key", path); err == nil {
+		t.Error("resolveSigningKey(inline+file) = nil error, want error")
+	}
+}
