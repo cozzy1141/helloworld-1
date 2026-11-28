@@ -48,6 +48,8 @@ const (
 	reapMinZombieMinAge                = 60 * time.Second
 	defaultReapQueuedTimeout           = 600 * time.Second
 	reapMinQueuedTimeout               = 120 * time.Second
+	defaultReapProbeMinAge             = 600 * time.Second
+	reapMinProbeMinAge                 = 300 * time.Second
 	defaultReapRemoteQueuedTimeout     = 1800 * time.Second
 	reapMinRemoteQueuedTimeout         = 300 * time.Second
 	reapStateVersion                   = 1
@@ -112,6 +114,14 @@ type ReapConfig struct {
 	// 远端连接改走 RemoteQueuedTimeout + adapter IO 静默判定，见 reclaimQueueTimeouts。
 	DisconnectQueued bool
 	QueuedTimeout    time.Duration
+
+	// DisconnectProbes 对“describe 探针残留”调用 /api/acp_disconnect：
+	// 连接 connected、线程已超时、adapter 与 agent 都还活着，但快照显示
+	// 从未挂会话（conversation_id 为空）且零消耗（usage.used == 0）。
+	// 这类连接不承载任何用户工作，却占着本地 agent 的唯一名额与内存；
+	// 前端下次 describe 会重建它，断开是安全的。只针对本地 agent。
+	DisconnectProbes bool
+	ProbeMinAge      time.Duration
 	// RemoteQueuedTimeout 是远端连接的排队超时阈值：只有 adapter 的 /proc io
 	// 计数在整个窗口内都没动（远端 agent 既没发输出、也没收输入），且线程年龄
 	// 也超过该值，才断开。默认 1800s，不低于 300s。
@@ -154,6 +164,7 @@ type ReapAction struct {
 // ReapReport 是一次回收的结果。命令层再补 headroom/adapter 计数。
 type ReapReport struct {
 	CodegPID         int          `json:"codeg_pid"`
+	Cgroup           string       `json:"cgroup,omitempty"` // 实际扫描的 cgroup（Docker 部署下由 codeg 进程反查得到）
 	Scanned          int          `json:"scanned"`
 	Adapters         int          `json:"adapters"`
 	Groups           int          `json:"groups"`
@@ -166,6 +177,7 @@ type ReapReport struct {
 	Zombies          int          `json:"zombies"`
 	Queued           int          `json:"queued"`
 	RemoteQueued     int          `json:"remote_queued"`
+	Probes           int          `json:"probes"`
 	Disconnected     int          `json:"disconnected"`
 	Actions          []ReapAction `json:"actions,omitempty"`
 	Warnings         []string     `json:"warnings,omitempty"`
@@ -292,6 +304,12 @@ func normalizeReapConfig(cfg ReapConfig) ReapConfig {
 	if cfg.RemoteQueuedTimeout < reapMinRemoteQueuedTimeout {
 		cfg.RemoteQueuedTimeout = reapMinRemoteQueuedTimeout
 	}
+	if cfg.ProbeMinAge <= 0 {
+		cfg.ProbeMinAge = defaultReapProbeMinAge
+	}
+	if cfg.ProbeMinAge < reapMinProbeMinAge {
+		cfg.ProbeMinAge = reapMinProbeMinAge
+	}
 	if cfg.MaxKills == 0 {
 		cfg.MaxKills = defaultReapMaxKills
 	}
@@ -320,12 +338,13 @@ func ReapCodegAdapters(cfg ReapConfig) (ReapReport, error) {
 	cfg = normalizeReapConfig(cfg)
 	rep := ReapReport{DryRun: cfg.DryRun}
 
-	procs, codegPID, codegStart, threads, err := scanReapProcs(cfg.ProcRoot, cfg.CgroupPath)
+	procs, codegPID, codegStart, threads, effCgroup, err := scanReapProcs(cfg.ProcRoot, cfg.CgroupPath)
 	if err != nil {
 		rep.Error = err.Error()
 		return rep, err
 	}
 	rep.CodegPID = codegPID
+	rep.Cgroup = effCgroup
 	rep.Scanned = len(procs)
 	if codegPID == 0 {
 		rep.Warnings = append(rep.Warnings, "codeg-server not found in cgroup; nothing to do")
@@ -351,6 +370,8 @@ func ReapCodegAdapters(cfg ReapConfig) (ReapReport, error) {
 	reclaimZombieConnections(cfg, codegPID, procs, threads, &rep)
 	// 排队超时留下的“adapter 空转”连接：僵尸回收之后再做，二者条件互斥。
 	reclaimQueueTimeouts(cfg, codegPID, procs, threads, st, &rep)
+	// describe 探针残留：adapter 与 agent 都活着，但从未挂会话、零消耗。
+	reclaimProbeLeftovers(cfg, codegPID, procs, threads, &rep)
 
 	groups := groupReapProcs(procs, codegPID, threads, cfg, ages)
 	rep.Groups = len(groups)
@@ -396,7 +417,7 @@ func ReapCodegAdapters(cfg ReapConfig) (ReapReport, error) {
 				rep.Skipped++
 				continue
 			}
-			if !reapIdentityOK(cfg.ProcRoot, cfg.CgroupPath, p) {
+			if !reapIdentityOK(cfg.ProcRoot, effCgroup, p) {
 				rep.Skipped++
 				continue
 			}
@@ -435,7 +456,7 @@ func ReapCodegAdapters(cfg ReapConfig) (ReapReport, error) {
 			time.Sleep(cfg.Grace)
 		}
 		for _, t := range terminated {
-			if !reapIdentityOK(cfg.ProcRoot, cfg.CgroupPath, t.proc) {
+			if !reapIdentityOK(cfg.ProcRoot, effCgroup, t.proc) {
 				continue
 			}
 			if err := cfg.Signaler.Kill(t.proc.PID, syscall.SIGKILL); err != nil {
@@ -504,12 +525,11 @@ func reapDisplayName(p *reapProc) string {
 	return p.Comm
 }
 
-// scanReapProcs 扫描 /proc 中属于目标 cgroup（含嵌套子 cgroup）的进程，
-// 并读取 codeg-server 的 acp-conn 线程集合。
-func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string]reapThread, error) {
+// collectReapProcs 收集属于目标 cgroup（含嵌套子 cgroup）的 /proc 进程。
+func collectReapProcs(procRoot, cgroup string) ([]reapProc, error) {
 	ents, err := os.ReadDir(procRoot)
 	if err != nil {
-		return nil, 0, 0, nil, err
+		return nil, err
 	}
 	procs := make([]reapProc, 0, len(ents))
 	for _, e := range ents {
@@ -551,28 +571,143 @@ func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string
 		p.Wrapper = p.Adapter || isReapWrapperArgv(argv)
 		procs = append(procs, p)
 	}
+	return procs, nil
+}
 
-	var codeg *reapProc
+// reapHasConnThreads 判断某个 codeg-server 进程是否持有 acp-conn 线程。
+func reapHasConnThreads(procRoot string, pid int) bool {
+	taskDir := filepath.Join(procRoot, strconv.Itoa(pid), "task")
+	ents, err := os.ReadDir(taskDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range ents {
+		raw, err := os.ReadFile(filepath.Join(taskDir, e.Name(), "comm"))
+		if err != nil {
+			continue
+		}
+		if reapThreadRe.MatchString(strings.TrimSpace(string(raw))) {
+			return true
+		}
+	}
+	return false
+}
+
+// pickReapCodeg 在已收集的进程里选 codeg-server：优先选持有 acp-conn
+// 线程的那一个。--supervise 下 supervisor 与 server 同名，supervisor
+// 没有连接线程；锚到它身上会让所有连接都被判不活跃，回收器既看不见
+// 活连接、也断不开僵尸连接。都没有线程时沿用旧偏好（PPID=1 优先，
+// 否则最老）。
+func pickReapCodeg(procRoot string, procs []reapProc) *reapProc {
+	var cands []*reapProc
 	for i := range procs {
 		p := &procs[i]
 		if p.Comm != "codeg-server" && filepath.Base(p.Argv[0]) != "codeg-server" {
 			continue
 		}
-		if codeg == nil {
-			codeg = p
+		cands = append(cands, p)
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	for _, c := range cands {
+		if reapHasConnThreads(procRoot, c.PID) {
+			return c
+		}
+	}
+	best := cands[0]
+	for _, c := range cands[1:] {
+		if best.PPID != 1 && c.PPID == 1 {
+			best = c
 			continue
 		}
-		// 优先选 cgroup 的根进程（PPID=1），否则选更老的。
-		if codeg.PPID != 1 && p.PPID == 1 {
-			codeg = p
+		if best.PPID == c.PPID && c.StartTicks < best.StartTicks {
+			best = c
+		}
+	}
+	return best
+}
+
+// findReapCodegCgroup 在配置的 cgroup 里找不到 codeg-server 时，
+// 按 comm/argv 在整个 /proc 里定位它，返回它实际所在的 cgroup。
+// 只用于确定扫描范围；杀进程的范围仍限于该 cgroup 内。
+func findReapCodegCgroup(procRoot string) (string, bool) {
+	ents, err := os.ReadDir(procRoot)
+	if err != nil {
+		return "", false
+	}
+	var best *reapProc
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
 			continue
 		}
-		if codeg.PPID == p.PPID && p.StartTicks < codeg.StartTicks {
-			codeg = p
+		comm, _ := reapCommAt(procRoot, pid)
+		if comm != "codeg-server" {
+			argv, err := reapArgvAt(procRoot, pid)
+			if err != nil || len(argv) == 0 || filepath.Base(argv[0]) != "codeg-server" {
+				continue
+			}
+		}
+		cg, err := reapCgroupPathAt(procRoot, pid)
+		if err != nil || cg == "" {
+			continue
+		}
+		ppid, _, ticks, err := reapStatAt(procRoot, pid)
+		if err != nil {
+			continue
+		}
+		cand := &reapProc{PID: pid, PPID: ppid, StartTicks: ticks, Cgroup: cg}
+		if best == nil {
+			best = cand
+			continue
+		}
+		if best.PPID != 1 && cand.PPID == 1 {
+			best = cand
+			continue
+		}
+		if best.PPID == cand.PPID && cand.StartTicks < best.StartTicks {
+			best = cand
+		}
+	}
+	if best == nil {
+		return "", false
+	}
+	return best.Cgroup, true
+}
+
+// scanReapProcs 扫描 codeg 所在 cgroup（含嵌套子 cgroup）的进程，
+// 并读取 codeg-server 的 acp-conn 线程集合。返回实际扫描的 cgroup：
+// 调用方必须用它做杀进程前的身份校验，绝不能用配置值。
+//
+// codeg 从 systemd 单元改成 Docker 部署后，配置的 cgroup
+// （system.slice/codeg.service）里再也没有 codeg-server，
+// 容器进程的 cgroup 是 docker/<id>。此时按 comm/argv 全盘找
+// codeg-server，再以它实际所在的 cgroup 为扫描范围重收；
+// 找不到才返回“not found”。实测：Docker 部署下旧逻辑每分钟
+// 空跑 4521 次、累计 0 次扫描、0 次回收。
+func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string]reapThread, string, error) {
+	procs, err := collectReapProcs(procRoot, cgroup)
+	if err != nil {
+		return nil, 0, 0, nil, strings.Trim(cgroup, "/"), err
+	}
+	codeg := pickReapCodeg(procRoot, procs)
+	if codeg == nil {
+		// Docker 部署兜底：配置的 cgroup 里没有 codeg-server 时，
+		// 按进程名全盘定位，再以它的 cgroup 重收一次。
+		if cg, ok := findReapCodegCgroup(procRoot); ok && cg != "" && cg != strings.Trim(cgroup, "/") {
+			procs, err = collectReapProcs(procRoot, cg)
+			if err != nil {
+				return nil, 0, 0, nil, strings.Trim(cgroup, "/"), err
+			}
+			codeg = pickReapCodeg(procRoot, procs)
+			if codeg != nil {
+				cgroup = cg
+			}
 		}
 	}
 	if codeg == nil {
-		return procs, 0, 0, nil, nil
+		return procs, 0, 0, nil, strings.Trim(cgroup, "/"), nil
 	}
 
 	threads := map[string]reapThread{}
@@ -580,7 +715,7 @@ func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string
 	tents, err := os.ReadDir(taskDir)
 	if err != nil {
 		// 读不到 codeg 的线程 = 无法证明谁活跃，必须 fail-closed。
-		return nil, 0, 0, nil, fmt.Errorf("read codeg threads: %w", err)
+		return nil, 0, 0, nil, strings.Trim(cgroup, "/"), fmt.Errorf("read codeg threads: %w", err)
 	}
 	for _, e := range tents {
 		raw, err := os.ReadFile(filepath.Join(taskDir, e.Name(), "comm"))
@@ -650,7 +785,7 @@ func scanReapProcs(procRoot, cgroup string) ([]reapProc, int, uint64, map[string
 		procs[i].Descendant = desc[procs[i].PID] || procs[i].Wrapper
 	}
 
-	return procs, codeg.PID, codeg.StartTicks, threads, nil
+	return procs, codeg.PID, codeg.StartTicks, threads, strings.Trim(cgroup, "/"), nil
 }
 
 func groupReapProcs(procs []reapProc, codegPID int, threads map[string]reapThread, cfg ReapConfig, ages map[int]time.Duration) []*reapGroup {
@@ -730,6 +865,115 @@ func groupReapProcs(procs []reapProc, codegPID int, threads map[string]reapThrea
 		out = append(out, g)
 	}
 	return out
+}
+
+// reclaimProbeLeftovers 回收“describe 探针残留”的本地连接。
+//
+// 复现路径（2026-11-27，本地 Pi）：codeg 0.49 个人助手初始化调
+// acp_describe_agent_options 探活，首发探针因本机内存见底排队 30s 后
+// 兜底落到本地，连接留在 connected、但 conversation_id 为空、
+// usage 为 0——它不承载任何用户工作，却占着“本地 pi 名额 1/1”与内存；
+// 此后每发 describe 都排队 30s 后 queue timeout、报 stream destroyed，
+// 形成自锁。旧的 queued 规则要求“agent 进程已退出”才断开，探针的 agent
+// 还活着，所以它永远够不着这类残留。
+//
+// 判定（只针对本地 agent）：连接 connected、线程存活超过 ProbeMinAge、
+// adapter 与 agent 都活着、快照 conversation_id 为空且 usage.used == 0。
+// 前端下次 describe 会重建探针连接，断开不丢工作；一旦挂过会话或消耗过
+// token（conversation 非空或 used > 0），一律不动。快照读失败也一律跳过。
+func reclaimProbeLeftovers(cfg ReapConfig, codegPID int, procs []reapProc, threads map[string]reapThread, rep *ReapReport) {
+	if !cfg.DisconnectProbes || codegPID <= 0 {
+		return
+	}
+	api := cfg.CodegAPI
+	if api == nil {
+		discovered, err := DiscoverCodegAPI(cfg.ProcRoot, codegPID)
+		if err != nil {
+			rep.Warnings = append(rep.Warnings, "probe: "+err.Error())
+			return
+		}
+		api = discovered
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conns, err := api.ListConnections(ctx)
+	if err != nil {
+		rep.Warnings = append(rep.Warnings, "probe: list codeg connections: "+err.Error())
+		return
+	}
+	btime, ageOK := reapBootTime(cfg.ProcRoot, cfg.Now)
+	if !ageOK {
+		rep.Warnings = append(rep.Warnings, "probe: cannot determine boot time; refusing to disconnect")
+		return
+	}
+	prefixCount := map[string]int{}
+	for _, c := range conns {
+		id := strings.ToLower(strings.TrimSpace(c.ID))
+		if reapUUIDRe.MatchString(id) {
+			prefixCount[id[:6]]++
+		}
+	}
+	for _, c := range conns {
+		id := strings.ToLower(strings.TrimSpace(c.ID))
+		if !reapUUIDRe.MatchString(id) {
+			continue
+		}
+		if reapZombieSpawningStatus[strings.ToLower(strings.TrimSpace(c.Status))] {
+			continue // 正在 spawn/握手的连接可能还没挂会话，不能判为探针残留
+		}
+		prefix := id[:6]
+		if prefixCount[prefix] != 1 {
+			continue
+		}
+		th, ok := threads[prefix]
+		if !ok || th.StartTicks == 0 {
+			continue
+		}
+		if reapConnectionIsRemote(codegPID, procs, c.AgentType, id) {
+			continue // 远端连接不占本地名额，不归这条管
+		}
+		if !reapAdapterAlive(procs, codegPID, id) {
+			continue // adapter 已死：由 reclaimZombieConnections 处理
+		}
+		age := int64(cfg.Now.Unix() - btime - int64(th.StartTicks)/reapClockTicks)
+		if age < 0 {
+			age = 0
+		}
+		if time.Duration(age)*time.Second < cfg.ProbeMinAge {
+			continue
+		}
+		snap, err := api.GetSessionSnapshot(ctx, id)
+		if err != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("probe: snapshot %s: %v", id, err))
+			continue
+		}
+		if snap == nil || snap.ConversationID != nil || snap.Usage.Used > 0 {
+			continue // 挂过会话或消耗过 token：是真实会话，不动
+		}
+		rep.Probes++
+		action := ReapAction{
+			UUID:   id,
+			TID:    th.TID,
+			Comm:   "acp-conn",
+			AgeS:   age,
+			Reason: "probe leftover: no conversation, zero usage, holding local slot",
+		}
+		// 无论是否 dry-run 都摘掉线程：断连后它不会再让该组被判 Active。
+		delete(threads, prefix)
+		if cfg.DryRun {
+			action.Signal = "DRY-RUN"
+			rep.Actions = append(rep.Actions, action)
+			continue
+		}
+		if err := api.DisconnectConnection(ctx, id); err != nil {
+			threads[prefix] = th
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("probe: disconnect %s: %v", id, err))
+			continue
+		}
+		action.Signal = "DISCONNECT"
+		rep.Actions = append(rep.Actions, action)
+		rep.Disconnected++
+	}
 }
 
 // reapAdapterAlive 判断某个连接 UUID 是否仍有存活的 adapter 进程。

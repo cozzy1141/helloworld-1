@@ -199,6 +199,11 @@ type ReapPolicy struct {
 	DisconnectQueued     *bool `json:"disconnect_queued"`
 	QueuedTimeoutS       int   `json:"queued_timeout_s"`
 	RemoteQueuedTimeoutS int   `json:"remote_queued_timeout_s"`
+
+	// describe 探针残留：连接 connected、adapter 与 agent 都活着，但从未
+	// 挂会话且零消耗，占着本地 agent 名额。ProbeMinAgeS 默认 600s（不低于 300s）。
+	DisconnectProbes *bool `json:"disconnect_probes"`
+	ProbeMinAgeS     int   `json:"probe_min_age_s"`
 }
 
 // 分流模式。
@@ -352,6 +357,8 @@ func DefaultPolicy() Policy {
 			ZombieMinAgeS:     120,
 			DisconnectQueued:  boolPtr(true),
 			QueuedTimeoutS:    600,
+			DisconnectProbes:  boolPtr(true),
+			ProbeMinAgeS:      600,
 		},
 		Routing: RoutingPolicy{
 			Mode:           RoutingModePriority,
@@ -582,6 +589,12 @@ func (p *Policy) normalize() {
 	}
 	if p.Reap.QueuedTimeoutS < 120 {
 		p.Reap.QueuedTimeoutS = 600
+	}
+	if p.Reap.DisconnectProbes == nil {
+		p.Reap.DisconnectProbes = boolPtr(true)
+	}
+	if p.Reap.ProbeMinAgeS < 300 {
+		p.Reap.ProbeMinAgeS = 600
 	}
 	// routing：非法值回落默认值（不要静默吞掉——这里是显式纠正，
 	// 调用方读回文件时能看到纠正后的值）。

@@ -115,6 +115,8 @@ type reapOptions struct {
 	zombieMinAge        time.Duration
 	noDisconnectQueued  bool
 	queuedMinAge        time.Duration
+	noDisconnectProbes  bool
+	probeMinAge         time.Duration
 	remoteQueuedMinAge  time.Duration
 	statePath           string
 	logPath             string
@@ -144,6 +146,8 @@ func parseReapFlags(args []string, policy sched.Policy, cfgPath string) reapOpti
 	zombieMinAge := fs.Duration("zombie-min-age", time.Duration(policy.Reap.ZombieMinAgeS)*time.Second, "僵尸 acp-conn 的判定阈值（不低于 60s）")
 	noDisconnectQueued := fs.Bool("no-disconnect-queued", false, "不断开“adapter 空转（agent 已退出）”的排队超时连接")
 	queuedMinAge := fs.Duration("queued-min-age", time.Duration(policy.Reap.QueuedTimeoutS)*time.Second, "排队超时连接的判定阈值（不低于 120s）")
+	noDisconnectProbes := fs.Bool("no-disconnect-probes", false, "不断开“无会话、零消耗”的 describe 探针残留连接")
+	probeMinAge := fs.Duration("probe-min-age", time.Duration(policy.Reap.ProbeMinAgeS)*time.Second, "探针残留连接的判定阈值（不低于 300s）")
 	remoteQueuedMinAge := fs.Duration("remote-queued-min-age", time.Duration(policy.Reap.RemoteQueuedTimeoutS)*time.Second, "远端连接 adapter IO 静默的判定阈值（不低于 300s）")
 	statePath := fs.String("state", "", "状态文件（默认 ~/.local/state/bridge/reap-state.json）")
 	logPath := fs.String("log", envOr("BRIDGE_REAP_LOG", sched.DefaultReapLogPath()), "审计日志路径")
@@ -165,6 +169,7 @@ func parseReapFlags(args []string, policy sched.Policy, cfgPath string) reapOpti
 		grace: *grace, maxKills: *maxKills,
 		noDisconnectZombies: *noDisconnectZombies, zombieMinAge: *zombieMinAge,
 		noDisconnectQueued: *noDisconnectQueued, queuedMinAge: *queuedMinAge,
+		noDisconnectProbes: *noDisconnectProbes, probeMinAge: *probeMinAge,
 		remoteQueuedMinAge: *remoteQueuedMinAge, statePath: *statePath,
 		logPath: *logPath, logMax: *logMax, disabledFile: *disabledFile,
 		quiet: *quiet, jsonOut: *jsonOut, watch: *watch, interval: *interval,
@@ -198,6 +203,13 @@ func (o *reapOptions) clampThresholds(policy sched.Policy) {
 	if o.remoteQueuedMinAge < 300*time.Second && !o.allowShort {
 		fmt.Fprintf(os.Stderr, "sched reap: remote-queued-min-age %s 低于安全下限，已提升到 300s\n", o.remoteQueuedMinAge.String())
 		o.remoteQueuedMinAge = 300 * time.Second
+	}
+	if o.probeMinAge <= 0 {
+		o.probeMinAge = time.Duration(policy.Reap.ProbeMinAgeS) * time.Second
+	}
+	if o.probeMinAge < 300*time.Second && !o.allowShort {
+		fmt.Fprintf(os.Stderr, "sched reap: probe-min-age %s 低于安全下限，已提升到 300s\n", o.probeMinAge.String())
+		o.probeMinAge = 300 * time.Second
 	}
 	if o.scope != sched.ReapScopeTree {
 		o.scope = sched.ReapScopeWrapper
@@ -247,6 +259,8 @@ func newReapRunner(o reapOptions, policy sched.Policy) *reapRunner {
 		ZombieMinAge:        o.zombieMinAge,
 		DisconnectQueued:    !o.noDisconnectQueued && reapBoolOr(policy.Reap.DisconnectQueued, true),
 		QueuedTimeout:       o.queuedMinAge,
+		DisconnectProbes:    !o.noDisconnectProbes && reapBoolOr(policy.Reap.DisconnectProbes, true),
+		ProbeMinAge:         o.probeMinAge,
 		RemoteQueuedTimeout: o.remoteQueuedMinAge,
 	}
 	return r
