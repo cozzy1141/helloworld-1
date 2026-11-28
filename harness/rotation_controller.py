@@ -99,6 +99,8 @@ MAX_ALERTS = 20
 #: rotation.json 的 action_history 环形缓冲长度：last_plan 只活一个 tick，
 #: 动作历史是事后复盘“谁在什么时候停了哪个租约”的唯一持久记录。
 MAX_ACTION_HISTORY = 50
+#: rotation.json 里 rescue_outcomes 保留的最近条数（按 at 排序）。
+MAX_RESCUE_OUTCOMES = 20
 
 _LEASE_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 
@@ -331,6 +333,25 @@ def _account_field(acc: Any, name: str, default: Any = None) -> Any:
     return getattr(acc, name, default)
 
 
+def _derive_rescue_outcome(summary: dict[str, Any]) -> str:
+    """抢救 summary → outcome：全部 ok → ``ok``；任一失败/跳过且任一成功 →
+    ``partial``；全部失败 → ``failed``。
+
+    ``pi_sessions_ok`` 缺键时（旧版 summary）只按工作区算，不把未知当失败。
+    """
+    pi_ok = summary.get("pi_sessions_ok") is True
+    pi_bad = summary.get("pi_sessions_ok") is False
+    ws_ok = bool(summary.get("ok"))
+    ws_bad = bool(summary.get("failed")) or bool(summary.get("skipped"))
+    any_ok = pi_ok or ws_ok
+    any_bad = pi_bad or ws_bad
+    if any_ok and not any_bad:
+        return "ok"
+    if any_ok and any_bad:
+        return "partial"
+    return "failed"
+
+
 class RotationController:
     """每 tick 调 rotation.plan() 并执行 Action 的控制器。"""
 
@@ -393,6 +414,8 @@ class RotationController:
         self._action_history: list[dict[str, Any]] = []
         #: 已抢救过的租约 id（兜底与前 Stop 共用；持久化到状态文件）。
         self._rescued_leases: set[str] = set()
+        #: 每租约最近一次抢救的 outcome（与 rescued_leases 并列，随状态文件持久化）。
+        self._rescue_outcomes: dict[str, dict[str, Any]] = {}
         #: pool 连续计数（进程内状态；重启后重新累计，宁可晚扩容也不误判）。
         self._pool_hot_ticks: dict[str, int] = {}
         self._pool_reject_ticks: dict[str, int] = {}
@@ -440,6 +463,11 @@ class RotationController:
         rescued = doc.get("rescued_leases") or []
         if isinstance(rescued, list):
             self._rescued_leases = {str(x) for x in rescued if isinstance(x, str)}
+        outcomes = doc.get("rescue_outcomes") or {}
+        if isinstance(outcomes, dict):
+            kept = {str(k): v for k, v in outcomes.items() if isinstance(v, dict)}
+            ordered = sorted(kept.items(), key=lambda kv: float(kv[1].get("at") or 0))
+            self._rescue_outcomes = dict(ordered[-MAX_RESCUE_OUTCOMES:])
 
     def _load_proxy_targets(self, doc: dict[str, Any]) -> None:
         """从 control/state 的 proxy 段恢复 targets/weights/mode（v1 兼容）。"""
@@ -1192,7 +1220,7 @@ class RotationController:
     def _rescue_lease(
         self, lease_id: str, before: dict[str, rot.LeaseView], *, trigger: str
     ) -> None:
-        """best-effort 抢救租约工作区；失败只记日志，绝不阻塞调用方。
+        """best-effort 抢救租约工作区与 Pi 会话文件；失败只记日志，绝不阻塞调用方。
 
         ``trigger=stop`` 是原有 StopLease 前抢救，``trigger=fallback`` 是临期
         且后继无望时的兜底。两者共用 ``_rescued_leases``（持久化到状态文件）
@@ -1201,6 +1229,10 @@ class RotationController:
         ``pre_stop_rescue`` 自身也应内部容错，这里再包一层：异常、超时、
         提供方缺失都只记救援日志/告警，随后照常 Stop 或进入下一轮 tick。
         数据源键取 ``before`` 里的租约名（backend 名，如 ``colab-c``）。
+
+        每次执行（或明确跳过）都记一条 outcome 到 ``_rescue_outcomes``（随
+        ``_write_state`` 持久化到 rotation.json），并写一条 ``rescue_outcome``
+        结构化事件进 rotation.jsonl。已抢救过的租约直接返回，不覆盖首次记录。
         """
         if lease_id in self._rescued_leases:
             logger.info(
@@ -1211,8 +1243,15 @@ class RotationController:
         self._rescued_leases.add(lease_id)
         view = before.get(lease_id)
         backend = view.name if view is not None else ""
+        now = self.now()
         if not backend:
             logger.info("rescue_skip lease_id=%s trigger=%s reason=no-backend", lease_id, trigger)
+            self._record_rescue_outcome(
+                lease_id,
+                self._rescue_outcome_entry(
+                    trigger=trigger, at=now, outcome="skipped", reason="no-backend"
+                ),
+            )
             return
         if self._pre_stop_rescue is None:
             logger.info(
@@ -1221,17 +1260,95 @@ class RotationController:
                 backend,
                 trigger,
             )
+            self._record_rescue_outcome(
+                lease_id,
+                self._rescue_outcome_entry(
+                    trigger=trigger, at=now, outcome="skipped", reason="no-rescue-provider"
+                ),
+            )
             return
         try:
             # legacy 租约名（如 colab）靠 view.account 解析到 relay 端口；
             # 抢救内部做解析，控制器只透传（account 为空时传 ""，不猜）。
-            self._pre_stop_rescue(lease_id, backend, view.account or "")
+            summary = self._pre_stop_rescue(lease_id, backend, view.account or "")
         except Exception as exc:  # noqa: BLE001 — 抢救失败绝不能阻塞轮转/Stop
             self._record_alert(
                 "rescue_failed",
                 f"{trigger} 抢救失败（不阻塞轮转）：lease_id={lease_id} "
                 f"backend={backend} {type(exc).__name__}: {exc}",
             )
+            self._record_rescue_outcome(
+                lease_id,
+                self._rescue_outcome_entry(
+                    trigger=trigger, at=now, outcome="failed", reason=type(exc).__name__
+                ),
+            )
+            return
+        if summary is None:
+            logger.info(
+                "rescue_skip lease_id=%s backend=%s trigger=%s reason=rescue-returned-none",
+                lease_id,
+                backend,
+                trigger,
+            )
+            self._record_rescue_outcome(
+                lease_id,
+                self._rescue_outcome_entry(
+                    trigger=trigger, at=now, outcome="skipped", reason="rescue returned None"
+                ),
+            )
+            return
+        outcome = _derive_rescue_outcome(summary)
+        entry = self._rescue_outcome_entry(
+            trigger=trigger, at=now, outcome=outcome, reason=None, summary=summary
+        )
+        self._record_rescue_outcome(lease_id, entry)
+        logger.info(
+            "rescue_outcome lease_id=%s trigger=%s outcome=%s dest=%s "
+            "pi_sessions_files=%s workspaces_ok=%s workspaces_failed=%s",
+            lease_id,
+            trigger,
+            outcome,
+            entry["dest"],
+            entry["pi_sessions_files"],
+            ",".join(entry["workspaces_ok"]),
+            ",".join(entry["workspaces_failed"]),
+            extra=logging_setup.make_extra(event="rescue_outcome", lease_id=lease_id, **entry),
+        )
+
+    @staticmethod
+    def _rescue_outcome_entry(
+        *,
+        trigger: str,
+        at: float,
+        outcome: str,
+        reason: str | None,
+        summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """拼一条 rescue_outcomes 记录（见设计 §3.5 的 JSON 结构）。"""
+        summary = summary or {}
+        return {
+            "trigger": trigger,
+            "at": float(at),
+            "dest": str(summary.get("dest") or ""),
+            "outcome": outcome,
+            "reason": reason,
+            "pi_sessions_files": int(summary.get("pi_sessions_files") or 0),
+            "pi_sessions_bytes": int(summary.get("pi_sessions_bytes") or 0),
+            "workspaces_ok": [str(x) for x in (summary.get("ok") or [])],
+            "workspaces_failed": [str(x) for x in (summary.get("failed") or [])],
+            "workspaces_skipped": [str(x) for x in (summary.get("skipped") or [])],
+            "cwd_source": str(summary.get("cwd_source") or ""),
+        }
+
+    def _record_rescue_outcome(self, lease_id: str, entry: dict[str, Any]) -> None:
+        """记一条抢救 outcome；状态文件里只保留最近 20 条（按 at 排序）。"""
+        self._rescue_outcomes[str(lease_id)] = entry
+        if len(self._rescue_outcomes) > MAX_RESCUE_OUTCOMES:
+            ordered = sorted(
+                self._rescue_outcomes.items(), key=lambda kv: float(kv[1].get("at") or 0)
+            )
+            self._rescue_outcomes = dict(ordered[-MAX_RESCUE_OUTCOMES:])
 
     def _apply_managed_flag(self) -> None:
         """enabled 时让 LeaseManager 停掉旧 maybe_rotate；关闭时恢复回退路径。"""
@@ -1297,6 +1414,7 @@ class RotationController:
             },
             "settled_leases": sorted(self._settled),
             "rescued_leases": sorted(self._rescued_leases),
+            "rescue_outcomes": dict(self._rescue_outcomes),
             "proxy_generation": self._proxy_generation,
         }
         self._state = doc
@@ -1342,6 +1460,7 @@ class RotationController:
             "usage_detail": {},
             "settled_leases": sorted(self._settled),
             "rescued_leases": sorted(self._rescued_leases),
+            "rescue_outcomes": dict(self._rescue_outcomes),
             "proxy_generation": self._proxy_generation,
         }
 
