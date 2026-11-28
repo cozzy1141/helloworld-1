@@ -2,7 +2,7 @@
 # 分发端健康检查：每个注册端口的 /v1/health 都能响应才算健康（空载也是 200）。
 #
 # 单 group 部署沿用 RELAY_LISTEN；合并后的多 group 部署用逗号分隔的
-# RELAY_HEALTH_PORTS（例如 18880,18881）。任何一个端口不通即判不健康，
+# RELAY_HEALTH_PORTS（例如 18881；恢复 agent.json 时为 18880,18881）。任何一个端口不通即判不健康，
 # 避免“主 group 活着、colab group 悄悄没起来”被误报为正常。
 set -eu
 ports="${RELAY_HEALTH_PORTS:-}"

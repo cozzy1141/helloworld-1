@@ -282,6 +282,37 @@ func (r *Registry) Filter(backend, runtime string) []Record {
 	return out
 }
 
+// Decide 是 Policy 与记录 allow-list 的单一决策函数：一次调用内同时执行
+// 记录存在性、记录的 backend/runtime allow-list、Policy.Allow 的全部判定，
+// 调用方不再需要先调 Filter 再调 Allow（两者分开调可能得出不一致的结论）。
+//
+// 判定顺序：记录存在 → 记录 backend 范围 → 记录 runtime 范围 →
+// Policy.Allow（端点存在 → 宿主专属 → 端点 backend/runtime 范围 → 工具白名单）。
+// 两边任一更严即拒绝。允许时返回 (true, nil)；拒绝时返回 (false, *DeniedError)。
+// pol 或 r 为 nil 时返回 plain error（调用方必须给策略与注册表）。
+func (r *Registry) Decide(pol *Policy, endpoint, backend, runtime, serverID, toolName string) (bool, error) {
+	if r == nil {
+		return false, errors.New("mcpregistry: Decide on nil Registry")
+	}
+	if pol == nil {
+		return false, errors.New("mcpregistry: Decide requires a Policy")
+	}
+	denied := func(reason DenyReason) (bool, error) {
+		return false, &DeniedError{Endpoint: endpoint, Backend: backend, Runtime: runtime, ToolName: toolName, Reason: reason}
+	}
+	rec, ok := r.Get(serverID, toolName)
+	if !ok {
+		return denied(ReasonUnknownTool)
+	}
+	if len(rec.BackendAllowList) > 0 && !containsString(rec.BackendAllowList, backend) {
+		return denied(ReasonBackendNotAllowed)
+	}
+	if len(rec.RuntimeAllowList) > 0 && !containsString(rec.RuntimeAllowList, runtime) {
+		return denied(ReasonRuntimeNotAllowed)
+	}
+	return pol.Allow(endpoint, backend, runtime, toolName)
+}
+
 // List 返回全部记录，按 (serverId, toolName) 排序。
 func (r *Registry) List() []Record {
 	r.mu.RLock()
@@ -313,14 +344,26 @@ func (r *Registry) snapshotLocked() []Record {
 
 // CompareVersions 比较两个版本号，返回 -1/0/1。
 //
-// 若两侧都是点分纯数字（如 "1"、"1.10.2"），按数字逐段比较，
-// 缺段视为 0，然后段数少者更小（"1" < "1.0"）。否则按字符串字典序比较。
+// 优先级：
+//  1. 两侧都能解析为 semver（X.Y.Z[-prerelease][+build]，X/Y/Z 为数字，
+//     可带前导 v）时按 semver 2.0 比较：核心逐段数值比；正式版高于任一
+//     预发布版；预发布标识符按点切分，纯数字按数值比、字母数字按 ASCII 比、
+//     纯数字小于字母数字、前缀相等时标识符少者更小；+build 元数据忽略。
+//  2. 否则沿用旧规则：两侧都是点分纯数字（如 "1"、"1.10.2"）时按数字逐段
+//     比较，缺段视为 0，然后段数少者更小（"1" < "1.0"）；否则按字符串
+//     字典序比较。
+//
 // 该规则完全确定，不依赖外部 semver 库。
 func CompareVersions(a, b string) int {
 	a = strings.TrimSpace(a)
 	b = strings.TrimSpace(b)
 	if a == b {
 		return 0
+	}
+	if va, ok := parseSemver(a); ok {
+		if vb, ok := parseSemver(b); ok {
+			return compareSemver(va, vb)
+		}
 	}
 	as := strings.Split(a, ".")
 	bs := strings.Split(b, ".")
@@ -353,6 +396,167 @@ func CompareVersions(a, b string) int {
 		return strings.Compare(a, b)
 	}
 	return strings.Compare(a, b)
+}
+
+// semverVersion 是解析后的 semver（不含 build 元数据；解析时已丢弃）。
+type semverVersion struct {
+	major, minor, patch uint64
+	pre                 []string // nil 表示正式版
+}
+
+// parseSemver 解析 X.Y.Z[-prerelease][+build]，可带前导 v。
+// 数字段接受前导零（宽松处理，只影响比较、不做规范化校验）；
+// 空标识符、空预发布/构建段均视为非法。
+func parseSemver(v string) (semverVersion, bool) {
+	var out semverVersion
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+	if i := strings.IndexByte(v, '+'); i >= 0 {
+		if !validSemverIdentifiers(v[i+1:]) {
+			return out, false
+		}
+		v = v[:i]
+	}
+	core := v
+	pre := ""
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		core, pre = v[:i], v[i+1:]
+		if !validSemverIdentifiers(pre) {
+			return out, false
+		}
+	}
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return out, false
+	}
+	nums := make([]uint64, 3)
+	for i, p := range parts {
+		if !isDigits(p) {
+			return out, false
+		}
+		n, err := strconv.ParseUint(p, 10, 64)
+		if err != nil {
+			return out, false
+		}
+		nums[i] = n
+	}
+	out.major, out.minor, out.patch = nums[0], nums[1], nums[2]
+	if pre != "" {
+		out.pre = strings.Split(pre, ".")
+	}
+	return out, true
+}
+
+// validSemverIdentifiers 校验点分标识符串：每段非空、只含 [0-9A-Za-z-]。
+func validSemverIdentifiers(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, id := range strings.Split(s, ".") {
+		if id == "" {
+			return false
+		}
+		for i := 0; i < len(id); i++ {
+			c := id[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareSemver(a, b semverVersion) int {
+	if a.major != b.major {
+		return cmpUint64(a.major, b.major)
+	}
+	if a.minor != b.minor {
+		return cmpUint64(a.minor, b.minor)
+	}
+	if a.patch != b.patch {
+		return cmpUint64(a.patch, b.patch)
+	}
+	// 预发布：无预发布（正式版）高于有预发布。
+	if len(a.pre) == 0 && len(b.pre) == 0 {
+		return 0
+	}
+	if len(a.pre) == 0 {
+		return 1
+	}
+	if len(b.pre) == 0 {
+		return -1
+	}
+	for i := 0; i < len(a.pre) && i < len(b.pre); i++ {
+		if c := comparePrereleaseIdent(a.pre[i], b.pre[i]); c != 0 {
+			return c
+		}
+	}
+	switch {
+	case len(a.pre) < len(b.pre):
+		return -1
+	case len(a.pre) > len(b.pre):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func comparePrereleaseIdent(a, b string) int {
+	aNum := isDigits(a)
+	bNum := isDigits(b)
+	switch {
+	case aNum && bNum:
+		av, aerr := strconv.ParseUint(a, 10, 64)
+		bv, berr := strconv.ParseUint(b, 10, 64)
+		if aerr != nil || berr != nil {
+			// 极长数字标识符：先比位数再比字典序，与数值序一致。
+			if len(a) != len(b) {
+				return cmpInt(len(a), len(b))
+			}
+			return strings.Compare(a, b)
+		}
+		return cmpUint64(av, bv)
+	case aNum:
+		return -1 // 纯数字标识符小于字母数字标识符。
+	case bNum:
+		return 1
+	default:
+		return strings.Compare(a, b)
+	}
+}
+
+func cmpUint64(a, b uint64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func cmpInt(a, b int) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func allNumericParts(parts []string) bool {

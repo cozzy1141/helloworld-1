@@ -162,6 +162,8 @@ const skillContentDomain = "bridge-skill-content-v1\n"
 //
 // 只认“直接子目录 + SKILL.md”这一形状：skill 的安装单元是目录，frontmatter
 // 的 name 只用于展示，逻辑路径一律用目录名（安装到远端靠目录名）。
+// 指向目录的符号链接同样认（codeg 把 skill 存在 ~/.codeg/skills 再软链进
+// Pi/Claude 全局目录）；hash 时先解析到真实目录。
 func Scan(roots []Root) (*Registry, error) {
 	reg := &Registry{}
 	seen := make(map[string]struct{})
@@ -182,10 +184,13 @@ func Scan(roots []Root) (*Registry, error) {
 		}
 		reg.ScannedRoots = append(reg.ScannedRoots, root.Dir)
 		for _, e := range entries {
-			if !e.IsDir() {
+			dir := filepath.Join(root.Dir, e.Name())
+			// 跟随符号链接：e.IsDir() 不跟链接（DirEntry 只看链接本身），
+			// 必须用 os.Stat 判断，否则 ~/.codeg/skills 软链进来的 skill
+			// 会被漏扫（2026-11-28 实测：4 个链接 skill 全部隐身）。
+			if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 				continue
 			}
-			dir := filepath.Join(root.Dir, e.Name())
 			if _, err := os.Stat(filepath.Join(dir, "SKILL.md")); err != nil {
 				continue
 			}
@@ -381,7 +386,13 @@ func scanSkill(dir string, source SourceType) (*Skill, error) {
 	}
 
 	prefix := source.InstallPrefix()
-	files, contentHash, err := hashSkillDir(dir, prefix, dirName)
+	// filepath.Walk 不跟随根目录的符号链接：先解析到真实目录再算 hash，
+	// 否则链接 skill 的文件列表为空、ContentHash 是空内容 hash，重装时推空目录。
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, fmt.Errorf("skills: 解析 %s: %w", dir, err)
+	}
+	files, contentHash, err := hashSkillDir(realDir, prefix, dirName)
 	if err != nil {
 		return nil, err
 	}

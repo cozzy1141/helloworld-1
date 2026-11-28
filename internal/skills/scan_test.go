@@ -281,3 +281,50 @@ func TestContentHashChangeDetected(t *testing.T) {
 		t.Fatalf("删除 skill 的 diff = %+v", diff)
 	}
 }
+
+// TestScanFollowsSymlinkedSkillDirs：codeg 把 skill 存在 ~/.codeg/skills，
+// 再软链进 Pi/Claude 全局目录。Scan 必须跟随链接，否则链接 skill 在注册表、
+// 重装 manifest 里全部隐身（2026-11-28 实测：4 个链接 skill 被漏扫）。
+func TestScanFollowsSymlinkedSkillDirs(t *testing.T) {
+	home := t.TempDir()
+	store := filepath.Join(home, ".codeg", "skills")
+	piGlobal := filepath.Join(home, ".pi", "agent", "skills")
+
+	writeSkill(t, piGlobal, "real-one", "# Real One\n\nBody.\n")
+	writeSkill(t, store, "linked-one", "# Linked One\n\nBody.\n")
+	writeFile(t, filepath.Join(store, "linked-one", "extra.md"), "extra\n")
+	if err := os.Symlink(filepath.Join(store, "linked-one"), filepath.Join(piGlobal, "linked-one")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	// 坏链接（指向不存在的目录）：静默跳过，不让 Scan 报错。
+	if err := os.Symlink(filepath.Join(store, "no-such"), filepath.Join(piGlobal, "broken-link")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	reg, err := Scan([]Root{{Dir: piGlobal, Source: SourceGlobalPi}})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(reg.Skills) != 2 {
+		t.Fatalf("skill 数 = %d，想要 2：%v", len(reg.Skills), skillIDs(reg))
+	}
+	linked := findSkill(t, reg, "linked-one")
+	if len(linked.Files) != 2 {
+		t.Fatalf("linked-one 文件数 = %d，想要 2（SKILL.md + extra.md）：%v", len(linked.Files), linked.Files)
+	}
+	if linked.Dir != filepath.Join(piGlobal, "linked-one") {
+		t.Fatalf("linked-one Dir = %q，想要链接路径本身（安装落点是链接位置）", linked.Dir)
+	}
+
+	// 链接 skill 的 hash 必须与同内容真实目录一致（不是空内容 hash）。
+	piGlobal2 := filepath.Join(home, ".pi2", "skills")
+	writeSkill(t, piGlobal2, "linked-one", "# Linked One\n\nBody.\n")
+	writeFile(t, filepath.Join(piGlobal2, "linked-one", "extra.md"), "extra\n")
+	reg2, err := Scan([]Root{{Dir: piGlobal2, Source: SourceGlobalPi}})
+	if err != nil {
+		t.Fatalf("Scan2: %v", err)
+	}
+	if got := findSkill(t, reg2, "linked-one").ContentHash; got != linked.ContentHash {
+		t.Fatalf("链接 skill hash %q 与同内容真实目录 %q 不一致", linked.ContentHash, got)
+	}
+}
