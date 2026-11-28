@@ -144,13 +144,20 @@ func (s *ColabRuntimeState) reload() {
 	if s.LeasePath != "" {
 		var f colabLeaseFile
 		if readJSON(s.LeasePath, &f) == nil {
-			// 同一后端可能保留多条历史租约：取最新的一条。
+			// 同一后端可能保留多条历史租约：可用的记录优先，其次才比新旧。
+			// stale lost/stopped/过期记录即使 Updated 更新，也不能盖掉有效租约。
+			now := time.Now()
 			for _, l := range f.Leases {
 				if l.Backend == "" {
 					continue
 				}
 				if old, ok := s.Leases[l.Backend]; ok {
-					if leaseVersion(l) <= leaseVersion(old) {
+					newOK, oldOK := rotationUsable(l, now), rotationUsable(old, now)
+					if newOK != oldOK {
+						if !newOK {
+							continue
+						}
+					} else if leaseVersion(l) <= leaseVersion(old) {
 						continue
 					}
 				}
@@ -188,8 +195,18 @@ func leaseVersion(l ColabLease) int64 {
 	return 0
 }
 
-// LeaseFor 返回某个后端的租约。先按后端名匹配；没有时再按执行端自报的
-// runtime id 匹配（admin 的 --lease-name 与 backends.json 的 name 不一致时）。
+// rotationUsable 判断一条租约能否作为 rotation active/warm 候选：
+// status=active、未 degraded、未排空、未过期。stale 的 lost/stopped/过期
+// 记录即使 Updated 更新，也不能顶掉健康的 rotation active。
+func rotationUsable(l ColabLease, now time.Time) bool {
+	if !strings.EqualFold(strings.TrimSpace(l.Status), "active") || l.Degraded || l.Draining {
+		return false
+	}
+	return l.ExpiresAt <= 0 || l.ExpiresAt > now.Unix()
+}
+
+// LeaseFor 返回某个后端的租约。runtime id 明确指向某条记录时以它为准；
+// 否则按后端名匹配，但 stale lost/过期记录不能顶掉 rotation active。
 //
 // 如果 admin 文件里的租约 id 与执行端自报的 id 不一致，说明文件还没追上
 // 执行端（例如新建租约的发布延迟，或旧文件残留）：此时以**执行端自报**为准，
@@ -199,20 +216,31 @@ func (s *ColabRuntimeState) LeaseFor(backend, runtimeID string) (ColabLease, boo
 	if s == nil {
 		return ColabLease{}, false
 	}
-	if l, ok := s.Leases[backend]; ok {
-		if runtimeID == "" || l.ID == "" || l.ID == runtimeID {
-			return l, true
+	now := time.Now()
+	// runtime id 是租约身份：即使它指向 lost/stopped，也要如实返回，
+	// 不能把真正失效的租约洗白成健康的 rotation active。
+	if runtimeID != "" {
+		for _, l := range s.Leases {
+			if l.ID == runtimeID {
+				return l, true
+			}
 		}
 	}
-	if runtimeID == "" {
-		return ColabLease{}, false
+	byName := func() (ColabLease, bool) {
+		l, ok := s.Leases[backend]
+		return l, ok && (runtimeID == "" || l.ID == "" || l.ID == runtimeID)
 	}
-	for _, l := range s.Leases {
-		if l.ID == runtimeID {
-			return l, true
-		}
+	if l, ok := byName(); ok && rotationUsable(l, now) {
+		return l, true
 	}
-	return ColabLease{}, false
+	// sched why / sched colab 的统一口径：没有可靠 runtime id 时，
+	// 以 rotation active 为准，不能让 backend="colab" 的 stale 记录报 lease lost。
+	if rot := s.RotationView(now, 0); rot.Active != nil {
+		return *rot.Active, true
+	}
+	// 没有任何可用的 active 时退回按后端名找到的记录：宁可如实报失效，
+	// 也不要拿 self-report 的 active 蒙混过关。
+	return byName()
 }
 
 // ColabAdmission 是 Colab 候选的准入结论。Reason 同时用于日志/面板。
@@ -621,6 +649,10 @@ func (s *ColabRuntimeState) RotationView(now time.Time, leadS int) ColabRotation
 	var activeCands, warmCands []ColabLease
 	for _, l := range leases {
 		// 只认轮转角色 active/warm；pool 是扩容角色，绝不能被当成 active/warm。
+		// lost/stopped/过期/排空记录即使 Updated 更新也不参与选取。
+		if !rotationUsable(l, now) {
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(l.Role)) {
 		case "warm":
 			warmCands = append(warmCands, l)
@@ -631,8 +663,7 @@ func (s *ColabRuntimeState) RotationView(now time.Time, leadS int) ColabRotation
 	// role 为空的旧文件：backend="colab" 且 active 的那条就是 active。
 	if len(activeCands) == 0 {
 		for _, l := range leases {
-			if l.Role == "" && l.Backend == "colab" &&
-				strings.EqualFold(strings.TrimSpace(l.Status), "active") {
+			if l.Role == "" && l.Backend == "colab" && rotationUsable(l, now) {
 				activeCands = append(activeCands, l)
 			}
 		}
@@ -642,8 +673,7 @@ func (s *ColabRuntimeState) RotationView(now time.Time, leadS int) ColabRotation
 	// 轮转，绝不能被当成 active（warm 同理，warm 只能按 role 认）。
 	if len(activeCands) == 0 {
 		for _, l := range leases {
-			if l.Role == "" &&
-				strings.EqualFold(strings.TrimSpace(l.Status), "active") {
+			if l.Role == "" && rotationUsable(l, now) {
 				activeCands = append(activeCands, l)
 			}
 		}
