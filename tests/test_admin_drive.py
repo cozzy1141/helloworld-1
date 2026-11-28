@@ -507,6 +507,48 @@ class AdminDriveTest(unittest.TestCase):
         self.assertEqual(by_slug["backup2"]["quota"]["total"], 15 * 1024**3)
         self.assertIsNone(by_slug["cozzy1147"]["quota"])
 
+    def test_status_refreshes_expired_token_for_account_with_email(self):
+        # 回归：邮箱已知的账号 token 过期后，status 也要顺手换票，否则 vault 里的
+        # expiry 永远停在 1 小时前，UI 会一直显示“token 已过期”。
+        self._seed_account(
+            "cozzy1147",
+            "cozzy1147@gmail.com",
+            access="stale",
+            expiry="2000-01-01T00:00:00.000000Z",
+        )
+        refreshed: list[str] = []
+
+        def refresh(payload):
+            refreshed.append(payload["refresh_token"])
+            return {"access_token": "fresh", "expiry": "2030-01-01T00:00:00.000000Z"}
+
+        self.app._drive_refresh_fn = refresh
+        self.login()
+        _, data = self.req("GET", "/api/drive/status")
+        self.assertEqual(refreshed, ["ref-cozzy1147"])
+        self.assertFalse(data["accounts"][0]["token_expired"])
+        self.assertFalse(data["token_expired"])
+        payload = vault_backup.get_drive_oauth(self.vault, "cozzy1147")
+        self.assertEqual(payload["access_token"], "fresh")
+        self.assertEqual(payload["expiry"], "2030-01-01T00:00:00.000000Z")
+        # 换票成功后 expiry 变新，第二次 status 不应再调 refresh。
+        _, data2 = self.req("GET", "/api/drive/status")
+        self.assertEqual(refreshed, ["ref-cozzy1147"])
+        self.assertFalse(data2["accounts"][0]["token_expired"])
+
+    def test_status_keeps_expired_when_refresh_fails(self):
+        self._seed_account(
+            "cozzy1147",
+            "cozzy1147@gmail.com",
+            access="stale",
+            expiry="2000-01-01T00:00:00.000000Z",
+        )
+        self.app._drive_refresh_fn = lambda payload: {}
+        self.login()
+        _, data = self.req("GET", "/api/drive/status")
+        self.assertTrue(data["accounts"][0]["token_expired"])
+        self.assertTrue(data["token_expired"])
+
     def test_delete_account_endpoint(self):
         self._seed_account("a", "a@example.com")
         self._seed_account("b", "b@example.com", access="b")

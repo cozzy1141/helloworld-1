@@ -1040,22 +1040,34 @@ class App:
             return None, _scrub(str(exc)[:300])
 
     def _drive_complete_emails(self, accounts: list[dict[str, Any]]) -> None:
-        """遗留账号缺邮箱时，用已存凭证（必要时 refresh）调 userinfo 补全并写回 vault。
+        """遗留账号缺邮箱时，用已存凭证（必要时 refresh）调 userinfo 补全并写回 vault；
+        已有邮箱但 access_token 过期的账号，在 status 里顺手换票（有 refresh_token
+        才换）——否则 vault 里的 expiry 永远停在 1 小时前，UI 会一直显示“token 已过期”。
 
-        失败静默跳过，不影响 status 返回；每个账号按 `drive_email_ttl_s` 节流，避免
-        每次加载都打 Google。补全成功后邮箱进 payload+meta，后续加载不再联网。
+        失败静默跳过，不影响 status 返回；邮箱补全按 `drive_email_ttl_s` 节流，
+        换票失败按 10 分钟节流，避免每次加载都打 Google。补全成功后邮箱进
+        payload+meta，后续加载不再联网。
         """
         cache = self._drive_cache()
         now = time.time()
         dirty = False
         for entry in accounts:
-            if entry.get("email") or not entry.get("has_oauth"):
+            if not entry.get("has_oauth"):
                 continue
             slug = entry["slug"]
             name = vault_backup.DRIVE_ACCOUNT_PREFIX + slug
             record = cache["accounts"].setdefault(slug, {})
             last = float(record.get("email_checked_at") or 0)
-            if now - last < self.drive_email_ttl_s:
+            expired = self._token_expired(str(entry.get("token_expiry") or ""))
+            if entry.get("email"):
+                # 邮箱已有：只负责换票。token 没过期直接跳过；过期且 10 分钟内
+                # 刚换失败过也跳过，避免每次加载都撞一次 Google。
+                if not expired:
+                    continue
+                tried = float(record.get("token_refresh_tried_at") or 0)
+                if now - tried < 600:
+                    continue
+            elif now - last < self.drive_email_ttl_s:
                 continue
             try:
                 payload = vault_backup.get_drive_oauth(self.vault, slug) or {}
@@ -1079,6 +1091,11 @@ class App:
                     token = new_token
                 else:
                     token = ""
+                    record["token_refresh_tried_at"] = now
+                    dirty = True
+            if entry.get("email"):
+                # 邮箱已有：只换票，不打 userinfo。
+                continue
             email = self._drive_userinfo_email(token)
             if email and "@" in email:
                 try:
