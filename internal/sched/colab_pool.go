@@ -33,9 +33,11 @@ const InflightTTL = 60 * time.Second
 
 // —— 在途预留（文件持久化，colab-inflight.json，与 colab-lease.json 同目录）——
 
+// inflightEntry 是一台租约的在途预留：每条预留各有自己的到期时间（一次派发
+// 一条）。计数 = 未过期的条数。旧格式（count + expires_at）读进来时
+// Expires 为空，按 0 条处理（安全方向：旧预留直接失效，不阻塞准入）。
 type inflightEntry struct {
-	Count     int   `json:"count"`
-	ExpiresAt int64 `json:"expires_at"`
+	Expires []int64 `json:"expires"`
 }
 
 type inflightFile struct {
@@ -63,8 +65,30 @@ func (s *ColabRuntimeState) InflightCounts(now time.Time) map[string]int {
 		return out
 	}
 	for name, e := range f.Reservations {
-		if e.Count > 0 && e.ExpiresAt > now.Unix() {
-			out[name] = e.Count
+		if n := countUnexpired(e.Expires, now.Unix()); n > 0 {
+			out[name] = n
+		}
+	}
+	return out
+}
+
+// countUnexpired 数出未过期的条数（每条预留独立到期，不过期的不算）。
+func countUnexpired(expires []int64, nowUnix int64) int {
+	n := 0
+	for _, e := range expires {
+		if e > nowUnix {
+			n++
+		}
+	}
+	return n
+}
+
+// pruneExpired 去掉已过期的条目，返回剩余条数。
+func pruneExpired(expires []int64, nowUnix int64) []int64 {
+	out := expires[:0]
+	for _, e := range expires {
+		if e > nowUnix {
+			out = append(out, e)
 		}
 	}
 	return out
@@ -88,13 +112,17 @@ func (s *ColabRuntimeState) ReserveInflight(backend string, ttl time.Duration, n
 			}
 			// 顺手清掉过期条目，避免文件无限增长。
 			for name, e := range f.Reservations {
-				if e.ExpiresAt <= now.Unix() {
+				e.Expires = pruneExpired(e.Expires, now.Unix())
+				if len(e.Expires) == 0 {
 					delete(f.Reservations, name)
+				} else {
+					f.Reservations[name] = e
 				}
 			}
+			// 每条预留独立到期：新派发只追加一条，不刷新已有条目的 TTL，
+			// 计数 = 过去 60 秒内的派发数，不会越积越多。
 			e := f.Reservations[backend]
-			e.Count++
-			e.ExpiresAt = now.Add(ttl).Unix()
+			e.Expires = append(e.Expires, now.Add(ttl).Unix())
 			f.Reservations[backend] = e
 			return nil
 		})
@@ -110,11 +138,16 @@ func (s *ColabRuntimeState) ReleaseInflight(backend string) error {
 		func(v any) error {
 			f := v.(*inflightFile)
 			e, ok := f.Reservations[backend]
-			if !ok || e.Count <= 0 {
+			if !ok {
 				return errNoWrite
 			}
-			e.Count--
-			if e.Count <= 0 {
+			// 去掉一条（最早到期的那条，即最先记下的那笔预留）。
+			e.Expires = pruneExpired(e.Expires, time.Now().Unix())
+			if len(e.Expires) == 0 {
+				return errNoWrite
+			}
+			e.Expires = e.Expires[1:]
+			if len(e.Expires) == 0 {
 				delete(f.Reservations, backend)
 			} else {
 				f.Reservations[backend] = e
