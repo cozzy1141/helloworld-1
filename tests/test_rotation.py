@@ -1099,11 +1099,74 @@ class PoolPlanTest(unittest.TestCase):
         self.assertIsNone(rot._pick_active(pool))
         self.assertIsNone(rot._pick_warm(pool))
         self.assertEqual([item.id for item in rot._pick_pool(pool)], ["L2"])
-        # plan 也不会把 pool 租约误认成 active/warm：会从零建 active。
+        # plan 不会把 pool 租约误认成 active/warm，但没有 active 且无 warm
+        # 时会直接接管健康的池租约（不再从零 bootstrap）。
         p = rot.plan(NOW, cfg_pool(), [acc("a", "colab-a")], pool, backend_load={})
         self.assertIsNone(p.active)
+        self.assertEqual(p.reason, "adopt healthy pool")
+        promotes = [a for a in p.actions if isinstance(a, rot.Promote)]
+        self.assertEqual([a.lease_id for a in promotes], ["L2"])
+        self.assertEqual([a for a in p.actions if isinstance(a, rot.CreateLease)], [])
+
+    def test_no_active_adopts_healthy_pool(self):
+        # 生产场景：role=active 全是 stopped（_pick_active 返回 None），
+        # 无 warm，池里有健康租约 → 直接提升池租约，不 bootstrap。
+        p = rot.plan(
+            NOW,
+            cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [
+                lease("L1", "a", "colab", status=rot.STOPPED, expires_at=NOW - 100),
+                pool_lease("L2", "b", "colab-b", expires_at=NOW + 2 * HOUR),
+            ],
+        )
+        self.assertEqual(p.reason, "adopt healthy pool")
+        promotes = [a for a in p.actions if isinstance(a, rot.Promote)]
+        self.assertEqual([(a.lease_id, a.backend) for a in promotes], [("L2", "colab-b")])
+
+    def test_no_active_without_healthy_pool_bootstraps(self):
+        # 池租约正在 draining，不可接管 → 仍走 bootstrap（旧行为保留）。
+        p = rot.plan(
+            NOW,
+            cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [
+                lease("L1", "a", "colab", status=rot.STOPPED, expires_at=NOW - 100),
+                pool_lease("L2", "b", "colab-b", draining=True, expires_at=NOW + 2 * HOUR),
+            ],
+        )
+        self.assertEqual(p.reason, "bootstrap first lease")
         creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
-        self.assertEqual([c.role for c in creates], [rot.ROLE_ACTIVE])
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].role, rot.ROLE_ACTIVE)
+
+    def test_active_lost_failover_to_healthy_pool(self):
+        p = rot.plan(
+            NOW,
+            cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [
+                lease("L1", "a", "colab-a", status=rot.LOST, expires_at=NOW + 600),
+                pool_lease("L2", "b", "colab-b", expires_at=NOW + 2 * HOUR),
+            ],
+        )
+        self.assertEqual(p.reason, "failover to healthy pool")
+        promotes = [a for a in p.actions if isinstance(a, rot.Promote)]
+        self.assertEqual([a.lease_id for a in promotes], ["L2"])
+
+    def test_pool_takeover_prefers_longest_remaining(self):
+        p = rot.plan(
+            NOW,
+            cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            [
+                lease("L1", "a", "colab", status=rot.STOPPED, expires_at=NOW - 100),
+                pool_lease("L2", "b", "colab-b", expires_at=NOW + 1 * HOUR),
+                pool_lease("L3", "c", "colab-c", expires_at=NOW + 3 * HOUR),
+            ],
+        )
+        promotes = [a for a in p.actions if isinstance(a, rot.Promote)]
+        self.assertEqual([a.lease_id for a in promotes], ["L3"])
 
 
 class UsageLedgerTest(unittest.TestCase):
