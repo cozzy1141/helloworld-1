@@ -12,6 +12,9 @@
  *   - `tools/list` (follows `nextCursor`, bounded)
  *   - `tools/call`
  *   - `resources/list`, `resources/templates/list`, `resources/read` (Pi parity)
+ *   - P9: server notifications (`tools/list_changed`, `resources/list_changed`,
+ *     `notifications/message`), bounded transient retries and Streamable HTTP
+ *     session recovery/reconnect — all over the same Worker-only route
  *
  * Wire behavior follows the MCP Streamable HTTP transport as implemented by the
  * official `@modelcontextprotocol/sdk` (MIT) `StreamableHTTPClientTransport`:
@@ -108,6 +111,96 @@ export interface McpResourcePage<T> {
   nextCursor?: string;
 }
 
+/** MCP `loggingLevel` values, plus the Pi/`notifications/message` alias `notice`. */
+export type McpLogLevel = "debug" | "info" | "notice" | "warning" | "error";
+
+/** Browser-side rendering of one `notifications/message` from a server. */
+export interface McpLogNotification {
+  server: string;
+  level: McpLogLevel;
+  logger?: string;
+  message: string;
+  data?: unknown;
+  at: number;
+  /** Pi-style line: `<ISO time> [<server>] <level> <logger>: <message>`. */
+  line: string;
+}
+
+/** Session lifecycle change reported to the host (rebuild is reported once per old id). */
+export interface McpSessionEvent {
+  server: string;
+  kind: "resumed" | "rebuilt";
+  reason: string;
+  oldSessionId?: string;
+  sessionId?: string;
+  at: number;
+}
+
+export interface McpNotificationHandlers {
+  onToolsChanged?: (server: string) => void;
+  onResourcesChanged?: (server: string) => void;
+  onLog?: (entry: McpLogNotification) => void;
+  onSessionEvent?: (event: McpSessionEvent) => void;
+}
+
+/** Bounded, testable retry policy — all delays are exponential with a hard cap. */
+export interface McpRetryPolicy {
+  /** Retries after the first transient failure. Default 2 (no infinite loops). */
+  maxRetries?: number;
+  /** First backoff in ms. Default 100. */
+  baseDelayMs?: number;
+  /** Never sleep longer than this per attempt. Default 2000. */
+  maxDelayMs?: number;
+  /** Attempts to re-attach the existing session before rebuilding. Default 1. */
+  sessionResumeAttempts?: number;
+  /** Bounded reconnect attempts for the server -> client SSE stream. Default 4. */
+  notificationReconnects?: number;
+  /** Injected for deterministic tests; honors `signal` when provided. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+/** Pi parity: 408/429/5xx except 501 (Pi's `isTransientError`). */
+export const MCP_TRANSIENT_RETRY = {
+  maxRetries: 2,
+  baseDelayMs: 100,
+  maxDelayMs: 2_000,
+  retryableStatuses: [408, 429, 500, 502, 503, 504] as readonly number[],
+} as const;
+
+export const MCP_SESSION_RECOVERY = {
+  resumeAttempts: 1,
+  baseDelayMs: 250,
+  maxDelayMs: 2_000,
+  probeTimeoutMs: 5_000,
+} as const;
+
+export const MCP_NOTIFICATION_RECONNECT = {
+  maxReconnects: 4,
+  baseDelayMs: 250,
+  maxDelayMs: 2_000,
+  /** One quiet stream counts as healthy and resets the reconnect counter. */
+  stableStreamMs: 2_000,
+} as const;
+
+/** True for network blips, timeouts and overloaded/5xx gateway responses. Never 4xx/JSON-RPC errors. */
+export function isTransientMcpError(error: unknown): boolean {
+  if (error instanceof McpHttpError) return MCP_TRANSIENT_RETRY.retryableStatuses.includes(error.status);
+  return error instanceof McpTimeoutError ||
+    (error instanceof TypeError && !isAbortLike(error));
+}
+
+/** Only an explicit session loss is recoverable; ordinary 4xx (403 SSRF, 404 route, …) is terminal. */
+export function isSessionExpiredMcpError(error: unknown): boolean {
+  if (!(error instanceof McpHttpError)) return false;
+  if (error.status !== 400 && error.status !== 404) return false;
+  return /session|MCP_SESSION/i.test(`${error.code} ${error.body}`);
+}
+
+function isAbortLike(error: unknown): boolean {
+  return error instanceof McpAbortError ||
+    (error instanceof Error && (error.name === "AbortError" || /aborted/i.test(error.message)));
+}
+
 export interface McpClientOptions {
   /** Allowlisted server id. The browser only ever sends this id. */
   server: string;
@@ -125,6 +218,10 @@ export interface McpClientOptions {
   clientInfo?: { name: string; version: string };
   /** Capabilities advertised in `initialize`. Default `{}`. */
   capabilities?: Record<string, unknown>;
+  /** Bounded transient-retry / reconnect policy (defaults are the exported constants). */
+  retryPolicy?: McpRetryPolicy;
+  /** Server notification sinks. `subscribeNotifications()` installs the GET SSE stream. */
+  notifications?: McpNotificationHandlers;
 }
 
 export class McpError extends Error {
@@ -184,6 +281,8 @@ export class McpProtocolError extends McpError {
 interface JsonRpcResponse {
   jsonrpc?: string;
   id?: number | string | null;
+  method?: string;
+  params?: Record<string, unknown>;
   result?: unknown;
   error?: { code?: number; message?: string; data?: unknown };
 }
@@ -221,6 +320,55 @@ export function parseSseMessages(text: string): JsonRpcResponse[] {
   return out;
 }
 
+/** Incremental SSE decoding for the long-lived server -> client notification stream. */
+export function consumeSseChunk(buffer: string, chunk: string): { events: JsonRpcResponse[]; rest: string } {
+  let text = `${buffer}${chunk}`.replace(/\r\n/g, "\n");
+  const events: JsonRpcResponse[] = [];
+  let split = text.indexOf("\n\n");
+  while (split >= 0) {
+    const block = text.slice(0, split);
+    events.push(...parseSseMessages(`${block}\n\n`));
+    text = text.slice(split + 2);
+    split = text.indexOf("\n\n");
+  }
+  return { events, rest: text };
+}
+
+function normalizeLogLevel(value: unknown): McpLogLevel {
+  const level = typeof value === "string" ? value.toLowerCase() : "";
+  return level === "debug" || level === "info" || level === "notice" || level === "warning" || level === "error"
+    ? level
+    : "info";
+}
+
+function clampRetry(value: number | undefined, fallback: number, min: number, max: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.trunc(value))) : fallback;
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new McpAbortError());
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new McpAbortError());
+    };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
+
+function logText(data: unknown): string {
+  if (typeof data === "string") return data;
+  try {
+    return JSON.stringify(data) ?? String(data);
+  } catch {
+    return String(data);
+  }
+}
+
 function unwrap(message: JsonRpcResponse | undefined, what: string): unknown {
   if (!message) throw new McpProtocolError(`${what}：响应缺少 JSON-RPC 消息`);
   if (message.error) {
@@ -241,6 +389,17 @@ export class McpClient {
   private readonly timeoutMs: number;
   private readonly clientInfo: { name: string; version: string };
   private readonly capabilities: Record<string, unknown>;
+  private readonly maxRetries: number;
+  private readonly baseDelayMs: number;
+  private readonly maxDelayMs: number;
+  private readonly sessionResumeAttempts: number;
+  private readonly notificationReconnects: number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private notificationHandlers: McpNotificationHandlers;
+  private readonly rebuiltSessions = new Set<string>();
+  private notificationController?: AbortController;
+  private notificationPromise?: Promise<void>;
+  private recoveryPromise?: Promise<boolean>;
   private protocolVersion: string;
 
   private nextId = 1;
@@ -260,6 +419,14 @@ export class McpClient {
     this.protocolVersion = options.protocolVersion ?? DEFAULT_PROTOCOL;
     this.clientInfo = options.clientInfo ?? { name: "one-agent", version: "1.0.0" };
     this.capabilities = options.capabilities ?? {};
+    const retry = options.retryPolicy ?? {};
+    this.maxRetries = clampRetry(retry.maxRetries, MCP_TRANSIENT_RETRY.maxRetries, 0, 5);
+    this.baseDelayMs = clampRetry(retry.baseDelayMs, MCP_TRANSIENT_RETRY.baseDelayMs, 0, 5_000);
+    this.maxDelayMs = clampRetry(retry.maxDelayMs, MCP_TRANSIENT_RETRY.maxDelayMs, this.baseDelayMs, 30_000);
+    this.sessionResumeAttempts = clampRetry(retry.sessionResumeAttempts, MCP_SESSION_RECOVERY.resumeAttempts, 0, 5);
+    this.notificationReconnects = clampRetry(retry.notificationReconnects, MCP_NOTIFICATION_RECONNECT.maxReconnects, 0, 20);
+    this.sleep = retry.sleep ?? defaultSleep;
+    this.notificationHandlers = options.notifications ?? {};
   }
 
   get isInitialized(): boolean {
@@ -386,6 +553,224 @@ export class McpClient {
     return { contents: Array.isArray(result?.contents) ? result.contents : [] };
   }
 
+  /**
+   * Subscribe to server-initiated notifications on the Streamable HTTP GET SSE
+   * stream. The stream is re-opened with bounded exponential backoff after a
+   * disconnect; `unsubscribe` (or `close`) stops it. Safe to call repeatedly.
+   */
+  subscribeNotifications(): () => void {
+    if (!this.notificationController || this.notificationController.signal.aborted) {
+      const controller = new AbortController();
+      this.notificationController = controller;
+      this.notificationPromise = this.notificationLoop(controller.signal)
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.notificationController === controller) {
+            this.notificationController = undefined;
+            this.notificationPromise = undefined;
+          }
+        });
+    }
+    return () => this.stopNotifications();
+  }
+
+  get hasNotificationStream(): boolean {
+    return Boolean(this.notificationController && !this.notificationController.signal.aborted);
+  }
+
+  /** Let a host (e.g. the app registry) attach sinks to an injected client. */
+  setNotificationHandlers(handlers: McpNotificationHandlers): void {
+    this.notificationHandlers = { ...handlers };
+  }
+
+  private stopNotifications(): void {
+    this.notificationController?.abort();
+    this.notificationController = undefined;
+  }
+
+  private restartNotifications(): void {
+    if (!this.notificationController) return;
+    this.stopNotifications();
+    this.subscribeNotifications();
+  }
+
+  private async notificationLoop(signal: AbortSignal): Promise<void> {
+    let reconnects = 0;
+    while (!signal.aborted) {
+      const started = Date.now();
+      let healthy = false;
+      try {
+        await this.ensureInitialized(signal);
+        const response = await this.fetchImpl(this.endpoint(), {
+          method: "GET",
+          headers: {
+            accept: "text/event-stream",
+            ...(this.sessionId ? { "mcp-session-id": this.sessionId } : {}),
+            "mcp-protocol-version": this.protocolVersion,
+          },
+          signal,
+        });
+        if (!response.ok) {
+          const text = await response.text().catch(() => "");
+          throw new McpHttpError(response.status, text);
+        }
+        const sid = response.headers.get("mcp-session-id");
+        if (sid) this.sessionId = sid;
+        const reader = response.body?.getReader();
+        if (!reader) throw new McpProtocolError("通知订阅响应缺少 SSE body");
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const { events, rest } = consumeSseChunk(buffer, decoder.decode(value, { stream: true }));
+          buffer = rest;
+          for (const event of events) this.dispatchNotification(event);
+          if (events.length > 0) healthy = true;
+        }
+        healthy = healthy || Date.now() - started >= MCP_NOTIFICATION_RECONNECT.stableStreamMs;
+      } catch (error) {
+        if (signal.aborted || isAbortLike(error)) break;
+        if (isSessionExpiredMcpError(error)) await this.recoverSession(error, signal);
+      }
+      if (signal.aborted) break;
+      if (healthy) reconnects = 0;
+      if (reconnects >= this.notificationReconnects) break;
+      await this.sleep(
+        this.backoff(reconnects, MCP_NOTIFICATION_RECONNECT.baseDelayMs, MCP_NOTIFICATION_RECONNECT.maxDelayMs),
+        signal,
+      ).catch(() => undefined);
+      reconnects += 1;
+    }
+  }
+
+  private dispatchNotification(message: JsonRpcResponse): void {
+    if (message.id !== undefined || typeof message.method !== "string") return;
+    const method = message.method;
+    if (!method.startsWith("notifications/")) return;
+    if (method === "notifications/tools/list_changed") {
+      if (this.serverCapabilities.tools) this.notificationHandlers.onToolsChanged?.(this.server);
+    } else if (method === "notifications/resources/list_changed") {
+      if (this.serverCapabilities.resources !== undefined) this.notificationHandlers.onResourcesChanged?.(this.server);
+    } else if (method === "notifications/message") {
+      const params = message.params ?? {};
+      const level = normalizeLogLevel(params.level);
+      const text = logText(params.data);
+      const logger = typeof params.logger === "string" && params.logger ? params.logger : undefined;
+      const at = Date.now();
+      this.notificationHandlers.onLog?.({
+        server: this.server,
+        level,
+        ...(logger ? { logger } : {}),
+        message: text,
+        ...(params.data !== undefined ? { data: params.data } : {}),
+        at,
+        line: `${new Date(at).toISOString()} [${this.server}] ${level}${logger ? ` ${logger}:` : ""} ${text}`,
+      });
+    }
+  }
+
+  private backoff(attempt: number, base: number, cap: number): number {
+    return Math.min(cap, base * 2 ** attempt);
+  }
+
+  private async withTransientRetry<T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await run();
+      } catch (error) {
+        if (attempt >= this.maxRetries || !isTransientMcpError(error) || signal?.aborted) throw error;
+        await this.sleep(this.backoff(attempt, this.baseDelayMs, this.maxDelayMs), signal);
+      }
+    }
+  }
+
+  /**
+   * Streamable HTTP session recovery: first re-attach with the session id from
+   * `initialize` (bounded GET probe + backoff); if the server no longer knows it,
+   * reset cleanly, initialize a new session and retry once. A rebuild is
+   * reported through `onSessionEvent` exactly once per old session id.
+   */
+  private async recoverSession(error: unknown, signal: AbortSignal | undefined): Promise<boolean> {
+    const old = this.sessionId;
+    if (!old) return false;
+    if (this.recoveryPromise) return this.recoveryPromise;
+    this.recoveryPromise = (async () => {
+      let resumed = false;
+      for (let attempt = 0; attempt <= this.sessionResumeAttempts; attempt++) {
+        try {
+          const response = await this.withTimeout(signal ?? undefined, async (combined) =>
+            this.fetchImpl(this.endpoint(), {
+              method: "GET",
+              headers: {
+                accept: "text/event-stream",
+                "mcp-session-id": old,
+                "mcp-protocol-version": this.protocolVersion,
+              },
+              signal: combined,
+            }),
+          );
+          if (response.ok) {
+            resumed = true;
+            const sid = response.headers.get("mcp-session-id");
+            if (sid) this.sessionId = sid;
+            void response.body?.cancel().catch(() => undefined);
+            break;
+          }
+          const text = await response.text().catch(() => "");
+          const failure = new McpHttpError(response.status, text);
+          if (isSessionExpiredMcpError(failure) || response.status === 409) break;
+          if (attempt === this.sessionResumeAttempts) throw failure;
+        } catch (cause) {
+          if (signal?.aborted || isAbortLike(cause)) return false;
+          if (attempt === this.sessionResumeAttempts) break;
+        }
+        await this.sleep(
+          this.backoff(attempt, MCP_SESSION_RECOVERY.baseDelayMs, MCP_SESSION_RECOVERY.maxDelayMs),
+          signal,
+        ).catch(() => undefined);
+      }
+      if (resumed) {
+        this.emitSessionEvent({
+          kind: "resumed",
+          reason: "stream re-attached with saved session id",
+          oldSessionId: old,
+          sessionId: this.sessionId,
+        });
+        this.restartNotifications();
+        return true;
+      }
+      this.reset();
+      try {
+        await this.initialize(signal);
+      } catch {
+        return false;
+      }
+      if (!this.rebuiltSessions.has(old)) {
+        this.rebuiltSessions.add(old);
+        this.emitSessionEvent({
+          kind: "rebuilt",
+          reason: error instanceof Error ? error.message : String(error),
+          oldSessionId: old,
+          sessionId: this.sessionId,
+        });
+      }
+      this.restartNotifications();
+      return true;
+    })().finally(() => {
+      this.recoveryPromise = undefined;
+    });
+    return this.recoveryPromise;
+  }
+
+  private emitSessionEvent(event: Omit<McpSessionEvent, "server" | "at">): void {
+    try {
+      this.notificationHandlers.onSessionEvent?.({ ...event, server: this.server, at: Date.now() });
+    } catch {
+      // Reporting must never break a tool call or a reconnect.
+    }
+  }
+
   /** Call a tool by its server-side name (not the namespaced agent name). */
   async callTool(
     name: string,
@@ -398,6 +783,7 @@ export class McpClient {
 
   /** Best-effort session termination (Streamable HTTP DELETE). Never throws. */
   async close(signal?: AbortSignal): Promise<void> {
+    this.stopNotifications();
     if (!this.sessionId) {
       this.reset();
       return;
@@ -432,8 +818,21 @@ export class McpClient {
     if (!options.beforeInit) await this.ensureInitialized(signal);
     const id = this.nextId++;
     const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
-    const message = await this.post(body, id, signal, Boolean(options.beforeInit));
-    return unwrap(message, `${method} (id=${id})`);
+    const what = `${method} (id=${id})`;
+    try {
+      const message = await this.post(body, id, signal, Boolean(options.beforeInit));
+      return unwrap(message, what);
+    } catch (error) {
+      // Ordinary 4xx / JSON-RPC errors are terminal. Only an explicit session
+      // loss or an exhausted transient blip may trigger one bounded recovery.
+      if (!options.beforeInit && this.sessionId && (isSessionExpiredMcpError(error) || isTransientMcpError(error))) {
+        if (await this.recoverSession(error, signal)) {
+          const message = await this.post(body, id, signal, Boolean(options.beforeInit));
+          return unwrap(message, what);
+        }
+      }
+      throw error;
+    }
   }
 
   private async notify(
@@ -456,6 +855,15 @@ export class McpClient {
   }
 
   private async post(
+    body: string,
+    requestId: number | undefined,
+    signal: AbortSignal | undefined,
+    beforeInit: boolean,
+  ): Promise<JsonRpcResponse | undefined> {
+    return this.withTransientRetry(() => this.postOnce(body, requestId, signal, beforeInit), signal);
+  }
+
+  private async postOnce(
     body: string,
     requestId: number | undefined,
     signal: AbortSignal | undefined,
@@ -501,6 +909,7 @@ export class McpClient {
 
       if (contentType.includes("text/event-stream")) {
         const messages = parseSseMessages(text);
+        for (const message of messages) this.dispatchNotification(message);
         const match = messages.find((message) => message.id === requestId) ??
           (messages.length === 1 ? messages[0] : undefined);
         return match;

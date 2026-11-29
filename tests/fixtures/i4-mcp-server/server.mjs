@@ -26,7 +26,7 @@ const SERVER_NAME = "i4-real-mcp-server";
 function makeServer() {
   const mcp = new McpServer(
     { name: SERVER_NAME, version: "1.0.0" },
-    { capabilities: { tools: {}, resources: {} } },
+    { capabilities: { tools: {}, resources: {}, logging: {} } },
   );
   mcp.registerTool(
     "get_server_time",
@@ -81,9 +81,118 @@ function makeServer() {
 
 /** One transport per MCP session: a DELETE from one client must not kill others. */
 const transports = new Map();
+/** P9 test-only control state (fixture process only; no application code). */
+const sessions = new Map();
+let streamOpens = 0;
+const streamOpensBySid = new Map();
+let logSends = 0;
+const sent = { tools: 0, resources: 0, log: 0 };
+
+function json(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+  res.end(body);
+}
+
+async function handleControl(req, res, url) {
+  const query = url.searchParams;
+  const sid = query.get("sid") || "";
+  const entry = sessions.get(sid);
+  if (url.pathname === "/__p9/sessions") {
+    json(res, 200, {
+      sessions: Array.from(sessions.keys()),
+      streamOpens,
+      streamOpensBySid: Object.fromEntries(streamOpensBySid),
+      logSends,
+      sent,
+      dynamic: Array.from(sessions.values()).map((value) => value.dynamicTool?.enabled ?? false),
+    });
+    return true;
+  }
+  if (url.pathname === "/__p9/fail-next") {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const target = sessions.get(String(body.sid || sid));
+    if (!target) {
+      json(res, 404, { error: "unknown session" });
+      return true;
+    }
+    target.fail = {
+      remaining: Math.max(1, Number(body.count || 1)),
+      status: Number(body.status || 503),
+      methods: Array.isArray(body.methods) ? body.methods : ["tools/call", "resources/read"],
+    };
+    json(res, 200, { injected: target.fail });
+    return true;
+  }
+  if (!entry) {
+    json(res, 404, { error: "unknown session" });
+    return true;
+  }
+  if (url.pathname === "/__p9/add-tool") {
+    if (!entry.dynamicTool) {
+      entry.dynamicTool = entry.mcp.registerTool(
+        "p9_live_probe",
+        {
+          description: "P9 live-reload probe tool (test fixture).",
+          inputSchema: {},
+          annotations: { readOnlyHint: true, idempotentHint: true },
+        },
+        async () => ({ content: [{ type: "text", text: "p9-live-probe-ok" }] }),
+      );
+    } else {
+      entry.dynamicTool.update({ enabled: true });
+    }
+    entry.mcp.sendToolListChanged();
+    sent.tools += 1;
+    json(res, 200, { sent: "notifications/tools/list_changed", tool: "p9_live_probe" });
+    return true;
+  }
+  if (url.pathname === "/__p9/notify") {
+    const kind = query.get("kind") || "log";
+    if (kind === "resources") {
+      entry.mcp.sendResourceListChanged();
+      sent.resources += 1;
+    } else if (kind === "log") {
+      logSends += 1;
+      sent.log += 1;
+      console.log(`I4_P9_LOG sid=${sid} level=${query.get("level") || "error"}`);
+      await entry.mcp.sendLoggingMessage(
+        {
+          level: query.get("level") || "error",
+          logger: "p9-fixture",
+          data: query.get("message") || "p9 live log",
+        },
+        sid,
+      );
+    } else {
+      json(res, 400, { error: "unknown notification kind" });
+      return true;
+    }
+    json(res, 200, { sent: `notifications/${kind}` });
+    return true;
+  }
+  if (url.pathname === "/__p9/invalidate") {
+    transports.delete(sid);
+    sessions.delete(sid);
+    json(res, 200, { invalidated: sid });
+    return true;
+  }
+  if (url.pathname === "/__p9/drop-stream") {
+    entry.transport.closeStandaloneSSEStream();
+    json(res, 200, { dropped: sid });
+    return true;
+  }
+  return false;
+}
 
 async function handle(req, res) {
-  const path = (req.url || "").split("?")[0];
+  const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
+  const path = url.pathname;
+  if (path.startsWith("/__p9/")) {
+    if (await handleControl(req, res, url)) return;
+  }
   if (path !== "/mcp") {
     res.writeHead(404, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: "not found" }));
@@ -104,21 +213,42 @@ async function handle(req, res) {
   const sessionId = req.headers["mcp-session-id"];
   let transport = sessionId ? transports.get(sessionId) : undefined;
   if (!transport && !sessionId && isInitializeRequest(parsedBody)) {
+    const mcp = makeServer();
     const created = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
-      onsessioninitialized: (sid) => transports.set(sid, created),
+      onsessioninitialized: (sid) => {
+        transports.set(sid, created);
+        sessions.set(sid, { mcp, transport: created });
+      },
     });
     created.onclose = () => {
-      if (created.sessionId) transports.delete(created.sessionId);
+      if (created.sessionId) {
+        transports.delete(created.sessionId);
+        sessions.delete(created.sessionId);
+      }
     };
     created.onerror = (error) => console.error(`I4_MCP_ERROR ${error.message}`);
-    await makeServer().connect(created);
+    await mcp.connect(created);
     transport = created;
   }
   if (!transport) {
     res.writeHead(400, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: "Bad Request: no session / not an initialize request" }));
     return;
+  }
+  const sessionState = sessions.get(sessionId);
+  if (sessionState?.fail && sessionState.fail.remaining > 0 && sessionState.fail.methods.includes(parsedBody?.method)) {
+    sessionState.fail.remaining -= 1;
+    const injected = { ...sessionState.fail };
+    res.writeHead(injected.status, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: `P9 injected transient failure ${injected.status}` }));
+    console.log(`I4_P9_FAULT sid=${sessionId} method=${parsedBody?.method} status=${injected.status} remaining=${injected.remaining}`);
+    return;
+  }
+  if (req.method === "GET") {
+    streamOpens += 1;
+    if (sessionId) streamOpensBySid.set(sessionId, (streamOpensBySid.get(sessionId) ?? 0) + 1);
+    console.log(`I4_P9_STREAM sid=${sessionId} total=${streamOpens}`);
   }
   await transport.handleRequest(req, res, parsedBody);
 }
