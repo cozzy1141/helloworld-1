@@ -1975,6 +1975,11 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			b.FallbackURL = ""
 		}
 		c := client.New(b)
+		// 粘性：同一派发的 env PUT 与 session/new 经 proxy 落同一租约。
+		// trace 即 env 文件名里的 acp-<trace>（envFileTrace 已清洗为
+		// 请求头安全字符）；代理以该头为键 pin 租约。直连时该头无用
+		// （直连本就是确定租约），但带上也无害。
+		c.StickyTrace = envFileTrace(r.cfg.trace)
 		r.activeClient.Store(c)
 
 		if f.ensure {

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stickland1101/bridge/internal/archive"
 	"github.com/stickland1101/bridge/internal/auth"
 )
@@ -34,6 +35,64 @@ func TestExecSendsTraceHeader(t *testing.T) {
 	}
 	if got != "tr-1" || echoed != "tr-1" {
 		t.Fatalf("header=%q echoed=%q", got, echoed)
+	}
+}
+
+func TestPutTarSendsStickyHeader(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-Bridge-Sticky")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// 设了 StickyTrace：PutTar 带 X-Bridge-Sticky 头。
+	c := New(Backend{Name: "t", URL: srv.URL})
+	c.StickyTrace = "abc-123"
+	if err := c.PutTar(context.Background(), "/tmp/.acp-env", bytes.NewReader([]byte("x"))); err != nil {
+		t.Fatalf("PutTar: %v", err)
+	}
+	if got != "abc-123" {
+		t.Fatalf("sticky header=%q, want %q", got, "abc-123")
+	}
+
+	// 未设 StickyTrace：不带头，行为与旧版一致。
+	c2 := New(Backend{Name: "t", URL: srv.URL})
+	got = ""
+	if err := c2.PutTar(context.Background(), "/tmp/.acp-env", bytes.NewReader([]byte("x"))); err != nil {
+		t.Fatalf("PutTar: %v", err)
+	}
+	if got != "" {
+		t.Fatalf("sticky header=%q, want empty", got)
+	}
+}
+
+func TestSessionSendsStickyHeader(t *testing.T) {
+	var got string
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-Bridge-Sticky")
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// 保持连接，让客户端完成 DialContext 后再关。
+		time.Sleep(100 * time.Millisecond)
+	}))
+	defer srv.Close()
+
+	c := New(Backend{Name: "t", URL: srv.URL})
+	c.StickyTrace = "abc-123"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := c.SessionResumableTraced(ctx, "/tmp", []string{"true"}, "abc-123")
+	if err != nil {
+		t.Fatalf("SessionResumableTraced: %v", err)
+	}
+	defer conn.Close()
+	if got != "abc-123" {
+		t.Fatalf("sticky header=%q, want %q", got, "abc-123")
 	}
 }
 

@@ -66,6 +66,13 @@ type Client struct {
 	B  Backend
 	hc *http.Client
 
+	// StickyTrace 是本次派发的粘性键（即 env 文件名里的 acp-<trace>，已清洗）。
+	// 非空时，PutTar 与 session/new 会带上 X-Bridge-Sticky 请求头，代理
+	// 把同一派发的两次调用 pin 到同一租约，消除 env 分裂。留空则不带头，
+	// 行为与旧版一致。签名只覆盖 method/path/query/bodyHash，不含该头，
+	// 因此加头不影响 HMAC。
+	StickyTrace string
+
 	noFileEndpoint atomic.Bool // 对端没有 /v1/fs/file（旧版执行端），之后直接走 tar
 
 	// fallbackUsed 记录本次 Client 是否曾经回退到直连（排障/面板用）。
@@ -626,6 +633,12 @@ func (c *Client) sessionWithQuery(ctx context.Context, cwd string, argv []string
 	if err != nil {
 		return nil, err
 	}
+	// 粘性：同一派发的 session/new 与先行的 env PUT 带同一 trace 头，
+	// 代理把两次调用 pin 到同一租约。直连时该头无用（直连本就是确定
+	// 租约），但带上也无害。
+	if c.StickyTrace != "" {
+		hdr.Set("X-Bridge-Sticky", c.StickyTrace)
+	}
 
 	d := websocket.Dialer{
 		HandshakeTimeout: 20 * time.Second,
@@ -655,6 +668,11 @@ func (c *Client) PutTar(ctx context.Context, dest string, r io.Reader) error {
 	req.Header.Set("Content-Type", "application/gzip")
 	if err := c.sign(req, ""); err != nil {
 		return err
+	}
+	// 粘性：与后续 session/new 带同一 trace 头，代理把两次调用 pin 到
+	// 同一租约，消除 env 分裂。签名不含该头，加头不影响 HMAC。
+	if c.StickyTrace != "" {
+		req.Header.Set("X-Bridge-Sticky", c.StickyTrace)
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
