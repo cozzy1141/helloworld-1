@@ -971,15 +971,19 @@ class LeaseManager:
         )
 
     def promote(self, lease_id: str) -> dict[str, Any]:
-        """warm 接棒：role 改为 active，并清掉 draining。
+        """warm/pool 接棒：role 改为 active，并清掉 draining。
 
-        只有 role=warm 的租约能接棒；active/pool 等其他角色一律拒绝。
-        pool 成员的生命周期由池自己管理，绝不能经 promote 变成 active。
+        只有 role=warm 或 role=pool 的租约能接棒。pool→active 是接管路径：
+        active 死亡且无 warm 就绪时，rotation.plan 会挑一个健康的池租约
+        直接提升（比 bootstrap 更快，且不需要空闲账号）。plan 只在
+        active 已死（None 或 failed/lost）且无 ready warm 时才对 pool
+        发 Promote，正常轮转仍只 promote warm；pool 成员的日常扩缩容
+        仍由池自己管理，不走这里。
         """
         rec = self.get(lease_id)
-        if rec.get("role") != "warm":
+        if rec.get("role") not in ("warm", "pool"):
             raise LeaseBadState(
-                f"只有 warm 租约能 promote，当前 role 是 {rec.get('role')!r}",
+                f"只有 warm/pool 租约能 promote，当前 role 是 {rec.get('role')!r}",
                 "lease_bad_state",
             )
         if rec.get("status") not in (LEASE_STARTING, LEASE_ACTIVE):

@@ -249,6 +249,33 @@ def _pick_pool(leases: Iterable[LeaseView]) -> list[LeaseView]:
     return sorted(rows, key=lambda lease: lease.created)
 
 
+def _pick_pool_takeover(leases: Iterable[LeaseView], now: float) -> LeaseView | None:
+    """挑一个能接管 active 的健康池租约：role=pool、status=active（已就绪，
+    不含还在 bootstrap 的 starting）、未 draining、未过期，剩余时间最长
+    的优先。没有时返回 None（调用方再走 bootstrap）。
+
+    这是 active 死亡且无 warm 就绪时的兜底：池租约已经跑着一个健康
+    runtime，直接把它提升为 active，比从零 bootstrap 新租约更快，也
+    不需要空闲账号（bootstrap 在账号全被池占满时会拿不到账号）。
+    """
+    best: LeaseView | None = None
+    for lease in leases:
+        if lease.role != ROLE_POOL:
+            continue
+        if lease.status != ACTIVE or lease.draining:
+            continue
+        if lease.expires_at is not None and lease.expires_at <= now:
+            continue
+        if best is None:
+            best = lease
+            continue
+        best_rem = best.expires_at if best.expires_at is not None else float("inf")
+        rem = lease.expires_at if lease.expires_at is not None else float("inf")
+        if rem > best_rem:
+            best = lease
+    return best
+
+
 def load_per_cpu(entry: Any) -> float | None:
     """从 ``backend_load[backend]`` 取每核 load。
 
@@ -540,16 +567,24 @@ def _plan_rotation(
                 )
             out.reason = "wait for warm"
         else:
-            acc, rows = pick_account(now, cfg, accounts, leases, exclude=failed_warm_accounts)
-            out.candidates = rows
-            if acc:
-                grant = _granted_window(acc, cfg)
-                assert grant is not None
-                out.actions.append(CreateLease(acc.slug, acc.backend, grant[0], ROLE_ACTIVE))
-                out.reason = "bootstrap first lease"
+            # 兜底：没有 warm 就绪时，先看有没有健康的池租约能直接接管。
+            # 池租约已在跑，直接提升比 bootstrap 更快，且不需要空闲账号
+            #（账号全被池占满时 bootstrap 拿不到账号，只会报 no_account）。
+            pool = _pick_pool_takeover(leases, now)
+            if pool is not None:
+                out.actions += [Promote(pool.id, pool.name), ClearDraining(pool.name)]
+                out.reason = "adopt healthy pool"
             else:
-                out.actions.append(Alert("no_account", "没有可用账号"))
-                out.reason = "no account"
+                acc, rows = pick_account(now, cfg, accounts, leases, exclude=failed_warm_accounts)
+                out.candidates = rows
+                if acc:
+                    grant = _granted_window(acc, cfg)
+                    assert grant is not None
+                    out.actions.append(CreateLease(acc.slug, acc.backend, grant[0], ROLE_ACTIVE))
+                    out.reason = "bootstrap first lease"
+                else:
+                    out.actions.append(Alert("no_account", "没有可用账号"))
+                    out.reason = "no account"
         return out
 
     # active 已经 failed/lost：有 warm 就直接接，没有就紧急拉起。
@@ -565,18 +600,24 @@ def _plan_rotation(
                 )
             out.reason = "wait for warm after active loss"
         else:
-            acc, rows = pick_account(
-                now, cfg, accounts, leases, exclude={active.account} | failed_warm_accounts
-            )
-            out.candidates = rows
-            if acc:
-                grant = _granted_window(acc, cfg)
-                assert grant is not None
-                out.actions.append(CreateLease(acc.slug, acc.backend, grant[0], ROLE_ACTIVE))
-                out.reason = "emergency create after active loss"
+            # 兜底：先看有没有健康的池租约能直接接管，再考虑 bootstrap。
+            pool = _pick_pool_takeover(leases, now)
+            if pool is not None:
+                out.actions += [Promote(pool.id, pool.name), ClearDraining(active.name)]
+                out.reason = "failover to healthy pool"
             else:
-                out.actions.append(Alert("no_account", "active 丢失且没有可用账号"))
-                out.reason = "no account after loss"
+                acc, rows = pick_account(
+                    now, cfg, accounts, leases, exclude={active.account} | failed_warm_accounts
+                )
+                out.candidates = rows
+                if acc:
+                    grant = _granted_window(acc, cfg)
+                    assert grant is not None
+                    out.actions.append(CreateLease(acc.slug, acc.backend, grant[0], ROLE_ACTIVE))
+                    out.reason = "emergency create after active loss"
+                else:
+                    out.actions.append(Alert("no_account", "active 丢失且没有可用账号"))
+                    out.reason = "no account after loss"
         return out
 
     if active.status == STARTING:

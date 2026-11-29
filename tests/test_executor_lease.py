@@ -530,18 +530,19 @@ class LeaseManagerTest(unittest.TestCase):
 
     # —— 接棒 / 排空（pool 与 warm 的差异） ——
 
-    def test_promote_rejects_non_warm_and_never_activates_pool(self):
+    def test_promote_rejects_non_warm_pool_but_allows_pool_takeover(self):
         active = self.mgr.create("primary", async_=False)
         with self.assertRaises(el.LeaseBadState) as ctx:
             self.mgr.promote(active["id"])
         self.assertEqual(ctx.exception.error_code, "lease_bad_state")
         self.assertEqual(self.mgr.get(active["id"])["role"], "active")
 
+        # pool→active 是接管路径：active 死亡且无 warm 就绪时，plan 会
+        # 挑健康的池租约直接提升（见 rotation._pick_pool_takeover）。
         pool = self.mgr.create("secondary", name="colab-pool", role="pool", async_=False)
-        with self.assertRaises(el.LeaseBadState):
-            self.mgr.promote(pool["id"])
-        out = self.mgr.get(pool["id"])
-        self.assertEqual(out["role"], "pool", "pool 租约绝不能经 promote 变成 active")
+        out = self.mgr.promote(pool["id"])
+        self.assertEqual(out["role"], "active")
+        self.assertFalse(out["draining"])
         self.assertEqual(out["status"], el.LEASE_ACTIVE)
 
     def test_promote_warm_still_hands_off(self):
