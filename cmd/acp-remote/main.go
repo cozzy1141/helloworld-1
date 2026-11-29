@@ -1958,6 +1958,22 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			fmt.Fprintf(os.Stderr, "[acp-remote] preflight trace=%s backend=%s reason=%s est_mb=%d\n",
 				r.cfg.trace, b.Name, target.Reason, r.cfg.estMB)
 		}
+		// 租约直连：准入已把本次运行绑定到具体租约（target.Lease.Backend，
+		// 如 colab-d），把它解析到该租约的 relay 直连端口，本次运行的
+		// 全部远端调用（env 文件下发、工作区推送、会话）都走这一个地址，
+		// 不再经 colab_proxy（:19000）按连接独立选路——否则 PUT 与
+		// session/new 可能落到不同租约，adapter 找不到 env 文件而 exit 2。
+		// 解析失败时退回代理行为（旧路径），只记日志，不阻塞建会话。
+		if direct, ok := leaseDirectURL(r.f.cfgPath, target.Lease.Backend); ok && direct != b.URL {
+			if f.verbose {
+				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s backend=%s 租约直连 %s -> %s\n",
+					r.cfg.trace, b.Name, target.Lease.Backend, direct)
+			}
+			b.URL = direct
+			// 直连已是确定租约：不再静默回退到共享的 19002（colab 与
+			// colab-a 共用该端口，回退会重新引入“PUT 与会话落不同租约”的分裂）。
+			b.FallbackURL = ""
+		}
 		c := client.New(b)
 		r.activeClient.Store(c)
 
@@ -2591,7 +2607,80 @@ func ensureArtifacts(ctx context.Context, c *client.Client, manifestPath, adapte
 	return nil
 }
 
+// leaseBackendRe 校验租约后端名：只允许进策略文件名的安全字符，
+// 拒绝含 "/" 或 ".." 的输入穿越出 executors 目录。
+var leaseBackendRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+// executorPolicy 是 relay 策略文件的最小子集：只需要直连端口。
+type executorPolicy struct {
+	Listen struct {
+		Backend int `json:"backend"`
+	} `json:"listen"`
+}
+
+// leaseDirectURL 把准入绑定的租约后端名（如 colab-d）解析成该租约的
+// relay 直连地址（http://127.0.0.1:<port>），供本次运行全程使用。
+//
+// 背景：通用 colab 后端的 URL 是 colab_proxy（:19000），它是 colab-lab 的
+// TCP 层转发，按连接独立选路。env 文件 PUT 与随后的 session/new 是两次
+// 独立连接，池里多租约健康时可能落到不同租约，文件与 adapter 不在同一处，
+// adapter 的 sh `. "$envf"` 失败 exit 2（2026-11-29 14:21 起全败，
+// 0.50.0 回归是误判）。直连绕过代理：PUT、工作区推送与会话都发往同一
+// 租约的 relay 端口，从构造上消除分裂。
+//
+// 失败时返回 false，调用方退回代理行为（旧路径）：
+//   - 租约名为空/非法/就是通用名且端口被共用；
+//   - 策略文件缺失、JSON 非法、端口非法；
+//   - 该端口被多个策略文件共用（relay 按连接逐个解析，如 19002 由
+//     colab 与 colab-a 共用，直连同样无法保证亲和性）。
+//
+// 策略目录是 backends.json 的同级 executors/（与 relay 共用同一份事实源）。
+func leaseDirectURL(cfgPath, leaseBackend string) (string, bool) {
+	if !leaseBackendRe.MatchString(leaseBackend) {
+		return "", false
+	}
+	dir := filepath.Join(filepath.Dir(cfgPath), "executors")
+	pol, err := readExecutorPolicy(filepath.Join(dir, leaseBackend+".json"))
+	if err != nil || pol.Listen.Backend <= 0 || pol.Listen.Backend > 65535 {
+		return "", false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	shared := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		other, err := readExecutorPolicy(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		if other.Listen.Backend == pol.Listen.Backend {
+			shared++
+			if shared > 1 {
+				return "", false
+			}
+		}
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", pol.Listen.Backend), true
+}
+
+func readExecutorPolicy(path string) (executorPolicy, error) {
+	var pol executorPolicy
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return pol, err
+	}
+	if err := json.Unmarshal(raw, &pol); err != nil {
+		return pol, err
+	}
+	return pol, nil
+}
+
 // buildArgv 构造远端命令。敏感环境变量走 0600 文件，避免出现在 argv/进程表；
+
 // 非敏感变量走 `sh -c` 的 export 脚本（见 envExportScript）。
 //
 // 注入约定：两条分支的 `sh -c` 脚本都是常量；动态值（env 文件路径、
