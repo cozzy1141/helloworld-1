@@ -23,9 +23,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 )
@@ -47,6 +49,9 @@ type Options struct {
 	// Routing 是分流策略（sched.json 的 routing 段）；nil 等价于零值
 	//（priority、无 Order，行为与改动前完全一致）。
 	Routing *sched.RoutingPolicy
+	// ExecutorsDir 是 executors/*.json 所在目录（P0-3 池内直探用：按租约名
+	// 找直连端口）。空时取 executor.DefaultDir()。
+	ExecutorsDir string
 	// Now 便于测试注入。
 	Now time.Time
 }
@@ -184,6 +189,20 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		if reason, ok := capabilityReason(b, h, opts); !ok {
 			reject(b.Name, reason, sched.WaitReasonAgentUnsupported)
 			continue
+		}
+		// P0-3：colab 先走池内多租约准入（逐台直探健康、算分取最优），不再只
+		// 算 proxy 探活采样到的那一台。池路径一旦给出结论（选中或全部拒绝）
+		// 即采用；池路径不可用（无租约状态、无 executors 目录、直探全败）
+		// 时退回下面的单租约老路径，行为与改动前一致。
+		if isColab(b, h) {
+			if pt, decided, rejReason, rejCode := colabPoolTarget(ctx, rt, mgr, b, h, req, now, opts); decided {
+				if pt != nil {
+					plan.Ordered = append(plan.Ordered, *pt)
+				} else {
+					reject(b.Name, rejReason, rejCode)
+				}
+				continue
+			}
 		}
 		if !row.OK {
 			reason := strings.TrimSpace(h.ErrText)
@@ -358,6 +377,7 @@ func colabAdmission(mgr *sched.Manager, b client.Backend, h client.Health,
 		CPU:            h.CPU,
 		Sessions:       h.Sessions,
 		MaxSessions:    h.MaxSessions,
+		FreeSessions:   h.FreeSessions,
 		PressureFull10: h.PressureFull10,
 		Kind:           b.Kind,
 		RuntimeKind:    h.RuntimeKind,
@@ -373,6 +393,150 @@ func colabAdmission(mgr *sched.Manager, b client.Backend, h client.Health,
 		return mgr.ColabAdmission(c, now)
 	}
 	return mgr.ColabExecAdmission(c, now)
+}
+
+// —— P0-3 池内多租约准入 ——
+//
+// colabPoolTarget 对 colab 后端做池内准入：把租约文件里全部活租约（active /
+// warm / pool 角色）各直探一次健康（executors/<租约>.json 的直连端口，
+// GET /v1/health，免签名），逐台算准入并按 free_sessions/(1+load_per_cpu)
+// 取最优。返回 (target, decided, rejectReason, rejectCode)：
+//   - decided=false：池路径不可用（无租约状态、无 executors 目录、直探全败），
+//     调用方退回单租约老路径；
+//   - decided=true 且 target 非空：选中最优租约（Target.Health 是该租约的
+//     直探健康，Target.Lease 是该租约，调用方按它直连）；
+//   - decided=true 且 target 为空：全部租约均被拒，rejectReason/Code 说明原因。
+//
+// 共享端口的租约不直探（relay 按端口分不清两个 executor，直探结果不可信，
+// 如 19002 上的 colab 与 colab-a）；这类租约只走单租约老路径。
+func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
+	b client.Backend, h client.Health, req router.Request, now time.Time,
+	opts Options) (*Target, bool, string, string) {
+	if mgr == nil || mgr.Colab == nil {
+		return nil, false, "", ""
+	}
+	leases := mgr.Colab.LiveLeasesForPool(now)
+	if len(leases) == 0 {
+		return nil, false, "", ""
+	}
+	dir := strings.TrimSpace(opts.ExecutorsDir)
+	if dir == "" {
+		dir = executor.DefaultDir()
+	}
+	pols, err := executor.LoadDir(dir)
+	if err != nil || len(pols) == 0 {
+		return nil, false, "", ""
+	}
+	// 端口被多个 executor 共用时直探不可信（同 leaseDirectURL 的判定）。
+	portCount := map[int]int{}
+	portByLease := map[string]int{}
+	urlByLease := map[string]string{}
+	for _, p := range pols {
+		if p.Listen.Backend <= 0 {
+			continue
+		}
+		portCount[p.Listen.Backend]++
+		portByLease[p.Name] = p.Listen.Backend
+		urlByLease[p.Name] = p.BackendURL()
+	}
+
+	// 并发直探各活租约的健康（4 秒超时；失败的租约直接跳过，不拖垮整池）。
+	type probe struct {
+		lease sched.ColabLease
+		h     client.Health
+	}
+	probes := make([]probe, len(leases))
+	var wg sync.WaitGroup
+	for i, l := range leases {
+		wg.Add(1)
+		go func(i int, l sched.ColabLease) {
+			defer wg.Done()
+			port, ok := portByLease[l.Backend]
+			if !ok || portCount[port] > 1 {
+				return
+			}
+			url := urlByLease[l.Backend]
+			pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			hh := client.New(client.Backend{Name: l.Backend, URL: url}).Health(pctx)
+			if !hh.OK {
+				return
+			}
+			probes[i] = probe{lease: l, h: hh}
+		}(i, l)
+	}
+	wg.Wait()
+
+	var cands []sched.Candidate
+	var healthByLease = map[string]client.Health{}
+	var rejects []string
+	for _, pr := range probes {
+		if pr.lease.Backend == "" {
+			continue
+		}
+		if !rt.ResourceFits(pr.h, req) {
+			rejects = append(rejects, fmt.Sprintf("%s: insufficient memory/load for EstMB=%d",
+				pr.lease.Backend, opts.EstMB))
+			continue
+		}
+		cands = append(cands, leaseCandidate(b, pr.h, pr.lease))
+		healthByLease[pr.lease.Backend] = pr.h
+	}
+	if len(cands) == 0 {
+		// 直探全败或全被 EstMB 挡住：池路径给不出结论，退回单租约老路径
+		// （采样健康仍可能可用）。但如果是因为 EstMB 全被拒，明确拒绝
+		// 更有用：老路径的 ResourceFits 同样会拒，没必要再探一次。
+		if len(rejects) > 0 {
+			return nil, true, "colab pool: " + strings.Join(rejects, "; "), ""
+		}
+		return nil, false, "", ""
+	}
+	adm := mgr.ColabAdmissionForPool(cands, now, opts.NeedSession)
+	if !adm.Admitted {
+		return nil, true, adm.Reason, adm.Code
+	}
+	winner := adm.Lease.Backend
+	wh, ok := healthByLease[winner]
+	if !ok {
+		// 不应发生：胜出者必来自 cands，而 cands 都有直探健康。
+		return nil, false, "", ""
+	}
+	return &Target{
+		Backend:    b,
+		Health:     wh,
+		Reason:     adm.Reason,
+		Lease:      adm.Lease,
+		RemainingS: adm.RemainingS,
+	}, true, "", ""
+}
+
+// leaseCandidate 把某租约的直探健康装成准入用的 Candidate：名字/租约元数据
+// 以租约文件为准（健康自报的 runtime id 可能滞后），资源水位以直探健康为准。
+func leaseCandidate(b client.Backend, h client.Health, l sched.ColabLease) sched.Candidate {
+	return sched.Candidate{
+		Name:           l.Backend,
+		Healthy:        true,
+		Saturated:      h.MaxSessions > 0 && h.Sessions >= int64(h.MaxSessions),
+		Priority:       b.Priority,
+		CanSession:     b.Session,
+		MemTotalMB:     h.MemTotalMB,
+		MemAvailMB:     h.MemAvailMB,
+		MemWorkingMB:   h.MemWorkingMB,
+		MemHighMB:      h.MemHighMB,
+		MemMaxMB:       h.MemMaxMB,
+		Load1:          h.Load1,
+		CPU:            h.CPU,
+		Sessions:       h.Sessions,
+		MaxSessions:    h.MaxSessions,
+		FreeSessions:   h.FreeSessions,
+		PressureFull10: h.PressureFull10,
+		Kind:           b.Kind,
+		RuntimeKind:    h.RuntimeKind,
+		RuntimeID:      l.ID,
+		LeaseStatus:    l.Status,
+		LeaseExpiresAt: l.ExpiresAt,
+		Accelerator:    l.Accelerator,
+	}
 }
 
 func slotText(h client.Health, needSession bool) string {
