@@ -34,10 +34,21 @@ control v2（均衡模式）::
 均衡模式下每条**新** TCP 连接独立选目标：权重 ``<= 0`` 的目标摘掉，在剩余
 目标里取 ``_counts / weight``（实时连接数除以权重）最小的；平局取名字字典序
 首个。等权时退化为“最少连接”，权重大的后端在同等连接数下更容易被选中。
-代理只做
-TCP 透传，不解析 HTTP/WebSocket。选中目标拨号失败时直接关闭该客户端连接、
-记日志，不自动换到另一个上游。若一次 control 里所有目标权重都 <= 0（或目标
-列表为空/非法），保持上一个有效目标集不变并告警，绝不切空。
+粘性（proxy stickiness）：同一派发的两次调用（acp-remote 的 env PUT 与
+session/new）是两条独立 TCP 连接，按连接均衡会分落不同租约，远端找不到
+env 文件而 exit 2。为此 acp-remote 在两条调用上都带 ``X-Bridge-Sticky:
+<trace>`` 请求头（trace 即 env 文件名里的 ``acp-<trace>``）；代理在选目标
+前只偷看 HTTP 请求头（至第一个空行，0.5 秒超时），取出该头作为粘性键：
+首次见到某 trace 时按正常均衡选目标并记录 pin（trace → 租约，TTL 600
+秒、命中滑动续期、上限 10000 条）；同一 trace 的后续连接直接走 pin 里的
+租约。pin 指向的目标不在 active 集里、或拨号失败时，pin 被清除，本次连接
+关闭（不自动换上游——env 尚未落盘，换上游会造成 env 分裂），由 acp-remote
+重试整次派发。无该头的连接（健康检查等）走正常均衡，旧行为不变。代理仍
+只做 TCP 透传：偷看只读请求头、且读出的字节原样转发给上游，不解析业务；
+偷看失败（超时/非 HTTP/超大头）时按无 hint 处理。
+选中目标拨号失败时直接关闭该客户端连接、记日志，不自动换到另一个上游。
+若一次 control 里所有目标权重都 <= 0（或目标列表为空/非法），保持上一个
+有效目标集不变并告警，绝不切空。
 
 status（本代理写）::
 
@@ -59,7 +70,8 @@ Controller 的交接顺序：
 4. 更新租约公开视图（bridge 的 colab-lease.json），让准入按新 lease 计算；
 5. 等 status.connections[旧 backend] == 0 或 drain_timeout，再 stop 旧 lease。
 
-本文件只做 TCP 透传，不解析 HTTP/WebSocket/HMAC；不持有任何 token。
+本文件只做 TCP 透传，不解析 HTTP/WebSocket/HMAC；不持有任何 token。唯一
+例外是粘性：只偷看 HTTP 请求头里的 X-Bridge-Sticky，读出的字节原样转发。
 """
 
 from __future__ import annotations
@@ -70,6 +82,7 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import sys
 import time
@@ -139,6 +152,43 @@ def read_json(path: str | Path) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
+# —— 粘性（proxy stickiness）——
+# acp-remote 在同一派发的 env PUT 与 session/new 上都带
+# ``X-Bridge-Sticky: <trace>``（trace 即 env 文件名里的 acp-<trace>），
+# 代理以该头为键把两次调用 pin 到同一租约，消除 env 分裂。
+STICKY_HEADER = "x-bridge-sticky"
+# trace 只允许 URL/文件名/请求头都安全的字符，长度 1..128。
+_STICKY_TRACE_RE = re.compile(r"^[A-Za-z0-9._\-]{1,128}$")
+# pin 存活：600 秒（覆盖一次最长 workspace 推送 + env PUT + session/new），
+# 命中滑动续期；表满 10000 条时不再记录新 pin。
+STICKY_TTL_S = 600.0
+STICKY_MAX_ENTRIES = 10000
+
+
+def _extract_sticky_trace(head: bytes) -> str:
+    """从 HTTP 请求头块里提取 ``X-Bridge-Sticky`` 的值（trace）。
+
+    找不到、值非法（空/过长/含不安全字符）时返回 ``""``，调用方按无 hint
+    处理。头名大小写不敏感；只取第一个出现的该头。
+    """
+    if not head:
+        return ""
+    try:
+        text = head.decode("ascii", errors="strict")
+    except UnicodeDecodeError:
+        return ""
+    for line in text.split("\r\n"):
+        if ":" not in line:
+            continue
+        name, _, value = line.partition(":")
+        if name.strip().lower() == STICKY_HEADER:
+            candidate = value.strip()
+            if _STICKY_TRACE_RE.match(candidate):
+                return candidate
+            return ""
+    return ""
+
+
 @dataclass(frozen=True)
 class Upstream:
     name: str
@@ -202,6 +252,10 @@ class ColabProxy:
         self._closed = False
         self._last_error = ""
         self._applied_at = 0.0
+        # 粘性表：trace -> (租约名, 过期时间戳)。TTL 滑动续期，见 _sticky_lookup。
+        self._sticky: dict[str, tuple[str, float]] = {}
+        self._sticky_ttl = STICKY_TTL_S
+        self._sticky_max = STICKY_MAX_ENTRIES
 
     # —— 生命周期 ——
 
@@ -402,37 +456,114 @@ class ColabProxy:
             log(f"target -> {plan.single_target} (generation={generation})")
         self._write_status()
 
-    def _select_target(self) -> str | None:
+    # —— 粘性 ——
+
+    def _sticky_purge_expired(self) -> None:
+        now_ts = now()
+        expired = [k for k, (_, exp) in self._sticky.items() if exp <= now_ts]
+        for k in expired:
+            del self._sticky[k]
+
+    def _sticky_lookup(self, trace: str) -> str | None:
+        """查 pin：存在、未过期、且租约仍在 active 集里才返回租约名。
+
+        命中时滑动续期（避免长 workspace 推送期间 pin 过期）。
+        """
+        if not trace:
+            return None
+        self._sticky_purge_expired()
+        entry = self._sticky.get(trace)
+        if entry is None:
+            return None
+        lease, _exp = entry
+        if lease not in self._active:
+            # 租约已不在 active 集（权重 0/被摘掉）：pin 失效，删掉。
+            del self._sticky[trace]
+            return None
+        self._sticky[trace] = (lease, now() + self._sticky_ttl)
+        return lease
+
+    def _sticky_record(self, trace: str, lease: str) -> None:
+        """记录 pin。表满时不记录新 pin（宁缺毋滥，不逐出有效 pin）。"""
+        if not trace or not lease:
+            return
+        self._sticky_purge_expired()
+        if len(self._sticky) >= self._sticky_max and trace not in self._sticky:
+            return
+        self._sticky[trace] = (lease, now() + self._sticky_ttl)
+
+    def _sticky_clear(self, trace: str) -> None:
+        self._sticky.pop(trace, None)
+
+    async def _peek_head(self, creader: asyncio.StreamReader) -> bytes:
+        """偷看 HTTP 请求头（至第一个空行），用于提取粘性 hint。
+
+        只读头、不解析业务；失败（超时/非 HTTP/超大头）返回 ``b""``，
+        调用方按无 hint 处理。注意：读出的字节已从流里消费掉，调用方
+        须原样转发给上游。
+        """
+        try:
+            head = await asyncio.wait_for(creader.readuntil(b"\r\n\r\n"), timeout=0.5)
+        except (
+            asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError,
+            asyncio.TimeoutError,
+            ConnectionError,
+            OSError,
+        ):
+            return b""
+        if len(head) > 16384:
+            return b""
+        return head
+
+    def _select_target(self, sticky_trace: str = "") -> str | None:
         """为一条**新**连接选上游：最小 ``连接数 / 权重``，平局取字典序首个。
 
         等权 (1:1) 时退化为原来的“最少连接”，旧行为不变；权重越大，同样
         连接数下比值越小，新连接越倾向它。权重 ``<= 0`` 的目标由
         ``_parse_balance`` 摘出 ``_active``，这里再防御性跳过一次。
+
+        粘性：``sticky_trace`` 非空时先查 pin（同一 trace 的后续连接直接
+        走 pin 里的租约）；无 pin 时按正常均衡选目标并记录 pin。无 hint
+        时行为与旧版完全一致。
         """
+        if sticky_trace:
+            pinned = self._sticky_lookup(sticky_trace)
+            if pinned is not None:
+                return pinned
         if self._mode == "single":
-            return self._target.name
-        if not self._active:
+            chosen = self._target.name
+        elif not self._active:
             # 正常不会发生（全 0 权重被拒绝），防御性兜底。
             return None
+        else:
 
-        def _cost(name: str) -> tuple[float, str]:
-            weight = self._weights.get(name, 1.0)
-            # 权重无效时按无穷大处理：绝不把新连接送给权重 <= 0 的目标。
-            if (
-                isinstance(weight, bool)
-                or not isinstance(weight, (int, float))
-                or not math.isfinite(weight)
-                or weight <= 0
-            ):
-                return (float("inf"), name)
-            return (self._counts.get(name, 0) / float(weight), name)
+            def _cost(name: str) -> tuple[float, str]:
+                weight = self._weights.get(name, 1.0)
+                # 权重无效时按无穷大处理：绝不把新连接送给权重 <= 0 的目标。
+                if (
+                    isinstance(weight, bool)
+                    or not isinstance(weight, (int, float))
+                    or not math.isfinite(weight)
+                    or weight <= 0
+                ):
+                    return (float("inf"), name)
+                return (self._counts.get(name, 0) / float(weight), name)
 
-        return min(self._active, key=_cost)
+            chosen = min(self._active, key=_cost)
+        if sticky_trace:
+            self._sticky_record(sticky_trace, chosen)
+        return chosen
 
     # —— 转发 ——
 
     async def _handle(self, creader: asyncio.StreamReader, cwriter: asyncio.StreamWriter) -> None:
-        name = self._select_target()
+        # 粘性：先偷看 HTTP 请求头里的 X-Bridge-Sticky（trace），同一 trace 的
+        # 两次调用（env PUT 与 session/new）路由到同一租约，消除 env 分裂。
+        # 偷看失败则无 hint，走正常均衡；偷看读出的字节须原样转发给上游。
+        head = await self._peek_head(creader)
+        trace = _extract_sticky_trace(head)
+        name = self._select_target(sticky_trace=trace)
         up = self.upstreams.get(name) if name is not None else None
         if up is None or self._closed:
             cwriter.close()
@@ -444,6 +575,10 @@ class ColabProxy:
         try:
             ureader, uwriter = await asyncio.open_connection(up.host, up.port)
         except (OSError, ValueError, OverflowError) as exc:
+            # 粘性目标拨号失败：清除 pin，让重试重新均衡；不自动换上游
+            # （env 尚未落盘，换上游会造成 env 分裂）。
+            if trace:
+                self._sticky_clear(trace)
             # 只关闭当前连接；不自动重试到另一个上游（避免掩盖后端故障）。
             log(
                 f"connect {up.name} {up.host}:{up.port} failed: {exc}"
@@ -472,6 +607,10 @@ class ColabProxy:
         self._counts[up.name] = self._counts.get(up.name, 0) + 1
         self._write_status()
         try:
+            if head:
+                # 偷看时已消费的请求头原样转发，客户端无感知。
+                uwriter.write(head)
+                await uwriter.drain()
             await asyncio.gather(
                 self._pump(creader, uwriter),
                 self._pump(ureader, cwriter),
@@ -515,6 +654,7 @@ class ColabProxy:
             "generation": self._generation,
             "applied_at": self._applied_at or now(),
             "connections": dict(self._counts),
+            "sticky": len(self._sticky),
             "updated": now(),
         }
         # generation 跟着 control 走；这里记录的是“已生效”的 generation。

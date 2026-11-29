@@ -323,6 +323,131 @@ class ColabProxyTest(unittest.IsolatedAsyncioTestCase):
         )
         await self._close(w)
 
+    async def _connect_http(self, trace: str | None = None, header_name: str = "X-Bridge-Sticky"):
+        """发一条带粘性头的 HTTP 请求，返回 (reader, writer, head)。
+
+        上游会立刻写 label（A:/B:/C:），再把收到的 head 原样 echo 回来
+        （前缀 label + ":"），因此读 label 可判定落点，读 echo 可验证
+        偷看的字节被原样转发。
+        """
+        r, w = await self._connect()
+        head = b"POST /v1/fs/put?dest=/tmp/.acp-env HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        if trace is not None:
+            head += f"{header_name}: {trace}\r\n".encode("ascii")
+        head += b"Content-Length: 0\r\n\r\n"
+        w.write(head)
+        await w.drain()
+        return r, w, head
+
+    async def test_sticky_same_trace_same_upstream(self) -> None:
+        """同一 trace 的两次调用 pin 到同一租约（env PUT 与 session/new 的场景）。
+
+        等权均衡、无 hint 时第二次会去最少连接的另一租约；带同一 trace 时
+        第二次必须仍落第一次的租约，且偷看的请求头被原样转发给上游。
+        """
+        self._write_balance(
+            ["colab-a", "colab-b", "colab-c"],
+            {"colab-a": 1, "colab-b": 1, "colab-c": 1},
+            1,
+        )
+        await self._wait_status(lambda d: d.get("mode") == "balance")
+
+        # 第一次：全 0 连接，平局取字典序首个 colab-a；记录 pin。
+        r1, w1, head1 = await self._connect_http("trace-1")
+        self.assertEqual(await r1.readexactly(2), b"A:")
+        # 偷看的头原样转发：上游 echo 回 "A:" + head。
+        self.assertEqual(await r1.readexactly(len(head1) + 2), b"A:" + head1)
+
+        # 第二次：同一 trace。无粘性时均衡会选 B/C（A 已有 1 连接）；
+        # 有粘性时必须仍落 A。
+        r2, w2, head2 = await self._connect_http("trace-1")
+        self.assertEqual(await r2.readexactly(2), b"A:")
+        self.assertEqual(await r2.readexactly(len(head2) + 2), b"A:" + head2)
+
+        # 第三次：不同 trace，无 pin，走均衡。A=2, B=0, C=0 → B。
+        r3, w3, _head3 = await self._connect_http("trace-2")
+        self.assertEqual(await r3.readexactly(2), b"B:")
+
+        # 第四次：无头，走均衡。A=2, B=1, C=0 → C。
+        r4, w4, _head4 = await self._connect_http(None)
+        self.assertEqual(await r4.readexactly(2), b"C:")
+
+        st = await self._wait_status(lambda d: d.get("sticky") == 2)
+        self.assertEqual(st["sticky"], 2, "trace-1 与 trace-2 各一个 pin")
+        await self._close(w1, w2, w3, w4)
+
+    async def test_sticky_header_case_insensitive(self) -> None:
+        """头名大小写不敏感：小写的 x-bridge-sticky 同样能 pin。"""
+        self._write_balance(["colab-a", "colab-b"], {"colab-a": 1, "colab-b": 1}, 1)
+        await self._wait_status(lambda d: d.get("mode") == "balance")
+
+        r1, w1, _ = await self._connect_http("trace-ci", "X-Bridge-Sticky")
+        self.assertEqual(await r1.readexactly(2), b"A:")
+        # 小写头名、同一 trace：必须仍落 A（均衡会选 B）。
+        r2, w2, _ = await self._connect_http("trace-ci", "x-bridge-sticky")
+        self.assertEqual(await r2.readexactly(2), b"A:")
+        await self._close(w1, w2)
+
+    async def test_sticky_expired_pin_rebalances(self) -> None:
+        """过期的 pin 被忽略，重新按均衡选路。"""
+        self._write_balance(["colab-a", "colab-b"], {"colab-a": 1, "colab-b": 1}, 1)
+        await self._wait_status(lambda d: d.get("mode") == "balance")
+        # 直接注入一个已过期的 pin（指向 colab-b）。
+        self.proxy._sticky["trace-exp"] = ("colab-b", 0.0)
+        r, w, _ = await self._connect_http("trace-exp")
+        # pin 过期被清除；全 0 连接平局取字典序首个 colab-a，不是 pin 的 B。
+        self.assertEqual(await r.readexactly(2), b"A:")
+        await self._close(w)
+
+    async def test_sticky_dead_target_falls_back(self) -> None:
+        """pin 指向的目标已不在 active 集时，忽略 pin、按均衡选路。"""
+        self._write_balance(["colab-a", "colab-b"], {"colab-a": 1, "colab-b": 1}, 1)
+        await self._wait_status(lambda d: d.get("mode") == "balance")
+        # 注入一个有效 pin，指向 colab-a。
+        self.proxy._sticky["trace-dead"] = ("colab-a", 9999999999.0)
+        # 把 colab-a 权重降为 0（摘掉），只剩 colab-b。
+        self._write_balance(["colab-a", "colab-b"], {"colab-a": 0, "colab-b": 1}, 2)
+        await self._wait_status(
+            lambda d: d.get("generation") == 2 and d.get("mode") == "balance"
+        )
+        r, w, _ = await self._connect_http("trace-dead")
+        # pin 的 colab-a 已不在 active 集，忽略 pin，走均衡 → colab-b。
+        self.assertEqual(await r.readexactly(2), b"B:")
+        await self._close(w)
+
+    def test_extract_sticky_trace(self) -> None:
+        """_extract_sticky_trace：正常、大小写、缺失、非法值。"""
+        self.assertEqual(
+            cp._extract_sticky_trace(
+                b"POST /x HTTP/1.1\r\nHost: h\r\nX-Bridge-Sticky: abc-123_.\r\n\r\n"
+            ),
+            "abc-123_.",
+        )
+        self.assertEqual(
+            cp._extract_sticky_trace(b"GET / HTTP/1.1\r\nx-bridge-sticky: t1\r\n\r\n"),
+            "t1",
+        )
+        self.assertEqual(cp._extract_sticky_trace(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n"), "")
+        self.assertEqual(cp._extract_sticky_trace(b""), "")
+        # 非法值：含空格/斜杠、过长、空。
+        self.assertEqual(
+            cp._extract_sticky_trace(b"GET / HTTP/1.1\r\nX-Bridge-Sticky: a b\r\n\r\n"), ""
+        )
+        self.assertEqual(
+            cp._extract_sticky_trace(b"GET / HTTP/1.1\r\nX-Bridge-Sticky: a/b\r\n\r\n"), ""
+        )
+        self.assertEqual(
+            cp._extract_sticky_trace(
+                b"GET / HTTP/1.1\r\nX-Bridge-Sticky: " + b"x" * 129 + b"\r\n\r\n"
+            ),
+            "",
+        )
+        self.assertEqual(
+            cp._extract_sticky_trace(b"GET / HTTP/1.1\r\nX-Bridge-Sticky:\r\n\r\n"), ""
+        )
+        # 非 ASCII 头块不崩。
+        self.assertEqual(cp._extract_sticky_trace(b"\xff\xfe\r\n\r\n"), "")
+
     async def test_legacy_control_runs_single_mode(self) -> None:
         self._write_control("colab-b", 3)
         st = await self._wait_status(lambda d: d.get("generation") == 3)
