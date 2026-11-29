@@ -96,8 +96,11 @@ func init() {
 			},
 		},
 		Probe: Probe{
-			Argv:      []string{"--list-models"},
-			ExpectAll: []string{"GPTLoad gateway", "gptload/deepseek-flash"},
+			Argv: []string{"--list-models"},
+			// 2026-11-29 实测（command-code 1.93.2，Colab）：--list-models 把
+			// gptload provider 印成 "gptload (byok)" 小节，不存在 "GPTLoad gateway"
+			// 这一串；旧期望导致每次建会话都在探针处 fail-closed。只认模型行。
+			ExpectAll: []string{"gptload/deepseek-flash"},
 			Timeout:   30 * time.Second,
 		},
 		HistoryDir: "~/.commandcode/projects/",
