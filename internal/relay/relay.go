@@ -675,15 +675,49 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "role": "relay", "agents": n, "enabled": s.Enabled()})
 }
 
-// ServeBackend 在 ln 上接受连接并转发给名为 name 的执行端，直到 ln 关闭。
+// ServeBackend 在 ln 上接受连接并转发给执行端，直到 ln 关闭。
+//
+// name 只是启动时的名义持有者：同一端口可能被多个后端复用
+// （SyncBackends 的 holderOf 路径），名义持有者死掉/被删后仍有别的
+// 后端共用这个 listener。每条连接按当前状态解析实际应服务的后端
+// （优先选已挂载执行端的），而不是沿用启动时捕获的 name，
+// 否则死后端会一直吃掉该端口的流量（19002 上 colab 空载拒绝，
+// 活着的 colab-a 永远收不到连接）。
 func (s *Server) ServeBackend(ln net.Listener, name string) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go s.handleConn(conn, name)
+		go s.handleConn(conn, s.backendForListener(ln, name))
 	}
+}
+
+// backendForListener 返回当前应服务该 listener 的后端名。
+// 在共用同一 listener 的后端里，优先选已挂载执行端（agents 里有）的；
+// 都没挂载时回落到启动时的 name（handleConn 会按空载拒绝）。
+// 只读快照：先取共用名（specMu），再查挂载（mu），两把锁不同时持有。
+func (s *Server) backendForListener(ln net.Listener, fallback string) string {
+	s.specMu.Lock()
+	names := make([]string, 0, 4)
+	for n, l := range s.listeners {
+		if l == ln {
+			names = append(names, n)
+		}
+	}
+	s.specMu.Unlock()
+	if len(names) == 0 {
+		return fallback
+	}
+	sort.Strings(names)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, n := range names {
+		if _, ok := s.agents[n]; ok {
+			return n
+		}
+	}
+	return fallback
 }
 
 // Close 断开所有执行端。挂起的请求随隧道关闭立即失败。
