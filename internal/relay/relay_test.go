@@ -899,3 +899,42 @@ func TestRelayDisconnectLogsLiveStreams(t *testing.T) {
 		t.Fatalf("REGISTER-REPLACED 应记下旧隧道流数 old_streams=2，实际：%q", line)
 	}
 }
+
+// 共享端口上死后端不应吃掉流量：名义持有者（先绑定的）无执行端时，
+// 连接应解析到共用该 listener 且已挂载执行端的后端；
+// 都无执行端时回落到名义持有者（handleConn 再按空载拒绝）。
+func TestSharedAddrResolvesToLiveBackend(t *testing.T) {
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	s := New(Config{Token: testToken, Logf: func(string, ...any) {},
+		BackendsSource: func() []BackendSpec {
+			return []BackendSpec{
+				{Name: "colab", Addr: addr},   // 先绑定，成为名义持有者
+				{Name: "colab-a", Addr: addr}, // 复用同一 listener
+			}
+		}})
+	defer s.CloseBackends()
+	if added, _ := s.SyncBackends(); len(added) != 2 {
+		t.Fatalf("两个后端都应挂上: +%v", added)
+	}
+	s.specMu.Lock()
+	ln := s.listeners["colab"]
+	if ln == nil || s.listeners["colab-a"] != ln {
+		s.specMu.Unlock()
+		t.Fatal("两个后端应共用同一个 listener")
+	}
+	s.specMu.Unlock()
+	// 只有 colab-a 挂了执行端（用非空 agent 占位；解析只看有没有）。
+	s.mu.Lock()
+	s.agents["colab-a"] = &agent{name: "colab-a"}
+	s.mu.Unlock()
+	if got := s.backendForListener(ln, "colab"); got != "colab-a" {
+		t.Fatalf("共享端口应解析到已挂载的 colab-a，实际 %q", got)
+	}
+	// colab-a 下线后回落到名义持有者。
+	s.mu.Lock()
+	delete(s.agents, "colab-a")
+	s.mu.Unlock()
+	if got := s.backendForListener(ln, "colab"); got != "colab" {
+		t.Fatalf("都无执行端时应回落到名义持有者，实际 %q", got)
+	}
+}

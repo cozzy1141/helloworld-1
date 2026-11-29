@@ -205,6 +205,20 @@ func rotationUsable(l ColabLease, now time.Time) bool {
 	return l.ExpiresAt <= 0 || l.ExpiresAt > now.Unix()
 }
 
+// leaseLive 报告一条租约是否仍在服务：状态为 active/starting 且未过期。
+// 终态（stopped/lost/failed）与过期租约都不算活，哪怕它的 role 仍是 active。
+func leaseLive(l ColabLease, now int64) bool {
+	switch strings.ToLower(strings.TrimSpace(l.Status)) {
+	case "active", "starting":
+	default:
+		return false
+	}
+	if l.ExpiresAt > 0 && l.ExpiresAt <= now {
+		return false
+	}
+	return true
+}
+
 // LeaseFor 返回某个后端的租约。runtime id 明确指向某条记录时以它为准；
 // 否则按后端名匹配，但 stale lost/过期记录不能顶掉 rotation active。
 //
@@ -259,7 +273,8 @@ type ColabAdmission struct {
 	// 新会话经 colab_proxy 会落到 warm 上。Lease 此时就是 warm 租约。
 	ViaWarm bool
 	// ViaPool 表示本次准入用的是 role=pool 的扩容租约：pool 不参与
-	// active/warm 轮转，但和 active 一样接新会话。
+	// active/warm 轮转，但和 active 一样接新会话；本后端租约已死时
+	// 兜底到健康的池租约，Lease 此时就是池租约。
 	ViaPool bool
 	Lease   ColabLease
 	Drain   ColabControl
@@ -327,12 +342,32 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	}
 
 	status := strings.ToLower(strings.TrimSpace(lease.Status))
-	if status == "" {
+	// 租约已死（终态或过期）：先兜底到健康的池租约再判，找不到才报原原因。
+	// 轮转 active 死掉后，文件里 backend="colab" 只剩终态记录，健康的池
+	// 租约（colab-a/b/c）是另一后端名；不兜底就永远 admit=false。
+	deadReason := ""
+	switch status {
+	case "":
 		if pol.RequiresLease() {
 			return fatal(WaitReasonLeaseUnknown, "colab lease unknown")
 		}
-	} else if status != "active" {
-		return fatal(WaitReasonLeaseExpired, "colab lease "+status)
+	case "active", "starting":
+		if lease.ExpiresAt > 0 && lease.ExpiresAt <= now.Unix() {
+			deadReason = "colab lease expired"
+		}
+	default:
+		deadReason = "colab lease " + status
+	}
+	if deadReason != "" && lease.Backend == "colab" && m.Colab != nil {
+		if fb, ok := m.Colab.fallbackLease(now, pol.RotationLeadS); ok {
+			lease = fb
+			adm.Lease = fb
+			adm.ViaPool = true
+			deadReason = ""
+		}
+	}
+	if deadReason != "" {
+		return fatal(WaitReasonLeaseExpired, deadReason)
 	}
 
 	// degraded 是探活失败的中间态：停接新会话，但已有会话的接续不受影响
@@ -432,6 +467,10 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		adm.Reason = "colab ready via warm（" + shortDuration(adm.RemainingS) + " left）"
 	case adm.ViaWarm:
 		adm.Reason = "colab ready via warm"
+	case adm.ViaPool && adm.RemainingS >= 0:
+		adm.Reason = "colab ready via pool（" + shortDuration(adm.RemainingS) + " left）"
+	case adm.ViaPool:
+		adm.Reason = "colab ready via pool"
 	case adm.RemainingS >= 0:
 		adm.Reason = "colab ready（" + shortDuration(adm.RemainingS) + " left）"
 	default:
@@ -614,6 +653,45 @@ func (s *ColabRuntimeState) ColabLeases() []ColabLease {
 	return out
 }
 
+// HealthyPoolLease 返回剩余时间最长的健康池租约：role=pool、status=active、
+// 未 degraded、未 draining、未过期。没有时返回 false。
+func (s *ColabRuntimeState) HealthyPoolLease(now time.Time) (ColabLease, bool) {
+	if s == nil {
+		return ColabLease{}, false
+	}
+	nowUnix := now.Unix()
+	var best *ColabLease
+	for _, l := range s.ColabLeases() {
+		if !strings.EqualFold(strings.TrimSpace(l.Role), "pool") {
+			continue
+		}
+		if !leaseLive(l, nowUnix) || l.Degraded || l.Draining {
+			continue
+		}
+		if best == nil || l.ExpiresAt > best.ExpiresAt {
+			c := l
+			best = &c
+		}
+	}
+	if best == nil {
+		return ColabLease{}, false
+	}
+	return *best, true
+}
+
+// fallbackLease 在当前租约已死时找一个健康的接替租约：先取 RotationView
+// 的 active（已按 live 过滤，可能是健康的池租约），再找剩余时间最长的
+// 健康池租约。都没有时返回 false。
+func (s *ColabRuntimeState) fallbackLease(now time.Time, leadS int) (ColabLease, bool) {
+	if s == nil {
+		return ColabLease{}, false
+	}
+	if rot := s.RotationView(now, leadS); rot.Active != nil && leaseLive(*rot.Active, now.Unix()) {
+		return *rot.Active, true
+	}
+	return s.HealthyPoolLease(now)
+}
+
 // —— 热轮转多租约视图 ——
 //
 // 状态源只有一个：admin 发布的 colab-lease.json（LEASE-ROTATION.md §7.1），
@@ -655,9 +733,16 @@ func (s *ColabRuntimeState) RotationView(now time.Time, leadS int) ColabRotation
 		}
 		switch strings.ToLower(strings.TrimSpace(l.Role)) {
 		case "warm":
-			warmCands = append(warmCands, l)
+			// 只认仍在服务的 warm：终态 warm 不能接班。
+			if leaseLive(l, now.Unix()) {
+				warmCands = append(warmCands, l)
+			}
 		case "active":
-			activeCands = append(activeCands, l)
+			// 只认仍在服务的 active：终态租约的 role 常年残留 active，
+			// 不过滤就会把已停用的租约当成当前 active。
+			if leaseLive(l, now.Unix()) {
+				activeCands = append(activeCands, l)
+			}
 		}
 	}
 	// role 为空的旧文件：backend="colab" 且 active 的那条就是 active。

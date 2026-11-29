@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/executor"
 )
 
 // Files 是同步的配置文件名。
@@ -76,4 +77,69 @@ func Sync(ctx context.Context, c *client.Client, remoteDir string, logf func(for
 		}
 		logf("AUTH-PUSH %s bytes=%d", name, len(data))
 	}
+}
+
+// SyncAll 把 pi 认证同步到全部 Colab 池后端。
+//
+// 代理按连接均衡：单次 Sync 只推到随机一个池成员；会话落在另一成员上时，
+// 该成员若无认证，session/new 直接报 authRequired。SyncAll 先按既有行为
+// 推给主目标 c，再枚举执行端策略（executors dir）里 kind=colab 且有
+// listen.backend 端口的后端，直连各 relay 端口各推一份，消除
+// “推到了 A、会话落在 B”的不一致。直推失败只记日志、不阻塞建会话。
+// executorsDir 为空时取 ~/.config/bridge/executors。
+func SyncAll(ctx context.Context, c *client.Client, remoteDir string, executorsDir string, logf func(format string, args ...any)) {
+	Sync(ctx, c, remoteDir, logf)
+	if executorsDir == "" {
+		executorsDir = defaultExecutorsDir()
+	}
+	pols, err := executor.LoadDir(executorsDir)
+	if err != nil {
+		if logf != nil {
+			logf("AUTH-PUSH-ALL executors dir %s: %v", executorsDir, err)
+		}
+		return
+	}
+	for _, p := range pols {
+		if !p.IsColab() || p.Listen.Backend <= 0 {
+			continue
+		}
+		b := client.Backend{
+			Name:      p.Name,
+			URL:       p.BackendURL(),
+			TokenFile: expandHome(p.TokenFile),
+		}
+		cc := client.New(b)
+		if logf != nil {
+			logf("AUTH-PUSH-ALL backend=%s port=%d", p.Name, p.Listen.Backend)
+		}
+		Sync(ctx, cc, remoteDir, logf)
+	}
+}
+
+// defaultExecutorsDir 返回默认执行端策略目录。
+func defaultExecutorsDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "bridge", "executors")
+}
+
+// expandHome 把开头的 ~ 展开成用户家目录。
+func expandHome(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || !strings.HasPrefix(s, "~") {
+		return s
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return s
+	}
+	if s == "~" {
+		return home
+	}
+	if strings.HasPrefix(s, "~/") {
+		return filepath.Join(home, s[2:])
+	}
+	return s
 }

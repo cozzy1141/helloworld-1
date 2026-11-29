@@ -2011,7 +2011,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// 在这里同步一次，否则 Pi 在 session/new 报 authRequired 起不来。
 		// 与 shim 的 prepareBackend 同款门控；失败只记日志、不阻塞建会话。
 		if r.cfg.rt != nil && r.cfg.rt.Config().SyncPiAuth && sched.Class(r.cfg.agent) == "pi" {
-			piauth.Sync(ctx, c, piauth.RemoteAgentDir(target.Health), r.logf)
+			piauth.SyncAll(ctx, c, piauth.RemoteAgentDir(target.Health), "", r.logf)
 		}
 
 		argv, envPath, err := buildArgv(ctx, c, f.adapter, f.adapterArgs, r.envPairs, f.envFile, r.cfg.trace)
