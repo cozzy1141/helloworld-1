@@ -405,3 +405,26 @@ func TestPoolScore(t *testing.T) {
 		t.Fatalf("FreeSessions=5 时 score=%.2f，应≈4.55", got)
 	}
 }
+
+// TestInflightExpiresPerReservation 是在途计数累积 bug 的回归单测：旧实现
+// 每次预留都刷新整条目的 TTL，导致 burst 里计数越积越多（实测 colab-c
+// 到 14 仍不回落），最终会把空闲租约也算满。新实现每条预留独立到期。
+func TestInflightExpiresPerReservation(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	now := time.Now()
+	if err := m.Colab.ReserveInflight("colab-a", InflightTTL, now); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	if err := m.Colab.ReserveInflight("colab-a", InflightTTL, now.Add(50*time.Second)); err != nil {
+		t.Fatalf("reserve again: %v", err)
+	}
+	// T+61 秒：第一条已过期，第二条仍在 → 1。
+	if got := m.Colab.InflightCounts(now.Add(61 * time.Second)); got["colab-a"] != 1 {
+		t.Fatalf("61 秒后应只剩 1 条，实际 %+v", got)
+	}
+	// T+111 秒：两条都过期 → 0。
+	if got := m.Colab.InflightCounts(now.Add(111 * time.Second)); len(got) != 0 {
+		t.Fatalf("111 秒后应全部过期: %+v", got)
+	}
+}
