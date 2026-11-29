@@ -85,6 +85,11 @@ func TestStatusRoundTripAndSort(t *testing.T) {
 	if err := WriteStatus(path, st); err != nil {
 		t.Fatal(err)
 	}
+	if fi, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o644 {
+		t.Fatalf("状态文件应 0644（dash 与宿主工具须能读），得到 %o", fi.Mode().Perm())
+	}
 	got, err := LoadStatus(path)
 	if err != nil {
 		t.Fatal(err)

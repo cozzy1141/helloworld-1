@@ -266,7 +266,10 @@ func writeJSONAtomic(path string, v any) error {
 	}
 	name := tmp.Name()
 	defer os.Remove(name)
-	if err := tmp.Chmod(0o600); err != nil {
+	// 状态/控制文件是展示与运维数据（dash、宿主工具都要读），不能 0600：
+	// relay 以 root 跑时写出的文件会变成 root:root 0600，宿主侧 collin/dash
+	// 读到 permission denied（2026-11-29 实测 relay-status.json 因此不可读）。
+	if err := tmp.Chmod(0o644); err != nil {
 		tmp.Close()
 		return err
 	}
