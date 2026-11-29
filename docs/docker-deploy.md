@@ -58,6 +58,15 @@ docker build --target executor --build-arg VERSION=2.0.0 -t bridge-executor:2.0.
 
 ## 2. 分发端（relay）
 
+> **控制面合并部署是唯一正确姿势**：本控制面的 relay 必须是单进程多 group
+> （bridge executor relay -all，见 deploy/docker/compose.control.yml /
+> run-control-docker.sh），同时托管 18880（agent）与 18881（colab）。
+> compose.relay.yml 是独立单后端部署专用：它启动旧 bridge relay 入口，
+> 该入口会丢弃 Cmd、只起 agent 一个后端。2026-11-29 事故：用它重建
+> bridge-relay 后 19002-19005 与 18881 全灭，colab 通道断了数小时。
+> 入口脚本现已在检测到合并策略时自动切到 -all，但部署仍应走
+> compose.control.yml，不要用本文件重建控制面的 relay。
+
 ### 2.1 启动
 
 ```bash

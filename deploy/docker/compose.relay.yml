@@ -1,5 +1,11 @@
 # 分发端（relay）Docker Compose。
 #
+# 注意：独立单后端部署专用。控制面合并部署（agent + colab 多 group）请用
+# deploy/docker/compose.control.yml。2026-11-29 事故：用本文件重建
+# bridge-relay 会丢弃合并 Cmd、只起 agent 后端，导致 19002-19005 与 18881 全灭。
+# 另：relay 镜像默认以 uid 10001 运行，宿主挂载的 700 策略目录对其不可读，
+# 合并部署必须以 --user 1000:1000（或 compose.control.yml）启动。
+#
 #   cp relay.env.example relay.env && chmod 600 relay.env   # 填 RELAY_TOKEN
 #   docker compose -f compose.relay.yml up -d --build
 #   curl -s http://127.0.0.1:8780/v1/health
