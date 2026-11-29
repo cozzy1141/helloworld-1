@@ -791,7 +791,20 @@ class RotationController:
         绝不根据连接数或其他信号猜负载。free_sessions 优先取健康快照的显式
         字段；没有时由 sessions/max_sessions 派生，二者也读不到同样回落 1.0。
         返回 (weight, inputs) 供状态文件回显。
+
+        例外：健康探活失败（entry 的 source 为 "proxy"，即 _read_backend_health
+        返回 None，后端 relay 端口无响应/503）时权重为 0.0，代理将其摘出
+        _active，不再把新连接送给死后端。健康恢复后下次快照自动回正权重。
         """
+        # 健康探活失败：后端不可达，权重 0（代理摘出），不回落 1.0。
+        if isinstance(entry, dict) and entry.get("source") == "proxy":
+            inputs: dict[str, Any] = {
+                "load_per_cpu": None,
+                "free_sessions": None,
+                "weight": 0.0,
+                "unreachable": True,
+            }
+            return 0.0, inputs
         ratio = rot.load_per_cpu(entry)
         free = rot._entry_number(entry, "free_sessions")
         if free is None:

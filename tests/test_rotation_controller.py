@@ -1468,6 +1468,27 @@ class PoolControllerTest(unittest.TestCase):
         self.assertEqual(self._control()["weights"]["colab-b"], 1.0)
         self.assertIsNone(self._state()["proxy"]["weight_inputs"]["colab-b"]["load_per_cpu"])
 
+    def test_unreachable_backend_gets_zero_weight(self):
+        # 健康探活失败（source="proxy"，relay 端口无响应/503）的后端权重为 0，
+        # 代理将其摘出 _active，不再把新连接送给死后端；健康端权重不受影响。
+        self._enable_pool_three_accounts()
+        self._write_control(target="colab-a", targets=["colab-a", "colab-b"], generation=1)
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a", expires_at=NOW + 20000),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL),
+            ]
+        )
+        load = {
+            "colab-a": {"load1": 1.0, "cpu": 1.0, "sessions": 2, "max_sessions": 8, "source": "health"},
+            "colab-b": {"source": "proxy", "sessions": 0},
+        }
+        ctl = self._controller(mgr, backend_load_provider=lambda: load)
+        ctl.tick(NOW)
+        self.assertEqual(self._control()["weights"]["colab-b"], 0.0)
+        self.assertTrue(self._state()["proxy"]["weight_inputs"]["colab-b"]["unreachable"])
+        self.assertGreater(self._control()["weights"]["colab-a"], 0.0)
+
     def test_all_zero_weights_keep_previous_set(self):
         self._enable_pool_three_accounts()
         self._write_control(target="colab-a", targets=["colab-a", "colab-b"], generation=1)
