@@ -1824,7 +1824,8 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	ctx := context.Background()
 	mgr := sched.NewManager(cfg.policy, sched.OpenStore(""))
 	opts := preflight.Options{NeedSession: true, Agent: cfg.agent, EstMB: cfg.estMB, RemoteOnly: true,
-		Routing: &cfg.policy.Routing, AdapterPath: f.adapter}
+		Routing: &cfg.policy.Routing, AdapterPath: f.adapter,
+		ExecutorsDir: filepath.Join(filepath.Dir(f.cfgPath), "executors")}
 	targets, rejected := remoteTargets(cfg.rt, ctx, f.backend, opts, f.fallback, cfg.trace)
 	queueStarted, targets, rejected := waitForTargets(cfg.rt, ctx, f, opts, cfg.agent, cfg.estMB, cfg.trace, targets, rejected)
 	r := newAcpRunner(f, cfg, mgr, envPairs, queueStarted, targets)

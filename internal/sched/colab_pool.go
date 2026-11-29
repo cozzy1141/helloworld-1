@@ -1,0 +1,252 @@
+// P0-3 多租约准入 + 在途预留（2026-11-29）。
+//
+// 背景：准入只评估 proxy 探活采样到的一个租约（colabAdmission 只算传入的
+// Candidate），池里其它租约（尤其是 role=active 的 colab-d）根本不在候选集
+// 里；30 秒健康缓存 + 无在途预留导致 burst 全挤同一台（P0-2：6 路探针全落
+// colab-b，colab-d 0 路，尽管 d 更健康、剩余时间更长）。
+//
+// 本文件实现 K8s filter→score→bind + Envoy P2C 防聚集 + Netflix 在途预留的
+// 最小版（只取模式与算法，不装本体）：
+//   - ColabAdmissionForPool：对全部候选租约各算一份准入（复用 colabAdmission
+//     的全部门限），按 free_sessions/(1+load_per_cpu) 打分取最优；全部不
+//     合格才拒绝。
+//   - 在途预留：选中租约后记一笔 +1（60 秒 TTL，文件持久化，见下）；打分与
+//     槽位门限都扣掉在途数，burst 不再全挤同一台。
+//
+// 为什么预留要落文件而不是放内存：调用方（acp-remote / bridge exec）都是一
+// 次性进程，每次派发都是新进程；内存计数器跨进程看不见，防不了 herd。
+// 文件用 updateJSON 的 flock + 原子重命名，多个一次性进程并发写是安全的；
+// TTL 到期自动失效，进程崩溃也不泄漏（最多 60 秒的保守低估）。
+package sched
+
+import (
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// InflightTTL 是在途预留的有效期：覆盖一次 Initialize（最长 60 秒超时），
+// 到期自动失效；绑定成功后调用方也可显式释放（ReleaseColabInflight）。
+const InflightTTL = 60 * time.Second
+
+// —— 在途预留（文件持久化，colab-inflight.json，与 colab-lease.json 同目录）——
+
+type inflightEntry struct {
+	Count     int   `json:"count"`
+	ExpiresAt int64 `json:"expires_at"`
+}
+
+type inflightFile struct {
+	Version      int                      `json:"version"`
+	Reservations map[string]inflightEntry `json:"reservations"`
+}
+
+// inflightPath 由租约文件位置推导；租约状态未启用时返回 ""（预留关闭）。
+func (s *ColabRuntimeState) inflightPath() string {
+	if s == nil || s.LeasePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.LeasePath), "colab-inflight.json")
+}
+
+// InflightCounts 返回各后端未过期的在途预留数。文件缺失/损坏按空处理。
+func (s *ColabRuntimeState) InflightCounts(now time.Time) map[string]int {
+	out := map[string]int{}
+	p := s.inflightPath()
+	if p == "" {
+		return out
+	}
+	var f inflightFile
+	if readJSON(p, &f) != nil {
+		return out
+	}
+	for name, e := range f.Reservations {
+		if e.Count > 0 && e.ExpiresAt > now.Unix() {
+			out[name] = e.Count
+		}
+	}
+	return out
+}
+
+// ReserveInflight 给某后端记一笔在途 +1，TTL 内有效。写失败时返回错误，
+// 调用方应忽略（预留是尽力而为的防聚集提示，不应阻塞准入）。
+func (s *ColabRuntimeState) ReserveInflight(backend string, ttl time.Duration, now time.Time) error {
+	p := s.inflightPath()
+	if p == "" || backend == "" {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = InflightTTL
+	}
+	return updateJSON(p, &inflightFile{Version: 1, Reservations: map[string]inflightEntry{}},
+		func(v any) error {
+			f := v.(*inflightFile)
+			if f.Reservations == nil {
+				f.Reservations = map[string]inflightEntry{}
+			}
+			// 顺手清掉过期条目，避免文件无限增长。
+			for name, e := range f.Reservations {
+				if e.ExpiresAt <= now.Unix() {
+					delete(f.Reservations, name)
+				}
+			}
+			e := f.Reservations[backend]
+			e.Count++
+			e.ExpiresAt = now.Add(ttl).Unix()
+			f.Reservations[backend] = e
+			return nil
+		})
+}
+
+// ReleaseInflight 给某后端减一笔在途（绑定成功/失败后调用；TTL 会兜底）。
+func (s *ColabRuntimeState) ReleaseInflight(backend string) error {
+	p := s.inflightPath()
+	if p == "" || backend == "" {
+		return nil
+	}
+	return updateJSON(p, &inflightFile{Version: 1, Reservations: map[string]inflightEntry{}},
+		func(v any) error {
+			f := v.(*inflightFile)
+			e, ok := f.Reservations[backend]
+			if !ok || e.Count <= 0 {
+				return errNoWrite
+			}
+			e.Count--
+			if e.Count <= 0 {
+				delete(f.Reservations, backend)
+			} else {
+				f.Reservations[backend] = e
+			}
+			return nil
+		})
+}
+
+// ReleaseColabInflight 是 Manager 上的便捷方法（供调用方在绑定结束后清预留）。
+func (m *Manager) ReleaseColabInflight(backend string) {
+	if m == nil || m.Colab == nil || backend == "" {
+		return
+	}
+	_ = m.Colab.ReleaseInflight(backend)
+}
+
+// —— 多租约准入 ——
+
+// LiveLeasesForPool 返回租约文件里能接新会话的租约：状态 active/starting、
+// 未过期、未 degraded、未 draining。角色不限（active / warm / pool 都是
+// 服务新会话的角色；role 为空的旧记录也算）。按后端名排序，决策可复现。
+// 注意：排空/冷却/槽位/内存/负载等细门限不在这里判，留给 colabAdmission
+// 按每台的实时健康逐台算。
+func (s *ColabRuntimeState) LiveLeasesForPool(now time.Time) []ColabLease {
+	if s == nil {
+		return nil
+	}
+	nowUnix := now.Unix()
+	var out []ColabLease
+	for _, l := range s.ColabLeases() {
+		if !leaseLive(l, nowUnix) || l.Degraded || l.Draining {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+// ColabAdmissionForPool 对全部候选租约逐台准入并取最优（P0-3）。
+//
+// 每台都用 colabAdmission 的全部既有门限（租约/排空/冷却/槽位/内存/负载，
+// 阈值不变）；在途预留数从 free 里扣掉；打分按 free_sessions/(1+load_per_cpu)
+// （K8s LeastAllocated 的等价物：倾向空闲节点、分散负载）；只有全部不合
+// 格才拒绝。选中后记一笔在途预留（60 秒 TTL）。
+//
+// 调用方（preflight）负责把每台的实时健康探好、装进 Candidate；这里只做
+// 决策，不发网络请求。
+func (m *Manager) ColabAdmissionForPool(cands []Candidate, now time.Time, sessionSlots bool) ColabAdmission {
+	if m == nil {
+		return ColabAdmission{Admitted: false, Reason: "colab pool: scheduler not initialized", Code: WaitReasonLeaseUnknown}
+	}
+	if len(cands) == 0 {
+		return ColabAdmission{Admitted: false, Reason: "colab pool: no lease candidates", Code: WaitReasonLeaseUnknown}
+	}
+	var inflight map[string]int
+	if m.Colab != nil {
+		inflight = m.Colab.InflightCounts(now)
+	}
+	type scored struct {
+		adm   ColabAdmission
+		cand  Candidate
+		score float64
+	}
+	var admitted []scored
+	var rejects []string
+	rejectCode := ""
+	for _, c := range cands {
+		n := 0
+		if inflight != nil {
+			n = inflight[c.Name]
+		}
+		// 在途数折进 Sessions：槽位门限（colabAdmission 内）与打分都按
+		// “已用 + 在途”算，burst 里后到的派发自动避开刚被占的租约。
+		adj := c
+		adj.Sessions = c.Sessions + int64(n)
+		adm := m.colabAdmission(adj, now, sessionSlots)
+		if !adm.Admitted {
+			rejects = append(rejects, fmt.Sprintf("%s: %s", c.Name, adm.Reason))
+			if rejectCode == "" && adm.Code != "" {
+				rejectCode = adm.Code
+			}
+			continue
+		}
+		admitted = append(admitted, scored{adm: adm, cand: c, score: poolScore(c, n)})
+	}
+	if len(admitted) == 0 {
+		code := rejectCode
+		if code == "" {
+			code = WaitReasonLeaseUnknown
+		}
+		return ColabAdmission{
+			Admitted: false,
+			Reason:   fmt.Sprintf("colab pool: all %d leases rejected: %s", len(cands), strings.Join(rejects, "; ")),
+			Code:     code,
+		}
+	}
+	sort.SliceStable(admitted, func(i, j int) bool {
+		if admitted[i].score != admitted[j].score {
+			return admitted[i].score > admitted[j].score
+		}
+		if admitted[i].adm.RemainingS != admitted[j].adm.RemainingS {
+			return admitted[i].adm.RemainingS > admitted[j].adm.RemainingS
+		}
+		return admitted[i].cand.Name < admitted[j].cand.Name
+	})
+	best := admitted[0]
+	if m.Colab != nil {
+		// 尽力而为：写失败也不阻塞准入（防聚集降级为无预留）。
+		_ = m.Colab.ReserveInflight(best.cand.Name, InflightTTL, now)
+	}
+	best.adm.Reason = fmt.Sprintf("%s（pool 最优：%d 台通过，score=%.2f）",
+		best.adm.Reason, len(admitted), best.score)
+	return best.adm
+}
+
+// poolScore 按 free_sessions/(1+load_per_cpu) 打分：空闲越多、负载越低，
+// 分越高。没有会话容量信号（MaxSessions/FreeSessions 均为 0）时退回只按
+// 负载排（1/(1+load_per_cpu)）。inflight 是该租约的在途预留数，从 free
+// 里扣掉。
+func poolScore(c Candidate, inflight int) float64 {
+	var free int64 = -1
+	if c.MaxSessions > 0 {
+		free = int64(c.MaxSessions) - c.Sessions - int64(inflight)
+	} else if c.FreeSessions > 0 {
+		free = int64(c.FreeSessions) - int64(inflight)
+	}
+	loadPerCPU := 0.0
+	if c.CPU > 0 {
+		loadPerCPU = c.Load1 / float64(c.CPU)
+	}
+	if free < 0 {
+		return 1.0 / (1.0 + loadPerCPU)
+	}
+	return float64(free) / (1.0 + loadPerCPU)
+}

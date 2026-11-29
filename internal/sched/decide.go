@@ -151,11 +151,15 @@ type Candidate struct {
 	MemMaxMB     int64
 	// CgroupKnown 表示执行端真的读到了自己的 cgroup。false 时 MemWorkingMB
 	// 等数字不可信（旧执行端不报或容器内解析失败），展示要写 "-"。
-	CgroupKnown    bool
-	Load1          float64
-	CPU            int
-	Sessions       int64
-	MaxSessions    int
+	CgroupKnown bool
+	Load1       float64
+	CPU         int
+	Sessions    int64
+	MaxSessions int
+	// FreeSessions 是执行端自报的动态空闲会话数（新执行端才报；旧执行端为 0）。
+	// MaxSessions 为 0 时 pool 打分用它算 free；MaxSessions 有值时以
+	// MaxSessions-Sessions 为准（见 poolScore）。
+	FreeSessions   int
 	PressureFull10 float64
 
 	// —— 临时运行时（Colab）——
