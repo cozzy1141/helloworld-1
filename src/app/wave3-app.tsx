@@ -57,6 +57,7 @@ import type { ExecutionBackend, ExecutionBackendKind } from "../contracts/execut
 import type { Tool } from "../contracts/tool.ts";
 import type { VFS } from "../contracts/vfs.ts";
 import type { McpToolSource } from "../tools/mcpTools.ts";
+import { combineTools } from "../tools/mcpTools.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
 
 export interface Wave3AppOptions {
@@ -234,8 +235,6 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
         },
       })
     : undefined;
-  const generationTools: Tool[] = toolLoop ? [toolLoop.asTool()] : [];
-
   return {
     manager,
     opencodeSessionId,
@@ -255,7 +254,11 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     ...(runCommand ? { runCommand } : {}),
     ...(toolLoop ? { toolLoop } : {}),
-    generationTools,
+    // Live view: MCP tools connected from the UI after mount become callable
+    // on the next turn, without rebuilding the app shell.
+    get generationTools(): Tool[] {
+      return combineTools(toolLoop ? [toolLoop.asTool()] : [], mcp.agentTools());
+    },
   };
 }
 

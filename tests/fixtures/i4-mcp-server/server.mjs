@@ -13,7 +13,7 @@
 import { createServer } from "node:http";
 import { appendFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -24,7 +24,10 @@ const SCRATCH = process.env.I4_MCP_SCRATCH || "/tmp/i4-mcp-notes.log";
 const SERVER_NAME = "i4-real-mcp-server";
 
 function makeServer() {
-  const mcp = new McpServer({ name: SERVER_NAME, version: "1.0.0" }, { capabilities: { tools: {} } });
+  const mcp = new McpServer(
+    { name: SERVER_NAME, version: "1.0.0" },
+    { capabilities: { tools: {}, resources: {} } },
+  );
   mcp.registerTool(
     "get_server_time",
     {
@@ -55,6 +58,23 @@ function makeServer() {
       appendFileSync(SCRATCH, `${line}\n`, "utf8");
       return { content: [{ type: "text", text: `appended:${line}` }] };
     },
+  );
+  // Real MCP resources (P8): one fixed URI and one parameterized template.
+  mcp.registerResource(
+    "i4_status",
+    "i4://status",
+    { title: "I4 status", description: "Live fixture status, read via resources/read", mimeType: "text/plain" },
+    async (uri) => ({
+      contents: [{ uri: uri.toString(), mimeType: "text/plain", text: `i4-resource-status:${new Date().toISOString()}` }],
+    }),
+  );
+  mcp.registerResource(
+    "i4_note",
+    new ResourceTemplate("i4://notes/{id}", { list: undefined }),
+    { title: "I4 note by id", description: "Parameterized note resource", mimeType: "text/plain" },
+    async (uri, variables) => ({
+      contents: [{ uri: uri.toString(), mimeType: "text/plain", text: `i4-note-resource:${String(variables.id)}` }],
+    }),
   );
   return mcp;
 }

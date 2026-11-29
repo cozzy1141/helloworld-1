@@ -46,6 +46,14 @@ import {
   type McpClientLike,
   type McpToolSource,
 } from "../tools/mcpTools.ts";
+import {
+  createMcpResourceTools,
+  isMcpResourceSource,
+  LIST_MCP_RESOURCES_TOOL,
+  LIST_MCP_RESOURCE_TEMPLATES_TOOL,
+  READ_MCP_RESOURCE_TOOL,
+  type McpResourceSource,
+} from "../tools/mcpResources.ts";
 import type { McpToolDef } from "../mcp/client.ts";
 
 export interface ExposedMcpTool {
@@ -59,9 +67,16 @@ export interface ExposedMcpTool {
   inputSchema?: McpInputSchema;
 }
 
+/** Pi-style exposure: only `direct` tools are declared to the model. */
+export type McpToolExposure = "direct" | "codemode" | "deferred" | "hidden";
+
 export interface McpRegistryOptions {
   /** When true (default), write tools are never exposed. */
   readOnlyMode?: boolean;
+  /** Server-wide exposure. Default `direct` (declared to the model). */
+  exposure?: McpToolExposure;
+  /** Exact tool name or `*` pattern overrides, first matching pattern wins. */
+  toolExposure?: Record<string, McpToolExposure>;
   /** Explicit allowlist of write tools; ignored while readOnlyMode is true. */
   allowWriteTools?: string[];
   /** localStorage adapter for UI server configs (in-memory no-op under SSR). */
@@ -81,6 +96,23 @@ export interface McpRegistryOptions {
 }
 
 const RESULT_PREVIEW_CHARS = 240;
+const RESOURCE_TOOL_NAMES = [LIST_MCP_RESOURCES_TOOL, LIST_MCP_RESOURCE_TEMPLATES_TOOL, READ_MCP_RESOURCE_TOOL];
+
+/** FNV-1a suffix: stable across reloads, used only for genuine name collisions. */
+function nameHash(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+function exposurePatternMatch(pattern: string, toolName: string): boolean {
+  if (!pattern.includes("*")) return pattern.toLowerCase() === toolName.toLowerCase();
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`, "i").test(toolName);
+}
 
 function formatResult(result: { content?: Array<{ type: string; text?: string }>; isError?: boolean; structuredContent?: unknown }): {
   text: string;
@@ -132,6 +164,8 @@ function toUiTools(server: string, defs: McpToolDef[], source: UiMcpTool["source
 export class McpToolRegistry implements McpUiRegistryApi {
   private readonly readOnlyMode: boolean;
   private readonly allowWriteTools: string[];
+  private readonly exposure: McpToolExposure;
+  private readonly toolExposure: Record<string, McpToolExposure>;
   private readonly toolsByName = new Map<string, Tool>();
   private readonly exposedList: ExposedMcpTool[] = [];
   private readonly errors: Array<{ server: string; message: string; reason?: McpFailureReason }> = [];
@@ -144,6 +178,9 @@ export class McpToolRegistry implements McpUiRegistryApi {
   private readonly autoConnect: boolean;
   private readonly clients = new Map<string, McpClient>();
   private readonly sources = new Map<string, McpToolSource>();
+  private readonly resourceSources = new Map<string, McpResourceSource>();
+  /** `${server}\u0000${tool}` -> collision-free agent-facing name. */
+  private readonly assignedNames = new Map<string, string>();
   private readonly connectedUiTools = new Map<string, UiMcpTool[]>();
   private readonly sharedUiTools = new Map<string, UiMcpTool[]>();
   private readonly statuses = new Map<string, McpServerStatus>();
@@ -152,6 +189,8 @@ export class McpToolRegistry implements McpUiRegistryApi {
   constructor(options: McpRegistryOptions = {}) {
     this.readOnlyMode = options.readOnlyMode ?? true;
     this.allowWriteTools = (options.allowWriteTools ?? []).slice();
+    this.exposure = options.exposure ?? "direct";
+    this.toolExposure = { ...(options.toolExposure ?? {}) };
     this.configStore = new McpServerConfigStore(options.storage, options.configKey);
     // Bind the default: an unbound global `fetch` throws "Illegal invocation"
     // when called as `this.fetchImpl(...)` inside McpClient in a browser.
@@ -172,6 +211,57 @@ export class McpToolRegistry implements McpUiRegistryApi {
 
   get failures(): Array<{ server: string; message: string }> {
     return this.errors.map(({ server, message }) => ({ server, message }));
+  }
+
+  /** Servers currently offering MCP resources (registered only when connected). */
+  get resourceServers(): string[] {
+    return Array.from(this.resourceSources.keys()).sort();
+  }
+
+  /** Effective exposure of a registered agent tool (exact names beat `*` patterns). */
+  effectiveExposure(name: string): McpToolExposure {
+    const exact = this.toolExposure[name] ?? this.toolExposure[name.toLowerCase()];
+    if (exact) return exact;
+    for (const [pattern, value] of Object.entries(this.toolExposure)) {
+      if (pattern.includes("*") && exposurePatternMatch(pattern, name)) return value;
+    }
+    return this.exposure;
+  }
+
+  /** Tools declared to the model: read-only hard gate first, then exposure. */
+  agentTools(): Tool[] {
+    return this.tools.filter((tool) => this.effectiveExposure(tool.name) === "direct");
+  }
+
+  private assignToolName(server: string, tool: string): string {
+    const key = `${mcpServerId(server)}\u0000${tool}`;
+    const existing = this.assignedNames.get(key);
+    if (existing) return existing;
+    const canonical = mcpToolName(server, tool);
+    const taken = Array.from(this.assignedNames.entries()).some(([otherKey, name]) => name === canonical && otherKey !== key);
+    const assigned = taken ? `${canonical}_${nameHash(key)}` : canonical;
+    this.assignedNames.set(key, assigned);
+    return assigned;
+  }
+
+  private forgetServerNames(server: string): void {
+    const id = mcpServerId(server);
+    for (const [key, name] of Array.from(this.assignedNames.entries())) {
+      if (!key.startsWith(`${id}\u0000`)) continue;
+      this.toolsByName.delete(name.toLowerCase());
+      this.assignedNames.delete(key);
+    }
+    for (let i = this.exposedList.length - 1; i >= 0; i--) {
+      if (this.exposedList[i].server === id) this.exposedList.splice(i, 1);
+    }
+  }
+
+  /** Resource tools are shared across servers and rebuilt whenever sources change. */
+  private rebuildResourceTools(): void {
+    for (const name of RESOURCE_TOOL_NAMES) this.toolsByName.delete(name.toLowerCase());
+    for (const tool of createMcpResourceTools(Array.from(this.resourceSources.values()))) {
+      this.toolsByName.set(tool.name.toLowerCase(), tool);
+    }
   }
 
   subscribe(listener: () => void): () => void {
@@ -204,6 +294,7 @@ export class McpToolRegistry implements McpUiRegistryApi {
       this.notify();
       return [];
     }
+    this.forgetServerNames(source.server);
     const exposed = selectExposedTools(source.server, defs, {
       readOnlyMode: this.readOnlyMode,
       allowWriteTools: this.allowWriteTools,
@@ -218,10 +309,14 @@ export class McpToolRegistry implements McpUiRegistryApi {
     const added: ExposedMcpTool[] = [];
     for (const tool of tools) {
       const item = byName.get(tool.name);
-      if (!item || this.exposedList.some((existing) => existing.name === item.name)) continue;
+      if (!item) continue;
+      const name = this.assignToolName(source.server, item.def.name);
+      const registered = name === tool.name ? tool : { ...tool, name, label: tool.label };
+      this.toolsByName.set(name.toLowerCase(), registered);
+      if (added.some((existing) => existing.name === name)) continue;
       const record: ExposedMcpTool = {
         server: source.server,
-        name: item.name,
+        name,
         readOnly: item.readOnly,
         tool: item.def.name,
         description: item.def.description ?? "",
@@ -231,6 +326,10 @@ export class McpToolRegistry implements McpUiRegistryApi {
       added.push(record);
     }
     this.sources.set(mcpServerId(source.server), source);
+    const id = mcpServerId(source.server);
+    if (isMcpResourceSource(source.client)) this.resourceSources.set(id, source.client);
+    else this.resourceSources.delete(id);
+    this.rebuildResourceTools();
     this.sharedUiTools.set(
       mcpServerId(source.server),
       toUiTools(source.server, defs, "shared"),
@@ -437,6 +536,8 @@ export class McpToolRegistry implements McpUiRegistryApi {
     this.sharedUiTools.delete(id);
     this.clients.delete(id);
     this.sources.delete(id);
+    this.resourceSources.delete(id);
+    this.rebuildResourceTools();
     this.errors.splice(0, this.errors.length, ...this.errors.filter((item) => item.server !== id));
   }
 }

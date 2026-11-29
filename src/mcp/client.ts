@@ -11,6 +11,7 @@
  *     `Mcp-Session-Id`, negotiates `protocolVersion`)
  *   - `tools/list` (follows `nextCursor`, bounded)
  *   - `tools/call`
+ *   - `resources/list`, `resources/templates/list`, `resources/read` (Pi parity)
  *
  * Wire behavior follows the MCP Streamable HTTP transport as implemented by the
  * official `@modelcontextprotocol/sdk` (MIT) `StreamableHTTPClientTransport`:
@@ -65,6 +66,46 @@ export interface McpInitializeResult {
   capabilities: Record<string, unknown>;
   serverInfo: McpServerInfo;
   [key: string]: unknown;
+}
+
+/** MCP resource listed by `resources/list` (2025-06-18 shape). */
+export interface McpResource {
+  uri: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+  size?: number;
+  [key: string]: unknown;
+}
+
+/** MCP URI template listed by `resources/templates/list`. */
+export interface McpResourceTemplate {
+  uriTemplate: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+  [key: string]: unknown;
+}
+
+/** One content block returned by `resources/read`. */
+export interface McpResourceContents {
+  uri: string;
+  mimeType?: string;
+  text?: string;
+  blob?: string;
+  [key: string]: unknown;
+}
+
+export interface McpReadResourceResult {
+  contents: McpResourceContents[];
+  [key: string]: unknown;
+}
+
+export interface McpResourcePage<T> {
+  items: T[];
+  nextCursor?: string;
 }
 
 export interface McpClientOptions {
@@ -233,6 +274,11 @@ export class McpClient {
     return this.protocolVersion;
   }
 
+  /** Negotiated server capabilities (`{}` before the handshake). */
+  get serverCapabilities(): Record<string, unknown> {
+    return (this.initResult?.capabilities as Record<string, unknown> | undefined) ?? {};
+  }
+
   private endpoint(): string {
     return `${this.workerBase}${this.route}/${encodeURIComponent(this.server)}`;
   }
@@ -284,6 +330,60 @@ export class McpClient {
       cursor = result.nextCursor;
     }
     return tools;
+  }
+
+  /** One page of `resources/list`; pass `nextCursor` from the previous page. */
+  async listResources(cursor?: string, signal?: AbortSignal): Promise<McpResourcePage<McpResource>> {
+    await this.ensureInitialized(signal);
+    const result = (await this.request("resources/list", cursor ? { cursor } : {}, signal)) as {
+      resources?: McpResource[];
+      nextCursor?: string;
+    };
+    return {
+      items: Array.isArray(result?.resources) ? result.resources : [],
+      ...(result?.nextCursor ? { nextCursor: result.nextCursor } : {}),
+    };
+  }
+
+  /** One page of `resources/templates/list`. */
+  async listResourceTemplates(cursor?: string, signal?: AbortSignal): Promise<McpResourcePage<McpResourceTemplate>> {
+    await this.ensureInitialized(signal);
+    const result = (await this.request("resources/templates/list", cursor ? { cursor } : {}, signal)) as {
+      resourceTemplates?: McpResourceTemplate[];
+      nextCursor?: string;
+    };
+    return {
+      items: Array.isArray(result?.resourceTemplates) ? result.resourceTemplates : [],
+      ...(result?.nextCursor ? { nextCursor: result.nextCursor } : {}),
+    };
+  }
+
+  private async allPages<T>(first: (cursor?: string) => Promise<McpResourcePage<T>>): Promise<T[]> {
+    const items: T[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const result = await first(cursor);
+      items.push(...result.items);
+      if (!result.nextCursor) break;
+      cursor = result.nextCursor;
+    }
+    return items;
+  }
+
+  /** Follow `nextCursor` for resource/template listings, with the same page bound as tools/list. */
+  async allResources(signal?: AbortSignal): Promise<McpResource[]> {
+    return this.allPages((cursor) => this.listResources(cursor, signal));
+  }
+
+  async allResourceTemplates(signal?: AbortSignal): Promise<McpResourceTemplate[]> {
+    return this.allPages((cursor) => this.listResourceTemplates(cursor, signal));
+  }
+
+  /** Read one resource URI; the server may return text and/or base64 blobs. */
+  async readResource(uri: string, signal?: AbortSignal): Promise<McpReadResourceResult> {
+    await this.ensureInitialized(signal);
+    const result = (await this.request("resources/read", { uri }, signal)) as McpReadResourceResult;
+    return { contents: Array.isArray(result?.contents) ? result.contents : [] };
   }
 
   /** Call a tool by its server-side name (not the namespaced agent name). */
