@@ -227,6 +227,108 @@ func itoa(v int64) string {
 	return strconv.FormatInt(v, 10)
 }
 
+// 终态租约不得遮住同后端的活租约：文件里 backend="colab" 的最新一条是
+// stopped，但同后端还有一条更旧的 active，reload 必须留活的那条。
+func TestColabReloadPrefersLiveLeaseOverTerminal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "colab-lease.json")
+	now := time.Now().Unix()
+	doc := `{"version":1,"leases":[
+	  {"backend":"colab","id":"live","status":"active","expires_at":` +
+		itoa(now+3600) + `,"updated":50},
+	  {"backend":"colab","id":"dead","status":"stopped","role":"active","updated":100}
+	]}`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := LoadColabRuntimeStateFrom(path, filepath.Join(dir, "control.json"), filepath.Join(dir, "health.json"))
+	l, ok := s.LeaseFor("colab", "")
+	if !ok || l.ID != "live" || l.Status != "active" {
+		t.Fatalf("应留活租约而不是最新终态租约: %+v ok=%v", l, ok)
+	}
+}
+
+// 该后端没有任何活租约时，保留最新终态记录，供准入报出真实原因。
+func TestColabReloadKeepsTerminalWhenNoLiveLease(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "colab-lease.json")
+	doc := `{"version":1,"leases":[
+	  {"backend":"colab","id":"dead","status":"stopped","role":"active","updated":100}
+	]}`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := LoadColabRuntimeStateFrom(path, filepath.Join(dir, "control.json"), filepath.Join(dir, "health.json"))
+	l, ok := s.LeaseFor("colab", "")
+	if !ok || l.ID != "dead" || l.Status != "stopped" {
+		t.Fatalf("无活租约时应保留终态记录: %+v ok=%v", l, ok)
+	}
+}
+
+// 生产场景：backend="colab" 只剩 stopped 记录，健康池租约 colab-b
+// 是另一后端名。准入必须兜底到池租约放行，而不是 fatal。
+func TestColabAdmissionFallsBackToHealthyPoolLease(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	m.Colab.Leases["colab"] = ColabLease{
+		Backend: "colab", ID: "lease-dead", Status: "stopped", Role: "active",
+		ExpiresAt: time.Now().Add(-time.Hour).Unix(),
+		Updated:   time.Now().Unix(),
+	}
+	m.Colab.Leases["colab-b"] = ColabLease{
+		Backend: "colab-b", ID: "lease-pool-b", Status: "active", Role: "pool",
+		Accelerator: "CPU", ExpiresAt: time.Now().Add(2 * time.Hour).Unix(),
+		Updated: time.Now().Unix(),
+	}
+	c := colabCandidate("colab", 2*time.Hour)
+	c.RuntimeID = "lease-dead"
+	adm := m.ColabAdmission(c, time.Now())
+	if !adm.Admitted || !adm.ViaPool {
+		t.Fatalf("应兜底到池租约放行: %+v", adm)
+	}
+	if adm.Lease.ID != "lease-pool-b" || adm.Lease.Backend != "colab-b" {
+		t.Fatalf("兜底租约应为池租约: %+v", adm.Lease)
+	}
+}
+
+// 没有任何健康池租约时，兜底失败，仍报原来的死因（fatal）。
+func TestColabAdmissionFatalWhenNoHealthyPoolLease(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	m.Colab.Leases["colab"] = ColabLease{
+		Backend: "colab", ID: "lease-dead", Status: "stopped", Role: "active",
+		ExpiresAt: time.Now().Add(-time.Hour).Unix(),
+		Updated:   time.Now().Unix(),
+	}
+	c := colabCandidate("colab", 2*time.Hour)
+	c.RuntimeID = "lease-dead"
+	adm := m.ColabAdmission(c, time.Now())
+	if adm.Admitted || !adm.Fatal || !strings.Contains(adm.Reason, "stopped") {
+		t.Fatalf("无健康池租约时应 fatal 报 stopped: %+v", adm)
+	}
+}
+
+// role=active 全是终态时，RotationView 不应把死租约当 active，
+// 应退到健康的池租约（第三兜底：status=active 且非 warm）。
+func TestColabRotationViewSkipsDeadActiveLeases(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "colab-lease.json")
+	now := time.Now().Unix()
+	doc := `{"version":1,"leases":[
+	  {"backend":"colab","id":"dead","status":"stopped","role":"active","updated":100},
+	  {"backend":"colab-b","id":"pool-b","status":"active","role":"pool","expires_at":` +
+		itoa(now+3600) + `,"updated":90}
+	]}`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := LoadColabRuntimeStateFrom(path, filepath.Join(dir, "control.json"), filepath.Join(dir, "health.json"))
+	rot := s.RotationView(time.Now(), 3600)
+	if rot.Active == nil || rot.Active.ID != "pool-b" {
+		t.Fatalf("active 应为健康池租约: %+v", rot.Active)
+	}
+}
+
 // Colab 是溢出层：常驻执行端能接时，不应因为 Colab 内存数字更大就抢先。
 func TestColabIsSpillTierBehindStableBackend(t *testing.T) {
 	p := testPolicy()
