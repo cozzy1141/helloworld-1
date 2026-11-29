@@ -49,10 +49,15 @@ func TestCommandCodeProvidersAcceptsObjectModels(t *testing.T) {
 	if !strings.Contains(string(providers), `"deepseek-flash"`) {
 		t.Errorf("providers.json 应含 deepseek-flash: %s", providers)
 	}
-	// 探针必须同时命中 GPTLoad gateway 与 gptload/deepseek-flash。
+	// 探针只认模型行 gptload/deepseek-flash：command-code 1.93.2 的
+	// --list-models 不输出 "GPTLoad gateway"（见 driver 注释），旧断言会把
+	// 每次建会话都挡在探针处。
 	got := strings.Join(d.Probe.ExpectAll, "|")
-	if !strings.Contains(got, "GPTLoad gateway") || !strings.Contains(got, "gptload/deepseek-flash") {
+	if !strings.Contains(got, "gptload/deepseek-flash") {
 		t.Errorf("command-code Probe.ExpectAll = %v", d.Probe.ExpectAll)
+	}
+	if strings.Contains(got, "GPTLoad gateway") {
+		t.Errorf("command-code Probe.ExpectAll 含已不存在的期望 %q：%v", "GPTLoad gateway", d.Probe.ExpectAll)
 	}
 	if len(d.Probe.Argv) == 0 || !strings.Contains(strings.Join(d.Probe.Argv, " "), "--list-models") {
 		t.Errorf("command-code Probe.Argv = %v，期望包含 --list-models", d.Probe.Argv)
