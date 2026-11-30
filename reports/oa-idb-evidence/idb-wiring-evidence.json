@@ -1,0 +1,234 @@
+{
+  "browser": "available",
+  "chromium_version": "159.0.8154.6",
+  "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36",
+  "generated_at": "2026-11-30T04:32:16.281Z",
+  "headless": true,
+  "scope": {
+    "page": "real Chromium page: IDB + WebCrypto",
+    "worker": "real DedicatedWorker: IDB + WebCrypto, no localStorage"
+  },
+  "results": {
+    "put": {
+      "page": true,
+      "worker": true
+    },
+    "get": {
+      "page": true,
+      "worker": true
+    },
+    "evict": {
+      "page": true,
+      "worker": true
+    },
+    "quota": {
+      "page": true,
+      "worker": true
+    },
+    "fail_closed": {
+      "page": true,
+      "worker": true
+    }
+  },
+  "cases": [
+    {
+      "id": "WIR-01",
+      "name": "page: async saveSnapshot/loadSnapshot through real IDB",
+      "status": "pass",
+      "ok": true,
+      "detail": "页面写入后读回 capturedAt=1，覆盖写后 =2；IDB 记录数=1，原始值为 JSON=true。",
+      "evidence": {
+        "firstAt": 1,
+        "secondAt": 2,
+        "secondHost": "page-second",
+        "rawIsJson": true,
+        "count": 1,
+        "scope": {
+          "indexedDB": "object",
+          "localStorage": "object"
+        }
+      }
+    },
+    {
+      "id": "WIR-02",
+      "name": "page: vault-encrypted snapshot in IDB, no plaintext at rest",
+      "status": "pass",
+      "ok": true,
+      "detail": "页面 AES-GCM 信封读回 capturedAt=3；IDB 2 条记录均不含明文标记，v=oa-secret-vault/1，kdf=PBKDF2-HMAC-SHA256。",
+      "evidence": {
+        "loadedAt": 3,
+        "noPlaintext": true,
+        "envelopeV": "oa-secret-vault/1",
+        "kdf": "PBKDF2-HMAC-SHA256",
+        "rowCount": 2,
+        "locked": false
+      }
+    },
+    {
+      "id": "WIR-03",
+      "name": "page: locked/missing-key/decrypt failures throw, never empty",
+      "status": "pass",
+      "ok": true,
+      "detail": "页面 fail-closed：locked=SNAPSHOT_LOCKED，missing=SNAPSHOT_KEY_MISSING，decrypt=SNAPSHOT_DECRYPT_FAILED。",
+      "evidence": {
+        "lockedCode": "SNAPSHOT_LOCKED",
+        "missingCode": "SNAPSHOT_KEY_MISSING",
+        "decryptCode": "SNAPSHOT_DECRYPT_FAILED"
+      }
+    },
+    {
+      "id": "WIR-04",
+      "name": "page: LRU eviction through the async snapshot storage",
+      "status": "pass",
+      "ok": true,
+      "detail": "页面 maxEntries=2：驱逐前=3，removed=[\"mid\"]，驱逐后=2；remaining=[\"new1\",\"new2\"]。",
+      "evidence": {
+        "report": {
+          "at": 1796013135340,
+          "reason": "entries",
+          "before": 3,
+          "after": 2,
+          "removed": [
+            "mid"
+          ],
+          "bytesBefore": 28,
+          "bytesAfter": 20
+        },
+        "remaining": [
+          "new1",
+          "new2"
+        ],
+        "missing": null
+      }
+    },
+    {
+      "id": "WIR-05",
+      "name": "page: quota fault on real IDB rejects, old snapshot intact",
+      "status": "pass",
+      "ok": true,
+      "detail": "页面真实 IDB 注入 DOMException(QuotaExceededError)：code=IDB_QUOTA_EXCEEDED；旧快照 capturedAt=6，IDB 记录数=2。",
+      "evidence": {
+        "error": {
+          "name": "IdbAdapterError",
+          "code": "IDB_QUOTA_EXCEEDED",
+          "detailName": "QuotaExceededError"
+        },
+        "keptAt": 6,
+        "rowCount": 2
+      }
+    },
+    {
+      "id": "WIR-06",
+      "name": "worker: async saveSnapshot/loadSnapshot through real IDB",
+      "status": "pass",
+      "ok": true,
+      "detail": "Worker 写入读回 capturedAt=1，覆盖写后=2；IDB 记录数=1。",
+      "evidence": {
+        "reply": {
+          "id": "i7gjr7ianx",
+          "ok": true,
+          "value": {
+            "firstAt": 1,
+            "secondAt": 2,
+            "secondHost": "worker-second",
+            "rawIsJson": true,
+            "count": 1
+          }
+        }
+      }
+    },
+    {
+      "id": "WIR-07",
+      "name": "worker: vault-encrypted snapshot in IDB, no plaintext at rest",
+      "status": "pass",
+      "ok": true,
+      "detail": "Worker AES-GCM 信封读回 capturedAt=3；IDB 2 条记录无明文，v=oa-secret-vault/1。",
+      "evidence": {
+        "reply": {
+          "id": "vzkgffuafpk",
+          "ok": true,
+          "value": {
+            "loadedAt": 3,
+            "noPlaintext": true,
+            "envelopeV": "oa-secret-vault/1",
+            "kdf": "PBKDF2-HMAC-SHA256",
+            "rowCount": 2,
+            "locked": false
+          }
+        }
+      }
+    },
+    {
+      "id": "WIR-08",
+      "name": "worker: locked/missing-key/decrypt failures throw, never empty",
+      "status": "pass",
+      "ok": true,
+      "detail": "Worker fail-closed：locked=SNAPSHOT_LOCKED，missing=SNAPSHOT_KEY_MISSING，decrypt=SNAPSHOT_DECRYPT_FAILED。",
+      "evidence": {
+        "reply": {
+          "id": "mgp806ed3uq",
+          "ok": true,
+          "value": {
+            "lockedCode": "SNAPSHOT_LOCKED",
+            "missingCode": "SNAPSHOT_KEY_MISSING",
+            "decryptCode": "SNAPSHOT_DECRYPT_FAILED"
+          }
+        }
+      }
+    },
+    {
+      "id": "WIR-09",
+      "name": "worker: LRU eviction through the async snapshot storage",
+      "status": "pass",
+      "ok": true,
+      "detail": "Worker maxEntries=2：驱逐前=3，removed=[\"mid\"]，驱逐后=2；remaining=[\"new1\",\"new2\"]。",
+      "evidence": {
+        "reply": {
+          "id": "zqqb6wvobt",
+          "ok": true,
+          "value": {
+            "report": {
+              "at": 1796013135931,
+              "reason": "entries",
+              "before": 3,
+              "after": 2,
+              "removed": [
+                "mid"
+              ],
+              "bytesBefore": 28,
+              "bytesAfter": 20
+            },
+            "remaining": [
+              "new1",
+              "new2"
+            ],
+            "missing": null
+          }
+        }
+      }
+    },
+    {
+      "id": "WIR-10",
+      "name": "worker: quota fault on real IDB rejects, old snapshot intact",
+      "status": "pass",
+      "ok": true,
+      "detail": "Worker 真实 IDB 注入 DOMException(QuotaExceededError)：code=IDB_QUOTA_EXCEEDED；旧快照 capturedAt=6，记录数=2。",
+      "evidence": {
+        "reply": {
+          "id": "uhz5o3hi2xb",
+          "ok": true,
+          "value": {
+            "error": {
+              "name": "IdbAdapterError",
+              "code": "IDB_QUOTA_EXCEEDED",
+              "detailName": "QuotaExceededError"
+            },
+            "keptAt": 6,
+            "rowCount": 2
+          }
+        }
+      }
+    }
+  ],
+  "marker": "OA-CS04-IDB-WIRING-BROWSER-DONE"
+}
