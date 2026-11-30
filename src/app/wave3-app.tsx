@@ -33,6 +33,8 @@ import { createCronTicker, type CronTicker } from "../cron/wake.ts";
 import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
 import { lookupModel, makePriceCost, type CatalogSnapshot } from "../providers/catalog.ts";
 import { createGatewayStreamFn } from "../providers/gateway-stream.ts";
+import { resolveProviderCredential } from "../providers/credential.ts";
+import type { CredentialResolver } from "../execution/host-credentials.ts";
 import { attemptUsageId, UsageLedger } from "../providers/metering.ts";
 import { createProviderRegistry, type ProviderRegistry } from "../providers/registry.ts";
 import {
@@ -76,6 +78,10 @@ export interface Wave3AppOptions {
   /** Fail-closed default: write tools stay hidden unless explicitly allowlisted. */
   mcpReadOnlyMode?: boolean;
   mcpAllowWriteTools?: string[];
+  /** Optional resolver injection; absent means the unchanged env default. */
+  credentialResolver?: CredentialResolver;
+  /** Optional vault entry name; does not change env-mode values. */
+  credentialKey?: string;
   budgetLimits?: ConstructorParameters<typeof Budget>[0];
   /**
    * Stored per-session id to reuse on restore (from the session JSONL header).
@@ -99,6 +105,9 @@ export interface Wave3Services {
   proposedChanges: FileChange[];
   /** Browser-side provider registry — built only from providers/* subpaths. */
   registry: ProviderRegistry;
+  /** Optional credential resolver injected by the host (vault mode only). */
+  credentialResolver?: CredentialResolver;
+  credentialKey?: string;
   /** models.dev snapshot (vendored, never fetched at runtime). */
   catalog: CatalogSnapshot;
   catalogAsOf: string;
@@ -249,6 +258,8 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     mcp,
     proposedChanges: options.proposedChanges ?? [],
     registry,
+    ...(options.credentialResolver ? { credentialResolver: options.credentialResolver } : {}),
+    ...(options.credentialKey ? { credentialKey: options.credentialKey } : {}),
     catalog,
     catalogAsOf,
     usage,
@@ -375,7 +386,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       return;
     }
 
-    const active = { ...settings, baseUrl: settings.baseUrl.replace(/\/$/, "") };
+    let active = { ...settings, baseUrl: settings.baseUrl.replace(/\/$/, "") };
     const label = `${active.provider}/${active.modelId}`;
     const startedAt = Date.now();
     const turnId = `wave6-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
@@ -388,6 +399,29 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       totalMs: null,
       usage: { input: 0, output: 0, cost: 0, costSource: "none" },
     });
+
+    // Provider call-site adoption: default env mode returns the settings key
+    // verbatim; vault mode is fail-closed and never falls back to env.
+    try {
+      active = {
+        ...active,
+        apiKey: await resolveProviderCredential({
+          legacyApiKey: active.apiKey,
+          ...(services.credentialKey ? { credentialKey: services.credentialKey } : {}),
+          ...(services.credentialResolver ? { resolver: services.credentialResolver } : {}),
+        }),
+      };
+    } catch (error) {
+      const message = safeError(error, active.apiKey);
+      manager.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: `生成失败：${message}` }],
+        timestamp: new Date().toISOString(),
+      });
+      setGeneration((current) => ({ ...current, phase: "error", status: message, totalMs: Date.now() - startedAt }));
+      setSessionRev((value) => value + 1);
+      return;
+    }
 
     if (!active.apiKey.trim()) {
       const note = "生成未发起：点右上角 ▤ 打开右侧面板，在「模型与网关」填入自己的 API key（仅保存在浏览器 localStorage）。";
