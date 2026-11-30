@@ -506,10 +506,20 @@ def plan(
     if not cfg.enabled or not cfg.pool.enabled:
         return out
     # 轮转优先：只要本轮有动作（建 warm、drain、promote、stop、告警等），
-    # pool 就整轮让路。缺负载信号时同样跳过，不影响任何轮转决策。
-    if out.actions or backend_load is None:
+    # pool 就整轮让路。
+    if out.actions:
         return out
     out.pool = _pick_pool(leases)
+    # 失联/失败的池成员当 tick 补位：不依赖任何负载信号，不等
+    # hot_ticks/reject_ticks 攒够，也不等后端健康探测。
+    replaced = _pool_replace_dead(out, now, cfg, accounts, leases)
+    if replaced:
+        out.actions += replaced
+        out.reason = "pool replace lost"
+        return out
+    # 缺负载信号时跳过扩缩容，不影响任何轮转决策。
+    if backend_load is None:
+        return out
     _apply_pool(out, now, cfg, accounts, leases, backend_load)
     return out
 
@@ -727,6 +737,37 @@ def _plan_rotation(
 
 
 # ── pool 扩缩容 ─────────────────────────────────────────────────────────────
+
+
+def _pool_replace_dead(
+    out: Plan,
+    now: float,
+    cfg: RotationConfig,
+    accounts: list[AccountView],
+    leases: list[LeaseView],
+) -> list[Any]:
+    """pool 成员 lost/failed 时当 tick 补一台（每 tick 最多 1 台）。
+
+    失联成员的 backend 不能再被选：它刚刚失败，立刻在同账号重试只会再撞
+    一次 412；候选评估表照常回填到 plan.candidates 供排障。已有 STARTING
+    的 pool 成员时不重复补（bootstrap 可能只是慢，不是死）。
+    """
+    dead = [lease for lease in leases if lease.role == ROLE_POOL and lease.status in (LOST, FAILED)]
+    if not dead:
+        return []
+    if any(lease.role == ROLE_POOL and lease.status == STARTING for lease in leases):
+        return []
+    if _in_rotation_lead_window(out.active, out.warm, now, cfg):
+        return []
+    failed_accounts = {lease.account for lease in dead if lease.account}
+    acc, rows = pick_account(now, cfg, accounts, leases, exclude=failed_accounts)
+    out.candidates = rows
+    if acc is None:
+        return [Alert("pool_replace_no_account", "池成员失联但没有可用账号补位")]
+    grant = _granted_window(acc, cfg)
+    if grant is None:  # pragma: no cover - pick_account 已过滤预算不足
+        return [Alert("pool_replace_no_account", "池成员失联但预算不足")]
+    return [CreateLease(acc.slug, acc.backend, grant[0], ROLE_POOL)]
 
 
 def _pool_drain_actions(

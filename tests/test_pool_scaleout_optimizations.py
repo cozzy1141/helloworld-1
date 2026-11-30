@@ -292,5 +292,73 @@ class MemoryAdmitRejectTest(ControllerFixture):
         self.assertIn(("create", "cozzy1141", "colab-b", "pool", 21600.0), mgr.calls)
 
 
+# ── 2. pool 租约 lost/failed 当 tick 补位 ──────────────────────────────────────
+
+
+class LostPoolBackfillTest(ControllerFixture):
+    def test_lost_pool_lease_backfills_without_load_signal(self):
+        # 不等 hot_ticks/reject_ticks 攒够，backend_load=None 也要补。
+        plan = rot.plan(
+            NOW,
+            pool_cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            [
+                view(lease_row("L1", "a", "colab-a")),
+                view(lease_row("L2", "b", "colab-b", role=rot.ROLE_POOL, status=rot.LOST)),
+            ],
+            backend_load=None,
+        )
+        self.assertEqual(plan.reason, "pool replace lost")
+        creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([(c.account, c.role) for c in creates], [("c", rot.ROLE_POOL)])
+
+    def test_failed_pool_account_is_not_retried_same_tick(self):
+        plan = rot.plan(
+            NOW,
+            pool_cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [
+                view(lease_row("L1", "a", "colab-a")),
+                view(lease_row("L2", "b", "colab-b", role=rot.ROLE_POOL, status=rot.FAILED)),
+            ],
+            backend_load=None,
+        )
+        self.assertEqual([a for a in plan.actions if isinstance(a, rot.CreateLease)], [])
+        self.assertTrue(
+            any(a.kind == "pool_replace_no_account" for a in plan.actions if isinstance(a, rot.Alert))
+        )
+
+    def test_backfill_waits_while_replacement_is_starting(self):
+        plan = rot.plan(
+            NOW,
+            pool_cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            [
+                view(lease_row("L1", "a", "colab-a")),
+                view(lease_row("L2", "b", "colab-b", role=rot.ROLE_POOL, status=rot.LOST)),
+                view(lease_row("L3", "c", "colab-c", role=rot.ROLE_POOL, status=rot.STARTING)),
+            ],
+            backend_load=None,
+        )
+        self.assertEqual(plan.actions, [])
+
+    def test_controller_replaces_lost_pool_target_immediately(self):
+        self.write_config(scale_out_ticks=3)
+        self.write_control(target="colab-a", targets=["colab-a", "colab-b"])
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a"),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL, status=rot.LOST),
+            ]
+        )
+        ctl = self.controller(mgr, load={"colab-a": load_entry(), "colab-b": load_entry()})
+        plan = ctl.tick(NOW)
+
+        self.assertEqual(plan.reason, "pool replace lost")
+        creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([(c.account, c.role) for c in creates], [("cozzy1147", rot.ROLE_POOL)])
+        self.assertIn(("create", "cozzy1147", "colab-c", "pool", 21600.0), mgr.calls)
+
+
 if __name__ == "__main__":
     unittest.main()
