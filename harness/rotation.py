@@ -47,6 +47,9 @@ ROLE_POOL = "pool"
 
 #: “任一后端因 load 被拒新会话”的连续 tick 数（固定 2，不做成配置）。
 POOL_REJECT_TICKS = 2
+#: “任一后端因内存被拒 admit”的连续 tick 数（与 load 拒接脱节的第三条触发，
+#: 固定 2，不做成配置）。信号由控制器累计成 mem_reject_ticks。
+POOL_MEM_REJECT_TICKS = 2
 
 #: pool 租约 TTL（秒）；expires_at - TTL 即建租约时间。
 POOL_LEASE_TTL_S = 11 * 3600
@@ -325,6 +328,16 @@ def _pool_rejected(entry: Any) -> bool:
     return ticks is not None and ticks >= POOL_REJECT_TICKS
 
 
+def _pool_memory_rejected(entry: Any) -> bool:
+    """该后端连续 ``POOL_MEM_REJECT_TICKS`` 个 tick 因内存被拒 admit。
+
+    与 load 口径完全独立：即使 load1/cpu 很低、reject_ticks 为 0，只要
+    内存门连续拒绝也照常扩容（P0：内存门与扩容触发脱节）。
+    """
+    ticks = _entry_number(entry, "mem_reject_ticks")
+    return ticks is not None and ticks >= POOL_MEM_REJECT_TICKS
+
+
 def _pool_low_enough(entry: Any, cfg: RotationConfig, now: float) -> bool:
     """缩容的单后端条件：低负载、持续够久、会话少、且没有活连接。
 
@@ -472,7 +485,8 @@ def plan(
 
     ``backend_load``：backend 名 → 负载快照（``load1`` / ``cpu`` /
     ``sessions`` / ``max_sessions``，以及控制器维护的连续计数
-    ``hot_ticks`` / ``reject_ticks`` / ``low_since`` 和 ``connections``）。
+    ``hot_ticks`` / ``reject_ticks`` / ``mem_reject_ticks`` / ``low_since``
+    和 ``connections``）。
     为 None 时 pool 分支整体跳过，轮转分支完全不受影响。
 
     顺序：先算轮转；本轮有任何轮转动作时 pool 让路（不扩容也不缩容）。
@@ -748,12 +762,15 @@ def _pool_globally_hot(
     """全局门：active 或任一在池后端还热/在拒接时，一律不缩容。
 
     与扩容的 OR 门对称——热就扩，热就不缩。只看后端快照证据（连续 tick
-    超阈值或连续拒接），读不到时返回 False（未知不算热证据）。
+    超阈值、连续 load 拒接或连续内存拒 admit），读不到时返回 False
+    （未知不算热证据）。
     """
     names = [active.name] if active is not None and active.name else []
     names += [lease.name for lease in pool]
     return any(
-        _pool_hot(backend_load.get(name), cfg) or _pool_rejected(backend_load.get(name))
+        _pool_hot(backend_load.get(name), cfg)
+        or _pool_rejected(backend_load.get(name))
+        or _pool_memory_rejected(backend_load.get(name))
         for name in names
     )
 
@@ -825,7 +842,8 @@ def _pool_scale_out(
 
     触发条件（任一）：
     * 任一在池后端每核 load 连续 ``scale_out_ticks`` 个 tick 超阈值；
-    * 任一在池后端连续 ``POOL_REJECT_TICKS`` 个 tick 因 load 拒新会话。
+    * 任一在池后端连续 ``POOL_REJECT_TICKS`` 个 tick 因 load 拒新会话；
+    * 任一在池后端连续 ``POOL_MEM_REJECT_TICKS`` 个 tick 因内存被拒 admit。
 
     从 hot_all 改为 hot_any：热端必须能单独拉起池，不能被一个凉端否决。
     starting / lead 窗口 / 每 tick 1 台 / 账号天花板 / 失败账号不重选等
@@ -846,7 +864,8 @@ def _pool_scale_out(
     entries = [backend_load.get(name) for name in serving]
     hot_any = any(_pool_hot(entry, cfg) for entry in entries)
     rejected_any = any(_pool_rejected(entry) for entry in entries)
-    if not hot_any and not rejected_any:
+    memory_rejected_any = any(_pool_memory_rejected(entry) for entry in entries)
+    if not hot_any and not rejected_any and not memory_rejected_any:
         return []
 
     # pool 扩张失败过的账号当轮不重选，避免连续撞 412。holding 的账号

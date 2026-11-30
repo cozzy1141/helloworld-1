@@ -432,6 +432,8 @@ class RotationController:
         #: pool 连续计数（进程内状态；重启后重新累计，宁可晚扩容也不误判）。
         self._pool_hot_ticks: dict[str, int] = {}
         self._pool_reject_ticks: dict[str, int] = {}
+        #: 内存门拒 admit 的连续 tick（与 load/reject 独立累计）。
+        self._pool_mem_reject_ticks: dict[str, int] = {}
         self._pool_low_since: dict[str, float] = {}
         self._load_state()
         self._stop = threading.Event()
@@ -699,8 +701,59 @@ class RotationController:
             return float(sessions) >= float(max_sessions)
         return False
 
+    @staticmethod
+    def _reason_says_memory(value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        text = value.lower()
+        return any(
+            token in text
+            for token in ("memory", "out of memory", "oom", "mem_limit", "mem-limit")
+        )
+
+    @classmethod
+    def _rejected_by_memory(cls, entry: dict[str, Any]) -> bool:
+        """后端是否因内存门拒掉新会话/admit。
+
+        bridge Go 的健康快照可能给出显式布尔标志（mem_rejected /
+        memory_rejected / admit_rejected / oom 等），也可能只给 reason 字段
+        （reject_reason / admit_rejected_reason / admit 子结构）。只认这些
+        显式证据；泛化的 ``rejected=True`` 归 load 拒接，不重复计内存。
+        """
+        for key in (
+            "mem_rejected",
+            "memory_rejected",
+            "admit_rejected",
+            "memory_admit_rejected",
+            "out_of_memory",
+            "oom",
+        ):
+            if entry.get(key) is True:
+                return True
+        for key in (
+            "reject_reason",
+            "admit_reason",
+            "admit_rejected_reason",
+            "admit_reject_reason",
+            "memory_reject_reason",
+        ):
+            if cls._reason_says_memory(entry.get(key)):
+                return True
+        admit = entry.get("admit")
+        if isinstance(admit, dict):
+            for key in ("rejected", "memory_rejected", "mem_rejected", "oom"):
+                if admit.get(key) is True:
+                    return True
+            if cls._reason_says_memory(admit.get("reason")) or cls._reason_says_memory(
+                admit.get("reject_reason")
+            ):
+                return True
+            if admit.get("ok") is False and cls._reason_says_memory(admit.get("reason")):
+                return True
+        return False
+
     def _update_pool_load_state(self, backend: str, entry: dict[str, Any], now: float) -> None:
-        """更新连续计数：hot_ticks / reject_ticks / low_since。"""
+        """更新连续计数：hot_ticks / reject_ticks / mem_reject_ticks / low_since。"""
         pool_cfg = self.config.pool
         ratio = rot.load_per_cpu(entry)
         entry["load_per_cpu"] = ratio
@@ -712,12 +765,17 @@ class RotationController:
             self._pool_reject_ticks[backend] = self._pool_reject_ticks.get(backend, 0) + 1
         else:
             self._pool_reject_ticks[backend] = 0
+        if self._rejected_by_memory(entry):
+            self._pool_mem_reject_ticks[backend] = self._pool_mem_reject_ticks.get(backend, 0) + 1
+        else:
+            self._pool_mem_reject_ticks[backend] = 0
         if ratio is not None and ratio < pool_cfg.scale_in_load_per_cpu:
             self._pool_low_since.setdefault(backend, now)
         else:
             self._pool_low_since.pop(backend, None)
         entry["hot_ticks"] = self._pool_hot_ticks[backend]
         entry["reject_ticks"] = self._pool_reject_ticks[backend]
+        entry["mem_reject_ticks"] = self._pool_mem_reject_ticks[backend]
         entry["low_since"] = self._pool_low_since.get(backend)
 
     def _backend_load(self, now: float) -> dict[str, dict[str, Any]] | None:
@@ -744,7 +802,11 @@ class RotationController:
                 if not (isinstance(backend, str) and isinstance(entry, dict)):
                     continue
                 managed = bool(entry.get("_controller_ticks"))
-                explicit = "hot_ticks" in entry or "low_since" in entry
+                explicit = (
+                    "hot_ticks" in entry
+                    or "low_since" in entry
+                    or "mem_reject_ticks" in entry
+                )
                 if managed or not explicit:
                     self._update_pool_load_state(backend, entry, now)
                     entry["_controller_ticks"] = True
@@ -764,9 +826,18 @@ class RotationController:
                     "load_rejected",
                     "overloaded",
                     "at_capacity",
+                    "mem_rejected",
+                    "memory_rejected",
+                    "admit_rejected",
+                    "admit_rejected_reason",
+                    "reject_reason",
+                    "out_of_memory",
+                    "oom",
                 ):
                     if key in health:
                         entry[key] = health[key]
+                if isinstance(health.get("admit"), dict):
+                    entry["admit"] = health["admit"]
                 sessions = self._health_sessions(health)
                 if sessions is not None:
                     entry["sessions"] = sessions

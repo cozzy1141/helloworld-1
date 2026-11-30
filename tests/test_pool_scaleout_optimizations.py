@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""pool 扩容/租约健康/写盘健壮性的离线回归测试。
+
+全部离线：假租约管理器 + 内存 JSON 配置，不碰网络、不碰真实 Colab。
+每一项优化对应一个 TestCase 类，便于单独回滚对应的提交。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "harness"))
+
+import logging_setup  # noqa: E402
+import rotation as rot  # noqa: E402
+import rotation_controller as rc  # noqa: E402
+
+NOW = 2_000_000.0
+HOUR = 3600.0
+
+
+def acc(slug: str, backend: str) -> rot.AccountView:
+    return rot.AccountView(
+        slug=slug,
+        backend=backend,
+        budget=rot.Budget(max_hours_24h=24, max_hours_7d=100, max_starts_24h=20),
+    )
+
+
+def lease_row(
+    lid: str,
+    account: str,
+    name: str,
+    *,
+    status: str = rot.ACTIVE,
+    role: str = rot.ROLE_ACTIVE,
+    created: float = NOW - 1000,
+    expires_at: float | None = NOW + 6 * HOUR,
+    **kw,
+) -> dict:
+    row = {
+        "id": lid,
+        "account": account,
+        "name": name,
+        "status": status,
+        "role": role,
+        "created": created,
+        "started": created,
+        "expires_at": expires_at,
+        "draining": False,
+        "draining_since": None,
+        "finished": None,
+        "unassigned": False,
+    }
+    row.update(kw)
+    return row
+
+
+def view(row: dict) -> rot.LeaseView:
+    return rot.LeaseView(
+        id=row["id"],
+        account=row["account"],
+        name=row["name"],
+        status=row["status"],
+        role=row["role"],
+        created=row["created"],
+        started=row.get("started"),
+        expires_at=row.get("expires_at"),
+        draining=bool(row.get("draining")),
+        draining_since=row.get("draining_since"),
+        finished=row.get("finished"),
+        unassigned=bool(row.get("unassigned")),
+    )
+
+
+def pool_cfg(**overrides) -> rot.RotationConfig:
+    pool = {
+        "enabled": True,
+        "scale_out_load_per_cpu": 7.5,
+        "scale_out_ticks": 3,
+        "scale_in_load_per_cpu": 1.5,
+        "scale_in_minutes": 10.0,
+        "drain_timeout_s": 600.0,
+    }
+    pool.update(overrides.pop("pool", {}))
+    return rot.RotationConfig(enabled=True, lead_s=3600.0, pool=rot.PoolConfig(**pool), **overrides)
+
+
+def load_entry(**kw) -> dict:
+    entry: dict = {"load1": 1.0, "cpu": 1.0, "sessions": 1, "max_sessions": 8}
+    entry.update(kw)
+    return entry
+
+
+class FakeLeaseManager:
+    """只记调用、不碰远端的 LeaseManager 替身。"""
+
+    def __init__(self, rows: list[dict] | None = None) -> None:
+        self.rows = [dict(r) for r in (rows or [])]
+        self.calls: list[tuple] = []
+        self.rotation_managed = False
+
+    def list(self) -> list[dict]:
+        return [dict(r) for r in self.rows]
+
+    def _find(self, lease_id: str) -> dict:
+        for row in self.rows:
+            if row["id"] == lease_id:
+                return row
+        raise KeyError(lease_id)
+
+    def create(self, account, *, name=None, role="active", ttl_s=None) -> dict:
+        rec = lease_row(
+            f"new-{len(self.rows)}",
+            account,
+            name or "colab-a",
+            role=role,
+            created=NOW,
+            expires_at=NOW + (ttl_s or 0),
+        )
+        self.rows.append(rec)
+        self.calls.append(("create", account, name, role, ttl_s))
+        return dict(rec)
+
+    def stop(self, lease_id, *, force_unassign=False, reason="rotation", **kw) -> dict:
+        row = self._find(lease_id)
+        row["status"] = "stopped"
+        row["finished"] = NOW
+        self.calls.append(("stop", lease_id, force_unassign, reason))
+        return dict(row)
+
+    def mark_draining(self, lease_id) -> dict:
+        row = self._find(lease_id)
+        row["draining"] = True
+        row["draining_since"] = NOW
+        self.calls.append(("mark_draining", lease_id))
+        return dict(row)
+
+    def clear_draining(self, lease_id) -> dict:
+        row = self._find(lease_id)
+        row["draining"] = False
+        self.calls.append(("clear_draining", lease_id))
+        return dict(row)
+
+    def promote(self, lease_id) -> dict:
+        row = self._find(lease_id)
+        row["role"] = "active"
+        row["draining"] = False
+        self.calls.append(("promote", lease_id))
+        return dict(row)
+
+    def release_runtime(self, lease_id) -> dict:
+        row = self._find(lease_id)
+        row["unassigned"] = True
+        self.calls.append(("release_runtime", lease_id))
+        return dict(row)
+
+    def find_by_name(self, name: str) -> dict | None:
+        for row in self.rows:
+            if row["name"] == name and row["status"] in ("starting", "active", "stopping"):
+                return dict(row)
+        return None
+
+
+class ControllerFixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.config_path = self.dir / "rotation.json"
+        self.state_path = self.dir / "state" / "rotation.json"
+        self.control_path = self.dir / "state" / "colab-proxy.json"
+        self.status_path = self.dir / "state" / "colab-proxy-status.json"
+        self.write_config()
+
+    def tearDown(self):
+        logging_setup.reset("rotation")
+        self._tmp.cleanup()
+
+    def write_config(self, **pool):
+        doc = {
+            "enabled": True,
+            "lead_s": 3600,
+            "window_s": 21600,
+            "accounts": {
+                slug: {
+                    "backend": backend,
+                    "port": port,
+                    "budget": {
+                        "max_hours_24h": 8,
+                        "max_hours_7d": 40,
+                        "max_starts_24h": 10,
+                    },
+                }
+                for slug, backend, port in (
+                    ("primary", "colab-a", 19002),
+                    ("cozzy1141", "colab-b", 19003),
+                    ("cozzy1147", "colab-c", 19004),
+                )
+            },
+        }
+        if pool:
+            doc["pool"] = {"enabled": True, "scale_out_load_per_cpu": 7.5, **pool}
+        self.config_path.write_text(json.dumps(doc))
+
+    def controller(self, mgr, *, load=None, accounts=("primary", "cozzy1141", "cozzy1147")):
+        kw = {}
+        if load is not None:
+            kw["backend_load_provider"] = lambda: load
+        return rc.RotationController(
+            mgr,
+            config_path=self.config_path,
+            state_path=self.state_path,
+            proxy_control_path=self.control_path,
+            proxy_status_path=self.status_path,
+            accounts_provider=lambda: [
+                {"slug": s, "enabled": True, "cooldown_until": 0.0, "consecutive_failures": 0}
+                for s in accounts
+            ],
+            now=lambda: NOW,
+            **kw,
+        )
+
+    def write_control(self, target="colab-a", targets=None, weights=None, generation=1):
+        targets = targets or [target]
+        self.control_path.parent.mkdir(parents=True, exist_ok=True)
+        self.control_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "mode": "balance" if len(targets) > 1 else "single",
+                    "target": target,
+                    "targets": targets,
+                    "weights": weights or {name: 1.0 for name in targets},
+                    "generation": generation,
+                    "updated": NOW,
+                }
+            )
+        )
+
+    def control(self) -> dict:
+        return json.loads(self.control_path.read_text())
+
+    def state(self) -> dict:
+        return json.loads(self.state_path.read_text())
+
+
+# ── 1. 内存门与扩容触发脱节 ────────────────────────────────────────────────────
+
+
+class MemoryAdmitRejectTest(ControllerFixture):
+    """后端因内存被拒 admit 连续 2 tick → 扩容，独立于 load/reject。"""
+
+    def test_plan_expands_after_two_memory_admit_rejects(self):
+        plan = rot.plan(
+            NOW,
+            pool_cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [view(lease_row("L1", "a", "colab-a"))],
+            backend_load={
+                "colab-a": load_entry(load1=1, cpu=1, mem_reject_ticks=2, reject_ticks=0)
+            },
+        )
+        creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([(c.account, c.role) for c in creates], [("b", rot.ROLE_POOL)])
+        self.assertEqual(plan.reason, "pool scale out")
+
+    def test_plan_ignores_single_memory_reject_tick(self):
+        plan = rot.plan(
+            NOW,
+            pool_cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [view(lease_row("L1", "a", "colab-a"))],
+            backend_load={"colab-a": load_entry(mem_reject_ticks=1)},
+        )
+        self.assertEqual(plan.actions, [])
+
+    def test_controller_counts_raw_memory_reject_signals_across_ticks(self):
+        # reject_ticks 的增量点在控制器（_update_pool_load_state），不在 rotation.py。
+        self.write_config(scale_out_ticks=3)
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        load = {"colab-a": {"load1": 1.0, "cpu": 1.0, "admit_rejected_reason": "memory"}}
+        ctl = self.controller(mgr, load=load)
+
+        ctl.tick(NOW)
+        self.assertEqual(mgr.calls, [], "内存拒接 1 个 tick 不扩容")
+        ctl.tick(NOW + 30)
+        self.assertIn(("create", "cozzy1141", "colab-b", "pool", 21600.0), mgr.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()
