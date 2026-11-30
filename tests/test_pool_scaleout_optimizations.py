@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
@@ -463,6 +464,66 @@ class DeadProxyTargetTest(ControllerFixture):
         self.assertNotIn("colab-a", control["targets"])
         self.assertEqual(control["target"], "colab-b")
         self.assertEqual(control["targets"], ["colab-b"])
+
+
+# ── 5. 磁盘写失败不阻塞 tick + 水位告警 ──────────────────────────────────────
+
+
+class DiskWatermarkTest(ControllerFixture):
+    def test_write_failure_is_alerted_retried_and_does_not_block_tick(self):
+        # 初始 target 指向 colab-b，本轮会切回 colab-a → 控制文件也会写盘。
+        self.write_control(target="colab-b", targets=["colab-a", "colab-b"])
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        ctl = self.controller(mgr)
+        real_write = rc._atomic_write_json
+        attempts = []
+
+        def flaky_write(path, doc):
+            attempts.append(Path(path))
+            if len(attempts) <= 2:
+                raise OSError(28, "No space left on device")
+            return real_write(path, doc)
+
+        with mock.patch.object(rc, "_atomic_write_json", side_effect=flaky_write):
+            plan = ctl.tick(NOW)
+            self.assertEqual(plan.reason, "healthy, remaining=21600s")
+            snap = ctl.snapshot()
+            self.assertTrue(any(a["kind"] == "disk_write_failed" for a in snap["alerts"]))
+            self.assertEqual(snap["pending_disk_writes"], 2)
+            self.assertFalse(self.state_path.exists())
+
+        ctl.tick(NOW + 30)  # 后台重试：先补写上一轮的两个文件，再写本轮
+        snap = ctl.snapshot()
+        self.assertEqual(snap["pending_disk_writes"], 0)
+        self.assertTrue(self.state_path.exists())
+        self.assertEqual(json.loads(self.state_path.read_text())["updated"], NOW + 30)
+
+    def test_disk_watermark_alerts_at_2g_and_500m(self):
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        with mock.patch.object(
+            rc.RotationController,
+            "_disk_free_bytes",
+            return_value=rc.DISK_WARN_BYTES - 1,
+        ):
+            ctl = self.controller(mgr)
+            ctl.tick(NOW)
+            kinds = [a["kind"] for a in ctl.snapshot()["alerts"]]
+            self.assertIn("disk_low", kinds)
+            self.assertNotIn("disk_critical", kinds)
+
+        logging_setup.reset("rotation")
+        self.state_path.unlink(missing_ok=True)  # 不让上一台控制器的 alert 混进来
+        with mock.patch.object(
+            rc.RotationController,
+            "_disk_free_bytes",
+            return_value=rc.DISK_CRITICAL_BYTES - 1,
+        ):
+            ctl = self.controller(mgr)
+            ctl.tick(NOW)
+            kinds = [a["kind"] for a in ctl.snapshot()["alerts"]]
+            self.assertIn("disk_critical", kinds)
+        self.assertEqual(rc.DISK_WARN_BYTES, 2 * 1024**3)
+        self.assertEqual(rc.DISK_CRITICAL_BYTES, 500 * 1024**2)
 
 
 if __name__ == "__main__":

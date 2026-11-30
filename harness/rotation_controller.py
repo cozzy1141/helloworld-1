@@ -86,6 +86,11 @@ HEALTH_TIMEOUT_S = 3.0
 #: 代理控制文件版本：v2 增加 mode/targets/weights，同时保留 target 兼容旧代理。
 PROXY_CONTROL_VERSION = 2
 
+#: 磁盘水位门限（不做成配置，避免和调度器阈值漂移）。低于 WARN 只告警，
+#: 低于 CRITICAL 记 critical；写盘失败一律不阻断本轮决策，留给下一 tick 重试。
+DISK_WARN_BYTES = 2 * 1024**3  # 2 GiB
+DISK_CRITICAL_BYTES = 500 * 1024**2  # 500 MiB
+
 #: 账号 → relay backend 名/端口的固定映射。backend 名必须稳定：它同时是
 #: lease 的 name、notebook hash 的一部分和 relay 的 -backend 名。
 #: relay 挂 colab-a/b/c/d（harness/relay-backends/*.json，经 -policy-dir
@@ -413,6 +418,9 @@ class RotationController:
         self._ledgers: dict[str, rot.UsageLedger] = {}
         self._settled: set[str] = set()
         self._alerts: list[dict[str, Any]] = []
+        #: 写盘失败时暂存文档，下一 tick 开头后台补写（失败不阻塞决策）。
+        self._pending_disk_writes: dict[str, dict[str, Any]] = {}
+        self._disk_alert_level: dict[str, str] = {}
         self._proxy_generation = 0
         self._proxy_target = ""
         #: 代理 control v2：targets = 轮转 target + pool 后端；mode 记录
@@ -528,8 +536,74 @@ class RotationController:
         # 配置警告只进状态文件（config_warnings），不每 tick 重复发告警。
         self._config_warnings = warnings
 
-    def _record_alert(self, kind: str, message: str) -> None:
+    @staticmethod
+    def _disk_free_bytes(path: str | Path) -> int | None:
+        """目标文件所在文件系统的可用字节数；读不到返回 None（不告警）。"""
+        try:
+            parent = Path(path).parent if str(path) else Path(".")
+            stat = os.statvfs(str(parent) if parent.exists() else ".")
+            return int(stat.f_bavail) * int(stat.f_frsize)
+        except OSError:
+            return None
+
+    def _check_disk_watermark(self, path: str | Path, label: str) -> None:
+        """2G 告警、500M critical；水位只在跨档时记一次 alert。"""
+        free = self._disk_free_bytes(path)
+        if free is None:
+            return
+        if free < DISK_CRITICAL_BYTES:
+            level = "critical"
+        elif free < DISK_WARN_BYTES:
+            level = "low"
+        else:
+            level = "ok"
+        key = str(path)
+        if self._disk_alert_level.get(key) == level:
+            return
+        self._disk_alert_level[key] = level
+        if level == "critical":
+            self._record_alert(
+                "disk_critical",
+                f"{label} 所在磁盘可用不足 500M（{free} bytes），写盘可能失败",
+                path=key,
+            )
+        elif level == "low":
+            self._record_alert(
+                "disk_low",
+                f"{label} 所在磁盘可用不足 2G（{free} bytes）",
+                path=key,
+            )
+
+    def _write_json_deferred(self, path: str | Path, doc: dict[str, Any], label: str) -> bool:
+        """落盘；失败只告警并暂存，下一 tick 由后台线程补写。"""
+        self._check_disk_watermark(path, label)
+        try:
+            _atomic_write_json(path, doc)
+        except OSError as exc:
+            self._record_alert(
+                "disk_write_failed",
+                f"{label} 写盘失败，后台重试：{exc}",
+                path=str(path),
+            )
+            self._pending_disk_writes[str(path)] = doc
+            logger.warning("rotation deferred write path=%s error=%s", path, exc)
+            return False
+        self._pending_disk_writes.pop(str(path), None)
+        return True
+
+    def _flush_pending_disk_writes(self) -> None:
+        """tick 开头补写上一轮失败的文件；失败继续留到下一 tick。"""
+        for path, doc in list(self._pending_disk_writes.items()):
+            try:
+                _atomic_write_json(path, doc)
+            except OSError as exc:
+                logger.warning("rotation deferred write retry failed path=%s error=%s", path, exc)
+                continue
+            self._pending_disk_writes.pop(path, None)
+
+    def _record_alert(self, kind: str, message: str, **fields: Any) -> None:
         entry = {"kind": kind, "message": str(message)[:300], "at": self.now()}
+        entry.update(fields)
         if not self._alerts or self._alerts[-1].get("message") != entry["message"]:
             self._alerts.append(entry)
             self._alerts = self._alerts[-MAX_ALERTS:]
@@ -971,21 +1045,19 @@ class RotationController:
         self._proxy_targets = clean
         self._proxy_weights = clean_weights
         self._proxy_generation += 1
-        try:
-            _atomic_write_json(
-                self.proxy_control_path,
-                {
-                    "version": PROXY_CONTROL_VERSION,
-                    "mode": mode,
-                    "target": self._proxy_target,
-                    "targets": list(clean),
-                    "weights": dict(clean_weights),
-                    "generation": self._proxy_generation,
-                    "updated": now,
-                },
-            )
-        except OSError as exc:
-            self._record_alert("proxy_control_write_failed", f"写代理控制文件失败：{exc}")
+        if not self._write_json_deferred(
+            self.proxy_control_path,
+            {
+                "version": PROXY_CONTROL_VERSION,
+                "mode": mode,
+                "target": self._proxy_target,
+                "targets": list(clean),
+                "weights": dict(clean_weights),
+                "generation": self._proxy_generation,
+                "updated": now,
+            },
+            "proxy control",
+        ):
             return False
         logger.info(
             "rotation proxy targets -> %s (mode=%s target=%s generation=%d)",
@@ -1231,6 +1303,8 @@ class RotationController:
         now = self.now() if now is None else float(now)
         self._reload_config()
         self._apply_managed_flag()
+        # 磁盘满不能阻塞决策：先补写上一轮失败的文件，再做本轮 plan/execute。
+        self._flush_pending_disk_writes()
         list_failed = False
         try:
             rows = list(self.lease_manager.list())
@@ -1683,17 +1757,20 @@ class RotationController:
             "rescued_leases": sorted(self._rescued_leases),
             "rescue_outcomes": dict(self._rescue_outcomes),
             "proxy_generation": self._proxy_generation,
+            "pending_disk_writes": len(self._pending_disk_writes),
         }
         self._state = doc
-        try:
-            _atomic_write_json(self.state_path, doc)
-        except OSError as exc:
-            logger.warning("rotation state write failed: %s", exc)
+        self._write_json_deferred(self.state_path, doc, "rotation state")
 
     def snapshot(self) -> dict[str, Any]:
         """最近一次 tick 的状态（admin overview / UI 读它，不另起状态源）。"""
         if self._state is not None:
-            return dict(self._state)
+            snap = dict(self._state)
+            # 待重试数/告警取实时值：写盘失败与水文字段的 alert 发生在
+            # doc 组装之后，不能用落盘时的旧快照盖掉。
+            snap["pending_disk_writes"] = len(self._pending_disk_writes)
+            snap["alerts"] = list(self._alerts)
+            return snap
         return {
             "version": 1,
             "updated": self.now(),
@@ -1734,6 +1811,7 @@ class RotationController:
             "rescued_leases": sorted(self._rescued_leases),
             "rescue_outcomes": dict(self._rescue_outcomes),
             "proxy_generation": self._proxy_generation,
+            "pending_disk_writes": len(self._pending_disk_writes),
         }
 
     # —— 后台线程 ——
