@@ -783,7 +783,9 @@ def _pool_drain_actions(
     """
     actions: list[Any] = []
     for lease in pool:
-        if not lease.draining:
+        # 只有仍在服务的 ACTIVE 成员需要 Stop；STOPPING 说明上一轮已经发过
+        # Stop（只是状态还没落稳），终态成员更不能再发一次。
+        if not lease.draining or lease.status != ACTIVE:
             continue
         connections = _entry_number(backend_load.get(lease.name), "connections")
         drained = connections is not None and connections <= 0

@@ -1215,9 +1215,28 @@ class RotationController:
     ) -> None:
         """执行 plan 里的动作；``before`` 是执行前的租约快照（只用于记“前后状态”）。"""
         before = before or {}
+        #: 同一 tick 内一个租约最多 Stop 一次；stopping/终态的直接跳过。
+        stopped_ids: set[str] = set()
         for action in plan.actions:
+            if isinstance(action, rot.StopLease):
+                view = before.get(action.lease_id)
+                already_stopping = view is not None and view.status in (
+                    rot.STOPPING,
+                    rot.STOPPED,
+                    rot.FAILED,
+                    rot.LOST,
+                )
+                if action.lease_id in stopped_ids or already_stopping:
+                    logger.info(
+                        "rotation stop skipped lease_id=%s reason=%s",
+                        action.lease_id,
+                        "duplicate-in-tick" if action.lease_id in stopped_ids else "already-stopping",
+                    )
+                    continue
             try:
                 self._execute_one(action, plan, now, before)
+                if isinstance(action, rot.StopLease):
+                    stopped_ids.add(action.lease_id)
             except Exception as exc:  # noqa: BLE001 — 一个 Action 失败不拖垮整轮
                 self._record_alert(
                     "action_failed",

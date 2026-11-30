@@ -360,5 +360,60 @@ class LostPoolBackfillTest(ControllerFixture):
         self.assertIn(("create", "cozzy1147", "colab-c", "pool", 21600.0), mgr.calls)
 
 
+# ── 3. 不对已 stopping 的租约重复发 StopLease ────────────────────────────────
+
+
+class StopLeaseIdempotenceTest(ControllerFixture):
+    def test_plan_does_not_repeat_stop_for_stopping_pool_member(self):
+        plan = rot.plan(
+            NOW,
+            pool_cfg(),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [
+                view(lease_row("L1", "a", "colab-a")),
+                view(
+                    lease_row(
+                        "L2",
+                        "b",
+                        "colab-b",
+                        role=rot.ROLE_POOL,
+                        status=rot.STOPPING,
+                        draining=True,
+                        draining_since=NOW - 2000,
+                    )
+                ),
+            ],
+            backend_load={"colab-b": load_entry(connections=0)},
+        )
+        self.assertEqual([a for a in plan.actions if isinstance(a, rot.StopLease)], [])
+
+    def test_execute_skips_stop_when_lease_already_stopping(self):
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a"),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL, status=rot.STOPPING),
+            ]
+        )
+        ctl = self.controller(mgr)
+        plan = rot.Plan(
+            now=NOW,
+            actions=[rot.StopLease("L2"), rot.StopLease("L2")],
+        )
+        ctl._execute(plan, NOW, {r["id"]: view(r) for r in mgr.list()})
+        self.assertEqual([c for c in mgr.calls if c[0] == "stop"], [])
+
+    def test_execute_stops_each_lease_only_once_per_tick(self):
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a"),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL),
+            ]
+        )
+        ctl = self.controller(mgr)
+        plan = rot.Plan(now=NOW, actions=[rot.StopLease("L2"), rot.StopLease("L2")])
+        ctl._execute(plan, NOW, {r["id"]: view(r) for r in mgr.list()})
+        self.assertEqual([c for c in mgr.calls if c[0] == "stop"], [("stop", "L2", False, "rotation")])
+
+
 if __name__ == "__main__":
     unittest.main()
