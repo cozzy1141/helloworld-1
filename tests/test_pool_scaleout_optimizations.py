@@ -415,5 +415,55 @@ class StopLeaseIdempotenceTest(ControllerFixture):
         self.assertEqual([c for c in mgr.calls if c[0] == "stop"], [("stop", "L2", False, "rotation")])
 
 
+# ── 4. 死租约立刻从 proxy targets 摘掉 ───────────────────────────────────────
+
+
+class DeadProxyTargetTest(ControllerFixture):
+    def test_lost_pool_backend_is_removed_from_targets(self):
+        self.write_control(target="colab-a", targets=["colab-a", "colab-b"])
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a"),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL, status=rot.LOST),
+            ]
+        )
+        ctl = self.controller(mgr)
+        ctl.tick(NOW)
+
+        control = self.control()
+        self.assertEqual(control["target"], "colab-a")
+        self.assertEqual(control["targets"], ["colab-a"])
+        self.assertEqual(control["generation"], 2)
+        self.assertEqual(self.state()["proxy"]["targets"], ["colab-a"])
+
+    def test_failed_pool_backend_is_removed_from_targets(self):
+        self.write_control(target="colab-a", targets=["colab-a", "colab-b"])
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a"),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL, status=rot.FAILED),
+            ]
+        )
+        ctl = self.controller(mgr)
+        ctl.tick(NOW)
+        self.assertEqual(self.control()["targets"], ["colab-a"])
+
+    def test_expired_active_target_falls_back_to_healthy_pool_backend(self):
+        self.write_control(target="colab-a", targets=["colab-a", "colab-b"])
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a", expires_at=NOW - 1),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_POOL),
+            ]
+        )
+        ctl = self.controller(mgr, accounts=())  # 不让轮转新建租约干扰 target 判定
+        ctl.tick(NOW)
+
+        control = self.control()
+        self.assertNotIn("colab-a", control["targets"])
+        self.assertEqual(control["target"], "colab-b")
+        self.assertEqual(control["targets"], ["colab-b"])
+
+
 if __name__ == "__main__":
     unittest.main()

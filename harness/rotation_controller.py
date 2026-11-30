@@ -1075,6 +1075,78 @@ class RotationController:
             return mapping.backend
         return name
 
+    @staticmethod
+    def _lease_is_dead(entry: dict[str, Any], now: float) -> bool:
+        """lost/failed/stopped 或已过 expires_at（expired）都算死租约。"""
+        status = str(entry.get("status") or "")
+        if status in (rot.LOST, rot.FAILED, rot.STOPPED):
+            return True
+        expires_at = entry.get("expires_at")
+        if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
+            return float(expires_at) <= now
+        return False
+
+    def _prune_dead_proxy_targets(self, rows: list[dict[str, Any]], now: float) -> None:
+        """死租约不等 load 探测，立刻从 proxy targets 摘掉。
+
+        若死的正是当前 target，按 active → pool 的顺序挑一台还活着的
+        租约顶上，否则退到剩余 target 的第一个。一台都不剩时保留原
+        target，避免写出空 upstream 把流量打挂。
+        """
+        if not self._proxy_targets:
+            return
+        dead: set[str] = set()
+        live: list[dict[str, Any]] = []
+        for entry in rows:
+            name = self._resolve_proxy_target(
+                str(entry.get("name") or ""), str(entry.get("account") or "")
+            )
+            if self._lease_is_dead(entry, now):
+                dead.add(name)
+            else:
+                live.append(entry)
+        stale = [name for name in self._proxy_targets if name in dead]
+        if not stale:
+            return
+        targets = [name for name in self._proxy_targets if name not in dead]
+        target = self._proxy_target
+        if target in dead:
+            replacement: str | None = None
+            for role in (rot.ROLE_ACTIVE, rot.ROLE_POOL):
+                candidates = [
+                    entry
+                    for entry in live
+                    if str(entry.get("role") or rot.ROLE_ACTIVE) == role
+                    and self._resolve_proxy_target(
+                        str(entry.get("name") or ""), str(entry.get("account") or "")
+                    )
+                    in targets
+                ]
+                candidates.sort(
+                    key=lambda e: float(e.get("created") or 0.0) if isinstance(e.get("created"), (int, float)) else 0.0,
+                    reverse=True,
+                )
+                if candidates:
+                    replacement = self._resolve_proxy_target(
+                        str(candidates[0].get("name") or ""),
+                        str(candidates[0].get("account") or ""),
+                    )
+                    break
+            target = replacement or (targets[0] if targets else "")
+        if not targets:
+            if not target:
+                return
+            targets = [target]
+        weights = {name: self._proxy_weights.get(name, 1.0) for name in targets}
+        logger.info(
+            "rotation prune dead proxy targets removed=%s target=%s",
+            stale,
+            target,
+        )
+        self._proxy_target = target
+        mode = "balance" if len(targets) > 1 else "single"
+        self._set_proxy_targets(mode, targets, weights, now)
+
     def _ensure_proxy_target(self, plan: rot.Plan, now: float) -> None:
         """每 tick 结束后校准代理目标：draining 时指 warm，否则指 active。
 
@@ -1091,9 +1163,18 @@ class RotationController:
             warm = self._pick_warm_view(leases)
         else:
             active, warm = plan.active, plan.warm
-        if active is None:
+        # 死租约（含 expired）不能在这里“复活”成 target：上一轮可能刚把它
+        # 摘掉，plan 快照里的 active 还停留在旧状态。
+        def alive(lease: rot.LeaseView | None) -> bool:
+            return lease is not None and not self._lease_is_dead(
+                {"status": lease.status, "expires_at": lease.expires_at}, now
+            )
+
+        if not alive(active):
+            if alive(warm):
+                self._set_proxy_target(self._resolve_proxy_target(warm.name, warm.account), now)
             return
-        if active.draining and warm is not None and warm.status == rot.ACTIVE:
+        if active.draining and alive(warm) and warm.status == rot.ACTIVE:
             self._set_proxy_target(warm.name, now)
         else:
             self._set_proxy_target(self._resolve_proxy_target(active.name, active.account), now)
@@ -1193,6 +1274,8 @@ class RotationController:
             # dry-run：只记录 plan、写状态，不动租约、不写 proxy 控制文件。
             self._write_state(now, plan, unmapped, executed=False)
             return plan
+        # 死租约先摘 proxy，再执行本轮计划；不依赖后续 load 探测。
+        self._prune_dead_proxy_targets(rows, now)
         self._execute(plan, now, {view.id: view for view in leases})
         self._ensure_proxy_target(plan, now)
         # 动态权重在 target 校准之后写：这样刚建好的 pool target 也在本轮
