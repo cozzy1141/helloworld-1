@@ -1,0 +1,300 @@
+{
+  "generated_at": "2026-11-30T03:31:47.697Z",
+  "baseline": {
+    "main": "1d81a8ccfb24025b77bf0f036c3ef3672b1b038c",
+    "pinned_57a": "53f772173b32019539388a73fad2302189d1a107"
+  },
+  "fixture_sha256": {
+    "source/app/host-health.ts": "5b9a86fa0db3b5b78eb472b912261d7304dcd529b0bc74d43fb36eaa073d3d7a",
+    "source/execution/host-bridge.ts": "3727fd8bc8270c3f2413afff046e8a01699d64471e3ec11147af6d52b4e0a62a",
+    "dist/app/host-health.js": "febbf46ce251307d68ceaff0c7ceb10ff1e91970dd6c1ba4517caa9c8c4924a2",
+    "dist/execution/host-bridge.js": "81fd81952d006d97e89bb24874e927b0178b37cd4fef4eca6336e87a6097a202"
+  },
+  "browser": "chromium 159.0.8154.6",
+  "chromium_version": "159.0.8154.6",
+  "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36",
+  "headless": true,
+  "scenarios": [
+    {
+      "id": "HH-B1",
+      "name": "page load -> host-health cold start -> ready, ordered timestamp trace",
+      "status": "pass",
+      "ok": true,
+      "step_count": 12,
+      "steps_passed": 12,
+      "detail": "真 Chromium 页面加载 → 模块导入 → installAppHostBridge → busy(PROBE_IN_FLIGHT) → ready；probe.settled @277.905ms，webcontainer.node 门禁放行。",
+      "events": [
+        {
+          "name": "navigation.start",
+          "t_ms": 0,
+          "ok": true
+        },
+        {
+          "name": "dom_content_loaded",
+          "t_ms": 183.72,
+          "ok": true
+        },
+        {
+          "name": "page.load",
+          "t_ms": 185.195,
+          "ok": true
+        },
+        {
+          "name": "host_health.module.loaded",
+          "t_ms": 272.5,
+          "ok": true
+        },
+        {
+          "name": "store.created",
+          "t_ms": 273.365,
+          "ok": true
+        },
+        {
+          "name": "health.busy.PROBE_IN_FLIGHT",
+          "t_ms": 277.215,
+          "ok": true
+        },
+        {
+          "name": "app.bridge.installed",
+          "t_ms": 277.44,
+          "ok": true,
+          "identity": true
+        },
+        {
+          "name": "selector.during.probe",
+          "t_ms": 277.535,
+          "ok": true,
+          "status": "busy",
+          "reasonCode": "PROBE_IN_FLIGHT"
+        },
+        {
+          "name": "health.ready.null",
+          "t_ms": 277.855,
+          "ok": true
+        },
+        {
+          "name": "probe.settled",
+          "t_ms": 277.905,
+          "ok": true,
+          "status": "ready",
+          "reasonCode": null
+        },
+        {
+          "name": "selector.after.probe",
+          "t_ms": 278.005,
+          "ok": true,
+          "status": "ready"
+        },
+        {
+          "name": "gate.webcontainer.allowed",
+          "t_ms": 278.01,
+          "ok": true,
+          "gate": {
+            "status": "available",
+            "reasonCode": null
+          }
+        }
+      ],
+      "evidence": {
+        "ready_ms": 277.905,
+        "transitions": [
+          "busy:PROBE_IN_FLIGHT",
+          "ready:null"
+        ],
+        "shims_installed": true
+      }
+    },
+    {
+      "id": "HH-B2",
+      "name": "page load -> no-shim host-health cold start -> unavailable, ordered timestamp trace",
+      "status": "pass",
+      "ok": true,
+      "step_count": 12,
+      "steps_passed": 12,
+      "detail": "真 Chromium 页面加载 → 模块导入 → installAppHostBridge → busy(PROBE_IN_FLIGHT) → unsupported(ALL_CAPABILITIES_UNAVAILABLE)；probe.settled @331.54ms，webcontainer.node 门禁以 RUNTIME_NOT_AVAILABLE 拒绝。",
+      "events": [
+        {
+          "name": "navigation.start",
+          "t_ms": 0,
+          "ok": true
+        },
+        {
+          "name": "dom_content_loaded",
+          "t_ms": 211.755,
+          "ok": true
+        },
+        {
+          "name": "page.load",
+          "t_ms": 216.22,
+          "ok": true
+        },
+        {
+          "name": "host_health.module.loaded",
+          "t_ms": 323.545,
+          "ok": true
+        },
+        {
+          "name": "store.created",
+          "t_ms": 327.345,
+          "ok": true
+        },
+        {
+          "name": "health.busy.PROBE_IN_FLIGHT",
+          "t_ms": 328.065,
+          "ok": true
+        },
+        {
+          "name": "app.bridge.installed",
+          "t_ms": 331.065,
+          "ok": true,
+          "identity": true
+        },
+        {
+          "name": "selector.during.probe",
+          "t_ms": 331.19,
+          "ok": true,
+          "status": "busy",
+          "reasonCode": "PROBE_IN_FLIGHT"
+        },
+        {
+          "name": "health.unsupported.ALL_CAPABILITIES_UNAVAILABLE",
+          "t_ms": 331.47,
+          "ok": true
+        },
+        {
+          "name": "probe.settled",
+          "t_ms": 331.54,
+          "ok": true,
+          "status": "unsupported",
+          "reasonCode": "ALL_CAPABILITIES_UNAVAILABLE"
+        },
+        {
+          "name": "selector.after.probe",
+          "t_ms": 331.83,
+          "ok": true,
+          "status": "unsupported"
+        },
+        {
+          "name": "gate.webcontainer.refused",
+          "t_ms": 331.84,
+          "ok": true,
+          "gate": {
+            "errorCode": "RUNTIME_NOT_AVAILABLE"
+          }
+        }
+      ],
+      "evidence": {
+        "ready_ms": 331.54,
+        "transitions": [
+          "busy:PROBE_IN_FLIGHT",
+          "unsupported:ALL_CAPABILITIES_UNAVAILABLE"
+        ],
+        "shims_installed": false
+      }
+    },
+    {
+      "id": "HH-B3",
+      "name": "browser version negotiation (higher/lower/equal) + fail-closed capability gate",
+      "status": "pass",
+      "ok": true,
+      "step_count": 4,
+      "steps_passed": 4,
+      "detail": "真浏览器内三态版本协商：oa-host-bridge/2 与 /0 均 unsupported+HOST_VERSION_MISMATCH，/1 ready 且门禁放行；声称 native.process available 的适配器仍被 SERVER_EXEC_OUT_OF_SCOPE 拒绝。",
+      "events": [
+        {
+          "name": "version.higher.probed",
+          "t_ms": 299.38,
+          "ok": true,
+          "status": "unsupported",
+          "reasonCode": "HOST_VERSION_MISMATCH"
+        },
+        {
+          "name": "version.lower.probed",
+          "t_ms": 299.595,
+          "ok": true,
+          "status": "unsupported",
+          "reasonCode": "HOST_VERSION_MISMATCH"
+        },
+        {
+          "name": "version.equal.probed",
+          "t_ms": 299.685,
+          "ok": true,
+          "status": "ready",
+          "reasonCode": null
+        },
+        {
+          "name": "capability.native.process.refused",
+          "t_ms": 306.93,
+          "ok": true,
+          "reasonCode": "SERVER_EXEC_OUT_OF_SCOPE",
+          "nativeGateError": "SERVER_EXEC_OUT_OF_SCOPE"
+        }
+      ],
+      "evidence": {
+        "statuses": {
+          "higher": "unsupported",
+          "lower": "unsupported",
+          "equal": "ready"
+        }
+      }
+    },
+    {
+      "id": "HH-B4",
+      "name": "browser probe timeout: unavailable state, no unhandled rejection",
+      "status": "pass",
+      "ok": true,
+      "step_count": 6,
+      "steps_passed": 6,
+      "detail": "真浏览器内模拟握手 12ms 超时拒绝：状态 degraded+HOST_PROBE_FAILED（非 ready/busy），能力门禁拒绝且无 unhandledrejection，健康快照不含原始异常文本。",
+      "events": [
+        {
+          "name": "health.busy.PROBE_IN_FLIGHT",
+          "t_ms": 370.68,
+          "ok": true
+        },
+        {
+          "name": "health.degraded.HOST_PROBE_FAILED",
+          "t_ms": 398.08,
+          "ok": true
+        },
+        {
+          "name": "probe.timed.out",
+          "t_ms": 423.545,
+          "ok": true,
+          "status": "degraded",
+          "reasonCode": "HOST_PROBE_FAILED"
+        },
+        {
+          "name": "gate.refused.after.timeout",
+          "t_ms": 423.93,
+          "ok": true,
+          "gateError": "HOST_PROBE_FAILED"
+        },
+        {
+          "name": "no.unhandled.rejection",
+          "t_ms": 423.94,
+          "ok": true,
+          "unhandled": 0
+        },
+        {
+          "name": "no.raw.error.in.snapshot",
+          "t_ms": 423.99,
+          "ok": true,
+          "leaked": false
+        }
+      ],
+      "evidence": {
+        "status": "degraded",
+        "reasonCode": "HOST_PROBE_FAILED",
+        "unhandled": 0
+      }
+    }
+  ],
+  "summary": {
+    "total": 4,
+    "pass": 4,
+    "fail": 0,
+    "skipped": 0
+  },
+  "marker": "OA-57A-HEALTH-PIN-DONE"
+}
