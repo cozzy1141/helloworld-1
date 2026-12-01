@@ -1021,3 +1021,261 @@ func TestIsRetryableTurnFailureDispatchRegression(t *testing.T) {
 		t.Fatal("end_turn 普通总结不应重试")
 	}
 }
+
+// ---- L4：end_turn 零产出 + 供应商瞬断证据（2026-12-01 网关瞬断死亡） ----
+
+// pi 式死亡序列：适配器把 pi 的 auto_retry_start/auto_retry_end 翻成
+// agent_message_chunk（"Retrying (attempt N/M, waiting Ns)..." /
+// "Retry finished, resuming."），重试耗尽后 turn 以 end_turn 零产出结束。
+// 这类 turn 必须触发重发 continue：提示文本非空但不是产出。
+func TestTurnRetrierEndTurnSilentGatewayRetried(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine(chunkTextLine("Retrying (attempt 1/3, waiting 4s)..."))
+	h.tr.ObserveServerLine(chunkTextLine("Retrying (attempt 2/3, waiting 8s)..."))
+	// 注意：pi 耗尽前的 end 事件也可能只留 "Retry finished, resuming."；
+	// 两种提示都不算实质产出。
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); got != nil {
+		t.Fatalf("零产出 + 重试标记的 end_turn 应扣住重试，got %q", got)
+	}
+	injected := h.waitInject(t)
+	var req map[string]any
+	if err := json.Unmarshal([]byte(injected), &req); err != nil {
+		t.Fatalf("注入的行不是 JSON：%v", err)
+	}
+	if req["id"] != "bridge-turn-retry-1" {
+		t.Fatalf("注入 id 不对：%v", req)
+	}
+	params := req["params"].(map[string]any)
+	if params["sessionId"] != "sess-1" {
+		t.Fatalf("注入的 sessionId 不对：%v", params)
+	}
+	prompt := params["prompt"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(prompt, "pi 重试标记") || !strings.Contains(prompt, "继续") {
+		t.Fatalf("继续 prompt 应提及原因与继续语义：%q", prompt)
+	}
+	if strings.Contains(prompt, "do work") {
+		t.Fatalf("继续 prompt 不应原样重放原 prompt：%q", prompt)
+	}
+	// 重试 turn 产出正常文本后正常结束：改回原 id 放行。
+	h.tr.ObserveServerLine(chunkTextLine("Work finished."))
+	resp := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-1\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	got := h.tr.ObserveServerLine([]byte(resp))
+	if got == nil || !bytes.Contains(got, []byte(`"id":7`)) {
+		t.Fatalf("重试成功响应应改回原 id 放行，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// 零产出 + 429 证据：continue prompt 里带 HTTP 429 原因。
+func TestTurnRetrierEndTurnSilent429Retried(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine(chunkTextLine("API Error: 429 Too Many Requests"))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); got != nil {
+		t.Fatalf("零产出 + 429 的 end_turn 应扣住重试，got %q", got)
+	}
+	injected := h.waitInject(t)
+	if !strings.Contains(injected, "HTTP 429") || !strings.Contains(injected, "继续") {
+		t.Fatalf("继续 prompt 应提及 HTTP 429：%s", injected)
+	}
+}
+
+// 正常 end_turn（有简短文本、无证据）：不重试。
+func TestTurnRetrierEndTurnSilentTextNotRetried(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine(chunkTextLine("Done. Crawl is running in the background."))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
+		t.Fatalf("有文本的正常 end_turn 应原样放行，got %q", got)
+	}
+	if h.hasLog("TURN-RETRY-SCHEDULED") {
+		t.Fatalf("有文本的正常 end_turn 不应排期，现有日志：%v", h.logs)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// 零产出但无任何瞬断证据：不重试（正常空 turn 不能被打扰）。
+func TestTurnRetrierEndTurnSilentNoEvidenceNotRetried(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
+		t.Fatalf("无证据的零产出 end_turn 应原样放行，got %q", got)
+	}
+	if h.hasLog("TURN-RETRY-SCHEDULED") {
+		t.Fatalf("无证据不应排期，现有日志：%v", h.logs)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// 零产出 + 400：确定性客户端错误不重试。
+func TestTurnRetrierEndTurnSilent400NotRetried(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine(chunkTextLine("API Error: 400 Bad Request"))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
+		t.Fatalf("零产出 + 400 应原样放行，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// 零产出 + 401/403：同样不重试（任务规格明确要求）。
+func TestTurnRetrierEndTurnSilent401And403NotRetried(t *testing.T) {
+	for _, text := range []string{"API Error: 401 Unauthorized", "API Error: 403 Forbidden"} {
+		h := newRetryHarness(t, 3)
+		h.tr.ObserveClientLine([]byte(promptReq))
+		h.tr.ObserveServerLine(chunkTextLine(text))
+		endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+		if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
+			t.Fatalf("%q 应原样放行，got %q", text, got)
+		}
+		h.noInject(t, 100*time.Millisecond)
+	}
+}
+
+// 有 tool_call 的 turn 即使带 503 证据也不算零产出：不重试。
+func TestTurnRetrierEndTurnSilentToolCallNotRetried(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	tool := "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"bash\"}}}\n"
+	h.tr.ObserveServerLine([]byte(tool))
+	h.tr.ObserveServerLine(chunkTextLine("DEBUG upstream said 503 Service Unavailable"))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
+		t.Fatalf("有 tool_call 的 end_turn 应原样放行，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// 预算耗尽后不再触发：3 次重试 turn 全部零产出 + 429。
+func TestTurnRetrierEndTurnSilentExhausts(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine(chunkTextLine("API Error: 503 Service Unavailable"))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); got != nil {
+		t.Fatalf("第 1 次零产出 + 503 应扣住，got %q", got)
+	}
+	for i := 1; i <= 3; i++ {
+		injected := h.waitInject(t)
+		if !strings.Contains(injected, "bridge-turn-retry-"+string(rune('0'+i))) {
+			t.Fatalf("第 %d 次注入 id 不对：%s", i, injected)
+		}
+		h.tr.ObserveServerLine(chunkTextLine("API Error: 503 Service Unavailable"))
+		resp := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-" + string(rune('0'+i)) + "\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+		got := h.tr.ObserveServerLine([]byte(resp))
+		if i < 3 && got != nil {
+			t.Fatalf("第 %d 次重试仍零产出应扣住，got %q", i, got)
+		}
+		if i == 3 && got == nil {
+			t.Fatal("预算用尽后应放行，不应再扣")
+		}
+		if i == 3 && !bytes.Contains(got, []byte(`"id":7`)) {
+			t.Fatalf("用尽后放行的响应应改回原 id，got %q", got)
+		}
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// 预算用尽后同一 turn 内不会再次扣住（不再是第一个 turn 的重试）。
+func TestTurnRetrierEndTurnSilentBudgetExhaustedReleases(t *testing.T) {
+	h := newRetryHarness(t, 1)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine(chunkTextLine("Retrying (attempt 1/3, waiting 4s)..."))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); got != nil {
+		t.Fatalf("第 1 次应扣住，got %q", got)
+	}
+	h.waitInject(t)
+	// 重试 turn 再次零产出 + 标记：预算（1 次）已用尽，放行。
+	h.tr.ObserveServerLine(chunkTextLine("Retrying (attempt 1/3, waiting 4s)..."))
+	resp := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-1\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	got := h.tr.ObserveServerLine([]byte(resp))
+	if got == nil || !bytes.Contains(got, []byte(`"id":7`)) {
+		t.Fatalf("预算用尽后应改回原 id 放行，got %q", got)
+	}
+	if !h.hasLog("TURN-RETRY-OUTCOME exhausted") {
+		t.Fatalf("应记 exhausted，现有日志：%v", h.logs)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// 新 prompt 到达后状态必须清零：上一个 turn 的重试标记不能污染下一个 turn。
+func TestTurnRetrierEndTurnSilentStateResetsPerPrompt(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	h.tr.ObserveServerLine(chunkTextLine("Retrying (attempt 1/3, waiting 4s)..."))
+	// 先用 submitted prompt 结束（有文本 → 不重试）。
+	h.tr.ObserveServerLine(chunkTextLine("first turn done."))
+	endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
+		t.Fatalf("第 1 个 turn 有文本应放行，got %q", got)
+	}
+	// 第 2 个 prompt：零产出、无证据 → 不能因为上一个 turn 的标记而重试。
+	h.tr.ObserveClientLine([]byte(promptReq))
+	if got := h.tr.ObserveServerLine([]byte(endTurn)); string(got) != endTurn {
+		t.Fatalf("新 prompt 的零产出无证据 turn 应放行，got %q", got)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// isSubstantiveAgentText 的边界：只认提示行时不算产出。
+func TestIsSubstantiveAgentText(t *testing.T) {
+	cases := []struct {
+		text string
+		want bool
+	}{
+		{"", false},
+		{"   \n\t\n", false},
+		{"Retrying (attempt 1/3, waiting 4s)...", false},
+		{"Retrying (2/3) in 8s...", false},
+		{"Retry finished, resuming.", false},
+		{"API Error: 503 Service Unavailable", false},
+		{"503 Service Unavailable", false},
+		{"Retrying (attempt 1/3, waiting 4s)...\nRetry finished, resuming.", false},
+		{"Done.", true},
+		{"Retrying (attempt 1/3, waiting 4s)...\n继续完成任务。", true},
+		{"The gateway returned 503 yesterday.", true},
+	}
+	for _, c := range cases {
+		if got := isSubstantiveAgentText(c.text); got != c.want {
+			t.Errorf("isSubstantiveAgentText(%q) = %v, want %v", c.text, got, c.want)
+		}
+	}
+}
+
+// decideSilentEndTurnRetry 的判定表。
+func TestDecideSilentEndTurnRetry(t *testing.T) {
+	cases := []struct {
+		name     string
+		agent    string
+		evidence string
+		retry    bool
+		rule     string
+		cause    string
+	}{
+		{"no evidence", "", "", false, "no-signal", ""},
+		{"code 503", "", "503", true, "end_turn_silent_code:503", "HTTP 503"},
+		{"code 429", "", "429 Too Many Requests", true, "end_turn_silent_code:429", "HTTP 429"},
+		{"overloaded", "", "overloaded", true, "end_turn_silent_keyword:overloaded", "overloaded"},
+		{"retry marker", "", "Retrying (attempt 1/3", true, "end_turn_silent_retry_marker", "pi 重试标记"},
+		{"400 veto", "", "400 Bad Request", false, "end_turn_silent_non-retryable:400", ""},
+		{"401 veto", "", "401", false, "end_turn_silent_non-retryable:401", ""},
+		{"403 veto", "", "403", false, "end_turn_silent_non-retryable:403", ""},
+		{"context window veto", "prompt too long: context window", "503", false, "veto:context-window", ""},
+		{"budget veto", "", "429 insufficient_quota", false, "veto:budget-exhausted", ""},
+		{"413 veto", "", "413 payload too large", false, "veto:payload-too-large", ""},
+	}
+	for _, c := range cases {
+		dec := decideSilentEndTurnRetry(c.agent, c.evidence)
+		if dec.retry != c.retry || dec.rule != c.rule || dec.cause != c.cause {
+			t.Errorf("%s: got {%v %q %q}, want {%v %q %q}",
+				c.name, dec.retry, dec.rule, dec.cause, c.retry, c.rule, c.cause)
+		}
+	}
+}

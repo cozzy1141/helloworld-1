@@ -32,6 +32,20 @@
 // 等待区间 96–144 / 192–288 / 384–576 秒，总计 672–1008 秒。
 // - codeg 在 turn 结束前不会发下一个 prompt，所以扣住响应期间不会有
 // 新 prompt 抢跑；session/cancel 到达时放弃重试、原样放行扣住的响应。
+//
+// L4（2026-12-02）：补齐「网关瞬断 → pi 重试耗尽 → turn 以 end_turn 零产出
+// 结束」这条漏网路径。2026-12-01 的 13:40/14:03/16:00 三次事故里，网关
+// 429/502/503 瞬断 1–3 分钟，pi 内置重试（默认 3 次、2s 基数）耗尽后把 run
+// 收尾成 end_turn；ACP 侧看到的就是一个「正常结束、零产出」的 turn，
+// rejected/error 判定完全触发不到，会话直接死亡（16:00 一次杀 5 路）。
+// 因此 end_turn 判定再多一条：本 turn 无实质产出（无 tool_call，且除
+// 适配器的重试/错误提示外没有 agent 文本）+ 本 turn 出现供应商瞬断证据
+// （429/502/503/504 文本、overloaded、或 pi-acp 适配器的
+// "Retrying (attempt N/M, waiting Ns)..." / "Retry finished, resuming."
+// 标记）→ 与 rejected/error 走同一条重发 continue 的路径、同一预算。
+// 400/401/402/403/404/422、上下文耗尽/413/预算耗尽一律不重试；只要本 turn
+// 有实质产出（tool_call 或非提示文本）就不重试——正常空 turn（agent 只回
+// 一句短文）不会被打扰。
 package sessionclient
 
 import (
@@ -145,6 +159,25 @@ var (
 	// 或 insufficient_quota 这类下划线 token；裸提 budget/quota/credit
 	// 不算，避免任务文本里的正常讨论被误判。
 	budgetExhaustedRe = regexp.MustCompile(`(?i)(budget|quota|credits?)\b[^.\n]{0,50}\b(exhausted|exceeded|depleted|insufficient|over\s+limit|ran\s+out|out\s+of|no\s+longer)\b|\b(exhausted|exceeded|depleted|insufficient|out\s+of)\b[^.\n]{0,50}\b(budget|quota|credits?)\b|insufficient[_-]?quota|insufficient[_-]?credits?|quota[_-]?exceeded|budget[_-]?exceeded|credit[_-]?exceeded`)
+	// silentGatewayCodeRe：L4 的 end_turn 零产出路径只认这四个瞬断码
+	// （429/502/503/504）。500/408 仍只走 rejected/error 的旧路径：门面
+	// 网关把上游故障统一翻成 502/503/504，裸 500 更可能是 agent 侧 bug，
+	// 零产出时重试风险大于收益。
+	silentGatewayCodeRe = regexp.MustCompile(`(?:^|[^\w,.])(429|502|503|504)\b`)
+	// retryMarkerRe：pi-acp 适配器把 pi 的 auto_retry_start / auto_retry_end
+	// 翻成 agent_message_chunk 文本（pi-acp-pkg.cjs 的 formatAutoRetryMessage
+	// 与 "Retry finished, resuming."），是「本 turn 里发生过供应商瞬断重试」
+	// 最直接的证据。
+	retryMarkerRe = regexp.MustCompile(`(?i)retrying\s*\(\s*(?:attempt\s*)?\d+\s*/|retry\s+finished\b`)
+	// providerEvidenceRe 在 ACP 行流里找 L4 证据片段（agent 文本、适配器
+	// 状态提示、以及 response 的 error.message）。工具输出也在扫描范围内，
+	// 但那种 turn 有 tool_call（sawToolCall），L4 判定不会触发。
+	providerEvidenceRe = regexp.MustCompile(`(?i)(?:^|[^\w,.])(?:429|502|503|504)\b|\boverloaded\b|retrying\s*\(\s*(?:attempt\s*)?\d+\s*/|retry\s+finished\b`)
+	// providerNoticeLineRe：适配器在供应商瞬断时输出的「状态提示」行。
+	// 这些行不算实质产出（否则 pi 式序列「Retrying ×N → end_turn 零产出」
+	// 会因为提示文本非空而永远不触发）。判定从严：只认行首的重试标记 /
+	// "Retry finished"/"API Error: <code>"，正常回复里提到 503 不会命中。
+	providerNoticeLineRe = regexp.MustCompile(`(?i)^(?:retrying\s*\(|retry\s+finished\b|api\s+error\s*:\s*(?:429|500|502|503|504)\b|(?:429|500|502|503|504)\s+[a-z]|queued\s+message\b|starting\s+queued\s+message\b)`)
 	// retryAfterRe：errText 里机会性出现的 retry_after/retry-after 秒数
 	// （D §3.3）。acp-remote 看不到 HTTP 响应头，这是唯一通道。
 	retryAfterRe = regexp.MustCompile(`(?i)retry[-_]after\s*[:=]\s*(\d+)`)
@@ -172,6 +205,64 @@ func isEndTurn504Text(errText string) bool {
 	return endTurnAPIError504Re.MatchString(errText) ||
 		endTurnOriginGwRe.MatchString(errText) ||
 		endTurn504NearGwRe.MatchString(errText)
+}
+
+// isSubstantiveAgentText 判断一段 agent 文本是不是「实质产出」。
+// 逐行看：去掉空行与适配器的状态提示行（重试标记 / "Retry finished" /
+// "API Error: <code>" / 排队提示）后还剩非空内容，才算实质产出。
+// 目的：pi 式死亡序列里唯一的「文本」就是
+// "Retrying (attempt 1/3, waiting 4s)..." 这类提示，它非空但不是产出。
+func isSubstantiveAgentText(text string) bool {
+	for _, ln := range strings.Split(text, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		if providerNoticeLineRe.MatchString(ln) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// decideSilentEndTurnRetry 判定「end_turn + 零产出 + 供应商瞬断证据」是否
+// 重试（L4）。agentText 是本 turn 累积的 agent 文本（否决判定用），
+// evidence 是行流里命中的证据片段（判定用）。
+//
+// 判定顺序与 decideTurnRetry 一致：否决优先（上下文耗尽/413/预算耗尽），
+// 然后不重试码（400/401/402/403/404/422）优先于可重试码，最后才是证据
+// （429/502/503/504 → overloaded → pi 重试标记）。rule 一律带
+// "end_turn_silent_" 前缀，便于日志里与旧路径（end_turn_text_504 / code:503）
+// 区分。
+func decideSilentEndTurnRetry(agentText, evidence string) turnRetryDecision {
+	if strings.TrimSpace(evidence) == "" {
+		return turnRetryDecision{rule: "no-signal"}
+	}
+	for _, s := range []string{agentText, evidence} {
+		if contextWindowVetoRe.MatchString(s) {
+			return turnRetryDecision{rule: "veto:context-window"}
+		}
+		if payloadTooLargeRe.MatchString(s) {
+			return turnRetryDecision{rule: "veto:payload-too-large"}
+		}
+		if budgetExhaustedRe.MatchString(s) {
+			return turnRetryDecision{rule: "veto:budget-exhausted"}
+		}
+	}
+	if m := nonRetryableCodeRe.FindStringSubmatch(agentText + "\n" + evidence); m != nil {
+		return turnRetryDecision{rule: "end_turn_silent_non-retryable:" + m[1]}
+	}
+	if m := silentGatewayCodeRe.FindStringSubmatch(evidence); m != nil {
+		return turnRetryDecision{retry: true, rule: "end_turn_silent_code:" + m[1], cause: "HTTP " + m[1]}
+	}
+	if retryMarkerRe.MatchString(evidence) {
+		return turnRetryDecision{retry: true, rule: "end_turn_silent_retry_marker", cause: "pi 重试标记"}
+	}
+	if m := retryableKeywordRe.FindString(evidence); m != "" {
+		return turnRetryDecision{retry: true, rule: "end_turn_silent_keyword:" + normalizeRetryKeyword(m), cause: m}
+	}
+	return turnRetryDecision{rule: "no-signal"}
 }
 
 // turnRetryDecision 是 turn 级重试的一次判定：是否重试、命中规则、原因文本。
@@ -556,12 +647,16 @@ type TurnRetrier struct {
 	traceID       string            // run 级 trace：决策日志带 trace=，便于按 run 归因
 	pendingMethod map[string]string // 请求 id 原始 JSON -> method（只记 session/prompt 与 session/new）
 	errText       strings.Builder   // 本 turn 累积的 agent 文本
-	attempts      int               // 当前 prompt 已注入的重试次数
-	held          []byte            // 扣住的 rejected 响应（重试排期中）
-	heldID        string            // 扣住的响应的 id（原始 JSON）：注入 id 时放行要改回原 prompt id
-	retryCause    string            // 本次重试的原因
-	timer         *time.Timer
-	gen           int // 代际：每次放弃/新 prompt +1，过期定时器靠它认出自己已失效
+	// L4：end_turn 零产出判定的 turn 内状态，每个 turn 开头/注入重试时重置。
+	evidence    strings.Builder // 本 turn 命中的供应商瞬断证据片段（429/502/503/504/overloaded/重试标记）
+	sawToolCall bool            // 本 turn 是否出现过 tool_call（实质产出）
+	sawText     bool            // 本 turn 是否出现过实质 agent 文本（实质产出）
+	attempts    int             // 当前 prompt 已注入的重试次数
+	held        []byte          // 扣住的 rejected 响应（重试排期中）
+	heldID      string          // 扣住的响应的 id（原始 JSON）：注入 id 时放行要改回原 prompt id
+	retryCause  string          // 本次重试的原因
+	timer       *time.Timer
+	gen         int // 代际：每次放弃/新 prompt +1，过期定时器靠它认出自己已失效
 	// unknown 是已接受命令中断后的未闭合 tool_call 清单（A §3.6）：
 	// 注入“继续”prompt 时首段即 unknown 通知。由 acp-remote 在首个
 	// prompt 到达时从 ledger 读入；为空时注入文案与原来完全一致。
@@ -672,6 +767,43 @@ func (t *TurnRetrier) Attempts() int {
 	return t.attempts
 }
 
+// resetTurnStateLocked 清空 turn 内观察状态（新 prompt / 注入重试时）。
+// 调用方持有 t.mu。
+func (t *TurnRetrier) resetTurnStateLocked() {
+	t.evidence.Reset()
+	t.sawToolCall = false
+	t.sawText = false
+}
+
+// observeTurnStateLocked 按行累计 L4 判定需要的 turn 状态：供应商瞬断
+// 证据、是否出现过 tool_call、是否出现过实质 agent 文本。
+// 证据从整个 ACP 行流取（agent 文本、适配器状态提示、response 的
+// error.message 都覆盖），只留命中的片段，字节上限沿用 errTextCap。
+// 工具输出里出现的 503 也会被收进来，但那种 turn 一定有 tool_call，
+// L4 判定不会触发（与 TestTurnRetrierToolOutput504NotRetried 一致）。
+// 调用方持有 t.mu。
+func (t *TurnRetrier) observeTurnStateLocked(line []byte) {
+	if !t.sawToolCall && (bytes.Contains(line, []byte(`"tool_call"`)) || bytes.Contains(line, []byte(`"tool_call_update"`))) {
+		t.sawToolCall = true
+	}
+	if t.evidence.Len() >= errTextCap {
+		return
+	}
+	m := providerEvidenceRe.Find(line)
+	if m == nil {
+		return
+	}
+	ev := strings.TrimSpace(string(m))
+	if ev == "" {
+		return
+	}
+	if rem := errTextCap - t.evidence.Len(); len(ev) > rem {
+		ev = ev[:rem]
+	}
+	t.evidence.WriteString(ev)
+	t.evidence.WriteByte('\n')
+}
+
 // ObserveClientLine 处理一行客户端发来的原始行。返回需要立即转发给 codeg
 // 的行（仅在放弃待重试时为扣住的响应），其余返回 nil。
 // 调用方须把返回的行绕开 turnRetryWriter 直接写给下游，否则它会被再次扣住。
@@ -702,6 +834,7 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 			t.sessionID = req.sessionID
 		}
 		t.errText.Reset()
+		t.resetTurnStateLocked()
 		t.attempts = 0
 		t.retryCause = ""
 		t.pendingMethod[req.id] = "session/prompt"
@@ -737,15 +870,23 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 			t.errText.WriteString(text)
 			t.errText.WriteByte('\n')
 		}
+		t.observeTurnStateLocked(line)
+		if isSubstantiveAgentText(text) {
+			t.sawText = true
+		}
 		t.mu.Unlock()
 		return line
 	}
 	resp, ok := parseServerResponse(line)
 	if !ok {
+		t.mu.Lock()
+		t.observeTurnStateLocked(line)
+		t.mu.Unlock()
 		return line
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.observeTurnStateLocked(line)
 	method := t.pendingMethod[resp.id]
 	delete(t.pendingMethod, resp.id)
 	if method == "" {
@@ -776,13 +917,21 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 	// 里可能带陈旧的 turn 中错误，而 turn 本身已成功（见文件头注释）。
 	// 其余 stopReason 沿用 combined（含 errMsg）。
 	// end_turn 的 504 信号走 isEndTurn504Text（Step 7，live 已证实）；
-	// rejected/error 走 decideTurnRetry（Tier 1 收敛判定：否决优先）。
+	// L4 再加一条「零产出 + 瞬断证据」；rejected/error 走 decideTurnRetry
+	// （Tier 1 收敛判定：否决优先）。
 	var dec turnRetryDecision
 	form := "rejected"
 	if stopReason == "end_turn" {
 		if isEndTurn504Text(t.errText.String()) {
 			dec = turnRetryDecision{retry: true, rule: "end_turn_text_504", cause: "HTTP 504"}
 			form = "end_turn_text_504"
+		} else if !t.sawToolCall && !t.sawText {
+			// L4：零产出 turn。只有真的出现瞬断证据才重试；证据为空时
+			// 保持旧行为（not-failed，正常放行），不打扰正常的空 turn。
+			dec = decideSilentEndTurnRetry(t.errText.String(), t.evidence.String())
+			if dec.retry {
+				form = "end_turn_silent_gateway_error"
+			}
 		} else {
 			dec = turnRetryDecision{rule: "not-failed"}
 		}
@@ -944,6 +1093,7 @@ func (t *TurnRetrier) fireRetry(gen int) {
 		traceSuffix = " trace=" + t.traceID
 	}
 	t.errText.Reset()
+	t.resetTurnStateLocked()
 	// 注入即接管：扣住的原响应已被重试 turn 取代，之后不再放行它
 	// （重试 turn 的响应才是 codeg 要等的答案）；同时把注入请求的 id
 	// 登记到 pendingMethod，否则重试响应会对不上号而被原样放行。
