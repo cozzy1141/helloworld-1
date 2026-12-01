@@ -997,6 +997,30 @@ class ControllerTest(unittest.TestCase):
         _cfg, accounts, _warnings = rc.load_rotation_config(path)
         self.assertEqual(accounts["primary"].budget, rot.Budget(24.0, 168.0, 8))
 
+    def test_flat_budget_keys_still_parsed(self):
+        # 旧文档示例把预算三键平铺在账号对象顶层：必须同样生效，
+        # 否则用户以为改了预算、实际一直在用默认模板。
+        path = self.dir / "flat-budget.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "accounts": {
+                        "primary": {
+                            "backend": "colab-a",
+                            "port": 19002,
+                            "max_hours_24h": 4,
+                            "max_hours_7d": 20,
+                            "max_starts_24h": 3,
+                        },
+                    },
+                }
+            )
+        )
+        _cfg, accounts, warnings = rc.load_rotation_config(path)
+        self.assertEqual(warnings, [])
+        self.assertEqual(accounts["primary"].budget, rot.Budget(4.0, 20.0, 3))
+
 
 class FakeRuntime:
     def __init__(self):

@@ -195,11 +195,11 @@ bridge shim ── backends.json colab=http://127.0.0.1:19000 ──┐
   "accounts": {
     "primary": {
       "backend": "colab-a", "port": 19002,
-      "max_hours_24h": 24, "max_hours_7d": 168, "max_starts_24h": 8
+      "budget": {"max_hours_24h": 24, "max_hours_7d": 168, "max_starts_24h": 8}
     },
     "second": {
       "backend": "colab-b", "port": 19003,
-      "max_hours_24h": 24, "max_hours_7d": 168, "max_starts_24h": 8
+      "budget": {"max_hours_24h": 24, "max_hours_7d": 168, "max_starts_24h": 8}
     }
   }
 }
@@ -219,8 +219,8 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
 `enabled` / `lead_s` 热生效，不用重启 admin。
 
 预算默认模板是 **24h / 168h(7d) / 8 次启动**（2026-12-01 晚连续回收后
-从 4h/20h/3 放宽）。老配置里写平铺键（`"max_hours_24h": 4`）也照样解析，
-两种写法等价。
+从 4h/20h/3 放宽）。写在 `budget` 子键下是推荐写法；老配置把三个键平铺在
+账号对象顶层（旧文档示例）也照样解析，不会再静默回落默认值。
 
 ### 3.1.2 动态账号分配与 primary 独立端口
 

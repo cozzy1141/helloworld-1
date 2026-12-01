@@ -419,6 +419,12 @@ def load_rotation_config(
                     continue
                 seen_backends[backend] = slug
                 raw_budget = raw.get("budget")
+                if raw_budget is None and any(
+                    key in raw for key in ("max_hours_24h", "max_hours_7d", "max_starts_24h")
+                ):
+                    # 兼容平铺写法（老文档示例就是平铺的）：预算三键直接写在
+                    # 账号对象顶层时同样生效，不会静默回落默认模板。
+                    raw_budget = raw
                 accounts[slug] = AccountConfig(
                     backend=backend,
                     port=port,
