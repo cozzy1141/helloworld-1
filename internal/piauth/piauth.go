@@ -10,6 +10,7 @@ package piauth
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -21,6 +22,57 @@ import (
 
 // Files 是同步的配置文件名。
 var Files = []string{"auth.json", "models.json", "settings.json"}
+
+// gatewayRetrySettingsJSON 是 L4 的 pi 网关瞬断重试预算（JSON 片段）。
+//
+// pi 1.5.2 的 retry 设置 schema（`pi/docs/settings.md` 的 "Network and
+// retries" 节，settings-manager.js getRetrySettings 读取）：
+//
+//	retry.enabled          bool    默认 true
+//	retry.maxRetries       number  默认 3
+//	retry.baseDelayMs      number  默认 2000
+//	retry.maxAgentDelayMs  number  默认 60000
+//	retry.provider.*       （provider 层重试，保持默认 0）
+//
+// 等待公式 retryDelayMs = min(baseDelayMs * 2^(attempt-1), maxAgentDelayMs)，
+// 无抖动。默认 3 次/2s 只覆盖 2+4+8=14 秒，而网关瞬断实测 1–3 分钟，
+// 重试耗尽后 pi 把 run 收尾成 end_turn，会话直接死。
+// 改为 8 次/10s 基数/30s 上限：10+20+30×6 = 210 秒标称覆盖（加上每次
+// 请求本身的耗时约 4 分钟），仍在 codeg idle 1800 秒窗内。
+const gatewayRetrySettingsJSON = `"retry": {"enabled": true, "maxRetries": 8, "baseDelayMs": 10000, "maxAgentDelayMs": 30000}`
+
+// WithGatewayRetrySettings 在 settings.json 缺 retry 块时补上 L4 的网关
+// 瞬断重试预算，返回补丁后的内容与是否改动。
+//
+// 只在 retry 键完全缺位时注入：控制面显式配置的 retry 块（运维有意调整）
+// 一律尊重，不覆盖。做法是在首个 '{' 后插一段键值，不改行其它字节：
+// 不重新序列化 JSON，避免改动键序/格式（settings.json 是人工维护的文件）。
+// 解析失败或不是 JSON 对象时原样返回，绝不把一份能用的配置改坏。
+func WithGatewayRetrySettings(raw []byte) ([]byte, bool) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return raw, false
+	}
+	if _, ok := probe["retry"]; ok {
+		return raw, false
+	}
+	i := bytes.IndexByte(raw, '{')
+	if i < 0 {
+		return raw, false
+	}
+	empty := bytes.HasPrefix(bytes.TrimLeft(raw[i+1:], " \t\r\n"), []byte("}"))
+	sep := ","
+	if empty {
+		sep = ""
+	}
+	ins := []byte("\n  " + gatewayRetrySettingsJSON + sep + "\n")
+	out := make([]byte, 0, len(raw)+len(ins))
+	out = append(out, raw[:i+1]...)
+	out = append(out, ins...)
+	out = append(out, raw[i+1:]...)
+	// 空对象：插在 '{' 与 '}' 之间，收尾换行由原内容自带。
+	return out, true
+}
 
 // RemoteAgentDir 按后端 health 算出远端 pi 配置目录。
 // 规则：BRIDGE_REMOTE_AGENT_DIR 环境变量 > health 自报的 PiAgentDir >
@@ -67,6 +119,15 @@ func Sync(ctx context.Context, c *client.Client, remoteDir string, logf func(for
 		data, err := os.ReadFile(filepath.Join(home, ".pi", "agent", name))
 		if err != nil {
 			continue
+		}
+		if name == "settings.json" {
+			// L4：租约上的 pi 必须拿到足够的网关瞬断重试预算（控制面缺 retry
+			// 块时补默认值；显式配置不覆盖）。控制面也可以自己写全这些键，
+			// 两边结果一致。
+			if patched, ok := WithGatewayRetrySettings(data); ok {
+				logf("AUTH-PUSH-SETTINGS-RETRY 补 retry 块（maxRetries=8 baseDelayMs=10000 maxAgentDelayMs=30000）")
+				data = patched
+			}
 		}
 		if cur, gerr := c.GetFile(ctx, remoteDir+"/"+name); gerr == nil && bytes.Equal(cur, data) {
 			continue

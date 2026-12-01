@@ -61,6 +61,10 @@ func TestSyncPushesMissingFiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// L4：settings.json 缺 retry 块时 piauth 会补上（见 WithGatewayRetrySettings）。
+		if name == "settings.json" {
+			want, _ = WithGatewayRetrySettings(want)
+		}
 		got, err := c.GetFile(ctx, remoteDir+"/"+name)
 		if err != nil || string(got) != string(want) {
 			t.Fatalf("%s 未推上去: %q %v", name, got, err)
@@ -198,6 +202,10 @@ func TestSyncAllPushesToAllColabBackends(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// L4：settings.json 缺 retry 块时 piauth 会补上。
+		if name == "settings.json" {
+			want, _ = WithGatewayRetrySettings(want)
+		}
 		got, err := backends[1].c.GetFile(ctx, remoteDir+"/"+name)
 		if err != nil || string(got) != string(want) {
 			t.Fatalf("%s 未推到第二个后端: %q %v", name, got, err)
@@ -212,5 +220,97 @@ func TestSyncAllPushesToAllColabBackends(t *testing.T) {
 	}
 	if strings.Contains(joined, "backend=agent") {
 		t.Fatalf("常驻后端不应被直推，日志：\n%s", joined)
+	}
+}
+
+// L4：settings.json 缺 retry 块时补网关瞬断重试预算（pi 1.5.2 schema）。
+func TestWithGatewayRetrySettings(t *testing.T) {
+	// 缺 retry：补上，其它键原样保留且仍是合法 JSON。
+	raw := []byte("{\n  \"defaultProvider\": \"gptload\",\n  \"defaultModel\": \"deepseek-flash\"\n}")
+	got, ok := WithGatewayRetrySettings(raw)
+	if !ok {
+		t.Fatal("缺 retry 块时应补")
+	}
+	var obj struct {
+		DefaultProvider string `json:"defaultProvider"`
+		DefaultModel    string `json:"defaultModel"`
+		Retry           struct {
+			Enabled         bool `json:"enabled"`
+			MaxRetries      int  `json:"maxRetries"`
+			BaseDelayMs     int  `json:"baseDelayMs"`
+			MaxAgentDelayMs int  `json:"maxAgentDelayMs"`
+		} `json:"retry"`
+	}
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("补丁后不是合法 JSON: %v\n%s", err, got)
+	}
+	if obj.DefaultProvider != "gptload" || obj.DefaultModel != "deepseek-flash" {
+		t.Fatalf("原有键被改动: %+v", obj)
+	}
+	if !obj.Retry.Enabled || obj.Retry.MaxRetries != 8 || obj.Retry.BaseDelayMs != 10000 || obj.Retry.MaxAgentDelayMs != 30000 {
+		t.Fatalf("retry 键值不对: %+v", obj.Retry)
+	}
+	// 幂等：再补一次不重复插入。
+	again, ok := WithGatewayRetrySettings(got)
+	if ok || string(again) != string(got) {
+		t.Fatalf("已有 retry 时不应再改: ok=%v\n%s", ok, again)
+	}
+
+	// 控制面显式配置的 retry 块一律尊重（不覆盖）。
+	explicit := []byte(`{"retry":{"maxRetries":2}}`)
+	if got, ok := WithGatewayRetrySettings(explicit); ok || string(got) != string(explicit) {
+		t.Fatalf("显式 retry 不应被覆盖: ok=%v %s", ok, got)
+	}
+
+	// 空对象也要能补。
+	for _, src := range []string{"{}", "{\n}", "{ }"} {
+		got, ok := WithGatewayRetrySettings([]byte(src))
+		if !ok {
+			t.Fatalf("%q 应补 retry", src)
+		}
+		if !json.Valid(got) || !strings.Contains(string(got), `"maxRetries": 8`) {
+			t.Fatalf("%q 补丁结果不对: %s", src, got)
+		}
+	}
+
+	// 非 JSON / 非对象：原样返回，绝不改坏。
+	for _, src := range []string{"not json", "[]", ""} {
+		if got, ok := WithGatewayRetrySettings([]byte(src)); ok || string(got) != src {
+			t.Fatalf("%q 不应被改: ok=%v %s", src, ok, got)
+		}
+	}
+}
+
+// L4：Sync 推给租约的 settings.json 自带 retry 预算，且重复 Sync 不会叠加。
+func TestSyncInjectsGatewayRetry(t *testing.T) {
+	c, root, _ := testEnv(t)
+	ctx := context.Background()
+	remoteDir := filepath.Join(root, ".pi", "agent")
+
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	Sync(ctx, c, remoteDir, logf)
+	got, err := c.GetFile(ctx, remoteDir+"/settings.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), `"maxRetries": 8`) {
+		t.Fatalf("远端 settings.json 未补 retry: %s", got)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("远端 settings.json 不是合法 JSON: %v", err)
+	}
+	// 第二次 Sync：远端已经是补丁后的内容，不应重复推送/叠加。
+	before := len(logs)
+	Sync(ctx, c, remoteDir, logf)
+	got2, err := c.GetFile(ctx, remoteDir+"/settings.json")
+	if err != nil || string(got2) != string(got) {
+		t.Fatalf("重复 Sync 改动了内容: %q %v", got2, err)
+	}
+	for _, l := range logs[before:] {
+		if strings.Contains(l, "AUTH-PUSH settings.json") {
+			t.Fatalf("内容一致时不应重复推送: %v", logs[before:])
+		}
 	}
 }

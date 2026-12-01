@@ -397,7 +397,9 @@ func TestEnsurePiAuthRepushesChangedContent(t *testing.T) {
 	}
 	piauth.Sync(context.Background(), c, filepath.Join(remoteRoot, "agent"), (&logger{}).Printf)
 	remoteSettings := filepath.Join(remoteRoot, "agent", "settings.json")
-	if got, err := c.GetFile(context.Background(), remoteSettings); err != nil || string(got) != `{"defaultModel":"hy4-flash-free"}` {
+	// L4：piauth 会在缺 retry 块时补网关瞬断重试预算，比较时按同一条补丁路径。
+	wantSettings, _ := piauth.WithGatewayRetrySettings([]byte(`{"defaultModel":"hy4-flash-free"}`))
+	if got, err := c.GetFile(context.Background(), remoteSettings); err != nil || string(got) != string(wantSettings) {
 		t.Fatalf("settings.json was not pushed: %q %v", got, err)
 	}
 }
