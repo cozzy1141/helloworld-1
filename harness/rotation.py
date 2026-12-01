@@ -61,6 +61,19 @@ POOL_MIN_AGE_S = 30 * 60
 BUDGET_WARN_HOURS_RATIO = 0.7
 BUDGET_WARN_STARTS_MARGIN = 1
 
+#: 失败租约把账号踢出候选的“近期”窗口（秒）：``[0, 900)`` 内失败过的账号
+#: 不再被选，超出窗口即恢复可选。
+#:
+#: 取值论证：控制器 ``BACKOFF_SCHEDULE_S`` 的最后一档就是 900s（bring-up 的
+#: 失败退避上限，1m→2m→4m→8m→15m），plan 层这层排除是“同一决策/同一退避
+#: 周期里别在刚死过的号上原地重试”的最后一道保险，因此与之对齐：
+#:   * 更长 → 控制器已经放行了，plan 还压着号，白白推迟补位（ROOTFIX-L1FIX
+#:     修的正是这种“无期限压着号”的死锁）；
+#:   * 更短 → 落在退避期内仍可能被同一/相邻 tick 重选，重复撞 412。
+#: 2000 秒级、小时级都不行：它们的量级已经是“历史记录”，与“近期”无关。
+#: 窗口是半开区间：恰好 900s 前结束的租约已算窗口外，避免时钟抖动把号锁死。
+FAILED_LEASE_EXCLUDE_S: float = 900.0
+
 
 # ── 账号用量与预算 ──────────────────────────────────────────────────────────
 
@@ -556,6 +569,78 @@ def _eligibility(
     return True, "可用"
 
 
+def _failure_time(lease: LeaseView) -> float | None:
+    """租约“什么时候失败的”：``finished`` 优先，回退 ``created``。
+
+    ``finished`` 未回填的老记录用 ``created`` 近似（失败的租约寿命通常很短，
+    用建租约时间当作失败时间只会让窗口边界更保守几秒）。两者都缺失/为 0 时
+    返回 None，表示无法判断时间。
+    """
+    if lease.finished is not None:
+        return float(lease.finished)
+    if lease.created:
+        return float(lease.created)
+    return None
+
+
+def _failure_recency_key(lease: LeaseView) -> tuple[float, float]:
+    """按失败时间排序的 key（时间未知的排最旧，再按 created 定序）。"""
+    at = _failure_time(lease)
+    return (at if at is not None else float("-inf"), lease.created)
+
+
+def latest_failed_warm(leases: Iterable[LeaseView]) -> LeaseView | None:
+    """最近失败的一条 warm 租约（按失败时间，跟租约存储顺序无关）。"""
+    rows = [
+        lease for lease in leases if lease.role == ROLE_WARM and lease.status in (FAILED, LOST)
+    ]
+    return max(rows, key=_failure_recency_key) if rows else None
+
+
+def failed_account_is_recent(
+    lease: LeaseView, now: float, window_s: float = FAILED_LEASE_EXCLUDE_S
+) -> bool:
+    """这条租约是否算“近期失败”：failed/lost 且失败时间落在 ``window_s`` 窗口内。
+
+    时间戳完全缺失（``finished``/``created`` 都没有）时保守地按“近期”处理：
+    拿不到时间就无法证明它已经过期，宁可少选一个号，也不要在刚失败的账号上
+    重试。控制器的 ``bringup_backoff`` 也仍然独立生效（退避期内
+    ``acc.backoff_until`` 会挡住）。
+    """
+    if lease.status not in (FAILED, LOST):
+        return False
+    ref = _failure_time(lease)
+    if ref is None:
+        return True
+    return (now - ref) < window_s
+
+
+def recently_failed_accounts(
+    now: float,
+    leases: Iterable[LeaseView],
+    *,
+    roles: tuple[str, ...] | None = None,
+    window_s: float = FAILED_LEASE_EXCLUDE_S,
+) -> set[str]:
+    """近期失败过（``FAILED_LEASE_EXCLUDE_S`` 窗口内）的租约账号集合。
+
+    这个集合只用于“本 tick 不要在这个号上原地重试”。它必须有时间界限：租约
+    存储保留全部历史 lost/failed 行（实测 113 条，其中 lost warm 有 25 小时前
+    的），无界排除会让这些账号永久失去候选资格，min_serving 补位因此死锁
+    （ROOTFIX-L1FIX）。时间界限外的失败由控制器 ``bringup_backoff`` 与
+    账号自身的冷却/预算各自把关。
+    """
+    out: set[str] = set()
+    for lease in leases:
+        if not lease.account:
+            continue
+        if roles is not None and lease.role not in roles:
+            continue
+        if failed_account_is_recent(lease, now, window_s):
+            out.add(lease.account)
+    return out
+
+
 def pick_account(
     now: float,
     cfg: RotationConfig,
@@ -720,11 +805,9 @@ def _capacity_actions(
     )
     # 刚死掉的账号本轮不重选：runtime 被回收/建租约失败通常不是“这一秒就好”的
     # 瞬时故障，立刻重选同一个账号只会又撞一次（故障当 tick 补位要换账号）。
-    dead_accounts = {
-        lease.account
-        for lease in leases
-        if lease.status in (FAILED, LOST) and lease.account
-    }
+    # 只算 FAILED_LEASE_EXCLUDE_S 窗口内的失败：历史 lost 租约长期留在存储里，
+    # 无界排除会让补位候选集恒为空（min_serving_unmet 死锁）。
+    dead_accounts = recently_failed_accounts(now, leases)
     exclude = dead_accounts | {
         a.account for a in out.actions if isinstance(a, CreateLease)
     }
@@ -786,11 +869,9 @@ def _plan_rotation(
     out.active, out.warm = active, warm
     # 近期失败过的 warm 账号不能在同一条决策里被再次选中；否则 warm bootstrap
     # 失败后会立即在同一账号上重试，连续撞 412/惩罚态。
-    failed_warm_accounts = {
-        lease.account
-        for lease in leases
-        if lease.role == ROLE_WARM and lease.status in (FAILED, LOST) and lease.account
-    }
+    # “近期”= FAILED_LEASE_EXCLUDE_S 窗口内（与 bring-up 退避上限对齐）：租约
+    # 存储保留全部历史 lost/failed 行，无界排除会让账号永久失去候选资格。
+    failed_warm_accounts = recently_failed_accounts(now, leases, roles=(ROLE_WARM,))
 
     # 旧租约 stop 后按策略释放 runtime；幂等，由执行器标记 unassigned。
     # 同一账号上已经有新的 holding 租约时绝不能 unassign：那会拔掉新执行端。
@@ -891,11 +972,12 @@ def _plan_rotation(
         return out
 
     # 后继已经没救：清掉 draining，回到“继续用当前”的状态。
-    failed_warm = [
-        lease for lease in leases if lease.role == ROLE_WARM and lease.status in (FAILED, LOST)
-    ]
-    if failed_warm:
-        lease = failed_warm[-1]
+    # 告警不做时间界限（与上面的账号排除不同）：告警只是报告“后备曾经失败”，
+    # 窗口外的失败也必须留痕，不能用 900s 把它静音；控制器按 kind+message
+    # 去重，不会每个 tick 重复刷。这里只把“最近一条”的挑选从存储顺序改成按
+    # 失败时间取最新（历史 lost 行的顺序不稳定，旧写法可能报一条很老的记录）。
+    lease = latest_failed_warm(leases)
+    if lease is not None:
         out.actions.append(Alert("successor_failed", f"warm {lease.id} {lease.status}"))
     if active.draining and not (warm and warm.status in (STARTING, ACTIVE)):
         out.actions.append(

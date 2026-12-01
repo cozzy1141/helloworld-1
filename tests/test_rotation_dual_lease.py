@@ -480,6 +480,71 @@ class BringupBackoffTest(DualLeaseFixture):
         self.assertEqual(self.state()["bringup_backoff"], {})
 
 
+# ── 3b. 历史 lost warm 不得永久排除账号（ROOTFIX-L1FIX）────────────────────
+
+
+class StaleWarmFailureExcludeTest(DualLeaseFixture):
+    """租约存储保留全部历史 lost 行；无界排除会让 min_serving 补位死锁。"""
+
+    def _stale_lost_warm(self, idx: int, slug: str, *, legacy: bool = False) -> dict:
+        return lease_row(
+            f"old-{idx}",
+            slug,
+            f"colab-{chr(ord('a') + idx)}",
+            role=rot.ROLE_WARM,
+            status=rot.LOST,
+            created=NOW - 26 * HOUR,
+            # legacy：finished 未回填的老记录，用 created 判断。
+            finished=None if legacy else NOW - 25 * HOUR,
+        )
+
+    def test_stale_lost_warm_does_not_deadlock_min_serving(self):
+        # 部署实测状态：1 条健康 active（可服务 1 < min_serving 3）+ 每个账号都有
+        # 一条 25 小时前就结束的 lost warm 租约。无界排除时 6 个候选全部
+        # 命中「当前 active，跳过」，只会报 min_serving_unmet。
+        rows = [lease_row("L1", "primary", "colab-a")]
+        rows += [
+            self._stale_lost_warm(i, slug, legacy=(slug == "cozzy1178"))
+            for i, slug in enumerate(SIX_ACCOUNTS)
+        ]
+        mgr = FakeLeaseManager(rows)
+        ctl = self.controller(mgr)
+        plan = ctl.tick(NOW)
+        kinds = [getattr(a, "kind", "") for a in plan.actions]
+        self.assertNotIn("min_serving_unmet", kinds)
+        creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1, "历史 lost warm 不该阻断常驻 warm 补位")
+        self.assertEqual(creates[0].role, rot.ROLE_WARM)
+        self.assertNotEqual(creates[0].account, "primary", "primary 还在跑 active")
+        self.assertEqual(
+            mgr.calls[0][:4], ("create", creates[0].account, creates[0].backend, "warm")
+        )
+        # 候选表不再是“全员跳过”：至少有一个 ok=True 的账号。
+        self.assertTrue(any(row["ok"] for row in plan.candidates))
+
+    def test_recently_lost_warm_still_backs_off(self):
+        # 窗口内刚 lost 的 warm 账号仍要避开（防同一决策里重试撞 412）。
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a"),
+                lease_row(
+                    "L2",
+                    "cozzy1141",
+                    "colab-b",
+                    role=rot.ROLE_WARM,
+                    status=rot.LOST,
+                    created=NOW - 40,
+                    finished=NOW - 20,
+                ),
+            ]
+        )
+        ctl = self.controller(mgr)
+        plan = ctl.tick(NOW)
+        creates = [a for a in plan.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1)
+        self.assertNotEqual(creates[0].account, "cozzy1141")
+
+
 # ── 4. 死亡事件 → 探活短路 ──────────────────────────────────────────────────
 
 

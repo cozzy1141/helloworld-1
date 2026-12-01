@@ -1316,6 +1316,152 @@ class MinServingPlanTest(unittest.TestCase):
         kinds = [(type(a).__name__, getattr(a, "kind", "")) for a in p.actions]
         self.assertIn(("Alert", "min_serving_unmet"), kinds)
 
+    def _lost_warm(self, slug: str, hold_s: float, **kw) -> rot.LeaseView:
+        """一条已 lost 的 warm 租约；默认 created/finished 都在 ``hold_s`` 秒前。"""
+        idx = int(slug.replace("acct", ""))
+        kw.setdefault("created", NOW - hold_s - HOUR)
+        kw.setdefault("finished", NOW - hold_s)
+        kw.setdefault("started", kw["created"])
+        return lease(
+            f"Lold{idx}",
+            slug,
+            f"colab-{chr(ord('a') + idx)}",
+            status=rot.LOST,
+            role=rot.ROLE_WARM,
+            **kw,
+        )
+
+    def test_stale_lost_warm_does_not_block_resident_warm_topup(self):
+        # 复现 ROOTFIX-L1 部署缺陷：6 个账号各有一条 25 小时前就结束的 lost warm
+        # 租约（历史 lost 租约长期留在租约存储里）。旧代码把 account 无条件塞进
+        # exclude → 6 个候选全是「当前 active，跳过」，可服务 1 < min_serving 3
+        # 却只报 min_serving_unmet，补位永远不发生。
+        leases = [lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR)]
+        leases += [self._lost_warm(f"acct{i}", 25 * HOUR) for i in range(6)]
+        p = rot.plan(NOW, cfg(), self._accounts(6), leases)
+        kinds = [(type(a).__name__, getattr(a, "kind", "")) for a in p.actions]
+        self.assertNotIn(("Alert", "min_serving_unmet"), kinds)
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1, "历史 lost warm 不该阻断常驻 warm 补位")
+        self.assertEqual(creates[0].role, rot.ROLE_WARM)
+        self.assertIn(creates[0].account, {f"acct{i}" for i in range(1, 6)})
+
+    def test_recently_lost_warm_is_still_excluded(self):
+        # 窗口内刚 lost 的 warm 账号仍须排除：同一决策里立刻在同一个号上重试
+        # 拉起会连续撞 412。
+        leases = [
+            lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+            self._lost_warm("acct1", 30.0),
+        ]
+        p = rot.plan(NOW, cfg(), self._accounts(6), leases)
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([c.account for c in creates], ["acct2"])
+
+    def test_lost_warm_without_finished_falls_back_to_created(self):
+        # finished 未回填 → 用 created 判断“是否近期”。
+        recent = [
+            lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+            self._lost_warm("acct1", 20.0, created=NOW - 20, finished=None),
+        ]
+        self.assertIsNone(recent[1].finished)
+        p = rot.plan(NOW, cfg(), self._accounts(6), recent)
+        self.assertEqual(
+            [c.account for c in p.actions if isinstance(c, rot.CreateLease)], ["acct2"]
+        )
+        # created 也是历史时间 → 落在窗口外，账号恢复可选。
+        old = [
+            lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+            self._lost_warm("acct1", 25 * HOUR, created=NOW - 25 * HOUR, finished=None),
+        ]
+        self.assertIsNone(old[1].finished)
+        p2 = rot.plan(NOW, cfg(), self._accounts(6), old)
+        self.assertEqual(
+            [c.account for c in p2.actions if isinstance(c, rot.CreateLease)], ["acct1"]
+        )
+        # 两个时间戳都缺失：无法判断是否近期，保守按近期排除（不依赖控制器
+        # 的 bring-up backoff 也能挡住同一决策里的立刻重试）。
+        unknown = [
+            lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+            lease(
+                "L2",
+                "acct1",
+                "colab-b",
+                status=rot.LOST,
+                role=rot.ROLE_WARM,
+                created=0.0,
+                started=None,
+                finished=None,
+            ),
+        ]
+        p3 = rot.plan(NOW, cfg(), self._accounts(6), unknown)
+        self.assertEqual(
+            [c.account for c in p3.actions if isinstance(c, rot.CreateLease)], ["acct2"]
+        )
+
+    def test_exclude_window_boundary_is_half_open(self):
+        # [0, window) 内排除；恰好等于窗口即视为窗口外（同一个 tick 的时钟
+        # 抖动不会把账号永久锁死）。
+        window = rot.FAILED_LEASE_EXCLUDE_S
+        inside = [
+            lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+            self._lost_warm("acct1", window - 1),
+        ]
+        p = rot.plan(NOW, cfg(), self._accounts(6), inside)
+        self.assertEqual(
+            [c.account for c in p.actions if isinstance(c, rot.CreateLease)], ["acct2"]
+        )
+        outside = [
+            lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+            self._lost_warm("acct1", window),
+        ]
+        p2 = rot.plan(NOW, cfg(), self._accounts(6), outside)
+        self.assertEqual(
+            [c.account for c in p2.actions if isinstance(c, rot.CreateLease)], ["acct1"]
+        )
+
+    def test_failed_warm_exclude_window_matches_backoff_ceiling(self):
+        # 界限必须与控制器 bring-up 退避的最后一档对齐：plan 层的排除不能比
+        # 控制器退避更久（否则账号在被退避放行后还被 plan 压着），也不能明显
+        # 更短（否则同一号在退避窗口内被反复重选）。
+        import rotation_controller as ctl  # noqa: PLC0415 — 只为对齐常量
+
+        self.assertEqual(rot.FAILED_LEASE_EXCLUDE_S, ctl.BACKOFF_SCHEDULE_S[-1])
+
+    def test_successor_failed_alert_reports_latest_failure(self):
+        # 告警语义不变（仍然报，且只报最近一条），只是不再取决于租约存储顺序。
+        stale = self._lost_warm("acct1", 25 * HOUR)
+        fresh = lease(
+            "L3",
+            "acct2",
+            "colab-c",
+            status=rot.FAILED,
+            role=rot.ROLE_WARM,
+            created=NOW - 120,
+            started=NOW - 120,
+            finished=NOW - 60,
+        )
+        p = rot.plan(
+            NOW,
+            cfg(),
+            self._accounts(6),
+            [lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR), fresh, stale],
+        )
+        alerts = [
+            a for a in p.actions if isinstance(a, rot.Alert) and a.kind == "successor_failed"
+        ]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("L3", alerts[0].message)
+        # 只有历史失败时也不能把告警弄没（窗口化只作用于账号排除）。
+        p2 = rot.plan(
+            NOW,
+            cfg(),
+            self._accounts(6),
+            [lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR), stale],
+        )
+        self.assertTrue(
+            any(isinstance(a, rot.Alert) and a.kind == "successor_failed" for a in p2.actions)
+        )
+
     def test_scale_in_never_breaks_min_serving(self):
         # 显式 floor=3：active+warm+pool=3 条低负载也不许缩（缩完只剩 2 条）。
         p = rot.plan(
