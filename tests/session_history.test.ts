@@ -339,6 +339,23 @@ test("localStorage mirror never persists secret bytes (F1 sink A)", () => {
   assert.ok(raw.includes("其余对话正常"), "non-secret transcript text is preserved");
 });
 
+test("structural credential shapes are scrubbed even without a whitelist entry", () => {
+  const storage = memorySessionStorage();
+  const unknown = "sk-unknown-shape-0123456789abcdef";
+  // Empty whitelist: only the structural shape can catch this value.
+  const store = new SessionStore(storage, () => []);
+  store.save({
+    id: "shape",
+    opencodeSessionId: "shape",
+    title: "shape",
+    updatedAt: 550,
+    jsonl: jsonlFor("shape", [`unknown=${unknown}`]),
+  });
+  const raw = storage.map.get(SESSION_STORE_KEY)!;
+  assert.equal(raw.includes(unknown), false, "structural redaction covers an unregistered sk- value");
+  assert.ok(raw.includes(REDACTED));
+});
+
 test("history localStorage fallback never persists secret bytes (F1 sink B)", async () => {
   const map = new Map<string, string>();
   const storage = {

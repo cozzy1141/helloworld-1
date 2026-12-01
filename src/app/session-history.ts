@@ -23,7 +23,7 @@
  */
 
 import { createIdbAdapter, IdbAdapterError, type IdbAdapter } from "../execution/idb-adapter.ts";
-import { activeSecretValues, redactSecrets, REDACTED } from "../execution/secret-redaction.ts";
+import { activeSecretValues, scrubText, REDACTED } from "../execution/secret-redaction.ts";
 
 export { redactSecrets, REDACTED } from "../execution/secret-redaction.ts";
 
@@ -294,8 +294,8 @@ export class SessionHistoryStore {
       return { stored: false, reason: "EMPTY", evicted: [] };
     }
     const secrets = activeSecretValues(options.secrets ?? []);
-    const jsonl = redactSecrets(record.jsonl, secrets);
-    const title = redactSecrets(record.title, secrets);
+    const jsonl = scrubText(record.jsonl, secrets);
+    const title = scrubText(record.title, secrets);
     const payload: HistoryRecord = { ...record, title: title.text, jsonl: jsonl.text };
     const redacted = jsonl.redacted || title.redacted;
     const encoded = JSON.stringify(payload);

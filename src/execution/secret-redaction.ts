@@ -41,6 +41,39 @@ export function redactSecrets(text: string, secrets: readonly string[]): { text:
 }
 
 /**
+ * Defense in depth for credentials the caller did not (or could not) put in the
+ * sink: common key/token shapes are scrubbed structurally. This is what lets a
+ * standalone `SessionStore.save(record)` stay clean even when an old caller
+ * does not pass a whitelist. It is intentionally narrow (prefixed token shapes
+ * and Bearer values), so ordinary prose is untouched.
+ */
+const CREDENTIAL_SHAPES: readonly RegExp[] = [
+  /\bsk-[A-Za-z0-9_-]{8,}\b/g,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
+];
+
+export function redactCredentialShapes(text: string): { text: string; redacted: boolean } {
+  let output = text;
+  let redacted = false;
+  for (const pattern of CREDENTIAL_SHAPES) {
+    const next = output.replace(pattern, REDACTED);
+    if (next !== output) redacted = true;
+    output = next;
+  }
+  return { text: output, redacted };
+}
+
+/** Whitelist redaction + structural credential shapes, in one call. */
+export function scrubText(text: string, secrets: readonly string[]): { text: string; redacted: boolean } {
+  const shaped = redactCredentialShapes(text);
+  const listed = redactSecrets(shaped.text, secrets);
+  return { text: listed.text, redacted: shaped.redacted || listed.redacted };
+}
+
+/**
  * The live whitelist: every value currently held by the default secret sink,
  * plus any caller-supplied extras (deduplicated, empty values dropped).
  */
@@ -53,5 +86,5 @@ export function activeSecretValues(extra: readonly string[] = []): string[] {
 
 /** One-shot scrub for sinks that only need the cleaned string. */
 export function scrubPersistedText(text: string, extra: readonly string[] = []): string {
-  return redactSecrets(text, activeSecretValues(extra)).text;
+  return scrubText(text, activeSecretValues(extra)).text;
 }

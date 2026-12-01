@@ -10,7 +10,7 @@
  * Ownership: App shell (session persistence for the UI).
  */
 
-import { activeSecretValues, redactSecrets } from "../execution/secret-redaction.ts";
+import { activeSecretValues, scrubText } from "../execution/secret-redaction.ts";
 
 export interface StoredSession {
   /** Stable id of this session; also the x-opencode-session header value. */
@@ -99,8 +99,8 @@ export class SessionStore {
 
   /** Scrub both fields a secret can be echoed into (transcript + sidebar title). */
   private sanitize(record: StoredSession, secrets: readonly string[]): StoredSession {
-    const jsonl = redactSecrets(record.jsonl, secrets);
-    const title = redactSecrets(record.title, secrets);
+    const jsonl = scrubText(record.jsonl, secrets);
+    const title = scrubText(record.title, secrets);
     if (!jsonl.redacted && !title.redacted) return record;
     return { ...record, jsonl: jsonl.text, title: title.text };
   }
