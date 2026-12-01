@@ -87,16 +87,37 @@ services:
       start_period: 5s
 
   # A2A v1.0 服务端：控制面 runtime（backend=claude, runtime=control-1）。
-  # 每个 (backend, runtime) 一个端点，这里先起 control-1 一个。签名 key 走
-  # state volume 里的 0600 文件，由 -file-store-signing-key-file 读取：key 值
-  # 不进 argv/ps，也不写进本文件。key 文件不可读时退回临时随机 key（重启失效）。
+  # 每个 (backend, runtime) 一个端点，这里先起 control-1 一个。
+  #
+  # a2a-server 现在强制要求两样东西（缺任一个进程直接退出，Docker 会崩溃循环）：
+  #   1. bearer 凭据：-bearer-token-file 指 state volume 里的 0600 文件，token 值
+  #      不进 argv/ps、不进本文件；文件缺失时 entrypoint 直接给出生成命令。
+  #   2. 真实 ACP adapter：-acp-command 指向镜像内 /opt/bridge/acp-bun/claude-agent-acp
+  #      （Dockerfile control 阶段从 executor 阶段复制同一份 claude-agent-acp 发布包，
+  #      sha256 在构建时已校验）。二进制是 bun 编译、glibc 动态链接（interpreter
+  #      /lib64/ld-linux-x86-64.so.2），Alpine/musl 镜像自身跑不起来，所以像 mcp-relay
+  #      跑 glibc 版 codeg-mcp 那样挂宿主 /lib64 与 /lib/x86_64-linux-gnu。
+  #      -acp-env-file 放 adapter 凭据（ANTHROPIC_*），由宿主 0600 文件提供；
+  #      缺失时 entrypoint 建空文件并告警，service 仍能 healthy（turn 会失败）。
+  #   签名 key 走 state volume 里的 0600 文件（-file-store-signing-key-file）：key
+  #   值不进 argv/ps，也不写进本文件；不可读时退回临时随机 key（重启失效）。
   # 端口 18993：与其它 service 的 8765/8767/18990/18995 等不冲突。
   a2a-server:
     <<: *control-image
     container_name: bridge-a2a-server
+    environment:
+      # read_only rootfs：claude/adapter 要写 HOME 下的配置，指到 state volume 的
+      # 可写子目录（entrypoint 负责 mkdir -p；用户级 HOME 只有本 service 用）。
+      HOME: /home/bridge/.local/state/bridge/a2a/home
+      # 用发布包里自带的 claude CLI（与 -acp-command 同一份，版本固定）。
+      CLAUDE_CODE_EXECUTABLE: /opt/bridge/acp-bun/claude
     volumes:
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+      # glibc 运行时（bun 编译的 claude-agent-acp / claude）：与 mcp-relay 同一做法。
+      - /lib64:/lib64:ro
+      - /lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro
+      - /etc/ld.so.cache:/etc/ld.so.cache:ro
     tmpfs:
       - /tmp
     pids_limit: 256
@@ -104,8 +125,12 @@ services:
     entrypoint: ["/usr/local/bin/entrypoint-a2a-server.sh"]
     command: >
       -addr 127.0.0.1:18993 -backend claude -runtime-kind control -runtime-id control-1
+      -cwd /home/bridge/.local/state/bridge/a2a/work
       -task-store-dir /home/bridge/.local/state/bridge/a2a/taskstore
       -file-store-dir /home/bridge/.local/state/bridge/a2a/filestore
+      -bearer-token-file /home/bridge/.local/state/bridge/a2a/bearer-token
+      -acp-command /opt/bridge/acp-bun/claude-agent-acp
+      -acp-env-file /home/bridge/.local/state/bridge/a2a/acp.env
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18993/healthz"]
       interval: 15s

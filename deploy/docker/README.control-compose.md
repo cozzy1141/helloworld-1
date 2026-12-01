@@ -25,10 +25,52 @@ exec-path-mirror。relay 和 dash 已经在 Docker 里（`run-control-docker.sh`
 | transcript-sync | Python `claude-transcript-sync` | — | 挂 `~/.claude` + state + `.ssh` |
 | ui-proxy | `bridge ui-proxy` | 18771 | 入口先等 codeg 3080 就绪 |
 | path-mirror | 每 60s 跑 `exec-path-mirror.sh` | — | 唯一还留着的轮询，幂等 |
+| a2a-server | `a2a-server`（A2A v1.0） | 18993 | 强制 bearer 文件 + 镜像内 ACP adapter；见下节 |
 
 共同点：`network_mode: host`（沿用原端口，外部零改动）、`restart: unless-stopped`、
 `user: "1000:1000"`（与宿主 volume 属主一致）、`read_only: true`、
 `cap_drop: ALL`、`healthcheck` + `init: true`。
+
+## a2a-server 的两个必传参数（缺一个就崩溃循环）
+
+`cmd/a2a-server` 现在在启动时强制要求两样东西，`compose.control.yml` 已经把两者
+写进 command；entrypoint 只做校验/兜底，不会替你生成密钥：
+
+1. **bearer 凭据** `-bearer-token-file /home/bridge/.local/state/bridge/a2a/bearer-token`
+   （即宿主 `~/.local/state/bridge/a2a/bearer-token`，0600）。文件缺失、不可读或
+   没有有效 token 时，entrypoint 直接退出并打印生成命令与重启命令，不再无声崩溃循环。
+   生成（值不进 git、不进 argv、不被脚本打印）：
+   ```bash
+   umask 077
+   mkdir -p ~/.local/state/bridge/a2a
+   python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/.local/state/bridge/a2a/bearer-token
+   chmod 0600 ~/.local/state/bridge/a2a/bearer-token
+   ```
+2. **真实 ACP adapter** `-acp-command /opt/bridge/acp-bun/claude-agent-acp`。
+   control 镜像在 Dockerfile 的 control 阶段用
+   `COPY --from=executor /opt/bridge/acp-bun /opt/bridge/acp-bun` 带上与执行端同一份
+   claude-agent-acp 发布包（v0.109.1，构建时 sha256 校验），不依赖宿主 npm 全局安装。
+   这个二进制是 bun 编译、glibc 动态链接，Alpine/musl 镜像自身跑不起来，所以
+   a2a-server 像 mcp-relay 一样挂宿主 `/lib64`、`/lib/x86_64-linux-gnu`、`/etc/ld.so.cache`。
+   连不上/被删掉时入口报“ACP adapter 不可执行”并提示重建 control 镜像。
+
+adapter 凭据走 `-acp-env-file /home/bridge/.local/state/bridge/a2a/acp.env`
+（宿主 0600）。文件不存在时 entrypoint 会创建一个空的 0600 文件并告警：
+service 仍能 healthy、`/healthz` 与 AgentCard 可用，但真实 turn 会因缺凭据失败。
+内容形如（值只写文件里）：`ANTHROPIC_AUTH_TOKEN=…`、`ANTHROPIC_BASE_URL=…`、
+`ANTHROPIC_DEFAULT_SONNET_MODEL=…`、`DISABLE_TELEMETRY=1`。
+
+`-cwd /home/bridge/.local/state/bridge/a2a/work` 是 `read_only: true` 下唯一可写的
+scratch workspace（entrypoint 会 `mkdir -p`）；`HOME` 同样指到 state volume 的
+`a2a/home`，让 claude/adapter 能写自己的配置。
+
+验证：
+```bash
+curl -fsS http://127.0.0.1:18993/healthz                      # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18993/.well-known/agent-card.json  # 401
+curl -fsS -H "Authorization: Bearer $(cat ~/.local/state/bridge/a2a/bearer-token)" \
+  http://127.0.0.1:18993/.well-known/agent-card.json         # 200 + bridge-bearer
+```
 
 ## 两个不能踩的坑
 
