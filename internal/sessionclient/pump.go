@@ -450,7 +450,7 @@ func Run(ctx context.Context, cfg Config) Result {
 
 	for {
 		if ctx.Err() != nil {
-			return p.result("cancelled")
+			return p.resultTerminal("cancelled")
 		}
 		var out outcome
 		p.establishedBefore = p.established
@@ -518,7 +518,7 @@ func Run(ctx context.Context, cfg Config) Result {
 					select {
 					case <-ctx.Done():
 						t.Stop()
-						return p.result("cancelled")
+						return p.resultTerminal("cancelled")
 					case <-t.C:
 					}
 					continue
@@ -543,7 +543,7 @@ func Run(ctx context.Context, cfg Config) Result {
 				select {
 				case <-ctx.Done():
 					t.Stop()
-					return p.result("cancelled")
+					return p.resultTerminal("cancelled")
 				case <-t.C:
 				}
 				continue

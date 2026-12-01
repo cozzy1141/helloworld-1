@@ -335,3 +335,41 @@ func TestIsTransportDeathClassification(t *testing.T) {
 		}
 	}
 }
+
+// 传输断了但调用方主动取消：这是“我们要走了”，不是租约死亡，不可迁移——
+// 即使之前已经看到过 1006（取消路径不看历史死因）。
+func TestPumpCancelAfterDisconnectNotMigratable(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: time.Minute})
+	in := NewInput(1 << 20)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	go in.Feed(pr)
+	out := &syncBuf{}
+	lg := &logSink{}
+	cfg := h.config(true, []string{"/bin/sh", "-c", "cat"}, in, out, lg)
+	cfg.MaxAttempts = 50
+	cfg.BaseDelay = 400 * time.Millisecond
+	cfg.MaxDelay = 400 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan Result, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	if _, err := pw.Write([]byte("x\n")); err != nil {
+		t.Fatalf("写输入：%v", err)
+	}
+	waitFor(t, 5*time.Second, "首字节", func() bool { return out.Len() > 0 })
+	h.proxy.cut()
+	h.proxy.block(true) // 重拨一律失败，pump 停在退避里
+	waitFor(t, 5*time.Second, "看到断开", func() bool { return lg.count("SESSION-DISCONNECT") > 0 })
+	cancel()
+	res := <-done
+	if res.Exited {
+		t.Fatalf("不应收到 exit 帧：%+v\n%s", res, lg.dump())
+	}
+	if res.Reason != "cancelled" {
+		t.Fatalf("应以取消收尾：%+v\n%s", res, lg.dump())
+	}
+	if res.Migratable {
+		t.Fatalf("调用方主动取消不可迁移：%+v\n%s", res, lg.dump())
+	}
+}
