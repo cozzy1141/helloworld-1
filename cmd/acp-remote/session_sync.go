@@ -105,10 +105,51 @@ func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
 		stopc:  make(chan struct{}),
 	}
 	r.syncer = s
+	// 首回合内死亡（conv 1816）时执行端可能还没写出会话文件，20s 定时器
+	// 也还没到点。会话一建立就落一份 header 副本，push-session 永远有文件
+	// 可推；随后立刻拉一次，远端已经落盘的部分不必等第一个 tick。
+	if created, err := s.ensureBootstrap(); err != nil {
+		r.logf("SESSION-SYNC-BOOTSTRAP-ERR sid=%s err=%v", sid, err)
+	} else if created {
+		r.logf("SESSION-SYNC-BOOTSTRAP sid=%s local=%s（首回合死亡兜底）", sid, local)
+	}
 	s.wg.Add(1)
 	go s.loop()
+	go s.syncOnce("start")
 	r.logf("SESSION-SYNC-START sid=%s local=%s interval=%s", sid, local, sessionSyncInterval)
 	return s
+}
+
+// ensureBootstrap 保证控制面至少有一份 header 合法的会话文件。
+// 返回 created=true 表示本次新建了空会话（不是从远端拉到的内容）。
+func (s *sessionSyncer) ensureBootstrap() (bool, error) {
+	s.mu.Lock()
+	local := s.localPath
+	s.mu.Unlock()
+	if local == "" {
+		return false, fmt.Errorf("empty local session path")
+	}
+	data, err := os.ReadFile(local)
+	if err == nil && len(data) > 0 {
+		if id := sessionfile.HeaderID(data); id != "" && id != s.sid {
+			return false, fmt.Errorf("本地会话文件 header id=%s 与 sid=%s 不一致", id, s.sid)
+		}
+		return false, nil
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	cwd := ""
+	if s.r != nil && s.r.cfg != nil {
+		cwd = s.r.cfg.remoteCwd
+		if cwd == "" {
+			cwd = s.r.cfg.localCwd
+		}
+	}
+	if err := sessionfile.WriteLocal(local, sessionfile.HeaderLine(s.sid, cwd, time.Now())); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *acpRunner) stopSessionSync() {
@@ -250,16 +291,27 @@ func (s *sessionSyncer) rebind() {
 //
 // 迁移前调用：新租约上的 pi 用 session/load 恢复这条会话，文件必须落在
 // 它的 sessions 根下、header id 必须等于 ACP sessionId。
-func (s *sessionSyncer) pushSession(ctx context.Context, c *client.Client, remoteCwd string) (string, error) {
+func (s *sessionSyncer) pushSession(ctx context.Context, c *client.Client, remoteCwd string) (string, bool, error) {
 	s.mu.Lock()
 	p := s.puller
 	s.mu.Unlock()
 	if p == nil {
-		return "", fmt.Errorf("no puller")
+		return "", false, fmt.Errorf("no puller")
 	}
+	degraded := false
 	data, ok := p.ForPush(remoteCwd)
 	if !ok {
-		return "", fmt.Errorf("控制面没有可用的会话文件")
+		// conv 1816：首回合内死亡，控制面没有副本。不能直接 budget_exhausted
+		// -> cancelled；先补一份空会话（同 sid），迁移后由调用方重放/继续
+		// 那个被打断的 prompt。
+		created, err := s.ensureBootstrap()
+		if err != nil {
+			return "", false, fmt.Errorf("控制面没有可用的会话文件: %w", err)
+		}
+		degraded = created
+		if data, ok = p.ForPush(remoteCwd); !ok {
+			return "", false, fmt.Errorf("控制面没有可用的会话文件")
+		}
 	}
 	root := remoteSessionsRoot(ctx, c)
 	if root == "" {
@@ -271,17 +323,17 @@ func (s *sessionSyncer) pushSession(ctx context.Context, c *client.Client, remot
 		name = fmt.Sprintf("%d_%s.jsonl", time.Now().UnixMilli(), s.sid)
 	}
 	if err := ensureRemoteDir(ctx, c, dir); err != nil {
-		return "", err
+		return "", degraded, err
 	}
 	if err := c.PutFile(ctx, dir, name, data, 0o644); err != nil {
-		return "", err
+		return "", degraded, err
 	}
 	remote := filepath.Join(dir, name)
 	s.mu.Lock()
 	s.remotePath, s.root, s.missing = remote, root, false
 	s.puller.Reset()
 	s.mu.Unlock()
-	return remote, nil
+	return remote, degraded, nil
 }
 
 // gitSnapshot 是一次 git 状态抓取的结果。

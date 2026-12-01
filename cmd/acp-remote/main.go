@@ -1634,6 +1634,7 @@ type acpRunner struct {
 	dispatchChecked    bool           // 首个 prompt 的 claim 已做
 	dispatchRefused    bool           // 已拒绝（duplicate/收据复用），进程即将退出
 	promptForwarded    bool           // 至少一个 session/prompt 已到达（accepted 判定用）
+	lastPromptText     string         // 最近一次 session/prompt 的文本（迁移后继续时给 agent 定位）
 	welcome            *proto.Welcome // 首个 Welcome（OnWelcome 存）
 	welcomeAccepted    bool           // Welcome accepted 行已写
 
@@ -1848,6 +1849,7 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		if text, ok := parseSessionPrompt(line); ok {
 			r.dispatchMu.Lock()
 			r.promptForwarded = true
+			r.lastPromptText = text
 			checked := r.dispatchChecked
 			r.dispatchMu.Unlock()
 			if !checked {

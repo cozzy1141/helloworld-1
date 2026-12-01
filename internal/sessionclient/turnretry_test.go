@@ -1279,3 +1279,50 @@ func TestDecideSilentEndTurnRetry(t *testing.T) {
 		}
 	}
 }
+
+func TestTurnRetrierResumeInterruptedTurnRewritesID(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	if !h.tr.ResumeInterruptedTurn("会话迁移：旧租约传输中断", "do work") {
+		t.Fatal("有原 prompt 时应允许迁移后继续")
+	}
+	injected := h.waitInject(t)
+	if !strings.Contains(injected, "bridge-turn-retry-migrate") || !strings.Contains(injected, "do work") {
+		t.Fatalf("注入的迁移继续 prompt 不对：%s", injected)
+	}
+	resp := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-migrate\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	got := h.tr.ObserveServerLine([]byte(resp))
+	if got == nil || !bytes.Contains(got, []byte(`"id":7`)) {
+		t.Fatalf("迁移 continue 的响应应改回原 prompt id 7，got %q", got)
+	}
+	if !bytes.Contains(got, []byte(`"stopReason":"end_turn"`)) {
+		t.Fatalf("turn_end 应原样到达 codeg：%s", got)
+	}
+}
+
+func TestTurnRetrierResumeWorksWhenRetryDisabled(t *testing.T) {
+	var injected []string
+	tr := NewTurnRetrier(TurnRetryConfig{Attempts: 0}, nil, func(line []byte) {
+		injected = append(injected, string(line))
+	})
+	tr.ObserveClientLine([]byte(promptReq))
+	if !tr.ResumeInterruptedTurn("会话迁移", "") {
+		t.Fatal("重试关闭时迁移继续仍应工作")
+	}
+	if len(injected) != 1 || !strings.Contains(injected[0], "bridge-turn-retry-migrate") {
+		t.Fatalf("应注入迁移 continue：%v", injected)
+	}
+	resp := "{\"jsonrpc\":\"2.0\",\"id\":\"bridge-turn-retry-migrate\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+	got := tr.ObserveServerLine([]byte(resp))
+	if got == nil || !bytes.Contains(got, []byte(`"id":7`)) {
+		t.Fatalf("关闭重试时也应改写 id，got %q", got)
+	}
+}
+
+func TestTurnRetrierResumeRequiresPrompt(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	if h.tr.ResumeInterruptedTurn("x", "y") {
+		t.Fatal("没有原 prompt 时不应注入")
+	}
+	h.noInject(t, 50*time.Millisecond)
+}
