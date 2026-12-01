@@ -266,3 +266,22 @@ $ git diff --cached --stat | tail -8
 6. 既有 `tests/ui_beautify.test.tsx` 的「不得出现 `search-overlay` / `斐波那契数`」断言保持绿；新增类名/文案刻意绕开该子串。
 
 OA-GLOBALSEARCH-REAL-DONE
+
+---
+
+## 9. push 自证（原文）
+
+```
+$ git rev-parse HEAD
+a5f9e95cb570619f942515a30ed53c8db8300ac4
+
+$ git ls-remote … refs/heads/oa-globalsearch-real-20261201
+a5f9e95cb570619f942515a30ed53c8db8300ac4	refs/heads/oa-globalsearch-real-20261201
+
+$ git ls-remote … refs/heads/main
+0198d281daff735029d434b2d50cf78073ef3fb3	refs/heads/main      # main 未被本刀移动
+```
+
+只推分支 `oa-globalsearch-real-20261201`；**未合 main、未部署**。
+
+OA-GLOBALSEARCH-REAL-DONE
