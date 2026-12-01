@@ -327,12 +327,16 @@ test("W5 route hook + diagnostic + parsing helpers", async () => {
   const env = makeEnv();
   const { fetchImpl } = makeUpstream();
   assert.equal(await routeMcpProxy(new Request(`${WORKER}/api/other`), env), null);
+  // Audit 1708 §7-S3 (behaviour change, registered in
+  // reports/oa-s3s4-impl-20261202.md §3): the router still claims the path, but
+  // an extra path segment is no longer truncated to `<id>` — it is a 400.
   const routed = await routeMcpProxy(new Request(`${WORKER}/api/mcp/${SERVER_ID}/x`), env, {
     fetchImpl,
     limiter: bigLimiter(),
   });
   assert.ok(routed instanceof Response);
-  assert.equal(routed!.status, 200);
+  assert.equal(routed!.status, 400);
+  assert.equal(((await routed!.json()) as { code: string }).code, "MCP_BAD_TARGET");
 
   const diag = await handleMcpProxy(new Request(`${WORKER}/api/mcp/_servers`), { ...env, MCP_SERVERS: JSON.stringify({ [SERVER_ID]: UPSTREAM }) });
   assert.equal(diag.status, 200);
