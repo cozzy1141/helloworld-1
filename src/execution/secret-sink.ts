@@ -1,0 +1,139 @@
+/**
+ * Write-side secret contract (OA vault write-side, 2026-12-01).
+ *
+ * Contract: reports/oa-vault-write-contract-20261201.md
+ *
+ * The rule this module exists to enforce: a secret-class value (provider API
+ * key, MCP auth-header value) may live in **React form state** and in this
+ * **session-scoped process memory**, and nowhere else. Every localStorage
+ * payload is built from an explicit public projection, so a secret has no code
+ * path into storage. The `credential resolver` (OA-P1-14C) covers the read
+ * side; this sink covers the write side.
+ *
+ * Scope of "memory": the sink is a plain `Map` in the page's JS heap. It is not
+ * persisted, not serialized, not logged and not exposed on `globalThis` under a
+ * guessable name. A page reload empties it, which is the intended trade-off
+ * (see contract §4). Encrypted-at-rest is the OA-P1-14C vault path (AES-256-GCM
+ * with a PBKDF2 passphrase-derived key, passphrase never persisted); it is
+ * documented in contract §5 and deliberately not wired here because
+ * `src/execution/secret-vault.ts` is not on `main` yet.
+ *
+ * Ownership: OA vault write-side (2026-12-01).
+ */
+
+/** Stable credential key for the provider API key (shared with 14C3 naming). */
+export const SETTINGS_CREDENTIAL_KEY = "OA_PROVIDER_API_KEY" as const;
+
+/** Prefix for per-server MCP auth-header values; the secret never appears in it. */
+export const MCP_AUTH_HEADER_KEY_PREFIX = "OA_MCP_AUTH_HEADER" as const;
+
+/**
+ * Logical secret key for one MCP server's auth-header value. The server id is
+ * already sanitized (`mcpServerId`), so the key carries no secret material.
+ */
+export function mcpAuthHeaderSecretKey(serverId: string, headerName: string): string {
+  return `${MCP_AUTH_HEADER_KEY_PREFIX}.${serverId}.${headerName.toLowerCase()}`;
+}
+
+/**
+ * The whole write-side surface. Intentionally synchronous and in-memory only:
+ * a storage-backed (vault) implementation is async and therefore cannot be used
+ * on the sync `saveSettings` / `persist` paths — see contract §5.
+ */
+export interface SecretSink {
+  /** Store `plaintext` under `key`; an empty value deletes the entry. */
+  put(key: string, plaintext: string): void;
+  /** Plaintext for `key`, or `undefined` when this session has none. */
+  get(key: string): string | undefined;
+  remove(key: string): void;
+  has(key: string): boolean;
+  /** Logical keys currently held (never their values). */
+  keys(): string[];
+  /** Drop every held value (tests / explicit lock). */
+  clear(): void;
+}
+
+function assertKey(key: string): void {
+  if (typeof key !== "string" || !key.trim()) {
+    throw new Error("secret sink: key must be a non-empty string");
+  }
+}
+
+/** Session-scoped, in-memory only. Nothing here can reach a storage API. */
+export class MemorySecretSink implements SecretSink {
+  private readonly values = new Map<string, string>();
+
+  put(key: string, plaintext: string): void {
+    assertKey(key);
+    if (typeof plaintext !== "string") {
+      throw new Error("secret sink: plaintext must be a string");
+    }
+    if (!plaintext) {
+      this.values.delete(key);
+      return;
+    }
+    this.values.set(key, plaintext);
+  }
+
+  get(key: string): string | undefined {
+    assertKey(key);
+    return this.values.get(key);
+  }
+
+  remove(key: string): void {
+    assertKey(key);
+    this.values.delete(key);
+  }
+
+  has(key: string): boolean {
+    assertKey(key);
+    return this.values.has(key);
+  }
+
+  keys(): string[] {
+    return Array.from(this.values.keys());
+  }
+
+  clear(): void {
+    this.values.clear();
+  }
+
+  /** Non-enumerable so a stray `JSON.stringify(sink)` cannot emit secrets. */
+  toJSON(): Record<string, never> {
+    return {};
+  }
+}
+
+let currentSink: SecretSink = new MemorySecretSink();
+
+/** The sink every write point uses by default. */
+export function defaultSecretSink(): SecretSink {
+  return currentSink;
+}
+
+/**
+ * Swap the active sink (host/tests). Returns a restore callback so callers can
+ * scope the swap instead of leaving global state dirty.
+ */
+export function configureSecretSink(sink: SecretSink): () => void {
+  const previous = currentSink;
+  currentSink = sink;
+  return () => {
+    currentSink = sink === currentSink ? previous : currentSink;
+  };
+}
+
+/** Drop every held secret and start a fresh in-memory sink (tests / lock). */
+export function resetSecretSink(): void {
+  currentSink = new MemorySecretSink();
+}
+
+/**
+ * Build a storage payload that provably cannot carry the secret it was derived
+ * from: if `secret` is non-empty and still appears in `payload`, the write is
+ * refused (`false`) instead of storing it. Defense in depth for the two write
+ * points — the payloads are already built from explicit public projections.
+ */
+export function payloadCarriesSecret(payload: string, secret: string): boolean {
+  return Boolean(secret) && payload.includes(secret);
+}

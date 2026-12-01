@@ -6,9 +6,11 @@
  * talks to the Worker route `/api/mcp/<server-id>` — the upstream URL is never
  * dialed by the browser (no CORS workaround, no direct fetch).
  *
- * The optional auth header value is a local secret: it is written ONLY to
- * localStorage, rendered as a mask, and never added to a browser request. The
- * Worker gateway adds its own allowlisted upstream headers.
+ * The optional auth header value is a session secret: only the header NAME is
+ * persisted to localStorage, the value lives in the session-scoped secret sink
+ * (`src/execution/secret-sink.ts`), is rendered as a mask, and is never added to
+ * a browser request. The Worker gateway adds its own allowlisted upstream
+ * headers. Contract: reports/oa-vault-write-contract-20261201.md.
  *
  * Ownership: MCP UX (Wave 7).
  */
@@ -81,7 +83,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
       <h4 style={styles.heading}>MCP 服务器配置</h4>
       <p data-testid="mcp-transport-note" style={styles.note}>
         仅支持 Streamable HTTP（浏览器不支持 stdio）。页面只请求 Worker 的 /api/mcp/&lt;id&gt; 代理握手；
-        上游 URL 与鉴权头由 Worker 白名单配置，鉴权值只保存在本机 localStorage，不会写入代码或浏览器请求。
+        上游 URL 与鉴权头由 Worker 白名单配置，鉴权值与 API key 只保存在本次会话内存（不写入 localStorage），刷新后需重新填写；不会写入代码或浏览器请求。
       </p>
 
       {configs.length === 0 ? (
@@ -215,7 +217,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
           />
         </label>
         <label style={styles.label}>
-          鉴权头值（可选，仅存 localStorage）
+          鉴权头值（可选，仅存本次会话内存）
           <input
             data-testid="mcp-config-auth-value"
             type="password"

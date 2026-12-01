@@ -74,8 +74,15 @@ test("server config: add / edit / delete with confirmation, localStorage persist
   });
   assert.equal(added.id, "demo_server");
   assert.equal(registry.getConfigs().length, 1);
+  // Write-side contract (reports/oa-vault-write-contract-20261201.md): the
+  // header NAME is persisted, the value never is. A store rebuilt in the same
+  // session still resolves the value from the session secret sink.
   assert.equal(new McpServerConfigStore(storage).get("demo_server")?.authHeader?.value, "test-token");
-  assert.ok(storage.raw().includes("test-token"), "secret must be persisted in localStorage only");
+  assert.ok(
+    !storage.raw().includes("test-token"),
+    "secret must NOT be persisted in localStorage (it lives in session memory only)",
+  );
+  assert.ok(storage.raw().includes("X-Api-Key"), "header name metadata stays in localStorage");
 
   const edited = registry.updateConfig("demo_server", { name: "Demo 2", url: "https://mcp.example.test/v2" });
   assert.equal(edited.name, "Demo 2");
