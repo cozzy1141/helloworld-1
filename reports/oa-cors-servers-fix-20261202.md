@@ -290,13 +290,13 @@ worker/src/mcp.ts
 
 ## 9. 交付自证
 
-- 交付提交（代码 + 测试 + 本报告）：`__REPORT_SHA__`
+- 交付提交（代码 + 测试 + 本报告）：`4b978ff`（`4b978ff8985f912d5b409f2e8cf1d05c95346ad8`）
 - 分支：`oa-cors-servers-fix-20261202`（单分支，未合 main）
 - 推送后 `git ls-remote` 自证（实跑输出，见下）：
 
 ```text
 $ git ls-remote --heads origin oa-cors-servers-fix-20261202
-__LSREMOTE__
+4b978ff8985f912d5b409f2e8cf1d05c95346ad8	refs/heads/oa-cors-servers-fix-20261202
 ```
 
 - 本行之下为"自证追加提交"（`docs(report): add push/ls-remote self-attestation`），其自身 sha 不在本文件内（自指），`git log -1` 可查；分支 HEAD 即该提交。
