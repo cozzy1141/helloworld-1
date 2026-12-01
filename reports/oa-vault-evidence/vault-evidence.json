@@ -1,0 +1,70 @@
+{
+  "browser": "chromium 159.0.8154.6 (headless)",
+  "chromium_version": "159.0.8154.6",
+  "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36",
+  "generated_at": "2026-11-30T01:15:21.469Z",
+  "iterations": 20000,
+  "cases": [
+    {
+      "id": "VA-01",
+      "name": "crypto.subtle PBKDF2+AES-GCM put/get round-trip in a real browser with real localStorage",
+      "status": "pass",
+      "ok": true,
+      "detail": "crypto.subtle 往返成功：put 182.38ms / get 124.58ms / 总计 307.42ms；密文 envelope 735 UTF-8 字节，存储中不含明文。UA=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36",
+      "evidence": {
+        "cryptoSubtle": true,
+        "equal": true,
+        "roundTripBytes": 27,
+        "storedHasPlaintext": false,
+        "storedBytes": 735,
+        "createMs": 0.46,
+        "putMs": 182.38,
+        "getMs": 124.58,
+        "totalMs": 307.42,
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36"
+      }
+    },
+    {
+      "id": "VA-02",
+      "name": "wrong passphrase: AES-GCM tag rejection, structured code, no plaintext in error",
+      "status": "pass",
+      "ok": true,
+      "detail": "错误口令在 118.14ms 内被拒绝，code=DECRYPT_FAILED，错误消息不含明文。",
+      "evidence": {
+        "code": "DECRYPT_FAILED",
+        "message": "vault decryption failed; no plaintext returned",
+        "elapsedMs": 118.14,
+        "secretInMessage": false
+      }
+    },
+    {
+      "id": "VA-03",
+      "name": "tampered ciphertext: AES-GCM authentication tag fails closed",
+      "status": "pass",
+      "ok": true,
+      "detail": "篡改最后一个密文 nibble 后在 71.605ms 内抛 DECRYPT_FAILED。",
+      "evidence": {
+        "code": "DECRYPT_FAILED",
+        "elapsedMs": 71.605
+      }
+    },
+    {
+      "id": "VA-04",
+      "name": "rotate: fresh ciphertext readable, pre-rotation envelope rejected as stale",
+      "status": "pass",
+      "ok": true,
+      "detail": "rotate 耗时 153.965ms；新密文读取 48ms 成功，旧 envelope 回放 0.735ms 内被拒（STALE_ENVELOPE）。",
+      "evidence": {
+        "rotatedEntries": 1,
+        "ciphertextChanged": true,
+        "newReadOk": true,
+        "staleCode": "STALE_ENVELOPE",
+        "rotateMs": 153.965,
+        "newReadMs": 48,
+        "staleRejectMs": 0.735
+      }
+    }
+  ],
+  "pass": 4,
+  "fail": 0
+}
