@@ -1,0 +1,4 @@
+work-start checkpoint
+utc=2026-12-01T15:37:57Z
+baseline_main=cec0078b0256d59985f2261d47767ed67e451db5 (measured via git ls-remote refs/heads/main)
+branch=oa-vault-failfix2-20261201
