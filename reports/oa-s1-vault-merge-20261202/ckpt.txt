@@ -1,0 +1,1 @@
+OA-S1 vault merge start self-attestation — UTC 2026-12-01T18:43:00Z · main(4ca1a8d92b29b2fe1b9281b821b438175bd0c71c) · merge-in Y=oa-vault-failfix2-verify-20261202(2fb20f9f2bc52e5b17d90882fab74eb722ee1d6d)
