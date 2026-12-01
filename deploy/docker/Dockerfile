@@ -222,6 +222,15 @@ RUN apk add --no-cache ca-certificates tzdata bash python3 rsync openssh-client 
 
 COPY --from=build /out/bridge /usr/local/bin/bridge
 COPY --from=build /out/a2a-server /usr/local/bin/a2a-server
+# A2A 服务端（a2a-server）要求真实 ACP adapter（-acp-command）。控制面镜像必须自带
+# 一份，否则按仓库 compose 部署会以 "-acp-command is required to serve real ACP
+# turns" 崩溃循环（2026-12-01 线上实证）。这里复用 executor 阶段已经做过 sha256
+# 校验的 claude-agent-acp 发布包（v0.109.1，含 claude CLI），不重复下载、版本与
+# 执行端一致。注意：它是 bun 编译的 glibc 动态二进制（interpreter
+# /lib64/ld-linux-x86-64.so.2），Alpine/musl 镜像自身跑不起来；运行时依赖由
+# compose.control.yml 的 a2a-server 挂宿主 /lib64、/lib/x86_64-linux-gnu、
+# /etc/ld.so.cache 提供（与 mcp-relay 跑 glibc 版 codeg-mcp 同一做法）。
+COPY --from=executor /opt/bridge/acp-bun /opt/bridge/acp-bun
 COPY deploy/codeg-mcp-relay.py /usr/local/bin/codeg-mcp-relay
 COPY deploy/claude-transcript-sync.py /usr/local/bin/claude-transcript-sync
 COPY deploy/docker/entrypoint-ui-proxy.sh /usr/local/bin/entrypoint-ui-proxy.sh
@@ -234,7 +243,10 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/co
         /usr/local/bin/claude-transcript-sync /usr/local/bin/entrypoint-ui-proxy.sh \
         /usr/local/bin/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-path-mirror.sh \
         /usr/local/bin/entrypoint-a2a-server.sh \
-        /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp
+        /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp \
+    && chmod -R a+rX /opt/bridge/acp-bun \
+    && test -x /opt/bridge/acp-bun/claude-agent-acp \
+    && test -x /opt/bridge/acp-bun/claude
 
 WORKDIR /home/bridge
 # 端口由 network_mode: host 直接用宿主网络，这里只作声明。
