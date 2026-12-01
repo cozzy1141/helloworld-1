@@ -112,9 +112,14 @@ func TestAbnormalDisconnectMarksDeadAndReconnectClears(t *testing.T) {
 	}
 
 	// 执行端进程被杀/网络断：直接撕掉隧道（不发关闭帧）。
+	// 验收口径：断开到死亡信号落盘要秒级，不能退回分钟级。
+	start := time.Now()
 	m.Close()
 	f.waitAgents(0)
 	waitLog(t, f, "DEATH-SIGNAL name=agent dead_at=")
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("断开到死亡信号耗时 %s，应 << 1s（历史问题：约 4 分钟）", elapsed)
+	}
 
 	if n := f.logs.count("DISCONNECT name=agent"); n != 1 {
 		t.Fatalf("原 DISCONNECT 日志行必须保留且仍只记一次，实际 %d 行：\n%s", n, f.logs.dump())
