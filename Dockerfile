@@ -5,6 +5,7 @@
 #     -v ~/.config/colab-lab:/home/colab/.config/colab-lab \
 #     -v ~/.local/state/colab-lab:/home/colab/.local/state/colab-lab \
 #     -v ~/.config/bridge:/home/colab/.config/bridge \
+#     -v ~/.local/state/bridge:/home/colab/.local/state/bridge:ro \
 #     ghcr.io/stickland1101/colab-lab:latest \
 #     admin --host 0.0.0.0 --port 8790 --trust-proxy --secure-cookie \
 #       --bridge-bin /usr/local/bin/bridge \
@@ -16,6 +17,11 @@
 #
 # 运行时参数（bridge-bin、token/lease 文件、ensure-lease 等）不要烘进镜像，
 # 用挂载卷 + 命令行传入；cloudflared tunnel 另起（token 是秘密，不进镜像）。
+#
+# 最后一个挂载（:~ro）是轮转“死亡事件短路探活”的接线：relay 把
+# executor-events.jsonl 写在 host 的 ~/.local/state/bridge/（不是
+# ~/.config/bridge/），不挂它控制器就永远读不到事件，只能回落 4 × 60s 探活
+# （L5 实测死亡确认 252s）。见 docs/LEASE-ROTATION.md §3.1.3。
 # python:3.11-slim 是 Debian 12，与服务器 Python 3.11.2 / Debian 12 对齐。
 
 FROM python:3.11-slim

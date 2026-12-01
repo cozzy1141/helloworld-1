@@ -308,12 +308,27 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
   失败，该账号退避 1m → 2m → 4m → 8m → 15m（封顶），退避中不选它启动；
   一台租约活到 READY 就清零。长命租约的回收（活过 `lead_s`）不算拉起失败。
   退避表持久化在状态文件 `bringup_backoff`。
-- **死亡事件短路探活**：bridge 的异常断开事件
-  （`~/.config/bridge/executor-events.jsonl`，或 `executor_events_path` /
-  `COLAB_EXECUTOR_EVENTS_PATH`）把该 backend 的探活失败数直接抬到
-  `probe_fail_limit - 1`，下一次探活失败即 lost——把“探活 4 分钟才发现”
-  压到 1 个探活周期。计划内断开（rotation/stop/graceful 等）按 reason 过滤，
-  历史行（`dead_at` 超过 10 分钟）不重放；游标随状态文件持久化。
+- **死亡事件短路探活**：relay 的异常断开事件
+  （`~/.local/state/bridge/executor-events.jsonl`，即 `$XDG_STATE_HOME/bridge/`；
+  可用 `executor_events_path` / `COLAB_EXECUTOR_EVENTS_PATH` 覆盖）把该 backend
+  的探活失败数直接抬到 `probe_fail_limit - 1`，并**立刻唤醒监控线程**探活，
+  下一次探活失败即 lost——把“探活 4 分钟才发现”压到秒级。事件文件不跟
+  `tick_interval_s`（默认 30s）等：两次 plan tick 之间还有 2s 一轮的轻量
+  事件消费（`EXECUTOR_EVENTS_WATCH_INTERVAL_S`，不跑 plan、不动租约）。
+  计划内断开（rotation/stop/graceful/normal shutdown 等）按 reason 过滤，
+  关键字按整词匹配（`normal` 不会命中 1006 的 `abnormal closure`）；
+  `dead_at` 支持 ISO-8601 与 `dead_at_unix`。
+  历史行（超过 10 分钟）不重放，事件早于该 backend 当前租约创建时间也忽略；
+  启动时没有游标就从文件尾续读；游标（offset/inode）随状态文件持久化。
+
+  > **部署接线（L2FIX）**：relay 跑在 host 上，事件写在 host 的
+  > `~/.local/state/bridge/`；容器只挂了 `~/.config/bridge`，所以必须再加一条
+  > 只读挂载，否则控制器永远读到 0 行（症状：`executor_events.offset` 恒为 0、
+  > lost_reason 全是 `probe_failed_4x`，死亡确认约 250s）：
+  >
+  > ```
+  > -v ~/.local/state/bridge:/home/colab/.local/state/bridge:ro
+  > ```
 - **预算预警**：用量到 24h/7d 配额的 70%、或启动次数只差 1 次时发
   `budget_warning` 告警；同一阈值**只发一次**，回落后再次越过才会重发
   （已发过的键记在 `budget_alert_keys`）。

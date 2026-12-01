@@ -639,6 +639,9 @@ class LeaseManager:
         self._publish_lock = threading.Lock()
         self._stopping: set[str] = set()
         self._stop = threading.Event()
+        #: 死亡事件路径的“立刻探活”信号：request_probe() 置位，监控线程提前醒来。
+        #: 只改变探活**时机**，探活间隔/失败阈值（config.py）的语义不变。
+        self._probe_wake = threading.Event()
         self._monitor: threading.Thread | None = None
         self._probing: set[str] = set()
         #: RotationController 接管后为 True：_monitor_loop 不再跑旧的
@@ -1013,7 +1016,7 @@ class LeaseManager:
         dead_at: float | None = None,
         uptime_s: float | None = None,
     ) -> dict[str, Any] | None:
-        """收到 bridge 的“执行端异常断开”事件：把探活失败数抬到“再失败就 lost”。
+        """收到 relay 的“执行端异常断开”事件：把探活失败数抬到“再失败就 lost”。
 
         探活默认 60s 一次、4 次失败才判死（约 4 分钟），而 L2 的死亡事件是
         即时的。这里直接写 ``probe_failures = probe_fail_limit - 1``，下一次
@@ -1650,6 +1653,7 @@ class LeaseManager:
         恢复完成前也不会误用该账号。
         """
         self._stop.clear()
+        self._probe_wake.clear()
         if not (self._monitor and self._monitor.is_alive()):
             self._monitor = threading.Thread(
                 target=self._monitor_loop, daemon=True, name="lease-monitor"
@@ -1817,8 +1821,31 @@ class LeaseManager:
                 error=_redact(f"恢复失败：{type(exc).__name__}: {exc}", token),
             )
 
+    def request_probe(self) -> None:
+        """唤醒监控线程立刻跑一轮探活（死亡事件路径用，不改任何阈值）。
+
+        探活间隔默认 60s、监控线程默认 30s 醒一次；relay 已经把执行端判死了，
+        再等半分钟没有意义。“收到事件 → 立刻探活 → 下一次失败即 lost”把死亡
+        确认压到秒级；事件本身仍然只抬失败计数，最终判死仍由探活确认。
+        """
+        self._probe_wake.set()
+
+    def _wait_monitor_tick(self, interval: float) -> bool:
+        """等下一轮监控（可被 request_probe() 提前唤醒）；True 表示要退出。"""
+        deadline = time.monotonic() + max(1.0, float(interval))
+        while not self._stop.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                self._probe_wake.clear()
+                return False
+            if self._probe_wake.wait(min(left, 1.0)):
+                self._probe_wake.clear()
+                return False
+        return True
+
     def _monitor_loop(self) -> None:
-        while not self._stop.wait(max(1.0, float(self.cfg.monitor_interval_s))):
+        interval = max(1.0, float(self.cfg.monitor_interval_s))
+        while not self._wait_monitor_tick(interval):
             now = self.now()
             try:
                 leases = self.store.leases()
