@@ -7,6 +7,7 @@ package sessionclient
 
 import (
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -92,27 +93,65 @@ func TestPumpTakeoverFailureIsNotMigratable(t *testing.T) {
 }
 
 // 正常退出（有 exit 帧）：不是迁移场景。
+//
+// 两个子场景都必须判“不可迁移”，它们是 L3 红测的根因：
+//   - agent 自己退出（exit 3）：执行端投递 exit 帧，Code 可信；
+//   - stdin EOF 导致的退出：输入结束 → 执行端收到 Ctrl{EOF} → cat 读到 EOF
+//     退出 0 → 执行端投递 exit code=0 帧。这也是“进程还活着但会话正常
+//     收尾”，pump 收到 exit 帧就只能当正常退出处理。
+//
+// 旧版 TestPumpExecutorDeathIsMigratable 用 feed(in, finite reader) 喂完
+// "x\n" 就 EOF，于是 cat 常常在 srv.Close() 之前就带着 exit code=0 收尾，
+// 测试变成“谁先到”的竞态：拿到的不是租约死亡，而是正常退出。
 func TestPumpNormalExitNotMigratable(t *testing.T) {
-	h := newHarness(t, server.Config{})
-	in := NewInput(1 << 16)
-	out := &syncBuf{}
-	lg := &logSink{}
-	cfg := h.config(false, []string{"/bin/sh", "-c", "exit 3"}, in, out, lg)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	res := Run(ctx, cfg)
-	if !res.Exited || res.Code != 3 {
-		t.Fatalf("应正常退出 code=3：%+v", res)
-	}
-	if res.Migratable {
-		t.Fatalf("正常退出不可迁移：%+v", res)
-	}
+	t.Run("agent 自己退出", func(t *testing.T) {
+		h := newHarness(t, server.Config{})
+		in := NewInput(1 << 16)
+		out := &syncBuf{}
+		lg := &logSink{}
+		cfg := h.config(false, []string{"/bin/sh", "-c", "exit 3"}, in, out, lg)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		res := Run(ctx, cfg)
+		if !res.Exited || res.Code != 3 {
+			t.Fatalf("应正常退出 code=3：%+v", res)
+		}
+		if res.Migratable {
+			t.Fatalf("正常退出不可迁移：%+v", res)
+		}
+	})
+
+	t.Run("stdin EOF 收尾", func(t *testing.T) {
+		h := newHarness(t, server.Config{})
+		in := NewInput(1 << 16)
+		out := &syncBuf{}
+		lg := &logSink{}
+		cfg := h.config(false, []string{"/bin/sh", "-c", "cat"}, in, out, lg)
+		// Feed 遇到 reader EOF 就把输入标记为结束，pump 随即发 Ctrl{EOF}，
+		// 执行端的 cat 读到 EOF 正常退出 0。
+		feed(in, "x\n")
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		res := Run(ctx, cfg)
+		if !res.Exited || res.Code != 0 {
+			t.Fatalf("stdin EOF 应让进程正常退出 code=0：%+v\n%s", res, lg.dump())
+		}
+		if res.Migratable {
+			t.Fatalf("收到 exit 帧不可迁移：%+v", res)
+		}
+	})
 }
 
-// 执行端整体死亡（租约被回收）：重拨预算耗尽后判可迁移。
+// 执行端整体死亡（租约被回收）：底层 TCP 被 RST、listener 也一并消失。
+//
+// 关键点：这里不投递 exit 帧，也不让 stdin 结束——否则进程会自己正常退出，
+// 测的就不是租约死亡了（见 TestPumpNormalExitNotMigratable）。
 func TestPumpExecutorDeathIsMigratable(t *testing.T) {
-	h := newHarness(t, server.Config{})
+	h := newHarness(t, server.Config{SessionDetachGrace: time.Minute})
 	in := NewInput(1 << 20)
+	pr, pw := io.Pipe() // 不关写端：远端 cat 不会因为读到 EOF 自己退出
+	defer pw.Close()
+	go in.Feed(pr)
 	out := &syncBuf{}
 	lg := &logSink{}
 	cfg := h.config(false, []string{"/bin/sh", "-c", "cat"}, in, out, lg)
@@ -121,15 +160,113 @@ func TestPumpExecutorDeathIsMigratable(t *testing.T) {
 	defer cancel()
 	done := make(chan Result, 1)
 	go func() { done <- Run(ctx, cfg) }()
-	feed(in, "x\n")
+	if _, err := pw.Write([]byte("x\n")); err != nil {
+		t.Fatalf("写输入：%v", err)
+	}
 	waitFor(t, 5*time.Second, "首字节", func() bool { return out.Len() > 0 })
-	h.srv.Close() // 租约没了：连 listener 一起关
+	// 租约没了：连接被 RST（没有 close 帧、没有 exit 帧），随后 listener 消失，
+	// 重拨只会得到拨号错误。
+	h.proxy.cut()
+	h.proxy.ln.Close()
 	res := <-done
 	if res.Exited {
-		t.Fatalf("执行端死亡不是正常退出：%+v", res)
+		t.Fatalf("执行端死亡不是正常退出：%+v\n%s", res, lg.dump())
 	}
 	if !res.Migratable {
-		t.Fatalf("执行端死亡应可迁移：%+v", res)
+		t.Fatalf("执行端死亡应可迁移：%+v\n%s", res, lg.dump())
+	}
+}
+
+// 租约死亡 + 重拨失败（acp-remote 的真实形态：Resume=true、MaxAttempts=1、
+// 1006 专用预算）：预算耗尽后判可迁移，且原因里保留住 1006 死因。
+func TestPumpLeaseDeathMigratableWithAbnormalBudget(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: time.Minute})
+	in := NewInput(1 << 20)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	go in.Feed(pr)
+	out := &syncBuf{}
+	lg := &logSink{}
+	cfg := h.config(true, []string{"/bin/sh", "-c", "cat"}, in, out, lg)
+	cfg.MaxAttempts = 1
+	cfg.AbnormalCloseRetries = 2
+	cfg.AbnormalCloseDelays = []time.Duration{5 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan Result, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	if _, err := pw.Write([]byte("x\n")); err != nil {
+		t.Fatalf("写输入：%v", err)
+	}
+	waitFor(t, 5*time.Second, "首字节", func() bool { return out.Len() > 0 })
+	h.proxy.cut()
+	h.proxy.ln.Close()
+	res := <-done
+	if res.Exited {
+		t.Fatalf("租约死亡不是正常退出：%+v\n%s", res, lg.dump())
+	}
+	if !strings.Contains(res.Reason, "abnormal close") && !strings.Contains(res.Reason, "1006") {
+		t.Fatalf("死因应保留 1006 异常断开：%+v\n%s", res, lg.dump())
+	}
+	if !res.Migratable {
+		t.Fatalf("租约死亡应可迁移：%+v\n%s", res, lg.dump())
+	}
+	if lg.count("SESSION-ABNORMAL-CLOSE") == 0 {
+		t.Fatalf("应走进 1006 专用恢复预算：\n%s", lg.dump())
+	}
+}
+
+// 同上，但关掉 1006 专用预算：预算耗尽时最后一条错误是拨号失败
+// （connection refused），真正的死因是前面那次 1006。判定必须还认得出来，
+// 否则一次租约死亡会被当成“不可迁移”，迁移通道走不到。
+func TestPumpLeaseDeathMigratableAfterRedialFailures(t *testing.T) {
+	h := newHarness(t, server.Config{SessionDetachGrace: time.Minute})
+	in := NewInput(1 << 20)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	go in.Feed(pr)
+	out := &syncBuf{}
+	lg := &logSink{}
+	cfg := h.config(true, []string{"/bin/sh", "-c", "cat"}, in, out, lg)
+	cfg.MaxAttempts = 2
+	cfg.AbnormalCloseRetries = 0 // 只走通用重拨预算
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan Result, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	if _, err := pw.Write([]byte("x\n")); err != nil {
+		t.Fatalf("写输入：%v", err)
+	}
+	waitFor(t, 5*time.Second, "首字节", func() bool { return out.Len() > 0 })
+	h.proxy.cut()
+	h.proxy.ln.Close()
+	res := <-done
+	if res.Exited {
+		t.Fatalf("租约死亡不是正常退出：%+v\n%s", res, lg.dump())
+	}
+	if !strings.Contains(res.Reason, "dial") {
+		t.Fatalf("预算耗尽时最后一条错误应是拨号失败：%+v\n%s", res, lg.dump())
+	}
+	if !res.Migratable {
+		t.Fatalf("先 1006 再重拨失败仍属租约级死亡，应可迁移：%+v\n%s", res, lg.dump())
+	}
+}
+
+// 从未连上（首拨就失败）：不是租约死亡，不可迁移。
+func TestPumpNeverConnectedNotMigratable(t *testing.T) {
+	h := newHarness(t, server.Config{})
+	in := NewInput(1 << 16)
+	out := &syncBuf{}
+	lg := &logSink{}
+	cfg := h.config(false, []string{"/bin/sh", "-c", "cat"}, in, out, lg)
+	cfg.MaxAttempts = 2
+	h.proxy.block(true) // 隧道拒绝一切新连接
+	res := Run(context.Background(), cfg)
+	if !res.NeverConnected {
+		t.Fatalf("应为从未连上：%+v\n%s", res, lg.dump())
+	}
+	if res.Migratable {
+		t.Fatalf("从未连上不构成租约级死亡：%+v\n%s", res, lg.dump())
 	}
 }
 
