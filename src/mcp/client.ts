@@ -84,6 +84,14 @@ export interface McpClientOptions {
   clientInfo?: { name: string; version: string };
   /** Capabilities advertised in `initialize`. Default `{}`. */
   capabilities?: Record<string, unknown>;
+  /**
+   * Model B: the gateway credential this browser holds (long-term token, or the
+   * short-lived token minted by `POST /api/mcp/_token`). Sent as
+   * `Authorization: Bearer <token>` on every gateway call; the Worker decides
+   * whether to attach its own upstream credentials. Omit for anonymous calls
+   * (the gateway's fail-open/`degraded` path).
+   */
+  authToken?: string;
 }
 
 export class McpError extends Error {
@@ -201,6 +209,8 @@ export class McpClient {
   private readonly clientInfo: { name: string; version: string };
   private readonly capabilities: Record<string, unknown>;
   private protocolVersion: string;
+  /** Browser-held gateway credential (model B). Never logged or persisted here. */
+  private authToken?: string;
 
   private nextId = 1;
   private sessionId?: string;
@@ -219,6 +229,12 @@ export class McpClient {
     this.protocolVersion = options.protocolVersion ?? DEFAULT_PROTOCOL;
     this.clientInfo = options.clientInfo ?? { name: "one-agent", version: "1.0.0" };
     this.capabilities = options.capabilities ?? {};
+    this.authToken = options.authToken?.trim() || undefined;
+  }
+
+  /** Replace the gateway credential (e.g. after `POST /api/mcp/_token`). */
+  setAuthToken(token: string | undefined): void {
+    this.authToken = token?.trim() || undefined;
   }
 
   get isInitialized(): boolean {
@@ -306,6 +322,7 @@ export class McpClient {
       "mcp-session-id": this.sessionId,
       "mcp-protocol-version": this.protocolVersion,
     };
+    if (this.authToken) headers["authorization"] = `Bearer ${this.authToken}`;
     try {
       await this.withTimeout(signal, async (combined) => {
         await this.fetchImpl(this.endpoint(), { method: "DELETE", headers, signal: combined });
@@ -352,6 +369,7 @@ export class McpClient {
     };
     if (!beforeInit && this.sessionId) headers["mcp-session-id"] = this.sessionId;
     if (!beforeInit) headers["mcp-protocol-version"] = this.protocolVersion;
+    if (this.authToken) headers["authorization"] = `Bearer ${this.authToken}`;
     return headers;
   }
 
