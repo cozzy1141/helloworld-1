@@ -285,3 +285,5 @@ $ git ls-remote … refs/heads/main
 只推分支 `oa-globalsearch-real-20261201`；**未合 main、未部署**。
 
 OA-GLOBALSEARCH-REAL-DONE
+
+（说明：上面的 push 自证取自**代码提交** `a5f9e95` 推送成功那一刻的原文输出；本报告随后由一次仅含 docs 的提交在**同一分支上快进追加**，代码内容未变，分支最新头以 `git ls-remote` 实时为准。）
