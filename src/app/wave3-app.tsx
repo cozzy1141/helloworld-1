@@ -1034,9 +1034,9 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               <label>
                 API key（只存本次会话内存）{" "}
                 {/*
-                  Deliberately uncontrolled: a `value={settings.apiKey}` binding
-                  makes React sync `defaultValue`, which writes the plaintext key
-                  into the `value` attribute and therefore into `outerHTML`
+                  Deliberately uncontrolled: a controlled `value` binding makes
+                  React sync `defaultValue`, which writes the plaintext key into
+                  the `value` attribute and therefore into `outerHTML`
                   (verification FAIL V13). The key lives in the session sink and
                   React state only; the DOM property never serializes.
                 */}
