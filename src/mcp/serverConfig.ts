@@ -7,15 +7,25 @@
  * endpoint from its own allowlist (KV/var). That allowlist is deployment data,
  * not something a browser page may rewrite.
  *
- * Secrets: an optional auth header (name + value) is persisted ONLY in the
- * browser's localStorage, never in source, tests, reports or network requests.
- * The Worker drops browser-supplied Authorization/Cookie headers and adds its
- * own allowlisted upstream headers, so the local value is configuration metadata
- * for the operator — it is deliberately not sent from the page.
+ * Secrets: an optional auth header (name + value) is never written to
+ * localStorage. Only the header *name* is persisted — as configuration
+ * metadata — while the value lives in the session-scoped `SecretSink`
+ * (`src/execution/secret-sink.ts`). The Worker drops browser-supplied
+ * Authorization/Cookie headers and adds its own allowlisted upstream headers,
+ * so the value is configuration for the operator and is deliberately not sent
+ * from the page.
  *
- * Ownership: MCP UX (Wave 7).
+ * Write-side contract: reports/oa-vault-write-contract-20261201.md
+ *
+ * Ownership: MCP UX (Wave 7) / write side (2026-12-01).
  */
 
+import {
+  defaultSecretSink,
+  mcpAuthHeaderSecretKey,
+  payloadCarriesSecret,
+  type SecretSink,
+} from "../execution/secret-sink.ts";
 import {
   McpHttpError,
   McpProtocolError,
@@ -33,7 +43,7 @@ export interface McpStorageLike {
 export interface McpAuthHeaderInput {
   /** Header name (e.g. `X-API-Key`). Never a browser request header in this UI. */
   name: string;
-  /** Secret value. Persisted to localStorage only; never rendered or sent. */
+  /** Secret value. Session memory only; never persisted or rendered. */
   value: string;
 }
 
@@ -51,6 +61,18 @@ export interface McpServerConfig extends McpServerConfigInput {
 }
 
 export type McpFailureReason = "timeout" | "http" | "handshake" | "network" | "invalid";
+
+/**
+ * The only server shape allowed into localStorage: the auth-header value is
+ * absent by construction, so a future refactor cannot re-introduce it.
+ */
+export interface PersistedMcpServerRecord {
+  id: string;
+  name: string;
+  url: string;
+  /** Header name only; the value lives in the session `SecretSink`. */
+  authHeader?: { name: string };
+}
 
 export interface McpServerStatus {
   state: "idle" | "testing" | "connected" | "failed";
@@ -90,6 +112,9 @@ export interface McpConfigValidation {
   error?: string;
 }
 
+/** Header-name grammar, shared by the form validator and the hydration path. */
+const HEADER_NAME = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
+
 function validateUrl(raw: string): string | undefined {
   let url: URL;
   try {
@@ -114,7 +139,7 @@ export function validateMcpServerConfig(input: McpServerConfigInput): McpConfigV
   if (input.authHeader) {
     const headerName = input.authHeader.name?.trim() ?? "";
     const headerValue = input.authHeader.value ?? "";
-    if (!/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(headerName)) {
+    if (!HEADER_NAME.test(headerName)) {
       return { error: "鉴权头名称只能包含字母、数字和连字符" };
     }
     if (!headerValue) return { error: "填写了鉴权头名称时必须同时填写值" };
@@ -124,9 +149,31 @@ export function validateMcpServerConfig(input: McpServerConfigInput): McpConfigV
   return { config };
 }
 
+/**
+ * Hydrate one persisted record. Like `validateMcpServerConfig`, but a header
+ * *name* without an available value is legal: after a reload the value is gone
+ * from session memory and only the metadata remains (contract §4.3).
+ */
+function hydratePersistedRecord(
+  record: Partial<McpServerConfig>,
+): { config?: McpServerConfigInput; error?: string } {
+  const name = typeof record.name === "string" ? record.name.trim() : "";
+  if (!name || name.length > 80) return { error: "服务器名称非法" };
+  const url = typeof record.url === "string" ? record.url.trim() : "";
+  const urlError = validateUrl(url);
+  if (urlError) return { error: urlError };
+  const header = record.authHeader;
+  const headerName = header && typeof header.name === "string" ? header.name.trim() : "";
+  if (!headerName) return { config: { name, url } };
+  if (!HEADER_NAME.test(headerName)) return { error: "鉴权头名称非法" };
+  const value = header && typeof header.value === "string" ? header.value : "";
+  if (value.length > 2048) return { error: "鉴权头值过长" };
+  return { config: { name, url, authHeader: { name: headerName, value } } };
+}
+
 /** Never call this with a secret in a log line — it is only for persistence/render. */
 export function maskMcpSecret(value: string | undefined): string {
-  return value ? "••••（已保存在本机 localStorage）" : "未配置";
+  return value ? "••••（仅在本次会话内存）" : "未配置";
 }
 
 export function classifyMcpError(error: unknown): { reason: McpFailureReason; message: string } {
@@ -156,48 +203,89 @@ export function classifyMcpError(error: unknown): { reason: McpFailureReason; me
 export class McpServerConfigStore {
   readonly key: string;
   private readonly storage: McpStorageLike;
+  private readonly secrets: SecretSink;
   private configs: McpServerConfig[];
   private readonly listeners = new Set<() => void>();
 
-  constructor(storage: McpStorageLike = defaultMcpStorage(), key = MCP_CONFIG_STORAGE_KEY) {
+  constructor(
+    storage: McpStorageLike = defaultMcpStorage(),
+    key = MCP_CONFIG_STORAGE_KEY,
+    secrets: SecretSink = defaultSecretSink(),
+  ) {
     this.storage = storage;
     this.key = key;
+    this.secrets = secrets;
     this.configs = this.read();
   }
 
+  /** The only server shape allowed into localStorage (no auth-header value). */
+  private persistable(config: McpServerConfig): PersistedMcpServerRecord {
+    return {
+      id: config.id,
+      name: config.name,
+      url: config.url,
+      ...(config.authHeader ? { authHeader: { name: config.authHeader.name } } : {}),
+    };
+  }
+
   private read(): McpServerConfig[] {
+    let raw: string | null = null;
     try {
-      const raw = this.storage.getItem(this.key);
-      if (!raw) return [];
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      const seen = new Set<string>();
-      const out: McpServerConfig[] = [];
-      for (const item of parsed) {
-        const record = item as Partial<McpServerConfig> | null;
-        if (!record || typeof record !== "object") continue;
-        const id = mcpServerId(typeof record.id === "string" ? record.id : "");
-        if (!id || seen.has(id)) continue;
-        const validation = validateMcpServerConfig({
-          name: String(record.name ?? ""),
-          url: String(record.url ?? ""),
-          ...(record.authHeader && typeof record.authHeader.name === "string" && typeof record.authHeader.value === "string"
-            ? { authHeader: { name: record.authHeader.name, value: record.authHeader.value } }
-            : {}),
-        });
-        if (!validation.config) continue;
-        seen.add(id);
-        out.push({ id, ...validation.config });
-      }
-      return out;
+      raw = this.storage.getItem(this.key);
     } catch {
       return [];
     }
+    if (!raw) return [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: McpServerConfig[] = [];
+    let legacyPlaintext = false;
+    for (const item of parsed) {
+      const record = item as Partial<McpServerConfig> | null;
+      if (!record || typeof record !== "object") continue;
+      const id = mcpServerId(typeof record.id === "string" ? record.id : "");
+      if (!id || seen.has(id)) continue;
+      const hydrated = hydratePersistedRecord(record);
+      if (!hydrated.config) continue;
+      const config = hydrated.config as McpServerConfigInput;
+      // Write-side contract §6: a pre-contract record still carries the value.
+      // Move it to the session sink and rewrite the record without it.
+      if (config.authHeader) {
+        const secretKey = mcpAuthHeaderSecretKey(id, config.authHeader.name);
+        const legacyValue = config.authHeader.value;
+        if (legacyValue) {
+          // Keep a value already unlocked in this session; otherwise adopt the
+          // legacy plaintext. Either way the stored record is rewritten below.
+          if (!this.secrets.get(secretKey)) this.secrets.put(secretKey, legacyValue);
+          legacyPlaintext = true;
+        }
+        config.authHeader = { name: config.authHeader.name, value: this.secrets.get(secretKey) ?? "" };
+      }
+      seen.add(id);
+      out.push({ id, ...config });
+    }
+    if (legacyPlaintext) this.persist(out);
+    return out;
   }
 
-  private persist(): void {
+  private persist(configs: McpServerConfig[] = this.configs): void {
+    const payload = JSON.stringify(configs.map((config) => this.persistable(config)));
+    const carries = configs.some(
+      (config) => config.authHeader && payloadCarriesSecret(payload, config.authHeader.value ?? ""),
+    );
+    if (carries) {
+      // Defense in depth: never write a payload that still carries a secret.
+      this.notify();
+      return;
+    }
     try {
-      this.storage.setItem(this.key, JSON.stringify(this.configs));
+      this.storage.setItem(this.key, payload);
     } catch {
       // A full or blocked localStorage must not crash the panel.
     }
@@ -219,6 +307,10 @@ export class McpServerConfigStore {
     if (!id) throw new Error("服务器名称必须包含可用的字母或数字");
     if (this.configs.some((item) => item.id === id)) throw new Error(`服务器 ${id} 已存在`);
     const config: McpServerConfig = { id, ...validation.config };
+    // Write side: the value goes to session memory, the name to localStorage.
+    if (config.authHeader) {
+      this.secrets.put(mcpAuthHeaderSecretKey(id, config.authHeader.name), config.authHeader.value);
+    }
     this.configs = [...this.configs, config];
     this.persist();
     return config;
@@ -242,6 +334,16 @@ export class McpServerConfigStore {
     const validation = validateMcpServerConfig(merged);
     if (!validation.config) throw new Error(validation.error ?? "MCP 服务器配置非法");
     const next: McpServerConfig = { id: key, ...validation.config };
+    // Write side: keep the sink in step with the (possibly renamed or removed)
+    // auth header so no stale value outlives its configuration.
+    if (current.authHeader) {
+      const previousKey = mcpAuthHeaderSecretKey(key, current.authHeader.name);
+      const nextKey = next.authHeader ? mcpAuthHeaderSecretKey(key, next.authHeader.name) : undefined;
+      if (!nextKey || nextKey !== previousKey) this.secrets.remove(previousKey);
+    }
+    if (next.authHeader) {
+      this.secrets.put(mcpAuthHeaderSecretKey(key, next.authHeader.name), next.authHeader.value);
+    }
     const configs = this.configs.slice();
     configs[index] = next;
     this.configs = configs;
@@ -255,6 +357,11 @@ export class McpServerConfigStore {
     const key = mcpServerId(id);
     const next = this.configs.filter((item) => item.id !== key);
     if (next.length === this.configs.length) return false;
+    // Drop the session secret together with its configuration entry.
+    for (const config of this.configs) {
+      if (config.id !== key || !config.authHeader) continue;
+      this.secrets.remove(mcpAuthHeaderSecretKey(key, config.authHeader.name));
+    }
     this.configs = next;
     this.persist();
     return true;

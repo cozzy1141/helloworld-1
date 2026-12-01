@@ -390,7 +390,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     });
 
     if (!active.apiKey.trim()) {
-      const note = "生成未发起：点右上角 ▤ 打开右侧面板，在「模型与网关」填入自己的 API key（仅保存在浏览器 localStorage）。";
+      const note = "生成未发起：点右上角 ▤ 打开右侧面板，在「模型与网关」填入自己的 API key（仅保存在本次会话内存，不写入 localStorage，刷新后需重新填写）。";
       manager.appendMessage({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
       setGeneration((current) => ({ ...current, phase: "error", status: note, totalMs: Date.now() - startedAt }));
       setSessionRev((value) => value + 1);
@@ -803,7 +803,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                 />
               </label>
               <label>
-                API key（只存 localStorage）{" "}
+                API key（只存本次会话内存）{" "}
                 <input
                   data-testid="api-key"
                   type="password"

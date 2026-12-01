@@ -292,7 +292,11 @@ async function main(): Promise<void> {
     url: `https://${ALIAS}:${MCP_PORT}/mcp`,
     authHeader: { name: "X-I4-Key", value: SECRET },
   });
-  assertCheck("config-id", config.id === "i4_local", `config id=${config.id}; auth stored in localStorage only`);
+  assertCheck(
+    "config-id",
+    config.id === "i4_local",
+    `config id=${config.id}; auth value lives in the session secret sink (write-side contract 2026-12-01)`,
+  );
   const uiTools = await registry.refreshServer(config.id);
   assertCheck(
     "ui-tools-list",
@@ -362,13 +366,15 @@ async function main(): Promise<void> {
     `readOnlyMode=true allowWriteTools=3 forms -> exposed=${JSON.stringify(roExposed)}; selectExposedTools=${JSON.stringify(roSelected)}`,
   );
 
-  // localStorage secret must not leak into DOM or onto the wire.
+  // The secret must not leak into localStorage, the DOM or the wire.
+  // Write-side contract (reports/oa-vault-write-contract-20261201.md): the
+  // header name is persisted, the value never is.
   const html = renderToStaticMarkup(createElement(McpToolsPanel, { tools: registry.exposed, registry }));
   const wireText = requests.map((item) => `${item.url}\n${JSON.stringify(item.headers)}\n${item.body}`).join("\n");
   assertCheck(
-    "secret-localstorage-only",
-    storage.raw().includes(SECRET) && !html.includes(SECRET) && !wireText.includes(SECRET),
-    `localStorage contains secret=true; SSR DOM contains secret=${html.includes(SECRET)}; proxy requests contain secret=${wireText.includes(SECRET)}; proxy log methods=${JSON.stringify(requests.map((r) => r.rpcMethod ?? r.method))}`,
+    "secret-not-in-localstorage",
+    !storage.raw().includes(SECRET) && !html.includes(SECRET) && !wireText.includes(SECRET),
+    `localStorage contains secret=${storage.raw().includes(SECRET)}; SSR DOM contains secret=${html.includes(SECRET)}; proxy requests contain secret=${wireText.includes(SECRET)}; header name persisted=${storage.raw().includes("X-I4-Key")}; proxy log methods=${JSON.stringify(requests.map((r) => r.rpcMethod ?? r.method))}`,
   );
   evidence.auth = {
     storageKey: "oa.mcp.servers.v1",
@@ -463,7 +469,7 @@ async function main(): Promise<void> {
   assertCheck(
     "ui-secret-not-in-live-dom",
     !liveDom.includes(SECRET),
-    `secret in live DOM=${liveDom.includes(SECRET)}; masked hint=${liveDom.includes("已保存在本机 localStorage")}`,
+    `secret in live DOM=${liveDom.includes(SECRET)}; masked hint=${liveDom.includes("仅在本次会话内存")}`,
   );
   await act(async () => root.unmount());
 
