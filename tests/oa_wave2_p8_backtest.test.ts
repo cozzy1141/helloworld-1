@@ -271,7 +271,10 @@ test("W2 non-allowlisted server returns 403 and is logged", async () => {
   assert.equal(res.status, 403);
   const body = (await res.json()) as any;
   assert.equal(body.code, "MCP_SERVER_NOT_ALLOWED");
-  assert.deepEqual(body.servers, [SERVER_ID]);
+  // Audit 1708 §7-S2 also removes the copy of the allowlist from this 403 body
+  // (it was the second enumeration exit); a count is all a caller needs.
+  assert.equal(body.serverCount, 1);
+  assert.equal(body.servers, undefined);
   assert.equal(calls.length, 0, "must not dial upstream for a non-allowlisted server");
   assert.equal(inserted.length, 1);
   assert.equal(inserted[0].values.includes("mcp_proxy"), true);
@@ -324,16 +327,25 @@ test("W5 route hook + diagnostic + parsing helpers", async () => {
   const env = makeEnv();
   const { fetchImpl } = makeUpstream();
   assert.equal(await routeMcpProxy(new Request(`${WORKER}/api/other`), env), null);
+  // Audit 1708 §7-S3 (behaviour change, registered in
+  // reports/oa-s3s4-impl-20261202.md §3): the router still claims the path, but
+  // an extra path segment is no longer truncated to `<id>` — it is a 400.
   const routed = await routeMcpProxy(new Request(`${WORKER}/api/mcp/${SERVER_ID}/x`), env, {
     fetchImpl,
     limiter: bigLimiter(),
   });
   assert.ok(routed instanceof Response);
-  assert.equal(routed!.status, 200);
+  assert.equal(routed!.status, 400);
+  assert.equal(((await routed!.json()) as { code: string }).code, "MCP_BAD_TARGET");
 
   const diag = await handleMcpProxy(new Request(`${WORKER}/api/mcp/_servers`), { ...env, MCP_SERVERS: JSON.stringify({ [SERVER_ID]: UPSTREAM }) });
   assert.equal(diag.status, 200);
-  assert.deepEqual(((await diag.json()) as any).servers, [SERVER_ID]);
+  // Audit 1708 §7-S2: an anonymous caller gets a count + origin, not the id list
+  // (the enumeration surface); `servers` requires an explicit same-origin Origin.
+  const diagBody = (await diag.json()) as { serverCount: number; origin: string; servers?: string[] };
+  assert.equal(diagBody.serverCount, 1);
+  assert.equal(diagBody.origin, "env");
+  assert.equal(diagBody.servers, undefined);
 
   assert.equal(extractMcpServerId(`${WORKER}/api/mcp/${SERVER_ID}`), SERVER_ID);
   assert.equal(extractMcpServerId(`${WORKER}/api/mcp?server=GitHub`), "github");

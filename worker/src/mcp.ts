@@ -17,18 +17,26 @@
  *   POST   /api/mcp/<serverId>        proxy one Streamable-HTTP request
  *   GET    /api/mcp/<serverId>        server -> client SSE stream (passthrough)
  *   DELETE /api/mcp/<serverId>        terminate an MCP session (passthrough)
- *   GET    /api/mcp/_servers          diagnostic: allowlisted ids + origin
- *   *      /api/mcp?server=<id>       id may come from the query too
+ *   GET    /api/mcp/_servers          diagnostic: server count + origin (ids only same-origin)
+ *   *      /api/mcp?server=<id>       id may come from the query **only on the bare
+ *                                    `/api/mcp` path** (audit 1708 §7-S3)
  *
  * Everything not on the allowlist returns 403 with code
  * `MCP_SERVER_NOT_ALLOWED`; a target that is not https / is a private address
  * returns 403 `MCP_SSRF_BLOCKED`; a redirect returns 502 (never followed).
+ *
+ * Cross-origin policy (audit 1708 / `oa-cors-servers-audit-20261202` §7-S1+S2):
+ * no `access-control-allow-origin` is emitted unless `MCP_PROXY_ORIGIN` names the
+ * caller's origin (comma-separated list; `*` = escape hatch), and a request
+ * whose `Origin` is not same-origin/allowlisted is refused here with 403
+ * `CROSS_ORIGIN_DENIED` **before** any config load or upstream fetch.
  */
 
 import { blockedHostReason, type KvLike } from "./allowlist.ts";
 import {
   ResponseTooLargeError,
   SessionRateLimiter,
+  type RateDecision,
   readBodyWithLimit,
   sessionKey,
 } from "./ratelimit.ts";
@@ -61,7 +69,12 @@ export interface McpProxyEnv {
   MCP_SERVERS_KV?: KvLike;
   /** Existing logging D1 (logs table). Optional; failures are swallowed. */
   DB?: D1DatabaseLike;
-  /** CORS origin for the app; defaults to "*" (no credentials are used). */
+  /**
+   * Comma-separated allowlist of origins allowed to read this gateway's
+   * responses. Unset/empty ⇒ same-origin only (no `access-control-allow-origin`
+   * is emitted; the app page is same-origin and needs none). `*` is kept as the
+   * emergency escape hatch and restores the old wide-open behaviour.
+   */
   MCP_PROXY_ORIGIN?: string;
   /** Upstream timeout in ms; defaults to 30000 (MCP tools can be slow). */
   MCP_PROXY_TIMEOUT_MS?: string;
@@ -159,9 +172,92 @@ function json(body: unknown, status: number, headers: Record<string, string> = {
   });
 }
 
-function cors(env: McpProxyEnv): Record<string, string> {
-  return {
-    "access-control-allow-origin": env.MCP_PROXY_ORIGIN || "*",
+/** Canonical origin (`scheme://host[:port]`) or null when the value is unusable. */
+function normalizeOrigin(raw: string): string | null {
+  const value = raw.trim().replace(/\/+$/, "");
+  if (!value) return null;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+interface CorsPolicy {
+  /** `MCP_PROXY_ORIGIN` contained `*`: every origin may read and call (escape hatch). */
+  wildcard: boolean;
+  /** Explicitly allowlisted origins (normalised). */
+  origins: string[];
+}
+
+/** Parse `MCP_PROXY_ORIGIN` (comma-separated). Unparseable entries are dropped ⇒ fail closed. */
+export function mcpCorsPolicy(env: McpProxyEnv): CorsPolicy {
+  const policy: CorsPolicy = { wildcard: false, origins: [] };
+  for (const part of (env.MCP_PROXY_ORIGIN ?? "").split(",")) {
+    const value = part.trim();
+    if (!value) continue;
+    if (value === "*") {
+      policy.wildcard = true;
+      continue;
+    }
+    const origin = normalizeOrigin(value);
+    if (origin && !policy.origins.includes(origin)) policy.origins.push(origin);
+  }
+  return policy;
+}
+
+/**
+ * The request's `Origin` header, normalised.
+ * `undefined` = header absent (non-browser / same-origin navigation, allowed);
+ * `null` = present but unusable (e.g. `Origin: null` from a sandboxed frame) ⇒ deny.
+ */
+function requestOrigin(request: Request): string | null | undefined {
+  const raw = request.headers.get("origin");
+  if (raw === null) return undefined;
+  return normalizeOrigin(raw);
+}
+
+/**
+ * Server-side cross-origin gate (mirrors `sameOrigin()` in `src/index.js`).
+ * Runs before the allowlist load and before any upstream `fetch`, so a foreign
+ * origin costs the upstream nothing.
+ */
+export function isCrossOriginAllowed(request: Request, env: McpProxyEnv): boolean {
+  const policy = mcpCorsPolicy(env);
+  if (policy.wildcard) return true;
+  const origin = requestOrigin(request);
+  if (origin === undefined) return true;
+  if (origin === null) return false;
+  if (origin === new URL(request.url).origin) return true;
+  return policy.origins.includes(origin);
+}
+
+/**
+ * ACAO value to echo for this request, or null when the response must carry none.
+ * Same-origin callers get no ACAO (they do not need CORS at all); this is the
+ * default and the reason `MCP_PROXY_ORIGIN` may stay unset.
+ */
+function allowOriginHeader(request: Request, env: McpProxyEnv): string | null {
+  const policy = mcpCorsPolicy(env);
+  if (policy.wildcard) return "*";
+  const origin = requestOrigin(request);
+  if (!origin) return null;
+  if (origin === new URL(request.url).origin) return null;
+  return policy.origins.includes(origin) ? origin : null;
+}
+
+/**
+ * Positive same-origin evidence for the diagnostic endpoint: the caller sent an
+ * `Origin` header that equals this Worker's origin. A missing header is *not*
+ * evidence (curl, server-side callers, and any `no-cors` request fail it).
+ */
+function isExplicitlySameOrigin(request: Request): boolean {
+  const origin = requestOrigin(request);
+  return typeof origin === "string" && origin === new URL(request.url).origin;
+}
+
+function cors(env: McpProxyEnv, request: Request): Record<string, string> {
+  const headers: Record<string, string> = {
     "access-control-allow-methods": "POST, GET, DELETE, OPTIONS",
     "access-control-allow-headers":
       "content-type, accept, authorization, mcp-session-id, mcp-protocol-version, last-event-id, x-oa-session, x-trace-id",
@@ -170,6 +266,12 @@ function cors(env: McpProxyEnv): Record<string, string> {
     "access-control-max-age": "86400",
     vary: "origin",
   };
+  // Deliberately no `access-control-allow-credentials`: this gateway has no
+  // credentials mode (it never reads or forwards cookies), and it must never
+  // start advertising one.
+  const allowOrigin = allowOriginHeader(request, env);
+  if (allowOrigin) headers["access-control-allow-origin"] = allowOrigin;
+  return headers;
 }
 
 /** Constant-time string compare (mirrors `src/log-api.js:timingSafeEqual`). */
@@ -405,16 +507,34 @@ export async function loadMcpServers(source: {
 }
 
 /** Extract the server id from `/api/mcp/<id>` or `/api/mcp?server=<id>`. */
+/**
+ * Extract the server id from `/api/mcp/<id>`, or — **only** when the pathname is
+ * exactly `/api/mcp` — from `?server=<id>`.
+ *
+ * Audit 1708 §7-S3 (F4): the query used to win over the path segment and extra
+ * path segments were silently truncated, so `/api/mcp/<anything>?server=<id>`
+ * reached the same handler as `/api/mcp/<id>`. That does not bypass the
+ * allowlist, but it defeats any future policy keyed on the path. Now:
+ *   - bare `/api/mcp`      ⇒ id comes from `?server=` (legal form kept);
+ *   - `/api/mcp/<id>`      ⇒ id comes from the path, the query is ignored;
+ *   - extra segments       ⇒ `400 MCP_BAD_TARGET` (behaviour change, §7-S3).
+ */
 export function extractMcpServerId(requestUrl: string): string {
   const url = new URL(requestUrl);
-  const fromQuery = url.searchParams.get("server");
-  if (fromQuery) return cleanServerId(fromQuery);
   if (!url.pathname.startsWith(MCP_ROUTE)) {
     throw new McpTargetError(`非 MCP 路径: ${url.pathname}`);
   }
   const rest = url.pathname.slice(MCP_ROUTE.length).replace(/^\/+/, "");
-  if (!rest) throw new McpTargetError("缺少 server id：使用 /api/mcp/<id> 或 ?server=<id>");
-  return cleanServerId(safeDecode(rest.split("/")[0]));
+  if (url.pathname === MCP_ROUTE) {
+    const fromQuery = url.searchParams.get("server");
+    if (fromQuery) return cleanServerId(fromQuery);
+    throw new McpTargetError("缺少 server id：使用 /api/mcp/<id> 或 ?server=<id>");
+  }
+  if (!rest) throw new McpTargetError("缺少 server id：使用 /api/mcp/<id>");
+  if (rest.includes("/")) {
+    throw new McpTargetError(`MCP 路径只允许一个 id 段：/api/mcp/<id>（收到 ${url.pathname}）`);
+  }
+  return cleanServerId(safeDecode(rest));
 }
 
 /** Validate an allowlisted target URL. The id→url map is trusted config, so SSRF is the guard. */
@@ -504,6 +624,16 @@ function resolveLimiter(deps: McpProxyDeps): SessionRateLimiter {
   return deps.limiter ?? sharedLimiter;
 }
 
+/** Shared 429 body/headers for every rate-limited entry point (audit 1708 §7-S4). */
+function rateLimited(decision: RateDecision, corsHeaders: Record<string, string>, extra: Record<string, string> = {}): Response {
+  const retryAfter = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+  return json(
+    { code: "RATE_LIMITED", error: `会话限流：请 ${retryAfter}s 后重试` },
+    429,
+    { ...corsHeaders, "retry-after": String(retryAfter), ...extra },
+  );
+}
+
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
   const value = Number(raw);
   if (!Number.isFinite(value)) return fallback;
@@ -516,7 +646,7 @@ export async function handleMcpProxy(
   deps: McpProxyDeps = {},
 ): Promise<Response> {
   const started = (deps.now ?? Date.now)();
-  const corsHeaders = cors(env);
+  const corsHeaders = cors(env, request);
   const traceId =
     request.headers.get("x-trace-id") ||
     (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `trace-${started}`);
@@ -526,11 +656,33 @@ export async function handleMcpProxy(
     return new Response(null, { status: 204, headers: corsHeaders });
   }
 
+  // Audit 1708 §7-S1: refuse foreign origins *server-side* and *before* any
+  // allowlist load / upstream call. Without this a cross-origin page could not
+  // read the response (no ACAO) but could still land a simple-request POST of
+  // its own (CSRF-style blind write).
+  if (!isCrossOriginAllowed(request, env)) {
+    return json(
+      { code: "CROSS_ORIGIN_DENIED", error: "拒绝跨源请求：Origin 不在 MCP_PROXY_ORIGIN 白名单内" },
+      403,
+      corsHeaders,
+    );
+  }
+
   // Model B: the browser exchanges its long-term credential for a short-lived,
   // least-privilege token (5 min, scope `mcp:call`, optional server binding).
   if (new URL(request.url).pathname === `${MCP_ROUTE}/_token`) {
     if (request.method.toUpperCase() !== "POST") {
       return json({ code: "METHOD_NOT_ALLOWED", error: "令牌签发只允许 POST" }, 405, corsHeaders);
+    }
+    // Audit 1708 §7-S4 / N6: `_token` used to sit in front of every limiter, so
+    // the long-term secret could be guessed at unbounded rate. Take the token
+    // *before* the credential comparison: a guessed bearer is throttled (429)
+    // instead of answered (401), and the auth challenge stays on the 429 so a
+    // legitimate client still learns which scheme to use.
+    const mintLimiter = resolveLimiter(deps);
+    const mintDecision = mintLimiter.take(sessionKey(request), 1, started);
+    if (!mintDecision.allowed) {
+      return rateLimited(mintDecision, corsHeaders, { "www-authenticate": 'Bearer realm="mcp-gateway"' });
     }
     const mintSecret = env.MCP_GATEWAY_TOKEN?.trim() ?? "";
     const mintMode = (env.MCP_AUTH_MODE ?? "open").trim().toLowerCase();
@@ -581,7 +733,28 @@ export async function handleMcpProxy(
   const { servers, origin } = await loadMcpServers({ kv: env.MCP_SERVERS_KV, env: env.MCP_SERVERS });
 
   if (url.pathname === `${MCP_ROUTE}/_servers`) {
-    return json({ servers: Object.keys(servers), origin }, 200, corsHeaders);
+    // Audit 1708 §7-S2: the method gate belongs in front of the body (it used to
+    // sit after it, so POST/DELETE on a read-only diagnostic answered 200).
+    if (request.method.toUpperCase() !== "GET") {
+      return json({ code: "METHOD_NOT_ALLOWED", error: "诊断端点只允许 GET" }, 405, corsHeaders);
+    }
+    // Audit 1708 §7-S4: the diagnostic used to be outside the limiter entirely,
+    // which made it a free enumeration/amplification probe. The 405 gate above
+    // stays first so S2's "POST ⇒ 405" contract cannot turn into a 429.
+    const diagLimiter = resolveLimiter(deps);
+    const diagDecision = diagLimiter.take(sessionKey(request), 1, started);
+    if (!diagDecision.allowed) return rateLimited(diagDecision, corsHeaders);
+    const ids = Object.keys(servers);
+    // §7-S2: only the app page (explicit same-origin Origin) sees the id list;
+    // anonymous/cross-origin callers get counts, which is enough to diagnose an
+    // empty allowlist without handing out the enumeration surface.
+    return json(
+      isExplicitlySameOrigin(request)
+        ? { serverCount: ids.length, origin, servers: ids }
+        : { serverCount: ids.length, origin },
+      200,
+      corsHeaders,
+    );
   }
 
   const method = request.method.toUpperCase();
@@ -602,7 +775,11 @@ export async function handleMcpProxy(
   if (!entry) {
     const allowed = Object.keys(servers);
     const response = json(
-      { code: "MCP_SERVER_NOT_ALLOWED", error: `拒绝 MCP server "${serverId}"：不在白名单内`, servers: allowed },
+      {
+        code: "MCP_SERVER_NOT_ALLOWED",
+        error: `拒绝 MCP server "${serverId}"：不在白名单内`,
+        serverCount: allowed.length,
+      },
       403,
       corsHeaders,
     );
@@ -677,12 +854,7 @@ export async function handleMcpProxy(
   const limiter = resolveLimiter(deps);
   const decision = limiter.take(session, 1, started);
   if (!decision.allowed) {
-    const retryAfter = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
-    return json(
-      { code: "RATE_LIMITED", error: `会话限流：请 ${retryAfter}s 后重试` },
-      429,
-      { ...corsHeaders, "retry-after": String(retryAfter) },
-    );
+    return rateLimited(decision, corsHeaders);
   }
 
   let bodyBytes = new Uint8Array(0);

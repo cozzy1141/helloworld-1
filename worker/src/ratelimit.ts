@@ -97,14 +97,42 @@ export class SessionRateLimiter {
 }
 
 /**
- * Stable-enough session key. Prefer the app-provided session header; fall back
- * to the platform IP hint. No PII is stored — this is only a bucket key.
+ * The platform client IP, used as the **first and only enforcement** level of the
+ * bucket key (audit 1708 §7-S4 / F5).
+ *
+ * `cf-connecting-ip` is written by the Cloudflare edge and cannot be forged
+ * there, so it always wins. `x-forwarded-for` only matters in local dev / tests
+ * (`wrangler dev` does not set the edge header); its first hop is the client.
+ * It is *not* authoritative — an attacker can set it — so it is consulted only
+ * when the edge header is missing, and a missing IP collapses every caller into
+ * one shared bucket rather than handing out a per-caller one.
+ */
+function clientIp(request: Request): string {
+  const raw = request.headers.get("cf-connecting-ip") ?? request.headers.get("x-forwarded-for") ?? "";
+  return raw.split(",")[0].trim().slice(0, 64);
+}
+
+/**
+ * Bucket key for rate limiting. **IP first, never the client-controlled header**
+ * (audit 1708 §7-S4): the app-provided `x-oa-session` used to *be* the key, so
+ * rotating it minted a fresh bucket and the limiter was decorative. It is now a
+ * second-level label inside the IP bucket — see `sessionLabel()` — which by
+ * construction cannot exceed (and can only ever be tightened below) the per-IP
+ * cap that §6.1 of the same audit asserts ("different session, same IP ⇒ one
+ * bucket"). No PII beyond the bucket key is kept; callers log the label.
  */
 export function sessionKey(request: Request): string {
+  const ip = clientIp(request);
+  return ip ? `ip:${ip}` : "ip:unknown";
+}
+
+/**
+ * Second-level label inside the IP bucket: the app-provided session header, for
+ * logs/audit only. Never used as a bucket key (that is what made F5 exploitable).
+ */
+export function sessionLabel(request: Request): string {
   const header = request.headers.get("x-oa-session") ?? request.headers.get("x-session-id");
-  if (header) return `s:${header.slice(0, 128)}`;
-  const ip = request.headers.get("cf-connecting-ip") ?? request.headers.get("x-forwarded-for") ?? "anon";
-  return `ip:${ip.split(",")[0].trim().slice(0, 64)}`;
+  return header ? header.slice(0, 128) : "";
 }
 
 /**
