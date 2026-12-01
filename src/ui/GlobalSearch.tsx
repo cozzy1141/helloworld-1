@@ -1,0 +1,251 @@
+/**
+ * Global search overlay (real local retrieval).
+ *
+ * This is the honest replacement for the deleted decorative overlay: every row
+ * comes from `searchDocuments()` over real `SessionStore` records + the live
+ * transcript, and Enter navigates to a session id that is guaranteed to resolve
+ * in the store (the caller resolves it; a missing record is a no-op, not a 404
+ * page).
+ *
+ * Interaction contract (also asserted in tests/global_search.test.ts):
+ *   Cmd/Ctrl+K  open (bound by the shell, not here)
+ *   Esc         close
+ *   ArrowUp/Down move the selection, wrapping
+ *   Enter       open the selected row
+ *   blank query => prompt, never "all results"; no match => explicit empty state
+ *
+ * Ownership: App shell (global search UI).
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from "react";
+
+import {
+  searchDocuments,
+  splitHighlight,
+  type SearchDocument,
+  type SearchHit,
+} from "../app/globalSearch.ts";
+
+export type SearchPhase = "idle" | "loading" | "done";
+
+export interface GlobalSearchProps {
+  open: boolean;
+  documents: readonly SearchDocument[];
+  /** Called with a real session id; the shell restores that session. */
+  onOpenSession: (sessionId: string) => void;
+  onClose: () => void;
+  /** Debounce before re-querying, so typing does not re-scan on every keystroke. */
+  debounceMs?: number;
+}
+
+export const SEARCH_DEBOUNCE_MS = 120;
+
+/**
+ * The shell's only global shortcut: Cmd/Ctrl+K opens search. Exported so the
+ * binding is testable on its own (the previous overlay shipped a shortcut that
+ * never fired). Extracted into a hook because the previous overlay bound it on
+ * a node that was never mounted.
+ */
+export function useGlobalSearchShortcut(onOpen: () => void): void {
+  const handler = useCallback(
+    (event: globalThis.KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        onOpen();
+      }
+    },
+    [onOpen],
+  );
+  useEffect(() => {
+    document.addEventListener("keydown", handler);
+    return () => document.removeEventListener("keydown", handler);
+  }, [handler]);
+}
+
+export function GlobalSearch({
+  open,
+  documents,
+  onOpenSession,
+  onClose,
+  debounceMs = SEARCH_DEBOUNCE_MS,
+}: GlobalSearchProps): ReactElement | null {
+  const [query, setQuery] = useState("");
+  const [active, setActive] = useState(0);
+  const [settledQuery, setSettledQuery] = useState("");
+  const [phase, setPhase] = useState<SearchPhase>("idle");
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  // Reset every time the overlay is (re)opened — a stale query would imply
+  // results the user never asked for.
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+      setActive(0);
+      setSettledQuery("");
+      setPhase("idle");
+      return;
+    }
+    inputRef.current?.focus();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (query === settledQuery) return;
+    if (!query.trim()) {
+      setSettledQuery("");
+      setPhase("idle");
+      return;
+    }
+    setPhase("loading");
+    const timer = setTimeout(() => {
+      setSettledQuery(query);
+      setPhase("done");
+    }, Math.max(0, debounceMs));
+    return () => clearTimeout(timer);
+  }, [open, query, settledQuery, debounceMs]);
+
+  const hits: SearchHit[] = useMemo(
+    () => (open && settledQuery.trim() ? searchDocuments(settledQuery, documents) : []),
+    [open, settledQuery, documents],
+  );
+
+  useEffect(() => {
+    setActive((current) => (hits.length === 0 ? 0 : Math.min(current, hits.length - 1)));
+  }, [hits.length]);
+
+  const close = useCallback(() => onClose(), [onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        close();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open, close]);
+
+  if (!open) return null;
+
+  const submit = (hit: SearchHit | undefined) => {
+    if (!hit) return;
+    onOpenSession(hit.sessionId);
+    close();
+  };
+
+  const onInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActive((current) => (hits.length === 0 ? 0 : (current + 1) % hits.length));
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActive((current) => (hits.length === 0 ? 0 : (current - 1 + hits.length) % hits.length));
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submit(hits[active]);
+    }
+  };
+
+  const showPrompt = phase === "idle" && !settledQuery.trim();
+  const showLoading = phase === "loading";
+  const showEmpty = !showPrompt && !showLoading && phase === "done" && hits.length === 0;
+
+  return (
+    <div
+      className="wb-gsearch-layer"
+      data-testid="global-search-layer"
+      role="dialog"
+      aria-modal="true"
+      aria-label="全局搜索"
+      data-phase={phase}
+    >
+      <button
+        type="button"
+        className="wb-gsearch-scrim"
+        data-testid="global-search-scrim"
+        aria-label="关闭搜索"
+        onClick={close}
+      />
+      <div className="wb-gsearch-panel" data-testid="global-search-panel">
+        <input
+          ref={inputRef}
+          className="wb-gsearch-input"
+          data-testid="global-search-input"
+          type="search"
+          role="combobox"
+          aria-expanded={hits.length > 0}
+          aria-controls="wb-gsearch-results"
+          aria-activedescendant={hits.length > 0 ? `wb-gsearch-hit-${active}` : undefined}
+          placeholder="搜索会话标题与消息内容…"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={onInputKeyDown}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        {showPrompt ? (
+          <p className="wb-gsearch-hint" data-testid="global-search-prompt">
+            输入关键词后搜索本机会话的标题与消息内容。
+          </p>
+        ) : null}
+        {showLoading ? (
+          <p className="wb-gsearch-hint" data-testid="global-search-loading" aria-busy="true">
+            搜索中…
+          </p>
+        ) : null}
+        {showEmpty ? (
+          <p className="wb-gsearch-hint" data-testid="global-search-empty">
+            无匹配：本机会话里没有包含“{settledQuery.trim()}”的标题或消息。
+          </p>
+        ) : null}
+        <ul className="wb-gsearch-results" data-testid="global-search-results" id="wb-gsearch-results" role="listbox">
+          {hits.map((hit, index) => {
+            const parts = splitHighlight(hit);
+            return (
+              <li key={`${hit.sessionId}-${hit.field}`} role="none">
+                <button
+                  type="button"
+                  id={`wb-gsearch-hit-${index}`}
+                  role="option"
+                  aria-selected={index === active}
+                  className="wb-gsearch-item"
+                  data-testid="global-search-hit"
+                  data-active={index === active}
+                  data-field={hit.field}
+                  data-session-id={hit.sessionId}
+                  onClick={() => submit(hit)}
+                  onMouseEnter={() => setActive(index)}
+                >
+                  <span className="wb-gsearch-title">{hit.title}</span>
+                  {hit.snippet ? (
+                    <span className="wb-gsearch-snippet" data-testid="global-search-snippet">
+                      {parts.before}
+                      {parts.match ? <mark>{parts.match}</mark> : null}
+                      {parts.after}
+                    </span>
+                  ) : null}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+        <div className="wb-gsearch-foot">
+          <span>
+            <kbd>↑</kbd>
+            <kbd>↓</kbd> 选择 · <kbd>Enter</kbd> 打开 · <kbd>Esc</kbd> 关闭
+          </span>
+          <span data-testid="global-search-count">{hits.length} 条</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default GlobalSearch;

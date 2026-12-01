@@ -17,7 +17,7 @@
  * Ownership: App shell (Wave 3).
  */
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
@@ -53,6 +53,7 @@ import { Composer } from "../ui/Composer.tsx";
 import { CronPanel } from "../ui/CronPanel.tsx";
 import { DiffPreview, type FileChange } from "../ui/DiffPreview.tsx";
 import { McpToolsPanel } from "../ui/McpToolsPanel.tsx";
+import { GlobalSearch, useGlobalSearchShortcut } from "../ui/GlobalSearch.tsx";
 import { SessionTree } from "../ui/SessionTree.tsx";
 import { TaskPanel } from "../ui/TaskPanel.tsx";
 import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx";
@@ -62,6 +63,7 @@ import type { VFS } from "../contracts/vfs.ts";
 import type { McpToolSource } from "../tools/mcpTools.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
 import { SessionStore, formatRelativeTime, titleFromPrompt, type SessionSummary } from "./sessionStore.ts";
+import { buildSearchDocuments, type SearchDocument } from "./globalSearch.ts";
 
 export interface Wave3AppOptions {
   systemPrompt?: string;
@@ -648,6 +650,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  // Cmd/Ctrl+K is the only global shortcut; it opens the real search overlay.
+  // Escape / arrows / Enter are handled inside GlobalSearch itself.
+  const openSearch = useCallback(() => setSearchOpen(true), []);
+  useGlobalSearchShortcut(openSearch);
 
   // Close transient popovers on Escape / outside click — a menu that stays open
   // after the mouse leaves is one of the "dead control" smells from the audit.
@@ -687,6 +695,24 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       .join("");
   };
   const messages = manager.entries.filter((entry) => entry.type === "message");
+
+  // Real corpus for global search: SessionStore snapshots (titles + JSONL message
+  // text) plus the live transcript of the active session. Nothing is invented;
+  // when the store is empty the corpus is empty and search renders an empty state.
+  const searchDocs = useMemo<SearchDocument[]>(() => {
+    const liveBody = messages
+      .map((entry) => messageText(entry.message.content))
+      .filter((text) => text.trim().length > 0)
+      .join("\n");
+    const liveTitle = sessions.find((session) => session.id === activeSessionId)?.title;
+    return buildSearchDocuments(sessionStore.all(), {
+      sessionId: activeSessionId,
+      title: liveTitle ?? titleFromPrompt(liveBody),
+      updatedAt: Date.now(),
+      body: liveBody,
+    });
+    // sessionRev bumps on every append, so the memo follows the live transcript.
+  }, [manager, sessionRev, sessions, activeSessionId, sessionStore]);
 
   const focusComposer = () => {
     setDrawerOpen(false);
@@ -818,6 +844,16 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               <span className="wb-chat-subtitle" data-testid="active-session-id">会话 {activeSessionId.slice(0, 8)}</span>
             </div>
             <div className="wb-chat-actions">
+              <button
+                type="button"
+                className="wb-icon-btn"
+                data-testid="global-search-open"
+                aria-label="全局搜索（⌘K）"
+                title="全局搜索（⌘K）"
+                onClick={() => setSearchOpen(true)}
+              >
+                ⌕
+              </button>
               <button type="button" className="wb-icon-btn wb-mobile-menu" data-testid="mobile-hamburger" aria-label="打开侧边栏" onClick={() => setDrawerOpen(true)}>☰</button>
               <button type="button" className="wb-icon-btn" data-testid="right-toggle" aria-label="打开右侧面板" onClick={() => setRightOpen(true)}>▤</button>
             </div>
@@ -1102,6 +1138,17 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         </div>
       </aside>
 
+      {/* Real global search: Cmd/Ctrl+K or the header entry opens it. It only ever
+          lists sessions that exist in SessionStore / the live transcript. */}
+      <GlobalSearch
+        open={searchOpen}
+        documents={searchDocs}
+        onOpenSession={(id) => {
+          if (id !== activeSessionId) openRecentSession(id);
+        }}
+        onClose={() => setSearchOpen(false)}
+      />
+
     </div>
   );
 }
@@ -1358,6 +1405,50 @@ const WORKBUDDY_CSS = `
   }
   .wb-right-actions [data-testid="right-fullscreen"] { display: none; }
   .wb-right-scroll { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
+}
+
+/* ---- global search (real local retrieval) ---- */
+.wb-gsearch-layer {
+  position: fixed; inset: 0; z-index: 100;
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: 12vh 16px 16px;
+}
+.wb-gsearch-scrim {
+  position: absolute; inset: 0; border: 0;
+  background: rgba(17, 24, 39, .38);
+}
+.wb-gsearch-panel {
+  position: relative; z-index: 1; width: 100%; max-width: 620px;
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px; border-radius: 14px; background: #fff;
+  border: 1px solid #E5E7EB; box-shadow: 0 18px 48px rgba(15, 23, 42, .22);
+}
+.wb-gsearch-input {
+  width: 100%; font: inherit; padding: 10px 12px;
+  border: 1px solid #D8DCE1; border-radius: 10px; outline: none; color: inherit;
+}
+.wb-gsearch-input:focus { border-color: #9CA3AF; box-shadow: 0 0 0 3px rgba(156, 163, 175, .18); }
+.wb-gsearch-hint { margin: 2px 4px; font-size: 13px; color: #6B7280; }
+.wb-gsearch-results { list-style: none; margin: 0; padding: 0; max-height: 46vh; overflow-y: auto; }
+.wb-gsearch-item {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left;
+  padding: 8px 10px; border: 0; border-radius: 9px; background: transparent;
+}
+.wb-gsearch-item[data-active="true"] { background: #F3F4F6; }
+.wb-gsearch-title { font-weight: 600; font-size: 14px; }
+.wb-gsearch-snippet { font-size: 12.5px; color: #4B5563; overflow-wrap: anywhere; }
+.wb-gsearch-snippet mark { background: #FDE68A; color: inherit; border-radius: 3px; padding: 0 1px; }
+.wb-gsearch-foot {
+  display: flex; justify-content: space-between; gap: 8px;
+  font-size: 11.5px; color: #9CA3AF; border-top: 1px solid #F0F1F3; padding-top: 6px;
+}
+.wb-gsearch-foot kbd {
+  font: inherit; font-size: 11px; padding: 0 4px; margin-right: 2px;
+  border: 1px solid #E5E7EB; border-bottom-width: 2px; border-radius: 4px; background: #FAFAFA;
+}
+@media (max-width: 640px) {
+  .wb-gsearch-layer { padding: 8vh 10px 10px; }
+  .wb-gsearch-results { max-height: 56vh; }
 }
 `;
 
