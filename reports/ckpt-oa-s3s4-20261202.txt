@@ -1,0 +1,8 @@
+# OA S3+S4 开工自证检查点（ckpt）
+
+- lane: oa-s3s4-impl-20261202
+- base: 4a17afbf (oa-cors-servers-fix-20261202)
+- 克隆: /work/one-agent/s3s4-impl-20261202（depth1 + filter=tree:0 + no-checkout + single-branch）
+- 范围: ?server= 覆盖收窄（S3） + x-oa-session 限流键（S4）
+- 纪律: 分支-only，不合并 main、不部署、不改 public/**
+- 状态: 开工，正在钉规格（1725 §S3/S4 + 1734 R-1~R-9 + 1726 范围外段）
