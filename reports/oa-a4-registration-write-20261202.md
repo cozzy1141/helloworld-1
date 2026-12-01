@@ -413,7 +413,15 @@ push: * [new branch] oa-a4-registration-write-20261202 -> oa-a4-registration-wri
 - 开工自证 commit：`9450b69`
 - **diff 面 commit（src + tests + runners）**：`acf1bd3`
 - **报告 commit（本文件）**：本条 commit；其 sha 不可自指写入本文件，权威值为 **push 后 `git ls-remote` 的 `refs/heads/oa-a4-registration-write-20261202`**，已核对并记录在推送输出中
-- 未合 main 证明：`git branch --contains <diff sha>` 仅含本分支；`origin/main` 仍为 `73194537`
+- 未合 main 证明：`origin/main` 仍为 `73194537`（push 后 `git ls-remote` 实测，与基点逐字相同）
+- **push 后 `git ls-remote` 实测（原文）**：
+
+```
+73194537125cfc233cc4cf1e79cb848a0162e402	refs/heads/main
+33c22740a30a72a5cc7c4172a81b88db23f71b26	refs/heads/oa-a4-registration-write-20261202
+```
+
+  即**本报告 commit = `33c22740a30a72a5cc7c4172a81b88db23f71b26`**（分支头；此后若仅有报告性收尾 commit，以 `git ls-remote` 为准）。
 
 ### §6.4 为何本 lane 判 DONE（而不是 PARTIAL）
 
