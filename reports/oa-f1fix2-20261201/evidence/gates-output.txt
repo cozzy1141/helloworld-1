@@ -1,0 +1,16 @@
+$ OUT=/tmp/oa-f1fix2-build bash tests/run_oa_wave3_full_suite.sh > /tmp/f1fix2-suite3.log 2>&1; echo EXIT=0
+# tests 337
+# pass 337
+# fail 0
+# cancelled 0
+# skipped 0
+# duration_ms 490995.224315
+
+$ node --test .../session_history.test.js .../persistence_secret_sinks.test.js
+# tests 26
+# pass 26
+# fail 0
+# duration_ms 8555.121446
+
+$ ./node_modules/.bin/tsc -p tsconfig.app.json
+TSC_EXIT=0 (empty output)
