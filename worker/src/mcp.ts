@@ -528,7 +528,7 @@ export async function handleMcpProxy(
 
   // Model B: the browser exchanges its long-term credential for a short-lived,
   // least-privilege token (5 min, scope `mcp:call`, optional server binding).
-  if (url.pathname === `${MCP_ROUTE}/_token`) {
+  if (new URL(request.url).pathname === `${MCP_ROUTE}/_token`) {
     if (request.method.toUpperCase() !== "POST") {
       return json({ code: "METHOD_NOT_ALLOWED", error: "令牌签发只允许 POST" }, 405, corsHeaders);
     }
