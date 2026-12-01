@@ -91,7 +91,10 @@ test("S3-1 extractMcpServerId keeps the legal query form (and normalises it)", (
 });
 
 test("S3-2 extractMcpServerId: query must not override a path id", () => {
-  assert.throws(() => extractMcpServerId(`${WORKER}/api/mcp/other?server=${SERVER_ID}`), /路径|server id/);
+  // §7-S3: the query is read *only* when pathname === MCP_ROUTE, so a path id
+  // wins. `/api/mcp/other?server=github` addresses `other`, never `github`.
+  assert.equal(extractMcpServerId(`${WORKER}/api/mcp/other?server=github`), "other");
+  assert.notEqual(extractMcpServerId(`${WORKER}/api/mcp/other?server=github`), "github");
 });
 
 test("S3-3 extractMcpServerId: extra path segments are refused", () => {
@@ -100,10 +103,12 @@ test("S3-3 extractMcpServerId: extra path segments are refused", () => {
   assert.throws(() => extractMcpServerId(`${WORKER}/api/mcp/`));
 });
 
-test("S3-4 POST /api/mcp/x?server=filesystem ⇒ 400 MCP_BAD_TARGET, zero upstream calls", async () => {
+test("S3-4 POST /api/mcp/typed-id?server=filesystem ⇒ path id wins (403, not proxied)", async () => {
   const { response, calls, body } = await call({ path: `/api/mcp/typed-id?server=${SERVER_ID}` });
-  assert.equal(response.status, 400);
-  assert.equal(body.code, "MCP_BAD_TARGET");
+  // Not in the allowlist ⇒ the query did NOT redirect the call to `filesystem`.
+  assert.equal(response.status, 403);
+  assert.equal(body.code, "MCP_SERVER_NOT_ALLOWED");
+  assert.ok(String(body.error).includes("typed-id"), "the path id is the one that was resolved");
   assert.equal(calls.length, 0);
 });
 

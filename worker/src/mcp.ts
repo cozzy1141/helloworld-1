@@ -18,7 +18,8 @@
  *   GET    /api/mcp/<serverId>        server -> client SSE stream (passthrough)
  *   DELETE /api/mcp/<serverId>        terminate an MCP session (passthrough)
  *   GET    /api/mcp/_servers          diagnostic: server count + origin (ids only same-origin)
- *   *      /api/mcp?server=<id>       id may come from the query too
+ *   *      /api/mcp?server=<id>       id may come from the query **only on the bare
+ *                                    `/api/mcp` path** (audit 1708 §7-S3)
  *
  * Everything not on the allowlist returns 403 with code
  * `MCP_SERVER_NOT_ALLOWED`; a target that is not https / is a private address
@@ -35,6 +36,7 @@ import { blockedHostReason, type KvLike } from "./allowlist.ts";
 import {
   ResponseTooLargeError,
   SessionRateLimiter,
+  type RateDecision,
   readBodyWithLimit,
   sessionKey,
 } from "./ratelimit.ts";
@@ -505,16 +507,34 @@ export async function loadMcpServers(source: {
 }
 
 /** Extract the server id from `/api/mcp/<id>` or `/api/mcp?server=<id>`. */
+/**
+ * Extract the server id from `/api/mcp/<id>`, or — **only** when the pathname is
+ * exactly `/api/mcp` — from `?server=<id>`.
+ *
+ * Audit 1708 §7-S3 (F4): the query used to win over the path segment and extra
+ * path segments were silently truncated, so `/api/mcp/<anything>?server=<id>`
+ * reached the same handler as `/api/mcp/<id>`. That does not bypass the
+ * allowlist, but it defeats any future policy keyed on the path. Now:
+ *   - bare `/api/mcp`      ⇒ id comes from `?server=` (legal form kept);
+ *   - `/api/mcp/<id>`      ⇒ id comes from the path, the query is ignored;
+ *   - extra segments       ⇒ `400 MCP_BAD_TARGET` (behaviour change, §7-S3).
+ */
 export function extractMcpServerId(requestUrl: string): string {
   const url = new URL(requestUrl);
-  const fromQuery = url.searchParams.get("server");
-  if (fromQuery) return cleanServerId(fromQuery);
   if (!url.pathname.startsWith(MCP_ROUTE)) {
     throw new McpTargetError(`非 MCP 路径: ${url.pathname}`);
   }
   const rest = url.pathname.slice(MCP_ROUTE.length).replace(/^\/+/, "");
-  if (!rest) throw new McpTargetError("缺少 server id：使用 /api/mcp/<id> 或 ?server=<id>");
-  return cleanServerId(safeDecode(rest.split("/")[0]));
+  if (url.pathname === MCP_ROUTE) {
+    const fromQuery = url.searchParams.get("server");
+    if (fromQuery) return cleanServerId(fromQuery);
+    throw new McpTargetError("缺少 server id：使用 /api/mcp/<id> 或 ?server=<id>");
+  }
+  if (!rest) throw new McpTargetError("缺少 server id：使用 /api/mcp/<id>");
+  if (rest.includes("/")) {
+    throw new McpTargetError(`MCP 路径只允许一个 id 段：/api/mcp/<id>（收到 ${url.pathname}）`);
+  }
+  return cleanServerId(safeDecode(rest));
 }
 
 /** Validate an allowlisted target URL. The id→url map is trusted config, so SSRF is the guard. */
@@ -604,6 +624,16 @@ function resolveLimiter(deps: McpProxyDeps): SessionRateLimiter {
   return deps.limiter ?? sharedLimiter;
 }
 
+/** Shared 429 body/headers for every rate-limited entry point (audit 1708 §7-S4). */
+function rateLimited(decision: RateDecision, corsHeaders: Record<string, string>, extra: Record<string, string> = {}): Response {
+  const retryAfter = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+  return json(
+    { code: "RATE_LIMITED", error: `会话限流：请 ${retryAfter}s 后重试` },
+    429,
+    { ...corsHeaders, "retry-after": String(retryAfter), ...extra },
+  );
+}
+
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
   const value = Number(raw);
   if (!Number.isFinite(value)) return fallback;
@@ -643,6 +673,16 @@ export async function handleMcpProxy(
   if (new URL(request.url).pathname === `${MCP_ROUTE}/_token`) {
     if (request.method.toUpperCase() !== "POST") {
       return json({ code: "METHOD_NOT_ALLOWED", error: "令牌签发只允许 POST" }, 405, corsHeaders);
+    }
+    // Audit 1708 §7-S4 / N6: `_token` used to sit in front of every limiter, so
+    // the long-term secret could be guessed at unbounded rate. Take the token
+    // *before* the credential comparison: a guessed bearer is throttled (429)
+    // instead of answered (401), and the auth challenge stays on the 429 so a
+    // legitimate client still learns which scheme to use.
+    const mintLimiter = resolveLimiter(deps);
+    const mintDecision = mintLimiter.take(sessionKey(request), 1, started);
+    if (!mintDecision.allowed) {
+      return rateLimited(mintDecision, corsHeaders, { "www-authenticate": 'Bearer realm="mcp-gateway"' });
     }
     const mintSecret = env.MCP_GATEWAY_TOKEN?.trim() ?? "";
     const mintMode = (env.MCP_AUTH_MODE ?? "open").trim().toLowerCase();
@@ -698,6 +738,12 @@ export async function handleMcpProxy(
     if (request.method.toUpperCase() !== "GET") {
       return json({ code: "METHOD_NOT_ALLOWED", error: "诊断端点只允许 GET" }, 405, corsHeaders);
     }
+    // Audit 1708 §7-S4: the diagnostic used to be outside the limiter entirely,
+    // which made it a free enumeration/amplification probe. The 405 gate above
+    // stays first so S2's "POST ⇒ 405" contract cannot turn into a 429.
+    const diagLimiter = resolveLimiter(deps);
+    const diagDecision = diagLimiter.take(sessionKey(request), 1, started);
+    if (!diagDecision.allowed) return rateLimited(diagDecision, corsHeaders);
     const ids = Object.keys(servers);
     // §7-S2: only the app page (explicit same-origin Origin) sees the id list;
     // anonymous/cross-origin callers get counts, which is enough to diagnose an
@@ -808,12 +854,7 @@ export async function handleMcpProxy(
   const limiter = resolveLimiter(deps);
   const decision = limiter.take(session, 1, started);
   if (!decision.allowed) {
-    const retryAfter = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
-    return json(
-      { code: "RATE_LIMITED", error: `会话限流：请 ${retryAfter}s 后重试` },
-      429,
-      { ...corsHeaders, "retry-after": String(retryAfter) },
-    );
+    return rateLimited(decision, corsHeaders);
   }
 
   let bodyBytes = new Uint8Array(0);
