@@ -301,10 +301,10 @@ func TestWaitForTargetsNoWait(t *testing.T) {
 	isolateColabState(t)
 	f := &acpFlags{waitMax: 0}
 	targets := []preflight.Target{{Backend: client.Backend{Name: "agent"}, Reason: "ok"}}
-	if _, got, rej := waitForTargets(nil, context.Background(), f, preflight.Options{}, "pi", 200, "t", targets, ""); len(got) != 1 || rej != "" {
+	if _, got, rej := waitForTargets(nil, context.Background(), f, preflight.Options{}, "pi", 200, "t", targets, "", 0); len(got) != 1 || rej != "" {
 		t.Fatalf("已有目标时应原样返回: %v %q", got, rej)
 	}
-	if started, got, _ := waitForTargets(nil, context.Background(), f, preflight.Options{}, "pi", 200, "t", nil, "none"); !started.IsZero() || len(got) != 0 {
+	if started, got, _ := waitForTargets(nil, context.Background(), f, preflight.Options{}, "pi", 200, "t", nil, "none", 0); !started.IsZero() || len(got) != 0 {
 		t.Fatalf("wait=0 时不应排队: started=%v got=%v", started, got)
 	}
 }
@@ -328,7 +328,7 @@ func TestWaitForTargetsQueuesAndLeaves(t *testing.T) {
 		t.Fatalf("targets=%v rejected=%q", targets, rejected)
 	}
 	f := &acpFlags{backend: "colab", waitMax: time.Millisecond, queuePriority: 1}
-	started, got, rej := waitForTargets(rt, context.Background(), f, opts, "pi", 200, "t-q", targets, rejected)
+	started, got, rej := waitForTargets(rt, context.Background(), f, opts, "pi", 200, "t-q", targets, rejected, f.waitMax)
 	if started.IsZero() {
 		t.Fatal("排过队应返回非零 queueStarted")
 	}
@@ -690,6 +690,9 @@ func TestRunAcpNoTargets(t *testing.T) {
 	isolateColabState(t)
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
+	// 连接期默认排队 10 分钟（ROOTFIX-L3）；这条用例要的是「等不到就失败」
+	// 的旧路径，所以把默认等待关掉。
+	t.Setenv("BRIDGE_DISPATCH_WAIT", "0")
 	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "down", http.StatusServiceUnavailable)
 	}))

@@ -52,6 +52,7 @@ import (
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
+	"github.com/stickland1101/bridge/internal/sessionlog"
 	"github.com/stickland1101/bridge/internal/tasklog"
 	"github.com/stickland1101/bridge/internal/taskqueue"
 )
@@ -666,6 +667,75 @@ func extractDispatchMarker(text string) (id, token string) {
 
 // parseSessionPrompt 从一行原始 ACP JSON 里提取 session/prompt 的文本
 // （全部 text 块拼接）。不是 session/prompt 时返回 false。
+// noteSessionID 记住 ACP sessionId 并启动持续同步（幂等）。
+//
+// sessionId 有两个来源：codeg 的 session/prompt（params.sessionId），以及
+// adapter 对 session/new 的应答（result.sessionId）。后者先到，所以新会话
+// 不必等首个 prompt 就开始同步 transcript。
+func (r *acpRunner) noteSessionID(sid string) {
+	if sid == "" {
+		return
+	}
+	r.dispatchMu.Lock()
+	first := r.dispatchExternalID == ""
+	if first {
+		r.dispatchExternalID = sid
+	}
+	agent := ""
+	if r.cfg != nil {
+		agent = r.cfg.agent
+	}
+	r.dispatchMu.Unlock()
+	if r.sesslog != nil {
+		r.sesslog.SetSID(sid)
+	}
+	if sched.Class(agent) == "pi" {
+		r.startSessionSync(sid)
+	}
+}
+
+// parseResultSessionID 从 adapter 应答里取 result.sessionId（session/new 的
+// 应答就是它）。不是新会话应答时返回 ""。
+func parseResultSessionID(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !bytes.Contains(trimmed, []byte("sessionId")) {
+		return ""
+	}
+	var msg struct {
+		Method string `json:"method"`
+		Result *struct {
+			SessionID string `json:"sessionId"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(trimmed, &msg); err != nil || msg.Result == nil || msg.Method != "" {
+		return ""
+	}
+	return strings.TrimSpace(msg.Result.SessionID)
+}
+
+// parseSessionSID 从 codeg 发来的请求行里取 sessionId（session/prompt、
+// session/load、session/cancel 都带）。不是这些方法时返回 ""。
+func parseSessionSID(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !bytes.Contains(trimmed, []byte("sessionId")) {
+		return ""
+	}
+	var msg struct {
+		Method string `json:"method"`
+		Params *struct {
+			SessionID string `json:"sessionId"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(trimmed, &msg); err != nil || msg.Params == nil {
+		return ""
+	}
+	switch msg.Method {
+	case "session/prompt", "session/load", "session/cancel", "session/set_mode", "session/set_model":
+		return strings.TrimSpace(msg.Params.SessionID)
+	}
+	return ""
+}
+
 func parseSessionPrompt(raw []byte) (string, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -1152,6 +1222,7 @@ type acpFlags struct {
 	verbose         bool
 	fallback        bool
 	waitMax         time.Duration
+	waitSet         bool // -wait 是否被显式指定（未指定时用连接期默认排队上限）
 	queuePriority   int
 	queueDeadline   time.Duration
 	syncMode        string
@@ -1250,6 +1321,7 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 		adapterArgs: adapterArgs, envKeys: *envKeys, sets: []string(sets),
 		verbose: *verbose, fallback: *fallback, waitMax: *waitMax,
 		queuePriority: *queuePriority, queueDeadline: *queueDeadline,
+		waitSet:  waitExplicit(fs),
 		syncMode: *syncMode, syncMaxMB: *syncMaxMB, syncIfMissing: *syncIfMissing,
 		estMB: *estMB, traceFlag: *traceFlag, tasksFlag: *tasksFlag,
 		envFile: *envFile, envFrom: *envFrom, settingsPath: *settingsPath,
@@ -1377,6 +1449,61 @@ func collectAcpEnv(f *acpFlags, trace string) ([]string, error) {
 	return envPairs, nil
 }
 
+// waitExplicit 判断 -wait 是否被显式指定。
+//
+// 未指定时走连接期默认排队（dispatchWaitDefault）：派发时没有健康租约
+// 不再立刻失败（codeg 上会留下一条 Initialize 4s Error、external_id 为空
+// 的 cancelled 空壳），而是在连接阶段排队等租约，最长 10 分钟。
+func waitExplicit(fs *flag.FlagSet) bool {
+	set := false
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "wait" {
+			set = true
+		}
+	})
+	return set
+}
+
+// dispatchWaitDefault 是连接期排队上限（可用 BRIDGE_DISPATCH_WAIT 覆盖）。
+func dispatchWaitDefault() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_DISPATCH_WAIT")); v != "" {
+		if v == "0" || v == "off" {
+			return 0
+		}
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 10 * time.Minute
+}
+
+// waitBudget 返回连接期排队上限：显式 -wait 用它，否则用默认 10 分钟。
+func (r *acpRunner) waitBudget(f *acpFlags) time.Duration {
+	if f.waitSet {
+		return f.waitMax
+	}
+	if f.waitMax > 0 {
+		return f.waitMax
+	}
+	return dispatchWaitDefault()
+}
+
+// setQueueStarted 记录排队开始时间（任务记录 queued_ms 用）。
+func (r *acpRunner) setQueueStarted(t time.Time) {
+	r.queueStarted = t
+	if !t.IsZero() {
+		r.rec.QueuedMS = time.Since(t).Milliseconds()
+	}
+}
+
+// dispatchRecheck 是排队期间重新准入的周期（spec：15s）。
+func dispatchRecheck() time.Duration {
+	if d := durationEnv("BRIDGE_DISPATCH_RECHECK"); d > 0 {
+		return d
+	}
+	return 15 * time.Second
+}
+
 // effectiveWait 是 -wait 与 -queue-deadline 的实际等待上限（取较小者）。
 func effectiveWait(waitMax, queueDeadline time.Duration) time.Duration {
 	waitFor := waitMax
@@ -1391,13 +1518,14 @@ func effectiveWait(waitMax, queueDeadline time.Duration) time.Duration {
 //
 // 与 exec 共用同一个跨进程 FIFO 票据队列。只有队首能跑预检，
 // 避免多个等待者每 2s 一起抢刚释放的槽位；执行端 max_sessions 仍是最终闸门。
-func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts preflight.Options, agent string, estMB int64, trace string, targets []preflight.Target, rejected string) (time.Time, []preflight.Target, string) {
-	if len(targets) > 0 || f.waitMax <= 0 {
+func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts preflight.Options, agent string, estMB int64, trace string, targets []preflight.Target, rejected string, waitMax time.Duration) (time.Time, []preflight.Target, string) {
+	if len(targets) > 0 || waitMax <= 0 {
 		return time.Time{}, targets, rejected
 	}
 	queueStarted := time.Now()
 	queue := taskqueue.Open("")
-	waitFor := effectiveWait(f.waitMax, f.queueDeadline)
+	waitFor := effectiveWait(waitMax, f.queueDeadline)
+	recheck := dispatchRecheck()
 	ticket := taskqueue.Ticket{
 		ID: trace, PID: os.Getpid(), StartTicks: taskqueue.SelfStartTicks(),
 		EstMB: estMB, Want: f.backend, Agent: agent,
@@ -1423,6 +1551,7 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	lastPos := -2
+	lastAdmit := time.Now().Add(-recheck)
 	for len(targets) == 0 && time.Now().Before(deadline) {
 		<-tick.C
 		if queued {
@@ -1443,6 +1572,12 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 			}
 			lastPos = -1
 		}
+		// 重新准入每 15s 一次：预检要探执行端，2s 一轮会把租约压垮；
+		// 队列位置仍然 2s 一刷，队首才能进预检。
+		if time.Since(lastAdmit) < recheck {
+			continue
+		}
+		lastAdmit = time.Now()
 		for _, b := range rt.Config().Backends {
 			rt.Invalidate(b.Name)
 		}
@@ -1501,6 +1636,15 @@ type acpRunner struct {
 	promptForwarded    bool           // 至少一个 session/prompt 已到达（accepted 判定用）
 	welcome            *proto.Welcome // 首个 Welcome（OnWelcome 存）
 	welcomeAccepted    bool           // Welcome accepted 行已写
+
+	// —— ROOTFIX-L3：会话状态持续同步 + 跨租约迁移 ——
+	opts preflight.Options // 预检选项（迁移时复用它重新准入）
+	// admitFn 仅供测试注入：迁移时的租约准入。线上为 nil（走 preflight）。
+	admitFn  func(preflight.Options) []preflight.Target
+	sesslog  *sessionlog.Writer // 会话事件（迁移/同步可见性）
+	syncMu   sync.Mutex         //
+	syncer   *sessionSyncer     // 当前会话的同步器（session/new 后启动）
+	migrated atomic.Int64       // 已完成的跨租约迁移次数
 }
 
 // openTurnRetryLog 给 TurnRetrier 的判定日志开一个落盘通道（B 层可观测性，2026-11-27）。
@@ -1562,6 +1706,12 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 		if tlPath != "" {
 			_ = tasklog.Append(tlPath, rec)
 		}
+	}
+	// 会话事件文件：acp-remote 以前不写 sessionlog，迁移/同步的可见性
+	// 全靠 stderr；写入后 dash/排障都能按 trace 对上同一条会话。
+	if cfg != nil && cfg.tasksPath != "" {
+		r.sesslog = sessionlog.NewWriter(sessionlog.DefaultPath(), sessionlog.NewSessionID(), cfg.localCwd)
+		r.sesslog.SetTrace(cfg.trace)
 	}
 	r.rec = tasklog.Record{
 		Phase: "start", Trace: cfg.trace, Kind: "acp", Agent: cfg.agent,
@@ -1655,6 +1805,14 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		r.dispatchMu.Lock()
 		r.dispatchExternalID = sid
 		r.dispatchMu.Unlock()
+		if r.sesslog != nil {
+			r.sesslog.SetSID(sid)
+		}
+		// 会话一建立就开持续同步：之后每个 turn_end / 20s / 断线接回都会
+		// 增量拉远端会话文件（迁移的真相源）。
+		if sched.Class(r.cfg.agent) == "pi" {
+			r.startSessionSync(sid)
+		}
 	})
 	rwReader.OnRawLine = func(line []byte) {
 		if sessionHook != nil {
@@ -1672,6 +1830,12 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		// writer（写 rawOutWriter），否则它会被再次扣住。
 		if fwd := r.turnRetry.ObserveClientLine(line); fwd != nil && r.rawOutWriter != nil {
 			_, _ = r.rawOutWriter.Write(fwd)
+		}
+		// 会话 id：codeg 的 session/prompt / session/load 都带 sessionId，
+		// 这是唯一可靠的来源（session/new 的响应我们不解析）。拿到就开
+		// 持续同步——每个 turn_end、20s、断线接回都会增量拉会话文件。
+		if sid := parseSessionSID(line); sid != "" {
+			r.noteSessionID(sid)
 		}
 		// dispatch 幂等（A-v1）：首个 session/prompt 到达时才能 claim——
 		// external_id 来自 session/new，prompt 哈希要看 prompt 文本，
@@ -1720,10 +1884,16 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		innerFlush = w.Flush
 	}
 	r.rawOutWriter = inner
-	trw := sessionclient.NewTurnRetryWriter(inner, r.turnRetry)
+	// 行观察器：只读不改，看下游字节流里的 turn_end/stopReason，触发一次
+	// 会话文件同步（失败只记日志，不影响转发）。
+	tap := newLineTap(inner, r.onSessionLine)
+	trw := sessionclient.NewTurnRetryWriter(tap, r.turnRetry)
 	r.outWriter = trw
 	r.flushOut = func() error {
 		if err := trw.Flush(); err != nil {
+			return err
+		}
+		if err := tap.Flush(); err != nil {
 			return err
 		}
 		if innerFlush != nil {
@@ -1758,12 +1928,14 @@ func (r *acpRunner) endAttempt(code int, errText, errCode string) {
 
 // endTask 结束后退出。
 func (r *acpRunner) endTask(code int, errText string) {
+	r.stopSessionSync()
 	r.maybeWriteReceipt()
 	r.endAttempt(code, errText, "")
 }
 
 // markLocal 把任务记录切换到本地回退：结束远端落点，再写一条本地 start 记录。
 func (r *acpRunner) markLocal(reason string) {
+	r.stopSessionSync()
 	prev := r.rec.Backend
 	r.endAttempt(1, reason, "remote_fallback")
 	r.rec.Backend = "local"
@@ -1827,9 +1999,13 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 		Routing: &cfg.policy.Routing, AdapterPath: f.adapter,
 		ExecutorsDir: filepath.Join(filepath.Dir(f.cfgPath), "executors")}
 	targets, rejected := remoteTargets(cfg.rt, ctx, f.backend, opts, f.fallback, cfg.trace)
-	queueStarted, targets, rejected := waitForTargets(cfg.rt, ctx, f, opts, cfg.agent, cfg.estMB, cfg.trace, targets, rejected)
-	r := newAcpRunner(f, cfg, mgr, envPairs, queueStarted, targets)
+	// 先建好与 codeg 的字节流管道，再进连接期排队：排队期间 codeg 仍然
+	// 保持连接（不退出、不报 Initialize 失败），租约一到就继续建会话。
+	r := newAcpRunner(f, cfg, mgr, envPairs, time.Time{}, targets)
+	r.opts = opts
 	r.setupIO(os.Stdin, os.Stdout)
+	queueStarted, targets, rejected := waitForTargets(cfg.rt, ctx, f, opts, cfg.agent, cfg.estMB, cfg.trace, targets, rejected, r.waitBudget(f))
+	r.setQueueStarted(queueStarted)
 	return r.runTargets(targets, rejected)
 }
 
@@ -1855,9 +2031,10 @@ func (r *acpRunner) noTargets(rejected string) (int, string) {
 type stepOutcome int
 
 const (
-	stepNext  stepOutcome = iota // 换下一个远端
-	stepExit                     // 直接退出（本地回退已跑完或会话已退出）
-	stepFatal                    // 致命：end 任务记录已写，返回 fatal 文案
+	stepNext    stepOutcome = iota // 换下一个远端
+	stepExit                       // 直接退出（本地回退已跑完或会话已退出）
+	stepFatal                      // 致命：end 任务记录已写，返回 fatal 文案
+	stepMigrate                    // 租约死亡：跨租约迁移（见 migrate.go）
 )
 
 // stepResult 是 handleStepError / handleSessionResult 的返回值。
@@ -2045,8 +2222,21 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		}
 
 		res := r.runSession(ctx, c, argv, envPath, b.Name)
-		if s := r.handleSessionResult(c, res, i, targets); s.action != stepNext {
-			return s.code, s.fatal
+		for {
+			s := r.handleSessionResult(c, res, i, targets)
+			if s.action != stepMigrate {
+				if s.action != stepNext {
+					return s.code, s.fatal
+				}
+				break
+			}
+			mres, mc, fatal := r.migrateSession(c, res, targets, i)
+			if fatal != nil {
+				return fatal.code, fatal.fatal
+			}
+			c, res = mc, mres
+			b = client.Backend{Name: r.currentBackend(targets, i)}
+			r.migrated.Add(1)
 		}
 	}
 	msg := fmt.Sprintf("所有远端后端均不可用（trace=%s）", r.cfg.trace)
@@ -2209,6 +2399,10 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		Stdout:  r.outWriter,
 		Stderr:  io.MultiWriter(os.Stderr, r.errTail),
 		Logf:    r.logf,
+		// 会话生命周期事件：迁移/同步排障与 dash 都看这些。
+		Event: r.sessionEvent,
+		// 断线接回后立刻补一次会话文件同步（断线期间可能落了 turn_end）。
+		OnResume: func() { r.onResume("resume") },
 		OnMeta: func(pid int) {
 			r.remotePID.Store(int64(pid))
 			select {
@@ -2282,6 +2476,16 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 		r.mgr.NoteRemoteFailure(b.Name, res.Reason)
 	} else {
 		r.mgr.NoteRemoteSuccess(b.Name)
+	}
+	// 租约级传输死亡（1006 预算耗尽 / resume_expired）：不判死，先迁移。
+	// 会话文件已在控制面持续同步，换一条健康租约 session/load 就能续跑；
+	// codeg 侧的 ACP 会话不中断（acp-remote 不退出）。
+	if res.Migratable && r.migrationOn() {
+		if r.f.verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] %s 租约死亡，转入会话迁移 (trace=%s code=%s): %s\n",
+				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)
+		}
+		return stepResult{action: stepMigrate}
 	}
 	if res.Fallback && i < len(targets)-1 {
 		code := res.Code

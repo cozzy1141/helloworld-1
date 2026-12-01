@@ -322,10 +322,10 @@ type pump struct {
 	establishedBefore bool
 	exited            bool // 收到过 exit 帧（正常退出，不可迁移）
 	legacy            bool // 对端按旧式帧序列应答：没有握手、不能重连
-	hasOutput   bool
-	remotePID   int
-	seen        atomic.Uint64 // 已交付下游的最大输出序号
-	sentOff     uint64        // 已写进连接的 stdin 字节数（对端不报偏移时用）
+	hasOutput         bool
+	remotePID         int
+	seen              atomic.Uint64 // 已交付下游的最大输出序号
+	sentOff           uint64        // 已写进连接的 stdin 字节数（对端不报偏移时用）
 
 	lastFrameUnixNano atomic.Int64 // 最近一次收到对端帧（握手/业务帧）的 UnixNano；0=从未收到
 	abnFails          int          // 当前异常断开恢复期内的连续失败次数

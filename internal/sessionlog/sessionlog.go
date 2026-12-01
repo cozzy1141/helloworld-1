@@ -34,6 +34,7 @@ const (
 	KindFallback   = "FALLBACK"   // 回落本地 agent
 	KindHeartbeat  = "HEARTBEAT"  // 运行中活动心跳（长会话期间定期写，证明仍活着）
 	KindPlace      = "PLACE"      // 放置规则命中（按面板拖拽决定运行位置）
+	KindMigrate    = "MIGRATE"    // 跨租约会话迁移（ROOTFIX-L3：租约死亡后换租约续跑）
 	KindEnd        = "END"        // 会话结束
 )
 
@@ -481,6 +482,8 @@ func KindLabel(kind string) string {
 		return "活动"
 	case KindPlace:
 		return "放置"
+	case KindMigrate:
+		return "迁移"
 	case KindEnd:
 		return "结束"
 	}
