@@ -32,6 +32,9 @@ export interface GenerationTurnInput {
   apiKey: string;
   streamFn: StreamFn;
   onEvent: (event: AgentEvent) => void;
+  /** Ask-mode gate. The UI must pass approvalBeforeToolCall(controller) here;
+   *  a tool call without a human decision is blocked, not executed. */
+  beforeToolCall?: NonNullable<AgentLoopConfig["beforeToolCall"]>;
   signal?: AbortSignal;
   /** Contract tools (e.g. ToolLoop.asTool()) or native Pi tools for this turn. */
   tools?: readonly (AgentTool<any> | Tool)[];
@@ -78,6 +81,7 @@ export async function runGenerationTurn(input: GenerationTurnInput): Promise<Age
     onResponse: agent.onResponse,
     onProviderStreamEvent: agent.onProviderStreamEvent,
     transport: agent.transport,
+    ...(input.beforeToolCall ? { beforeToolCall: input.beforeToolCall } : {}),
   };
 
   const stream = agentLoop(

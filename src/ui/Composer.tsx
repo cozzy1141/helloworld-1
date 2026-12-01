@@ -39,6 +39,8 @@ export interface ComposerProps {
   storageKey?: string | false;
   disabled?: boolean;
   placeholder?: string;
+  /** Optional DOM id so a shell can focus the textarea after a real new-task action. */
+  inputId?: string;
 }
 
 const DB_NAME = "one-agent-composer";
@@ -216,6 +218,7 @@ export function Composer(props: ComposerProps) {
     storageKey = "default",
     disabled = false,
     placeholder,
+    inputId,
   } = props;
 
   const [value, setValue] = useState("");
@@ -363,6 +366,7 @@ export function Composer(props: ComposerProps) {
       <div style={styles.row}>
         <textarea
           ref={textareaRef}
+          id={inputId}
           aria-label="Message"
           value={value}
           disabled={disabled}

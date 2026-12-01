@@ -122,6 +122,19 @@ async function fetchApi(input) {
   return res.json();
 }
 
+/**
+ * models.dev aggregates preview/alias rows for models that were never
+ * released (GPT-6 Astra/Sol/Luna, Gemini 4 Argon/Carbon/…, Claude Fable 5,
+ * GPT-5.6 …). They are useful to the upstream dataset but misleading in a
+ * composer: selecting them produces a 404 from any real gateway. Filter them
+ * at vendor time so nightly snapshot refreshes cannot reintroduce them.
+ */
+const UNRELEASED_MODEL = /gpt-6(\.|$|[-/])|gpt-5\.6|gpt-(astra|sol|luna|terra)|gemini-4|claude-fable/i;
+
+export function isUnreleasedModel(providerId, modelId, name = "") {
+  return UNRELEASED_MODEL.test(`${providerId}/${modelId} ${name}`);
+}
+
 function num(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
@@ -171,6 +184,7 @@ export function buildSnapshot(api, options) {
   const fetchDate = String(options.now).slice(0, 10);
   const providers = {};
   let excludedZeroCost = 0;
+  let excludedUnreleased = 0;
   let scanned = 0;
 
   for (const [pid, provider] of Object.entries(api)) {
@@ -179,6 +193,10 @@ export function buildSnapshot(api, options) {
     const models = {};
     for (const [mid, raw] of Object.entries(provider.models)) {
       scanned++;
+      if (isUnreleasedModel(pid, mid, raw.name)) {
+        excludedUnreleased++;
+        continue;
+      }
       const normalized = normalizeModel(mid, raw);
       if (normalized.excluded) {
         excludedZeroCost++;
@@ -208,6 +226,7 @@ export function buildSnapshot(api, options) {
       modelCount,
       providerCount: Object.keys(providers).length,
       excludedZeroCost,
+      excludedUnreleased,
       scanned,
       fetchDate,
     },
@@ -264,6 +283,7 @@ async function run(options) {
     providerCount: stats.providerCount,
     modelCount: stats.modelCount,
     excludedZeroCost: stats.excludedZeroCost,
+    excludedUnreleased: stats.excludedUnreleased,
     guard: { min: options.min, max: options.max },
     sha256: sha256(snapshotText),
   };
@@ -294,14 +314,17 @@ async function check(options) {
   }
   if (sha256(snapshotText) !== meta.sha256) errors.push("sha256 不一致（快照被手改？）");
 
-  // Zero-cost placeholders must not survive vendoring.
+  // Zero-cost placeholders and preview-only future models must not survive.
   let zeroCost = 0;
-  for (const p of Object.values(snapshot.providers ?? {})) {
-    for (const m of Object.values(p.models ?? {})) {
+  let unreleased = 0;
+  for (const [pid, provider] of Object.entries(snapshot.providers ?? {})) {
+    for (const [mid, m] of Object.entries(provider.models ?? {})) {
       if (m.cost && m.cost.input === 0 && m.cost.output === 0) zeroCost++;
+      if (isUnreleasedModel(pid, mid, m.name)) unreleased++;
     }
   }
   if (zeroCost > 0) errors.push(`仍有 ${zeroCost} 个 0 价占位条目`);
+  if (unreleased > 0) errors.push(`仍有 ${unreleased} 个未发布/预览型号条目`);
 
   for (const pid of NEW_PROVIDERS) {
     if (!snapshot.providers?.[pid]) errors.push(`缺少 provider: ${pid}`);

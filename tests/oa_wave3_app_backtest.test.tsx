@@ -42,7 +42,13 @@ test("wave3 shell mounts Composer/SessionTree/TaskPanel/Approval/DiffPreview/Cro
   for (const id of SURFACES) assert.ok(html.includes(`data-testid="${id}"`), `missing surface ${id}`);
   assert.ok(html.includes("Task ledger"), "TaskPanel (Wave 1) not mounted");
   assert.ok(html.includes("Cron schedules"), "CronPanel (Wave 2) not mounted");
-  assert.ok(html.includes("data-testid=\"session-tree-empty\""), "empty session tree not rendered");
+  // The audit found a seeded demo assistant and a fake bundle banner. A fresh
+  // app must now start with an empty tree and an honest setup prompt.
+  assert.ok(!html.includes("Wave 3 App 外壳已挂载"), "seeded demo assistant still present");
+  assert.ok(!html.includes("首页已切换至新 bundle"), "fake bundle banner still present");
+  assert.ok(html.includes("data-testid=\"empty-state\""), "empty-state prompt missing");
+  assert.ok(html.includes("data-testid=\"recent-empty\""), "fake recent tasks still rendered");
+  assert.ok(html.includes("data-testid=\"session-tree-empty\""), "fresh session tree is not empty");
 
   services.ticker.stop();
 });
