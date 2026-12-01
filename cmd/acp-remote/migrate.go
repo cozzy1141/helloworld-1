@@ -37,6 +37,7 @@ import (
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
+	"github.com/stickland1101/bridge/internal/sessionfile"
 	"github.com/stickland1101/bridge/internal/sessionlog"
 )
 
@@ -46,6 +47,11 @@ type migrationConfig struct {
 	total     time.Duration // 总预算
 	maxLeases int           // 最多换几条租约
 	recheck   time.Duration // 没有健康租约时的再准入周期
+	// takeoverAttempts 是同一目标租约上 session/load 超时/传输错误的重试次数。
+	// 以前一次 i/o timeout 就换租约（colab-d 19005），白烧一条租约；
+	// 单次超时很可能是目标端瞬间卡顿，预算内重试一次比换端便宜。
+	takeoverAttempts int
+	takeoverDelay    time.Duration
 }
 
 func migrationConfigFromEnv() migrationConfig {
@@ -54,6 +60,9 @@ func migrationConfigFromEnv() migrationConfig {
 		total:     10 * time.Minute,
 		maxLeases: 3,
 		recheck:   15 * time.Second,
+		// 2 次 = 首次 + 1 次重试；每次 session/load 上限 120s，仍在 10m 总预算内。
+		takeoverAttempts: 2,
+		takeoverDelay:    3 * time.Second,
 	}
 	if v := strings.TrimSpace(os.Getenv("BRIDGE_SESSION_MIGRATE")); v == "0" || strings.EqualFold(v, "off") || strings.EqualFold(v, "false") {
 		c.enabled = false
@@ -67,7 +76,28 @@ func migrationConfigFromEnv() migrationConfig {
 	if d := durationEnv("BRIDGE_SESSION_MIGRATE_RECHECK"); d > 0 {
 		c.recheck = d
 	}
+	if n := atoiOrTolerant(envOr("BRIDGE_SESSION_MIGRATE_TAKEOVER_ATTEMPTS", "2"), 2); n > 0 {
+		c.takeoverAttempts = n
+	}
+	if d := durationEnv("BRIDGE_SESSION_MIGRATE_TAKEOVER_DELAY"); d > 0 {
+		c.takeoverDelay = d
+	}
 	return c
+}
+
+// takeoverRetryable 判断 session/load 失败是否是「目标端暂时卡住」类。
+// adapter 明确拒绝（unknown sessionId 等）不重试，避免把预算烧在坏文件上。
+func takeoverRetryable(reason string) bool {
+	r := strings.ToLower(reason)
+	if !strings.Contains(r, "takeover failed") {
+		return false
+	}
+	for _, needle := range []string{"i/o timeout", "等待响应超时", "unexpected eof", "connection reset", "use of closed", "broken pipe"} {
+		if strings.Contains(r, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func durationEnv(key string) time.Duration {
@@ -266,8 +296,9 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 		// 会话文件是迁移的核心：先把它落到新租约的 sessions 根下，
 		// 再做 session/load（否则新 adapter 只会回 unknown sessionId）。
 		remotePath := ""
+		degraded := false
 		if s := r.currentSyncer(); s != nil {
-			rp, perr := s.pushSession(r.ctx, c, r.cfg.remoteCwd)
+			rp, deg, perr := s.pushSession(r.ctx, c, r.cfg.remoteCwd)
 			if perr != nil {
 				r.logf("MIGRATE-SESSION-PUSH-ERR trace=%s to=%s err=%v", r.cfg.trace, tgtName, perr)
 				r.migrateEvent("push-session", curName, tgtName, time.Since(step), perr.Error(), true)
@@ -276,11 +307,44 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 				continue
 			}
 			remotePath = rp
-			r.logf("MIGRATE-SESSION-PUSH trace=%s to=%s path=%s", r.cfg.trace, tgtName, remotePath)
+			degraded = deg
+			r.logf("MIGRATE-SESSION-PUSH trace=%s to=%s path=%s degraded=%v", r.cfg.trace, tgtName, remotePath, degraded)
+			if degraded {
+				r.logf("MIGRATE-DEGRADED trace=%s reason=no_session_file action=empty_session+replay sid=%s", r.cfg.trace, r.currentSID())
+				r.migrateEvent("degraded", curName, tgtName, time.Since(step), "no_session_file: empty session + replay", false)
+			}
+		}
+		// 尾部是不是停在一个被传输死亡打断的 turn？只在这种情况补 continue；
+		// 正常完成的 turn 绝不重放（防止同一 prompt 双执行）。
+		resume := r.migrationResumeInfo(degraded)
+		if resume.needed {
+			r.logf("MIGRATE-RESUME-NEEDED trace=%s reason=%s degraded=%v", r.cfg.trace, resume.reason, degraded)
+		} else {
+			r.logf("MIGRATE-RESUME-SKIP trace=%s reason=tail_complete", r.cfg.trace)
 		}
 		r.applyGitSnapshot(r.ctx, c, tgtName)
 
-		mres, mc := r.runMigratedSession(r.ctx, c, argv, envPath, tgtName)
+		// session/load 的 i/o timeout 先在同一租约上重试：换租约要重新推工作区，
+		// 代价远高于一次 load 重试（colab-d 19005 一次超时即换端）。
+		var mres sessionclient.Result
+		var mc *client.Client
+		for attempt := 1; attempt <= cfg.takeoverAttempts; attempt++ {
+			mres, mc = r.runMigratedSession(r.ctx, c, argv, envPath, tgtName, resume)
+			if mres.Exited || !mres.Migratable || !takeoverRetryable(mres.Reason) || attempt >= cfg.takeoverAttempts {
+				break
+			}
+			if time.Now().Add(cfg.takeoverDelay).After(deadline) || r.ctx.Err() != nil {
+				break
+			}
+			r.logf("MIGRATE-TAKEOVER-RETRY trace=%s to=%s attempt=%d/%d reason=%s", r.cfg.trace, tgtName, attempt, cfg.takeoverAttempts, mres.Reason)
+			r.migrateEvent("takeover-retry", curName, tgtName, time.Since(step), fmt.Sprintf("attempt %d/%d", attempt, cfg.takeoverAttempts), false)
+			t := time.NewTimer(cfg.takeoverDelay)
+			select {
+			case <-r.ctx.Done():
+				t.Stop()
+			case <-t.C:
+			}
+		}
 		cleanupEnvFile(c, envPath)
 		if mres.Exited || !mres.Migratable {
 			r.mgr.NoteRemoteSuccess(tgtName)
@@ -387,13 +451,65 @@ func (r *acpRunner) applyGitSnapshot(ctx context.Context, c *client.Client, leas
 	}
 }
 
+// migrationResume 是「迁移后是否需要补 continue prompt」的判定结果。
+type migrationResume struct {
+	needed   bool
+	reason   string
+	degraded bool
+}
+
+// migrationResumeInfo 读控制面会话文件的尾部，判断旧 turn 是否被死亡打断。
+// degraded（push 时连文件都没有）一律需要继续：空会话里没有任何历史，
+// 不补 prompt 的话 codeg 会永远停在 in_progress。
+func (r *acpRunner) migrationResumeInfo(degraded bool) migrationResume {
+	out := migrationResume{degraded: degraded}
+	if !r.promptInFlight() {
+		return out
+	}
+	s := r.currentSyncer()
+	if s == nil {
+		return out
+	}
+	s.mu.Lock()
+	local := s.localPath
+	s.mu.Unlock()
+	data, err := os.ReadFile(local)
+	if err != nil {
+		out.needed = true
+		out.reason = "no_local_file"
+		return out
+	}
+	if !sessionfile.HasMessages(data) {
+		out.needed = true
+		out.reason = "empty_transcript"
+		return out
+	}
+	if interrupted, why := sessionfile.TailInterrupted(data); interrupted {
+		out.needed = true
+		out.reason = why
+	}
+	return out
+}
+
+func (r *acpRunner) promptInFlight() bool {
+	r.dispatchMu.Lock()
+	defer r.dispatchMu.Unlock()
+	return r.promptForwarded
+}
+
+func (r *acpRunner) lastPromptSnapshot() string {
+	r.dispatchMu.Lock()
+	defer r.dispatchMu.Unlock()
+	return r.lastPromptText
+}
+
 // runMigratedSession 在新租约上重建 ACP 会话并继续转发。
 //
 // 与 runSession 的差别：
 //   - Takeover：握手后先 initialize + session/load（新 adapter 是全新进程）；
 //   - StdinBase：旧租约上已发出的 stdin 不再重放（Rebase 后的绝对偏移）；
 //   - 不清理旧租约的 env 文件（对端已经没了，清理由调用方 best-effort 做）。
-func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, argv []string, envPath, backend string) (sessionclient.Result, *client.Client) {
+func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, argv []string, envPath, backend string, resume migrationResume) (sessionclient.Result, *client.Client) {
 	r.dispatchMu.Lock()
 	r.backend = backend
 	r.dispatchMu.Unlock()
@@ -445,7 +561,13 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 		StartRetryAttempts:   atoiOrTolerant(envOr("BRIDGE_START_RETRY_ATTEMPTS", "10"), 10),
 		PingEvery:            25 * time.Second,
 		Takeover: func(tio sessionclient.TakeoverIO) error {
-			return r.runTakeover(tio, initLine, loadParams, sid)
+			if err := r.runTakeover(tio, initLine, loadParams, sid); err != nil {
+				return err
+			}
+			if resume.needed {
+				r.resumeInterruptedTurn(resume)
+			}
+			return nil
 		},
 	})
 	close(stopSample)
@@ -573,11 +695,38 @@ func (r *acpRunner) runTakeover(tio sessionclient.TakeoverIO, initLine, mcpServe
 	if err := tio.WriteLine(body); err != nil {
 		return fmt.Errorf("session/load 写入失败: %w", err)
 	}
-	if err := awaitACPResult(tio, "bridge-migrate-load", 120*time.Second); err != nil {
+	if err := awaitACPResult(tio, "bridge-migrate-load", loadTimeout()); err != nil {
 		return fmt.Errorf("session/load: %w", err)
 	}
 	r.logf("MIGRATE-TAKEOVER-OK trace=%s sid=%s", r.cfg.trace, sid)
 	return nil
+}
+
+// loadTimeout 是 session/load 的单次等待上限；测试可缩短，生产默认 120s。
+func loadTimeout() time.Duration {
+	if d := durationEnv("BRIDGE_MIGRATE_LOAD_TIMEOUT"); d > 0 {
+		return d
+	}
+	return 120 * time.Second
+}
+
+// resumeInterruptedTurn 在 session/load 成功后补一条 continue prompt。
+//
+// 为什么必须在这里：pi 的会话文件只是历史，load 不会重新驱动被打断的
+// turn；旧 adapter 已经随租约消失，codeg 那条 prompt 永远等不到响应。
+// 注入走 TurnRetrier，响应 id 会改回原 prompt id，codeg 看到一次正常
+// turn_end，而不是 aborted 后一直 in_progress（conv 1819）。
+func (r *acpRunner) resumeInterruptedTurn(info migrationResume) {
+	cause := "会话迁移：旧租约传输中断"
+	if info.degraded {
+		cause = "会话迁移：控制面无可用的会话文件，已用空会话恢复"
+	}
+	if r.turnRetry == nil || !r.turnRetry.ResumeInterruptedTurn(cause, r.lastPromptSnapshot()) {
+		r.logf("MIGRATE-RESUME-SKIP trace=%s reason=no_prompt_id", r.cfg.trace)
+		return
+	}
+	r.logf("MIGRATE-RESUME-INJECT trace=%s cause=%s degraded=%v", r.cfg.trace, info.reason, info.degraded)
+	r.migrateEvent("resume", "", "", 0, "continue prompt injected: "+info.reason, false)
 }
 
 // awaitACPResult 等一条指定 id 的 JSON-RPC 响应；期间的通知/回放全部丢弃。

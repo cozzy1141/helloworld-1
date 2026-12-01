@@ -19,6 +19,7 @@ import (
 	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
+	"github.com/stickland1101/bridge/internal/sessionfile"
 	"github.com/stickland1101/bridge/internal/sessionlog"
 )
 
@@ -356,9 +357,14 @@ func TestMigrationConfigEnv(t *testing.T) {
 	t.Setenv("BRIDGE_SESSION_MIGRATE_BUDGET", "90s")
 	t.Setenv("BRIDGE_SESSION_MIGRATE_LEASES", "2")
 	t.Setenv("BRIDGE_SESSION_MIGRATE_RECHECK", "1s")
+	t.Setenv("BRIDGE_SESSION_MIGRATE_TAKEOVER_ATTEMPTS", "3")
+	t.Setenv("BRIDGE_SESSION_MIGRATE_TAKEOVER_DELAY", "250ms")
 	cfg := migrationConfigFromEnv()
 	if !cfg.enabled || cfg.total != 90*time.Second || cfg.maxLeases != 2 || cfg.recheck != time.Second {
 		t.Fatalf("cfg = %+v", cfg)
+	}
+	if cfg.takeoverAttempts != 3 || cfg.takeoverDelay != 250*time.Millisecond {
+		t.Fatalf("takeover cfg = %+v", cfg)
 	}
 }
 
@@ -529,4 +535,128 @@ func readSessionlog(t *testing.T, dir string) string {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+// —— ROOTFIX-L3FIX3：首回合死亡兜底 + 迁移后继续 ————————————
+
+func TestStartSessionSyncBootstrapsHeaderImmediately(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", filepath.Join(dir, "sessions"))
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(dir, ".pi", "agent"))
+	r, _ := testRunner(t, nil)
+	r.cfg.localCwd = dir
+	r.cfg.remoteCwd = "/work/proj"
+	s := r.startSessionSync("sid-boot")
+	if s == nil {
+		t.Fatal("startSessionSync 返回 nil")
+	}
+	defer r.stopSessionSync()
+	data, err := os.ReadFile(s.localPath)
+	if err != nil {
+		t.Fatalf("会话建立后应立刻有控制面副本: %v", err)
+	}
+	if id := sessionfile.HeaderID(data); id != "sid-boot" {
+		t.Fatalf("header id = %q，内容=%s", id, data)
+	}
+	// 首回合内死亡（还没有任何 message）也必须可 push：这就是 conv 1816
+	// 的 push-session 前置条件。
+	pulled, ok := s.puller.ForPush("/work/proj")
+	if !ok || sessionfile.HeaderID(pulled) != "sid-boot" {
+		t.Fatalf("header-only 会话文件应可 push: ok=%v data=%s", ok, pulled)
+	}
+}
+
+func TestEnsureBootstrapDoesNotClobberExistingMessages(t *testing.T) {
+	dir := t.TempDir()
+	r, _ := testRunner(t, nil)
+	r.cfg.localCwd = dir
+	path := filepath.Join(dir, "100_sid-keep.jsonl")
+	content := sessionfile.HeaderLine("sid-keep", "/work", time.Now())
+	content = append(content, []byte(`{"type":"message","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}`+"\n")...)
+	if err := sessionfile.WriteLocal(path, content); err != nil {
+		t.Fatal(err)
+	}
+	s := &sessionSyncer{r: r, sid: "sid-keep", localPath: path, puller: &sessionfile.Puller{LocalPath: path}}
+	created, err := s.ensureBootstrap()
+	if err != nil || created {
+		t.Fatalf("已有内容不应重建: created=%v err=%v", created, err)
+	}
+	got, _ := os.ReadFile(path)
+	if !strings.Contains(string(got), `"text":"hi"`) {
+		t.Fatalf("已有消息被覆盖: %s", got)
+	}
+}
+
+func TestMigrationResumeInfoDetectsAbortedTail(t *testing.T) {
+	cases := []struct {
+		name     string
+		content  []byte
+		degraded bool
+		want     bool
+		reason   string
+	}{
+		{
+			name: "aborted tail",
+			content: []byte(`{"type":"session","id":"sid"}` + "\n" +
+				`{"type":"message","message":{"role":"assistant","stopReason":"aborted","content":[]}}` + "\n"),
+			want: true, reason: "assistant_aborted",
+		},
+		{
+			name: "completed turn",
+			content: []byte(`{"type":"session","id":"sid"}` + "\n" +
+				`{"type":"message","message":{"role":"assistant","stopReason":"end_turn","content":[{"type":"text","text":"done"}]}}` + "\n"),
+			want: false,
+		},
+		{
+			name:    "header only first-turn death",
+			content: sessionfile.HeaderLine("sid", "/work", time.Now()),
+			want:    true, reason: "empty_transcript",
+		},
+		{
+			name: "degraded no file",
+			want: true, reason: "no_local_file", degraded: true,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			r, _ := testRunner(t, nil)
+			r.cfg.localCwd = dir
+			r.promptForwarded = true
+			path := filepath.Join(dir, "1_sid.jsonl")
+			if c.content != nil {
+				if err := sessionfile.WriteLocal(path, c.content); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.syncer = &sessionSyncer{r: r, sid: "sid", localPath: path, puller: &sessionfile.Puller{LocalPath: path}}
+			got := r.migrationResumeInfo(c.degraded)
+			if got.needed != c.want || (c.reason != "" && got.reason != c.reason) {
+				t.Fatalf("resumeInfo = %+v, want needed=%v reason=%s", got, c.want, c.reason)
+			}
+		})
+	}
+}
+
+func TestTakeoverRetryable(t *testing.T) {
+	yes := []string{
+		"takeover failed: session/load: read tcp 1->2: i/o timeout",
+		"takeover failed: session/load: 等待响应超时（id=bridge-migrate-load）",
+		"takeover failed: unexpected EOF",
+	}
+	for _, s := range yes {
+		if !takeoverRetryable(s) {
+			t.Errorf("应可重试: %s", s)
+		}
+	}
+	no := []string{
+		"takeover failed: session/load: adapter 返回错误 -32602: Unknown sessionId",
+		"resume_expired",
+		"abnormal close (1006)",
+	}
+	for _, s := range no {
+		if takeoverRetryable(s) {
+			t.Errorf("不应重试: %s", s)
+		}
+	}
 }

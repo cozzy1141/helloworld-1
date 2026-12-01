@@ -382,3 +382,304 @@ func TestRemoteSessionsRootFromHealth(t *testing.T) {
 	_ = strings.TrimSpace("")
 	_ = json.Marshal
 }
+
+// —— ROOTFIX-L3FIX3：迁移后继续 + 首回合死亡兜底 ————————————
+
+// resumingAdapterScript 模拟 conv 1819：首个 prompt 只回一段文本，不返回
+// prompt 响应（旧租约随后死亡）；对迁移后注入的 continue prompt 才返回
+// 正常 turn_end。
+func resumingAdapterScript(t *testing.T, dir string) string {
+	t.Helper()
+	script := `#!/bin/sh
+tag=$(basename "$HOME")
+reply() {
+  line="$1"; res="$2"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  if [ -n "$id" ]; then
+    printf '{"jsonrpc":"2.0","id":"%s","result":%s}\n' "$id" "$res"
+    return
+  fi
+  id=$(printf '%s' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$res"
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*) reply "$line" '{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}' ;;
+    *'"session/new"'*) reply "$line" '{"sessionId":"sid-resume"}' ;;
+    *'"session/load"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLAYED-HISTORY"}}}}'
+      reply "$line" '{}' ;;
+    *'"session/prompt"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"from-$tag\"}}}}"
+      case "$line" in
+        *bridge-turn-retry*)
+          echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"RESUMED-AFTER-MIGRATION"}}}}'
+          echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"turn_end"}}}'
+          reply "$line" '{"stopReason":"end_turn"}' ;;
+      esac ;;
+  esac
+done
+`
+	path := filepath.Join(dir, "resuming-adapter.sh")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// flakyLoadAdapterScript 第一次 session/load 故意不回包（模拟 colab-d 19005
+// i/o timeout），同一租约上的第二次接管才成功。
+func flakyLoadAdapterScript(t *testing.T, dir string) string {
+	t.Helper()
+	script := `#!/bin/sh
+reply() {
+  line="$1"; res="$2"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  if [ -n "$id" ]; then
+    printf '{"jsonrpc":"2.0","id":"%s","result":%s}\n' "$id" "$res"
+    return
+  fi
+  id=$(printf '%s' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$res"
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*) reply "$line" '{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}' ;;
+    *'"session/new"'*) reply "$line" '{"sessionId":"sid-flaky"}' ;;
+    *'"session/load"'*)
+      n=0
+      [ -f "$HOME/loadcount" ] && n=$(cat "$HOME/loadcount")
+      n=$((n+1)); echo "$n" > "$HOME/loadcount"
+      if [ "$n" -eq 1 ]; then
+        sleep 5
+      else
+        reply "$line" '{}'
+      fi ;;
+  esac
+done
+`
+	path := filepath.Join(dir, "flaky-adapter.sh")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// migrationFixture 复用两条假租约 + runner 的搭建。
+type migrationFixture struct {
+	r      *acpRunner
+	out    *streamSink
+	lg     *logRecorder
+	inW    *io.PipeWriter
+	done   chan struct{}
+	leaseA *fakeLease
+	leaseB *fakeLease
+	root   string
+	local  string
+	remote string
+}
+
+func newMigrationFixture(t *testing.T, adapter string) *migrationFixture {
+	t.Helper()
+	t.Setenv("BRIDGE_SESSION_MIGRATE", "1")
+	t.Setenv("BRIDGE_ABNORMAL_CLOSE_RETRIES", "0")
+	t.Setenv("BRIDGE_SESSION_MIGRATE_RECHECK", "50ms")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// 测试进程可能继承 pi 自己的 PI_CODING_AGENT_SESSION_DIR（默认
+	// /tmp/.pi/agent/sessions）；隔离它，避免不同测试的 sid 互相命中。
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", filepath.Join(home, "sessions"))
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(home, ".pi", "agent"))
+	root := t.TempDir()
+	leaseA := newFakeLease(t, "lease-a", root)
+	leaseB := newFakeLease(t, "lease-b", root)
+	local := filepath.Join(root, "local")
+	remote := filepath.Join(root, "remote-work")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &acpConfig{
+		trace: "t-l3fix3", tasksPath: filepath.Join(root, "tasks.jsonl"), agent: "pi",
+		remoteCwd: remote, localCwd: local, estMB: 200,
+	}
+	f := &acpFlags{adapter: adapter, syncMode: "none", verbose: false}
+	r := newAcpRunner(f, cfg, nil, nil, time.Time{}, nil)
+	lg := &logRecorder{}
+	r.logf = lg.logf
+	out := &streamSink{}
+	inR, inW := io.Pipe()
+	r.setupIO(inR, out)
+	r.opts = preflight.Options{NeedSession: true, Agent: "pi", EstMB: 200, RemoteOnly: true}
+	r.admitFn = func(preflight.Options) []preflight.Target { return []preflight.Target{leaseB.target} }
+	fx := &migrationFixture{r: r, out: out, lg: lg, inW: inW, done: make(chan struct{}), leaseA: leaseA, leaseB: leaseB, root: root, local: local, remote: remote}
+	go func() {
+		defer close(fx.done)
+		_, _ = r.runTargets([]preflight.Target{leaseA.target}, "")
+	}()
+	fx.write(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	fx.write(t, `{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"`+remote+`","mcpServers":[]}}`)
+	if !out.waitFor(t, `"sessionId"`, 30*time.Second) {
+		t.Fatalf("session/new 没有应答: %s", out.String())
+	}
+	return fx
+}
+
+func (fx *migrationFixture) write(t *testing.T, line string) {
+	t.Helper()
+	if _, err := io.WriteString(fx.inW, line+"\n"); err != nil {
+		t.Fatalf("写 stdin 失败: %v", err)
+	}
+}
+
+func (fx *migrationFixture) seed(t *testing.T, content string) {
+	t.Helper()
+	s := fx.r.currentSyncer()
+	if s == nil {
+		t.Fatal("没有同步器")
+	}
+	if err := sessionfile.WriteLocal(s.localPath, []byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.puller = &sessionfile.Puller{LocalPath: s.localPath, LocalCwd: fx.r.cfg.localCwd, MaxBytes: 32 << 20}
+	s.mu.Unlock()
+}
+
+func (fx *migrationFixture) finish(t *testing.T) {
+	t.Helper()
+	_ = os.Setenv("BRIDGE_SESSION_MIGRATE", "0")
+	fx.leaseB.kill()
+	select {
+	case <-fx.done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("runTargets 没有结束: %v", fx.lg.lines)
+	}
+}
+
+func TestMigrationResumesAbortedTailWithTurnEnd(t *testing.T) {
+	adapter := resumingAdapterScript(t, t.TempDir())
+	fx := newMigrationFixture(t, adapter)
+	defer fx.finish(t)
+	sid := "sid-resume"
+	fx.seed(t, `{"type":"session","id":"`+sid+`","cwd":"`+fx.remote+`"}`+"\n"+
+		`{"type":"message","message":{"role":"user","content":[{"type":"text","text":"PROMPT-ONE"}]}}`+"\n"+
+		`{"type":"message","message":{"role":"assistant","stopReason":"aborted","content":[],"errorMessage":"This operation was aborted"}}`+"\n")
+	fx.write(t, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"PROMPT-ONE"}]}}`)
+	if !fx.out.waitFor(t, "from-home-lease-a", 20*time.Second) {
+		t.Fatalf("lease-a 没有输出: %s", fx.out.String())
+	}
+	fx.leaseA.kill()
+	if !fx.lg.waitFor(t, "MIGRATE-RESUME-INJECT", 40*time.Second) {
+		t.Fatalf("aborted tail 迁移后应补 continue: %v", fx.lg.lines)
+	}
+	if !fx.out.waitFor(t, "RESUMED-AFTER-MIGRATION", 20*time.Second) {
+		t.Fatalf("continue prompt 没有让 turn 继续: %s", fx.out.String())
+	}
+	if !fx.out.waitFor(t, `"id":3`, 20*time.Second) {
+		t.Fatalf("迁移 continue 的响应应改回原 prompt id 3: %s", fx.out.String())
+	}
+	if !strings.Contains(fx.out.String(), `"stopReason":"end_turn"`) {
+		t.Fatalf("codeg 应收到正常 turn_end: %s", fx.out.String())
+	}
+	if fx.out.waitFor(t, "REPLAYED-HISTORY", 200*time.Millisecond) {
+		t.Fatalf("session/load 回放不应转发: %s", fx.out.String())
+	}
+}
+
+func TestMigrationDoesNotReplayCompletedTurn(t *testing.T) {
+	adapter := adapterScript(t, t.TempDir())
+	fx := newMigrationFixture(t, adapter)
+	defer fx.finish(t)
+	sid := "sid-resume"
+	fx.seed(t, `{"type":"session","id":"`+sid+`","cwd":"`+fx.remote+`"}`+"\n"+
+		`{"type":"message","message":{"role":"user","content":[{"type":"text","text":"PROMPT-ONE"}]}}`+"\n"+
+		`{"type":"message","message":{"role":"assistant","stopReason":"end_turn","content":[{"type":"text","text":"done"}]}}`+"\n")
+	fx.write(t, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"PROMPT-ONE"}]}}`)
+	if !fx.out.waitFor(t, "from-home-lease-a", 20*time.Second) {
+		t.Fatalf("lease-a 没有输出: %s", fx.out.String())
+	}
+	time.Sleep(200 * time.Millisecond) // 让 prompt 响应/turn_end 落到 codeg 侧
+	fx.leaseA.kill()
+	if !fx.lg.waitFor(t, "MIGRATE-TAKEOVER-OK", 40*time.Second) {
+		t.Fatalf("应在 lease-b 上重建: %v", fx.lg.lines)
+	}
+	if !fx.lg.waitFor(t, "MIGRATE-RESUME-SKIP", 10*time.Second) {
+		t.Fatalf("正常完成的 turn 应跳过重放: %v", fx.lg.lines)
+	}
+	if fx.lg.has("MIGRATE-RESUME-INJECT") {
+		t.Fatalf("正常完成的 turn 不应注入 continue: %v", fx.lg.lines)
+	}
+	fx.write(t, `{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"two"}]}}`)
+	if !fx.out.waitFor(t, "from-home-lease-b", 20*time.Second) {
+		t.Fatalf("迁移后新 prompt 应由 lease-b 执行: %s", fx.out.String())
+	}
+}
+
+func TestMigrationFirstTurnDeathPushesBootstrap(t *testing.T) {
+	adapter := adapterScript(t, t.TempDir())
+	fx := newMigrationFixture(t, adapter)
+	defer fx.finish(t)
+	// session/new 后没有任何 turn_end/prompt，直接死亡（conv 1816）。
+	fx.leaseA.kill()
+	if !fx.lg.waitFor(t, "MIGRATE-TAKEOVER-OK", 40*time.Second) {
+		t.Fatalf("首回合死亡也应能迁移: %v", fx.lg.lines)
+	}
+	for _, l := range fx.lg.lines {
+		if strings.Contains(l, "MIGRATE-SESSION-PUSH-ERR") || strings.Contains(l, "控制面没有可用的会话文件") || strings.Contains(l, "MIGRATE-EXHAUSTED") {
+			t.Fatalf("首回合死亡不应因无会话文件失败: %s", l)
+		}
+	}
+	if !fx.lg.has("MIGRATE-SESSION-PUSH") {
+		t.Fatalf("应推送 bootstrap 会话文件: %v", fx.lg.lines)
+	}
+}
+
+func TestMigrationNoFileDegradesAndReplays(t *testing.T) {
+	adapter := resumingAdapterScript(t, t.TempDir())
+	fx := newMigrationFixture(t, adapter)
+	defer fx.finish(t)
+	sid := "sid-resume"
+	fx.write(t, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"PROMPT-ONE"}]}}`)
+	if !fx.out.waitFor(t, "from-home-lease-a", 20*time.Second) {
+		t.Fatalf("lease-a 没有输出: %s", fx.out.String())
+	}
+	s := fx.r.currentSyncer()
+	if s == nil {
+		t.Fatal("没有同步器")
+	}
+	if err := os.Remove(s.localPath); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	fx.leaseA.kill()
+	if !fx.lg.waitFor(t, "MIGRATE-DEGRADED", 40*time.Second) {
+		t.Fatalf("无文件时应降级而不是 budget_exhausted: %v", fx.lg.lines)
+	}
+	if !fx.lg.waitFor(t, "MIGRATE-RESUME-INJECT", 20*time.Second) {
+		t.Fatalf("降级后应重放/继续原 prompt: %v", fx.lg.lines)
+	}
+	if !fx.out.waitFor(t, "RESUMED-AFTER-MIGRATION", 20*time.Second) {
+		t.Fatalf("降级后 turn 应继续: %s", fx.out.String())
+	}
+	if fx.lg.has("MIGRATE-EXHAUSTED") {
+		t.Fatalf("无文件不应直接预算耗尽: %v", fx.lg.lines)
+	}
+}
+
+func TestMigrationRetriesSessionLoadTimeout(t *testing.T) {
+	t.Setenv("BRIDGE_MIGRATE_LOAD_TIMEOUT", "400ms")
+	t.Setenv("BRIDGE_SESSION_MIGRATE_TAKEOVER_ATTEMPTS", "2")
+	t.Setenv("BRIDGE_SESSION_MIGRATE_TAKEOVER_DELAY", "100ms")
+	adapter := flakyLoadAdapterScript(t, t.TempDir())
+	fx := newMigrationFixture(t, adapter)
+	defer fx.finish(t)
+	fx.leaseA.kill()
+	if !fx.lg.waitFor(t, "MIGRATE-TAKEOVER-RETRY", 30*time.Second) {
+		t.Fatalf("session/load 超时应在同一租约重试: %v", fx.lg.lines)
+	}
+	if !fx.lg.waitFor(t, "MIGRATE-TAKEOVER-OK", 30*time.Second) {
+		t.Fatalf("重试后应接管成功: %v", fx.lg.lines)
+	}
+	if fx.lg.has("MIGRATE-EXHAUSTED") {
+		t.Fatalf("一次 load 超时不应直接耗尽预算: %v", fx.lg.lines)
+	}
+}

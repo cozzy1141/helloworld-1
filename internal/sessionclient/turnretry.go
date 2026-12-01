@@ -668,6 +668,10 @@ type TurnRetrier struct {
 	// onRetryScheduled 在注入排期成功后调用（attempt 为本次次数）：
 	// 调用方据此把 turn_retry 事件落盘。同样在锁内调用。
 	onRetryScheduled func(attempt int, cause string)
+	// resumePending 是迁移后补 continue prompt 的请求 id -> 原 prompt id。
+	// 与 turn_retry 的预算无关（迁移不是重试），即使 Attempts=0 也要能改回
+	// 原 id，否则 codeg 等不到那条 prompt 的响应。
+	resumePending map[string]string
 }
 
 // NewTurnRetrier 构造重试器。logf 为 nil 时不打日志；inject 为 nil 时不注入
@@ -687,6 +691,7 @@ func NewTurnRetrier(cfg TurnRetryConfig, logf func(string, ...any), inject func(
 		logf:          logf,
 		inject:        inject,
 		pendingMethod: map[string]string{},
+		resumePending: map[string]string{},
 	}
 }
 
@@ -769,6 +774,70 @@ func (t *TurnRetrier) Attempts() int {
 
 // resetTurnStateLocked 清空 turn 内观察状态（新 prompt / 注入重试时）。
 // 调用方持有 t.mu。
+func (t *TurnRetrier) ResumeInterruptedTurn(cause, lastPrompt string) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	if t.sessionID == "" || t.promptID == "" {
+		t.mu.Unlock()
+		return false
+	}
+	// 迁移接管的是原 prompt：之前若扣着一条失败响应，丢弃它（继续 turn
+	// 的响应才是 codeg 要等的东西）。
+	t.stopTimerLocked()
+	t.held, t.heldID = nil, ""
+	t.gen++
+	t.attempts = 0
+	t.retryCause = ""
+	t.errText.Reset()
+	t.resetTurnStateLocked()
+	id := turnRetryIDPrefix + "migrate"
+	rawID := strconv.Quote(id)
+	t.pendingMethod[rawID] = "session/prompt"
+	t.resumePending[rawID] = t.promptID
+	sid := t.sessionID
+	unknown := append([]string(nil), t.unknown...)
+	traceSuffix := ""
+	if t.traceID != "" {
+		traceSuffix = " trace=" + t.traceID
+	}
+	t.mu.Unlock()
+
+	text := ContinuePromptTextWithUnknown(cause, unknown)
+	if p := strings.TrimSpace(lastPrompt); p != "" {
+		if len(p) > 2000 {
+			p = p[:2000] + "\n…（原文已截断）"
+		}
+		text += "\n\n原始任务（仅供定位，不要从头重做）：\n" + p
+	}
+	t.logf("TURN-RETRY-RESUME session=%s cause=%s%s", sid, cause, traceSuffix)
+	if t.inject != nil {
+		t.inject(buildContinuePrompt(id, sid, text))
+	}
+	return true
+}
+
+// observeResumeResponse 在 turn retry 关闭时也能把迁移 continue 的响应 id
+// 改回原 prompt id。
+func (t *TurnRetrier) observeResumeResponse(line []byte) []byte {
+	resp, ok := parseServerResponse(line)
+	if !ok {
+		return line
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	orig, ok := t.resumePending[resp.id]
+	if !ok {
+		return line
+	}
+	delete(t.resumePending, resp.id)
+	if rewritten := rewriteResponseID(line, resp.id, orig); rewritten != nil {
+		return rewritten
+	}
+	return line
+}
+
 func (t *TurnRetrier) resetTurnStateLocked() {
 	t.evidence.Reset()
 	t.sawToolCall = false
@@ -808,7 +877,27 @@ func (t *TurnRetrier) observeTurnStateLocked(line []byte) {
 // 的行（仅在放弃待重试时为扣住的响应），其余返回 nil。
 // 调用方须把返回的行绕开 turnRetryWriter 直接写给下游，否则它会被再次扣住。
 func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
+	if t == nil {
+		return nil
+	}
 	if t.disabled() {
+		// 重试关闭时仍要记 prompt/session：迁移后的 continue prompt 不是
+		// turn 重试，但它必须能改回原 prompt id（conv 1819）。
+		if req, ok := parseClientRequest(line); ok {
+			t.mu.Lock()
+			switch req.method {
+			case "session/prompt":
+				t.promptID = req.id
+				if req.sessionID != "" {
+					t.sessionID = req.sessionID
+				}
+			case "session/new":
+				if req.sessionID != "" {
+					t.sessionID = req.sessionID
+				}
+			}
+			t.mu.Unlock()
+		}
 		return nil
 	}
 	if isClientCancel(line) {
@@ -858,8 +947,11 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 // ObserveServerLine 处理一行服务端回来的原始行。返回要写给 codeg 的字节：
 // nil 表示扣住（进入重试排期），其余原样或改 id 后放行。
 func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
-	if t.disabled() {
+	if t == nil {
 		return line
+	}
+	if t.disabled() {
+		return t.observeResumeResponse(line)
 	}
 	if text, ok := parseAgentMessageChunk(line); ok {
 		t.mu.Lock()
