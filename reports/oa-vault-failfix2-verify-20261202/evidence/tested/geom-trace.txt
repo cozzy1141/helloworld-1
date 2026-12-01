@@ -1,0 +1,9 @@
+✓ one agent · 浏览器里的个人智能体
+  http://127.0.0.1:8822/index.html
+✓ Done
+"{\"deletedDbs\":[],\"localStorageLen\":0}"
+http://127.0.0.1:8822/index.html
+✓ Done
+✓ Done
+✓ Done
+✓ Screenshot saved to ev-tested/20-tested-notice-geometry.png
