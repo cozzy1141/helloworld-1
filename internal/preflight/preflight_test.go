@@ -281,6 +281,8 @@ func testManager(t *testing.T, lease map[string]any, leasePath, controlPath stri
 		controlPath = filepath.Join(t.TempDir(), "colab-control.json")
 	}
 	p := sched.DefaultPolicy()
+	// 隔离 relay 死亡标记（ROOTFIX-L2）：测试不能读宿主真实状态。
+	t.Setenv("BRIDGE_EXECUTOR_DEAD", filepath.Join(t.TempDir(), "executor-dead.json"))
 	mgr := sched.NewManager(p, sched.OpenStore(filepath.Join(t.TempDir(), "state.json")))
 	mgr.Colab = sched.LoadColabRuntimeStateFrom(leasePath, controlPath,
 		filepath.Join(t.TempDir(), "colab-health.json"))

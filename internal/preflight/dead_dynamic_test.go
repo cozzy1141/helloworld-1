@@ -288,3 +288,41 @@ func TestChoosePoolSkipsDeadLease(t *testing.T) {
 		t.Fatalf("code=%q，期望 %q", code, sched.WaitReasonBackendUnhealthy)
 	}
 }
+
+// 非 colab 的普通后端同样受死亡信号约束：不再只按（可能陈旧的）health 判。
+func TestChooseRejectsDeadPlainBackend(t *testing.T) {
+	srv := healthServer(t, client.Health{OK: true, Name: "agent", Session: true,
+		Active: 0, MaxJobs: 2, Sessions: 0, MaxSessions: 2,
+		MemTotalMB: 12000, MemAvailMB: 11000, CPU: 2, Load1: 0.1})
+	cfg := backends(t, []map[string]any{
+		{"name": "agent", "url": srv.URL, "priority": 10, "session": true, "exec": true},
+	})
+	dir := t.TempDir()
+	deadPath := filepath.Join(dir, "executor-dead.json")
+	t.Setenv("BRIDGE_EXECUTOR_DEAD", deadPath)
+	mgr := sched.NewManager(sched.DefaultPolicy(), sched.OpenStore(filepath.Join(dir, "state.json")))
+	mgr.Colab = sched.LoadColabRuntimeStateFrom(filepath.Join(dir, "colab-lease.json"),
+		filepath.Join(dir, "colab-control.json"), filepath.Join(dir, "colab-health.json"))
+	mgr.Colab.DeadPath = deadPath
+	rep := execstate.NewReporter(execstate.Options{
+		EventsPath: filepath.Join(dir, "executor-events.jsonl"), MirrorPath: "", DeadPath: deadPath,
+	})
+	if err := rep.MarkDead("agent", time.Now(), "abnormal: 1006", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := Choose(context.Background(), loadRouter(t, cfg), mgr, Options{
+		NeedSession: true, Agent: "pi", EstMB: 80,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.OK() {
+		t.Fatalf("判死后端不应有目标：%+v", plan.Target)
+	}
+	if !strings.Contains(plan.Rejected["agent"], "executor dead") {
+		t.Fatalf("rejected=%s", plan.RejectedText())
+	}
+	if plan.RejectedCode["agent"] != sched.WaitReasonBackendUnhealthy {
+		t.Fatalf("code=%q", plan.RejectedCode["agent"])
+	}
+}
