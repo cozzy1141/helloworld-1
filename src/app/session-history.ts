@@ -23,6 +23,9 @@
  */
 
 import { createIdbAdapter, IdbAdapterError, type IdbAdapter } from "../execution/idb-adapter.ts";
+import { activeSecretValues, redactSecrets, REDACTED } from "../execution/secret-redaction.ts";
+
+export { redactSecrets, REDACTED } from "../execution/secret-redaction.ts";
 
 export interface HistoryRecord {
   id: string;
@@ -67,7 +70,6 @@ export const MAX_HISTORY_RECORDS = 30;
 export const MAX_HISTORY_BYTES = 3 * 1024 * 1024;
 /** One oversized snapshot is refused rather than evicting everything else. */
 export const MAX_RECORD_BYTES = 1.5 * 1024 * 1024;
-export const REDACTED = "[REDACTED]";
 
 const encoder = new TextEncoder();
 const bytesOf = (text: string): number => encoder.encode(text).length;
@@ -168,23 +170,9 @@ export function resolveHistoryBackend(scope: {
 
 /* -------------------------------------------------------------------- secrets */
 
-/**
- * Remove every known secret from a payload. Vault contract: secret values are
- * held by `secret-vault`/settings only; they must never reach the history
- * layer. Redaction (not rejection) keeps the rest of the transcript usable and
- * is provable by the "secret never persisted" test.
- */
-export function redactSecrets(text: string, secrets: readonly string[]): { text: string; redacted: boolean } {
-  let output = text;
-  let redacted = false;
-  for (const secret of secrets) {
-    if (!secret || secret.length < 6) continue; // too short to be a credential
-    if (!output.includes(secret)) continue;
-    output = output.split(secret).join(REDACTED);
-    redacted = true;
-  }
-  return { text: output, redacted };
-}
+// Redaction lives in `secret-redaction.ts` so every sink (this store, the
+// localStorage mirror, task/cron documents) shares one boundary. `redactSecrets`
+// and `REDACTED` are re-exported above for existing callers/tests.
 
 /* ---------------------------------------------------------------------- store */
 
@@ -294,16 +282,22 @@ export class SessionHistoryStore {
   }
 
   /**
-   * Persist one session. `secrets` are the vault values that must never hit
-   * disk; the payload is redacted before encoding when one appears.
+   * Persist one session. The redaction whitelist defaults to every value in the
+   * session `SecretSink` (provider key + MCP auth headers); `options.secrets`
+   * adds caller-specific values. Both the transcript and the sidebar title are
+   * scrubbed before encoding, so a secret echoed into either can never reach
+   * the backend bytes.
    */
   async save(record: HistoryRecord, options: { secrets?: readonly string[] } = {}): Promise<HistoryWriteResult> {
     if (!this.hasBackend()) return { stored: false, reason: "BACKEND_UNAVAILABLE", evicted: [] };
     if (!record || typeof record.id !== "string" || !record.id || typeof record.jsonl !== "string") {
       return { stored: false, reason: "EMPTY", evicted: [] };
     }
-    const { text, redacted } = redactSecrets(record.jsonl, options.secrets ?? []);
-    const payload: HistoryRecord = { ...record, jsonl: text };
+    const secrets = activeSecretValues(options.secrets ?? []);
+    const jsonl = redactSecrets(record.jsonl, secrets);
+    const title = redactSecrets(record.title, secrets);
+    const payload: HistoryRecord = { ...record, title: title.text, jsonl: jsonl.text };
+    const redacted = jsonl.redacted || title.redacted;
     const encoded = JSON.stringify(payload);
     const bytes = bytesOf(encoded);
     if (bytes > this.maxRecordBytes) return { stored: false, reason: "TOO_LARGE", evicted: [] };

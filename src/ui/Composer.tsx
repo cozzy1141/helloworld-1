@@ -16,6 +16,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 
 import type { AgentQueues, QueueKind, QueuedMessage } from "../agent/queues.ts";
+import { scrubPersistedText } from "../execution/secret-redaction.ts";
 
 export type ComposerQueueMode = "steer" | "follow-up";
 
@@ -94,12 +95,15 @@ export async function saveComposerQueue(
 ): Promise<void> {
   const db = await openDatabase();
   if (!db) return;
+  // The queue holds raw user prompts; scrub the live secret whitelist before the
+  // IndexedDB put so a pasted/echoed credential cannot become durable queue text.
+  const scrubbed = items.map((item) => ({ ...item, text: scrubPersistedText(item.text) }));
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(STORE, "readwrite");
       const store = tx.objectStore(STORE);
-      if (items.length === 0) store.delete(storageKey);
-      else store.put(items, storageKey);
+      if (scrubbed.length === 0) store.delete(storageKey);
+      else store.put(scrubbed, storageKey);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
       tx.onabort = () => resolve();

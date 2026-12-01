@@ -61,6 +61,7 @@ import type { ExecutionBackend, ExecutionBackendKind } from "../contracts/execut
 import type { Tool } from "../contracts/tool.ts";
 import type { VFS } from "../contracts/vfs.ts";
 import type { McpToolSource } from "../tools/mcpTools.ts";
+import { activeSecretValues } from "../execution/secret-redaction.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
 import { SessionStore, formatRelativeTime, titleFromPrompt, type SessionSummary } from "./sessionStore.ts";
 import { createSessionHistory, type SessionHistoryStore } from "./session-history.ts";
@@ -381,9 +382,10 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     setSessions(sessionStore.save(record));
     sessionStore.writeActiveId(activeSessionId);
     // Durable layer is best-effort by contract: a failed IDB write must never
-    // break the turn that produced it. The API key is passed so it can never
-    // be persisted even if a provider ever echoes it into the transcript.
-    void history.save(record, { secrets: [settings.apiKey] });
+    // break the turn that produced it. The whitelist is every value in the
+    // session secret sink (provider key + all MCP auth headers), not just the
+    // provider key.
+    void history.save(record, { secrets: activeSecretValues() });
   };
 
   const appendTranscript = (message: TranscriptMessage, title?: string) => {
@@ -420,7 +422,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     };
     setSessions(sessionStore.save(record));
     sessionStore.writeActiveId(id);
-    void history.save(record, { secrets: [settings.apiKey] });
+    void history.save(record, { secrets: activeSecretValues() });
     setGeneration(idleGeneration());
     setSessionRev((value) => value + 1);
     setPlusOpen(false);

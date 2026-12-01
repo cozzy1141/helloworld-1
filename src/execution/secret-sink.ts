@@ -112,6 +112,20 @@ export function defaultSecretSink(): SecretSink {
 }
 
 /**
+ * Every plaintext currently held by `sink` (never the logical keys). Persistence
+ * boundaries use this as their redaction whitelist, so a new secret class added
+ * with `put()` is covered without editing each sink.
+ */
+export function collectSecretValues(sink: SecretSink = currentSink): string[] {
+  const out: string[] = [];
+  for (const key of sink.keys()) {
+    const value = sink.get(key);
+    if (value) out.push(value);
+  }
+  return out;
+}
+
+/**
  * Swap the active sink (host/tests). Returns a restore callback so callers can
  * scope the swap instead of leaving global state dirty.
  */

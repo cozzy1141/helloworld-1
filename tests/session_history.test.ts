@@ -23,6 +23,13 @@ import {
   type HistoryRecord,
 } from "../src/app/session-history.ts";
 import { SessionStore, ACTIVE_SESSION_KEY, SESSION_STORE_KEY } from "../src/app/sessionStore.ts";
+import {
+  MemorySecretSink,
+  SETTINGS_CREDENTIAL_KEY,
+  configureSecretSink,
+  mcpAuthHeaderSecretKey,
+  resetSecretSink,
+} from "../src/execution/secret-sink.ts";
 
 const jsonlFor = (id: string, texts: string[]): string =>
   [
@@ -309,4 +316,86 @@ test("SessionStore tracks the active session id for refresh restore", () => {
 
 test("MAX_HISTORY_RECORDS stays aligned with the UI list ceiling", () => {
   assert.equal(MAX_HISTORY_RECORDS, 30);
+});
+
+/* ------------------------- every persistence sink ------------------------- */
+
+test("localStorage mirror never persists secret bytes (F1 sink A)", () => {
+  const storage = memorySessionStorage();
+  const apiKey = "sk-live-mirror-9f8e7d6c5b4a3210";
+  const store = new SessionStore(storage, () => [apiKey]);
+  store.save({
+    id: "mirror-secret",
+    opencodeSessionId: "mirror-secret",
+    title: `调用 ${apiKey}`,
+    updatedAt: 500,
+    jsonl: jsonlFor("mirror-secret", [`用这个 key：${apiKey}`, "其余对话正常"]),
+  });
+
+  const raw = storage.map.get(SESSION_STORE_KEY)!;
+  assert.ok(raw, "mirror was written");
+  assert.equal(raw.includes(apiKey), false, "secretPresentInPersistedBytes:false (mirror)");
+  assert.ok(raw.includes(REDACTED), "redaction marker present in mirror bytes");
+  assert.ok(raw.includes("其余对话正常"), "non-secret transcript text is preserved");
+});
+
+test("history localStorage fallback never persists secret bytes (F1 sink B)", async () => {
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => void map.set(key, value),
+    removeItem: (key: string) => void map.delete(key),
+    key: (index: number) => [...map.keys()][index] ?? null,
+    get length() {
+      return map.size;
+    },
+  };
+  const apiKey = "sk-live-fallback-9f8e7d6c5b4a3210";
+  const store = new SessionHistoryStore({ backend: createStorageBackend(storage) });
+  const result = await store.save(recordFor("fallback-secret", 600, [`key=${apiKey}`]), { secrets: [apiKey] });
+  assert.equal(result.stored, true);
+  assert.equal(result.redacted, true);
+
+  const recordKey = `${HISTORY_KEY_PREFIX}fallback-secret`;
+  const rawRecord = map.get(recordKey)!;
+  const rawIndex = map.get("oa.history.index.v1")!;
+  assert.equal(rawRecord.includes(apiKey), false, "secretPresentInPersistedBytes:false (history fallback)");
+  assert.equal(rawIndex.includes(apiKey), false, "index bytes carry no secret");
+  assert.ok(rawRecord.includes(REDACTED));
+});
+
+test("expanded whitelist covers provider key and every MCP auth header", async () => {
+  const sink = new MemorySecretSink();
+  const restore = configureSecretSink(sink);
+  try {
+    const providerKey = "sk-live-provider-9f8e7d6c5b4a3210";
+    const mcpKey = "mcp-header-value-9f8e7d6c5b4a3210";
+    sink.put(SETTINGS_CREDENTIAL_KEY, providerKey);
+    sink.put(mcpAuthHeaderSecretKey("scan_server", "X-Scan-Key"), mcpKey);
+
+    const storage = memorySessionStorage();
+    // No explicit provider: the store's default whitelist is the live sink.
+    const mirror = new SessionStore(storage);
+    mirror.save({
+      id: "sink",
+      opencodeSessionId: "sink",
+      title: "sink",
+      updatedAt: 700,
+      jsonl: jsonlFor("sink", [`provider=${providerKey}`, `mcp=${mcpKey}`]),
+    });
+    const rawMirror = storage.map.get(SESSION_STORE_KEY)!;
+    assert.equal(rawMirror.includes(providerKey), false, "provider key absent from mirror bytes");
+    assert.equal(rawMirror.includes(mcpKey), false, "MCP header value absent from mirror bytes");
+
+    const backend = createMemoryBackend();
+    const history = new SessionHistoryStore({ backend });
+    await history.save(recordFor("sink-idb", 800, [`provider=${providerKey}`, `mcp=${mcpKey}`]));
+    const rawHistory = await backend.get(`${HISTORY_KEY_PREFIX}sink-idb`);
+    assert.ok(rawHistory);
+    assert.equal(rawHistory!.includes(providerKey), false, "provider key absent from history bytes");
+    assert.equal(rawHistory!.includes(mcpKey), false, "MCP value absent even without an explicit secrets arg");
+  } finally {
+    restore();
+    resetSecretSink();
+  }
 });

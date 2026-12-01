@@ -21,6 +21,8 @@
  * Pure module: no DOM access at module scope, no timers, no network.
  */
 
+import { activeSecretValues, redactSecrets } from "../execution/secret-redaction.ts";
+
 // ---------------------------------------------------------------------------
 // Cron expression parser
 // ---------------------------------------------------------------------------
@@ -374,7 +376,19 @@ function emptyDocument(now: number): CronDocument {
 }
 
 export function serializeCronDocument(document: CronDocument): string {
-  return JSON.stringify(document);
+  const secrets = activeSecretValues();
+  const scrubbed: CronDocument = {
+    ...document,
+    schedules: document.schedules.map((schedule) => ({
+      ...schedule,
+      title: redactSecrets(schedule.title, secrets).text,
+      brief: redactSecrets(schedule.brief, secrets).text,
+    })),
+    events: document.events.map((event) =>
+      event.detail === undefined ? event : { ...event, detail: redactSecrets(event.detail, secrets).text },
+    ),
+  };
+  return JSON.stringify(scrubbed);
 }
 
 export function parseCronDocument(raw: string | null | undefined, now = Date.now()): CronDocument {

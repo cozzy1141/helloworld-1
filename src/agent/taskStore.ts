@@ -14,6 +14,8 @@
  * No DOM access at module scope; localStorage is probed lazily.
  */
 
+import { activeSecretValues, redactSecrets } from "../execution/secret-redaction.ts";
+
 import {
   buildTaskTree,
   createTask,
@@ -53,8 +55,18 @@ interface SerializedTasks {
 const DOC_VERSION = 1;
 
 function serializeTasks(tasks: readonly Task[], now: number): string {
-  const doc: SerializedTasks = { version: DOC_VERSION, updatedAt: now, tasks: tasks.map(cloneTask) };
+  const secrets = activeSecretValues();
+  const doc: SerializedTasks = { version: DOC_VERSION, updatedAt: now, tasks: tasks.map((task) => scrubTask(task, secrets)) };
   return JSON.stringify(doc);
+}
+
+/** Task title/goal/acceptance are user text; a secret echoed there is scrubbed. */
+function scrubTask(task: Task, secrets: readonly string[]): Task {
+  const clean = cloneTask(task);
+  clean.title = redactSecrets(clean.title, secrets).text;
+  clean.goal = redactSecrets(clean.goal, secrets).text;
+  clean.acceptance = clean.acceptance.map((item) => ({ ...item, text: redactSecrets(item.text, secrets).text }));
+  return clean;
 }
 
 function parseTasks(raw: string | null | undefined): Task[] {

@@ -10,6 +10,8 @@
  * Ownership: App shell (session persistence for the UI).
  */
 
+import { activeSecretValues, redactSecrets } from "../execution/secret-redaction.ts";
+
 export interface StoredSession {
   /** Stable id of this session; also the x-opencode-session header value. */
   id: string;
@@ -84,10 +86,23 @@ export function formatRelativeTime(timestamp: number, now = Date.now()): string 
 
 export class SessionStore {
   private readonly storage: SessionStorageLike | undefined;
+  private readonly secrets: () => readonly string[];
   private memory: StoredSession[] = [];
 
-  constructor(storage: SessionStorageLike | undefined = browserStorage()) {
+  constructor(
+    storage: SessionStorageLike | undefined = browserStorage(),
+    secrets: () => readonly string[] = () => activeSecretValues(),
+  ) {
     this.storage = storage;
+    this.secrets = secrets;
+  }
+
+  /** Scrub both fields a secret can be echoed into (transcript + sidebar title). */
+  private sanitize(record: StoredSession, secrets: readonly string[]): StoredSession {
+    const jsonl = redactSecrets(record.jsonl, secrets);
+    const title = redactSecrets(record.title, secrets);
+    if (!jsonl.redacted && !title.redacted) return record;
+    return { ...record, jsonl: jsonl.text, title: title.text };
   }
 
   /** All records, newest first. Malformed storage is ignored, never trusted as content. */
@@ -104,7 +119,19 @@ export class SessionStore {
         records = this.memory;
       }
     }
-    return records.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_SESSIONS);
+    const secrets = this.secrets();
+    const sanitized = records.map((record) => this.sanitize(record, secrets));
+    // A mirror written by an older build may still carry plaintext. Scrub it on
+    // read as well, and rewrite the key so the plaintext does not survive until
+    // the next save.
+    if (this.storage && sanitized.some((record, index) => record !== records[index])) {
+      try {
+        this.storage.setItem(SESSION_STORE_KEY, JSON.stringify(sanitized));
+      } catch {
+        // Best-effort migration; the returned view is already clean.
+      }
+    }
+    return sanitized.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_SESSIONS);
   }
 
   list(): SessionSummary[] {
@@ -171,7 +198,8 @@ export class SessionStore {
 
   /** Sort, cap by count and bytes, persist once. Shared by save/remove/merge. */
   private commit(records: readonly StoredSession[]): SessionSummary[] {
-    const sorted = records.slice().sort((a, b) => b.updatedAt - a.updatedAt);
+    const secrets = this.secrets();
+    const sorted = records.map((record) => this.sanitize(record, secrets)).sort((a, b) => b.updatedAt - a.updatedAt);
     const kept: StoredSession[] = [];
     let bytes = 2; // JSON array brackets
     for (const record of sorted) {
