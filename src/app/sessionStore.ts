@@ -32,7 +32,16 @@ export interface SessionStorageLike {
 }
 
 export const SESSION_STORE_KEY = "oa.wave3.sessions.v1";
-const MAX_SESSIONS = 30;
+/** Key holding the id of the session that must be reopened after a refresh. */
+export const ACTIVE_SESSION_KEY = "oa.wave3.active.v1";
+export const MAX_SESSIONS = 30;
+/**
+ * Byte ceiling for the localStorage mirror. localStorage is ≈5 MB per origin;
+ * a session JSONL can be hundreds of KB, so the mirror evicts oldest records
+ * instead of letting one quota error wipe the whole list (that failure mode is
+ * why the durable copy lives in IndexedDB — see `session-history.ts`).
+ */
+export const MAX_STORE_BYTES = 3 * 1024 * 1024;
 
 function browserStorage(): SessionStorageLike | undefined {
   try {
@@ -109,13 +118,72 @@ export class SessionStore {
   /** Upsert one real session and return the refreshed summary list. */
   save(record: StoredSession): SessionSummary[] {
     if (!record.id || !record.jsonl) return this.list();
-    const next = [record, ...this.all().filter((item) => item.id !== record.id)]
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, MAX_SESSIONS);
-    this.memory = next;
+    const next = [record, ...this.all().filter((item) => item.id !== record.id)];
+    return this.commit(next);
+  }
+
+  /**
+   * Delete one session from the list (UI delete action). Returns the refreshed
+   * summaries; deleting an unknown id is a no-op, never an error.
+   */
+  remove(id: string): SessionSummary[] {
+    if (!id) return this.list();
+    return this.commit(this.all().filter((item) => item.id !== id));
+  }
+
+  /**
+   * Merge records restored from the durable (IndexedDB) layer. Newest wins per
+   * id; the byte/count ceiling is applied afterwards, so hydration can never
+   * exceed what the synchronous store is willing to hold.
+   */
+  merge(records: readonly StoredSession[]): SessionSummary[] {
+    const byId = new Map<string, StoredSession>();
+    for (const record of this.all()) byId.set(record.id, record);
+    for (const record of records) {
+      if (!isStoredSession(record) || !record.id || !record.jsonl) continue;
+      const existing = byId.get(record.id);
+      if (!existing || record.updatedAt >= existing.updatedAt) byId.set(record.id, record);
+    }
+    return this.commit([...byId.values()]);
+  }
+
+  /** Id of the session that was active when the page last unloaded (if any). */
+  readActiveId(): string | undefined {
+    if (!this.storage) return this.memoryActive;
+    try {
+      return this.storage.getItem(ACTIVE_SESSION_KEY) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  writeActiveId(id: string): void {
+    this.memoryActive = id;
+    if (!this.storage) return;
+    try {
+      this.storage.setItem(ACTIVE_SESSION_KEY, id);
+    } catch {
+      // Blocked storage: the in-memory id still drives this page's restore.
+    }
+  }
+
+  private memoryActive: string | undefined;
+
+  /** Sort, cap by count and bytes, persist once. Shared by save/remove/merge. */
+  private commit(records: readonly StoredSession[]): SessionSummary[] {
+    const sorted = records.slice().sort((a, b) => b.updatedAt - a.updatedAt);
+    const kept: StoredSession[] = [];
+    let bytes = 2; // JSON array brackets
+    for (const record of sorted) {
+      const size = record.jsonl.length;
+      if (kept.length > 0 && (kept.length >= MAX_SESSIONS || bytes + size > MAX_STORE_BYTES)) continue;
+      kept.push(record);
+      bytes += size;
+    }
+    this.memory = kept;
     if (this.storage) {
       try {
-        this.storage.setItem(SESSION_STORE_KEY, JSON.stringify(next));
+        this.storage.setItem(SESSION_STORE_KEY, JSON.stringify(kept));
       } catch {
         // Storage may be full or blocked; in-memory state still works.
       }
