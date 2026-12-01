@@ -1,0 +1,253 @@
+{
+  "browser": "available",
+  "chromium_version": "159.0.8154.6",
+  "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36",
+  "generated_at": "2026-11-30T03:25:13.046Z",
+  "headless": true,
+  "scope": {
+    "page": "indexedDB + localStorage",
+    "worker": "indexedDB, no localStorage"
+  },
+  "results": {
+    "put": {
+      "page": true,
+      "worker": true
+    },
+    "get": {
+      "page": true,
+      "worker": true
+    },
+    "evict": {
+      "page": true,
+      "worker": true
+    },
+    "quota": {
+      "page": true,
+      "worker": true
+    }
+  },
+  "cases": [
+    {
+      "id": "IDB-01",
+      "name": "page: real Chromium IDB put/get/overwrite/list/delete/clear",
+      "status": "pass",
+      "ok": true,
+      "detail": "页面 put 两次覆盖后 get.alpha.n=3；list=[\"alpha\",\"beta\"]；delete.beta=true，删除后 list=[\"alpha\"]、get.beta=null；clear 后条目数=0。",
+      "evidence": {
+        "get": {
+          "n": 3
+        },
+        "list": [
+          "alpha",
+          "beta"
+        ],
+        "deleted": true,
+        "afterDelete": [
+          "alpha"
+        ],
+        "missing": null,
+        "afterClear": 0,
+        "openedErrorType": "function",
+        "scope": {
+          "indexedDB": "object",
+          "localStorage": "object"
+        }
+      }
+    },
+    {
+      "id": "IDB-02",
+      "name": "page: navigator.storage.estimate numbers + graceful degradation",
+      "status": "pass",
+      "ok": true,
+      "detail": "页面 estimate 可用：quota=10737491968 bytes，usage=73728 bytes；注入 storage:null 时返回 available=false（error=\"navigator.storage.estimate is unavailable\"），无未捕获异常。",
+      "evidence": {
+        "estimate": {
+          "available": true,
+          "usage": 73728,
+          "quota": 10737491968,
+          "source": "navigator.storage.estimate"
+        },
+        "degraded": {
+          "available": false,
+          "error": "navigator.storage.estimate is unavailable",
+          "source": "navigator.storage.estimate"
+        },
+        "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36"
+      }
+    },
+    {
+      "id": "IDB-03",
+      "name": "page: LRU eviction under entry threshold (count before/after)",
+      "status": "pass",
+      "ok": true,
+      "detail": "页面 maxEntries=2：第四次 put 前条目数=3，驱逐=[\"mid\"]，驱逐后=2；list=[\"new1\",\"new2\"]。",
+      "evidence": {
+        "report": {
+          "at": 1796009112295,
+          "reason": "entries",
+          "before": 3,
+          "after": 2,
+          "removed": [
+            "mid"
+          ],
+          "bytesBefore": 28,
+          "bytesAfter": 20
+        },
+        "remaining": [
+          "new1",
+          "new2"
+        ]
+      }
+    },
+    {
+      "id": "IDB-04",
+      "name": "page: quota fault on real IDB write throws typed error, no fake success",
+      "status": "pass",
+      "ok": true,
+      "detail": "页面在真实 IDB 事务上注入 DOMException(QuotaExceededError)：适配器抛 code=IDB_QUOTA_EXCEEDED；旧值 keep={\"version\":1} 未变，huge=null，总条目=1（无内存假成功）。",
+      "evidence": {
+        "error": {
+          "name": "IdbAdapterError",
+          "code": "IDB_QUOTA_EXCEEDED",
+          "message": "idb adapter: put: injected quota exhaustion",
+          "detailName": "QuotaExceededError"
+        },
+        "kept": {
+          "version": 1
+        },
+        "huge": null,
+        "count": 1
+      }
+    },
+    {
+      "id": "IDB-05",
+      "name": "worker: real Chromium DedicatedWorker IDB put/get/overwrite/list/delete/clear",
+      "status": "pass",
+      "ok": true,
+      "detail": "Worker put/覆盖后 get.w1.n=3，list=[\"w1\",\"w2\"]；delete.w2=true，删除后 list=[\"w1\"]、get.w2=null；clear 后=0。",
+      "evidence": {
+        "reply": {
+          "id": "0u7spo9qeq4",
+          "ok": true,
+          "value": {
+            "get": {
+              "n": 3
+            },
+            "list": [
+              "w1",
+              "w2"
+            ],
+            "deleted": true,
+            "afterDelete": [
+              "w1"
+            ],
+            "missing": null,
+            "afterClear": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "IDB-06",
+      "name": "worker: navigator.storage.estimate numbers + graceful degradation",
+      "status": "pass",
+      "ok": true,
+      "detail": "Worker estimate：quota=10737713152 bytes，usage=294912 bytes；storage:null → available=false。",
+      "evidence": {
+        "reply": {
+          "id": "sfuhbp0jv6k",
+          "ok": true,
+          "value": {
+            "real": {
+              "available": true,
+              "usage": 294912,
+              "quota": 10737713152,
+              "source": "navigator.storage.estimate"
+            },
+            "noStorage": {
+              "available": false,
+              "error": "navigator.storage.estimate is unavailable",
+              "source": "navigator.storage.estimate"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "IDB-07",
+      "name": "worker: LRU eviction under entry threshold (count before/after)",
+      "status": "pass",
+      "ok": true,
+      "detail": "Worker maxEntries=2：驱逐前=3，驱逐=[\"mid\"]，驱逐后=2；list=[\"new1\",\"new2\"]。",
+      "evidence": {
+        "reply": {
+          "id": "hdje1b2u126",
+          "ok": true,
+          "value": {
+            "report": {
+              "at": 1796009112760,
+              "reason": "entries",
+              "before": 3,
+              "after": 2,
+              "removed": [
+                "mid"
+              ],
+              "bytesBefore": 28,
+              "bytesAfter": 20
+            },
+            "remaining": [
+              "new1",
+              "new2"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "IDB-08",
+      "name": "worker: quota fault on real IDB write throws typed error, no fake success",
+      "status": "pass",
+      "ok": true,
+      "detail": "Worker 注入 DOMException(QuotaExceededError)：code=IDB_QUOTA_EXCEEDED；keep={\"version\":1}，huge=null，总条目=1。",
+      "evidence": {
+        "reply": {
+          "id": "112c7wff0bi",
+          "ok": true,
+          "value": {
+            "error": {
+              "name": "IdbAdapterError",
+              "code": "IDB_QUOTA_EXCEEDED",
+              "message": "idb adapter: put: injected quota exhaustion",
+              "detailName": "QuotaExceededError"
+            },
+            "kept": {
+              "version": 1
+            },
+            "huge": null,
+            "count": 1
+          }
+        }
+      }
+    },
+    {
+      "id": "IDB-09",
+      "name": "worker scope facts: indexedDB available, localStorage absent",
+      "status": "pass",
+      "ok": true,
+      "detail": "Worker 内 typeof indexedDB=object，typeof localStorage=undefined，navigator.storage.estimate=function；UA=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36。",
+      "evidence": {
+        "reply": {
+          "id": "4tpu1sptblr",
+          "ok": true,
+          "value": {
+            "indexedDB": "object",
+            "localStorage": "undefined",
+            "navigatorStorageEstimate": "function",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36",
+            "isDedicatedWorkerGlobalScope": true
+          }
+        }
+      }
+    }
+  ]
+}

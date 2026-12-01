@@ -27,12 +27,14 @@ import { createToolLoop, type ToolLoop } from "../agent/toolLoop.ts";
 import { runGenerationTurn } from "../agent/turn.ts";
 import { AgentQueues } from "../agent/queues.ts";
 import { TaskStore, createMemoryTaskPersistence } from "../agent/taskStore.ts";
-import type { SessionEntry } from "../compaction/entries.ts";
+import type { TranscriptMessage } from "../compaction/entries.ts";
 import { CronStore, createMemoryCronPersistence, type CreateScheduleInput } from "../cron/schedules.ts";
 import { createCronTicker, type CronTicker } from "../cron/wake.ts";
 import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
 import { lookupModel, makePriceCost, type CatalogSnapshot } from "../providers/catalog.ts";
 import { createGatewayStreamFn } from "../providers/gateway-stream.ts";
+import { resolveProviderCredential } from "../providers/credential.ts";
+import type { CredentialResolver } from "../execution/host-credentials.ts";
 import { attemptUsageId, UsageLedger } from "../providers/metering.ts";
 import { createProviderRegistry, type ProviderRegistry } from "../providers/registry.ts";
 import {
@@ -43,8 +45,9 @@ import {
   saveSettings,
   type AppSettings,
 } from "../providers/settings.ts";
+import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelLabel } from "../providers/composerModels.ts";
 import { SessionManager } from "../session/manager.ts";
-import { Approval, ApprovalController } from "../ui/Approval.tsx";
+import { Approval, ApprovalController, approvalBeforeToolCall } from "../ui/Approval.tsx";
 import { BudgetGate } from "../ui/BudgetGate.tsx";
 import { Composer } from "../ui/Composer.tsx";
 import { CronPanel } from "../ui/CronPanel.tsx";
@@ -58,6 +61,7 @@ import type { Tool } from "../contracts/tool.ts";
 import type { VFS } from "../contracts/vfs.ts";
 import type { McpToolSource } from "../tools/mcpTools.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
+import { SessionStore, formatRelativeTime, titleFromPrompt, type SessionSummary } from "./sessionStore.ts";
 
 export interface Wave3AppOptions {
   systemPrompt?: string;
@@ -76,6 +80,10 @@ export interface Wave3AppOptions {
   /** Fail-closed default: write tools stay hidden unless explicitly allowlisted. */
   mcpReadOnlyMode?: boolean;
   mcpAllowWriteTools?: string[];
+  /** Optional resolver injection; absent means the unchanged env default. */
+  credentialResolver?: CredentialResolver;
+  /** Optional vault entry name; does not change env-mode values. */
+  credentialKey?: string;
   budgetLimits?: ConstructorParameters<typeof Budget>[0];
   /**
    * Stored per-session id to reuse on restore (from the session JSONL header).
@@ -99,6 +107,9 @@ export interface Wave3Services {
   proposedChanges: FileChange[];
   /** Browser-side provider registry — built only from providers/* subpaths. */
   registry: ProviderRegistry;
+  /** Optional credential resolver injected by the host (vault mode only). */
+  credentialResolver?: CredentialResolver;
+  credentialKey?: string;
   /** models.dev snapshot (vendored, never fetched at runtime). */
   catalog: CatalogSnapshot;
   catalogAsOf: string;
@@ -129,46 +140,8 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     header: { opencodeSessionId },
   });
-  manager.appendMessage({
-    role: "assistant",
-    content: [{ type: "text", text: "Wave 3 App 外壳已挂载。" }],
-    timestamp: new Date().toISOString(),
-  });
-  // Demo metadata entries so the preview shell exercises the four Pi entry
-  // kinds that previously fell back to the generic "?" node.
-  const metaDemo: SessionEntry[] = [
-    {
-      type: "thinking_level_change",
-      id: "demo-thinking-level",
-      parentId: null,
-      timestamp: new Date().toISOString(),
-      thinkingLevel: "high",
-    },
-    {
-      type: "label",
-      id: "demo-label",
-      parentId: null,
-      timestamp: new Date().toISOString(),
-      label: "wave4-entry-rendering",
-    },
-    {
-      type: "custom",
-      id: "demo-custom",
-      parentId: null,
-      timestamp: new Date().toISOString(),
-      customType: "wave4.demo",
-      data: { source: "preview shell" },
-    },
-    {
-      type: "system_checkpoint",
-      id: "demo-system-checkpoint",
-      parentId: null,
-      timestamp: new Date().toISOString(),
-      message: { role: "system", content: "Wave 4 演示系统提示快照" },
-      meta: { checkpoint: true },
-    },
-  ];
-  for (const entry of metaDemo) manager.append(entry);
+  // No seeded assistant text and no demo metadata entries: a fresh app starts
+  // with an honest empty session. Every tree node must come from a real event.
 
   const queues = new AgentQueues<AgentMessage>();
   const taskStore = await TaskStore.open({ persistence: createMemoryTaskPersistence() });
@@ -249,6 +222,8 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     mcp,
     proposedChanges: options.proposedChanges ?? [],
     registry,
+    ...(options.credentialResolver ? { credentialResolver: options.credentialResolver } : {}),
+    ...(options.credentialKey ? { credentialKey: options.credentialKey } : {}),
     catalog,
     catalogAsOf,
     usage,
@@ -307,10 +282,41 @@ function assistantText(message: AgentMessage | undefined): string {
     .join("");
 }
 
+/** A fenced block rendered as a real code card, never as literal ``` text. */
+export function CodeCard({ language, code }: { language: string; code: string }): ReactElement {
+  const [feedback, setFeedback] = useState<"idle" | "copied" | "failed">("idle");
+  const copy = async () => {
+    try {
+      await navigator.clipboard?.writeText(code);
+      setFeedback(navigator.clipboard ? "copied" : "failed");
+    } catch {
+      setFeedback("failed");
+    }
+    window.setTimeout(() => setFeedback("idle"), 1600);
+  };
+  return (
+    <section className="wb-code-card" data-testid="code-block" data-language={language}>
+      <header className="wb-code-head">
+        <code className="wb-code-lang">{language}</code>
+        <button type="button" data-testid="code-copy" className="wb-code-copy" onClick={() => void copy()}>
+          {feedback === "copied" ? "✓ 已复制" : feedback === "failed" ? "复制失败" : "复制代码"}
+        </button>
+      </header>
+      <pre className="wb-code-pre"><code>{code}</code></pre>
+    </section>
+  );
+}
+
 export function Wave3App({ services }: Wave3AppProps): ReactElement {
-  const { manager, opencodeSessionId, queues, taskStore, cronStore, ticker, budget, approvals, terminal, mcp } = services;
+  const { queues, taskStore, cronStore, ticker, budget, approvals, terminal, mcp } = services;
+  const sessionStoreRef = useRef<SessionStore | undefined>(undefined);
+  if (!sessionStoreRef.current) sessionStoreRef.current = new SessionStore();
+  const sessionStore = sessionStoreRef.current;
+  const [manager, setManager] = useState(services.manager);
+  const [activeSessionId, setActiveSessionId] = useState(services.opencodeSessionId);
+  const [sessions, setSessions] = useState<SessionSummary[]>(() => sessionStore.list());
   const [budgetSnapshot, setBudgetSnapshot] = useState<BudgetSnapshot>(() => budget.snapshot());
-  const [, setSessionRev] = useState(0);
+  const [sessionRev, setSessionRev] = useState(0);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [generation, setGeneration] = useState<GenerationState>(idleGeneration);
   const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
@@ -355,27 +361,96 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     applySettings({ ...settings, ...patch });
   };
 
-  const onSend = async (text: string) => {
-    const user = userMessage(text);
-    manager.appendMessage({
-      role: "user",
-      content: [{ type: "text", text }],
+  /** Persist the live manager as the one JSONL record the sidebar reads. */
+  const saveActiveSession = (title?: string) => {
+    const previous = sessionStore.get(activeSessionId);
+    setSessions(
+      sessionStore.save({
+        id: activeSessionId,
+        opencodeSessionId: activeSessionId,
+        title: title ?? previous?.title ?? "未命名会话",
+        updatedAt: Date.now(),
+        jsonl: manager.toJsonl(),
+      }),
+    );
+  };
+
+  const appendTranscript = (message: TranscriptMessage, title?: string) => {
+    manager.appendMessage(message);
+    saveActiveSession(title);
+    setSessionRev((value) => value + 1);
+  };
+
+  /** ＋新建任务: a fresh manager + session id, not a cosmetic focus change. */
+  const startNewSession = () => {
+    abortRef.current?.abort();
+    busyRef.current = false;
+    const id = globalThis.crypto?.randomUUID?.() ?? `session-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const fresh = SessionManager.inMemory({
+      systemPrompt: services.systemPrompt,
+      header: { opencodeSessionId: id },
+    });
+    fresh.append({
+      type: "custom",
+      id: globalThis.crypto?.randomUUID?.() ?? `custom-${Date.now()}`,
+      parentId: null,
+      customType: "session.created",
+      data: { sessionId: id },
       timestamp: new Date().toISOString(),
     });
+    setManager(fresh);
+    setActiveSessionId(id);
+    setSessions(
+      sessionStore.save({
+        id,
+        opencodeSessionId: id,
+        title: "未命名会话",
+        updatedAt: Date.now(),
+        jsonl: fresh.toJsonl(),
+      }),
+    );
+    setGeneration(idleGeneration());
+    setSessionRev((value) => value + 1);
+    setPlusOpen(false);
+    setDrawerOpen(false);
+    window.setTimeout(() => document.getElementById("composer-input")?.focus(), 0);
+  };
+
+  /** Clicking a real recent task restores its JSONL instead of showing a fake list item. */
+  const openRecentSession = (id: string) => {
+    const record = sessionStore.get(id);
+    if (!record) return;
+    abortRef.current?.abort();
+    busyRef.current = false;
+    const restored = SessionManager.fromJsonl(record.jsonl, services.systemPrompt);
+    setManager(restored);
+    setActiveSessionId(record.opencodeSessionId || record.id);
+    setGeneration(idleGeneration());
+    setSessionRev((value) => value + 1);
+    setDrawerOpen(false);
+  };
+
+  const onSend = async (text: string) => {
+    const user = userMessage(text);
+    const existing = sessionStore.get(activeSessionId);
+    const title =
+      !existing || existing.title === "未命名会话" ? titleFromPrompt(text) : undefined;
+    appendTranscript(
+      { role: "user", content: [{ type: "text", text }], timestamp: new Date().toISOString() },
+      title,
+    );
     terminal.pushLine("system", `user ▸ ${text}`);
     budget.recordTokens(Math.ceil(text.length / 4));
     setBudgetSnapshot(budget.snapshot());
-    setSessionRev((value) => value + 1);
 
     if (busyRef.current) {
       const note = "上一条生成仍在进行；当前输入已记入会话，但未排队发送给模型。";
-      manager.appendMessage({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
+      appendTranscript({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
       setGeneration((current) => ({ ...current, phase: "error", status: note }));
-      setSessionRev((value) => value + 1);
       return;
     }
 
-    const active = { ...settings, baseUrl: settings.baseUrl.replace(/\/$/, "") };
+    let active = { ...settings, baseUrl: settings.baseUrl.replace(/\/$/, "") };
     const label = `${active.provider}/${active.modelId}`;
     const startedAt = Date.now();
     const turnId = `wave6-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
@@ -389,11 +464,33 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       usage: { input: 0, output: 0, cost: 0, costSource: "none" },
     });
 
+    // Provider call-site adoption (14C3, kept across the beautify refactor): default
+    // env mode returns the settings key verbatim; vault mode is fail-closed and
+    // never falls back to env.
+    try {
+      active = {
+        ...active,
+        apiKey: await resolveProviderCredential({
+          legacyApiKey: active.apiKey,
+          ...(services.credentialKey ? { credentialKey: services.credentialKey } : {}),
+          ...(services.credentialResolver ? { resolver: services.credentialResolver } : {}),
+        }),
+      };
+    } catch (error) {
+      const message = safeError(error, active.apiKey);
+      appendTranscript({
+        role: "assistant",
+        content: [{ type: "text", text: `生成失败：${message}` }],
+        timestamp: new Date().toISOString(),
+      });
+      setGeneration((current) => ({ ...current, phase: "error", status: message, totalMs: Date.now() - startedAt }));
+      return;
+    }
+
     if (!active.apiKey.trim()) {
       const note = "生成未发起：点右上角 ▤ 打开右侧面板，在「模型与网关」填入自己的 API key（仅保存在浏览器 localStorage）。";
-      manager.appendMessage({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
+      appendTranscript({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
       setGeneration((current) => ({ ...current, phase: "error", status: note, totalMs: Date.now() - startedAt }));
-      setSessionRev((value) => value + 1);
       return;
     }
 
@@ -427,12 +524,11 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         if (assistant.stopReason === "error" || assistant.stopReason === "aborted") {
           providerError = safeError(assistant.errorMessage || `provider stopped: ${assistant.stopReason}`, active.apiKey);
           const detail = `模型请求失败（${assistant.stopReason}）：${providerError}`;
-          manager.appendMessage({
+          appendTranscript({
             role: "assistant",
             content: [{ type: "text", text: detail }],
             timestamp: new Date().toISOString(),
           });
-          setSessionRev((value) => value + 1);
           return;
         }
         const mapped = services.usage.recordPi({
@@ -465,7 +561,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       if (!provider) throw new Error(`provider ${active.provider} 未注册`);
       const model = services.registry.getModel(active.provider, active.modelId);
       if (!model) throw new Error(`model ${label} 不在注册表中`);
-      const streamFn = createGatewayStreamFn(provider, active, undefined, undefined, opencodeSessionId);
+      const streamFn = createGatewayStreamFn(provider, active, undefined, undefined, activeSessionId);
       const produced = await runGenerationTurn({
         model,
         systemPrompt: services.systemPrompt,
@@ -476,12 +572,14 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         signal: controller.signal,
         onEvent: handleEvent,
         tools: services.generationTools,
+        // Real ask-mode gate: no tool executes before the human decides.
+        beforeToolCall: approvalBeforeToolCall(approvals),
       });
       if (providerError) throw new Error(providerError);
       const finalText = produced.map((message) => assistantText(message)).join("").trim();
       const textToShow = finalText || streamText.trim();
       if (!textToShow) throw new Error("模型返回空内容（没有可展示的生成文本）");
-      manager.appendMessage({
+      appendTranscript({
         role: "assistant",
         content: [{ type: "text", text: textToShow }],
         timestamp: new Date().toISOString(),
@@ -494,10 +592,9 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         firstTokenMs,
         totalMs: Date.now() - startedAt,
       }));
-      setSessionRev((value) => value + 1);
     } catch (error) {
       const message = safeError(error, active.apiKey);
-      manager.appendMessage({
+      appendTranscript({
         role: "assistant",
         content: [{ type: "text", text: `生成失败：${message}` }],
         timestamp: new Date().toISOString(),
@@ -509,7 +606,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         status: message,
         totalMs: Date.now() - startedAt,
       }));
-      setSessionRev((value) => value + 1);
     } finally {
       busyRef.current = false;
       abortRef.current = null;
@@ -549,22 +645,38 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [rightOpen, setRightOpen] = useState(false);
   const [rightFull, setRightFull] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [activeTab, setActiveTab] = useState<"new">("new");
-  const [activeTask, setActiveTask] = useState(0);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [query, setQuery] = useState("");
   const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
-  const [model, setModel] = useState("Auto");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const recentTasks = [
-    { title: "Wave 3 App shell 布局改版（聊天优先）", date: "刚刚" },
-    { title: "整理 11 种 Session entry 的渲染与回归", date: "1分钟前" },
-    { title: "MCP 服务器配置与只读工具门禁", date: "11月19日" },
-    { title: "预算 / 审批 / Terminal 工作流联调", date: "11月18日" },
-    { title: "一次很长的任务标题用来验证侧边栏截断与跑马灯滚动效果不会溢出", date: "11月17日" },
-  ];
-  const visibleTasks = recentTasks.filter((task) => task.title.toLowerCase().includes(query.trim().toLowerCase()));
+  // Close transient popovers on Escape / outside click — a menu that stays open
+  // after the mouse leaves is one of the "dead control" smells from the audit.
+  useEffect(() => {
+    if (!plusOpen && !modelOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPlusOpen(false);
+        setModelOpen(false);
+      }
+    };
+    const onPointerDown = (event: PointerEvent | MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (plusOpen && !target.closest(".wb-plus-wrap")) setPlusOpen(false);
+      if (modelOpen && !target.closest(".wb-model-wrap")) setModelOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [plusOpen, modelOpen]);
+
+  // The chip is a view of `settings` — the same object generation reads.
+  const presetLabel = composerModelLabel(settings);
+  const activeModelKey = `${settings.provider}/${settings.modelId}`;
+  const model = `${presetLabel} · ${activeModelKey}`;
 
   const messageText = (content: unknown): string => {
     if (typeof content === "string") return content;
@@ -578,9 +690,35 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
 
   const focusComposer = () => {
     setDrawerOpen(false);
-    setActiveTab("new");
-    const field = document.querySelector<HTMLTextAreaElement>('[data-testid="composer"] textarea');
+    const field = document.getElementById("composer-input") as HTMLTextAreaElement | null;
     field?.focus();
+  };
+
+  /** Render assistant text: fenced blocks become real code cards with copy feedback. */
+  const renderMessageBody = (text: string) => {
+    const parts: ReactElement[] = [];
+    const fence = /```([\w.+-]*)\n?([\s\S]*?)```/g;
+    let last = 0;
+    let match: RegExpExecArray | null;
+    while ((match = fence.exec(text)) !== null) {
+      if (match.index > last) {
+        parts.push(
+          <div className="wb-assistant-text" key={`t-${last}`} data-testid="assistant-text">
+            {text.slice(last, match.index)}
+          </div>,
+        );
+      }
+      parts.push(<CodeCard key={`c-${match.index}`} language={match[1] || "code"} code={match[2].replace(/\n$/, "")} />);
+      last = match.index + match[0].length;
+    }
+    if (last < text.length) {
+      parts.push(
+        <div className="wb-assistant-text" key={`t-${last}`} data-testid="assistant-text">
+          {text.slice(last)}
+        </div>,
+      );
+    }
+    return parts.length > 0 ? parts : <div className="wb-assistant-text">{text}</div>;
   };
 
   return (
@@ -591,6 +729,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       data-right-open={rightOpen}
       data-right-full={rightFull}
       data-sidebar-collapsed={sidebarCollapsed}
+      data-session-rev={sessionRev}
     >
       <style>{WORKBUDDY_CSS}</style>
 
@@ -619,15 +758,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           <strong className="wb-brand-name">one-agent</strong>
           <button
             type="button"
-            className="wb-icon-btn"
-            data-testid="sidebar-search"
-            aria-label="全局搜索"
-            onClick={() => setSearchOpen(true)}
-          >
-            ⌕
-          </button>
-          <button
-            type="button"
             className="wb-icon-btn wb-collapse-btn"
             data-testid="sidebar-collapse"
             aria-label="收起侧边栏"
@@ -637,44 +767,45 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           </button>
         </div>
 
-        <div className="wb-tabs" role="tablist" aria-label="侧边栏视图">
-          <button type="button" role="tab" className="wb-tab" data-testid="tab-new" data-active={activeTab === "new"} onClick={() => setActiveTab("new")}>新建任务</button>
-        </div>
-
-        <div className="wb-tab-panel" data-active={activeTab === "new"}>
-          <button type="button" className="wb-new-task" data-testid="new-task" onClick={focusComposer}>
+        <div className="wb-tab-panel">
+          <button type="button" className="wb-new-task" data-testid="new-task" onClick={startNewSession}>
             <span className="wb-plus">＋</span> 新建任务
           </button>
-          <div className="wb-group-label">最近</div>
-          <ul className="wb-recent">
-            {recentTasks.map((task, index) => (
-              <li key={task.title}>
-                <button
-                  type="button"
-                  className="wb-recent-item"
-                  data-active={activeTask === index}
-                  data-testid={`recent-task-${index}`}
-                  onClick={() => setActiveTask(index)}
-                >
-                  <span className="wb-recent-title">{task.title}</span>
-                  <span className="wb-recent-date">{task.date}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-          <button type="button" className="wb-more" data-testid="recent-more">查看更多 (10)</button>
+          <div className="wb-group-label">最近 · 本机会话</div>
+          {sessions.length === 0 ? (
+            <p className="wb-empty-recent" data-testid="recent-empty">
+              还没有会话。发送第一条消息或点“新建任务”后会在这里出现。
+            </p>
+          ) : (
+            <ul className="wb-recent">
+              {sessions.map((session, index) => (
+                <li key={session.id}>
+                  <button
+                    type="button"
+                    className="wb-recent-item"
+                    data-active={session.id === activeSessionId}
+                    data-testid={`recent-task-${index}`}
+                    data-session-id={session.id}
+                    title={session.title}
+                    onClick={() => openRecentSession(session.id)}
+                  >
+                    <span className="wb-recent-title">{session.title}</span>
+                    <span className="wb-recent-date">{formatRelativeTime(session.updatedAt)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           <section className="wb-tree-section" aria-label="会话树">
             <SessionTree manager={manager} showIds />
           </section>
         </div>
 
-
-
         <div className="wb-sidebar-bottom">
           <div className="wb-user-row" data-testid="user-row">
             <span className="wb-avatar" aria-hidden="true">stick</span>
             <span className="wb-user-name">stickland1101</span>
-            <button type="button" className="wb-icon-btn" aria-label="消息中心">🔔<span className="wb-bell-badge">1</span></button>
+            <span className="wb-user-local" title="仅本机展示，无通知服务">本机</span>
           </div>
         </div>
       </aside>
@@ -683,17 +814,37 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         <div className="wb-center">
           <header className="wb-chat-header">
             <div className="wb-chat-heading">
-              <h1 className="wb-chat-title">one-agent · Wave 3 App shell</h1>
-              <span data-testid="wave3-banner" className="wb-banner">首页已切换至新 bundle</span>
+              <h1 className="wb-chat-title">one-agent · WorkBuddy 风格工作区</h1>
+              <span className="wb-chat-subtitle" data-testid="active-session-id">会话 {activeSessionId.slice(0, 8)}</span>
             </div>
             <div className="wb-chat-actions">
               <button type="button" className="wb-icon-btn wb-mobile-menu" data-testid="mobile-hamburger" aria-label="打开侧边栏" onClick={() => setDrawerOpen(true)}>☰</button>
-              <button type="button" className="wb-icon-btn" data-testid="chat-search" aria-label="对话内搜索" onClick={() => setSearchOpen(true)}>⌕</button>
               <button type="button" className="wb-icon-btn" data-testid="right-toggle" aria-label="打开右侧面板" onClick={() => setRightOpen(true)}>▤</button>
             </div>
           </header>
 
           <div className="wb-messages" data-testid="message-list">
+            {approvalSnapshot.pending.map((request) => (
+              <section className="wb-inline-approval" data-testid="inline-approval" key={request.id} data-kind={request.kind}>
+                <strong>需要你的批准</strong>
+                <code>{request.toolName ? `${request.toolName} → ` : ""}{request.target}</code>
+                <div className="wb-inline-approval-actions">
+                  <button type="button" data-testid="inline-approve" onClick={() => approvals.resolve(request.id, "approve")}>批准执行</button>
+                  <button type="button" data-testid="inline-reject" onClick={() => approvals.resolve(request.id, "reject")}>拒绝</button>
+                </div>
+                <small>未作决定前工具不会执行。</small>
+              </section>
+            ))}
+            {messages.length === 0 ? (
+              <section className="wb-empty-state" data-testid="empty-state">
+                <h2>从一个想法开始</h2>
+                <p>当前会话还没有消息。要真实生成，请在「模型与网关」中填入你自己的 API key 和网关地址（仅保存在本机浏览器），然后发送第一条消息。目录只用于价格估算，不提供免 key 的模型。</p>
+                <div className="wb-empty-actions">
+                  <button type="button" onClick={() => setRightOpen(true)}>配置模型与网关</button>
+                  <button type="button" onClick={focusComposer}>写第一条消息</button>
+                </div>
+              </section>
+            ) : null}
             {messages.map((entry) => {
               const isUser = entry.message.role === "user";
               const text = messageText(entry.message.content);
@@ -701,25 +852,28 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                 <div key={entry.id} className="wb-turn wb-turn-user" data-role="user">
                   <div className="wb-user-bubble">{text}</div>
                   <div className="wb-turn-meta">
-                    <button type="button" className="wb-text-btn" onClick={() => { void navigator.clipboard?.writeText(text); }}>复制</button>
+                    <button
+                      type="button"
+                      className="wb-text-btn"
+                      data-testid={`message-copy-${entry.id}`}
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(text);
+                        setCopiedId(entry.id);
+                        window.setTimeout(() => setCopiedId((current) => (current === entry.id ? null : current)), 1600);
+                      }}
+                    >
+                      {copiedId === entry.id ? "✓ 已复制" : "复制"}
+                    </button>
                     <span>{new Date(entry.timestamp).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</span>
                   </div>
                 </div>
               ) : (
                 <div key={entry.id} className="wb-turn wb-turn-assistant" data-role="assistant">
                   <div className="wb-assistant-name">one-agent AI</div>
-                  <div className="wb-assistant-body">{text}</div>
+                  <div className="wb-assistant-body">{renderMessageBody(text)}</div>
                 </div>
               );
             })}
-
-            <section className="wb-code-card" data-testid="code-block">
-              <header className="wb-code-head">
-                <span className="wb-code-lang">python</span>
-                <button type="button" className="wb-text-btn">复制</button>
-              </header>
-              <pre className="wb-code"><code>{PYTHON_DEMO}</code></pre>
-            </section>
           </div>
         </div>
 
@@ -730,25 +884,41 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               isRunning={false}
               onSend={onSend}
               storageKey={false}
-              placeholder="今天帮你做些什么？@ 添加上下文"
+              inputId="composer-input"
+              placeholder="输入任务，Enter 发送，Shift+Enter 换行"
             />
             <div className="wb-composer-tools">
               <div className="wb-plus-wrap">
                 <button type="button" className="wb-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}>＋</button>
                 {plusOpen ? (
                   <div className="wb-popover wb-plus-menu" data-testid="composer-plus-menu">
-                    <span>添加文件</span><span>模式</span>
+                    <button type="button" data-testid="plus-open-workspace" onClick={() => { setRightOpen(true); setPlusOpen(false); }}>
+                      打开工作区 <small>模型 / 网关 / 审批 / 终端</small>
+                    </button>
+                    <button type="button" data-testid="plus-new-task" onClick={startNewSession}>
+                      新建任务 <small>清空当前会话并建立新的 session id</small>
+                    </button>
                   </div>
                 ) : null}
               </div>
-              <span className="wb-composer-hint">@ 添加上下文</span>
+              <span className="wb-composer-hint">Enter 发送 · Shift+Enter 换行</span>
               <div className="wb-model-wrap">
                 <button type="button" className="wb-model-btn" data-testid="model-selector" aria-label="模型选择器" onClick={() => setModelOpen((value) => !value)}>{model} ⌄</button>
                 {modelOpen ? (
                   <div className="wb-popover wb-model-menu" data-testid="model-menu">
-                    {["Auto", "Max", "Hy4", "Hy4 flash"].map((name) => (
-                      <button type="button" key={name} data-active={model === name} onClick={() => { setModel(name); setModelOpen(false); }}>
-                        <span>{name}</span><span className="wb-model-meta">{(name === "Auto" && "0.15x") || (name === "Max" && "1.33x") || (name === "Hy4" && "0.29x") || "0.00x"}</span>
+                    {COMPOSER_MODEL_PRESETS.map((preset) => (
+                      <button
+                        type="button"
+                        key={preset.label}
+                        data-active={presetLabel === preset.label}
+                        data-model-id={`${preset.provider}/${preset.modelId}`}
+                        onClick={() => {
+                          const next = applyComposerModelPreset(settings, preset.label);
+                          if (next) applySettings(next);
+                          setModelOpen(false);
+                        }}
+                      >
+                        <span>{preset.label}</span><span className="wb-model-meta">{preset.hint}</span>
                       </button>
                     ))}
                   </div>
@@ -756,7 +926,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               </div>
             </div>
           </div>
-          <div className="wb-ai-note">内容由 AI 生成，请核实重要信息</div>
         </div>
       </main>
 
@@ -771,7 +940,10 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         <div className="wb-right-scroll">
 
           <section className="wb-panel-section" data-testid="generation-settings" aria-label="模型与网关">
-            <div style={{ fontWeight: 600, marginBottom: 6 }}>模型与网关 · 真实生成（models.dev 快照 {services.catalogAsOf}）</div>
+            <div style={{ fontWeight: 600, marginBottom: 6 }}>
+              模型与网关 · 真实生成
+              <small className="wb-panel-note"> models.dev 价格快照 {services.catalogAsOf}：仅估算成本，不代表可用或已发布；能否调用取决于你自己的网关。</small>
+            </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
               <label>
                 模型{" "}
@@ -930,26 +1102,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         </div>
       </aside>
 
-      {searchOpen ? (
-        <div className="wb-search-overlay" data-testid="search-overlay">
-          <div className="wb-search-dialog" role="dialog" aria-label="全局搜索" onKeyDown={(event) => { if (event.key === "Escape") setSearchOpen(false); }}>
-            <div className="wb-search-input-row">
-              <span aria-hidden="true">⌕</span>
-              <input autoFocus aria-label="搜索任务、分组、产物、项目" placeholder="搜索任务、分组、产物、项目" value={query} onChange={(event) => setQuery(event.target.value)} />
-              <button type="button" className="wb-text-btn" onClick={() => setSearchOpen(false)}>ESC</button>
-            </div>
-            <div className="wb-search-tabs"><span data-active="true">全部</span><span>任务</span><span>产物</span></div>
-            {visibleTasks.length > 0 ? (
-              <ul className="wb-search-results">
-                {visibleTasks.map((task) => <li key={task.title}>{task.title}<span>{task.date}</span></li>)}
-              </ul>
-            ) : (
-              <p className="wb-search-empty">输入关键字进行检索</p>
-            )}
-            <footer className="wb-search-footer">↑↓ 上下切换 · ↵ 打开 · ^⇥ 切换类别 · ESC 关闭窗口</footer>
-          </div>
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -972,24 +1124,6 @@ export async function mountWave3App(root: HTMLElement, options: Wave3AppOptions 
     },
   };
 }
-
-/**
- * Demo source rendered as literal text. It is passed to <code> as a React text
- * child — never through innerHTML — so characters such as `__main__` survive
- * byte-for-byte (no zero-width/entity escaping like the WorkBuddy artifact).
- */
-const PYTHON_DEMO = `from typing import List
-
-def fib(n: int) -> List[int]:
-    out = [1, 1]
-    for _ in range(2, n):
-        out.append(out[-1] + out[-2])
-    return out[:n]
-
-if __name__ == "__main__":
-    values = fib(10)
-    print("前 10 个斐波那契数：", values)
-    print("求和：", sum(values))`;
 
 /**
  * WorkBuddy-style presentation layer. Scoped to .wb-app so the inherited
@@ -1047,22 +1181,7 @@ const WORKBUDDY_CSS = `
 }
 .wb-icon-btn:hover { background: #ECECE8; }
 .wb-hamburger, .wb-mobile-menu { display: none; }
-.wb-bell-badge {
-  position: absolute; top: 2px; right: 2px;
-  min-width: 14px; height: 14px; border-radius: 7px;
-  background: #E5484D; color: #fff; font-size: 10px; line-height: 14px; text-align: center;
-}
-.wb-user-row .wb-icon-btn { position: relative; }
-
-.wb-tabs { display: flex; gap: 2px; border-bottom: 1px solid #E6E6E2; }
-.wb-tab {
-  flex: 1; padding: 8px 2px 10px; border: 0; background: transparent;
-  color: #6B7280; font-size: 12px; white-space: nowrap;
-  border-bottom: 2px solid transparent; border-radius: 0;
-}
-.wb-tab[data-active="true"] { color: #0E9F8E; font-weight: 700; border-bottom-color: #0E9F8E; }
 .wb-tab-panel { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; flex: 1; }
-.wb-tab-panel[data-active="false"] { display: none; }
 .wb-new-task {
   display: flex; align-items: center; justify-content: center; gap: 6px;
   width: 100%; padding: 9px 12px; border-radius: 12px;
@@ -1079,12 +1198,14 @@ const WORKBUDDY_CSS = `
 }
 .wb-recent-item:hover { background: #EFEFEC; }
 .wb-recent-item[data-active="true"] { background: #EAEAE6; }
-.wb-recent-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
-.wb-recent-item[data-active="true"] .wb-recent-title { animation: wb-marquee 14s linear infinite; }
-@keyframes wb-marquee { 0%, 28% { transform: translateX(0); } 78%, 100% { transform: translateX(-38%); } }
+.wb-recent-title {
+  flex: 1; min-width: 0; font-size: 13px; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
 .wb-recent-date { flex: none; color: #9A9EA6; font-size: 11px; }
-.wb-more { align-self: flex-start; border: 0; background: transparent; color: #0E9F8E; font-size: 12px; padding: 4px 2px; }
-.wb-tree-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid #E6E6E2; max-height: 34vh; overflow: auto; }
+.wb-empty-recent { margin: 4px 2px; color: #8A8F98; font-size: 12px; line-height: 1.6; }
+.wb-tree-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid #E6E6E2; max-height: 34vh; overflow-x: hidden; overflow-y: auto; }
+.wb-tree-section [data-testid="session-tree-scroll"] { overflow-x: auto; overflow-y: hidden; }
 .wb-library-table { width: 100%; border-collapse: collapse; font-size: 11px; color: #4B5563; }
 .wb-library-table th { text-align: left; color: #9A9EA6; font-weight: 500; padding: 6px 2px; }
 .wb-library-table td { border-top: 1px solid #E6E6E2; padding: 7px 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 64px; }
@@ -1101,13 +1222,14 @@ const WORKBUDDY_CSS = `
 .wb-user-row { display: flex; align-items: center; gap: 8px; padding: 4px 2px; }
 .wb-avatar { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: #DDEAE7; color: #0E6E62; font-size: 10px; font-weight: 700; }
 .wb-user-name { flex: 1; font-size: 13px; }
+.wb-user-local { color: #9A9EA6; font-size: 11px; border: 1px solid #E6E6E2; border-radius: 999px; padding: 1px 7px; }
 
 .wb-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
 .wb-center { flex: 1; width: 100%; max-width: 935px; margin: 0 auto; padding: 28px 32px 232px; }
 .wb-chat-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 28px; }
 .wb-chat-heading { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .wb-chat-title { font-size: 20px; font-weight: 700; letter-spacing: -.2px; }
-.wb-banner { color: #0E9F8E; background: #E9F7F4; border: 1px solid #CBEAE3; border-radius: 999px; padding: 2px 10px; font-size: 11px; align-self: flex-start; }
+.wb-chat-subtitle { color: #9A9EA6; font-size: 11px; font-family: ui-monospace, monospace; }
 .wb-chat-actions { display: flex; gap: 4px; flex: none; }
 .wb-messages { display: flex; flex-direction: column; }
 .wb-turn { max-width: 100%; }
@@ -1116,13 +1238,26 @@ const WORKBUDDY_CSS = `
 .wb-turn-meta { display: flex; align-items: center; gap: 12px; margin-top: 6px; color: #9A9EA6; font-size: 11px; }
 .wb-turn-assistant { margin-bottom: 30px; }
 .wb-assistant-name { font-size: 13px; font-weight: 700; margin-bottom: 6px; }
-.wb-assistant-body { white-space: pre-wrap; overflow-wrap: anywhere; color: #2B3038; }
+.wb-assistant-body { color: #2B3038; }
+.wb-assistant-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.wb-empty-state { margin: 36px auto; max-width: 560px; padding: 28px; border: 1px dashed #DDE5E2; border-radius: 18px; background: #FBFDFC; }
+.wb-empty-state h2 { margin: 0 0 8px; font-size: 20px; }
+.wb-empty-state p { margin: 0 0 18px; color: #5B6270; line-height: 1.75; }
+.wb-empty-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.wb-empty-actions button { border: 1px solid #DDE5E2; border-radius: 999px; padding: 7px 14px; background: #fff; color: #0E7C70; font-size: 13px; }
+.wb-inline-approval { display: flex; flex-direction: column; gap: 6px; margin-bottom: 18px; padding: 12px 14px; border: 1px solid #FCD34D; border-radius: 12px; background: #FFFBEB; }
+.wb-inline-approval code { overflow-wrap: anywhere; font-size: 12px; color: #92400E; }
+.wb-inline-approval small { color: #8A6D1F; }
+.wb-inline-approval-actions { display: flex; gap: 8px; }
+.wb-inline-approval-actions button { border: 1px solid #E5C97A; border-radius: 8px; background: #fff; padding: 4px 10px; font-size: 12px; }
 .wb-text-btn { border: 0; background: transparent; color: #6B7280; font-size: 12px; padding: 2px 4px; border-radius: 6px; }
 .wb-text-btn:hover { color: #0E9F8E; background: #F0F7F5; }
 .wb-code-card { border: 1px solid #ECECEF; border-radius: 12px; background: #F7F7F8; overflow: hidden; margin-top: 8px; }
 .wb-code-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; border-bottom: 1px solid #ECECEF; }
-.wb-code-lang { color: #6B7280; font-size: 11px; }
-.wb-code { margin: 0; padding: 12px 14px; overflow: auto; font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #27303C; tab-size: 4; }
+.wb-code-lang { color: #6B7280; font-size: 11px; font-family: ui-monospace, monospace; }
+.wb-code-copy { border: 0; border-radius: 6px; background: transparent; color: #0E7C70; font-size: 11px; padding: 3px 8px; }
+.wb-code-copy:hover { background: #E9F7F4; }
+.wb-code-pre { margin: 0; padding: 12px 14px; overflow: auto; font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #27303C; tab-size: 4; white-space: pre; overflow-wrap: normal; }
 
 .wb-composer-dock {
   position: sticky; bottom: 0; z-index: 15;
@@ -1149,12 +1284,12 @@ const WORKBUDDY_CSS = `
 .wb-round-tool { width: 32px; height: 32px; border-radius: 50%; border: 1px solid #E5E7EB; background: #fff; font-size: 18px; line-height: 1; }
 .wb-composer-hint { flex: 1; color: #9A9EA6; font-size: 12px; }
 .wb-model-btn { border: 1px solid #E5E7EB; border-radius: 999px; background: #fff; padding: 4px 10px; font-size: 12px; color: #374151; }
-.wb-ai-note { color: #A1A5AC; font-size: 11px; text-align: center; }
 .wb-plus-wrap, .wb-model-wrap { position: relative; }
 .wb-popover { position: absolute; bottom: calc(100% + 8px); z-index: 25; border: 1px solid #E5E7EB; border-radius: 12px; background: #fff; box-shadow: 0 10px 30px rgba(15,23,42,.1); }
-.wb-plus-menu { left: 0; display: flex; flex-direction: column; min-width: 132px; padding: 6px; font-size: 13px; }
-.wb-plus-menu span { padding: 6px 8px; border-radius: 8px; }
-.wb-plus-menu span:hover { background: #F3F7F5; }
+.wb-plus-menu { left: 0; display: flex; flex-direction: column; min-width: 228px; padding: 6px; font-size: 13px; }
+.wb-plus-menu button { display: flex; flex-direction: column; gap: 2px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; text-align: left; }
+.wb-plus-menu button:hover { background: #F3F7F5; }
+.wb-plus-menu small { color: #9A9EA6; font-size: 11px; }
 .wb-model-menu { right: 0; display: flex; flex-direction: column; width: 220px; max-height: 260px; overflow: auto; padding: 6px; }
 .wb-model-menu button { display: flex; justify-content: space-between; gap: 8px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; font-size: 13px; text-align: left; }
 .wb-model-menu button:hover { background: #F3F7F5; }
@@ -1163,38 +1298,28 @@ const WORKBUDDY_CSS = `
 
 .wb-right {
   position: relative; z-index: 30; display: flex; flex-direction: column;
-  flex: 0 0 auto; width: clamp(360px, 43vw, 820px); max-width: 43vw;
+  flex: 0 0 auto; width: clamp(320px, 30vw, 380px); max-width: 380px;
   min-height: 100vh; min-height: 100dvh;
   background: #fff; border-left: 1px solid #ECECEA;
   box-shadow: -8px 0 28px rgba(15,23,42,.04);
 }
 .wb-app[data-right-open="false"] .wb-right { display: none; }
-.wb-app[data-right-full="true"] .wb-right { width: 100%; max-width: none; }
+.wb-app[data-right-full="true"] .wb-right { width: min(900px, 86vw); max-width: 900px; }
 .wb-right-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px; border-bottom: 1px solid #ECECEA; font-size: 15px; }
 .wb-right-actions { display: flex; gap: 8px; }
 .wb-right-scroll { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 36px; overflow: auto; }
 .wb-panel-section { padding: 12px; border: 1px solid #EDEDEB; border-radius: 14px; background: #fff; }
+.wb-panel-note { display: block; margin-top: 4px; color: #8A8F98; font-size: 11px; font-weight: 400; line-height: 1.5; }
 .wb-panel-section section { border: 0 !important; box-shadow: none !important; padding: 0 !important; }
 .wb-toolbar { display: flex; gap: 8px; margin-bottom: 10px; }
 .wb-small-btn { border: 1px solid #DDE5E2; border-radius: 999px; background: #F3F8F6; color: #0E7C70; padding: 5px 12px; font-size: 12px; }
 
 .wb-backdrop { display: none; }
-.wb-search-overlay { position: fixed; inset: 0; z-index: 100; display: flex; align-items: flex-start; justify-content: center; padding: 12vh 16px 16px; background: rgba(17,24,39,.34); backdrop-filter: blur(3px); }
-.wb-search-dialog { width: min(830px, 100%); border: 1px solid #E5E7EB; border-radius: 16px; background: #fff; box-shadow: 0 24px 64px rgba(15,23,42,.2); overflow: hidden; }
-.wb-search-input-row { display: flex; align-items: center; gap: 10px; padding: 16px 18px; border-bottom: 1px solid #EDEDEB; }
-.wb-search-input-row input { flex: 1; min-width: 0; border: 0; outline: 0; font: inherit; font-size: 16px; }
-.wb-search-tabs { display: flex; gap: 18px; padding: 10px 18px; color: #6B7280; font-size: 13px; }
-.wb-search-tabs span[data-active="true"] { color: #0E9F8E; font-weight: 700; }
-.wb-search-results { list-style: none; margin: 0; padding: 0 18px 12px; max-height: 42vh; overflow: auto; }
-.wb-search-results li { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid #F1F1EF; font-size: 14px; }
-.wb-search-results li span { color: #9A9EA6; font-size: 12px; }
-.wb-search-empty { padding: 32px 18px; text-align: center; color: #9A9EA6; }
-.wb-search-footer { padding: 10px 18px; border-top: 1px solid #EDEDEB; color: #9A9EA6; font-size: 11px; }
 
 @media (min-width: 1280px) {
   .wb-sidebar { padding-left: 18px; padding-right: 18px; }
   .wb-center { padding-left: 36px; padding-right: 36px; }
-  .wb-right { width: clamp(480px, 43vw, 820px); }
+  .wb-right { width: 380px; }
 }
 @media (max-width: 767px) {
   .wb-sidebar {
@@ -1210,6 +1335,7 @@ const WORKBUDDY_CSS = `
   .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-sidebar-bottom { display: revert; }
   .wb-hamburger, .wb-mobile-menu { display: inline-flex; }
   .wb-collapse-btn { display: none; }
+  .wb-chat-header { min-height: 44px; align-items: center; }
   .wb-app[data-drawer-open="true"] .wb-backdrop { display: block; position: fixed; inset: 0; z-index: 55; border: 0; background: rgba(17,24,39,.34); }
   .wb-main { width: 100%; }
   .wb-center { padding: 18px 16px 224px; }
@@ -1217,8 +1343,21 @@ const WORKBUDDY_CSS = `
   .wb-chat-header { margin-bottom: 20px; }
   .wb-composer-dock { padding: 10px 12px 14px; }
   .wb-composer-shell { width: 100%; }
-  .wb-right { position: fixed; top: 0; right: 0; bottom: 0; z-index: 70; width: 100%; max-width: 100%; }
-  .wb-app[data-right-full="true"] .wb-right { width: 100%; }
+  /* Narrow screens: a bottom sheet, never a full-height page takeover. */
+  .wb-right {
+    position: fixed; top: auto; right: 0; bottom: 0; left: 0; z-index: 70;
+    width: 100%; max-width: 100%; height: 62vh; height: 62dvh;
+    min-height: 0; max-height: 62dvh; border-left: 0; border-top: 1px solid #ECECEA;
+    border-radius: 18px 18px 0 0; box-shadow: 0 -12px 32px rgba(15,23,42,.16);
+  }
+  .wb-app[data-right-full="true"] .wb-right { width: 100%; max-width: 100%; height: 62dvh; }
+  .wb-right-header { position: relative; padding-top: 20px; }
+  .wb-right-header::before {
+    content: ""; position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+    width: 36px; height: 4px; border-radius: 2px; background: #D6D9DE;
+  }
+  .wb-right-actions [data-testid="right-fullscreen"] { display: none; }
+  .wb-right-scroll { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
 }
 `;
 

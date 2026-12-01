@@ -125,17 +125,19 @@ export function SessionTree(props: SessionTreeProps): ReactElement {
           {manager.entries.length} entries · {branches.length} branch point{branches.length === 1 ? "" : "s"}
         </span>
       </header>
-      {roots.length === 0 ? (
-        <p style={styles.muted} data-testid="session-tree-empty">
-          会话为空。
-        </p>
-      ) : (
-        <ul style={styles.list}>
-          {roots.map((node) => (
-            <TreeBranch key={node.entry.id} node={node} depth={0} showIds={showIds} />
-          ))}
-        </ul>
-      )}
+      <div data-testid="session-tree-scroll" style={styles.scroll}>
+        {roots.length === 0 ? (
+          <p style={styles.muted} data-testid="session-tree-empty">
+            会话为空。
+          </p>
+        ) : (
+          <ul style={styles.list}>
+            {roots.map((node) => (
+              <TreeBranch key={node.entry.id} node={node} depth={0} showIds={showIds} />
+            ))}
+          </ul>
+        )}
+      </div>
     </section>
   );
 }
@@ -159,6 +161,8 @@ function TreeBranch({ node, depth, showIds }: { node: SessionTreeNode; depth: nu
           alignItems: "baseline",
           gap: 6,
           paddingLeft: depth * 16,
+          minWidth: 260,
+          width: "fit-content",
           opacity: node.active ? 1 : 0.6,
         }}
       >
@@ -177,6 +181,7 @@ function TreeBranch({ node, depth, showIds }: { node: SessionTreeNode; depth: nu
         {showIds ? <code style={styles.id}>{entry.id.slice(0, 8)}</code> : null}
         <span
           data-testid={isSummary ? "tree-summary" : "tree-preview"}
+          title={previewOf(entry)}
           style={accent ? { ...styles.preview, ...accent.preview, borderRadius: 4, padding: "0 4px" } : isSummary ? styles.summary : styles.preview}
         >
           {previewOf(entry) || <span style={styles.muted}>（无文本）</span>}
@@ -199,14 +204,15 @@ const styles = {
   title: { margin: 0, fontSize: 15 } as const,
   muted: { color: "#6b7280", fontSize: 12 } as const,
   list: { listStyle: "none", margin: 0, padding: 0 } as const,
+  scroll: { maxWidth: "100%", overflowX: "auto", overflowY: "hidden", paddingBottom: 4 } as const,
   node: { margin: "2px 0" } as const,
   marker: { width: 14, color: "#6b7280" } as const,
   role: { fontFamily: "ui-monospace, monospace", color: "#374151", whiteSpace: "nowrap" as const } as const,
   leafBadge: { fontSize: 10, color: "#15803d", border: "1px solid #bbf7d0", borderRadius: 4, padding: "0 4px" } as const,
   branchBadge: { fontSize: 10, color: "#92400e", border: "1px solid #fcd34d", borderRadius: 4, padding: "0 4px" } as const,
   id: { fontFamily: "ui-monospace, monospace", fontSize: 11, color: "#9ca3af" } as const,
-  preview: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "#4b5563" } as const,
-  summary: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "#92400e", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 4, padding: "0 4px" } as const,
+  preview: { flex: 1, minWidth: 60, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "#4b5563" } as const,
+  summary: { flex: 1, minWidth: 60, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "#92400e", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 4, padding: "0 4px" } as const,
 };
 
 export default SessionTree;
