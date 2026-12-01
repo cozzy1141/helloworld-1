@@ -170,6 +170,11 @@ type Result struct {
 	// 过（确认远端进程存在），没有收到 exit 帧，死因是传输异常（1006、
 	// RST、读超时）或同租约 resume 已被执行端判死（resume_expired）。
 	//
+	// 租约整个消失时，真正看到的第一条错误是 1006/RST，之后重拨只会得到
+	// 拨号错误（connection refused / dial timeout）。这种情况下也判可迁移：
+	// 记在 pump.transportDeath 里的第一次传输死亡就足以说明是租约死了，
+	// 不能因为最后一条错误长得像“连不上”就把整条会话当成不可迁移。
+	//
 	// 这类失败可以跨租约迁移续跑：把会话文件推到健康租约后用 session/load
 	// 恢复。agent 正常退出（Exited）、协议错误、准入拒绝都不属于此类。
 	Migratable bool
@@ -327,6 +332,12 @@ type pump struct {
 	seen              atomic.Uint64 // 已交付下游的最大输出序号
 	sentOff           uint64        // 已写进连接的 stdin 字节数（对端不报偏移时用）
 
+	// transportDeath 记下本次会话第一次「传输层死亡」的原因（1006/RST/读超时/
+	// 写失败……）。租约整体消失后，重拨只会得到拨号错误，最后一条错误里已经
+	// 看不到真正的死因；没有这个记录，一次租约级死亡会在重拨预算耗尽时被
+	// 误判成“不可迁移”，迁移通道就永远走不到（见 Result.Migratable）。
+	transportDeath string
+
 	lastFrameUnixNano atomic.Int64 // 最近一次收到对端帧（握手/业务帧）的 UnixNano；0=从未收到
 	abnFails          int          // 当前异常断开恢复期内的连续失败次数
 	abnormalRecovery  bool         // 正在 1006 恢复期内：后续失败也计入同一预算
@@ -445,9 +456,14 @@ func Run(ctx context.Context, cfg Config) Result {
 		p.establishedBefore = p.established
 		conn, err := cfg.Dial(ctx)
 		if err != nil {
+			// 拨号失败本身不记死因：只有在会话建立过、并且之前已经看到过
+			// 传输层死亡（transportDeath）时，它才说明“租约没了”。
 			out = outcome{kind: outRetry, err: fmt.Errorf("dial: %w", err)}
 		} else {
 			out = p.serve(ctx, conn)
+			if out.kind == outRetry && out.err != nil && IsTransportDeath(out.err.Error()) && p.transportDeath == "" {
+				p.transportDeath = out.err.Error()
+			}
 		}
 
 		switch out.kind {
@@ -456,10 +472,12 @@ func Run(ctx context.Context, cfg Config) Result {
 		case outFatal:
 			cfg.Logf("SESSION-LOST %v", out.err)
 			cfg.Event(sessionlog.KindDisconnect, out.err.Error(), true)
-			return p.result(out.err.Error())
+			// 对端明确拒绝（resume 过期之外）/接管失败/协议错误：这次的判决就是
+			// 最终原因，不看历史死因，避免把“先 1006 再被拒”误判成可迁移。
+			return p.resultTerminal(out.err.Error())
 		}
 		if ctx.Err() != nil {
-			return p.result("cancelled")
+			return p.resultTerminal("cancelled")
 		}
 		cfg.Logf("SESSION-DISCONNECT %s established=%v last_frame_ago=%s err=%v",
 			p.logPrefix(), p.established, p.lastFrameAgo(), out.err)
@@ -550,13 +568,21 @@ func Run(ctx context.Context, cfg Config) Result {
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return p.result("cancelled")
+			return p.resultTerminal("cancelled")
 		case <-t.C:
 		}
 	}
 }
 
-func (p *pump) result(reason string) Result {
+// result 汇总一次“重拨预算耗尽”的失败：会话建立过、没收到 exit 帧、之前
+// 看到过传输层死亡（哪怕最后一条错误是拨号失败）都算可迁移。
+func (p *pump) result(reason string) Result { return p.resultWith(reason, false) }
+
+// resultTerminal 汇总一次“判决已定”的失败（取消、对端拒绝、接管失败）：
+// 只看本次原因，不把早先的传输抖动当成可迁移的依据。
+func (p *pump) resultTerminal(reason string) Result { return p.resultWith(reason, true) }
+
+func (p *pump) resultWith(reason string, terminal bool) Result {
 	res := Result{
 		Code:           255,
 		NeverConnected: !p.established,
@@ -569,7 +595,12 @@ func (p *pump) result(reason string) Result {
 	res.RemotePID = p.remotePID
 	// 只有“会话建立过 + 没有 exit 帧 + 传输类死因”才可迁移：agent 正常
 	// 退出、协议错误、从未连上都保持原有处置（换后端/本地回落/致命）。
-	res.Migratable = p.established && !p.exited && IsTransportDeath(reason)
+	//
+	// 预算耗尽时还要看历史死因：租约整体消失后重拨只会得到 connection
+	// refused / dial timeout，最后一条错误已经不是死因本身，但它前面的
+	// 1006/RST 已经足以认定这是租约级死亡。
+	res.Migratable = p.established && !p.exited &&
+		(IsTransportDeath(reason) || (!terminal && p.transportDeath != ""))
 	return res
 }
 
