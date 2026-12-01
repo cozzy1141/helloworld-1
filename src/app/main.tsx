@@ -1,8 +1,39 @@
 import { mountWave3App } from "./wave3-app.tsx";
+import { PyodideBackend, type PyodideFactory } from "../execution/backends.ts";
+import type { PyodideLike } from "../execution/backends.ts";
+
+/**
+ * Pyodide 接线点（1502/1511 认定的缺口）。
+ *
+ * `/sandbox` 早已具备完整供给链：同源反向代理 `/proxy/pyodide/**` → jsdelivr 多镜像
+ * 竞速 + 边缘缓存，版本v314.0.7。live shell 缺的只是「谁来调 loadPyodide」和
+ * 「谁把后端传给 mountWave3App」。这里复用同一条供给链：不新增资产、不新增 Worker
+ * 路由、不改版本号、不回滚任何 bundle。
+ */
+const PYODIDE_INDEX = "/proxy/pyodide/v314.0.7/full/";
+
+const loadPyodideRuntime: PyodideFactory = async () => {
+  // 变量 URL + @vite-ignore：运行时才拼 URL，构建期不把 pyodide 打进 bundle。
+  const mod = (await import(/* @vite-ignore */ `${PYODIDE_INDEX}pyodide.mjs`)) as {
+    loadPyodide?: (options: { indexURL: string }) => Promise<PyodideLike>;
+  };
+  if (typeof mod.loadPyodide !== "function") {
+    throw new Error("pyodide.mjs 未导出 loadPyodide（/proxy/pyodide 供给链异常）");
+  }
+  return await mod.loadPyodide({ indexURL: PYODIDE_INDEX });
+};
+
+// PyodideFactory 赋值点：src/execution/backends.ts 的 defaultPyodideFactory()
+// 读 globalThis.__piPyodideFactory；同时供 createExecutionBackends() 里
+// ToolLoop 的 pyodide 后端懒启动使用。
+(globalThis as { __piPyodideFactory?: PyodideFactory }).__piPyodideFactory = loadPyodideRuntime;
 
 const root = document.getElementById("app");
 if (root) {
-  void mountWave3App(root);
+  // executionBackend 传入点：wave3-app 的 Terminal → runCommandToBuffer 走这里。
+  // boot() 保持懒启动（首次终端命令时拉起），不拖慢首屏。
+  const pyodide = new PyodideBackend({ factory: loadPyodideRuntime });
+  void mountWave3App(root, { executionBackend: pyodide });
   // 启动壳由 bundle 自行移除：首页 CSP 只放行两个旧内联脚本的 hash，
   // 内联 <script type="module"> 移除 #boot 会被 CSP 拦截导致加载超时，
   // 故改由外部 bundle（script-src 'self' 放行）在挂载发起后立即移除。
