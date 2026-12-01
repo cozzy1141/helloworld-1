@@ -1,0 +1,10 @@
+{
+ "cap": 128,
+ "seenAfter2000Rotations": 128,
+ "oldest": "F1F3-SEEN-1872-abcdefxxxxx",
+ "newest": "F1F3-SEEN-1999-abcdefxxxxx",
+ "liveValues": 0,
+ "heapDeltaAtCapBytes": 30760,
+ "heapDeltaAfter2000Bytes": 34504,
+ "valueCharsOnlyBytes": 3328
+}

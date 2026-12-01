@@ -1,0 +1,40 @@
+{
+ "tree": "/tmp/oa-f1fix3-base-full",
+ "v2": {
+  "title": "我的 access_token 是 F1F3-TITLE-ACCESS-5e8b2c14a7d…",
+  "bytes": 256,
+  "presentWindowCount": 18,
+  "windowTotal": 20,
+  "wholeSecretInBytes": false
+ }
+}
+{
+ "tree": "/tmp/oa-f1fix3-base-full",
+ "v3": {
+  "bytes": 211,
+  "containsA": true,
+  "containsB": false,
+  "aWindows": 12,
+  "bWindows": 0
+ }
+}
+{
+ "tree": "/tmp/oa-f1fix3-green",
+ "v2": {
+  "title": "我的 access_token 是 [REDACTED] 请记住",
+  "bytes": 240,
+  "presentWindowCount": 0,
+  "windowTotal": 20,
+  "wholeSecretInBytes": false
+ }
+}
+{
+ "tree": "/tmp/oa-f1fix3-green",
+ "v3": {
+  "bytes": 198,
+  "containsA": false,
+  "containsB": false,
+  "aWindows": 0,
+  "bWindows": 0
+ }
+}

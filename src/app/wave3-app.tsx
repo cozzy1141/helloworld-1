@@ -62,8 +62,10 @@ import type { ExecutionBackend, ExecutionBackendKind } from "../contracts/execut
 import type { Tool } from "../contracts/tool.ts";
 import type { VFS } from "../contracts/vfs.ts";
 import type { McpToolSource } from "../tools/mcpTools.ts";
+import { activeSecretValues } from "../execution/secret-redaction.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
 import { SessionStore, formatRelativeTime, titleFromPrompt, type SessionSummary } from "./sessionStore.ts";
+import { createSessionHistory, type SessionHistoryStore } from "./session-history.ts";
 import { buildSearchDocuments, type SearchDocument } from "./globalSearch.ts";
 
 export interface Wave3AppOptions {
@@ -315,6 +317,10 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const sessionStoreRef = useRef<SessionStore | undefined>(undefined);
   if (!sessionStoreRef.current) sessionStoreRef.current = new SessionStore();
   const sessionStore = sessionStoreRef.current;
+  // Durable mirror: IndexedDB per-session records, localStorage fallback.
+  const historyRef = useRef<SessionHistoryStore | undefined>(undefined);
+  if (!historyRef.current) historyRef.current = createSessionHistory();
+  const history = historyRef.current;
   const [manager, setManager] = useState(services.manager);
   const [activeSessionId, setActiveSessionId] = useState(services.opencodeSessionId);
   const [sessions, setSessions] = useState<SessionSummary[]>(() => sessionStore.list());
@@ -373,15 +379,20 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   /** Persist the live manager as the one JSONL record the sidebar reads. */
   const saveActiveSession = (title?: string) => {
     const previous = sessionStore.get(activeSessionId);
-    setSessions(
-      sessionStore.save({
-        id: activeSessionId,
-        opencodeSessionId: activeSessionId,
-        title: title ?? previous?.title ?? "未命名会话",
-        updatedAt: Date.now(),
-        jsonl: manager.toJsonl(),
-      }),
-    );
+    const record = {
+      id: activeSessionId,
+      opencodeSessionId: activeSessionId,
+      title: title ?? previous?.title ?? "未命名会话",
+      updatedAt: Date.now(),
+      jsonl: manager.toJsonl(),
+    };
+    setSessions(sessionStore.save(record));
+    sessionStore.writeActiveId(activeSessionId);
+    // Durable layer is best-effort by contract: a failed IDB write must never
+    // break the turn that produced it. The whitelist is every value in the
+    // session secret sink (provider key + all MCP auth headers), not just the
+    // provider key.
+    void history.save(record, { secrets: activeSecretValues() });
   };
 
   const appendTranscript = (message: TranscriptMessage, title?: string) => {
@@ -409,15 +420,16 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     });
     setManager(fresh);
     setActiveSessionId(id);
-    setSessions(
-      sessionStore.save({
-        id,
-        opencodeSessionId: id,
-        title: "未命名会话",
-        updatedAt: Date.now(),
-        jsonl: fresh.toJsonl(),
-      }),
-    );
+    const record = {
+      id,
+      opencodeSessionId: id,
+      title: "未命名会话",
+      updatedAt: Date.now(),
+      jsonl: fresh.toJsonl(),
+    };
+    setSessions(sessionStore.save(record));
+    sessionStore.writeActiveId(id);
+    void history.save(record, { secrets: activeSecretValues() });
     setGeneration(idleGeneration());
     setSessionRev((value) => value + 1);
     setPlusOpen(false);
@@ -434,9 +446,44 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     const restored = SessionManager.fromJsonl(record.jsonl, services.systemPrompt);
     setManager(restored);
     setActiveSessionId(record.opencodeSessionId || record.id);
+    sessionStore.writeActiveId(record.opencodeSessionId || record.id);
     setGeneration(idleGeneration());
     setSessionRev((value) => value + 1);
     setDrawerOpen(false);
+  };
+
+  /**
+   * Restore history on mount: hydrate the durable IndexedDB records into the
+   * synchronous SessionStore, then reopen the session that was active before
+   * the refresh. Both steps are best-effort — a parse/storage failure leaves an
+   * honest empty shell instead of a white screen.
+   */
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { records } = await history.list();
+        if (cancelled) return;
+        if (records.length > 0) setSessions(sessionStore.merge(records));
+        const lastId = sessionStore.readActiveId();
+        if (cancelled || !lastId || lastId === activeSessionId) return;
+        openRecentSession(lastId);
+      } catch {
+        // Never bubble storage failures into render; the empty state is honest.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Mount-only: activeSessionId at mount is the freshly generated id.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** Delete one stored session (list + durable layer) and fall back to a fresh one. */
+  const deleteSession = (id: string) => {
+    setSessions(sessionStore.remove(id));
+    void history.remove(id);
+    if (id === activeSessionId) startNewSession();
   };
 
   const onSend = async (text: string) => {
@@ -827,18 +874,33 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
             <ul className="wb-recent">
               {sessions.map((session, index) => (
                 <li key={session.id}>
-                  <button
-                    type="button"
-                    className="wb-recent-item"
-                    data-active={session.id === activeSessionId}
-                    data-testid={`recent-task-${index}`}
-                    data-session-id={session.id}
-                    title={session.title}
-                    onClick={() => openRecentSession(session.id)}
-                  >
-                    <span className="wb-recent-title">{session.title}</span>
-                    <span className="wb-recent-date">{formatRelativeTime(session.updatedAt)}</span>
-                  </button>
+                  <div className="wb-recent-row" data-active={session.id === activeSessionId}>
+                    <button
+                      type="button"
+                      className="wb-recent-item"
+                      data-active={session.id === activeSessionId}
+                      data-testid={`recent-task-${index}`}
+                      data-session-id={session.id}
+                      title={session.title}
+                      onClick={() => openRecentSession(session.id)}
+                    >
+                      <span className="wb-recent-title">{session.title}</span>
+                      <span className="wb-recent-date">{formatRelativeTime(session.updatedAt)}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-recent-delete"
+                      data-testid={`recent-delete-${index}`}
+                      aria-label={`删除会话 ${session.title}`}
+                      title="删除这个会话（本机）"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        deleteSession(session.id);
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>
@@ -1265,6 +1327,8 @@ const WORKBUDDY_CSS = `
 .wb-plus { font-size: 17px; line-height: 1; }
 .wb-group-label { margin-top: 8px; color: #8A8F98; font-size: 12px; letter-spacing: .4px; }
 .wb-recent { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.wb-recent-row { display: flex; align-items: center; gap: 2px; border-radius: 10px; }
+.wb-recent-row[data-active="true"] { background: #EAEAE6; }
 .wb-recent-item {
   display: flex; align-items: center; gap: 8px;
   width: 100%; padding: 8px 10px; border: 0; border-radius: 10px;
@@ -1277,6 +1341,13 @@ const WORKBUDDY_CSS = `
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 .wb-recent-date { flex: none; color: #9A9EA6; font-size: 11px; }
+.wb-recent-delete {
+  flex: none; width: 22px; height: 22px; line-height: 1; padding: 0; margin-right: 4px;
+  border: 0; border-radius: 6px; background: transparent; color: #9A9EA6; font-size: 14px;
+  opacity: 0; transition: opacity .12s ease;
+}
+.wb-recent-row:hover .wb-recent-delete, .wb-recent-delete:focus-visible { opacity: 1; }
+.wb-recent-delete:hover { background: #F3D7D7; color: #9B1C1C; }
 .wb-empty-recent { margin: 4px 2px; color: #8A8F98; font-size: 12px; line-height: 1.6; }
 .wb-tree-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid #E6E6E2; max-height: 34vh; overflow-x: hidden; overflow-y: auto; }
 .wb-tree-section [data-testid="session-tree-scroll"] { overflow-x: auto; overflow-y: hidden; }

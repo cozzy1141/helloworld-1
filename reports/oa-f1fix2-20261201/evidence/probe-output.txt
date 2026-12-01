@@ -1,0 +1,14 @@
+$ PROBE_OUT=/tmp/oa-f1fix2-build node reports/oa-f1fix2-20261201/evidence/f1fix2_probe.mjs
+{"path":"localStorage mirror","key":"oa.wave3.sessions.v1","bytes":413,"secretPresentInPersistedBytes":false,"redactedMarkerPresent":true}
+{"path":"history IDB","key":"oa.history.session.v1.s-probe","bytes":411,"secretPresentInPersistedBytes":false,"redactedMarkerPresent":true}
+{"path":"history localStorage fallback","key":"oa.history.session.v1.s-probe","bytes":411,"secretPresentInPersistedBytes":false,"redactedMarkerPresent":true}
+VERDICT=NO-SECRET-IN-ANY-PERSISTED-SINK
+EXIT=0
+
+$ PROBE_OUT=/tmp/oa-f1fix2-build/src/app node <1674 f1_probe.mjs>
+PATH1 localStorage mirror (sessionStore.save, wave3-app.tsx:381)
+{"key":"oa.wave3.sessions.v1","bytes":181,"secretPresentInPersistedBytes":false,"redactedMarkerPresent":true}
+PATH2 durable history (history.save + secrets, wave3-app.tsx:386)
+{"key":"oa.history.session.v1.s1","bytes":179,"stored":true,"redacted":true,"secretPresentInPersistedBytes":false,"redactedMarkerPresent":true}
+VERDICT=NO-LEAK
+EXIT=0
