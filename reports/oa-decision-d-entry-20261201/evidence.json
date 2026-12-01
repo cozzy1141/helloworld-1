@@ -1,0 +1,146 @@
+{
+ "lane": "oa-decision-d-entry-20261201",
+ "generatedAt": "2026-12-01T08:41Z",
+ "merge": {
+  "commit": "0463e791cdf5ef9ba555732ed99f17cc36f47899",
+  "parents": [
+   "0198d281daff735029d434b2d50cf78073ef3fb3",
+   "14a34a8162204f5ef7ac355b84ae8846a1951976"
+  ],
+  "strategy": "no-ff"
+ },
+ "build": {
+  "commit": "b0ef2fe",
+  "entry": "assets/wave3-app-CcLfw5ci.js",
+  "entryBytes": 956977,
+  "entrySha256": "910776f16dbd8a769d332d012b5ab5e4f854876591e04d283b80fab3db426574",
+  "indexHtmlSha256": "363ee828e9cac00612e2829480f05fed4ae6c694122d4afcac10126969276ece",
+  "newFiles": 14,
+  "closureAssets": 18,
+  "buildSeconds": 32.7
+ },
+ "bundleMarkers": {
+  "global-search-open": 1,
+  "全局搜索": 3,
+  "⌘K": 2,
+  "wb-gsearch": 32,
+  "search-overlay": 0,
+  "sidebar-search": 0,
+  "斐波那契数": 0
+ },
+ "prune": {
+  "deletedFiles": 88,
+  "deletedBytes": 11431122,
+  "remainingWave3AppFiles": 18,
+  "deadBundleRefsResidual": 0,
+  "oldEntry404": "assets/wave3-app-anthropic-messages-bIZorxZJ.js -> 404",
+  "deletedMB": 10.9,
+  "addedBytes": 1738098,
+  "addedFiles": 14,
+  "reusedOldChunkNames": 4,
+  "netBytes": -9693024,
+  "netFiles": -74
+ },
+ "gates": {
+  "typecheck": {
+   "cmd": "tsc -p tsconfig.app.json",
+   "rc": 0
+  },
+  "fullSuite": {
+   "cmd": "bash tests/run_oa_wave3_full_suite.sh",
+   "tests": 299,
+   "pass": 299,
+   "fail": 0,
+   "durationMs": 147846
+  }
+ },
+ "csp": {
+  "edited": false,
+  "headerHasWasmUnsafeEval": true,
+  "source": "src/index.js:617 (already merged at main 0198d28)"
+ },
+ "browser": {
+  "tool": "agent-browser 0.45.0 headless Chrome",
+  "session": "oa-decision-d",
+  "base": "http://127.0.0.1:8899 (wrangler dev, real Worker code + ASSET_CSP)",
+  "requests": 19,
+  "non2xx": 0,
+  "consoleMessages": 0,
+  "pageErrors": 0,
+  "deadBundleRequests": 0
+ },
+ "smoke": [
+  {
+   "id": "S1",
+   "check": "entry served = new bundle",
+   "observed": "scripts=[pi-logger-c5fd8d090d.js, wave3-app-CcLfw5ci.js]; app mounted; #boot removed",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S2",
+   "check": "old entry gone locally",
+   "observed": "/assets/wave3-app-anthropic-messages-bIZorxZJ.js -> 404",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S3",
+   "check": "entry button present",
+   "observed": "[data-testid=global-search-open] exists, aria-label=全局搜索（⌘K）",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S4",
+   "check": "idle dialog honest",
+   "observed": "role=dialog, data-phase=idle, prompt shown, '0 条', z-index=100, no fake rows (斐波那契数/search-overlay absent)",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S5",
+   "check": "no-match state",
+   "observed": "query 斐波那契 -> data-phase=done, global-search-empty, 0 rows, '无匹配…' , no loading",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S6",
+   "check": "Ctrl+K opens",
+   "observed": "press Control+k -> dialog open",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S7",
+   "check": "Esc closes",
+   "observed": "press Escape -> dialog removed",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S8",
+   "check": "real session hit",
+   "observed": "query 4242 -> 1 条, <mark>4242</mark>, sid=02c36dff-a690-467f-bfb4-f473e49ccdab",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S9",
+   "check": "Enter opens real session",
+   "observed": "dialog closed, message-list shows probe text + honest no-key notice",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S10",
+   "check": "persisted after reload",
+   "observed": "reload -> entry still new, Ctrl+K + 4242 -> 1 条, same sid",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S11",
+   "check": "Pyodide under CSP",
+   "observed": "print(sum(range(5)),'py-ok') -> '10 py-ok' exit 0 · 109ms; 5/5 pyodide resources 200; 0 CSP console errors",
+   "verdict": "PASS"
+  },
+  {
+   "id": "S12",
+   "check": "no dead-bundle fetch",
+   "observed": "19 requests, 0 reference bIZorxZJ/QkvulHNa/3XCRJ12Y/LylrnWbN/Cvq9KQYX/CIgYGLr8",
+   "verdict": "PASS"
+  }
+ ]
+}
