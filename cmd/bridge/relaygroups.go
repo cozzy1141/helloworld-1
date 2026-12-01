@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/execstate"
 	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/relay"
 	"github.com/stickland1101/bridge/internal/relayctl"
@@ -45,7 +46,7 @@ type relayGroup struct {
 
 // newRelayGroup 为同一 listen.relay 端口的一组策略建一个独立 relay。
 func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
-	refresh time.Duration, control *relayctl.ControlFile) (*relayGroup, error) {
+	refresh time.Duration, control *relayctl.ControlFile, sinks ...relay.DeathSink) (*relayGroup, error) {
 	if len(pols) == 0 {
 		return nil, fmt.Errorf("空 relay group")
 	}
@@ -64,13 +65,19 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 		}
 		names = append(names, p.Name)
 	}
+	// sinks 可选：老测试只传 5 个参数（不落盘），生产路径传共享 reporter。
+	var death relay.DeathSink
+	if len(sinks) > 0 {
+		death = sinks[0]
+	}
 	cfg := relay.Config{
 		TokenSource: relay.TokenSourceFromFile(tokenFile),
 		Backends:    names,
 		BackendsSource: func() []relay.BackendSpec {
 			return policyBackendsFor(dir, port, tokenFile)
 		},
-		MaxConns: maxConns,
+		MaxConns:  maxConns,
+		DeathSink: death,
 		Logf: func(format string, args ...any) {
 			all := make([]any, 0, len(args)+1)
 			all = append(all, id)
@@ -201,6 +208,22 @@ type relayGroupOptions struct {
 	StatusPath    string
 	MaxConns      int
 	PolicyRefresh time.Duration
+	// EventsPath/DeadPath 是 ROOTFIX-L2 死亡信号的落盘路径（空取默认）。
+	EventsPath string
+	DeadPath   string
+}
+
+// deathReporter 构造全进程共享的死亡信号写入端（多个 group 共用一个，
+// 事件流按名字排序追加，跨 group 无冲突）。
+func (o relayGroupOptions) deathReporter() *execstate.Reporter {
+	r := execstate.NewReporter(execstate.Options{
+		EventsPath: o.EventsPath,
+		DeadPath:   o.DeadPath,
+		Logf:       log.Printf,
+	})
+	log.Printf("执行端死亡信号：events=%s mirror=%s dead=%s",
+		r.EventsPath, r.MirrorPath, r.DeadPath)
+	return r
 }
 
 // runRelayGroups 启动全部 group 并阻塞到 SIGINT/SIGTERM。
@@ -221,10 +244,11 @@ func runRelayGroups(pols []executor.Policy, opt relayGroupOptions) {
 		control = relayctl.NewControl()
 	}
 
+	sink := opt.deathReporter()
 	groups := make([]*relayGroup, 0, len(ports))
 	for _, port := range ports {
 		g, err := newRelayGroup(executor.RelayGroup(pols, port), opt.PolicyDir,
-			opt.MaxConns, opt.PolicyRefresh, control)
+			opt.MaxConns, opt.PolicyRefresh, control, sink)
 		if err != nil {
 			// 注册端口起不来就整体失败：半套 relay 比没有更难查。
 			for _, started := range groups {

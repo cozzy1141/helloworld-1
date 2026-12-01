@@ -59,6 +59,9 @@ type Config struct {
 	MaxConns int
 	// Tunnel 调整隧道参数（测试用来缩短心跳）；V2 字段由握手协商决定，这里的值被忽略。
 	Tunnel tunnel.Options
+	// DeathSink 接收异常断开的死亡信号（写共享事件文件 + 死亡标记文件）。
+	// nil 时只在内存里记一份（/v1/agents 的 dead 可见），不落盘。
+	DeathSink DeathSink
 	// Logf 默认写标准 log。
 	Logf func(format string, args ...any)
 }
@@ -88,6 +91,7 @@ type Server struct {
 
 	mu     sync.RWMutex
 	agents map[string]*agent
+	dead   map[string]DeadInfo    // 异常断开、尚未重新注册的执行端（ROOTFIX-L2）
 	slots  map[string]chan struct{} // 每后端的连接配额
 
 	// 动态后端：specMu 保护 specs/listeners，不与上面的 agents 锁混用，
@@ -106,6 +110,11 @@ type agent struct {
 	mux    *tunnel.Mux
 	remote string
 	since  time.Time
+
+	// closed 记录 relay 自己关闭这条隧道的原因（空 = 对端断开）。
+	// 断开分类（planned/abnormal）靠它区分“运维动作”与“执行端真死了”。
+	// 由 s.mu 保护。
+	closed string
 }
 
 // allowedName 报告某个后端名当前是否允许注册。
@@ -298,8 +307,19 @@ func (s *Server) detachBackend(name string) {
 	delete(s.agents, name)
 	s.mu.Unlock()
 	if ag != nil {
-		ag.mux.Close()
+		s.closeAgent(ag, "backend-removed")
 	}
+}
+
+// closeAgent 标记关闭原因后关闭隧道。原因会写进 DISCONNECT 分类日志，
+// 计划内关闭（运维/顶替/退出）不会产生死亡信号。
+func (s *Server) closeAgent(ag *agent, reason string) {
+	s.mu.Lock()
+	if ag.closed == "" {
+		ag.closed = reason
+	}
+	s.mu.Unlock()
+	ag.mux.Close()
 }
 
 // sharedByOther 报告除 name 之外是否还有后端用着同一个 listener。
@@ -443,7 +463,7 @@ func (s *Server) SetEnabled(on bool) {
 		return
 	}
 	s.enabled.Store(false)
-	s.Close()
+	s.closeAll("group-disabled")
 	s.CloseBackends()
 }
 
@@ -486,6 +506,7 @@ func New(cfg Config) *Server {
 		allowed:    make(map[string]bool, len(cfg.Backends)),
 		replay:     auth.NewReplayCache(),
 		agents:     make(map[string]*agent),
+		dead:       make(map[string]DeadInfo),
 		slots:      make(map[string]chan struct{}, len(cfg.Backends)),
 		specs:      make(map[string]string, len(cfg.Backends)),
 		listeners:  make(map[string]net.Listener, len(cfg.Backends)),
@@ -497,6 +518,7 @@ func New(cfg Config) *Server {
 			CheckOrigin:     func(*http.Request) bool { return true }, // 非浏览器客户端，靠 HMAC 鉴权
 		},
 	}
+	s.seedDeadFromSink()
 	for _, name := range cfg.Backends {
 		s.allowed[name] = true
 		s.slots[name] = make(chan struct{}, cfg.MaxConns)
@@ -600,17 +622,22 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		// 顶替是“多会话同时 1006”的候选触发源之一：记下旧隧道死时
 		// 还挂着多少条流，事后能从日志里数出这一顶替杀了几个会话。
 		st := old.mux.Stats()
-		old.mux.Close()
+		s.closeAgent(old, "replaced")
 		s.cfg.Logf("REGISTER-REPLACED name=%s old_remote=%s old_uptime=%s old_streams=%d old_opened=%d",
 			msg.Name, old.remote, time.Since(old.since).Round(time.Second), st.Streams, st.Opened)
 	}
 	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d", msg.Name, ag.remote, muxVer(v2))
+	// 重新注册即恢复：清掉上一次异常断开留下的死亡标记（内存 + 共享文件）。
+	if s.clearExecutorDead(msg.Name) {
+		s.cfg.Logf("DEATH-SIGNAL name=%s cleared（重新注册成功）", msg.Name)
+	}
 
 	<-ag.mux.Done()
 	s.mu.Lock()
 	if s.agents[msg.Name] == ag {
 		delete(s.agents, msg.Name)
 	}
+	closedBy := ag.closed
 	s.mu.Unlock()
 	// 隧道断开时的快照：streams 是断开瞬间还挂在隧道上的流数（= 同时被
 	// 断掉的会话/请求数），uptime 与 err 用于判断是“刚建就死”还是“跑了
@@ -618,6 +645,16 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	st := ag.mux.Stats()
 	s.cfg.Logf("DISCONNECT name=%s remote=%s uptime=%s streams=%d opened=%d rtt_ms=%d err=%v (空载，后端暂停挂载)",
 		msg.Name, ag.remote, time.Since(ag.since).Round(time.Second), st.Streams, st.Opened, st.RTT.Milliseconds(), ag.mux.Err())
+
+	// ROOTFIX-L2：把断开归类。异常 → 立刻标死（内存 + 事件流 + 死亡标记），
+	// sched 准入与 colab-lab 探活短路随后按秒级生效，不再等健康轮询。
+	// 计划内（运维停 group、后端被删、同名顶替、进程退出）不标死。
+	kind, reason := classifyDisconnect(ag.mux.Err(), closedBy)
+	s.cfg.Logf("DISCONNECT-CLASS name=%s kind=%s dead=%v reason=%q",
+		msg.Name, kind, kind == DisconnectAbnormal, reason)
+	if kind == DisconnectAbnormal {
+		s.markExecutorDead(msg.Name, reason, ag.since)
+	}
 }
 
 func muxVer(v2 bool) int {
@@ -664,7 +701,12 @@ func (s *Server) Agents() []AgentView {
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 	out := s.Agents()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"agents": out, "count": len(out), "enabled": s.Enabled()})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"agents": out, "count": len(out), "enabled": s.Enabled(),
+		// dead 是 ROOTFIX-L2 新增：当前被判死、尚未重新注册的执行端。
+		// 附加字段，老的看门狗只读 agents/count 不受影响。
+		"dead": s.DeadExecutors(),
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -721,13 +763,16 @@ func (s *Server) backendForListener(ln net.Listener, fallback string) string {
 }
 
 // Close 断开所有执行端。挂起的请求随隧道关闭立即失败。
-func (s *Server) Close() {
+func (s *Server) Close() { s.closeAll("relay-close") }
+
+// closeAll 以给定原因断开所有执行端；原因是计划类，不产生死亡信号。
+func (s *Server) closeAll(reason string) {
 	s.mu.Lock()
 	agents := s.agents
 	s.agents = make(map[string]*agent)
 	s.mu.Unlock()
 	for _, a := range agents {
-		a.mux.Close()
+		s.closeAgent(a, reason)
 	}
 }
 

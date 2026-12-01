@@ -23,6 +23,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/execstate"
 	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/relayctl"
 )
@@ -48,6 +49,8 @@ func cmdExecutor(args []string) {
 	statusPath := fs.String("status", relayctl.DefaultStatusPath(), "relay group 状态文件（relay 写入，面板读取）")
 	maxConns := fs.Int("max-conns", 0, "每个后端端口的并发连接上限（0 取默认值）")
 	policyRefresh := fs.Duration("policy-refresh", 2*time.Second, "策略目录重扫间隔；0 只在启动与注册时扫")
+	eventsPath := fs.String("executor-events", execstate.DefaultEventsPath(), "执行端死亡事件流（JSONL，异常断开时追加）")
+	deadPath := fs.String("executor-dead", execstate.DefaultDeadPath(), "执行端死亡标记文件（relay 写，sched 读）")
 	jsonOut := fs.Bool("json", false, "JSON 输出")
 	fs.Parse(args[1:])
 
@@ -162,6 +165,8 @@ func cmdExecutor(args []string) {
 			StatusPath:    *statusPath,
 			MaxConns:      *maxConns,
 			PolicyRefresh: *policyRefresh,
+			EventsPath:    *eventsPath,
+			DeadPath:      *deadPath,
 		})
 	default:
 		fmt.Fprintln(os.Stderr, usage)
