@@ -1,0 +1,716 @@
+{
+  "chromium_version": "159.0.8154.6",
+  "generated_at": "2026-11-30T00:11:18.310Z",
+  "cases": [
+    {
+      "id": "HB-01",
+      "name": "host bridge cold start: navigation -> capability enumeration ready, 12 fresh-tab samples",
+      "status": "pass",
+      "ok": true,
+      "detail": "12 次全新 tab 采样：navigationStart -> probe 完成 min=192.28ms / median=268.29ms / p90=431.55ms / max=524.11ms；模块加载 median=43.10ms，probe 本身 median=0.96ms。",
+      "evidence": {
+        "readyMs": {
+          "n": 12,
+          "min": 192.2799999997951,
+          "median": 268.29000000003725,
+          "p90": 431.55000000004657,
+          "max": 524.1149999999907,
+          "mean": 296.017,
+          "all": [
+            192.2799999997951,
+            192.85000000009313,
+            193.1350000000093,
+            209.78000000002794,
+            225.57499999995343,
+            268.29000000003725,
+            280.964999999851,
+            285.1350000000093,
+            338.95999999996275,
+            409.57500000018626,
+            431.55000000004657,
+            524.1149999999907
+          ]
+        },
+        "evalMs": {
+          "n": 12,
+          "min": 26.75,
+          "median": 43.10499999998137,
+          "p90": 133.30000000004657,
+          "max": 182.60499999998137,
+          "mean": 69.715,
+          "all": [
+            26.75,
+            30.605000000214204,
+            34.139999999897555,
+            35.81499999994412,
+            38.359999999869615,
+            43.10499999998137,
+            61.58499999996275,
+            73.56499999994412,
+            84.56999999983236,
+            92.17999999993481,
+            133.30000000004657,
+            182.60499999998137
+          ]
+        },
+        "probeMs": {
+          "n": 12,
+          "min": 0.7099999999627471,
+          "median": 0.9550000000745058,
+          "p90": 8.715000000083819,
+          "max": 13.839999999850988,
+          "mean": 3.443,
+          "all": [
+            0.7099999999627471,
+            0.7350000001024455,
+            0.8149999999441206,
+            0.8549999999813735,
+            0.9350000000558794,
+            0.9550000000745058,
+            1.3299999998416752,
+            1.8649999999906868,
+            4.765000000130385,
+            5.800000000046566,
+            8.715000000083819,
+            13.839999999850988
+          ]
+        },
+        "samples": [
+          {
+            "evalMs": 38.359999999869615,
+            "probeMs": 0.8149999999441206,
+            "readyMs": 209.78000000002794,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 35.81499999994412,
+            "probeMs": 0.8549999999813735,
+            "readyMs": 285.1350000000093,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 30.605000000214204,
+            "probeMs": 0.7350000001024455,
+            "readyMs": 192.85000000009313,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 34.139999999897555,
+            "probeMs": 0.9550000000745058,
+            "readyMs": 193.1350000000093,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 43.10499999998137,
+            "probeMs": 1.8649999999906868,
+            "readyMs": 225.57499999995343,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 61.58499999996275,
+            "probeMs": 0.9350000000558794,
+            "readyMs": 338.95999999996275,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 26.75,
+            "probeMs": 1.3299999998416752,
+            "readyMs": 192.2799999997951,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 73.56499999994412,
+            "probeMs": 5.800000000046566,
+            "readyMs": 280.964999999851,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 84.56999999983236,
+            "probeMs": 0.7099999999627471,
+            "readyMs": 268.29000000003725,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 92.17999999993481,
+            "probeMs": 4.765000000130385,
+            "readyMs": 409.57500000018626,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 182.60499999998137,
+            "probeMs": 13.839999999850988,
+            "readyMs": 524.1149999999907,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          },
+          {
+            "evalMs": 133.30000000004657,
+            "probeMs": 8.715000000083819,
+            "readyMs": 431.55000000004657,
+            "status": "ready",
+            "reasonCode": null,
+            "available": [
+              "vfs.opfs",
+              "worker.proxy"
+            ]
+          }
+        ],
+        "thresholdP90Ms": 5000
+      }
+    },
+    {
+      "id": "HB-02",
+      "name": "no-shim capability enumeration: unsupported codes + native.process hard refusal against a permissive adapter",
+      "status": "pass",
+      "ok": true,
+      "detail": "未注入 WebContainer/Pyodide/QuickJS shim 时，三项运行时能力均为 unsupported + RUNTIME_NOT_AVAILABLE；native.process 即使在声称全部 available 的 mock 适配器中仍为 unsupported，requireCapability/invoke 均以 SERVER_EXEC_OUT_OF_SCOPE 拒绝。",
+      "evidence": {
+        "shims": {
+          "webcontainer": "undefined",
+          "pyodide": "undefined",
+          "quickjs": "undefined"
+        },
+        "bareHealth": {
+          "status": "ready",
+          "reasonCode": null,
+          "contractVersion": "oa-host-bridge/1",
+          "hostVersion": "oa-host-bridge/1",
+          "capabilities": {
+            "webcontainer.node": {
+              "status": "unsupported",
+              "reasonCode": "RUNTIME_NOT_AVAILABLE"
+            },
+            "pyodide.python": {
+              "status": "unsupported",
+              "reasonCode": "RUNTIME_NOT_AVAILABLE"
+            },
+            "codemode.js": {
+              "status": "unsupported",
+              "reasonCode": "RUNTIME_NOT_AVAILABLE"
+            },
+            "vfs.opfs": {
+              "status": "available",
+              "reasonCode": null
+            },
+            "worker.proxy": {
+              "status": "available",
+              "reasonCode": null
+            },
+            "native.process": {
+              "status": "unsupported",
+              "reasonCode": "SERVER_EXEC_OUT_OF_SCOPE"
+            }
+          },
+          "checkedAt": 1795997474696,
+          "boundary": "browser"
+        },
+        "bareRequireError": {
+          "name": "HostBridgeError",
+          "code": "RUNTIME_NOT_AVAILABLE"
+        },
+        "permissiveHealth": {
+          "status": "ready",
+          "reasonCode": null,
+          "contractVersion": "oa-host-bridge/1",
+          "hostVersion": "oa-host-bridge/1",
+          "capabilities": {
+            "webcontainer.node": {
+              "status": "available",
+              "reasonCode": null
+            },
+            "pyodide.python": {
+              "status": "available",
+              "reasonCode": null
+            },
+            "codemode.js": {
+              "status": "available",
+              "reasonCode": null
+            },
+            "vfs.opfs": {
+              "status": "available",
+              "reasonCode": null
+            },
+            "worker.proxy": {
+              "status": "available",
+              "reasonCode": null
+            },
+            "native.process": {
+              "status": "unsupported",
+              "reasonCode": "SERVER_EXEC_OUT_OF_SCOPE"
+            }
+          },
+          "checkedAt": 1795997474696,
+          "boundary": "browser"
+        },
+        "requireError": {
+          "name": "HostBridgeError",
+          "code": "SERVER_EXEC_OUT_OF_SCOPE",
+          "message": "host bridge: SERVER_EXEC_OUT_OF_SCOPE (native.process)"
+        },
+        "invokeError": {
+          "name": "HostBridgeError",
+          "code": "SERVER_EXEC_OUT_OF_SCOPE",
+          "message": "host bridge: SERVER_EXEC_OUT_OF_SCOPE (native.process)"
+        }
+      }
+    },
+    {
+      "id": "HB-03",
+      "name": "injection order: capability enumeration strictly precedes every dependent execution path",
+      "status": "pass",
+      "ok": true,
+      "detail": "performance mark / 订阅事件日志证明顺序：模块就绪 @293.55ms → probe.start @301.92ms → busy(PROBE_IN_FLIGHT) @302.25ms → probe.done @302.73ms → 依赖路径 requireCapability 成功 @302.75ms；probe 前调用抛 PROBE_NOT_RUN。",
+      "evidence": {
+        "events": [
+          {
+            "name": "oa.order.module.start",
+            "t": 197.91500000003725
+          },
+          {
+            "name": "oa.order.module.ready",
+            "t": 293.55000000004657
+          },
+          {
+            "name": "dependent.before.probe",
+            "t": 301.89999999990687
+          },
+          {
+            "name": "oa.order.probe.start",
+            "t": 301.9199999999255
+          },
+          {
+            "name": "health:busy:PROBE_IN_FLIGHT",
+            "t": 302.25499999988824
+          },
+          {
+            "name": "health:ready:null",
+            "t": 302.6599999999162
+          },
+          {
+            "name": "oa.order.probe.done",
+            "t": 302.7299999999814
+          },
+          {
+            "name": "dependent.after.probe",
+            "t": 302.75
+          }
+        ],
+        "beforeProbeError": {
+          "name": "HostBridgeError",
+          "code": "PROBE_NOT_RUN"
+        },
+        "afterProbe": {
+          "status": "available",
+          "reasonCode": null
+        },
+        "afterProbeError": null,
+        "healthStatus": "ready"
+      }
+    },
+    {
+      "id": "HB-04",
+      "name": "WebContainer host prerequisites observed in headless Chromium (COOP/COEP, SAB, service worker, OPFS)",
+      "status": "pass",
+      "ok": true,
+      "detail": "本地 HTTP 服务下发 COOP=same-origin / COEP=require-corp；Chromium 实测 isSecureContext=true、crossOriginIsolated=true、SharedArrayBuffer 可用、service worker 激活 scope=http://127.0.0.1:33919/、OPFS=true。这些是 WebContainer 的宿主前置条件；真实运行时未加载（见 HB-05）。",
+      "evidence": {
+        "isSecureContext": true,
+        "crossOriginIsolated": true,
+        "sharedArrayBuffer": true,
+        "serviceWorker": {
+          "scope": "http://127.0.0.1:33919/",
+          "active": true
+        },
+        "opfs": true,
+        "webcontainerShim": "undefined",
+        "pyodideShim": "undefined",
+        "webcontainerGlobal": "undefined",
+        "responseHeaders": {
+          "cross-origin-opener-policy": "same-origin",
+          "cross-origin-embedder-policy": "require-corp"
+        }
+      }
+    },
+    {
+      "id": "HB-05",
+      "name": "real WebContainer / Pyodide cold boot (requires the actual shim + runtime assets)",
+      "status": "not_testable",
+      "ok": false,
+      "detail": "未实现可测路径，不测：本机仅有检测型桥接与注入点（__piWebContainerFactory / __piPyodideFactory），没有 @webcontainer/api 运行时与镜像资产，页面未加载真实 WebContainer/Pyodide shim。HB-01 的耗时是检测型 probe 的冷启动，不是 WebContainer 实例启动耗时。缺少条件：真实 shim 依赖及其离线可加载资产（本任务只允许安装 Chromium）。",
+      "evidence": {
+        "hasRuntimeImport": false,
+        "shimsLoaded": false,
+        "blockedBy": "no WebContainer/Pyodide runtime assets available locally"
+      }
+    },
+    {
+      "id": "CS-01",
+      "name": "real localStorage saveSnapshot/loadSnapshot round-trip, field-by-field equality",
+      "status": "pass",
+      "ok": true,
+      "detail": "真 localStorage 键 oa.capability-snapshot.14c.v1 写入 1064 UTF-8 字节（1064 UTF-16 code units）；loadSnapshot() 与 saveSnapshot 输入的 6 个顶层字段及 6 个能力条目逐字段全等，mismatches=[]。",
+      "evidence": {
+        "key": "oa.capability-snapshot.14c.v1",
+        "snapshot": {
+          "schemaVersion": "oa-capability-snapshot/1",
+          "hostContractVersion": "oa-host-bridge/1",
+          "hostVersion": "oa-host-bridge/1",
+          "capturedAt": 1700000000123,
+          "boundary": "browser",
+          "capabilities": {
+            "webcontainer.node": {
+              "capability": "webcontainer.node",
+              "version": "webcontainer-2.1",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "host"
+            },
+            "pyodide.python": {
+              "capability": "pyodide.python",
+              "version": "pyodide-0.26",
+              "supported": true,
+              "status": "degraded",
+              "reasonCode": "CAPABILITY_DEGRADED",
+              "source": "host"
+            },
+            "codemode.js": {
+              "capability": "codemode.js",
+              "version": "js-1",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "host"
+            },
+            "vfs.opfs": {
+              "capability": "vfs.opfs",
+              "version": "opfs-1",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "browser"
+            },
+            "worker.proxy": {
+              "capability": "worker.proxy",
+              "version": "proxy-3",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "worker"
+            },
+            "native.process": {
+              "capability": "native.process",
+              "version": null,
+              "supported": false,
+              "status": "unsupported",
+              "reasonCode": "SERVER_EXEC_OUT_OF_SCOPE",
+              "source": "host"
+            }
+          }
+        },
+        "raw": "{\"schemaVersion\":\"oa-capability-snapshot/1\",\"hostContractVersion\":\"oa-host-bridge/1\",\"hostVersion\":\"oa-host-bridge/1\",\"capturedAt\":1700000000123,\"boundary\":\"browser\",\"capabilities\":{\"webcontainer.node\":{\"capability\":\"webcontainer.node\",\"version\":\"webcontainer-2.1\",\"supported\":true,\"status\":\"available\",\"reasonCode\":null,\"source\":\"host\"},\"pyodide.python\":{\"capability\":\"pyodide.python\",\"version\":\"pyodide-0.26\",\"supported\":true,\"status\":\"degraded\",\"reasonCode\":\"CAPABILITY_DEGRADED\",\"source\":\"host\"},\"codemode.js\":{\"capability\":\"codemode.js\",\"version\":\"js-1\",\"supported\":true,\"status\":\"available\",\"reasonCode\":null,\"source\":\"host\"},\"vfs.opfs\":{\"capability\":\"vfs.opfs\",\"version\":\"opfs-1\",\"supported\":true,\"status\":\"available\",\"reasonCode\":null,\"source\":\"browser\"},\"worker.proxy\":{\"capability\":\"worker.proxy\",\"version\":\"proxy-3\",\"supported\":true,\"status\":\"available\",\"reasonCode\":null,\"source\":\"worker\"},\"native.process\":{\"capability\":\"native.process\",\"version\":null,\"supported\":false,\"status\":\"unsupported\",\"reasonCode\":\"SERVER_EXEC_OUT_OF_SCOPE\",\"source\":\"host\"}}}",
+        "rawChars": 1064,
+        "rawUtf8Bytes": 1064,
+        "stored": {
+          "schemaVersion": "oa-capability-snapshot/1",
+          "hostContractVersion": "oa-host-bridge/1",
+          "hostVersion": "oa-host-bridge/1",
+          "capturedAt": 1700000000123,
+          "boundary": "browser",
+          "capabilities": {
+            "webcontainer.node": {
+              "capability": "webcontainer.node",
+              "version": "webcontainer-2.1",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "host"
+            },
+            "pyodide.python": {
+              "capability": "pyodide.python",
+              "version": "pyodide-0.26",
+              "supported": true,
+              "status": "degraded",
+              "reasonCode": "CAPABILITY_DEGRADED",
+              "source": "host"
+            },
+            "codemode.js": {
+              "capability": "codemode.js",
+              "version": "js-1",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "host"
+            },
+            "vfs.opfs": {
+              "capability": "vfs.opfs",
+              "version": "opfs-1",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "browser"
+            },
+            "worker.proxy": {
+              "capability": "worker.proxy",
+              "version": "proxy-3",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "worker"
+            },
+            "native.process": {
+              "capability": "native.process",
+              "version": null,
+              "supported": false,
+              "status": "unsupported",
+              "reasonCode": "SERVER_EXEC_OUT_OF_SCOPE",
+              "source": "host"
+            }
+          }
+        },
+        "loaded": {
+          "schemaVersion": "oa-capability-snapshot/1",
+          "hostContractVersion": "oa-host-bridge/1",
+          "hostVersion": "oa-host-bridge/1",
+          "capturedAt": 1700000000123,
+          "boundary": "browser",
+          "capabilities": {
+            "webcontainer.node": {
+              "capability": "webcontainer.node",
+              "version": "webcontainer-2.1",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "host"
+            },
+            "pyodide.python": {
+              "capability": "pyodide.python",
+              "version": "pyodide-0.26",
+              "supported": true,
+              "status": "degraded",
+              "reasonCode": "CAPABILITY_DEGRADED",
+              "source": "host"
+            },
+            "codemode.js": {
+              "capability": "codemode.js",
+              "version": "js-1",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "host"
+            },
+            "vfs.opfs": {
+              "capability": "vfs.opfs",
+              "version": "opfs-1",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "browser"
+            },
+            "worker.proxy": {
+              "capability": "worker.proxy",
+              "version": "proxy-3",
+              "supported": true,
+              "status": "available",
+              "reasonCode": null,
+              "source": "worker"
+            },
+            "native.process": {
+              "capability": "native.process",
+              "version": null,
+              "supported": false,
+              "status": "unsupported",
+              "reasonCode": "SERVER_EXEC_OUT_OF_SCOPE",
+              "source": "host"
+            }
+          }
+        },
+        "mismatches": []
+      }
+    },
+    {
+      "id": "CS-02",
+      "name": "fail-closed against four tampered/truncated/type-invalid payloads in real localStorage",
+      "status": "pass",
+      "ok": true,
+      "detail": "4/4 畸形 payload（截断 JSON、错误 schemaVersion、缺失 worker.proxy、supported 类型错误）在真 localStorage 中均被 loadSnapshot() 拒绝并返回 null，存储内容未被读取改写；随后恢复合法快照可再次读出。",
+      "evidence": {
+        "key": "oa.capability-snapshot.14c.v1",
+        "outcomes": [
+          {
+            "name": "truncated-json",
+            "payloadChars": 549,
+            "loadReturnedNull": true,
+            "storageUnchanged": true
+          },
+          {
+            "name": "wrong-schema-version",
+            "payloadChars": 1098,
+            "loadReturnedNull": true,
+            "storageUnchanged": true
+          },
+          {
+            "name": "missing-capability",
+            "payloadChars": 942,
+            "loadReturnedNull": true,
+            "storageUnchanged": true
+          },
+          {
+            "name": "wrong-field-type",
+            "payloadChars": 1099,
+            "loadReturnedNull": true,
+            "storageUnchanged": true
+          }
+        ],
+        "restored": true
+      }
+    },
+    {
+      "id": "CS-03",
+      "name": "real localStorage quota: grow payload until write fails, verify previous valid snapshot survives",
+      "status": "pass",
+      "ok": true,
+      "detail": "逐级放大 hostVersion（64KiB 起翻倍）直到 saveSnapshot 抛出 QuotaExceededError；失败点 hostVersion=8388608 chars，JSON=8389704 UTF-16 code units / 16779408 UTF-16 bytes / 8389704 UTF-8 bytes（约 16.00 MiB）。失败后键中内容仍是上一个合法快照，loadSnapshot() 与写入前逐字段相等。",
+      "evidence": {
+        "key": "oa.capability-snapshot.14c.v1",
+        "steps": [
+          {
+            "hostVersionChars": 65536,
+            "jsonChars": 66632,
+            "outcome": "ok"
+          },
+          {
+            "hostVersionChars": 131072,
+            "jsonChars": 132168,
+            "outcome": "ok"
+          },
+          {
+            "hostVersionChars": 262144,
+            "jsonChars": 263240,
+            "outcome": "ok"
+          },
+          {
+            "hostVersionChars": 524288,
+            "jsonChars": 525384,
+            "outcome": "ok"
+          },
+          {
+            "hostVersionChars": 1048576,
+            "jsonChars": 1049672,
+            "outcome": "ok"
+          },
+          {
+            "hostVersionChars": 2097152,
+            "jsonChars": 2098248,
+            "outcome": "ok"
+          },
+          {
+            "hostVersionChars": 4194304,
+            "jsonChars": 4195400,
+            "outcome": "ok"
+          }
+        ],
+        "failure": {
+          "hostVersionChars": 8388608,
+          "jsonChars": 8389704,
+          "jsonUtf16Bytes": 16779408,
+          "jsonUtf8Bytes": 8389704,
+          "errorName": "QuotaExceededError",
+          "errorMessage": "Failed to execute 'setItem' on 'Storage': Setting the value of 'oa.capability-snapshot.14c.v1' exceeded the quota."
+        },
+        "afterRawUnchanged": true,
+        "afterLoadedEqualsValid": true,
+        "goodRawChars": 1098
+      }
+    },
+    {
+      "id": "CS-04",
+      "name": "IndexedDB adapter (Worker) round-trip and fail-closed",
+      "status": "not_testable",
+      "ok": false,
+      "detail": "未实现，不测：pinned commit f06f9ce 的 capability-snapshot.ts 仅定义 SnapshotStorage 接口 + localStorage 默认实现；IndexedDB 只出现在注释/契约描述中，无 Worker 适配器导出，按任务要求不临时造适配器。",
+      "evidence": {
+        "exported": [
+          "SNAPSHOT_SCHEMA_VERSION",
+          "HOST_BRIDGE_CONTRACT_VERSION",
+          "SNAPSHOT_STORAGE_KEY",
+          "HOST_CAPABILITIES",
+          "HostCapability",
+          "SnapshotSource",
+          "CapabilityStatus",
+          "SnapshotReasonCode",
+          "CAPABILITY_SOURCES",
+          "CapabilitySnapshotEntry",
+          "CapabilitySnapshot",
+          "CapabilityHealthInput",
+          "CapabilityHealthSource",
+          "TakeSnapshotOptions",
+          "takeCapabilitySnapshot",
+          "CapabilityChangeKind",
+          "CapabilityChange",
+          "diffSnapshots",
+          "SnapshotStorage",
+          "isCapabilitySnapshot",
+          "saveSnapshot",
+          "loadSnapshot"
+        ],
+        "mentionsIndexedDb": true,
+        "hasAdapter": false
+      }
+    }
+  ]
+}
