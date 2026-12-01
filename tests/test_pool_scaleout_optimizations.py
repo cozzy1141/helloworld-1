@@ -82,6 +82,8 @@ def view(row: dict) -> rot.LeaseView:
 def pool_cfg(**overrides) -> rot.RotationConfig:
     pool = {
         "enabled": True,
+        # 这些用例测负载信号/pool 补位本身，不测常驻容量下限。
+        "min_serving": 1,
         "scale_out_load_per_cpu": 7.5,
         "scale_out_ticks": 3,
         "scale_in_load_per_cpu": 1.5,
@@ -204,8 +206,11 @@ class ControllerFixture(unittest.TestCase):
                 )
             },
         }
+        # 这些用例测负载信号/接线，不测常驻容量下限：显式 floor=1。
+        pool_doc = {"min_serving": 1}
         if pool:
-            doc["pool"] = {"enabled": True, "scale_out_load_per_cpu": 7.5, **pool}
+            pool_doc.update({"enabled": True, "scale_out_load_per_cpu": 7.5, **pool})
+        doc["pool"] = pool_doc
         self.config_path.write_text(json.dumps(doc))
 
     def controller(self, mgr, *, load=None, accounts=("primary", "cozzy1141", "cozzy1147")):
@@ -260,7 +265,8 @@ class MemoryAdmitRejectTest(ControllerFixture):
         plan = rot.plan(
             NOW,
             pool_cfg(),
-            [acc("a", "colab-a"), acc("b", "colab-b")],
+            # 3 个账号：min_serving=1 的下限口径下允许 active+pool 两条服务租约。
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
             [view(lease_row("L1", "a", "colab-a"))],
             backend_load={
                 "colab-a": load_entry(load1=1, cpu=1, mem_reject_ticks=2, reject_ticks=0)
@@ -478,9 +484,12 @@ class DiskWatermarkTest(ControllerFixture):
         real_write = rc._atomic_write_json
         attempts = []
 
+        # 只让“状态 + 控制”这两个文件写失败（账号映射文件的写入不算在内）。
+        important = {self.state_path, self.control_path}
+
         def flaky_write(path, doc):
             attempts.append(Path(path))
-            if len(attempts) <= 2:
+            if Path(path) in important and len([p for p in attempts if p in important]) <= 2:
                 raise OSError(28, "No space left on device")
             return real_write(path, doc)
 

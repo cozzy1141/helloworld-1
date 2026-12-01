@@ -1005,6 +1005,60 @@ class LeaseManager:
                 return rec
         return None
 
+    def note_abnormal_disconnect(
+        self,
+        backend: str,
+        *,
+        reason: str = "",
+        dead_at: float | None = None,
+        uptime_s: float | None = None,
+    ) -> dict[str, Any] | None:
+        """收到 bridge 的“执行端异常断开”事件：把探活失败数抬到“再失败就 lost”。
+
+        探活默认 60s 一次、4 次失败才判死（约 4 分钟），而 L2 的死亡事件是
+        即时的。这里直接写 ``probe_failures = probe_fail_limit - 1``，下一次
+        探活失败就走完整恢复 → 仍然探不到即 lost，把死亡确认压到 1 个探活
+        周期。**不**在这里直接判 lost：留给探活做最终确认，避免事件误报
+        （例如 relay 侧短暂闪断）把健康执行端停掉。
+
+        计划内断开（StopLease/轮转/优雅退出）由调用方按 reason 过滤，不进来。
+        找不到 holding 租约、或已经不是 ACTIVE 时返回 None。
+        """
+        rec = self.find_by_name(backend)
+        if rec is None:
+            return None
+        if rec.get("status") != LEASE_ACTIVE:
+            return None
+        fail_limit = int(
+            getattr(self.cfg, "probe_fail_limit", PROBE_FAIL_LIMIT) or PROBE_FAIL_LIMIT
+        )
+        target = max(1, fail_limit - 1)
+        current = int(rec.get("probe_failures") or 0)
+        fields: dict[str, Any] = {
+            "updated": self.now(),
+            "death_event_at": float(dead_at) if dead_at is not None else self.now(),
+            "death_event_reason": str(reason or "")[:200],
+        }
+        if isinstance(uptime_s, (int, float)) and not isinstance(uptime_s, bool):
+            fields["death_event_uptime_s"] = float(uptime_s)
+        if current >= target:
+            # 已经比“再失败一次就死”更靠前了：只记录事件，不回退计数。
+            return self._update_if(rec["id"], LEASE_ACTIVE, **fields) or rec
+        fields["probe_failures"] = target
+        fields["last_probe_at"] = 0.0  # 让下一次探活立刻执行，不等 interval
+        updated = self._update_if(rec["id"], LEASE_ACTIVE, **fields)
+        if updated is not None:
+            logger.warning(
+                "executor abnormal disconnect backend=%s reason=%s uptime_s=%s "
+                "probe_failures=%s->%s (lost on next failure)",
+                backend,
+                reason,
+                uptime_s,
+                current,
+                target,
+            )
+        return updated
+
     def release_runtime(self, lease_id: str) -> dict[str, Any]:
         """释放已停止租约占用的 runtime（供 rotation.plan 的 UnassignLease 用）。
 

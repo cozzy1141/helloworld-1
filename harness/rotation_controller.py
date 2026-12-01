@@ -91,17 +91,61 @@ PROXY_CONTROL_VERSION = 2
 DISK_WARN_BYTES = 2 * 1024**3  # 2 GiB
 DISK_CRITICAL_BYTES = 500 * 1024**2  # 500 MiB
 
-#: 账号 → relay backend 名/端口的固定映射。backend 名必须稳定：它同时是
-#: lease 的 name、notebook hash 的一部分和 relay 的 -backend 名。
-#: relay 挂 colab-a/b/c/d（harness/relay-backends/*.json，经 -policy-dir
-#: 热加载）；colab-a 与旧 colab 策略同占 19002，relay 会跳过它直到
-#: colab.json 退役——代理按端口拨号，不受影响。
+#: 账号 → relay backend 名/端口的**内置**映射（历史手工映射，兼容老配置）。
+#: backend 名必须稳定：它同时是 lease 的 name、notebook hash 的一部分和
+#: relay 的 -backend 名。relay 挂 colab-a/b/c/d（harness/relay-backends/*.json，
+#: 经 -policy-dir 热加载）；colab-a 与旧 colab 策略同占 19002，relay 会跳过
+#: 它直到 colab.json 退役——代理按端口拨号，不受影响。
+#:
+#: 新增账号不再需要改这张表：rotation.json 里没写映射的账号由
+#: ``resolve_account_configs`` 自动分配 ``colab-<字母>`` + 从 19002 起第一个
+#: 空闲端口，并持久化到**状态侧**映射文件（``account-backends.json``），
+#: 不会重写用户手写的 rotation.json。
 DEFAULT_BACKENDS: dict[str, tuple[str, int]] = {
     "primary": ("colab-a", 19002),
     "cozzy1141": ("colab-b", 19003),
     "cozzy1147": ("colab-c", 19004),
     "cozzy1149": ("colab-d", 19005),
 }
+
+#: 自动映射的账号默认预算模板：24h/168h（7d）/8 次启动。
+DEFAULT_ACCOUNT_BUDGET = rot.Budget(max_hours_24h=24.0, max_hours_7d=168.0, max_starts_24h=8)
+#: 旧通用后端名（bridge 老部署的 ``colab``，单独占 19002）。primary 迁移完成后退役。
+GENERIC_BACKEND = "colab"
+GENERIC_PORT = 19002
+#: 需要独立端口的特殊账号：与通用 colab 后端同占 19002，迁移到独占端口。
+PRIMARY_SLUG = "primary"
+#: 自动分配端口的起点（19002 起往上找空闲）。
+AUTO_PORT_START = 19002
+#: 自动分配的 backend 名格式：colab-<字母>（a, b, …, z, aa, ab, …）。
+AUTO_BACKEND_PREFIX = "colab-"
+#: 自动映射文件的 schema 版本。
+MAPPING_VERSION = 1
+
+#: bring-up 失败退避：第 n 次连续失败等 BACKOFF_SCHEDULE_S[n-1] 秒再试。
+BACKOFF_SCHEDULE_S: tuple[float, ...] = (60.0, 120.0, 240.0, 480.0, 900.0)
+#: 状态文件里最多保留多少条“已计入退避的租约 id”（防止无限增长）。
+MAX_BACKOFF_COUNTED = 200
+
+#: 执行端死亡事件（bridge 写）：每行 {"name","dead_at","reason","uptime_s"}。
+#: 默认路径 ``~/.config/bridge/executor-events.jsonl``，可用 rotation.json 的
+#: ``executor_events_path`` 或环境变量 COLAB_EXECUTOR_EVENTS_PATH 覆盖。
+EXECUTOR_EVENTS_ENV = "COLAB_EXECUTOR_EVENTS_PATH"
+#: 只消费这么新的事件（dead_at 落在 [now-window, now+60]）；更老的多半是
+#: offset 丢失后的历史行，重放会把健康租约误判成快死。
+EXECUTOR_EVENTS_MAX_AGE_S = 600.0
+#: 计划内断开的 reason 关键字（小写匹配）：这些不算异常死亡，不缩短探活。
+EXECUTOR_EVENTS_PLANNED_MARKERS: tuple[str, ...] = (
+    "planned",
+    "stop",
+    "shutdown",
+    "graceful",
+    "intentional",
+    "rotation",
+    "drain",
+    "normal",
+    "unassign",
+)
 
 PROXY_HOST = "127.0.0.1"
 PROXY_STATUS_MAX_AGE_S = 120.0
@@ -131,6 +175,19 @@ def default_proxy_control_path() -> Path:
 
 def default_proxy_status_path() -> Path:
     return config.state_dir() / "colab-proxy-status.json"
+
+
+def default_account_map_path() -> Path:
+    """账号 → backend/端口的自动映射（状态侧，不污染用户手写的 rotation.json）。"""
+    return config.state_dir() / "account-backends.json"
+
+
+def default_executor_events_path() -> Path:
+    """bridge 的执行端死亡事件 JSONL（与 bridge 的配置目录同源）。"""
+    env = os.environ.get(EXECUTOR_EVENTS_ENV)
+    if env:
+        return Path(env).expanduser()
+    return config.config_dir().parent / "bridge" / "executor-events.jsonl"
 
 
 def _read_json(path: str | Path) -> dict[str, Any] | None:
@@ -192,9 +249,14 @@ def _as_float(doc: dict[str, Any], key: str, default: float, warnings: list[str]
 
 
 def _as_budget(raw: Any, warnings: list[str], slug: str) -> rot.Budget:
+    """解析账号预算；缺省字段用默认模板（24h/168h/8 次启动）而不是旧 4h/20h/3。"""
     if not isinstance(raw, dict):
-        return rot.Budget()
-    kwargs: dict[str, Any] = {}
+        return DEFAULT_ACCOUNT_BUDGET
+    kwargs: dict[str, Any] = {
+        "max_hours_24h": DEFAULT_ACCOUNT_BUDGET.max_hours_24h,
+        "max_hours_7d": DEFAULT_ACCOUNT_BUDGET.max_hours_7d,
+        "max_starts_24h": DEFAULT_ACCOUNT_BUDGET.max_starts_24h,
+    }
     for key in ("max_hours_24h", "max_hours_7d"):
         value = raw.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
@@ -239,6 +301,9 @@ def _parse_pool(raw: Any, warnings: list[str]) -> rot.PoolConfig:
         return rot.PoolConfig()
     return rot.PoolConfig(
         enabled=_as_bool(raw, "enabled", DEFAULT_POOL_ENABLED, warnings),
+        # 0 = 按映射后账号数自动推导（N<=3→2，N>=4→ceil(N/2)，上限 N-1）；
+        # >0 = 运维显式覆盖。
+        min_serving=_as_int(raw, "min_serving", 0, warnings, minimum=0),
         scale_out_load_per_cpu=_as_float(
             raw, "scale_out_load_per_cpu", DEFAULT_SCALE_OUT_LOAD_PER_CPU, warnings
         ),
@@ -255,16 +320,24 @@ def _parse_pool(raw: Any, warnings: list[str]) -> rot.PoolConfig:
 
 def load_rotation_config(
     path: str | Path | None = None,
+    *,
+    mapping_path: str | Path | None = None,
 ) -> tuple[rot.RotationConfig, dict[str, AccountConfig], list[str]]:
     """读 rotation.json；文件缺失/损坏时返回默认配置（enabled=false）。
 
-    返回 (RotationConfig, 账号映射, 警告列表)。账号映射先取内置的
-    DEFAULT_BACKENDS，再用配置文件里的 accounts 段覆盖——只写
-    ``{"enabled": true}`` 也能跑，不用把四个账号再抄一遍。
+    返回 (RotationConfig, 账号映射, 警告列表)。账号映射优先级：
+
+    1. 内置 DEFAULT_BACKENDS（历史手工映射，兼容老部署）；
+    2. 状态侧自动映射文件 ``account-backends.json``（自动分配的账号）；
+    3. rotation.json 的 accounts 段（**用户手写，永远最高优先**）。
+
+    只写 ``{"enabled": true}`` 也能跑，不用把账号再抄一遍；新增账号不需要
+    改 rotation.json，解析层会自动分配 backend/端口（见
+    ``resolve_account_configs``）。
     """
     warnings: list[str] = []
     accounts: dict[str, AccountConfig] = {
-        slug: AccountConfig(backend=backend, port=port)
+        slug: AccountConfig(backend=backend, port=port, budget=DEFAULT_ACCOUNT_BUDGET)
         for slug, (backend, port) in DEFAULT_BACKENDS.items()
     }
     cfg = rot.RotationConfig(
@@ -301,6 +374,18 @@ def load_rotation_config(
         min_window_s=_as_float(doc, "min_window_s", DEFAULT_MIN_WINDOW_S, warnings),
         pool=_parse_pool(doc.get("pool"), warnings),
     )
+    mapping = load_account_mapping(mapping_path)
+    for slug, entry in mapping["accounts"].items():
+        if slug in accounts:
+            continue
+        accounts[slug] = AccountConfig(
+            backend=entry["backend"],
+            port=int(entry["port"]),
+            budget=DEFAULT_ACCOUNT_BUDGET,
+        )
+    # 已完成的 primary 端口迁移在这里生效（只读应用，不建档）。
+    _apply_primary_migration(accounts, mapping, 0.0, create=False)
+
     raw_accounts = doc.get("accounts")
     if raw_accounts is not None:
         if not isinstance(raw_accounts, dict):
@@ -333,14 +418,254 @@ def load_rotation_config(
                     )
                     continue
                 seen_backends[backend] = slug
+                raw_budget = raw.get("budget")
+                if raw_budget is None and any(
+                    key in raw for key in ("max_hours_24h", "max_hours_7d", "max_starts_24h")
+                ):
+                    # 兼容平铺写法（老文档示例就是平铺的）：预算三键直接写在
+                    # 账号对象顶层时同样生效，不会静默回落默认模板。
+                    raw_budget = raw
                 accounts[slug] = AccountConfig(
                     backend=backend,
                     port=port,
                     # 预算嵌在 accounts.<slug>.budget 子键下；传整个账号 dict 会
-                    # 在顶层找不到 max_hours_*，静默回落默认 4h/20h/3。
-                    budget=_as_budget(raw.get("budget"), warnings, slug),
+                    # 在顶层找不到 max_hours_*，静默回落默认模板（24h/168h/8）。
+                    budget=(
+                        DEFAULT_ACCOUNT_BUDGET
+                        if raw_budget is None
+                        else _as_budget(raw_budget, warnings, slug)
+                    ),
                 )
     return cfg, accounts, warnings
+
+
+# ── 账号 → backend/端口的动态分配 ─────────────────────────────────────────
+
+
+def _backend_name(index: int) -> str:
+    """0 → colab-a, 1 → colab-b, …, 25 → colab-z, 26 → colab-aa。"""
+    letters = ""
+    n = int(index) + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(ord("a") + rem) + letters
+    return f"{AUTO_BACKEND_PREFIX}{letters}"
+
+
+def _next_free_backend(used: set[str]) -> str:
+    for index in range(1000):
+        name = _backend_name(index)
+        if name not in used:
+            return name
+    raise RuntimeError("没有空闲的 relay backend 名")  # pragma: no cover
+
+
+def _next_free_port(used: set[int], *, start: int = AUTO_PORT_START) -> int:
+    port = int(start)
+    while port in used:
+        port += 1
+    return port
+
+
+def allocate_slot(used_backends: Iterable[str], used_ports: Iterable[int]) -> tuple[str, int]:
+    """分配一个未被占用的 (backend, port)。
+
+    backend 用 ``colab-<字母>``（跳过已占用的），端口从 19002 起找第一个空闲。
+    已分配的映射永不回收（``used_*`` 包含所有历史映射），所以 backend 名和
+    端口都稳定：同一账号重启后仍是同一对。
+    """
+    backends = set(used_backends)
+    ports = set(used_ports)
+    backend = _next_free_backend(backends)
+    port = _next_free_port(ports)
+    return backend, port
+
+
+def _normalize_mapping_doc(doc: Any) -> dict[str, Any]:
+    """把映射文件读成稳定的内部结构（坏条目丢弃，不抛错）。"""
+    out: dict[str, Any] = {
+        "version": MAPPING_VERSION,
+        "updated": 0.0,
+        "accounts": {},
+        "migrations": {},
+    }
+    if not isinstance(doc, dict):
+        return out
+    updated = doc.get("updated")
+    if isinstance(updated, (int, float)) and not isinstance(updated, bool):
+        out["updated"] = float(updated)
+    raw_accounts = doc.get("accounts")
+    if isinstance(raw_accounts, dict):
+        for slug, entry in raw_accounts.items():
+            if not isinstance(slug, str) or not slug or not isinstance(entry, dict):
+                continue
+            backend = entry.get("backend")
+            port = entry.get("port")
+            if (
+                not isinstance(backend, str)
+                or not backend
+                or any(c not in _LEASE_NAME_CHARS for c in backend)
+                or not isinstance(port, int)
+                or isinstance(port, bool)
+                or not 1 <= port <= 65535
+            ):
+                continue
+            out["accounts"][slug] = {
+                "backend": backend,
+                "port": int(port),
+                "source": str(entry.get("source") or "auto"),
+                "assigned_at": float(entry.get("assigned_at") or 0.0),
+            }
+    raw_migrations = doc.get("migrations")
+    if isinstance(raw_migrations, dict):
+        for slug, entry in raw_migrations.items():
+            if not isinstance(slug, str) or not slug or not isinstance(entry, dict):
+                continue
+            from_port = entry.get("from_port")
+            to_port = entry.get("to_port")
+            backend = entry.get("backend")
+            if (
+                not isinstance(backend, str)
+                or not backend
+                or not isinstance(from_port, int)
+                or not isinstance(to_port, int)
+                or isinstance(from_port, bool)
+                or isinstance(to_port, bool)
+            ):
+                continue
+            out["migrations"][slug] = {
+                "backend": backend,
+                "from_port": int(from_port),
+                "to_port": int(to_port),
+                "state": str(entry.get("state") or "pending"),
+                "assigned_at": float(entry.get("assigned_at") or 0.0),
+                "activated_at": float(entry.get("activated_at") or 0.0),
+            }
+    return out
+
+
+def load_account_mapping(path: str | Path | None = None) -> dict[str, Any]:
+    return _normalize_mapping_doc(_read_json(path or default_account_map_path()))
+
+
+def _apply_primary_migration(
+    accounts: dict[str, AccountConfig],
+    mapping: dict[str, Any],
+    now: float,
+    *,
+    create: bool,
+) -> bool:
+    """primary 从通用后端 ``colab``(:19002) 迁移到独占端口。
+
+    * 还没登记迁移：分配一个未被占用的端口，状态 ``pending``。此时 primary
+      仍然沿用旧端口（通用 colab 与 relay colab-a 同占 19002，直连还能用），
+      旧 ``colab`` 条目继续兼容。
+    * 状态 ``done``：primary 解析到新端口——迁移在它下一次换租约时生效
+      （``_activate_pending_migrations`` 只在 primary 没有 holding 租约时才翻
+      done，所以正在服务的租约不会被中途改端口）。
+
+    ``create=False`` 用于“只读解析”的场景（例如 rotation_rescue 只想要端口
+    表）：不会凭空写入 pending 迁移。
+    """
+    entry = accounts.get(PRIMARY_SLUG)
+    if entry is None:
+        return False
+    migration = mapping["migrations"].get(PRIMARY_SLUG)
+    if not isinstance(migration, dict):
+        if not create or entry.port != GENERIC_PORT:
+            return False
+        used_ports = {ac.port for ac in accounts.values()} | {GENERIC_PORT}
+        mapping["migrations"][PRIMARY_SLUG] = {
+            "backend": entry.backend,
+            "from_port": entry.port,
+            "to_port": _next_free_port(used_ports),
+            "state": "pending",
+            "assigned_at": float(now),
+            "activated_at": 0.0,
+        }
+        logger.info(
+            "rotation primary port migration planned backend=%s from=%s to=%s",
+            entry.backend,
+            entry.port,
+            mapping["migrations"][PRIMARY_SLUG]["to_port"],
+        )
+        return True
+    if migration.get("state") == "done" and entry.port == migration.get("from_port"):
+        accounts[PRIMARY_SLUG] = AccountConfig(
+            backend=str(migration["backend"]),
+            port=int(migration["to_port"]),
+            budget=entry.budget,
+        )
+        return True
+    return False
+
+
+def resolve_account_configs(
+    enabled_slugs: Iterable[str],
+    accounts: dict[str, AccountConfig],
+    mapping: dict[str, Any],
+    now: float,
+) -> tuple[dict[str, AccountConfig], dict[str, Any], bool]:
+    """把手写的账号映射补齐成“每个启用账号都有 backend/端口”。
+
+    规则：
+
+    * 手写配置（``DEFAULT_BACKENDS`` + rotation.json 的 accounts）优先，
+      永远不被自动分配覆盖；
+    * 映射文件里的历史条目先占位（即使用到的账号当前停用），保证 backend
+      名/端口稳定、不回收；
+    * 启用但还没有映射的账号 → 分配 ``colab-<下一个字母>`` + 第一个空闲端口，
+      默认预算模板（24h/168h/8 次），并写进映射文件；
+    * 旧 ``colab`` 通用后端和 19002 永远保留，不参与自动分配。
+
+    返回 (解析后的账号表, 更新后的映射文档, 是否有变化)。
+    """
+    resolved = {
+        slug: AccountConfig(backend=ac.backend, port=ac.port, budget=ac.budget)
+        for slug, ac in accounts.items()
+    }
+    changed = _apply_primary_migration(resolved, mapping, now, create=True)
+    used_backends = {ac.backend for ac in resolved.values()}
+    used_ports = {ac.port for ac in resolved.values()}
+    used_backends.add(GENERIC_BACKEND)
+    used_ports.add(GENERIC_PORT)
+    for slug, entry in mapping["accounts"].items():
+        if slug in resolved:
+            continue
+        used_backends.add(entry["backend"])
+        used_ports.add(int(entry["port"]))
+    for migration in mapping["migrations"].values():
+        used_ports.add(int(migration["to_port"]))
+
+    for slug in sorted({str(s) for s in enabled_slugs if s}):
+        if slug in resolved:
+            continue
+        entry = mapping["accounts"].get(slug)
+        if entry is not None and entry["backend"] not in used_backends and int(
+            entry["port"]
+        ) not in used_ports:
+            backend, port = entry["backend"], int(entry["port"])
+        else:
+            backend, port = allocate_slot(used_backends, used_ports)
+            changed = True
+        used_backends.add(backend)
+        used_ports.add(port)
+        mapping["accounts"][slug] = {
+            "backend": backend,
+            "port": port,
+            "source": "auto",
+            "assigned_at": float(
+                (entry or {}).get("assigned_at") or 0.0
+            )
+            or float(now),
+        }
+        resolved[slug] = AccountConfig(
+            backend=backend, port=port, budget=DEFAULT_ACCOUNT_BUDGET
+        )
+        logger.info(
+            "rotation auto-assign account=%s backend=%s port=%s", slug, backend, port
+        )
+    return resolved, mapping, changed
 
 
 def _account_field(acc: Any, name: str, default: Any = None) -> Any:
@@ -379,6 +704,8 @@ class RotationController:
         state_path: str | Path | None = None,
         proxy_control_path: str | Path | None = None,
         proxy_status_path: str | Path | None = None,
+        account_map_path: str | Path | None = None,
+        executor_events_path: str | Path | None = None,
         accounts_provider: Callable[[], Iterable[Any]] | None = None,
         session_count_provider: Callable[[str, str], int | None] | None = None,
         backend_load_provider: Callable[[], dict[str, dict[str, Any]]] | None = None,
@@ -400,6 +727,15 @@ class RotationController:
             if proxy_status_path
             else default_proxy_status_path()
         )
+        #: 账号 → backend/端口的自动映射（状态侧文件；绝不重写 rotation.json）。
+        self.account_map_path = (
+            Path(account_map_path).expanduser()
+            if account_map_path
+            else self.state_path.parent / "account-backends.json"
+        )
+        self._executor_events_path = (
+            Path(executor_events_path).expanduser() if executor_events_path else None
+        )
         self._accounts_provider = accounts_provider
         self._session_count_provider = session_count_provider
         #: pool 负载快照的注入点（测试用）；None 时读各后端 /v1/health，
@@ -412,8 +748,11 @@ class RotationController:
         self.now = now or time.time
         self.tick_interval_s = max(1.0, float(tick_interval_s))
         self.config, self.account_configs, self._config_warnings = load_rotation_config(
-            self.config_path
+            self.config_path, mapping_path=self.account_map_path
         )
+        #: 自动映射文档：{version, updated, accounts{slug:{backend,port,...}},
+        #: migrations{slug:{from_port,to_port,state,...}}}。
+        self._account_map = load_account_mapping(self.account_map_path)
         # 持久化状态：用量账本、已结算租约、proxy generation、最近告警。
         self._ledgers: dict[str, rot.UsageLedger] = {}
         self._settled: set[str] = set()
@@ -431,12 +770,24 @@ class RotationController:
         self._proxy_weight_inputs: dict[str, dict[str, Any]] = {}
         self._proxy_mode = "single"
         self._state: dict[str, Any] | None = None
+        #: 最近一轮的容量口径（账号数 N / min_serving / 上限 / 可服务条数）。
+        self._capacity: dict[str, Any] = {}
         self._last_plan: dict[str, Any] | None = None
         self._action_history: list[dict[str, Any]] = []
         #: 已抢救过的租约 id（兜底与前 Stop 共用；持久化到状态文件）。
         self._rescued_leases: set[str] = set()
         #: 每租约最近一次抢救的 outcome（与 rescued_leases 并列，随状态文件持久化）。
         self._rescue_outcomes: dict[str, dict[str, Any]] = {}
+        #: bring-up 失败退避：slug → {failures, until, last_lease}（持久化）。
+        self._backoff: dict[str, dict[str, Any]] = {}
+        #: 已经计入退避的租约 id（同一条失败租约只计一次；持久化）。
+        self._backoff_counted: set[str] = set()
+        #: 预算预警的“已发过”状态：key(slug:metric) → 是否在告警中（持久化，
+        #: 只在跨阈值时发一次，回落到阈值以下才清零，避免每 tick 刷屏）。
+        self._budget_alert_keys: dict[str, bool] = {}
+        #: 已消费的执行端死亡事件文件游标（offset + inode，持久化）。
+        self._events_offset = 0
+        self._events_inode: int | None = None
         #: pool 连续计数（进程内状态；重启后重新累计，宁可晚扩容也不误判）。
         self._pool_hot_ticks: dict[str, int] = {}
         self._pool_reject_ticks: dict[str, int] = {}
@@ -491,6 +842,31 @@ class RotationController:
             kept = {str(k): v for k, v in outcomes.items() if isinstance(v, dict)}
             ordered = sorted(kept.items(), key=lambda kv: float(kv[1].get("at") or 0))
             self._rescue_outcomes = dict(ordered[-MAX_RESCUE_OUTCOMES:])
+        backoff = doc.get("bringup_backoff") or {}
+        if isinstance(backoff, dict):
+            for slug, entry in backoff.items():
+                if isinstance(slug, str) and isinstance(entry, dict):
+                    self._backoff[slug] = {
+                        "failures": int(entry.get("failures") or 0),
+                        "until": float(entry.get("until") or 0.0),
+                        "last_lease": str(entry.get("last_lease") or ""),
+                    }
+        counted = doc.get("backoff_counted") or []
+        if isinstance(counted, list):
+            self._backoff_counted = {str(x) for x in counted if isinstance(x, str)}
+        budget_keys = doc.get("budget_alert_keys") or {}
+        if isinstance(budget_keys, dict):
+            self._budget_alert_keys = {
+                str(k): bool(v) for k, v in budget_keys.items() if isinstance(k, str)
+            }
+        events = doc.get("executor_events") or {}
+        if isinstance(events, dict):
+            offset = events.get("offset")
+            if isinstance(offset, int) and not isinstance(offset, bool) and offset >= 0:
+                self._events_offset = offset
+            inode = events.get("inode")
+            if isinstance(inode, int) and not isinstance(inode, bool):
+                self._events_inode = inode
 
     def _load_proxy_targets(self, doc: dict[str, Any]) -> None:
         """从 control/state 的 proxy 段恢复 targets/weights/mode（v1 兼容）。"""
@@ -528,13 +904,276 @@ class RotationController:
 
     def _reload_config(self) -> None:
         try:
-            cfg, accounts, warnings = load_rotation_config(self.config_path)
+            cfg, accounts, warnings = load_rotation_config(
+                self.config_path, mapping_path=self.account_map_path
+            )
         except (OSError, ValueError) as exc:
             self._record_alert("config_reload_failed", f"重读 rotation.json 失败：{exc}")
             return
         self.config, self.account_configs = cfg, accounts
         # 配置警告只进状态文件（config_warnings），不每 tick 重复发告警。
         self._config_warnings = warnings
+
+    # —— 动态账号映射 / 退避 / 预算预警 / 死亡事件 ——
+
+    def _resolve_accounts(self, now: float, raw_accounts: list[Any]) -> list[str]:
+        """给每个启用账号补齐 backend/端口；返回仍未映射的 slug 列表。
+
+        手写映射优先；新增账号自动拿 ``colab-<字母>`` + 空闲端口，并落盘到
+        状态侧映射文件（rotation.json 只读，永不改写）。
+        """
+        enabled = []
+        for acc in raw_accounts:
+            slug = str(_account_field(acc, "slug", "") or "")
+            if slug:
+                enabled.append(slug)
+        resolved, mapping, changed = resolve_account_configs(
+            enabled, self.account_configs, self._account_map, now
+        )
+        self.account_configs = resolved
+        self._account_map = mapping
+        if changed:
+            mapping["updated"] = now
+            self._write_json_deferred(self.account_map_path, mapping, "account map")
+        return [slug for slug in enabled if slug not in resolved]
+
+    def _activate_pending_migrations(self, now: float, rows: list[dict[str, Any]]) -> None:
+        """primary 的端口迁移只在“它当前没有 holding 租约”时生效。
+
+        这样正在服务的租约不会被中途改端口：迁移总发生在下一次换租约之前。
+        """
+        migration = self._account_map["migrations"].get(PRIMARY_SLUG)
+        if not isinstance(migration, dict) or migration.get("state") == "done":
+            return
+        for rec in rows:
+            if str(rec.get("account") or "") != PRIMARY_SLUG:
+                continue
+            if str(rec.get("status") or "") in rot.HOLDING_STATUSES:
+                return
+        migration["state"] = "done"
+        migration["activated_at"] = float(now)
+        entry = self.account_configs.get(PRIMARY_SLUG)
+        if entry is not None and entry.port == int(migration.get("from_port") or 0):
+            self.account_configs[PRIMARY_SLUG] = AccountConfig(
+                backend=str(migration.get("backend") or entry.backend),
+                port=int(migration["to_port"]),
+                budget=entry.budget,
+            )
+        self._account_map["updated"] = now
+        self._write_json_deferred(self.account_map_path, self._account_map, "account map")
+        logger.info(
+            "rotation primary port migration done backend=%s from=%s to=%s",
+            migration.get("backend"),
+            migration.get("from_port"),
+            migration.get("to_port"),
+        )
+        self._record_alert(
+            "primary_port_migrated",
+            f"primary 迁移到独立端口 {migration.get('to_port')}"
+            f"（原 {migration.get('from_port')}）",
+        )
+
+    def executor_events_path(self) -> Path:
+        """死亡事件文件路径：构造参数 > rotation.json > 环境变量/默认路径。"""
+        if self._executor_events_path is not None:
+            return self._executor_events_path
+        doc = _read_json(self.config_path) or {}
+        raw = doc.get("executor_events_path")
+        if isinstance(raw, str) and raw.strip():
+            return Path(raw).expanduser()
+        return default_executor_events_path()
+
+    @staticmethod
+    def _death_event_is_abnormal(reason: str) -> bool:
+        """计划内断开（StopLease/轮转/优雅退出）不算异常死亡。"""
+        text = (reason or "").strip().lower()
+        return not any(marker in text for marker in EXECUTOR_EVENTS_PLANNED_MARKERS)
+
+    def _consume_executor_events(self, now: float) -> int:
+        """消费 bridge 的死亡事件，把对应租约的探活失败数抬到“再失败就 lost”。
+
+        L2 的死亡事件（``{"name","dead_at","reason","uptime_s"}``）比控制器的
+        探活快得多：探活默认 60s 一次、4 次失败才判死（约 4 分钟）。这里把该
+        backend 的 ``probe_failures`` 直接设成 ``probe_fail_limit - 1``，
+        下一次探活失败就判 lost，从而把“停服 4 分钟”压成“1 个探活周期”。
+
+        只消费新事件（``dead_at`` 在最近 ``EXECUTOR_EVENTS_MAX_AGE_S`` 内）：
+        游标丢失后重放历史行不会把健康租约误判成快死。offset/inode 随状态
+        文件持久化，文件被轮转（inode 变化或变短）时从头读。
+        """
+        path = self.executor_events_path()
+        try:
+            stat = path.stat()
+        except OSError:
+            return 0
+        offset = self._events_offset
+        inode = getattr(stat, "st_ino", None)
+        if (
+            offset > stat.st_size
+            or (self._events_inode is not None and inode != self._events_inode)
+        ):
+            offset = 0
+        self._events_inode = inode if isinstance(inode, int) else None
+        consumed = 0
+        try:
+            with path.open("rb") as fh:
+                fh.seek(offset)
+                data = fh.read()
+        except OSError:
+            return 0
+        if not data:
+            self._events_offset = offset
+            return 0
+        end = data.rfind(b"\n") + 1
+        if end <= 0:
+            # 还没写完整行：不改游标，等下一次。
+            return 0
+        for raw_line in data[:end].splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line.decode("utf-8", "replace"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            name = str(event.get("name") or "")
+            reason = str(event.get("reason") or "")
+            dead_at = event.get("dead_at")
+            if not name:
+                continue
+            if isinstance(dead_at, (int, float)) and not isinstance(dead_at, bool):
+                age = float(now) - float(dead_at)
+                if age > EXECUTOR_EVENTS_MAX_AGE_S or age < -60.0:
+                    continue
+            if not self._death_event_is_abnormal(reason):
+                continue
+            note = getattr(self.lease_manager, "note_abnormal_disconnect", None)
+            if not callable(note):
+                break
+            try:
+                updated = note(
+                    name,
+                    reason=reason,
+                    dead_at=float(dead_at) if isinstance(dead_at, (int, float)) else None,
+                    uptime_s=event.get("uptime_s"),
+                )
+            except Exception as exc:  # noqa: BLE001 — 事件消费不能拖垮 tick
+                logger.warning("executor event apply failed name=%s error=%s", name, exc)
+                continue
+            if updated:
+                consumed += 1
+                logger.warning(
+                    "executor death event name=%s reason=%s probe_failures=%s->lost-next",
+                    name,
+                    reason,
+                    updated.get("probe_failures"),
+                )
+        self._events_offset = offset + end
+        return consumed
+
+    def _update_bringup_backoff(self, now: float, leases: list[rot.LeaseView]) -> None:
+        """bring-up 失败退避：建租约失败/同步失败/注册探活失败 → 指数退避。
+
+        触发条件（**只看 bring-up 阶段**，正常到期回收不算）：
+
+        * 租约以 FAILED/LOST 结束，且 lifetime < ``lead_s``（还没到交接期就
+          死了，说明是拉起阶段的问题）；
+        * 同一租约只计一次（``_backoff_counted``）。
+
+        退避 1m → 2m → 4m → 8m → 15m（上限），成功 READY（status=ACTIVE）
+        立刻清零。``pick_account`` 会跳过 ``backoff_until`` 未到的账号。
+        """
+        changed = False
+        for lease in leases:
+            slug = lease.account
+            if not slug:
+                continue
+            if lease.status == rot.ACTIVE and lease.role in rot.SERVING_ROLES:
+                # 成功 READY：清零退避。
+                if self._backoff.pop(slug, None) is not None:
+                    changed = True
+                continue
+            if lease.status not in (rot.FAILED, rot.LOST):
+                continue
+            if lease.id in self._backoff_counted:
+                continue
+            lifetime = None
+            if lease.finished is not None:
+                lifetime = float(lease.finished) - float(lease.created)
+            if lifetime is not None and lifetime >= self.config.lead_s:
+                # 正常到期/交接期的死亡不是 bring-up 失败。
+                continue
+            self._backoff_counted.add(lease.id)
+            prev = self._backoff.get(slug) or {}
+            failures = int(prev.get("failures") or 0) + 1
+            delay = BACKOFF_SCHEDULE_S[min(failures, len(BACKOFF_SCHEDULE_S)) - 1]
+            self._backoff[slug] = {
+                "failures": failures,
+                "until": float(now) + delay,
+                "last_lease": lease.id,
+            }
+            changed = True
+            logger.warning(
+                "rotation bringup backoff account=%s failures=%s delay_s=%s lease=%s",
+                slug,
+                failures,
+                delay,
+                lease.id,
+            )
+            self._record_alert(
+                "bringup_failed",
+                f"账号 {slug} 拉起失败（第 {failures} 次），退避 {int(delay)}s",
+                account=slug,
+                lease_id=lease.id,
+            )
+        if len(self._backoff_counted) > MAX_BACKOFF_COUNTED:
+            keep = sorted(self._backoff_counted)[-MAX_BACKOFF_COUNTED:]
+            self._backoff_counted = set(keep)
+            changed = True
+        if changed:
+            logger.debug("rotation backoff updated accounts=%s", sorted(self._backoff))
+
+    def _check_budget_warnings(self, now: float, accounts: list[rot.AccountView]) -> list[rot.Alert]:
+        """24h 用量超 70% 或启动次数到 cap-1 → ``budget_warning``（跨阈值只发一次）。"""
+        alerts: list[rot.Alert] = []
+        active_keys: set[str] = set()
+        for acc in accounts:
+            budget = acc.budget
+            checks: list[tuple[str, bool, str]] = []
+            if budget.max_hours_24h > 0:
+                checks.append(
+                    (
+                        "hours_24h",
+                        acc.usage.hours_24h
+                        > budget.max_hours_24h * rot.BUDGET_WARN_HOURS_RATIO,
+                        f"24h 用量 {acc.usage.hours_24h:.1f}h 超上限 "
+                        f"{budget.max_hours_24h:.0f}h 的 70%",
+                    )
+                )
+            if budget.max_starts_24h > 0:
+                warn_at = max(1, budget.max_starts_24h - rot.BUDGET_WARN_STARTS_MARGIN)
+                checks.append(
+                    (
+                        "starts_24h",
+                        acc.usage.starts_24h >= warn_at,
+                        f"24h 启动 {acc.usage.starts_24h} 次，上限 {budget.max_starts_24h}",
+                    )
+                )
+            for metric, over, message in checks:
+                key = f"{acc.slug}:{metric}"
+                if not over:
+                    continue
+                active_keys.add(key)
+                if self._budget_alert_keys.get(key):
+                    continue
+                self._budget_alert_keys[key] = True
+                alerts.append(rot.Alert("budget_warning", f"账号 {acc.slug} {message}"))
+        for key in list(self._budget_alert_keys):
+            if key not in active_keys:
+                self._budget_alert_keys.pop(key, None)
+        return alerts
 
     @staticmethod
     def _disk_free_bytes(path: str | Path) -> int | None:
@@ -628,6 +1267,9 @@ class RotationController:
                     draining_since=rec.get("draining_since"),
                     finished=rec.get("finished"),
                     unassigned=bool(rec.get("unassigned")),
+                    # 探活 degraded：bridge 已停接新会话、旧会话还能续；
+                    # 有 READY warm 时提前交接（不再等 lead 窗口）。
+                    degraded=bool(rec.get("degraded")),
                 )
             )
         return views
@@ -642,12 +1284,18 @@ class RotationController:
                 return []
         return []
 
-    def _account_views(self, now: float) -> tuple[list[rot.AccountView], list[str]]:
+    def _raw_accounts(self) -> list[Any]:
         provider = self._accounts_provider or self._default_accounts
         try:
-            raw_accounts = list(provider())
+            return list(provider())
         except Exception:  # noqa: BLE001 — 账号源读失败时本轮无候选
-            raw_accounts = []
+            return []
+
+    def _account_views(
+        self, now: float, raw_accounts: list[Any] | None = None
+    ) -> tuple[list[rot.AccountView], list[str]]:
+        if raw_accounts is None:
+            raw_accounts = self._raw_accounts()
         views: list[rot.AccountView] = []
         unmapped: list[str] = []
         for acc in raw_accounts:
@@ -661,6 +1309,7 @@ class RotationController:
                 unmapped.append(slug)
                 continue
             ledger = self._ledgers.setdefault(slug, rot.UsageLedger())
+            backoff = self._backoff.get(slug) or {}
             views.append(
                 rot.AccountView(
                     slug=slug,
@@ -671,6 +1320,8 @@ class RotationController:
                     last_used=_account_field(acc, "last_used"),
                     usage=ledger.snapshot(now),
                     budget=mapping.budget,
+                    backoff_until=float(backoff.get("until") or 0.0),
+                    backoff_failures=int(backoff.get("failures") or 0),
                 )
             )
         return views, unmapped
@@ -1314,8 +1965,27 @@ class RotationController:
             list_failed = True
         self._settle_ledgers(rows)
         leases = self._lease_views(rows)
-        accounts, unmapped = self._account_views(now)
+        # 死亡事件先消费：把对应租约的探活失败数抬到“再失败就 lost”，
+        # 本轮 plan 就能看到即将失联的 active。
+        self._consume_executor_events(now)
+        # primary 端口迁移只在它没有 holding 租约时生效（下一次换租约前）。
+        self._activate_pending_migrations(now, rows)
+        raw_accounts = self._raw_accounts()
+        self._resolve_accounts(now, raw_accounts)
+        self._update_bringup_backoff(now, leases)
+        accounts, unmapped = self._account_views(now, raw_accounts)
         active = self._pick_active_view(leases)
+        # 容量口径：以**实际映射到 backend 的启用账号数**为准（不是写死的 4）。
+        enabled_accounts = sum(1 for acc in accounts if acc.enabled)
+        plan_cfg_for_capacity = (
+            self.config if self.config.enabled else replace(self.config, enabled=True)
+        )
+        self._capacity = {
+            "accounts": enabled_accounts,
+            "min_serving": rot.effective_min_serving(plan_cfg_for_capacity, enabled_accounts),
+            "max_serving": rot.max_serving(enabled_accounts),
+            "serviceable": len(rot.serviceable_leases(leases)),
+        }
         sessions = self._active_sessions(active)
         backend_load: dict[str, dict[str, Any]] | None = None
         if list_failed:
@@ -1338,6 +2008,9 @@ class RotationController:
                 rescued_leases=self._rescued_leases,
                 backend_load=backend_load,
             )
+        if not list_failed:
+            # 软预算预警复用 alerts：跨阈值只发一次，不阻断分配。
+            plan.actions += self._check_budget_warnings(now, accounts)
         self._last_plan = {
             "reason": plan.reason,
             "actions": [type(a).__name__ for a in plan.actions],
@@ -1738,6 +2411,22 @@ class RotationController:
                 },
                 "mode": self._proxy_mode,
                 "generation": self._proxy_generation,
+            },
+            "capacity": dict(self._capacity),
+            "account_backends": {
+                slug: {"backend": ac.backend, "port": ac.port}
+                for slug, ac in sorted(self.account_configs.items())
+            },
+            "account_map_path": str(self.account_map_path),
+            "account_migrations": dict(self._account_map.get("migrations") or {}),
+            "bringup_backoff": {
+                slug: dict(entry) for slug, entry in sorted(self._backoff.items())
+            },
+            "budget_alert_keys": sorted(k for k, on in self._budget_alert_keys.items() if on),
+            "executor_events": {
+                "path": str(self.executor_events_path()),
+                "offset": self._events_offset,
+                "inode": self._events_inode,
             },
             "active": _summary(plan.active),
             "warm": _summary(plan.warm),

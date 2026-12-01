@@ -65,8 +65,10 @@ class KeepaliveScriptsTest(unittest.TestCase):
         self.assertIn("nohup python3 -m harness admin", text)
         self.assertIn("_container_took_over", text)
 
-    def test_proxy_keepalive_covers_all_four_upstreams(self):
+    def test_proxy_keepalive_covers_all_upstreams(self):
+        # 6 个账号：a…d 历史手工映射，e/f 给自动分配的账号（否则代理拨不到）。
         expected = {backend: port for backend, port in rc.DEFAULT_BACKENDS.values()}
+        expected.update({"colab-e": 19006, "colab-f": 19007})
         self.assertEqual(_upstreams(PROXY_KEEPALIVE), expected)
 
     def test_keepalive_installs_relay_backend_policies(self):
@@ -78,9 +80,11 @@ class KeepaliveScriptsTest(unittest.TestCase):
         self.assertEqual(doc["listen"]["backend"], 19002)
 
     def test_relay_backend_files_match_rotation_mapping(self):
+        # 6 个账号 = colab-a…f：a…d 是历史手工映射，e/f 给自动分配的账号用。
         expected = {backend: port for backend, port in rc.DEFAULT_BACKENDS.values()}
+        expected.update({"colab-e": 19006, "colab-f": 19007})
         files = sorted(RELAY_BACKENDS_DIR.glob("colab-*.json"))
-        self.assertEqual(len(files), 4)
+        self.assertEqual(len(files), 6)
         seen: dict[str, int] = {}
         for path in files:
             doc = json.loads(path.read_text())

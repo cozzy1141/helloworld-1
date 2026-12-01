@@ -35,7 +35,8 @@ POLICY_DIR="$HOME/.config/bridge/executors"
 POLICY="$POLICY_DIR/colab.json"
 mkdir -p "$POLICY_DIR"; chmod 700 "$POLICY_DIR"
 install -m 600 "$ROOT/harness/executor-colab.json" "$POLICY"
-# relay 后端策略（colab-a…d）：与 colab.json 同源，relay 经 -policy-dir 热加载。
+# relay 后端策略（colab-a…f）：与 colab.json 同源，relay 经 -policy-dir 热加载；
+# 新增账号用 colab-e/f，自动映射（rotation.json 不用改）。
 # colab-a 与旧 colab 策略同占 19002——relay 会跳过它直到 colab.json 退役；代理按端口拨号，不受影响。
 for _relay_policy in "$ROOT"/harness/relay-backends/*.json; do
   install -m 600 "$_relay_policy" "$POLICY_DIR/$(basename "$_relay_policy")"
