@@ -428,3 +428,125 @@ func TestInflightExpiresPerReservation(t *testing.T) {
 		t.Fatalf("111 秒后应全部过期: %+v", got)
 	}
 }
+
+// —— ROOTFIX-L3FIX2：在途预留的生命周期 ——
+//
+// 2026-12-02 事故：colab-f 真实 sessions=10 / max_sessions=58，colab-inflight.json
+// 里却压着 49–56 条未过期预留，槽位门限把预留折进 Sessions 后 adj.Sessions ≥ 58，
+// 池准入整池全拒。预留只在准入成功时记一笔，却没有任何调用方释放（只靠 60s
+// TTL），而一次派发在 7 行 colab 上各记一笔、重试又不停记账，TTL 压不住。
+//
+// 下面三条用例锁死修复后的契约：准入返回预留句柄、调用方交还即归零、反复
+// 「准入成功→绑定失败」不会把门限饱和。
+
+// 准入成功时返回预留句柄；交还后计数归零。
+func TestColabAdmissionForPoolReservedHandle(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	now := time.Now()
+	m.Colab.Leases["colab-f"] = poolTestLease("colab-f", "lease-f", "active", 3*time.Hour)
+
+	cands := []Candidate{poolTestCandidate("colab-f", "lease-f", 10, 58, 0.2, 11000)}
+	adm, inflight := m.ColabAdmissionForPoolReserved(cands, now, true)
+	if !adm.Admitted {
+		t.Fatalf("空闲租约应准入: %+v", adm)
+	}
+	if inflight != "colab-f" {
+		t.Fatalf("应返回预留句柄 colab-f，实际 %q", inflight)
+	}
+	if got := m.Colab.InflightCounts(now); got["colab-f"] != 1 {
+		t.Fatalf("准入成功后应记一笔预留: %+v", got)
+	}
+	m.ReleaseColabInflight(inflight)
+	if got := m.Colab.InflightCounts(now); len(got) != 0 {
+		t.Fatalf("交还后不应还剩预留: %+v", got)
+	}
+	// 幂等：再交还一次不能误扣别人的预留。
+	if err := m.Colab.ReserveInflight("colab-f", InflightTTL, now); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	m.ReleaseColabInflight("")
+	if got := m.Colab.InflightCounts(now); got["colab-f"] != 1 {
+		t.Fatalf("空句柄交还应为 no-op: %+v", got)
+	}
+}
+
+// 拒绝路径不记账（没有中标租约就没有要交还的预留）。
+func TestColabAdmissionForPoolRejectHasNoHandle(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	now := time.Now()
+	m.Colab.Leases["colab-f"] = poolTestLease("colab-f", "lease-f", "active", 3*time.Hour)
+
+	// 58/58 已满：留 1 个保留槽也被吃掉。
+	cands := []Candidate{poolTestCandidate("colab-f", "lease-f", 58, 58, 0.2, 11000)}
+	adm, inflight := m.ColabAdmissionForPoolReserved(cands, now, true)
+	if adm.Admitted {
+		t.Fatalf("槽位满时不应准入: %+v", adm)
+	}
+	if inflight != "" {
+		t.Fatalf("拒绝路径不应返回预留句柄，实际 %q", inflight)
+	}
+	if got := m.Colab.InflightCounts(now); len(got) != 0 {
+		t.Fatalf("拒绝路径不应记预留: %+v", got)
+	}
+}
+
+// 连续 60 次「准入成功→绑定失败」：每次失败后交还预留，门限不能被幻影预留
+// 饱和（真实 sessions 一直是 10）。
+func TestRepeatedBindFailureDoesNotSaturatePoolGate(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	now := time.Now()
+	m.Colab.Leases["colab-f"] = poolTestLease("colab-f", "lease-f", "active", 3*time.Hour)
+	cands := []Candidate{poolTestCandidate("colab-f", "lease-f", 10, 58, 0.2, 11000)}
+	// sessions=10/max=58、保留 1 槽：free 要 > 1 才准入，故最多容得下 46 笔
+	// 未过期预留。60 次不交还会在第 47 次开始被拒——正是线上现象。
+	for i := 0; i < 60; i++ {
+		adm, inflight := m.ColabAdmissionForPoolReserved(cands, now, true)
+		if !adm.Admitted {
+			t.Fatalf("第 %d 次派发被幻影预留挡住（真实 sessions=10/58，预留=%+v）: %s",
+				i+1, m.Colab.InflightCounts(now), adm.Reason)
+		}
+		// 绑定失败：交还本笔预留。
+		m.ReleaseColabInflight(inflight)
+	}
+	if got := m.Colab.InflightCounts(now); len(got) != 0 {
+		t.Fatalf("60 次失败绑定并交还后不应还剩预留: %+v", got)
+	}
+}
+
+// 对照组（复现原始缺陷）：预留从不交还时，第 47 笔就会把门限吃满，
+// 之后任何派发都被拒——这就是 2026-12-02 的「池准入全拒」。
+func TestPhantomInflightSaturatesPoolGate(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	now := time.Now()
+	m.Colab.Leases["colab-f"] = poolTestLease("colab-f", "lease-f", "active", 3*time.Hour)
+	cands := []Candidate{poolTestCandidate("colab-f", "lease-f", 10, 58, 0.2, 11000)}
+
+	// 46 笔未释放预留仍能准入。
+	for i := 0; i < 46; i++ {
+		if err := m.Colab.ReserveInflight("colab-f", InflightTTL, now); err != nil {
+			t.Fatalf("reserve: %v", err)
+		}
+	}
+	if adm, _ := m.ColabAdmissionForPoolReserved(cands, now, true); !adm.Admitted {
+		t.Fatalf("46 笔预留时应仍可准入: %s", adm.Reason)
+	}
+	// 第 47 笔把 free 压到保留槽：全拒。
+	if err := m.Colab.ReserveInflight("colab-f", InflightTTL, now); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	adm, inflight := m.ColabAdmissionForPoolReserved(cands, now, true)
+	if adm.Admitted {
+		t.Fatalf("47 笔未释放预留应把槽位门限吃满（线上现象）: %+v", adm)
+	}
+	if inflight != "" {
+		t.Fatalf("拒绝时不应返回预留句柄: %q", inflight)
+	}
+	// TTL 到期后自动恢复（兜底仍然有效，只是压不住重试速率）。
+	if got := m.Colab.InflightCounts(now.Add(InflightTTL + time.Second)); len(got) != 0 {
+		t.Fatalf("TTL 到期后预留应失效: %+v", got)
+	}
+}

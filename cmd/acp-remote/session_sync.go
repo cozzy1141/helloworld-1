@@ -68,6 +68,12 @@ type sessionSyncer struct {
 	lastGit    *gitSnapshot
 	missing    bool // 远端文件还没出现（pi 尚未落盘），避免每轮都刷日志
 
+	// runMu 序列化一轮同步。syncOnce 有三个触发源（ticker、turn_end 行、
+	// 迁移后的立即同步），Puller 的增量偏移不是并发安全的：两条协程同时
+	// Pull 会对 remote/off 读写竞态（-race 可稳定复现），也会把同一段字节
+	// 合并两次。只在“一轮同步”粒度串行，不阻塞派发路径。
+	runMu sync.Mutex
+
 	stopOnce sync.Once
 	stopc    chan struct{}
 	wg       sync.WaitGroup
@@ -136,6 +142,8 @@ func (s *sessionSyncer) loop() {
 
 // syncOnce 做一轮同步：拉会话文件 + git 快照。所有失败只记日志。
 func (s *sessionSyncer) syncOnce(reason string) {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
 	c := s.r.activeClient.Load()
 	if c == nil {
 		return
