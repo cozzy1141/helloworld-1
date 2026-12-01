@@ -97,6 +97,13 @@ function installDom(): { win: any; cleanup: () => void } {
   };
 }
 
+/** jsdom implements textContent but not innerText; the browser-side FAIL text
+ * check (`/…/.test(innerText)`) is reproduced on the serialized text. */
+function visibleText(win: any): string {
+  const body = win.document.body;
+  return String(body.innerText || body.textContent || "");
+}
+
 function typeInto(win: any, input: HTMLInputElement, value: string): Promise<void> {
   const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
   return (async () => {
@@ -167,7 +174,13 @@ test("V12b: a failing localStorage write surfaces a visible, persistent notice",
       const notice = win.document.querySelector('[data-testid="settings-save-error"]');
       assert.ok(notice, "no visible save-failure notice (pre-fix: silently swallowed)");
       assert.equal(notice?.getAttribute("role"), "alert", "the failure must be announced as an alert");
-      assert.match(win.document.body.innerText ?? "", NOTICE_RE, "notice text must contain the user-visible wording");
+      assert.equal(
+        win.document.querySelector('aside.wb-right [data-testid="settings-save-error"]'),
+        null,
+        "notice must live at the app root, not inside the collapsible right panel",
+      );
+      assert.match(visibleText(win), NOTICE_RE, "notice text must contain the user-visible wording");
+      assert.match(String(notice?.textContent ?? ""), NOTICE_RE, "notice element text must match");
 
       // Not a transient toast: it is still there after a tick.
       await new Promise((resolve) => setTimeout(resolve, 60));
