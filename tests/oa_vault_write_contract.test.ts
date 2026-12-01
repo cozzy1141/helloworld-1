@@ -33,6 +33,7 @@ import {
   maskMcpSecret,
   type McpStorageLike,
 } from "../src/mcp/serverConfig.ts";
+import { SESSION_STORE_KEY, SessionStore, type SessionStorageLike } from "../src/app/sessionStore.ts";
 import {
   MCP_AUTH_HEADER_KEY_PREFIX,
   MemorySecretSink,
@@ -279,4 +280,221 @@ test("mask text tells the truth about where the value lives", () => {
   const text = maskMcpSecret("saved");
   assert.ok(!/localStorage/i.test(text), "mask must not claim localStorage storage");
   assert.ok(text.includes("本次会话内存"));
+});
+
+/* ------------------------------------------------------------------------- *
+ * A4 registration lane (reports/oa-a4-registration-write-20261202.md).
+ *
+ * The two cases below are **known-residual lock-ins**, not PASS items. They
+ * pin the two write paths that still fail silently, using the pack's own
+ * degraded-but-honest assertion form (§3.1 ② "若坚持「纯测试可落地」" and
+ * §3.4 ②): the write IS attempted, fail-open IS preserved, and the failure IS
+ * invisible. That last clause is the residual, and asserting it keeps it
+ * registered.
+ *
+ * Why lock-in instead of "is visible": both paths need a code knife
+ * (`loadSettings` has no field to carry a migration result; `SessionStore`'s
+ * `commit()` returns summaries and has no `lastWriteError()`). This lane is
+ * scoped to registration + regression tests, so the knife is deliberately NOT
+ * landed. When it is, these cases fail loudly and get rewritten into the
+ * "reported instead of swallowed" form the pack specifies — that is the point
+ * of a lock-in. Assertions are throwing (`node:assert/strict`); nothing here
+ * degrades a failure to a log line.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Reads normally, throws `QuotaExceededError` on every write (pack §3.1 ② shape,
+ * same as `ThrowingStorage` in `tests/oa_vault_failfix2.test.tsx`).
+ * `MemoryStorage` above never throws, which is why W1 only covered happy paths.
+ */
+class ThrowingSettingsStorage implements SettingsStorage {
+  private readonly rows: Map<string, string>;
+  setItemCalls = 0;
+
+  constructor(seed: Map<string, string> = new Map()) {
+    this.rows = seed;
+  }
+
+  getItem(key: string): string | null {
+    return this.rows.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.setItemCalls += 1;
+    void key;
+    void value;
+    const error = new Error("QuotaExceededError");
+    error.name = "QuotaExceededError";
+    throw error;
+  }
+
+  /** Everything physically in storage (the pre-contract plaintext survives). */
+  raw(): string {
+    return Array.from(this.rows.entries())
+      .map(([key, value]) => `${key}=${value}`)
+      .join("\n");
+  }
+}
+
+/** Same twin, for the `SessionStore` mirror key. */
+class ThrowingSessionStorage implements SessionStorageLike {
+  private readonly rows: Map<string, string>;
+  setItemCalls = 0;
+
+  constructor(seed: Map<string, string> = new Map()) {
+    this.rows = seed;
+  }
+
+  getItem(key: string): string | null {
+    return this.rows.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.setItemCalls += 1;
+    void key;
+    void value;
+    const error = new Error("QuotaExceededError");
+    error.name = "QuotaExceededError";
+    throw error;
+  }
+
+  raw(): string {
+    return Array.from(this.rows.entries())
+      .map(([key, value]) => `${key}=${value}`)
+      .join("\n");
+  }
+}
+
+function jsonlFor(text: string): string {
+  return [
+    JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text }] } }),
+    JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "好的。" }] } }),
+  ].join("\n");
+}
+
+/** The pre-contract payload a shipped build wrote (trace-1496 W1 line). */
+function legacySettingsPayload(): string {
+  return JSON.stringify({
+    provider: DEFAULT_PROVIDER,
+    modelId: DEFAULT_MODEL_ID,
+    baseUrl: DEFAULT_GATEWAY_BASE_URL,
+    apiKey: W1_KEY,
+  });
+}
+
+test("A4 R-a: a failed legacy-migration rewrite stays invisible (known residual lock-in)", () => {
+  const sink = freshSink();
+  const storage = new ThrowingSettingsStorage(new Map([[SETTINGS_KEY, legacySettingsPayload()]]));
+  assert.ok(storage.raw().includes(W1_KEY), "precondition: the legacy payload carries plaintext");
+
+  const loaded = loadSettings(storage, sink);
+
+  // Leg 1 — fail-open must survive any future fix, so it is asserted first.
+  assert.equal(loaded.apiKey, W1_KEY, "the turn keeps running on the in-memory value");
+  assert.equal(sink.get(SETTINGS_CREDENTIAL_KEY), W1_KEY, "the legacy value did move into the sink");
+
+  // Leg 2 — the rewrite really was attempted (not "we never tried").
+  assert.equal(storage.setItemCalls, 1, "the migration attempted exactly one scrubbing rewrite");
+
+  // Leg 3a — KNOWN RESIDUAL: the plaintext is still on disk.
+  assert.equal(
+    storage.raw().includes(W1_KEY),
+    true,
+    "known residual: a failed migration leaves the pre-contract plaintext in storage",
+  );
+  assert.equal(
+    storage.raw().includes("apiKey"),
+    true,
+    "known residual: the stale payload still has its apiKey field",
+  );
+
+  // Leg 3b — KNOWN RESIDUAL: and the return value has no place to report it.
+  // `loadSettings` returns `AppSettings`, so there is no `migration` result to
+  // read; this is the exact gap the pack's knife would close.
+  assert.equal(
+    (loaded as unknown as { migration?: unknown }).migration,
+    undefined,
+    "known residual: loadSettings exposes no migration result, so the caller cannot notice the failure",
+  );
+
+  // Reverse assertion (pack §3.1 ②): nothing may claim success either.
+  assert.notEqual(
+    (loaded as unknown as { migration?: { ok?: boolean } }).migration?.ok,
+    true,
+    "no channel exists that could pretend the migration succeeded",
+  );
+});
+
+test("A4 R-d': a failed mirror write stays invisible (known residual lock-in)", () => {
+  const sink = freshSink();
+  sink.put(SETTINGS_CREDENTIAL_KEY, W1_KEY);
+  const storage = new ThrowingSessionStorage();
+  const store = new SessionStore(storage);
+
+  const summaries = store.save({
+    id: "d1",
+    opencodeSessionId: "d1",
+    title: "A4 R-d'",
+    updatedAt: 1,
+    jsonl: jsonlFor("x"),
+  });
+
+  // Leg 1 — the write was attempted.
+  assert.equal(storage.setItemCalls, 1, "commit() attempted exactly one mirror write");
+
+  // Leg 2 — fail-open: the sidebar keeps showing the record from memory.
+  assert.deepEqual(summaries.map((item) => item.id), ["d1"], "in-memory state still works (fail-open)");
+  assert.deepEqual(store.list().map((item) => item.id), ["d1"]);
+
+  // Leg 3 — KNOWN RESIDUAL: nothing landed, and nothing reports it.
+  assert.equal(storage.raw(), "", "known residual: no bytes reached storage");
+  assert.equal(
+    typeof (store as unknown as { lastWriteError?: unknown }).lastWriteError,
+    "undefined",
+    "known residual: SessionStore has no lastWriteError() getter (unlike session-history's WRITE_FAILED)",
+  );
+});
+
+test("A4 R-d': the read-time scrub cleans the view but not the disk, and says nothing (known residual lock-in)", () => {
+  const sink = freshSink();
+  sink.put(SETTINGS_CREDENTIAL_KEY, W1_KEY);
+  // A mirror written by a pre-F1 build: plaintext in both fields.
+  const seed = new Map([
+    [
+      SESSION_STORE_KEY,
+      JSON.stringify([
+        {
+          id: "legacy",
+          opencodeSessionId: "legacy",
+          title: `旧标题 ${W1_KEY}`,
+          updatedAt: 1,
+          jsonl: jsonlFor(`旧 transcript 回显 ${W1_KEY}`),
+        },
+      ]),
+    ],
+  ]);
+  const storage = new ThrowingSessionStorage(seed);
+  const store = new SessionStore(storage);
+
+  const records = store.all();
+
+  // The returned view is already clean — this half of F1 works.
+  assert.equal(records.length, 1);
+  assert.equal(records[0].jsonl.includes(W1_KEY), false, "the returned view is scrubbed");
+  assert.equal(records[0].title.includes(W1_KEY), false, "the returned title is scrubbed");
+
+  // The compensating rewrite was attempted and failed.
+  assert.equal(storage.setItemCalls, 1, "the read-time compensation attempted its rewrite");
+
+  // KNOWN RESIDUAL: "view clean, disk dirty" and the caller cannot tell.
+  assert.equal(
+    storage.raw().includes(W1_KEY),
+    true,
+    "known residual: the disk still holds the plaintext after the compensating rewrite failed",
+  );
+  assert.equal(
+    typeof (store as unknown as { lastWriteError?: unknown }).lastWriteError,
+    "undefined",
+    "known residual: nothing on the store marks the mirror as unsaved",
+  );
 });
