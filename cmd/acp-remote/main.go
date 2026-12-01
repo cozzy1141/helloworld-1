@@ -1639,6 +1639,10 @@ type acpRunner struct {
 
 	// —— ROOTFIX-L3：会话状态持续同步 + 跨租约迁移 ——
 	opts preflight.Options // 预检选项（迁移时复用它重新准入）
+	// —— ROOTFIX-L3FIX2：池内在途预留 ——
+	// 一次派发最多持有一笔（preflight 保证一次 Choose 只记一笔）；
+	// 绑定成功/失败/换端/迁移/退出都交还，不能只靠 60s TTL。
+	inflight *inflightHold
 	// admitFn 仅供测试注入：迁移时的租约准入。线上为 nil（走 preflight）。
 	admitFn  func(preflight.Options) []preflight.Target
 	sesslog  *sessionlog.Writer // 会话事件（迁移/同步可见性）
@@ -1694,6 +1698,7 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 		envPairs: envPairs, queueStarted: queueStarted,
 		errTail:   tasklog.NewTail(4096),
 		startedAt: time.Now(),
+		inflight:  newInflightHold(mgr),
 	}
 	r.logf = func(format string, args ...any) {
 		if f.verbose {
@@ -2127,9 +2132,17 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	if len(targets) == 0 {
 		return r.noTargets(rejected)
 	}
+	// ROOTFIX-L3FIX2：无论从哪条路退出（绑定成功/失败/换端/本地回退/取消/
+	// 致命），都不把池内在途预留丢给 60s TTL 兜底。
+	defer r.inflight.releaseAll()
 	f := r.f
 	ctx := r.ctx
 	for i, target := range targets {
+		// 接手本轮落点自带的预留（一次 Choose 最多一笔），并交还上一轮的：
+		// 换端/重选不得在交还前重复记账。绑定成功后会在首个 Welcome 处
+		// 提前交还（会话已由执行端的 sessions 计数）。
+		r.inflight.releaseAll()
+		r.inflight.holdTarget(target)
 		b := target.Backend
 		if f.verbose {
 			// reason 可能包含租约剩余时间；不打印 argv，避免环境变量泄漏。
@@ -2222,6 +2235,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		}
 
 		res := r.runSession(ctx, c, argv, envPath, b.Name)
+		// 绑定阶段结束（成功时 OnWelcome 已提前交还）：本轮的池内在途预留
+		// 到此使命结束，失败/取消同样交还。
+		r.inflight.releaseAll()
 		for {
 			s := r.handleSessionResult(c, res, i, targets)
 			if s.action != stepMigrate {
@@ -2415,6 +2431,10 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		// 才知道 dispatch_id，所以 Welcome 比 prompt 先到时只存下来，
 		// 等 claim 时再写；prompt 已先到时在这里直接写）。
 		OnWelcome: func(wel proto.Welcome) {
+			// ROOTFIX-L3FIX2：首个 Welcome 即绑定成功——会话从此由执行端健康里
+			// 的 sessions 计数，池内在途预留的使命结束，立即交还（否则同一
+			// 派发会在 60s 窗口里双重占槽）。
+			r.inflight.releaseAll()
 			r.dispatchMu.Lock()
 			r.welcome = &wel
 			claimed := r.dispatchChecked

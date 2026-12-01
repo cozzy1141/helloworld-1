@@ -149,11 +149,24 @@ func (r *acpRunner) migrationTarget(deadline time.Time, tried map[string]bool, r
 			targets, _ = remoteTargets(r.cfg.rt, r.ctx, "", opts, true, r.cfg.trace)
 		}
 		if len(targets) > 0 {
-			for _, t := range targets {
+			sel := -1
+			for i, t := range targets {
 				if tried[leaseKey(t)] {
 					continue
 				}
-				return t, true
+				sel = i
+				break
+			}
+			// ROOTFIX-L3FIX2：本次 Choose 最多记一笔预留，只有被选中的落点
+			// 能承接它；其余（已被试过的租约、或直接被拒的排列）一律交还，
+			// 不能把预留挂在弃用的目标上靠 TTL 兜底。
+			for i, t := range targets {
+				if i != sel {
+					r.discardInflight(t.Inflight)
+				}
+			}
+			if sel >= 0 {
+				return targets[sel], true
 			}
 		} else if r.cfg.rt != nil {
 			for _, b := range r.cfg.rt.Config().Backends {
@@ -219,6 +232,8 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 
 	cur, curName := src, srcName
 	last := res
+	// 源租约的会话已死，它占的那笔池内在途预留先交还（会话已不在它上面）。
+	r.inflight.releaseAll()
 	for leases := 0; leases < cfg.maxLeases; leases++ {
 		if time.Now().After(deadline) || r.ctx.Err() != nil {
 			break
@@ -227,10 +242,14 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 			r.logf("MIGRATE-OFF trace=%s（迁移被开关关闭，按老语义结束）", r.cfg.trace)
 			break
 		}
+		// 上一轮（或迁移前）的预留已随换租约作废：改选前先交还，避免重选时叠加。
+		r.inflight.releaseAll()
 		target, ok := r.migrationTarget(deadline, tried, cfg.recheck)
 		if !ok {
 			break
 		}
+		// 接手新租约的预留：绑定成功（OnWelcome）/失败/再改选都会交还。
+		r.inflight.holdTarget(target)
 		tried[leaseKey(target)] = true
 		tgtName := target.Backend.Name
 		if target.Lease.Backend != "" {
@@ -272,6 +291,7 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 				s.rebind()
 				s.syncOnce("migrated")
 			}
+			r.inflight.releaseAll()
 			return mres, mc, nil
 		}
 		// 新租约也死了：继续换（预算内），源租约变成这一条。
@@ -412,6 +432,8 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 		},
 		OnResume: func() { r.onResume("migrated") },
 		OnWelcome: func(wel proto.Welcome) {
+			// ROOTFIX-L3FIX2：迁移后新租约绑定成功，交还本次改选的预留。
+			r.inflight.releaseAll()
 			r.dispatchMu.Lock()
 			r.welcome = &wel
 			r.dispatchMu.Unlock()

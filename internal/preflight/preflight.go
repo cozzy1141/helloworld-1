@@ -70,6 +70,11 @@ type Target struct {
 	Reason     string
 	Lease      sched.ColabLease
 	RemainingS int64 // <0 表示没有到期时间
+	// Inflight 是本次目标占用的池内在途预留对应的租约名（ROOTFIX-L3FIX2）。
+	// 非空表示「这次 Choose 为该租约记了一笔 colab-inflight，调用方用完
+	// 必须 sched.ReleaseColabInflight(Inflight)」；空表示没记账（非池路径、
+	// 预留关闭或写失败）。一次 Choose 最多一个 Target 带这个句柄。
+	Inflight string
 }
 
 // Plan 是一次预检结论。
@@ -180,6 +185,9 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 	req := router.Request{NeedSession: opts.NeedSession, Agent: opts.Agent, EstMB: opts.EstMB,
 		NeedRemote: opts.RemoteOnly, Routing: opts.Routing, AdapterPath: opts.AdapterPath}
 	now := opts.now()
+	// 一次 Choose 只做一次池准入（ROOTFIX-L3FIX2）：backends.json 里可以有
+	// 7 行 colab kind，改动前每行都各算一次池准入、各记一笔在途预留。
+	var pool *poolCache
 
 	for _, row := range rows {
 		b, h := row.Backend, row.Health
@@ -201,7 +209,10 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		// 即采用；池路径不可用（无租约状态、无 executors 目录、直探全败）
 		// 时退回下面的单租约老路径，行为与改动前一致。
 		if isColab(b, h) {
-			if pt, decided, rejReason, rejCode := colabPoolTarget(ctx, rt, mgr, b, h, req, now, opts); decided {
+			if pool == nil {
+				pool = &poolCache{}
+			}
+			if pt, decided, rejReason, rejCode := colabPoolTarget(ctx, rt, mgr, b, h, req, now, opts, pool); decided {
 				if pt != nil {
 					plan.Ordered = append(plan.Ordered, *pt)
 				} else {
@@ -403,6 +414,21 @@ func colabAdmission(mgr *sched.Manager, b client.Backend, h client.Health,
 
 // —— P0-3 池内多租约准入 ——
 //
+// poolCache 是一次 Choose 内的池准入缓存（ROOTFIX-L3FIX2）。
+//
+// backends.json 里可以有 7 行 colab kind（L2 按账号动态枚举写入，如 colab、
+// colab-a…colab-f），每行都会走进 colabPoolTarget。池决策只跟租约视图 +
+// 直探健康有关，与“哪一行 colab”无关；所以第一次决策出来后，其余行直接
+// 复用同一份结论：池准入只跑一次、在途预留只记一笔（一次派发 = 一笔预留，
+// 而不是一个后端行一笔）。预留句柄只挂在创建这条决策的那个目标上，复用
+// 行不重复认领。
+type poolCache struct {
+	done      bool
+	target    *Target // nil 且 done 为 true 表示“全部拒绝”
+	rejReason string
+	rejCode   string
+}
+
 // colabPoolTarget 对 colab 后端做池内准入：把租约文件里全部活租约（active /
 // warm / pool 角色）各直探一次健康（executors/<租约>.json 的直连端口，
 // GET /v1/health，免签名），逐台算准入并按 free_sessions/(1+load_per_cpu)
@@ -415,9 +441,23 @@ func colabAdmission(mgr *sched.Manager, b client.Backend, h client.Health,
 //
 // 共享端口的租约不直探（relay 按端口分不清两个 executor，直探结果不可信，
 // 如 19002 上的 colab 与 colab-a）；这类租约只走单租约老路径。
+//
+// cache 非空时表示本次 Choose 共享池决策：已决策过就直接复用（不再探活、
+// 不再记预留）。
 func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 	b client.Backend, h client.Health, req router.Request, now time.Time,
-	opts Options) (*Target, bool, string, string) {
+	opts Options, cache *poolCache) (*Target, bool, string, string) {
+	if cache != nil && cache.done {
+		if cache.target == nil {
+			return nil, true, cache.rejReason, cache.rejCode
+		}
+		// 复用同一份池决策：租约/健康/原因照搬，只把 Backend 换成当前行
+		// （直连地址由调用方按 Lease 解析）；预留句柄不重复认领。
+		t := *cache.target
+		t.Backend = b
+		t.Inflight = ""
+		return &t, true, "", ""
+	}
 	if mgr == nil || mgr.Colab == nil {
 		return nil, false, "", ""
 	}
@@ -517,23 +557,35 @@ func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 		}
 		return nil, false, "", ""
 	}
-	adm := mgr.ColabAdmissionForPool(cands, now, opts.NeedSession)
+	adm, inflight := mgr.ColabAdmissionForPoolReserved(cands, now, opts.NeedSession)
 	if !adm.Admitted {
+		// 拒绝不记账（ColabAdmissionForPoolReserved 返回值里的句柄必为空）。
+		if cache != nil {
+			*cache = poolCache{done: true, rejReason: adm.Reason, rejCode: adm.Code}
+		}
 		return nil, true, adm.Reason, adm.Code
 	}
 	winner := adm.Lease.Backend
 	wh, ok := healthByLease[winner]
 	if !ok {
-		// 不应发生：胜出者必来自 cands，而 cands 都有直探健康。
+		// 不应发生：胜出者必来自 cands，而 cands 都有直探健康。拿到句柄
+		// 的这条路径不能带着预留退出，先交还再退回老路径。
+		mgr.ReleaseColabInflight(inflight)
 		return nil, false, "", ""
 	}
-	return &Target{
+	t := &Target{
 		Backend:    b,
 		Health:     wh,
 		Reason:     adm.Reason,
 		Lease:      adm.Lease,
 		RemainingS: adm.RemainingS,
-	}, true, "", ""
+		Inflight:   inflight,
+	}
+	if cache != nil {
+		clone := *t
+		*cache = poolCache{done: true, target: &clone}
+	}
+	return t, true, "", ""
 }
 
 // leaseCandidate 把某租约的直探健康装成准入用的 Candidate：名字/租约元数据
