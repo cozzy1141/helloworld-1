@@ -1,0 +1,510 @@
+package main
+
+// 会话状态持续同步（ROOTFIX-L3）。
+//
+// 背景：acp-remote 只是 codeg 与远端 pi-acp 之间的透明代理，会话的“真相”
+// 一直只存在执行端的 JSONL 里。Colab 租约被回收时，那份 JSONL 随 runtime
+// 一起消失，控制面没有完整副本，于是同一条 ACP 会话既无法迁移也无法恢复。
+//
+// 本文件做两件事：
+//
+//  1. 会话存活期间增量拉取远端 pi 会话文件（20s 一次 + 每个 turn_end 之后
+//     + 每次断线接回之后），写入控制面会话仓（sessionfile.Puller）；
+//  2. 同一周期抓一份 git 状态快照（HEAD + 未提交 diff），迁移时用它对齐
+//     目标租约的工作区。
+//
+// 失败只记日志、下个周期重试：同步是旁路，绝不能因为它把会话弄死。
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/sessionfile"
+	"github.com/stickland1101/bridge/internal/sessionlog"
+)
+
+// sessionSyncInterval 是存活期间的同步周期（spec：20s）。
+const sessionSyncInterval = 20 * time.Second
+
+// sessionSyncTimeout 是单次同步（拉文件 + git 快照）的超时。
+const sessionSyncTimeout = 30 * time.Second
+
+// remoteReader 把执行端 client 适配成 sessionfile.RemoteReader。
+type remoteReader struct{ c *client.Client }
+
+func (rr remoteReader) ReadFrom(ctx context.Context, path string, off int64) ([]byte, bool, error) {
+	data, supported, err := rr.c.GetFileFrom(ctx, path, off)
+	if !supported && err == nil {
+		return nil, false, nil
+	}
+	return data, true, err
+}
+
+func (rr remoteReader) ReadAll(ctx context.Context, path string) ([]byte, error) {
+	return rr.c.GetFile(ctx, path)
+}
+
+// sessionSyncer 是一条 ACP 会话的持续同步器。
+type sessionSyncer struct {
+	r         *acpRunner
+	sid       string
+	localPath string
+
+	mu         sync.Mutex
+	puller     *sessionfile.Puller
+	remotePath string
+	root       string // 远端 sessions 根（来自执行端 health）
+	lastGit    *gitSnapshot
+	missing    bool // 远端文件还没出现（pi 尚未落盘），避免每轮都刷日志
+
+	stopOnce sync.Once
+	stopc    chan struct{}
+	wg       sync.WaitGroup
+}
+
+// startSessionSync 为一条会话启动持续同步（幂等：同一 sid 只启一次）。
+func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
+	if sid == "" {
+		return nil
+	}
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+	if r.syncer != nil && r.syncer.sid == sid {
+		return r.syncer
+	}
+	if r.syncer != nil {
+		r.syncer.stop()
+	}
+	local := sessionfile.FindByID(sid, r.cfg.localCwd, "", true)
+	if local == "" {
+		// 控制面还没有副本：pi 的命名是 <ts>_<sid>.jsonl，先用时间戳占位，
+		// 拉到内容后再按 header 对齐（header id 与 sid 一致，不会串会话）。
+		local = filepath.Join(sessionfile.DefaultDir(r.cfg.localCwd),
+			fmt.Sprintf("%d_%s.jsonl", time.Now().UnixMilli(), sid))
+	}
+	s := &sessionSyncer{
+		r: r, sid: sid, localPath: local,
+		puller: &sessionfile.Puller{LocalPath: local, LocalCwd: r.cfg.localCwd, MaxBytes: 32 << 20},
+		stopc:  make(chan struct{}),
+	}
+	r.syncer = s
+	s.wg.Add(1)
+	go s.loop()
+	r.logf("SESSION-SYNC-START sid=%s local=%s interval=%s", sid, local, sessionSyncInterval)
+	return s
+}
+
+func (r *acpRunner) stopSessionSync() {
+	r.syncMu.Lock()
+	s := r.syncer
+	r.syncer = nil
+	r.syncMu.Unlock()
+	if s != nil {
+		s.stop()
+	}
+}
+
+func (s *sessionSyncer) stop() {
+	s.stopOnce.Do(func() { close(s.stopc) })
+	s.wg.Wait()
+}
+
+func (s *sessionSyncer) loop() {
+	defer s.wg.Done()
+	t := time.NewTicker(sessionSyncInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.stopc:
+			return
+		case <-t.C:
+			s.syncOnce("tick")
+		}
+	}
+}
+
+// syncOnce 做一轮同步：拉会话文件 + git 快照。所有失败只记日志。
+func (s *sessionSyncer) syncOnce(reason string) {
+	c := s.r.activeClient.Load()
+	if c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sessionSyncTimeout)
+	defer cancel()
+	s.pull(ctx, c, reason)
+	s.gitSync(ctx, c, reason)
+}
+
+// pull 增量拉取远端会话文件并合并进控制面会话仓。
+func (s *sessionSyncer) pull(ctx context.Context, c *client.Client, reason string) {
+	if s.sid == "" {
+		return
+	}
+	remote := s.remotePathFor(ctx, c, false)
+	if remote == "" {
+		return
+	}
+	s.mu.Lock()
+	p := s.puller
+	s.mu.Unlock()
+	if p == nil {
+		return
+	}
+	res, err := p.Pull(ctx, remoteReader{c}, remote)
+	if err != nil {
+		s.r.logf("SESSION-SYNC-ERR sid=%s reason=%s err=%v", s.sid, reason, err)
+		return
+	}
+	if !res.Wrote {
+		return
+	}
+	s.r.logf("SESSION-SYNC sid=%s reason=%s lines=%d new_bytes=%d action=%s offset=%d",
+		s.sid, reason, res.Lines, res.NewBytes, res.Action, res.Offset)
+	s.r.sessionEvent(sessionlog.KindHeartbeat, fmt.Sprintf("sync reason=%s lines=%d", reason, res.Lines), false)
+}
+
+// remotePathFor 解析（并缓存）远端会话文件路径。
+//
+// pi 由自己决定文件名（<ts>_<sid>.jsonl），所以只能先在远端 sessions 根下
+// 找一遍；找到后缓存，后续同步直接用 offset 增量拉。force=true 时重找
+// （迁移到新租约、或远端文件被轮换）。
+func (s *sessionSyncer) remotePathFor(ctx context.Context, c *client.Client, force bool) string {
+	s.mu.Lock()
+	if !force && s.remotePath != "" {
+		p := s.remotePath
+		s.mu.Unlock()
+		return p
+	}
+	root := s.root
+	missing := s.missing
+	s.mu.Unlock()
+
+	if root == "" || force {
+		root = remoteSessionsRoot(ctx, c)
+	}
+	if root == "" {
+		return ""
+	}
+	script := `d="$1"; id="$2"; [ -d "$d" ] || exit 0
+find "$d" -maxdepth 3 -type f \( -name "*_$id.jsonl" -o -name "$id.jsonl" \) -print 2>/dev/null | head -n 1`
+	var out strings.Builder
+	ectx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	code, err := c.Exec(ectx, client.ExecReq{
+		Argv: []string{"/bin/sh", "-c", script, "sh", root, s.sid}, Cwd: "/tmp", TimeoutS: 20,
+	}, func(ev client.Event) {
+		if ev.T == "out" {
+			out.Write(ev.Bytes())
+		}
+	})
+	if err != nil || code != 0 {
+		s.r.logf("SESSION-SYNC-FIND-ERR sid=%s root=%s code=%d err=%v", s.sid, root, code, err)
+		return ""
+	}
+	p := strings.TrimSpace(out.String())
+	if i := strings.IndexByte(p, '\n'); i >= 0 {
+		p = strings.TrimSpace(p[:i])
+	}
+	s.mu.Lock()
+	s.root = root
+	if p != "" {
+		s.remotePath, s.missing = p, false
+	} else if !missing {
+		s.missing = true
+		s.r.logf("SESSION-SYNC-PENDING sid=%s root=%s（远端会话文件尚未出现）", s.sid, root)
+	}
+	s.mu.Unlock()
+	return p
+}
+
+// rebind 在迁移到新租约后重置游标：新租约上文件是从零写的一份新文件。
+func (s *sessionSyncer) rebind() {
+	s.mu.Lock()
+	s.root, s.remotePath, s.missing = "", "", false
+	if s.puller != nil {
+		s.puller.Reset()
+	}
+	s.mu.Unlock()
+}
+
+// pushSession 把控制面会话文件写到目标租约，返回远端路径。
+//
+// 迁移前调用：新租约上的 pi 用 session/load 恢复这条会话，文件必须落在
+// 它的 sessions 根下、header id 必须等于 ACP sessionId。
+func (s *sessionSyncer) pushSession(ctx context.Context, c *client.Client, remoteCwd string) (string, error) {
+	s.mu.Lock()
+	p := s.puller
+	s.mu.Unlock()
+	if p == nil {
+		return "", fmt.Errorf("no puller")
+	}
+	data, ok := p.ForPush(remoteCwd)
+	if !ok {
+		return "", fmt.Errorf("控制面没有可用的会话文件")
+	}
+	root := remoteSessionsRoot(ctx, c)
+	if root == "" {
+		root = sessionfile.RemoteSessionsRoot()
+	}
+	dir := filepath.Join(root, sessionfile.EncodeCwd(remoteCwd))
+	name := filepath.Base(s.localPath)
+	if name == "." || name == "/" || name == "" {
+		name = fmt.Sprintf("%d_%s.jsonl", time.Now().UnixMilli(), s.sid)
+	}
+	if err := ensureRemoteDir(ctx, c, dir); err != nil {
+		return "", err
+	}
+	if err := c.PutFile(ctx, dir, name, data, 0o644); err != nil {
+		return "", err
+	}
+	remote := filepath.Join(dir, name)
+	s.mu.Lock()
+	s.remotePath, s.root, s.missing = remote, root, false
+	s.puller.Reset()
+	s.mu.Unlock()
+	return remote, nil
+}
+
+// gitSnapshot 是一次 git 状态抓取的结果。
+type gitSnapshot struct {
+	Head      string `json:"head"`
+	Branch    string `json:"branch"`
+	Dirty     bool   `json:"dirty"`
+	DiffStat  string `json:"diff_stat,omitempty"`
+	Diff      string `json:"diff,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+	At        int64  `json:"at"`
+}
+
+const gitSnapshotMaxDiff = 256 << 10
+
+// captureGit 抓取 dir 的 HEAD + 未提交改动快照（best-effort，5s 超时）。
+func captureGit(dir string) *gitSnapshot {
+	if dir == "" {
+		return nil
+	}
+	gitOut := func(args ...string) (string, bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		if err := cmd.Run(); err != nil {
+			return "", false
+		}
+		return out.String(), true
+	}
+	head, ok := gitOut("rev-parse", "HEAD")
+	if !ok {
+		return nil
+	}
+	snap := &gitSnapshot{Head: strings.TrimSpace(head), At: time.Now().Unix()}
+	if b, ok := gitOut("rev-parse", "--abbrev-ref", "HEAD"); ok {
+		snap.Branch = strings.TrimSpace(b)
+	}
+	if st, ok := gitOut("status", "--porcelain"); ok {
+		snap.Dirty = strings.TrimSpace(st) != ""
+	}
+	// 用 diff HEAD：同时覆盖已暂存与未暂存改动（迁移时两处都要带上）。
+	if stat, ok := gitOut("diff", "HEAD", "--stat"); ok {
+		snap.DiffStat = strings.TrimSpace(stat)
+	}
+	if diff, ok := gitOut("diff", "HEAD"); ok && snap.Dirty {
+		if len(diff) > gitSnapshotMaxDiff {
+			diff = diff[:gitSnapshotMaxDiff]
+			snap.Truncated = true
+		}
+		snap.Diff = diff
+	}
+	return snap
+}
+
+// gitSync 每个同步周期抓一次 git 状态；有变化时落盘 + 记事件。
+func (s *sessionSyncer) gitSync(ctx context.Context, c *client.Client, reason string) {
+	if s.r.cfg == nil || s.r.cfg.localCwd == "" {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	snap := captureGit(s.r.cfg.localCwd)
+	if snap == nil {
+		return
+	}
+	s.mu.Lock()
+	prev := s.lastGit
+	s.lastGit = snap
+	s.mu.Unlock()
+	if prev != nil && prev.Head == snap.Head && prev.Dirty == snap.Dirty && prev.DiffStat == snap.DiffStat && prev.Diff == snap.Diff {
+		return
+	}
+	if prev == nil {
+		s.r.logf("SESSION-GIT sid=%s head=%s branch=%s dirty=%v reason=%s",
+			s.sid, short12(snap.Head), snap.Branch, snap.Dirty, reason)
+	} else if prev.Head != snap.Head {
+		s.r.logf("SESSION-GIT-HEAD sid=%s %s -> %s reason=%s", s.sid, short12(prev.Head), short12(snap.Head), reason)
+		s.r.sessionEvent(sessionlog.KindHeartbeat, "git head "+short12(snap.Head), false)
+	}
+	if snap.Dirty != (prev != nil && prev.Dirty) {
+		s.r.sessionEvent(sessionlog.KindHeartbeat, fmt.Sprintf("git dirty=%v", snap.Dirty), false)
+	}
+	writeGitSnapshot(s.r.cfg.trace, s.sid, snap)
+}
+
+func short12(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
+// writeGitSnapshot 把快照写到控制面状态目录（0600），迁移/排障时用它核对
+// 目标租约的工作区是否与源一致。写失败只记日志。
+func writeGitSnapshot(trace, sid string, snap *gitSnapshot) {
+	if snap == nil {
+		return
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	dir := filepath.Join(home, ".local", "state", "bridge", "session-git")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	name := trace
+	if name == "" {
+		name = sid
+	}
+	_ = sessionfile.WriteLocal(filepath.Join(dir, name+".json"), append(data, '\n'))
+}
+
+// remoteSessionsRoot 读执行端上报的 pi sessions 根（health.pi_session_dir）。
+func remoteSessionsRoot(ctx context.Context, c *client.Client) string {
+	if c == nil {
+		return ""
+	}
+	hctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	h := c.Health(hctx)
+	if h.ErrText != "" {
+		return ""
+	}
+	if v := strings.TrimSpace(h.PiSessionDir); v != "" {
+		return v
+	}
+	return ""
+}
+
+// —— 会话事件 / 同步触发点 ——————————————————————————
+
+// sessionEvent 写一条会话事件（sessionlog）。kind 为空时用 event 名。
+func (r *acpRunner) sessionEvent(kind, detail string, fail bool) {
+	if r.sesslog == nil {
+		return
+	}
+	if kind == "" {
+		kind = sessionlog.KindHeartbeat
+	}
+	r.sesslog.Emit(kind, r.currentBackend(nil, -1), detail, 0, fail)
+}
+
+// currentSyncer 返回当前同步器（迁移时用它推会话文件）。
+func (r *acpRunner) currentSyncer() *sessionSyncer {
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+	return r.syncer
+}
+
+// onResume 断线接回（同租约）后补一次同步。
+func (r *acpRunner) onResume(reason string) {
+	s := r.currentSyncer()
+	if s == nil {
+		return
+	}
+	r.sessionEvent(sessionlog.KindResume, "resume "+reason, false)
+	go s.syncOnce("resume")
+}
+
+// onSessionLine 观察下游字节流：每个 turn_end 之后同步一次会话文件。
+//
+// 为什么在这里：turn_end 是「pi 已把这一轮写进 JSONL」的唯一可靠信号，
+// 20s 定时器可能刚好错过，突然死亡时会丢最后一轮。这里只观察不改写，
+// 同步是异步的（失败只记日志，重试留给下个周期）。
+func (r *acpRunner) onSessionLine(line []byte) {
+	// session/new 的应答里带 sessionId：新会话从这里就开始同步，不必等
+	// 首个 prompt 到达。
+	if sid := parseResultSessionID(line); sid != "" {
+		r.noteSessionID(sid)
+	}
+	if !bytes.Contains(line, []byte("turn_end")) && !bytes.Contains(line, []byte("stopReason")) {
+		return
+	}
+	s := r.currentSyncer()
+	if s == nil {
+		if sid := r.currentSID(); sid != "" && sched.Class(r.cfg.agent) == "pi" {
+			s = r.startSessionSync(sid)
+		}
+	}
+	if s == nil {
+		return
+	}
+	go s.syncOnce("turn_end")
+}
+
+// lineTap 是只读的逐行观察器，把完整行交给 fn 后原样写下游。
+type lineTap struct {
+	w   io.Writer
+	fn  func([]byte)
+	buf bytes.Buffer
+}
+
+func newLineTap(w io.Writer, fn func([]byte)) *lineTap {
+	return &lineTap{w: w, fn: fn}
+}
+
+func (t *lineTap) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	if t.fn == nil {
+		return n, err
+	}
+	t.buf.Write(p[:n])
+	for {
+		line, rerr := t.buf.ReadBytes('\n')
+		if rerr != nil {
+			t.buf.Write(line) // 半行：留到下一次
+			return n, err
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			t.fn(trimmed)
+		}
+	}
+}
+
+// Flush 把残留的半行交给观察器（行尾缺失时也别丢信号）。
+func (t *lineTap) Flush() error {
+	if t.fn != nil && t.buf.Len() > 0 {
+		rest := bytes.TrimSpace(t.buf.Bytes())
+		t.buf.Reset()
+		if len(rest) > 0 {
+			t.fn(rest)
+		}
+	}
+	return nil
+}
