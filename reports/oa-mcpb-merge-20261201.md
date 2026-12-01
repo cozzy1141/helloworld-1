@@ -196,7 +196,46 @@ wave3-app-typesafe-system-one-5Xgb8Pb_.js       wave3-app-typesafe-system-one-os
 
 ## 9. 推送自证（`git ls-remote` 现场输出）
 
-见下方 §9.1（push 前 / push 后两次实测，逐字符比对）。
+### 9.1 push 前（强推前必做的一次复核）
+
+```
+$ git ls-remote origin main oa-mcp-auth-b-failopen-20261201
+cec0078b0256d59985f2261d47767ed67e451db5\trefs/heads/main
+9db5943bc199f7853656c7adc82c1e2a187c2ad9\trefs/heads/oa-mcp-auth-b-failopen-20261201
+```
+
+`main` 仍为 `cec0078b0256d59985f2261d47767ed67e451db5` ⇒ **未漂移，放行**（若已变则按纪律停并报 PARTIAL，不强推 —— 未触发）。
+
+### 9.2 push（无 `--force`）
+
+```
+$ git push origin HEAD:main
+   cec0078..32e0a49  HEAD -> main          PUSH_EXIT=0
+```
+
+### 9.3 push 后（UTC 2026-12-01T15:50:14Z 实测）
+
+```
+$ git ls-remote origin main
+32e0a49d8d6e647923cdcce91a36583026717555\trefs/heads/main
+
+$ git rev-parse HEAD
+32e0a49d8d6e647923cdcce91a36583026717555          # 与远端逐字符相等
+
+$ git merge-base --is-ancestor cec0078b HEAD   -> OK   # 合入前 main 仍在历史里
+$ git merge-base --is-ancestor 9db5943 HEAD    -> OK   # B 支头已进 main
+```
+
+| 里程碑 | SHA | 在 main 历史中 |
+|---|---|---|
+| 合入前 main | `cec0078b0256d59985f2261d47767ed67e451db5` | ✅ ancestor |
+| B 支头 | `9db5943bc199f7853656c7adc82c1e2a187c2ad9` | ✅ ancestor |
+| 合并提交 | `113b40c69a24e07ed9edd2e6688830c377bbd8f5` | ✅ |
+| 入口重建 | `41180f8f559df2f07aea984b4599430ee954e22a` | ✅ |
+| 报告提交 | `32e0a49d8d6e647923cdcce91a36583026717555` | ✅（本节追加提交使其前进一位，最终以 `ls-remote` 现场输出为准） |
+
+- 检查点分支 `oa-mcpb-merge-ckpt-20261201` 仍保留 90 秒检查点提交（只含本报告骨架 + 自证行），未与 main 合并、未 force-push。
+- 全程 `main` 只被推送一次（`cec0078..32e0a49`），无 force、无 reset 远端。
 
 ## 10. 过程纪律自证
 
