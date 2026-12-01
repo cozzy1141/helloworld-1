@@ -44,6 +44,7 @@ import {
   modelOptions,
   saveSettings,
   type AppSettings,
+  type SettingsSaveResult,
 } from "../providers/settings.ts";
 import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelLabel } from "../providers/composerModels.ts";
 import { SessionManager } from "../session/manager.ts";
@@ -320,6 +321,8 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [budgetSnapshot, setBudgetSnapshot] = useState<BudgetSnapshot>(() => budget.snapshot());
   const [sessionRev, setSessionRev] = useState(0);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  /** Non-null after a settings write failed: rendered as a persistent alert (V12b). */
+  const [settingsSaveError, setSettingsSaveError] = useState<SettingsSaveResult | null>(null);
   const [generation, setGeneration] = useState<GenerationState>(idleGeneration);
   const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
   const busyRef = useRef(false);
@@ -342,7 +345,11 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   }, [budget]);
 
   const applySettings = (next: AppSettings) => {
-    saveSettings(next);
+    const saved = saveSettings(next);
+    // V12b: a failed write must be visible, not silently swallowed. A later
+    // successful write clears the notice; the in-memory value always applies
+    // (fail-open), and the notice never carries key material.
+    setSettingsSaveError(saved.ok ? null : saved);
     const modelChanged =
       next.provider !== settings.provider || next.modelId !== settings.modelId;
     if (modelChanged) {
@@ -759,6 +766,20 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     >
       <style>{WORKBUDDY_CSS}</style>
 
+      {/* V12b: a failed settings write is surfaced at the app root, so it stays
+          visible even when the right panel is collapsed (fail-open but loud). */}
+      {settingsSaveError ? (
+        <div
+          data-testid="settings-save-error"
+          data-code={settingsSaveError.code ?? "STORAGE_WRITE_FAILED"}
+          role="alert"
+          aria-live="assertive"
+          style={{ padding: "6px 10px", background: "#fef2f2", color: "#b91c1c", borderBottom: "1px solid #fecaca", fontSize: 12 }}
+        >
+          {settingsSaveError.message ?? "保存失败：本次修改未能写入本地存储。"}
+        </div>
+      ) : null}
+
       {drawerOpen ? (
         <button
           type="button"
@@ -1012,12 +1033,18 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               </label>
               <label>
                 API key（只存本次会话内存）{" "}
+                {/*
+                  Deliberately uncontrolled: a controlled `value` binding makes
+                  React sync `defaultValue`, which writes the plaintext key into
+                  the `value` attribute and therefore into `outerHTML`
+                  (verification FAIL V13). The key lives in the session sink and
+                  React state only; the DOM property never serializes.
+                */}
                 <input
                   data-testid="api-key"
                   type="password"
                   autoComplete="off"
                   aria-label="API key"
-                  value={settings.apiKey}
                   onChange={(event) => updateSettings({ apiKey: event.target.value })}
                   style={{ ...{ font: "inherit", padding: "3px 6px", border: "1px solid #d1d5db", borderRadius: 6 }, width: 220 }}
                 />

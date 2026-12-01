@@ -182,24 +182,60 @@ export function loadSettings(
 }
 
 /**
+ * Why a settings save did not reach storage. Stable machine codes so the UI can
+ * render a specific, non-transient degradation notice (V12b) instead of
+ * pretending the write succeeded.
+ */
+export type SettingsSaveCode = "STORAGE_UNAVAILABLE" | "STORAGE_WRITE_FAILED" | "SECRET_BLOCKED";
+
+export interface SettingsSaveResult {
+  ok: boolean;
+  code?: SettingsSaveCode;
+  /** User-facing wording for a failed write; never contains key material. */
+  message?: string;
+}
+
+/** Shown in the UI when a write fails; matches the contract's visible-degrade set. */
+export const SETTINGS_SAVE_FAILED_MESSAGE =
+  "保存失败：浏览器本地存储不可写（配额已满或隐私模式）。本次修改仅在当前会话内存中生效，刷新后会丢失。";
+
+/**
  * Persist settings. The key is written to the session sink; localStorage gets
  * only the public projection. If the projection somehow still contained the key
  * the write is refused rather than leaking it.
+ *
+ * Fail-open is preserved (the turn must keep running on the in-memory value),
+ * but a failure is *reported* to the caller so the UI can show it — silently
+ * swallowing the error was FAIL V12b of the 2026-12-01 verification.
  */
 export function saveSettings(
   settings: AppSettings,
   storage: SettingsStorage | undefined = browserStorage(),
   secrets: SecretSink = defaultSecretSink(),
-): void {
+): SettingsSaveResult {
   const apiKey = typeof settings.apiKey === "string" ? settings.apiKey : "";
   if (apiKey) secrets.put(SETTINGS_CREDENTIAL_KEY, apiKey);
   else secrets.remove(SETTINGS_CREDENTIAL_KEY);
   const payload = JSON.stringify(persistedSettings(settings));
-  if (payloadCarriesSecret(payload, apiKey)) return;
+  if (payloadCarriesSecret(payload, apiKey)) {
+    // Fail-closed on the secret, fail-visible to the user: never fall back to
+    // writing the plaintext payload.
+    return {
+      ok: false,
+      code: "SECRET_BLOCKED",
+      message: "保存失败：本地存储载荷含未脱敏的秘密，已拒绝写入。本次修改仅在当前会话内存中生效。",
+    };
+  }
+  if (!storage) {
+    return { ok: false, code: "STORAGE_UNAVAILABLE", message: SETTINGS_SAVE_FAILED_MESSAGE };
+  }
   try {
-    storage?.setItem(SETTINGS_KEY, payload);
+    storage.setItem(SETTINGS_KEY, payload);
+    return { ok: true };
   } catch {
-    // Private-mode storage failures must not break the turn.
+    // Private-mode / quota failures must not break the turn, but they must be
+    // visible: the caller renders SETTINGS_SAVE_FAILED_MESSAGE.
+    return { ok: false, code: "STORAGE_WRITE_FAILED", message: SETTINGS_SAVE_FAILED_MESSAGE };
   }
 }
 

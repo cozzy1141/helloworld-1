@@ -1,0 +1,94 @@
+=== run_oa_vault_write_contract
+  duration_ms: 18.174
+  type: 'test'
+  ...
+# Subtest: secret sink: in-memory only, non-serializable, keys carry no secret
+ok 10 - secret sink: in-memory only, non-serializable, keys carry no secret
+  ---
+  duration_ms: 23.775096
+  type: 'test'
+  ...
+# Subtest: secret sink: configure returns a restore hook and the default stays session memory
+ok 11 - secret sink: configure returns a restore hook and the default stays session memory
+  ---
+  duration_ms: 12.868785
+  type: 'test'
+  ...
+# Subtest: mask text tells the truth about where the value lives
+ok 12 - mask text tells the truth about where the value lives
+  ---
+  duration_ms: 0.544175
+  type: 'test'
+  ...
+1..12
+# tests 12
+# suites 0
+# pass 12
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 1872.139693
+=== run_oa_secret_vault_wiring
+  duration_ms: 110.198664
+  type: 'test'
+  ...
+# Subtest: W8 captured console output contains no plaintext on success or failure
+ok 8 - W8 captured console output contains no plaintext on success or failure
+  ---
+  duration_ms: 56.153451
+  type: 'test'
+  ...
+# Subtest: W9 unknown key rejects in both sources and no adapter call is made
+ok 9 - W9 unknown key rejects in both sources and no adapter call is made
+  ---
+  duration_ms: 43.583045
+  type: 'test'
+  ...
+# Subtest: W10 invalid secret source fails closed; no implicit env fallback
+ok 10 - W10 invalid secret source fails closed; no implicit env fallback
+  ---
+  duration_ms: 14.06058
+  type: 'test'
+  ...
+1..10
+# tests 10
+# suites 0
+# pass 10
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 2796.807304
+=== run_oa_secret_vault_14c2
+  type: 'test'
+  ...
+# Subtest: S8 no storage adapter: explicit structured NO_STORAGE error
+ok 8 - S8 no storage adapter: explicit structured NO_STORAGE error
+  ---
+  duration_ms: 1.017045
+  type: 'test'
+  ...
+# Subtest: S9 identical plaintext twice: different ciphertext, identical plaintext
+ok 9 - S9 identical plaintext twice: different ciphertext, identical plaintext
+  ---
+  duration_ms: 176.183146
+  type: 'test'
+  ...
+# Subtest: S10 rotate with a new passphrase: old passphrase can no longer read
+ok 10 - S10 rotate with a new passphrase: old passphrase can no longer read
+  ---
+  duration_ms: 212.3591
+  type: 'test'
+  ...
+1..10
+# tests 10
+# suites 0
+# pass 10
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 3729.456781
+SCRIPT_EXIT=0
+DONE
