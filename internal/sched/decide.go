@@ -1129,6 +1129,14 @@ func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int6
 			adapterWhy = adapterBudgetPrefix
 		}
 		return false, WaitReasonAdapterBudget, adapterWhy
+	}
+	// ROOTFIX-L2：relay 已判死的执行端立刻停止新绑定（不等健康轮询）。
+	// 放在 unhealthy 之前：死掉的执行端通常也探不通，但“dead”是更准确的
+	// 原因（rejected 文案会进 codeg 的 waitReason，运维一眼能看出不是网络抖动）。
+	if mark, dead := m.ExecutorDead(c.Name, now); dead {
+		return false, WaitReasonBackendUnhealthy, DeadReason(mark)
+	}
+	switch {
 	case !c.Healthy:
 		return false, WaitReasonBackendUnhealthy, "unhealthy"
 	case c.Saturated:
@@ -1149,6 +1157,11 @@ func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int6
 // 但 Colab 的"临期/排空"只阻止新会话，不应把已有 affinity 的接续赶走。
 func (m *Manager) fitForAffinity(c Candidate, estMB int64, adapterFits bool, now time.Time) bool {
 	if !c.Healthy || c.Saturated || !adapterFits {
+		return false
+	}
+	// relay 已判死：原处接续也不可能成功（隧道断了，流全 RST）。返回 false
+	// 会让 decide 走 affinity 等待队列，而不是换执行端跑一半的会话。
+	if _, dead := m.ExecutorDead(c.Name, now); dead {
 		return false
 	}
 	if fit, _ := remoteFits(c, estMB, m.Policy); !fit {

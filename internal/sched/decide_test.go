@@ -61,6 +61,8 @@ func newTestManager(t *testing.T, p Policy, u LocalUsage) (*Manager, string) {
 	t.Setenv("BRIDGE_COLAB_LEASE", filepath.Join(dir, "colab-lease.json"))
 	t.Setenv("BRIDGE_COLAB_CONTROL", filepath.Join(dir, "colab-control.json"))
 	t.Setenv("BRIDGE_COLAB_HEALTH", filepath.Join(dir, "colab-health.json"))
+	// 隔离 relay 死亡标记（ROOTFIX-L2）：测试不能读到宿主真实状态。
+	t.Setenv("BRIDGE_EXECUTOR_DEAD", filepath.Join(dir, "executor-dead.json"))
 	m := NewManager(p, OpenStore(path))
 	m.Usage = func() LocalUsage { return u }
 	return m, path

@@ -110,6 +110,9 @@ type ColabRuntimeState struct {
 	LeasePath   string
 	ControlPath string
 	HealthPath  string
+	// DeadPath 是 relay 死亡标记文件（ROOTFIX-L2）。空表示默认路径：
+	// $BRIDGE_EXECUTOR_DEAD 或 $HOME/.local/state/bridge/executor-dead.json。
+	DeadPath string
 
 	Leases  map[string]ColabLease
 	Control map[string]ColabControl
@@ -368,6 +371,17 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	}
 	if deadReason != "" {
 		return fatal(WaitReasonLeaseExpired, deadReason)
+	}
+
+	// ROOTFIX-L2：relay 已判死且尚未重新注册的执行端，立刻停接新会话，
+	// 不再等健康轮询把候选标成 unhealthy（实测那段延迟约 4 分钟，期间
+	// 新派发会绑到尸体租约上 spawn-fail，codeg 约 50 秒后把会话打 cancelled）。
+	// 查两个名字：c.Name（候选/采样到的后端名）与 lease.Backend（兜底后的
+	// 真实租约名，通用 "colab" 可能落到 colab-a 上）。
+	for _, name := range deadNames(c.Name, lease.Backend) {
+		if mark, dead := m.ExecutorDead(name, now); dead {
+			return reject(WaitReasonBackendUnhealthy, DeadReason(mark))
+		}
 	}
 
 	// degraded 是探活失败的中间态：停接新会话，但已有会话的接续不受影响

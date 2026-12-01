@@ -441,13 +441,34 @@ func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 	}
 
 	// 并发直探各活租约的健康（4 秒超时；失败的租约直接跳过，不拖垮整池）。
+	//
+	// 池候选完全由租约视图 + executors/*.json 动态枚举：每个活租约按名字
+	// 在 executors 目录里找直连端口（L1 为每个账号写一条 executor 策略，
+	// 如 colab-e/19006），不依赖 backends.json 里手写的 colab-* 条目。
+	// 新增一个账号 = 一个新租约 + 一份 executor 文件，下一次派发即入池；
+	// 同名时以租约/executor 文件为准（端口取自 executor 文件，租约元数据
+	// 取自租约文件），backends.json 只提供“哪个后端行是 colab kind”的入口。
 	type probe struct {
 		lease sched.ColabLease
 		h     client.Health
 	}
-	probes := make([]probe, len(leases))
+	// ROOTFIX-L2：relay 已判死的执行端不探活（探活会等 4 秒超时，而死亡
+	// 信号是秒级到的）。租约视图里仍能看到它，因为租约还没轮转掉。
+	var rejects []string
+	live := make([]sched.ColabLease, 0, len(leases))
+	for _, l := range leases {
+		if mark, dead := mgr.ExecutorDead(l.Backend, now); dead {
+			rejects = append(rejects, fmt.Sprintf("%s: %s", l.Backend, sched.DeadReason(mark)))
+			continue
+		}
+		live = append(live, l)
+	}
+	if len(live) == 0 {
+		return nil, true, "colab pool: " + strings.Join(rejects, "; "), sched.WaitReasonBackendUnhealthy
+	}
+	probes := make([]probe, len(live))
 	var wg sync.WaitGroup
-	for i, l := range leases {
+	for i, l := range live {
 		wg.Add(1)
 		go func(i int, l sched.ColabLease) {
 			defer wg.Done()
@@ -469,7 +490,6 @@ func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 
 	var cands []sched.Candidate
 	var healthByLease = map[string]client.Health{}
-	var rejects []string
 	for _, pr := range probes {
 		if pr.lease.Backend == "" {
 			continue
