@@ -128,7 +128,7 @@ const INJECT_ENTRIES = () => {
     { type: "compaction", summary: "E2E compaction summary", firstKeptEntryId: "none", tokensBefore: 12 },
     { type: "branch_summary", summary: "E2E branch summary", fromId: "none" },
     { type: "custom_message", customType: "note", content: "E2E custom message" },
-    { type: "context_edit", targetId: "demo-label", replacement: "E2E replacement" },
+    { type: "context_edit", targetId: "e2e-entry-3", replacement: "E2E replacement" },
     { type: "model_change", modelId: "hy4-flash-free" },
     { type: "session_info", name: "E2E session" },
   ];
@@ -185,7 +185,6 @@ try {
     const main = page.locator('[data-testid="wave3-app"] .wb-main');
     check(scope, "main", "center conversation column present", await main.isVisible());
     check(scope, "no-topbar", "no global top bar", (await page.locator('[data-testid="wave3-app"] > header').count()) === 0);
-    check(scope, "title", "20px conversation title present", await page.locator(".wb-chat-title").isVisible());
     check(scope, "composer", "floating composer visible", await page.locator('[data-testid="composer"]').isVisible());
     const sidebarBg = await sidebar.evaluate((el) => getComputedStyle(el).backgroundColor);
     check(scope, "sidebar-color", "sidebar uses warm #F7F7F5", sidebarBg === "rgb(247, 247, 245)", `bg=${sidebarBg}`);
@@ -213,7 +212,7 @@ try {
     } else {
       check(scope, "sidebar-280", "sidebar is 280px wide", Math.round((await sidebar.boundingBox()).width) === 280);
       const brandVisible = await page.locator(".wb-brand-name").isVisible();
-      check(scope, "sidebar-brand", "brand/user row visible", brandVisible && (await page.locator('[data-testid="user-row"]').isVisible()));
+      check(scope, "sidebar-brand", "brand row visible", brandVisible);
       await page.locator('[data-testid="sidebar-collapse"]').click();
       await page.waitForTimeout(220);
       const collapsedWidth = Math.round((await sidebar.boundingBox()).width);
@@ -235,7 +234,6 @@ try {
     const inject = await page.evaluate(INJECT_ENTRIES);
     check(scope, "entry-inject", "all 11 entry kinds present in session", inject === "ok", `inject=${inject}`);
     if (vp.width < 768) await page.locator('[data-testid="mobile-hamburger"]').click();
-    await page.locator('[data-testid="tab-new"]').click();
     // Any parent state update re-projects SessionTree over the injected entries.
     await page.locator('[data-testid="composer"] textarea').fill('entry probe');
     await page.locator('[data-testid="composer"] textarea').press('Enter');
@@ -289,12 +287,6 @@ try {
     await page.locator('[data-testid="right-close"]').click();
     await page.waitForTimeout(150);
     check(scope, "right-close", "right panel collapses", !(await page.locator(".wb-right").isVisible()));
-
-    // Code must be literal, never entity-escaped ---------------------------
-    const codeText = (await page.locator('[data-testid="code-block"] code').textContent()) || "";
-    check(scope, "code-literal", "code block renders __main__ verbatim", codeText.includes('if __name__ == "__main__":'), codeText.split("\n").find((line) => line.includes("__main__")) || "");
-    const bodyHTML = await page.locator("body").innerHTML();
-    check(scope, "code-no-entity", "no &#8203; or zero-width char in code", !bodyHTML.includes("&#8203;") && !codeText.includes("\u200b"));
 
     await page.screenshot({ path: join(EVID, `ui-workbuddy-${vp.width}x${vp.height}.png`), fullPage: false });
     await context.close();

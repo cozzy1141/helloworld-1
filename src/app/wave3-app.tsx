@@ -27,7 +27,6 @@ import { createToolLoop, type ToolLoop } from "../agent/toolLoop.ts";
 import { runGenerationTurn } from "../agent/turn.ts";
 import { AgentQueues } from "../agent/queues.ts";
 import { TaskStore, createMemoryTaskPersistence } from "../agent/taskStore.ts";
-import type { SessionEntry } from "../compaction/entries.ts";
 import { CronStore, createMemoryCronPersistence, type CreateScheduleInput } from "../cron/schedules.ts";
 import { createCronTicker, type CronTicker } from "../cron/wake.ts";
 import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
@@ -138,46 +137,6 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     header: { opencodeSessionId },
   });
-  manager.appendMessage({
-    role: "assistant",
-    content: [{ type: "text", text: "Wave 3 App 外壳已挂载。" }],
-    timestamp: new Date().toISOString(),
-  });
-  // Demo metadata entries so the preview shell exercises the four Pi entry
-  // kinds that previously fell back to the generic "?" node.
-  const metaDemo: SessionEntry[] = [
-    {
-      type: "thinking_level_change",
-      id: "demo-thinking-level",
-      parentId: null,
-      timestamp: new Date().toISOString(),
-      thinkingLevel: "high",
-    },
-    {
-      type: "label",
-      id: "demo-label",
-      parentId: null,
-      timestamp: new Date().toISOString(),
-      label: "wave4-entry-rendering",
-    },
-    {
-      type: "custom",
-      id: "demo-custom",
-      parentId: null,
-      timestamp: new Date().toISOString(),
-      customType: "wave4.demo",
-      data: { source: "preview shell" },
-    },
-    {
-      type: "system_checkpoint",
-      id: "demo-system-checkpoint",
-      parentId: null,
-      timestamp: new Date().toISOString(),
-      message: { role: "system", content: "Wave 4 演示系统提示快照" },
-      meta: { checkpoint: true },
-    },
-  ];
-  for (const entry of metaDemo) manager.append(entry);
 
   const queues = new AgentQueues<AgentMessage>();
   const taskStore = await TaskStore.open({ persistence: createMemoryTaskPersistence() });
@@ -583,22 +542,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [rightOpen, setRightOpen] = useState(false);
   const [rightFull, setRightFull] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [activeTab, setActiveTab] = useState<"new">("new");
-  const [activeTask, setActiveTask] = useState(0);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [model, setModel] = useState("Auto");
 
-  const recentTasks = [
-    { title: "Wave 3 App shell 布局改版（聊天优先）", date: "刚刚" },
-    { title: "整理 11 种 Session entry 的渲染与回归", date: "1分钟前" },
-    { title: "MCP 服务器配置与只读工具门禁", date: "11月19日" },
-    { title: "预算 / 审批 / Terminal 工作流联调", date: "11月18日" },
-    { title: "一次很长的任务标题用来验证侧边栏截断与跑马灯滚动效果不会溢出", date: "11月17日" },
-  ];
-  const visibleTasks = recentTasks.filter((task) => task.title.toLowerCase().includes(query.trim().toLowerCase()));
+  const visibleTasks: Array<{ title: string; date: string }> = [];
 
   const messageText = (content: unknown): string => {
     if (typeof content === "string") return content;
@@ -612,7 +561,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
 
   const focusComposer = () => {
     setDrawerOpen(false);
-    setActiveTab("new");
     const field = document.querySelector<HTMLTextAreaElement>('[data-testid="composer"] textarea');
     field?.focus();
   };
@@ -671,55 +619,19 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           </button>
         </div>
 
-        <div className="wb-tabs" role="tablist" aria-label="侧边栏视图">
-          <button type="button" role="tab" className="wb-tab" data-testid="tab-new" data-active={activeTab === "new"} onClick={() => setActiveTab("new")}>新建任务</button>
-        </div>
-
-        <div className="wb-tab-panel" data-active={activeTab === "new"}>
+        <div className="wb-tab-panel">
           <button type="button" className="wb-new-task" data-testid="new-task" onClick={focusComposer}>
             <span className="wb-plus">＋</span> 新建任务
           </button>
-          <div className="wb-group-label">最近</div>
-          <ul className="wb-recent">
-            {recentTasks.map((task, index) => (
-              <li key={task.title}>
-                <button
-                  type="button"
-                  className="wb-recent-item"
-                  data-active={activeTask === index}
-                  data-testid={`recent-task-${index}`}
-                  onClick={() => setActiveTask(index)}
-                >
-                  <span className="wb-recent-title">{task.title}</span>
-                  <span className="wb-recent-date">{task.date}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-          <button type="button" className="wb-more" data-testid="recent-more">查看更多 (10)</button>
           <section className="wb-tree-section" aria-label="会话树">
             <SessionTree manager={manager} showIds />
           </section>
-        </div>
-
-
-
-        <div className="wb-sidebar-bottom">
-          <div className="wb-user-row" data-testid="user-row">
-            <span className="wb-avatar" aria-hidden="true">stick</span>
-            <span className="wb-user-name">stickland1101</span>
-            <button type="button" className="wb-icon-btn" aria-label="消息中心">🔔<span className="wb-bell-badge">1</span></button>
-          </div>
         </div>
       </aside>
 
       <main className="wb-main">
         <div className="wb-center">
           <header className="wb-chat-header">
-            <div className="wb-chat-heading">
-              <h1 className="wb-chat-title">one-agent · Wave 3 App shell</h1>
-              <span data-testid="wave3-banner" className="wb-banner">首页已切换至新 bundle</span>
-            </div>
             <div className="wb-chat-actions">
               <button type="button" className="wb-icon-btn wb-mobile-menu" data-testid="mobile-hamburger" aria-label="打开侧边栏" onClick={() => setDrawerOpen(true)}>☰</button>
               <button type="button" className="wb-icon-btn" data-testid="chat-search" aria-label="对话内搜索" onClick={() => setSearchOpen(true)}>⌕</button>
@@ -746,14 +658,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                 </div>
               );
             })}
-
-            <section className="wb-code-card" data-testid="code-block">
-              <header className="wb-code-head">
-                <span className="wb-code-lang">python</span>
-                <button type="button" className="wb-text-btn">复制</button>
-              </header>
-              <pre className="wb-code"><code>{PYTHON_DEMO}</code></pre>
-            </section>
           </div>
         </div>
 
@@ -764,18 +668,9 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               isRunning={false}
               onSend={onSend}
               storageKey={false}
-              placeholder="今天帮你做些什么？@ 添加上下文"
+              placeholder="今天帮你做些什么？"
             />
             <div className="wb-composer-tools">
-              <div className="wb-plus-wrap">
-                <button type="button" className="wb-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}>＋</button>
-                {plusOpen ? (
-                  <div className="wb-popover wb-plus-menu" data-testid="composer-plus-menu">
-                    <span>添加文件</span><span>模式</span>
-                  </div>
-                ) : null}
-              </div>
-              <span className="wb-composer-hint">@ 添加上下文</span>
               <div className="wb-model-wrap">
                 <button type="button" className="wb-model-btn" data-testid="model-selector" aria-label="模型选择器" onClick={() => setModelOpen((value) => !value)}>{model} ⌄</button>
                 {modelOpen ? (
@@ -790,7 +685,6 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               </div>
             </div>
           </div>
-          <div className="wb-ai-note">内容由 AI 生成，请核实重要信息</div>
         </div>
       </main>
 
@@ -1008,24 +902,6 @@ export async function mountWave3App(root: HTMLElement, options: Wave3AppOptions 
 }
 
 /**
- * Demo source rendered as literal text. It is passed to <code> as a React text
- * child — never through innerHTML — so characters such as `__main__` survive
- * byte-for-byte (no zero-width/entity escaping like the WorkBuddy artifact).
- */
-const PYTHON_DEMO = `from typing import List
-
-def fib(n: int) -> List[int]:
-    out = [1, 1]
-    for _ in range(2, n):
-        out.append(out[-1] + out[-2])
-    return out[:n]
-
-if __name__ == "__main__":
-    values = fib(10)
-    print("前 10 个斐波那契数：", values)
-    print("求和：", sum(values))`;
-
-/**
  * WorkBuddy-style presentation layer. Scoped to .wb-app so the inherited
  * Wave 1/2 components keep their own inline styles; `!important` is used only
  * where an inline style on a child must give way to the new visual language.
@@ -1062,9 +938,7 @@ const WORKBUDDY_CSS = `
 }
 .wb-app[data-sidebar-collapsed="true"] .wb-sidebar { flex-basis: 64px; width: 64px; padding-left: 10px; padding-right: 10px; }
 .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-brand-name,
-.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab,
-.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab-panel,
-.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-sidebar-bottom { display: none; }
+.wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab-panel { display: none; }
 .wb-brand-row { display: flex; align-items: center; gap: 8px; min-height: 32px; }
 .wb-logo {
   display: inline-flex; align-items: center; justify-content: center;
@@ -1081,22 +955,8 @@ const WORKBUDDY_CSS = `
 }
 .wb-icon-btn:hover { background: #ECECE8; }
 .wb-hamburger, .wb-mobile-menu { display: none; }
-.wb-bell-badge {
-  position: absolute; top: 2px; right: 2px;
-  min-width: 14px; height: 14px; border-radius: 7px;
-  background: #E5484D; color: #fff; font-size: 10px; line-height: 14px; text-align: center;
-}
-.wb-user-row .wb-icon-btn { position: relative; }
 
-.wb-tabs { display: flex; gap: 2px; border-bottom: 1px solid #E6E6E2; }
-.wb-tab {
-  flex: 1; padding: 8px 2px 10px; border: 0; background: transparent;
-  color: #6B7280; font-size: 12px; white-space: nowrap;
-  border-bottom: 2px solid transparent; border-radius: 0;
-}
-.wb-tab[data-active="true"] { color: #0E9F8E; font-weight: 700; border-bottom-color: #0E9F8E; }
 .wb-tab-panel { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; flex: 1; }
-.wb-tab-panel[data-active="false"] { display: none; }
 .wb-new-task {
   display: flex; align-items: center; justify-content: center; gap: 6px;
   width: 100%; padding: 9px 12px; border-radius: 12px;
@@ -1104,44 +964,11 @@ const WORKBUDDY_CSS = `
   font-weight: 600; box-shadow: 0 1px 3px rgba(15,23,42,.04);
 }
 .wb-plus { font-size: 17px; line-height: 1; }
-.wb-group-label { margin-top: 8px; color: #8A8F98; font-size: 12px; letter-spacing: .4px; }
-.wb-recent { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-.wb-recent-item {
-  display: flex; align-items: center; gap: 8px;
-  width: 100%; padding: 8px 10px; border: 0; border-radius: 10px;
-  background: transparent; text-align: left;
-}
-.wb-recent-item:hover { background: #EFEFEC; }
-.wb-recent-item[data-active="true"] { background: #EAEAE6; }
-.wb-recent-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
-.wb-recent-item[data-active="true"] .wb-recent-title { animation: wb-marquee 14s linear infinite; }
-@keyframes wb-marquee { 0%, 28% { transform: translateX(0); } 78%, 100% { transform: translateX(-38%); } }
-.wb-recent-date { flex: none; color: #9A9EA6; font-size: 11px; }
-.wb-more { align-self: flex-start; border: 0; background: transparent; color: #0E9F8E; font-size: 12px; padding: 4px 2px; }
 .wb-tree-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid #E6E6E2; max-height: 34vh; overflow: auto; }
-.wb-library-table { width: 100%; border-collapse: collapse; font-size: 11px; color: #4B5563; }
-.wb-library-table th { text-align: left; color: #9A9EA6; font-weight: 500; padding: 6px 2px; }
-.wb-library-table td { border-top: 1px solid #E6E6E2; padding: 7px 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 64px; }
-.wb-storage { margin-top: 12px; color: #8A8F98; font-size: 11px; }
-.wb-storage-bar { display: block; height: 4px; margin-top: 6px; border-radius: 2px; background: #E6E6E2; }
-.wb-storage-bar span { display: block; width: 4%; height: 100%; border-radius: 2px; background: #0E9F8E; }
-.wb-expert-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
-.wb-expert-card { display: grid; grid-template-columns: 34px 1fr; gap: 2px 8px; padding: 10px; border: 1px solid #E6E6E2; border-radius: 12px; background: #fff; font-size: 12px; }
-.wb-expert-avatar { grid-row: span 3; display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 9px; background: #E6F6F3; color: #0E9F8E; font-weight: 700; }
-.wb-expert-desc, .wb-expert-tags { color: #8A8F98; }
-.wb-sidebar-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
-.wb-invite { display: flex; flex-direction: column; gap: 4px; padding: 12px; border: 1px solid #E6E6E2; border-radius: 14px; background: #fff; box-shadow: 0 2px 8px rgba(15,23,42,.04); font-size: 12px; }
-.wb-invite em { color: #0E9F8E; font-style: normal; font-weight: 700; }
-.wb-user-row { display: flex; align-items: center; gap: 8px; padding: 4px 2px; }
-.wb-avatar { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: #DDEAE7; color: #0E6E62; font-size: 10px; font-weight: 700; }
-.wb-user-name { flex: 1; font-size: 13px; }
 
 .wb-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
 .wb-center { flex: 1; width: 100%; max-width: 935px; margin: 0 auto; padding: 28px 32px 232px; }
-.wb-chat-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 28px; }
-.wb-chat-heading { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.wb-chat-title { font-size: 20px; font-weight: 700; letter-spacing: -.2px; }
-.wb-banner { color: #0E9F8E; background: #E9F7F4; border: 1px solid #CBEAE3; border-radius: 999px; padding: 2px 10px; font-size: 11px; align-self: flex-start; }
+.wb-chat-header { display: flex; align-items: flex-start; justify-content: flex-end; gap: 16px; margin-bottom: 28px; }
 .wb-chat-actions { display: flex; gap: 4px; flex: none; }
 .wb-messages { display: flex; flex-direction: column; }
 .wb-turn { max-width: 100%; }
@@ -1153,10 +980,6 @@ const WORKBUDDY_CSS = `
 .wb-assistant-body { white-space: pre-wrap; overflow-wrap: anywhere; color: #2B3038; }
 .wb-text-btn { border: 0; background: transparent; color: #6B7280; font-size: 12px; padding: 2px 4px; border-radius: 6px; }
 .wb-text-btn:hover { color: #0E9F8E; background: #F0F7F5; }
-.wb-code-card { border: 1px solid #ECECEF; border-radius: 12px; background: #F7F7F8; overflow: hidden; margin-top: 8px; }
-.wb-code-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; border-bottom: 1px solid #ECECEF; }
-.wb-code-lang { color: #6B7280; font-size: 11px; }
-.wb-code { margin: 0; padding: 12px 14px; overflow: auto; font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #27303C; tab-size: 4; }
 
 .wb-composer-dock {
   position: sticky; bottom: 0; z-index: 15;
@@ -1180,15 +1003,9 @@ const WORKBUDDY_CSS = `
 }
 .wb-composer-shell [data-testid="composer"] button:disabled { opacity: .45; cursor: not-allowed; }
 .wb-composer-tools { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 4px 2px; }
-.wb-round-tool { width: 32px; height: 32px; border-radius: 50%; border: 1px solid #E5E7EB; background: #fff; font-size: 18px; line-height: 1; }
-.wb-composer-hint { flex: 1; color: #9A9EA6; font-size: 12px; }
 .wb-model-btn { border: 1px solid #E5E7EB; border-radius: 999px; background: #fff; padding: 4px 10px; font-size: 12px; color: #374151; }
-.wb-ai-note { color: #A1A5AC; font-size: 11px; text-align: center; }
-.wb-plus-wrap, .wb-model-wrap { position: relative; }
+.wb-model-wrap { position: relative; }
 .wb-popover { position: absolute; bottom: calc(100% + 8px); z-index: 25; border: 1px solid #E5E7EB; border-radius: 12px; background: #fff; box-shadow: 0 10px 30px rgba(15,23,42,.1); }
-.wb-plus-menu { left: 0; display: flex; flex-direction: column; min-width: 132px; padding: 6px; font-size: 13px; }
-.wb-plus-menu span { padding: 6px 8px; border-radius: 8px; }
-.wb-plus-menu span:hover { background: #F3F7F5; }
 .wb-model-menu { right: 0; display: flex; flex-direction: column; width: 220px; max-height: 260px; overflow: auto; padding: 6px; }
 .wb-model-menu button { display: flex; justify-content: space-between; gap: 8px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; font-size: 13px; text-align: left; }
 .wb-model-menu button:hover { background: #F3F7F5; }
@@ -1239,15 +1056,12 @@ const WORKBUDDY_CSS = `
   .wb-app[data-drawer-open="true"] .wb-sidebar { transform: translateX(0); }
   .wb-app[data-sidebar-collapsed="true"] .wb-sidebar { width: min(84vw, 320px); padding-left: 14px; padding-right: 14px; }
   .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-brand-name,
-  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab,
-  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab-panel,
-  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-sidebar-bottom { display: revert; }
+  .wb-app[data-sidebar-collapsed="true"] .wb-sidebar .wb-tab-panel { display: revert; }
   .wb-hamburger, .wb-mobile-menu { display: inline-flex; }
   .wb-collapse-btn { display: none; }
   .wb-app[data-drawer-open="true"] .wb-backdrop { display: block; position: fixed; inset: 0; z-index: 55; border: 0; background: rgba(17,24,39,.34); }
   .wb-main { width: 100%; }
   .wb-center { padding: 18px 16px 224px; }
-  .wb-chat-title { font-size: 18px; }
   .wb-chat-header { margin-bottom: 20px; }
   .wb-composer-dock { padding: 10px 12px 14px; }
   .wb-composer-shell { width: 100%; }
