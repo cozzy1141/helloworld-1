@@ -65,6 +65,22 @@ export interface McpProxyEnv {
   MCP_PROXY_ORIGIN?: string;
   /** Upstream timeout in ms; defaults to 30000 (MCP tools can be slow). */
   MCP_PROXY_TIMEOUT_MS?: string;
+  /**
+   * Long-term gateway secret (Worker secret, or entered by the operator at
+   * runtime). Model B: the browser holds this credential and presents it as
+   * `Authorization: Bearer <token>`; the Worker validates it before attaching
+   * the configured upstream `headers`. Unset ⇒ fail-open (`open`), i.e. the
+   * gateway keeps today's behaviour instead of blocking the main flow.
+   */
+  MCP_GATEWAY_TOKEN?: string;
+  /**
+   * `open` (default, owner decision 2026-12-01) ⇒ a missing/invalid browser
+   * token degrades the call (configured credentials are NOT attached) instead
+   * of blocking it. `closed` ⇒ 401 `MCP_AUTH_REQUIRED` (1528 fail-closed).
+   */
+  MCP_AUTH_MODE?: string;
+  /** TTL for minted browser tokens in seconds; default 300, clamped 30..3600. */
+  MCP_AUTH_TOKEN_TTL_S?: string;
 }
 
 export interface McpProxyDeps {
@@ -89,6 +105,8 @@ export interface McpLogEntry {
   /** JSON-RPC method parsed from the request body when available. */
   rpcMethod?: string;
   code?: string;
+  /** Auth outcome for credential-bearing entries: open | ok | degraded | denied. */
+  auth?: string;
 }
 
 export const MCP_ROUTE = "/api/mcp";
@@ -146,11 +164,169 @@ function cors(env: McpProxyEnv): Record<string, string> {
     "access-control-allow-origin": env.MCP_PROXY_ORIGIN || "*",
     "access-control-allow-methods": "POST, GET, DELETE, OPTIONS",
     "access-control-allow-headers":
-      "content-type, accept, mcp-session-id, mcp-protocol-version, last-event-id, x-oa-session, x-trace-id",
-    "access-control-expose-headers": "mcp-session-id, mcp-protocol-version, x-oa-mcp, x-oa-mcp-server",
+      "content-type, accept, authorization, mcp-session-id, mcp-protocol-version, last-event-id, x-oa-session, x-trace-id",
+    "access-control-expose-headers":
+      "mcp-session-id, mcp-protocol-version, x-oa-mcp, x-oa-mcp-server, x-oa-mcp-auth, www-authenticate",
     "access-control-max-age": "86400",
     vary: "origin",
   };
+}
+
+/** Constant-time string compare (mirrors `src/log-api.js:timingSafeEqual`). */
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/** `Authorization: Bearer <token>` (RFC 7235: scheme is case-insensitive). Empty when absent. */
+function bearerToken(request: Request): string {
+  const raw = (request.headers.get("authorization") ?? "").trim();
+  const match = /^Bearer[ \t]+(.+)$/i.exec(raw);
+  return match ? match[1].trim() : "";
+}
+
+/** Model B token format: `oa1.<b64url(claims)>.<b64url(hmac-sha256)>`. */
+const MCP_TOKEN_PREFIX = "oa1";
+const MCP_TOKEN_SCOPE = "mcp:call";
+const DEFAULT_TOKEN_TTL_S = 300;
+const MIN_TOKEN_TTL_S = 30;
+const MAX_TOKEN_TTL_S = 3600;
+
+export interface McpTokenClaims {
+  /** Unix seconds. */
+  exp: number;
+  scope: string[];
+  /** Optional server-id binding; absent ⇒ any allowlisted server. */
+  srv?: string[];
+}
+
+export type McpAuthState = "open" | "ok" | "degraded" | "denied";
+
+export interface McpAuthDecision {
+  state: McpAuthState;
+  /** Machine-readable reason, logged (never returned to the caller). */
+  reason: string;
+}
+
+function toB64url(bytes: Uint8Array): string {
+  let bin = "";
+  for (const byte of bytes) bin += String.fromCharCode(byte);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromB64url(text: string): Uint8Array | undefined {
+  if (!/^[A-Za-z0-9_-]+$/.test(text)) return undefined;
+  try {
+    const bin = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
+async function hmacSha256(secret: string, data: string): Promise<Uint8Array | undefined> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return undefined;
+  try {
+    const key = await subtle.importKey(
+      "raw",
+      new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    return new Uint8Array(await subtle.sign("HMAC", key, new TextEncoder().encode(data)));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Mint a short-lived, least-privilege browser token (model B). The caller must
+ * already hold the long-term secret; this only narrows it in time and scope.
+ */
+export async function mintMcpToken(
+  secret: string,
+  options: { now: number; ttlS?: number; servers?: string[] },
+): Promise<{ token: string; exp: number; ttlS: number; scope: string[] } | undefined> {
+  const ttlS = clampInt(
+    String(options.ttlS ?? DEFAULT_TOKEN_TTL_S),
+    DEFAULT_TOKEN_TTL_S,
+    MIN_TOKEN_TTL_S,
+    MAX_TOKEN_TTL_S,
+  );
+  const exp = Math.floor(options.now / 1000) + ttlS;
+  const servers = (options.servers ?? []).map((id) => cleanServerId(id)).filter(Boolean);
+  const claims: McpTokenClaims = { exp, scope: [MCP_TOKEN_SCOPE], ...(servers.length ? { srv: servers } : {}) };
+  const body = toB64url(new TextEncoder().encode(JSON.stringify(claims)));
+  const signature = await hmacSha256(secret, `${MCP_TOKEN_PREFIX}.${body}`);
+  if (!signature) return undefined;
+  return { token: `${MCP_TOKEN_PREFIX}.${body}.${toB64url(signature)}`, exp, ttlS, scope: claims.scope };
+}
+
+/** Verify a model-B browser token (expiry, scope, optional server binding). */
+export async function verifyMcpToken(
+  token: string,
+  secret: string,
+  nowMs: number,
+  serverId?: string,
+): Promise<{ ok: boolean; reason: string; claims?: McpTokenClaims }> {
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== MCP_TOKEN_PREFIX) return { ok: false, reason: "token_format" };
+  const [, body, signature] = parts;
+  const expected = await hmacSha256(secret, `${MCP_TOKEN_PREFIX}.${body}`);
+  if (!expected) return { ok: false, reason: "crypto_unavailable" };
+  if (!timingSafeEqual(signature, toB64url(expected))) return { ok: false, reason: "token_signature" };
+  const bytes = fromB64url(body);
+  if (!bytes) return { ok: false, reason: "token_payload" };
+  let claims: McpTokenClaims;
+  try {
+    claims = JSON.parse(new TextDecoder().decode(bytes)) as McpTokenClaims;
+  } catch {
+    return { ok: false, reason: "token_payload" };
+  }
+  if (typeof claims?.exp !== "number" || claims.exp * 1000 <= nowMs) return { ok: false, reason: "token_expired" };
+  if (!Array.isArray(claims.scope) || !claims.scope.includes(MCP_TOKEN_SCOPE)) {
+    return { ok: false, reason: "token_scope" };
+  }
+  if (claims.srv && serverId && !claims.srv.includes(serverId)) return { ok: false, reason: "token_server" };
+  return { ok: true, reason: "token", claims };
+}
+
+/**
+ * Model B + fail-open gate decision for a credential-bearing entry.
+ *
+ * - secret unset ⇒ `open` (fail-open: keep today's behaviour, never block);
+ * - valid static or signed token ⇒ `ok`;
+ * - otherwise ⇒ `degraded` in `open` mode (call proceeds WITHOUT the configured
+ *   upstream credentials) or `denied` in `closed` mode (401, 1528 semantics).
+ */
+async function resolveMcpAuth(
+  request: Request,
+  env: McpProxyEnv,
+  nowMs: number,
+  serverId: string,
+): Promise<McpAuthDecision> {
+  const secret = env.MCP_GATEWAY_TOKEN?.trim() ?? "";
+  const mode = (env.MCP_AUTH_MODE ?? "open").trim().toLowerCase();
+  const closed = mode === "closed";
+  if (!secret) {
+    return closed
+      ? { state: "denied", reason: "gateway_token_unconfigured" }
+      : { state: "open", reason: "gateway_token_unconfigured" };
+  }
+  const token = bearerToken(request);
+  if (!token) return closed ? { state: "denied", reason: "token_missing" } : { state: "degraded", reason: "token_missing" };
+  if (timingSafeEqual(token, secret)) return { state: "ok", reason: "token_static" };
+  const verified = await verifyMcpToken(token, secret, nowMs, serverId);
+  if (verified.ok) return { state: "ok", reason: verified.reason };
+  return closed
+    ? { state: "denied", reason: verified.reason }
+    : { state: "degraded", reason: verified.reason };
 }
 
 function safeDecode(value: string): string {
@@ -259,7 +435,7 @@ function validateTarget(entry: McpServerEntry, allowInsecure: boolean): URL {
   return url;
 }
 
-function buildUpstreamHeaders(request: Request, entry: McpServerEntry): Headers {
+function buildUpstreamHeaders(request: Request, entry: McpServerEntry, includeConfigured = true): Headers {
   const headers = new Headers();
   for (const name of FORWARD_REQUEST_HEADERS) {
     const value = request.headers.get(name);
@@ -268,7 +444,7 @@ function buildUpstreamHeaders(request: Request, entry: McpServerEntry): Headers 
   // Identity avoids a decompression bomb bypassing the byte cap.
   headers.set("accept-encoding", "identity");
   headers.set("user-agent", "one-agent-mcp-gateway/1");
-  if (entry.headers) {
+  if (entry.headers && includeConfigured) {
     for (const [key, value] of Object.entries(entry.headers)) headers.set(key, value);
   }
   return headers;
@@ -311,6 +487,7 @@ function logToD1(env: McpProxyEnv, entry: McpLogEntry): void {
           bytes: entry.bytes,
           ...(entry.rpcMethod ? { rpcMethod: entry.rpcMethod } : {}),
           ...(entry.code ? { code: entry.code } : {}),
+          ...(entry.auth ? { auth: entry.auth } : {}),
         }),
         "worker",
       );
@@ -347,6 +524,58 @@ export async function handleMcpProxy(
 
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders });
+  }
+
+  // Model B: the browser exchanges its long-term credential for a short-lived,
+  // least-privilege token (5 min, scope `mcp:call`, optional server binding).
+  if (new URL(request.url).pathname === `${MCP_ROUTE}/_token`) {
+    if (request.method.toUpperCase() !== "POST") {
+      return json({ code: "METHOD_NOT_ALLOWED", error: "令牌签发只允许 POST" }, 405, corsHeaders);
+    }
+    const mintSecret = env.MCP_GATEWAY_TOKEN?.trim() ?? "";
+    const mintMode = (env.MCP_AUTH_MODE ?? "open").trim().toLowerCase();
+    if (!mintSecret) {
+      if (mintMode === "closed") {
+        return json(
+          { code: "MCP_AUTH_REQUIRED", error: "网关未配置 MCP_GATEWAY_TOKEN" },
+          401,
+          { ...corsHeaders, "www-authenticate": 'Bearer realm="mcp-gateway"' },
+        );
+      }
+      // Fail-open: no secret ⇒ nothing to mint, calls are already let through.
+      return json({ auth: "open", token: null, expires_in: 0, scope: [MCP_TOKEN_SCOPE] }, 200, corsHeaders);
+    }
+    const presented = bearerToken(request);
+    if (!presented || !timingSafeEqual(presented, mintSecret)) {
+      return json(
+        { code: "MCP_AUTH_REQUIRED", error: "签发短时令牌需要长期网关凭据" },
+        401,
+        { ...corsHeaders, "www-authenticate": 'Bearer realm="mcp-gateway"' },
+      );
+    }
+    const rawBody = await request.text().catch(() => "");
+    let boundServers: string[] = [];
+    try {
+      const parsed = rawBody ? (JSON.parse(rawBody) as { srv?: unknown }) : undefined;
+      if (Array.isArray(parsed?.srv)) {
+        boundServers = parsed.srv.filter((id): id is string => typeof id === "string");
+      }
+    } catch {
+      boundServers = [];
+    }
+    const minted = await mintMcpToken(mintSecret, {
+      now: started,
+      ttlS: clampInt(env.MCP_AUTH_TOKEN_TTL_S, DEFAULT_TOKEN_TTL_S, MIN_TOKEN_TTL_S, MAX_TOKEN_TTL_S),
+      servers: boundServers,
+    });
+    if (!minted) {
+      return json({ code: "MCP_AUTH_UNAVAILABLE", error: "当前运行时无法完成 HMAC 签发" }, 503, corsHeaders);
+    }
+    return json(
+      { auth: "token", token: minted.token, expires_in: minted.ttlS, exp: minted.exp, scope: minted.scope },
+      200,
+      corsHeaders,
+    );
   }
 
   const { servers, origin } = await loadMcpServers({ kv: env.MCP_SERVERS_KV, env: env.MCP_SERVERS });
@@ -391,6 +620,35 @@ export async function handleMcpProxy(
     deps.log?.(log);
     logToD1(env, log);
     return response;
+  }
+
+  let authState: McpAuthState | "none" = "none";
+  if (entry.headers) {
+    const decision = await resolveMcpAuth(request, env, started, serverId);
+    authState = decision.state;
+    if (decision.state === "denied") {
+      // Fail-closed path, opt-in via MCP_AUTH_MODE=closed (1528 semantics).
+      const response = json(
+        { code: "MCP_AUTH_REQUIRED", error: "该 MCP server 需要网关凭据" },
+        401,
+        { ...corsHeaders, "www-authenticate": 'Bearer realm="mcp-gateway"', "x-oa-mcp-auth": "denied" },
+      );
+      const log: McpLogEntry = {
+        ts: started,
+        traceId,
+        sessionKey: session,
+        server: serverId,
+        method,
+        status: 401,
+        durMs: (deps.now ?? Date.now)() - started,
+        bytes: 0,
+        code: "MCP_AUTH_REQUIRED",
+        auth: "denied",
+      };
+      deps.log?.(log);
+      logToD1(env, log);
+      return response;
+    }
   }
 
   let target: URL;
@@ -446,7 +704,7 @@ export async function handleMcpProxy(
   try {
     const upstream = await (deps.fetchImpl ?? fetch)(target.toString(), {
       method,
-      headers: buildUpstreamHeaders(request, entry),
+      headers: buildUpstreamHeaders(request, entry, authState !== "degraded"),
       ...(method === "POST" ? { body: bodyBytes as unknown as BodyInit } : {}),
       redirect: "manual",
       signal: controller.signal,
@@ -466,6 +724,7 @@ export async function handleMcpProxy(
     }
     headers.set("x-oa-mcp", "worker");
     headers.set("x-oa-mcp-server", serverId);
+    if (authState !== "none") headers.set("x-oa-mcp-auth", authState);
 
     const log: McpLogEntry = {
       ts: started,
@@ -477,6 +736,7 @@ export async function handleMcpProxy(
       durMs: (deps.now ?? Date.now)() - started,
       bytes: outBytes.byteLength,
       ...(rpcMethod ? { rpcMethod } : {}),
+      ...(authState !== "none" ? { auth: authState } : {}),
     };
     deps.log?.(log);
     logToD1(env, log);
