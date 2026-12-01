@@ -605,10 +605,11 @@ class PoolPlanTest(unittest.TestCase):
 
     def test_scale_out_from_empty_pool_uses_active_load(self):
         # 池为空时看当前 active 的负载，否则 pool 永远无法从 0 扩起来。
+        # min_serving=1：本用例只测负载触发，不测常驻容量下限。
         p = rot.plan(
             NOW,
-            cfg_pool(),
-            [acc("a", "colab-a"), acc("b", "colab-b")],
+            cfg_pool(pool={"min_serving": 1}),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
             [self._active()],
             backend_load={
                 "colab-a": load_entry(load1=5, cpu=1, sessions=3, max_sessions=8, hot_ticks=3)
@@ -635,8 +636,8 @@ class PoolPlanTest(unittest.TestCase):
     def test_scale_out_on_rejected_new_sessions(self):
         p = rot.plan(
             NOW,
-            cfg_pool(),
-            [acc("a", "colab-a"), acc("b", "colab-b")],
+            cfg_pool(pool={"min_serving": 1}),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
             [self._active()],
             backend_load={"colab-a": load_entry(load1=1, cpu=1, reject_ticks=2)},
         )
@@ -653,8 +654,14 @@ class PoolPlanTest(unittest.TestCase):
         ]
         p = rot.plan(
             NOW,
-            cfg_pool(),
-            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c"), acc("d", "colab-d")],
+            cfg_pool(pool={"min_serving": 1}),
+            [
+                acc("a", "colab-a"),
+                acc("b", "colab-b"),
+                acc("c", "colab-c"),
+                acc("d", "colab-d"),
+                acc("e", "colab-e"),
+            ],
             leases,
             backend_load={
                 "colab-b": load_entry(load1=9, cpu=1, hot_ticks=5),
@@ -690,8 +697,14 @@ class PoolPlanTest(unittest.TestCase):
         ]
         p = rot.plan(
             NOW,
-            cfg_pool(pool={"scale_out_load_per_cpu": 7.5}),
-            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c"), acc("d", "colab-d")],
+            cfg_pool(pool={"scale_out_load_per_cpu": 7.5, "min_serving": 1}),
+            [
+                acc("a", "colab-a"),
+                acc("b", "colab-b"),
+                acc("c", "colab-c"),
+                acc("d", "colab-d"),
+                acc("e", "colab-e"),
+            ],
             leases,
             backend_load={
                 "colab-b": load_entry(load1=1, cpu=1, reject_ticks=2, hot_ticks=0),
@@ -720,15 +733,16 @@ class PoolPlanTest(unittest.TestCase):
         leases = [self._active(), pool_lease("L2", "b", "colab-b", status=rot.STARTING)]
         p = rot.plan(
             NOW,
-            cfg_pool(),
-            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            cfg_pool(pool={"min_serving": 1}),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
             leases,
             backend_load={"colab-b": load_entry(load1=9, cpu=1, hot_ticks=9)},
         )
         self.assertEqual(p.actions, [])
 
     def test_scale_out_not_capped_by_fixed_pool_size(self):
-        # 没有固定 max_pool：已有 2 个成员（旧口径的上限）仍可继续扩到第 3 个。
+        # 没有固定 max_pool：上限是账号数 N-1（N=5 → 4 条服务租约），
+        # 已有 2 个成员（旧口径的上限）仍可继续扩到第 3 个。
         leases = [
             self._active(),
             pool_lease("L2", "b", "colab-b"),
@@ -736,8 +750,14 @@ class PoolPlanTest(unittest.TestCase):
         ]
         p = rot.plan(
             NOW,
-            cfg_pool(),
-            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c"), acc("d", "colab-d")],
+            cfg_pool(pool={"min_serving": 1}),
+            [
+                acc("a", "colab-a"),
+                acc("b", "colab-b"),
+                acc("c", "colab-c"),
+                acc("d", "colab-d"),
+                acc("e", "colab-e"),
+            ],
             leases,
             backend_load={
                 "colab-b": load_entry(load1=9, cpu=1, hot_ticks=9),
@@ -770,10 +790,11 @@ class PoolPlanTest(unittest.TestCase):
 
     def test_scale_out_budget_exhausted_no_create(self):
         exhausted = acc("b", "colab-b", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget())
+        exhausted_c = acc("c", "colab-c", usage=rot.Usage(hours_24h=3.5), budget=rot.Budget())
         p = rot.plan(
             NOW,
-            cfg_pool(),
-            [acc("a", "colab-a"), exhausted],
+            cfg_pool(pool={"min_serving": 1}),
+            [acc("a", "colab-a"), exhausted, exhausted_c],
             [self._active()],
             backend_load={"colab-a": load_entry(load1=9, cpu=1, hot_ticks=9)},
         )
@@ -1202,3 +1223,255 @@ class UsageLedgerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MinServingPlanTest(unittest.TestCase):
+    """常驻双租约：min_serving 下限、常驻 warm、死亡同轮补位、缩容下限。"""
+
+    def _accounts(self, n: int) -> list[rot.AccountView]:
+        return [
+            acc(f"acct{i}", f"colab-{chr(ord('a') + i)}", budget=generous())
+            for i in range(n)
+        ]
+
+    def test_derive_min_serving_by_account_count(self):
+        self.assertEqual(rot.derive_min_serving(0), 0)
+        self.assertEqual(rot.derive_min_serving(1), 1)
+        # N<=3 → 2，但上限 N-1：2 个账号只能跑 1 条（留 1 个做轮换/故障储备）。
+        self.assertEqual(rot.derive_min_serving(2), 1)
+        self.assertEqual(rot.derive_min_serving(3), 2)
+        # N>=4 → ceil(N/2)，上限 N-1。
+        self.assertEqual(rot.derive_min_serving(4), 2)
+        self.assertEqual(rot.derive_min_serving(5), 3)
+        self.assertEqual(rot.derive_min_serving(6), 3)
+        self.assertEqual(rot.derive_min_serving(7), 4)
+        self.assertEqual(rot.derive_min_serving(10), 5)
+
+    def test_max_serving_leaves_one_account_reserve(self):
+        self.assertEqual(rot.max_serving(6), 5)
+        self.assertEqual(rot.max_serving(2), 1)
+        self.assertEqual(rot.max_serving(0), 0)
+
+    def test_explicit_min_serving_override_is_capped(self):
+        cfg6 = cfg(pool=rot.PoolConfig(min_serving=5))
+        self.assertEqual(rot.effective_min_serving(cfg6, 6), 5)
+        cfg2 = cfg(pool=rot.PoolConfig(min_serving=5))
+        self.assertEqual(rot.effective_min_serving(cfg2, 2), 1)
+        self.assertEqual(rot.effective_min_serving(cfg(), 6), 3)
+
+    def test_min_serving_creates_resident_warm(self):
+        # 6 个账号 → floor=3：只有一条健康 active 时立刻建 warm（不看负载/lead）。
+        p = rot.plan(
+            NOW,
+            cfg(),
+            self._accounts(6),
+            [lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR)],
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].role, rot.ROLE_WARM)
+        self.assertEqual(creates[0].account, "acct1")
+        self.assertIn("resident warm", p.reason)
+
+    def test_min_serving_tops_up_pool_when_warm_ready(self):
+        # active + READY warm = 2 < floor 3 → 同一 tick 建 pool 补到下限。
+        p = rot.plan(
+            NOW,
+            cfg(pool=rot.PoolConfig(enabled=True)),
+            self._accounts(6),
+            [
+                lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+                lease("L2", "acct1", "colab-b", role=rot.ROLE_WARM),
+            ],
+            backend_load={},
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual((creates[0].role, creates[0].account), (rot.ROLE_POOL, "acct2"))
+        self.assertEqual(p.reason, "warm ready, active healthy + min_serving top-up")
+
+    def test_min_serving_respects_service_cap(self):
+        # 上限 N-1=3：active+warm+pool 已经 3 条，不再补。
+        p = rot.plan(
+            NOW,
+            cfg(pool=rot.PoolConfig(enabled=True)),
+            self._accounts(4),
+            [
+                lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+                lease("L2", "acct1", "colab-b", role=rot.ROLE_WARM),
+                lease("L3", "acct2", "colab-c", role=rot.ROLE_POOL, expires_at=NOW + 36000),
+            ],
+            backend_load={},
+        )
+        self.assertEqual([a for a in p.actions if isinstance(a, rot.CreateLease)], [])
+
+    def test_min_serving_without_account_alerts(self):
+        # 剩下的账号刚死过（本轮不重选）：下限不足只能告警，不能凭空建租约。
+        leased = [
+            lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+            lease("L2", "acct1", "colab-b", role=rot.ROLE_POOL, status=rot.LOST),
+            lease("L3", "acct2", "colab-c", role=rot.ROLE_POOL, status=rot.LOST),
+        ]
+        p = rot.plan(NOW, cfg(pool=rot.PoolConfig(enabled=True)), self._accounts(3), leased)
+        kinds = [(type(a).__name__, getattr(a, "kind", "")) for a in p.actions]
+        self.assertIn(("Alert", "min_serving_unmet"), kinds)
+
+    def test_scale_in_never_breaks_min_serving(self):
+        # 显式 floor=3：active+warm+pool=3 条低负载也不许缩（缩完只剩 2 条）。
+        p = rot.plan(
+            NOW,
+            cfg(pool=rot.PoolConfig(enabled=True, min_serving=3, scale_in_minutes=10)),
+            self._accounts(4),
+            [
+                lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+                lease("L2", "acct1", "colab-b", role=rot.ROLE_WARM),
+                pool_lease("L3", "acct2", "colab-c"),
+            ],
+            backend_load={
+                name: load_entry(
+                    load1=0.1,
+                    cpu=4,
+                    sessions=0,
+                    max_sessions=8,
+                    low_since=NOW - 3600,
+                    connections=0,
+                )
+                for name in ("colab-a", "colab-b", "colab-c")
+            },
+        )
+        self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+        self.assertNotEqual(p.reason, "pool scale in")
+
+    def test_scale_in_allowed_down_to_min_serving(self):
+        # floor=2、serving=3：缩一台到 2 正好是下限，允许。
+        p = rot.plan(
+            NOW,
+            cfg(pool=rot.PoolConfig(enabled=True, min_serving=2, scale_in_minutes=10)),
+            self._accounts(4),
+            [
+                lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+                lease("L2", "acct1", "colab-b", role=rot.ROLE_WARM),
+                pool_lease("L3", "acct2", "colab-c"),
+            ],
+            backend_load={
+                name: load_entry(
+                    load1=0.1,
+                    cpu=4,
+                    sessions=0,
+                    max_sessions=8,
+                    low_since=NOW - 3600,
+                    connections=0,
+                )
+                for name in ("colab-a", "colab-b", "colab-c")
+            },
+        )
+        self.assertTrue(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+
+    def test_warm_ready_active_healthy_beyond_lead_does_not_drain(self):
+        # 关键正确性：常驻 warm READY + active 健康 + remaining > lead_s → 不 draining。
+        p = rot.plan(
+            NOW,
+            cfg(lead_s=3600),
+            self._accounts(6),
+            [
+                lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+                lease("L2", "acct1", "colab-b", role=rot.ROLE_WARM),
+            ],
+        )
+        self.assertFalse(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+        self.assertTrue(p.reason.startswith("warm ready, active healthy"))
+
+    def test_warm_ready_degraded_active_drains(self):
+        # active degraded（探活不健康）属于可交接：即使 remaining 很长也 draining。
+        p = rot.plan(
+            NOW,
+            cfg(lead_s=3600),
+            self._accounts(6),
+            [
+                lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR, degraded=True),
+                lease("L2", "acct1", "colab-b", role=rot.ROLE_WARM),
+            ],
+        )
+        self.assertTrue(any(isinstance(a, rot.MarkDraining) for a in p.actions))
+
+    def test_active_lost_same_tick_failover_and_backfill(self):
+        # active LOST 的同一 tick：接管 READY warm + 补回后备 warm（同轮双动作）。
+        p = rot.plan(
+            NOW,
+            cfg(),
+            self._accounts(6),
+            [
+                lease("L1", "acct0", "colab-a", status=rot.LOST),
+                lease("L2", "acct1", "colab-b", role=rot.ROLE_WARM),
+            ],
+        )
+        kinds = [type(a).__name__ for a in p.actions]
+        self.assertIn("Promote", kinds)
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].role, rot.ROLE_WARM)
+        self.assertEqual(creates[0].account, "acct2")
+
+    def test_active_lost_adopts_pool_and_backfills(self):
+        p = rot.plan(
+            NOW,
+            cfg(pool=rot.PoolConfig(enabled=True)),
+            self._accounts(6),
+            [
+                lease("L1", "acct0", "colab-a", status=rot.LOST),
+                lease("L2", "acct1", "colab-b", role=rot.ROLE_POOL, expires_at=NOW + 36000),
+            ],
+            backend_load={},
+        )
+        kinds = [type(a).__name__ for a in p.actions]
+        self.assertIn("Promote", kinds)
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([c.role for c in creates], [rot.ROLE_WARM])
+
+    def test_backoff_account_is_skipped(self):
+        accounts = self._accounts(6)
+        accounts[1] = rot.AccountView(
+            slug="acct1", backend="colab-b", budget=generous(), backoff_until=NOW + 120
+        )
+        p = rot.plan(
+            NOW,
+            cfg(),
+            accounts,
+            [lease("L1", "acct0", "colab-a", expires_at=NOW + 600)],
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].account, "acct2")
+        row = next(r for r in p.candidates if r["slug"] == "acct1")
+        self.assertFalse(row["ok"])
+        self.assertIn("退避", row["reason"])
+
+    def test_budget_warning_thresholds(self):
+        over_hours = acc(
+            "a",
+            "colab-a",
+            usage=rot.Usage(hours_24h=7.5),
+            budget=rot.Budget(max_hours_24h=10.0, max_hours_7d=100.0, max_starts_24h=8),
+        )
+        over_starts = acc(
+            "b",
+            "colab-b",
+            usage=rot.Usage(starts_24h=7),
+            budget=rot.Budget(max_hours_24h=10.0, max_hours_7d=100.0, max_starts_24h=8),
+        )
+        healthy = acc("c", "colab-c", budget=rot.Budget(max_hours_24h=10.0, max_starts_24h=8))
+        warnings = rot.budget_warnings(NOW, [over_hours, over_starts, healthy])
+        self.assertEqual([w.kind for w in warnings], ["budget_warning", "budget_warning"])
+        self.assertIn("acct" if False else "账号 a", warnings[0].message)
+        self.assertIn("账号 b", warnings[1].message)
+
+    def test_serviceable_leases_counts_only_ready_serving_roles(self):
+        rows = [
+            lease("L1", "a", "colab-a"),
+            lease("L2", "b", "colab-b", role=rot.ROLE_WARM),
+            lease("L3", "c", "colab-c", role=rot.ROLE_POOL),
+            lease("L4", "d", "colab-d", status=rot.STARTING, role=rot.ROLE_WARM),
+            lease("L5", "e", "colab-e", status=rot.LOST),
+            lease("L6", "f", "colab-f", status=rot.STOPPED),
+        ]
+        self.assertEqual([l.id for l in rot.serviceable_leases(rows)], ["L1", "L2", "L3"])

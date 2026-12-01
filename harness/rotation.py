@@ -56,6 +56,11 @@ POOL_LEASE_TTL_S = 11 * 3600
 #: 新建池成员的最短寿命：躲过 scale_in_minutes(10min) 的“出生即低负载”窗口。
 POOL_MIN_AGE_S = 30 * 60
 
+#: 预算预警阈值（软预算，只是提前告警，不阻断分配）。
+#: hours_24h 超过上限的 70%，或 starts_24h 达到 cap-1 时发 budget_warning。
+BUDGET_WARN_HOURS_RATIO = 0.7
+BUDGET_WARN_STARTS_MARGIN = 1
+
 
 # ── 账号用量与预算 ──────────────────────────────────────────────────────────
 
@@ -86,6 +91,10 @@ class AccountView:
     last_used: float | None = None
     usage: Usage = field(default_factory=Usage)
     budget: Budget = field(default_factory=Budget)
+    #: 分配退避：bring-up 失败后的冷却截止时间（由控制器持久化到状态文件）。
+    backoff_until: float = 0.0
+    #: 连续 bring-up 失败次数（指数退避的档位）。
+    backoff_failures: int = 0
 
 
 @dataclass(frozen=True)
@@ -102,6 +111,9 @@ class LeaseView:
     draining_since: float | None = None
     finished: float | None = None
     unassigned: bool = False
+    #: 探活 degraded：bridge 已停接新会话，但仍可继续服务已有会话。
+    #: degraded 的 active 属于“不健康”，可以在 warm READY 时提前交接。
+    degraded: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +127,10 @@ class PoolConfig:
     #: 默认关闭：pool 会额外占 runtime，必须由运维显式打开。
     #: 池成员数没有固定上限，只受空闲账号数约束。
     enabled: bool = False
+    #: 可服务租约下限（active+warm+pool 里 status=ACTIVE 的条数）。
+    #: 0 = 按映射后账号数 N 自动推导：N<=3 → 2，N>=4 → ceil(N/2)，上限 N-1。
+    #: >0 = 显式覆盖（仍然不超过 N-1，始终留 1 个账号做轮换/故障储备）。
+    min_serving: int = 0
     scale_out_load_per_cpu: float = 3.5
     scale_out_ticks: int = 3
     scale_in_load_per_cpu: float = 1.5
@@ -206,6 +222,94 @@ class Plan:
 
 def _still_holding(lease: LeaseView) -> bool:
     return lease.status in HOLDING_STATUSES
+
+
+# ── 池子规模：按账号数动态推导 ──────────────────────────────────────────────
+
+
+#: 参与轮转/池子的租约角色（旧记录 role="" 不算：没有 backend 名可用于建租约）。
+SERVING_ROLES = (ROLE_ACTIVE, ROLE_WARM, ROLE_POOL)
+
+
+def derive_min_serving(account_count: int) -> int:
+    """按映射后账号数 N 推导可服务租约下限。
+
+    * N = 0 → 0（没有账号就不该有下限）、N = 1 → 1；
+    * N <= 3 → 2（至少 active + 一条后备，runtime 突然被回收时有 warm 可接）；
+    * N >= 4 → ceil(N / 2)（最多占用一半账号，另一半留给轮换/故障）；
+    * 上限 N-1：始终留 1 个账号不占，避免账号全被占用时 rotate 拿不到号
+      （所以 N=2 实际是 1）。
+
+    实测：0→0, 1→1, 2→1, 3→2, 4→2, 5→3, 6→3, 7→4, 10→5。
+    """
+    n = int(account_count)
+    if n <= 0:
+        return 0
+    if n == 1:
+        return 1
+    auto = 2 if n <= 3 else math.ceil(n / 2)
+    return max(1, min(auto, n - 1))
+
+
+def max_serving(account_count: int) -> int:
+    """可服务租约上限：N-1，始终留 1 个账号做轮换/故障储备。"""
+    n = int(account_count)
+    if n <= 0:
+        return 0
+    return max(1, n - 1)
+
+
+def effective_min_serving(cfg: RotationConfig, account_count: int) -> int:
+    """生效的 min_serving：0=自动推导，>0=显式覆盖（仍受 N-1 上限约束）。"""
+    n = int(account_count)
+    if n <= 0:
+        return 0
+    cap = max_serving(n)
+    explicit = int(getattr(cfg.pool, "min_serving", 0) or 0)
+    if explicit > 0:
+        return max(1, min(explicit, cap))
+    return derive_min_serving(n)
+
+
+def serviceable_leases(leases: Iterable[LeaseView]) -> list[LeaseView]:
+    """可服务租约：status=ACTIVE 的 active/warm/pool（READY 才算，starting 不算）。"""
+    return [
+        lease
+        for lease in leases
+        if lease.status == ACTIVE and lease.role in SERVING_ROLES
+    ]
+
+
+def budget_warnings(now: float, accounts: Iterable[AccountView]) -> list[Alert]:
+    """预算预警：24h 用量超 70% 上限，或 starts_24h 达到 cap-1。
+
+    纯函数，供控制器每 tick 调用后写进 alerts（kind=budget_warning）。
+    消息里不带时间戳，方便控制器的连续去重。
+    """
+    out: list[Alert] = []
+    for acc in accounts:
+        budget = acc.budget
+        if budget.max_hours_24h > 0:
+            used = acc.usage.hours_24h
+            if used > budget.max_hours_24h * BUDGET_WARN_HOURS_RATIO:
+                out.append(
+                    Alert(
+                        "budget_warning",
+                        f"账号 {acc.slug} 24h 用量 {used:.1f}h 超上限 "
+                        f"{budget.max_hours_24h:.0f}h 的 70%",
+                    )
+                )
+        if budget.max_starts_24h > 0:
+            warn_at = max(1, budget.max_starts_24h - BUDGET_WARN_STARTS_MARGIN)
+            if acc.usage.starts_24h >= warn_at:
+                out.append(
+                    Alert(
+                        "budget_warning",
+                        f"账号 {acc.slug} 24h 启动 {acc.usage.starts_24h} 次，"
+                        f"上限 {budget.max_starts_24h}",
+                    )
+                )
+    return out
 
 
 def _warm_stuck(warm: LeaseView, now: float, cfg: RotationConfig) -> bool:
@@ -377,14 +481,42 @@ def _pool_serving_backends(active: LeaseView | None, pool: list[LeaseView]) -> l
 def _in_rotation_lead_window(
     active: LeaseView | None, warm: LeaseView | None, now: float, cfg: RotationConfig
 ) -> bool:
-    """是否处于轮转的 lead/交接窗口；此时不启动新的 pool 扩缩容动作。"""
+    """是否处于轮转的 lead/交接窗口；此时不启动新的 pool 扩缩容动作。
+
+    常驻 warm 是稳态（active 健康 + warm READY），不能当成交接窗口：否则池子
+    永远没有机会扩容。只有真的在交接（active 临期/draining/degraded，或 warm
+    还在 bootstrap）时 pool 才让路。
+    """
     if active is None or active.status == STARTING:
         return True
-    if warm is not None:
+    if active.draining:
+        return True
+    if warm is not None and warm.status == STARTING:
+        return True
+    if warm is not None and warm.status == ACTIVE and _active_should_drain(active, now, cfg):
         return True
     if active.expires_at is not None and active.expires_at - now <= cfg.lead_s:
         return True
     return False
+
+
+def _active_should_drain(active: LeaseView, now: float, cfg: RotationConfig) -> bool:
+    """当前 active 是否到了可以交接的时候。
+
+    * 已 draining：继续交接流程；
+    * degraded（探活不健康，bridge 已停接新会话）：提前交接；
+    * 剩余寿命 <= lead_s（临期）。
+
+    健康且 remaining > lead_s 的 active **绝不**因为 warm READY 就被 draining，
+    否则常驻 warm 会让每次 warm 就绪都把健康的 active 踢掉。
+    """
+    if active.draining:
+        return True
+    if active.degraded:
+        return True
+    if active.expires_at is None:
+        return False
+    return active.expires_at - now <= cfg.lead_s
 
 
 def _granted_window(acc: AccountView, cfg: RotationConfig) -> tuple[float, float] | None:
@@ -415,6 +547,8 @@ def _eligibility(
         return False, "占用中：该号还有一个 runtime"
     if acc.cooldown_until > now:
         return False, f"冷却中：还剩 {int(acc.cooldown_until - now)} 秒"
+    if acc.backoff_until > now:
+        return False, f"启动失败退避中：还剩 {int(acc.backoff_until - now)} 秒"
     if acc.last_used is not None and now - acc.last_used < cfg.min_interval_s:
         return False, f"刚用过：距上次 {int(now - acc.last_used)} 秒"
     if acc.usage.starts_24h >= acc.budget.max_starts_24h:
@@ -448,6 +582,8 @@ def pick_account(
                 "reason": reason,
                 "granted_s": grant[1] if grant else 0.0,
                 "consecutive_failures": acc.consecutive_failures,
+                "backoff_until": acc.backoff_until,
+                "backoff_failures": acc.backoff_failures,
                 "last_used": acc.last_used,
                 "hours_24h": acc.usage.hours_24h,
                 "hours_7d": acc.usage.hours_7d,
@@ -489,9 +625,16 @@ def plan(
     和 ``connections``）。
     为 None 时 pool 分支整体跳过，轮转分支完全不受影响。
 
-    顺序：先算轮转；本轮有任何轮转动作时 pool 让路（不扩容也不缩容）。
-    只有轮转无动作时才计算 pool：先收尾已 draining 的成员（连接数归 0 或
-    drain 超时 → StopLease），再缩容，最后扩容（每 tick 最多 1 台）。
+    顺序：
+
+    1. 先算轮转（bootstrap / 交接 / failover / 停租约）；
+    2. 再算常驻容量（``_capacity_actions``）：可服务租约 < ``min_serving`` 时
+       立即建租约补齐，并保证始终有一条 READY warm；这一步与轮转动作同轮
+       并发（active 当 tick 死掉 → 接管 + 补回后备两条动作一起给出），不受
+       ``pool.enabled`` 开关影响（开关只控制负载驱动的扩缩容）；
+    3. 本轮已有动作时 pool 让路；否则先补失联的池成员，再收尾已 draining 的
+       成员（连接数归 0 或 drain 超时 → StopLease），再缩容，最后扩容
+       （每 tick 最多 1 台）。
     """
     accounts = list(accounts)
     leases = list(leases)
@@ -503,7 +646,12 @@ def plan(
         active_sessions=active_sessions,
         rescued_leases=rescued_leases,
     )
-    if not cfg.enabled or not cfg.pool.enabled:
+    if not cfg.enabled:
+        return out
+    # 常驻容量：min_serving 不足立即补齐（不看负载、不等 lead 窗口），与
+    # 本轮的 failover 动作同轮并发（死亡当 tick 就同时接管 + 补回后备）。
+    out.actions += _capacity_actions(now, cfg, accounts, leases, out)
+    if not cfg.pool.enabled:
         return out
     # 轮转优先：只要本轮有动作（建 warm、drain、promote、stop、告警等），
     # pool 就整轮让路。
@@ -522,6 +670,100 @@ def plan(
         return out
     _apply_pool(out, now, cfg, accounts, leases, backend_load)
     return out
+
+
+def _capacity_actions(
+    now: float,
+    cfg: RotationConfig,
+    accounts: list[AccountView],
+    leases: list[LeaseView],
+    out: Plan,
+) -> list[Any]:
+    """常驻容量：min_serving 不足立即补齐 + 始终保持 1 条后备 warm。
+
+    规则（不看负载、不等 lead 窗口）：
+
+    * 本轮已经在建 active（bootstrap / active 死亡后紧急重建）→ 本轮不补，
+      等它 READY；否则会在同一 tick 同时占两个 runtime，还可能拿不到账号；
+    * 没有 warm 且还有账号余量 → 建 warm（“常驻 warm”：runtime 突然被回收时
+      有现成的后继可接管，不用从零 bootstrap）；
+    * 有 warm 但 READY 服务数 < min_serving → 建 pool 补到下限；
+    * 服务数上限 max_serving = N-1（始终留 1 个账号做轮换/故障储备）。
+
+    与 failover 同轮并发：active 本 tick 刚 LOST/FAILED 时，接管动作
+    （Promote）和这里补 warm 的 CreateLease 会出现在同一份 plan 里。
+    """
+    active = out.active
+    if active is None or active.status == STARTING:
+        return []
+    if any(isinstance(a, CreateLease) and a.role == ROLE_ACTIVE for a in out.actions):
+        return []
+    n = sum(1 for acc in accounts if acc.enabled)
+    floor = effective_min_serving(cfg, n)
+    if floor <= 0:
+        return []
+    cap = max_serving(n)
+    stopped_ids = {a.lease_id for a in out.actions if isinstance(a, StopLease)}
+    promoted_ids = {a.lease_id for a in out.actions if isinstance(a, Promote)}
+    live = [lease for lease in leases if lease.id not in stopped_ids]
+    serving = len(serviceable_leases(live))
+    warm_left = [
+        lease
+        for lease in live
+        if lease.role == ROLE_WARM and lease.status in (STARTING, ACTIVE)
+        and lease.id not in promoted_ids
+    ]
+    pending_warm = any(isinstance(a, CreateLease) and a.role == ROLE_WARM for a in out.actions)
+    pending_pool = any(isinstance(a, CreateLease) and a.role == ROLE_POOL for a in out.actions)
+    pool_starting = any(
+        lease.role == ROLE_POOL and lease.status == STARTING for lease in live
+    )
+    # 刚死掉的账号本轮不重选：runtime 被回收/建租约失败通常不是“这一秒就好”的
+    # 瞬时故障，立刻重选同一个账号只会又撞一次（故障当 tick 补位要换账号）。
+    dead_accounts = {
+        lease.account
+        for lease in leases
+        if lease.status in (FAILED, LOST) and lease.account
+    }
+    exclude = dead_accounts | {
+        a.account for a in out.actions if isinstance(a, CreateLease)
+    }
+
+    # floor >= 2 时没有后备 warm 就要补一条（常驻 warm）；floor=1 是运维显式
+    # 选择的单租约模式（例如刚上线、账号只有 2 个），此时不额外占 runtime。
+    want_warm = (
+        not warm_left
+        and not pending_warm
+        and serving < cap
+        and (floor >= 2 or serving < floor)
+    )
+    want_pool = (
+        warm_left
+        and serving < floor
+        and serving < cap
+        and not pending_pool
+        and not pool_starting
+    )
+    if not want_warm and not want_pool:
+        return []
+    role = ROLE_WARM if want_warm else ROLE_POOL
+    acc, rows = pick_account(now, cfg, accounts, leases, exclude=exclude)
+    out.candidates = rows or out.candidates
+    why = "resident warm" if want_warm else "min_serving top-up"
+    if acc is None:
+        if serving < floor:
+            return [
+                Alert(
+                    "min_serving_unmet",
+                    f"可服务租约 {serving} < min_serving {floor}，但没有可用账号（{why}）",
+                )
+            ]
+        return []
+    grant = _granted_window(acc, cfg)
+    if grant is None:  # pragma: no cover - pick_account 已过滤预算不足
+        return [Alert("min_serving_unmet", f"可服务租约不足 {floor}，选中账号预算不足（{why}）")]
+    out.reason = f"{out.reason} + {why}" if out.reason else why
+    return [CreateLease(acc.slug, acc.backend, grant[0], role)]
 
 
 def _plan_rotation(
@@ -670,8 +912,14 @@ def _plan_rotation(
         return out
 
     # 后继 READY：先 draining，排空后 Promote + Stop。
+    # 关键：常驻 warm READY 不等于要交接。只有 active 临期（remaining <= lead_s）、
+    # 已经 draining，或 degraded（探活不健康）时才 MarkDraining；否则健康的
+    # active 会被常驻 warm 每 tick 踢下去。
     if warm and warm.status == ACTIVE:
         if not active.draining:
+            if not _active_should_drain(active, now, cfg):
+                out.reason = "warm ready, active healthy"
+                return out
             out.actions.append(MarkDraining(active.id, active.name))
             out.reason = "successor ready -> drain"
             return out
@@ -834,18 +1082,27 @@ def _pool_scale_in(
     active: LeaseView | None,
     pool: list[LeaseView],
     backend_load: dict[str, dict[str, Any]],
+    accounts: list[AccountView],
+    leases: list[LeaseView],
 ) -> MarkDraining | None:
     """全部 pool 后端持续低负载且会话数低于上限一半 → 挑最闲的成员 drain。
 
-    三条守门（全部满足才缩）：
+    四条守门（全部满足才缩）：
     1. 全局不热（active 与所有在池后端都不 hot / rejected）；
     2. 成员寿命 >= 30 分钟（expires_at - 11h 反推，推算不到就不缩）；
-    3. 候选没有活连接（connections == 0，未知也不缩）。
+    3. 候选没有活连接（connections == 0，未知也不缩）；
+    4. **缩容下限**：缩完可服务租约数不得低于 min_serving。
 
     同一时间只允许一个 pool 成员处于 draining/stopping，避免连续缩容把池
     抽空；active 不在候选里，所以轮转主链路不受影响。
     """
     if _pool_globally_hot(active, pool, backend_load, cfg):
+        return None
+    n = sum(1 for acc in accounts if acc.enabled)
+    floor = effective_min_serving(cfg, n)
+    serving = len(serviceable_leases(leases))
+    if floor > 0 and serving - 1 < floor:
+        # 缩一台就破下限：不缩（常驻后备优先于省 runtime）。
         return None
     candidates: list[LeaseView] = []
     for lease in pool:
@@ -892,13 +1149,18 @@ def _pool_scale_out(
     starting / lead 窗口 / 每 tick 1 台 / 账号天花板 / 失败账号不重选等
     守门全部保留，一条不松。
 
-    pool 不设固定上限：成员数只受空闲账号数约束（账号总数 - active -
-    warm - 已有 pool 成员），所以 4 个账号时无 warm 最多 3 个成员、有 warm
-    最多 2 个。任何 pool 成员还在 starting 或轮转 lead 窗口内都不扩容。
+    pool 不设固定配置上限：成员数只受 min_serving 下限与账号数上限
+    （``max_serving = N-1``，始终留 1 个账号做轮换/故障储备）约束。任何
+    pool 成员还在 starting 或轮转 lead 窗口内都不扩容。
     """
     if any(lease.status == STARTING for lease in pool):
         return []
     if _in_rotation_lead_window(active, _pick_warm(leases), now, cfg):
+        return []
+    n = sum(1 for acc in accounts if acc.enabled)
+    cap = max_serving(n)
+    if cap > 0 and len(serviceable_leases(leases)) >= cap:
+        # 服务上限 N-1：再扩就一个账号储备都不剩了。
         return []
 
     serving = _pool_serving_backends(active, pool)
@@ -953,7 +1215,7 @@ def _apply_pool(
         out.reason = "pool yield to rotation lead"
         return
 
-    draining = _pool_scale_in(now, cfg, out.active, pool, backend_load)
+    draining = _pool_scale_in(now, cfg, out.active, pool, backend_load, accounts, leases)
     if draining is not None:
         out.actions.append(draining)
         out.reason = "pool scale in"

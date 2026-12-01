@@ -41,11 +41,16 @@ def generous_budget() -> dict:
 
 
 def write_config(path: Path, *, enabled: bool = True, **overrides) -> None:
+    # 这些用例测轮转/代理接线，不测常驻容量下限；显式 floor=1 保持原语义
+    # （pool 段的覆盖是合并而不是整体替换）。
+    pool = {"min_serving": 1}
+    pool.update(overrides.pop("pool", None) or {})
     doc = {
         "enabled": enabled,
         "lead_s": 3600,
         "window_s": 21600,
         "drain_timeout_s": 300,
+        "pool": pool,
         "accounts": {
             "primary": {"backend": "colab-a", "port": 19002, "budget": generous_budget()},
             "cozzy1141": {"backend": "colab-b", "port": 19003, "budget": generous_budget()},
@@ -958,7 +963,7 @@ class ControllerTest(unittest.TestCase):
                             "budget": {
                                 "max_hours_24h": 24,
                                 "max_hours_7d": 168,
-                                "max_starts_24h": 5,
+                                "max_starts_24h": 8,
                             },
                         },
                     },
@@ -967,7 +972,7 @@ class ControllerTest(unittest.TestCase):
         )
         cfg, accounts, warnings = rc.load_rotation_config(path)
         self.assertEqual(warnings, [])
-        self.assertEqual(accounts["primary"].budget, rot.Budget(24.0, 168.0, 5))
+        self.assertEqual(accounts["primary"].budget, rot.Budget(24.0, 168.0, 8))
         view = rot.AccountView(
             slug="primary", backend="colab-a", budget=accounts["primary"].budget
         )
@@ -977,7 +982,7 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(grant[1], 36000.0)  # 可服务 10h（扣掉 1h lead）
 
     def test_legacy_account_without_budget_subkey_keeps_defaults(self):
-        # 没有 budget 子键的旧账号仍回落默认预算（不改变 _as_budget 语义）。
+        # 没有 budget 子键的旧账号回落默认预算模板（24h/168h/8 次启动）。
         path = self.dir / "legacy-no-budget.json"
         path.write_text(
             json.dumps(
@@ -990,7 +995,7 @@ class ControllerTest(unittest.TestCase):
             )
         )
         _cfg, accounts, _warnings = rc.load_rotation_config(path)
-        self.assertEqual(accounts["primary"].budget, rot.Budget(4.0, 20.0, 3))
+        self.assertEqual(accounts["primary"].budget, rot.Budget(24.0, 168.0, 8))
 
 
 class FakeRuntime:
@@ -1291,7 +1296,13 @@ class PoolControllerTest(unittest.TestCase):
             "port": 19004,
             "budget": generous_budget(),
         }
-        doc["pool"] = {"enabled": True, "scale_out_load_per_cpu": 7.5, **pool_cfg}
+        # min_serving=1：这些用例测 pool 接线，不测常驻容量下限。
+        doc["pool"] = {
+            "enabled": True,
+            "scale_out_load_per_cpu": 7.5,
+            "min_serving": 1,
+            **pool_cfg,
+        }
         self.config_path.write_text(json.dumps(doc))
 
     def test_config_pool_defaults_and_overrides(self):

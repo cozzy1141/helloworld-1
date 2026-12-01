@@ -1,4 +1,6 @@
 __pycache__/
+# pi/codeg 本地会话配置（可能含 MCP token，绝不入库）
+.pi/
 *.pyc
 .venv/
 results/*.json

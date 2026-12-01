@@ -1100,6 +1100,74 @@ class WorkspaceFetchTest(unittest.TestCase):
         self.assertEqual(mgr.workspace_fetch(), el.default_workspace_fetch(str(root)))
 
 
+class NoteAbnormalDisconnectTest(unittest.TestCase):
+    """bridge 死亡事件 → 探活失败数抬到“下一次失败即 lost”。
+
+    事件是即时的，探活是 60s × 4 次的慢路径；这里只做短路，最终判定仍由
+    探活确认，避免事件误报（relay 闪断）直接停掉健康执行端。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.mgr = el.LeaseManager(
+            self.store,
+            token_for=lambda slug: TOKEN,
+            relay_token=RELAY_TOKEN,
+            config=el.LeaseConfig(ttl_s=3600, monitor_interval_s=60),
+            allocate=FakeRuntime().allocate,
+        )
+
+    def tearDown(self):
+        self.mgr.shutdown()
+        self._tmp.cleanup()
+
+    def _row(self, *, status=el.LEASE_ACTIVE, name="colab-a", probe_failures=0, lid="L1"):
+        row = {
+            "id": lid,
+            "name": name,
+            "account": "primary",
+            "status": status,
+            "role": "active",
+            "created": 1000.0,
+            "updated": 1000.0,
+            "last_probe_at": 1000.0,
+            "probe_failures": probe_failures,
+            "degraded": False,
+        }
+        self.store.add_lease(row)
+        return row
+
+    def test_sets_probe_failures_to_limit_minus_one(self):
+        self._row()
+        rec = self.mgr.note_abnormal_disconnect(
+            "colab-a", reason="tunnel reset", dead_at=2000.0, uptime_s=120.0
+        )
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["probe_failures"], el.PROBE_FAIL_LIMIT - 1)
+        self.assertEqual(rec["last_probe_at"], 0.0, "下一次探活应立刻执行")
+        self.assertEqual(rec["death_event_at"], 2000.0)
+        self.assertEqual(rec["death_event_reason"], "tunnel reset")
+        self.assertEqual(rec["death_event_uptime_s"], 120.0)
+        # 不直接判死：状态仍是 active，等探活确认。
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+
+    def test_does_not_lower_already_advanced_failures(self):
+        self._row(probe_failures=el.PROBE_FAIL_LIMIT)
+        rec = self.mgr.note_abnormal_disconnect("colab-a", reason="tunnel reset")
+        self.assertEqual(rec["probe_failures"], el.PROBE_FAIL_LIMIT)
+        self.assertIn("death_event_at", rec)
+
+    def test_unknown_backend_is_noop(self):
+        self._row()
+        self.assertIsNone(self.mgr.note_abnormal_disconnect("colab-z", reason="reset"))
+
+    def test_terminal_lease_is_ignored(self):
+        self._row(status=el.LEASE_STOPPED)
+        self.assertIsNone(self.mgr.note_abnormal_disconnect("colab-a", reason="reset"))
+
+
 class ProbeEnvTest(unittest.TestCase):
     """COLAB_LEASE_PROBE_* 环境变量在 import 时读入常量（config.py 接线）。
 

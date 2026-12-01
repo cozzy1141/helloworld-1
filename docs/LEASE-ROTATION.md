@@ -191,14 +191,15 @@ bridge shim ── backends.json colab=http://127.0.0.1:19000 ──┐
   "unassign_after_s": 900,
   "min_interval_s": 30,
   "min_window_s": 1800,
+  "min_serving": 0,
   "accounts": {
     "primary": {
       "backend": "colab-a", "port": 19002,
-      "max_hours_24h": 4, "max_hours_7d": 20, "max_starts_24h": 3
+      "max_hours_24h": 24, "max_hours_7d": 168, "max_starts_24h": 8
     },
     "second": {
       "backend": "colab-b", "port": 19003,
-      "max_hours_24h": 4, "max_hours_7d": 20, "max_starts_24h": 3
+      "max_hours_24h": 24, "max_hours_7d": 168, "max_starts_24h": 8
     }
   }
 }
@@ -214,8 +215,36 @@ warm 的 bootstrap / 失败重试留缓冲，不是让旧租约多活 1 小时�
 配置文件不存在时控制器用内置默认（`enabled=false`、`lead_s=3600`、
 `drain_timeout_s=300`，账号映射 primary→colab-a、cozzy1141→colab-b、
 cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
-映射即可，不用把四个账号再抄一遍。控制器每 tick 重读配置，改
+映射即可，不用把账号再抄一遍。控制器每 tick 重读配置，改
 `enabled` / `lead_s` 热生效，不用重启 admin。
+
+预算默认模板是 **24h / 168h(7d) / 8 次启动**（2026-12-01 晚连续回收后
+从 4h/20h/3 放宽）。老配置里写平铺键（`"max_hours_24h": 4`）也照样解析，
+两种写法等价。
+
+### 3.1.2 动态账号分配与 primary 独立端口
+
+账号数不再写死 4 个：`accounts_provider` 报几个启用账号，控制器就为每个
+账号准备一对 backend/端口。
+
+- **手写永远优先**：`rotation.json` 的 `accounts` 段（以及内置的历史映射）
+  不会被自动分配覆盖；自动分配只填空缺。
+- **自动映射落在状态侧**：`~/.local/state/colab-lab/account-backends.json`，
+  `rotation.json` **一个字节都不改**。分配规则：backend 取下一个空闲的
+  `colab-<字母>`（a…z、aa…），端口从 19002 起取第一个空闲。
+- **稳定、不回收**：映射写进文件后一直保留（即使账号暂时停用），同一账号
+  重启进程后拿到的还是同一对 backend/端口。
+- **primary 端口迁移**：`primary` 历史上与通用 `colab` 共用 19002。第一次
+  见到它时登记一条迁移（`migrations.primary`，目标是第一个空闲端口），
+  但**只在 primary 当前没有 holding 租约时**生效——正在服务的租约绝不中途
+  改端口，迁移发生在下一次换租约之前。迁移完成后 `colab-a` 的 upstream 端口
+  跟着变，通用 `colab`/19002 继续兼容旧部署。
+- 分配/迁移都记在状态文件（`account_backends`、`account_migrations`），
+  `capacity` 段给出当前账号数、`min_serving`、`max_serving`。
+
+新增账号**不需要**改 `rotation.json`、也不需要重启：只要
+`harness/relay-backends/` 里有对应的 `colab-<字母>.json`（目前到 `colab-f`）
+且代理 `--upstream` 声明了同一端口，下一 tick 就会分配并参与服务。
 
 ### 3.1.1 `pool` 段：轮转之外的额外算力池
 
@@ -226,9 +255,21 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
   "scale_out_ticks": 3,
   "scale_in_load_per_cpu": 1.5,
   "scale_in_minutes": 10,
-  "drain_timeout_s": 600
+  "drain_timeout_s": 600,
+  "min_serving": 0
 }
 ```
+
+`min_serving` 是**服务数量下限**（active + 常驻 warm + pool 三类租约的总和），
+与 `pool.enabled` 无关——`pool.enabled` 只控制“按负载扩缩容”：
+
+- `0`（默认）= 按账号数自动推导：`N<=3` → 2，`N>=4` → `ceil(N/2)`，上限
+  `N-1`（永远留一个账号做储备）。6 个账号 → 3；10 个账号 → 5。
+- `>0` = 显式下限（仍会被截到 `N-1`）。
+- 服务上限固定是 `N-1`；没有可用账号时只发 `min_serving_unmet` 告警，不空转。
+
+下限不足时**当轮**就补一台：宁可建一台常驻 warm，也不让唯一在服务的租约
+一死就断档。
 
 `pool.enabled` 默认 **false**；打开后控制器额外管理 `role="pool"` 的租约
 （不参与 active/warm 选择，也永远不会被缩容路径当成 active 停掉）。负载
@@ -240,8 +281,9 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
   `scale_out_load_per_cpu`，或任一后端连续 2 个 tick 因 load 拒新会话，就开
   1 台（每 tick 最多 1 台）。前提：有 pool 成员处于 starting 时不扩容、有
   空闲账号且预算够、不在轮转 lead 窗口内。**池不设固定上限**，扩容上限就
-  是空闲账号数 = 账号总数 − active − warm − 已有 pool 成员（4 个账号时：
-  无 warm 最多 3 个 pool 成员，有 warm 最多 2 个）；账号耗尽时静默不扩。
+  是服务上限 `N-1` 减去已有 pool 成员（4 个账号时最多 3 个 pool 成员，
+  6 个账号时最多 5 个）；账号耗尽时静默不扩。缩容时如果会让服务数掉到
+  `min_serving` 以下，**不缩**。
   新建租约 role=pool，后端加入代理 `targets`（control v2，
   `generation+1`），**不改** `target`。
 - **缩容**：全部 pool 后端每核 load 低于 `scale_in_load_per_cpu` 持续
@@ -260,9 +302,27 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
  "generation": 8, "updated": 1795300000.0}
 ```
 
+### 3.1.3 拉起失败退避 / 死亡事件 / 预算预警
+
+- **拉起失败退避**：租约在交接期（`lead_s`）内就 LOST/FAILED → 判为拉起
+  失败，该账号退避 1m → 2m → 4m → 8m → 15m（封顶），退避中不选它启动；
+  一台租约活到 READY 就清零。长命租约的回收（活过 `lead_s`）不算拉起失败。
+  退避表持久化在状态文件 `bringup_backoff`。
+- **死亡事件短路探活**：bridge 的异常断开事件
+  （`~/.config/bridge/executor-events.jsonl`，或 `executor_events_path` /
+  `COLAB_EXECUTOR_EVENTS_PATH`）把该 backend 的探活失败数直接抬到
+  `probe_fail_limit - 1`，下一次探活失败即 lost——把“探活 4 分钟才发现”
+  压到 1 个探活周期。计划内断开（rotation/stop/graceful 等）按 reason 过滤，
+  历史行（`dead_at` 超过 10 分钟）不重放；游标随状态文件持久化。
+- **预算预警**：用量到 24h/7d 配额的 70%、或启动次数只差 1 次时发
+  `budget_warning` 告警；同一阈值**只发一次**，回落后再次越过才会重发
+  （已发过的键记在 `budget_alert_keys`）。
+
 运行时状态是另一个文件 `~/.local/state/colab-lab/rotation.json`
 （与配置同名、不同目录）：active/warm 摘要、最近一轮 plan、告警、
-每账号用量账本（`usage_detail`）、proxy 目标与 generation。admin
+每账号用量账本（`usage_detail`）、proxy 目标与 generation、账号表
+（`account_backends`）、容量口径（`capacity`）、退避（`bringup_backoff`）
+与死亡事件游标（`executor_events`）。admin
 的 `/api/overview` 也返回同一份快照（`rotation` 字段），UI 不另起
 状态源。
 
@@ -271,7 +331,7 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
 ```json
 {
   "name": "colab-b",
-  "role": "warm",              // active | warm
+  "role": "warm",              // active | warm | pool
   "draining": false,
   "draining_since": null,
   "unassigned": false

@@ -75,14 +75,17 @@ SESSION_PS_TIMEOUT_S = 15.0
 def backend_ports(rotation_config_path: str | Path | None = None) -> dict[str, int]:
     """backend 名 → 本机 relay 端口（如 colab-c → 19004）。
 
-    与 RotationController 同源：先取内置 ``DEFAULT_BACKENDS``，再用
+    与 RotationController 同源：先取内置 ``DEFAULT_BACKENDS``，再叠加状态侧
+    自动映射文件（``account-backends.json``，新增账号在这里），最后用
     ``rotation.json`` 的 accounts 覆盖。读失败时只用内置默认。
     """
     import rotation_controller as rcmod
 
     ports = {backend: port for backend, port in rcmod.DEFAULT_BACKENDS.values()}
     try:
-        _cfg, accounts, _warnings = rcmod.load_rotation_config(rotation_config_path)
+        _cfg, accounts, _warnings = rcmod.load_rotation_config(
+            rotation_config_path, mapping_path=rcmod.default_account_map_path()
+        )
     except Exception:  # noqa: BLE001 — 配置读不了就只用内置默认
         return ports
     for ac in accounts.values():
@@ -93,13 +96,15 @@ def backend_ports(rotation_config_path: str | Path | None = None) -> dict[str, i
 def _load_accounts(rotation_config_path: str | Path | None = None) -> dict[str, Any]:
     """账号映射（slug -> AccountConfig），供名字解析用。
 
-    与 ``backend_ports`` 同源：先取内置 ``DEFAULT_BACKENDS``，再用
-    ``rotation.json`` 的 accounts 覆盖。读失败时只用内置默认。
+    与 ``backend_ports`` 同源（内置 + 状态侧自动映射 + rotation.json）。
+    读失败时只用内置默认。
     """
     import rotation_controller as rcmod
 
     try:
-        _cfg, accounts, _warnings = rcmod.load_rotation_config(rotation_config_path)
+        _cfg, accounts, _warnings = rcmod.load_rotation_config(
+            rotation_config_path, mapping_path=rcmod.default_account_map_path()
+        )
     except Exception:  # noqa: BLE001 — 配置读不了就只用内置默认
         return {
             slug: rcmod.AccountConfig(backend=backend, port=port)

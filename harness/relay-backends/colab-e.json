@@ -1,0 +1,31 @@
+{
+ "version": 1,
+ "name": "colab-e",
+ "kind": "colab",
+ "tunnel": "wss://colab.uglycat.cc/v1/tunnel/register",
+ "token_file": "~/.config/bridge/colab.token",
+ "lease_file": "~/.config/bridge/colab-lease.json",
+ "roots": [
+  "/work",
+  "/tmp",
+  "/content"
+ ],
+ "sessions": {
+  "max": 5,
+  "idle": "45m"
+ },
+ "path_map": {
+  "/home/collin": "/work"
+ },
+ "priority": 50,
+ "max_concurrent": 5,
+ "agents": [
+  "pi",
+  "claude",
+  "qoder"
+ ],
+ "listen": {
+  "backend": 19006,
+  "relay": 18881
+ }
+}
