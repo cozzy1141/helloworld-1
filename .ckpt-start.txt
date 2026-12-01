@@ -1,0 +1,6 @@
+ckpt(oa-cors-servers-fix-20261202): 开工自证
+
+UTC: 2026-12-01T17:09:43Z
+BASE main: 4ca1a8d92b29b2fe1b9281b821b438175bd0c71c
+AUDIT: oa-cors-servers-audit-20261202 @ 8c0a978a96d944457e31860d5ea63af6e9959f93
+SCOPE: S1 (ACAO narrow + server-side Origin deny) + S2 (enum surface narrow); S3/S4/S5 NOT in scope
