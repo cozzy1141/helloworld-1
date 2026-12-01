@@ -1,0 +1,123 @@
+{
+  "meta": {
+    "task": "oa-pyodide-wire-20261201",
+    "branch": "oa-pyodide-wire-20261201",
+    "base": "1d81a8ccfb24025b77bf0f036c3ef3672b1b038c",
+    "date": "2026-12-01",
+    "browser": "agent-browser 0.45.0 / Chrome 158.0.8127.88 headless",
+    "sessions": ["pyodide-wire", "pyodide-ab"],
+    "local_serve": "wrangler dev --port 8787 (real Worker src/index.js, D1/KV --local, schema.sql applied)"
+  },
+  "build": {
+    "command": "npm run build:wave3",
+    "entry_chunk": "public/assets/wave3-app-dsbWfIIN.js",
+    "entry_bytes": 944737,
+    "new_hash_assets_untracked": 14,
+    "index_html_changed": false,
+    "index_html_entry_still": "/assets/wave3-app-anthropic-messages-bIZorxZJ.js (217841 B, from main)"
+  },
+  "diff": {
+    "files": 3,
+    "insertions": 42,
+    "deletions": 3,
+    "list": [
+      "src/index.js:617 ASSET_CSP script-src += 'wasm-unsafe-eval'",
+      "src/app/main.tsx:13-29,35-36 PYODIDE_INDEX + loadPyodideRuntime factory + globalThis.__piPyodideFactory + executionBackend into mountWave3App",
+      "src/ui/Terminal.tsx:227-232 lazy backend.boot() in runCommandToBuffer"
+    ]
+  },
+  "phase_1_first_screen": {
+    "console_errors": 0,
+    "pageerrors": 0,
+    "failed_requests": 0,
+    "requests": [
+      "GET / 200",
+      "GET /assets/pi-logger-c5fd8d090d.js 200",
+      "GET /assets/wave3-app-dsbWfIIN.js 200",
+      "GET /assets/index-7282b95bd7.css 200",
+      "GET /favicon.1e6bda1f.ico 200",
+      "POST /api/logs/ingest 200"
+    ],
+    "probe": {
+      "app": true,
+      "boot": false,
+      "factory": "function",
+      "loadPyodide": "undefined",
+      "isolated": true,
+      "proxy_pyodide_requests": 0
+    }
+  },
+  "phase_2_real_send": {
+    "action": "composer fill + Enter",
+    "generation_status": "生成未发起：…填入自己的 API key（仅保存在浏览器 localStorage）",
+    "new_network_requests": 0,
+    "note": "fail-closed before any /api/proxy request: no API key available in lease, so 0 non-2xx here is NOT evidence that a credentialed send is clean",
+    "console_errors": 0,
+    "pageerrors": 0,
+    "failed_requests": 0
+  },
+  "phase_3_live_shell_python": {
+    "flow": "right-toggle -> Terminal input -> Run -> approval-item -> Approve",
+    "terminal": ["$ print(1+1)", "backend py-1 首次执行，正在启动运行时…", "2", "exit 0 · 33ms"],
+    "proxy_pyodide_requests": [
+      "pyodide.mjs (Script) 200",
+      "pyodide-lock.json (Fetch) 200",
+      "python_stdlib.zip (Fetch) 200",
+      "pyodide.asm.wasm (Fetch) 200",
+      "pyodide.asm.mjs (Script) 200"
+    ],
+    "console_errors": 0,
+    "pageerrors": 0,
+    "failed_requests": 0,
+    "csp_violations": 0
+  },
+  "phase_3b_live_shell_fresh_load": {
+    "code": "print(sum(range(5)), 'py-ok')",
+    "terminal": ["$ print(sum(range(5)), 'py-ok')", "backend py-1 首次执行，正在启动运行时…", "10 py-ok", "exit 0 · 40ms"],
+    "proxy_pyodide_requests": 5,
+    "console_errors": 0,
+    "pageerrors": 0,
+    "failed_requests": 0
+  },
+  "phase_4_sandbox_capability": {
+    "print_1_plus_1": {"logs": ["2"], "error": null, "durationMs": 6470},
+    "micropip_six": {
+      "logs": ["six 1.17.0"],
+      "error": null,
+      "durationMs": 1787,
+      "wheels_200": [
+        "micropip-0.11.1-py3-none-any.whl",
+        "six-1.17.0-py2.py3-none-any.whl"
+      ]
+    },
+    "runtime_assets_200": 5,
+    "console_errors": 0,
+    "pageerrors": 0,
+    "sandbox_csp_changed": false
+  },
+  "non_2xx_ledger": [
+    {
+      "req": "POST /api/logs/ingest",
+      "status": 503,
+      "when": "first local harness (no DB/KV binding) - src/log-api.js:122 `if (!env.DB) return 503`",
+      "after_fix": "200 (d1 execute --local -f schema.sql + DB/LOG_KV bound)"
+    }
+  ],
+  "ab_negative_control": {
+    "change": "harness copy /tmp/wire-site/src/index.js only: remove 'wasm-unsafe-eval' from ASSET_CSP.script-src (repo file untouched)",
+    "result": "terminal stuck at Running…; console warning 'wasm instantiation failed!' + CompileError ... violates CSP ... pyodide.mjs:3:11065; all 5 pyodide resources still 200",
+    "conclusion": "single CSP token is the only hard blocker in the live page (matches 1511 5.3, now proven by A/B)",
+    "restored": "md5sum harness copy == repo src/index.js == 461cc0d26ebefc633e91c9bee2d887dd"
+  },
+  "screenshots": [
+    {"file": "reports/oa-pyodide-wire-20261201/01-first-screen.jpg", "bytes": 54888, "sha256": "cdcd66f2f85c35deb32e710d6d2a98b2e0dc27907d495116a890403f4ba88cde"},
+    {"file": "reports/oa-pyodide-wire-20261201/02-live-shell-python.jpg", "bytes": 59701, "sha256": "5e180b98b9068b196f7b033535cd4db8da066cdea097cb80d10194a14875ad4e"},
+    {"file": "reports/oa-pyodide-wire-20261201/03-live-shell-freshload.jpg", "bytes": 59676, "sha256": "8bd052b26b24cf5e7ffd1f7541fd2d3ffd307ce58962fb33541e1d362f26d1b3"}
+  ],
+  "redaction_check": {"hasAcct": false, "hasEmail": false},
+  "errata": [
+    "E1: typeof window.loadPyodide is a false-negative criterion (pyodide.mjs named export); still 'undefined' after a correct wiring",
+    "E2: minimal wiring is 1 CSP token + 3 points, not 2 - runCommandToBuffer early-returns on !ready and never calls boot()",
+    "E3: v314.0.7 literal duplicated (Worker PYODIDE_VERSION / sandbox HTML / main.tsx); left as-is, no new constant, no version change"
+  ]
+}

@@ -224,6 +224,12 @@ export async function runCommandToBuffer(
   options: { cwd?: string; timeoutMs?: number } = {},
 ): Promise<void> {
   buffer.pushLine("command", `$ ${command}`);
+  // 懒启动后端（契约里的可选 boot()）：首次执行时才拉起运行时
+  // （Pyodide 首次要从 /proxy/pyodide 拉 5+ 个资源，不能阻塞首屏）。
+  if (!backend.ready && backend.boot) {
+    buffer.pushLine("system", `backend ${backend.id} 首次执行，正在启动运行时…`);
+    await backend.boot();
+  }
   if (!backend.ready) {
     buffer.pushLine("system", `backend ${backend.id} 尚未就绪`);
     return;
