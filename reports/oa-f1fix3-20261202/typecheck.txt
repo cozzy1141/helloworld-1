@@ -1,0 +1,2 @@
+npm run typecheck:app -> rc=0
+tsc -p tsconfig.app.json: no diagnostics

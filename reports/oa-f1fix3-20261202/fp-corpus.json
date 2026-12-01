@@ -1,0 +1,13 @@
+{
+ "corpusLines": 29159,
+ "corpusBytes": 1555040,
+ "linesRedacted": 0,
+ "rate": "0.0000%",
+ "titleSamples": 67,
+ "titlesRedacted": 0,
+ "minRun": 12,
+ "samples": []
+}
+boundary n=11 redacted=false text="x F1F3-A1-ACC y"
+boundary n=12 redacted=true text="x [REDACTED] y"
+boundary n=13 redacted=true text="x [REDACTED] y"

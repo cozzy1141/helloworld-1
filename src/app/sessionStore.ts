@@ -68,9 +68,18 @@ function isStoredSession(value: unknown): value is StoredSession {
   );
 }
 
-/** First line of the first prompt, trimmed to a readable sidebar title. */
-export function titleFromPrompt(text: string): string {
-  const firstLine = text.trim().split(/\r?\n/, 1)[0] ?? "";
+/**
+ * First line of the first prompt, trimmed to a readable sidebar title.
+ *
+ * F1-V2: the secret boundary used to run *after* this truncation, so a secret
+ * cut at 47 chars was no longer recognisable and its prefix landed on disk.
+ * Cleaning happens on the **full** text first, then the title is cut from the
+ * clean string; the fragment fallback in `redactSecrets` is the second net for
+ * any caller that still hands a pre-truncated title to a sink.
+ */
+export function titleFromPrompt(text: string, secrets: readonly string[] = activeSecretValues()): string {
+  const cleaned = scrubText(text, secrets).text;
+  const firstLine = cleaned.trim().split(/\r?\n/, 1)[0] ?? "";
   return firstLine.length > 48 ? `${firstLine.slice(0, 47)}…` : firstLine || "未命名会话";
 }
 

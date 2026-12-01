@@ -1,0 +1,4 @@
+minRun=8 lines=29194 redacted=74 rate=0.2535% ["$ git ls-remote origin refs/heads/main refs/heads/oa-vault-write-contract-202612","- `oa-session-history-20261201`（⑤ 号 lane）**远端尚不存在**：该 lane 本地 worktree（`/work/on"]
+minRun=10 lines=29194 redacted=9 rate=0.0308% ["| S2 | MCP 鉴权头值（W2）不落盘 | 添加服务器（`Authorization: Bearer sk-mcp-header-secret-777`）","- **鉴权头边界**：浏览器端配置里的鉴权值只存 localStorage，不写入代码/测试/报告，也**不会**由页面发给 Worker（`worker/s"]
+minRun=12 lines=29194 redacted=9 rate=0.0308% ["| S2 | MCP 鉴权头值（W2）不落盘 | 添加服务器（`Authorization: Bearer sk-mcp-header-secret-777`）","- **鉴权头边界**：浏览器端配置里的鉴权值只存 localStorage，不写入代码/测试/报告，也**不会**由页面发给 Worker（`worker/s"]
+minRun=16 lines=29194 redacted=0 rate=0.0000% []

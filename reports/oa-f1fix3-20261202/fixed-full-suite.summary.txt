@@ -1,0 +1,7 @@
+# tests 347
+# pass 347
+# fail 0
+# skipped 0
+# todo 0
+notok=0
+elapsed_measured=~1030s

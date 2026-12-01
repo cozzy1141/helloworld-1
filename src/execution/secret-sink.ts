@@ -49,9 +49,26 @@ export interface SecretSink {
   has(key: string): boolean;
   /** Logical keys currently held (never their values). */
   keys(): string[];
-  /** Drop every held value (tests / explicit lock). */
+  /**
+   * Append-only memory of every non-empty value this session ever held —
+   * including values that `remove()` / `clear()` already dropped. Persistence
+   * boundaries redact against `everSeen ∪ live`, so rotating a secret cannot
+   * rewrite the rotated-out value verbatim (F1-V3).
+   *
+   * Optional so an out-of-tree host sink that predates this method still
+   * satisfies the interface; a sink without it degrades to live-only redaction.
+   */
+  everSeenValues?(): readonly string[];
+  /** Drop every held value (tests / explicit lock). The ever-seen memory stays. */
   clear(): void;
 }
+
+/**
+ * Bound on the ever-seen memory (values, not bytes). A session that really
+ * rotates a credential 128 times is pathological; keeping a hard cap means the
+ * write-side boundary cannot grow without limit in a long-lived tab.
+ */
+export const MAX_EVER_SEEN_VALUES = 128;
 
 function assertKey(key: string): void {
   if (typeof key !== "string" || !key.trim()) {
@@ -62,6 +79,8 @@ function assertKey(key: string): void {
 /** Session-scoped, in-memory only. Nothing here can reach a storage API. */
 export class MemorySecretSink implements SecretSink {
   private readonly values = new Map<string, string>();
+  /** Insertion-ordered, append-only; never cleared by remove()/clear(). */
+  private readonly seen = new Set<string>();
 
   put(key: string, plaintext: string): void {
     assertKey(key);
@@ -73,6 +92,22 @@ export class MemorySecretSink implements SecretSink {
       return;
     }
     this.values.set(key, plaintext);
+    this.remember(plaintext);
+  }
+
+  /** FIFO-capped append: the oldest values fall out once the cap is reached. */
+  private remember(plaintext: string): void {
+    if (this.seen.has(plaintext)) return;
+    this.seen.add(plaintext);
+    while (this.seen.size > MAX_EVER_SEEN_VALUES) {
+      const oldest = this.seen.values().next().value;
+      if (oldest === undefined) break;
+      this.seen.delete(oldest);
+    }
+  }
+
+  everSeenValues(): readonly string[] {
+    return Array.from(this.seen);
   }
 
   get(key: string): string | undefined {
@@ -95,6 +130,8 @@ export class MemorySecretSink implements SecretSink {
   }
 
   clear(): void {
+    // Deliberately keeps `seen`: a locked session must not start rewriting the
+    // values it already learned about into the next save.
     this.values.clear();
   }
 
@@ -123,6 +160,20 @@ export function collectSecretValues(sink: SecretSink = currentSink): string[] {
     if (value) out.push(value);
   }
   return out;
+}
+
+/**
+ * Every value the sink ever held this session (rotated-out values included).
+ * Sinks that predate the optional method contribute nothing, so callers always
+ * union this with `collectSecretValues()`, never substitute it.
+ */
+export function collectEverSeenValues(sink: SecretSink = currentSink): string[] {
+  if (typeof sink.everSeenValues !== "function") return [];
+  try {
+    return [...sink.everSeenValues()].filter((value) => typeof value === "string" && value.length > 0);
+  } catch {
+    return [];
+  }
 }
 
 /**

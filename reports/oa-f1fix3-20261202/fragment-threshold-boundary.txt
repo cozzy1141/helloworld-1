@@ -1,0 +1,8 @@
+{
+ "prefixLen": 35,
+ "truncatedTail": "F1F3-TITLE-A",
+ "survivedSecretChars": 12
+}
+minRun=12 redacted=true tail="[REDACTED]"
+minRun=13 redacted=false tail="F1F3-TITLE-A"
+minRun=16 redacted=false tail="F1F3-TITLE-A"
