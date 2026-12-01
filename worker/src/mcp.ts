@@ -23,6 +23,12 @@
  * Everything not on the allowlist returns 403 with code
  * `MCP_SERVER_NOT_ALLOWED`; a target that is not https / is a private address
  * returns 403 `MCP_SSRF_BLOCKED`; a redirect returns 502 (never followed).
+ *
+ * Cross-origin policy (audit 1708 / `oa-cors-servers-audit-20261202` §7-S1):
+ * no `access-control-allow-origin` is emitted unless `MCP_PROXY_ORIGIN` names the
+ * caller's origin (comma-separated list; `*` = escape hatch), and a request
+ * whose `Origin` is not same-origin/allowlisted is refused here with 403
+ * `CROSS_ORIGIN_DENIED` **before** any config load or upstream fetch.
  */
 
 import { blockedHostReason, type KvLike } from "./allowlist.ts";
@@ -61,7 +67,12 @@ export interface McpProxyEnv {
   MCP_SERVERS_KV?: KvLike;
   /** Existing logging D1 (logs table). Optional; failures are swallowed. */
   DB?: D1DatabaseLike;
-  /** CORS origin for the app; defaults to "*" (no credentials are used). */
+  /**
+   * Comma-separated allowlist of origins allowed to read this gateway's
+   * responses. Unset/empty ⇒ same-origin only (no `access-control-allow-origin`
+   * is emitted; the app page is same-origin and needs none). `*` is kept as the
+   * emergency escape hatch and restores the old wide-open behaviour.
+   */
   MCP_PROXY_ORIGIN?: string;
   /** Upstream timeout in ms; defaults to 30000 (MCP tools can be slow). */
   MCP_PROXY_TIMEOUT_MS?: string;
@@ -159,9 +170,82 @@ function json(body: unknown, status: number, headers: Record<string, string> = {
   });
 }
 
-function cors(env: McpProxyEnv): Record<string, string> {
-  return {
-    "access-control-allow-origin": env.MCP_PROXY_ORIGIN || "*",
+/** Canonical origin (`scheme://host[:port]`) or null when the value is unusable. */
+function normalizeOrigin(raw: string): string | null {
+  const value = raw.trim().replace(/\/+$/, "");
+  if (!value) return null;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+interface CorsPolicy {
+  /** `MCP_PROXY_ORIGIN` contained `*`: every origin may read and call (escape hatch). */
+  wildcard: boolean;
+  /** Explicitly allowlisted origins (normalised). */
+  origins: string[];
+}
+
+/** Parse `MCP_PROXY_ORIGIN` (comma-separated). Unparseable entries are dropped ⇒ fail closed. */
+export function mcpCorsPolicy(env: McpProxyEnv): CorsPolicy {
+  const policy: CorsPolicy = { wildcard: false, origins: [] };
+  for (const part of (env.MCP_PROXY_ORIGIN ?? "").split(",")) {
+    const value = part.trim();
+    if (!value) continue;
+    if (value === "*") {
+      policy.wildcard = true;
+      continue;
+    }
+    const origin = normalizeOrigin(value);
+    if (origin && !policy.origins.includes(origin)) policy.origins.push(origin);
+  }
+  return policy;
+}
+
+/**
+ * The request's `Origin` header, normalised.
+ * `undefined` = header absent (non-browser / same-origin navigation, allowed);
+ * `null` = present but unusable (e.g. `Origin: null` from a sandboxed frame) ⇒ deny.
+ */
+function requestOrigin(request: Request): string | null | undefined {
+  const raw = request.headers.get("origin");
+  if (raw === null) return undefined;
+  return normalizeOrigin(raw);
+}
+
+/**
+ * Server-side cross-origin gate (mirrors `sameOrigin()` in `src/index.js`).
+ * Runs before the allowlist load and before any upstream `fetch`, so a foreign
+ * origin costs the upstream nothing.
+ */
+export function isCrossOriginAllowed(request: Request, env: McpProxyEnv): boolean {
+  const policy = mcpCorsPolicy(env);
+  if (policy.wildcard) return true;
+  const origin = requestOrigin(request);
+  if (origin === undefined) return true;
+  if (origin === null) return false;
+  if (origin === new URL(request.url).origin) return true;
+  return policy.origins.includes(origin);
+}
+
+/**
+ * ACAO value to echo for this request, or null when the response must carry none.
+ * Same-origin callers get no ACAO (they do not need CORS at all); this is the
+ * default and the reason `MCP_PROXY_ORIGIN` may stay unset.
+ */
+function allowOriginHeader(request: Request, env: McpProxyEnv): string | null {
+  const policy = mcpCorsPolicy(env);
+  if (policy.wildcard) return "*";
+  const origin = requestOrigin(request);
+  if (!origin) return null;
+  if (origin === new URL(request.url).origin) return null;
+  return policy.origins.includes(origin) ? origin : null;
+}
+
+function cors(env: McpProxyEnv, request: Request): Record<string, string> {
+  const headers: Record<string, string> = {
     "access-control-allow-methods": "POST, GET, DELETE, OPTIONS",
     "access-control-allow-headers":
       "content-type, accept, authorization, mcp-session-id, mcp-protocol-version, last-event-id, x-oa-session, x-trace-id",
@@ -170,6 +254,12 @@ function cors(env: McpProxyEnv): Record<string, string> {
     "access-control-max-age": "86400",
     vary: "origin",
   };
+  // Deliberately no `access-control-allow-credentials`: this gateway has no
+  // credentials mode (it never reads or forwards cookies), and it must never
+  // start advertising one.
+  const allowOrigin = allowOriginHeader(request, env);
+  if (allowOrigin) headers["access-control-allow-origin"] = allowOrigin;
+  return headers;
 }
 
 /** Constant-time string compare (mirrors `src/log-api.js:timingSafeEqual`). */
@@ -516,7 +606,7 @@ export async function handleMcpProxy(
   deps: McpProxyDeps = {},
 ): Promise<Response> {
   const started = (deps.now ?? Date.now)();
-  const corsHeaders = cors(env);
+  const corsHeaders = cors(env, request);
   const traceId =
     request.headers.get("x-trace-id") ||
     (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `trace-${started}`);
@@ -524,6 +614,18 @@ export async function handleMcpProxy(
 
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders });
+  }
+
+  // Audit 1708 §7-S1: refuse foreign origins *server-side* and *before* any
+  // allowlist load / upstream call. Without this a cross-origin page could not
+  // read the response (no ACAO) but could still land a simple-request POST of
+  // its own (CSRF-style blind write).
+  if (!isCrossOriginAllowed(request, env)) {
+    return json(
+      { code: "CROSS_ORIGIN_DENIED", error: "拒绝跨源请求：Origin 不在 MCP_PROXY_ORIGIN 白名单内" },
+      403,
+      corsHeaders,
+    );
   }
 
   // Model B: the browser exchanges its long-term credential for a short-lived,
