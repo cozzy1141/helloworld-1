@@ -1,0 +1,6 @@
+[6C68A900030E45507BF7D5FAB522FA25] GET http://127.0.0.1:8831/index.html (Document) 200
+[372924.42] GET http://127.0.0.1:8831/assets/pi-logger-c5fd8d090d.js (Script) 200
+[372924.43] GET http://127.0.0.1:8831/assets/wave3-app-CBEuW9lN.js (Script) 200
+[372924.44] GET http://127.0.0.1:8831/assets/index-7282b95bd7.css (Stylesheet) 200
+[372924.48] GET http://127.0.0.1:8831/favicon.1e6bda1f.ico (Other) 200
+[372924.49] POST http://127.0.0.1:8831/api/logs/ingest (Fetch) 204
