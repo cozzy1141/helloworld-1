@@ -42,6 +42,24 @@ type Config struct {
 	Event func(kind, reason string, fail bool)
 	// OnResume 在每次成功接回既有会话后调用（用于触发会话文件增量同步）；可为 nil。
 	OnResume func()
+	// StdinBase 是 Input 的起始偏移（默认 0）。跨租约迁移后新执行端的
+	// stdin 偏移从 0 开始编号，而 Input 的绝对偏移从 Rebase() 处继续，
+	// 接回（Welcome.StdinOff）时要加上这个基数才能定位到同一条日志位置。
+	StdinBase uint64
+
+	// Takeover 在“迁到新执行端”时使用：仅在本次 Run 的第一条连接握手成功
+	// 之后、进入转发循环之前调用一次，给调用方一个同步读写远端 stdio 的
+	// 通道，用来在新 adapter 上重建 ACP 会话（initialize + session/load）。
+	//
+	// 为什么不能靠重放 stdin：新 adapter 是全新进程，重放 initialize /
+	// session/new 会让 codeg 收到重复响应、session/load 的回放也会把历史
+	// 消息重复推给 codeg。接管期间读到的帧一律由调用方消费（不转发），
+	// 握手完成后从下一个序号继续正常转发。
+	//
+	// 返回错误表示这条租约建不起会话（例如新执行端也找不到会话文件）：
+	// Run 会立即以 migration_takeover_failed 结束，由调用方决定换租约。
+	Takeover TakeoverFunc
+
 	// OnMeta 在收到远端 Meta 帧时调用（含远端 PID）；可为 nil。
 	// acp-remote 用它启动 RSS 采样，任务日志据此记录峰值内存。
 	OnMeta func(pid int)
@@ -148,6 +166,13 @@ type Result struct {
 	ErrorCode string
 	// RemotePID 是执行端 Meta 帧里的进程 PID（拿不到时为 0）。
 	RemotePID int
+	// Migratable 表示这次失败属于“执行端/租约级传输死亡”：会话已经建立
+	// 过（确认远端进程存在），没有收到 exit 帧，死因是传输异常（1006、
+	// RST、读超时）或同租约 resume 已被执行端判死（resume_expired）。
+	//
+	// 这类失败可以跨租约迁移续跑：把会话文件推到健康租约后用 session/load
+	// 恢复。agent 正常退出（Exited）、协议错误、准入拒绝都不属于此类。
+	Migratable bool
 }
 
 // ClassifyError 把执行端/传输层的 reason 映射成稳定错误码。
@@ -165,6 +190,10 @@ func ClassifyError(reason string, neverConnected bool) string {
 		return "duplicate_session"
 	case strings.Contains(r, "already_exited"):
 		return "already_exited"
+	case strings.Contains(r, "takeover"):
+		// 迁移接管失败：新租约上建不起会话（会话文件没到位/adapter 拒绝）。
+		// 调用方按“这条租约不行”处理，换下一条租约继续迁移。
+		return "migration_takeover_failed"
 	case strings.Contains(r, "replay_gap"):
 		return "replay_gap"
 	case strings.Contains(r, "queued"), strings.Contains(r, "queue_timeout"):
@@ -219,6 +248,47 @@ func IsAbnormalClose(err error) bool {
 	return false
 }
 
+// TakeoverIO 是接管期间对执行端会话的同步读写通道。
+type TakeoverIO interface {
+	// WriteLine 把一行 ACP 报文写进远端 stdin（自动补 \n）。
+	WriteLine(p []byte) error
+	// ReadLine 读一行远端 stdout；超过 timeout 没有数据时返回错误。
+	// 迁移接管期间读到的帧不会转发给上游。
+	ReadLine(timeout time.Duration) ([]byte, error)
+}
+
+// TakeoverFunc 见 Config.Takeover。
+type TakeoverFunc func(io TakeoverIO) error
+
+// IsTransportDeath 判断一次会话失败是否属于“执行端/租约级传输死亡”。
+//
+// 与 IsAbnormalClose 的区别：resume_expired（执行端已经不认识这个会话了，
+// grace 过期或 runtime 被回收）也属于可迁移类；但它不是 1006，不参与
+// 同租约重拨预算。协议错误（stdin 偏移越界、adapter 拒绝）不在其中。
+func IsTransportDeath(reason string) bool {
+	r := strings.ToLower(reason)
+	for _, mark := range []string{
+		"resume_expired",
+		"unknown_session",
+		"bad_resume_token",
+		"abnormal closure",
+		"abnormal close",
+		"close 1006",
+		"connection reset by peer",
+		"unexpected eof",
+		"broken pipe",
+		"ws read:",
+		"ws write:",
+		"use of closed network connection",
+		"i/o timeout",
+	} {
+		if strings.Contains(r, mark) {
+			return true
+		}
+	}
+	return false
+}
+
 const (
 	ackEveryBytes = 16 << 10
 	ackEvery      = 250 * time.Millisecond
@@ -247,7 +317,11 @@ type pump struct {
 	token string
 
 	established bool // 至少完成过一次握手：远端进程存在（过）
-	legacy      bool // 对端按旧式帧序列应答：没有握手、不能重连
+	// establishedBefore 是本次拨号之前是否已建立过会话：Takeover 只在
+	// 迁移后的首条连接上执行一次（重连时会话已经接管过了）。
+	establishedBefore bool
+	exited            bool // 收到过 exit 帧（正常退出，不可迁移）
+	legacy            bool // 对端按旧式帧序列应答：没有握手、不能重连
 	hasOutput   bool
 	remotePID   int
 	seen        atomic.Uint64 // 已交付下游的最大输出序号
@@ -368,6 +442,7 @@ func Run(ctx context.Context, cfg Config) Result {
 			return p.result("cancelled")
 		}
 		var out outcome
+		p.establishedBefore = p.established
 		conn, err := cfg.Dial(ctx)
 		if err != nil {
 			out = outcome{kind: outRetry, err: fmt.Errorf("dial: %w", err)}
@@ -492,6 +567,9 @@ func (p *pump) result(reason string) Result {
 	}
 	res.ErrorCode = ClassifyError(reason, res.NeverConnected)
 	res.RemotePID = p.remotePID
+	// 只有“会话建立过 + 没有 exit 帧 + 传输类死因”才可迁移：agent 正常
+	// 退出、协议错误、从未连上都保持原有处置（换后端/本地回落/致命）。
+	res.Migratable = p.established && !p.exited && IsTransportDeath(reason)
 	return res
 }
 
@@ -542,6 +620,17 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 	// 旧式直通会话没有恢复点，且旧执行端不一定回应心跳，保持原行为。
 	appHeartbeat := seqMode
 	alive := setupHeartbeat(ws, appHeartbeat, cfg.PingEvery)
+	// 跨租约迁移：在新执行端上重建 ACP 会话（initialize + session/load）。
+	// 只在迁移后的第一条连接上做一次；接管期间读到的帧由调用方消费
+	//（session/load 会回放历史消息，转发会让 codeg 看到重复内容）。
+	if cfg.Takeover != nil && !p.establishedBefore {
+		if err := p.runTakeover(c, ws, seqMode, alive); err != nil {
+			cfg.Logf("SESSION-TAKEOVER-FAILED %s err=%v", p.logPrefix(), err)
+			cfg.Event(sessionlog.KindDisconnect, "takeover failed: "+err.Error(), true)
+			return outcome{kind: outFatal, err: fmt.Errorf("takeover failed: %w", err)}
+		}
+		cfg.Logf("SESSION-TAKEOVER-OK %s", p.logPrefix())
+	}
 	p.startStdinSender(&bg, done, c, ws, stdinOff)
 	p.startKeepalive(&bg, done, ctx, c, ws, seqMode, appHeartbeat, ackMode)
 	out = p.readLoop(c, ws, seqMode, ackMode, alive)
@@ -575,7 +664,9 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 			ackMode = wel.Protocol >= 2
 			if ackMode {
 				// 对端报了它收下的 stdin 偏移：从那里接着发，不丢不重。
-				stdinOff = wel.StdinOff
+				// 迁移后的新执行端从 0 开始编号，加上 Input 的基数才是
+				// 控制面日志里的绝对偏移（见 Config.StdinBase）。
+				stdinOff = wel.StdinOff + cfg.StdinBase
 				if stdinOff < cfg.Input.Base() || stdinOff > cfg.Input.End() {
 					return false, false, stdinOff, outcome{kind: outFatal, err: fatalError{fmt.Sprintf(
 						"stdin offset %d outside retained range [%d,%d]", stdinOff, cfg.Input.Base(), cfg.Input.End())}}, false
@@ -776,6 +867,7 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 			if !ok {
 				code = 1
 			}
+			p.exited = true
 			out.kind, out.code = outExit, code
 			return out
 		}

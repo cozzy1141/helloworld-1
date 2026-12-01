@@ -145,6 +145,27 @@ func (in *Input) Release(upTo uint64) {
 	in.broadcastLocked()
 }
 
+// Rebase 丢弃当前已读入的全部内容，返回新的起始偏移。
+//
+// 跨租约迁移时用：新执行端是一个全新的进程，stdin 从 0 开始编号，旧租约上
+// 已经发过的 initialize/session/new 不能再重放（会重复提交 prompt、重复建
+// 会话）。Rebase 之后新偏移 = 旧 End()，配合 Config.StdinBase 让远端偏移
+// 与控制面偏移对齐。
+func (in *Input) Rebase() uint64 {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	end := in.base + uint64(len(in.buf)-in.start)
+	in.buf, in.start, in.base = in.buf[:0], 0, end
+	if cap(in.buf) > 1<<20 {
+		in.buf = nil
+	}
+	if in.wake == nil {
+		in.wake = make(chan struct{})
+	}
+	in.broadcastLocked()
+	return end
+}
+
 // Base 返回仍可重放的最小偏移。为 0 表示从头到现在一个字节都没丢。
 func (in *Input) Base() uint64 {
 	in.mu.Lock()
