@@ -44,12 +44,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -127,13 +129,24 @@ BACKOFF_SCHEDULE_S: tuple[float, ...] = (60.0, 120.0, 240.0, 480.0, 900.0)
 #: 状态文件里最多保留多少条“已计入退避的租约 id”（防止无限增长）。
 MAX_BACKOFF_COUNTED = 200
 
-#: 执行端死亡事件（bridge 写）：每行 {"name","dead_at","reason","uptime_s"}。
-#: 默认路径 ``~/.config/bridge/executor-events.jsonl``，可用 rotation.json 的
+#: 执行端死亡事件（bridge/relay 写）：每行
+#: {"name","dead_at","dead_at_unix","reason","uptime_s"}，``dead_at`` 是
+#: ISO-8601 字符串。**写在 bridge 的状态目录**（``$XDG_STATE_HOME/bridge/``，
+#: 默认 ``~/.local/state/bridge/executor-events.jsonl``），配置目录
+#: ``~/.config/bridge`` 下没有这个文件。可用 rotation.json 的
 #: ``executor_events_path`` 或环境变量 COLAB_EXECUTOR_EVENTS_PATH 覆盖。
 EXECUTOR_EVENTS_ENV = "COLAB_EXECUTOR_EVENTS_PATH"
+#: 事件文件名（与 bridge 一致）。
+EXECUTOR_EVENTS_FILENAME = "executor-events.jsonl"
 #: 只消费这么新的事件（dead_at 落在 [now-window, now+60]）；更老的多半是
 #: offset 丢失后的历史行，重放会把健康租约误判成快死。
 EXECUTOR_EVENTS_MAX_AGE_S = 600.0
+#: 事件只对**事件之后创建**的租约生效的抖动窗口（秒）。同一 backend 换代
+#: 很快：dead_at 早于当前租约 created 的事件是上一代租约的，重放会误杀新租约。
+EXECUTOR_EVENTS_LEASE_SLACK_S = 5.0
+#: 两次 plan tick 之间单独消费事件的节奏（秒）。plan 仍按 tick_interval_s
+#: （默认 30s）跑，死亡事件不能等它——否则“relay 判死 → 控制器看见”又多 30s。
+EXECUTOR_EVENTS_WATCH_INTERVAL_S = 2.0
 #: 计划内断开的 reason 关键字（小写匹配）：这些不算异常死亡，不缩短探活。
 EXECUTOR_EVENTS_PLANNED_MARKERS: tuple[str, ...] = (
     "planned",
@@ -183,11 +196,57 @@ def default_account_map_path() -> Path:
 
 
 def default_executor_events_path() -> Path:
-    """bridge 的执行端死亡事件 JSONL（与 bridge 的配置目录同源）。"""
+    """bridge 的执行端死亡事件 JSONL（与 bridge 的**状态**目录同源）。
+
+    relay 把事件写在 ``$XDG_STATE_HOME/bridge/executor-events.jsonl``（默认
+    ``~/.local/state/bridge/executor-events.jsonl``），**不是**配置目录
+    ``~/.config/bridge``（L5 实测：那里没有这个文件，控制器永远读不到事件，
+    只能回落 4 × 60s 探活）。容器里必须把 host 的状态目录只读挂进来，
+    见 Dockerfile 的 docker run 示例与 docs/LEASE-ROTATION.md。
+    """
     env = os.environ.get(EXECUTOR_EVENTS_ENV)
     if env:
         return Path(env).expanduser()
-    return config.config_dir().parent / "bridge" / "executor-events.jsonl"
+    return config.state_dir().parent / "bridge" / EXECUTOR_EVENTS_FILENAME
+
+
+def _parse_event_time(value: Any) -> float | None:
+    """把事件时间解析成 epoch 秒：epoch 数字/字符串，或 ISO-8601（含 Z）。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        stamp = float(value)
+        return stamp if math.isfinite(stamp) and stamp > 0 else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        stamp = float(text)
+    except ValueError:
+        pass
+    else:
+        return stamp if math.isfinite(stamp) and stamp > 0 else None
+    iso = f"{text[:-1]}+00:00" if text[-1] in ("Z", "z") else text
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _event_time(event: dict[str, Any]) -> float | None:
+    """事件时间：优先 ``dead_at_unix``（整数），再退 ``dead_at``（epoch/ISO）。"""
+    for key in ("dead_at_unix", "dead_at"):
+        if key not in event:
+            continue
+        stamp = _parse_event_time(event.get(key))
+        if stamp is not None:
+            return stamp
+    return None
 
 
 def _read_json(path: str | Path) -> dict[str, Any] | None:
@@ -788,6 +847,13 @@ class RotationController:
         #: 已消费的执行端死亡事件文件游标（offset + inode，持久化）。
         self._events_offset = 0
         self._events_inode: int | None = None
+        #: 首次消费前是否已经有可用游标（状态文件里 persisted 过）。
+        #: 没有就“从启动时的文件尾续读”：重启后不能把历史 dead 行当新死亡重放。
+        self._events_cursor_known = False
+        #: 状态文件不可用时的启动基线（构造时的文件大小；None 表示文件还不存在）。
+        self._events_bootstrap_size: int | None = None
+        #: 事件文件缺失只告警一次（安静失败正是 L2 的原始 bug）。
+        self._events_missing_logged = False
         #: pool 连续计数（进程内状态；重启后重新累计，宁可晚扩容也不误判）。
         self._pool_hot_ticks: dict[str, int] = {}
         self._pool_reject_ticks: dict[str, int] = {}
@@ -795,6 +861,9 @@ class RotationController:
         self._pool_mem_reject_ticks: dict[str, int] = {}
         self._pool_low_since: dict[str, float] = {}
         self._load_state()
+        # 启动基线：没有持久化游标时只消费“启动之后新增”的事件行（从文件尾续读）。
+        if not self._events_cursor_known:
+            self._events_bootstrap_size = self._events_file_size()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -867,6 +936,8 @@ class RotationController:
             inode = events.get("inode")
             if isinstance(inode, int) and not isinstance(inode, bool):
                 self._events_inode = inode
+            if self._events_inode is not None or self._events_offset > 0:
+                self._events_cursor_known = True
 
     def _load_proxy_targets(self, doc: dict[str, Any]) -> None:
         """从 control/state 的 proxy 段恢复 targets/weights/mode（v1 兼容）。"""
@@ -985,29 +1056,88 @@ class RotationController:
 
     @staticmethod
     def _death_event_is_abnormal(reason: str) -> bool:
-        """计划内断开（StopLease/轮转/优雅退出）不算异常死亡。"""
+        """计划内断开（StopLease/轮转/优雅退出）不算异常死亡。
+
+        关键字必须**整词**匹配（左侧不能是字母/数字）：relay 的 1006 事件
+        reason 是 ``abnormal: 1006 abnormal closure (unexpected EOF)``，用子串
+        匹配 ``normal`` 会把**所有**异常断开（也就是最需要短路的那些）当成
+        计划内事件丢掉，只剩 4 × 60s 探活。右侧不做限制，``planned_stop_by_rotation``
+        这类 snake_case reason 仍然能命中 ``planned``/``stop``/``rotation``。
+        """
         text = (reason or "").strip().lower()
-        return not any(marker in text for marker in EXECUTOR_EVENTS_PLANNED_MARKERS)
+        for marker in EXECUTOR_EVENTS_PLANNED_MARKERS:
+            if re.search(rf"(?<![a-z0-9]){re.escape(marker)}", text):
+                return False
+        return True
+
+    def _events_file_size(self) -> int | None:
+        """事件文件当前大小；不存在返回 None（文件缺失不等于出错）。"""
+        try:
+            return self.executor_events_path().stat().st_size
+        except OSError:
+            return None
+
+    def _holding_lease(self, backend: str) -> dict[str, Any] | None:
+        """该 backend 当前的 holding 租约（事件只对它生效）。"""
+        finder = getattr(self.lease_manager, "find_by_name", None)
+        if not callable(finder):
+            return None
+        try:
+            rec = finder(backend)
+        except Exception:  # noqa: BLE001 — 查询失败不能拖垮事件消费
+            return None
+        return rec if isinstance(rec, dict) else None
+
+    def _note_events_file_missing(self, path: Path) -> None:
+        """事件文件不存在只告警一次：**安静失败正是 L2 的原始 bug**。
+
+        路径没接通时控制器会一直读到 0 行、只剩 4 × 60s 探活，日志里却
+        什么都看不出来。这里至少把“接线断了 + 实际找的路径”写进日志。
+        """
+        if self._events_missing_logged:
+            return
+        self._events_missing_logged = True
+        logger.warning(
+            "executor events file missing path=%s（死亡事件短路失效，回落到探活确认；"
+            "relay 写在 ~/.local/state/bridge/，容器需要只读挂载）",
+            path,
+        )
 
     def _consume_executor_events(self, now: float) -> int:
-        """消费 bridge 的死亡事件，把对应租约的探活失败数抬到“再失败就 lost”。
+        """消费 relay 的死亡事件，把对应租约的探活失败数抬到“再失败就 lost”。
 
-        L2 的死亡事件（``{"name","dead_at","reason","uptime_s"}``）比控制器的
-        探活快得多：探活默认 60s 一次、4 次失败才判死（约 4 分钟）。这里把该
-        backend 的 ``probe_failures`` 直接设成 ``probe_fail_limit - 1``，
-        下一次探活失败就判 lost，从而把“停服 4 分钟”压成“1 个探活周期”。
+        relay 的死亡事件（``{"name","dead_at","dead_at_unix","reason","uptime_s"}``，
+        ``dead_at`` 是 ISO-8601 字符串）比控制器探活快得多：探活默认 60s 一次、
+        4 次失败才判死（约 4 分钟）。这里把该 backend 的 ``probe_failures``
+        直接设成 ``probe_fail_limit - 1`` 并让下一次探活立刻执行，从而把
+        “停服 4 分钟”压成“1 个探活周期”（消费完还会唤醒监控线程）。
 
-        只消费新事件（``dead_at`` 在最近 ``EXECUTOR_EVENTS_MAX_AGE_S`` 内）：
-        游标丢失后重放历史行不会把健康租约误判成快死。offset/inode 随状态
-        文件持久化，文件被轮转（inode 变化或变短）时从头读。
+        防止把历史行当新死亡重放，三重保险：
+
+        1. **启动基线**：状态文件里没有游标时，从启动那一刻的文件尾续读，
+           启动之前写进去的历史行一律不看；
+        2. **时间窗口**：``dead_at`` 必须在最近 ``EXECUTOR_EVENTS_MAX_AGE_S``
+           内（``dead_at`` 支持 epoch 数字、``dead_at_unix`` 和 ISO-8601）；
+        3. **当前租约**：事件早于该 backend 当前租约的 ``created`` 时忽略
+           （上一代租约的事件不能误杀刚建好的新租约）。
+
+        offset/inode 随状态文件持久化，文件被轮转（inode 变化）或截断（变短）
+        时从头读；文件不存在、半行、坏行都只是本轮跳过，不丢游标、不抛错。
         """
         path = self.executor_events_path()
         try:
             stat = path.stat()
         except OSError:
+            self._note_events_file_missing(path)
             return 0
-        offset = self._events_offset
+        self._events_missing_logged = False
         inode = getattr(stat, "st_ino", None)
+        if not self._events_cursor_known:
+            # 首次消费（状态文件丢了/第一次跑）：只读启动之后新增的行。
+            self._events_cursor_known = True
+            self._events_offset = min(stat.st_size, self._events_bootstrap_size or 0)
+            self._events_inode = inode if isinstance(inode, int) else None
+        offset = self._events_offset
         if (
             offset > stat.st_size
             or (self._events_inode is not None and inode != self._events_inode)
@@ -1028,6 +1158,7 @@ class RotationController:
         if end <= 0:
             # 还没写完整行：不改游标，等下一次。
             return 0
+        note = getattr(self.lease_manager, "note_abnormal_disconnect", None)
         for raw_line in data[:end].splitlines():
             line = raw_line.strip()
             if not line:
@@ -1040,23 +1171,34 @@ class RotationController:
                 continue
             name = str(event.get("name") or "")
             reason = str(event.get("reason") or "")
-            dead_at = event.get("dead_at")
             if not name:
                 continue
-            if isinstance(dead_at, (int, float)) and not isinstance(dead_at, bool):
-                age = float(now) - float(dead_at)
-                if age > EXECUTOR_EVENTS_MAX_AGE_S or age < -60.0:
-                    continue
             if not self._death_event_is_abnormal(reason):
                 continue
-            note = getattr(self.lease_manager, "note_abnormal_disconnect", None)
+            event_ts = _event_time(event)
+            if event_ts is not None:
+                age = float(now) - event_ts
+                if age > EXECUTOR_EVENTS_MAX_AGE_S or age < -60.0:
+                    continue
             if not callable(note):
                 break
+            lease = self._holding_lease(name)
+            if event_ts is not None and lease is not None:
+                created = lease.get("created")
+                if isinstance(created, (int, float)) and not isinstance(created, bool):
+                    if float(created) > event_ts + EXECUTOR_EVENTS_LEASE_SLACK_S:
+                        logger.info(
+                            "skip death event for newer lease name=%s dead_at=%s created=%s",
+                            name,
+                            event_ts,
+                            created,
+                        )
+                        continue
             try:
                 updated = note(
                     name,
                     reason=reason,
-                    dead_at=float(dead_at) if isinstance(dead_at, (int, float)) else None,
+                    dead_at=event_ts,
                     uptime_s=event.get("uptime_s"),
                 )
             except Exception as exc:  # noqa: BLE001 — 事件消费不能拖垮 tick
@@ -1071,6 +1213,15 @@ class RotationController:
                     updated.get("probe_failures"),
                 )
         self._events_offset = offset + end
+        self._events_cursor_known = True
+        if consumed:
+            # 探活间隔 60s、监控线程 30s 醒一次：不唤醒的话事件也要等半分钟。
+            wake = getattr(self.lease_manager, "request_probe", None)
+            if callable(wake):
+                try:
+                    wake()
+                except Exception:  # noqa: BLE001 — 唤醒失败不影响已抬高的计数
+                    pass
         return consumed
 
     def _update_bringup_backoff(self, now: float, leases: list[rot.LeaseView]) -> None:
@@ -2524,11 +2675,25 @@ class RotationController:
         )
 
     def _loop(self) -> None:
-        while not self._stop.wait(self.tick_interval_s):
+        # plan 仍按 tick_interval_s（默认 30s）；两次 tick 之间只跑轻量的
+        # 死亡事件消费，消费到就唤醒探活——死亡确认才能进秒级。
+        interval = max(1.0, float(self.tick_interval_s))
+        step = max(0.1, min(EXECUTOR_EVENTS_WATCH_INTERVAL_S, interval))
+        next_tick = self.now() + interval
+        while not self._stop.is_set():
+            now = self.now()
+            if now >= next_tick:
+                try:
+                    self.tick(now)
+                except Exception as exc:  # noqa: BLE001 — 控制器异常不能杀掉线程
+                    self._record_alert("tick_failed", f"rotation tick 失败：{exc}")
+                next_tick = self.now() + interval
+                continue
             try:
-                self.tick()
-            except Exception as exc:  # noqa: BLE001 — 控制器异常不能杀掉线程
-                self._record_alert("tick_failed", f"rotation tick 失败：{exc}")
+                self._consume_executor_events(now)
+            except Exception as exc:  # noqa: BLE001 — 事件消费失败不能杀掉线程
+                logger.warning("executor event watch failed error=%s", exc)
+            self._stop.wait(min(step, max(0.1, next_tick - self.now())))
 
     def stop(self) -> None:
         """停后台线程；租约本身不动，回退路径由 _apply_managed_flag 恢复。"""

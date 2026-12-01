@@ -610,9 +610,6 @@ class ExecutorDeathEventTest(DualLeaseFixture):
     def test_config_path_override(self):
         custom = self.dir / "elsewhere" / "death.jsonl"
         custom.parent.mkdir(parents=True, exist_ok=True)
-        custom.write_text(
-            json.dumps({"name": "colab-a", "dead_at": NOW - 5, "reason": "reset"}) + "\n"
-        )
         self.write_config(executor_events_path=str(custom))
         mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
         ctl = rc.RotationController(
@@ -626,6 +623,11 @@ class ExecutorDeathEventTest(DualLeaseFixture):
             now=lambda: NOW,
         )
         self.assertEqual(ctl.executor_events_path(), custom)
+        # 事件必须在控制器启动之后写入：启动前的历史行按设计不重放
+        # （见 test_rotation_executor_events.NoReplayTest）。
+        custom.write_text(
+            json.dumps({"name": "colab-a", "dead_at": NOW - 5, "reason": "reset"}) + "\n"
+        )
         ctl.tick(NOW)
         self.assertEqual(len(mgr.death_events), 1)
 
