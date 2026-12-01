@@ -17,14 +17,14 @@
  *   POST   /api/mcp/<serverId>        proxy one Streamable-HTTP request
  *   GET    /api/mcp/<serverId>        server -> client SSE stream (passthrough)
  *   DELETE /api/mcp/<serverId>        terminate an MCP session (passthrough)
- *   GET    /api/mcp/_servers          diagnostic: allowlisted ids + origin
+ *   GET    /api/mcp/_servers          diagnostic: server count + origin (ids only same-origin)
  *   *      /api/mcp?server=<id>       id may come from the query too
  *
  * Everything not on the allowlist returns 403 with code
  * `MCP_SERVER_NOT_ALLOWED`; a target that is not https / is a private address
  * returns 403 `MCP_SSRF_BLOCKED`; a redirect returns 502 (never followed).
  *
- * Cross-origin policy (audit 1708 / `oa-cors-servers-audit-20261202` §7-S1):
+ * Cross-origin policy (audit 1708 / `oa-cors-servers-audit-20261202` §7-S1+S2):
  * no `access-control-allow-origin` is emitted unless `MCP_PROXY_ORIGIN` names the
  * caller's origin (comma-separated list; `*` = escape hatch), and a request
  * whose `Origin` is not same-origin/allowlisted is refused here with 403
@@ -242,6 +242,16 @@ function allowOriginHeader(request: Request, env: McpProxyEnv): string | null {
   if (!origin) return null;
   if (origin === new URL(request.url).origin) return null;
   return policy.origins.includes(origin) ? origin : null;
+}
+
+/**
+ * Positive same-origin evidence for the diagnostic endpoint: the caller sent an
+ * `Origin` header that equals this Worker's origin. A missing header is *not*
+ * evidence (curl, server-side callers, and any `no-cors` request fail it).
+ */
+function isExplicitlySameOrigin(request: Request): boolean {
+  const origin = requestOrigin(request);
+  return typeof origin === "string" && origin === new URL(request.url).origin;
 }
 
 function cors(env: McpProxyEnv, request: Request): Record<string, string> {
@@ -683,7 +693,22 @@ export async function handleMcpProxy(
   const { servers, origin } = await loadMcpServers({ kv: env.MCP_SERVERS_KV, env: env.MCP_SERVERS });
 
   if (url.pathname === `${MCP_ROUTE}/_servers`) {
-    return json({ servers: Object.keys(servers), origin }, 200, corsHeaders);
+    // Audit 1708 §7-S2: the method gate belongs in front of the body (it used to
+    // sit after it, so POST/DELETE on a read-only diagnostic answered 200).
+    if (request.method.toUpperCase() !== "GET") {
+      return json({ code: "METHOD_NOT_ALLOWED", error: "诊断端点只允许 GET" }, 405, corsHeaders);
+    }
+    const ids = Object.keys(servers);
+    // §7-S2: only the app page (explicit same-origin Origin) sees the id list;
+    // anonymous/cross-origin callers get counts, which is enough to diagnose an
+    // empty allowlist without handing out the enumeration surface.
+    return json(
+      isExplicitlySameOrigin(request)
+        ? { serverCount: ids.length, origin, servers: ids }
+        : { serverCount: ids.length, origin },
+      200,
+      corsHeaders,
+    );
   }
 
   const method = request.method.toUpperCase();
@@ -704,7 +729,11 @@ export async function handleMcpProxy(
   if (!entry) {
     const allowed = Object.keys(servers);
     const response = json(
-      { code: "MCP_SERVER_NOT_ALLOWED", error: `拒绝 MCP server "${serverId}"：不在白名单内`, servers: allowed },
+      {
+        code: "MCP_SERVER_NOT_ALLOWED",
+        error: `拒绝 MCP server "${serverId}"：不在白名单内`,
+        serverCount: allowed.length,
+      },
       403,
       corsHeaders,
     );

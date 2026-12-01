@@ -134,6 +134,9 @@ test("withMcpProxy routes /api/mcp and delegates everything else", async () => {
     {},
   );
   assert.equal(listed.status, 200);
-  const body = (await listed.json()) as { servers: string[] };
-  assert.deepEqual(body.servers, ["demo"]);
+  // Audit 1708 §7-S2: anonymous callers get the count only; the id list is
+  // returned solely for an explicit same-origin Origin.
+  const body = (await listed.json()) as { serverCount: number; servers?: string[] };
+  assert.equal(body.serverCount, 1);
+  assert.equal(body.servers, undefined);
 });
