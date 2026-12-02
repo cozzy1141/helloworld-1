@@ -240,11 +240,17 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
   N=6 时正好推导出 **12 次/账号/天**（合计 72，够 4.35 条常驻）；
 * `8`/`20` 是 clamp 上下界（每账号至少还能拉后继；突发重置不无限放大）。
 
-生效规则：**手写 `max_starts_24h` 的账号永远用手写值**（手动优先），其余账号
-（含自动分配的）用推导值。小时预算（24h/7d）不走推导，保持模板值。
+生效规则（预算优先级统一，调度设计 §4.1）：无分档配置的账号（含自动分配的）
+直接用推导值；配了 `max_starts_24h`（分档/手写）的账号，**有效上限 =
+min(推导值, 分档值)**——分档更小听分档（手动优先），推导更小听推导（按实测
+寿命兜住可持续性）。小时预算（24h/7d）不走推导，始终取分档/配置值（手动配置
+优先于推导，既有裁决 2026-12-02 14:24 不破坏）。
 每次重算记一行日志：`rotation starts budget allocated N=… floor=…
 mean_lifetime_s=… source=… starts_per_account=… reason=… effective={…}`，
 并把同样的 `budget_allocation` / `effective_starts_budget` 写进状态文件。
+`capacity` 块另记每账号有效上限（`per_account_limits`）与按“有效 starts ×
+中位寿命 ÷ 24”估算的 `sustainable_floor`；估算 < `min_serving` 时产
+`sustainable_floor_low` 告警（只告警，不自动改 floor）。
 
 重算触发：账号数变化、`min_serving`/`floor` 变化、寿命来源变化（回退↔实测）、
 寿命漂移超过 ±20%；其余情况下复用上次结果（额度不抖）。重算只影响**后续**

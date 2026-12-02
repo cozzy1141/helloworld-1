@@ -493,27 +493,70 @@ def derive_budget_allocation(
     )
 
 
+def effective_starts_cap(derived: int, tier: int | None) -> int:
+    """有效的每账号 24h 启动上限 = min(L2FIX4 推导值, 分档值)。
+
+    * 无分档（``tier is None``）→ 直接用推导值（无分档配置时行为不变）；
+    * 有分档 → 取两者较小值：分档上限更小时听分档（手动/档位是硬上限），
+      推导更小时听推导（分档高于可持续额度时，用推导兜住，避免把池子
+      算成比实测寿命撑得住的更多常驻）。
+    """
+    if tier is None:
+        return int(derived)
+    return min(int(tier), int(derived))
+
+
 def apply_budget_allocation(
     base: Budget,
     allocation: BudgetAllocation | None,
     *,
     starts_explicit: bool = False,
 ) -> Budget:
-    """把推导出的 starts 套到账号基础预算上（手动优先）。
+    """把推导出的 starts 套到账号基础预算上（预算优先级统一，调度设计 §4.1）。
 
-    * ``starts_explicit=True``（rotation.json 里显式写了 ``max_starts_24h``）
-      → **原样返回**，手动值永远不被推导覆盖；
-    * 否则只替换 ``max_starts_24h``，小时预算保持账号自己的值：现有语义里
-      24h/7d 预算都是 **runtime 小时**，没有“7 天 starts”这个口径，
-      所以“周预算按日预算×7 同步”只对小时数成立（默认 24h/168h）。
+    生效规则：
+
+    * ``allocation is None``（如 N=0）→ 原样返回，小时/次数都用手写值；
+    * ``starts_explicit=False``（账号没配置 ``max_starts_24h``）→ starts 直接用
+      推导值，小时预算保持账号自己的值（无分档配置时行为不变）；
+    * ``starts_explicit=True``（rotation.json 配了分档/手写 ``max_starts_24h``）
+      → **有效上限 = min(推导值, 分档值)**；小时预算取分档值（手动配置优先于
+      推导，既有裁决 2026-12-02 14:24 不破坏——小时预算是 runtime 时长，没有
+      “推导小时”这个口径）。
+
+    即：分档比推导更小时听分档（手动优先），推导比分档更小时听推导（可持续
+    兜底）；两者都只在对方更保守时才生效，优先级统一为“取小”。
     """
-    if starts_explicit or allocation is None:
+    if allocation is None:
         return base
+    derived = int(allocation.per_account_starts)
+    tier = int(base.max_starts_24h) if starts_explicit else None
     return Budget(
         max_hours_24h=base.max_hours_24h,
         max_hours_7d=base.max_hours_7d,
-        max_starts_24h=int(allocation.per_account_starts),
+        max_starts_24h=effective_starts_cap(derived, tier),
     )
+
+
+def estimate_sustainable_floor(
+    effective_starts: Iterable[int], median_lifetime_s: float
+) -> float:
+    """按各账号有效启动上限 × 中位寿命估算可持续常驻（§4.1）。
+
+    每次启动换来一条寿命 ≈ ``median_lifetime_s`` 的租约；N 个账号每天合计
+    ``Σ starts`` 次启动折合 ``Σ starts × 寿命h`` 个租约小时，除 24h 就是平均
+    同时在服务的条数（可持续 floor）：
+
+        sustained = Σ(effective_starts_24h) × (median_lifetime_s / 3600) / 24
+
+    寿命非法/≤0 时回退 ``FALLBACK_MEAN_LIFETIME_S``（与推导同一口径）。
+    负的 starts 视作 0（不抵消别的账号额度）。
+    """
+    total = sum(max(0, int(s)) for s in effective_starts)
+    life_s = float(median_lifetime_s)
+    if not math.isfinite(life_s) or life_s <= 0:
+        life_s = FALLBACK_MEAN_LIFETIME_S
+    return total * (life_s / 3600.0) / 24.0
 
 
 def lifetime_drifted(

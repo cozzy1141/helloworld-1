@@ -217,6 +217,8 @@ ALERT_REPEAT_LIMITED_KINDS = frozenset(
         # 必须限频；自动改派只在真的发生变化时记一次，不必限频。
         "port_conflict_manual",
         "port_conflict_unverified",
+        # 可持续 floor 估算每 tick 都会重算，低于 min_serving 时窗口内只报一次。
+        "sustainable_floor_low",
     }
 )
 #: rotation.json 的 action_history 环形缓冲长度：last_plan 只活一个 tick，
@@ -518,7 +520,8 @@ class AccountConfig:
     backend: str
     port: int
     budget: rot.Budget = field(default_factory=rot.Budget)
-    #: rotation.json 里**显式**写了 ``max_starts_24h``（手动优先，不被动态推导覆盖）。
+    #: rotation.json 里**显式**写了 ``max_starts_24h``（分档/手写上限的判据）。
+    #: 有效值 = min(推导值, 该分档值)：分档更小听分档，推导更小听推导（§4.1）。
     #: 只写了小时预算的账号仍走推导：小时预算是 runtime 时长，starts 是次数，
     #: 两者口径不同，不能因为写了 24h 就冻结次数。
     budget_starts_explicit: bool = False
@@ -536,7 +539,7 @@ def _as_float(doc: dict[str, Any], key: str, default: float, warnings: list[str]
 
 
 def _starts_budget_explicit(raw: Any) -> bool:
-    """账号配置里是否**显式**给了合法的 ``max_starts_24h``（手动优先的判据）。"""
+    """账号配置里是否**显式**给了合法的 ``max_starts_24h``（分档上限的判据）。"""
     if not isinstance(raw, dict):
         return False
     value = raw.get("max_starts_24h")
@@ -772,8 +775,8 @@ def load_rotation_config(
                         if raw_budget is None
                         else _as_budget(raw_budget, warnings, slug)
                     ),
-                    # 显式 starts = 手动优先（不被动态推导覆盖）；只写小时
-                    # 预算的账号仍由账号数推导 starts。
+                    # 显式 starts = 分档/手写上限（有效值 = min(推导, 该值)）；
+                    # 只写小时预算的账号仍由账号数推导 starts。
                     budget_starts_explicit=_starts_budget_explicit(raw_budget),
                 )
     return cfg, accounts, warnings
@@ -2271,16 +2274,14 @@ class RotationController:
             out.append(lifetime)
         return out
 
-    def _lifetime_estimate(
+    def _lifetime_samples(
         self, now: float, rows: list[dict[str, Any]] | None = None
-    ) -> tuple[float, str, int]:
-        """滚动实测平均寿命 → (mean_s, source, samples)。
+    ) -> tuple[list[float], list[float], list[float]]:
+        """合并去重后的寿命样本 → (samples, events, leases)。
 
-        样本来源优先级：executor-events（relay 写的死亡事件，uptime 是实测
-        runtime 寿命）→ 状态历史（租约行的 created/finished）→ 回退 L2FIX3
-        的 ``FALLBACK_MEAN_LIFETIME_S``。两类来源按 ``round(uptime/5s)`` 去重，
-        同一次死亡不会投两票。历史不足 ``MIN_LIFETIME_SAMPLES`` 条就用回退值
-        （调用方在预算日志里标注 ``source=fallback``）。
+        来源：executor-events（relay 死亡事件，uptime 是实测 runtime 寿命）+
+        状态历史（租约行 created/finished）。两类按 ``round(uptime/5s)`` 去重，
+        同一次死亡不会投两票。
         """
         events = self._events_uptimes(now)
         leases = self._lease_uptimes(now, rows)
@@ -2288,11 +2289,41 @@ class RotationController:
         for value in events + leases:
             key = ("", int(round(value / 5.0)))
             seen.setdefault(key, float(value))
-        samples = list(seen.values())
+        return list(seen.values()), events, leases
+
+    def _lifetime_estimate(
+        self, now: float, rows: list[dict[str, Any]] | None = None
+    ) -> tuple[float, str, int]:
+        """滚动实测平均寿命 → (mean_s, source, samples)。
+
+        历史不足 ``MIN_LIFETIME_SAMPLES`` 条就用回退值（调用方在预算日志里标注
+        ``source=fallback``）。
+        """
+        samples, events, leases = self._lifetime_samples(now, rows)
         if len(samples) < rot.MIN_LIFETIME_SAMPLES:
             return float(rot.FALLBACK_MEAN_LIFETIME_S), "fallback", len(samples)
         source = "events" if len(events) >= len(leases) else "leases"
         return sum(samples) / len(samples), source, len(samples)
+
+    def _lifetime_median(
+        self, now: float, rows: list[dict[str, Any]] | None = None
+    ) -> tuple[float, str, int]:
+        """滚动实测**中位**寿命 → (median_s, source, samples)。
+
+        可持续 floor 估算用中位数（对个别超长/超短寿命不敏感）；样本不足同样
+        回退 ``FALLBACK_MEAN_LIFETIME_S`` 并标 ``source=fallback``。
+        """
+        samples, events, leases = self._lifetime_samples(now, rows)
+        if len(samples) < rot.MIN_LIFETIME_SAMPLES:
+            return float(rot.FALLBACK_MEAN_LIFETIME_S), "fallback", len(samples)
+        ordered = sorted(samples)
+        mid = len(ordered) // 2
+        if len(ordered) % 2:
+            median = ordered[mid]
+        else:
+            median = (ordered[mid - 1] + ordered[mid]) / 2.0
+        source = "events" if len(events) >= len(leases) else "leases"
+        return median, source, len(samples)
 
     def _refresh_budget_allocation(
         self,
@@ -2348,12 +2379,11 @@ class RotationController:
         )
         self._budget_alloc = alloc
         # 每次重算一条日志：N、寿命（含来源/样本数/安全系数）、floor、推导值、
-        # 以及每账号**生效**值（手动优先的账号用自己写的次数）。
+        # 以及每账号**生效**值（min(推导, 分档)：分档更小听分档，推导更小听推导）。
         self._budget_effective = {
-            slug: int(
-                ac.budget.max_starts_24h
-                if ac.budget_starts_explicit
-                else alloc.per_account_starts
+            slug: rot.effective_starts_cap(
+                alloc.per_account_starts,
+                int(ac.budget.max_starts_24h) if ac.budget_starts_explicit else None,
             )
             for slug, ac in sorted(self.account_configs.items())
         }
@@ -3430,6 +3460,23 @@ class RotationController:
         plan_cfg_for_capacity = (
             self.config if self.config.enabled else replace(self.config, enabled=True)
         )
+        # 预算优先级统一（§4.1）后的**每账号有效上限**（starts/hours），以及
+        # 按“有效 starts × 中位寿命”估算的可持续 floor。都写进状态供运维核对；
+        # 估算 < min_serving 只告警，绝不自动改 floor。
+        per_account_limits = {
+            acc.slug: {
+                "starts": int(acc.budget.max_starts_24h),
+                "hours_24h": float(acc.budget.max_hours_24h),
+                "hours_7d": float(acc.budget.max_hours_7d),
+            }
+            for acc in accounts
+            if acc.enabled
+        }
+        total_effective_starts = sum(lim["starts"] for lim in per_account_limits.values())
+        median_s, median_source, median_samples = self._lifetime_median(now, rows)
+        sustainable = rot.estimate_sustainable_floor(
+            (lim["starts"] for lim in per_account_limits.values()), median_s
+        )
         self._capacity = {
             "accounts": enabled_accounts,
             "min_serving": rot.effective_min_serving(plan_cfg_for_capacity, enabled_accounts),
@@ -3443,7 +3490,28 @@ class RotationController:
             "starts_total_24h": (
                 self._budget_alloc.total_starts_24h if self._budget_alloc else 0
             ),
+            # 每账号有效上限（min(推导, 分档) 后的真实额度）。
+            "per_account_limits": per_account_limits,
+            # 可持续 floor = Σ有效 starts × 中位寿命h ÷ 24。
+            "median_lifetime_s": round(median_s, 1),
+            "median_lifetime_source": median_source,
+            "median_lifetime_samples": median_samples,
+            "sustainable_floor": int(math.floor(sustainable)),
+            "sustainable_floor_exact": round(sustainable, 3),
+            "effective_starts_total": total_effective_starts,
         }
+        if (
+            self._capacity["min_serving"] > 0
+            and sustainable + 1e-9 < float(self._capacity["min_serving"])
+        ):
+            self._record_alert(
+                "sustainable_floor_low",
+                f"可持续 floor 估算 {sustainable:.2f} < min_serving "
+                f"{self._capacity['min_serving']}（Σ有效 starts {total_effective_starts} × "
+                f"中位寿命 {median_s / 3600.0:.3f}h ÷ 24；不自动改 floor）",
+                sustainable_floor=round(sustainable, 3),
+                min_serving=int(self._capacity["min_serving"]),
+            )
         # 容量已回到下限 = min_serving_unmet 的根因消失，清掉限频游标；
         # 下次真掉下去要能立即再报，而不是继续被上一次的 900s 窗口压住。
         if self._capacity["serviceable"] >= self._capacity["min_serving"]:
