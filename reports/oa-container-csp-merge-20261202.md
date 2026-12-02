@@ -77,4 +77,108 @@ HEAD : c51583bb748e6bd85b2c07212245b674c5b391b5939b40a6d48a17e1dd09e240  (672 by
 
 ⇒ G2 PASS。
 
+## §3 G3 — 全量门禁（PASS）
+
+入口：`bash tests/run_oa_wave3_full_suite.sh`（仓库无可用 `npm test`，基线即为 `exit 1` 占位，未改）。基线树与本刀合并树各自用**独立** `OUT` 跑（首次两跑曾撞同一个 `/tmp/oa-full-build`，已作废重跑；下面数字均来自独立 OUT 的两份日志 `/tmp/suite-base.log`、`/tmp/suite-merge.log`）。
+
+基线树：`git worktree add /tmp/cspmerge-base main`（= `332a79b`，与合并树共用同一 `node_modules`，`npm ci` 按 lock 装 275 包）。
+
+| 树 | tests | pass | fail | skipped |
+|---|---|---|---|---|
+| 基线 `main @ 332a79b` | 423 | 422 | **0** | 1 |
+| 合并树 `a61905e` | 433 | 432 | **0** | 1 |
+
+逐用例对照（TAP `ok/not ok` 名集合 diff）：
+
+- 新增用例 **10**，全部 `ok`：F1×2、F1b×1、F2×7（即 1902 随分支带入的 `tests/oa_container_csp_fix_20261202.test.ts`）。
+- 缺失基线用例 **0**。
+- 既有用例状态变化 **0**（无 pass→fail、无 skip 漂移）。
+- 结论：**0 新增失败**，与基线 423/422/0/1 相比仅多 10 条绿用例。
+
+双 tsc：
+
+```
+./node_modules/.bin/tsc -p tsconfig.json --noEmit      -> rc=0
+./node_modules/.bin/tsc -p tsconfig.app.json --noEmit  -> rc=0
+```
+
+badge 状态机消融（回退诚实化 → 撒谎态复现 → 还原复绿）：用合并树同一份编译产物
+（`/tmp/oa-full-merge/tests/oa_container_csp_fix_20261202.test.js`），只换 `OA_REPO_ROOT` 下的 `src/index.js` 变体：
+
+| 变体 | 变异 | 结果 |
+|---|---|---|
+| `OK`（未变异=合并树） | — | 10/10 pass，**0 fail** |
+| `A1`（回退诚实化） | `<span id="b-state">待启动</span>` → `就绪`（1876 恒亮撒谎态） | `not ok 4 - F2: 静态 HTML 不再预置恒亮「就绪」（消融护栏）` ⇒ **1 fail** |
+| `A2`（撒谎提前） | `setBootState('booting')` → `setBootState('ready')`（resolve 前就宣称就绪） | `not ok 5 - F2: 初始态=待启动…`、`not ok 7 - F2: boot 超时 → 失败态…` ⇒ **2 fail** |
+
+⇒ 消融双向有效（回退必红、还原必绿），G3 PASS。
+
+## §4 G4 — 真机冒烟（PASS；文件 IO 项仅记录现状）
+
+环境：租约执行侧 `./node_modules/.bin/wrangler dev --local --port 8787`（真实 Worker 路由，非静态拷贝）；本地构建 `npm run build:wave3` ⇒ `✓ built in 26.80s`（构建产物不被 git 跟踪，`git status` 干净）。agent-browser `0.45.0`（`/tools/node/bin`），Chrome 158.0.8127.91，按流程先 `skills get core`、`skills get dogfood`，会话 `--session cspmerge`。
+
+响应头实测（合并树本地服务）：
+
+```
+/lab       frame-src https://stackblitz.com https://*.webcontainer.io https://*.stackblitz.io
+/lab       Referrer-Policy: strict-origin-when-cross-origin
+/container Referrer-Policy: strict-origin-when-cross-origin
+```
+
+### 4.1 /lab boot ready + badge 三态
+
+| 采样 | `__piLabBootState()` | `#b-state` |
+|---|---|---|
+| 打开未点（idle） | `{"state":"idle",...,"booted":false}` | `待启动` |
+| 点「启动运行时」后 | `{"state":"booting","elapsedSec":4,...}` | `启动中 4s` |
+| boot() resolve 后 | `{"state":"ready","booted":true}` | `就绪`（同期 `#b-boot` = `运行时：就绪`） |
+| 失败态（第二标签页注入 `__piWebContainerFactory = () => Promise.reject(...)`） | `{"state":"failed","reason":"G4 合成失败探针：工厂拒绝"}` | `启动失败：G4 合成失败探针：工厂拒绝` / `运行时：启动失败` |
+
+- **/lab boot ready**：5 次采样内 booting → ready（`启动中 4s` → `就绪`），与 1931 V3 的 5–6s 同量级 ✅
+- **badge 三态**：待启动 / 启动中 Ns / 就绪 / 启动失败：<原因> 实测齐备；全程 `badgeState` 与 `state` 一致（探针 `window.__piLabBootState()` 直读，无法与徽标文字串通）✅
+
+### 4.2 console / pageerror / 失败请求
+
+```
+agent-browser console  -> 空（无任何消息）
+agent-browser errors   -> 空（无 page error）
+network requests       -> 15 条，全部 200，0 条 4xx/5xx/failed
+  其中关键承重：GET https://stackblitz.com/headless?coep=require-corp&version=1.6.4 (Document) 200
+                GET https://*.w-corp-staticblitz.com/iframe.343e849c.html (Document) 200
+```
+
+原始请求清单落库 `reports/oa-container-csp-merge-20261202/g4-requests.txt`。⇒ console/pageerror/失败请求 **全 0** ✅
+（`stackblitz.com/headless` 这个 Document 请求 200 就是「frame-src + Referrer-Policy」双因修复在真机上的直接证据：1876 里它是被 CSP 拦掉 / 无 Referer 不回包的那一条。）
+
+### 4.3 Pyodide `print(1+1)` 回归
+
+驱动真实 `/sandbox` 路由（`pi-execute` / `pi-result` postMessage 协议，Pyodide 经本站 `/proxy/pyodide/**` 加载）：
+
+```json
+{"type":"pi-result","token":"g4py","logs":["2"],"error":null,"files":[],"durationMs":10337,"filesWritten":0}
+```
+
+⇒ **2**，无错误，10.3s ✅（`ASSET_CSP`/SANDBOX 的 `wasm-unsafe-eval` 未被本刀影响，与 G2 的块级 sha 一致）
+
+### 4.4 文件 IO 项：只记录现状（**不判本刀 FAIL**）
+
+合并树上用 `window.__piLabRun` 做两条纯观察探针（不改任何代码）：
+
+| 探针 | 结果 | 归类 |
+|---|---|---|
+| `cwd:'/workspace'` + `node probe.js` | `error: no such file or directory`，`durationMs:125`，logs 空 | 与 1902 F3「/workspace 对进程不可见」同族症状 |
+| `cwd:'/'` + `node probe.js` | `exitCode:0`；`PWD /home/hictbao…`；`LS ["probe.js"]`；`WROTE`；`READ hi` | 进程内 fs 正常、mount 文件可见 |
+
+保持 1931 V6 结论：该项为**环境性 BLOCKED**（零 CSP 裸探针同症状，与本改动无关），1937 根因探针在跑，处置排合入后。本刀只记录，不进 G4 判定。
+
+### 4.5 截图（均 ≤200KB，无账号/凭据信息）
+
+| 文件 | 内容 | 大小 |
+|---|---|---|
+| `g4-lab-idle.png` | 初次打开：`待启动` / `运行时：未启动` | 110 KB |
+| `g4-lab-ready.png` | boot 完成：`就绪` / `运行时：就绪` | 118 KB |
+| `g4-lab-failed.png` | 合成失败探针：`启动失败：<原因>` / `运行时：启动失败` | 122 KB |
+
+⇒ G4 PASS（文件 IO 项按约定只记录现状）。
+
 OA-CONTAINER-CSP-MERGE-INIT

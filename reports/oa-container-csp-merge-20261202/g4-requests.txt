@@ -1,0 +1,15 @@
+[135703.2] GET https://esm.sh/@webcontainer/api@1.6.4 (Script) 200
+[135703.3] GET https://esm.sh/@webcontainer/api@1.6.4/es2022/dist/preview-message-types.mjs (Script) 200
+[135703.4] GET https://esm.sh/@webcontainer/api@1.6.4/es2022/utils.mjs (Script) 200
+[135703.5] GET https://esm.sh/@webcontainer/api@1.6.4/es2022/api.mjs (Script) 200
+[BFCA701BCEB1876516EA5995878F2217] GET https://stackblitz.com/headless?coep=require-corp&version=1.6.4 (Document) 200
+[7AA1A6317DB29FFC961BA5E89B4DF663] GET https://hictbao6k0dag4356xxm0fejxufuzb-bekj.w-corp-staticblitz.com/iframe.343e849c.html (Document) 200
+[F720FC8948EE5B1C4A067450C41F7649] GET blob:https://stackblitz.com/47128600-1f44-46ef-a1a0-69be0484542c (Script)
+[135791.13] GET https://w-corp-staticblitz.com/full_bin_index.343e849c (Fetch) 200
+[6F661B13D0E7496095D77B1A8C668C8B] GET https://hictbao6k0dag4356xxm0fejxufuzb-bekj.w-corp-staticblitz.com/filesystem-worker.343e849c.js (Script)
+[135910.4] GET https://w-corp-staticblitz.com/fs_bg.343e849c.wasm (Fetch) 200
+[135910.6] GET https://w-corp-staticblitz.com/internal_bindings_bg.343e849c.wasm (Fetch) 200
+[9FA46C70B48D291D81981527AC91EDE2] GET blob:https://hictbao6k0dag4356xxm0fejxufuzb-bekj.w-corp-staticblitz.com/5385b82a-4abd-47d2-964d-95fb8559a80b (Script)
+[F887609F1DA791D11E2B9F01056F8CB5] GET blob:https://hictbao6k0dag4356xxm0fejxufuzb-bekj.w-corp-staticblitz.com/cb11b1f0-f236-44fa-a2d9-5b0102bad2a6 (Script)
+[62E2E28CA3FCA1B74DEBAC5DF5B678C0] GET blob:https://hictbao6k0dag4356xxm0fejxufuzb-bekj.w-corp-staticblitz.com/433d94ba-9a35-4611-bf42-81fa756d1b35 (Script)
+[16F539B6A41FD1957A2EE6A0760D33EF] GET https://stackblitz.com/.localservice@preview.shared_worker.343e849c.js (Script)
