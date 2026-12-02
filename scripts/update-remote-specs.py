@@ -155,7 +155,8 @@ def main() -> int:
                 else:
                     platform["sha256"] = sha
                     data["version"] = new_version
-            if env_changed and not args.check:
+            # 写盘条件：sha 变了（版本 bump）或 env 被补过；两者都幂等。
+            if not args.check and (env_changed or old_sha != sha):
                 if action == "unchanged":
                     action = "env"
                 atomic_write_json(path, data)
