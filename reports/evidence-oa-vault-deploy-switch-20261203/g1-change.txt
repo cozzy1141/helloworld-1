@@ -1,0 +1,49 @@
+# G1 — switch content verification (@891733d, branch oa-vault-deploy-switch-20261202)
+date_utc: 2026-12-02T19:32:51Z
+branch_head: 891733d77c49b82ac5ae43bf06ebdaf6c941dfa6
+branch_tree: f0d8341d9f422a762f9449ea9a510743037f9ef7
+baseline_main: 5b3449cff3f48a8215021d4310b795825cf93969
+baseline_tree: feb8d2a92ad2d7708d81e2f24432fb59e63d6eea
+
+## commits on branch vs main
+891733d feat(oa-vault-deploy-switch): default secret source to vault, explicit env fallback
+7e72fc8 chore(oa-vault-deploy-switch): skeleton branch self-verify
+
+## diffstat 5b3449c..HEAD
+ src/execution/host-credentials.ts      | 20 +++++++++++++-------
+ src/execution/vault-session.ts         |  8 ++++----
+ src/providers/credential.ts            | 15 ++++++++-------
+ src/ui/VaultUnlockPanel.tsx            |  4 ++--
+ tests/composer_model_menu.test.tsx     |  7 +++++++
+ tests/oa_secret_resolver_adopt.test.ts | 28 +++++++++++++++++++++-------
+ tests/oa_secret_vault_wiring.test.ts   |  6 ++++--
+ 7 files changed, 59 insertions(+), 29 deletions(-)
+
+## S3 wiring mount point untouched?
+wave3-app.tsx changed: NO (0 diff) — S3 mount point untouched
+git diff --quiet 5b3449c..HEAD -- src/app/wave3-app.tsx : rc=0 (identical)
+
+## default source (switch target)
+91:  const raw = env[OA_SECRET_SOURCE_KEY] ?? "vault";
+## idle timeout (must stay 15 min = 900000)
+41:export const DEFAULT_VAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+
+## VaultUnlockPanel.tsx change (expect docs/comments only)
+diff --git a/src/ui/VaultUnlockPanel.tsx b/src/ui/VaultUnlockPanel.tsx
+index 1ebb93f..ec2a2a6 100644
+--- a/src/ui/VaultUnlockPanel.tsx
++++ b/src/ui/VaultUnlockPanel.tsx
+@@ -14,8 +14,8 @@
+  *   - Validation failures (empty / too short / wrong passphrase) show visible
+  *     text and perform zero network requests; the component never calls fetch.
+  *   - No vault handle → `VAULT-UNAVAILABLE`, never a silent env downgrade.
+- *   - `OA_SECRET_SOURCE` is never read or written here; its default stays `env`
+- *     and the env-mode credential path is byte-for-byte unchanged.
++ *   - `OA_SECRET_SOURCE` is never read or written here; its default is now
++ *     `vault` (deployment switch), with explicit `env` as the rollback.
+  *
+  * Ownership: UI group (vault unlock surface).
+  */
+
+## typecheck
+tsc -p tsconfig.app.json rc=0 (no diagnostics)
