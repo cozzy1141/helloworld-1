@@ -337,3 +337,48 @@ func TestPageHasSettingsUI(t *testing.T) {
 		}
 	}
 }
+
+// TestSettingsSaveBackendsPreservesAllowedRoots：dash 保存 backends 时不得清掉
+// 顶层 allowed_roots（本地后端 cwd 白名单的生成源）。saveBackends 以 router.Config
+// 全量读写，allowed_roots 是该结构体字段，故应原样保留。
+func TestSettingsSaveBackendsPreservesAllowedRoots(t *testing.T) {
+	dir := t.TempDir()
+	backendsPath := filepath.Join(dir, "backends.json")
+	raw := `{"health_ttl_s":1,` +
+		`"allowed_roots":{"local":["/home/collin/bridge","/tmp"]},` +
+		`"backends":[` +
+		`{"name":"agent","url":"http://127.0.0.1:9","token":"SECRET-TOKEN","priority":100,"session":true,"exec":true,"max_concurrent":6},` +
+		`{"name":"local","local":true,"priority":0,"session":true,"exec":true}]}` + "\n"
+	if err := os.WriteFile(backendsPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := router.Load(backendsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schedPath := filepath.Join(dir, "sched.json")
+	if err := os.WriteFile(schedPath, []byte(`{"mode":"enforce"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := New(rt, Config{History: 5, BackendsPath: backendsPath, SchedPolicyPath: schedPath})
+	srv := httptest.NewServer(c.Handler("admin:pass"))
+	t.Cleanup(srv.Close)
+
+	// 前端保存时不传 allowed_roots（该字段不在 settings 请求里）。
+	code, body := postSettings(t, srv.URL+"/api/settings",
+		`{"op":"save_backends","backends":[`+
+			`{"name":"agent","url":"http://127.0.0.1:9","priority":90,"session":true,"exec":true,"max_concurrent":6},`+
+			`{"name":"local","local":true,"priority":0,"session":true,"exec":true}]}`,
+		true, true)
+	if code != http.StatusOK || body["ok"] != true {
+		t.Fatalf("合法保存应 200，得到 %d %v", code, body)
+	}
+	after, _ := os.ReadFile(backendsPath)
+	if !strings.Contains(string(after), `"allowed_roots"`) ||
+		!strings.Contains(string(after), `/home/collin/bridge`) {
+		t.Fatalf("保存后 allowed_roots 被清掉了：%s", after)
+	}
+	if got := rt.Config().AllowedRoots["local"]; len(got) == 0 {
+		t.Fatalf("热重载后 allowed_roots[local] 丢失：%v", rt.Config().AllowedRoots)
+	}
+}

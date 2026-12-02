@@ -356,6 +356,16 @@ func (s *execSession) dispatch() {
 		}
 		prevBackend = b.Name
 		if b.Local {
+			// 本地执行原本无 cwd 限制（runLocalExec 直接 chdir）。按
+			// backends.json 的 allowed_roots[<local 后端>] 白名单收紧：
+			// 未配置时 fail-open（保持旧行为），配置后白名单外一律拒绝。
+			if !s.rt.CwdFits(b, s.localCwd) {
+				msg := fmt.Sprintf("本地 cwd %q 不在后端 %q 的 allowed_roots 白名单内，拒绝执行",
+					s.localCwd, b.Name)
+				s.endTask(1, msg, remoteStats{}, 0)
+				fmt.Fprintf(os.Stderr, "bridge exec: %s (trace=%s)\n", msg, s.traceID)
+				os.Exit(1)
+			}
 			t0 := time.Now()
 			code := runLocalExec(s.ctx, s.f.argv, s.localCwd, s.f.timeout, s.traceID)
 			s.endTask(code, "", remoteStats{}, time.Since(t0))

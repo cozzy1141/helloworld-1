@@ -65,6 +65,7 @@ func cmdServe(args []string) {
 	childHome := fs.String("child-home", envOr("BRIDGE_CHILD_HOME", "/tmp"), "子进程的 HOME（claude 等需要持久 HOME 的 agent）；pi 的配置/会话目录另由 PI_CODING_AGENT_DIR 固定为 /tmp/.pi/agent（env BRIDGE_REMOTE_AGENT_DIR）")
 	envPass := fs.String("env-passthrough", envOr("BRIDGE_ENV_PASSTHROUGH", ""), "逗号分隔：从 serve 环境透传给子进程的变量（如 Colab 的 LD_LIBRARY_PATH）")
 	connect := fs.String("connect", "", "必填：relay 注册端点，如 wss://relay:8780/v1/tunnel/register")
+	leaseID := fs.String("lease-id", envOr("BRIDGE_LEASE_ID", envOr("BRIDGE_RUNTIME_ID", "")), "租约标识：colab 执行端注册时带给 relay 校验（env BRIDGE_LEASE_ID，缺省回落到 BRIDGE_RUNTIME_ID——colab bootstrap 已把租约 ID 写进该变量）；常驻执行端留空")
 	reconnectDelay := fs.Duration("reconnect-delay", 1*time.Second, "断线重连基础间隔（指数退避，封顶 30s）")
 	watchdog := fs.Duration("watchdog-timeout", envDuration("BRIDGE_WATCHDOG_TIMEOUT", 3*time.Minute), "隧道连续失联超过此时长就退出（让 systemd 重启）；0 关闭（env BRIDGE_WATCHDOG_TIMEOUT）")
 	fs.Parse(normalizeBoolFlags(args))
@@ -217,7 +218,7 @@ func cmdServe(args []string) {
 	} else {
 		log.Printf("session capacity: fixed max_sessions=%d（设置 BRIDGE_SESSION_MEM_MB 可改为动态）", cfg.MaxSessions)
 	}
-	code := runReverse(registerURL, *name, token, handler, *reconnectDelay, *watchdog, sig, srv.LiveSessions)
+	code := runReverse(registerURL, *name, token, strings.TrimSpace(*leaseID), handler, *reconnectDelay, *watchdog, sig, srv.LiveSessions)
 	if code != 0 {
 		// watchdog 主动退出：先把会话进程组收掉，再让 systemd 重启我们。
 		srv.Close()
@@ -295,7 +296,7 @@ const stableAfter = 30 * time.Second
 //
 // 从未连上过（relay 还没发布、DNS 没起来）只告警不退出：重启既解决不了
 // 配置错，还会把 systemd 打进 start-limit 失败态，反而更难自愈。
-func runReverse(registerURL, name, token string, handler http.Handler, baseDelay, watchdog time.Duration, sig <-chan os.Signal, liveSessions func() int) int {
+func runReverse(registerURL, name, token, lease string, handler http.Handler, baseDelay, watchdog time.Duration, sig <-chan os.Signal, liveSessions func() int) int {
 	if baseDelay <= 0 {
 		baseDelay = time.Second
 	}
@@ -356,7 +357,7 @@ func runReverse(registerURL, name, token string, handler http.Handler, baseDelay
 		}
 
 		dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Second)
-		tm, err := relay.Dial(dctx, registerURL, name, token, tunnel.Options{})
+		tm, err := relay.DialWithLease(dctx, registerURL, name, token, lease, tunnel.Options{})
 		dcancel()
 		if err != nil {
 			log.Printf("reverse: register failed: %v", err)

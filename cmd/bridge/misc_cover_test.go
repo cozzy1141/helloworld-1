@@ -275,7 +275,7 @@ func TestServeEnvHelpers(t *testing.T) {
 func TestRunReverseSignal(t *testing.T) {
 	sig := make(chan os.Signal, 1)
 	sig <- syscall.SIGINT
-	code := runReverse("ws://127.0.0.1:1/v1/tunnel/register", "agent", "token-0123456789abcdefghij", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}), time.Second, time.Minute, sig, nil)
+	code := runReverse("ws://127.0.0.1:1/v1/tunnel/register", "agent", "token-0123456789abcdefghij", "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}), time.Second, time.Minute, sig, nil)
 	if code != 0 {
 		t.Fatalf("收到信号应返回 0，得到 %d", code)
 	}
@@ -288,7 +288,7 @@ func TestRunReverseRetryThenSignal(t *testing.T) {
 		sig <- syscall.SIGTERM
 	}()
 	start := time.Now()
-	code := runReverse("ws://127.0.0.1:1/v1/tunnel/register", "agent", "token-0123456789abcdefghij", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}), 10*time.Millisecond, 0, sig, nil)
+	code := runReverse("ws://127.0.0.1:1/v1/tunnel/register", "agent", "token-0123456789abcdefghij", "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}), 10*time.Millisecond, 0, sig, nil)
 	if code != 0 {
 		t.Fatalf("重连循环收到信号应返回 0，得到 %d", code)
 	}

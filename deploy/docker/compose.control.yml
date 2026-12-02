@@ -26,8 +26,8 @@
 # - dash 必须 pid: host：/proc 与 kill 要看宿主，否则本地进程卡片失真
 #   （沿用 run-control-docker.sh 的做法；cgroupns 在 compose 里没有对应字段，
 #   所以 dash 的 codeg.service cgroup 水位在容器里可能不如宿主准，这是已知取舍）。
-# - tunnel 用 autossh：转发断了 autossh 自己退出，Docker 再拉起；
-#   健康检查直接从执行端探 18991，沿用 offload-keepalive.sh 的 remote_tcp_open 做法。
+# - 反向隧道 tunnel（autossh -R 到执行端）已于 2026-12-02 删除：其目标执行端已下线，
+#   保留只会反复重连失败。如未来恢复执行端，需重新评估是否需要 SSH 反向隧道。
 # - path-mirror 是唯一还留着轮询的 service：每 60s 跑一次，幂等、已镜像时立即返回；
 #   不需要绝对路径镜像就 `docker compose stop path-mirror`。
 
@@ -266,56 +266,6 @@ services:
       retries: 3
       start_period: 5s
 
-  # SSH -R 隧道：18991 -> 18990，18996 -> 18995；autossh 断了自己退出，Docker 再拉起
-  tunnel:
-    <<: *control-image
-    container_name: bridge-tunnel
-    depends_on:
-      mcp-relay:
-        condition: service_healthy
-      mcp-bridge:
-        condition: service_healthy
-    environment:
-      HOME: /home/bridge
-      AUTOSSH_GATETIME: "0"
-    volumes:
-      - /home/collin/.ssh:/home/bridge/.ssh:rw
-    tmpfs:
-      - /tmp
-    pids_limit: 64
-    entrypoint: ["autossh"]
-    command:
-      - "-M"
-      - "0"
-      - "-N"
-      - "-o"
-      - StrictHostKeyChecking=accept-new
-      - "-o"
-      - BatchMode=yes
-      - "-o"
-      - ConnectTimeout=10
-      - "-o"
-      - ServerAliveInterval=15
-      - "-o"
-      - ServerAliveCountMax=3
-      - "-o"
-      - ExitOnForwardFailure=yes
-      - "-R"
-      - 127.0.0.1:18991:127.0.0.1:18990
-      - "-R"
-      - 127.0.0.1:18996:127.0.0.1:18995
-      - "root@8.219.203.228"
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "ssh -o BatchMode=yes -o ConnectTimeout=5 root@8.219.203.228 \"timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/18991'\"",
-        ]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-
   # transcript 双向同步 daemon：控制面 ~/.claude/projects <-> 执行端
   transcript-sync:
     <<: *control-image
@@ -326,7 +276,10 @@ services:
     volumes:
       - /home/collin/.claude:/home/bridge/.claude:rw
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
-      - /home/collin/.ssh:/home/bridge/.ssh:rw
+      # .ssh 整体只读；仅 known_hosts 单文件可写（ssh accept-new 以 O_APPEND
+      # 原地追加，不 rename，单文件 bind mount 的 inode 保持有效）。
+      - /home/collin/.ssh:/home/bridge/.ssh:ro
+      - /home/collin/.ssh/known_hosts:/home/bridge/.ssh/known_hosts:rw
     tmpfs:
       - /tmp
     pids_limit: 64
@@ -364,11 +317,11 @@ services:
   path-mirror:
     <<: *control-image
     container_name: bridge-path-mirror
-    depends_on:
-      tunnel:
-        condition: service_started
     volumes:
-      - /home/collin/.ssh:/home/bridge/.ssh:rw
+      # .ssh 整体只读；仅 known_hosts 单文件可写（path-mirror 的 ensure_known_hosts
+      # 及 ssh accept-new 均以 O_APPEND 原地追加，不 rename）。
+      - /home/collin/.ssh:/home/bridge/.ssh:ro
+      - /home/collin/.ssh/known_hosts:/home/bridge/.ssh/known_hosts:rw
       - /home/collin/bridge/deploy/exec-path-mirror.sh:/home/bridge/deploy/exec-path-mirror.sh:ro
     tmpfs:
       - /tmp
