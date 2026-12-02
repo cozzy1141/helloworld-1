@@ -231,6 +231,10 @@ class RotationConfig:
     #: 的口径：N=6、floor=3、寿命 5215.6s 时推导出 12/账号/天。
     budget_safety_factor: float = DEFAULT_BUDGET_SAFETY_FACTOR
     pool: PoolConfig = field(default_factory=PoolConfig)
+    #: 端口保留集（rotation.json 顶层 ``reserved_ports``）：自动分配与端口
+    #: 对账都跳过。默认空——正常靠宿主试绑探测兜底；这个开关用于“现在是空
+    #: 的但永远别分配”的端口（宿主 nginx stream 的 Xray 入站等）。
+    reserved_ports: tuple[int, ...] = ()
 
 
 # ── Action：决策层唯一输出 ──────────────────────────────────────────────────
