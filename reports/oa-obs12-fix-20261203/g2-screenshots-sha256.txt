@@ -1,0 +1,5 @@
+# screenshot sha256
+3eb49e26b04e00883864dbad93faa9c591f6472dc910b35963712f774169afe9  /work/oa-obs12-fix-20261203-5e01cebb/repo/reports/oa-obs12-fix-20261203/obs1-banner.png
+97a6b82119a8d88246ac3eac6a2ba1277130dc1d1c71b2dadcef4e84dfc07f9f  /work/oa-obs12-fix-20261203-5e01cebb/repo/reports/oa-obs12-fix-20261203/obs1-cleared.png
+-rw-r--r-- 1 root root 226982 Dec  2 22:36 /work/oa-obs12-fix-20261203-5e01cebb/repo/reports/oa-obs12-fix-20261203/obs1-banner.png
+-rw-r--r-- 1 root root 219183 Dec  2 22:36 /work/oa-obs12-fix-20261203-5e01cebb/repo/reports/oa-obs12-fix-20261203/obs1-cleared.png

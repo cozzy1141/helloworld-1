@@ -1,0 +1,5 @@
+# OBS-1: in-page performance.now — click [mcp-server-retry] until [mcp-failures] is removed
+# (single clean cycle; stub toggled to success before click)
+# measured: 43 ms  (requirement <= 1800 ms)  -> PASS
+# after: mcp-failures count = 0 ; mcp-server-status data-state = connected
+result (raw): {"cleared":true,"ms":43,"state":"connected"}

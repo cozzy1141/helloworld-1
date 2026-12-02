@@ -1,0 +1,34 @@
+=== ablation start HEAD=e61d174 ===
+--- Leg A: remove clearFailures(id) on successful connect (mcp-registry.ts:321) ---
+diff after legA:
+ src/app/mcp-registry.ts | 1 -
+ 1 file changed, 1 deletion(-)
+not ok 1 - OBS-1: a successful retry clears the failure banner within ≤1.8s
+ok 2 - OBS-2: settings expose an independent retry control for a failed server
+# tests 2
+# pass 1
+# fail 1
+restored: 0 diff lines (0=clean)
+--- Leg B: remove independent retry control block (McpServerConfig.tsx:132-148) ---
+diff after legB:
+ src/ui/McpServerConfig.tsx | 17 -----------------
+ 1 file changed, 17 deletions(-)
+ok 1 - OBS-1: a successful retry clears the failure banner within ≤1.8s
+not ok 2 - OBS-2: settings expose an independent retry control for a failed server
+# tests 2
+# pass 1
+# fail 1
+restored: 0 lines (0=clean)
+--- Leg C: configStore.subscribe load-bearing (store-side edit clears stale banner) ---
+with subscription (HEAD):
+{"before":1,"after":0}
+without subscription (ablated):
+{"before":1,"after":0}
+restored: 0 diff lines (0=clean)
+--- Leg C (corrected): subscription reconciles DIRECT store mutation (bypass updateConfig wrapper) ---
+NOTE: updateConfig wrapper itself clears errors via clearServerTools(); direct store write isolates subscribe().
+with subscription (HEAD):
+{"before":1,"after":0,"subscribed":"n/a"}
+without subscription (ablated):
+{"before":1,"after":1,"subscribed":"n/a"}
+restored: 0 diff lines (0=clean)
