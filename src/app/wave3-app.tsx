@@ -57,7 +57,9 @@ import { DiffPreview, type FileChange } from "../ui/DiffPreview.tsx";
 import { McpToolsPanel } from "../ui/McpToolsPanel.tsx";
 import { GlobalSearch, useGlobalSearchShortcut } from "../ui/GlobalSearch.tsx";
 import { SessionTree } from "../ui/SessionTree.tsx";
-import { SnapshotVaultPanel } from "../ui/SnapshotStoragePanel.tsx";
+import { SnapshotVaultPanel, type SnapshotBackend } from "../ui/SnapshotStoragePanel.tsx";
+import type { AsyncSnapshotStorage } from "../execution/snapshot-storage-async.ts";
+import type { VaultSession, VaultSessionSnapshot } from "../execution/vault-session.ts";
 import { TaskPanel } from "../ui/TaskPanel.tsx";
 import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx";
 import type { ExecutionBackend, ExecutionBackendKind } from "../contracts/execution-backend.ts";
@@ -91,6 +93,15 @@ export interface Wave3AppOptions {
   credentialResolver?: CredentialResolver;
   /** Optional vault entry name; does not change env-mode values. */
   credentialKey?: string;
+  /**
+   * S3 wiring: host-injected snapshot storage. Absent means the panel keeps its
+   * current default (plain IDB) — the pre-wiring behaviour, unchanged.
+   */
+  snapshotStorage?: AsyncSnapshotStorage | null;
+  /** Declared snapshot backend; only "vault+async" enables the locked surface. */
+  snapshotBackend?: SnapshotBackend;
+  /** Host-owned vault session; the unlock panel and this shell share it. */
+  vaultSession?: VaultSession;
   budgetLimits?: ConstructorParameters<typeof Budget>[0];
   /**
    * Stored per-session id to reuse on restore (from the session JSONL header).
@@ -117,6 +128,10 @@ export interface Wave3Services {
   /** Optional credential resolver injected by the host (vault mode only). */
   credentialResolver?: CredentialResolver;
   credentialKey?: string;
+  /** S3 wiring: snapshot storage/backend + shared vault session (vault mode only). */
+  snapshotStorage?: AsyncSnapshotStorage | null;
+  snapshotBackend?: SnapshotBackend;
+  vaultSession?: VaultSession;
   /** models.dev snapshot (vendored, never fetched at runtime). */
   catalog: CatalogSnapshot;
   catalogAsOf: string;
@@ -129,6 +144,12 @@ export interface Wave3Services {
   /** Contract tools declared to the generation turn (empty when no backend). */
   generationTools: Tool[];
 }
+
+/** Stable identity for "no vault session injected" (SSR + client agree). */
+const UNAVAILABLE_VAULT_SNAPSHOT = Object.freeze({
+  status: "unavailable",
+  source: "none",
+}) as unknown as VaultSessionSnapshot;
 
 const SYSTEM_PROMPT =
   "You are the one-agent assistant. Sessions are a JSONL tree; tools run either in a browser sandbox " +
@@ -231,6 +252,9 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     registry,
     ...(options.credentialResolver ? { credentialResolver: options.credentialResolver } : {}),
     ...(options.credentialKey ? { credentialKey: options.credentialKey } : {}),
+    ...(options.snapshotStorage ? { snapshotStorage: options.snapshotStorage } : {}),
+    ...(options.snapshotBackend ? { snapshotBackend: options.snapshotBackend } : {}),
+    ...(options.vaultSession ? { vaultSession: options.vaultSession } : {}),
     catalog,
     catalogAsOf,
     usage,
@@ -335,6 +359,33 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
   const busyRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+
+  // S3 wiring (B4/B9): the host owns the vault session; subscribe so the
+  // snapshot panel re-reads on lock transitions. No session → unavailable.
+  const vaultSession = services.vaultSession;
+  const subscribeVault = useCallback(
+    (listener: () => void) => (vaultSession ? vaultSession.subscribe(listener) : () => {}),
+    [vaultSession],
+  );
+  const vaultRead = useCallback(
+    () => vaultSession?.snapshot() ?? UNAVAILABLE_VAULT_SNAPSHOT,
+    [vaultSession],
+  );
+  const vaultSnapshot = useSyncExternalStore(subscribeVault, vaultRead, vaultRead);
+  const vaultStatus = vaultSession ? vaultSnapshot.status : "unavailable";
+
+  // R11: the shell owns the injected session and disposes it exactly once.
+  useEffect(() => {
+    if (!vaultSession) return;
+    return () => vaultSession.dispose();
+  }, [vaultSession]);
+
+  /** Panel props come straight from host injection (B3); no new default. */
+  const snapshotSource = useMemo(() => {
+    if (services.snapshotStorage === undefined) return {};
+    const locked = vaultSession ? vaultStatus !== "unlocked" : services.snapshotBackend === "vault+async";
+    return { storage: services.snapshotStorage, backend: services.snapshotBackend, locked };
+  }, [services.snapshotStorage, services.snapshotBackend, vaultSession, vaultStatus]);
 
   const subscribeApprovals = useCallback((listener: () => void) => approvals.subscribe(listener), [approvals]);
   const approvalSnapshot = useSyncExternalStore(
@@ -915,7 +966,11 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         <div className="wb-sidebar-bottom">
           {/* 14C2 vault 最小解锁 UI：句柄来自既有 credentialResolver 注入面；
               未注入时面板显示 VAULT-UNAVAILABLE，凭据路径保持 env 默认。 */}
-          <VaultUnlockPanel resolver={services.credentialResolver ?? null} verifyKey={services.credentialKey ?? null} />
+          <VaultUnlockPanel
+            session={vaultSession}
+            resolver={services.credentialResolver ?? null}
+            verifyKey={services.credentialKey ?? null}
+          />
           <div className="wb-user-row" data-testid="user-row">
             <span className="wb-avatar" aria-hidden="true">stick</span>
             <span className="wb-user-name">stickland1101</span>
@@ -1229,7 +1284,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           {/* S3-B 只读面：快照/存储元数据面板。纯插入，无写路径；vault 未解锁时显锁定态，
               解锁入口沿用 14C2 vault 解锁 UI，本面板不自建解锁流程。 */}
           <section className="wb-panel-section" data-testid="snapshot-vault-section" aria-label="快照与存储">
-            <SnapshotVaultPanel />
+            <SnapshotVaultPanel key={vaultStatus} {...snapshotSource} />
           </section>
           <section className="wb-panel-section" aria-label="终端">
             <Terminal buffer={terminal} approval={approvals} onSubmit={onTerminal} />
