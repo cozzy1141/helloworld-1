@@ -1,0 +1,281 @@
+/**
+ * Vault unlock panel (OA 14C2 minimal UI, 2026-12-02).
+ *
+ * New file on purpose: the shipped entry (`src/app/main.tsx`) is untouched and
+ * `wave3-app.tsx` only gains one import + one JSX element (pure insertion) that
+ * hands the already-injected `services.credentialResolver` to this panel.
+ *
+ * Copy contract (ISSUES #203 / user decision 2026-12-02 13:49 CST):
+ *   - The passphrase is held in this page's memory only. Refreshing/closing the
+ *     page loses it and it CANNOT be recovered — that sentence is always visible
+ *     in the unlock form.
+ *   - There is deliberately no "remember me" / "save to browser" control and no
+ *     localStorage/IndexedDB write anywhere in this file.
+ *   - Validation failures (empty / too short / wrong passphrase) show visible
+ *     text and perform zero network requests; the component never calls fetch.
+ *   - No vault handle → `VAULT-UNAVAILABLE`, never a silent env downgrade.
+ *   - `OA_SECRET_SOURCE` is never read or written here; its default stays `env`
+ *     and the env-mode credential path is byte-for-byte unchanged.
+ *
+ * Ownership: UI group (vault unlock surface).
+ */
+
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import type { ReactElement } from "react";
+
+import type { CredentialResolver } from "../execution/host-credentials.ts";
+import {
+  DEFAULT_VAULT_IDLE_TIMEOUT_MS,
+  MIN_VAULT_PASSPHRASE_LENGTH,
+  VAULT_UNAVAILABLE_CODE,
+  VaultUnlockError,
+  createVaultSession,
+  type VaultSession,
+  type VaultSessionSnapshot,
+} from "../execution/vault-session.ts";
+
+/** Always-visible notice. Must contain the non-recoverable loss statement. */
+export const VAULT_PANEL_NOTICE =
+  "口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。";
+
+export const VAULT_UNAVAILABLE_TEXT = VAULT_UNAVAILABLE_CODE;
+
+export interface VaultUnlockPanelProps {
+  /** Host-injected resolver (same seam as Wave3AppOptions.credentialResolver). */
+  resolver?: CredentialResolver | null;
+  /** Inject a pre-built session (tests / host-owned lifecycle). */
+  session?: VaultSession;
+  /** Idle timeout override; defaults to 15 minutes. */
+  idleTimeoutMs?: number;
+  /** Key used to verify a passphrase right after unlock, when present. */
+  verifyKey?: string | null;
+  title?: string;
+}
+
+function minutesOf(ms: number): string {
+  const minutes = ms / 60_000;
+  return Number.isInteger(minutes) ? String(minutes) : minutes.toFixed(1);
+}
+
+/** Code-only failure text: never includes the passphrase or a plaintext value. */
+export function describeUnlockFailure(error: unknown): string {
+  if (error instanceof VaultUnlockError) {
+    switch (error.code) {
+      case VAULT_UNAVAILABLE_CODE:
+        return `${VAULT_UNAVAILABLE_TEXT}：当前部署未接入 vault（fail-closed，不会回退到 env 读取）`;
+      case "EMPTY_PASSPHRASE":
+        return "口令不能为空";
+      case "WEAK_PASSPHRASE":
+        return `口令太短：至少 ${MIN_VAULT_PASSPHRASE_LENGTH} 个字符`;
+      case "UNLOCK_FAILED":
+        return `解锁失败（${error.resolverCode ?? "UNLOCK_FAILED"}）`;
+    }
+  }
+  if (error !== null && typeof error === "object" && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" && code.length > 0) return `解锁失败（${code}）`;
+  }
+  return "解锁失败（UNLOCK_FAILED）";
+}
+
+function statusLine(snapshot: VaultSessionSnapshot): string {
+  switch (snapshot.status) {
+    case "unavailable":
+      return `${VAULT_UNAVAILABLE_TEXT}（本部署未启用 vault 源）`;
+    case "unlocked":
+      return `已解锁 · 空闲 ${minutesOf(snapshot.idleTimeoutMs)} 分钟自动锁定`;
+    case "timed-out":
+      return "已超时锁定 · 需要重新输入口令";
+    case "locked":
+    default:
+      return "已锁定";
+  }
+}
+
+const CARD_STYLE: Record<string, string | number> = {
+  display: "flex",
+  flexDirection: "column",
+  gap: "6px",
+  padding: "8px 10px",
+  borderRadius: "12px",
+  border: "1px solid #E4E7EA",
+  background: "#FBFBF9",
+  fontSize: "12px",
+  lineHeight: "1.5",
+};
+
+const ROW_STYLE: Record<string, string | number> = {
+  display: "flex",
+  alignItems: "center",
+  gap: "8px",
+  justifyContent: "space-between",
+};
+
+const INPUT_STYLE: Record<string, string | number> = {
+  flex: "1 1 auto",
+  minWidth: "0",
+  padding: "5px 8px",
+  borderRadius: "8px",
+  border: "1px solid #D6DBE0",
+  background: "#fff",
+  fontSize: "12px",
+};
+
+const BUTTON_STYLE: Record<string, string | number> = {
+  padding: "5px 10px",
+  borderRadius: "8px",
+  border: "1px solid #DDE5E2",
+  background: "#fff",
+  color: "#0E9F8E",
+  fontWeight: 600,
+  fontSize: "12px",
+};
+
+const NOTICE_STYLE: Record<string, string | number> = { color: "#8A6D3B", fontSize: "11px" };
+const ERROR_STYLE: Record<string, string | number> = { color: "#B42318", fontSize: "11px" };
+const HINT_STYLE: Record<string, string | number> = { color: "#6B7280", fontSize: "11px" };
+
+export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
+  const {
+    resolver = null,
+    session: injectedSession,
+    idleTimeoutMs = DEFAULT_VAULT_IDLE_TIMEOUT_MS,
+    verifyKey = null,
+    title = "vault",
+  } = props;
+
+  const session = useMemo<VaultSession>(
+    () =>
+      injectedSession ??
+      createVaultSession({
+        resolver,
+        idleTimeoutMs,
+        ...(verifyKey === null ? {} : { verifyKey }),
+      }),
+    [injectedSession, resolver, idleTimeoutMs, verifyKey],
+  );
+
+  useEffect(() => {
+    if (injectedSession) return;
+    // Unmount = lock: leaving the surface must never keep the vault open.
+    return () => session.dispose();
+  }, [session, injectedSession]);
+
+  const snapshot = useSyncExternalStore(session.subscribe, session.snapshot, session.snapshot);
+  const [open, setOpen] = useState(false);
+  const [passphrase, setPassphrase] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const unavailable = snapshot.status === "unavailable";
+  const unlocked = snapshot.status === "unlocked";
+
+  async function onSubmit(event: { preventDefault: () => void }): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    const candidate = passphrase;
+    // Clear the controlled input before the (possibly slow) KDF work; the
+    // session keeps the only resident copy as a zeroizable byte buffer.
+    setPassphrase("");
+    try {
+      await session.unlock(candidate);
+      setError(null);
+      setOpen(false);
+    } catch (failure) {
+      setError(describeUnlockFailure(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section
+      className="vault-unlock-panel"
+      data-testid="vault-unlock-panel"
+      data-vault-status={snapshot.status}
+      aria-label={`${title} 解锁`}
+      style={CARD_STYLE}
+    >
+      <div style={ROW_STYLE}>
+        <span data-testid="vault-unlock-status" style={{ fontWeight: 600 }}>
+          {title}: {statusLine(snapshot)}
+        </span>
+        {unlocked ? (
+          <button
+            type="button"
+            data-testid="vault-unlock-lock"
+            style={BUTTON_STYLE}
+            onClick={() => {
+              session.lock("manual");
+              setPassphrase("");
+              setError(null);
+            }}
+          >
+            立即锁定
+          </button>
+        ) : unavailable ? null : (
+          <button
+            type="button"
+            data-testid="vault-unlock-toggle"
+            style={BUTTON_STYLE}
+            aria-expanded={open}
+            onClick={() => {
+              setOpen((current) => !current);
+              setError(null);
+            }}
+          >
+            {open ? "收起" : "解锁"}
+          </button>
+        )}
+      </div>
+
+      {unavailable ? (
+        <span data-testid="vault-unlock-hint" style={HINT_STYLE}>
+          未拿到 vault 句柄：口令面板不显示，凭据路径保持 env 默认（未降级、未静默改写）。
+        </span>
+      ) : null}
+
+      {open && !unavailable && !unlocked ? (
+        <form data-testid="vault-unlock-form" onSubmit={onSubmit} style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+          <div style={ROW_STYLE}>
+            <input
+              data-testid="vault-unlock-input"
+              aria-label="vault 解锁口令"
+              type="password"
+              name="oa-vault-passphrase"
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              value={passphrase}
+              disabled={busy}
+              style={INPUT_STYLE}
+              onChange={(event) => {
+                setPassphrase(event.target.value);
+                setError(null);
+              }}
+            />
+            <button type="submit" data-testid="vault-unlock-submit" style={BUTTON_STYLE} disabled={busy}>
+              解锁
+            </button>
+          </div>
+          <span data-testid="vault-unlock-notice" style={NOTICE_STYLE}>
+            {VAULT_PANEL_NOTICE}
+          </span>
+          {error ? (
+            <span data-testid="vault-unlock-error" role="alert" style={ERROR_STYLE}>
+              {error}
+            </span>
+          ) : null}
+        </form>
+      ) : null}
+
+      {unlocked ? (
+        <span data-testid="vault-unlock-hint" style={HINT_STYLE}>
+          {VAULT_PANEL_NOTICE}
+        </span>
+      ) : null}
+    </section>
+  );
+}

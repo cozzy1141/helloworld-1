@@ -50,6 +50,7 @@ import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelLabel } 
 import { SessionManager } from "../session/manager.ts";
 import { Approval, ApprovalController, approvalBeforeToolCall } from "../ui/Approval.tsx";
 import { BudgetGate } from "../ui/BudgetGate.tsx";
+import { VaultUnlockPanel } from "../ui/VaultUnlockPanel.tsx";
 import { Composer } from "../ui/Composer.tsx";
 import { CronPanel } from "../ui/CronPanel.tsx";
 import { DiffPreview, type FileChange } from "../ui/DiffPreview.tsx";
@@ -911,6 +912,9 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         </div>
 
         <div className="wb-sidebar-bottom">
+          {/* 14C2 vault 最小解锁 UI：句柄来自既有 credentialResolver 注入面；
+              未注入时面板显示 VAULT-UNAVAILABLE，凭据路径保持 env 默认。 */}
+          <VaultUnlockPanel resolver={services.credentialResolver ?? null} verifyKey={services.credentialKey ?? null} />
           <div className="wb-user-row" data-testid="user-row">
             <span className="wb-avatar" aria-hidden="true">stick</span>
             <span className="wb-user-name">stickland1101</span>
