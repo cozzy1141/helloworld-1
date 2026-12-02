@@ -87,4 +87,21 @@ $ echo $?
 - 骨架首推：`68385d7..1a5e7d8`（§1）。
 - 最终推送后 `ls-remote` 见下节推送收据（远端 `oa-idb-wiring-20261130` 指向含本报告的 commit；`main` 保持 `861d128…` 不变）。
 
-<!-- PUSH-RECEIPT-PLACEHOLDER -->
+- 骨架首推：`68385d7..1a5e7d8`（§1）。
+- 报告主体 force-with-lease 推送（基线 `1a5e7d8`）：
+
+```
+$ git push --force-with-lease=refs/heads/oa-idb-wiring-20261130:1a5e7d8cabac96459677e25694853087655e1fd6 origin oa-idb-wiring-20261130
+ + 1a5e7d8...44325fc oa-idb-wiring-20261130 -> oa-idb-wiring-20261130 (forced update)
+```
+
+- 推送后 `ls-remote` 实测：
+
+```
+861d1280cf66a2ec4c2b096b3b4d0481f31c11ee  refs/heads/main
+44325fca9086e1b5362f462bd93edb17f4d7dbf4  refs/heads/oa-idb-wiring-20261130
+```
+
+`main` 保持 `861d128…` 未动；lane 分支指向含本报告主体的 `44325fc`。本条推送收据本身作为后续 fast-forward commit 再推一次，远端最终 head 即含收据与 marker 的 commit。
+
+OA-CS04-DONE
