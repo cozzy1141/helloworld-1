@@ -180,13 +180,12 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
 
   const unavailable = snapshot.status === "unavailable";
   const unlocked = snapshot.status === "unlocked";
-  // R2: a decrypt failure relocks the session; keep a visible, code-free
-  // notice on the surface so it can never keep looking "unlocked".
-  const relockedAfterReadFailure =
-    !unlocked &&
-    snapshot.lastFailure === "UNLOCK_FAILED" &&
-    (snapshot.lastFailureResolverCode === "DECRYPT_FAILED" ||
-      snapshot.lastFailureResolverCode === "INVALID_ENVELOPE");
+  // O1: the relock notice belongs to the *read failure after unlock* case
+  // only. `lastFailure` alone cannot tell that apart from a wrong passphrase
+  // typed at unlock time (both are UNLOCK_FAILED/DECRYPT_FAILED), so the
+  // session records why it locked and the surface reads that instead of
+  // guessing. The two copies are mutually exclusive by construction.
+  const relockedAfterReadFailure = !unlocked && snapshot.lastLockReason === "read-failed";
 
   async function onSubmit(event: { preventDefault: () => void }): Promise<void> {
     event.preventDefault();

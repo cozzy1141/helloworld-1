@@ -848,3 +848,174 @@ test("V17 panel flips back to 已锁定 and shows the failure after a DECRYPT_FA
     cleanup();
   }
 });
+
+/* ------------------------------------------------------------------------- *
+ * O1 (P3 文案) — 「解锁时口令错」与「解锁后读失败」两句话必须互斥出现.
+ *
+ * Before the fix the panel derived the relock notice from
+ * `lastFailure === UNLOCK_FAILED && resolverCode ∈ {DECRYPT_FAILED,
+ * INVALID_ENVELOPE}`, which is exactly the state a *wrong passphrase* leaves
+ * behind at unlock time → the first wrong attempt showed 「口令错误」 **and**
+ * 「凭据解密失败，会话已回锁」. The session now records `lastLockReason`
+ * (`manual` for a failed unlock attempt, `read-failed` for a post-unlock read
+ * failure) and the panel reads it, so the two copies are mutually exclusive.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Reads the O1 lock-reason through a cast so the same test file compiles on the
+ * pre-fix tree too (where the field does not exist yet) — the red run must be a
+ * behavioural failure, not a type error.
+ */
+const lockReasonOf = (session: VaultSession): unknown =>
+  (session.snapshot() as unknown as { lastLockReason?: unknown }).lastLockReason;
+
+async function mountPanel(options: { resolver: CredentialResolver; session: VaultSession }) {
+  const { win, cleanup } = installDom();
+  const react = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const container = win.document.getElementById("root");
+  const root = createRoot(container);
+  const click = (testId: string) =>
+    react.act(async () => {
+      const node = win.document.querySelector(`[data-testid="${testId}"]`);
+      assert.ok(node, `missing ${testId}`);
+      node.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+    });
+  const type = (value: string) =>
+    react.act(async () => {
+      const input = win.document.querySelector('[data-testid="vault-unlock-input"]') as HTMLInputElement;
+      assert.ok(input, "missing vault-unlock-input");
+      const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, value);
+      input.dispatchEvent(new win.Event("input", { bubbles: true }));
+    });
+  const submit = () =>
+    react.act(async () => {
+      const form = win.document.querySelector('[data-testid="vault-unlock-form"]');
+      assert.ok(form, "missing vault-unlock-form");
+      form.dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }));
+    });
+  const settle = () =>
+    react.act(async () => {
+      for (let i = 0; i < 200; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const node = win.document.querySelector('[data-testid="vault-unlock-input"]');
+        if (node && !(node as HTMLInputElement).disabled) break;
+      }
+    });
+  await react.act(async () => {
+    root.render(<VaultUnlockPanel resolver={options.resolver} session={options.session} />);
+  });
+  return {
+    win,
+    click,
+    type,
+    submit,
+    settle,
+    async unmount() {
+      await react.act(async () => {
+        root.unmount();
+      });
+      options.session.dispose();
+      cleanup();
+    },
+  };
+}
+
+test("O1-a a wrong passphrase at unlock shows 口令错误 only — no relock sentence", async () => {
+  const storage = new FakeStorage();
+  await seed(storage, PASSPHRASE, KEY, SECRET);
+  const session = sessionFor({ resolver: vaultResolver(storage), clock: fakeClock(), idleTimeoutMs: 60_000 });
+  const panel = await mountPanel({ resolver: vaultResolver(storage), session });
+  try {
+    await panel.click("vault-unlock-toggle");
+    await panel.type("wrong-passphrase-42");
+    await panel.submit();
+    await panel.settle();
+
+    const error = textOf(panel.win, "vault-unlock-error");
+    assert.ok(error.includes("口令错误"), error);
+    assert.equal(
+      panel.win.document.querySelector('[data-testid="vault-unlock-session-error"]') === null,
+      true,
+      "a wrong passphrase must not be reported as a post-unlock read failure",
+    );
+    assert.equal(/会话已回锁/.test(textOf(panel.win, "vault-unlock-panel")), false);
+    const snapshot = session.snapshot();
+    assert.equal(snapshot.status, "locked");
+    assert.equal(snapshot.lastFailure, "UNLOCK_FAILED");
+    assert.equal(snapshot.lastFailureResolverCode, "DECRYPT_FAILED");
+    assert.equal(lockReasonOf(session), "manual", "a failed unlock attempt locks for `manual`, not `read-failed`");
+  } finally {
+    await panel.unmount();
+  }
+});
+
+test("O1-b a read failure after unlock shows the relock sentence only — no 口令错误", async () => {
+  const storage = new FakeStorage();
+  await seed(storage, PASSPHRASE, KEY, SECRET);
+  const session = sessionFor({ resolver: vaultResolver(storage), clock: fakeClock(), idleTimeoutMs: 60_000 });
+  const panel = await mountPanel({ resolver: vaultResolver(storage), session });
+  try {
+    await panel.click("vault-unlock-toggle");
+    await panel.type(PASSPHRASE);
+    await panel.submit();
+    await panel.settle();
+    assert.ok(textOf(panel.win, "vault-unlock-status").includes("已解锁"));
+
+    await reseal(storage, OTHER_PASSPHRASE, KEY, SECRET);
+    await (await import("react")).act(async () => {
+      await session.resolveCredential(KEY).catch(() => undefined);
+    });
+
+    const relock = textOf(panel.win, "vault-unlock-session-error");
+    assert.ok(relock.includes("会话已回锁"), relock);
+    assert.ok(textOf(panel.win, "vault-unlock-status").includes("已锁定"));
+    assert.equal(textOf(panel.win, "vault-unlock-error").includes("口令错误"), false);
+    const snapshot = session.snapshot();
+    assert.equal(snapshot.lastFailure, "UNLOCK_FAILED");
+    assert.equal(snapshot.lastFailureResolverCode, "DECRYPT_FAILED");
+    assert.equal(lockReasonOf(session), "read-failed");
+  } finally {
+    await panel.unmount();
+  }
+});
+
+test("O1-c the two sentences are mutually exclusive across the read-failure → retry transition", async () => {
+  const storage = new FakeStorage();
+  await seed(storage, PASSPHRASE, KEY, SECRET);
+  const session = sessionFor({ resolver: vaultResolver(storage), clock: fakeClock(), idleTimeoutMs: 60_000 });
+  const panel = await mountPanel({ resolver: vaultResolver(storage), session });
+  const both = () =>
+    textOf(panel.win, "vault-unlock-session-error").includes("会话已回锁") &&
+    textOf(panel.win, "vault-unlock-error").includes("口令错误");
+  try {
+    await panel.click("vault-unlock-toggle");
+    await panel.type(PASSPHRASE);
+    await panel.submit();
+    await panel.settle();
+    await reseal(storage, OTHER_PASSPHRASE, KEY, SECRET);
+    await (await import("react")).act(async () => {
+      await session.resolveCredential(KEY).catch(() => undefined);
+    });
+    assert.ok(textOf(panel.win, "vault-unlock-session-error").includes("会话已回锁"));
+    assert.equal(both(), false, "the relock sentence and 口令错误 must never render together");
+
+    // Retry with a wrong passphrase: the stale relock sentence must be gone.
+    await panel.click("vault-unlock-toggle");
+    await panel.type("wrong-passphrase-42");
+    await panel.submit();
+    await panel.settle();
+
+    assert.equal(
+      panel.win.document.querySelector('[data-testid="vault-unlock-session-error"]') === null,
+      true,
+      "the relock sentence must not survive into the next unlock attempt",
+    );
+    assert.ok(textOf(panel.win, "vault-unlock-error").includes("口令错误"));
+    assert.equal(both(), false);
+    assert.equal(lockReasonOf(session), "manual");
+  } finally {
+    await panel.unmount();
+  }
+});

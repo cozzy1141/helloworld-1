@@ -112,6 +112,13 @@ export interface VaultSessionSnapshot {
   lastFailure: VaultUnlockFailureCode | null;
   /** Resolver-side code for the last failed unlock (code-only). */
   lastFailureResolverCode: string | null;
+  /**
+   * Why the session last left `unlocked` (null until the first lock). O1: the
+   * surface must tell "wrong passphrase entered at unlock" (`manual`) from
+   * "a credential read failed after unlock" (`read-failed`) without re-deriving
+   * it from `lastFailure`/resolver codes, which are identical in both cases.
+   */
+  lastLockReason: VaultLockReason | null;
 }
 
 export interface VaultSessionOptions {
@@ -234,6 +241,7 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
   let secretBytes: Uint8Array | null = null;
   let lastFailure: VaultUnlockFailureCode | null = null;
   let lastFailureResolverCode: string | null = null;
+  let lastLockReason: VaultLockReason | null = null;
   let timerHandle: unknown = null;
 
   let cached: VaultSessionSnapshot = Object.freeze({
@@ -244,6 +252,7 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
     passphraseResident: secretBytes !== null,
     lastFailure,
     lastFailureResolverCode,
+    lastLockReason,
   });
 
   function rebuild(): void {
@@ -255,6 +264,7 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
       passphraseResident: secretBytes !== null,
       lastFailure,
       lastFailureResolverCode,
+      lastLockReason,
     });
   }
 
@@ -295,6 +305,7 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
   }
 
   function applyLock(reason: VaultLockReason): void {
+    lastLockReason = reason;
     clearTimer();
     dropSecret();
     expiresAt = null;
@@ -432,6 +443,7 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
     } catch {
       // Observability must not block a successful unlock.
     }
+    lastLockReason = null;
     status = "unlocked";
     expiresAt = timers.now() + idleTimeoutMs;
     armTimer();
