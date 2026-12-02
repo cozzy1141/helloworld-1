@@ -419,6 +419,17 @@ func (m *Manager) rememberAffinity(req Request, backend, runtimeID string, snaps
 // decideLocked 是唯一的决策实现；调用方保证 lf 已在锁内（或只读快照）。
 func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, aff Affinity, hasAff bool) Decision {
 	s := newDecideState(m, lf, req, usage, aff, hasAff)
+	d := s.run()
+	// 准入时写了在途预留，但最终没派发（排队/失败）：立即释放，否则会
+	// 以幽灵成本占账本一个 TTL，把后面的正常派发挡在门外。
+	if s.reservationID != "" && (s.reusedAdapter ||
+		(d.Mode != DecisionLocal && d.Mode != DecisionRemote)) {
+		m.AdmissionLedger().ReleaseReservation(s.reservationID)
+	}
+	return d
+}
+
+func (s *decideState) run() Decision {
 	if d, ok := s.activeLease(); ok {
 		return d
 	}
@@ -453,6 +464,8 @@ type decideState struct {
 	adapterFits, localFits             bool
 	// 平台期账本的拒绝原因（HIB-SCHED-ACCT）；非空表示旧闸门之外多了一层拒绝。
 	plateauWhy, plateauReason string
+	reservationID             string
+	reusedAdapter             bool
 
 	d Decision
 }
@@ -530,6 +543,8 @@ func newDecideState(m *Manager, lf *leasesFile, req Request, usage LocalUsage, a
 				s.adapterWhy += "；" + ar.Message
 			}
 			s.adapterFits = false
+		} else {
+			s.reservationID = ar.ReservationID
 		}
 	}
 	s.localFits = s.adapterFits &&
@@ -567,6 +582,7 @@ func (s *decideState) activeLease() (Decision, bool) {
 			d.Mode = DecisionLocal
 			d.Backend = "local"
 			d.Reason = "affinity:local"
+			s.reusedAdapter = true
 			return *d, true
 		}
 		if c, ok := findCandidate(req.Candidates, l.Backend); ok && c.Healthy {
@@ -574,6 +590,7 @@ func (s *decideState) activeLease() (Decision, bool) {
 			d.Backend = c.Name
 			d.Reason = "affinity:remote"
 			d.Lease = l
+			s.reusedAdapter = true
 			return *d, true
 		}
 		// 远端后端暂时不可用：不悄悄换地方跑，等它重连。

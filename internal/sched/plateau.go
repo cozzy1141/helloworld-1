@@ -222,6 +222,9 @@ type AdmitResult struct {
 	Queue       bool
 	Wait        time.Duration
 	WaitReason  string
+	// ReservationID 是本次准入写入的在途预留；调用方最终没有派发时应
+	// 调 ReleaseReservation，避免幽灵预留占账本。
+	ReservationID string
 }
 
 // AdmissionLedger 是平台期账本。一个进程通常只用一个实例；跨进程的只有
@@ -238,6 +241,11 @@ type AdmissionLedger struct {
 	lastRefresh time.Time
 	sampleErr   string
 	fallback    int
+
+	// Path 为空时的进程内令牌/预留状态（测试/单进程调用）。
+	stateMu   sync.Mutex
+	memState  ledgerFile
+	memLoaded bool
 }
 
 // NewAdmissionLedger 构造账本。
@@ -395,37 +403,33 @@ func (l *AdmissionLedger) Admit(req AdmitRequest, usage LocalUsage) AdmitResult 
 	}
 	base := usage.MemAvailMB - req.ReserveMB
 	res.ProjectedMB = base - snap.TotalMB
-	// 先判 headroom（空账本也不够），再判平台期（在途成本把余量吃穿）。
+	// 先判 headroom（空账本也不够），再判在途预留/平台期（把余量吃穿）。
 	if base-cost < res.GateMB {
 		res.Reason = AdmitReasonHeadroomGate
 		res.Message = fmt.Sprintf("headroom %dMB − 本次 %dMB < 门 %dMB", base, cost, res.GateMB)
 		return l.reject(res, req, now)
 	}
-	if res.ProjectedMB-cost < res.GateMB {
-		res.Reason = AdmitReasonPlateauBudget
-		res.Message = fmt.Sprintf("投影可用 %dMB（在途 %dMB）− 本次 %dMB < 门 %dMB",
-			res.ProjectedMB, snap.TotalMB, cost, res.GateMB)
-		return l.reject(res, req, now)
-	}
-	if req.Kind == AdmissionKindWake {
-		cons := l.consumeToken(now)
-		res.Tokens = cons.tokens
-		if !cons.ok {
-			res.Reason = AdmitReasonTokenBucket
-			res.Message = fmt.Sprintf("唤醒令牌桶空（余量 %.2f，每 %s 补 1 个，桶深 %d）",
-				cons.tokens, p.wakeRate(), p.wakeBurst())
+	reason, msg, ledgerMB, plateauN, tok, resID := l.reserveAndConsume(
+		req, snap.TotalMB, snap.PlateauN, base, cost, now)
+	res.LedgerMB, res.PlateauN = ledgerMB, plateauN
+	res.ProjectedMB = base - ledgerMB
+	if reason != "" {
+		res.Reason, res.Message = reason, msg
+		if reason == AdmitReasonTokenBucket {
 			res.Queue = true
-			res.Wait = cons.wait
+			res.Wait = tok.wait
 			res.WaitReason = WaitReasonTokenBucket
+			res.Tokens = tok.tokens
 			if res.Wait <= 0 {
 				res.Wait = req.QueueWait
 			}
-			return l.reject(res, req, now)
 		}
+		return l.reject(res, req, now)
 	}
 	res.Admitted = true
+	res.ReservationID = resID
 	if req.Kind == AdmissionKindWake {
-		res.Tokens = l.bucketStatus(now)
+		res.Tokens = tok.tokens
 	}
 	return res
 }
@@ -472,16 +476,17 @@ type AdmissionStatus struct {
 func (l *AdmissionLedger) Status(usage LocalUsage, reserveMB int64, now time.Time) AdmissionStatus {
 	snap := l.Refresh(usage, now)
 	p := l.currentPolicy()
+	resMB, resN := l.reservationStatus(now)
 	st := AdmissionStatus{
-		Enabled: p.IsEnabled(), Adapters: snap.Adapters, PlateauAdapters: snap.PlateauN,
-		LedgerMB: snap.TotalMB, MemAvailMB: usage.MemAvailMB, ReserveMB: reserveMB,
+		Enabled: p.IsEnabled(), Adapters: snap.Adapters + resN, PlateauAdapters: snap.PlateauN + resN,
+		LedgerMB: snap.TotalMB + resMB, MemAvailMB: usage.MemAvailMB, ReserveMB: reserveMB,
 		GateMB: p.gateMB(), Tokens: l.bucketStatus(now), WakeBurst: p.wakeBurst(),
 		WakeRateS: int(p.wakeRate().Seconds()), LedgerPath: l.Path,
 		SampleErr: snap.SampleErr, Fallback: snap.Fallback,
 	}
 	if usage.MemAvailMB > 0 {
 		st.HeadroomMB = usage.MemAvailMB - reserveMB
-		st.ProjectedMB = st.HeadroomMB - snap.TotalMB
+		st.ProjectedMB = st.HeadroomMB - st.LedgerMB
 	} else {
 		st.HeadroomMB = -1
 		st.ProjectedMB = -1

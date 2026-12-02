@@ -82,7 +82,10 @@ func TestPlateauBurstOverlapProjection(t *testing.T) {
 		AdapterProc{PID: 3, StartTicks: 3, AgeS: 30},
 		AdapterProc{PID: 4, StartTicks: 4, AgeS: 40},
 	)
-	res = l.Admit(AdmitRequest{Kind: AdmissionKindDispatch, ReserveMB: 150, CostMB: 100, Now: now}, many)
+	// 用新实例隔离上一次准入留下的在途预留，单独验证 4 个平台期重叠。
+	l2 := NewAdmissionLedger("", p)
+	l2.Logger = logger
+	res = l2.Admit(AdmitRequest{Kind: AdmissionKindDispatch, ReserveMB: 150, CostMB: 100, Now: now}, many)
 	if res.Admitted || res.Reason != AdmitReasonPlateauBudget {
 		t.Fatalf("重叠平台期应拒绝: %+v", res)
 	}
@@ -99,10 +102,39 @@ func TestPlateauBurstOverlapProjection(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		old = append(old, AdapterProc{PID: 100 + i, StartTicks: uint64(i + 1), AgeS: 200})
 	}
-	res = l.Admit(AdmitRequest{Kind: AdmissionKindDispatch, ReserveMB: 150, CostMB: 100, Now: now},
+	l3 := NewAdmissionLedger("", p)
+	l3.Logger = logger
+	res = l3.Admit(AdmitRequest{Kind: AdmissionKindDispatch, ReserveMB: 150, CostMB: 100, Now: now},
 		ledgerUsage(800, old...))
 	if !res.Admitted || res.LedgerMB != 160 {
 		t.Fatalf("稳态不应按平台期计: %+v", res)
+	}
+}
+
+// 同一瞬间的第二个派发即使 /proc 里还看不到第一个 adapter，也必须被在途
+// 预留挡住；预留过期后（adapter 已可见或派发已失败）恢复。
+func TestPlateauInflightReservationBlocksBurst(t *testing.T) {
+	p := plateauTestPolicy()
+	path := filepath.Join(t.TempDir(), "sched-admission.json")
+	now := time.Unix(1_800_000_000, 0)
+	u := ledgerUsage(500) // 两个派发都扫到空 /proc
+	req := AdmitRequest{Kind: AdmissionKindDispatch, ID: "a", ReserveMB: 150, CostMB: 100, Now: now}
+
+	l1 := NewAdmissionLedger(path, p)
+	l1.Logger, _ = captureLogger()
+	if r := l1.Admit(req, u); !r.Admitted {
+		t.Fatalf("第一个派发应准入: %+v", r)
+	}
+	l2 := NewAdmissionLedger(path, p)
+	l2.Logger, _ = captureLogger()
+	req.ID = "b"
+	if r := l2.Admit(req, u); r.Admitted || r.Reason != AdmitReasonPlateauBudget || r.LedgerMB != 100 {
+		t.Fatalf("第二个派发应被在途预留挡住: %+v", r)
+	}
+	// 预留 TTL = max(2*calibrate_interval, 10s) = 30s。
+	req.Now = now.Add(31 * time.Second)
+	if r := l2.Admit(req, u); !r.Admitted {
+		t.Fatalf("预留过期后应恢复: %+v", r)
 	}
 }
 
@@ -297,6 +329,10 @@ func TestPlateauDispatchEnforceAndObserve(t *testing.T) {
 	}
 	if d.Mode != DecisionQueue || d.WaitReason != WaitReasonPlateauBudget {
 		t.Fatalf("enforce 下平台期应排队: mode=%s reason=%s wait=%s", d.Mode, d.Reason, d.WaitReason)
+	}
+	// 排队决策不能留下幽灵预留：账本只应包含 4 个实时 adapter。
+	if st := m.AdmissionStatus(time.Now()); st.LedgerMB != 400 {
+		t.Fatalf("排队后账本不应含预留: %+v", st)
 	}
 
 	p.Mode = ModeObserve
