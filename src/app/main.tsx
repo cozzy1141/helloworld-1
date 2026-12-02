@@ -2,6 +2,16 @@ import { mountWave3App } from "./wave3-app.tsx";
 import { installAppHostBridge } from "./host-health.ts";
 import { PyodideBackend, type PyodideFactory } from "../execution/backends.ts";
 import type { PyodideLike } from "../execution/backends.ts";
+import type { SecretSource } from "../execution/host-credentials.ts";
+import { buildVaultWiring } from "./host-vault-wiring.ts";
+
+/**
+ * Deployment source switch. Stays "env" in this wiring slice: the deployment
+ * switch (window.__OA_SECRET_SOURCE__ + env fallback + rollback) is a separate,
+ * independently revertible change. This constant exists only so that slice can
+ * flip one line.
+ */
+const SECRET_SOURCE: SecretSource = "env" as SecretSource;
 
 /**
  * Pyodide 接线点（1502/1511 认定的缺口）。
@@ -38,7 +48,17 @@ if (root) {
   // executionBackend 传入点：wave3-app 的 Terminal → runCommandToBuffer 走这里。
   // boot() 保持懒启动（首次终端命令时拉起），不拖慢首屏。
   const pyodide = new PyodideBackend({ factory: loadPyodideRuntime });
-  void mountWave3App(root, { executionBackend: pyodide });
+
+  // S3 wiring (B6): vault mode builds the storage/resolver/session once and
+  // injects them; env mode spreads `{}`, so the options handed to the shell are
+  // byte-for-byte what they were before this slice (R5).
+  const vaultOptions = buildVaultWiring(SECRET_SOURCE);
+  if (SECRET_SOURCE !== "vault") {
+    // env mode (the committed default): identical call shape to the pre-wiring shell.
+    void mountWave3App(root, { executionBackend: pyodide });
+  } else {
+    void mountWave3App(root, { executionBackend: pyodide, ...vaultOptions });
+  }
   // 启动壳由 bundle 自行移除：首页 CSP 只放行两个旧内联脚本的 hash，
   // 内联 <script type="module"> 移除 #boot 会被 CSP 拦截导致加载超时，
   // 故改由外部 bundle（script-src 'self' 放行）在挂载发起后立即移除。

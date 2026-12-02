@@ -1,0 +1,8 @@
+=== G3-1 tsconfig.app.json ===
+rc=0
+
+=== G3-2 tsconfig.json ===
+rc=0
+
+=== G3-3 npm run build:wave3 ===
+rc=0 (see /tmp/g3-build.log; entry public/assets/wave3-app-Hnct_aZD.js 996.46 kB / gzip 210.58 kB)
