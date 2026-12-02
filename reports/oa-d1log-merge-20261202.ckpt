@@ -1,0 +1,8 @@
+# 合入开工自证 (CKPT)
+
+- UTC 开工时间: 2026-12-02T02:09:11Z (ls-remote 实测时刻 2026-12-02T02:09:xx Z)
+- 源头 head sha: 8495566fd3470420da9ce7b6d6dd509672752e78 (refs/heads/oa-d1-log-fix-20261202)
+- 主头实测 sha: 197f7f90fbd86f811ab34f82830633a61da790a0 (refs/heads/main, git ls-remote 实测)
+- 参考主头: 197f7f90fbd86f811ab34f82830633a61da790a0 → 无漂移
+- 工作分支: oa-d1log-merge-20261202
+- 策略: 在实测主头上 merge --no-ff
