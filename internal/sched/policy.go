@@ -286,6 +286,10 @@ type Policy struct {
 	Agents   map[string]AgentPolicy `json:"agents"`
 	// Routing 是多执行端分流策略；零值等价于当前行为（priority + priority 序）。
 	Routing RoutingPolicy `json:"routing"`
+	// Plateau 是准入记账平台期化参数（HIB-SCHED-ACCT）。
+	// 用指针 + omitempty：没有显式配置时 SavePolicy 不新增字段，
+	// 保持既有 sched.json 生成器输出逐字不变；nil 时用内置默认值。
+	Plateau *PlateauPolicy `json:"plateau,omitempty"`
 }
 
 // DefaultPath 返回策略文件路径（BRIDGE_SCHED 可覆盖）。
@@ -517,6 +521,9 @@ func (p *Policy) normalize() {
 	if p.Colab.RequireLease == nil {
 		p.Colab.RequireLease = boolPtr(true)
 	}
+	if p.Plateau != nil {
+		p.Plateau.normalize()
+	}
 	if p.Colab.DrainBeforeS <= 0 {
 		p.Colab.DrainBeforeS = 600
 	}
@@ -653,6 +660,19 @@ func (p *Policy) normalize() {
 		}
 	}
 }
+
+// plateau 返回生效的平台期策略（nil 时补默认值）。
+func (p Policy) plateau() PlateauPolicy {
+	q := PlateauPolicy{}
+	if p.Plateau != nil {
+		q = *p.Plateau
+	}
+	q.normalize()
+	return q
+}
+
+// PlateauPolicy 返回生效的平台期策略（给 shim/status 用）。
+func (p Policy) PlateauPolicy() PlateauPolicy { return p.plateau() }
 
 // Class 把 codeg/bridge 里各种 agent 名字归一化成策略键。
 func Class(agent string) string {
