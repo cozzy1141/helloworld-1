@@ -39,7 +39,9 @@ import {
   type RateDecision,
   readBodyWithLimit,
   sessionKey,
+  sessionLabel,
 } from "./ratelimit.ts";
+import { clientHashFor, writeD1Log } from "./d1log.ts";
 
 interface D1Prepared {
   bind(...values: unknown[]): D1Prepared;
@@ -104,6 +106,14 @@ export interface McpProxyDeps {
   log?: (entry: McpLogEntry) => void;
   /** Allow http + non-default handling (tests / local fixtures only). */
   allowInsecure?: boolean;
+  /** Sink for D1 logging trouble (audit 1834 F4); defaults to a `pi_log` warn. */
+  warn?: (message: string, attrs: Record<string, unknown>) => void;
+  /**
+   * `ExecutionContext.waitUntil`. Pass it from the Worker entry: a D1 write's
+   * rejection is only observable while the runtime keeps the isolate alive, so
+   * without this slot F4's warning can be dropped (measured in miniflare).
+   */
+  waitUntil?: (task: Promise<unknown>) => void;
 }
 
 export interface McpLogEntry {
@@ -580,41 +590,81 @@ function bestEffortRpcMethod(raw: Uint8Array): string | undefined {
   }
 }
 
-function logToD1(env: McpProxyEnv, entry: McpLogEntry): void {
-  const db = env.DB;
-  if (!db) return;
-  try {
-    const statement = db
-      .prepare(
-        `INSERT INTO logs (ts_ms, ts, trace_id, level, kind, service, env, route, method, status, dur_ms, msg, attrs, ingest_src)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        entry.ts,
-        new Date(entry.ts).toISOString(),
-        entry.traceId,
-        entry.status >= 500 ? "error" : "info",
-        "mcp_proxy",
-        "mcp-gateway",
-        env.MCP_PROXY_ORIGIN ? "gateway" : "default",
-        "api/mcp",
-        entry.method,
-        entry.status,
-        entry.durMs,
-        `mcp ${entry.server} ${entry.rpcMethod ?? entry.method} ${entry.status}`,
-        JSON.stringify({
-          server: entry.server,
-          bytes: entry.bytes,
-          ...(entry.rpcMethod ? { rpcMethod: entry.rpcMethod } : {}),
-          ...(entry.code ? { code: entry.code } : {}),
-          ...(entry.auth ? { auth: entry.auth } : {}),
-        }),
-        "worker",
-      );
-    void statement.run().catch(() => {});
-  } catch {
-    // Logging must never affect the gateway response.
+/**
+ * Write one row to the shared `logs` table (audit 1834 F2/F3/F4).
+ *
+ * `request` is only used for attribution: `client_hash = SHA-256(ip)[0..16]` and
+ * the app session id as a *label* in `attrs.session` (F3). Nothing here can change
+ * the gateway response; a missing table warns instead of vanishing (F4).
+ */
+function logToD1(env: McpProxyEnv, entry: McpLogEntry, request: Request, deps: McpProxyDeps): Promise<void> {
+  return writeD1Log(
+    env,
+    {
+      ts: entry.ts,
+      traceId: entry.traceId,
+      // Unchanged mapping (>=500 error, else info) so existing dashboards keep working.
+      level: entry.status >= 500 ? "error" : "info",
+      kind: "mcp_proxy",
+      service: "mcp-gateway",
+      env: env.MCP_PROXY_ORIGIN ? "gateway" : "default",
+      route: "api/mcp",
+      method: entry.method,
+      status: entry.status,
+      durMs: entry.durMs,
+      msg: `mcp ${entry.server} ${entry.rpcMethod ?? entry.method} ${entry.status}`,
+      attrs: {
+        server: entry.server,
+        bytes: entry.bytes,
+        // F1: the session is a *label* inside the IP bucket, never a key.
+        session: sessionLabel(request) || null,
+        ...(entry.rpcMethod ? { rpcMethod: entry.rpcMethod } : {}),
+        ...(entry.code ? { code: entry.code } : {}),
+        ...(entry.auth ? { auth: entry.auth } : {}),
+      },
+      clientHash: clientHashFor(request),
+      ingestSrc: "worker",
+    },
+    { warn: deps.warn, waitUntil: deps.waitUntil },
+  );
+}
+
+/**
+ * Hand a log task to the runtime's deferred slot, or await it when there is none.
+ * Awaiting costs one D1 round-trip, but it is the only way a rejected write becomes
+ * visible (F4); `waitUntil` keeps that cost off the response path in production.
+ */
+async function settleLog(task: Promise<void>, deps: McpProxyDeps): Promise<void> {
+  if (deps.waitUntil) {
+    deps.waitUntil(task);
+    return;
   }
+  await task;
+}
+
+/**
+ * Emit one row for an early `return` (audit 1834 F2): 429 / 400 / 405 used to leave
+ * no trace, so throttled and rejected MCP traffic was invisible in D1.
+ */
+function logRejection(
+  env: McpProxyEnv,
+  request: Request,
+  deps: McpProxyDeps,
+  fields: { started: number; traceId: string; method: string; status: number; code: string; server?: string; bytes?: number },
+): Promise<void> {
+  const entry: McpLogEntry = {
+    ts: fields.started,
+    traceId: fields.traceId,
+    sessionKey: sessionKey(request),
+    server: fields.server ?? "",
+    method: fields.method,
+    status: fields.status,
+    durMs: (deps.now ?? Date.now)() - fields.started,
+    bytes: fields.bytes ?? 0,
+    code: fields.code,
+  };
+  deps.log?.(entry);
+  return settleLog(logToD1(env, entry, request, deps), deps);
 }
 
 /** Isolate-wide limiter so buckets persist across requests (not per-request). */
@@ -661,6 +711,14 @@ export async function handleMcpProxy(
   // read the response (no ACAO) but could still land a simple-request POST of
   // its own (CSRF-style blind write).
   if (!isCrossOriginAllowed(request, env)) {
+    // F2: a refused cross-origin call is logged (it used to leave no row).
+    await logRejection(env, request, deps, {
+      started,
+      traceId,
+      method: request.method.toUpperCase(),
+      status: 403,
+      code: "CROSS_ORIGIN_DENIED",
+    });
     return json(
       { code: "CROSS_ORIGIN_DENIED", error: "拒绝跨源请求：Origin 不在 MCP_PROXY_ORIGIN 白名单内" },
       403,
@@ -682,6 +740,15 @@ export async function handleMcpProxy(
     const mintLimiter = resolveLimiter(deps);
     const mintDecision = mintLimiter.take(sessionKey(request), 1, started);
     if (!mintDecision.allowed) {
+      // F2: throttled token minting is logged too (dev caveat: raylimit.ts clientIp).
+      await logRejection(env, request, deps, {
+        started,
+        traceId,
+        method: "POST",
+        status: 429,
+        code: "RATE_LIMITED",
+        server: "_token",
+      });
       return rateLimited(mintDecision, corsHeaders, { "www-authenticate": 'Bearer realm="mcp-gateway"' });
     }
     const mintSecret = env.MCP_GATEWAY_TOKEN?.trim() ?? "";
@@ -743,7 +810,17 @@ export async function handleMcpProxy(
     // stays first so S2's "POST ⇒ 405" contract cannot turn into a 429.
     const diagLimiter = resolveLimiter(deps);
     const diagDecision = diagLimiter.take(sessionKey(request), 1, started);
-    if (!diagDecision.allowed) return rateLimited(diagDecision, corsHeaders);
+    if (!diagDecision.allowed) {
+      await logRejection(env, request, deps, {
+        started,
+        traceId,
+        method: "GET",
+        status: 429,
+        code: "RATE_LIMITED",
+        server: "_servers",
+      });
+      return rateLimited(diagDecision, corsHeaders);
+    }
     const ids = Object.keys(servers);
     // §7-S2: only the app page (explicit same-origin Origin) sees the id list;
     // anonymous/cross-origin callers get counts, which is enough to diagnose an
@@ -759,6 +836,7 @@ export async function handleMcpProxy(
 
   const method = request.method.toUpperCase();
   if (method !== "POST" && method !== "GET" && method !== "DELETE") {
+    await logRejection(env, request, deps, { started, traceId, method, status: 405, code: "METHOD_NOT_ALLOWED" });
     return json({ code: "METHOD_NOT_ALLOWED", error: "MCP 网关只允许 POST/GET/DELETE" }, 405, corsHeaders);
   }
 
@@ -768,6 +846,7 @@ export async function handleMcpProxy(
   try {
     serverId = extractMcpServerId(request.url);
   } catch (error) {
+    await logRejection(env, request, deps, { started, traceId, method, status: 400, code: "MCP_BAD_TARGET" });
     return json({ code: "MCP_BAD_TARGET", error: (error as Error).message }, 400, corsHeaders);
   }
 
@@ -795,7 +874,7 @@ export async function handleMcpProxy(
       code: "MCP_SERVER_NOT_ALLOWED",
     };
     deps.log?.(log);
-    logToD1(env, log);
+    await settleLog(logToD1(env, log, request, deps), deps);
     return response;
   }
 
@@ -823,7 +902,7 @@ export async function handleMcpProxy(
         auth: "denied",
       };
       deps.log?.(log);
-      logToD1(env, log);
+      await settleLog(logToD1(env, log, request, deps), deps);
       return response;
     }
   }
@@ -847,13 +926,22 @@ export async function handleMcpProxy(
       code,
     };
     deps.log?.(log);
-    logToD1(env, log);
+    await settleLog(logToD1(env, log, request, deps), deps);
     return response;
   }
 
   const limiter = resolveLimiter(deps);
   const decision = limiter.take(session, 1, started);
   if (!decision.allowed) {
+    // F2: the throttled MCP call is the row worth keeping (S3/S4 trigger unchanged).
+    await logRejection(env, request, deps, {
+      started,
+      traceId,
+      method,
+      status: 429,
+      code: "RATE_LIMITED",
+      server: serverId,
+    });
     return rateLimited(decision, corsHeaders);
   }
 
@@ -861,6 +949,15 @@ export async function handleMcpProxy(
   if (method === "POST") {
     const raw = await request.arrayBuffer().catch(() => new ArrayBuffer(0));
     if (raw.byteLength > MAX_MCP_BODY) {
+      await logRejection(env, request, deps, {
+        started,
+        traceId,
+        method,
+        status: 413,
+        code: "REQUEST_TOO_LARGE",
+        server: serverId,
+        bytes: raw.byteLength,
+      });
       return json({ code: "REQUEST_TOO_LARGE", error: `请求超过上限 ${MAX_MCP_BODY} 字节` }, 413, corsHeaders);
     }
     bodyBytes = new Uint8Array(raw);
@@ -911,7 +1008,7 @@ export async function handleMcpProxy(
       ...(authState !== "none" ? { auth: authState } : {}),
     };
     deps.log?.(log);
-    logToD1(env, log);
+    await settleLog(logToD1(env, log, request, deps), deps);
 
     return new Response(outBytes as unknown as BodyInit, {
       status: upstream.status,
@@ -948,7 +1045,7 @@ export async function handleMcpProxy(
       code,
     };
     deps.log?.(log);
-    logToD1(env, log);
+    await settleLog(logToD1(env, log, request, deps), deps);
     return response;
   } finally {
     clearTimeout(timer);
