@@ -1,0 +1,65 @@
+# V4 evidence — ablation (regression must go red, restore must go green)
+
+Target file: src/execution/snapshot-storage-async.ts (the only module the 4 new cases exercise).
+Pristine sha256: d2663cd40d445acd888c89ccc1ebb59101b2d258eb52c14450ad104bae9caa68
+Each ablation is applied in the lane worktree, suite run, then restored byte-for-byte (sha256 -c).
+
+## Ablation A — synchronous/silent write: setItem failure swallowed (the pre-fix behaviour)
+   patch: await storage.setItem(...)  ->  try { await storage.setItem(...) } catch {}
+$ bash tests/run_oa_idb_wiring.sh
+ok 1 - 1/16 async IDB save/load round trip and overwrite
+ok 2 - 2/16 absent async record is null, not a fabricated snapshot
+ok 3 - 3/16 write-time LRU eviction is observable through the snapshot storage
+not ok 4 - 4/16 quota rejection keeps the previous snapshot and propagates IDB_QUOTA_EXCEEDED
+not ok 5 - 5/16 locked vault rejects reads and writes before touching storage
+ok 6 - 6/16 missing vault key rejects instead of returning a fallback snapshot
+ok 7 - 7/16 wrong passphrase rejects decryption with a secret-free error
+ok 8 - 8/16 tampered ciphertext rejects decryption instead of yielding null
+ok 9 - 9/16 invalid snapshot and corrupt async reads fail closed
+ok 10 - 10/16 synchronous SnapshotStorage callers keep their original behaviour
+not ok 11 - 11/16 IDB unavailability/open failure is not converted to an empty snapshot
+ok 12 - 12/16 vault-backed writes never place plaintext in the IDB records
+not ok 13 - 13/16 base async write failure is visible and keeps the previous snapshot
+not ok 14 - 14/16 arbitrary storage write failure is thrown to the caller, never swallowed
+not ok 15 - 15/16 vault overwrite write failure is visible and leaves the old ciphertext
+not ok 16 - 16/16 vault new-key index write failure is visible and rolls back the orphan entry
+# tests 16
+# pass 9
+# fail 7
+exit=1   (RED as required: 13/16/15/16 + 4/16/5/16/11/16 all red)
+
+## Ablation B — swallow read errors into null (legacy sync semantics on the async path)
+   patch: getItem throw -> return null ; JSON.parse catch -> return null
+$ bash tests/run_oa_idb_wiring.sh
+ok 1 - 1/16 async IDB save/load round trip and overwrite
+ok 2 - 2/16 absent async record is null, not a fabricated snapshot
+ok 3 - 3/16 write-time LRU eviction is observable through the snapshot storage
+ok 4 - 4/16 quota rejection keeps the previous snapshot and propagates IDB_QUOTA_EXCEEDED
+not ok 5 - 5/16 locked vault rejects reads and writes before touching storage
+not ok 6 - 6/16 missing vault key rejects instead of returning a fallback snapshot
+not ok 7 - 7/16 wrong passphrase rejects decryption with a secret-free error
+not ok 8 - 8/16 tampered ciphertext rejects decryption instead of yielding null
+not ok 9 - 9/16 invalid snapshot and corrupt async reads fail closed
+ok 10 - 10/16 synchronous SnapshotStorage callers keep their original behaviour
+not ok 11 - 11/16 IDB unavailability/open failure is not converted to an empty snapshot
+ok 12 - 12/16 vault-backed writes never place plaintext in the IDB records
+ok 13 - 13/16 base async write failure is visible and keeps the previous snapshot
+ok 14 - 14/16 arbitrary storage write failure is thrown to the caller, never swallowed
+ok 15 - 15/16 vault overwrite write failure is visible and leaves the old ciphertext
+ok 16 - 16/16 vault new-key index write failure is visible and rolls back the orphan entry
+# tests 16
+# pass 10
+# fail 6
+exit=1   (RED as required: fail-closed read cases 5-9 and 11 red)
+
+## Restore -> green
+$ cp pristine; sha256sum -c
+d2663cd40d445acd888c89ccc1ebb59101b2d258eb52c14450ad104bae9caa68  src/execution/snapshot-storage-async.ts
+$ bash tests/run_oa_idb_wiring.sh
+# tests 16
+# pass 16
+# fail 0
+# skipped 0
+exit=0
+$ git status --short     # after restore: no tracked change left behind
+(empty)
