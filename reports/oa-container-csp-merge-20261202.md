@@ -181,4 +181,72 @@ network requests       -> 15 条，全部 200，0 条 4xx/5xx/failed
 
 ⇒ G4 PASS（文件 IO 项按约定只记录现状）。
 
-OA-CONTAINER-CSP-MERGE-INIT
+## §5 G5 — 推送与回滚口径（PASS）
+
+推 main 前复核（普通 push，**未 force**）：
+
+```
+$ git ls-remote origin refs/heads/main
+332a79b4a752f609f9dee703bb56ea7d26ed3555    refs/heads/main     # == 基线，未漂移
+$ git push origin oa-container-csp-merge-20261202:main
+   332a79b..644990a  oa-container-csp-merge-20261202 -> main       # 快进，无 force
+```
+
+推后**双读**复核：
+
+```
+$ git ls-remote origin refs/heads/main   (×2，两次独立读)
+644990aaf575f57f7a522d71ecfdd3ce93516869    refs/heads/main
+644990aaf575f57f7a522d71ecfdd3ce93516869    refs/heads/main
+```
+
+| 项 | 值 |
+|---|---|
+| **新 main sha** | `644990aaf575f57f7a522d71ecfdd3ce93516869` |
+| `ls-remote` 复核值 | `644990aaf575f57f7a522d71ecfdd3ce93516869  refs/heads/main`（两次一致） |
+| 合并提交（可回滚点） | `a61905e701db412d585863a46d306488d9ba765d`（`merge(csp): 合入 oa-container-csp-fix-20261202 @ 4abe255`） |
+| 合并树 | `8b7307e325cad5e80779ef37a426d80ae1ecbf79`（= 预测树，G1） |
+| 工作分支头 | `644990a`（与 main 同值） |
+
+### 回滚命令（禁止强推）
+
+```bash
+git checkout main && git pull --ff-only
+git revert -m 1 a61905e701db412d585863a46d306488d9ba765d   # 回滚整刀（CSP 修复 + 1902 报告/测试）
+git push origin main                                        # 普通 push，禁 force
+```
+
+若只想回滚运行时一处而不撤文档：`git revert` 该合并后手工保留 `reports/` 与 `tests/oa_container_csp_fix_20261202.*`（`src/index.js` 三面改动见 §2）。
+
+### 合入后第 6 步复验输入清单
+
+| 输入 | 值 / 口径 |
+|---|---|
+| 复验基线 sha | `main @ 644990aaf575f57f7a522d71ecfdd3ce93516869` |
+| 预期合并树 | `8b7307e325cad5e80779ef37a426d80ae1ecbf79` |
+| V3 现状基线（本刀实测，本地 wrangler `--local --port 8787`） | `/lab`：`待启动` → `启动中 4s` → `就绪`，booting→ready ≤ 5s；`__piLabBootState()` = `{state:'ready',booted:true}`；`#b-boot` = `运行时：就绪` |
+| 失败态基线 | 注入拒绝工厂 ⇒ `{state:'failed', reason:<可读原因>}`，徽标 `启动失败：<原因>`，`运行时：启动失败` |
+| 响应头基线 | `/lab` `frame-src https://stackblitz.com https://*.webcontainer.io https://*.stackblitz.io`；`/lab` 与 `/container` 均 `Referrer-Policy: strict-origin-when-cross-origin` |
+| 冒烟判据 | console 0 / pageerror 0 / 失败请求 0；`stackblitz.com/headless?coep=require-corp&version=1.6.4` (Document) = 200 |
+| Pyodide 基线 | `/sandbox` `print(1+1)` → `logs:["2"]`，`error:null`（本刀 10.3s） |
+| 全量门禁基线 | 433 例：432 pass / 0 fail / 1 skip（基线 `332a79b` 423/422/0/1） |
+| 文件 IO 项 | 维持环境性 BLOCKED（`cwd:'/workspace'` 探针 `no such file or directory`；`cwd:'/'` 正常）。1937 根因结论出来后按新口径处置，**不阻塞本刀** |
+| 顺序约束（承接 1943） | CSP 已在 main ⇒ 57A 之后合入；57A 需重建 bundle + 显式切入口 + 切入口后重算 prune 闭包（属 57A 刀） |
+
+## §6 禁触面自查
+
+| 禁触面 | 本刀状态 |
+|---|---|
+| 57A 面（`src/execution/host-health*`、`src/app/main.tsx` S2 接线） | 零改动（`git diff --name-status main..HEAD` 无此路径） |
+| A4 面（6 blob） | 全 SAME（§2） |
+| 全局搜索入口 | 零改动 |
+| bundle 入口切换 / prune | 未做（仅本地 `npm run build:wave3` 构建验证，产物不入库） |
+| 线上部署 | 未部署；只合入 main |
+
+## §7 结论
+
+G1–G5 全绿：预测树/真合并树双证一致（与 1943 T1 逐字节对照，唯一差异为本刀报告脚手架）、运行时改动仅 `src/index.js` CSP/Referrer/badge 三面、A4 与 `ASSET_CSP` 未动、全量 433/432/0/1 零新增失败、真机 `/lab` ready + badge 三态 + 零错误 + Pyodide=2。文件 IO 项按约定记录现状（环境性 BLOCKED），不判本刀 FAIL、不阻塞合入。
+
+新 main：`644990aa`（`ls-remote` 双读一致）。
+
+OA-CONTAINER-CSP-MERGE-DONE
