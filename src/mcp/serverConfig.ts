@@ -281,6 +281,13 @@ export class McpServerConfigStore {
     );
     if (carries) {
       // Defense in depth: never write a payload that still carries a secret.
+      //
+      // Residual (A4 R-b2, unregistered): refusing the write is correct, but
+      // this branch also drops it *silently* — no code, no message, no listener
+      // payload, and `notify()` only replays the same configs. The operator sees
+      // the edit as saved while nothing reached storage. Locked by
+      // `tests/oa_mcp_persist_visibility.test.ts` → "A4 R-b2: a write refused
+      // for carrying a secret is dropped silently (known residual lock-in)".
       this.notify();
       return;
     }
@@ -288,6 +295,13 @@ export class McpServerConfigStore {
       this.storage.setItem(this.key, payload);
     } catch {
       // A full or blocked localStorage must not crash the panel.
+      //
+      // Residual (A4 R-b, half-registered): the write is swallowed and the panel
+      // still renders the edit as saved. `add/update/remove` return the config
+      // (or a boolean), not a result, so there is no channel to surface
+      // STORAGE_WRITE_FAILED the way `saveSettings` does. Registered, not fixed.
+      // Locked by `tests/oa_mcp_persist_visibility.test.ts` → "A4 R-b: ...",
+      // which is a known-residual lock-in, NOT a PASS.
     }
     this.notify();
   }

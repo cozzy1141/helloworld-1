@@ -15,8 +15,14 @@
  * guessable name. A page reload empties it, which is the intended trade-off
  * (see contract §4). Encrypted-at-rest is the OA-P1-14C vault path (AES-256-GCM
  * with a PBKDF2 passphrase-derived key, passphrase never persisted); it is
- * documented in contract §5 and deliberately not wired here because
- * `src/execution/secret-vault.ts` is not on `main` yet.
+ * documented in contract §5 and deliberately not wired to these synchronous
+ * call sites. (`src/execution/secret-vault.ts` does exist on `main`; what is
+ * missing is an async seam, not the module — see the note below.)
+ *
+ * Comment drift fixed in the A4 registration lane: this paragraph used to claim
+ * `src/execution/secret-vault.ts` "is not on `main` yet", which stopped being
+ * true when `host-credentials.ts` / `snapshot-storage-async.ts` started
+ * importing it. The residual is the *sync* write points, not the module.
  *
  * Ownership: OA vault write-side (2026-12-01).
  */
@@ -67,6 +73,17 @@ export interface SecretSink {
  * Bound on the ever-seen memory (values, not bytes). A session that really
  * rotates a credential 128 times is pathological; keeping a hard cap means the
  * write-side boundary cannot grow without limit in a long-lived tab.
+ *
+ * Residual (A4 R-c, half-registered): once a value falls out of `seen` (FIFO,
+ * >128 distinct values) it is no longer in `activeSecretValues()`, so the next
+ * persistence write emits it verbatim — the eviction itself is memory-only, but
+ * its consequence is plaintext in the `SessionStore` mirror and the history
+ * backend. A secret stamped into an old transcript therefore becomes writable
+ * again simply because the operator rotated the credential enough times.
+ * Registered, not fixed: raising the cap only moves the boundary.
+ * Locked by `tests/oa_a4_secret_seen_eviction.test.ts` (known-residual
+ * lock-in + control group). The consequences-visible branch of that file is
+ * BLOCKED-CODEKNIFE by design — see the run_RED call there.
  */
 export const MAX_EVER_SEEN_VALUES = 128;
 

@@ -138,6 +138,10 @@ export class SessionStore {
         this.storage.setItem(SESSION_STORE_KEY, JSON.stringify(sanitized));
       } catch {
         // Best-effort migration; the returned view is already clean.
+        // Residual (A4 R-d', unregistered): the compensating rewrite can fail
+        // with no signal, so "the plaintext was scrubbed" is true for the view
+        // and false for the disk. Same lock-in case as the mirror write below —
+        // see `tests/oa_vault_write_contract.test.ts` → "A4 R-d': ...".
       }
     }
     return sanitized.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_SESSIONS);
@@ -200,6 +204,10 @@ export class SessionStore {
       this.storage.setItem(ACTIVE_SESSION_KEY, id);
     } catch {
       // Blocked storage: the in-memory id still drives this page's restore.
+      // Residual (A4 R-d', unregistered): losing the active id is silent, so
+      // after a reload the operator lands on the default session with no hint
+      // that the pointer was dropped. Covered by the same lock-in case in
+      // `tests/oa_vault_write_contract.test.ts` → "A4 R-d': ...".
     }
   }
 
@@ -223,6 +231,17 @@ export class SessionStore {
         this.storage.setItem(SESSION_STORE_KEY, JSON.stringify(kept));
       } catch {
         // Storage may be full or blocked; in-memory state still works.
+        //
+        // Residual (A4 R-d', unregistered): the mirror write is swallowed while
+        // the sidebar keeps showing the in-memory record, so "saved" and "not
+        // saved" look identical after a reload — the whole session disappears
+        // and nothing on screen ever said it might. `history.save` already
+        // returns WRITE_FAILED (`session-history.ts:313-315`); this path has no
+        // equivalent result type, so the two layers are asymmetric.
+        // Registered, not fixed. Locked by `tests/oa_vault_write_contract.test.ts`
+        // → "A4 R-d': a failed mirror write stays invisible (known residual
+        // lock-in)", which is a known-residual lock-in, NOT a PASS. Making it
+        // green needs a `lastWriteError()` channel on this class.
       }
     }
     return this.list();

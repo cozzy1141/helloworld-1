@@ -169,6 +169,19 @@ export function loadSettings(
       secrets.put(SETTINGS_CREDENTIAL_KEY, legacyApiKey);
       settings.apiKey = legacyApiKey;
     }
+    // Residual (A4 R-a, half-registered): this migration write can fail
+    // silently. `saveSettings` reports STORAGE_WRITE_FAILED through
+    // `SettingsSaveResult` (below), but this path has no return channel of its
+    // own, so a pre-contract plaintext payload stays on disk with no visible
+    // degradation while the turn happily continues on the in-memory value.
+    // Registered, not fixed: the migration is fail-open by design and the
+    // caller (`wave3-app` first render) has no notice surface. The asymmetry is
+    // the point — the sibling write path is already fixed and visible.
+    // Locked by `tests/oa_vault_write_contract.test.ts` → "A4 R-a: a failed
+    // legacy-migration rewrite stays invisible (known residual lock-in)"; that
+    // case is a known-residual lock-in, NOT a PASS. Making it green requires
+    // the code knife (a migration result on this return type), which is out of
+    // scope for the registration lane.
     const scrubbed = JSON.stringify(persistedSettings(settings));
     if (!payloadCarriesSecret(scrubbed, settings.apiKey)) {
       try {

@@ -233,6 +233,10 @@ export function scrubText(text: string, secrets: readonly string[]): { text: str
  * The whitelist every persistence boundary redacts against: live sink values
  * (this session) ∪ ever-seen values (rotated out earlier this session) ∪
  * caller-supplied extras, deduplicated, empties dropped.
+ *
+ * Residual (A4 R-c): this whitelist is blind to values that fell out of the
+ * sink's ever-seen FIFO (>128). A payload carrying such a value is written
+ * unchanged — see `tests/oa_a4_secret_seen_eviction.test.ts`.
  */
 export function activeSecretValues(extra: readonly string[] = []): string[] {
   const values = new Set<string>();
