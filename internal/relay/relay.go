@@ -59,12 +59,16 @@ type Config struct {
 	MaxConns int
 	// Tunnel 调整隧道参数（测试用来缩短心跳）；V2 字段由握手协商决定，这里的值被忽略。
 	Tunnel tunnel.Options
-	// GroupKind 是本 relay group 的类型："colab" 或 "agent"（空=未标注，测试默认）。
-	// colab 组的注册额外校验租约；agent 组注册成功会打告警（执行端本应已下线）。
+	// GroupKind 是本 relay group 的类型："colab"/"kaggle"/"modelscope" 或 "agent"
+	// （空=未标注，测试默认）。leased-runtime 组的注册额外校验租约；agent 组注册
+	// 成功会打告警（执行端本应已下线）。
 	GroupKind string
 	// LeaseFile 是活跃租约元数据文件（colab 组用来校验注册方呈现的 lease 标识），
 	// 与 executor.Policy.LeaseFile 对应，格式见 sched 发布的 colab-lease.json。
 	LeaseFile string
+	// LeaseFiles 是 group 内全部策略的租约文件（去重）。组 B 同时挂 kaggle 与
+	// modelscope 时两者租约文件不同，注册校验逐个文件匹配；为空时只用 LeaseFile。
+	LeaseFiles []string
 	// RequireLease 为 true 时，colab 组注册必须呈现与 LeaseFile 中活跃租约一致的
 	// lease 标识，否则拒绝（无活跃租约或标识不符）。agent 组不走这条校验。
 	RequireLease bool
@@ -528,30 +532,42 @@ func (s *Server) verifyLease(name, lease string) string {
 		}
 		return "缺少 lease 标识"
 	}
-	if s.cfg.LeaseFile == "" {
+	if len(s.cfg.LeaseFiles) == 0 && s.cfg.LeaseFile == "" {
 		return "relay group 未配置 lease_file，无法校验租约"
 	}
-	raw, err := os.ReadFile(s.cfg.LeaseFile)
-	if err != nil {
-		return "读取活跃租约文件失败: " + err.Error()
-	}
-	var doc leaseFileDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return "活跃租约文件解析失败: " + err.Error()
+	files := s.cfg.LeaseFiles
+	if len(files) == 0 {
+		files = []string{s.cfg.LeaseFile}
 	}
 	now := time.Now().Unix()
 	backendSeen := false
-	for _, l := range doc.Leases {
-		if l.Backend != name {
+	readErr := ""
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			readErr = "读取活跃租约文件失败: " + err.Error()
 			continue
 		}
-		backendSeen = true
-		if l.ID == lease && l.leaseActive(now) {
-			return ""
+		var doc leaseFileDoc
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			readErr = "活跃租约文件解析失败: " + err.Error()
+			continue
+		}
+		for _, l := range doc.Leases {
+			if l.Backend != name {
+				continue
+			}
+			backendSeen = true
+			if l.ID == lease && l.leaseActive(now) {
+				return ""
+			}
 		}
 	}
 	if backendSeen {
 		return "lease 标识与活跃租约不符"
+	}
+	if readErr != "" {
+		return readErr
 	}
 	return "无活跃租约"
 }

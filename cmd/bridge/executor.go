@@ -242,8 +242,8 @@ func printExecutorList(pols []executor.Policy, opts executor.Options, jsonOut bo
 }
 
 func kindLabel(p executor.Policy) string {
-	if p.IsColab() {
-		return "colab"
+	if p.IsLeasedRuntime() {
+		return p.Kind
 	}
 	return "常驻"
 }

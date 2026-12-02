@@ -161,7 +161,8 @@ func SyncAll(ctx context.Context, c *client.Client, remoteDir string, executorsD
 		return
 	}
 	for _, p := range pols {
-		if !p.IsColab() || p.Listen.Backend <= 0 {
+		// colab/kaggle/modelscope 都可能把会话落到任一租约后端，各自直推一份。
+		if !p.IsLeasedRuntime() || p.Listen.Backend <= 0 {
 			continue
 		}
 		b := client.Backend{

@@ -372,10 +372,10 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 			line += " wait=" + code
 		}
 		fmt.Println(line)
-		if c.IsColab() {
+		if c.IsLeasedRuntime() {
 			adm := mgr.ColabAdmission(c, time.Now())
-			fmt.Printf("        colab runtime=%s id=%s lease=%s expires=%s remaining=%s admit=%v reason=%s wait_reason=%s\n",
-				orDash(c.RuntimeKind), orDash(c.RuntimeID), orDash(c.LeaseStatus),
+			fmt.Printf("        %s runtime=%s id=%s lease=%s expires=%s remaining=%s admit=%v reason=%s wait_reason=%s\n",
+				c.LeaseKind(), orDash(c.RuntimeKind), orDash(c.RuntimeID), orDash(c.LeaseStatus),
 				expiryText(c.LeaseExpiresAt, time.Now()), remainingText(adm.RemainingS),
 				adm.Admitted, adm.Reason, waitReasonOrOK(adm.Code))
 		}

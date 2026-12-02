@@ -33,9 +33,14 @@ import (
 )
 
 // Kind 取值。
+//
+// colab / kaggle / modelscope 同属 leased-runtime（有租约 TTL 的临时运行时），
+// 共享租约准入与池化调度语义，差异只在各自的 sched 段与默认端口。
 const (
-	KindPlain = ""      // 常驻执行端（agent 这类）
-	KindColab = "colab" // 有租约 TTL 的临时运行时
+	KindPlain      = ""           // 常驻执行端（agent 这类）
+	KindColab      = "colab"      // 有租约 TTL 的临时运行时（Google Colab）
+	KindKaggle     = "kaggle"     // 有租约 TTL 的临时运行时（Kaggle）
+	KindModelScope = "modelscope" // 有租约 TTL 的临时运行时（魔搭 ModelScope）
 )
 
 // DefaultPorts 是各类执行端的默认本地端口：控制面这一侧的 relay 后端端口，
@@ -49,6 +54,13 @@ const (
 	// DefaultColabProxyPort 是热轮转稳定入口代理 colab_proxy 的监听端口。
 	// backends.json 的 colab.url 指向它，而不是直连 relay 的 19002。
 	DefaultColabProxyPort = 19000
+	// DefaultLeasedRelayPort 是 leased-runtime 组 B（kaggle/modelscope）的
+	// 注册入口：与 Colab 组 A（18881）并存，一条隧道一组后端。
+	DefaultLeasedRelayPort = 18882
+	// DefaultKaggleBackendPort / DefaultModelScopeBackendPort 是组 B 内各类
+	// 执行端的默认本地转发口（避开 colab 组 A 的 19002–19005 与 plain 的 19001）。
+	DefaultKaggleBackendPort     = 19006
+	DefaultModelScopeBackendPort = 19007
 )
 
 // Policy 是一份执行端接入策略。
@@ -58,7 +70,7 @@ const (
 type Policy struct {
 	Version int    `json:"version"`
 	Name    string `json:"name"`           // 执行端名，也是 backends.json 里的 name
-	Kind    string `json:"kind,omitempty"` // 空=常驻；colab=带租约 TTL
+	Kind    string `json:"kind,omitempty"` // 空=常驻；colab/kaggle/modelscope=带租约 TTL
 
 	// Tunnel 是执行端自己要连的注册地址（wss://relay/v1/tunnel/register）。
 	// bridge 只用它做校验与展示：真正拨号的是执行端，不是控制面。
@@ -86,8 +98,9 @@ type Policy struct {
 	// 代理地址，直连地址留在 fallback_url 里（代理挂了 client 改拨直连）。
 	// 0 表示不走代理（旧行为）。只对 kind=colab 生效。
 	ProxyPort int `json:"proxy_port,omitempty"`
-	// Sched 是调度策略覆盖（合并进 sched.json）。只有 Kind=colab 有对应段，
-	// 其它 Kind 写了会被 apply 拒绝：宁可不生效，也不要写进一个没人读的地方。
+	// Sched 是调度策略覆盖（合并进 sched.json 对应段）。只有 leased-runtime
+	// （colab/kaggle/modelscope）有对应段，其它 Kind 写了会被 apply 拒绝：
+	// 宁可不生效，也不要写进一个没人读的地方。
 	Sched map[string]any `json:"sched,omitempty"`
 
 	// SourceDir 是这份策略从哪个目录读出来的（不写进文件）。
@@ -258,8 +271,56 @@ func ColabRelayBackendArgs() []string {
 	return args
 }
 
-// IsColab 报告是否是带租约的临时运行时。
+// IsLeasedRuntime 报告是否是带租约 TTL 的临时运行时（colab/kaggle/modelscope）。
+// 通用调度用它与 colab 专用判定区分：租约池准入、租约徽章、溢出层排位等
+// 对所有 leased-runtime 一致；代理/热轮转/后端表仍只属于 Colab（见 IsColab）。
+func (p Policy) IsLeasedRuntime() bool {
+	switch p.Kind {
+	case KindColab, KindKaggle, KindModelScope:
+		return true
+	}
+	return false
+}
+
+// IsColab 报告是否是 Colab（热轮转、colab_proxy、ColabRelayBackends 专属）。
 func (p Policy) IsColab() bool { return p.Kind == KindColab }
+
+// SchedSection 返回该 kind 在 sched.json 里的策略段名（colab/kaggle/modelscope）。
+func (p Policy) SchedSection() string {
+	switch p.Kind {
+	case KindKaggle:
+		return KindKaggle
+	case KindModelScope:
+		return KindModelScope
+	default:
+		return KindColab
+	}
+}
+
+// defaultBackendPort 按 kind 返回默认本地转发口。
+func defaultBackendPort(kind string) int {
+	switch kind {
+	case KindColab:
+		return DefaultColabBackendPort
+	case KindKaggle:
+		return DefaultKaggleBackendPort
+	case KindModelScope:
+		return DefaultModelScopeBackendPort
+	}
+	return DefaultPlainBackendPort
+}
+
+// defaultRelayPort 按 kind 返回默认注册入口：Colab 走组 A（18881），
+// kaggle/modelscope 走组 B（18882），常驻走 18880。
+func defaultRelayPort(kind string) int {
+	switch kind {
+	case KindColab:
+		return DefaultColabRelayPort
+	case KindKaggle, KindModelScope:
+		return DefaultLeasedRelayPort
+	}
+	return DefaultPlainRelayPort
+}
 
 // DefaultDir 返回策略目录（BRIDGE_EXECUTORS 可覆盖）。
 func DefaultDir() string {
@@ -330,21 +391,13 @@ func (p *Policy) normalize() {
 	p.TokenFile = expandHome(p.TokenFile)
 	p.LeaseFile = expandHome(p.LeaseFile)
 	if p.Listen.Backend == 0 {
-		if p.IsColab() {
-			p.Listen.Backend = DefaultColabBackendPort
-		} else {
-			p.Listen.Backend = DefaultPlainBackendPort
-		}
+		p.Listen.Backend = defaultBackendPort(p.Kind)
 	}
 	if p.Listen.Relay == 0 {
-		if p.IsColab() {
-			p.Listen.Relay = DefaultColabRelayPort
-		} else {
-			p.Listen.Relay = DefaultPlainRelayPort
-		}
+		p.Listen.Relay = defaultRelayPort(p.Kind)
 	}
 	if p.Priority == 0 {
-		if p.IsColab() {
+		if p.IsLeasedRuntime() {
 			p.Priority = 50 // 临时运行时是溢出层，排在常驻执行端之后
 		} else {
 			p.Priority = 10
@@ -353,7 +406,7 @@ func (p *Policy) normalize() {
 	if p.MaxConcurrent <= 0 {
 		if p.Sessions.Max > 0 {
 			p.MaxConcurrent = p.Sessions.Max
-		} else if p.IsColab() {
+		} else if p.IsLeasedRuntime() {
 			p.MaxConcurrent = 2
 		} else {
 			p.MaxConcurrent = 4
@@ -372,9 +425,9 @@ func (p Policy) Validate() error {
 		return fmt.Errorf("name %q 非法：只允许小写字母、数字、- 和 _，最长 32", p.Name)
 	}
 	switch p.Kind {
-	case KindPlain, KindColab:
+	case KindPlain, KindColab, KindKaggle, KindModelScope:
 	default:
-		return fmt.Errorf("kind %q 不支持（空 或 colab）", p.Kind)
+		return fmt.Errorf("kind %q 不支持（空、colab、kaggle 或 modelscope）", p.Kind)
 	}
 	if p.TokenFile == "" {
 		return fmt.Errorf("token_file 必填：bridge 不接受没有密钥的执行端")
@@ -385,8 +438,8 @@ func (p Policy) Validate() error {
 	if p.Tunnel != "" && !strings.HasPrefix(p.Tunnel, "ws://") && !strings.HasPrefix(p.Tunnel, "wss://") {
 		return fmt.Errorf("tunnel 必须是 ws:// 或 wss:// 地址，收到 %q", p.Tunnel)
 	}
-	if p.Kind == KindColab && p.LeaseFile == "" {
-		return fmt.Errorf("kind=colab 必须给 lease_file（否则调度器无法知道租约何时到期）")
+	if p.IsLeasedRuntime() && p.LeaseFile == "" {
+		return fmt.Errorf("kind=%s 必须给 lease_file（否则调度器无法知道租约何时到期）", p.Kind)
 	}
 	if p.ProxyPort != 0 {
 		if !p.IsColab() {
@@ -422,8 +475,8 @@ func (p Policy) Validate() error {
 			return fmt.Errorf("path_map 两端都必须是绝对路径：%q -> %q", k, v)
 		}
 	}
-	if len(p.Sched) > 0 && !p.IsColab() {
-		return fmt.Errorf("sched 覆盖只对 kind=colab 生效；普通执行端请改 sched.json 的通用段")
+	if len(p.Sched) > 0 && !p.IsLeasedRuntime() {
+		return fmt.Errorf("sched 覆盖只对带租约运行时（colab/kaggle/modelscope）生效；普通执行端请改 sched.json 的通用段")
 	}
 	return nil
 }

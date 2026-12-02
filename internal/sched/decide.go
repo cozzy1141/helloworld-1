@@ -630,7 +630,7 @@ func (s *decideState) affinity() (Decision, bool) {
 	// 在了，继续按 backend 名接续会把空上下文喂给 agent。这里直接忘掉，
 	// 回默认选路（通常还是同一个后端，只是按全新会话处理）。
 	staleRuntime := false
-	if found && c.IsColab() && pol.Colab.AffinityByLease() &&
+	if found && c.IsLeasedRuntime() && pol.LeasedRuntime(c.LeaseKind()).AffinityByLease() &&
 		aff.RuntimeID != "" && c.RuntimeID != "" && aff.RuntimeID != c.RuntimeID {
 		d.ForgetAffinity = true
 		staleRuntime = true
@@ -739,11 +739,12 @@ func (s *decideState) queueWaitSeconds(code string) int {
 	return 30
 }
 
-// cooldownLeftSeconds 返回被拒的 Colab 候选中最长的剩余冷却秒数；没有冷却返回 0。
+// cooldownLeftSeconds 返回被拒的 leased-runtime 候选中最长的剩余冷却秒数；
+// 没有冷却返回 0。
 func (s *decideState) cooldownLeftSeconds() int {
 	left := 0
 	for _, c := range s.req.Candidates {
-		if !c.IsColab() {
+		if !c.IsLeasedRuntime() {
 			continue
 		}
 		adm := s.m.ColabAdmission(c, s.now)
@@ -1144,7 +1145,7 @@ func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int6
 	case !fit:
 		return false, remoteFitsCode(fcode), "resource"
 	}
-	if c.IsColab() {
+	if c.IsLeasedRuntime() {
 		adm := m.ColabAdmission(c, now)
 		if !adm.Admitted {
 			return false, adm.Code, adm.Reason
@@ -1169,7 +1170,7 @@ func (m *Manager) fitForAffinity(c Candidate, estMB int64, adapterFits bool, now
 	}
 	// 租约已经失效/到期（不是临期）时，接续也接不上，按不可用处理。
 	// 冷却表示"连续连不上"，affinity 也不该继续撞；等它冷却结束再回默认选路。
-	if c.IsColab() {
+	if c.IsLeasedRuntime() {
 		adm := m.ColabAdmission(c, now)
 		if !adm.Admitted && (adm.Fatal || adm.Health.CooldownUntil > now.Unix()) {
 			return false
@@ -1256,13 +1257,14 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 		})
 		return out
 	}
-	if m.Policy.Colab.PrefersStable() {
-		// 分层：常驻执行端是主层，Colab 是溢出层。只在主层没有可用候选时
-		// 才把会话送到临时 runtime。
+	if m.Policy.Colab.PrefersStable() || m.Policy.Kaggle.PrefersStable() || m.Policy.ModelScope.PrefersStable() {
+		// 分层：常驻执行端是主层，leased-runtime（colab/kaggle/modelscope）
+		// 是溢出层。各类别按自己的 prefer_stable 判定：关掉某类的 prefer_stable
+		// 就让该类候选回到主层参与总分排序（与改动前的 colab 行为一致）。
 		stable := make([]Candidate, 0, len(out))
 		ephemeral := make([]Candidate, 0, len(out))
 		for _, c := range out {
-			if c.IsColab() {
+			if c.IsLeasedRuntime() && m.Policy.LeasedRuntime(c.LeaseKind()).PrefersStable() {
 				ephemeral = append(ephemeral, c)
 			} else {
 				stable = append(stable, c)

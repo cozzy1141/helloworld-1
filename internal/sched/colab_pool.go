@@ -230,18 +230,23 @@ func (m *Manager) RenewColabInflight(backend string, now time.Time) bool {
 
 // —— 多租约准入 ——
 
-// LiveLeasesForPool 返回租约文件里能接新会话的租约：状态 active/starting、
-// 未过期、未 degraded、未 draining。角色不限（active / warm / pool 都是
-// 服务新会话的角色；role 为空的旧记录也算）。按后端名排序，决策可复现。
-// 注意：排空/冷却/槽位/内存/负载等细门限不在这里判，留给 colabAdmission
-// 按每台的实时健康逐台算。
+// LiveLeasesForPool 返回 colab 租约文件里能接新会话的租约（旧入口）。
 func (s *ColabRuntimeState) LiveLeasesForPool(now time.Time) []ColabLease {
+	return s.LiveLeasesForPoolKind(LeaseKindColab, now)
+}
+
+// LiveLeasesForPoolKind 返回某类别租约文件里能接新会话的租约：状态
+// active/starting、未过期、未 degraded、未 draining。角色不限（active / warm /
+// pool 都是服务新会话的角色；role 为空的旧记录也算）。按后端名排序，决策
+// 可复现。注意：排空/冷却/槽位/内存/负载等细门限不在这里判，留给
+// colabAdmission 按每台的实时健康逐台算。
+func (s *ColabRuntimeState) LiveLeasesForPoolKind(kind string, now time.Time) []ColabLease {
 	if s == nil {
 		return nil
 	}
 	nowUnix := now.Unix()
 	var out []ColabLease
-	for _, l := range s.ColabLeases() {
+	for _, l := range s.leasesOfKind(kind) {
 		if !leaseLive(l, nowUnix) || l.Degraded || l.Draining {
 			continue
 		}
@@ -282,11 +287,12 @@ func (m *Manager) ColabAdmissionForPool(cands []Candidate, now time.Time, sessio
 // inflight 为空表示本次决策没有记账（拒绝、预留关闭或写失败）：预留是
 // 尽力而为的防聚集提示，写失败不阻塞准入。
 func (m *Manager) ColabAdmissionForPoolReserved(cands []Candidate, now time.Time, sessionSlots bool) (ColabAdmission, string) {
+	label := poolLabel(cands)
 	if m == nil {
-		return ColabAdmission{Admitted: false, Reason: "colab pool: scheduler not initialized", Code: WaitReasonLeaseUnknown}, ""
+		return ColabAdmission{Admitted: false, Reason: label + " pool: scheduler not initialized", Code: WaitReasonLeaseUnknown}, ""
 	}
 	if len(cands) == 0 {
-		return ColabAdmission{Admitted: false, Reason: "colab pool: no lease candidates", Code: WaitReasonLeaseUnknown}, ""
+		return ColabAdmission{Admitted: false, Reason: label + " pool: no lease candidates", Code: WaitReasonLeaseUnknown}, ""
 	}
 	var inflight map[string]int
 	if m.Colab != nil {
@@ -335,7 +341,7 @@ func (m *Manager) ColabAdmissionForPoolClaim(cands []Candidate, now time.Time, s
 		return m.ColabAdmissionForPoolReserved(cands, now, sessionSlots)
 	}
 	if len(cands) == 0 {
-		return ColabAdmission{Admitted: false, Reason: "colab pool: no lease candidates", Code: WaitReasonLeaseUnknown}, ""
+		return ColabAdmission{Admitted: false, Reason: poolLabel(cands) + " pool: no lease candidates", Code: WaitReasonLeaseUnknown}, ""
 	}
 	var adm ColabAdmission
 	reserved := ""
@@ -389,9 +395,21 @@ type poolScored struct {
 
 // poolOutcome 是一次池决策的结果（通过者已排序，或全部被拒的明细）。
 type poolOutcome struct {
+	label      string
 	admitted   []poolScored
 	rejects    []string
 	rejectCode string
+}
+
+// poolLabel 返回这组池候选的类别名（colab/kaggle/modelscope），用于拒绝文案。
+// 空候选集默认 colab（保持旧文案）。
+func poolLabel(cands []Candidate) string {
+	for _, c := range cands {
+		if k := c.LeaseKind(); k != "" {
+			return k
+		}
+	}
+	return LeaseKindColab
 }
 
 // rejection 把全部被拒的明细拼成一条准入结论。
@@ -400,9 +418,13 @@ func (o poolOutcome) rejection(n int) ColabAdmission {
 	if code == "" {
 		code = WaitReasonLeaseUnknown
 	}
+	label := o.label
+	if label == "" {
+		label = LeaseKindColab
+	}
 	return ColabAdmission{
 		Admitted: false,
-		Reason:   fmt.Sprintf("colab pool: all %d leases rejected: %s", n, strings.Join(o.rejects, "; ")),
+		Reason:   fmt.Sprintf("%s pool: all %d leases rejected: %s", label, n, strings.Join(o.rejects, "; ")),
 		Code:     code,
 	}
 }
@@ -410,7 +432,7 @@ func (o poolOutcome) rejection(n int) ColabAdmission {
 // poolDecide 对候选逐台准入并按分数降序排序。纯函数：不发网络请求、不写文件，
 // 在途数由调用方传入（非原子路径与原子 claim 共用同一份打分逻辑）。
 func (m *Manager) poolDecide(cands []Candidate, inflight map[string]int, now time.Time, sessionSlots bool) poolOutcome {
-	var out poolOutcome
+	out := poolOutcome{label: poolLabel(cands)}
 	for _, c := range cands {
 		n := 0
 		if inflight != nil {

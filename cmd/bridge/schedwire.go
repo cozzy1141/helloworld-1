@@ -111,8 +111,8 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 		}
 		// 热轮转排空标志只存在租约文件里，执行端自报没有：按 backend 名 +
 		// runtime id 从文件里打上，供展示/排障（准入仍以 ColabAdmission 为准）。
-		if mgr != nil && mgr.Colab != nil && c.IsColab() {
-			if l, ok := mgr.Colab.LeaseFor(c.Name, c.RuntimeID); ok {
+		if mgr != nil && mgr.Colab != nil && c.IsLeasedRuntime() {
+			if l, ok := mgr.Colab.LeaseForKind(c.LeaseKind(), c.Name, c.RuntimeID); ok {
 				c.Draining = l.Draining
 			}
 		}

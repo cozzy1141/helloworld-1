@@ -141,6 +141,30 @@ func TestRegisterLeaseGrace(t *testing.T) {
 	}
 }
 
+// 组 B 同时挂 kaggle 与 modelscope：两者租约文件不同，注册按各自文件校验。
+func TestRegisterLeaseAcceptsAcrossMultipleFiles(t *testing.T) {
+	kg := writeLeaseDoc(t, `{"version":1,"leases":[`+
+		`{"backend":"kaggle-a","id":"K1","status":"active"}]}`)
+	ms := writeLeaseDoc(t, `{"version":1,"leases":[`+
+		`{"backend":"modelscope-a","id":"M1","status":"active"}]}`)
+	_, regURL, _ := leaseFixture(t, Config{
+		GroupKind: "kaggle", RequireLease: true,
+		LeaseFile: kg, LeaseFiles: []string{kg, ms},
+		Backends: []string{"kaggle-a", "modelscope-a"},
+	}, "kaggle-a")
+	for _, tc := range []struct{ name, lease string }{
+		{"kaggle-a", "K1"},
+		{"modelscope-a", "M1"},
+	} {
+		m, err := DialWithLease(context.Background(), regURL, tc.name, testToken, tc.lease,
+			tunnel.Options{PingInterval: 50 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("%s 的租约应在其所属文件里匹配通过：%v", tc.name, err)
+		}
+		m.Close()
+	}
+}
+
 // agent 组：不校验 lease（只 token），注册成功打告警日志。
 func TestRegisterAgentGroupWarns(t *testing.T) {
 	_, regURL, lb := leaseFixture(t, Config{GroupKind: "agent"}, "agent")
