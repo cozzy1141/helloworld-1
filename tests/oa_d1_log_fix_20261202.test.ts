@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 import { SessionRateLimiter } from "../worker/src/ratelimit.ts";
 import { handleCodeProxy } from "../worker/src/proxy.ts";
 import { handleMcpProxy, type McpProxyEnv } from "../worker/src/mcp.ts";
+import { d1LogFailureCount, resetD1LogDiagnostics } from "../worker/src/d1log.ts";
 
 const WORKER = "https://worker.example";
 const CLIENT_IP = "203.0.113.9";
@@ -71,6 +72,56 @@ function fakeD1(options: { failWith?: string; sync?: boolean } = {}) {
     },
   };
   return { DB, inserted };
+}
+
+/** A D1 whose `run()` stays pending until the test settles it (T1/1870 V5a). */
+function deferredD1() {
+  const waiters: Array<{ resolve: (value: unknown) => void; reject: (error: unknown) => void }> = [];
+  let runs = 0;
+  const DB = {
+    prepare(_sql: string) {
+      return {
+        bind(..._values: unknown[]) {
+          runs += 1;
+          return {
+            run(): Promise<unknown> {
+              return new Promise((resolve, reject) => {
+                waiters.push({ resolve, reject });
+              });
+            },
+          };
+        },
+      };
+    },
+  };
+  return {
+    DB,
+    runs: () => runs,
+    pending: () => waiters.length,
+    resolveAll(value: unknown = { success: true }) {
+      for (const waiter of waiters.splice(0)) waiter.resolve(value);
+    },
+    rejectAll(error: unknown) {
+      for (const waiter of waiters.splice(0)) waiter.reject(error);
+    },
+  };
+}
+
+/** Staged console.warn capture: unlike `captureWarns`, it does not await a body. */
+function recordWarns(): { lines: Array<Record<string, any>>; restore: () => void } {
+  const original = console.warn;
+  const lines: Array<Record<string, any>> = [];
+  console.warn = (...args: unknown[]) => {
+    for (const arg of args) {
+      if (typeof arg !== "string") continue;
+      try {
+        lines.push(JSON.parse(arg));
+      } catch {
+        lines.push({ raw: arg });
+      }
+    }
+  };
+  return { lines, restore: () => { console.warn = original; } };
 }
 
 function hashLimiter(capacity = 1_000): SessionRateLimiter {
@@ -312,6 +363,108 @@ test("F4: an absent DB binding is announced, not swallowed", async () => {
   const skipped = warns.filter((w) => w?.attrs?.code === "D1_LOG_NO_DB");
   assert.equal(skipped.length, 1);
   assert.equal(skipped[0].attrs.source, "code_proxy");
+});
+
+// --------------------------- F4 settle semantics (1870 §6 / V5a) ----------
+//
+// 1870 V5(a): the 1856 fix's *settle* contract had no unit guard — deleting
+// `settleLog()`'s waitUntil/await left the whole suite green. These two cases
+// pin both halves behaviourally, with a D1 task that only settles when the test
+// says so:
+//   - no waitUntil slot  ⇒ the handler must await the task (no early return);
+//   - a waitUntil slot   ⇒ the handler must NOT wait for the task, the task must
+//                          really land in the slot, and no alert may be claimed
+//                          before that slot settles.
+// Either half deleted makes exactly one of them fail (see report §2 ablation).
+
+test("F4 settle: with no waitUntil slot the response awaits the D1 task (not fire-and-forget)", async () => {
+  resetD1LogDiagnostics();
+  const d1 = deferredD1();
+  const warns = recordWarns();
+  try {
+    let done = false;
+    const promise = handleCodeProxy(
+      proxyRequest("/api/code?url=https://registry.npmjs.org/settle-a", { "cf-connecting-ip": CLIENT_IP }),
+      { DB: d1.DB },
+      { fetchImpl: okFetch(), limiter: hashLimiter(), now: () => 0 },
+    );
+    promise.then(
+      () => { done = true; },
+      () => { done = true; },
+    );
+
+    for (let i = 0; i < 5 && d1.runs() === 0; i += 1) await flush();
+    assert.equal(d1.runs(), 1, "the handler reached the D1 write");
+    assert.equal(d1.pending(), 1, "the fake D1 write is still unsettled");
+    // Deleted `await task` ⇒ the handler resolves here, before the write settles.
+    assert.equal(done, false, "no settle slot ⇒ the handler must not resolve before the write settles");
+    assert.equal(
+      warns.lines.filter((w) => w?.attrs?.code === "D1_LOG_FAILED").length,
+      0,
+      "no settlement ⇒ no 'already warned' claim",
+    );
+
+    d1.rejectAll(new Error("D1_ERROR: no such table: logs (settle-a)"));
+    const res = await promise;
+    await flush();
+
+    assert.equal(res.status, 200, "logging trouble never changes the response");
+    const failures = warns.lines.filter((w) => w?.attrs?.code === "D1_LOG_FAILED");
+    assert.equal(failures.length, 1, "once the awaited task settles, the failure is announced once");
+    assert.match(String(failures[0].attrs.reason), /settle-a/);
+    assert.equal(d1LogFailureCount(), 1);
+  } finally {
+    warns.restore();
+    resetD1LogDiagnostics();
+  }
+});
+
+test("F4 settle: a waitUntil slot takes the task off the response path and no alert is claimed before it settles", async () => {
+  resetD1LogDiagnostics();
+  const d1 = deferredD1();
+  const warns = recordWarns();
+  const slot: Array<Promise<unknown>> = [];
+  try {
+    const raced = await Promise.race([
+      handleCodeProxy(
+        proxyRequest("/api/code?url=https://registry.npmjs.org/settle-b", { "cf-connecting-ip": CLIENT_IP }),
+        { DB: d1.DB },
+        {
+          fetchImpl: okFetch(),
+          limiter: hashLimiter(),
+          now: () => 0,
+          // Takes the task but never settles it: the sloppiest legal runtime slot.
+          waitUntil: (task) => slot.push(task),
+        },
+      ),
+      new Promise<"TIMEOUT">((resolve) => setTimeout(() => resolve("TIMEOUT"), 100)),
+    ]);
+
+    // Deleted waitUntil branch but kept `await` ⇒ this is "TIMEOUT".
+    assert.notEqual(raced, "TIMEOUT", "with a waitUntil slot the response must not wait for the write");
+    assert.equal((raced as Response).status, 200);
+    assert.equal(d1.runs(), 1);
+    assert.ok(slot.length >= 1, "the log task must really be handed to the runtime slot");
+    assert.equal(d1.pending(), 1, "the write is still unsettled at this point");
+    assert.equal(
+      warns.lines.filter((w) => w?.attrs?.code === "D1_LOG_FAILED").length,
+      0,
+      "an unsettled slot is not an alert: do not claim one early",
+    );
+    assert.equal(d1LogFailureCount(), 0, "no failure may be counted before a slot settles the task");
+
+    d1.rejectAll(new Error("D1_ERROR: no such table: logs (settle-b)"));
+    await Promise.all(slot); // the runtime draining its slot — the test's `ctx.waitUntil`
+    await flush();
+
+    const failures = warns.lines.filter((w) => w?.attrs?.code === "D1_LOG_FAILED");
+    assert.equal(failures.length, 1, "a settled failing task is announced exactly once");
+    assert.match(String(failures[0].attrs.reason), /settle-b/);
+    assert.equal(d1LogFailureCount(), 1);
+  } finally {
+    warns.restore();
+    resetD1LogDiagnostics();
+  }
 });
 
 // ------------------------------------- F1/F5/F6: code-level caveats (docs) ---

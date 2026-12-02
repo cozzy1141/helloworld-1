@@ -19,7 +19,7 @@ cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 SRC="$REPO/worker/src"
 LABEL="green"
-BURST=45
+BURST=60
 PORT="${PORT:-8788}"
 CLIENT_IP="203.0.113.9"
 SESSION_LABEL="sess-evidence-1"
@@ -41,8 +41,8 @@ WORK="$(mktemp -d /tmp/oa-d1log-wrangler-XXXXXX)"
 BUNDLE="$WORK/worker.mjs"
 
 # Bundle the source seam (the deployed amalgam src/index.js does not route /api/code).
-cat > "$WORK/entry.ts" <<EOF
-import { routeCodeProxy } from "$SRC/proxy.ts";
+cat > "$WORK/entry.ts" <<'EOF'
+import { routeCodeProxy } from "__SRC__/proxy.ts";
 
 export default {
   // A real entry hands the handler `ctx.waitUntil`; the F4 warning depends on it.
@@ -54,6 +54,13 @@ export default {
   },
 };
 EOF
+# Quoted heredoc (T3): the comment backticks above must not be command-substituted.
+# The source seam is injected explicitly instead.
+sed -i "s#__SRC__#${SRC}#g" "$WORK/entry.ts"
+if grep -q '__SRC__' "$WORK/entry.ts"; then
+  echo "entry.ts source substitution failed (--src: $SRC)" >&2
+  exit 3
+fi
 
 ./node_modules/.bin/esbuild "$WORK/entry.ts" --bundle --format=esm --platform=neutral \
   --target=es2022 --outfile="$BUNDLE" --log-level=warning || exit 3
@@ -168,4 +175,12 @@ EOF
 # The D1 warnings themselves are the F4 evidence.
 echo "--- dev.log D1 warnings ---" >&2
 grep -o '{"pi_log".*D1_LOG[A-Z_]*[^}]*}' "$WORK/dev.log" | head -3 >&2 || true
+
+# T2: the default burst must actually exercise the 429 branch. A silent "0 throttled"
+# run would make the F2 evidence vacuous, so fail loudly instead of printing a green JSON.
+if [ "$THROTTLED" -lt 1 ]; then
+  echo "FAIL: default burst produced no 429 (burst=$BURST, throttled_429=$THROTTLED) — 429 branch not exercised" >&2
+  exit 5
+fi
+
 if [ "${KEEP_WORK:-0}" = "1" ]; then echo "work dir: $WORK" >&2; else rm -rf "$WORK"; fi
