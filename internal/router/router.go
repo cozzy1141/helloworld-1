@@ -751,6 +751,15 @@ func (r *Router) AdapterFits(b client.Backend, adapterPath string) bool {
 	return r.adapterFits(b, adapterPath)
 }
 
+// CwdFits 报告 cwd 是否在后端 b 的 allowed_roots 内。语义与 AdapterFits
+// 完全一致（同一套 resolvePath/pathWithin 前缀判断；未配置 roots 的后端
+// fail-open）。本地执行用它把工作目录收进白名单：远端后端由执行端
+// serve -roots 兜底，本地后端原本无任何 cwd 限制（runLocalExec 直接
+// chdir），这里是本地侧的准入检查。
+func (r *Router) CwdFits(b client.Backend, cwd string) bool {
+	return r.adapterFits(b, cwd)
+}
+
 // adapterFits 是 AdapterFits 的实现：复用服务端 resolvePath
 // （internal/server/server.go:486）的清洗与 allowed-roots 前缀判断逻辑。
 //
