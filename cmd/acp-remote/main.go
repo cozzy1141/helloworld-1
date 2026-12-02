@@ -1650,6 +1650,17 @@ type acpRunner struct {
 	syncMu   sync.Mutex         //
 	syncer   *sessionSyncer     // 当前会话的同步器（session/new 后启动）
 	migrated atomic.Int64       // 已完成的跨租约迁移次数
+
+	// —— ROOTFIX-L3FIX5：连接期排队 + 延迟绑定 ——
+	// dh 非空表示本次运行走「无租约→本地握手→租约到位再绑定」路径
+	// （见 deferred.go）。租约一来 markLeased，之后字节全部原样交给远端。
+	dh *deferredHandshake
+	// requeueWanted 由 runTargets 在「所有远端都没绑定成功」时置位：
+	// 延迟绑定模式下这意味着会话还没在任何租约上跑过，可以回到排队态。
+	requeueWanted bool
+	// writeMu 串行化我们自己写给 codeg 的应答（排队期本地握手），
+	// 避免与 pump 的输出交错成半行。
+	writeMu sync.Mutex
 }
 
 // openTurnRetryLog 给 TurnRetrier 的判定日志开一个落盘通道（B 层可观测性，2026-11-27）。
@@ -1821,7 +1832,15 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		}
 	})
 	rwReader.OnRawLine = func(line []byte) {
-		if sessionHook != nil {
+		// ROOTFIX-L3FIX5：排队期先在本地替远端应答握手（initialize /
+		// session/new），并把 prompt id 记下来（预算耗尽时回显式错误）。
+		// 只观察不改写：所有字节仍然留在可重放输入里，绑定后原样发给 adapter。
+		if r.deferHandshakeOn() {
+			r.observeDeferred(line)
+		}
+		if sessionHook != nil && !r.deferHandshakeOn() {
+			// 延迟绑定：远端 cwd / transcript 推送都要 client，排队期没有，
+			// 改在绑定前做（runDeferredSession）；这里跳过避免无效重试。
 			sessionHook(line)
 		}
 		// MCP 改写预览：只按原始行算一遍留日志（哪个 server/字段/旧值→新值），
@@ -1869,7 +1888,10 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		if changed > 0 {
 			line = out
 		}
-		if bytes.Contains(line, []byte("session/new")) {
+		if bytes.Contains(line, []byte("session/new")) && !r.deferHandshakeOn() {
+			// 延迟绑定：session/new 已经由本地应答，且绑定后从 session/new 之后
+			// 重放，这一行根本不会发给 adapter，不需要走 MCP 就绪门（排队期也
+			// 没有 client 可探；MCP 配置在 session/load 里原样下发）。
 			if err := r.mcpReadyGate(line); err != nil {
 				r.rejectSessionNew(line, err)
 				return []byte{}
@@ -2010,7 +2032,19 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	// 保持连接（不退出、不报 Initialize 失败），租约一到就继续建会话。
 	r := newAcpRunner(f, cfg, mgr, envPairs, time.Time{}, targets)
 	r.opts = opts
+	// ROOTFIX-L3FIX5：一开始就没有可用租约时，不再沉默排队等 codeg 60s
+	// 超时（那会得到 external_id=NULL 的空壳 cancelled）。先建延迟绑定态：
+	// 排队期本地应答 initialize/session/new，租约到位再 session/load 绑定。
+	// 开关：BRIDGE_DISPATCH_DEFER=0 退回老语义；等待预算为 0 时也没得等。
+	if len(targets) == 0 && dispatchDeferEnabled() && r.waitBudget(f) > 0 {
+		r.enableDeferredHandshake()
+	}
 	r.setupIO(os.Stdin, os.Stdout)
+	if r.deferHandshakeOn() {
+		// 排队 + 延迟绑定：预算、再准入周期与 -wait 完全同一套语义
+		// （waitForTargets / BRIDGE_DISPATCH_RECHECK），只是握手已提前完成。
+		return r.runQueuedDispatch(targets, rejected)
+	}
 	queueStarted, targets, rejected := waitForTargets(cfg.rt, ctx, f, opts, cfg.agent, cfg.estMB, cfg.trace, targets, rejected, r.waitBudget(f))
 	r.setQueueStarted(queueStarted)
 	return r.runTargets(targets, rejected)
@@ -2236,7 +2270,29 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			continue
 		}
 
-		res := r.runSession(ctx, c, argv, envPath, b.Name)
+		var res sessionclient.Result
+		if r.deferHandshakeOn() {
+			// 任务记录的落点：延迟绑定没有「启动时的 targets[0]」，绑定到哪
+			// 条就记哪条（否则 end 记录 Backend 为空，看日志不知道跑在哪）。
+			setAcpTaskTarget(&r.rec, targets[i])
+			// ROOTFIX-L3FIX5：codeg 的握手已经在排队期由我们应答过，这里
+			// 只做「把这条会话绑到该租约」：推会话文件 + initialize +
+			// session/load(sid) + 从 prompt 偏移重放 stdin。
+			var bound bool
+			res, bound = r.runDeferredSession(ctx, c, argv, envPath, b.Name)
+			if !bound {
+				// 这条租约上根本没建起会话：换下一条；全部用完就回排队态。
+				// 不本地回退（codeg 已经拿到我们生成的 sid，本地 adapter
+				// 对不上），也不判死（租约还会再来）。
+				r.logf("DISPATCH-DEFER-NEXT trace=%s backend=%s code=%s reason=%s",
+					r.cfg.trace, b.Name, res.ErrorCode, res.Reason)
+				r.recordStepNext(b.Name, i+1, targets, res.Code, res.Reason, res.ErrorCode)
+				r.inflight.releaseAll()
+				continue
+			}
+		} else {
+			res = r.runSession(ctx, c, argv, envPath, b.Name)
+		}
 		// 绑定阶段结束（成功时 OnWelcome 已提前交还）：本轮的池内在途预留
 		// 到此使命结束，失败/取消同样交还。
 		r.inflight.releaseAll()
@@ -2258,6 +2314,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		}
 	}
 	msg := fmt.Sprintf("所有远端后端均不可用（trace=%s）", r.cfg.trace)
+	// 延迟绑定模式下「全部没绑定成功」不等于会话结束：prompt 还在可重放的
+	// 输入里，一条租约都没跑过。交给 runQueuedDispatch 回到排队态，预算内
+	// 继续等（否则还是空壳 cancelled）。
+	if r.deferHandshakeOn() {
+		r.requeueWanted = true
+		r.logf("DISPATCH-DEFER-ALLFAILED trace=%s %s", r.cfg.trace, msg)
+		return 1, msg
+	}
 	r.endTask(1, msg)
 	return 1, msg
 }
@@ -2480,6 +2544,31 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 	return res
 }
 
+// recordStepNext 记一次「本落点没成，换下一个远端」的任务记录：先结束当前
+// 落点（失败码/原因），再为下一个落点开一条 start 记录，dash 才能按落点
+// 归因（不然只有第一条落点有记录）。
+func (r *acpRunner) recordStepNext(prev string, nextIndex int, targets []preflight.Target, code int, reason, errCode string) {
+	if code <= 0 {
+		code = 1
+	}
+	r.endAttempt(code, reason, errCode)
+	r.rec.Backend = ""
+	r.rec.Reason = ""
+	if nextIndex >= 0 && nextIndex < len(targets) {
+		r.rec.Backend = targets[nextIndex].Backend.Name
+		r.rec.Reason = targets[nextIndex].Reason
+	}
+	r.rec.Mode = "remote"
+	r.rec.FallbackFrom = prev
+	r.rec.Phase = "start"
+	r.rec.ExitCode = 0
+	r.rec.Error = ""
+	r.rec.ErrorCode = ""
+	r.rec.PeakRSSMB = 0
+	r.rec.RemotePID = 0
+	r.appendTask(r.rec)
+}
+
 // handleSessionResult 处理一次 sessionclient.Run 的结果：
 // 成功退出 -> stepExit；可换端 -> stepNext；可本地回退 -> stepExit；
 // 否则 endAttempt + fatal 文案。
@@ -2510,22 +2599,7 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 		return stepResult{action: stepMigrate}
 	}
 	if res.Fallback && i < len(targets)-1 {
-		code := res.Code
-		if code <= 0 {
-			code = 1
-		}
-		r.endAttempt(code, res.Reason, res.ErrorCode)
-		r.rec.Backend = targets[i+1].Backend.Name
-		r.rec.Mode = "remote"
-		r.rec.Reason = targets[i+1].Reason
-		r.rec.FallbackFrom = b.Name
-		r.rec.Phase = "start"
-		r.rec.ExitCode = 0
-		r.rec.Error = ""
-		r.rec.ErrorCode = ""
-		r.rec.PeakRSSMB = 0
-		r.rec.RemotePID = 0
-		r.appendTask(r.rec)
+		r.recordStepNext(b.Name, i+1, targets, res.Code, res.Reason, res.ErrorCode)
 		if r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s 未建立/未产出，换下一个远端 (trace=%s code=%s): %s\n",
 				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)

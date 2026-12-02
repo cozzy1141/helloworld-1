@@ -20,10 +20,20 @@ package main
 import (
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/stickland1101/bridge/internal/preflight"
 	"github.com/stickland1101/bridge/internal/sched"
 )
+
+// inflightRenewEvery 是持锁期间的续期周期（默认 TTL 的三分之一）。
+//
+// 为什么需要续期（ROOTFIX-L3FIX5）：预留 TTL（60s）是按「一次 Initialize」
+// 估的，但一次派发在绑定前还要下工件、推工作区、传 env 文件，实测可以超过
+// 60s。TTL 一过，burst 里后到的派发就看不见这笔占位，又全挤回同一台
+// （L5R3：DIST {"colab-e":5}）。绑定成功（首个 Welcome）即结束续期，
+// 会话从此由执行端健康里的 sessions 计数。
+var inflightRenewEvery = sched.InflightTTL / 3
 
 // inflightHold 记录本次派发当前持有的在途预留（按租约名去重）。
 //
@@ -32,6 +42,8 @@ type inflightHold struct {
 	mgr  *sched.Manager
 	mu   sync.Mutex
 	held map[string]bool
+	stop map[string]chan struct{} // 每个持有的租约一条续期协程
+	wg   map[string]*sync.WaitGroup
 }
 
 func newInflightHold(mgr *sched.Manager) *inflightHold {
@@ -44,11 +56,57 @@ func (h *inflightHold) hold(name string) {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.held == nil {
 		h.held = map[string]bool{}
 	}
+	if h.held[name] {
+		h.mu.Unlock()
+		return
+	}
 	h.held[name] = true
+	if h.mgr == nil {
+		h.mu.Unlock()
+		return
+	}
+	if h.stop == nil {
+		h.stop, h.wg = map[string]chan struct{}{}, map[string]*sync.WaitGroup{}
+	}
+	ch, wg := make(chan struct{}), &sync.WaitGroup{}
+	h.stop[name], h.wg[name] = ch, wg
+	wg.Add(1)
+	mgr := h.mgr
+	h.mu.Unlock()
+	go func() {
+		defer wg.Done()
+		h.keepalive(mgr, name, ch)
+	}()
+}
+
+// keepalive 在持有期内定期续期，直到 stop 关闭（交还/换端/退出）。
+func (h *inflightHold) keepalive(mgr *sched.Manager, name string, stop <-chan struct{}) {
+	every := inflightRenewEvery
+	if every <= 0 {
+		every = sched.InflightTTL / 3
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			now := time.Now()
+			if mgr.RenewColabInflight(name, now) {
+				continue
+			}
+			// 预留已过期或被清理：会话还没绑定，仍在占位，重新记一笔。
+			if mgr.Colab != nil {
+				if err := mgr.Colab.ReserveInflight(name, sched.InflightTTL, now); err != nil {
+					continue
+				}
+			}
+		}
+	}
 }
 
 // release 交还一个落点的在途预留。没持有时为 no-op（幂等，不误扣）。
@@ -62,8 +120,19 @@ func (h *inflightHold) release(name string) {
 		return
 	}
 	delete(h.held, name)
+	ch := h.stop[name]
+	wg := h.wg[name]
+	delete(h.stop, name)
+	delete(h.wg, name)
 	mgr := h.mgr
 	h.mu.Unlock()
+	// 先停续期（等它真的退出），再交还：否则续期可能把已交还的预留又写回来。
+	if ch != nil {
+		close(ch)
+	}
+	if wg != nil {
+		wg.Wait()
+	}
 	if mgr != nil {
 		mgr.ReleaseColabInflight(name)
 	}
@@ -79,14 +148,9 @@ func (h *inflightHold) releaseAll() {
 	for n := range h.held {
 		names = append(names, n)
 	}
-	h.held = map[string]bool{}
-	mgr := h.mgr
 	h.mu.Unlock()
-	if mgr == nil {
-		return
-	}
 	for _, n := range names {
-		mgr.ReleaseColabInflight(n)
+		h.release(n)
 	}
 }
 

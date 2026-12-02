@@ -61,8 +61,14 @@ type sessionSyncer struct {
 	sid       string
 	localPath string
 
-	mu         sync.Mutex
-	puller     *sessionfile.Puller
+	mu     sync.Mutex
+	puller *sessionfile.Puller
+	// pullMu 串行化 Puller 的全部字段访问（Pull 在同步 worker 里跑，
+	// rebind/push 在迁移/绑定路径上跑）。以前靠 s.mu 保护 puller 指针，
+	// 但 s.mu 不覆盖 Pull 本身，于是 rebind 的 Reset 与 Pull 的 off/remote
+	// 读写并发（-race 实测数据竞争）。doc: internal/sessionfile 也写明
+	// 「并发调用由调用方串行化」，这里就是那个调用方。
+	pullMu     sync.Mutex
 	remotePath string
 	root       string // 远端 sessions 根（来自执行端 health）
 	lastGit    *gitSnapshot
@@ -227,7 +233,9 @@ func (s *sessionSyncer) pull(ctx context.Context, c *client.Client, reason strin
 	if p == nil {
 		return
 	}
+	s.pullMu.Lock()
 	res, err := p.Pull(ctx, remoteReader{c}, remote)
+	s.pullMu.Unlock()
 	if err != nil {
 		s.r.logf("SESSION-SYNC-ERR sid=%s reason=%s err=%v", s.sid, reason, err)
 		return
@@ -296,6 +304,8 @@ find "$d" -maxdepth 3 -type f \( -name "*_$id.jsonl" -o -name "$id.jsonl" \) -pr
 
 // rebind 在迁移到新租约后重置游标：新租约上文件是从零写的一份新文件。
 func (s *sessionSyncer) rebind() {
+	s.pullMu.Lock()
+	defer s.pullMu.Unlock()
 	s.mu.Lock()
 	s.root, s.remotePath, s.missing = "", "", false
 	if s.puller != nil {
@@ -315,6 +325,8 @@ func (s *sessionSyncer) pushSession(ctx context.Context, c *client.Client, remot
 	if p == nil {
 		return "", false, fmt.Errorf("no puller")
 	}
+	s.pullMu.Lock()
+	defer s.pullMu.Unlock()
 	degraded := false
 	data, ok := p.ForPush(remoteCwd)
 	if !ok {
@@ -344,6 +356,7 @@ func (s *sessionSyncer) pushSession(ctx context.Context, c *client.Client, remot
 // putSessionFile 把 data 写到目标租约的 sessions 根下（文件名沿用本地名）。
 //
 // 写完重置拉取游标并缓存远端路径：新租约上这是一份新文件。
+// 调用方须持 s.pullMu（pushSession / pushData 已持）。
 func (s *sessionSyncer) putSessionFile(ctx context.Context, c *client.Client, remoteCwd, root string, data []byte) (string, error) {
 	dir := filepath.Join(root, sessionfile.EncodeCwd(remoteCwd))
 	name := filepath.Base(s.localPath)
@@ -371,6 +384,8 @@ func (s *sessionSyncer) pushData(ctx context.Context, c *client.Client, remoteCw
 	if c == nil {
 		return "", fmt.Errorf("no client")
 	}
+	s.pullMu.Lock()
+	defer s.pullMu.Unlock()
 	root := remoteSessionsRoot(ctx, c)
 	if root == "" {
 		root = sessionfile.RemoteSessionsRoot()
@@ -549,6 +564,9 @@ func (r *acpRunner) onResume(reason string) {
 // 20s 定时器可能刚好错过，突然死亡时会丢最后一轮。这里只观察不改写，
 // 同步是异步的（失败只记日志，重试留给下个周期）。
 func (r *acpRunner) onSessionLine(line []byte) {
+	// ROOTFIX-L3FIX5：把真实 adapter 的 initialize 应答缓存下来，排队期
+	// 本地应答 initialize 时用它（capabilities 与直连完全一致）。
+	r.rememberInitializeProfile(line)
 	// session/new 的应答里带 sessionId：新会话从这里就开始同步，不必等
 	// 首个 prompt 到达。
 	if sid := parseResultSessionID(line); sid != "" {
