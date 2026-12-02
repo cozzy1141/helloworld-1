@@ -98,7 +98,38 @@ DEFAULT_BRINGUP_GRACE_S: float = 120.0
 DEFAULT_MAX_PARALLEL_BRINGUPS: int = 2
 
 
-# ── 账号用量与预算 ──────────────────────────────────────────────────────────
+# ── 账号用量与预算 / starts 预算按账号数动态调配（ROOTFIX-L2FIX4）────────────
+#
+# 固定“每账号 8 次/天”是错误的预算模型：需要的启动速率是
+# ``floor / 平均寿命 × 24h``，它只随 **floor 和寿命**变，跟账号数无关；
+# 把总量平摊到 N 个账号才是每个账号的额度。账号增减时 N 变，额度必须跟着
+# 重算，否则 6 个号时够用的 floor 会被 N 个号摊薄（或反过来白占配额）。
+
+#: 实测运行时均值寿命（秒）——L5R3 窗口 5 条已确认死亡租约的均值
+#: （312/300/8333/5759/11374 → 5215.6s = 1.4488h）。历史样本不足时回退到
+#: 这个值，调用方**必须**在日志里标注 ``fallback``。
+FALLBACK_MEAN_LIFETIME_S: float = 5215.6
+
+#: 寿命估计的最小样本条数：少于它就不用这份估计（L5R3 的证据量是 5 条，
+#: 这里放宽到 3：太少时均值的方差比“回退到实测值”更大）。
+MIN_LIFETIME_SAMPLES: int = 3
+
+#: 安全系数：L2FIX3「≥12 留 buffer」的口径。
+#: floor=3 / N=6 / mean=5215.6s 时：3×24÷1.4488×1.45÷6 = 12.01 → 12。
+DEFAULT_BUDGET_SAFETY_FACTOR: float = 1.45
+
+#: 每账号每日 starts 预算的硬上下限（clamp 的两端）。
+#: 下限 8 = 旧默认值，任何账号至少还能拉起一个 floor 周期的后继；
+#: 上限 20 = L2FIX3 报告里扛住 L5R3 级突发（17.6/账号/天）的上界。
+STARTS_BUDGET_MIN: int = 8
+STARTS_BUDGET_MAX: int = 20
+
+#: 量化容限：寿命均值是滚动估计（本身带 ±20% 噪声），
+#: 12.01 这种小数点后两位的余数不应多占一个 starts 配额。
+STARTS_BUDGET_EPS: float = 0.05
+
+#: 寿命估计的漂移阈值：与上次取用的均值偏离超过 ±20% 就重算预算。
+STARTS_BUDGET_DRIFT_RATIO: float = 0.20
 
 
 @dataclass(frozen=True)
@@ -196,6 +227,9 @@ class RotationConfig:
     bringup_grace_s: float = DEFAULT_BRINGUP_GRACE_S
     #: 并行 STARTING 的租约上限（跨账号补位，防止一个号卡住拖住全池）。
     max_parallel_bringups: int = DEFAULT_MAX_PARALLEL_BRINGUPS
+    #: 动态 starts 预算的安全系数（>1 = buffer）。1.45 = L2FIX3「≥12 留 buffer」
+    #: 的口径：N=6、floor=3、寿命 5215.6s 时推导出 12/账号/天。
+    budget_safety_factor: float = DEFAULT_BUDGET_SAFETY_FACTOR
     pool: PoolConfig = field(default_factory=PoolConfig)
 
 
@@ -315,6 +349,180 @@ def effective_min_serving(cfg: RotationConfig, account_count: int) -> int:
     if explicit > 0:
         return max(1, min(explicit, cap))
     return derive_min_serving(n)
+
+
+def starts_budget_floor(account_count: int, min_serving: int = 0) -> int:
+    """预算推导用的 floor：与 ``effective_min_serving`` 同一口径。
+
+    ``min_serving=0`` → 按账号数 N 自动推导（N≤3 → 2，N≥4 → ceil(N/2)，
+    上限 N-1）；显式覆盖时用覆盖值（仍受 N-1 约束）。
+    """
+    n = int(account_count)
+    if n <= 0:
+        return 0
+    cap = max_serving(n)
+    explicit = int(min_serving or 0)
+    if explicit > 0:
+        return max(1, min(explicit, cap))
+    return derive_min_serving(n)
+
+
+def derive_starts_budget(
+    account_count: int,
+    floor: int,
+    mean_lifetime_s: float,
+    *,
+    safety_factor: float = DEFAULT_BUDGET_SAFETY_FACTOR,
+    min_starts: int = STARTS_BUDGET_MIN,
+    max_starts: int = STARTS_BUDGET_MAX,
+) -> int:
+    """每账号每日 starts 预算 = clamp(ceil(floor×24÷寿命h×安全系数÷N), 8, 20)。
+
+    * ``floor``：要维持的可服务租约数（见 ``starts_budget_floor``）；
+    * ``mean_lifetime_s``：运行时平均寿命（秒），≤0 时用回退值；
+    * ``safety_factor``：>1 的 buffer（默认 1.45 = L2FIX3 的 ≥12 口径）；
+    * 量化：向上取整，但余数 < ``STARTS_BUDGET_EPS`` 视为噪声（12.01 → 12）。
+
+    参考值（mean=5215.6s、safety=1.45）：
+
+    ===== ===== ==========
+    N     floor 每账号 starts
+    ===== ===== ==========
+    3     2     16
+    4     2     12
+    5     3     15
+    6     3     12
+    7     4     14
+    8     4     12
+    12    6     12
+    ===== ===== ==========
+    """
+    n = max(1, int(account_count))
+    mean_s = float(mean_lifetime_s)
+    if not math.isfinite(mean_s) or mean_s <= 0:
+        mean_s = FALLBACK_MEAN_LIFETIME_S
+    mean_h = mean_s / 3600.0
+    fl = max(0, int(floor))
+    safety = float(safety_factor) if math.isfinite(float(safety_factor)) else 1.0
+    if safety <= 0:
+        safety = 1.0
+    raw = fl * 24.0 / mean_h * safety / float(n)
+    value = int(math.ceil(raw - STARTS_BUDGET_EPS))
+    lo = max(0, int(min_starts))
+    hi = max(lo, int(max_starts))
+    return max(lo, min(hi, value))
+
+
+@dataclass(frozen=True)
+class BudgetAllocation:
+    """一次 starts 预算推导的完整输入/输出（写日志与状态文件用）。"""
+
+    accounts: int
+    floor: int
+    mean_lifetime_s: float
+    safety_factor: float
+    per_account_starts: int
+    total_starts_24h: int
+    lifetime_source: str  # "events" | "leases" | "fallback"
+    lifetime_samples: int
+    at: float
+    reason: str  # "init" | "accounts_changed" | "floor_changed" | "lifetime_drift"
+
+    @property
+    def mean_lifetime_h(self) -> float:
+        return self.mean_lifetime_s / 3600.0
+
+    @property
+    def fallback(self) -> bool:
+        return self.lifetime_source == "fallback"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "accounts": self.accounts,
+            "floor": self.floor,
+            "mean_lifetime_s": round(self.mean_lifetime_s, 1),
+            "mean_lifetime_h": round(self.mean_lifetime_h, 4),
+            "safety_factor": self.safety_factor,
+            "per_account_starts": self.per_account_starts,
+            "total_starts_24h": self.total_starts_24h,
+            "lifetime_source": self.lifetime_source,
+            "lifetime_samples": self.lifetime_samples,
+            "at": self.at,
+            "reason": self.reason,
+        }
+
+
+def derive_budget_allocation(
+    now: float,
+    account_count: int,
+    floor: int,
+    mean_lifetime_s: float,
+    *,
+    lifetime_source: str = "fallback",
+    lifetime_samples: int = 0,
+    safety_factor: float = DEFAULT_BUDGET_SAFETY_FACTOR,
+    reason: str = "init",
+) -> BudgetAllocation:
+    """把 (N, floor, 寿命) 变成一条可落盘/可记录的预算推导结果。"""
+    n = max(0, int(account_count))
+    mean_s = float(mean_lifetime_s)
+    if not math.isfinite(mean_s) or mean_s <= 0:
+        # 与 derive_starts_budget 同一回退：记录值也必须是实际用上的均值，
+        # 否则日志/状态里会出现“均值 0 却推导出 12”的矛盾。
+        mean_s = FALLBACK_MEAN_LIFETIME_S
+    per = (
+        derive_starts_budget(n, floor, mean_s, safety_factor=safety_factor)
+        if n > 0
+        else 0
+    )
+    return BudgetAllocation(
+        accounts=n,
+        floor=int(floor),
+        mean_lifetime_s=mean_s,
+        safety_factor=float(safety_factor),
+        per_account_starts=per,
+        total_starts_24h=per * n,
+        lifetime_source=str(lifetime_source),
+        lifetime_samples=int(lifetime_samples),
+        at=float(now),
+        reason=str(reason),
+    )
+
+
+def apply_budget_allocation(
+    base: Budget,
+    allocation: BudgetAllocation | None,
+    *,
+    starts_explicit: bool = False,
+) -> Budget:
+    """把推导出的 starts 套到账号基础预算上（手动优先）。
+
+    * ``starts_explicit=True``（rotation.json 里显式写了 ``max_starts_24h``）
+      → **原样返回**，手动值永远不被推导覆盖；
+    * 否则只替换 ``max_starts_24h``，小时预算保持账号自己的值：现有语义里
+      24h/7d 预算都是 **runtime 小时**，没有“7 天 starts”这个口径，
+      所以“周预算按日预算×7 同步”只对小时数成立（默认 24h/168h）。
+    """
+    if starts_explicit or allocation is None:
+        return base
+    return Budget(
+        max_hours_24h=base.max_hours_24h,
+        max_hours_7d=base.max_hours_7d,
+        max_starts_24h=int(allocation.per_account_starts),
+    )
+
+
+def lifetime_drifted(
+    previous_mean_s: float,
+    current_mean_s: float,
+    threshold: float = STARTS_BUDGET_DRIFT_RATIO,
+) -> bool:
+    """寿命估计漂移是否超过阈值（相对变化，``previous<=0`` 视为需要重算）。"""
+    prev = float(previous_mean_s)
+    cur = float(current_mean_s)
+    if not math.isfinite(prev) or not math.isfinite(cur) or prev <= 0 or cur <= 0:
+        return True
+    return abs(cur - prev) / prev > float(threshold)
 
 
 def serviceable_leases(
