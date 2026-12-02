@@ -1,0 +1,59 @@
+### tool: agent-browser 0.45.0 / engine Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36
+
+=== DEFAULT (after-switch: resolver w/ storage, no source => vault default) ===
+load_probe="{\"scenario\":\"default\",\"idleConstantMs\":900000,\"providerKey\":\"OA_PROVIDER_API_KEY\",\"defaultSourceUnset\":\"vault\",\"afterResolverSourceDefault\":\"vault\",\"beforeResolverSource\":\"env\",\"beforeEnvResolveValue\":\"SYNTHETIC-SENTINEL-REDACTED\",\"rollbackProviderValue\":\"SYNTHETIC-SENTINEL-REDACTED\",\"defaultNoStorageOutcome\":\"THROW:STORAGE_FAILURE\",\"invalidSourceOutcome\":\"THROW:INVALID_SECRET_SOURCE\",\"session\":{\"status\":\"locked\",\"source\":\"vault\",\"idleTimeoutMs\":900000,\"expiresAt\":null,\"passphraseResident\":false,\"lastFailure\":null,\"lastFailureResolverCode\":null,\"lastLockReason\":null},\"storageKeys\":2,\"localStorageKeys\":[]}"
+-- P1 wrong passphrase
+  inputLen=18 (ok)
+P1_err=口令错误
+P1 "{\"attrStatus\":\"locked\",\"statusText\":\"vault: 已锁定\",\"error\":\"口令错误\",\"sessionError\":null,\"hint\":null,\"notice\":\"口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。\",\"hasToggle\":true,\"hasLock\":false,\"hasForm\":true,\"inputValueLen\":0,\"snapshot\":{\"status\":\"locked\",\"source\":\"vault\",\"idleTimeoutMs\":900000,\"expiresAt\":null,\"passphraseResident\":false,\"lastFailure\":\"UNLOCK_FAILED\",\"lastFailureResolverCode\":\"DECRYPT_FAILED\",\"lastLockReason\":\"manual\"},\"appLeaks\":{\"sentinel\":false,\"correct\":false,\"rotated\":false,\"wrong\":false},\"storageKeys\":2,\"localStorageKeys\":[]}"
+  screenshot: g3-phase1-wrong-pass-locked.png
+-- P2 correct unlock
+  inputLen=20 (ok)
+P2 "{\"attrStatus\":\"unlocked\",\"statusText\":\"vault: 已解锁 · 空闲 15 分钟自动锁定\",\"error\":null,\"sessionError\":null,\"hint\":\"口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。\",\"notice\":null,\"hasToggle\":false,\"hasLock\":true,\"hasForm\":false,\"inputValueLen\":0,\"snapshot\":{\"status\":\"unlocked\",\"source\":\"vault\",\"idleTimeoutMs\":900000,\"expiresAt\":1796240838846,\"passphraseResident\":true,\"lastFailure\":null,\"lastFailureResolverCode\":null,\"lastLockReason\":null},\"appLeaks\":{\"sentinel\":false,\"correct\":false,\"rotated\":false,\"wrong\":false},\"storageKeys\":2,\"localStorageKeys\":[]}"
+  screenshot: g3-phase2-unlocked.png
+-- vault credential read (after-switch provider path)
+providerRead="{\"ok\":true,\"valueMatchesSentinel\":true,\"valueLength\":23}"
+-- P6 idle window while unlocked
+P6="{\"idleTimeoutMs\":900000,\"remainingMs\":899614,\"passphraseResident\":true,\"statusText\":\"vault: 已解锁 · 空闲 15 分钟自动锁定\"}"
+  screenshot: g3-phase6-idle-900000.png
+-- P5 manual lock
+P5 "{\"attrStatus\":\"locked\",\"statusText\":\"vault: 已锁定\",\"error\":null,\"sessionError\":null,\"hint\":null,\"notice\":null,\"hasToggle\":true,\"hasLock\":false,\"hasForm\":false,\"inputValueLen\":0,\"snapshot\":{\"status\":\"locked\",\"source\":\"vault\",\"idleTimeoutMs\":900000,\"expiresAt\":null,\"passphraseResident\":false,\"lastFailure\":null,\"lastFailureResolverCode\":null,\"lastLockReason\":\"manual\"},\"appLeaks\":{\"sentinel\":false,\"correct\":false,\"rotated\":false,\"wrong\":false},\"storageKeys\":2,\"localStorageKeys\":[]}"
+  screenshot: g3-phase5-relocked.png
+-- P4 read-failed relock (external re-seal, then read)
+  inputLen=20 (ok)
+rotate="{\"rotated\":1}"
+readAfterRotate="{\"ok\":false,\"code\":\"DECRYPT_FAILED\"}"
+P4 "{\"attrStatus\":\"locked\",\"statusText\":\"vault: 已锁定\",\"error\":null,\"sessionError\":\"凭据解密失败，会话已回锁，请重新解锁\",\"hint\":null,\"notice\":null,\"hasToggle\":true,\"hasLock\":false,\"hasForm\":false,\"inputValueLen\":0,\"snapshot\":{\"status\":\"locked\",\"source\":\"vault\",\"idleTimeoutMs\":900000,\"expiresAt\":null,\"passphraseResident\":false,\"lastFailure\":\"UNLOCK_FAILED\",\"lastFailureResolverCode\":\"DECRYPT_FAILED\",\"lastLockReason\":\"read-failed\"},\"appLeaks\":{\"sentinel\":false,\"correct\":false,\"rotated\":false,\"wrong\":false},\"storageKeys\":2,\"localStorageKeys\":[]}"
+  screenshot: g3-phase4-read-failed-relock.png
+-- P4b O1 mutual exclusion (wrong pass after read-failure relock)
+  inputLen=19 (ok)
+P4b_err=口令错误
+P4b "{\"attrStatus\":\"locked\",\"statusText\":\"vault: 已锁定\",\"error\":\"口令错误\",\"sessionError\":null,\"hint\":null,\"notice\":\"口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。\",\"hasToggle\":true,\"hasLock\":false,\"hasForm\":true,\"inputValueLen\":0,\"snapshot\":{\"status\":\"locked\",\"source\":\"vault\",\"idleTimeoutMs\":900000,\"expiresAt\":null,\"passphraseResident\":false,\"lastFailure\":\"UNLOCK_FAILED\",\"lastFailureResolverCode\":\"DECRYPT_FAILED\",\"lastLockReason\":\"manual\"},\"appLeaks\":{\"sentinel\":false,\"correct\":false,\"rotated\":false,\"wrong\":false},\"storageKeys\":2,\"localStorageKeys\":[]}"
+  screenshot: g3-phase4b-o1-mutual-exclusion.png
+
+=== NO_VERIFIER (empty vault, default vault source) ===
+  inputLen=17 (ok)
+NO_VERIFIER "{\"attrStatus\":\"locked\",\"statusText\":\"vault: 已锁定\",\"error\":\"无法校验口令：vault 内没有可用于校验的条目（fail-closed，未解锁）\",\"sessionError\":null,\"hint\":null,\"notice\":\"口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。\",\"hasToggle\":true,\"hasLock\":false,\"hasForm\":true,\"inputValueLen\":0,\"snapshot\":{\"status\":\"locked\",\"source\":\"vault\",\"idleTimeoutMs\":900000,\"expiresAt\":null,\"passphraseResident\":false,\"lastFailure\":\"NO_VERIFIER\",\"lastFailureResolverCode\":null,\"lastLockReason\":\"manual\"},\"appLeaks\":{\"sentinel\":false,\"correct\":false,\"rotated\":false,\"wrong\":false},\"storageKeys\":0,\"localStorageKeys\":[]}"
+  screenshot: g3-phase3-no-verifier.png
+
+=== BEFORE (explicit env => legacy) ===
+BEFORE "{\"attrStatus\":\"unavailable\",\"statusText\":\"vault: VAULT-UNAVAILABLE（本部署未启用 vault 源）\",\"error\":null,\"sessionError\":null,\"hint\":\"未拿到 vault 句柄：口令面板不显示，凭据路径保持 env 默认（未降级、未静默改写）。\",\"notice\":null,\"hasToggle\":false,\"hasLock\":false,\"hasForm\":false,\"inputValueLen\":0,\"snapshot\":{\"status\":\"unavailable\",\"source\":\"env\",\"idleTimeoutMs\":900000,\"expiresAt\":null,\"passphraseResident\":false,\"lastFailure\":null,\"lastFailureResolverCode\":null,\"lastLockReason\":null},\"appLeaks\":{\"sentinel\":false,\"correct\":false,\"rotated\":false,\"wrong\":false},\"storageKeys\":2,\"localStorageKeys\":[]}"
+BEFORE_probe="{\"defaultSourceUnset\":\"vault\",\"beforeResolverSource\":\"env\",\"beforeEnvResolveValue\":\"SYNTHETIC-SENTINEL-REDACTED\"}"
+  screenshot: g3-before-env-unavailable.png
+
+=== ROLLBACK (OA_SECRET_SOURCE=env one-version rollback) ===
+ROLLBACK "{\"attrStatus\":\"unavailable\",\"statusText\":\"vault: VAULT-UNAVAILABLE（本部署未启用 vault 源）\",\"error\":null,\"sessionError\":null,\"hint\":\"未拿到 vault 句柄：口令面板不显示，凭据路径保持 env 默认（未降级、未静默改写）。\",\"notice\":null,\"hasToggle\":false,\"hasLock\":false,\"hasForm\":false,\"inputValueLen\":0,\"snapshot\":{\"status\":\"unavailable\",\"source\":\"env\",\"idleTimeoutMs\":900000,\"expiresAt\":null,\"passphraseResident\":false,\"lastFailure\":null,\"lastFailureResolverCode\":null,\"lastLockReason\":null},\"appLeaks\":{\"sentinel\":false,\"correct\":false,\"rotated\":false,\"wrong\":false},\"storageKeys\":2,\"localStorageKeys\":[]}"
+ROLLBACK_probe="{\"defaultSourceUnset\":\"vault\",\"afterResolverSourceDefault\":\"vault\",\"rollbackProviderValue\":\"SYNTHETIC-SENTINEL-REDACTED\",\"defaultNoStorageOutcome\":\"THROW:STORAGE_FAILURE\",\"invalidSourceOutcome\":\"THROW:INVALID_SECRET_SOURCE\"}"
+  screenshot: g3-rollback-env-unavailable.png
+
+=== console / errors / network (clean default load) ===
+-- console (expect 0) --
+-- errors (expect 0) --
+-- network requests --
+[881A36EE84D2256DF4D350669B139F87] GET http://127.0.0.1:8831/?scenario=rollback (Document) 200
+[160817.74] GET http://127.0.0.1:8831/assets/index-Dw2RepTH.js (Script) 200
+[160817.76] GET http://127.0.0.1:8831/favicon.ico (Other) 200
+[03ECFEAC80C491AA31865CDE7E8F8009] GET http://127.0.0.1:8831/?scenario=default (Document) 200
+[160817.78] GET http://127.0.0.1:8831/assets/index-Dw2RepTH.js (Script) 200
+[160817.80] GET http://127.0.0.1:8831/favicon.ico (Other) 200
+=== DONE ===
