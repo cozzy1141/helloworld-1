@@ -138,6 +138,30 @@ func TestPlateauInflightReservationBlocksBurst(t *testing.T) {
 	}
 }
 
+// 预留对应的 adapter 一旦出现在 /proc，预留必须被抵消，不能“实时 100MB +
+// 预留 100MB”重复计费。
+func TestPlateauReservationReconciledWithLiveScan(t *testing.T) {
+	p := plateauTestPolicy()
+	path := filepath.Join(t.TempDir(), "sched-admission.json")
+	now := time.Unix(1_800_000_000, 0)
+	l := NewAdmissionLedger(path, p)
+	l.Logger, _ = captureLogger()
+	req := AdmitRequest{Kind: AdmissionKindDispatch, ID: "a", ReserveMB: 150, CostMB: 100, Now: now}
+	if r := l.Admit(req, ledgerUsage(600)); !r.Admitted {
+		t.Fatalf("首个派发应准入: %+v", r)
+	}
+	live := []AdapterProc{{PID: 42, AgeS: 5}}
+	if st := l.Status(ledgerUsage(600, live...), 150, now); st.LedgerMB != 100 ||
+		st.Adapters != 1 || st.PlateauAdapters != 1 {
+		t.Fatalf("adapter 可见后预留应被抵消: %+v", st)
+	}
+	req.ID = "b"
+	r := l.Admit(req, ledgerUsage(600, live...))
+	if !r.Admitted || r.LedgerMB != 100 || r.Adapters != 1 {
+		t.Fatalf("第二个派发不应被重复计费挡住: %+v", r)
+	}
+}
+
 func TestPlateauHeadroomGate(t *testing.T) {
 	p := plateauTestPolicy()
 	l := NewAdmissionLedger("", p)

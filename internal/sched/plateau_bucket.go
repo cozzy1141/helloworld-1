@@ -30,6 +30,11 @@ type reservation struct {
 	CostMB    int64  `json:"cost_mb"`
 	CreatedMS int64  `json:"created_ms"`
 	ExpiresMS int64  `json:"expires_ms"`
+	// BaseAdapters 是写入预留时实时扫描到的 adapter 数。之后 /proc 里每
+	// 多出一个 adapter，就按 FIFO 抵消一条最老的预留，避免“进程已可见 +
+	// 预留未过期”被重复计费。
+	BaseAdapters int  `json:"base_adapters,omitempty"`
+	Plateau      bool `json:"plateau,omitempty"`
 }
 
 type ledgerFile struct {
@@ -75,11 +80,12 @@ func refillTokens(tokens float64, updatedMS int64, burst int, rate time.Duration
 	return tokens
 }
 
-// pruneReservations 原地删除过期预留，返回剩余预留的成本合计与数量。
-func pruneReservations(f *ledgerFile, now time.Time) (int64, int) {
+// pruneReservations 原地删除过期预留，并按实时 adapter 增长抵消已落地的
+// 预留，返回剩余预留的成本合计与数量。liveAdapters 是本次 /proc 扫描到的
+// adapter 总数；为 0（扫描失败）时只做过期清理，不抵消。
+func pruneReservations(f *ledgerFile, now time.Time, liveAdapters int) (totalMB int64, plateauN, totalN int) {
 	nowMS := now.UnixMilli()
 	keep := f.Reservations[:0]
-	var total int64
 	for _, r := range f.Reservations {
 		if r.ExpiresMS > 0 && nowMS >= r.ExpiresMS {
 			continue
@@ -88,10 +94,37 @@ func pruneReservations(f *ledgerFile, now time.Time) (int64, int) {
 			continue
 		}
 		keep = append(keep, r)
-		total += r.CostMB
 	}
 	f.Reservations = keep
-	return total, len(keep)
+
+	// 预留按创建顺序追加。最老预留的 BaseAdapters 是“这些预留入账时已有
+	// 的 adapter 数”；之后的增长只应抵消最老的若干条。抵消后把剩余预留
+	// 的 BaseAdapters 抬到当前值，防止同一段增长被重复抵扣。
+	if len(f.Reservations) > 0 && liveAdapters > 0 {
+		base := f.Reservations[0].BaseAdapters
+		if base < 0 {
+			base = 0
+		}
+		if appeared := liveAdapters - base; appeared > 0 {
+			if appeared > len(f.Reservations) {
+				appeared = len(f.Reservations)
+			}
+			f.Reservations = f.Reservations[appeared:]
+			for i := range f.Reservations {
+				if f.Reservations[i].BaseAdapters < liveAdapters {
+					f.Reservations[i].BaseAdapters = liveAdapters
+				}
+			}
+		}
+	}
+
+	for _, r := range f.Reservations {
+		totalMB += r.CostMB
+		if r.Plateau {
+			plateauN++
+		}
+	}
+	return totalMB, plateauN, len(f.Reservations)
 }
 
 // mutateState 在进程内互斥或跨进程 flock 下修改状态文件。
@@ -133,20 +166,21 @@ func (l *AdmissionLedger) readState() ledgerFile {
 
 // reserveAndConsume 在锁内判断在途门限，并为本次准入写预留（唤醒同时扣
 // 令牌）。返回拒绝原因 / 本次之前的在途合计 / 本次之前的平台期数。
-func (l *AdmissionLedger) reserveAndConsume(req AdmitRequest, liveMB int64, livePlateau int,
-	baseMB, costMB int64, now time.Time) (reason, msg string, ledgerMB int64, plateauN int, tok tokenConsume, resID string) {
+func (l *AdmissionLedger) reserveAndConsume(req AdmitRequest, liveMB int64, livePlateau, liveAdapters int,
+	baseMB, costMB int64, now time.Time) (reason, msg string, ledgerMB int64, plateauN, adapterN int, tok tokenConsume, resID string) {
 	p := l.currentPolicy()
 	burst := p.wakeBurst()
 	rate := p.wakeRate()
 	gate := p.gateMB()
-	ledgerMB, plateauN = liveMB, livePlateau
+	ledgerMB, plateauN, adapterN = liveMB, livePlateau, liveAdapters
 	err := l.mutateState(func(f *ledgerFile) {
 		if f.Version == 0 {
 			f.Version = 1
 		}
-		resMB, resN := pruneReservations(f, now)
+		resMB, resPlateau, resN := pruneReservations(f, now, liveAdapters)
 		ledgerMB = liveMB + resMB
-		plateauN = livePlateau + resN
+		plateauN = livePlateau + resPlateau
+		adapterN = liveAdapters + resN
 		if baseMB-(liveMB+resMB)-costMB < gate {
 			reason = AdmitReasonPlateauBudget
 			msg = fmt.Sprintf("投影可用 %dMB（在途 %dMB）− 本次 %dMB < 门 %dMB",
@@ -181,6 +215,8 @@ func (l *AdmissionLedger) reserveAndConsume(req AdmitRequest, liveMB int64, live
 		f.Reservations = append(f.Reservations, reservation{
 			ID: id, Kind: req.Kind, CostMB: costMB,
 			CreatedMS: now.UnixMilli(), ExpiresMS: now.Add(l.reservationTTL()).UnixMilli(),
+			BaseAdapters: liveAdapters,
+			Plateau:      costMB >= p.plateauMB(),
 		})
 		resID = id
 		tok.ok = true
@@ -188,12 +224,12 @@ func (l *AdmissionLedger) reserveAndConsume(req AdmitRequest, liveMB int64, live
 	if err != nil {
 		l.logger().Warn("sched admission state unavailable, failing open",
 			"event", "sched_admission_state", "path", l.Path, "err", err.Error())
-		return "", "", liveMB, livePlateau, tokenConsume{ok: true, tokens: float64(burst)}, ""
+		return "", "", liveMB, livePlateau, liveAdapters, tokenConsume{ok: true, tokens: float64(burst)}, ""
 	}
 	if reason != "" {
-		return reason, msg, ledgerMB, plateauN, tok, ""
+		return reason, msg, ledgerMB, plateauN, adapterN, tok, ""
 	}
-	return "", "", ledgerMB, plateauN, tok, resID
+	return "", "", ledgerMB, plateauN, adapterN, tok, resID
 }
 
 // ReleaseReservation 删除一条在途预留。Decide 在“准入通过、但最终决定排队/
@@ -224,7 +260,7 @@ func (l *AdmissionLedger) bucketStatus(now time.Time) float64 {
 }
 
 // reservationStatus 只读地返回未过期预留的成本合计 / 数量。
-func (l *AdmissionLedger) reservationStatus(now time.Time) (int64, int) {
+func (l *AdmissionLedger) reservationStatus(now time.Time, liveAdapters int) (int64, int, int) {
 	f := l.readState()
-	return pruneReservations(&f, now)
+	return pruneReservations(&f, now, liveAdapters)
 }

@@ -227,8 +227,8 @@ type AdmitResult struct {
 	ReservationID string
 }
 
-// AdmissionLedger 是平台期账本。一个进程通常只用一个实例；跨进程的只有
-// 令牌桶状态（落在 sched-admission.json，flock 串行化）。
+// AdmissionLedger 是平台期账本。一个进程通常只用一个实例；跨进程共享的
+// 令牌桶和在途预留落在 sched-admission.json，由 flock 串行化。
 type AdmissionLedger struct {
 	Path   string // 令牌桶状态路径；空表示不持久化
 	Policy PlateauPolicy
@@ -409,9 +409,9 @@ func (l *AdmissionLedger) Admit(req AdmitRequest, usage LocalUsage) AdmitResult 
 		res.Message = fmt.Sprintf("headroom %dMB − 本次 %dMB < 门 %dMB", base, cost, res.GateMB)
 		return l.reject(res, req, now)
 	}
-	reason, msg, ledgerMB, plateauN, tok, resID := l.reserveAndConsume(
-		req, snap.TotalMB, snap.PlateauN, base, cost, now)
-	res.LedgerMB, res.PlateauN = ledgerMB, plateauN
+	reason, msg, ledgerMB, plateauN, adapterN, tok, resID := l.reserveAndConsume(
+		req, snap.TotalMB, snap.PlateauN, snap.Adapters, base, cost, now)
+	res.LedgerMB, res.PlateauN, res.Adapters = ledgerMB, plateauN, adapterN
 	res.ProjectedMB = base - ledgerMB
 	if reason != "" {
 		res.Reason, res.Message = reason, msg
@@ -476,9 +476,9 @@ type AdmissionStatus struct {
 func (l *AdmissionLedger) Status(usage LocalUsage, reserveMB int64, now time.Time) AdmissionStatus {
 	snap := l.Refresh(usage, now)
 	p := l.currentPolicy()
-	resMB, resN := l.reservationStatus(now)
+	resMB, resPlateau, resN := l.reservationStatus(now, snap.Adapters)
 	st := AdmissionStatus{
-		Enabled: p.IsEnabled(), Adapters: snap.Adapters + resN, PlateauAdapters: snap.PlateauN + resN,
+		Enabled: p.IsEnabled(), Adapters: snap.Adapters + resN, PlateauAdapters: snap.PlateauN + resPlateau,
 		LedgerMB: snap.TotalMB + resMB, MemAvailMB: usage.MemAvailMB, ReserveMB: reserveMB,
 		GateMB: p.gateMB(), Tokens: l.bucketStatus(now), WakeBurst: p.wakeBurst(),
 		WakeRateS: int(p.wakeRate().Seconds()), LedgerPath: l.Path,
