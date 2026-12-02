@@ -34,7 +34,8 @@ import (
 func cmdDash(args []string) {
 	fs := flag.NewFlagSet("dash", flag.ExitOnError)
 	listen := fs.String("listen", "127.0.0.1:8765", "监听地址（默认仅回环）")
-	auth := fs.String("auth", "", "HTTP Basic 认证 user:pass；绑非回环地址时必填")
+	auth := fs.String("auth", "", "HTTP Basic 认证 user:pass（已废弃：口令会出现在 ps/argv，请改用 -auth-file）")
+	authFile := fs.String("auth-file", "", "HTTP Basic 凭据文件，内容 user:pass，权限必须 0600（优先于 -auth）")
 	interval := fs.Int("interval", 5, "采集间隔秒")
 	hist := fs.Int("history", 90, "每个后端保留的趋势点数")
 	procs := fs.Int("procs", 12, "每张卡片列出的进程数（0 表示不采集）")
@@ -65,7 +66,19 @@ func cmdDash(args []string) {
 	agentStatus := fs.String("agent-status", agents.DefaultStatusPath(), "agent 状态文件（reconcile 写、面板读）")
 	fs.Parse(args)
 
-	opts := dash.Options{Listen: *listen, Interval: time.Duration(*interval) * time.Second, Auth: *auth}
+	// 凭据解析：-auth-file 优先；两者同给时只提示覆盖，绝不回显口令值。
+	if *authFile != "" && flagWasSet(fs, "auth") {
+		fmt.Fprintln(os.Stderr, "提示: -auth 与 -auth-file 同时给出，以 -auth-file 为准（-auth 已废弃）")
+	} else if *authFile == "" && flagWasSet(fs, "auth") {
+		fmt.Fprintln(os.Stderr, "警告: -auth 已废弃，口令会出现在 ps/argv，请改用 -auth-file <0600 文件>")
+	}
+	authSpec, err := resolveDashAuth(*auth, *authFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "参数非法: %v\n", err)
+		os.Exit(2)
+	}
+
+	opts := dash.Options{Listen: *listen, Interval: time.Duration(*interval) * time.Second, Auth: authSpec}
 	if err := dash.CheckOptions(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "参数非法: %v\n", err)
 		os.Exit(2)
@@ -80,8 +93,8 @@ func cmdDash(args []string) {
 	rt := mustRouter(cfgPath)
 	localProbe := sysprobe.New()
 
-	// 管理员/审计：账号文件不存在时自动回退到 -auth 单账号（admin），现有部署零改动。
-	fbUser, fbPass, _ := strings.Cut(*auth, ":")
+	// 管理员/审计：账号文件不存在时自动回退到 -auth/-auth-file 单账号（admin），现有部署零改动。
+	fbUser, fbPass, _ := strings.Cut(authSpec, ":")
 	// 默认路径只在文件存在时才交给 AdminStore：缺省路径 + 文件不存在 = 没配多账号，
 	// 回退 -auth / 纯回环。否则"什么都没配"会走进 fail-closed，面板谁都进不去
 	// （默认参数不该把运维挡在门外）。显式 -admin-file 仍 fail-closed。
@@ -158,7 +171,7 @@ func cmdDash(args []string) {
 
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           col.Handler(*auth),
+		Handler:           col.Handler(authSpec),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -172,7 +185,7 @@ func cmdDash(args []string) {
 	}
 	fmt.Printf("bridge dash 已启动: http://%s/  采集 %ds · 历史 %d 点 · 认证 %s\n",
 		displayAddr(ln.Addr().String()), *interval, *hist,
-		authMode(*trustProxy, adminStore, *auth))
+		authMode(*trustProxy, adminStore, authSpec))
 	if *state != "" {
 		fmt.Printf("  趋势落盘: %s\n", *state)
 	}
@@ -265,6 +278,40 @@ func defaultQueuePath() string {
 		return ""
 	}
 	return dir + "/memmon/queue_state.json"
+}
+
+// resolveDashAuth 解析面板的 Basic 凭据。
+//
+// -auth-file 优先于 -auth：文件内容是 user:pass，读取时去掉行尾换行；
+// 权限必须 0600（组/其他位一律拒绝，避免同机其他账号读到口令）。
+// 返回值和错误信息都不包含口令本身，便于安全地写日志/报错。
+// 两个都没给时返回空串：仅回环监听允许无认证，由 dash.CheckOptions 把关。
+func resolveDashAuth(inline, file string) (string, error) {
+	if file == "" {
+		return strings.TrimSpace(inline), nil
+	}
+	st, err := os.Stat(file)
+	if err != nil {
+		return "", fmt.Errorf("读取 -auth-file %s 失败: %w", file, err)
+	}
+	if st.IsDir() {
+		return "", fmt.Errorf("-auth-file %s 是目录", file)
+	}
+	if perm := st.Mode().Perm(); perm&0o077 != 0 {
+		return "", fmt.Errorf("-auth-file %s 权限过宽（%04o），必须是 0600", file, perm)
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return "", fmt.Errorf("读取 -auth-file %s 失败: %w", file, err)
+	}
+	v := strings.TrimSpace(string(raw))
+	if v == "" {
+		return "", fmt.Errorf("-auth-file %s 为空（应含 user:pass）", file)
+	}
+	if !strings.Contains(v, ":") {
+		return "", fmt.Errorf("-auth-file %s 内容必须是 user:pass 形式", file)
+	}
+	return v, nil
 }
 
 func authState(a string) string {
