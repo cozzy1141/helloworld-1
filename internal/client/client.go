@@ -881,14 +881,27 @@ func pushSpoolDir() string {
 // 失败语义：暂存文件在返回前一定删除，成功/失败都不留半成品；maxBytes>0 时
 // 压缩一旦超限立刻停手并显式报错，既不先占满内存，也不把半个包推上去。
 // 返回的 size 是暂存文件字节数（超限失败时是中止前已写字节数）。
+//
+// 进程退出安全（HIB-STREAM-PUSH-FIX）：CreateTemp 成功后立即 unlink 名字、只保留
+// 打开的 fd。此后目录里根本没有 `bridge-push-*.tar.gz` 这个目录项，进程无论以
+// 何种方式退出（正常返回、SIGTERM、SIGKILL、panic、OOM）都不会留下名字残留——
+// defer 是否执行已无关紧要。上传/回绕/Stat 都走这个 fd（unlink 不影响已打开的
+// fd，fstat/seek 语义照常），GetBody 用 io.NewSectionReader 基于该 fd 的 pread
+// 生成独立偏移的读取器，重定向重放与首次发送互不干扰。
 func (c *Client) PushDirStream(ctx context.Context, localDir, remoteDir string, maxBytes int64) (int64, error) {
 	spool, err := os.CreateTemp(pushSpoolDir(), "bridge-push-*.tar.gz")
 	if err != nil {
 		return 0, fmt.Errorf("创建推送暂存文件失败（可用 BRIDGE_SYNC_SPOOL_DIR 指定可写目录）: %w", err)
 	}
+	// 立即 unlink：目录项此刻就消失，进程任何退出方式都不会留名字残留。
+	// fd 仍有效（unlink 只摘目录项，不影响已打开的文件描述符里那份 inode）。
+	// 失败也继续（下面 defer 仍会兜底删），不因此让整次推送失败——最坏退回
+	// 旧语义（defer 清理），而不是在只有 Windows 式语义的平台上直接不可用。
 	path := spool.Name()
-	// 半成品清理：成功、超限、打包失败、上传失败、ctx 取消都走这两条 defer。
-	// 先删名字再关 fd：即使删除失败也不会挡住 Close。
+	_ = os.Remove(path)
+	// 半成品清理：unlink 已把名字摘掉，这里再 os.Remove(path) 是幂等兜底
+	// （路径已不存在时返回 ENOENT，被忽略），并保证 fd 一定关闭、不泄漏。
+	// 顺序：先 Close（defer 后注册先执行），再 Remove（幂等，无副作用）。
 	defer os.Remove(path)
 	defer spool.Close()
 
@@ -907,9 +920,11 @@ func (c *Client) PushDirStream(ctx context.Context, localDir, remoteDir string, 
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
 		return size, fmt.Errorf("回绕推送暂存文件: %w", err)
 	}
-	// GetBody 只影响重定向重放：旧实现用 bytes.Reader，net/http 自动带了
-	// GetBody；body 换成 *os.File 后要自己开新 fd（不能共用当前偏移）。
-	getBody := func() (io.ReadCloser, error) { return os.Open(path) }
+	// GetBody 供重定向重放：返回基于同一 fd 的 SectionReader（pread，独立偏移，
+	// 不与主 fd 的读游标打架），无需重新 open 已 unlink 的路径。
+	getBody := func() (io.ReadCloser, error) {
+		return io.NopCloser(io.NewSectionReader(spool, 0, size)), nil
+	}
 	return size, c.putTar(ctx, remoteDir, spool, size, getBody)
 }
 
