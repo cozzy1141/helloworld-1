@@ -1,0 +1,20 @@
+# G9 推送自证（普通 push，无 force）
+UTC: 2026-12-02T11:41:25Z
+
+## 推前 ls-remote
+5c8b37ca8f7c5ce852e88757e6001e7bbe4a6de1	refs/heads/main
+5c8b37ca8f7c5ce852e88757e6001e7bbe4a6de1	refs/heads/oa-14c2-merge-20261202
+
+## push 1 — 分支
+  5c8b37c..63f5450  oa-14c2-merge-20261202 -> oa-14c2-merge-20261202
+## push 2 — main（快进）
+  5c8b37c..63f5450  HEAD -> main
+
+## 推后 ls-remote
+63f5450f196f3b98d9c2047031e71e7927aa3fa7	refs/heads/main
+63f5450f196f3b98d9c2047031e71e7927aa3fa7	refs/heads/oa-14c2-merge-20261202
+
+## 判定
+  main == oa-14c2-merge-20261202 == 63f5450f196f3b98d9c2047031e71e7927aa3fa7
+  命令均为 'git push origin <ref>'（无 --force / --force-with-lease / +refspec）
+  main 由 5c8b37c 快进（reflog 线性），未重写任何既有提交
