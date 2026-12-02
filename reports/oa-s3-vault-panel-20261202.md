@@ -50,3 +50,81 @@
    - L1226–L1229 面板 section：`data-testid="snapshot-vault-section"`、`aria-label="快照与存储"`，位于「MCP 工具」与「终端」两个 `wb-panel-section` 之间（1929 口径的 1226/1227 位置按 main 77a019e 重新定位后的等效落点）
    - 合计 +6 行，无删除、无改写既有行（`git diff main --numstat`：`6 0`）。
 6. **UI 口径**：按真实功能排版（后端/加密/锁/密钥策略 → 状态 → 列表 → 元数据详情 → 「重新读取」按钮），无装饰性填充文案；窄屏安全：列表外层 `overflow-x:auto` + `<table table-layout:fixed>`、全字段 `word-break`，窄屏不溢出（用例直接断言这两个样式存在）。
+
+## 4. 测试与验证（真实套件，基线先行）
+
+### F0 基线（改动前，同一树）
+
+| 项 | 结果 |
+|---|---|
+| `bash tests/run_oa_wave3_full_suite.sh` | exit 0 · tests 443 · pass 442 · **fail 0** · skipped 1 |
+| `npm run typecheck:app` | exit 0 |
+
+### F1 变更后（提交 `1f3b025`，两份租约各跑一次，结果一致）
+
+| 项 | 结果 |
+|---|---|
+| 全套件 | exit 0 · tests **455**（443+12）· pass **454** · **fail 0** · skipped 1（同一既有 skip：`asynclocalstorage` 相关 1 例，基线已 skip） |
+| 新增失败 | **0** |
+| `npm run typecheck:app` | exit 0 |
+| `npm run build:wave3` | exit 0（产物写 `public/assets/` 未入库） |
+| 窄屏/SSR | `renderToStaticMarkup` 全状态可渲染，`loading` 相 0 次读取（SSR 安全） |
+
+### 新增用例（`tests/oa_s3_vault_panel.test.tsx`，12 例，只新增不改既有测试文件）
+
+| # | 用例 | 断言要点 |
+|---|---|---|
+| 1 | ready 列表 + 元数据详情 | id=`oa.capability-snapshot.14c.v1`、`capturedAtIso`、大小=明文 JSON 字节数、`可用 1 · 降级 1 · 不支持 4`、schema/契约/宿主版本/6 条目；`writes===0`；DOM 无原始 JSON |
+| 2 | 窄屏 | 断言 `overflow-x:auto` 包裹 + `table-layout:fixed` |
+| 3 | 空态 | `data-testid="snapshot-panel-empty"`、文案含键名、无列表、不被误判为错误 |
+| 4 | 错误态（SnapshotStorageError） | phase=error、错误码元素与文本 `SNAPSHOT_STORAGE_FAILURE` 可见、不退化为空态 |
+| 5 | 错误态（非快照错误） | 仍出 code（Error.name/兜底码），不静默吞 |
+| 6 | 锁定态（vault 无口令） | phase=locked、`data-locked="true"`、**`kv.reads === 0`**（未读密文信封）、无列表 |
+| 7 | `SNAPSHOT_LOCKED` 映射 | 断言转 locked 相而非 error 相 |
+| 8 | 加密态 + 脱敏（#203） | 真 vault（iterations=1000）落盘确为信封且不含明文；面板 phase=ready、加密=信封、信封版本/KDF 明示；**DOM 不含口令、不含密文前 48 字节、不含 `iv/salt/aad/ciphertext/wrapped` 字段**；含「密钥明文不读入面板」；读前后 `writes` 不变 |
+| 9 | unavailable | 无适配器 → 显式状态「存储未接入」，非假空态 |
+| 10 | 未知适配器 | backend=unknown、加密=`未声明`（不冒充未加密） |
+| 11 | loading/SSR | `loading` 相可静态渲染且 `reads===0` |
+| 12 | shell 挂载 | SSR 含 `snapshot-vault-section` / `snapshot-vault-panel` / 标题 / 刷新按钮 / 密钥策略行，且 `OA_SECRET_SOURCE=env` 未被改动 |
+
+### 消融（ABLATION，两份租约各做一次，结论一致）
+
+1. 删除 `wave3-app.tsx` 面板挂载 3 行（保留 import 与新面板文件）→ 编译 exit 0，用例 **12 → 11 pass / 1 fail**：`not ok 12 - wave3 shell mounts the read-only snapshot panel`。
+2. 还原挂载 → **12/12 pass**，`git status` 干净（与提交 `1f3b025` 完全一致）。
+
+→ 挂载行是唯一被新用例守住的接线，删则必红、还原必绿，测试非空转。
+
+## 5. 禁区核验
+
+| 禁区 | 状态 |
+|---|---|
+| 推 main | 未推（main 仍 `77a019e`，`ls-remote` 实测） |
+| 改 `main.tsx` | 0 改动 |
+| 改 `worker/**` | 0 改动 |
+| 改存储写语义（CS-04 面：`snapshot-storage-async.ts` / `capability-snapshot.ts` / `secret-vault.ts` / `idb-adapter.ts`） | 0 改动（`git diff main --name-only` 空） |
+| 改 A4 刀改动文件 | 0 触碰 |
+| 改 14C2 刀新增文件 | 0 触碰（仅只读 import 既有模块常量） |
+| 改既有测试文件 | 0（只新增 1 个测试文件） |
+| 密钥明文入 localStorage / DOM | 无：面板无任何持久化调用；用例 8 断言 DOM 无口令/无密文/无信封字段 |
+
+## 6. 已知边界与交接
+
+1. **浏览器 E2E / 视觉截图：BLOCKED-ENV**（本租约无 chromium/playwright）。替代证据：全状态 SSR 渲染断言 + `build:wave3` 通过 + 窄屏样式断言。视觉复核留待 57A 复验刀在有浏览器的租约补。
+2. **锁状态是「读取时快照」**：面板无 unlock 订阅通道（不改 14C2 会话面），故提供「重新读取」按钮按需重读；不轮询、不自建解锁流程。
+3. **shell 挂载点用浏览器默认只读 IDB 适配器**；接 `vault+async` 加密后端需宿主后续刀注入 `storage` prop（本刀为守住「`wave3-app.tsx` 纯插入」最小面，未扩 `Wave3AppOptions`/`Wave3Services`）。注入点已就绪：`<SnapshotVaultPanel storage={...} backend="vault+async" />`。
+4. **14C2 合入顺序**：两刀在 `wave3-app.tsx` 锚点不重叠（import 两个不同锚点、面板 section 与 `wb-sidebar-bottom` 不同区域），预期可无冲突合并；若 14C2 先合，本刀 rebase 只需按其行号位移重定位（+4 行）。
+5. **合入排期**：按任务线，本分支待 57A 复验后合入，本刀不动 main。
+
+## 7. 复现命令
+
+```bash
+git clone https://github.com/stickland1101/one-agent.git <lane>
+cd <lane> && git checkout oa-s3-vault-panel-20261202      # 1f3b025
+npm ci                                                   # 或复用同 lock 的 node_modules
+bash tests/run_oa_wave3_full_suite.sh                    # 期望 tests 455 / pass 454 / fail 0 / skipped 1
+npm run typecheck:app                                    # 期望 exit 0
+npm run build:wave3                                      # 期望 exit 0（产物勿入库）
+# 女消融：注释掉 wave3-app.tsx L1226-1229 面板 section → 用例 12 必红；还原必绿
+```
+
+OA-S3-VAULT-PANEL-DONE
