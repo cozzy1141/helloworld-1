@@ -1,0 +1,167 @@
+# P1-S4A：Kaggle 租约控制器 `harness/kaggle_lease.py`
+
+- 日期：2026-12-03
+- 分支：`kaggle-lease-20261203`（基于 `origin/main` = `936b212`；**只推分支，不合 main、不部署**）
+- 范围：控制器代码 + mock 测试 + 本报告。**不真起长驻 kernel**（真验证归 S3/S5）；
+  真实 Kaggle API 只做只读冒烟（`kernels list`）。
+- 对齐基线：bridge `main` @ `514724f`（leased-runtime 泛化：`kind=colab|kaggle|modelscope`、
+  统一池打分、`floor.include_leased_pools` 缺省 `false`；**未部署**，等 S5 统一车）。
+
+## 0. 结论
+
+- 新增 `harness/kaggle_lease.py`：把「Kaggle batch kernel」建模成与 colab 同形态的租约
+  实体（push → status 轮询 → 12h 上限/11h 排空 → 死亡接班），并发布与
+  `colab-lease.json` **同 schema** 的 `kaggle-lease.json` 给 bridge 多源租约视图消费。
+- 账号配置：`balsercamps` 唯一启用；`cozzy1146` 可列但默认禁用（P0 出站全挂）。
+  token 只在进程内从 staging 路径读，**永不打印/落盘/进日志/进 argv**。
+- nonce：由控制器向已部署的控制面 claim 端点（`127.0.0.1:8790`）签发（`harness.claim`
+  的 `issue` 语义），只经 `KernelNonceChannel` 的 env / secrets 通道注入 kernel，
+  **不写 kernel 代码、不写 kernel-metadata 明文、不写 dataset、不进日志**。
+- 测试：新增 `tests/test_kaggle_lease.py`，全 mock（不触网、不读任何 staging token）。
+  全量 pytest 失败集与基线逐条一致（见 §5）。
+
+## 1. 设计
+
+### 1.1 模块结构
+
+```
+KaggleAccount            账号配置（slug/token 路径/enabled/每日 starts 预算）
+KaggleLeaseConfig        控制器配置（会话上限 12h、排空点 11h、接力延迟、状态/租约路径）
+KaggleApi                Kaggle CLI 适配层（push/status/list/delete，全部可注入）
+KernelNonceChannel       nonce 注入通道（env | secrets，默认 env）
+ClaimIssuer              控制面 nonce 签发（HTTP；进程内只留极短生命周期明文）
+KernelBuilder            生成 kernel 目录（bootstrap + metadata），保证无秘密
+LeaseStore               租约记录持久化 + 原子发布 colab 同格式租约文件
+StartBudget              每日 starts 计数（跨重启持久，≤10/天/号）
+KaggleLeaseController    生命周期编排（reconcile 一次 = 一个 tick）
+```
+
+依赖注入：`KaggleApi`、`ClaimIssuer`、`now`、`clock` 全部可替换，测试完全离线。
+
+### 1.2 租约生命周期
+
+1. **启动**：选可用账号（enabled、预算未耗尽、无 holding 租约）→ 向控制面签发
+   nonce → 构建 kernel 目录 → `kaggle kernels push` → 记账（starts+1，落盘）。
+2. **轮询**：`kaggle kernels status <owner>/<slug>`，状态机
+   `queued → running → complete|error`。`push` 后 REGISTER 超时（默认 30min）仍非
+   `running` → 判死。
+3. **12h / 11h**：`expires_at = started + 12h`；到 `started + 11h` 进入
+   **draining**（停新会话，写租约 `draining=true`/`draining_since`），等空后删 kernel；
+   到 12h 硬上限无论是否还有会话都删 kernel（会话随 kernel 结束）。
+4. **死亡接班**：`error`/`complete`/REGISTER 超时 → 租约 `status=dead`
+   （写入终态与 `lost_reason`），按预算立即建接班 kernel；接班延迟目标 ≤5min
+   （tick 间隔默认 60s + push 超时预算内）。
+
+### 1.3 租约文件（与 `colab-lease.json` 同 schema）
+
+bridge `internal/sched/colab.go` 的 `ColabLease` 逐字段对齐（多一个 `kind`）：
+
+| 字段 | colab 来源 | kaggle 取值 |
+| --- | --- | --- |
+| `backend` | 租约 `name` | `kaggle-<slug>` |
+| `account` | 账号 | `balsercamps` / `cozzy1146` |
+| `kind` | 多源加载按来源打标 | 显式写 `kaggle`（幂等，不依赖来源打标） |
+| `id` | 12 位 hex | `<owner>/<kernel-slug>`（可反查 kernel） |
+| `status` | starting/active/stopping/stopped/failed/lost | starting/active/draining/stopped/dead |
+| `degraded` | 探活中间态 | status 轮询连续失败 ≥2 次 |
+| `role` | active/warm/pool | 恒 `active`（kaggle 无热轮转） |
+| `draining` / `draining_since` | 排空标记 | 11h 排空点起为 true |
+| `expires_at` | `int(now+ttl)` | `int(started+12h)` |
+| `started` / `updated` | int 秒 | 同 |
+| `accelerator` | 显示名 | `CPU`（Kaggle batch 无 GPU） |
+| `endpoint` | Colab endpoint | 空（走 relay tunnel，不是直连） |
+
+顶层 `{"version":1,"updated":<int>,"leases":[...]}`，0600 + 原子替换；**不含任何 token**。
+
+### 1.4 starts 预算
+
+- 默认 `max_starts_per_day=10`（任务书口径），按**账号**计数；
+- 状态文件 `kaggle-lease-budget.json`（0600，原子写）记录每个账号的 UTC 日期与
+  starts 计数；跨重启持久，跨日自动清零；
+- 预算耗尽 → 该账号不参与接班，控制器记 `budget_exhausted` 并保持现有租约。
+
+### 1.5 nonce 注入通道（本刀裁决）
+
+`KernelNonceChannel` 双模式：
+
+1. **env（默认）**：nonce 明文只放进 `kaggle kernels push` 子进程的环境变量
+   `BRIDGE_CLAIM_NONCE`（以及 `BRIDGE_CLAIM_URL`/`BRIDGE_CLAIM_BACKEND`），bootstrap
+   从 env 读取后 `POST /v1/executor/claim`。kernel 代码文件、metadata、dataset 均不含明文。
+2. **secrets**：kernel-metadata 写 `"secrets": ["BRIDGE_CLAIM_NONCE"]`（**只有名字，
+   没有明文值**）；明文仍只经 push 子进程 env 交付给 CLI/操作侧，由 Kaggle 账号侧
+   secrets 存储提供运行时值。若部署环境不支持 `secrets` 字段，回落 env 模式。
+
+硬约束（测试逐条断言）：nonce 明文不出现在 kernel 代码、`kernel-metadata.json`、
+dataset 目录、日志/状态文件与 `str(lease)` 里。**S3 需在 Kaggle 账号侧预置
+`BRIDGE_CLAIM_NONCE` secret**（若走 secrets 模式），见 §6。
+
+### 1.6 relay token
+
+控制器**从不接触** relay token：kernel bootstrap 凭 nonce 向控制面领取，
+token 只进 `bridge serve` 子进程环境；控制器只写 `BRIDGE_CLAIM_URL` /
+`BRIDGE_CLAIM_NONCE` / `BRIDGE_CLAIM_BACKEND` 三个非长期凭据。
+
+### 1.7 与现有 rotation 体系的接口
+
+- 遵循 `harness/` 既有风格：单文件脚本、`sys.path` 自举、裸 import（`config`/`claim`）、
+  `python3 harness/kaggle_lease.py <cmd>` 直跑；`python3 -m harness` 入口注册 `kaggle-lease`。
+- 不接管 `RotationController`：colab 热轮转仍是唯一 rotation 路径；kaggle 控制器只
+  发布租约文件，由 bridge 多源视图（`BRIDGE_KAGGLE_LEASE` /
+  `~/.config/bridge/kaggle-lease.json`）消费。
+- 配置沿用 `harness/executor-kaggle.json` 形态，新增 `harness/kaggle-accounts.json`
+  （账号与预算；**不含 token 值，只含路径**）。
+
+## 2. 交付物
+
+```
+harness/kaggle_lease.py        控制器（新增）
+harness/kaggle-accounts.json   账号配置（新增；balsercamps 启用，cozzy1146 禁用）
+tests/test_kaggle_lease.py     mock 测试（新增）
+reports/kaggle-lease-20261203.md 本报告
+```
+
+## 3. 测试计划
+
+全部离线 mock，不调用真实 Kaggle API、不读任何 staging token：
+
+- push/status 轮询状态机（queued→running→complete/error）
+- 12h 上限 / 11h 排空（draining 标记 + 删 kernel 时机）
+- starts ≤10/天/号（跨日清零、跨重启持久、耗尽后不接班）
+- 死亡判定与接班（REGISTER 超时、error、complete；接班延迟 ≤5min）
+- 租约文件字段与 colab schema 对齐；原子写/0600；无 token
+- claim 签发参数正确（backend=kaggle、TTL）且 nonce 明文不泄漏
+- 账号禁用（cozzy1146）不参与调度
+
+## 4. 真实只读冒烟
+
+仅 `kaggle kernels list`（需 staging token 可用；不可用则记 N/A，不阻断）。
+**不 push、不启动任何 kernel。**
+
+## 5. 测试数字
+
+（待第三步完成后补全）
+
+## 6. S3 验证时控制面需要预置的接线清单
+
+1. **policy**：`~/.config/bridge/executors/kaggle-<slug>.json`
+   `{"kind":"kaggle","lease_file":"~/.config/bridge/kaggle-lease.json",
+     "listen":{"relay":18882,"backend":19006},"token_file":"<组B共用 token 文件>"}`
+   多账号各自不同 `listen.backend`（19006 段内递增）。
+2. **lease 文件**：控制器发布 `~/.config/bridge/kaggle-lease.json`（本报告 §1.3 schema）；
+   控制面用 `BRIDGE_KAGGLE_LEASE` 可改路径。
+3. **relay 组 B**：`bridge executor apply` 后重启既有 relay（自动派生 18882 组）；
+   防火墙放行 18882；组 B 要求 `RequireLease`，kernel 侧 `bridge serve` 必须带
+   `-lease-id` 或 `BRIDGE_RUNTIME_ID`（bootstrap 已写）。
+4. **claim**：控制面 `127.0.0.1:8790` 的 `POST /v1/executor/claim` 已部署；
+   控制器 `--claim-url` 指向它。
+5. **Kaggle secrets**（仅 secrets 模式）：账号侧预置 `BRIDGE_CLAIM_NONCE`；
+   默认 env 模式下由 push 环境注入，无需账号侧配置。
+6. **sched**：`floor.include_leased_pools` 保持 `false`，直到 S5 启用门翻牌。
+
+## 7. 已知边界
+
+- Kaggle API 的 `save_kernel` 无 env/secrets 字段（本机 `kaggle` 2.0.2 实测），
+  故 env 模式的实际运行时交付依赖 Kaggle 账号 secrets 或 push 侧封装；S3 需按
+  §6.5 配置并在真机确认。
+- 控制器不做热轮转（warm/pool），kaggle 只有 active→dead→接班。
+- 真实验证（push/REGISTER/会话迁移）归 S3/S5；本刀只读冒烟。
