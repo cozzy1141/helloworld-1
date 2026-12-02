@@ -185,9 +185,10 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 	req := router.Request{NeedSession: opts.NeedSession, Agent: opts.Agent, EstMB: opts.EstMB,
 		NeedRemote: opts.RemoteOnly, Routing: opts.Routing, AdapterPath: opts.AdapterPath}
 	now := opts.now()
-	// 一次 Choose 只做一次池准入（ROOTFIX-L3FIX2）：backends.json 里可以有
-	// 7 行 colab kind，改动前每行都各算一次池准入、各记一笔在途预留。
-	var pool *poolCache
+	// 一次 Choose 每类 leased-runtime 只做一次池准入（ROOTFIX-L3FIX2）：
+	// backends.json 里可以有 7 行 colab kind，改动前每行都各算一次池准入、
+	// 各记一笔在途预留。kaggle/modelscope 各自一份缓存，互不串用。
+	pools := map[string]*poolCache{}
 
 	for _, row := range rows {
 		b, h := row.Backend, row.Health
@@ -204,15 +205,18 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			reject(b.Name, sched.DeadReason(mark), sched.WaitReasonBackendUnhealthy)
 			continue
 		}
-		// P0-3：colab 先走池内多租约准入（逐台直探健康、算分取最优），不再只
-		// 算 proxy 探活采样到的那一台。池路径一旦给出结论（选中或全部拒绝）
+		kind := leasedRuntimeKind(b, h)
+		// P0-3：leased-runtime 先走池内多租约准入（逐台直探健康、算分取最优），
+		// 不再只算 proxy 探活采样到的那一台。池路径一旦给出结论（选中或全部拒绝）
 		// 即采用；池路径不可用（无租约状态、无 executors 目录、直探全败）
 		// 时退回下面的单租约老路径，行为与改动前一致。
-		if isColab(b, h) {
-			if pool == nil {
-				pool = &poolCache{}
+		if kind != "" {
+			cache := pools[kind]
+			if cache == nil {
+				cache = &poolCache{}
+				pools[kind] = cache
 			}
-			if pt, decided, rejReason, rejCode := colabPoolTarget(ctx, rt, mgr, b, h, req, now, opts, pool); decided {
+			if pt, decided, rejReason, rejCode := leasedPoolTarget(ctx, rt, mgr, kind, b, h, req, now, opts, cache); decided {
 				if pt != nil {
 					plan.Ordered = append(plan.Ordered, *pt)
 				} else {
@@ -239,8 +243,8 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		}
 
 		target := Target{Backend: b, Health: h, RemainingS: -1, Reason: "ready"}
-		if isColab(b, h) {
-			adm := colabAdmission(mgr, b, h, now, opts.NeedSession)
+		if kind != "" {
+			adm := leasedAdmission(mgr, kind, b, h, now, opts.NeedSession)
 			target.Lease = adm.Lease
 			target.RemainingS = adm.RemainingS
 			if !adm.Admitted {
@@ -373,11 +377,24 @@ func capabilityReason(b client.Backend, h client.Health, opts Options) (string, 
 	}
 }
 
-func isColab(b client.Backend, h client.Health) bool {
-	return strings.EqualFold(b.Kind, "colab") || strings.EqualFold(h.RuntimeKind, "colab")
+// leasedRuntimeKind 返回后端的 leased-runtime 类别（colab/kaggle/modelscope），
+// 常驻执行端返回 ""。kind 来自 backends.json，runtime_kind 来自执行端自报，
+// 二者任一命中都算；Kind 优先（配置是权威）。
+func leasedRuntimeKind(b client.Backend, h client.Health) string {
+	for _, s := range []string{b.Kind, h.RuntimeKind} {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case sched.LeaseKindColab:
+			return sched.LeaseKindColab
+		case sched.LeaseKindKaggle:
+			return sched.LeaseKindKaggle
+		case sched.LeaseKindModelScope:
+			return sched.LeaseKindModelScope
+		}
+	}
+	return ""
 }
 
-func colabAdmission(mgr *sched.Manager, b client.Backend, h client.Health,
+func leasedAdmission(mgr *sched.Manager, kind string, b client.Backend, h client.Health,
 	now time.Time, needSession bool) sched.ColabAdmission {
 	c := sched.Candidate{
 		Name:           b.Name,
@@ -404,7 +421,7 @@ func colabAdmission(mgr *sched.Manager, b client.Backend, h client.Health,
 		Accelerator:    h.Accelerator,
 	}
 	if mgr == nil {
-		return sched.ColabAdmission{Admitted: true, RemainingS: -1, Reason: "colab ready", Code: sched.WaitReasonOK}
+		return sched.ColabAdmission{Admitted: true, RemainingS: -1, Reason: kind + " ready", Code: sched.WaitReasonOK}
 	}
 	if needSession {
 		return mgr.ColabAdmission(c, now)
@@ -414,14 +431,15 @@ func colabAdmission(mgr *sched.Manager, b client.Backend, h client.Health,
 
 // —— P0-3 池内多租约准入 ——
 //
-// poolCache 是一次 Choose 内的池准入缓存（ROOTFIX-L3FIX2）。
+// poolCache 是一次 Choose 内某一类别 leased-runtime 的池准入缓存
+// （ROOTFIX-L3FIX2）。
 //
 // backends.json 里可以有 7 行 colab kind（L2 按账号动态枚举写入，如 colab、
-// colab-a…colab-f），每行都会走进 colabPoolTarget。池决策只跟租约视图 +
-// 直探健康有关，与“哪一行 colab”无关；所以第一次决策出来后，其余行直接
+// colab-a…colab-f），每行都会走进 leasedPoolTarget。池决策只跟该类别的租约
+// 视图 + 直探健康有关，与“哪一行”无关；所以第一次决策出来后，其余行直接
 // 复用同一份结论：池准入只跑一次、在途预留只记一笔（一次派发 = 一笔预留，
 // 而不是一个后端行一笔）。预留句柄只挂在创建这条决策的那个目标上，复用
-// 行不重复认领。
+// 行不重复认领。缓存按类别（colab/kaggle/modelscope）分开，互不串用。
 type poolCache struct {
 	done      bool
 	target    *Target // nil 且 done 为 true 表示“全部拒绝”
@@ -429,10 +447,11 @@ type poolCache struct {
 	rejCode   string
 }
 
-// colabPoolTarget 对 colab 后端做池内准入：把租约文件里全部活租约（active /
-// warm / pool 角色）各直探一次健康（executors/<租约>.json 的直连端口，
-// GET /v1/health，免签名），逐台算准入并按 free_sessions/(1+load_per_cpu)
-// 取最优。返回 (target, decided, rejectReason, rejectCode)：
+// leasedPoolTarget 对某类别 leased-runtime 后端做池内准入：把该类别的全部活
+// 租约（active / warm / pool 角色）各直探一次健康（executors/<租约>.json 的
+// 直连端口，GET /v1/health，免签名），逐台算准入并按
+// free_sessions/(1+load_per_cpu) 取最优。返回 (target, decided,
+// rejectReason, rejectCode)：
 //   - decided=false：池路径不可用（无租约状态、无 executors 目录、直探全败），
 //     调用方退回单租约老路径；
 //   - decided=true 且 target 非空：选中最优租约（Target.Health 是该租约的
@@ -442,10 +461,10 @@ type poolCache struct {
 // 共享端口的租约不直探（relay 按端口分不清两个 executor，直探结果不可信，
 // 如 19002 上的 colab 与 colab-a）；这类租约只走单租约老路径。
 //
-// cache 非空时表示本次 Choose 共享池决策：已决策过就直接复用（不再探活、
-// 不再记预留）。
-func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
-	b client.Backend, h client.Health, req router.Request, now time.Time,
+// cache 非空时表示本次 Choose 共享同类别的池决策：已决策过就直接复用
+// （不再探活、不再记预留）。
+func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
+	kind string, b client.Backend, h client.Health, req router.Request, now time.Time,
 	opts Options, cache *poolCache) (*Target, bool, string, string) {
 	if cache != nil && cache.done {
 		if cache.target == nil {
@@ -461,7 +480,7 @@ func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 	if mgr == nil || mgr.Colab == nil {
 		return nil, false, "", ""
 	}
-	leases := mgr.Colab.LiveLeasesForPool(now)
+	leases := mgr.Colab.LiveLeasesForPoolKind(kind, now)
 	if len(leases) == 0 {
 		return nil, false, "", ""
 	}
@@ -470,14 +489,25 @@ func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 		dir = executor.DefaultDir()
 	}
 	pols, err := executor.LoadDir(dir)
-	if err != nil || len(pols) == 0 {
+	if err != nil {
+		return nil, false, "", ""
+	}
+	// 只认本类别的 executor 策略：colab 池兼容历史的无 kind（常驻写法）文件，
+	// 那是池路径出现前的部署形态；kaggle/modelscope 必须显式写 kind。
+	kindPols := make([]executor.Policy, 0, len(pols))
+	for _, p := range pols {
+		if p.Kind == kind || (p.Kind == "" && kind == sched.LeaseKindColab) {
+			kindPols = append(kindPols, p)
+		}
+	}
+	if len(kindPols) == 0 {
 		return nil, false, "", ""
 	}
 	// 端口被多个 executor 共用时直探不可信（同 leaseDirectURL 的判定）。
 	portCount := map[int]int{}
 	portByLease := map[string]int{}
 	urlByLease := map[string]string{}
-	for _, p := range pols {
+	for _, p := range kindPols {
 		if p.Listen.Backend <= 0 {
 			continue
 		}
@@ -510,7 +540,7 @@ func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 		live = append(live, l)
 	}
 	if len(live) == 0 {
-		return nil, true, "colab pool: " + strings.Join(rejects, "; "), sched.WaitReasonBackendUnhealthy
+		return nil, true, kind + " pool: " + strings.Join(rejects, "; "), sched.WaitReasonBackendUnhealthy
 	}
 	probes := make([]probe, len(live))
 	var wg sync.WaitGroup
@@ -553,7 +583,7 @@ func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 		// （采样健康仍可能可用）。但如果是因为 EstMB 全被拒，明确拒绝
 		// 更有用：老路径的 ResourceFits 同样会拒，没必要再探一次。
 		if len(rejects) > 0 {
-			return nil, true, "colab pool: " + strings.Join(rejects, "; "), ""
+			return nil, true, kind + " pool: " + strings.Join(rejects, "; "), ""
 		}
 		return nil, false, "", ""
 	}
@@ -592,7 +622,13 @@ func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 
 // leaseCandidate 把某租约的直探健康装成准入用的 Candidate：名字/租约元数据
 // 以租约文件为准（健康自报的 runtime id 可能滞后），资源水位以直探健康为准。
+// Kind 以租约来源为准：池候选来自某类别的 lease 文件，准入必须走同一类别
+// 的 sched 段，不能靠 backends.json 的通用行名猜。
 func leaseCandidate(b client.Backend, h client.Health, l sched.ColabLease) sched.Candidate {
+	kind := b.Kind
+	if l.Kind != "" {
+		kind = l.Kind
+	}
 	return sched.Candidate{
 		Name:           l.Backend,
 		Healthy:        true,
@@ -610,7 +646,7 @@ func leaseCandidate(b client.Backend, h client.Health, l sched.ColabLease) sched
 		MaxSessions:    h.MaxSessions,
 		FreeSessions:   h.FreeSessions,
 		PressureFull10: h.PressureFull10,
-		Kind:           b.Kind,
+		Kind:           kind,
 		RuntimeKind:    h.RuntimeKind,
 		RuntimeID:      l.ID,
 		LeaseStatus:    l.Status,

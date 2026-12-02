@@ -113,7 +113,7 @@ func Apply(pols []Policy, o Options) ([]Result, error) {
 	for _, p := range pols {
 		r := Result{Name: p.Name}
 		r.Changes = append(r.Changes, upsertBackend(docs, p)...)
-		if p.IsColab() {
+		if p.IsLeasedRuntime() {
 			r.Changes = append(r.Changes, mergeSched(schedDoc, p, o)...)
 		}
 		r.Changed = len(r.Changes) > 0
@@ -186,7 +186,7 @@ func Check(pols []Policy, o Options) ([]string, error) {
 		for _, c := range upsertBackend(dryDocs(docs), p) {
 			drift = append(drift, fmt.Sprintf("%s: %s: %s", p.Name, c.Target, c.Detail))
 		}
-		if p.IsColab() {
+		if p.IsLeasedRuntime() {
 			for _, c := range mergeSched(cloneMap(schedDoc), p, o) {
 				drift = append(drift, fmt.Sprintf("%s: %s: %s", p.Name, c.Target, c.Detail))
 			}
@@ -315,8 +315,8 @@ func desiredBackend(p Policy, existing map[string]any) map[string]any {
 		agents = append(agents, a)
 	}
 	e["agents"] = agents
-	if p.IsColab() {
-		e["kind"] = KindColab
+	if p.IsLeasedRuntime() {
+		e["kind"] = p.Kind
 	} else {
 		delete(e, "kind")
 	}
@@ -381,7 +381,8 @@ func upsertBackend(docs map[string]any, p Policy) []Change {
 	return changes
 }
 
-// mergeSched 把策略的 sched 覆盖并进 sched.json 的 colab 段。
+// mergeSched 把策略的 sched 覆盖并进 sched.json 里该 kind 对应的段
+// （colab / kaggle / modelscope）。
 //
 // 只写策略显式给出的键：缺省值由调度器自己的 normalize 补，避免这里复制一份
 // 默认值导致两处不一致。
@@ -396,7 +397,8 @@ func mergeSched(doc map[string]any, p Policy, o Options) []Change {
 	if len(p.Sched) == 0 {
 		return changes
 	}
-	sec, _ := doc["colab"].(map[string]any)
+	section := p.SchedSection()
+	sec, _ := doc[section].(map[string]any)
 	if sec == nil {
 		sec = map[string]any{}
 	}
@@ -413,10 +415,10 @@ func mergeSched(doc map[string]any, p Policy, o Options) []Change {
 		}
 		sec[k] = v
 		dirty = true
-		changes = append(changes, Change{Target: "sched.colab", Detail: fmt.Sprintf("%s = %s", k, compactJSON(v))})
+		changes = append(changes, Change{Target: "sched." + section, Detail: fmt.Sprintf("%s = %s", k, compactJSON(v))})
 	}
 	if dirty {
-		doc["colab"] = sec
+		doc[section] = sec
 	}
 	return changes
 }

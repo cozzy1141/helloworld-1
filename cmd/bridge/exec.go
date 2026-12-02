@@ -662,8 +662,16 @@ func agentFromArgv(argv []string) string {
 	return ""
 }
 
+// isColabTarget 判断后端是否带租约 TTL（colab/kaggle/modelscope）：这类后端
+// 的连接失败要记进租约健康冷却，常驻执行端不记。
 func isColabTarget(b client.Backend, h client.Health) bool {
-	return strings.EqualFold(b.Kind, "colab") || strings.EqualFold(h.RuntimeKind, "colab")
+	for _, k := range []string{b.Kind, h.RuntimeKind} {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "colab", "kaggle", "modelscope":
+			return true
+		}
+	}
+	return false
 }
 
 func valueOr(v, def string) string {

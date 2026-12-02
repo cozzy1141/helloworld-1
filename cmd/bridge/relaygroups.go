@@ -70,11 +70,21 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 	if len(sinks) > 0 {
 		death = sinks[0]
 	}
-	// colab 组：注册额外绑定活跃租约（LeaseFile 来自策略同名字段）；
-	// 非 colab（agent 这类常驻执行端）只验 token，注册成功打告警。
+	// leased-runtime 组（colab/kaggle/modelscope）：注册额外绑定活跃租约
+	// （LeaseFile 来自策略同名字段）；常驻执行端只验 token，注册成功打告警。
+	// 组 B 可能同时挂 kaggle 与 modelscope，两者租约文件不同，逐个都带上。
 	groupKind := "agent"
-	if pols[0].IsColab() {
-		groupKind = "colab"
+	if pols[0].IsLeasedRuntime() {
+		groupKind = pols[0].Kind
+	}
+	leaseFiles := make([]string, 0, len(pols))
+	seenLease := map[string]bool{}
+	for _, p := range pols {
+		if p.LeaseFile == "" || seenLease[p.LeaseFile] {
+			continue
+		}
+		seenLease[p.LeaseFile] = true
+		leaseFiles = append(leaseFiles, p.LeaseFile)
 	}
 	cfg := relay.Config{
 		TokenSource: relay.TokenSourceFromFile(tokenFile),
@@ -85,7 +95,8 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 		MaxConns:     maxConns,
 		GroupKind:    groupKind,
 		LeaseFile:    pols[0].LeaseFile,
-		RequireLease: pols[0].IsColab(),
+		LeaseFiles:   leaseFiles,
+		RequireLease: pols[0].IsLeasedRuntime(),
 		LeaseGrace:   os.Getenv("BRIDGE_RELAY_LEASE_GRACE") == "1",
 		DeathSink:    death,
 		Logf: func(format string, args ...any) {

@@ -20,12 +20,23 @@ import (
 // 三个文件都不含 token。执行端自己也会在 /v1/health 里自报 runtime 身份，
 // 没有 admin 文件时仍能工作；文件存在时以 admin 的状态/到期时间为准。
 
+// 租约类别：colab / kaggle / modelscope 同属 leased-runtime（带 TTL 的临时
+// 运行时），共享租约准入与池化调度。空字符串表示旧文件/单源加载，按 colab 处理。
+const (
+	LeaseKindColab      = "colab"
+	LeaseKindKaggle     = "kaggle"
+	LeaseKindModelScope = "modelscope"
+)
+
 // ColabLease 是一条执行端租约的公开元数据。
 type ColabLease struct {
 	Backend string `json:"backend"`
 	Account string `json:"account,omitempty"`
-	ID      string `json:"id"`
-	Status  string `json:"status"`
+	// Kind 是租约来源的 leased-runtime 类别（colab/kaggle/modelscope），
+	// 由多源加载按来源文件打标；文件自带时不覆盖。空 = 旧文件，按 colab 处理。
+	Kind   string `json:"kind,omitempty"`
+	ID     string `json:"id"`
+	Status string `json:"status"`
 	// Degraded 是探活失败的中间态：bridge 停接新会话，但已有会话的接续
 	// 不受影响（见 colabAdmission：degraded 用普通 reject，不用 fatal）。
 	Degraded bool `json:"degraded,omitempty"`
@@ -89,6 +100,47 @@ func DefaultColabLeasePath() string {
 	return filepath.Join(home, ".config", "bridge", "colab-lease.json")
 }
 
+// DefaultKaggleLeasePath 返回 kaggle 控制器发布的租约文件路径（同格式）。
+func DefaultKaggleLeasePath() string {
+	if v := os.Getenv("BRIDGE_KAGGLE_LEASE"); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "/etc/bridge/kaggle-lease.json"
+	}
+	return filepath.Join(home, ".config", "bridge", "kaggle-lease.json")
+}
+
+// DefaultModelScopeLeasePath 返回 modelscope 控制器发布的租约文件路径（同格式）。
+func DefaultModelScopeLeasePath() string {
+	if v := os.Getenv("BRIDGE_MODELSCOPE_LEASE"); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "/etc/bridge/modelscope-lease.json"
+	}
+	return filepath.Join(home, ".config", "bridge", "modelscope-lease.json")
+}
+
+// LeaseSource 是一份租约文件的来源：Kind 标在该文件里没写 kind 的租约上，
+// 多源合并时用来区分 colab/kaggle/modelscope 的租约池。
+type LeaseSource struct {
+	Kind string
+	Path string
+}
+
+// DefaultLeaseSources 是默认的多源租约视图：colab（Kind 留空以保持旧文件
+// 语义不变）+ kaggle + modelscope。后两者文件不存在时按空处理。
+func DefaultLeaseSources() []LeaseSource {
+	return []LeaseSource{
+		{Kind: "", Path: DefaultColabLeasePath()},
+		{Kind: LeaseKindKaggle, Path: DefaultKaggleLeasePath()},
+		{Kind: LeaseKindModelScope, Path: DefaultModelScopeLeasePath()},
+	}
+}
+
 // DefaultColabControlPath 返回排空开关路径（默认与 leases.json 同目录）。
 func DefaultColabControlPath() string {
 	if v := os.Getenv("BRIDGE_COLAB_CONTROL"); v != "" {
@@ -110,6 +162,9 @@ type ColabRuntimeState struct {
 	LeasePath   string
 	ControlPath string
 	HealthPath  string
+	// Sources 是多源租约视图（colab/kaggle/modelscope 各自的 lease 文件）。
+	// 为空时退回 LeasePath 的单源加载（旧行为）。
+	Sources []LeaseSource
 	// DeadPath 是 relay 死亡标记文件（ROOTFIX-L2）。空表示默认路径：
 	// $BRIDGE_EXECUTOR_DEAD 或 $HOME/.local/state/bridge/executor-dead.json。
 	DeadPath string
@@ -122,19 +177,33 @@ type ColabRuntimeState struct {
 // LoadColabRuntimeState 读取默认路径下的全部状态。缺失/损坏都按空处理：
 // 调度器不能因为一个只读状态文件坏掉就让所有会话起不来。
 func LoadColabRuntimeState() *ColabRuntimeState {
-	return LoadColabRuntimeStateFrom(DefaultColabLeasePath(),
+	return LoadColabRuntimeStateFromSources(DefaultLeaseSources(),
 		DefaultColabControlPath(), DefaultColabHealthPath())
 }
 
-// LoadColabRuntimeStateFrom 用显式路径读取（测试/多实例）。
+// LoadColabRuntimeStateFrom 用显式路径读取（测试/多实例）。单源，租约
+// Kind 保持文件原值（旧行为：空即 colab）。
 func LoadColabRuntimeStateFrom(leasePath, controlPath, healthPath string) *ColabRuntimeState {
+	return LoadColabRuntimeStateFromSources([]LeaseSource{{Path: leasePath}}, controlPath, healthPath)
+}
+
+// LoadColabRuntimeStateFromSources 用显式多源路径读取。每份文件同格式
+// （colabLeaseFile），没写 kind 的租约按来源的 Kind 打标。
+func LoadColabRuntimeStateFromSources(sources []LeaseSource, controlPath, healthPath string) *ColabRuntimeState {
 	s := &ColabRuntimeState{
-		LeasePath:   leasePath,
 		ControlPath: controlPath,
 		HealthPath:  healthPath,
+		Sources:     sources,
 		Leases:      map[string]ColabLease{},
 		Control:     map[string]ColabControl{},
 		Health:      map[string]ColabHealth{},
+	}
+	for _, src := range sources {
+		if src.Path != "" {
+			// LeasePath 沿用第一个来源：在途预留文件与它同目录。
+			s.LeasePath = src.Path
+			break
+		}
 	}
 	s.reload()
 	return s
@@ -144,28 +213,39 @@ func (s *ColabRuntimeState) reload() {
 	if s == nil {
 		return
 	}
-	if s.LeasePath != "" {
+	sources := s.Sources
+	if len(sources) == 0 && s.LeasePath != "" {
+		sources = []LeaseSource{{Path: s.LeasePath}}
+	}
+	now := time.Now()
+	for _, src := range sources {
+		if src.Path == "" {
+			continue
+		}
 		var f colabLeaseFile
-		if readJSON(s.LeasePath, &f) == nil {
-			// 同一后端可能保留多条历史租约：可用的记录优先，其次才比新旧。
-			// stale lost/stopped/过期记录即使 Updated 更新，也不能盖掉有效租约。
-			now := time.Now()
-			for _, l := range f.Leases {
-				if l.Backend == "" {
-					continue
-				}
-				if old, ok := s.Leases[l.Backend]; ok {
-					newOK, oldOK := rotationUsable(l, now), rotationUsable(old, now)
-					if newOK != oldOK {
-						if !newOK {
-							continue
-						}
-					} else if leaseVersion(l) <= leaseVersion(old) {
+		if readJSON(src.Path, &f) != nil {
+			continue
+		}
+		// 同一后端可能保留多条历史租约：可用的记录优先，其次才比新旧。
+		// stale lost/stopped/过期记录即使 Updated 更新，也不能盖掉有效租约。
+		for _, l := range f.Leases {
+			if l.Backend == "" {
+				continue
+			}
+			if l.Kind == "" {
+				l.Kind = src.Kind
+			}
+			if old, ok := s.Leases[l.Backend]; ok {
+				newOK, oldOK := rotationUsable(l, now), rotationUsable(old, now)
+				if newOK != oldOK {
+					if !newOK {
 						continue
 					}
+				} else if leaseVersion(l) <= leaseVersion(old) {
+					continue
 				}
-				s.Leases[l.Backend] = l
 			}
+			s.Leases[l.Backend] = l
 		}
 	}
 	if s.ControlPath != "" {
@@ -222,30 +302,41 @@ func leaseLive(l ColabLease, now int64) bool {
 	return true
 }
 
-// LeaseFor 返回某个后端的租约。runtime id 明确指向某条记录时以它为准；
+// LeaseFor 返回某个 colab 后端的租约（旧入口，等价于 LeaseForKind(colab,...)）。
+func (s *ColabRuntimeState) LeaseFor(backend, runtimeID string) (ColabLease, bool) {
+	return s.LeaseForKind(LeaseKindColab, backend, runtimeID)
+}
+
+// LeaseForKind 返回某类别后端的租约。runtime id 明确指向某条记录时以它为准；
 // 否则按后端名匹配，但 stale lost/过期记录不能顶掉 rotation active。
 //
 // 如果 admin 文件里的租约 id 与执行端自报的 id 不一致，说明文件还没追上
 // 执行端（例如新建租约的发布延迟，或旧文件残留）：此时以**执行端自报**为准，
-// 因为真正在服务请求的是它。否则一个 stale 的 lost 记录会把健康的 Colab
+// 因为真正在服务请求的是它。否则一个 stale 的 lost 记录会把健康的运行时
 // 永久挡在门外。
-func (s *ColabRuntimeState) LeaseFor(backend, runtimeID string) (ColabLease, bool) {
+func (s *ColabRuntimeState) LeaseForKind(kind, backend, runtimeID string) (ColabLease, bool) {
 	if s == nil {
 		return ColabLease{}, false
+	}
+	kind = leaseKindDefault(kind)
+	if kind != LeaseKindColab {
+		// 只有 colab 有热轮转视图；其它类别按 id/后端名直接匹配，不兜底
+		// 到 RotationView（那会把 colab 的 active 误当成 kaggle 租约）。
+		return s.leaseByName(kind, backend, runtimeID)
 	}
 	now := time.Now()
 	// runtime id 是租约身份：即使它指向 lost/stopped，也要如实返回，
 	// 不能把真正失效的租约洗白成健康的 rotation active。
 	if runtimeID != "" {
 		for _, l := range s.Leases {
-			if l.ID == runtimeID {
+			if l.ID == runtimeID && l.LeaseKind() == kind {
 				return l, true
 			}
 		}
 	}
 	byName := func() (ColabLease, bool) {
 		l, ok := s.Leases[backend]
-		return l, ok && (runtimeID == "" || l.ID == "" || l.ID == runtimeID)
+		return l, ok && l.LeaseKind() == kind && (runtimeID == "" || l.ID == "" || l.ID == runtimeID)
 	}
 	if l, ok := byName(); ok && rotationUsable(l, now) {
 		return l, true
@@ -258,6 +349,25 @@ func (s *ColabRuntimeState) LeaseFor(backend, runtimeID string) (ColabLease, boo
 	// 没有任何可用的 active 时退回按后端名找到的记录：宁可如实报失效，
 	// 也不要拿 self-report 的 active 蒙混过关。
 	return byName()
+}
+
+// leaseByName 是 LeaseForKind 的非轮转类别分支：只按 id/后端名匹配。
+func (s *ColabRuntimeState) leaseByName(kind, backend, runtimeID string) (ColabLease, bool) {
+	if runtimeID != "" {
+		for _, l := range s.Leases {
+			if l.ID == runtimeID && l.LeaseKind() == kind {
+				return l, true
+			}
+		}
+	}
+	l, ok := s.Leases[backend]
+	if !ok || l.LeaseKind() != kind {
+		return ColabLease{}, false
+	}
+	if runtimeID != "" && l.ID != "" && l.ID != runtimeID {
+		return ColabLease{}, false
+	}
+	return l, true
 }
 
 // ColabAdmission 是 Colab 候选的准入结论。Reason 同时用于日志/面板。
@@ -284,10 +394,49 @@ type ColabAdmission struct {
 	Health  ColabHealth
 }
 
-// IsColab 判断候选是否是临时 runtime。kind 来自 backends.json，
-// runtime_kind 来自执行端自报，二者任一命中都算。
+// normalizeLeaseKind 把租约类别归一化；空/未知返回 ""。
+func normalizeLeaseKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case LeaseKindColab:
+		return LeaseKindColab
+	case LeaseKindKaggle:
+		return LeaseKindKaggle
+	case LeaseKindModelScope:
+		return LeaseKindModelScope
+	}
+	return ""
+}
+
+// leaseKindDefault 把空 kind 归到 colab：旧租约文件/单源加载没有 kind 标签。
+func leaseKindDefault(kind string) string {
+	if k := normalizeLeaseKind(kind); k != "" {
+		return k
+	}
+	return LeaseKindColab
+}
+
+// LeaseKind 返回租约的 leased-runtime 类别；空标签按 colab 处理。
+func (l ColabLease) LeaseKind() string { return leaseKindDefault(l.Kind) }
+
+// LeaseKind 返回候选的 leased-runtime 类别（colab/kaggle/modelscope）；
+// 常驻执行端返回 ""。kind 来自 backends.json，runtime_kind 来自执行端自报，
+// 二者任一命中都算；Kind 优先（配置是权威）。
+func (c Candidate) LeaseKind() string {
+	for _, s := range []string{c.Kind, c.RuntimeKind} {
+		if k := normalizeLeaseKind(s); k != "" {
+			return k
+		}
+	}
+	return ""
+}
+
+// IsLeasedRuntime 报告候选是否是带租约 TTL 的临时运行时（colab/kaggle/modelscope）。
+func (c Candidate) IsLeasedRuntime() bool { return c.LeaseKind() != "" }
+
+// IsColab 判断候选是否是 Colab（热轮转/colab_proxy 专属）。
+// kind 来自 backends.json，runtime_kind 来自执行端自报，二者任一命中都算。
 func (c Candidate) IsColab() bool {
-	return strings.EqualFold(c.Kind, "colab") || strings.EqualFold(c.RuntimeKind, "colab")
+	return strings.EqualFold(c.Kind, LeaseKindColab) || strings.EqualFold(c.RuntimeKind, LeaseKindColab)
 }
 
 // ColabAdmission 计算某个候选现在能不能接一个新会话。
@@ -308,15 +457,20 @@ func (m *Manager) ColabExecAdmission(c Candidate, now time.Time) ColabAdmission 
 }
 
 func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) ColabAdmission {
-	pol := m.Policy.Colab
-	if !c.IsColab() {
+	kind := c.LeaseKind()
+	if kind == "" {
 		return ColabAdmission{Admitted: true, RemainingS: -1, Code: WaitReasonOK}
 	}
+	pol := m.Policy.LeasedRuntime(kind)
+	// label 只影响文案：colab 的准入串逐字保持原样，kaggle/modelscope 用
+	// 各自的类别名，便于运维区分是哪一类租约被拒。
+	label := kind
 	if !pol.IsEnabled() {
-		return ColabAdmission{Admitted: false, Reason: "colab disabled", RemainingS: -1, Code: WaitReasonRemoteDisabled}
+		return ColabAdmission{Admitted: false, Reason: label + " disabled", RemainingS: -1, Code: WaitReasonRemoteDisabled}
 	}
 	lease := ColabLease{
 		Backend:     c.Name,
+		Kind:        kind,
 		ID:          c.RuntimeID,
 		Status:      c.LeaseStatus,
 		Accelerator: c.Accelerator,
@@ -325,7 +479,7 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	var ctl ColabControl
 	var health ColabHealth
 	if m.Colab != nil {
-		if l, ok := m.Colab.LeaseFor(c.Name, c.RuntimeID); ok {
+		if l, ok := m.Colab.LeaseForKind(kind, c.Name, c.RuntimeID); ok {
 			lease = l
 		}
 		ctl = m.Colab.Control[c.Name]
@@ -348,21 +502,23 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	// 租约已死（终态或过期）：先兜底到健康的池租约再判，找不到才报原原因。
 	// 轮转 active 死掉后，文件里 backend="colab" 只剩终态记录，健康的池
 	// 租约（colab-a/b/c）是另一后端名；不兜底就永远 admit=false。
+	// 只有通用的类别名（colab/kaggle/modelscope）才兜底：具名后端自己的租约
+	// 死掉，不该悄悄换到同类别的另一台（那会改变会话的落点）。
 	deadReason := ""
 	switch status {
 	case "":
 		if pol.RequiresLease() {
-			return fatal(WaitReasonLeaseUnknown, "colab lease unknown")
+			return fatal(WaitReasonLeaseUnknown, label+" lease unknown")
 		}
 	case "active", "starting":
 		if lease.ExpiresAt > 0 && lease.ExpiresAt <= now.Unix() {
-			deadReason = "colab lease expired"
+			deadReason = label + " lease expired"
 		}
 	default:
-		deadReason = "colab lease " + status
+		deadReason = label + " lease " + status
 	}
-	if deadReason != "" && lease.Backend == "colab" && m.Colab != nil {
-		if fb, ok := m.Colab.fallbackLease(now, pol.RotationLeadS); ok {
+	if deadReason != "" && lease.Backend == label && m.Colab != nil {
+		if fb, ok := m.Colab.fallbackLeaseKind(kind, now, pol.RotationLeadS); ok {
 			lease = fb
 			adm.Lease = fb
 			adm.ViaPool = true
@@ -387,7 +543,7 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	// degraded 是探活失败的中间态：停接新会话，但已有会话的接续不受影响
 	//（fitForAffinity 只看 Fatal，degraded 用普通 reject 即可）。
 	if lease.Degraded {
-		return reject(WaitReasonLeaseDegraded, "colab lease degraded")
+		return reject(WaitReasonLeaseDegraded, label+" lease degraded")
 	}
 
 	// pool 是轮转之外的扩容租约：和 active 一样接新会话，但不参与
@@ -398,7 +554,7 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		adm.ViaPool = true
 		// 已过期的 pool 成员留给下面的过期检查（fatal），这里只停还能续命的新会话。
 		if lease.Draining && (lease.ExpiresAt <= 0 || lease.ExpiresAt > now.Unix()) {
-			return reject(WaitReasonLeaseDraining, "colab draining: pool（pool 成员排空中）")
+			return reject(WaitReasonLeaseDraining, label+" draining: pool（pool 成员排空中）")
 		}
 	}
 
@@ -408,7 +564,11 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	// warm 未就绪时拒绝新会话（非 fatal：已有 affinity 的接续不受影响，
 	// fitForAffinity 只看 Fatal）。
 	// pool 不参与 active→warm 的切换，draining 只按上面的 pool 分支处理。
+	// 只有 colab 有热轮转；kaggle/modelscope 的排空直接停新会话。
 	if lease.Draining && !isPool {
+		if kind != LeaseKindColab {
+			return reject(WaitReasonLeaseDraining, label+" draining: rotation")
+		}
 		if m.Colab == nil {
 			return reject(WaitReasonLeaseDraining, "colab draining: rotation")
 		}
@@ -425,15 +585,15 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		remain := lease.ExpiresAt - now.Unix()
 		adm.RemainingS = remain
 		if remain <= 0 {
-			return fatal(WaitReasonLeaseExpired, "colab lease expired")
+			return fatal(WaitReasonLeaseExpired, label+" lease expired")
 		}
 		if remain < int64(pol.MinRemainingS) {
-			return reject(WaitReasonLeaseExpiring, fmt.Sprintf("colab lease expiring: %s left < %s",
-				shortDuration(remain), shortDuration(int64(pol.MinRemainingS))))
+			return reject(WaitReasonLeaseExpiring, fmt.Sprintf("%s lease expiring: %s left < %s",
+				label, shortDuration(remain), shortDuration(int64(pol.MinRemainingS))))
 		}
 		if remain < int64(pol.DrainBeforeS) {
-			return reject(WaitReasonLeaseDraining, fmt.Sprintf("colab draining: %s left < %s",
-				shortDuration(remain), shortDuration(int64(pol.DrainBeforeS))))
+			return reject(WaitReasonLeaseDraining, fmt.Sprintf("%s draining: %s left < %s",
+				label, shortDuration(remain), shortDuration(int64(pol.DrainBeforeS))))
 		}
 	}
 
@@ -442,31 +602,31 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		if reason == "" {
 			reason = "manual"
 		}
-		return reject(WaitReasonLeaseDraining, "colab drain: "+reason+"（"+
+		return reject(WaitReasonLeaseDraining, label+" drain: "+reason+"（"+
 			shortDuration(ctl.DrainUntil-now.Unix())+" left）")
 	}
 
 	if health.CooldownUntil > now.Unix() {
-		return reject(WaitReasonCooldown, "colab cooldown: "+shortDuration(health.CooldownUntil-now.Unix())+" left")
+		return reject(WaitReasonCooldown, label+" cooldown: "+shortDuration(health.CooldownUntil-now.Unix())+" left")
 	}
 
 	if sessionSlots && c.MaxSessions > 0 {
 		reserved := pol.Reserved()
 		free := int64(c.MaxSessions) - c.Sessions
 		if free <= int64(reserved) {
-			return reject(WaitReasonExecutionSlot, fmt.Sprintf("colab reserve: %d/%d sessions, %d reserved",
-				c.Sessions, c.MaxSessions, reserved))
+			return reject(WaitReasonExecutionSlot, fmt.Sprintf("%s reserve: %d/%d sessions, %d reserved",
+				label, c.Sessions, c.MaxSessions, reserved))
 		}
 	}
 
 	if c.MemTotalMB > 0 && c.MemAvailMB > 0 {
 		usedPct := float64(c.MemTotalMB-c.MemAvailMB) * 100 / float64(c.MemTotalMB)
 		if usedPct > pol.MaxMemUsedPct {
-			return reject(WaitReasonResourcePressureMem, fmt.Sprintf("colab memory %.0f%% > %.0f%%", usedPct, pol.MaxMemUsedPct))
+			return reject(WaitReasonResourcePressureMem, fmt.Sprintf("%s memory %.0f%% > %.0f%%", label, usedPct, pol.MaxMemUsedPct))
 		}
 	}
 	if c.CPU > 0 && c.Load1 > float64(c.CPU)*pol.MaxLoadPerCPU {
-		return reject(WaitReasonResourcePressureCPU, fmt.Sprintf("colab load %.2f > %.2f", c.Load1,
+		return reject(WaitReasonResourcePressureCPU, fmt.Sprintf("%s load %.2f > %.2f", label, c.Load1,
 			float64(c.CPU)*pol.MaxLoadPerCPU))
 	}
 
@@ -474,21 +634,17 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 	adm.Code = WaitReasonOK
 	switch {
 	case adm.ViaPool && adm.RemainingS >= 0:
-		adm.Reason = "colab ready via pool（" + shortDuration(adm.RemainingS) + " left）"
+		adm.Reason = label + " ready via pool（" + shortDuration(adm.RemainingS) + " left）"
 	case adm.ViaPool:
-		adm.Reason = "colab ready via pool"
+		adm.Reason = label + " ready via pool"
 	case adm.ViaWarm && adm.RemainingS >= 0:
-		adm.Reason = "colab ready via warm（" + shortDuration(adm.RemainingS) + " left）"
+		adm.Reason = label + " ready via warm（" + shortDuration(adm.RemainingS) + " left）"
 	case adm.ViaWarm:
-		adm.Reason = "colab ready via warm"
-	case adm.ViaPool && adm.RemainingS >= 0:
-		adm.Reason = "colab ready via pool（" + shortDuration(adm.RemainingS) + " left）"
-	case adm.ViaPool:
-		adm.Reason = "colab ready via pool"
+		adm.Reason = label + " ready via warm"
 	case adm.RemainingS >= 0:
-		adm.Reason = "colab ready（" + shortDuration(adm.RemainingS) + " left）"
+		adm.Reason = label + " ready（" + shortDuration(adm.RemainingS) + " left）"
 	default:
-		adm.Reason = "colab ready"
+		adm.Reason = label + " ready"
 	}
 	return adm
 }
@@ -641,8 +797,13 @@ func (m *Manager) NoteRemoteFailure(backend, reason string) {
 	if m == nil || m.Colab == nil || backend == "" {
 		return
 	}
+	kind := LeaseKindColab
+	if l, ok := m.Colab.Leases[backend]; ok {
+		kind = l.LeaseKind()
+	}
+	pol := m.Policy.LeasedRuntime(kind)
 	_ = m.Colab.NoteFailure(backend, reason, time.Now(),
-		m.Policy.Colab.FailureThreshold, m.Policy.Colab.FailureCooldownS)
+		pol.FailureThreshold, pol.FailureCooldownS)
 	m.Colab.reload()
 }
 
@@ -667,15 +828,36 @@ func (s *ColabRuntimeState) ColabLeases() []ColabLease {
 	return out
 }
 
-// HealthyPoolLease 返回剩余时间最长的健康池租约：role=pool、status=active、
-// 未 degraded、未 draining、未过期。没有时返回 false。
+// leasesOfKind 返回某类别的租约快照（按后端名排序）。空 kind 按 colab 处理。
+func (s *ColabRuntimeState) leasesOfKind(kind string) []ColabLease {
+	if s == nil {
+		return nil
+	}
+	kind = leaseKindDefault(kind)
+	out := make([]ColabLease, 0, len(s.Leases))
+	for _, l := range s.ColabLeases() {
+		if l.LeaseKind() == kind {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// HealthyPoolLease 返回剩余时间最长的健康 colab 池租约。
 func (s *ColabRuntimeState) HealthyPoolLease(now time.Time) (ColabLease, bool) {
+	return s.HealthyPoolLeaseKind(LeaseKindColab, now)
+}
+
+// HealthyPoolLeaseKind 返回某类别里剩余时间最长的健康池租约：role=pool、
+// status=active、未 degraded、未 draining、未过期。没有时返回 false。
+func (s *ColabRuntimeState) HealthyPoolLeaseKind(kind string, now time.Time) (ColabLease, bool) {
 	if s == nil {
 		return ColabLease{}, false
 	}
+	kind = leaseKindDefault(kind)
 	nowUnix := now.Unix()
 	var best *ColabLease
-	for _, l := range s.ColabLeases() {
+	for _, l := range s.leasesOfKind(kind) {
 		if !strings.EqualFold(strings.TrimSpace(l.Role), "pool") {
 			continue
 		}
@@ -693,17 +875,22 @@ func (s *ColabRuntimeState) HealthyPoolLease(now time.Time) (ColabLease, bool) {
 	return *best, true
 }
 
-// fallbackLease 在当前租约已死时找一个健康的接替租约：先取 RotationView
-// 的 active（已按 live 过滤，可能是健康的池租约），再找剩余时间最长的
-// 健康池租约。都没有时返回 false。
+// fallbackLease 在当前 colab 租约已死时找一个健康的接替租约。
 func (s *ColabRuntimeState) fallbackLease(now time.Time, leadS int) (ColabLease, bool) {
+	return s.fallbackLeaseKind(LeaseKindColab, now, leadS)
+}
+
+// fallbackLeaseKind 在同类别里找接替租约：先取该类别的 RotationView active
+// （已按 live 过滤，可能是健康的池租约），再找剩余时间最长的健康池租约。
+func (s *ColabRuntimeState) fallbackLeaseKind(kind string, now time.Time, leadS int) (ColabLease, bool) {
 	if s == nil {
 		return ColabLease{}, false
 	}
-	if rot := s.RotationView(now, leadS); rot.Active != nil && leaseLive(*rot.Active, now.Unix()) {
+	kind = leaseKindDefault(kind)
+	if rot := s.rotationViewKind(kind, now, leadS); rot.Active != nil && leaseLive(*rot.Active, now.Unix()) {
 		return *rot.Active, true
 	}
-	return s.HealthyPoolLease(now)
+	return s.HealthyPoolLeaseKind(kind, now)
 }
 
 // —— 热轮转多租约视图 ——
@@ -727,9 +914,15 @@ type ColabRotation struct {
 	WarmExpected bool
 }
 
-// RotationView 从租约文件里挑出 active / warm。leadS 是轮转 lead 窗口
-// （秒），<=0 时用 3600（与 colab-lab rotation.json 的 lead_s 一致）。
+// RotationView 从 colab 租约文件里挑出 active / warm。leadS 是轮转 lead
+// 窗口（秒），<=0 时用 3600（与 colab-lab rotation.json 的 lead_s 一致）。
+// 只有 Colab 有热轮转；kaggle/modelscope 不参与。
 func (s *ColabRuntimeState) RotationView(now time.Time, leadS int) ColabRotation {
+	return s.rotationViewKind(LeaseKindColab, now, leadS)
+}
+
+// rotationViewKind 是 RotationView 的按类别实现：只看该类别的租约。
+func (s *ColabRuntimeState) rotationViewKind(kind string, now time.Time, leadS int) ColabRotation {
 	var rot ColabRotation
 	if s == nil {
 		return rot
@@ -737,7 +930,7 @@ func (s *ColabRuntimeState) RotationView(now time.Time, leadS int) ColabRotation
 	if leadS <= 0 {
 		leadS = 3600
 	}
-	leases := s.ColabLeases()
+	leases := s.leasesOfKind(kind)
 	var activeCands, warmCands []ColabLease
 	for _, l := range leases {
 		// 只认轮转角色 active/warm；pool 是扩容角色，绝不能被当成 active/warm。
@@ -827,15 +1020,20 @@ func isPoolRole(role string) bool {
 	return strings.EqualFold(strings.TrimSpace(role), "pool")
 }
 
-// PoolLeases 从租约文件里挑出 role=pool 且 status=active 的租约，
+// PoolLeases 从租约文件里挑出 role=pool 且 status=active 的 colab 租约，
 // 按后端名排序。starting/stopped/lost 的 pool 成员不算数：它们既不能
 // 接新会话，也不该出现在面板的“可扩容”列表里。
 func (s *ColabRuntimeState) PoolLeases() []ColabLease {
+	return s.PoolLeasesKind(LeaseKindColab)
+}
+
+// PoolLeasesKind 是 PoolLeases 的按类别实现。
+func (s *ColabRuntimeState) PoolLeasesKind(kind string) []ColabLease {
 	if s == nil {
 		return nil
 	}
 	out := make([]ColabLease, 0)
-	for _, l := range s.ColabLeases() {
+	for _, l := range s.leasesOfKind(kind) {
 		if !isPoolRole(l.Role) {
 			continue
 		}

@@ -1507,14 +1507,22 @@ func sanitizeArgsForLog(args []string) []string {
 	return out
 }
 
-// isColabBackend 判断一个后端是否是临时 runtime。配置里的 kind 是显式声明，
-// 执行端 health 里的 runtime_kind 是自报兜底：两者任一命中即可。
+// isColabBackend 判断一个后端是否带租约 TTL（colab/kaggle/modelscope）。
+// 配置里的 kind 是显式声明，执行端 health 里的 runtime_kind 是自报兜底：
+// 两者任一命中即可。
 func isColabBackend(rt *router.Router, b client.Backend) bool {
-	if strings.EqualFold(strings.TrimSpace(b.Kind), "colab") {
+	leased := func(kind string) bool {
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "colab", "kaggle", "modelscope":
+			return true
+		}
+		return false
+	}
+	if leased(b.Kind) {
 		return true
 	}
 	if h, ok := rt.Cached(b.Name); ok {
-		return strings.EqualFold(strings.TrimSpace(h.RuntimeKind), "colab")
+		return leased(h.RuntimeKind)
 	}
 	return false
 }

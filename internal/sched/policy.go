@@ -277,15 +277,49 @@ func (r RoutingPolicy) OrderIndex(name string) int {
 
 // Policy 是 sched.json 的全部内容。
 type Policy struct {
-	Mode     string                 `json:"mode"`
-	Local    LocalPolicy            `json:"local"`
-	Remote   RemotePolicy           `json:"remote"`
-	Affinity AffinityPolicy         `json:"affinity"`
-	Colab    ColabPolicy            `json:"colab"`
-	Reap     ReapPolicy             `json:"reap"`
-	Agents   map[string]AgentPolicy `json:"agents"`
+	Mode     string         `json:"mode"`
+	Local    LocalPolicy    `json:"local"`
+	Remote   RemotePolicy   `json:"remote"`
+	Affinity AffinityPolicy `json:"affinity"`
+	Colab    ColabPolicy    `json:"colab"`
+	// Kaggle / ModelScope 是与 colab 同构的 leased-runtime 段：租约剩余门槛、
+	// load/mem 门槛、槽位保留等字段与 ColabPolicy 完全一致，只是作用于各自的
+	// 租约文件（kaggle-lease.json / modelscope-lease.json）。缺省时按 colab
+	// 同样的默认值补齐（见 normalize）。
+	Kaggle     ColabPolicy            `json:"kaggle"`
+	ModelScope ColabPolicy            `json:"modelscope"`
+	Reap       ReapPolicy             `json:"reap"`
+	Agents     map[string]AgentPolicy `json:"agents"`
 	// Routing 是多执行端分流策略；零值等价于当前行为（priority + priority 序）。
 	Routing RoutingPolicy `json:"routing"`
+	// Floor 控制 S5 启用门用的 serviceable 计数口径（默认 colab-only）。
+	Floor FloorPolicy `json:"floor"`
+}
+
+// FloorPolicy 是「服务容量地板」的计数口径。
+//
+// 默认只数 colab 租约，保持既有 floor 语义不变；打开 IncludeLeasedPools 后
+// 把 kaggle/modelscope 的活租约也计入跨池 serviceable（供 S5 启用门使用）。
+type FloorPolicy struct {
+	IncludeLeasedPools *bool `json:"include_leased_pools"`
+}
+
+// IncludesLeasedPools 默认 false：用户启用门未翻前不改动现有 colab-only 计数。
+func (f FloorPolicy) IncludesLeasedPools() bool {
+	return f.IncludeLeasedPools != nil && *f.IncludeLeasedPools
+}
+
+// LeasedRuntime 返回某个 leased-runtime kind 对应的策略段。
+// 未知/空 kind 回落到 colab（保持旧行为）。
+func (p Policy) LeasedRuntime(kind string) ColabPolicy {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "kaggle":
+		return p.Kaggle
+	case "modelscope":
+		return p.ModelScope
+	default:
+		return p.Colab
+	}
 }
 
 // DefaultPath 返回策略文件路径（BRIDGE_SCHED 可覆盖）。
@@ -331,19 +365,9 @@ func DefaultPolicy() Policy {
 			WaitS:      15,
 			Strict:     boolPtr(false),
 		},
-		Colab: ColabPolicy{
-			Enabled:          boolPtr(true),
-			RequireLease:     boolPtr(true),
-			DrainBeforeS:     600, // 最后 10 分钟不再接新会话
-			MinRemainingS:    900, // 至少还要有 15 分钟
-			ReserveSlots:     1,   // 两个槽位留一个给接续/应急
-			MaxLoadPerCPU:    1.0,
-			MaxMemUsedPct:    85,
-			FailureThreshold: 2,
-			FailureCooldownS: 300,
-			AffinityScope:    "lease",
-			PreferStable:     boolPtr(true),
-		},
+		Colab:      defaultLeasedPolicy(),
+		Kaggle:     defaultLeasedPolicy(),
+		ModelScope: defaultLeasedPolicy(),
 		Reap: ReapPolicy{
 			Enabled:           boolPtr(true),
 			DryRun:            false,
@@ -366,11 +390,30 @@ func DefaultPolicy() Policy {
 			IncludeLocal:   boolPtr(false),
 			FailoverOnDrop: boolPtr(false),
 		},
+		Floor: FloorPolicy{IncludeLeasedPools: boolPtr(false)},
 		Agents: map[string]AgentPolicy{
 			"claude":  {Home: "local", Spill: "remote", RemoteMode: "autonomous"},
 			"pi":      {Home: "remote", Spill: "local", RemoteMode: "transparent"},
 			"default": {Home: "local", Spill: "none", RemoteMode: "none"},
 		},
+	}
+}
+
+// defaultLeasedPolicy 返回 leased-runtime（colab/kaggle/modelscope）共用默认值。
+// 每次返回一份独立的副本，避免三个段共享同一组 *bool 指针。
+func defaultLeasedPolicy() ColabPolicy {
+	return ColabPolicy{
+		Enabled:          boolPtr(true),
+		RequireLease:     boolPtr(true),
+		DrainBeforeS:     600, // 最后 10 分钟不再接新会话
+		MinRemainingS:    900, // 至少还要有 15 分钟
+		ReserveSlots:     1,   // 两个槽位留一个给接续/应急
+		MaxLoadPerCPU:    1.0,
+		MaxMemUsedPct:    85,
+		FailureThreshold: 2,
+		FailureCooldownS: 300,
+		AffinityScope:    "lease",
+		PreferStable:     boolPtr(true),
 	}
 }
 
@@ -511,46 +554,9 @@ func (p *Policy) normalize() {
 	if p.Affinity.Strict == nil {
 		p.Affinity.Strict = boolPtr(false)
 	}
-	if p.Colab.Enabled == nil {
-		p.Colab.Enabled = boolPtr(true)
-	}
-	if p.Colab.RequireLease == nil {
-		p.Colab.RequireLease = boolPtr(true)
-	}
-	if p.Colab.DrainBeforeS <= 0 {
-		p.Colab.DrainBeforeS = 600
-	}
-	if p.Colab.MinRemainingS <= 0 {
-		p.Colab.MinRemainingS = 900
-	}
-	// 负数是"不保留槽位"的哨兵（Reserved() 返回 0）。normalize 不能把它
-	// 改成 0，否则 0 又会走"默认保留 1"的分支，显式配置就被悄悄覆盖了。
-	if p.Colab.ReserveSlots < 0 {
-		p.Colab.ReserveSlots = -1
-	}
-	if p.Colab.MaxLoadPerCPU <= 0 {
-		p.Colab.MaxLoadPerCPU = 1.0
-	}
-	if p.Colab.MaxMemUsedPct <= 0 {
-		p.Colab.MaxMemUsedPct = 85
-	}
-	if p.Colab.FailureThreshold <= 0 {
-		p.Colab.FailureThreshold = 2
-	}
-	if p.Colab.FailureCooldownS <= 0 {
-		p.Colab.FailureCooldownS = 300
-	}
-	if p.Colab.RotationLeadS <= 0 {
-		p.Colab.RotationLeadS = 3600
-	}
-	switch p.Colab.AffinityScope {
-	case "backend":
-	default:
-		p.Colab.AffinityScope = "lease"
-	}
-	if p.Colab.PreferStable == nil {
-		p.Colab.PreferStable = boolPtr(true)
-	}
+	normalizeLeasedPolicy(&p.Colab)
+	normalizeLeasedPolicy(&p.Kaggle)
+	normalizeLeasedPolicy(&p.ModelScope)
 	if p.Reap.Enabled == nil {
 		p.Reap.Enabled = boolPtr(true)
 	}
@@ -651,6 +657,51 @@ func (p *Policy) normalize() {
 		if _, ok := p.Remote.EstMB[k]; !ok {
 			p.Remote.EstMB[k] = v
 		}
+	}
+}
+
+// normalizeLeasedPolicy 补齐一段 leased-runtime 策略的默认值。colab/kaggle/
+// modelscope 三段同构，共用这一份缺省逻辑。
+func normalizeLeasedPolicy(cp *ColabPolicy) {
+	if cp.Enabled == nil {
+		cp.Enabled = boolPtr(true)
+	}
+	if cp.RequireLease == nil {
+		cp.RequireLease = boolPtr(true)
+	}
+	if cp.DrainBeforeS <= 0 {
+		cp.DrainBeforeS = 600
+	}
+	if cp.MinRemainingS <= 0 {
+		cp.MinRemainingS = 900
+	}
+	// 负数是"不保留槽位"的哨兵（Reserved() 返回 0）。normalize 不能把它
+	// 改成 0，否则 0 又会走"默认保留 1"的分支，显式配置就被悄悄覆盖了。
+	if cp.ReserveSlots < 0 {
+		cp.ReserveSlots = -1
+	}
+	if cp.MaxLoadPerCPU <= 0 {
+		cp.MaxLoadPerCPU = 1.0
+	}
+	if cp.MaxMemUsedPct <= 0 {
+		cp.MaxMemUsedPct = 85
+	}
+	if cp.FailureThreshold <= 0 {
+		cp.FailureThreshold = 2
+	}
+	if cp.FailureCooldownS <= 0 {
+		cp.FailureCooldownS = 300
+	}
+	if cp.RotationLeadS <= 0 {
+		cp.RotationLeadS = 3600
+	}
+	switch cp.AffinityScope {
+	case "backend":
+	default:
+		cp.AffinityScope = "lease"
+	}
+	if cp.PreferStable == nil {
+		cp.PreferStable = boolPtr(true)
 	}
 }
 
