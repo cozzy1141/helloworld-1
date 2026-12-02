@@ -608,6 +608,51 @@ Schema：
    ```
 7. 打开 `rotation.enabled=true`。
 
+### 10.1 暂存接入 / 休整 / 回滚（`harness/account_prep.py`）
+
+admin UI「添加账号」的 `oauth/finish` 会**同时**写 vault 和 `state.json`
+（`enabled=true`），新号下一个 tick 就可能被轮转选中。验收基线期间要在
+「凭据已就位、但不进轮转」的状态下等结论，用 CLI 的暂存链路：
+
+```bash
+# 1) 生成授权链接（PKCE 状态存 0600 状态文件；不写账号配置）
+python3 harness/account_prep.py --stage-start --slug cozzy1181
+# 2) 用**新账号**在浏览器里同意，回跳 localhost:8765 打不开是预期；
+#    复制整条 URL 粘回来（只写 vault 的 colab/account/<slug>）
+python3 harness/account_prep.py --stage-finish --slug cozzy1181 \
+    --redirect-url 'http://localhost:8765/?state=...&code=...'
+# 3) 核对：vault=是 / enabled=否
+python3 harness/account_prep.py --list-stage
+```
+
+执行（默认 dry-run；真执行必须显式 `--yes`）：
+
+```bash
+python3 harness/account_prep.py --dry-run            # 前后对照，只读
+python3 harness/account_prep.py --apply --yes        # 休整 + 入轮转
+python3 harness/account_prep.py --rollback --yes     # 按 journal 精确恢复
+python3 harness/account_prep.py --sample-serviceable --duration 600
+```
+
+若之前用 admin UI「添加账号」把预留号直接写进 `state.json` 并启用了，`--apply`
+会按「冲突」拒绝；确认是自己加的之后显式接管（`rollback` 会停用它）：
+
+```bash
+python3 harness/account_prep.py --apply --yes --adopt cozzy1181
+```
+
+语义：
+
+- **休整** = `state.json` 里 `enabled=false`（admin UI「停用」的同一语义），
+  存量租约自然排空，**不删 vault 凭据**、不改映射；
+- **入轮转** = 暂存账号 `enabled=true`，由 `resolve_account_configs` 自动拿
+  `colab-<字母>` + 端口（复用 ROOTFIX-PORTFIX 的宿主试绑避让）；
+- **回滚** 只动 `state.json`（enabled/冷却/失败计数），映射「永不回收」，
+  新账号凭据保留；
+- 新 backend 必须同时在 `colab-proxy-keepalive.sh` 的 `--upstream` 里，
+  否则流量到不了；dry-run 会列出缺口；
+- 视图/apply 全程只读 vault 的**条目名**，不打印任何凭据值。
+
 ## 11. 测试与上线
 
 - 离线：`python3 -m unittest tests.test_rotation`（27 项，已通过）。
