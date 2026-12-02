@@ -27,7 +27,9 @@ import {
   SessionRateLimiter,
   readBodyWithLimit,
   sessionKey,
+  sessionLabel,
 } from "./ratelimit.ts";
+import { clientHashFor, writeD1Log } from "./d1log.ts";
 
 interface D1Prepared {
   bind(...values: unknown[]): D1Prepared;
@@ -61,6 +63,14 @@ export interface CodeProxyDeps {
   log?: (entry: ProxyLogEntry) => void;
   /** Allow http targets and non-default ports (tests only). */
   allowInsecure?: boolean;
+  /** Sink for D1 logging trouble (audit 1834 F4); defaults to a `pi_log` warn. */
+  warn?: (message: string, attrs: Record<string, unknown>) => void;
+  /**
+   * `ExecutionContext.waitUntil`. Pass it from the Worker entry: a D1 write's
+   * rejection is only observable while the runtime keeps the isolate alive, so
+   * without this slot F4's warning can be dropped (measured in miniflare).
+   */
+  waitUntil?: (task: Promise<unknown>) => void;
 }
 
 export interface ProxyLogEntry {
@@ -205,39 +215,92 @@ async function fetchFollowingRedirects(
   return deps.fetchImpl(current.toString(), { method: currentMethod, headers, redirect: "manual", signal: deps.signal });
 }
 
-function logToD1(env: CodeProxyEnv, entry: ProxyLogEntry): void {
-  const db = env.DB;
-  if (!db) return;
+function logToD1(
+  env: CodeProxyEnv,
+  entry: ProxyLogEntry,
+  request: Request,
+  deps: CodeProxyDeps,
+): Promise<void> {
+  return writeD1Log(
+    env,
+    {
+      ts: entry.ts,
+      traceId: entry.traceId,
+      // Unchanged mapping (>=500 error, else info) so existing dashboards keep working.
+      level: entry.status >= 500 ? "error" : "info",
+      kind: "code_proxy",
+      service: "code-proxy",
+      env: env.CODE_PROXY_ORIGIN ? "proxy" : "default",
+      route: "api/code",
+      method: entry.method,
+      status: entry.status,
+      durMs: entry.durMs,
+      msg: `proxy ${entry.host} ${entry.status}`,
+      attrs: {
+        host: entry.host,
+        bytes: entry.bytes,
+        allowlistOrigin: entry.allowlistOrigin,
+        // F1: the session is a *label* inside the IP bucket, never a key.
+        session: sessionLabel(request) || null,
+        ...(entry.code ? { code: entry.code } : {}),
+      },
+      // F3: SHA-256(ip)[0..16] — the plaintext IP is never persisted.
+      clientHash: clientHashFor(request),
+      ingestSrc: "worker",
+    },
+    { warn: deps.warn, waitUntil: deps.waitUntil },
+  );
+}
+
+/**
+ * Hand a log task to the runtime's deferred slot, or await it when there is none.
+ * Awaiting costs one D1 round-trip, but it is the only way a rejected write becomes
+ * visible (F4); `waitUntil` keeps that cost off the response path in production.
+ */
+async function settleLog(task: Promise<void>, deps: CodeProxyDeps): Promise<void> {
+  if (deps.waitUntil) {
+    deps.waitUntil(task);
+    return;
+  }
+  await task;
+}
+
+/**
+ * Emit one row for an early `return` (audit 1834 F2): 405 / 400 / 403 / 429 used to
+ * leave no trace at all, so the rejects — the rows an operator actually needs —
+ * were invisible in D1.
+ */
+function logRejection(
+  env: CodeProxyEnv,
+  request: Request,
+  deps: CodeProxyDeps,
+  fields: { started: number; traceId: string; method: string; status: number; code: string; host?: string },
+): Promise<void> {
+  const entry: ProxyLogEntry = {
+    ts: fields.started,
+    traceId: fields.traceId,
+    sessionKey: sessionKey(request),
+    host: fields.host ?? "",
+    method: fields.method,
+    status: fields.status,
+    durMs: (deps.now ?? Date.now)() - fields.started,
+    bytes: 0,
+    allowlistOrigin: "default",
+    code: fields.code,
+  };
+  deps.log?.(entry);
+  return settleLog(logToD1(env, entry, request, deps), deps);
+}
+
+/**
+ * Best-effort host for a rejected request (never throws): a 400/403 row should
+ * still say *which* target was refused when the URL was parseable at all.
+ */
+function hostOf(request: Request): string {
   try {
-    const statement = db
-      .prepare(
-        `INSERT INTO logs (ts_ms, ts, trace_id, level, kind, service, env, route, method, status, dur_ms, msg, attrs, ingest_src)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        entry.ts,
-        new Date(entry.ts).toISOString(),
-        entry.traceId,
-        entry.status >= 500 ? "error" : "info",
-        "code_proxy",
-        "code-proxy",
-        env.CODE_PROXY_ORIGIN ? "proxy" : "default",
-        "api/code",
-        entry.method,
-        entry.status,
-        entry.durMs,
-        `proxy ${entry.host} ${entry.status}`,
-        JSON.stringify({
-          host: entry.host,
-          bytes: entry.bytes,
-          allowlistOrigin: entry.allowlistOrigin,
-          ...(entry.code ? { code: entry.code } : {}),
-        }),
-        "worker",
-      );
-    void statement.run().catch(() => {});
+    return new URL(extractTargetUrl(request.url)).hostname.slice(0, 128);
   } catch {
-    // Logging must never affect the proxy response.
+    return "";
   }
 }
 
@@ -279,6 +342,8 @@ export async function handleCodeProxy(
 
   const method = request.method.toUpperCase();
   if (method !== "GET" && method !== "HEAD") {
+    // F2: every reject is logged (was: silent `return`, zero D1 rows).
+    await logRejection(env, request, deps, { started, traceId, method, status: 405, code: "METHOD_NOT_ALLOWED" });
     return json({ code: "METHOD_NOT_ALLOWED", error: "代码代理只允许 GET/HEAD" }, 405, corsHeaders);
   }
 
@@ -293,14 +358,39 @@ export async function handleCodeProxy(
     target = validateProxyTarget(rawTarget, allowlist, { allowHttp: deps.allowInsecure, allowNonDefaultPort: deps.allowInsecure });
   } catch (error) {
     if (error instanceof AllowlistError) {
+      await logRejection(env, request, deps, {
+        started,
+        traceId,
+        method,
+        status: error.status,
+        code: error.code,
+        host: hostOf(request),
+      });
       return json({ code: error.code, error: error.message, allowlist: [...allowlist] }, error.status, corsHeaders);
     }
     if (error instanceof SsrfError) {
+      await logRejection(env, request, deps, {
+        started,
+        traceId,
+        method,
+        status: error.status,
+        code: error.code,
+        host: hostOf(request),
+      });
       return json({ code: error.code, error: error.message }, error.status, corsHeaders);
     }
     if (error instanceof BadTargetError) {
+      await logRejection(env, request, deps, {
+        started,
+        traceId,
+        method,
+        status: error.status,
+        code: error.code,
+        host: hostOf(request),
+      });
       return json({ code: error.code, error: error.message }, error.status, corsHeaders);
     }
+    await logRejection(env, request, deps, { started, traceId, method, status: 400, code: "BAD_TARGET", host: hostOf(request) });
     return json({ code: "BAD_TARGET", error: String(error) }, 400, corsHeaders);
   }
 
@@ -309,6 +399,16 @@ export async function handleCodeProxy(
   const decision = limiter.take(key, 1, started);
   if (!decision.allowed) {
     const retryAfter = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+    // F2: the throttled request is the one worth seeing — log it (S3/S4 trigger is
+    // untouched: same limiter, same key, same retry-after).
+    await logRejection(env, request, deps, {
+      started,
+      traceId,
+      method,
+      status: 429,
+      code: "RATE_LIMITED",
+      host: target.hostname,
+    });
     return json(
       { code: "RATE_LIMITED", error: `会话限流：请 ${retryAfter}s 后重试` },
       429,
@@ -361,7 +461,7 @@ export async function handleCodeProxy(
       allowlistOrigin,
     };
     deps.log?.(entry);
-    logToD1(env, entry);
+    await settleLog(logToD1(env, entry, request, deps), deps);
 
     const responseBody = method === "HEAD" ? null : (bodyBytes as unknown as BodyInit);
     return new Response(responseBody, {
@@ -406,7 +506,7 @@ export async function handleCodeProxy(
       code,
     };
     deps.log?.(entry);
-    logToD1(env, entry);
+    await settleLog(logToD1(env, entry, request, deps), deps);
     return response;
   } finally {
     clearTimeout(timer);

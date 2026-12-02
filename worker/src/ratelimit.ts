@@ -1,7 +1,8 @@
 /**
- * Worker-side per-session rate limiting and response size caps (Phase 9).
+ * Worker-side per-IP rate limiting and response size caps (Phase 9).
  *
- * A token bucket per session key lives in isolate memory. It is deliberately
+ * A token bucket **per client IP** (F1 口径: `bucket key = IP`; the app-provided
+ * session id is a log label only) lives in isolate memory. It is deliberately
  * simple: the Worker is a proxy, not a ledger, and D1 is only for best-effort
  * logging. The bucket refills continuously, so a burst is capped but a steady
  * `npm install` (many small requests) still proceeds.
@@ -97,8 +98,14 @@ export class SessionRateLimiter {
 }
 
 /**
- * The platform client IP, used as the **first and only enforcement** level of the
- * bucket key (audit 1708 §7-S4 / F5).
+ * The platform client IP. It is the **only** enforcement level of the bucket key
+ * (audit 1708 §7-S4 / F5) and the input of the `client_hash` attribution digest
+ * (audit 1834 F3, see `d1log.clientHashFor()`).
+ *
+ * F1 口径 (bucket key = IP, session is only a log label): the bucket key is
+ * `ip:<client ip>` — see `sessionKey()`. The app-provided `x-oa-session` header is
+ * **never** part of the key; it survives only as `sessionLabel()` for logs/audit,
+ * so rotating it cannot mint a fresh bucket.
  *
  * `cf-connecting-ip` is written by the Cloudflare edge and cannot be forged
  * there, so it always wins. `x-forwarded-for` only matters in local dev / tests
@@ -106,20 +113,30 @@ export class SessionRateLimiter {
  * It is *not* authoritative — an attacker can set it — so it is consulted only
  * when the edge header is missing, and a missing IP collapses every caller into
  * one shared bucket rather than handing out a per-caller one.
+ *
+ * DEV CAVEAT (audit 1834 F5/F6) — read this before quoting any attribution number:
+ * under `miniflare` / `wrangler dev` there is **no edge**, so `cf-connecting-ip` is
+ * just a request header the client itself can set, override or omit (our own tests
+ * inject it, and the D1 rows then inherit that value verbatim). A forged dev header
+ * therefore yields a forged bucket key *and* a forged `client_hash`. Whether the
+ * edge is really authoritative in production is CANNOT-TELL from this repo: there
+ * are no Cloudflare credentials in this lane and production was never touched. The
+ * dev behaviour below is a local test fixture, not evidence about the edge.
  */
-function clientIp(request: Request): string {
+export function clientIp(request: Request): string {
   const raw = request.headers.get("cf-connecting-ip") ?? request.headers.get("x-forwarded-for") ?? "";
   return raw.split(",")[0].trim().slice(0, 64);
 }
 
 /**
- * Bucket key for rate limiting. **IP first, never the client-controlled header**
- * (audit 1708 §7-S4): the app-provided `x-oa-session` used to *be* the key, so
- * rotating it minted a fresh bucket and the limiter was decorative. It is now a
- * second-level label inside the IP bucket — see `sessionLabel()` — which by
+ * Bucket key for rate limiting. **bucket key = IP, never a client-controlled
+ * header** (audit 1708 §7-S4, F1 口径): the app-provided `x-oa-session` used to *be*
+ * the key, so rotating it minted a fresh bucket and the limiter was decorative. It
+ * is now a second-level label inside the IP bucket — see `sessionLabel()` — which by
  * construction cannot exceed (and can only ever be tightened below) the per-IP
  * cap that §6.1 of the same audit asserts ("different session, same IP ⇒ one
- * bucket"). No PII beyond the bucket key is kept; callers log the label.
+ * bucket"). Attribute it in D1 via `client_hash` (`d1log.clientHashFor()`); no PII
+ * beyond the irreversible hash is persisted.
  */
 export function sessionKey(request: Request): string {
   const ip = clientIp(request);
