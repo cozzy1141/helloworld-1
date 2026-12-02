@@ -20,6 +20,17 @@ import (
 	"github.com/stickland1101/bridge/internal/sessionlog"
 )
 
+// ResumeState 是一条可跨进程恢复的执行端会话凭据。
+//
+// SessionID 是执行端 server/session.go 分配的会话 id，ResumeToken 是服务端
+// 在首个 Welcome 下发的令牌；LastSeen 是上次已交付的输出序号，跨进程重连
+// 时**不应**沿用（新进程要从 0 重放输出），保留字段仅供诊断。
+type ResumeState struct {
+	SessionID   string
+	ResumeToken string
+	LastSeen    uint64
+}
+
 // Config 配置一次会话转发。
 type Config struct {
 	// Dial 建立一条到执行端 /v1/session 的 WebSocket。Resume 为真时调用方
@@ -28,6 +39,20 @@ type Config struct {
 	// Resume 表示执行端声明支持可恢复会话（health.session_resume）。
 	// 为假时走旧式直通：不握手、不重连。
 	Resume bool
+
+	// ResumeFrom 是跨进程唤醒时从持久状态恢复的执行端会话凭据
+	//（HIB-WAKE-FIX）。非空时首帧 Hello 直接带 SessionID + ResumeToken，
+	// 让执行端把新 adapter 接回挂起前的会话（服务端 attach 时会 thaw）。
+	//
+	// 与「先建新会话、失败再试恢复」不同：凭据一旦给出就只走 attach，
+	// 服务端返回 unknown_session / bad_resume_token 时 Run 以
+	// resume_expired 结束，绝不会静默新建一个会话冒充满血恢复。
+	// 调用方负责把 SessionID/ResumeToken 持久化到进程外。
+	ResumeFrom *ResumeState
+
+	// OnHead 在收到输出帧、seen 水位前进时调用（每个新序号一次）。acp-remote
+	// 用它把 LastSeen 持久化，跨进程 attach 时执行端不必从很旧的 head 重放。
+	OnHead func(uint64)
 
 	Input  *Input
 	Stdout io.Writer
@@ -444,6 +469,13 @@ func randHex(n int) string {
 func Run(ctx context.Context, cfg Config) Result {
 	p := &pump{cfg: cfg.withDefaults(), id: randHex(8), token: randHex(16)}
 	cfg = p.cfg
+	if rf := cfg.ResumeFrom; rf != nil && rf.SessionID != "" && rf.ResumeToken != "" {
+		// 跨进程唤醒：从持久状态恢复身份，首帧即按 attach 走。
+		// 必须同时有 id 与 token：只有 id 会被服务端当成 create/duplicate。
+		p.id, p.token = rf.SessionID, rf.ResumeToken
+		p.established = true
+		cfg.Logf("SESSION-RESUME-FROM id=%s last_seen=%d（持久凭据）", p.id, rf.LastSeen)
+	}
 	bo := session.NewBackoff(cfg.BaseDelay, cfg.MaxDelay, 2, time.Now().UnixNano())
 	fails, waited := 0, time.Duration(0)
 	startFails := 0 // 暂时性启动失败的独立预算（见 Config.StartRetryAttempts）
@@ -698,7 +730,16 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 				// 迁移后的新执行端从 0 开始编号，加上 Input 的基数才是
 				// 控制面日志里的绝对偏移（见 Config.StdinBase）。
 				stdinOff = wel.StdinOff + cfg.StdinBase
-				if stdinOff < cfg.Input.Base() || stdinOff > cfg.Input.End() {
+				if cfg.ResumeFrom != nil && wel.Resumed {
+					// 跨进程 attach：本进程的输入日志只有 codeg 这次重连发来的
+					// initialize/session/load，而执行端已经收过旧进程的 stdin。
+					// 把新字节平移到执行端的偏移之后接着发；否则新日志的
+					// [0,end) 与 StdinOff=N 不重叠，会被判成 fatal 并丢掉会话。
+					if cfg.Input.Base() != stdinOff {
+						cfg.Input.RebaseTo(stdinOff)
+						cfg.Logf("SESSION-RESUME-REBASE stdin_off=%d（新进程输入接在旧 stdin 之后）", stdinOff)
+					}
+				} else if stdinOff < cfg.Input.Base() || stdinOff > cfg.Input.End() {
 					return false, false, stdinOff, outcome{kind: outFatal, err: fatalError{fmt.Sprintf(
 						"stdin offset %d outside retained range [%d,%d]", stdinOff, cfg.Input.Base(), cfg.Input.End())}}, false
 				}
@@ -877,6 +918,9 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 					continue // 重放的帧，已经输出过
 				}
 				p.seen.Store(pending)
+				if p.cfg.OnHead != nil {
+					p.cfg.OnHead(pending)
+				}
 			}
 			w := cfg.Stdout
 			if f.Type == proto.TypeStderr {
