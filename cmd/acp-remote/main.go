@@ -691,6 +691,15 @@ func extractDispatchMarker(text string) (id, token string) {
 // sessionId 有两个来源：codeg 的 session/prompt（params.sessionId），以及
 // adapter 对 session/new 的应答（result.sessionId）。后者先到，所以新会话
 // 不必等首个 prompt 就开始同步 transcript。
+// settleResume 关闭 attach 就绪信号（只关一次）。Welcome、会话结束、
+// 以及冷启动路径都会调用；等待方据此决定“直接接回”还是“推文件冷恢复”。
+func (r *acpRunner) settleResume() {
+	if r.resumeSettled == nil {
+		return
+	}
+	r.resumeSettleOnce.Do(func() { close(r.resumeSettled) })
+}
+
 func (r *acpRunner) noteSessionID(sid string) {
 	if sid == "" {
 		return
@@ -1689,6 +1698,12 @@ type acpRunner struct {
 	resumeLastSaved string
 	resumeHeadAt    time.Time
 	resumeHeadSeq   uint64
+	// 跨进程 attach 的就绪信号：setupIO 可能早于 runTargets 收到
+	// session/load，先等 token attach 落定，避免把会话文件预同步压在
+	// thaw 之前（唤醒关键路径）。
+	resumeWillAttach atomic.Bool
+	resumeSettled    chan struct{}
+	resumeSettleOnce sync.Once
 	// resumeAttached 表示本次 Run 已经用持久凭据真正 attach 回旧会话
 	//（Welcome.Resumed=true）。此时 session/load 不再依赖控制面的文件推送，
 	// 旧 adapter 的进程内上下文还在。
@@ -1756,6 +1771,12 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 		inflight:    newInflightHold(mgr),
 		resumeStore: newResumeStore(""),
 		resumeSID:   resumeSessionIDFromEnv(),
+	}
+	r.resumeSettled = make(chan struct{})
+	if r.resumeSID != "" {
+		if rec, err := r.resumeStore.load(r.resumeSID); err == nil && rec != nil {
+			r.resumeWillAttach.Store(true)
+		}
 	}
 	r.logf = func(format string, args ...any) {
 		if f.verbose {
@@ -2717,6 +2738,7 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 				r.logf("RESUME-ATTACH-OK executor=%s head=%d backend=%s", wel.SessionID, wel.Head, backend)
 			}
 			r.persistResumeState(&wel)
+			r.settleResume()
 			// ROOTFIX-L3FIX2：首个 Welcome 即绑定成功——会话从此由执行端健康里
 			// 的 sessions 计数，池内在途预留的使命结束，立即交还（否则同一
 			// 派发会在 60s 窗口里双重占槽）。
@@ -2761,6 +2783,7 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		_ = r.flushOut()
 	}
 	cleanupEnvFile(c, envPath)
+	r.settleResume()
 	if resumeFrom != nil && res.ErrorCode == "resume_expired" {
 		// 执行端已经不认识这条会话（销毁/执行端重启）：删掉失效凭据，
 		// 下一次连接走冷恢复（session/load 前由唤醒门推 Pi 会话文件），

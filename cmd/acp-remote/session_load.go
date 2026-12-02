@@ -70,6 +70,7 @@ func parseSessionLoad(raw []byte) (sessionLoadParams, bool) {
 // 快几毫秒；等一小会儿比误报“执行端不可达”好。
 var (
 	resumeClientWait       = 30 * time.Second
+	resumeAttachWait       = 8 * time.Second
 	sessionLoadPushTimeout = 45 * time.Second
 )
 
@@ -116,6 +117,20 @@ func (r *acpRunner) prepareSessionLoad(raw []byte) (drop bool, errText string) {
 	if r.resumeAttached.Load() {
 		r.logf("SESSION-LOAD-ATTACHED sid=%s（持久凭据已接回旧 adapter，跳过文件推送）", p.SID)
 		return false, ""
+	}
+	// 有持久凭据时先让 thaw 落定：attach 成功则旧 adapter 本来就有会话文件，
+	// 不必在唤醒关键路径上推整份 workspace；attach 失败/超时才走冷恢复。
+	if r.resumeWillAttach.Load() {
+		t := time.NewTimer(resumeAttachWait)
+		select {
+		case <-r.resumeSettled:
+			t.Stop()
+		case <-t.C:
+		}
+		if r.resumeAttached.Load() {
+			r.logf("SESSION-LOAD-ATTACHED sid=%s（thaw 完成，跳过文件推送）", p.SID)
+			return false, ""
+		}
 	}
 	wctx, cancel := context.WithTimeout(context.Background(), resumeClientWait)
 	c := r.waitActiveClient(wctx)
