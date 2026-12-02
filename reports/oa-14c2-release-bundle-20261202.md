@@ -156,6 +156,21 @@
 5. **回滚成本**：产品回滚 = 恢复 `public/` 到 `8c82244`（闭包 18/2,158,928 B），报告/证据为纯文档；整体 revert 已验证与基线树逐字节等价。
 6. **体积**：新闭包 18 块 / 2,179,024 B，较旧闭包 +20,096 B；入口 1,001,179 B。相对 OBS-A 的 35 块 legacy 属小头。
 
+### §G5b 推送自证（实测）
+
+- push 前：`main = 8c82244b6b2f…`；分支 `oa-14c2-release-bundle-20261202 = e6d7a2bc51aa…`（报告/证据提交）。
+- fast-forward 预检：`git merge-base --is-ancestor 8c82244 e6d7a2b` → YES。
+- 命令与输出：`git push origin e6d7a2b:main` → `8c82244..e6d7a2b  e6d7a2b -> main`（普通 push，无 `+`、无 `--force`）。
+- push 后 `git ls-remote`（落盘 `reports/evidence-oa-14c2-release-bundle-20261202/g5-push-after.txt`）：
+
+```
+e6d7a2bc51aaac7b7ba040470196d619b81218b1	refs/heads/main
+e6d7a2bc51aaac7b7ba040470196d619b81218b1	refs/heads/oa-14c2-release-bundle-20261202
+```
+
+- 在 main 新头 `e6d7a2b` 上复算整体回滚：反向应用到临时 index → tree `927d08eeb186…`，与基线 `8c82244^{tree}` **相同** → **final_revert_equals_baseline=YES**。
+- 本 §G5b 所在提交为**纯文档/证据 addendum**，产品 `public/` 树与 `e6d7a2b` 完全相同；其推送仍是普通 fast-forward，main 最终 = 本分支 HEAD。
+
 ## 最终判定
 
 - G1 改动面：PASS（只 `public/**` + 1 行入口 + 报告/证据；src/worker/config 0 diff）
