@@ -358,3 +358,32 @@ func TestFrozenSessionsCountTowardCapacityBudget(t *testing.T) {
 		t.Fatalf("冻结占用应单独可观测: %+v", after)
 	}
 }
+
+// 动态容量关闭时，冻结会话仍要可观测：固定上限不变，但 suspended_mem_mb
+// 必须反映真实常驻内存，否则运维看不到“冻结占着多少内存”。
+func TestHealthReportsSuspendedMemoryWhenDynamicDisabled(t *testing.T) {
+	s := capacityServer(Config{
+		Token: testToken, Name: "t", MaxJobs: 2, MaxSessions: 4, AllowSession: true,
+	}, func() capacityInputs {
+		return capacityInputs{HostAvailMB: 1000, CgroupHeadroomMB: -1}
+	})
+	s.capGroupRSS = func(pgids []int) int64 {
+		if len(pgids) == 0 {
+			return -1
+		}
+		return 123
+	}
+	s.smgr.sessions["frozen"] = &session{
+		p: &proc{pid: 2222}, created: time.Now().Add(-time.Hour), frozen: true,
+	}
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	h := healthOf(t, ts)
+	if h.MaxSessions != 4 {
+		t.Fatalf("动态关闭时上限应保持固定值: %+v", h)
+	}
+	if h.SuspendedMemMB != 123 {
+		t.Fatalf("动态关闭时也要报冻结内存: %+v", h)
+	}
+}

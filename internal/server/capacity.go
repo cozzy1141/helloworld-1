@@ -187,6 +187,11 @@ func (s *Server) capacity() sessionCapacity {
 		SuspendedMB:   -1,
 	}
 	if s.cfg.SessionMemMB <= 0 {
+		// 动态容量关闭也要能观测冻结会话的常驻内存；采样带 TTL，不会每次
+		// health 都扫 /proc。该值只展示，不参与固定上限计算。
+		in := s.memoryInputs()
+		out.SuspendedMB = in.SuspendedRSSMB
+		out.SuspendedCount = in.SuspendedSessions
 		out.Reason = "动态容量未启用（session-mem-mb=0）"
 		return out
 	}
