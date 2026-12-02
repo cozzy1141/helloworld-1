@@ -1,0 +1,22 @@
+# G5 push self-proof — oa-vault-merge-20261203
+
+## 1) 推前双钉（pre-push double pin）
+local  main = 2837597470b5022fe8425ca05867f523701b4972   (merge --no-ff 1332655 + docs 2837597)
+remote main = 861d1280cf66a2ec4c2b096b3b4d0481f31c11ee   refs/heads/main  (未漂移，唯一写者成立)
+
+## 2) push（普通推送，无 --force）
+$ git push origin main
+To https://github.com/stickland1101/one-agent.git
+   861d128..2837597  main -> main
+push_exit=0
+
+## 3) ls-remote 自证新头（post-push）
+remote main = 2837597470b5022fe8425ca05867f523701b4972   refs/heads/main
+local  main = 2837597470b5022fe8425ca05867f523701b4972
+→ 快进 861d128 → 2837597，无强推。
+
+## 4) 合入点
+merge commit 1332655（parents 861d128, 8a09571；tree == 8a09571 tree 51bb6df…）。
+S3 接线面 host-vault-wiring.ts / vault-snapshot-bridge.ts / main.tsx / wave3-app.tsx 相对 8a09571 零 diff。
+
+（本证据文件为合入后追加提交，仅新增本文件；main 历史无改写。）
