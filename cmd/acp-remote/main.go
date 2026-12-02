@@ -2141,6 +2141,19 @@ func (r *acpRunner) handleStepError(backend string, err error, errCode string, i
 	if !spec.adapterStep {
 		r.mgr.NoteRemoteFailure(backend, err.Error())
 	}
+	// ROOTFIX-L3FIX5：延迟绑定模式下既不能本地回退（codeg 已经拿到我们生成
+	// 的 sid，本地 adapter 对不上），也不能直接终局（租约还会再来）。建会话
+	// 之前的任一步失败都只是「这条租约不行」，交回排队态继续等，直到预算
+	// 耗尽才由 queueExhausted 显式收场。
+	if r.deferHandshakeOn() {
+		r.endAttempt(1, err.Error(), errCode)
+		if r.f.verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] %s %s：%v；换下一个远端 (trace=%s)\n",
+				backend, spec.nextLabel, err, r.cfg.trace)
+		}
+		r.inflight.releaseAll()
+		return stepResult{action: stepNext}
+	}
 	if i < ntargets-1 {
 		r.endAttempt(1, err.Error(), errCode)
 		if r.f.verbose {
