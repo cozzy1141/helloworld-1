@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 
 import { takeCapabilitySnapshot, SNAPSHOT_STORAGE_KEY, loadSnapshot, saveSnapshot } from "../src/execution/capability-snapshot.ts";
 import { IdbAdapterError, type IdbRecord } from "../src/execution/idb-adapter.ts";
-import { entryStorageKey } from "../src/execution/secret-vault.ts";
+import { entryStorageKey, INDEX_STORAGE_KEY } from "../src/execution/secret-vault.ts";
 import {
   createIdbSnapshotStorage,
   createVaultSnapshotStorage,
@@ -27,6 +27,8 @@ interface FakeShape {
   rows: Map<string, Row>;
   faultQuota: boolean;
   openFails: boolean;
+  /** Targeted write fault: transactions fail when putting these storage keys. */
+  faultPutKeys?: Set<string>;
 }
 
 class FakeRequest<T> {
@@ -90,6 +92,13 @@ class FakeStore {
       if (this.tx.shape.faultQuota && this.tx.mode === "readwrite") {
         const error = new Error("fake quota exhausted");
         (error as { name: string }).name = "QuotaExceededError";
+        request.fail(error);
+        this.tx.fail(error);
+        return;
+      }
+      if (this.tx.shape.faultPutKeys?.has(key)) {
+        const error = new Error("fake write failure");
+        (error as { name: string }).name = "UnknownError";
         request.fail(error);
         this.tx.fail(error);
         return;
@@ -180,7 +189,7 @@ function expectCode(code: string): (error: unknown) => true {
 
 /* ------------------------------------------------------------------ cases */
 
-test("1/12 async IDB save/load round trip and overwrite", async () => {
+test("1/16 async IDB save/load round trip and overwrite", async () => {
   const { storage, shape } = makeStorage();
   const first = snapshotAt(100);
   await saveSnapshotAsync(first, storage);
@@ -192,12 +201,12 @@ test("1/12 async IDB save/load round trip and overwrite", async () => {
   assert.equal(shape.rows.size, 1, "one canonical snapshot record");
 });
 
-test("2/12 absent async record is null, not a fabricated snapshot", async () => {
+test("2/16 absent async record is null, not a fabricated snapshot", async () => {
   const { storage } = makeStorage();
   assert.equal(await loadSnapshotAsync(storage), null);
 });
 
-test("3/12 write-time LRU eviction is observable through the snapshot storage", async () => {
+test("3/16 write-time LRU eviction is observable through the snapshot storage", async () => {
   const { storage } = makeStorage({}, 2);
   for (const key of ["a", "b", "c", "d"]) await storage.setItem(key, key);
   const report = storage.lastEviction();
@@ -208,7 +217,7 @@ test("3/12 write-time LRU eviction is observable through the snapshot storage", 
   assert.equal(await storage.getItem("d"), "d");
 });
 
-test("4/12 quota rejection keeps the previous snapshot and propagates IDB_QUOTA_EXCEEDED", async () => {
+test("4/16 quota rejection keeps the previous snapshot and propagates IDB_QUOTA_EXCEEDED", async () => {
   const { storage, shape } = makeStorage();
   const vault = createVaultSnapshotStorage({
     storage,
@@ -246,7 +255,7 @@ test("4/12 quota rejection keeps the previous snapshot and propagates IDB_QUOTA_
   assert.equal(logs.join(" ").includes(MARKER), false, "no plaintext in logs");
 });
 
-test("5/12 locked vault rejects reads and writes before touching storage", async () => {
+test("5/16 locked vault rejects reads and writes before touching storage", async () => {
   const { storage, shape } = makeStorage();
   const vault = createVaultSnapshotStorage({ storage });
   assert.equal(vault.locked, true);
@@ -255,7 +264,7 @@ test("5/12 locked vault rejects reads and writes before touching storage", async
   assert.equal(shape.rows.size, 0);
 });
 
-test("6/12 missing vault key rejects instead of returning a fallback snapshot", async () => {
+test("6/16 missing vault key rejects instead of returning a fallback snapshot", async () => {
   const { storage } = makeStorage();
   const writer = createVaultSnapshotStorage({ storage, passphrase: "p1", iterations: 2000 });
   await saveSnapshotAsync(snapshotAt(600), writer);
@@ -263,7 +272,7 @@ test("6/12 missing vault key rejects instead of returning a fallback snapshot", 
   await assert.rejects(() => loadSnapshotAsync(other), expectCode("SNAPSHOT_KEY_MISSING"));
 });
 
-test("7/12 wrong passphrase rejects decryption with a secret-free error", async () => {
+test("7/16 wrong passphrase rejects decryption with a secret-free error", async () => {
   const { storage } = makeStorage();
   const writer = createVaultSnapshotStorage({ storage, passphrase: "right-passphrase", iterations: 2000 });
   await saveSnapshotAsync(snapshotAt(700), writer);
@@ -279,7 +288,7 @@ test("7/12 wrong passphrase rejects decryption with a secret-free error", async 
   );
 });
 
-test("8/12 tampered ciphertext rejects decryption instead of yielding null", async () => {
+test("8/16 tampered ciphertext rejects decryption instead of yielding null", async () => {
   const { storage, shape } = makeStorage();
   const vault = createVaultSnapshotStorage({ storage, passphrase: "p2", iterations: 2000 });
   await saveSnapshotAsync(snapshotAt(800), vault);
@@ -293,7 +302,7 @@ test("8/12 tampered ciphertext rejects decryption instead of yielding null", asy
   await assert.rejects(() => loadSnapshotAsync(vault), expectCode("SNAPSHOT_DECRYPT_FAILED"));
 });
 
-test("9/12 invalid snapshot and corrupt async reads fail closed", async () => {
+test("9/16 invalid snapshot and corrupt async reads fail closed", async () => {
   const { storage } = makeStorage();
   await assert.rejects(
     () => saveSnapshotAsync({ ...snapshotAt(900), boundary: "server" } as never, storage),
@@ -305,7 +314,7 @@ test("9/12 invalid snapshot and corrupt async reads fail closed", async () => {
   await assert.rejects(() => loadSnapshotAsync(storage), expectCode("SNAPSHOT_INVALID_DATA"));
 });
 
-test("10/12 synchronous SnapshotStorage callers keep their original behaviour", () => {
+test("10/16 synchronous SnapshotStorage callers keep their original behaviour", () => {
   const values = new Map<string, string>();
   const syncStorage = {
     getItem: (key: string) => values.get(key) ?? null,
@@ -322,7 +331,7 @@ test("10/12 synchronous SnapshotStorage callers keep their original behaviour", 
   assert.throws(() => loadSnapshot(), /localStorage unavailable/);
 });
 
-test("11/12 IDB unavailability/open failure is not converted to an empty snapshot", async () => {
+test("11/16 IDB unavailability/open failure is not converted to an empty snapshot", async () => {
   const missing = createIdbSnapshotStorage({ factory: null, storage: null });
   await assert.rejects(
     () => saveSnapshotAsync(snapshotAt(1100), missing),
@@ -336,7 +345,7 @@ test("11/12 IDB unavailability/open failure is not converted to an empty snapsho
   );
 });
 
-test("12/12 vault-backed writes never place plaintext in the IDB records", async () => {
+test("12/16 vault-backed writes never place plaintext in the IDB records", async () => {
   const { storage, shape } = makeStorage();
   const vault = createVaultSnapshotStorage({ storage, passphrase: "p3", iterations: 2000 });
   await saveSnapshotAsync(snapshotAt(1200), vault);
@@ -351,4 +360,90 @@ test("12/12 vault-backed writes never place plaintext in the IDB records", async
   assert.equal(envelope.kdf, "PBKDF2-HMAC-SHA256");
   assert.ok(envelope.ciphertext.length > 0);
   assert.equal(typeof (storage as AsyncSnapshotStorage).getItem, "function");
+});
+
+test("13/16 base async write failure is visible and keeps the previous snapshot", async () => {
+  const { storage, shape } = makeStorage();
+  const first = snapshotAt(1300);
+  await saveSnapshotAsync(first, storage);
+  const storedBefore = shape.rows.get(SNAPSHOT_STORAGE_KEY)?.value;
+  const evictionBefore = storage.lastEviction();
+
+  shape.faultPutKeys = new Set([SNAPSHOT_STORAGE_KEY]);
+  await assert.rejects(
+    () => saveSnapshotAsync(snapshotAt(1400), storage),
+    (error: unknown) => {
+      assert.ok(error instanceof IdbAdapterError);
+      assert.equal(error.code, "IDB_WRITE_FAILED");
+      assert.equal(error.message.includes(MARKER), false, "write error must not leak plaintext");
+      return true;
+    },
+  );
+  shape.faultPutKeys = new Set();
+
+  assert.equal(shape.rows.get(SNAPSHOT_STORAGE_KEY)?.value, storedBefore);
+  assert.deepEqual(storage.lastEviction(), evictionBefore, "failed write did not pretend to evict/succeed");
+  assert.equal((await loadSnapshotAsync(storage))?.capturedAt, 1300);
+});
+
+test("14/16 arbitrary storage write failure is thrown to the caller, never swallowed", async () => {
+  const values = new Map<string, string>();
+  const old = snapshotAt(1450);
+  values.set(SNAPSHOT_STORAGE_KEY, JSON.stringify(old));
+  const storage: AsyncSnapshotStorage = {
+    async getItem(key) {
+      return values.get(key) ?? null;
+    },
+    async setItem(key, value) {
+      if (key === SNAPSHOT_STORAGE_KEY) throw new Error("disk full");
+      values.set(key, value);
+    },
+  };
+
+  await assert.rejects(() => saveSnapshotAsync(snapshotAt(1500), storage), /disk full/);
+  assert.equal(values.get(SNAPSHOT_STORAGE_KEY), JSON.stringify(old), "old record untouched");
+  assert.equal((await loadSnapshotAsync(storage))?.capturedAt, 1450);
+});
+
+test("15/16 vault overwrite write failure is visible and leaves the old ciphertext", async () => {
+  const { storage, shape } = makeStorage();
+  const vault = createVaultSnapshotStorage({ storage, passphrase: "p4", iterations: 2000 });
+  await saveSnapshotAsync(snapshotAt(1600), vault);
+  const entryKey = entryStorageKey(SNAPSHOT_STORAGE_KEY);
+  const ciphertextBefore = shape.rows.get(entryKey)?.value;
+
+  shape.faultPutKeys = new Set([entryKey]);
+  await assert.rejects(
+    () => saveSnapshotAsync(snapshotAt(1700), vault),
+    (error: unknown) => error instanceof IdbAdapterError && error.code === "IDB_WRITE_FAILED",
+  );
+  shape.faultPutKeys = new Set();
+
+  assert.equal(shape.rows.get(entryKey)?.value, ciphertextBefore);
+  assert.equal((await loadSnapshotAsync(vault))?.capturedAt, 1600);
+});
+
+test("16/16 vault new-key index write failure is visible and rolls back the orphan entry", async () => {
+  const { storage, shape } = makeStorage();
+  const vault = createVaultSnapshotStorage({ storage, passphrase: "p5", iterations: 2000 });
+  await saveSnapshotAsync(snapshotAt(1800), vault);
+  const other = createVaultSnapshotStorage({ storage, passphrase: "p5", iterations: 2000, key: "oa.test.newkey" });
+  const otherEntry = entryStorageKey("oa.test.newkey");
+
+  shape.faultPutKeys = new Set([INDEX_STORAGE_KEY]);
+  await assert.rejects(
+    () => saveSnapshotAsync(snapshotAt(1900), other),
+    (error: unknown) => {
+      assert.ok(error instanceof SnapshotStorageError);
+      assert.equal(error.code, "SNAPSHOT_STORAGE_FAILURE");
+      assert.equal(error.message.includes(MARKER), false);
+      return true;
+    },
+  );
+  shape.faultPutKeys = new Set();
+
+  assert.equal(shape.rows.has(otherEntry), false, "orphan entry removed by vault rollback");
+  const index = JSON.parse(shape.rows.get(INDEX_STORAGE_KEY)!.value as string) as { keys: string[] };
+  assert.deepEqual(index.keys, [SNAPSHOT_STORAGE_KEY], "index did not advance to the failed key");
+  assert.equal((await loadSnapshotAsync(vault))?.capturedAt, 1800);
 });
