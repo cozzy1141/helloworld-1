@@ -1360,6 +1360,10 @@ class RotationController:
         #: 本身**，不看 mtime：primary 迁移 done 之后每个 tick 都会重写映射文件
         #: （重新套用 to_port），看 mtime 会变成每 tick 都跑一遍对账。
         self._port_reconcile_signature: tuple[tuple[str, str, int], ...] | None = None
+        #: 上次对账时的预留端口集。rotation.json 改了 ``reserved_ports`` 也要
+        #: 立即复核：刚被预留的端口上可能正躺着一个自动映射，等固定间隔（300s）
+        #: 才改派等于让 relay 白绑几分钟。
+        self._port_reconcile_reserved: tuple[int, ...] | None = None
         #: 最近一次对账结果（随状态文件回显，便于排障）。
         self._port_reconcile: dict[str, Any] = {}
         self._health_timeout_s = max(0.1, float(health_timeout_s))
@@ -1670,11 +1674,16 @@ class RotationController:
             out.append((str(slug), str(entry.get("backend") or ""), port))
         return tuple(sorted(out))
 
+    def _reserved_ports_snapshot(self) -> tuple[int, ...]:
+        return tuple(sorted({int(p) for p in self.config.reserved_ports}))
+
     def _port_reconcile_due(self, now: float) -> bool:
-        """是否该跑端口对账：首次/端口分配变化立即跑，否则按固定间隔。"""
+        """是否该跑端口对账：首次/端口分配变化/预留集变化立即跑，否则按间隔。"""
         if self._port_reconcile_at <= 0.0:
             return True
         if self._port_reconcile_signature != self._mapping_signature():
+            return True
+        if self._port_reconcile_reserved != self._reserved_ports_snapshot():
             return True
         return (float(now) - self._port_reconcile_at) >= self._port_reconcile_interval_s
 
@@ -1761,6 +1770,7 @@ class RotationController:
             )
         self._port_reconcile_at = float(now)
         self._port_reconcile_signature = self._mapping_signature()
+        self._port_reconcile_reserved = self._reserved_ports_snapshot()
         self._port_reconcile = {
             "at": float(now),
             "relay_status": "known" if relay_states is not None else "unknown",

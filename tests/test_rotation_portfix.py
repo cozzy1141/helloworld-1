@@ -579,6 +579,28 @@ class ControllerReconcileTest(ControllerFixture):
         ctl.tick(NOW + 15)
         self.assertEqual(self.state()["port_reconcile"]["at"], NOW + 15)
 
+    def test_reserved_ports_change_forces_immediate_reconcile(self):
+        # rotation.json 新加 reserved_ports，正好盖住一个自动映射端口。
+        # 不能等 300s 固定间隔：绑定着被预留端口的 relay 应立刻改派。
+        self.write_mapping(
+            {"cozzy1178": {"backend": "colab-f", "port": 19010, "source": "auto",
+                           "assigned_at": 0.0}}
+        )
+        self.write_relay_status([])
+        ctl = self.controller(FakeLeaseManager(), probe=lambda p: True, slugs=SLUGS)
+        ctl.tick(NOW)
+        self.assertEqual(self.state()["port_reconcile"]["at"], NOW)
+        self.assertEqual(self.mapping()["accounts"]["cozzy1178"]["port"], 19010)
+        # 预留集变化 → 下一 tick 立即复核并改派，不等固定间隔。
+        self.write_config(reserved=[19010])
+        ctl.tick(NOW + 5)
+        self.assertEqual(self.state()["port_reconcile"]["at"], NOW + 5)
+        entry = self.mapping()["accounts"]["cozzy1178"]
+        self.assertEqual(entry["reassigned_from"], 19010)
+        self.assertEqual(entry["reassigned_reason"], "reserved")
+        self.assertNotEqual(entry["port"], 19010)
+        self.assertEqual(self.state()["reserved_ports"], [19010])
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
