@@ -132,3 +132,67 @@
 - **新 relay（colab 组 RequireLease）+ 旧执行端**：旧执行端不带 lease → 被拒。因此上线顺序必须是**先部署执行端（colab 镜像/二进制，携带 lease），再滚动 relay**；否则 colab 组会在 relay 先升级时短暂拒绝注册。
 - 逃生口：relay 进程设 `BRIDGE_RELAY_LEASE_GRACE=1` 可临时放过"无活跃租约"的注册（仍记日志），用于执行端尚未就绪的过渡窗口；确认执行端全量带 lease 后应关闭。
 - agent 组不受 RequireLease 影响，仅有 WARN 告警，无兼容风险。
+
+---
+
+## 3. colab 容器 .ssh 挂载核实（`~/colab/docker-compose.yml`，非 git）
+
+**核实方法**：读控制面宿主 `~/colab/docker-compose.yml`（第 16 行 `/home/collin/.ssh:/home/colab/.ssh`），并在整个 colab-lab harness 中 grep `/home/colab`、`/home/hatch`、`.ssh`、`ssh` 的引用。
+
+**核实结论：colab 容器运行期不使用 `/home/collin/.ssh`（容器内 `/home/colab/.ssh`），应整行删除（不改成 ro 无意义）。**
+- 执行端注册走 `bridge serve -connect` 的 WSS 反向连接，不依赖 ssh：`harness/executor_lease.py:402` 明确注释"不再 ssh 到执行端：那台机器已下线"。
+- harness 全部在 `$HOME`（控制面 collin）下运行；grep 无任何 `/home/colab/.ssh` 引用。
+- 唯一 ssh 使用方 `harness/colab_412_watch.py` 用的是 `/home/hatch/.ssh`（另一套 HOME，与控制面 `~/.ssh` 无关，且是 host 侧工具向外 ssh），不属于被删除的挂载。
+
+**宿主改动**：删除 `~/colab/docker-compose.yml` 第 16 行 `/home/collin/.ssh:/home/colab/.ssh`。
+**生效方式**：colab 容器需 `docker compose up -d` 触发 recreate 才生效；本轮**不重启**，由监督轮在部署窗口执行（见文末部署清单）。**注意**：该文件在控制面宿主、不在 git，故本仓库不含此改动，仅在此登记。
+
+---
+
+## 6. config-guard 仓库同步（2026-12-02 配置漂移事件）
+
+**背景**：2026-12-02 主代理直接在宿主更新了两个文件——
+- `/usr/local/bin/config-guard`（即 `deploy/watchdog/config-guard.sh` 的部署副本）
+- `/opt/canonical/code.stickland.top`（黄金 nginx 副本）
+
+**改动内容（宿主为准）**：
+- nginx code vhost 的 443 入口由 `listen 443 ssl;` 改为 `listen 127.0.0.1:1443 ssl proxy_protocol;`（443 由 stream 层持有，http 层只能监听 1443 并解 proxy_protocol）。
+- config-guard 的校验串由 `listen 443 ssl` 改为 `listen 127.0.0.1:1443 ssl proxy_protocol`。
+
+**仓库同步要求**：把 `deploy/watchdog/canonical/code.stickland.top` 与 `deploy/watchdog/config-guard.sh` 同步为**与宿主逐字节一致**（含注释）。**http 层严禁 `listen 443 ssl`**（stream 占用 443），canonical 必须保留这条告警注释。
+
+**三方一致性检查方法**（写入文档备查）：
+1. 仓库黄金副本：`bridge/deploy/watchdog/canonical/code.stickland.top`
+2. 宿主黄金副本：`/opt/canonical/code.stickland.top`
+3. 宿主生效配置：`/etc/nginx/sites-available/code.stickland.top`
+- 校验：`cmp -s deploy/watchdog/canonical/code.stickland.top /opt/canonical/code.stickland.top && cmp -s /opt/canonical/code.stickland.top /etc/nginx/sites-available/code.stickland.top`；三者一致才无漂移。config-guard.sh 同理比对仓库版与 `/usr/local/bin/config-guard`。
+- config-guard 运行时逻辑：校验 `/etc/nginx/sites-available/code.stickland.top` 含 `listen 127.0.0.1:1443 ssl proxy_protocol` 与 `/v1/tunnel/register`，缺失则从 `/opt/canonical` 恢复并 `nginx -t` 后 reload。
+
+> **状态**：宿主改动已完成（主代理）；仓库侧逐字节同步待控制面恢复后执行（见文末"阻断"），本项尚未落库。
+
+---
+
+## 部署清单（监督轮 L5R5；本 lane 不部署、不重启）
+
+镜像由 GitHub Actions 从 main 构建，本机不打包。**顺序关键：先执行端后 relay**，避免 relay 先上导致 colab 组在租约校验窗口拒绝注册。
+
+1. **构建**：GH Actions 从 main 构建 bridge（control/relay）镜像 + colab 执行端镜像。
+2. **colab 执行端先上**：拉取重建 colab 容器（新二进制；`BRIDGE_RUNTIME_ID` 已=lease_id，注册自动带 lease）。同一次 recreate 顺带应用宿主 `~/colab/docker-compose.yml` 第 16 行删除（.ssh 挂载）。
+3. **relay 后滚**：重建/滚动 relay 组（`bridge-relay` / 控制面 relay group）。执行端未全量带 lease 的过渡期可临时设 `BRIDGE_RELAY_LEASE_GRACE=1`，确认后移除。
+4. **bridge-control compose 服务 recreate**：`transcript-sync`、`path-mirror` 因 volume 变更必须 `docker compose up -d --force-recreate`（仅 restart 不应用新挂载）。
+5. **data**：备份后写 `~/.config/bridge/backends.json` 的 `allowed_roots.local`（第 4 节目标值），非重启、即时生效。
+6. **config-guard**：部署同步后的 `config-guard.sh` → `/usr/local/bin/config-guard`、`canonical/code.stickland.top` → `/opt/canonical/`，重载 config-guard 定时器。
+
+需要重建的容器：`bridge-relay`（或控制面 relay 组）、`bridge-control` 下的 `transcript-sync`/`path-mirror`、`colab`。顺序：colab 执行端 → relay → control compose 服务。
+
+## 残留风险
+
+- **known_hosts 单文件挂载**：仅当宿主侧以原子替换（rename）方式重写 known_hosts 才换 inode；当前唯一写入方是容器内 ssh/ensure_known_hosts（append），无此风险。
+- **租约 grace 窗口**：`BRIDGE_RELAY_LEASE_GRACE=1` 期间无租约注册被放行（仅记日志），应尽快关闭。
+- **allowed_roots 落盘前 fail-open**：`allowed_roots.local` 写入前本地 cwd 不限制（与改动前一致），写入后即时收紧。
+- **agent 组仅告警**：18880 agent 组本应无执行端，仍仅 token 校验 + WARN；如需硬性拒绝需另行评估。
+- **colab .ssh 挂载**：需 colab 容器 recreate 才移除；未 recreate 前该只读面仍在（但已确认无使用方）。
+
+## 阻断（BLOCKED，待控制面恢复）
+
+- 宿主侧改动（`~/colab/docker-compose.yml` 第 16 行、`/usr/local/bin/config-guard`、`/opt/canonical/code.stickland.top`、`~/.config/bridge/backends.json`）依赖控制面 MCP `codeg-mcp` 的 `workspace_control_bash`。执行期间该 server 反复断连（`MCP server 'codeg-mcp' is not connected`）。恢复后按第 6 节"三方一致性检查方法"逐字节同步并应用。#3 的宿主单行删除与 #6 的仓库同步完成后再合并 main。
