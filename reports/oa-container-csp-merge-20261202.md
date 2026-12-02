@@ -192,7 +192,7 @@ $ git push origin oa-container-csp-merge-20261202:main
    332a79b..644990a  oa-container-csp-merge-20261202 -> main       # 快进，无 force
 ```
 
-推后**双读**复核：
+推后**双读**复核（代码合入点 `644990a`）：
 
 ```
 $ git ls-remote origin refs/heads/main   (×2，两次独立读)
@@ -200,13 +200,24 @@ $ git ls-remote origin refs/heads/main   (×2，两次独立读)
 644990aaf575f57f7a522d71ecfdd3ce93516869    refs/heads/main
 ```
 
+报告收尾提交（本报告 G5/复验清单）随后同法快进 main，再双读复核：
+
+```
+$ git ls-remote origin refs/heads/main refs/heads/oa-container-csp-merge-20261202   (×2)
+9e2fae540de6992e9faddfdb19e5593715b9ede0    refs/heads/main
+9e2fae540de6992e9faddfdb19e5593715b9ede0    refs/heads/oa-container-csp-merge-20261202
+```
+
 | 项 | 值 |
 |---|---|
-| **新 main sha** | `644990aaf575f57f7a522d71ecfdd3ce93516869` |
-| `ls-remote` 复核值 | `644990aaf575f57f7a522d71ecfdd3ce93516869  refs/heads/main`（两次一致） |
+| **新 main sha（合入完成头）** | `9e2fae540de6992e9faddfdb19e5593715b9ede0` |
+| `ls-remote` 复核值 | `9e2fae540de6992e9faddfdb19e5593715b9ede0  refs/heads/main`（两次一致） |
+| 代码合入点（main 首个含修复的 commit） | `644990aaf575f57f7a522d71ecfdd3ce93516869` |
 | 合并提交（可回滚点） | `a61905e701db412d585863a46d306488d9ba765d`（`merge(csp): 合入 oa-container-csp-fix-20261202 @ 4abe255`） |
 | 合并树 | `8b7307e325cad5e80779ef37a426d80ae1ecbf79`（= 预测树，G1） |
-| 工作分支头 | `644990a`（与 main 同值） |
+| 工作分支头 | `9e2fae5`（与 main 同值） |
+
+> sha 口径说明：`644990a → 9e2fae5` 这一步**只动 `reports/` 文档**，`src` 树与 `8b7307e3` 逐字节相同。本报告所在 commit 之后若还有文档收尾提交，也只会推进 main 的 sha、不改 `src` 树；复验一律以 `main` 的 `src` 树 = `8b7307e3` 为锚，`ls-remote` 实测值为准。
 
 ### 回滚命令（禁止强推）
 
@@ -247,6 +258,6 @@ git push origin main                                        # 普通 push，禁 
 
 G1–G5 全绿：预测树/真合并树双证一致（与 1943 T1 逐字节对照，唯一差异为本刀报告脚手架）、运行时改动仅 `src/index.js` CSP/Referrer/badge 三面、A4 与 `ASSET_CSP` 未动、全量 433/432/0/1 零新增失败、真机 `/lab` ready + badge 三态 + 零错误 + Pyodide=2。文件 IO 项按约定记录现状（环境性 BLOCKED），不判本刀 FAIL、不阻塞合入。
 
-新 main：`644990aa`（`ls-remote` 双读一致）。
+新 main：`9e2fae540de6992e9faddfdb19e5593715b9ede0`（`ls-remote` 双读一致；`src` 树 = `8b7307e3`）；代码合入点 `644990aa`。
 
 OA-CONTAINER-CSP-MERGE-DONE
