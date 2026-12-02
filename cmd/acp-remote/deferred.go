@@ -534,10 +534,23 @@ func (r *acpRunner) rebaseAfterSessionStart() uint64 {
 
 // writeUpstream 把一行写给 codeg（绕开 pump 与 turn 重试 writer：
 // 排队期没有远端会话在跑，这些是我们自己生成的应答）。
+//
+// 帧必须是单行合法 JSON：codeg 按 NDJSON 逐行解析，一行里混入换行就会得到
+// -32700 Parse error 且应答永远不被识别。这里做最后一道兜底紧凑化（脏字节
+// 会变成 \n 转义，而不是多行），空帧/坏帧一律不写。
 func (r *acpRunner) writeUpstream(line []byte) {
+	line = bytes.TrimSpace(line)
 	if len(line) == 0 || r.rawOutWriter == nil {
 		return
 	}
+	if !json.Valid(line) {
+		if r.logf != nil {
+			r.logf("DISPATCH-DEFER-FRAME-DROP trace=%s（坏帧不写出，codeg 会回 -32700）bytes=%d",
+				r.cfg.trace, len(line))
+		}
+		return
+	}
+	line = compactJSON(line)
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	_, _ = r.rawOutWriter.Write(append(append([]byte(nil), line...), '\n'))
@@ -575,12 +588,22 @@ func deferSessionLoadSID(line []byte) string {
 }
 
 // jsonRPCResult 拼一条成功应答。
+//
+// id 与 result 在嵌入前必须紧凑化：它们可能是从缓存文件读回的
+// json.RawMessage（loadInitializeProfile 读的就是缩进多行的
+// acp-initialize.json），原样拼接会写出多行帧——codeg 的 NDJSON 逐行解析对
+// 续行报 -32700 Parse error，initialize 应答永远不被识别，最终 60s 超时得到
+// external_id=NULL 的空壳（探针 conv 2255）。
+//
+// 紧凑化失败（非法 JSON）时返回 nil：宁可不发，也不写出坏帧。
+//
+// 顺序固定为「先各自紧凑化 → 再手工拼帧」：紧凑化同时充当合法性校验
+// （json.Compact 对非法 JSON 报错），输出因此恒为单行合法 JSON。
 func jsonRPCResult(id json.RawMessage, result json.RawMessage) []byte {
-	if len(id) == 0 {
-		id = json.RawMessage("null")
-	}
-	if len(result) == 0 {
-		result = json.RawMessage("{}")
+	id = compactRaw(id, json.RawMessage("null"))
+	result = compactRaw(result, json.RawMessage("{}"))
+	if id == nil || result == nil {
+		return nil
 	}
 	out := make([]byte, 0, 64+len(result))
 	out = append(out, `{"jsonrpc":"2.0","id":`...)
@@ -588,6 +611,28 @@ func jsonRPCResult(id json.RawMessage, result json.RawMessage) []byte {
 	out = append(out, `,"result":`...)
 	out = append(out, result...)
 	out = append(out, '}')
+	return out
+}
+
+// compactRaw 把一段 JSON 压成单行；空值用 fallback；非法 JSON 返回 nil。
+func compactRaw(raw json.RawMessage, fallback json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		trimmed = fallback
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, trimmed); err != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+// compactJSON 是 compactRaw 的「失败保持原样」版本，用于 stdout 兜底。
+func compactJSON(b []byte) []byte {
+	out := compactRaw(b, nil)
+	if out == nil {
+		return b
+	}
 	return out
 }
 
@@ -660,6 +705,10 @@ type initializeProfileFile struct {
 }
 
 // loadInitializeProfile 读缓存（缺失/损坏返回 nil）。
+//
+// 返回值一定是紧凑单行 JSON：盘上的缓存可能是历史版本用 MarshalIndent
+// 写的缩进多行格式（控制面现存 acp-initialize.json 即是），而调用方会把它
+// 直接嵌进应答帧。这里做加载侧紧凑化，与保存侧的紧凑写形成双保险。
 func loadInitializeProfile(key string) json.RawMessage {
 	if key == "" {
 		return nil
@@ -672,7 +721,15 @@ func loadInitializeProfile(key string) json.RawMessage {
 	if json.Unmarshal(raw, &f) != nil {
 		return nil
 	}
-	return f.Profiles[key]
+	prof := f.Profiles[key]
+	if len(bytes.TrimSpace(prof)) == 0 {
+		return nil
+	}
+	compact := compactJSON(prof)
+	if !json.Valid(compact) {
+		return nil
+	}
+	return compact
 }
 
 // rememberInitializeProfile 记下真实 adapter 的 initialize 应答（供下次排队期
@@ -713,8 +770,9 @@ func (r *acpRunner) rememberInitializeProfile(line []byte) {
 		f.Profiles = map[string]json.RawMessage{}
 	}
 	f.Version = 1
-	f.Profiles[key] = msg.Result
-	out, err := json.MarshalIndent(f, "", " ")
+	// 紧凑写：缩进多行 JSON 一旦被读回嵌进应答帧就会造成多行帧（本次缺陷）。
+	f.Profiles[key] = compactJSON(msg.Result)
+	out, err := json.Marshal(f)
 	if err != nil {
 		return
 	}
