@@ -1,0 +1,44 @@
+# G1 rebase record (oa-vault-deploy-switch-20261202 -> main)
+source_branch_ref: oa-vault-deploy-switch-20261202 @ 0883441bdecd2ffa21a5eefb7a7bab9439bca04a
+target_main: 861d1280cf66a2ec4c2b096b3b4d0481f31c11ee
+merge_base: 5b3449cff3f48a8215021d4310b795825cf93969
+conflicts: NONE (main advances and branch changes had zero overlapping files)
+rebased_tip: 8a095718b97d668f6fbd95367e6b5bb481ad5f21  tree=51bb6df24e8ba12727e9be7fa9afcf3e4ff5ae6d
+
+## replayed commits (main..rebased)
+8a09571 chore(oa-vault-deploy-switch): record segmented push receipts (branch only, main untouched)
+b203bba docs(oa-vault-deploy-switch): G7 report, per-gate results (DONE)
+8f6211c test(oa-vault-deploy-switch): G3-G6 real-device six-phase, before/after, rollback evidence
+b9a23e6 test(oa-vault-deploy-switch): G1 change gate + G2 dual-tree suite evidence
+50d3097 feat(oa-vault-deploy-switch): default secret source to vault, explicit env fallback
+c8dc102 chore(oa-vault-deploy-switch): skeleton branch self-verify
+
+## S3 wiring faces diff vs main (expect empty = untouched)
+(empty above = untouched)
+
+## src/app/main.tsx + wave3-app.tsx diff vs main (expect empty)
+(empty above = untouched)
+
+## full merge diff vs main
+ .../g-final-push.txt                               |  29 +++++
+ .../g1-change.txt                                  |  49 +++++++++
+ .../g2-suite.txt                                   |  25 +++++
+ .../g3-before-env-unavailable.png                  | Bin 0 -> 74239 bytes
+ .../g3-browser.txt                                 |  59 ++++++++++
+ .../g3-phase1-wrong-pass-locked.png                | Bin 0 -> 65400 bytes
+ .../g3-phase2-unlocked.png                         | Bin 0 -> 72998 bytes
+ .../g3-phase3-no-verifier.png                      | Bin 0 -> 70671 bytes
+ .../g3-phase4-read-failed-relock.png               | Bin 0 -> 73169 bytes
+ .../g3-phase4b-o1-mutual-exclusion.png             | Bin 0 -> 68375 bytes
+ .../g3-phase5-relocked.png                         | Bin 0 -> 70417 bytes
+ .../g3-phase6-idle-900000.png                      | Bin 0 -> 76952 bytes
+ .../g3-rollback-env-unavailable.png                | Bin 0 -> 74458 bytes
+ reports/oa-vault-deploy-switch-20261203.md         | 119 +++++++++++++++++++++
+ src/execution/host-credentials.ts                  |  20 ++--
+ src/execution/vault-session.ts                     |   8 +-
+ src/providers/credential.ts                        |  15 +--
+ src/ui/VaultUnlockPanel.tsx                        |   4 +-
+ tests/composer_model_menu.test.tsx                 |   7 ++
+ tests/oa_secret_resolver_adopt.test.ts             |  28 +++--
+ tests/oa_secret_vault_wiring.test.ts               |   6 +-
+ 21 files changed, 340 insertions(+), 29 deletions(-)

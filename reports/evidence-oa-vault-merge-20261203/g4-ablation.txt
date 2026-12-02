@@ -1,0 +1,17 @@
+# G4 ablation (default source vault->env => RED; revert => GREEN; tree byte-equal)
+
+## RED (host-credentials.ts:91 ?? "vault" -> "env")
+# tests 20
+# pass 18
+# fail 2
+not ok 1 - A0 default source is vault: unset fails closed without storage, explicit env is the rollback
+not ok 20 - W10 invalid secret source fails closed; default is vault, explicit env is the rollback
+
+## REVERT
+worktree_tree == HEAD_tree: 51bb6df24e8ba12727e9be7fa9afcf3e4ff5ae6d
+tracked dirty lines after revert: 0
+
+## GREEN (revert restored)
+# tests 20
+# pass 20
+# fail 0

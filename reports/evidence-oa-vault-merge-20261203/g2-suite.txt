@@ -1,0 +1,20 @@
+# G2 dual-tree suite + tsc
+harness: tests/run_oa_wave3_full_suite.sh (tsc emit -> node --test tests/*.test.js)
+
+## baseline main 861d128
+# tests 496
+# pass 495
+# fail 0
+# skipped 1
+# duration_ms 282800.489316
+tsc -p tsconfig.app.json: rc=0
+
+## merged rebased 8a09571
+# tests 497
+# pass 496
+# fail 0
+# skipped 1
+# duration_ms 234541.84015
+tsc -p tsconfig.app.json: rc=0
+tsc -p tsconfig.json    : rc=0
+not ok lines: 0 (both trees)
