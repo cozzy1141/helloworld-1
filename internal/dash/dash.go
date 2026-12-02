@@ -93,6 +93,24 @@ type Backend struct {
 	CPU        int     `json:"cpu,omitempty"`
 	MemTotalMB int64   `json:"mem_total_mb,omitempty"`
 	MemAvailMB int64   `json:"mem_avail_mb,omitempty"`
+
+	// —— 探活语义（ROOTFIX-DASHFIX）——
+	// State 是机器可读的探活/监听状态：online/starting/unmounted/recycled/
+	// draining/degraded/timeout/refused/unreachable/http/decode/bind_failed/no_port。
+	// StateText 是给用户看的一句话；前端卡片主文案只展示它，
+	// Err/ProbeErr 里的原始错误只留在详情/日志（裸 "http 503: empty body"
+	// 曾被用户读成前端故障）。
+	State     string `json:"state,omitempty"`
+	StateText string `json:"state_text,omitempty"`
+	// ProbeErr 是最近一次探活的原始错误（排障用）。
+	ProbeErr string `json:"probe_err,omitempty"`
+	// ProfileAgeS/ProfileStale 表示当前画像来自上一次成功探测：
+	// 探活失败时保留数值并标注年龄，而不是整卡只剩错误。
+	ProfileAgeS  int64 `json:"profile_age_s,omitempty"`
+	ProfileStale bool  `json:"profile_stale,omitempty"`
+	// RelayReject 是 relay 回报的最近一次 REGISTER 被拒原因（该后端）。
+	RelayReject   string `json:"relay_reject,omitempty"`
+	RelayRejectAt int64  `json:"relay_reject_at,omitempty"`
 }
 
 // Viewer 是当前访问者的身份信息，下发到前端做权限控制。
@@ -264,6 +282,13 @@ type Collector struct {
 	// 磁盘版本（backends/sched），避免每次 GET 都无条件 Reload 健康缓存。
 	syncMu sync.Mutex
 	stamps map[string]fileStamp
+
+	// profiles 缓存每个执行端最近一次成功的 Health（含时间）。动态卡片
+	// 探活失败时用它保鲜画像——数值继续展示、标注“画像为 Ns 前”。
+	// 与 hist 的分工：hist/ring 是给传统卡片的趋势采样（SysInfo，落盘），
+	// 这里只留一份内存快照，不落盘、不进曲线，避免两套历史互相打架。
+	profMu   sync.Mutex
+	profiles map[string]profileSample
 }
 
 // principalFrom 从请求上下文取认证主体。
@@ -284,12 +309,13 @@ func New(rt *router.Router, cfg Config) *Collector {
 		cfg.ProcsLimit = 12
 	}
 	c := &Collector{
-		rt:     rt,
-		cfg:    cfg,
-		hist:   newHistoryStore(cfg.StatePath),
-		ring:   map[string][]Sample{},
-		snap:   Snapshot{TS: time.Now().Unix()},
-		stamps: map[string]fileStamp{},
+		rt:       rt,
+		cfg:      cfg,
+		hist:     newHistoryStore(cfg.StatePath),
+		ring:     map[string][]Sample{},
+		snap:     Snapshot{TS: time.Now().Unix()},
+		stamps:   map[string]fileStamp{},
+		profiles: map[string]profileSample{},
 	}
 	// 起始指纹：构造时的 Router 刚从同一份文件加载，不必再 Reload 一次。
 	for _, kind := range []string{"backends", "sched"} {
@@ -356,6 +382,7 @@ func (c *Collector) Snapshot() Snapshot {
 		for i := range r.Groups {
 			r.Groups[i].Members = append([]string{}, r.Groups[i].Members...)
 			r.Groups[i].Backends = append([]string{}, r.Groups[i].Backends...)
+			r.Groups[i].BackendStates = append([]RelayBackendState{}, r.Groups[i].BackendStates...)
 		}
 		out.Relay = &r
 	}
@@ -425,7 +452,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	relayState := c.collectRelay()
 	execs := loadExecutorsReadOnly(c.cfg.ExecutorsPath)
 	proxy := loadProxyStatusReadOnly(c.cfg.ProxyStatusPath)
-	colabCards, colabNames := c.collectColabCards(ctx, schedState, proxy)
+	colabCards, colabNames := c.collectColabCards(ctx, schedState, proxy, relayState)
 	serverCards, serverNames := c.collectServerCards(ctx, relayState, execs, colabNames)
 	colabExecs := map[string]bool{}
 	for name, e := range execs {

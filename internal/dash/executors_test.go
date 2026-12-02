@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/relayctl"
 	"github.com/stickland1101/bridge/internal/sched"
@@ -650,5 +652,209 @@ func TestSnapshotDeepCopiesDynamicCards(t *testing.T) {
 	}
 	if _, err := json.Marshal(s2); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// newEmpty503Server 模拟 relay 后端空载：最小 503、无 body。
+func newEmpty503Server(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// newSwitchableHealthServer 返回一个可切换“健康 / 空载 503”的执行端，
+// 用于验证探活失败后画像保鲜。
+func newSwitchableHealthServer(t *testing.T, load float64, sessions int64, maxSessions int) (*httptest.Server, *atomic.Bool) {
+	t.Helper()
+	var up atomic.Bool
+	up.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		if !up.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"ok":true,"active":1,"max_jobs":4,"sessions":%d,"max_sessions":%d,`+
+			`"load1":%g,"cpu":2,"mem_total_mb":1024,"mem_avail_mb":700}`, sessions, maxSessions, load)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &up
+}
+
+// TestColabProbeFailureStates 覆盖三类状态文案：starting → 启动中；
+// active 但 503 → 未挂载（补位中）；draining/degraded → 对应说明。
+// 卡片不能再把裸 503 当主文案。
+func TestColabProbeFailureStates(t *testing.T) {
+	now := time.Now().Unix()
+	down := newEmpty503Server(t)
+	leaseJSON := fmt.Sprintf(`{"version":1,"leases":[
+		{"backend":"colab-a","account":"primary","id":"l-a","status":"active","role":"active","expires_at":%d},
+		{"backend":"colab-b","account":"cozzy1141","id":"l-b","status":"starting","role":"warm","expires_at":%d},
+		{"backend":"colab-c","account":"cozzy1147","id":"l-c","status":"active","role":"active","draining":true,"expires_at":%d},
+		{"backend":"colab-d","account":"cozzy1149","id":"l-d","status":"degraded","role":"active","degraded":true,"expires_at":%d}]}`,
+		now+600, now+600, now+600, now+600)
+	fx := newColabFixture(t, leaseJSON, `{"version":1,"backends":{}}`, `{"version":1,"backends":{}}`,
+		map[string]string{"colab-a": down.URL, "colab-b": down.URL, "colab-c": down.URL, "colab-d": down.URL})
+	c := New(loadRouter(t, ""), fx.cfg)
+	snap := c.Refresh(context.Background())
+	by := cardsByName(snap)
+
+	cases := []struct {
+		name     string
+		state    string
+		wantText string
+	}{
+		{"colab-a", "unmounted", "执行端未挂载（补位中）"},
+		{"colab-b", "starting", "执行端启动中"},
+		{"colab-c", "draining", "排空中"},
+		{"colab-d", "degraded", "降级"},
+	}
+	for _, tc := range cases {
+		b, ok := by[tc.name]
+		if !ok {
+			t.Fatalf("%s 卡片缺失", tc.name)
+		}
+		if b.OK {
+			t.Fatalf("%s 探活应失败：%+v", tc.name, b)
+		}
+		if b.State != tc.state {
+			t.Fatalf("%s State = %q，期望 %q（%+v）", tc.name, b.State, tc.state, b)
+		}
+		if !strings.Contains(b.StateText, tc.wantText) {
+			t.Fatalf("%s StateText = %q，期望包含 %q", tc.name, b.StateText, tc.wantText)
+		}
+		if strings.Contains(b.StateText, "http 503") || strings.Contains(b.StateText, "empty body") {
+			t.Fatalf("%s 主文案不应暴露裸 503：%q", tc.name, b.StateText)
+		}
+		if b.ProfileStale || b.ProfileAgeS != 0 {
+			t.Fatalf("%s 没有历史成功画像时不应标保鲜：%+v", tc.name, b)
+		}
+	}
+	// 原始错误仍保留在详情字段（可读文案来自 client 的映射）。
+	a := by["colab-a"]
+	if !strings.Contains(a.Err, "relay 503") && !strings.Contains(a.Err, "503") {
+		t.Fatalf("详情字段应保留状态码信息：%q", a.Err)
+	}
+	if a.ProbeErr == "" {
+		t.Fatalf("ProbeErr 应保留原始探活错误：%+v", a)
+	}
+}
+
+// TestColabProfileFreshnessKeepsLastProfile：探活失败时保留上次成功画像
+// 并标注数据年龄，而不是整卡只剩错误。
+func TestColabProfileFreshnessKeepsLastProfile(t *testing.T) {
+	now := time.Now().Unix()
+	srv, up := newSwitchableHealthServer(t, 2.5, 3, 8)
+	leaseJSON := fmt.Sprintf(`{"version":1,"leases":[
+		{"backend":"colab-a","account":"primary","id":"l-a","status":"active","role":"active","expires_at":%d}]}`,
+		now+600)
+	fx := newColabFixture(t, leaseJSON, `{"version":1,"backends":{}}`, `{"version":1,"backends":{}}`,
+		map[string]string{"colab-a": srv.URL})
+	c := New(loadRouter(t, ""), fx.cfg)
+
+	first := cardsByName(c.Refresh(context.Background()))["colab-a"]
+	if !first.OK || first.Sessions != 3 || first.Load1 != 2.5 || first.MaxSessions != 8 {
+		t.Fatalf("首轮健康画像不对：%+v", first)
+	}
+
+	// 后端变空载：第二轮探活失败，但画像应沿用首轮数值。
+	up.Store(false)
+	b := cardsByName(c.Refresh(context.Background()))["colab-a"]
+	if b.OK {
+		t.Fatalf("第二轮探活应失败：%+v", b)
+	}
+	if b.State != "unmounted" {
+		t.Fatalf("State = %q，期望 unmounted（%+v）", b.State, b)
+	}
+	if !b.ProfileStale {
+		t.Fatalf("应标记画像来自缓存：%+v", b)
+	}
+	if b.ProfileAgeS < 0 || b.ProfileAgeS > 60 {
+		t.Fatalf("画像年龄不合理：%d", b.ProfileAgeS)
+	}
+	if b.Sessions != 3 || b.Load1 != 2.5 || b.MaxSessions != 8 ||
+		b.MemTotalMB != 1024 || b.MemAvailMB != 700 || b.Active != 1 {
+		t.Fatalf("探活失败后应保留上次成功画像：%+v", b)
+	}
+	if !strings.Contains(b.StateText, "未挂载") {
+		t.Fatalf("失败文案应说明未挂载：%q", b.StateText)
+	}
+}
+
+// TestProbeFailureWordingTimeoutRefused：超时与连接拒绝要和 503 区分措辞。
+func TestProbeFailureWordingTimeoutRefused(t *testing.T) {
+	c := New(loadRouter(t, ""), Config{History: 5})
+	cases := []struct {
+		name      string
+		h         client.Health
+		wantState string
+		wantText  string
+	}{
+		{"timeout", client.Health{Failure: client.FailTimeout, ErrText: "context deadline exceeded"}, "timeout", "探活超时"},
+		{"refused", client.Health{Failure: client.FailRefused, ErrText: "connect: connection refused"}, "refused", "连接被拒"},
+		{"http503", client.Health{Failure: client.FailHTTP, StatusCode: http.StatusServiceUnavailable, ErrText: "relay 503（后端空载）"}, "unmounted", "未挂载"},
+		{"http502", client.Health{Failure: client.FailHTTP, StatusCode: http.StatusBadGateway, ErrText: "http 502: bad gateway"}, "http", "HTTP 502"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			card := Backend{Name: "x", Kind: "colab", Status: "active", RoleBadge: "active"}
+			c.applyHealth(&card, tc.h)
+			if card.State != tc.wantState {
+				t.Fatalf("State = %q，期望 %q", card.State, tc.wantState)
+			}
+			if !strings.Contains(card.StateText, tc.wantText) {
+				t.Fatalf("StateText = %q，期望包含 %q", card.StateText, tc.wantText)
+			}
+		})
+	}
+}
+
+// TestColabCardRelayBindError：relay 状态里的绑端口失败要变成明确文案，
+// REGISTER 被拒原因也要透出到卡片。
+func TestColabCardRelayBindError(t *testing.T) {
+	now := time.Now().Unix()
+	down := newEmpty503Server(t)
+	leaseJSON := fmt.Sprintf(`{"version":1,"leases":[
+		{"backend":"colab-a","account":"primary","id":"l-a","status":"active","role":"active","expires_at":%d}]}`,
+		now+600)
+	fx := newColabFixture(t, leaseJSON, `{"version":1,"backends":{}}`, `{"version":1,"backends":{}}`,
+		map[string]string{"colab-a": down.URL})
+	status := filepath.Join(filepath.Dir(fx.leaseAt), "relay-status.json")
+	if err := relayctl.WriteStatus(status, &relayctl.StatusFile{
+		Updated: now,
+		Groups: []relayctl.GroupStatus{{
+			ID: "18881", Listen: "127.0.0.1:18881", Enabled: true,
+			Members: []string{"colab-a"}, Updated: now,
+			BackendStates: []relayctl.BackendStatus{{
+				Name: "colab-a", Addr: "127.0.0.1:19010", Listen: false,
+				Error:    "listen tcp 127.0.0.1:19010: bind: address already in use",
+				FailedAt: now,
+				Reject:   "验签失败: bad signature", RejectAt: now,
+			}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fx.cfg.RelayStatusPath = status
+	c := New(loadRouter(t, ""), fx.cfg)
+	b := cardsByName(c.Refresh(context.Background()))["colab-a"]
+	if b.State != "bind_failed" {
+		t.Fatalf("State = %q，期望 bind_failed（%+v）", b.State, b)
+	}
+	if !strings.Contains(b.StateText, "端口被占用，relay 无法监听") {
+		t.Fatalf("绑定失败文案不对：%q", b.StateText)
+	}
+	if !strings.Contains(b.StateText, "19010") {
+		t.Fatalf("文案应带端口：%q", b.StateText)
+	}
+	if b.RelayReject == "" || !strings.Contains(b.StateText, "REGISTER 被拒") {
+		t.Fatalf("REGISTER 被拒原因应透出：%+v", b)
 	}
 }

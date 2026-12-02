@@ -14,6 +14,17 @@ import (
 	"github.com/stickland1101/bridge/internal/relayctl"
 )
 
+// RelayBackendState 是 relay 回报的单个后端端口状态（监听失败/最近被拒原因）。
+type RelayBackendState struct {
+	Name     string `json:"name"`
+	Addr     string `json:"addr,omitempty"`
+	Listen   bool   `json:"listen"`
+	Error    string `json:"error,omitempty"`
+	FailedAt int64  `json:"failed_at,omitempty"`
+	Reject   string `json:"reject,omitempty"`
+	RejectAt int64  `json:"reject_at,omitempty"`
+}
+
 // RelayGroup 是面板上的一个 relay 域。
 type RelayGroup struct {
 	ID       string   `json:"id"` // 当前用 register 端口字符串，如 "18881"
@@ -28,6 +39,12 @@ type RelayGroup struct {
 	Reason   string   `json:"reason,omitempty"`
 	Error    string   `json:"error,omitempty"`
 	Updated  int64    `json:"updated,omitempty"`
+	// BackendStates 是后端端口级状态；Reject/RejectName/RejectAt 是 group 级
+	// 最近一次 REGISTER 被拒记录（握手期失败时没有后端名）。
+	BackendStates []RelayBackendState `json:"backend_states,omitempty"`
+	Reject        string              `json:"reject,omitempty"`
+	RejectName    string              `json:"reject_name,omitempty"`
+	RejectAt      int64               `json:"reject_at,omitempty"`
 }
 
 // RelayState 是 /api/state 与 /api/relay/groups 的下发结构。
@@ -89,17 +106,29 @@ func (c *Collector) collectRelay() *RelayState {
 	groups := map[string]RelayGroup{}
 	for _, g := range status.Groups {
 		groups[g.ID] = RelayGroup{
-			ID:       g.ID,
-			Listen:   g.Listen,
-			Desired:  true,
-			Enabled:  g.Enabled,
-			Stale:    staleAll,
-			Agents:   g.Agents,
-			Members:  append([]string(nil), g.Members...),
-			Backends: append([]string(nil), g.Backends...),
-			Error:    g.Error,
-			Updated:  g.Updated,
+			ID:         g.ID,
+			Listen:     g.Listen,
+			Desired:    true,
+			Enabled:    g.Enabled,
+			Stale:      staleAll,
+			Agents:     g.Agents,
+			Members:    append([]string(nil), g.Members...),
+			Backends:   append([]string(nil), g.Backends...),
+			Error:      g.Error,
+			Updated:    g.Updated,
+			Reject:     g.Reject,
+			RejectName: g.RejectName,
+			RejectAt:   g.RejectAt,
 		}
+		rg := groups[g.ID]
+		for _, bs := range g.BackendStates {
+			rg.BackendStates = append(rg.BackendStates, RelayBackendState{
+				Name: bs.Name, Addr: bs.Addr, Listen: bs.Listen,
+				Error: bs.Error, FailedAt: bs.FailedAt,
+				Reject: bs.Reject, RejectAt: bs.RejectAt,
+			})
+		}
+		groups[g.ID] = rg
 	}
 	for _, id := range ctl.IDs() {
 		g, ok := groups[id]

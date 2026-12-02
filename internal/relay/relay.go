@@ -79,6 +79,36 @@ const listenRetryBackoff = 30 * time.Second
 type listenFailure struct {
 	addr string
 	at   time.Time
+	err  string
+}
+
+// rejectInfo 是最近一次 REGISTER 被拒的记录。name 为空表示握手阶段就失败、
+// 还没解析出后端名（停用、upgrade/首帧失败等）。
+type rejectInfo struct {
+	reason string
+	at     time.Time
+}
+
+// BackendStatus 是单个后端的监听/注册状态快照，供 relay-status.json 透出。
+//
+// 为什么需要它：绑端口失败（address in use）过去只写日志，面板只能看到
+// "连不上"，分不清“端口被别的进程占着”和“没有执行端挂载”。这里把
+// 监听是否成功、失败原因/时间、最近一次注册被拒原因一起交出去。
+type BackendStatus struct {
+	Name     string `json:"name"`
+	Addr     string `json:"addr,omitempty"`
+	Listen   bool   `json:"listen"`
+	Error    string `json:"error,omitempty"`     // 监听失败原因（如 address already in use）
+	FailedAt int64  `json:"failed_at,omitempty"` // 最近一次监听失败时间（unix 秒）
+	Reject   string `json:"reject,omitempty"`    // 最近一次 REGISTER 被拒原因
+	RejectAt int64  `json:"reject_at,omitempty"`
+}
+
+// Reject 是最近一次 REGISTER 被拒的外部视图。
+type Reject struct {
+	Name   string
+	Reason string
+	At     time.Time
 }
 
 // Server 持有已注册的执行端并负责转发。
@@ -89,10 +119,11 @@ type Server struct {
 	replay   *auth.ReplayCache
 	upgrader websocket.Upgrader
 
-	mu     sync.RWMutex
-	agents map[string]*agent
-	dead   map[string]DeadInfo    // 异常断开、尚未重新注册的执行端（ROOTFIX-L2）
-	slots  map[string]chan struct{} // 每后端的连接配额
+	mu      sync.RWMutex
+	agents  map[string]*agent
+	dead    map[string]DeadInfo      // 异常断开、尚未重新注册的执行端（ROOTFIX-L2）
+	slots   map[string]chan struct{} // 每后端的连接配额
+	rejects map[string]rejectInfo    // 后端名 -> 最近一次 REGISTER 被拒原因（"" = 握手期）
 
 	// 动态后端：specMu 保护 specs/listeners，不与上面的 agents 锁混用，
 	// 避免「关监听」时阻塞注册/转发。
@@ -215,6 +246,13 @@ func (s *Server) SyncBackends() (added, removed []string) {
 		s.detachBackend(name)
 		removed = append(removed, name)
 	}
+	// 策略里已经删掉的后端不再需要退避记录：否则状态文件会一直报一个
+	// 早已不存在的端口的绑失败。
+	for name := range s.listenFail {
+		if _, ok := want[name]; !ok {
+			delete(s.listenFail, name)
+		}
+	}
 	for name, addr := range want {
 		curAddr, listening := s.specs[name]
 		ln, hasLn := s.listeners[name]
@@ -250,7 +288,7 @@ func (s *Server) SyncBackends() (added, removed []string) {
 		}
 		nln, err := net.Listen("tcp", addr)
 		if err != nil {
-			s.listenFail[name] = listenFailure{addr: addr, at: time.Now()}
+			s.listenFail[name] = listenFailure{addr: addr, at: time.Now(), err: err.Error()}
 			s.cfg.Logf("BACKEND %s listen %s: %v（%s 后重试）", name, addr, err, listenRetryBackoff)
 			continue
 		}
@@ -450,6 +488,94 @@ func (s *Server) BackendNames() []string {
 	return out
 }
 
+// noteReject 记下最近一次 REGISTER 被拒的原因（按后端名，"" 表示握手期）。
+func (s *Server) noteReject(name, reason string) {
+	r := rejectInfo{reason: reason, at: time.Now()}
+	s.mu.Lock()
+	if s.rejects == nil {
+		s.rejects = make(map[string]rejectInfo)
+	}
+	s.rejects[strings.TrimSpace(name)] = r
+	s.mu.Unlock()
+}
+
+// LastReject 返回最近一次 REGISTER 被拒（含握手期未解析出名字的情况）。
+func (s *Server) LastReject() (Reject, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var best rejectInfo
+	var bestName string
+	found := false
+	for name, r := range s.rejects {
+		if !found || r.at.After(best.at) {
+			best, bestName, found = r, name, true
+		}
+	}
+	if !found {
+		return Reject{}, false
+	}
+	return Reject{Name: bestName, Reason: best.reason, At: best.at}, true
+}
+
+// BackendStatuses 返回每个后端的监听/注册状态，按名字排序。
+//
+// 只读快照：relay 进程把它写进 relay-status.json，dash 据此把“端口被占用”
+// 与“执行端未挂载”分开呈现。拼接顺序固定，方便文件内容稳定对比。
+func (s *Server) BackendStatuses() []BackendStatus {
+	s.specMu.Lock()
+	listening := make(map[string]string, len(s.listeners))
+	for name := range s.listeners {
+		listening[name] = s.specs[name]
+	}
+	fails := make(map[string]listenFailure, len(s.listenFail))
+	for name, f := range s.listenFail {
+		fails[name] = f
+	}
+	s.specMu.Unlock()
+
+	s.mu.RLock()
+	rejects := make(map[string]rejectInfo, len(s.rejects))
+	for name, r := range s.rejects {
+		rejects[name] = r
+	}
+	s.mu.RUnlock()
+
+	names := make(map[string]bool, len(listening)+len(fails)+len(rejects))
+	for name := range listening {
+		names[name] = true
+	}
+	for name := range fails {
+		names[name] = true
+	}
+	for name := range rejects {
+		if name != "" {
+			names[name] = true
+		}
+	}
+	out := make([]BackendStatus, 0, len(names))
+	for name := range names {
+		st := BackendStatus{Name: name, Addr: listening[name], Listen: listening[name] != ""}
+		if f, ok := fails[name]; ok {
+			if st.Addr == "" {
+				st.Addr = f.addr
+			}
+			// 仍在监听时以实际监听为准：旧的失败记录只留作退避，不再上报
+			// 为错误（地址改回来后已经恢复了）。
+			if !st.Listen {
+				st.Error = f.err
+				st.FailedAt = f.at.Unix()
+			}
+		}
+		if r, ok := rejects[name]; ok {
+			st.Reject = r.reason
+			st.RejectAt = r.at.Unix()
+		}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
 // SetEnabled 停用/启用一个 relay group。
 //
 // 停用时：立即拒绝新注册，断开已挂载的执行端，并关闭动态后端监听；
@@ -507,6 +633,7 @@ func New(cfg Config) *Server {
 		replay:     auth.NewReplayCache(),
 		agents:     make(map[string]*agent),
 		dead:       make(map[string]DeadInfo),
+		rejects:    make(map[string]rejectInfo),
 		slots:      make(map[string]chan struct{}, len(cfg.Backends)),
 		specs:      make(map[string]string, len(cfg.Backends)),
 		listeners:  make(map[string]net.Listener, len(cfg.Backends)),
@@ -548,11 +675,13 @@ type registerMsg struct {
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if !s.Enabled() {
+		s.noteReject("", "relay group disabled")
 		http.Error(w, "relay group disabled", http.StatusServiceUnavailable)
 		return
 	}
 	ws, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		s.noteReject("", "upgrade 失败: "+err.Error())
 		s.cfg.Logf("REGISTER upgrade: %v", err)
 		return
 	}
@@ -561,12 +690,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
 	mt, data, err := ws.ReadMessage()
 	if err != nil || mt != websocket.TextMessage {
+		s.noteReject("", fmt.Sprintf("首帧读取失败: mt=%d err=%v", mt, err))
 		s.cfg.Logf("REGISTER read: mt=%d err=%v", mt, err)
 		ws.Close()
 		return
 	}
 	var msg registerMsg
 	if json.Unmarshal(data, &msg) != nil {
+		s.noteReject("", "首帧不是合法注册 JSON")
 		s.cfg.Logf("REGISTER bad json from %s", ws.RemoteAddr())
 		ws.Close()
 		return
@@ -576,17 +707,20 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.SyncBackends()
 	}
 	if !s.allowedName(msg.Name) {
+		s.noteReject(msg.Name, "不在后端白名单（策略里没有这个执行端）")
 		s.cfg.Logf("REGISTER reject name=%q not in backend list", msg.Name)
 		ws.Close()
 		return
 	}
 	now := time.Now()
 	if err := auth.Verify(s.token(), msg.TS, msg.Nonce, "REGISTER", msg.Name, "", "", msg.Sig, now); err != nil {
+		s.noteReject(msg.Name, "验签失败: "+err.Error())
 		s.cfg.Logf("REGISTER auth name=%s: %v", msg.Name, err)
 		ws.Close()
 		return
 	}
 	if !s.replay.Accept(msg.Nonce, now) {
+		s.noteReject(msg.Name, "nonce 重放")
 		s.cfg.Logf("REGISTER replay nonce=%s name=%s", msg.Nonce, msg.Name)
 		ws.Close()
 		return
@@ -599,6 +733,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = ws.SetWriteDeadline(now.Add(10 * time.Second))
 	if err := ws.WriteMessage(websocket.TextMessage, []byte(ack)); err != nil {
+		s.noteReject(msg.Name, "注册应答写入失败: "+err.Error())
 		s.cfg.Logf("REGISTER ack write: %v", err)
 		ws.Close()
 		return
@@ -615,6 +750,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	old := s.agents[msg.Name]
 	s.agents[msg.Name] = ag
+	// 注册成功即清掉该后端上一次的拒绝记录，状态文件只保留“最近一次失败”。
+	delete(s.rejects, msg.Name)
 	s.mu.Unlock()
 	if old != nil {
 		// 同名重连：新隧道顶替旧隧道。关掉旧的会 RST 它上面所有流，

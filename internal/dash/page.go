@@ -1560,11 +1560,7 @@ body.modal-open .content{overflow:hidden}
     }else{
       body+='<div class="card-meta"><span class="tl-muted">代理状态未上报</span></div>';
     }
-    if(b.ok){
-      body+=dynMeters(b);
-    }else{
-      body+='<div class="notice warning">'+IC.alert+'<span class="grow">画像不可用：'+esc(b.err||b.note||'租约 relay 端口探活失败')+'</span></div>';
-    }
+    body+=dynMetersOrNotice(b);
     body+='</div>';
     return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
   }
@@ -1584,13 +1580,35 @@ body.modal-open .content{overflow:hidden}
       '<span>会话上限 <b>'+esc(b.max_sessions||'—')+'</b></span>'+
       '<span title="'+esc(roots)+'">roots <b>'+esc(roots||'—')+'</b></span>'+
       '</div>';
-    if(b.ok){
-      body+=dynMeters(b);
-    }else{
-      body+='<div class="notice warning">'+IC.alert+'<span class="grow">'+esc(b.err||b.note||'探活失败')+'</span></div>';
-    }
+    body+=dynMetersOrNotice(b);
     body+='</div>';
     return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
+  }
+
+  // dynMetersOrNotice 是动态卡片（colab/server）的画像区：
+  //   - 探活成功：正常仪表；
+  //   - 探活失败但有历史成功画像：继续显示仪表，并标注数据年龄
+  //    （"画像为 42s 前"），不让整卡只剩一行错误；
+  //   - 从未成功过：显示后端给的可读状态文案（state_text），原始探活错误
+  //    只作为详情展示。
+  function dynMetersOrNotice(b){
+    var stale=!!b.profile_stale||Number(b.profile_age_s)>0;
+    var hasNumbers=!!(Number(b.max_jobs)||Number(b.max_sessions)||Number(b.mem_total_mb)||
+      Number(b.load1)||Number(b.sessions)||Number(b.active));
+    var out='';
+    if(b.ok){
+      out+=dynMeters(b);
+      if(stale) out+='<div class="card-meta"><span class="tl-muted">画像为 '+esc(dur(b.profile_age_s))+' 前</span></div>';
+      return out;
+    }
+    out+='<div class="notice warning">'+IC.alert+'<span class="grow">'+esc(b.state_text||b.note||'探活失败')+'</span></div>';
+    if(stale&&hasNumbers){
+      out+=dynMeters(b);
+      out+='<div class="card-meta"><span class="tl-muted">画像为 '+esc(dur(b.profile_age_s))+' 前（探活失败，沿用上次成功数据）</span></div>';
+    }
+    if(b.relay_reject) out+='<div class="card-meta"><span class="tl-muted">最近 REGISTER 被拒：'+esc(b.relay_reject)+'</span></div>';
+    if(b.probe_err&&b.probe_err!==(b.state_text||'')) out+='<div class="card-meta"><span class="tl-muted mono" title="'+esc(b.probe_err)+'">探活详情：'+esc(b.probe_err)+'</span></div>';
+    return out;
   }
 
   function card(b){
@@ -1901,7 +1919,11 @@ body.modal-open .content{overflow:hidden}
         want+actual+pending+
         '<span class="tl-muted">agent '+esc(g.agents||0)+' · '+esc((g.members||[]).join(', ')||'—')+'</span>'+
         (g.reason?'<span class="tl-muted">'+esc(g.reason)+'</span>':'')+
+        (g.reject?'<span class="bad" title="'+esc(g.reject_name||'握手期')+'">注册被拒：'+esc(g.reject)+'</span>':'')+
         (g.error?'<span class="bad">'+esc(g.error)+'</span>':'')+
+        (g.backend_states||[]).filter(function(bs){return !bs.listen&&bs.error}).map(function(bs){
+          return '<span class="bad" title="'+esc(bs.error)+'">端口 '+esc(bs.name)+'：端口被占用，relay 无法监听</span>';
+        }).join('')+
         '<span class="grow"></span>'+btn+'</div>';
     }).join('');
     box.querySelectorAll('[data-relay-toggle]').forEach(function(b){
