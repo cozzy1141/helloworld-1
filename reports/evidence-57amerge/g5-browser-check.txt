@@ -1,0 +1,25 @@
+# G5 真机冒烟 — 浏览器自检（四项，先于真机门禁）2026-12-02T07:15:57Z
+which chromium           -> NOT-FOUND
+which chromium-browser   -> NOT-FOUND
+which google-chrome      -> NOT-FOUND
+which agent-browser      -> NOT-FOUND
+
+结论：本机无任何浏览器二进制（PATH + /opt + ~/.cache/ms-playwright + find -maxdepth 4 均无）→ 浏览器真机项记 BLOCKED-ENV
+
+## 同为可验证的替代面（本地 wrangler dev :8801 单路串行，非多路前台拉起）
+GET / -> 200，首屏 HTML 引用 /assets/wave3-app-DalPTGS5.js（新入口）
+GET /assets/wave3-app-DalPTGS5.js -> 200 981083B，served==committed sha256 8fefe175…
+GET 已删旧入口 -> 404 + no-store（源站级 404 实证，非只改 HTML）
+bundle 已删入口字样零命中：邀请0 专家中心0 技能0 连接器0 资料库0
+bundle 健康面：__oaHostHealth=1、oa-host-bridge/1=1、installAppHostBridge=0（不误报）
+
+## 真实 Pyodide 执行（node 宿主 + 同源 /proxy/pyodide 资产，经本地 worker 取）
+GET /proxy/pyodide/v314.0.7/full/{pyodide.mjs,pyodide.asm.mjs,pyodide.asm.wasm,python_stdlib.zip,pyodide-lock.json} 全 200
+node /tmp/pysmoke57a.mjs -> stdout '2'（print(1+1)）、runPython '4*10+2'=42、py.version=314.0.7
+
+## CANNOT-TELL（无浏览器不可判定）
+- A7 并发仅 1 次 adapter 调用（需真实 DOM/JS 运行时观测）
+- A8 三态 fail-closed（browser 内 host bridge 探测三态）
+- 首屏 zero console/pageerror、健康面 ready 的 DOM 断言
+- 截图（≤4 张脱敏留证）
+- WebContainer 半项：产品入口只接 Pyodide（1976 口径）→ CANNOT-TELL

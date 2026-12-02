@@ -1,0 +1,20 @@
+# G4 入口/缓存头 实测 2026-12-02T07:15:43Z — wrangler dev --local :8801 @ 合并树+切入口
+## served entry sha256 vs committed
+served    8fefe175cc551a89421540fb792d8575163902d33fa71ce43f391d156acc140d
+committed 8fefe175cc551a89421540fb792d8575163902d33fa71ce43f391d156acc140d
+## 入口 markers
+__oaHostHealth=1
+oa-host-bridge/1=1
+installAppHostBridge=0
+## 已删入口字样（bundle 内）
+邀请=0
+专家中心=0
+技能=0
+连接器=0
+资料库=0
+## cache-control 实测（收窄前 -> 收窄后）
+/                                        code=200 Cache-Control: public, max-age=30, stale-while-revalidate=86400
+/assets/wave3-app-DalPTGS5.js            code=200 Cache-Control: public, max-age=31536000, immutable
+/assets/index-7282b95bd7.css             code=200 Cache-Control: public, max-age=31536000, immutable
+/assets/wave3-app-CmBYqbyR.js            code=404 Cache-Control: no-store
+/assets/nope-not-here.js                 code=404 Cache-Control: no-store

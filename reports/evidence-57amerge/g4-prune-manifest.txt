@@ -1,0 +1,19 @@
+# G4 prune 清单（逐文件：名称 / 字节 / sha256 前12 / 死因）
+closure(new entry wave3-app-DalPTGS5): 18 chunks / 2,158,928 B
+wave3-app-*.js before=32 after=18 dead=14 bytes=1,756,476
+residual_refs=0
+
+wave3-app-CmBYqbyR.js                                 975355  a9ef9a85a5e3  dead(old-graph-only)
+wave3-app-anthropic-messages-1gjTSfW9.js              217841  515c23bcf50e  dead(old-graph-only)
+wave3-app-classifier-shared-C6n6_ifh.js                 1946  14c644eb0a59  dead(old-graph-only)
+wave3-app-github-copilot-headers-O2UCCgXK.js           11884  6e259176017a  dead(old-graph-only)
+wave3-app-google-generative-ai-B2ESOUZm.js            478007  a148b717b809  dead(old-graph-only)
+wave3-app-node.browser-B5FAT8SR.js                      2136  40bf927c0e39  dead(old-graph-only)
+wave3-app-node.browser-ynwJZZRw.js                       574  27af2aea740e  dead(old-graph-only)
+wave3-app-openai-completions-D_rNK9_y.js               24464  2f9b3ed5b6d8  dead(old-graph-only)
+wave3-app-openai-decisions-Dq1teBgz.js                  3290  1ceda564377d  dead(old-graph-only)
+wave3-app-openai-responses-BGMhTyE_.js                 20877  008247a0629a  dead(old-graph-only)
+wave3-app-openrouter-images-C4OLl9xb.js                 2422  b67f6dc9152a  dead(old-graph-only)
+wave3-app-provider-retry-JvubTwf-.js                    3739  ced93ae37171  dead(old-graph-only)
+wave3-app-transform-messages-D3-bYOvF.js               10307  c40ae34dcfe9  dead(old-graph-only)
+wave3-app-typesafe-system-one-CcsLDEWX.js               3634  b84acf3eecaa  dead(old-graph-only)

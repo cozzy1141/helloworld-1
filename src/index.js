@@ -1971,8 +1971,11 @@ async function handleAsset(request, env, logger) {
     headers.set("Cross-Origin-Opener-Policy", "same-origin");
     headers.set("Cross-Origin-Embedder-Policy", "credentialless");
   }
-  const isHashed = pathname.startsWith("/assets/") || /^\/favicon\.[0-9a-z]+\.ico$/i.test(pathname);
-  if (isHashed) headers.set("Cache-Control", "public, max-age=31536000, immutable");
+  // 收窄：只有**真实命中**的资产才 immutable；已删/不存在的资产 404 必须 no-store，
+  // 否则浏览器与 CDN 会把 404 缓存一年（57A 入口切换时旧闭包 404 的实测缺陷）。
+  const isHashed = res.ok && (pathname.startsWith("/assets/") || /^\/favicon\.[0-9a-z]+\.ico$/i.test(pathname));
+  if (res.status >= 400) headers.set("Cache-Control", "no-store");
+  else if (isHashed) headers.set("Cache-Control", "public, max-age=31536000, immutable");
   else if (pathname === "/" || pathname.endsWith(".html")) headers.set("Cache-Control", "public, max-age=30, stale-while-revalidate=86400");
   else headers.set("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400");
   return new Response(res.body, { status: res.status, headers });
