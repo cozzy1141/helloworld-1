@@ -132,11 +132,20 @@ AdapterCostMB: map[string]int64{"claude": 120, "pi": 60, "default": 100},
 ## 9. 自证
 
 ```
-$ git ls-remote origin refs/heads/feat/hibernate-gomemlimit-20261202
-9e627f53d493fc7b7704878578aa1704a5139b2e	refs/heads/feat/hibernate-gomemlimit-20261202
-$ git ls-remote origin refs/heads/main
+$ git ls-remote origin refs/heads/feat/hibernate-gomemlimit-20261202 refs/heads/main
+a09c2816e5e22b05347519ce57f15421165dc0e4	refs/heads/feat/hibernate-gomemlimit-20261202
 44ae92af0c318430fee5b970dd117f6a5c498bdf	refs/heads/main
 ```
+
+分支上三个提交：
+
+| 提交 | 内容 |
+|---|---|
+| `2cba6eb` | spec.go + spec_test.go + update-remote-specs.py 主改动 |
+| `9e627f5` | 修正重分发写盘条件（sha 前进 + env 存量的漏写） |
+| `a09c281` | 本报告 |
+
+`ls-remote` 上面的输出取自 `a09c281` 推上去之后；若之后还有纯文档收尾提交（本节的自证补写），头会再前进一次，最终头以会话末行给出。
 
 只推了分支，main 未动。
 
