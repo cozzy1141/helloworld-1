@@ -48,6 +48,7 @@ sys.path.insert(0, str(HARNESS_DIR))
 
 from datetime import UTC
 
+import claim  # noqa: E402
 import config  # noqa: E402
 import cred  # noqa: E402
 import executor_lease as lease  # noqa: E402
@@ -96,6 +97,10 @@ MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 BRIDGE_DL_MAX_BYTES = 64 * 1024 * 1024
 BRIDGE_DL_WINDOW_S = 60.0
 BRIDGE_DL_MAX_HITS = 10
+#: 执行端凭 nonce 领取 relay 配置（POST /v1/executor/claim）：
+#: 公开端点，失败统一 403，不区分原因；同一 IP 失败次数封顶。
+CLAIM_MAX_FAILS = 10
+CLAIM_FAIL_WINDOW_S = 600.0
 DEFAULT_LEASE_TTL_S = 11 * 3600
 DEFAULT_UPLOAD_BUDGET_BYTES = 32 * 1024 * 1024
 DEFAULT_UPLOAD_TTL_DAYS = 30
@@ -212,6 +217,7 @@ class App:
         probe: Callable[[str], dict] | None = None,
         cpu_run: Callable[..., dict] | None = None,
         uploads: upload_store.UploadStore | None = None,
+        claim_store: claim.NonceStore | None = None,
         min_interval_s: float = sch.DEFAULT_MIN_INTERVAL_S,
         job_timeout: int = 900,
         accelerator: str = "T4",
@@ -275,6 +281,8 @@ class App:
         self.cpu_work_root = Path(cpu_work_root) if cpu_work_root else config_root / "work"
         self.keep_workdir = bool(keep_workdir)
         self.uploads = uploads or upload_store.UploadStore(config_root / "uploads")
+        #: 一次性 nonce 存储：只留 sha256/backend/过期/已用；默认落状态目录。
+        self.claim_store = claim_store or claim.NonceStore()
         # 日志根目录用于 /api/logs 读取；任务日志必须显式开启，避免测试/库调用
         # 往真实 home 目录写文件。
         self.log_dir = Path(log_dir).expanduser() if log_dir else logging_setup.default_log_dir()
@@ -377,6 +385,7 @@ class App:
         self._oauth_states_load()
         self._login_fails: dict[str, list[float]] = {}
         self._dl_hits: dict[str, list[float]] = {}
+        self._claim_fails: dict[str, list[float]] = {}
         self._bridge_cache: tuple[str, int, int, bytes] | None = None
         self._bridge_cache_lock = threading.Lock()
         self._stop = threading.Event()
@@ -554,6 +563,79 @@ class App:
         with self._bridge_cache_lock:
             self._bridge_cache = (*key, data)
         return path.name, data
+
+    # —— 执行端凭 nonce 领取 relay 配置（公开、单次、按 IP 限失败） ——
+
+    def claim_rate_limited(self, ip: str) -> bool:
+        """只读检查：该 IP 在窗口内的失败次数是否已达上限。不占用名额。"""
+        now = time.time()
+        with self._lock:
+            stamps = [t for t in self._claim_fails.get(ip, []) if t > now - CLAIM_FAIL_WINDOW_S]
+            if stamps:
+                self._claim_fails[ip] = stamps
+            else:
+                self._claim_fails.pop(ip, None)
+            return len(stamps) >= CLAIM_MAX_FAILS
+
+    def note_claim_failure(self, ip: str) -> None:
+        now = time.time()
+        with self._lock:
+            stamps = [t for t in self._claim_fails.get(ip, []) if t > now - CLAIM_FAIL_WINDOW_S]
+            stamps.append(now)
+            self._claim_fails[ip] = stamps
+            if len(self._claim_fails) > 4096:
+                self._claim_fails = {
+                    k: v
+                    for k, v in self._claim_fails.items()
+                    if v and v[-1] > now - CLAIM_FAIL_WINDOW_S
+                }
+
+    def _fresh_relay_token(self) -> str:
+        """创建/领取前重读 relay token 文件，避免运行期轮换后用旧 token 撞 401。"""
+        if self.relay_token_file:
+            try:
+                fresh = Path(self.relay_token_file).read_text().strip()
+            except OSError:
+                fresh = ""
+            if fresh and len(fresh) >= 24:
+                self.relay_token = fresh
+                self.leases.relay_token = fresh
+        return self.relay_token
+
+    def backend_tunnel(self, backend: str) -> str:
+        """按 backend 解析隧道地址：先看 harness 下的执行端/后端配置，再回退默认。"""
+        if isinstance(backend, str) and claim.BACKEND_RE.fullmatch(backend):
+            for p in (
+                HARNESS_DIR / "relay-backends" / f"{backend}.json",
+                HARNESS_DIR / f"executor-{backend}.json",
+            ):
+                try:
+                    doc = json.loads(p.read_text())
+                except (OSError, ValueError):
+                    continue
+                tunnel = doc.get("tunnel") if isinstance(doc, dict) else None
+                if isinstance(tunnel, str) and tunnel:
+                    return tunnel
+        return self.lease_config.relay_url
+
+    def executor_claim_payload(self, backend: str, now: float | None = None) -> dict[str, Any]:
+        """成功领取后返回给执行端的配置。relay_token 只在此响应体里出现。"""
+        now = time.time() if now is None else float(now)
+        ttl = self.lease_config.ttl_s
+        try:
+            ttl = float(ttl) if ttl is not None else float(DEFAULT_LEASE_TTL_S)
+        except (TypeError, ValueError):
+            ttl = float(DEFAULT_LEASE_TTL_S)
+        if not math.isfinite(ttl) or ttl <= 0:
+            ttl = float(DEFAULT_LEASE_TTL_S)
+        return {
+            "relay_token": self._fresh_relay_token(),
+            "tunnel": self.backend_tunnel(backend),
+            "backend": backend,
+            "lease_expires_at": int(now + ttl),
+            "bridge_url": self.bridge_url,
+            "bridge_sha256": self._refresh_bridge_sha(),
+        }
 
     # —— 账号 ——
 
@@ -3313,6 +3395,9 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("GET", "/index\\.html", "_route_index", False),
     ("GET", "/api/session", "_route_session", False),
     ("POST", "/api/login", "_route_login", False),
+    # 执行端凭一次性 nonce 领取 relay 配置：公开面（执行端无登录态），
+    # 但 nonce 门控 + 单次 + 按 IP 限失败，token 只回给持有 nonce 的调用方。
+    ("POST", "/v1/executor/claim", "_route_executor_claim", False),
     ("GET", "/api/overview", "_route_overview", True),
     ("GET", "/api/logs", "_route_logs", True),
     ("GET", "/api/logs/download", "_route_logs_download", True),
@@ -3827,6 +3912,50 @@ class Handler(BaseHTTPRequestHandler):
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None
     ) -> None:
         return self._login()
+
+    def _route_executor_claim(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        """公开领取端点：校验并作废 nonce，成功才回 relay 配置。
+
+        失败统一 403、不区分“过期/复用/backend 不符/不存在”，避免给爆破者
+        任何区分信号。审计只记 backend/结果/来源，**绝不记 nonce 明文或 token**。
+        """
+        ip = self.client_ip()
+        try:
+            body = self._body()
+        except ValueError:
+            self.app.note_claim_failure(ip)
+            self.app.audit("executor_claim", backend="<invalid>", result="denied", ip=ip)
+            return self._json_error(403, "claim_denied", "nonce 不可用")
+        nonce = body.get("nonce")
+        backend = body.get("backend")
+        safe_backend = (
+            backend
+            if isinstance(backend, str) and claim.BACKEND_RE.fullmatch(backend)
+            else "<invalid>"
+        )
+        if self.app.claim_rate_limited(ip):
+            self.app.audit("executor_claim", backend=safe_backend, result="rate_limited", ip=ip)
+            return self._json_error(
+                429,
+                "rate_limited",
+                "尝试过于频繁，请稍后再试",
+                {"Retry-After": str(int(CLAIM_FAIL_WINDOW_S))},
+            )
+        # 先确认控制面确有 relay token：配置缺失不该烧掉 nonce，也不算暴力尝试。
+        if not self.app._fresh_relay_token():
+            self.app.audit("executor_claim", backend=safe_backend, result="not_configured", ip=ip)
+            return self._json_error(503, "not_configured", "服务暂不可用")
+        ok = False
+        if isinstance(nonce, str) and isinstance(backend, str):
+            ok = self.app.claim_store.consume(nonce, backend)
+        if not ok:
+            self.app.note_claim_failure(ip)
+            self.app.audit("executor_claim", backend=safe_backend, result="denied", ip=ip)
+            return self._json_error(403, "claim_denied", "nonce 不可用")
+        self.app.audit("executor_claim", backend=backend, result="ok", ip=ip)
+        return self._json(200, self.app.executor_claim_payload(backend))
 
     def _route_overview(
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None

@@ -1,0 +1,34 @@
+{
+ "version": 1,
+ "name": "kaggle",
+ "note": "P0 草稿，未 apply。bridge 34fec3e 仅支持 kind=colab，故此处 kind=colab；P1 需 bridge 增加 kind=kaggle。端口由试绑选定：19013 已被 colab-e 占用，故 backend=19018 / proxy=19019 / relay=18882。",
+ "kind": "colab",
+ "proxy_port": 19019,
+ "tunnel": "wss://kaggle-relay.stickland.top/v1/tunnel/register",
+ "token_file": "~/.config/bridge/kaggle.token",
+ "lease_file": "~/.config/bridge/kaggle-lease.json",
+ "roots": [
+  "/work",
+  "/tmp",
+  "/kaggle/working"
+ ],
+ "sessions": {
+  "max": 2,
+  "idle": "45m"
+ },
+ "path_map": {
+  "/home/collin": "/work"
+ },
+ "priority": 60,
+ "max_concurrent": 2,
+ "agents": [
+  "pi"
+ ],
+ "listen": {
+  "backend": 19018,
+  "relay": 18882
+ },
+ "sched": {
+  "reserve_slots": -1
+ }
+}
