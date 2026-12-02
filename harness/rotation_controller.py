@@ -111,8 +111,22 @@ DEFAULT_BACKENDS: dict[str, tuple[str, int]] = {
     "cozzy1149": ("colab-d", 19005),
 }
 
-#: 自动映射的账号默认预算模板：24h/168h（7d）/8 次启动。
-DEFAULT_ACCOUNT_BUDGET = rot.Budget(max_hours_24h=24.0, max_hours_7d=168.0, max_starts_24h=8)
+#: 自动映射账号的**小时**预算模板：24h / 168h（7d = 24×7）。
+#:
+#: ROOTFIX-L2FIX4：starts 不再写死 8，而是每 tick 按**实际账号数**推导
+#: （``rot.derive_starts_budget``）。这里保留 8 只是 clamp 的下界和
+#: “手动优先”的基准值；真正生效的额度见 ``budget_allocation`` 状态字段。
+DEFAULT_ACCOUNT_HOURS_24H: float = 24.0
+DEFAULT_ACCOUNT_HOURS_7D: float = DEFAULT_ACCOUNT_HOURS_24H * 7.0
+DEFAULT_ACCOUNT_BUDGET = rot.Budget(
+    max_hours_24h=DEFAULT_ACCOUNT_HOURS_24H,
+    max_hours_7d=DEFAULT_ACCOUNT_HOURS_7D,
+    max_starts_24h=rot.STARTS_BUDGET_MIN,
+)
+#: 寿命估计的滚动窗口：24h 内确认死亡的 runtime 样本。
+BUDGET_LIFETIME_WINDOW_S: float = 24 * 3600.0
+#: 为寿命估计最多回读 executor-events 的尾部字节数（大文件不能拖慢 tick）。
+BUDGET_EVENTS_TAIL_BYTES: int = 512 * 1024
 #: 旧通用后端名（bridge 老部署的 ``colab``，单独占 19002）。primary 迁移完成后退役。
 GENERIC_BACKEND = "colab"
 GENERIC_PORT = 19002
@@ -369,6 +383,10 @@ class AccountConfig:
     backend: str
     port: int
     budget: rot.Budget = field(default_factory=rot.Budget)
+    #: rotation.json 里**显式**写了 ``max_starts_24h``（手动优先，不被动态推导覆盖）。
+    #: 只写了小时预算的账号仍走推导：小时预算是 runtime 时长，starts 是次数，
+    #: 两者口径不同，不能因为写了 24h 就冻结次数。
+    budget_starts_explicit: bool = False
 
 
 def _as_float(doc: dict[str, Any], key: str, default: float, warnings: list[str]) -> float:
@@ -382,8 +400,20 @@ def _as_float(doc: dict[str, Any], key: str, default: float, warnings: list[str]
     return float(raw)
 
 
+def _starts_budget_explicit(raw: Any) -> bool:
+    """账号配置里是否**显式**给了合法的 ``max_starts_24h``（手动优先的判据）。"""
+    if not isinstance(raw, dict):
+        return False
+    value = raw.get("max_starts_24h")
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def _as_budget(raw: Any, warnings: list[str], slug: str) -> rot.Budget:
-    """解析账号预算；缺省字段用默认模板（24h/168h/8 次启动）而不是旧 4h/20h/3。"""
+    """解析账号预算；缺省字段用默认模板（24h/168h/starts 下界）而不是旧 4h/20h/3。
+
+    ``max_starts_24h`` 的这一份默认值只是兜底：账号没显式写 starts 时，
+    真实值由 ``_effective_budget`` 按账号数动态推导（手动优先）。
+    """
     if not isinstance(raw, dict):
         return DEFAULT_ACCOUNT_BUDGET
     kwargs: dict[str, Any] = {
@@ -516,6 +546,16 @@ def load_rotation_config(
             1,
             int(_as_float(doc, "max_parallel_bringups", rot.DEFAULT_MAX_PARALLEL_BRINGUPS, warnings)),
         ),
+        # 动态 starts 预算的安全系数：非法/<=0 时回退 1.45（L2FIX3 口径）。
+        budget_safety_factor=(
+            _as_float(
+                doc,
+                "budget_safety_factor",
+                rot.DEFAULT_BUDGET_SAFETY_FACTOR,
+                warnings,
+            )
+            or rot.DEFAULT_BUDGET_SAFETY_FACTOR
+        ),
         pool=_parse_pool(doc.get("pool"), warnings),
     )
     mapping = load_account_mapping(mapping_path)
@@ -579,6 +619,9 @@ def load_rotation_config(
                         if raw_budget is None
                         else _as_budget(raw_budget, warnings, slug)
                     ),
+                    # 显式 starts = 手动优先（不被动态推导覆盖）；只写小时
+                    # 预算的账号仍由账号数推导 starts。
+                    budget_starts_explicit=_starts_budget_explicit(raw_budget),
                 )
     return cfg, accounts, warnings
 
@@ -739,6 +782,7 @@ def _apply_primary_migration(
             backend=str(migration["backend"]),
             port=int(migration["to_port"]),
             budget=entry.budget,
+            budget_starts_explicit=entry.budget_starts_explicit,
         )
         return True
     return False
@@ -765,7 +809,13 @@ def resolve_account_configs(
     返回 (解析后的账号表, 更新后的映射文档, 是否有变化)。
     """
     resolved = {
-        slug: AccountConfig(backend=ac.backend, port=ac.port, budget=ac.budget)
+        slug: AccountConfig(
+            backend=ac.backend,
+            port=ac.port,
+            budget=ac.budget,
+            # 手动显式给了 starts 的账号不能被自动映射“洗掉”这个标记。
+            budget_starts_explicit=ac.budget_starts_explicit,
+        )
         for slug, ac in accounts.items()
     }
     changed = _apply_primary_migration(resolved, mapping, now, create=True)
@@ -931,6 +981,14 @@ class RotationController:
         self._state: dict[str, Any] | None = None
         #: 最近一轮的容量口径（账号数 N / min_serving / 上限 / 可服务条数）。
         self._capacity: dict[str, Any] = {}
+        #: 动态 starts 预算的最近一次推导（N / 寿命 / floor / 每账号额度）。
+        #: 只在 N、floor 变化或寿命估计漂移 >±20% 时重算，其它 tick 直接复用；
+        #: 重算只改“后续分配用的额度”，不动任何已在进行的 bring-up。
+        self._budget_alloc: rot.BudgetAllocation | None = None
+        #: 每账号**生效**的 starts 额度（含手动优先），随状态文件回显。
+        self._budget_effective: dict[str, int] = {}
+        #: 最近一次寿命估计的原始样本（毫秒级缓存，避免每 tick 重读大文件）。
+        self._lifetime_cache: dict[str, Any] | None = None
         self._last_plan: dict[str, Any] | None = None
         self._action_history: list[dict[str, Any]] = []
         #: 已抢救过的租约 id（兜底与前 Stop 共用；持久化到状态文件）。
@@ -1545,6 +1603,210 @@ class RotationController:
                 sorted(self._death_backoff),
             )
 
+    # —— 动态 starts 预算：寿命估计 + 按账号数重算 ——
+
+    def _events_uptimes(self, now: float) -> list[float]:
+        """从 executor-events 尾部读 24h 内**异常死亡**的 uptime_s 样本。
+
+        与事件消费游标无关（游标只往前推、重启从文件尾续读，看不到历史寿命）：
+        这里按 ``dead_at`` 回看 ``BUDGET_LIFETIME_WINDOW_S``，只读文件尾部
+        ``BUDGET_EVENTS_TAIL_BYTES`` 字节。计划内断开（rotation/stop/...）
+        不算回收样本，否则会把窗口结束时的正常轮换算进“寿命”。
+        """
+        path = self.executor_events_path()
+        try:
+            stat = path.stat()
+        except OSError:
+            return []
+        size = int(stat.st_size)
+        key = (str(path), size, int(stat.st_mtime))
+        cached = self._lifetime_cache
+        if cached is not None and cached.get("events_key") == key:
+            return list(cached.get("events_uptimes") or [])
+        start = max(0, size - BUDGET_EVENTS_TAIL_BYTES)
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                data = fh.read()
+        except OSError:
+            return []
+        if start > 0:
+            # 从中间开始时丢掉第一行（可能被截断）。
+            cut = data.find(b"\n")
+            data = b"" if cut < 0 else data[cut + 1 :]
+        out: list[float] = []
+        for raw_line in data.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line.decode("utf-8", "replace"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            if not self._death_event_is_abnormal(str(event.get("reason") or "")):
+                continue
+            uptime = event.get("uptime_s")
+            if (
+                not isinstance(uptime, (int, float))
+                or isinstance(uptime, bool)
+                or not math.isfinite(float(uptime))
+                or float(uptime) <= 0
+            ):
+                continue
+            event_ts = _event_time(event)
+            if event_ts is not None:
+                age = float(now) - event_ts
+                if age > BUDGET_LIFETIME_WINDOW_S or age < -60.0:
+                    continue
+            out.append(float(uptime))
+        self._lifetime_cache = {
+            "events_key": key,
+            "events_uptimes": out,
+        }
+        return out
+
+    def _lease_uptimes(
+        self, now: float, rows: list[dict[str, Any]] | None
+    ) -> list[float]:
+        """从状态历史（租约行）取 24h 内确认死亡的 runtime 寿命样本。
+
+        只取 ``status∈{lost,failed}`` 且 ``created``/``finished`` 都有的行：
+        stopped 是计划内轮换（寿命被 ``window_s`` 截断，会把均值抬高），不能算。
+        """
+        out: list[float] = []
+        for row in rows or []:
+            status = str(row.get("status") or "")
+            if status not in (rot.LOST, rot.FAILED):
+                continue
+            created = row.get("created")
+            finished = row.get("finished")
+            if (
+                not isinstance(created, (int, float))
+                or isinstance(created, bool)
+                or not isinstance(finished, (int, float))
+                or isinstance(finished, bool)
+            ):
+                continue
+            lifetime = float(finished) - float(created)
+            if lifetime <= 0 or float(now) - float(finished) > BUDGET_LIFETIME_WINDOW_S:
+                continue
+            out.append(lifetime)
+        return out
+
+    def _lifetime_estimate(
+        self, now: float, rows: list[dict[str, Any]] | None = None
+    ) -> tuple[float, str, int]:
+        """滚动实测平均寿命 → (mean_s, source, samples)。
+
+        样本来源优先级：executor-events（relay 写的死亡事件，uptime 是实测
+        runtime 寿命）→ 状态历史（租约行的 created/finished）→ 回退 L2FIX3
+        的 ``FALLBACK_MEAN_LIFETIME_S``。两类来源按 ``round(uptime/5s)`` 去重，
+        同一次死亡不会投两票。历史不足 ``MIN_LIFETIME_SAMPLES`` 条就用回退值
+        （调用方在预算日志里标注 ``source=fallback``）。
+        """
+        events = self._events_uptimes(now)
+        leases = self._lease_uptimes(now, rows)
+        seen: dict[tuple[str, int], float] = {}
+        for value in events + leases:
+            key = ("", int(round(value / 5.0)))
+            seen.setdefault(key, float(value))
+        samples = list(seen.values())
+        if len(samples) < rot.MIN_LIFETIME_SAMPLES:
+            return float(rot.FALLBACK_MEAN_LIFETIME_S), "fallback", len(samples)
+        source = "events" if len(events) >= len(leases) else "leases"
+        return sum(samples) / len(samples), source, len(samples)
+
+    def _refresh_budget_allocation(
+        self,
+        now: float,
+        account_count: int,
+        floor: int,
+        rows: list[dict[str, Any]] | None = None,
+    ) -> rot.BudgetAllocation | None:
+        """按当前 N/floor/寿命推导每账号 starts 预算（条件不满足时复用上次）。
+
+        重算触发：
+
+        * **账号数变化**（N 变）→ 立即重算（用户 2026-12-02 的裁决）；
+        * **floor 变化**（min_serving 改配置）→ 立即重算；
+        * **寿命估计漂移 >±20%**（相对上次取用的均值）→ 重算；
+        * 首次 / 回退值变为实测值（source 变）→ 重算。
+
+        重算只改 ``self._budget_alloc``（后续分配判定用的额度），不碰任何
+        已在 STARTING/ACTIVE 的租约，也不重置退避：进行中的 bring-up 不受影响。
+        """
+        n = max(0, int(account_count))
+        if n <= 0:
+            self._budget_alloc = None
+            self._budget_effective = {}
+            return None
+        mean_s, source, samples = self._lifetime_estimate(now, rows)
+        prev = self._budget_alloc
+        reason = "init"
+        if prev is not None:
+            reason = ""
+            if prev.accounts != n:
+                reason = "accounts_changed"
+            elif prev.floor != int(floor):
+                reason = "floor_changed"
+            elif prev.lifetime_source != source:
+                reason = "lifetime_source_changed"
+            elif rot.lifetime_drifted(prev.mean_lifetime_s, mean_s):
+                reason = "lifetime_drift"
+            if not reason:
+                return prev
+        safety = float(
+            self.config.budget_safety_factor or rot.DEFAULT_BUDGET_SAFETY_FACTOR
+        )
+        alloc = rot.derive_budget_allocation(
+            now,
+            n,
+            floor,
+            mean_s,
+            lifetime_source=source,
+            lifetime_samples=samples,
+            safety_factor=safety,
+            reason=reason or "init",
+        )
+        self._budget_alloc = alloc
+        # 每次重算一条日志：N、寿命（含来源/样本数/安全系数）、floor、推导值、
+        # 以及每账号**生效**值（手动优先的账号用自己写的次数）。
+        self._budget_effective = {
+            slug: int(
+                ac.budget.max_starts_24h
+                if ac.budget_starts_explicit
+                else alloc.per_account_starts
+            )
+            for slug, ac in sorted(self.account_configs.items())
+        }
+        logger.info(
+            "rotation starts budget allocated N=%s floor=%s mean_lifetime_s=%.1f "
+            "mean_lifetime_h=%.4f source=%s samples=%s safety=%.2f "
+            "starts_per_account=%s total_starts_24h=%s reason=%s effective=%s",
+            alloc.accounts,
+            alloc.floor,
+            alloc.mean_lifetime_s,
+            alloc.mean_lifetime_h,
+            alloc.lifetime_source,
+            alloc.lifetime_samples,
+            alloc.safety_factor,
+            alloc.per_account_starts,
+            alloc.total_starts_24h,
+            alloc.reason,
+            self._budget_effective,
+        )
+        return alloc
+
+    def _effective_budget(self, slug: str, mapping: AccountConfig) -> rot.Budget:
+        """账号**生效**预算：手动 written starts 优先，其余走上一步的推导值。"""
+        return rot.apply_budget_allocation(
+            mapping.budget,
+            self._budget_alloc,
+            starts_explicit=mapping.budget_starts_explicit,
+        )
+
     def _check_budget_warnings(self, now: float, accounts: list[rot.AccountView]) -> list[rot.Alert]:
         """24h 用量超 70% 或启动次数到 cap-1 → ``budget_warning``（跨阈值只发一次）。"""
         alerts: list[rot.Alert] = []
@@ -1799,12 +2061,22 @@ class RotationController:
             return []
 
     def _account_views(
-        self, now: float, raw_accounts: list[Any] | None = None
+        self,
+        now: float,
+        raw_accounts: list[Any] | None = None,
+        rows: list[dict[str, Any]] | None = None,
     ) -> tuple[list[rot.AccountView], list[str]]:
+        """账号视图（含**动态推导**的 starts 预算）。
+
+        顺序很重要：先解析映射得到实际账号数 N（手动映射 + 自动映射都算），
+        再用 N + 生效 floor + 滚动寿命估计重算每账号 starts 额度，最后才
+        造视图——否则本轮用的还是上一轮 N 的额度（账号增减要**立即生效**）。
+        重算只影响本 tick 之后的分配判定，不打断已在进行的 bring-up。
+        """
         if raw_accounts is None:
             raw_accounts = self._raw_accounts()
-        views: list[rot.AccountView] = []
         unmapped: list[str] = []
+        mapped: list[tuple[str, Any, AccountConfig]] = []
         for acc in raw_accounts:
             slug = str(_account_field(acc, "slug", "") or "")
             if not slug:
@@ -1815,9 +2087,23 @@ class RotationController:
                 # 但要写进状态文件让运维看到，而不是静默丢掉。
                 unmapped.append(slug)
                 continue
+            mapped.append((slug, acc, mapping))
+        n = sum(
+            1
+            for _slug, acc, _mapping in mapped
+            if bool(_account_field(acc, "enabled", True))
+        )
+        floor = rot.starts_budget_floor(
+            n, int(getattr(self.config.pool, "min_serving", 0) or 0)
+        )
+        self._refresh_budget_allocation(now, n, floor, rows)
+        views: list[rot.AccountView] = []
+        for slug, acc, mapping in mapped:
             ledger = self._ledgers.setdefault(slug, rot.UsageLedger())
             backoff = self._backoff.get(slug) or {}
             death_backoff = self._death_backoff.get(slug) or {}
+            budget = self._effective_budget(slug, mapping)
+            self._budget_effective[slug] = int(budget.max_starts_24h)
             views.append(
                 rot.AccountView(
                     slug=slug,
@@ -1827,7 +2113,7 @@ class RotationController:
                     consecutive_failures=int(_account_field(acc, "consecutive_failures", 0) or 0),
                     last_used=_account_field(acc, "last_used"),
                     usage=ledger.snapshot(now),
-                    budget=mapping.budget,
+                    budget=budget,
                     backoff_until=float(backoff.get("until") or 0.0),
                     backoff_failures=int(backoff.get("failures") or 0),
                     death_backoff_until=float(death_backoff.get("until") or 0.0),
@@ -2539,7 +2825,7 @@ class RotationController:
         # 下发 relay 策略 + 探活验证，不用干等一个 tick。
         self._activate_pending_migrations(now, rows)
         self._update_bringup_backoff(now, leases)
-        accounts, unmapped = self._account_views(now, raw_accounts)
+        accounts, unmapped = self._account_views(now, raw_accounts, rows)
         active = self._pick_active_view(leases)
         # 负载快照先算：可达性判定（探活）和 weight_inputs 共用同一份快照，
         # 容量口径不能与 proxy 权重口径矛盾（L5R2：serviceable=4 而 colab-a
@@ -2569,6 +2855,13 @@ class RotationController:
             "max_serving": rot.max_serving(enabled_accounts),
             "serviceable": len(rot.serviceable_leases(leases, unreachable)),
             "unreachable": sorted(unreachable),
+            # 动态 starts 预算的生效口径（N 变化时本 tick 已重算）。
+            "starts_per_account": (
+                self._budget_alloc.per_account_starts if self._budget_alloc else 0
+            ),
+            "starts_total_24h": (
+                self._budget_alloc.total_starts_24h if self._budget_alloc else 0
+            ),
         }
         # 容量已回到下限 = min_serving_unmet 的根因消失，清掉限频游标；
         # 下次真掉下去要能立即再报，而不是继续被上一次的 900s 窗口压住。
@@ -3002,6 +3295,7 @@ class RotationController:
                 "unassign_after_s": self.config.unassign_after_s,
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
+                "budget_safety_factor": self.config.budget_safety_factor,
                 "pool": asdict(self.config.pool),
             },
             "proxy": {
@@ -3015,6 +3309,12 @@ class RotationController:
                 "generation": self._proxy_generation,
             },
             "capacity": dict(self._capacity),
+            # 动态 starts 预算：最近一次推导的输入/输出 + 每账号生效额度。
+            # N 变化或寿命漂移 >±20% 时在这里看到新的 reason。
+            "budget_allocation": (
+                self._budget_alloc.as_dict() if self._budget_alloc else None
+            ),
+            "effective_starts_budget": dict(sorted(self._budget_effective.items())),
             "account_backends": {
                 slug: {"backend": ac.backend, "port": ac.port}
                 for slug, ac in sorted(self.account_configs.items())
@@ -3083,6 +3383,7 @@ class RotationController:
                 "unassign_after_s": self.config.unassign_after_s,
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
+                "budget_safety_factor": self.config.budget_safety_factor,
                 "pool": asdict(self.config.pool),
             },
             "proxy": {
@@ -3103,6 +3404,10 @@ class RotationController:
             "alerts": list(self._alerts),
             "unmapped_accounts": [],
             "config_warnings": list(self._config_warnings),
+            "budget_allocation": (
+                self._budget_alloc.as_dict() if self._budget_alloc else None
+            ),
+            "effective_starts_budget": dict(sorted(self._budget_effective.items())),
             "usage": {},
             "usage_detail": {},
             "settled_leases": sorted(self._settled),
