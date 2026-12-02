@@ -196,4 +196,43 @@
 
 ## 阻断（BLOCKED，待控制面恢复）
 
-- 宿主侧改动（`~/colab/docker-compose.yml` 第 16 行、`/usr/local/bin/config-guard`、`/opt/canonical/code.stickland.top`、`~/.config/bridge/backends.json`）依赖控制面 MCP `codeg-mcp` 的 `workspace_control_bash`。执行期间该 server 反复断连（`MCP server 'codeg-mcp' is not connected`）。恢复后按第 6 节"三方一致性检查方法"逐字节同步并应用。#3 的宿主单行删除与 #6 的仓库同步完成后再合并 main。
+- 宿主侧改动（`~/colab/docker-compose.yml` 第 16 行、`/usr/local/bin/config-guard`、`/opt/canonical/code.stickland.top`、`~/.config/bridge/backends.json`）依赖控制面 MCP `codeg-mcp` 的 `workspace_control_bash`。执行期间该 server 持续断连（`MCP server 'codeg-mcp' is not connected`，约 30 分钟内 ~20 次重试均失败）。恢复后按第 6 节"三方一致性检查方法"逐字节同步并应用。#3 的宿主单行删除与 #6 的仓库同步完成后再合并 main。
+
+**恢复后待执行的精确步骤（供下一会话/监督轮照做）**：
+
+1) #3 删除 colab .ssh 挂载（控制面宿主，非 git）：
+```bash
+cp ~/colab/docker-compose.yml ~/colab/docker-compose.yml.bak
+# 删除仅含 /home/collin/.ssh:/home/colab/.ssh 的行（第 16 行）
+sed -i '\#/home/collin/\.ssh:/home/colab/\.ssh#d' ~/colab/docker-compose.yml
+grep -n "\.ssh" ~/colab/docker-compose.yml || echo "no .ssh mount left"
+# 语法自检（宿主具备 docker 时）
+(cd ~/colab && docker compose config >/dev/null && echo "compose OK")
+```
+
+2) #6 逐字节同步仓库（宿主为准）：
+```bash
+cp /opt/canonical/code.stickland.top        /work/bridge-clone/deploy/watchdog/canonical/code.stickland.top
+cp /usr/local/bin/config-guard             /work/bridge-clone/deploy/watchdog/config-guard.sh
+cmp -s /opt/canonical/code.stickland.top   /work/bridge-clone/deploy/watchdog/canonical/code.stickland.top && echo "canonical byte-identical"
+cmp -s /usr/local/bin/config-guard         /work/bridge-clone/deploy/watchdog/config-guard.sh && echo "guard byte-identical"
+grep -q 'listen 127.0.0.1:1443 ssl proxy_protocol' /work/bridge-clone/deploy/watchdog/canonical/code.stickland.top && echo "1443 ok"
+grep -q 'listen 443 ssl' /work/bridge-clone/deploy/watchdog/canonical/code.stickland.top && echo "WARN: stray 443 ssl" || echo "no 443 ssl (good)"
+```
+
+3) backends.json 写白名单（第 4 节目标值；先备份）：
+```bash
+cp ~/.config/bridge/backends.json ~/.config/bridge/backends.json.bak.$(date +%s)
+python3 - <<'PY'
+import json,os
+p=os.path.expanduser("~/.config/bridge/backends.json")
+d=json.load(open(p))
+d.setdefault("allowed_roots",{})["local"]=[
+ "/home/collin/bridge","/home/collin/colab-lab","/home/collin/newapi",
+ "/home/collin/okx","/home/collin/one-agent","/home/collin/management","/tmp"]
+json.dump(d,open(p,"w"),ensure_ascii=False,indent=2)
+print("allowed_roots.local written")
+PY
+```
+
+完成后：`gofmt -l`/`go vet ./...`/`go test ./...` 全绿 → 合并 `sec-hardening-20261202` 到 main → `git push origin main`。
