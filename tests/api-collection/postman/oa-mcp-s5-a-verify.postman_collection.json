@@ -1,0 +1,100 @@
+{
+  "info": {
+    "name": "OA MCP S5=A Verify",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "s5-verify",
+      "item": [
+        {
+          "name": "mcp-cred-anonymous",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{BASE_URL}}/api/mcp/{{SERVER_ID}}"
+            }
+          }
+        },
+        {
+          "name": "mcp-cred-valid-token",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "authorization",
+                "value": "Bearer {{GATEWAY_TOKEN}}"
+              }
+            ],
+            "url": {
+              "raw": "{{BASE_URL}}/api/mcp/{{SERVER_ID}}"
+            }
+          }
+        },
+        {
+          "name": "mcp-cred-wrong-token",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "authorization",
+                "value": "Bearer {{WRONG_TOKEN}}"
+              }
+            ],
+            "url": {
+              "raw": "{{BASE_URL}}/api/mcp/{{SERVER_ID}}"
+            }
+          }
+        },
+        {
+          "name": "mcp-plain-anonymous",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{BASE_URL}}/api/mcp/{{PLAIN_ID}}"
+            }
+          }
+        },
+        {
+          "name": "mcp-servers-anonymous",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{BASE_URL}}/api/mcp/_servers"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "BASE_URL",
+      "value": "http://127.0.0.1:8801",
+      "type": "string"
+    },
+    {
+      "key": "SERVER_ID",
+      "value": "filesystem",
+      "type": "string"
+    },
+    {
+      "key": "PLAIN_ID",
+      "value": "weather",
+      "type": "string"
+    },
+    {
+      "key": "GATEWAY_TOKEN",
+      "value": "S5V-SYNTHETIC-BROWSER-TOKEN-PLACEHOLDER",
+      "type": "string"
+    },
+    {
+      "key": "WRONG_TOKEN",
+      "value": "S5V-SYNTHETIC-WRONG-TOKEN-PLACEHOLDER",
+      "type": "string"
+    }
+  ]
+}

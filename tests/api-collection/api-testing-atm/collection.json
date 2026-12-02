@@ -1,0 +1,78 @@
+{
+  "_format": "api-testing-mcp",
+  "exportedAt": "2026-12-02T07:36:57.955Z",
+  "count": 5,
+  "requests": [
+    {
+      "name": "mcp-cred-anonymous",
+      "request": {
+        "method": "GET",
+        "url": "{{BASE_URL}}/api/mcp/{{SERVER_ID}}"
+      },
+      "tags": [
+        "s5-verify",
+        "mcp"
+      ],
+      "createdAt": "2026-12-02T07:36:57.927Z",
+      "updatedAt": "2026-12-02T07:36:57.927Z"
+    },
+    {
+      "name": "mcp-cred-valid-token",
+      "request": {
+        "method": "GET",
+        "url": "{{BASE_URL}}/api/mcp/{{SERVER_ID}}",
+        "headers": {
+          "authorization": "Bearer {{GATEWAY_TOKEN}}"
+        }
+      },
+      "tags": [
+        "s5-verify",
+        "mcp"
+      ],
+      "createdAt": "2026-12-02T07:36:57.932Z",
+      "updatedAt": "2026-12-02T07:36:57.932Z"
+    },
+    {
+      "name": "mcp-cred-wrong-token",
+      "request": {
+        "method": "GET",
+        "url": "{{BASE_URL}}/api/mcp/{{SERVER_ID}}",
+        "headers": {
+          "authorization": "Bearer {{WRONG_TOKEN}}"
+        }
+      },
+      "tags": [
+        "s5-verify",
+        "mcp"
+      ],
+      "createdAt": "2026-12-02T07:36:57.936Z",
+      "updatedAt": "2026-12-02T07:36:57.936Z"
+    },
+    {
+      "name": "mcp-plain-anonymous",
+      "request": {
+        "method": "GET",
+        "url": "{{BASE_URL}}/api/mcp/{{PLAIN_ID}}"
+      },
+      "tags": [
+        "s5-verify",
+        "mcp"
+      ],
+      "createdAt": "2026-12-02T07:36:57.938Z",
+      "updatedAt": "2026-12-02T07:36:57.938Z"
+    },
+    {
+      "name": "mcp-servers-anonymous",
+      "request": {
+        "method": "GET",
+        "url": "{{BASE_URL}}/api/mcp/_servers"
+      },
+      "tags": [
+        "s5-verify",
+        "mcp"
+      ],
+      "createdAt": "2026-12-02T07:36:57.941Z",
+      "updatedAt": "2026-12-02T07:36:57.941Z"
+    }
+  ]
+}
