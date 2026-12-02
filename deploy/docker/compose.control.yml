@@ -276,7 +276,10 @@ services:
     volumes:
       - /home/collin/.claude:/home/bridge/.claude:rw
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
-      - /home/collin/.ssh:/home/bridge/.ssh:rw
+      # .ssh 整体只读；仅 known_hosts 单文件可写（ssh accept-new 以 O_APPEND
+      # 原地追加，不 rename，单文件 bind mount 的 inode 保持有效）。
+      - /home/collin/.ssh:/home/bridge/.ssh:ro
+      - /home/collin/.ssh/known_hosts:/home/bridge/.ssh/known_hosts:rw
     tmpfs:
       - /tmp
     pids_limit: 64
@@ -315,7 +318,10 @@ services:
     <<: *control-image
     container_name: bridge-path-mirror
     volumes:
-      - /home/collin/.ssh:/home/bridge/.ssh:rw
+      # .ssh 整体只读；仅 known_hosts 单文件可写（path-mirror 的 ensure_known_hosts
+      # 及 ssh accept-new 均以 O_APPEND 原地追加，不 rename）。
+      - /home/collin/.ssh:/home/bridge/.ssh:ro
+      - /home/collin/.ssh/known_hosts:/home/bridge/.ssh/known_hosts:rw
       - /home/collin/bridge/deploy/exec-path-mirror.sh:/home/bridge/deploy/exec-path-mirror.sh:ro
     tmpfs:
       - /tmp
