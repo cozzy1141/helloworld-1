@@ -3,7 +3,7 @@
 日期：2026-12-02
 分支：`fix/hibernate-wake-rebind-20261202`
 基线：`main` @ `34fec3e368e8878b725986d0fd6eeaad4c5db9df`
-实现提交：`58937da2d6760eac6d48c61407793f0052e5c11a`（本报告落盘前的分支头；
+实现提交：`869892815d90862f819bf9d6d667c3f9a36d5db3`（本报告落盘前的分支头；
 本报告单独提交只新增本文件）
 前置提交：`69e6f6558548f2780bc43ddfebde791768e42060`（RC1–RC4 主体）
 
@@ -77,7 +77,7 @@
 | `internal/sessionclient/input.go` | `Input.RebaseTo(base)`：把新进程缓冲整体平移到旧 stdin 偏移之后 |
 | `cmd/acp-remote/resume_state.go` | 0600 原子持久化 `{sid, backend, executorSessionID, resumeToken, lastSeen, remoteCwd}`，按 sid 的 sha256 命名；`BRIDGE_RESUME_SESSION_ID` 启动加载；输出水位 2s 节流落盘；`resume_expired` 删除失效凭据 |
 | `cmd/acp-remote/main.go` | 新建 runner 时初始化 resume store；Welcome/noteSessionID 持久化；`runSession` 加载 `ResumeFrom`；`OnHead` 持久化；`resume_expired` 丢弃死 token；工作区预同步加 `unsafeWorkspaceRoot`、不可读文件 typed fast-fail、推送起止日志 |
-| `cmd/acp-remote/session_load.go` | `session/load` 唤醒门：非 attach 时先 `pushSession`；失败/无文件/超时回显式 JSON-RPC 错误并丢弃该行；记录 codeg 的 external_id 供下次持久化 |
+| `cmd/acp-remote/session_load.go` | `session/load` 唤醒门：有持久凭据时先等 thaw 落定（8s），成功则跳过推送；冷恢复才 `pushSession`。失败/无文件/超时回显式 JSON-RPC 错误并丢弃该行；记录 codeg 的 external_id 供下次持久化 |
 | `cmd/acp-remote/deferred.go` | 记住本次是 `session/load`；延迟绑定时 `degraded`（空 header）直接 `deferred_bind_failed`，不提交空会话 |
 | `internal/archive/workspace_manifest.go` / `tar.go` | `UnreadableFileError{Path,Err}` + `IsUnreadableFile`；仅 EACCES/EPERM 升级为硬失败，EIO 等仍 fail-open |
 | `internal/dispatch/ledger.go` | `Event.PID`；`startedLiveAt`（kill(pid,0)+24h 兜底）；每次 claim 先 `reapStaleLocked`；`ExpireStale` 启动清理；`terminal` 改为按最新 started/abandoned 判定 |
@@ -116,7 +116,7 @@
 
 ```text
 $ /opt/go1.27.4/bin/go test ./...
-# 全部 ok，0 FAIL（52 个有测试的包 + 无测试包）
+# 全部 ok，0 FAIL（47 个有测试的包 + 无测试包）
 ```
 
 改动包的 `-race`：
@@ -213,9 +213,9 @@ BRIDGE_RESUME_SESSION_ID=<sessionId>
 
 ```text
 $ git ls-remote origin refs/heads/fix/hibernate-wake-rebind-20261202
-58937da2d6760eac6d48c61407793f0052e5c11a	refs/heads/fix/hibernate-wake-rebind-20261202
+869892815d90862f819bf9d6d667c3f9a36d5db3	refs/heads/fix/hibernate-wake-rebind-20261202
 $ git rev-parse HEAD
-58937da2d6760eac6d48c61407793f0052e5c11a
+869892815d90862f819bf9d6d667c3f9a36d5db3
 ```
 
 仅推送分支，未触碰 `main`。
