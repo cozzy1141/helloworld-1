@@ -1,0 +1,21 @@
+# push 自证（仅分支 oa-vault-deploy-switch-20261202，禁推 main）
+
+分支起点（push 前核）：891733d77c49b82ac5ae43bf06ebdaf6c941dfa6
+main 起点（push 前核）：5b3449cff3f48a8215021d4310b795825cf93969
+
+## 分段 1（G1/G2 证据）
+- 提交：af25650 test(oa-vault-deploy-switch): G1 change gate + G2 dual-tree suite evidence
+- push：891733d..af25650 HEAD -> oa-vault-deploy-switch-20261202（普通 push，无 force）
+- push 后 ls-remote：
+  - main = 5b3449cff3f48a8215021d4310b795825cf93969（未变）
+  - oa-vault-deploy-switch-20261202 = af25650dbd091ddc4fc11f9b04ae5e243d4a3b6d
+
+## 分段 2（G3–G6 证据）
+- 提交：1a1d7a7 test(oa-vault-deploy-switch): G3-G6 real-device six-phase, before/after, rollback evidence
+- push：af25650..1a1d7a7 HEAD -> oa-vault-deploy-switch-20261202（普通 push，无 force）
+- push 后 ls-remote：
+  - main = 5b3449cff3f48a8215021d4310b795825cf93969（未变）
+  - oa-vault-deploy-switch-20261202 = 1a1d7a7e689a82248cace42f9e5ee754cd9272cf
+
+## 分段 3（G7 报告）
+- 提交与 push 结果见本节下方追加（append）。
