@@ -976,7 +976,10 @@ var CONTAINER_CSP = [
   "script-src 'unsafe-inline' 'unsafe-eval' https://esm.sh https://cdn.jsdelivr.net",
   "connect-src 'self' https://esm.sh https://cdn.jsdelivr.net https://*.webcontainer.io https://*.stackblitz.io https://*.staticblitz.com https://registry.npmjs.org data: blob:",
   "worker-src blob: https://*.webcontainer.io https://*.stackblitz.io",
-  "frame-src https://*.webcontainer.io https://*.stackblitz.io",
+  // frame-src 必须同时放行 bare `https://stackblitz.com`：WebContainer.boot() 在本页内联
+  // 挂一个 stackblitz.com 的 iframe（不是 *.stackblitz.io 子域）。1876 真机复测里删掉它
+  // 会让 boot 永远停在 boot() 上（70s 挂死）；无 CSP 同页 12s 完成，故这是 V3 根因。
+  "frame-src https://stackblitz.com https://*.webcontainer.io https://*.stackblitz.io",
   "style-src 'unsafe-inline'",
   "img-src data: blob:",
   "font-src data:",
@@ -1407,6 +1410,7 @@ var LAB_HTML = `<!doctype html>
   h1 small{font-weight:400;color:#7d8798;font-size:12px;margin-left:8px}
   .badge{padding:2px 8px;border-radius:999px;border:1px solid #343841;color:#9aa3b2;font-size:12px;white-space:nowrap}
   .badge.ok{color:#7ee2a8;border-color:#2c6a49}
+  .badge.warn{color:#f0cf9a;border-color:#7a6237}
   .badge.bad{color:#f0a5a5;border-color:#7a3b3b}
   button{background:#1c2029;color:#e6e8ec;border:1px solid #343841;border-radius:6px;
     padding:6px 11px;cursor:pointer;font:inherit}
@@ -1462,7 +1466,7 @@ var LAB_HTML = `<!doctype html>
       <button id="btn-run" class="primary">运行项目</button>
       <button id="btn-stop" class="danger" disabled>停止</button>
       <button id="btn-popup">新窗口打开</button>
-      <span class="badge" id="b-state">就绪</span>
+      <span class="badge" id="b-state">待启动</span>
     </div>
   </header>
 
@@ -1614,6 +1618,56 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
   function setBadge(id, ok, text) { var e = $(id); e.className = 'badge ' + (ok ? 'ok' : 'bad'); e.textContent = text; }
   function allowed(e) { return e.source === parent || e.source === window || (opener && e.source === opener); }
 
+  // ── 启动状态机（badge 只说真话） ──
+  // idle（待启动）→ booting（启动中 + 已耗时）→ ready（就绪）｜failed（启动失败：可读原因）。
+  // 铁律：「就绪」只能在 WebContainer.boot() 真正 resolve（booted=true）之后出现；
+  //       boot 进行中必须是「启动中」，超时/报错必须是失败态。1876 登记的
+  //       「boot 挂死仍显示就绪」就是这个恒亮 badge 的产物。
+  //       运行期（runActive）b-state 由 run() 自己维护（运行中/已结束/…），本机不抢字，
+  //       但 b-boot 仍始终跟随真实 boot 状态。
+  var BOOT_TIMEOUT_MS = 60000;
+  var BOOT_STATE_TEXT = { idle: '待启动', booting: '启动中', ready: '就绪', failed: '启动失败' };
+  var bootState = 'idle', bootReason = '', bootAt = 0;
+  var bootTimeoutTimer = null, bootTickTimer = null, runActive = false;
+
+  function bootTimeoutMs() { var v = Number(window.__piLabBootTimeoutMs); return v > 0 ? v : BOOT_TIMEOUT_MS; }
+  function bootElapsedSec() { return bootAt ? Math.max(0, Math.round((Date.now() - bootAt) / 1000)) : 0; }
+  function shortReason(s) { s = String(s || '').replace(/\s+/g, ' '); return s.length > 72 ? s.slice(0, 71) + '…' : s; }
+  function clearBootTimers() {
+    if (bootTimeoutTimer) { clearTimeout(bootTimeoutTimer); bootTimeoutTimer = null; }
+    if (bootTickTimer) { clearInterval(bootTickTimer); bootTickTimer = null; }
+  }
+  function paintBootState() {
+    var el = $('b-boot');
+    if (el) {
+      el.className = 'badge ' + (bootState === 'ready' ? 'ok' : bootState === 'failed' ? 'bad' : bootState === 'booting' ? 'warn' : '');
+      el.className = el.className.replace(/\s+$/, '');
+      el.textContent = bootState === 'ready' ? '运行时：就绪'
+        : bootState === 'booting' ? '运行时：启动中 '
+        : bootState === 'failed' ? '运行时：启动失败'
+        : '运行时：未启动';
+    }
+    var st = $('b-state'); if (!st) return;
+    if (runActive) return;
+    var text = BOOT_STATE_TEXT[bootState] || bootState;
+    var cls = 'badge';
+    if (bootState === 'booting') { text = '启动中 ' + bootElapsedSec() + 's'; cls = 'badge warn'; }
+    else if (bootState === 'ready') { cls = 'badge ok'; }
+    else if (bootState === 'failed') { cls = 'badge bad'; if (bootReason) text = '启动失败：' + shortReason(bootReason); }
+    st.className = cls;
+    st.textContent = text;
+    st.title = bootState === 'failed' && bootReason ? '启动失败：' + bootReason : text;
+  }
+  function setBootState(s, reason) {
+    bootState = s; bootReason = s === 'failed' ? String(reason || '') : '';
+    clearBootTimers();
+    if (s === 'booting') {
+      bootAt = Date.now();
+      bootTickTimer = setInterval(paintBootState, 1000);
+    }
+    paintBootState();
+  }
+
   function status(extra) {
     var m = { type: 'pi-lab-status' };
     var c = caps();
@@ -1627,7 +1681,8 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
     var c = caps();
     setBadge('b-iso', c.isolated, c.isolated ? '隔离：已启用' : '隔离：未启用');
     setBadge('b-sab', c.sab, c.sab ? 'SAB：可用' : 'SAB：不可用');
-    setBadge('b-boot', c.booted, c.booted ? '运行时：就绪' : '运行时：未启动');
+    // boot 徽标不再按 c.booted 静态取字，而是跟随真实启动状态机（idle/booting/ready/failed）。
+    paintBootState();
     if (!c.isolated) {
       log('[能力检测] crossOriginIsolated=false，WebContainer 需要 COOP/COEP。', 'warn');
       log('  本页响应头已设置 Cross-Origin-Opener-Policy: same-origin 与 Cross-Origin-Embedder-Policy: require-corp。');
@@ -1641,7 +1696,26 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
   function ensureBoot() {
     if (booted) return Promise.resolve(wc);
     if (bootPromise) return bootPromise;
-    if (!self.crossOriginIsolated) return Promise.reject(new Error('未跨源隔离：请点「新窗口打开」，或为父页面配置 COOP/COEP。'));
+    if (!self.crossOriginIsolated) {
+      var isoErr = new Error('未跨源隔离：请点「新窗口打开」，或为父页面配置 COOP/COEP。');
+      setBootState('failed', isoErr.message);
+      log('[boot] 失败：' + isoErr.message, 'err');
+      status({ error: isoErr.message });
+      return Promise.reject(isoErr);
+    }
+    setBootState('booting');
+    var bootSettled = false;
+    // 超时看门狗：boot 挂死（1876 真机 /lab 停留 70s）时 badge 必须转失败态并带可读原因，
+    // 不能永远停在「启动中」更不能撒谎「就绪」。超时后 bootPromise 释放，可重试。
+    bootTimeoutTimer = setTimeout(function () {
+      if (bootSettled) return;
+      var secs = Math.round(bootTimeoutMs() / 1000);
+      var why = '启动超时：' + secs + 's 内未完成 WebContainer.boot()，检查网络/控制台与 /lab 的 CSP frame-src（boot 需要 https://stackblitz.com iframe）';
+      bootPromise = null;
+      setBootState('failed', why);
+      log('[boot] 超时：' + why, 'err');
+      status({ error: why, bootState: bootState });
+    }, bootTimeoutMs());
     bootPromise = (function () {
       var factory = window.__piWebContainerFactory;
       var loaded = factory
@@ -1653,7 +1727,7 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
         log('[boot] WebContainer.boot({coep:"' + COEP + '"}) ...');
         return WebContainer.boot({ coep: COEP });
       }).then(function (instance) {
-        wc = instance; booted = true;
+        wc = instance; booted = true; bootSettled = true; clearBootTimers();
         wc.on('error', function (e) { log('[error] ' + (e && e.message || e), 'err'); });
         wc.on('server-ready', function (port, url) {
           serverPort = port; serverUrl = url;
@@ -1669,21 +1743,24 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
           log('[server] ready on ' + port + ' -> ' + url, 'ok');
         });
         wc.on('port', function (port, type) { log('[port] ' + port + ' ' + (type || '')); });
-        setBadge('b-boot', true, '运行时：就绪');
+        // 只有走到这里（WebContainer.boot() 真正 resolve）才允许出现「就绪」。
+        setBootState('ready');
         log('[boot] 就绪。', 'ok');
         status();
         return wc;
       });
     })().catch(function (e) {
+      bootSettled = true;
+      clearBootTimers();
       bootPromise = null;
       var msg = String(e && e.message || e);
+      setBootState('failed', msg);
       log('[boot] 失败：' + msg, 'err');
       status({ error: msg });
       throw e;
     });
     return bootPromise;
   }
-
   function toTree(flat) {
     var root = {};
     Object.keys(flat || {}).forEach(function (p) {
@@ -1738,6 +1815,8 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
     runToken = spec.token || ('pilab-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6));
     runStart = Date.now(); runLogs = [];
     $('console').innerHTML = '';
+    runActive = true; // 运行期 b-state 归 run() 管（运行中/已结束/…），boot 状态机不抢字
+    $('b-state').className = 'badge';
     $('b-state').textContent = '运行中'; $('btn-stop').disabled = false;
     resetPreview(); stopProc();
 
@@ -1797,7 +1876,7 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
     }).catch(function (e) {
       var msg = String(e && e.message || e);
       var res = { type: 'pi-lab-result', token: runToken, logs: runLogs, error: msg, durationMs: Date.now() - runStart };
-      out(res); log('[run] 失败：' + msg, 'err'); $('b-state').textContent = '失败'; $('btn-stop').disabled = true;
+      out(res); log('[run] 失败：' + msg, 'err'); $('b-state').textContent = '失败：' + shortReason(msg); $('b-state').title = '失败：' + msg; $('btn-stop').disabled = true;
       return res;
     });
   }
@@ -1822,7 +1901,8 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
       stopProc();
       try { if (wc) wc.teardown(); } catch (err) {}
       wc = null; booted = false; bootPromise = null; resetPreview();
-      setBadge('b-boot', false, '运行时：未启动');
+      runActive = false;
+      setBootState('idle');
       log('[teardown] 已释放实例'); status();
     }
   });
@@ -1841,6 +1921,8 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
   window.__piLabCaps = caps;
   window.__piLabProbe = status;
   window.__piLabSetTemplate = loadTemplate;
+  // 供自动化（agent-browser）直接读真实状态：不可能通过与 badge 文字不一致来“作弊”。
+  window.__piLabBootState = function () { return { state: bootState, reason: bootReason, booted: booted, elapsedSec: bootState === 'booting' ? bootElapsedSec() : 0, badgeState: ($('b-state') || {}).textContent || '' }; };
 
   var qs = new URLSearchParams(location.search);
   loadTemplate(qs.get('template') || 'static');
