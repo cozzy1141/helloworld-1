@@ -20,6 +20,13 @@ import (
 // 握手里声明 mux=2；只有 relay 在应答里回了 mux=2 才启用 v2 帧。
 // 旧 relay 不认识这个字段，应答里就没有，隧道自动以 v1 兼容模式运行。
 func Dial(ctx context.Context, registerURL, name, token string, opt tunnel.Options) (*tunnel.Mux, error) {
+	return DialWithLease(ctx, registerURL, name, token, "", opt)
+}
+
+// DialWithLease 与 Dial 相同，但多带一个租约标识 lease。colab 执行端把它由
+// bootstrap 注入（BRIDGE_LEASE_ID / -lease-id），relay 的 colab 组据此校验
+// 注册是否对应一条活跃租约。lease 为空时行为与 Dial 完全一致（旧执行端兼容）。
+func DialWithLease(ctx context.Context, registerURL, name, token, lease string, opt tunnel.Options) (*tunnel.Mux, error) {
 	d := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
 		ReadBufferSize:   32 << 10,
@@ -41,8 +48,9 @@ func Dial(ctx context.Context, registerURL, name, token string, opt tunnel.Optio
 	}
 	msg, _ := json.Marshal(registerMsg{
 		Name: name, TS: ts, Nonce: nonce,
-		Sig: auth.Sign(token, ts, nonce, "REGISTER", name, "", ""),
-		Mux: 2,
+		Sig:   auth.Sign(token, ts, nonce, "REGISTER", name, "", ""),
+		Mux:   2,
+		Lease: lease,
 	})
 	_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {

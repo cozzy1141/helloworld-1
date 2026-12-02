@@ -59,6 +59,18 @@ type Config struct {
 	MaxConns int
 	// Tunnel 调整隧道参数（测试用来缩短心跳）；V2 字段由握手协商决定，这里的值被忽略。
 	Tunnel tunnel.Options
+	// GroupKind 是本 relay group 的类型："colab" 或 "agent"（空=未标注，测试默认）。
+	// colab 组的注册额外校验租约；agent 组注册成功会打告警（执行端本应已下线）。
+	GroupKind string
+	// LeaseFile 是活跃租约元数据文件（colab 组用来校验注册方呈现的 lease 标识），
+	// 与 executor.Policy.LeaseFile 对应，格式见 sched 发布的 colab-lease.json。
+	LeaseFile string
+	// RequireLease 为 true 时，colab 组注册必须呈现与 LeaseFile 中活跃租约一致的
+	// lease 标识，否则拒绝（无活跃租约或标识不符）。agent 组不走这条校验。
+	RequireLease bool
+	// LeaseGrace 为 true 时，colab 组允许缺省 lease 标识的注册（仅告警），供执行端
+	// 升级的过渡窗口使用；lease 标识存在但不符时仍然拒绝。
+	LeaseGrace bool
 	// DeathSink 接收异常断开的死亡信号（写共享事件文件 + 死亡标记文件）。
 	// nil 时只在内存里记一份（/v1/agents 的 dead 可见），不落盘。
 	DeathSink DeathSink
@@ -472,6 +484,78 @@ func (s *Server) token() string {
 	return s.cfg.Token
 }
 
+// leaseFileEntry 是活跃租约文件里的单条租约（只取校验需要的字段）。
+// 与 sched.ColaLease / colab-lease.json 对齐；这里用最小本地结构避免 relay
+// 反向依赖 sched（会引入更粗的耦合）。
+type leaseFileEntry struct {
+	Backend   string `json:"backend"`
+	ID        string `json:"id"`
+	Status    string `json:"status"`
+	Relay     string `json:"relay,omitempty"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+}
+
+type leaseFileDoc struct {
+	Leases []leaseFileEntry `json:"leases"`
+}
+
+// leaseActive 报告一条租约是否处于可注册的活跃态：status 为 active（或旧文件
+// 未写 status 时按活跃处理），且未过 expires_at。
+func (l leaseFileEntry) leaseActive(now int64) bool {
+	if l.ExpiresAt != 0 && l.ExpiresAt < now {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(l.Status)) {
+	case "", "active", "running":
+		return true
+	default:
+		return false
+	}
+}
+
+// verifyLease 校验注册方呈现的 lease 标识是否与活跃租约文件一致。
+// 返回空串表示通过；否则返回拒绝原因（用于 noteReject + 日志）。
+//
+// 语义：
+//   - lease 为空：LeaseGrace 过渡期放行（仅告警）；否则拒绝（缺 lease 标识）。
+//   - lease 非空：必须能在活跃租约文件里找到 backend==name 且 id==lease 的活跃条目，
+//     否则拒绝。区分"无活跃租约"与"标识不符"两种原因以便排查。
+func (s *Server) verifyLease(name, lease string) string {
+	if lease == "" {
+		if s.cfg.LeaseGrace {
+			s.cfg.Logf("WARN REGISTER lease grace: name=%s 未带 lease 标识（过渡期放行，请尽快升级执行端）", name)
+			return ""
+		}
+		return "缺少 lease 标识"
+	}
+	if s.cfg.LeaseFile == "" {
+		return "relay group 未配置 lease_file，无法校验租约"
+	}
+	raw, err := os.ReadFile(s.cfg.LeaseFile)
+	if err != nil {
+		return "读取活跃租约文件失败: " + err.Error()
+	}
+	var doc leaseFileDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "活跃租约文件解析失败: " + err.Error()
+	}
+	now := time.Now().Unix()
+	backendSeen := false
+	for _, l := range doc.Leases {
+		if l.Backend != name {
+			continue
+		}
+		backendSeen = true
+		if l.ID == lease && l.leaseActive(now) {
+			return ""
+		}
+	}
+	if backendSeen {
+		return "lease 标识与活跃租约不符"
+	}
+	return "无活跃租约"
+}
+
 // Enabled 报告这个 relay group 当前是否接受新注册。
 func (s *Server) Enabled() bool { return s.enabled.Load() }
 
@@ -665,12 +749,15 @@ func (s *Server) Handler() http.Handler {
 
 // registerMsg 是注册握手的首帧。Mux 是 v2 新增字段：旧 relay 会忽略它，
 // 旧执行端不会发它，两种情况都自然落回 v1。
+// Lease 是租约标识：colab 组（RequireLease）用它把注册绑定到活跃租约；
+// 旧执行端不发（空串），relay 仅在该 group 要求时据此拒绝或按过渡期策略放行。
 type registerMsg struct {
 	Name  string `json:"name"`
 	TS    string `json:"ts"`
 	Nonce string `json:"nonce"`
 	Sig   string `json:"sig"`
 	Mux   int    `json:"mux,omitempty"`
+	Lease string `json:"lease,omitempty"`
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -725,6 +812,16 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		ws.Close()
 		return
 	}
+	// colab 组：注册必须绑定到活跃租约（共享 token 只证明"知道密钥"，不证明
+	// "持有活跃租约"）。无活跃租约或 lease 标识不符一律拒绝并记日志。
+	if s.cfg.RequireLease {
+		if reason := s.verifyLease(msg.Name, msg.Lease); reason != "" {
+			s.noteReject(msg.Name, reason)
+			s.cfg.Logf("REGISTER lease reject name=%s lease=%q: %s", msg.Name, msg.Lease, reason)
+			ws.Close()
+			return
+		}
+	}
 
 	v2 := msg.Mux >= 2
 	ack := "OK " + msg.Name
@@ -764,6 +861,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			msg.Name, old.remote, time.Since(old.since).Round(time.Second), st.Streams, st.Opened)
 	}
 	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d", msg.Name, ag.remote, muxVer(v2))
+	// agent 组（18880）的执行端 2026-11-28 已下线：此时仍有人用共享 token 注册
+	// 成功，极可能是误配或伪造，打告警以便被抓出来核查。token 校验不变。
+	if s.cfg.GroupKind == "agent" {
+		s.cfg.Logf("WARN REGISTER agent 组注册成功 name=%s remote=%s（该组执行端本应已下线，请核查是否为误配/伪造）",
+			msg.Name, ag.remote)
+	}
 	// 重新注册即恢复：清掉上一次异常断开留下的死亡标记（内存 + 共享文件）。
 	if s.clearExecutorDead(msg.Name) {
 		s.cfg.Logf("DEATH-SIGNAL name=%s cleared（重新注册成功）", msg.Name)

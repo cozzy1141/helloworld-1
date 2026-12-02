@@ -70,14 +70,24 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 	if len(sinks) > 0 {
 		death = sinks[0]
 	}
+	// colab 组：注册额外绑定活跃租约（LeaseFile 来自策略同名字段）；
+	// 非 colab（agent 这类常驻执行端）只验 token，注册成功打告警。
+	groupKind := "agent"
+	if pols[0].IsColab() {
+		groupKind = "colab"
+	}
 	cfg := relay.Config{
 		TokenSource: relay.TokenSourceFromFile(tokenFile),
 		Backends:    names,
 		BackendsSource: func() []relay.BackendSpec {
 			return policyBackendsFor(dir, port, tokenFile)
 		},
-		MaxConns:  maxConns,
-		DeathSink: death,
+		MaxConns:     maxConns,
+		GroupKind:    groupKind,
+		LeaseFile:    pols[0].LeaseFile,
+		RequireLease: pols[0].IsColab(),
+		LeaseGrace:   os.Getenv("BRIDGE_RELAY_LEASE_GRACE") == "1",
+		DeathSink:    death,
 		Logf: func(format string, args ...any) {
 			all := make([]any, 0, len(args)+1)
 			all = append(all, id)

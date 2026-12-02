@@ -12,7 +12,7 @@
 - [x] 2. compose.control.yml .ssh 挂载只读化
 - [ ] 3. colab 容器 .ssh 挂载核实
 - [x] 4. local 后端 allowed_roots 白名单收紧
-- [ ] 5. relay 注册绑定租约
+- [x] 5. relay 注册绑定租约
 - [ ] 6. config-guard 仓库同步
 
 ---
@@ -95,3 +95,40 @@
 - `go test ./cmd/bridge/ ./internal/router/ ./internal/dash/`：全部 ok（25.1s / 7.7s / 6.8s）。
 
 **部署说明**：线上 `~/.config/bridge/backends.json` 需按上面目标值写入 `allowed_roots.local`（data 改动，非重启；`bridge exec` 每次新建 Router 读文件，即时生效；dash 长驻 Router 走 Reload 生效）。由监督轮在部署窗口统一写入并备份，见文末部署清单。
+
+---
+
+## 5. relay 注册绑定租约
+
+**现状核实**：注册协议 `registerMsg{Name, TS, Nonce, Sig, Mux}` 只有共享 token 的 HMAC 验签（`auth.Sign/Verify`），**无租约标识字段**。colab 组与 agent 组共用同一套 token 校验，无法区分"某 backend 名的注册是否对应一条真实在跑的 colab 租约"。租约文件 `colab-lease.json` 由 `internal/sched` 维护（`ColabLease{Backend, Account, ID, Status, Role, Relay, ExpiresAt}`，`ID` 即 lease_id）。
+
+**最小协议扩展**（不破坏旧兼容）：在 `registerMsg` 增加可选字段 `Lease string`（JSON `lease,omitempty`）。签名 `auth.Sign/Verify` 的入参**不变**（lease 不进 HMAC），故旧 relay 收到新执行端带 lease 的注册会忽略该字段照常工作；反向兼容窗口内新旧互通。
+
+**执行端（本仓库）改动**：
+- `internal/relay/dial.go`：`Dial` 改为 `DialWithLease(..., lease="")` 的薄封装，新增 `DialWithLease` 把 lease 填入 `registerMsg.Lease`；lease 为空时与旧行为完全一致。
+- `cmd/bridge/serve.go`：新增 `-lease-id`（env `BRIDGE_LEASE_ID`，**缺省回落到 `BRIDGE_RUNTIME_ID`**）。回落是关键：colab bootstrap 早已设置 `BRIDGE_RUNTIME_ID = lease_id`（见下），因此**无需改 colab-lab** 即可带上租约标识；agent 执行端两变量都不设 → lease 空 → 不触发租约校验。
+- `cmd/bridge/relaygroups.go`：按策略 `IsColab()` 决定 `GroupKind`，并透传 `LeaseFile`、`RequireLease=IsColab()`、`LeaseGrace=(env BRIDGE_RELAY_LEASE_GRACE==1)` 进 `relay.Config`。
+
+**relay 侧校验**（`internal/relay/relay.go`）：
+- `Config` 新增 `GroupKind / LeaseFile / RequireLease / LeaseGrace`。
+- `handleRegister` 在既有 replay 防护之后、签发 OK 之前：`RequireLease` 为真时调 `verifyLease(name, lease)`，返回拒绝原因就 `noteReject` + 记日志 + 关连接。
+- `verifyLease`：lease 为空 → grace 模式下放行并告警、否则"缺少 lease 标识"；无现役租约→"无活跃租约"；有活跃租约但 backend/ID 不匹配→"lease 标识与活跃租约不符"。`leaseActive` 接受 `Status` 为空/`active`/`running` 且未过期（与 sched 的 HOLDING/active 语义对齐）。
+- agent 组（18880，执行端本应已下线）：仅验 token，但注册成功打 `WARN REGISTER agent 组注册成功 ...`，便于发现误配/伪造。
+
+**colab-lab bootstrap 注入点**（**无需改动**，说明如下）：`harness/colab_templates.py:start_bridge` 已设置 `env["BRIDGE_RUNTIME_ID"] = str(RUNTIME_ID or "")`，而 `executor_lease.py:build_bootstrap` 传入 `RUNTIME_ID = lease_id`（`executor_lease.py:582`）。本仓库 serve 的回落在新执行端二进制生效后，即自动把 lease_id 带到注册里。若未来希望显式解耦，可在 `colab_templates.py:start_bridge` 追加一行 `env["BRIDGE_LEASE_ID"] = str(RUNTIME_ID or "")`（colab-lab 非 git，随其自身发布流程处理，不在本仓库提交范围）。
+
+**测试**（`internal/relay/relay_lease_test.go`，全部 PASS）：
+- `TestRegisterLeaseAcceptsActiveLease`：有效活跃租约放行。
+- `TestRegisterLeaseRejectsMissingLease`：无 lease 被拒。
+- `TestRegisterLeaseRejectsMismatch`：ID 不匹配被拒。
+- `TestRegisterLeaseRejectsNoActiveLease`：无活跃租约被拒。
+- `TestRegisterLeaseRejectsExpired`：过期租约被拒。
+- `TestRegisterLeaseGrace`：`LeaseGrace` 下缺省放行。
+- `TestRegisterAgentGroupWarns`：agent 组注册成功后打 WARN。
+- 另：`go build ./...` rc=0；`go vet ./internal/relay/ ./cmd/bridge/` 通过；`go test ./internal/relay/`、`go test ./cmd/bridge/` 均 ok。
+
+**向后兼容 / 部署顺序（关键）**：
+- **旧 relay + 新执行端**：旧 relay 忽略 `lease` 字段，照常接受 → 安全。
+- **新 relay（colab 组 RequireLease）+ 旧执行端**：旧执行端不带 lease → 被拒。因此上线顺序必须是**先部署执行端（colab 镜像/二进制，携带 lease），再滚动 relay**；否则 colab 组会在 relay 先升级时短暂拒绝注册。
+- 逃生口：relay 进程设 `BRIDGE_RELAY_LEASE_GRACE=1` 可临时放过"无活跃租约"的注册（仍记日志），用于执行端尚未就绪的过渡窗口；确认执行端全量带 lease 后应关闭。
+- agent 组不受 RequireLease 影响，仅有 WARN 告警，无兼容风险。
