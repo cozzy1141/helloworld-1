@@ -1,0 +1,11 @@
+S3 merge lane — main push proof (no force, plain FF push)
+
+pre-push main (ls-remote):        7735046da53769a70d3aea82de7f76c7f3d8b97e
+merge commit (tree == predicted): 68be0a9e141f17568ac0f290dd3b89ccb4f614c7  tree=03361c22e82062513ae43beb6fa2f06d847e3206
+report commit (merge + evidence): 6105780f6214da332d600e94e82f73d072dc45af
+push output:                      7735046..6105780  HEAD -> main  
+post-push ls-remote main:         6105780f6214da332d600e94e82f73d072dc45af
+post-push ls-remote lane branch:  6105780f6214da332d600e94e82f73d072dc45af
+fast-forward check:               yes (6105780 descends from 7735046, no force)
+rollback equivalence:             revert(-m1) tree 351b05a == first-parent tree; +revert attestation -> 2acaa0a == pre-merge main tree
+note: this evidence file is a docs-only child commit of 6105780; final head = last push output line in the lane log.
