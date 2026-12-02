@@ -158,10 +158,135 @@ func TestLeaseProbeURLByAccount(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := c.leaseProbeURL(tc.lease); got != tc.want {
+			if got := c.leaseProbeURL(tc.lease, nil); got != tc.want {
 				t.Fatalf("leaseProbeURL(%+v) = %q，期望 %q", tc.lease, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestLeaseProbeURLRelayFallback 覆盖 relay backend_states 的兜底顺序：
+// 静态表/Endpoint 都没有时才用 listen addr；bind 失败与非法 addr 不探测。
+func TestLeaseProbeURLRelayFallback(t *testing.T) {
+	c := &Collector{cfg: Config{}}
+	states := map[string]RelayBackendState{
+		"colab-h": {Name: "colab-h", Addr: "127.0.0.1:19014", Listen: true},
+		"colab-g": {Name: "colab-g", Addr: "127.0.0.1:19015", Listen: false, Error: "bind: address already in use"},
+		"colab-f": {Name: "colab-f", Addr: "not-a-host-port", Listen: true},
+		"colab-a": {Name: "colab-a", Addr: "127.0.0.1:19999", Listen: true},
+	}
+	cases := []struct {
+		name  string
+		lease sched.ColabLease
+		want  string
+	}{
+		{
+			name:  "new account unknown to static table uses relay listen addr",
+			lease: sched.ColabLease{Backend: "colab-h", Account: "cozzy1178"},
+			want:  "http://127.0.0.1:19014",
+		},
+		{
+			name:  "relay bind failed is not probed",
+			lease: sched.ColabLease{Backend: "colab-g", Account: "cozzy1174"},
+			want:  "",
+		},
+		{
+			name:  "malformed relay addr falls back to empty",
+			lease: sched.ColabLease{Backend: "colab-f", Account: "cozzy1163"},
+			want:  "",
+		},
+		{
+			name:  "static table keeps priority over relay addr",
+			lease: sched.ColabLease{Backend: "colab-a", Account: "primary"},
+			want:  "http://127.0.0.1:19002",
+		},
+		{
+			name:  "endpoint keeps priority over relay addr",
+			lease: sched.ColabLease{Backend: "colab-h", Account: "cozzy1178", Endpoint: "http://10.0.0.9:19014"},
+			want:  "http://10.0.0.9:19014",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := c.leaseProbeURL(tc.lease, states); got != tc.want {
+				t.Fatalf("leaseProbeURL(%+v) = %q，期望 %q", tc.lease, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestColabCardProbeUsesRelayAddrFallback：新账号不在静态表、租约也无
+// endpoint 时，卡片应使用 relay 上报的 listen addr 真正走健康探测。
+func TestColabCardProbeUsesRelayAddrFallback(t *testing.T) {
+	now := time.Now().Unix()
+	healthy := newHealthServer(t, 1.2, 2, 8)
+	addr := strings.TrimPrefix(healthy.URL, "http://")
+	leaseJSON := fmt.Sprintf(`{"version":1,"leases":[
+		{"backend":"colab-h","account":"cozzy1178","id":"l-h","status":"active","role":"active","expires_at":%d}]}`,
+		now+600)
+	fx := newColabFixture(t, leaseJSON, `{"version":1,"backends":{}}`, `{"version":1,"backends":{}}`, map[string]string{})
+	status := filepath.Join(filepath.Dir(fx.leaseAt), "relay-status.json")
+	if err := relayctl.WriteStatus(status, &relayctl.StatusFile{
+		Updated: now,
+		Groups: []relayctl.GroupStatus{{
+			ID: "18881", Listen: "127.0.0.1:18881", Enabled: true,
+			Members: []string{"colab-h"}, Backends: []string{"colab-h"}, Updated: now,
+			BackendStates: []relayctl.BackendStatus{{
+				Name: "colab-h", Addr: addr, Listen: true,
+			}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fx.cfg.RelayStatusPath = status
+	c := New(loadRouter(t, ""), fx.cfg)
+	b := cardsByName(c.Refresh(context.Background()))["colab-h"]
+	if b.URL != healthy.URL {
+		t.Fatalf("URL = %q，期望 relay addr 回退到 %q", b.URL, healthy.URL)
+	}
+	if !b.OK || b.State != "online" {
+		t.Fatalf("卡片应通过 relay addr 探活成功：%+v", b)
+	}
+	if b.Sessions != 2 {
+		t.Fatalf("画像未更新，Sessions = %d，期望 2", b.Sessions)
+	}
+}
+
+// TestColabCardRelayFallbackSkipsBindFailed：relay 报 listen=false 时不拿
+// 该 addr 探测，卡片保持 no_port，并由 applyRelayState 升级成 bind_failed。
+func TestColabCardRelayFallbackSkipsBindFailed(t *testing.T) {
+	now := time.Now().Unix()
+	healthy := newHealthServer(t, 0.3, 1, 8)
+	addr := strings.TrimPrefix(healthy.URL, "http://")
+	leaseJSON := fmt.Sprintf(`{"version":1,"leases":[
+		{"backend":"colab-g","account":"cozzy1174","id":"l-g","status":"active","role":"active","expires_at":%d}]}`,
+		now+600)
+	fx := newColabFixture(t, leaseJSON, `{"version":1,"backends":{}}`, `{"version":1,"backends":{}}`, map[string]string{})
+	status := filepath.Join(filepath.Dir(fx.leaseAt), "relay-status.json")
+	if err := relayctl.WriteStatus(status, &relayctl.StatusFile{
+		Updated: now,
+		Groups: []relayctl.GroupStatus{{
+			ID: "18881", Listen: "127.0.0.1:18881", Enabled: true,
+			Members: []string{"colab-g"}, Backends: []string{"colab-g"}, Updated: now,
+			BackendStates: []relayctl.BackendStatus{{
+				Name: "colab-g", Addr: addr, Listen: false,
+				Error: "listen tcp " + addr + ": bind: address already in use", FailedAt: now,
+			}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fx.cfg.RelayStatusPath = status
+	c := New(loadRouter(t, ""), fx.cfg)
+	b := cardsByName(c.Refresh(context.Background()))["colab-g"]
+	if b.URL != "" {
+		t.Fatalf("listen=false 不应产生探测地址，URL = %q", b.URL)
+	}
+	if b.State != "bind_failed" {
+		t.Fatalf("State = %q，期望 bind_failed（%+v）", b.State, b)
+	}
+	if b.OK || b.Sessions != 0 {
+		t.Fatalf("bind_failed 卡片不应被探活：%+v", b)
 	}
 }
 

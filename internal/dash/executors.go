@@ -22,9 +22,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -193,7 +195,9 @@ func (p *ProxyStatusFile) infoFor(names []string, now time.Time) *ProxyInfo {
 // 的 backend 只是 "colab"、relay 字段也不一定是后端名。账号匹配不到再
 // 退回按后端名/relay 名匹配。endpoint 只有是 http(s) 地址时才兜底使用，
 // 避免把机器 id 或 wss 注册地址当健康地址；不会回落到代理入口地址。
-func (c *Collector) leaseProbeURL(l sched.ColabLease) string {
+// 最后才用 relay 上报的 backend_states：新账号不在编译期静态表里、租约也
+// 没带 endpoint 时，relay 实际监听的 addr 是唯一可信的端口来源。
+func (c *Collector) leaseProbeURL(l sched.ColabLease, relayStates map[string]RelayBackendState) string {
 	if c.cfg.LeaseURL != nil {
 		if u := strings.TrimSpace(c.cfg.LeaseURL(l)); u != "" {
 			return u
@@ -206,7 +210,8 @@ func (c *Collector) leaseProbeURL(l sched.ColabLease) string {
 			}
 		}
 	}
-	for _, n := range []string{l.Backend, l.Relay} {
+	names := []string{l.Backend, l.Relay}
+	for _, n := range names {
 		n = strings.TrimSpace(n)
 		if n == "" {
 			continue
@@ -219,6 +224,33 @@ func (c *Collector) leaseProbeURL(l sched.ColabLease) string {
 	}
 	if ep := strings.TrimSpace(l.Endpoint); strings.HasPrefix(ep, "http://") || strings.HasPrefix(ep, "https://") {
 		return ep
+	}
+	return relayProbeURL(relayStates, names...)
+}
+
+// relayProbeURL 从 relay 的 backend_states 里取同后端名、且确实在监听的
+// addr 做探测地址。listen=false（绑端口失败）的 backend 不能探测，地址
+// 不是合法 host:port 时也直接放弃，让卡片安全回退到 no_port。
+func relayProbeURL(relayStates map[string]RelayBackendState, names ...string) string {
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		bs, ok := relayStates[name]
+		if !ok || !bs.Listen {
+			continue
+		}
+		addr := strings.TrimSpace(bs.Addr)
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || strings.TrimSpace(host) == "" {
+			continue
+		}
+		p, err := strconv.Atoi(port)
+		if err != nil || p <= 0 || p > 65535 {
+			continue
+		}
+		return "http://" + addr
 	}
 	return ""
 }
@@ -568,7 +600,7 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 		if expires == 0 {
 			card.RemainingS = 0
 		}
-		if url := c.leaseProbeURL(l); url != "" {
+		if url := c.leaseProbeURL(l, relayStates); url != "" {
 			card.URL = url
 			targets = append(targets, healthTarget{name: name, url: url})
 		} else {
