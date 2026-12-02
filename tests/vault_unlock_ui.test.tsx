@@ -35,7 +35,7 @@ import {
   type VaultSession,
   type VaultVisibilitySource,
 } from "../src/execution/vault-session.ts";
-import { VAULT_PANEL_NOTICE, VaultUnlockPanel } from "../src/ui/VaultUnlockPanel.tsx";
+import { VAULT_PANEL_NOTICE, VaultUnlockPanel, describeUnlockFailure } from "../src/ui/VaultUnlockPanel.tsx";
 
 const require = createRequire(import.meta.url);
 const { JSDOM } = require("jsdom") as {
@@ -563,6 +563,277 @@ test("V10 idle timeout through the panel surface flips the visible status to 已
       textOf(win, "vault-unlock-status"),
     );
     assert.equal(resolver.locked, true);
+  } finally {
+    await react.act(async () => {
+      root.unmount();
+    });
+    session.dispose();
+    cleanup();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * V4 conditional-gap regression (V11–V17, lane oa-14c2-vault-fix-r1).
+ *
+ * 2005 复验 §4.4 实测：只注入 `credentialResolver`（`verifyKey == null`）时，
+ * 错口令 ACCEPTED、`status=unlocked`、`resolverLocked=false`；首次真实读取
+ * `DECRYPT_FAILED` 后 `status` 仍为 `unlocked`（不回锁）。下列用例先红后绿。
+ * ------------------------------------------------------------------ */
+
+/** Same vault storage, but with a *different* passphrase re-sealing one key. */
+async function reseal(storage: VaultStorage, passphrase: string, key: string, value: string): Promise<void> {
+  const vault = createVault({ storage, kdf: { passphrase, iterations: ITERATIONS } });
+  await vault.put(key, value);
+}
+
+test("V11 verifyKey null / not-in-index: a wrong passphrase is rejected and never reports unlocked", async () => {
+  for (const verifyKey of [null, "OA_KEY_NOT_IN_INDEX"] as const) {
+    const storage = new FakeStorage();
+    await seed(storage, PASSPHRASE, KEY, SECRET);
+    const clock = fakeClock();
+    const resolver = vaultResolver(storage);
+    const session = createVaultSession({
+      resolver,
+      idleTimeoutMs: 60_000,
+      timers: clock.timers,
+      visibility: null,
+      ...(verifyKey === null ? {} : { verifyKey }),
+    });
+    try {
+      await assert.rejects(session.unlock(OTHER_PASSPHRASE), (error: unknown) => {
+        assert.ok(error instanceof VaultUnlockError);
+        assert.equal(error.code, "UNLOCK_FAILED");
+        assert.equal(error.resolverCode, "DECRYPT_FAILED");
+        return true;
+      });
+      assert.equal(session.snapshot().status, "locked", "wrong passphrase must never report unlocked");
+      assert.equal(session.snapshot().passphraseResident, false);
+      assert.equal(resolver.locked, true, "the resolver handle must be dropped on a rejected unlock");
+    } finally {
+      session.dispose();
+    }
+  }
+});
+
+test("V12 verifyKey null: correct passphrase unlocks via a vault canary; an empty vault has no verifier", async () => {
+  const storage = new FakeStorage();
+  await seed(storage, PASSPHRASE, KEY, SECRET);
+  const clock = fakeClock();
+  const resolver = vaultResolver(storage);
+  const session = sessionFor({ resolver, clock });
+  try {
+    await session.unlock(PASSPHRASE);
+    assert.equal(session.snapshot().status, "unlocked");
+    assert.equal(await session.resolveCredential(KEY), SECRET);
+  } finally {
+    session.dispose();
+  }
+
+  // No envelope anywhere → nothing can verify the passphrase → fail closed.
+  const emptyStorage = new FakeStorage();
+  const emptyResolver = vaultResolver(emptyStorage);
+  const emptySession = sessionFor({ resolver: emptyResolver, clock: fakeClock() });
+  try {
+    await assert.rejects(emptySession.unlock(PASSPHRASE), (error: unknown) => {
+      assert.ok(error instanceof VaultUnlockError);
+      assert.equal(error.code, "NO_VERIFIER");
+      return true;
+    });
+    assert.equal(emptySession.snapshot().status, "locked");
+    assert.equal(emptyResolver.locked, true);
+    assert.equal(emptyStorage.writes.length, 0, "a refused unlock must not write storage");
+  } finally {
+    emptySession.dispose();
+  }
+});
+
+test("V13 a DECRYPT_FAILED credential read relocks the session and zeroizes the passphrase", async () => {
+  const storage = new FakeStorage();
+  await seed(storage, PASSPHRASE, KEY, SECRET);
+  const clock = fakeClock();
+  let buffer: Uint8Array | null = null;
+  const resolver = vaultResolver(storage);
+  const session = createVaultSession({
+    resolver,
+    idleTimeoutMs: 60_000,
+    timers: clock.timers,
+    visibility: null,
+    onSecretBuffer: (bytes: Uint8Array) => {
+      buffer = bytes;
+    },
+  });
+  try {
+    await session.unlock(PASSPHRASE);
+    assert.equal(session.snapshot().status, "unlocked");
+    const resident = buffer as Uint8Array | null;
+    assert.ok(resident && resident.length > 0);
+
+    // The envelope is now sealed with another passphrase (corrupt/rotated vault):
+    // decrypting it with the resident passphrase must fail closed AND relock.
+    await reseal(storage, OTHER_PASSPHRASE, KEY, SECRET);
+
+    await assert.rejects(session.resolveCredential(KEY), (error: unknown) => {
+      assert.ok(error instanceof CredentialResolutionError);
+      assert.equal(error.code, "DECRYPT_FAILED");
+      return true;
+    });
+    const snapshot = session.snapshot();
+    assert.equal(snapshot.status, "locked", "a decrypt failure must relock the session");
+    assert.equal(snapshot.passphraseResident, false);
+    assert.equal(resolver.locked, true, "the resolver handle must be dropped after a decrypt failure");
+    assert.ok(
+      resident?.every((byte: number) => byte === 0),
+      "the resident passphrase buffer must be zeroized on relock",
+    );
+    assert.equal(clock.pending(), 0, "no idle timer may stay armed after the relock");
+    await assert.rejects(session.resolveCredential(KEY), (error: unknown) => {
+      assert.ok(error instanceof CredentialResolutionError);
+      assert.equal(error.code, "VAULT_LOCKED");
+      return true;
+    });
+  } finally {
+    session.dispose();
+  }
+});
+
+test("V14 wrong-passphrase copy is identical for three different lengths and leaks nothing", async () => {
+  const wrong = ["x", "wrong-passphrase-42", "z".repeat(300)];
+  const messages: string[] = [];
+  for (const candidate of wrong) {
+    const storage = new FakeStorage();
+    await seed(storage, PASSPHRASE, KEY, SECRET);
+    const resolver = vaultResolver(storage);
+    const clock = fakeClock();
+    const session = createVaultSession({
+      resolver,
+      idleTimeoutMs: 60_000,
+      timers: clock.timers,
+      visibility: null,
+      verifyKey: KEY,
+    });
+    try {
+      let text = "";
+      await assert.rejects(session.unlock(candidate), (error: unknown) => {
+        text = describeUnlockFailure(error);
+        return true;
+      });
+      messages.push(text);
+    } finally {
+      session.dispose();
+    }
+  }
+  assert.equal(messages[0], messages[1], "copy must not vary with passphrase length");
+  assert.equal(messages[1], messages[2], "copy must not vary with passphrase length");
+  assert.ok(messages[0].includes("口令错误"), messages[0]);
+  for (const text of messages) {
+    assert.equal(/DECRYPT_FAILED|UNLOCK_FAILED|NO_VERIFIER/.test(text), false, `internal code leaked: ${text}`);
+    assert.equal(/300|11|1 个字符|长度/.test(text), false, `length detail leaked: ${text}`);
+    for (const candidate of wrong) assert.equal(text.includes(candidate), false);
+  }
+});
+
+test("V15 a refresh (fresh session) starts locked and needs a new unlock; nothing was persisted", async () => {
+  const storage = new FakeStorage();
+  await seed(storage, PASSPHRASE, KEY, SECRET);
+  storage.writes.length = 0;
+  const first = sessionFor({ resolver: vaultResolver(storage), clock: fakeClock() });
+  try {
+    await first.unlock(PASSPHRASE);
+    assert.equal(first.snapshot().status, "unlocked");
+  } finally {
+    first.dispose();
+  }
+
+  // Refresh = a brand-new session + resolver over the same storage.
+  const secondResolver = vaultResolver(storage);
+  const second = sessionFor({ resolver: secondResolver, clock: fakeClock() });
+  try {
+    assert.equal(second.snapshot().status, "locked");
+    await assert.rejects(second.resolveCredential(KEY), (error: unknown) => {
+      assert.ok(error instanceof CredentialResolutionError);
+      assert.equal(error.code, "VAULT_LOCKED");
+      return true;
+    });
+    await second.unlock(PASSPHRASE);
+    assert.equal(await second.resolveCredential(KEY), SECRET);
+  } finally {
+    second.dispose();
+  }
+  assert.deepEqual(storage.writes, [], "unlocking must never persist a passphrase or state");
+});
+
+test("V16 an over-long passphrase is refused before the KDF; the copy names the limit only", async () => {
+  const storage = new FakeStorage();
+  await seed(storage, PASSPHRASE, KEY, SECRET);
+  let unlockCalls = 0;
+  const base = vaultResolver(storage);
+  const counting: CredentialResolver = {
+    source: base.source,
+    get locked() {
+      return base.locked;
+    },
+    resolve: (key: string) => base.resolve(key),
+    unlock: (passphrase: string) => {
+      unlockCalls += 1;
+      base.unlock(passphrase);
+    },
+    lock: () => base.lock(),
+    rotate: (options) => base.rotate(options),
+    listKeys: () => base.listKeys(),
+  };
+  const session = createVaultSession({
+    resolver: counting,
+    idleTimeoutMs: 60_000,
+    timers: fakeClock().timers,
+    visibility: null,
+  });
+  try {
+    const tooLong = "a".repeat(1025);
+    let shown = "";
+    await assert.rejects(session.unlock(tooLong), (error: unknown) => {
+      shown = describeUnlockFailure(error);
+      return true;
+    });
+    assert.equal(unlockCalls, 0, "an over-long passphrase must not reach the KDF");
+    assert.equal(session.snapshot().status, "locked");
+    assert.ok(shown.includes("1024"), shown);
+    assert.equal(shown.includes("1025"), false, "the input length must not be echoed");
+  } finally {
+    session.dispose();
+  }
+});
+
+test("V17 panel flips back to 已锁定 and shows the failure after a DECRYPT_FAILED read", async () => {
+  const { win, cleanup } = installDom();
+  const storage = new FakeStorage();
+  await seed(storage, PASSPHRASE, KEY, SECRET);
+  const clock = fakeClock();
+  const resolver = vaultResolver(storage);
+  const session = sessionFor({ resolver, clock, idleTimeoutMs: 30_000 });
+
+  const react = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const container = win.document.getElementById("root");
+  const root = createRoot(container);
+
+  try {
+    await react.act(async () => {
+      root.render(<VaultUnlockPanel resolver={resolver} session={session} />);
+    });
+    await react.act(async () => {
+      await session.unlock(PASSPHRASE);
+    });
+    assert.ok(textOf(win, "vault-unlock-status").includes("已解锁"));
+
+    await reseal(storage, OTHER_PASSPHRASE, KEY, SECRET);
+    await react.act(async () => {
+      await session.resolveCredential(KEY).catch(() => undefined);
+    });
+
+    const status = textOf(win, "vault-unlock-status");
+    assert.ok(status.includes("已锁定"), status);
+    assert.equal(status.includes("已解锁"), false, "the panel must not keep claiming unlocked");
+    assert.ok(textOf(win, "vault-unlock-session-error").length > 0, "the panel must show the relock failure");
   } finally {
     await react.act(async () => {
       root.unmount();
