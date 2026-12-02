@@ -1,0 +1,421 @@
+// src/execution/capability-snapshot.ts
+var SNAPSHOT_SCHEMA_VERSION = "oa-capability-snapshot/1";
+var HOST_BRIDGE_CONTRACT_VERSION = "oa-host-bridge/1";
+var SNAPSHOT_STORAGE_KEY = "oa.capability-snapshot.14c.v1";
+var HOST_CAPABILITIES = [
+  "webcontainer.node",
+  "pyodide.python",
+  "codemode.js",
+  "vfs.opfs",
+  "worker.proxy",
+  "native.process"
+];
+var STATUSES = ["available", "degraded", "unsupported"];
+var SOURCES = ["host", "browser", "worker"];
+var REASON_CODES = [
+  "NONE",
+  "PROBE_IN_FLIGHT",
+  "PROBE_NOT_RUN",
+  "CAPABILITY_UNSUPPORTED",
+  "ALL_CAPABILITIES_UNAVAILABLE",
+  "CAPABILITY_DEGRADED",
+  "HOST_PROBE_FAILED",
+  "HOST_VERSION_MISMATCH",
+  "HOST_ORIGIN_BLOCKED",
+  "HOST_BUSY",
+  "HOST_CALL_FAILED",
+  "HOST_CANCELLED",
+  "HOST_TIMEOUT",
+  "RUNTIME_NOT_AVAILABLE",
+  "SERVER_EXEC_OUT_OF_SCOPE"
+];
+var CAPABILITY_SOURCES = {
+  "webcontainer.node": "host",
+  "pyodide.python": "host",
+  "codemode.js": "host",
+  "vfs.opfs": "browser",
+  "worker.proxy": "worker",
+  "native.process": "host"
+};
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function isStatus(value) {
+  return typeof value === "string" && STATUSES.includes(value);
+}
+function isSource(value) {
+  return typeof value === "string" && SOURCES.includes(value);
+}
+function isReasonCode(value) {
+  return typeof value === "string" && REASON_CODES.includes(value);
+}
+function reasonForMissing(capability) {
+  return capability === "native.process" ? "SERVER_EXEC_OUT_OF_SCOPE" : "RUNTIME_NOT_AVAILABLE";
+}
+function takeCapabilitySnapshot(options = {}) {
+  const now = options.clock ?? (() => Date.now());
+  const health = options.health;
+  const hostVersion = health && typeof health.hostVersion === "string" ? health.hostVersion : null;
+  const capabilities = {};
+  for (const capability of HOST_CAPABILITIES) {
+    if (capability === "native.process") {
+      capabilities[capability] = {
+        capability,
+        version: null,
+        supported: false,
+        status: "unsupported",
+        reasonCode: "SERVER_EXEC_OUT_OF_SCOPE",
+        source: CAPABILITY_SOURCES[capability]
+      };
+      continue;
+    }
+    const raw = health?.capabilities?.[capability];
+    const status = isRecord(raw) && isStatus(raw.status) ? raw.status : "unsupported";
+    const supported = status !== "unsupported";
+    const declaredReason = isRecord(raw) && raw.reasonCode !== void 0 ? raw.reasonCode : null;
+    let reasonCode;
+    if (!supported) {
+      reasonCode = isReasonCode(declaredReason) ? declaredReason : reasonForMissing(capability);
+    } else if (status === "degraded") {
+      reasonCode = isReasonCode(declaredReason) ? declaredReason : "CAPABILITY_DEGRADED";
+    } else {
+      reasonCode = null;
+    }
+    const declaredVersion = isRecord(raw) && typeof raw.version === "string" ? raw.version : null;
+    capabilities[capability] = {
+      capability,
+      version: supported ? declaredVersion ?? hostVersion : null,
+      supported,
+      status,
+      reasonCode,
+      source: CAPABILITY_SOURCES[capability]
+    };
+  }
+  return {
+    schemaVersion: SNAPSHOT_SCHEMA_VERSION,
+    hostContractVersion: HOST_BRIDGE_CONTRACT_VERSION,
+    hostVersion,
+    capturedAt: now(),
+    boundary: "browser",
+    capabilities
+  };
+}
+function isValidEntry(value, capability) {
+  if (!isRecord(value)) return false;
+  return value.capability === capability && (typeof value.version === "string" || value.version === null) && typeof value.supported === "boolean" && isStatus(value.status) && (value.reasonCode === null || isReasonCode(value.reasonCode)) && isSource(value.source) && value.supported === (value.status !== "unsupported");
+}
+function isCapabilitySnapshot(value) {
+  if (!isRecord(value)) return false;
+  if (value.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) return false;
+  if (value.hostContractVersion !== HOST_BRIDGE_CONTRACT_VERSION) return false;
+  if (value.hostVersion !== null && typeof value.hostVersion !== "string") return false;
+  if (typeof value.capturedAt !== "number" || !Number.isFinite(value.capturedAt)) return false;
+  if (value.boundary !== "browser") return false;
+  if (!isRecord(value.capabilities)) return false;
+  const keys = Object.keys(value.capabilities);
+  if (keys.length !== HOST_CAPABILITIES.length) return false;
+  for (const capability of HOST_CAPABILITIES) {
+    if (!isValidEntry(value.capabilities[capability], capability)) return false;
+  }
+  const nativeProcess = value.capabilities["native.process"];
+  return isRecord(nativeProcess) && nativeProcess.status === "unsupported";
+}
+
+// src/execution/idb-adapter.ts
+var IdbAdapterError = class extends Error {
+  code;
+  detail;
+  constructor(code, message, detail) {
+    super(message);
+    this.name = "IdbAdapterError";
+    this.code = code;
+    this.detail = detail;
+  }
+};
+var DEFAULT_MAX_ENTRIES = 256;
+var DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
+function errorName(error) {
+  if (error && typeof error === "object" && "name" in error) return String(error.name);
+  return "";
+}
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+function isQuota(error) {
+  return /QuotaExceeded/i.test(errorName(error)) || /quota|exceeded the quota/i.test(errorMessage(error));
+}
+function mapError(error, fallback, context) {
+  const code = isQuota(error) ? "IDB_QUOTA_EXCEEDED" : fallback;
+  return new IdbAdapterError(code, `idb adapter: ${context}: ${errorMessage(error)}`, error);
+}
+function finiteOrUndefined(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : void 0;
+}
+function encodeBytes(value) {
+  return new TextEncoder().encode(value).length;
+}
+function createIdbAdapter(options = {}) {
+  const dbName = options.dbName ?? "one-agent-idb";
+  const storeName = options.storeName ?? "kv";
+  const version = options.version ?? 1;
+  const now = options.now ?? (() => Date.now());
+  const maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  let connection = null;
+  let opened = null;
+  let eviction = null;
+  const factoryOf = () => {
+    const factory = options.factory !== void 0 ? options.factory : globalThis.indexedDB;
+    if (!factory || typeof factory.open !== "function") {
+      throw new IdbAdapterError("IDB_UNAVAILABLE", "idb adapter: indexedDB is unavailable in this scope");
+    }
+    return factory;
+  };
+  const open = () => {
+    if (connection) return connection;
+    connection = new Promise((resolve, reject) => {
+      let request;
+      try {
+        request = factoryOf().open(dbName, version);
+      } catch (error) {
+        reject(error instanceof IdbAdapterError ? error : mapError(error, "IDB_OPEN_FAILED", "indexedDB.open"));
+        return;
+      }
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(storeName)) db.createObjectStore(storeName);
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          if (opened === db) {
+            opened = null;
+            connection = null;
+          }
+        };
+        opened = db;
+        resolve(db);
+      };
+      request.onerror = () => reject(mapError(request.error, "IDB_OPEN_FAILED", "open failed"));
+      request.onblocked = () => reject(new IdbAdapterError("IDB_OPEN_FAILED", "idb adapter: open blocked"));
+    }).catch((error) => {
+      connection = null;
+      throw error;
+    });
+    return connection;
+  };
+  const transactionDone = (tx, code, context) => new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(mapError(tx.error, code, context));
+    tx.onabort = () => reject(mapError(tx.error ?? new Error("transaction aborted"), code, context));
+  });
+  const begin = async (mode2, code, context) => {
+    try {
+      const db = await open();
+      const tx = db.transaction(storeName, mode2);
+      return { tx, store: tx.objectStore(storeName) };
+    } catch (error) {
+      throw error instanceof IdbAdapterError ? error : mapError(error, code, context);
+    }
+  };
+  const readAll = async () => {
+    const { store } = await begin("readonly", "IDB_READ_FAILED", "list");
+    const rows = await new Promise((resolve, reject) => {
+      const request = store.getAll();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(mapError(request.error, "IDB_READ_FAILED", "getAll"));
+    });
+    if (!Array.isArray(rows)) return [];
+    return rows.filter(
+      (row) => row && typeof row.key === "string" && typeof row.updatedAt === "number"
+    );
+  };
+  const runEviction = async (records) => {
+    const before = records.length;
+    const bytesBefore = records.reduce((sum, row) => sum + row.bytes, 0);
+    const ordered = [...records].sort((a, b) => a.updatedAt - b.updatedAt || a.key.localeCompare(b.key));
+    const reason = before > maxEntries ? "entries" : bytesBefore > maxBytes ? "bytes" : null;
+    const removed = [];
+    let count = before;
+    let bytes = bytesBefore;
+    if (reason) {
+      for (const row of ordered) {
+        if (count <= maxEntries && bytes <= maxBytes) break;
+        removed.push(row.key);
+        count -= 1;
+        bytes -= row.bytes;
+      }
+      try {
+        const { tx, store } = await begin("readwrite", "IDB_EVICTION_FAILED", "eviction");
+        const done = transactionDone(tx, "IDB_EVICTION_FAILED", "eviction commit");
+        for (const key of removed) store.delete(key);
+        await done;
+      } catch (error) {
+        throw error instanceof IdbAdapterError ? error : mapError(error, "IDB_EVICTION_FAILED", "eviction");
+      }
+    }
+    eviction = {
+      at: now(),
+      reason,
+      before,
+      after: count,
+      removed,
+      bytesBefore,
+      bytesAfter: bytes
+    };
+  };
+  return {
+    kind: "indexeddb",
+    durable: true,
+    dbName,
+    storeName,
+    maxEntries,
+    maxBytes,
+    open: async () => {
+      await open();
+    },
+    async put(key, value) {
+      if (typeof key !== "string" || key.length === 0) {
+        throw new IdbAdapterError("IDB_WRITE_FAILED", "idb adapter: key must be a non-empty string");
+      }
+      let record;
+      try {
+        record = { key, value, updatedAt: now(), bytes: encodeBytes(key) + encodeBytes(JSON.stringify(value)) };
+      } catch (error) {
+        throw mapError(error, "IDB_WRITE_FAILED", "serialize value");
+      }
+      try {
+        const { tx, store } = await begin("readwrite", "IDB_WRITE_FAILED", "put");
+        const done = transactionDone(tx, "IDB_WRITE_FAILED", "put commit");
+        store.put(record, key);
+        await done;
+      } catch (error) {
+        throw error instanceof IdbAdapterError ? error : mapError(error, "IDB_WRITE_FAILED", "put");
+      }
+      await runEviction(await readAll());
+      return record;
+    },
+    async get(key) {
+      const { store } = await begin("readonly", "IDB_READ_FAILED", "get");
+      try {
+        const row = await new Promise((resolve, reject) => {
+          const request = store.get(key);
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(mapError(request.error, "IDB_READ_FAILED", "get"));
+        });
+        return row && Object.prototype.hasOwnProperty.call(row, "value") ? row.value : null;
+      } catch (error) {
+        throw error instanceof IdbAdapterError ? error : mapError(error, "IDB_READ_FAILED", "get");
+      }
+    },
+    async delete(key) {
+      const existed = await this.get(key) !== null;
+      const { tx, store } = await begin("readwrite", "IDB_WRITE_FAILED", "delete");
+      const done = transactionDone(tx, "IDB_WRITE_FAILED", "delete commit");
+      store.delete(key);
+      await done;
+      return existed;
+    },
+    async list() {
+      return await readAll();
+    },
+    async clear() {
+      const { tx, store } = await begin("readwrite", "IDB_WRITE_FAILED", "clear");
+      const done = transactionDone(tx, "IDB_WRITE_FAILED", "clear commit");
+      store.clear();
+      await done;
+    },
+    async estimate() {
+      const source = "navigator.storage.estimate";
+      try {
+        const storage = options.storage !== void 0 ? options.storage : globalThis.navigator?.storage;
+        if (!storage || typeof storage.estimate !== "function") {
+          return { available: false, error: "navigator.storage.estimate is unavailable", source };
+        }
+        const value = await storage.estimate();
+        return {
+          available: true,
+          usage: finiteOrUndefined(value?.usage),
+          quota: finiteOrUndefined(value?.quota),
+          source
+        };
+      } catch (error) {
+        return { available: false, error: errorMessage(error), source };
+      }
+    },
+    lastEviction: () => eviction ? { ...eviction, removed: [...eviction.removed] } : null,
+    close: () => {
+      if (opened) opened.close();
+      opened = null;
+      connection = null;
+    }
+  };
+}
+
+// src/execution/snapshot-storage-async.ts
+var SnapshotStorageError = class extends Error {
+  code;
+  constructor(code, message, cause) {
+    super(message, cause === void 0 ? void 0 : { cause });
+    this.name = "SnapshotStorageError";
+    this.code = code;
+  }
+};
+function createIdbSnapshotStorage(options = {}) {
+  const adapter = createIdbAdapter(options);
+  return {
+    kind: "indexeddb",
+    durable: true,
+    adapter,
+    open: () => adapter.open(),
+    async getItem(key) {
+      if (typeof key !== "string" || key.length === 0) {
+        throw new SnapshotStorageError("SNAPSHOT_INVALID_DATA", "snapshot storage: key must be non-empty");
+      }
+      const value = await adapter.get(key);
+      if (value === null) return null;
+      if (typeof value !== "string") {
+        throw new SnapshotStorageError(
+          "SNAPSHOT_INVALID_DATA",
+          "snapshot storage: stored record is not a string"
+        );
+      }
+      return value;
+    },
+    async setItem(key, value) {
+      if (typeof key !== "string" || key.length === 0 || typeof value !== "string") {
+        throw new SnapshotStorageError("SNAPSHOT_INVALID_DATA", "snapshot storage: invalid key or value");
+      }
+      await adapter.put(key, value);
+    },
+    async removeItem(key) {
+      await adapter.delete(key);
+    },
+    lastEviction: () => adapter.lastEviction(),
+    close: () => adapter.close()
+  };
+}
+async function saveSnapshotAsync(snapshot, storage) {
+  if (!isCapabilitySnapshot(snapshot)) {
+    throw new SnapshotStorageError("SNAPSHOT_INVALID_DATA", "snapshot storage: refusing invalid snapshot");
+  }
+  if (!storage || typeof storage.setItem !== "function") {
+    throw new SnapshotStorageError("SNAPSHOT_STORAGE_FAILURE", "snapshot storage: storage adapter required");
+  }
+  await storage.setItem(SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
+}
+
+// ../../../tmp/seed-entry.ts
+var mode = new URLSearchParams(location.search).get("seed") ?? "plain";
+var plain = createIdbSnapshotStorage();
+var snap = takeCapabilitySnapshot({
+  clock: () => 17672256e5,
+  health: { hostVersion: "seed-host-1", capabilities: { "pyodide.python": { status: "available", version: "0.26.0" } } }
+});
+if (mode === "plain") {
+  await saveSnapshotAsync(snap, plain);
+} else if (mode === "bad") {
+  await plain.setItem("oa.capability-snapshot.14c.v1", "{not-json");
+}
+globalThis.__seedDone = mode;
