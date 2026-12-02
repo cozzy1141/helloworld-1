@@ -25,7 +25,9 @@
    没有帧、没有分块协议、没有校验和字段——tar.gz 自带 gzip CRC32，语义未动。
 4. **失败语义不变差，且更早失败**：超限（`maxBytes`）从「压完整包再比大小」提前到
    压缩过程中立即中止（`limitWriter`），既不先吃满内存，也不把一个注定被拒的包推上去；
-   暂存文件在**所有**返回路径（成功/超限/打包失败/上传失败/ctx 取消）都删除。
+   暂存文件 `CreateTemp` 后立即 `unlink`、只保留打开的 fd：进程任何方式退出（成功/
+   超限/打包失败/上传失败/ctx 取消/SIGTERM/SIGKILL）都不留名字残留（fd 随进程退出
+   由内核回收）。`defer spool.Close()` 仅负责 fd 生命周期，不再是「删文件」的唯一依靠。
    重试策略未改（仍是调用方原有逻辑）。
 5. 性能顺带变好：**23.9s → 19.8s/op**（-17%）。原因是旧实现的 `bytes.Buffer`
    翻倍扩容要把已写的 60MiB 反复 memmove，而流式版本是顺序写。
@@ -39,9 +41,9 @@
                                             → bytes.NewReader → HTTP(POST, Content-Length)
 
 新：walk(读文件) → tar.Writer → gzip.Writer → limitWriter(计数/超限快败)
-                                            → *os.File（暂存，Stat 拿长度）
-                                            → Seek(0) → HTTP(POST, Content-Length)
-                                            → defer 删暂存文件
+                                            → *os.File（暂存，CreateTemp 后立即 unlink，只留 fd）
+                                            → Stat 拿长度 → Seek(0) → HTTP(POST, Content-Length；body=io.NopCloser(fd))
+                                            → defer spool.Close()（fd 随进程退出由内核回收，名字已不存在）
 ```
 
 ### 1.2 为什么还要落一次盘
@@ -97,9 +99,10 @@
 | 打包读文件失败 | `archive <dir>: …` | 同（文案不变） |
 | 压缩后超 `maxBytes` | 压完整包 → 比大小 → 报错，不上传 | 压缩中即中止 → `目录压缩后超过上限 N bytes（写到 M bytes 时中止）` → 不上传 |
 | 暂存文件创建失败（`/tmp` 只读/满） | 不发生（用内存） | 显式报错 + 提示 `BRIDGE_SYNC_SPOOL_DIR`；**不**静默退回内存 |
-| 暂存写盘失败（ENOSPC） | 不发生 | `archive <dir>: …` + 删暂存 |
-| 上传中途失败（对端断链/500/ctx 取消） | `put tar to <dest>: …` | 同文案 + 删暂存 |
-| 残留 | 无（内存在进程里） | 无（`defer os.Remove` 覆盖所有路径，单测逐条断言） |
+| 暂存写盘失败（ENOSPC） | 不发生 | `archive <dir>: …` + 关闭 fd（名字已 unlink） |
+| 上传中途失败（对端断链/500/ctx 取消） | `put tar to <dest>: …` | 同文案 + 关闭 fd（名字已 unlink） |
+| 进程被信号终止（SIGTERM/SIGKILL） | 不发生（用内存） | 无名字残留（`CreateTemp` 后已 unlink；fd 由内核回收） |
+| 残留 | 无（内存在进程里） | 无：`CreateTemp` 后立即 `unlink` 名字、只保留打开的 fd，进程任何退出方式（正常/SIGTERM/SIGKILL/panic）都不留 `bridge-push-*.tar.gz`；单测逐条断言 + 父子进程信号探针实证（§3.1 路径 8） |
 
 「预同步快败」方向一致：超限与暂存不可用都在**上传前**失败，不会先跑满压缩再被拒。
 重试策略（换后端/重建 manifest）**未动**，仍由调用方决定。
@@ -224,9 +227,10 @@ EXIT=1            # 基线失败数 = 1（relay 断链日志的时序敏感用�
 
 - 代码回滚：`git revert` 本分支两个提交（`a1ce458`、`56b6cea` 之后的报告提交），
   或把控制面二进制退回上一个构建。协议没变，**回滚不需要动执行端**。
-- 无状态残留：暂存文件在返回前已删；异常退出（SIGKILL）最多在
-  `BRIDGE_SYNC_SPOOL_DIR`（默认 `/tmp`）留下一个 `bridge-push-*.tar.gz`，
-  可按前缀清理，不影响正确性。
+- 无状态残留：暂存文件在 `CreateTemp` 后**立即 `unlink`**，只保留打开的 fd 上传；
+  进程任何方式退出（含 SIGKILL 这类不执行 `defer` 的强杀）都**不留任何**
+  `bridge-push-*.tar.gz` 名字残留（内核回收 fd）。修复前「SIGKILL 最多留一个」的旧
+  表述已不成立，见 HIB-STREAM-PUSH-FIX。
 - 兼容回退开关：`PushDirBuffered` 仍在（别名），任何外部调用方无需改代码即可回滚到
   「调用同一函数」的行为。
 
