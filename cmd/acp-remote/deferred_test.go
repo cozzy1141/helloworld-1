@@ -46,6 +46,13 @@ type deferredFixture struct {
 // leaseTarget 由 fixture 传入，避免测试闭包回头读 fixture（会与 fixture 的
 // 写形成数据竞争）。
 func newDeferredFixture(t *testing.T, adapter string, admit func(call int, leaseTarget preflight.Target) []preflight.Target) *deferredFixture {
+	return newDeferredFixtureWithInitial(t, adapter, admit, nil, "insufficient serviceable=2 min_serving_unmet")
+}
+
+// newDeferredFixtureWithInitial 允许指定「预检已经给出、但实际不可准入」的
+// 初始目标（ROOTFIX-L5FIX F1：draining 全后端时 targets 非空）。生产里这些
+// 目标会被 dispatchPlan 过滤成空再进入排队，这里直接把过滤后的结果传入。
+func newDeferredFixtureWithInitial(t *testing.T, adapter string, admit func(call int, leaseTarget preflight.Target) []preflight.Target, initial []preflight.Target, rejected string) *deferredFixture {
 	t.Helper()
 	t.Setenv("BRIDGE_ABNORMAL_CLOSE_RETRIES", "0")
 	t.Setenv("BRIDGE_DISPATCH_RECHECK", "50ms")
@@ -86,7 +93,7 @@ func newDeferredFixture(t *testing.T, adapter string, admit func(call int, lease
 		lease: lease, root: root, local: local, remote: remote}
 	go func() {
 		defer close(fx.done)
-		fx.code, fx.msg = r.runQueuedDispatch(nil, "insufficient serviceable=2 min_serving_unmet")
+		fx.code, fx.msg = r.runQueuedDispatch(initial, rejected)
 	}()
 	return fx
 }
