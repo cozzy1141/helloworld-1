@@ -239,6 +239,25 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
   但**只在 primary 当前没有 holding 租约时**生效——正在服务的租约绝不中途
   改端口，迁移发生在下一次换租约之前。迁移完成后 `colab-a` 的 upstream 端口
   跟着变，通用 `colab`/19002 继续兼容旧部署。
+- **迁移必须探活通过才算 done**（2026-12-02，L5R2）：迁移状态机是
+  `pending` → `verifying` → `done`。登记后先按目标端口重写 relay 后端策略
+  （`~/.config/bridge/executors/<backend>.json` 的 `listen.backend`）——这是
+  对端真正监听的前提；然后拨 `127.0.0.1:<to_port>/v1/health`，读不到就保持
+  `verifying`、每 `MIGRATION_RETRY_S`(60s) 重试一次并记
+  `primary_port_migration_unverified` 告警，**不切端口、不记 done**。只有探活
+  通过才写 `activated_at` 并把 upstream 切到新端口。旧实现直接记 done，于是
+  出现了“迁移完成、19006 却从未监听 17 分钟”的状态（church 里的租约仍按
+  ACTIVE 被计数）。
+- **`capacity.serviceable` 只计可达租约**：`active/warm/pool` 且 `status=active`
+  还不够，还必须探活可达（与 `weight_inputs.unreachable` 同源：健康快照标了
+  `unreachable`/`source=proxy`，或 `/v1/health` 拨不通）。不可达的租约仍保持
+  `status=active`（不伪造状态），但不计入 `serviceable`，`min_serving` 按可达
+  数判定并继续补位；`capacity.unreachable` 列出被排除的 backend，并记
+  `lease_unreachable` 告警（同因 900s 限频）。
+- **relay 策略端口以映射为准**：`harness/relay-backends/*.json` 只是模板，
+  `harness/relay_policy.py` 每分钟（keepalive）把 `account-backends.json` +
+  `rotation.json` + 迁移目标端口覆盖进去，内容相同不重写（不让 relay 反复
+  重载）。自动分配的账号端口因此一定落到策略里。
 - 分配/迁移都记在状态文件（`account_backends`、`account_migrations`），
   `capacity` 段给出当前账号数、`min_serving`、`max_serving`。
 
@@ -332,6 +351,12 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
 - **预算预警**：用量到 24h/7d 配额的 70%、或启动次数只差 1 次时发
   `budget_warning` 告警；同一阈值**只发一次**，回落后再次越过才会重发
   （已发过的键记在 `budget_alert_keys`）。
+- **同因告警限频**（2026-12-02，L5R2）：`successor_failed` / `successor_stuck` /
+  `min_serving_unmet` / `lease_unreachable` / `primary_port_migration_unverified`
+  在 `ALERT_REPEAT_WINDOW_S`(900s) 窗口内只留第一条（游标记在状态文件
+  `alert_repeat`）；窗口过后或交接成功（`Promote`，根因消失）清游标，允许
+  立即再报。旧实现只跟“上一条”比 message，中间插入任何其它告警就会每 tick
+  追一条（L5R2：同一根因 17 分钟 52 条）。
 
 运行时状态是另一个文件 `~/.local/state/colab-lab/rotation.json`
 （与配置同名、不同目录）：active/warm 摘要、最近一轮 plan、告警、

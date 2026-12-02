@@ -192,9 +192,18 @@ roots、会话上限），`backends.json` / `sched.json` / relay 参数全部由
 ```
 keepalive.sh
   ├─ install harness/executor-colab.json → ~/.config/bridge/executors/colab.json
+  ├─ relay_policy.py：按状态侧映射覆盖 relay-backends/*.json 的 listen.backend
   ├─ bridge executor apply -name colab        # 幂等写 backends.json + sched.json
   └─ bridge executor relay -name colab -if-idle
 ```
+
+> **relay 后端策略端口以映射为准**（2026-12-02，L5R2）：`harness/relay-backends/*.json`
+> 只是模板，`harness/relay_policy.py` 每分钟把
+> `~/.local/state/colab-lab/account-backends.json`、`~/.config/colab-lab/rotation.json`
+> 以及 `account_migrations` 的目标端口覆盖进去（内容相同不重写，避免 relay 反复
+> 重载）。不接这一层时，自动分配的账号与 primary 端口迁移都只改映射，relay 仍
+> 绑模板里的旧端口——L5R2 现场：迁移记了 `done`，19006 从未监听。
+> 对不齐时脚本退回静态安装并记一行 `relay policy reconcile failed` 到 keepalive.log。
 
 本脚本里**不再出现 18881 / 19002**，也不再自己拼 relay 命令行——端口是控制面
 领地，撞车由 `apply` 检查。

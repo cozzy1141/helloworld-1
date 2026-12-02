@@ -57,6 +57,7 @@ from typing import Any
 
 import config
 import logging_setup
+import relay_policy
 import rotation as rot
 
 logger = logging_setup.get_logger("rotation")
@@ -163,6 +164,26 @@ EXECUTOR_EVENTS_PLANNED_MARKERS: tuple[str, ...] = (
 PROXY_HOST = "127.0.0.1"
 PROXY_STATUS_MAX_AGE_S = 120.0
 MAX_ALERTS = 20
+#: primary 端口迁移的重试间隔：验证（探活）失败后每 60s 重试一次——relay 策略
+#: 热加载约 2s，留出 executor 重新注册的时间。验证通过前绝不记 done。
+MIGRATION_RETRY_S = 60.0
+#: 同因重复告警的限频窗口（秒）。
+#:
+#: ``plan()`` 每 tick 都会重新产出同一根因的 Alert（successor_failed /
+#: successor_stuck / min_serving_unmet 等）；旧去重只跟“上一条”比，中间插入
+#: 别的告警就会每 tick 追一条（L5R2 实测 17 分钟 52 条）。窗口内只留第一条，
+#: 窗口过后或补位/交接成功后（状态变化）允许再报。
+ALERT_REPEAT_WINDOW_S = 900.0
+#: 需要限频的告警类型（其余类型保持“上一条去重”的旧语义）。
+ALERT_REPEAT_LIMITED_KINDS = frozenset(
+    {
+        "successor_failed",
+        "successor_stuck",
+        "min_serving_unmet",
+        "lease_unreachable",
+        "primary_port_migration_unverified",
+    }
+)
 #: rotation.json 的 action_history 环形缓冲长度：last_plan 只活一个 tick，
 #: 动作历史是事后复盘“谁在什么时候停了哪个租约”的唯一持久记录。
 MAX_ACTION_HISTORY = 50
@@ -193,6 +214,18 @@ def default_proxy_status_path() -> Path:
 def default_account_map_path() -> Path:
     """账号 → backend/端口的自动映射（状态侧，不污染用户手写的 rotation.json）。"""
     return config.state_dir() / "account-backends.json"
+
+
+def default_relay_policy_dir() -> Path:
+    """bridge relay 的后端策略目录（与 ``keepalive.sh`` 的 POLICY_DIR 同一处）。
+
+    relay 的监听端口就写在这里的 ``<backend>.json``；colab-lab 侧的材料迁移/
+    自动分配如果不同步它，relay 永远绑旧端口（L5R2：colab-a 19006 从未监听）。
+    """
+    raw = os.environ.get("COLAB_RELAY_POLICY_DIR")
+    if raw:
+        return Path(raw).expanduser()
+    return Path("~/.config/bridge/executors").expanduser()
 
 
 def default_executor_events_path() -> Path:
@@ -259,6 +292,48 @@ def _read_json(path: str | Path) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     return doc if isinstance(doc, dict) else None
+
+
+def read_backend_health(
+    host: str, port: int, timeout_s: float = HEALTH_TIMEOUT_S
+) -> dict[str, Any] | None:
+    """读某后端 relay 端口的执行端 ``/v1/health``；任何失败返回 None。
+
+    None 有两种含义，在本模块里不加区分：真的不监听（ECONNREFUSED）、或者
+    监听但没有执行端注册（503/网关错误）。两者都不能接新会话，所以都算
+    “不可达”。
+    """
+    url = f"http://{host}:{int(port)}/v1/health"
+    try:
+        with urllib.request.urlopen(  # noqa: S310 — 只连本机回环
+            url, timeout=max(0.1, float(timeout_s))
+        ) as resp:
+            raw = resp.read(65536)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    try:
+        doc = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def probe_backend_reachable(
+    host: str, port: int, timeout_s: float = HEALTH_TIMEOUT_S
+) -> bool:
+    """端口是否真的能接活：能读到执行端 ``/v1/health`` 才算可达。"""
+    return read_backend_health(host, port, timeout_s) is not None
+
+
+def make_reachability_provider(
+    timeout_s: float = HEALTH_TIMEOUT_S,
+) -> Callable[[str, int], bool]:
+    """生产用探活提供方：控制器每 tick 对可服务租约的后端拨一次健康检查。"""
+
+    def _probe(host: str, port: int) -> bool:
+        return probe_backend_reachable(host, port, timeout_s)
+
+    return _probe
 
 
 def _atomic_write_json(path: str | Path, doc: dict[str, Any]) -> None:
@@ -768,6 +843,9 @@ class RotationController:
         accounts_provider: Callable[[], Iterable[Any]] | None = None,
         session_count_provider: Callable[[str, str], int | None] | None = None,
         backend_load_provider: Callable[[], dict[str, dict[str, Any]]] | None = None,
+        reachability_provider: Callable[[str, int], bool | None] | None = None,
+        relay_policy_dir: str | Path | None = None,
+        relay_policy_src_dir: str | Path | None = None,
         pre_stop_rescue: Callable[[str, str, str], dict[str, Any] | None] | None = None,
         now: Callable[[], float] | None = None,
         tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
@@ -800,6 +878,18 @@ class RotationController:
         #: pool 负载快照的注入点（测试用）；None 时读各后端 /v1/health，
         #: 读不到再退回代理状态文件的连接数。
         self._backend_load_provider = backend_load_provider
+        #: 可达性探活注入点（测试用）：(host, port) -> 是否可达（None=未知）。
+        #: 不注入时只用负载/健康快照的 ``unreachable`` 标记；生产入口
+        #: （admin_app）注入 ``make_reachability_provider()``，pool 关闭时也能
+        #: 按真实探活结果计 serviceable。
+        self._reachability_provider = reachability_provider
+        #: relay 后端策略目录：迁移/验证时把目标端口写进去，否则对端永不监听。
+        self._relay_policy_dir = (
+            Path(relay_policy_dir).expanduser() if relay_policy_dir else None
+        )
+        self._relay_policy_src_dir = (
+            Path(relay_policy_src_dir).expanduser() if relay_policy_src_dir else None
+        )
         self._health_timeout_s = max(0.1, float(health_timeout_s))
         #: Stop 旧租约前的 best-effort 抢救（拉回工作区）。任何失败都不能阻塞
         #: Stop，调用处已包 try/except；None 表示不抢救。
@@ -844,6 +934,9 @@ class RotationController:
         #: 预算预警的“已发过”状态：key(slug:metric) → 是否在告警中（持久化，
         #: 只在跨阈值时发一次，回落到阈值以下才清零，避免每 tick 刷屏）。
         self._budget_alert_keys: dict[str, bool] = {}
+        #: 同因告警的限频游标：kind → {at, message}（持久化）。窗口内的同 kind
+        #: 告警不再追写；补位/交接成功后清空（状态变化时允许立即再报）。
+        self._alert_repeat: dict[str, dict[str, Any]] = {}
         #: 已消费的执行端死亡事件文件游标（offset + inode，持久化）。
         self._events_offset = 0
         self._events_inode: int | None = None
@@ -928,6 +1021,13 @@ class RotationController:
             self._budget_alert_keys = {
                 str(k): bool(v) for k, v in budget_keys.items() if isinstance(k, str)
             }
+        repeat = doc.get("alert_repeat") or {}
+        if isinstance(repeat, dict):
+            self._alert_repeat = {
+                str(k): dict(v)
+                for k, v in repeat.items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
         events = doc.get("executor_events") or {}
         if isinstance(events, dict):
             offset = events.get("offset")
@@ -1008,40 +1108,132 @@ class RotationController:
             self._write_json_deferred(self.account_map_path, mapping, "account map")
         return [slug for slug in enabled if slug not in resolved]
 
-    def _activate_pending_migrations(self, now: float, rows: list[dict[str, Any]]) -> None:
-        """primary 的端口迁移只在“它当前没有 holding 租约”时生效。
+    def _ensure_relay_policy(self, backend: str, port: int) -> bool:
+        """把目标端口写进 relay 后端策略（监听的前提条件）。
 
-        这样正在服务的租约不会被中途改端口：迁移总发生在下一次换租约之前。
+        bridge relay 的 ``listen.backend`` 完全由 ``-policy-dir`` 里的
+        ``<backend>.json`` 决定；colab-lab 只改自己的映射而不同步策略，目标端口
+        永远不会监听（L5R2：迁移记 done，19006 ECONNREFUSED 17 分钟以上）。
+        返回是否已就位（目录不可写/不存在时为 False，调用方会保持 verifying）。
+        """
+        policy_dir = self._relay_policy_dir
+        if policy_dir is None:
+            # 没有显式配置策略目录（离线测试/未部署 relay）：不碰文件系统，
+            # 验证结果只由探活决定。
+            logger.debug("rotation relay policy dir not configured, skip backend=%s", backend)
+            return False
+        if not policy_dir.is_dir():
+            logger.warning(
+                "rotation relay policy dir missing dir=%s (端口 %s 无法下发)", policy_dir, port
+            )
+            return False
+        src_dir = self._relay_policy_src_dir
+        try:
+            ok = relay_policy.write_backend_policy(
+                policy_dir,
+                backend,
+                int(port),
+                src_dir=src_dir if src_dir is not None else relay_policy.DEFAULT_SRC_DIR,
+            )
+        except OSError as exc:
+            logger.warning(
+                "rotation relay policy write failed backend=%s port=%s err=%s",
+                backend,
+                port,
+                exc,
+            )
+            return False
+        if ok:
+            logger.info(
+                "rotation relay policy ready backend=%s port=%s dir=%s",
+                backend,
+                port,
+                policy_dir,
+            )
+        return ok
+
+    def _activate_pending_migrations(self, now: float, rows: list[dict[str, Any]]) -> None:
+        """primary 的端口迁移：无 holding 租约 → 下发策略 → 探活通过才算 done。
+
+        旧实现在“primary 当前没有 holding 租约”时直接记 ``state=done`` +
+        ``activated_at``，既没把目标端口写进 relay 策略（对端永远不监听），也
+        没做任何监听校验。于是 19006 从未监听却已“完成”，租约仍按 ACTIVE 被计数，
+        ``serviceable`` 把不可达算成可服务 → ``min_serving`` 永远满足、不再补位。
+
+        现在的状态机：``pending`` → (下发策略 + 探活) → ``verifying``（探活失败，
+        每 ``MIGRATION_RETRY_S`` 重试一次，告警限频）→ ``done``（探活通过，切端口）。
+        任何一步都不再静默记 done。
         """
         migration = self._account_map["migrations"].get(PRIMARY_SLUG)
         if not isinstance(migration, dict) or migration.get("state") == "done":
             return
+        backend = str(migration.get("backend") or "")
+        try:
+            to_port = int(migration["to_port"])
+            from_port = int(migration.get("from_port") or 0)
+        except (KeyError, TypeError, ValueError):
+            return
+        if not backend:
+            return
+        # 验证失败后按重试间隔再试，不每个 tick 都拨一次。
+        if migration.get("state") == "verifying":
+            checked = float(migration.get("checked_at") or 0.0)
+            if now - checked < MIGRATION_RETRY_S:
+                return
         for rec in rows:
             if str(rec.get("account") or "") != PRIMARY_SLUG:
                 continue
             if str(rec.get("status") or "") in rot.HOLDING_STATUSES:
                 return
+
+        policy_ok = self._ensure_relay_policy(backend, to_port)
+        reachable = self._probe_reachable(PROXY_HOST, to_port)
+        migration["checked_at"] = float(now)
+        migration["attempts"] = int(migration.get("attempts") or 0) + 1
+        entry = self.account_configs.get(PRIMARY_SLUG)
+
+        if reachable is not True:
+            migration["state"] = "verifying"
+            self._account_map["updated"] = now
+            self._write_json_deferred(self.account_map_path, self._account_map, "account map")
+            logger.warning(
+                "rotation primary port migration unverified backend=%s port=%s attempts=%s",
+                backend,
+                to_port,
+                migration["attempts"],
+            )
+            self._record_alert(
+                "primary_port_migration_unverified",
+                f"primary 目标端口 {to_port} 探活失败（第 {migration['attempts']} 次），"
+                f"迁移未记 done（策略{'已' if policy_ok else '未'}下发）",
+                port=to_port,
+                attempts=migration["attempts"],
+                policy_written=policy_ok,
+            )
+            return
+
         migration["state"] = "done"
         migration["activated_at"] = float(now)
-        entry = self.account_configs.get(PRIMARY_SLUG)
-        if entry is not None and entry.port == int(migration.get("from_port") or 0):
+        if entry is not None and entry.port in (from_port, to_port):
             self.account_configs[PRIMARY_SLUG] = AccountConfig(
-                backend=str(migration.get("backend") or entry.backend),
-                port=int(migration["to_port"]),
+                backend=backend,
+                port=to_port,
                 budget=entry.budget,
             )
         self._account_map["updated"] = now
         self._write_json_deferred(self.account_map_path, self._account_map, "account map")
         logger.info(
-            "rotation primary port migration done backend=%s from=%s to=%s",
-            migration.get("backend"),
-            migration.get("from_port"),
-            migration.get("to_port"),
+            "rotation primary port migration done backend=%s from=%s to=%s attempts=%s",
+            backend,
+            from_port,
+            to_port,
+            migration["attempts"],
         )
         self._record_alert(
             "primary_port_migrated",
-            f"primary 迁移到独立端口 {migration.get('to_port')}"
-            f"（原 {migration.get('from_port')}）",
+            f"primary 迁移到独立端口 {to_port}（原 {from_port}），探活通过",
+            port=to_port,
+            attempts=migration["attempts"],
         )
 
     def executor_events_path(self) -> Path:
@@ -1391,13 +1583,46 @@ class RotationController:
                 continue
             self._pending_disk_writes.pop(path, None)
 
+    def _clear_alert_windows(self, *kinds: str) -> None:
+        """清掉给定告警类型的限频游标（补位/交接成功 = 根因消失）。"""
+        changed = False
+        for kind in kinds:
+            if self._alert_repeat.pop(kind, None) is not None:
+                changed = True
+        if changed:
+            logger.info("rotation alert windows cleared kinds=%s", ",".join(kinds))
+
     def _record_alert(self, kind: str, message: str, **fields: Any) -> None:
-        entry = {"kind": kind, "message": str(message)[:300], "at": self.now()}
-        entry.update(fields)
-        if not self._alerts or self._alerts[-1].get("message") != entry["message"]:
+        """记一条告警；同因重复在窗口内去重/限频（L5R2：17 分钟 52 条）。
+
+        旧实现只跟“上一条”比 message：只要中间插入任何其它告警，同一条
+        successor_failed 就会每 tick 重新追写，状态文件里堆成刷屏。现在：
+
+        * ``ALERT_REPEAT_LIMITED_KINDS`` 里的 kind：窗口（默认 900s）内只留
+          第一条，不管 message 是否相同（租约 id 每轮都变也算同一根因）；
+          窗口过后或状态变化（补位/交接成功清游标）允许再报。
+        * 其余 kind 保持旧语义（只跟最后一条比）。
+        """
+        now = self.now()
+        text = str(message)[:300]
+        if kind in ALERT_REPEAT_LIMITED_KINDS:
+            prev = self._alert_repeat.get(kind)
+            prev_at = float((prev or {}).get("at") or 0.0)
+            if prev is not None and now - prev_at < ALERT_REPEAT_WINDOW_S:
+                logger.info(
+                    "rotation alert suppressed kind=%s msg=%s (重复，距上次 %.0fs)",
+                    kind,
+                    text,
+                    max(0.0, now - prev_at),
+                )
+                return
+            self._alert_repeat[kind] = {"at": now, "message": text}
+        if not self._alerts or self._alerts[-1].get("message") != text:
+            entry = {"kind": kind, "message": text, "at": now}
+            entry.update(fields)
             self._alerts.append(entry)
             self._alerts = self._alerts[-MAX_ALERTS:]
-        logger.warning("rotation alert kind=%s msg=%s", kind, entry["message"])
+        logger.warning("rotation alert kind=%s msg=%s", kind, text)
 
     # —— 视图：租约 / 账号 ——
 
@@ -1535,19 +1760,71 @@ class RotationController:
 
     def _read_backend_health(self, host: str, port: int) -> dict[str, Any] | None:
         """读某后端 relay 端口的执行端 ``/v1/health``；任何失败返回 None。"""
-        url = f"http://{host}:{int(port)}/v1/health"
-        try:
-            with urllib.request.urlopen(  # noqa: S310 — 只连本机回环
-                url, timeout=self._health_timeout_s
-            ) as resp:
-                raw = resp.read(65536)
-        except (urllib.error.URLError, OSError, ValueError):
+        return read_backend_health(host, port, self._health_timeout_s)
+
+    def _probe_reachable(self, host: str, port: int) -> bool | None:
+        """单后端可达性：注入的提供方优先；未注入时返回 None（未知）。
+
+        不注入时**不主动拨号**：离线测试/回放没有真实 relay，拨号必然失败并
+        把所有租约挤出 serviceable。生产入口（admin_app）注入
+        ``make_reachability_provider()``，那时每 tick 对可服务租约真探活；
+        未注入时只认负载/健康快照里的 ``unreachable`` 标记（pool 打开时每
+        tick 都有）。
+
+        返回 None 表示“未知”：未知不当不可达，避免一次探活异常就把所有租约
+        挤出 serviceable、触发无意义补位。
+        """
+        if self._reachability_provider is None:
             return None
         try:
-            doc = json.loads(raw)
-        except (ValueError, TypeError):
+            result = self._reachability_provider(host, port)
+        except Exception:  # noqa: BLE001 — 探活源失败按未知处理
             return None
-        return doc if isinstance(doc, dict) else None
+        if result is None:
+            return None
+        return bool(result)
+
+    def unreachable_backends(
+        self,
+        leases: Iterable[rot.LeaseView],
+        backend_load: dict[str, dict[str, Any]] | None = None,
+    ) -> set[str]:
+        """可服务租约里“不可达”的后端名集合（与 weight_inputs 同源）。
+
+        判据两条，任一命中即不可达：
+
+        1. 健康/负载快照显式标了 ``unreachable``（``_dynamic_weight`` 写
+           ``weight_inputs.unreachable`` 的同一个信号，pool 打开时每 tick 都有）；
+        2. 探活提供方（生产= ``make_reachability_provider()``）拨 ``/v1/health``
+           失败：端口不监听（ECONNREFUSED）或没有执行端注册。
+
+        只看 ``status=active`` 的 active/warm/pool 租约；其他状态本来就不计
+        serviceable，不需要探。
+        """
+        names: list[str] = []
+        for lease in leases:
+            if lease.status != rot.ACTIVE or lease.role not in rot.SERVING_ROLES:
+                continue
+            if lease.name and lease.name not in names:
+                names.append(lease.name)
+        if not names:
+            return set()
+        out: set[str] = set()
+        load = backend_load if isinstance(backend_load, dict) else {}
+        for name in names:
+            entry = load.get(name)
+            if isinstance(entry, dict) and (
+                entry.get("unreachable") is True or entry.get("source") == "proxy"
+            ):
+                out.add(name)
+                continue
+            upstream = self.proxy_upstreams().get(name)
+            if upstream is None:
+                continue
+            host, port = upstream
+            if self._probe_reachable(host, int(port)) is False:
+                out.add(name)
+        return out
 
     @staticmethod
     def _health_sessions(doc: dict[str, Any]) -> int | None:
@@ -1723,6 +2000,9 @@ class RotationController:
                 entry["connections"] = connections_for_backend
             if health is None:
                 entry["source"] = "proxy"
+                # 健康探活失败 = 后端不可达：与 _dynamic_weight 的 weight=0 同源，
+                # 容量口径（serviceable）也用这个标记，两个字段不能相互矛盾。
+                entry["unreachable"] = True
                 if connections_for_backend is not None:
                     # 退回连接数：只当会话数的近似，不含 load/cpu，不会触发扩缩容。
                     entry["sessions"] = connections_for_backend
@@ -2119,14 +2399,33 @@ class RotationController:
         # 死亡事件先消费：把对应租约的探活失败数抬到“再失败就 lost”，
         # 本轮 plan 就能看到即将失联的 active。
         self._consume_executor_events(now)
-        # primary 端口迁移只在它没有 holding 租约时生效（下一次换租约前）。
-        self._activate_pending_migrations(now, rows)
         raw_accounts = self._raw_accounts()
         self._resolve_accounts(now, raw_accounts)
+        # primary 端口迁移只在它没有 holding 租约时生效（下一次换租约前）；
+        # 放在 _resolve_accounts 之后：pending 迁移是本轮才登记时，同一轮就能
+        # 下发 relay 策略 + 探活验证，不用干等一个 tick。
+        self._activate_pending_migrations(now, rows)
         self._update_bringup_backoff(now, leases)
         accounts, unmapped = self._account_views(now, raw_accounts)
         active = self._pick_active_view(leases)
-        # 容量口径：以**实际映射到 backend 的启用账号数**为准（不是写死的 4）。
+        # 负载快照先算：可达性判定（探活）和 weight_inputs 共用同一份快照，
+        # 容量口径不能与 proxy 权重口径矛盾（L5R2：serviceable=4 而 colab-a
+        # 的 weight=0/unreachable=true）。
+        backend_load: dict[str, dict[str, Any]] | None = (
+            None if list_failed else self._backend_load(now)
+        )
+        unreachable = self.unreachable_backends(leases, backend_load)
+        if unreachable:
+            for name in sorted(unreachable):
+                upstream = self.proxy_upstreams().get(name) or (PROXY_HOST, 0)
+                self._record_alert(
+                    "lease_unreachable",
+                    f"{name} 端口 {upstream[1]} 探活失败，不计入 serviceable",
+                    backend=name,
+                    port=upstream[1],
+                )
+        # 容量口径：以**实际映射到 backend 的启用账号数**为准（不是写死的 4）；
+        # serviceable 只算**可达**租约，不可达仍算“缺口”→ min_serving 继续补位。
         enabled_accounts = sum(1 for acc in accounts if acc.enabled)
         plan_cfg_for_capacity = (
             self.config if self.config.enabled else replace(self.config, enabled=True)
@@ -2135,10 +2434,10 @@ class RotationController:
             "accounts": enabled_accounts,
             "min_serving": rot.effective_min_serving(plan_cfg_for_capacity, enabled_accounts),
             "max_serving": rot.max_serving(enabled_accounts),
-            "serviceable": len(rot.serviceable_leases(leases)),
+            "serviceable": len(rot.serviceable_leases(leases, unreachable)),
+            "unreachable": sorted(unreachable),
         }
         sessions = self._active_sessions(active)
-        backend_load: dict[str, dict[str, Any]] | None = None
         if list_failed:
             # 租约列表读不到时绝不能按“空列表”决策——plan 会以为没有
             # active 而从零建租约，可能和看不见的现存租约撞号/撞 backend。
@@ -2149,7 +2448,6 @@ class RotationController:
             # 执行与否只由 self.config.enabled 决定，与 plan 用的配置无关。
             plan_cfg = self.config if self.config.enabled else replace(self.config, enabled=True)
             # pool 关闭时返回 None，plan() 会整体跳过 pool 分支。
-            backend_load = self._backend_load(now)
             plan = rot.plan(
                 now,
                 plan_cfg,
@@ -2158,6 +2456,7 @@ class RotationController:
                 active_sessions=sessions,
                 rescued_leases=self._rescued_leases,
                 backend_load=backend_load,
+                unreachable_backends=unreachable,
             )
         if not list_failed:
             # 软预算预警复用 alerts：跨阈值只发一次，不阻断分配。
@@ -2343,6 +2642,8 @@ class RotationController:
                 "status_after": (rec or {}).get("status"),
             }
             self._set_proxy_target(action.backend, now)
+            # 交接成功 = 状态变化：清掉同因告警的限频游标，下次真出事立即再报。
+            self._clear_alert_windows("successor_failed", "successor_stuck", "min_serving_unmet")
         elif isinstance(action, rot.FallbackRescue):
             # 临期且后继无望：best-effort 抢救工作区，不动租约、不切代理。
             self._rescue_lease(action.lease_id, before or {}, trigger="fallback")
@@ -2574,6 +2875,7 @@ class RotationController:
                 slug: dict(entry) for slug, entry in sorted(self._backoff.items())
             },
             "budget_alert_keys": sorted(k for k, on in self._budget_alert_keys.items() if on),
+            "alert_repeat": {k: dict(v) for k, v in sorted(self._alert_repeat.items())},
             "executor_events": {
                 "path": str(self.executor_events_path()),
                 "offset": self._events_offset,

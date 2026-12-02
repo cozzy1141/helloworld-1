@@ -284,12 +284,23 @@ def effective_min_serving(cfg: RotationConfig, account_count: int) -> int:
     return derive_min_serving(n)
 
 
-def serviceable_leases(leases: Iterable[LeaseView]) -> list[LeaseView]:
-    """可服务租约：status=ACTIVE 的 active/warm/pool（READY 才算，starting 不算）。"""
+def serviceable_leases(
+    leases: Iterable[LeaseView], unreachable: Iterable[str] = ()
+) -> list[LeaseView]:
+    """可服务租约：status=ACTIVE 且探活可达的 active/warm/pool。
+
+    READY 才算（starting 不算）；``unreachable`` 是后端名（租约的 ``name``）
+    集合，由控制器按探活/健康快照判定。只按 status 计数会把“status=active
+    但端口从未监听”的租约算成可服务（L5R2：serviceable=4，实际只有 2 条可达），
+    于是 ``min_serving`` 永远满足、再也不会补位。
+    """
+    dead = {str(name) for name in unreachable if name}
     return [
         lease
         for lease in leases
-        if lease.status == ACTIVE and lease.role in SERVING_ROLES
+        if lease.status == ACTIVE
+        and lease.role in SERVING_ROLES
+        and lease.name not in dead
     ]
 
 
@@ -694,6 +705,7 @@ def plan(
     active_sessions: int | None = None,
     rescued_leases: Iterable[str] = (),
     backend_load: dict[str, dict[str, Any]] | None = None,
+    unreachable_backends: Iterable[str] = (),
 ) -> Plan:
     """给出一轮轮转 + pool 应该执行的动作。
 
@@ -710,6 +722,11 @@ def plan(
     和 ``connections``）。
     为 None 时 pool 分支整体跳过，轮转分支完全不受影响。
 
+    ``unreachable_backends``：控制器探活/健康快照判定不可达的后端名集合，
+    与 ``weight_inputs`` 的 ``unreachable`` 同源。这些租约即便 ``status=active``
+    也不计入可服务数（``serviceable_leases``），于是 ``min_serving`` 按可达数
+    判定并继续补位；pool 扩容上限也用同一口径。
+
     顺序：
 
     1. 先算轮转（bootstrap / 交接 / failover / 停租约）；
@@ -723,6 +740,7 @@ def plan(
     """
     accounts = list(accounts)
     leases = list(leases)
+    unreachable = {str(name) for name in unreachable_backends if name}
     out = _plan_rotation(
         now,
         cfg,
@@ -735,7 +753,7 @@ def plan(
         return out
     # 常驻容量：min_serving 不足立即补齐（不看负载、不等 lead 窗口），与
     # 本轮的 failover 动作同轮并发（死亡当 tick 就同时接管 + 补回后备）。
-    out.actions += _capacity_actions(now, cfg, accounts, leases, out)
+    out.actions += _capacity_actions(now, cfg, accounts, leases, out, unreachable)
     if not cfg.pool.enabled:
         return out
     # 轮转优先：只要本轮有动作（建 warm、drain、promote、stop、告警等），
@@ -753,7 +771,7 @@ def plan(
     # 缺负载信号时跳过扩缩容，不影响任何轮转决策。
     if backend_load is None:
         return out
-    _apply_pool(out, now, cfg, accounts, leases, backend_load)
+    _apply_pool(out, now, cfg, accounts, leases, backend_load, unreachable)
     return out
 
 
@@ -763,6 +781,7 @@ def _capacity_actions(
     accounts: list[AccountView],
     leases: list[LeaseView],
     out: Plan,
+    unreachable: set[str] = frozenset(),
 ) -> list[Any]:
     """常驻容量：min_serving 不足立即补齐 + 始终保持 1 条后备 warm。
 
@@ -791,7 +810,7 @@ def _capacity_actions(
     stopped_ids = {a.lease_id for a in out.actions if isinstance(a, StopLease)}
     promoted_ids = {a.lease_id for a in out.actions if isinstance(a, Promote)}
     live = [lease for lease in leases if lease.id not in stopped_ids]
-    serving = len(serviceable_leases(live))
+    serving = len(serviceable_leases(live, unreachable))
     warm_left = [
         lease
         for lease in live
@@ -1166,6 +1185,7 @@ def _pool_scale_in(
     backend_load: dict[str, dict[str, Any]],
     accounts: list[AccountView],
     leases: list[LeaseView],
+    unreachable: set[str] = frozenset(),
 ) -> MarkDraining | None:
     """全部 pool 后端持续低负载且会话数低于上限一半 → 挑最闲的成员 drain。
 
@@ -1182,7 +1202,7 @@ def _pool_scale_in(
         return None
     n = sum(1 for acc in accounts if acc.enabled)
     floor = effective_min_serving(cfg, n)
-    serving = len(serviceable_leases(leases))
+    serving = len(serviceable_leases(leases, unreachable))
     if floor > 0 and serving - 1 < floor:
         # 缩一台就破下限：不缩（常驻后备优先于省 runtime）。
         return None
@@ -1219,6 +1239,7 @@ def _pool_scale_out(
     pool: list[LeaseView],
     active: LeaseView | None,
     backend_load: dict[str, dict[str, Any]],
+    unreachable: set[str] = frozenset(),
 ) -> list[Any]:
     """扩容 1 台 pool（每 tick 最多 1 台）。
 
@@ -1241,7 +1262,7 @@ def _pool_scale_out(
         return []
     n = sum(1 for acc in accounts if acc.enabled)
     cap = max_serving(n)
-    if cap > 0 and len(serviceable_leases(leases)) >= cap:
+    if cap > 0 and len(serviceable_leases(leases, unreachable)) >= cap:
         # 服务上限 N-1：再扩就一个账号储备都不剩了。
         return []
 
@@ -1284,6 +1305,7 @@ def _apply_pool(
     accounts: list[AccountView],
     leases: list[LeaseView],
     backend_load: dict[str, dict[str, Any]],
+    unreachable: set[str] = frozenset(),
 ) -> None:
     """在轮转无动作时计算 pool 动作，直接写进 ``out``。"""
     pool = out.pool
@@ -1297,13 +1319,17 @@ def _apply_pool(
         out.reason = "pool yield to rotation lead"
         return
 
-    draining = _pool_scale_in(now, cfg, out.active, pool, backend_load, accounts, leases)
+    draining = _pool_scale_in(
+        now, cfg, out.active, pool, backend_load, accounts, leases, unreachable
+    )
     if draining is not None:
         out.actions.append(draining)
         out.reason = "pool scale in"
         return
 
-    scale_out = _pool_scale_out(now, cfg, accounts, leases, pool, out.active, backend_load)
+    scale_out = _pool_scale_out(
+        now, cfg, accounts, leases, pool, out.active, backend_load, unreachable
+    )
     if scale_out:
         out.actions += scale_out
         out.reason = "pool scale out"

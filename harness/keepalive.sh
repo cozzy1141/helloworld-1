@@ -35,12 +35,25 @@ POLICY_DIR="$HOME/.config/bridge/executors"
 POLICY="$POLICY_DIR/colab.json"
 mkdir -p "$POLICY_DIR"; chmod 700 "$POLICY_DIR"
 install -m 600 "$ROOT/harness/executor-colab.json" "$POLICY"
-# relay 后端策略（colab-a…f）：与 colab.json 同源，relay 经 -policy-dir 热加载；
-# 新增账号用 colab-e/f，自动映射（rotation.json 不用改）。
-# colab-a 与旧 colab 策略同占 19002——relay 会跳过它直到 colab.json 退役；代理按端口拨号，不受影响。
-for _relay_policy in "$ROOT"/harness/relay-backends/*.json; do
-  install -m 600 "$_relay_policy" "$POLICY_DIR/$(basename "$_relay_policy")"
-done
+# relay 后端策略（colab-a…f）：以 relay-backends/*.json 为**模板**，真实端口以
+# 状态侧映射为准（account-backends.json 的自动分配 + rotation.json 的手写端口
+# + account_migrations 的目标端口）。只装模板不够：自动分配的账号和 primary
+# 端口迁移只写在映射里，不覆盖策略就永远绑模板里的旧端口——L5R2 现场就是
+# 迁移记了 done、19006 却从未监听（ECONNREFUSED 17 分钟以上）。
+# relay_policy.py 幂等（内容相同不重写），所以每分钟调用不会让 relay 反复重载。
+ROTATION_CONFIG="$HOME/.config/colab-lab/rotation.json"
+if ! python3 "$ROOT/harness/relay_policy.py" \
+    --policy-dir "$POLICY_DIR" \
+    --src-dir "$ROOT/harness/relay-backends" \
+    --template "$ROOT/harness/executor-colab.json" \
+    --mapping "$STATE/account-backends.json" \
+    --rotation-config "$ROTATION_CONFIG" >>"$LOG" 2>&1; then
+  # 对不齐就退回旧的静态安装，保证不比原来更差（端口可能仍旧，但不会没策略）。
+  echo "$(ts) relay policy reconcile failed -> 静态模板兜底" >>"$LOG"
+  for _relay_policy in "$ROOT"/harness/relay-backends/*.json; do
+    install -m 600 "$_relay_policy" "$POLICY_DIR/$(basename "$_relay_policy")"
+  done
+fi
 policy_field() {
   python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));v=d.get(sys.argv[2]) or "";print(v)' "$POLICY" "$1" 2>/dev/null
 }

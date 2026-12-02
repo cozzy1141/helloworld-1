@@ -206,6 +206,9 @@ class DualLeaseFixture(unittest.TestCase):
         self.config_path.write_text(json.dumps(doc))
 
     def controller(self, mgr, *, slugs=SIX_ACCOUNTS, **kw):
+        # 默认“端口可达”：本文件的用例聚焦迁移/轮转状态机，探活验证由
+        # tests/test_rotation_reachability.py 专门覆盖。
+        kw.setdefault("reachability_provider", lambda host, port: True)
         return rc.RotationController(
             mgr,
             config_path=self.config_path,
