@@ -188,11 +188,95 @@ func (r *acpRunner) migrationOn() bool {
 }
 
 // leaseKey 是一条租约的唯一标识（迁移时不能回到已用过的那条）。
-func leaseKey(t preflight.Target) string {
-	if t.Lease.Backend != "" {
-		return "lease:" + t.Lease.Backend
+//
+// 同一台物理租约可能以不同后端行名出现（"colab" / "colab-e"），也可能
+// 一份目标只带 Lease、另一份只带 Backend。ROOTFIX-L5FIX F2 用别名集合
+// 去重：runtime id 最可靠，其次是租约名，最后是后端名。
+func leaseAliases(t preflight.Target) []string {
+	var keys []string
+	if t.Lease.ID != "" {
+		keys = append(keys, "id:"+t.Lease.ID)
 	}
-	return "backend:" + t.Backend.Name
+	if t.Lease.Backend != "" {
+		keys = append(keys, "lease:"+t.Lease.Backend)
+	}
+	if t.Backend.Name != "" {
+		keys = append(keys, "backend:"+t.Backend.Name)
+	}
+	return keys
+}
+
+func leaseKey(t preflight.Target) string {
+	if keys := leaseAliases(t); len(keys) > 0 {
+		return keys[0]
+	}
+	return ""
+}
+
+// markLeaseTried 把一条租约的所有别名标成已试过：重选时只要命中任一
+// 别名就跳过，不会因为两次预检返回的 Backend/Lease 字段不同而回到同一条
+// 死租约（F2：to= 不得等于被 kill 的死租约）。
+func markLeaseTried(tried map[string]bool, t preflight.Target) {
+	for _, k := range leaseAliases(t) {
+		tried[k] = true
+	}
+}
+
+func leaseTried(tried map[string]bool, t preflight.Target) bool {
+	for _, k := range leaseAliases(t) {
+		if tried[k] {
+			return true
+		}
+	}
+	return false
+}
+
+// migrationLeaseDead 判断一条候选租约是否已经不可能承接迁移，返回原因
+// （空串=还活着）。这里只信租约文件里明确的终态/过期/排空信号，以及
+// relay 已判死的执行端；不猜“可能快死了”。
+func (r *acpRunner) migrationLeaseDead(t preflight.Target, now time.Time) string {
+	l := t.Lease
+	switch strings.ToLower(strings.TrimSpace(l.Status)) {
+	case "", "active", "starting":
+	default:
+		return "lease " + l.Status
+	}
+	if l.Degraded {
+		return "lease degraded"
+	}
+	if l.Draining {
+		return "lease draining"
+	}
+	if l.ExpiresAt > 0 && l.ExpiresAt <= now.Unix() {
+		return "lease expired"
+	}
+	// 被 kill 的租约在租约文件里可能还写着 active，但 relay 的死亡信号是
+	// 秒级到的：直接排除，不等下一轮健康探测把候选标成 unhealthy。
+	for _, name := range []string{t.Backend.Name, l.Backend} {
+		if name == "" {
+			continue
+		}
+		if mark, dead := r.mgr.ExecutorDead(name, now); dead {
+			return sched.DeadReason(mark)
+		}
+	}
+	return ""
+}
+
+func migrationTargetName(t preflight.Target) string {
+	if t.Lease.Backend != "" {
+		return t.Lease.Backend
+	}
+	return t.Backend.Name
+}
+
+// exhaustedReason 给 phase=exhausted 一个能看懂的 result：有明确的
+// 「无可换租约」原因时带上原因；否则保持旧文案 budget_exhausted。
+func exhaustedReason(noAlt string) string {
+	if strings.TrimSpace(noAlt) == "" {
+		return "budget_exhausted"
+	}
+	return "no_alternative_lease: " + noAlt
 }
 
 // currentBackend 返回当前会话实际所在的后端名（迁移后 targets[i] 会过期）。
@@ -245,49 +329,83 @@ func (r *acpRunner) migrateEvent(phase, from, to string, dur time.Duration, resu
 }
 
 // migrationTarget 选一条健康租约（排除已用过的），preflight 拒绝时每
-// recheck 周期重试，直到预算耗尽。
+// recheck 周期重试，直到预算耗尽。保留旧签名供既有测试/调用方使用。
 func (r *acpRunner) migrationTarget(deadline time.Time, tried map[string]bool, recheck time.Duration) (preflight.Target, bool) {
+	t, ok, _ := r.migrationTargetWithReason(deadline, tried, recheck)
+	return t, ok
+}
+
+// migrationTargetWithReason 与 migrationTarget 相同，但额外返回「为什么没
+// 换成租约」：预算耗尽前一条都没选到时，迁移必须显式登记原因，而不是
+// 静默 phase=exhausted budget_exhausted。
+//
+// 选路规则（ROOTFIX-L5FIX F2）：
+//   - 跳过 tried 里的租约（含所有别名）；
+//   - 跳过已死/已过期/已排空/执行端已判死的租约——绝不把会话迁到刚被
+//     kill 的那条上；
+//   - 预检给了候选但全部被上面两条排除：立即返回原因，不空转到预算耗尽；
+//   - 预检一条候选都没给：按 recheck 继续等（新租约可能马上出现）。
+func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried map[string]bool, recheck time.Duration) (preflight.Target, bool, string) {
 	opts := r.opts
 	opts.Want = ""
+	lastWhy := ""
 	for {
 		var targets []preflight.Target
+		rejected := ""
 		if r.admitFn != nil {
 			targets = r.admitFn(opts)
 		} else {
-			targets, _ = remoteTargets(r.cfg.rt, r.ctx, "", opts, true, r.cfg.trace)
+			targets, rejected = remoteTargets(r.cfg.rt, r.ctx, "", opts, true, r.cfg.trace)
 		}
+		now := time.Now()
 		if len(targets) > 0 {
 			sel := -1
+			var skipped []string
 			for i, t := range targets {
-				if tried[leaseKey(t)] {
+				// 先判“已死”：死因比“已试过”更能解释为什么换不了租约。
+				if why := r.migrationLeaseDead(t, now); why != "" {
+					skipped = append(skipped, migrationTargetName(t)+": "+why)
+					continue
+				}
+				if leaseTried(tried, t) {
+					skipped = append(skipped, migrationTargetName(t)+": 已试过")
 					continue
 				}
 				sel = i
 				break
 			}
 			// ROOTFIX-L3FIX2：本次 Choose 最多记一笔预留，只有被选中的落点
-			// 能承接它；其余（已被试过的租约、或直接被拒的排列）一律交还，
-			// 不能把预留挂在弃用的目标上靠 TTL 兜底。
+			// 能承接它；其余（已被试过的租约、死租约、或直接被拒的排列）
+			// 一律交还，不能把预留挂在弃用的目标上靠 TTL 兜底。
 			for i, t := range targets {
 				if i != sel {
 					r.discardInflight(t.Inflight)
 				}
 			}
 			if sel >= 0 {
-				return targets[sel], true
+				return targets[sel], true, ""
 			}
-		} else if r.cfg.rt != nil {
+			// 有候选、但没有一条能换：这是「无可换目标」，立即带原因返回。
+			// 继续等只会把预算空转到 exhausted，正是 L5R4 项2 的失败面。
+			lastWhy = "全部候选不可用: " + strings.Join(skipped, "; ")
+			return preflight.Target{}, false, lastWhy
+		}
+		if rejected == "" {
+			rejected = "预检无可用目标"
+		}
+		lastWhy = rejected
+		if r.cfg.rt != nil {
 			for _, b := range r.cfg.rt.Config().Backends {
 				r.cfg.rt.Invalidate(b.Name)
 			}
 		}
 		if time.Now().Add(recheck).After(deadline) {
-			return preflight.Target{}, false
+			return preflight.Target{}, false, lastWhy
 		}
-		r.logf("MIGRATE-ADMIT-WAIT trace=%s 无健康租约，%s 后重试", r.cfg.trace, recheck)
+		r.logf("MIGRATE-ADMIT-WAIT trace=%s 无健康租约，%s 后重试: %s", r.cfg.trace, recheck, lastWhy)
 		select {
 		case <-r.ctx.Done():
-			return preflight.Target{}, false
+			return preflight.Target{}, false, lastWhy
 		case <-time.After(recheck):
 		}
 	}
@@ -331,7 +449,9 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 	deadline := start.Add(cfg.total)
 	tried := map[string]bool{}
 	if i >= 0 && i < len(targets) {
-		tried[leaseKey(targets[i])] = true
+		// 所有别名都标上：同一台死租约可能以 "colab" / "colab-e" / runtime id
+		// 三种面目回来，只标一个键就会把它重新选中（F2）。
+		markLeaseTried(tried, targets[i])
 	}
 	r.mgr.NoteRemoteFailure(srcName, res.Reason)
 	r.logf("MIGRATE-START trace=%s from=%s reason=%s code=%s budget=%s leases=%d",
@@ -352,6 +472,11 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 	cur, curName := src, srcName
 	last := res
 	announced := false
+	// lastTo 是实际尝试过的最后一条目标租约（绝不用死掉的源租约填 to=）。
+	lastTo := ""
+	// noAlt 非空表示「有候选但没有一条能换 / 预检一直没有候选」，用于把
+	// exhausted 的原因写清楚（F2：不再静默 budget_exhausted）。
+	noAlt := ""
 	// 源租约的会话已死，它占的那笔池内在途预留先交还（会话已不在它上面）。
 	r.inflight.releaseAll()
 	for leases := 0; leases < cfg.maxLeases; leases++ {
@@ -364,17 +489,16 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 		}
 		// 上一轮（或迁移前）的预留已随换租约作废：改选前先交还，避免重选时叠加。
 		r.inflight.releaseAll()
-		target, ok := r.migrationTarget(deadline, tried, cfg.recheck)
+		target, ok, why := r.migrationTargetWithReason(deadline, tried, cfg.recheck)
 		if !ok {
+			noAlt = why
 			break
 		}
 		// 接手新租约的预留：绑定成功（OnWelcome）/失败/再改选都会交还。
 		r.inflight.holdTarget(target)
-		tried[leaseKey(target)] = true
-		tgtName := target.Backend.Name
-		if target.Lease.Backend != "" {
-			tgtName = target.Lease.Backend
-		}
+		markLeaseTried(tried, target)
+		tgtName := migrationTargetName(target)
+		lastTo = tgtName
 		if !announced {
 			announced = true
 			startEvent(tgtName)
@@ -464,14 +588,21 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 		r.mgr.NoteRemoteFailure(tgtName, loadErr)
 		cur, curName, last = mc, tgtName, mres
 	}
-	r.logf("MIGRATE-EXHAUSTED trace=%s from=%s dur=%s", r.cfg.trace, srcName, time.Since(start))
+	r.logf("MIGRATE-EXHAUSTED trace=%s from=%s dur=%s reason=%s", r.cfg.trace, srcName, time.Since(start), exhaustedReason(noAlt))
 	if !announced {
 		// 一条租约都没选到：显式记成 to=-，别留空字段。
 		startEvent("-")
 	}
-	r.migrateEvent("exhausted", srcName, curName, time.Since(start), "budget_exhausted", true)
-	msg := fmt.Sprintf("会话迁移预算耗尽（%s/最多 %d 条租约）：%s (error_code=%s backend=%s trace=%s)",
-		cfg.total, cfg.maxLeases, last.Reason, last.ErrorCode, curName, r.cfg.trace)
+	// to= 只写实际尝试过的目标；一条都没试成时写 -，绝不把死掉的源租约
+	// 当成迁移目标（F2：to= 不得等于被 kill 的死租约）。
+	exhaustedTo := lastTo
+	if exhaustedTo == "" {
+		exhaustedTo = "-"
+	}
+	reason := exhaustedReason(noAlt)
+	r.migrateEvent("exhausted", srcName, exhaustedTo, time.Since(start), reason, true)
+	msg := fmt.Sprintf("会话迁移预算耗尽（%s/最多 %d 条租约）：%s (error_code=%s backend=%s trace=%s reason=%s)",
+		cfg.total, cfg.maxLeases, last.Reason, last.ErrorCode, exhaustedTo, r.cfg.trace, reason)
 	r.endTask(1, msg)
 	return last, cur, &stepResult{action: stepFatal, code: 1, fatal: msg}
 }

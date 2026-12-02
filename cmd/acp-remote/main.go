@@ -29,6 +29,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1477,8 +1478,9 @@ func dispatchWaitDefault() time.Duration {
 	return 10 * time.Minute
 }
 
-// waitBudget 返回连接期排队上限：显式 -wait 用它，否则用默认 10 分钟。
-func (r *acpRunner) waitBudget(f *acpFlags) time.Duration {
+// dispatchWaitBudget 返回连接期排队上限：显式 -wait 用它，否则用默认 10 分钟。
+// 不依赖 acpRunner，runAcp 在构造 runner 之前也要用它判定是否值得排队。
+func dispatchWaitBudget(f *acpFlags) time.Duration {
 	if f.waitSet {
 		return f.waitMax
 	}
@@ -1486,6 +1488,11 @@ func (r *acpRunner) waitBudget(f *acpFlags) time.Duration {
 		return f.waitMax
 	}
 	return dispatchWaitDefault()
+}
+
+// waitBudget 返回连接期排队上限（dispatchWaitBudget 的方法形式）。
+func (r *acpRunner) waitBudget(f *acpFlags) time.Duration {
+	return dispatchWaitBudget(f)
 }
 
 // setQueueStarted 记录排队开始时间（任务记录 queued_ms 用）。
@@ -2028,6 +2035,19 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 		Routing: &cfg.policy.Routing, AdapterPath: f.adapter,
 		ExecutorsDir: filepath.Join(filepath.Dir(f.cfgPath), "executors")}
 	targets, rejected := remoteTargets(cfg.rt, ctx, f.backend, opts, f.fallback, cfg.trace)
+	// ROOTFIX-L5FIX F1：预检给了目标不代表它们此刻能接客。draining/full/
+	// cooldown/不可达的租约可能在预检之后才落盘（或在池路径里被当成候选），
+	// 旧实现只在 len(targets)==0 时才启延迟绑定，于是「targets 非空但一条
+	// 都不能用」会走老路静默排队，codeg 60s 后得到 external_id=NULL 的空壳。
+	// 这里按真实可准入性过滤，并把被剔除的原因追加到 rejected（旧文案不动）。
+	targets, deferQueue, dropped := dispatchPlan(targets, dispatchDeferEnabled(), dispatchWaitBudget(f), time.Now())
+	if dropped != "" {
+		if rejected == "" {
+			rejected = dropped
+		} else {
+			rejected = rejected + "; " + dropped
+		}
+	}
 	// 先建好与 codeg 的字节流管道，再进连接期排队：排队期间 codeg 仍然
 	// 保持连接（不退出、不报 Initialize 失败），租约一到就继续建会话。
 	r := newAcpRunner(f, cfg, mgr, envPairs, time.Time{}, targets)
@@ -2036,7 +2056,7 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	// 超时（那会得到 external_id=NULL 的空壳 cancelled）。先建延迟绑定态：
 	// 排队期本地应答 initialize/session/new，租约到位再 session/load 绑定。
 	// 开关：BRIDGE_DISPATCH_DEFER=0 退回老语义；等待预算为 0 时也没得等。
-	if len(targets) == 0 && dispatchDeferEnabled() && r.waitBudget(f) > 0 {
+	if deferQueue {
 		r.enableDeferredHandshake()
 	}
 	r.setupIO(os.Stdin, os.Stdout)
@@ -2048,6 +2068,87 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	queueStarted, targets, rejected := waitForTargets(cfg.rt, ctx, f, opts, cfg.agent, cfg.estMB, cfg.trace, targets, rejected, r.waitBudget(f))
 	r.setQueueStarted(queueStarted)
 	return r.runTargets(targets, rejected)
+}
+
+// dispatchTargetUndispatchable 判断一个预检目标此刻是否**不能**接手新会话，
+// 返回不可用原因（空串=可准入）。
+//
+// 预检理应在选路阶段就拒掉这些目标；但租约状态在预检之后还会变化（drain
+// 刚生效、执行端刚丢租约、租约刚过期），池路径也可能把“活着但已排空”的
+// 租约留进 Ordered。派发前再核一次，避免把会话拨到只会 60s 超时的租约上。
+func dispatchTargetUndispatchable(t preflight.Target, now time.Time) string {
+	l := t.Lease
+	if l.Backend != "" {
+		switch strings.ToLower(strings.TrimSpace(l.Status)) {
+		case "", "active", "starting":
+		default:
+			return "lease " + l.Status
+		}
+		if l.Degraded {
+			return "lease degraded"
+		}
+		if l.Draining {
+			return "lease draining"
+		}
+		if l.ExpiresAt > 0 && l.ExpiresAt <= now.Unix() {
+			return "lease expired"
+		}
+	}
+	// Lease 元数据可能不完整（非 colab 后端、旧路径只填了 Reason）：
+	// 只把明确表示“现在接不了”的词当硬信号，避免误伤正常目标。
+	reason := strings.ToLower(t.Reason)
+	for _, needle := range []string{
+		"draining", "saturated", "cooldown", "lease expired", "lease expiring",
+		"lease degraded", "lease unknown", "unhealthy", "no lease", "min_serving_unmet",
+	} {
+		if strings.Contains(reason, needle) {
+			return t.Reason
+		}
+	}
+	return ""
+}
+
+// dispatchAdmissible 过滤出真正可准入的目标，并返回被剔除目标的原因
+// （形如 "colab-e: lease draining"，按名字排序保证日志可复现）。
+func dispatchAdmissible(targets []preflight.Target, now time.Time) ([]preflight.Target, []string) {
+	out := make([]preflight.Target, 0, len(targets))
+	var dropped []string
+	for _, t := range targets {
+		if why := dispatchTargetUndispatchable(t, now); why != "" {
+			name := t.Backend.Name
+			if name == "" {
+				name = t.Lease.Backend
+			}
+			dropped = append(dropped, name+": "+why)
+			continue
+		}
+		out = append(out, t)
+	}
+	sort.Strings(dropped)
+	return out, dropped
+}
+
+// dispatchPlan 是首轮派发的准入结论（ROOTFIX-L5FIX F1）：
+//   - admissible 只保留真正可准入的目标；draining/full/cooldown/不可达的
+//     目标被剔除，原因进 dropped；
+//   - 没有任何可准入目标时，若延迟绑定开关打开且有等待预算，就进入连接期
+//     排队（deferQueue=true）——不再要求 targets 严格为空。
+//
+// 开关关闭（BRIDGE_DISPATCH_DEFER=0）或预算为 0 时完全保持老语义：不过滤、
+// 不排队，targets 原样交给 runTargets（一条 60s 空壳的老路径也没被改写）。
+func dispatchPlan(targets []preflight.Target, deferEnabled bool, budget time.Duration, now time.Time) ([]preflight.Target, bool, string) {
+	if !deferEnabled || budget <= 0 {
+		return targets, false, ""
+	}
+	admissible, dropped := dispatchAdmissible(targets, now)
+	detail := ""
+	if len(dropped) > 0 {
+		detail = "无任何可准入租约（" + strings.Join(dropped, "; ") + "）"
+	}
+	if len(admissible) == 0 {
+		return nil, true, detail
+	}
+	return admissible, false, detail
 }
 
 // noTargets 处理“一个可用远端都没有”：本地回退，否则致命。
