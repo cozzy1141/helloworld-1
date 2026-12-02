@@ -1,0 +1,51 @@
+=== G1 白名单 diff (vs main 5b3449cf) ===
+ public/index.html                      |   2 +-
+ src/app/host-vault-wiring.ts           |  66 ++++++
+ src/app/main.tsx                       |  22 +-
+ src/app/wave3-app.tsx                  |  61 ++++-
+ src/execution/vault-snapshot-bridge.ts |  92 ++++++++
+ tests/oa_s3_wiring.test.tsx            | 391 +++++++++++++++++++++++++++++++++
+ tests/oa_s3_wiring_bridge.test.ts      | 160 ++++++++++++++
+ 7 files changed, 789 insertions(+), 5 deletions(-)
+
+=== 改动文件全集（排除 node_modules） ===
+public/assets/wave3-app-CxU33wJP.js
+public/assets/wave3-app-anthropic-messages-BiidvOf7.js
+public/assets/wave3-app-classifier-shared-Cny-dbSJ.js
+public/assets/wave3-app-github-copilot-headers-BtEQw5Kv.js
+public/assets/wave3-app-google-generative-ai-tgPwEI2n.js
+public/assets/wave3-app-node.browser-DvfxtSG-.js
+public/assets/wave3-app-node.browser-mceUmyln.js
+public/assets/wave3-app-openai-completions-BQcDGwxb.js
+public/assets/wave3-app-openai-decisions-C_UbPcza.js
+public/assets/wave3-app-openai-responses-P3JkUIWJ.js
+public/assets/wave3-app-openrouter-images-DIQS92Cb.js
+public/assets/wave3-app-provider-retry-DWzWbuq4.js
+public/assets/wave3-app-transform-messages-DkucfmxS.js
+public/assets/wave3-app-typesafe-system-one-D5ZQouPY.js
+public/index.html
+reports/oa-s3-wiring-20261202.md
+reports/oa-s3-wiring-20261202/baseline-suite.txt
+reports/oa-s3-wiring-20261202/g4/g4-seed.html.txt
+reports/oa-s3-wiring-20261202/g4/g4-seed.js.txt
+reports/oa-s3-wiring-20261202/g4/seed-plain-entry.ts
+reports/oa-s3-wiring-20261202/g4/seed-vault-entry.ts
+reports/oa-s3-wiring-20261202/g5-leg1-red.txt
+reports/oa-s3-wiring-20261202/g5-leg2-red.txt
+reports/oa-s3-wiring-20261202/g5-leg3-red.txt
+reports/oa-s3-wiring-20261202/g5-restore-green.txt
+reports/oa-s3-wiring-20261202/s1-locked.png
+reports/oa-s3-wiring-20261202/s2-ready-encrypted.png
+reports/oa-s3-wiring-20261202/s3-ready-plain.png
+reports/oa-s3-wiring-20261202/s4-empty.png
+reports/oa-s3-wiring-20261202/s5-error.png
+reports/oa-s3-wiring-20261202/s6-unavailable.png
+reports/oa-s3-wiring-20261202/s7-relocked.png
+reports/oa-s3-wiring-20261202/suite-w4.txt
+reports/oa-s3-wiring-20261202/suite-w5.txt
+src/app/host-vault-wiring.ts
+src/app/main.tsx
+src/app/wave3-app.tsx
+src/execution/vault-snapshot-bridge.ts
+tests/oa_s3_wiring.test.tsx
+tests/oa_s3_wiring_bridge.test.ts

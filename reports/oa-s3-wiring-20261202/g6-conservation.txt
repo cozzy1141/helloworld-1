@@ -1,0 +1,15 @@
+=== G6-1 已删面 src 命中（应 0） ===
+-  void mountWave3App(root, { executionBackend: pyodide });
+-import { SnapshotVaultPanel } from "../ui/SnapshotStoragePanel.tsx";
+-          <VaultUnlockPanel resolver={services.credentialResolver ?? null} verifyKey={services.credentialKey ?? null} />
+-            <SnapshotVaultPanel />
+
+=== G6-2 MCP 注册表在 ===
+-rw-r--r-- 1 root root 16584 Dec  2 16:19 src/app/mcp-registry.ts
+-rw-r--r-- 1 root root 12805 Dec  2 16:19 src/ui/McpToolsPanel.tsx
+
+=== G6-3 legacy index-*.js 计数（应 35） ===
+35
+
+=== G6-4 SECRET_SOURCE 仍 env ===
+14:const SECRET_SOURCE: SecretSource = "env" as SecretSource;

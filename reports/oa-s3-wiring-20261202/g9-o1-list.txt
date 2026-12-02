@@ -1,0 +1,12 @@
+ok 264 - V12b: saveSettings reports a storage write failure instead of swallowing it
+ok 265 - V12b: a failing localStorage write surfaces a visible, persistent notice
+ok 266 - V13: the API key never reaches the DOM serializable surface (input[value])
+ok 468 - V11 verifyKey null / not-in-index: a wrong passphrase is rejected and never reports unlocked
+ok 469 - V12 verifyKey null: correct passphrase unlocks via a vault canary; an empty vault has no verifier
+ok 470 - V13 a DECRYPT_FAILED credential read relocks the session and zeroizes the passphrase
+ok 471 - V14 wrong-passphrase copy is identical for three different lengths and leaks nothing
+ok 472 - V15 a refresh (fresh session) starts locked and needs a new unlock; nothing was persisted
+ok 473 - V16 an over-long passphrase is refused before the KDF; the copy names the limit only
+ok 474 - V17 panel flips back to 已锁定 and shows the failure after a DECRYPT_FAILED read
+ok 475 - O1-a a wrong passphrase at unlock shows 口令错误 only — no relock sentence
+ok 476 - O1-b a read failure after unlock shows the relock sentence only — no 口令错误
