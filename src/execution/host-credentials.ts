@@ -6,10 +6,13 @@
  * the injected resolver for the plaintext immediately before invoking the
  * adapter. This module is the only place where plaintext is produced.
  *
- * Two explicit sources:
- *   - `env`  : legacy plaintext environment injection (default, unchanged).
- *   - `vault`: `secret-vault.ts` AES-GCM envelopes; env lookups are disabled
- *              entirely in this mode, including for keys absent from the vault.
+ * Two explicit sources, selected by `OA_SECRET_SOURCE`:
+ *   - `vault`: DEFAULT. `secret-vault.ts` AES-GCM envelopes; env lookups are
+ *              disabled entirely in this mode, including for keys absent from
+ *              the vault. With no storage configured this fails closed.
+ *   - `env`  : explicit legacy plaintext environment injection. This is the
+ *              one-version rollback path: set `OA_SECRET_SOURCE=env` (and
+ *              rebuild) to restore the exact pre-switch behaviour.
  *
  * Fail-closed: missing/unknown key, locked vault, corrupt envelope or wrong
  * passphrase all throw a structured, secret-free error and no adapter call is
@@ -61,7 +64,8 @@ export interface CredentialResolver {
 }
 
 export interface CredentialResolverOptions {
-  /** Defaults to `env.OA_SECRET_SOURCE`, which itself defaults to `env`. */
+  /** Defaults to `env.OA_SECRET_SOURCE`, which itself defaults to `vault`
+   *  (explicit `env` is the one-version rollback to the legacy plaintext path). */
   source?: SecretSource | string;
   /** Injectable env map (Node `process.env` by default). Never used in vault mode. */
   env?: Record<string, string | undefined>;
@@ -78,11 +82,13 @@ function envOf(options: CredentialResolverOptions): Record<string, string | unde
   return candidate?.env ?? {};
 }
 
-/** Strict source parsing: unknown values fail closed, never fall back to env. */
+/** Strict source parsing: unknown values fail closed, never fall back to env.
+ *  Unset defaults to `vault` (deployment switch); explicit `env` opts back into
+ *  the legacy plaintext path (rollback). */
 export function resolveSecretSource(
   env: Record<string, string | undefined> = envOf({}),
 ): SecretSource {
-  const raw = env[OA_SECRET_SOURCE_KEY] ?? "env";
+  const raw = env[OA_SECRET_SOURCE_KEY] ?? "vault";
   if (raw !== "env" && raw !== "vault") {
     throw new CredentialResolutionError("INVALID_SECRET_SOURCE");
   }

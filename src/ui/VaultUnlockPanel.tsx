@@ -14,8 +14,8 @@
  *   - Validation failures (empty / too short / wrong passphrase) show visible
  *     text and perform zero network requests; the component never calls fetch.
  *   - No vault handle → `VAULT-UNAVAILABLE`, never a silent env downgrade.
- *   - `OA_SECRET_SOURCE` is never read or written here; its default stays `env`
- *     and the env-mode credential path is byte-for-byte unchanged.
+ *   - `OA_SECRET_SOURCE` is never read or written here; its default is now
+ *     `vault` (deployment switch), with explicit `env` as the rollback.
  *
  * Ownership: UI group (vault unlock surface).
  */

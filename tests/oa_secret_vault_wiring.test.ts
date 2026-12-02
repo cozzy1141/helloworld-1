@@ -423,7 +423,7 @@ test("W9 unknown key rejects in both sources and no adapter call is made", async
   assert.equal(log.calls.length, 0);
 });
 
-test("W10 invalid secret source fails closed; no implicit env fallback", () => {
+test("W10 invalid secret source fails closed; default is vault, explicit env is the rollback", () => {
   assert.throws(() => resolveSecretSource({ [OA_SECRET_SOURCE_KEY]: "plaintext" }), (error: unknown) =>
     errorCode(error) === "CredentialResolutionError:INVALID_SECRET_SOURCE",
   );
@@ -431,5 +431,7 @@ test("W10 invalid secret source fails closed; no implicit env fallback", () => {
     () => createCredentialResolver({ source: "plaintext", storage: memoryStorage(), passphrase: PASS }),
     (error: unknown) => errorCode(error) === "CredentialResolutionError:INVALID_SECRET_SOURCE",
   );
-  assert.equal(resolveSecretSource({}), "env");
+  // Deployment switch: unset now defaults to vault; explicit env is the rollback.
+  assert.equal(resolveSecretSource({}), "vault");
+  assert.equal(resolveSecretSource({ [OA_SECRET_SOURCE_KEY]: "env" }), "env");
 });
