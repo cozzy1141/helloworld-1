@@ -74,6 +74,29 @@ BUDGET_WARN_STARTS_MARGIN = 1
 #: 窗口是半开区间：恰好 900s 前结束的租约已算窗口外，避免时钟抖动把号锁死。
 FAILED_LEASE_EXCLUDE_S: float = 900.0
 
+#: 已确认死亡的租约把账号踢出候选的冷却窗口（秒）。
+#:
+#: 与 ``FAILED_LEASE_EXCLUDE_S`` 分开的理由（ROOTFIX-L2FIX3）：900s 的窗口
+#: 是为“拉起失败/状态不明”设计的（同一个号连续撞 412 的代价很高），但
+#: **运行时被 Colab 回收**（relay death event / 探活 lost）时 runtime 已经
+#: 不在了，账号本身并没有被惩罚。把这类死亡也压 900s，等于 6 个号的池子
+#: 每次回收都要空等 15 分钟，L5R3 实测补位时延 912s 正是这么来的。
+#:
+#: 120s 的论证：补位的最小时延预算是 allocate + create_session + bootstrap
+#: （实测 60–120s），给同号留一个“刚回收完、可能还在重调度”的短冷却即可；
+#: 真正的异常（连续拉起失败）仍走 ``BACKOFF_SCHEDULE_S`` 的指数退避。
+DEATH_BACKOFF_S: float = 120.0
+
+#: 单条 bring-up 超过这个时间仍是 STARTING → 视为“卡住”，允许在另一个
+#: 账号并行再拉一条（并行度见 ``RotationConfig.max_parallel_bringups``）。
+#: 取值与 ``DEATH_BACKOFF_S`` 对齐：正常 bootstrap 60–120s，超过 2 分钟
+#: 还没 READY 基本不是“再等几秒就好”，继续串行等待会拖住整个池的补位。
+DEFAULT_BRINGUP_GRACE_S: float = 120.0
+#: 同时在 STARTING 的租约上限（并行 bring-up 的硬上限）。
+#: 2 = 允许“首选账号卡住时换下一个账号”，但不允许无界并发把账号槽位
+#: 和 starts 配额一次打光。
+DEFAULT_MAX_PARALLEL_BRINGUPS: int = 2
+
 
 # ── 账号用量与预算 ──────────────────────────────────────────────────────────
 
@@ -108,6 +131,9 @@ class AccountView:
     backoff_until: float = 0.0
     #: 连续 bring-up 失败次数（指数退避的档位）。
     backoff_failures: int = 0
+    #: 已确认死亡后的短冷却截止时间（与 bring-up 退避分开；上限
+    #: ``DEATH_BACKOFF_S``）。
+    death_backoff_until: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -127,6 +153,9 @@ class LeaseView:
     #: 探活 degraded：bridge 已停接新会话，但仍可继续服务已有会话。
     #: degraded 的 active 属于“不健康”，可以在 warm READY 时提前交接。
     degraded: bool = False
+    #: 死亡已确认（探活 lost / relay death event 落到终态）：可以立即释放
+    #: 账号槽位，不等 ``unassign_after_s``。状态不明（stopped）时保持 False。
+    death_confirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -163,6 +192,10 @@ class RotationConfig:
     unassign_after_s: float = 900.0  # stop 后多久释放 runtime（0 = 不自动释放）
     min_interval_s: float = 30.0  # 同账号两次分配的礼貌间隔
     min_window_s: float = 1800.0  # 预算不足 30 分钟就不用这个号
+    #: 单账号 bring-up 超过这个时间仍 STARTING → 允许跨账号并行补位。
+    bringup_grace_s: float = DEFAULT_BRINGUP_GRACE_S
+    #: 并行 STARTING 的租约上限（跨账号补位，防止一个号卡住拖住全池）。
+    max_parallel_bringups: int = DEFAULT_MAX_PARALLEL_BRINGUPS
     pool: PoolConfig = field(default_factory=PoolConfig)
 
 
@@ -573,6 +606,8 @@ def _eligibility(
         return False, f"冷却中：还剩 {int(acc.cooldown_until - now)} 秒"
     if acc.backoff_until > now:
         return False, f"启动失败退避中：还剩 {int(acc.backoff_until - now)} 秒"
+    if acc.death_backoff_until > now:
+        return False, f"确认死亡冷却中：还剩 {int(acc.death_backoff_until - now)} 秒"
     if acc.last_used is not None and now - acc.last_used < cfg.min_interval_s:
         return False, f"刚用过：距上次 {int(now - acc.last_used)} 秒"
     if acc.usage.starts_24h >= acc.budget.max_starts_24h:
@@ -608,10 +643,37 @@ def latest_failed_warm(leases: Iterable[LeaseView]) -> LeaseView | None:
     return max(rows, key=_failure_recency_key) if rows else None
 
 
+def failure_exclude_window(lease: LeaseView, lead_s: float = 900.0) -> float:
+    """这条失败租约应该把账号踢出候选多久。
+
+    * 运行时活过了 ``lead_s`` 才死（被回收/异常断开）→ ``DEATH_BACKOFF_S``：
+      runtime 已经不在，账号本身没有被惩罚，只需一个短冷却；
+    * 还没活到交接期就死（bring-up 失败/秒死）→ ``FAILED_LEASE_EXCLUDE_S``：
+      这是账号/配额问题，必须压更久，避免连续撞 412。
+
+    寿命读不到时按 bring-up 失败处理（保守：拿不到证据就不当“正常运行后
+    被回收”）。
+    """
+    if lease.death_confirmed:
+        lifetime = None
+        if lease.finished is not None and lease.created:
+            lifetime = float(lease.finished) - float(lease.created)
+        if lifetime is None or lifetime >= float(lead_s):
+            return DEATH_BACKOFF_S
+    return FAILED_LEASE_EXCLUDE_S
+
+
 def failed_account_is_recent(
-    lease: LeaseView, now: float, window_s: float = FAILED_LEASE_EXCLUDE_S
+    lease: LeaseView,
+    now: float,
+    window_s: float | None = None,
+    *,
+    lead_s: float = 900.0,
 ) -> bool:
-    """这条租约是否算“近期失败”：failed/lost 且失败时间落在 ``window_s`` 窗口内。
+    """这条租约是否算“近期失败”：failed/lost 且失败时间落在窗口内。
+
+    窗口不传时按失败类型自动选：正常运行时被回收用 ``DEATH_BACKOFF_S``，
+    bring-up 失败用 ``FAILED_LEASE_EXCLUDE_S``（见 ``failure_exclude_window``）。
 
     时间戳完全缺失（``finished``/``created`` 都没有）时保守地按“近期”处理：
     拿不到时间就无法证明它已经过期，宁可少选一个号，也不要在刚失败的账号上
@@ -623,7 +685,9 @@ def failed_account_is_recent(
     ref = _failure_time(lease)
     if ref is None:
         return True
-    return (now - ref) < window_s
+    if window_s is None:
+        window_s = failure_exclude_window(lease, lead_s)
+    return (now - ref) < float(window_s)
 
 
 def recently_failed_accounts(
@@ -631,15 +695,19 @@ def recently_failed_accounts(
     leases: Iterable[LeaseView],
     *,
     roles: tuple[str, ...] | None = None,
-    window_s: float = FAILED_LEASE_EXCLUDE_S,
+    window_s: float | None = None,
+    lead_s: float = 900.0,
 ) -> set[str]:
-    """近期失败过（``FAILED_LEASE_EXCLUDE_S`` 窗口内）的租约账号集合。
+    """近期失败过（窗口内）的租约账号集合。
 
     这个集合只用于“本 tick 不要在这个号上原地重试”。它必须有时间界限：租约
     存储保留全部历史 lost/failed 行（实测 113 条，其中 lost warm 有 25 小时前
     的），无界排除会让这些账号永久失去候选资格，min_serving 补位因此死锁
     （ROOTFIX-L1FIX）。时间界限外的失败由控制器 ``bringup_backoff`` 与
     账号自身的冷却/预算各自把关。
+
+    L5R3：窗口按失败类型分层——正常运行时被回收只压 ``DEATH_BACKOFF_S``
+    （120s），bring-up 失败才压 ``FAILED_LEASE_EXCLUDE_S``（900s）。
     """
     out: set[str] = set()
     for lease in leases:
@@ -647,7 +715,7 @@ def recently_failed_accounts(
             continue
         if roles is not None and lease.role not in roles:
             continue
-        if failed_account_is_recent(lease, now, window_s):
+        if failed_account_is_recent(lease, now, window_s, lead_s=lead_s):
             out.add(lease.account)
     return out
 
@@ -680,6 +748,7 @@ def pick_account(
                 "consecutive_failures": acc.consecutive_failures,
                 "backoff_until": acc.backoff_until,
                 "backoff_failures": acc.backoff_failures,
+                "death_backoff_until": acc.death_backoff_until,
                 "last_used": acc.last_used,
                 "hours_24h": acc.usage.hours_24h,
                 "hours_7d": acc.usage.hours_7d,
@@ -688,7 +757,25 @@ def pick_account(
         )
         if ok:
             usable.append(acc)
-    usable.sort(key=lambda a: (a.consecutive_failures, a.last_used or 0.0, a.slug))
+    # 跨账号优先：先按连续失败/退避档位排，再按 starts 配额压力排（24h 启动
+    # 次数越接近上限越靠后），最后才看 last_used/slug。这样首选账号在
+    # bring-up 退避或 starts 吃紧时，本 tick 就会把机会给下一个号，而不是
+    # 等整个池一起退避。
+    def _starts_pressure(a: AccountView) -> float:
+        cap = int(a.budget.max_starts_24h or 0)
+        if cap <= 0:
+            return 0.0
+        return float(a.usage.starts_24h) / float(cap)
+
+    usable.sort(
+        key=lambda a: (
+            a.backoff_failures,
+            _starts_pressure(a),
+            a.consecutive_failures,
+            a.last_used or 0.0,
+            a.slug,
+        )
+    )
     rows.sort(key=lambda r: (not r["ok"], r["consecutive_failures"], r["slug"]))
     return (usable[0] if usable else None), rows
 
@@ -757,8 +844,10 @@ def plan(
     if not cfg.pool.enabled:
         return out
     # 轮转优先：只要本轮有动作（建 warm、drain、promote、stop、告警等），
-    # pool 就整轮让路。
-    if out.actions:
+    # pool 就整轮让路。例外：只是“确认死亡后立即释放旧 runtime”的
+    # UnassignLease 不算占用决策——它恰恰是为了当 tick 腾出槽位，不能反过来
+    # 把 pool 补位挡一轮（L5R3：释放与补位必须在同一 tick 发生）。
+    if out.actions and not all(isinstance(a, UnassignLease) for a in out.actions):
         return out
     out.pool = _pick_pool(leases)
     # 失联/失败的池成员当 tick 补位：不依赖任何负载信号，不等
@@ -798,7 +887,7 @@ def _capacity_actions(
     （Promote）和这里补 warm 的 CreateLease 会出现在同一份 plan 里。
     """
     active = out.active
-    if active is None or active.status == STARTING:
+    if active is None:
         return []
     if any(isinstance(a, CreateLease) and a.role == ROLE_ACTIVE for a in out.actions):
         return []
@@ -819,32 +908,56 @@ def _capacity_actions(
     ]
     pending_warm = any(isinstance(a, CreateLease) and a.role == ROLE_WARM for a in out.actions)
     pending_pool = any(isinstance(a, CreateLease) and a.role == ROLE_POOL for a in out.actions)
-    pool_starting = any(
-        lease.role == ROLE_POOL and lease.status == STARTING for lease in live
-    )
+    # 跨账号并行 bring-up：单条 STARTING 超过 bringup_grace_s 还是没 READY，
+    # 就是“这个号卡住了”，不能让它把整个池拖住。并行度上限
+    # max_parallel_bringups（含本轮已给出的 CreateLease）。
+    starting = [
+        lease
+        for lease in live
+        if lease.status == STARTING and lease.role in SERVING_ROLES
+    ]
+    pending_creates = sum(1 for a in out.actions if isinstance(a, CreateLease))
+    parallel_limit = max(1, int(cfg.max_parallel_bringups or 1))
+    parallel_ok = len(starting) + pending_creates < parallel_limit
+
+    def _stalled(lease: LeaseView) -> bool:
+        ref = lease.started or lease.created or now
+        return now - float(ref) >= float(cfg.bringup_grace_s)
+
+    stalled = [lease for lease in starting if _stalled(lease)]
+    fresh_starting = [lease for lease in starting if not _stalled(lease)]
+    # active 还在正常 bootstrap（未超过 grace）→ 等它，别抢账号。
+    if active.status == STARTING and not (stalled and parallel_ok):
+        return []
+    # 旧语义：已有活跃 bring-up 时不再开第二条（避免重复占 runtime）；
+    # 只有“卡住的 bring-up + 还有并行额度”才放行换账号重试。
+    bringup_blocked = bool(fresh_starting) or (bool(starting) and not parallel_ok)
+    # 卡住的 warm 不能当作“后继已在路上”：它可能永远不 READY，必须允许
+    # 在另一个账号并行再拉一条。
+    warm_valid = [lease for lease in warm_left if lease not in stalled]
     # 刚死掉的账号本轮不重选：runtime 被回收/建租约失败通常不是“这一秒就好”的
     # 瞬时故障，立刻重选同一个账号只会又撞一次（故障当 tick 补位要换账号）。
-    # 只算 FAILED_LEASE_EXCLUDE_S 窗口内的失败：历史 lost 租约长期留在存储里，
-    # 无界排除会让补位候选集恒为空（min_serving_unmet 死锁）。
-    dead_accounts = recently_failed_accounts(now, leases)
+    # 正常运行时被回收只压 DEATH_BACKOFF_S（120s），bring-up 失败才压 900s。
+    dead_accounts = recently_failed_accounts(now, leases, lead_s=cfg.lead_s)
     exclude = dead_accounts | {
         a.account for a in out.actions if isinstance(a, CreateLease)
-    }
+    } | {lease.account for lease in starting if lease.account}
 
     # floor >= 2 时没有后备 warm 就要补一条（常驻 warm）；floor=1 是运维显式
     # 选择的单租约模式（例如刚上线、账号只有 2 个），此时不额外占 runtime。
     want_warm = (
-        not warm_left
+        not warm_valid
         and not pending_warm
         and serving < cap
         and (floor >= 2 or serving < floor)
+        and not bringup_blocked
     )
     want_pool = (
-        warm_left
+        bool(warm_valid)
         and serving < floor
         and serving < cap
         and not pending_pool
-        and not pool_starting
+        and not bringup_blocked
     )
     if not want_warm and not want_pool:
         return []
@@ -890,18 +1003,33 @@ def _plan_rotation(
     # 失败后会立即在同一账号上重试，连续撞 412/惩罚态。
     # “近期”= FAILED_LEASE_EXCLUDE_S 窗口内（与 bring-up 退避上限对齐）：租约
     # 存储保留全部历史 lost/failed 行，无界排除会让账号永久失去候选资格。
-    failed_warm_accounts = recently_failed_accounts(now, leases, roles=(ROLE_WARM,))
+    failed_warm_accounts = recently_failed_accounts(
+        now, leases, roles=(ROLE_WARM,), lead_s=cfg.lead_s
+    )
 
     # 旧租约 stop 后按策略释放 runtime；幂等，由执行器标记 unassigned。
     # 同一账号上已经有新的 holding 租约时绝不能 unassign：那会拔掉新执行端。
     live_accounts = {lease.account for lease in leases if _still_holding(lease) and lease.account}
     if cfg.unassign_after_s > 0:
         for lease in leases:
+            if lease.unassigned or lease.account in live_accounts:
+                continue
+            # 已确认死亡（探活 lost / 异常断开终态）：runtime 已经不在，
+            # 立即释放账号槽位，不等 900s。L5R3 死租约 02:47:37→03:02:37
+            # 才 CreateLease（912s）就是这个等待。
+            # 只处理“还记在窗口内”的死亡：启动时读到的历史 lost 行（几小时/
+            # 几天前）不要再对早已不存在的 runtime 发 release。
+            if lease.status in (FAILED, LOST) and lease.death_confirmed:
+                ref = lease.finished if lease.finished is not None else lease.created
+                fresh_window = max(float(cfg.unassign_after_s), DEATH_BACKOFF_S)
+                if ref and (now - float(ref)) <= fresh_window:
+                    out.actions.append(UnassignLease(lease.id))
+                continue
+            # 状态不明（stopped，但不知道远端是否真的退出）：保留等待，
+            # 避免强制 unassign 把账号推进 412/惩罚态。
             if (
                 lease.status == STOPPED
-                and not lease.unassigned
                 and lease.finished is not None
-                and lease.account not in live_accounts
                 and now - lease.finished >= cfg.unassign_after_s
             ):
                 out.actions.append(UnassignLease(lease.id))
@@ -1009,6 +1137,38 @@ def _plan_rotation(
             out.actions.append(
                 Alert("successor_stuck", f"warm {warm.id} 仍未 READY（{warm.status}）")
             )
+        # 卡住的 bring-up 不拖全池：超过 bringup_grace_s 仍在 STARTING 时，
+        # 在另一个账号并行再拉一条（并行度由 max_parallel_bringups 限制）。
+        # 旧行为是“warm starting”直接 return，直到 lead_s 才告警，等于一个
+        # 卡住的号能把后继补位锁死一小时。
+        ref = warm.started or warm.created or now
+        parallel_limit = max(1, int(cfg.max_parallel_bringups or 1))
+        starting = [
+            lease
+            for lease in leases
+            if lease.status == STARTING and lease.role in SERVING_ROLES
+        ]
+        pending = sum(1 for a in out.actions if isinstance(a, CreateLease))
+        if (
+            now - float(ref) >= float(cfg.bringup_grace_s)
+            and len(starting) + pending < parallel_limit
+        ):
+            acc, rows = pick_account(
+                now,
+                cfg,
+                accounts,
+                leases,
+                exclude={warm.account}
+                | failed_warm_accounts
+                | {lease.account for lease in starting if lease.account},
+            )
+            out.candidates = rows or out.candidates
+            if acc:
+                grant = _granted_window(acc, cfg)
+                assert grant is not None
+                out.actions.append(CreateLease(acc.slug, acc.backend, grant[0], ROLE_WARM))
+                out.reason = "warm stuck -> parallel successor bringup"
+                return out
         out.reason = "warm starting"
         return out
 
@@ -1105,6 +1265,9 @@ def _pool_replace_dead(
     if not dead:
         return []
     if any(lease.role == ROLE_POOL and lease.status == STARTING for lease in leases):
+        # pool bootstrap 可能只是慢，不是死；同一成员已有替换在 STARTING 时
+        # 不重复补（跨账号并行只用于 warm successor，见 _capacity_actions /
+        # _plan_rotation；pool 每 tick 最多补 1 台）。
         return []
     if _in_rotation_lead_window(out.active, out.warm, now, cfg):
         return []

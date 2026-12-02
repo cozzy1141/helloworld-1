@@ -484,6 +484,8 @@ def load_rotation_config(
         unassign_after_s=DEFAULT_UNASSIGN_AFTER_S,
         min_interval_s=DEFAULT_MIN_INTERVAL_S,
         min_window_s=DEFAULT_MIN_WINDOW_S,
+        bringup_grace_s=rot.DEFAULT_BRINGUP_GRACE_S,
+        max_parallel_bringups=rot.DEFAULT_MAX_PARALLEL_BRINGUPS,
     )
     cfg_path = Path(path).expanduser() if path else default_config_path()
     doc = _read_json(cfg_path)
@@ -506,6 +508,14 @@ def load_rotation_config(
         unassign_after_s=_as_float(doc, "unassign_after_s", DEFAULT_UNASSIGN_AFTER_S, warnings),
         min_interval_s=_as_float(doc, "min_interval_s", DEFAULT_MIN_INTERVAL_S, warnings),
         min_window_s=_as_float(doc, "min_window_s", DEFAULT_MIN_WINDOW_S, warnings),
+        bringup_grace_s=max(
+            0.0,
+            _as_float(doc, "bringup_grace_s", rot.DEFAULT_BRINGUP_GRACE_S, warnings),
+        ),
+        max_parallel_bringups=max(
+            1,
+            int(_as_float(doc, "max_parallel_bringups", rot.DEFAULT_MAX_PARALLEL_BRINGUPS, warnings)),
+        ),
         pool=_parse_pool(doc.get("pool"), warnings),
     )
     mapping = load_account_mapping(mapping_path)
@@ -929,14 +939,20 @@ class RotationController:
         self._rescue_outcomes: dict[str, dict[str, Any]] = {}
         #: bring-up 失败退避：slug → {failures, until, last_lease}（持久化）。
         self._backoff: dict[str, dict[str, Any]] = {}
+        #: 已确认死亡（runtime 被回收）的短冷却：slug → {until, last_lease,
+        #: lifetime_s}（持久化）。与 ``_backoff`` 独立，上限 DEATH_BACKOFF_S。
+        self._death_backoff: dict[str, dict[str, Any]] = {}
         #: 已经计入退避的租约 id（同一条失败租约只计一次；持久化）。
         self._backoff_counted: set[str] = set()
         #: 预算预警的“已发过”状态：key(slug:metric) → 是否在告警中（持久化，
         #: 只在跨阈值时发一次，回落到阈值以下才清零，避免每 tick 刷屏）。
         self._budget_alert_keys: dict[str, bool] = {}
-        #: 同因告警的限频游标：kind → {at, message}（持久化）。窗口内的同 kind
-        #: 告警不再追写；补位/交接成功后清空（状态变化时允许立即再报）。
+        #: 同因告警的限频游标：kind[:discriminator] → {at, message}（持久化）。
+        #: 窗口内的同 kind 告警不再追写；根因消失时才清空。
         self._alert_repeat: dict[str, dict[str, Any]] = {}
+        #: 被限频抑制的计数：key → {count, first, last}。只累计，不逐条打日志；
+        #: 窗口结束/清空时输出一条带 count 的汇总。
+        self._alert_suppressed: dict[str, dict[str, Any]] = {}
         #: 已消费的执行端死亡事件文件游标（offset + inode，持久化）。
         self._events_offset = 0
         self._events_inode: int | None = None
@@ -1016,6 +1032,15 @@ class RotationController:
         counted = doc.get("backoff_counted") or []
         if isinstance(counted, list):
             self._backoff_counted = {str(x) for x in counted if isinstance(x, str)}
+        death_backoff = doc.get("death_backoff") or {}
+        if isinstance(death_backoff, dict):
+            for slug, entry in death_backoff.items():
+                if isinstance(slug, str) and isinstance(entry, dict):
+                    self._death_backoff[slug] = {
+                        "until": float(entry.get("until") or 0.0),
+                        "last_lease": str(entry.get("last_lease") or ""),
+                        "lifetime_s": float(entry.get("lifetime_s") or 0.0),
+                    }
         budget_keys = doc.get("budget_alert_keys") or {}
         if isinstance(budget_keys, dict):
             self._budget_alert_keys = {
@@ -1026,6 +1051,17 @@ class RotationController:
             self._alert_repeat = {
                 str(k): dict(v)
                 for k, v in repeat.items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+        suppressed = doc.get("alert_suppressed") or {}
+        if isinstance(suppressed, dict):
+            self._alert_suppressed = {
+                str(k): {
+                    "count": int((v or {}).get("count") or 0),
+                    "first": float((v or {}).get("first") or 0.0),
+                    "last": float((v or {}).get("last") or 0.0),
+                }
+                for k, v in suppressed.items()
                 if isinstance(k, str) and isinstance(v, dict)
             }
         events = doc.get("executor_events") or {}
@@ -1417,16 +1453,17 @@ class RotationController:
         return consumed
 
     def _update_bringup_backoff(self, now: float, leases: list[rot.LeaseView]) -> None:
-        """bring-up 失败退避：建租约失败/同步失败/注册探活失败 → 指数退避。
+        """两套互不干扰的退避：bring-up 失败 vs 已确认死亡。
 
-        触发条件（**只看 bring-up 阶段**，正常到期回收不算）：
+        * **bring-up 失败**（lifetime < ``lead_s``）：建租约失败/同步失败/注册
+          探活失败 → 指数退避 1m→2m→4m→8m→15m，同一租约只计一次；
+        * **已确认死亡**（``death_confirmed`` 且活过了 ``lead_s``）：runtime 被
+          回收，账号本身没被惩罚 → 只给 ``DEATH_BACKOFF_S``（120s）短冷却，
+          **不累加** bring-up 失败次数。L5R3 的 ``failures=8, delay=900s`` 就是
+          两类失败混在一个计数器里造成的。
 
-        * 租约以 FAILED/LOST 结束，且 lifetime < ``lead_s``（还没到交接期就
-          死了，说明是拉起阶段的问题）；
-        * 同一租约只计一次（``_backoff_counted``）。
-
-        退避 1m → 2m → 4m → 8m → 15m（上限），成功 READY（status=ACTIVE）
-        立刻清零。``pick_account`` 会跳过 ``backoff_until`` 未到的账号。
+        成功 READY（status=ACTIVE）立刻清零两套退避。``pick_account`` 会分别
+        检查 ``backoff_until`` / ``death_backoff_until``。
         """
         changed = False
         for lease in leases:
@@ -1434,8 +1471,10 @@ class RotationController:
             if not slug:
                 continue
             if lease.status == rot.ACTIVE and lease.role in rot.SERVING_ROLES:
-                # 成功 READY：清零退避。
+                # 成功 READY：两类退避都清零。
                 if self._backoff.pop(slug, None) is not None:
+                    changed = True
+                if self._death_backoff.pop(slug, None) is not None:
                     changed = True
                 continue
             if lease.status not in (rot.FAILED, rot.LOST):
@@ -1446,7 +1485,25 @@ class RotationController:
             if lease.finished is not None:
                 lifetime = float(lease.finished) - float(lease.created)
             if lifetime is not None and lifetime >= self.config.lead_s:
-                # 正常到期/交接期的死亡不是 bring-up 失败。
+                # 活过了交接期才死：这是 runtime 回收，不是 bring-up 失败。
+                self._backoff_counted.add(lease.id)
+                finished = float(lease.finished) if lease.finished is not None else now
+                if now - finished <= rot.DEATH_BACKOFF_S:
+                    # 只给“刚刚发生”的死亡设冷却；启动时读到的历史 lost 行
+                    # （几小时/几天前）不能把账号重新压 120s。
+                    self._death_backoff[slug] = {
+                        "until": float(now) + rot.DEATH_BACKOFF_S,
+                        "last_lease": lease.id,
+                        "lifetime_s": round(float(lifetime), 3),
+                    }
+                changed = True
+                logger.info(
+                    "rotation death backoff account=%s lifetime_s=%.0f delay_s=%.0f lease=%s",
+                    slug,
+                    lifetime,
+                    rot.DEATH_BACKOFF_S,
+                    lease.id,
+                )
                 continue
             self._backoff_counted.add(lease.id)
             prev = self._backoff.get(slug) or {}
@@ -1475,8 +1532,17 @@ class RotationController:
             keep = sorted(self._backoff_counted)[-MAX_BACKOFF_COUNTED:]
             self._backoff_counted = set(keep)
             changed = True
+        # 过期的死亡冷却顺手清掉，状态文件不膨胀。
+        expired = [slug for slug, entry in self._death_backoff.items() if float(entry.get("until") or 0.0) <= now]
+        for slug in expired:
+            self._death_backoff.pop(slug, None)
+            changed = True
         if changed:
-            logger.debug("rotation backoff updated accounts=%s", sorted(self._backoff))
+            logger.debug(
+                "rotation backoff updated accounts=%s death=%s",
+                sorted(self._backoff),
+                sorted(self._death_backoff),
+            )
 
     def _check_budget_warnings(self, now: float, accounts: list[rot.AccountView]) -> list[rot.Alert]:
         """24h 用量超 70% 或启动次数到 cap-1 → ``budget_warning``（跨阈值只发一次）。"""
@@ -1584,13 +1650,53 @@ class RotationController:
             self._pending_disk_writes.pop(path, None)
 
     def _clear_alert_windows(self, *kinds: str) -> None:
-        """清掉给定告警类型的限频游标（补位/交接成功 = 根因消失）。"""
-        changed = False
-        for kind in kinds:
-            if self._alert_repeat.pop(kind, None) is not None:
-                changed = True
+        """清掉给定告警类型的限频游标（根因已消失）。
+
+        L5R3：支持两种写法：
+
+        * 精确 kind（``successor_failed``）——清所有同 kind 的游标；
+        * ``kind:discriminator``——只清某后端/账号的那一条（例如
+          ``lease_unreachable:colab-a``）。
+
+        清理时把窗口内被抑制的条数汇总成**一条**日志，避免只看见“windows
+        cleared”而不知道压了多少条。
+        """
+        changed: list[str] = []
+        for pattern in kinds:
+            matched = [
+                key
+                for key in self._alert_repeat
+                if key == pattern or key.startswith(pattern + ":")
+            ]
+            for key in matched:
+                self._alert_repeat.pop(key, None)
+                changed.append(key)
+                suppressed = self._alert_suppressed.pop(key, None)
+                if suppressed and int(suppressed.get("count") or 0) > 0:
+                    logger.info(
+                        "rotation alert suppressed summary key=%s count=%s "
+                        "first=%.0f last=%.0f (window cleared)",
+                        key,
+                        int(suppressed.get("count") or 0),
+                        float(suppressed.get("first") or 0.0),
+                        float(suppressed.get("last") or 0.0),
+                    )
         if changed:
-            logger.info("rotation alert windows cleared kinds=%s", ",".join(kinds))
+            logger.info("rotation alert windows cleared kinds=%s", ",".join(changed))
+
+    @staticmethod
+    def _alert_repeat_key(kind: str, fields: dict[str, Any]) -> str:
+        """同一根因的限频 key：默认按 kind，带区分字段时按 kind+区分值。
+
+        旧实现所有 ``lease_unreachable`` 共用一个 kind 游标：colab-a 不可达会
+        把 colab-b 的告警也压掉 15 分钟。按 backend/account/port 拆开后才是
+        真正的“同因”去重。
+        """
+        for name in ("backend", "account", "port"):
+            value = fields.get(name)
+            if value not in (None, ""):
+                return f"{kind}:{value}"
+        return kind
 
     def _record_alert(self, kind: str, message: str, **fields: Any) -> None:
         """记一条告警；同因重复在窗口内去重/限频（L5R2：17 分钟 52 条）。
@@ -1601,22 +1707,34 @@ class RotationController:
         * ``ALERT_REPEAT_LIMITED_KINDS`` 里的 kind：窗口（默认 900s）内只留
           第一条，不管 message 是否相同（租约 id 每轮都变也算同一根因）；
           窗口过后或状态变化（补位/交接成功清游标）允许再报。
+        * 抑制的条数只累加计数，不再每 31s 打一行 ``alert suppressed``；
+          窗口结束/根因消失时输出一条带 count 的汇总。
         * 其余 kind 保持旧语义（只跟最后一条比）。
         """
         now = self.now()
         text = str(message)[:300]
         if kind in ALERT_REPEAT_LIMITED_KINDS:
-            prev = self._alert_repeat.get(kind)
+            key = self._alert_repeat_key(kind, fields)
+            prev = self._alert_repeat.get(key)
             prev_at = float((prev or {}).get("at") or 0.0)
             if prev is not None and now - prev_at < ALERT_REPEAT_WINDOW_S:
-                logger.info(
-                    "rotation alert suppressed kind=%s msg=%s (重复，距上次 %.0fs)",
-                    kind,
-                    text,
-                    max(0.0, now - prev_at),
+                stat = self._alert_suppressed.setdefault(
+                    key, {"count": 0, "first": now, "last": now}
                 )
+                stat["count"] = int(stat.get("count") or 0) + 1
+                stat["last"] = now
                 return
-            self._alert_repeat[kind] = {"at": now, "message": text}
+            suppressed = self._alert_suppressed.pop(key, None)
+            if suppressed and int(suppressed.get("count") or 0) > 0:
+                logger.info(
+                    "rotation alert suppressed summary key=%s count=%s "
+                    "first=%.0f last=%.0f",
+                    key,
+                    int(suppressed.get("count") or 0),
+                    float(suppressed.get("first") or 0.0),
+                    float(suppressed.get("last") or 0.0),
+                )
+            self._alert_repeat[key] = {"at": now, "message": text}
         if not self._alerts or self._alerts[-1].get("message") != text:
             entry = {"kind": kind, "message": text, "at": now}
             entry.update(fields)
@@ -1646,6 +1764,11 @@ class RotationController:
                     # 探活 degraded：bridge 已停接新会话、旧会话还能续；
                     # 有 READY warm 时提前交接（不再等 lead 窗口）。
                     degraded=bool(rec.get("degraded")),
+                    # L5R3：FAILED/LOST 说明执行端已不在（bootstrap 失败或
+                    # 探活/relay death event 确认）；这类租约不再等
+                    # unassign_after_s，立即释放账号槽位。STOPPED 仍是“状态
+                    # 不明”，保留原来的等待窗口。
+                    death_confirmed=str(rec.get("status") or "") in (rot.FAILED, rot.LOST),
                 )
             )
         return views
@@ -1686,6 +1809,7 @@ class RotationController:
                 continue
             ledger = self._ledgers.setdefault(slug, rot.UsageLedger())
             backoff = self._backoff.get(slug) or {}
+            death_backoff = self._death_backoff.get(slug) or {}
             views.append(
                 rot.AccountView(
                     slug=slug,
@@ -1698,6 +1822,7 @@ class RotationController:
                     budget=mapping.budget,
                     backoff_until=float(backoff.get("until") or 0.0),
                     backoff_failures=int(backoff.get("failures") or 0),
+                    death_backoff_until=float(death_backoff.get("until") or 0.0),
                 )
             )
         return views, unmapped
@@ -2437,6 +2562,18 @@ class RotationController:
             "serviceable": len(rot.serviceable_leases(leases, unreachable)),
             "unreachable": sorted(unreachable),
         }
+        # 容量已回到下限 = min_serving_unmet 的根因消失，清掉限频游标；
+        # 下次真掉下去要能立即再报，而不是继续被上一次的 900s 窗口压住。
+        if self._capacity["serviceable"] >= self._capacity["min_serving"]:
+            self._clear_alert_windows("min_serving_unmet")
+        # 可达性恢复的后端也清掉自己的 lease_unreachable 游标（按 backend 拆）。
+        if self._alert_repeat:
+            for key in list(self._alert_repeat):
+                if not key.startswith("lease_unreachable:"):
+                    continue
+                backend = key.split(":", 1)[1]
+                if backend not in unreachable:
+                    self._clear_alert_windows(key)
         sessions = self._active_sessions(active)
         if list_failed:
             # 租约列表读不到时绝不能按“空列表”决策——plan 会以为没有
@@ -2634,6 +2771,7 @@ class RotationController:
                     self._resolve_proxy_target(plan.active.name, plan.active.account), now
                 )
         elif isinstance(action, rot.Promote):
+            view = (before or {}).get(action.lease_id)
             rec = mgr.promote(action.lease_id)
             detail = {
                 "lease_id": action.lease_id,
@@ -2642,8 +2780,12 @@ class RotationController:
                 "status_after": (rec or {}).get("status"),
             }
             self._set_proxy_target(action.backend, now)
-            # 交接成功 = 状态变化：清掉同因告警的限频游标，下次真出事立即再报。
-            self._clear_alert_windows("successor_failed", "successor_stuck", "min_serving_unmet")
+            # 只有“warm 后继接管”才算 successor 根因消失。pool 成员被提拔成
+            # active 是容量接管，不证明 successor 选号/拉起链路恢复；旧实现
+            # 无条件清窗，L5R3 02:47:41 的“windows cleared”就是这么把
+            # successor_failed 的 900s 窗口重置掉的（02:48:12 又报一条）。
+            if view is not None and view.role == rot.ROLE_WARM:
+                self._clear_alert_windows("successor_failed", "successor_stuck")
         elif isinstance(action, rot.FallbackRescue):
             # 临期且后继无望：best-effort 抢救工作区，不动租约、不切代理。
             self._rescue_lease(action.lease_id, before or {}, trigger="fallback")
@@ -2874,8 +3016,14 @@ class RotationController:
             "bringup_backoff": {
                 slug: dict(entry) for slug, entry in sorted(self._backoff.items())
             },
+            "death_backoff": {
+                slug: dict(entry) for slug, entry in sorted(self._death_backoff.items())
+            },
             "budget_alert_keys": sorted(k for k, on in self._budget_alert_keys.items() if on),
             "alert_repeat": {k: dict(v) for k, v in sorted(self._alert_repeat.items())},
+            "alert_suppressed": {
+                k: dict(v) for k, v in sorted(self._alert_suppressed.items())
+            },
             "executor_events": {
                 "path": str(self.executor_events_path()),
                 "offset": self._events_offset,
