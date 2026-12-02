@@ -116,6 +116,21 @@ frame-src https://stackblitz.com https://*.webcontainer.io https://*.stackblitz.
 ```
 → 恢复（截图 `f3-restored-ready.png`）。
 
+## 4b. 失败态可读性（真实机，短看门狗）
+
+把 `window.__piLabBootTimeoutMs` 设为 6000 并再次删掉 `frame-src` 值（保证挂死），6s 后：
+
+```json
+{"state":"failed",
+ "reason":"启动超时：6s 内未完成 WebContainer.boot()，检查网络/控制台与 /lab 的 CSP frame-src（boot 需要 https://stackblitz.com iframe）",
+ "badgeState":"启动失败：启动超时：6s 内未完成 WebContainer.boot()，检查网络/控制台与 /lab 的 CSP frame-src（boot 需要…"}
+"运行时：启动失败"
+```
+
+→ 失败态 + 可读原因 + 「运行时：启动失败」，不撒谎（截图 `f2-real-timeout-failed.png`）。
+注意 `6s` / `frame-src` 在这次真实机回读里是完整的 —— 早前那次回读出现「60 内」「frame- rc」是本页模板字面量
+把 `\s` 吃成 `s` 的正则 bug，已修并加了消融护栏。
+
 ## 5. Pyodide 回归（V2 不被带坏）
 
 驱动真实 `/sandbox` 页（iframe + postMessage 协议 `pi-execute`），`print(1+1)`：
@@ -136,5 +151,6 @@ frame-src https://stackblitz.com https://*.webcontainer.io https://*.stackblitz.
 | `f3-lab-verified.png` | 三连跑（cat/ls/node）结束态 | 112 KB |
 | `f3-neg-no-frame-src.png` | 负向对照：删掉 frame-src 值后卡在「启动中」 | 116 KB |
 | `f3-restored-ready.png` | 还原后恢复「就绪」 | 117 KB |
+| `f2-real-timeout-failed.png` | 短看门狗 + 去掉 frame-src：失败态与可读原因 | 132 KB |
 
 页面无登录态/账号栏（`document.body.innerText` 只含运行台文案），截图中不含用户名。
