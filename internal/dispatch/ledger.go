@@ -464,15 +464,24 @@ func terminal(events []Event, dispatchID string) bool {
 	if dispatchID == "" {
 		return false
 	}
-	for _, e := range events {
+	lastStarted, lastAbandon := -1, -1
+	for i, e := range events {
 		if e.DispatchID != dispatchID {
 			continue
 		}
-		if e.Kind == KindReceipt || e.Kind == KindAbandoned {
+		switch e.Kind {
+		case KindReceipt:
+			// 收据是终态：同一 dispatch 不再重开。
 			return true
+		case KindStarted:
+			lastStarted = i
+		case KindAbandoned:
+			lastAbandon = i
 		}
 	}
-	return false
+	// 自动过期写的 abandoned 只终结它之前那条 started；如果之后已经重新
+	// claim（HIB-WAKE-FIX 的死持有者重试），这条 dispatch 又活了。
+	return lastAbandon > lastStarted
 }
 
 // findUnfinishedStarted 找某 dispatch_id 未终结的 started 行（最新的一行）。
@@ -534,8 +543,17 @@ func startedLiveAt(e Event, now time.Time) bool {
 // 返回补写的行数；写失败只返回错误，不影响调用方继续按“已过期”处理。
 func reapStaleLocked(events []Event, ledgerPath string, now time.Time) ([]Event, error) {
 	reaped := 0
-	for _, e := range events {
-		if e.Kind != KindStarted || terminal(events, e.DispatchID) || startedLiveAt(e, now) {
+	// 只看每个 dispatch 最新的一条 started：旧 attempt 的 started 在重新
+	// claim 之后仍然留在 ledger 里，不能再被当成“当前持有者”反复补 abandoned。
+	latest := make(map[string]int, len(events))
+	for i, e := range events {
+		if e.Kind == KindStarted {
+			latest[e.DispatchID] = i
+		}
+	}
+	for i, e := range events {
+		if e.Kind != KindStarted || latest[e.DispatchID] != i ||
+			terminal(events, e.DispatchID) || startedLiveAt(e, now) {
 			continue
 		}
 		ev := Event{

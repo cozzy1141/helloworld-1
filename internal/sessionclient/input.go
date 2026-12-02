@@ -145,6 +145,19 @@ func (in *Input) Release(upTo uint64) {
 	in.broadcastLocked()
 }
 
+// RebaseTo 把当前缓冲区整体平移到新的绝对偏移，不改动字节内容。
+//
+// 用于跨进程 attach：新进程的输入日志从 0 开始，但执行端会话已经收过
+// 旧进程的 stdin（Welcome.StdinOff=N）。把新到达的 initialize/session/load
+// 视作接在 N 之后，发送协程从 N 开始读，正好把新字节发给旧 adapter。
+func (in *Input) RebaseTo(base uint64) uint64 {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.base = base
+	in.broadcastLocked()
+	return in.base + uint64(len(in.buf)-in.start)
+}
+
 // Rebase 丢弃当前已读入的全部内容，返回新的起始偏移。
 //
 // 跨租约迁移时用：新执行端是一个全新的进程，stdin 从 0 开始编号，旧租约上

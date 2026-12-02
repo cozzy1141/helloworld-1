@@ -117,6 +117,17 @@ func (s *resumeStore) load(sid string) (*resumeRecord, error) {
 	return &rec, nil
 }
 
+// remove 删除某 sid 的持久凭据（会话已销毁/令牌失效时调用）。
+func (s *resumeStore) remove(sid string) error {
+	if s == nil || sid == "" {
+		return nil
+	}
+	if err := os.Remove(s.file(sid)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func (s *resumeStore) save(rec resumeRecord) error {
 	if s == nil || rec.SID == "" {
 		return nil
@@ -167,25 +178,64 @@ func (r *acpRunner) persistResumeState(wel *proto.Welcome) {
 		return
 	}
 	key := fmt.Sprintf("%s|%s|%s|%d", sid, wel.SessionID, wel.ResumeToken, wel.Head)
-	r.resumePersistMu.Lock()
-	if key == r.resumeLastSaved {
-		r.resumePersistMu.Unlock()
-		return
-	}
-	r.resumePersistMu.Unlock()
 	rec := resumeRecord{
 		SID: sid, Backend: backend,
 		ExecutorSessionID: wel.SessionID, ResumeToken: wel.ResumeToken,
 		LastSeen: wel.Head, RemoteCwd: remoteCwd, PID: os.Getpid(),
 	}
+	r.resumePersistMu.Lock()
+	defer r.resumePersistMu.Unlock()
+	if key == r.resumeLastSaved {
+		return
+	}
+	// OnHead 可能已经写了更新的水位；不能用手上较旧的 Welcome.Head 覆盖。
+	if old, _ := r.resumeStore.load(sid); old != nil && old.LastSeen > rec.LastSeen {
+		rec.LastSeen = old.LastSeen
+	}
 	if err := r.resumeStore.save(rec); err != nil {
 		r.logf("RESUME-STATE-SAVE-ERR sid=%s err=%v", sid, err)
 		return
 	}
-	r.resumePersistMu.Lock()
 	r.resumeLastSaved = key
-	r.resumePersistMu.Unlock()
-	r.logf("RESUME-STATE-SAVE sid=%s executor=%s backend=%s head=%d", sid, wel.SessionID, backend, wel.Head)
+	if rec.LastSeen > r.resumeHeadSeq {
+		r.resumeHeadSeq = rec.LastSeen
+	}
+	r.logf("RESUME-STATE-SAVE sid=%s executor=%s backend=%s head=%d", sid, wel.SessionID, backend, rec.LastSeen)
+}
+
+// persistResumeHead 更新已持久化凭据的 LastSeen（输出水位）。
+// 输出帧可能很密，最多每 2 秒落盘一次；只改 LastSeen，不碰 token。
+func (r *acpRunner) persistResumeHead(head uint64) {
+	if r == nil || r.resumeStore == nil || head == 0 {
+		return
+	}
+	r.dispatchMu.Lock()
+	sid := r.dispatchExternalID
+	if sid == "" {
+		sid = r.resumeSID
+	}
+	r.dispatchMu.Unlock()
+	if sid == "" {
+		return
+	}
+	r.resumePersistMu.Lock()
+	defer r.resumePersistMu.Unlock()
+	if head <= r.resumeHeadSeq || time.Since(r.resumeHeadAt) < 2*time.Second {
+		return
+	}
+	r.resumeHeadAt, r.resumeHeadSeq = time.Now(), head
+	rec, err := r.resumeStore.load(sid)
+	if err != nil || rec == nil {
+		return
+	}
+	if rec.LastSeen >= head {
+		return
+	}
+	rec.LastSeen = head
+	rec.PID = os.Getpid()
+	if err := r.resumeStore.save(*rec); err != nil {
+		r.logf("RESUME-STATE-HEAD-ERR sid=%s head=%d err=%v", sid, head, err)
+	}
 }
 
 // loadResumeState 在启动时按 BRIDGE_RESUME_SESSION_ID 读回凭据。

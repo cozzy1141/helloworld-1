@@ -50,6 +50,10 @@ type Config struct {
 	// 调用方负责把 SessionID/ResumeToken 持久化到进程外。
 	ResumeFrom *ResumeState
 
+	// OnHead 在收到输出帧、seen 水位前进时调用（每个新序号一次）。acp-remote
+	// 用它把 LastSeen 持久化，跨进程 attach 时执行端不必从很旧的 head 重放。
+	OnHead func(uint64)
+
 	Input  *Input
 	Stdout io.Writer
 	Stderr io.Writer
@@ -726,7 +730,16 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 				// 迁移后的新执行端从 0 开始编号，加上 Input 的基数才是
 				// 控制面日志里的绝对偏移（见 Config.StdinBase）。
 				stdinOff = wel.StdinOff + cfg.StdinBase
-				if stdinOff < cfg.Input.Base() || stdinOff > cfg.Input.End() {
+				if cfg.ResumeFrom != nil && wel.Resumed {
+					// 跨进程 attach：本进程的输入日志只有 codeg 这次重连发来的
+					// initialize/session/load，而执行端已经收过旧进程的 stdin。
+					// 把新字节平移到执行端的偏移之后接着发；否则新日志的
+					// [0,end) 与 StdinOff=N 不重叠，会被判成 fatal 并丢掉会话。
+					if stdinOff > cfg.Input.Base() {
+						cfg.Input.RebaseTo(stdinOff)
+						cfg.Logf("SESSION-RESUME-REBASE stdin_off=%d（新进程输入接在旧 stdin 之后）", stdinOff)
+					}
+				} else if stdinOff < cfg.Input.Base() || stdinOff > cfg.Input.End() {
 					return false, false, stdinOff, outcome{kind: outFatal, err: fatalError{fmt.Sprintf(
 						"stdin offset %d outside retained range [%d,%d]", stdinOff, cfg.Input.Base(), cfg.Input.End())}}, false
 				}
@@ -905,6 +918,9 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 					continue // 重放的帧，已经输出过
 				}
 				p.seen.Store(pending)
+				if p.cfg.OnHead != nil {
+					p.cfg.OnHead(pending)
+				}
 			}
 			w := cfg.Stdout
 			if f.Type == proto.TypeStderr {

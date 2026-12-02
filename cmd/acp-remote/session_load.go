@@ -101,6 +101,13 @@ func (r *acpRunner) prepareSessionLoad(raw []byte) (drop bool, errText string) {
 	if p.SID == "" {
 		return true, "resume_unavailable: session/load 缺少 sessionId，拒绝创建新会话冒充恢复"
 	}
+	// 记下 codeg 要恢复的 external_id：随后 Welcome 下发的新执行端 token
+	// 会以这个 sid 持久化，下一次唤醒才有机会走真正的 thaw。
+	r.dispatchMu.Lock()
+	if r.resumeSID == "" {
+		r.resumeSID = p.SID
+	}
+	r.dispatchMu.Unlock()
 	// 目前只有 Pi 的 session/load 依赖控制面会话文件；其它 adapter 的行为
 	// 保持原样，避免把 Claude 的既有 resume 路径改坏。
 	if r.cfg == nil || sched.Class(r.cfg.agent) != "pi" {

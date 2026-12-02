@@ -30,6 +30,7 @@ func wsURLOf(srv *httptest.Server) string {
 func TestPumpResumeFromCarriesPersistedCredentials(t *testing.T) {
 	up := websocket.Upgrader{}
 	hellos := make(chan proto.Hello, 4)
+	stdinData := make(chan string, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := up.Upgrade(w, r, nil)
 		if err != nil {
@@ -51,7 +52,7 @@ func TestPumpResumeFromCarriesPersistedCredentials(t *testing.T) {
 		hellos <- hello
 		_ = ws.WriteMessage(websocket.BinaryMessage, proto.WelcomeFrame(proto.Welcome{
 			SessionID: hello.SessionID, ResumeToken: hello.ResumeToken,
-			Resumed: true, Protocol: proto.ProtocolVersion, Head: 41,
+			Resumed: true, Protocol: proto.ProtocolVersion, Head: 41, StdinOff: 500,
 		}))
 		for {
 			_, data, err := ws.ReadMessage()
@@ -59,6 +60,9 @@ func TestPumpResumeFromCarriesPersistedCredentials(t *testing.T) {
 				return
 			}
 			fr, _ := proto.Parse(data)
+			if fr.Type == proto.TypeStdin {
+				stdinData <- string(fr.Data)
+			}
 			if fr.Type == proto.TypeCtrl {
 				_ = ws.WriteMessage(websocket.BinaryMessage, proto.ExitFrame(0))
 				return
@@ -68,7 +72,7 @@ func TestPumpResumeFromCarriesPersistedCredentials(t *testing.T) {
 	defer srv.Close()
 
 	in := NewInput(1 << 20)
-	go in.Feed(strings.NewReader("")) // 立刻 EOF：pump 会发 Ctrl EOF
+	go in.Feed(strings.NewReader("NEW\n")) // 跨进程新输入，接在旧 stdin 偏移之后
 	var out syncBuf
 	res := Run(context.Background(), Config{
 		Dial: func(ctx context.Context) (*websocket.Conn, error) {
@@ -81,6 +85,14 @@ func TestPumpResumeFromCarriesPersistedCredentials(t *testing.T) {
 	})
 	if !res.Exited || res.Code != 0 {
 		t.Fatalf("attach 后正常退出失败：%+v", res)
+	}
+	select {
+	case got := <-stdinData:
+		if got != "NEW\n" {
+			t.Fatalf("attach 后新输入应从旧 stdin 偏移续发，实际 %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("执行端没收到新输入（stdin 偏移没有 rebase）")
 	}
 	select {
 	case h := <-hellos:

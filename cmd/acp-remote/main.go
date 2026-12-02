@@ -1687,6 +1687,8 @@ type acpRunner struct {
 	resumeSID       string // codeg 显式要求恢复的 external_id（BRIDGE_RESUME_SESSION_ID）
 	resumePersistMu sync.Mutex
 	resumeLastSaved string
+	resumeHeadAt    time.Time
+	resumeHeadSeq   uint64
 	// resumeAttached 表示本次 Run 已经用持久凭据真正 attach 回旧会话
 	//（Welcome.Resumed=true）。此时 session/load 不再依赖控制面的文件推送，
 	// 旧 adapter 的进程内上下文还在。
@@ -2693,6 +2695,9 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		Event: r.sessionEvent,
 		// 断线接回后立刻补一次会话文件同步（断线期间可能落了 turn_end）。
 		OnResume: func() { r.onResume("resume") },
+		// 输出水位前进时持久化 LastSeen：跨进程 attach 才能从最近的位置
+		// 续传，而不是让执行端从很多轮之前开始重放。
+		OnHead: r.persistResumeHead,
 		OnMeta: func(pid int) {
 			r.remotePID.Store(int64(pid))
 			select {
@@ -2756,6 +2761,16 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		_ = r.flushOut()
 	}
 	cleanupEnvFile(c, envPath)
+	if resumeFrom != nil && res.ErrorCode == "resume_expired" {
+		// 执行端已经不认识这条会话（销毁/执行端重启）：删掉失效凭据，
+		// 下一次连接走冷恢复（session/load 前由唤醒门推 Pi 会话文件），
+		// 不能用同一份死 token 反复撞墙。
+		if err := r.resumeStore.remove(r.resumeSID); err != nil {
+			r.logf("RESUME-STATE-DROP-ERR sid=%s err=%v", r.resumeSID, err)
+		} else {
+			r.logf("RESUME-STATE-DROP sid=%s reason=resume_expired", r.resumeSID)
+		}
+	}
 	return res
 }
 

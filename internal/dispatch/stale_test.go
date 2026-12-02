@@ -41,6 +41,17 @@ func TestClaimReapsDeadOwnerAndAllowsRetry(t *testing.T) {
 	if abandoned != 1 || started != 2 {
 		t.Fatalf("期望 1 条自动 abandoned + 2 条 started，实际 abandoned=%d started=%d", abandoned, started)
 	}
+	// 重新 claim 之后，同一 dispatch 的重复 claim 仍应识别为 duplicate，
+	// 不能被前面那条自动 abandoned 误判成终态。
+	third := testClaim("wake-1", "trace-dup")
+	third.PID = os.Getpid()
+	res, err = Claim(p, third)
+	if err != nil {
+		t.Fatalf("第三次 claim: %v", err)
+	}
+	if res.Status != ClaimDuplicate {
+		t.Fatalf("重试后应回到 duplicate 语义，实际 %q", res.Status)
+	}
 }
 
 func TestExpireStaleIsIdempotent(t *testing.T) {

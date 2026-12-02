@@ -103,6 +103,10 @@ type deferredHandshake struct {
 	promptIDs []json.RawMessage
 	// prompts 是排队期间到达的 prompt 条数（日志/断言用）。
 	prompts int
+	// loadRequested 表示 codeg 这次是 session/load（恢复旧会话），不是
+	// session/new。延迟绑定时如果控制面拿不出旧会话文件，必须显式失败，
+	// 不能提交一个空会话当“恢复成功”（HIB-WAKE-FIX）。
+	loadRequested bool
 }
 
 func newDeferredHandshake() *deferredHandshake {
@@ -148,6 +152,24 @@ func (d *deferredHandshake) markBound(ok bool) {
 	d.bound = ok
 	d.leased = true
 	d.mu.Unlock()
+}
+
+func (d *deferredHandshake) markLoad() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.loadRequested = true
+	d.mu.Unlock()
+}
+
+func (d *deferredHandshake) loadWasRequested() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.loadRequested
 }
 
 func (d *deferredHandshake) sessionID() string {
@@ -330,6 +352,7 @@ func (r *acpRunner) observeDeferred(line []byte) {
 		// 暴露（那时才可能回错误）。
 		sid := deferSessionLoadSID(line)
 		if sid != "" {
+			d.markLoad()
 			d.setSID(sid)
 			r.logf("DISPATCH-DEFER-SESSION-LOAD trace=%s sid=%s", r.cfg.trace, sid)
 			r.writeUpstream(jsonRPCResult(id, json.RawMessage(`{}`)))
@@ -482,6 +505,13 @@ func (r *acpRunner) runDeferredSession(ctx context.Context, c *client.Client, ar
 		r.logf("DISPATCH-DEFER-PUSH-ERR trace=%s to=%s err=%v", r.cfg.trace, backend, err)
 		return sessionclient.Result{Code: 255, ErrorCode: "deferred_bind_failed",
 			Reason: "延迟绑定推会话文件失败: " + err.Error()}, false
+	}
+	if degraded && r.dh.loadWasRequested() {
+		// session/load 要的是旧上下文；ensureBootstrap 生成的是空 header。
+		// 放过去就是“静默新会话”，必须在绑定阶段明确失败。
+		r.logf("DISPATCH-DEFER-NO-CONTEXT trace=%s sid=%s", r.cfg.trace, sid)
+		return sessionclient.Result{Code: 255, ErrorCode: "deferred_bind_failed",
+			Reason: "控制面没有会话 " + sid + " 的 Pi 会话文件，拒绝以空会话恢复"}, false
 	}
 	r.logf("DISPATCH-DEFER-PUSH trace=%s to=%s path=%s degraded=%v", r.cfg.trace, backend, remotePath, degraded)
 	// 只在 session/new 之前 Rebase：之前的 initialize/session/new 已经由我们
