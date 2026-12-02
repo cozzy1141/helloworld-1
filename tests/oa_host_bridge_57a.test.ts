@@ -218,3 +218,26 @@ test("H4 version mismatch: negotiation fails closed and refuses every call", asy
   });
 });
 
+test("H5 app wiring: main.tsx installs a readable host-health selector", async () => {
+  const previous = getInstalledHostHealthStore();
+  try {
+    const store = createHostHealthStore({
+      adapter: mockAdapter(),
+      environment: { origin: ORIGIN, fetch: () => undefined },
+    });
+    assert.equal(installAppHostBridge(store), store);
+    assert.equal(getInstalledHostHealthStore(), store);
+    for (let attempt = 0; attempt < 20 && selectHostHealth()?.status === "busy"; attempt++) {
+      await new Promise((done) => setTimeout(done, 1));
+    }
+    assert.equal(selectHostHealth()?.status, "ready");
+    assert.equal(selectHostHealth()?.capabilities["webcontainer.node"].status, "available");
+
+    const repo = process.env.OA_REPO_ROOT ?? process.cwd();
+    const mainSource = readFileSync(join(repo, "src/app/main.tsx"), "utf8");
+    assert.match(mainSource, /from "\.\/host-health\.ts"/);
+    assert.match(mainSource, /installAppHostBridge\(\)/);
+  } finally {
+    (globalThis as typeof globalThis & { __oaHostHealth?: unknown }).__oaHostHealth = previous ?? undefined;
+  }
+});
