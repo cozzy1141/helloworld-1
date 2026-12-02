@@ -16,6 +16,7 @@ package sessionclient
 // 本文件只提供同步读写通道；具体发什么报文由调用方（acp-remote）决定。
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"time"
@@ -28,6 +29,9 @@ import (
 // takeoverTimeout 是单次读等待上限（迁移总预算由调用方控制）。
 const takeoverTimeout = 30 * time.Second
 
+// takeoverMaxLine 是单行缓冲上限：超过就丢弃前缀，避免异常对端把内存吃满。
+const takeoverMaxLine = proto.MaxFrame
+
 // takeoverIO 实现 TakeoverIO。
 type takeoverIO struct {
 	p     *pump
@@ -35,6 +39,11 @@ type takeoverIO struct {
 	ws    *websocket.Conn
 	seq   bool // 对端是 seqMode（可恢复协议 >= 1）
 	alive func()
+	// buf 保存跨帧的半行。执行端按 32KB 读 stdout 后逐块发帧，帧边界与
+	// NDJSON 行边界无关：一条响应很可能被切成两帧。旧实现把每帧当一行
+	// 返回，半行 JSON 解析失败后被丢弃，awaitACPResult 永远等不到结果
+	// （conv 1857 session/load 白等 120s 超时的直接原因）。
+	buf []byte
 }
 
 // WriteLine 把一行 ACP 报文写进远端 stdin。
@@ -65,6 +74,10 @@ func (t *takeoverIO) ReadLine(timeout time.Duration) ([]byte, error) {
 	if err := t.ws.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, err
 	}
+	// 上一帧可能把多行一起塞进了缓冲：先取完整行，不必再等网络。
+	if line, ok := t.takeLine(); ok {
+		return line, nil
+	}
 	var pending uint64
 	hasSeq := false
 	for {
@@ -93,12 +106,47 @@ func (t *takeoverIO) ReadLine(timeout time.Duration) ([]byte, error) {
 				}
 				t.p.seen.Store(pending)
 			}
-			return append([]byte(nil), f.Data...), nil
+			t.appendData(f.Data)
+			if line, ok := t.takeLine(); ok {
+				return line, nil
+			}
 		case proto.TypeExit:
 			return nil, fmt.Errorf("remote exited during takeover: code=%d",
 				exitCodeOrOne(f.Data))
 		}
 	}
+}
+
+// appendData 把一帧数据追加进行缓冲（超长丢弃前缀，保持有界内存）。
+func (t *takeoverIO) appendData(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > takeoverMaxLine {
+		t.buf = append(t.buf[:0], t.buf[len(t.buf)-takeoverMaxLine:]...)
+	}
+}
+
+// takeLine 从行缓冲里取出一整行（不含 \r\n）。
+//
+// 返回 ok=false 表示还没有完整行：调用方继续读帧，把半行留在缓冲里。
+func (t *takeoverIO) takeLine() ([]byte, bool) {
+	i := bytes.IndexByte(t.buf, '\n')
+	if i < 0 {
+		return nil, false
+	}
+	line := append([]byte(nil), t.buf[:i]...)
+	t.buf = append(t.buf[:0], t.buf[i+1:]...)
+	line = bytes.TrimSuffix(line, []byte{'\r'})
+	if len(bytes.TrimSpace(line)) == 0 {
+		// 空行不是报文：跳过，继续找下一行（缓冲里可能还有）。
+		if next, ok := t.takeLine(); ok {
+			return next, true
+		}
+		return nil, false
+	}
+	return line, true
 }
 
 func exitCodeOrOne(data []byte) int {

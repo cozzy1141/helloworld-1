@@ -152,6 +152,23 @@ func (s *sessionSyncer) ensureBootstrap() (bool, error) {
 	return true, nil
 }
 
+// forceBootstrap 把同 sid 的空会话直接写到目标租约（session/load 降级兜底）。
+//
+// 与 ensureBootstrap 的区别：ensureBootstrap 只在控制面“没有副本”时补 header；
+// 这里是有副本但目标端 load 不了（超时 / 参数错误 / adapter 错误），必须给
+// 新 adapter 一份能立刻建会话的文件，再由 resume-inject 重放最后一条
+// user prompt。header id 保持原 sid，codeg 侧 ACP 会话不断。
+//
+// 只写远端，**绝不覆写控制面本地副本**：那里是完整 transcript，pull 游标
+// 也按它的长度算；覆写会把历史丢掉、还会把游标搞乱。
+func (s *sessionSyncer) forceBootstrap(ctx context.Context, c *client.Client, remoteCwd string) (string, error) {
+	if s.sid == "" {
+		return "", fmt.Errorf("empty session id")
+	}
+	hdr := sessionfile.HeaderLine(s.sid, remoteCwd, time.Now())
+	return s.pushData(ctx, c, remoteCwd, []byte(hdr))
+}
+
 func (r *acpRunner) stopSessionSync() {
 	r.syncMu.Lock()
 	s := r.syncer
@@ -317,23 +334,48 @@ func (s *sessionSyncer) pushSession(ctx context.Context, c *client.Client, remot
 	if root == "" {
 		root = sessionfile.RemoteSessionsRoot()
 	}
+	remote, err := s.putSessionFile(ctx, c, remoteCwd, root, data)
+	if err != nil {
+		return "", degraded, err
+	}
+	return remote, degraded, nil
+}
+
+// putSessionFile 把 data 写到目标租约的 sessions 根下（文件名沿用本地名）。
+//
+// 写完重置拉取游标并缓存远端路径：新租约上这是一份新文件。
+func (s *sessionSyncer) putSessionFile(ctx context.Context, c *client.Client, remoteCwd, root string, data []byte) (string, error) {
 	dir := filepath.Join(root, sessionfile.EncodeCwd(remoteCwd))
 	name := filepath.Base(s.localPath)
 	if name == "." || name == "/" || name == "" {
 		name = fmt.Sprintf("%d_%s.jsonl", time.Now().UnixMilli(), s.sid)
 	}
 	if err := ensureRemoteDir(ctx, c, dir); err != nil {
-		return "", degraded, err
+		return "", err
 	}
 	if err := c.PutFile(ctx, dir, name, data, 0o644); err != nil {
-		return "", degraded, err
+		return "", err
 	}
 	remote := filepath.Join(dir, name)
 	s.mu.Lock()
 	s.remotePath, s.root, s.missing = remote, root, false
-	s.puller.Reset()
+	if s.puller != nil {
+		s.puller.Reset()
+	}
 	s.mu.Unlock()
-	return remote, degraded, nil
+	return remote, nil
+}
+
+// pushData 把指定内容写到目标租约（不读控制面副本，用于降级空会话）。
+func (s *sessionSyncer) pushData(ctx context.Context, c *client.Client, remoteCwd string, data []byte) (string, error) {
+	if c == nil {
+		return "", fmt.Errorf("no client")
+	}
+	root := remoteSessionsRoot(ctx, c)
+	if root == "" {
+		root = sessionfile.RemoteSessionsRoot()
+	}
+	return s.putSessionFile(ctx, c, remoteCwd, root, data)
 }
 
 // gitSnapshot 是一次 git 状态抓取的结果。
