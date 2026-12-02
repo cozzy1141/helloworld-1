@@ -27,7 +27,7 @@ harness/docs/tests/notebooks，仓库内 0 个 `.go` 文件）。但任务点名
 
 | 仓库 | main 基线 | 工作分支 head（推送后 ls-remote 校验） | 内容 |
 |---|---|---|---|
-| `stickland1101/bridge` | `34fec3e368e...` | `19963c40a96b77b6293b9a193eba84627f75bd9d` | TTL 默认值、容量记账测试、health 字段、deploy 默认值 |
+| `stickland1101/bridge` | `34fec3e368e...` | `e90d09d01a761593519fd0a2ce149d75ceffaf86` | TTL 默认值、容量记账测试、health 字段、deploy 默认值 |
 | `stickland1101/colab-lab` | `46c29de1501a...` | `ccd90ade3aff7152b7d1b0c16d4326bab848ecc8` | Colab bootstrap 注入 TTL、env/CLI 配置、文档 |
 
 ## 2. TTL 注入点与改动
@@ -81,10 +81,10 @@ bootstrap 以前完全不传该旗标，只能吃 bridge 内置默认。现在�
   `sessionGroupsSplitMB`）：遍历 `s.smgr.all()`，只跳过 `p == nil`、`exited`
   和未过 warmup 的会话；**没有跳过 `frozen`**，冻结会话的 pgid 照常进入
   `GroupRSSMB` 样本，所以分子（总 RSS）和分母（会话数）都含冻结会话。
-- `internal/server/capacity.go:219-228`：预算取 `MemAvailable - reserve`
+- `internal/server/capacity.go:224-233`：预算取 `MemAvailable - reserve`
   与 cgroup headroom 的较小值。冻结进程 RSS 常驻，`MemAvailable` 已经
   扣掉这部分；没有“冻结后打折/返还内存”的代码路径。
-- `internal/server/capacity.go:244-251`：`extra = budget / perSessionMB`，
+- `internal/server/capacity.go:249-256`：`extra = budget / perSessionMB`，
   `limit = sampled + extra - 1`；`sampled` 是占槽数（冻结已归还槽位），
   但每个新会话仍按包含冻结样本的实测均值付费，不会因冻结而低估成本。
 
@@ -113,7 +113,9 @@ bootstrap 以前完全不传该旗标，只能吃 bridge 内置默认。现在�
 `-1` 表示测不到，`0` 表示当前没有冻结会话。原有 `suspended`（数量）不变。
 `internal/client/client.go:237` 增加对应 `Health.SuspendedMemMB` 字段。
 实现复用 `sysprobe.GroupRSSMB`，与容量采样同源；仅随容量采样 TTL（默认
-5s）多扫一次 `/proc`，不进入每次请求的热路径。
+5s）多扫一次 `/proc`，不进入每次请求的热路径。动态容量关闭（`session-mem-mb=0`）
+时也会采样，固定上限不变，`TestHealthReportsSuspendedMemoryWhenDynamicDisabled`
+锁定这一行为。
 
 ## 5. 测试结果
 
@@ -164,7 +166,7 @@ bootstrap suspend-TTL 用例。
 ## 8. 分支 head 自校验（推送后 `git ls-remote`）
 
 - bridge `feat/hibernate-suspend-ttl-20261202` =
-  `19963c40a96b77b6293b9a193eba84627f75bd9d`
+  `e90d09d01a761593519fd0a2ce149d75ceffaf86`
 - colab-lab `feat/hibernate-suspend-ttl-20261202` =
   `ccd90ade3aff7152b7d1b0c16d4326bab848ecc8`
 
