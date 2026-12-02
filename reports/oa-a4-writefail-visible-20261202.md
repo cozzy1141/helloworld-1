@@ -1,6 +1,6 @@
 # A4 R-b option B — 写失败可见化（分支专用 lane）
 
-- 分支：`oa-a4-writefail-visible-20261202` @ `3726c66`（kickoff `60a3e83` → 实现 `8f06bfa` → 终报 `3726c66`，rebase 到 `77a019e` 后）
+- 分支：`oa-a4-writefail-visible-20261202` — 实现面 `8f06bfa`，交付头 `bffcb6a`（kickoff `60a3e83` → 实现 `8f06bfa` → 终报 `3726c66` → 三值补齐 `bffcb6a`；全部 rebase 到 `77a019e` 之后）
 - 克隆：`/work/one-agent/lane-a4writefail-20261202T1450`（`--filter=tree:0 --no-checkout --sparse`，独占）
 - 实际后端：pi-remote 执行 lane，provider `gptload` / model `deepseek-flash`
 - 用户裁决：**A4 = R-b B（写失败必须可见）+ ③ A（保留 worker/src 128 上限）**
@@ -54,11 +54,12 @@ F4 说明（诚实边界）：浏览器场景由 **重新构建到 `/tmp` 的产
 $ git ls-remote origin HEAD refs/heads/main refs/heads/oa-a4-writefail-visible-20261202
 77a019ecc82952086cedd5945cd8b319c0f3f9ff  HEAD
 77a019ecc82952086cedd5945cd8b319c0f3f9ff  refs/heads/main
-3726c665b89d3558e18733fb9d589ab5de28b546  refs/heads/oa-a4-writefail-visible-20261202
+bffcb6a2e046d72612c4cb40d774cb8d8588c73c  refs/heads/oa-a4-writefail-visible-20261202
 ```
 
 - 立项基线 `1048ba0` → 实测新基线 `77a019e`（rebase 成功，2 个提交重放：kickoff `60a3e83` + 实现 `8f06bfa`）
 - 未合并 main（分支-only）
+- 注：上表为测量时刻（交付头 `bffcb6a`）的实测值；此后若追加纯文档提交，`refs/heads` 头会前移一提交，实现面 sha 恒为 `8f06bfa`，门禁结论不变。
 
 ## 4. F5 守恒明细
 
