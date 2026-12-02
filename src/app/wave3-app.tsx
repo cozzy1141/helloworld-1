@@ -56,6 +56,7 @@ import { DiffPreview, type FileChange } from "../ui/DiffPreview.tsx";
 import { McpToolsPanel } from "../ui/McpToolsPanel.tsx";
 import { GlobalSearch, useGlobalSearchShortcut } from "../ui/GlobalSearch.tsx";
 import { SessionTree } from "../ui/SessionTree.tsx";
+import { SnapshotVaultPanel } from "../ui/SnapshotStoragePanel.tsx";
 import { TaskPanel } from "../ui/TaskPanel.tsx";
 import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx";
 import type { ExecutionBackend, ExecutionBackendKind } from "../contracts/execution-backend.ts";
@@ -1220,6 +1221,11 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           </section>
           <section className="wb-panel-section" aria-label="MCP 工具">
             <McpToolsPanel tools={tools} failures={mcp.failures} />
+          </section>
+          {/* S3-B 只读面：快照/存储元数据面板。纯插入，无写路径；vault 未解锁时显锁定态，
+              解锁入口沿用 14C2 vault 解锁 UI，本面板不自建解锁流程。 */}
+          <section className="wb-panel-section" data-testid="snapshot-vault-section" aria-label="快照与存储">
+            <SnapshotVaultPanel />
           </section>
           <section className="wb-panel-section" aria-label="终端">
             <Terminal buffer={terminal} approval={approvals} onSubmit={onTerminal} />
