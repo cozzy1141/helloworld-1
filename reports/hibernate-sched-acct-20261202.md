@@ -3,9 +3,10 @@
 - 任务：hibernate-wake 调度 Phase 2 的 bridge 部分（HIB-SCHED-ACCT）
 - 分支：`feat/hibernate-sched-acct-20261202`
 - 基线：`main @ 34fec3e368e8878b725986d0fd6eeaad4c5db9df`
-- 报告推送后 `git ls-remote` 自证 head：`28debf65c5dbd5b9f9d128c1f27cfd3fa9e00cf0`
-  （随后仅更新本行元数据的提交会使 head 再前移一次；最终以分支
-  `git ls-remote` 输出为准）
+- 代码 head（报告提交前，已用 `git ls-remote` 自证）：
+  `ef98aa93a338e05d5a3dcac81206752e25e0acd5`
+  （本报告提交仅改文档，会使 head 前移一次；最终以分支 `git ls-remote`
+  输出为准）
 - 结论：`HIB-SCHED-ACCT-DONE`
 
 ## 1. 目标与口径
@@ -129,6 +130,9 @@ EXIT=0        # 0 个 --- FAIL
   45s 补 1 个；跨新账本实例仍能读到持久化令牌。
 - `TestPlateauCalibrationFallback`：实测 RSS=90 覆盖记账 100；RSS 采样失败
   回退 100 并记 `fallback=book`；整机扫描失败保留账本并按年龄前进。
+- `TestPlateauReservationReconciledWithLiveScan`：预留对应的 adapter 出现在
+  `/proc` 后，预留按 FIFO 抵消，不再“实时 100MB + 预留 100MB”重复计费；
+  第二个派发在 600MB 可用内存下仍可准入。
 - `TestPlateauConfigDefaultsAndOverride` / `TestPlateauConfigOmittedWhenUnset`：
   默认值、`sched.json` 覆盖、未配置时输出不含 `plateau`。
 - `TestPlateauDispatchEnforceAndObserve`：enforce 下 4 个平台期导致
@@ -185,13 +189,18 @@ queue:       waiting=0 path=/home/bridge/.local/state/bridge/exec-queue.json
   有意保守；184MB 门未因成本模型调整。
 - 预留 TTL 默认 30s。若某次派发从准入到进程可见超过 30s，预留会先过期，
   极端情况下并发门会短暂放宽；实时 `/proc` 扫描是第二道兜底。
+- 预留与实时扫描的抵消用“最老预留的 BaseAdapters + FIFO”近似：如果
+  adapter 数量下降后又被无关进程补上，可能提前抵消一条预留（少算成本、
+  偏保守的反面）。预留本身仍有 TTL，且实时扫描是主账本。
 - 令牌桶状态写失败时 fail-open，仅节流能力降级，账本门仍然生效。
 
 ## 7. 提交与自证
 
 - `959b386` feat(sched): plateau-aware admission ledger + wake token bucket
 - `5726e37` fix(sched): serialize in-flight reservations with wake token bucket
+- `ef98aa9` fix(sched): reconcile reservations with live adapter scan
 - 远端分支：`origin/feat/hibernate-sched-acct-20261202`
-- 报告推送后 `git ls-remote` 自证 head：`28debf65c5dbd5b9f9d128c1f27cfd3fa9e00cf0`
+- 代码 head（报告提交前）`git ls-remote` 自证：
+  `ef98aa93a338e05d5a3dcac81206752e25e0acd5`
 
 HIB-SCHED-ACCT-DONE
