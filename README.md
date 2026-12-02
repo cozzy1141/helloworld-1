@@ -589,7 +589,10 @@ bash deploy/unmount-codeg.sh   # 一键回退
 
 ```bash
 bridge dash -listen 127.0.0.1:8765                  # 仅回环，无需认证
-bridge dash -listen 0.0.0.0:8765 -auth u:p          # 绑公网必须带认证，否则拒绝启动
+bridge dash -listen 0.0.0.0:8765 -auth-file ~/.local/state/bridge/dash.auth
+                                                    # 绑公网必须带认证，否则拒绝启动；
+                                                    # 文件内容 user:pass，权限必须 0600
+                                                    # -auth user:pass 仍兼容但已废弃（口令会进 ps/argv）
 bridge dash -procs 20 -history 90 -state ~/.local/state/bridge/dash-history.jsonl \
             -queue-state ~/memmon/queue_state.json  # 各参数默认值即如此
 ```
@@ -709,6 +712,13 @@ bridge ui-proxy -listen 127.0.0.1:18771        # 本地 codeg UI ACP 视图补�
 deploy/dash-tasks-keepalive.sh status         # 127.0.0.1:8767 / https://bridge-dash.uglycat.cc（Basic Auth）
 # codeg 补丁 UI：http://127.0.0.1:18771 或 https://codeg-acp.uglycat.cc（Basic Auth）
 # 凭据：~/.local/state/bridge/ui-proxy.auth、dash-tasks.auth（0600）
+# dash / dash-tasks 只把凭据文件路径传进 argv（-auth-file），口令值不进 ps/docker top。
+# 轮换 dash-tasks 口令（重启面板后生效；值只落文件，不要贴到聊天/工单）：
+#   umask 077
+#   python3 -c 'import secrets; print("collin:" + secrets.token_urlsafe(24))' \
+#     > ~/.local/state/bridge/dash-tasks.auth
+#   chmod 0600 ~/.local/state/bridge/dash-tasks.auth
+#   deploy/dash-tasks-keepalive.sh stop && deploy/dash-tasks-keepalive.sh
 bridge artifacts ensure -backend colab -v       # 幂等安装/校验远端 adapter 与 CLI
 bridge artifacts gc -backend colab -ttl 168h    # 清理未引用缓存与过期临时文件
 bridge sync push /home/collin/one-agent        # 推目录

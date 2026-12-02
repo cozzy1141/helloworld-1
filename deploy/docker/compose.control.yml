@@ -17,6 +17,9 @@
 # - codeg (3080) 不进 compose：它是宿主 systemd 服务，动它会断活跃会话。
 # - 密钥不在 env 里：mcp-relay.secret / ui-proxy.auth / dash-tasks.auth 仍是
 #   ~/.local/state/bridge 下的 0600 文件，经 state volume 以原路径挂进容器。
+# - 口令更不进 argv：dash-tasks 的凭据由 entrypoint 以 -auth-file <路径> 传入，
+#   ps/docker top 只能看到路径；-auth user:pass 已废弃，新部署不要再用。
+#   （mcp-bridge 的 -secret-file、a2a-server 的 -bearer-token-file 同理。）
 # - mcp-relay 必须 pid: host + 挂宿主 /tmp + 挂 /usr/local/bin/codeg-mcp：
 #   它 spawn 的 codeg-mcp-workspace 要连宿主 /tmp/codeg-delegation-<codeg-pid>.sock，
 #   --parent-pid 必须是宿主 codeg 的真实 pid，容器隔离的 pid 命名空间会让它失效。
@@ -178,7 +181,8 @@ services:
       retries: 3
       start_period: 5s
 
-  # dash 任务面板 8767：同一份快照 + /api/tasks 与 queue 票据
+  # dash 任务面板 8767：同一份快照 + /api/tasks 与 queue 票据。
+  # 凭据走 0600 文件：entrypoint 只传 -auth-file，口令值不出现在 argv/ps。
   dash-tasks:
     <<: *control-image
     container_name: bridge-dash-tasks

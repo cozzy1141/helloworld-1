@@ -18,7 +18,7 @@ exec-path-mirror。relay 和 dash 已经在 Docker 里（`run-control-docker.sh`
 |---|---|---|---|
 | relay | `bridge executor relay -all` | 18880/18881/19001/19002 | 沿用 run-control-docker.sh 的命令 |
 | dash | `bridge dash` | 8765 | 必须 `pid: host`，否则 /proc 看不到宿主 |
-| dash-tasks | `bridge dash`（带 tasks） | 8767 | auth 从 0600 文件读 |
+| dash-tasks | `bridge dash`（带 tasks） | 8767 | 凭据只传 `-auth-file`（0600 文件），口令不进 argv/ps |
 | mcp-relay | Python `codeg-mcp-relay` | 18990 | 必须 `pid: host` + 挂宿主 `/tmp` + 挂 `/usr/local/bin/codeg-mcp` |
 | mcp-bridge | `bridge mcp-bridge` | 18995 | 依赖 mcp-relay healthy |
 | tunnel | `autossh -R 18991/18996` | — | 断了 autossh 自己退出，Docker 再拉起 |
@@ -89,6 +89,21 @@ curl -fsS -H "Authorization: Bearer $(cat ~/.local/state/bridge/a2a/bearer-token
 不在 env 里。`mcp-relay.secret` / `ui-proxy.auth` / `dash-tasks.auth` 仍是
 `~/.local/state/bridge` 下的 0600 文件，经 state volume 以原路径挂进容器。
 `control.env.example` 里只有镜像名、版本、执行端地址，不要往里面写密钥。
+
+口令也不进命令行参数：dash-tasks 的 entrypoint 只传
+`-auth-file /home/bridge/.local/state/bridge/dash-tasks.auth`，
+`ps` / `docker top` 只能看到路径。`bridge dash -auth user:pass` 仍兼容但已废弃；
+`-auth-file` 权限不是 0600（组/其他位有任何权限）时 dash 拒绝启动。
+轮换（值只写文件，不要贴到聊天/工单；重启面板后生效）：
+
+```bash
+umask 077
+python3 -c 'import secrets; print("collin:" + secrets.token_urlsafe(24))' \
+  > ~/.local/state/bridge/dash-tasks.auth
+chmod 0600 ~/.local/state/bridge/dash-tasks.auth
+docker compose -f deploy/docker/compose.control.yml up -d --no-deps dash-tasks
+```
+
 
 ## 上线
 
