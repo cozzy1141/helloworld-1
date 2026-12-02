@@ -1,0 +1,25 @@
+# G2 — dual-tree suite (tsc emit -> node --test tests/*.test.js)
+date_utc: 2026-12-02T19:32:51Z
+runner: tests/run_oa_wave3_full_suite.sh (same command both trees)
+
+## new tree (oa-vault-deploy-switch-20261202 @ 891733d)
+# tests 485
+# pass 484
+# fail 0
+# cancelled 0
+# skipped 1
+# todo 0
+not_ok_lines=0  rc=0
+
+## baseline (main 5b3449c)
+# tests 484
+# pass 483
+# fail 0
+# cancelled 0
+# skipped 1
+# todo 0
+not_ok_lines=0  rc=0
+
+## delta
+tests 485 vs 484 (+1: A0 default-vault resolver test); pass 484 vs 483; fail 0 vs 0; skipped 1 vs 1
+new-side FAIL=0 ; no new failures introduced

@@ -3,16 +3,17 @@
  *
  * This module is the single seam between a provider call site (settings-based
  * browser key) and `createCredentialResolver()` from the host-credentials
- * slice. It deliberately preserves the pre-adoption default:
+ * slice. The source is selected by `OA_SECRET_SOURCE`, whose default is now
+ * `vault` (deployment switch), with `env` as the one-version rollback:
  *
- *   - OA_SECRET_SOURCE unset / "env": the exact plaintext from provider
- *     settings is returned (including the empty string). No server-side
- *     `process.env` key is consulted and no error is raised for a missing key;
- *     the call site keeps its existing "not configured" branch.
- *   - OA_SECRET_SOURCE="vault": the value comes only from the unlocked vault
- *     under `credentialKey`. Env fallback is disabled (fail-closed); lock,
+ *   - OA_SECRET_SOURCE unset / "vault": the value comes only from the unlocked
+ *     vault under `credentialKey`. Env fallback is disabled (fail-closed); lock,
  *     unknown key, corrupt envelope and storage errors surface as
  *     `CredentialResolutionError` with a code-only message.
+ *   - OA_SECRET_SOURCE="env": the explicit legacy fallback. The exact plaintext
+ *     from provider settings is returned (including the empty string). No
+ *     server-side `process.env` key is consulted and no error is raised for a
+ *     missing key; the call site keeps its existing "not configured" branch.
  *
  * The plaintext is returned to the caller's memory only. Nothing here logs,
  * serializes or persists it.

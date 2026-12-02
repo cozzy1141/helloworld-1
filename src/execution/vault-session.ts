@@ -17,10 +17,10 @@
  *     credential read must unlock again (no handle reuse).
  *   - Locked / timed-out / vault-unavailable reads reject with a structured,
  *     secret-free error before any storage or network access.
- *   - Defaults are unchanged for the shipped deployment: no resolver, or a
- *     resolver whose source is `env`, reports `unavailable` (`VAULT-UNAVAILABLE`)
- *     and every credential call keeps its existing path. `OA_SECRET_SOURCE`
- *     is never read or written here, and its default stays `env`.
+ *   - When no resolver is injected the session reports `unavailable`
+ *     (`VAULT-UNAVAILABLE`) and every credential call keeps its existing path.
+ *     `OA_SECRET_SOURCE` is never read or written here; its default is now
+ *     `vault` (deployment switch), with explicit `env` as the rollback.
  *
  * Idle policy (documented decision for the report): the deadline is the wall
  * clock — time spent with the tab hidden counts, hiding never extends a

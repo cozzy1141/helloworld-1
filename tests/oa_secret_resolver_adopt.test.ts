@@ -11,6 +11,7 @@ import {
   CredentialResolutionError,
   OA_SECRET_SOURCE_KEY,
   createCredentialResolver,
+  resolveSecretSource,
   type CredentialResolver,
 } from "../src/execution/host-credentials.ts";
 import { createVault, type VaultStorage } from "../src/execution/secret-vault.ts";
@@ -72,10 +73,23 @@ function errorCode(error: unknown): string {
 
 /* --------------------------------------------------------------- test cases */
 
-test("A1 default env: present settings key is returned byte-identically to the baseline", async () => {
+test("A0 default source is vault: unset fails closed without storage, explicit env is the rollback", async () => {
+  // Deployment switch: unset OA_SECRET_SOURCE now resolves to vault, and the
+  // explicit env selector is the one-version rollback.
+  assert.equal(resolveSecretSource({}), "vault");
+  assert.equal(resolveSecretSource({ [OA_SECRET_SOURCE_KEY]: "env" }), "env");
+  // Default (vault) with no storage fails closed instead of silently reading env.
+  await assert.rejects(
+    () => resolveProviderCredential({ legacyApiKey: LEGACY_SECRET }),
+    (error: unknown) => errorCode(error) === "STORAGE_FAILURE",
+  );
+});
+
+test("A1 explicit env fallback: present settings key is returned byte-identically to the baseline", async () => {
+  const env = { [OA_SECRET_SOURCE_KEY]: "env" };
   for (const apiKey of [LEGACY_SECRET, "  padded-key  ", ""]) {
     const old = settings(apiKey);
-    const actual = await resolveProviderCredential({ legacyApiKey: old.apiKey });
+    const actual = await resolveProviderCredential({ legacyApiKey: old.apiKey, env });
     assert.equal(actual, baselineApiKey(old));
     assert.equal(baselineCanSend(old), apiKey.trim().length > 0);
     assert.equal(baselineBaseUrl(old), "https://gateway.example/v1");
@@ -83,19 +97,19 @@ test("A1 default env: present settings key is returned byte-identically to the b
   // The injected env value for the same key must NOT override the legacy value.
   const withEnv = await resolveProviderCredential({
     legacyApiKey: LEGACY_SECRET,
-    env: { [PROVIDER_CREDENTIAL_KEY]: ENV_SECRET },
+    env: { [OA_SECRET_SOURCE_KEY]: "env", [PROVIDER_CREDENTIAL_KEY]: ENV_SECRET },
   });
   assert.equal(withEnv, LEGACY_SECRET);
 });
 
-test("A2 default env: missing/empty key stays a silent empty string, not a throw", async () => {
-  for (const env of [undefined, { [OA_SECRET_SOURCE_KEY]: "env" }]) {
+test("A2 explicit env fallback: missing/empty key stays a silent empty string, not a throw", async () => {
+  for (const env of [{ [OA_SECRET_SOURCE_KEY]: "env" }]) {
     const actual = await resolveProviderCredential({ legacyApiKey: "", env });
     assert.equal(actual, baselineApiKey(settings("")));
     assert.equal(baselineCanSend(settings(actual)), false);
   }
   // The underlying resolver still has its own strict error semantics.
-  const strict = createCredentialResolver({ env: {} });
+  const strict = createCredentialResolver({ source: "env", env: {} });
   await assert.rejects(() => strict.resolve(PROVIDER_CREDENTIAL_KEY), (error: unknown) =>
     error instanceof CredentialResolutionError && error.code === "UNKNOWN_KEY");
 });
@@ -168,7 +182,7 @@ test("E1 legacy bridge call without credentialKey still uses the unchanged env p
       return { ok: true, capability: request.capability, result: { operation: request.operation } };
     },
   };
-  const resolver = createCredentialResolver({ env: { [KEY]: ENV_SECRET } });
+  const resolver = createCredentialResolver({ source: "env", env: { [KEY]: ENV_SECRET } });
   const bridge = createHostBridge({ environment: { origin: ORIGIN }, adapter, credentialResolver: resolver });
   const health = await bridge.probe();
   assert.equal(health.status, "ready");
