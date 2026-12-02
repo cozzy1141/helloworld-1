@@ -8,19 +8,27 @@
  */
 
 import { createCredentialResolver } from "../execution/host-credentials.ts";
-import type { SecretSource } from "../execution/host-credentials.ts";
+import type { CredentialResolver, SecretSource } from "../execution/host-credentials.ts";
 import { createIdbSnapshotStorage, createVaultSnapshotStorage } from "../execution/snapshot-storage-async.ts";
 import type { VaultStorage } from "../execution/secret-vault.ts";
 import { bridgeResolverToSnapshotStorage } from "../execution/vault-snapshot-bridge.ts";
 import { createVaultSession } from "../execution/vault-session.ts";
 import { PROVIDER_CREDENTIAL_KEY } from "../providers/credential.ts";
-import type { Wave3AppOptions } from "./wave3-app.tsx";
+import type { AsyncSnapshotStorage } from "../execution/snapshot-storage-async.ts";
+import type { VaultSession } from "../execution/vault-session.ts";
 
-/** The subset of shell options this host builds; empty in env mode (R5). */
-export type VaultWiringOptions = Pick<
-  Wave3AppOptions,
-  "credentialResolver" | "credentialKey" | "snapshotStorage" | "snapshotBackend" | "vaultSession"
->;
+/**
+ * The shell options this host builds. Declared structurally (not via
+ * `Wave3AppOptions`) so this module stays free of the .tsx shell; `env` mode
+ * returns an empty object, i.e. none of these are injected (R5).
+ */
+export interface VaultWiringOptions {
+  credentialResolver?: CredentialResolver;
+  credentialKey?: string;
+  snapshotStorage?: AsyncSnapshotStorage;
+  snapshotBackend?: "vault+async";
+  vaultSession?: VaultSession;
+}
 
 /**
  * Build the vault stack for `source`. `env` returns `{}`: the shell options are
