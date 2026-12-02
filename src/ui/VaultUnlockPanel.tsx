@@ -26,7 +26,9 @@ import type { ReactElement } from "react";
 import type { CredentialResolver } from "../execution/host-credentials.ts";
 import {
   DEFAULT_VAULT_IDLE_TIMEOUT_MS,
+  MAX_VAULT_PASSPHRASE_LENGTH,
   MIN_VAULT_PASSPHRASE_LENGTH,
+  NO_VERIFIER_CODE,
   VAULT_UNAVAILABLE_CODE,
   VaultUnlockError,
   createVaultSession,
@@ -67,15 +69,24 @@ export function describeUnlockFailure(error: unknown): string {
         return "口令不能为空";
       case "WEAK_PASSPHRASE":
         return `口令太短：至少 ${MIN_VAULT_PASSPHRASE_LENGTH} 个字符`;
+      case "PASSPHRASE_TOO_LONG":
+        return `口令过长：最多 ${MAX_VAULT_PASSPHRASE_LENGTH} 个字符`;
+      case NO_VERIFIER_CODE:
+        return "无法校验口令：vault 内没有可用于校验的条目（fail-closed，未解锁）";
       case "UNLOCK_FAILED":
-        return `解锁失败（${error.resolverCode ?? "UNLOCK_FAILED"}）`;
+        // R3: only "wrong passphrase" vs "no verifier" may be distinguishable.
+        // Resolver internals (DECRYPT_FAILED / INVALID_ENVELOPE / …) stay hidden.
+        if (error.resolverCode === "DECRYPT_FAILED" || error.resolverCode === "INVALID_ENVELOPE") {
+          return "口令错误";
+        }
+        return "解锁失败";
     }
   }
   if (error !== null && typeof error === "object" && "code" in error) {
     const code = (error as { code?: unknown }).code;
-    if (typeof code === "string" && code.length > 0) return `解锁失败（${code}）`;
+    if (typeof code === "string" && code.length > 0) return "解锁失败";
   }
-  return "解锁失败（UNLOCK_FAILED）";
+  return "解锁失败";
 }
 
 function statusLine(snapshot: VaultSessionSnapshot): string {
@@ -169,6 +180,13 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
 
   const unavailable = snapshot.status === "unavailable";
   const unlocked = snapshot.status === "unlocked";
+  // R2: a decrypt failure relocks the session; keep a visible, code-free
+  // notice on the surface so it can never keep looking "unlocked".
+  const relockedAfterReadFailure =
+    !unlocked &&
+    snapshot.lastFailure === "UNLOCK_FAILED" &&
+    (snapshot.lastFailureResolverCode === "DECRYPT_FAILED" ||
+      snapshot.lastFailureResolverCode === "INVALID_ENVELOPE");
 
   async function onSubmit(event: { preventDefault: () => void }): Promise<void> {
     event.preventDefault();
@@ -229,6 +247,12 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
           </button>
         )}
       </div>
+
+      {relockedAfterReadFailure ? (
+        <span data-testid="vault-unlock-session-error" role="alert" style={ERROR_STYLE}>
+          凭据解密失败，会话已回锁，请重新解锁
+        </span>
+      ) : null}
 
       {unavailable ? (
         <span data-testid="vault-unlock-hint" style={HINT_STYLE}>

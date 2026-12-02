@@ -501,9 +501,15 @@ test("V9 panel: password input, no-recovery copy, visible errors, 0 network, not
     await submit();
     assert.ok(textOf(win, "vault-unlock-error").includes("口令太短"));
 
-    // correct passphrase → unlocked
+    // correct passphrase → unlocked (verification decrypts real ciphertext, so
+    // the panel's async submit settles after `act` returns; wait for it).
     await type(PASSPHRASE);
     await submit();
+    await react.act(async () => {
+      for (let i = 0; i < 200 && session.snapshot().status !== "unlocked"; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    });
     assert.ok(textOf(win, "vault-unlock-status").includes("已解锁"), textOf(win, "vault-unlock-status"));
     assert.equal(net.calls.length, 0, "unlock through the panel must not issue network requests");
     assert.equal(localWrites.length, 0, "the panel must never write localStorage");
@@ -697,7 +703,7 @@ test("V13 a DECRYPT_FAILED credential read relocks the session and zeroizes the 
 });
 
 test("V14 wrong-passphrase copy is identical for three different lengths and leaks nothing", async () => {
-  const wrong = ["x", "wrong-passphrase-42", "z".repeat(300)];
+  const wrong = ["abcdefgh", "wrong-passphrase-42", "z".repeat(300)];
   const messages: string[] = [];
   for (const candidate of wrong) {
     const storage = new FakeStorage();

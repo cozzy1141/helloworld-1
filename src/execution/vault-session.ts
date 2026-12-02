@@ -43,18 +43,32 @@ export const DEFAULT_VAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 /** Minimum accepted passphrase length (weak-passphrase gate, client side only). */
 export const MIN_VAULT_PASSPHRASE_LENGTH = 8;
 
+/**
+ * Maximum accepted passphrase length (UTF-16 code units). Bounded so a huge
+ * pasted string is refused *before* the KDF runs (cheap local-DoS guard).
+ */
+export const MAX_VAULT_PASSPHRASE_LENGTH = 1024;
+
 /** Shown when no vault handle is reachable: never a silent env downgrade. */
 export const VAULT_UNAVAILABLE_CODE = "VAULT-UNAVAILABLE" as const;
+
+/**
+ * Shown when the vault holds no envelope at all, so no passphrase can be
+ * verified: unlock stays fail-closed instead of guessing.
+ */
+export const NO_VERIFIER_CODE = "NO_VERIFIER" as const;
 
 export type VaultSessionStatus = "unavailable" | "locked" | "unlocked" | "timed-out";
 
 export type VaultUnlockFailureCode =
   | typeof VAULT_UNAVAILABLE_CODE
+  | typeof NO_VERIFIER_CODE
   | "EMPTY_PASSPHRASE"
   | "WEAK_PASSPHRASE"
+  | "PASSPHRASE_TOO_LONG"
   | "UNLOCK_FAILED";
 
-export type VaultLockReason = "manual" | "timeout" | "dispose";
+export type VaultLockReason = "manual" | "timeout" | "dispose" | "read-failed";
 
 /** Structured unlock failure. Messages are code-only: no passphrase, no plaintext. */
 export class VaultUnlockError extends Error {
@@ -110,9 +124,10 @@ export interface VaultSessionOptions {
   /** Optional visibility source; defaults to `globalThis.document` when present. */
   visibility?: VaultVisibilitySource | null;
   /**
-   * Optional key used to *verify* the passphrase right after unlock. Only used
-   * when the key is present in the vault index; a failed decrypt then rejects
-   * the unlock instead of reporting a false "unlocked".
+   * Preferred key used to *verify* the passphrase right after unlock. When it
+   * is missing/not in the vault index, any other existing envelope is used as
+   * a canary instead; when the vault has no envelope at all the unlock is
+   * refused with `NO_VERIFIER` (never a false "unlocked").
    */
   verifyKey?: string | null;
   /** Test/observability hook: receives the resident passphrase buffer. */
@@ -188,6 +203,17 @@ function resolverCodeOf(error: unknown): string | null {
     if (typeof code === "string") return code;
   }
   return null;
+}
+
+/**
+ * Codes that mean "the ciphertext did not decrypt with this passphrase".
+ * `INVALID_ENVELOPE` covers AAD/version/parse failures that are equivalent to
+ * a failed decrypt; both must relock the session (R2).
+ */
+const DECRYPT_FAILURE_CODES: ReadonlySet<string> = new Set(["DECRYPT_FAILED", "INVALID_ENVELOPE"]);
+
+function isDecryptFailure(code: string | null): boolean {
+  return code !== null && DECRYPT_FAILURE_CODES.has(code);
 }
 
 export function createVaultSession(options: VaultSessionOptions = {}): VaultSession {
@@ -289,6 +315,49 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
     notify();
   }
 
+  /**
+   * R1: prove the passphrase against real ciphertext *before* any `unlocked`
+   * state exists. The preferred `verifyKey` is tried first; when it is absent
+   * from the index (the 2005 §4.4 case) any other envelope acts as a canary.
+   * One readable envelope proves the passphrase; zero readable envelopes means
+   * zero evidence — the unlock is rejected (fail-closed), never assumed.
+   *
+   * Cost: a wrong passphrase decrypts up to one envelope per vault key (each a
+   * local KDF). No network, no storage write; the passphrase cap (R4) bounds
+   * the input side of that cost. `verifyKey` restores the single KDF fast path.
+   */
+  async function verifyPassphrase(verifyKey: string | null): Promise<void> {
+    if (!resolver) throw new VaultUnlockError(VAULT_UNAVAILABLE_CODE);
+    let keys: { name: string }[];
+    try {
+      keys = await resolver.listKeys();
+    } catch {
+      // No readable index → there is no verifier material at all. Fail closed
+      // as NO_VERIFIER (a corrupt/missing index is not evidence of a correct
+      // passphrase, and internal storage details stay out of the copy).
+      throw new VaultUnlockError(NO_VERIFIER_CODE);
+    }
+    if (keys.length === 0) throw new VaultUnlockError(NO_VERIFIER_CODE);
+    const ordered =
+      verifyKey === null
+        ? keys
+        : [
+            ...keys.filter((entry) => entry.name === verifyKey),
+            ...keys.filter((entry) => entry.name !== verifyKey),
+          ];
+    let lastResolverCode: string | null = null;
+    for (const entry of ordered) {
+      try {
+        // The plaintext is discarded immediately; it is never returned here.
+        await resolver.resolve(entry.name);
+        return;
+      } catch (error) {
+        lastResolverCode = resolverCodeOf(error) ?? lastResolverCode;
+      }
+    }
+    throw new VaultUnlockError("UNLOCK_FAILED", lastResolverCode ?? "DECRYPT_FAILED");
+  }
+
   /** Enforce the wall-clock deadline lazily (timer throttling in hidden tabs). */
   function enforceDeadline(): void {
     if (status !== "unlocked" || expiresAt === null) return;
@@ -331,23 +400,25 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
       throw new VaultUnlockError("WEAK_PASSPHRASE");
     }
 
+    if (candidate.length > MAX_VAULT_PASSPHRASE_LENGTH) {
+      lastFailure = "PASSPHRASE_TOO_LONG";
+      notify();
+      throw new VaultUnlockError("PASSPHRASE_TOO_LONG");
+    }
+
     // Lock first: a previous handle is never reused for a new passphrase.
     applyLock("manual");
     try {
       resolver.unlock(candidate);
-      const verifyKey = options.verifyKey;
-      if (verifyKey) {
-        // Only verify keys the index actually holds; otherwise a correct
-        // passphrase on an empty vault would be rejected as UNKNOWN_KEY.
-        const keys = await resolver.listKeys();
-        if (keys.some((entry) => entry.name === verifyKey)) {
-          const probe = await resolver.resolve(verifyKey);
-          // The probe value is discarded immediately; it is never returned.
-          void probe;
-        }
-      }
+      await verifyPassphrase(options.verifyKey ?? null);
     } catch (error) {
       applyLock("manual");
+      if (error instanceof VaultUnlockError) {
+        lastFailure = error.code;
+        lastFailureResolverCode = error.resolverCode;
+        notify();
+        throw error;
+      }
       const resolverCode = resolverCodeOf(error);
       lastFailure = "UNLOCK_FAILED";
       lastFailureResolverCode = resolverCode;
@@ -382,7 +453,22 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
       // Fail-closed before any storage read: the resolver is already locked.
       throw new CredentialResolutionError("VAULT_LOCKED");
     }
-    const value = await resolver.resolve(key);
+    let value: string;
+    try {
+      value = await resolver.resolve(key);
+    } catch (error) {
+      const resolverCode = resolverCodeOf(error);
+      if (isDecryptFailure(resolverCode)) {
+        // R2: a decrypt failure means the resident passphrase no longer opens
+        // the vault (corrupt/rotated envelope). Fail closed *and* relock: wipe
+        // the passphrase, drop the resolver handle and disarm the idle timer.
+        applyLock("read-failed");
+        lastFailure = "UNLOCK_FAILED";
+        lastFailureResolverCode = resolverCode;
+        notify();
+      }
+      throw error;
+    }
     touch();
     return value;
   }
