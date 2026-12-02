@@ -248,6 +248,14 @@ $ git ls-remote origin refs/heads/feat/hibernate-stream-push-20261202
 - 本报告提交之后分支头会随之前进一次（报告自身无法包含自己的 sha）；
   最终值以 `git ls-remote origin refs/heads/feat/hibernate-stream-push-20261202` 为准，
   会话末行也复述一次。
+- 报告提交本身的分支头（push 后立即抓取，即本文件开头那份快照所在的提交）：
+
+```
+$ git ls-remote origin refs/heads/feat/hibernate-stream-push-20261202
+6e8f035742f9a036c85d945dd61205f4ccd5dfbb	refs/heads/feat/hibernate-stream-push-20261202
+```
+
+  追加这两行的收尾提交会让分支头再前进一次（`6e8f035` 的父提交链不变）。
 - 未触碰：GOMEMLIMIT spec、`internal/sched` 记账、`pump.go` 队列、`-sync-max-mb` 默认语义。
 
 HIB-STREAM-PUSH-DONE
