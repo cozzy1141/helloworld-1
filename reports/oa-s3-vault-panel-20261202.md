@@ -124,7 +124,7 @@ npm ci                                                   # 或复用同 lock 的
 bash tests/run_oa_wave3_full_suite.sh                    # 期望 tests 455 / pass 454 / fail 0 / skipped 1
 npm run typecheck:app                                    # 期望 exit 0
 npm run build:wave3                                      # 期望 exit 0（产物勿入库）
-# 女消融：注释掉 wave3-app.tsx L1226-1229 面板 section → 用例 12 必红；还原必绿
+# 消融：注释掉 wave3-app.tsx L1226-1229 面板 section → 用例 12 必红；还原必绿
 ```
 
 OA-S3-VAULT-PANEL-DONE
