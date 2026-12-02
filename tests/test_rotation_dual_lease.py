@@ -410,15 +410,16 @@ class BringupBackoffTest(DualLeaseFixture):
         mgr = FakeLeaseManager(
             [
                 lease_row("L1", "primary", "colab-a"),
-                # 建了 30 秒就 LOST：典型的拉起失败（还没到交接期）。
+                # 从未 READY（started=None）就 FAILED：典型拉起失败。
                 lease_row(
                     "L2",
                     "cozzy1141",
                     "colab-b",
                     role=rot.ROLE_WARM,
-                    status=rot.LOST,
+                    status=rot.FAILED,
                     created=NOW - 30,
                     finished=NOW - 10,
+                    started=None,
                 ),
             ]
         )
@@ -442,9 +443,10 @@ class BringupBackoffTest(DualLeaseFixture):
                     "cozzy1141",
                     "colab-b",
                     role=rot.ROLE_WARM,
-                    status=rot.LOST,
+                    status=rot.FAILED,
                     created=NOW - 30,
                     finished=NOW - 10,
+                    started=None,
                 )
             ]
             ctl.lease_manager.rows = rows
