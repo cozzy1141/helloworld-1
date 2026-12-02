@@ -1,0 +1,23 @@
+# G4 — entry-surface conservation + bundle hash registry
+## deleted-entry scan on src/** (all must be 0):
+  邀请=0
+  专家中心=0
+  技能=0
+  连接器=0
+  资料库=0
+## global-search (a REAL 2026-12-01 feature, not a placeholder entry) hits:
+11
+## MCP registry in place:
+132:export class McpToolRegistry implements McpUiRegistryApi {
+446:export function getSharedMcpRegistry(): McpToolRegistry {
+src/app/wave3-app.tsx:169:  const mcp = new McpToolRegistry({
+src/ui/McpToolsPanel.tsx:19:import { getSharedMcpRegistry, type ExposedMcpTool } from "../app/mcp-registry.ts";
+src/ui/McpToolsPanel.tsx:88:  const registry = injectedRegistry ?? getSharedMcpRegistry();
+## build (hermetic: public/ moved aside so nothing is copied into outDir; both --emptyOutDir)
+   chunks emitted: main=18, branch=18 (no chunk added, none dropped)
+   entry: main wave3-app-CmBYqbyR.js 975355B -> branch wave3-app-DalPTGS5.js 981083B (+5728B = the 4 wiring lines + host-health + host-bridge inlined)
+   whole-build size histogram: identical except the entry chunk ({975355:1} main-only vs {981083:1} branch-only) -> every other chunk is byte-size identical
+   13 chunks are rehashed only because they import the entry filename (verified: same size, diff is literally "./wave3-app-CmBYqbyR.js" -> "./wave3-app-DalPTGS5.js")
+   4 chunks keep their hash: client-TztknZZ0, openai-prompt-cache-h_V5PL7P, openrouter-cost-Dn0t07DV, sanitize-unicode-cmozpu7l
+   public/index.html: 0 diff lines; live bundle reference untouched (still assets/wave3-app-CmBYqbyR.js) — the bundle switch is a separate deploy decision
+   anomaly count: 0

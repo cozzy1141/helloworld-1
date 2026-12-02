@@ -1,0 +1,48 @@
+# G5 — ablation: delete exactly the 5 S2 lines -> H5 (and P3) must go red; restore -> green
+diff_after_ablation:
+ src/app/main.tsx | 5 -----
+ 1 file changed, 5 deletions(-)
+runner_rc_ablated=1
+lockin_rc_ablated=1
+runner_rc_restored=0
+lockin_rc_restored=0
+
+## ablated: 57A runner
+ok 1 - H1 ready: detected runtime reports structured healthy state and typed calls succeed
+ok 2 - H2 unsupported: missing browser capability is explicit, never a silent success
+ok 3 - H3 degraded: probe exception, degraded capability and failed call all carry reason codes
+ok 4 - H4 version mismatch: negotiation fails closed and refuses every call
+not ok 5 - H5 app wiring: main.tsx installs a readable host-health selector
+# tests 5
+# pass 4
+# fail 1
+## ablated: lock-in guard
+ok 1 - P1 live shell keeps the Pyodide factory assignment and index URL
+ok 2 - P2 live shell keeps handing an execution backend to mountWave3App
+not ok 3 - P3 app entry still installs the 57A host bridge exactly once
+ok 4 - P4 serving layer keeps the wasm-unsafe-eval CSP and the same-origin Pyodide proxy
+ok 5 - P5 no asset/build-surface rollback rode along with the relink
+# tests 5
+# pass 4
+# fail 1
+## restored (git checkout -- src/app/main.tsx): 57A runner
+ok 1 - H1 ready: detected runtime reports structured healthy state and typed calls succeed
+ok 2 - H2 unsupported: missing browser capability is explicit, never a silent success
+ok 3 - H3 degraded: probe exception, degraded capability and failed call all carry reason codes
+ok 4 - H4 version mismatch: negotiation fails closed and refuses every call
+ok 5 - H5 app wiring: main.tsx installs a readable host-health selector
+# tests 5
+# pass 5
+# fail 0
+## restored: lock-in guard
+ok 1 - P1 live shell keeps the Pyodide factory assignment and index URL
+ok 2 - P2 live shell keeps handing an execution backend to mountWave3App
+ok 3 - P3 app entry still installs the 57A host bridge exactly once
+ok 4 - P4 serving layer keeps the wasm-unsafe-eval CSP and the same-origin Pyodide proxy
+ok 5 - P5 no asset/build-surface rollback rode along with the relink
+# tests 5
+# pass 5
+# fail 0
+## restore fidelity: sha256 of restored main.tsx == committed HEAD blob
+  worktree=394b456f0a697072a2b988b0e77cdaa22de84bf2b99061d0c5d63137d81fafde
+  HEAD_blob=394b456f0a697072a2b988b0e77cdaa22de84bf2b99061d0c5d63137d81fafde  -

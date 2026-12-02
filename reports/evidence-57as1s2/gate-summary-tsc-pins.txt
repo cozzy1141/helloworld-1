@@ -1,0 +1,28 @@
+# G1/G2 type gates + final full-suite run at HEAD
+tsc -p tsconfig.app.json --noEmit rc=0
+tsc -p tsconfig.json     --noEmit rc=0
+final full suite at branch HEAD (b08a016):
+# tests 433
+# pass 432
+# fail 0
+# skipped 1
+# duration_ms 46960.089202
+suite_rc=0
+
+# S1-only intermediate run (H5 deliberately not yet added)
+# tests 427
+# pass 426
+# fail 0
+# skipped 1
+S1 57A runner:
+
+# G7 byte pins
+src/app/host-health.ts                     5b9a86fa0db3b5b78eb472b912261d7304dcd529b0bc74d43fb36eaa073d3d7a
+tests/fixtures/.../source/app/host-health.ts 5b9a86fa0db3b5b78eb472b912261d7304dcd529b0bc74d43fb36eaa073d3d7a  <- already pinned in main, byte-identical
+tests/oa_host_bridge_57a.test.ts           d5ccbf6e430492214073181f31877d6a48fbf0a4d54e9443435736a81e36f0d2  <- byte-exact vs 53f7721
+src/execution/host-bridge.ts               5a20903fe49d97b3eee51e6f4fd565874293069a023a00dce2fc7799208438df  <- = main (14C2 hardened, NOT the branch version)
+
+# main drift during the lane
+main_at_open=332a79b4a752f609f9dee703bb56ea7d26ed3555
+main_at_close=332a79b4a752f609f9dee703bb56ea7d26ed3555
+1902 CSP merge in main: NO (so this lane's base is exactly the dispatch base)

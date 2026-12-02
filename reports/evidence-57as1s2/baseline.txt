@@ -1,0 +1,11 @@
+# 57A relink S1+S2 — baseline (main 332a79b, before any change)
+utc=2026-12-02T03:25:27Z
+main_head=332a79b4a752f609f9dee703bb56ea7d26ed3555
+expected_main=332a79b4a752f609f9dee703bb56ea7d26ed3555
+sparse_set=eslint-rules eval public reports scripts skills src tests worker 
+node=v22.23.4 npm=10.8.2 tsc=Version 5.9.3
+# tests 423 # pass 422 # fail 0 # skipped 1 
+suite_rc=0
+plain_tsc_app_rc=0
+plain_tsc_root_rc=0
+note=sparse set originally omitted eslint-rules/public -> first baseline run showed a spurious fetch_lint red (423/422/1); re-run after adding them = the numbers above
