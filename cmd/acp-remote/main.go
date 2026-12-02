@@ -438,6 +438,24 @@ func syncSkipDir(name string) bool {
 	return false
 }
 
+// unsafeWorkspaceRoot 判断本地目录是不是“把整个系统目录当工作区”。
+// 只拦明确的系统根：/、/tmp、/var/tmp、/home、/root 和用户家目录本身；
+// 家目录下的真实项目不受影响。
+func unsafeWorkspaceRoot(local string) bool {
+	clean := filepath.Clean(strings.TrimSpace(local))
+	if clean == "" || clean == "." {
+		return false
+	}
+	switch clean {
+	case "/", "/tmp", "/var/tmp", "/home", "/root", "/usr", "/etc", "/var":
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && clean == filepath.Clean(home) {
+		return true
+	}
+	return false
+}
+
 // localDirSize 统计待推送目录大小（排除 syncSkipDir）。
 func localDirSize(root string) (int64, error) {
 	var total int64
@@ -693,6 +711,12 @@ func (r *acpRunner) noteSessionID(sid string) {
 	if sched.Class(agent) == "pi" {
 		r.startSessionSync(sid)
 	}
+	r.dispatchMu.Lock()
+	wel := r.welcome
+	r.dispatchMu.Unlock()
+	if wel != nil {
+		r.persistResumeState(wel)
+	}
 }
 
 // parseResultSessionID 从 adapter 应答里取 result.sessionId（session/new 的
@@ -910,7 +934,7 @@ func (r *acpRunner) checkDispatchFirstPrompt(promptText string) {
 		DispatchID: r.dispatchID, ClaimToken: r.dispatchToken,
 		Agent: r.cfg.agent, WorkingDir: r.cfg.remoteCwd, Backend: r.backend,
 		ExternalID: r.dispatchExternalID, PromptSHA256: hash, Trace: r.cfg.trace,
-		WelcomeDetail: r.welcomeDetailLocked(),
+		WelcomeDetail: r.welcomeDetailLocked(), PID: os.Getpid(),
 	})
 	if err != nil {
 		// fail-open：ledger 写失败只观测、不拦截。
@@ -1658,6 +1682,16 @@ type acpRunner struct {
 	syncer   *sessionSyncer     // 当前会话的同步器（session/new 后启动）
 	migrated atomic.Int64       // 已完成的跨租约迁移次数
 
+	// —— HIB-WAKE-FIX：跨进程执行端会话凭据 ——
+	resumeStore     *resumeStore
+	resumeSID       string // codeg 显式要求恢复的 external_id（BRIDGE_RESUME_SESSION_ID）
+	resumePersistMu sync.Mutex
+	resumeLastSaved string
+	// resumeAttached 表示本次 Run 已经用持久凭据真正 attach 回旧会话
+	//（Welcome.Resumed=true）。此时 session/load 不再依赖控制面的文件推送，
+	// 旧 adapter 的进程内上下文还在。
+	resumeAttached atomic.Bool
+
 	// —— ROOTFIX-L3FIX5：连接期排队 + 延迟绑定 ——
 	// dh 非空表示本次运行走「无租约→本地握手→租约到位再绑定」路径
 	// （见 deferred.go）。租约一来 markLeased，之后字节全部原样交给远端。
@@ -1715,9 +1749,11 @@ func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []st
 	r := &acpRunner{
 		f: f, cfg: cfg, ctx: context.Background(), mgr: mgr,
 		envPairs: envPairs, queueStarted: queueStarted,
-		errTail:   tasklog.NewTail(4096),
-		startedAt: time.Now(),
-		inflight:  newInflightHold(mgr),
+		errTail:     tasklog.NewTail(4096),
+		startedAt:   time.Now(),
+		inflight:    newInflightHold(mgr),
+		resumeStore: newResumeStore(""),
+		resumeSID:   resumeSessionIDFromEnv(),
 	}
 	r.logf = func(format string, args ...any) {
 		if f.verbose {
@@ -1890,6 +1926,14 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 	// 错误并丢弃该行，绝不静默退回 bash。
 	r.mcpWrapperEffective.Store("")
 	rwReader.Transform = func(line []byte) []byte {
+		// HIB-WAKE-FIX：session/load 先保证 Pi 上下文可恢复；推不到就回
+		// 显式错误并丢弃该行，绝不静默放行成新会话。
+		if !r.deferHandshakeOn() && bytes.Contains(line, []byte(`"session/load"`)) {
+			if drop, msg := r.prepareSessionLoad(line); drop {
+				r.rejectRequest(line, -32010, msg)
+				return []byte{}
+			}
+		}
 		eff, _ := r.mcpWrapperEffective.Load().(string)
 		out, changed := rewriteMCPServers(line, r.mcpPathMap, r.mcpCanonical, eff, nil)
 		if changed > 0 {
@@ -2024,6 +2068,13 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	// 与 prompt 文本，完整的 claim 检查在首个 prompt 处做
 	//（见 checkDispatchFirstPrompt）。ledger/receipts 读失败时
 	// fail-open：只记日志、不拦截派发。
+	// HIB-WAKE-FIX：启动时先清理被外层超时杀掉的旧派发留下的 started 行。
+	// 失败 fail-open（旧行仍会按 PID 判活被当成已过期）。
+	if n, err := dispatch.ExpireStale(dispatch.DefaultLedgerPath(), time.Now()); err != nil {
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s dispatch 过期清理失败: %v\n", cfg.trace, err)
+	} else if n > 0 {
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s dispatch 过期清理: %d 行\n", cfg.trace, n)
+	}
 	if dispID := dispatch.CleanDispatchID(os.Getenv("BRIDGE_DISPATCH_ID")); dispID != "" {
 		if done, code := checkStartupDispatch(cfg, dispID, f.verbose); done {
 			return code, ""
@@ -2363,7 +2414,11 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		}
 
 		if err := r.maybePushWorkspace(ctx, c); err != nil {
-			if s := r.handleStepError(b.Name, err, "sync_failed", i, len(targets), pushStep); s.action != stepNext {
+			errCode := "sync_failed"
+			if archive.IsUnreadableFile(err) {
+				errCode = "workspace_unreadable"
+			}
+			if s := r.handleStepError(b.Name, err, errCode, i, len(targets), pushStep); s.action != stepNext {
 				return s.code, s.fatal
 			}
 			continue
@@ -2449,6 +2504,14 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 // 推送成功后把本地 manifest 写回远端，并以远端 ls + 读回清单做核对；
 // 这是租约就绪、接会话前的预同步入口（runTargets 在 preflight 通过后调用）。
 func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClient) error {
+	// HIB-WAKE-FIX：-cwd 指向系统临时目录/家目录根时，预同步会把整个 /tmp
+	//（含 certbot 日志、socket、别人的 0600 文件）当工作区扫描。这类目录
+	// 不是可同步的工作区：明确跳过并留下日志，避免一次唤醒被无关文件拖死。
+	if unsafeWorkspaceRoot(r.cfg.localCwd) {
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-SKIP unsafe-root local=%s（预同步源不是工作区）\n",
+			r.cfg.trace, r.cfg.localCwd)
+		return nil
+	}
 	pushWorkspace := syncOn(r.f.syncMode, "push")
 	manifestMode := r.f.syncMode == syncModePushIfManifestMismatch
 	var local *archive.WorkspaceManifest
@@ -2456,6 +2519,11 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 		need, lman, reason, merr := workspaceNeedsSync(ctx, c, r.cfg.localCwd, r.cfg.remoteCwd)
 		switch {
 		case merr != nil:
+			// 权限类错误必须显式失败：静默 fail-open 会让唤醒路径反复重建
+			// 清单/换后端，最后只剩一个没有路径的 420s 超时。
+			if archive.IsUnreadableFile(merr) {
+				return merr
+			}
 			if r.f.verbose {
 				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s 探测远端工作区失败: %v\n", r.cfg.trace, merr)
 			}
@@ -2491,8 +2559,16 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 	}
 	if szErr == nil {
 		sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-START local=%s remote=%s bytes=%d max=%d\n",
+			r.cfg.trace, r.cfg.localCwd, r.cfg.remoteCwd, sizeBytes, max)
 		_, szErr = c.PushDirBuffered(sctx, r.cfg.localCwd, r.cfg.remoteCwd, max)
 		cancel()
+		if szErr != nil {
+			szErr = fmt.Errorf("预同步 %s -> %s 失败: %w", r.cfg.localCwd, r.cfg.remoteCwd, szErr)
+		} else {
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-OK local=%s bytes=%d\n",
+				r.cfg.trace, r.cfg.localCwd, sizeBytes)
+		}
 	}
 	if szErr != nil {
 		return szErr
@@ -2585,16 +2661,34 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s "+format+"\n",
 				append([]any{r.cfg.trace}, args...)...)
 		}, &r.peakRSS)
+	var resumeFrom *sessionclient.ResumeState
+	if rec, err := r.loadResumeState(); err != nil {
+		r.logf("RESUME-STATE-LOAD-ERR sid=%s err=%v（按新会话处理）", r.resumeSID, err)
+	} else if rec != nil {
+		switch {
+		case rec.Backend != "" && backend != "" && rec.Backend != backend:
+			r.logf("RESUME-STATE-SKIP sid=%s reason=backend-changed old=%s new=%s", r.resumeSID, rec.Backend, backend)
+		case rec.RemoteCwd != "" && r.cfg.remoteCwd != "" && rec.RemoteCwd != r.cfg.remoteCwd:
+			r.logf("RESUME-STATE-SKIP sid=%s reason=cwd-changed old=%s new=%s", r.resumeSID, rec.RemoteCwd, r.cfg.remoteCwd)
+		default:
+			resumeFrom = &sessionclient.ResumeState{
+				SessionID: rec.ExecutorSessionID, ResumeToken: rec.ResumeToken, LastSeen: rec.LastSeen,
+			}
+			r.logf("RESUME-STATE-LOAD sid=%s executor=%s backend=%s last_seen=%d",
+				r.resumeSID, rec.ExecutorSessionID, rec.Backend, rec.LastSeen)
+		}
+	}
 	res := sessionclient.Run(ctx, sessionclient.Config{
 		Dial: func(dctx context.Context) (*websocket.Conn, error) {
 			return c.SessionResumableTraced(dctx, r.cfg.remoteCwd, argv, r.cfg.trace)
 		},
-		Resume:  true,
-		Backend: backend,
-		Input:   r.in,
-		Stdout:  r.outWriter,
-		Stderr:  io.MultiWriter(os.Stderr, r.errTail),
-		Logf:    r.logf,
+		Resume:     true,
+		ResumeFrom: resumeFrom,
+		Backend:    backend,
+		Input:      r.in,
+		Stdout:     r.outWriter,
+		Stderr:     io.MultiWriter(os.Stderr, r.errTail),
+		Logf:       r.logf,
 		// 会话生命周期事件：迁移/同步排障与 dash 都看这些。
 		Event: r.sessionEvent,
 		// 断线接回后立刻补一次会话文件同步（断线期间可能落了 turn_end）。
@@ -2611,6 +2705,13 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		// 才知道 dispatch_id，所以 Welcome 比 prompt 先到时只存下来，
 		// 等 claim 时再写；prompt 已先到时在这里直接写）。
 		OnWelcome: func(wel proto.Welcome) {
+			// HIB-WAKE-FIX：把执行端会话凭据写到进程外，下一次 acp_connect
+			// 才能用 ResumeFrom 真正 attach（而不是新建会话）。
+			r.resumeAttached.Store(wel.Resumed)
+			if wel.Resumed {
+				r.logf("RESUME-ATTACH-OK executor=%s head=%d backend=%s", wel.SessionID, wel.Head, backend)
+			}
+			r.persistResumeState(&wel)
 			// ROOTFIX-L3FIX2：首个 Welcome 即绑定成功——会话从此由执行端健康里
 			// 的 sessions 计数，池内在途预留的使命结束，立即交还（否则同一
 			// 派发会在 60s 窗口里双重占槽）。

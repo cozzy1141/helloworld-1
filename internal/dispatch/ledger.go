@@ -37,6 +37,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -162,6 +163,10 @@ type Event struct {
 	PromptSHA256 string `json:"prompt_sha256,omitempty"`
 	Attempt      int    `json:"attempt,omitempty"`
 	Detail       string `json:"detail,omitempty"`
+	// PID 是认领这条 started 的 acp-remote 进程（HIB-WAKE-FIX）。
+	// 进程被外层超时 SIGKILL 后可以立即判定“持有者已死”，不必等一个
+	// 可能比唤醒间隔还长的 TTL；旧行没有 PID 时仍按时间兜底。
+	PID int `json:"pid,omitempty"`
 }
 
 // claimTokenDetail 是 started 行 detail 里绑定 token 的格式。
@@ -196,6 +201,9 @@ type ClaimRequest struct {
 	// WelcomeDetail 是接管时写进 accepted 行的 Welcome 摘要
 	//（如 "welcome stdin_off=123 resumed=false"），可为空。
 	WelcomeDetail string
+	// PID 是本次 claim 的进程号；服务端/下一次唤醒据此清理死进程留下的
+	// started 行（HIB-WAKE-FIX）。0 表示旧调用方，不做进程判活。
+	PID int
 }
 
 // ClaimStatus 是 Claim 的结果状态。
@@ -373,7 +381,17 @@ func Claim(ledgerPath string, c ClaimRequest) (ClaimResult, error) {
 				TsMS: now, Kind: kind, Trace: c.Trace, Agent: c.Agent,
 				WorkingDir: c.WorkingDir, Backend: c.Backend,
 				ExternalID: c.ExternalID, PromptSHA256: shortHash(c.PromptSHA256),
+				PID: c.PID,
 			}
+		}
+		// HIB-WAKE-FIX：先清理持有进程已经不在的 started 行。外层超时
+		// SIGKILL 掉 acp-remote 时它来不及写 abandoned；不清理的话，下一次
+		// 唤醒会被“已有进行中的派发”直接拒绝，且要等很久才过期。
+		// 清理失败 fail-open，下面的 find 仍会按 PID/年龄把死行当成已过期。
+		if reaped, rerr := reapStaleLocked(events, ledgerPath, time.UnixMilli(now)); rerr == nil {
+			events = reaped
+		} else {
+			events = reaped
 		}
 		// 1. 显式 dispatch_id 优先。
 		if c.DispatchID != "" {
@@ -465,6 +483,9 @@ func findUnfinishedStarted(events []Event, dispatchID string) *Event {
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Kind == KindStarted && events[i].DispatchID == dispatchID {
 			ev := events[i]
+			if !startedLiveAt(ev, time.Now()) {
+				return nil
+			}
 			return &ev
 		}
 	}
@@ -480,7 +501,7 @@ func findUnfinishedByKey(events []Event, externalID, promptHash string) *Event {
 			continue
 		}
 		if e.PromptSHA256 != "" && shortHash(e.PromptSHA256) == want {
-			if terminal(events, e.DispatchID) {
+			if terminal(events, e.DispatchID) || !startedLiveAt(e, time.Now()) {
 				continue
 			}
 			ev := e
@@ -488,6 +509,77 @@ func findUnfinishedByKey(events []Event, externalID, promptHash string) *Event {
 		}
 	}
 	return nil
+}
+
+// startedMaxAge 是旧 started 行（没有 PID 或 PID 被复用）的最后兜底期限。
+// 24h 大于任何正常单次派发；超过即视为持有者已死，允许同一 dispatch 重新认领。
+const startedMaxAge = 24 * time.Hour
+
+// startedLiveAt 判断一条 started 行的持有进程是否还活着。
+//   - PID 为 0（旧版本写的行）：无法判活，交给 24h 年龄兜底；
+//   - PID 存在：kill(pid,0) 成功或 EPERM（属于别人但进程在）都算活；
+//   - 记录太老：即使 PID 被复用也不再把整条派发永远卡住。
+func startedLiveAt(e Event, now time.Time) bool {
+	if e.TsMS > 0 && now.Sub(time.UnixMilli(e.TsMS)) > startedMaxAge {
+		return false
+	}
+	if e.PID <= 0 {
+		return true
+	}
+	err := syscall.Kill(e.PID, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// reapStaleLocked 为持有进程已死的 started 行补写 abandoned（调用方持锁）。
+// 返回补写的行数；写失败只返回错误，不影响调用方继续按“已过期”处理。
+func reapStaleLocked(events []Event, ledgerPath string, now time.Time) ([]Event, error) {
+	reaped := 0
+	for _, e := range events {
+		if e.Kind != KindStarted || terminal(events, e.DispatchID) || startedLiveAt(e, now) {
+			continue
+		}
+		ev := Event{
+			DispatchID: e.DispatchID, ExecutionRef: e.ExecutionRef,
+			TsMS: now.UnixMilli(), Kind: KindAbandoned, Trace: e.Trace,
+			Agent: e.Agent, WorkingDir: e.WorkingDir, Backend: e.Backend,
+			ExternalID: e.ExternalID,
+			Detail:     fmt.Sprintf("stale-owner pid=%d seq=%d（持有进程已不在，自动过期）", e.PID, e.Seq),
+		}
+		ev.Seq = nextSeq(events, ev.DispatchID) + 1
+		if err := appendEventLocked(ledgerPath, ev); err != nil {
+			return events, err
+		}
+		events = append(events, ev)
+		reaped++
+	}
+	_ = reaped
+	return events, nil
+}
+
+// ExpireStale 是给启动清理/运维命令用的显式入口：把持有进程已死的
+// started 行补成 abandoned。返回补写行数。ledger 读失败时原样返回错误。
+func ExpireStale(ledgerPath string, now time.Time) (int, error) {
+	if ledgerPath == "" {
+		ledgerPath = DefaultLedgerPath()
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	n := 0
+	err := withLedgerLock(ledgerPath, func() error {
+		events, err := readLedgerLocked(ledgerPath)
+		if err != nil {
+			return err
+		}
+		before := len(events)
+		reaped, err := reapStaleLocked(events, ledgerPath, now)
+		if err != nil {
+			return err
+		}
+		n = len(reaped) - before
+		return nil
+	})
+	return n, err
 }
 
 func refOf(dispatchID string) string {

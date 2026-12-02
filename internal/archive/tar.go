@@ -103,6 +103,9 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 		}
 		f, err := os.Open(p)
 		if err != nil {
+			if ue := unreadablePerm(p, err); ue != nil {
+				return ue
+			}
 			return nil
 		}
 		// 不 defer：一次同步可能有上万个文件，defer 会把 fd 攒到 Walk 结束。

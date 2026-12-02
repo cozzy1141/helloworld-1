@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,6 +19,44 @@ import (
 	"sort"
 	"strings"
 )
+
+// UnreadableFileError 表示工作区里有一个文件能 stat 到、却读不出内容。
+//
+// 背景（HIB-WAKE-FIX / 2026-12-02 唤醒预同步）：/tmp/certbot-log-7iih62sf
+// 权限是 0600、属主不是 acp-remote，打包/清单构建时 os.Open 返回 EACCES。
+// 旧实现把这类错误 fail-open 静默跳过，manifest 与 tar 各自“跳过”后仍算
+// 一致，唤醒路径于是反复重建清单、换后端重试，最后只剩一个 420s 超时，
+// 日志里没有路径也没有原因。这里保留 fail-open 的**其它**读错误语义，但把
+// EACCES/EPERM 变成带绝对路径的显式错误：唤醒路径拿到后立即失败并上报
+// workspace_unreadable，不再把一个不可读的无关文件拖成静默长重试。
+type UnreadableFileError struct {
+	Path string
+	Err  error
+}
+
+func (e *UnreadableFileError) Error() string {
+	if e == nil {
+		return "archive: unreadable file"
+	}
+	return fmt.Sprintf("archive: 工作区文件不可读: %s: %v", e.Path, e.Err)
+}
+
+func (e *UnreadableFileError) Unwrap() error { return e.Err }
+
+// IsUnreadableFile 判断错误链里是否有 UnreadableFileError。
+func IsUnreadableFile(err error) bool {
+	var ue *UnreadableFileError
+	return errors.As(err, &ue)
+}
+
+// unreadablePerm 只把权限类错误升级为显式失败；EIO 等瞬时错误仍 fail-open，
+// 与 TarGz 的既有语义一致。
+func unreadablePerm(path string, err error) error {
+	if err != nil && errors.Is(err, os.ErrPermission) {
+		return &UnreadableFileError{Path: path, Err: err}
+	}
+	return nil
+}
 
 // WorkspaceManifestFile 是随工作区放在根目录的 manifest 文件名。
 // 计算摘要时永远排除该文件自身，避免“manifest 因包含自身而变化”的死循环。
@@ -86,6 +125,9 @@ func BuildWorkspaceManifest(dir string, opt Options) (*WorkspaceManifest, error)
 		}
 		sum, err := hashFileSHA256(p)
 		if err != nil {
+			if ue := unreadablePerm(p, err); ue != nil {
+				return ue
+			}
 			return nil
 		}
 		entries = append(entries, WorkspaceManifestEntry{

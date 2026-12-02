@@ -20,6 +20,17 @@ import (
 	"github.com/stickland1101/bridge/internal/sessionlog"
 )
 
+// ResumeState 是一条可跨进程恢复的执行端会话凭据。
+//
+// SessionID 是执行端 server/session.go 分配的会话 id，ResumeToken 是服务端
+// 在首个 Welcome 下发的令牌；LastSeen 是上次已交付的输出序号，跨进程重连
+// 时**不应**沿用（新进程要从 0 重放输出），保留字段仅供诊断。
+type ResumeState struct {
+	SessionID   string
+	ResumeToken string
+	LastSeen    uint64
+}
+
 // Config 配置一次会话转发。
 type Config struct {
 	// Dial 建立一条到执行端 /v1/session 的 WebSocket。Resume 为真时调用方
@@ -28,6 +39,16 @@ type Config struct {
 	// Resume 表示执行端声明支持可恢复会话（health.session_resume）。
 	// 为假时走旧式直通：不握手、不重连。
 	Resume bool
+
+	// ResumeFrom 是跨进程唤醒时从持久状态恢复的执行端会话凭据
+	//（HIB-WAKE-FIX）。非空时首帧 Hello 直接带 SessionID + ResumeToken，
+	// 让执行端把新 adapter 接回挂起前的会话（服务端 attach 时会 thaw）。
+	//
+	// 与「先建新会话、失败再试恢复」不同：凭据一旦给出就只走 attach，
+	// 服务端返回 unknown_session / bad_resume_token 时 Run 以
+	// resume_expired 结束，绝不会静默新建一个会话冒充满血恢复。
+	// 调用方负责把 SessionID/ResumeToken 持久化到进程外。
+	ResumeFrom *ResumeState
 
 	Input  *Input
 	Stdout io.Writer
@@ -444,6 +465,13 @@ func randHex(n int) string {
 func Run(ctx context.Context, cfg Config) Result {
 	p := &pump{cfg: cfg.withDefaults(), id: randHex(8), token: randHex(16)}
 	cfg = p.cfg
+	if rf := cfg.ResumeFrom; rf != nil && rf.SessionID != "" && rf.ResumeToken != "" {
+		// 跨进程唤醒：从持久状态恢复身份，首帧即按 attach 走。
+		// 必须同时有 id 与 token：只有 id 会被服务端当成 create/duplicate。
+		p.id, p.token = rf.SessionID, rf.ResumeToken
+		p.established = true
+		cfg.Logf("SESSION-RESUME-FROM id=%s last_seen=%d（持久凭据）", p.id, rf.LastSeen)
+	}
 	bo := session.NewBackoff(cfg.BaseDelay, cfg.MaxDelay, 2, time.Now().UnixNano())
 	fails, waited := 0, time.Duration(0)
 	startFails := 0 // 暂时性启动失败的独立预算（见 Config.StartRetryAttempts）
