@@ -360,11 +360,11 @@ type workspaceSyncClient interface {
 	Stat(ctx context.Context, p string) (client.StatResp, error)
 	GetFile(ctx context.Context, path string) ([]byte, error)
 	PutFile(ctx context.Context, remoteDir, name string, data []byte, mode int64) error
-	PushDirBuffered(ctx context.Context, localDir, remoteDir string, maxBytes int64) (int64, error)
+	PushDirStream(ctx context.Context, localDir, remoteDir string, maxBytes int64) (int64, error)
 	Exec(ctx context.Context, r client.ExecReq, onEvent func(client.Event)) (int, error)
 }
 
-// workspaceManifestMaxFileBytes 与 PushDirBuffered 的单文件上限一致，
+// workspaceManifestMaxFileBytes 与 PushDirStream 的单文件上限一致，
 // 保证 manifest 描述的就是实际会打包的文件集合。
 const workspaceManifestMaxFileBytes = 256 << 20
 
@@ -2584,7 +2584,7 @@ func (r *acpRunner) maybePushWorkspace(ctx context.Context, c workspaceSyncClien
 		sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-START local=%s remote=%s bytes=%d max=%d\n",
 			r.cfg.trace, r.cfg.localCwd, r.cfg.remoteCwd, sizeBytes, max)
-		_, szErr = c.PushDirBuffered(sctx, r.cfg.localCwd, r.cfg.remoteCwd, max)
+		_, szErr = c.PushDirStream(sctx, r.cfg.localCwd, r.cfg.remoteCwd, max)
 		cancel()
 		if szErr != nil {
 			szErr = fmt.Errorf("预同步 %s -> %s 失败: %w", r.cfg.localCwd, r.cfg.remoteCwd, szErr)

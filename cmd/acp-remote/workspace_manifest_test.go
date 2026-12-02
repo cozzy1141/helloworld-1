@@ -53,7 +53,7 @@ func (f *fakeWorkspaceClient) PutFile(_ context.Context, dir, name string, data 
 	return nil
 }
 
-func (f *fakeWorkspaceClient) PushDirBuffered(context.Context, string, string, int64) (int64, error) {
+func (f *fakeWorkspaceClient) PushDirStream(context.Context, string, string, int64) (int64, error) {
 	f.pushed++
 	return 123, nil
 }

@@ -629,7 +629,7 @@ func (r *acpRunner) forcePushWorkspace(ctx context.Context, c *client.Client) er
 	}
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	if _, err := c.PushDirBuffered(sctx, r.cfg.localCwd, r.cfg.remoteCwd, max); err != nil {
+	if _, err := c.PushDirStream(sctx, r.cfg.localCwd, r.cfg.remoteCwd, max); err != nil {
 		return err
 	}
 	if err := publishWorkspaceManifest(ctx, c, r.cfg.remoteCwd, local); err != nil {

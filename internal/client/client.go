@@ -702,12 +702,25 @@ func (c *Client) sessionWithQuery(ctx context.Context, cwd string, argv []string
 }
 
 // PutTar 上传 tar.gz 到 dest。
+//
+// body 长度未知时走 chunked（历史行为）。需要 Content-Length 的调用方（预同步
+// 推工作区）用 putTar 并显式给 size：relay/代理对 chunked 请求体支持不完整。
 func (c *Client) PutTar(ctx context.Context, dest string, r io.Reader) error {
+	return c.putTar(ctx, dest, r, -1, nil)
+}
+
+// putTar 是 PutTar 的实现。size>0 时显式置 Content-Length（不发 chunked）；
+// getBody 非 nil 时交给 net/http 用于重定向重放。
+func (c *Client) putTar(ctx context.Context, dest string, r io.Reader, size int64, getBody func() (io.ReadCloser, error)) error {
 	u := c.B.URL + "/v1/fs/put?dest=" + url.QueryEscape(dest)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, r)
 	if err != nil {
 		return fmt.Errorf("new put request: %w", err)
 	}
+	if size > 0 {
+		req.ContentLength = size
+	}
+	req.GetBody = getBody
 	req.Header.Set("Content-Type", "application/gzip")
 	if err := c.sign(req, ""); err != nil {
 		return err
@@ -815,16 +828,108 @@ func (c *Client) PushDir(ctx context.Context, localDir, remoteDir string) (int64
 // bytes.Reader 上传。这样 HTTP 请求带 Content-Length，不依赖分块传输；
 // 某些 relay/代理对 chunked 请求体支持不完整，会把 body 丢掉。
 // maxBytes<=0 表示不限制。
+//
+// Deprecated: 改用 PushDirStream。现在等价，只是不再"在内存里"缓冲，
+// 名字与签名保留以免打断已有调用方/测试替身。
 func (c *Client) PushDirBuffered(ctx context.Context, localDir, remoteDir string, maxBytes int64) (int64, error) {
-	var buf bytes.Buffer
-	if err := archive.TarGz(&buf, localDir, archive.Options{MaxFileSize: 256 << 20}); err != nil {
+	return c.PushDirStream(ctx, localDir, remoteDir, maxBytes)
+}
+
+// errPushTooLarge 表示 tar.gz 输出已超过 maxBytes。
+// 用它把"超限"从真实的打包/写盘错误里区分出来，好保持旧文案。
+var errPushTooLarge = errors.New("push: tar.gz exceeds size limit")
+
+// limitWriter 统计已写字节，超过 max 立即失败（max<=0 表示不限制）。
+// 超限要在压缩过程中就拦住：旧实现是整包压完才比大小，超大工作区照样
+// 会先在内存里长到整个压缩体积。
+type limitWriter struct {
+	w   io.Writer
+	n   int64
+	max int64
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	if l.max > 0 && l.n+int64(len(p)) > l.max {
+		return 0, errPushTooLarge
+	}
+	n, err := l.w.Write(p)
+	l.n += int64(n)
+	return n, err
+}
+
+// pushSpoolDir 返回推送暂存目录；空字符串表示 os.TempDir()。
+// tar.gz 只是上传前的中转，不需要跨重启保留，所以默认落在系统临时目录。
+func pushSpoolDir() string {
+	return strings.TrimSpace(os.Getenv("BRIDGE_SYNC_SPOOL_DIR"))
+}
+
+// PushDirStream 把本地目录流式打包上传：tar → gzip → 本地暂存文件 → 网络，
+// 整包再不进 bytes.Buffer。
+//
+// 为什么还落一次盘：/v1/fs/put 必须带准确的 Content-Length（relay/代理对
+// chunked 请求体支持不完整，会把 body 丢掉）。旧实现为此把整个 tar.gz 压进
+// 内存拿长度，那正是 HIBERNATE-P1 平台期的分配源：148MiB/2527 文件的工作区
+// 压成 31.4MiB，bytes.Buffer 翻倍扩容累计分配约 63MiB，推送结束后没有新分配
+// 触发 GC，旧缓冲驻留成 RSS 平台（实测 92–93MiB、~250s）。
+// “边压边写暂存文件”同样拿得到准确长度，而堆占用从“压缩后体积×2”降到 flate
+// 窗口量级（约 1MiB）；代价是一次本地盘写+读回，对 31MiB 级包可忽略。
+//
+// 协议与对端兼容性完全不变：仍是 POST /v1/fs/put?dest=… + Content-Type:
+// application/gzip，body 仍是 archive.TarGz 产出的同一份字节（同一 walk 顺序、
+// 同一 MaxFileSize=256MiB、同一 gzip 参数），因此解包结果与旧实现逐字节一致；
+// 变的只有“长度从哪来”（bytes.Buffer.Len → 暂存文件 Stat）。
+//
+// 失败语义：暂存文件在返回前一定删除，成功/失败都不留半成品；maxBytes>0 时
+// 压缩一旦超限立刻停手并显式报错，既不先占满内存，也不把半个包推上去。
+// 返回的 size 是暂存文件字节数（超限失败时是中止前已写字节数）。
+//
+// 进程退出安全（HIB-STREAM-PUSH-FIX）：CreateTemp 成功后立即 unlink 名字、只保留
+// 打开的 fd。此后目录里根本没有 `bridge-push-*.tar.gz` 这个目录项，进程无论以
+// 何种方式退出（正常返回、SIGTERM、SIGKILL、panic、OOM）都不会留下名字残留——
+// defer 是否执行已无关紧要。上传/回绕/Stat 都走这个 fd（unlink 不影响已打开的
+// fd，fstat/seek 语义照常），GetBody 用 io.NewSectionReader 基于该 fd 的 pread
+// 生成独立偏移的读取器，重定向重放与首次发送互不干扰。
+func (c *Client) PushDirStream(ctx context.Context, localDir, remoteDir string, maxBytes int64) (int64, error) {
+	spool, err := os.CreateTemp(pushSpoolDir(), "bridge-push-*.tar.gz")
+	if err != nil {
+		return 0, fmt.Errorf("创建推送暂存文件失败（可用 BRIDGE_SYNC_SPOOL_DIR 指定可写目录）: %w", err)
+	}
+	// 立即 unlink：目录项此刻就消失，进程任何退出方式都不会留名字残留。
+	// fd 仍有效（unlink 只摘目录项，不影响已打开的文件描述符里那份 inode）。
+	// 失败也继续（下面 defer 仍会兜底删），不因此让整次推送失败——最坏退回
+	// 旧语义（defer 清理），而不是在只有 Windows 式语义的平台上直接不可用。
+	path := spool.Name()
+	_ = os.Remove(path)
+	// 半成品清理：unlink 已把名字摘掉，这里再 os.Remove(path) 是幂等兜底
+	// （路径已不存在时返回 ENOENT，被忽略），并保证 fd 一定关闭、不泄漏。
+	// 顺序：先 Close（defer 后注册先执行），再 Remove（幂等，无副作用）。
+	defer os.Remove(path)
+	defer spool.Close()
+
+	lw := &limitWriter{w: spool, max: maxBytes}
+	if err := archive.TarGz(lw, localDir, archive.Options{MaxFileSize: 256 << 20}); err != nil {
+		if errors.Is(err, errPushTooLarge) {
+			return lw.n, fmt.Errorf("目录压缩后超过上限 %d bytes（写到 %d bytes 时中止）", maxBytes, lw.n)
+		}
 		return 0, fmt.Errorf("archive %s: %w", localDir, err)
 	}
-	size := int64(buf.Len())
-	if maxBytes > 0 && size > maxBytes {
-		return size, fmt.Errorf("目录压缩后 %d bytes 超过上限 %d bytes", size, maxBytes)
+	st, err := spool.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("stat 推送暂存文件: %w", err)
 	}
-	return size, c.PutTar(ctx, remoteDir, bytes.NewReader(buf.Bytes()))
+	size := st.Size()
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		return size, fmt.Errorf("回绕推送暂存文件: %w", err)
+	}
+	// GetBody 供重定向重放：返回基于同一 fd 的 SectionReader（pread，独立偏移，
+	// 不与主 fd 的读游标打架），无需重新 open 已 unlink 的路径。
+	// 注意：body 包成 io.NopCloser(spool)，不让 transport 在首发送完后关闭
+	// 这个 fd——否则 307 重定向时 GetBody 会读一个已关闭的文件。fd 由本函数的
+	// defer spool.Close() 统一关闭。
+	getBody := func() (io.ReadCloser, error) {
+		return io.NopCloser(io.NewSectionReader(spool, 0, size)), nil
+	}
+	return size, c.putTar(ctx, remoteDir, io.NopCloser(spool), size, getBody)
 }
 
 // PullDir 从远端拉取目录并解压到本地；返回文件数。

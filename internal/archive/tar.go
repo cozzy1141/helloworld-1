@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // SkipDirs 是打包时跳过的目录名。
@@ -56,6 +57,25 @@ func TarGz(w io.Writer, dir string, opt Options) error {
 	}
 	return err
 }
+
+// copyBufPool 复用打包时的拷贝缓冲。
+//
+// tar.Writer 实现了 io.ReaderFrom，所以 io.Copy(tw, f) 会走 tw.ReadFrom →
+// 内部再 io.Copy，于是**每个文件**都新分配一块 32KiB：2527 文件的真实工作区
+// 每推一次就白造 ~80MiB 垃圾（HIBERNATE-P1 分配榜第二名 io.copyBuffer）。
+// 这些缓冲活得很短、不构成内存平台，但会把 GC 目标抬高、把预同步窗口里的
+// GC 次数推上去。用池复用后块大小仍是 32KiB，写进 tar 的字节流逐块不变。
+var copyBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 32<<10)
+	return &b
+}}
+
+// writerOnly / readerOnly 收窄接口：屏蔽 tar.Writer.ReadFrom 与 os.File.WriteTo，
+// 否则 io.CopyBuffer 仍会走那两个快路径自己再分配缓冲（那就白用池子了）。
+// 写入语义与 tw.Write 完全一致（tar.Writer.Write 直接转发给当前条目）。
+type writerOnly struct{ io.Writer }
+
+type readerOnly struct{ io.Reader }
 
 func walk(tw *tar.Writer, dir string, opt Options) error {
 	// 打包根目录的 .gitignore（若存在）与 SkipDirs 合并；
@@ -119,7 +139,9 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 			f.Close()
 			return err
 		}
-		_, werr := io.Copy(tw, f)
+		bufp := copyBufPool.Get().(*[]byte)
+		_, werr := io.CopyBuffer(writerOnly{tw}, readerOnly{f}, *bufp)
+		copyBufPool.Put(bufp)
 		cerr := f.Close()
 		if werr != nil {
 			return werr
