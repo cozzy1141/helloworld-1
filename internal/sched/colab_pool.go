@@ -162,12 +162,70 @@ func (s *ColabRuntimeState) ReleaseInflight(backend string) error {
 		})
 }
 
+// RenewInflight 续期某后端的一笔在途预留：条数不变，只把到期时间往后推。
+//
+// 为什么需要（ROOTFIX-L3FIX5）：预留的 TTL（60s）是按「一次 Initialize」
+// 估的，但一次派发在绑定前还要下工件、推工作区、传 env 文件，实测可以远超
+// 60s。TTL 一过，别的派发就看不到这笔在途数——burst 又全挤回同一台（L5R3
+// 的 5 个探针全落 colab-e 就是这么来的）。
+//
+// 实现上不引入预留 ID：同租约的多笔预留互相等价，续期 = 追加一条
+// now+ttl、丢掉最早到期的那条，净条数不变（不会越续越多），也不会把别人
+// 的预留提前作废。
+//
+// 返回 false 表示该租约上已经没有这笔预留（过期被清理/已被交还），调用方
+// 应重新记账（ReserveInflight）而不是凭空续期。
+func (s *ColabRuntimeState) RenewInflight(backend string, ttl time.Duration, now time.Time) (bool, error) {
+	p := s.inflightPath()
+	if p == "" || backend == "" {
+		return false, nil
+	}
+	if ttl <= 0 {
+		ttl = InflightTTL
+	}
+	renewed := false
+	err := updateJSON(p, &inflightFile{Version: 1, Reservations: map[string]inflightEntry{}},
+		func(v any) error {
+			f := v.(*inflightFile)
+			if f.Reservations == nil {
+				f.Reservations = map[string]inflightEntry{}
+			}
+			for name, e := range f.Reservations {
+				e.Expires = pruneExpired(e.Expires, now.Unix())
+				if len(e.Expires) == 0 {
+					delete(f.Reservations, name)
+				} else {
+					f.Reservations[name] = e
+				}
+			}
+			e, ok := f.Reservations[backend]
+			if !ok || len(e.Expires) == 0 {
+				return errNoWrite
+			}
+			// 条数不变：丢最早到期的一条，追加本次续期的那条。
+			e.Expires = append(e.Expires[1:], now.Add(ttl).Unix())
+			f.Reservations[backend] = e
+			renewed = true
+			return nil
+		})
+	return renewed, err
+}
+
 // ReleaseColabInflight 是 Manager 上的便捷方法（供调用方在绑定结束后清预留）。
 func (m *Manager) ReleaseColabInflight(backend string) {
 	if m == nil || m.Colab == nil || backend == "" {
 		return
 	}
 	_ = m.Colab.ReleaseInflight(backend)
+}
+
+// RenewColabInflight 是 Manager 上的续期便捷方法（见 RenewInflight）。
+func (m *Manager) RenewColabInflight(backend string, now time.Time) bool {
+	if m == nil || m.Colab == nil || backend == "" {
+		return false
+	}
+	ok, err := m.Colab.RenewInflight(backend, InflightTTL, now)
+	return err == nil && ok
 }
 
 // —— 多租约准入 ——
@@ -189,6 +247,8 @@ func (s *ColabRuntimeState) LiveLeasesForPool(now time.Time) []ColabLease {
 		}
 		out = append(out, l)
 	}
+	// 决策要可复现：同分租约按名字定序（调用方不再依赖 map 迭代顺序）。
+	sort.Slice(out, func(i, j int) bool { return out[i].Backend < out[j].Backend })
 	return out
 }
 
@@ -232,14 +292,125 @@ func (m *Manager) ColabAdmissionForPoolReserved(cands []Candidate, now time.Time
 	if m.Colab != nil {
 		inflight = m.Colab.InflightCounts(now)
 	}
-	type scored struct {
-		adm   ColabAdmission
-		cand  Candidate
-		score float64
+	res := m.poolDecide(cands, inflight, now, sessionSlots)
+	if len(res.admitted) == 0 {
+		return res.rejection(len(cands)), ""
 	}
-	var admitted []scored
-	var rejects []string
-	rejectCode := ""
+	best := res.admitted[0]
+	reserved := ""
+	if m.Colab != nil {
+		// 尽力而为：写失败也不阻塞准入（防聚集降级为无预留）。只有真写进去
+		// 的那一笔才算“持有”，交还时不会误扣别人的预留。
+		if err := m.Colab.ReserveInflight(best.cand.Name, InflightTTL, now); err == nil {
+			reserved = best.cand.Name
+		}
+	}
+	adm := best.adm
+	adm.Reason = poolBestReason(adm.Reason, len(res.admitted), best.score)
+	return adm, reserved
+}
+
+// ColabAdmissionForPoolClaim 是对并发 burst 真正安全的准入：读在途、打分、
+// 记预留三步在同一把文件锁里完成（ROOTFIX-L3FIX5）。
+//
+// 为什么必须原子：ColabAdmissionForPoolReserved 是「先读 InflightCounts、
+// 再决策、最后写 ReserveInflight」三步。N 个一次性进程（codeg 一次批量派
+// N 条会话就是 N 个 acp-remote）同时进来时，每个都读到 0 在途，于是每个
+// 都算出同一台最优——预留只对“串行”派发生效。L5R3 的 5 个探针全落 colab-e
+// （DIST {"colab-e":5}）就是这种 herd：所有进程都在同一瞬间看见空闲池。
+//
+// 这里把决策放进 updateJSON 的临界区（flock + 原子重命名）：并发派发被
+// 文件锁串行化，后到的一定能看到前面刚记下的在途数，打分因此递减，N 条
+// 会话自然摊到多台租约上。
+//
+// 与 ColabAdmissionForPoolReserved 的契约一致：返回的 inflight 句柄必须由
+// 调用方在绑定结束时交还（ReleaseColabInflight），写失败时句柄为空。
+func (m *Manager) ColabAdmissionForPoolClaim(cands []Candidate, now time.Time, sessionSlots bool) (ColabAdmission, string) {
+	if m == nil || m.Colab == nil {
+		return m.ColabAdmissionForPoolReserved(cands, now, sessionSlots)
+	}
+	p := m.Colab.inflightPath()
+	if p == "" {
+		// 租约状态未启用（无租约文件）：预留本来就关闭了，退回非原子路径。
+		return m.ColabAdmissionForPoolReserved(cands, now, sessionSlots)
+	}
+	if len(cands) == 0 {
+		return ColabAdmission{Admitted: false, Reason: "colab pool: no lease candidates", Code: WaitReasonLeaseUnknown}, ""
+	}
+	var adm ColabAdmission
+	reserved := ""
+	err := updateJSON(p, &inflightFile{Version: 1, Reservations: map[string]inflightEntry{}},
+		func(v any) error {
+			f := v.(*inflightFile)
+			if f.Reservations == nil {
+				f.Reservations = map[string]inflightEntry{}
+			}
+			// 顺手清过期条目，让「看见的在途」与真实持有对齐。
+			for name, e := range f.Reservations {
+				e.Expires = pruneExpired(e.Expires, now.Unix())
+				if len(e.Expires) == 0 {
+					delete(f.Reservations, name)
+				} else {
+					f.Reservations[name] = e
+				}
+			}
+			counts := make(map[string]int, len(f.Reservations))
+			for name, e := range f.Reservations {
+				counts[name] = len(e.Expires)
+			}
+			res := m.poolDecide(cands, counts, now, sessionSlots)
+			if len(res.admitted) == 0 {
+				adm = res.rejection(len(cands))
+				// 拒绝不记账（没有中标租约，也就没有要交还的东西）。
+				return errNoWrite
+			}
+			best := res.admitted[0]
+			e := f.Reservations[best.cand.Name]
+			e.Expires = append(e.Expires, now.Add(InflightTTL).Unix())
+			f.Reservations[best.cand.Name] = e
+			adm = best.adm
+			adm.Reason = poolBestReason(adm.Reason, len(res.admitted), best.score)
+			reserved = best.cand.Name
+			return nil
+		})
+	if err != nil {
+		// 文件锁/IO 失败：退回非原子决策（防聚集降级），不阻塞派发。
+		return m.ColabAdmissionForPoolReserved(cands, now, sessionSlots)
+	}
+	return adm, reserved
+}
+
+// poolScored 是一台通过准入的候选租约及其得分。
+type poolScored struct {
+	adm   ColabAdmission
+	cand  Candidate
+	score float64
+}
+
+// poolOutcome 是一次池决策的结果（通过者已排序，或全部被拒的明细）。
+type poolOutcome struct {
+	admitted   []poolScored
+	rejects    []string
+	rejectCode string
+}
+
+// rejection 把全部被拒的明细拼成一条准入结论。
+func (o poolOutcome) rejection(n int) ColabAdmission {
+	code := o.rejectCode
+	if code == "" {
+		code = WaitReasonLeaseUnknown
+	}
+	return ColabAdmission{
+		Admitted: false,
+		Reason:   fmt.Sprintf("colab pool: all %d leases rejected: %s", n, strings.Join(o.rejects, "; ")),
+		Code:     code,
+	}
+}
+
+// poolDecide 对候选逐台准入并按分数降序排序。纯函数：不发网络请求、不写文件，
+// 在途数由调用方传入（非原子路径与原子 claim 共用同一份打分逻辑）。
+func (m *Manager) poolDecide(cands []Candidate, inflight map[string]int, now time.Time, sessionSlots bool) poolOutcome {
+	var out poolOutcome
 	for _, c := range cands {
 		n := 0
 		if inflight != nil {
@@ -251,53 +422,38 @@ func (m *Manager) ColabAdmissionForPoolReserved(cands []Candidate, now time.Time
 		adj.Sessions = c.Sessions + int64(n)
 		adm := m.colabAdmission(adj, now, sessionSlots)
 		if !adm.Admitted {
-			rejects = append(rejects, fmt.Sprintf("%s: %s", c.Name, adm.Reason))
-			if rejectCode == "" && adm.Code != "" {
-				rejectCode = adm.Code
+			out.rejects = append(out.rejects, fmt.Sprintf("%s: %s", c.Name, adm.Reason))
+			if out.rejectCode == "" && adm.Code != "" {
+				out.rejectCode = adm.Code
 			}
 			continue
 		}
-		admitted = append(admitted, scored{adm: adm, cand: c, score: poolScore(c, n)})
+		out.admitted = append(out.admitted, poolScored{adm: adm, cand: c, score: poolScore(c, n)})
 	}
-	if len(admitted) == 0 {
-		code := rejectCode
-		if code == "" {
-			code = WaitReasonLeaseUnknown
+	sort.SliceStable(out.admitted, func(i, j int) bool {
+		if out.admitted[i].score != out.admitted[j].score {
+			return out.admitted[i].score > out.admitted[j].score
 		}
-		// 拒绝路径不记预留：没有中标租约，也就没有要交还的东西。
-		return ColabAdmission{
-			Admitted: false,
-			Reason:   fmt.Sprintf("colab pool: all %d leases rejected: %s", len(cands), strings.Join(rejects, "; ")),
-			Code:     code,
-		}, ""
-	}
-	sort.SliceStable(admitted, func(i, j int) bool {
-		if admitted[i].score != admitted[j].score {
-			return admitted[i].score > admitted[j].score
+		if out.admitted[i].adm.RemainingS != out.admitted[j].adm.RemainingS {
+			return out.admitted[i].adm.RemainingS > out.admitted[j].adm.RemainingS
 		}
-		if admitted[i].adm.RemainingS != admitted[j].adm.RemainingS {
-			return admitted[i].adm.RemainingS > admitted[j].adm.RemainingS
-		}
-		return admitted[i].cand.Name < admitted[j].cand.Name
+		return out.admitted[i].cand.Name < out.admitted[j].cand.Name
 	})
-	best := admitted[0]
-	reserved := ""
-	if m.Colab != nil {
-		// 尽力而为：写失败也不阻塞准入（防聚集降级为无预留）。只有真写进去
-		// 的那一笔才算“持有”，交还时不会误扣别人的预留。
-		if err := m.Colab.ReserveInflight(best.cand.Name, InflightTTL, now); err == nil {
-			reserved = best.cand.Name
-		}
-	}
-	best.adm.Reason = fmt.Sprintf("%s（pool 最优：%d 台通过，score=%.2f）",
-		best.adm.Reason, len(admitted), best.score)
-	return best.adm, reserved
+	return out
+}
+
+// poolBestReason 给中标结论补上池视图（台数、得分），便于日志排障。
+func poolBestReason(reason string, n int, score float64) string {
+	return fmt.Sprintf("%s（pool 最优：%d 台通过，score=%.2f）", reason, n, score)
 }
 
 // poolScore 按 free_sessions/(1+load_per_cpu) 打分：空闲越多、负载越低，
-// 分越高。没有会话容量信号（MaxSessions/FreeSessions 均为 0）时退回只按
-// 负载排（1/(1+load_per_cpu)）。inflight 是该租约的在途预留数，从 free
-// 里扣掉。
+// 分越高。inflight 是该租约的在途预留数，从 free 里扣掉。
+//
+// 没有会话容量信号（MaxSessions/FreeSessions 均为 0）时不能直接按负载排：
+// 那样在途预留就完全不参与决策，一批同时到达的派发会全落负载最低的那台
+// （L5R3 的 DIST {"colab-e":5}）。这里把在途数乘进分母，保底让「刚被占的
+// 租约」分数下降，burst 因此能摊开。
 func poolScore(c Candidate, inflight int) float64 {
 	var free int64 = -1
 	if c.MaxSessions > 0 {
@@ -310,7 +466,9 @@ func poolScore(c Candidate, inflight int) float64 {
 		loadPerCPU = c.Load1 / float64(c.CPU)
 	}
 	if free < 0 {
-		return 1.0 / (1.0 + loadPerCPU)
+		// 无容量信号：仍把在途数乘进分母，让 burst 里后到的派发避开刚被
+		// 占的租约（否则预留对打分完全不起作用）。
+		return 1.0 / ((1.0 + loadPerCPU) * (1.0 + float64(inflight)))
 	}
 	return float64(free) / (1.0 + loadPerCPU)
 }
