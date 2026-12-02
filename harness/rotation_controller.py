@@ -45,6 +45,7 @@ import json
 import math
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -138,6 +139,22 @@ AUTO_PORT_START = 19002
 AUTO_BACKEND_PREFIX = "colab-"
 #: 自动映射文件的 schema 版本。
 MAPPING_VERSION = 1
+#: TCP 端口上限（分配器试到这里还没空就报错，不能无限往上试）。
+MAX_PORT = 65535
+#: rotation.json 顶层 ``reserved_ports`` 的默认值：空集。
+#:
+#: 正常情况靠宿主试绑探测兜底（见 ``probe_port_bindable``）；这个显式保留集
+#: 只用于“端口现在是空的，但永远别分配给它”的场景——例如宿主 nginx stream
+#: 的 Xray 入站（2026-12-02 的 19010 事故），或留给运维手工起的服务。
+DEFAULT_RESERVED_PORTS: tuple[int, ...] = ()
+#: 端口对账的固定复查间隔（秒）。启动首 tick、以及映射文件被改动时立即跑，
+#: 不等这个间隔：文件变化说明分配结果变了，必须马上复核。
+PORT_RECONCILE_INTERVAL_S = 300.0
+#: relay-status.json 的新鲜度上限（秒）。relay 每 5s 刷一次；超过这个年龄
+#: 就当“不可确认”——只告警、绝不据此自动改派端口。
+RELAY_STATUS_MAX_AGE_S = 180.0
+#: relay 状态文件路径覆盖（与 bridge 的 ``BRIDGE_RELAY_STATUS`` 同名同义）。
+RELAY_STATUS_ENV = "BRIDGE_RELAY_STATUS"
 
 #: bring-up 失败退避：第 n 次连续失败等 BACKOFF_SCHEDULE_S[n-1] 秒再试。
 BACKOFF_SCHEDULE_S: tuple[float, ...] = (60.0, 120.0, 240.0, 480.0, 900.0)
@@ -196,6 +213,10 @@ ALERT_REPEAT_LIMITED_KINDS = frozenset(
         "min_serving_unmet",
         "lease_unreachable",
         "primary_port_migration_unverified",
+        # 端口对账：手动映射冲突 / relay-status 不可确认会每轮对账重复报，
+        # 必须限频；自动改派只在真的发生变化时记一次，不必限频。
+        "port_conflict_manual",
+        "port_conflict_unverified",
     }
 )
 #: rotation.json 的 action_history 环形缓冲长度：last_plan 只活一个 tick，
@@ -255,6 +276,25 @@ def default_executor_events_path() -> Path:
     if env:
         return Path(env).expanduser()
     return config.state_dir().parent / "bridge" / EXECUTOR_EVENTS_FILENAME
+
+
+def default_relay_status_path() -> Path:
+    """bridge relay 的状态文件：每个后端端口是否真的在监听、失败原因。
+
+    relay 每 5s 刷一次 ``$XDG_STATE_HOME/bridge/relay-status.json``（默认
+    ``~/.local/state/bridge/relay-status.json``，可用 ``BRIDGE_RELAY_STATUS``
+    覆盖）。端口对账靠它区分两种“试绑失败”：
+
+    * relay **自己**在该端口监听 → 正常（relay-status 里 listen=true），别改派；
+    * 端口被外部进程占着（listen=false，error=address already in use）→ 必须改派。
+
+    文件缺失/损坏/过期时不能猜：只告警不改派（见
+    ``reconcile_mapping_ports`` 的 unverified 分支）。
+    """
+    env = os.environ.get(RELAY_STATUS_ENV)
+    if env:
+        return Path(env).expanduser()
+    return config.state_dir().parent / "bridge" / "relay-status.json"
 
 
 def _parse_event_time(value: Any) -> float | None:
@@ -348,6 +388,101 @@ def make_reachability_provider(
         return probe_backend_reachable(host, port, timeout_s)
 
     return _probe
+
+
+def probe_port_bindable(port: int, host: str = PROXY_HOST) -> bool:
+    """宿主上能否绑定 ``host:port``（绑定后立即释放）。True = 空闲可用。
+
+    colab-lab 容器是 host 网络，relay 绑 ``127.0.0.1:<port>``；在同一个地址上
+    试绑就能判断候选端口是否已被别的进程（nginx stream 的 Xray 入站、上一个
+    relay、手工服务）占着。
+
+    **故意不设 ``SO_REUSEADDR``**：Linux 上两个都设了 SO_REUSEADDR 的 socket
+    可以同时 bind 同一个 ``addr:port``（实测连 listen 都能过），那样探测会把
+    “已被占用的端口”误判成空闲——relay 绑上去后流量被撕成两半，比直接拒绝更
+    糟。代价是 TIME_WAIT 残留会被当成占用（最多几十秒），分配器跳过它换下一
+    个即可，宁可保守。
+
+    只 bind 不 listen、不发包：对目标进程零干扰。
+    """
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= MAX_PORT:
+        return False
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:  # pragma: no cover — close 失败不影响结论
+            pass
+
+
+def _addr_port(addr: Any) -> int | None:
+    """从 ``127.0.0.1:19012`` / ``:19012`` 里取端口；解析不出来返回 None。"""
+    if not isinstance(addr, str):
+        return None
+    tail = addr.rsplit(":", 1)[-1].strip()
+    if not tail.isdigit():
+        return None
+    port = int(tail)
+    return port if 1 <= port <= MAX_PORT else None
+
+
+def read_relay_backend_states(
+    path: str | Path | None = None,
+    *,
+    now: float,
+    max_age_s: float = RELAY_STATUS_MAX_AGE_S,
+) -> dict[str, dict[str, Any]] | None:
+    """读 relay-status.json，返回 ``backend → {name,addr,listen,error,failed_at}``。
+
+    **None 表示“不可确认”**（文件缺失/损坏/过期）：调用方只能告警，不能据此
+    改派端口——把正在正常监听的 relay 判成冲突、反复改派，比暂时不改派危险
+    得多。
+
+    同一个 backend 可能出现在多个 group 里（不同 register 端口）；只要其中
+    任意一条在监听就算在监听（合并时 listen=True 优先）。
+    """
+    doc = _read_json(path or default_relay_status_path())
+    if doc is None:
+        return None
+    updated = doc.get("updated")
+    if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+        return None
+    age = float(now) - float(updated)
+    if age > max(0.0, float(max_age_s)) or age < -EXECUTOR_EVENTS_MAX_AGE_S:
+        return None
+    groups = doc.get("groups")
+    if not isinstance(groups, list):
+        return None
+    states: dict[str, dict[str, Any]] = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        raw = group.get("backend_states")
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            entry = {
+                "name": name,
+                "addr": str(item.get("addr") or ""),
+                "listen": bool(item.get("listen")),
+                "error": str(item.get("error") or ""),
+                "failed_at": item.get("failed_at"),
+            }
+            prev = states.get(name)
+            if prev is not None and prev["listen"] and not entry["listen"]:
+                continue
+            states[name] = entry
+    return states
 
 
 def _atomic_write_json(path: str | Path, doc: dict[str, Any]) -> None:
@@ -482,6 +617,23 @@ def _parse_pool(raw: Any, warnings: list[str]) -> rot.PoolConfig:
     )
 
 
+def _parse_reserved_ports(raw: Any, warnings: list[str]) -> tuple[int, ...]:
+    """解析 rotation.json 顶层的 ``reserved_ports``（非法项丢弃并告警）。"""
+    if raw is None:
+        return DEFAULT_RESERVED_PORTS
+    if not isinstance(raw, (list, tuple)):
+        warnings.append(f"rotation.json 的 reserved_ports 不是列表（{raw!r}），忽略")
+        return DEFAULT_RESERVED_PORTS
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= MAX_PORT:
+            warnings.append(f"reserved_ports 里的 {item!r} 不是合法端口号，忽略")
+            continue
+        if item not in out:
+            out.append(int(item))
+    return tuple(sorted(out))
+
+
 def load_rotation_config(
     path: str | Path | None = None,
     *,
@@ -557,6 +709,7 @@ def load_rotation_config(
             or rot.DEFAULT_BUDGET_SAFETY_FACTOR
         ),
         pool=_parse_pool(doc.get("pool"), warnings),
+        reserved_ports=_parse_reserved_ports(doc.get("reserved_ports"), warnings),
     )
     mapping = load_account_mapping(mapping_path)
     for slug, entry in mapping["accounts"].items():
@@ -647,24 +800,53 @@ def _next_free_backend(used: set[str]) -> str:
     raise RuntimeError("没有空闲的 relay backend 名")  # pragma: no cover
 
 
-def _next_free_port(used: set[int], *, start: int = AUTO_PORT_START) -> int:
-    port = int(start)
-    while port in used:
-        port += 1
-    return port
+def _next_free_port(
+    used: set[int],
+    *,
+    start: int = AUTO_PORT_START,
+    reserved_ports: Iterable[int] = (),
+    port_probe: Callable[[int], bool] | None = None,
+) -> int:
+    """从 ``start`` 起找第一个未占用、未预留、且**宿主上真的能绑**的端口。
+
+    ``used`` 只覆盖“我们自己记着的”端口；宿主上还可能有别人的监听（nginx
+    stream 的 Xray 入站、手工起的服务）。ROOTFIX-PORTFIX 的根因就是只看
+    ``used``：给 colab-h 分了 19010，而 19010 被 Xray 占着 → relay 绑不上 →
+    每 30s 重试失败 → 永久 503。所以分配时用 ``port_probe`` 试绑，被占就跳。
+    """
+    reserved = {int(p) for p in reserved_ports}
+    port = max(1, int(start))
+    while port <= MAX_PORT:
+        if port in used or port in reserved:
+            port += 1
+            continue
+        if port_probe is not None and not port_probe(port):
+            logger.info("rotation port occupied, skipping port=%s", port)
+            port += 1
+            continue
+        return port
+    raise RuntimeError(f"从 {start} 起没有空闲端口（试到 {MAX_PORT}）")
 
 
-def allocate_slot(used_backends: Iterable[str], used_ports: Iterable[int]) -> tuple[str, int]:
+def allocate_slot(
+    used_backends: Iterable[str],
+    used_ports: Iterable[int],
+    *,
+    reserved_ports: Iterable[int] = (),
+    port_probe: Callable[[int], bool] | None = None,
+) -> tuple[str, int]:
     """分配一个未被占用的 (backend, port)。
 
-    backend 用 ``colab-<字母>``（跳过已占用的），端口从 19002 起找第一个空闲。
-    已分配的映射永不回收（``used_*`` 包含所有历史映射），所以 backend 名和
-    端口都稳定：同一账号重启后仍是同一对。
+    backend 用 ``colab-<字母>``（跳过已占用的），端口从 19002 起找第一个空闲、
+    未预留、且宿主上试绑成功的。已分配的映射永不回收（``used_*`` 包含所有历史
+    映射），所以 backend 名和端口都稳定：同一账号重启后仍是同一对。
     """
     backends = set(used_backends)
     ports = set(used_ports)
     backend = _next_free_backend(backends)
-    port = _next_free_port(ports)
+    port = _next_free_port(
+        ports, reserved_ports=reserved_ports, port_probe=port_probe
+    )
     return backend, port
 
 
@@ -697,12 +879,24 @@ def _normalize_mapping_doc(doc: Any) -> dict[str, Any]:
                 or not 1 <= port <= 65535
             ):
                 continue
-            out["accounts"][slug] = {
+            item = {
                 "backend": backend,
                 "port": int(port),
                 "source": str(entry.get("source") or "auto"),
                 "assigned_at": float(entry.get("assigned_at") or 0.0),
             }
+            # 端口改派的审计字段（ROOTFIX-PORTFIX）：重载映射后还要能在文件/状态
+            # 里看到“从哪个端口、因为什么改过来的”。
+            reassigned_from = entry.get("reassigned_from")
+            if (
+                isinstance(reassigned_from, int)
+                and not isinstance(reassigned_from, bool)
+                and 1 <= reassigned_from <= MAX_PORT
+            ):
+                item["reassigned_from"] = int(reassigned_from)
+                item["reassigned_at"] = float(entry.get("reassigned_at") or 0.0)
+                item["reassigned_reason"] = str(entry.get("reassigned_reason") or "")
+            out["accounts"][slug] = item
     raw_migrations = doc.get("migrations")
     if isinstance(raw_migrations, dict):
         for slug, entry in raw_migrations.items():
@@ -735,12 +929,179 @@ def load_account_mapping(path: str | Path | None = None) -> dict[str, Any]:
     return _normalize_mapping_doc(_read_json(path or default_account_map_path()))
 
 
+def _port_unusable(
+    port: int,
+    *,
+    reserved_ports: Iterable[int] = (),
+    port_probe: Callable[[int], bool] | None = None,
+) -> str:
+    """端口不可用的原因：``"reserved"`` / ``"occupied"`` / ``""``（可用）。"""
+    if int(port) in {int(p) for p in reserved_ports}:
+        return "reserved"
+    if port_probe is not None and not port_probe(int(port)):
+        return "occupied"
+    return ""
+
+
+def _relay_listens_on(states: dict[str, Any] | None, backend: str, port: int) -> bool:
+    """relay-status 是否表明 ``backend`` 正在 ``port`` 上监听（这就不算冲突）。"""
+    if not states:
+        return False
+    entry = states.get(backend)
+    if not isinstance(entry, dict) or not entry.get("listen"):
+        return False
+    addr_port = _addr_port(entry.get("addr"))
+    return addr_port is None or addr_port == int(port)
+
+
+def reconcile_mapping_ports(
+    accounts: dict[str, "AccountConfig"],
+    mapping: dict[str, Any],
+    *,
+    reserved_ports: Iterable[int] = (),
+    manual_slugs: Iterable[str] = (),
+    port_probe: Callable[[int], bool] | None = None,
+    relay_states: dict[str, dict[str, Any]] | None = None,
+    now: float = 0.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """复核已持久化的自动映射端口，返回 ``(changes, warnings)``。
+
+    判定（ROOTFIX-PORTFIX 根因：分配时没探测宿主占用）：
+
+    * 预留端口（``reserved_ports``）→ 自动映射必须改派，手动映射只告警；
+    * 试绑失败 + relay-status 表明 relay 没在该端口监听 → 被外部进程占用，
+      自动映射改派，手动映射只告警；
+    * 试绑失败 + relay-status 不可确认（None）→ **不改派**，只告警
+      （``port_conflict_unverified``）：误判会让正在服务的后端换端口，代价
+      比“暂时不改派”高得多；
+    * relay 正在该端口监听 → 正常，不动。
+
+    ``manual_slugs`` / ``source="manual"`` 的映射是用户意图，永不自动改派
+    （只告警，由运维改 rotation.json）。
+
+    改派会同时更新 ``accounts``（同一 tick 的 plan 立刻用新端口）和
+    ``mapping["accounts"][slug"]``（调用方负责持久化），并记录
+    ``reassigned_from/at/reason`` 便于复盘。
+    """
+    changes: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    reserved = {int(p) for p in reserved_ports}
+    manual = {str(s) for s in manual_slugs}
+    used_ports = {int(ac.port) for ac in accounts.values()} | {GENERIC_PORT}
+    for slug, entry in mapping.get("accounts", {}).items():
+        if slug not in accounts and isinstance(entry, dict):
+            try:
+                used_ports.add(int(entry.get("port")))
+            except (TypeError, ValueError):
+                continue
+    for migration in mapping.get("migrations", {}).values():
+        if isinstance(migration, dict):
+            try:
+                used_ports.add(int(migration.get("to_port")))
+            except (TypeError, ValueError):
+                continue
+
+    # 手写账号（DEFAULT_BACKENDS / rotation.json）通常**不在**映射文件里，
+    # 它们的端口冲突同样要报（只告警不改派），所以遍历两侧的并集。
+    for slug in sorted(set(mapping.get("accounts", {})) | set(accounts)):
+        if slug not in accounts:
+            continue
+        raw_entry = mapping.get("accounts", {}).get(slug)
+        entry = raw_entry if isinstance(raw_entry, dict) else {}
+        backend = str(entry.get("backend") or accounts[slug].backend)
+        try:
+            port = int(entry["port"] if entry else accounts[slug].port)
+        except (KeyError, TypeError, ValueError):
+            continue
+        reason = _port_unusable(
+            port, reserved_ports=reserved, port_probe=port_probe
+        )
+        if not reason:
+            continue
+        if reason == "occupied" and _relay_listens_on(relay_states, backend, port):
+            continue
+        # 没有映射条目 = 纯手写配置 → 手动映射。
+        is_manual = (
+            not entry or slug in manual or str(entry.get("source") or "") == "manual"
+        )
+        if is_manual:
+            warnings.append(
+                {
+                    "kind": "port_conflict_manual",
+                    "account": slug,
+                    "backend": backend,
+                    "port": port,
+                    "reason": reason,
+                    "message": (
+                        f"手动映射账号 {slug}（{backend}）的端口 {port} "
+                        f"不可用（{reason}），按用户意图保留，请改 rotation.json"
+                    ),
+                }
+            )
+            continue
+        if reason == "occupied" and relay_states is None:
+            warnings.append(
+                {
+                    "kind": "port_conflict_unverified",
+                    "account": slug,
+                    "backend": backend,
+                    "port": port,
+                    "reason": reason,
+                    "message": (
+                        f"账号 {slug}（{backend}）的端口 {port} 试绑失败，但 "
+                        "relay-status 不可确认，暂不改派"
+                    ),
+                }
+            )
+            continue
+        try:
+            new_port = _next_free_port(
+                used_ports, reserved_ports=reserved, port_probe=port_probe
+            )
+        except RuntimeError as exc:
+            warnings.append(
+                {
+                    "kind": "port_reconcile_failed",
+                    "account": slug,
+                    "backend": backend,
+                    "port": port,
+                    "reason": reason,
+                    "message": f"账号 {slug}（{backend}）端口 {port} 需要改派，但没找到空闲端口：{exc}",
+                }
+            )
+            continue
+        entry["port"] = int(new_port)
+        entry["reassigned_from"] = int(port)
+        entry["reassigned_at"] = float(now)
+        entry["reassigned_reason"] = reason
+        accounts[slug] = AccountConfig(
+            backend=accounts[slug].backend,
+            port=int(new_port),
+            budget=accounts[slug].budget,
+            budget_starts_explicit=accounts[slug].budget_starts_explicit,
+        )
+        used_ports.add(int(new_port))
+        changes.append(
+            {
+                "account": slug,
+                "backend": backend,
+                "from_port": int(port),
+                "to_port": int(new_port),
+                "reason": reason,
+                "at": float(now),
+            }
+        )
+    return changes, warnings
+
+
 def _apply_primary_migration(
     accounts: dict[str, AccountConfig],
     mapping: dict[str, Any],
     now: float,
     *,
     create: bool,
+    reserved_ports: Iterable[int] = (),
+    port_probe: Callable[[int], bool] | None = None,
 ) -> bool:
     """primary 从通用后端 ``colab``(:19002) 迁移到独占端口。
 
@@ -765,7 +1126,9 @@ def _apply_primary_migration(
         mapping["migrations"][PRIMARY_SLUG] = {
             "backend": entry.backend,
             "from_port": entry.port,
-            "to_port": _next_free_port(used_ports),
+            "to_port": _next_free_port(
+                used_ports, reserved_ports=reserved_ports, port_probe=port_probe
+            ),
             "state": "pending",
             "assigned_at": float(now),
             "activated_at": 0.0,
@@ -793,6 +1156,9 @@ def resolve_account_configs(
     accounts: dict[str, AccountConfig],
     mapping: dict[str, Any],
     now: float,
+    *,
+    reserved_ports: Iterable[int] = (),
+    port_probe: Callable[[int], bool] | None = None,
 ) -> tuple[dict[str, AccountConfig], dict[str, Any], bool]:
     """把手写的账号映射补齐成“每个启用账号都有 backend/端口”。
 
@@ -818,7 +1184,14 @@ def resolve_account_configs(
         )
         for slug, ac in accounts.items()
     }
-    changed = _apply_primary_migration(resolved, mapping, now, create=True)
+    changed = _apply_primary_migration(
+        resolved,
+        mapping,
+        now,
+        create=True,
+        reserved_ports=reserved_ports,
+        port_probe=port_probe,
+    )
     used_backends = {ac.backend for ac in resolved.values()}
     used_ports = {ac.port for ac in resolved.values()}
     used_backends.add(GENERIC_BACKEND)
@@ -835,12 +1208,28 @@ def resolve_account_configs(
         if slug in resolved:
             continue
         entry = mapping["accounts"].get(slug)
-        if entry is not None and entry["backend"] not in used_backends and int(
-            entry["port"]
-        ) not in used_ports:
+        reusable = (
+            entry is not None
+            and entry["backend"] not in used_backends
+            and int(entry["port"]) not in used_ports
+            # 历史条目也要过一遍“端口现在还能不能用”：映射是上次分配时写下的，
+            # 之后宿主上可能已经有别人占了它（ROOTFIX-PORTFIX 的 19010）。
+            # 不能复用就重新分配——这就是分配期的避让。
+            and not _port_unusable(
+                int(entry["port"]),
+                reserved_ports=reserved_ports,
+                port_probe=port_probe,
+            )
+        )
+        if reusable:
             backend, port = entry["backend"], int(entry["port"])
         else:
-            backend, port = allocate_slot(used_backends, used_ports)
+            backend, port = allocate_slot(
+                used_backends,
+                used_ports,
+                reserved_ports=reserved_ports,
+                port_probe=port_probe,
+            )
             changed = True
         used_backends.add(backend)
         used_ports.add(port)
@@ -906,6 +1295,9 @@ class RotationController:
         reachability_provider: Callable[[str, int], bool | None] | None = None,
         relay_policy_dir: str | Path | None = None,
         relay_policy_src_dir: str | Path | None = None,
+        relay_status_path: str | Path | None = None,
+        port_probe: Callable[[int], bool] | None = None,
+        port_reconcile_interval_s: float = PORT_RECONCILE_INTERVAL_S,
         pre_stop_rescue: Callable[[str, str, str], dict[str, Any] | None] | None = None,
         now: Callable[[], float] | None = None,
         tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
@@ -950,6 +1342,30 @@ class RotationController:
         self._relay_policy_src_dir = (
             Path(relay_policy_src_dir).expanduser() if relay_policy_src_dir else None
         )
+        #: relay 状态文件（后端端口是否真的在监听）；端口对账用它区分“被外部
+        #: 占用”与“relay 自己在监听”。
+        self.relay_status_path = (
+            Path(relay_status_path).expanduser()
+            if relay_status_path
+            else default_relay_status_path()
+        )
+        #: 端口试绑探测（测试注入点）：(port) -> 宿主上是否可绑。默认真实试绑。
+        self._port_probe = port_probe or probe_port_bindable
+        #: 端口对账节奏：首 tick / 映射文件变化立即跑，其余按这个间隔复查。
+        self._port_reconcile_interval_s = max(
+            0.0, float(port_reconcile_interval_s)
+        )
+        self._port_reconcile_at = 0.0
+        #: 上次对账时映射文件里的 (slug, backend, port) 快照。只比较**端口分配
+        #: 本身**，不看 mtime：primary 迁移 done 之后每个 tick 都会重写映射文件
+        #: （重新套用 to_port），看 mtime 会变成每 tick 都跑一遍对账。
+        self._port_reconcile_signature: tuple[tuple[str, str, int], ...] | None = None
+        #: 上次对账时的预留端口集。rotation.json 改了 ``reserved_ports`` 也要
+        #: 立即复核：刚被预留的端口上可能正躺着一个自动映射，等固定间隔（300s）
+        #: 才改派等于让 relay 白绑几分钟。
+        self._port_reconcile_reserved: tuple[int, ...] | None = None
+        #: 最近一次对账结果（随状态文件回显，便于排障）。
+        self._port_reconcile: dict[str, Any] = {}
         self._health_timeout_s = max(0.1, float(health_timeout_s))
         #: Stop 旧租约前的 best-effort 抢救（拉回工作区）。任何失败都不能阻塞
         #: Stop，调用处已包 try/except；None 表示不抢救。
@@ -1181,19 +1597,46 @@ class RotationController:
 
     # —— 动态账号映射 / 退避 / 预算预警 / 死亡事件 ——
 
+    def _reload_account_map_if_changed(self) -> None:
+        """状态侧映射文件被外部改写时重载（运维手工改 / 上个进程写的）。
+
+        控制器启动时只读一次映射；没有这条路径，“映射重载后再对账”就永远
+        不会发生——外部把端口改回被占用的值也没人复核。只比较 ``accounts``
+        （端口分配本身）：``updated`` / 迁移的 ``checked_at`` 这类字段每 tick
+        都在变，比它们只会变成每 tick 重读。
+        """
+        if str(self.account_map_path) in self._pending_disk_writes:
+            return
+        doc = load_account_mapping(self.account_map_path)
+        accounts = doc.get("accounts") or {}
+        if accounts == (self._account_map.get("accounts") or {}):
+            return
+        self._account_map["accounts"] = accounts
+        self._account_map["migrations"] = doc.get("migrations") or {}
+        self._account_map["updated"] = float(doc.get("updated") or 0.0)
+        logger.info(
+            "rotation account map reloaded accounts=%s", sorted(accounts)
+        )
+
     def _resolve_accounts(self, now: float, raw_accounts: list[Any]) -> list[str]:
         """给每个启用账号补齐 backend/端口；返回仍未映射的 slug 列表。
 
         手写映射优先；新增账号自动拿 ``colab-<字母>`` + 空闲端口，并落盘到
         状态侧映射文件（rotation.json 只读，永不改写）。
         """
+        self._reload_account_map_if_changed()
         enabled = []
         for acc in raw_accounts:
             slug = str(_account_field(acc, "slug", "") or "")
             if slug:
                 enabled.append(slug)
         resolved, mapping, changed = resolve_account_configs(
-            enabled, self.account_configs, self._account_map, now
+            enabled,
+            self.account_configs,
+            self._account_map,
+            now,
+            reserved_ports=self.config.reserved_ports,
+            port_probe=self._port_probe,
         )
         self.account_configs = resolved
         self._account_map = mapping
@@ -1201,6 +1644,139 @@ class RotationController:
             mapping["updated"] = now
             self._write_json_deferred(self.account_map_path, mapping, "account map")
         return [slug for slug in enabled if slug not in resolved]
+
+    # —— 端口占用对账（ROOTFIX-PORTFIX 根治）——
+
+    def _manual_mapping_slugs(self) -> set[str]:
+        """手写映射的账号：内置表 + rotation.json 的 accounts 段。
+
+        这些账号的端口是用户意图，对账时只告警、绝不自动改派。注意这里只读
+        rotation.json——那是用户手写文件，控制器永不改写。
+        """
+        slugs = set(DEFAULT_BACKENDS)
+        doc = _read_json(self.config_path)
+        accounts = doc.get("accounts") if isinstance(doc, dict) else None
+        if isinstance(accounts, dict):
+            slugs.update(slug for slug in accounts if isinstance(slug, str) and slug)
+        return slugs
+
+    def _mapping_signature(self) -> tuple[tuple[str, str, int], ...]:
+        """映射文件里“谁用哪个 backend/端口”的快照（忽略 updated 之类的噪声）。"""
+        accounts = self._account_map.get("accounts") or {}
+        out: list[tuple[str, str, int]] = []
+        for slug, entry in accounts.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                port = int(entry.get("port"))
+            except (TypeError, ValueError):
+                continue
+            out.append((str(slug), str(entry.get("backend") or ""), port))
+        return tuple(sorted(out))
+
+    def _reserved_ports_snapshot(self) -> tuple[int, ...]:
+        return tuple(sorted({int(p) for p in self.config.reserved_ports}))
+
+    def _port_reconcile_due(self, now: float) -> bool:
+        """是否该跑端口对账：首次/端口分配变化/预留集变化立即跑，否则按间隔。"""
+        if self._port_reconcile_at <= 0.0:
+            return True
+        if self._port_reconcile_signature != self._mapping_signature():
+            return True
+        if self._port_reconcile_reserved != self._reserved_ports_snapshot():
+            return True
+        return (float(now) - self._port_reconcile_at) >= self._port_reconcile_interval_s
+
+    def _reconcile_port_assignments(self, now: float, *, force: bool = False) -> None:
+        """启动/重读映射时复核已持久化端口：被外部占用则改派（自动映射）。
+
+        ROOTFIX-PORTFIX 根因：自动映射曾把 colab-h 分到 19010，而 19010 早已
+        被宿主 nginx stream 的 Xray 入站占用。relay 绑不上 → 每 30s 重试失败
+        → executor REGISTER 被拒 → 该后端永久不可用（前端恒 503），而映射
+        文件里一切“正常”。所以分配之后必须再对账一次：
+
+        * 自动映射：试绑失败且 relay-status 表明该 backend 未监听 → 改派到下一个
+          能绑的端口，**先持久化**（relay 策略随即同步，relay 热加载以持久化
+          映射为准），并写日志/告警；
+        * 手动映射：只告警不改派（用户意图优先，由运维改 rotation.json）；
+        * relay-status 不可确认时不改派（只告警 ``unverified``）——误判的代价
+          比“暂时不改派”高得多。
+
+        任何异常只记日志，绝不影响 tick 主流程。
+        """
+        if not force and not self._port_reconcile_due(now):
+            return
+        try:
+            relay_states = read_relay_backend_states(self.relay_status_path, now=now)
+            manual = self._manual_mapping_slugs()
+            changes, warnings = reconcile_mapping_ports(
+                self.account_configs,
+                self._account_map,
+                reserved_ports=self.config.reserved_ports,
+                manual_slugs=manual,
+                port_probe=self._port_probe,
+                relay_states=relay_states,
+                now=now,
+            )
+        except Exception as exc:  # noqa: BLE001 — 对账失败不能拖垮 tick
+            logger.warning("rotation port reconcile failed: %s", exc)
+            self._record_alert("port_reconcile_failed", f"端口对账失败：{exc}")
+            return
+        if changes:
+            self._account_map["updated"] = now
+            self._write_json_deferred(self.account_map_path, self._account_map, "account map")
+            for change in changes:
+                slug = change["account"]
+                backend = change["backend"]
+                old_port = change["from_port"]
+                new_port = change["to_port"]
+                reason = change["reason"]
+                logger.warning(
+                    "rotation port reassigned account=%s backend=%s from=%s to=%s reason=%s",
+                    slug,
+                    backend,
+                    old_port,
+                    new_port,
+                    reason,
+                )
+                # 立即下发策略，别等 keepalive 下一轮（relay 热加载 ~2s）。
+                self._ensure_relay_policy(backend, new_port)
+                self._record_alert(
+                    "port_reassigned",
+                    f"账号 {slug}（{backend}）端口 {old_port} 不可用（{reason}），"
+                    f"已自动改派到 {new_port}",
+                    account=slug,
+                    backend=backend,
+                    from_port=old_port,
+                    to_port=new_port,
+                    reason=reason,
+                )
+        for warning in warnings:
+            logger.warning(
+                "rotation port conflict account=%s backend=%s port=%s reason=%s manual=%s",
+                warning.get("account"),
+                warning.get("backend"),
+                warning.get("port"),
+                warning.get("reason"),
+                warning.get("kind") == "port_conflict_manual",
+            )
+            self._record_alert(
+                str(warning.get("kind") or "port_conflict"),
+                str(warning.get("message") or ""),
+                account=warning.get("account"),
+                backend=warning.get("backend"),
+                port=warning.get("port"),
+                reason=warning.get("reason"),
+            )
+        self._port_reconcile_at = float(now)
+        self._port_reconcile_signature = self._mapping_signature()
+        self._port_reconcile_reserved = self._reserved_ports_snapshot()
+        self._port_reconcile = {
+            "at": float(now),
+            "relay_status": "known" if relay_states is not None else "unknown",
+            "reassigned": list(changes),
+            "warnings": list(warnings),
+        }
 
     def _ensure_relay_policy(self, backend: str, port: int) -> bool:
         """把目标端口写进 relay 后端策略（监听的前提条件）。
@@ -2820,6 +3396,11 @@ class RotationController:
         self._consume_executor_events(now)
         raw_accounts = self._raw_accounts()
         self._resolve_accounts(now, raw_accounts)
+        # 分配完再对账一次：已持久化端口若被外部进程占用（宿主 nginx stream 的
+        # Xray 入站等），自动映射改派 + 持久化，手动映射只告警。启动首 tick
+        # 必跑；之后随映射文件变化/固定间隔复查。放在迁移验证之前：迁移目标
+        # 端口不能指向刚被改派掉的端口。
+        self._reconcile_port_assignments(now)
         # primary 端口迁移只在它没有 holding 租约时生效（下一次换租约前）；
         # 放在 _resolve_accounts 之后：pending 迁移是本轮才登记时，同一轮就能
         # 下发 relay 策略 + 探活验证，不用干等一个 tick。
@@ -3296,6 +3877,7 @@ class RotationController:
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
                 "budget_safety_factor": self.config.budget_safety_factor,
+                "reserved_ports": list(self.config.reserved_ports),
                 "pool": asdict(self.config.pool),
             },
             "proxy": {
@@ -3309,6 +3891,9 @@ class RotationController:
                 "generation": self._proxy_generation,
             },
             "capacity": dict(self._capacity),
+            # 端口对账（ROOTFIX-PORTFIX）：预留端口 + 最近一次复核结果。
+            "reserved_ports": list(self.config.reserved_ports),
+            "port_reconcile": dict(self._port_reconcile),
             # 动态 starts 预算：最近一次推导的输入/输出 + 每账号生效额度。
             # N 变化或寿命漂移 >±20% 时在这里看到新的 reason。
             "budget_allocation": (
@@ -3384,6 +3969,7 @@ class RotationController:
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
                 "budget_safety_factor": self.config.budget_safety_factor,
+                "reserved_ports": list(self.config.reserved_ports),
                 "pool": asdict(self.config.pool),
             },
             "proxy": {
