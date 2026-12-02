@@ -1,0 +1,39 @@
+# G5 边界核验（S3 面板面 / 禁区 / 契约）
+UTC: 2026-12-02T11:39:54Z
+
+## 合入改动面（5c8b37c..d3788c8）
+ reports/oa-14c2-vault-fix-r1-20261202.md |  265 ++++++++
+ reports/oa-14c2-vault-ui-20261202.md     |  197 ++++++
+ src/app/wave3-app.tsx                    |    4 +
+ src/execution/vault-session.ts           |  531 ++++++++++++++++
+ src/ui/VaultUnlockPanel.tsx              |  304 +++++++++
+ tests/vault_unlock_ui.test.tsx           | 1021 ++++++++++++++++++++++++++++++
+ 6 files changed, 2322 insertions(+)
+
+## S3 面板面 4 文件 blob（main 5c8b37c vs 合并树 d3788c8）
+  SAME  src/ui/SnapshotStoragePanel.tsx  418a3e0ab12372d1732af9f988520202623171f8
+  SAME  tests/oa_s3_vault_panel.test.tsx  7e909128c82bf2d789d149a35e5222939e7c1662
+  SAME  src/execution/snapshot-storage-async.ts  06adb1d2213909c277ad2ee14f04eeb8ffcb1fc5
+  SAME  src/execution/capability-snapshot.ts  e5f722c8eb4e5e5bd3bedef02deb45eed6412ac4
+
+## 禁区 0 diff
+  SAME  worker/src/mcp.ts
+  SAME  public/index.html
+  SAME  wrangler.toml
+  SAME  package.json
+  SAME  package-lock.json
+  SAME  vite.config.ts
+  SAME  tsconfig.app.json
+  SAME  src/app/main.tsx
+  SAME  src/execution/host-credentials.ts
+
+## worker/public/配置 diff 计数
+  worker/**        : 0 文件
+  public/**        : 0 文件
+  配置文件         : 0 文件
+
+## 边界口径
+  - snapshot-storage-async.ts 未改签名（blob 与 main 相同）
+  - DEFAULT_VAULT_IDLE_TIMEOUT_MS 未动 = 15 * 60 * 1000 => 15 分钟
+  - OA_SECRET_SOURCE 未改：resolveSecretSource 默认 env（本刀未触 main.tsx / vite.config.ts）
+  - 未部署、未切换、未写密钥

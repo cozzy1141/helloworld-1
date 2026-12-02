@@ -1,0 +1,37 @@
+# G2 套件双侧对账 + typecheck
+UTC: 2026-12-02T11:39:38Z
+harness: tests/run_oa_wave3_full_suite.sh（未改）; tsc: ./node_modules/.bin/tsc -p tsconfig.app.json
+
+## 基线（main 5c8b37c，树 dbe85d0）
+1..464
+# tests 464
+# pass 463
+# fail 0
+# skipped 1
+rc=0
+
+## 合并树（ef3163b，树 d3788c8 = 预测树）
+1..484
+# tests 484
+# pass 483
+# fail 0
+# skipped 1
+rc=0
+
+## 差分
+  tests: 464 -> 484 (+20 = 17 14C2 用例 + 3 O1 用例)
+  pass : 463 -> 483 (+20)
+  fail : 0 -> 0  => 新增 FAIL = 0
+  skip : 1 -> 1（既有 A4 R-c BLOCKED-CODEKNIFE，非本链引入）
+  'not ok' 行数: base=0 merged=0
+
+## typecheck:app
+  merged tree: rc=0  （输出为空即 0 error）
+
+## 旁证：c474701（带开工自证文件的同代码树 ba58175）复跑同样 484/483/0/1 rc=0
+# tests 484
+# pass 483
+# fail 0
+# skipped 1
+7855361937c1622af7350b1ac023768566036dc90805685006d0fb32dc8e5585  /tmp/g2-base.log
+d07f55edee837de0c3cc3220e67ce932f86a75c6a3d42e962205a21f466b5233  /tmp/g2-merge-actual.log

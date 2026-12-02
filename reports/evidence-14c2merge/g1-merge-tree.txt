@@ -1,0 +1,44 @@
+# G1 预测树 / rebase 预演证据
+UTC: 2026-12-02T11:20:23Z
+
+## merge-tree(5c8b37c, 26137ed)  # 14C2 纯链
+52420f767ecab51ce23f27dfd142408b4f371009
+## merge-tree(5c8b37c, f8a3e80)  # 14C2+O1
+d3788c82b03963090b55e2eace2ec114e91ce8c7
+
+## rebase drill in /tmp/rb14c2
+  git worktree add --detach /tmp/rb14c2 26137ed
+  git rebase --onto 5c8b37c 1048ba0   -> 7/7 clean, tip f08d189, tree 52420f767ecab51ce23f27dfd142408b4f371009
+  git cherry-pick f8a3e80             -> tip dfcbf0f, tree d3788c82b03963090b55e2eace2ec114e91ce8c7
+
+## 逐字节比对
+  14C2: rebase tip tree == merge-tree 52420f7  SAME
+  14C2+O1: rebase tip tree == merge-tree d3788c8  SAME
+
+## 改动面 1048ba0..f8a3e80
+ reports/oa-14c2-vault-fix-r1-20261202.md |  265 ++++++++
+ reports/oa-14c2-vault-ui-20261202.md     |  197 ++++++
+ src/app/wave3-app.tsx                    |    4 +
+ src/execution/vault-session.ts           |  531 ++++++++++++++++
+ src/ui/VaultUnlockPanel.tsx              |  304 +++++++++
+ tests/vault_unlock_ui.test.tsx           | 1021 ++++++++++++++++++++++++++++++
+ 6 files changed, 2322 insertions(+)
+
+## 合入后相对 main 的改动面 (5c8b37c..d3788c8)
+ reports/oa-14c2-vault-fix-r1-20261202.md |  265 ++++++++
+ reports/oa-14c2-vault-ui-20261202.md     |  197 ++++++
+ src/app/wave3-app.tsx                    |    4 +
+ src/execution/vault-session.ts           |  531 ++++++++++++++++
+ src/ui/VaultUnlockPanel.tsx              |  304 +++++++++
+ tests/vault_unlock_ui.test.tsx           | 1021 ++++++++++++++++++++++++++++++
+ 6 files changed, 2322 insertions(+)
+
+## 真合并树（merge --no-ff，父 = main 5c8b37c + f8a3e80）
+  merge commit = ef3163b00a8f28981bd8bb18dfa312f7b7aec823
+  parents      = 5c8b37ca8f7c5ce852e88757e6001e7bbe4a6de1 f8a3e80fc5b4d10f95abe30d2f1e5284f1a5f3cc
+  actual tree  = d3788c82b03963090b55e2eace2ec114e91ce8c7
+  predicted    = d3788c82b03963090b55e2eace2ec114e91ce8c7  (merge-tree 5c8b37c × f8a3e80)
+  判定: 真合并树 == 预测树 == rebase 尖端树 三重逐字节相同（0 冲突）
+
+## 0 冲突复证
+  merge-tree 输出行数（1 = 仅树 sha，无冲突文件行）: 1

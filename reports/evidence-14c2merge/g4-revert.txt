@@ -1,0 +1,17 @@
+# G4 回滚演练 — 父树法（revert -m1 树 == 合入前 main 树）
+UTC: 2026-12-02T11:39:54Z
+
+merge commit ef3163b parents: P1=5c8b37c (main) P2=f8a3e80
+P1 tree              = dbe85d03115e38d2f96c569a317cab83e0455a1a
+pre-merge main tree  = dbe85d03115e38d2f96c569a317cab83e0455a1a
+
+$ git worktree add --detach /tmp/rev14c2 ef3163b
+$ git revert -m 1 --no-commit HEAD
+$ git write-tree
+revert tree          = dbe85d03115e38d2f96c569a317cab83e0455a1a
+
+判定: revert 树 == 合入前 main 树 逐字节相同 → 回滚可一键回到 main 原状（PASS）
+
+注: 演练在 /tmp/rev14c2 一次性 worktree 完成，未在分支上留下 revert 提交；演练后 reset --hard + clean。
+
+## 普通 push 自证（推前/推后 ls-remote）见 g9-push-proof.txt

@@ -1,0 +1,36 @@
+agent-browser 0.45.0 / Chrome 158.0.8127.91 (headless, --session 14c2-merge)
+harness: /tmp/h14c2 —— 真 Chrome 挂载合并树的真组件（VaultUnlockPanel + createVaultSession + createCredentialResolver({source:"vault"}) + createVault PBKDF2 310k/AES-GCM）
+存储适配器：内存 Map（不落浏览器磁盘；localStorage 全程 0 key，leaks 全 false）
+场景驱动：真实点击 toggle / fill input / click submit / click harness-read / click harness-rotate
+
+[A] ?scenario=main  (seed: OA_PROVIDER_API_KEY=sk-FAKE-…，口令 correct-pass-14c2)
+初始: status=locked source=vault idleTimeoutMs=900000 passphraseResident=false leaks={pass:false,rotated:false,sentinel:false} localStorageKeys=[]
+1) 错口令 wrong-pass-14c2 →
+   status=locked lastFailure=UNLOCK_FAILED lastFailureResolverCode=DECRYPT_FAILED lastLockReason=manual
+   errorText="口令错误"  relockNode=false  wrongCopyPresent=true relockCopyPresent=false
+   passphraseResident=false  leaks 全 false  localStorageKeys=[]
+   screenshot g3-main-1-wrong-pass.png
+2) 正确口令 correct-pass-14c2 →
+   status=unlocked passphraseResident=true expiresAt=+900000ms(15min) errorText=null relockNode=false
+   hint="口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。"
+   leaks 全 false  localStorageKeys=[]  screenshot g3-main-2-unlocked.png
+3) 解锁后读取 → lastRead={ok:true,valueMatchesSentinel:true,valueLength:23}（真解密）
+4) 外部 re-seal（rotate 到 rotated-pass-14c2）后再读 → DECRYPT_FAILED 回锁：
+   status=locked passphraseResident=false lastLockReason=read-failed
+   relockNode=true relockText="凭据解密失败，会话已回锁，请重新解锁"
+   wrongCopyPresent=false（与「口令错误」互斥）  lastRead={ok:false,code:"DECRYPT_FAILED"}
+   leaks 全 false  localStorageKeys=[]  screenshot g3-main-3-read-failed-relock.png
+5) O1 跨转换：回锁后再输错口令 wrong-again-14c2 →
+   relockNode=false（旧回锁句消失） errorText="口令错误" wrongCopyPresent=true relockCopyPresent=false
+   lastLockReason 由 read-failed → manual  status=locked
+   screenshot g3-main-4-o1-mutual-exclusion.png
+6) console 0 条 / page errors 0 条 / 交互期间 network 0 请求（清空后点击序列全本地）
+
+[B] ?scenario=no-verifier  (空 storage，无信封；verifyKey=null)
+加载请求: GET /?scenario=no-verifier (Document) 200; GET /app.js (Script) 304
+解锁任意合格口令 →
+   status=locked lastFailure=NO_VERIFIER  errorText="无法校验口令：vault 内没有可用于校验的条目（fail-closed，未解锁）"
+   noVerifierCopyPresent=true relockNode=false wrongCopyPresent=false passphraseResident=false
+   leaks 全 false  localStorageKeys=[]
+   console 0 条 / page errors 0 条 / 交互期间 network 0 请求
+   screenshot g3-main-5-no-verifier.png

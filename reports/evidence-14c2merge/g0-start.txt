@@ -1,0 +1,25 @@
+# G0 开工自证 — 14C2 合入 main
+
+UTC: 2026-12-02T11:20:06Z
+workdir(lane): /work/one-agent/lane-14c2merge-20261202-1850
+host: b592b4bcc303
+lease: Colab remote (executor root /work, control /home/collin), folderId 31
+
+## ls-remote 自证（开工）
+  5c8b37ca8f7c5ce852e88757e6001e7bbe4a6de1	refs/heads/main
+  14a5ec37fead2ae87f330c8a4834867c11168655	refs/heads/oa-14c2-mergeprep-20261202
+  f8a3e80fc5b4d10f95abe30d2f1e5284f1a5f3cc	refs/heads/oa-14c2-o1-copyfix-20261202
+
+预期 main = 5c8b37ca8f7c5ce852e88757e6001e7bbe4a6de1
+预期 oa-14c2-merge-20261202 不存在（上行为空即自证）
+
+## 被测链引用
+  1048ba020f5e45a29de7d7efb8b4546ba9f6b914 1048ba0 docs(cspmerge): 定稿 — 不可变锚点（合并提交 a61905e / 整�
+  37dd77534215412a4670bad53367f79ced2508dc 37dd775 docs(oa-14c2): 14C2 vault 解锁 UI 交付报告（F0-F5 取证 + localS
+  26137ed71618c776b73d5fa4915d556db3cb8e6c 26137ed docs(oa-14c2-fix): R1–R5 修复报告（改前红/改后绿、450-449-
+  a1bc514923db7b6804d16b6e897e39b5e1e4a047 a1bc514 test(oa-14c2-verify): 第6步独立复验 — V1–V6 全 PASS（真模�
+  f8a3e80fc5b4d10f95abe30d2f1e5284f1a5f3cc f8a3e80 fix(oa-14c2-o1): O1 文案互斥 — 快照新增 lastLockReason，面�
+
+## 环境
+node v22.23.4 / npm 10.8.2 / git 2.43.0
+clone: tree:0 + sparse, gc.auto=0, maintenance.auto=false
