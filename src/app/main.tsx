@@ -2,11 +2,8 @@ import { mountWave3App } from "./wave3-app.tsx";
 import { installAppHostBridge } from "./host-health.ts";
 import { PyodideBackend, type PyodideFactory } from "../execution/backends.ts";
 import type { PyodideLike } from "../execution/backends.ts";
-import { createCredentialResolver, type SecretSource } from "../execution/host-credentials.ts";
-import { createIdbSnapshotStorage, createVaultSnapshotStorage } from "../execution/snapshot-storage-async.ts";
-import { bridgeResolverToSnapshotStorage } from "../execution/vault-snapshot-bridge.ts";
-import { createVaultSession } from "../execution/vault-session.ts";
-import { PROVIDER_CREDENTIAL_KEY } from "../providers/credential.ts";
+import type { SecretSource } from "../execution/host-credentials.ts";
+import { buildVaultWiring } from "./host-vault-wiring.ts";
 
 /**
  * Deployment source switch. Stays "env" in this wiring slice: the deployment
@@ -52,32 +49,12 @@ if (root) {
   // boot() 保持懒启动（首次终端命令时拉起），不拖慢首屏。
   const pyodide = new PyodideBackend({ factory: loadPyodideRuntime });
 
-  // S3 wiring (B6): vault mode builds the storage/resolver/session once here and
+  // S3 wiring (B6): vault mode builds the storage/resolver/session once and
   // injects them; env mode spreads `{}`, so the options handed to the shell are
   // byte-for-byte what they were before this slice (R5).
-  const vaultMode = SECRET_SOURCE === "vault";
-  // One IDB adapter shared by both legs; the vault owns the single index key.
-  const idbStorage = createIdbSnapshotStorage();
-  const resolver = vaultMode ? createCredentialResolver({ source: "vault", storage: idbStorage }) : null;
-  const snapshotStorage = vaultMode ? createVaultSnapshotStorage({ storage: idbStorage }) : null;
-  const bridgedResolver =
-    resolver && snapshotStorage ? bridgeResolverToSnapshotStorage(resolver, snapshotStorage) : resolver;
-  const vaultSession = bridgedResolver
-    ? createVaultSession({ resolver: bridgedResolver, verifyKey: PROVIDER_CREDENTIAL_KEY })
-    : undefined;
-  const vaultOptions = vaultMode
-    ? {
-        credentialResolver: bridgedResolver as NonNullable<typeof resolver>,
-        credentialKey: PROVIDER_CREDENTIAL_KEY,
-        snapshotStorage,
-        snapshotBackend: "vault+async" as const,
-        vaultSession,
-      }
-    : {};
-
-  if (!vaultMode) {
-    // env mode (the committed default): identical call shape to the pre-wiring
-    // shell — no injected storage/resolver/session (R5).
+  const vaultOptions = buildVaultWiring(SECRET_SOURCE);
+  if (SECRET_SOURCE !== "vault") {
+    // env mode (the committed default): identical call shape to the pre-wiring shell.
     void mountWave3App(root, { executionBackend: pyodide });
   } else {
     void mountWave3App(root, { executionBackend: pyodide, ...vaultOptions });

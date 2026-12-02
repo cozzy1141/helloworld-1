@@ -135,12 +135,25 @@ interface Harness {
   };
 }
 
-async function mountShell(options: { seed?: boolean; withSession?: boolean; bridge?: boolean } = {}): Promise<Harness> {
+async function mountShell(
+  options: { seed?: boolean; withSession?: boolean; bridge?: boolean; viaHost?: boolean } = {},
+): Promise<Harness> {
   const dom = installDom();
   const win = dom.win;
   const appModule = await import("../src/app/wave3-app.tsx");
   const rows = new SharedKv();
   if (options.seed !== false) await seedCiphertext(rows);
+  let viaHostBuilt: Record<string, unknown> | null = null;
+  if (options.viaHost) {
+    const hostModule = (await import("../src/app/host-vault-wiring.ts")) as Record<string, any>;
+    if (typeof hostModule.buildVaultWiringWith === "function") {
+      viaHostBuilt = hostModule.buildVaultWiringWith({
+        source: "vault",
+        storage: rows,
+        iterations: ITERATIONS,
+      }) as Record<string, unknown>;
+    }
+  }
   const rawResolver = createCredentialResolver({
     source: "vault",
     storage: rows,
@@ -152,13 +165,14 @@ async function mountShell(options: { seed?: boolean; withSession?: boolean; brid
   });
   const bridged = options.bridge === false ? rawResolver : bridgeResolverToSnapshotStorage(rawResolver, vaultStore);
   const session = createVaultSession({ resolver: bridged, verifyKey: PROVIDER_CREDENTIAL_KEY });
-  const services = await appModule.createWave3Services({
+  const harnessOptions: Record<string, unknown> = {
     credentialResolver: bridged,
     credentialKey: PROVIDER_CREDENTIAL_KEY,
     snapshotStorage: vaultStore,
     snapshotBackend: "vault+async",
     ...(options.withSession === false ? {} : { vaultSession: session }),
-  });
+  };
+  const services = await appModule.createWave3Services(viaHostBuilt ?? harnessOptions);
   const reactDomClient = await import("react-dom/client");
   const root = reactDomClient.createRoot(win.document.getElementById("root"));
   await act(async () => {
@@ -167,7 +181,12 @@ async function mountShell(options: { seed?: boolean; withSession?: boolean; brid
   return {
     win,
     container: win.document.getElementById("root"),
-    host: { rows, vaultStore, bridged, session },
+    host: {
+      rows,
+      vaultStore: (viaHostBuilt?.snapshotStorage as typeof vaultStore) ?? vaultStore,
+      bridged,
+      session: (viaHostBuilt?.vaultSession as typeof session) ?? session,
+    },
     services,
     unmount: async (): Promise<void> => {
       await act(async () => {
@@ -250,7 +269,9 @@ test("T1: host-injected snapshot storage reaches the panel (encrypted, not the d
 });
 
 test("T2: one unlock through the 14C2 UI opens the snapshot leg (locked -> ready)", async () => {
-  const h = await mountShell();
+  // Host-constructed wiring (G5-leg2): bypassing the bridge inside
+  // buildVaultWiring turns this test red.
+  const h = await mountShell({ viaHost: true });
   try {
     assert.equal(panelAttrs(h).phase, "locked");
     await unlockThroughUi(h);
@@ -288,7 +309,7 @@ test("T5: relock returns the panel to locked (no stale ready)", async () => {
 });
 
 test("T6: the transition is automatic — no '重新读取' click, and the panel key follows status", async () => {
-  const h = await mountShell();
+  const h = await mountShell({ viaHost: true });
   try {
     assert.equal(panelAttrs(h).phase, "locked");
     await unlockThroughUi(h);
