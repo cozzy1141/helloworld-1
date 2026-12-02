@@ -1719,6 +1719,14 @@ type acpRunner struct {
 	// writeMu 串行化我们自己写给 codeg 的应答（排队期本地握手），
 	// 避免与 pump 的输出交错成半行。
 	writeMu sync.Mutex
+
+	// —— ROOTFIX-L5R5-ITEM4：冷启动分级预算 ——
+	// cold 非空表示本次派发有可准入租约、按「冷启动预算 + 就绪 deadline」
+	// 处理 adapter 慢启动（见 coldstart.go）。
+	cold *coldStart
+	// cancelRun 取消根 ctx：冷启动预算耗尽时用它让 sessionclient 立刻
+	// 回收远端会话，而不是把会话挂在槽上等 codeg 60s 超时。
+	cancelRun context.CancelFunc
 }
 
 // openTurnRetryLog 给 TurnRetrier 的判定日志开一个落盘通道（B 层可观测性，2026-11-27）。
@@ -1763,8 +1771,9 @@ func openTurnRetryLog(tasksPath, trace string) func(string, ...any) {
 
 // newAcpRunner 建 runner 并写 start 任务记录。
 func newAcpRunner(f *acpFlags, cfg *acpConfig, mgr *sched.Manager, envPairs []string, queueStarted time.Time, targets []preflight.Target) *acpRunner {
+	rootCtx, cancelRun := coldStartContext()
 	r := &acpRunner{
-		f: f, cfg: cfg, ctx: context.Background(), mgr: mgr,
+		f: f, cfg: cfg, ctx: rootCtx, cancelRun: cancelRun, mgr: mgr,
 		envPairs: envPairs, queueStarted: queueStarted,
 		errTail:     tasklog.NewTail(4096),
 		startedAt:   time.Now(),
@@ -1898,6 +1907,11 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		}
 	})
 	rwReader.OnRawLine = func(line []byte) {
+		// ROOTFIX-L5R5-ITEM4：冷启动窗口内记录 codeg 的未应答请求（只读观测），
+		// 到预算点本地应答 initialize、超预算逐条回显式错误。
+		if r.cold != nil {
+			r.cold.observeClientLine(line)
+		}
 		// ROOTFIX-L3FIX5：排队期先在本地替远端应答握手（initialize /
 		// session/new），并把 prompt id 记下来（预算耗尽时回显式错误）。
 		// 只观察不改写：所有字节仍然留在可重放输入里，绑定后原样发给 adapter。
@@ -1989,6 +2003,14 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 	r.rawOutWriter = inner
 	// 行观察器：只读不改，看下游字节流里的 turn_end/stopReason，触发一次
 	// 会话文件同步（失败只记日志，不影响转发）。
+	// ROOTFIX-L5R5-ITEM4：冷启动重复 initialize 应答抑制放在 tap 之下、真实
+	// stdout 之上：tap 先看到 adapter 的原帧（仍然缓存真实 profile），再由
+	// 冷启动过滤器决定是否丢弃「已被本地应答过的 id」的重复应答。
+	var coldW *coldStartWriter
+	if r.cold != nil {
+		coldW = newColdStartWriter(inner, r.cold)
+		inner = coldW
+	}
 	tap := newLineTap(inner, r.onSessionLine)
 	trw := sessionclient.NewTurnRetryWriter(tap, r.turnRetry)
 	r.outWriter = trw
@@ -1998,6 +2020,11 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		}
 		if err := tap.Flush(); err != nil {
 			return err
+		}
+		if coldW != nil {
+			if err := coldW.Flush(); err != nil {
+				return err
+			}
 		}
 		if innerFlush != nil {
 			return innerFlush()
@@ -2132,6 +2159,11 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	// 开关：BRIDGE_DISPATCH_DEFER=0 退回老语义；等待预算为 0 时也没得等。
 	if deferQueue {
 		r.enableDeferredHandshake()
+	} else {
+		// ROOTFIX-L5R5-ITEM4：有可准入租约时走普通路径，但 adapter 可能正在
+		// 冷启动（qoder 载模型）。这里开分级预算：到点先本地应答 initialize，
+		// 超预算主动收场，不把 codeg 的 60s 硬截止暴露给冷启动耗时。
+		r.enableColdStart()
 	}
 	r.setupIO(os.Stdin, os.Stdout)
 	if r.deferHandshakeOn() {
@@ -2359,6 +2391,8 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	// ROOTFIX-L3FIX2：无论从哪条路退出（绑定成功/失败/换端/本地回退/取消/
 	// 致命），都不把池内在途预留丢给 60s TTL 兜底。
 	defer r.inflight.releaseAll()
+	// ROOTFIX-L5R5-ITEM4：冷启动看门狗随本次运行结束一起收掉。
+	defer r.stopColdStart()
 	f := r.f
 	ctx := r.ctx
 	for i, target := range targets {
@@ -2484,6 +2518,19 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			}
 		} else {
 			res = r.runSession(ctx, c, argv, envPath, b.Name)
+		}
+		// ROOTFIX-L5R5-ITEM4：冷启动预算耗尽的终局。此时 codeg 已经收到逐条
+		// JSON-RPC 错误（不是沉默 60s 的空壳），这里只做记账与快速回收：
+		// 交还在途预留、按 coldstart_timeout 结束，不再换端/本地回退。
+		if r.cold != nil && r.cold.timedOut() {
+			msg := r.cold.timeoutMessage()
+			r.inflight.releaseAll()
+			if r.flushOut != nil {
+				_ = r.flushOut()
+			}
+			r.endAttempt(1, msg, "coldstart_timeout")
+			r.logf("DISPATCH-COLDSTART-TERMINAL trace=%s backend=%s", r.cfg.trace, b.Name)
+			return 1, msg
 		}
 		// 绑定阶段结束（成功时 OnWelcome 已提前交还）：本轮的池内在途预留
 		// 到此使命结束，失败/取消同样交还。
