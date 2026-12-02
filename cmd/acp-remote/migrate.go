@@ -214,6 +214,14 @@ func (r *acpRunner) currentBackend(targets []preflight.Target, i int) string {
 // 可视性是 spec 的硬要求：出问题时必须能一眼看出「哪条会话、从哪条租约迁到
 // 哪条、花了多久、成不成」。
 func (r *acpRunner) migrateEvent(phase, from, to string, dur time.Duration, result string, fail bool) {
+	// 空字段会让日志读不出来（L5R3：migrate phase=start from=agent to= dur=0s）：
+	// 无目标一律写成 -，不要留空。
+	if to == "" {
+		to = "-"
+	}
+	if from == "" {
+		from = "-"
+	}
 	detail := fmt.Sprintf("migrate phase=%s from=%s to=%s dur=%s result=%s",
 		phase, from, to, dur.Round(time.Millisecond), result)
 	r.sessionEvent(sessionlog.KindMigrate, detail, fail)
@@ -328,7 +336,13 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 	r.mgr.NoteRemoteFailure(srcName, res.Reason)
 	r.logf("MIGRATE-START trace=%s from=%s reason=%s code=%s budget=%s leases=%d",
 		r.cfg.trace, srcName, res.Reason, res.ErrorCode, cfg.total, cfg.maxLeases)
-	r.migrateEvent("start", srcName, "", 0, res.ErrorCode, false)
+	// phase=start 的 to=/dur= 不能在选到租约之前写：L5R3 的验收日志里
+	// `to=` 是空的、`dur=0s`，看日志根本分不清「还没选到目标」与「目标叫空」。
+	// 这里推迟到第一条租约选定时再写（to=真目标、dur=从开始到选定的耗时）；
+	// 一条都没选到时由循环后的兜底写 to=-（显式无目标）与真实耗时。
+	startEvent := func(to string) {
+		r.migrateEvent("start", srcName, to, time.Since(start), res.ErrorCode, false)
+	}
 
 	// 接管的输入只捕一次：initialize 原报文、session/new 的 mcpServers、sid，
 	// 以及 stdin 基准偏移。重试必须用完全相同的参数（ROOTFIX-L3FIX4：旧实现
@@ -337,6 +351,7 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 	in := r.migrationInputs()
 	cur, curName := src, srcName
 	last := res
+	announced := false
 	// 源租约的会话已死，它占的那笔池内在途预留先交还（会话已不在它上面）。
 	r.inflight.releaseAll()
 	for leases := 0; leases < cfg.maxLeases; leases++ {
@@ -359,6 +374,10 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 		tgtName := target.Backend.Name
 		if target.Lease.Backend != "" {
 			tgtName = target.Lease.Backend
+		}
+		if !announced {
+			announced = true
+			startEvent(tgtName)
 		}
 		step := time.Now()
 		c, argv, envPath, err := r.prepareMigrationLease(r.ctx, target)
@@ -446,7 +465,11 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 		cur, curName, last = mc, tgtName, mres
 	}
 	r.logf("MIGRATE-EXHAUSTED trace=%s from=%s dur=%s", r.cfg.trace, srcName, time.Since(start))
-	r.migrateEvent("exhausted", srcName, "", time.Since(start), "budget_exhausted", true)
+	if !announced {
+		// 一条租约都没选到：显式记成 to=-，别留空字段。
+		startEvent("-")
+	}
+	r.migrateEvent("exhausted", srcName, curName, time.Since(start), "budget_exhausted", true)
 	msg := fmt.Sprintf("会话迁移预算耗尽（%s/最多 %d 条租约）：%s (error_code=%s backend=%s trace=%s)",
 		cfg.total, cfg.maxLeases, last.Reason, last.ErrorCode, curName, r.cfg.trace)
 	r.endTask(1, msg)
@@ -652,6 +675,9 @@ func (a *takeoverState) snapshot() takeoverResult {
 // sessionId 不变，turn 能继续并正常 turn_end。
 func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, backend string, in migrationInputs, resume migrationResume, cfg migrationConfig) (takeoverResult, sessionclient.Result, *client.Client) {
 	loadDeadline := time.Now().Add(cfg.loadBudget)
+	// 子步骤事件的 dur= 要真实：takeover-retry / degraded 都是「在本次接管里
+	// 从什么时候起的」。之前传 0，日志里全是 dur=0s。
+	began := time.Now()
 
 	// 1) 首次 session/load（用全部预算，但不能超过 loadTimeout）。
 	mres, mc, att := r.runMigratedSession(r.ctx, c, argv, envPath, backend, in, resume, clampTimeout(cfg.loadTimeout, loadDeadline))
@@ -666,7 +692,7 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 	//    否则预算一紧就只重试不降级——那正是 conv 1857 的结局。
 	if loadFailureRetryable(att.err) && cfg.fitsAfter(time.Until(loadDeadline), cfg.loadRetryTimeout) && r.waitDelay(cfg) {
 		r.logf("MIGRATE-TAKEOVER-RETRY trace=%s to=%s reason=%s", r.cfg.trace, backend, shortErr(att.err))
-		r.migrateEvent("takeover-retry", "", backend, 0, "retry: "+shortErr(att.err), false)
+		r.migrateEvent("takeover-retry", "", backend, time.Since(began), "retry: "+shortErr(att.err), false)
 		mres, mc, att = r.runMigratedSession(r.ctx, c, argv, envPath, backend, in, resume, clampTimeout(cfg.loadRetryTimeout, loadDeadline))
 		if att.ok {
 			return att, mres, mc
@@ -679,7 +705,7 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 		return att, mres, mc
 	}
 	r.logf("MIGRATE-DEGRADED trace=%s reason=load_failed action=empty_session+replay sid=%s", r.cfg.trace, in.sid)
-	r.migrateEvent("degraded", "", backend, 0, "load_failed: empty session + replay", false)
+	r.migrateEvent("degraded", "", backend, time.Since(began), "load_failed: empty session + replay", false)
 	if err := r.forceDegradedSession(r.ctx, c); err != nil {
 		r.logf("MIGRATE-DEGRADED-ERR trace=%s to=%s err=%v", r.cfg.trace, backend, err)
 		att.err = err
@@ -1029,7 +1055,8 @@ func (r *acpRunner) resumeInterruptedTurn(info migrationResume) bool {
 		return false
 	}
 	r.logf("MIGRATE-RESUME-INJECT trace=%s cause=%s degraded=%v", r.cfg.trace, info.reason, info.degraded)
-	r.migrateEvent("resume", "", "", 0, "continue prompt injected: "+info.reason, false)
+	inj := time.Now()
+	r.migrateEvent("resume", "", r.currentBackend(nil, -1), time.Since(inj), "continue prompt injected: "+info.reason, false)
 	return true
 }
 

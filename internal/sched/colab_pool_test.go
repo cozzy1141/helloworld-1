@@ -2,6 +2,7 @@ package sched
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -548,5 +549,183 @@ func TestPhantomInflightSaturatesPoolGate(t *testing.T) {
 	// TTL 到期后自动恢复（兜底仍然有效，只是压不住重试速率）。
 	if got := m.Colab.InflightCounts(now.Add(InflightTTL + time.Second)); len(got) != 0 {
 		t.Fatalf("TTL 到期后预留应失效: %+v", got)
+	}
+}
+
+// —— ROOTFIX-L3FIX5：批量派发的打散（sharding）与在途续期 ——
+//
+// L5R3 验收现象：一次 5~6 个探针的批量派发全落同一台租约
+// （DIST {"colab-e":5}），而验收要求 ≥4 个探针落在 ≥3 台租约上。
+// 根因有两层，对应下面两组用例：
+//  1. 准入是「读在途 → 打分 → 写预留」三步非原子：N 个一次性进程同时进来，
+//     每个都读到 0 在途，于是每个都算出同一台最优；
+//  2. 打分在没有容量信号（MaxSessions/FreeSessions 都为 0）时完全忽略在途
+//     数，预留对决策等于不存在。
+// 另外预留 TTL 只有 60s，一次派发在绑定前的工作（下工件、推工作区、传 env）
+// 可以超过它，过期后 burst 又看不见彼此——续期用例锁住这条。
+
+// 并发 burst：6 路同时 claim，3 台健康租约必须摊开（≥3 台、每台 ≤2 个）。
+func TestPoolClaimSpreadsConcurrentBurst(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	now := time.Now()
+	names := []string{"colab-e", "colab-f", "colab-g"}
+	for _, n := range names {
+		m.Colab.Leases[n] = poolTestLease(n, "lease-"+n[len(n)-1:], "active", 3*time.Hour)
+	}
+	// 三台完全同构（同会话数、同负载）——线上 colab-e/f/g 就是这个形状，
+	// 唯一的区分信号只能是「刚被谁占了」。
+	var cands []Candidate
+	for _, n := range names {
+		cands = append(cands, poolTestCandidate(n, "lease-"+n[len(n)-1:], 0, 0, 0.2, 11000))
+	}
+
+	const burst = 6
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	got := map[string]int{}
+	var handles []string
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			adm, inflight := m.ColabAdmissionForPoolClaim(cands, time.Now(), true)
+			mu.Lock()
+			defer mu.Unlock()
+			if !adm.Admitted {
+				t.Errorf("burst 里的派发不应被拒: %s", adm.Reason)
+				return
+			}
+			got[adm.Lease.Backend]++
+			if inflight != adm.Lease.Backend {
+				t.Errorf("预留句柄 %q 应与中标租约 %q 一致", inflight, adm.Lease.Backend)
+			}
+			handles = append(handles, inflight)
+		}()
+	}
+	wg.Wait()
+	if len(got) < 3 {
+		t.Fatalf("6 路 burst 应摊到 ≥3 台租约，实际 DIST %v", got)
+	}
+	for name, n := range got {
+		if n > 2 {
+			t.Fatalf("%s 落了 %d 路，均匀打散时每台 ≤2 路: DIST %v", name, n, got)
+		}
+	}
+	total := 0
+	for _, n := range m.Colab.InflightCounts(time.Now()) {
+		total += n
+	}
+	if total != burst {
+		t.Fatalf("6 路派发应留下 %d 笔预留，实际 %+v", burst, m.Colab.InflightCounts(time.Now()))
+	}
+	for _, h := range handles {
+		m.ReleaseColabInflight(h)
+	}
+	if got := m.Colab.InflightCounts(time.Now()); len(got) != 0 {
+		t.Fatalf("全部交还后不应还剩预留: %+v", got)
+	}
+	_ = now
+}
+
+// 对照组（复现原始缺陷）：非原子的读-评-写路径在并发下会 herd 到同一台。
+func TestPoolAdmissionReservedHerdsUnderBurst(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	names := []string{"colab-e", "colab-f", "colab-g"}
+	var cands []Candidate
+	for _, n := range names {
+		m.Colab.Leases[n] = poolTestLease(n, "lease-"+n[len(n)-1:], "active", 3*time.Hour)
+		cands = append(cands, poolTestCandidate(n, "lease-"+n[len(n)-1:], 0, 0, 0.2, 11000))
+	}
+	// 三轮各 1 次、每轮后不交还：非原子路径只看「已有预留」，串行时能摊开；
+	// 但并发同一瞬间进来时，大家读到同一份快照 → 全落 colab-e（名字定序）。
+	const n = 6
+	snapshot := m.Colab.InflightCounts(time.Now()) // 都是 0
+	if len(snapshot) != 0 {
+		t.Fatalf("初始不应有预留: %+v", snapshot)
+	}
+	// 用同一份快照模拟并发（这正是非原子路径的病根）。
+	res := m.poolDecide(cands, snapshot, time.Now(), true)
+	if len(res.admitted) == 0 {
+		t.Fatalf("三台空闲租约都应通过: %+v", res.rejects)
+	}
+	best := res.admitted[0].cand.Name
+	for i := 0; i < n; i++ {
+		// 同一快照下每次决策都是同一台。
+		if got := m.poolDecide(cands, snapshot, time.Now(), true).admitted[0].cand.Name; got != best {
+			t.Fatalf("同一快照下应稳定选中同一台（herd 的成因）: %s", got)
+		}
+	}
+}
+
+// 没有容量信号时，在途数必须影响打分：串行 claim 6 次也要摊开。
+func TestPoolClaimCountsInflightWithoutCapacitySignal(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	names := []string{"colab-e", "colab-f", "colab-g"}
+	var cands []Candidate
+	for _, n := range names {
+		m.Colab.Leases[n] = poolTestLease(n, "lease-"+n[len(n)-1:], "active", 3*time.Hour)
+		// Sessions/MaxSessions/FreeSessions 全 0：没有槽位信号。
+		c := poolTestCandidate(n, "lease-"+n[len(n)-1:], 0, 0, 0.2, 11000)
+		c.MaxSessions = 0
+		cands = append(cands, c)
+	}
+	got := map[string]int{}
+	for i := 0; i < 6; i++ {
+		adm, inflight := m.ColabAdmissionForPoolClaim(cands, time.Now(), true)
+		if !adm.Admitted {
+			t.Fatalf("第 %d 次派发被拒: %s", i, adm.Reason)
+		}
+		got[adm.Lease.Backend]++
+		if inflight == "" {
+			t.Fatalf("第 %d 次派发没有预留句柄", i)
+		}
+	}
+	if len(got) < 3 {
+		t.Fatalf("无容量信号时 6 次派发仍应摊到 ≥3 台，实际 DIST %v", got)
+	}
+	// 打分本身：在途越多分越低。
+	c := cands[0]
+	if poolScore(c, 0) <= poolScore(c, 1) {
+		t.Fatalf("在途数必须降低分数: %v vs %v", poolScore(c, 0), poolScore(c, 1))
+	}
+}
+
+// 续期：条数不变、到期时间后移；预留已不在时不凭空造一笔。
+func TestInflightRenewKeepsCountAndExtends(t *testing.T) {
+	p := testPolicy()
+	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
+	now := time.Now()
+	if ok, err := m.Colab.RenewInflight("colab-f", InflightTTL, now); err != nil || ok {
+		t.Fatalf("没有预留时续期应返回 ok=false, err=nil: ok=%v err=%v", ok, err)
+	}
+	if err := m.Colab.ReserveInflight("colab-f", InflightTTL, now); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	// T+40s 续期：原到期 T+60s 被后移，条数仍是 1。
+	if ok, err := m.Colab.RenewInflight("colab-f", InflightTTL, now.Add(40*time.Second)); err != nil || !ok {
+		t.Fatalf("续期失败: ok=%v err=%v", ok, err)
+	}
+	if got := m.Colab.InflightCounts(now.Add(80 * time.Second))["colab-f"]; got != 1 {
+		t.Fatalf("续期后 T+80s 应仍算 1 笔在途（旧实现此时已过期）: %d", got)
+	}
+	// 连续 5 次也不能把条数堆起来。
+	for i := 0; i < 5; i++ {
+		if ok, err := m.Colab.RenewInflight("colab-f", InflightTTL, now.Add(50*time.Second)); err != nil || !ok {
+			t.Fatalf("第 %d 次续期失败: ok=%v err=%v", i, ok, err)
+		}
+	}
+	if got := m.Colab.InflightCounts(now.Add(51 * time.Second))["colab-f"]; got != 1 {
+		t.Fatalf("反复续期不应增加条数，实际 %d", got)
+	}
+	// 交还后不能再续期（避免给已结束的派发凭空记账）。
+	m.ReleaseColabInflight("colab-f")
+	if ok, _ := m.Colab.RenewInflight("colab-f", InflightTTL, now.Add(55*time.Second)); ok {
+		t.Fatal("已交还的预留不应能续期")
+	}
+	if got := m.Colab.InflightCounts(now.Add(56 * time.Second)); len(got) != 0 {
+		t.Fatalf("交还 + 续期失败后不应有预留: %+v", got)
 	}
 }

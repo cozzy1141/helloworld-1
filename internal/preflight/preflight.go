@@ -557,9 +557,11 @@ func colabPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 		}
 		return nil, false, "", ""
 	}
-	adm, inflight := mgr.ColabAdmissionForPoolReserved(cands, now, opts.NeedSession)
+	// ROOTFIX-L3FIX5：用原子 claim（读在途 + 打分 + 记预留同一把文件锁）——
+	// 非原子的读-评-写会让一批同时到达的派发各自看到 0 在途，全落同一台。
+	adm, inflight := mgr.ColabAdmissionForPoolClaim(cands, now, opts.NeedSession)
 	if !adm.Admitted {
-		// 拒绝不记账（ColabAdmissionForPoolReserved 返回值里的句柄必为空）。
+		// 拒绝不记账（ColabAdmissionForPoolClaim 返回值里的句柄必为空）。
 		if cache != nil {
 			*cache = poolCache{done: true, rejReason: adm.Reason, rejCode: adm.Code}
 		}
