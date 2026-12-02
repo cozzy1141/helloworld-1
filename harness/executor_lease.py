@@ -224,6 +224,10 @@ class LeaseConfig:
     session_idle: str = "45m"
     timeout: str = "1h"
     detach_grace: str = "90s"
+    #: 断线宽限期过后把仍存活的会话 SIGSTOP 冻结多久。Colab 执行端默认 2h：
+    #: 过夜停放尽量走冻结点恢复，少走冷启动；执行端仍可用 env
+    #: BRIDGE_SESSION_SUSPEND_TTL 覆盖（Colab 侧这里通过 -session-suspend-ttl 注入）。
+    suspend_ttl: str = "2h"
     #: 控制面本地二进制（同时用于计算 sha256）；Colab 侧通过 bridge_url 下载。
     bridge_path: str = ""
     bridge_url: str = ""
@@ -567,6 +571,7 @@ def build_bootstrap(
             "SESSION_IDLE": cfg.session_idle,
             "TIMEOUT": cfg.timeout,
             "DETACH_GRACE": cfg.detach_grace,
+            "SUSPEND_TTL": cfg.suspend_ttl,
             "LOG": cfg.log_path,
             "PIDFILE": cfg.pid_path,
             "RELAY_TOKEN": relay_token,

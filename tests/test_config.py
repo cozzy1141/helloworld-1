@@ -83,6 +83,7 @@ class NamedAccessorsTest(unittest.TestCase):
             self.assertEqual(config.log_backups(), 10)
             self.assertIsNone(config.log_console())
             self.assertEqual(config.lease_session_mem_mb(), 300)
+            self.assertEqual(config.lease_suspend_ttl(), "2h")
             self.assertIsNone(config.admin_password())
             self.assertIsNone(config.colab_token())
             self.assertEqual(config.backup_remote(), "colab-lab-backup:vault")
@@ -101,6 +102,7 @@ class NamedAccessorsTest(unittest.TestCase):
             "COLAB_LAB_LOG_DIR": "~/logs",
             "COLAB_LAB_LOG_LEVEL": "debug",
             "COLAB_LEASE_SESSION_MEM_MB": "512",
+            "COLAB_LEASE_SUSPEND_TTL": "45m",
             "COLAB_LEASE_PROBE_INTERVAL_S": "5",
             "COLAB_LEASE_PROBE_FAIL_LIMIT": "2",
             "COLAB_LEASE_PROBE_DEGRADED_AT": "1",
@@ -112,6 +114,7 @@ class NamedAccessorsTest(unittest.TestCase):
             self.assertEqual(config.log_dir(), Path.home() / "logs")
             self.assertEqual(config.log_level_name(), "DEBUG")
             self.assertEqual(config.lease_session_mem_mb(), 512)
+            self.assertEqual(config.lease_suspend_ttl(), "45m")
             self.assertEqual(config.probe_interval_s(), 5.0)
             self.assertEqual(config.probe_fail_limit(), 2)
             self.assertEqual(config.probe_degraded_at(), 1)
@@ -156,6 +159,9 @@ class SettingsRegistryTest(unittest.TestCase):
             self.assertEqual(str(config.probe_timeout_s()), by_name["COLAB_LEASE_PROBE_TIMEOUT_S"])
             self.assertEqual(
                 str(config.lease_session_mem_mb()), by_name["COLAB_LEASE_SESSION_MEM_MB"]
+            )
+            self.assertEqual(
+                str(config.lease_suspend_ttl()), by_name["COLAB_LEASE_SUSPEND_TTL"]
             )
 
 

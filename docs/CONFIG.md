@@ -16,6 +16,7 @@
 | `COLAB_LAB_LOG_BACKUPS` | int | `10` | 日志轮转保留份数（至少 1） |
 | `COLAB_LAB_LOG_CONSOLE` | bool | 跟随 stderr 是否 tty | 强制日志是否同时打到 stderr |
 | `COLAB_LEASE_SESSION_MEM_MB` | int | `300` | 每个 codeg 会话的内存预算（MiB） |
+| `COLAB_LEASE_SUSPEND_TTL` | str | `2h` | 断线会话冻结保活时长（Go duration；注入 `-session-suspend-ttl`） |
 | `ADMIN_PASS` | str | 空 | 管理员初始口令（配合 `--set-password` 非交互使用） |
 | `COLAB_TOKEN` | str | 空（走凭证库/文件） | Colab OAuth access token（探测用） |
 | `COLAB_LAB_BACKUP_REMOTE` | str | `colab-lab-backup:vault` | vault 备份的 rclone 远端 |

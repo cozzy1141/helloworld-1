@@ -80,6 +80,15 @@ BRIDGE_ACCELERATOR=CPU
 执行端在 `/v1/health` 里自报这些字段，控制面的 Colab 调度模块据此做临期排空、
 保留槽位和 runtime 级 affinity。详见 bridge 仓库 `docs/colab-scheduling.md`。
 
+**断线冻结保活（Phase 2）**：bootstrap 给 `bridge serve` 显式注入
+`-session-suspend-ttl`，默认 **2h**（`COLAB_LEASE_SUSPEND_TTL` /
+控制面 `--lease-suspend-ttl` 可覆盖）。client 断开 → 90s 宽限 → 仍存活的会话
+`SIGSTOP` 冻结、归还会话槽位；2h 内重连 `SIGCONT` 原地续传，超时才销毁。
+这样过夜停放少走冷恢复。冻结进程的 RSS 仍常驻 Colab 内存，执行端的动态容量
+按 `MemAvailable` 把它计入预算；`/v1/health` 的 `suspended_mem_mb` 可直接观测
+这部分常驻占用。**该参数在租约重建（执行端重启）时生效**，改 env 后需
+`--ensure-lease`/重建租约或重启 `bridge serve`。
+
 CPU runtime 仍然占用该 Colab 账号**唯一的 runtime 槽位**：lease 期间普通 GPU job
 如果复用同一 runtime，`run_code` 的 `finally` 会把它拔掉。所以 `sch.rank` 必须把
 lease 占用的账号视为 holding（`overview` 与 `_execute_gpu` 两个调用点都已接入）。

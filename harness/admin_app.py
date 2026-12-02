@@ -229,6 +229,7 @@ class App:
         lease_ttl_s: float | None = DEFAULT_LEASE_TTL_S,
         lease_relay_url: str = lease.DEFAULT_RELAY_URL,
         lease_session_mem_mb: int = 0,
+        lease_suspend_ttl: str = "2h",
         lease_state_file: str | None = None,
         bridge_bin: str | None = None,
         bridge_url: str = "",
@@ -339,6 +340,7 @@ class App:
             display_accelerator="CPU" if lease_accelerator == "" else lease_accelerator,
             relay_url=lease_relay_url,
             session_mem_mb=lease_session_mem_mb,
+            suspend_ttl=lease_suspend_ttl,
             bridge_path=self.bridge_bin,
             bridge_url=self.bridge_url,
             bridge_sha256=self.bridge_sha256,
@@ -4496,6 +4498,12 @@ def main(argv: list[str] | None = None) -> int:
         "env COLAB_LEASE_SESSION_MEM_MB，默认 300）",
     )
     ap.add_argument(
+        "--lease-suspend-ttl",
+        default=config.lease_suspend_ttl(),
+        help="执行端断线会话冻结保活时长（Go duration，如 2h；"
+        "env COLAB_LEASE_SUSPEND_TTL，默认 2h）",
+    )
+    ap.add_argument(
         "--lease-state-file",
         default=str(Path.home() / ".config" / "bridge" / "colab-lease.json"),
         help="发布给 bridge 调度器的公开租约文件（不含 token；空 = 不发布）",
@@ -4748,6 +4756,7 @@ def main(argv: list[str] | None = None) -> int:
         lease_relay_url=args.lease_relay_url,
         lease_ttl_s=(args.lease_ttl if args.lease_ttl and args.lease_ttl > 0 else None),
         lease_session_mem_mb=args.lease_session_mem_mb,
+        lease_suspend_ttl=args.lease_suspend_ttl,
         lease_state_file=args.lease_state_file,
         bridge_bin=args.bridge_bin,
         bridge_url=bridge_url,

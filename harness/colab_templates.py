@@ -26,6 +26,7 @@ SESSION_MEM_MB = @@SESSION_MEM_MB@@
 SESSION_IDLE = @@SESSION_IDLE@@
 TIMEOUT = @@TIMEOUT@@
 DETACH_GRACE = @@DETACH_GRACE@@
+SUSPEND_TTL = @@SUSPEND_TTL@@
 LOG = @@LOG@@
 PIDFILE = @@PIDFILE@@
 RELAY_TOKEN = @@RELAY_TOKEN@@
@@ -570,7 +571,10 @@ def start_bridge():
             "-roots", ROOTS, "-max-jobs", str(MAX_JOBS),
             "-max-sessions", str(MAX_SESSIONS), "-session-idle", SESSION_IDLE,
             "-session-mem-mb", str(SESSION_MEM_MB),
-            "-timeout", TIMEOUT, "-session-detach-grace", DETACH_GRACE]
+            "-timeout", TIMEOUT, "-session-detach-grace", DETACH_GRACE,
+            # 冻结保活时长：过夜停放少走冷恢复。默认 2h，可被
+            # COLAB_LEASE_SUSPEND_TTL / 控制面 --lease-suspend-ttl 覆盖。
+            "-session-suspend-ttl", SUSPEND_TTL]
     env = os.environ.copy()
     env["BRIDGE_TOKEN"] = RELAY_TOKEN
     # 运行时租约：执行端 /v1/health 会把它自报给控制面，调度器据此做

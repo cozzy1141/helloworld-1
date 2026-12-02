@@ -618,6 +618,16 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertIn("bridge-executor/2.0", code)
         self.assertIn("User-Agent", code)
 
+    def test_bootstrap_injects_suspend_ttl(self):
+        # Colab 执行端的冻结保活时长默认 2h（7200s），过夜停放少走冷恢复；
+        # 必须作为显式旗标注入，不能依赖 bridge 二进制里的默认值。
+        code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
+        self.assertIn("SUSPEND_TTL = '2h'", code)
+        self.assertIn('"-session-suspend-ttl", SUSPEND_TTL', code)
+        # 仍可用 LeaseConfig 覆盖（控制面 --lease-suspend-ttl / env）。
+        cfg = el.LeaseConfig(suspend_ttl="45m")
+        self.assertIn("SUSPEND_TTL = '45m'", el.build_bootstrap(cfg, RELAY_TOKEN))
+
     def test_bootstrap_carries_runtime_lease_metadata(self):
         code = el.build_bootstrap(
             self.cfg, RELAY_TOKEN, lease_id="lease-abc", expires_at=1795299999
