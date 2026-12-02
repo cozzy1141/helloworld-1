@@ -37,6 +37,10 @@ SPEC_IDS = (
 )
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
+# acp-remote 的 Go 进程内存软上限（HIB-GOMEMLIMIT：P1 探针的起步档 64MiB）。
+# 只在 spec env 没写 GOMEMLIMIT 时兜底；显式值（例如单机激进档 48MiB）保持不动。
+GOMEMLIMIT = "64MiB"
+
 
 def bump_patch(version: str) -> str:
     """0.1.6 -> 0.1.7；只接受三段数字版本号。"""
@@ -63,6 +67,28 @@ def tarball_sha(dist: Path) -> str:
 
 def spec_path(spec_dir: Path, sid: str) -> Path:
     return spec_dir / f"custom-agent-{sid}.json"
+
+
+def ensure_gomemlimit(platform: dict, sid: str, failures: list[str], check: bool) -> bool:
+    """给 spec 的 env 补 GOMEMLIMIT 默认值；返回是否需要写盘。
+
+    显式设成别的值（激进档 48MiB 等）视为有意覆盖：不动、也不记失败。
+    --check 只把「缺失」记进 failures，不写文件。
+    """
+    env = platform.get("env")
+    if not isinstance(env, dict):
+        if check:
+            failures.append(f"{sid}: 缺少 env 块，无法写 GOMEMLIMIT={GOMEMLIMIT}")
+            return False
+        platform["env"] = {"GOMEMLIMIT": GOMEMLIMIT}
+        return True
+    if "GOMEMLIMIT" in env:
+        return False
+    if check:
+        failures.append(f"{sid}: env 缺少 GOMEMLIMIT={GOMEMLIMIT}")
+        return False
+    env["GOMEMLIMIT"] = GOMEMLIMIT
+    return True
 
 
 def atomic_write_json(path: Path, data: dict) -> None:
@@ -116,8 +142,9 @@ def main() -> int:
             platform = data["spec"]["binary"]["linux-x86_64"]
             old_sha = platform.get("sha256", "")
             old_version = data.get("version", "")
+            env_changed = ensure_gomemlimit(platform, sid, failures, args.check)
             if old_sha == sha:
-                # 已经收敛：幂等，不再 bump。
+                # 已经收敛：幂等，不再 bump；env 缺口仍要补写。
                 new_version = old_version
                 action = "unchanged"
             else:
@@ -128,8 +155,11 @@ def main() -> int:
                 else:
                     platform["sha256"] = sha
                     data["version"] = new_version
-                    atomic_write_json(path, data)
-                    changed += 1
+            if env_changed and not args.check:
+                if action == "unchanged":
+                    action = "env"
+                atomic_write_json(path, data)
+                changed += 1
             print(
                 f"{action:9s} {sid:22s} version={old_version}->{new_version}  "
                 f"sha={old_sha[:12]}->{sha[:12]}"
@@ -149,6 +179,9 @@ def main() -> int:
         got = data["spec"]["binary"]["linux-x86_64"].get("sha256")
         if got != sha:
             bad.append(f"{sid}: sha={got}")
+        env = data["spec"]["binary"]["linux-x86_64"].get("env") or {}
+        if "GOMEMLIMIT" not in env:
+            bad.append(f"{sid}: env 缺少 GOMEMLIMIT={GOMEMLIMIT}")
         if not SEMVER.match(data.get("version", "")):
             bad.append(f"{sid}: version={data.get('version')}")
     if bad:
@@ -156,7 +189,10 @@ def main() -> int:
             print(f"FAIL verify {line}", file=sys.stderr)
         return 5
 
-    print(f"OK specs={len(SPEC_IDS)}/9 changed={changed} sha256={sha}")
+    print(
+        f"OK specs={len(SPEC_IDS)}/9 changed={changed} sha256={sha} "
+        f"gomemlimit={GOMEMLIMIT}"
+    )
     return 0
 
 

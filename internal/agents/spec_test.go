@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -281,5 +282,106 @@ func TestRenderSpecPiDropsCwd(t *testing.T) {
 		if !hasPair(s.Spec.Binary["linux-x86_64"].Args, "-cwd", "/home/collin/bridge") {
 			t.Errorf("%s 的渲染路径不应被 pi 的修复影响: %v", id, s.Spec.Binary["linux-x86_64"].Args)
 		}
+	}
+}
+
+// HIB-GOMEMLIMIT：驱动渲染出的 remote spec 必须带默认 GOMEMLIMIT。
+// P1 探针（reports/hibernate-p1-20261202.md）实测不设时平台期 93.7MiB/252s，
+// 设 64MiB 后 64.2MiB/46s（HWM 70.8MiB）且回合延迟无恶化。
+func TestRenderSpecInjectsGOMEMLimit(t *testing.T) {
+	all := All()
+	if len(all) == 0 {
+		t.Fatal("没有注册任何驱动")
+	}
+	for _, d := range all {
+		spec, err := RenderSpec(opencodeTemplate(), d, "sk-gateway-key")
+		if err != nil {
+			t.Fatalf("%s 渲染失败: %v", d.RegistryID, err)
+		}
+		for plat, tgt := range spec.Spec.Binary {
+			if got := tgt.Env["GOMEMLIMIT"]; got != acpRemoteGOMEMLimit {
+				t.Errorf("%s/%s GOMEMLIMIT = %q，期望 %q", d.RegistryID, plat, got, acpRemoteGOMEMLimit)
+			}
+			// 兜底不能挤掉模板已有 env。
+			if tgt.Env["BRIDGE_CONFIG"] != "/home/collin/.config/bridge/backends.json" {
+				t.Errorf("%s/%s 模板 env 被破坏: %v", d.RegistryID, plat, tgt.Env)
+			}
+			// 兜底值只进 env，不进 argv（避免和密钥混在命令行里）。
+			if hasPair(tgt.Args, "-set", "GOMEMLIMIT="+acpRemoteGOMEMLimit) {
+				t.Errorf("%s/%s GOMEMLIMIT 不应进 -set: %v", d.RegistryID, plat, tgt.Args)
+			}
+		}
+	}
+}
+
+// 模板显式写了 GOMEMLIMIT 时不被兜底覆盖（允许单机/激进档覆盖）。
+func TestRenderSpecKeepsExplicitGOMEMLimit(t *testing.T) {
+	tpl := opencodeTemplate()
+	tgt := tpl.Spec.Binary["linux-x86_64"]
+	tgt.Env["GOMEMLIMIT"] = "48MiB"
+	tpl.Spec.Binary["linux-x86_64"] = tgt
+
+	d, err := MustGet("codebuddy-remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := RenderSpec(tpl, d, "sk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := spec.Spec.Binary["linux-x86_64"].Env["GOMEMLIMIT"]; got != "48MiB" {
+		t.Errorf("显式 GOMEMLIMIT 被覆盖: %q", got)
+	}
+}
+
+// 驱动级 Env 显式设置同样优先于默认值。
+func TestRenderSpecDriverEnvOverridesGOMEMLimit(t *testing.T) {
+	d := Driver{
+		RegistryID:  "pi-remote",
+		DisplayName: "Pi Remote",
+		AdapterPath: "/work/pi-acpinator",
+		DropCwd:     true,
+		Env:         map[string]string{"GOMEMLIMIT": "96MiB"},
+	}
+	spec, err := RenderSpec(opencodeTemplate(), d, "sk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := spec.Spec.Binary["linux-x86_64"].Env["GOMEMLIMIT"]; got != "96MiB" {
+		t.Errorf("驱动 Env 的 GOMEMLIMIT 被覆盖: %q", got)
+	}
+}
+
+// antigravity 走独立渲染路径（RenderAntigravitySpec），不走 RenderSpec，
+// 必须同样带默认 GOMEMLIMIT，否则 9 个 agent 里会漏一个。
+func TestRenderAntigravitySpecInjectsGOMEMLimit(t *testing.T) {
+	raw, err := RenderAntigravitySpec("antigravity-remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec struct {
+		Spec struct {
+			Binary map[string]struct {
+				Env map[string]string `json:"env"`
+			} `json:"binary"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		t.Fatal(err)
+	}
+	tgt, ok := spec.Spec.Binary["linux-x86_64"]
+	if !ok {
+		t.Fatal("antigravity spec 缺少 linux-x86_64 目标")
+	}
+	if got := tgt.Env["GOMEMLIMIT"]; got != acpRemoteGOMEMLimit {
+		t.Errorf("antigravity GOMEMLIMIT = %q，期望 %q", got, acpRemoteGOMEMLimit)
+	}
+}
+
+// 兜底 helper 对 nil map 也不能 panic。
+func TestApplyAcpRemoteGOMEMLimitNil(t *testing.T) {
+	env := applyAcpRemoteGOMEMLimit(nil)
+	if env["GOMEMLIMIT"] != acpRemoteGOMEMLimit {
+		t.Errorf("nil env 未补默认值: %v", env)
 	}
 }
