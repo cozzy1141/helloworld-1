@@ -1,20 +1,24 @@
 # G9 推送自证（普通 push，无 force）
-UTC: 2026-12-02T11:41:25Z
+
+UTC: 2026-12-02T11:44Z
 
 ## 推前 ls-remote
 5c8b37ca8f7c5ce852e88757e6001e7bbe4a6de1	refs/heads/main
-5c8b37ca8f7c5ce852e88757e6001e7bbe4a6de1	refs/heads/oa-14c2-merge-20261202
+5c8b37ca8f7c5ce852e88757e6001e7bbe4a6de1	refs/heads/oa-14c2-merge-20261202   # 检查点 ref（同 main sha）
 
-## push 1 — 分支
-  5c8b37c..63f5450  oa-14c2-merge-20261202 -> oa-14c2-merge-20261202
-## push 2 — main（快进）
-  5c8b37c..63f5450  HEAD -> main
+## push 序列（全部 `git push origin <ref>`，无 --force / --force-with-lease / +refspec）
+1. 5c8b37c..63f5450  oa-14c2-merge-20261202 -> oa-14c2-merge-20261202   # merge + G1–G5 报告/证据
+2. 5c8b37c..63f5450  HEAD -> main                                        # main 快进（线性，未重写既有提交）
+3. 63f5450..ce2e388  oa-14c2-merge-20261202 -> oa-14c2-merge-20261202   # G9 证据提交
+4. 63f5450..ce2e388  HEAD -> main                                        # main 快进
 
-## 推后 ls-remote
+## 中间态 ls-remote（步骤 2 之后）
 63f5450f196f3b98d9c2047031e71e7927aa3fa7	refs/heads/main
 63f5450f196f3b98d9c2047031e71e7927aa3fa7	refs/heads/oa-14c2-merge-20261202
 
-## 判定
-  main == oa-14c2-merge-20261202 == 63f5450f196f3b98d9c2047031e71e7927aa3fa7
-  命令均为 'git push origin <ref>'（无 --force / --force-with-lease / +refspec）
-  main 由 5c8b37c 快进（reflog 线性），未重写任何既有提交
+## 终态（本证据文件的提交再以同样方式普通 push 快进两 ref 之后；实时 ls-remote 两行同 sha）
+规则：main 与 oa-14c2-merge-20261202 始终指向同一提交；main 仅做快进，历史线性可回溯到 5c8b37c。
+
+## 代码树守恒
+main 的代码树 = d3788c82b03963090b55e2eace2ec114e91ce8c7（= 预测树 = 真合并树）；
+其后所有提交只新增 reports/**（docs），不改变 src/tests/worker/public/配置。
