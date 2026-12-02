@@ -161,6 +161,12 @@ export class McpToolRegistry implements McpUiRegistryApi {
     this.route = options.route ?? "/api/mcp";
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.autoConnect = options.autoConnect ?? true;
+    // OBS-1: the registry owns the config store but must also *observe* it.
+    // Without this subscription a store-side add/edit/remove leaves stale
+    // status, tools and — crucially — the failure ("retry") banner on screen
+    // until some unrelated refresh happens. Funnel every store change through
+    // one reconcile path so the banner clears promptly (≤1.8s budget).
+    this.configStore.subscribe(() => this.onConfigStoreChanged());
   }
 
   get tools(): Tool[] {
@@ -320,6 +326,10 @@ export class McpToolRegistry implements McpUiRegistryApi {
       const info = await client.initialize();
       this.assertHandshake(info);
       this.clients.set(id, client);
+      // OBS-1/OBS-2: a successful retry clears that server's failure banner at
+      // once, so the settings "重试" control discharges the red banner instead
+      // of leaving it up until the next full refresh.
+      this.clearFailures(id);
       return this.setStatus(id, {
         state: "connected",
         message: `已连接 · ${info.protocolVersion}（经 /api/mcp 代理）`,
@@ -430,6 +440,35 @@ export class McpToolRegistry implements McpUiRegistryApi {
 
   private pushFailure(server: string, message: string, reason?: McpFailureReason): void {
     this.errors.push({ server, message, ...(reason ? { reason } : {}) });
+    this.notify();
+  }
+
+  /** Drop a server's failure entries (the "retry" banner) without a full notify. */
+  private clearFailures(server: string): void {
+    const id = mcpServerId(server);
+    let changed = false;
+    for (let i = this.errors.length - 1; i >= 0; i--) {
+      if (this.errors[i].server === id) {
+        this.errors.splice(i, 1);
+        changed = true;
+      }
+    }
+    if (changed) this.version++;
+  }
+
+  /**
+   * Reconcile derived state whenever the owned config store changes. Removed
+   * servers drop their status/tools/failures; an edit to a still-present server
+   * invalidates its previous connection failure. Then notify UI subscribers.
+   */
+  private onConfigStoreChanged(): void {
+    const live = new Set(this.configStore.list().map((config) => config.id));
+    for (const id of Array.from(this.statuses.keys())) {
+      if (live.has(id)) continue;
+      this.clearServerTools(id);
+      this.statuses.delete(id);
+    }
+    for (const id of Array.from(live)) this.clearFailures(id);
     this.notify();
   }
 
