@@ -623,7 +623,9 @@ class LeaseManagerTest(unittest.TestCase):
         # 必须作为显式旗标注入，不能依赖 bridge 二进制里的默认值。
         code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
         self.assertIn("SUSPEND_TTL = '2h'", code)
-        self.assertIn('"-session-suspend-ttl", SUSPEND_TTL', code)
+        self.assertIn('"-session-suspend-ttl", suspend_ttl', code)
+        # 远端 env 仍可覆盖控制面默认值（显式旗标不能把 env 关死）。
+        self.assertIn('os.environ.get("BRIDGE_SESSION_SUSPEND_TTL") or SUSPEND_TTL', code)
         # 仍可用 LeaseConfig 覆盖（控制面 --lease-suspend-ttl / env）。
         cfg = el.LeaseConfig(suspend_ttl="45m")
         self.assertIn("SUSPEND_TTL = '45m'", el.build_bootstrap(cfg, RELAY_TOKEN))

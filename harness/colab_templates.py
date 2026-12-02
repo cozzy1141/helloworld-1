@@ -567,6 +567,9 @@ def ensure_roots():
 
 
 def start_bridge():
+    # 远端 env 优先于控制面下发的默认值：运维仍可只改
+    # BRIDGE_SESSION_SUSPEND_TTL 调整冻结窗口，无需重渲染租约。
+    suspend_ttl = os.environ.get("BRIDGE_SESSION_SUSPEND_TTL") or SUSPEND_TTL
     args = [BRIDGE_BIN, "serve", "-connect", RELAY, "-name", NAME,
             "-roots", ROOTS, "-max-jobs", str(MAX_JOBS),
             "-max-sessions", str(MAX_SESSIONS), "-session-idle", SESSION_IDLE,
@@ -574,7 +577,7 @@ def start_bridge():
             "-timeout", TIMEOUT, "-session-detach-grace", DETACH_GRACE,
             # 冻结保活时长：过夜停放少走冷恢复。默认 2h，可被
             # COLAB_LEASE_SUSPEND_TTL / 控制面 --lease-suspend-ttl 覆盖。
-            "-session-suspend-ttl", SUSPEND_TTL]
+            "-session-suspend-ttl", suspend_ttl]
     env = os.environ.copy()
     env["BRIDGE_TOKEN"] = RELAY_TOKEN
     # 运行时租约：执行端 /v1/health 会把它自报给控制面，调度器据此做
