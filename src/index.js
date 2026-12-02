@@ -1383,7 +1383,10 @@ function containerReply() {
       "Cross-Origin-Embedder-Policy": "require-corp",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "no-referrer"
+      // boot 的 stackblitz.com/headless iframe 必须带 Referer：no-referrer 会让该请求
+      // 无 Referer 且永不返回（实测 pending >60s），导致 boot 永远挂起。
+      // 跨源只发 scheme+host（浏览器默认口径），不泄露路径。
+      "Referrer-Policy": "strict-origin-when-cross-origin"
     }
   });
 }
@@ -1632,7 +1635,7 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
 
   function bootTimeoutMs() { var v = Number(window.__piLabBootTimeoutMs); return v > 0 ? v : BOOT_TIMEOUT_MS; }
   function bootElapsedSec() { return bootAt ? Math.max(0, Math.round((Date.now() - bootAt) / 1000)) : 0; }
-  function shortReason(s) { s = String(s || '').replace(/\s+/g, ' '); return s.length > 72 ? s.slice(0, 71) + '…' : s; }
+  function shortReason(s) { s = String(s || '').replace(/\\s+/g, ' '); return s.length > 72 ? s.slice(0, 71) + '…' : s; }
   function clearBootTimers() {
     if (bootTimeoutTimer) { clearTimeout(bootTimeoutTimer); bootTimeoutTimer = null; }
     if (bootTickTimer) { clearInterval(bootTickTimer); bootTickTimer = null; }
@@ -1641,7 +1644,7 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
     var el = $('b-boot');
     if (el) {
       el.className = 'badge ' + (bootState === 'ready' ? 'ok' : bootState === 'failed' ? 'bad' : bootState === 'booting' ? 'warn' : '');
-      el.className = el.className.replace(/\s+$/, '');
+      el.className = el.className.replace(/\\s+$/, '');
       el.textContent = bootState === 'ready' ? '运行时：就绪'
         : bootState === 'booting' ? '运行时：启动中 '
         : bootState === 'failed' ? '运行时：启动失败'
@@ -1943,7 +1946,10 @@ function labReply() {
       "Cross-Origin-Embedder-Policy": "require-corp",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "no-referrer"
+      // boot 的 stackblitz.com/headless iframe 必须带 Referer：no-referrer 会让该请求
+      // 无 Referer 且永不返回（实测 pending >60s），导致 boot 永远挂起。
+      // 跨源只发 scheme+host（浏览器默认口径），不泄露路径。
+      "Referrer-Policy": "strict-origin-when-cross-origin"
     }
   });
 }

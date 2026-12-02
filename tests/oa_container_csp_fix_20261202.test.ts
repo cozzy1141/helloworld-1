@@ -99,6 +99,25 @@ test("F1: /lab 复用 CONTAINER_CSP，frame-src 修复对 /lab 同时生效", ()
   assert.match(assetCsp, /'wasm-unsafe-eval'/, "ASSET_CSP 丢了 'wasm-unsafe-eval'（V2 Pyodide 承重）");
 });
 
+test("F1b: boot 页不能下发 Referrer-Policy: no-referrer（第二根因，实测承重）", () => {
+  const src = readSrc();
+  // 实测：同一份 CSP + 同一页面，只要响应头是 no-referrer，stackblitz.com/headless 的
+  // iframe 请求就没有 Referer 且永不返回（pending >60s）；改成 strict-origin-when-cross-origin
+  // 后 7s boot 完成。所以两个 boot 页都不能再发 no-referrer。
+  for (const fn of ["containerReply", "labReply"]) {
+    const start = src.indexOf(`function ${fn}() {`);
+    assert.ok(start >= 0, `${fn} 未找到`);
+    const end = src.indexOf("__name(", start);
+    const body = src.slice(start, end);
+    assert.doesNotMatch(body, /"Referrer-Policy": "no-referrer"/, `${fn} 又下发 no-referrer：boot 会挂死`);
+    assert.match(
+      body,
+      /"Referrer-Policy": "strict-origin-when-cross-origin"/,
+      `${fn} 应下发 strict-origin-when-cross-origin（跨源只发 origin，满足 stackblitz iframe）`,
+    );
+  }
+});
+
 // ───────────────────────────── F2 ─────────────────────────────
 
 interface LabHarness {
@@ -185,22 +204,33 @@ test("F2: 初始态=待启动，boot 挂死时显示「启动中 Ns」而不是�
   }
 });
 
+test("F2: LAB 内联脚本里的正则必须是双反斜杠（模板字面量会吐掉单 \\s）", () => {
+  const html = readLabHtml(readSrc());
+  // 回归事故：写成 /\s+/g 时，外层模板字面量把它变成 /s+/g，徽标文字里的 “60s”/“frame-src”
+  // 会被当成 s 串替换掉（“60 内完成…frame- rc”）。
+  assert.ok(html.includes("/\\s+/g"), "shortReason 的正则丢了反斜杠（会被替换成 /s+/g）");
+  assert.ok(!html.includes("/s+/g"), "LAB 脚本里出现 /s+/g：模板字面量把 \\s 吃掉了");
+});
+
 test("F2: boot 超时 → 失败态 + 可读原因（不再挂死在启动中/就绪）", async () => {
-  const h = makeLab(() => ({ boot: () => new Promise(() => {}) }), { timeoutMs: 120 });
+  const h = makeLab(() => ({ boot: () => new Promise(() => {}) }), { timeoutMs: 1000 });
   try {
     h.click("btn-boot");
-    await sleep(60);
+    await sleep(80);
     assert.equal(h.bootState().state, "booting");
-    await sleep(200);
+    await sleep(1200);
     const st = h.bootState();
     assert.equal(st.state, "failed");
     assert.match(h.badge(), /^启动失败：启动超时/, `实际 ${h.badge()}`);
     assert.match(st.reason, /启动超时/);
     assert.match(st.reason, /stackblitz\.com/, "失败原因须指向 frame-src（可读、可行动）");
+    // 原因里的秒/域名不得被正则吃掉（\s vs s 回归护栏）
+    assert.match(h.badge(), /1s 内未完成/, `秒数被吃掉了：${h.badge()}`);
+    assert.match(h.badge(), /frame-src/, `frame-src 被吃掉了：${h.badge()}`);
     assert.equal(h.bootBadge(), "运行时：启动失败");
     assert.match(h.win.document.getElementById("b-state").className, /bad/);
     // 超时后允许重试：bootPromise 已释放
-    h.win.__piLabBootTimeoutMs = 120;
+    h.win.__piLabBootTimeoutMs = 500;
     h.click("btn-boot");
     await sleep(20);
     assert.equal(h.bootState().state, "booting", "超时后应可重新进入启动中");
