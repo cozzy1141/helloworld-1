@@ -1,0 +1,113 @@
+TAP version 13
+# {"pi_log":1,"level":"warn","kind":"system","msg":"d1 log write failed","attrs":{"code":"D1_LOG_NO_DB","source":"mcp_proxy","reason":"DB binding missing (DB env var / logs table not configured)","status":200}}
+# Subtest: V3.1 anonymous + credential entry ⇒ 401 fixed body, zero upstream calls
+not ok 1 - V3.1 anonymous + credential entry ⇒ 401 fixed body, zero upstream calls
+  ---
+  duration_ms: 119.464687
+  type: 'test'
+  location: '/tmp/oa-mcp-s5-verify-green/tests/api-collection/s5-verify-green.test.js:88:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    200 !== 401
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///tmp/oa-mcp-s5-verify-green/tests/api-collection/s5-verify-green.test.js:90:12)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)
+  ...
+# Subtest: V3.2 every denial cause is byte-identical (sha256 of raw body)
+not ok 2 - V3.2 every denial cause is byte-identical (sha256 of raw body)
+  ---
+  duration_ms: 37.816857
+  type: 'test'
+  location: '/tmp/oa-mcp-s5-verify-green/tests/api-collection/s5-verify-green.test.js:99:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    anon+secret must be 401
+    
+    200 !== 401
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///tmp/oa-mcp-s5-verify-green/tests/api-collection/s5-verify-green.test.js:115:16)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: V3.3 valid signed token ⇒ 200 and upstream gets configured credential, never the gateway token
+ok 3 - V3.3 valid signed token ⇒ 200 and upstream gets configured credential, never the gateway token
+  ---
+  duration_ms: 14.425676
+  type: 'test'
+  ...
+# Subtest: V3.4 static long-term token also attaches (200)
+ok 4 - V3.4 static long-term token also attaches (200)
+  ---
+  duration_ms: 5.10023
+  type: 'test'
+  ...
+# Subtest: V3.5 credential-free entry + anonymous ⇒ 200 fail-open unchanged
+ok 5 - V3.5 credential-free entry + anonymous ⇒ 200 fail-open unchanged
+  ---
+  duration_ms: 10.752965
+  type: 'test'
+  ...
+# Subtest: V3.5b entry with empty headers map {} ⇒ not gated (200 fail-open)
+ok 6 - V3.5b entry with empty headers map {} ⇒ not gated (200 fail-open)
+  ---
+  duration_ms: 11.659507
+  type: 'test'
+  ...
+# Subtest: V3.6 GET /api/mcp/_servers anonymous ⇒ 200 and no credential values leaked
+ok 7 - V3.6 GET /api/mcp/_servers anonymous ⇒ 200 and no credential values leaked
+  ---
+  duration_ms: 13.757632
+  type: 'test'
+  ...
+# Subtest: V3.7 secret unconfigured ⇒ only the credential step flips; credential-free stays 200
+not ok 8 - V3.7 secret unconfigured ⇒ only the credential step flips; credential-free stays 200
+  ---
+  duration_ms: 15.834546
+  type: 'test'
+  location: '/tmp/oa-mcp-s5-verify-green/tests/api-collection/s5-verify-green.test.js:174:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    
+    200 !== 401
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 401
+  actual: 200
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///tmp/oa-mcp-s5-verify-green/tests/api-collection/s5-verify-green.test.js:176:12)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: V3.8 secret configured but anonymous on credential-free entry ⇒ no auth header emitted
+ok 9 - V3.8 secret configured but anonymous on credential-free entry ⇒ no auth header emitted
+  ---
+  duration_ms: 11.117053
+  type: 'test'
+  ...
+1..9
+# tests 9
+# suites 0
+# pass 6
+# fail 3
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 519.280721

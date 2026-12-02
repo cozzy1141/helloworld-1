@@ -1,0 +1,18 @@
+[1/4] compile Worker + minimal entry
+[2/4] start wrangler dev --local :8811
+ready after 9s (weather=200)
+[3/4] drive with @cocaxcode/api-testing-mcp
+api-testing-mcp server running on stdio
+PASS V5.1 anonymous cred entry ⇒ 401 fixed — ✅ PASS — 3/3 assertions passed
+PASS V5.2 valid token ⇒ 200 + configured upstream credential attached — ✅ PASS — 4/4 assertions passed
+PASS V5.3 wrong token ⇒ 401 — ✅ PASS — 2/2 assertions passed
+PASS V5.4 credential-free entry anonymous ⇒ 200 fail-open, no auth attached — status=200 upstreamAuthHeader=false
+PASS V5.5 denial bodies byte-identical (anon vs wrong token) — ✅ IDÉNTICAS
+PASS V5.6 flow anonymous-deny → valid-pass → wrong-deny — statuses=[401,200,401] (❌ FLOW CON ERRORES — 3/3 pasos ejecutados)
+PASS V5.7 load_test ≤5 concurrent, p50/p95 — p50=354.18ms p95=432.66ms
+PASS V5.8 collection + environment + Postman exported — Colección exportada: 5 requests → /work/one-agent/lane-mcp-s5-merge-20261202-075651/tests/api-collection/api-testing-atm/collection.json
+
+=== V5 SUMMARY ===
+{"total":8,"passed":8,"failed":[]}
+[4/4] stop service and prove port closed
+port 8811 closed
