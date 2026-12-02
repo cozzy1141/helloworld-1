@@ -3,8 +3,9 @@
 - 任务：hibernate-wake 调度 Phase 2 的 bridge 部分（HIB-SCHED-ACCT）
 - 分支：`feat/hibernate-sched-acct-20261202`
 - 基线：`main @ 34fec3e368e8878b725986d0fd6eeaad4c5db9df`
-- 报告写入时的远端 head：`5726e3779a9f30f1b0c70fb9efef637ad18d3396`
-  （本报告自身的提交会使 head 前移；以分支 `git ls-remote` 输出为准）
+- 报告推送后 `git ls-remote` 自证 head：`893cf36570f9eb452dda7d5f525bc805d7e19936`
+  （随后仅更新本行元数据的提交会使 head 再前移一次；最终以分支
+  `git ls-remote` 输出为准）
 - 结论：`HIB-SCHED-ACCT-DONE`
 
 ## 1. 目标与口径
@@ -191,6 +192,6 @@ queue:       waiting=0 path=/home/bridge/.local/state/bridge/exec-queue.json
 - `959b386` feat(sched): plateau-aware admission ledger + wake token bucket
 - `5726e37` fix(sched): serialize in-flight reservations with wake token bucket
 - 远端分支：`origin/feat/hibernate-sched-acct-20261202`
-- 报告写入时 `git ls-remote` 自证 head：`5726e3779a9f30f1b0c70fb9efef637ad18d3396`
+- 报告推送后 `git ls-remote` 自证 head：`893cf36570f9eb452dda7d5f525bc805d7e19936`
 
 HIB-SCHED-ACCT-DONE
