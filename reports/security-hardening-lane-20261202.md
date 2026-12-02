@@ -1,6 +1,6 @@
 # 分发端安全加固 lane（bridge + colab 部署配置）— 2026-12-02 重派版
 
-> 状态：进行中（占位，逐项增量更新）
+> 状态：#1/#2/#4/#5 完成并已提交分支；#3 核实完成（宿主单行改动待控制面执行）；#6 待控制面逐字节同步。控制面 MCP `codeg-mcp` 执行期间持续断连，故 #3 宿主改动、#6 仓库同步、backends.json 数据写入暂 BLOCKED，详见文末"阻断"。
 
 背景：2026-12-02 主代理已完成主机层加固；首派 lane（conv 2148）死于模型网关重试耗尽、无产出，本次为重派。本 lane 只在代码 + compose 层面加固，合入 main 并推远端；部署由 rootfix 监督轮在 L5R5 序列统一执行。
 
@@ -10,10 +10,10 @@
 
 - [x] 1. 删除 SSH 反向隧道 tunnel 服务
 - [x] 2. compose.control.yml .ssh 挂载只读化
-- [ ] 3. colab 容器 .ssh 挂载核实
+- [~] 3. colab 容器 .ssh 挂载核实（核实结论：不使用 → 删除；宿主单行改动待控制面）
 - [x] 4. local 后端 allowed_roots 白名单收紧
 - [x] 5. relay 注册绑定租约
-- [ ] 6. config-guard 仓库同步
+- [~] 6. config-guard 仓库同步（方案就绪；逐字节同步待控制面 MCP 恢复）
 
 ---
 
@@ -181,7 +181,8 @@
 3. **relay 后滚**：重建/滚动 relay 组（`bridge-relay` / 控制面 relay group）。执行端未全量带 lease 的过渡期可临时设 `BRIDGE_RELAY_LEASE_GRACE=1`，确认后移除。
 4. **bridge-control compose 服务 recreate**：`transcript-sync`、`path-mirror` 因 volume 变更必须 `docker compose up -d --force-recreate`（仅 restart 不应用新挂载）。
 5. **data**：备份后写 `~/.config/bridge/backends.json` 的 `allowed_roots.local`（第 4 节目标值），非重启、即时生效。
-6. **config-guard**：部署同步后的 `config-guard.sh` → `/usr/local/bin/config-guard`、`canonical/code.stickland.top` → `/opt/canonical/`，重载 config-guard 定时器。
+6. **config-guard**：部署**同步后**的 `config-guard.sh` → `/usr/local/bin/config-guard`、`canonical/code.stickland.top` → `/opt/canonical/`，重载 config-guard 定时器。
+   - **安全红线**：在 #6 仓库同步完成前，**禁止**从仓库部署 config-guard/canonical 到宿主。仓库现仍是旧的 `listen 443 ssl` 版本，若据此部署会覆盖宿主已修好的 1443 proxy_protocol 配置，并把正确的 1443 配置判为漂移→回滚→冲掉 443 隧道入口（正是 2026-12-02 事故的回归路径）。宿主 `/usr/local/bin/config-guard` 与 `/opt/canonical/` 保持主代理已更新的版本不变。
 
 需要重建的容器：`bridge-relay`（或控制面 relay 组）、`bridge-control` 下的 `transcript-sync`/`path-mirror`、`colab`。顺序：colab 执行端 → relay → control compose 服务。
 
