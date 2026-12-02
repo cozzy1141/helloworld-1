@@ -922,10 +922,13 @@ func (c *Client) PushDirStream(ctx context.Context, localDir, remoteDir string, 
 	}
 	// GetBody 供重定向重放：返回基于同一 fd 的 SectionReader（pread，独立偏移，
 	// 不与主 fd 的读游标打架），无需重新 open 已 unlink 的路径。
+	// 注意：body 包成 io.NopCloser(spool)，不让 transport 在首发送完后关闭
+	// 这个 fd——否则 307 重定向时 GetBody 会读一个已关闭的文件。fd 由本函数的
+	// defer spool.Close() 统一关闭。
 	getBody := func() (io.ReadCloser, error) {
 		return io.NopCloser(io.NewSectionReader(spool, 0, size)), nil
 	}
-	return size, c.putTar(ctx, remoteDir, spool, size, getBody)
+	return size, c.putTar(ctx, remoteDir, io.NopCloser(spool), size, getBody)
 }
 
 // PullDir 从远端拉取目录并解压到本地；返回文件数。

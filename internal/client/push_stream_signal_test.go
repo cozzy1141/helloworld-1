@@ -17,9 +17,13 @@ package client
 // 此测试应 FAIL（残留 1 个文件）；修复后 PASS。
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -194,4 +198,50 @@ func listSpool(dir string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// TestPushDirStreamRedirectReplay：修复改用 fd + GetBody(io.NewSectionReader) 后，
+// 307 重定向重放仍要能完整重发 body。这里同时锁住一个细节：body 必须包成
+// io.NopCloser，否则 transport 首发送完就关闭 fd，重放读到「file already closed」。
+func TestPushDirStreamRedirectReplay(t *testing.T) {
+	src := writeTree(t, map[string]string{
+		"a.txt":     strings.Repeat("redirect replay payload\n", 20000),
+		"sub/b.bin": strings.Repeat("\x00\x01\x02\x03", 4096),
+	})
+	spool := t.TempDir()
+	t.Setenv("BRIDGE_SYNC_SPOOL_DIR", spool)
+
+	var replayLen int64
+	var replayCalls int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/fs/put", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // 首发送：收完丢掉
+		w.Header().Set("Location", "/replay")
+		w.WriteHeader(http.StatusTemporaryRedirect) // 307：保方法保 body，触发 GetBody
+	})
+	mux.HandleFunc("/replay", func(w http.ResponseWriter, r *http.Request) {
+		replayCalls++
+		if r.Method != http.MethodPost {
+			t.Errorf("307 重放应是 POST，实际 %s", r.Method)
+		}
+		replayLen, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := New(Backend{Name: "t", URL: srv.URL})
+	size, err := c.PushDirStream(context.Background(), src, "/work/redir", 0)
+	if err != nil {
+		t.Fatalf("307 重定向推送应成功: %v", err)
+	}
+	if replayCalls != 1 {
+		t.Fatalf("应恰好重放 1 次，实际 %d", replayCalls)
+	}
+	if replayLen != size {
+		t.Fatalf("重放 body 长度不等：首发 %d，重放 %d", size, replayLen)
+	}
+	if names, _ := listSpool(spool); len(names) != 0 {
+		t.Fatalf("重定向重放后 spool 应无残留，实际 %v", names)
+	}
 }
