@@ -153,6 +153,22 @@
 | 强制项 | 全程未使用 `--force` / `--force-with-lease` |
 | 推送后 `git ls-remote` 自证 | 见紧随其后的「推送后自证」小节（由推送后实测填写，附原始输出） |
 
+## 推送后自证（post-push `git ls-remote`，原始输出）
+
+第一轮：工作分支 `8fd11ff..8e432a3`，主头 `197f7f9..8e432a3`（fast-forward，普通 push）。
+
+```
+$ timeout 90 git ls-remote https://github.com/stickland1101/one-agent.git \
+    refs/heads/main refs/heads/oa-d1log-merge-20261202 refs/heads/oa-d1-log-fix-20261202
+8e432a3535bd717e6389d18c2d8f286018278c6a	refs/heads/main
+8495566fd3470420da9ce7b6d6dd509672752e78	refs/heads/oa-d1-log-fix-20261202
+8e432a3535bd717e6389d18c2d8f286018278c6a	refs/heads/oa-d1log-merge-20261202
+```
+
+- 主头：`197f7f90fbd86f811ab34f82830633a61da790a0` → **`8e432a3535bd717e6389d18c2d8f286018278c6a`**（普通 push，无 `--force`；推送前实测主头仍为 `197f7f90`，无并发推进）。
+- 合入 commit `41fb553ebc1a8e0d011e799458841012b14bf11a` 已成 main 祖先，合成树 `6ea6e87a3245b2d5c0e540455a3a3e1ac0c1d78d` 即 main 树。
+- 本条自证记录会以一个后续 docs 提交（commit message `docs(d1log-merge): post-push ls-remote self-attestation`）落到 main；该提交自身的新 head 可用同一条 `git ls-remote` 再核。
+
 ## 回滚预案
 
 1. 首选（保留历史、可审计）：`git revert -m 1 41fb553ebc1a8e0d011e799458841012b14bf11a` 后普通 `git push`。
