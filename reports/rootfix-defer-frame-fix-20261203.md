@@ -126,33 +126,72 @@ ok  github.com/stickland1101/bridge/cmd/acp-remote  0.442s
 
 ## 5. 门禁与基线对照
 
-### 5.1 `internal/server` 时序 flake 定性（待补：基线 `-count=5` 对照）
+所有对照组**串行执行**（本机 nproc=2）：`internal/server` 的孤儿扫描/进程树测试会扫描整机进程，
+并发跑两套对照会互相污染（这也是下面失败率波动的来源之一）。
 
-分支 `fd5da1a` 上 `go test ./internal/server -count=5`：**EXIT=1**，失败集
-`{TestLifecycleObservableEndToEnd (lifecycle_test.go:115 life 未进入 EXITED)}`
-（来源：上一回合转录）。首回合另见 `TestQueueIsFIFOWithLivePositions`、
-`TestDestroyEscapedSkipsPIDReuse`。
+### 5.1 `internal/server` 时序 flake 定性：**预存 flake，两边同源**
 
-同法隔离复跑（分支）：
-- `-run TestQueueIsFIFOWithLivePositions -count=20` → **0 次失败**；
-- `-run TestQueueIsFIFOWithLivePositions -cpu 1,2,8` 单跑 → 通过；
-- `go test ./internal/server -count=1 -cpu 1,2,8` → `--- FAIL: TestDestroyEscapedSkipsPIDReuse`。
+同一台机器、同一测试二进制形状，基线 `a94f853` 与分支 `fd5da1a` 交替/串行复跑：
 
-即：失败只在包内高并发/多轮次下出现，且落在**不同**测试上 → 典型并发时序 flake。
-结构性论据：`internal/server` 不 import `cmd/acp-remote`（Go 的 `cmd` 包不可被 import），
-本刀改动不可能影响该包。
+| # | 树 | 命令 | EXIT | 失败集 |
+|---|-----|------|------|--------|
+| 1 | 基线 | `-count=5` | 0 | — |
+| 2 | 基线 | `-count=5`（复跑） | 0 | — |
+| 3 | 分支 | `-count=5`（上一回合，来源：转录） | 1 | `TestLifecycleObservableEndToEnd` |
+| 4 | 分支 | `-count=5` | 1 | `TestSnapshotSessionTreeIncludesSelfGroupedDescendant`, `TestLifecycleObservableEndToEnd` |
+| 5 | 基线 | `-count=3` | 0 | — |
+| 6 | 基线 | `-count=3` | **1** | `TestOrphanScanMaxKillsTruncates` |
+| 7 | 基线 | `-count=3` | **1** | `TestOrphanScanMaxKillsTruncates` |
+| 8 | 分支 | `-count=3` | **1** | `TestDestroyEscapedSkipsLiveSession` |
+| 9 | 分支 | `-count=3` | 0 | — |
+| 10 | 分支 | `-count=3` | 0 | — |
 
-基线 `a94f853` 同法 `-count=5` 结果：**待补**。
+**基线失败率 2/5，分支 4/6**（含上一回合），两边均只在包内高并发/多轮次下偶发，
+且**落在不同测试上**。
+
+同一失败类（进程树/状态轮询的比赛），两侧逐字对照：
+
+| 侧 | 测试 | 断言原文 | 失败原因 |
+|----|------|----------|----------|
+| 基线 | `TestOrphanScanMaxKillsTruncates` | `测试树应含 4 个 pgid（根组 + 3 个逃逸组），实际 map[174098:true 174099:true]` | 启动后立刻拍快照，`setsid` 子进程还没 fork 出来（观测到 2/3 个，期望 4 个） |
+| 分支 | `TestDestroyEscapedSkipsLiveSession` | `应恰有 1 个逃逸进程，实际 []` | 同上：逃逸子进程尚未出现 |
+| 分支 | `TestSnapshotSessionTreeIncludesSelfGroupedDescendant` | `快照应含 2 个 pgid（根组 + setsid 逃逸组），实际 map[164601:true]` | 同上 |
+| 分支 | `TestLifecycleObservableEndToEnd` | `lifecycle_test.go:115: 会话 life 未进入 EXITED，当前 (absent)` | 断线/销毁宽限与状态轮询的比赛，会话已先被回收，快照里读到 absent |
+| 分支 | `TestQueueIsFIFOWithLivePositions` | `位置反馈不对：a=[1] c=[3 2]` | 只在全量 `./...` 高负载下出现；单测 `-count=20` **0 次失败**，`-cpu 1,2,8` 单跑通过 |
+| 分支 | `TestDestroyEscapedSkipsPIDReuse` | — | 只在 `-cpu 1,2,8` 多 CPU 轮次下出现（首回合） |
+
+**结构性论据（决定性）**：`internal/server` 不 import `cmd/acp-remote`，
+Go 的 `cmd` 包也不可被任何包 import（`grep` 结果：仅注释提及，无 import 边）。
+本刀改动只落在 `cmd/acp-remote/deferred.go`，**不存在影响 `internal/server` 的代码路径**；
+上述差异纯属概率性时序 flake 的抽样波动。
+
+结论：`internal/server` 为**预存时序 flake**（两边皆现、同类同因、无代码依赖），
+不归因于本刀。
 
 ### 5.2 全量 `go test ./... -count=1`
 
-| 运行 | 提交 | EXIT | ok 包数 | 失败集 |
-|------|------|------|---------|--------|
-| 基线（首回合） | `a94f853` | 0 | 47 | — |
-| 基线（复跑 #2） | `a94f853` | **0** | 47 | — |
-| 分支（首回合） | `fd5da1a` | 1 | 46 | `TestQueueIsFIFOWithLivePositions`（internal/server） |
-| 分支（复跑 #2） | `fd5da1a` | 待补 | 待补 | 待补 |
-| 基线（复跑 #3） | `a94f853` | 待补 | 待补 | 待补 |
+| # | 树 | EXIT | ok 包数 | 失败集 |
+|---|-----|------|---------|--------|
+| 1 | 基线 `a94f853`（首回合） | 0 | 47 | — |
+| 2 | 基线 `a94f853` | 0 | 47 | — |
+| 3 | 分支 `fd5da1a`（首回合） | 1 | 46 | `TestQueueIsFIFOWithLivePositions`（internal/server，见 §5.1） |
+| 4 | 分支 `fd5da1a`（收尾） | **0** | **47** | — |
+| 5 | 基线 `a94f853`（收尾） | **0** | **47** | — |
+
+收尾轮次：**分支与基线同法各跑一次，均 EXIT=0 / 47 ok**，失败集为空。
+
+（过程备注：基线收尾第 1 次全量跑出现 `internal/*` 大面积 `[build failed]`，错误为
+`link: cannot open file /tmp/.cache/go-build/...: no such file or directory`——是
+GOCACHE 被外部并发清理造成的**构建缓存损坏**，非测试失败；`go build ./...` 复验
+EXIT=0 后原样重跑即得 §5.2 第 5 行结果。）
+
+### 5.3 本刀门禁
+
+```
+go vet ./cmd/acp-remote                                  # 干净
+go test ./cmd/acp-remote -count=1                        # ok  59.8s（既有 deferred 测试全绿）
+go test ./cmd/acp-remote -count=1 -run '<5 个新测试>'     # 5/5 PASS（红态 4/5 FAIL）
+```
 
 ## 6. 提交
 
@@ -160,5 +199,18 @@ ok  github.com/stickland1101/bridge/cmd/acp-remote  0.442s
 |------|------|
 | `4ff93e7` | test(acp-remote): ROOTFIX-DEFERFRAME 复现——deferred initialize 帧多行（**红**） |
 | `fd5da1a` | fix(acp-remote): ROOTFIX-DEFERFRAME 拼帧紧凑化，deferred 应答恒为单行（**绿**） |
+| `cef9e38` | docs(reports): ROOTFIX-DEFERFRAME 修复报告草稿（基线对照数字待补） |
+| 本提交 | docs(reports): ROOTFIX-DEFERFRAME 补齐基线/全量对照 |
+
+## 7. 遗留与后续建议
+
+1. **部署**：本刀未部署（分支-only）。acp-remote 0.1.22 打包/部署与探针复验（conv
+   2255 同场景：全租约 cooldown/reserve 窗口下派发）由监督在合入 main 后执行。
+2. **`internal/server` 预存 flake**：建议另开一刀，把进程树断言改为「带超时轮询直到
+   看到期望 pgid 数」（`waitFor` 模式，已有 `waitAllDead` 之类工具可参照），
+   以及生命周期断言避免「已回收即 absent」的竞态。本刀不动，避免越界。
+3. **同类回归防护**：`internal/sessionclient`、`mcp_ready.go` 的帧路径已审计为安全，
+   但 `writeUpstream` 的 `json.Valid` 兜底目前只覆盖 deferred 路径；若将来新增
+   「自造帧」出口，应统一走同一兜底。
 
 ROOTFIX-DEFERFRAME-DONE
