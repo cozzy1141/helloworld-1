@@ -42,6 +42,28 @@ type remoteSpecPlatform struct {
 	SHA256  string            `json:"sha256"`
 }
 
+// acpRemoteGOMEMLimit 是 acp-remote（Go 进程）默认的软内存上限。
+//
+// 取值依据 P1 探针（reports/hibernate-p1-20261202.md）：不设 GOMEMLIMIT 时
+// 平台期 93.7MiB / 252s；64MiB 时平台期 64.2MiB / 46s（HWM 70.8MiB）、
+// GC 50 次、回合延迟无恶化。48MiB 是激进档（47MiB / 32s），大 workspace
+// 预同步有 GC 背靠背风险，须配 -sync-max-mb 上限后再另议，本版只上 64MiB。
+//
+// 语义是兜底而非强制：spec 模板 env 或驱动 Env 显式写了 GOMEMLIMIT 时保持
+// 原值（mergeEnv 先落模板/驱动值，这里只在缺失时补），单机仍可覆盖。
+const acpRemoteGOMEMLimit = "64MiB"
+
+// applyAcpRemoteGOMEMLimit 在 env 缺失 GOMEMLIMIT 时补默认值。
+func applyAcpRemoteGOMEMLimit(env map[string]string) map[string]string {
+	if env == nil {
+		env = make(map[string]string, 1)
+	}
+	if _, ok := env["GOMEMLIMIT"]; !ok {
+		env["GOMEMLIMIT"] = acpRemoteGOMEMLimit
+	}
+	return env
+}
+
 // RenderAntigravitySpec 按驱动渲染指定 registryID 的 spec JSON。
 // registryID 为 antigravity-remote 时是正式注册；其它值（如一次性
 // test-antigravity-20261126）是验证注册，名字与 BRIDGE_MARK 会带 test
@@ -102,7 +124,7 @@ func RenderAntigravitySpec(registryID string) ([]byte, error) {
 					Archive: "http://127.0.0.1:18766/acp-remote.tar.gz",
 					Cmd:     "./acp-remote",
 					Args:    args,
-					Env: map[string]string{
+					Env: applyAcpRemoteGOMEMLimit(map[string]string{
 						"ACP_REMOTE_ENV_FILE":        "/home/collin/.config/bridge/acp-remote.env",
 						"BRIDGE_CONFIG":              "/home/collin/.config/bridge/backends.json",
 						"BRIDGE_HEARTBEAT":           "20",
@@ -112,7 +134,7 @@ func RenderAntigravitySpec(registryID string) ([]byte, error) {
 						"BRIDGE_SHIM_RESUME":         "1",
 						"CODEG_ACP_HOST_TOOLS":       "agent",
 						"UV_THREADPOOL_SIZE":         "2",
-					},
+					}),
 					SHA256: antigravityACPRemoteSHA256,
 				},
 			},
@@ -366,7 +388,8 @@ func mergeEnv(base map[string]string, d Driver, authKey string) map[string]strin
 	if d.ModelConfig.Kind == ModelEnv && d.ModelConfig.EnvKey != "" && d.ModelConfig.Model != "" {
 		out[d.ModelConfig.EnvKey] = d.ModelConfig.Model
 	}
-	return out
+	// acp-remote 自身的内存软上限（HIB-GOMEMLIMIT）：仅在模板/驱动都没写时兜底。
+	return applyAcpRemoteGOMEMLimit(out)
 }
 
 // LoadSpec 读取并解析一个 spec 文件。
