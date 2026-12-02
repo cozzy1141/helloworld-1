@@ -735,7 +735,7 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 					// initialize/session/load，而执行端已经收过旧进程的 stdin。
 					// 把新字节平移到执行端的偏移之后接着发；否则新日志的
 					// [0,end) 与 StdinOff=N 不重叠，会被判成 fatal 并丢掉会话。
-					if stdinOff > cfg.Input.Base() {
+					if cfg.Input.Base() != stdinOff {
 						cfg.Input.RebaseTo(stdinOff)
 						cfg.Logf("SESSION-RESUME-REBASE stdin_off=%d（新进程输入接在旧 stdin 之后）", stdinOff)
 					}
