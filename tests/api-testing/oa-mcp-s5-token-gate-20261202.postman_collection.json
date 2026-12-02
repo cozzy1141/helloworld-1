@@ -1,0 +1,84 @@
+{
+  "info": {
+    "name": "OA-MCP S5=A · gateway token gate on the credential-attach step",
+    "description": "Black-box HTTP collection for the OA-MCP S5=A ruling (owner 2026-12-02 13:43 #11, revised C2).\n\nOnly the credential-attach step requires a gateway token. Requests against an entry that carries configured upstream headers must present a valid token or be refused with 401 `MCP_AUTH_REQUIRED` (zero upstream bytes, no silent attach). Entries without configured credentials, the `_servers` listing and `_token` minting stay fail-open.\n\nSecrets: `{{OA_GATEWAY_TOKEN}}` is supplied through the active api-testing environment at run time. It is deliberately NOT in this file - a collection is shareable, a token is not. Use a short-lived minted token (`POST /api/mcp/_token`) for real runs.\n\nFolders map to api-testing tags: `s5-ok` (2xx expected) and `s5-denied` (401 expected, which is the assertion for these cases).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "BASE_URL", "value": "http://127.0.0.1:9912" },
+    { "key": "OA_GATEWAY_TOKEN", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "s5-ok",
+      "item": [
+        {
+          "name": "s5-ok-1 credential entry + valid token ⇒ 200 and the configured credential is attached",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "content-type", "value": "application/json" },
+              { "key": "authorization", "value": "Bearer {{OA_GATEWAY_TOKEN}}" }
+            ],
+            "url": { "raw": "{{BASE_URL}}/api/mcp/filesystem", "host": ["{{BASE_URL}}"], "path": ["api", "mcp", "filesystem"] },
+            "body": { "mode": "raw", "raw": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// expected: 200, x-oa-mcp-auth: ok, upstream saw the CONFIGURED credential (not the gateway token)"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "s5-ok-2 credential-free entry + no token ⇒ 200 (fail-open unchanged)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "content-type", "value": "application/json" }],
+            "url": { "raw": "{{BASE_URL}}/api/mcp/weather", "host": ["{{BASE_URL}}"], "path": ["api", "mcp", "weather"] },
+            "body": { "mode": "raw", "raw": "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" }
+          }
+        },
+        {
+          "name": "s5-ok-3 _servers listing + no token ⇒ 200 (enumeration is not gated)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{BASE_URL}}/api/mcp/_servers", "host": ["{{BASE_URL}}"], "path": ["api", "mcp", "_servers"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "s5-denied",
+      "item": [
+        {
+          "name": "s5-denied-1 credential entry + no token ⇒ 401 MCP_AUTH_REQUIRED",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "content-type", "value": "application/json" }],
+            "url": { "raw": "{{BASE_URL}}/api/mcp/filesystem", "host": ["{{BASE_URL}}"], "path": ["api", "mcp", "filesystem"] },
+            "body": { "mode": "raw", "raw": "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}" }
+          }
+        },
+        {
+          "name": "s5-denied-2 credential entry + wrong token ⇒ 401 MCP_AUTH_REQUIRED",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "content-type", "value": "application/json" },
+              { "key": "authorization", "value": "Bearer not-the-gateway-token" }
+            ],
+            "url": { "raw": "{{BASE_URL}}/api/mcp/filesystem", "host": ["{{BASE_URL}}"], "path": ["api", "mcp", "filesystem"] },
+            "body": { "mode": "raw", "raw": "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}" }
+          }
+        }
+      ]
+    }
+  ]
+}

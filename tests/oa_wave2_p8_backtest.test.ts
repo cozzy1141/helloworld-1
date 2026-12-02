@@ -217,6 +217,9 @@ test("W1 allowlisted server: Worker proxies JSON-RPC, forwards session only, log
     MCP_SERVERS: JSON.stringify({
       [SERVER_ID]: { url: UPSTREAM, headers: { authorization: "Bearer UPSTREAM" } },
     }),
+    // S5=A: a credential-bearing entry is only callable with a proven gateway
+    // token. Before S5=A this test relied on the unauthenticated attach.
+    MCP_GATEWAY_TOKEN: "p8-gateway-token",
     DB,
   };
 
@@ -225,7 +228,7 @@ test("W1 allowlisted server: Worker proxies JSON-RPC, forwards session only, log
     headers: {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
-      authorization: "Bearer BROWSER-SECRET",
+      authorization: "Bearer p8-gateway-token",
       cookie: "sid=1",
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),

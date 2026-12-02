@@ -1,14 +1,18 @@
 /**
- * OA-MCP-AUTH-B-FAILOPEN regression (owner decision 2026-12-01 12:54).
+ * OA-MCP-AUTH-B regression (owner decision 2026-12-01 12:54).
  *
  * Model B: the browser holds the gateway credential and calls the Worker with
  * `Authorization: Bearer <token>`; the Worker validates it and only then
  * attaches the configured upstream `headers`.
  *
- * Fail-open: when the credential infrastructure is absent (token unset) or the
- * presented token is missing/invalid, the call is NOT blocked — it degrades to
- * "no upstream credentials" (`x-oa-mcp-auth: degraded`) and the response is
- * still produced by the upstream. `MCP_AUTH_MODE=closed` restores 1528's 401.
+ * SUPERSEDED IN PART by S5=A (owner ruling 2026-12-02 13:43 #11, revised C2):
+ * the `degraded` pass-through (forward the call with the configured credentials
+ * silently stripped) and the `open` unauthenticated attach are gone. A
+ * credential-bearing entry now requires a valid token; otherwise the attach is
+ * refused with 401 `MCP_AUTH_REQUIRED` and zero upstream bytes. B1/B4/B5/B9
+ * are rewritten below to assert the new rule (each one is *stronger*: zero
+ * upstream calls instead of "still works without credentials"). B6 — the
+ * credential-free entry that must stay fail-open — is unchanged.
  *
  * Run: bash tests/run_oa_mcp_auth_b_20261201.sh
  */
@@ -66,15 +70,15 @@ function call(env: McpProxyEnv, headers: Record<string, string> = {}, path = `/a
   );
 }
 
-// --- fail-open: no secret configured ---------------------------------------
+// --- S5=A: credential entries require a token (was: fail-open attach) ------
 
-test("B1 unset MCP_GATEWAY_TOKEN ⇒ fail-open: call passes with configured credentials", async () => {
+test("B1 unset MCP_GATEWAY_TOKEN ⇒ attach refused, zero upstream calls (S5=A)", async () => {
   const { res, calls, logs } = await call(credEnv());
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get("x-oa-mcp-auth"), "open");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].headers.get("authorization"), UPSTREAM_AUTH, "legacy behaviour is preserved");
-  assert.equal(logs[0]?.auth, "open");
+  assert.equal(res.status, 401, "an unconfigured gateway must not attach unauthenticated");
+  assert.equal(res.headers.get("x-oa-mcp-auth"), "denied");
+  assert.equal(calls.length, 0, "no upstream socket, so no configured credential can leak");
+  assert.equal(((await res.json()) as { code: string }).code, "MCP_AUTH_REQUIRED");
+  assert.equal(logs[0]?.auth, "denied");
 });
 
 test("B2 unset secret + MCP_AUTH_MODE=closed ⇒ 401 with zero upstream calls", async () => {
@@ -103,20 +107,19 @@ test("B3 static browser token ⇒ ok: upstream gets configured header, never the
   assert.equal(logs[0]?.auth, "ok");
 });
 
-test("B4 secret set + no token ⇒ fail-open degrade (200, credentials stripped, not 401)", async () => {
+test("B4 secret set + no token ⇒ 401, credentials never attached (S5=A replaced degrade)", async () => {
   const { res, calls, logs } = await call(credEnv({ MCP_GATEWAY_TOKEN: GATEWAY_TOKEN }));
-  assert.equal(res.status, 200, "fail-open must not block the main flow");
-  assert.equal(res.headers.get("x-oa-mcp-auth"), "degraded");
-  assert.equal(calls.length, 1, "degraded calls still reach the upstream");
-  assert.equal(calls[0].headers.get("authorization"), null, "gateway credentials must not leak to anonymous callers");
-  assert.equal(logs[0]?.auth, "degraded");
+  assert.equal(res.status, 401, "a silent credential-stripping pass-through is no longer allowed");
+  assert.equal(res.headers.get("x-oa-mcp-auth"), "denied");
+  assert.equal(calls.length, 0, "zero upstream bytes: nothing was forwarded without credentials");
+  assert.equal(logs[0]?.auth, "denied");
+  assert.equal(logs[0]?.authReason, "token_missing", "the cause is logged, never returned");
 });
 
-test("B5 secret set + wrong/expired token ⇒ degraded in open mode, 401 in closed mode", async () => {
+test("B5 secret set + wrong/expired token ⇒ 401 in open mode too (no mode can attach)", async () => {
   const open = await call(credEnv({ MCP_GATEWAY_TOKEN: GATEWAY_TOKEN }), { authorization: "Bearer nope" });
-  assert.equal(open.res.status, 200);
-  assert.equal(open.res.headers.get("x-oa-mcp-auth"), "degraded");
-  assert.equal(open.calls[0].headers.get("authorization"), null);
+  assert.equal(open.res.status, 401, "MCP_AUTH_MODE=open is not a licence to attach");
+  assert.equal(open.calls.length, 0);
 
   const closed = await call(credEnv({ MCP_GATEWAY_TOKEN: GATEWAY_TOKEN, MCP_AUTH_MODE: "closed" }), {
     authorization: "Bearer nope",
@@ -216,9 +219,9 @@ test("B9 McpClient sends the browser credential; the Worker strips it before ups
   assert.equal(seen[0]?.auth, `Bearer ${GATEWAY_TOKEN}`, "client must present the browser-held token");
 
   // Anonymous browser (no credential) ⇒ no Authorization on the wire; the
-  // Worker still answers (fail-open degrade) instead of blocking.
+  // Worker refuses the attach (S5=A) instead of silently degrading.
   const anonClient = new McpClient({ server: SERVER_ID, workerBase: WORKER, fetchImpl: gatewayFetch });
-  await anonClient.initialize();
+  await assert.rejects(() => anonClient.initialize(), /MCP|401|unauthor/i);
   assert.equal(seen[seen.length - 1]?.auth, null);
   client.setAuthToken("rotated-in-memory");
 });

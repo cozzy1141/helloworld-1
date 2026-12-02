@@ -25,6 +25,11 @@
  * `MCP_SERVER_NOT_ALLOWED`; a target that is not https / is a private address
  * returns 403 `MCP_SSRF_BLOCKED`; a redirect returns 502 (never followed).
  *
+ * Credential attach (S5=A, owner ruling 2026-12-02 13:43 #11): an allowlisted
+ * entry that carries configured upstream `headers` is callable only with a valid
+ * gateway token; otherwise 401 `MCP_AUTH_REQUIRED` and zero upstream bytes. All
+ * other routes/entries stay fail-open.
+ *
  * Cross-origin policy (audit 1708 / `oa-cors-servers-audit-20261202` §7-S1+S2):
  * no `access-control-allow-origin` is emitted unless `MCP_PROXY_ORIGIN` names the
  * caller's origin (comma-separated list; `*` = escape hatch), and a request
@@ -84,14 +89,19 @@ export interface McpProxyEnv {
    * Long-term gateway secret (Worker secret, or entered by the operator at
    * runtime). Model B: the browser holds this credential and presents it as
    * `Authorization: Bearer <token>`; the Worker validates it before attaching
-   * the configured upstream `headers`. Unset ⇒ fail-open (`open`), i.e. the
-   * gateway keeps today's behaviour instead of blocking the main flow.
+   * the configured upstream `headers`.
+   *
+   * S5=A (owner ruling 2026-12-02 13:43 #11, revised C2): the token is required
+   * **for the credential-attach step only**. Unset ⇒ attach is refused (401
+   * `MCP_AUTH_REQUIRED`); it is never a licence to attach unauthenticated, and
+   * it never blocks entries that carry no configured credentials.
    */
   MCP_GATEWAY_TOKEN?: string;
   /**
-   * `open` (default, owner decision 2026-12-01) ⇒ a missing/invalid browser
-   * token degrades the call (configured credentials are NOT attached) instead
-   * of blocking it. `closed` ⇒ 401 `MCP_AUTH_REQUIRED` (1528 fail-closed).
+   * S5=A: the attach gate is unconditional, so this switch no longer widens the
+   * call path (`closed` used to deny *all* calls, 1528 fail-closed). It is still
+   * read by `POST /api/mcp/_token` for its pre-existing 401/200 answer, so the
+   * env contract is unchanged for operators.
    */
   MCP_AUTH_MODE?: string;
   /** TTL for minted browser tokens in seconds; default 300, clamped 30..3600. */
@@ -128,8 +138,13 @@ export interface McpLogEntry {
   /** JSON-RPC method parsed from the request body when available. */
   rpcMethod?: string;
   code?: string;
-  /** Auth outcome for credential-bearing entries: open | ok | degraded | denied. */
+  /**
+   * Auth outcome for credential-bearing entries: `ok` (token proved, configured
+   * credentials attached) or `denied` (attach refused, zero upstream bytes).
+   * `authReason` is the machine-readable cause and stays server-side only.
+   */
   auth?: string;
+  authReason?: string;
 }
 
 export const MCP_ROUTE = "/api/mcp";
@@ -314,7 +329,12 @@ export interface McpTokenClaims {
   srv?: string[];
 }
 
-export type McpAuthState = "open" | "ok" | "degraded" | "denied";
+/**
+ * S5=A: the only two outcomes that matter for a credential-bearing entry.
+ * `degraded` (forward with credentials silently stripped) and `open` (attach
+ * without any proof) were removed by the owner ruling — both were silent.
+ */
+export type McpAuthState = "ok" | "denied";
 
 export interface McpAuthDecision {
   state: McpAuthState;
@@ -410,12 +430,20 @@ export async function verifyMcpToken(
 }
 
 /**
- * Model B + fail-open gate decision for a credential-bearing entry.
+ * S5=A gate decision for a credential-bearing entry: attach, or refuse.
  *
- * - secret unset ⇒ `open` (fail-open: keep today's behaviour, never block);
- * - valid static or signed token ⇒ `ok`;
- * - otherwise ⇒ `degraded` in `open` mode (call proceeds WITHOUT the configured
- *   upstream credentials) or `denied` in `closed` mode (401, 1528 semantics).
+ * Called only when the target entry actually carries configured upstream
+ * `headers` (that is F1's attach point). Every other path — enumeration, and
+ * calls to entries without configured credentials — never reaches this
+ * function and therefore keeps the old fail-open behaviour.
+ *
+ * - valid static or signed token ⇒ `ok` (attach);
+ * - secret unset / token missing / signature, expiry, scope or server binding
+ *   wrong ⇒ `denied` (refuse to attach, explicit 401, zero upstream bytes).
+ *
+ * The returned `reason` is for the audit log only: the response body is a fixed
+ * string so that no failure mode can be used as an oracle for which upstream
+ * credentials exist or how the check failed.
  */
 async function resolveMcpAuth(
   request: Request,
@@ -424,21 +452,13 @@ async function resolveMcpAuth(
   serverId: string,
 ): Promise<McpAuthDecision> {
   const secret = env.MCP_GATEWAY_TOKEN?.trim() ?? "";
-  const mode = (env.MCP_AUTH_MODE ?? "open").trim().toLowerCase();
-  const closed = mode === "closed";
-  if (!secret) {
-    return closed
-      ? { state: "denied", reason: "gateway_token_unconfigured" }
-      : { state: "open", reason: "gateway_token_unconfigured" };
-  }
+  if (!secret) return { state: "denied", reason: "gateway_token_unconfigured" };
   const token = bearerToken(request);
-  if (!token) return closed ? { state: "denied", reason: "token_missing" } : { state: "degraded", reason: "token_missing" };
+  if (!token) return { state: "denied", reason: "token_missing" };
   if (timingSafeEqual(token, secret)) return { state: "ok", reason: "token_static" };
   const verified = await verifyMcpToken(token, secret, nowMs, serverId);
   if (verified.ok) return { state: "ok", reason: verified.reason };
-  return closed
-    ? { state: "denied", reason: verified.reason }
-    : { state: "degraded", reason: verified.reason };
+  return { state: "denied", reason: verified.reason };
 }
 
 function safeDecode(value: string): string {
@@ -879,11 +899,18 @@ export async function handleMcpProxy(
   }
 
   let authState: McpAuthState | "none" = "none";
-  if (entry.headers) {
+  // F1/F2 (S5=A): the credential-attach point. Only entries that actually carry
+  // configured upstream credentials are gated; anything else is untouched and
+  // stays fail-open.
+  const attachesCredentials = Boolean(entry.headers && Object.keys(entry.headers).length > 0);
+  if (attachesCredentials) {
     const decision = await resolveMcpAuth(request, env, started, serverId);
     authState = decision.state;
     if (decision.state === "denied") {
-      // Fail-closed path, opt-in via MCP_AUTH_MODE=closed (1528 semantics).
+      // Refuse the attach. The body/headers below are identical for every cause
+      // (unconfigured secret, missing token, bad signature, expired, wrong scope
+      // or wrong server binding) so a denied caller cannot learn which upstream
+      // credentials exist or why the check failed. The cause is logged instead.
       const response = json(
         { code: "MCP_AUTH_REQUIRED", error: "该 MCP server 需要网关凭据" },
         401,
@@ -900,6 +927,7 @@ export async function handleMcpProxy(
         bytes: 0,
         code: "MCP_AUTH_REQUIRED",
         auth: "denied",
+        authReason: decision.reason,
       };
       deps.log?.(log);
       await settleLog(logToD1(env, log, request, deps), deps);
@@ -973,7 +1001,10 @@ export async function handleMcpProxy(
   try {
     const upstream = await (deps.fetchImpl ?? fetch)(target.toString(), {
       method,
-      headers: buildUpstreamHeaders(request, entry, authState !== "degraded"),
+      // S5=A: configured credentials are attached only after a proven token.
+      // `authState === "ok"` (never "denied") for gated entries; credential-free
+      // entries keep "none" and have nothing to attach.
+      headers: buildUpstreamHeaders(request, entry, !attachesCredentials || authState === "ok"),
       ...(method === "POST" ? { body: bodyBytes as unknown as BodyInit } : {}),
       redirect: "manual",
       signal: controller.signal,
