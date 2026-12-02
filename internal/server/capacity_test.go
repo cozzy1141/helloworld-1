@@ -163,6 +163,9 @@ func TestHealthReportsDynamicCapacity(t *testing.T) {
 	if h.SessionMemMeasuredMB != -1 || h.SessionMemSamples != 0 {
 		t.Fatalf("没有成熟会话时应报实测未知: %+v", h)
 	}
+	if h.SuspendedMemMB != -1 {
+		t.Fatalf("没有冻结会话时应报 suspended_mem_mb=-1（未知）: %+v", h)
+	}
 }
 
 func TestSessionsSnapshotReportsEffectiveMax(t *testing.T) {
@@ -290,5 +293,68 @@ func TestSessionGroupsMBSkipsWarmupAndExited(t *testing.T) {
 	mature.mu.Unlock()
 	if mb, n := s.sessionGroupsMB(); mb != -1 || n != 0 {
 		t.Fatalf("没有成熟样本时应报未知: mb=%d n=%d", mb, n)
+	}
+}
+
+// 冻结会话的 RSS 必须按全额计入容量：SIGSTOP 只停 CPU，内存仍常驻。
+// 这里锁两件事：
+//  1. 冻结会话进入实测样本（分母/均值都含它），冻结部分单独可观测；
+//  2. 冻结占用吃掉宿主余量后，有效上限确实下降——不能因为“已归还槽位”
+//     就把它当成不占内存，否则不断冻结就会把机器顶到 OOM。
+func TestFrozenSessionsCountTowardCapacityBudget(t *testing.T) {
+	const activeMB, frozenMB = int64(300), int64(300)
+	rss := func(pgids []int) int64 {
+		var total int64
+		for _, pid := range pgids {
+			switch pid {
+			case 1111:
+				total += activeMB
+			case 2222:
+				total += frozenMB
+			}
+		}
+		if total == 0 {
+			return -1
+		}
+		return total
+	}
+	hostAvail := int64(2000)
+	s := capacityServer(Config{
+		MaxJobs: 4, MaxSessions: 64,
+		SessionMemMB: 300, SessionMemSafety: 1, SessionMemReserveMB: 512,
+	}, func() capacityInputs {
+		return capacityInputs{HostAvailMB: hostAvail, CgroupHeadroomMB: -1}
+	})
+	s.capGroupRSS = rss
+	s.smgr.sessions["active"] = &session{p: &proc{pid: 1111}, created: time.Now().Add(-time.Hour)}
+	atomic.StoreInt64(&s.sessions, 1)
+
+	before := s.capacity()
+	// 2000-512=1488，1488/300=4，1 个在用 -> 1+4-1=4。
+	if before.Limit != 4 || before.MeasuredMB != activeMB || before.MeasuredCount != 1 {
+		t.Fatalf("冻结前容量基线不对: %+v", before)
+	}
+	if before.SuspendedMB != 0 || before.SuspendedCount != 0 {
+		t.Fatalf("没有冻结会话时应报 0: %+v", before)
+	}
+
+	// 同一个会话被冻结：SIGSTOP 后 RSS 不变，但槽位已归还（sessions 仍为 1），
+	// MemAvailable 因这 300MB 常驻而下降。
+	s.smgr.sessions["frozen"] = &session{
+		p: &proc{pid: 2222}, created: time.Now().Add(-time.Hour), frozen: true,
+	}
+	hostAvail -= frozenMB
+	time.Sleep(time.Millisecond) // 绕过 capacityInputs 的纳秒级 TTL
+
+	after := s.capacity()
+	// (1700-512)/300=3，1 个在用 -> 1+3-1=3：冻结内存让上限从 4 降到 3。
+	if after.Limit != 3 || after.Limit >= before.Limit {
+		t.Fatalf("冻结会话的 RSS 未计入预算: before=%+v after=%+v", before, after)
+	}
+	if after.MeasuredCount != 2 || after.MeasuredMB != activeMB {
+		t.Fatalf("冻结会话必须进入实测样本(均值不应被稀释): %+v", after)
+	}
+	if after.SuspendedCount != 1 || after.SuspendedMB != frozenMB {
+		t.Fatalf("冻结占用应单独可观测: %+v", after)
 	}
 }

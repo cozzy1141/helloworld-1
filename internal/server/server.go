@@ -119,6 +119,9 @@ type Server struct {
 	capProbe  func() capacityInputs
 	// capRSS 是会话内存实测钩子（测试注入）；nil 表示扫 /proc。
 	capRSS func(sessions int) int64
+	// capGroupRSS 是进程组 RSS 实测钩子（测试注入）；nil 表示扫 /proc。
+	// 保留真实路径的默认行为，只让容量记账的单测可确定地造出冻结样本。
+	capGroupRSS func(pgids []int) int64
 
 	smgr   *sessionManager   // 全部存活会话（旧式 + 可恢复）
 	replay *auth.ReplayCache // 时间窗内用过的 nonce，拒绝重放
@@ -391,11 +394,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"session_suspend_ttl_s":   int(s.cfg.SessionSuspendTTL.Seconds()),
 		"resumable_sessions":      s.smgr.count(),
 		"suspended":               s.smgr.countState(lifecycle.StateSuspended),
-		"queued":                  atomic.LoadInt64(&s.queued),
-		"session_queue_wait_s":    int(s.cfg.SessionQueueWait.Seconds()),
-		"proto":                   proto.ProtocolVersion,
-		"fs_file":                 true,
-		"host":                    hostname(),
+		// 冻结会话（SIGSTOP）的常驻内存合计；它们不占槽位但仍占内存，
+		// 动态容量已把这部分算进 MemAvailable 预算，这里只做可观测。
+		"suspended_mem_mb":     sc.SuspendedMB,
+		"queued":               atomic.LoadInt64(&s.queued),
+		"session_queue_wait_s": int(s.cfg.SessionQueueWait.Seconds()),
+		"proto":                proto.ProtocolVersion,
+		"fs_file":              true,
+		"host":                 hostname(),
 
 		// 子进程 HOME 与 pi 实际读写的目录：控制面 shim 必须把 auth/models
 		// 和会话文件同步到这里，不能再用固定的 /tmp 假设。旧客户端忽略。

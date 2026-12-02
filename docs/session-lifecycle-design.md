@@ -360,7 +360,7 @@ const (
 | # | 问题 | 修法 |
 |---|---|---|
 | 1 | `-session-detach-grace` 默认 0 → `resumable := resume=1 && grace>0` 恒假，断线即 `destroy()` 杀进程组 | 默认 **90s**；`-session-detach-grace=0` 仍可显式关闭（`BRIDGE_SESSION_DETACH_GRACE` 仍生效，但显式旗标优先） |
-| 2 | 宽限期一到就销毁：客户端重连预算 5 分钟、执行端 90 秒就杀，两边对不上 | 宽限期后不再直接杀：进程活着就 **SIGSTOP 冻结**，再保活 `-session-suspend-ttl`（默认 **30m**），期间重连 SIGCONT 续传，超时才 TERM→KILL |
+| 2 | 宽限期一到就销毁：客户端重连预算 5 分钟、执行端 90 秒就杀，两边对不上 | 宽限期后不再直接杀：进程活着就 **SIGSTOP 冻结**，再保活 `-session-suspend-ttl`（默认 **2h**），期间重连 SIGCONT 续传，超时才 TERM→KILL |
 | 3 | 冻结的会话还占着会话槽位，等于"掉线的人把位子锁死" | 冻结即归还槽位（`releaseSlot`，幂等），重连时尽力再要回；要不到也让它回来（挡住原主比多占一点内存更糟） |
 | 4 | 客户端重连预算 5m < 执行端保活窗口 | `BRIDGE_RESUME_MAX_WAIT_S` 默认 **600s**，且不超过执行端上报的 `session_grace_s + session_suspend_ttl_s`；`MaxAttempts` 20→40 |
 

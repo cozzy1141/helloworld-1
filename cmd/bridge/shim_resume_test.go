@@ -11,8 +11,8 @@ import (
 // 会话，shim 已经放弃并回落本地，用户看到的就是会话丢失。
 func TestResumeWaitBudgetUsesFullExecutorWindow(t *testing.T) {
 	t.Setenv("BRIDGE_RESUME_MAX_WAIT_S", "")
-	h := &client.Health{SessionResume: true, SessionGraceS: 90, SessionSuspendTTLS: 1800}
-	if got, want := resumeWaitBudget(h), 1890*time.Second; got != want {
+	h := &client.Health{SessionResume: true, SessionGraceS: 90, SessionSuspendTTLS: 7200}
+	if got, want := resumeWaitBudget(h), 7290*time.Second; got != want {
 		t.Fatalf("resumeWaitBudget=%s，期望执行端完整窗口 %s", got, want)
 	}
 
@@ -22,7 +22,7 @@ func TestResumeWaitBudgetUsesFullExecutorWindow(t *testing.T) {
 		t.Fatalf("显式 60s 未生效: %s", got)
 	}
 	t.Setenv("BRIDGE_RESUME_MAX_WAIT_S", "99999")
-	if got, want := resumeWaitBudget(h), 1890*time.Second; got != want {
+	if got, want := resumeWaitBudget(h), 7290*time.Second; got != want {
 		t.Fatalf("超过执行端窗口未被截断: %s，期望 %s", got, want)
 	}
 }

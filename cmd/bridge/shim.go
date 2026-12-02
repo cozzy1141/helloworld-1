@@ -1307,7 +1307,7 @@ func dirSizeExceeds(dir string, limit int64) (int64, bool) {
 // resumeWaitBudget 决定断线后最多重连多久。
 //
 // 两边必须对齐：执行端会先把会话冻结（grace + suspend TTL）再销毁，客户端在这个
-// 窗口内重连就能接回原来的进程。默认直接取执行端声明的完整窗口（当前 90s + 30m），
+// 窗口内重连就能接回原来的进程。默认直接取执行端声明的完整窗口（当前 90s + 2h），
 // 而不是写死 10 分钟——否则执行端明明还冻着，客户端先放弃了，用户看到仍是“会话没了”。
 // BRIDGE_RESUME_MAX_WAIT_S 可显式调小/调大，但不会超过执行端自己也认为会话活着的窗口。
 // maxResumeSeconds 是 time.Duration 能安全容纳的秒数上界。

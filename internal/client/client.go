@@ -234,6 +234,7 @@ type Health struct {
 	SessionResume      bool   `json:"session_resume"`        // 是否启用可恢复会话
 	SessionGraceS      int    `json:"session_grace_s"`       // detach 保活宽限期（秒）
 	SessionSuspendTTLS int    `json:"session_suspend_ttl_s"` // 宽限期后冻结保活的时长（秒）；0=宽限期到即销毁
+	SuspendedMemMB     int64  `json:"suspended_mem_mb"`      // 冻结会话常驻内存合计（MiB）；-1=测不到
 	ResumableSessions  int    `json:"resumable_sessions"`    // 当前存活的可恢复会话数
 	SessionQueueWaitS  int    `json:"session_queue_wait_s"`  // 排队等待上限（秒）
 	Suspended          int    `json:"suspended"`             // 断线保活中的会话数

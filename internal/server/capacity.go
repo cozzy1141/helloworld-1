@@ -29,21 +29,30 @@ type capacityInputs struct {
 	SessionRSSMB int64
 	// MeasuredSessions 是 SessionRSSMB 对应的会话数（只计已过 warmup 的会话）。
 	MeasuredSessions int
+	// SuspendedRSSMB 是其中已冻结（SIGSTOP）会话的常驻内存合计；-1 表示测不到。
+	// 冻结只停 CPU，RSS 仍全额常驻，所以它已经包含在 SessionRSSMB/MemAvailable 里，
+	// 这里单独拆出来只用于观测（/v1/health.suspended_mem_mb），不能再从预算里减一次。
+	SuspendedRSSMB    int64
+	SuspendedSessions int
 }
 
 // sessionCapacity 是某一刻的会话容量快照。
 type sessionCapacity struct {
-	Limit         int    // 当前允许的总会话槽位
-	Cap           int    // -max-sessions 配置值（动态模式下只作展示/回退）
-	Ceiling       int    // 动态模式的绝对安全上限（-session-max-ceiling）
-	Dynamic       bool   // 是否启用了动态计算
-	Sessions      int    // 已占槽位（ACTIVE + SUSPENDED）
-	HeadroomMB    int64  // 宿主/cgroup 余量的较小值；-1 表示未知
-	BudgetMB      int64  // 扣掉 reserve 后可给新会话用的内存；-1 表示未知
-	PerSessionMB  int64  // 每会话预算（实测均值；退回声明值时才乘 safety）
-	MeasuredMB    int64  // 单会话实测占用（-1 表示测不到）
-	MeasuredCount int    // 实测样本数（已成熟会话）
-	Reason        string // 面板/排障用的计算说明
+	Limit         int   // 当前允许的总会话槽位
+	Cap           int   // -max-sessions 配置值（动态模式下只作展示/回退）
+	Ceiling       int   // 动态模式的绝对安全上限（-session-max-ceiling）
+	Dynamic       bool  // 是否启用了动态计算
+	Sessions      int   // 已占槽位（ACTIVE + SUSPENDED）
+	HeadroomMB    int64 // 宿主/cgroup 余量的较小值；-1 表示未知
+	BudgetMB      int64 // 扣掉 reserve 后可给新会话用的内存；-1 表示未知
+	PerSessionMB  int64 // 每会话预算（实测均值；退回声明值时才乘 safety）
+	MeasuredMB    int64 // 单会话实测占用（-1 表示测不到）
+	MeasuredCount int   // 实测样本数（已成熟会话）
+	// SuspendedMB 是冻结会话的常驻内存合计（-1 表示测不到）。它已计入
+	// BudgetMB 所用的 MemAvailable，此处仅作观测，不重复扣减。
+	SuspendedMB    int64
+	SuspendedCount int
+	Reason         string // 面板/排障用的计算说明
 }
 
 // defaultCapacityInputs 读取真实宿主/cgroup。测试会替换 Server.capProbe。
@@ -60,13 +69,25 @@ func defaultCapacityInputs() capacityInputs {
 // 刚启动的会话 RSS 只有几十 MB，把它当稳态会把上限估得过高；默认等待
 // SessionMemWarmup 后才纳入样本。没有成熟样本时返回 (-1, 0)，由调用方退回
 // 声明值，不让采样失败变成“容量归零”。
+//
+// 冻结会话（SIGSTOP）仍是活进程、p 不清空，因此和 ACTIVE 一样计入样本：
+// 容量必须按全额 RSS 记账，不能因为“已归还槽位”就当成不占内存。
 func (s *Server) sessionGroupsMB() (int64, int) {
+	total, n, _, _ := s.sessionGroupsSplitMB()
+	return total, n
+}
+
+// sessionGroupsSplitMB 在 sessionGroupsMB 的基础上拆出冻结会话的占用，
+// 供 /v1/health 的 suspended_mem_mb 观测。冻结部分已经包含在 all 里，
+// 调用方不得再从预算里重复扣减。
+func (s *Server) sessionGroupsSplitMB() (allMB int64, allN int, suspMB int64, suspN int) {
 	sessions := s.smgr.all()
 	warmup := s.cfg.SessionMemWarmup
 	pgids := make([]int, 0, len(sessions))
+	frozen := make([]int, 0, 4)
 	for _, sess := range sessions {
 		sess.mu.Lock()
-		exited := sess.exited
+		exited, isFrozen := sess.exited, sess.frozen
 		sess.mu.Unlock()
 		if sess.p == nil || exited {
 			continue
@@ -75,15 +96,34 @@ func (s *Server) sessionGroupsMB() (int64, int) {
 			continue
 		}
 		pgids = append(pgids, sess.p.pid)
+		if isFrozen {
+			frozen = append(frozen, sess.p.pid)
+		}
 	}
 	if len(pgids) == 0 {
-		return -1, 0
+		return -1, 0, -1, 0
 	}
-	total := sysprobe.GroupRSSMB(pgids)
-	if total < 0 {
-		return -1, 0
+	allMB = s.groupRSSMB(pgids)
+	if allMB < 0 {
+		return -1, 0, -1, 0
 	}
-	return total, len(pgids)
+	allN = len(pgids)
+	if len(frozen) == 0 {
+		return allMB, allN, 0, 0
+	}
+	suspMB = s.groupRSSMB(frozen)
+	if suspMB < 0 {
+		return allMB, allN, -1, 0
+	}
+	return allMB, allN, suspMB, len(frozen)
+}
+
+// groupRSSMB 走可注入的进程组 RSS 采样；默认用 sysprobe 扫 /proc。
+func (s *Server) groupRSSMB(pgids []int) int64 {
+	if s.capGroupRSS != nil {
+		return s.capGroupRSS(pgids)
+	}
+	return sysprobe.GroupRSSMB(pgids)
 }
 
 // memoryInputs 读取带 TTL 的采样，避免每个准入请求都扫 /proc。
@@ -106,10 +146,13 @@ func (s *Server) memoryInputs() capacityInputs {
 	in.Sessions = base
 	// 实测会话占用：这才是“每会话到底吃多少”的真相，预估值只当兜底。
 	if s.capRSS == nil {
-		in.SessionRSSMB, in.MeasuredSessions = s.sessionGroupsMB()
+		in.SessionRSSMB, in.MeasuredSessions,
+			in.SuspendedRSSMB, in.SuspendedSessions = s.sessionGroupsSplitMB()
 	} else {
 		in.SessionRSSMB = s.capRSS(base)
 		in.MeasuredSessions = base
+		in.SuspendedRSSMB = -1
+		in.SuspendedSessions = 0
 	}
 	s.capMu.Lock()
 	s.capInputs = in
@@ -141,6 +184,7 @@ func (s *Server) capacity() sessionCapacity {
 		BudgetMB:      -1,
 		MeasuredMB:    -1,
 		MeasuredCount: 0,
+		SuspendedMB:   -1,
 	}
 	if s.cfg.SessionMemMB <= 0 {
 		out.Reason = "动态容量未启用（session-mem-mb=0）"
@@ -149,6 +193,8 @@ func (s *Server) capacity() sessionCapacity {
 	out.Dynamic = true
 
 	in := s.memoryInputs()
+	out.SuspendedMB = in.SuspendedRSSMB
+	out.SuspendedCount = in.SuspendedSessions
 
 	// 每会话占用直接取实测均值 = 会话占用内存 / 会话数。这正是用户要的公式，
 	// 实测值不再乘 safety，否则“空余内存充裕”时会被无谓地压低上限。

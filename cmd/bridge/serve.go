@@ -41,7 +41,7 @@ func cmdServe(args []string) {
 	maxSessions := fs.Int("max-sessions", 0, "并发会话上限；0 表示与 -max-jobs 相同")
 	sessionIdle := fs.Duration("session-idle", 0, "会话空闲回收时长（如 40m）；0 表示不回收（env BRIDGE_SESSION_IDLE）")
 	sessionGrace := fs.Duration("session-detach-grace", 0, "client 断线后会话保活宽限期（默认 90s）；0 表示关闭可恢复会话（断开即杀进程组）（env BRIDGE_SESSION_DETACH_GRACE）")
-	sessionSuspendTTL := fs.Duration("session-suspend-ttl", 0, "宽限期过后把仍在运行的会话 SIGSTOP 冻结多久（默认 30m，释放槽位、可重连续传）；0 表示宽限期一到就销毁（env BRIDGE_SESSION_SUSPEND_TTL）")
+	sessionSuspendTTL := fs.Duration("session-suspend-ttl", 0, "宽限期过后把仍在运行的会话 SIGSTOP 冻结多久（默认 2h，释放槽位、可重连续传）；0 表示宽限期一到就销毁（env BRIDGE_SESSION_SUSPEND_TTL）")
 	replayBytes := fs.Int("session-replay-bytes", 0, "每会话输出环上限（字节）；0 用默认 2MiB")
 	replayCap := fs.Int("session-replay-cap", 0, "已废弃，不再生效：请改用 -session-replay-bytes")
 	queueWait := fs.Duration("session-queue-wait", 0, "会话槽位满时排队等待最长时间（如 2m）；0 表示不排队（env BRIDGE_SESSION_QUEUE_WAIT）")
@@ -85,7 +85,7 @@ func cmdServe(args []string) {
 		*sessionGrace = 90 * time.Second
 	}
 	if !flagWasSet(fs, "session-suspend-ttl") && *sessionSuspendTTL == 0 {
-		*sessionSuspendTTL = 30 * time.Minute
+		*sessionSuspendTTL = 2 * time.Hour
 	}
 	if *sessionGrace <= 0 {
 		*sessionSuspendTTL = 0 // 不能恢复的会话没有"冻结等待重连"可言

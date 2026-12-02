@@ -67,7 +67,7 @@ ensure_env BRIDGE_SESSION_MEM_WARMUP 30s
 ensure_env BRIDGE_SESSION_MAX_CEILING 256
 ensure_env BRIDGE_SESSION_MIN 1
 ensure_env BRIDGE_SESSION_DETACH_GRACE 90s
-ensure_env BRIDGE_SESSION_SUSPEND_TTL 30m
+ensure_env BRIDGE_SESSION_SUSPEND_TTL 2h
 
 echo "[4/6] 重启执行端（正在跑的会话会被丢弃，见本脚本头部说明）"
 systemctl restart "$SVC"
