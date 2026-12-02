@@ -4797,6 +4797,15 @@ def main(argv: list[str] | None = None) -> int:
             app.leases,
             session_count_provider=session_count_provider,
             pre_stop_rescue=pre_stop_rescue,
+            # 每 tick 对可服务租约拨 /v1/health：不可达的不计入 serviceable
+            # （L5R2：status=active 但端口从未监听的租约被算成可服务）。
+            reachability_provider=rotation_controller_mod.make_reachability_provider(),
+            # primary 迁移/验证时要把目标端口写进 relay 策略，否则对端永远
+            # 不监听（L5R2：19006 从未监听却记了 done）。
+            relay_policy_dir=(
+                policy_dir if (policy_dir := rotation_controller_mod.default_relay_policy_dir()).is_dir()
+                else None
+            ),
         )
     except Exception as exc:  # noqa: BLE001
         print(f"警告：轮转控制器初始化失败：{exc}", file=sys.stderr)
