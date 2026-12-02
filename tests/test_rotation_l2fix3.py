@@ -283,7 +283,8 @@ class BackoffLayeringTest(DualLeaseFixture):
         )
         self.assertLessEqual(rot.DEATH_BACKOFF_S, 120.0)
 
-    def test_short_lived_failure_uses_exponential_bringup_backoff(self):
+    def test_short_lived_runtime_death_is_not_bringup_failure(self):
+        """L5R3 的 colab-c：只活 312s，但它是 READY 后被回收，不能记 8 次/900s。"""
         mgr = FakeLeaseManager(
             [
                 lease_row("L1", "primary", "colab-a"),
@@ -293,8 +294,29 @@ class BackoffLayeringTest(DualLeaseFixture):
                     "colab-b",
                     status=rot.LOST,
                     role=rot.ROLE_WARM,
+                    created=NOW - 312,
+                    finished=NOW - 5,
+                ),
+            ]
+        )
+        ctl = self.controller(mgr)
+        ctl._update_bringup_backoff(NOW, ctl._lease_views(mgr.list()))
+        self.assertEqual(ctl._backoff, {})
+        self.assertEqual(ctl._death_backoff["cozzy1141"]["lifetime_s"], 307.0)
+
+    def test_short_lived_failure_uses_exponential_bringup_backoff(self):
+        mgr = FakeLeaseManager(
+            [
+                lease_row("L1", "primary", "colab-a"),
+                lease_row(
+                    "L2",
+                    "cozzy1141",
+                    "colab-b",
+                    status=rot.FAILED,
+                    role=rot.ROLE_WARM,
                     created=NOW - 60,
                     finished=NOW - 5,
+                    started=None,
                 ),
             ]
         )

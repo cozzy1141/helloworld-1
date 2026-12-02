@@ -1455,10 +1455,12 @@ class RotationController:
     def _update_bringup_backoff(self, now: float, leases: list[rot.LeaseView]) -> None:
         """两套互不干扰的退避：bring-up 失败 vs 已确认死亡。
 
-        * **bring-up 失败**（lifetime < ``lead_s``）：建租约失败/同步失败/注册
-          探活失败 → 指数退避 1m→2m→4m→8m→15m，同一租约只计一次；
-        * **已确认死亡**（``death_confirmed`` 且活过了 ``lead_s``）：runtime 被
-          回收，账号本身没被惩罚 → 只给 ``DEATH_BACKOFF_S``（120s）短冷却，
+        * **bring-up 失败**（从未 READY，``death_confirmed=False``）：建租约
+          失败/同步失败/注册探活失败 → 指数退避 1m→2m→4m→8m→15m，同一租约
+          只计一次；
+        * **已确认死亡**（曾经 READY 后 LOST/FAILED）：runtime 被回收，账号
+          本身没被惩罚 → 只给 ``DEATH_BACKOFF_S``（120s）短冷却（即使只活了
+          300s，也是回收而非拉起失败），
           **不累加** bring-up 失败次数。L5R3 的 ``failures=8, delay=900s`` 就是
           两类失败混在一个计数器里造成的。
 
@@ -1484,23 +1486,22 @@ class RotationController:
             lifetime = None
             if lease.finished is not None:
                 lifetime = float(lease.finished) - float(lease.created)
-            if lifetime is not None and lifetime >= self.config.lead_s:
-                # 活过了交接期才死：这是 runtime 回收，不是 bring-up 失败。
+            if lease.death_confirmed:
+                # 曾经 READY、随后确认丢失：runtime 回收，不是 bring-up 失败
+                # （哪怕只活了 300s）。短期冷却即可，绝不能累加到 8 次/900s。
                 self._backoff_counted.add(lease.id)
                 finished = float(lease.finished) if lease.finished is not None else now
                 if now - finished <= rot.DEATH_BACKOFF_S:
-                    # 只给“刚刚发生”的死亡设冷却；启动时读到的历史 lost 行
-                    # （几小时/几天前）不能把账号重新压 120s。
                     self._death_backoff[slug] = {
                         "until": float(now) + rot.DEATH_BACKOFF_S,
                         "last_lease": lease.id,
-                        "lifetime_s": round(float(lifetime), 3),
+                        "lifetime_s": round(float(lifetime or 0.0), 3),
                     }
                 changed = True
                 logger.info(
                     "rotation death backoff account=%s lifetime_s=%.0f delay_s=%.0f lease=%s",
                     slug,
-                    lifetime,
+                    lifetime or 0.0,
                     rot.DEATH_BACKOFF_S,
                     lease.id,
                 )
@@ -1764,11 +1765,18 @@ class RotationController:
                     # 探活 degraded：bridge 已停接新会话、旧会话还能续；
                     # 有 READY warm 时提前交接（不再等 lead 窗口）。
                     degraded=bool(rec.get("degraded")),
-                    # L5R3：FAILED/LOST 说明执行端已不在（bootstrap 失败或
-                    # 探活/relay death event 确认）；这类租约不再等
-                    # unassign_after_s，立即释放账号槽位。STOPPED 仍是“状态
-                    # 不明”，保留原来的等待窗口。
-                    death_confirmed=str(rec.get("status") or "") in (rot.FAILED, rot.LOST),
+                    # L5R3：LOST = 探活/relay 确认执行端已不在；FAILED 只有
+                    # 在“曾经 READY”（started 非空）时才算死亡，否则是拉起
+                    # 失败（两类退避必须分开）。
+                    # 判定依据是“是否曾经 READY”（started 非空），不是
+                    # 状态名：bootstrap 失败写 FAILED(started=None)，
+                    # starting 期间重启恢复写 LOST(started=None)，两者都是
+                    # bring-up 失败；只有 READY 之后的 LOST/FAILED 才是
+                    # runtime 死亡。
+                    death_confirmed=(
+                        rec.get("started") is not None
+                        and str(rec.get("status") or "") in (rot.FAILED, rot.LOST)
+                    ),
                 )
             )
         return views

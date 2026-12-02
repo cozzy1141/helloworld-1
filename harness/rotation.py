@@ -646,20 +646,18 @@ def latest_failed_warm(leases: Iterable[LeaseView]) -> LeaseView | None:
 def failure_exclude_window(lease: LeaseView, lead_s: float = 900.0) -> float:
     """这条失败租约应该把账号踢出候选多久。
 
-    * 运行时活过了 ``lead_s`` 才死（被回收/异常断开）→ ``DEATH_BACKOFF_S``：
-      runtime 已经不在，账号本身没有被惩罚，只需一个短冷却；
-    * 还没活到交接期就死（bring-up 失败/秒死）→ ``FAILED_LEASE_EXCLUDE_S``：
+    * 运行时活过/没活过 ``lead_s`` 都已无关紧要：只要 ``death_confirmed``
+      （租约曾经 READY，随后探活 lost / relay death event 确认）就是 runtime
+      被回收 → ``DEATH_BACKOFF_S``：runtime 已经不在，账号本身没有被惩罚；
+    * 还没 READY 就失败（bring-up 失败）→ ``FAILED_LEASE_EXCLUDE_S``：
       这是账号/配额问题，必须压更久，避免连续撞 412。
 
-    寿命读不到时按 bring-up 失败处理（保守：拿不到证据就不当“正常运行后
-    被回收”）。
+    L5R3 证据：colab-c 只活了 312s/300s，但它是 READY 后被回收，不是
+    bring-up 失败。旧逻辑按 ``lifetime < lead_s`` 归类，把每次回收都记成
+    bring-up 失败，最终累到 ``failures=8, delay=900s``。
     """
     if lease.death_confirmed:
-        lifetime = None
-        if lease.finished is not None and lease.created:
-            lifetime = float(lease.finished) - float(lease.created)
-        if lifetime is None or lifetime >= float(lead_s):
-            return DEATH_BACKOFF_S
+        return DEATH_BACKOFF_S
     return FAILED_LEASE_EXCLUDE_S
 
 
@@ -1019,7 +1017,7 @@ def _plan_rotation(
             # 才 CreateLease（912s）就是这个等待。
             # 只处理“还记在窗口内”的死亡：启动时读到的历史 lost 行（几小时/
             # 几天前）不要再对早已不存在的 runtime 发 release。
-            if lease.status in (FAILED, LOST) and lease.death_confirmed:
+            if lease.status in (FAILED, LOST):
                 ref = lease.finished if lease.finished is not None else lease.created
                 fresh_window = max(float(cfg.unassign_after_s), DEATH_BACKOFF_S)
                 if ref and (now - float(ref)) <= fresh_window:
