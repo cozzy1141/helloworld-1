@@ -1,0 +1,21 @@
+agent-browser 0.45.0 / Chrome 158.0.8127.91 (headless, --session s3-merge)
+
+[A] merged-source harness page http://127.0.0.1:8931 (real Chrome, react-dom client render)
+phase probe (data-phase): list=ready empty=empty error=error locked=locked encrypted=ready unknown=ready
+- 相1 list: 表格 1 行 oa.capability-snapshot.14c.v1 / 2026-01-01T00:00:00.000Z / 1.1 KiB / 可用1·降级1·不支持4 + 元数据详情(6 项)
+- 相2 empty: 尚未保存过快照：键 oa.capability-snapshot.14c.v1 无记录。
+- 相3 error: 读取快照失败（SNAPSHOT_INVALID_DATA）：面板不回退为空态，错误保持可见。
+- 相4 locked: vault+async / AES-GCM 信封 / oa-secret-vault/1 / PBKDF2-HMAC-SHA256·SHA-256 / 锁定：不读取密文信封
+- 相5 encrypted(unlocked): 已解锁：只读读取 + 信封口径（仅密文信封落盘）
+- 相6 unknown backend: 未声明：自定义适配器不报告加密状态（不作未加密假设）
+leak scan (outerHTML): passphrase/ciphertext/口令 0 命中；仅策略行文字
+screenshot: g3-harness-six-phases-full.png
+
+[B] real app bundle http://127.0.0.1:8933 (vite build of merged tree, disk-stub /api)
+- panel mount data-testid=snapshot-vault-section + snapshot-vault-section panel present
+- seeded 1 snapshot in IDB => data-phase=ready; 点击「重新读取」仍 ready（真实交互）
+- MCP 面板在: data-testid=mcp-tools, mcp-count="0 tools"
+- 已删入口 DOM 0 命中: 邀请/专家中心/技能/连接器/资料库
+- console 0 条、page errors 0 条、network 12 请求全部 200/204（无 4xx/5xx、无 failed）
+- bundle 扫描（本次 build 产物 main-*.js + chunk）已删入口 0 命中
+screenshots: g3-app-panel-ready.png, g3-app-right-panel-ready.png

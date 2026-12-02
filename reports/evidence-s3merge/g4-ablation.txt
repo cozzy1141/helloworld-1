@@ -1,0 +1,14 @@
+ablation (mount lines deleted):
+1..464
+# tests 464
+# pass 462
+# fail 1
+# skipped 1
+not ok 222 - wave3 shell mounts the read-only snapshot panel
+
+restored:
+1..464
+# tests 464
+# pass 463
+# fail 0
+# skipped 1
