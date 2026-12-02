@@ -1,0 +1,29 @@
+# G3 — Pyodide lock-in
+## (a) static guards added: tests/oa_pyodide_lockin_57a.test.ts
+ok 187 - P1 live shell keeps the Pyodide factory assignment and index URL
+ok 188 - P2 live shell keeps handing an execution backend to mountWave3App
+ok 189 - P3 app entry still installs the 57A host bridge exactly once
+ok 190 - P4 serving layer keeps the wasm-unsafe-eval CSP and the same-origin Pyodide proxy
+ok 191 - P5 no asset/build-surface rollback rode along with the relink
+## (b) wiring points in src/app/main.tsx (present/absent, same grep the dry run used)
+  __piPyodideFactory=2
+  PYODIDE_INDEX=3
+  executionBackend: pyodide=1
+  installAppHostBridge()=1
+## (c) supply chain in src/index.js
+  'wasm-unsafe-eval'=3
+  PYODIDE_PROXY_PREFIX=4
+  PYODIDE_INDEX=4
+## (d) local dev worker (wrangler dev --local, port 8799) served the same-origin proxy:
+  GET /                                      -> see Csp:/proxy lines below
+  CSP=default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-wzQpQEujdNwn9dcUJw3RsOXqDI7oKioq41yvXThKXUM=' 'sha256-ufxZ7fpI6hol0RYv9HWRwhKXzCiVvQ6ruLMf63AukZs='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://avatars.githubusercontent
+  GET /proxy/pyodide/v314.0.7/full/pyodide.mjs 200 17931B
+  GET /proxy/pyodide/v314.0.7/full/pyodide.asm.mjs 200 1250344B
+  GET /proxy/pyodide/v314.0.7/full/pyodide.asm.wasm 200 9598218B
+  GET /proxy/pyodide/v314.0.7/full/python_stdlib.zip 200 2545637B
+  GET /proxy/pyodide/v314.0.7/full/pyodide-lock.json 200 119077B
+  (pyodide.asm.js -> 404 upstream in this build; upstream ships pyodide.asm.mjs instead. Not an artifact of this lane.)
+## (e) real execution smoke: print(1+1) — NOT a browser run, see report §G3 for the exact caveat
+  runtime files pulled through the local worker route above, pyodide-lock info:
+   {'abi_version': '2026_0', 'arch': 'wasm32', 'platform': 'emscripten_5_0_3', 'python': '3.14.2'}
+  node /tmp/pysmoke.mjs -> stdout '2', runPython return 42, py.version 314.0.7 (see /tmp/pysmoke.mjs in report)

@@ -1,0 +1,22 @@
+# G1 — per-case name comparison: baseline(main 332a79b) vs S2 branch tree
+baseline_cases=423  branch_cases=433
+## baseline cases missing or renamed in branch (must be empty):
+## cases added by this lane (all new, all green):
+ADDED: H1 ready: detected runtime reports structured healthy state and typed calls succeed
+ADDED: H2 unsupported: missing browser capability is explicit, never a silent success
+ADDED: H3 degraded: probe exception, degraded capability and failed call all carry reason codes
+ADDED: H4 version mismatch: negotiation fails closed and refuses every call
+ADDED: H5 app wiring: main.tsx installs a readable host-health selector
+ADDED: P1 live shell keeps the Pyodide factory assignment and index URL
+ADDED: P2 live shell keeps handing an execution backend to mountWave3App
+ADDED: P3 app entry still installs the 57A host bridge exactly once
+ADDED: P4 serving layer keeps the wasm-unsafe-eval CSP and the same-origin Pyodide proxy
+ADDED: P5 no asset/build-surface rollback rode along with the relink
+## any red in branch run:
+(none)
+## S2 run totals
+# tests 433
+# pass 432
+# fail 0
+# skipped 1
+# duration_ms 86120.80427

@@ -1,0 +1,44 @@
+# G2 — 14C2 credential gate non-regression
+host_bridge_sha256=5a20903fe49d97b3eee51e6f4fd565874293069a023a00dce2fc7799208438df
+expected=5a20903fe49d97b3eee51e6f4fd565874293069a023a00dce2fc7799208438df
+git_diff_vs_main_lines=0  (0 == untouched)
+gate_marker_lines(credentialResolver|HostCredentialResolver|credentialedRequest)=7
+## blob identity: git hash-object vs main
+branch_blob=bd1b3747773e8cea00e58467ccf248613bd9bbc3
+main_blob=bd1b3747773e8cea00e58467ccf248613bd9bbc3
+## the 8 gate cases that go red under the naive whole-file merge (all green here):
+ok 199 - E1 legacy bridge call without credentialKey still uses the unchanged env path
+ok 211 - W1 vault source: unlocked resolver supplies the plaintext to the bridge adapter
+ok 212 - W2 locked vault: bridge refuses the call, adapter is never invoked
+ok 213 - W3 wrong passphrase: decrypt failure rejects before the adapter call
+ok 214 - W4 tampered AES-GCM tag: credential resolution fails closed
+ok 217 - W7 vault mode disables env plaintext entirely, including for absent vault keys
+ok 218 - W8 captured console output contains no plaintext on success or failure
+ok 219 - W9 unknown key rejects in both sources and no adapter call is made
+ok 224 - W1 settings: apiKey never reaches localStorage, same session still resolves it
+ok 225 - W1 settings: after the session sink is dropped the key is gone (memory only)
+ok 226 - W1 settings: clearing the key removes it from the session sink
+ok 227 - W1 settings: legacy plaintext payload is migrated into the sink and scrubbed
+ok 228 - W2 mcp configs: authHeader.value never reaches localStorage
+ok 229 - W2 mcp configs: legacy plaintext record is migrated into the sink and scrubbed
+ok 230 - W2 mcp configs: removing or renaming the header drops the session secret
+ok 297 - E1 known lint error: loop fixes it, tests go green, stays within budget
+ok 302 - W1 allowlisted server: Worker proxies JSON-RPC, forwards session only, logs D1
+ok 303 - W2 non-allowlisted server returns 403 and is logged
+ok 304 - W3 empty allowlist refuses every server (default has no servers)
+ok 305 - W4 SSRF, non-https and redirect targets are refused
+## bundled evidence (production bundle symbol counts, main vs relink entry)
+entry=main bytes=975355
+  credentialResolver=5
+  SERVER_EXEC_OUT_OF_SCOPE=0
+  oa-host-bridge/1=0
+  __oaHostHealth=0
+  __piPyodideFactory=3
+  /proxy/pyodide/v314.0.7/full/=1
+entry=s2 bytes=981083
+  credentialResolver=6
+  SERVER_EXEC_OUT_OF_SCOPE=3
+  oa-host-bridge/1=1
+  __oaHostHealth=2
+  __piPyodideFactory=6
+  /proxy/pyodide/v314.0.7/full/=1

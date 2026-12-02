@@ -1,0 +1,6 @@
+开工自证 (57A relink S1+S2 lane)
+UTC 开工时刻: 2026-12-02T02:59:00Z
+开工实测 main 头: 332a79b4a752f609f9dee703bb56ea7d26ed3555 (332a79b) — 与派单预期 332a79b 一致
+1902 CSP 合入状态: 未在 main（后续漂移条款以开工实测为准）
+工作分支: oa-57a-relink-s1s2-20261202
+克隆: /work/one-agent/lane-57as1s2-20261202T025844Z (filter=blob:none, sparse=src tests worker skills reports scripts eval)

@@ -1,4 +1,5 @@
 import { mountWave3App } from "./wave3-app.tsx";
+import { installAppHostBridge } from "./host-health.ts";
 import { PyodideBackend, type PyodideFactory } from "../execution/backends.ts";
 import type { PyodideLike } from "../execution/backends.ts";
 
@@ -27,6 +28,10 @@ const loadPyodideRuntime: PyodideFactory = async () => {
 // 读 globalThis.__piPyodideFactory；同时供 createExecutionBackends() 里
 // ToolLoop 的 pyodide 后端懒启动使用。
 (globalThis as { __piPyodideFactory?: PyodideFactory }).__piPyodideFactory = loadPyodideRuntime;
+
+// OA-P0-57A: publish the structured host health snapshot for app-layer readers.
+// The probe is lazy and fail-closed; no UI copy or styling is touched.
+installAppHostBridge();
 
 const root = document.getElementById("app");
 if (root) {
