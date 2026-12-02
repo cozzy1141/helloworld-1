@@ -222,6 +222,34 @@ cozzy1147→colab-c、cozzy1149→colab-d）；`accounts` 段只写要覆盖的
 从 4h/20h/3 放宽）。写在 `budget` 子键下是推荐写法；老配置把三个键平铺在
 账号对象顶层（旧文档示例）也照样解析，不会再静默回落默认值。
 
+#### starts 预算按账号数动态调配（ROOTFIX-L2FIX4）
+
+固定 8 次/账号/天 只够 **2.898** 条常驻（`8×6×1.4488h÷24h`），数学上撑不住
+`min_serving=3`。2026-12-02 起每账号每日 starts 预算**按实际账号数推导**，
+不再写死：
+
+```
+每账号每日 starts = clamp(ceil(floor × 24 ÷ 均值寿命h × 安全系数 ÷ N), 8, 20)
+```
+
+* `N` = 实际账号数（手动映射 + 自动映射）；`floor` = 生效的 `min_serving`
+  （未配置时 N≤3 → 2，否则 `ceil(N/2)`，上限 N-1）；
+* 均值寿命 = executor-events / 状态历史里 24h 内**异常死亡**样本的滚动均值，
+  不足 3 条样本回退 L2FIX3 的 `5215.6s`（日志标 `source=fallback`）；
+* 安全系数默认 `budget_safety_factor=1.45`（= L2FIX3 的「≥12 留 buffer」），
+  N=6 时正好推导出 **12 次/账号/天**（合计 72，够 4.35 条常驻）；
+* `8`/`20` 是 clamp 上下界（每账号至少还能拉后继；突发重置不无限放大）。
+
+生效规则：**手写 `max_starts_24h` 的账号永远用手写值**（手动优先），其余账号
+（含自动分配的）用推导值。小时预算（24h/7d）不走推导，保持模板值。
+每次重算记一行日志：`rotation starts budget allocated N=… floor=…
+mean_lifetime_s=… source=… starts_per_account=… reason=… effective={…}`，
+并把同样的 `budget_allocation` / `effective_starts_budget` 写进状态文件。
+
+重算触发：账号数变化、`min_serving`/`floor` 变化、寿命来源变化（回退↔实测）、
+寿命漂移超过 ±20%；其余情况下复用上次结果（额度不抖）。重算只影响**后续**
+分配判定，不打断进行中的 bring-up。
+
 ### 3.1.2 动态账号分配与 primary 独立端口
 
 账号数不再写死 4 个：`accounts_provider` 报几个启用账号，控制器就为每个
