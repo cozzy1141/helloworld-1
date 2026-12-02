@@ -160,7 +160,7 @@ func TestRunTakeoverSequence(t *testing.T) {
 		[]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"chunk":"replayed2"}}`),
 		[]byte(`{"jsonrpc":"2.0","id":"bridge-migrate-load","result":{}}`),
 	}}
-	if err := r.runTakeover(f, init, mcp, "sid-1"); err != nil {
+	if err := r.runTakeover(f, init, mcp, "sid-1", 30*time.Second); err != nil {
 		t.Fatalf("takeover 失败: %v", err)
 	}
 	w := f.written()
@@ -198,7 +198,7 @@ func TestRunTakeoverAdapterError(t *testing.T) {
 		[]byte(`{"jsonrpc":"2.0","id":"bridge-migrate-init","result":{}}`),
 		[]byte(`{"jsonrpc":"2.0","id":"bridge-migrate-load","error":{"code":-32602,"message":"Unknown sessionId: x"}}`),
 	}}
-	err := r.runTakeover(f, nil, nil, "x")
+	err := r.runTakeover(f, nil, nil, "x", 30*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "Unknown sessionId") {
 		t.Fatalf("err = %v", err)
 	}
@@ -206,7 +206,7 @@ func TestRunTakeoverAdapterError(t *testing.T) {
 
 func TestRunTakeoverNeedsSessionID(t *testing.T) {
 	r, _ := testRunner(t, nil)
-	if err := r.runTakeover(&fakeTakeover{}, nil, nil, ""); err == nil {
+	if err := r.runTakeover(&fakeTakeover{}, nil, nil, "", 30*time.Second); err == nil {
 		t.Fatal("没有 sessionId 时应拒绝")
 	}
 }
