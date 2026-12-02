@@ -31,6 +31,14 @@ export function isMcpPath(pathname: string): boolean {
 export function withMcpProxy(base: WorkerFetch, options: McpEntryOptions = {}): WorkerFetch {
   return (request, env, ctx) => {
     if (!isMcpPath(new URL(request.url).pathname)) return base(request, env, ctx);
-    return handleMcpProxy(request, (env ?? {}) as McpProxyEnv, options.mcp ?? {});
+    // `ctx.waitUntil` is threaded into the logging deps (audit 1834 F4): a rejected
+    // D1 write is only observable while the runtime keeps the isolate alive, so
+    // without that slot the failure warning could be dropped silently.
+    const waitUntil = (ctx as { waitUntil?: (task: Promise<unknown>) => void } | undefined)?.waitUntil;
+    const deps: McpProxyDeps = {
+      ...(options.mcp ?? {}),
+      ...(waitUntil ? { waitUntil: (task: Promise<unknown>) => waitUntil.call(ctx, task) } : {}),
+    };
+    return handleMcpProxy(request, (env ?? {}) as McpProxyEnv, deps);
   };
 }
