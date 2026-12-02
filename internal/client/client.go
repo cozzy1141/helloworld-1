@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/proto"
@@ -276,6 +277,41 @@ type Health struct {
 
 	ErrText  string `json:"-"`
 	LatencyM int64  `json:"-"`
+
+	// 失败分类与状态码：ErrText 给人读，这两项给上层做语义判断
+	//（比如 relay 空载 503 与端口连不上是两种完全不同的故障），
+	// 避免上层去匹配错误字符串。成功时两者均为零值。
+	StatusCode int    `json:"-"`
+	Failure    string `json:"-"`
+}
+
+// Health.Failure 的取值。
+const (
+	FailTimeout     = "timeout"     // 探活超时（对端无响应）
+	FailRefused     = "refused"     // 连接被拒绝（端口没人监听）
+	FailUnreachable = "unreachable" // 其它网络错误（路由/DNS/本机错误）
+	FailHTTP        = "http"        // 拿到了非 200 响应（看 StatusCode）
+	FailDecode      = "decode"      // 200 但响应不是可解析的 Health
+)
+
+// classifyConnFailure 把 HTTP 客户端的连接错误归到 Failure 常量。
+// 先看 context/超时，再看 ECONNREFUSED：超时在探活里意味着“黑洞端口”，
+// 与“端口没人听”对运维是两条完全不同的排查路径。
+func classifyConnFailure(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return FailTimeout
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return FailTimeout
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(strings.ToLower(err.Error()), "connection refused") {
+		return FailRefused
+	}
+	return FailUnreachable
 }
 
 // Health 发起健康检查（免签名，方便探针）。
@@ -283,11 +319,12 @@ func (c *Client) Health(ctx context.Context) Health {
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.B.URL+"/v1/health", nil)
 	if err != nil {
-		return Health{ErrText: err.Error()}
+		return Health{ErrText: err.Error(), Failure: FailUnreachable}
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return Health{ErrText: err.Error(), LatencyM: time.Since(start).Milliseconds()}
+		return Health{ErrText: err.Error(), Failure: classifyConnFailure(err),
+			LatencyM: time.Since(start).Milliseconds()}
 	}
 	defer resp.Body.Close()
 	// 代理/网关经常用非 200 的 JSON 或裸数字回包（如 gradio 的 404 文本、
@@ -299,14 +336,19 @@ func (c *Client) Health(ctx context.Context) Health {
 		if len(msg) > 120 {
 			msg = msg[:120]
 		}
+		text := fmt.Sprintf("http %d: %s", resp.StatusCode, msg)
 		if msg == "" {
-			msg = "empty body"
+			// relay 在后端空载（没有执行端挂载）时按设计回最小 503、不带
+			// body。旧文案是 "http 503: empty body"，被用户读成前端故障；
+			// 这里给人话，同时保留状态码给日志/上层判断。
+			text = fmt.Sprintf("relay %d（后端空载）", resp.StatusCode)
 		}
-		return Health{ErrText: fmt.Sprintf("http %d: %s", resp.StatusCode, msg), LatencyM: time.Since(start).Milliseconds()}
+		return Health{ErrText: text, StatusCode: resp.StatusCode, Failure: FailHTTP,
+			LatencyM: time.Since(start).Milliseconds()}
 	}
 	var h Health
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&h); err != nil {
-		return Health{ErrText: err.Error()}
+		return Health{ErrText: err.Error(), Failure: FailDecode}
 	}
 	h.LatencyM = time.Since(start).Milliseconds()
 	return h

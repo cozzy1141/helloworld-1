@@ -4,7 +4,9 @@ package dash
 //
 //   - Colab 租约（colab-lease.json）：一条 live 租约一张卡，backend 名
 //     （colab-a/b/c/d）做 key；负载/会话/内存画像直接探该租约的 relay 端口
-//     （19002…19005），探不到也保留租约元数据，只把画像区标成不可用。
+//     （19002…19005）。探不到时按租约状态给人话（启动中/未挂载（补位中）/
+//     排空/回收…），并保留上次成功画像、标注数据年龄；只有从未成功过才
+//     显示“画像不可用”。
 //   - 服务器执行端（executors.json + relay-status.json）：一台一张卡，
 //     与 relay 上报的 groups/members 合并，只收非 colab 的成员。
 //
@@ -20,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -332,34 +335,196 @@ func probeHealthTargets(ctx context.Context, targets []healthTarget, timeout tim
 	return out
 }
 
-// applyHealth 把一次健康探测的结果写进卡片。
-// 失败时保留卡片已有元数据，只在 Err 里写明"画像不可用"。
-func applyHealth(card *Backend, h client.Health) {
-	card.OK = h.OK
-	card.LatencyMS = h.LatencyM
-	if !h.OK {
-		card.Err = orDefault(h.ErrText, "画像不可用（探活失败）")
+// profileSample 是一次成功健康探测的画像值与时间，用于探活失败时保鲜。
+// 只放内存：这是"当前卡片还能不能显示上次数字"的即时状态，不是趋势历史
+// （趋势由 Collector.ring/historyStore 负责，两者的数据源和用途都不同）。
+type profileSample struct {
+	h  client.Health
+	at time.Time
+}
+
+// rememberProfile 记下某个执行端最近一次成功的画像。
+func (c *Collector) rememberProfile(name string, h client.Health, at time.Time) {
+	if c == nil || name == "" {
 		return
 	}
-	card.Active = h.Active
-	card.MaxJobs = h.MaxJobs
-	card.Sessions = h.Sessions
-	card.MaxSessions = h.MaxSessions
-	card.SessionIdleS = h.SessionIdleS
-	card.Load1 = h.Load1
-	card.CPU = h.CPU
-	card.MemTotalMB = h.MemTotalMB
-	card.MemAvailMB = h.MemAvailMB
-	card.Err = ""
+	c.profMu.Lock()
+	if c.profiles == nil {
+		c.profiles = make(map[string]profileSample)
+	}
+	c.profiles[name] = profileSample{h: h, at: at}
+	c.profMu.Unlock()
+}
+
+// cachedProfile 取某个执行端最近一次成功的画像与时间。
+func (c *Collector) cachedProfile(name string) (client.Health, time.Time, bool) {
+	if c == nil || name == "" {
+		return client.Health{}, time.Time{}, false
+	}
+	c.profMu.Lock()
+	defer c.profMu.Unlock()
+	p, ok := c.profiles[name]
+	return p.h, p.at, ok
+}
+
+// leaseLifecycleState 把租约本身的生命周期状态翻成人话。
+// 它优先于网络错误："租约已回收"比"连接被拒"更接近用户要知道的事实。
+func leaseLifecycleState(card *Backend) (state, text string, ok bool) {
+	status := strings.ToLower(strings.TrimSpace(card.Status))
+	role := strings.ToLower(strings.TrimSpace(card.RoleBadge))
+	switch status {
+	case "expired", "reclaiming", "reclaimed", "released":
+		return "recycled", "租约已回收（等待补位）", true
+	case "starting":
+		return "starting", "执行端启动中（等待 executor 挂载 relay）", true
+	}
+	if role == "starting" {
+		return "starting", "执行端启动中（等待 executor 挂载 relay）", true
+	}
+	if card.Expired {
+		return "recycled", "租约已回收（等待补位）", true
+	}
+	if card.Draining || role == "draining" {
+		return "draining", "执行端排空中（不再接新会话）", true
+	}
+	if card.Degraded || status == "degraded" {
+		return "degraded", "执行端降级（画像暂时不可用）", true
+	}
+	return "", "", false
+}
+
+// probeFailureState 按租约状态与失败分类给出一句可读文案。
+// 503（relay 后端空载）与超时/连接拒绝是三种完全不同的语义，不能都写成
+// "http 503: empty body" 甩给用户。
+func probeFailureState(card *Backend, h client.Health) (state, text string) {
+	if state, text, ok := leaseLifecycleState(card); ok {
+		return state, text
+	}
+	switch h.Failure {
+	case client.FailTimeout:
+		return "timeout", "探活超时（执行端无响应）"
+	case client.FailRefused:
+		return "refused", "连接被拒（端口未监听）"
+	case client.FailDecode:
+		return "decode", "执行端响应异常（画像无法解析）"
+	case client.FailHTTP:
+		if h.StatusCode == http.StatusServiceUnavailable {
+			// relay 在后端空载时按设计回最小 503：语义是"没有执行端挂载"，
+			// 不是前端/控制面故障。租约卡说"补位中"，服务器卡说"后端空载"。
+			if card.Kind == "colab" {
+				return "unmounted", "执行端未挂载（补位中）"
+			}
+			return "unmounted", "执行端未挂载（relay 后端空载）"
+		}
+		return "http", fmt.Sprintf("执行端返回 HTTP %d（画像不可用）", h.StatusCode)
+	}
+	return "unreachable", "执行端不可达（网络异常）"
+}
+
+// applyHealth 把一次健康探测的结果写进卡片。
+//
+// 失败时不再直接把 client 的原始错误当卡片主文案：
+//   - StateText 按租约状态/失败分类说话（启动中、未挂载（补位中）、超时…）；
+//   - 有历史成功画像就保留数值并标注数据年龄（ProfileStale/ProfileAgeS），
+//     只有从未成功过时才真的"画像不可用"。
+func (c *Collector) applyHealth(card *Backend, h client.Health) {
+	card.OK = h.OK
+	card.LatencyMS = h.LatencyM
+	card.ProbeErr = h.ErrText
+	if h.OK {
+		c.rememberProfile(card.Name, h, time.Now())
+		card.Active = h.Active
+		card.MaxJobs = h.MaxJobs
+		card.Sessions = h.Sessions
+		card.MaxSessions = h.MaxSessions
+		card.SessionIdleS = h.SessionIdleS
+		card.Load1 = h.Load1
+		card.CPU = h.CPU
+		card.MemTotalMB = h.MemTotalMB
+		card.MemAvailMB = h.MemAvailMB
+		card.Err = ""
+		card.State = "online"
+		card.StateText = ""
+		card.ProfileAgeS = 0
+		card.ProfileStale = false
+		return
+	}
+	card.State, card.StateText = probeFailureState(card, h)
+	// 原始错误留在详情/日志字段：卡片主文案只认 StateText。
+	card.Err = orDefault(h.ErrText, "画像不可用（探活失败）")
+	if prof, at, ok := c.cachedProfile(card.Name); ok {
+		card.Active = prof.Active
+		card.MaxJobs = prof.MaxJobs
+		card.Sessions = prof.Sessions
+		card.MaxSessions = prof.MaxSessions
+		card.SessionIdleS = prof.SessionIdleS
+		card.Load1 = prof.Load1
+		card.CPU = prof.CPU
+		card.MemTotalMB = prof.MemTotalMB
+		card.MemAvailMB = prof.MemAvailMB
+		age := time.Since(at)
+		if age < 0 {
+			age = 0
+		}
+		card.ProfileAgeS = int64(age / time.Second)
+		card.ProfileStale = true
+	}
+}
+
+// relayBackendStates 汇总各 group 上报的后端端口状态（同名取第一个）。
+func relayBackendStates(relay *RelayState) map[string]RelayBackendState {
+	out := map[string]RelayBackendState{}
+	if relay == nil {
+		return out
+	}
+	for _, g := range relay.Groups {
+		for _, bs := range g.BackendStates {
+			name := strings.TrimSpace(bs.Name)
+			if name == "" {
+				continue
+			}
+			if _, ok := out[name]; !ok {
+				out[name] = bs
+			}
+		}
+	}
+	return out
+}
+
+// applyRelayState 把 relay 的端口级状态贴到卡片上：绑端口失败升级成
+// "端口被占用，relay 无法监听"的明确文案，REGISTER 被拒原因也带出来。
+func applyRelayState(card *Backend, bs RelayBackendState) {
+	if bs.Reject != "" {
+		card.RelayReject = bs.Reject
+		card.RelayRejectAt = bs.RejectAt
+	}
+	if !bs.Listen && strings.TrimSpace(bs.Error) != "" {
+		text := "端口被占用，relay 无法监听"
+		if addr := strings.TrimSpace(bs.Addr); addr != "" {
+			text += "（" + addr
+			if bs.FailedAt > 0 {
+				text += "，" + time.Unix(bs.FailedAt, 0).Format("15:04:05") + " 起"
+			}
+			text += "：" + bs.Error + "）"
+		} else {
+			text += "：" + bs.Error
+		}
+		card.State = "bind_failed"
+		card.StateText = text
+	}
+	if card.RelayReject != "" && !card.OK {
+		card.StateText = strings.TrimRight(card.StateText, "。") + "；最近 REGISTER 被拒：" + card.RelayReject
+	}
 }
 
 // collectColabCards 把 Sched.Colab.Leases 展开成一条租约一张卡。
 // 同时返回租约文件里出现过的 backend 名，供 Refresh 抑制重复的旧卡片。
-func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy *ProxyStatusFile) ([]Backend, map[string]bool) {
+func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy *ProxyStatusFile, relay *RelayState) ([]Backend, map[string]bool) {
 	names := colabLeaseNames(st)
 	if st == nil || st.Colab == nil {
 		return nil, names
 	}
+	relayStates := relayBackendStates(relay)
 	now := time.Now()
 	nowUnix := now.Unix()
 	leases := liveColabLeases(st.Colab.Leases)
@@ -407,7 +572,9 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 			card.URL = url
 			targets = append(targets, healthTarget{name: name, url: url})
 		} else {
-			card.Err = "找不到租约 relay 端口，画像不可用"
+			card.State = "no_port"
+			card.StateText = "找不到租约 relay 端口（画像不可用）"
+			card.Err = card.StateText
 		}
 		cards = append(cards, card)
 	}
@@ -415,8 +582,13 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 		health := probeHealthTargets(ctx, targets, leaseProbeTimeout)
 		for i := range cards {
 			if h, ok := health[cards[i].Name]; ok {
-				applyHealth(&cards[i], h)
+				c.applyHealth(&cards[i], h)
 			}
+		}
+	}
+	for i := range cards {
+		if bs, ok := relayStates[cards[i].Name]; ok {
+			applyRelayState(&cards[i], bs)
 		}
 	}
 	return cards, names
@@ -508,6 +680,7 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, e
 			legacy[b.Name] = b
 		}
 	}
+	relayStates := relayBackendStates(relay)
 	sorted := make([]string, 0, len(members))
 	for name := range members {
 		sorted = append(sorted, name)
@@ -547,13 +720,18 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, e
 		for i := range cards {
 			if h, ok := health[cards[i].Name]; ok {
 				declaredMax := cards[i].MaxSessions
-				applyHealth(&cards[i], h)
+				c.applyHealth(&cards[i], h)
 				// executors.json 声明的会话上限是配置事实，优先于执行端
 				// 动态容量（后者会随内存水位浮动）；没声明时才用实测值。
 				if declaredMax > 0 {
 					cards[i].MaxSessions = declaredMax
 				}
 			}
+		}
+	}
+	for i := range cards {
+		if bs, ok := relayStates[cards[i].Name]; ok {
+			applyRelayState(&cards[i], bs)
 		}
 	}
 	return cards, names

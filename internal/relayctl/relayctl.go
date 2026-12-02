@@ -101,6 +101,19 @@ func (c *ControlFile) IDs() []string {
 	return out
 }
 
+// BackendStatus 是 relay 回报的单个后端端口状态（监听是否成功、最近一次
+// 绑端口失败原因/时间、最近一次 REGISTER 被拒原因）。dash 用它区分
+// “端口被占用”与“没有执行端挂载”，不再只能看到一个连不上的端口。
+type BackendStatus struct {
+	Name     string `json:"name"`
+	Addr     string `json:"addr,omitempty"`
+	Listen   bool   `json:"listen"`
+	Error    string `json:"error,omitempty"`
+	FailedAt int64  `json:"failed_at,omitempty"`
+	Reject   string `json:"reject,omitempty"`
+	RejectAt int64  `json:"reject_at,omitempty"`
+}
+
 // GroupStatus 是 relay 进程回报的某个 group 的实际状态。
 type GroupStatus struct {
 	ID       string   `json:"id"`
@@ -111,6 +124,12 @@ type GroupStatus struct {
 	Backends []string `json:"backends,omitempty"` // 当前允许注册的后端名
 	Error    string   `json:"error,omitempty"`
 	Updated  int64    `json:"updated,omitempty"`
+	// BackendStates 是后端端口级状态；Reject/RejectName/RejectAt 是最近一次
+	// REGISTER 被拒的 group 级记录（握手期失败时拿不到后端名）。
+	BackendStates []BackendStatus `json:"backend_states,omitempty"`
+	Reject        string          `json:"reject,omitempty"`
+	RejectName    string          `json:"reject_name,omitempty"`
+	RejectAt      int64           `json:"reject_at,omitempty"`
 }
 
 // StatusFile 是 relay-status.json 的磁盘格式。

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -243,5 +244,46 @@ func TestPushPullDirRoundTrip(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(dst, "a.txt")); err != nil || string(b) != "hello" {
 		t.Fatalf("pull 内容错误: %q err=%v", b, err)
+	}
+}
+
+// relay 后端空载时按设计回最小 503（无 body）：错误文案必须是人话，
+// 同时保留状态码/失败分类给上层判断，不能再是 "http 503: empty body"。
+func TestHealthEmptyBody503IsReadable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	h := New(Backend{URL: srv.URL, Token: "x"}).Health(context.Background())
+	if h.OK {
+		t.Fatal("503 不应判为健康")
+	}
+	if h.ErrText != "relay 503（后端空载）" {
+		t.Fatalf("空 body 503 应映射成可读文案，得到 %q", h.ErrText)
+	}
+	if strings.Contains(h.ErrText, "empty body") {
+		t.Fatalf("不应再暴露 empty body：%q", h.ErrText)
+	}
+	if h.StatusCode != http.StatusServiceUnavailable || h.Failure != FailHTTP {
+		t.Fatalf("状态码/失败分类丢失：%+v", h)
+	}
+}
+
+// 连接被拒绝要归到 refused，而不是笼统的 unreachable：运维排查路径不同。
+func TestHealthRefusedClassification(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // 端口已释放：连接会立即被拒
+
+	h := New(Backend{URL: "http://" + addr, Token: "x"}).Health(context.Background())
+	if h.OK {
+		t.Fatal("连接被拒不应判为健康")
+	}
+	if h.Failure != FailRefused {
+		t.Fatalf("Failure = %q，期望 %q（err=%q）", h.Failure, FailRefused, h.ErrText)
 	}
 }

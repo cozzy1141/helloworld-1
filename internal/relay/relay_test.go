@@ -938,3 +938,97 @@ func TestSharedAddrResolvesToLiveBackend(t *testing.T) {
 		t.Fatalf("都无执行端时应回落到名义持有者，实际 %q", got)
 	}
 }
+
+// 绑端口失败过去只写日志：状态快照必须带上该后端的 error 与失败时间，
+// 面板才能把“端口被占用”和“没有执行端挂载”分开。
+func TestBackendStatusesExposeListenFailure(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	good := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	s := New(Config{Token: testToken, Logf: func(string, ...any) {},
+		BackendsSource: func() []BackendSpec {
+			return []BackendSpec{
+				{Name: "busy", Addr: busy.Addr().String()},
+				{Name: "good", Addr: good},
+			}
+		}})
+	defer s.CloseBackends()
+
+	s.SyncBackends()
+	byName := map[string]BackendStatus{}
+	for _, bs := range s.BackendStatuses() {
+		byName[bs.Name] = bs
+	}
+	busySt, ok := byName["busy"]
+	if !ok {
+		t.Fatalf("绑端口失败的后端应出现在状态里：%+v", byName)
+	}
+	if busySt.Listen {
+		t.Fatalf("busy 不应报告为已监听：%+v", busySt)
+	}
+	if !strings.Contains(busySt.Error, "address already in use") {
+		t.Fatalf("状态里应带绑端口失败原因，得到 %q", busySt.Error)
+	}
+	if busySt.FailedAt == 0 || busySt.Addr != busy.Addr().String() {
+		t.Fatalf("失败时间/地址丢失：%+v", busySt)
+	}
+	goodSt, ok := byName["good"]
+	if !ok || !goodSt.Listen || goodSt.Error != "" {
+		t.Fatalf("正常后端应报告 listen=true 且无错误：%+v", goodSt)
+	}
+}
+
+// REGISTER 被拒的最近原因要落到状态里；同名成功注册后清掉旧失败。
+func TestRegisterRejectRecordedInBackendStatus(t *testing.T) {
+	f := newFixture(t, Config{})
+	register := func(name, token, nonce string) error {
+		ws, _, err := websocket.DefaultDialer.Dial(f.regURL, nil)
+		if err != nil {
+			return err
+		}
+		defer ws.Close()
+		ts := strconv.FormatInt(time.Now().Unix(), 10)
+		msg, _ := json.Marshal(registerMsg{Name: name, TS: ts, Nonce: nonce,
+			Sig: auth.Sign(token, ts, nonce, "REGISTER", name, "", "")})
+		ws.WriteMessage(websocket.TextMessage, msg)
+		ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, err = ws.ReadMessage()
+		return err
+	}
+	statuses := func() map[string]BackendStatus {
+		out := map[string]BackendStatus{}
+		for _, bs := range f.rs.BackendStatuses() {
+			out[bs.Name] = bs
+		}
+		return out
+	}
+
+	if err := register("intruder", testToken, "s1"); err == nil {
+		t.Fatal("白名单外的名字应被拒绝")
+	}
+	intruder := statuses()["intruder"]
+	if intruder.Reject == "" || intruder.RejectAt == 0 {
+		t.Fatalf("REGISTER 被拒原因没进状态：%+v", statuses())
+	}
+	if !strings.Contains(intruder.Reject, "白名单") {
+		t.Fatalf("拒绝原因应说明不在白名单：%q", intruder.Reject)
+	}
+	if r, ok := f.rs.LastReject(); !ok || r.Name != "intruder" || !strings.Contains(r.Reason, "白名单") {
+		t.Fatalf("LastReject 不对：%+v ok=%v", r, ok)
+	}
+
+	// 同名后端一次验签失败留记录，随后合法注册必须清掉它。
+	if err := register("agent", "wrong-token-wrong-token-wrong", "s2"); err == nil {
+		t.Fatal("错误密钥应被拒绝")
+	}
+	if got := statuses()["agent"]; !strings.Contains(got.Reject, "验签失败") {
+		t.Fatalf("验签失败原因没进状态：%+v", got)
+	}
+	f.executor(echoHandler())
+	if got := statuses()["agent"]; got.Reject != "" || got.RejectAt != 0 {
+		t.Fatalf("成功注册后应清掉旧拒绝记录：%+v", got)
+	}
+}
