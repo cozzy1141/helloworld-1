@@ -1,0 +1,84 @@
+{
+  "synthetic": true,
+  "source": "tests/fixtures/hazard_synthetic_20261203.jsonl",
+  "generator": "harness/hazard_synth.py",
+  "provenance": {
+    "measured_uptimes_s": [
+      312.0,
+      300.0,
+      8333.0,
+      5759.0,
+      11374.0
+    ],
+    "measured_mean_s": 5215.6,
+    "measured_source": "reports/rootfix-l2fix3-fast-failover-20261202.md §3.1",
+    "real_rotation_log_readable": false,
+    "real_executor_events_readable": false
+  },
+  "assumed": {
+    "base_shape_h0_per_s": [
+      0.0016666666666666668,
+      0.0008333333333333334,
+      0.0005,
+      0.00025,
+      0.00011111111111111112
+    ],
+    "betas": [
+      0.12,
+      0.1,
+      -0.03,
+      0.01
+    ],
+    "frailty_sigma": 0.35,
+    "init_fail_base": 0.06,
+    "init_fail_load_beta": 0.35,
+    "init_fail_frailty_beta": 0.6,
+    "init_fail_starts_beta": 0.02
+  },
+  "generation": {
+    "seed": 20261203,
+    "days": 7.0,
+    "accounts": 9,
+    "now": 1796000000.0,
+    "target_mean_s": 5215.6
+  },
+  "true_frailty": {
+    "cozzy1141": 0.077417,
+    "cozzy1142": -0.072207,
+    "cozzy1143": 0.126565,
+    "cozzy1144": 0.247855,
+    "cozzy1145": 0.639748,
+    "cozzy1146": 0.38156,
+    "cozzy1147": 0.105649,
+    "cozzy1148": 0.113474,
+    "cozzy1149": -0.7447
+  },
+  "true_params": {
+    "log_h0": [
+      -6.438219766707795,
+      -7.131366947267741,
+      -7.642192571033732,
+      -8.335339751593677,
+      -9.146269967810005
+    ],
+    "betas": [
+      0.12,
+      0.1,
+      -0.03,
+      0.01
+    ],
+    "scaler_mean": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "scaler_scale": [
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ]
+  },
+  "theoretical_mean_s": 5215.6
+}
