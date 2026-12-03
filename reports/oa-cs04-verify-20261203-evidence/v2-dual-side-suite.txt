@@ -1,0 +1,77 @@
+# V2 evidence — suite, both sides (branch 56496c4 vs main 861d128)
+
+Harness: bash tests/run_oa_idb_wiring.sh  (tsc -> ESM -> node --test; no new deps)
+tsc version: Version 5.9.3   node: v22.23.4
+
+## BRANCH side (56496c4, worktree of this lane) — test names
+ok 1 - 1/16 async IDB save/load round trip and overwrite
+ok 2 - 2/16 absent async record is null, not a fabricated snapshot
+ok 3 - 3/16 write-time LRU eviction is observable through the snapshot storage
+ok 4 - 4/16 quota rejection keeps the previous snapshot and propagates IDB_QUOTA_EXCEEDED
+ok 5 - 5/16 locked vault rejects reads and writes before touching storage
+ok 6 - 6/16 missing vault key rejects instead of returning a fallback snapshot
+ok 7 - 7/16 wrong passphrase rejects decryption with a secret-free error
+ok 8 - 8/16 tampered ciphertext rejects decryption instead of yielding null
+ok 9 - 9/16 invalid snapshot and corrupt async reads fail closed
+ok 10 - 10/16 synchronous SnapshotStorage callers keep their original behaviour
+ok 11 - 11/16 IDB unavailability/open failure is not converted to an empty snapshot
+ok 12 - 12/16 vault-backed writes never place plaintext in the IDB records
+ok 13 - 13/16 base async write failure is visible and keeps the previous snapshot
+ok 14 - 14/16 arbitrary storage write failure is thrown to the caller, never swallowed
+ok 15 - 15/16 vault overwrite write failure is visible and leaves the old ciphertext
+ok 16 - 16/16 vault new-key index write failure is visible and rolls back the orphan entry
+
+# tests 16
+# suites 0
+# pass 16
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+exit=0
+
+## MAIN side (861d128, pristine export in /tmp/cs04-main) — test names
+ok 1 - 1/12 async IDB save/load round trip and overwrite
+ok 2 - 2/12 absent async record is null, not a fabricated snapshot
+ok 3 - 3/12 write-time LRU eviction is observable through the snapshot storage
+ok 4 - 4/12 quota rejection keeps the previous snapshot and propagates IDB_QUOTA_EXCEEDED
+ok 5 - 5/12 locked vault rejects reads and writes before touching storage
+ok 6 - 6/12 missing vault key rejects instead of returning a fallback snapshot
+ok 7 - 7/12 wrong passphrase rejects decryption with a secret-free error
+ok 8 - 8/12 tampered ciphertext rejects decryption instead of yielding null
+ok 9 - 9/12 invalid snapshot and corrupt async reads fail closed
+ok 10 - 10/12 synchronous SnapshotStorage callers keep their original behaviour
+ok 11 - 11/12 IDB unavailability/open failure is not converted to an empty snapshot
+ok 12 - 12/12 vault-backed writes never place plaintext in the IDB records
+
+# tests 12
+# pass 12
+# fail 0
+# skipped 0
+exit=0
+
+## delta = names present on the branch but not on main
+  + base async write failure is visible and keeps the previous snapshot
+  + arbitrary storage write failure is thrown to the caller, never swallowed
+  + vault overwrite write failure is visible and leaves the old ciphertext
+  + vault new-key index write failure is visible and rolls back the orphan entry
+
+pre-existing names missing on the branch: []  (must be [])
+
+## full Wave-3 suite (bash tests/run_oa_wave3_full_suite.sh, sparse materialised incl. worker/)
+# tests 500 / # pass 499 / # fail 0 / # cancelled 0 / # skipped 1 / # todo 0   exit=0
+# not ok: (none)
+# skipped 1 = pre-existing design residual, untouched by this lane:
+ok 90 - A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE] # SKIP known residual / BLOCKED-CODEKNIFE: fails on this tree by design (pack §3.3 plan B was rejected). Re-run with OA_A4_EXPECT_RESIDUAL_RED=1 to reproduce the red evidence.
+# 2357 closeout quote was: tests 500 / pass 499 / fail 0 / skipped 1   -> reproduced exactly.
+
+## ------------------------------------------------------------------
+## Cross-check: the branch's 16 cases replayed against the DRIFTED main source
+## (origin/main 4df985f src/execution + branch tests/oa_idb_wiring.test.ts)
+## $ bash tests/run_oa_idb_wiring.sh
+#   # tests 16
+#   # pass 16
+#   # fail 0
+#   # skipped 0
+#   exit=0   (the tested modules snapshot-storage-async.ts/idb-adapter.ts are byte-identical: diff -q -> identical)
+

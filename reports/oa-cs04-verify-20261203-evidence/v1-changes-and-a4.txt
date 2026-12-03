@@ -1,0 +1,86 @@
+# V1 evidence — independent recompute in /work/oa-cs04-verify-20261203 (tree:0 + sparse)
+
+## refs (ls-remote at gate open, 2026-12-02T23:00Z)
+861d1280cf66a2ec4c2b096b3b4d0481f31c11ee	refs/heads/main
+56496c4d33154b6e5f97ea50762a3a2346daeb3e	refs/heads/oa-idb-wiring-20261130
+
+## ahead/behind  (git rev-list --left-right --count origin/main...56496c4)
+behind(main-only)=0  ahead(branch-only)=4   (git rev-list --left-right --count origin/main...56496c4)
+merge-base = 861d1280cf66a2ec4c2b096b3b4d0481f31c11ee
+
+## commit delta main..56496c4
+56496c4 docs(CS-04): record push receipt and completion marker
+44325fc docs(CS-04): async closeout report (tests, merge-tree dry run, A4 proof)
+9cd9d88 test(CS-04): cover visible write failures and fail-closed rollback
+5e3844e docs(CS-04): closeout skeleton + push binding self-proof
+
+## change surface: git diff --name-status origin/main..56496c4
+A	reports/cs04-async-closeout-20261203.md
+M	tests/oa_idb_wiring.test.ts
+
+## change surface excluding the verify report:
+A	reports/cs04-async-closeout-20261203.md
+M	tests/oa_idb_wiring.test.ts
+
+## merge-tree dry run (git 2.43.0)
+$ git -c gc.auto=0 merge-tree --write-tree --name-only 861d128 56496c4
+7127feb388d4fa62c90a5a2aca42d852bffc56b4
+exit=0
+
+## reconciliation with the 2357 closeout report
+2357 predicted tree : 571cb3113990a52c190edea997d9c4eaa4ebcef4
+tree(9cd9d88)       : 571cb3113990a52c190edea997d9c4eaa4ebcef4   <- 2357 ran merge-tree at that commit
+tree(56496c4)       : 7127feb388d4fa62c90a5a2aca42d852bffc56b4   <- current branch head (adds report+receipt)
+merge-tree(861d128,56496c4) = 7127feb388d4fa62c90a5a2aca42d852bffc56b4  (fast-forward: merged tree == branch tree)
+=> predicted 571cb311 is bit-reproducible; it is the tree at the moment of the 2357 dry run, NOT a conflict.
+conflict files: none (exit 0, no conflict listing)
+
+## A4 surface: byte-level untouched
+$ git diff --name-only origin/main 56496c4 -- worker src
+  (no output above = empty)
+
+worker/src tree  main=06908b99e1cb22b2bfe4fe17a76eb17eee85b343  branch=06908b99e1cb22b2bfe4fe17a76eb17eee85b343
+src/execution    main=7c026d4651282873e87b6e3cb982d8f4f6346f5f  branch=7c026d4651282873e87b6e3cb982d8f4f6346f5f
+
+secret-redaction.ts whole file sha256:
+  main  : bb2e8c3f9c158d5b15d680d45b251e398e594365df5387f05ec33ed21169d12a
+  branch: bb2e8c3f9c158d5b15d680d45b251e398e594365df5387f05ec33ed21169d12a
+MAX_FRAGMENT_SECRET_LENGTH line (=128) sha256:
+  main  : d7c0aaa0a44afad93e597abc4809eaaa34e33edf98ec377fe359257227edc686
+  branch: d7c0aaa0a44afad93e597abc4809eaaa34e33edf98ec377fe359257227edc686
+CREDENTIAL_SHAPES block (lines 206-212) sha256:
+  main  : 477980297a0016af6a25782fb4473800c5e5188cec7e7a5fe0d5be81f447945c
+  branch: 477980297a0016af6a25782fb4473800c5e5188cec7e7a5fe0d5be81f447945c
+
+$ git diff origin/main 56496c4 -- src/execution/secret-redaction.ts | wc -l  -> 0
+128 upper bound present at line: 175:const MAX_FRAGMENT_SECRET_LENGTH = 128;
+
+## ------------------------------------------------------------------
+## MAIN DRIFT REGISTERED DURING THIS VERIFICATION (task: 主头漂移须登记)
+## At gate open  : main = 861d1280cf66a2ec4c2b096b3b4d0481f31c11ee
+## At report time: main = 4df985fc5c77b0c18007005dfc00c6ae3c605c53  (vault merge landed)
+## Re-fetched with: git fetch --filter=tree:0 --no-tags origin main
+## main-side commits: 1332655 (merge oa-vault-deploy-switch @8a09571), 2837597, 4df985f
+## main-side file delta 861d128..4df985f: 34 added / 7 modified (all reports + vault lane files):
+  src/execution/host-credentials.ts
+  src/execution/vault-session.ts
+  src/providers/credential.ts
+  src/ui/VaultUnlockPanel.tsx
+  tests/composer_model_menu.test.tsx
+  tests/oa_secret_resolver_adopt.test.ts
+  tests/oa_secret_vault_wiring.test.ts
+
+## Effect on the verified claim (recomputed against the drifted main):
+##   worker/src tree hash : 06908b99e1cb22b2bfe4fe17a76eb17eee85b343 (861d128 == 4df985f)  -> unchanged by drift
+##   branch touches worker/src : 0 files (base 861d128 -> 56496c4)
+##   secret-redaction.ts sha256 : bb2e8c3f9c158d5b15d680d45b251e398e594365df5387f05ec33ed21169d12a
+##       branch == 861d128 == 4df985f  -> 128 bound + CREDENTIAL_SHAPES still byte-identical after drift
+##   merge-tree dry run vs drifted main:
+##     $ git -c gc.auto=0 merge-tree --write-tree --name-only origin/main 56496c4
+##     6651b4c14f6805fb4cac05ad2f48541887156518
+##     exit=0   -> no conflict surface against the new main either
+##   NOTE: `git diff origin/main 56496c4` now lists main-side additions as "D"/"M" (branch is behind).
+##         Those are NOT branch edits: the branch's own surface is only (git diff 861d128 56496c4):
+  A	reports/cs04-async-closeout-20261203.md
+  M	tests/oa_idb_wiring.test.ts
+

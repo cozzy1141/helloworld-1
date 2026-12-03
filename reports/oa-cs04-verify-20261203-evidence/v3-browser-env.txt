@@ -1,0 +1,9 @@
+# V3 browser environment (real device)
+agent-browser: 0.45.0
+session: cs04
+chrome: Chrome for Testing 158.0.8127.107 (/tmp/.agent-browser/browsers/chrome-158.0.8127.107/chrome)
+headless: yes
+user_agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36
+indexedDB present: object
+crossOriginIsolated: True  (harness served with COOP/COEP)
+install: agent-browser install --with-deps -> exit 0

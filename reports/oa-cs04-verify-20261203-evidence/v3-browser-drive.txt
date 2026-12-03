@@ -1,0 +1,86 @@
+# V3 evidence — real browser drive (agent-browser 0.45.0, --session cs04, Chrome for Testing 158.0.8127.107)
+
+Setup (in the lease): agent-browser install --with-deps  -> exit 0
+Harness (verification-only, NOT on the branch; .v3/ is in .git/info/exclude):
+  .v3/harness.tsx   renders the REAL product panel <SnapshotVaultPanel storage={createIdbSnapshotStorage({dbName:"one-agent-idb"})}/>
+                    and calls the REAL saveSnapshotAsync/loadSnapshotAsync against the real page IndexedDB.
+  served by .v3/serve.mjs (node http, COOP=same-origin / COEP=require-corp / cache-control: no-store)
+  bundle: esbuild --bundle --format=esm --target=es2022 --jsx=automatic  (no new dependency)
+Faults are real, injected at real boundaries:
+  quota      : IDBObjectStore.prototype.put throws DOMException("injected quota","QuotaExceededError") for one call
+               -> the adapter's own mapError must produce IDB_QUOTA_EXCEEDED (no fake success).
+  store-break: a second real connection opens the DB at version 7 and deletes the "kv" object store
+               -> the next real write/read must fail (adapter connection auto-closes via onversionchange).
+  corrupt    : a real out-of-band raw IDB write puts "{not-json" into the adapter's on-disk record shape.
+
+Every save writes a DIFFERENT capturedAt (next = stored + 1000 ms), so a silently swallowed write is
+detectable: the panel would keep showing the old timestamp and the harness would claim success.
+
+--- actual command/output transcript (session cs04) ---
+
+$ agent-browser --session cs04 open http://127.0.0.1:33915/
+  ✓ launched browser / title "CS-04 verify V3"
+$ agent-browser --session cs04 get attr "[data-testid=snapshot-vault-panel]" data-phase      -> empty
+$ agent-browser --session cs04 get text "[data-testid=snapshot-panel-empty]"
+  尚未保存过快照：键 oa.capability-snapshot.14c.v1 无记录。
+
+[leg 1] real save task
+$ click "[data-testid=v3-save]"
+  window.__v3.last = {"op":"save","ok":true,"code":"","message":""}       // no error, real IDB transaction committed
+  panel data-phase = ready
+  panel 采集时间 = 2026-01-01T00:00:01.000Z（1767225601000 ms）
+  screenshot: reports/oa-cs04-verify-20261203-evidence/v3-1-save-ready.png
+
+[leg 2] reload -> same state (persisted, not memory)
+$ reload
+  panel data-phase = ready
+  panel 采集时间 = 2026-01-01T00:00:01.000Z（1767225601000 ms）      // identical
+  panel note     = 已存快照 1 条 · 可用 1 · 降级 1 · 不支持 4
+  screenshot: v3-2-after-reload-consistent.png
+
+[leg 3] injected WRITE failure (real quota DOMException at the IDB put boundary)
+$ click "[data-testid=v3-save-quota-fault]"
+  attempted capturedAt = 1767225602000
+  window.__v3.last = {"op":"save-quota-fault","ok":false,"code":"IDB_QUOTA_EXCEEDED",
+                      "message":"idb adapter: put: injected quota"}
+  visible UI text = "save-quota-fault · 失败 IDB_QUOTA_EXCEEDED · idb adapter: put: injected quota"
+  panel data-phase = ready      // NOT "empty", NOT a fake success
+  panel 采集时间   = 2026-01-01T00:00:01.000Z（1767225601000 ms）   // old snapshot kept, new one NOT committed
+  read after the failed write -> readCapturedAt = 1767225601000
+  screenshot: v3-3-write-fail-visible.png
+
+[leg 4] injected READ failure (corrupt record) -> product panel shows the error, never a silent empty
+$ click "[data-testid=v3-corrupt]"
+  panel data-phase = error
+  panel error code = SNAPSHOT_INVALID_DATA
+  panel error text = 读取快照失败（SNAPSHOT_INVALID_DATA）：面板不回退为空态，错误保持可见。
+                     错误码 SNAPSHOT_INVALID_DATA · snapshot storage: snapshot JSON is invalid
+  loadSnapshotAsync -> {"ok":false,"code":"SNAPSHOT_INVALID_DATA"}   // threw, did not return null
+  screenshot: v3-4-read-fail-visible.png
+
+[leg 5] recovery -> write good record again
+$ click "[data-testid=v3-save]"   -> saved=1767225602000, panel data-phase = ready
+
+[leg 6] injected WRITE failure class 2 (store gone -> open fails)
+$ click "[data-testid=v3-break-store]"
+  window.__v3.last = {"op":"break-store+save","ok":false,"code":"IDB_OPEN_FAILED",
+                      "message":"idb adapter: open failed: The requested version (1) is less than the existing version (7)."}
+  visible UI text = "break-store+save · 失败 IDB_OPEN_FAILED · ..."
+  panel data-phase = error, panel error code = IDB_OPEN_FAILED
+  screenshot: v3-5-write-fail-store-error.png
+
+[leg 7] reload under the broken store -> the error persists, it does NOT degrade to "empty"
+$ reload
+  panel data-phase = error, panel error code = IDB_OPEN_FAILED
+  screenshot: v3-6-error-persists-after-reload.png
+
+--- hygiene ---
+$ agent-browser --session cs04 network requests
+[2C6EB13F...] GET http://127.0.0.1:33915/ (Document) 200
+[123263.39]   GET http://127.0.0.1:33915/bundle.js (Script) 200
+   (single 404 seen on the first run was /favicon.ico from the harness page itself; fixed with a data: icon,
+    re-verified: only the two 200s above, zero non-200)
+$ agent-browser --session cs04 console
+[info] Download the React DevTools ... (react-dom dev build banner only; zero console errors)
+$ agent-browser --session cs04 errors
+(emitted nothing: zero page errors)
