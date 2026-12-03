@@ -5,77 +5,91 @@
 ## 实际后端与模型
 
 - 后端：`gptload`（`PI_PROVIDER` 实测）
-- 模型：`gpt-6.1-sol`（`PI_MODEL` 实测；本报告按 turn_end model 口径登记）
+- 模型：`gpt-6-astra`（`PI_MODEL` 实测）
+- 会话：`01a23c7d-9a09-71d6-91ca-4b7efe71536a`
 - 工作目录：`/tmp/oa-hint-merge`
 - 工作分支：`oa-vault-hint-merge-20261203`
-- 目标源：`origin/oa-vault-hintfix-20261203 @ 756cc5f`
+- 合入源：`origin/oa-vault-hintfix-20261203 @ 756cc5fba342407fb1cd05b9615fdb1d4a03988c`
 
 ## Gate0
 
 | 项目 | 实测 |
 |---|---|
-| 凭据文件 | `/work/credstage/.git-credentials` 存在；值未写入报告、终端记录或 Git |
+| 凭据文件 | `/work/credstage/.git-credentials` 存在，397 bytes，权限 `600`；值未写入报告、终端记录或 Git |
 | Git helper | `store --file=/work/credstage/.git-credentials` |
-| 远端自证 | `git ls-remote https://github.com/stickland1101/one-agent.git main` rc=0 |
+| 远端自证 | `git ls-remote https://github.com/stickland1101/one-agent.git refs/heads/main` rc=0 |
 | Gate0 main 头 | `956d6887b0f23322d5dd66e20699880ffa0be482` |
-| 隔离 clone | `/tmp/oa-hint-merge`，checkout `main`，初始 HEAD 同上 |
+| 隔离 clone | `/tmp/oa-hint-merge`，Gate0 checkout `main`，初始 HEAD 同上 |
 
 ### Gate0 基线
 
-入口：`OUT=/tmp/oa-hint-baseline-full-rerun bash tests/run_oa_wave3_full_suite.sh`
+入口：`OUT=/tmp/oa-hint-baseline-build bash tests/run_oa_wave3_full_suite.sh`
 
 | tests | pass | fail | skipped | rc |
 |---:|---:|---:|---:|---:|
 | 573 | 572 | 0 | 1 | 0 |
 
-双项目类型检查：`tsc -p tsconfig.json --noEmit` rc=0；`tsc -p tsconfig.app.json --noEmit` rc=0。基线与任务提示预期 `573/572/0/1` 一致。未修改测试或基线数字。
+唯一 skip 为既有 A4 `[BLOCKED-CODEKNIFE]`。完整输出：`/tmp/oa-hint-baseline-full.txt`。项目 tsc `npx tsc -p tsconfig.json` rc=0；app tsc `npm run typecheck:app` rc=0。基线与任务提示预期 `573/572/0/1` 一致；未修改测试或基线数字。
 
-## 段1：merge-tree 预演
+## 段0检查点
 
-预演命令：`git merge-tree --write-tree main origin/oa-vault-hintfix-20261203`
+- 报告骨架提交：`c4c9de260eae1ed7a5cce5de45f3e98ff1e3692a`。
+- 已普通 push 至 `oa-vault-hint-merge-20261203`，并用 `git ls-remote` 自证。
 
-- rc=0，预演树：`cf1cb873e469a5b108ac2266d93f7723f8ef144f`
-- 冲突：0
-- 为在独立树验证预演结果，使用临时双父预览提交 `d5d9bc0d2f5653c95bf8ae55ba6c53c4f713a815`（仅本地，未推送）；其树即上述 merge-tree 树。
-- 特性树 `756cc5f` 全量：`543/542/0/1`，rc=0；这是特性分支旧基线的读数。
-- 当前 main 基线：`573/572/0/1`，rc=0。
-- 合成预演树：`573/572/0/1`，rc=0；`not ok` 行数为 0。相对当前 main 的失败集差异为空，新增 FAIL=0。
-- 合成预演树双 tsc：`tsc -p tsconfig.json --noEmit` rc=0；`tsc -p tsconfig.app.json --noEmit` rc=0。
-- 特性树双 tsc：`tsc -p tsconfig.json --noEmit` rc=0；`tsc -p tsconfig.app.json --noEmit` rc=0。
+## 段1：merge-tree 预演与全量门禁
 
-### 预演改动面
+### 预演树
 
-相对当前 main，合成预演树的源码改动仅：
+- 基线：当前远端 `main` `956d6887b0f23322d5dd66e20699880ffa0be482`。
+- 合入源：`756cc5fba342407fb1cd05b9615fdb1d4a03988c`。
+- merge base：`dbe61f9171a7459c7548833d0be2209d004d23b0`。
+- 命令：`git merge-tree --write-tree --name-only HEAD origin/oa-vault-hintfix-20261203`。
+- 当前报告检查点基于分支 HEAD `f2ea8d80690d8fee84f9e5eb0f217051621cdebe` 重算；预测树：`6d4fb027d1d4ed3b9b878668e8d11b50a30c7238`。
+- rc=0，冲突数 0。
+- 相对当前合入准备分支，预测树涉及 `src/app/wave3-app.tsx`、`src/ui/VaultUnlockPanel.tsx`、`tests/oa_s3_vault_panel.test.tsx`、`tests/vault_unlock_ui.test.tsx`，以及源分支报告和三张脱敏证据图片。
 
-- `src/app/wave3-app.tsx`
-- `src/ui/VaultUnlockPanel.tsx`
+### 双侧全量套件
 
-报告与三张证据图片来自特性分支；测试改动已由预演树保留。`public/**` 与 `worker/**`：`git diff --name-only main <preview-tree> -- public worker` 为空，diff 行数均为 0。
+| 树 | 运行方式 | tests | pass | fail | skipped | rc |
+|---|---|---:|---:|---:|---:|---:|
+| 基线 `956d6887` | `OUT=/tmp/oa-hint-baseline-build bash tests/run_oa_wave3_full_suite.sh` | 573 | 572 | 0 | 1 | 0 |
+| 预测树 `6d4fb027` | 预测树同套件编译；`node --test --test-concurrency=1 /tmp/oa-hint-preview-build/tests/*.test.js` | 573 | 572 | 0 | 1 | 0 |
 
-### A4 sha256 SAME
+两侧唯一 skip 都是既有 A4 `[BLOCKED-CODEKNIFE]`。逐项失败集均为空，失败集 diff=0，预测树新增 FAIL=0。预测树首次默认并发运行曾出现 13 个测试文件级 `spawn /tools/node/bin/node ENOENT`，并只收集 470 项；抽查显示相关文件单独通过，随后用同一预测构建单并发完整收集 573 项并 rc=0。门禁采用完整单并发结果，输出为 `/tmp/oa-hint-preview-full-serial.txt`；基线输出为 `/tmp/oa-hint-baseline-full.txt`。
 
-以下均为当前 main 与合成预演树的 sha256，逐项相同：
+### 双 tsc
 
-| 文件 | sha256 |
-|---|---|
-| `src/execution/secret-sink.ts` | `bcfbe9e70dbb42d3c7b76cbccf52c62b37c13d925776a6d6a5ed66951663aef9` |
-| `src/execution/secret-redaction.ts` | `bb2e8c3f9c158d5b15d680d45b251e398e594365df5387f05ec33ed21169d12a` |
-| `src/execution/secret-vault.ts` | `b2b9ed3d605950138f63806a1d3a9aca99e5f19c92ff8e08aa2d4c9be2412202` |
-| `src/app/entry-secret-source.ts` | `8d50889a84012703eacabd863a7cf5ec0b0571c139ebb74c2babab0b77cf6c29` |
-| `src/execution/host-credentials.ts` | `5c4a3aef7645dd1d76ef872d55ae65e7e73382f6737c6f653c8bda80e1d77518` |
+| 树 | `npx tsc -p tsconfig.json` | `npm run typecheck:app` |
+|---|---:|---:|
+| 基线 `956d6887` | rc=0 | rc=0 |
+| 预测树 `6d4fb027` | rc=0 | rc=0 |
 
-结论：段1预演全过，允许进入段2；本报告随后作为段1检查点推送。
+套件编译阶段的 test-only 类型警告与基线相同；项目和 app 类型门禁均通过。
 
-## 计划
+### A4 面与禁止改动面
 
-1. 段2 push 前再次 `git ls-remote` 复查 main；若 2757 已推进，则针对新头重跑本段 merge-tree、双侧全量、双 tsc、A4 与 public/worker 门禁。
-2. 预演全过后用 `git merge --no-ff` 合入，普通 push，禁止强推；ls-remote 自证 main 新头。
-3. 合入后重跑全量套件与双 tsc，确认新增 FAIL=0，并补全本报告随合入提交进入 main。
+| A4 文件 | 基线 sha256 | 预测树 sha256 | 判定 |
+|---|---|---|---|
+| `src/execution/secret-sink.ts` | `bcfbe9e70dbb42d3c7b76cbccf52c62b37c13d925776a6d6a5ed66951663aef9` | `bcfbe9e70dbb42d3c7b76cbccf52c62b37c13d925776a6d6a5ed66951663aef9` | SAME |
+| `src/execution/secret-redaction.ts` | `bb2e8c3f9c158d5b15d680d45b251e398e594365df5387f05ec33ed21169d12a` | `bb2e8c3f9c158d5b15d680d45b251e398e594365df5387f05ec33ed21169d12a` | SAME |
+| `src/execution/secret-vault.ts` | `b2b9ed3d605950138f63806a1d3a9aca99e5f19c92ff8e08aa2d4c9be2412202` | `b2b9ed3d605950138f63806a1d3a9aca99e5f19c92ff8e08aa2d4c9be2412202` | SAME |
+| `src/app/entry-secret-source.ts` | `8d50889a84012703eacabd863a7cf5ec0b0571c139ebb74c2babab0b77cf6c29` | `8d50889a84012703eacabd863a7cf5ec0b0571c139ebb74c2babab0b77cf6c29` | SAME |
+| `src/execution/host-credentials.ts` | `5c4a3aef7645dd1d76ef872d55ae65e7e73382f6737c6f653c8bda80e1d77518` | `5c4a3aef7645dd1d76ef872d55ae65e7e73382f6737c6f653c8bda80e1d77518` | SAME |
+
+预测树相对基线 `public/**` 零差异，`worker/**` 零差异。预演全部通过，进入合入前远端 main 复查。
+
+标记：`OA-VAULT-HINT-MERGE-SEG1-PASS`
+
+## 段2计划
+
+1. 合入前再次 `git ls-remote` 检查远端 `main`；若头从 `956d6887` 推进，基于新头重做 merge-tree、双侧全量、双 tsc、A4 与 `public/**`/`worker/**` 门禁。
+2. 预演通过且 main 未漂移，执行 `git merge --no-ff origin/oa-vault-hintfix-20261203`，随后普通 push，禁止强推。
+3. 合入后重跑全量套件、双 tsc 和 Worker tsc，确认新增 FAIL=0，补全本报告并推送最终结果。
 
 ## 纪律记录
 
-- 本刀不修改 `public/**`；后续重建刀负责 public 产物。
-- 本刀不修改 `worker/**`。
-- 失败集与当前 main 基线逐项 diff；不以修改测试或基线数字凑绿。
+- 禁止修改 `public/**`、`worker/**`；本刀两面均保持零差异。
+- 失败集逐项与基线比较；未修改测试或基线数字凑绿。
+- 凭据值未写入报告、转录或 Git。
 
 标记：`OA-VAULT-HINT-MERGE-SEG1-PASS`
