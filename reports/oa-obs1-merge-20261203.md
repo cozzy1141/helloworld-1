@@ -124,3 +124,7 @@ OA-OBS1-MERGE-DONE
 - main 拓扑：`095b674` →（merge `2b3976d`）`2867cec` →（本报告）`b381045`。
 
 OA-OBS1-MERGE-DONE
+
+- 注：本报告 receipt 提交（父 `b381045`）为本次最后一推，**main 头即该提交**；其树 = `b381045` 树 + 本节文字。
+
+OA-OBS1-MERGE-DONE
