@@ -128,6 +128,7 @@ token 只进 `bridge serve` 子进程环境；控制器只写 `BRIDGE_CLAIM_URL`
 ```
 harness/kaggle_lease.py        控制器（新增）
 harness/kaggle-accounts.json   账号配置（新增；balsercamps 启用，cozzy1146 禁用）
+harness/__main__.py            子命令注册（+1 行：`"kaggle-lease": "kaggle_lease"`）
 tests/test_kaggle_lease.py     mock 测试（新增）
 reports/kaggle-lease-20261203.md 本报告
 ```
@@ -201,3 +202,16 @@ reports/kaggle-lease-20261203.md 本报告
   §6.5 配置并在真机确认。
 - 控制器不做热轮转（warm/pool），kaggle 只有 active→dead→接班。
 - 真实验证（push/REGISTER/会话迁移）归 S3/S5；本刀只读冒烟。
+
+## 8. 收尾核对（lane 隔离复验）
+
+- 分支/提交：`origin/kaggle-lease-20261203` = `5aa8e88`（基于 `origin/main` = `936b212`，
+  仅本 lane 的 5 个文件，不携带同目录 modelscope lane 的任何内容）。
+- 复验方式：在 `/tmp/kl-verify` 独立 worktree（checkout `5aa8e88`，工作区干净）跑全量
+  pytest 两轮 → 每轮 **25 failed, 949 passed**（391s / 同节点集），失败节点集与实施期
+  记录逐条 `diff` 为空：**与基线 25F 一致，新增失败 0 条**。
+- 新增用例单独跑：`tests/test_kaggle_lease.py` **30 passed**。
+- 真实只读冒烟：仍为 N/A（staging token 文件不存在），未 push、未启动任何 kernel，
+  未改动 main、未部署，未启动任何长驻进程。
+
+KAGGLE-LEASE-DONE
