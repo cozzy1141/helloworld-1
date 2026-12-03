@@ -108,3 +108,32 @@ go test -count=1 ./...   (GOROOT=/work/toolchains/go1.27.4, Go 1.27.4)
   插桩减速下因 3s 截止时间时序敏感偶发失败）。2722 修复报告与 r28 已在基线 74fbe58 同型复现，
   定性为**既有 flake，与本合入无关**；本合入仅改 `test/relay_groups_regress.sh` 夹具与报告，
   未触碰 `internal/relay` 生产代码，不改变该用例行为。本轮 47 ok/0 FAIL，无需单跑对照。
+
+---
+
+## 段3 — 合入 main 与自证
+
+- 合入内容树：`test/relay_groups_regress.sh +8/-1` + 两份报告；生产代码零改动。
+- 检查点合入提交：3ee26c4（parents 3f3323a+ff392bd）；本地等价合入：d59e215（同内容树 a7c934d）。
+- 合入 diff-stat（74fbe58..合入）：
+  ```
+  reports/relay-groups-fix-20261203.md   | 140 +++++++++
+  reports/relay-groups-merge-20261203.md | 110 +++++++++   （本报告，持续追加）
+  test/relay_groups_regress.sh           |   9 ++-
+  3 files changed, ...(+), 1 deletion(-)
+  ```
+- 门禁小结：
+  - `go build -o /tmp/bridge-rg ./cmd/bridge` → rc=0
+  - `bash test/relay_groups_regress.sh` → rc=0，**11/11**
+  - `go test -count=1 ./...` → **47 ok / 0 FAIL**，失败集空，与基线 diff=0
+  - 无 `-race` 触发 `TestRelayDisconnectLogsLiveStreams` 失败；既有 flake 已在 r28 基线复核定性。
+- 约束遵守：只合不部署；未拉镜像；未重启容器；未本地打包；未改门控/拒绝字符串语义。
+- 推 main 前 `ls-remote` 复核 origin/main 仍 74fbe58（未前进）后 `git push origin HEAD:main`；
+  push 后 `ls-remote` 复核 `ff392bd` 为 main 祖先，新 main 头见收尾 ls-remote 记录。
+
+## 结论
+
+relay_groups 修复（测试夹具漂移修正）经门禁全绿合入 main，与基线失败集 diff=0，定向回归 11/11；
+生产代码零改动，未部署。
+
+RELAY-GROUPS-MERGE-DONE
