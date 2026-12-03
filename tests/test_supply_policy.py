@@ -422,8 +422,13 @@ class TestShadowEvaluate(unittest.TestCase):
                 )
 
             before = selection()
+            self.assertFalse(sp.evaluate_supply.__kwdefaults__["enabled"])
             result = sp.evaluate_supply(
-                NOW, state, inv, shadow_path=Path(td) / "shadow.jsonl"
+                NOW,
+                state,
+                inv,
+                enabled=False,
+                shadow_path=Path(td) / "shadow.jsonl",
             )
             after = selection()
             self.assertEqual(before, after, "影子评估不得改变生产选路结果")
