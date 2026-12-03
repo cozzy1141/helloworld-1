@@ -36,6 +36,7 @@ import {
   type McpUiCallRequest,
   type McpUiCallResult,
   type McpUiRegistryApi,
+  type McpWriteState,
   type UiMcpTool,
 } from "../mcp/serverConfig.ts";
 import {
@@ -252,6 +253,16 @@ export class McpToolRegistry implements McpUiRegistryApi {
 
   getConfigs(): McpServerConfig[] {
     return this.configStore.list();
+  }
+
+  /** A4 R-b/R-b2: surface the config store's last failed write to the panel. */
+  getWriteState(): McpWriteState | undefined {
+    return this.configStore.getWriteState();
+  }
+
+  /** A4 R-b: retry the failed config write (no-op when the last write landed). */
+  retryWriteConfig(): boolean {
+    return this.configStore.retryWrite();
   }
 
   getStatus(server: string): McpServerStatus {

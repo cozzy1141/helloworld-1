@@ -45,6 +45,7 @@ import {
   saveSettings,
   type AppSettings,
   type SettingsSaveResult,
+  type SettingsMigrationResult,
 } from "../providers/settings.ts";
 import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelLabel } from "../providers/composerModels.ts";
 import { SessionManager } from "../session/manager.ts";
@@ -141,6 +142,8 @@ export interface Wave3Services {
   runCommand?: (command: string, buffer: TerminalBuffer) => Promise<void>;
   /** Tool-call loop bound to the injected browser backends and this session's budget. */
   toolLoop?: ToolLoop;
+  /** A4 R-a: outcome of the legacy-plaintext settings migration on load. */
+  settingsMigration?: SettingsMigrationResult;
   /** Contract tools declared to the generation turn (empty when no backend). */
   generationTools: Tool[];
 }
@@ -183,7 +186,12 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   const catalog = catalogSnapshot();
   const catalogAsOf = catalogMeta().fetchDate;
   const usage = new UsageLedger();
-  const initialSettings = loadSettings();
+  const initialSettingsMigration: { result?: SettingsMigrationResult } = {};
+  const initialSettings = loadSettings(undefined, undefined, {
+    onMigration: (result) => {
+      initialSettingsMigration.result = result;
+    },
+  });
   usage.setActiveModel(initialSettings.provider, initialSettings.modelId);
   const approvals = new ApprovalController({ mode: "ask" });
   const terminal = new TerminalBuffer();
@@ -261,6 +269,7 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     ...(runCommand ? { runCommand } : {}),
     ...(toolLoop ? { toolLoop } : {}),
+    ...(initialSettingsMigration.result ? { settingsMigration: initialSettingsMigration.result } : {}),
     generationTools,
   };
 }
@@ -355,6 +364,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   /** Non-null after a settings write failed: rendered as a persistent alert (V12b). */
   const [settingsSaveError, setSettingsSaveError] = useState<SettingsSaveResult | null>(null);
+  /** A4 R-d′: the mirror's last failed write, read on every render (setSessions
+   *  and setSessionRev re-render right after the failing call, so no new
+   *  subscription machinery is needed). */
+  const sessionWriteState = sessionStore.getWriteState();
+  /** A4 R-a: a failed legacy-plaintext rewrite, captured during service start. */
+  const settingsMigration = services.settingsMigration;
   const [generation, setGeneration] = useState<GenerationState>(idleGeneration);
   const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
   const busyRef = useRef(false);
@@ -877,6 +892,48 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           style={{ padding: "6px 10px", background: "#fef2f2", color: "#b91c1c", borderBottom: "1px solid #fecaca", fontSize: 12 }}
         >
           {settingsSaveError.message ?? "保存失败：本次修改未能写入本地存储。"}
+        </div>
+      ) : null}
+
+      {/* A4 R-a: the legacy-plaintext migration write failed. Fail-open (the turn
+          runs on the in-memory value) but loud — the on-disk copy may still carry
+          the pre-contract plaintext, so the operator is told to re-save. */}
+      {settingsMigration && !settingsMigration.ok ? (
+        <div
+          data-testid="settings-migration-error"
+          data-code={settingsMigration.code ?? "STORAGE_WRITE_FAILED"}
+          role="alert"
+          aria-live="assertive"
+          style={{ padding: "6px 10px", background: "#fef2f2", color: "#b91c1c", borderBottom: "1px solid #fecaca", fontSize: 12 }}
+        >
+          设置迁移失败：本机旧的设置未能改写为脱敏格式（{settingsMigration.code ?? "STORAGE_WRITE_FAILED"}）。旧值可能仍在本机存储中，请在设置面板重新保存一次。
+        </div>
+      ) : null}
+
+      {/* A4 R-d′: a session mirror write failed. The sidebar still shows the
+          in-memory record, so without this the operator would reload and find
+          the session gone with no warning. Retry re-attempts the same bytes. */}
+      {sessionWriteState ? (
+        <div
+          data-testid="session-mirror-write-error"
+          data-code={sessionWriteState.code}
+          data-scope={sessionWriteState.scope}
+          role="alert"
+          aria-live="assertive"
+          style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", padding: "6px 10px", background: "#fef2f2", color: "#b91c1c", borderBottom: "1px solid #fecaca", fontSize: 12 }}
+        >
+          <span>{sessionWriteState.message}</span>
+          <button
+            type="button"
+            data-testid="session-mirror-write-retry"
+            onClick={() => {
+              sessionStore.retryMirrorWrite();
+              setSessionRev((value) => value + 1);
+            }}
+            style={{ font: "inherit", fontSize: 11, padding: "2px 8px", cursor: "pointer" }}
+          >
+            重试保存
+          </button>
         </div>
       ) : null}
 
