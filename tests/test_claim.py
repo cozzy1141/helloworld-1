@@ -285,7 +285,7 @@ class BootstrapClaimTest(unittest.TestCase):
         self.httpd.status = status
         self.httpd.respond = json.dumps(doc if doc is not None else {}).encode()
 
-    def test_read_claim_dataset_returns_only_valid_claim_document(self):
+    def test_read_claim_dataset_accepts_exact_four_field_document(self):
         path = Path(self._tmp.name) / "bridge-claim.json"
         path.write_text(
             json.dumps(
@@ -311,6 +311,17 @@ class BootstrapClaimTest(unittest.TestCase):
             )
         finally:
             self.mod.CLAIM_DATASET_GLOB = old_glob
+
+    def test_read_claim_dataset_rejects_extra_field(self):
+        path = Path(self._tmp.name) / "bridge-claim.json"
+        path.write_text(json.dumps({
+            "claim_url": self.url,
+            "claim_backend": "kaggle",
+            "lease_id": "owner/kernel",
+            "nonce": "dataset-nonce",
+            "extra": "reject-me",
+        }))
+        self.assertEqual(self.mod.read_claim_dataset(str(path)), {})
 
     def test_read_claim_dataset_requires_lease_id(self):
         path = Path(self._tmp.name) / "bridge-claim.json"
@@ -338,7 +349,7 @@ class BootstrapClaimTest(unittest.TestCase):
         self._respond(200, {"relay_token": "tok-from-dataset-claim", "backend": "kaggle"})
         try:
             token, source, meta = self.mod.acquire_relay(
-                claim_url="", claim_nonce="", claim_backend="kaggle", allow_dataset=False
+                claim_url="", claim_nonce="", claim_backend="kaggle"
             )
         finally:
             self.mod.CLAIM_DATASET_GLOB = old_glob
@@ -392,7 +403,6 @@ class BootstrapClaimTest(unittest.TestCase):
                 claim_url=self.url,
                 claim_nonce="n",
                 claim_backend="kaggle",
-                allow_dataset=True,
             )
 
     def test_acquire_relay_uses_environment_claim_before_other_sources(self):
@@ -456,22 +466,8 @@ class BootstrapClaimTest(unittest.TestCase):
                 dataset_reader=lambda: {},
             )
 
-    def test_read_relay_token_dataset_gated(self):
-        tokfile = Path(self._tmp.name) / "relay.token"
-        tokfile.write_text("dataset-token-value")
-        old_paths = self.mod.TOKEN_PATHS
-        old_env = os.environ.pop("BRIDGE_RELAY_TOKEN", None)
-        self.mod.TOKEN_PATHS = (str(tokfile),)
-        try:
-            self.assertEqual(self.mod.read_relay_token(fallback_dataset=False), ("", ""))
-            token, source = self.mod.read_relay_token(fallback_dataset=True)
-            self.assertEqual(token, "dataset-token-value")
-            self.assertTrue(source.startswith("file:"))
-        finally:
-            self.mod.TOKEN_PATHS = old_paths
-            if old_env is not None:
-                os.environ["BRIDGE_RELAY_TOKEN"] = old_env
-
+    def test_read_relay_token_symbol_is_removed(self):
+        self.assertFalse(hasattr(self.mod, "read_relay_token"))
     def test_apply_claim_overrides_globals(self):
         self.mod._apply_claim(
             {

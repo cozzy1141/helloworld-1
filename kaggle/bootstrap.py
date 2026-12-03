@@ -17,12 +17,12 @@ nonce 配置来源（按优先级）
 --------------------------
 1. **environment**：``BRIDGE_CLAIM_URL`` 与 ``BRIDGE_CLAIM_NONCE`` 必须成对提供。
 2. **Kaggle secrets**：通过 ``UserSecretsClient`` 读取同名 secret；backend 可选，默认 ``kaggle``。
-3. **私有 dataset**：扫描 ``/kaggle/input/<dataset-slug>/bridge-claim.json``，要求
-   ``claim_url``、``claim_backend``、``lease_id``、``nonce`` 四字段完整。
+3. **私有 dataset**：扫描 ``/kaggle/input/<dataset-slug>/bridge-claim.json``，要求文档
+   精确包含 ``claim_url``、``claim_backend``、``lease_id``、``nonce`` 四字段。
 
-任何来源都只提供一次性 nonce。claim 成功后 relay token 仅保存在内存，并且只注入
-``bridge serve`` 子进程环境；不打印、不落盘、不进入 argv。独立 relay-token 文件不作为
-claim 失败时的旁路。
+这是三源 claim 契约：nonce 只能单次使用，并受 TTL 约束。claim 成功后 relay token
+只经 claim 响应处理进入 ``serve`` 子进程环境，永不写入 dataset 或 kernel 代码；不打印、
+不落盘、不进入 argv。不存在独立 relay-token 读取旁路。
 
 约定输出的证据行（控制面解析用）::
 
@@ -79,28 +79,12 @@ NODE_SHA256 = os.environ.get("BRIDGE_NODE_SHA256", "").lower()
 NODE_MIN = (22, 19)
 HEARTBEAT_S = int(float(os.environ.get("BRIDGE_HEARTBEAT_S", "60")))
 
-#: token 候选位置：env 优先，其次私有 dataset 附件，最后工作目录（0600）。
-TOKEN_ENV = "BRIDGE_RELAY_TOKEN"
-TOKEN_PATHS = (
-    "/kaggle/input/bridge-relay-token/relay.token",
-    "/kaggle/input/bridge-relay-token/token",
-    "/kaggle/working/relay.token",
-    "/tmp/relay.token",
-)
-
 #: nonce 领取：环境变量、Kaggle secrets、私有 dataset，按此顺序尝试。
 CLAIM_URL = os.environ.get("BRIDGE_CLAIM_URL", "")
 CLAIM_NONCE = os.environ.get("BRIDGE_CLAIM_NONCE", "")
 CLAIM_BACKEND = os.environ.get("BRIDGE_CLAIM_BACKEND", "kaggle")
 CLAIM_DATASET_GLOB = os.environ.get(
     "BRIDGE_CLAIM_DATASET_GLOB", "/kaggle/input/*/bridge-claim.json"
-)
-#: P0 的私有 dataset 附件法：默认关闭，显式 opt-in 才读。
-ALLOW_DATASET_TOKEN = os.environ.get("BRIDGE_ALLOW_DATASET_TOKEN", "").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
 )
 #: 领取返回的绝对到期时间（unix 秒）；0 表示用本地 start+LEASE_TTL_S。
 CLAIM_LEASE_EXPIRES_AT = 0
@@ -241,8 +225,11 @@ def read_claim_dataset(pattern: str | None = None) -> dict[str, str]:
             continue
         if not isinstance(doc, dict):
             continue
-        values = {key: doc.get(key) for key in ("claim_url", "claim_backend", "nonce", "lease_id")}
-        if all(isinstance(values[key], str) and values[key] for key in values):
+        required = {"claim_url", "claim_backend", "lease_id", "nonce"}
+        if set(doc) != required:
+            continue
+        values = {key: doc[key] for key in required}
+        if all(isinstance(values[key], str) and values[key] for key in required):
             return values
     return {}
 
@@ -290,33 +277,10 @@ def _claim_from_environment(environ=None) -> dict[str, str]:
     }
 
 
-def read_relay_token(fallback_dataset: bool = False) -> tuple[str, str]:
-    """返回 (token, 来源描述)。绝不打印 token 本身。
-
-    env 始终生效；私有 dataset 附件默认不读，只有 fallback_dataset=True
-    （即 BRIDGE_ALLOW_DATASET_TOKEN=1）才回退到磁盘路径。
-    """
-    v = (os.environ.get(TOKEN_ENV) or "").strip()
-    if v:
-        return v, "env:" + TOKEN_ENV
-    if not fallback_dataset:
-        return "", ""
-    for p in TOKEN_PATHS:
-        try:
-            with open(p) as f:
-                v = f.read().strip()
-        except OSError:
-            continue
-        if v:
-            return v, "dataset:" + p if "/kaggle/input/" in p else "file:" + p
-    return "", ""
-
-
 def acquire_relay(
     claim_url: str | None = None,
     claim_nonce: str | None = None,
     claim_backend: str | None = None,
-    allow_dataset: bool | None = None,
     *,
     environ=None,
     secrets_client=None,
@@ -328,9 +292,6 @@ def acquire_relay(
     relay token 只有 claim 成功后才会返回给 ``main``，再由 ``start_bridge``
     注入 serve。来源读取器都可注入，便于不触网的单元测试。
     """
-    if allow_dataset is not None:
-        # 保留旧调用参数以兼容调用方；三源 claim 通道不受此开关限制。
-        _ = allow_dataset
     explicit = {
         "claim_url": str(claim_url or "").strip(),
         "nonce": str(claim_nonce or "").strip(),
@@ -743,7 +704,6 @@ def start_bridge(token: str) -> int:
     ]
     expires_at = CLAIM_LEASE_EXPIRES_AT or (int(_START) + LEASE_TTL_S)
     env = os.environ.copy()
-    env.pop(TOKEN_ENV, None)  # 不把 dataset 里的 token 传给所有子进程/孙进程
     env["BRIDGE_TOKEN"] = token
     env["BRIDGE_RUNTIME_KIND"] = "kaggle"
     env["BRIDGE_RUNTIME_ID"] = runtime_id()
