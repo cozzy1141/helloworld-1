@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +43,24 @@ COVARIATES: tuple[str, ...] = ("idle", "load", "n_sessions", "starts24")
 EVENT_STATUSES = frozenset({"lost"})
 CENSOR_STATUSES = frozenset({"stopped"})
 IGNORED_STATUSES = frozenset({"failed"})
+
+
+class CovariateInputError(ValueError):
+    """协变量入参非法（缺失 / 非数值 / 非有限 / 维度不符）时抛出。
+
+    ``NaN`` 表示“不知道”，不是“必活”：绝不能静默夹成 0 后返回 ``p=1.0``。
+    本异常是 ``ValueError`` 子类，调用方原有的 ``except ValueError`` 仍然有效。
+    """
+
+
+#: 经验域（含端点），顺序与 ``COVARIATES`` 对齐。越界钳制到边界并在
+#: ``Prediction.clamped`` 登记，不做外推。
+COVARIATE_BOUNDS: tuple[tuple[float, float], ...] = (
+    (0.0, 1.0),  # idle
+    (0.0, 4.0),  # load
+    (0.0, 16.0),  # n_sessions
+    (0.0, math.inf),  # starts24（无上界）
+)
 
 
 def segment_index(age_s: float) -> int:
@@ -81,10 +99,25 @@ class LeaseObservation:
     starts24: float = 0.0
     started_at: float = 0.0
     backend: str = ""
+    #: 该行缺失/非法的协变量列名（``COVARIATES`` 子集）；拟合时用列均值代入。
+    missing_covariates: tuple[str, ...] = ()
 
     @property
     def covariates(self) -> tuple[float, float, float, float]:
         return (self.idle, self.load, self.n_sessions, self.starts24)
+
+    def covariates_with(self, means: Sequence[float]) -> tuple[float, ...]:
+        """缺失列用 ``means``（训练集列均值）代入后的协变量。
+
+        无缺失时返回与 ``covariates`` 逐位相同的值（正常路径不变）。
+        """
+        out: list[float] = []
+        for i, name in enumerate(COVARIATES):
+            value = float(self.covariates[i])
+            if name in self.missing_covariates:
+                value = float(means[i])
+            out.append(value)
+        return tuple(out)
 
 
 def observation_from_row(row: dict[str, Any]) -> LeaseObservation | None:
@@ -114,17 +147,43 @@ def observation_from_row(row: dict[str, Any]) -> LeaseObservation | None:
     account = str(row.get("account") or row.get("slug") or row.get("name") or "")
     if not account:
         return None
+    raw_covariates = {
+        "idle": row.get("idle"),
+        "load": row.get("load", row.get("load1")),
+        "n_sessions": row.get("n_sessions", row.get("sessions")),
+        "starts24": row.get("starts24", row.get("starts_24h")),
+    }
+    values: dict[str, float] = {}
+    missing: list[str] = []
+    for name in COVARIATES:
+        value = _num_or_none(raw_covariates[name])
+        if value is None:
+            # 缺数据不能静默当 0（全 0 是最乐观读数）；登记缺失，拟合时用列均值。
+            missing.append(name)
+            value = 0.0
+        values[name] = value
     return LeaseObservation(
         account=account,
         duration_s=float(duration),
         event=event,
-        idle=_num(row.get("idle")),
-        load=_num(row.get("load", row.get("load1"))),
-        n_sessions=_num(row.get("n_sessions", row.get("sessions"))),
-        starts24=_num(row.get("starts24", row.get("starts_24h"))),
+        idle=values["idle"],
+        load=values["load"],
+        n_sessions=values["n_sessions"],
+        starts24=values["starts24"],
         started_at=_num(row.get("started_at", row.get("at"))),
         backend=str(row.get("backend") or ""),
+        missing_covariates=tuple(missing),
     )
+
+
+def _num_or_none(value: Any) -> float | None:
+    """有限数值 → float；缺失/非法/布尔 → ``None``（用于登记缺失）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        x = float(value)
+        return x if math.isfinite(x) else None
+    return None
 
 
 def _num(value: Any) -> float:
@@ -141,6 +200,49 @@ def _finite(value: Any) -> bool:
         and not isinstance(value, bool)
         and math.isfinite(float(value))
     )
+
+
+def _checked_covariates(covariates: Sequence[float]) -> tuple[float, ...]:
+    """严格校验维度/类型/有限性；**不**改变域内数值。
+
+    低层数学函数只做这一层检查（低层不管经验域，越界钳制由 ``predict`` 做），
+    这与段1统一口径一致：非法入参显式报错，不再静默夹成 0/丢维度。
+    """
+    if isinstance(covariates, (str, bytes)) or not isinstance(covariates, Sequence):
+        raise CovariateInputError(
+            "协变量必须是长度为 "
+            f"{len(COVARIATES)} 的数值序列，实际 {type(covariates).__name__}"
+        )
+    values = tuple(covariates)
+    if len(values) != len(COVARIATES):
+        raise CovariateInputError(
+            f"协变量需要 {len(COVARIATES)} 维 {COVARIATES}，实际 {len(values)} 维"
+        )
+    out: list[float] = []
+    for i, value in enumerate(values):
+        name = COVARIATES[i]
+        if isinstance(value, bool) or value is None or not isinstance(value, (int, float)):
+            raise CovariateInputError(f"协变量 {name} 非数值或缺失: {value!r}")
+        x = float(value)
+        if not math.isfinite(x):
+            raise CovariateInputError(f"协变量 {name} 非有限: {x!r}")
+        out.append(x)
+    return tuple(out)
+
+
+def validate_covariates(
+    covariates: Sequence[float],
+) -> tuple[tuple[float, ...], tuple[str, ...]]:
+    """严格校验 + 越界钳制；返回 ``(域内协变量, 被钳制列名)``。"""
+    values = _checked_covariates(covariates)
+    out: list[float] = []
+    clamped: list[str] = []
+    for i, (value, (lo, hi)) in enumerate(zip(values, COVARIATE_BOUNDS)):
+        bounded = min(max(value, lo), hi)
+        if bounded != value:
+            clamped.append(COVARIATES[i])
+        out.append(bounded)
+    return tuple(out), tuple(clamped)
 
 
 # ── 参数 ────────────────────────────────────────────────────────────────────
