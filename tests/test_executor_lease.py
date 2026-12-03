@@ -51,6 +51,10 @@ class FakeRuntime:
         self.exec_gate: threading.Event | None = None
         self.bootstrap_started = threading.Event()
         self.allocate_error: Exception | None = None
+        #: 只读列举（P0-3）：默认返回与 self.endpoint 一致的现存分配；
+        #: 置成 dict 可定制返回（模拟复用 / 无分配）。
+        self.alloc_existing_calls: list[tuple[str, str, str | None, str]] = []
+        self.alloc_existing: dict | None = None
         self.exec_stdout = OK_STDOUT
         self.exec_rc = 0
         self.exec_errors: list[str] = []
@@ -69,6 +73,19 @@ class FakeRuntime:
             "endpoint": self.endpoint,
             "proxy_url": "https://proxy.invalid",
             "proxy_token": PROXY_TOKEN,
+        }
+
+    def allocate_existing(self, token, accelerator, notebook_hash=None, *, endpoint=""):
+        self.alloc_existing_calls.append((token, accelerator, notebook_hash, endpoint))
+        if self.alloc_existing is not None:
+            return dict(self.alloc_existing)
+        if endpoint and endpoint != self.endpoint:
+            return {}
+        return {
+            "endpoint": self.endpoint,
+            "proxy_url": "https://proxy.invalid",
+            "proxy_token": PROXY_TOKEN,
+            "reused": True,
         }
 
     def start_keepalive(self, token, endpoint):
@@ -122,6 +139,7 @@ class LeaseManagerTest(unittest.TestCase):
             create_session=self.rt.create_session,
             execute_code=self.rt.execute_code,
             unassign=self.rt.unassign,
+            allocate_existing=self.rt.allocate_existing,
         )
 
     def tearDown(self):
@@ -472,8 +490,12 @@ class LeaseManagerTest(unittest.TestCase):
         out = self.mgr.get(rec["id"])
         self.assertEqual(out["status"], el.LEASE_ACTIVE)
         self.assertTrue(out["recovered"])
-        self.assertEqual(self.rt.allocate_calls[0][:2], (TOKEN, ""))
-        self.assertEqual(self.rt.allocate_calls[0][2], el.notebook_hash_for("primary", "colab"))
+        # P0-3：恢复走只读 GET，不再 allocate 新建。
+        self.assertEqual(self.rt.allocate_calls, [])
+        tok, acc, nbh, want = self.rt.alloc_existing_calls[0]
+        self.assertEqual((tok, acc), (TOKEN, ""))
+        self.assertEqual(nbh, el.notebook_hash_for("primary", "colab"))
+        self.assertEqual(want, "m-s-test")
         self.assertEqual(len(self.rt.keepalives), 1)
 
     def test_restore_endpoint_changed_marks_lost(self):
@@ -484,6 +506,20 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(out["status"], el.LEASE_LOST)
         self.assertIn("endpoint", out["error"])
         self.assertEqual(self.mgr.holding_slugs(), set())
+        # P0-3 核心断言：endpoint 不一致时**没有任何 create 路径**被走到。
+        self.assertEqual(self.rt.allocate_calls, [], "恢复不允许 POST allocate 新建 runtime")
+        self.assertEqual(len(self.rt.sessions), 0, "恢复失败不应新建 kernel")
+        self.assertEqual(self.rt.unassigns, [], "没有新建就不该 unassign")
+
+    def test_recover_without_existing_assignment_marks_lost_no_create(self):
+        rec = self._seed()
+        self.rt.alloc_existing = {}  # assignments 里没有这个 endpoint
+        self.mgr.restore()
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out["status"], el.LEASE_LOST)
+        self.assertEqual(self.rt.allocate_calls, [])
+        self.assertEqual(len(self.rt.sessions), 0)
+        self.assertIn("endpoint", out["error"])
 
     def test_restore_dead_serve_marks_lost(self):
         rec = self._seed()
@@ -886,6 +922,7 @@ class LeaseManagerTest(unittest.TestCase):
     # —— 工作目录同步 ——
 
     def test_sync_workspace_pushes_chunks(self):
+        self.cfg.sync_min_age_s = 0
         self.cfg.workspace_chunk_chars = 100
         rec = self.mgr.create("primary", async_=False)
         blob = b"x" * 200  # base64 后约 268 字符 -> 3 片
@@ -901,6 +938,7 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertTrue(any("init" in e["code"] for e in sync_execs))
 
     def test_sync_workspace_failure_does_not_break_lease(self):
+        self.cfg.sync_min_age_s = 0
         rec = self.mgr.create("primary", async_=False)
         self.mgr.workspace_fetch = lambda: (_ for _ in ()).throw(RuntimeError("tar boom"))
         with self.assertLogs(el.logger, level="WARNING") as logs:
@@ -911,6 +949,7 @@ class LeaseManagerTest(unittest.TestCase):
 
     def test_bootstrap_spawns_workspace_sync(self):
         self.cfg.sync_workspace = True
+        self.cfg.sync_min_age_s = 0
         self.mgr.workspace_fetch = lambda: b"y" * 50
         self.mgr.create("primary", async_=False)
         deadline = time.time() + 5
@@ -921,6 +960,46 @@ class LeaseManagerTest(unittest.TestCase):
                 break
             time.sleep(0.01)
         self.assertTrue(done, "bootstrap 成功后应后台同步工作目录")
+
+    def test_sync_skips_warm_and_pool_leases(self):
+        self.cfg.sync_min_age_s = 0
+        warm = self.mgr.create("secondary", name="colab-b", role="warm", async_=False)
+        self.mgr.workspace_fetch = lambda: b"z" * 20
+        with self.assertLogs(el.logger, level="INFO") as logs:
+            self.assertFalse(self.mgr.sync_workspace(warm["id"]))
+        self.assertIn("workspace_sync_skip", logs.output[0])
+        self.assertIn("role=warm", logs.output[0])
+        self.assertFalse(any("__WORKSPACE_SYNC__" in e["code"] for e in self.rt.execs))
+
+    def test_sync_skips_young_active_lease(self):
+        self.cfg.sync_min_age_s = 900
+        rec = self.mgr.create("primary", async_=False)
+        self.mgr.workspace_fetch = lambda: b"z" * 20
+        with self.assertLogs(el.logger, level="INFO") as logs:
+            self.assertFalse(self.mgr.sync_workspace(rec["id"]))
+        self.assertIn("workspace_sync_skip", logs.output[0])
+        self.assertIn("age=", logs.output[0])
+        self.assertFalse(any("__WORKSPACE_SYNC__" in e["code"] for e in self.rt.execs))
+
+    def test_sync_runs_for_old_active_lease(self):
+        self.cfg.sync_min_age_s = 900
+        rec = self.mgr.create("primary", async_=False)
+        # 把开始时间往前挪 15 分钟（模拟稳定运行后的补同步）。
+        self.mgr._update_if(rec["id"], el.LEASE_ACTIVE, started=time.time() - 900)
+        self.mgr.workspace_fetch = lambda: b"z" * 20
+        self.assertTrue(self.mgr.sync_workspace(rec["id"]))
+        self.assertTrue(any("__WORKSPACE_SYNC__ ok" in e["code"] for e in self.rt.execs))
+
+    def test_sync_logs_progress_every_20_chunks(self):
+        self.cfg.sync_min_age_s = 0
+        self.cfg.workspace_chunk_chars = 8
+        rec = self.mgr.create("primary", async_=False)
+        self.mgr.workspace_fetch = lambda: b"x" * 256
+        with self.assertLogs(el.logger, level="INFO") as logs:
+            self.assertTrue(self.mgr.sync_workspace(rec["id"]))
+        progress = [line for line in logs.output if "workspace_sync_progress" in line]
+        self.assertTrue(progress, "上传应每 20 片打一条 workspace_sync_progress")
+        self.assertIn("chunks=20", progress[0])
 
     # —— 可观测性 ——
 
