@@ -213,13 +213,26 @@ reference_median_min(provider, params=None) -> float|None      # 全池 KM 中�
 > 回填/敏感性：Kaggle/魔搭占位危害与 `sensitivity.factor=5` 已作为字段固化，
 > S3 出数后按第 7 节回填即可，无需改测试逻辑。
 
-## 9. 回归口径说明
+## 9. 回归口径与证据
 
-本机（执行器）环境缺 `mcp_server_colab_exec`、且 `HOME=/tmp`，故同一份 1008 个既有
-测试在此环境的失败集为 **25F/983P**，其中 **22 条是 `ModuleNotFoundError:
-mcp_server_colab_exec`**、1 条 `test_config` 是 `HOME`（`/tmp` vs `/root`）差异、
-2 条 `test_env_report` 是容器环境差异——全部**先于本次改动**存在、与本模块无关。
-控制面参考环境（已装该依赖、`HOME=/root`）即报告的 **14F/994P**。
+在一个**隔离干净克隆**（`/tmp/h1repo`，直接从 origin 克隆，不受并发 workspace 同步
+干扰）对本分支做前后对照，**同一执行器环境**、**同一份基线**：
 
-因此回归以**同环境前后逐条一致**为准：改动前基线失败集（25 条 nodeid）与改动后
-完全一致，新增测试只增加通过数（详见推送 commit 与本报告末尾的测试数字）。
+- 基线 `d0c110d`（无本分支改动）：**9 failed / 999 passed**（1008）。
+- 本分支（`d0c110d` + 本 PR 三文件）：**10 failed / 1030 passed**（1040 = 1008 + 32）。
+
+基线失败集（9 条 nodeid）与本分支失败集逐条相同，**唯一 delta** 是
+`tests/test_cpu_runner.py::CpuRunnerTest::test_abort_event_terminates_quickly`——
+一个**时序敏感**用例。该用例在**未改动的 `d0c110d` 基线**上单独重跑 3 次也失败 2 次
+（机器被并发任务压到 loadavg≈13/2 核时耗时 ~1.8s，空闲时 ~0.7s），与本分支无关，
+属既有 flake。剔除该 flake 后失败集完全一致（9 ≡ 9）；本分支 32 个新测试**全部通过**
+（算术：999 + 32 − 1 flake = 1030）。
+
+9 条基线失败均为**环境差异**（`mcp_server_colab_exec` 未安装、`HOME=/tmp`、
+`test_env_report` 容器键差异），先于本次改动存在。报告中引用的 **14F/994P** 为控制面
+参考环境（已装该依赖）的读数；本执行器上**干净的等量基线**为 9F/999P。结论以
+「**同环境前后失败集逐条一致、新增测试只增通过**」为准。
+
+> 说明：本会话期间有并发会话在同一执行器/共享 `.git` 上操作（曾把工作区分支切到
+> `s3-bootstrap-fix-20261203`）。因此本交付改在**隔离克隆**完成并推送，避免污染
+> 并发分支；共享工作树中他人的未提交改动未触碰。
