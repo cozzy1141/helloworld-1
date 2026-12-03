@@ -294,6 +294,10 @@ type Policy struct {
 	Routing RoutingPolicy `json:"routing"`
 	// Floor 控制 S5 启用门用的 serviceable 计数口径（默认 colab-only）。
 	Floor FloorPolicy `json:"floor"`
+	// Plateau 是准入记账平台期化参数（HIB-SCHED-ACCT）。
+	// 用指针 + omitempty：没有显式配置时 SavePolicy 不新增字段，
+	// 保持既有 sched.json 生成器输出逐字不变；nil 时用内置默认值。
+	Plateau *PlateauPolicy `json:"plateau,omitempty"`
 }
 
 // FloorPolicy 是「服务容量地板」的计数口径。
@@ -557,6 +561,9 @@ func (p *Policy) normalize() {
 	normalizeLeasedPolicy(&p.Colab)
 	normalizeLeasedPolicy(&p.Kaggle)
 	normalizeLeasedPolicy(&p.ModelScope)
+	if p.Plateau != nil {
+		p.Plateau.normalize()
+	}
 	if p.Reap.Enabled == nil {
 		p.Reap.Enabled = boolPtr(true)
 	}
@@ -704,6 +711,19 @@ func normalizeLeasedPolicy(cp *ColabPolicy) {
 		cp.PreferStable = boolPtr(true)
 	}
 }
+
+// plateau 返回生效的平台期策略（nil 时补默认值）。
+func (p Policy) plateau() PlateauPolicy {
+	q := PlateauPolicy{}
+	if p.Plateau != nil {
+		q = *p.Plateau
+	}
+	q.normalize()
+	return q
+}
+
+// PlateauPolicy 返回生效的平台期策略（给 shim/status 用）。
+func (p Policy) PlateauPolicy() PlateauPolicy { return p.plateau() }
 
 // Class 把 codeg/bridge 里各种 agent 名字归一化成策略键。
 func Class(agent string) string {

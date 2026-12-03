@@ -28,6 +28,11 @@ type LocalUsage struct {
 	// 排障时要能区分"cgroup 里确实没有 agent"和"过滤口径把进程筛掉了"。
 	ScanFilter string
 	ScanErr    string
+	// ScanFailed 仅表示 /proc 扫描本身失败（不是 cgroup 口径回退的提醒）。
+	ScanFailed bool
+	// Adapters 是本次扫描到的 adapter 进程明细（年龄 + RSS），供平台期
+	// 账本使用；AdapterCount/AdapterMB 的旧口径不变。
+	Adapters []AdapterProc
 }
 
 // SnapshotLocal 采集本机账本。cgroupPath 为空时自动解析当前进程的 cgroup。
@@ -89,6 +94,7 @@ func scanProcs(u *LocalUsage, cg sysprobe.CgroupStats) {
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
 		u.ScanErr = err.Error()
+		u.ScanFailed = true
 		return
 	}
 	filter := ""
@@ -121,6 +127,10 @@ func scanProcs(u *LocalUsage, cg sysprobe.CgroupStats) {
 		case isAdapterArgv(argv):
 			u.AdapterCount++
 			u.AdapterMB += rss
+			ticks, _ := procStartTicks(pid)
+			u.Adapters = append(u.Adapters, AdapterProc{
+				PID: pid, StartTicks: ticks, AgeS: procAgeSeconds(pid, ticks), RSSMB: rss,
+			})
 		case isShimArgv(argv):
 			// shim 是远端会话在本地的常驻部分，计入 adapter 预算。
 			u.AdapterMB += rss
@@ -237,6 +247,32 @@ func procRSSMB(pid int) int64 {
 // 返回 0,false 表示进程不存在或解析失败。
 func procStartTicks(pid int) (uint64, bool) {
 	return procStartTicksAt("/proc", pid)
+}
+
+// procAgeSeconds 用 /proc/uptime 减进程 starttime 得到年龄。
+// USER_HZ 在 Linux 上固定为 100（starttime 的单位）；读不到时返回 -1，
+// 由账本回退到 FirstSeen。
+func procAgeSeconds(pid int, ticks uint64) float64 {
+	if ticks == 0 {
+		return -1
+	}
+	raw, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return -1
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return -1
+	}
+	up, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return -1
+	}
+	age := up - float64(ticks)/100.0
+	if age < 0 {
+		return 0
+	}
+	return age
 }
 
 func procStartTicksAt(procRoot string, pid int) (uint64, bool) {

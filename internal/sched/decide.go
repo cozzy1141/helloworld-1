@@ -5,6 +5,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,12 +23,16 @@ const (
 // 自由文本逐字不动，这些码只供日志检索与面板过滤；A/C 两路复用同一套枚举，
 // 不许再发明新码。
 const (
-	WaitReasonOK                   = "ok"
-	WaitReasonResourcePressureMem  = "resource_pressure_mem"
-	WaitReasonResourcePressurePsi  = "resource_pressure_psi"
-	WaitReasonResourcePressureCPU  = "resource_pressure_cpu"
-	WaitReasonExecutionSlot        = "execution_slot"
-	WaitReasonAdapterBudget        = "adapter_budget"
+	WaitReasonOK                  = "ok"
+	WaitReasonResourcePressureMem = "resource_pressure_mem"
+	WaitReasonResourcePressurePsi = "resource_pressure_psi"
+	WaitReasonResourcePressureCPU = "resource_pressure_cpu"
+	WaitReasonExecutionSlot       = "execution_slot"
+	WaitReasonAdapterBudget       = "adapter_budget"
+	// 平台期账本新增码（HIB-SCHED-ACCT）。
+	WaitReasonPlateauBudget        = AdmitReasonPlateauBudget
+	WaitReasonTokenBucket          = AdmitReasonTokenBucket
+	WaitReasonHeadroomGate         = AdmitReasonHeadroomGate
 	WaitReasonBackendUnhealthy     = "backend_unhealthy"
 	WaitReasonBackendOffline       = "backend_offline"
 	WaitReasonBackendNotConfigured = "backend_not_configured"
@@ -57,6 +62,12 @@ func WaitReasonText(code string) string {
 		return "名额/槽位已满"
 	case WaitReasonAdapterBudget:
 		return "本机连一个 adapter 都摆不下"
+	case WaitReasonPlateauBudget:
+		return "适配器平台期在途成本占满余量"
+	case WaitReasonTokenBucket:
+		return "唤醒令牌桶暂无令牌"
+	case WaitReasonHeadroomGate:
+		return "本机余量低于 184MB 门限"
 	case WaitReasonBackendUnhealthy:
 		return "后端本次探测不健康"
 	case WaitReasonBackendOffline:
@@ -91,6 +102,9 @@ func WaitReasonText(code string) string {
 // backend_not_configured 不在 B 的原表里，排在末尾（只有它们是唯一原因时才胜出）。
 var waitReasonPriority = []string{
 	WaitReasonAdapterBudget,
+	WaitReasonPlateauBudget,
+	WaitReasonHeadroomGate,
+	WaitReasonTokenBucket,
 	WaitReasonResourcePressurePsi,
 	WaitReasonResourcePressureMem,
 	WaitReasonResourcePressureCPU,
@@ -126,6 +140,10 @@ func queueLocalCode(pol Policy, g localGate) string {
 	}
 	if !g.AdapterFits && g.HeadroomMB < g.AdapterCostMB+64 {
 		return WaitReasonAdapterBudget
+	}
+	// 旧口径够、但平台期在途成本把投影吃穿：单独给原因码，不改旧分支条件。
+	if !g.AdapterFits && g.PlateauReason != "" && g.HeadroomMB >= g.AdapterCostMB+64 {
+		return g.PlateauReason
 	}
 	if !g.LocalFits && g.HeadroomMB < g.LocalNeedMB {
 		return WaitReasonResourcePressureMem
@@ -245,6 +263,11 @@ type Manager struct {
 	Colab *ColabRuntimeState
 	// Usage 可注入本机画像（测试用）；nil 时用 SnapshotLocal。
 	Usage func() LocalUsage
+	// Admission 可注入平台期账本（测试用）；nil 时按租约目录懒初始化。
+	Admission *AdmissionLedger
+
+	admissionOnce sync.Once
+	admission     *AdmissionLedger
 }
 
 // NewManager 构造调度器。
@@ -396,6 +419,17 @@ func (m *Manager) rememberAffinity(req Request, backend, runtimeID string, snaps
 // decideLocked 是唯一的决策实现；调用方保证 lf 已在锁内（或只读快照）。
 func (m *Manager) decideLocked(lf *leasesFile, req Request, usage LocalUsage, aff Affinity, hasAff bool) Decision {
 	s := newDecideState(m, lf, req, usage, aff, hasAff)
+	d := s.run()
+	// 准入时写了在途预留，但最终没派发（排队/失败）：立即释放，否则会
+	// 以幽灵成本占账本一个 TTL，把后面的正常派发挡在门外。
+	if s.reservationID != "" && (s.reusedAdapter ||
+		(d.Mode != DecisionLocal && d.Mode != DecisionRemote)) {
+		m.AdmissionLedger().ReleaseReservation(s.reservationID)
+	}
+	return d
+}
+
+func (s *decideState) run() Decision {
 	if d, ok := s.activeLease(); ok {
 		return d
 	}
@@ -428,6 +462,10 @@ type decideState struct {
 	pressureHigh                       bool
 	adapterWhy                         string
 	adapterFits, localFits             bool
+	// 平台期账本的拒绝原因（HIB-SCHED-ACCT）；非空表示旧闸门之外多了一层拒绝。
+	plateauWhy, plateauReason string
+	reservationID             string
+	reusedAdapter             bool
 
 	d Decision
 }
@@ -485,6 +523,30 @@ func newDecideState(m *Manager, lf *leasesFile, req Request, usage LocalUsage, a
 	s.adapterWhy = adapterBudgetWhy(headroom, adapterCost+adapterSafetyMB,
 		s.pressureHigh, usage.Cgroup.PressureFull10)
 	s.adapterFits = s.adapterWhy == ""
+	// 平台期账本只在 enforce 下参与准入；observe 保持纯观测，off 不动。
+	// 派发与唤醒共用同一账本，但派发不受令牌桶限制（这里只调账本）。
+	pp := pol.plateau()
+	if pol.Mode == ModeEnforce && pp.IsEnabled() && usage.MemAvailMB > 0 {
+		cost := pp.CostForAge(0) // 新 adapter：按平台期成本
+		if req.Resume {          // 恢复会话不新增 adapter
+			cost = pp.steadyMB()
+		}
+		ar := m.AdmissionLedger().Admit(AdmitRequest{
+			Kind: AdmissionKindDispatch, ID: req.Key, CostMB: cost,
+			ReserveMB: pol.Local.MemReserveMB, QueueWait: m.QueueWait(), Now: now,
+		}, usage)
+		if !ar.Admitted {
+			s.plateauWhy, s.plateauReason = ar.Message, ar.Reason
+			if s.adapterWhy == "" {
+				s.adapterWhy = ar.Message
+			} else {
+				s.adapterWhy += "；" + ar.Message
+			}
+			s.adapterFits = false
+		} else {
+			s.reservationID = ar.ReservationID
+		}
+	}
 	s.localFits = s.adapterFits &&
 		cliCount < pol.Local.MaxLocalCLI &&
 		headroom >= localCost+pol.Local.SafetyMB
@@ -508,7 +570,7 @@ func newDecideState(m *Manager, lf *leasesFile, req Request, usage LocalUsage, a
 	// 提前与运算会把「本机内存连 adapter 都放不下」错报成「没有执行端」，
 	// 排查时会照着错误方向去查 relay/后端（2026-11-22 实战踩到）。
 	s.d.Rejected, s.d.RejectedCode = m.rejectReasons(req.Candidates, req.RemoteCapable,
-		remoteCost, s.adapterFits, s.adapterWhy, now)
+		remoteCost, s.adapterFits, s.adapterRejectCode(), s.adapterWhy, now)
 	return s
 }
 
@@ -520,6 +582,7 @@ func (s *decideState) activeLease() (Decision, bool) {
 			d.Mode = DecisionLocal
 			d.Backend = "local"
 			d.Reason = "affinity:local"
+			s.reusedAdapter = true
 			return *d, true
 		}
 		if c, ok := findCandidate(req.Candidates, l.Backend); ok && c.Healthy {
@@ -527,6 +590,7 @@ func (s *decideState) activeLease() (Decision, bool) {
 			d.Backend = c.Name
 			d.Reason = "affinity:remote"
 			d.Lease = l
+			s.reusedAdapter = true
 			return *d, true
 		}
 		// 远端后端暂时不可用：不悄悄换地方跑，等它重连。
@@ -595,7 +659,7 @@ func (s *decideState) pin() (Decision, bool) {
 	}
 	c, ok := findCandidate(req.Candidates, req.Pin)
 	if ok {
-		fit, code, why := s.m.candidateAdmission(c, true, s.remoteCost, s.adapterFits, s.adapterWhy, s.now)
+		fit, code, why := s.m.candidateAdmission(c, true, s.remoteCost, s.adapterFits, s.adapterRejectCode(), s.adapterWhy, s.now)
 		if fit {
 			d.Mode = DecisionRemote
 			d.Backend = c.Name
@@ -683,6 +747,15 @@ func (s *decideState) affinity() (Decision, bool) {
 }
 
 // queueGate 返回与 queued() 共用的本地闸门快照。
+// adapterRejectCode 给“本机 adapter 进不去”配原因码：旧口径不够时保持
+// adapter_budget；旧口径够、只是平台期账本拒绝时用账本的 code。
+func (s *decideState) adapterRejectCode() string {
+	if s.plateauReason != "" && s.headroom >= s.adapterCost+64 {
+		return s.plateauReason
+	}
+	return WaitReasonAdapterBudget
+}
+
 func (s *decideState) queueGate() localGate {
 	return localGate{
 		CliCount:       s.cliCount,
@@ -693,6 +766,8 @@ func (s *decideState) queueGate() localGate {
 		AdapterFits:    s.adapterFits,
 		LocalNeedMB:    s.localNeed,
 		LocalFits:      s.localFits,
+		PlateauReason:  s.plateauReason,
+		PlateauWhy:     s.plateauWhy,
 	}
 }
 
@@ -852,6 +927,9 @@ type localGate struct {
 	PressureHigh   bool
 	AdapterFits    bool
 	LocalFits      bool
+	// 平台期账本拒绝原因（reason code + 中文/结构化说明）。
+	PlateauReason string
+	PlateauWhy    string
 }
 
 // queueReason 把「排队」的真实原因写清楚。
@@ -872,6 +950,8 @@ func queueReason(cls string, pol Policy, g localGate, cands []Candidate, rejecte
 	} else if !g.AdapterFits && g.HeadroomMB < g.AdapterCostMB+64 {
 		fmt.Fprintf(&b, "（本机内存余量不足：adapter 需 %dMB+64MB，只剩 %dMB）",
 			g.AdapterCostMB, g.HeadroomMB)
+	} else if !g.AdapterFits && g.PlateauWhy != "" {
+		fmt.Fprintf(&b, "（%s）", g.PlateauWhy)
 	} else if !g.LocalFits && g.HeadroomMB < g.LocalNeedMB {
 		fmt.Fprintf(&b, "（本机内存余量不足：本地 %s 需 %dMB，只剩 %dMB）",
 			cls, g.LocalNeedMB, g.HeadroomMB)
@@ -1115,7 +1195,7 @@ func adapterBudgetWhy(headroomMB, needMB int64, pressureHigh bool, pressureFull1
 // 返回 (可接, 原因码, 拒绝原因)。原因会进日志/面板，不能只返回 bool；
 // 原因码是 B §3.1 的 waitReason 枚举，详情串保持原样（逐字不动）。
 func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int64,
-	adapterFits bool, adapterWhy string, now time.Time) (bool, string, string) {
+	adapterFits bool, adapterCode, adapterWhy string, now time.Time) (bool, string, string) {
 	// remoteFits 是纯计算，提前算好不影响 switch 的检查顺序。
 	fit, fcode := remoteFits(c, estMB, m.Policy)
 	switch {
@@ -1129,7 +1209,10 @@ func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int6
 		if adapterWhy == "" {
 			adapterWhy = adapterBudgetPrefix
 		}
-		return false, WaitReasonAdapterBudget, adapterWhy
+		if adapterCode == "" {
+			adapterCode = WaitReasonAdapterBudget
+		}
+		return false, adapterCode, adapterWhy
 	}
 	// ROOTFIX-L2：relay 已判死的执行端立刻停止新绑定（不等健康轮询）。
 	// 放在 unhealthy 之前：死掉的执行端通常也探不通，但“dead”是更准确的
@@ -1183,10 +1266,10 @@ func (m *Manager) fitForAffinity(c Candidate, estMB int64, adapterFits bool, now
 // 两张表并存：Rejected 是人类可读的自由文本（逐字不动），
 // RejectedCode 是 B §3.1 的 waitReason 码。
 func (m *Manager) rejectReasons(cs []Candidate, remoteAllowed bool, estMB int64,
-	adapterFits bool, adapterWhy string, now time.Time) (map[string]string, map[string]string) {
+	adapterFits bool, adapterCode, adapterWhy string, now time.Time) (map[string]string, map[string]string) {
 	var out, codes map[string]string
 	for _, c := range cs {
-		if ok, code, why := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, adapterWhy, now); !ok {
+		if ok, code, why := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, adapterCode, adapterWhy, now); !ok {
 			if out == nil {
 				out = map[string]string{}
 				codes = map[string]string{}
@@ -1219,7 +1302,7 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 	}
 	var out []Candidate
 	for _, c := range cs {
-		if ok, _, _ := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, adapterWhy, now); ok {
+		if ok, _, _ := m.candidateAdmission(c, remoteAllowed, estMB, adapterFits, WaitReasonAdapterBudget, adapterWhy, now); ok {
 			out = append(out, c)
 		}
 	}
@@ -1554,7 +1637,9 @@ type Status struct {
 	Affinities   []Affinity
 	AffinityPath string
 	HeadroomMB   int64
-	Now          int64
+	// Admission 是平台期账本 + 唤醒令牌桶快照（HIB-SCHED-ACCT）。
+	Admission AdmissionStatus
+	Now       int64
 }
 
 // Status 返回当前策略、画像与租约快照。
@@ -1577,6 +1662,7 @@ func (m *Manager) Status() Status {
 		Affinities:   affs,
 		AffinityPath: affPath,
 		HeadroomMB:   u.HeadroomMB(m.Policy.Local.MemReserveMB),
+		Admission:    m.admissionStatusFor(u, time.Now()),
 		Now:          ts,
 	}
 }
