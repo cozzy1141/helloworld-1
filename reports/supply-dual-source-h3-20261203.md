@@ -1,6 +1,6 @@
 # P3-H3 双源补货 + 短命熔断扩展 实施报告（2026-12-03）
 
-状态：**段2段B完成**（段A定向测试已推送；双侧全量对照与 CPU runner 稳定性证据已回填）
+状态：**段2段D收口完成**（段A定向、段B双侧全量与 CPU runner、段C影子零消费证据均已回填）
 
 - 仓库：`stickland1101/colab-lab`
 - 分支：`feat/supply-dual-source-20261203`（**只推分支，不合 main，禁部署，禁本地打包**）
@@ -102,16 +102,16 @@
 | 定向 `test_supply_policy.py` | 已完成 | **41 passed**；JUnit `artifacts/targeted-supply-policy.xml`；日志 `artifacts/targeted-supply-policy.log` |
 | 分支与 `d56aa9e` 全量 pytest/JUnit/失败集 diff | 已完成 | 基线 `1093P/25F`；分支 `1134P/25F`；失败集 `diff=0` |
 | `cpu_runner` 两侧各 3 次 | 已完成 | 两侧各 3 次均 `19 passed`，无 flake |
-| 影子零消费复核 | 待执行 | 待回填 |
-| 最终 `ls-remote` | 待执行 | 待回填 |
+| 段C影子零消费复核 | 已完成 | 静态无生产调用点；动态定向 **42 passed**；`artifacts/segment-c-targeted.xml`、`artifacts/segment-c-targeted.log` |
+| 最终 `ls-remote` | 已完成 | 目标分支最终头 `167b52de...`，显式 URL 核验 rc=0 |
 
 本回合统一环境为 Python `3.13.18`、pytest `8.4.2`。全量对照使用 `/work` 下独立基线 worktree，命令为 `python -m pytest -q --tb=no -p no:cacheprovider --junitxml=...`；JUnit XML 与日志保存于 `/work/lane-h3/artifacts/`。
 
 ### 5.1 段B：双侧全量对照
 
 基线使用独立 worktree `/work/lane-h3-baseline`，提交
-`d56aa9e8222b57a0f9695ef1d8962e99d77f8572`；分支使用 `/work/lane-h3`，提交
-`0ff5b83cb8518f37bb00f6cc0bebf97fe16ba3dd`。同一环境为 Python `3.13.18`、pytest `8.4.2`。
+`d56aa9e8222b57a0f9695ef1d8962e99d77f8572`；分支使用 `/work/lane-h3`，段B提交
+`61ee4ffd2f727e69919d7953f88a66728172ee89`。同一环境为 Python `3.13.18`、pytest `8.4.2`。
 
 | 侧 | 结果 | 产物 |
 | --- | --- | --- |
@@ -149,6 +149,19 @@ tests.test_run_remote.MainTest::test_template_executes_locally
 ```
 
 这些共同失败来自同一宿主环境差异（可选模块缺失、`/root`/`/tmp`/`/content` 路径假设及 Python 3.11 假设），不属于 H3 分支新增回归；历史报告中的 `4F/1114P` 是另一环境的旧数字，本回合以 JUnit 实测为准。
+
+### 5.2 段C：影子零消费与生产选路不变
+
+- 静态扫描 `harness/` 的 Python 生产代码未发现 `import supply_policy`、`from supply_policy` 或 `supply_policy.` 调用点；`evaluate_supply` 仅由专用离线测试调用。入口位于 `harness/supply_policy.py:742`，签名默认 `enabled: bool = False`，其影子分支只写 JSONL，不建租约、不扣预算、不增加全局 8/hr 计数。
+- `harness/rotation.py:243-245` 的 `PoolConfig.enabled` 默认值为 `False`，`harness/rotation_controller.py:594-602` 的缺省解析也使用 `DEFAULT_POOL_ENABLED=False`。`floor.include_leased_pools` 启用门保持默认关闭；Kaggle/魔搭只作为储备来源，继续影子-only，不计入 Colab floor，也不进入一般池准入。
+- 新增 `TestShadowEvaluate.test_shadow_does_not_change_production_selection`：对同一账号/租约输入调用 `rotation.pick_account()`，将完整 `{chosen, rows}` 结果按排序 JSON 序列化；在中间调用 `evaluate_supply(..., enabled=False)` 后再次序列化，前后逐字相同。测试同时断言函数默认 `enabled` 为 false、返回 `mode=shadow`/`consumed=false`，且 `SupplyState.creates`、`queued`、`audit` 均为空。
+- 段C定向实跑：`python -m pytest -q tests/test_supply_policy.py --junitxml=artifacts/segment-c-targeted.xml` → **42 passed in 0.16s**；日志与 JUnit 已落盘。段C检查点先后为 `e7f720e`、`167b52d`，均已推送。
+
+## 6. 收口与合并前置
+
+- H3 双源补货实施仅停留在分支；未合并 main、未部署、未本地打包，任何启用门语义均未修改。
+- 若进入合并流程，必须排在危害合并之后，将目标分支 rebase 到最新 main，再重跑段C定向测试并复核段B失败集 `DIFF_ZERO`；本报告不执行该合并前置动作。
+- 最终显式远端核验：`git ls-remote https://github.com/stickland1101/colab-lab.git refs/heads/feat/supply-dual-source-20261203` 返回 `167b52de809153f9d2d57c4d69703514fe579d3e`。
 
 `tests/test_cpu_runner.py` 两侧分别单跑 3 次，6 次均为 **19 passed**、rc=0，无时序 flake。逐次 XML/日志与汇总位于 `artifacts/cpu-{baseline,branch}-{1,2,3}.{xml,log}` 和 `artifacts/cpu-runner-flake.log`。
 
