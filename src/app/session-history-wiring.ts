@@ -34,6 +34,7 @@
 
 import type { HistoryRecord, SessionHistoryStore } from "./session-history.ts";
 import type { SessionStore, SessionSummary, StoredSession } from "./sessionStore.ts";
+import { SessionManager } from "../session/manager.ts";
 
 /** Where a restored record came from; `durable` means the mirror had no copy. */
 export type HistoryRestoreSource = "mirror" | "durable";
@@ -107,6 +108,50 @@ const defaultDecode: HistoryDecoder = (jsonl) => {
   }
   return { entries, ...(sessionId ? { sessionId } : {}) };
 };
+
+/**
+ * The typeless first line a session JSONL starts with (`{"opencodeSessionId":…}`).
+ *
+ * `SessionManager.toJsonl()` emits it, but `parseSessionJsonl()` skips every
+ * line without a `type`, so `SessionManager.fromJsonl()` drops the header. That
+ * is fine for the transcript view and lossy for persistence: restoring a
+ * durable record and then saving it again would write a header-less JSONL.
+ */
+export function jsonlHeader(jsonl: string): { opencodeSessionId?: string } | undefined {
+  for (const raw of jsonl.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      return undefined;
+    }
+    if (!value || typeof value !== "object") return undefined;
+    const object = value as Record<string, unknown>;
+    if (typeof object.type === "string") return undefined; // first entry → header was absent
+    return object as { opencodeSessionId?: string };
+  }
+  return undefined;
+}
+
+/**
+ * Build the manager a restored record should open: entries from the real
+ * parser, header re-attached so the fidelity round-trip is not lossy. Falls back
+ * to the record's own `opencodeSessionId` when the header line is missing.
+ */
+export function restoreSessionManager(
+  jsonl: string,
+  systemPrompt = "",
+  fallbackSessionId?: string,
+): SessionManager {
+  const parsed = SessionManager.fromJsonl(jsonl, systemPrompt);
+  const header =
+    jsonlHeader(jsonl) ??
+    (fallbackSessionId ? ({ opencodeSessionId: fallbackSessionId } as Record<string, unknown>) : undefined);
+  if (!header) return parsed;
+  return SessionManager.inMemory({ systemPrompt, entries: parsed.entries, header });
+}
 
 function newest(a: StoredSession, b: StoredSession): StoredSession {
   return a.updatedAt >= b.updatedAt ? a : b;
@@ -217,6 +262,11 @@ export class SessionHistoryGateway {
         reason: "PARSE_FAILED",
         detail: error instanceof Error ? error.message : "DECODE_FAILED",
       };
+    }
+    if (decoded.entries === 0) {
+      // A session record with no entries cannot restore to anything the shell
+      // can render; reporting success here would open an empty look-alike.
+      return { ok: false, id, source: chosen.source, reason: "PARSE_FAILED", detail: "NO_ENTRIES" };
     }
     if (chosen.source === "durable") {
       // Fidelity: the durable bytes are now the source of truth for this id;
