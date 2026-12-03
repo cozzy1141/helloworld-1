@@ -1,8 +1,8 @@
 package archive
 
-// HIB-WAKE-FIX：不可读文件必须在构建工作区清单/打包时“带路径”快速失败。
-// 以前 walk 对权限错误 fail-open（当成空文件），唤醒路径会静默重试直到
-// 外层超时，只留下一个没有路径的 420s 超时。
+// unreadablePerm / UnreadableFileError 是 HIB-WAKE-FIX 保留的严格失败辅助：
+// 仍可供需要“带路径立即失败”的调用方使用。2026-12-03 起 push/manifest 的
+// 默认 walk 已改为逐条跳过 + SkipStats 计数，不再用它在单文件 EACCES 上 abort。
 
 import (
 	"errors"
