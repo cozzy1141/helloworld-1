@@ -2,6 +2,7 @@ package dash
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,6 +21,107 @@ type ThreePoolState struct {
 	Leases  []LeaseDetail   `json:"leases"`
 	Gate    FloorGate       `json:"gate"`
 	Error   string          `json:"error,omitempty"`
+	Stale   bool            `json:"stale,omitempty"`
+}
+
+const threePoolCacheTTL = 60 * time.Second
+
+// cachedThreePool returns an isolated three-pool snapshot. A successful
+// collection is reused for 60 seconds; a failed refresh serves the last good
+// snapshot and marks it stale so the page can explain that it is old.
+func (c *Collector) cachedThreePool() *ThreePoolState {
+	c.threePoolMu.Lock()
+	defer c.threePoolMu.Unlock()
+
+	now := time.Now()
+	if c.threePoolNow != nil {
+		now = c.threePoolNow()
+	}
+	if c.threePoolCached != nil && !now.Before(c.threePoolCachedAt) && now.Sub(c.threePoolCachedAt) < threePoolCacheTTL {
+		return cloneThreePoolState(c.threePoolCached)
+	}
+
+	state, err := c.collectThreePool()
+	if err == nil && state != nil {
+		state = cloneThreePoolState(state)
+		state.Stale = false
+		c.threePoolCached = state
+		c.threePoolCachedAt = now
+		return cloneThreePoolState(state)
+	}
+
+	message := "三池数据采集失败"
+	if err != nil {
+		message += ": " + err.Error()
+	}
+	if c.threePoolCached != nil {
+		state = cloneThreePoolState(c.threePoolCached)
+		state.Stale = true
+		state.Error = message
+		return state
+	}
+	return &ThreePoolState{
+		Sources: []SupplySource{}, Metrics: []RuntimeMetric{}, Leases: []LeaseDetail{},
+		Stale: true, Error: message,
+	}
+}
+
+func (c *Collector) collectThreePool() (state *ThreePoolState, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			state = nil
+			err = fmt.Errorf("三池数据采集 panic: %v", recovered)
+		}
+	}()
+	if c.threePoolCollect == nil {
+		return collectThreePool(c.cfg, c.cfg.SchedPolicyPath, nil), nil
+	}
+	return c.threePoolCollect()
+}
+
+// cloneThreePoolState is deliberately explicit: the pointer fields in lease
+// and metric rows must be copied too, or a caller can mutate the cache through
+// a returned snapshot.
+func cloneThreePoolState(in *ThreePoolState) *ThreePoolState {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Sources = append([]SupplySource(nil), in.Sources...)
+	out.Metrics = make([]RuntimeMetric, len(in.Metrics))
+	for i, metric := range in.Metrics {
+		out.Metrics[i] = metric
+		out.Metrics[i].EffectiveMinutes = cloneFloat(metric.EffectiveMinutes)
+		out.Metrics[i].CompletionRate = cloneFloat(metric.CompletionRate)
+		out.Metrics[i].EffectiveStartP95 = cloneFloat(metric.EffectiveStartP95)
+		out.Metrics[i].InterruptionLoss = cloneFloat(metric.InterruptionLoss)
+		out.Metrics[i].MedianRULSeconds = cloneFloat(metric.MedianRULSeconds)
+	}
+	out.Leases = make([]LeaseDetail, len(in.Leases))
+	for i, lease := range in.Leases {
+		out.Leases[i] = lease
+		out.Leases[i].SH30m = cloneFloat(lease.SH30m)
+		out.Leases[i].SH2h = cloneFloat(lease.SH2h)
+		out.Leases[i].RULSeconds = cloneFloat(lease.RULSeconds)
+		out.Leases[i].Busy = cloneBool(lease.Busy)
+	}
+	return &out
+}
+
+func cloneFloat(in *float64) *float64 {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+func cloneBool(in *bool) *bool {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
 }
 
 type SupplySource struct {

@@ -295,6 +295,14 @@ type Collector struct {
 	// 这里只留一份内存快照，不落盘、不进曲线，避免两套历史互相打架。
 	profMu   sync.Mutex
 	profiles map[string]profileSample
+
+	// threePoolMu 保护三池页的 60 秒缓存。三池采集读多个状态文件，
+	// 页面请求只拿缓存副本，避免并发 Refresh 或调用方改写缓存。
+	threePoolMu       sync.Mutex
+	threePoolCached   *ThreePoolState
+	threePoolCachedAt time.Time
+	threePoolNow      func() time.Time
+	threePoolCollect  func() (*ThreePoolState, error)
 }
 
 // principalFrom 从请求上下文取认证主体。
@@ -315,13 +323,17 @@ func New(rt *router.Router, cfg Config) *Collector {
 		cfg.ProcsLimit = 12
 	}
 	c := &Collector{
-		rt:       rt,
-		cfg:      cfg,
-		hist:     newHistoryStore(cfg.StatePath),
-		ring:     map[string][]Sample{},
-		snap:     Snapshot{TS: time.Now().Unix()},
-		stamps:   map[string]fileStamp{},
-		profiles: map[string]profileSample{},
+		rt:           rt,
+		cfg:          cfg,
+		hist:         newHistoryStore(cfg.StatePath),
+		ring:         map[string][]Sample{},
+		snap:         Snapshot{TS: time.Now().Unix()},
+		stamps:       map[string]fileStamp{},
+		profiles:     map[string]profileSample{},
+		threePoolNow: time.Now,
+	}
+	c.threePoolCollect = func() (*ThreePoolState, error) {
+		return collectThreePool(c.cfg, c.cfg.SchedPolicyPath, nil), nil
 	}
 	// 起始指纹：构造时的 Router 刚从同一份文件加载，不必再 Reload 一次。
 	for _, kind := range []string{"backends", "sched"} {
@@ -361,11 +373,7 @@ func (c *Collector) Snapshot() Snapshot {
 		Backends:     make([]Backend, len(c.snap.Backends)),
 	}
 	if c.snap.ThreePool != nil {
-		tp := *c.snap.ThreePool
-		tp.Sources = append([]SupplySource{}, c.snap.ThreePool.Sources...)
-		tp.Metrics = append([]RuntimeMetric{}, c.snap.ThreePool.Metrics...)
-		tp.Leases = append([]LeaseDetail{}, c.snap.ThreePool.Leases...)
-		out.ThreePool = &tp
+		out.ThreePool = cloneThreePoolState(c.snap.ThreePool)
 	}
 	if c.snap.Sched != nil {
 		s := *c.snap.Sched
@@ -564,7 +572,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Queue = readQueue(c.cfg.QueuePath)
 	out.Sched = schedState
 	out.Relay = relayState
-	out.ThreePool = collectThreePool(c.cfg, c.cfg.SchedPolicyPath, schedState)
+	out.ThreePool = c.cachedThreePool()
 
 	// 会话生命周期事件：从 shim 写的 JSONL 读尾部，聚合成会话与失败列表。
 	out.Sessions = []sessionlog.Session{}
