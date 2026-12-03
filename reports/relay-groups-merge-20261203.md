@@ -77,3 +77,34 @@ ok   relay 进程仍在 / ok   SIGHUP 后 agent 仍在
 
 - 注：首次运行 rc=1 系环境缺 `curl`（脚本用 curl 查询 127.0.0.1 status 端点），
   `apt-get install -y curl`（8.14.1）后复跑 rc=0、11/11。非代码/夹具问题。
+
+---
+
+## 段2 — 全量测试（合入树）
+
+```
+go test -count=1 ./...   (GOROOT=/work/toolchains/go1.27.4, Go 1.27.4)
+→ rc=0
+→ ok 47 / FAIL 0
+```
+
+- 失败集：**空**（`grep -E '^(FAIL|--- FAIL)'` 0 行）。
+- 与基线 74fbe58 对照：基线既有口径为 47 ok / 0 FAIL（见 2722 修复报告与 r28 复核），
+  本合入失败集为空，双侧失败集 diff=0。
+- `[no test files]` 包（test/a2a/{cmd/golden,harness,stub,stubserver}）不计入 47。
+- 47 包清单（ok）：
+  ```
+  cmd/a2a-server cmd/acp-remote cmd/bridge cmd/wscheck
+  internal/{a2a,a2aacp,a2aserver,agentenv,agents,archive,artifact,auth,client,config,
+  dash,dispatch,execstate,executor,logx,mcpbridge,mcpregistry,metrics,mode,pathmap,
+  pathrewrite,piauth,placement,preflight,procsample,procutil,proto,relay,relayctl,
+  router,sched,server,session,sessionclient,sessionfile,sessionlog,skills,sysprobe,
+  tasklog,taskqueue,tunnel,v1ref} test/a2a
+  ```
+
+### flake 定性（未触发，登记口径）
+
+- 本轮非 `-race` 全量运行未出现 `TestRelayDisconnectLogsLiveStreams` 失败（该用例仅在 `-race`
+  插桩减速下因 3s 截止时间时序敏感偶发失败）。2722 修复报告与 r28 已在基线 74fbe58 同型复现，
+  定性为**既有 flake，与本合入无关**；本合入仅改 `test/relay_groups_regress.sh` 夹具与报告，
+  未触碰 `internal/relay` 生产代码，不改变该用例行为。本轮 47 ok/0 FAIL，无需单跑对照。
