@@ -343,13 +343,106 @@ def test_kernel_complete_is_dead_too(tmp_path):
 
 
 def test_register_timeout_marks_dead(tmp_path):
-    ctrl, _, _ = make_ctrl(tmp_path)
+    ctrl, api, _ = make_ctrl(tmp_path)
     ctrl.reconcile(now=T0)  # push, status stays queued
     rec = ctrl.store.all()[0]
+    # 平台没给任何状态（unknown），既不是 queued 也不是 running：只能等 REGISTER 超时。
+    api.statuses[rec["ref"]] = "unknown"
     ctrl.reconcile(now=T0 + ctrl.cfg.register_timeout_s + 1)
     dead = ctrl.store.get(rec["id"])
     assert dead["status"] == kl.LEASE_LOST
     assert dead["lost_reason"] == "register_timeout"
+
+
+def test_queued_within_15min_is_not_retired(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    rec = ctrl.store.all()[0]
+    ctrl.reconcile(now=T0 + 14 * 60)
+    rec = ctrl.store.get(rec["id"])
+    assert rec["status"] == kl.LEASE_STARTING
+    assert rec["last_status"] == "queued"
+    assert rec["queue_latency_s"] == 14 * 60, "排队耗时持续累计"
+    assert rec["successor_needed"] is False
+    assert len(api.pushed) == 1
+
+
+def test_queued_15min_marks_queue_timeout_with_latency_and_successor(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    rec = ctrl.store.all()[0]
+    assert rec["status"] == kl.LEASE_STARTING
+    over = ctrl.cfg.queue_timeout_s + 6
+    ctrl.reconcile(now=T0 + over)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["status"] == kl.LEASE_LOST
+    assert dead["lost_reason"] == "queue_timeout"
+    assert dead["queue_latency_s"] == over
+    assert dead["queue_timeout"] is True
+    assert ctrl.api.deleted == [rec["ref"]], "排队超时的 kernel 要删掉，别占配额"
+    # 同 tick 已起接班：version（ref）换了新时间戳
+    live = [r for r in ctrl.store.all() if r["status"] in kl.LIVE_STATUSES]
+    assert len(live) == 1
+    assert live[0]["ref"] != dead["ref"]
+    assert dead["successor_ref"] == live[0]["id"], "接班不留 pending 标记"
+    assert len(api.pushed) == 2
+
+
+def test_queue_timeout_respects_config_and_records_reason_in_public_row(tmp_path):
+    ctrl, _api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    rec = ctrl.store.all()[0]
+    ctrl.cfg.queue_timeout_s = 300
+    ctrl.cfg.provisioning = False  # 只看判死，不补池
+    ctrl.reconcile(now=T0 + 301)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["lost_reason"] == "queue_timeout"
+    row = kl.public_row(dead)
+    assert row["lost_reason"] == "queue_timeout"
+    assert row["queue_latency_s"] == 301
+
+
+def test_queue_latency_recorded_when_becoming_active(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    rec = ctrl.store.all()[0]
+    api.statuses[rec["ref"]] = "running"
+    ctrl.reconcile(now=T0 + 120)
+    live = ctrl.store.get(rec["id"])
+    assert live["status"] == kl.LEASE_ACTIVE
+    assert live["queue_latency_s"] == 120
+    assert not live.get("queue_timeout"), "成功激活不应留超时标记"
+
+
+def test_successor_retry_uses_exponential_backoff(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, max_starts=1)
+    assert ctrl._successor_delay(1) == ctrl.cfg.successor_backoff_s
+    assert ctrl._successor_delay(2) == ctrl.cfg.successor_backoff_s * 2
+    assert ctrl._successor_delay(50) == ctrl.cfg.successor_backoff_max_s
+
+    rec = active_lease(ctrl)
+    api.statuses[rec["ref"]] = "error"
+    ctrl.reconcile(now=T0 + 60)  # 死亡；配额已尽 → 第 1 次失败并设退避
+    dead = ctrl.store.get(rec["id"])
+    assert dead["successor_needed"] is True
+    assert dead["successor_attempts"] == 1
+    assert dead["successor_backoff_s"] == ctrl.cfg.successor_backoff_s
+    assert dead["successor_next_at"] == int(T0 + 60 + ctrl.cfg.successor_backoff_s)
+    # 退避窗口内不重试
+    ctrl.reconcile(now=T0 + 60 + 5)
+    assert ctrl.store.get(rec["id"])["successor_attempts"] == 1
+    assert len(api.pushed) == 1
+    # 窗口到了 → 第 2 次失败，退避翻倍
+    ctrl.reconcile(now=T0 + 60 + ctrl.cfg.successor_backoff_s)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["successor_attempts"] == 2
+    assert dead["successor_backoff_s"] == ctrl.cfg.successor_backoff_s * 2
+    # 次日配额恢复 → 接班成功（新 version push）
+    ctrl.reconcile(now=T0 + 86400 + 120)
+    live = [r for r in ctrl.store.all() if r["status"] in kl.LIVE_STATUSES]
+    assert len(live) == 1
+    assert live[0]["ref"] != dead["ref"]
+    assert len(api.pushed) == 2
 
 
 def test_push_failure_leaves_no_lease_and_consumes_budget(tmp_path):

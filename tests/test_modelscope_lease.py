@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -341,6 +342,82 @@ class HttpStudioApiTest(ControllerTestBase):
         self.assertEqual(ctx.exception.code, "InvalidAuthentication")
         self.assertNotIn(TOKEN_SENTINEL, str(ctx.exception))
 
+    # —— secret 409 → PUT 回落（CN 实测：空间重启时旧 secret 仍在） ——
+
+    def _dup_api(self, seen: list[dict], *, duplicate_code: str | None = "DuplicateEntity"):
+        """POST /secrets 一律 409，PUT /secrets 成功；记录每次请求。"""
+
+        def transport(method, url, headers, body):
+            payload = json.loads(body) if body else None
+            seen.append({"method": method, "url": url, "body": payload})
+            if not url.endswith("/secrets"):
+                return 200, json.dumps({"status": "Running"})
+            if method == "POST":
+                doc = {"message": "secret already exists"}
+                if duplicate_code is not None:
+                    doc["code"] = duplicate_code
+                return 409, json.dumps(doc)
+            if method == "PUT":
+                return 200, json.dumps({"success": True})
+            return 405, json.dumps({"message": "method not allowed"})
+
+        api = ml.HttpStudioApi(self.table.site("cn"), TOKEN_SENTINEL, transport=transport)
+        return api
+
+    def test_put_secret_409_duplicate_falls_back_to_put(self):
+        seen: list[dict] = []
+        api = self._dup_api(seen)
+        space = ml.SpaceRef("stickland", "bridge-ms-stickland")
+        api.put_secret(space, "BRIDGE_CLAIM_NONCE", NONCE_SENTINEL)
+        self.assertEqual([row["method"] for row in seen], ["POST", "PUT"])
+        self.assertEqual(seen[0]["url"], seen[1]["url"], "PUT 走同一路径更新同名 key")
+        self.assertTrue(seen[1]["url"].endswith("/studios/stickland/bridge-ms-stickland/secrets"))
+        self.assertEqual(seen[0]["body"], {"key": "BRIDGE_CLAIM_NONCE", "value": NONCE_SENTINEL})
+        self.assertEqual(seen[1]["body"], {"key": "BRIDGE_CLAIM_NONCE", "value": NONCE_SENTINEL})
+        for row in seen:
+            self.assertEqual(row["url"].split("/studios/")[0], "https://modelscope.cn/openapi/v1")
+
+    def test_put_secret_409_without_platform_code_also_falls_back(self):
+        """平台只回 HTTP 409（无 code）时，_request 回落成 http_409，也要走 PUT。"""
+        seen: list[dict] = []
+        api = self._dup_api(seen, duplicate_code=None)
+        api.put_secret(ml.SpaceRef("stickland", "bridge-ms-stickland"), "K", "v")
+        self.assertEqual([row["method"] for row in seen], ["POST", "PUT"])
+
+    def test_put_secret_non_409_error_still_raises(self):
+        seen: list[dict] = []
+
+        def transport(method, url, headers, body):
+            seen.append({"method": method, "url": url})
+            return 403, json.dumps({"code": "PermissionDenied", "message": "no"})
+
+        api = ml.HttpStudioApi(self.table.site("cn"), TOKEN_SENTINEL, transport=transport)
+        with self.assertRaises(ml.StudioApiError) as ctx:
+            api.put_secret(ml.SpaceRef("stickland", "x"), "K", "v")
+        self.assertEqual(ctx.exception.code, "PermissionDenied")
+        self.assertEqual([row["method"] for row in seen], ["POST"], "非 409 不重试、不改写")
+
+    def test_put_secret_success_does_not_send_put(self):
+        seen: list[dict] = []
+
+        def transport(method, url, headers, body):
+            seen.append({"method": method, "url": url})
+            return 200, json.dumps({"success": True})
+
+        api = ml.HttpStudioApi(self.table.site("cn"), TOKEN_SENTINEL, transport=transport)
+        api.put_secret(ml.SpaceRef("stickland", "x"), "K", "v")
+        self.assertEqual([row["method"] for row in seen], ["POST"])
+
+    def test_duplicate_entity_classifier(self):
+        self.assertTrue(ml._is_duplicate_entity(ml.StudioApiError("DuplicateEntity", "")))
+        self.assertTrue(ml._is_duplicate_entity(ml.StudioApiError("http_409", "")))
+        self.assertTrue(
+            ml._is_duplicate_entity(ml.StudioApiError("ServerError", "HTTP 409 DuplicateEntity"))
+        )
+        self.assertTrue(ml._is_duplicate_entity(ml.StudioApiError("X", "secret already exists")))
+        self.assertFalse(ml._is_duplicate_entity(ml.StudioApiError("InvalidAuthentication", "")))
+        self.assertFalse(ml._is_duplicate_entity(ml.StudioApiError("http_500", "HTTP 500")))
+
     def test_parse_status_envelope_and_runtime(self):
         info = ml.parse_studio_info({"data": {"status": "Sleeping", "app_port": 7860}})
         self.assertEqual(info.status, "sleeping")
@@ -383,7 +460,15 @@ class StartAndLeaseFileTest(ControllerTestBase):
         self.assertEqual(rec["id"], "stickland/bridge-ms-stickland#g1")
         self.assertEqual(
             [op for op in self.api.ops() if op != "status"],
-            ["create", "put_secret", "put_secret", "put_secret", "deploy"],
+            [
+                "create",
+                "put_secret",
+                "put_secret",
+                "put_secret",
+                "put_secret",
+                "put_secret",
+                "deploy",
+            ],
         )
         self.assertEqual(len(self.pusher.pushes), 1)
         self.assertEqual(
@@ -514,6 +599,30 @@ class SecretsInjectionTest(ControllerTestBase):
         self.assertEqual(self.api.variable_values, {}, "默认走 secrets，不走明文变量")
         self.assertIn("put_secret", self.api.ops())
 
+    def test_lease_and_runtime_ids_injected_per_generation(self):
+        rec = self.start_first()
+        values = self.api.secret_values[self.space_for(self.stickland)]
+        # 一代一个 lease id + runtime id，且注入值与本地记录逐字一致。
+        self.assertEqual(values["BRIDGE_LEASE_ID"], rec["id"])
+        self.assertEqual(values["BRIDGE_RUNTIME_ID"], rec["runtime_id"])
+        self.assertEqual(rec["runtime_id"], "modelscope-cn-stickland-g1")
+        self.assertNotEqual(values["BRIDGE_LEASE_ID"], values["BRIDGE_RUNTIME_ID"])
+        self.assertNotIn(values["BRIDGE_LEASE_ID"], self.read_all_space_files(self.stickland))
+        self.assertNotIn(rec["runtime_id"], self.read_all_space_files(self.stickland))
+
+    def test_successor_generation_injects_new_ids(self):
+        first = self.start_first()
+        second = self.ctrl._start_lease(
+            self.stickland, self.clock[0], predecessor=first
+        )
+        self.assertIsNotNone(second)
+        self.assertEqual(second["generation"], 2)
+        values = self.api.secret_values[self.space_for(self.stickland)]
+        self.assertEqual(values["BRIDGE_LEASE_ID"], second["id"])
+        self.assertEqual(values["BRIDGE_RUNTIME_ID"], "modelscope-cn-stickland-g2")
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertNotEqual(second["runtime_id"], first["runtime_id"])
+
     def test_nonce_plaintext_never_reaches_space_files_or_state(self):
         rec = self.start_first()
         nonce = self.claimer.issued[0]
@@ -550,6 +659,10 @@ class SecretsInjectionTest(ControllerTestBase):
         nonce = self.claimer.issued[0]
         values = self.api.variable_values[self.space_for(self.stickland)]
         self.assertEqual(values["BRIDGE_CLAIM_NONCE"], nonce)
+        self.assertEqual(values["BRIDGE_LEASE_ID"], self.store.all()[0]["id"])
+        self.assertEqual(
+            values["BRIDGE_RUNTIME_ID"], self.store.all()[0]["runtime_id"]
+        )
         self.assertNotIn(nonce, self.read_all_space_files(self.stickland))
 
     def test_generated_app_reads_secrets_channel_at_runtime(self):
@@ -559,7 +672,200 @@ class SecretsInjectionTest(ControllerTestBase):
         self.assertIn("def claim_config", app)
         self.assertIn('env.pop("BRIDGE_CLAIM_NONCE"', app)
         self.assertIn('env["BRIDGE_TOKEN"] = cfg["relay_token"]', app)
+        # 每代租约/运行时标识从平台 secrets（容器 env）读入并显式传给 bridge。
+        self.assertIn('env["BRIDGE_RUNTIME_KIND"] = "modelscope"', app)
+        self.assertIn('env["BRIDGE_LEASE_ID"] = os.environ.get("BRIDGE_LEASE_ID") or ""', app)
+        self.assertIn(
+            'env["BRIDGE_RUNTIME_ID"] = os.environ.get("BRIDGE_RUNTIME_ID") or ""', app
+        )
         compile(app, "app.py", "exec")
+
+
+# —— 4b. 新一代执行端 bootstrap（curl + pi-acp-pkg 双文件） ——
+
+
+class GeneratedAppBootstrapTest(ControllerTestBase):
+    """模板 bootstrap 的离线验证：字符串断言 + ``file://`` 本地下载，不触网。"""
+
+    def rendered_app(self) -> str:
+        self.start_first()
+        return (self.workdir_for(self.stickland) / "app.py").read_text()
+
+    def load_app_namespace(self, env: dict[str, str] | None = None) -> dict:
+        src = self.rendered_app()
+        compile(src, "app.py", "exec")
+        patcher = mock.patch.dict(os.environ, env or {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        ns: dict = {"__name__": "ms_app_under_test"}
+        exec(compile(src, "app.py", "exec"), ns)  # noqa: S102 — 只执行模板定义
+        return ns
+
+    def _bundle(self, payload: bytes = b"module.exports = {v: 1};\n") -> tuple[Path, str]:
+        path = self.base / "bundle-pi-acp.cjs"
+        path.write_bytes(payload)
+        return path, hashlib.sha256(payload).hexdigest()
+
+    def _work_env(self, url: str, sha: str) -> dict[str, str]:
+        work = self.base / "work"
+        work.mkdir(exist_ok=True)
+        return {
+            "PI_ACP_CJS": str(work / "pi-acp-pkg.cjs"),
+            "PI_ACP_MJS": str(work / "pi-acp-pkg.mjs"),
+            "PI_ACP_URL": url,
+            "PI_ACP_SHA256": sha,
+        }
+
+    def test_template_installs_curl_and_pi_acp_pair(self):
+        app = self.rendered_app()
+        self.assertIn("def ensure_curl", app)
+        self.assertIn('"apt-get", "install", "-y", "--no-install-recommends", "curl"', app)
+        self.assertIn("def install_pi_acp_pkg", app)
+        self.assertIn("def bootstrap_tooling", app)
+        self.assertIn("bootstrap_tooling()", app.split("def boot()")[1])
+        self.assertIn(ml.PI_ACP_PKG_SHA256, app)
+        self.assertIn("createRequire", app)
+        self.assertIn("/work/pi-acp-pkg.cjs", app)
+        self.assertIn("/work/pi-acp-pkg.mjs", app)
+        self.assertNotIn(TOKEN_SENTINEL, app)
+        self.assertNotIn(NONCE_SENTINEL, app)
+        self.assertNotIn("@@BACKEND@@", app)
+
+    def test_pi_acp_asset_matches_artifacts_manifest(self):
+        doc = json.loads((REPO / "harness" / "artifacts-colab.json").read_text())
+        row = {item["name"]: item for item in doc["artifacts"]}["pi-acp-pkg"]
+        self.assertEqual(row["sha256"], ml.PI_ACP_PKG_SHA256)
+        self.assertEqual(row["url"], ml.PI_ACP_PKG_URL)
+        self.assertEqual(row["dest"], ml.PI_ACP_PKG_CJS)
+
+    def test_install_pi_acp_pkg_writes_cjs_and_wrapper_idempotently(self):
+        bundle, sha = self._bundle()
+        env = self._work_env(bundle.as_uri(), sha)
+        ns = self.load_app_namespace(env)
+        self.assertEqual(ns["install_pi_acp_pkg"](), env["PI_ACP_MJS"])
+        self.assertEqual(Path(env["PI_ACP_CJS"]).read_bytes(), bundle.read_bytes())
+        wrapper = Path(env["PI_ACP_MJS"]).read_text()
+        # pi 适配器按可执行文件 execve：首行必须 shebang，否则 exit 126。
+        self.assertTrue(wrapper.startswith("#!/usr/bin/env node\n"), wrapper[:40])
+        self.assertIn("import { createRequire } from 'node:module';", wrapper)
+        self.assertIn("createRequire(import.meta.url)", wrapper)
+        self.assertIn(env["PI_ACP_CJS"], wrapper)
+        self.assertIn("export default pkg;", wrapper)
+        self.assertEqual(
+            stat.S_IMODE(os.stat(env["PI_ACP_MJS"]).st_mode), 0o755, "包装器要可执行"
+        )
+        self.assertEqual(
+            stat.S_IMODE(os.stat(env["PI_ACP_CJS"]).st_mode), 0o644, "CJS 是库文件"
+        )
+        # 幂等：已装好就不再下载（下载器被换成必炸的也仍成功）。
+        ns["_download"] = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该重下"))
+        self.assertEqual(ns["install_pi_acp_pkg"](), env["PI_ACP_MJS"])
+
+    def test_download_sets_exec_mode_by_extension(self):
+        payload = b"#!/usr/bin/env node\n"
+        src = self.base / "payload.bin"
+        src.write_bytes(payload)
+        sha = hashlib.sha256(payload).hexdigest()
+        ns = self.load_app_namespace()
+        target = self.base / "dl"
+        target.mkdir()
+        mjs, cjs = target / "wrapper.mjs", target / "lib.cjs"
+        ns["_download"](src.as_uri(), str(mjs), sha)
+        ns["_download"](src.as_uri(), str(cjs), sha)
+        self.assertEqual(stat.S_IMODE(os.stat(mjs).st_mode), 0o755, "包装器可执行")
+        self.assertEqual(stat.S_IMODE(os.stat(cjs).st_mode), 0o644, "库文件非可执行")
+
+    def test_install_pi_acp_pkg_repairs_wrapper_mode(self):
+        bundle, sha = self._bundle()
+        env = self._work_env(bundle.as_uri(), sha)
+        ns = self.load_app_namespace(env)
+        ns["install_pi_acp_pkg"]()
+        # 模拟历史版本留下的 0644 残留：内容不变也必须把执行位补回来。
+        os.chmod(env["PI_ACP_MJS"], 0o644)
+        ns["_download"] = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该重下"))
+        self.assertEqual(ns["install_pi_acp_pkg"](), env["PI_ACP_MJS"])
+        self.assertEqual(stat.S_IMODE(os.stat(env["PI_ACP_MJS"]).st_mode), 0o755)
+
+    def test_install_pi_acp_pkg_rejects_bad_sha(self):
+        bundle, _ = self._bundle()
+        env = self._work_env(bundle.as_uri(), "0" * 64)
+        ns = self.load_app_namespace(env)
+        with self.assertRaises(RuntimeError) as ctx:
+            ns["install_pi_acp_pkg"]()
+        self.assertIn("sha256", str(ctx.exception))
+        self.assertFalse(Path(env["PI_ACP_CJS"]).exists(), "校验失败不留半成品")
+        self.assertFalse(Path(env["PI_ACP_CJS"] + ".tmp").exists())
+        self.assertFalse(Path(env["PI_ACP_MJS"]).exists(), "bundle 未就绪就不生成包装器")
+
+    def test_ensure_curl_returns_existing_binary_without_apt(self):
+        ns = self.load_app_namespace(
+            {"BRIDGE_CURL_URL": "", "BRIDGE_CURL_SHA256": "", "BRIDGE_CURL_BIN": ""}
+        )
+        with mock.patch.object(ns["shutil"], "which", return_value="/usr/bin/curl") as which:
+            with mock.patch.object(ns["subprocess"], "run") as run:
+                self.assertEqual(ns["ensure_curl"](), "/usr/bin/curl")
+                self.assertEqual(which.call_args[0][0], "curl")
+                run.assert_not_called()
+
+    def test_ensure_curl_apt_then_python_fallback(self):
+        curl_bytes = b"#!/bin/sh\nexit 0\n"
+        curl_src = self.base / "curl-static"
+        curl_src.write_bytes(curl_bytes)
+        dest = self.base / "bin" / "curl"
+        dest.parent.mkdir()
+        ns = self.load_app_namespace(
+            {
+                "BRIDGE_CURL_URL": curl_src.as_uri(),
+                "BRIDGE_CURL_SHA256": hashlib.sha256(curl_bytes).hexdigest(),
+                "BRIDGE_CURL_BIN": str(dest),
+            }
+        )
+        # which 始终 None：模拟「没有 curl」，apt-get 不存在（FileNotFoundError）。
+        with mock.patch.object(ns["shutil"], "which", return_value=None):
+            with mock.patch.object(
+                ns["subprocess"], "run", side_effect=FileNotFoundError("no apt-get")
+            ) as run:
+                self.assertEqual(ns["ensure_curl"](), str(dest))
+                self.assertEqual(run.call_count, 1, "apt-get update 失败后立即走兜底")
+        self.assertEqual(dest.read_bytes(), curl_bytes)
+        self.assertTrue(os.access(dest, os.X_OK))
+
+    def test_ensure_curl_missing_is_recorded_not_fatal(self):
+        ns = self.load_app_namespace(
+            {"BRIDGE_CURL_URL": "", "BRIDGE_CURL_SHA256": "", "BRIDGE_CURL_BIN": ""}
+        )
+        with mock.patch.object(ns["shutil"], "which", return_value=None):
+            with mock.patch.object(
+                ns["subprocess"], "run", side_effect=FileNotFoundError("no apt-get")
+            ):
+                self.assertEqual(ns["ensure_curl"](), "")
+        ns["install_pi_acp_pkg"] = lambda: (_ for _ in ()).throw(RuntimeError("x"))
+        with mock.patch.object(ns["shutil"], "which", return_value=None):
+            with mock.patch.object(
+                ns["subprocess"], "run", side_effect=FileNotFoundError("no apt-get")
+            ):
+                self.assertEqual(ns["bootstrap_tooling"](), "")
+        self.assertEqual(ns["STATE"]["curl"], "missing")
+        self.assertTrue(ns["STATE"]["pi_acp"].startswith("failed:"))
+
+    def test_bootstrap_tooling_records_state_and_survives_asset_failure(self):
+        bundle, sha = self._bundle()
+        env = self._work_env(bundle.as_uri(), sha)
+        env.update({"BRIDGE_CURL_URL": "", "BRIDGE_CURL_SHA256": "", "BRIDGE_CURL_BIN": ""})
+        ns = self.load_app_namespace(env)
+        with mock.patch.object(
+            ns["shutil"], "which", return_value="/usr/bin/curl"
+        ):
+            self.assertEqual(ns["bootstrap_tooling"](), "/usr/bin/curl")
+        self.assertEqual(ns["STATE"]["curl"], "/usr/bin/curl")
+        self.assertEqual(ns["STATE"]["pi_acp"], "ok")
+        # 资产不可达时只记 failed，不抛（bridge 仍可启动）。
+        ns["install_pi_acp_pkg"] = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        with mock.patch.object(ns["shutil"], "which", return_value="/usr/bin/curl"):
+            self.assertEqual(ns["bootstrap_tooling"](), "/usr/bin/curl")
+        self.assertTrue(ns["STATE"]["pi_acp"].startswith("failed:"))
+        self.assertIn("curl", ns["status_doc"]())
+        self.assertIn("pi_acp", ns["status_doc"]())
 
 
 # —— 5. Sleeping 重建 ——
@@ -591,6 +897,21 @@ class SleepingWakeTest(ControllerTestBase):
         )
         self.assertEqual(rec["nonce_issued_at"], int(self.clock[0]))
         self.assertNotIn(second_nonce, self.lease_file.read_text())
+
+    def test_wake_keeps_same_lease_and_runtime_ids(self):
+        rec = self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        self.api.status_value = "sleeping"
+        self.ctrl.reconcile()
+        after = self.store.all()[0]
+        values = self.api.secret_values[self.space_for(self.stickland)]
+        # wake 是同一代重建：沿用既有记录 id / runtime_id，不换身份。
+        self.assertEqual(after["id"], rec["id"])
+        self.assertEqual(after["runtime_id"], rec["runtime_id"])
+        self.assertEqual(values["BRIDGE_LEASE_ID"], rec["id"])
+        self.assertEqual(values["BRIDGE_RUNTIME_ID"], rec["runtime_id"])
+        self.assertEqual(self.claimer.issued[-1], values["BRIDGE_CLAIM_NONCE"])
 
     def test_wake_exhaustion_retires_and_starts_successor(self):
         self.start_first()
