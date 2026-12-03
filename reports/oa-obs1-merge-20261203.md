@@ -109,3 +109,18 @@
 - push 后：`ls-remote refs/heads/main` 与本刀合入头一致（见 push receipt）。
 
 OA-OBS1-MERGE-DONE
+
+## 6. push receipt（实测）
+
+| 项 | 实测 |
+|---|---|
+| push 前 main | `095b674d1b251110b62382947baef946fcc11369`（与 Gate0 一致，零漂移） |
+| push | `timeout 120 git push origin HEAD:main` → `095b674..b381045  HEAD -> main`，rc=0 |
+| push 后 `ls-remote main` | `b381045d590189b0cf89fd74e9abc7313fb88bb1` |
+| 远端 main 树 | `87cad2c2bc3a2783e05446fea0a51ce06a0b7f7c`（= 本地 HEAD 树） |
+| 合入分支头在 main 内 | `git merge-base --is-ancestor 2b3976d origin/main` = yes |
+| 分支检查点 | `oa-obs1-merge-20261203` = `b381045`（远端一致） |
+
+- main 拓扑：`095b674` →（merge `2b3976d`）`2867cec` →（本报告）`b381045`。
+
+OA-OBS1-MERGE-DONE
