@@ -148,6 +148,8 @@ type Snapshot struct {
 	Pins map[string]placement.Pin `json:"pins,omitempty"`
 	// Sched 是资源调度视图：本地水位 + 租约 + 策略。
 	Sched *SchedState `json:"sched,omitempty"`
+	// ThreePool 是四个 leased-runtime 供给源的只读观测视图。
+	ThreePool *ThreePoolState `json:"three_pool,omitempty"`
 	// Relay 是 relay group 的启停控制视图。
 	Relay *RelayState `json:"relay,omitempty"`
 	// Tasks 是 trace 级任务历史（bridge exec / acp-remote 写入，最近 N 条）。
@@ -229,9 +231,13 @@ type Config struct {
 	SchedPolicyPath string
 	LeasesPath      string
 	// Colab 生命周期文件。空表示用 bridge 的标准路径（BRIDGE_COLAB_* 可覆盖）。
-	ColabLeasePath   string
-	ColabControlPath string
-	ColabHealthPath  string
+	ColabLeasePath        string
+	KaggleLeasePath       string
+	ModelScopeCNLeasePath string
+	ModelScopeAILeasePath string
+	LeaseParamsPath       string
+	ColabControlPath      string
+	ColabHealthPath       string
 
 	// Relay 控制/状态文件：控制文件由面板写入、relay 读取；状态文件反向。
 	// 任一为空则关闭面板的“Relay 域”启停视图。
@@ -353,6 +359,13 @@ func (c *Collector) Snapshot() Snapshot {
 		Tasks:        append([]tasklog.Record{}, c.snap.Tasks...),
 		Failures:     append([]sessionlog.Event{}, c.snap.Failures...),
 		Backends:     make([]Backend, len(c.snap.Backends)),
+	}
+	if c.snap.ThreePool != nil {
+		tp := *c.snap.ThreePool
+		tp.Sources = append([]SupplySource{}, c.snap.ThreePool.Sources...)
+		tp.Metrics = append([]RuntimeMetric{}, c.snap.ThreePool.Metrics...)
+		tp.Leases = append([]LeaseDetail{}, c.snap.ThreePool.Leases...)
+		out.ThreePool = &tp
 	}
 	if c.snap.Sched != nil {
 		s := *c.snap.Sched
@@ -551,6 +564,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Queue = readQueue(c.cfg.QueuePath)
 	out.Sched = schedState
 	out.Relay = relayState
+	out.ThreePool = collectThreePool(c.cfg, c.cfg.SchedPolicyPath, schedState)
 
 	// 会话生命周期事件：从 shim 写的 JSONL 读尾部，聚合成会话与失败列表。
 	out.Sessions = []sessionlog.Session{}
@@ -711,6 +725,12 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleKill(w, r)
 		case strings.HasSuffix(p, "/api/sessions"):
 			c.handleSessions(w, r)
+		case strings.HasSuffix(p, "/api/three-pool"):
+			snap := c.Snapshot()
+			if snap.ThreePool == nil {
+				snap.ThreePool = &ThreePoolState{Sources: []SupplySource{}, Metrics: []RuntimeMetric{}, Leases: []LeaseDetail{}, Gate: FloorGate{Text: "启用门状态未知"}}
+			}
+			writeJSON(w, snap.ThreePool)
 		case strings.HasSuffix(p, "/api/sched"):
 			snap := c.Snapshot()
 			if snap.Sched == nil {
