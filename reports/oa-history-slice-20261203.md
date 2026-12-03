@@ -51,7 +51,7 @@ missing is the resolution layer between the two stores.
 
 ## Implementation
 
-### 1. `src/app/session-history-wiring.ts` (new, 445 lines)
+### 1. `src/app/session-history-wiring.ts` (new, 379 lines)
 
 `SessionHistoryGateway` — one place where the three entry points resolve:
 
@@ -180,7 +180,7 @@ mirror key, nor the DOM text after restore contains the plaintext (F1 not regres
 ```
 5e49148 wip(oa-history-slice): 段0 骨架 — SessionHistoryGateway list/restore/delete contract [OA-HISTORY-SEG0]
 57c9ab2 feat(oa-history-slice): wire history list/restore/delete to real persistence [OA-HISTORY-SEG1]
-<final>  test(oa-history-slice): real-DOM list/restore/delete acceptance + report [OA-HISTORY-DONE]
+3cc1283 test(oa-history-slice): real-DOM list/restore/delete acceptance + full-suite/secret evidence [OA-HISTORY-DONE]
 ```
 Segment 0 was pushed before the deep work (hard gate); segment 1 was pushed after the
 13-case green gate; the final commit carries the real-DOM acceptance and this report.
