@@ -231,6 +231,87 @@ class ReplayTests(unittest.TestCase):
         self.assertGreater(score.useful_hours_per_start, control.useful_hours_per_start)
 
 
+class CovariateValidationTests(unittest.TestCase):
+    def test_nonfinite_missing_and_wrong_dimension_are_rejected(self):
+        params = _params()
+        for index in range(len(hz.COVARIATES)):
+            for value in (math.nan, math.inf, -math.inf, None, "x"):
+                covariates = [0.0] * len(hz.COVARIATES)
+                covariates[index] = value
+                with self.subTest(index=index, value=value):
+                    with self.assertRaises(hz.CovariateInputError):
+                        hz.predict(params, covariates)
+        for covariates in ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0, 0.0)):
+            with self.subTest(covariates=covariates):
+                with self.assertRaises(hz.CovariateInputError):
+                    hz.predict(params, covariates)
+
+    def test_out_of_domain_values_are_clamped_and_recorded(self):
+        params = _params()
+        raw = (-5.0, 9.0, 99.0, -2.0)
+        prediction = hz.predict(params, raw, horizons=(900,))
+        boundary = hz.predict(params, (0.0, 4.0, 16.0, 0.0), horizons=(900,))
+        self.assertEqual(
+            prediction.clamped,
+            ("idle", "load", "n_sessions", "starts24"),
+        )
+        self.assertEqual(prediction.p_survive, boundary.p_survive)
+        self.assertEqual(prediction.eul_s, boundary.eul_s)
+        self.assertEqual(prediction.hazard_now, boundary.hazard_now)
+        rendered = prediction.as_dict()
+        self.assertEqual(rendered["p_survive_15m"], round(boundary.p_survive[900], 6))
+        self.assertEqual(rendered["covariates_clamped"], list(prediction.clamped))
+
+    def test_as_dict_omits_unrequested_horizons(self):
+        prediction = hz.predict(_params(), (0.0, 0.0, 0.0, 0.0), horizons=(900,))
+        rendered = prediction.as_dict()
+        self.assertIn("p_survive_15m", rendered)
+        self.assertNotIn("p_survive_5m", rendered)
+        self.assertNotIn("p_survive_60m", rendered)
+
+    def test_missing_row_covariates_are_fitted_at_known_column_mean(self):
+        missing = hz.observation_from_row(
+            {
+                "account": "missing",
+                "duration_s": 100.0,
+                "status": "lost",
+                "idle": None,
+                "load": 0.0,
+                "n_sessions": 2.0,
+                "starts24": 4.0,
+            }
+        )
+        known = hz.observation_from_row(
+            {
+                "account": "known",
+                "duration_s": 100.0,
+                "status": "stopped",
+                "idle": 0.8,
+                "load": 2.0,
+                "n_sessions": 6.0,
+                "starts24": 8.0,
+            }
+        )
+        self.assertIsNotNone(missing)
+        self.assertEqual(missing.missing_covariates, ("idle",))
+        model = hz.fit_model([missing, known])
+        self.assertAlmostEqual(model.params.scaler_mean[0], 0.8)
+        # 缺失 idle 用列均值，故该行在标准化空间 idle=0，不是把 0 当作低危害输入。
+        self.assertAlmostEqual(
+            model.params.scaled(missing.covariates_with(model.params.scaler_mean))[0],
+            0.0,
+        )
+
+    def test_model_round_trip_preserves_predictions(self):
+        model = hz.fit_model(hz.load_observations(FIXTURE))
+        restored = hz.HazardModel.from_dict(model.to_dict())
+        covariates = (0.2, 0.8, 3.0, 7.0)
+        self.assertEqual(
+            model.predict(covariates, account="unknown").as_dict(),
+            restored.predict(covariates, account="unknown").as_dict(),
+        )
+
+
 class ObservationAdapterTests(unittest.TestCase):
     def test_rotation_actions_become_censored_intervals(self):
         rows = [
@@ -270,6 +351,17 @@ class ObservationAdapterTests(unittest.TestCase):
         self.assertEqual(len(obs), 1)
         self.assertEqual(obs[0].account, "b")
         self.assertTrue(obs[0].event)
+        self.assertEqual(obs[0].missing_covariates, hz.COVARIATES)
+
+    def test_rotation_adapter_registers_missing_covariates(self):
+        rows = [
+            {"event": "rotation_action", "action": "CreateLease", "lease_id": "L1",
+             "at": 1000.0, "backend": "colab-a"},
+            {"event": "rotation_action", "action": "StopLease", "lease_id": "L1",
+             "at": 2200.0},
+        ]
+        obs = hz.observations_from_rotation_actions(rows)
+        self.assertEqual(obs[0].missing_covariates, hz.COVARIATES)
 
 
 if __name__ == "__main__":

@@ -91,6 +91,34 @@ Gate0 = **PASS**。凭据静默，本报告不含任何凭据值。
 
 （实现进行中）
 
-## 收尾
+## 段1 收尾 — 入参校验修复完成
 
-（待段1完成后填写；报告末行终态标记）
+实现提交前工作树：`fix/hazard-input-20261203`（分支-only，未合入 `main`，未部署）。
+
+### 实现结果
+
+- `CovariateInputError(ValueError)` 接入低层预测数学路径：协变量缺失、非数值、非有限值、3/5 维输入均显式拒绝，不再产生 `NaN` 或乐观的 `p=1.0`。
+- 公开 `predict` / `HazardModel.predict` 对经验域外值钳制并通过 `Prediction.clamped` 与 `as_dict().covariates_clamped` 登记：`idle∈[0,1]`、`load∈[0,4]`、`n_sessions∈[0,16]`、`starts24≥0`。
+- `Prediction.as_dict()` 只输出实际请求的预测窗口，未请求窗口不再填充 `0.0`。
+- JSONL、executor event、rotation action 适配器均登记缺失协变量；拟合标准化均值只使用已知列，缺失值在目标列按训练均值代入，账号脆弱性和校准复用同一语义。
+- `FitResult` 与 `HazardModel` 增加无损 `to_dict/from_dict` 往返。
+- 定向 `tests/test_hazard.py`：**23 passed**。
+
+### 全量回归与基线对账
+
+基线：`origin/main` / `d56aa9e8222b57a0f9695ef1d8962e99d77f8572`；两侧独立工作树，命令：
+
+```text
+python3 -m pytest -q --tb=no -p no:cacheprovider --junitxml=<side>.xml
+```
+
+| 侧 | 通过 | 失败 | XML |
+|---|---:|---:|---|
+| 基线 `d56aa9e` | 1093 | 25 | `/tmp/hazard-baseline.xml` |
+| 本分支 | 1006 | 25 | `/tmp/hazard-candidate-final.xml` |
+
+失败节点按 `classname::name` 排序后逐条比较：`cmp` 返回 0，失败集 **25/25 完全一致，新增失败 0**。数量差异来自目标分支与当前 `origin/main` 的既有测试树差异；本次新增定向测试全部通过。全量失败均为既有环境/可选依赖相关节点，未触及危害估计器功能。
+
+### 收尾状态
+
+已完成：`HAZARD-INPUT-DONE`
