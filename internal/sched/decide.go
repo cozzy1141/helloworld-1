@@ -179,6 +179,13 @@ type Candidate struct {
 	// MaxSessions-Sessions 为准（见 poolScore）。
 	FreeSessions   int
 	PressureFull10 float64
+	// Tier 是执行端档位（T1..T4），来自 executors/*.json 的可选 tier 字段。
+	// 缺失/未知时 tierWeight 取 1.0（不报错）。只供广义成本派发（影子）打分。
+	Tier string
+
+	// LeaseStartedAt 是租约开始时间（Unix 秒），来自租约文件 started 字段。
+	// 用于广义成本派发的存活年龄/危害判定；0 表示未知（按年龄 0 处理）。
+	LeaseStartedAt int64
 
 	// —— 临时运行时（Colab）——
 	// Kind 来自 backends.json；其余来自执行端自报的 runtime 租约。

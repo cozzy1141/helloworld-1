@@ -507,7 +507,13 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 	portCount := map[int]int{}
 	portByLease := map[string]int{}
 	urlByLease := map[string]string{}
+	tierByLease := map[string]string{}
 	for _, p := range kindPols {
+		// tier 是广义成本派发（影子）的档位输入：executors/*.json 可选字段，
+		// 缺失为空串，sched 侧按权重 1.0 处理（不报错）。
+		if p.Tier != "" {
+			tierByLease[p.Name] = p.Tier
+		}
 		if p.Listen.Backend <= 0 {
 			continue
 		}
@@ -575,7 +581,7 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 				pr.lease.Backend, opts.EstMB))
 			continue
 		}
-		cands = append(cands, leaseCandidate(b, pr.h, pr.lease))
+		cands = append(cands, leaseCandidate(b, pr.h, pr.lease, tierByLease[pr.lease.Backend]))
 		healthByLease[pr.lease.Backend] = pr.h
 	}
 	if len(cands) == 0 {
@@ -624,7 +630,10 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 // 以租约文件为准（健康自报的 runtime id 可能滞后），资源水位以直探健康为准。
 // Kind 以租约来源为准：池候选来自某类别的 lease 文件，准入必须走同一类别
 // 的 sched 段，不能靠 backends.json 的通用行名猜。
-func leaseCandidate(b client.Backend, h client.Health, l sched.ColabLease) sched.Candidate {
+//
+// tier 来自 executors/*.json 的可选 tier 字段（由 leasedPoolTarget 预先
+// 从策略里按租约名映射好，缺失为空串，costdispatch 取权重 1.0）。
+func leaseCandidate(b client.Backend, h client.Health, l sched.ColabLease, tier string) sched.Candidate {
 	kind := b.Kind
 	if l.Kind != "" {
 		kind = l.Kind
@@ -647,10 +656,12 @@ func leaseCandidate(b client.Backend, h client.Health, l sched.ColabLease) sched
 		FreeSessions:   h.FreeSessions,
 		PressureFull10: h.PressureFull10,
 		Kind:           kind,
+		Tier:           tier,
 		RuntimeKind:    h.RuntimeKind,
 		RuntimeID:      l.ID,
 		LeaseStatus:    l.Status,
 		LeaseExpiresAt: l.ExpiresAt,
+		LeaseStartedAt: l.Started,
 		Accelerator:    l.Accelerator,
 	}
 }

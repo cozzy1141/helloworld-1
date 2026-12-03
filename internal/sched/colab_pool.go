@@ -387,10 +387,14 @@ func (m *Manager) ColabAdmissionForPoolClaim(cands []Candidate, now time.Time, s
 }
 
 // poolScored 是一台通过准入的候选租约及其得分。
+//
+// cost 是广义成本派发的分项（影子模式）；默认关时 Score==OldScore，
+// 排序仍走 poolScore，行为与现行逐字一致。
 type poolScored struct {
 	adm   ColabAdmission
 	cand  Candidate
 	score float64
+	cost  CostBreakdown
 }
 
 // poolOutcome 是一次池决策的结果（通过者已排序，或全部被拒的明细）。
@@ -450,7 +454,12 @@ func (m *Manager) poolDecide(cands []Candidate, inflight map[string]int, now tim
 			}
 			continue
 		}
-		out.admitted = append(out.admitted, poolScored{adm: adm, cand: c, score: poolScore(c, n)})
+		ps := poolScored{adm: adm, cand: c, score: poolScore(c, n)}
+		if m.costDispatchEnabled() {
+			ps.cost = costScore(c, n, now)
+			ps.score = ps.cost.Score
+		}
+		out.admitted = append(out.admitted, ps)
 	}
 	sort.SliceStable(out.admitted, func(i, j int) bool {
 		if out.admitted[i].score != out.admitted[j].score {

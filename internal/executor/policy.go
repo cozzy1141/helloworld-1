@@ -90,6 +90,9 @@ type Policy struct {
 	Priority      int      `json:"priority,omitempty"`
 	MaxConcurrent int      `json:"max_concurrent,omitempty"`
 	Agents        []string `json:"agents,omitempty"`
+	// Tier 是执行端档位（T1..T4），供广义成本派发（P3-H2，影子模式）折算
+	// tier_weight。可选字段：缺失/未知一律按 1.0 处理（向后兼容旧文件）。
+	Tier string `json:"tier,omitempty"`
 
 	// Listen 是控制面本机端口。留空按 Kind 取默认值。
 	Listen Listen `json:"listen,omitempty"`
