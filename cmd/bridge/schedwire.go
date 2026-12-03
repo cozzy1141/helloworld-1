@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
 )
@@ -75,6 +76,7 @@ func validSessionValue(v string) bool {
 // （执行端自报没有排空标志，见 sched.Candidate.Draining）。
 func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, mgr *sched.Manager) []sched.Candidate {
 	rows := rt.All(ctx)
+	tiers := executorTierMap()
 	out := make([]sched.Candidate, 0, len(rows))
 	for _, row := range rows {
 		if row.Backend.Local {
@@ -107,6 +109,7 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 			RuntimeID:      h.RuntimeID,
 			LeaseStatus:    h.LeaseStatus,
 			LeaseExpiresAt: h.LeaseExpiresAt,
+			Tier:           tiers[row.Backend.Name],
 			Accelerator:    h.Accelerator,
 		}
 		// 热轮转排空标志只存在租约文件里，执行端自报没有：按 backend 名 +
@@ -114,11 +117,32 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 		if mgr != nil && mgr.Colab != nil && c.IsLeasedRuntime() {
 			if l, ok := mgr.Colab.LeaseForKind(c.LeaseKind(), c.Name, c.RuntimeID); ok {
 				c.Draining = l.Draining
+				// started 用于广义成本派发（影子）的存活年龄/危害判定；
+				// 缺失为 0，costdispatch 按年龄 0 处理。
+				c.LeaseStartedAt = l.Started
 			}
 		}
 		out = append(out, c)
 	}
 	return out
+}
+
+// executorTierMap 从 executors/*.json 读执行端档位（name -> tier）。
+//
+// tier 是广义成本派发（P3-H2，影子）的档位输入。读目录失败一律返回空表：
+// 调度不能因为一个可选字段/策略目录读不到就让会话起不来（缺失时权重=1.0）。
+func executorTierMap() map[string]string {
+	pols, err := executor.LoadDir(executor.DefaultDir())
+	if err != nil {
+		return nil
+	}
+	m := make(map[string]string, len(pols))
+	for _, p := range pols {
+		if p.Tier != "" {
+			m[p.Name] = p.Tier
+		}
+	}
+	return m
 }
 
 // backendCgroupKnown 判断一个后端上报的 cgroup 数字是否可信。

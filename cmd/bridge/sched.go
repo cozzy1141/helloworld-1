@@ -378,8 +378,24 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 				c.LeaseKind(), orDash(c.RuntimeKind), orDash(c.RuntimeID), orDash(c.LeaseStatus),
 				expiryText(c.LeaseExpiresAt, time.Now()), remainingText(adm.RemainingS),
 				adm.Admitted, adm.Reason, waitReasonOrOK(adm.Code))
+			// 广义成本派发（P3-H2，影子）对照：新旧两套分数 + 成本分项。
+			// 即使开关未开也打印（前缀 shadow-off），仅观测，不影响决策。
+			cb, enabled := mgr.CostBreakdownFor(c, time.Now())
+			fmt.Printf("        cost[%s]: old_score=%.4f new_score=%.4f hazard=%.5f/min eff_min=%.2f tau=%.2f queue=%.3f hazard_pen=%.2f cold=%.2f pack=%.2f tier_w=%.2f(%s) provider_w=%.2f guardrail=%v age=%.1fm slots=%d\n",
+				shadowTag(enabled), cb.OldScore, cb.Score, cb.HazardPerMin, cb.ExpectedEffectiveMin,
+				cb.TauCost, cb.QueueCost, cb.HazardPenalty, cb.ColdStartPenalty, cb.PackReward,
+				cb.TierWeight, orDash(c.Tier), cb.ProviderWeight, cb.Guardrailed, cb.AgeMin, cb.Slots)
 		}
 	}
+}
+
+// shadowTag 标记 sched why 里广义成本打分的影子状态：开=影子开关生效
+// （floor.include_leased_pools=true），关=仅预览、不影响现行排序。
+func shadowTag(enabled bool) string {
+	if enabled {
+		return "shadow"
+	}
+	return "shadow-off"
 }
 
 // printSchedColab 是 Colab 调度模块的运维视图：租约、准入、排空、冷却。
