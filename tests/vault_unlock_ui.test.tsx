@@ -372,17 +372,33 @@ test("V7 hidden time counts toward the deadline (deadline re-checked on visibili
   }
 });
 
-test("V8 panel renders without a resolver as VAULT-UNAVAILABLE (fail-closed, no throw)", () => {
-  const html = renderToStaticMarkup(<VaultUnlockPanel resolver={null} />);
-  assert.ok(html.includes(VAULT_UNAVAILABLE_CODE), `expected ${VAULT_UNAVAILABLE_CODE} in: ${html}`);
-  // Hint copy must state the `vault` default and the fail-closed posture, never
-  // the pre-switch "env default" wording.
-  assert.ok(html.includes("凭据路径保持 vault 默认"), "hint must state the vault default");
-  assert.ok(html.includes("fail-closed"), "hint must keep the fail-closed posture");
-  assert.equal(html.includes("env 默认"), false, "stale env-default copy must not come back");
-  assert.equal(html.includes('type="password"'), false, "no passphrase input without a vault handle");
+test("V8 panel renders without a resolver as VAULT-UNAVAILABLE (fail-closed, no throw; copy follows the actual source)", () => {
+  // `vault` source: the banner/hint keep the fail-closed posture and never
+  // claim an env rollback. This is the deployment default.
+  const vaultHtml = renderToStaticMarkup(<VaultUnlockPanel resolver={null} secretSource="vault" />);
+  assert.ok(vaultHtml.includes(VAULT_UNAVAILABLE_CODE), `expected ${VAULT_UNAVAILABLE_CODE} in: ${vaultHtml}`);
+  assert.ok(vaultHtml.includes("未拿到 vault 句柄"), "vault banner must say the handle is missing");
+  assert.ok(vaultHtml.includes("凭据路径保持 vault 默认"), "vault hint must state the vault default");
+  assert.ok(vaultHtml.includes("fail-closed"), "vault hint must keep the fail-closed posture");
+  assert.ok(vaultHtml.includes("不回退 env"), "vault hint must state no env fallback");
+  assert.equal(vaultHtml.includes("env 回滚态"), false, "vault state must not claim the env rollback");
+  assert.equal(vaultHtml.includes("env 默认"), false, "stale env-default copy must not come back");
+  assert.equal(vaultHtml.includes('type="password"'), false, "no passphrase input without a vault handle");
 
-  const withResolver = renderToStaticMarkup(<VaultUnlockPanel resolver={vaultResolver(new FakeStorage())} />);
+  // Explicit `env` rollback: banner/hint must say the current source is env and
+  // must NOT show the vault no-fallback copy (that was the self-contradiction).
+  const envHtml = renderToStaticMarkup(<VaultUnlockPanel resolver={null} secretSource="env" />);
+  assert.ok(envHtml.includes(VAULT_UNAVAILABLE_CODE), `expected ${VAULT_UNAVAILABLE_CODE} in: ${envHtml}`);
+  assert.ok(envHtml.includes("未启用 vault 源"), "env banner must say the vault source is not enabled");
+  assert.ok(envHtml.includes("env 回滚态"), "env hint must name the rollback state");
+  assert.ok(envHtml.includes("凭据走环境变量读取"), "env hint must name the env source");
+  assert.equal(envHtml.includes("不回退 env"), false, "env state must not show the vault no-fallback copy");
+  assert.equal(envHtml.includes("凭据路径保持 vault 默认"), false, "env state must not claim the vault default");
+  assert.equal(envHtml.includes("env 默认"), false, "env is an explicit rollback, never the default");
+  assert.equal(envHtml.includes('type="password"'), false, "no passphrase input without a vault handle");
+
+  // Resolver still wins (it is vault-only) and keeps the locked state.
+  const withResolver = renderToStaticMarkup(<VaultUnlockPanel resolver={vaultResolver(new FakeStorage())} secretSource="env" />);
   assert.ok(withResolver.includes("已锁定"));
   assert.equal(DEFAULT_VAULT_IDLE_TIMEOUT_MS, 15 * 60 * 1000, "default idle timeout stays 15 minutes");
 });

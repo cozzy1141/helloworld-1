@@ -16,6 +16,11 @@
  *   - No vault handle → `VAULT-UNAVAILABLE`, never a silent env downgrade.
  *   - `OA_SECRET_SOURCE` is never read or written here; its default is now
  *     `vault` (deployment switch), with explicit `env` as the rollback.
+ *   - The `VAULT-UNAVAILABLE` banner and the hint copy are conditioned on the
+ *     *actual* secret source of this deployment (passed in / read off the
+ *     resolver): the `vault` source states the fail-closed no-env-fallback
+ *     posture, the explicit `env` rollback states that it is the env source.
+ *     The two states never contradict each other on one screen.
  *
  * Ownership: UI group (vault unlock surface).
  */
@@ -23,7 +28,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { ReactElement } from "react";
 
-import type { CredentialResolver } from "../execution/host-credentials.ts";
+import type { CredentialResolver, SecretSource } from "../execution/host-credentials.ts";
 import {
   DEFAULT_VAULT_IDLE_TIMEOUT_MS,
   MAX_VAULT_PASSPHRASE_LENGTH,
@@ -51,6 +56,12 @@ export interface VaultUnlockPanelProps {
   idleTimeoutMs?: number;
   /** Key used to verify a passphrase right after unlock, when present. */
   verifyKey?: string | null;
+  /**
+   * Actual deployment secret source (entry-resolved by the shell). Only used
+   * when no resolver is injected; a resolver always reports its own source.
+   * Omitted → the safe `vault` default.
+   */
+  secretSource?: SecretSource | null;
   title?: string;
 }
 
@@ -89,10 +100,15 @@ export function describeUnlockFailure(error: unknown): string {
   return "解锁失败";
 }
 
-function statusLine(snapshot: VaultSessionSnapshot): string {
+function statusLine(snapshot: VaultSessionSnapshot, source: SecretSource): string {
   switch (snapshot.status) {
     case "unavailable":
-      return `${VAULT_UNAVAILABLE_TEXT}（本部署未启用 vault 源）`;
+      // Banner and hint must agree: the env rollback states that vault is
+      // disabled; the vault source states the handle is missing but the
+      // credential path stays fail-closed on vault.
+      return source === "env"
+        ? `${VAULT_UNAVAILABLE_TEXT}（本部署未启用 vault 源：env 回滚态）`
+        : `${VAULT_UNAVAILABLE_TEXT}（vault 源已启用但未拿到句柄，fail-closed）`;
     case "unlocked":
       return `已解锁 · 空闲 ${minutesOf(snapshot.idleTimeoutMs)} 分钟自动锁定`;
     case "timed-out":
@@ -152,6 +168,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
     session: injectedSession,
     idleTimeoutMs = DEFAULT_VAULT_IDLE_TIMEOUT_MS,
     verifyKey = null,
+    secretSource = null,
     title = "vault",
   } = props;
 
@@ -180,6 +197,10 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
 
   const unavailable = snapshot.status === "unavailable";
   const unlocked = snapshot.status === "unlocked";
+  // The source that actually wired this deployment: an injected resolver is
+  // vault-only, so it wins; otherwise the host-resolved entry source applies,
+  // with the safe `vault` default when neither is present.
+  const source: SecretSource = resolver?.source ?? secretSource ?? "vault";
   // O1: the relock notice belongs to the *read failure after unlock* case
   // only. `lastFailure` alone cannot tell that apart from a wrong passphrase
   // typed at unlock time (both are UNLOCK_FAILED/DECRYPT_FAILED), so the
@@ -216,7 +237,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
     >
       <div style={ROW_STYLE}>
         <span data-testid="vault-unlock-status" style={{ fontWeight: 600 }}>
-          {title}: {statusLine(snapshot)}
+          {title}: {statusLine(snapshot, source)}
         </span>
         {unlocked ? (
           <button
@@ -255,7 +276,9 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
 
       {unavailable ? (
         <span data-testid="vault-unlock-hint" style={HINT_STYLE}>
-          未拿到 vault 句柄：口令面板不显示，凭据路径保持 vault 默认（fail-closed，不回退 env、未静默改写）。
+          {source === "env"
+            ? "本部署为 env 回滚态（显式 OA_SECRET_SOURCE=env）：口令面板不显示，凭据走环境变量读取，未启用 vault。未静默改写。"
+            : "未拿到 vault 句柄：口令面板不显示，凭据路径保持 vault 默认（fail-closed，不回退 env、未静默改写）。"}
         </span>
       ) : null}
 
