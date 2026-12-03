@@ -25,3 +25,55 @@
 - 检查点分支 merge/relay-groups-20261203 已建于 main@74fbe58。
 - 修复分支 merge-base 即 74fbe58（main 未前进），rebase 预计为 no-op，仍将执行确认。
 - 合入、验证与终报告待续。
+
+---
+
+## 段1 — 合入落盘与稀疏扩 deploy（检查点）
+
+> 说明：本 lane 前一租约在 `go build` 阶段因会话迁移中断，独占克隆经复核已与远端一致后重建；
+> 合入内容经检查点分支 `merge/relay-groups-20261203`（3ee26c4，parents 3f3323a+ff392bd）
+> 与本地 `--no-ff` 合入（d59e215）核对：除报告骨架外内容树一致，均含 `test/relay_groups_regress.sh +8/-1`。
+
+- 合入基线：main @ 74fbe58（main 未前进）
+- 检查点合入提交：3ee26c4（tree cca1bb0），parents 3f3323a（74fbe58 + 报告骨架）+ ff392bd
+- 合入 diff-stat（74fbe58..3ee26c4）：
+  ```
+  reports/relay-groups-fix-20261203.md   | 140 +++++++++++
+  reports/relay-groups-merge-20261203.md |  27 +++++
+  test/relay_groups_regress.sh           |   9 ++-
+  3 files changed, 175 insertions(+), 1 deletion(-)
+  ```
+  生产代码零改动；仅测试夹具 + 报告。
+
+### 稀疏扩展（偏差登记）
+
+- 任务原定 sparse 取 `cmd internal test reports`；全量 `go test` 与定向回归需 `deploy/`、`scripts/`，
+  故按收尾指令扩展为：
+  ```
+  git sparse-checkout set cmd internal test reports deploy scripts
+  ```
+  `git sparse-checkout list` → cmd / deploy / internal / reports / scripts / test（含 deploy 已确认）。
+  该偏差仅为让 `cmd/a2a-server` 的 deploy 相关用例真实运行，不改变合入内容树。
+
+### 定向回归（合入树构建的 bridge 二进制）
+
+```
+/tmp/relayfix-toolchain 不可用，改用租约自装 go1.27.4（GOROOT=/work/toolchains/go1.27.4）
+go build -o /tmp/bridge-rg ./cmd/bridge          → rc=0
+bash test/relay_groups_regress.sh /tmp/bridge-rg → rc=0
+通过 11 / 失败 0
+```
+
+关键行（11 项全 ok）：
+
+```
+ok   agent group 已注册 / ok   colab group 已注册
+ok   status 有 18894 / ok   status 有 18895 / ok   status 记录了 agent 数
+ok   停用后 health 报 enabled=false / ok   停用后 colab group 空载 / ok   agent group 不受影响
+ok   启用后 colab 重新注册
+ok   relay 进程仍在 / ok   SIGHUP 后 agent 仍在
+通过 11 / 失败 0
+```
+
+- 注：首次运行 rc=1 系环境缺 `curl`（脚本用 curl 查询 127.0.0.1 status 端点），
+  `apt-get install -y curl`（8.14.1）后复跑 rc=0、11/11。非代码/夹具问题。
