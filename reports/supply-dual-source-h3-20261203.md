@@ -36,7 +36,30 @@
   **不进一般池准入**；Colab 侧 `release`（10 分钟释放）与 `circuit`（短命熔断）为**真实动作面**，须有护栏
   （释放前确认无在途会话与未 checkpoint 工作）。
 
-## 3. 测试与证据（段1 回填）
+## 3. 段1 计划（本段落地口径）
+
+新建 `harness/supply_policy.py`（纯决策层，无网络、无真实创建副作用），对外接口：
+
+| 符号 | 职责 |
+| --- | --- |
+| `SupplyState` | 可持久化状态：熔断档位/连续短命计数/全局创建时间戳环/queued 队列；`load()`/`save()` 原子写（tmp + `os.replace`） |
+| `BudgetGate` | 统一分档周限 + 日启动上限 + 全局 `8/hr`；`admit()` 返回 allowed / queued / denied，四类创建路径（补货/接班/恢复/手动 ensure）共用 |
+| `successor_triggered()` | 用 `lease_params.survival_prob()` 判 `S(H) < 0.8`；`H` = 接班建立延迟实测中位（Colab 75s / 魔搭 168s / Kaggle 240s） |
+| `replenish_plan()` | 按优先级产出补货计划：基荷空位（Kaggle/魔搭常驻）→ Colab 新开；含预算分摊 |
+| `evaluate_supply()` | 入口：`enabled=False` 只写 shadow JSONL 决策日志、不建租约、不消费预算与全局启动计数；`enabled=True` 才走真实动作面 |
+| `shadow log` | `supply-shadow.jsonl`，每行 `{ts, kind, source, account, count, reason, mode:"shadow"}` |
+
+关键约束（不可退让）：
+
+1. **影子模式零消费**：`enabled=False` 时既不扣预算、也不进全局 `8/hr` 计数，只写日志。
+2. **真实动作面**：`release`（10 分钟释放）与 `circuit`（短命熔断）在启用后为真实动作，须有护栏（释放前确认无在途会话/未 checkpoint）。
+3. **参数不另造表**：熔断退避 `120→600→1800→7200`、3 连休整、全局 8/hr、`S(H)<0.8`、接班延迟中位全部取自 `harness/lease_params.py` / `harness/rotation.py` 既有常量，`supply_policy` 只 import 复用。
+4. **储备隔离**：Kaggle/魔搭储备不计入 Colab floor、不进一般池准入（沿用 `floor.include_leased_pools=False` 口径）。
+
+段1 单测（`tests/test_supply_policy.py`）覆盖：补货优先级、预算分摊、熔断触发/半开/恢复、
+影子日志字段完整性、影子模式不消费预算/计数。定向绿后 commit+push；段2 再做全量 junitxml 与基线 diff。
+
+## 4. 测试与证据（段1/段2 回填）
 
 （待回填：定向 pytest、全量失败集与基线 diff、push 记录）
 
