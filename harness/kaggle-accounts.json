@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "note": "Kaggle 账号与预算。token 只写路径，永不写值；默认只用 balsercamps（P0 三并发实测通过）。cozzy1146 出站全挂，保留但禁用。",
+  "max_starts_per_day": 10,
+  "accounts": [
+    {
+      "slug": "balsercamps",
+      "username": "balsercamps",
+      "token_file": "~/.config/kaggle/token-staging-campsbalser",
+      "enabled": true,
+      "max_starts_per_day": 10,
+      "max_concurrent": 1,
+      "note": "唯一可用号：3 并发 kernel 全 COMPLETE、batch 跑满 35min、出站全通"
+    },
+    {
+      "slug": "cozzy1146",
+      "username": "cozzy1146",
+      "token_file": "~/.config/kaggle/token-staging-cozzy1146",
+      "enabled": false,
+      "max_starts_per_day": 10,
+      "max_concurrent": 1,
+      "note": "P0 实测出站全挂；保留配置但默认禁用"
+    }
+  ]
+}
