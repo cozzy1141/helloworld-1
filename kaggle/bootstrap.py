@@ -13,20 +13,16 @@
 4. ``bridge serve`` 退出即脚本退出（不重拉、不吞错），每 60s 打印一行心跳，
    便于验证 batch 不被“20 分钟交互 idle”规则误杀。
 
-relay token 来源（按优先级）
-----------------------------
-1. **nonce 领取（P1 默认）**：设置 ``BRIDGE_CLAIM_URL`` + ``BRIDGE_CLAIM_NONCE``
-   （可加 ``BRIDGE_CLAIM_BACKEND``，默认 ``kaggle``）时，先 ``POST`` 控制面
-   ``/v1/executor/claim`` 领取 ``relay_token`` 与隧道/bridge 配置，再启动 serve。
-   nonce 短时、单次、绑定 backend；领取失败即 fail-closed 退出。
-2. **env 注入**：``BRIDGE_RELAY_TOKEN``（领取后注入或手工填都走这里）。
-3. **私有 nonce dataset（默认通道）**：读取 ``/kaggle/input/bridge-nonce-*/bridge-claim.json``
-   获取 claim URL/backend/nonce，再沿用一次性 claim；文件只作为短时交付面，不读取 relay token。
-4. **私有 dataset relay 附件（兼容路径，默认关闭）**：仅当显式 ``BRIDGE_ALLOW_DATASET_TOKEN=1``
-   才读 ``/kaggle/input/<dataset>/relay.token`` 等路径；默认关闭，避免 token
-   又落回外部持久面。
+nonce 配置来源（按优先级）
+--------------------------
+1. **environment**：``BRIDGE_CLAIM_URL`` 与 ``BRIDGE_CLAIM_NONCE`` 必须成对提供。
+2. **Kaggle secrets**：通过 ``UserSecretsClient`` 读取同名 secret；backend 可选，默认 ``kaggle``。
+3. **私有 dataset**：扫描 ``/kaggle/input/<dataset-slug>/bridge-claim.json``，要求
+   ``claim_url``、``claim_backend``、``lease_id``、``nonce`` 四字段完整。
 
-token 只进内存 / 子进程环境变量：不打印、不写文件、不进 argv（``ps`` 不可见）。
+任何来源都只提供一次性 nonce。claim 成功后 relay token 仅保存在内存，并且只注入
+``bridge serve`` 子进程环境；不打印、不落盘、不进入 argv。独立 relay-token 文件不作为
+claim 失败时的旁路。
 
 约定输出的证据行（控制面解析用）::
 
@@ -92,12 +88,12 @@ TOKEN_PATHS = (
     "/tmp/relay.token",
 )
 
-#: nonce 领取：环境变量优先；dataset 模式从 bridge-claim.json 补齐这三个值。
+#: nonce 领取：环境变量、Kaggle secrets、私有 dataset，按此顺序尝试。
 CLAIM_URL = os.environ.get("BRIDGE_CLAIM_URL", "")
 CLAIM_NONCE = os.environ.get("BRIDGE_CLAIM_NONCE", "")
 CLAIM_BACKEND = os.environ.get("BRIDGE_CLAIM_BACKEND", "kaggle")
 CLAIM_DATASET_GLOB = os.environ.get(
-    "BRIDGE_CLAIM_DATASET_GLOB", "/kaggle/input/bridge-nonce-*/bridge-claim.json"
+    "BRIDGE_CLAIM_DATASET_GLOB", "/kaggle/input/*/bridge-claim.json"
 )
 #: P0 的私有 dataset 附件法：默认关闭，显式 opt-in 才读。
 ALLOW_DATASET_TOKEN = os.environ.get("BRIDGE_ALLOW_DATASET_TOKEN", "").strip().lower() in (
@@ -163,6 +159,10 @@ class ClaimError(Exception):
     """领取失败。消息只含状态/异常类型，绝不含 nonce 明文或 token。"""
 
 
+class ClaimConfigurationError(ClaimError):
+    """没有找到完整的 claim 配置；消息只列来源和字段名。"""
+
+
 def claim_config(url: str, nonce: str, backend: str, timeout: int = 20) -> dict:
     """凭一次性 nonce 领取 relay 配置；魔搭等执行端可原样复用。
 
@@ -225,12 +225,12 @@ def _apply_claim(meta: dict) -> None:
         CLAIM_LEASE_EXPIRES_AT = int(meta["lease_expires_at"])
 
 
-def read_claim_dataset() -> dict[str, str]:
-    """读取控制器创建的私有 nonce dataset；错误时返回空配置且不回显内容。"""
+def read_claim_dataset(pattern: str | None = None) -> dict[str, str]:
+    """读取私有 dataset 的完整 claim 文档，不回显文档内容。"""
     try:
         import glob
 
-        paths = sorted(glob.glob(CLAIM_DATASET_GLOB))
+        paths = sorted(glob.glob(pattern or CLAIM_DATASET_GLOB))
     except Exception:
         return {}
     for path in paths:
@@ -241,20 +241,53 @@ def read_claim_dataset() -> dict[str, str]:
             continue
         if not isinstance(doc, dict):
             continue
-        values = {
-            key: doc.get(key)
-            for key in ("claim_url", "claim_backend", "nonce", "lease_id")
-        }
-        if (
-            isinstance(values["claim_url"], str)
-            and values["claim_url"]
-            and isinstance(values["claim_backend"], str)
-            and values["claim_backend"]
-            and isinstance(values["nonce"], str)
-            and values["nonce"]
-        ):
+        values = {key: doc.get(key) for key in ("claim_url", "claim_backend", "nonce", "lease_id")}
+        if all(isinstance(values[key], str) and values[key] for key in values):
             return values
     return {}
+
+
+def read_claim_secrets(
+    secrets_client=None, client_factory=None
+) -> dict[str, str]:
+    """读取 Kaggle UserSecretsClient；client/factory 可由离线测试注入。"""
+    if secrets_client is None:
+        try:
+            if client_factory is None:
+                from kaggle_secrets import UserSecretsClient
+
+                client_factory = UserSecretsClient
+            secrets_client = client_factory()
+        except Exception:
+            return {}
+    values = {}
+    for key in ("BRIDGE_CLAIM_URL", "BRIDGE_CLAIM_NONCE", "BRIDGE_CLAIM_BACKEND"):
+        try:
+            value = secrets_client.get_secret(key)
+        except Exception:
+            continue
+        if isinstance(value, str) and value.strip():
+            values[key] = value.strip()
+    if not values.get("BRIDGE_CLAIM_URL") or not values.get("BRIDGE_CLAIM_NONCE"):
+        return {}
+    return {
+        "claim_url": values["BRIDGE_CLAIM_URL"],
+        "nonce": values["BRIDGE_CLAIM_NONCE"],
+        "claim_backend": values.get("BRIDGE_CLAIM_BACKEND", "kaggle"),
+    }
+
+
+def _claim_from_environment(environ=None) -> dict[str, str]:
+    env = os.environ if environ is None else environ
+    url = str(env.get("BRIDGE_CLAIM_URL") or "").strip()
+    nonce = str(env.get("BRIDGE_CLAIM_NONCE") or "").strip()
+    if not url or not nonce:
+        return {}
+    return {
+        "claim_url": url,
+        "nonce": nonce,
+        "claim_backend": str(env.get("BRIDGE_CLAIM_BACKEND") or "kaggle").strip() or "kaggle",
+    }
 
 
 def read_relay_token(fallback_dataset: bool = False) -> tuple[str, str]:
@@ -284,26 +317,42 @@ def acquire_relay(
     claim_nonce: str | None = None,
     claim_backend: str | None = None,
     allow_dataset: bool | None = None,
+    *,
+    environ=None,
+    secrets_client=None,
+    secrets_factory=None,
+    dataset_reader=None,
 ) -> tuple[str, str, dict | None]:
-    """返回 (token, source, claim_meta)。claim 优先，dataset 需显式 opt-in。"""
-    if claim_url is None:
-        claim_url = CLAIM_URL
-    if claim_nonce is None:
-        claim_nonce = CLAIM_NONCE
-    if claim_backend is None:
-        claim_backend = CLAIM_BACKEND
-    if allow_dataset is None:
-        allow_dataset = ALLOW_DATASET_TOKEN
-    if not claim_url or not claim_nonce:
-        claim_doc = read_claim_dataset()
-        claim_url = claim_url or claim_doc.get("claim_url", "")
-        claim_nonce = claim_nonce or claim_doc.get("nonce", "")
-        claim_backend = claim_backend or claim_doc.get("claim_backend", "kaggle")
-    if claim_url and claim_nonce:
-        meta = claim_config(claim_url, claim_nonce, claim_backend)
-        return meta["relay_token"], "claim", meta
-    token, source = read_relay_token(fallback_dataset=allow_dataset)
-    return token, source, None
+    """按 env → Kaggle secrets → dataset 领取 relay 配置。
+
+    relay token 只有 claim 成功后才会返回给 ``main``，再由 ``start_bridge``
+    注入 serve。来源读取器都可注入，便于不触网的单元测试。
+    """
+    if allow_dataset is not None:
+        # 保留旧调用参数以兼容调用方；三源 claim 通道不受此开关限制。
+        _ = allow_dataset
+    explicit = {
+        "claim_url": str(claim_url or "").strip(),
+        "nonce": str(claim_nonce or "").strip(),
+        "claim_backend": str(claim_backend or "").strip() or "kaggle",
+    }
+    if explicit["claim_url"] and explicit["nonce"]:
+        config = explicit
+    else:
+        config = _claim_from_environment(environ)
+        if not config:
+            config = read_claim_secrets(secrets_client, secrets_factory)
+        if not config:
+            reader = dataset_reader or read_claim_dataset
+            config = reader()
+        if not config:
+            raise ClaimConfigurationError(
+                "claim 配置缺失；已尝试 environment:BRIDGE_CLAIM_URL+BRIDGE_CLAIM_NONCE, "
+                "secrets:BRIDGE_CLAIM_URL+BRIDGE_CLAIM_NONCE, "
+                "dataset:/kaggle/input/<dataset-slug>/bridge-claim.json"
+            )
+    meta = claim_config(config["claim_url"], config["nonce"], config["claim_backend"])
+    return meta["relay_token"], "claim", meta
 
 
 # —— 2) /work 可写性 ——
@@ -777,8 +826,11 @@ def main() -> int:
     if claim_meta is not None:
         _apply_claim(claim_meta)
     if not token:
-        fail("没有 relay 配置：设置 BRIDGE_CLAIM_URL+BRIDGE_CLAIM_NONCE 领取，或 %s；"
-             "私有 dataset 传递默认关闭（需 BRIDGE_ALLOW_DATASET_TOKEN=1）" % TOKEN_ENV)
+        fail(
+            "没有 relay 配置；已尝试 environment:BRIDGE_CLAIM_URL+BRIDGE_CLAIM_NONCE, "
+            "secrets:BRIDGE_CLAIM_URL+BRIDGE_CLAIM_NONCE, "
+            "dataset:/kaggle/input/<dataset-slug>/bridge-claim.json"
+        )
     emit("__KAGGLE_TOKEN__", "source=%s len=%d" % (source, len(token)))
 
     work_mode, roots = ensure_work_root()
