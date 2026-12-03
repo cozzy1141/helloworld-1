@@ -123,7 +123,7 @@ func BuildWorkspaceManifest(dir string, opt Options) (*WorkspaceManifest, error)
 		if opt.MaxFileSize > 0 && info.Size() > opt.MaxFileSize {
 			return nil
 		}
-		sum, err := hashFileSHA256(p)
+		sum, err := hashFileSHA256With(p, opt.open)
 		if err != nil {
 			if ue := unreadablePerm(p, err); ue != nil {
 				return ue
@@ -239,7 +239,11 @@ func validateLogicalPath(p string) error {
 }
 
 func hashFileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
+	return hashFileSHA256With(p, os.Open)
+}
+
+func hashFileSHA256With(p string, open func(string) (*os.File, error)) (string, error) {
+	f, err := open(p)
 	if err != nil {
 		return "", err
 	}

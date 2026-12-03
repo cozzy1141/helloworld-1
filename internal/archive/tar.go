@@ -42,6 +42,53 @@ var (
 // Options 控制打包行为。
 type Options struct {
 	MaxFileSize int64 // 单文件上限，0 表示不限制
+
+	// SkipStats 非 nil 时累计本次打包/清单构建跳过的条目数，供调用方计数日志。
+	SkipStats *SkipStats
+	// Logf 非 nil 时逐条记录被跳过的路径；nil 表示不打印（只计数）。
+	Logf func(format string, args ...any)
+
+	// openFile 仅测试注入不可读错误用；nil 时使用 os.Open。
+	openFile func(string) (*os.File, error)
+}
+
+// SkipStats 统计一次打包/清单构建中被跳过的条目。
+type SkipStats struct {
+	Unreadable int // 打不开/读不了的普通文件或目录（EACCES/EPERM 等）
+	NonRegular int // socket/fifo/device/软链等非常规文件
+	Pattern    int // systemd-private-* 等按名字模式跳过的条目
+}
+
+func (s *SkipStats) add(kind string) {
+	if s == nil {
+		return
+	}
+	switch kind {
+	case "unreadable":
+		s.Unreadable++
+	case "nonregular":
+		s.NonRegular++
+	case "pattern":
+		s.Pattern++
+	}
+}
+
+// Total 返回跳过条目总数。
+func (s SkipStats) Total() int { return s.Unreadable + s.NonRegular + s.Pattern }
+
+// Any 表示是否发生过跳过。
+func (s SkipStats) Any() bool { return s.Total() > 0 }
+
+func (s SkipStats) String() string {
+	return fmt.Sprintf("unreadable=%d nonregular=%d pattern=%d total=%d",
+		s.Unreadable, s.NonRegular, s.Pattern, s.Total())
+}
+
+func (o Options) open(p string) (*os.File, error) {
+	if o.openFile != nil {
+		return o.openFile(p)
+	}
+	return os.Open(p)
 }
 
 // TarGz 把 dir 打包写入 w。
@@ -121,7 +168,7 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 		if opt.MaxFileSize > 0 && info.Size() > opt.MaxFileSize {
 			return nil
 		}
-		f, err := os.Open(p)
+		f, err := opt.open(p)
 		if err != nil {
 			if ue := unreadablePerm(p, err); ue != nil {
 				return ue
