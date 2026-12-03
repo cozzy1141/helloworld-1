@@ -190,4 +190,100 @@ FAIL github.com/stickland1101/bridge/cmd/bridge 24.6s
   `BRIDGE_COLDSTART_INIT_BUDGET=0` / `BRIDGE_COLDSTART_READY_BUDGET=0`
   → 行为与修复前完全一致（纯透传）。
 
-BRIDGE-ITEM4-MERGE-DONE
+## 7. r2 复核（独立克隆，2026-12-03）
+
+### 7.1 开工事实：main 头已不是 f694072
+
+- 任务给出的前提是「main @ f694072」；本刀开工 `git ls-remote origin` 实测
+  `refs/heads/main` = **4e8cb88**，比 f694072 多两个提交：
+  - `4784932`（merge commit，parents = `f694072` + `2b2b64e`）：上一刀的合并本身
+    **已经落地**；
+  - `4e8cb88`：本报告文件（即上一刀的 §1–§6）。
+- 因此本刀**没有重做 rebase / merge**：`2b2b64e`、`4784932` 均已是 main 祖先，
+  再做一次只会产生空合并。判定不靠「commit 在不在」一句话，而是逐条核对内容（7.2）。
+- 检查点分支 `merge/hib-item4-r2-20261203` 在复核前先推到远端（自证绑定），
+  起点 = `4e8cb88`。
+
+工作树：`/work/bridge-item4merge-e234bc4e`（`--filter=tree:0 --no-checkout`，
+sparse = `cmd internal reports scripts deploy docs test`）；`go list ./...` = 51 包。
+
+### 7.2 双应答修复在 main 的内容核对（不是只看 commit）
+
+| 检查点 | 证据 |
+| --- | --- |
+| 合并面一致 | `git diff --stat f694072 4e8cb88` = 6 文件 +1375/−1（coldstart.go 485、coldstart_test.go 437、main.go 49、两份报告、探针脚本）；`git diff --stat 4784932^1 4784932` = 5 文件 +1182/−1 |
+| teardown 跳过已本地应答/已收场 id | `coldstart.go:343-348`：`if c.localInitIDs[key] \|\| c.closedIDs[key] { continue }`，回错误的 id 记入 `closedIDs` |
+| 本地应答即摘除 pending | `coldstart.go:285` `localInitIDs[id]=true` 后 `delete(pending,id)`，并同步剔除 `order` |
+| 迟到 adapter 应答丢弃 | `coldstart.go:388-397`：`closedIDs` 命中 → `DISPATCH-COLDSTART-EXPIRE-DUP-DROP`，不透传 |
+| 两个 exactly-one 回归测试 | `TestColdStartExpireSingleReplyForLocallyAnsweredInit`（端到端）、`TestColdStartExpireErrorsOnlyUnansweredAndDropsLateReply`（单元），均在 `coldstart_test.go` |
+| 存量用例已校正 | `TestColdStartDeadAdapterRecycledFast` 断言「id=1 恰好 1 条、无 `-32001`」，不再把双应答写成期望 |
+
+定向复跑（HEAD = 4e8cb88，未改任何代码）：
+
+```
+go test ./cmd/acp-remote/ -run 'TestColdStart' -count=1 -v   → EXIT=0
+test cmd/acp-remote  2.605s  — 7/7 PASS
+  TestColdStartSlowAdapterAnsweredLocallyOnce
+  TestColdStartDeadAdapterRecycledFast
+  TestColdStartExpireSingleReplyForLocallyAnsweredInit
+  TestColdStartExpireErrorsOnlyUnansweredAndDropsLateReply
+  TestColdStartDisabledIsPassThrough
+  TestColdStartWriterDropsOnlyDuplicateInitialize
+  TestColdStartConfigFromEnv
+go test -race ./cmd/acp-remote/ -run 'TestColdStart' -count=1 → ok 3.764s（无 DATA RACE）
+```
+
+### 7.3 全量 `go test ./... -count=1`（两次连跑，均全绿）
+
+Go 1.27.4（本租约内自装于 `/tmp/goroot`，`GOTOOLCHAIN=local`）。
+
+| 轮次 | 结果 | 耗时 |
+| --- | --- | --- |
+| 第 1 次 | EXIT=0；**47 ok** + 4 no test files + **0 FAIL** | 2m14s |
+| 第 2 次 | EXIT=0；**47 ok** + 4 no test files + **0 FAIL** | 1m49s |
+
+包口径：`go list ./...` = 51，其中 4 个无测试文件（`test/a2a/stubserver` 等），
+**有测试的 47 包全绿**，与本刀「47 包绿」要求一致。
+
+`go build ./...` EXIT=0；`go vet ./...` EXIT=0（输出为空）；
+`gofmt -l cmd/ internal/` 空。
+
+### 7.4 flake 定性（同法复现，红↔绿闭环）
+
+上一刀 §3.2 全量里的唯一 FAIL 是 `cmd/bridge/TestNewRelayGroupErrors`
+（`listen 127.0.0.1:18993: bind: address already in use`）。本刀用**主动占位**复现：
+
+- 红：先在本租约 `127.0.0.1:18993` 起一个 python3 监听（backlog 5），再跑
+  `go test ./cmd/bridge/ -run TestNewRelayGroupErrors -count=1` → EXIT=1，
+  报错文案与上一刀**逐字一致**：
+
+```
+--- FAIL: TestNewRelayGroupErrors (0.01s)
+    misc_cover_test.go:444: group 18993 listen 127.0.0.1:18993: listen tcp 127.0.0.1:18993: bind: address already in use
+FAIL	github.com/stickland1101/bridge/cmd/bridge	0.019s
+```
+
+- 绿：杀掉占位进程、确认 `ss -ltn` 无 18993 → 同一命令 `ok 0.014s`；
+  两次全量（7.3）中该包亦 ok。
+- 上一刀另一处「时序 flake」候选 `internal/server/TestLifecycleObservableEndToEnd`：
+  本刀 `-count=5` 连跑 → `ok 0.158s`，无失败。
+- 结论：`TestNewRelayGroupErrors` 的 FAIL 完全由**宿主侧 18993 端口占用**决定，
+  与代码无关（本项只改 `cmd/acp-remote`）；本刀两轮全量为 **0 FAIL**，
+  无新增 flake，也无需再挂「存量失败」豁免。
+
+### 7.5 合 main 与远端复核
+
+- push 前 `git ls-remote origin refs/heads/main` 复核 = **4e8cb88**（与开工一致，
+  期间无人推进 main）。
+- 本刀对 main 的唯一新增提交 = 本节（§7）落盘；不产生新的 merge commit，
+  不改 `cmd/` 下任何代码（HEAD 树与 4e8cb88 代码部分逐字节相同）。
+- 报告随该提交进 main：`reports/rootfix-l5r5-item4-merge-20261203.md`。
+
+### 7.6 未做/出界
+
+- **未部署**：未动 `deploy/`、未重启服务、未拉任何镜像、未改线上配置。
+- 未改 codeg 侧 60s 硬截止（仓外）；真机冷启动分段耗时仍需部署权限，沿用受限登记。
+- 回滚不变：`git revert -m 1 4784932`（等价回 f694072 树），或运行期
+  `BRIDGE_COLDSTART=0` 纯透传。
+
+ROOTFIX-L5-ITEM4-MERGE-DONE
