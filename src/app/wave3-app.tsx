@@ -35,7 +35,8 @@ import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
 import { lookupModel, makePriceCost, type CatalogSnapshot } from "../providers/catalog.ts";
 import { createGatewayStreamFn } from "../providers/gateway-stream.ts";
 import { resolveProviderCredential } from "../providers/credential.ts";
-import type { CredentialResolver } from "../execution/host-credentials.ts";
+import type { CredentialResolver, SecretSource } from "../execution/host-credentials.ts";
+import { resolveEntrySecretSource } from "./entry-secret-source.ts";
 import { attemptUsageId, UsageLedger } from "../providers/metering.ts";
 import { createProviderRegistry, type ProviderRegistry } from "../providers/registry.ts";
 import {
@@ -366,6 +367,17 @@ export function CodeCard({ language, code }: { language: string; code: string })
 
 export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const { queues, taskStore, cronStore, ticker, budget, approvals, terminal, mcp } = services;
+  // The deployment's *actual* secret source, resolved with the same order as
+  // the app entry (window → build flag → process.env → vault default). It only
+  // selects the correct VAULT-UNAVAILABLE banner/hint copy; it never switches
+  // the wiring. An injected resolver still wins below (it is vault-only).
+  const deploymentSecretSource: SecretSource = (() => {
+    try {
+      return resolveEntrySecretSource();
+    } catch {
+      return "vault";
+    }
+  })();
   const sessionStoreRef = useRef<SessionStore | undefined>(undefined);
   if (!sessionStoreRef.current) sessionStoreRef.current = new SessionStore();
   const sessionStore = sessionStoreRef.current;
@@ -1128,10 +1140,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
 
         <div className="wb-sidebar-bottom">
           {/* 14C2 vault 最小解锁 UI：句柄来自既有 credentialResolver 注入面；
-              未注入时面板显示 VAULT-UNAVAILABLE，凭据路径保持 vault 默认（fail-closed，不回退 env）。 */}
+              未注入时面板显示 VAULT-UNAVAILABLE，其横幅 + hint 按实际 secret
+              source 条件化（vault 源 fail-closed 不回退 env / env 回滚态明示 env）。 */}
           <VaultUnlockPanel
             session={vaultSession}
             resolver={services.credentialResolver ?? null}
+            secretSource={deploymentSecretSource}
             verifyKey={services.credentialKey ?? null}
           />
           <div className="wb-user-row" data-testid="user-row">

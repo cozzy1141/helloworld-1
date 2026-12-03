@@ -136,6 +136,8 @@ test("ready: list row carries id/time/size/status and the detail is metadata onl
   assert.equal(model.storage.encryption, "none");
   assert.equal(model.storage.locked, false);
   assert.ok(html.includes("OA_SECRET_SOURCE（默认 vault"), "vault credential default not stated");
+  // Reverse guard: `env` is the explicit one-version rollback, never the default.
+  // The env-rollback copy says "回滚态"/"env 源"; it must never read as a default.
   assert.ok(
     !html.includes("OA_SECRET_SOURCE=env（默认"),
     "stale env-default copy must not come back",
@@ -319,9 +321,14 @@ test("wave3 shell mounts the read-only snapshot panel", async () => {
   assert.ok(html.includes('data-testid="snapshot-key-policy"'), "key policy row missing");
   // The credential default is untouched by this panel, and it is `vault`.
   assert.ok(html.includes("OA_SECRET_SOURCE（默认 vault"), "vault credential default changed");
+  // Reverse guard: `env` is the explicit rollback, never the default.
   assert.ok(
     !html.includes("OA_SECRET_SOURCE=env（默认"),
     "stale env-default copy must not come back",
   );
+  // Double-state guard: the default (vault) shell renders the vault-state hint
+  // for the unavailable vault panel, and must not claim the env rollback.
+  assert.ok(html.includes("凭据路径保持 vault 默认"), "vault-source shell must show the vault hint");
+  assert.equal(html.includes("env 回滚态"), false, "default vault shell must not claim env rollback");
   services.ticker.stop();
 });
