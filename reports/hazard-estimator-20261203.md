@@ -53,8 +53,10 @@ E[RUL] = ∫_t^∞ S(s|t) ds        # 分段解析 + 末段指数尾
 
 输出 `p_survive(5m/15m/60m)` 与 `E[RUL]`。删失口径严格区分：
 
-- `lost` / `failed` = 事件（死亡）；
-- `stopped` = 删失（计划内轮转），只贡献暴露，不贡献事件。
+- `lost` = 事件（死亡）；
+- `stopped` = 删失（计划内轮转），只贡献暴露，不贡献事件；
+- `failed` = Initialize/bring-up 失败，**不进寿命风险集**，由回放的
+  `init_fail_rate` 单独建模（否则会把 0–2m 段的危害抬虚高）。
 
 ### 估计
 
@@ -163,7 +165,7 @@ cd tests && python3 -m unittest test_hazard -v
 - `harness/hazard_eval.py`：一键评估 + JSON；
 - `tests/fixtures/hazard_synthetic_20261203.{jsonl,manifest.json}`；
 - `tests/fixtures/hazard-eval-20261203.json`：本次全部数字（可复算）；
-- `tests/test_hazard.py`：15 个回归（MLE 恢复、双窗、脆弱性、校准方向、
+- `tests/test_hazard.py`：17 个回归（MLE 恢复、双窗、脆弱性、校准方向、
   回放确定性/预算上界）。
 
 ## 后续（按优先级）
