@@ -118,3 +118,11 @@ Colab 账号分档分布读 `params.accounts.colab`。
 - 结论：**无残留可回收**（未做 cherry-pick/复制）。
 
 段1 起的设计与实现均在本分支新写。
+
+## 5. 段A缓存与降级证据
+
+- 实现：`internal/dash/three_pool.go` 增加三池数据层 60 秒 TTL 缓存；缓存由互斥锁保护，每次返回都做完整深拷贝，包含切片和指针字段。
+- 降级：刷新采集返回错误或 panic 时回退最近一次成功快照，并设置 `stale=true` 与人话错误；没有旧快照时返回可解析的空结构并标记 stale。
+- 测试：`internal/dash/three_pool_test.go` 覆盖深拷贝隔离、TTL 到期刷新、采集失败/ panic 回退 stale、并发读；`go test -race ./internal/dash/...` 返回 0。
+- 全量：`go test ./...` 返回 0，47 个包 `ok`、4 个包无测试文件、0 个失败包；`go vet ./...` 返回 0。
+- 段A检查点：`161aef988a8c7a74ab6cf00a8bbd009c7dcb5f76`（远端 `feat/dash-three-pool-20261203` 已自证）。
