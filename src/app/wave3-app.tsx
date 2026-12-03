@@ -1022,7 +1022,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
 
         <div className="wb-sidebar-bottom">
           {/* 14C2 vault 最小解锁 UI：句柄来自既有 credentialResolver 注入面；
-              未注入时面板显示 VAULT-UNAVAILABLE，凭据路径保持 env 默认。 */}
+              未注入时面板显示 VAULT-UNAVAILABLE，凭据路径保持 vault 默认（fail-closed，不回退 env）。 */}
           <VaultUnlockPanel
             session={vaultSession}
             resolver={services.credentialResolver ?? null}

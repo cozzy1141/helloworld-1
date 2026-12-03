@@ -6,7 +6,8 @@
  * `AsyncSnapshotStorage`) from `src/execution/snapshot-storage-async.ts`
  * without touching their signatures or the pinned synchronous facade. It never
  * calls `setItem`/`removeItem`, never writes a snapshot, and never changes the
- * `OA_SECRET_SOURCE=env` credential default.
+ * `OA_SECRET_SOURCE` credential default (`vault`; this panel never opts back
+ * into the legacy `env` rollback path).
  *
  * What it shows: the storage backend (IndexedDB KV vs vault+async), the
  * encryption posture in envelope terms (AES-GCM envelope / ciphertext at rest
@@ -99,7 +100,7 @@ export interface SnapshotPanelSource {
 }
 
 const READ_ONLY_KEY_POLICY =
-  "密钥来源 OA_SECRET_SOURCE=env（默认，本面板不改变）；密钥明文不读入面板、不渲染、不落 localStorage。";
+  "密钥来源 OA_SECRET_SOURCE（默认 vault，本面板不改变）；密钥明文不读入面板、不渲染、不落 localStorage。";
 
 const ENCRYPTION_LABELS: Record<SnapshotStorageInfo["encryption"], string> = {
   none: "未加密：快照 JSON 明文写入 KV（无信封）",

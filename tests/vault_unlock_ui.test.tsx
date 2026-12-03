@@ -375,6 +375,11 @@ test("V7 hidden time counts toward the deadline (deadline re-checked on visibili
 test("V8 panel renders without a resolver as VAULT-UNAVAILABLE (fail-closed, no throw)", () => {
   const html = renderToStaticMarkup(<VaultUnlockPanel resolver={null} />);
   assert.ok(html.includes(VAULT_UNAVAILABLE_CODE), `expected ${VAULT_UNAVAILABLE_CODE} in: ${html}`);
+  // Hint copy must state the `vault` default and the fail-closed posture, never
+  // the pre-switch "env default" wording.
+  assert.ok(html.includes("凭据路径保持 vault 默认"), "hint must state the vault default");
+  assert.ok(html.includes("fail-closed"), "hint must keep the fail-closed posture");
+  assert.equal(html.includes("env 默认"), false, "stale env-default copy must not come back");
   assert.equal(html.includes('type="password"'), false, "no passphrase input without a vault handle");
 
   const withResolver = renderToStaticMarkup(<VaultUnlockPanel resolver={vaultResolver(new FakeStorage())} />);
