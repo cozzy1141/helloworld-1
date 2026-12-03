@@ -149,3 +149,150 @@ queue_timeout，两条语义按新口径拆开，不是放宽断言）。
    `successor_backoff_s` 在配额耗尽时按 30/60/120… 递增。
 
 S3-BOOTSTRAP-FIX-DONE
+---
+
+# fix2（补修重派 r2）：pi-acp 包装器可直接执行 + 每代注入租约/运行时标识
+
+首验 conv2626 判 FAIL 的两条在本节修复：V2（`/work/pi-acp-pkg.mjs` 无 shebang、
+落盘 0644，pi 直接 execve 时 exit 126）与 V5-A（`modelscope_lease` 没注入
+`BRIDGE_LEASE_ID` / `BRIDGE_RUNTIME_ID`，执行端 `/v1/health` 自报为空）。
+修改提交：**`d488114`**（`fix(modelscope): pi-acp 包装器 shebang+0755，每代注入
+BRIDGE_LEASE_ID/BRIDGE_RUNTIME_ID`，+188/-19，仍只推
+`s3-bootstrap-fix-20261203`）。
+
+## fix2 修改内容
+
+**V2 — 包装器可执行（`harness/modelscope_lease.py` 生成模板）**
+
+- `PI_ACP_MJS_SOURCE` 首行改为 `#!/usr/bin/env node`；
+- `install_pi_acp_pkg()`：内容一致也校正权限为 `0755`（历史 0644 残留自愈），
+  `.cjs` 仍 `0644`（`require()` 的库文件）；
+- 新增 `_dest_mode()`：`_download()` 默认按扩展名给权限（`.mjs`/`.sh` → `0755`，
+  其它 → `0644`），显式 `mode=` 仍优先。
+
+**V5-A — 每代注入租约/运行时标识**
+
+- `StudioNonceChannel.inject()` 增加 `lease_id` / `runtime_id` 形参，secrets 与
+  variables 两条通道都注入 `BRIDGE_LEASE_ID` + `BRIDGE_RUNTIME_ID`；
+- `_start_lease()`：** inject 之前**先算好本代 `rec_id = lease_id(...)` 与
+  `runtime_id(...)`（`modelscope-<site>-<slug>-g<N>`，只含安全字符），注入值与
+  本地记录逐字一致，`runtime_id` 落进记录；
+- `_wake()`：同一代重建，注入**既有记录**的 `id` / `runtime_id`（不换身份），
+  nonce 仍每次轮换；
+- 生成 `app.py` 的 `spawn()` 显式导出 `BRIDGE_RUNTIME_KIND=modelscope`、
+  `BRIDGE_LEASE_ID`、`BRIDGE_RUNTIME_ID` 给 bridge 子进程（空值写空串，
+  清掉从上一代继承的风险），token 仍只在 env、不进 argv。
+
+**单测**（`tests/test_modelscope_lease.py`，+5）：每代注入值与记录一致、接班新代换
+id、wake 沿用既有 id 且 nonce 轮换、`_download` 按扩展名置位、包装器 0644 残留自愈。
+
+## targeted
+
+```
+$ python3 -m pytest -q tests/test_modelscope_lease.py tests/test_kaggle_lease.py
+87 passed in 3.93s
+```
+
+（本沙箱重跑确认；5 条新增/改动用例逐条 PASSED。）
+
+## 同环境全量回归（junitxml 口径）
+
+同一容器、同一 Python 3.13.18、同一依赖集（`pip install --target /tmp/w/deps -r
+requirements.txt`，仅装依赖、未打包、未改仓库环境文件），基线 worktree
+`/tmp/w/base = d0c110d` 与分支 worktree `/tmp/w/repo = d488114` 各跑一次全量：
+
+| 运行点 | junitxml | passed | 失败集 |
+| --- | --- | --- | --- |
+| 基线 `d0c110d` | 1008 testcases / **9F** | 999 | 9 条（下表） |
+| 分支 `d488114` | 1031 testcases / **9F** | 1022 | **与基线逐条一致**（`diff` 空） |
+
+- 分支比基线多 **+23** testcases（fix1 的 +18 与 fix2 的 +5），失败数不变，
+  `diff -u base-fails.txt branch-fails.txt` 输出为空（`FAILURE-SET-DIFF-EMPTY`）。
+- 未装依赖的干净沙箱基线是 25F/983P（21 条 `mcp_server_colab_exec` 缺失 + 4 条
+  主机路径/可选依赖），装 `requirements.txt` 后即上表的 9F/999P —— 与 fix1 报告
+  口径一致，属环境性。
+
+基线失败集（与 fix1 报告同 9 条，分支逐条未变）：
+
+```
+tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+tests/test_env_report.py::CollectHostTest::test_keys_present
+tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+tests/test_run_remote.py::MainTest::test_main_artifact_written
+tests/test_run_remote.py::MainTest::test_main_remote_failure_rc
+tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
+tests/test_run_remote.py::MainTest::test_no_args_returns_2
+tests/test_run_remote.py::MainTest::test_template_executes_locally
+```
+
+### 旧汇总 9F/1054P 的异常说明
+
+旧汇总的 `9F/1054P` 与 junitxml 的 `1031 testcases` 对不上（多 23 条），是早期
+串行汇总把 `-q` 文本行与上一次运行混计的产物；**以 junitxml 的 1031/1008 为准**。
+fix1 报告里的 `1031 testcases`（当时 10F/1021P）与本轮 1031 完全同口径，差的 1 条
+就是单列的 `test_cpu_runner` 时序 flake（本轮全量未触发，故为 9F/1022P）。
+
+## `test_cpu_runner` 时序 flake 证伪（单列，不计入失败集）
+
+全量运行里两侧都**没有**出现 cpu_runner 失败；再把该文件双边隔离复跑，并在
+8～12 个 CPU 忙循环背景下加跑（有界、跑完清理）：
+
+| 侧 | 无负载隔离 | 有负载隔离 | 失败用例 |
+| --- | --- | --- | --- |
+| 分支 `d488114` | 3 跑 3 绿（19 passed） | 5 跑 2 红 / 3 绿 | 2× `test_abort_event_terminates_quickly` |
+| 基线 `d0c110d` | 3 跑 3 绿（19 passed） | 5 跑 1 红 / 4 绿 | 1× `test_timeout_kills_whole_process_group` |
+
+失败形态是「1s 超时/abort 期间子进程被饿死、`pids.txt` 来不及写」，两侧都会中、
+只是概率不同 → **时序 flake，不是分支引入**；与 fix1 证据（分支隔离 2F/1F/1F、
+基线隔离 1F）同结论，故单列，不计入失败集。
+
+## V2 / V5-A 自证（本沙箱实测）
+
+V2（真实 execve，渲染后的安装函数 + `file://` 假 bundle，node v22.23.4）：
+
+```
+wrapper mode = 0755  cjs mode = 0644
+first line   = '#!/usr/bin/env node'
+direct exec (0755+shebang)     rc=0
+direct exec (0644, old bug)    execve OSError errno=13 (Permission denied) ~ exit 126
+direct exec (no shebang)       execve OSError errno=8 (Exec format error) ~ exit 126
+self-heal mode = 0755
+direct exec after self-heal    rc=0
+```
+
+V5-A（控制器内存假平台，不触网）：
+
+```
+g1 rec.id      = stickland/bridge-ms-stickland#g1
+g1 injected    = stickland/bridge-ms-stickland#g1 | modelscope-cn-stickland-g1
+g2 rec.id      = stickland/bridge-ms-stickland#g2
+g2 injected    = stickland/bridge-ms-stickland#g2 | modelscope-cn-stickland-g2
+wake re-inject = stickland/bridge-ms-stickland#g1 | modelscope-cn-stickland-g1
+ids consistent: True    nonce rotated on wake: True
+```
+
+## 续跑 / 租约死亡记录（防再丢）
+
+1. **conv2636（首派）**：完成 V2/V5-A 修改并本地提交 `fc831eb`，但租约 1006 死亡，
+   未推送 → 该提交在远端不存在（本轮 Gate0 `git cat-file fc831eb` = not a valid
+   object 复核过）。重建会话又因租约死亡 + 网关重试耗尽被取消，零产出。
+2. **本派（重建，第一次会话）**：重新实现同一修复（不依赖丢失的 commit），targeted
+   87 绿后**先 push checkpoint** `d488114`（ls-remote 已确认），再跑全量。全量对照
+   进行中网关 Retrying，`turn_end` 空转，产物随沙箱消失。
+3. **本派（续跑会话，本报告所在地）**：Gate0 重新核对（`/work/credstage/.git-credentials`
+   重新 staging 后 system+global helper 同值、`ls-remote HEAD` rc=0），分支头
+   `d488114` 无漂移（不重做修改），补跑基线/分支全量与 flake 证据。
+   其中一次全量误在分支 worktree 起跑（标成 base 的那份），已作废并在
+   `/tmp/w/base` 重跑基线；上表只用重跑后的 junitxml。
+4. 纪律：checkpoint 先行（d488114）、逐段 `ls-remote` 核 tip、未合 main、
+   未部署、未本地打包；凭据只查存在性，未 cat/打印。
+
+## 边界声明（fix2）
+
+- 只推 `s3-bootstrap-fix-20261203`（tip `d488114`），main 保持 `d0c110d`。
+- 未部署、未改生产配置、未调用 Kaggle / 魔搭任何写接口；单测/自证全离线
+  （`file://` 假 bundle + 内存假平台）。
+- 未出现任何 token / nonce 明文；报告仅含路径与占位符。
+
+S3-BOOTSTRAP-FIX2-DONE
