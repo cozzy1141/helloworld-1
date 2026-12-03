@@ -618,6 +618,10 @@ var ASSET_CSP = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://avatars.githubusercontent.com https://github.com",
   "connect-src 'self'",
+  // worker-src blob:：工具面 python 在 Blob Worker 里跑 Pyodide。主线程 Pyodide 只能
+  // 定时器超时，CPU 密集 Python 会阻塞事件循环——只有 Worker 能被 terminate 硬杀。
+  // 仍然是浏览器内执行（非服务端沙箱），worker 只从同源 /proxy/pyodide 拉运行时。
+  "worker-src blob:",
   "font-src 'self' data:",
   "frame-src 'self' https://*.webcontainer.io https://*.stackblitz.io",
   "base-uri 'none'",

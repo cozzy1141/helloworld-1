@@ -2,6 +2,7 @@ import { mountWave3App } from "./wave3-app.tsx";
 import { installAppHostBridge } from "./host-health.ts";
 import { PyodideBackend, type PyodideFactory } from "../execution/backends.ts";
 import type { PyodideLike } from "../execution/backends.ts";
+import { createPyodideWorkerFactory, type PyodideWorkerFactory } from "../execution/pyodide-worker.ts";
 import type { SecretSource } from "../execution/host-credentials.ts";
 import { buildVaultWiring } from "./host-vault-wiring.ts";
 import { resolveEntrySecretSource } from "./entry-secret-source.ts";
@@ -39,6 +40,14 @@ const loadPyodideRuntime: PyodideFactory = async () => {
 // 读 globalThis.__piPyodideFactory；同时供 createExecutionBackends() 里
 // ToolLoop 的 pyodide 后端懒启动使用。
 (globalThis as { __piPyodideFactory?: PyodideFactory }).__piPyodideFactory = loadPyodideRuntime;
+
+// 工具面 python 的硬超时接线点：主线程 Pyodide 无法被 timeout 打断（CPU 密集
+// Python 阻塞事件循环），所以 agent 工具调用走 Worker 里的 Pyodide。这里只做
+// 「工厂 + 供给链索引」注入；Worker 自身按需懒启动，首屏不额外下载任何资源。
+// 同一条 /proxy/pyodide 供给链，无新资产、无版本号变更。
+(globalThis as { __piPyodideIndexURL?: string }).__piPyodideIndexURL = PYODIDE_INDEX;
+(globalThis as { __piPyodideWorkerFactory?: PyodideWorkerFactory }).__piPyodideWorkerFactory =
+  createPyodideWorkerFactory();
 
 // OA-P0-57A: publish the structured host health snapshot for app-layer readers.
 // The probe is lazy and fail-closed; no UI copy or styling is touched.
