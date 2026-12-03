@@ -31,9 +31,15 @@ LABEL org.opencontainers.image.title="colab-lab" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.description="Colab GPU runtime lease manager + admin backend"
 
+# glibc 线程 arena 固化（memfix r2）：多线程下默认每线程一个 arena 会长期占住
+# 已释放的堆内存（实测 RSS 250–277MB 中约 200MB 是 arena/pymalloc 留存、活内存仅
+# ~60MB）。与控制面 compose 保持一致：限制 arena 数 + 64K 回收/mmap 阈值。
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=65536 \
+    MALLOC_MMAP_THRESHOLD_=65536
 
 # rclone 是 vault 备份的外部二进制依赖（不是 pip 包）；curl 供 HEALTHCHECK 用；
 # openssh-client 提供 ssh/scp，供运维和远端同步通道使用（镜像里原先没有 ssh）。
