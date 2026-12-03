@@ -1,0 +1,16 @@
+job 1 29779.891271
+ok 1 - T6: the transition is automatic — no '重新读取' click, and the panel key follows status
+job 2 29855.153433
+ok 1 - T6: the transition is automatic — no '重新读取' click, and the panel key follows status
+job 3 29655.113683
+ok 1 - T6: the transition is automatic — no '重新读取' click, and the panel key follows status
+job 4 29910.192717
+ok 1 - T6: the transition is automatic — no '重新读取' click, and the panel key follows status
+job 5 29382.04494
+ok 1 - T6: the transition is automatic — no '重新读取' click, and the panel key follows status
+job 6 28910.583116
+ok 1 - T6: the transition is automatic — no '重新读取' click, and the panel key follows status
+job 7 29596.181658
+ok 1 - T6: the transition is automatic — no '重新读取' click, and the panel key follows status
+job 8 29584.463022
+ok 1 - T6: the transition is automatic — no '重新读取' click, and the panel key follows status

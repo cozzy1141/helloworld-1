@@ -19,4 +19,8 @@ OBS 修复分支：oa-obs12-fix-20261202 @83acb9a
 ## cone 清单
 src tests skills public reports
 
+## 终稿
+
+本检查点已由 r3 续刀接续完成合入；终稿见 `reports/obs-merge-20261203.md`。
+
 marker 见终稿。

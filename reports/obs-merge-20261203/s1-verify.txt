@@ -1,0 +1,66 @@
+=== Gate0/main
+9339828bd35db2e8a4d60a79b705d035fd28f7be	refs/heads/main
+371c992aa98420a1c3e65596e9e506b78e046d52	refs/heads/merge/oa-obs-r3-20261203
+=== local HEAD
+bff272d6b9e33f1cd450bcb269458996995cd204
+=== merge-base
+9339828bd35db2e8a4d60a79b705d035fd28f7be
+=== main head
+9339828bd35db2e8a4d60a79b705d035fd28f7be
+=== ahead/behind
+0	6
+=== merge-tree
+e7c0fbd4d65453b08fd6b579ccd24d5f857c5575
+=== HEAD tree
+e7c0fbd4d65453b08fd6b579ccd24d5f857c5575
+=== diff name-status main..HEAD
+A	reports/oa-obs-mergeprep-r3-20261203.md
+A	reports/oa-obs12-fix-20261202.md
+A	reports/oa-obs12-fix-20261203.md
+A	reports/oa-obs12-fix-20261203/g1-ablation.txt
+A	reports/oa-obs12-fix-20261203/g1-post-rebase-meta.txt
+A	reports/oa-obs12-fix-20261203/g1-post-rebase-suite.txt
+A	reports/oa-obs12-fix-20261203/g1-pre-rebase-meta.txt
+A	reports/oa-obs12-fix-20261203/g1-pre-rebase-suite.txt
+A	reports/oa-obs12-fix-20261203/g1-restore-green-suite.txt
+A	reports/oa-obs12-fix-20261203/g1-tsc.txt
+A	reports/oa-obs12-fix-20261203/g2-browser-fail-state.txt
+A	reports/oa-obs12-fix-20261203/g2-browser-network-console.txt
+A	reports/oa-obs12-fix-20261203/g2-browser-obs1-measure.txt
+A	reports/oa-obs12-fix-20261203/g2-screenshots-sha256.txt
+A	reports/oa-obs12-fix-20261203/obs1-banner.png
+A	reports/oa-obs12-fix-20261203/obs1-cleared.png
+A	reports/oa-obs12-fix-20261203/push-receipt.txt
+M	src/app/mcp-registry.ts
+M	src/app/wave3-app.tsx
+M	src/ui/McpServerConfig.tsx
+M	src/ui/McpToolsPanel.tsx
+A	tests/oa_obs12_retry_banner.test.ts
+=== diffstat
+ src/app/wave3-app.tsx                              |    6 +-
+ src/ui/McpServerConfig.tsx                         |   17 +
+ src/ui/McpToolsPanel.tsx                           |    8 +-
+ tests/oa_obs12_retry_banner.test.ts                |  125 +
+ 22 files changed, 9465 insertions(+), 4 deletions(-)
+=== public trees
+7493d84e30e66f59b5f656d6f6214683663189a0
+7493d84e30e66f59b5f656d6f6214683663189a0
+=== main.tsx blobs
+1454c9369074a10e31eb7829ebdcb1dbbb270c44
+1454c9369074a10e31eb7829ebdcb1dbbb270c44
+=== worker trees
+3755e761a7fcb826e531a167b827a9ea5443991b
+3755e761a7fcb826e531a167b827a9ea5443991b
+=== secret-sink/redaction blobs
+2544f423d0354246d080b42a82a61e9fef541bde
+2544f423d0354246d080b42a82a61e9fef541bde
+026d358e26feff8d3cec6483accbe8e97ca133e3
+026d358e26feff8d3cec6483accbe8e97ca133e3
+=== forbidden files in diff
+NONE
+=== code files changed
+src/app/mcp-registry.ts
+src/app/wave3-app.tsx
+src/ui/McpServerConfig.tsx
+src/ui/McpToolsPanel.tsx
+tests/oa_obs12_retry_banner.test.ts
