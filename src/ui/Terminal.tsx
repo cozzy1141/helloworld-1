@@ -243,6 +243,12 @@ export async function runCommandToBuffer(
   if (result.truncated.stdout || result.truncated.stderr) {
     buffer.pushLine("system", "（输出已截断，保留尾部）");
   }
+  // 超时/取消必须可见：否则终端只会看到一个没有输出的 exit null。
+  if (result.timedOut) {
+    buffer.pushLine("stderr", `超时：执行超过 ${options.timeoutMs ?? "后端默认"} ms，已终止运行时（部分输出保留）`);
+  } else if (result.cancelled) {
+    buffer.pushLine("stderr", "已取消：执行被中止，运行时已终止");
+  }
   buffer.pushLine("system", `exit ${result.exitCode ?? "null"} · ${result.durationMs}ms`);
 }
 

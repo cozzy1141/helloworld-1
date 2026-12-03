@@ -1,0 +1,98 @@
+{
+  "harness": {
+    "rows": [
+      {
+        "id": "S1_boot",
+        "ok": true,
+        "detail": {
+          "ready": true,
+          "ms": 22766
+        }
+      },
+      {
+        "id": "S2_print_1_plus_1",
+        "ok": true,
+        "detail": {
+          "exitCode": 0,
+          "stdout": "2\n",
+          "stderr": ""
+        }
+      },
+      {
+        "id": "S3_tool_loop_python",
+        "ok": true,
+        "detail": {
+          "isError": false,
+          "text": "10 tool-face\n",
+          "backend": "pyodide",
+          "exitCode": 0
+        }
+      },
+      {
+        "id": "S4_python_error",
+        "ok": true,
+        "detail": {
+          "exitCode": 1,
+          "stderrHead": "Traceback (most recent call last):\n  File \"/lib/python314.zip/_pyodide/_base.py\", line 619, in eval_code_async\n    await CodeRunner(\n    ...<10 lines>...\n    .run_async(globals, locals)\n  File \"/lib/python314.zip/_pyodide/_base.py\", line 420, in run_async\n    coroutine = eval(self.code, globals, locals)\n  File \"<exec>\", line 1, in <module>\nValueError: oa-boom\n"
+        }
+      },
+      {
+        "id": "S5_package_missing_visible",
+        "ok": true,
+        "detail": {
+          "exitCode": 1,
+          "stderrHead": "Traceback (most recent call last):\n  File \"/lib/python314.zip/_pyodide/_base.py\", line 619, in eval_code_async\n    await CodeRunner(\n    ...<10 lines>...\n    .run_async(globals, locals)\n  File \"/lib/python314.zip/_pyodide/_base.py\", line 420, in run_async\n    coroutine = eval(self.code, globals, locals)\n  File \"<exec>\", line 1, in <module>\nModuleNotFoundError: No module named 'oa_no_such_pkg_20261"
+        }
+      },
+      {
+        "id": "S6_timeout_hard_kill",
+        "ok": true,
+        "detail": {
+          "timedOut": true,
+          "exitCode": null,
+          "cancelled": false,
+          "elapsedMs": 1508,
+          "stdout": "start\n",
+          "stderrHead": "\nETIMEOUT: python execution exceeded 1500ms and the Pyodide worker was terminated (browser-side hard kill; partial output above is kept). The runtime is re-created on the next call.\n",
+          "readyAfterKill": false
+        }
+      },
+      {
+        "id": "S7_recovery_after_kill",
+        "ok": true,
+        "detail": {
+          "ready": true,
+          "exitCode": 0,
+          "stdout": "recovered\n"
+        }
+      },
+      {
+        "id": "S8_csp_worker_src",
+        "ok": true,
+        "detail": {
+          "cspHasWorkerSrc": true,
+          "cspHasWasmUnsafeEval": true,
+          "csp": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-wzQpQEujdNwn9dcUJw3RsOXqDI7oKioq41yvXThKXUM=' 'sha256-ufxZ7fpI6hol0RYv9HWRwhKXzCiVvQ6ruLMf63AukZs='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://avatars.githubusercontent.com https://github.com; connect-src 'self'; worker-src blob:; font-src 'self' data:; frame-src 'self' https://*.webcontainer.io https://*.s"
+        }
+      }
+    ],
+    "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.6778.33 Safari/537.36",
+    "indexURL": "/proxy/pyodide/v314.0.7/full/",
+    "totalMs": 32727,
+    "allOk": true
+  },
+  "pyodideAssets": [
+    "200 /proxy/pyodide/v314.0.7/full/pyodide.mjs",
+    "200 /proxy/pyodide/v314.0.7/full/pyodide-lock.json",
+    "200 /proxy/pyodide/v314.0.7/full/pyodide.asm.mjs",
+    "200 /proxy/pyodide/v314.0.7/full/python_stdlib.zip",
+    "200 /proxy/pyodide/v314.0.7/full/pyodide.asm.wasm",
+    "200 /proxy/pyodide/v314.0.7/full/pyodide.mjs",
+    "200 /proxy/pyodide/v314.0.7/full/pyodide-lock.json",
+    "200 /proxy/pyodide/v314.0.7/full/python_stdlib.zip",
+    "200 /proxy/pyodide/v314.0.7/full/pyodide.asm.wasm",
+    "200 /proxy/pyodide/v314.0.7/full/pyodide.asm.mjs"
+  ],
+  "consoleLines": [],
+  "failures": []
+}

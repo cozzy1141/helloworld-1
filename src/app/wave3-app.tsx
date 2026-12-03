@@ -23,6 +23,7 @@ import { createRoot } from "react-dom/client";
 import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 
 import { createExecutionBackends } from "../execution/backends.ts";
+import { createPyodideWorkerBackend, type PyodideWorkerFactory } from "../execution/pyodide-worker.ts";
 import { createToolLoop, type ToolLoop } from "../agent/toolLoop.ts";
 import { runGenerationTurn } from "../agent/turn.ts";
 import { AgentQueues } from "../agent/queues.ts";
@@ -204,7 +205,8 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   if (options.mcpSources?.length) await mcp.addSources(options.mcpSources);
 
   const runCommand = options.executionBackend
-    ? (command: string, buffer: TerminalBuffer) => runCommandToBuffer(options.executionBackend!, command, buffer)
+    ? (command: string, buffer: TerminalBuffer) =>
+        runCommandToBuffer(backends[options.executionBackend!.kind] ?? options.executionBackend!, command, buffer)
     : undefined;
 
   // One backend is enough for manual terminal commands; model tool calls need
@@ -214,7 +216,16 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     options.executionBackends && Object.keys(options.executionBackends).length > 0
       ? { ...options.executionBackends }
       : createExecutionBackends();
-  if (options.executionBackend) backends[options.executionBackend.kind] = options.executionBackend;
+  // 工具面 python 必须跑在 Worker 里的 Pyodide：主线程 Pyodide 的超时只能「设置
+  // 定时器」，而 CPU 密集的 Python 会阻塞事件循环，定时器永不触发（既不超时也不
+  // 返回）。浏览器注入了 __piPyodideWorkerFactory（main.tsx）时，用 Worker 后端
+  // 替换同 kind 的主线程后端；没有 Worker 的宿主（node 测试）保持原样。
+  const pyodideWorkerFactory = (globalThis as { __piPyodideWorkerFactory?: PyodideWorkerFactory })
+    .__piPyodideWorkerFactory;
+  if (pyodideWorkerFactory) backends.pyodide = createPyodideWorkerBackend({ factory: pyodideWorkerFactory });
+  if (options.executionBackend && !(options.executionBackend.kind === "pyodide" && pyodideWorkerFactory)) {
+    backends[options.executionBackend.kind] = options.executionBackend;
+  }
   if (Object.keys(backends).length > 0) budget.start();
   const toolLoop = Object.keys(backends).length > 0
     ? createToolLoop({
