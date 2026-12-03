@@ -1,8 +1,9 @@
 // Package archive 的 workspace manifest：记录待同步工作区的逐文件摘要，
 // 用于判断“远端非空但内容与本地不一致”，而不是只看目录是否存在。
 //
-// 与 tar.go 的 TarGz 共用同一套排除口径（SkipDirs + 根 .gitignore + 软链跳过
-// + MaxFileSize），因此 manifest 描述的就是一次 TarGz 实际会传的文件集合。
+// 与 tar.go 的 TarGz 共用同一套排除口径（SkipDirs + systemd-private-* 模式 +
+// 根 .gitignore + 软链/非常规文件跳过 + 不可读条目跳过 + MaxFileSize），
+// 因此 manifest 描述的就是一次 TarGz 实际会传的文件集合。
 // 两者若分开维护产生漂移，manifest 相符但 tar 内容不同，会静默跳过同步。
 package archive
 
@@ -22,13 +23,11 @@ import (
 
 // UnreadableFileError 表示工作区里有一个文件能 stat 到、却读不出内容。
 //
-// 背景（HIB-WAKE-FIX / 2026-12-02 唤醒预同步）：/tmp/certbot-log-7iih62sf
-// 权限是 0600、属主不是 acp-remote，打包/清单构建时 os.Open 返回 EACCES。
-// 旧实现把这类错误 fail-open 静默跳过，manifest 与 tar 各自“跳过”后仍算
-// 一致，唤醒路径于是反复重建清单、换后端重试，最后只剩一个 420s 超时，
-// 日志里没有路径也没有原因。这里保留 fail-open 的**其它**读错误语义，但把
-// EACCES/EPERM 变成带绝对路径的显式错误：唤醒路径拿到后立即失败并上报
-// workspace_unreadable，不再把一个不可读的无关文件拖成静默长重试。
+// 历史（HIB-WAKE-FIX / 2026-12-02）：曾把 EACCES/EPERM 升级成带路径的硬
+// 失败，避免唤醒路径无路径地反复重试。2026-12-03 事故证明这会让 /tmp 下
+// 任意一个 systemd-private/他人 0600 文件 abort 整个 push，逐后端重试耗尽
+// 60s Initialize 截止。现在 push/manifest 改为逐条跳过并计数（见 Options.skip），
+// 该错误类型仅保留给需要严格失败模式的调用方/兼容旧代码。
 type UnreadableFileError struct {
 	Path string
 	Err  error
@@ -49,8 +48,8 @@ func IsUnreadableFile(err error) bool {
 	return errors.As(err, &ue)
 }
 
-// unreadablePerm 只把权限类错误升级为显式失败；EIO 等瞬时错误仍 fail-open，
-// 与 TarGz 的既有语义一致。
+// unreadablePerm 只把权限类错误升级为显式失败；EIO 等瞬时错误仍 fail-open。
+// 供仍需要严格失败的旧调用方使用；push 路径已改为跳过+计数。
 func unreadablePerm(path string, err error) error {
 	if err != nil && errors.Is(err, os.ErrPermission) {
 		return &UnreadableFileError{Path: path, Err: err}
@@ -81,8 +80,9 @@ type WorkspaceManifest struct {
 
 // BuildWorkspaceManifest 按 TarGz 的口径扫描 dir，生成清单。
 //
-// 与 TarGz 一样对单文件读失败取 fail-open（跳过该文件），保证清单与
-// 实际可打包的内容一致；根目录不可用时才返回错误。
+// 与 TarGz 一样：不可读文件、软链/非常规文件、systemd-private-* 目录逐条
+// 跳过并计数（Options.SkipStats/Logf），保证清单与实际可打包内容一致；
+// 只有根目录不可用等整体性错误才返回 error。
 func BuildWorkspaceManifest(dir string, opt Options) (*WorkspaceManifest, error) {
 	fi, err := os.Stat(dir)
 	if err != nil {
@@ -95,6 +95,7 @@ func BuildWorkspaceManifest(dir string, opt Options) (*WorkspaceManifest, error)
 	entries := make([]WorkspaceManifestEntry, 0, 256)
 	walkErr := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
+			opt.skip("unreadable", p, err)
 			return nil
 		}
 		rel, err := filepath.Rel(dir, p)
@@ -111,6 +112,13 @@ func BuildWorkspaceManifest(dir string, opt Options) (*WorkspaceManifest, error)
 			}
 			return nil
 		}
+		if SkipPattern(info.Name()) {
+			opt.skip("pattern", p, nil)
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if gi != nil && gi.Match(rel, info.IsDir()) {
 			if info.IsDir() {
 				return filepath.SkipDir
@@ -118,16 +126,15 @@ func BuildWorkspaceManifest(dir string, opt Options) (*WorkspaceManifest, error)
 			return nil
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			opt.skip("nonregular", p, nil)
 			return nil
 		}
 		if opt.MaxFileSize > 0 && info.Size() > opt.MaxFileSize {
 			return nil
 		}
-		sum, err := hashFileSHA256(p)
+		sum, err := hashFileSHA256With(p, opt.open)
 		if err != nil {
-			if ue := unreadablePerm(p, err); ue != nil {
-				return ue
-			}
+			opt.skip("unreadable", p, err)
 			return nil
 		}
 		entries = append(entries, WorkspaceManifestEntry{
@@ -239,7 +246,11 @@ func validateLogicalPath(p string) error {
 }
 
 func hashFileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
+	return hashFileSHA256With(p, os.Open)
+}
+
+func hashFileSHA256With(p string, open func(string) (*os.File, error)) (string, error) {
+	f, err := open(p)
 	if err != nil {
 		return "", err
 	}

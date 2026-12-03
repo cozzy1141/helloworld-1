@@ -369,7 +369,18 @@ type workspaceSyncClient interface {
 const workspaceManifestMaxFileBytes = 256 << 20
 
 func buildLocalWorkspaceManifest(localCwd string) (*archive.WorkspaceManifest, error) {
-	return archive.BuildWorkspaceManifest(localCwd, archive.Options{MaxFileSize: workspaceManifestMaxFileBytes})
+	stats := &archive.SkipStats{}
+	m, err := archive.BuildWorkspaceManifest(localCwd, archive.Options{
+		MaxFileSize: workspaceManifestMaxFileBytes,
+		SkipStats:   stats,
+		Logf: func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "[acp-remote] "+format+"\n", args...)
+		},
+	})
+	if stats.Any() {
+		fmt.Fprintf(os.Stderr, "[acp-remote] WORKSPACE-SYNC-SKIP local=%s skipped=%s\n", localCwd, stats)
+	}
+	return m, err
 }
 
 func shortHash(h string) string {
@@ -428,6 +439,9 @@ func workspaceNeedsSync(ctx context.Context, c workspaceSyncClient, localCwd, re
 // 且远端通常不需要（或应由各自工具重建）。
 // 与 internal/archive.SkipDirs 保持一致（.wrangler/.dev.vars/.secrets 是调查 A1 兜底）。
 func syncSkipDir(name string) bool {
+	if archive.SkipPattern(name) {
+		return true
+	}
 	switch name {
 	case ".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache",
 		".pytest_cache", ".next", "dist", "build", "target", ".cache", ".gradle",
@@ -457,11 +471,15 @@ func unsafeWorkspaceRoot(local string) bool {
 }
 
 // localDirSize 统计待推送目录大小（排除 syncSkipDir）。
+// 2026-12-03：不可读目录/非常规文件同样只跳过，不能因为 walk 的 EACCES
+// 在 tar 之前就把整次预同步 abort 掉。
 func localDirSize(root string) (int64, error) {
 	var total int64
+	var skipped int
 	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return err
+			skipped++
+			return nil
 		}
 		if info.IsDir() {
 			if path != root && syncSkipDir(info.Name()) {
@@ -469,11 +487,16 @@ func localDirSize(root string) (int64, error) {
 			}
 			return nil
 		}
-		if info.Mode().IsRegular() {
-			total += info.Size()
+		if !info.Mode().IsRegular() {
+			skipped++
+			return nil
 		}
+		total += info.Size()
 		return nil
 	})
+	if skipped > 0 {
+		fmt.Fprintf(os.Stderr, "[acp-remote] WORKSPACE-SYNC-SKIP local=%s walk-skipped=%d\n", root, skipped)
+	}
 	return total, err
 }
 

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -817,7 +818,16 @@ func (c *countingReader) Read(p []byte) (int, error) {
 func (c *Client) PushDir(ctx context.Context, localDir, remoteDir string) (int64, error) {
 	pr, pw := io.Pipe()
 	go func() {
-		pw.CloseWithError(archive.TarGz(pw, localDir, archive.Options{MaxFileSize: 256 << 20}))
+		stats := &archive.SkipStats{}
+		err := archive.TarGz(pw, localDir, archive.Options{
+			MaxFileSize: 256 << 20,
+			SkipStats:   stats,
+			Logf:        log.Printf,
+		})
+		if stats.Any() {
+			log.Printf("push: %s skipped %s", localDir, stats)
+		}
+		pw.CloseWithError(err)
 	}()
 	cr := &countingReader{r: pr}
 	err := c.PutTar(ctx, remoteDir, cr)
@@ -907,7 +917,16 @@ func (c *Client) PushDirStream(ctx context.Context, localDir, remoteDir string, 
 	defer spool.Close()
 
 	lw := &limitWriter{w: spool, max: maxBytes}
-	if err := archive.TarGz(lw, localDir, archive.Options{MaxFileSize: 256 << 20}); err != nil {
+	stats := &archive.SkipStats{}
+	err = archive.TarGz(lw, localDir, archive.Options{
+		MaxFileSize: 256 << 20,
+		SkipStats:   stats,
+		Logf:        log.Printf,
+	})
+	if stats.Any() {
+		log.Printf("push: %s skipped %s", localDir, stats)
+	}
+	if err != nil {
 		if errors.Is(err, errPushTooLarge) {
 			return lw.n, fmt.Errorf("目录压缩后超过上限 %d bytes（写到 %d bytes 时中止）", maxBytes, lw.n)
 		}

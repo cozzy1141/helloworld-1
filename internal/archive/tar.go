@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -27,6 +28,29 @@ var SkipDirs = map[string]struct{}{
 	".recover": {}, "probe-tmp": {}, ".tools": {}, ".offload-test": {}, ".lease-port": {},
 }
 
+// SkipNamePatterns 是按文件名模式跳过的条目（目录与文件都适用）。
+// systemd-private-* 是 systemd 的 0700 私有目录：对非 root 不可读，
+// 对工作区同步毫无意义；2026-12-03 事故就是 walk /tmp 时被它们打断。
+var SkipNamePatterns = []string{"systemd-private-*"}
+
+// SkipPattern 判断名字是否命中 SkipNamePatterns。
+func SkipPattern(name string) bool {
+	for _, pat := range SkipNamePatterns {
+		if ok, _ := path.Match(pat, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldSkipName 汇总固定排除名与模式排除名，供打包、清单、大小估算共用。
+func ShouldSkipName(name string) bool {
+	if _, ok := SkipDirs[name]; ok {
+		return true
+	}
+	return SkipPattern(name)
+}
+
 // maxExtractFileBytes 是单个解包文件的硬上限。tar 头里的 Size 是攻击者可控的，
 // 不能让它决定内存/磁盘占用。
 const maxExtractFileBytes = 512 << 20
@@ -42,6 +66,66 @@ var (
 // Options 控制打包行为。
 type Options struct {
 	MaxFileSize int64 // 单文件上限，0 表示不限制
+
+	// SkipStats 非 nil 时累计本次打包/清单构建跳过的条目数，供调用方计数日志。
+	SkipStats *SkipStats
+	// Logf 非 nil 时逐条记录被跳过的路径；nil 表示不打印（只计数）。
+	Logf func(format string, args ...any)
+
+	// openFile 仅测试注入不可读错误用；nil 时使用 os.Open。
+	openFile func(string) (*os.File, error)
+}
+
+// SkipStats 统计一次打包/清单构建中被跳过的条目。
+type SkipStats struct {
+	Unreadable int // 打不开/读不了的普通文件或目录（EACCES/EPERM 等）
+	NonRegular int // socket/fifo/device/软链等非常规文件
+	Pattern    int // systemd-private-* 等按名字模式跳过的条目
+}
+
+func (s *SkipStats) add(kind string) {
+	if s == nil {
+		return
+	}
+	switch kind {
+	case "unreadable":
+		s.Unreadable++
+	case "nonregular":
+		s.NonRegular++
+	case "pattern":
+		s.Pattern++
+	}
+}
+
+// Total 返回跳过条目总数。
+func (s SkipStats) Total() int { return s.Unreadable + s.NonRegular + s.Pattern }
+
+// Any 表示是否发生过跳过。
+func (s SkipStats) Any() bool { return s.Total() > 0 }
+
+func (s SkipStats) String() string {
+	return fmt.Sprintf("unreadable=%d nonregular=%d pattern=%d total=%d",
+		s.Unreadable, s.NonRegular, s.Pattern, s.Total())
+}
+
+func (o Options) open(p string) (*os.File, error) {
+	if o.openFile != nil {
+		return o.openFile(p)
+	}
+	return os.Open(p)
+}
+
+// skip 记录一个被跳过的条目：计数 + 可选逐条日志。打包/清单永远继续。
+func (o Options) skip(kind, p string, err error) {
+	o.SkipStats.add(kind)
+	if o.Logf == nil {
+		return
+	}
+	if err != nil {
+		o.Logf("archive: skip %s (%s): %v", p, kind, err)
+		return
+	}
+	o.Logf("archive: skip %s (%s)", p, kind)
 }
 
 // TarGz 把 dir 打包写入 w。
@@ -83,6 +167,9 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 	gi := LoadGitignore(dir)
 	return filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
+			// 2026-12-03：/tmp/systemd-private-* 的 0700 目录会让 Walk
+			// 在这里拿到 EACCES。跳过这一条并继续，绝不 abort 整个 push。
+			opt.skip("unreadable", p, err)
 			return nil
 		}
 		rel, err := filepath.Rel(dir, p)
@@ -90,6 +177,13 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 			return nil
 		}
 		if _, skip := SkipDirs[info.Name()]; skip {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if SkipPattern(info.Name()) {
+			opt.skip("pattern", p, nil)
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -105,6 +199,7 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 		}
 		// 软链/设备一律不打包：可能指向宿主敏感路径。
 		if info.Mode()&os.ModeSymlink != 0 {
+			opt.skip("nonregular", p, nil)
 			return nil
 		}
 		if info.IsDir() {
@@ -116,16 +211,17 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 			})
 		}
 		if !info.Mode().IsRegular() {
+			opt.skip("nonregular", p, nil)
 			return nil
 		}
 		if opt.MaxFileSize > 0 && info.Size() > opt.MaxFileSize {
 			return nil
 		}
-		f, err := os.Open(p)
+		f, err := opt.open(p)
 		if err != nil {
-			if ue := unreadablePerm(p, err); ue != nil {
-				return ue
-			}
+			// 打不开的文件（EACCES/EPERM/EIO…）只跳过这一条并计数；
+			// 旧实现把权限错误升级成 UnreadableFileError，直接 abort 整个 push。
+			opt.skip("unreadable", p, err)
 			return nil
 		}
 		// 不 defer：一次同步可能有上万个文件，defer 会把 fd 攒到 Walk 结束。
