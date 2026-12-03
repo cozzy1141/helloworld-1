@@ -81,9 +81,10 @@ KAGGLE_MAX_TIMEOUT_S = 12 * 3600
 
 DEFAULT_ACCOUNTS_FILE = HARNESS_DIR / "kaggle-accounts.json"
 DEFAULT_BOOTSTRAP = HARNESS_DIR.parent / "kaggle" / "bootstrap.py"
-DEFAULT_CLAIM_URL = "http://127.0.0.1:8790/v1/executor/claim"
+DEFAULT_CLAIM_URL = "https://colab.uglycat.cc/v1/executor/claim"
 DEFAULT_CLAIM_BACKEND = "kaggle"
-DEFAULT_CLAIM_TTL_S = 600
+DEFAULT_CLAIM_TTL_S = 1800
+NONCE_DATASET_PREFIX = "bridge-nonce-"
 DEFAULT_LEASE_FILE = "~/.config/bridge/kaggle-lease.json"
 STATE_FILENAME = "kaggle-lease-state.json"
 BUDGET_FILENAME = "kaggle-lease-budget.json"
@@ -178,7 +179,7 @@ class KaggleLeaseConfig:
     claim_url: str = DEFAULT_CLAIM_URL
     claim_backend: str = DEFAULT_CLAIM_BACKEND
     claim_ttl_s: int = DEFAULT_CLAIM_TTL_S
-    nonce_channel: str = "env"
+    nonce_channel: str = "dataset"
     nonce_secret_name: str = "BRIDGE_CLAIM_NONCE"
     state_file: str = DEFAULT_LEASE_FILE
     state_dir: str = ""
@@ -451,19 +452,35 @@ def public_row(rec: dict[str, Any]) -> dict[str, Any]:
 # —— nonce 通道 / 签发 ——
 
 
+@dataclass
+class NonceDataset:
+    """临时 nonce dataset 的本地目录与 Kaggle 引用。"""
+
+    path: Path
+    ref: str
+    slug: str
+
+
 class KernelNonceChannel:
     """nonce → kernel 的交付通道。
 
-    env 模式：nonce 只进 push 子进程环境（``BRIDGE_CLAIM_NONCE``）；
-    secrets 模式：kernel-metadata 只写 secret **名字**，明文仍走 push 环境。
-    两条路都不把明文写进 kernel 代码 / metadata / dataset。
+    dataset 模式把 nonce 放进私有 ``bridge-claim.json`` dataset，供 Kaggle
+    kernel 的 ``/kaggle/input`` 读取。env/secrets 仅保留兼容；push 进程环境
+    不会继承到 kernel，secrets 也只有名字没有值注入路径，因此均不可达 kernel。
     """
 
-    def __init__(self, mode: str = "env", secret_name: str = "BRIDGE_CLAIM_NONCE"):
-        self.mode = "secrets" if str(mode).lower() == "secrets" else "env"
+    def __init__(self, mode: str = "dataset", secret_name: str = "BRIDGE_CLAIM_NONCE"):
+        mode = str(mode).lower()
+        self.mode = mode if mode in ("dataset", "env", "secrets") else "dataset"
         self.secret_name = secret_name
 
+    @property
+    def uses_dataset(self) -> bool:
+        return self.mode == "dataset"
+
     def push_env(self, nonce: str, claim_url: str, backend: str) -> dict[str, str]:
+        if self.uses_dataset:
+            return {}
         env = {
             "BRIDGE_CLAIM_URL": claim_url,
             "BRIDGE_CLAIM_NONCE": nonce,
@@ -475,6 +492,54 @@ class KernelNonceChannel:
         if self.mode == "secrets":
             return {"secrets": [self.secret_name]}
         return {}
+
+    def dataset_slug(self, slot: int) -> str:
+        return f"{NONCE_DATASET_PREFIX}{int(slot)}"
+
+    def build_dataset(
+        self,
+        root: str | Path,
+        *,
+        owner: str,
+        slot: int,
+        claim_url: str,
+        claim_backend: str,
+        lease_id: str,
+        nonce: str,
+    ) -> NonceDataset:
+        path = Path(root) / self.dataset_slug(slot)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "bridge-claim.json").write_text(
+            json.dumps(
+                {
+                    "claim_url": claim_url,
+                    "claim_backend": claim_backend,
+                    "lease_id": lease_id,
+                    "nonce": nonce,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        (path / "dataset-metadata.json").write_text(
+            json.dumps(
+                {
+                    "title": self.dataset_slug(slot),
+                    "id": f"{owner}/{self.dataset_slug(slot)}",
+                    "licenses": [{"name": "CC0-1.0"}],
+                    "is_private": True,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        return NonceDataset(
+            path=path,
+            ref=f"{owner}/{self.dataset_slug(slot)}",
+            slug=self.dataset_slug(slot),
+        )
 
 
 class LocalClaimIssuer:
@@ -497,7 +562,12 @@ class KernelSpec:
     slug: str
     owner: str
 
-    def metadata(self, cfg: KaggleLeaseConfig, channel: KernelNonceChannel) -> dict[str, Any]:
+    def metadata(
+        self,
+        cfg: KaggleLeaseConfig,
+        channel: KernelNonceChannel,
+        dataset_sources: Iterable[str] | None = None,
+    ) -> dict[str, Any]:
         meta: dict[str, Any] = {
             "id": self.ref,
             "title": self.slug,
@@ -508,7 +578,7 @@ class KernelSpec:
             "enable_gpu": bool(cfg.enable_gpu),
             "enable_internet": True,
             "timeout": min(int(cfg.session_max_s), KAGGLE_MAX_TIMEOUT_S),
-            "dataset_sources": list(cfg.dataset_sources),
+            "dataset_sources": list(cfg.dataset_sources) + list(dataset_sources or []),
         }
         meta.update(channel.metadata_extras())
         return meta
@@ -522,7 +592,12 @@ class KernelBuilder:
         self.root = Path(root).expanduser() if root else None
 
     def build(
-        self, account: KaggleAccount, slug: str, cfg: KaggleLeaseConfig, channel: KernelNonceChannel
+        self,
+        account: KaggleAccount,
+        slug: str,
+        cfg: KaggleLeaseConfig,
+        channel: KernelNonceChannel,
+        dataset_sources: Iterable[str] | None = None,
     ) -> KernelSpec:
         if not self.bootstrap_path.is_file():
             raise FileNotFoundError(f"bootstrap 不存在：{self.bootstrap_path}")
@@ -540,7 +615,7 @@ class KernelBuilder:
         )
         # 只写 metadata；nonce 明文绝不在此出现（env/secrets 通道交付）。
         (workdir / "kernel-metadata.json").write_text(
-            json.dumps(spec.metadata(cfg, channel), ensure_ascii=False, indent=2) + "\n"
+            json.dumps(spec.metadata(cfg, channel, dataset_sources), ensure_ascii=False, indent=2) + "\n"
         )
         return spec
 
@@ -612,6 +687,24 @@ class CliKaggleApi:
     def list_kernels(self, owner: str, env: dict[str, str]) -> str:
         return self._run(["kernels", "list", "--user", owner], env, timeout=120)
 
+    def datasets_create(self, dataset: NonceDataset, env: dict[str, str]) -> None:
+        self._run(["datasets", "create", "-p", str(dataset.path)], env)
+
+    def datasets_version(self, dataset: NonceDataset, env: dict[str, str]) -> None:
+        self._run(
+            ["datasets", "version", "-p", str(dataset.path), "-m", "refresh nonce claim"],
+            env,
+        )
+
+    def datasets_upsert(self, dataset: NonceDataset, env: dict[str, str]) -> None:
+        try:
+            self.datasets_create(dataset, env)
+        except Exception:
+            self.datasets_version(dataset, env)
+
+    def datasets_delete(self, ref: str, env: dict[str, str]) -> None:
+        self._run(["datasets", "delete", "-d", ref, "-y"], env, timeout=120)
+
 
 # —— 控制器 ——
 
@@ -675,12 +768,32 @@ class KaggleLeaseController:
             return None
         slug = kernel_slug(account.slug, slot, now)
         nonce = ""
+        nonce_dataset: NonceDataset | None = None
+        dataset_root: Path | None = None
         try:
             if not account.token_file:
                 raise ValueError(f"账号 {account.slug} 未配置 token_file")
             nonce = self.claimer.issue(self.cfg.claim_backend, self.cfg.claim_ttl_s)
-            spec = self.builder.build(account, slug, self.cfg, self.channel)
-            env = self._env(account, nonce)
+            lease_id = f"{account.owner}/{slug}"
+            if self.channel.uses_dataset:
+                dataset_root = Path(tempfile.mkdtemp(prefix="kaggle-nonce-"))
+                nonce_dataset = self.channel.build_dataset(
+                    dataset_root,
+                    owner=account.owner,
+                    slot=slot,
+                    claim_url=self.cfg.claim_url,
+                    claim_backend=self.cfg.claim_backend,
+                    lease_id=lease_id,
+                    nonce=nonce,
+                )
+                env = self._env(account)
+                self.api.datasets_upsert(nonce_dataset, env)
+                spec = self.builder.build(
+                    account, slug, self.cfg, self.channel, [nonce_dataset.ref]
+                )
+            else:
+                spec = self.builder.build(account, slug, self.cfg, self.channel)
+                env = self._env(account, nonce)
             self.api.push(spec, env)
             if self.builder.root is None:
                 shutil.rmtree(spec.workdir, ignore_errors=True)
@@ -689,6 +802,8 @@ class KaggleLeaseController:
             _log(f"push_failed account={account.slug} err={type(exc).__name__}")
             return None
         finally:
+            if dataset_root is not None:
+                shutil.rmtree(dataset_root, ignore_errors=True)
             nonce = ""  # 尽早丢掉明文引用（Python 不保证擦除，但不再持有）
         rec = {
             "id": spec.ref,
@@ -718,6 +833,8 @@ class KaggleLeaseController:
             "successor_needed": False,
             "successor_attempts": 0,
             "predecessor": (predecessor or {}).get("id") or "",
+            "nonce_dataset": nonce_dataset.ref if nonce_dataset is not None else "",
+            "nonce_dataset_deleted_at": 0,
         }
         self.store.upsert(rec)
         _log(f"started account={account.slug} backend={rec['backend']} ref={rec['ref']}")
@@ -944,7 +1061,7 @@ def build_controller(
     state_dir: str = "",
     lease_file: str = "",
     claim_url: str = "",
-    nonce_channel: str = "env",
+    nonce_channel: str = "dataset",
     api: Any = None,
     now: Callable[[], float] = time.time,
 ) -> KaggleLeaseController:
@@ -983,7 +1100,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--state-dir", default="", help="状态目录（默认 COLAB_LAB_STATE）")
     p.add_argument("--lease-file", default="", help="发布的租约文件路径")
     p.add_argument("--claim-url", default="", help="控制面 claim 端点 URL")
-    p.add_argument("--nonce-channel", choices=("env", "secrets"), default="env")
+    p.add_argument("--nonce-channel", choices=("dataset", "env", "secrets"), default="dataset")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="打印租约/预算快照（不含任何秘密）")
     sub.add_parser("tick", help="执行一次 reconcile")
