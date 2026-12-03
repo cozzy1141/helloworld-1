@@ -651,6 +651,7 @@ func leaseCandidate(b client.Backend, h client.Health, l sched.ColabLease) sched
 		RuntimeID:      l.ID,
 		LeaseStatus:    l.Status,
 		LeaseExpiresAt: l.ExpiresAt,
+		LeaseStarted:   l.Started,
 		Accelerator:    l.Accelerator,
 	}
 }

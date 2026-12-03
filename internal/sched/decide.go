@@ -169,7 +169,12 @@ type Candidate struct {
 	RuntimeID      string
 	LeaseStatus    string
 	LeaseExpiresAt int64
-	Accelerator    string
+	// LeaseStarted 是租约 bootstrap 完成（READY）的 unix 秒；0=未知（旧文件/
+	// 健康自报）。poolScore 用它区分“已稳定运行 ≥900s 的租约”和“刚建好
+	// 还没接过会话的租约”：后者很可能 300s 就被 Google 回收，派发过去只会
+	// 白跑一次 bootstrap（P0-5 打分反转）。
+	LeaseStarted int64
+	Accelerator  string
 	// Draining 是租约文件里的排空标志（热轮转）：该租约不再接新会话，
 	// 但已有会话的接续不受影响。由 buildSchedCandidates 从租约文件打上；
 	// 准入本身仍以 ColabAdmission 读 lease 文件为准，这里只做展示/排障。

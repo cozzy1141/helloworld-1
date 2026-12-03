@@ -476,7 +476,49 @@ func poolBestReason(reason string, n int, score float64) string {
 // 那样在途预留就完全不参与决策，一批同时到达的派发会全落负载最低的那台
 // （L5R3 的 DIST {"colab-e":5}）。这里把在途数乘进分母，保底让「刚被占的
 // 租约」分数下降，burst 因此能摊开。
+// leasePreferredAgeS：Colab 租约“已证明稳定”的年龄门槛（秒）。
+// 与 colab-lab 侧 SHORT_LIVED_S / sync_min_age_s 同口径：Google 约 300s
+// 回收空闲 runtime，<900s 的租约仍处在高回收风险窗口。
+const leasePreferredAgeS = 900
+
+// leasePreference 是 P0-5 的打分修正系数：把「已跑稳的租约」排在
+// 「刚建好还没接过会话的租约」前面，避免调度器把新任务派给随时会被
+// 回收的空闲新租约、触发又一轮 bootstrap/churn。
+//
+//   - 已有会话（Sessions>0）：×1.05 —— 在用的租约证明 serve 正常；
+//   - 年龄 ≥900s：×1.15 —— 已度过 Google 的高回收风险窗口；
+//   - 年龄 <900s 且没有会话：×0.8 —— 空闲新租约降权；
+//   - 年龄未知（LeaseStarted=0，旧租约文件/健康自报）：不调整（×1.0），
+//     不能让缺字段把老租约误判成“新租约”。
+//
+// 该系数只影响候选排序，准入阈值（colabPoolPolicy）完全不变。
+func leasePreference(c Candidate, now int64) float64 {
+	kind := c.Kind
+	if kind == "" {
+		kind = c.RuntimeKind
+	}
+	if kind != LeaseKindColab {
+		return 1.0
+	}
+	w := 1.0
+	if c.Sessions > 0 {
+		w *= 1.05
+	}
+	if c.LeaseStarted > 0 && now > 0 {
+		if now-c.LeaseStarted >= leasePreferredAgeS {
+			w *= 1.15
+		} else if c.Sessions == 0 {
+			w *= 0.8
+		}
+	}
+	return w
+}
+
 func poolScore(c Candidate, inflight int) float64 {
+	return poolScoreAt(c, inflight, time.Now().Unix())
+}
+
+func poolScoreAt(c Candidate, inflight int, now int64) float64 {
 	var free int64 = -1
 	if c.MaxSessions > 0 {
 		free = int64(c.MaxSessions) - c.Sessions - int64(inflight)
@@ -487,10 +529,13 @@ func poolScore(c Candidate, inflight int) float64 {
 	if c.CPU > 0 {
 		loadPerCPU = c.Load1 / float64(c.CPU)
 	}
+	var score float64
 	if free < 0 {
 		// 无容量信号：仍把在途数乘进分母，让 burst 里后到的派发避开刚被
 		// 占的租约（否则预留对打分完全不起作用）。
-		return 1.0 / ((1.0 + loadPerCPU) * (1.0 + float64(inflight)))
+		score = 1.0 / ((1.0 + loadPerCPU) * (1.0 + float64(inflight)))
+	} else {
+		score = float64(free) / (1.0 + loadPerCPU)
 	}
-	return float64(free) / (1.0 + loadPerCPU)
+	return score * leasePreference(c, now)
 }
