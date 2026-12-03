@@ -26,7 +26,7 @@
 | merge-base | `095b674` |
 | slice 侧提交数 | 5 |
 | main 侧提交数 | 11（含 c87a458 之后的 2 个 verify 提交） |
-| 预演后头 | `e12b12c`（rebase `ea814af` + 本报告提交） |
+| 预演后头 | rebase 结果 `ea814af`；再追加本报告提交（最终头=远端分支头，见 §9） |
 
 rebase 后 5 个提交（全部 clean，无 pick 失败）：
 
@@ -114,6 +114,6 @@ A tests/run_oa_history_wiring_20261203.sh
 
 ## 9. 产物与状态
 
-- 预演分支远端头：`e12b12c`（已推送，实测 ls-remote 核对）。
+- 预演分支远端头：本报告提交即分支头（SHA 自引用故不内嵌）；实测 `git ls-remote` 回执与 §2 的 rebase 结果 `ea814af` 为父提交。
 - main 未改动：远端 `main` 仍为 `dbe61f9`（由 B4 串行推进，与本任务无关）。
 - 本报告路径：`reports/oa-history-mergeprep-20261203.md`。
