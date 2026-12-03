@@ -27,7 +27,7 @@
 
 ## 当前状态
 
-段1（复现定位 + 修复）完成，段2（全量/race 验证）待跑。
+段0 骨架 / 段1 复现定位+修复 / 段2 全量对比+race 验证 全部完成，分支已推送（未合 main、未部署、未本地打包）。
 
 ## 根因（已用日志钉死）
 
@@ -84,3 +84,57 @@ $ go test ./internal/relay/... ./cmd/bridge/...
 ok  github.com/stickland1101/bridge/internal/relay  0.609s
 ok  github.com/stickland1101/bridge/cmd/bridge     24.944s
 ```
+
+## 段2 读数（全量 + race）
+
+同环境、同命令（`go test ./...`，Go 1.27.4，`/work/relayfix-toolchain/go`）：
+
+| 侧 | 命令 | 结果 |
+| --- | --- | --- |
+| 修复侧（本分支 HEAD） | `go test ./...` | rc=0，**47 ok**，失败集 0 行 |
+| 基线（main 74fbe58，`git worktree add /tmp/bridge-baseline 74fbe58`） | `go test ./...` | rc=0，**47 ok**，失败集 0 行 |
+
+失败集对比（`grep -E '^FAIL|--- FAIL'` 排序后 diff）：
+
+```
+wc -l   /tmp/fails-fix.txt = 0   /tmp/fails-base.txt = 0
+diff /tmp/fails-fix.txt /tmp/fails-base.txt → rc=0（空 diff，diff=0）
+```
+
+race：
+
+```
+$ go test -race ./internal/relay/...
+--- FAIL: TestRelayDisconnectLogsLiveStreams (3.02s)
+    relay_test.go:889: 集群断开日志不全：REPLACED=1 DISCONNECT=1 STREAM-DROP=0
+FAIL	github.com/stickland1101/bridge/internal/relay	4.281s
+```
+
+定性：**-race 下既有抖动，与本刀无关**。同一条命令在基线 main 74fbe58 上得到完全相同的失败：
+
+```
+$ (cd /tmp/bridge-baseline && go test -race ./internal/relay/...)
+--- FAIL: TestRelayDisconnectLogsLiveStreams (3.02s)
+FAIL	github.com/stickland1101/bridge/internal/relay	5.333s
+```
+
+两侧日志均 **0 处 `DATA RACE`**（`grep -c 'DATA RACE'` 为 0），失败原因是该用例 3s 截止时间在 race 插桩减速下
+拿不到 `RELAY-STREAM-DROP=2`（时序敏感），非数据竞争。跳过该用例后修复侧全绿：
+
+```
+$ go test -race -skip 'TestRelayDisconnectLogsLiveStreams' ./internal/relay/...
+ok  	github.com/stickland1101/bridge/internal/relay	2.628s   (rc=0)
+```
+
+本刀改动仅限 `test/relay_groups_regress.sh` 与报告，未触碰 `internal/relay` 任何生产代码，不影响该用例行为。
+
+## 远程自证（ls-remote）
+
+```
+$ git ls-remote https://github.com/stickland1101/bridge.git refs/heads/fix/relay-groups-registration-20261203
+09b5898fa6a75a8546b16202774ad46d46f086ef	refs/heads/fix/relay-groups-registration-20261203
+```
+
+分支头：`09b5898`；base main：`74fbe58`。未合入 main、未部署、未本地打包。
+
+RELAY-GROUPS-FIX-DONE
