@@ -80,8 +80,14 @@ export function pyodideWorkerMain(): void {
   scope.onmessage = (event: { data?: unknown }): void => {
     const data = (event?.data ?? {}) as WorkerMessage;
     if (data.type === "boot") {
-      const indexURL = String(data.indexURL ?? "");
-      const moduleURL = String(data.moduleURL || `${indexURL}pyodide.mjs`);
+      // A Blob Worker's base URL is `blob:...`, so a root-relative specifier
+      // ("/proxy/pyodide/...") cannot be resolved by `import()`. Resolve against
+      // the worker's origin; leave absolute URLs (http:, data:) untouched.
+      const origin = String((self as unknown as { location?: { origin?: string } }).location?.origin ?? "");
+      const absolute = (value: string): string =>
+        value && origin && !/^[a-z][a-z0-9+.-]*:/i.test(value) ? `${origin}${value}` : value;
+      const indexURL = absolute(String(data.indexURL ?? ""));
+      const moduleURL = data.moduleURL ? String(data.moduleURL) : absolute(`${String(data.indexURL ?? "")}pyodide.mjs`);
       void (async () => {
         try {
           const mod = (await import(/* @vite-ignore */ moduleURL)) as {

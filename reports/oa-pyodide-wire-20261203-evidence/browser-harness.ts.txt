@@ -1,0 +1,122 @@
+/**
+ * Browser evidence harness for the Pyodide tool-surface lane (2026-12-03).
+ *
+ * Temporary file: compiled to ESM and served from a scratch site directory; it
+ * is NOT committed and not referenced by public/index.html. It drives the real
+ * `PyodideWorkerBackend` inside real Chromium against the real `/proxy/pyodide`
+ * supply chain and the real `ASSET_CSP`, then publishes JSON on window.
+ */
+import { createPyodideWorkerBackend, createPyodideWorkerFactory } from "../src/execution/pyodide-worker.ts";
+import { createToolLoop } from "../src/agent/toolLoop.ts";
+
+interface Row {
+  id: string;
+  ok: boolean;
+  detail: Record<string, unknown>;
+}
+
+const INDEX = "/proxy/pyodide/v314.0.7/full/";
+const rows: Row[] = [];
+
+function record(id: string, ok: boolean, detail: Record<string, unknown>): void {
+  rows.push({ id, ok, detail });
+}
+
+async function main(): Promise<void> {
+  const started = Date.now();
+  const backend = createPyodideWorkerBackend({
+    factory: createPyodideWorkerFactory(),
+    indexURL: INDEX,
+    defaultTimeoutMs: 60_000,
+  });
+
+  // S1 boot via the same-origin proxy under the live ASSET_CSP.
+  try {
+    await backend.boot();
+    record("S1_boot", backend.ready, { ready: backend.ready, ms: Date.now() - started });
+  } catch (error) {
+    record("S1_boot", false, { error: String((error as Error)?.message ?? error) });
+    (window as unknown as { __OA_HARNESS: unknown }).__OA_HARNESS = { rows, fatal: true };
+    return;
+  }
+
+  // S2 print(1+1) → 2 through the backend.
+  const s2 = await backend.run("print(1+1)");
+  record("S2_print_1_plus_1", s2.exitCode === 0 && /(^|\n)2(\n|$)/.test(s2.stdout), {
+    exitCode: s2.exitCode,
+    stdout: s2.stdout,
+    stderr: s2.stderr,
+  });
+
+  // S3 agent tool surface: a python tool call routed through ToolLoop.
+  const loop = createToolLoop({ backends: { pyodide: backend } });
+  const tool = await loop.execute({ name: "python", arguments: { code: "print(sum(range(5)), 'tool-face')" } });
+  record("S3_tool_loop_python", tool.isError !== true && /10 tool-face/.test(tool.content[0].text), {
+    isError: Boolean(tool.isError),
+    text: tool.content[0].text,
+    backend: tool.details?.backend,
+    exitCode: tool.details?.exitCode,
+  });
+
+  // S4 error回传: real Python traceback must come back visible + isError.
+  const s4 = await backend.run("raise ValueError('oa-boom')");
+  record("S4_python_error", s4.exitCode === 1 && /Traceback \(most recent call last\)/.test(s4.stderr) && /ValueError: oa-boom/.test(s4.stderr), {
+    exitCode: s4.exitCode,
+    stderrHead: s4.stderr.slice(0, 400),
+  });
+
+  // S5 包加载失败可见: an unknown module must surface ModuleNotFoundError, not silence.
+  const s5 = await backend.run("import oa_no_such_pkg_20261203\nprint('unreachable')");
+  record("S5_package_missing_visible", s5.exitCode === 1 && /ModuleNotFoundError/.test(s5.stderr), {
+    exitCode: s5.exitCode,
+    stderrHead: s5.stderr.slice(0, 400),
+  });
+
+  // S6 超时可见 + 硬杀: CPU-bound loop must be terminated, not hang the page.
+  const t0 = Date.now();
+  const s6 = await backend.run("print('start', flush=True)\nwhile True:\n    pass", { timeoutMs: 1500 });
+  const elapsed = Date.now() - t0;
+  record("S6_timeout_hard_kill", s6.timedOut === true && s6.exitCode === null && /ETIMEOUT/.test(s6.stderr) && elapsed < 15_000, {
+    timedOut: s6.timedOut,
+    exitCode: s6.exitCode,
+    cancelled: s6.cancelled,
+    elapsedMs: elapsed,
+    stdout: s6.stdout,
+    stderrHead: s6.stderr.slice(0, 300),
+    readyAfterKill: backend.ready,
+  });
+
+  // S7 恢复: the killed worker must be re-created on the next call.
+  await backend.boot();
+  const s7 = await backend.run("print('recovered')");
+  record("S7_recovery_after_kill", backend.ready && s7.exitCode === 0 && /recovered/.test(s7.stdout), {
+    ready: backend.ready,
+    exitCode: s7.exitCode,
+    stdout: s7.stdout,
+  });
+
+  // The live CSP is a response header (not a meta tag); read it from a same-origin fetch.
+  const csp = await fetch("/harness.html", { cache: "no-store" })
+    .then((response) => response.headers.get("content-security-policy") ?? "")
+    .catch(() => "");
+  record("S8_csp_worker_src", /worker-src blob:/.test(csp), {
+    cspHasWorkerSrc: /worker-src blob:/.test(csp),
+    cspHasWasmUnsafeEval: /'wasm-unsafe-eval'/.test(csp),
+    csp: csp.slice(0, 400),
+  });
+
+  (window as unknown as { __OA_HARNESS: unknown }).__OA_HARNESS = {
+    rows,
+    ua: navigator.userAgent,
+    indexURL: INDEX,
+    totalMs: Date.now() - started,
+    allOk: rows.every((row) => row.ok),
+  };
+}
+
+main().catch((error: unknown) => {
+  (window as unknown as { __OA_HARNESS: unknown }).__OA_HARNESS = {
+    rows,
+    fatal: String((error as Error)?.stack ?? error),
+  };
+});
