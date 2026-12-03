@@ -248,6 +248,19 @@ class ObservationAdapterTests(unittest.TestCase):
         self.assertTrue(all(not o.event for o in obs))
         self.assertAlmostEqual(obs[0].duration_s, 1200.0)
 
+    def test_failed_status_is_not_a_lifetime_observation(self):
+        row = {
+            "account": "a",
+            "duration_s": 90.0,
+            "status": "failed",
+            "event": True,
+        }
+        self.assertIsNone(hz.observation_from_row(row))
+
+    def test_executor_events_skip_init_failure_reason(self):
+        rows = [{"account": "a", "uptime_s": 90.0, "reason": "startup_failed"}]
+        self.assertEqual(hz.observations_from_executor_events(rows), [])
+
     def test_executor_events_skip_planned_disconnect(self):
         rows = [
             {"account": "a", "uptime_s": 300.0, "reason": "normal_rotation"},

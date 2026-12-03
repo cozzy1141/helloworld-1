@@ -38,8 +38,11 @@ N_SEGMENTS: int = len(SEGMENT_ENDS)
 COVARIATES: tuple[str, ...] = ("idle", "load", "n_sessions", "starts24")
 
 #: 事件状态：lost 是事件，stopped 是删失（与 rotation/executor_lease 一致）。
-EVENT_STATUSES = frozenset({"lost", "failed"})
+#: failed 是 Initialize/bring-up 失败，属于“启动失败”而不是“租约死亡”，
+#: 单独建模（见 hazard_replay 的 init_fail_rate），不进寿命风险集。
+EVENT_STATUSES = frozenset({"lost"})
 CENSOR_STATUSES = frozenset({"stopped"})
+IGNORED_STATUSES = frozenset({"failed"})
 
 
 def segment_index(age_s: float) -> int:
@@ -94,6 +97,9 @@ def observation_from_row(row: dict[str, Any]) -> LeaseObservation | None:
         if _finite(start) and _finite(end):
             duration = float(end) - float(start)
     if not _finite(duration) or float(duration) <= 0.0:
+        return None
+    if status in IGNORED_STATUSES:
+        # 启动失败没有“租约寿命”，混进 0-2m 段会把早死危害抬虚高。
         return None
     if status in EVENT_STATUSES:
         event = True
@@ -842,7 +848,7 @@ def observations_from_executor_events(
         if not isinstance(row, dict):
             continue
         reason = str(row.get("reason") or "")
-        if _planned_disconnect(reason):
+        if _planned_disconnect(reason) or _init_failure_reason(reason):
             continue
         uptime = row.get("uptime_s")
         if not _finite(uptime) or float(uptime) <= 0:
@@ -943,6 +949,14 @@ def split_windows(
         elif at >= prior_start:
             prior.append(row)
     return main, prior
+
+
+def _init_failure_reason(reason: str) -> bool:
+    text = reason.lower()
+    return any(
+        token in text
+        for token in ("init", "bringup", "bring-up", "bootstrap", "startup")
+    )
 
 
 def _planned_disconnect(reason: str) -> bool:
