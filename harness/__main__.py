@@ -27,6 +27,7 @@ TOOLS: dict[str, str] = {
     "vault-backup": "vault_backup",
     "proxy": "colab_proxy",
     "kaggle-lease": "kaggle_lease",
+    "modelscope-lease": "modelscope_lease",
 }
 
 

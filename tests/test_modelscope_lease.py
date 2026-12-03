@@ -1,0 +1,876 @@
+#!/usr/bin/env python3
+"""魔搭租约控制器（``harness/modelscope_lease.py``）的离线测试。
+
+全部 mock：不触网、不调用真实魔搭 API、**不读任何 staging token 值**
+（token 加载器一律注入假串，用来断言它不会出现在任何落盘/日志面）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import sys
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO / "harness") not in sys.path:
+    sys.path.insert(0, str(REPO / "harness"))
+
+import modelscope_lease as ml  # noqa: E402
+
+CONFIG = REPO / "harness" / "modelscope-accounts.json"
+TOKEN_SENTINEL = "ms-TOKEN-SENTINEL-do-not-leak"
+NONCE_SENTINEL = "NONCE-PLAINTEXT-SENTINEL"
+
+
+class FakeClaimer:
+    """假签发器：可预测的 nonce 明文，便于断言「不出现在任何持久面」。"""
+
+    def __init__(self, prefix: str = ""):
+        self.prefix = prefix or NONCE_SENTINEL
+        self.issued: list[str] = []
+
+    def issue(self, backend: str = "modelscope", ttl: int = 600) -> str:
+        nonce = f"{self.prefix}-{len(self.issued) + 1}"
+        self.issued.append(nonce)
+        return nonce
+
+
+class FakeStudioApi:
+    """内存版平台 API：记录调用序，secrets/variables 值只留在内存。"""
+
+    def __init__(self, status: str = "running", host: str = ""):
+        self.status_value = status
+        self.host = host
+        self.calls: list[tuple[str, str]] = []
+        self.secret_values: dict[str, dict[str, str]] = {}
+        self.variable_values: dict[str, dict[str, str]] = {}
+        self.created: set[str] = set()
+        self.failures: dict[str, Exception] = {}
+        self.created_count = 0
+
+    # —— 记录 ——
+    def _record(self, op: str, space) -> None:
+        self.calls.append((op, space.name))
+        if op in self.failures:
+            raise self.failures[op]
+
+    def ops(self) -> list[str]:
+        return [op for op, _ in self.calls]
+
+    def count(self, op: str) -> int:
+        return self.ops().count(op)
+
+    # —— 平台操作 ——
+    def create(self, space, cfg) -> bool:
+        self._record("create", space)
+        self.created_count += 1
+        fresh = space.name not in self.created
+        self.created.add(space.name)
+        return fresh
+
+    def deploy(self, space) -> None:
+        self._record("deploy", space)
+        self.status_value = "deploying"
+
+    def stop(self, space) -> None:
+        self._record("stop", space)
+        self.status_value = "stopped"
+
+    def status(self, space):
+        self._record("status", space)
+        return ml.StudioInfo(
+            status=self.status_value, host=self.host, app_port=7860, raw={}
+        )
+
+    def put_secret(self, space, key: str, value: str) -> None:
+        self._record("put_secret", space)
+        self.secret_values.setdefault(space.name, {})[key] = value
+
+    def put_variable(self, space, key: str, value: str) -> None:
+        self._record("put_variable", space)
+        self.variable_values.setdefault(space.name, {})[key] = value
+
+    def secrets(self, space) -> list[str]:
+        self._record("secrets", space)
+        return sorted(self.secret_values.get(space.name, {}))
+
+    def log_tail(self, space, kind: str = "run", lines: int = 200) -> str:
+        self._record("log_tail", space)
+        return ""
+
+
+class FakePusher:
+    """假 git 推送：只记录目标 URL 与「是否带了凭据」，绝不留明文。"""
+
+    def __init__(self):
+        self.pushes: list[tuple[str, bool]] = []
+
+    def push(self, spec, token: str) -> None:
+        self.pushes.append((spec.git_url, bool(token)))
+
+
+class ControllerTestBase(unittest.TestCase):
+    max_deploys_per_day = 20
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="ms-lease-test-")
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.lease_file = self.base / "modelscope-lease.json"
+        self.sites_path = self.base / "sites.json"
+        doc = json.loads(CONFIG.read_text())
+        # 把 token 路径指到本地假文件：加载器是注入的，这里只是让路径存在。
+        self.token_file = self.base / "token-staging"
+        self.token_file.write_text(TOKEN_SENTINEL)
+        self.sites_path.write_text(json.dumps(doc))
+        self.table = ml.load_sites(self.sites_path)
+        self.cfg = ml.MsLeaseConfig(
+            sites_file=str(self.sites_path),
+            state_dir=str(self.state_dir),
+            state_file=str(self.lease_file),
+            nonce_channel="secrets",
+        )
+        self.api = FakeStudioApi()
+        self.store = ml.LeaseStore(self.state_dir / ml.STATE_FILENAME)
+        self.budget = ml.DeployBudget(
+            self.state_dir / ml.BUDGET_FILENAME, self.max_deploys_per_day
+        )
+        self.claimer = FakeClaimer()
+        self.channel = ml.StudioNonceChannel("secrets")
+        self.builder = ml.SpaceBuilder(root=self.base / "spaces")
+        self.pusher = FakePusher()
+        self.clock = [1_700_000_000.0]
+        self.ctrl = ml.ModelscopeLeaseController(
+            self.cfg,
+            self.table,
+            api_factory=lambda account, site: self.api,
+            store=self.store,
+            budget=self.budget,
+            claimer=self.claimer,
+            channel=self.channel,
+            builder=self.builder,
+            pusher=self.pusher,
+            token_loader=lambda path: TOKEN_SENTINEL,
+            now=lambda: self.clock[0],
+        )
+
+    # —— 工具 ——
+    @property
+    def stickland(self) -> ml.MsAccount:
+        return self.table.account("stickland")
+
+    @property
+    def cozzy(self) -> ml.MsAccount:
+        return self.table.account("cozzy1146")
+
+    def advance(self, seconds: float) -> None:
+        self.clock[0] += float(seconds)
+
+    def start_first(self, slug: str = "stickland", slot: int = 0):
+        rec = self.ctrl.start_lease(slug, now=self.clock[0], slot=slot)
+        self.assertIsNotNone(rec, "起租失败")
+        return rec
+
+    def space_for(self, account: ml.MsAccount, slot: int = 0) -> str:
+        return f"{account.account_owner}/{ml.space_name(account.slug, slot)}"
+
+    def workdir_for(self, account: ml.MsAccount, slot: int = 0) -> Path:
+        return self.base / "spaces" / ml.space_name(account.slug, slot)
+
+    def read_all_space_files(self, account: ml.MsAccount, slot: int = 0) -> str:
+        workdir = self.workdir_for(account, slot)
+        chunks = []
+        for path in sorted(workdir.rglob("*")):
+            if path.is_file():
+                chunks.append(path.read_text(errors="replace"))
+        return "\n".join(chunks)
+
+
+# —— 1. 双站配置 ——
+
+
+class DualSiteConfigTest(ControllerTestBase):
+    def test_two_sites_differ_in_urls_hardware_and_token_path(self):
+        self.assertEqual(set(self.table.sites), {"cn", "ai"})
+        cn, ai = self.table.site("cn"), self.table.site("ai")
+        self.assertEqual(cn.api_base, "https://modelscope.cn/openapi/v1")
+        self.assertEqual(ai.api_base, "https://www.modelscope.ai/openapi/v1")
+        self.assertNotEqual(cn.api_base, ai.api_base)
+        self.assertEqual(cn.studio_git_base, "https://modelscope.cn/studios")
+        self.assertEqual(ai.studio_git_base, "https://www.modelscope.ai/studios")
+        self.assertEqual((cn.app_domain, ai.app_domain), ("ms.show", "ms.fun"))
+        self.assertEqual(cn.hardware, "platform/2v-cpu-8g-mem")
+        self.assertEqual(ai.hardware, "platform/2v-cpu-16g-mem")
+        self.assertNotEqual(cn.token_file, ai.token_file)
+        self.assertEqual((cn.app_port, ai.app_port), (7860, 7860))
+
+    def test_accounts_map_to_sites_and_backend_names(self):
+        self.assertEqual(self.stickland.site, "cn")
+        self.assertEqual(self.cozzy.site, "ai")
+        self.assertTrue(self.stickland.enabled)
+        self.assertTrue(self.cozzy.enabled)
+        self.assertEqual(ml.backend_name(self.stickland), "modelscope-cn-stickland")
+        self.assertEqual(ml.backend_name(self.cozzy), "modelscope-ai-cozzy1146")
+        self.assertEqual(
+            ml.backend_name(self.stickland, 1), "modelscope-cn-stickland-2"
+        )
+
+    def test_site_url_builders(self):
+        cn, ai = self.table.site("cn"), self.table.site("ai")
+        self.assertEqual(
+            cn.api("studios", "stickland", "bridge-ms-stickland", "deploy"),
+            "https://modelscope.cn/openapi/v1/studios/stickland/bridge-ms-stickland/deploy",
+        )
+        self.assertEqual(
+            ai.api("studios"),
+            "https://www.modelscope.ai/openapi/v1/studios",
+        )
+        self.assertEqual(
+            cn.git_url("stickland", "bridge-ms-stickland"),
+            "https://modelscope.cn/studios/stickland/bridge-ms-stickland.git",
+        )
+        self.assertEqual(
+            ai.git_url("cozzy1146", "bridge-ms-cozzy1146"),
+            "https://www.modelscope.ai/studios/cozzy1146/bridge-ms-cozzy1146.git",
+        )
+        self.assertEqual(
+            cn.app_url("stickland", "bridge-ms-stickland"),
+            "https://stickland-bridge-ms-stickland.ms.show",
+        )
+        self.assertEqual(
+            ai.app_url("cozzy1146", "Bridge_MS"),
+            "https://cozzy1146-bridge-ms.ms.fun",
+        )
+
+    def test_load_sites_never_reads_token_values(self):
+        with mock.patch.object(ml, "load_token", side_effect=AssertionError("不该读 token")):
+            table = ml.load_sites(self.sites_path)
+        blob = json.dumps(
+            {
+                "sites": {name: site.__dict__ for name, site in table.sites.items()},
+                "accounts": [acct.__dict__ for acct in table.accounts],
+            },
+            ensure_ascii=False,
+        )
+        self.assertNotIn(TOKEN_SENTINEL, blob)
+        self.assertNotIn(TOKEN_SENTINEL, repr(table))
+
+    def test_account_with_unknown_site_is_dropped(self):
+        doc = json.loads(self.sites_path.read_text())
+        doc["accounts"].append({"slug": "ghost", "site": "nowhere"})
+        self.sites_path.write_text(json.dumps(doc))
+        table = ml.load_sites(self.sites_path)
+        self.assertIsNone(table.account("ghost"))
+
+
+# —— 2. API 适配层（URL / 401 脱敏 / 响应解析） ——
+
+
+class HttpStudioApiTest(ControllerTestBase):
+    def make_api(self, site_name: str = "cn"):
+        seen: list[dict] = []
+
+        def transport(method, url, headers, body):
+            seen.append(
+                {
+                    "method": method,
+                    "url": url,
+                    "headers": dict(headers),
+                    "body": json.loads(body) if body else None,
+                }
+            )
+            if url.endswith("/status-401"):
+                return 401, json.dumps(
+                    {"code": "InvalidAuthentication", "message": "bad token"}
+                )
+            return 200, json.dumps({"status": "Running"})
+
+        api = ml.HttpStudioApi(self.table.site(site_name), TOKEN_SENTINEL, transport=transport)
+        return api, seen
+
+    def test_cn_endpoints_and_headers(self):
+        api, seen = self.make_api("cn")
+        space = ml.SpaceRef("stickland", "bridge-ms-stickland")
+        api.create(space, self.cfg)
+        api.deploy(space)
+        api.stop(space)
+        api.status(space)
+        api.put_secret(space, "BRIDGE_CLAIM_NONCE", "x")
+        api.put_variable(space, "BRIDGE_CLAIM_BACKEND", "modelscope")
+        urls = [row["url"] for row in seen]
+        self.assertEqual(urls[0], "https://modelscope.cn/openapi/v1/studios")
+        self.assertEqual(
+            urls[1],
+            "https://modelscope.cn/openapi/v1/studios/stickland/bridge-ms-stickland/deploy",
+        )
+        self.assertTrue(urls[2].endswith("/stop"))
+        self.assertTrue(urls[3].endswith("/studios/stickland/bridge-ms-stickland"))
+        self.assertTrue(urls[4].endswith("/secrets"))
+        self.assertTrue(urls[5].endswith("/variables"))
+        created = seen[0]
+        self.assertEqual(created["method"], "POST")
+        self.assertEqual(created["body"]["sdk_type"], "docker")
+        self.assertEqual(created["body"]["sdk_version"], "")
+        self.assertEqual(created["body"]["hardware"], "platform/2v-cpu-8g-mem")
+        for row in seen:
+            self.assertEqual(row["headers"]["Authorization"], f"Bearer {TOKEN_SENTINEL}")
+
+    def test_ai_endpoints_use_intl_host_and_hardware(self):
+        api, seen = self.make_api("ai")
+        space = ml.SpaceRef("cozzy1146", "bridge-ms-cozzy1146")
+        api.create(space, self.cfg)
+        self.assertTrue(seen[0]["url"].startswith("https://www.modelscope.ai/openapi/v1/"))
+        self.assertEqual(seen[0]["body"]["hardware"], "platform/2v-cpu-16g-mem")
+
+    def test_error_message_never_contains_token(self):
+        api = ml.HttpStudioApi(
+            self.table.site("cn"),
+            TOKEN_SENTINEL,
+            transport=lambda *a: (401, json.dumps({"code": "InvalidAuthentication"})),
+        )
+        with self.assertRaises(ml.StudioApiError) as ctx:
+            api.status(ml.SpaceRef("stickland", "x"))
+        self.assertEqual(ctx.exception.code, "InvalidAuthentication")
+        self.assertNotIn(TOKEN_SENTINEL, str(ctx.exception))
+
+    def test_parse_status_envelope_and_runtime(self):
+        info = ml.parse_studio_info({"data": {"status": "Sleeping", "app_port": 7860}})
+        self.assertEqual(info.status, "sleeping")
+        self.assertEqual(info.app_port, 7860)
+        info = ml.parse_studio_info({"status": "Running", "runtime": {"status": "Building"}})
+        self.assertEqual(info.status, "running")
+        info = ml.parse_studio_info({"runtime": {"status": "Deploying", "host": "https://x.ms.fun"}})
+        self.assertEqual(info.status, "deploying")
+        self.assertEqual(info.host, "https://x.ms.fun")
+
+
+class StatusNormalizeTest(unittest.TestCase):
+    def test_eight_platform_states(self):
+        for raw in (
+            "Running",
+            "Stopped",
+            "Initialized",
+            "Sleeping",
+            "Building",
+            "Deploying",
+            "DeployFailed",
+            "BuildFailed",
+        ):
+            with self.subTest(raw=raw):
+                self.assertIn(ml.normalize_status(raw), ml.PLATFORM_STATUSES)
+        self.assertEqual(ml.normalize_status("Running"), "running")
+        self.assertEqual(ml.normalize_status("DeployFailed"), "deployfailed")
+        self.assertEqual(ml.normalize_status(""), "unknown")
+        self.assertEqual(ml.normalize_status("something-else"), "unknown")
+
+# —— 3. 起租 / 状态机 / 租约文件 ——
+
+
+class StartAndLeaseFileTest(ControllerTestBase):
+    def test_start_calls_platform_in_order_and_records_starting(self):
+        rec = self.start_first()
+        self.assertEqual(rec["status"], ml.LEASE_STARTING)
+        self.assertEqual(rec["backend"], "modelscope-cn-stickland")
+        self.assertEqual(rec["generation"], 1)
+        self.assertEqual(rec["id"], "stickland/bridge-ms-stickland#g1")
+        self.assertEqual(
+            [op for op in self.api.ops() if op != "status"],
+            ["create", "put_secret", "put_secret", "put_secret", "deploy"],
+        )
+        self.assertEqual(len(self.pusher.pushes), 1)
+        self.assertEqual(
+            self.pusher.pushes[0][0],
+            "https://modelscope.cn/studios/stickland/bridge-ms-stickland.git",
+        )
+        self.assertTrue(self.pusher.pushes[0][1], "push 应携带凭据但不明文留痕")
+
+    def test_running_promotes_to_active_with_12h_ceiling(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        rec = self.store.all()[0]
+        self.assertEqual(rec["status"], ml.LEASE_ACTIVE)
+        self.assertEqual(rec["started"], int(self.clock[0]))
+        self.assertEqual(rec["expires_at"], int(self.clock[0] + ml.SESSION_MAX_S))
+        self.assertEqual(rec["drain_at"], int(self.clock[0] + ml.DRAIN_AT_S))
+
+    def test_published_lease_matches_colab_schema(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        doc = json.loads(self.lease_file.read_text())
+        self.assertEqual(doc["version"], 1)
+        self.assertIsInstance(doc["updated"], int)
+        self.assertEqual(len(doc["leases"]), 1)
+        row = doc["leases"][0]
+        for key in (
+            "backend",
+            "account",
+            "id",
+            "status",
+            "accelerator",
+            "degraded",
+            "role",
+            "draining",
+            "draining_since",
+            "expires_at",
+            "started",
+            "updated",
+            "probe_failures",
+            "last_probe_at",
+            "last_error",
+            "lost_reason",
+            "endpoint",
+        ):
+            self.assertIn(key, row)
+        self.assertEqual(row["backend"], "modelscope-cn-stickland")
+        self.assertEqual(row["account"], "stickland")
+        self.assertEqual(row["kind"], "modelscope")
+        self.assertEqual(row["site"], "cn")
+        self.assertEqual(row["status"], ml.LEASE_ACTIVE)
+        self.assertEqual(row["role"], "active")
+        self.assertIs(row["draining"], False)
+        self.assertIsInstance(row["expires_at"], int, "bridge 按 int64 解析 expires_at")
+        self.assertIsInstance(row["started"], int)
+        self.assertGreater(row["expires_at"], int(self.clock[0]))
+        self.assertEqual(row["generation"], 1)
+        self.assertEqual(row["space"], "stickland/bridge-ms-stickland")
+        self.assertEqual(row["endpoint"], "https://stickland-bridge-ms-stickland.ms.show")
+        self.assertEqual(stat.S_IMODE(os.stat(self.lease_file).st_mode), 0o600)
+
+    def test_ai_site_lease_uses_intl_backend_and_domain(self):
+        self.start_first("cozzy1146")
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        row = json.loads(self.lease_file.read_text())["leases"][0]
+        self.assertEqual(row["site"], "ai")
+        self.assertEqual(row["backend"], "modelscope-ai-cozzy1146")
+        self.assertEqual(row["endpoint"], "https://cozzy1146-bridge-ms-cozzy1146.ms.fun")
+        self.assertTrue(
+            self.pusher.pushes[0][0].startswith("https://www.modelscope.ai/studios/")
+        )
+
+    def test_register_timeout_kills_and_starts_successor(self):
+        self.start_first()
+        self.api.status_value = "building"
+        self.advance(self.cfg.register_timeout_s + 1)
+        self.api.status_value = "building"
+        self.ctrl.reconcile()
+        records = {rec["id"]: rec for rec in self.store.all()}
+        first = records["stickland/bridge-ms-stickland#g1"]
+        self.assertEqual(first["status"], ml.LEASE_LOST)
+        self.assertEqual(first["lost_reason"], "register_timeout")
+        self.assertEqual(self.api.count("stop"), 1)
+        successor = [r for r in self.store.all() if r["generation"] == 2]
+        self.assertEqual(len(successor), 1)
+        self.assertEqual(
+            successor[0]["predecessor"], "stickland/bridge-ms-stickland#g1"
+        )
+        self.assertEqual(successor[0]["status"], ml.LEASE_STARTING)
+        self.assertEqual(first["successor_id"], successor[0]["id"])
+
+
+class StatusProbeTest(ControllerTestBase):
+    def test_two_failures_mark_degraded_then_death(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        self.api.failures["status"] = RuntimeError("boom")
+        self.ctrl.reconcile()
+        rec = self.store.all()[0]
+        self.assertEqual(rec["probe_failures"], 1)
+        self.assertFalse(rec["degraded"])
+        self.ctrl.reconcile()
+        rec = self.store.all()[0]
+        self.assertTrue(rec["degraded"])
+        self.assertEqual(rec["status"], ml.LEASE_ACTIVE, "探活失败不能立刻判死")
+        for _ in range(self.cfg.max_probe_failures):
+            self.ctrl.reconcile()
+        reasons = {r["id"]: r["lost_reason"] for r in self.store.all()}
+        self.assertEqual(
+            reasons["stickland/bridge-ms-stickland#g1"], "status_probe_failed"
+        )
+
+
+# —— 4. secrets 注入（硬约束：明文不出现在任何持久面） ——
+
+
+class SecretsInjectionTest(ControllerTestBase):
+    def test_nonce_goes_through_studio_secrets_only(self):
+        rec = self.start_first()
+        space = self.space_for(self.stickland)
+        values = self.api.secret_values[space]
+        self.assertEqual(values["BRIDGE_CLAIM_NONCE"], self.claimer.issued[0])
+        self.assertEqual(values["BRIDGE_CLAIM_BACKEND"], "modelscope")
+        self.assertEqual(values["BRIDGE_CLAIM_URL"], self.cfg.claim_url)
+        self.assertEqual(self.api.variable_values, {}, "默认走 secrets，不走明文变量")
+        self.assertIn("put_secret", self.api.ops())
+
+    def test_nonce_plaintext_never_reaches_space_files_or_state(self):
+        rec = self.start_first()
+        nonce = self.claimer.issued[0]
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        # 空间文件（Dockerfile/app.py/git 目录）
+        files = self.read_all_space_files(self.stickland)
+        self.assertIn("Dockerfile", "".join(
+            p.name for p in self.workdir_for(self.stickland).iterdir()
+        ))
+        self.assertNotIn(nonce, files)
+        self.assertNotIn(TOKEN_SENTINEL, files)
+        self.assertIn("7860", files)
+        self.assertIn("/health", files)
+        # 状态文件 / 租约文件 / 快照 / 记录 repr
+        state_files = [self.state_dir / ml.STATE_FILENAME, self.lease_file]
+        blob = "\n".join(p.read_text() for p in state_files if p.exists())
+        self.assertNotIn(nonce, blob)
+        self.assertNotIn(TOKEN_SENTINEL, blob)
+        snapshot = json.dumps(self.ctrl.snapshot(), ensure_ascii=False)
+        self.assertNotIn(nonce, snapshot)
+        self.assertNotIn(TOKEN_SENTINEL, snapshot)
+        self.assertNotIn(nonce, str(self.store.all()))
+        # 只有 secrets 通道里有明文
+        self.assertEqual(
+            self.api.secret_values[self.space_for(self.stickland)]["BRIDGE_CLAIM_NONCE"],
+            nonce,
+        )
+
+    def test_variables_mode_also_keeps_files_clean(self):
+        self.channel = ml.StudioNonceChannel("variables")
+        self.ctrl.channel = self.channel
+        self.start_first()
+        nonce = self.claimer.issued[0]
+        values = self.api.variable_values[self.space_for(self.stickland)]
+        self.assertEqual(values["BRIDGE_CLAIM_NONCE"], nonce)
+        self.assertNotIn(nonce, self.read_all_space_files(self.stickland))
+
+    def test_generated_app_reads_secrets_channel_at_runtime(self):
+        self.start_first()
+        app = (self.workdir_for(self.stickland) / "app.py").read_text()
+        self.assertIn("BRIDGE_CLAIM_NONCE", app, "容器侧从环境/secrets 读取，不写死")
+        self.assertIn("def claim_config", app)
+        self.assertIn('env.pop("BRIDGE_CLAIM_NONCE"', app)
+        self.assertIn('env["BRIDGE_TOKEN"] = cfg["relay_token"]', app)
+        compile(app, "app.py", "exec")
+
+
+# —— 5. Sleeping 重建 ——
+
+
+class SleepingWakeTest(ControllerTestBase):
+    def test_sleeping_triggers_deploy_rebuild_with_fresh_nonce(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        first_nonce = self.claimer.issued[0]
+        self.api.calls.clear()
+        self.api.status_value = "sleeping"
+        self.ctrl.reconcile()
+        rec = self.store.all()[0]
+        self.assertEqual(rec["status"], ml.LEASE_STARTING, "Sleeping = 销毁，回 starting")
+        self.assertEqual(rec["wake_attempts"], 1)
+        self.assertEqual(rec["sleeping_at"], int(self.clock[0]))
+        self.assertEqual(rec["wake_reason"], "sleeping")
+        self.assertEqual(rec["last_platform_status"], "deploying", "唤醒即在重建")
+        self.assertEqual(self.api.count("deploy"), 1)
+        self.assertEqual(self.api.count("stop"), 0, "唤醒不走 stop（省一次配额与时间）")
+        second_nonce = self.claimer.issued[1]
+        self.assertNotEqual(first_nonce, second_nonce)
+        self.assertEqual(
+            self.api.secret_values[self.space_for(self.stickland)]["BRIDGE_CLAIM_NONCE"],
+            second_nonce,
+            "重建必须换一枚新 nonce（旧实例已消费）",
+        )
+        self.assertEqual(rec["nonce_issued_at"], int(self.clock[0]))
+        self.assertNotIn(second_nonce, self.lease_file.read_text())
+
+    def test_wake_exhaustion_retires_and_starts_successor(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        for _ in range(self.cfg.max_wake_attempts + 1):
+            self.api.status_value = "sleeping"
+            self.ctrl.reconcile()
+        records = {rec["id"]: rec for rec in self.store.all()}
+        first = records["stickland/bridge-ms-stickland#g1"]
+        self.assertEqual(first["status"], ml.LEASE_LOST)
+        self.assertEqual(first["lost_reason"], "wake_exhausted")
+        self.assertEqual(self.api.count("stop"), 1)
+        self.assertIn("stickland/bridge-ms-stickland#g2", records)
+
+    def test_wake_deploy_failure_retires(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        self.api.status_value = "sleeping"
+        self.api.failures["deploy"] = RuntimeError("quota")
+        self.ctrl.reconcile()
+        first = self.store.all()[0]
+        self.assertEqual(first["status"], ml.LEASE_LOST)
+        self.assertEqual(first["lost_reason"], "wake_failed")
+
+
+# —— 6. 接班 / 排空 / 预算 ——
+
+
+class TakeoverTest(ControllerTestBase):
+    def test_platform_failure_stops_then_redeploys_same_space(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        self.api.calls.clear()
+        self.api.status_value = "deployfailed"
+        self.ctrl.reconcile()
+        records = {rec["id"]: rec for rec in self.store.all()}
+        first = records["stickland/bridge-ms-stickland#g1"]
+        self.assertEqual(first["status"], ml.LEASE_LOST)
+        self.assertEqual(first["lost_reason"], "platform_deployfailed")
+        self.assertEqual(self.api.ops()[:2], ["status", "stop"])
+        self.assertIn("stickland/bridge-ms-stickland#g2", records)
+        second = records["stickland/bridge-ms-stickland#g2"]
+        self.assertEqual(second["predecessor"], first["id"])
+        self.assertEqual(second["generation"], 2)
+        self.assertEqual(second["backend"], first["backend"])
+        self.assertEqual(second["repo"], first["repo"], "槽位复用（无删空间路由）")
+        self.assertEqual(second["status"], ml.LEASE_STARTING)
+        self.assertEqual(self.api.count("deploy"), 1)
+        self.assertEqual(self.claimer.issued[1],
+                         self.api.secret_values[self.space_for(self.stickland)]["BRIDGE_CLAIM_NONCE"])
+
+    def test_draining_at_11h_then_stop_after_grace(self):
+        self.cfg.drain_grace_s = 0
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        self.advance(ml.DRAIN_AT_S + 1)
+        self.ctrl.reconcile()
+        first = self.store.get("stickland/bridge-ms-stickland#g1")
+        self.assertEqual(first["status"], ml.LEASE_STOPPED)
+        self.assertEqual(first["lost_reason"], "drained")
+        self.assertFalse(first["draining"])
+
+    def test_12h_hard_ceiling_stops_lease(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        self.advance(ml.SESSION_MAX_S + 1)
+        self.ctrl.reconcile()
+        first = self.store.get("stickland/bridge-ms-stickland#g1")
+        self.assertEqual(first["status"], ml.LEASE_STOPPED)
+        self.assertEqual(first["lost_reason"], "session_max")
+
+    def test_budget_exhaustion_blocks_successor(self):
+        stingy = ml.SiteTable(
+            sites=self.table.sites,
+            accounts=[
+                ml.MsAccount(
+                    slug=acct.slug,
+                    site=acct.site,
+                    owner=acct.owner,
+                    enabled=acct.enabled,
+                    max_deploys_per_day=1,
+                    max_concurrent=acct.max_concurrent,
+                )
+                for acct in self.table.accounts
+                if acct.slug == "stickland"
+            ],
+        )
+        self.ctrl = ml.ModelscopeLeaseController(
+            self.cfg,
+            stingy,
+            api_factory=lambda account, site: self.api,
+            store=self.store,
+            budget=ml.DeployBudget(self.state_dir / ml.BUDGET_FILENAME, 1),
+            claimer=self.claimer,
+            channel=self.channel,
+            builder=self.builder,
+            pusher=self.pusher,
+            token_loader=lambda path: TOKEN_SENTINEL,
+            now=lambda: self.clock[0],
+        )
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        self.api.status_value = "stopped"
+        self.ctrl.reconcile()
+        records = self.store.all()
+        self.assertEqual(len(records), 1, "预算耗尽不能再起一代")
+        self.assertEqual(records[0]["lost_reason"], "platform_stopped")
+        self.assertTrue(records[0]["successor_needed"])
+        self.assertEqual(records[0]["successor_attempts"], 1)
+
+
+
+
+    def test_account_exhaustion_after_deploy_blocks_redeploy(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        # 把当天额度用尽（账户上限 20）：下一次 deploy（= 重建）应被拒绝
+        for _ in range(20):
+            self.budget.consume("stickland", self.clock[0], 20)
+        self.api.status_value = "sleeping"
+        self.ctrl.reconcile()
+        rec = self.store.get("stickland/bridge-ms-stickland#g1")
+        self.assertEqual(rec["lost_reason"], "budget_exhausted")
+        self.assertEqual(rec["status"], ml.LEASE_LOST)
+        # 唯一一次 deploy 来自接班到另一个账号（stickland 自己不再重建）
+        target = self.store.get("stickland/bridge-ms-stickland#g1")["successor_id"]
+        self.assertEqual(target, "cozzy1146/bridge-ms-cozzy1146#g2")
+        self.assertEqual(self.api.count("stop"), 1)
+
+
+class CrossAccountFailoverTest(ControllerTestBase):
+    def _controller_with_limits(self, limits: dict[str, int], accounts=None):
+        table = ml.SiteTable(
+            sites=self.table.sites,
+            accounts=accounts
+            if accounts is not None
+            else [
+                ml.MsAccount(
+                    slug=acct.slug,
+                    site=acct.site,
+                    owner=acct.owner,
+                    enabled=acct.enabled,
+                    max_deploys_per_day=limits.get(acct.slug, 20),
+                    max_concurrent=acct.max_concurrent,
+                )
+                for acct in self.table.accounts
+            ],
+        )
+        return table, ml.ModelscopeLeaseController(
+            self.cfg,
+            table,
+            api_factory=lambda account, site: self.api,
+            store=self.store,
+            budget=self.budget,
+            claimer=self.claimer,
+            channel=self.channel,
+            builder=self.builder,
+            pusher=self.pusher,
+            token_loader=lambda path: TOKEN_SENTINEL,
+            now=lambda: self.clock[0],
+        )
+
+    def test_exhausted_preferred_account_fails_over_to_other_site(self):
+        _table, self.ctrl = self._controller_with_limits({"stickland": 1, "cozzy1146": 5})
+        self.start_first("stickland")
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        self.api.status_value = "deployfailed"
+        self.ctrl.reconcile()
+        rows = {rec["id"]: rec for rec in self.store.all()}
+        self.assertEqual(len(rows), 2)
+        successor = rows["cozzy1146/bridge-ms-cozzy1146#g2"]
+        self.assertEqual(successor["account"], "cozzy1146")
+        self.assertEqual(successor["site"], "ai")
+        self.assertEqual(successor["backend"], "modelscope-ai-cozzy1146")
+        self.assertEqual(successor["predecessor"], "stickland/bridge-ms-stickland#g1")
+        self.assertEqual(
+            successor["endpoint"], "https://cozzy1146-bridge-ms-cozzy1146.ms.fun"
+        )
+        self.assertEqual(self.api.count("deploy"), 2)
+
+    def test_no_successor_when_every_account_is_disabled(self):
+        disabled = [
+            ml.MsAccount(slug=acct.slug, site=acct.site, enabled=False)
+            for acct in self.table.accounts
+        ]
+        _table, self.ctrl = self._controller_with_limits({}, accounts=disabled)
+        self.assertIsNone(self.ctrl.start_lease("stickland", now=self.clock[0]))
+        self.assertEqual(self.store.all(), [])
+        self.assertEqual(self.api.calls, [])
+
+
+# —— 7. CLI / 快照 ——
+
+# —— 7. CLI / 快照 ——
+
+
+class CliAndSnapshotTest(ControllerTestBase):
+    def test_status_snapshot_has_no_secrets(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        snap = self.ctrl.snapshot()
+        self.assertEqual(snap["secret_channel"], "secrets")
+        self.assertEqual(set(snap["sites"]), {"cn", "ai"})
+        self.assertEqual(len(snap["leases"]), 1)
+        blob = json.dumps(snap, ensure_ascii=False)
+        self.assertNotIn(self.claimer.issued[0], blob)
+        self.assertNotIn(TOKEN_SENTINEL, blob)
+
+    def test_cli_status_reads_store_without_network(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        argv = [
+            "--config",
+            str(self.sites_path),
+            "--state-dir",
+            str(self.state_dir),
+            "--lease-file",
+            str(self.lease_file),
+            "status",
+        ]
+        with mock.patch("sys.stdout") as out:
+            rc = ml.main(argv)
+        self.assertEqual(rc, 0)
+        printed = "".join(call.args[0] for call in out.write.call_args_list)
+        payload = json.loads(printed)
+        self.assertEqual(len(payload["leases"]), 1)
+        self.assertNotIn(TOKEN_SENTINEL, printed)
+
+    def test_manual_stop_does_not_start_successor(self):
+        self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        argv = [
+            "--config",
+            str(self.sites_path),
+            "--state-dir",
+            str(self.state_dir),
+            "--lease-file",
+            str(self.lease_file),
+            "stop",
+            "--id",
+            "stickland/bridge-ms-stickland#g1",
+        ]
+        self.assertEqual(ml.main(argv), 0)
+        rec = self.store.get("stickland/bridge-ms-stickland#g1")
+        self.assertEqual(rec["status"], ml.LEASE_STOPPED)
+        self.assertFalse(rec["successor_needed"])
+        row = json.loads(self.lease_file.read_text())["leases"][0]
+        self.assertEqual(row["status"], ml.LEASE_STOPPED)
+
+    def test_snapshot_excludes_unknown_site_accounts(self):
+        table = ml.SiteTable(
+            sites=self.table.sites,
+            accounts=[ml.MsAccount(slug="ghost", site="nowhere", owner="ghost")],
+        )
+        ctrl = ml.ModelscopeLeaseController(
+            self.cfg,
+            table,
+            api_factory=lambda account, site: self.api,
+            store=self.store,
+            budget=self.budget,
+            claimer=self.claimer,
+            channel=self.channel,
+            builder=self.builder,
+            pusher=self.pusher,
+            token_loader=lambda path: TOKEN_SENTINEL,
+            now=lambda: self.clock[0],
+        )
+        self.assertIsNone(ctrl.start_lease("ghost", now=self.clock[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

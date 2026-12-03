@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "note": "魔搭创空间站点 + 账号。token 只写 staging 路径，永不写值、永不打印；双站差异（base URL / git 端点 / 应用域名 / 免费档硬件）全部在这份配置里，代码不写死。",
+  "max_deploys_per_day": 20,
+  "sites": {
+    "cn": {
+      "api_base": "https://modelscope.cn/openapi/v1",
+      "studio_git_base": "https://modelscope.cn/studios",
+      "app_domain": "ms.show",
+      "hardware": "platform/2v-cpu-8g-mem",
+      "token_file": "~/.config/modelscope/token-staging",
+      "app_port": 7860,
+      "note": "国内站：P0 实测双 docker 空间 Running、出站全通、30 分钟不休眠；无 node 须自装"
+    },
+    "ai": {
+      "api_base": "https://www.modelscope.ai/openapi/v1",
+      "studio_git_base": "https://www.modelscope.ai/studios",
+      "app_domain": "ms.fun",
+      "hardware": "platform/2v-cpu-16g-mem",
+      "token_file": "~/.config/modelscope/token-staging-intl",
+      "app_port": 7860,
+      "note": "国际站：docker 空间已 Running，实名门未拦该号；git 域名只有 www.modelscope.ai（git.modelscope.ai 不解析）"
+    }
+  },
+  "accounts": [
+    {
+      "slug": "stickland",
+      "site": "cn",
+      "owner": "stickland",
+      "enabled": true,
+      "max_concurrent": 2,
+      "max_deploys_per_day": 20,
+      "note": "国内站：双 docker 空间 Running、30 分钟不休眠（2 核/8GB）"
+    },
+    {
+      "slug": "cozzy1146",
+      "site": "ai",
+      "owner": "cozzy1146",
+      "enabled": true,
+      "max_concurrent": 2,
+      "max_deploys_per_day": 20,
+      "note": "国际站：docker 空间 Running、实名门未拦（2 核/16GB）"
+    }
+  ]
+}
