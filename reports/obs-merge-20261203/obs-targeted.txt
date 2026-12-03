@@ -1,0 +1,22 @@
+TAP version 13
+# Subtest: OBS-1: a successful retry clears the failure banner within ≤1.8s
+ok 1 - OBS-1: a successful retry clears the failure banner within ≤1.8s
+  ---
+  duration_ms: 146.881099
+  type: 'test'
+  ...
+# Subtest: OBS-2: settings expose an independent retry control for a failed server
+ok 2 - OBS-2: settings expose an independent retry control for a failed server
+  ---
+  duration_ms: 9.130504
+  type: 'test'
+  ...
+1..2
+# tests 2
+# suites 0
+# pass 2
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 698.218156

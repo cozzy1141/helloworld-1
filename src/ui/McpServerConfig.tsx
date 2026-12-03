@@ -131,6 +131,23 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
                   >
                     {busyId === config.id ? "握手中…" : "连接测试"}
                   </button>
+                  {status.state === "failed" ? (
+                    <button
+                      type="button"
+                      data-testid="mcp-server-retry"
+                      disabled={busyId === config.id}
+                      style={styles.button}
+                      onClick={() => {
+                        setBusyId(config.id);
+                        // OBS-2: an independent retry control for a failed
+                        // server. A successful retry clears the failure banner
+                        // (registry.testConnection → clearFailures) promptly.
+                        void registry.testConnection(config.id).finally(() => setBusyId(null));
+                      }}
+                    >
+                      {busyId === config.id ? "重试中…" : "重试"}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     data-testid="mcp-server-edit"

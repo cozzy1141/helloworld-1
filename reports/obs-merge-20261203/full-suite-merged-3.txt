@@ -1,0 +1,3377 @@
+tests/fetch_lint.test.ts(7,51): error TS7016: Could not find a declaration file for module '../eslint-rules/no-direct-code-fetch.mjs'. '/work/oa-obs3-1eb1e570/repo/eslint-rules/no-direct-code-fetch.mjs' implicitly has an 'any' type.
+tests/global_search.test.ts(156,17): error TS7016: Could not find a declaration file for module 'jsdom'. '/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/api.js' implicitly has an 'any' type.
+  Try `npm i --save-dev @types/jsdom` if it exists or add a new declaration (.d.ts) file containing `declare module 'jsdom';`
+tests/global_search.test.ts(163,34): error TS7016: Could not find a declaration file for module 'jsdom'. '/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/api.js' implicitly has an 'any' type.
+  Try `npm i --save-dev @types/jsdom` if it exists or add a new declaration (.d.ts) file containing `declare module 'jsdom';`
+tests/oa_d1_log_fix_20261202.test.ts(180,7): error TS2322: Type '{ prepare(sql: string): { bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }' but required in type 'D1Prepared'.
+tests/oa_d1_log_fix_20261202.test.ts(187,7): error TS2322: Type '{ prepare(sql: string): { bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }' but required in type 'D1Prepared'.
+tests/oa_d1_log_fix_20261202.test.ts(209,24): error TS2322: Type '{ prepare(sql: string): { bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }' but required in type 'D1Prepared'.
+tests/oa_d1_log_fix_20261202.test.ts(242,7): error TS2322: Type '{ prepare(sql: string): { bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }' but required in type 'D1Prepared'.
+tests/oa_d1_log_fix_20261202.test.ts(258,14): error TS2322: Type '{ prepare(sql: string): { bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }' but required in type 'D1Prepared'.
+tests/oa_d1_log_fix_20261202.test.ts(279,7): error TS2322: Type '{ prepare(sql: string): { bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }' but required in type 'D1Prepared'.
+tests/oa_d1_log_fix_20261202.test.ts(305,14): error TS2322: Type '{ prepare(sql: string): { bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }' but required in type 'D1Prepared'.
+tests/oa_d1_log_fix_20261202.test.ts(322,11): error TS2322: Type '{ prepare(sql: string): { bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }' but required in type 'D1Prepared'.
+tests/oa_d1_log_fix_20261202.test.ts(346,16): error TS2322: Type '{ prepare(sql: string): { bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(...values: unknown[]): { run: () => Promise<{ success: boolean; }>; }; }' but required in type 'D1Prepared'.
+tests/oa_d1_log_fix_20261202.test.ts(388,9): error TS2322: Type '{ prepare(_sql: string): { bind(..._values: unknown[]): { run(): Promise<unknown>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(..._values: unknown[]): { run(): Promise<unknown>; }; }' but required in type 'D1Prepared'.
+tests/oa_d1_log_fix_20261202.test.ts(431,11): error TS2322: Type '{ prepare(_sql: string): { bind(..._values: unknown[]): { run(): Promise<unknown>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(..._values: unknown[]): { run(): Promise<unknown>; }; }' but required in type 'D1Prepared'.
+tests/oa_s3_wiring.test.tsx(78,3): error TS2416: Property 'getItem' in type 'SharedKv' is not assignable to the same property in base type 'AsyncSnapshotStorage'.
+  Type '(key: string) => string | null' is not assignable to type '(key: string) => Promise<string | null>'.
+    Type 'string | null' is not assignable to type 'Promise<string | null>'.
+      Type 'null' is not assignable to type 'Promise<string | null>'.
+tests/oa_s3_wiring.test.tsx(81,3): error TS2416: Property 'setItem' in type 'SharedKv' is not assignable to the same property in base type 'AsyncSnapshotStorage'.
+  Type '(key: string, value: string) => void' is not assignable to type '(key: string, value: string) => Promise<void>'.
+    Type 'void' is not assignable to type 'Promise<void>'.
+tests/oa_s3_wiring.test.tsx(84,3): error TS2416: Property 'removeItem' in type 'SharedKv' is not assignable to the same property in base type 'AsyncSnapshotStorage'.
+  Type '(key: string) => void' is not assignable to type '(key: string) => Promise<void>'.
+    Type 'void' is not assignable to type 'Promise<void>'.
+tests/providers_metering.test.ts(132,17): error TS2345: Argument of type '{ usageId: string; kind: "turn"; turnId: string; provider: string; model: string; attempt: number; usage: { cost: number; input: number; output: number; cacheRead: number; cacheWrite: number; }; costSource: "catalog"; }' is not assignable to parameter of type 'LedgerEntry'.
+  Property 'at' is missing in type '{ usageId: string; kind: "turn"; turnId: string; provider: string; model: string; attempt: number; usage: { cost: number; input: number; output: number; cacheRead: number; cacheWrite: number; }; costSource: "catalog"; }' but required in type 'LedgerEntry'.
+tests/providers_metering.test.ts(133,17): error TS2345: Argument of type '{ usage: { cost: number; input: number; output: number; cacheRead: number; cacheWrite: number; }; usageId: string; kind: "turn"; turnId: string; provider: string; model: string; attempt: number; costSource: "catalog"; }' is not assignable to parameter of type 'LedgerEntry'.
+  Property 'at' is missing in type '{ usage: { cost: number; input: number; output: number; cacheRead: number; cacheWrite: number; }; usageId: string; kind: "turn"; turnId: string; provider: string; model: string; attempt: number; costSource: "catalog"; }' but required in type 'LedgerEntry'.
+tests/vendor_models_dev.test.ts(7,31): error TS7016: Could not find a declaration file for module '../scripts/vendor-models-dev.mjs'. '/work/oa-obs3-1eb1e570/repo/scripts/vendor-models-dev.mjs' implicitly has an 'any' type.
+tests/worker_proxy.test.ts(147,48): error TS2322: Type '{ prepare(sql: string): { bind(...values: unknown[]): { run(): Promise<void>; }; }; }' is not assignable to type 'D1DatabaseLike'.
+  The types returned by 'prepare(...)' are incompatible between these types.
+    Property 'run' is missing in type '{ bind(...values: unknown[]): { run(): Promise<void>; }; }' but required in type 'D1Prepared'.
+warning: tsc reported issues (exit 2); see above. Project gates live in tsconfig(.app).json.
+TAP version 13
+# Subtest: steering queued during tool execution is injected before the next assistant turn
+ok 1 - steering queued during tool execution is injected before the next assistant turn
+  ---
+  duration_ms: 5938.165311
+  type: 'test'
+  ...
+# Subtest: abort returns idle in under two seconds
+ok 2 - abort returns idle in under two seconds
+  ---
+  duration_ms: 43.434318
+  type: 'test'
+  ...
+# Subtest: two queued follow-ups run in order after the agent would stop
+ok 3 - two queued follow-ups run in order after the agent would stop
+  ---
+  duration_ms: 18.253001
+  type: 'test'
+  ...
+# Subtest: queue modes default to one-at-a-time and support all
+ok 4 - queue modes default to one-at-a-time and support all
+  ---
+  duration_ms: 2.021767
+  type: 'test'
+  ...
+# Subtest: scripted long-session replay compacts, rebuilds, and answers from the summary
+ok 5 - scripted long-session replay compacts, rebuilds, and answers from the summary
+  ---
+  duration_ms: 6670.476803
+  type: 'test'
+  ...
+# Subtest: compaction.enabled=false keeps the raw transcript and warns
+ok 6 - compaction.enabled=false keeps the raw transcript and warns
+  ---
+  duration_ms: 45.092688
+  type: 'test'
+  ...
+# Subtest: matchPathPattern handles ** and * with path awareness
+ok 7 - matchPathPattern handles ** and * with path awareness
+  ---
+  duration_ms: 6.081935
+  type: 'test'
+  ...
+# Subtest: ask mode keeps a request pending until resolved
+ok 8 - ask mode keeps a request pending until resolved
+  ---
+  duration_ms: 4.35123
+  type: 'test'
+  ...
+# Subtest: auto mode allowlists matching targets without asking
+ok 9 - auto mode allowlists matching targets without asking
+  ---
+  duration_ms: 0.710504
+  type: 'test'
+  ...
+# Subtest: acceptance \#2 — a shell tool does not run until approved
+ok 10 - acceptance \#2 — a shell tool does not run until approved
+  ---
+  duration_ms: 41.405904
+  type: 'test'
+  ...
+# Subtest: rejecting a tool yields an error result and never runs it
+ok 11 - rejecting a tool yields an error result and never runs it
+  ---
+  duration_ms: 13.315475
+  type: 'test'
+  ...
+# Subtest: auto mode lets allowlisted writes through the wrapped tool immediately
+ok 12 - auto mode lets allowlisted writes through the wrapped tool immediately
+  ---
+  duration_ms: 0.841863
+  type: 'test'
+  ...
+# Subtest: beforeToolCall hook blocks on reject and passes on approve
+ok 13 - beforeToolCall hook blocks on reject and passes on approve
+  ---
+  duration_ms: 9.517392
+  type: 'test'
+  ...
+# Subtest: inferApprovalTarget classifies shell vs write
+ok 14 - inferApprovalTarget classifies shell vs write
+  ---
+  duration_ms: 1.513737
+  type: 'test'
+  ...
+# Subtest: Approval panel renders pending requests with approve/reject controls
+ok 15 - Approval panel renders pending requests with approve/reject controls
+  ---
+  duration_ms: 59.387595
+  type: 'test'
+  ...
+# Subtest: cut walk never starts the kept window with a tool result
+ok 16 - cut walk never starts the kept window with a tool result
+  ---
+  duration_ms: 22023.696845
+  type: 'test'
+  ...
+# Subtest: session-entry cut points exclude tool results
+ok 17 - session-entry cut points exclude tool results
+  ---
+  duration_ms: 9195.633726
+  type: 'test'
+  ...
+# Subtest: split user-message span produces two summaries merged
+ok 18 - split user-message span produces two summaries merged
+  ---
+  duration_ms: 11892.134945
+  type: 'test'
+  ...
+# Subtest: summary prompt carries Pi sections including Critical Context
+ok 19 - summary prompt carries Pi sections including Critical Context
+  ---
+  duration_ms: 5.198151
+  type: 'test'
+  ...
+# Subtest: serialization truncates tool results and omits thinking
+ok 20 - serialization truncates tool results and omits thinking
+  ---
+  duration_ms: 8.090042
+  type: 'test'
+  ...
+# Subtest: file operations render read/modified tags
+ok 21 - file operations render read/modified tags
+  ---
+  duration_ms: 6.981747
+  type: 'test'
+  ...
+# Subtest: rebuild projects system + summary + kept tail only
+ok 22 - rebuild projects system + summary + kept tail only
+  ---
+  duration_ms: 27.395884
+  type: 'test'
+  ...
+# Subtest: Composer renders queued chips, steering toggle, and abort while running
+ok 23 - Composer renders queued chips, steering toggle, and abort while running
+  ---
+  duration_ms: 123.062523
+  type: 'test'
+  ...
+# Subtest: Composer renders a plain send composer when idle
+ok 24 - Composer renders a plain send composer when idle
+  ---
+  duration_ms: 2.351258
+  type: 'test'
+  ...
+# Subtest: IndexedDB persistence degrades to a no-op without indexedDB
+ok 25 - IndexedDB persistence degrades to a no-op without indexedDB
+  ---
+  duration_ms: 7.876995
+  type: 'test'
+  ...
+# Subtest: Composer presets resolve to real registry models and only overwrite provider/model
+ok 26 - Composer presets resolve to real registry models and only overwrite provider/model
+  ---
+  duration_ms: 28.918503
+  type: 'test'
+  ...
+# Subtest: switching the Composer menu changes the upstream model field and keeps x-opencode-session; Auto restores default
+ok 27 - switching the Composer menu changes the upstream model field and keeps x-opencode-session; Auto restores default
+  ---
+  duration_ms: 5912.829694
+  type: 'test'
+  ...
+# Subtest: splitLines drops the trailing newline and handles empty text
+ok 28 - splitLines drops the trailing newline and handles empty text
+  ---
+  duration_ms: 4.56308
+  type: 'test'
+  ...
+# Subtest: computeFileDiff produces a +/- hunk with line numbers
+ok 29 - computeFileDiff produces a +/- hunk with line numbers
+  ---
+  duration_ms: 1.696876
+  type: 'test'
+  ...
+# Subtest: computeDiffs + summarizeDiffs cover all three files
+ok 30 - computeDiffs + summarizeDiffs cover all three files
+  ---
+  duration_ms: 1.105139
+  type: 'test'
+  ...
+# Subtest: acceptance \#1 — rejecting one of three files applies the other two
+ok 31 - acceptance \#1 — rejecting one of three files applies the other two
+  ---
+  duration_ms: 0.451455
+  type: 'test'
+  ...
+# Subtest: formatUnifiedDiff emits git-style headers and hunk markers
+ok 32 - formatUnifiedDiff emits git-style headers and hunk markers
+  ---
+  duration_ms: 3.148514
+  type: 'test'
+  ...
+# Subtest: DiffPreview renders all three files and accepts-by-default
+ok 33 - DiffPreview renders all three files and accepts-by-default
+  ---
+  duration_ms: 76.996801
+  type: 'test'
+  ...
+# Subtest: DiffPreview honours initial decisions in the footer count
+ok 34 - DiffPreview honours initial decisions in the footer count
+  ---
+  duration_ms: 12.843092
+  type: 'test'
+  ...
+# Subtest: default allowlist mirrors the Worker code hosts
+ok 35 - default allowlist mirrors the Worker code hosts
+  ---
+  duration_ms: 9.159552
+  type: 'test'
+  ...
+# Subtest: code fetches always go through the Worker proxy, never direct
+ok 36 - code fetches always go through the Worker proxy, never direct
+  ---
+  duration_ms: 234.864893
+  type: 'test'
+  ...
+# Subtest: non-allowlisted host is blocked with an error naming the allowlist
+ok 37 - non-allowlisted host is blocked with an error naming the allowlist
+  ---
+  duration_ms: 1.66193
+  type: 'test'
+  ...
+# Subtest: npm/pip registry helpers point at the proxy
+ok 38 - npm/pip registry helpers point at the proxy
+  ---
+  duration_ms: 3.147925
+  type: 'test'
+  ...
+# Subtest: secrets are scrubbed from headers and code env
+ok 39 - secrets are scrubbed from headers and code env
+  ---
+  duration_ms: 4.551207
+  type: 'test'
+  ...
+# Subtest: model catalog refresh is funneled through the proxy too
+ok 40 - model catalog refresh is funneled through the proxy too
+  ---
+  duration_ms: 1.952564
+  type: 'test'
+  ...
+# [F1FIX3] everSeen size=128 oldest=F1F3-SEEN-0072-abcdef
+# [F1FIX3] A1 whole-secret hits: mirror+history=0/10
+# [F1FIX3] A3 search: bodyHits=1 secretHits=0
+# [F1FIX3] false-positive rate: 0/20 normal samples redacted
+# Subtest: F1-V2 (mirror): truncated title persists no >=12-char secret fragment
+ok 41 - F1-V2 (mirror): truncated title persists no >=12-char secret fragment
+  ---
+  duration_ms: 6.734681
+  type: 'test'
+  ...
+# Subtest: F1-V2 (history backend): truncated title persists no >=12-char fragment
+ok 42 - F1-V2 (history backend): truncated title persists no >=12-char fragment
+  ---
+  duration_ms: 2.564142
+  type: 'test'
+  ...
+# Subtest: F1-V2 (migration): a pre-existing truncated title is scrubbed on read
+ok 43 - F1-V2 (migration): a pre-existing truncated title is scrubbed on read
+  ---
+  duration_ms: 0.991501
+  type: 'test'
+  ...
+# Subtest: F1-V3 (mirror): save after rotation rewrites neither the old nor the new secret
+ok 44 - F1-V3 (mirror): save after rotation rewrites neither the old nor the new secret
+  ---
+  duration_ms: 4.322047
+  type: 'test'
+  ...
+# Subtest: F1-V3 (history backend): rotation leaves no old secret in the durable record
+ok 45 - F1-V3 (history backend): rotation leaves no old secret in the durable record
+  ---
+  duration_ms: 1.210596
+  type: 'test'
+  ...
+# Subtest: F1-V3 core: remove()/clear() keep the value redactable for the rest of the session
+ok 46 - F1-V3 core: remove()/clear() keep the value redactable for the rest of the session
+  ---
+  duration_ms: 1.674089
+  type: 'test'
+  ...
+# Subtest: ever-seen memory is bounded: FIFO cap keeps the newest 128 values
+ok 47 - ever-seen memory is bounded: FIFO cap keeps the newest 128 values
+  ---
+  duration_ms: 2.547484
+  type: 'test'
+  ...
+# Subtest: A1 non-regression: 10 sentinel secrets, 0 hits in mirror and history bytes
+ok 48 - A1 non-regression: 10 sentinel secrets, 0 hits in mirror and history bytes
+  ---
+  duration_ms: 7.064062
+  type: 'test'
+  ...
+# Subtest: A3 non-regression: first-frame titles scrubbed, active id roundtrip, body searchable but secret not
+ok 49 - A3 non-regression: first-frame titles scrubbed, active id roundtrip, body searchable but secret not
+  ---
+  duration_ms: 5.571707
+  type: 'test'
+  ...
+# Subtest: fragment fallback: normal prose is untouched, only >=12-char secret runs are redacted
+ok 50 - fragment fallback: normal prose is untouched, only >=12-char secret runs are redacted
+  ---
+  duration_ms: 7.637009
+  type: 'test'
+  ...
+# Subtest: scanner flags direct fetch of a code host (literal and template)
+ok 51 - scanner flags direct fetch of a code host (literal and template)
+  ---
+  duration_ms: 4.050773
+  type: 'test'
+  ...
+# Subtest: scanner ignores non-code hosts and the proxy client
+ok 52 - scanner ignores non-code hosts and the proxy client
+  ---
+  duration_ms: 0.615997
+  type: 'test'
+  ...
+# Subtest: rule metadata names the allowlist in its message
+ok 53 - rule metadata names the allowlist in its message
+  ---
+  duration_ms: 5.061764
+  type: 'test'
+  ...
+# Subtest: no src module directly fetches a code host
+ok 54 - no src module directly fetches a code host
+  ---
+  duration_ms: 19.539617
+  type: 'test'
+  ...
+# Subtest: normalize + tokenize fold case and collapse whitespace
+ok 55 - normalize + tokenize fold case and collapse whitespace
+  ---
+  duration_ms: 6.210821
+  type: 'test'
+  ...
+# Subtest: bodyFromJsonl reads only real message text and skips malformed lines
+ok 56 - bodyFromJsonl reads only real message text and skips malformed lines
+  ---
+  duration_ms: 0.716288
+  type: 'test'
+  ...
+# Subtest: buildSearchDocuments uses stored titles + bodies, dedupes, and lets the live transcript win
+ok 57 - buildSearchDocuments uses stored titles + bodies, dedupes, and lets the live transcript win
+  ---
+  duration_ms: 0.531502
+  type: 'test'
+  ...
+# Subtest: search finds title hits and body hits, case/whitespace insensitively
+ok 58 - search finds title hits and body hits, case/whitespace insensitively
+  ---
+  duration_ms: 3.51695
+  type: 'test'
+  ...
+# Subtest: blank query and misses return nothing (no fallback to demo rows)
+ok 59 - blank query and misses return nothing (no fallback to demo rows)
+  ---
+  duration_ms: 0.529353
+  type: 'test'
+  ...
+# Subtest: multi-token queries are AND-ed and mixed case matches
+ok 60 - multi-token queries are AND-ed and mixed case matches
+  ---
+  duration_ms: 0.415023
+  type: 'test'
+  ...
+# Subtest: snippet window stays within the cap and always contains the match
+ok 61 - snippet window stays within the cap and always contains the match
+  ---
+  duration_ms: 0.758094
+  type: 'test'
+  ...
+# Subtest: ranking prefers title hits, then newest, and honours the limit
+ok 62 - ranking prefers title hits, then newest, and honours the limit
+  ---
+  duration_ms: 2.596905
+  type: 'test'
+  ...
+# Subtest: overlay renders an honest prompt, never results, for an unopened or blank search
+ok 63 - overlay renders an honest prompt, never results, for an unopened or blank search
+  ---
+  duration_ms: 22.618339
+  type: 'test'
+  ...
+# Subtest: keyboard: ↓/↑ move the selection, Enter opens a real session, Esc closes
+ok 64 - keyboard: ↓/↑ move the selection, Enter opens a real session, Esc closes
+  ---
+  duration_ms: 3308.270391
+  type: 'test'
+  ...
+# Subtest: no match renders an explicit empty state, and closing on Esc never fabricates rows
+ok 65 - no match renders an explicit empty state, and closing on Esc never fabricates rows
+  ---
+  duration_ms: 141.293871
+  type: 'test'
+  ...
+# Subtest: Cmd/Ctrl+K binding fires on both modifiers and ignores a bare k
+ok 66 - Cmd/Ctrl+K binding fires on both modifiers and ignores a bare k
+  ---
+  duration_ms: 115.918368
+  type: 'test'
+  ...
+# Subtest: 1/10 open + put + get round trip through the async contract
+ok 67 - 1/10 open + put + get round trip through the async contract
+  ---
+  duration_ms: 138.816664
+  type: 'test'
+  ...
+# Subtest: 2/10 overwrite write replaces the value and keeps one record
+ok 68 - 2/10 overwrite write replaces the value and keeps one record
+  ---
+  duration_ms: 26.81756
+  type: 'test'
+  ...
+# Subtest: 3/10 list + delete: missing key reads back as null
+ok 69 - 3/10 list + delete: missing key reads back as null
+  ---
+  duration_ms: 50.062911
+  type: 'test'
+  ...
+# Subtest: 4/10 clear removes every record
+ok 70 - 4/10 clear removes every record
+  ---
+  duration_ms: 18.207806
+  type: 'test'
+  ...
+# Subtest: 5/10 LRU eviction by entry count keeps the newest N writes
+ok 71 - 5/10 LRU eviction by entry count keeps the newest N writes
+  ---
+  duration_ms: 33.078458
+  type: 'test'
+  ...
+# Subtest: 6/10 LRU eviction by byte threshold uses UTF-8 key+JSON size
+ok 72 - 6/10 LRU eviction by byte threshold uses UTF-8 key+JSON size
+  ---
+  duration_ms: 15.899196
+  type: 'test'
+  ...
+# Subtest: 7/10 quota rejection throws a typed error and leaves the previous value intact
+ok 73 - 7/10 quota rejection throws a typed error and leaves the previous value intact
+  ---
+  duration_ms: 18.689712
+  type: 'test'
+  ...
+# Subtest: 8/10 IDB open failure throws IDB_OPEN_FAILED (fail-closed, no memory fallback)
+ok 74 - 8/10 IDB open failure throws IDB_OPEN_FAILED (fail-closed, no memory fallback)
+  ---
+  duration_ms: 9.77485
+  type: 'test'
+  ...
+# Subtest: 9/10 capacity probe degrades gracefully: numbers, missing and throwing storage
+ok 75 - 9/10 capacity probe degrades gracefully: numbers, missing and throwing storage
+  ---
+  duration_ms: 5.637907
+  type: 'test'
+  ...
+# Subtest: 10/10 absent indexedDB throws IDB_UNAVAILABLE instead of simulating success
+ok 76 - 10/10 absent indexedDB throws IDB_UNAVAILABLE instead of simulating success
+  ---
+  duration_ms: 11.581889
+  type: 'test'
+  ...
+# Subtest: masking is deterministic, idempotent, and keeps recent results
+ok 77 - masking is deterministic, idempotent, and keeps recent results
+  ---
+  duration_ms: 10.51883
+  type: 'test'
+  ...
+# Subtest: mask-only compaction makes zero LLM calls and reports zero cost
+ok 78 - mask-only compaction makes zero LLM calls and reports zero cost
+  ---
+  duration_ms: 3693.673209
+  type: 'test'
+  ...
+# {"pi_log":1,"level":"warn","kind":"system","msg":"d1 log write failed","attrs":{"code":"D1_LOG_NO_DB","source":"mcp_proxy","reason":"DB binding missing (DB env var / logs table not configured)","status":200}}
+# Subtest: proxy route is reachable and forwards the Streamable-HTTP body
+ok 79 - proxy route is reachable and forwards the Streamable-HTTP body
+  ---
+  duration_ms: 464.789386
+  type: 'test'
+  ...
+# Subtest: invalid MCP paths are rejected instead of falling through
+ok 80 - invalid MCP paths are rejected instead of falling through
+  ---
+  duration_ms: 15.871193
+  type: 'test'
+  ...
+# Subtest: non-MCP requests still reach the existing handler unchanged
+ok 81 - non-MCP requests still reach the existing handler unchanged
+  ---
+  duration_ms: 17.326064
+  type: 'test'
+  ...
+# Subtest: live Worker entry wires the wrapper around the original fetch
+ok 82 - live Worker entry wires the wrapper around the original fetch
+  ---
+  duration_ms: 8.839739
+  type: 'test'
+  ...
+# Subtest: server config: add / edit / delete with confirmation, localStorage persistence, no secret in DOM
+ok 83 - server config: add / edit / delete with confirmation, localStorage persistence, no secret in DOM
+  ---
+  duration_ms: 85.453003
+  type: 'test'
+  ...
+# Subtest: connection status: timeout / HTTP error / handshake failure get distinct messages
+ok 84 - connection status: timeout / HTTP error / handshake failure get distinct messages
+  ---
+  duration_ms: 511.849241
+  type: 'test'
+  ...
+# Subtest: proxy handshake uses /api/mcp/<id> only and never sends the local auth value
+ok 85 - proxy handshake uses /api/mcp/<id> only and never sends the local auth value
+  ---
+  duration_ms: 33.575233
+  type: 'test'
+  ...
+# Subtest: read-only tool can be called directly; write tool is blocked until approved
+ok 86 - read-only tool can be called directly; write tool is blocked until approved
+  ---
+  duration_ms: 58.3034
+  type: 'test'
+  ...
+# Subtest: tool list shows name/description/server and search filters by name or description
+ok 87 - tool list shows name/description/server and search filters by name or description
+  ---
+  duration_ms: 82.249245
+  type: 'test'
+  ...
+# Subtest: call result is marked truncatable for long output and errors are surfaced
+ok 88 - call result is marked truncatable for long output and errors are surfaced
+  ---
+  duration_ms: 6.234889
+  type: 'test'
+  ...
+# Subtest: A4 R-c: a value evicted from ever-seen is no longer redacted (known residual)
+ok 89 - A4 R-c: a value evicted from ever-seen is no longer redacted (known residual)
+  ---
+  duration_ms: 206.478629
+  type: 'test'
+  ...
+# Subtest: A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]
+ok 90 - A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE] # SKIP known residual / BLOCKED-CODEKNIFE: fails on this tree by design (pack §3.3 plan B was rejected). Re-run with OA_A4_EXPECT_RESIDUAL_RED=1 to reproduce the red evidence.
+  ---
+  duration_ms: 0.415227
+  type: 'test'
+  ...
+# Subtest: A4 R-b: an MCP config write failure is refused visibly, with no half-write and no network
+ok 91 - A4 R-b: an MCP config write failure is refused visibly, with no half-write and no network
+  ---
+  duration_ms: 24.052787
+  type: 'test'
+  ...
+# Subtest: A4 R-b: a successful MCP write leaves no error state behind (no fake alarm)
+ok 92 - A4 R-b: a successful MCP write leaves no error state behind (no fake alarm)
+  ---
+  duration_ms: 4.665918
+  type: 'test'
+  ...
+# Subtest: A4 R-b2: a secret-carrying MCP payload is refused visibly and never written
+ok 93 - A4 R-b2: a secret-carrying MCP payload is refused visibly and never written
+  ---
+  duration_ms: 3.006045
+  type: 'test'
+  ...
+# Subtest: A4 R-b/R-b2 UI: the panel renders the write error with its code and a retry only when retryable
+ok 94 - A4 R-b/R-b2 UI: the panel renders the write error with its code and a retry only when retryable
+  ---
+  duration_ms: 88.975858
+  type: 'test'
+  ...
+# Subtest: A4 R-a: a failed legacy-plaintext migration is reported, fail-open, with no half-write
+ok 95 - A4 R-a: a failed legacy-plaintext migration is reported, fail-open, with no half-write
+  ---
+  duration_ms: 1.075882
+  type: 'test'
+  ...
+# Subtest: A4 R-a: a successful migration reports ok and scrubs the stored payload
+ok 96 - A4 R-a: a successful migration reports ok and scrubs the stored payload
+  ---
+  duration_ms: 4.094852
+  type: 'test'
+  ...
+# Subtest: A4 R-d′: a failed session mirror write is reported, fail-open, with no half-write
+ok 97 - A4 R-d′: a failed session mirror write is reported, fail-open, with no half-write
+  ---
+  duration_ms: 10.125012
+  type: 'test'
+  ...
+# Subtest: A4 R-d′: losing the active-session pointer is reported (scope active-id)
+ok 98 - A4 R-d′: losing the active-session pointer is reported (scope active-id)
+  ---
+  duration_ms: 0.420028
+  type: 'test'
+  ...
+# Subtest: A4 R-d′: a failed read-time scrub rewrite is reported instead of silently claiming the disk is clean
+ok 99 - A4 R-d′: a failed read-time scrub rewrite is reported instead of silently claiming the disk is clean
+  ---
+  duration_ms: 7.615845
+  type: 'test'
+  ...
+# Subtest: A4 R-d′: a successful mirror write clears any previous failure
+ok 100 - A4 R-d′: a successful mirror write clears any previous failure
+  ---
+  duration_ms: 1.256398
+  type: 'test'
+  ...
+# Subtest: A4 session-history:116 review: the fallback adapter propagates, save() reports WRITE_FAILED visibly
+ok 101 - A4 session-history:116 review: the fallback adapter propagates, save() reports WRITE_FAILED visibly
+  ---
+  duration_ms: 1.252777
+  type: 'test'
+  ...
+# Subtest: F1: CONTAINER_CSP frame-src 放行 bare https://stackblitz.com（1876 V3 根因）
+ok 102 - F1: CONTAINER_CSP frame-src 放行 bare https://stackblitz.com（1876 V3 根因）
+  ---
+  duration_ms: 6.654713
+  type: 'test'
+  ...
+# Subtest: F1: /lab 复用 CONTAINER_CSP，frame-src 修复对 /lab 同时生效
+ok 103 - F1: /lab 复用 CONTAINER_CSP，frame-src 修复对 /lab 同时生效
+  ---
+  duration_ms: 4.31349
+  type: 'test'
+  ...
+# Subtest: F1b: boot 页不能下发 Referrer-Policy: no-referrer（第二根因，实测承重）
+ok 104 - F1b: boot 页不能下发 Referrer-Policy: no-referrer（第二根因，实测承重）
+  ---
+  duration_ms: 2.55274
+  type: 'test'
+  ...
+# Subtest: F2: 静态 HTML 不再预置恒亮「就绪」（消融护栏）
+ok 105 - F2: 静态 HTML 不再预置恒亮「就绪」（消融护栏）
+  ---
+  duration_ms: 2.108018
+  type: 'test'
+  ...
+# Subtest: F2: 初始态=待启动，boot 挂死时显示「启动中 Ns」而不是「就绪」
+ok 106 - F2: 初始态=待启动，boot 挂死时显示「启动中 Ns」而不是「就绪」
+  ---
+  duration_ms: 2220.97324
+  type: 'test'
+  ...
+# Subtest: F2: LAB 内联脚本里的正则必须是双反斜杠（模板字面量会吐掉单 \\s）
+ok 107 - F2: LAB 内联脚本里的正则必须是双反斜杠（模板字面量会吐掉单 \\s）
+  ---
+  duration_ms: 7.445184
+  type: 'test'
+  ...
+# Subtest: F2: boot 超时 → 失败态 + 可读原因（不再挂死在启动中/就绪）
+ok 108 - F2: boot 超时 → 失败态 + 可读原因（不再挂死在启动中/就绪）
+  ---
+  duration_ms: 1633.474917
+  type: 'test'
+  ...
+# Subtest: F2: boot 成功 → 才能出现「就绪」
+ok 109 - F2: boot 成功 → 才能出现「就绪」
+  ---
+  duration_ms: 229.029674
+  type: 'test'
+  ...
+# Subtest: F2: boot 失败 → 「启动失败：<原因>」且不显示就绪
+ok 110 - F2: boot 失败 → 「启动失败：<原因>」且不显示就绪
+  ---
+  duration_ms: 216.947437
+  type: 'test'
+  ...
+# Subtest: F2: 未跨源隔离 → 立即失败态（不空转、不显示就绪）
+ok 111 - F2: 未跨源隔离 → 立即失败态（不空转、不显示就绪）
+  ---
+  duration_ms: 190.510725
+  type: 'test'
+  ...
+# Subtest: F2: a 429 on /api/code writes a D1 row (it used to return before logging)
+ok 112 - F2: a 429 on /api/code writes a D1 row (it used to return before logging)
+  ---
+  duration_ms: 340.635504
+  type: 'test'
+  ...
+# Subtest: F2: a 429 on /api/mcp writes a D1 row
+ok 113 - F2: a 429 on /api/mcp writes a D1 row
+  ---
+  duration_ms: 47.716383
+  type: 'test'
+  ...
+# Subtest: F2: a 400 bad target on /api/code writes a D1 row
+ok 114 - F2: a 400 bad target on /api/code writes a D1 row
+  ---
+  duration_ms: 11.909189
+  type: 'test'
+  ...
+# Subtest: F2: a 400 bad target on /api/mcp writes a D1 row
+ok 115 - F2: a 400 bad target on /api/mcp writes a D1 row
+  ---
+  duration_ms: 17.700621
+  type: 'test'
+  ...
+# Subtest: F3: rows carry client_hash (IP hash, never the plaintext IP) plus the session label
+ok 116 - F3: rows carry client_hash (IP hash, never the plaintext IP) plus the session label
+  ---
+  duration_ms: 21.769466
+  type: 'test'
+  ...
+# Subtest: F3: MCP rows carry client_hash too
+ok 117 - F3: MCP rows carry client_hash too
+  ---
+  duration_ms: 10.187642
+  type: 'test'
+  ...
+# Subtest: F4: a missing logs table warns once per reason instead of dropping silently
+ok 118 - F4: a missing logs table warns once per reason instead of dropping silently
+  ---
+  duration_ms: 18.833588
+  type: 'test'
+  ...
+# Subtest: F4: a synchronous prepare failure still warns
+ok 119 - F4: a synchronous prepare failure still warns
+  ---
+  duration_ms: 11.848431
+  type: 'test'
+  ...
+# Subtest: F4: an absent DB binding is announced, not swallowed
+ok 120 - F4: an absent DB binding is announced, not swallowed
+  ---
+  duration_ms: 20.948946
+  type: 'test'
+  ...
+# Subtest: F4 settle: with no waitUntil slot the response awaits the D1 task (not fire-and-forget)
+ok 121 - F4 settle: with no waitUntil slot the response awaits the D1 task (not fire-and-forget)
+  ---
+  duration_ms: 18.128193
+  type: 'test'
+  ...
+# Subtest: F4 settle: a waitUntil slot takes the task off the response path and no alert is claimed before it settles
+ok 122 - F4 settle: a waitUntil slot takes the task off the response path and no alert is claimed before it settles
+  ---
+  duration_ms: 10.689342
+  type: 'test'
+  ...
+# Subtest: F5/F6: ratelimit.ts documents the dev caveat (injected cfip is client-overridable)
+ok 123 - F5/F6: ratelimit.ts documents the dev caveat (injected cfip is client-overridable)
+  ---
+  duration_ms: 3.690182
+  type: 'test'
+  ...
+# Subtest: F1: ratelimit.ts states the bucket key口径 as IP (session is only a label)
+ok 124 - F1: ratelimit.ts states the bucket key口径 as IP (session is only a label)
+  ---
+  duration_ms: 0.610718
+  type: 'test'
+  ...
+# Subtest: F6: client_hash derivation is documented as irreversible + dev-forgeable
+ok 125 - F6: client_hash derivation is documented as irreversible + dev-forgeable
+  ---
+  duration_ms: 2.671253
+  type: 'test'
+  ...
+# Subtest: sha256Hex16 matches node:crypto across block boundaries
+ok 126 - sha256Hex16 matches node:crypto across block boundaries
+  ---
+  duration_ms: 16.259177
+  type: 'test'
+  ...
+# Subtest: sha256Hex16 output shape is the DESIGN.md contract (16 lowercase hex)
+ok 127 - sha256Hex16 output shape is the DESIGN.md contract (16 lowercase hex)
+  ---
+  duration_ms: 0.777254
+  type: 'test'
+  ...
+# Subtest: clientHashFor hashes the platform IP, falling back to x-forwarded-for then 'anon'
+ok 128 - clientHashFor hashes the platform IP, falling back to x-forwarded-for then 'anon'
+  ---
+  duration_ms: 275.175052
+  type: 'test'
+  ...
+# Subtest: clientHashFor never returns the plaintext IP
+ok 129 - clientHashFor never returns the plaintext IP
+  ---
+  duration_ms: 3.074335
+  type: 'test'
+  ...
+# Subtest: H1 ready: detected runtime reports structured healthy state and typed calls succeed
+ok 130 - H1 ready: detected runtime reports structured healthy state and typed calls succeed
+  ---
+  duration_ms: 33.050589
+  type: 'test'
+  ...
+# Subtest: H2 unsupported: missing browser capability is explicit, never a silent success
+ok 131 - H2 unsupported: missing browser capability is explicit, never a silent success
+  ---
+  duration_ms: 4.808734
+  type: 'test'
+  ...
+# Subtest: H3 degraded: probe exception, degraded capability and failed call all carry reason codes
+ok 132 - H3 degraded: probe exception, degraded capability and failed call all carry reason codes
+  ---
+  duration_ms: 2.642043
+  type: 'test'
+  ...
+# Subtest: H4 version mismatch: negotiation fails closed and refuses every call
+ok 133 - H4 version mismatch: negotiation fails closed and refuses every call
+  ---
+  duration_ms: 3.421509
+  type: 'test'
+  ...
+# Subtest: H5 app wiring: main.tsx installs a readable host-health selector
+ok 134 - H5 app wiring: main.tsx installs a readable host-health selector
+  ---
+  duration_ms: 30.210774
+  type: 'test'
+  ...
+# Subtest: HH-01 app store cold start: busy -> ready transition order is asserted, not just the terminal state
+ok 135 - HH-01 app store cold start: busy -> ready transition order is asserted, not just the terminal state
+  ---
+  duration_ms: 26.32951
+  type: 'test'
+  ...
+# Subtest: HH-02 installAppHostBridge/selectHostHealth global path keeps the same busy -> ready order
+ok 136 - HH-02 installAppHostBridge/selectHostHealth global path keeps the same busy -> ready order
+  ---
+  duration_ms: 12.173125
+  type: 'test'
+  ...
+# Subtest: HH-03 version negotiation: higher host version fails closed
+ok 137 - HH-03 version negotiation: higher host version fails closed
+  ---
+  duration_ms: 4.247704
+  type: 'test'
+  ...
+# Subtest: HH-04 version negotiation: lower host version fails closed
+ok 138 - HH-04 version negotiation: lower host version fails closed
+  ---
+  duration_ms: 2.739311
+  type: 'test'
+  ...
+# Subtest: HH-05 version negotiation: equal expected version is ready and callable
+ok 139 - HH-05 version negotiation: equal expected version is ready and callable
+  ---
+  duration_ms: 0.735635
+  type: 'test'
+  ...
+# Subtest: HH-06 capability gate: missing capability fails closed, never silently degrades to success
+ok 140 - HH-06 capability gate: missing capability fails closed, never silently degrades to success
+  ---
+  duration_ms: 3.707771
+  type: 'test'
+  ...
+# Subtest: HH-07 probe timeout path: rejected handshake leaves health unavailable with no unhandled rejection
+ok 141 - HH-07 probe timeout path: rejected handshake leaves health unavailable with no unhandled rejection
+  ---
+  duration_ms: 34.143635
+  type: 'test'
+  ...
+# Subtest: HH-08 repeated probes are idempotent: no probe duplication, listener growth or timer growth
+ok 142 - HH-08 repeated probes are idempotent: no probe duplication, listener growth or timer growth
+  ---
+  duration_ms: 2.984665
+  type: 'test'
+  ...
+# Subtest: HH-09 pin integrity: fixture sources are byte-exact copies of 57A commit 53f7721
+ok 143 - HH-09 pin integrity: fixture sources are byte-exact copies of 57A commit 53f7721
+  ---
+  duration_ms: 2.372543
+  type: 'test'
+  ...
+# Subtest: createWave3Services exposes a budgeted ToolLoop backed by browser backends
+ok 144 - createWave3Services exposes a budgeted ToolLoop backed by browser backends
+  ---
+  duration_ms: 75.381647
+  type: 'test'
+  ...
+# Subtest: a generated tool call runs on the WebContainer backend and returns its real output
+ok 145 - a generated tool call runs on the WebContainer backend and returns its real output
+  ---
+  duration_ms: 59.672348
+  type: 'test'
+  ...
+# Subtest: 1/16 async IDB save/load round trip and overwrite
+ok 146 - 1/16 async IDB save/load round trip and overwrite
+  ---
+  duration_ms: 27.96884
+  type: 'test'
+  ...
+# Subtest: 2/16 absent async record is null, not a fabricated snapshot
+ok 147 - 2/16 absent async record is null, not a fabricated snapshot
+  ---
+  duration_ms: 0.768896
+  type: 'test'
+  ...
+# Subtest: 3/16 write-time LRU eviction is observable through the snapshot storage
+ok 148 - 3/16 write-time LRU eviction is observable through the snapshot storage
+  ---
+  duration_ms: 16.227753
+  type: 'test'
+  ...
+# Subtest: 4/16 quota rejection keeps the previous snapshot and propagates IDB_QUOTA_EXCEEDED
+ok 149 - 4/16 quota rejection keeps the previous snapshot and propagates IDB_QUOTA_EXCEEDED
+  ---
+  duration_ms: 136.721243
+  type: 'test'
+  ...
+# Subtest: 5/16 locked vault rejects reads and writes before touching storage
+ok 150 - 5/16 locked vault rejects reads and writes before touching storage
+  ---
+  duration_ms: 1.151559
+  type: 'test'
+  ...
+# Subtest: 6/16 missing vault key rejects instead of returning a fallback snapshot
+ok 151 - 6/16 missing vault key rejects instead of returning a fallback snapshot
+  ---
+  duration_ms: 26.973792
+  type: 'test'
+  ...
+# Subtest: 7/16 wrong passphrase rejects decryption with a secret-free error
+ok 152 - 7/16 wrong passphrase rejects decryption with a secret-free error
+  ---
+  duration_ms: 33.193455
+  type: 'test'
+  ...
+# Subtest: 8/16 tampered ciphertext rejects decryption instead of yielding null
+ok 153 - 8/16 tampered ciphertext rejects decryption instead of yielding null
+  ---
+  duration_ms: 27.553824
+  type: 'test'
+  ...
+# Subtest: 9/16 invalid snapshot and corrupt async reads fail closed
+ok 154 - 9/16 invalid snapshot and corrupt async reads fail closed
+  ---
+  duration_ms: 11.34524
+  type: 'test'
+  ...
+# Subtest: 10/16 synchronous SnapshotStorage callers keep their original behaviour
+ok 155 - 10/16 synchronous SnapshotStorage callers keep their original behaviour
+  ---
+  duration_ms: 3.733866
+  type: 'test'
+  ...
+# Subtest: 11/16 IDB unavailability/open failure is not converted to an empty snapshot
+ok 156 - 11/16 IDB unavailability/open failure is not converted to an empty snapshot
+  ---
+  duration_ms: 5.148044
+  type: 'test'
+  ...
+# Subtest: 12/16 vault-backed writes never place plaintext in the IDB records
+ok 157 - 12/16 vault-backed writes never place plaintext in the IDB records
+  ---
+  duration_ms: 23.964853
+  type: 'test'
+  ...
+# Subtest: 13/16 base async write failure is visible and keeps the previous snapshot
+ok 158 - 13/16 base async write failure is visible and keeps the previous snapshot
+  ---
+  duration_ms: 6.99612
+  type: 'test'
+  ...
+# Subtest: 14/16 arbitrary storage write failure is thrown to the caller, never swallowed
+ok 159 - 14/16 arbitrary storage write failure is thrown to the caller, never swallowed
+  ---
+  duration_ms: 5.26105
+  type: 'test'
+  ...
+# Subtest: 15/16 vault overwrite write failure is visible and leaves the old ciphertext
+ok 160 - 15/16 vault overwrite write failure is visible and leaves the old ciphertext
+  ---
+  duration_ms: 58.811702
+  type: 'test'
+  ...
+# Subtest: 16/16 vault new-key index write failure is visible and rolls back the orphan entry
+ok 161 - 16/16 vault new-key index write failure is visible and rolls back the orphan entry
+  ---
+  duration_ms: 49.089962
+  type: 'test'
+  ...
+# {"pi_log":1,"level":"warn","kind":"system","msg":"d1 log write failed","attrs":{"code":"D1_LOG_NO_DB","source":"mcp_proxy","reason":"DB binding missing (DB env var / logs table not configured)","status":401}}
+# Subtest: B1 unset MCP_GATEWAY_TOKEN ⇒ attach refused, zero upstream calls (S5=A)
+ok 162 - B1 unset MCP_GATEWAY_TOKEN ⇒ attach refused, zero upstream calls (S5=A)
+  ---
+  duration_ms: 168.475397
+  type: 'test'
+  ...
+# Subtest: B2 unset secret + MCP_AUTH_MODE=closed ⇒ 401 with zero upstream calls
+ok 163 - B2 unset secret + MCP_AUTH_MODE=closed ⇒ 401 with zero upstream calls
+  ---
+  duration_ms: 4.738792
+  type: 'test'
+  ...
+# Subtest: B3 static browser token ⇒ ok: upstream gets configured header, never the gateway token
+ok 164 - B3 static browser token ⇒ ok: upstream gets configured header, never the gateway token
+  ---
+  duration_ms: 9.370231
+  type: 'test'
+  ...
+# Subtest: B4 secret set + no token ⇒ 401, credentials never attached (S5=A replaced degrade)
+ok 165 - B4 secret set + no token ⇒ 401, credentials never attached (S5=A replaced degrade)
+  ---
+  duration_ms: 2.188053
+  type: 'test'
+  ...
+# Subtest: B5 secret set + wrong/expired token ⇒ 401 in open mode too (no mode can attach)
+ok 166 - B5 secret set + wrong/expired token ⇒ 401 in open mode too (no mode can attach)
+  ---
+  duration_ms: 3.806602
+  type: 'test'
+  ...
+# Subtest: B6 non-credential entry is untouched by the gate in every mode
+ok 167 - B6 non-credential entry is untouched by the gate in every mode
+  ---
+  duration_ms: 3.404579
+  type: 'test'
+  ...
+# Subtest: B7 minted token: TTL/scope/server-binding verified; bad ones degrade
+ok 168 - B7 minted token: TTL/scope/server-binding verified; bad ones degrade
+  ---
+  duration_ms: 62.013323
+  type: 'test'
+  ...
+# Subtest: B8 POST /api/mcp/_token: no secret ⇒ open; bad bearer ⇒ 401; good bearer ⇒ short-lived token
+ok 169 - B8 POST /api/mcp/_token: no secret ⇒ open; bad bearer ⇒ 401; good bearer ⇒ short-lived token
+  ---
+  duration_ms: 14.175
+  type: 'test'
+  ...
+# Subtest: B9 McpClient sends the browser credential; the Worker strips it before upstream
+ok 170 - B9 McpClient sends the browser credential; the Worker strips it before upstream
+  ---
+  duration_ms: 22.777412
+  type: 'test'
+  ...
+# Subtest: B10 preflight allows the authorization header (browser sends it now)
+ok 171 - B10 preflight allows the authorization header (browser sends it now)
+  ---
+  duration_ms: 1.845666
+  type: 'test'
+  ...
+# {"pi_log":1,"level":"warn","kind":"system","msg":"d1 log write failed","attrs":{"code":"D1_LOG_NO_DB","source":"mcp_proxy","reason":"DB binding missing (DB env var / logs table not configured)","status":200}}
+# Subtest: S1-1 request without Origin ⇒ 200 and no access-control-allow-origin
+ok 172 - S1-1 request without Origin ⇒ 200 and no access-control-allow-origin
+  ---
+  duration_ms: 226.376844
+  type: 'test'
+  ...
+# Subtest: S1-2 explicit same-origin Origin is allowed and still emits no ACAO (not needed)
+ok 173 - S1-2 explicit same-origin Origin is allowed and still emits no ACAO (not needed)
+  ---
+  duration_ms: 3.882259
+  type: 'test'
+  ...
+# Subtest: S1-3 Origin=https://evil.example ⇒ 403 CROSS_ORIGIN_DENIED and upstream calls.length===0
+ok 174 - S1-3 Origin=https://evil.example ⇒ 403 CROSS_ORIGIN_DENIED and upstream calls.length===0
+  ---
+  duration_ms: 3.456113
+  type: 'test'
+  ...
+# Subtest: S1-4 unusable Origin (sandboxed `null`, garbage) ⇒ 403, no upstream call
+ok 175 - S1-4 unusable Origin (sandboxed `null`, garbage) ⇒ 403, no upstream call
+  ---
+  duration_ms: 4.609954
+  type: 'test'
+  ...
+# Subtest: S1-5 Origin echoed only when MCP_PROXY_ORIGIN matches
+ok 176 - S1-5 Origin echoed only when MCP_PROXY_ORIGIN matches
+  ---
+  duration_ms: 6.841191
+  type: 'test'
+  ...
+# Subtest: S1-6 comma-separated allowlist: any entry matches, unlisted is refused
+ok 177 - S1-6 comma-separated allowlist: any entry matches, unlisted is refused
+  ---
+  duration_ms: 8.131106
+  type: 'test'
+  ...
+# Subtest: S1-7 MCP_PROXY_ORIGIN='*' keeps working as the emergency escape hatch
+ok 178 - S1-7 MCP_PROXY_ORIGIN='*' keeps working as the emergency escape hatch
+  ---
+  duration_ms: 2.333189
+  type: 'test'
+  ...
+# Subtest: S1-8 OPTIONS: 204 everywhere, ACAO only for same-origin/allowlisted/wildcard
+ok 179 - S1-8 OPTIONS: 204 everywhere, ACAO only for same-origin/allowlisted/wildcard
+  ---
+  duration_ms: 1.786503
+  type: 'test'
+  ...
+# Subtest: S1-9 OPTIONS on the unsupported method path still resolves before the Origin gate
+ok 180 - S1-9 OPTIONS on the unsupported method path still resolves before the Origin gate
+  ---
+  duration_ms: 0.889827
+  type: 'test'
+  ...
+# Subtest: S1-10 no response in this file carries access-control-allow-credentials
+ok 181 - S1-10 no response in this file carries access-control-allow-credentials
+  ---
+  duration_ms: 0.94841
+  type: 'test'
+  ...
+# {"pi_log":1,"level":"warn","kind":"system","msg":"d1 log write failed","attrs":{"code":"D1_LOG_NO_DB","source":"mcp_proxy","reason":"DB binding missing (DB env var / logs table not configured)","status":403}}
+# Subtest: S2-1 anonymous GET _servers ⇒ serverCount + origin, no allowlist id in the body
+ok 182 - S2-1 anonymous GET _servers ⇒ serverCount + origin, no allowlist id in the body
+  ---
+  duration_ms: 330.646528
+  type: 'test'
+  ...
+# Subtest: S2-2 cross-origin _servers ⇒ 403 whose body carries no allowlist id
+ok 183 - S2-2 cross-origin _servers ⇒ 403 whose body carries no allowlist id
+  ---
+  duration_ms: 18.934447
+  type: 'test'
+  ...
+# Subtest: S2-3 same-origin GET _servers still returns the full id list (operator diagnosis)
+ok 184 - S2-3 same-origin GET _servers still returns the full id list (operator diagnosis)
+  ---
+  duration_ms: 13.411634
+  type: 'test'
+  ...
+# Subtest: S2-4 an allowlisted cross-origin consumer gets counts only (no id list)
+ok 185 - S2-4 an allowlisted cross-origin consumer gets counts only (no id list)
+  ---
+  duration_ms: 6.488133
+  type: 'test'
+  ...
+# Subtest: S2-5 POST _servers ⇒ 405 (method gate runs before the body), upstream untouched
+ok 186 - S2-5 POST _servers ⇒ 405 (method gate runs before the body), upstream untouched
+  ---
+  duration_ms: 6.429752
+  type: 'test'
+  ...
+# Subtest: S2-6 DELETE _servers ⇒ 405 as well
+ok 187 - S2-6 DELETE _servers ⇒ 405 as well
+  ---
+  duration_ms: 7.892598
+  type: 'test'
+  ...
+# Subtest: S2-7 proxy routes keep the POST/GET/DELETE methods (no collateral narrowing)
+ok 188 - S2-7 proxy routes keep the POST/GET/DELETE methods (no collateral narrowing)
+  ---
+  duration_ms: 30.049416
+  type: 'test'
+  ...
+# Subtest: S2-8 403 MCP_SERVER_NOT_ALLOWED body carries serverCount, not the ids
+ok 189 - S2-8 403 MCP_SERVER_NOT_ALLOWED body carries serverCount, not the ids
+  ---
+  duration_ms: 13.04483
+  type: 'test'
+  ...
+# Subtest: S2-9 empty allowlist still answers with a count (no fingerprint of ids)
+ok 190 - S2-9 empty allowlist still answers with a count (no fingerprint of ids)
+  ---
+  duration_ms: 8.977513
+  type: 'test'
+  ...
+# Subtest: A4 R-b: an MCP config write failure stays invisible (known residual lock-in)
+ok 191 - A4 R-b: an MCP config write failure stays invisible (known residual lock-in)
+  ---
+  duration_ms: 8.951406
+  type: 'test'
+  ...
+# Subtest: A4 R-b2: a write refused for carrying a secret is dropped silently (known residual lock-in)
+ok 192 - A4 R-b2: a write refused for carrying a secret is dropped silently (known residual lock-in)
+  ---
+  duration_ms: 0.747988
+  type: 'test'
+  ...
+# {"pi_log":1,"level":"warn","kind":"system","msg":"d1 log write failed","attrs":{"code":"D1_LOG_NO_DB","source":"mcp_proxy","reason":"DB binding missing (DB env var / logs table not configured)","status":403}}
+# Subtest: S3-1 extractMcpServerId keeps the legal query form (and normalises it)
+ok 193 - S3-1 extractMcpServerId keeps the legal query form (and normalises it)
+  ---
+  duration_ms: 2.456486
+  type: 'test'
+  ...
+# Subtest: S3-2 extractMcpServerId: query must not override a path id
+ok 194 - S3-2 extractMcpServerId: query must not override a path id
+  ---
+  duration_ms: 0.354222
+  type: 'test'
+  ...
+# Subtest: S3-3 extractMcpServerId: extra path segments are refused
+ok 195 - S3-3 extractMcpServerId: extra path segments are refused
+  ---
+  duration_ms: 0.676875
+  type: 'test'
+  ...
+# Subtest: S3-4 POST /api/mcp/typed-id?server=filesystem ⇒ path id wins (403, not proxied)
+ok 196 - S3-4 POST /api/mcp/typed-id?server=filesystem ⇒ path id wins (403, not proxied)
+  ---
+  duration_ms: 116.122057
+  type: 'test'
+  ...
+# Subtest: S3-5 POST /api/mcp/filesystem/extra ⇒ 400, zero upstream calls
+ok 197 - S3-5 POST /api/mcp/filesystem/extra ⇒ 400, zero upstream calls
+  ---
+  duration_ms: 2.959402
+  type: 'test'
+  ...
+# Subtest: S3-6 POST /api/mcp?server=filesystem still works (legal form preserved)
+ok 198 - S3-6 POST /api/mcp?server=filesystem still works (legal form preserved)
+  ---
+  duration_ms: 6.03339
+  type: 'test'
+  ...
+# Subtest: S3-7 trailing slash is not the bare route: /api/mcp/?server=… ⇒ 400
+ok 199 - S3-7 trailing slash is not the bare route: /api/mcp/?server=… ⇒ 400
+  ---
+  duration_ms: 2.328954
+  type: 'test'
+  ...
+# Subtest: S3-8 empty ?server= is still 400 (no silent fallback)
+ok 200 - S3-8 empty ?server= is still 400 (no silent fallback)
+  ---
+  duration_ms: 2.195298
+  type: 'test'
+  ...
+# Subtest: S3-9 S1/S2 ordering is unchanged: a foreign Origin is 403 before the 400
+ok 201 - S3-9 S1/S2 ordering is unchanged: a foreign Origin is 403 before the 400
+  ---
+  duration_ms: 2.821443
+  type: 'test'
+  ...
+# Subtest: S3-10 whitelist still applies to the query form (__proto__ ⇒ 403, no pollution)
+ok 202 - S3-10 whitelist still applies to the query form (__proto__ ⇒ 403, no pollution)
+  ---
+  duration_ms: 2.500308
+  type: 'test'
+  ...
+# Subtest: S4-1 sessionKey ignores x-oa-session when the client IP is known
+ok 203 - S4-1 sessionKey ignores x-oa-session when the client IP is known
+  ---
+  duration_ms: 1.436657
+  type: 'test'
+  ...
+# Subtest: S4-2 sessionKey never derives a bucket from the header alone
+ok 204 - S4-2 sessionKey never derives a bucket from the header alone
+  ---
+  duration_ms: 0.530593
+  type: 'test'
+  ...
+# Subtest: S4-3 x-forwarded-for first hop is used for local dev (cf-connecting-ip wins)
+ok 205 - S4-3 x-forwarded-for first hop is used for local dev (cf-connecting-ip wins)
+  ---
+  duration_ms: 0.527229
+  type: 'test'
+  ...
+# Subtest: S4-4 rotating x-oa-session on one IP shares one bucket (41st ⇒ 429)
+ok 206 - S4-4 rotating x-oa-session on one IP shares one bucket (41st ⇒ 429)
+  ---
+  duration_ms: 132.910988
+  type: 'test'
+  ...
+# Subtest: S4-5 different IPs keep separate buckets
+ok 207 - S4-5 different IPs keep separate buckets
+  ---
+  duration_ms: 8.826184
+  type: 'test'
+  ...
+# Subtest: S4-6 _token takes a token before the credential comparison (brute force ⇒ 429)
+ok 208 - S4-6 _token takes a token before the credential comparison (brute force ⇒ 429)
+  ---
+  duration_ms: 83.093342
+  type: 'test'
+  ...
+# Subtest: S4-7 rotating x-oa-session cannot reset the _token brute-force budget
+ok 209 - S4-7 rotating x-oa-session cannot reset the _token brute-force budget
+  ---
+  duration_ms: 19.131207
+  type: 'test'
+  ...
+# Subtest: S4-8 _servers takes a token from the same limiter (over-limit ⇒ 429)
+ok 210 - S4-8 _servers takes a token from the same limiter (over-limit ⇒ 429)
+  ---
+  duration_ms: 4.005317
+  type: 'test'
+  ...
+# Subtest: S4-9 _servers method gate still wins over the limiter (POST ⇒ 405, S2 unchanged)
+ok 211 - S4-9 _servers method gate still wins over the limiter (POST ⇒ 405, S2 unchanged)
+  ---
+  duration_ms: 9.445685
+  type: 'test'
+  ...
+# {"pi_log":1,"level":"warn","kind":"system","msg":"d1 log write failed","attrs":{"code":"D1_LOG_NO_DB","source":"mcp_proxy","reason":"DB binding missing (DB env var / logs table not configured)","status":401}}
+# Subtest: S5-1 anonymous call to a credential entry is REFUSED and never attaches (no silent attach)
+ok 212 - S5-1 anonymous call to a credential entry is REFUSED and never attaches (no silent attach)
+  ---
+  duration_ms: 128.57002
+  type: 'test'
+  ...
+# Subtest: S5-2 gateway secret unconfigured ⇒ attach refused explicitly (fail-closed on attach only)
+ok 213 - S5-2 gateway secret unconfigured ⇒ attach refused explicitly (fail-closed on attach only)
+  ---
+  duration_ms: 3.562983
+  type: 'test'
+  ...
+# Subtest: S5-3 refusal is identical across every denial reason and leaks no credential detail
+ok 214 - S5-3 refusal is identical across every denial reason and leaks no credential detail
+  ---
+  duration_ms: 33.241286
+  type: 'test'
+  ...
+# Subtest: S5-4 valid static token ⇒ attach happens, browser token never reaches upstream
+ok 215 - S5-4 valid static token ⇒ attach happens, browser token never reaches upstream
+  ---
+  duration_ms: 6.43028
+  type: 'test'
+  ...
+# Subtest: S5-5 short-lived minted token works; expired and wrong-server-bound ones are refused
+ok 216 - S5-5 short-lived minted token works; expired and wrong-server-bound ones are refused
+  ---
+  duration_ms: 15.020304
+  type: 'test'
+  ...
+# Subtest: S5-6 credential-free entry stays fail-open: no token, no gate, no auth header
+ok 217 - S5-6 credential-free entry stays fail-open: no token, no gate, no auth header
+  ---
+  duration_ms: 4.529002
+  type: 'test'
+  ...
+# Subtest: S5-7 _servers listing and _token minting keep their previous behaviour
+ok 218 - S5-7 _servers listing and _token minting keep their previous behaviour
+  ---
+  duration_ms: 1.184867
+  type: 'test'
+  ...
+# Subtest: S5-8 a refused call does not consume the session rate-limit budget (S4 order kept)
+ok 219 - S5-8 a refused call does not consume the session rate-limit budget (S4 order kept)
+  ---
+  duration_ms: 3.411982
+  type: 'test'
+  ...
+# Subtest: S5-9 McpClient presents the token; without one the Worker refuses instead of attaching
+ok 220 - S5-9 McpClient presents the token; without one the Worker refuses instead of attaching
+  ---
+  duration_ms: 9.573203
+  type: 'test'
+  ...
+# Subtest: OBS-1: a successful retry clears the failure banner within ≤1.8s
+ok 221 - OBS-1: a successful retry clears the failure banner within ≤1.8s
+  ---
+  duration_ms: 238.712337
+  type: 'test'
+  ...
+# Subtest: OBS-2: settings expose an independent retry control for a failed server
+ok 222 - OBS-2: settings expose an independent retry control for a failed server
+  ---
+  duration_ms: 9.53188
+  type: 'test'
+  ...
+# Subtest: P1 live shell keeps the Pyodide factory assignment and index URL
+ok 223 - P1 live shell keeps the Pyodide factory assignment and index URL
+  ---
+  duration_ms: 2.114862
+  type: 'test'
+  ...
+# Subtest: P2 live shell keeps handing an execution backend to mountWave3App
+ok 224 - P2 live shell keeps handing an execution backend to mountWave3App
+  ---
+  duration_ms: 0.37168
+  type: 'test'
+  ...
+# Subtest: P3 app entry still installs the 57A host bridge exactly once
+ok 225 - P3 app entry still installs the 57A host bridge exactly once
+  ---
+  duration_ms: 0.508312
+  type: 'test'
+  ...
+# Subtest: P4 serving layer keeps the wasm-unsafe-eval CSP and the same-origin Pyodide proxy
+ok 226 - P4 serving layer keeps the wasm-unsafe-eval CSP and the same-origin Pyodide proxy
+  ---
+  duration_ms: 2.959889
+  type: 'test'
+  ...
+# Subtest: P5 no asset/build-surface rollback rode along with the relink
+ok 227 - P5 no asset/build-surface rollback rode along with the relink
+  ---
+  duration_ms: 1.057959
+  type: 'test'
+  ...
+# Subtest: ready: list row carries id/time/size/status and the detail is metadata only
+ok 228 - ready: list row carries id/time/size/status and the detail is metadata only
+  ---
+  duration_ms: 31.998967
+  type: 'test'
+  ...
+# Subtest: narrow screens: list is wrapped for horizontal overflow with a fixed layout
+ok 229 - narrow screens: list is wrapped for horizontal overflow with a fixed layout
+  ---
+  duration_ms: 4.645381
+  type: 'test'
+  ...
+# Subtest: empty: an absent record is the explicit empty state, not a blank panel
+ok 230 - empty: an absent record is the explicit empty state, not a blank panel
+  ---
+  duration_ms: 4.434177
+  type: 'test'
+  ...
+# Subtest: error: a failing read keeps its code visible and never degrades to empty
+ok 231 - error: a failing read keeps its code visible and never degrades to empty
+  ---
+  duration_ms: 4.148857
+  type: 'test'
+  ...
+# Subtest: error: a non-SnapshotStorageError still surfaces a code (no silent swallow)
+ok 232 - error: a non-SnapshotStorageError still surfaces a code (no silent swallow)
+  ---
+  duration_ms: 2.865805
+  type: 'test'
+  ...
+# Subtest: locked: vault-backed storage reports locked and reads nothing
+ok 233 - locked: vault-backed storage reports locked and reads nothing
+  ---
+  duration_ms: 2.358621
+  type: 'test'
+  ...
+# Subtest: locked: SNAPSHOT_LOCKED from the adapter maps to the locked phase, not to an error
+ok 234 - locked: SNAPSHOT_LOCKED from the adapter maps to the locked phase, not to an error
+  ---
+  duration_ms: 2.07677
+  type: 'test'
+  ...
+# Subtest: encrypted vault: envelope metadata is stated, passphrase and ciphertext never render
+ok 235 - encrypted vault: envelope metadata is stated, passphrase and ciphertext never render
+  ---
+  duration_ms: 62.643139
+  type: 'test'
+  ...
+# Subtest: unavailable: no adapter yields an explicit state instead of a fake empty list
+ok 236 - unavailable: no adapter yields an explicit state instead of a fake empty list
+  ---
+  duration_ms: 5.750944
+  type: 'test'
+  ...
+# Subtest: backend inference never claims encryption for an unknown adapter
+ok 237 - backend inference never claims encryption for an unknown adapter
+  ---
+  duration_ms: 2.848841
+  type: 'test'
+  ...
+# Subtest: loading model is renderable without I/O (SSR-safe)
+ok 238 - loading model is renderable without I/O (SSR-safe)
+  ---
+  duration_ms: 1.769477
+  type: 'test'
+  ...
+# Subtest: wave3 shell mounts the read-only snapshot panel
+ok 239 - wave3 shell mounts the read-only snapshot panel
+  ---
+  duration_ms: 103.123727
+  type: 'test'
+  ...
+# Subtest: T1: host-injected snapshot storage reaches the panel (encrypted, not the default plain IDB)
+ok 240 - T1: host-injected snapshot storage reaches the panel (encrypted, not the default plain IDB)
+  ---
+  duration_ms: 1596.385669
+  type: 'test'
+  ...
+# Subtest: T2: one unlock through the 14C2 UI opens the snapshot leg (locked -> ready)
+ok 241 - T2: one unlock through the 14C2 UI opens the snapshot leg (locked -> ready)
+  ---
+  duration_ms: 816.103701
+  type: 'test'
+  ...
+# Subtest: T5: relock returns the panel to locked (no stale ready)
+ok 242 - T5: relock returns the panel to locked (no stale ready)
+  ---
+  duration_ms: 961.35134
+  type: 'test'
+  ...
+# Subtest: T6: the transition is automatic — no '重新读取' click, and the panel key follows status
+ok 243 - T6: the transition is automatic — no '重新读取' click, and the panel key follows status
+  ---
+  duration_ms: 708.569383
+  type: 'test'
+  ...
+# An update to Root inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# Subtest: T7: env-shaped host (no injection) keeps the pre-wiring surface
+ok 244 - T7: env-shaped host (no injection) keeps the pre-wiring surface
+  ---
+  duration_ms: 577.494509
+  type: 'test'
+  ...
+# Subtest: T8: the shell disposes the injected session exactly once on unmount
+ok 245 - T8: the shell disposes the injected session exactly once on unmount
+  ---
+  duration_ms: 463.787061
+  type: 'test'
+  ...
+# Subtest: T9: both legs share exactly one vault index key
+ok 246 - T9: both legs share exactly one vault index key
+  ---
+  duration_ms: 2578.124453
+  type: 'test'
+  ...
+# Subtest: bridge: one unlock opens both legs over the same storage
+ok 247 - bridge: one unlock opens both legs over the same storage
+  ---
+  duration_ms: 99.030728
+  type: 'test'
+  ...
+# Subtest: bridge: lock() closes both legs
+ok 248 - bridge: lock() closes both legs
+  ---
+  duration_ms: 0.674739
+  type: 'test'
+  ...
+# Subtest: bridge: credential leg failure leaves both legs locked
+ok 249 - bridge: credential leg failure leaves both legs locked
+  ---
+  duration_ms: 0.526449
+  type: 'test'
+  ...
+# Subtest: bridge: snapshot leg failure rethrows and relocks the credential leg
+ok 250 - bridge: snapshot leg failure rethrows and relocks the credential leg
+  ---
+  duration_ms: 2.56257
+  type: 'test'
+  ...
+# Subtest: bridge: env resolver is passed through untouched (unlock still refuses)
+ok 251 - bridge: env resolver is passed through untouched (unlock still refuses)
+  ---
+  duration_ms: 0.431983
+  type: 'test'
+  ...
+# Subtest: A0 default source is vault: unset fails closed without storage, explicit env is the rollback
+ok 252 - A0 default source is vault: unset fails closed without storage, explicit env is the rollback
+  ---
+  duration_ms: 17.098596
+  type: 'test'
+  ...
+# Subtest: A1 explicit env fallback: present settings key is returned byte-identically to the baseline
+ok 253 - A1 explicit env fallback: present settings key is returned byte-identically to the baseline
+  ---
+  duration_ms: 9.655176
+  type: 'test'
+  ...
+# Subtest: A2 explicit env fallback: missing/empty key stays a silent empty string, not a throw
+ok 254 - A2 explicit env fallback: missing/empty key stays a silent empty string, not a throw
+  ---
+  duration_ms: 0.828066
+  type: 'test'
+  ...
+# Subtest: A3 explicit OA_SECRET_SOURCE=env keeps the same value and error semantics
+ok 255 - A3 explicit OA_SECRET_SOURCE=env keeps the same value and error semantics
+  ---
+  duration_ms: 6.123059
+  type: 'test'
+  ...
+# Subtest: B1 vault mode: unlocked resolver supplies the vault value, never the legacy/env value
+ok 256 - B1 vault mode: unlocked resolver supplies the vault value, never the legacy/env value
+  ---
+  duration_ms: 147.473012
+  type: 'test'
+  ...
+# Subtest: C1 vault unknown key: fail-closed UNKNOWN_KEY with no env read and no plaintext leak
+ok 257 - C1 vault unknown key: fail-closed UNKNOWN_KEY with no env read and no plaintext leak
+  ---
+  duration_ms: 21.770951
+  type: 'test'
+  ...
+# Subtest: C2 vault mode with no injected storage fails closed even when env has a key
+ok 258 - C2 vault mode with no injected storage fails closed even when env has a key
+  ---
+  duration_ms: 3.2871
+  type: 'test'
+  ...
+# Subtest: D1 locked vault: explicit VAULT_LOCKED error, no adapter value
+ok 259 - D1 locked vault: explicit VAULT_LOCKED error, no adapter value
+  ---
+  duration_ms: 12.488773
+  type: 'test'
+  ...
+# Subtest: E1 legacy bridge call without credentialKey still uses the unchanged env path
+ok 260 - E1 legacy bridge call without credentialKey still uses the unchanged env path
+  ---
+  duration_ms: 15.364038
+  type: 'test'
+  ...
+# Subtest: F1 invalid source fails closed; no error message contains a plaintext fragment
+ok 261 - F1 invalid source fails closed; no error message contains a plaintext fragment
+  ---
+  duration_ms: 30.484085
+  type: 'test'
+  ...
+# Subtest: S1 put/get round-trip: non-ASCII and 10KB values
+ok 262 - S1 put/get round-trip: non-ASCII and 10KB values
+  ---
+  duration_ms: 309.117396
+  type: 'test'
+  ...
+# Subtest: S2 wrong passphrase: decryption fails and leaks no plaintext
+ok 263 - S2 wrong passphrase: decryption fails and leaks no plaintext
+  ---
+  duration_ms: 84.61195
+  type: 'test'
+  ...
+# Subtest: S3 one-byte ciphertext tamper: AES-GCM tag check fails closed
+ok 264 - S3 one-byte ciphertext tamper: AES-GCM tag check fails closed
+  ---
+  duration_ms: 34.636538
+  type: 'test'
+  ...
+# Subtest: S4 unknown envelope version: rejected, never downgraded or guessed
+ok 265 - S4 unknown envelope version: rejected, never downgraded or guessed
+  ---
+  duration_ms: 24.065517
+  type: 'test'
+  ...
+# Subtest: S5 listKeys: metadata only, no plaintext and no ciphertext
+ok 266 - S5 listKeys: metadata only, no plaintext and no ciphertext
+  ---
+  duration_ms: 44.868472
+  type: 'test'
+  ...
+# Subtest: S6 rotate: fresh ciphertext, same entries, old ciphertext undecryptable
+ok 267 - S6 rotate: fresh ciphertext, same entries, old ciphertext undecryptable
+  ---
+  duration_ms: 254.446844
+  type: 'test'
+  ...
+# Subtest: S7 rotate mid-write failure: every envelope and the index roll back
+ok 268 - S7 rotate mid-write failure: every envelope and the index roll back
+  ---
+  duration_ms: 414.239054
+  type: 'test'
+  ...
+# Subtest: S8 no storage adapter: explicit structured NO_STORAGE error
+ok 269 - S8 no storage adapter: explicit structured NO_STORAGE error
+  ---
+  duration_ms: 1.033995
+  type: 'test'
+  ...
+# Subtest: S9 identical plaintext twice: different ciphertext, identical plaintext
+ok 270 - S9 identical plaintext twice: different ciphertext, identical plaintext
+  ---
+  duration_ms: 154.738873
+  type: 'test'
+  ...
+# Subtest: S10 rotate with a new passphrase: old passphrase can no longer read
+ok 271 - S10 rotate with a new passphrase: old passphrase can no longer read
+  ---
+  duration_ms: 103.870708
+  type: 'test'
+  ...
+# Subtest: W1 vault source: unlocked resolver supplies the plaintext to the bridge adapter
+ok 272 - W1 vault source: unlocked resolver supplies the plaintext to the bridge adapter
+  ---
+  duration_ms: 202.41573
+  type: 'test'
+  ...
+# Subtest: W2 locked vault: bridge refuses the call, adapter is never invoked
+ok 273 - W2 locked vault: bridge refuses the call, adapter is never invoked
+  ---
+  duration_ms: 33.819862
+  type: 'test'
+  ...
+# Subtest: W3 wrong passphrase: decrypt failure rejects before the adapter call
+ok 274 - W3 wrong passphrase: decrypt failure rejects before the adapter call
+  ---
+  duration_ms: 59.432948
+  type: 'test'
+  ...
+# Subtest: W4 tampered AES-GCM tag: credential resolution fails closed
+ok 275 - W4 tampered AES-GCM tag: credential resolution fails closed
+  ---
+  duration_ms: 77.601965
+  type: 'test'
+  ...
+# Subtest: W5 rotate: old ciphertext becomes unreadable, new ciphertext resolves
+ok 276 - W5 rotate: old ciphertext becomes unreadable, new ciphertext resolves
+  ---
+  duration_ms: 144.113139
+  type: 'test'
+  ...
+# Subtest: W6 OA_SECRET_SOURCE=env: wired bridge is byte-identical to the pinned pre-wiring bridge
+ok 277 - W6 OA_SECRET_SOURCE=env: wired bridge is byte-identical to the pinned pre-wiring bridge
+  ---
+  duration_ms: 22.657242
+  type: 'test'
+  ...
+# Subtest: W7 vault mode disables env plaintext entirely, including for absent vault keys
+ok 278 - W7 vault mode disables env plaintext entirely, including for absent vault keys
+  ---
+  duration_ms: 74.020125
+  type: 'test'
+  ...
+# Subtest: W8 captured console output contains no plaintext on success or failure
+ok 279 - W8 captured console output contains no plaintext on success or failure
+  ---
+  duration_ms: 53.259694
+  type: 'test'
+  ...
+# Subtest: W9 unknown key rejects in both sources and no adapter call is made
+ok 280 - W9 unknown key rejects in both sources and no adapter call is made
+  ---
+  duration_ms: 39.028184
+  type: 'test'
+  ...
+# Subtest: W10 invalid secret source fails closed; default is vault, explicit env is the rollback
+ok 281 - W10 invalid secret source fails closed; default is vault, explicit env is the rollback
+  ---
+  duration_ms: 17.643822
+  type: 'test'
+  ...
+# Subtest: E1 unset: entry source defaults to vault (no env fallback)
+ok 282 - E1 unset: entry source defaults to vault (no env fallback)
+  ---
+  duration_ms: 5.725399
+  type: 'test'
+  ...
+# Subtest: E2 window injection is honoured and outranks the build/env flag
+ok 283 - E2 window injection is honoured and outranks the build/env flag
+  ---
+  duration_ms: 0.617021
+  type: 'test'
+  ...
+# Subtest: E3 env map (build-time flag / process.env) is honoured
+ok 284 - E3 env map (build-time flag / process.env) is honoured
+  ---
+  duration_ms: 0.396467
+  type: 'test'
+  ...
+# Subtest: E4 unknown value fails closed with INVALID_SECRET_SOURCE
+ok 285 - E4 unknown value fails closed with INVALID_SECRET_SOURCE
+  ---
+  duration_ms: 3.653128
+  type: 'test'
+  ...
+# Subtest: E5 junk injection is not treated as a source pin
+ok 286 - E5 junk injection is not treated as a source pin
+  ---
+  duration_ms: 0.422871
+  type: 'test'
+  ...
+# Subtest: E6 main.tsx: no hardcoded entry constant, wiring follows the resolver
+ok 287 - E6 main.tsx: no hardcoded entry constant, wiring follows the resolver
+  ---
+  duration_ms: 8.679812
+  type: 'test'
+  ...
+# Subtest: V12b: saveSettings reports a storage write failure instead of swallowing it
+ok 288 - V12b: saveSettings reports a storage write failure instead of swallowing it
+  ---
+  duration_ms: 5.271039
+  type: 'test'
+  ...
+# Subtest: V12b: a failing localStorage write surfaces a visible, persistent notice
+ok 289 - V12b: a failing localStorage write surfaces a visible, persistent notice
+  ---
+  duration_ms: 3711.399153
+  type: 'test'
+  ...
+# Subtest: V13: the API key never reaches the DOM serializable surface (input[value])
+ok 290 - V13: the API key never reaches the DOM serializable surface (input[value])
+  ---
+  duration_ms: 1303.368708
+  type: 'test'
+  ...
+# Subtest: W1 settings: apiKey never reaches localStorage, same session still resolves it
+ok 291 - W1 settings: apiKey never reaches localStorage, same session still resolves it
+  ---
+  duration_ms: 15.30572
+  type: 'test'
+  ...
+# Subtest: W1 settings: after the session sink is dropped the key is gone (memory only)
+ok 292 - W1 settings: after the session sink is dropped the key is gone (memory only)
+  ---
+  duration_ms: 6.746672
+  type: 'test'
+  ...
+# Subtest: W1 settings: clearing the key removes it from the session sink
+ok 293 - W1 settings: clearing the key removes it from the session sink
+  ---
+  duration_ms: 0.576888
+  type: 'test'
+  ...
+# Subtest: W1 settings: legacy plaintext payload is migrated into the sink and scrubbed
+ok 294 - W1 settings: legacy plaintext payload is migrated into the sink and scrubbed
+  ---
+  duration_ms: 0.7289
+  type: 'test'
+  ...
+# Subtest: W2 mcp configs: authHeader.value never reaches localStorage
+ok 295 - W2 mcp configs: authHeader.value never reaches localStorage
+  ---
+  duration_ms: 16.50647
+  type: 'test'
+  ...
+# Subtest: W2 mcp configs: legacy plaintext record is migrated into the sink and scrubbed
+ok 296 - W2 mcp configs: legacy plaintext record is migrated into the sink and scrubbed
+  ---
+  duration_ms: 0.844411
+  type: 'test'
+  ...
+# Subtest: W2 mcp configs: removing or renaming the header drops the session secret
+ok 297 - W2 mcp configs: removing or renaming the header drops the session secret
+  ---
+  duration_ms: 4.470968
+  type: 'test'
+  ...
+# Subtest: storage scan: a full write cycle leaves no secret-class plaintext anywhere
+ok 298 - storage scan: a full write cycle leaves no secret-class plaintext anywhere
+  ---
+  duration_ms: 15.711719
+  type: 'test'
+  ...
+# Subtest: contract projection: persisted settings/servers are structurally secret-free
+ok 299 - contract projection: persisted settings/servers are structurally secret-free
+  ---
+  duration_ms: 6.581285
+  type: 'test'
+  ...
+# Subtest: secret sink: in-memory only, non-serializable, keys carry no secret
+ok 300 - secret sink: in-memory only, non-serializable, keys carry no secret
+  ---
+  duration_ms: 9.531987
+  type: 'test'
+  ...
+# Subtest: secret sink: configure returns a restore hook and the default stays session memory
+ok 301 - secret sink: configure returns a restore hook and the default stays session memory
+  ---
+  duration_ms: 0.829889
+  type: 'test'
+  ...
+# Subtest: mask text tells the truth about where the value lives
+ok 302 - mask text tells the truth about where the value lives
+  ---
+  duration_ms: 0.434427
+  type: 'test'
+  ...
+# Subtest: A4 R-a: a failed legacy-migration rewrite stays invisible (known residual lock-in)
+ok 303 - A4 R-a: a failed legacy-migration rewrite stays invisible (known residual lock-in)
+  ---
+  duration_ms: 4.706841
+  type: 'test'
+  ...
+# Subtest: A4 R-d': a failed mirror write stays invisible (known residual lock-in)
+ok 304 - A4 R-d': a failed mirror write stays invisible (known residual lock-in)
+  ---
+  duration_ms: 19.401678
+  type: 'test'
+  ...
+# Subtest: A4 R-d': the read-time scrub cleans the view but not the disk, and says nothing (known residual lock-in)
+ok 305 - A4 R-d': the read-time scrub cleans the view but not the disk, and says nothing (known residual lock-in)
+  ---
+  duration_ms: 5.739599
+  type: 'test'
+  ...
+# Subtest: T0 real agent loop: multi-step brief creates a ledger and completes one item per turn
+ok 306 - T0 real agent loop: multi-step brief creates a ledger and completes one item per turn
+  ---
+  duration_ms: 4401.202882
+  type: 'test'
+  ...
+# Subtest: T1 multi-step brief: create per deliverable, complete one at a time, reload restores
+ok 307 - T1 multi-step brief: create per deliverable, complete one at a time, reload restores
+  ---
+  duration_ms: 28.672074
+  type: 'test'
+  ...
+# Subtest: T2 tools: parent/child tree, acceptance append, blockedBy update
+ok 308 - T2 tools: parent/child tree, acceptance append, blockedBy update
+  ---
+  duration_ms: 1.584913
+  type: 'test'
+  ...
+# Subtest: T3 task store is read-only without the writer lease
+ok 309 - T3 task store is read-only without the writer lease
+  ---
+  duration_ms: 2.032624
+  type: 'test'
+  ...
+# Subtest: T4 localStorage shim survives reload and degrades to memory on quota errors
+ok 310 - T4 localStorage shim survives reload and degrades to memory on quota errors
+  ---
+  duration_ms: 56.533096
+  type: 'test'
+  ...
+# Subtest: T5 compaction Progress ↔ task store agreement for 3 sampled tasks
+ok 311 - T5 compaction Progress ↔ task store agreement for 3 sampled tasks
+  ---
+  duration_ms: 7.441395
+  type: 'test'
+  ...
+# Subtest: T6 parseCompactionProgress tolerates missing sections and checkbox drift
+ok 312 - T6 parseCompactionProgress tolerates missing sections and checkbox drift
+  ---
+  duration_ms: 6.25481
+  type: 'test'
+  ...
+# Subtest: V1 write then reload: content survives via the same memory storage
+ok 313 - V1 write then reload: content survives via the same memory storage
+  ---
+  duration_ms: 8.171478
+  type: 'test'
+  ...
+# Subtest: V2 50 files then an immediate reload: all 50 are present
+ok 314 - V2 50 files then an immediate reload: all 50 are present
+  ---
+  duration_ms: 56.238102
+  type: 'test'
+  ...
+# Subtest: V3 mkdir/rm/list/stat/watch poll mtime and unwatch stops callbacks
+ok 315 - V3 mkdir/rm/list/stat/watch poll mtime and unwatch stops callbacks
+  ---
+  duration_ms: 135.80941
+  type: 'test'
+  ...
+# Subtest: V4 path normalization stays inside /workspace and rejects traversal
+ok 316 - V4 path normalization stays inside /workspace and rejects traversal
+  ---
+  duration_ms: 5.420943
+  type: 'test'
+  ...
+# Subtest: V5 symlinks work on memory, fail with ENOTSUP on OPFS
+ok 317 - V5 symlinks work on memory, fail with ENOTSUP on OPFS
+  ---
+  duration_ms: 12.532121
+  type: 'test'
+  ...
+# Subtest: O1 AsyncQueue is FIFO and never runs two operations at once
+ok 318 - O1 AsyncQueue is FIFO and never runs two operations at once
+  ---
+  duration_ms: 173.762719
+  type: 'test'
+  ...
+# Subtest: O2 OpfsBackend serializes concurrent writes and MainThreadOps flushes on close
+ok 319 - O2 OpfsBackend serializes concurrent writes and MainThreadOps flushes on close
+  ---
+  duration_ms: 8.322362
+  type: 'test'
+  ...
+# Subtest: O3 OPFS reads missing files as ENOENT instead of creating phantoms
+ok 320 - O3 OPFS reads missing files as ENOENT instead of creating phantoms
+  ---
+  duration_ms: 2.139004
+  type: 'test'
+  ...
+# Subtest: O4 OPFS fallback mkdir/list/stat/rm conformance
+ok 321 - O4 OPFS fallback mkdir/list/stat/rm conformance
+  ---
+  duration_ms: 2.314081
+  type: 'test'
+  ...
+# Subtest: O5 the browser writer is a worker-owned sync access handle; Node falls back
+ok 322 - O5 the browser writer is a worker-owned sync access handle; Node falls back
+  ---
+  duration_ms: 0.888045
+  type: 'test'
+  ...
+# Subtest: S1 navigator.locks lease: first tab writes, second is read-only, release frees it
+ok 323 - S1 navigator.locks lease: first tab writes, second is read-only, release frees it
+  ---
+  duration_ms: 6.111414
+  type: 'test'
+  ...
+# Subtest: S2 lock-file fallback: stale lease can be taken over, live lease cannot
+ok 324 - S2 lock-file fallback: stale lease can be taken over, live lease cannot
+  ---
+  duration_ms: 1.590101
+  type: 'test'
+  ...
+# Subtest: S3 SyncController flushes and beforeunload warns only while writes are pending
+ok 325 - S3 SyncController flushes and beforeunload warns only while writes are pending
+  ---
+  duration_ms: 11.012842
+  type: 'test'
+  ...
+# Subtest: S4 requestPersistentStorage asks persist() and reports quota
+ok 326 - S4 requestPersistentStorage asks persist() and reports quota
+  ---
+  duration_ms: 0.814806
+  type: 'test'
+  ...
+# Subtest: S5 Vfs.sync waits for the queue and calls the backend flush
+ok 327 - S5 Vfs.sync waits for the queue and calls the backend flush
+  ---
+  duration_ms: 3.184905
+  type: 'test'
+  ...
+# Subtest: A1 WebContainer fs adapter: write/read/list/stat/rm with monotonic mtime
+ok 328 - A1 WebContainer fs adapter: write/read/list/stat/rm with monotonic mtime
+  ---
+  duration_ms: 7.247636
+  type: 'test'
+  ...
+# Subtest: A2 wcvm fs adapter: same interface, sync() forwarded
+ok 329 - A2 wcvm fs adapter: same interface, sync() forwarded
+  ---
+  duration_ms: 1.395686
+  type: 'test'
+  ...
+# Subtest: A3 one-line backend switch: createVfsFromConfig memory
+ok 330 - A3 one-line backend switch: createVfsFromConfig memory
+  ---
+  duration_ms: 0.514599
+  type: 'test'
+  ...
+# Subtest: A4 task store persists beside the session in the VFS and reloads
+ok 331 - A4 task store persists beside the session in the VFS and reloads
+  ---
+  duration_ms: 1.580548
+  type: 'test'
+  ...
+# Subtest: T7 complete() surfaces typed TaskBlockedError with blocker ids
+ok 332 - T7 complete() surfaces typed TaskBlockedError with blocker ids
+  ---
+  duration_ms: 0.828434
+  type: 'test'
+  ...
+# Subtest: T8 MemoryTaskStorage backplane is shareable
+ok 333 - T8 MemoryTaskStorage backplane is shareable
+  ---
+  duration_ms: 0.426056
+  type: 'test'
+  ...
+# Subtest: parses 5-field cron and computes next/occurrences in UTC
+ok 334 - parses 5-field cron and computes next/occurrences in UTC
+  ---
+  duration_ms: 20.576606
+  type: 'test'
+  ...
+# Subtest: supports lists, ranges, steps, names and macros
+ok 335 - supports lists, ranges, steps, names and macros
+  ---
+  duration_ms: 3.222484
+  type: 'test'
+  ...
+# Subtest: day-of-month and day-of-week use Vixie OR semantics
+ok 336 - day-of-month and day-of-week use Vixie OR semantics
+  ---
+  duration_ms: 1.657493
+  type: 'test'
+  ...
+# Subtest: rejects invalid expressions and impossible dates
+ok 337 - rejects invalid expressions and impossible dates
+  ---
+  duration_ms: 15.978013
+  type: 'test'
+  ...
+# Subtest: creates, lists and deletes plans; runsWhileClosed is fixed false
+ok 338 - creates, lists and deletes plans; runsWhileClosed is fixed false
+  ---
+  duration_ms: 13.89212
+  type: 'test'
+  ...
+# Subtest: plans + events survive a reload through the same persistence
+ok 339 - plans + events survive a reload through the same persistence
+  ---
+  duration_ms: 2.973203
+  type: 'test'
+  ...
+# Subtest: VFS (OPFS) persistence round-trips plans
+ok 340 - VFS (OPFS) persistence round-trips plans
+  ---
+  duration_ms: 2.98819
+  type: 'test'
+  ...
+# Subtest: localStorage shim degrades to memory when storage throws
+ok 341 - localStorage shim degrades to memory when storage throws
+  ---
+  duration_ms: 0.951939
+  type: 'test'
+  ...
+# Subtest: writer lease makes the store read-only
+ok 342 - writer lease makes the store read-only
+  ---
+  duration_ms: 1.332852
+  type: 'test'
+  ...
+# Subtest: wake() after 5 closed minutes: one catch-up, one missed run
+ok 343 - wake() after 5 closed minutes: one catch-up, one missed run
+  ---
+  duration_ms: 23.365059
+  type: 'test'
+  ...
+# Subtest: wake() leaves a plan without overdue runs untouched
+ok 344 - wake() leaves a plan without overdue runs untouched
+  ---
+  duration_ms: 8.035225
+  type: 'test'
+  ...
+# Subtest: panel renders the honest copy and tab-bound status labels
+ok 345 - panel renders the honest copy and tab-bound status labels
+  ---
+  duration_ms: 52.583421
+  type: 'test'
+  ...
+# Subtest: in-tab ticker polls every 60s, fires once while open, and stops on unmount
+ok 346 - in-tab ticker polls every 60s, fires once while open, and stops on unmount
+  ---
+  duration_ms: 3.316714
+  type: 'test'
+  ...
+# Subtest: Worker D1: plan create writes a scheduled row; no execution API
+ok 347 - Worker D1: plan create writes a scheduled row; no execution API
+  ---
+  duration_ms: 186.540996
+  type: 'test'
+  ...
+# Subtest: Worker D1: rejects runsWhileClosed=true and unknown event kinds
+ok 348 - Worker D1: rejects runsWhileClosed=true and unknown event kinds
+  ---
+  duration_ms: 6.532917
+  type: 'test'
+  ...
+# Subtest: Worker D1: stores ran/missed/catch-up as one row each and lists plans/events
+ok 349 - Worker D1: stores ran/missed/catch-up as one row each and lists plans/events
+  ---
+  duration_ms: 27.515102
+  type: 'test'
+  ...
+# Subtest: Worker routing: OPTIONS, 503 without DB, schema, DELETE, route hook
+ok 350 - Worker routing: OPTIONS, 503 without DB, schema, DELETE, route hook
+  ---
+  duration_ms: 12.039856
+  type: 'test'
+  ...
+# Subtest: Worker source has no execution primitives (stores plans/logs only)
+ok 351 - Worker source has no execution primitives (stores plans/logs only)
+  ---
+  duration_ms: 0.693704
+  type: 'test'
+  ...
+# Subtest: all cron files state the page must stay open; no background claims
+ok 352 - all cron files state the page must stay open; no background claims
+  ---
+  duration_ms: 2.880511
+  type: 'test'
+  ...
+# Subtest: follow-up brief and event relay wording never promise a closed-page run
+ok 353 - follow-up brief and event relay wording never promise a closed-page run
+  ---
+  duration_ms: 3.224921
+  type: 'test'
+  ...
+# Subtest: B1 defaults snapshot reports remaining and is not exhausted
+ok 354 - B1 defaults snapshot reports remaining and is not exhausted
+  ---
+  duration_ms: 7.291781
+  type: 'test'
+  ...
+# Subtest: B2 test runs are reserved before execution and denied at the limit
+ok 355 - B2 test runs are reserved before execution and denied at the limit
+  ---
+  duration_ms: 9.792262
+  type: 'test'
+  ...
+# Subtest: B3 token overrun is recorded (not denied) and trips overrun
+ok 356 - B3 token overrun is recorded (not denied) and trips overrun
+  ---
+  duration_ms: 3.236303
+  type: 'test'
+  ...
+# Subtest: B4 wall-clock uses the injected clock and exhausts/overruns
+ok 357 - B4 wall-clock uses the injected clock and exhausts/overruns
+  ---
+  duration_ms: 1.863072
+  type: 'test'
+  ...
+# Subtest: B5 extend() resumes an exhausted budget; unlimited disables a dimension
+ok 358 - B5 extend() resumes an exhausted budget; unlimited disables a dimension
+  ---
+  duration_ms: 5.226325
+  type: 'test'
+  ...
+# Subtest: C1 capOutput keeps head+tail, elides the middle, stays under the cap
+ok 359 - C1 capOutput keeps head+tail, elides the middle, stays under the cap
+  ---
+  duration_ms: 60.271488
+  type: 'test'
+  ...
+# Subtest: C2 runner truncates a 10MB test log to the cap with an elision marker
+ok 360 - C2 runner truncates a 10MB test log to the cap with an elision marker
+  ---
+  duration_ms: 185.576492
+  type: 'test'
+  ...
+# Subtest: C3 run_tests through the real agent loop leaves a small elided observation in the transcript
+ok 361 - C3 run_tests through the real agent loop leaves a small elided observation in the transcript
+  ---
+  duration_ms: 2114.948265
+  type: 'test'
+  ...
+# Subtest: D1 tools declare scoped schema and build file/pattern scoped commands
+ok 362 - D1 tools declare scoped schema and build file/pattern scoped commands
+  ---
+  duration_ms: 1.910294
+  type: 'test'
+  ...
+# Subtest: D2 run_tests returns EBUDGET (isError) when the test-run budget is spent
+ok 363 - D2 run_tests returns EBUDGET (isError) when the test-run budget is spent
+  ---
+  duration_ms: 1.369587
+  type: 'test'
+  ...
+# Subtest: E1 known lint error: loop fixes it, tests go green, stays within budget
+ok 364 - E1 known lint error: loop fixes it, tests go green, stays within budget
+  ---
+  duration_ms: 14.196551
+  type: 'test'
+  ...
+# Subtest: E2 test-run budget of 1: runs one test then stops at 'budget exhausted, resume?'
+ok 365 - E2 test-run budget of 1: runs one test then stops at 'budget exhausted, resume?'
+  ---
+  duration_ms: 3.234974
+  type: 'test'
+  ...
+# Subtest: E3 generous budget but no progress: hard maxRounds ceiling stops the loop
+ok 366 - E3 generous budget but no progress: hard maxRounds ceiling stops the loop
+  ---
+  duration_ms: 15.580848
+  type: 'test'
+  ...
+# Subtest: E4 bypass flag skips the gate entirely (rollback path)
+ok 367 - E4 bypass flag skips the gate entirely (rollback path)
+  ---
+  duration_ms: 2.210912
+  type: 'test'
+  ...
+# Subtest: E5 BudgetExhaustedError is the typed error the runner raises past the limit
+ok 368 - E5 BudgetExhaustedError is the typed error the runner raises past the limit
+  ---
+  duration_ms: 1.380686
+  type: 'test'
+  ...
+# {"pi_log":1,"level":"warn","kind":"system","msg":"d1 log write failed","attrs":{"code":"D1_LOG_NO_DB","source":"mcp_proxy","reason":"DB binding missing (DB env var / logs table not configured)","status":403}}
+# Subtest: W1 allowlisted server: Worker proxies JSON-RPC, forwards session only, logs D1
+ok 369 - W1 allowlisted server: Worker proxies JSON-RPC, forwards session only, logs D1
+  ---
+  duration_ms: 95.034534
+  type: 'test'
+  ...
+# Subtest: W2 non-allowlisted server returns 403 and is logged
+ok 370 - W2 non-allowlisted server returns 403 and is logged
+  ---
+  duration_ms: 4.396265
+  type: 'test'
+  ...
+# Subtest: W3 empty allowlist refuses every server (default has no servers)
+ok 371 - W3 empty allowlist refuses every server (default has no servers)
+  ---
+  duration_ms: 2.726574
+  type: 'test'
+  ...
+# Subtest: W4 SSRF, non-https and redirect targets are refused
+ok 372 - W4 SSRF, non-https and redirect targets are refused
+  ---
+  duration_ms: 5.627001
+  type: 'test'
+  ...
+# Subtest: W5 route hook + diagnostic + parsing helpers
+ok 373 - W5 route hook + diagnostic + parsing helpers
+  ---
+  duration_ms: 3.636301
+  type: 'test'
+  ...
+# Subtest: C1 client initialize + listTools + callTool over JSON through the Worker
+ok 374 - C1 client initialize + listTools + callTool over JSON through the Worker
+  ---
+  duration_ms: 14.040446
+  type: 'test'
+  ...
+# Subtest: C2 client parses an SSE (text/event-stream) response
+ok 375 - C2 client parses an SSE (text/event-stream) response
+  ---
+  duration_ms: 9.869765
+  type: 'test'
+  ...
+# Subtest: C3 client surfaces JSON-RPC and HTTP errors
+ok 376 - C3 client surfaces JSON-RPC and HTTP errors
+  ---
+  duration_ms: 9.76182
+  type: 'test'
+  ...
+# Subtest: C4 timeout and abort both cancel the in-flight fetch
+ok 377 - C4 timeout and abort both cancel the in-flight fetch
+  ---
+  duration_ms: 77.918374
+  type: 'test'
+  ...
+# Subtest: T1 read-only gate hides write tools by default; allowlist reveals them
+ok 378 - T1 read-only gate hides write tools by default; allowlist reveals them
+  ---
+  duration_ms: 5.205512
+  type: 'test'
+  ...
+# Subtest: T2 a real agent turn calls a read-only MCP tool through the Worker and gets the result
+ok 379 - T2 a real agent turn calls a read-only MCP tool through the Worker and gets the result
+  ---
+  duration_ms: 1828.040736
+  type: 'test'
+  ...
+# Subtest: T3 MCP tool spend is recorded into the turn ledger
+ok 380 - T3 MCP tool spend is recorded into the turn ledger
+  ---
+  duration_ms: 8.87401
+  type: 'test'
+  ...
+# Subtest: T4 MCP tools never collide with Skills tools; combineTools dedupes
+ok 381 - T4 MCP tools never collide with Skills tools; combineTools dedupes
+  ---
+  duration_ms: 2.29287
+  type: 'test'
+  ...
+# Subtest: wave3 shell mounts Composer/SessionTree/TaskPanel/Approval/DiffPreview/CronPanel/McpTools/Terminal
+ok 382 - wave3 shell mounts Composer/SessionTree/TaskPanel/Approval/DiffPreview/CronPanel/McpTools/Terminal
+  ---
+  duration_ms: 138.899092
+  type: 'test'
+  ...
+# Subtest: budget gate marks the exhausted dimension
+ok 383 - budget gate marks the exhausted dimension
+  ---
+  duration_ms: 8.477421
+  type: 'test'
+  ...
+# Subtest: MCP registry exposes read-only tools and hides writes by default
+ok 384 - MCP registry exposes read-only tools and hides writes by default
+  ---
+  duration_ms: 9.886544
+  type: 'test'
+  ...
+# Subtest: MCP registry can expose an explicitly allowlisted write tool
+ok 385 - MCP registry can expose an explicitly allowlisted write tool
+  ---
+  duration_ms: 1.363052
+  type: 'test'
+  ...
+# Subtest: MCP registry records a failing source instead of throwing
+ok 386 - MCP registry records a failing source instead of throwing
+  ---
+  duration_ms: 2.78282
+  type: 'test'
+  ...
+# Subtest: withMcpProxy routes /api/mcp and delegates everything else
+ok 387 - withMcpProxy routes /api/mcp and delegates everything else
+  ---
+  duration_ms: 185.627665
+  type: 'test'
+  ...
+# Subtest: F1: 环境探针可机读（四道闸门逐条有开合 + 实测值）
+ok 388 - F1: 环境探针可机读（四道闸门逐条有开合 + 实测值）
+  ---
+  duration_ms: 5.637897
+  type: 'test'
+  ...
+# Subtest: F1: 缺哪道闸门就点名哪道（page.coi / page.sab 缺席时同样点名）
+ok 389 - F1: 缺哪道闸门就点名哪道（page.coi / page.sab 缺席时同样点名）
+  ---
+  duration_ms: 0.765597
+  type: 'test'
+  ...
+# Subtest: F1: 桥未初始化 ⇒ 文件 IO 用例一律 BLOCKED-ENV（不是 PASS、不是 FAIL）
+ok 390 - F1: 桥未初始化 ⇒ 文件 IO 用例一律 BLOCKED-ENV（不是 PASS、不是 FAIL）
+  ---
+  duration_ms: 1.141117
+  type: 'test'
+  ...
+# Subtest: F1: BLOCKED-ENV 与 PASS/FAIL 三态互斥，且 JSON 可往返
+ok 391 - F1: BLOCKED-ENV 与 PASS/FAIL 三态互斥，且 JSON 可往返
+  ---
+  duration_ms: 1.128144
+  type: 'test'
+  ...
+# Subtest: F1: 真机探针锚定在该页面的既有钩子上（不是 mock）
+ok 392 - F1: 真机探针锚定在该页面的既有钩子上（不是 mock）
+  ---
+  duration_ms: 1.966213
+  type: 'test'
+  ...
+# Subtest: F1: ACAO 口径——只给 stackblitz.com 的 allowlist 不算「本站可读」
+ok 393 - F1: ACAO 口径——只给 stackblitz.com 的 allowlist 不算「本站可读」
+  ---
+  duration_ms: 0.498009
+  type: 'test'
+  ...
+# Subtest: V-FS-1: fs API 侧 mount 可见 ⇒ PASS（与桥无关）
+ok 394 - V-FS-1: fs API 侧 mount 可见 ⇒ PASS（与桥无关）
+  ---
+  duration_ms: 0.47115
+  type: 'test'
+  ...
+# Subtest: V-FS-1: fs API 侧 mount 不可见 ⇒ FAIL（不许 BLOCKED-ENV 糊过去）
+ok 395 - V-FS-1: fs API 侧 mount 不可见 ⇒ FAIL（不许 BLOCKED-ENV 糊过去）
+  ---
+  duration_ms: 0.439341
+  type: 'test'
+  ...
+# Subtest: V-FS-2: 闸门全开 + 进程读回一致 ⇒ PASS
+ok 396 - V-FS-2: 闸门全开 + 进程读回一致 ⇒ PASS
+  ---
+  duration_ms: 0.835574
+  type: 'test'
+  ...
+# Subtest: V-FS-2: 进程读失败 + 闸门未开 ⇒ BLOCKED-ENV 并点名缺失闸门（1937 姿态）
+ok 397 - V-FS-2: 进程读失败 + 闸门未开 ⇒ BLOCKED-ENV 并点名缺失闸门（1937 姿态）
+  ---
+  duration_ms: 1.037422
+  type: 'test'
+  ...
+# Subtest: V-FS-2: 进程读失败 + 闸门全开 ⇒ FAIL（真回归，不能甩给环境）
+ok 398 - V-FS-2: 进程读失败 + 闸门全开 ⇒ FAIL（真回归，不能甩给环境）
+  ---
+  duration_ms: 0.406141
+  type: 'test'
+  ...
+# Subtest: V-FS-2: 闸门关着但进程读实际成功 ⇒ PASS + nonBearingGates（记录而非假 BLOCKED）
+ok 399 - V-FS-2: 闸门关着但进程读实际成功 ⇒ PASS + nonBearingGates（记录而非假 BLOCKED）
+  ---
+  duration_ms: 0.266554
+  type: 'test'
+  ...
+# Subtest: V-FS-2: 读到了内容但不等于 mount 哨兵 ⇒ FAIL（防串话）
+ok 400 - V-FS-2: 读到了内容但不等于 mount 哨兵 ⇒ FAIL（防串话）
+  ---
+  duration_ms: 0.259912
+  type: 'test'
+  ...
+# Subtest: V-FS-3: 进程写 → fs API 读回一致 ⇒ PASS
+ok 401 - V-FS-3: 进程写 → fs API 读回一致 ⇒ PASS
+  ---
+  duration_ms: 0.232699
+  type: 'test'
+  ...
+# Subtest: V-FS-3: 进程写失败 + 闸门未开 ⇒ BLOCKED-ENV
+ok 402 - V-FS-3: 进程写失败 + 闸门未开 ⇒ BLOCKED-ENV
+  ---
+  duration_ms: 3.321712
+  type: 'test'
+  ...
+# Subtest: V-FS-3: 写成功但 fs API 读回内容不一致 ⇒ FAIL
+ok 403 - V-FS-3: 写成功但 fs API 读回内容不一致 ⇒ FAIL
+  ---
+  duration_ms: 0.289466
+  type: 'test'
+  ...
+# Subtest: V-FS-2/V-FS-3 分层：fs API 可见 + 进程不可见 ⇒ 一绿一 BLOCKED-ENV（1937 假绿场景）
+ok 404 - V-FS-2/V-FS-3 分层：fs API 可见 + 进程不可见 ⇒ 一绿一 BLOCKED-ENV（1937 假绿场景）
+  ---
+  duration_ms: 0.615703
+  type: 'test'
+  ...
+# Subtest: V-NEG-1: 读「从未存在的文件」按预期 ENOENT ⇒ PASS
+ok 405 - V-NEG-1: 读「从未存在的文件」按预期 ENOENT ⇒ PASS
+  ---
+  duration_ms: 0.228198
+  type: 'test'
+  ...
+# Subtest: V-NEG-1: 反向探针意外成功 ⇒ FAIL（防假绿/防串话）
+ok 406 - V-NEG-1: 反向探针意外成功 ⇒ FAIL（防假绿/防串话）
+  ---
+  duration_ms: 0.220562
+  type: 'test'
+  ...
+# Subtest: V-NEG-1: 失败原因不是 ENOENT 类 ⇒ FAIL（无法归因按红处理）
+ok 407 - V-NEG-1: 失败原因不是 ENOENT 类 ⇒ FAIL（无法归因按红处理）
+  ---
+  duration_ms: 0.40901
+  type: 'test'
+  ...
+# Subtest: F3 消融护栏: 桥未初始化却出现 PASS ⇒ guardNoFalseGreen 抛出（消融必须变红）
+ok 408 - F3 消融护栏: 桥未初始化却出现 PASS ⇒ guardNoFalseGreen 抛出（消融必须变红）
+  ---
+  duration_ms: 4.965627
+  type: 'test'
+  ...
+# Subtest: F3 消融护栏: V-FS-2 在桥断姿态下不得判 PASS（消融的直接断言）
+ok 409 - F3 消融护栏: V-FS-2 在桥断姿态下不得判 PASS（消融的直接断言）
+  ---
+  duration_ms: 0.243676
+  type: 'test'
+  ...
+# Subtest: F3 自检: 门禁源码必须真的包含 BLOCKED-ENV / V-NEG-1 分支（防被静默阉割）
+ok 410 - F3 自检: 门禁源码必须真的包含 BLOCKED-ENV / V-NEG-1 分支（防被静默阉割）
+  ---
+  duration_ms: 1.104093
+  type: 'test'
+  ...
+# Subtest: task localStorage document never persists secret bytes
+ok 411 - task localStorage document never persists secret bytes
+  ---
+  duration_ms: 6.495618
+  type: 'test'
+  ...
+# Subtest: cron localStorage document never persists secret bytes
+ok 412 - cron localStorage document never persists secret bytes
+  ---
+  duration_ms: 1.527069
+  type: 'test'
+  ...
+# Subtest: vendored snapshot matches _meta and ships the registry providers
+ok 413 - vendored snapshot matches _meta and ships the registry providers
+  ---
+  duration_ms: 2.368161
+  type: 'test'
+  ...
+# Subtest: zero-cost coding-plan placeholders were excluded at vendor time
+ok 414 - zero-cost coding-plan placeholders were excluded at vendor time
+  ---
+  duration_ms: 1.412215
+  type: 'test'
+  ...
+# Subtest: prices come from models.dev with provenance
+ok 415 - prices come from models.dev with provenance
+  ---
+  duration_ms: 0.591722
+  type: 'test'
+  ...
+# Subtest: fallback prices are only allowed with costSource/asOf stamps
+ok 416 - fallback prices are only allowed with costSource/asOf stamps
+  ---
+  duration_ms: 0.882877
+  type: 'test'
+  ...
+# Subtest: makePriceCost is pluggable into the usage contract
+ok 417 - makePriceCost is pluggable into the usage contract
+  ---
+  duration_ms: 0.559057
+  type: 'test'
+  ...
+# Subtest: catalog panel shows snapshot date and model count, warns after 14 days
+ok 418 - catalog panel shows snapshot date and model count, warns after 14 days
+  ---
+  duration_ms: 1.540759
+  type: 'test'
+  ...
+# Subtest: loadVendoredCatalog validates counts through an injected JSON fetcher
+ok 419 - loadVendoredCatalog validates counts through an injected JSON fetcher
+  ---
+  duration_ms: 9.689359
+  type: 'test'
+  ...
+# Subtest: parseMeta enforces the model-count guard
+ok 420 - parseMeta enforces the model-count guard
+  ---
+  duration_ms: 4.887615
+  type: 'test'
+  ...
+# Subtest: Pi 1.6.1 taxonomy: 525/gateway/ratelimit retryable, overflow not retried, quota fatal
+ok 421 - Pi 1.6.1 taxonomy: 525/gateway/ratelimit retryable, overflow not retried, quota fatal
+  ---
+  duration_ms: 17.490913
+  type: 'test'
+  ...
+# Subtest: primary provider fails with 500, fallback completes the turn with 2 metered attempts
+ok 422 - primary provider fails with 500, fallback completes the turn with 2 metered attempts
+  ---
+  duration_ms: 1680.827151
+  type: 'test'
+  ...
+# Subtest: context overflow does NOT fall back (that is compaction's job)
+ok 423 - context overflow does NOT fall back (that is compaction's job)
+  ---
+  duration_ms: 1.270299
+  type: 'test'
+  ...
+# Subtest: fatal errors stop the chain immediately
+ok 424 - fatal errors stop the chain immediately
+  ---
+  duration_ms: 1.362723
+  type: 'test'
+  ...
+# Subtest: proxy fetch sends the same x-opencode-session UUID on every request of one stream
+ok 425 - proxy fetch sends the same x-opencode-session UUID on every request of one stream
+  ---
+  duration_ms: 436.056151
+  type: 'test'
+  ...
+# Subtest: proxy fetch without a session id stays harmless for non-OpenCode upstreams
+ok 426 - proxy fetch without a session id stays harmless for non-OpenCode upstreams
+  ---
+  duration_ms: 3.42909
+  type: 'test'
+  ...
+# Subtest: a new session gets a new UUID, written to the session JSONL header
+ok 427 - a new session gets a new UUID, written to the session JSONL header
+  ---
+  duration_ms: 27.610005
+  type: 'test'
+  ...
+# Subtest: billed provider cost overrides the catalog estimate via totalFromProvider
+ok 428 - billed provider cost overrides the catalog estimate via totalFromProvider
+  ---
+  duration_ms: 1.897858
+  type: 'test'
+  ...
+# Subtest: without a billed cost, catalog pricing wins; Pi estimate is last resort
+ok 429 - without a billed cost, catalog pricing wins; Pi estimate is last resort
+  ---
+  duration_ms: 0.534599
+  type: 'test'
+  ...
+# Subtest: contract totalFromProvider override semantics are respected
+ok 430 - contract totalFromProvider override semantics are respected
+  ---
+  duration_ms: 2.532945
+  type: 'test'
+  ...
+# Subtest: turn ledger aggregates attempts; condenser spend stays separate
+ok 431 - turn ledger aggregates attempts; condenser spend stays separate
+  ---
+  duration_ms: 1.887906
+  type: 'test'
+  ...
+# Subtest: recording the same usage id twice replaces instead of double counting
+ok 432 - recording the same usage id twice replaces instead of double counting
+  ---
+  duration_ms: 0.381501
+  type: 'test'
+  ...
+# Subtest: usage id helpers are stable and namespaced
+ok 433 - usage id helpers are stable and namespaced
+  ---
+  duration_ms: 0.254537
+  type: 'test'
+  ...
+# Subtest: registers only subpath factories (never providers/all)
+ok 434 - registers only subpath factories (never providers/all)
+  ---
+  duration_ms: 17.243137
+  type: 'test'
+  ...
+# Subtest: disabling a provider removes it from the live collection without rebuild
+ok 435 - disabling a provider removes it from the live collection without rebuild
+  ---
+  duration_ms: 3.138406
+  type: 'test'
+  ...
+# Subtest: setEnabledIds applies settings in one pass and ignores unknown ids
+ok 436 - setEnabledIds applies settings in one pass and ignores unknown ids
+  ---
+  duration_ms: 0.606599
+  type: 'test'
+  ...
+# Subtest: status feeds the settings panel and notifies subscribers
+ok 437 - status feeds the settings panel and notifies subscribers
+  ---
+  duration_ms: 3.891606
+  type: 'test'
+  ...
+# Subtest: save → list → get round-trips the exact JSONL through the backend
+ok 438 - save → list → get round-trips the exact JSONL through the backend
+  ---
+  duration_ms: 18.47513
+  type: 'test'
+  ...
+# Subtest: records are stored one key per session and listed newest-first
+ok 439 - records are stored one key per session and listed newest-first
+  ---
+  duration_ms: 17.84654
+  type: 'test'
+  ...
+# Subtest: remove drops the record and its index entry; unknown ids are a no-op
+ok 440 - remove drops the record and its index entry; unknown ids are a no-op
+  ---
+  duration_ms: 6.030856
+  type: 'test'
+  ...
+# Subtest: a corrupt payload is quarantined, other sessions still restore
+ok 441 - a corrupt payload is quarantined, other sessions still restore
+  ---
+  duration_ms: 7.856513
+  type: 'test'
+  ...
+# Subtest: a corrupt index is rebuilt from record keys instead of showing an empty list
+ok 442 - a corrupt index is rebuilt from record keys instead of showing an empty list
+  ---
+  duration_ms: 3.907412
+  type: 'test'
+  ...
+# Subtest: a structurally invalid record is refused at save time
+ok 443 - a structurally invalid record is refused at save time
+  ---
+  duration_ms: 0.612766
+  type: 'test'
+  ...
+# Subtest: secret values never reach the persisted bytes
+ok 444 - secret values never reach the persisted bytes
+  ---
+  duration_ms: 6.141575
+  type: 'test'
+  ...
+# Subtest: redactSecrets ignores trivial strings and leaves clean text untouched
+ok 445 - redactSecrets ignores trivial strings and leaves clean text untouched
+  ---
+  duration_ms: 0.543742
+  type: 'test'
+  ...
+# Subtest: count ceiling evicts the oldest sessions and keeps the newest
+ok 446 - count ceiling evicts the oldest sessions and keeps the newest
+  ---
+  duration_ms: 6.06678
+  type: 'test'
+  ...
+# Subtest: byte ceiling evicts oldest records but never the newest
+ok 447 - byte ceiling evicts oldest records but never the newest
+  ---
+  duration_ms: 4.209447
+  type: 'test'
+  ...
+# Subtest: an oversized single snapshot is refused, not silently truncated
+ok 448 - an oversized single snapshot is refused, not silently truncated
+  ---
+  duration_ms: 5.162143
+  type: 'test'
+  ...
+# Subtest: no backend degrades to an honest no-op, never a fake durable write
+ok 449 - no backend degrades to an honest no-op, never a fake durable write
+  ---
+  duration_ms: 0.469955
+  type: 'test'
+  ...
+# Subtest: write failures are reported, not swallowed as success
+ok 450 - write failures are reported, not swallowed as success
+  ---
+  duration_ms: 0.480901
+  type: 'test'
+  ...
+# Subtest: backend resolution prefers IndexedDB, then localStorage, then memory
+ok 451 - backend resolution prefers IndexedDB, then localStorage, then memory
+  ---
+  duration_ms: 3.176803
+  type: 'test'
+  ...
+# Subtest: localStorage fallback keeps one key per session and deletes on remove
+ok 452 - localStorage fallback keeps one key per session and deletes on remove
+  ---
+  duration_ms: 6.545319
+  type: 'test'
+  ...
+# Subtest: SessionStore.remove erases one session and keeps the rest persisted
+ok 453 - SessionStore.remove erases one session and keeps the rest persisted
+  ---
+  duration_ms: 5.136748
+  type: 'test'
+  ...
+# Subtest: SessionStore hovers to the byte ceiling instead of growing past it
+ok 454 - SessionStore hovers to the byte ceiling instead of growing past it
+  ---
+  duration_ms: 340.342933
+  type: 'test'
+  ...
+# Subtest: SessionStore.merge hydrates IDB records, newest wins, malformed ignored
+ok 455 - SessionStore.merge hydrates IDB records, newest wins, malformed ignored
+  ---
+  duration_ms: 4.749799
+  type: 'test'
+  ...
+# Subtest: SessionStore tracks the active session id for refresh restore
+ok 456 - SessionStore tracks the active session id for refresh restore
+  ---
+  duration_ms: 0.407185
+  type: 'test'
+  ...
+# Subtest: MAX_HISTORY_RECORDS stays aligned with the UI list ceiling
+ok 457 - MAX_HISTORY_RECORDS stays aligned with the UI list ceiling
+  ---
+  duration_ms: 0.150711
+  type: 'test'
+  ...
+# Subtest: localStorage mirror never persists secret bytes (F1 sink A)
+ok 458 - localStorage mirror never persists secret bytes (F1 sink A)
+  ---
+  duration_ms: 1.080593
+  type: 'test'
+  ...
+# Subtest: structural credential shapes are scrubbed even without a whitelist entry
+ok 459 - structural credential shapes are scrubbed even without a whitelist entry
+  ---
+  duration_ms: 0.517345
+  type: 'test'
+  ...
+# Subtest: history localStorage fallback never persists secret bytes (F1 sink B)
+ok 460 - history localStorage fallback never persists secret bytes (F1 sink B)
+  ---
+  duration_ms: 7.617329
+  type: 'test'
+  ...
+# Subtest: expanded whitelist covers provider key and every MCP auth header
+ok 461 - expanded whitelist covers provider key and every MCP auth header
+  ---
+  duration_ms: 7.378665
+  type: 'test'
+  ...
+# Subtest: inMemory starts empty and appends a parent chain
+ok 462 - inMemory starts empty and appends a parent chain
+  ---
+  duration_ms: 25.86865
+  type: 'test'
+  ...
+# Subtest: navigateTree moves the write pointer to an earlier entry
+ok 463 - navigateTree moves the write pointer to an earlier entry
+  ---
+  duration_ms: 2.890416
+  type: 'test'
+  ...
+# Subtest: acceptance \#3 — revert then fork creates a branch with a summary
+ok 464 - acceptance \#3 — revert then fork creates a branch with a summary
+  ---
+  duration_ms: 6.630753
+  type: 'test'
+  ...
+# Subtest: fork auto-summary truncates and includes abandoned assistant text
+ok 465 - fork auto-summary truncates and includes abandoned assistant text
+  ---
+  duration_ms: 1.883784
+  type: 'test'
+  ...
+# Subtest: fork without a prior navigate throws unless fromId is given
+ok 466 - fork without a prior navigate throws unless fromId is given
+  ---
+  duration_ms: 0.558379
+  type: 'test'
+  ...
+# Subtest: JSONL round-trips entries through the manager
+ok 467 - JSONL round-trips entries through the manager
+  ---
+  duration_ms: 0.873866
+  type: 'test'
+  ...
+# Subtest: custom ids let tests reason about the tree
+ok 468 - custom ids let tests reason about the tree
+  ---
+  duration_ms: 3.218257
+  type: 'test'
+  ...
+# Subtest: treeNodeLabel marks entry types and previews text
+ok 469 - treeNodeLabel marks entry types and previews text
+  ---
+  duration_ms: 23.800169
+  type: 'test'
+  ...
+# Subtest: acceptance \#3 — the tree renders the branch and its summary
+ok 470 - acceptance \#3 — the tree renders the branch and its summary
+  ---
+  duration_ms: 82.401924
+  type: 'test'
+  ...
+# Subtest: empty session renders an explicit empty state
+ok 471 - empty session renders an explicit empty state
+  ---
+  duration_ms: 3.371475
+  type: 'test'
+  ...
+# Subtest: the four metadata entry kinds render dedicated markers and copy
+ok 472 - the four metadata entry kinds render dedicated markers and copy
+  ---
+  duration_ms: 151.426151
+  type: 'test'
+  ...
+# Subtest: treeNodeLabel carries the same semantics for each kind
+ok 473 - treeNodeLabel carries the same semantics for each kind
+  ---
+  duration_ms: 7.221091
+  type: 'test'
+  ...
+# Subtest: label entries without a label render the clear action
+ok 474 - label entries without a label render the clear action
+  ---
+  duration_ms: 0.365319
+  type: 'test'
+  ...
+# Subtest: parseFrontmatter reads scalars and inline arrays
+ok 475 - parseFrontmatter reads scalars and inline arrays
+  ---
+  duration_ms: 16.757126
+  type: 'test'
+  ...
+# Subtest: parseFrontmatter tolerates files without frontmatter
+ok 476 - parseFrontmatter tolerates files without frontmatter
+  ---
+  duration_ms: 5.217401
+  type: 'test'
+  ...
+# Subtest: parseSkillFile defaults name to the directory and version to 0.0.0
+ok 477 - parseSkillFile defaults name to the directory and version to 0.0.0
+  ---
+  duration_ms: 5.956753
+  type: 'test'
+  ...
+# Subtest: SkillRegistry.load reads metadata from an in-memory source
+ok 478 - SkillRegistry.load reads metadata from an in-memory source
+  ---
+  duration_ms: 7.512057
+  type: 'test'
+  ...
+# Subtest: skills placed under skills/ appear as agent tools (real repo dir)
+ok 479 - skills placed under skills/ appear as agent tools (real repo dir)
+  ---
+  duration_ms: 53.268857
+  type: 'test'
+  ...
+# Subtest: skills are accepted into a WaveAgent tool list
+ok 480 - skills are accepted into a WaveAgent tool list
+  ---
+  duration_ms: 9.917379
+  type: 'test'
+  ...
+# Subtest: behavior changes with vs without the write-tests skill
+ok 481 - behavior changes with vs without the write-tests skill
+  ---
+  duration_ms: 18.520409
+  type: 'test'
+  ...
+# Subtest: TerminalBuffer accumulates lines and notifies subscribers
+ok 482 - TerminalBuffer accumulates lines and notifies subscribers
+  ---
+  duration_ms: 11.528606
+  type: 'test'
+  ...
+# Subtest: acceptance \#4 — terminal shows live test output as it streams
+ok 483 - acceptance \#4 — terminal shows live test output as it streams
+  ---
+  duration_ms: 3.190214
+  type: 'test'
+  ...
+# Subtest: read-only history formats without the command prefix
+ok 484 - read-only history formats without the command prefix
+  ---
+  duration_ms: 0.973508
+  type: 'test'
+  ...
+# Subtest: approval \#2 — a typed command is not run until approved
+ok 485 - approval \#2 — a typed command is not run until approved
+  ---
+  duration_ms: 52.048123
+  type: 'test'
+  ...
+# Subtest: rejected command is skipped
+ok 486 - rejected command is skipped
+  ---
+  duration_ms: 22.577669
+  type: 'test'
+  ...
+# Subtest: Terminal renders history and an approval-gated input
+ok 487 - Terminal renders history and an approval-gated input
+  ---
+  duration_ms: 84.71788
+  type: 'test'
+  ...
+# Subtest: WebContainer backend writes a file and reads it back through jsh-compatible spawn
+ok 488 - WebContainer backend writes a file and reads it back through jsh-compatible spawn
+  ---
+  duration_ms: 50.707554
+  type: 'test'
+  ...
+# Subtest: Pyodide backend prints through stdout hooks (stdlib path)
+ok 489 - Pyodide backend prints through stdout hooks (stdlib path)
+  ---
+  duration_ms: 12.188419
+  type: 'test'
+  ...
+# Subtest: QuickJS backend evaluates restricted JavaScript in a vm sandbox
+ok 490 - QuickJS backend evaluates restricted JavaScript in a vm sandbox
+  ---
+  duration_ms: 7.091166
+  type: 'test'
+  ...
+# Subtest: capability gaps are explicit errors, never fake successes
+ok 491 - capability gaps are explicit errors, never fake successes
+  ---
+  duration_ms: 2.518013
+  type: 'test'
+  ...
+# Subtest: keepTailUtf8 keeps the tail and never splits a code point
+ok 492 - keepTailUtf8 keeps the tail and never splits a code point
+  ---
+  duration_ms: 0.501261
+  type: 'test'
+  ...
+# Subtest: unknown tool names and unknown languages return isError with a stable code
+ok 493 - unknown tool names and unknown languages return isError with a stable code
+  ---
+  duration_ms: 2.500797
+  type: 'test'
+  ...
+# Subtest: 2000 lines and 50 KiB pass unchanged; the first extra line/byte overflows to OPFS
+ok 494 - 2000 lines and 50 KiB pass unchanged; the first extra line/byte overflows to OPFS
+  ---
+  duration_ms: 15.44602
+  type: 'test'
+  ...
+# Subtest: budget guard refuses the next tool call before execution and records the denial
+ok 495 - budget guard refuses the next tool call before execution and records the denial
+  ---
+  duration_ms: 5.933739
+  type: 'test'
+  ...
+# Subtest: VFS syncs at both tool-call boundaries through the host-owned adapter
+ok 496 - VFS syncs at both tool-call boundaries through the host-owned adapter
+  ---
+  duration_ms: 7.301237
+  type: 'test'
+  ...
+# Subtest: file writes trigger the budgeted lint/test gate; non-writes do not
+ok 497 - file writes trigger the budgeted lint/test gate; non-writes do not
+  ---
+  duration_ms: 9.494273
+  type: 'test'
+  ...
+# Subtest: lint/test gate budget exhaustion is surfaced as EBUDGET, not a silent pass
+ok 498 - lint/test gate budget exhaustion is surfaced as EBUDGET, not a silent pass
+  ---
+  duration_ms: 5.369657
+  type: 'test'
+  ...
+# The current testing environment is not configured to support act(...)
+# The current testing environment is not configured to support act(...)
+# The current testing environment is not configured to support act(...)
+# The current testing environment is not configured to support act(...)
+# Subtest: session store starts empty, persists real JSONL, and derives summaries
+ok 499 - session store starts empty, persists real JSONL, and derives summaries
+  ---
+  duration_ms: 35.817687
+  type: 'test'
+  ...
+# Subtest: fresh shell shows an honest empty state instead of seeded demo content
+ok 500 - fresh shell shows an honest empty state instead of seeded demo content
+  ---
+  duration_ms: 548.027784
+  type: 'test'
+  ...
+# Subtest: assistant fenced blocks render as code cards with a copy button, not literal backticks
+ok 501 - assistant fenced blocks render as code cards with a copy button, not literal backticks
+  ---
+  duration_ms: 228.992984
+  type: 'test'
+  ...
+# The current testing environment is not configured to support act(...)
+# The current testing environment is not configured to support act(...)
+# The current testing environment is not configured to support act(...)
+# The current testing environment is not configured to support act(...)
+# The current testing environment is not configured to support act(...)
+# The current testing environment is not configured to support act(...)
+# The current testing environment is not configured to support act(...)
+# Error: Uncaught [TypeError: activeElement$1.attachEvent is not a function]
+#     at reportException (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/helpers/runtime-script-errors.js:66:24)
+#     at innerInvokeEventListeners (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:353:9)
+#     at invokeEventListeners (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:286:3)
+#     at HTMLTextAreaElementImpl._dispatch (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:233:9)
+#     at exports.fireFocusEventWithTargetAdjustment (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/helpers/focusing.js:103:10)
+#     at HTMLTextAreaElementImpl.focus (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/nodes/HTMLOrSVGElement-impl.js:72:14)
+#     at HTMLTextAreaElement.focus (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/generated/HTMLElement.js:128:34)
+#     at Window.<anonymous> (file:///tmp/oa-obs3-full-3/src/app/wave3-app.js:358:76)
+#     at Timeout.task [as _onTimeout] (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/browser/Window.js:579:19)
+#     at listOnTimeout (node:internal/timers:585:17) TypeError: activeElement$1.attachEvent is not a function
+#     at handleEventsForInputEventPolyfill (/work/oa-rebuild-ba54b5/node_modules/react-dom/cjs/react-dom-client.development.js:3755:27)
+#     at /work/oa-rebuild-ba54b5/node_modules/react-dom/cjs/react-dom-client.development.js:21299:15
+#     at batchedUpdates$1 (/work/oa-rebuild-ba54b5/node_modules/react-dom/cjs/react-dom-client.development.js:3437:40)
+#     at dispatchEventForPluginEventSystem (/work/oa-rebuild-ba54b5/node_modules/react-dom/cjs/react-dom-client.development.js:21008:7)
+#     at dispatchEvent (/work/oa-rebuild-ba54b5/node_modules/react-dom/cjs/react-dom-client.development.js:26142:11)
+#     at dispatchDiscreteEvent (/work/oa-rebuild-ba54b5/node_modules/react-dom/cjs/react-dom-client.development.js:26110:11)
+#     at HTMLDivElement.callTheUserObjectsOperation (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/generated/EventListener.js:26:30)
+#     at innerInvokeEventListeners (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:350:25)
+#     at invokeEventListeners (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:286:3)
+#     at HTMLTextAreaElementImpl._dispatch (/work/oa-rebuild-ba54b5/node_modules/jsdom/lib/jsdom/living/events/EventTarget-impl.js:233:9)
+# The current testing environment is not configured to support act(...)
+# Subtest: ＋新建任务 creates a real session id, clears the conversation and adds a tree node
+ok 502 - ＋新建任务 creates a real session id, clears the conversation and adds a tree node
+  ---
+  duration_ms: 2790.928073
+  type: 'test'
+  ...
+# Subtest: ask mode blocks a real generated tool call before any approval decision
+ok 503 - ask mode blocks a real generated tool call before any approval decision
+  ---
+  duration_ms: 87.527642
+  type: 'test'
+  ...
+# Subtest: vendored catalog does not advertise the audited unreleased model families
+ok 504 - vendored catalog does not advertise the audited unreleased model families
+  ---
+  duration_ms: 12.272423
+  type: 'test'
+  ...
+# Subtest: V1 empty passphrase is refused with visible code, 0 network and 0 storage writes
+ok 505 - V1 empty passphrase is refused with visible code, 0 network and 0 storage writes
+  ---
+  duration_ms: 17.293547
+  type: 'test'
+  ...
+# Subtest: V2 weak passphrase is refused locally (0 network, 0 writes)
+ok 506 - V2 weak passphrase is refused locally (0 network, 0 writes)
+  ---
+  duration_ms: 0.997739
+  type: 'test'
+  ...
+# Subtest: V3 a successful unlock yields the credential from the (fake) vault backend
+ok 507 - V3 a successful unlock yields the credential from the (fake) vault backend
+  ---
+  duration_ms: 134.815521
+  type: 'test'
+  ...
+# Subtest: V4 idle timeout locks the session and later credential calls are refused (0 network)
+ok 508 - V4 idle timeout locks the session and later credential calls are refused (0 network)
+  ---
+  duration_ms: 51.908261
+  type: 'test'
+  ...
+# Subtest: V5 lock zeroizes the resident passphrase buffer and requires a fresh unlock
+ok 509 - V5 lock zeroizes the resident passphrase buffer and requires a fresh unlock
+  ---
+  duration_ms: 51.377923
+  type: 'test'
+  ...
+# Subtest: V6 a wrong passphrase is rejected at unlock time when the verify key exists
+ok 510 - V6 a wrong passphrase is rejected at unlock time when the verify key exists
+  ---
+  duration_ms: 34.991992
+  type: 'test'
+  ...
+# Subtest: V7 hidden time counts toward the deadline (deadline re-checked on visibilitychange)
+ok 511 - V7 hidden time counts toward the deadline (deadline re-checked on visibilitychange)
+  ---
+  duration_ms: 25.087379
+  type: 'test'
+  ...
+# Subtest: V8 panel renders without a resolver as VAULT-UNAVAILABLE (fail-closed, no throw)
+ok 512 - V8 panel renders without a resolver as VAULT-UNAVAILABLE (fail-closed, no throw)
+  ---
+  duration_ms: 65.382752
+  type: 'test'
+  ...
+# Subtest: V9 panel: password input, no-recovery copy, visible errors, 0 network, nothing persisted
+ok 513 - V9 panel: password input, no-recovery copy, visible errors, 0 network, nothing persisted
+  ---
+  duration_ms: 1461.987835
+  type: 'test'
+  ...
+# Subtest: V10 idle timeout through the panel surface flips the visible status to 已超时锁定
+ok 514 - V10 idle timeout through the panel surface flips the visible status to 已超时锁定
+  ---
+  duration_ms: 146.313169
+  type: 'test'
+  ...
+# Subtest: V11 verifyKey null / not-in-index: a wrong passphrase is rejected and never reports unlocked
+ok 515 - V11 verifyKey null / not-in-index: a wrong passphrase is rejected and never reports unlocked
+  ---
+  duration_ms: 28.554683
+  type: 'test'
+  ...
+# Subtest: V12 verifyKey null: correct passphrase unlocks via a vault canary; an empty vault has no verifier
+ok 516 - V12 verifyKey null: correct passphrase unlocks via a vault canary; an empty vault has no verifier
+  ---
+  duration_ms: 22.702493
+  type: 'test'
+  ...
+# Subtest: V13 a DECRYPT_FAILED credential read relocks the session and zeroizes the passphrase
+ok 517 - V13 a DECRYPT_FAILED credential read relocks the session and zeroizes the passphrase
+  ---
+  duration_ms: 29.171908
+  type: 'test'
+  ...
+# Subtest: V14 wrong-passphrase copy is identical for three different lengths and leaks nothing
+ok 518 - V14 wrong-passphrase copy is identical for three different lengths and leaks nothing
+  ---
+  duration_ms: 59.461923
+  type: 'test'
+  ...
+# Subtest: V15 a refresh (fresh session) starts locked and needs a new unlock; nothing was persisted
+ok 519 - V15 a refresh (fresh session) starts locked and needs a new unlock; nothing was persisted
+  ---
+  duration_ms: 41.926531
+  type: 'test'
+  ...
+# Subtest: V16 an over-long passphrase is refused before the KDF; the copy names the limit only
+ok 520 - V16 an over-long passphrase is refused before the KDF; the copy names the limit only
+  ---
+  duration_ms: 23.361703
+  type: 'test'
+  ...
+# Subtest: V17 panel flips back to 已锁定 and shows the failure after a DECRYPT_FAILED read
+ok 521 - V17 panel flips back to 已锁定 and shows the failure after a DECRYPT_FAILED read
+  ---
+  duration_ms: 126.30528
+  type: 'test'
+  ...
+# Subtest: O1-a a wrong passphrase at unlock shows 口令错误 only — no relock sentence
+ok 522 - O1-a a wrong passphrase at unlock shows 口令错误 only — no relock sentence
+  ---
+  duration_ms: 1354.551071
+  type: 'test'
+  ...
+# Subtest: O1-b a read failure after unlock shows the relock sentence only — no 口令错误
+ok 523 - O1-b a read failure after unlock shows the relock sentence only — no 口令错误
+  ---
+  duration_ms: 1208.861049
+  type: 'test'
+  ...
+# Subtest: O1-c the two sentences are mutually exclusive across the read-failure → retry transition
+ok 524 - O1-c the two sentences are mutually exclusive across the read-failure → retry transition
+  ---
+  duration_ms: 2381.223913
+  type: 'test'
+  ...
+# Subtest: committed snapshot passes the vendoring --check guard
+ok 525 - committed snapshot passes the vendoring --check guard
+  ---
+  duration_ms: 112.935216
+  type: 'test'
+  ...
+# Subtest: buildSnapshot drops zero-cost placeholders and stamps provenance
+ok 526 - buildSnapshot drops zero-cost placeholders and stamps provenance
+  ---
+  duration_ms: 3.838939
+  type: 'test'
+  ...
+# Subtest: buildSnapshot restricts to the requested providers unless --all
+ok 527 - buildSnapshot restricts to the requested providers unless --all
+  ---
+  duration_ms: 0.724683
+  type: 'test'
+  ...
+# {"pi_log":1,"level":"warn","kind":"system","msg":"d1 log write failed","attrs":{"code":"D1_LOG_NO_DB","source":"code_proxy","reason":"DB binding missing (DB env var / logs table not configured)","status":403}}
+# Subtest: default allowlist contains the five code hosts
+ok 528 - default allowlist contains the five code hosts
+  ---
+  duration_ms: 2.385775
+  type: 'test'
+  ...
+# Subtest: SSRF guards reject private, loopback and metadata targets
+ok 529 - SSRF guards reject private, loopback and metadata targets
+  ---
+  duration_ms: 2.476965
+  type: 'test'
+  ...
+# Subtest: non-allowlisted hosts are rejected and the message names the allowlist
+ok 530 - non-allowlisted hosts are rejected and the message names the allowlist
+  ---
+  duration_ms: 1.190877
+  type: 'test'
+  ...
+# Subtest: allowlist is data: env/KV overrides take effect without a rebuild
+ok 531 - allowlist is data: env/KV overrides take effect without a rebuild
+  ---
+  duration_ms: 3.484734
+  type: 'test'
+  ...
+# Subtest: token bucket rate-limits per session deterministically
+ok 532 - token bucket rate-limits per session deterministically
+  ---
+  duration_ms: 0.903696
+  type: 'test'
+  ...
+# Subtest: readBodyWithLimit throws once the cap is exceeded
+ok 533 - readBodyWithLimit throws once the cap is exceeded
+  ---
+  duration_ms: 13.163203
+  type: 'test'
+  ...
+# Subtest: extractTargetUrl supports query and path forms
+ok 534 - extractTargetUrl supports query and path forms
+  ---
+  duration_ms: 3.547679
+  type: 'test'
+  ...
+# Subtest: proxies an allowlisted host, strips credentials, and logs to D1
+ok 535 - proxies an allowlisted host, strips credentials, and logs to D1
+  ---
+  duration_ms: 168.647599
+  type: 'test'
+  ...
+# Subtest: non-allowlisted host returns 403 naming the allowlist
+ok 536 - non-allowlisted host returns 403 naming the allowlist
+  ---
+  duration_ms: 10.067921
+  type: 'test'
+  ...
+# Subtest: SSRF target returns 403 SSRF_BLOCKED
+ok 537 - SSRF target returns 403 SSRF_BLOCKED
+  ---
+  duration_ms: 5.746498
+  type: 'test'
+  ...
+# Subtest: rate limit returns 429 with Retry-After
+ok 538 - rate limit returns 429 with Retry-After
+  ---
+  duration_ms: 5.010083
+  type: 'test'
+  ...
+# Subtest: response size cap returns 413
+ok 539 - response size cap returns 413
+  ---
+  duration_ms: 4.191776
+  type: 'test'
+  ...
+# Subtest: redirects are re-validated and cannot escape the allowlist
+ok 540 - redirects are re-validated and cannot escape the allowlist
+  ---
+  duration_ms: 1.588983
+  type: 'test'
+  ...
+# Subtest: allowlist can be widened by env change (redeploy) with no client rebuild
+ok 541 - allowlist can be widened by env change (redeploy) with no client rebuild
+  ---
+  duration_ms: 7.101468
+  type: 'test'
+  ...
+# Subtest: _allowlist diagnostic exposes the active allowlist and origin
+ok 542 - _allowlist diagnostic exposes the active allowlist and origin
+  ---
+  duration_ms: 1.696718
+  type: 'test'
+  ...
+# Subtest: OPTIONS preflight returns 204 with CORS
+ok 543 - OPTIONS preflight returns 204 with CORS
+  ---
+  duration_ms: 0.669174
+  type: 'test'
+  ...
+1..543
+# tests 543
+# suites 0
+# pass 542
+# fail 0
+# cancelled 0
+# skipped 1
+# todo 0
+# duration_ms 180729.373687

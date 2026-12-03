@@ -1,0 +1,10 @@
+# push-receipt · oa-obs12-fix-20261203 r3
+date_utc: 2026-12-02T22:38:11Z
+branch: oa-obs12-fix-20261202 (branch-only; main untouched)
+local_head_before_receipt: 8d3b57b2f63f6ceb41f6c991f61914121fd5f6be
+push_cmd: git push --force-with-lease origin HEAD:refs/heads/oa-obs12-fix-20261202
+push_result: + 68fb568...8d3b57b HEAD -> oa-obs12-fix-20261202 (forced update)
+ls_remote: 8d3b57b2f63f6ceb41f6c991f61914121fd5f6be	refs/heads/oa-obs12-fix-20261202
+public_diff_vs_main_files: 0
+main_head_lsremote: 861d1280cf66a2ec4c2b096b3b4d0481f31c11ee	refs/heads/main
+report_marker: OA-OBS12-FIX-DONE

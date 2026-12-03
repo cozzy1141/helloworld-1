@@ -1,0 +1,21 @@
+=== A4 constants (unchanged files)
+88:export const MAX_EVER_SEEN_VALUES = 128;
+206:const CREDENTIAL_SHAPES: readonly RegExp[] = [
+217:  for (const pattern of CREDENTIAL_SHAPES) {
+=== counts
+secret-sink 128 count: 1
+redaction CREDENTIAL_SHAPES decl count: 1
+=== forbidden surface tree/blob equality
+public: 7493d84e30e66f59b5f656d6f6214683663189a0 == 7493d84e30e66f59b5f656d6f6214683663189a0
+worker: 3755e761a7fcb826e531a167b827a9ea5443991b == 3755e761a7fcb826e531a167b827a9ea5443991b
+main.tsx: 1454c9369074a10e31eb7829ebdcb1dbbb270c44 == 1454c9369074a10e31eb7829ebdcb1dbbb270c44
+wrangler.toml: 104bbcb8f985d40cf7f1ba799950c9bfef2c6775 == 104bbcb8f985d40cf7f1ba799950c9bfef2c6775
+schema.sql: 7508b9e8f66130820d881f39c81ab9269f83c0cb == 7508b9e8f66130820d881f39c81ab9269f83c0cb
+=== forbidden paths in diff (expect empty)
+=== code+test diffstat
+ src/app/mcp-registry.ts             |  39 +++++++++++
+ src/app/wave3-app.tsx               |   6 +-
+ src/ui/McpServerConfig.tsx          |  17 +++++
+ src/ui/McpToolsPanel.tsx            |   8 ++-
+ tests/oa_obs12_retry_banner.test.ts | 125 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 191 insertions(+), 4 deletions(-)

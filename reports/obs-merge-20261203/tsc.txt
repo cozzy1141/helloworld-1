@@ -1,0 +1,4 @@
+=== tsc app
+rc=0
+=== tsc root
+rc=0

@@ -1,0 +1,13 @@
+## console (expect none)
+## page errors (expect none)
+## network requests
+[04CC35930ADF2E0A106753EF66DC7DD2] GET http://127.0.0.1:8913/?fresh=1 (Document) 200
+[98318.19] GET http://127.0.0.1:8913/assets/pi-logger-c5fd8d090d.js (Script) 200
+[98318.20] GET http://127.0.0.1:8913/assets/wave3-app-BGyjPRjF.js (Script) 200
+[98318.21] GET http://127.0.0.1:8913/assets/index-7282b95bd7.css (Stylesheet) 200
+[98318.25] POST http://127.0.0.1:8913/api/mcp/demo (Fetch) 200
+[98318.26] POST http://127.0.0.1:8913/api/mcp/demo (Fetch) 202
+[98318.27] POST http://127.0.0.1:8913/api/mcp/demo (Fetch) 200
+[98318.28] POST http://127.0.0.1:8913/api/mcp/demo (Fetch) 202
+## server-side status histogram
+{"total":36,"byStatus":{"200":29,"202":6,"204":1}}

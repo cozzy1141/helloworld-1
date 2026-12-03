@@ -6,9 +6,11 @@
  * write-capable tool never leaves the panel until a human confirms the modal —
  * the default read-only hard gate for agent-facing tools is untouched.
  *
- * The server configuration surface is mounted here because the Wave 3 shell
- * mounts this panel without extra props; `registry` is optional and falls back
- * to a lazy shared registry, so older callers keep working unchanged.
+ * The server configuration surface is mounted here. The Wave 3 shell injects
+ * its own registry — the same instance it subscribes to for `exposed`/`failures`
+ * — so the settings UI and the failure ("retry") banner share one source of
+ * truth; `registry` stays optional and falls back to a lazy shared registry for
+ * older callers and isolated tests.
  *
  * Ownership: UI group (Wave 3) + MCP UX (Wave 7).
  */

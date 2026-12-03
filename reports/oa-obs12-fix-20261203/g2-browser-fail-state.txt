@@ -1,0 +1,10 @@
+# G2 browser evidence — agent-browser 0.45.0 + Chrome 158 (headless), 2026-12-03
+# single-server cycle: add 'demo' via settings form (autoConnect refreshServer) -> handshake-failure banner; toggle stub -> click 重试
+# status element is the only config row (unambiguous)
+mcp-server-retry count: 1
+mcp-server-retry visible: true
+mcp-server-retry enabled: true
+mcp-failures count (banner shown): 1
+mcp-server-status data-state: failed
+banner text: demo: 握手失败：握手失败：initialize 响应缺少 protocolVersion
+deleted-nav booleans: "[[\"邀请\",false],[\"专家中心\",false],[\"技能\",false],[\"连接器\",false],[\"资料库\",false],[\"全局搜索旧\",false]]"

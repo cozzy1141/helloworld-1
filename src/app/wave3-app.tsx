@@ -1336,7 +1336,11 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
             />
           </section>
           <section className="wb-panel-section" aria-label="MCP 工具">
-            <McpToolsPanel tools={tools} failures={mcp.failures} />
+            {/* OBS-1: inject the registry the app already subscribes to, so the
+                settings UI, the tool catalogue and the failure ("retry") banner
+                share one configStore instead of the panel defaulting to a
+                separate shared registry. */}
+            <McpToolsPanel tools={tools} failures={mcp.failures} registry={mcp} />
           </section>
           {/* S3-B 只读面：快照/存储元数据面板。纯插入，无写路径；vault 未解锁时显锁定态，
               解锁入口沿用 14C2 vault 解锁 UI，本面板不自建解锁流程。 */}
