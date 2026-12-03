@@ -593,8 +593,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         estimator=model,
         frailty=synth.true_frailty(9, seed=20261203),
     )
-    import json
-
     text = json.dumps(matrix, ensure_ascii=False, indent=2)
     if args.json:
         Path(args.json).write_text(text + "\n", encoding="utf-8")
