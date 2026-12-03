@@ -43,3 +43,11 @@ const SECRET_SOURCE: SecretSource = "env" as SecretSource;
 - 回滚等价证据：**未完成**
 
 （本段仅骨架，后续每段 push 后更新本报告。）
+
+### 段0 接力自证（第 4 接力会话，2026-12-03）
+
+- UTC：`2026-12-03T01:53:51Z`
+- 接棒时分支头自证：`oa-vault-entryfix-20261203` @ `32e05bdf`（`git rev-parse --short=8 HEAD`）
+- Gate0：`git ls-remote https://github.com/stickland1101/one-agent.git HEAD` → rc=0，main @ `636e4833`
+- 克隆：`/work/oa-vg0r-f61ab1e8`（独占，`--filter=tree:0 --no-checkout --single-branch` + cone sparse：src worker tests skills public reports）
+- 接力结论：段1–段3 在本回合内推进；段1 完成即 push。
