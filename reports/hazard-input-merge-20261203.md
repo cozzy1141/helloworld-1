@@ -1,57 +1,104 @@
-# Hazard 入参校验修复合入记录
+# HAZARD-INPUT 合入 main 收尾报告
 
-## 范围与约束
+日期：2026-12-03 · lane `hazard-merge-20261203`（接续 2868 取消后的重派）
+远端：`https://github.com/stickland1101/colab-lab.git`（显式远端，未从租约/残留推断）
+性质：**仅合 main + 推远端**；不部署（统一 GHCR 车）、禁止本地打包。
 
-- 显式远端：`https://github.com/stickland1101/colab-lab.git`
-- 被验修复：`fix/hazard-input-20261203`，原始头 `823d3ab`
-- 独立复验：`verify/hazard-input-20261203`，头 `1eab46f`，结论 PASS
-- 合入检查点：`hazard-merge-20261203`，当前头 `a46abaa`
-- 当前 main 基线：`d56aa9e`
-- 本 lane 不部署、不本地打包；不触及 Kaggle/H3 文件面。
+## 0. Gate0
 
-## Gate0 与恢复
+| 检查 | 实测 | 结论 |
+|---|---|---|
+| `/work/credstage` 文件名核对 | `.git-credentials`（`-rw-------`，未读取、未输出任何值） | PASS |
+| `credential.helper` | `store --file=/work/credstage/.git-credentials` | PASS |
+| `GIT_TERMINAL_PROMPT` | `0`（全程静默） | PASS |
+| 克隆 | 干净目录 `/work/hazard-merge-20261203/repo` ← 显式远端 | PASS |
+| 检查点自证 | `git checkout -B hazard-merge-20261203 a46abaa` → HEAD=`a46abaa3e17dd779e36e8de3b1aa9f8cbd4f20d1`，工作树干净 | PASS |
+| main 基准 | 远端 `refs/heads/main` = `d56aa9e8222b57a0f9695ef1d8962e99d77f8572`（合前、合后各测一次） | PASS |
 
-- 凭据文件仅完成存在性与字节数检查：存在，397 字节；未读取或记录其内容。
-- `git ls-remote` 对显式远端成功。
-- Gate0 四头核对通过：main `d56aa9e`、fix `823d3ab`、检查点 `a46abaa`、verify `1eab46f`。
-- 在独占 `tree:0` sparse clone 中恢复检查点分支；sparse 范围包含 `artifacts/`、危害模块、报告和测试。
+本报告不含任何 token/nonce/凭据明文。
 
-## 步1：rebase 与定向验证
+## 1. 脱离全量产物（前任目录不存在 → 双侧重跑）
 
-- fix 分支已无冲突 rebase 到 main `d56aa9e`。
-- rebase 后检查点：`a46abaa`。
-- 定向命令：`python3 -m pytest -q tests/test_hazard.py tests/test_lease_params.py`
-- 结果：58 passed。
-- 其中 `tests/test_hazard.py` 定向验证通过，复验报告记录为 23 passed。
+`/work/hazard-merge-20261203/artifacts/` 前任产物**不存在**（工作目录为新克隆），
+按预案双侧 `nohup … setsid` 脱离重跑，junitxml + `.exit` 落盘，短轮询（单次 ≤90s）等齐。
 
-## 步2：双侧全量验证（待完成）
+命令：`python3 -m pytest -q -p no:cacheprovider --junitxml=artifacts/<label>.xml`
 
-### merged-tree 侧
+| 侧 | 工作树 | commit | exit | collected | failed | passed |
+|---|---|---|---|---|---|---|
+| baseline（F0） | `wt-base` | `d56aa9e` | 1 | 1118 | **25** | 1093 |
+| merged-tree（F1） | `wt-merged` | `a46abaa` | 1 | 1141 | **25** | **1116** |
 
-- 树：rebase 后检查点 `a46abaa`。
-- 实测：1141 collected，1116 passed，25 failed。
-- JUnit：应保存在 `artifacts/`；失败集中于既有环境相关测试。
-- 待办：核实 JUnit 产物，按 nodeid 排序提取失败集。
+- 通过数增量 **+23**（1093→1116），收集增量 **+23**（1118→1141）—— 与独立复验 2827 的定向结论一致。
+- 复验 2827 记录的“87 项收集差为测试树漂移”属另一侧口径；本刀两侧同环境实测差为 +23，无漂移。
 
-### main 基线侧
+## 2. 失败集 diff（逐条裁决）
 
-- 基线头：`d56aa9e`。
-- 状态：待在同一环境、同一参数下以脱离方式完成全量 pytest。
-- JUnit：写入 `artifacts/`。
-- 待办：记录 collected/passed/failed，按 nodeid 排序提取失败集。
+排序后 `diff base.failset merged.failset` → **空**。
 
-### 失败集裁决
+- **新增失败 = 0**；**被解决项 = 0**；两侧 25 条逐条一致。
+- 失败构成（全部为既存环境相关，与本次合入无关）：
+  - 21 条 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`
+    （本机未装该依赖栈；旧 lane 的 `/work/deps-*` 在本环境已不存在）；
+  - 4 条既有环境默认值类：`test_admin_app::test_check_optional_deps_reports_status`、
+    `test_config::test_defaults_with_clean_env`、`test_env_report::CollectHostTest::test_keys_present`、
+    `test_env_report::CollectHostTest::test_runtime_quirks_keys`。
 
-- 状态：待两侧 JUnit 齐备后逐条比较。
-- 合入门槛：修复侧新增失败数必须为 0；共同失败按环境或测试树差异逐条登记。
-- 复验背景：独立复验已报告 targeted 23 passed、被验新增失败 0、共同失败集一致；该背景不替代本 lane 同环境全量实测。
+裁决：**PASS** —— F0 = F1，合入未引入任何新失败。
 
-## 步3：待完成清单
+### 定向复跑（合并树，逐个 passed）
 
-1. 完成 main 基线全量并保存 JUnit。
-2. 完成两侧排序失败集精确 diff 与逐条归因。
-3. 比较 PASS 后，以 rebase 后树执行 `merge --no-ff` 合入 main。
-4. 推送 main，并以 `ls-remote` 自证新 main 包含 `823d3ab` 祖先。
-5. 将最终双侧读数、失败集结论、合入提交与回滚方法（revert 合并提交）补入本报告。
+`tests/test_hazard.py + test_executor_lease.py + test_kaggle_lease.py + test_modelscope_lease.py`
+→ **194 passed**（7.42s）。
 
-HAZARD-INPUT-MERGE-SEG0-DONE
+## 3. 合并入 main
+
+- 合前 main 实测仍为 `d56aa9e` ✓（未前进，无需 rebase）。
+- 合并基：`d0c110d`。
+- 预演 `git merge-tree --write-tree main 62bdac5` → RC=0，结果树 `12c354164f1e786e7c7a9249779c5f77604cebe8`。
+- 实际 `git merge --no-ff 62bdac5` → **无冲突**，合并提交 `c363a0f`，合并树 `12c3541…` 与预演**逐字节一致**。
+- 合并只新增 11 个 hazard 相关文件（+11795），**未回退** main 既有工作：
+
+```
+ harness/hazard.py                                      | 1184 ++++
+ harness/hazard_eval.py                                 |  196 +
+ harness/hazard_replay.py                               |  604 ++++
+ harness/hazard_synth.py                                |  354 ++
+ reports/hazard-estimator-20261203.md                   |  187 +
+ reports/hazard-input-fix-20261203.md                   |  124 +
+ reports/hazard-input-merge-20261203.md                 |   57 +
+ tests/fixtures/hazard-eval-20261203.json               | 7427 ++++
+ tests/fixtures/hazard_synthetic_20261203.jsonl         | 1210 ++++
+ tests/fixtures/hazard_synthetic_20261203.manifest.json |   84 +
+ tests/test_hazard.py                                   |  368 +
+```
+
+> 注：`fix/hazard-input-20261203`(`823d3ab`) 基于旧 main `d0c110d`，直接 `diff d56aa9e..823d3ab`
+> 会把 S3/lease 等后续 main 工作误显示为删除；正确增量是 rebase 检查点 `a46abaa`。
+> 已用 `patch-id` 逐条证明 rebase 为**纯重放**：`42afe51/9217a25/823d3ab` 与
+> `d64e56e/e0e4b5e/a46abaa` 三对 patch-id 完全相同。
+
+### 祖先关系（追溯）
+
+`823d3ab` 为 rebase 前的原始头，rebase 后不再天然是 main 祖先。为让 main 真正含其祖先关系，
+追加一次 `git merge -s ours 823d3ab` → `26478af`（**不改树**，tree 仍 `12c3541…`）。
+
+| commit | 合后是否 main 祖先 |
+|---|---|
+| `d56aa9e`（合前 main） | YES |
+| `62bdac5`（hazard 合并检查点） | YES |
+| `a46abaa`（rebase 检查点） | YES |
+| `823d3ab`（原始 fix 头） | **YES** |
+| `9217a25` / `42afe51` | YES |
+
+## 4. 结论
+
+| 项 | 结果 |
+|---|---|
+| 双侧全量 | 25F/1093P（基线）vs 25F/1116P（合并树），+23 |
+| 失败集 diff | 空；新增失败 0 |
+| 定向复跑 | 194 passed |
+| 合入 main | `c363a0f` + `26478af`，树 `12c3541` |
+| 部署/打包 | **未执行**（统一 GHCR 车，禁本地打包） |
+
+HAZARD-INPUT-MERGE-DONE
