@@ -4,14 +4,15 @@ import { PyodideBackend, type PyodideFactory } from "../execution/backends.ts";
 import type { PyodideLike } from "../execution/backends.ts";
 import type { SecretSource } from "../execution/host-credentials.ts";
 import { buildVaultWiring } from "./host-vault-wiring.ts";
+import { resolveEntrySecretSource } from "./entry-secret-source.ts";
 
 /**
- * Deployment source switch. Stays "env" in this wiring slice: the deployment
- * switch (window.__OA_SECRET_SOURCE__ + env fallback + rollback) is a separate,
- * independently revertible change. This constant exists only so that slice can
- * flip one line.
+ * Deployment source switch (G0 fix). Resolved at entry from
+ * `window.__OA_SECRET_SOURCE__` → env `OA_SECRET_SOURCE` → default `vault`;
+ * unknown values fail closed. Explicit `env` stays the rollback path.
+ * See `entry-secret-source.ts` for the order and the fail-closed rule.
  */
-const SECRET_SOURCE: SecretSource = "env" as SecretSource;
+const SECRET_SOURCE: SecretSource = resolveEntrySecretSource();
 
 /**
  * Pyodide 接线点（1502/1511 认定的缺口）。
@@ -54,7 +55,7 @@ if (root) {
   // byte-for-byte what they were before this slice (R5).
   const vaultOptions = buildVaultWiring(SECRET_SOURCE);
   if (SECRET_SOURCE !== "vault") {
-    // env mode (the committed default): identical call shape to the pre-wiring shell.
+    // env mode (explicit rollback path): identical call shape to the pre-wiring shell.
     void mountWave3App(root, { executionBackend: pyodide });
   } else {
     void mountWave3App(root, { executionBackend: pyodide, ...vaultOptions });

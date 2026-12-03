@@ -1,0 +1,9 @@
+bundle: public/assets/wave3-app-BZUnn3qe.js (1002756 bytes)
+  [PASS] no env fallback (??"env") (count=0)
+  [PASS] no env cast ("env" as source const) (count=0)
+  [PASS] vault default literal present (??"vault") (count=1)
+  [PASS] runtime slot __OA_SECRET_SOURCE__ present (count=1)
+  [PASS] fail-closed INVALID_SECRET_SOURCE present (count=1)
+  [PASS] build-time switch unset (baked i0("")) (count=1)
+RESULT: PASS (6/6)
+rc=0

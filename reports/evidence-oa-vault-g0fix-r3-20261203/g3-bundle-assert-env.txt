@@ -1,0 +1,10 @@
+bundle: /tmp/oa-r3-envbuild/assets/wave3-app-4ttXsTbM.js (1002759 bytes)
+  [PASS] no env fallback (??"env") (count=0)
+  [PASS] no env cast ("env" as source const) (count=0)
+  [PASS] vault default literal present (??"vault") (count=1)
+  [PASS] runtime slot __OA_SECRET_SOURCE__ present (count=1)
+  [PASS] fail-closed INVALID_SECRET_SOURCE present (count=1)
+  [PASS] build-time switch baked to env (i0("env")) (count=1)
+  [PASS] no vault default short-circuit (count=0)
+RESULT: PASS (7/7)
+rc=0

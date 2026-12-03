@@ -1,0 +1,5 @@
+# tests 518
+# pass 517
+# fail 0
+# skipped 1
+EXIT=0
