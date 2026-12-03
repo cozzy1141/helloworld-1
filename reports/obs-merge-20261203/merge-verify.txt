@@ -1,0 +1,23 @@
+=== merge commit
+5a62a25e3e3ad4852f51c21ec3f0e3f275530e47
+=== merged tree
+a688f36001a8548d1713c202015ddfa4afd24b69
+=== predicted tree (pre-merge)
+a688f36001a8548d1713c202015ddfa4afd24b69
+=== first parent
+9339828bd35db2e8a4d60a79b705d035fd28f7be
+=== second parent
+0e586a923e0baf655b3bfe78ec9aab175704671c
+=== diff vs old main name-status (non-reports)
+M	src/app/mcp-registry.ts
+M	src/app/wave3-app.tsx
+M	src/ui/McpServerConfig.tsx
+M	src/ui/McpToolsPanel.tsx
+A	tests/oa_obs12_retry_banner.test.ts
+=== forbidden trees/blobs
+public 7493d84e30e66f59b5f656d6f6214683663189a0 7493d84e30e66f59b5f656d6f6214683663189a0
+worker 3755e761a7fcb826e531a167b827a9ea5443991b 3755e761a7fcb826e531a167b827a9ea5443991b
+main.tsx 1454c9369074a10e31eb7829ebdcb1dbbb270c44 1454c9369074a10e31eb7829ebdcb1dbbb270c44
+sink 2544f423d0354246d080b42a82a61e9fef541bde 2544f423d0354246d080b42a82a61e9fef541bde
+redaction 026d358e26feff8d3cec6483accbe8e97ca133e3 026d358e26feff8d3cec6483accbe8e97ca133e3
+=== forbidden diff (expect empty)

@@ -1,0 +1,54 @@
+# OBS 合入刀 r3 — push 回执 / 段3 终稿自证
+
+- 时间（UTC）：2026-12-03T07:53:06Z
+- 独占克隆：`/work/oa-obs3-1eb1e570/repo`
+- 凭据：`credential.helper=store --file=/work/credstage/.git-credentials`（独立 HOME），内容未读取/输出
+
+## 1. 检查点分支先推（开工绑定）
+
+```
+首次 push：merge/oa-obs-r3-20261203 @ 371c992aa98420a1c3e65596e9e506b78e046d52
+远端自证：371c992aa98420a1c3e65596e9e506b78e046d52  refs/heads/merge/oa-obs-r3-20261203
+```
+
+见 `checkpoint-push-lsremote.txt`。
+
+## 2. rebase 到当前 main
+
+```
+main（写前再检）：9339828bd35db2e8a4d60a79b705d035fd28f7be
+rebase：6/6 replay，0 冲突
+新分支头：0e586a923e0baf655b3bfe78ec9aab175704671c
+force-with-lease：371c992...0e586a9（lease 守卫，非 main）
+远端自证：0e586a923e0baf655b3bfe78ec9aab175704671c  refs/heads/merge/oa-obs-r3-20261203
+```
+
+## 3. 合入 main（--no-ff）
+
+```
+merge commit : 5a62a25e3e3ad4852f51c21ec3f0e3f275530e47
+parent 1     : 9339828bd35db2e8a4d60a79b705d035fd28f7be  (old main)
+parent 2     : 0e586a923e0baf655b3bfe78ec9aab175704671c  (merge branch)
+merged tree  : a688f36001a8548d1713c202015ddfa4afd24b69
+predicted    : a688f36001a8548d1713c202015ddfa4afd24b69  (git merge-tree --write-tree 预演，逐字节相同)
+```
+
+- merge-tree 预演 0 冲突；合并树 == 预测树。
+- 非 reports 改动仅 5 文件：`src/app/mcp-registry.ts`、`src/app/wave3-app.tsx`、`src/ui/McpServerConfig.tsx`、`src/ui/McpToolsPanel.tsx`、`tests/oa_obs12_retry_banner.test.ts`。
+- 禁面（`public/`、`worker/`、`src/app/main.tsx`、`wrangler.toml`、`schema.sql`、A4 `secret-sink.ts`/`secret-redaction.ts`）树/blob 全等，diff 空；详见 `merge-verify.txt`。
+
+## 4. push main 自证
+
+```
+precheck : 9339828bd35db2e8a4d60a79b705d035fd28f7be  refs/heads/main
+push     : 9339828..5a62a25  HEAD -> main   （普通 push，无 force）
+post     : 5a62a25e3e3ad4852f51c21ec3f0e3f275530e47  refs/heads/main
+```
+
+见 `post-push-lsremote.txt`。
+
+## 5. 终稿文档提交
+
+本文件与 `merge-verify.txt` 作为段3 文档提交，fast-forward 追加到 main（不改变产品树）。
+
+OA-OBS-MERGE3-DONE
