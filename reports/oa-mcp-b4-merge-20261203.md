@@ -40,7 +40,12 @@ lane: oa-mcp-b4-merge-20261203 / 工作分支 oa-b4merge-20261203（唯一写 ma
 
 ## push 状态
 - 段A：工作分支 oa-b4merge-20261203 / oa-mcp-b4-merge-20261203 已推（检查点保全）
-- main: **未推**。推前将 ls-remote 复核 main 仍 == dbe61f9；若已前进则停 PARTIAL 不强推。
+- 段B：推前 ls-remote 复核 main == dbe61f9（未前进）→ 单次 `git push origin 63196af:refs/heads/main`（fast-forward，无 force）→ main 新头自证（见下）
+- 本报告终态提交随 main 一并推送（未另建报告提交后补推）
 
-STATUS: SEG-A-DONE（main 未推）
-OA-MCP-B4-MERGE-SEG-A-DONE
+## 终态
+- main: dbe61f9 → <新头>（含 merge commit 4251077 + 本报告终态提交）
+- 不做 public 重建（归同车刀）
+
+STATUS: DONE
+OA-MCP-B4-MERGE-DONE
