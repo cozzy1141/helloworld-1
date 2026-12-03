@@ -709,6 +709,14 @@ def load_rotation_config(
             or rot.DEFAULT_BUDGET_SAFETY_FACTOR
         ),
         pool=_parse_pool(doc.get("pool"), warnings),
+        # 全局创建速率上限（次/小时）：池补位 + warm 补位合计，active 接班除外。
+        max_creates_per_hour=_as_int(
+            doc,
+            "max_creates_per_hour",
+            rot.DEFAULT_MAX_CREATES_PER_HOUR,
+            warnings,
+            minimum=0,
+        ),
         reserved_ports=_parse_reserved_ports(doc.get("reserved_ports"), warnings),
     )
     mapping = load_account_mapping(mapping_path)
@@ -1416,6 +1424,11 @@ class RotationController:
         #: 已确认死亡（runtime 被回收）的短冷却：slug → {until, last_lease,
         #: lifetime_s}（持久化）。与 ``_backoff`` 独立，上限 DEATH_BACKOFF_S。
         self._death_backoff: dict[str, dict[str, Any]] = {}
+        #: 连续短命死亡（存活 < SHORT_LIVED_S）的账号级指数退避档位：
+        #: slug → {failures, until, last_lease, lifetime_s}（持久化）。
+        #: 与 ``_death_backoff`` 分开存：后者只表达“现在到什么时候不可选”，
+        #: 这里保留连续次数，供下一次短命死亡继续升级（120→600→1800→7200）。
+        self._short_lived: dict[str, dict[str, Any]] = {}
         #: 已经计入退避的租约 id（同一条失败租约只计一次；持久化）。
         self._backoff_counted: set[str] = set()
         #: 预算预警的“已发过”状态：key(slug:metric) → 是否在告警中（持久化，
@@ -1511,6 +1524,16 @@ class RotationController:
             for slug, entry in death_backoff.items():
                 if isinstance(slug, str) and isinstance(entry, dict):
                     self._death_backoff[slug] = {
+                        "until": float(entry.get("until") or 0.0),
+                        "last_lease": str(entry.get("last_lease") or ""),
+                        "lifetime_s": float(entry.get("lifetime_s") or 0.0),
+                    }
+        short_lived = doc.get("short_lived_backoff") or {}
+        if isinstance(short_lived, dict):
+            for slug, entry in short_lived.items():
+                if isinstance(slug, str) and isinstance(entry, dict):
+                    self._short_lived[slug] = {
+                        "failures": int(entry.get("failures") or 0),
                         "until": float(entry.get("until") or 0.0),
                         "last_lease": str(entry.get("last_lease") or ""),
                         "lifetime_s": float(entry.get("lifetime_s") or 0.0),
@@ -2098,7 +2121,11 @@ class RotationController:
           **不累加** bring-up 失败次数。L5R3 的 ``failures=8, delay=900s`` 就是
           两类失败混在一个计数器里造成的。
 
-        成功 READY（status=ACTIVE）立刻清零两套退避。``pick_account`` 会分别
+        成功 READY（status=ACTIVE）立刻清零 bring-up / 死亡两套退避；
+        **短命计数例外**：只有该租约实际存活 ≥ ``SHORT_LIVED_S``（900s）才
+        清零。ACTIVE 本身不构成存活证明——替换租约刚 READY 就被回收时，
+        若在这里无条件清零，主循环会永远停在 ``failures=1``，连续 3 次
+        短命也触发不了 ≥7200s 休整（COLAB-P0-1）。``pick_account`` 会分别
         检查 ``backoff_until`` / ``death_backoff_until``。
         """
         changed = False
@@ -2107,10 +2134,25 @@ class RotationController:
             if not slug:
                 continue
             if lease.status == rot.ACTIVE and lease.role in rot.SERVING_ROLES:
-                # 成功 READY：两类退避都清零。
+                # 成功 READY：bring-up 与死亡冷却清零。
                 if self._backoff.pop(slug, None) is not None:
                     changed = True
                 if self._death_backoff.pop(slug, None) is not None:
+                    changed = True
+                # P0-1：短命计数只在“活够 900s”时清零。年龄取 started
+                # （真正 READY 的时刻），缺失时回退 created；年龄未知/非有限
+                # 一律视为不满足存活门槛，宁可继续升级退避。
+                alive_s: float | None = None
+                if lease.started is not None:
+                    alive_s = now - float(lease.started)
+                elif lease.created:
+                    alive_s = now - float(lease.created)
+                if (
+                    alive_s is not None
+                    and math.isfinite(alive_s)
+                    and alive_s >= rot.SHORT_LIVED_S
+                    and self._short_lived.pop(slug, None) is not None
+                ):
                     changed = True
                 continue
             if lease.status not in (rot.FAILED, rot.LOST):
@@ -2122,23 +2164,65 @@ class RotationController:
                 lifetime = float(lease.finished) - float(lease.created)
             if lease.death_confirmed:
                 # 曾经 READY、随后确认丢失：runtime 回收，不是 bring-up 失败
-                # （哪怕只活了 300s）。短期冷却即可，绝不能累加到 8 次/900s。
+                # （哪怕只活了 300s）。不累加 bring-up 失败次数。
+                #
+                # P0-1：存活 < SHORT_LIVED_S（900s）算“短命死亡”，按账号做
+                # 指数退避 120→600→1800→7200s，连续 3 次休整 ≥7200s；
+                # 活过 900s 的死亡仍只给 DEATH_BACKOFF_S（120s），并清零
+                # 短命计数（证明该账号能跑久，不该继续升级惩罚）。
                 self._backoff_counted.add(lease.id)
                 finished = float(lease.finished) if lease.finished is not None else now
                 if now - finished <= rot.DEATH_BACKOFF_S:
+                    lifetime_s = float(lifetime or 0.0)
+                    short = rot.is_short_lived(lifetime)
+                    prev = self._short_lived.get(slug) or {}
+                    if short:
+                        failures = int(prev.get("failures") or 0) + 1
+                        delay = rot.short_lived_backoff(failures)
+                        self._short_lived[slug] = {
+                            "failures": failures,
+                            "until": float(now) + delay,
+                            "last_lease": lease.id,
+                            "lifetime_s": round(lifetime_s, 3),
+                        }
+                    else:
+                        failures = 0
+                        delay = rot.DEATH_BACKOFF_S
+                        self._short_lived.pop(slug, None)
                     self._death_backoff[slug] = {
-                        "until": float(now) + rot.DEATH_BACKOFF_S,
+                        "until": float(now) + delay,
                         "last_lease": lease.id,
-                        "lifetime_s": round(float(lifetime or 0.0), 3),
+                        "lifetime_s": round(lifetime_s, 3),
+                        "short_lived": short,
+                        "short_lived_failures": failures,
                     }
+                    if short:
+                        logger.warning(
+                            "rotation short-lived death account=%s lifetime_s=%.0f "
+                            "failures=%s rest_s=%.0f lease=%s",
+                            slug,
+                            lifetime_s,
+                            failures,
+                            delay,
+                            lease.id,
+                        )
+                        self._record_alert(
+                            "short_lived_death",
+                            f"账号 {slug} runtime 仅存活 {int(lifetime_s)}s（<"
+                            f"{int(rot.SHORT_LIVED_S)}s），第 {failures} 次，休整 "
+                            f"{int(delay)}s",
+                            account=slug,
+                            lease_id=lease.id,
+                        )
+                    else:
+                        logger.info(
+                            "rotation death backoff account=%s lifetime_s=%.0f delay_s=%.0f lease=%s",
+                            slug,
+                            lifetime_s,
+                            delay,
+                            lease.id,
+                        )
                 changed = True
-                logger.info(
-                    "rotation death backoff account=%s lifetime_s=%.0f delay_s=%.0f lease=%s",
-                    slug,
-                    lifetime or 0.0,
-                    rot.DEATH_BACKOFF_S,
-                    lease.id,
-                )
                 continue
             self._backoff_counted.add(lease.id)
             prev = self._backoff.get(slug) or {}
@@ -2168,6 +2252,9 @@ class RotationController:
             self._backoff_counted = set(keep)
             changed = True
         # 过期的死亡冷却顺手清掉，状态文件不膨胀。
+        # 注意：_short_lived 的 until 已过不代表计数作废（它记的是“连续短命”）；
+        # 只有该账号的租约存活 ≥ SHORT_LIVED_S 后仍 READY，或出现长寿命
+        # 死亡时才清零——ACTIVE 刚 READY 不算存活证明（COLAB-P0-1）。
         expired = [slug for slug, entry in self._death_backoff.items() if float(entry.get("until") or 0.0) <= now]
         for slug in expired:
             self._death_backoff.pop(slug, None)
@@ -2696,6 +2783,23 @@ class RotationController:
                 )
             )
         return views, unmapped
+
+    def _creates_last_hour(self, now: float, rows: list[dict[str, Any]]) -> int:
+        """近 1 小时实际创建（allocate/bootstrap）的租约条数（P0-1）。
+
+        口径是租约存储的 ``created``：进程重启后不需要内存计数器，也不依赖
+        事件文件；``created`` 在未来的少量时钟抖动（<=60s）照常计入。
+        """
+        window = 3600.0
+        count = 0
+        for row in rows:
+            created = row.get("created")
+            if isinstance(created, bool) or not isinstance(created, (int, float)):
+                continue
+            age = float(now) - float(created)
+            if -60.0 <= age <= window:
+                count += 1
+        return count
 
     def _settle_ledgers(self, rows: list[dict[str, Any]]) -> None:
         """租约终态后按实际存活时长结算进用量账本（24h/7d 预算的输入）。"""
@@ -3426,6 +3530,8 @@ class RotationController:
                 )
         # 容量口径：以**实际映射到 backend 的启用账号数**为准（不是写死的 4）；
         # serviceable 只算**可达**租约，不可达仍算“缺口”→ min_serving 继续补位。
+        # P0-1：近 1h 实际创建条数（按租约存储的 created 统计，重启后仍准）。
+        creates_last_hour = self._creates_last_hour(now, rows)
         enabled_accounts = sum(1 for acc in accounts if acc.enabled)
         plan_cfg_for_capacity = (
             self.config if self.config.enabled else replace(self.config, enabled=True)
@@ -3443,6 +3549,9 @@ class RotationController:
             "starts_total_24h": (
                 self._budget_alloc.total_starts_24h if self._budget_alloc else 0
             ),
+            # P0-1：全局创建速率熔断的输入（近 1h 实际创建条数 / 上限）。
+            "creates_last_hour": creates_last_hour,
+            "max_creates_per_hour": int(self.config.max_creates_per_hour or 0),
         }
         # 容量已回到下限 = min_serving_unmet 的根因消失，清掉限频游标；
         # 下次真掉下去要能立即再报，而不是继续被上一次的 900s 窗口压住。
@@ -3476,6 +3585,7 @@ class RotationController:
                 rescued_leases=self._rescued_leases,
                 backend_load=backend_load,
                 unreachable_backends=unreachable,
+                creates_last_hour=creates_last_hour,
             )
         if not list_failed:
             # 软预算预警复用 alerts：跨阈值只发一次，不阻断分配。
@@ -3596,6 +3706,22 @@ class RotationController:
             kept.status,
         )
 
+    def _budget_block_reason(self, account: str, now: float) -> str:
+        """执行 CreateLease 前的预算兜底（P0-2）：预算不足返回原因。
+
+        plan 层已经过滤过预算，但 plan 只是计划：执行时可能已经跨过多轮
+        create（同一 tick 多条动作）、账本可能已被别的路径推进，或者手动/
+        旧版本 plan 注入了账号。这里按**当前**账本 + 生效预算再卡一次，
+        保证池补位 / warm / active 接班都无法绕过 max_starts_24h /
+        max_hours_24h / max_hours_7d。
+        """
+        mapping = self.account_configs.get(account)
+        if mapping is None:
+            return ""
+        budget = self._effective_budget(account, mapping)
+        ledger = self._ledgers.setdefault(account, rot.UsageLedger())
+        return rot.budget_exhausted_reason(ledger.snapshot(now), budget, self.config) or ""
+
     def _execute_one(
         self,
         action: Any,
@@ -3606,6 +3732,20 @@ class RotationController:
         mgr = self.lease_manager
         detail: dict[str, Any] = {}
         if isinstance(action, rot.CreateLease):
+            blocked = self._budget_block_reason(action.account, now)
+            if blocked:
+                logger.warning(
+                    "rotation create blocked by budget account=%s role=%s reason=%s",
+                    action.account,
+                    action.role,
+                    blocked,
+                )
+                self._record_alert(
+                    "budget_blocked",
+                    f"账号 {action.account} 预算不足，拒绝创建 {action.role}：{blocked}",
+                    account=action.account,
+                )
+                return
             rec = mgr.create(
                 action.account, name=action.backend, role=action.role, ttl_s=action.ttl_s
             )
@@ -3877,6 +4017,7 @@ class RotationController:
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
                 "budget_safety_factor": self.config.budget_safety_factor,
+                "max_creates_per_hour": self.config.max_creates_per_hour,
                 "reserved_ports": list(self.config.reserved_ports),
                 "pool": asdict(self.config.pool),
             },
@@ -3911,6 +4052,9 @@ class RotationController:
             },
             "death_backoff": {
                 slug: dict(entry) for slug, entry in sorted(self._death_backoff.items())
+            },
+            "short_lived_backoff": {
+                slug: dict(entry) for slug, entry in sorted(self._short_lived.items())
             },
             "budget_alert_keys": sorted(k for k, on in self._budget_alert_keys.items() if on),
             "alert_repeat": {k: dict(v) for k, v in sorted(self._alert_repeat.items())},
@@ -3969,6 +4113,7 @@ class RotationController:
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
                 "budget_safety_factor": self.config.budget_safety_factor,
+                "max_creates_per_hour": self.config.max_creates_per_hour,
                 "reserved_ports": list(self.config.reserved_ports),
                 "pool": asdict(self.config.pool),
             },

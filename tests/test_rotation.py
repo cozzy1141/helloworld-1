@@ -1621,3 +1621,94 @@ class MinServingPlanTest(unittest.TestCase):
             lease("L6", "f", "colab-f", status=rot.STOPPED),
         ]
         self.assertEqual([l.id for l in rot.serviceable_leases(rows)], ["L1", "L2", "L3"])
+
+
+class ChurnP0Test(unittest.TestCase):
+    """COLAB-CHURN-P0：短命退避（P0-1）、创建速率熔断（P0-1）、预算兜底（P0-2）。"""
+
+    def test_short_lived_backoff_schedule(self):
+        self.assertEqual(rot.short_lived_backoff(1), 120.0)
+        self.assertEqual(rot.short_lived_backoff(2), 600.0)
+        # 连续 3 次短命起必须至少休整 2 小时，防止继续换号试。
+        self.assertGreaterEqual(rot.short_lived_backoff(3), 7200.0)
+        self.assertGreaterEqual(rot.short_lived_backoff(9), 7200.0)
+        self.assertTrue(rot.is_short_lived(899.0))
+        self.assertFalse(rot.is_short_lived(900.0))
+        self.assertTrue(rot.is_short_lived(None), "寿命未知按短命处理，宁可多退避")
+
+    def test_create_rate_limit_drops_warm_but_keeps_active_failover(self):
+        # 已达全局上限：本轮 warm 补位被暂停并告警。
+        p = rot.plan(
+            NOW,
+            cfg(max_creates_per_hour=8),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            [lease("L1", "a", "colab-a", expires_at=NOW + 3600)],
+            creates_last_hour=8,
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(creates, [])
+        alerts = [a for a in p.actions if isinstance(a, rot.Alert)]
+        self.assertIn("create_rate_limited", [a.kind for a in alerts])
+
+        # active 接班是故障转移，必须放行。
+        p = rot.plan(
+            NOW,
+            cfg(max_creates_per_hour=8),
+            [acc("a", "colab-a"), acc("b", "colab-b")],
+            [lease("L1", "a", "colab-a", status=rot.LOST, finished=NOW - 1)],
+            creates_last_hour=100,
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual([c.role for c in creates], [rot.ROLE_ACTIVE])
+        self.assertFalse(any(
+            isinstance(a, rot.Alert) and a.kind == "create_rate_limited"
+            for a in p.actions
+        ), "只保留 active 接班时没有 warm/pool 动作被限流，不该告警")
+
+    def test_create_rate_limit_allows_remaining_quota(self):
+        p = rot.plan(
+            NOW,
+            cfg(max_creates_per_hour=8),
+            [acc("a", "colab-a"), acc("b", "colab-b"), acc("c", "colab-c")],
+            [lease("L1", "a", "colab-a", expires_at=NOW + 3600)],
+            creates_last_hour=7,
+        )
+        creates = [a for a in p.actions if isinstance(a, rot.CreateLease)]
+        self.assertEqual(len(creates), 1, "used=7、cap=8 时还应放行 1 条")
+
+    def test_budget_exhausted_account_is_not_selected_for_pool_refill(self):
+        active = lease("L1", "a", "colab-a", expires_at=NOW + 3600)
+        dead = lease(
+            "L2", "b", "colab-b", status=rot.LOST, role=rot.ROLE_POOL,
+            created=NOW - 500, started=NOW - 500, finished=NOW - 60,
+        )
+        exhausted = acc(
+            "c", "colab-c",
+            usage=rot.Usage(starts_24h=8),
+            budget=rot.Budget(max_starts_24h=8, max_hours_24h=8.0, max_hours_7d=40.0),
+        )
+        p = rot.plan(
+            NOW,
+            cfg(pool=rot.PoolConfig(enabled=True, min_serving=1)),
+            [acc("a", "colab-a"), acc("b", "colab-b"), exhausted],
+            [active, dead],
+        )
+        self.assertFalse(
+            any(isinstance(a, rot.CreateLease) for a in p.actions),
+            "预算耗尽的账号不能拿来做 pool 补位",
+        )
+        self.assertTrue(any(
+            isinstance(a, rot.Alert) and a.kind == "pool_replace_no_account"
+            for a in p.actions
+        ))
+        row = next(r for r in p.candidates if r["slug"] == "c")
+        self.assertFalse(row["ok"])
+        self.assertIn("预算", row["reason"])
+
+    def test_budget_exhausted_hours_blocks_pool_refill(self):
+        for usage in (rot.Usage(hours_24h=8.0), rot.Usage(hours_7d=40.0)):
+            exhausted = acc("c", "colab-c", usage=usage)
+            self.assertIsNotNone(
+                rot.budget_exhausted_reason(usage, exhausted.budget, cfg()),
+                f"hours 预算打顶必须拦住：{usage}",
+            )
