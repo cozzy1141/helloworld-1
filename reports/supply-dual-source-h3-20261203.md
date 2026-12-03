@@ -59,7 +59,39 @@
 段1 单测（`tests/test_supply_policy.py`）覆盖：补货优先级、预算分摊、熔断触发/半开/恢复、
 影子日志字段完整性、影子模式不消费预算/计数。定向绿后 commit+push；段2 再做全量 junitxml 与基线 diff。
 
-## 4. 测试与证据（段1/段2 回填）
+## 4. 段1 实施计划（r3 回合登记）
+
+**当前检查点**：`17e43cb`（`harness/supply_policy.py` 956 行初稿已推远端；**尚无**
+`tests/test_supply_policy.py`，本段只登记计划，不写实现代码）。
+
+段1 单测清单（`tests/test_supply_policy.py`，全部离线、临时目录、无网络）：
+
+| # | 组 | 断言要点 |
+| --- | --- | --- |
+| 1 | 接班生存分位 | `H` = Colab 75s / 魔搭 168s / Kaggle 240s；`successor_survival` 与 `lease_params.survival_prob` 同值；`S(H)<0.8` 触发；阈值 0/1 边界；同危害下 provider 的 `H` 差异改变结论 |
+| 2 | 预算全路径 | 日启动上限拒绝；24h/7d 时长拒绝；补货/接班/恢复/手动 ensure 四类共用同一门；全局 8/hr 超限 `queued` 且下一窗口 `release_queued` 放行；`consume=False` 零写状态；手动 ensure 必留审计；未知 kind 抛错 |
+| 3 | 状态持久化 | `SupplyState` 原子写（无 `.tmp` 残留）、嵌套目录、load/save 往返；坏 JSON 回空态；`prune` 只留 1h 内创建时间戳 |
+| 4 | 短命熔断扩展 | 短命死亡 120→600→1800→7200；3 连短命至少 7200s 休整；长命死亡清零；未知寿命按短命；熔断按 provider+account 隔离 |
+| 5 | 双源有效库存 | provider 别名归并；`deficit` / `reserve_total` / `effective_total` / `coverage`；补货优先级 Kaggle → 魔搭 → Colab；无来源返回 shortfall；预算预演累计但不消费 |
+| 6 | 影子零消费 | `enabled=False` 写 JSONL 且每行恰好 `{ts,kind,source,account,count,reason,mode}`；`mode="shadow"`；`state.to_dict()` 前后完全不变；不占全局计数、不进排队、不写审计 |
+| 7 | 真实动作面护栏 | 空闲满 600s 才释放；有会话/在途/未 checkpoint 阻断；ACTIVE 角色不释放；双源储备覆盖 floor 才取消 warm；warm 有会话时 `cancel=False` |
+| 8 | 回放对比 | 先比 `ratio`（高者 better），平手再比 `p95_successor_latency_s`（低者 better）；`ReplayResult` 对象与 dict 均可 |
+
+**全量对照口径**：基线 `origin/main d56aa9e`（`d56aa9e8222b57a0f9695ef1d8962e99d77f8572`），
+全量 pytest 基线为 **4 failed / 1114 passed**；本分支全量必须得到**同一失败集**
+（按 nodeid 排序后 `diff=0`，不得新增失败、不掩盖既有 4F）。
+
+**执行顺序**：
+
+1. 写 `tests/test_supply_policy.py`，先跑
+   `python3 -m unittest discover -s tests -p 'test_supply_policy.py' -v` 定向绿；
+2. 在 `d56aa9e` 与分支各跑一次全量 pytest 并落 `--junitxml`，抽失败 nodeid 排序 diff；
+3. 定向 + 全量证据回填本节，commit + push，`ls-remote` 自证头值。
+
+段1 完成标志：定向全绿 + 全量失败集与基线 `diff=0`。段2 才做报告终稿与
+`H3-SUPPLY-DONE` 标记。
+
+## 5. 测试与证据（段1/段2 回填）
 
 （待回填：定向 pytest、全量失败集与基线 diff、push 记录）
 
