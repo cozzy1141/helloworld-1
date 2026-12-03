@@ -1,0 +1,103 @@
+# 采集时间(UTC): 2026-12-02T05:42:29.123Z
+# appOrigin: http://127.0.0.1:8904
+# agent-browser: {"cli":"agent-browser 0.45.0","chrome":"/tmp/.agent-browser/browsers/chrome-158.0.8127.91/chrome"}
+
+## 闸门实测（信号层，非判定层）
+page.coi            = true
+page.sab            = true
+page.secureContext  = true
+sharedWorker.created= true
+sharedWorker.sab    = false  (coi=false, typeofSharedArrayBuffer=undefined, created=true, error=null)
+  说明：SharedWorker 创建成功并回包，但 worker 全局里 SharedArrayBuffer 未定义（G2：跨源隔离不覆盖 SharedWorker 作用域），故 sab=false。
+bridge.implAcao(appOrigin)   = false   (bearing impls=4)
+bridge.implAcao(iframeOrigin)= true
+bridge.init(boot.state)      = ready
+
+## 桥实现体逐 URL 的 ACAO 实测（Origin: http://127.0.0.1:8904 vs Origin: https://stackblitz.com）
+bridge-impl-body     200  appAcao=false raw=null                         iframeAcao=true https://w-corp-staticblitz.com/webcontainer.343e849c.js
+bridge-bootstrap     200  appAcao=true  raw=*                            iframeAcao=true https://c.staticblitz.com/assets/vite/headless-siO4QJGT.js
+bridge-fetch-worker  200  appAcao=false raw=null                         iframeAcao=true https://w-corp-staticblitz.com/fetch.worker.343e849c.js
+bridge-related       200  appAcao=true  raw=*                            iframeAcao=true https://c.staticblitz.com/assets/vite/semver-Zyv2pDaP.js
+bridge-inner-doc     200  appAcao=false raw=null                         iframeAcao=true https://me224ftwbickrurfyh86jmf58imze4-pxwz.w-corp-staticblitz.com/iframe.343e849c.html
+bridge-bin-index     200  appAcao=false raw=null                         iframeAcao=true https://w-corp-staticblitz.com/full_bin_index.343e849c
+
+## 文件 IO 实测
+{
+  "fsApi": {
+    "mountVisible": true,
+    "readdirRoot": [
+      "workspace"
+    ],
+    "readdirWorkspace": [
+      "boot-probe.txt",
+      "gate-sentinel.txt",
+      "gate-write.txt"
+    ],
+    "readFile": {
+      "ok": true,
+      "value": "GATE-SENTINEL-MX5P8L4Z"
+    },
+    "err": null
+  },
+  "processRead": {
+    "ok": true,
+    "exitCode": 0,
+    "value": "GATE-SENTINEL-MX5P8L4Z",
+    "error": null
+  },
+  "processWrite": {
+    "ok": true,
+    "exitCode": 0,
+    "error": null
+  },
+  "fsApiReadback": {
+    "ok": true,
+    "value": "GATE-WRITE-MX5P8L4Z"
+  },
+  "negReadMissing": {
+    "ok": false,
+    "exitCode": 3,
+    "error": "NEG-ERR:ENOENT"
+  },
+  "sentinel": {
+    "readToken": "GATE-SENTINEL-MX5P8L4Z",
+    "writeToken": "GATE-WRITE-MX5P8L4Z",
+    "sixLog": "SIX=42"
+  },
+  "sixTimesSeven": {
+    "exitCode": 0,
+    "logs": [
+      "SIX=42"
+    ],
+    "error": null
+  },
+  "bootMs": 6446,
+  "bootRun": {
+    "exitCode": 0,
+    "logs": [
+      "BOOT-RUN"
+    ],
+    "error": null
+  }
+}
+
+## console / pageerror / network
+console.total=0 errors=[] known=[]
+pageErrors.total=0 []
+network.total=15 failed=[] non2xx=[]
+
+## 入口页(/) console 采样（已知 Cloudflare beacon 被 CSP 拦的条目单列）
+{
+  "total": 0,
+  "knownCloudflareBlocked": [],
+  "otherErrors": []
+}
+
+## 已删入口 404 复核
+/invite        404
+/invitation    404
+/experts       404
+/connectors    404
+/skills        404
+/library       404
+/vault         404

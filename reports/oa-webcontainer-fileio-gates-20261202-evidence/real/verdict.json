@@ -1,0 +1,81 @@
+{
+  "schema": "oa.fileio.gates/verdict@1",
+  "capturedAtUtc": "2026-12-02T05:42:29.123Z",
+  "gates": [
+    {
+      "id": "page.coi",
+      "open": true
+    },
+    {
+      "id": "page.sab",
+      "open": true
+    },
+    {
+      "id": "sharedWorker.sab",
+      "open": false
+    },
+    {
+      "id": "bridge.implAcao",
+      "open": false
+    },
+    {
+      "id": "bridge.init",
+      "open": true
+    }
+  ],
+  "missing": [
+    "sharedWorker.sab",
+    "bridge.implAcao"
+  ],
+  "verdicts": [
+    {
+      "id": "V-FS-1",
+      "verdict": "PASS",
+      "missing": [],
+      "reason": "fs API 侧 mount 可见（readdir 含 workspace）",
+      "evidence": {
+        "readdirRoot": [
+          "workspace"
+        ]
+      },
+      "nonBearingGates": []
+    },
+    {
+      "id": "V-FS-2",
+      "verdict": "PASS",
+      "missing": [],
+      "reason": "进程侧读回与 mount 内容一致",
+      "evidence": {
+        "value": "GATE-SENTINEL-MX5P8L4Z"
+      },
+      "nonBearingGates": [
+        "sharedWorker.sab",
+        "bridge.implAcao"
+      ]
+    },
+    {
+      "id": "V-FS-3",
+      "verdict": "PASS",
+      "missing": [],
+      "reason": "进程写 → fs API 读回一致",
+      "evidence": {
+        "value": "GATE-WRITE-MX5P8L4Z"
+      },
+      "nonBearingGates": [
+        "sharedWorker.sab",
+        "bridge.implAcao"
+      ]
+    },
+    {
+      "id": "V-NEG-1",
+      "verdict": "PASS",
+      "missing": [],
+      "reason": "反向探针按预期失败（ENOENT 类）",
+      "evidence": {
+        "error": "NEG-ERR:ENOENT"
+      },
+      "nonBearingGates": []
+    }
+  ],
+  "knownConsole": []
+}

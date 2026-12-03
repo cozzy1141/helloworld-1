@@ -1,0 +1,30 @@
+# UTC 2026-12-02T05:44:06Z  来源：agent-browser open http://127.0.0.1:8904/lab 后 document.body.innerText（截断 1200 字）
+完整项目运行台 WebContainer · 浏览器内真实 Node.js + 实时预览
+隔离：已启用
+SAB：可用
+运行时：未启动
+服务：无
+模板
+静态站点（零依赖，Node 内置 http）
+Vite 应用（npm install + dev）
+React + Vite
+Node CLI（仅控制台）
+启动运行时
+运行项目
+停止
+新窗口打开
+待启动
+项目文件（可直接编辑）
+/workspace/server.js
+server.js
+index.html
+styles.css
+app.js
+实时预览
+启动项目后，开发服务器的页面会在这里实时显示
+尚无预览地址
+控制台
+清空
+[模板] 已载入 "static"：4 个文件
+[能力检测] 跨源隔离已启用，SAB=true
+提示：首次运行会加载 WebContainer 运行时与依赖，可能需要数十秒；预览依赖 COOP/COEP 跨源隔离，嵌入使用时父页面需配置相同响应头。

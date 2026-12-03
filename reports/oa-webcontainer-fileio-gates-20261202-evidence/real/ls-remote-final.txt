@@ -1,0 +1,8 @@
+# UTC 2026-12-02T05:46:28Z
+$ git ls-remote origin refs/heads/main refs/heads/oa-webcontainer-fileio-gates-20261202
+1048ba020f5e45a29de7d7efb8b4546ba9f6b914	refs/heads/main
+9d1ff7108dc7bf6526a014a9c52eedc23ed07600	refs/heads/oa-webcontainer-fileio-gates-20261202
+
+# 本地 HEAD（收尾提交前，即本文件所随提交的父提交）
+46980d8ab68a1cf2072927e5af91e45e34206e1a
+# 结论：main 全程 = 1048ba0（无漂移）；分支头 push 后与本地 HEAD 相等

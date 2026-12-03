@@ -1,0 +1,12 @@
+# UTC 2026-12-02T05:44:06Z
+$ which chromium || which chromium-browser || which google-chrome
+chromium:        NOT-FOUND
+chromium-browser:NOT-FOUND
+google-chrome:   NOT-FOUND
+
+$ agent-browser --version
+agent-browser 0.45.0
+$ ls /tmp/.agent-browser/browsers
+chrome-158.0.8127.91
+$ /tmp/.agent-browser/browsers/chrome-158.0.8127.91/chrome --version
+Google Chrome for Testing 158.0.8127.91 

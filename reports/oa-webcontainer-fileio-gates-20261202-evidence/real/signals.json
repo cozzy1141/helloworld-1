@@ -1,0 +1,221 @@
+{
+  "schema": "oa.fileio.gates/signals@1",
+  "capturedAtUtc": "2026-12-02T05:42:29.123Z",
+  "appOrigin": "http://127.0.0.1:8904",
+  "session": "fileio-gates",
+  "browser": {
+    "cli": "agent-browser 0.45.0",
+    "chrome": "/tmp/.agent-browser/browsers/chrome-158.0.8127.91/chrome"
+  },
+  "env": {
+    "page": {
+      "coi": true,
+      "sab": true,
+      "secureContext": true
+    },
+    "sharedWorker": {
+      "created": true,
+      "sab": false,
+      "coi": false,
+      "typeofSAB": "undefined",
+      "error": null
+    },
+    "bridge": {
+      "appOriginAllowed": false,
+      "corsUsableFromIframe": true,
+      "bearingImplCount": 4,
+      "impls": [
+        {
+          "url": "https://w-corp-staticblitz.com/webcontainer.343e849c.js",
+          "kind": "bridge-impl-body",
+          "status": 200,
+          "appOriginAcao": false,
+          "appOriginAcaoRaw": null,
+          "iframeOriginAcao": true,
+          "iframeOriginAcaoRaw": "https://stackblitz.com",
+          "corp": "cross-origin",
+          "coep": "require-corp",
+          "contentType": "application/javascript; charset=utf-8"
+        },
+        {
+          "url": "https://c.staticblitz.com/assets/vite/headless-siO4QJGT.js",
+          "kind": "bridge-bootstrap",
+          "status": 200,
+          "appOriginAcao": true,
+          "appOriginAcaoRaw": "*",
+          "iframeOriginAcao": true,
+          "iframeOriginAcaoRaw": "*",
+          "corp": "cross-origin",
+          "coep": null,
+          "contentType": "application/javascript"
+        },
+        {
+          "url": "https://w-corp-staticblitz.com/fetch.worker.343e849c.js",
+          "kind": "bridge-fetch-worker",
+          "status": 200,
+          "appOriginAcao": false,
+          "appOriginAcaoRaw": null,
+          "iframeOriginAcao": true,
+          "iframeOriginAcaoRaw": "https://stackblitz.com",
+          "corp": "cross-origin",
+          "coep": "require-corp",
+          "contentType": "application/javascript; charset=utf-8"
+        },
+        {
+          "url": "https://c.staticblitz.com/assets/vite/semver-Zyv2pDaP.js",
+          "kind": "bridge-related",
+          "status": 200,
+          "appOriginAcao": true,
+          "appOriginAcaoRaw": "*",
+          "iframeOriginAcao": true,
+          "iframeOriginAcaoRaw": "*",
+          "corp": "cross-origin",
+          "coep": null,
+          "contentType": "application/javascript"
+        },
+        {
+          "url": "https://me224ftwbickrurfyh86jmf58imze4-pxwz.w-corp-staticblitz.com/iframe.343e849c.html",
+          "kind": "bridge-inner-doc",
+          "status": 200,
+          "appOriginAcao": false,
+          "appOriginAcaoRaw": null,
+          "iframeOriginAcao": true,
+          "iframeOriginAcaoRaw": "https://stackblitz.com",
+          "corp": "cross-origin",
+          "coep": "require-corp",
+          "contentType": "text/html; charset=utf-8"
+        },
+        {
+          "url": "https://w-corp-staticblitz.com/full_bin_index.343e849c",
+          "kind": "bridge-bin-index",
+          "status": 200,
+          "appOriginAcao": false,
+          "appOriginAcaoRaw": null,
+          "iframeOriginAcao": true,
+          "iframeOriginAcaoRaw": "https://stackblitz.com",
+          "corp": "cross-origin",
+          "coep": "require-corp",
+          "contentType": "binary/octet-stream"
+        }
+      ]
+    },
+    "boot": {
+      "state": "ready",
+      "elapsedSec": 0
+    }
+  },
+  "io": {
+    "fsApi": {
+      "mountVisible": true,
+      "readdirRoot": [
+        "workspace"
+      ],
+      "readdirWorkspace": [
+        "boot-probe.txt",
+        "gate-sentinel.txt",
+        "gate-write.txt"
+      ],
+      "readFile": {
+        "ok": true,
+        "value": "GATE-SENTINEL-MX5P8L4Z"
+      },
+      "err": null
+    },
+    "processRead": {
+      "ok": true,
+      "exitCode": 0,
+      "value": "GATE-SENTINEL-MX5P8L4Z",
+      "error": null
+    },
+    "processWrite": {
+      "ok": true,
+      "exitCode": 0,
+      "error": null
+    },
+    "fsApiReadback": {
+      "ok": true,
+      "value": "GATE-WRITE-MX5P8L4Z"
+    },
+    "negReadMissing": {
+      "ok": false,
+      "exitCode": 3,
+      "error": "NEG-ERR:ENOENT"
+    },
+    "sentinel": {
+      "readToken": "GATE-SENTINEL-MX5P8L4Z",
+      "writeToken": "GATE-WRITE-MX5P8L4Z",
+      "sixLog": "SIX=42"
+    },
+    "sixTimesSeven": {
+      "exitCode": 0,
+      "logs": [
+        "SIX=42"
+      ],
+      "error": null
+    },
+    "bootMs": 6446,
+    "bootRun": {
+      "exitCode": 0,
+      "logs": [
+        "BOOT-RUN"
+      ],
+      "error": null
+    }
+  },
+  "console": {
+    "total": 0,
+    "errors": [],
+    "known": []
+  },
+  "pageErrors": {
+    "total": 0,
+    "errors": []
+  },
+  "network": {
+    "total": 15,
+    "failed": [],
+    "non2xx": []
+  },
+  "deletedEntries": [
+    {
+      "path": "/invite",
+      "status": 404
+    },
+    {
+      "path": "/invitation",
+      "status": 404
+    },
+    {
+      "path": "/experts",
+      "status": 404
+    },
+    {
+      "path": "/connectors",
+      "status": 404
+    },
+    {
+      "path": "/skills",
+      "status": 404
+    },
+    {
+      "path": "/library",
+      "status": 404
+    },
+    {
+      "path": "/vault",
+      "status": 404
+    }
+  ],
+  "screenshots": [
+    "01-lab-idle.png",
+    "02-lab-ready.png",
+    "03-lab-gates-done.png",
+    "04-app-entry.png"
+  ],
+  "artifacts": {},
+  "entryPage": {
+    "total": 0,
+    "knownCloudflareBlocked": [],
+    "otherErrors": []
+  }
+}
