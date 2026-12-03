@@ -17,7 +17,8 @@ lane: oa-mcp-b4-merge-20261203 / 工作分支 oa-b4merge-20261203（唯一写 ma
 - 冲突数 0：`src/app/mcp-registry.ts` 自 merge-base 后仅 B4 侧改动（main 侧 `git diff --stat 095b674 main -- src/app/mcp-registry.ts` 空）
 
 ## 合入
-- `git merge --no-ff --no-edit 6d191bd` → merge commit 4251077（父: dbe61f9 + 6d191bd）
+- `git merge --no-ff --no-edit 6d191bd` → merge commit 4251077（父: 064b8ee = 段0 报告提交，其父为 dbe61f9；+ 6d191bd）
+- 合并内容等价于 dbe61f9 ⊕ 6d191bd（064b8ee 仅新增段0 报告文件）
 - 合入文件清单（= B4 分支侧清单，无额外面）：
   - M src/app/mcp-registry.ts
   - A tests/oa_mcp_b4_retry_banner.test.ts
