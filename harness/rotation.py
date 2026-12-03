@@ -87,6 +87,49 @@ FAILED_LEASE_EXCLUDE_S: float = 900.0
 #: 真正的异常（连续拉起失败）仍走 ``BACKOFF_SCHEDULE_S`` 的指数退避。
 DEATH_BACKOFF_S: float = 120.0
 
+#: 短命死亡阈值（秒）：runtime 存活 < 900s 就被回收，视为“短命”。
+#: Google 侧约 300s 回收空闲 runtime，中位存活 6.3 分钟（P0 事故口径），
+#: 因此短命死亡不能只给 120s 冷却——同一账号会立刻被再选中、再被回收，
+#: 24h 内把 88 次创建额度烧光。短命按账号做指数退避。
+SHORT_LIVED_S: float = 900.0
+
+#: 短命死亡的账号级指数退避档位（秒）：120 → 600 → 1800 → 7200。
+SHORT_LIVED_BACKOFF_S: tuple[float, ...] = (120.0, 600.0, 1800.0, 7200.0)
+
+#: 连续短命死亡达到这个次数后，休整时间**至少** 7200s。
+#: 第 3 次连续短命仍按档位只给 1800s 不够：这说明该账号/该时段被回收的
+#: 概率极高，继续换号试只是把 churn 摊到别的账号上。
+SHORT_LIVED_REST_MIN_S: float = 7200.0
+SHORT_LIVED_TRIP_COUNT: int = 3
+
+#: 全局创建速率上限默认值（次/小时）：池补位 + warm 补位合计。
+#: active 接班（failover/emergency create）不受此限，否则 active 死了也补不上。
+DEFAULT_MAX_CREATES_PER_HOUR: int = 8
+
+
+def short_lived_backoff(failures: int) -> float:
+    """第 ``failures`` 次连续短命死亡应休整多少秒。
+
+    档位 120 → 600 → 1800 → 7200；连续第 3 次起强制 ≥7200s
+    （``SHORT_LIVED_REST_MIN_S``）。次数 <=0 按第 1 次处理。
+    """
+    n = max(1, int(failures))
+    delay = SHORT_LIVED_BACKOFF_S[min(n, len(SHORT_LIVED_BACKOFF_S)) - 1]
+    if n >= SHORT_LIVED_TRIP_COUNT:
+        delay = max(delay, SHORT_LIVED_REST_MIN_S)
+    return float(delay)
+
+
+def is_short_lived(lifetime_s: float | None) -> bool:
+    """这条死亡的 runtime 寿命是否算“短命”（未知按短命处理，宁可多退避）。"""
+    if lifetime_s is None:
+        return True
+    lifetime = float(lifetime_s)
+    if not math.isfinite(lifetime) or lifetime <= 0:
+        return True
+    return lifetime < SHORT_LIVED_S
+
+
 #: 单条 bring-up 超过这个时间仍是 STARTING → 视为“卡住”，允许在另一个
 #: 账号并行再拉一条（并行度见 ``RotationConfig.max_parallel_bringups``）。
 #: 取值与 ``DEATH_BACKOFF_S`` 对齐：正常 bootstrap 60–120s，超过 2 分钟
@@ -231,6 +274,10 @@ class RotationConfig:
     #: 的口径：N=6、floor=3、寿命 5215.6s 时推导出 12/账号/天。
     budget_safety_factor: float = DEFAULT_BUDGET_SAFETY_FACTOR
     pool: PoolConfig = field(default_factory=PoolConfig)
+    #: 全局创建速率上限（次/小时，池补位 + warm 补位合计）；0 = 不限制。
+    #: 超限时暂停 warm/pool 补位并告警 ``create_rate_limited``；active 接班
+    #: （failover / emergency create）永远放行。默认 8 次/小时。
+    max_creates_per_hour: int = DEFAULT_MAX_CREATES_PER_HOUR
     #: 端口保留集（rotation.json 顶层 ``reserved_ports``）：自动分配与端口
     #: 对账都跳过。默认空——正常靠宿主试绑探测兜底；这个开关用于“现在是空
     #: 的但永远别分配”的端口（宿主 nginx stream 的 Xray 入站等）。
@@ -788,20 +835,37 @@ def _active_should_drain(active: LeaseView, now: float, cfg: RotationConfig) -> 
     return active.expires_at - now <= cfg.lead_s
 
 
+def budget_exhausted_reason(
+    usage: "Usage", budget: "Budget", cfg: RotationConfig
+) -> str | None:
+    """账号预算是否已不允许**新建** runtime；返回原因，放行返回 None。
+
+    plan 的 ``pick_account``/``_granted_window`` 与控制器执行动作前的兜底都
+    调这一个函数，保证“池补位 / warm / active 接班”三条路径口径一致：
+    starts_24h 打顶，或剩余 24h/7d 可服务时长扣掉 lead 后不够 min_window_s。
+    """
+    if usage.starts_24h >= budget.max_starts_24h:
+        return "预算不足：24h 启动次数已达上限"
+    remain_24h = (budget.max_hours_24h - usage.hours_24h) * 3600.0
+    remain_7d = (budget.max_hours_7d - usage.hours_7d) * 3600.0
+    avail = min(cfg.window_s, remain_24h, remain_7d)
+    if avail - cfg.lead_s < cfg.min_window_s:
+        return "预算不足（24h/7d 可服务时长不够）"
+    return None
+
+
 def _granted_window(acc: AccountView, cfg: RotationConfig) -> tuple[float, float] | None:
     """返回 (lease TTL, 实际可服务时长)；预算不足返回 None。
 
     TTL 包含 lead：runtime 从 allocate 就开始算时间，提前拉起的 lead 会吃掉
     租约窗口，所以 TTL = 可服务时长 + lead。
     """
-    if acc.usage.starts_24h >= acc.budget.max_starts_24h:
+    if budget_exhausted_reason(acc.usage, acc.budget, cfg) is not None:
         return None
     remain_24h = (acc.budget.max_hours_24h - acc.usage.hours_24h) * 3600.0
     remain_7d = (acc.budget.max_hours_7d - acc.usage.hours_7d) * 3600.0
     avail = min(cfg.window_s, remain_24h, remain_7d)
     granted = avail - cfg.lead_s
-    if granted < cfg.min_window_s:
-        return None
     return granted + cfg.lead_s, granted
 
 
@@ -823,7 +887,10 @@ def _eligibility(
     if acc.last_used is not None and now - acc.last_used < cfg.min_interval_s:
         return False, f"刚用过：距上次 {int(now - acc.last_used)} 秒"
     if acc.usage.starts_24h >= acc.budget.max_starts_24h:
-        return False, "24h 启动次数已达上限"
+        return False, "预算不足：24h 启动次数已达上限"
+    if budget_exhausted_reason(acc.usage, acc.budget, cfg) is not None:
+        # 24h/7d 可服务时长不够：本 tick 不要创建（执行层还会再卡一次）。
+        return False, "预算不足（24h/7d 可服务时长不够）"
     return True, "可用"
 
 
@@ -993,7 +1060,91 @@ def pick_account(
 # ── 主决策 ──────────────────────────────────────────────────────────────────
 
 
+def _apply_create_rate_limit(out: Plan, cfg: RotationConfig, creates_last_hour: int) -> None:
+    """全局创建速率熔断：超限时去掉 warm/pool 的 CreateLease 并告警。
+
+    ``creates_last_hour`` 是最近 1 小时**实际创建**的租约条数（由控制器按
+    租约存储的 ``created`` 统计后传入）。上限 ``max_creates_per_hour``
+    （默认 8）只约束 warm/pool 补位；``role=active`` 的接班动作是故障转移，
+    被限流会让“active 死了也补不上”，必须放行。
+
+    按动作顺序放行到上限为止：used=7、cap=8 时仍允许 1 条补位。
+    """
+    cap = int(getattr(cfg, "max_creates_per_hour", 0) or 0)
+    if cap <= 0:
+        return
+    used = max(0, int(creates_last_hour or 0))
+    allowed = max(0, cap - used)
+    if allowed <= 0:
+        kept: list[Any] = []
+        dropped = 0
+        for action in out.actions:
+            if isinstance(action, CreateLease) and action.role != ROLE_ACTIVE:
+                dropped += 1
+                continue
+            kept.append(action)
+        if dropped:
+            out.actions = kept
+            out.actions.append(
+                Alert(
+                    "create_rate_limited",
+                    f"近 1h 已创建 {used} 次 ≥ 上限 {cap}，暂停 warm/pool 补位 {dropped} 条",
+                )
+            )
+            if out.reason:
+                out.reason = f"{out.reason} + create rate limited"
+            else:
+                out.reason = "create rate limited"
+        return
+    kept = []
+    issued = 0
+    dropped = 0
+    for action in out.actions:
+        if isinstance(action, CreateLease) and action.role != ROLE_ACTIVE:
+            if issued >= allowed:
+                dropped += 1
+                continue
+            issued += 1
+        kept.append(action)
+    if dropped:
+        out.actions = kept
+        out.actions.append(
+            Alert(
+                "create_rate_limited",
+                f"近 1h 已创建 {used} 次，逼近上限 {cap}，本轮只放行 {issued} 条补位、"
+                f"暂停 {dropped} 条",
+            )
+        )
+
+
 def plan(
+    now: float,
+    cfg: RotationConfig,
+    accounts: Iterable[AccountView],
+    leases: Iterable[LeaseView],
+    *,
+    active_sessions: int | None = None,
+    rescued_leases: Iterable[str] = (),
+    backend_load: dict[str, dict[str, Any]] | None = None,
+    unreachable_backends: Iterable[str] = (),
+    creates_last_hour: int = 0,
+) -> Plan:
+    """``_plan_impl`` 的结果再过一遍全局创建速率熔断（P0-1）。"""
+    out = _plan_impl(
+        now,
+        cfg,
+        accounts,
+        leases,
+        active_sessions=active_sessions,
+        rescued_leases=rescued_leases,
+        backend_load=backend_load,
+        unreachable_backends=unreachable_backends,
+    )
+    _apply_create_rate_limit(out, cfg, creates_last_hour)
+    return out
+
+
+def _plan_impl(
     now: float,
     cfg: RotationConfig,
     accounts: Iterable[AccountView],
