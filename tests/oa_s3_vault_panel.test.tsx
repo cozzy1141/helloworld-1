@@ -135,7 +135,11 @@ test("ready: list row carries id/time/size/status and the detail is metadata onl
   assert.ok(html.includes("未加密：快照 JSON 明文写入 KV（无信封）"), "plaintext KV posture missing");
   assert.equal(model.storage.encryption, "none");
   assert.equal(model.storage.locked, false);
-  assert.ok(html.includes("OA_SECRET_SOURCE=env"), "env credential default not stated");
+  assert.ok(html.includes("OA_SECRET_SOURCE（默认 vault"), "vault credential default not stated");
+  assert.ok(
+    !html.includes("OA_SECRET_SOURCE=env（默认"),
+    "stale env-default copy must not come back",
+  );
   // The detail is metadata only: no snapshot payload is dumped into the DOM.
   assert.ok(!html.includes('"capabilities"'), "raw snapshot payload rendered");
   assert.ok(!html.includes('"hostVersion":"host-9.9.9"'), "raw snapshot JSON rendered");
@@ -313,7 +317,11 @@ test("wave3 shell mounts the read-only snapshot panel", async () => {
   assert.ok(html.includes("快照与存储"), "panel title missing");
   assert.ok(html.includes('data-testid="snapshot-panel-refresh"'), "manual refresh missing");
   assert.ok(html.includes('data-testid="snapshot-key-policy"'), "key policy row missing");
-  // The credential default is untouched by this panel.
-  assert.ok(html.includes("OA_SECRET_SOURCE=env"), "env credential default changed");
+  // The credential default is untouched by this panel, and it is `vault`.
+  assert.ok(html.includes("OA_SECRET_SOURCE（默认 vault"), "vault credential default changed");
+  assert.ok(
+    !html.includes("OA_SECRET_SOURCE=env（默认"),
+    "stale env-default copy must not come back",
+  );
   services.ticker.stop();
 });

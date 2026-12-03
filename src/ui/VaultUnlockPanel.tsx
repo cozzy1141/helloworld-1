@@ -255,7 +255,7 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
 
       {unavailable ? (
         <span data-testid="vault-unlock-hint" style={HINT_STYLE}>
-          未拿到 vault 句柄：口令面板不显示，凭据路径保持 env 默认（未降级、未静默改写）。
+          未拿到 vault 句柄：口令面板不显示，凭据路径保持 vault 默认（fail-closed，不回退 env、未静默改写）。
         </span>
       ) : null}
 
