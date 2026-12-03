@@ -720,6 +720,8 @@ body.modal-open .content{overflow:hidden}
 @keyframes pop{from{opacity:0;transform:translateY(6px) scale(.99)}}
 
 /* ---------- 响应式 ---------- */
+.three-pool{margin-top:16px}.three-pool-gate{display:flex;align-items:flex-start;gap:10px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--surface)}.three-pool-gate strong{display:block;font-size:13px}.three-pool-gate p{margin:3px 0 0;color:var(--muted);font-size:12px;line-height:1.45}.three-pool-sources{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:10px}.three-pool-source{min-width:0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--surface)}.three-pool-source h3{margin:0 0 8px;font-size:14px}.three-pool-source .source-state{font-size:12px;color:var(--muted)}.three-pool-source .source-count{margin-top:9px;font-size:19px;font-weight:700}.three-pool-source .source-meta{margin-top:6px;color:var(--muted);font-size:11px;line-height:1.5}.three-pool-metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-top:10px}.three-pool-metric{padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}.three-pool-metric span{display:block;color:var(--muted);font-size:11px}.three-pool-metric strong{display:block;margin-top:5px;font-size:16px}.three-pool-metric small{display:block;margin-top:3px;color:var(--muted);font-size:11px}.three-pool-table{overflow:auto;margin-top:10px;border:1px solid var(--line);border-radius:12px;background:var(--surface)}.three-pool-table table{width:100%;min-width:900px;border-collapse:collapse;font-size:12px}.three-pool-table th,.three-pool-table td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}.three-pool-table th{color:var(--muted);font-weight:600}.three-pool-table tr:last-child td{border-bottom:0}
+@media (max-width:760px){.three-pool-sources{grid-template-columns:repeat(2,minmax(0,1fr))}.three-pool-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (min-width:1150px){
   .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
@@ -1045,6 +1047,12 @@ body.modal-open .content{overflow:hidden}
             <strong id="fSched">—</strong>
             <span class="sub" id="fSchedSub">调度未启用</span>
           </div>
+        </section>
+        <section class="three-pool" aria-label="三池供给与租约观测">
+          <div id="threePoolGate" class="three-pool-gate"><span class="spinner" aria-hidden="true"></span><div><strong>正在加载供给池状态</strong><p>读取只读租约观测…</p></div></div>
+          <div id="threePoolSources" class="three-pool-sources"></div>
+          <div id="threePoolMetrics" class="three-pool-metrics"></div>
+          <div id="threePoolLeases" class="three-pool-table"></div>
         </section>
       </section>
       <section class="view" id="backends">
@@ -1386,6 +1394,7 @@ body.modal-open .content{overflow:hidden}
   var shell=$('#shell'), content=$('#content'), grid=$('#grid'), qbox=$('#qbox');
   var pageTitle=$('#pageTitle'), health=$('#health'), refreshAt=$('#refreshAt');
   var sub=$('#sub'), avail=$('#avail'), segbar=$('#segbar');
+  var threePoolGate=$('#threePoolGate'), threePoolSources=$('#threePoolSources'), threePoolMetrics=$('#threePoolMetrics'), threePoolLeases=$('#threePoolLeases');
   var sideDot=$('#sideDot'), sideText=$('#sideText'), ver=$('#ver'), foot=$('#foot');
   var notice=$('#notice'), noticeText=$('#noticeText'), toastEl=$('#toast');
   var modal=$('#modal'), mBody=$('#mBody'), mOk=$('#mOk'), mCancel=$('#mCancel'), mClose=$('#mClose');
@@ -1712,7 +1721,20 @@ body.modal-open .content{overflow:hidden}
 
   function emptyQueue(){return ''}
 
+  function metricValue(v, suffix){return v===null||v===undefined||!isFinite(Number(v))?'未观测':(Number(v).toFixed(Number(v)%1?1:0)+(suffix||''))}
+  function leaseTime(ts){return ts?new Date(Number(ts)*1000).toLocaleString('zh-CN',{hour12:false}):'未观测'}
+  function renderThreePool(tp){
+    if(!tp)return;
+    var g=tp.gate||{};
+    threePoolGate.innerHTML='<span class="dot '+(g.known&&g.include_leased_pools?'ok':'warn')+'"></span><div><strong>'+esc(g.include_leased_pools?'S5 启用门已开启':'S5 启用门未开启')+'</strong><p>'+esc(g.text||'启用门状态未知')+' · 当前 floor '+esc(g.current_floor_count===undefined?'未观测':g.current_floor_count)+'</p></div>';
+    threePoolSources.innerHTML=(tp.sources||[]).map(function(s){var state=s.state==='observed'?'已观测':(s.state==='invalid'?'数据损坏':(s.state==='empty'?'未配置':'暂无数据'));return '<article class="three-pool-source"><h3>'+esc(s.name||s.key)+'</h3><div class="source-state">'+esc(state)+'</div><div class="source-count">'+(s.state==='observed'?esc(s.serviceable)+' 可服务':'—')+'</div><div class="source-meta">租约 '+esc(s.total||0)+' · 活跃/启动 '+esc(s.active_starting||0)+' · 排空 '+esc(s.draining||0)+(s.error?' · '+esc(s.error):'')+'</div></article>'}).join('');
+    var by={};(tp.metrics||[]).forEach(function(m){by[m.source]=m});
+    threePoolMetrics.innerHTML=(tp.sources||[]).map(function(s){var m=by[s.key]||{};return '<article class="three-pool-metric"><span>'+esc(s.name||s.key)+' · 24h</span><strong>'+esc(metricValue(m.effective_minutes,' 分'))+'</strong><small>有效运行 · 完成率 '+esc(metricValue(m.completion_rate,'%'))+' · 启动 p95 '+esc(metricValue(m.effective_start_p95,'s'))+'</small><small>中断损失 '+esc(metricValue(m.interruption_loss,' 分'))+' · RUL '+esc(metricValue(m.median_rul_s,'s'))+'</small></article>'}).join('');
+    var rows=(tp.leases||[]).map(function(l){return '<tr><td>'+esc(l.source||'—')+'</td><td>'+esc(l.account||'—')+'</td><td>'+esc(l.backend||'—')+'</td><td>'+esc(l.status||'未观测')+'</td><td>'+esc(l.role||'—')+'</td><td>'+esc(leaseTime(l.expires_at))+'</td><td>'+esc(metricValue(l.s_h_30m))+' / '+esc(metricValue(l.s_h_2h))+'</td><td>'+esc(metricValue(l.rul_s,'s'))+'</td><td>'+esc(l.busy===undefined?'未观测':(l.busy?'是':'否'))+'</td><td>'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td><td>'+esc(leaseTime(l.updated))+'</td></tr>'}).join('');
+    threePoolLeases.innerHTML='<table><thead><tr><th>来源</th><th>账号</th><th>后端</th><th>状态</th><th>角色</th><th>到期时间</th><th>S(H) 30m / 2h</th><th>RUL</th><th>busy</th><th>draining / degraded</th><th>数据时间</th></tr></thead><tbody>'+(rows||'<tr><td colspan="11">暂无租约观测</td></tr>')+'</tbody></table>';
+  }
   function render(st){
+    renderThreePool(st&&st.three_pool);
     var all=(st&&st.backends)||[];
     // 离线隐藏只针对 backends.json 的传统卡片（kind 为空）：colab 租约卡
     // 与 server 执行端卡即使探活失败也保留，租约/元数据本身仍有排障价值。
