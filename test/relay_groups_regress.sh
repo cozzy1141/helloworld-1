@@ -27,6 +27,12 @@ trap cleanup EXIT
 mkdir -p "$WORK/executors"
 printf '%s' "$AGENT_TOKEN" >"$WORK/agent.token"
 printf '%s' "$COLAB_TOKEN" >"$WORK/colab.token"
+# colab 组 require_lease=true：relay 侧读取 admin 发布的活跃租约文件，
+# 执行端注册时带同一个 lease id；两者缺一注册都会被门控拒绝。
+LEASE_ID="groups-colab-lease-0123456789abcdef"
+cat >"$WORK/lease.json" <<EOF
+{"version":1,"leases":[{"backend":"colab","id":"$LEASE_ID","status":"active","expires_at":$(( $(date +%s) + 3600 ))}]}
+EOF
 cat >"$WORK/executors/agent.json" <<EOF
 {"version":1,"name":"agent","token_file":"$WORK/agent.token",
  "roots":["$WORK","/tmp"],"sessions":{"max":2},"agents":["pi"],
@@ -55,8 +61,9 @@ sleep 0.5
 echo "=== [2] 两个执行端分别注册 ==="
 for spec in "agent:18894:$AGENT_TOKEN" "colab:18895:$COLAB_TOKEN"; do
 	name=${spec%%:*}; rest=${spec#*:}; port=${rest%%:*}; token=${rest#*:}
+	lease=""; [ "$name" = "colab" ] && lease="$LEASE_ID"
 	BRIDGE_TOKEN="$token" "$BIN" serve -connect "ws://127.0.0.1:$port/v1/tunnel/register" \
-		-name "$name" -roots "$WORK,/tmp" -reconnect-delay 100ms \
+		-name "$name" -roots "$WORK,/tmp" -reconnect-delay 100ms -lease-id "$lease" \
 		-max-jobs 2 -max-sessions 2 >"$WORK/serve-$name.log" 2>&1 &
 	PIDS="$PIDS $!"
 done
