@@ -67,6 +67,11 @@ DRAIN_AT_S = 11 * 3600
 DEFAULT_DRAIN_GRACE_S = 300
 #: push 后多久还没 running 判 REGISTER 超时。
 DEFAULT_REGISTER_TIMEOUT_S = 1800
+#: QUEUED 超过该时长判排队超时（attempt3 实测 >69 分钟仍 QUEUED，health 503）。
+DEFAULT_QUEUE_TIMEOUT_S = 900
+#: 接班退避：首次立即试，失败后 base 起翻倍，封顶 max。
+DEFAULT_SUCCESSOR_BACKOFF_S = 30
+DEFAULT_SUCCESSOR_BACKOFF_MAX_S = 600
 #: 接班目标延迟（tick 间隔 + push 预算须落在此值内）。
 DEFAULT_SUCCESSOR_TARGET_S = 300
 DEFAULT_POLL_S = 60.0
@@ -164,6 +169,9 @@ class KaggleLeaseConfig:
     drain_at_s: int = DRAIN_AT_S
     drain_grace_s: int = DEFAULT_DRAIN_GRACE_S
     register_timeout_s: int = DEFAULT_REGISTER_TIMEOUT_S
+    queue_timeout_s: int = DEFAULT_QUEUE_TIMEOUT_S
+    successor_backoff_s: int = DEFAULT_SUCCESSOR_BACKOFF_S
+    successor_backoff_max_s: int = DEFAULT_SUCCESSOR_BACKOFF_MAX_S
     successor_target_s: int = DEFAULT_SUCCESSOR_TARGET_S
     poll_s: float = DEFAULT_POLL_S
     max_starts_per_day: int = DEFAULT_MAX_STARTS_PER_DAY
@@ -436,6 +444,7 @@ def public_row(rec: dict[str, Any]) -> dict[str, Any]:
         "last_probe_at": int(rec.get("last_probe_at") or 0),
         "last_error": str(rec.get("last_error") or "")[:300],
         "lost_reason": rec.get("lost_reason") or "",
+        "queue_latency_s": int(rec.get("queue_latency_s") or 0),
     }
 
 
@@ -752,29 +761,43 @@ class KaggleLeaseController:
         rec["last_probe_at"] = now
         rec["updated"] = now
 
-        # 1) kernel 终态 / REGISTER 超时 → 死亡
+        since_push = now - _as_float(rec.get("pushed_at"))
+        # 1) kernel 终态 → 死亡
         if status in ("complete", "error", "canceled", "failed"):
             self._retire(rec, f"kernel_{status}", now, lost=True)
             return
-        since_push = now - _as_float(rec.get("pushed_at"))
+        # 2) QUEUED 超时 → 判 queue_timeout（attempt3：>69 分钟仍 QUEUED，health 503）。
+        #    push->active 预算 8 分钟；15 分钟仍排不上就没必要继续等，直接接班。
+        if rec.get("status") == LEASE_STARTING and status == "queued":
+            rec["queue_latency_s"] = int(max(0.0, since_push))
+            if since_push >= self.cfg.queue_timeout_s:
+                rec["queue_timeout"] = True
+                _log(
+                    f"queue_timeout id={rec['id']} latency={rec['queue_latency_s']}s "
+                    f"limit={self.cfg.queue_timeout_s}s"
+                )
+                self._retire(rec, "queue_timeout", now, lost=True)
+                return
+        # 3) REGISTER 超时 → 死亡
         if rec.get("status") == LEASE_STARTING and since_push > self.cfg.register_timeout_s:
             # queued/unknown 都算没 REGISTER 上；控制面没等到 bridge serve 心跳。
             self._retire(rec, "register_timeout", now, lost=True)
             return
         if rec.get("status") == LEASE_STARTING and status == "running":
+            rec["queue_latency_s"] = int(max(0.0, since_push))
             rec["status"] = LEASE_ACTIVE
             rec["started"] = now
             rec["expires_at"] = int(now + self.cfg.session_max_s)
             rec["drain_at"] = int(now + self.cfg.drain_at_s)
             _log(f"active id={rec['id']}")
 
-        # 2) 12h 硬上限 → 退休（无论会话是否归零）
+        # 4) 12h 硬上限 → 退休（无论会话是否归零）
         if now >= _as_float(rec.get("expires_at")):
             self.store.upsert(rec)
             self._retire(rec, "session_max", now, lost=False)
             return
 
-        # 3) 11h 主动排空：标 draining，等空后删 kernel
+        # 5) 11h 主动排空：标 draining，等空后删 kernel
         if now >= _as_float(rec.get("drain_at")):
             if not rec.get("draining"):
                 rec["draining"] = True
@@ -809,14 +832,26 @@ class KaggleLeaseController:
             return account
         return None
 
+    def _successor_delay(self, attempts: int) -> float:
+        """接班退避：首次不等待；第 n 次失败后 base*2**(n-1)，封顶 max。"""
+        base = max(1.0, float(self.cfg.successor_backoff_s))
+        cap = max(base, float(self.cfg.successor_backoff_max_s))
+        step = max(0, min(int(attempts) - 1, 16))
+        return min(cap, base * (2**step))
+
     def _start_successors(self, now: float) -> int:
         started = 0
         for rec in self.store.all():
             if not rec.get("successor_needed"):
                 continue
+            if now < _as_float(rec.get("successor_next_at")):
+                continue  # 退避窗口内不重试（避免对排队超时的账号狂刷）
             account = self._pick_account(now, preferred=rec.get("account") or "")
             if account is None:
                 rec["successor_attempts"] = _as_int(rec.get("successor_attempts")) + 1
+                delay = self._successor_delay(rec["successor_attempts"])
+                rec["successor_next_at"] = int(now + delay)
+                rec["successor_backoff_s"] = int(delay)
                 rec["updated"] = now
                 self.store.upsert(rec)
                 continue
@@ -831,6 +866,7 @@ class KaggleLeaseController:
                 rec["successor_needed"] = False
                 rec["successor_latency_s"] = latency
                 rec["successor_ref"] = new["id"]
+                rec["successor_next_at"] = 0
                 rec["updated"] = now
                 self.store.upsert(rec)
                 started += 1
@@ -887,6 +923,7 @@ class KaggleLeaseController:
                     "draining": bool(rec.get("draining")),
                     "expires_in_s": max(0, int(_as_float(rec.get("expires_at")) - now)),
                     "last_status": rec.get("last_status"),
+                    "queue_latency_s": int(rec.get("queue_latency_s") or 0),
                     "successor_needed": bool(rec.get("successor_needed")),
                 }
             )
