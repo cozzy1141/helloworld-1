@@ -1,9 +1,10 @@
-# Kaggle nonce dataset 通道补修（段0/段1 骨架）
+# Kaggle nonce dataset 通道补修（段0/段1/段2）
 
 分支：`fix/kaggle-nonce-channel-20261203`（**branch-only**：不合 main、不部署、不本地打包、不真 push kernel）
-独占克隆：`/work/colab-lab/lane-kgnonce`（`--filter=tree:0 --no-checkout`，sparse = harness/kaggle/tests/reports）
+独占克隆：`/work/colab-lab/kgn-2320`（`--filter=tree:0 --no-checkout`，sparse = harness/kaggle/tests/reports）
 基线：`origin/main` = **`d56aa9e`**（Gate0 `ls-remote` 复核，无漂移）
 日期：2026-12-03
+后端：Kaggle Kernel + 私有 Dataset；执行模型：Codex（GPT-6）
 
 ---
 
@@ -117,8 +118,8 @@ claim 读取顺序改为：**env → dataset 文件 → 旧 `relay.token` 法（
 ## 7. 状态
 
 - [x] 段0/段1：Gate0 自证、基线 `d56aa9e` 确认、独占克隆 + 分支建立、骨架报告（本节）
-- [ ] 段2：控制器 dataset 通道
-- [ ] 段3：bootstrap nonce 源 + claim_url 默认值
+- [x] 段2：控制器 dataset 通道、bootstrap `bridge-claim.json` 源、mock 生命周期/失败单测
+- [ ] 段3：bootstrap nonce 源 + claim_url 默认值（本段仅加入段2所需的 dataset claim 读取接线）
 - [ ] 段4：槽位/后端接线核查
 - [ ] 段5：测试（全生命周期 + 三源优先级）
 - [ ] 段6：报告收尾（live tick 步骤、测试数字）

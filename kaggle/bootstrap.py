@@ -20,7 +20,9 @@ relay token 来源（按优先级）
    ``/v1/executor/claim`` 领取 ``relay_token`` 与隧道/bridge 配置，再启动 serve。
    nonce 短时、单次、绑定 backend；领取失败即 fail-closed 退出。
 2. **env 注入**：``BRIDGE_RELAY_TOKEN``（领取后注入或手工填都走这里）。
-3. **私有 dataset 附件（P0 法，默认关闭）**：仅当显式 ``BRIDGE_ALLOW_DATASET_TOKEN=1``
+3. **私有 nonce dataset（默认通道）**：读取 ``/kaggle/input/bridge-nonce-*/bridge-claim.json``
+   获取 claim URL/backend/nonce，再沿用一次性 claim；文件只作为短时交付面，不读取 relay token。
+4. **私有 dataset relay 附件（兼容路径，默认关闭）**：仅当显式 ``BRIDGE_ALLOW_DATASET_TOKEN=1``
    才读 ``/kaggle/input/<dataset>/relay.token`` 等路径；默认关闭，避免 token
    又落回外部持久面。
 
@@ -90,10 +92,13 @@ TOKEN_PATHS = (
     "/tmp/relay.token",
 )
 
-#: nonce 领取：两个都设置时优先走控制面领取（P1 默认路径）。
+#: nonce 领取：环境变量优先；dataset 模式从 bridge-claim.json 补齐这三个值。
 CLAIM_URL = os.environ.get("BRIDGE_CLAIM_URL", "")
 CLAIM_NONCE = os.environ.get("BRIDGE_CLAIM_NONCE", "")
 CLAIM_BACKEND = os.environ.get("BRIDGE_CLAIM_BACKEND", "kaggle")
+CLAIM_DATASET_GLOB = os.environ.get(
+    "BRIDGE_CLAIM_DATASET_GLOB", "/kaggle/input/bridge-nonce-*/bridge-claim.json"
+)
 #: P0 的私有 dataset 附件法：默认关闭，显式 opt-in 才读。
 ALLOW_DATASET_TOKEN = os.environ.get("BRIDGE_ALLOW_DATASET_TOKEN", "").strip().lower() in (
     "1",
@@ -151,7 +156,7 @@ def download(url: str, dest: str, timeout: int = 600) -> str:
     return got
 
 
-# —— 1) relay 配置：nonce 领取（P1）/ env / dataset（P0，默认关闭）——
+# —— 1) relay 配置：nonce 领取（dataset / env）——
 
 
 class ClaimError(Exception):
@@ -220,6 +225,38 @@ def _apply_claim(meta: dict) -> None:
         CLAIM_LEASE_EXPIRES_AT = int(meta["lease_expires_at"])
 
 
+def read_claim_dataset() -> dict[str, str]:
+    """读取控制器创建的私有 nonce dataset；错误时返回空配置且不回显内容。"""
+    try:
+        import glob
+
+        paths = sorted(glob.glob(CLAIM_DATASET_GLOB))
+    except Exception:
+        return {}
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        values = {
+            key: doc.get(key)
+            for key in ("claim_url", "claim_backend", "nonce", "lease_id")
+        }
+        if (
+            isinstance(values["claim_url"], str)
+            and values["claim_url"]
+            and isinstance(values["claim_backend"], str)
+            and values["claim_backend"]
+            and isinstance(values["nonce"], str)
+            and values["nonce"]
+        ):
+            return values
+    return {}
+
+
 def read_relay_token(fallback_dataset: bool = False) -> tuple[str, str]:
     """返回 (token, 来源描述)。绝不打印 token 本身。
 
@@ -257,6 +294,11 @@ def acquire_relay(
         claim_backend = CLAIM_BACKEND
     if allow_dataset is None:
         allow_dataset = ALLOW_DATASET_TOKEN
+    if not claim_url or not claim_nonce:
+        claim_doc = read_claim_dataset()
+        claim_url = claim_url or claim_doc.get("claim_url", "")
+        claim_nonce = claim_nonce or claim_doc.get("nonce", "")
+        claim_backend = claim_backend or claim_doc.get("claim_backend", "kaggle")
     if claim_url and claim_nonce:
         meta = claim_config(claim_url, claim_nonce, claim_backend)
         return meta["relay_token"], "claim", meta

@@ -275,6 +275,59 @@ class BootstrapClaimTest(unittest.TestCase):
         self.httpd.status = status
         self.httpd.respond = json.dumps(doc if doc is not None else {}).encode()
 
+    def test_read_claim_dataset_returns_only_valid_claim_document(self):
+        path = Path(self._tmp.name) / "bridge-claim.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "claim_url": self.url,
+                    "claim_backend": "kaggle",
+                    "lease_id": "owner/kernel",
+                    "nonce": "dataset-nonce",
+                }
+            )
+        )
+        old_glob = self.mod.CLAIM_DATASET_GLOB
+        self.mod.CLAIM_DATASET_GLOB = str(path)
+        try:
+            self.assertEqual(
+                self.mod.read_claim_dataset(),
+                {
+                    "claim_url": self.url,
+                    "claim_backend": "kaggle",
+                    "lease_id": "owner/kernel",
+                    "nonce": "dataset-nonce",
+                },
+            )
+        finally:
+            self.mod.CLAIM_DATASET_GLOB = old_glob
+
+    def test_acquire_relay_reads_dataset_claim_when_env_is_empty(self):
+        path = Path(self._tmp.name) / "bridge-claim.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "claim_url": self.url,
+                    "claim_backend": "kaggle",
+                    "lease_id": "owner/kernel",
+                    "nonce": "dataset-nonce",
+                }
+            )
+        )
+        old_glob = self.mod.CLAIM_DATASET_GLOB
+        self.mod.CLAIM_DATASET_GLOB = str(path)
+        self._respond(200, {"relay_token": "tok-from-dataset-claim", "backend": "kaggle"})
+        try:
+            token, source, meta = self.mod.acquire_relay(
+                claim_url="", claim_nonce="", claim_backend="kaggle", allow_dataset=False
+            )
+        finally:
+            self.mod.CLAIM_DATASET_GLOB = old_glob
+        self.assertEqual(token, "tok-from-dataset-claim")
+        self.assertEqual(source, "claim")
+        self.assertEqual(meta["relay_token"], "tok-from-dataset-claim")
+        self.assertEqual(self.httpd.seen, {"nonce": "dataset-nonce", "backend": "kaggle"})
+
     def test_claim_config_parses_response(self):
         self._respond(
             200,

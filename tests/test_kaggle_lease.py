@@ -33,6 +33,9 @@ class FakeApi:
     def __init__(self) -> None:
         self.pushed: list[tuple[kl.KernelSpec, dict[str, str]]] = []
         self.deleted: list[str] = []
+        self.dataset_created: list[tuple[str, bytes]] = []
+        self.dataset_deleted: list[str] = []
+        self.dataset_delete_error: Exception | None = None
         self.statuses: dict[str, str] = {}
         self.push_error: Exception | None = None
         self.status_error: Exception | None = None
@@ -53,6 +56,15 @@ class FakeApi:
 
     def list_kernels(self, owner: str, env: dict[str, str]) -> str:
         return "ref,status\n"
+
+    def datasets_upsert(self, dataset: kl.NonceDataset, env: dict[str, str]) -> None:
+        payload = (dataset.path / "bridge-claim.json").read_bytes()
+        self.dataset_created.append((dataset.ref, payload))
+
+    def datasets_delete(self, ref: str, env: dict[str, str]) -> None:
+        if self.dataset_delete_error is not None:
+            raise self.dataset_delete_error
+        self.dataset_deleted.append(ref)
 
 
 class FakeIssuer:
@@ -528,6 +540,59 @@ def _scan_no_secret(root: Path, secret: str) -> None:
             continue
         data = path.read_bytes()
         assert secret.encode() not in data, f"秘密泄漏到 {path}"
+
+
+def test_dataset_nonce_channel_builds_private_claim_and_attaches_source(tmp_path, capsys):
+    ctrl, api, issuer = make_ctrl(tmp_path, channel="dataset")
+    ctrl.reconcile(now=T0)
+    spec, env = api.pushed[0]
+
+    assert issuer.calls == [("kaggle", 600)]
+    assert len(api.dataset_created) == 1
+    ref, payload = api.dataset_created[0]
+    claim = json.loads(payload)
+    assert ref == "balsercamps/bridge-nonce-0"
+    assert claim == {
+        "claim_backend": "kaggle",
+        "claim_url": "http://127.0.0.1:8790/v1/executor/claim",
+        "lease_id": "balsercamps/bridge-kaggle-balsercamps-1-20270115T080000",
+        "nonce": NONCE,
+    }
+    meta = json.loads((spec.workdir / "kernel-metadata.json").read_text())
+    assert meta["dataset_sources"] == [ref]
+    assert "BRIDGE_CLAIM_NONCE" not in env
+    assert NONCE not in (spec.workdir / "script.py").read_text()
+    assert NONCE not in json.dumps(meta)
+    assert NONCE not in capsys.readouterr().err
+
+
+def test_dataset_nonce_is_deleted_when_kernel_becomes_active(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, channel="dataset")
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+    assert rec is not None
+    assert rec["nonce_dataset"] == "balsercamps/bridge-nonce-0"
+    api.statuses[rec["ref"]] = "running"
+
+    ctrl._tick_lease(rec, T0 + 1)
+
+    assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"]
+    assert rec["nonce_dataset"] == ""
+    assert rec["nonce_dataset_deleted_at"] == int(T0 + 1)
+
+
+def test_dataset_delete_failure_is_recorded_without_secret(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, channel="dataset")
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+    assert rec is not None
+    api.dataset_delete_error = RuntimeError("dataset unavailable")
+    api.statuses[rec["ref"]] = "running"
+
+    ctrl._tick_lease(rec, T0 + 1)
+
+    assert rec["nonce_dataset"] == "balsercamps/bridge-nonce-0"
+    assert rec["nonce_dataset_deleted_at"] == 0
+    assert rec["last_error"] == "dataset_delete_failed:RuntimeError"
+    assert NONCE not in json.dumps(rec)
 
 
 def test_nonce_never_written_to_kernel_files(tmp_path, capsys):
