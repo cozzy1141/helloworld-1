@@ -272,9 +272,10 @@ class HazardParams:
         return tuple(math.exp(x) for x in self.log_h0)
 
     def scaled(self, covariates: Sequence[float]) -> tuple[float, ...]:
+        values = _checked_covariates(covariates)
         return tuple(
-            (float(x) - m) / (s if s > 0 else 1.0)
-            for x, m, s in zip(covariates, self.scaler_mean, self.scaler_scale)
+            (x - m) / (s if s > 0 else 1.0)
+            for x, m, s in zip(values, self.scaler_mean, self.scaler_scale)
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -396,17 +397,30 @@ class Prediction:
     eul_s: float
     hazard_now: float
     frailty: float = 0.0
+    #: 公开预测入口对越过经验域的列所做的钳制登记。
+    clamped: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "age_s": round(self.age_s, 1),
-            "p_survive_5m": round(self.p_survive.get(300, 0.0), 6),
-            "p_survive_15m": round(self.p_survive.get(900, 0.0), 6),
-            "p_survive_60m": round(self.p_survive.get(3600, 0.0), 6),
-            "eul_s": round(self.eul_s, 1),
-            "hazard_now": self.hazard_now,
-            "frailty": round(self.frailty, 6),
+        # 只输出实际请求的时间窗；缺失窗口不能伪装成 p=0（必死）。
+        out: dict[str, Any] = {"age_s": round(self.age_s, 1)}
+        horizon_keys = {
+            300: "p_survive_5m",
+            900: "p_survive_15m",
+            3600: "p_survive_60m",
         }
+        for horizon, key in horizon_keys.items():
+            if horizon in self.p_survive:
+                out[key] = round(self.p_survive[horizon], 6)
+        out.update(
+            {
+                "eul_s": round(self.eul_s, 1),
+                "hazard_now": self.hazard_now,
+                "frailty": round(self.frailty, 6),
+            }
+        )
+        if self.clamped:
+            out["covariates_clamped"] = list(self.clamped)
+        return out
 
 
 def predict(
@@ -417,12 +431,18 @@ def predict(
     u_a: float = 0.0,
     horizons: Iterable[int] = (300, 900, 3600),
 ) -> Prediction:
+    values, clamped = validate_covariates(covariates)
+    requested = tuple(int(h) for h in horizons)
     return Prediction(
         age_s=float(age_s),
-        p_survive={int(h): survival(params, covariates, age_s, h, u_a) for h in horizons},
-        eul_s=expected_residual_life(params, covariates, age_s, u_a),
-        hazard_now=hazard_at(params, covariates, age_s, u_a),
+        p_survive={
+            horizon: survival(params, values, age_s, horizon, u_a)
+            for horizon in requested
+        },
+        eul_s=expected_residual_life(params, values, age_s, u_a),
+        hazard_now=hazard_at(params, values, age_s, u_a),
         frailty=float(u_a),
+        clamped=clamped,
     )
 
 # ── MLE ─────────────────────────────────────────────────────────────────────
@@ -454,6 +474,51 @@ class FitResult:
             "note": self.note,
         }
 
+    def to_dict(self) -> dict[str, Any]:
+        """无损持久化拟合结果（``as_dict`` 仍保留报告用的舍入格式）。"""
+        return {
+            "params": self.params.to_dict(),
+            "loglik": self.loglik,
+            "iterations": self.iterations,
+            "converged": self.converged,
+            "events": self.events,
+            "censored": self.censored,
+            "events_by_segment": list(self.events_by_segment),
+            "exposure_by_segment": list(self.exposure_by_segment),
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        fallback_params: HazardParams | None = None,
+    ) -> FitResult:
+        params_data = data.get("params")
+        params = (
+            HazardParams.from_dict(params_data)
+            if isinstance(params_data, dict)
+            else fallback_params
+        )
+        if params is None:
+            raise ValueError("拟合结果缺少 params")
+        exposure = data.get("exposure_by_segment", data.get("exposure_by_segment_s", ()))
+        events_by_segment = data.get("events_by_segment", ())
+        if len(events_by_segment) != N_SEGMENTS or len(exposure) != N_SEGMENTS:
+            raise ValueError("拟合结果的分段统计维度不符")
+        return cls(
+            params=params,
+            loglik=float(data.get("loglik", 0.0)),
+            iterations=int(data.get("iterations", 0)),
+            converged=bool(data.get("converged", False)),
+            events=int(data.get("events", 0)),
+            censored=int(data.get("censored", 0)),
+            events_by_segment=tuple(int(x) for x in events_by_segment),
+            exposure_by_segment=tuple(float(x) for x in exposure),
+            note=str(data.get("note", "")),
+        )
+
 
 def _clean_observations(rows: Iterable[LeaseObservation]) -> list[LeaseObservation]:
     out: list[LeaseObservation] = []
@@ -467,13 +532,20 @@ def _clean_observations(rows: Iterable[LeaseObservation]) -> list[LeaseObservati
 
 
 def _scaler(rows: Sequence[LeaseObservation]) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """按每列的已知值计算标准化参数，缺失值不以 0 参与均值。"""
     means: list[float] = []
     scales: list[float] = []
-    for j in range(len(COVARIATES)):
-        values = [float(row.covariates[j]) for row in rows]
-        n = max(1, len(values))
-        mean = sum(values) / n
-        var = sum((x - mean) ** 2 for x in values) / n
+    for j, name in enumerate(COVARIATES):
+        values = [
+            float(row.covariates[j])
+            for row in rows
+            if name not in row.missing_covariates
+        ]
+        # 一列全缺失时没有可估计的列均值；0 是唯一稳定的中性缺省，且
+        # missing_covariates 仍保留在观测上供审计。
+        n = len(values)
+        mean = sum(values) / n if n else 0.0
+        var = sum((x - mean) ** 2 for x in values) / n if n else 0.0
         means.append(mean)
         scales.append(math.sqrt(var) if var > 1e-12 else 1.0)
     return tuple(means), tuple(scales)
@@ -505,8 +577,9 @@ def _objective(
     grad_beta = [0.0] * len(COVARIATES)
     loglik = 0.0
     for row in rows:
+        covariates = row.covariates_with(scaler_mean)
         xs = [
-            (float(row.covariates[j]) - scaler_mean[j])
+            (covariates[j] - scaler_mean[j])
             / (scaler_scale[j] if scaler_scale[j] > 0 else 1.0)
             for j in range(len(COVARIATES))
         ]
@@ -642,7 +715,8 @@ def shrink_account_frailty(
         slot = per.setdefault(row.account, [0.0, 0.0])
         if row.event:
             slot[0] += 1.0
-        slot[1] += cumulative_hazard(params, row.covariates, row.duration_s, 0.0)
+        covariates = row.covariates_with(params.scaler_mean)
+        slot[1] += cumulative_hazard(params, covariates, row.duration_s, 0.0)
     out: dict[str, float] = {}
     for account, (observed, expected) in per.items():
         lam = (observed + k) / (max(0.0, expected) + k)
@@ -689,6 +763,42 @@ class HazardModel:
             "frailty_strength": self.frailty_strength,
             "frailty": {k: round(v, 6) for k, v in sorted(self.frailty.items())},
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        """无损持久化模型；报告字段请使用 ``as_dict``。"""
+        return {
+            "params": self.params.to_dict(),
+            "main_fit": self.main_fit.to_dict(),
+            "prior_fit": self.prior_fit.to_dict() if self.prior_fit else None,
+            "blend_weight": self.blend_weight,
+            "frailty_strength": self.frailty_strength,
+            "frailty": dict(self.frailty),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> HazardModel:
+        params = HazardParams.from_dict(data["params"])
+        main_data = data.get("main_fit")
+        if not isinstance(main_data, dict):
+            raise ValueError("模型缺少 main_fit")
+        main_fit = FitResult.from_dict(main_data, fallback_params=params)
+        prior_data = data.get("prior_fit")
+        prior_fit = (
+            FitResult.from_dict(prior_data, fallback_params=params)
+            if isinstance(prior_data, dict)
+            else None
+        )
+        raw_frailty = data.get("frailty", {})
+        if not isinstance(raw_frailty, dict):
+            raise ValueError("模型 frailty 必须是对象")
+        return cls(
+            params=params,
+            main_fit=main_fit,
+            prior_fit=prior_fit,
+            blend_weight=float(data.get("blend_weight", 1.0)),
+            frailty={str(k): float(v) for k, v in raw_frailty.items()},
+            frailty_strength=float(data.get("frailty_strength", 5.0)),
+        )
 
 
 def fit_model(
@@ -814,9 +924,12 @@ def _calibration_pairs(
             continue
         # y=1 表示“活过 horizon”（与 p_survive 同向）；死亡才是 0。
         y = 0 if (row.event and row.duration_s <= end) else 1
+        covariates, _ = validate_covariates(
+            row.covariates_with(model.params.scaler_mean)
+        )
         p = survival(
             model.params,
-            row.covariates,
+            covariates,
             landmark_s,
             horizon_s,
             model.u_for(row.account),
@@ -971,6 +1084,7 @@ def observations_from_executor_events(
                 event=True,
                 started_at=started,
                 backend=str(row.get("name") or ""),
+                missing_covariates=COVARIATES,
             )
         )
     return out
@@ -1025,6 +1139,7 @@ def observations_from_rotation_actions(
                 event=False,
                 started_at=start,
                 backend=str(row.get("backend") or ""),
+                missing_covariates=COVARIATES,
             )
         )
     return out
