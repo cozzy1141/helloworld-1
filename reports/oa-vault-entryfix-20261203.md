@@ -51,3 +51,17 @@ const SECRET_SOURCE: SecretSource = "env" as SecretSource;
 - Gate0：`git ls-remote https://github.com/stickland1101/one-agent.git HEAD` → rc=0，main @ `636e4833`
 - 克隆：`/work/oa-vg0r-f61ab1e8`（独占，`--filter=tree:0 --no-checkout --single-branch` + cone sparse：src worker tests skills public reports）
 - 接力结论：段1–段3 在本回合内推进；段1 完成即 push。
+
+### 段0 rebase 自证（第 5 接力会话，2026-12-03）
+
+- UTC：`2026-12-03T03:48Z`
+- Gate0（单条 bash）：`credential.helper = store --file=/work/credstage/.git-credentials`；`ls-remote` rc=0
+  - `main = a435082686eaea0d15413359b1e3fe36adec0f6b`（首行匹配钉值 `a4350826`）
+  - `oa-vault-entryfix-20261203 = 8a2f4dcdf052117f49912f6e2c3570bee64513f5`（`8a2f4dcd`）
+- 独占目录：`/work/oa-vault-entryfix-20261203/repo`（`--filter=tree:0 --no-checkout --single-branch`；
+  cone sparse = src tests skills public reports scripts worker）
+- rebase 前 git 身份：`OA Lab <lab@oa.local>`（`git config user.name/email`）
+- rebase：`git rebase --merge origin/main` → **2/2 successful，冲突 0**
+  - 底座：`636e483` → `a4350826`（main 领先 13 提交）
+  - 重放：`3bc54b1`（段0 骨架）→ `3198b45`（段0 接力自证）
+  - rebase 后 HEAD = `3198b45c91e538c91d9730d8db1c48af63c3cc37`
