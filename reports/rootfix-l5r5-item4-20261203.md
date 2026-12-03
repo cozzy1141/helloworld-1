@@ -1,72 +1,180 @@
-# ROOTFIX-L5R5 项4：qoder 冷启动 vs 60s Initialize deadline（分级预算修复）
+# ROOTFIX · L5R5 项4：qoder 冷启动 vs codeg 60s Initialize 硬截止
 
-- 分支：`fix/l5r5-item4-coldstart-20261203`（自 `origin/main` @ `514724f` 建立）
-- 性质：**分支-only**。未推 main、未部署、未改 `sched.json` 线上值、未本地 docker build、
-  未改 spec 分发；报告不含任何密钥。
-- 结论：**实施中**（本文件为检查点草稿，末行 marker 在收尾时定稿）。
-- 上游判定：L5R5 复验 r2（conv 2390，`rootfix-l5r5-report-20261203` @`309cd32`，marker
-  `ROOTFIX-L5R5-PARTIAL`）项4 **FAIL**（窗口内 4× `Initialize TIMED OUT 60.0s` → conv
-  2396–2399 cancelled + `external_id=NULL` 空壳；机制裁决为 (b) qoder 冷启动 > 60s 截止）。
+- 分支：`fix/l5r5-item4-coldstart-20261203`（自 `main` @ `514724f`）
+- 范围：**分支-only**。未合 main、未部署、未改 `sched.json` 线上值、未改 spec 分发、无本地 docker build。
+- 仓库：`/work/l5r5-item4/repo`（`--filter=tree:0 --no-checkout --sparse` 独占取树，未用 `blob:none`）。
 
-## 1. 定位（代码实证，非猜测）
+## 1. 现象与判定
 
-### 1.1 60s 截止在哪一侧
+L5R5 复验 r2（`reports/rootfix-l5r5-20261203.md` §4 / conv 2390）窗口内 4 次：
 
-| 候选 | 位置 | 是否 60s 硬截止 | 结论 |
-|---|---|---|---|
-| codeg `/acp_connect` 握手等待 | 控制面 codeg-server（本仓外） | **是**，固定 60s | 报告 §4.1 日志原文 `Initialize TIMED OUT after 60.000904412s — the agent never answered the handshake` 出自 codeg-server，非本仓 |
-| `internal/a2aacp` 的 ACP 客户端 | `internal/a2aacp/acp.go:195` `s.call(ctx, r.cfg.Timeout, "initialize", …)` | 否（默认 5m） | 与 60s 现象无关 |
-| `sched.InflightTTL` | `internal/sched/colab_pool.go:38` | 60s，但只是**在途预留 TTL** | 不取消会话（L5R3 已裁决） |
-| 延迟绑定的 `session/load` 预算 | `cmd/acp-remote/deferred.go:56` `deferBindLoadBudgetDefault = 60s` | 60s，但只在**绑定阶段** | 与 Initialize 无关 |
+```
+Initialize TIMED OUT after 60.000904412s
+→ 会话 cancelled，external_id=NULL（conv 2396–2399 空壳）
+```
 
-→ **60s 是 codeg 侧不可改的硬截止**。桥侧唯一能动的变量是「让握手在 60s 内被应答」，
-而不是去改对方的截止值。
+机制裁决 **(b)：qoder adapter 冷启动耗时跨越 codeg `/acp_connect` 的 60s 硬截止**。
+同 agent 在同一窗口有 37.5s `Initialize responded` 的成功样本，说明不是协议错误、
+不是租约不可用，而是冷启动耗时落在 60s 边界附近的两档分布。
 
-### 1.2 桥侧 Initialize 路径（现状：只在「无租约」时本地应答）
+### 1.1 60s 截止的归属（本仓内可控面 = 0）
 
-`cmd/acp-remote`（acp-remote 适配器，codeg 直接 spawn 的 agent 进程）：
+| 位置 | 值 | 性质 |
+| --- | --- | --- |
+| codeg `/acp_connect` Initialize 等待 | 固定 60s | **本仓外，不可改**（唯一裁判） |
+| `internal/a2aacp/acp.go:195` | 默认 5m | 与本次无关 |
+| `internal/sched.InflightTTL` | 60s | 池内在途预留 TTL，只在途回收 |
+| `deferred.go:56 deferBindLoadBudgetDefault` | 60s | 仅「无租约→延迟绑定」路径的绑定预算 |
 
-- `main.go:2117` `dispatchPlan(targets, dispatchDeferEnabled(), …)` → 返回 `deferQueue`。
-- `main.go:2133` 仅当 `deferQueue==true`（**预检后没有可准入租约**）才
-  `r.enableDeferredHandshake()`（`deferred.go:308`）。
-- `deferred.go:305` `deferHandshakeOn()` 为真时，`main.go:1904` 在 stdin 原始行上
-  `observeDeferred(line)` 于本地应答 `initialize` / `session/new` / `session/load`
-  （profile 取自缓存 `acp-initialize.json`，`deferred.go` `initializeProfile`）。
-- 反之（**有租约**，即机制 (b) 冷启动场景），`deferQueue==false` → `deferHandshakeOn()==false`
-  → `observeDeferred` 不被调用 → codeg 的 `initialize` 被原样转发给远端 adapter
-  （`runTargets` → `runSession` → `sessionclient.Run` → ws → 执行端 spawn adapter），
-  **codeg 只能等 qoder 冷启动完成并回 initialize，超过 60s 就空壳**。
+→ 桥侧唯一变量不是「改短/改长超时」，而是**让握手在 60s 内被应答**，
+并把「adapter 迟迟不就绪」变成桥侧可见、可归因、可快速回收的事件。
 
-→ 缺陷定位：**「本地应答握手」这套机制只挂在「无租约」分支上，冷启动（有租约但 adapter
-慢）分支没有分级预算，直接把 codeg 的 60s 硬截止暴露给 qoder 冷启动时延。**
+### 1.2 缺陷位置（为什么冷启动会顶满 60s）
 
-## 2. 冷启动耗时构成（推断口径，标注受限）
+`cmd/acp-remote/main.go` 的 `dispatchPlan` 之后：
 
-| 阶段 | 桥侧可观测点 | 说明 |
-|---|---|---|
-| 进程拉起 | 执行端 spawn adapter（`sessionclient.Run` dial→Welcome） | 报告 §4.2：同 agent 有 37.5s 成功的 `Initialize responded` |
-| 模型载入 / 首帧 | adapter 收到 `initialize` 到回 `initialize` result | qoder CLI 冷启动载模型，正是跨 60s 的那段 |
-| 稳态 | 首个 turn 之后 | 已有 defer 机制覆盖 |
+```go
+if deferQueue {          // 预检后没有可准入租约
+    r.enableDeferredHandshake()   // ← 只有这条路径才「本地替远端应答握手」
+}
+```
 
-受限：本轮无控制面注入权限（不部署、不动线上），无法直接测 qoder 冷启动各段耗时；
-以上基于 2390 报告 §4.2 的 37.5s/60.0s 两档实证与代码路径。分级预算设计不依赖精确分解，
-只依赖「握手应答可以先于 adapter 就绪」这一性质。
+延迟绑定机制本身是完备的（排队期 `initialize`/`session/new` 秒级本地应答、
+prompt 原样重放、预算耗尽回 `dispatch_queue_exhausted`），但它**只在无租约时启用**。
+本次故障是**有租约、adapter 冷启动慢**：走普通 `runSession`，codeg 的 `initialize`
+被原样转发给远端 adapter，codeg 只能干等 qoder 冷启动 → 越过 60s 就是空壳
+（`external_id=NULL`，且会话占槽直到对方超时）。
 
-## 3. 分级 deadline 设计（待实施）
+## 2. 修法：冷启动分级预算（最小侵入，新增文件 + 4 处接线）
 
-1. **冷启动预算与稳态 deadline 分离**：`initialize` 本地应答（缓存 profile）不等待 adapter；
-   adapter 就绪改由独立的冷启动就绪预算（默认小于 60s 的安全分界，例如 45s）约束，
-   超预算则快速失败，不把 codeg 的 60s 当唯一裁判。
-2. **超时前心跳/进度帧**：冷启动窗口内周期性向 codeg 发进度帧（避免「无任何字节」的沉默），
-   使 codeg 侧可见进度，且我们能在超时前主动收场。
-3. **空壳快速回收不占槽**：冷启动预算耗尽时回显式 JSON-RPC 错误（带原因），立即交还
-   池内在途预留，不产生 `external_id=NULL` 的 60s 空壳。
+> 取舍理由：三条候选路线里
+> - **改 60s**：不可能（截止在 codeg，本仓外）；
+> - **预热 adapter**（提前拉起 qoder 预热）：需要改派发/预检时序与 spec 分发，跨进程、跨仓，风险与工作量都远超本项，且「预热是否命中」不可观测；
+> - **重试**：冷启动慢是确定性耗时，重试只会把 60s 乘上次数，加剧空壳；
+> - **分级 deadline（采用）**：纯 acp-remote 进程内，复用已有 `initializeProfile` 缓存机制，
+>   不改协议、不改 spec、不改调度值，可用环境变量整体关闭（关闭后逐字节等同修复前）。
 
-## 4. 证据（待补）
+新文件 `cmd/acp-remote/coldstart.go`（约 450 行，含注释）：
 
-- 单测：冷启动慢帧不误杀 / 真死会话按限回收 / 空壳不产生。
-- 全量 `go test ./...`（47 包口径与 main 对账，新增 FAIL=0）。
-- 本地/租约探针：注入 adapter 冷启动延迟，证修复有效。
-- 项7 infra-cancelled 与项4 的因果关系登记。
+| 阶段 | 触发 | 行为 |
+| --- | --- | --- |
+| A 冷启动预算 | `BRIDGE_COLDSTART_INIT_BUDGET`，默认 **20s**，adapter 仍未回 `initialize` | 用缓存 profile（无缓存则最小静态 profile）**本地应答 `initialize`**，codeg 立刻拿到 `agentCapabilities`，60s 硬截止不再暴露给 qoder 冷启动 |
+| B 就绪 deadline | `BRIDGE_COLDSTART_READY_BUDGET`，默认 **45s**（< 60s） | 主动收场：每个未应答请求逐条回 JSON-RPC 错误 `-32001`（带原因）+ 会话级错误通知 + 取消 ctx（`sessionclient` 立即回收远端会话）、交还在途预留、`error_code=coldstart_timeout` 非 0 退出 |
+| 心跳 | `BRIDGE_COLDSTART_PROGRESS_EVERY`，默认 **10s** | 冷启动窗口内发 `$/progress` 通知，超时前始终有字节流动，不是「沉默 60s」 |
 
-（检查点：定位完成，下一步实施与测试。）
+关键正确性细节：
+
+1. **重复 `initialize` 应答按 id 丢弃**。本地应答后，adapter 稍后真正的 `initialize`
+   `result` 必须被丢弃——否则 codeg 会收到同一请求 id 的两条 result（严格客户端报协议错误）。
+   丢弃在 `coldStartWriter`（downstream 侧、`lineTap` 之下）按行判定，且**只丢
+   `initialize` 且 id 已在 `localInitIDs` 里的那一行**；非 initialize 应答照常透传。
+2. **profile 缓存仍然只收真帧**。`lineTap` 在冷启动过滤器之前观察 adapter 原帧，
+   所以 `rememberInitializeProfile` 写入的仍是 adapter 真实应答，不会被本地合成 profile 污染。
+3. **adapter 真就绪即退场**：看到 adapter 自己的 `initialize` 应答就 `initSeen`，
+   看门狗停止、不再本地应答（避免第二次误应答）。
+4. **关闭开关**：`BRIDGE_COLDSTART=0/off`，或任一 budget 设为 0 → `r.cold=nil`，
+   代码路径与修复前逐字节一致（单测 `TestColdStartDisabledIsPassThrough` 守护）。
+
+接线（`cmd/acp-remote/main.go`，4 处，均为新增分支，不改既有语义）：
+
+- `newAcpRunner`：`context.WithCancel` 建可取消根 ctx（存 `cancelRun`，阶段 B 快速回收用）；
+- `runAcp`：`deferQueue` 的 else 分支 `r.enableColdStart()`；
+- `setupIO`：`coldStartWriter` 插在 `inner`（真实 stdout/文件）与 `lineTap` 之间，`flushOut` 串联 `Flush`；
+- `OnRawLine`：`r.cold.observeClientLine(line)` 只读观测 codeg 请求（不改写、不丢弃原始字节）；
+- `runTargets`：`defer r.stopColdStart()`；`runSession` 返回后若 `cold.timedOut()` →
+  交还在途预留、`flushOut`、`endAttempt(1, msg, "coldstart_timeout")`、直接返回（不再换端/本地回退）。
+
+## 3. 测试与证据
+
+### 3.1 新增单测（`cmd/acp-remote/coldstart_test.go`，5 项，全绿）
+
+| 用例 | 验收内容 |
+| --- | --- |
+| `TestColdStartSlowAdapterAnsweredLocallyOnce` | 注入 1.5s 冷启动延迟：`initialize` 在 100ms 预算处**本地应答**（实测远早于 adapter 的 1.5s），`session/new` 之后由 adapter 正常应答，`id=1` 的应答**恰好一条**（迟到应答被丢弃），prompt 正常落到租约、turn 正常结束、**不判冷启动超时** |
+| `TestColdStartDeadAdapterRecycledFast` | adapter 永不回 `initialize`：60ms 本地应答 → 300ms 就绪 deadline 主动收场，全程 **< 5s**（对照 60s），输出含 `-32001` 与「冷启动预算耗尽」，任务记录 `error_code=coldstart_timeout`、非 0 退出、`phase=end` |
+| `TestColdStartDisabledIsPassThrough` | `BRIDGE_COLDSTART=0`：`r.cold==nil`、无本地应答、无 `$/progress`、`id=1` 只有 adapter 一条应答 → 与修复前逐字节等价 |
+| `TestColdStartWriterDropsOnlyDuplicateInitialize` | 只丢「已本地应答过的 initialize id」；非 initialize 应答透传；就绪后不再本地应答 |
+| `TestColdStartConfigFromEnv` | 默认 20s/45s 且 **ready < 60s**；显式 0/off 关闭；budget 写反自动纠正 |
+
+### 3.2 探针（`scripts/probe-l5r5-item4-coldstart.sh`，红/绿对照）
+
+```
+== 1) 红：BRIDGE_COLDSTART=0（等价修复前）
+--- FAIL: TestColdStartSlowAdapterAnsweredLocallyOnce (1.08s)
+    coldstart_test.go:172: 冷启动窗口内应本地应答 initialize:  | []
+   期望：FAIL（只能等 adapter 冷启动，慢冷启动即顶满 codeg 60s）
+
+== 2) 绿：开启分级预算
+--- PASS: TestColdStartSlowAdapterAnsweredLocallyOnce (2.11s)
+--- PASS: TestColdStartDeadAdapterRecycledFast (0.34s)
+--- PASS: TestColdStartWriterDropsOnlyDuplicateInitialize (0.00s)
+ok  github.com/stickland1101/bridge/cmd/acp-remote 2.724s
+
+== 3) 带宽守卫
+--- PASS: TestColdStartConfigFromEnv (0.00s)
+```
+
+红/绿两侧都是同一条用例、同一条断言（「冷启动窗口内本地应答 initialize」），
+差别只有分级预算开关，因此该对照直接证明修复有效而非测试迁就实现。
+
+### 3.3 全量 `go test ./... -count=1`（同法对账，两棵干净的树，各自独立 GOCACHE）
+
+| 树 | 结果 |
+| --- | --- |
+| 基线 `main` @ `514724f`（`/tmp/l5r5-base`） | `EXIT=0`，**46 ok**（+1 包 no test files，共 47 包口径）/ **0 FAIL** |
+| 本分支 `fb1d93d` | `EXIT=0`，**46 ok**（同上 47 包口径）/ **0 FAIL** |
+
+- 本分支连跑 **2 遍**全量、基线连跑 2 遍，四遍均 `EXIT=0 / 46 ok / 0 FAIL`；
+  **新增 FAIL = 0**，失败集为空（与基线一致）。
+- 中途一次全量出现 `internal/relay.TestRelayDisconnectLogsLiveStreams` FAIL
+  （`RELAY-STREAM-DROP=0`）：该用例是**存量并行负载时序 flaky**，已被
+  `reports/hibernate-gomemlimit-merge-20261202.md` §1.1、
+  `reports/rootfix-l5fix-merge-20261202.md`（基线隔离 `-count=5` 5/5 红）反复登记；
+  本次复现于**基线树与分支树两侧各一次**，隔离 `-count=5/6` 与整包复跑均绿，
+  与本项（`cmd/acp-remote` 新增文件 + 4 处接线，与 `internal/relay/**` 交集 = 0）无关。
+- 相关包专项：`go test ./cmd/acp-remote/` → `ok 76.4s`（含新增 5 项）。
+- `gofmt -l cmd/acp-remote/` 空；`go build ./cmd/acp-remote/` / `go vet ./cmd/acp-remote/` 均 EXIT=0。
+
+### 3.4 未能取得的证据（受限登记）
+
+本项**无控制面注入权限（禁部署）**，因此无法在真实 qoder 上分段测量
+「进程拉起 / 载模型 / 首个 token」的精确耗时，也无法线上复跑 4 个空壳会话。
+设计不依赖该分段数据：修复只依赖一个可证伪的性质——**握手应答可以先于 adapter 就绪**
+（延迟绑定机制已在线上验证过这一点），且 45s 就绪 deadline 严格小于 60s 硬截止。
+复验建议（需部署权限，本轮不做）：把 `BRIDGE_COLDSTART_READY_BUDGET` 保持默认，
+在 qoder 冷启动窗口观察 `DISPATCH-COLDSTART-INIT-LOCAL` / `-ADAPTER-READY` /
+`-EXPIRE` 三类日志与 `coldstart_timeout` 任务记录是否出现。
+
+## 4. 与项7 的因果登记
+
+项7 统计的 8 条 `infra-cancelled` 中，**4 条正是本项的 conv 2396–2399**
+（同窗口、同 `Initialize TIMED OUT after 60s`、同 `external_id=NULL`）。
+故两者**同根因**：项4 的 60s 空壳在项7 口径下被计入 `infra-cancelled`。
+本项修复后：
+
+- 该 4 条的成因（等 adapter 冷启动顶满 60s）消失——握手在 20s 内本地应答，
+  最长 45s 主动收场，不再有「沉默到 60s」的路径；
+- 若仍出现慢启动，归因为显式 `coldstart_timeout`（`-32001` + 任务记录 `error_code`），
+  不再落进 `infra-cancelled` 这个不可归因桶。
+
+因此**项7 的该 4 条应在项4 修复生效后一并关闭口径**，不重复立项；
+项7 其余 4 条与本项无交集，仍需按项7 自身口径单独处置。
+
+## 5. 线上影响面与回滚
+
+- 默认**开启**（冷启动是线上常见路径），但只作用于「有租约的普通派发 + adapter 未应答
+  `initialize`」这一窗口；adapter 一旦就绪即完全退场，稳态字节流零改写（唯一例外是
+  被本地应答过的同一 `initialize` id 的迟到重复应答，属协议要求）。
+- 关闭：`BRIDGE_COLDSTART=0`（或任一 budget=0）→ 与修复前逐字节一致，无需回滚构建。
+- 不改任何配置分发文件、`sched.json`、spec、部署物；回滚 = 不使用该分支。
+
+## 6. 提交
+
+| commit | 内容 |
+| --- | --- |
+| `2644758` | 分支骨架 |
+| `54c3f40` | 检查点1：60s 截止侧定位 + 冷启动路径实证 + 分级预算设计 |
+| `e6400a6` | 冷启动分级预算实现 + 5 项单测 |
+| `fb1d93d` | 冷启动探针脚本（红/绿对照）+ 全量对账留痕 |
+
+ROOTFIX-L5R5-ITEM4-DONE
