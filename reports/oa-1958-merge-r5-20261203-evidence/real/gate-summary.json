@@ -1,0 +1,16 @@
+{
+  "schema": "oa.fileio.gates/summary@1",
+  "generatedAtUtc": "2026-12-03T04:52:19.910Z",
+  "rc": {
+    "unit": 0,
+    "real": 0,
+    "ablation": 0,
+    "restore": 0,
+    "overall": 0
+  },
+  "notes": {
+    "real": "DONE",
+    "ablation": "RED as expected",
+    "restore": "GREEN again"
+  }
+}
