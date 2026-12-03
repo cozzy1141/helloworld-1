@@ -98,8 +98,8 @@
 
 | 证据块 | 状态 | 结果/产物 |
 | --- | --- | --- |
-| Gate0、分支头与报告骨架 | 已完成 | 待本回合提交哈希回填 |
-| 定向 `test_supply_policy.py` | 待执行 | 待回填 |
+| Gate0、分支头与报告骨架 | 已完成 | `1d886ad`；远端目标分支头核实为 `1d886ade...` |
+| 定向 `test_supply_policy.py` | 已完成 | **41 passed**；JUnit `artifacts/targeted-supply-policy.xml`；日志 `artifacts/targeted-supply-policy.log` |
 | 分支与 `d56aa9e` 全量 pytest/JUnit/失败集 diff | 待执行 | 待回填 |
 | `cpu_runner` 两侧各 3 次 | 待执行 | 待回填 |
 | 影子零消费复核 | 待执行 | 待回填 |
