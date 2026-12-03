@@ -209,7 +209,7 @@ ok  github.com/stickland1101/bridge/internal/preflight 12.625s
 
 ```
 $ git ls-remote origin refs/heads/fix/colab-churn-p0-20261203
-colab-lab: e17a6f05cb75ba6f187818853523aa404d6e4cbd
+colab-lab: fbfc77500f56cc0762f4dd781106bb18c64d3898（含本报告提交）
 bridge:    ce8dd66d00a4b424665dcff559e94f2f42dfd574
 ```
 
