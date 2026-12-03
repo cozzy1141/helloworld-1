@@ -349,9 +349,12 @@ class BudgetGate:
                     0,
                     f"日启动上限：已用 {starts_used} + {n} > {starts_cap}",
                 )
-            for attr, label in (("max_hours_24h", "24h"), ("max_hours_7d", "7d")):
+            for attr, usage_attr, label in (
+                ("max_hours_24h", "hours_24h", "24h"),
+                ("max_hours_7d", "hours_7d", "7d"),
+            ):
                 cap = float(_get(budget, attr, 0.0) or 0.0)
-                used = float(_get(usage, attr, 0.0) or 0.0)
+                used = float(_get(usage, usage_attr, 0.0) or 0.0)
                 need = used + n * max(0.0, float(lease_hours))
                 if cap > 0 and need > cap + 1e-9:
                     return BudgetDecision(
@@ -492,16 +495,37 @@ def reset_circuit(state: SupplyState, provider: str, account: str | None) -> Non
 
 @dataclass
 class EffectiveInventory:
-    """有效库存：可服务 + 在途 + 基荷储备 + Colab 可新开。"""
+    """有效库存：可服务 + 在途 + **生存概率加权**的基荷储备 + Colab 可新开。
+
+    ``reserves`` 保存原始条数，``reserve_survival`` 保存各源“活到接班”的
+    概率权重；有效库存按 ``count * survival`` 折算，避免把随时会死的基荷
+    当成满额供给。
+    """
 
     serviceable: int = 0
     floor: int = 0
     in_flight: int = 0
     reserves: dict[str, int] = field(default_factory=dict)
+    reserve_survival: dict[str, float] = field(default_factory=dict)
     colab_accounts: int = 0
+    colab_survival: float = 1.0
+
+    def survival(self, provider: str) -> float:
+        p = _provider(provider)
+        try:
+            value = float(self.reserve_survival.get(p, 1.0))
+        except (TypeError, ValueError):
+            value = 1.0
+        return min(1.0, max(0.0, value))
+
+    def weighted(self, provider: str) -> int:
+        """某基荷源的加权可补位数（向下取整，保守）。"""
+        raw = max(0, int(self.reserves.get(_provider(provider), 0)))
+        return int(raw * self.survival(provider) + 1e-9)
 
     @property
     def deficit(self) -> int:
+        """毛缺口：floor 减去已可服务与在途（储备/Colab 作为补货来源另算）。"""
         return max(0, int(self.floor) - int(self.serviceable) - int(self.in_flight))
 
     @property
@@ -509,12 +533,24 @@ class EffectiveInventory:
         return sum(max(0, int(v)) for v in self.reserves.values())
 
     @property
-    def effective_total(self) -> int:
+    def reserve_weighted(self) -> float:
+        return sum(
+            max(0, int(v)) * self.survival(p) for p, v in self.reserves.items()
+        )
+
+    @property
+    def colab_weighted(self) -> float:
+        return max(0, int(self.colab_accounts)) * min(
+            1.0, max(0.0, float(self.colab_survival))
+        )
+
+    @property
+    def effective_total(self) -> float:
         return (
-            int(self.serviceable)
-            + int(self.in_flight)
-            + self.reserve_total
-            + max(0, int(self.colab_accounts))
+            float(self.serviceable)
+            + float(self.in_flight)
+            + self.reserve_weighted
+            + self.colab_weighted
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -524,9 +560,15 @@ class EffectiveInventory:
             "in_flight": int(self.in_flight),
             "reserves": {str(k): int(v) for k, v in self.reserves.items()},
             "reserve_total": self.reserve_total,
+            "reserve_survival": {
+                str(k): self.survival(k) for k in self.reserves
+            },
+            "reserve_weighted": round(self.reserve_weighted, 6),
             "colab_accounts": int(self.colab_accounts),
+            "colab_survival": round(float(self.colab_survival), 6),
+            "colab_weighted": round(self.colab_weighted, 6),
             "deficit": self.deficit,
-            "effective_total": self.effective_total,
+            "effective_total": round(self.effective_total, 6),
             "coverage": (
                 1.0
                 if int(self.floor) <= 0
@@ -539,21 +581,51 @@ def effective_inventory(
     *,
     serviceable: int,
     floor: int,
-    reserves: dict[str, int] | None = None,
+    reserves: dict[str, Any] | None = None,
     in_flight: int = 0,
     colab_accounts: int = 0,
+    reserve_survival: dict[str, float] | None = None,
+    colab_survival: float = 1.0,
 ) -> EffectiveInventory:
-    """把双源供给折算成同一口径的有效库存（纯函数）。"""
+    """把双源供给折算成同一口径的**生存概率加权**有效库存（纯函数）。
+
+    ``reserves`` 既支持 ``{provider: count}``，也支持
+    ``{provider: {"count": n, "survival": p}}``；``reserve_survival`` 可再按
+    provider 覆盖权重。权重截断到 ``[0, 1]``，缺省 1.0（兼容旧调用）。
+    """
     normalized: dict[str, int] = {}
+    weights: dict[str, float] = {}
     for name, value in (reserves or {}).items():
         p = _provider(name)
-        normalized[p] = normalized.get(p, 0) + max(0, int(value))
+        if isinstance(value, dict):
+            count = int(value.get("count") or 0)
+            surv = value.get("survival", 1.0)
+        else:
+            count = int(value or 0)
+            surv = 1.0
+        normalized[p] = normalized.get(p, 0) + max(0, count)
+        try:
+            weights[p] = min(1.0, max(0.0, float(surv)))
+        except (TypeError, ValueError):
+            weights[p] = 1.0
+    for name, value in (reserve_survival or {}).items():
+        p = _provider(name)
+        try:
+            weights[p] = min(1.0, max(0.0, float(value)))
+        except (TypeError, ValueError):
+            weights[p] = 1.0
+    try:
+        colab_w = min(1.0, max(0.0, float(colab_survival)))
+    except (TypeError, ValueError):
+        colab_w = 1.0
     return EffectiveInventory(
         serviceable=max(0, int(serviceable)),
         floor=max(0, int(floor)),
         in_flight=max(0, int(in_flight)),
         reserves=normalized,
+        reserve_survival=weights,
         colab_accounts=max(0, int(colab_accounts)),
+        colab_survival=colab_w,
     )
 
 
@@ -580,6 +652,8 @@ def replenish_plan(
             reserves=inventory.get("reserves") or {},
             in_flight=int(inventory.get("in_flight") or 0),
             colab_accounts=int(inventory.get("colab_accounts") or 0),
+            reserve_survival=inventory.get("reserve_survival") or {},
+            colab_survival=float(inventory.get("colab_survival") or 1.0),
         )
     )
     deficit = inv.deficit
@@ -587,19 +661,33 @@ def replenish_plan(
         return []
     out: list[dict[str, Any]] = []
     remaining = deficit
+    # 预算预演用影子副本累计放行量：同一轮计划内 8/hr 判定是累计的，
+    # 但绝不写回真实 state。
+    preview = (
+        SupplyState(
+            version=state.version,
+            accounts=state.accounts,
+            creates=list(state.creates),
+            queued=list(state.queued),
+            audit=state.audit,
+            idle_since=state.idle_since,
+        )
+        if gate is not None
+        else None
+    )
     for provider in REPLENISH_PRIORITY:
         if remaining <= 0:
             break
         if provider == lp.PROVIDER_COLAB:
-            take = min(remaining, max(0, int(inv.colab_accounts)))
+            take = min(remaining, int(inv.colab_weighted + 1e-9))
             if take <= 0:
                 continue
-            reason = "基荷储备不足，Colab 新开补位"
+            reason = "基荷加权库存不足，Colab 新开补位"
         else:
-            take = min(remaining, max(0, int(inv.reserves.get(provider, 0))))
+            take = min(remaining, inv.weighted(provider))
             if take <= 0:
                 continue
-            reason = f"{provider} 基荷空位优先补位"
+            reason = f"{provider} 基荷空位优先补位（加权 {inv.weighted(provider)}）"
         item: dict[str, Any] = {
             "ts": float(now),
             "kind": "replenish",
@@ -612,7 +700,7 @@ def replenish_plan(
         }
         if gate is not None:
             decision = gate.admit(
-                state,
+                preview,
                 now,
                 kind="replenish",
                 source=provider,
@@ -622,12 +710,14 @@ def replenish_plan(
                 lease_hours=lease_hours,
                 consume=False,
             )
+            if decision.granted:
+                preview.creates.extend([float(now)] * int(decision.granted))
             item["status"] = decision.status
             item["granted"] = int(decision.granted)
             item["reason"] = f"{reason}；{decision.reason}"
         out.append(item)
         remaining -= take
-    if not out:
+    if remaining > 0:
         out.append(
             {
                 "ts": float(now),
@@ -635,7 +725,10 @@ def replenish_plan(
                 "source": "none",
                 "account": "",
                 "count": 0,
-                "reason": f"缺口 {deficit}，但双源储备与 Colab 账号均不可用",
+                "reason": (
+                    f"缺口 {deficit}，加权双源仅覆盖 {deficit - remaining}，"
+                    f"剩余 {remaining} 无可用来源"
+                ),
                 "status": "denied",
                 "granted": 0,
             }
@@ -853,17 +946,23 @@ def warm_cancellations(
     now: float,
     leases: Iterable[Any],
     *,
-    reserves: dict[str, int],
+    reserves: dict[str, Any],
     serviceable: int,
     floor: int,
+    reserve_survival: dict[str, float] | None = None,
     sessions: Any = None,
     in_flight: Any = (),
     uncheckpointed: Any = (),
 ) -> list[dict[str, Any]]:
-    """双源储备覆盖 floor 后，取消 Colab warm（带在途/checkpoint 护栏）。"""
-    reserve_total = sum(max(0, int(v)) for v in (reserves or {}).values())
-    deficit = max(0, int(floor) - int(serviceable))
-    if reserve_total < deficit or deficit <= 0:
+    """双源**加权**储备覆盖 floor 后，取消 Colab warm（带在途/checkpoint 护栏）。"""
+    inv = effective_inventory(
+        serviceable=serviceable,
+        floor=floor,
+        reserves=reserves,
+        reserve_survival=reserve_survival,
+    )
+    deficit = inv.deficit
+    if inv.reserve_weighted + 1e-9 < deficit or deficit <= 0:
         return []
     out: list[dict[str, Any]] = []
     for lease in leases:
@@ -891,7 +990,7 @@ def warm_cancellations(
                 "cancel": not blockers,
                 "blockers": blockers,
                 "reason": (
-                    f"{reserve_total} 条双源储备覆盖 floor {floor}"
+                    f"加权双源储备 {inv.reserve_weighted:.2f} 覆盖 floor {floor}"
                     if not blockers
                     else "储备足够但护栏阻断"
                 ),
