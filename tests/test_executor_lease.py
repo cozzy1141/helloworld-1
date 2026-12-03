@@ -7,15 +7,18 @@
 
 from __future__ import annotations
 
+import base64
 import importlib
 import io
 import json
 import os
+import re
 import sys
 import tarfile
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1111,6 +1114,18 @@ class WorkspaceFetchTest(unittest.TestCase):
         mgr = el.LeaseManager(sch.StateStore(root / "state.json"), token_for=lambda _: "t", config=cfg)
         self.assertEqual(mgr.workspace_fetch(), el.default_workspace_fetch(str(root)))
 
+    def test_streaming_fetch_file_matches_bytes_fetch(self):
+        root = self._source()
+        blob = el.default_workspace_fetch(str(root))
+        path = el.default_workspace_fetch_to_file(str(root))
+        try:
+            with open(path, "rb") as f:
+                streamed = f.read()
+            self.assertTrue(streamed.startswith(b"\x1f\x8b"), "流式 tar 也必须是 gzip")
+            self.assertEqual(streamed, blob, "流式落盘与全量 bytes 必须逐字节一致")
+        finally:
+            os.unlink(path)
+
 
 class NoteAbnormalDisconnectTest(unittest.TestCase):
     """bridge 死亡事件 → 探活失败数抬到“下一次失败即 lost”。
@@ -1223,6 +1238,178 @@ class ProbeEnvTest(unittest.TestCase):
                 {"COLAB_LEASE_PROBE_FAIL_LIMIT": "2", "COLAB_LEASE_PROBE_DEGRADED_AT": "3"}
             )
         importlib.reload(el)
+
+
+class SyncCaptureRuntime(FakeRuntime):
+    """捕获 workspace 分片上传的假 runtime；可注入失败点。
+
+    只接管 memfix 相关标记（ping/init/chunk/ok），其余（bootstrap/probe 等）
+    交回 FakeRuntime，保证租约状态机与探活行为不变。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.b64_path = ""
+        self.init_calls = 0
+        self.done_calls = 0
+        self.chunk_calls = 0
+        self.chunk_seqs: list[int] = []
+        self.ping_rc = 0
+        self.ping_err = ""
+        self.fail_on_chunk: int | None = None
+        self.fail_kind = "404"
+
+    def execute_code(
+        self, proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint
+    ):
+        if "__WS_PING__" in code:
+            return "pong", self.ping_err, self.ping_rc
+        if "__WORKSPACE_SYNC__ init" in code:
+            self.init_calls += 1
+            if self.b64_path:
+                with open(self.b64_path, "w"):
+                    pass
+            return "", "", 0
+        if "__WORKSPACE_SYNC__ chunk" in code:
+            idx = int(re.search(r"chunk (\d+)", code).group(1))
+            if self.fail_on_chunk is not None and idx == self.fail_on_chunk:
+                if self.fail_kind == "404":
+                    raise RuntimeError("execute failed: websocket 404 not found")
+                if self.fail_kind == "closed":
+                    raise RuntimeError("websocket connection closed unexpectedly")
+                if self.fail_kind == "rc":
+                    return "", "Kernel died while executing chunk", 1
+            self.chunk_calls += 1
+            self.chunk_seqs.append(idx)
+            part = re.search(r"\.write\('([A-Za-z0-9+/=]*)'\)", code).group(1)
+            if self.b64_path:
+                with open(self.b64_path, "a") as f:
+                    f.write(part)
+            return "", "", 0
+        if "__WORKSPACE_SYNC__ ok" in code:
+            self.done_calls += 1
+            return "ok", "", 0
+        return super().execute_code(
+            proxy_url,
+            proxy_token,
+            kernel_id,
+            code,
+            timeout=timeout,
+            access_token=access_token,
+            endpoint=endpoint,
+        )
+
+
+class StreamingWorkspaceSyncTest(unittest.TestCase):
+    """memfix r2：流式上传字节等价、峰值受限、失败语义 distinct。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.rt = SyncCaptureRuntime()
+        # 监控间隔调大，避免探活线程在测峰值时干扰。
+        self.cfg = el.LeaseConfig(ttl_s=3600, monitor_interval_s=3600, sync_workspace=False)
+        self.mgr = el.LeaseManager(
+            self.store,
+            token_for=lambda _slug: TOKEN,
+            relay_token=RELAY_TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=self.rt.execute_code,
+            unassign=self.rt.unassign,
+        )
+
+    def tearDown(self):
+        self.mgr.shutdown()
+
+    def _make_src(self, size: int) -> str:
+        path = self.base / "src.tar.gz"
+        block = bytes(range(256)) * 64  # 16KB
+        with open(path, "wb") as f:
+            written = 0
+            while written < size:
+                n = min(len(block), size - written)
+                f.write(block[:n])
+                written += n
+        return str(path)
+
+    def _active(self) -> dict:
+        return self.mgr.create("primary", async_=False)
+
+    def test_streaming_upload_byte_exact_and_low_peak(self):
+        size = 22 * 1024 * 1024
+        tar_path = self._make_src(size)
+        b64_path = self.base / "captured.b64"
+        self.rt.b64_path = str(b64_path)
+        self.mgr.workspace_fetch_file = lambda: tar_path
+        rec = self._active()
+
+        tracemalloc.start()
+        try:
+            ok = self.mgr.sync_workspace(rec["id"])
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertTrue(ok)
+        self.assertLess(peak, 8 * 1024 * 1024, f"流式上传峰值过高：{peak} bytes")
+        # 逐片 b64 拼接后解码，必须与源 tar 字节逐字节一致。
+        decoded = base64.b64decode(b64_path.read_bytes())
+        with open(tar_path, "rb") as f:
+            self.assertEqual(decoded, f.read())
+        self.assertEqual(self.rt.init_calls, 1)
+        self.assertEqual(self.rt.done_calls, 1)
+
+    def test_upload_404_distinct_reason_and_single_retry(self):
+        tar_path = self._make_src(500 * 1024)  # >1 片，足以在中间失败
+        self.rt.b64_path = str(self.base / "cap.b64")
+        self.rt.fail_on_chunk = 1
+        self.rt.fail_kind = "404"
+        self.mgr.workspace_fetch_file = lambda: tar_path
+        rec = self._active()
+
+        with self.assertLogs(el.logger, level="WARNING") as logs:
+            ok = self.mgr.sync_workspace(rec["id"])
+
+        self.assertFalse(ok)
+        rec_after = self.mgr.get(rec["id"])
+        self.assertEqual(rec_after["error"], "workspace_sync_failed:upload_404")
+        self.assertEqual(rec_after["status"], el.LEASE_ACTIVE, "同步失败不改变租约状态")
+        self.assertEqual(self.rt.init_calls, 2, "至多带刷新信息重试一次（两轮 init）")
+        self.assertEqual(self.rt.done_calls, 0, "未完成解压，不能被误判为成功")
+        text = "\n".join(logs.output)
+        self.assertIn("reason=upload_404", text)
+        self.assertIn("chunk=1/", text)
+
+    def test_kernel_dead_fails_fast_without_upload(self):
+        tar_path = self._make_src(500 * 1024)
+        self.rt.ping_rc = 1
+        self.rt.ping_err = "Kernel not found / dead"
+        self.mgr.workspace_fetch_file = lambda: tar_path
+        rec = self._active()
+
+        with self.assertLogs(el.logger, level="WARNING"):
+            ok = self.mgr.sync_workspace(rec["id"])
+
+        self.assertFalse(ok)
+        self.assertEqual(self.mgr.get(rec["id"])["error"], "workspace_sync_failed:kernel_dead")
+        self.assertEqual(self.rt.chunk_calls, 0, "kernel 已死时不应上传任何分片")
+        self.assertEqual(self.rt.done_calls, 0)
+
+
+class SyncReasonClassifyTest(unittest.TestCase):
+    def test_classify_distinct_reasons(self):
+        c = el.LeaseManager._classify_sync_reason
+        self.assertEqual(c(RuntimeError("GET returned 404")), "upload_404")
+        self.assertEqual(c(RuntimeError("websocket connection closed")), "upload_closed")
+        self.assertEqual(c(None, "Kernel is dead"), "kernel_dead")
+        self.assertEqual(c(RuntimeError("runtime was released")), "runtime_released")
+        self.assertEqual(c(RuntimeError("boom")), "upload_error:RuntimeError")
+        self.assertEqual(c(None, "plain failure"), "upload_failed")
 
 
 if __name__ == "__main__":
