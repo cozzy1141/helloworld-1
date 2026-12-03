@@ -1,6 +1,6 @@
 # P3-H3 双源补货 + 短命熔断扩展 实施报告（2026-12-03）
 
-状态：**段2验证进行中**（段1实现已在 `45036e7`；段2证据分块回填中）
+状态：**段2段B完成**（段A定向测试已推送；双侧全量对照与 CPU runner 稳定性证据已回填）
 
 - 仓库：`stickland1101/colab-lab`
 - 分支：`feat/supply-dual-source-20261203`（**只推分支，不合 main，禁部署，禁本地打包**）
@@ -100,11 +100,56 @@
 | --- | --- | --- |
 | Gate0、分支头与报告骨架 | 已完成 | `1d886ad`；远端目标分支头核实为 `1d886ade...` |
 | 定向 `test_supply_policy.py` | 已完成 | **41 passed**；JUnit `artifacts/targeted-supply-policy.xml`；日志 `artifacts/targeted-supply-policy.log` |
-| 分支与 `d56aa9e` 全量 pytest/JUnit/失败集 diff | 待执行 | 待回填 |
-| `cpu_runner` 两侧各 3 次 | 待执行 | 待回填 |
+| 分支与 `d56aa9e` 全量 pytest/JUnit/失败集 diff | 已完成 | 基线 `1093P/25F`；分支 `1134P/25F`；失败集 `diff=0` |
+| `cpu_runner` 两侧各 3 次 | 已完成 | 两侧各 3 次均 `19 passed`，无 flake |
 | 影子零消费复核 | 待执行 | 待回填 |
 | 最终 `ls-remote` | 待执行 | 待回填 |
 
-本回合统一环境为 Python `3.13.18`、pytest `8.4.2`。全量对照使用 `/work` 下独立基线 worktree，JUnit XML 与日志保存于 `/work/lane-h3/artifacts/`；证据块完成后立即提交并推送目标分支。
+本回合统一环境为 Python `3.13.18`、pytest `8.4.2`。全量对照使用 `/work` 下独立基线 worktree，命令为 `python -m pytest -q --tb=no -p no:cacheprovider --junitxml=...`；JUnit XML 与日志保存于 `/work/lane-h3/artifacts/`。
+
+### 5.1 段B：双侧全量对照
+
+基线使用独立 worktree `/work/lane-h3-baseline`，提交
+`d56aa9e8222b57a0f9695ef1d8962e99d77f8572`；分支使用 `/work/lane-h3`，提交
+`0ff5b83cb8518f37bb00f6cc0bebf97fe16ba3dd`。同一环境为 Python `3.13.18`、pytest `8.4.2`。
+
+| 侧 | 结果 | 产物 |
+| --- | --- | --- |
+| `d56aa9e` 基线 | **1093 passed / 25 failed / 0 errors**（1118 tests） | `artifacts/baseline-full.xml`、`artifacts/baseline-full.log` |
+| `0ff5b83` 分支 | **1134 passed / 25 failed / 0 errors**（1159 tests） | `artifacts/branch-full.xml`、`artifacts/branch-full.log` |
+
+从两份 JUnit XML 提取 nodeid 并排序后，`ONLY_BASELINE` 为空、`ONLY_BRANCH` 为空、`DIFF_ZERO=True`；完整输出保存为 `artifacts/full-failure-diff.txt`。因此本分支没有新增失败。两侧共同的 25 个失败节点为：
+
+```text
+tests.test_admin_app.AdminHTTPTest::test_check_optional_deps_reports_status
+tests.test_colab_auth.GetCredentialsTest::test_expired_creds_refresh_and_store
+tests.test_colab_auth.GetCredentialsTest::test_expired_without_refresh_token
+tests.test_colab_auth.GetCredentialsTest::test_get_account_token_no_token
+tests.test_colab_auth.GetCredentialsTest::test_get_account_token_refreshes
+tests.test_colab_auth.GetCredentialsTest::test_get_account_token_valid
+tests.test_colab_auth.GetCredentialsTest::test_install_patches_both_modules
+tests.test_colab_auth.GetCredentialsTest::test_valid_creds_no_refresh
+tests.test_config.NamedAccessorsTest::test_defaults_with_clean_env
+tests.test_env_report.CollectHostTest::test_keys_present
+tests.test_env_report.CollectHostTest::test_runtime_quirks_keys
+tests.test_login_finish.MainArgsTest::test_empty_arg_returns_2
+tests.test_login_finish.MainArgsTest::test_no_args_returns_2
+tests.test_login_finish.MainArgsTest::test_url_without_code_returns_2
+tests.test_login_start.PkceTest::test_charset_and_length
+tests.test_login_start.PkceTest::test_pair_consistent
+tests.test_login_start.PkceTest::test_random_each_time
+tests.test_login_start.PkceTest::test_redirect_uri
+tests.test_remote_runner.RunCodeTest::test_execute_failure_still_releases
+tests.test_remote_runner.RunCodeTest::test_success_releases
+tests.test_run_remote.MainTest::test_main_artifact_written
+tests.test_run_remote.MainTest::test_main_remote_failure_rc
+tests.test_run_remote.MainTest::test_main_returns_remote_rc
+tests.test_run_remote.MainTest::test_no_args_returns_2
+tests.test_run_remote.MainTest::test_template_executes_locally
+```
+
+这些共同失败来自同一宿主环境差异（可选模块缺失、`/root`/`/tmp`/`/content` 路径假设及 Python 3.11 假设），不属于 H3 分支新增回归；历史报告中的 `4F/1114P` 是另一环境的旧数字，本回合以 JUnit 实测为准。
+
+`tests/test_cpu_runner.py` 两侧分别单跑 3 次，6 次均为 **19 passed**、rc=0，无时序 flake。逐次 XML/日志与汇总位于 `artifacts/cpu-{baseline,branch}-{1,2,3}.{xml,log}` 和 `artifacts/cpu-runner-flake.log`。
 
 <!-- END-MARKER -->
