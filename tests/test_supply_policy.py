@@ -396,6 +396,44 @@ class TestShadowEvaluate(unittest.TestCase):
                 self.assertEqual(row["mode"], "shadow")
                 self.assertEqual(row["kind"], "replenish")
 
+    def test_shadow_does_not_change_production_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = sp.SupplyState()
+            inv = sp.effective_inventory(
+                serviceable=0,
+                floor=2,
+                reserves={"kaggle": 1, "modelscope": 1},
+                reserve_survival={"kaggle": 0.5, "modelscope": 0.5},
+                colab_accounts=2,
+                colab_survival=0.5,
+            )
+            cfg = rot.RotationConfig(pool=rot.PoolConfig(min_serving=1))
+            accounts = [
+                rot.AccountView(slug="a", backend="colab-a", last_used=NOW - 20),
+                rot.AccountView(slug="b", backend="colab-b", last_used=NOW - 10),
+            ]
+            leases = []
+
+            def selection():
+                chosen, rows = rot.pick_account(NOW, cfg, accounts, leases)
+                return json.dumps(
+                    {"chosen": chosen.slug if chosen else None, "rows": rows},
+                    sort_keys=True,
+                )
+
+            before = selection()
+            result = sp.evaluate_supply(
+                NOW, state, inv, shadow_path=Path(td) / "shadow.jsonl"
+            )
+            after = selection()
+            self.assertEqual(before, after, "影子评估不得改变生产选路结果")
+            self.assertFalse(result["enabled"])
+            self.assertEqual(result["mode"], "shadow")
+            self.assertFalse(result["consumed"])
+            self.assertEqual(state.creates, [])
+            self.assertEqual(state.queued, [])
+            self.assertEqual(state.audit, [])
+
     def test_live_mode_consumes_global_budget(self):
         with tempfile.TemporaryDirectory() as td:
             state = sp.SupplyState()
