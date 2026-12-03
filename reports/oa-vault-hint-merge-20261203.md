@@ -5,7 +5,7 @@
 ## 实际后端与模型
 
 - 后端：`gptload`（`PI_PROVIDER` 实测）
-- 模型：`gpt-6.1-sol`（`PI_MODEL` 实测）
+- 模型：`gpt-6-astra`（`PI_MODEL` 实测）
 - 工作目录：`/tmp/oa-hint-merge`
 - 合入准备分支：`oa-vault-hint-merge-20261203`
 - 合入源：`oa-vault-hintfix-20261203 @ 756cc5fba342407fb1cd05b9615fdb1d4a03988c`
@@ -91,18 +91,19 @@
 
 合入后失败集为空；与 Gate0 基线失败集 `{}` 对照，新增 FAIL=0。唯一 skip 为既有 A4 `[BLOCKED-CODEKNIFE]`。
 
-双项目类型检查：
+合入后三类类型检查：
 
 | 检查 | rc |
 |---|---:|
 | `tsc -p tsconfig.json --noEmit` | 0 |
 | `tsc -p tsconfig.app.json --noEmit` | 0 |
+| `npx tsc worker/src/*.ts --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --skipLibCheck --allowImportingTsExtensions --types node --lib ES2022,DOM` | 0 |
 
 合入后相对 `956d6887b0f23322d5dd66e20699880ffa0be482` 的 `public/**` 与 `worker/**` 改动仍均为 0。
 
 ## 段3报告落地
 
-本报告在合入后以单独 docs 提交补全并普通 push 到远端 `main`；报告记录合入提交、合入前后门禁、预演树、A4 sha256、禁止改动面与远端 `ls-remote` 证据。最终远端 main 自证为 `58a5520202378be64776be8054269862fcc74e28`。
+本报告在合入后以单独 docs 提交补全并普通 push 到远端 `main`；报告记录合入提交、合入前后门禁、预演树、A4 sha256、禁止改动面与远端 `ls-remote` 证据。最终远端 `main` 的代码合入提交自证为 `58a5520202378be64776be8054269862fcc74e28`；随后仅更新本报告的 docs 提交仍使用普通 push。
 
 纪律确认：未修改测试或基线数字；未写出凭据值；未强推；未修改 `public/**` 或 `worker/**`。
 
