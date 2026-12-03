@@ -41,6 +41,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -368,6 +369,15 @@ def lease_id(account: MsAccount, slot: int, generation: int) -> str:
     return f"{account.account_owner}/{space_name(account.slug, slot)}#g{max(1, generation)}"
 
 
+def runtime_id(account: MsAccount, slot: int, generation: int) -> str:
+    """执行端自报的运行时 id（``BRIDGE_RUNTIME_ID``）。
+
+    与租约 id 同代同槽，但只含安全字符（不带 ``/`` / ``#``），便于放进 env 与
+    health JSON；同代 wake 不变（wake 用的是既有记录，不新起一代）。
+    """
+    return f"{backend_name(account, slot)}-g{max(1, generation)}"
+
+
 # —— deploy 预算（跨重启持久） ——
 
 
@@ -566,18 +576,40 @@ class StudioNonceChannel:
     def secret_key(self) -> str:
         return self.secret_name if self.mode == "secrets" else ""
 
-    def inject(self, api: Any, space: Any, nonce: str, claim_url: str, backend: str) -> None:
-        """注入 nonce + 两个非秘密 claim 配置项。"""
+    def inject(
+        self,
+        api: Any,
+        space: Any,
+        nonce: str,
+        claim_url: str,
+        backend: str,
+        lease_id: str = "",
+        runtime_id: str = "",
+    ) -> None:
+        """注入 nonce + 两个非秘密 claim 配置项 + 本代运行时租约标识。
+
+        ``BRIDGE_LEASE_ID`` / ``BRIDGE_RUNTIME_ID`` 每代重新注入（wake 同一代沿用
+        既有记录 id）：执行端 /v1/health 用它们自报租约与运行时，控制面据此做
+        临期排空 / 换代后作废旧 affinity。二者都不是秘密，但仍走同一通道
+        （secrets 或 variables），不落空间文件。
+        """
         if not nonce:
             raise ValueError("nonce 不能为空")
+        pairs = [
+            (self.secret_name, nonce),
+            ("BRIDGE_CLAIM_URL", claim_url),
+            ("BRIDGE_CLAIM_BACKEND", backend),
+        ]
+        if lease_id:
+            pairs.append(("BRIDGE_LEASE_ID", str(lease_id)))
+        if runtime_id:
+            pairs.append(("BRIDGE_RUNTIME_ID", str(runtime_id)))
         if self.mode == "secrets":
-            api.put_secret(space, self.secret_name, nonce)
-            api.put_secret(space, "BRIDGE_CLAIM_URL", claim_url)
-            api.put_secret(space, "BRIDGE_CLAIM_BACKEND", backend)
+            for key, value in pairs:
+                api.put_secret(space, key, value)
         else:
-            api.put_variable(space, self.secret_name, nonce)
-            api.put_variable(space, "BRIDGE_CLAIM_URL", claim_url)
-            api.put_variable(space, "BRIDGE_CLAIM_BACKEND", backend)
+            for key, value in pairs:
+                api.put_variable(space, key, value)
 
 
 class LocalClaimIssuer:
@@ -626,6 +658,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -647,7 +680,10 @@ PI_ACP_MJS = os.environ.get("PI_ACP_MJS") or "@@PI_ACP_MJS@@"
 PI_ACP_URL = os.environ.get("PI_ACP_URL") or "@@PI_ACP_URL@@"
 PI_ACP_SHA256 = (os.environ.get("PI_ACP_SHA256") or "@@PI_ACP_SHA256@@").lower()
 # pi-acp-pkg 是 CJS bundle，直接作 .mjs 跑会 ReferenceError: require is not defined。
-PI_ACP_MJS_SOURCE = """// 由 modelscope bootstrap 生成：pi-acp-pkg 是 CJS bundle，
+# 首行 shebang + 0755：pi 适配器按**可执行文件**直接 execve 这个路径，没有
+# shebang（或没有执行位）会 exit 126 / ENOEXEC，会话起不来。
+PI_ACP_MJS_SOURCE = """#!/usr/bin/env node
+// 由 modelscope bootstrap 生成：pi-acp-pkg 是 CJS bundle，
 // 直接作 .mjs 运行会报 "require is not defined"，故用 createRequire 加载。
 import { createRequire } from 'node:module';
 
@@ -709,10 +745,22 @@ def _sha256(path):
     return h.hexdigest()
 
 
-def _download(url, dest, want_sha, mode=0o644, timeout=60):
+def _dest_mode(dest, mode=None):
+    """落盘权限：下载/安装的是可执行包装器（.mjs/.sh）就必须 0755。
+
+    pi 适配器按可执行文件直接 execve ``/work/pi-acp-pkg.mjs``；0644 会
+    ``Permission denied``（exit 126）。.cjs 是 require() 的库文件，保持 0644。
+    """
+    if mode is not None:
+        return int(mode)
+    return 0o755 if str(dest).endswith((".mjs", ".sh")) else 0o644
+
+
+def _download(url, dest, want_sha, mode=None, timeout=60):
     """流式下载到 dest 并校验 sha256；不符即删临时文件报错（不留半成品）。"""
     if not url or not want_sha:
         raise RuntimeError("缺 url/sha256")
+    mode = _dest_mode(dest, mode)
     tmp = dest + ".tmp"
     with urllib.request.urlopen(url, timeout=timeout) as resp, open(tmp, "wb") as fh:
         for chunk in iter(lambda: resp.read(1 << 20), b""):
@@ -778,7 +826,7 @@ def install_pi_acp_pkg():
     """
     ok = os.path.isfile(PI_ACP_CJS) and _sha256(PI_ACP_CJS) == PI_ACP_SHA256
     if not ok:
-        _download(PI_ACP_URL, PI_ACP_CJS, PI_ACP_SHA256)
+        _download(PI_ACP_URL, PI_ACP_CJS, PI_ACP_SHA256, mode=0o644)
     source = PI_ACP_MJS_SOURCE.replace("@@CJS@@", PI_ACP_CJS)
     try:
         with open(PI_ACP_MJS, "r", encoding="utf-8") as fh:
@@ -788,7 +836,9 @@ def install_pi_acp_pkg():
     if current != source:
         with open(PI_ACP_MJS, "w", encoding="utf-8") as fh:
             fh.write(source)
-        os.chmod(PI_ACP_MJS, 0o644)
+    # 内容一致也要校正权限（历史上写成 0644 的残留文件会直接执行失败）。
+    if stat.S_IMODE(os.stat(PI_ACP_MJS).st_mode) != 0o755:
+        os.chmod(PI_ACP_MJS, 0o755)
     return PI_ACP_MJS
 
 
@@ -834,6 +884,12 @@ def spawn(cfg):
     env = os.environ.copy()
     env.pop("BRIDGE_CLAIM_NONCE", None)
     env["BRIDGE_TOKEN"] = cfg["relay_token"]
+    # 运行时租约元数据：由控制面每代经 secrets 注入（BRIDGE_LEASE_ID /
+    # BRIDGE_RUNTIME_ID），执行端 /v1/health 自报，用于临期排空与换代作废
+    # affinity。显式归一化，空值也写空串，避免继承到别的代。
+    env["BRIDGE_RUNTIME_KIND"] = "modelscope"
+    env["BRIDGE_LEASE_ID"] = os.environ.get("BRIDGE_LEASE_ID") or ""
+    env["BRIDGE_RUNTIME_ID"] = os.environ.get("BRIDGE_RUNTIME_ID") or ""
     env["BRIDGE_LEASE_EXPIRES_AT"] = str(int(cfg.get("lease_expires_at") or 0))
     env["BRIDGE_LEASE_TTL_S"] = str(SESSION_MAX_S)
     tunnel = cfg.get("tunnel") or RELAY_FALLBACK
@@ -1336,12 +1392,25 @@ class ModelscopeLeaseController:
                 return rec
         return None
 
-    def _inject_nonce(self, api: Any, space: SpaceRef) -> str:
-        """签发并注入 nonce；明文只在本函数内存在，返回空串（用完即丢弃）。"""
+    def _inject_nonce(
+        self, api: Any, space: SpaceRef, lease_id: str = "", runtime_id: str = ""
+    ) -> str:
+        """签发并注入 nonce + 本代租约/运行时标识；明文只在本函数内存在。
+
+        返回空串（nonce 用完即丢弃）。``lease_id`` / ``runtime_id`` 由调用方在
+        注入**之前**算好（起租的新记录 id / 唤醒的既有记录 id），保证平台侧
+        注入值与本地记录逐字一致。
+        """
         nonce = self.claimer.issue(self.cfg.claim_backend, self.cfg.claim_ttl_s)
         try:
             self.channel.inject(
-                api, space, nonce, self.cfg.claim_url, self.cfg.claim_backend
+                api,
+                space,
+                nonce,
+                self.cfg.claim_url,
+                self.cfg.claim_backend,
+                lease_id=lease_id,
+                runtime_id=runtime_id,
             )
         finally:
             nonce = ""
@@ -1382,6 +1451,9 @@ class ModelscopeLeaseController:
         repo = space_name(account.slug, slot)
         space = SpaceRef(owner=owner, repo=repo)
         generation = (_as_int((predecessor or {}).get("generation"), 0) or 0) + 1
+        # 记录 id / 运行时 id 必须在 inject 之前生成：平台侧注入值要与本地记录一致。
+        rec_id = lease_id(account, slot, generation)
+        run_id = runtime_id(account, slot, generation)
         try:
             api = self._api(account)
             created = api.create(space, self.cfg)
@@ -1392,14 +1464,15 @@ class ModelscopeLeaseController:
                 finally:
                     if self.builder.root is None:
                         shutil.rmtree(spec.workdir, ignore_errors=True)
-            self._inject_nonce(api, space)
+            self._inject_nonce(api, space, lease_id=rec_id, runtime_id=run_id)
             api.deploy(space)
         except Exception as exc:  # noqa: BLE001 — 单代失败不拖垮整个 tick
             self._last_error = _redact(f"start_failed:{type(exc).__name__}")
             _log(f"start_failed account={account.slug} err={type(exc).__name__}")
             return None
         rec = {
-            "id": lease_id(account, slot, generation),
+            "id": rec_id,
+            "runtime_id": run_id,
             "backend": backend_name(account, slot),
             "account": account.slug,
             "site": site.name,
@@ -1454,7 +1527,13 @@ class ModelscopeLeaseController:
             return
         try:
             # 旧实例已销毁，老 nonce 也已消费：重建前必须换一枚新 nonce。
-            self._inject_nonce(api, space)
+            # 同一代唤醒：沿用既有记录的 id / runtime_id（不新起一代、不换身份）。
+            self._inject_nonce(
+                api,
+                space,
+                lease_id=str(rec.get("id") or ""),
+                runtime_id=str(rec.get("runtime_id") or ""),
+            )
             api.deploy(space)
         except Exception as exc:  # noqa: BLE001
             rec["last_error"] = _redact(f"wake_failed:{type(exc).__name__}")

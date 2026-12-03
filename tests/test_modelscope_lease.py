@@ -460,7 +460,15 @@ class StartAndLeaseFileTest(ControllerTestBase):
         self.assertEqual(rec["id"], "stickland/bridge-ms-stickland#g1")
         self.assertEqual(
             [op for op in self.api.ops() if op != "status"],
-            ["create", "put_secret", "put_secret", "put_secret", "deploy"],
+            [
+                "create",
+                "put_secret",
+                "put_secret",
+                "put_secret",
+                "put_secret",
+                "put_secret",
+                "deploy",
+            ],
         )
         self.assertEqual(len(self.pusher.pushes), 1)
         self.assertEqual(
@@ -591,6 +599,30 @@ class SecretsInjectionTest(ControllerTestBase):
         self.assertEqual(self.api.variable_values, {}, "默认走 secrets，不走明文变量")
         self.assertIn("put_secret", self.api.ops())
 
+    def test_lease_and_runtime_ids_injected_per_generation(self):
+        rec = self.start_first()
+        values = self.api.secret_values[self.space_for(self.stickland)]
+        # 一代一个 lease id + runtime id，且注入值与本地记录逐字一致。
+        self.assertEqual(values["BRIDGE_LEASE_ID"], rec["id"])
+        self.assertEqual(values["BRIDGE_RUNTIME_ID"], rec["runtime_id"])
+        self.assertEqual(rec["runtime_id"], "modelscope-cn-stickland-g1")
+        self.assertNotEqual(values["BRIDGE_LEASE_ID"], values["BRIDGE_RUNTIME_ID"])
+        self.assertNotIn(values["BRIDGE_LEASE_ID"], self.read_all_space_files(self.stickland))
+        self.assertNotIn(rec["runtime_id"], self.read_all_space_files(self.stickland))
+
+    def test_successor_generation_injects_new_ids(self):
+        first = self.start_first()
+        second = self.ctrl._start_lease(
+            self.stickland, self.clock[0], predecessor=first
+        )
+        self.assertIsNotNone(second)
+        self.assertEqual(second["generation"], 2)
+        values = self.api.secret_values[self.space_for(self.stickland)]
+        self.assertEqual(values["BRIDGE_LEASE_ID"], second["id"])
+        self.assertEqual(values["BRIDGE_RUNTIME_ID"], "modelscope-cn-stickland-g2")
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertNotEqual(second["runtime_id"], first["runtime_id"])
+
     def test_nonce_plaintext_never_reaches_space_files_or_state(self):
         rec = self.start_first()
         nonce = self.claimer.issued[0]
@@ -627,6 +659,10 @@ class SecretsInjectionTest(ControllerTestBase):
         nonce = self.claimer.issued[0]
         values = self.api.variable_values[self.space_for(self.stickland)]
         self.assertEqual(values["BRIDGE_CLAIM_NONCE"], nonce)
+        self.assertEqual(values["BRIDGE_LEASE_ID"], self.store.all()[0]["id"])
+        self.assertEqual(
+            values["BRIDGE_RUNTIME_ID"], self.store.all()[0]["runtime_id"]
+        )
         self.assertNotIn(nonce, self.read_all_space_files(self.stickland))
 
     def test_generated_app_reads_secrets_channel_at_runtime(self):
@@ -636,6 +672,12 @@ class SecretsInjectionTest(ControllerTestBase):
         self.assertIn("def claim_config", app)
         self.assertIn('env.pop("BRIDGE_CLAIM_NONCE"', app)
         self.assertIn('env["BRIDGE_TOKEN"] = cfg["relay_token"]', app)
+        # 每代租约/运行时标识从平台 secrets（容器 env）读入并显式传给 bridge。
+        self.assertIn('env["BRIDGE_RUNTIME_KIND"] = "modelscope"', app)
+        self.assertIn('env["BRIDGE_LEASE_ID"] = os.environ.get("BRIDGE_LEASE_ID") or ""', app)
+        self.assertIn(
+            'env["BRIDGE_RUNTIME_ID"] = os.environ.get("BRIDGE_RUNTIME_ID") or ""', app
+        )
         compile(app, "app.py", "exec")
 
 
@@ -703,13 +745,46 @@ class GeneratedAppBootstrapTest(ControllerTestBase):
         self.assertEqual(ns["install_pi_acp_pkg"](), env["PI_ACP_MJS"])
         self.assertEqual(Path(env["PI_ACP_CJS"]).read_bytes(), bundle.read_bytes())
         wrapper = Path(env["PI_ACP_MJS"]).read_text()
+        # pi 适配器按可执行文件 execve：首行必须 shebang，否则 exit 126。
+        self.assertTrue(wrapper.startswith("#!/usr/bin/env node\n"), wrapper[:40])
         self.assertIn("import { createRequire } from 'node:module';", wrapper)
         self.assertIn("createRequire(import.meta.url)", wrapper)
         self.assertIn(env["PI_ACP_CJS"], wrapper)
         self.assertIn("export default pkg;", wrapper)
+        self.assertEqual(
+            stat.S_IMODE(os.stat(env["PI_ACP_MJS"]).st_mode), 0o755, "包装器要可执行"
+        )
+        self.assertEqual(
+            stat.S_IMODE(os.stat(env["PI_ACP_CJS"]).st_mode), 0o644, "CJS 是库文件"
+        )
         # 幂等：已装好就不再下载（下载器被换成必炸的也仍成功）。
         ns["_download"] = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该重下"))
         self.assertEqual(ns["install_pi_acp_pkg"](), env["PI_ACP_MJS"])
+
+    def test_download_sets_exec_mode_by_extension(self):
+        payload = b"#!/usr/bin/env node\n"
+        src = self.base / "payload.bin"
+        src.write_bytes(payload)
+        sha = hashlib.sha256(payload).hexdigest()
+        ns = self.load_app_namespace()
+        target = self.base / "dl"
+        target.mkdir()
+        mjs, cjs = target / "wrapper.mjs", target / "lib.cjs"
+        ns["_download"](src.as_uri(), str(mjs), sha)
+        ns["_download"](src.as_uri(), str(cjs), sha)
+        self.assertEqual(stat.S_IMODE(os.stat(mjs).st_mode), 0o755, "包装器可执行")
+        self.assertEqual(stat.S_IMODE(os.stat(cjs).st_mode), 0o644, "库文件非可执行")
+
+    def test_install_pi_acp_pkg_repairs_wrapper_mode(self):
+        bundle, sha = self._bundle()
+        env = self._work_env(bundle.as_uri(), sha)
+        ns = self.load_app_namespace(env)
+        ns["install_pi_acp_pkg"]()
+        # 模拟历史版本留下的 0644 残留：内容不变也必须把执行位补回来。
+        os.chmod(env["PI_ACP_MJS"], 0o644)
+        ns["_download"] = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该重下"))
+        self.assertEqual(ns["install_pi_acp_pkg"](), env["PI_ACP_MJS"])
+        self.assertEqual(stat.S_IMODE(os.stat(env["PI_ACP_MJS"]).st_mode), 0o755)
 
     def test_install_pi_acp_pkg_rejects_bad_sha(self):
         bundle, _ = self._bundle()
@@ -822,6 +897,21 @@ class SleepingWakeTest(ControllerTestBase):
         )
         self.assertEqual(rec["nonce_issued_at"], int(self.clock[0]))
         self.assertNotIn(second_nonce, self.lease_file.read_text())
+
+    def test_wake_keeps_same_lease_and_runtime_ids(self):
+        rec = self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        self.api.status_value = "sleeping"
+        self.ctrl.reconcile()
+        after = self.store.all()[0]
+        values = self.api.secret_values[self.space_for(self.stickland)]
+        # wake 是同一代重建：沿用既有记录 id / runtime_id，不换身份。
+        self.assertEqual(after["id"], rec["id"])
+        self.assertEqual(after["runtime_id"], rec["runtime_id"])
+        self.assertEqual(values["BRIDGE_LEASE_ID"], rec["id"])
+        self.assertEqual(values["BRIDGE_RUNTIME_ID"], rec["runtime_id"])
+        self.assertEqual(self.claimer.issued[-1], values["BRIDGE_CLAIM_NONCE"])
 
     def test_wake_exhaustion_retires_and_starts_successor(self):
         self.start_first()
