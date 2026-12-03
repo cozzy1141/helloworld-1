@@ -72,6 +72,12 @@ import { activeSecretValues } from "../execution/secret-redaction.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
 import { SessionStore, formatRelativeTime, titleFromPrompt, type SessionSummary } from "./sessionStore.ts";
 import { createSessionHistory, type SessionHistoryStore } from "./session-history.ts";
+import {
+  createSessionHistoryGateway,
+  restoreSessionManager,
+  type HistoryListSnapshot,
+  type SessionHistoryGateway,
+} from "./session-history-wiring.ts";
 import { buildSearchDocuments, type SearchDocument } from "./globalSearch.ts";
 
 export interface Wave3AppOptions {
@@ -367,6 +373,24 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const historyRef = useRef<SessionHistoryStore | undefined>(undefined);
   if (!historyRef.current) historyRef.current = createSessionHistory();
   const history = historyRef.current;
+  // ⑤ the three user-facing entry points (list/restore/delete) live in the
+  // gateway so a durable-only session is listed, restorable and really deleted;
+  // the decoder is the same SessionManager the rest of the shell uses, so a
+  // restore result is validated against the real parser, not a JSON line count.
+  const gatewayRef = useRef<SessionHistoryGateway | undefined>(undefined);
+  if (!gatewayRef.current) {
+    gatewayRef.current = createSessionHistoryGateway({
+      history,
+      sessions: sessionStore,
+      decode: (jsonl) => {
+        const parsed = SessionManager.fromJsonl(jsonl, services.systemPrompt);
+        const header = parsed.header as { opencodeSessionId?: unknown } | undefined;
+        const sessionId = typeof header?.opencodeSessionId === "string" ? header.opencodeSessionId : undefined;
+        return { entries: parsed.entries.length, ...(sessionId ? { sessionId } : {}) };
+      },
+    });
+  }
+  const gateway = gatewayRef.current;
   const [manager, setManager] = useState(services.manager);
   const [activeSessionId, setActiveSessionId] = useState(services.opencodeSessionId);
   const [sessions, setSessions] = useState<SessionSummary[]>(() => sessionStore.list());
@@ -516,19 +540,56 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     window.setTimeout(() => document.getElementById("composer-input")?.focus(), 0);
   };
 
-  /** Clicking a real recent task restores its JSONL instead of showing a fake list item. */
-  const openRecentSession = (id: string) => {
-    const record = sessionStore.get(id);
-    if (!record) return;
+  /** Apply one validated record to the live manager (shared by sync + durable paths). */
+  const openSessionRecord = (record: { opencodeSessionId?: string; id: string; jsonl: string }) => {
     abortRef.current?.abort();
     busyRef.current = false;
-    const restored = SessionManager.fromJsonl(record.jsonl, services.systemPrompt);
+    // Header-preserving restore: `fromJsonl` alone drops the typeless header
+    // line, and the next save would then write a session with no
+    // opencodeSessionId in its payload (see `restoreSessionManager`).
+    const restored = restoreSessionManager(record.jsonl, services.systemPrompt, record.opencodeSessionId || record.id);
     setManager(restored);
     setActiveSessionId(record.opencodeSessionId || record.id);
     sessionStore.writeActiveId(record.opencodeSessionId || record.id);
     setGeneration(idleGeneration());
     setSessionRev((value) => value + 1);
     setDrawerOpen(false);
+  };
+
+  /**
+   * Clicking a real recent task restores its JSONL instead of showing a fake
+   * list item. The mirror is tried first (same-page, synchronous); when the row
+   * came from the durable layer only, the gateway fetches it from IndexedDB and
+   * the restore happens instead of the click silently doing nothing.
+   */
+  const openRecentSession = (id: string) => {
+    const mirrored = sessionStore.get(id);
+    if (mirrored) {
+      openSessionRecord(mirrored);
+      return;
+    }
+    void (async () => {
+      const result = await gateway.restore(id);
+      if (!result.ok || !result.record) {
+        setSessions(sessionStore.list());
+        terminal.pushLine("system", `未能恢复会话：${result.reason ?? "NOT_FOUND"}`);
+        return;
+      }
+      setSessions(sessionStore.list());
+      openSessionRecord(result.record);
+    })();
+  };
+
+  /** Re-read the sidebar from both layers (durable ∪ mirror); used on drawer open. */
+  const refreshHistory = async (): Promise<HistoryListSnapshot | undefined> => {
+    try {
+      const snapshot = await gateway.list();
+      setSessions(snapshot.summaries);
+      setSessionRev((value) => value + 1);
+      return snapshot;
+    } catch {
+      return undefined;
+    }
   };
 
   /**
@@ -541,12 +602,22 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     let cancelled = false;
     void (async () => {
       try {
-        const { records } = await history.list();
+        const snapshot = await gateway.list();
         if (cancelled) return;
-        if (records.length > 0) setSessions(sessionStore.merge(records));
+        setSessions(snapshot.summaries);
+        if (snapshot.corrupt.length > 0) {
+          terminal.pushLine("system", `历史中有 ${snapshot.corrupt.length} 条记录无法读取，已隔离。`);
+        }
         const lastId = sessionStore.readActiveId();
         if (cancelled || !lastId || lastId === activeSessionId) return;
-        openRecentSession(lastId);
+        const restored = await gateway.restore(lastId);
+        if (cancelled) return;
+        if (!restored.ok || !restored.record) {
+          terminal.pushLine("system", `上次会话未能恢复：${restored.reason ?? "NOT_FOUND"}`);
+          return;
+        }
+        setSessions(sessionStore.list());
+        openSessionRecord(restored.record);
       } catch {
         // Never bubble storage failures into render; the empty state is honest.
       }
@@ -558,11 +629,30 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /** Delete one stored session (list + durable layer) and fall back to a fresh one. */
+  /**
+   * Delete one stored session and fall back to a fresh one.
+   *
+   * The gateway removes the mirror row and awaits the durable delete; if the
+   * durable layer keeps the record, the row is restored and the failure is
+   * reported — a deletion the next reload undoes is worse than a visible error.
+   */
   const deleteSession = (id: string) => {
     setSessions(sessionStore.remove(id));
-    void history.remove(id);
-    if (id === activeSessionId) startNewSession();
+    setSessionRev((value) => value + 1);
+    void (async () => {
+      const result = await gateway.delete(id);
+      setSessions(result.summaries);
+      setSessionRev((value) => value + 1);
+      if (!result.ok) {
+        if (result.reason === "DELETE_FAILED") {
+          terminal.pushLine("system", "删除失败：持久化层未删除该会话，列表条目已恢复（刷新后仍会存在）。");
+        } else if (result.reason === "NOT_FOUND") {
+          terminal.pushLine("system", "该会话已不存在。");
+        }
+        return;
+      }
+      if (id === activeSessionId) startNewSession();
+    })();
   };
 
   const onSend = async (text: string) => {
@@ -965,7 +1055,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
             className="wb-icon-btn wb-hamburger"
             data-testid="sidebar-hamburger"
             aria-label="打开侧边栏"
-            onClick={() => setDrawerOpen(true)}
+            onClick={() => {
+              setDrawerOpen(true);
+              // List reads hit the durable layer: a session saved by another
+              // tab (mirror not shared through localStorage events) shows up.
+              void refreshHistory();
+            }}
           >
             ☰
           </button>
@@ -1065,7 +1160,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               >
                 ⌕
               </button>
-              <button type="button" className="wb-icon-btn wb-mobile-menu" data-testid="mobile-hamburger" aria-label="打开侧边栏" onClick={() => setDrawerOpen(true)}>☰</button>
+              <button type="button" className="wb-icon-btn wb-mobile-menu" data-testid="mobile-hamburger" aria-label="打开侧边栏" onClick={() => { setDrawerOpen(true); void refreshHistory(); }}>☰</button>
               <button type="button" className="wb-icon-btn" data-testid="right-toggle" aria-label="打开右侧面板" onClick={() => setRightOpen(true)}>▤</button>
             </div>
           </header>
