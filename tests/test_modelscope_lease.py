@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -636,6 +637,160 @@ class SecretsInjectionTest(ControllerTestBase):
         self.assertIn('env.pop("BRIDGE_CLAIM_NONCE"', app)
         self.assertIn('env["BRIDGE_TOKEN"] = cfg["relay_token"]', app)
         compile(app, "app.py", "exec")
+
+
+# —— 4b. 新一代执行端 bootstrap（curl + pi-acp-pkg 双文件） ——
+
+
+class GeneratedAppBootstrapTest(ControllerTestBase):
+    """模板 bootstrap 的离线验证：字符串断言 + ``file://`` 本地下载，不触网。"""
+
+    def rendered_app(self) -> str:
+        self.start_first()
+        return (self.workdir_for(self.stickland) / "app.py").read_text()
+
+    def load_app_namespace(self, env: dict[str, str] | None = None) -> dict:
+        src = self.rendered_app()
+        compile(src, "app.py", "exec")
+        patcher = mock.patch.dict(os.environ, env or {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        ns: dict = {"__name__": "ms_app_under_test"}
+        exec(compile(src, "app.py", "exec"), ns)  # noqa: S102 — 只执行模板定义
+        return ns
+
+    def _bundle(self, payload: bytes = b"module.exports = {v: 1};\n") -> tuple[Path, str]:
+        path = self.base / "bundle-pi-acp.cjs"
+        path.write_bytes(payload)
+        return path, hashlib.sha256(payload).hexdigest()
+
+    def _work_env(self, url: str, sha: str) -> dict[str, str]:
+        work = self.base / "work"
+        work.mkdir(exist_ok=True)
+        return {
+            "PI_ACP_CJS": str(work / "pi-acp-pkg.cjs"),
+            "PI_ACP_MJS": str(work / "pi-acp-pkg.mjs"),
+            "PI_ACP_URL": url,
+            "PI_ACP_SHA256": sha,
+        }
+
+    def test_template_installs_curl_and_pi_acp_pair(self):
+        app = self.rendered_app()
+        self.assertIn("def ensure_curl", app)
+        self.assertIn('"apt-get", "install", "-y", "--no-install-recommends", "curl"', app)
+        self.assertIn("def install_pi_acp_pkg", app)
+        self.assertIn("def bootstrap_tooling", app)
+        self.assertIn("bootstrap_tooling()", app.split("def boot()")[1])
+        self.assertIn(ml.PI_ACP_PKG_SHA256, app)
+        self.assertIn("createRequire", app)
+        self.assertIn("/work/pi-acp-pkg.cjs", app)
+        self.assertIn("/work/pi-acp-pkg.mjs", app)
+        self.assertNotIn(TOKEN_SENTINEL, app)
+        self.assertNotIn(NONCE_SENTINEL, app)
+        self.assertNotIn("@@BACKEND@@", app)
+
+    def test_pi_acp_asset_matches_artifacts_manifest(self):
+        doc = json.loads((REPO / "harness" / "artifacts-colab.json").read_text())
+        row = {item["name"]: item for item in doc["artifacts"]}["pi-acp-pkg"]
+        self.assertEqual(row["sha256"], ml.PI_ACP_PKG_SHA256)
+        self.assertEqual(row["url"], ml.PI_ACP_PKG_URL)
+        self.assertEqual(row["dest"], ml.PI_ACP_PKG_CJS)
+
+    def test_install_pi_acp_pkg_writes_cjs_and_wrapper_idempotently(self):
+        bundle, sha = self._bundle()
+        env = self._work_env(bundle.as_uri(), sha)
+        ns = self.load_app_namespace(env)
+        self.assertEqual(ns["install_pi_acp_pkg"](), env["PI_ACP_MJS"])
+        self.assertEqual(Path(env["PI_ACP_CJS"]).read_bytes(), bundle.read_bytes())
+        wrapper = Path(env["PI_ACP_MJS"]).read_text()
+        self.assertIn("import { createRequire } from 'node:module';", wrapper)
+        self.assertIn("createRequire(import.meta.url)", wrapper)
+        self.assertIn(env["PI_ACP_CJS"], wrapper)
+        self.assertIn("export default pkg;", wrapper)
+        # 幂等：已装好就不再下载（下载器被换成必炸的也仍成功）。
+        ns["_download"] = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该重下"))
+        self.assertEqual(ns["install_pi_acp_pkg"](), env["PI_ACP_MJS"])
+
+    def test_install_pi_acp_pkg_rejects_bad_sha(self):
+        bundle, _ = self._bundle()
+        env = self._work_env(bundle.as_uri(), "0" * 64)
+        ns = self.load_app_namespace(env)
+        with self.assertRaises(RuntimeError) as ctx:
+            ns["install_pi_acp_pkg"]()
+        self.assertIn("sha256", str(ctx.exception))
+        self.assertFalse(Path(env["PI_ACP_CJS"]).exists(), "校验失败不留半成品")
+        self.assertFalse(Path(env["PI_ACP_CJS"] + ".tmp").exists())
+        self.assertFalse(Path(env["PI_ACP_MJS"]).exists(), "bundle 未就绪就不生成包装器")
+
+    def test_ensure_curl_returns_existing_binary_without_apt(self):
+        ns = self.load_app_namespace(
+            {"BRIDGE_CURL_URL": "", "BRIDGE_CURL_SHA256": "", "BRIDGE_CURL_BIN": ""}
+        )
+        with mock.patch.object(ns["shutil"], "which", return_value="/usr/bin/curl") as which:
+            with mock.patch.object(ns["subprocess"], "run") as run:
+                self.assertEqual(ns["ensure_curl"](), "/usr/bin/curl")
+                self.assertEqual(which.call_args[0][0], "curl")
+                run.assert_not_called()
+
+    def test_ensure_curl_apt_then_python_fallback(self):
+        curl_bytes = b"#!/bin/sh\nexit 0\n"
+        curl_src = self.base / "curl-static"
+        curl_src.write_bytes(curl_bytes)
+        dest = self.base / "bin" / "curl"
+        dest.parent.mkdir()
+        ns = self.load_app_namespace(
+            {
+                "BRIDGE_CURL_URL": curl_src.as_uri(),
+                "BRIDGE_CURL_SHA256": hashlib.sha256(curl_bytes).hexdigest(),
+                "BRIDGE_CURL_BIN": str(dest),
+            }
+        )
+        # which 始终 None：模拟「没有 curl」，apt-get 不存在（FileNotFoundError）。
+        with mock.patch.object(ns["shutil"], "which", return_value=None):
+            with mock.patch.object(
+                ns["subprocess"], "run", side_effect=FileNotFoundError("no apt-get")
+            ) as run:
+                self.assertEqual(ns["ensure_curl"](), str(dest))
+                self.assertEqual(run.call_count, 1, "apt-get update 失败后立即走兜底")
+        self.assertEqual(dest.read_bytes(), curl_bytes)
+        self.assertTrue(os.access(dest, os.X_OK))
+
+    def test_ensure_curl_missing_is_recorded_not_fatal(self):
+        ns = self.load_app_namespace(
+            {"BRIDGE_CURL_URL": "", "BRIDGE_CURL_SHA256": "", "BRIDGE_CURL_BIN": ""}
+        )
+        with mock.patch.object(ns["shutil"], "which", return_value=None):
+            with mock.patch.object(
+                ns["subprocess"], "run", side_effect=FileNotFoundError("no apt-get")
+            ):
+                self.assertEqual(ns["ensure_curl"](), "")
+        ns["install_pi_acp_pkg"] = lambda: (_ for _ in ()).throw(RuntimeError("x"))
+        with mock.patch.object(ns["shutil"], "which", return_value=None):
+            with mock.patch.object(
+                ns["subprocess"], "run", side_effect=FileNotFoundError("no apt-get")
+            ):
+                self.assertEqual(ns["bootstrap_tooling"](), "")
+        self.assertEqual(ns["STATE"]["curl"], "missing")
+        self.assertTrue(ns["STATE"]["pi_acp"].startswith("failed:"))
+
+    def test_bootstrap_tooling_records_state_and_survives_asset_failure(self):
+        bundle, sha = self._bundle()
+        env = self._work_env(bundle.as_uri(), sha)
+        env.update({"BRIDGE_CURL_URL": "", "BRIDGE_CURL_SHA256": "", "BRIDGE_CURL_BIN": ""})
+        ns = self.load_app_namespace(env)
+        with mock.patch.object(
+            ns["shutil"], "which", return_value="/usr/bin/curl"
+        ):
+            self.assertEqual(ns["bootstrap_tooling"](), "/usr/bin/curl")
+        self.assertEqual(ns["STATE"]["curl"], "/usr/bin/curl")
+        self.assertEqual(ns["STATE"]["pi_acp"], "ok")
+        # 资产不可达时只记 failed，不抛（bridge 仍可启动）。
+        ns["install_pi_acp_pkg"] = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        with mock.patch.object(ns["shutil"], "which", return_value="/usr/bin/curl"):
+            self.assertEqual(ns["bootstrap_tooling"](), "/usr/bin/curl")
+        self.assertTrue(ns["STATE"]["pi_acp"].startswith("failed:"))
+        self.assertIn("curl", ns["status_doc"]())
+        self.assertIn("pi_acp", ns["status_doc"]())
 
 
 # —— 5. Sleeping 重建 ——

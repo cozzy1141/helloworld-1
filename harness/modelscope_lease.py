@@ -592,6 +592,17 @@ class LocalClaimIssuer:
 
 # —— 空间文件构建（**不含任何秘密**） ——
 
+#: 魔搭新一代执行端 bootstrap 资产：pi ACP 适配器是 **CJS bundle**（607679 字节）。
+#: 与 ``harness/artifacts-colab.json`` 的 ``pi-acp-pkg`` 条目同源同 sha256。
+PI_ACP_PKG_URL = (
+    "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/pi-acp-pkg.cjs"
+)
+PI_ACP_PKG_SHA256 = (
+    "c3834966465803081d543f184d1ed3aaf1fc11e6a767e29dda733a42f57f9602"
+)
+PI_ACP_PKG_CJS = "/work/pi-acp-pkg.cjs"
+PI_ACP_PKG_MJS = "/work/pi-acp-pkg.mjs"
+
 DOCKERFILE_TEMPLATE = """FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 \\
     BRIDGE_APP_PORT=@@APP_PORT@@
@@ -614,6 +625,7 @@ nonce 用完即从环境变量里删除；relay token 不写文件、不进 argv
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -629,6 +641,22 @@ BRIDGE_BIN = os.environ.get("BRIDGE_BIN") or "@@BRIDGE_BIN@@"
 RELAY_FALLBACK = "@@RELAY_FALLBACK@@"
 MAX_RESTARTS = 5
 
+# 新一代镜像 /work 是空的（只有 .cache）：这些资产**每次启动自愈**。
+PI_ACP_CJS = os.environ.get("PI_ACP_CJS") or "@@PI_ACP_CJS@@"
+PI_ACP_MJS = os.environ.get("PI_ACP_MJS") or "@@PI_ACP_MJS@@"
+PI_ACP_URL = os.environ.get("PI_ACP_URL") or "@@PI_ACP_URL@@"
+PI_ACP_SHA256 = (os.environ.get("PI_ACP_SHA256") or "@@PI_ACP_SHA256@@").lower()
+# pi-acp-pkg 是 CJS bundle，直接作 .mjs 跑会 ReferenceError: require is not defined。
+PI_ACP_MJS_SOURCE = """// 由 modelscope bootstrap 生成：pi-acp-pkg 是 CJS bundle，
+// 直接作 .mjs 运行会报 "require is not defined"，故用 createRequire 加载。
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const pkg = require('@@CJS@@');
+
+export default pkg;
+"""
+
 STATE = {
     "phase": "boot",
     "since": int(time.time()),
@@ -637,6 +665,8 @@ STATE = {
     "restarts": 0,
     "exit_code": None,
     "boot_at": int(time.time()),
+    "curl": "",
+    "pi_acp": "",
 }
 _LOCK = threading.Lock()
 _CFG = {}
@@ -677,6 +707,108 @@ def _sha256(path):
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _download(url, dest, want_sha, mode=0o644, timeout=60):
+    """流式下载到 dest 并校验 sha256；不符即删临时文件报错（不留半成品）。"""
+    if not url or not want_sha:
+        raise RuntimeError("缺 url/sha256")
+    tmp = dest + ".tmp"
+    with urllib.request.urlopen(url, timeout=timeout) as resp, open(tmp, "wb") as fh:
+        for chunk in iter(lambda: resp.read(1 << 20), b""):
+            fh.write(chunk)
+    if _sha256(tmp) != str(want_sha).lower():
+        os.unlink(tmp)
+        raise RuntimeError("sha256 不符：%s" % os.path.basename(dest))
+    os.chmod(tmp, mode)
+    os.replace(tmp, dest)
+    return dest
+
+
+def ensure_curl():
+    """确保 curl 可用 —— bridge 的 ``artifacts ensure`` 把它当必需工具（缺失 exit=4）。
+
+    选定策略：**apt-get 安装为主**（镜像为 Debian 系 python:3.12-slim，容器内是
+    root，且 curl 是发行版包）。仅当显式提供 BRIDGE_CURL_URL +
+    BRIDGE_CURL_SHA256 时，才用 python 直接下载静态 curl 二进制兜底（新一代镜像
+    可能没有 apt 或源不可达）。两条都失败返回空串：只记账、不阻塞 bridge 启动。
+    """
+    found = shutil.which("curl")
+    if found:
+        return found
+    try:
+        subprocess.run(
+            ["apt-get", "update", "-qq"],
+            check=False,
+            timeout=180,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["apt-get", "install", "-y", "--no-install-recommends", "curl"],
+            check=False,
+            timeout=180,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:  # noqa: BLE001 — 无 apt / 超时 → 走兜底
+        pass
+    found = shutil.which("curl")
+    if found:
+        return found
+    url = os.environ.get("BRIDGE_CURL_URL") or ""
+    want = (os.environ.get("BRIDGE_CURL_SHA256") or "").lower()
+    dest = os.environ.get("BRIDGE_CURL_BIN") or "/usr/local/bin/curl"
+    if url and want:
+        try:
+            _download(url, dest, want, mode=0o755)
+        except Exception:  # noqa: BLE001
+            return ""
+        found = shutil.which("curl") or dest
+    return found or ""
+
+
+def install_pi_acp_pkg():
+    """安装 pi ACP 适配器：CJS bundle → ``.cjs``（校验 sha256）+ ESM 包装器。
+
+    新一代 generation 的 /work 为空，pi 会话 Initialize 60s 超时成 NULL 空壳；
+    bundle 本身是 CJS，直接当 ``.mjs`` 跑报 ``require is not defined``。所以装两份：
+    ``/work/pi-acp-pkg.cjs``（原样，sha256 把关）+ ``/work/pi-acp-pkg.mjs``
+    （createRequire 包装器，指向 .cjs）。缺文件或 sha 不符就重下，包装器每次对齐。
+    """
+    ok = os.path.isfile(PI_ACP_CJS) and _sha256(PI_ACP_CJS) == PI_ACP_SHA256
+    if not ok:
+        _download(PI_ACP_URL, PI_ACP_CJS, PI_ACP_SHA256)
+    source = PI_ACP_MJS_SOURCE.replace("@@CJS@@", PI_ACP_CJS)
+    try:
+        with open(PI_ACP_MJS, "r", encoding="utf-8") as fh:
+            current = fh.read()
+    except OSError:
+        current = None
+    if current != source:
+        with open(PI_ACP_MJS, "w", encoding="utf-8") as fh:
+            fh.write(source)
+        os.chmod(PI_ACP_MJS, 0o644)
+    return PI_ACP_MJS
+
+
+def bootstrap_tooling():
+    """启动自检：curl（artifacts ensure 必需）+ pi-acp-pkg 双文件安装。
+
+    失败只记账到 /status，不打断 bridge 启动（保命优先）。
+    """
+    curl = ensure_curl()
+    _mark(curl=curl or "missing")
+    if not curl:
+        sys.stderr.write("[ms-app] bootstrap: curl 不可用（artifacts ensure 会 exit=4）\\n")
+    try:
+        install_pi_acp_pkg()
+    except Exception as exc:  # noqa: BLE001 — 资产失败不阻塞 bridge
+        _mark(pi_acp="failed:%s" % type(exc).__name__)
+        sys.stderr.write("[ms-app] bootstrap: pi-acp-pkg 安装失败 %s\\n" % type(exc).__name__)
+    else:
+        _mark(pi_acp="ok")
+    return curl
 
 
 def ensure_bridge(cfg):
@@ -730,6 +862,7 @@ def watchdog(cfg, proc):
 
 
 def boot():
+    bootstrap_tooling()
     url = os.environ.get("BRIDGE_CLAIM_URL") or ""
     nonce = os.environ.pop("BRIDGE_CLAIM_NONCE", "")
     backend = os.environ.get("BRIDGE_CLAIM_BACKEND") or BACKEND
@@ -844,6 +977,10 @@ class SpaceBuilder:
             ("@@SESSION_MAX_S@@", str(int(cfg.session_max_s))),
             ("@@BRIDGE_BIN@@", cfg.bridge_bin),
             ("@@RELAY_FALLBACK@@", cfg.relay_fallback),
+            ("@@PI_ACP_CJS@@", PI_ACP_PKG_CJS),
+            ("@@PI_ACP_MJS@@", PI_ACP_PKG_MJS),
+            ("@@PI_ACP_URL@@", PI_ACP_PKG_URL),
+            ("@@PI_ACP_SHA256@@", PI_ACP_PKG_SHA256),
         ):
             app = app.replace(key, value)
         (workdir / "app.py").write_text(app)
