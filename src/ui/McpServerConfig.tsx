@@ -38,6 +38,8 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
   useSyncExternalStore(subscribe, snapshot, snapshot);
 
   const configs = registry.getConfigs();
+  /** A4 R-b/R-b2: the store's last failed write, re-read on every render. */
+  const writeState = registry.getWriteState?.();
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [headerName, setHeaderName] = useState("");
@@ -243,6 +245,34 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
             {formError}
           </p>
         ) : null}
+        {/* A4 R-b/R-b2 (decision pack §3.2 option B): a write that did not land
+            is surfaced where the save button is, so "saved" and "dropped" never
+            look identical. STORAGE_WRITE_FAILED is retryable; SECRET_BLOCKED is
+            not (the same payload would be refused again), so no retry button is
+            rendered for it. */}
+        {writeState ? (
+          <div
+            data-testid="mcp-config-write-error"
+            data-code={writeState.code}
+            role="alert"
+            aria-live="assertive"
+            style={styles.writeError}
+          >
+            <span>{writeState.message}</span>
+            {writeState.code === "STORAGE_WRITE_FAILED" && registry.retryWriteConfig ? (
+              <button
+                type="button"
+                data-testid="mcp-config-write-retry"
+                style={styles.button}
+                onClick={() => {
+                  registry.retryWriteConfig?.();
+                }}
+              >
+                重试保存
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </form>
     </section>
   );
@@ -259,6 +289,19 @@ const styles = {
   code: { fontFamily: "ui-monospace, monospace", fontSize: 11, color: "#374151" } as const,
   connected: { fontSize: 11, color: "#15803d" } as const,
   failed: { fontSize: 11, color: "#b91c1c" } as const,
+  writeError: {
+    display: "flex",
+    flexWrap: "wrap" as const,
+    gap: 6,
+    alignItems: "center",
+    marginTop: 6,
+    padding: "6px 8px",
+    background: "#fef2f2",
+    border: "1px solid #fecaca",
+    borderRadius: 6,
+    color: "#b91c1c",
+    fontSize: 11,
+  } as const,
   idle: { fontSize: 11, color: "#6b7280" } as const,
   button: { font: "inherit", fontSize: 11, padding: "2px 6px", cursor: "pointer" } as const,
   danger: { font: "inherit", fontSize: 11, padding: "2px 6px", cursor: "pointer", color: "#b91c1c" } as const,

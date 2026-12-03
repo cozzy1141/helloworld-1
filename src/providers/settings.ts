@@ -126,6 +126,26 @@ export function persistedSettings(settings: AppSettings): PersistedAppSettings {
 }
 
 /**
+ * Visible outcome of the legacy-plaintext migration performed by
+ * `loadSettings`. Mirrors `SettingsSaveResult`'s code vocabulary so the caller
+ * renders the same "fail-open but loud" notice (A4 R-a).
+ */
+export interface SettingsMigrationResult {
+  ok: boolean;
+  code?: SettingsSaveCode;
+}
+
+/**
+ * Sink for the migration outcome. Deliberately an out-parameter instead of a
+ * field on the returned `AppSettings`: `loadSettings` keeps its exact return
+ * shape (existing callers and the A4 R-a lock-in case are untouched), while the
+ * caller that can show a notice gets the failure on the same call.
+ */
+export interface SettingsMigrationObserver {
+  onMigration?: (result: SettingsMigrationResult) => void;
+}
+
+/**
  * Read settings. The key comes from the session sink; a legacy plaintext
  * `apiKey` found in storage is migrated into the sink and scrubbed in place.
  * After a reload the sink is empty, so `apiKey` is `""` and the UI asks again.
@@ -133,6 +153,7 @@ export function persistedSettings(settings: AppSettings): PersistedAppSettings {
 export function loadSettings(
   storage: SettingsStorage | undefined = browserStorage(),
   secrets: SecretSink = defaultSecretSink(),
+  observer: SettingsMigrationObserver = {},
 ): AppSettings {
   const fallback = defaultSettings();
   let raw: string | null = null;
@@ -169,25 +190,24 @@ export function loadSettings(
       secrets.put(SETTINGS_CREDENTIAL_KEY, legacyApiKey);
       settings.apiKey = legacyApiKey;
     }
-    // Residual (A4 R-a, half-registered): this migration write can fail
-    // silently. `saveSettings` reports STORAGE_WRITE_FAILED through
-    // `SettingsSaveResult` (below), but this path has no return channel of its
-    // own, so a pre-contract plaintext payload stays on disk with no visible
-    // degradation while the turn happily continues on the in-memory value.
-    // Registered, not fixed: the migration is fail-open by design and the
-    // caller (`wave3-app` first render) has no notice surface. The asymmetry is
-    // the point — the sibling write path is already fixed and visible.
-    // Locked by `tests/oa_vault_write_contract.test.ts` → "A4 R-a: a failed
-    // legacy-migration rewrite stays invisible (known residual lock-in)"; that
-    // case is a known-residual lock-in, NOT a PASS. Making it green requires
-    // the code knife (a migration result on this return type), which is out of
-    // scope for the registration lane.
+    // A4 R-a: the migration write used to fail silently (the sibling
+    // `saveSettings` path already reports STORAGE_WRITE_FAILED). The return
+    // shape stays `AppSettings`, so the outcome goes to `observer.onMigration`:
+    // the turn still runs on the in-memory value (fail-open), but a caller with
+    // a notice surface can tell the operator the plaintext rewrite did not land.
     const scrubbed = JSON.stringify(persistedSettings(settings));
-    if (!payloadCarriesSecret(scrubbed, settings.apiKey)) {
+    if (payloadCarriesSecret(scrubbed, settings.apiKey)) {
+      observer.onMigration?.({ ok: false, code: "SECRET_BLOCKED" });
+    } else if (!storage) {
+      observer.onMigration?.({ ok: false, code: "STORAGE_UNAVAILABLE" });
+    } else {
       try {
-        storage?.setItem(SETTINGS_KEY, scrubbed);
+        storage.setItem(SETTINGS_KEY, scrubbed);
+        observer.onMigration?.({ ok: true });
       } catch {
-        // Private-mode storage failures must not break the turn.
+        // Private-mode storage failures must not break the turn — but they are
+        // now reported instead of swallowed.
+        observer.onMigration?.({ ok: false, code: "STORAGE_WRITE_FAILED" });
       }
     }
   }

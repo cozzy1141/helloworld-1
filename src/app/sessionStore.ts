@@ -33,6 +33,24 @@ export interface SessionStorageLike {
   setItem(key: string, value: string): void;
 }
 
+/** Where a mirror write was attempted when it failed (A4 R-d′). */
+export type SessionMirrorScope = "save" | "active-id" | "read-scrub";
+
+export interface SessionMirrorWriteState {
+  code: "STORAGE_WRITE_FAILED" | "STORAGE_UNAVAILABLE";
+  scope: SessionMirrorScope;
+  /** User-facing wording; generic, no session content, no key material. */
+  message: string;
+  at: number;
+}
+
+/**
+ * Shown when a session mirror write did not land. The in-memory/sidebar view is
+ * still correct for this page — what is at risk is the after-reload state.
+ */
+export const SESSION_MIRROR_WRITE_FAILED_MESSAGE =
+  "会话保存失败：浏览器本地存储不可写（配额已满或隐私模式）。当前页面仍可继续，但刷新后这些会话可能丢失。";
+
 export const SESSION_STORE_KEY = "oa.wave3.sessions.v1";
 /** Key holding the id of the session that must be reopened after a refresh. */
 export const ACTIVE_SESSION_KEY = "oa.wave3.active.v1";
@@ -114,6 +132,39 @@ export class SessionStore {
     return { ...record, jsonl: jsonl.text, title: title.text };
   }
 
+  /**
+   * Last failed mirror write, if any. `undefined` means the last write landed
+   * (success clears, so a recovered storage never leaves a stale alarm).
+   * This is the visibility channel R-d′ lacked; `history.save` already returns
+   * WRITE_FAILED, this closes the asymmetry for the synchronous mirror.
+   */
+  getWriteState(): SessionMirrorWriteState | undefined {
+    return this.lastMirrorFailure;
+  }
+
+  /**
+   * Re-attempt the mirror write of the current in-memory state (and the active
+   * id). Returns whether everything landed; used by the UI's retry action.
+   */
+  retryMirrorWrite(): boolean {
+    if (this.storage) {
+      try {
+        this.storage.setItem(SESSION_STORE_KEY, JSON.stringify(this.memory));
+        if (this.memoryActive) this.storage.setItem(ACTIVE_SESSION_KEY, this.memoryActive);
+        this.lastMirrorFailure = undefined;
+      } catch {
+        this.lastMirrorFailure = this.mirrorFailure("save");
+      }
+    }
+    return this.lastMirrorFailure === undefined;
+  }
+
+  private mirrorFailure(scope: SessionMirrorScope): SessionMirrorWriteState {
+    return { code: "STORAGE_WRITE_FAILED", scope, message: SESSION_MIRROR_WRITE_FAILED_MESSAGE, at: Date.now() };
+  }
+
+  private lastMirrorFailure: SessionMirrorWriteState | undefined;
+
   /** All records, newest first. Malformed storage is ignored, never trusted as content. */
   all(): StoredSession[] {
     let records = this.memory;
@@ -137,11 +188,11 @@ export class SessionStore {
       try {
         this.storage.setItem(SESSION_STORE_KEY, JSON.stringify(sanitized));
       } catch {
-        // Best-effort migration; the returned view is already clean.
-        // Residual (A4 R-d', unregistered): the compensating rewrite can fail
-        // with no signal, so "the plaintext was scrubbed" is true for the view
-        // and false for the disk. Same lock-in case as the mirror write below —
-        // see `tests/oa_vault_write_contract.test.ts` → "A4 R-d': ...".
+        // A4 R-d′: the compensating rewrite may fail, in which case "the
+        // plaintext was scrubbed" is true for the view and false for the disk.
+        // Recorded (not swallowed) so the UI can say the on-disk copy may still
+        // be stale; the returned view stays clean either way.
+        this.lastMirrorFailure = this.mirrorFailure("read-scrub");
       }
     }
     return sanitized.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_SESSIONS);
@@ -204,10 +255,9 @@ export class SessionStore {
       this.storage.setItem(ACTIVE_SESSION_KEY, id);
     } catch {
       // Blocked storage: the in-memory id still drives this page's restore.
-      // Residual (A4 R-d', unregistered): losing the active id is silent, so
-      // after a reload the operator lands on the default session with no hint
-      // that the pointer was dropped. Covered by the same lock-in case in
-      // `tests/oa_vault_write_contract.test.ts` → "A4 R-d': ...".
+      // A4 R-d′: losing the pointer is recorded, not swallowed — otherwise a
+      // reload lands on the default session with no hint that it was dropped.
+      this.lastMirrorFailure = this.mirrorFailure("active-id");
     }
   }
 
@@ -229,19 +279,17 @@ export class SessionStore {
     if (this.storage) {
       try {
         this.storage.setItem(SESSION_STORE_KEY, JSON.stringify(kept));
+        // Clear on success: a recovered storage must not keep showing the old
+        // "not saved" alarm (A4 R-d′).
+        this.lastMirrorFailure = undefined;
       } catch {
         // Storage may be full or blocked; in-memory state still works.
         //
-        // Residual (A4 R-d', unregistered): the mirror write is swallowed while
-        // the sidebar keeps showing the in-memory record, so "saved" and "not
-        // saved" look identical after a reload — the whole session disappears
-        // and nothing on screen ever said it might. `history.save` already
-        // returns WRITE_FAILED (`session-history.ts:313-315`); this path has no
-        // equivalent result type, so the two layers are asymmetric.
-        // Registered, not fixed. Locked by `tests/oa_vault_write_contract.test.ts`
-        // → "A4 R-d': a failed mirror write stays invisible (known residual
-        // lock-in)", which is a known-residual lock-in, NOT a PASS. Making it
-        // green needs a `lastWriteError()` channel on this class.
+        // A4 R-d′: the failure is now recorded and rendered — "saved" and "not
+        // saved" no longer look identical after a reload. `history.save`
+        // returns WRITE_FAILED (`session-history.ts:313`); this channel closes
+        // the asymmetry for the synchronous mirror.
+        this.lastMirrorFailure = this.mirrorFailure("save");
       }
     }
     return this.list();

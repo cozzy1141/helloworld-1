@@ -33,6 +33,33 @@ import {
   McpTimeoutError,
 } from "./client.ts";
 
+/**
+ * Why an MCP config write did not reach storage. Stable machine codes so the
+ * panel can render a specific, non-transient degradation notice instead of
+ * pretending the write succeeded (A4 R-b / R-b2, decision pack §3.2 option B).
+ */
+export type McpWriteCode = "STORAGE_WRITE_FAILED" | "SECRET_BLOCKED";
+
+export interface McpWriteState {
+  code: McpWriteCode;
+  /** User-facing wording; generic, never hints at the secret that was matched. */
+  message: string;
+  /** Epoch ms of the failure, for ordering/retry decisions. */
+  at: number;
+}
+
+/** Shown when the browser refused the write (quota full / private mode). */
+export const MCP_WRITE_FAILED_MESSAGE =
+  "保存失败：浏览器本地存储不可写（配额已满或隐私模式）。本次修改仅在当前会话内存中生效，刷新后会丢失。";
+
+/**
+ * Shown when the projected payload still carried a secret. Deliberately generic:
+ * it must not tell the operator that a value they typed was classified as a
+ * secret (that would leak the classifier's verdict into the UI).
+ */
+export const MCP_SECRET_BLOCKED_MESSAGE =
+  "保存失败：配置未通过本地存储安全检查，已取消写盘。本次修改仅在当前会话内存中生效，刷新后会丢失。";
+
 /** Minimal Storage subset so SSR/tests can inject an in-memory implementation. */
 export interface McpStorageLike {
   getItem(key: string): string | null;
@@ -206,6 +233,8 @@ export class McpServerConfigStore {
   private readonly secrets: SecretSink;
   private configs: McpServerConfig[];
   private readonly listeners = new Set<() => void>();
+  /** Last failed write; cleared by the next successful write (no stale alarm). */
+  private lastFailedWrite?: McpWriteState;
 
   constructor(
     storage: McpStorageLike = defaultMcpStorage(),
@@ -274,6 +303,26 @@ export class McpServerConfigStore {
     return out;
   }
 
+  /**
+   * Last failed write, if any. `undefined` means "the last write landed" — the
+   * clear-on-success rule is what keeps this from becoming a stale alarm. This
+   * is the visibility channel R-b/R-b2 lacked (A4 decision pack §3.2 option B).
+   */
+  getWriteState(): McpWriteState | undefined {
+    return this.lastFailedWrite;
+  }
+
+  /**
+   * Re-attempt the write of the current in-memory configs. Only meaningful for
+   * `STORAGE_WRITE_FAILED` (a `SECRET_BLOCKED` payload would fail again for the
+   * same reason, so the UI does not offer retry for that code). Returns whether
+   * the write landed this time.
+   */
+  retryWrite(): boolean {
+    this.persist(this.configs);
+    return this.lastFailedWrite === undefined;
+  }
+
   private persist(configs: McpServerConfig[] = this.configs): void {
     const payload = JSON.stringify(configs.map((config) => this.persistable(config)));
     const carries = configs.some(
@@ -282,26 +331,24 @@ export class McpServerConfigStore {
     if (carries) {
       // Defense in depth: never write a payload that still carries a secret.
       //
-      // Residual (A4 R-b2, unregistered): refusing the write is correct, but
-      // this branch also drops it *silently* — no code, no message, no listener
-      // payload, and `notify()` only replays the same configs. The operator sees
-      // the edit as saved while nothing reached storage. Locked by
-      // `tests/oa_mcp_persist_visibility.test.ts` → "A4 R-b2: a write refused
-      // for carrying a secret is dropped silently (known residual lock-in)".
+      // A4 R-b2: refusing is correct, but the refusal is now *visible* — the
+      // store records SECRET_BLOCKED (generic wording, never a hint about the
+      // matched value) so the panel can say "not saved" instead of rendering
+      // the edit as saved while nothing reached storage. Not retryable.
+      this.lastFailedWrite = { code: "SECRET_BLOCKED", message: MCP_SECRET_BLOCKED_MESSAGE, at: Date.now() };
       this.notify();
       return;
     }
     try {
       this.storage.setItem(this.key, payload);
+      // Success clears the error: otherwise a fixed write would leave a
+      // permanent fake alarm on screen.
+      this.lastFailedWrite = undefined;
     } catch {
-      // A full or blocked localStorage must not crash the panel.
-      //
-      // Residual (A4 R-b, half-registered): the write is swallowed and the panel
-      // still renders the edit as saved. `add/update/remove` return the config
-      // (or a boolean), not a result, so there is no channel to surface
-      // STORAGE_WRITE_FAILED the way `saveSettings` does. Registered, not fixed.
-      // Locked by `tests/oa_mcp_persist_visibility.test.ts` → "A4 R-b: ...",
-      // which is a known-residual lock-in, NOT a PASS.
+      // A full or blocked localStorage must not crash the panel — fail-open —
+      // but it is no longer silent (A4 R-b): the store records a machine code
+      // the UI renders as a persistent alert with a retry affordance.
+      this.lastFailedWrite = { code: "STORAGE_WRITE_FAILED", message: MCP_WRITE_FAILED_MESSAGE, at: Date.now() };
     }
     this.notify();
   }
@@ -432,6 +479,10 @@ export interface McpUiRegistryApi {
   addConfig(input: McpServerConfigInput): McpServerConfig;
   updateConfig(server: string, patch: Partial<McpServerConfigInput>): McpServerConfig;
   removeConfig(server: string, options?: { confirmed?: boolean }): boolean;
+  /** Last failed config write (A4 R-b / R-b2). Optional so fakes stay valid. */
+  getWriteState?(): McpWriteState | undefined;
+  /** Retry a failed write of the current configs; true when it landed. */
+  retryWriteConfig?(): boolean;
   testConnection(server: string): Promise<McpServerStatus>;
   uiTools(): UiMcpTool[];
   callTool(request: McpUiCallRequest): Promise<McpUiCallResult>;

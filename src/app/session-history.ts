@@ -113,6 +113,11 @@ export function createStorageBackend(storage: StorageLike): HistoryBackend {
       return storage.getItem(key);
     },
     async set(key, value) {
+      // A4 session-history.ts:116 review (no change needed): `setItem` is not
+      // wrapped here on purpose. The throw propagates to `save()`'s try at
+      // `:313`, which returns `{ stored: false, reason: "WRITE_FAILED" }` — a
+      // visible result the caller renders. Swallowing it here would be the
+      // silent-failure bug this lane exists to prevent.
       storage.setItem(key, value);
     },
     async delete(key) {
