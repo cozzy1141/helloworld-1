@@ -2121,7 +2121,11 @@ class RotationController:
           **不累加** bring-up 失败次数。L5R3 的 ``failures=8, delay=900s`` 就是
           两类失败混在一个计数器里造成的。
 
-        成功 READY（status=ACTIVE）立刻清零两套退避。``pick_account`` 会分别
+        成功 READY（status=ACTIVE）立刻清零 bring-up / 死亡两套退避；
+        **短命计数例外**：只有该租约实际存活 ≥ ``SHORT_LIVED_S``（900s）才
+        清零。ACTIVE 本身不构成存活证明——替换租约刚 READY 就被回收时，
+        若在这里无条件清零，主循环会永远停在 ``failures=1``，连续 3 次
+        短命也触发不了 ≥7200s 休整（COLAB-P0-1）。``pick_account`` 会分别
         检查 ``backoff_until`` / ``death_backoff_until``。
         """
         changed = False
@@ -2130,12 +2134,25 @@ class RotationController:
             if not slug:
                 continue
             if lease.status == rot.ACTIVE and lease.role in rot.SERVING_ROLES:
-                # 成功 READY：两类退避都清零。
+                # 成功 READY：bring-up 与死亡冷却清零。
                 if self._backoff.pop(slug, None) is not None:
                     changed = True
                 if self._death_backoff.pop(slug, None) is not None:
                     changed = True
-                if self._short_lived.pop(slug, None) is not None:
+                # P0-1：短命计数只在“活够 900s”时清零。年龄取 started
+                # （真正 READY 的时刻），缺失时回退 created；年龄未知/非有限
+                # 一律视为不满足存活门槛，宁可继续升级退避。
+                alive_s: float | None = None
+                if lease.started is not None:
+                    alive_s = now - float(lease.started)
+                elif lease.created:
+                    alive_s = now - float(lease.created)
+                if (
+                    alive_s is not None
+                    and math.isfinite(alive_s)
+                    and alive_s >= rot.SHORT_LIVED_S
+                    and self._short_lived.pop(slug, None) is not None
+                ):
                     changed = True
                 continue
             if lease.status not in (rot.FAILED, rot.LOST):
@@ -2236,7 +2253,8 @@ class RotationController:
             changed = True
         # 过期的死亡冷却顺手清掉，状态文件不膨胀。
         # 注意：_short_lived 的 until 已过不代表计数作废（它记的是“连续短命”）；
-        # 只有该账号成功 READY 或出现长寿命死亡时才清零。
+        # 只有该账号的租约存活 ≥ SHORT_LIVED_S 后仍 READY，或出现长寿命
+        # 死亡时才清零——ACTIVE 刚 READY 不算存活证明（COLAB-P0-1）。
         expired = [slug for slug, entry in self._death_backoff.items() if float(entry.get("until") or 0.0) <= now]
         for slug in expired:
             self._death_backoff.pop(slug, None)

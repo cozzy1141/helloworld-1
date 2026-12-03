@@ -1690,6 +1690,82 @@ class ChurnP0ControllerTest(ControllerTest):
             ctl._death_backoff["primary"]["until"] - (NOW + 10), rot.DEATH_BACKOFF_S
         )
 
+    def test_active_short_lived_does_not_reset_counter_trips_rest(self):
+        """P0-1 回归：ACTIVE 但存活 <900s 不得清零，3 连短命必须休整。
+
+        生产主循环是「替换租约 READY → 只看一眼 ACTIVE → 300s 后死亡」。
+        修复前 ACTIVE 无条件 pop，failures 永远回到 1，≥7200s 休整不触发。
+        """
+        ctl = self._controller(FakeLeaseManager())
+        delays = []
+        for i in range(3):
+            t = NOW + i * 1000
+            expected = i  # ACTIVE 观察前已有的连续短命次数：0/1/2
+            active = lease_row(
+                f"A{i}",
+                "primary",
+                "colab-a",
+                created=t - 350,
+                started=t - 350,
+            )
+            ctl._update_bringup_backoff(t, ctl._lease_views([active]))
+            self.assertEqual(
+                (ctl._short_lived.get("primary") or {}).get("failures", 0),
+                expected,
+                "ACTIVE 存活 <900s 不得清零短命计数",
+            )
+            dead = lease_row(
+                f"A{i}",
+                "primary",
+                "colab-a",
+                status=rot.LOST,
+                created=t - 350,
+                started=t - 350,
+                finished=t - 50,
+                death_confirmed=True,
+            )
+            ctl._update_bringup_backoff(t + 10, ctl._lease_views([dead]))
+            delays.append(ctl._short_lived["primary"]["until"] - (t + 10))
+
+        self.assertEqual(delays[0], 120.0)
+        self.assertEqual(delays[1], 600.0)
+        self.assertGreaterEqual(delays[2], 7200.0)
+        self.assertEqual(ctl._short_lived["primary"]["failures"], 3)
+        self.assertEqual(ctl._short_lived["primary"]["last_lease"], "A2")
+
+    def test_active_long_enough_clears_short_lived_counter(self):
+        """等价存活证明：ACTIVE 活满 900s 才算该账号能跑久，可以清零。"""
+        ctl = self._controller(FakeLeaseManager())
+        short = lease_row(
+            "S1", "primary", "colab-a", status=rot.LOST,
+            created=NOW - 300, started=NOW - 300, finished=NOW - 5,
+            death_confirmed=True,
+        )
+        ctl._update_bringup_backoff(NOW, ctl._lease_views([short]))
+        self.assertEqual(ctl._short_lived["primary"]["failures"], 1)
+
+        old = lease_row(
+            "A1", "primary", "colab-a",
+            created=NOW - 1200, started=NOW - 900,
+        )
+        ctl._update_bringup_backoff(NOW + 5, ctl._lease_views([old]))
+        self.assertNotIn("primary", ctl._short_lived)
+
+    def test_active_unknown_age_does_not_clear_short_lived_counter(self):
+        """ACTIVE 但年龄未知不构成存活证明，计数必须保留。"""
+        ctl = self._controller(FakeLeaseManager())
+        short = lease_row(
+            "S1", "primary", "colab-a", status=rot.LOST,
+            created=NOW - 300, started=NOW - 300, finished=NOW - 5,
+            death_confirmed=True,
+        )
+        ctl._update_bringup_backoff(NOW, ctl._lease_views([short]))
+        unknown = lease_row(
+            "A1", "primary", "colab-a", created=0, started=None,
+        )
+        ctl._update_bringup_backoff(NOW + 5, ctl._lease_views([unknown]))
+        self.assertEqual(ctl._short_lived["primary"]["failures"], 1)
+
     def test_execute_create_blocked_by_budget(self):
         write_config(
             self.config_path,
