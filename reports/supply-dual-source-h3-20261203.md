@@ -1,11 +1,12 @@
 # P3-H3 双源补货 + 短命熔断扩展 实施报告（2026-12-03）
 
-状态：**段0 进行中**（骨架已落，实现与测试待段1）
+状态：**段2验证进行中**（段1实现已在 `45036e7`；段2证据分块回填中）
 
 - 仓库：`stickland1101/colab-lab`
 - 分支：`feat/supply-dual-source-20261203`（**只推分支，不合 main，禁部署，禁本地打包**）
 - 基线：`origin/main` = `d56aa9e`（H1 参数层 + churn P0-1 已在 main）
-- Lane：`/work/colab-lab/lane-supply-2730`（`tree:0 --no-checkout` 稀疏克隆，sparse 取 `harness/ tests/ reports/`）
+- Lane：`/work/lane-h3`（持久工作目录；只操作目标分支，不合并 main）
+- 本回合环境：Python `3.13.18`、pytest `8.4.2`；以本回合同环境实测结果为准，历史报告中的测试计数不作为本回合证据。
 
 ## 1. Gate0（实测）
 
@@ -91,8 +92,19 @@
 段1 完成标志：定向全绿 + 全量失败集与基线 `diff=0`。段2 才做报告终稿与
 `H3-SUPPLY-DONE` 标记。
 
-## 5. 测试与证据（段1/段2 回填）
+## 5. 测试与证据（段2分块回填）
 
-（待回填：定向 pytest、全量失败集与基线 diff、push 记录）
+### 5.0 证据登记表
+
+| 证据块 | 状态 | 结果/产物 |
+| --- | --- | --- |
+| Gate0、分支头与报告骨架 | 已完成 | 待本回合提交哈希回填 |
+| 定向 `test_supply_policy.py` | 待执行 | 待回填 |
+| 分支与 `d56aa9e` 全量 pytest/JUnit/失败集 diff | 待执行 | 待回填 |
+| `cpu_runner` 两侧各 3 次 | 待执行 | 待回填 |
+| 影子零消费复核 | 待执行 | 待回填 |
+| 最终 `ls-remote` | 待执行 | 待回填 |
+
+本回合统一环境为 Python `3.13.18`、pytest `8.4.2`。全量对照使用 `/work` 下独立基线 worktree，JUnit XML 与日志保存于 `/work/lane-h3/artifacts/`；证据块完成后立即提交并推送目标分支。
 
 <!-- END-MARKER -->
