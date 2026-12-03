@@ -341,6 +341,82 @@ class HttpStudioApiTest(ControllerTestBase):
         self.assertEqual(ctx.exception.code, "InvalidAuthentication")
         self.assertNotIn(TOKEN_SENTINEL, str(ctx.exception))
 
+    # —— secret 409 → PUT 回落（CN 实测：空间重启时旧 secret 仍在） ——
+
+    def _dup_api(self, seen: list[dict], *, duplicate_code: str | None = "DuplicateEntity"):
+        """POST /secrets 一律 409，PUT /secrets 成功；记录每次请求。"""
+
+        def transport(method, url, headers, body):
+            payload = json.loads(body) if body else None
+            seen.append({"method": method, "url": url, "body": payload})
+            if not url.endswith("/secrets"):
+                return 200, json.dumps({"status": "Running"})
+            if method == "POST":
+                doc = {"message": "secret already exists"}
+                if duplicate_code is not None:
+                    doc["code"] = duplicate_code
+                return 409, json.dumps(doc)
+            if method == "PUT":
+                return 200, json.dumps({"success": True})
+            return 405, json.dumps({"message": "method not allowed"})
+
+        api = ml.HttpStudioApi(self.table.site("cn"), TOKEN_SENTINEL, transport=transport)
+        return api
+
+    def test_put_secret_409_duplicate_falls_back_to_put(self):
+        seen: list[dict] = []
+        api = self._dup_api(seen)
+        space = ml.SpaceRef("stickland", "bridge-ms-stickland")
+        api.put_secret(space, "BRIDGE_CLAIM_NONCE", NONCE_SENTINEL)
+        self.assertEqual([row["method"] for row in seen], ["POST", "PUT"])
+        self.assertEqual(seen[0]["url"], seen[1]["url"], "PUT 走同一路径更新同名 key")
+        self.assertTrue(seen[1]["url"].endswith("/studios/stickland/bridge-ms-stickland/secrets"))
+        self.assertEqual(seen[0]["body"], {"key": "BRIDGE_CLAIM_NONCE", "value": NONCE_SENTINEL})
+        self.assertEqual(seen[1]["body"], {"key": "BRIDGE_CLAIM_NONCE", "value": NONCE_SENTINEL})
+        for row in seen:
+            self.assertEqual(row["url"].split("/studios/")[0], "https://modelscope.cn/openapi/v1")
+
+    def test_put_secret_409_without_platform_code_also_falls_back(self):
+        """平台只回 HTTP 409（无 code）时，_request 回落成 http_409，也要走 PUT。"""
+        seen: list[dict] = []
+        api = self._dup_api(seen, duplicate_code=None)
+        api.put_secret(ml.SpaceRef("stickland", "bridge-ms-stickland"), "K", "v")
+        self.assertEqual([row["method"] for row in seen], ["POST", "PUT"])
+
+    def test_put_secret_non_409_error_still_raises(self):
+        seen: list[dict] = []
+
+        def transport(method, url, headers, body):
+            seen.append({"method": method, "url": url})
+            return 403, json.dumps({"code": "PermissionDenied", "message": "no"})
+
+        api = ml.HttpStudioApi(self.table.site("cn"), TOKEN_SENTINEL, transport=transport)
+        with self.assertRaises(ml.StudioApiError) as ctx:
+            api.put_secret(ml.SpaceRef("stickland", "x"), "K", "v")
+        self.assertEqual(ctx.exception.code, "PermissionDenied")
+        self.assertEqual([row["method"] for row in seen], ["POST"], "非 409 不重试、不改写")
+
+    def test_put_secret_success_does_not_send_put(self):
+        seen: list[dict] = []
+
+        def transport(method, url, headers, body):
+            seen.append({"method": method, "url": url})
+            return 200, json.dumps({"success": True})
+
+        api = ml.HttpStudioApi(self.table.site("cn"), TOKEN_SENTINEL, transport=transport)
+        api.put_secret(ml.SpaceRef("stickland", "x"), "K", "v")
+        self.assertEqual([row["method"] for row in seen], ["POST"])
+
+    def test_duplicate_entity_classifier(self):
+        self.assertTrue(ml._is_duplicate_entity(ml.StudioApiError("DuplicateEntity", "")))
+        self.assertTrue(ml._is_duplicate_entity(ml.StudioApiError("http_409", "")))
+        self.assertTrue(
+            ml._is_duplicate_entity(ml.StudioApiError("ServerError", "HTTP 409 DuplicateEntity"))
+        )
+        self.assertTrue(ml._is_duplicate_entity(ml.StudioApiError("X", "secret already exists")))
+        self.assertFalse(ml._is_duplicate_entity(ml.StudioApiError("InvalidAuthentication", "")))
+        self.assertFalse(ml._is_duplicate_entity(ml.StudioApiError("http_500", "HTTP 500")))
+
     def test_parse_status_envelope_and_runtime(self):
         info = ml.parse_studio_info({"data": {"status": "Sleeping", "app_port": 7860}})
         self.assertEqual(info.status, "sleeping")

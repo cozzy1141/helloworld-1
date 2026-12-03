@@ -861,6 +861,23 @@ class StudioApiError(RuntimeError):
         self.code = code
 
 
+def _is_duplicate_entity(exc: StudioApiError) -> bool:
+    """平台「实体已存在」错误判定（409 / DuplicateEntity）。
+
+    平台响应有/无 ``error`` 信封并存：``code`` 可能是 ``DuplicateEntity``，也可能
+    只有 HTTP 码（``_request`` 回落成 ``http_409``）。两路都认。
+    """
+    code = str(getattr(exc, "code", "") or "").strip().lower()
+    text = str(exc).lower()
+    if code in ("http_409", "409", "conflict", "duplicateentity", "duplicate_entity"):
+        return True
+    if "duplicate" in code or "alreadyexists" in code:
+        return True
+    if "duplicate" in text and "entity" in text:
+        return True
+    return "already exists" in text
+
+
 @dataclass
 class StudioInfo:
     status: str = "unknown"
@@ -996,9 +1013,23 @@ class HttpStudioApi:
         return parse_studio_info(self._request("GET", f"studios/{space.owner}/{space.repo}"))
 
     def put_secret(self, space: SpaceRef, key: str, value: str) -> None:
-        self._request(
-            "POST", f"studios/{space.owner}/{space.repo}/secrets", {"key": key, "value": value}
-        )
+        """写 secret：先 POST 创建，已存在（409 DuplicateEntity）回落 PUT 更新。
+
+        平台语义：空间重启 / 重建时旧 secret 仍在，POST 会回
+        ``409 DuplicateEntity``，旧实现直接 start_failed（CN 实测两次）。
+        ``PUT`` 同路径 ``{key,value}`` 是幂等更新（监督实测 3 个 key 全部成功）。
+        非 409 错误（401 / QuotaLimit / 5xx …）照旧上抛，不做静默降级。
+        """
+        url = f"studios/{space.owner}/{space.repo}/secrets"
+        body = {"key": key, "value": value}
+        try:
+            self._request("POST", url, body)
+            return
+        except StudioApiError as exc:
+            if not _is_duplicate_entity(exc):
+                raise
+            _log(f"secret_exists_use_put key={key} space={space.name}")
+        self._request("PUT", url, body)
 
     def put_variable(self, space: SpaceRef, key: str, value: str) -> None:
         self._request(
