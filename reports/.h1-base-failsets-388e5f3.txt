@@ -1,0 +1,7 @@
+FAILED tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+FAILED tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+FAILED tests/test_env_report.py::CollectHostTest::test_keys_present
+FAILED tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+# H1 merge — baseline full-suite evidence (388e5f3)
+cmd: PYTHONPATH=<mcp1-overlay>:/work/deps python3 -m pytest tests -q -p no:cacheprovider --junitxml=...
+result: 4 failed, 1056 passed, 31 subtests passed in 179.91s
