@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -25,6 +26,29 @@ var SkipDirs = map[string]struct{}{
 	".wrangler": {}, ".dev.vars": {}, ".secrets": {},
 	// 本仓库的控制面本地状态/恢复归档：推到执行端既无用又可能含历史 transcript。
 	".recover": {}, "probe-tmp": {}, ".tools": {}, ".offload-test": {}, ".lease-port": {},
+}
+
+// SkipNamePatterns 是按文件名模式跳过的条目（目录与文件都适用）。
+// systemd-private-* 是 systemd 的 0700 私有目录：对非 root 不可读，
+// 对工作区同步毫无意义；2026-12-03 事故就是 walk /tmp 时被它们打断。
+var SkipNamePatterns = []string{"systemd-private-*"}
+
+// SkipPattern 判断名字是否命中 SkipNamePatterns。
+func SkipPattern(name string) bool {
+	for _, pat := range SkipNamePatterns {
+		if ok, _ := path.Match(pat, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldSkipName 汇总固定排除名与模式排除名，供打包、清单、大小估算共用。
+func ShouldSkipName(name string) bool {
+	if _, ok := SkipDirs[name]; ok {
+		return true
+	}
+	return SkipPattern(name)
 }
 
 // maxExtractFileBytes 是单个解包文件的硬上限。tar 头里的 Size 是攻击者可控的，
@@ -91,6 +115,19 @@ func (o Options) open(p string) (*os.File, error) {
 	return os.Open(p)
 }
 
+// skip 记录一个被跳过的条目：计数 + 可选逐条日志。打包/清单永远继续。
+func (o Options) skip(kind, p string, err error) {
+	o.SkipStats.add(kind)
+	if o.Logf == nil {
+		return
+	}
+	if err != nil {
+		o.Logf("archive: skip %s (%s): %v", p, kind, err)
+		return
+	}
+	o.Logf("archive: skip %s (%s)", p, kind)
+}
+
 // TarGz 把 dir 打包写入 w。
 func TarGz(w io.Writer, dir string, opt Options) error {
 	gz := gzip.NewWriter(w)
@@ -130,6 +167,9 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 	gi := LoadGitignore(dir)
 	return filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
+			// 2026-12-03：/tmp/systemd-private-* 的 0700 目录会让 Walk
+			// 在这里拿到 EACCES。跳过这一条并继续，绝不 abort 整个 push。
+			opt.skip("unreadable", p, err)
 			return nil
 		}
 		rel, err := filepath.Rel(dir, p)
@@ -137,6 +177,13 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 			return nil
 		}
 		if _, skip := SkipDirs[info.Name()]; skip {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if SkipPattern(info.Name()) {
+			opt.skip("pattern", p, nil)
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -152,6 +199,7 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 		}
 		// 软链/设备一律不打包：可能指向宿主敏感路径。
 		if info.Mode()&os.ModeSymlink != 0 {
+			opt.skip("nonregular", p, nil)
 			return nil
 		}
 		if info.IsDir() {
@@ -163,6 +211,7 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 			})
 		}
 		if !info.Mode().IsRegular() {
+			opt.skip("nonregular", p, nil)
 			return nil
 		}
 		if opt.MaxFileSize > 0 && info.Size() > opt.MaxFileSize {
@@ -170,9 +219,9 @@ func walk(tw *tar.Writer, dir string, opt Options) error {
 		}
 		f, err := opt.open(p)
 		if err != nil {
-			if ue := unreadablePerm(p, err); ue != nil {
-				return ue
-			}
+			// 打不开的文件（EACCES/EPERM/EIO…）只跳过这一条并计数；
+			// 旧实现把权限错误升级成 UnreadableFileError，直接 abort 整个 push。
+			opt.skip("unreadable", p, err)
 			return nil
 		}
 		// 不 defer：一次同步可能有上万个文件，defer 会把 fd 攒到 Walk 结束。
