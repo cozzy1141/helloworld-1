@@ -744,6 +744,26 @@ class KaggleLeaseController:
         nonce_env = self.channel.push_env(nonce, self.cfg.claim_url, self.cfg.claim_backend) if nonce else {}
         return _push_env(account, nonce_env, self.cfg)
 
+    def _delete_nonce_dataset(self, rec: dict[str, Any], now: float) -> bool:
+        ref = str(rec.get("nonce_dataset") or "")
+        if not ref:
+            return True
+        account = self._account(rec.get("account") or "") or KaggleAccount(
+            slug=rec.get("account") or ""
+        )
+        try:
+            self.api.datasets_delete(ref, self._env(account))
+        except Exception as exc:  # noqa: BLE001 — cleanup failure is recorded, never swallowed
+            rec["last_error"] = _redact(f"dataset_delete_failed:{type(exc).__name__}")
+            rec["updated"] = now
+            self._last_error = rec["last_error"]
+            self.store.upsert(rec)
+            _log(f"dataset_delete_failed id={rec.get('id')} err={type(exc).__name__}")
+            return False
+        rec["nonce_dataset_deleted_at"] = int(now)
+        rec["nonce_dataset"] = ""
+        return True
+
     def _account(self, slug: str) -> KaggleAccount | None:
         return account_by_slug(self.accounts, slug)
 
@@ -799,6 +819,17 @@ class KaggleLeaseController:
                 shutil.rmtree(spec.workdir, ignore_errors=True)
         except Exception as exc:  # noqa: BLE001 — push 失败不拖垮整个 tick
             self._last_error = _redact(f"push_failed:{type(exc).__name__}", nonce)
+            if nonce_dataset is not None:
+                try:
+                    self.api.datasets_delete(nonce_dataset.ref, self._env(account))
+                except Exception as cleanup_exc:  # noqa: BLE001 — preserve create/push failure
+                    self._last_error = _redact(
+                        f"push_failed:{type(exc).__name__};dataset_delete_failed:{type(cleanup_exc).__name__}",
+                        nonce,
+                    )
+                    _log(
+                        f"dataset_delete_failed account={account.slug} err={type(cleanup_exc).__name__}"
+                    )
             _log(f"push_failed account={account.slug} err={type(exc).__name__}")
             return None
         finally:
@@ -854,6 +885,7 @@ class KaggleLeaseController:
             self.api.delete(rec["ref"], self._env(account))
         except Exception as exc:  # noqa: BLE001 — 删不掉也按终态记账
             rec["last_error"] = _redact(f"delete_failed:{type(exc).__name__}")
+        self._delete_nonce_dataset(rec, now)
         self.store.upsert(rec)
         _log(f"retired id={rec['id']} reason={reason} lost={lost}")
 
@@ -906,6 +938,7 @@ class KaggleLeaseController:
             rec["started"] = now
             rec["expires_at"] = int(now + self.cfg.session_max_s)
             rec["drain_at"] = int(now + self.cfg.drain_at_s)
+            self._delete_nonce_dataset(rec, now)
             _log(f"active id={rec['id']}")
 
         # 4) 12h 硬上限 → 退休（无论会话是否归零）
