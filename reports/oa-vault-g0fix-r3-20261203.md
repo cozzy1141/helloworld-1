@@ -97,21 +97,55 @@ const SECRET_SOURCE: SecretSource = "env" as SecretSource;
 - 仅推 `refs/heads/oa-vault-entryfix-20261203`，普通 push（非 force）。
 - 推后 `git ls-remote` 复核：分支头 == 本地 HEAD；`main` 仍 `a4350826`（未漂移）。
 
-## 6. 未完成段（段2）
+## 6. 段2 真机抽验（agent-browser，租约内装，独立成段）
 
-- 真机抽验（agent-browser 在租约内装、`skills get core` + `dogfood` 后 dogfood）：
-  **未完成**
-- 回滚等价的真机面（env 构建 8952 对照）：**未完成**
+装置：租约内 `npm i -g agent-browser`（0.45.0）+ `agent-browser install --with-deps`
+（Chrome `158.0.8127.107`，含 `libatk` 等运行库，首次 `shop` 报 `exit 127` 即此因，装后自愈）。
+按纪律先 `agent-browser skills get core`（272 行）再 `skills get dogfood`（224 行），之后才驱动。
 
-## 7. 边界与登记
+被测：**本分支真实构建产物**（非 harness、非模块注入）。两个预览根由租约本地静态服
+（附桩 `/api/*` → 200/204，使网络面可判定）提供，预览 `index.html` 与端口均为构建辅助件，**未入库**：
+
+| 端口 | 产物 | 入口 source |
+|---|---|---|
+| 8951 | `public/assets/wave3-app-BZUnn3qe.js` | 默认（vault） |
+| 8952 | `/tmp/oa-r3-envbuild/assets/wave3-app-4ttXsTbM.js` | `OA_SECRET_SOURCE=env` 回滚构建 |
+
+| # | 相 | 操作 | 实测 | 判定 |
+|---|---|---|---|---|
+| A | 默认启动 | 8951 干净 profile 加载 | `boot` 已移除、`#app` 挂载 1 子节点；`data-vault-status=locked`、`data-phase=locked`（vault 接线生效；修复前同树为 `unavailable`）；console **0**、pageerror **0**、network 全 2xx（Document/Script/CSS/favicon 200，`/api/logs/ingest` 204×2） | PASS |
+| B | 运行时注入 | 在 **env 构建** 上 init-script 设 `window.__OA_SECRET_SOURCE__="vault"` | `vaultStatus=locked`、`phase=locked` → 运行槽确实被入口读取且**优先于**构建期 env；console/errors 0 | PASS |
+| C | 回滚等价（产物级） | 8952 env 构建，无注入 | `vaultStatus=unavailable`、面板文案「本部署未启用 vault 源……凭据路径保持 env 默认（未降级、未静默改写）」、`phase=empty`（明文 KV 路径）→ **与修复前 env 接线逐面一致**；console/errors 0、network 全 2xx | PASS |
+| D | 非法值 fail-closed（消融） | init-script 设 `__OA_SECRET_SOURCE__="plaintext"` | `#app` 子节点 **0**（未挂载任何明文路径）、`vault` 面板不存在、pageerror `CredentialResolutionError: credential resolution failed: INVALID_SECRET_SOURCE` → **不回退 env** | PASS（预期报错=安全行为） |
+| E | 真任务（线上产物内） | 8951 上展开「vault 解锁」→ 填合成口令 → 提交（走真 IDB + 真 KDF/AES-GCM） | 仍 `locked`；`error=无法校验口令：vault 内没有可用于校验的条目（fail-closed，未解锁）`；输入框已清空（len 0）；`passphraseLeakInDom=false`；`localStorage=[]`、`sessionStorage=[]`；console 0 / errors 0 / network 全 2xx | PASS |
+
+截图（sha256[0:12]）：`g0-a-vault-default-locked.png` 7148a84961cf、`g0-b-window-inject-vault.png` 8cef5293e174、
+`g0-c-rollback-env-unavailable.png` f081342c3a0a、`g0-d-real-task-failclosed.png` d5896e7796c2。
+
+另：PLAN 已删入口仍不存在（`邀请 / 专家中心 / 连接器 / 资料库` 在 DOM 文本中均为 `false`）。
+证据：`g3-browser.txt`、`g3-real-task.txt`。
+
+> 真机口径说明：本刀验的是**入口源选择**，不是 vault 加解密能力（后者已由 `oa-vault-deploy-switch` 六相覆盖）。
+> 干净 profile 的 vault 为空，正确结果就是 `NO_VERIFIER` fail-closed；本相重点在「确实走进 vault 路径」
+> 与「不走明文兜底」，而非解锁成功。
+
+## 7. 段2 自证 push
+
+- 仅推 `refs/heads/oa-vault-entryfix-20261203`，普通 push（非 force）。
+- 推后 `git ls-remote` 复核：分支头 == 本地 HEAD；`main` 仍 `a4350826`（未漂移）。
+
+## 8. 边界与登记
 
 1. **入口常量面收敛**：`SECRET_SOURCE` 仍是**模块级只读常量**（读一次、不随页面变化重解析）；
    运行时改 `window.__OA_SECRET_SOURCE__` 需刷新生效——与“部署切换”语义一致，本刀不引入热切换。
+   入口在非法值下**整体不挂载**（相 D）：这是 fail-closed 的刻意选择（宁可空白也不静默走明文），
+   运维侧应保证注入值只取 `env` / `vault` / 未设。
 2. **UI 文案滞后（登记，不改）**：`src/ui/SnapshotStoragePanel.tsx:102` 仍写
    `密钥来源 OA_SECRET_SOURCE=env（默认，本面板不改变）`，默认切 vault 后该句已不准确；
    该串被 `tests/oa_s3_vault_panel.test.tsx:138/317` 钉住，属 S3 面板拷贝面，留给面板刀单改（本刀不动，避免与写者 lane 抢面）。
 3. **`index.html` 未切**：线上引用仍 `wave3-app-Hnct_aZD.js`；新 entry `wave3-app-BZUnn3qe.js` 已入库待审批切换。
 4. **密钥纪律**：真机仅用合成口令 `oa-g0fix-synthetic-passphrase`（非真实密钥），未落盘到仓库/日志；
-   `localStorage`/`sessionStorage` 空、DOM 无口令泄漏（段2 真机证据）。
+   `localStorage`/`sessionStorage` 空、DOM 无口令泄漏（相 E）。
+5. **`main` 未写**：全程 branch-only；若 `main` 在 1958 合入刀期间前进，本分支按既有惯例 rebase 后登记（本刀结束时 `main` 仍 `a4350826`）。
 
-OA-VAULT-G0FIX-PARTIAL
+OA-VAULT-G0FIX-DONE

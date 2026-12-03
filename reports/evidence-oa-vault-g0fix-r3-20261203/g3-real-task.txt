@@ -1,0 +1,11 @@
+## real task on the shipped bundle: unlock the vault with a synthetic passphrase (empty vault)
+before: "locked"
+✓ Done
+✓ Done
+✓ Done
+after: "{\"vaultStatus\":\"locked\",\"statusText\":\"vault: 已锁定\",\"error\":\"无法校验口令：vault 内没有可用于校验的条目（fail-closed，未解锁）\",\"notice\":\"口令只在本页内存中，刷新或关闭即丢失，丢失不可恢复。\",\"inputValueLen\":0,\"passphraseLeakInDom\":false,\"localStorageKeys\":[],\"sessionStorageKeys\":[]}"
+console:
+errors:
+non-2xx:
+(empty = all 2xx)
+✓ Screenshot saved to /home/collin/oa-r3-13371/reports/evidence-oa-vault-g0fix-r3-20261203/g0-d-real-task-failclosed.png
