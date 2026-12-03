@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""Kaggle 租约控制器：全离线 mock 测试（不触网、不读任何 staging token）。
+
+覆盖：push/status 状态机、12h/11h 排空、starts≤10/天（跨日/跨重启）、
+死亡判定与接班、租约文件与 colab schema 对齐、claim 签发参数、
+nonce 明文不泄漏（kernel 代码 / metadata / dataset / 日志 / 状态 / 租约文件）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "harness"))
+
+import kaggle_lease as kl  # noqa: E402
+
+NONCE = "nonce-plaintext-abc123-DO-NOT-LEAK"
+FAKE_KEY = "fake-kaggle-key-not-real"
+T0 = 1_800_000_000.0
+
+
+class FakeApi:
+    """记录调用，不执行任何真实 Kaggle 命令。"""
+
+    def __init__(self) -> None:
+        self.pushed: list[tuple[kl.KernelSpec, dict[str, str]]] = []
+        self.deleted: list[str] = []
+        self.statuses: dict[str, str] = {}
+        self.push_error: Exception | None = None
+        self.status_error: Exception | None = None
+
+    def push(self, spec: kl.KernelSpec, env: dict[str, str]) -> None:
+        if self.push_error is not None:
+            raise self.push_error
+        self.pushed.append((spec, dict(env)))
+        self.statuses.setdefault(spec.ref, "queued")
+
+    def status(self, ref: str, env: dict[str, str]) -> str:
+        if self.status_error is not None:
+            raise self.status_error
+        return self.statuses.get(ref, "unknown")
+
+    def delete(self, ref: str, env: dict[str, str]) -> None:
+        self.deleted.append(ref)
+
+    def list_kernels(self, owner: str, env: dict[str, str]) -> str:
+        return "ref,status\n"
+
+
+class FakeIssuer:
+    def __init__(self, nonce: str = NONCE) -> None:
+        self.nonce = nonce
+        self.calls: list[tuple[str, int]] = []
+
+    def issue(self, backend: str = "kaggle", ttl: int = 600) -> str:
+        self.calls.append((backend, ttl))
+        return self.nonce
+
+
+def make_account(tmp: Path, slug: str = "balsercamps", **kw) -> kl.KaggleAccount:
+    token = tmp / f"token-{slug}"
+    token.write_text(f"{slug}:{FAKE_KEY}\n")
+    token.chmod(0o600)
+    data = {
+        "slug": slug,
+        "username": slug,
+        "token_file": str(token),
+        "enabled": True,
+        "max_starts_per_day": 10,
+        "max_concurrent": 1,
+    }
+    data.update(kw)
+    return kl.KaggleAccount(**data)
+
+
+def make_ctrl(
+    tmp: Path,
+    accounts: list[kl.KaggleAccount] | None = None,
+    *,
+    channel: str = "env",
+    session_count=None,
+    clock=None,
+    max_starts: int = 10,
+):
+    accounts = (
+        accounts
+        if accounts is not None
+        else [make_account(tmp, max_starts_per_day=max_starts)]
+    )
+    cfg = kl.KaggleLeaseConfig(
+        state_file=str(tmp / "kaggle-lease.json"),
+        claim_url="http://127.0.0.1:8790/v1/executor/claim",
+        claim_backend="kaggle",
+        claim_ttl_s=600,
+        nonce_channel=channel,
+        session_max_s=12 * 3600,
+        drain_at_s=11 * 3600,
+        drain_grace_s=300,
+        register_timeout_s=1800,
+        max_starts_per_day=max_starts,
+        bootstrap_path=str(ROOT / "kaggle" / "bootstrap.py"),
+    )
+    api = FakeApi()
+    issuer = FakeIssuer()
+    ctrl = kl.KaggleLeaseController(
+        cfg,
+        accounts,
+        api=api,
+        store=kl.LeaseStore(tmp / "state.json"),
+        budget=kl.StartBudget(tmp / "budget.json", max_starts),
+        claimer=issuer,
+        channel=kl.KernelNonceChannel(channel),
+        builder=kl.KernelBuilder(cfg.bootstrap_path, root=tmp / "kernels"),
+        session_count=session_count,
+        now=clock or (lambda: T0),
+    )
+    return ctrl, api, issuer
+
+
+def active_lease(ctrl, started: float = T0) -> dict:
+    rec = ctrl._start_lease(ctrl.accounts[0], started)
+    assert rec is not None
+    rec["status"] = kl.LEASE_ACTIVE
+    rec["started"] = started
+    rec["expires_at"] = int(started + ctrl.cfg.session_max_s)
+    rec["drain_at"] = int(started + ctrl.cfg.drain_at_s)
+    ctrl.store.upsert(rec)
+    ctrl.api.statuses[rec["ref"]] = "running"
+    return rec
+
+
+# ── 配置 ─────────────────────────────────────────────────────────────────
+
+
+def test_accounts_file_keeps_balsercamps_only_enabled():
+    accounts = kl.load_accounts(ROOT / "harness" / "kaggle-accounts.json")
+    by_slug = {a.slug: a for a in accounts}
+    assert by_slug["balsercamps"].enabled is True
+    assert by_slug["cozzy1146"].enabled is False
+    assert by_slug["balsercamps"].max_starts_per_day == 10
+    # 配置里只有路径，没有 token 值。
+    text = (ROOT / "harness" / "kaggle-accounts.json").read_text()
+    assert FAKE_KEY not in text
+    assert ":\"\"" not in text
+
+
+def test_disabled_account_is_not_used(tmp_path):
+    acct = make_account(tmp_path, "cozzy1146", enabled=False)
+    ctrl, api, issuer = make_ctrl(tmp_path, [acct])
+    ctrl.reconcile(now=T0)
+    assert api.pushed == []
+    assert issuer.calls == []
+    assert ctrl.store.all() == []
+
+
+def test_backend_and_kernel_slug_naming():
+    assert kl.backend_name("balsercamps") == "kaggle-balsercamps"
+    assert kl.backend_name("balsercamps", 1) == "kaggle-balsercamps-2"
+    slug = kl.kernel_slug("balsercamps", 0, T0)
+    assert slug.startswith("bridge-kaggle-balsercamps-1-")
+    assert len(slug) < 60
+
+
+def test_parse_kernel_status():
+    assert kl.parse_kernel_status('Kernel has status "queued"') == "queued"
+    assert kl.parse_kernel_status('Kernel has status "running"') == "running"
+    assert kl.parse_kernel_status('Kernel has status "complete"') == "complete"
+    assert kl.parse_kernel_status("ERROR: not found") == "error"
+    assert kl.parse_kernel_status("cancelled by user") == "canceled"
+    assert kl.parse_kernel_status("") == "unknown"
+
+# ── push / status 状态机 ──────────────────────────────────────────────────
+
+
+def test_start_publishes_colab_schema(tmp_path):
+    ctrl, api, issuer = make_ctrl(tmp_path)
+    summary = ctrl.reconcile(now=T0)
+
+    assert len(api.pushed) == 1
+    assert summary["started"] == 1
+    assert issuer.calls == [("kaggle", 600)]
+    leases = ctrl.store.all()
+    assert len(leases) == 1
+    rec = leases[0]
+    assert rec["status"] == kl.LEASE_STARTING
+    assert rec["backend"] == "kaggle-balsercamps"
+    assert rec["account"] == "balsercamps"
+    assert rec["role"] == "active"
+    assert rec["accelerator"] == "CPU"
+    assert rec["expires_at"] == int(T0 + 12 * 3600)
+    assert rec["drain_at"] == int(T0 + 11 * 3600)
+
+    doc = json.loads((tmp_path / "kaggle-lease.json").read_text())
+    assert doc["version"] == 1 and doc["updated"] == int(T0)
+    row = doc["leases"][0]
+    for key in (
+        "backend", "account", "kind", "id", "status", "degraded", "role",
+        "draining", "draining_since", "accelerator", "endpoint",
+        "expires_at", "started", "updated",
+    ):
+        assert key in row, key
+    assert row["kind"] == "kaggle"
+    assert row["draining"] is False
+    assert row["endpoint"] == ""
+    assert stat.S_IMODE(os.stat(tmp_path / "kaggle-lease.json").st_mode) == 0o600
+
+
+def test_queued_to_running_becomes_active(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    rec = ctrl.store.all()[0]
+    assert rec["status"] == kl.LEASE_STARTING
+    assert rec["last_status"] == "queued"
+
+    api.statuses[rec["ref"]] = "running"
+    ctrl.reconcile(now=T0 + 120)
+    rec = ctrl.store.all()[0]
+    assert rec["status"] == kl.LEASE_ACTIVE
+    assert rec["last_status"] == "running"
+    assert rec["started"] == int(T0 + 120)
+    assert rec["expires_at"] == int(T0 + 120 + 12 * 3600)
+
+
+def test_running_loop_does_not_duplicate(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    rec = ctrl.store.all()[0]
+    api.statuses[rec["ref"]] = "running"
+    for i in range(5):
+        ctrl.reconcile(now=T0 + 60 * (i + 1))
+    assert len(ctrl.store.all()) == 1
+    assert len(api.pushed) == 1
+
+
+def test_poll_error_degrades_then_recovers(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    rec = active_lease(ctrl)
+    api.status_error = RuntimeError("boom")
+    ctrl.reconcile(now=T0 + 60)
+    rec = ctrl.store.get(rec["id"])
+    assert rec["degraded"] is False
+    assert rec["probe_failures"] == 1
+    ctrl.reconcile(now=T0 + 120)
+    rec = ctrl.store.get(rec["id"])
+    assert rec["degraded"] is True
+
+    api.status_error = None
+    ctrl.reconcile(now=T0 + 180)
+    rec = ctrl.store.get(rec["id"])
+    assert rec["degraded"] is False
+    assert rec["probe_failures"] == 0
+    assert rec["status"] == kl.LEASE_ACTIVE
+
+
+# ── 12h 上限 / 11h 排空 ──────────────────────────────────────────────────
+
+
+def test_11h_marks_draining_but_keeps_running_sessions(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, session_count=lambda rec: 2)
+    rec = active_lease(ctrl)
+    ctrl.reconcile(now=T0 + 11 * 3600)
+    rec = ctrl.store.get(rec["id"])
+    assert rec["draining"] is True
+    assert rec["draining_since"] == int(T0 + 11 * 3600)
+    assert rec["status"] == kl.LEASE_ACTIVE, "有会话时不能直接杀"
+    assert api.deleted == []
+
+
+def test_drain_waits_for_empty_then_retires_and_succeeds(tmp_path):
+    sessions = {"n": 2}
+    ctrl, api, _ = make_ctrl(tmp_path, session_count=lambda rec: sessions["n"])
+    rec = active_lease(ctrl)
+    ctrl.reconcile(now=T0 + 11 * 3600)
+    assert ctrl.store.get(rec["id"])["draining"] is True
+
+    sessions["n"] = 0
+    summary = ctrl.reconcile(now=T0 + 11 * 3600 + 60)
+    old = ctrl.store.get(rec["id"])
+    assert old["status"] == kl.LEASE_STOPPED
+    assert old["lost_reason"] == "drained"
+    assert old["successor_needed"] is False
+    assert rec["ref"] in api.deleted
+    assert summary["started"] == 1, "退休后应同 tick 接班"
+    assert len(ctrl.store.all()) == 2
+
+
+def test_drain_grace_kills_when_session_count_unknown(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, session_count=lambda rec: None)
+    rec = active_lease(ctrl)
+    ctrl.reconcile(now=T0 + 11 * 3600)
+    assert ctrl.store.get(rec["id"])["status"] == kl.LEASE_ACTIVE
+
+    ctrl.reconcile(now=T0 + 11 * 3600 + 299)
+    assert ctrl.store.get(rec["id"])["status"] == kl.LEASE_ACTIVE
+    ctrl.reconcile(now=T0 + 11 * 3600 + 300)
+    assert ctrl.store.get(rec["id"])["status"] == kl.LEASE_STOPPED
+
+
+def test_session_max_forces_retire_even_with_sessions(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, session_count=lambda rec: 5)
+    rec = active_lease(ctrl)
+    ctrl.reconcile(now=T0 + 12 * 3600)
+    old = ctrl.store.get(rec["id"])
+    assert old["status"] == kl.LEASE_STOPPED
+    assert old["lost_reason"] == "session_max"
+    assert rec["ref"] in api.deleted
+
+
+# ── 死亡判定 / 接班 ──────────────────────────────────────────────────────
+
+
+def test_kernel_error_marks_dead_and_successor_within_target(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    rec = active_lease(ctrl)
+    api.statuses[rec["ref"]] = "error"
+    ctrl.reconcile(now=T0 + 60)
+
+    dead = ctrl.store.get(rec["id"])
+    assert dead["status"] == kl.LEASE_LOST
+    assert dead["lost_reason"] == "kernel_error"
+    assert dead["successor_needed"] is False
+    assert dead["successor_latency_s"] <= ctrl.cfg.successor_target_s
+    assert len(ctrl.store.all()) == 2, "应同 tick 接班"
+    assert api.deleted == [rec["ref"]]
+
+
+def test_kernel_complete_is_dead_too(tmp_path):
+    ctrl, _, _ = make_ctrl(tmp_path)
+    rec = active_lease(ctrl)
+    ctrl.api.statuses[rec["ref"]] = "complete"
+    ctrl.reconcile(now=T0 + 60)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["status"] == kl.LEASE_LOST
+    assert dead["lost_reason"] == "kernel_complete"
+
+
+def test_register_timeout_marks_dead(tmp_path):
+    ctrl, _, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)  # push, status stays queued
+    rec = ctrl.store.all()[0]
+    ctrl.reconcile(now=T0 + ctrl.cfg.register_timeout_s + 1)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["status"] == kl.LEASE_LOST
+    assert dead["lost_reason"] == "register_timeout"
+
+
+def test_push_failure_leaves_no_lease_and_consumes_budget(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    api.push_error = RuntimeError("no network")
+    summary = ctrl.reconcile(now=T0)
+    assert summary["started"] == 0
+    assert ctrl.store.all() == []
+    assert ctrl.budget.used("balsercamps", T0) == 1
+    assert "push_failed" in summary["last_error"]
+
+
+def test_successor_prefers_another_enabled_account(tmp_path):
+    first = make_account(tmp_path, "balsercamps", max_starts_per_day=1)
+    second = make_account(tmp_path, "altacct", max_starts_per_day=10)
+    ctrl, api, _ = make_ctrl(tmp_path, [first, second])
+    rec = active_lease(ctrl)
+    # 第一号当天配额已用尽（active_lease 用掉 1/1）。
+    assert ctrl.budget.remaining("balsercamps", T0, 1) == 0
+    api.statuses[rec["ref"]] = "error"
+    ctrl.reconcile(now=T0 + 60)
+    live = [r for r in ctrl.store.all() if r["status"] in kl.LIVE_STATUSES]
+    assert len(live) == 1
+    assert live[0]["account"] == "altacct"
+    assert live[0]["backend"] == "kaggle-altacct"
+
+
+def test_no_successor_when_all_budgets_exhausted(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, max_starts=1)
+    rec = active_lease(ctrl)
+    api.statuses[rec["ref"]] = "error"
+    ctrl.reconcile(now=T0 + 60)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["status"] == kl.LEASE_LOST
+    assert dead["successor_needed"] is True, "预算耗尽时保持待接班，下日重试"
+    assert dead["successor_attempts"] >= 1
+    assert len(ctrl.store.all()) == 1
+
+
+# ── starts 预算 ──────────────────────────────────────────────────────────
+
+
+def test_budget_caps_at_ten_per_day(tmp_path):
+    budget = kl.StartBudget(tmp_path / "b.json", 10)
+    for i in range(10):
+        assert budget.consume("balsercamps", T0) is True, i
+    assert budget.consume("balsercamps", T0) is False
+    assert budget.used("balsercamps", T0) == 10
+    assert budget.remaining("balsercamps", T0) == 0
+    assert budget.consume("other", T0) is True, "预算按账号独立"
+
+
+def test_budget_resets_on_next_utc_day(tmp_path):
+    budget = kl.StartBudget(tmp_path / "b.json", 10)
+    assert budget.consume("balsercamps", T0) is True
+    assert budget.used("balsercamps", T0) == 1
+    nxt = T0 + 24 * 3600
+    assert budget.used("balsercamps", nxt) == 0
+    assert budget.consume("balsercamps", nxt) is True
+
+
+def test_budget_persists_across_restart(tmp_path):
+    path = tmp_path / "b.json"
+    first = kl.StartBudget(path, 10)
+    assert first.consume("balsercamps", T0) is True
+    second = kl.StartBudget(path, 10)
+    assert second.used("balsercamps", T0) == 1
+    assert second.remaining("balsercamps", T0) == 9
+
+
+def test_budget_file_is_0600(tmp_path):
+    path = tmp_path / "b.json"
+    kl.StartBudget(path, 10).consume("balsercamps", T0)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+# ── nonce / 秘密不泄漏 ───────────────────────────────────────────────────
+
+
+def _scan_no_secret(root: Path, secret: str) -> None:
+    for path in root.rglob("*"):
+        if not path.is_file() or path.name.startswith(("state.json", "token-")):
+            continue
+        data = path.read_bytes()
+        assert secret.encode() not in data, f"秘密泄漏到 {path}"
+
+
+def test_nonce_never_written_to_kernel_files(tmp_path, capsys):
+    ctrl, api, issuer = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    spec, env = api.pushed[0]
+
+    script = (spec.workdir / "script.py").read_text()
+    meta_text = (spec.workdir / "kernel-metadata.json").read_text()
+    assert NONCE not in script
+    assert NONCE not in meta_text
+    # 代码里只有 env 变量名，没有值；script.py 是 bootstrap 的逐字节拷贝。
+    assert script == (ROOT / "kaggle" / "bootstrap.py").read_text()
+
+    # nonce 只在 push 子进程 env 里（env 模式）。
+    assert env["BRIDGE_CLAIM_NONCE"] == NONCE
+    assert env["BRIDGE_CLAIM_BACKEND"] == "kaggle"
+    assert env["BRIDGE_CLAIM_URL"].endswith("/v1/executor/claim")
+    assert env["KAGGLE_KEY"] == FAKE_KEY  # 只进子进程 env
+    assert FAKE_KEY not in meta_text
+
+    # 状态文件 / 租约文件 / 日志都不含明文。
+    _scan_no_secret(tmp_path, NONCE)
+    _scan_no_secret(tmp_path, FAKE_KEY)
+    err = capsys.readouterr().err
+    assert NONCE not in err
+    assert FAKE_KEY not in err
+
+
+def test_secrets_mode_metadata_has_name_only(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, channel="secrets")
+    ctrl.reconcile(now=T0)
+    spec, env = api.pushed[0]
+    meta = json.loads((spec.workdir / "kernel-metadata.json").read_text())
+    assert meta["secrets"] == ["BRIDGE_CLAIM_NONCE"], "只写名字，不写明文"
+    assert NONCE not in json.dumps(meta)
+    assert env["BRIDGE_CLAIM_NONCE"] == NONCE
+
+
+def test_lease_and_snapshot_never_contain_nonce(tmp_path):
+    ctrl, _, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    snap = ctrl.snapshot()
+    assert NONCE not in json.dumps(snap)
+    doc = (tmp_path / "kaggle-lease.json").read_text()
+    assert NONCE not in doc
+    state = (tmp_path / "state.json").read_text()
+    assert NONCE not in state and FAKE_KEY not in state
+
+
+def test_claim_issue_uses_kaggle_backend_and_ttl(tmp_path):
+    ctrl, _, issuer = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    assert issuer.calls == [("kaggle", 600)]
+
+
+def test_local_claim_issuer_uses_claim_store(tmp_path):
+    import claim as claim_mod
+
+    store = claim_mod.NonceStore(tmp_path / "claim-nonces.json")
+    issuer = kl.LocalClaimIssuer(store)
+    nonce = issuer.issue("kaggle", 600)
+    assert isinstance(nonce, str) and len(nonce) >= 20
+    assert store.consume(nonce, "kaggle") is True
+    assert tmp_path.joinpath("claim-nonces.json").exists()
+    assert nonce not in (tmp_path / "claim-nonces.json").read_text()
+
+
+# ── 租约文件 / 收尾 ──────────────────────────────────────────────────────
+
+
+def test_public_row_matches_colab_publish_keys():
+    rec = {
+        "backend": "kaggle-a", "account": "a", "id": "a/k", "status": "active",
+        "role": "active", "draining": True, "draining_since": 5,
+        "accelerator": "CPU", "endpoint": "", "expires_at": 9, "started": 1,
+        "updated": 2, "degraded": False, "probe_failures": 0, "last_probe_at": 0,
+        "last_error": "", "lost_reason": "",
+    }
+    row = kl.public_row(rec)
+    expected = {
+        "backend", "account", "kind", "id", "status", "degraded", "role",
+        "draining", "draining_since", "accelerator", "endpoint",
+        "expires_at", "started", "updated",
+    }
+    assert expected.issubset(set(row))
+    for key in ("expires_at", "started", "updated", "draining_since"):
+        assert isinstance(row[key], int), key
+    assert row["kind"] == "kaggle"
+
+
+def test_manual_stop_clears_successor(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.cfg.provisioning = False  # 人工停机后不自动补池
+    rec = active_lease(ctrl)
+    ctrl._retire(rec, "manual_stop", T0 + 30, lost=False)
+    rec = ctrl.store.get(rec["id"])
+    rec["successor_needed"] = False
+    ctrl.store.upsert(rec)
+    ctrl.reconcile(now=T0 + 60)
+    assert ctrl.store.get(rec["id"])["status"] == kl.LEASE_STOPPED
+    assert len(ctrl.store.all()) == 1, "手动停止不接班"
+
+
+def test_kernel_builder_rejects_missing_bootstrap(tmp_path):
+    builder = kl.KernelBuilder(tmp_path / "nope.py", root=tmp_path)
+    acct = make_account(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        builder.build(acct, "s", kl.KaggleLeaseConfig(), kl.KernelNonceChannel())

@@ -1,0 +1,1040 @@
+#!/usr/bin/env python3
+"""Kaggle 批处理 kernel 的租约控制器（P1-S4A）。
+
+把「Kaggle batch kernel」建模成与 ``executor_lease`` 同形态的租约实体：
+
+    push（bootstrap 凭一次性 nonce 向控制面领取 relay 配置）
+      → status 轮询 queued/running/complete/error
+      → 12h 会话上限、11h 主动排空（停新会话 → 等空 → 删 kernel）
+      → kernel 死亡（error/complete/REGISTER 超时）按预算接班
+      → 发布与 colab-lease.json 同 schema 的 kaggle-lease.json
+
+设计约束：
+
+* 只用标准库；Kaggle CLI / claim 签发 / 时钟全部可注入，测试完全离线。
+* Kaggle API token 只在进程内从 staging 路径读，**不打印、不落盘、不进 argv / 日志**。
+* nonce 明文只经 ``KernelNonceChannel`` 的 env / secrets 通道交付 kernel；不写 kernel
+  代码、不写 ``kernel-metadata.json``、不写 dataset、不进日志与租约文件。
+* relay token 完全不经过本控制器：bootstrap 凭 nonce 向控制面领取，只进 ``bridge
+  serve`` 子进程环境。
+* starts 预算按账号、按 UTC 日计数（默认 ≤10/天），状态文件跨重启持久。
+
+用法::
+
+    python3 harness/kaggle_lease.py status
+    python3 harness/kaggle_lease.py tick
+    python3 harness/kaggle_lease.py run --interval 60
+    python3 harness/kaggle_lease.py smoke-list --account balsercamps
+    python3 harness/kaggle_lease.py stop --id balsercamps/bridge-kaggle-...
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+HARNESS_DIR = Path(__file__).resolve().parent
+if str(HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(HARNESS_DIR))
+
+import claim  # noqa: E402
+import config  # noqa: E402
+
+# —— 常量 ——
+
+#: 租约状态（与 bridge ColabLease 口径一致：active/starting 才算活；lost 是终态）。
+LEASE_STARTING = "starting"
+LEASE_ACTIVE = "active"
+LEASE_STOPPED = "stopped"
+LEASE_LOST = "lost"
+LIVE_STATUSES = (LEASE_STARTING, LEASE_ACTIVE)
+TERMINAL_STATUSES = (LEASE_STOPPED, LEASE_LOST)
+
+#: 会话上限 12h；11h 主动排空（留 1h 给在跑会话收尾）。
+SESSION_MAX_S = 12 * 3600
+DRAIN_AT_S = 11 * 3600
+DEFAULT_DRAIN_GRACE_S = 300
+#: push 后多久还没 running 判 REGISTER 超时。
+DEFAULT_REGISTER_TIMEOUT_S = 1800
+#: 接班目标延迟（tick 间隔 + push 预算须落在此值内）。
+DEFAULT_SUCCESSOR_TARGET_S = 300
+DEFAULT_POLL_S = 60.0
+DEFAULT_MAX_STARTS_PER_DAY = 10
+#: Kaggle kernel 单个 batch 会话硬上限（秒）。
+KAGGLE_MAX_TIMEOUT_S = 12 * 3600
+
+DEFAULT_ACCOUNTS_FILE = HARNESS_DIR / "kaggle-accounts.json"
+DEFAULT_BOOTSTRAP = HARNESS_DIR.parent / "kaggle" / "bootstrap.py"
+DEFAULT_CLAIM_URL = "http://127.0.0.1:8790/v1/executor/claim"
+DEFAULT_CLAIM_BACKEND = "kaggle"
+DEFAULT_CLAIM_TTL_S = 600
+DEFAULT_LEASE_FILE = "~/.config/bridge/kaggle-lease.json"
+STATE_FILENAME = "kaggle-lease-state.json"
+BUDGET_FILENAME = "kaggle-lease-budget.json"
+STORE_VERSION = 1
+
+#: 状态词解析顺序：先判运行/排队，再判终态，避免日志里的词误判。
+_STATUS_TOKENS = (
+    ("running", "running"),
+    ("queued", "queued"),
+    ("complete", "complete"),
+    ("error", "error"),
+    ("cancelled", "canceled"),
+    ("canceled", "canceled"),
+    ("failed", "failed"),
+)
+_SECRET_ENV_HINTS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "BRIDGE_CLAIM_NONCE", "BRIDGE_TOKEN")
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def _log(msg: str) -> None:
+    print(f"[kaggle-lease {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def _redact(text: Any, *secrets: str) -> str:
+    """把已知秘密从文本里抹掉；日志/异常落盘前的最后一道闸。"""
+    out = str(text)
+    for secret in secrets:
+        if secret:
+            out = out.replace(secret, "<redacted>")
+    return out
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def utc_day(now: float) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(now))
+
+
+def parse_kernel_status(text: str) -> str:
+    """把 `kaggle kernels status` 的文本归一到 5 个状态词。"""
+    low = (text or "").lower()
+    for token, status in _STATUS_TOKENS:
+        if re.search(r"\b" + token + r"\b", low):
+            return status
+    return "unknown"
+
+
+# —— 配置 ——
+
+
+@dataclass
+class KaggleAccount:
+    slug: str
+    username: str = ""
+    token_file: str = ""
+    enabled: bool = True
+    max_starts_per_day: int = DEFAULT_MAX_STARTS_PER_DAY
+    max_concurrent: int = 1
+    note: str = ""
+
+    @property
+    def owner(self) -> str:
+        return self.username or self.slug
+
+
+@dataclass
+class KaggleLeaseConfig:
+    name: str = "kaggle"
+    session_max_s: int = SESSION_MAX_S
+    drain_at_s: int = DRAIN_AT_S
+    drain_grace_s: int = DEFAULT_DRAIN_GRACE_S
+    register_timeout_s: int = DEFAULT_REGISTER_TIMEOUT_S
+    successor_target_s: int = DEFAULT_SUCCESSOR_TARGET_S
+    poll_s: float = DEFAULT_POLL_S
+    max_starts_per_day: int = DEFAULT_MAX_STARTS_PER_DAY
+    claim_url: str = DEFAULT_CLAIM_URL
+    claim_backend: str = DEFAULT_CLAIM_BACKEND
+    claim_ttl_s: int = DEFAULT_CLAIM_TTL_S
+    nonce_channel: str = "env"
+    nonce_secret_name: str = "BRIDGE_CLAIM_NONCE"
+    state_file: str = DEFAULT_LEASE_FILE
+    state_dir: str = ""
+    accounts_file: str = str(DEFAULT_ACCOUNTS_FILE)
+    bootstrap_path: str = str(DEFAULT_BOOTSTRAP)
+    kernel_timeout_s: int = KAGGLE_MAX_TIMEOUT_S
+    dataset_sources: list[str] = field(default_factory=list)
+    enable_gpu: bool = False
+    provisioning: bool = True
+
+    def account_state_dir(self) -> Path:
+        return Path(self.state_dir).expanduser() if self.state_dir else config.state_dir()
+
+    def state_path(self) -> Path:
+        return self.account_state_dir() / STATE_FILENAME
+
+    def budget_path(self) -> Path:
+        return self.account_state_dir() / BUDGET_FILENAME
+
+
+def _account_from_doc(row: Any, default_starts: int) -> KaggleAccount | None:
+    if not isinstance(row, dict):
+        return None
+    slug = str(row.get("slug") or "").strip().lower()
+    if not _SLUG_RE.match(slug):
+        return None
+    starts = _as_int(row.get("max_starts_per_day"), default_starts)
+    if starts <= 0:
+        starts = default_starts
+    return KaggleAccount(
+        slug=slug,
+        username=str(row.get("username") or slug),
+        token_file=str(row.get("token_file") or ""),
+        enabled=bool(row.get("enabled", True)),
+        max_starts_per_day=starts,
+        max_concurrent=max(1, _as_int(row.get("max_concurrent"), 1)),
+        note=str(row.get("note") or ""),
+    )
+
+
+def load_accounts(path: str | Path = DEFAULT_ACCOUNTS_FILE) -> list[KaggleAccount]:
+    """读账号配置；只读路径与开关，**从不打开 token 文件**。"""
+    try:
+        doc = json.loads(Path(path).expanduser().read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(doc, dict):
+        return []
+    default_starts = _as_int(doc.get("max_starts_per_day"), DEFAULT_MAX_STARTS_PER_DAY)
+    rows = doc.get("accounts")
+    if not isinstance(rows, list):
+        return []
+    out: list[KaggleAccount] = []
+    seen: set[str] = set()
+    for row in rows:
+        acct = _account_from_doc(row, default_starts)
+        if acct is None or acct.slug in seen:
+            continue
+        seen.add(acct.slug)
+        out.append(acct)
+    return out
+
+
+def account_by_slug(accounts: Iterable[KaggleAccount], slug: str) -> KaggleAccount | None:
+    for acct in accounts:
+        if acct.slug == slug:
+            return acct
+    return None
+
+
+def backend_name(slug: str, slot: int = 0) -> str:
+    """租约 backend 名：slot 0 为 kaggle-<slug>，其余加序号。"""
+    return f"kaggle-{slug}" if slot <= 0 else f"kaggle-{slug}-{slot + 1}"
+
+
+def kernel_slug(slug: str, slot: int, now: float) -> str:
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now))
+    return f"bridge-kaggle-{slug}-{slot + 1}-{stamp}"
+
+# —— starts 预算（跨重启持久） ——
+
+
+class StartBudget:
+    """按账号、按 UTC 日计数；文件 0600、原子写。"""
+
+    def __init__(self, path: str | Path, default_limit: int = DEFAULT_MAX_STARTS_PER_DAY):
+        self.path = Path(path).expanduser()
+        self.default_limit = default_limit
+
+    def _load(self) -> dict[str, Any]:
+        try:
+            doc = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {"version": STORE_VERSION, "day": "", "accounts": {}}
+        if not isinstance(doc, dict):
+            return {"version": STORE_VERSION, "day": "", "accounts": {}}
+        accounts = doc.get("accounts")
+        if not isinstance(accounts, dict):
+            accounts = {}
+        return {
+            "version": STORE_VERSION,
+            "day": str(doc.get("day") or ""),
+            "accounts": {str(k): max(0, _as_int(v)) for k, v in accounts.items()},
+        }
+
+    def _save(self, doc: dict[str, Any]) -> None:
+        parent = self.path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        data = json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2).encode()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, self.path)
+
+    def _today(self, now: float) -> dict[str, Any]:
+        doc = self._load()
+        day = utc_day(now)
+        if doc["day"] != day:
+            doc = {"version": STORE_VERSION, "day": day, "accounts": {}}
+            self._save(doc)
+        return doc
+
+    def used(self, slug: str, now: float) -> int:
+        return _as_int(self._today(now)["accounts"].get(slug), 0)
+
+    def remaining(self, slug: str, now: float, limit: int | None = None) -> int:
+        cap = self.default_limit if limit is None else int(limit)
+        return max(0, cap - self.used(slug, now))
+
+    def consume(self, slug: str, now: float, limit: int | None = None) -> bool:
+        """原子地占一个 starts 配额；预算耗尽返回 False。"""
+        cap = self.default_limit if limit is None else int(limit)
+        doc = self._today(now)
+        used = _as_int(doc["accounts"].get(slug), 0)
+        if used >= cap:
+            return False
+        doc["accounts"][slug] = used + 1
+        self._save(doc)
+        return True
+
+    def snapshot(self, now: float) -> dict[str, Any]:
+        doc = self._today(now)
+        return {"day": doc["day"], "accounts": dict(doc["accounts"])}
+
+
+# —— 租约存储 + 发布 ——
+
+
+def _atomic_write_json(path: Path, doc: Any) -> None:
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+class LeaseStore:
+    """控制器内部状态 + bridge 公开租约文件（与 colab-lease.json 同 schema）。"""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path).expanduser()
+
+    def _load(self) -> dict[str, Any]:
+        try:
+            doc = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {"version": STORE_VERSION, "updated": 0, "leases": {}}
+        if not isinstance(doc, dict):
+            return {"version": STORE_VERSION, "updated": 0, "leases": {}}
+        leases = doc.get("leases")
+        if not isinstance(leases, dict):
+            leases = {}
+        return {
+            "version": STORE_VERSION,
+            "updated": _as_int(doc.get("updated")),
+            "leases": {str(k): v for k, v in leases.items() if isinstance(v, dict)},
+        }
+
+    def _save(self, doc: dict[str, Any]) -> None:
+        _atomic_write_json(self.path, doc)
+
+    def all(self) -> list[dict[str, Any]]:
+        return list(self._load()["leases"].values())
+
+    def get(self, lease_id: str) -> dict[str, Any] | None:
+        rec = self._load()["leases"].get(lease_id)
+        return dict(rec) if isinstance(rec, dict) else None
+
+    def upsert(self, rec: dict[str, Any]) -> None:
+        doc = self._load()
+        doc["leases"][str(rec["id"])] = dict(rec)
+        doc["updated"] = _as_int(rec.get("updated") or rec.get("started"))
+        self._save(doc)
+
+    def delete(self, lease_id: str) -> None:
+        doc = self._load()
+        if doc["leases"].pop(str(lease_id), None) is not None:
+            doc["updated"] = int(time.time())
+            self._save(doc)
+
+    def find(self, *, backend: str = "", account: str = "", status: str = "") -> list[dict[str, Any]]:
+        out = []
+        for rec in self.all():
+            if backend and rec.get("backend") != backend:
+                continue
+            if account and rec.get("account") != account:
+                continue
+            if status and rec.get("status") != status:
+                continue
+            out.append(rec)
+        return out
+
+    def publish(self, path: str | Path, now: float) -> None:
+        """原子发布 bridge 公开视图；不含任何 token / nonce。"""
+        rows = [public_row(rec) for rec in self.all()]
+        rows.sort(key=lambda r: (r["backend"], r["id"]))
+        _atomic_write_json(
+            Path(path).expanduser(),
+            {"version": 1, "updated": int(now), "leases": rows},
+        )
+
+
+def public_row(rec: dict[str, Any]) -> dict[str, Any]:
+    """把内部记录投影成 bridge ``ColabLease`` 字段（与 colab 发布逐字段对齐）。"""
+    return {
+        "backend": rec.get("backend") or "",
+        "account": rec.get("account") or "",
+        "kind": "kaggle",
+        "id": rec.get("id") or "",
+        "status": rec.get("status") or "",
+        "degraded": bool(rec.get("degraded")),
+        "role": rec.get("role") or "active",
+        "draining": bool(rec.get("draining")),
+        "draining_since": int(rec.get("draining_since") or 0),
+        "accelerator": rec.get("accelerator") or "CPU",
+        "endpoint": rec.get("endpoint") or "",
+        "expires_at": int(rec.get("expires_at") or 0),
+        "started": int(rec.get("started") or 0),
+        "updated": int(rec.get("updated") or 0),
+        "probe_failures": int(rec.get("probe_failures") or 0),
+        "last_probe_at": int(rec.get("last_probe_at") or 0),
+        "last_error": str(rec.get("last_error") or "")[:300],
+        "lost_reason": rec.get("lost_reason") or "",
+    }
+
+
+# —— nonce 通道 / 签发 ——
+
+
+class KernelNonceChannel:
+    """nonce → kernel 的交付通道。
+
+    env 模式：nonce 只进 push 子进程环境（``BRIDGE_CLAIM_NONCE``）；
+    secrets 模式：kernel-metadata 只写 secret **名字**，明文仍走 push 环境。
+    两条路都不把明文写进 kernel 代码 / metadata / dataset。
+    """
+
+    def __init__(self, mode: str = "env", secret_name: str = "BRIDGE_CLAIM_NONCE"):
+        self.mode = "secrets" if str(mode).lower() == "secrets" else "env"
+        self.secret_name = secret_name
+
+    def push_env(self, nonce: str, claim_url: str, backend: str) -> dict[str, str]:
+        env = {
+            "BRIDGE_CLAIM_URL": claim_url,
+            "BRIDGE_CLAIM_NONCE": nonce,
+            "BRIDGE_CLAIM_BACKEND": backend,
+        }
+        return {k: v for k, v in env.items() if v}
+
+    def metadata_extras(self) -> dict[str, Any]:
+        if self.mode == "secrets":
+            return {"secrets": [self.secret_name]}
+        return {}
+
+
+class LocalClaimIssuer:
+    """用 ``harness.claim`` 的 issue 语义签发 nonce（与 8790 端点共享状态目录）。"""
+
+    def __init__(self, store: claim.NonceStore | None = None):
+        self.store = store or claim.NonceStore()
+
+    def issue(self, backend: str = DEFAULT_CLAIM_BACKEND, ttl: int = DEFAULT_CLAIM_TTL_S) -> str:
+        return self.store.issue(backend, ttl)
+
+
+# —— kernel 目录构建 ——
+
+
+@dataclass
+class KernelSpec:
+    workdir: Path
+    ref: str
+    slug: str
+    owner: str
+
+    def metadata(self, cfg: KaggleLeaseConfig, channel: KernelNonceChannel) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "id": self.ref,
+            "title": self.slug,
+            "code_file": "script.py",
+            "language": "python",
+            "kernel_type": "script",
+            "is_private": True,
+            "enable_gpu": bool(cfg.enable_gpu),
+            "enable_internet": True,
+            "timeout": min(int(cfg.session_max_s), KAGGLE_MAX_TIMEOUT_S),
+            "dataset_sources": list(cfg.dataset_sources),
+        }
+        meta.update(channel.metadata_extras())
+        return meta
+
+
+class KernelBuilder:
+    """写 kernel 目录：bootstrap 原样作 script.py + 无秘密的 metadata。"""
+
+    def __init__(self, bootstrap_path: str | Path = DEFAULT_BOOTSTRAP, root: str | Path | None = None):
+        self.bootstrap_path = Path(bootstrap_path).expanduser()
+        self.root = Path(root).expanduser() if root else None
+
+    def build(
+        self, account: KaggleAccount, slug: str, cfg: KaggleLeaseConfig, channel: KernelNonceChannel
+    ) -> KernelSpec:
+        if not self.bootstrap_path.is_file():
+            raise FileNotFoundError(f"bootstrap 不存在：{self.bootstrap_path}")
+        parent = self.root
+        if parent is None:
+            parent = Path(tempfile.mkdtemp(prefix="kaggle-lease-"))
+        workdir = parent / slug
+        workdir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.bootstrap_path, workdir / "script.py")
+        spec = KernelSpec(
+            workdir=workdir,
+            ref=f"{account.owner}/{slug}",
+            slug=slug,
+            owner=account.owner,
+        )
+        # 只写 metadata；nonce 明文绝不在此出现（env/secrets 通道交付）。
+        (workdir / "kernel-metadata.json").write_text(
+            json.dumps(spec.metadata(cfg, channel), ensure_ascii=False, indent=2) + "\n"
+        )
+        return spec
+
+
+# —— Kaggle CLI 适配层 ——
+
+
+def load_kaggle_credentials(token_file: str, username: str = "") -> tuple[str, str]:
+    """读 token 文件并返回 (user, key)。三种格式：user:key / JSON / 裸 key。
+
+    调用方保证返回值只用于子进程环境；本函数不打印、不落盘。
+    """
+    raw = Path(token_file).expanduser().read_text().strip()
+    if not raw:
+        raise ValueError("Kaggle token 文件为空")
+    if raw.startswith("{"):
+        doc = json.loads(raw)
+        key = str(doc.get("key") or doc.get("api_key") or "")
+        if not key:
+            raise ValueError("Kaggle token JSON 缺少 key 字段")
+        return str(doc.get("username") or username), key
+    first = raw.splitlines()[0]
+    if ":" in first:
+        user, key = first.split(":", 1)
+        return (user.strip() or username), key.strip()
+    return username, raw
+
+
+def _push_env(account: KaggleAccount, nonce_env: dict[str, str], cfg: KaggleLeaseConfig) -> dict[str, str]:
+    """构造 push 子进程环境：注入 Kaggle 凭据 + nonce 通道变量（非秘密项）。"""
+    user, key = load_kaggle_credentials(account.token_file, account.owner)
+    env = os.environ.copy()
+    env["KAGGLE_USERNAME"] = user
+    env["KAGGLE_KEY"] = key
+    env["BRIDGE_LEASE_TTL_S"] = str(cfg.session_max_s)
+    env.update(nonce_env)
+    return env
+
+
+class CliKaggleApi:
+    """用本机 ``kaggle`` CLI 实现 push/status/delete/list；命令与输出都脱敏。"""
+
+    def __init__(self, bin: str = "kaggle", timeout_s: int = 900):
+        self.bin = bin
+        self.timeout_s = timeout_s
+
+    def _run(self, args: list[str], env: dict[str, str], timeout: int | None = None) -> str:
+        proc = subprocess.run(
+            [self.bin, *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout or self.timeout_s,
+        )
+        text = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode != 0:
+            raise RuntimeError(f"kaggle {' '.join(args)} rc={proc.returncode}")
+        return text
+
+    def push(self, spec: KernelSpec, env: dict[str, str]) -> None:
+        self._run(["kernels", "push", "-p", str(spec.workdir)], env)
+
+    def status(self, ref: str, env: dict[str, str]) -> str:
+        return parse_kernel_status(self._run(["kernels", "status", ref], env, timeout=120))
+
+    def delete(self, ref: str, env: dict[str, str]) -> None:
+        self._run(["kernels", "delete", ref, "-y"], env, timeout=120)
+
+    def list_kernels(self, owner: str, env: dict[str, str]) -> str:
+        return self._run(["kernels", "list", "--user", owner], env, timeout=120)
+
+
+# —— 控制器 ——
+
+
+class KaggleLeaseController:
+    """按 tick 推进 Kaggle 租约生命周期；依赖全部可注入。"""
+
+    def __init__(
+        self,
+        cfg: KaggleLeaseConfig,
+        accounts: list[KaggleAccount],
+        *,
+        api: Any,
+        store: LeaseStore,
+        budget: StartBudget,
+        claimer: Any,
+        channel: KernelNonceChannel,
+        builder: KernelBuilder,
+        session_count: Callable[[dict[str, Any]], int | None] | None = None,
+        now: Callable[[], float] = time.time,
+    ):
+        self.cfg = cfg
+        self.accounts = accounts
+        self.api = api
+        self.store = store
+        self.budget = budget
+        self.claimer = claimer
+        self.channel = channel
+        self.builder = builder
+        self._session_count = session_count or (lambda rec: None)
+        self._now = now
+        self._last_error = ""
+
+    # —— 账号 / 环境 ——
+
+    def _env(self, account: KaggleAccount, nonce: str = "") -> dict[str, str]:
+        nonce_env = self.channel.push_env(nonce, self.cfg.claim_url, self.cfg.claim_backend) if nonce else {}
+        return _push_env(account, nonce_env, self.cfg)
+
+    def _account(self, slug: str) -> KaggleAccount | None:
+        return account_by_slug(self.accounts, slug)
+
+    def _holding(self, account: KaggleAccount, slot: int) -> dict[str, Any] | None:
+        for rec in self.store.all():
+            if (
+                rec.get("account") == account.slug
+                and _as_int(rec.get("slot")) == slot
+                and rec.get("status") in LIVE_STATUSES
+            ):
+                return rec
+        return None
+
+    # —— 启动一个租约 ——
+
+    def _start_lease(
+        self, account: KaggleAccount, now: float, slot: int = 0, predecessor: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        limit = account.max_starts_per_day or self.cfg.max_starts_per_day
+        if not self.budget.consume(account.slug, now, limit):
+            _log(f"budget_exhausted account={account.slug} day={utc_day(now)}")
+            return None
+        slug = kernel_slug(account.slug, slot, now)
+        nonce = ""
+        try:
+            if not account.token_file:
+                raise ValueError(f"账号 {account.slug} 未配置 token_file")
+            nonce = self.claimer.issue(self.cfg.claim_backend, self.cfg.claim_ttl_s)
+            spec = self.builder.build(account, slug, self.cfg, self.channel)
+            env = self._env(account, nonce)
+            self.api.push(spec, env)
+            if self.builder.root is None:
+                shutil.rmtree(spec.workdir, ignore_errors=True)
+        except Exception as exc:  # noqa: BLE001 — push 失败不拖垮整个 tick
+            self._last_error = _redact(f"push_failed:{type(exc).__name__}", nonce)
+            _log(f"push_failed account={account.slug} err={type(exc).__name__}")
+            return None
+        finally:
+            nonce = ""  # 尽早丢掉明文引用（Python 不保证擦除，但不再持有）
+        rec = {
+            "id": spec.ref,
+            "backend": backend_name(account.slug, slot),
+            "account": account.slug,
+            "slot": slot,
+            "kernel_slug": slug,
+            "ref": spec.ref,
+            "status": LEASE_STARTING,
+            "role": "active",
+            "accelerator": "CPU",
+            "endpoint": "",
+            "created": now,
+            "pushed_at": now,
+            "started": now,
+            "updated": now,
+            "expires_at": int(now + self.cfg.session_max_s),
+            "drain_at": int(now + self.cfg.drain_at_s),
+            "draining": False,
+            "draining_since": 0,
+            "degraded": False,
+            "probe_failures": 0,
+            "last_probe_at": now,
+            "last_status": "queued",
+            "last_error": "",
+            "lost_reason": "",
+            "successor_needed": False,
+            "successor_attempts": 0,
+            "predecessor": (predecessor or {}).get("id") or "",
+        }
+        self.store.upsert(rec)
+        _log(f"started account={account.slug} backend={rec['backend']} ref={rec['ref']}")
+        return rec
+
+    # —— 死亡 / 退休 ——
+
+    def _retire(self, rec: dict[str, Any], reason: str, now: float, *, lost: bool) -> None:
+        rec["status"] = LEASE_LOST if lost else LEASE_STOPPED
+        rec["lost_reason"] = reason
+        rec["draining"] = False
+        rec["updated"] = now
+        rec["successor_needed"] = True
+        rec["successor_since"] = int(now)
+        account = self._account(rec.get("account") or "") or KaggleAccount(slug=rec["account"])
+        try:
+            self.api.delete(rec["ref"], self._env(account))
+        except Exception as exc:  # noqa: BLE001 — 删不掉也按终态记账
+            rec["last_error"] = _redact(f"delete_failed:{type(exc).__name__}")
+        self.store.upsert(rec)
+        _log(f"retired id={rec['id']} reason={reason} lost={lost}")
+
+    # —— 单租约推进 ——
+
+    def _tick_lease(self, rec: dict[str, Any], now: float) -> None:
+        account = self._account(rec.get("account") or "")
+        if account is None:
+            return
+        try:
+            status = self.api.status(rec["ref"], self._env(account))
+        except Exception as exc:  # noqa: BLE001 — 轮询失败只累计，不直接判死
+            rec["probe_failures"] = _as_int(rec.get("probe_failures")) + 1
+            rec["degraded"] = rec["probe_failures"] >= 2
+            rec["last_error"] = _redact(f"status_error:{type(exc).__name__}")
+            rec["updated"] = now
+            self.store.upsert(rec)
+            return
+        rec["last_status"] = status
+        rec["probe_failures"] = 0
+        rec["degraded"] = False
+        rec["last_probe_at"] = now
+        rec["updated"] = now
+
+        # 1) kernel 终态 / REGISTER 超时 → 死亡
+        if status in ("complete", "error", "canceled", "failed"):
+            self._retire(rec, f"kernel_{status}", now, lost=True)
+            return
+        since_push = now - _as_float(rec.get("pushed_at"))
+        if rec.get("status") == LEASE_STARTING and since_push > self.cfg.register_timeout_s:
+            # queued/unknown 都算没 REGISTER 上；控制面没等到 bridge serve 心跳。
+            self._retire(rec, "register_timeout", now, lost=True)
+            return
+        if rec.get("status") == LEASE_STARTING and status == "running":
+            rec["status"] = LEASE_ACTIVE
+            rec["started"] = now
+            rec["expires_at"] = int(now + self.cfg.session_max_s)
+            rec["drain_at"] = int(now + self.cfg.drain_at_s)
+            _log(f"active id={rec['id']}")
+
+        # 2) 12h 硬上限 → 退休（无论会话是否归零）
+        if now >= _as_float(rec.get("expires_at")):
+            self.store.upsert(rec)
+            self._retire(rec, "session_max", now, lost=False)
+            return
+
+        # 3) 11h 主动排空：标 draining，等空后删 kernel
+        if now >= _as_float(rec.get("drain_at")):
+            if not rec.get("draining"):
+                rec["draining"] = True
+                rec["draining_since"] = int(now)
+                _log(f"draining id={rec['id']}")
+            sessions = self._session_count(rec)
+            grace_done = now - _as_float(rec.get("draining_since")) >= self.cfg.drain_grace_s
+            if sessions == 0 or (sessions is None and grace_done):
+                self.store.upsert(rec)
+                self._retire(rec, "drained", now, lost=False)
+                return
+        self.store.upsert(rec)
+
+    # —— 接班 ——
+
+    def _pick_account(self, now: float, preferred: str = "") -> KaggleAccount | None:
+        ordered = list(self.accounts)
+        if preferred:
+            pref = account_by_slug(ordered, preferred)
+            if pref is not None:
+                ordered = [pref] + [a for a in ordered if a.slug != preferred]
+        for account in ordered:
+            if not account.enabled:
+                continue
+            if any(
+                self._holding(account, slot) is not None for slot in range(account.max_concurrent)
+            ):
+                continue
+            limit = account.max_starts_per_day or self.cfg.max_starts_per_day
+            if self.budget.remaining(account.slug, now, limit) <= 0:
+                continue
+            return account
+        return None
+
+    def _start_successors(self, now: float) -> int:
+        started = 0
+        for rec in self.store.all():
+            if not rec.get("successor_needed"):
+                continue
+            account = self._pick_account(now, preferred=rec.get("account") or "")
+            if account is None:
+                rec["successor_attempts"] = _as_int(rec.get("successor_attempts")) + 1
+                rec["updated"] = now
+                self.store.upsert(rec)
+                continue
+            slot = 0
+            while slot < account.max_concurrent and self._holding(account, slot) is not None:
+                slot += 1
+            if slot >= account.max_concurrent:
+                continue
+            new = self._start_lease(account, now, slot=slot, predecessor=rec)
+            if new is not None:
+                latency = int(now - _as_float(rec.get("successor_since"), now))
+                rec["successor_needed"] = False
+                rec["successor_latency_s"] = latency
+                rec["successor_ref"] = new["id"]
+                rec["updated"] = now
+                self.store.upsert(rec)
+                started += 1
+                if latency > self.cfg.successor_target_s:
+                    _log(f"successor_slow latency={latency}s target={self.cfg.successor_target_s}s")
+        return started
+
+    # —— 首次填充 / 替补 ——
+
+    def _ensure_pool(self, now: float) -> int:
+        """为启用账号补齐空槽；有 pending successor 的账号留给接班逻辑。"""
+        if not self.cfg.provisioning:
+            return 0
+        pending_accounts = {
+            r.get("account") for r in self.store.all() if r.get("successor_needed")
+        }
+        started = 0
+        for account in self.accounts:
+            if not account.enabled or account.slug in pending_accounts:
+                continue
+            for slot in range(account.max_concurrent):
+                if self._holding(account, slot) is not None:
+                    continue
+                if self._start_lease(account, now, slot=slot) is not None:
+                    started += 1
+        return started
+
+    # —— 主循环 ——
+
+    def reconcile(self, now: float | None = None) -> dict[str, Any]:
+        now = self._now() if now is None else float(now)
+        for rec in self.store.all():
+            if rec.get("status") in LIVE_STATUSES:
+                self._tick_lease(rec, now)
+        started = self._start_successors(now)
+        started += self._ensure_pool(now)
+        try:
+            self.store.publish(self.cfg.state_file, now)
+        except (OSError, ValueError) as exc:  # noqa: BLE001 — 发布失败不影响租约
+            self._last_error = _redact(f"publish_failed:{type(exc).__name__}")
+        return self.snapshot(now=now, started=started)
+
+    def snapshot(self, now: float | None = None, started: int = 0) -> dict[str, Any]:
+        now = self._now() if now is None else float(now)
+        rows = []
+        for rec in self.store.all():
+            rows.append(
+                {
+                    "backend": rec.get("backend"),
+                    "account": rec.get("account"),
+                    "id": rec.get("id"),
+                    "status": rec.get("status"),
+                    "role": rec.get("role"),
+                    "draining": bool(rec.get("draining")),
+                    "expires_in_s": max(0, int(_as_float(rec.get("expires_at")) - now)),
+                    "last_status": rec.get("last_status"),
+                    "successor_needed": bool(rec.get("successor_needed")),
+                }
+            )
+        rows.sort(key=lambda r: (str(r["account"]), str(r["backend"])))
+        return {
+            "now": int(now),
+            "leases": rows,
+            "started": started,
+            "budget": self.budget.snapshot(now),
+            "last_error": self._last_error,
+            "secret_channel": self.channel.mode,
+        }
+
+
+def build_controller(
+    *,
+    config_path: str | Path = DEFAULT_ACCOUNTS_FILE,
+    state_dir: str = "",
+    lease_file: str = "",
+    claim_url: str = "",
+    nonce_channel: str = "env",
+    api: Any = None,
+    now: Callable[[], float] = time.time,
+) -> KaggleLeaseController:
+    """按仓库内配置装配控制器；admin 主进程可直接调用后 ``reconcile()``。"""
+    accounts = load_accounts(config_path)
+    cfg = KaggleLeaseConfig(
+        accounts_file=str(config_path),
+        state_dir=state_dir,
+        state_file=lease_file or DEFAULT_LEASE_FILE,
+        claim_url=claim_url or DEFAULT_CLAIM_URL,
+        nonce_channel=nonce_channel,
+    )
+    channel = KernelNonceChannel(cfg.nonce_channel, cfg.nonce_secret_name)
+    return KaggleLeaseController(
+        cfg,
+        accounts,
+        api=api or CliKaggleApi(),
+        store=LeaseStore(cfg.state_path()),
+        budget=StartBudget(cfg.budget_path(), cfg.max_starts_per_day),
+        claimer=LocalClaimIssuer(),
+        channel=channel,
+        builder=KernelBuilder(cfg.bootstrap_path),
+        now=now,
+    )
+
+
+# —— CLI ——
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python3 harness/kaggle_lease.py",
+        description="Kaggle batch kernel 租约控制器（batch，非常驻 kernel）",
+    )
+    p.add_argument("--config", default=str(DEFAULT_ACCOUNTS_FILE), help="账号配置路径")
+    p.add_argument("--state-dir", default="", help="状态目录（默认 COLAB_LAB_STATE）")
+    p.add_argument("--lease-file", default="", help="发布的租约文件路径")
+    p.add_argument("--claim-url", default="", help="控制面 claim 端点 URL")
+    p.add_argument("--nonce-channel", choices=("env", "secrets"), default="env")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="打印租约/预算快照（不含任何秘密）")
+    sub.add_parser("tick", help="执行一次 reconcile")
+    pr = sub.add_parser("run", help="循环 reconcile（长驻控制器）")
+    pr.add_argument("--interval", type=float, default=DEFAULT_POLL_S)
+    pl = sub.add_parser("smoke-list", help="只读冒烟：列出账号下的 kernel")
+    pl.add_argument("--account", default="", help="账号 slug（默认第一个启用账号）")
+    ps = sub.add_parser("stop", help="删除一个 kernel 并把租约标 stopped")
+    ps.add_argument("--id", required=True, help="租约 id（owner/slug）")
+    return p
+
+
+def _make(args: argparse.Namespace):
+    accounts = load_accounts(args.config)
+    cfg = KaggleLeaseConfig(
+        accounts_file=str(args.config),
+        state_dir=args.state_dir,
+        state_file=args.lease_file or DEFAULT_LEASE_FILE,
+        claim_url=args.claim_url or DEFAULT_CLAIM_URL,
+        nonce_channel=args.nonce_channel,
+    )
+    channel = KernelNonceChannel(cfg.nonce_channel, cfg.nonce_secret_name)
+    ctrl = KaggleLeaseController(
+        cfg,
+        accounts,
+        api=CliKaggleApi(),
+        store=LeaseStore(cfg.state_path()),
+        budget=StartBudget(cfg.budget_path(), cfg.max_starts_per_day),
+        claimer=LocalClaimIssuer(),
+        channel=channel,
+        builder=KernelBuilder(cfg.bootstrap_path),
+    )
+    return ctrl, accounts
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    if args.cmd == "smoke-list":
+        accounts = load_accounts(args.config)
+        acct = account_by_slug(accounts, args.account) if args.account else None
+        if acct is None:
+            enabled = [a for a in accounts if a.enabled]
+            acct = enabled[0] if enabled else None
+        if acct is None:
+            print("没有可用账号（检查配置或 enabled）", file=sys.stderr)
+            return 2
+        if not acct.token_file or not Path(acct.token_file).expanduser().is_file():
+            print(f"账号 {acct.slug} 的 token 文件不可用，跳过只读冒烟", file=sys.stderr)
+            return 3
+        api = CliKaggleApi()
+        try:
+            env = _push_env(acct, {}, KaggleLeaseConfig())
+            out = api.list_kernels(acct.owner, env)
+        except Exception as exc:  # noqa: BLE001 — 只读冒烟失败不打印任何凭据
+            print(f"smoke-list 失败：{type(exc).__name__}", file=sys.stderr)
+            return 1
+        # 只输出行数与首行摘要，绝不回显 token。
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        print(f"kernels={max(0, len(lines) - 1)}")
+        return 0
+    ctrl, _accounts = _make(args)
+    if args.cmd == "status":
+        print(json.dumps(ctrl.snapshot(), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "tick":
+        print(json.dumps(ctrl.reconcile(), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "run":
+        interval = max(1.0, float(args.interval))
+        try:
+            while True:
+                ctrl.reconcile()
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+    if args.cmd == "stop":
+        rec = ctrl.store.get(args.id)
+        if rec is None:
+            print(f"找不到租约 {args.id}", file=sys.stderr)
+            return 2
+        now = time.time()
+        ctrl._retire(rec, "manual_stop", now, lost=False)
+        rec["successor_needed"] = False
+        ctrl.store.upsert(rec)
+        ctrl.store.publish(ctrl.cfg.state_file, now)
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
