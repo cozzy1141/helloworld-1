@@ -266,9 +266,22 @@ export class McpToolRegistry implements McpUiRegistryApi {
     return this.configStore.getWriteState();
   }
 
-  /** A4 R-b: retry the failed config write (no-op when the last write landed). */
+  /**
+   * A4 R-b: retry the failed config write (no-op when the last write landed).
+   *
+   * B4 (2674 §B4): the panel renders from *registry* snapshots, so the retry
+   * must publish through this registry's `notify()`. A store-only broadcast is
+   * not a registry contract: when it is the only channel the red "not saved"
+   * banner stays on screen after the bytes actually landed (verified FAIL at
+   * 9339828 — operator reads it as "the retry failed again"). Notifying on both
+   * outcomes is deliberate: success clears the banner, failure re-renders the
+   * same alert with its retry affordance, so A4 write-failure visibility is
+   * unchanged.
+   */
   retryWriteConfig(): boolean {
-    return this.configStore.retryWrite();
+    const landed = this.configStore.retryWrite();
+    this.notify();
+    return landed;
   }
 
   getStatus(server: string): McpServerStatus {
