@@ -43,7 +43,53 @@ Gate0 = **PASS**。凭据静默，本报告不含任何凭据值。
 
 ## 段1 — 复现测试（红）→ 入参校验修复（绿）
 
-（进行中）
+### 段1 计划（本 lane `hazardfix-r2` 接续 conv2729 段0 之后）
+
+工作树：`/work/colab-lab/lane-hazardfix-r2`（独占；`--filter=tree:0 --no-checkout`
++ cone sparse `harness tests reports`）。接续头 `019e277`，main 基线 `d56aa9e`。
+
+已在本机复现（基线 `019e277` 代码面）：
+
+| 场景 | 实测 | 与 2686 复验 |
+|---|---|---|
+| `predict(load=NaN)` | p5/p15/p60 = 1.000000，hazard=nan，eul=nan | 一致（F4b′） |
+| `predict(load=inf)` | p=1.0，hazard=inf，eul=0.0 | 一致（F4c） |
+| 3 维协变量 | 静默接受，β4 截断 | 一致（F3） |
+| 5 维协变量 | 静默忽略第 5 维 | 一致（F3b） |
+| `load=-5` / `load=4` | 0.867 / 0.238 外推，无护栏 | 一致（F10） |
+| 全 0 协变量 | p15=0.5627（缺数据→最乐观） | 一致（F4） |
+| `predict(load="x")` | `ValueError` | 一致（F4d，已 PASS） |
+
+修复语义（**统一口径**，与调用方对齐）：
+
+1. **结构化/非数值/非有限/`None`（缺失）→ 显式拒绝**：抛
+   `CovariateInputError(ValueError)`；任何情况下**不得**再返回 p=1.0 或 nan。
+   理由：NaN 是“不知道”，不是“必活”；静默夹成 0 会给出最乐观读数。
+2. **长度必须 == 4**（`COVARIATES`），否则拒绝（F3/F3b）。
+3. **越界（超出经验域）→ 钳制到域边界并登记**：`idle∈[0,1]`、`load∈[0,4]`、
+   `n_sessions∈[0,16]`、`starts24≥0`；`Prediction` 新增 `clamped` 元组，
+   `as_dict()` 仅在非空时附加 `covariates_clamped`（正常路径输出不变）。
+4. **行级缺失（JSONL 协变量字段缺失/非法）→ 显式缺省为列均值（平均风险）**，
+   不再静默映射 0；`LeaseObservation.missing_covariates` 登记缺失列名，
+   拟合/校准/脆弱性收缩统一用列均值代入（`_scaler` 按观测列计算均值）。
+5. 调用方：`hazard_replay` 生成的协变量本身在域内，行为不变；
+   `hazard_eval` 的固定入参在域内；低层数学函数只做有限性/长度严格校验，
+   不改变域内数值（保证“正常路径不变”）。
+
+测试计划（`tests/test_hazard.py` 新增 `CovariateValidationTests`）：
+
+- NaN（每个协变量位）→ `CovariateInputError`，且不再出现 p=1.0；
+- Inf/−Inf → 拒绝；
+- 负值 / 超域 → 钳制 + `clamped` 登记 + 与边界值等值；
+- 缺失字段：`None` 入参拒绝；`observation_from_row` 缺字段 → `missing_covariates`
+  非空且拟合使用列均值（不是 0）；
+- 长度 3 / 5 → 拒绝；
+- 正常路径：p5/p15/p60、EUL、hazard 与修复前基线逐位一致。
+
+验收：定向测试绿 → commit+push；段2 全量 junitxml 失败集与 `d56aa9e`
+（4F/1114P）逐条一致。
+
+（实现进行中）
 
 ## 收尾
 
