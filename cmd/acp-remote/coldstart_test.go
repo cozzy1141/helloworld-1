@@ -237,13 +237,16 @@ func TestColdStartDeadAdapterRecycledFast(t *testing.T) {
 	if fx.code == 0 {
 		t.Fatalf("冷启动超时必须非 0 退出: %q", fx.msg)
 	}
-	// 显式错误帧：带 -32001 与原请求 id（不是沉默）。
-	if !strings.Contains(fx.out.String(), "-32001") {
-		t.Fatalf("应有冷启动超时错误帧: %s", fx.out.String())
+	// 显式失败：initialize 已经被本地应答过，收场时不能再对同一 id 回错误
+	// （否则就是 result+error 双应答）。
+	if n := countRequestID(fx.out.String(), "1"); n != 1 {
+		t.Fatalf("id=1 应只有本地应答一条（收场不得重复应答），实际 %d 条: %s",
+			n, fx.out.String())
 	}
-	if !strings.Contains(fx.out.String(), "冷启动预算耗尽") {
-		t.Fatalf("错误文案应说明冷启动预算耗尽: %s", fx.out.String())
+	if strings.Contains(fx.out.String(), "-32001") {
+		t.Fatalf("已本地应答的 initialize 不应再收 -32001 错误帧: %s", fx.out.String())
 	}
+	// 显式失败仍由非 0 退出 + coldstart_timeout 任务记录承载（见下方断言）。
 	if !fx.lg.has("DISPATCH-COLDSTART-EXPIRE") {
 		t.Fatalf("应记超时日志: %v", fx.lg.lines)
 	}
@@ -258,6 +261,86 @@ func TestColdStartDeadAdapterRecycledFast(t *testing.T) {
 	}
 	if last.Phase != "end" || last.ExitCode == 0 {
 		t.Fatalf("应有非 0 退出的 end 记录: %+v", last)
+	}
+}
+
+// 2b. 项 4 复验补充：expire 路径不得对同一请求 id 双应答。
+//
+// 缺陷：initialize 已本地应答后仍留在 pending 表里，就绪 deadline 到点
+// teardown 会对同一 id 再回一条 -32001 → result+error 双应答（非致命，但
+// 违反 JSON-RPC 单应答）。修法：本地应答即从 pending/order 摘除；teardown
+// 只对真正未应答的 id 回错误，并记住已收场 id，丢弃 adapter 迟到应答。
+func TestColdStartExpireSingleReplyForLocallyAnsweredInit(t *testing.T) {
+	t.Setenv("BRIDGE_COLDSTART_INIT_BUDGET", "60ms")
+	t.Setenv("BRIDGE_COLDSTART_READY_BUDGET", "300ms")
+	t.Setenv("BRIDGE_COLDSTART_PROGRESS_EVERY", "100ms")
+	dir := t.TempDir()
+	fx := newColdStartFixture(t, deadColdStartAdapter(t, dir))
+
+	fx.write(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`)
+	if !fx.out.waitFor(t, `"agentCapabilities"`, 2*time.Second) {
+		t.Fatalf("冷启动窗口内应本地应答 initialize: %s", fx.out.String())
+	}
+	fx.wait(t, 10*time.Second)
+
+	out := fx.out.String()
+	if n := countRequestID(out, "1"); n != 1 {
+		t.Fatalf("同一请求 id 必须恰好一条应答（result+error 双应答是缺陷），实际 %d 条: %s", n, out)
+	}
+	if strings.Contains(out, "-32001") {
+		t.Fatalf("已本地应答的 initialize 不应再收错误帧: %s", out)
+	}
+	// 收场仍然显式：任务非 0 退出、按 coldstart_timeout 归因（不是沉默挂死）。
+	if fx.code == 0 {
+		t.Fatalf("冷启动超时必须非 0 退出: %q", fx.msg)
+	}
+	recs := taskRecords(t, fx.r.cfg.tasksPath)
+	if len(recs) == 0 || recs[len(recs)-1].ErrorCode != "coldstart_timeout" {
+		t.Fatalf("应按 coldstart_timeout 归因: %+v", recs)
+	}
+}
+
+// 2c. 单元：teardown 只对未应答请求回错误；已收场 id 的迟到 adapter 应答复丢弃。
+func TestColdStartExpireErrorsOnlyUnansweredAndDropsLateReply(t *testing.T) {
+	out := &streamSink{}
+	lg := &logRecorder{}
+	r := &acpRunner{cfg: &acpConfig{trace: "t-expire", agent: "qoder"}, rawOutWriter: out}
+	r.logf = lg.logf
+	cs := newColdStart(r, coldStartConfig{initBudget: 10 * time.Millisecond, readyBudget: time.Minute})
+	cs.observeClientLine([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	cs.observeClientLine([]byte(`{"jsonrpc":"2.0","id":2,"method":"session/new"}`))
+	cs.answerInitializeLocally(10 * time.Millisecond)
+	if n := countRequestID(out.String(), "1"); n != 1 {
+		t.Fatalf("本地应答应恰好一条: %s", out.String())
+	}
+
+	cs.mu.Lock()
+	cs.expireMsg = "冷启动预算耗尽（测试）"
+	cs.mu.Unlock()
+	cs.teardown()
+
+	// initialize 已本地应答：收场不得再回错误。
+	if n := countRequestID(out.String(), "1"); n != 1 {
+		t.Fatalf("已本地应答的 initialize 不得被收场重复应答，实际 %d 条: %s", n, out.String())
+	}
+	// session/new 真未应答：仍要拿到显式 -32001 错误（不丢失败信号）。
+	if n := countRequestID(out.String(), "2"); n != 1 {
+		t.Fatalf("未应答的 session/new 应收一条错误，实际 %d 条: %s", n, out.String())
+	}
+	if !strings.Contains(out.String(), "-32001") {
+		t.Fatalf("未应答请求应有 -32001 错误帧: %s", out.String())
+	}
+
+	// 收场后 adapter 迟到的同名应答必须丢弃，否则又是 error+result 双应答。
+	w := newColdStartWriter(out, cs)
+	if _, err := w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sid-late"}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRequestID(out.String(), "2"); n != 1 {
+		t.Fatalf("收场后迟到应答应被丢弃，id=2 实际 %d 条: %s", n, out.String())
+	}
+	if !lg.has("DISPATCH-COLDSTART-EXPIRE-DUP-DROP") {
+		t.Fatalf("应记迟到应答丢弃日志: %v", lg.lines)
 	}
 }
 

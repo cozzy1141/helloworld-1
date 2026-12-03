@@ -122,6 +122,7 @@ type coldStart struct {
 	localInitIDs map[string]bool   // 已本地应答过的 initialize 请求 id（重复应答按 id 丢弃）
 	pending      map[string]string // 未应答请求 id -> method（超时收场时逐条回错误）
 	order        []string          // pending 的插入顺序（保证错误帧顺序稳定，测试可断言）
+	closedIDs    map[string]bool   // teardown 已回错误的 id（adapter 迟到的同名应答必须丢弃）
 	prompts      int
 	progressN    int
 	stopped      bool
@@ -140,6 +141,7 @@ func newColdStart(r *acpRunner, cfg coldStartConfig) *coldStart {
 		deadline:     now.Add(cfg.readyBudget),
 		localInitIDs: map[string]bool{},
 		pending:      map[string]string{},
+		closedIDs:    map[string]bool{},
 		done:         make(chan struct{}),
 	}
 }
@@ -281,7 +283,19 @@ func (c *coldStart) answerInitializeLocally(waited time.Duration) {
 	c.localInit = true
 	for _, id := range ids {
 		c.localInitIDs[id] = true
+		// 已本地应答的请求不再算「未应答」：否则就绪 deadline 到点时
+		// teardown 会对同一个 id 再回一条错误 → 同一请求 id 双应答
+		// （result + error），严格 JSON-RPC 客户端会判协议错误。
+		delete(c.pending, id)
 	}
+	// 同步从顺序表里剔除，保证收场错误帧的顺序与 pending 一致。
+	kept := c.order[:0]
+	for _, key := range c.order {
+		if !c.localInitIDs[key] {
+			kept = append(kept, key)
+		}
+	}
+	c.order = kept
 	c.mu.Unlock()
 
 	prof, cached := c.r.initializeProfile()
@@ -322,7 +336,16 @@ func (c *coldStart) teardown() {
 		return
 	}
 	msg := c.expireMsg
-	ids := append([]string(nil), c.order...)
+	// 只对真正未应答的请求回错误：已被本地应答（initialize）或已收场过
+	// 的 id 跳过，避免同一 id 出现 result 之后又跟 error 的双应答。
+	ids := make([]string, 0, len(c.order))
+	for _, key := range c.order {
+		if c.localInitIDs[key] || c.closedIDs[key] {
+			continue
+		}
+		ids = append(ids, key)
+		c.closedIDs[key] = true
+	}
 	c.mu.Unlock()
 
 	c.r.logf("DISPATCH-COLDSTART-EXPIRE trace=%s %s", c.r.cfg.trace, msg)
@@ -363,10 +386,18 @@ func (c *coldStart) observeAdapterLine(line []byte) (keep bool) {
 	c.mu.Lock()
 	delete(c.pending, key)
 	dup := isInit && c.localInitIDs[key]
+	// teardown 已经对这条 id 回过错误，adapter 的迟到应答不能再透传，
+	// 否则又是同一 id 双应答。
+	closed := c.closedIDs[key]
 	if isInit && !c.initSeen {
 		c.initSeen = true
 	}
 	c.mu.Unlock()
+	if closed {
+		c.r.logf("DISPATCH-COLDSTART-EXPIRE-DUP-DROP trace=%s id=%s（已收场回过错误，丢弃 adapter 迟到应答）",
+			c.r.cfg.trace, key)
+		return false
+	}
 	if isInit {
 		c.r.logf("DISPATCH-COLDSTART-ADAPTER-READY trace=%s（adapter 自己回了 initialize，冷启动窗口结束）",
 			c.r.cfg.trace)
