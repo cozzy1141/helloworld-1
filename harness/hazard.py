@@ -599,6 +599,21 @@ def fit_model(
     """
     main = list(main_rows)
     prior = list(prior_rows)
+    if not main:
+        if not prior:
+            raise ValueError("主窗与先验窗都没有可用观测")
+        # 24h 主窗为空（冷启动/刚部署）：退化为只用先验窗，权重记 0。
+        prior_only = fit_pooled(prior, l2_beta=l2_beta)
+        return HazardModel(
+            params=prior_only.params,
+            main_fit=prior_only,
+            prior_fit=prior_only,
+            blend_weight=0.0,
+            frailty=shrink_account_frailty(
+                prior, prior_only.params, strength=frailty_strength
+            ),
+            frailty_strength=float(frailty_strength),
+        )
     main_fit = fit_pooled(main, l2_beta=l2_beta)
     # 先验窗必须复用主窗 scaler，否则 β 不在同一量纲上，混合没有意义。
     main_scaler = (main_fit.params.scaler_mean, main_fit.params.scaler_scale)
