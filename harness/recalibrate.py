@@ -399,3 +399,44 @@ def tau_matrix(
              "Kaggle 等排队分布由 queue_s 经验分位数 q50/q90 进入 τ 矩阵"]
     return {"interrupt_cost_min": interrupt_cost_min, "matrix": matrix,
             "derivation_chain": chain}
+
+
+def adapt_params_v3(
+    params: dict[str, Any],
+    phi: dict[str, Any],
+    rul: dict[str, Any],
+    takeover: dict[str, Any],
+    nv: dict[str, Any],
+    tau: dict[str, Any],
+) -> dict[str, Any]:
+    """参数适配器：汇总再标定结果为仿真器 params_v3 兼容结构（影子产物）。"""
+    providers: dict[str, Any] = {}
+    for prov, pdoc in (params.get("providers") or {}).items():
+        providers[prov] = {
+            "hazard_idle": list(pdoc.get("hazard_idle") or []),
+            "hazard_busy": list(pdoc.get("hazard_busy") or []),
+            "measured": bool(pdoc.get("measured", False)),
+        }
+    accts = (params.get("accounts") or {})
+    frailty = {p: {a: r.get("frailty") for a, r in (ad or {}).items()}
+               for p, ad in accts.items()}
+    return {
+        "schema": SCHEMA_PARAMS_V3,
+        "version": 3,
+        "shadow_only": True,
+        "source_params_version": params.get("version"),
+        "dispatch": {
+            "phi": phi["new"],
+            "rul_guard_survival": rul["new"],
+            "takeover_quantile": takeover["new"],
+        },
+        "newsvendor": {
+            "critical_quantile": nv["critical_quantile"],
+            "base_load_min_per_session": nv["base_load_min_per_session"],
+            "base_load_min_per_day": nv["base_load_min_per_day"],
+        },
+        "tau_matrix_s": tau["matrix"],
+        "providers": providers,
+        "frailty": frailty,
+        "baseline": {"p3_effective_min_per_day": P3_BASELINE_EFFECTIVE_MIN_PER_DAY},
+    }
