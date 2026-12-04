@@ -442,3 +442,52 @@ def build_parameters(records: Sequence[LeaseRecord], *, updated_at: str = "") ->
         "meta": meta,
     }
     return EstimateResult(parameters=params, diff=[])
+
+
+def _diff_params(prev: dict[str, Any], curr: dict[str, Any]) -> list[dict[str, Any]]:
+    """与上一版本参数表的逐项 diff（provider × cause × segment 危害变化）。"""
+    out: list[dict[str, Any]] = []
+    prev_prov = (prev or {}).get("providers", {})
+    for prov, table in curr.get("providers", {}).items():
+        old = prev_prov.get(prov, {})
+        for cause, vec in table.get("hazard_by_cause", {}).items():
+            old_vec = old.get("hazard_by_cause", {}).get(cause, [0.0] * N_SEGMENTS)
+            for s, (nv, ov) in enumerate(zip(vec, old_vec)):
+                if abs(nv - ov) > 1e-12:
+                    out.append({"provider": prov, "cause": cause, "segment": SEGMENT_LABELS[s], "old": ov, "new": nv})
+    return out
+
+
+def estimate_records(records: Iterable[LeaseRecord], prev: dict[str, Any] | None = None, **_: Any) -> EstimateResult:
+    """拟合 SNT-2 参数；prev 为上一版本参数表时产出 diff。"""
+    result = build_parameters(list(records))
+    result.diff.extend(_diff_params(prev or {}, result.parameters))
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    import datetime as _dt
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--survival-jsonl", nargs="+", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--diff-out", required=True)
+    args = parser.parse_args(argv)
+    records: list[LeaseRecord] = []
+    for path in args.survival_jsonl:
+        records.extend(load_jsonl(path))
+    prev = None
+    out_path = Path(args.out)
+    if out_path.exists():
+        prev = json.loads(out_path.read_text(encoding="utf-8"))
+    result = estimate_records(records, prev=prev)
+    result.parameters["updated_at"] = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result.parameters, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    Path(args.diff_out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.diff_out).write_text(json.dumps(result.diff, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
