@@ -56,6 +56,15 @@
 - 真机 console、page errors、network 均无异常；线上入口字节与本地新入口 sha256 一致。
 - 线上复验完成后才将分支标记 READY；监督串行派发合入段。
 
+## 段1执行记录（进行中）
+
+### 1.0 段1开工检查点
+
+- Gate0：显式远端 `HEAD` rc=0；`main=35b20c9`；重建分支=`ea04ede`。
+- 独占克隆：`/work/one-agent/rebuild-seg1-20261204T001001Z`，`tree:0 + sparse`，目标文件面已在位。
+- 构建策略：产物只用于本地校验和报告登记；本段不提交 `public/`，不部署，不写 `main`。
+- 本检查点随后普通 push 到 `oa-rebuild-20261203-r3`，并用 `ls-remote` 自证。
+
 ## 段0执行记录
 
 | 项 | 结果 |
