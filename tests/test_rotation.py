@@ -1712,3 +1712,87 @@ class ChurnP0Test(unittest.TestCase):
                 rot.budget_exhausted_reason(usage, exhausted.budget, cfg()),
                 f"hours 预算打顶必须拦住：{usage}",
             )
+
+
+class DrainExemptWiringTest(unittest.TestCase):
+    """Colab 排空豁免接线：空标记等价 / 标记命中生效且历史字段不误启。
+
+    判定只认 marker（经 sentinel.load_marker() 载入），租约记录上的历史
+    sentinel/skip_drain 字段不参与排空豁免判定。
+    """
+
+    def _use_marker(self, doc):
+        import json
+        import os
+        import tempfile
+
+        path = Path(tempfile.mkdtemp()) / "sentinel.json"
+        path.write_text(json.dumps(doc))
+        old = os.environ.get("COLAB_LAB_SENTINEL_STATE")
+        os.environ["COLAB_LAB_SENTINEL_STATE"] = str(path)
+        self.addCleanup(self._restore_env, old)
+        return path
+
+    @staticmethod
+    def _restore_env(old):
+        import os
+
+        if old is None:
+            os.environ.pop("COLAB_LAB_SENTINEL_STATE", None)
+        else:
+            os.environ["COLAB_LAB_SENTINEL_STATE"] = old
+
+    def _scenario(self, **lease_kw):
+        # active=Colab 哨兵账号临期（expires_at <= lead_s = 900s），
+        # 另一账号上有 READY warm：这是交接的标准触发点。
+        return (
+            cfg(),
+            [acc("cozzy1147", "colab-a"), acc("cozzy1180", "colab-b")],
+            [
+                lease("L1", "cozzy1147", "colab-a", expires_at=NOW + 60, **lease_kw),
+                lease("L2", "cozzy1180", "colab-b", role=rot.ROLE_WARM),
+            ],
+        )
+
+    def test_empty_marker_matches_missing_marker_baseline(self):
+        """空标记与现状逐字等价：动作序列与“无 marker”基线完全一致。"""
+        # 无 marker（默认环境）：临期 active + READY warm 照常 MarkDraining。
+        c0, a0, l0 = self._scenario()
+        baseline = rot.plan(NOW, c0, a0, l0)
+        self.assertTrue(
+            any(isinstance(a, rot.MarkDraining) for a in baseline.actions),
+            "基线：临期 active 应有 MarkDraining",
+        )
+
+        # 显式空标记 {"leases": {}}：与无 marker 逐字等价。
+        self._use_marker({"leases": {}})
+        c1, a1, l1 = self._scenario()
+        empty = rot.plan(NOW, c1, a1, l1)
+        self.assertEqual(
+            [type(a).__name__ for a in empty.actions],
+            [type(a).__name__ for a in baseline.actions],
+            "空标记动作序列必须与无 marker 基线一致",
+        )
+        self.assertEqual(empty.reason, baseline.reason)
+        self.assertTrue(any(isinstance(a, rot.MarkDraining) for a in empty.actions))
+
+    def test_marker_hit_exempts_drain_and_historical_field_does_not(self):
+        """标记命中 → 豁免生效；仅有历史字段而 marker 缺失 → 不误启。"""
+        # 1) 标记命中 active（provider=colab）→ 不再 MarkDraining。
+        self._use_marker({"leases": {"L1": {"provider": "colab", "slot": 2}}})
+        c1, a1, l1 = self._scenario()
+        hit = rot.plan(NOW, c1, a1, l1)
+        self.assertFalse(
+            any(isinstance(a, rot.MarkDraining) for a in hit.actions),
+            "marker 命中的 Colab 哨兵账号不得被 MarkDraining",
+        )
+        self.assertIn("drain-exempt", hit.reason)
+
+        # 2) 仅有历史 sentinel/skip_drain 字段、marker 缺失 → 不重新启用豁免。
+        self._use_marker({"leases": {}})
+        c2, a2, l2 = self._scenario(sentinel=True, skip_drain=True)
+        hist = rot.plan(NOW, c2, a2, l2)
+        self.assertTrue(
+            any(isinstance(a, rot.MarkDraining) for a in hist.actions),
+            "历史 sentinel/skip_drain 字段不得在 marker 缺失时重新启用排空豁免",
+        )
