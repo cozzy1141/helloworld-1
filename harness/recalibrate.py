@@ -121,3 +121,115 @@ def _quantile_interp(sorted_qs: list[tuple[float, float]], q: float) -> float | 
                 return v0
             return v0 + (v1 - v0) * (q - p0) / (p1 - p0)
     return pts[-1][1]
+
+
+# —— Block 3：影子校准曲线 + Φ 再标定（只出报告，不改生产） ——
+
+
+def predicted_interruption(rec: dict[str, Any], params: dict[str, Any]) -> float:
+    """单条租约的模型预测中断率 = 1 - S(duration)（乘账号 frailty）。"""
+    s = lp.survival_at(
+        rec.get("provider", "colab"),
+        rec.get("account"),
+        rec["duration_s"],
+        busy=bool(rec.get("busy")),
+        params=params,
+    )
+    return 1.0 - s
+
+
+def calibration_curve(
+    records: list[dict[str, Any]],
+    params: dict[str, Any],
+    *,
+    n_bins: int = CALIBRATION_BINS,
+    min_bin_n: int = MIN_BIN_N,
+    red_bias: float = CALIBRATION_RED_BIAS,
+) -> list[dict[str, Any]]:
+    """影子校准曲线：按预测中断率排序等频分箱，箱内实际中断率 vs 预测均值。
+
+    每箱：{bin, n, pred_mean, actual_rate, bias, red}；
+    bias = (actual - pred) / pred（pred>0），|bias|>red_bias 且 n>=min_bin_n 标红。
+    """
+    scored = [(predicted_interruption(r, params), r) for r in records]
+    scored.sort(key=lambda t: t[0])
+    n = len(scored)
+    if n == 0:
+        return []
+    n_bins = max(1, min(n_bins, n))
+    bins: list[dict[str, Any]] = []
+    for b in range(n_bins):
+        lo = b * n // n_bins
+        hi = (b + 1) * n // n_bins
+        chunk = scored[lo:hi]
+        if not chunk:
+            continue
+        preds = [p for p, _ in chunk]
+        pred_mean = sum(preds) / len(preds)
+        actual = sum(1 for _, r in chunk if r.get("died")) / len(chunk)
+        bias = (actual - pred_mean) / pred_mean if pred_mean > 0 else None
+        red = bias is not None and abs(bias) > red_bias and len(chunk) >= min_bin_n
+        bins.append({
+            "bin": b,
+            "n": len(chunk),
+            "pred_min": min(preds),
+            "pred_max": max(preds),
+            "pred_mean": pred_mean,
+            "actual_rate": actual,
+            "bias": bias,
+            "red": red,
+        })
+    return bins
+
+
+def recalibrate_phi(
+    curve: list[dict[str, Any]],
+    *,
+    current_phi: float = CURRENT_PHI,
+    clamp: tuple[float, float] = PHI_SCALE_CLAMP,
+) -> dict[str, Any]:
+    """Φ 再标定：事件加权校准比 ratio = Σ实际死亡 / Σ预测中断，Φ_new = Φ·ratio。
+
+    实际中断多于预测（ratio>1）说明模型低估风险 → 提高 Φ（更厌恶风险派发）；
+    反之降低。钳制在 current_phi·clamp 区间。红箱存在时给出再标定建议，
+    但**只写进报告，绝不自动改参**。
+    """
+    chain: list[str] = [
+        f"现值 Φ = {current_phi}（H2 广义成本派发危害惩罚，归一化权重）",
+        "校准比 ratio = Σ箱内实际死亡数 / Σ箱内 n·pred_mean（事件加权，比逐箱均值更稳）",
+    ]
+    num = 0.0
+    den = 0.0
+    for b in curve:
+        num += b["n"] * b["actual_rate"]
+        den += b["n"] * b["pred_mean"]
+    ratio = (num / den) if den > 0 else 1.0
+    raw = current_phi * ratio
+    lo, hi = clamp[0] * current_phi, clamp[1] * current_phi
+    new = min(max(raw, lo), hi)
+    clamped = new != raw
+    chain.append(f"ratio = {num:.3f} / {den:.3f} = {ratio:.6f}")
+    chain.append(f"Φ_raw = {current_phi} × {ratio:.6f} = {raw:.6f}"
+                 + (f" → 钳制到 [{lo:.3f}, {hi:.3f}] = {new:.6f}" if clamped else ""))
+    red_bins = [b["bin"] for b in curve if b.get("red")]
+    suggestion = None
+    if red_bins:
+        worst = max((b for b in curve if b.get("red")),
+                    key=lambda b: abs(b["bias"] or 0.0))
+        suggestion = (
+            f"红箱 {red_bins}（最大偏差箱 {worst['bin']}，bias={worst['bias']:.1%}）："
+            f"建议 Φ 再标定为 {new:.4f}（现值 {current_phi}），影子观察 ≥24h 后 "
+            "再按 canary 单账号纪律灰度，只出报告不改生产"
+        )
+        chain.append(suggestion)
+    return {
+        "name": "phi_hazard_penalty",
+        "current": current_phi,
+        "new": new,
+        "diff": new - current_phi,
+        "ratio": ratio,
+        "clamped": clamped,
+        "red_bins": red_bins,
+        "suggestion": suggestion,
+        "derivation_chain": chain,
+    }
