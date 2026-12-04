@@ -69,3 +69,20 @@ if any(self._holding(account, slot) is not None for slot in range(account.max_co
 - 通过数差 +4 = 本修复新增的 4 个单测（3 个 pick 回归 + 1 个 claim TTL 探针），无任何既有测试被改坏。
 - 说明：main 已由 fb149d8 前移到 e298551（SNT-3 合入 conv3132，仅新增 `harness/sentinel.py`、`tests/test_sentinel.py` 与 reports，**未触碰** `harness/kaggle_lease.py` / claim TTL 相关文件），故本分支已 rebase 到 e298551 并重跑定向与双侧全量，数字均为 rebase 后本回合实跑。
 
+## 6. 合入与 GHCR 车任务书（本分支不执行，仅任务书）
+
+1. 评审通过后将 `fix/kaggle-pick-ttl-foldback-20261205` 合入 main（Squash 或 merge 均可，保留本报告）。
+2. 合入后以**仓库代码**重新构建控制器镜像并推送 GHCR（tag 按既有流水线规则，如 `kaggle-controller:<commit-sha>`）。
+3. 部署侧以新镜像重启 Kaggle 控制器（替换宿主上的热修进程，使 `all(...)` 与 7200 TTL 从仓库代码生效，不再依赖热补丁）。
+4. 冒烟（不启动新 Kaggle kernel，只观察既有接班链路）：
+   - 制造一次槽位退役（既有 kernel 终态或手动 stop 一个槽位），观察接班反应应 **≤ 一个 tick（约 16s 量级）**，`successor_attempts` 不再连续累加；
+   - 核对控制器日志/状态文件中 queue/register/claim 窗口均为 **7200s**，claim 签发 TTL 为 7200 且不超过 `MAX_TTL_S=7200`；
+   - 冒烟通过标准：接班反应恢复热修后水平、TTL 三值 7200、定向测试在镜像内环境仍 81 passed。
+5. 回滚预案：若冒烟异常，回滚到上一镜像 tag（彼时宿主热修仍在，`any->all` 不回归）；但 TTL 会随旧镜像回到 3600/5400/5400，需一并知晓。
+
+## 7. 纪律与安全
+
+- 全程只推 `fix/kaggle-pick-ttl-foldback-20261205` 分支；未合 main、未部署、未重启任何控制器、未启动 Kaggle kernel。
+- 密钥/token/nonce 明文未进入代码、报告、提交或日志（既有 `_redact` 闸门保持有效；新增测试使用假 nonce 常量）。
+- Gate0 复核（本回合）：凭据落位 `~/.config/git/credentials`（0600），`git ls-remote` rc=0，分支头推进 e6a4d49 → cb3e058（rebase）→ 报告提交。
+
