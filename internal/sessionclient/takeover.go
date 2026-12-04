@@ -34,11 +34,10 @@ const takeoverMaxLine = proto.MaxFrame
 
 // takeoverIO 实现 TakeoverIO。
 type takeoverIO struct {
-	p     *pump
-	c     *conn
-	ws    *websocket.Conn
-	seq   bool // 对端是 seqMode（可恢复协议 >= 1）
-	alive func()
+	p   *pump
+	c   *conn
+	ws  *websocket.Conn
+	seq bool // 对端是 seqMode（可恢复协议 >= 1）
 	// buf 保存跨帧的半行。执行端按 32KB 读 stdout 后逐块发帧，帧边界与
 	// NDJSON 行边界无关：一条响应很可能被切成两帧。旧实现把每帧当一行
 	// 返回，半行 JSON 解析失败后被丢弃，awaitACPResult 永远等不到结果
@@ -84,9 +83,6 @@ func (t *takeoverIO) ReadLine(timeout time.Duration) ([]byte, error) {
 		_, data, err := t.ws.ReadMessage()
 		if err != nil {
 			return nil, err
-		}
-		if t.alive != nil {
-			t.alive()
 		}
 		t.p.noteFrame()
 		f, perr := proto.Parse(data)
@@ -160,13 +156,13 @@ func exitCodeOrOne(data []byte) int {
 //
 // legacy 对端（旧执行端没有可恢复协议）不接管：它没有 Welcome/序号，
 // 会话也无法在另一端重建，交给调用方按旧语义处置。
-func (p *pump) runTakeover(c *conn, ws *websocket.Conn, seqMode bool, alive func()) error {
+func (p *pump) runTakeover(c *conn, ws *websocket.Conn, seqMode bool) error {
 	if !seqMode {
 		return errors.New("legacy executor does not support takeover")
 	}
 	if p.cfg.Takeover == nil {
 		return nil
 	}
-	t := &takeoverIO{p: p, c: c, ws: ws, seq: seqMode, alive: alive}
+	t := &takeoverIO{p: p, c: c, ws: ws, seq: seqMode}
 	return p.cfg.Takeover(t)
 }

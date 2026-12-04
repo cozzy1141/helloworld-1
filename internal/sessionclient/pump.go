@@ -696,11 +696,12 @@ func (p *pump) serve(ctx context.Context, ws *websocket.Conn) (out outcome) {
 	// 只在迁移后的第一条连接上做一次；接管期间读到的帧由调用方消费
 	//（session/load 会回放历史消息，转发会让 codeg 看到重复内容）。
 	if cfg.Takeover != nil && !p.establishedBefore {
-		if err := p.runTakeover(c, ws, seqMode, alive); err != nil {
+		if err := p.runTakeover(c, ws, seqMode); err != nil {
 			cfg.Logf("SESSION-TAKEOVER-FAILED %s err=%v", p.logPrefix(), err)
 			cfg.Event(sessionlog.KindDisconnect, "takeover failed: "+err.Error(), true)
 			return outcome{kind: outFatal, err: fmt.Errorf("takeover failed: %w", err)}
 		}
+		alive() // takeover reads use their own shorter deadlines
 		cfg.Logf("SESSION-TAKEOVER-OK %s", p.logPrefix())
 	}
 	p.startStdinSender(&bg, done, c, ws, stdinOff)
