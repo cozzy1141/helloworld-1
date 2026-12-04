@@ -52,3 +52,19 @@ class HandCalcTest(unittest.TestCase):
         expect = 14.5 + (0.75 - 0.5) / (0.9 - 0.5) * (35.8 - 14.5)
         self.assertTrue(close(nv["base_load_min_per_session"], expect))
         self.assertTrue(close(nv["base_load_min_per_day"], expect * 100))
+
+
+class PhiRecalibrationTest(unittest.TestCase):
+    def test_handcalc_ratio_and_clamp(self):
+        curve = [{"n": 10, "actual_rate": 0.3, "pred_mean": 0.2}]
+        result = rc.recalibrate_phi(curve, current_phi=1.0)
+        self.assertTrue(close(result["ratio"], 1.5))
+        self.assertTrue(close(result["new"], 1.5))
+        self.assertFalse(result["clamped"])
+
+        extreme = rc.recalibrate_phi(
+            [{"n": 10, "actual_rate": 1.0, "pred_mean": 0.1}], current_phi=1.0
+        )
+        self.assertTrue(close(extreme["ratio"], 10.0))
+        self.assertTrue(close(extreme["new"], 2.0))
+        self.assertTrue(extreme["clamped"])
