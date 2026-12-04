@@ -345,3 +345,57 @@ def newsvendor_target(
         "stale": per_sess is None,
         "derivation_chain": chain,
     }
+
+
+def young_daly_tau(cost_min: float, mean_queue_min: float) -> float:
+    """Young–Daly 近似：τ ≈ √(2·C·M)，C=单次中断损失有效分钟，M=平均排队分钟。"""
+    return math.sqrt(2.0 * max(0.0, float(cost_min)) * max(0.0, float(mean_queue_min)))
+
+
+def _empirical_quantile(sorted_vals: list[float], q: float) -> float | None:
+    if not sorted_vals:
+        return None
+    pos = q * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1 - frac) + sorted_vals[hi] * frac
+
+
+def tau_matrix(
+    records: list[dict[str, Any]],
+    params: dict[str, Any],
+    *,
+    interrupt_cost_min: float = DEFAULT_INTERRUPT_COST_MIN,
+) -> dict[str, Any]:
+    """τ 矩阵：每 provider 的 Young–Daly τ（由 queue_s 经验均值进 M）+
+    queue_s 经验分位数（q50/q90，Kaggle 排队分布入口），与现值 tau_s 对账 diff。"""
+    tau_s = params.get("tau_s") or {}
+    by_prov: dict[str, list[float]] = {}
+    for r in records:
+        q = r.get("queue_s")
+        if q is None:
+            continue
+        by_prov.setdefault(r.get("provider", "colab"), []).append(float(q))
+    matrix: dict[str, Any] = {}
+    for prov in sorted(set(tau_s) | set(by_prov)):
+        qs = sorted(by_prov.get(prov, []))
+        m_min = (sum(qs) / len(qs) / 60.0) if qs else 0.0
+        yd = young_daly_tau(interrupt_cost_min, m_min)
+        cur = float(tau_s.get(prov, 0.0) or 0.0)
+        q50 = _empirical_quantile(qs, 0.5) if qs else None
+        q90 = _empirical_quantile(qs, 0.9) if qs else None
+        matrix[prov] = {
+            "queue_n": len(qs),
+            "queue_q50_s": q50,
+            "queue_q90_s": q90,
+            "mean_queue_min": m_min,
+            "young_daly_tau_s": yd,
+            "current_tau_s": cur,
+            "diff_s": (yd - cur) if cur > 0 else None,
+        }
+    chain = [f"C = {interrupt_cost_min} 分钟/次（可注入 --interrupt-cost-min）",
+             "τ_p = √(2·C·M_p)，M_p = 该 provider queue_s 经验均值(分钟)；"
+             "Kaggle 等排队分布由 queue_s 经验分位数 q50/q90 进入 τ 矩阵"]
+    return {"interrupt_cost_min": interrupt_cost_min, "matrix": matrix,
+            "derivation_chain": chain}
