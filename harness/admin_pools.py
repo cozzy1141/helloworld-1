@@ -234,3 +234,48 @@ def load_budget(path: str | Path) -> dict[str, Any]:
         if isinstance(accounts, dict)
         else {},
     }
+
+
+def load_pool_accounts(provider: str, paths: PoolPaths) -> list[dict[str, Any]]:
+    """账号元数据（slug/开关/日限额）；只读配置，**从不打开 token 文件**。"""
+    if provider == "kaggle":
+        doc = _read_json(paths.kaggle_accounts_file, {})
+        default_limit = int(_number(doc.get("max_starts_per_day"), 10)) if isinstance(doc, dict) else 10
+        rows = doc.get("accounts") if isinstance(doc, dict) else []
+        out = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not SLUG_RE.match(str(row.get("slug") or "")):
+                continue
+            out.append({
+                "slug": str(row["slug"]).lower(),
+                "username": str(row.get("username") or row["slug"]),
+                "enabled": bool(row.get("enabled", True)),
+                "limit": int(_number(row.get("max_starts_per_day"), default_limit)),
+                "max_concurrent": max(1, int(_number(row.get("max_concurrent"), 1))),
+            })
+        return out
+    if provider == "modelscope":
+        doc = _read_json(paths.modelscope_sites_file, {})
+        default_limit = int(_number(doc.get("max_deploys_per_day"), 20)) if isinstance(doc, dict) else 20
+        rows = doc.get("accounts") if isinstance(doc, dict) else []
+        out = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not SLUG_RE.match(str(row.get("slug") or "")):
+                continue
+            out.append({
+                "slug": str(row["slug"]).lower(),
+                "site": str(row.get("site") or "cn").lower(),
+                "owner": str(row.get("owner") or row["slug"]),
+                "enabled": bool(row.get("enabled", True)),
+                "limit": int(_number(row.get("max_deploys_per_day"), default_limit)),
+                "max_concurrent": max(1, int(_number(row.get("max_concurrent"), 1))),
+            })
+        return out
+    return []
+
+
+def account_limit(provider: str, slug: str, paths: PoolPaths) -> int:
+    for row in load_pool_accounts(provider, paths):
+        if row["slug"] == slug:
+            return int(row.get("limit") or 0)
+    return 0
