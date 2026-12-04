@@ -242,7 +242,7 @@ func (t *migrationTried) refresh(current map[leaseGeneration]bool) {
 			clear(t.attempts)
 		} else {
 			for lease := range t.attempts {
-				if current[lease] != t.previous[lease] {
+				if current[lease] && !t.previous[lease] {
 					delete(t.attempts, lease)
 				}
 			}
