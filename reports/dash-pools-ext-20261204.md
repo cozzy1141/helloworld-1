@@ -9,7 +9,7 @@
 - 开工基线：`fix/dash-policy-known-20261204`，头 `c12ed32`（rebase 目标，含 a3eb7ed 与 0f93bc6）
 - 三池父分支头：`feat/dash-three-pool-20261203`，头 `e0b1fd99289bde67c5d109f3a18f1d4a6f82b3db`
 - Gate0：通过，`git ls-remote` rc=0。
-- 骨架：已建立；恢复会话 checkpoint 已推送，实现分块进行中。
+- 骨架：已建立；恢复会话 checkpoint 已推送，实现分块进行中（resume2：工作树已对齐远端头 74036c6，基线 c12ed32 在祖先链）。
 
 ## 范围
 
