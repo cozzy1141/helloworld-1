@@ -254,6 +254,16 @@ class _StubClaim(BaseHTTPRequestHandler):
         return
 
 
+class _FakeSecrets:
+    def __init__(self, values):
+        self.values = values
+
+    def get_secret(self, name):
+        if name not in self.values:
+            raise KeyError(name)
+        return self.values[name]
+
+
 class BootstrapClaimTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -274,6 +284,79 @@ class BootstrapClaimTest(unittest.TestCase):
     def _respond(self, status=200, doc=None):
         self.httpd.status = status
         self.httpd.respond = json.dumps(doc if doc is not None else {}).encode()
+
+    def test_read_claim_dataset_accepts_exact_four_field_document(self):
+        path = Path(self._tmp.name) / "bridge-claim.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "claim_url": self.url,
+                    "claim_backend": "kaggle",
+                    "lease_id": "owner/kernel",
+                    "nonce": "dataset-nonce",
+                }
+            )
+        )
+        old_glob = self.mod.CLAIM_DATASET_GLOB
+        self.mod.CLAIM_DATASET_GLOB = str(path)
+        try:
+            self.assertEqual(
+                self.mod.read_claim_dataset(),
+                {
+                    "claim_url": self.url,
+                    "claim_backend": "kaggle",
+                    "lease_id": "owner/kernel",
+                    "nonce": "dataset-nonce",
+                },
+            )
+        finally:
+            self.mod.CLAIM_DATASET_GLOB = old_glob
+
+    def test_read_claim_dataset_rejects_extra_field(self):
+        path = Path(self._tmp.name) / "bridge-claim.json"
+        path.write_text(json.dumps({
+            "claim_url": self.url,
+            "claim_backend": "kaggle",
+            "lease_id": "owner/kernel",
+            "nonce": "dataset-nonce",
+            "extra": "reject-me",
+        }))
+        self.assertEqual(self.mod.read_claim_dataset(str(path)), {})
+
+    def test_read_claim_dataset_requires_lease_id(self):
+        path = Path(self._tmp.name) / "bridge-claim.json"
+        path.write_text(json.dumps({
+            "claim_url": self.url,
+            "claim_backend": "kaggle",
+            "nonce": "dataset-nonce",
+        }))
+        self.assertEqual(self.mod.read_claim_dataset(str(path)), {})
+
+    def test_acquire_relay_reads_dataset_claim_when_env_is_empty(self):
+        path = Path(self._tmp.name) / "bridge-claim.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "claim_url": self.url,
+                    "claim_backend": "kaggle",
+                    "lease_id": "owner/kernel",
+                    "nonce": "dataset-nonce",
+                }
+            )
+        )
+        old_glob = self.mod.CLAIM_DATASET_GLOB
+        self.mod.CLAIM_DATASET_GLOB = str(path)
+        self._respond(200, {"relay_token": "tok-from-dataset-claim", "backend": "kaggle"})
+        try:
+            token, source, meta = self.mod.acquire_relay(
+                claim_url="", claim_nonce="", claim_backend="kaggle"
+            )
+        finally:
+            self.mod.CLAIM_DATASET_GLOB = old_glob
+        self.assertEqual(token, "tok-from-dataset-claim")
+        self.assertEqual(source, "claim")
+        self.assertEqual(meta["relay_token"], "tok-from-dataset-claim")
+        self.assertEqual(self.httpd.seen, {"nonce": "dataset-nonce", "backend": "kaggle"})
 
     def test_claim_config_parses_response(self):
         self._respond(
@@ -320,41 +403,71 @@ class BootstrapClaimTest(unittest.TestCase):
                 claim_url=self.url,
                 claim_nonce="n",
                 claim_backend="kaggle",
-                allow_dataset=True,
             )
 
-    def test_acquire_relay_env_fallback(self):
-        old = os.environ.get("BRIDGE_RELAY_TOKEN")
-        os.environ["BRIDGE_RELAY_TOKEN"] = "env-token-value"
-        try:
-            token, source, meta = self.mod.acquire_relay(
-                claim_url="", claim_nonce="", allow_dataset=False
+    def test_acquire_relay_uses_environment_claim_before_other_sources(self):
+        env = {
+            "BRIDGE_CLAIM_URL": self.url,
+            "BRIDGE_CLAIM_NONCE": "env-nonce",
+            "BRIDGE_CLAIM_BACKEND": "kaggle",
+        }
+        self._respond(200, {"relay_token": "tok-from-env-claim", "backend": "kaggle"})
+        token, source, meta = self.mod.acquire_relay(
+            environ=env,
+            secrets_client=_FakeSecrets({
+                "BRIDGE_CLAIM_URL": "secret-url",
+                "BRIDGE_CLAIM_NONCE": "secret-nonce",
+            }),
+            dataset_reader=lambda: {
+                "claim_url": "dataset-url",
+                "claim_backend": "kaggle",
+                "lease_id": "owner/kernel",
+                "nonce": "dataset-nonce",
+            },
+        )
+        self.assertEqual(token, "tok-from-env-claim")
+        self.assertEqual(source, "claim")
+        self.assertEqual(meta["relay_token"], "tok-from-env-claim")
+        self.assertEqual(self.httpd.seen, {"nonce": "env-nonce", "backend": "kaggle"})
+
+    def test_acquire_relay_uses_user_secrets_when_environment_is_incomplete(self):
+        secrets = _FakeSecrets({
+            "BRIDGE_CLAIM_URL": self.url,
+            "BRIDGE_CLAIM_NONCE": "secret-nonce",
+            "BRIDGE_CLAIM_BACKEND": "kaggle",
+        })
+        self._respond(200, {"relay_token": "tok-from-secrets", "backend": "kaggle"})
+        token, source, _ = self.mod.acquire_relay(
+            environ={"BRIDGE_CLAIM_URL": self.url}, secrets_client=secrets
+        )
+        self.assertEqual(token, "tok-from-secrets")
+        self.assertEqual(source, "claim")
+        self.assertEqual(self.httpd.seen, {"nonce": "secret-nonce", "backend": "kaggle"})
+
+    def test_missing_claim_config_lists_sources_without_values(self):
+        secret = "secret-nonce-must-not-appear"
+        with self.assertRaises(self.mod.ClaimConfigurationError) as ctx:
+            self.mod.acquire_relay(
+                environ={"BRIDGE_CLAIM_NONCE": secret},
+                secrets_client=_FakeSecrets({}),
+                dataset_reader=lambda: {},
             )
-        finally:
-            if old is None:
-                del os.environ["BRIDGE_RELAY_TOKEN"]
-            else:
-                os.environ["BRIDGE_RELAY_TOKEN"] = old
-        self.assertEqual(token, "env-token-value")
-        self.assertEqual(source, "env:BRIDGE_RELAY_TOKEN")
-        self.assertIsNone(meta)
+        msg = str(ctx.exception)
+        self.assertIn("environment:BRIDGE_CLAIM_URL+BRIDGE_CLAIM_NONCE", msg)
+        self.assertIn("secrets:BRIDGE_CLAIM_URL+BRIDGE_CLAIM_NONCE", msg)
+        self.assertIn("dataset:/kaggle/input/<dataset-slug>/bridge-claim.json", msg)
+        self.assertNotIn(secret, msg)
 
-    def test_read_relay_token_dataset_gated(self):
-        tokfile = Path(self._tmp.name) / "relay.token"
-        tokfile.write_text("dataset-token-value")
-        old_paths = self.mod.TOKEN_PATHS
-        old_env = os.environ.pop("BRIDGE_RELAY_TOKEN", None)
-        self.mod.TOKEN_PATHS = (str(tokfile),)
-        try:
-            self.assertEqual(self.mod.read_relay_token(fallback_dataset=False), ("", ""))
-            token, source = self.mod.read_relay_token(fallback_dataset=True)
-            self.assertEqual(token, "dataset-token-value")
-            self.assertTrue(source.startswith("file:"))
-        finally:
-            self.mod.TOKEN_PATHS = old_paths
-            if old_env is not None:
-                os.environ["BRIDGE_RELAY_TOKEN"] = old_env
+    def test_relay_token_env_cannot_bypass_claim(self):
+        with self.assertRaises(self.mod.ClaimConfigurationError):
+            self.mod.acquire_relay(
+                environ={"BRIDGE_RELAY_TOKEN": "token-must-not-bypass-claim"},
+                secrets_client=_FakeSecrets({}),
+                dataset_reader=lambda: {},
+            )
 
+    def test_read_relay_token_symbol_is_removed(self):
+        self.assertFalse(hasattr(self.mod, "read_relay_token"))
     def test_apply_claim_overrides_globals(self):
         self.mod._apply_claim(
             {
