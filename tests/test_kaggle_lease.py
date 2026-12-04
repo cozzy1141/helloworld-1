@@ -833,3 +833,42 @@ def test_kernel_builder_rejects_missing_bootstrap(tmp_path):
     acct = make_account(tmp_path)
     with pytest.raises(FileNotFoundError):
         builder.build(acct, "s", kl.KaggleLeaseConfig(), kl.KernelNonceChannel())
+
+
+def test_empty_sentinel_marker_keeps_existing_drain_behavior(tmp_path, monkeypatch):
+    marker = tmp_path / "sentinel.json"
+    marker.write_text("{}")
+    monkeypatch.setenv("COLAB_LAB_SENTINEL_STATE", str(marker))
+    ctrl, api, _ = make_ctrl(tmp_path, session_count=lambda rec: 1)
+    rec = active_lease(ctrl)
+    before = set(rec)
+    ctrl._tick_lease(rec, T0 + ctrl.cfg.drain_at_s + 1)
+    assert rec["draining"] is True
+    assert "sentinel" not in set(rec) - before
+    assert "skip_drain" not in rec
+
+
+def test_marker_hit_applies_policy_and_allows_lost_takeover(tmp_path, monkeypatch):
+    marker = tmp_path / "sentinel.json"
+    ctrl, api, _ = make_ctrl(tmp_path)
+    rec = active_lease(ctrl)
+    marker.write_text(json.dumps({"leases": {rec["id"]: {"provider": "kaggle", "slot": 2}}}))
+    monkeypatch.setenv("COLAB_LAB_SENTINEL_STATE", str(marker))
+    api.statuses[rec["ref"]] = "error"
+    ctrl._tick_lease(rec, T0 + 1)
+    assert rec["expires_at"] == int(T0 + 13 * 3600)
+    assert rec["drain_at"] == rec["expires_at"]
+    assert rec["skip_drain"] is True
+    assert rec["sentinel_mode"] == "idle"  # generation 1
+    assert rec["status"] == kl.LEASE_LOST
+    assert rec["successor_needed"] is True
+
+
+def test_marker_enables_slot_two_placeholder(tmp_path, monkeypatch):
+    marker = tmp_path / "sentinel.json"
+    marker.write_text(json.dumps({"leases": {"sentinel-id": {"provider": "kaggle"}}}))
+    monkeypatch.setenv("COLAB_LAB_SENTINEL_STATE", str(marker))
+    account = make_account(tmp_path, max_concurrent=3)
+    ctrl, api, _ = make_ctrl(tmp_path, [account])
+    assert ctrl._ensure_pool(T0) == 2
+    assert {int(row["slot"]) for row in ctrl.store.all()} == {0, 1}
