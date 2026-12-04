@@ -302,23 +302,15 @@ find "$d" -maxdepth 3 -type f \( -name "*_$id.jsonl" -o -name "$id.jsonl" \) -pr
 	return p
 }
 
-// rebind 在迁移到新租约后重置游标：新租约上文件是从零写的一份新文件。
-func (s *sessionSyncer) rebind() {
-	s.pullMu.Lock()
-	defer s.pullMu.Unlock()
-	s.mu.Lock()
-	s.root, s.remotePath, s.missing = "", "", false
-	if s.puller != nil {
-		s.puller.Reset()
-	}
-	s.mu.Unlock()
-}
-
 // pushSession 把控制面会话文件写到目标租约，返回远端路径。
 //
 // 迁移前调用：新租约上的 pi 用 session/load 恢复这条会话，文件必须落在
 // 它的 sessions 根下、header id 必须等于 ACP sessionId。
 func (s *sessionSyncer) pushSession(ctx context.Context, c *client.Client, remoteCwd string) (string, bool, error) {
+	return s.pushSessionForLoad(ctx, c, remoteCwd, false)
+}
+
+func (s *sessionSyncer) pushSessionForLoad(ctx context.Context, c *client.Client, remoteCwd string, requireSaved bool) (string, bool, error) {
 	s.mu.Lock()
 	p := s.puller
 	s.mu.Unlock()
@@ -330,6 +322,9 @@ func (s *sessionSyncer) pushSession(ctx context.Context, c *client.Client, remot
 	degraded := false
 	data, ok := p.ForPush(remoteCwd)
 	if !ok {
+		if requireSaved {
+			return "", false, fmt.Errorf("stdin offset gap requires a saved session")
+		}
 		// conv 1816：首回合内死亡，控制面没有副本。不能直接 budget_exhausted
 		// -> cancelled；先补一份空会话（同 sid），迁移后由调用方重放/继续
 		// 那个被打断的 prompt。

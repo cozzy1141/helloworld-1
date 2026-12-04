@@ -482,6 +482,13 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	// session/load 因此缺 mcpServers 被 adapter 回 -32602）。
 	in := r.migrationInputs()
 	fullLoad := res.ErrorCode == "stdin_offset_gap"
+	if fullLoad && src != nil {
+		if s := r.currentSyncer(); s != nil {
+			ctx, cancel := context.WithDeadline(r.ctx, deadline)
+			s.pull(ctx, src, "stdin_offset_gap")
+			cancel()
+		}
+	}
 	cur, curName := src, srcName
 	last := res
 	announced := false
@@ -528,8 +535,14 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		// 再做 session/load（否则新 adapter 只会回 unknown sessionId）。
 		remotePath := ""
 		degraded := false
-		if s := r.currentSyncer(); s != nil {
-			rp, deg, perr := s.pushSession(r.ctx, c, r.cfg.remoteCwd)
+		s := r.currentSyncer()
+		if fullLoad && s == nil {
+			cleanupEnvFile(c, envPath)
+			r.logf("MIGRATE-LOAD-FAILED trace=%s to=%s err=stdin offset gap requires a session syncer", r.cfg.trace, tgtName)
+			continue
+		}
+		if s != nil {
+			rp, deg, perr := s.pushSessionForLoad(r.ctx, c, r.cfg.remoteCwd, fullLoad)
 			if perr != nil {
 				r.logf("MIGRATE-SESSION-PUSH-ERR trace=%s to=%s err=%v", r.cfg.trace, tgtName, perr)
 				r.migrateEvent("push-session", curName, tgtName, time.Since(step), perr.Error(), true)
@@ -540,11 +553,6 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			remotePath = rp
 			degraded = deg
 			r.logf("MIGRATE-SESSION-PUSH trace=%s to=%s path=%s degraded=%v", r.cfg.trace, tgtName, remotePath, degraded)
-			if degraded && fullLoad {
-				cleanupEnvFile(c, envPath)
-				r.logf("MIGRATE-LOAD-FAILED trace=%s to=%s err=stdin offset gap requires a saved session", r.cfg.trace, tgtName)
-				continue
-			}
 			if degraded {
 				r.logf("MIGRATE-DEGRADED trace=%s reason=no_session_file action=empty_session+replay sid=%s", r.cfg.trace, r.currentSID())
 				r.migrateEvent("degraded", curName, tgtName, time.Since(step), "no_session_file: empty session + replay", false)

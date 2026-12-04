@@ -2851,7 +2851,9 @@ func (r *acpRunner) runSession(ctx context.Context, c *client.Client, argv []str
 		PingEvery:          25 * time.Second,
 	})
 	close(stopSample)
-	r.activeClient.Store(nil)
+	if res.ErrorCode != "stdin_offset_gap" {
+		r.activeClient.Store(nil)
+	}
 	if r.flushOut != nil {
 		_ = r.flushOut()
 	}

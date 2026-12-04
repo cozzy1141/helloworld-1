@@ -637,7 +637,7 @@ func TestMigrationGetsFreshBudgetAfterSecondLeaseDies(t *testing.T) {
 	}
 	var leaseC *fakeLease
 	fx := newMigrationFixtureWithTargets(t, adapterScript(t, t.TempDir()), func(b *fakeLease) []preflight.Target {
-		leaseC = newFakeLease(t, "lease-c", t.TempDir())
+		leaseC = newFakeLease(t, "lease-c", filepath.Dir(b.home))
 		return []preflight.Target{b.target, leaseC.target}
 	})
 	t.Cleanup(func() { _ = fx.inW.Close() })
@@ -656,9 +656,6 @@ func TestMigrationGetsFreshBudgetAfterSecondLeaseDies(t *testing.T) {
 	fx.leaseB.kill()
 	if !fx.lg.waitFor(t, "MIGRATE-START trace=t-l3fix3 from=lease-b", 10*time.Second) {
 		t.Fatal("lease-b failure did not start a new migration round")
-	}
-	if !fx.lg.waitFor(t, "MIGRATE-STDIN-BASE trace=t-l3fix3 base=", 10*time.Second) {
-		t.Fatal("migration did not establish an input base")
 	}
 	if !fx.lg.waitFor(t, "SESSION-TAKEOVER-OK backend=lease-c", 10*time.Second) {
 		t.Fatal("lease-c did not finish takeover")

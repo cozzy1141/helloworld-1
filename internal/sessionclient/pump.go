@@ -129,7 +129,8 @@ type Config struct {
 
 	// PingEvery 是保活间隔；3 倍间隔内收不到任何帧即判定链路失联。
 	PingEvery time.Duration
-	// Retain 是已发送 stdin 的保留量，用于断线后按对端偏移重发。
+	// Retain limits sent stdin history for peers without live stdin ACKs.
+	// With ACKs, Input's capacity bounds upstream reads and the ACK sets its base.
 	Retain int
 }
 
