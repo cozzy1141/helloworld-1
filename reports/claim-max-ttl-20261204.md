@@ -98,6 +98,12 @@ tests.test_run_remote.MainTest::test_template_executes_locally
 
 双方共同失败的 25 项涉及缺少 `mcp_server_colab_exec`、Python 3.13.18 与测试预期的 3.11 不符、容器中存在 `/content`，以及 HOME 路径断言。分支更新了一项 TTL 上限测试，新增 Kaggle 5400 秒及默认 600 秒两项测试，总数从 1197 增至 1199，三个 TTL 测试均通过。JUnit 文件中的失败文本只含测试假值和环境错误，未读取或打印 staging 凭据。
 
+### 会话迁移后的 PATH 复验
+
+远端复核确认目标分支为 `c7c18fb50f19b0ddbadbc46a7388f75091468591`，直接基线为 `c0824815f1a7c91825d7df20be56a91b5fa0bc78`，固定 `main` 基线为 `dfedcd985d6a050c93fc23e12160209b9496398c`。迁移前确认 Kaggle 2.2.5 的入口位于旧环境的 `.venv/local/bin/kaggle`。用当时继承的 PATH 查找失败，加入该目录后查找成功。
+
+迁移后复验使用独立 venv、Python 3.13.18、pytest 8.4.2 和仓库锁定的运行时依赖。三侧将该 venv 的 `bin` 放在 PATH 首位，同样解析到 Kaggle 2.2.5，且均查找不到 `rclone`。三侧使用同一临时 HOME、禁用 pytest 插件自动加载，并运行同一条 `python -m pytest -q --tb=short --junitxml=<输出文件>`。直接基线用于衡量本修复新增的两项测试，固定 `main` 基线用于核对此前指定的比较口径。
+
 ## 后续任务书
 
 后续独立复验先执行 V3 增量验证，再执行 V5 双侧全量复跑。满足合入条件后，合入 `main`、推送并触发 GHCR 统一镜像构建。镜像冒烟覆盖 `kaggle --version`、`kaggle-lease status`、无效 claim nonce 返回 HTTP 403、签发 nonce 长度为 43 字符、有效 TTL 为 5400 秒，以及控制器 tick 的 PATH 包含 `~/.local/bin`。nonce 探针仅记录长度。
