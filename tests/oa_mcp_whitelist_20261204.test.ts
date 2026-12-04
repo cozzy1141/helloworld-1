@@ -45,8 +45,15 @@ function makeHandler(upstreamReply: unknown, captured: { url?: string; body?: st
   });
 }
 
-function postRpc(id: string, rpc: unknown, captured: { url?: string; body?: string }, env: unknown = ENV) {
-  const handler = makeHandler(rpc, captured);
+function postRpc(
+  id: string,
+  rpc: unknown,
+  captured: { url?: string; body?: string },
+  env: unknown = ENV,
+  reply?: unknown,
+) {
+  const fallback = { jsonrpc: "2.0", id: (rpc as { id: number }).id, result: {} };
+  const handler = makeHandler(reply ?? fallback, captured);
   return handler(
     new Request(`https://w.example/api/mcp/${id}`, {
       method: "POST",
@@ -67,6 +74,8 @@ test("deepwiki: tools/list 经代理面到达登记上游并透传响应", async
     "deepwiki",
     { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
     captured,
+    ENV,
+    reply,
   );
   assert.equal(response.status, 200);
   assert.equal(captured.url, "https://mcp.deepwiki.com/mcp");
@@ -81,6 +90,8 @@ test("deepwiki: tools/call 经代理面透传（正向调用链完整）", async
     "deepwiki",
     { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_question", arguments: { repoName: "a/b", question: "q" } } },
     captured,
+    ENV,
+    reply,
   );
   assert.equal(response.status, 200);
   assert.equal(captured.url, "https://mcp.deepwiki.com/mcp");
@@ -95,6 +106,8 @@ test("context7: tools/list 经代理面到达登记上游", async () => {
     "context7",
     { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
     captured,
+    ENV,
+    reply,
   );
   assert.equal(response.status, 200);
   assert.equal(captured.url, "https://mcp.context7.com/mcp");
