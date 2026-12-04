@@ -81,11 +81,27 @@ class NonceStoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.issue("bad name!")
 
-    def test_ttl_capped(self):
-        nonce = self.store.issue("kaggle", ttl=10**6)
+    def _issued_ttl(self, nonce, now):
         doc = json.loads(self.path.read_text())
         rec = doc["nonces"][hashlib.sha256(nonce.encode()).hexdigest()]
-        self.assertLessEqual(rec["expires_at"] - time.time(), claim.MAX_TTL_S + 2)
+        return rec["expires_at"] - now
+
+    def test_kaggle_ttl_is_not_capped_and_exceeds_queue_timeout(self):
+        now = 1_700_000_000.0
+        nonce = self.store.issue("kaggle", ttl=5400, now=now)
+        effective_ttl = self._issued_ttl(nonce, now)
+        self.assertEqual(effective_ttl, 5400)
+        self.assertGreater(effective_ttl, 3600)  # harness/kaggle_lease.py DEFAULT_QUEUE_TIMEOUT_S
+
+    def test_ttl_capped_at_new_maximum(self):
+        now = 1_700_000_000.0
+        nonce = self.store.issue("kaggle", ttl=99999, now=now)
+        self.assertEqual(self._issued_ttl(nonce, now), 7200)
+
+    def test_default_ttl_is_unchanged(self):
+        now = 1_700_000_000.0
+        nonce = self.store.issue("kaggle", now=now)
+        self.assertEqual(self._issued_ttl(nonce, now), claim.DEFAULT_TTL_S)
 
 
 # ── HTTP 端点 ──────────────────────────────────────────────────────────────
