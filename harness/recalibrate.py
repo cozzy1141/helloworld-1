@@ -233,3 +233,78 @@ def recalibrate_phi(
         "suggestion": suggestion,
         "derivation_chain": chain,
     }
+
+
+def recalibrate_rul_guard(
+    sessions: dict[str, Any],
+    *,
+    current: float = CURRENT_RUL_GUARD,
+    clamp: tuple[float, float] = RUL_GUARD_CLAMP,
+) -> dict[str, Any]:
+    """RUL 护栏门槛再标定（影子计算，只出报告）。
+
+    现行 S(H)>=0.5（长会话护栏 45 分钟）。新值取 sessions 汇总里
+    「长会话中未被中断的比例」long_survived/long_sessions，钳制到 clamp，
+    保留两位小数；无长会话样本时保留现值并记 stale。
+    """
+    chain = [f"现值 RUL 护栏 S(H)>={current}（H2 广义成本派发的长会话护栏）"]
+    long_n = int(sessions.get("long_sessions", 0) or 0)
+    long_ok = int(sessions.get("long_survived", 0) or 0)
+    stale = long_n <= 0
+    raw = (long_ok / long_n) if long_n > 0 else current
+    new = round(min(max(raw, clamp[0]), clamp[1]), 2)
+    chain.append(f"长会话样本 long_sessions={long_n}, long_survived={long_ok}"
+                 + (" → 样本不足，保留现值并标 stale" if stale else
+                    f" → 经验未中断比例 = {long_ok}/{long_n} = {raw:.4f}"))
+    chain.append(f"钳制到 [{clamp[0]}, {clamp[1]}] 并保留两位小数 → {new}")
+    return {
+        "name": "rul_guard_threshold",
+        "current": current,
+        "new": new,
+        "diff": new - current,
+        "stale": stale,
+        "derivation_chain": chain,
+    }
+
+
+def recalibrate_takeover(
+    records: list[dict[str, Any]],
+    params: dict[str, Any],
+    *,
+    current: float = CURRENT_TAKEOVER,
+    clamp: tuple[float, float] = TAKEOVER_CLAMP,
+) -> dict[str, Any]:
+    """H3 接班分位数再标定（影子计算）。
+
+    现行 S(H)<0.8 触发接班，H=τ（接班建立延迟）。校准因子
+    k = 实际存活比例 / 模型预测 S(寿命) 均值；真实 S≈k·模型 S，
+    要保持「真实存活 < 目标」才触发，等价模型阈值 q_new = current/k，
+    钳制到 clamp。样本不足保留现值并记 stale。
+    """
+    chain = [f"现值接班分位数 S(H)<{current}（H=各 provider τ，取自参数表 tau_s）"]
+    if not records:
+        chain.append("生存日志为空 → 保留现值并标 stale")
+        return {"name": "takeover_quantile", "current": current, "new": current,
+                "diff": 0.0, "stale": True, "derivation_chain": chain}
+    pred_sum = 0.0
+    actual_surv = 0.0
+    for r in records:
+        s = lp.survival_at(r.get("provider", "colab"), r.get("account"),
+                           r["duration_s"], busy=bool(r.get("busy")), params=params)
+        pred_sum += s
+        actual_surv += 0.0 if r.get("died") else 1.0
+    pred_mean = pred_sum / len(records)
+    actual_rate = actual_surv / len(records)
+    k = (actual_rate / pred_mean) if pred_mean > 0 else 1.0
+    raw = current / k if k > 0 else current
+    new = round(min(max(raw, clamp[0]), clamp[1]), 4)
+    chain.append(f"n={len(records)}：模型预测 S 均值={pred_mean:.4f}，实际存活率={actual_rate:.4f}，k={k:.6f}")
+    chain.append(f"q_new = {current} / k = {raw:.4f} → 钳制到 [{clamp[0]}, {clamp[1]}] = {new}")
+    return {
+        "name": "takeover_quantile",
+        "current": current,
+        "new": new,
+        "diff": new - current,
+        "stale": False,
+        "derivation_chain": chain,
+    }
