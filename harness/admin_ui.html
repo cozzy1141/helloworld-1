@@ -1043,11 +1043,38 @@ function renderPools(all) {
   $('#poolsSummary').textContent = '更新于 ' + new Date().toLocaleTimeString();
 }
 
+
+async function refreshPools() {
+  const all = {};
+  for (const provider of ['kaggle', 'modelscope', 'survival']) {
+    all[provider] = await api('/api/pools/' + provider);
+  }
+  renderPools(all);
+}
+async function poolAction(provider, lease, act) {
+  const labels = { stop: '停租约', takeover: '接班让位', sentinel: '切换哨兵' };
+  if (!confirm(`${labels[act]}？\n池 ${provider} / 租约 ${lease}`)) return;
+  const body = act === 'sentinel' ? { enabled: !(await api('/api/pools/' + provider)).leases.find(l => l.id === lease)?.sentinel } : {};
+  try {
+    await api(`/api/pools/${provider}/${encodeURIComponent(lease)}/${act}`, { method: 'POST', body });
+    toast('已提交：' + labels[act]);
+    await refreshPools();
+  } catch (e) { toast(e.message, true); }
+}
+$('#poolGrid').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const card = btn.closest('.pool-card');
+  poolAction(card.dataset.pool, card.dataset.lease, btn.dataset.act);
+});
+$('#poolsRefresh').addEventListener('click', () => refreshPools().catch(e => toast(e.message, true)));
+
 async function refresh() {
   if (!state.authed) return;
   try { render(await api('/api/overview')); }
   catch (e) { if (e.message !== '未登录') $('#pollState').textContent = '刷新失败: ' + e.message; }
   if (state.tab === 'logs') await refreshLogs();
+  if (state.tab === 'pools') await refreshPools().catch(() => {});
 }
 
 // 轮询只起一次；登录发生在首次访问之后（boot 里 !authenticated 分支）时也要能起来。
@@ -1089,6 +1116,7 @@ document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click
   document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
   document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + b.dataset.tab));
   if (state.tab === 'logs') refreshLogs();
+  if (state.tab === 'pools') refreshPools().catch(() => {});
   if (state.tab === 'drive') refreshDrive();
   if (state.tab === 'onedrive') refreshOnedrive();
 }));
