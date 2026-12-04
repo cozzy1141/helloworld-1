@@ -29,8 +29,44 @@
 
 ## 定向与双侧全量结果
 
-待补：定向测试、同一隔离 venv 下的双侧全量 pytest/JUnit 结果、失败集和差异归因。
+### TTL 离线探针
+
+在同一隔离 venv 内使用固定 `now` 写入临时 store，只读取 hash 对应记录的数值有效期，不输出 nonce 明文：
+
+| 请求 TTL | 有效 TTL | 结果 |
+|---:|---:|---|
+| 5400 | 5400 | 通过；严格大于 `DEFAULT_QUEUE_TIMEOUT_S=3600`，余量 1800 秒 |
+| 7200 | 7200 | 通过；达到新上限 |
+| 7201 | 7200 | 通过；按实现钳制到 `MAX_TTL_S=7200` |
+
+### 定向测试
+
+使用 `/work/colab-lab-ttl/.venv`，pytest 命令和 JUnit 文件如下：
+
+- `tests/test_claim.py`：**35 passed**，JUnit `artifacts/claim-max-ttl-20261204/target-test-claim.xml`。
+- `tests/test_kaggle_lease.py`：**42 passed**，JUnit `artifacts/claim-max-ttl-20261204/target-test-kaggle-lease.xml`。
+- 合并运行两组：**77 passed, 0 failed**，JUnit `artifacts/claim-max-ttl-20261204/target-claim-kaggle.xml`。
+- 新增断言已通过：请求 5400 有效 TTL 为 5400；请求 99999 有效 TTL 为 7200；默认 TTL 保持 600；有效 TTL 严格大于队列超时 3600。
+
+venv 创建时系统 Python 的 `ensurepip` 不可用，因此使用 `venv --without-pip` 并启用该 venv 的系统 site packages；之后仓库运行依赖安装到该 venv 的 Python 3.13 site-packages。分支与基线将复用完全相同的 venv 和 pytest 命令。
+
+### 分支全量（当前分支 `943700c`）
+
+命令：`.venv/bin/python -m pytest -q --junitxml=.../branch-full.xml`。
+
+- 总测试：**1199**
+- passed：**1174**
+- failures：**25**
+- errors：0，skipped：0
+- JUnit：`artifacts/claim-max-ttl-20261204/branch-full.xml`
+- 日志：`artifacts/claim-max-ttl-20261204/branch-full.log`
+
+这 25 项失败发生在基线比较前，主要是当前隔离环境的既有依赖/主机环境问题；待基线用同一 venv、同一命令完成后，按完整 nodeid 逐项比较并归因。
+
+### 基线全量与对称失败集
+
+待补：固定基线 `dfedcd985d6a050c93fc23e12160209b9496398c` 的同命令结果、失败 nodeid 清单、双向集合差及差异归因。
 
 ## 后续任务书
 
-独立复验 V3 增量 + V5 重跑 → 合 main → 推远端 → GHCR 统一车 → 冒烟。本 lane 不执行合入与部署。
+独立复验 V3 增量 + V5 重跑 → 合 main → 推远端 → GHCR 统一车 → 冒烟：镜像内 `kaggle --version`、`kaggle-lease status`、claim 坏 nonce 返回 403、issue 产生 43 字符 nonce、有效 TTL 探针 5400、控制器 tick 的 PATH 含 `~/.local/bin`。本 lane 不执行合入与部署。
