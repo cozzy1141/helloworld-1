@@ -356,3 +356,89 @@ def estimate_provider(obs: Sequence[Obs], *, eb_rounds: int = 3, theta_var: floa
     # β 换算到原始量纲
     betas_raw = [fit["betas_std"][j] / fit["scales"][j] for j in range(3)]
     return {**fit, "betas_raw": betas_raw, "frailty": frailty}
+
+
+@dataclass(frozen=True)
+class EstimateResult:
+    """版本化输出 + 与上一版本的逐项 diff。"""
+    parameters: dict[str, Any]
+    diff: list[dict[str, Any]]
+
+
+def _provider_table(obs: Sequence[Obs], fit: dict[str, Any]) -> dict[str, Any]:
+    """provider × segment × cause 危害表 + 样本量 + 误差（与 H1 同构的版本化格式）。"""
+    causes = fit["causes"]
+    H = [sum(math.exp(v) for v in row) for row in fit["log_h"]]
+    deaths_by_cause = {c: 0 for c in CAUSES}
+    exposure_min = [0.0] * N_SEGMENTS
+    for o in obs:
+        for s in range(N_SEGMENTS):
+            exposure_min[s] += _seg_span(s, o.R)
+        if o.event and o.cause in deaths_by_cause:
+            deaths_by_cause[o.cause] += 1
+    hazard_by_cause: dict[str, list[float]] = {}
+    rel_error: dict[str, list[float | None]] = {}
+    upper95: dict[str, list[float | None]] = {}
+    for c in CAUSES:
+        if c in causes:
+            ci = fit["cause_idx"][c]
+            hazard_by_cause[c] = [math.exp(fit["log_h"][s][ci]) for s in range(N_SEGMENTS)]
+        else:
+            hazard_by_cause[c] = [0.0] * N_SEGMENTS
+        d = deaths_by_cause[c]
+        rel_error[c] = [round(1.0 / math.sqrt(d), 6) if d > 0 else None for _ in range(N_SEGMENTS)]
+        upper95[c] = [
+            round(ZERO_DEATH_UPPER_BOUND / exposure_min[s], 9) if d == 0 and exposure_min[s] > 0 else None
+            for s in range(N_SEGMENTS)
+        ]
+    return {
+        "hazard_by_cause": hazard_by_cause,
+        "hazard_total": [round(h, 9) for h in H],
+        "n_leases": len(obs),
+        "deaths_by_cause": deaths_by_cause,
+        "exposure_min_by_segment": [round(e, 3) for e in exposure_min],
+        "rel_error_by_cause": rel_error,
+        "zero_death_upper95_by_cause": upper95,
+        "zero_death_note": "零死亡层 95% 上界 ≈ 3/暴露分钟（rule of three），不确定性高，勿当实测",
+        "measured": True,
+        "source": "snt2-estimator interval-censored competing-risk MLE + EB frailty",
+    }
+
+
+def build_parameters(records: Sequence[LeaseRecord], *, updated_at: str = "") -> EstimateResult:
+    """全量估计：按 provider 分组拟合，输出 h1-params-v2 参数表 + diff。"""
+    obs = to_observations(records)
+    if not obs:
+        raise ValueError("没有可用的租约观测（空输入或全不可解析）")
+    providers: dict[str, list[Obs]] = {}
+    for o in obs:
+        providers.setdefault(o.provider, []).append(o)
+    prov_tables: dict[str, Any] = {}
+    betas: dict[str, float] = {}
+    frailty: dict[str, dict[str, float]] = {}
+    meta: dict[str, Any] = {}
+    for prov, rows in sorted(providers.items()):
+        fit = estimate_provider(rows)
+        prov_tables[prov] = _provider_table(rows, fit)
+        betas[prov] = dict(zip(COVARIATES, [round(b, 6) for b in fit["betas_raw"]]))
+        frailty[prov] = {a: round(u, 6) for a, u in sorted(fit["frailty"].items())}
+        meta[prov] = {
+            "loglik": round(fit["loglik"], 6),
+            "iterations": fit["iterations"],
+            "converged": fit["converged"],
+            "causes_fitted": fit["causes"],
+        }
+    params = {
+        "format": PARAM_FORMAT,
+        "version": 2,
+        "updated_at": updated_at or "1970-01-01T00:00:00Z",
+        "source": "snt2-estimator",
+        "unit": "per_minute",
+        "bucket_edges_min": list(SEGMENT_EDGES_MIN),
+        "segment_lengths_min": list(SEGMENT_LENGTHS_MIN),
+        "providers": prov_tables,
+        "betas": betas,
+        "frailty": frailty,
+        "meta": meta,
+    }
+    return EstimateResult(parameters=params, diff=[])
