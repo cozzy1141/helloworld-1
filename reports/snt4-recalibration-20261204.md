@@ -64,4 +64,24 @@
 
 - 现行 `S(H)<0.8` 触发接班（H=各 provider τ，取自参数表 `tau_s`）。校准因子 `k = 实际存活率 / 模型预测 S 均值`；要保持「真实存活 < 目标」触发→ 等价模型阈值 `q_new = current / k`，钳制到 `[0.5, 0.95]`（`TAKEOVER_CLAMP`）。无观测时保留现值并标 `stale`。
 
+## 校准曲线与标红触发条件
+
+- 分箱：按预测中断率升序等频分箱，默认 `n_bins=10`（`CALIBRATION_BINS`），箱数自动限到样本数 `n`。每箱输出 `{bin, n, pred_min, pred_max, pred_mean, actual_rate, bias, red}`。
+- `bias = (actual_rate - pred_mean) / pred_mean`（`pred_mean>0`），用于衡量模型系统性高/低估。
+- **标红触发条件**：`|bias| > 0.20`（`CALIBRATION_RED_BIAS`）**且** 箱内 `n >= 5`（`MIN_BIN_N`）→ `red=True`。最小样本门槛防止小样本飞出。
+- 红箱进入 `phi.red_bins` 并在 Φ 建议里点名最大偏差箱（`bias` 百分比），但建议仅是“影子观察 ≥24h 后 canary 单账号灰度”的文案，不自动生效。
+
+## τ 矩阵（Young–Daly 近似）
+
+- 公式：`τ_p ≈ √(2·C·M_p)`，`C` = 单次中断损失有效分钟（可注入 `--interrupt-cost-min`，默认 14.5），`M_p` = 该 provider `queue_s` 经验均值（分钟）。
+- Kaggle 等排队分布由 `queue_s` 经验分位数（q50/q90，线性插值）进入 τ 矩阵；每 provider 同时给出 `queue_n、queue_q50_s、queue_q90_s、mean_queue_min、young_daly_tau_s、current_tau_s、diff_s` 供与现值对账。
+- 无 `queue_s` 观测的 provider 只保留参数表现值（`queue_n=0`，`diff_s=None`）。
+
+## newsvendor 基荷目标
+
+- 临界分位数 `F* = Cu/(Cu+Co)`（成本比可注入：缺货成本 Cu、过剩成本 Co，默认 3.0/1.0 → F*=0.75）。
+- 基荷目标 = 会话有效时长分布的 F* 分位（线性插值）→ `base_load_min_per_session`；× `total_sessions/window_days` 得 `base_load_min_per_day`。
+- 无分位数据或无会话时标 `stale` 且基荷为 `None`。
+
+
 
