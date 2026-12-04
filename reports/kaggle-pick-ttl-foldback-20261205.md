@@ -12,3 +12,23 @@
   - 分支 cb3e058：**25 failed / 1197 passed**（177.26s）
   - 基线 main e298551：**25 failed / 1193 passed**（204.95s）
   - 失败集逐行 diff：**对称差 = 0**（25 条 FAILED 完全一致；分支多出的 4 个 passed 为本修复新增单测）
+
+## 1. 缺陷机制：接班选号 any 判据
+
+`harness/kaggle_lease.py` 原 `_pick_account` 用 `any(...)` 判断槽位占用：
+
+```python
+if any(self._holding(account, slot) is not None for slot in range(account.max_concurrent)):
+    continue  # 跳过该账号
+```
+
+语义是"**任一槽被占即跳过整账号**"。对 `max_concurrent=4` 的账号，slot0 退役（lost，`successor_needed=True`）后，slot1–3 仍 live，`any` 仍为真 → `_pick_account` 返回 None → `_start_successors` 走退避分支（`successor_attempts += 1`，下一次退避翻倍）。实证时间线（2026-12-05）：00:48 slot0 退役，直到 00:52:59 才接班成功——连续多次退避后才撞上窗口，接班反应被放大到分钟级。
+
+正确语义应为"**全槽占用才跳过**"：任一槽空闲即可接班/补位。修复为 `all(...)`。
+
+## 2. 宿主热修溯源
+
+- 00:52:40 宿主侧对运行中的控制器热修 `any -> all`（不改仓库代码，仅改宿主进程内/热补丁文件）。
+- 热修后重启控制器，接班反应恢复到 **16s**（同 tick 内 `_pick_account` 即选中该账号，slot 空闲当即 push 接班），与缺陷期 00:48→00:52:59（约 5 分钟）形成对照。
+- 风险：仓库 main 在 fb149d8 仍为 `any`，宿主 TTL 7200（queue/register/claim）亦未折回仓库（仓库默认 3600/5400/5400）。任何"以仓库代码重启 / 重新发镜像"都会把缺陷和旧 TTL 落回去——这正是本分支要修掉的。
+
