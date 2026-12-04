@@ -51,4 +51,20 @@
 - 收尾必须完成全量套件、双 tsc、A4 字节对照和浏览器抽验；浏览器环境阻塞则报告为 `PARTIAL`。
 
 <!-- OA-OBS-A-STAGE0-SKELETON -->
+
+## 段1 当前树重核（恢复后检查点）
+
+- 恢复时间（UTC）：2026-12-04T02:35Z；独占 sparse clone：`/work/one-agent-obsa-20261204T023533Z`。
+- 当前分支头仍为 `8028124b0f9368aba6a1cf6f0f4d3c8e94552f42`，远端 `oa-obs-a-fix-20261204` 一致；远端 `main` 仍为 `35b20c99af7d86287879320836a23402df4be53c`。
+- 当前树重核确认审计面仍存在：`scripts/prompt_extract.mjs` 默认读取 `public/assets/index-6b43af336f.js`；`src/config/prompts.ts`、`prompts/README.md` 和 `_prompt-manifest.json` 固定该 legacy bundle provenance；`.github/workflows/deploy.yml` 与 `eval/`/`tests/`/`scripts/patch_*` 仍把 legacy index 块作为历史回测输入。
+- 当前主入口相关面保持 wave3 方向；本次 sparse checkout 未检出 `public/`，没有对 `public/` 作任何修改。
+- A4 初步 blob 对照已采集；当前 `worker/src/*.ts` 尚未修改，收尾将以 `git diff main -- worker/src` 和逐文件 SHA-256 复核。
+
+### 当前处置边界
+
+1. 先迁移 prompt 提取/校验链，使无 `public/` 的源码 checkout 可以用已提交 `prompts/*.md` 与 manifest 完成可复现校验；显式传入 legacy bundle 时保留兼容的提取校验。
+2. 对 workflow 和历史 backtest 输入逐项区分“仍需 legacy fixture”与“当前运行入口”；不把不兼容的旧回测强行改指 wave3 bundle。
+3. 不删除 `public/assets/index-*.js`，不改 `public/`，不触碰 A4、已删入口和 MCP 注册表。
+
+<!-- OA-OBS-A-STAGE1-CHECKPOINT -->
 OA-OBS-A-FIX-PARTIAL
