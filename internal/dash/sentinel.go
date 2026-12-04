@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 )
 
 // 哨兵标记来源状态：missing 文件不存在 / legacy 旧 lease_id 单值格式 /
@@ -135,4 +136,56 @@ func humanDuration(seconds int64) string {
 		return fmt.Sprintf("%d天", d)
 	}
 	return fmt.Sprintf("%d天%d小时", d, h)
+}
+
+// Kaggle 预算文件的每日 starts 配额（colab-lab kaggle-lease-budget.json）：
+// {"version":1,"day":"YYYY-MM-DD","accounts":{"<slug>":used}}。
+const defaultKaggleBudgetCap = 10
+
+// KaggleBudgetAccount 是单个账号（slug）的当日预算使用情况。
+type KaggleBudgetAccount struct {
+	Slug      string `json:"slug"`
+	Used      int    `json:"used"`
+	Cap       int    `json:"cap"`
+	Remaining int    `json:"remaining"`
+}
+
+// KaggleBudget 是预算文件的只读视图；文件缺失/损坏时 Day 为空、无账号，不报错。
+type KaggleBudget struct {
+	Day      string                `json:"day,omitempty"`
+	Accounts []KaggleBudgetAccount `json:"accounts,omitempty"`
+	State    string                `json:"state"` // observed / missing / invalid
+}
+
+// loadKaggleBudget 只读加载 Kaggle 预算文件，cap 取默认每日上限。
+func loadKaggleBudget(path string) KaggleBudget {
+	if path == "" {
+		return KaggleBudget{State: SentinelMissing}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return KaggleBudget{State: SentinelMissing}
+	}
+	var doc struct {
+		Day      string         `json:"day"`
+		Accounts map[string]int `json:"accounts"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || doc.Accounts == nil {
+		return KaggleBudget{State: SentinelInvalid}
+	}
+	out := KaggleBudget{Day: doc.Day, State: "observed", Accounts: []KaggleBudgetAccount{}}
+	for slug, used := range doc.Accounts {
+		if used < 0 {
+			used = 0
+		}
+		out.Accounts = append(out.Accounts, KaggleBudgetAccount{
+			Slug: slug, Used: used, Cap: defaultKaggleBudgetCap,
+			Remaining: defaultKaggleBudgetCap - used,
+		})
+		if out.Accounts[len(out.Accounts)-1].Remaining < 0 {
+			out.Accounts[len(out.Accounts)-1].Remaining = 0
+		}
+	}
+	sort.Slice(out.Accounts, func(i, j int) bool { return out.Accounts[i].Slug < out.Accounts[j].Slug })
+	return out
 }
