@@ -204,3 +204,12 @@ func TestPoolDecidePinProbe(t *testing.T) {
 		t.Fatalf("probe 应有观测记录: %q", res.pinNote)
 	}
 }
+
+// 回归：单冒号/空段的非法 pin 串必须报错而不是 panic。
+func TestParsePinLeaseMalformed(t *testing.T) {
+	for _, s := range []string{"colab-d", "colab-d:", ":lease:3", "colab-d:lease", "a:b:xyz", "a:b:-1"} {
+		if _, err := ParsePinLease(s); err == nil {
+			t.Fatalf("非法串 %q 应报错", s)
+		}
+	}
+}

@@ -62,7 +62,8 @@ func ParsePinLease(s string) (PinLease, error) {
 	}
 	first := strings.IndexByte(s, ':')
 	last := strings.LastIndexByte(s, ':')
-	if first <= 0 || last < first || last == len(s)-1 {
+	// 至少两个冒号且三段都非空：backend:runtime_id:generation。
+	if first <= 0 || last <= first || last == len(s)-1 {
 		return PinLease{}, fmt.Errorf("pin lease 格式应为 backend:runtime_id:generation，得到 %q", s)
 	}
 	backend := strings.TrimSpace(s[:first])
