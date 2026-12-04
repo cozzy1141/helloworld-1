@@ -1,7 +1,7 @@
 # OA MCP 白名单登记 — 2026-12-04
 
 - 分支: `chore/oa-mcp-whitelist-20261204`
-- marker: `OA-MCP-WHITELIST-PENDING`
+- marker: `OA-MCP-WHITELIST-DONE`（终稿，末行）
 - 状态: 骨架（段0 完成，待后续段落填充）
 
 ## 段0 克隆与分支
@@ -23,7 +23,24 @@
 - 结论：登记 2 个候选（deepwiki、context7），均为公开免鉴权 Streamable-HTTP 上游
 
 ## 段3 登记与定向测试
-（待填）
+登记落地（配置数据，非代码；纯 URL 字符串，不 attach 凭据，S5=A fail-open 口径不变）：
+```json
+{
+  "deepwiki": "https://mcp.deepwiki.com/mcp",
+  "context7": "https://mcp.context7.com/mcp"
+}
+```
+- id / url / transport：`deepwiki` → https://mcp.deepwiki.com/mcp（Streamable-HTTP，无状态，无 mcp-session-id）；`context7` → https://mcp.context7.com/mcp（同上）
+- 配置面：KV 键 `MCP_SERVERS`（`worker/src/mcp.ts:151`，优先）或环境变量 `MCP_SERVERS`（`worker/src/mcp.ts:74`；部署变量面 `wrangler.toml [vars]`），格式 `{ "<id>": "<https url>" }`；本 lane 不改生产配置，登记随部署车上线
+- 定向测试 `tests/oa_mcp_whitelist_20261204.test.ts` 实跑 9/9 通过（node --test，类型剥离模式）：
+  - 正向面：deepwiki tools/list + tools/call、context7 tools/list 经代理面到达登记上游 URL 并透传响应（fetchImpl 拦截断言）
+  - S5 不变：纯 URL 登记不触发 MCP_AUTH_REQUIRED，`x-oa-mcp-auth` 非 denied
+  - 拒绝面：未登记 id → 403 `MCP_SERVER_NOT_ALLOWED` + serverCount=2；`_servers` 同源诊断 serverCount=2 且含两 id
+  - SSRF 护栏不动：私有地址 169.254.169.254 → 403 `MCP_SSRF_BLOCKED` 且上游零字节；非 https → 400 `MCP_BAD_TARGET`
+  - 配置面：KV `MCP_SERVERS` 优先于 env var
 
 ## 段4 部署衔接与回滚
-（待填）
+- 部署衔接：登记以 KV 写入 `MCP_SERVERS` 上线（无需 redeploy；`loadMcpServers` KV 优先），或随下次部署写入 `wrangler.toml [vars]`。上线后生产正向复验前置：同源 `GET /api/mcp/_servers` 应见 serverCount 含新 id，POST `/api/mcp/deepwiki` 之 initialize/tools/list 真验证；本 lane 不改生产配置、不附加任何凭据，生产真验证待登记随部署车上线后补
+- 回滚：删除 KV 键 `MCP_SERVERS`（或恢复旧值/旧 [vars]）即可——空白名单即全拒（fail-closed），网关恢复登记前状态；代码零改动，无需回滚部署
+
+OA-MCP-WHITELIST-DONE
