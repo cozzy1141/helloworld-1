@@ -59,7 +59,7 @@ func (t *takeoverIO) WriteLine(p []byte) error {
 		t.p.noteWriteErr(err)
 		return err
 	}
-	t.p.sentOff += uint64(len(line))
+	t.p.takeoverBytes += uint64(len(line))
 	return nil
 }
 

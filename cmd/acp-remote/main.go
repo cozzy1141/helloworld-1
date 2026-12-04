@@ -1691,6 +1691,8 @@ type acpRunner struct {
 	// OnWelcome（pump goroutine）与 OnRawLine（Feed goroutine）都会碰
 	// 这些字段，用 dispatchMu 串行化；ledger/receipts 文件本身另有 flock。
 	dispatchMu         sync.Mutex
+	migrationInit      []byte
+	migrationMCP       json.RawMessage
 	dispatchID         string         // prompt 首行 [dispatch:id:token] 标记里的 id
 	dispatchToken      string         // 同标记里的 token（绑定派发脚本那次调用）
 	dispatchExternalID string         // session/new 的 sessionId（codeg external_id）
@@ -2008,6 +2010,7 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 				return []byte{}
 			}
 		}
+		r.rememberMigrationRequest(line)
 		if changed == 0 {
 			return nil
 		}
@@ -2914,7 +2917,7 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	// 租约级传输死亡（1006 预算耗尽 / resume_expired）：不判死，先迁移。
 	// 会话文件已在控制面持续同步，换一条健康租约 session/load 就能续跑；
 	// codeg 侧的 ACP 会话不中断（acp-remote 不退出）。
-	if res.Migratable && r.migrationOn() {
+	if res.Migratable && (res.ErrorCode == "stdin_offset_gap" || r.migrationOn()) {
 		if r.f.verbose {
 			fmt.Fprintf(os.Stderr, "[acp-remote] %s 租约死亡，转入会话迁移 (trace=%s code=%s): %s\n",
 				b.Name, r.cfg.trace, res.ErrorCode, res.Reason)

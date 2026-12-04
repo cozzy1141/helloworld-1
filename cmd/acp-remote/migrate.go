@@ -449,7 +449,8 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 	}
 	for {
 		mres, mc, nextSource, fatal := r.migrateSessionRound(src, res, source, r.currentBackend(targets, i))
-		if fatal != nil || mres.Exited || !mres.Migratable || r.ctx.Err() != nil || !r.migrationOn() {
+		if fatal != nil || mres.Exited || !mres.Migratable || r.ctx.Err() != nil ||
+			(mres.ErrorCode != "stdin_offset_gap" && !r.migrationOn()) {
 			return mres, mc, fatal
 		}
 		// A successful takeover ended the previous interruption. Time spent
@@ -480,6 +481,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	// 每次尝试都重新捕一遍，而 Rebase 已把旧 stdin 丢掉，第二次捕到 nil，
 	// session/load 因此缺 mcpServers 被 adapter 回 -32602）。
 	in := r.migrationInputs()
+	fullLoad := res.ErrorCode == "stdin_offset_gap"
 	cur, curName := src, srcName
 	last := res
 	announced := false
@@ -494,7 +496,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		if time.Now().After(deadline) || r.ctx.Err() != nil {
 			break
 		}
-		if !r.migrationOn() {
+		if !fullLoad && !r.migrationOn() {
 			r.logf("MIGRATE-OFF trace=%s（迁移被开关关闭，按老语义结束）", r.cfg.trace)
 			break
 		}
@@ -538,6 +540,11 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			remotePath = rp
 			degraded = deg
 			r.logf("MIGRATE-SESSION-PUSH trace=%s to=%s path=%s degraded=%v", r.cfg.trace, tgtName, remotePath, degraded)
+			if degraded && fullLoad {
+				cleanupEnvFile(c, envPath)
+				r.logf("MIGRATE-LOAD-FAILED trace=%s to=%s err=stdin offset gap requires a saved session", r.cfg.trace, tgtName)
+				continue
+			}
 			if degraded {
 				r.logf("MIGRATE-DEGRADED trace=%s reason=no_session_file action=empty_session+replay sid=%s", r.cfg.trace, r.currentSID())
 				r.migrateEvent("degraded", curName, tgtName, time.Since(step), "no_session_file: empty session + replay", false)
@@ -553,7 +560,9 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		}
 		r.applyGitSnapshot(r.ctx, c, tgtName)
 
-		att, mres, mc := r.takeoverLease(c, argv, envPath, tgtName, in, resume, cfg)
+		attemptCfg := cfg
+		attemptCfg.loadBudget = clampTimeout(cfg.loadBudget, deadline)
+		att, mres, mc := r.takeoverLease(c, argv, envPath, tgtName, in, resume, attemptCfg, fullLoad)
 		cleanupEnvFile(c, envPath)
 		// push-session 就已经降级（控制面没有会话文件）的话，整个迁移也是降级。
 		if degraded {
@@ -570,10 +579,6 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			r.logf("MIGRATE-OK trace=%s from=%s to=%s dur=%s load=%s degraded=%v exited=%v code=%d",
 				r.cfg.trace, srcName, tgtName, time.Since(start), att.took, att.degraded, mres.Exited, mres.Code)
 			r.migrateEvent("done", curName, tgtName, time.Since(step), result, false)
-			if s := r.currentSyncer(); s != nil {
-				s.rebind()
-				s.syncOnce("migrated")
-			}
 			r.inflight.releaseAll()
 			if !mres.Exited && mres.Migratable {
 				r.logf("MIGRATE-DEAD trace=%s to=%s reason=%s code=%s", r.cfg.trace, tgtName, mres.Reason, mres.ErrorCode)
@@ -811,7 +816,7 @@ func (a *takeoverState) snapshot() takeoverResult {
 // 三个阶段都受 cfg.loadBudget 硬约束，超时逐次裁短；降级走控制面已验证的
 // 「空会话 + 重放最后一条 user prompt」路径（TurnRetrier），codeg 的
 // sessionId 不变，turn 能继续并正常 turn_end。
-func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, backend string, in migrationInputs, resume migrationResume, cfg migrationConfig) (takeoverResult, sessionclient.Result, *client.Client) {
+func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, backend string, in migrationInputs, resume migrationResume, cfg migrationConfig, fullLoad bool) (takeoverResult, sessionclient.Result, *client.Client) {
 	loadDeadline := time.Now().Add(cfg.loadBudget)
 	// 子步骤事件的 dur= 要真实：takeover-retry / degraded 都是「在本次接管里
 	// 从什么时候起的」。之前传 0，日志里全是 dur=0s。
@@ -839,7 +844,7 @@ func (r *acpRunner) takeoverLease(c *client.Client, argv []string, envPath, back
 
 	// 3) 降级兜底：把目标端的会话文件换成同 sid 的空会话，重建后重放最后
 	//    一条 user prompt。只有这里会标 MIGRATE-DEGRADED。
-	if !cfg.canAttempt(time.Until(loadDeadline)) || !r.waitDelay(cfg) {
+	if fullLoad || !cfg.canAttempt(time.Until(loadDeadline)) || !r.waitDelay(cfg) {
 		return att, mres, mc
 	}
 	r.logf("MIGRATE-DEGRADED trace=%s reason=load_failed action=empty_session+replay sid=%s", r.cfg.trace, in.sid)
@@ -999,6 +1004,12 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 			t0 := time.Now()
 			err := r.runTakeover(tio, in.initLine, in.mcpServers, in.sid, loadBudget)
 			resumed := false
+			if err == nil {
+				r.activeClient.Store(c)
+				if s := r.currentSyncer(); s != nil {
+					go s.syncOnce("migrated")
+				}
+			}
 			if err == nil && resume.needed {
 				resumed = r.resumeInterruptedTurn(resume)
 			}
@@ -1014,11 +1025,49 @@ func (r *acpRunner) runMigratedSession(ctx context.Context, c *client.Client, ar
 	return res, c, att.snapshot()
 }
 
-// captureInitializeLine 从 stdin 日志里取出 codeg 发来的 initialize 请求。
+// rememberMigrationRequest keeps the handshake parameters after stdin is acknowledged.
+func (r *acpRunner) rememberMigrationRequest(line []byte) {
+	var req struct {
+		Method string `json:"method"`
+		Params struct {
+			McpServers json.RawMessage `json:"mcpServers"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(line, &req) != nil {
+		return
+	}
+	switch req.Method {
+	case "initialize":
+		var msg map[string]json.RawMessage
+		if json.Unmarshal(line, &msg) != nil {
+			return
+		}
+		msg["id"] = json.RawMessage(`"bridge-migrate-init"`)
+		out, err := json.Marshal(msg)
+		if err != nil {
+			return
+		}
+		r.dispatchMu.Lock()
+		r.migrationInit = out
+		r.dispatchMu.Unlock()
+	case "session/new", "session/load":
+		r.dispatchMu.Lock()
+		r.migrationMCP = req.Params.McpServers
+		r.dispatchMu.Unlock()
+	}
+}
+
+// captureInitializeLine returns the original initialize request for takeover.
 //
 // 直接复用 codeg 的原始报文（含 clientCapabilities/mcpServers 等），
 // 只把 id 换成迁移专用值，避免与 codeg 的请求 id 混淆。
 func (r *acpRunner) captureInitializeLine() []byte {
+	r.dispatchMu.Lock()
+	saved := r.migrationInit
+	r.dispatchMu.Unlock()
+	if saved != nil {
+		return saved
+	}
 	if r.in == nil {
 		return nil
 	}
@@ -1052,6 +1101,12 @@ func (r *acpRunner) captureInitializeLine() []byte {
 // captureSessionLoadParams 从 stdin 日志里找最近一次 session/new 的 mcpServers，
 // session/load 要用同一份 MCP 配置恢复会话（否则工具集对不上）。
 func (r *acpRunner) captureSessionLoadParams() json.RawMessage {
+	r.dispatchMu.Lock()
+	saved := r.migrationMCP
+	r.dispatchMu.Unlock()
+	if saved != nil {
+		return saved
+	}
 	if r.in == nil {
 		return nil
 	}

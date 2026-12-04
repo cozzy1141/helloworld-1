@@ -329,9 +329,10 @@ const (
 type outcomeKind int
 
 const (
-	outExit  outcomeKind = iota // 收到 exit 帧
-	outRetry                    // 链路断了，值得重连
-	outFatal                    // 重连也没用
+	outExit   outcomeKind = iota // 收到 exit 帧
+	outRetry                     // 链路断了，值得重连
+	outFatal                     // 重连也没用
+	outReload                    // stdin 偏移无法续传，调用方需要 session/load
 )
 
 type outcome struct {
@@ -356,6 +357,8 @@ type pump struct {
 	remotePID         int
 	seen              atomic.Uint64 // 已交付下游的最大输出序号
 	sentOff           uint64        // 已写进连接的 stdin 字节数（对端不报偏移时用）
+	takeoverBytes     uint64        // 接管请求只计入执行端的 stdin 偏移
+	stdinAck          bool          // 当前附件支持实时 stdin 确认
 
 	// transportDeath 记下本次会话第一次「传输层死亡」的原因（1006/RST/读超时/
 	// 写失败……）。租约整体消失后，重拨只会得到拨号错误，最后一条错误里已经
@@ -501,6 +504,10 @@ func Run(ctx context.Context, cfg Config) Result {
 		switch out.kind {
 		case outExit:
 			return Result{Code: out.code, Exited: true, RemotePID: p.remotePID}
+		case outReload:
+			cfg.Logf("SESSION-RELOAD %v", out.err)
+			cfg.Event(sessionlog.KindDisconnect, out.err.Error(), true)
+			return Result{Code: 255, Reason: out.err.Error(), ErrorCode: "stdin_offset_gap", Migratable: true, RemotePID: p.remotePID}
 		case outFatal:
 			cfg.Logf("SESSION-LOST %v", out.err)
 			cfg.Event(sessionlog.KindDisconnect, out.err.Error(), true)
@@ -725,12 +732,17 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 		} else {
 			seqMode = true
 			ackMode = wel.Protocol >= 2
-			if ackMode {
+			p.stdinAck = ackMode && wel.StdinAck
+			if ackMode && wel.Reason != "already_exited" {
 				// 对端报了它收下的 stdin 偏移：从那里接着发，不丢不重。
 				// 迁移后的新执行端从 0 开始编号，加上 Input 的基数才是
 				// 控制面日志里的绝对偏移（见 Config.StdinBase）。
-				stdinOff = wel.StdinOff + cfg.StdinBase
-				if cfg.ResumeFrom != nil && wel.Resumed {
+				var valid bool
+				stdinOff, valid = p.inputOffset(wel.StdinOff)
+				if !valid {
+					return false, false, stdinOff, outcome{kind: outReload, err: fmt.Errorf("invalid remote stdin offset %d", wel.StdinOff)}, false
+				}
+				if cfg.ResumeFrom != nil && wel.Resumed && !p.established {
 					// 跨进程 attach：本进程的输入日志只有 codeg 这次重连发来的
 					// initialize/session/load，而执行端已经收过旧进程的 stdin。
 					// 把新字节平移到执行端的偏移之后接着发；否则新日志的
@@ -740,8 +752,11 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 						cfg.Logf("SESSION-RESUME-REBASE stdin_off=%d（新进程输入接在旧 stdin 之后）", stdinOff)
 					}
 				} else if stdinOff < cfg.Input.Base() || stdinOff > cfg.Input.End() {
-					return false, false, stdinOff, outcome{kind: outFatal, err: fatalError{fmt.Sprintf(
-						"stdin offset %d outside retained range [%d,%d]", stdinOff, cfg.Input.Base(), cfg.Input.End())}}, false
+					return false, false, stdinOff, outcome{kind: outReload, err: fmt.Errorf(
+						"stdin offset %d outside retained range [%d,%d]", stdinOff, cfg.Input.Base(), cfg.Input.End())}, false
+				}
+				if p.stdinAck {
+					cfg.Input.Release(stdinOff)
 				}
 			}
 			if wel.Resync && wel.Reason != "already_exited" {
@@ -773,6 +788,15 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 		cfg.OnWelcome(wel)
 	}
 	return seqMode, ackMode, stdinOff, outcome{}, true
+}
+
+// inputOffset translates an executor offset into the local input log.
+func (p *pump) inputOffset(remote uint64) (uint64, bool) {
+	if remote < p.takeoverBytes {
+		return 0, false
+	}
+	off := remote - p.takeoverBytes + p.cfg.StdinBase
+	return off, off >= p.cfg.StdinBase
 }
 
 // setupHeartbeat 装好读 deadline 与 ping/pong 处理，返回续命函数。
@@ -820,7 +844,7 @@ func (p *pump) startStdinSender(bg *sync.WaitGroup, done chan struct{}, c *conn,
 			}
 			off += uint64(len(data))
 			p.sentOff = off
-			if off > uint64(cfg.Retain) {
+			if !p.stdinAck && off > uint64(cfg.Retain) {
 				cfg.Input.Release(off - uint64(cfg.Retain))
 			}
 		}
@@ -934,6 +958,12 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 					_ = c.write(proto.AckFrame(p.seen.Load()))
 				}
 			}
+		case proto.TypeStdinAck:
+			if ack, ok := proto.ParseSeq(f.Data); p.stdinAck && ok {
+				if off, valid := p.inputOffset(ack); valid && off <= cfg.Input.End() {
+					cfg.Input.Release(off)
+				}
+			}
 		case proto.TypeMeta:
 			cfg.Logf("REMOTE-META %s", f.Data)
 			p.noteRemoteMeta(f.Data)
@@ -998,6 +1028,7 @@ func transientStartFailure(reason string) bool {
 // 返回 legacy=true 表示对端回的是旧式首帧（Meta）——它没有走可恢复路径。
 func (p *pump) handshake(c *conn) (wel proto.Welcome, legacy bool, err error) {
 	hello := proto.Hello{
+		StdinAck:  true,
 		SessionID: p.id, LastSeen: p.seen.Load(), Protocol: proto.ProtocolVersion,
 	}
 	if p.established {

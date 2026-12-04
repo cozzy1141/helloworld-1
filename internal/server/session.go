@@ -293,9 +293,9 @@ func (s *session) ack(a *attachment, seq uint64) {
 
 // pushStdin 收下一块输入。队列满时阻塞读循环（背压到客户端）；
 // 只有当前附件的输入才算数，保证 stdinOff 与"谁在发"严格对应。
-func (s *session) pushStdin(a *attachment, p []byte) {
+func (s *session) pushStdin(a *attachment, p []byte) (uint64, bool) {
 	if len(p) == 0 {
-		return
+		return 0, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -304,12 +304,13 @@ func (s *session) pushStdin(a *attachment, p []byte) {
 		s.cond.Wait()
 	}
 	if s.att != a || s.exited || s.destroyed || s.stdinEOF {
-		return
+		return 0, false
 	}
 	s.stdinQ = append(s.stdinQ, p)
 	s.stdinBytes += len(p)
 	s.stdinOff += uint64(len(p))
 	s.cond.Broadcast()
+	return s.stdinOff, true
 }
 
 func (s *session) closeStdin() {
@@ -981,7 +982,7 @@ func (s *Server) serveLegacy(conn *websocket.Conn, cwd string, argv []string, tr
 		return
 	}
 	a.preamble = proto.MetaFrame(proto.Meta{PID: sess.p.pid, Backend: s.cfg.Name, Cwd: cwd, Argv: argv})
-	s.serve(sess, a, s.cfg.SessionIdle, s.legacyPingEvery(), true)
+	s.serve(sess, a, s.cfg.SessionIdle, s.legacyPingEvery(), true, false)
 }
 
 // legacyPingEvery：探测间隔取空闲上限的 1/3，夹在 [10s, 30s]。
@@ -1129,6 +1130,7 @@ func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string,
 	sess.mu.Lock()
 	wel.StdinOff = sess.stdinOff
 	sess.mu.Unlock()
+	wel.StdinAck = v2 && hello.StdinAck
 	if err := a.write(proto.WelcomeFrame(wel)); err != nil {
 		sess.detach(a, "write welcome: "+err.Error())
 		return
@@ -1140,13 +1142,13 @@ func (s *Server) serveResumable(conn *websocket.Conn, cwd string, argv []string,
 		logf("session resumed backend=%s pid=%d id=%s last_seen=%d head=%d resync=%v",
 			s.cfg.Name, sess.p.pid, sess.id, hello.LastSeen, wel.Head, wel.Resync)
 	}
-	s.serve(sess, a, s.attachTimeout, s.attachPing, false)
+	s.serve(sess, a, s.attachTimeout, s.attachPing, false, wel.StdinAck)
 }
 
 // serve 驱动一条附件直到它断开：起写协程与探活，自己跑读循环。
 //
 // idle>0 时启用读超时：超过 idle 没收到任何帧（含 pong）即判定客户端失联。
-func (s *Server) serve(sess *session, a *attachment, idle, pingEvery time.Duration, legacy bool) {
+func (s *Server) serve(sess *session, a *attachment, idle, pingEvery time.Duration, legacy, stdinAck bool) {
 	conn := a.conn
 	a.lastActive.Store(time.Now().UnixNano())
 	if idle > 0 {
@@ -1217,7 +1219,14 @@ func (s *Server) serve(sess *session, a *attachment, idle, pingEvery time.Durati
 		}
 		switch f.Type {
 		case proto.TypeStdin:
-			sess.pushStdin(a, f.Data)
+			off, accepted := sess.pushStdin(a, f.Data)
+			if stdinAck && accepted {
+				if err := a.write(proto.StdinAckFrame(off)); err != nil {
+					sess.detach(a, "write stdin ack: "+err.Error())
+					<-a.written
+					return
+				}
+			}
 			a.extend() // pushStdin 可能阻塞了很久；客户端显然还活着
 		case proto.TypeAck:
 			if seq, ok := proto.ParseSeq(f.Data); ok {

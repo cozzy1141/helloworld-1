@@ -33,6 +33,7 @@ const (
 	TypeSnapshot  byte = 0x0B // server -> client: JSON/二进制 全量状态兜底
 	TypeHeartbeat byte = 0x0C // 双向: JSON Heartbeat，保活 + RTT 测量
 	TypeAck       byte = 0x0D // client -> server: 8 字节大端 seq，确认已输出到该序号（协议 2）
+	TypeStdinAck  byte = 0x0E // server -> client: 8 字节大端 stdin offset
 )
 
 // MaxFrame 单帧上限，防止恶意方用超大帧耗尽内存。

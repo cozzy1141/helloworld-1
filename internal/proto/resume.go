@@ -37,6 +37,7 @@ type Hello struct {
 	Protocol    int    `json:"protocol"`
 	// CommandID 用于 attach 幂等：同一 command_id 的重复 Hello 不重复建会话。
 	CommandID string `json:"command_id,omitempty"`
+	StdinAck  bool   `json:"stdin_ack,omitempty"`
 }
 
 // Welcome 是服务端对 Hello 的响应，决定续传还是全量重载。
@@ -55,6 +56,7 @@ type Welcome struct {
 	// 客户端重连后从这个偏移继续发，不丢也不重。旧服务端不发这两个字段（零值）。
 	Protocol int    `json:"protocol,omitempty"`
 	StdinOff uint64 `json:"stdin_off,omitempty"`
+	StdinAck bool   `json:"stdin_ack,omitempty"`
 }
 
 // Heartbeat 双向携带时间戳做 RTT 测量，也作为应用层保活。
@@ -91,6 +93,13 @@ func AckFrame(seq uint64) []byte {
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], seq)
 	return New(TypeAck, b[:])
+}
+
+// StdinAckFrame acknowledges bytes accepted into the session's stdin queue.
+func StdinAckFrame(off uint64) []byte {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], off)
+	return New(TypeStdinAck, b[:])
 }
 
 func HelloFrame(h Hello) []byte         { return jsonFrame(TypeHello, h) }
