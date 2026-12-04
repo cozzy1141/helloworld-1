@@ -143,3 +143,56 @@ class AdminPoolsTest(unittest.TestCase):
         if not self.audit_path.exists():
             return []
         return [json.loads(l).get("event") for l in self.audit_path.read_text().splitlines()]
+
+    # —— 未鉴权 401 ——
+
+    def test_pool_routes_require_auth(self):
+        for method, path in [
+            ("GET", "/api/pools/kaggle"), ("GET", "/api/pools/modelscope"),
+            ("GET", "/api/pools/survival"),
+            ("POST", "/api/pools/kaggle/L1/stop"),
+            ("POST", "/api/pools/kaggle/L1/takeover"),
+            ("POST", "/api/pools/kaggle/L1/sentinel"),
+            ("POST", "/api/accounts/import"),
+        ]:
+            code, body = self.req(method, path, {} if method == "POST" else None, csrf=False)
+            self.assertEqual(code, 401, (method, path, body))
+            self.assertEqual(body["error_code"], "unauthenticated")
+
+    # —— fixture 解析 ——
+
+    def test_kaggle_fixture_parsing(self):
+        self.login()
+        self.write_kg(
+            {"L1": {"id": "L1", "account": "balsercamps", "backend": "kaggle-balsercamps",
+                    "status": "active", "started": 100, "expires_at": 4600, "queue_latency_s": 12,
+                    "endpoint": "m-1"}},
+            marker={"lease_id": "L1", "provider": "kaggle"},  # 旧格式标记
+            budget={"day": "20261205", "accounts": {"balsercamps": 3}},
+        )
+        code, snap = self.req("GET", "/api/pools/kaggle")
+        self.assertEqual(code, 200, snap)
+        self.assertEqual(snap["provider"], "kaggle")
+        self.assertEqual(len(snap["leases"]), 1)
+        card = snap["leases"][0]
+        self.assertEqual(card["status_text"], "在线服务中")
+        self.assertEqual(card["queue_latency_s"], 12)
+        self.assertEqual(card["budget"], {"day": "20261205", "used": 3, "limit": 10})
+        self.assertTrue(card["sentinel"])  # 旧 lease_id 标记也能识别哨兵
+        self.assertEqual(card["register"]["timeout_s"], 5400)
+        self.assertEqual(snap["accounts"][0]["slug"], "balsercamps")
+
+    def test_modelscope_and_survival_snapshot(self):
+        self.login()
+        Path(self.pools_paths.modelscope_state_file).write_text(json.dumps(
+            {"leases": {"M1": {"id": "M1", "account": "stickland", "site": "cn",
+                               "status": "starting", "started": 5}}}))
+        self.leases_stub.rows = [{"id": "S1", "account": "primary", "status": "active",
+                                  "created": 1, "expires_at": 9999}]
+        code, ms = self.req("GET", "/api/pools/modelscope")
+        self.assertEqual(code, 200)
+        self.assertEqual(ms["leases"][0]["status_text"], "启动中（等 REGISTER）")
+        code, sv = self.req("GET", "/api/pools/survival")
+        self.assertEqual(code, 200, sv)
+        self.assertEqual(sv["leases"][0]["id"], "S1")
+        self.assertIn("survival_log", sv)
