@@ -26,3 +26,27 @@ class HandCalcTest(unittest.TestCase):
     def test_young_daly_tau_handcalc(self):
         # 手算：τ = sqrt(2*C*M) = sqrt(2*10*8) = sqrt(160)
         self.assertTrue(close(rc.young_daly_tau(10.0, 8.0), math.sqrt(160.0)))
+
+    def test_tau_matrix_queue_quantiles_handcalc(self):
+        # 手算：queue_s = 30,60,...,600 (20 条)，q50 取第 10 小 = 330，q90 取第 18 小 = 570
+        recs = [{"provider": "kaggle", "account": None, "duration_s": 60.0,
+                 "died": False, "busy": True, "backend": "kaggle",
+                 "queue_s": 30.0 * i} for i in range(1, 21)]
+        tm = rc.tau_matrix(recs, lp.SEED, interrupt_cost_min=14.5)
+        m = tm["matrix"]["kaggle"]
+        self.assertEqual(m["queue_n"], 20)
+        self.assertTrue(close(m["queue_q50_s"], 330.0))
+        self.assertTrue(close(m["queue_q90_s"], 570.0))
+        # 手算 Young–Daly：M = 均值(315s)/60 = 5.25min，τ = sqrt(2*14.5*5.25)
+        self.assertTrue(close(m["young_daly_tau_s"], math.sqrt(2 * 14.5 * 5.25)))
+        self.assertTrue(close(m["current_tau_s"], 240.0))
+
+    def test_newsvendor_handcalc(self):
+        # 手算：Cu=3, Co=1 → F*=0.75；分位点 0.5→14.5, 0.9→35.8，0.75 插值 = 14.5+0.625*(35.8-14.5)
+        s = {"effective_duration_quantiles_min": {"0.5": 14.5, "0.9": 35.8},
+             "total_sessions": 100, "window_days": 1}
+        nv = rc.newsvendor_target(s, cost_underage=3.0, cost_overage=1.0)
+        self.assertTrue(close(nv["critical_quantile"], 0.75))
+        expect = 14.5 + (0.75 - 0.5) / (0.9 - 0.5) * (35.8 - 14.5)
+        self.assertTrue(close(nv["base_load_min_per_session"], expect))
+        self.assertTrue(close(nv["base_load_min_per_day"], expect * 100))
