@@ -35,7 +35,7 @@ function makeHandler(upstreamReply: unknown, captured: { url?: string; body?: st
     mcp: {
       fetchImpl: (async (input: unknown, init?: RequestInit) => {
         captured.url = String(input);
-        captured.body = typeof init?.body === "string" ? init.body : String(init?.body ?? "");
+        captured.body = typeof init?.body === "string" ? init.body : new TextDecoder().decode((init?.body as Uint8Array) ?? new Uint8Array());
         return new Response(JSON.stringify(upstreamReply), {
           status: 200,
           headers: { "content-type": "application/json" },
