@@ -379,3 +379,25 @@ def _pool_budget_file(provider: str, paths: PoolPaths) -> str:
         "kaggle": paths.kaggle_budget_file,
         "modelscope": paths.modelscope_budget_file,
     }.get(provider, "")
+
+
+def snapshot_pool(provider: str, paths: PoolPaths, now: float | None = None) -> dict[str, Any]:
+    """一个池的只读快照：卡片 + 账号 + 预算 + 哨兵标记 + 生存日志尾部。"""
+    if provider not in PROVIDERS:
+        raise ValueError(f"未知池：{provider}")
+    now = time.time() if now is None else now
+    marker = load_marker(paths.sentinel_marker_file)
+    budget = load_budget(_pool_budget_file(provider, paths)) if provider in POOL_PROVIDERS else {"day": "", "accounts": {}}
+    rows = load_pool_leases(_pool_state_file(provider, paths))
+    cards = [
+        build_card(provider, rec, marker, budget, paths, now)
+        for rec in sorted(rows.values(), key=lambda r: str(r.get("id") or ""))
+    ]
+    return {
+        "provider": provider,
+        "generated_at": int(now),
+        "leases": cards,
+        "accounts": load_pool_accounts(provider, paths) if provider in POOL_PROVIDERS else [],
+        "sentinel_enabled": [k for k in marker.get("leases", {})],
+        "survival_log": survival_log_tail(paths.survival_log_file, 12) if provider == "survival" else [],
+    }
