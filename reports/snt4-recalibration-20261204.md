@@ -83,5 +83,29 @@
 - 基荷目标 = 会话有效时长分布的 F* 分位（线性插值）→ `base_load_min_per_session`；× `total_sessions/window_days` 得 `base_load_min_per_day`。
 - 无分位数据或无会话时标 `stale` 且基荷为 `None`。
 
+## params_v3 适配器
+
+- `adapt_params_v3` 将再标定结果汇总为仿真器兼容结构（`schema="params_v3"`, `version=3`, `shadow_only=True`）。
+- 分区：`dispatch{phi, rul_guard_survival, takeover_quantile}`、`newsvendor{critical_quantile, base_load_min_per_session, base_load_min_per_day}`、`tau_matrix_s`、`providers{hazard_idle, hazard_busy, measured}`、`frailty{provider:{account: frailty}}`、`baseline{p3_effective_min_per_day=16456.0}`。
+- 结构键集与 `lease_params.SEED` 的 `providers/accounts/tau_s` 一致（由 `ParamsV3StructureTest` 断言锁定）。`source_params_version` 记录来源参数表版本，保证可追溯。
+
+## 影子先行约束（纪律写死在模块 docstring）
+
+- **只读输入**：params / survival / sessions 三路路径全部可注入，不写回任何输入。
+- **只写影子产物**：输出仅 Markdown + JSON 报告（`--out-dir`），不改生产派发/供给代码路径，不改生产调度参数。
+- **上线路径**：影子观察满 24h 后才允许进 canary，且 canary 只开**单账号**；评估指标始终是**会话有效运行**（effective session runtime），不是租约存活本身。
+- 红线：本模块绝不自动改参，标红仅进报告供人工决策。
+
+## 测试数字汇总
+
+| 类别 | 数字 |
+|---|---|
+| 定向单测 `tests/test_recalibrate.py` | 8 passed（0.06s） |
+| 分支全量 | 25F / 1182P / 共 1207 |
+| main `1e662f9` 全量 | 25F / 1193P / 共 1218 |
+| 失败集对称差 | 0（完全一致，无回归） |
+| 25F 构成 | 21 × `ModuleNotFoundError: mcp_server_colab_exec`（环境）+ 4 × `AssertionError`（宿主断言） |
+
+
 
 
