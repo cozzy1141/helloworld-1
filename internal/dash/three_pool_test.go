@@ -142,6 +142,40 @@ func TestCollectThreePoolWiresLeaseRuntimeMetrics(t *testing.T) {
 	}
 }
 
+func TestCollectThreePoolGatePolicyStatus(t *testing.T) {
+	dir := t.TempDir()
+	tests := []struct {
+		name        string
+		path        string
+		body        string
+		wantKnown   bool
+		wantInclude bool
+		wantText    string
+	}{
+		{name: "missing", path: filepath.Join(dir, "missing.json"), wantText: "启用门状态未知"},
+		{name: "explicit false", path: filepath.Join(dir, "false.json"), body: `{"floor":{"include_leased_pools":false}}`, wantKnown: true, wantText: "启用门未翻牌"},
+		{name: "explicit true", path: filepath.Join(dir, "true.json"), body: `{"floor":{"include_leased_pools":true}}`, wantKnown: true, wantInclude: true, wantText: "启用门已翻牌"},
+		{name: "corrupt", path: filepath.Join(dir, "corrupt.json"), body: `{`, wantText: "启用门状态未知"},
+		{name: "unreadable", path: dir, wantText: "启用门状态未知"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.body != "" {
+				if err := os.WriteFile(tt.path, []byte(tt.body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state := collectThreePool(Config{}, tt.path, nil)
+			if state.Gate.Known != tt.wantKnown || state.Gate.IncludeLeasedPools != tt.wantInclude {
+				t.Fatalf("gate = %+v, want known=%v include=%v", state.Gate, tt.wantKnown, tt.wantInclude)
+			}
+			if !strings.Contains(state.Gate.Text, tt.wantText) {
+				t.Fatalf("gate text = %q, want %q", state.Gate.Text, tt.wantText)
+			}
+		})
+	}
+}
+
 func TestThreePoolPageContainsSegmentBLabels(t *testing.T) {
 	for _, want := range []string{
 		"S5 启用门已开启", "S5 启用门未开启", "启用门状态未知",

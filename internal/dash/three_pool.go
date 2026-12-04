@@ -209,9 +209,9 @@ func (c *Collector) threePoolSources() []poolSource {
 
 func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *ThreePoolState {
 	out := &ThreePoolState{Sources: []SupplySource{}, Metrics: []RuntimeMetric{}, Leases: []LeaseDetail{}}
-	pol, polErr := sched.LoadPolicy(policyPath)
-	if polErr != nil {
-		out.Gate.Text = "启用门状态未知：策略文件不可读"
+	pol, policyKnown, polErr := sched.LoadPolicyWithStatus(policyPath)
+	if polErr != nil || !policyKnown {
+		out.Gate.Text = "启用门状态未知：策略文件不可读或未明确配置"
 	} else {
 		out.Gate.Known = true
 		out.Gate.IncludeLeasedPools = pol.Floor.IncludesLeasedPools()
