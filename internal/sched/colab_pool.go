@@ -319,6 +319,9 @@ func (m *Manager) ColabAdmissionForPoolReservedPin(cands []Candidate, now time.T
 	}
 	adm := best.adm
 	adm.Reason = poolBestReason(adm.Reason, len(res.admitted), best.score)
+	if res.pinNote != "" {
+		adm.Reason = res.pinNote + "；" + adm.Reason
+	}
 	return adm, reserved
 }
 
@@ -390,6 +393,9 @@ func (m *Manager) ColabAdmissionForPoolClaimPin(cands []Candidate, now time.Time
 			f.Reservations[best.cand.Name] = e
 			adm = best.adm
 			adm.Reason = poolBestReason(adm.Reason, len(res.admitted), best.score)
+			if res.pinNote != "" {
+				adm.Reason = res.pinNote + "；" + adm.Reason
+			}
 			reserved = best.cand.Name
 			return nil
 		})

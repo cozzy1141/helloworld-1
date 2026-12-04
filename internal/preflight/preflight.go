@@ -52,8 +52,29 @@ type Options struct {
 	// ExecutorsDir 是 executors/*.json 所在目录（P0-3 池内直探用：按租约名
 	// 找直连端口）。空时取 executor.DefaultDir()。
 	ExecutorsDir string
+	// —— PIN-1 lease pin（会话落点指定）——
+	// PinLease 非空（且 Valid）时启用 pin：Backend+runtime_id+generation，
+	// 代次必填。PinMode 取 strict/prefer/probe（空串等价于不 pin）。
+	// PinAffinity 是 prefer 模式亲和奖励量级（分钟等价），<=0 时用
+	// sched.DefaultPinAffinity（保守默认）。
+	PinLease    sched.PinLease
+	PinMode     string
+	PinAffinity float64
 	// Now 便于测试注入。
 	Now time.Time
+}
+
+// pinActive 报告本次提交是否带有效 pin。
+func (o Options) pinActive() bool {
+	return o.PinLease.Valid()
+}
+
+// pinAffinityOf 取亲和奖励量级：Options 显式给正值时用它，否则用保守默认。
+func (o Options) pinAffinityOf() float64 {
+	if o.PinAffinity > 0 {
+		return o.PinAffinity
+	}
+	return sched.DefaultPinAffinity
 }
 
 func (o Options) now() time.Time {
@@ -93,6 +114,10 @@ type Plan struct {
 	// 两者只在 Wait() 里设置，Choose() 保持零值。
 	Waited   time.Duration
 	TimedOut bool
+	// PinReason 是 PIN-1 pin 的附加原因（候选过滤/硬门/代次/超时都会写入），
+	// 与 Rejected 并存：Rejected 仍是每后端主因，PinReason 专门携带 pin 诊断，
+	// 超时失败时由 Wait 追加 pin_timeout 说明。
+	PinReason string
 }
 
 // OK 报告是否有可用目标。
@@ -150,6 +175,11 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 	}
 	if rt == nil {
 		return plan, errors.New("router 未初始化")
+	}
+	if opts.pinActive() {
+		plan.PinReason = fmt.Sprintf("pin %s 模式=%s", opts.PinLease.String(), opts.PinMode)
+	} else if opts.PinLease.Backend != "" && opts.PinMode == sched.PinModeStrict {
+		plan.PinReason = fmt.Sprintf("pin 非法（代次必填）：%q", opts.PinLease.String())
 	}
 	want := strings.TrimSpace(opts.Want)
 	if want != "" {
@@ -225,6 +255,14 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 				continue
 			}
 		}
+		// PIN-1 strict 单租约路径：候选过滤为指定租约——后端名不是 pin 目标
+		// 直接拒（带 pin 原因码），不进入硬门评估。
+		if opts.pinActive() && opts.PinMode == sched.PinModeStrict &&
+			!strings.EqualFold(b.Name, strings.TrimSpace(opts.PinLease.Backend)) {
+			reject(b.Name, fmt.Sprintf("strict pin %s：仅允许租约 %s，当前后端 %s 被过滤",
+				opts.PinLease.String(), opts.PinLease.Backend, b.Name), sched.WaitReasonPinMismatch)
+			continue
+		}
 		if !row.OK {
 			reason := strings.TrimSpace(h.ErrText)
 			if reason == "" {
@@ -248,8 +286,28 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			target.Lease = adm.Lease
 			target.RemainingS = adm.RemainingS
 			if !adm.Admitted {
-				reject(b.Name, adm.Reason, adm.Code)
+				reason, code := adm.Reason, adm.Code
+				// PIN-1：硬门不过时等待/失败原因仍带 pin 原因，便于排队与超时诊断。
+				if opts.pinActive() {
+					reason = fmt.Sprintf("pin %s（%s）硬门未过：%s", opts.PinLease.String(), opts.PinMode, adm.Reason)
+					if code == "" {
+						code = sched.WaitReasonPinMismatch
+					}
+				}
+				reject(b.Name, reason, code)
 				continue
+			}
+			// PIN-1 代次校验（单租约路径）：pin 命中后端但租约代次已变，pin 失效。
+			if opts.pinActive() && (opts.PinMode == sched.PinModeStrict || opts.PinMode == sched.PinModePrefer) {
+				if ok, why := sched.PinMatchesLease(opts.PinLease, adm.Lease); !ok {
+					if opts.PinMode == sched.PinModeStrict {
+						reject(b.Name, fmt.Sprintf("strict pin %s 失效：%s", opts.PinLease.String(), why),
+							sched.WaitReasonPinGeneration)
+						continue
+					}
+					// prefer：代次不符降级池选，目标本轮不得亲和（此路径无奖励可加，仅记录）
+					target.Reason = fmt.Sprintf("prefer pin %s 失效（%s），降级普通选择", opts.PinLease.String(), why)
+				}
 			}
 			if adm.Reason != "" {
 				target.Reason = adm.Reason
@@ -324,6 +382,11 @@ func Wait(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 		}
 		if timeout <= 0 || plan.Waited >= timeout {
 			plan.TimedOut = timeout > 0
+			// PIN-1：strict pin 排队超时，失败原因显式带 pin_timeout。
+			if plan.TimedOut && opts.pinActive() && opts.PinMode == sched.PinModeStrict {
+				plan.PinReason += fmt.Sprintf("；strict pin 排队超时（code=%s，目标租约 %s 一直未通过硬门）",
+					sched.WaitReasonPinTimeout, opts.PinLease.String())
+			}
 			return plan, nil
 		}
 		// 清掉健康缓存：槽位释放/租约续期后，下一轮必须是新快照。
@@ -484,6 +547,22 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 	if len(leases) == 0 {
 		return nil, false, "", ""
 	}
+	// PIN-1 strict：成本函数前的候选过滤——池租约先按 pin 缩到指定租约，
+	// 硬门（健康/剩余时长/draining/mem/load）仍由后面的准入逐台照常判定；
+	// pin 目标不存在/代次不符时直接给出带 pin 原因的拒绝结论（调用方据此
+	// 排队等待或超时失败，WaitReason 携带 pin 原因码）。
+	pin := opts.PinLease
+	if opts.pinActive() && opts.PinMode == sched.PinModeStrict {
+		kept, dropped, code := sched.FilterLeasesForPinStrict(leases, pin)
+		if len(kept) == 0 {
+			reason := fmt.Sprintf("%s pool: strict pin %s 无命中租约：%s", kind, pin.String(), strings.Join(dropped, "; "))
+			return nil, true, reason, code
+		}
+		leases = kept
+	} else if opts.PinLease.Backend != "" && !opts.pinActive() && opts.PinMode == sched.PinModeStrict {
+		// strict 但 pin 非法（缺 backend 或代次）：配置错误，整单拒绝报 pin 原因。
+		return nil, true, fmt.Sprintf("%s pool: strict pin 非法（代次必填）：%q", kind, pin.String()), sched.WaitReasonPinGeneration
+	}
 	dir := strings.TrimSpace(opts.ExecutorsDir)
 	if dir == "" {
 		dir = executor.DefaultDir()
@@ -581,7 +660,14 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 				pr.lease.Backend, opts.EstMB))
 			continue
 		}
-		cands = append(cands, leaseCandidate(b, pr.h, pr.lease, tierByLease[pr.lease.Backend]))
+		cand := leaseCandidate(b, pr.h, pr.lease, tierByLease[pr.lease.Backend])
+		// PIN-1 prefer：命中 pin 的候选带上亲和奖励（成本项，不改候选集）。
+		if opts.pinActive() && opts.PinMode == sched.PinModePrefer {
+			if bonus, ok := sched.PinAffinityOf(pr.lease, pin, opts.pinAffinityOf()); ok {
+				cand.PinAffinity = bonus
+			}
+		}
+		cands = append(cands, cand)
 		healthByLease[pr.lease.Backend] = pr.h
 	}
 	if len(cands) == 0 {
@@ -595,7 +681,11 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 	}
 	// ROOTFIX-L3FIX5：用原子 claim（读在途 + 打分 + 记预留同一把文件锁）——
 	// 非原子的读-评-写会让一批同时到达的派发各自看到 0 在途，全落同一台。
-	adm, inflight := mgr.ColabAdmissionForPoolClaim(cands, now, opts.NeedSession)
+	var pinPtr *sched.PinLease
+	if opts.pinActive() {
+		pinPtr = &pin
+	}
+	adm, inflight := mgr.ColabAdmissionForPoolClaimPin(cands, now, opts.NeedSession, pinPtr, opts.PinMode, opts.pinAffinityOf())
 	if !adm.Admitted {
 		// 拒绝不记账（ColabAdmissionForPoolClaim 返回值里的句柄必为空）。
 		if cache != nil {
