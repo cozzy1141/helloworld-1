@@ -56,10 +56,10 @@ venv 创建时系统 Python 的 `ensurepip` 不可用，因此使用 `venv --wit
 
 命令：`.venv/bin/python -m pytest --junitxml=...`；基线固定为 `c0824815f1a7c91825d7df20be56a91b5fa0bc78`（`fix/kaggle-cli-image-20261204`），与分支复用同一 `/work/colab-lab-ttl/.venv`、同一 pytest 参数。
 
-| 侧 | 总测试 | passed | failures | errors/skipped | JUnit/日志 |
-|---|---:|---:|---:|---:|---|
-| 基线 `fix/kaggle-cli-image-20261204` @ `c0824815` | 1197 | 1172 | 25 | 0/0 | `artifacts/claim-max-ttl-20261204/baseline-full.xml`、`baseline-full.log` |
-| 当前分支 `fix/claim-max-ttl-20261204` @ `bf43d7f`（最终复跑） | 1199 | 1173 | 26 | 0/0 | `artifacts/claim-max-ttl-20261204/branch-full.xml`、`branch-full.log` |
+| 侧 | 总测试 | passed | failures | errors/skipped | JUnit 耗时（秒） | JUnit/日志 |
+|---|---:|---:|---:|---:|---:|---|
+| 基线 `fix/kaggle-cli-image-20261204` @ `c0824815` | 1197 | 1172 | 25 | 0/0 | 174.129 | `artifacts/claim-max-ttl-20261204/baseline-full.xml`、`baseline-full.log` |
+| 当前分支 `fix/claim-max-ttl-20261204` @ `bf43d7f`（26 项失败的复跑） | 1199 | 1173 | 26 | 0/0 | 173.338 | `artifacts/claim-max-ttl-20261204/branch-full.xml`、`branch-full.log` |
 
 基线失败集合的 25 个 nodeid 全部在分支复现：
 
@@ -91,7 +91,9 @@ tests.test_run_remote.MainTest::test_no_args_returns_2
 tests.test_run_remote.MainTest::test_template_executes_locally
 ```
 
-对称差为 1，唯一分支独有失败是 `tests.test_kaggle_lease::test_dependency_declarations_and_default_cli_are_path_resolvable`。该测试属于基线提交之后的 Kaggle CLI 依赖/path 检查；全量运行时失败原因为 `shutil.which("kaggle") is None`。单独重跑该测试为 **1 passed**，所以已证实这是全量环境 PATH/顺序波动，不是 MAX_TTL 改动回归。共同 25 项则是缺少 `mcp_server_colab_exec`、Python 版本、`/content` 目录以及 OAuth/配置和主机环境断言等既有环境失败。分支相对基线新增 2 个 TTL 测试，另有 4 个基线之后的非 TTL 测试，因此总数从 1197 增至 1199；新增测试均通过。JUnit 文件中的失败文本只含测试假值和环境错误，未读取或打印 staging 凭据。
+对称差为 1。唯一仅在分支全量运行中失败的测试是 `tests/test_kaggle_lease.py::test_dependency_declarations_and_default_cli_are_path_resolvable`，在固定基线中已存在且通过。分支复跑中 `shutil.which("kaggle")` 返回 `None`，单独重跑为 **1 passed**，合并定向运行也通过。现有记录确认了失败时的 CLI 查找结果，PATH 差异的具体来源尚未确定。
+
+双方共同失败的 25 项涉及缺少 `mcp_server_colab_exec`、Python 3.13.18 与测试预期的 3.11 不符、容器中存在 `/content`，以及 HOME 路径断言。分支更新了一项 TTL 上限测试，新增 Kaggle 5400 秒及默认 600 秒两项测试，总数从 1197 增至 1199，三个 TTL 测试均通过。JUnit 文件中的失败文本只含测试假值和环境错误，未读取或打印 staging 凭据。
 
 ## 后续任务书
 
