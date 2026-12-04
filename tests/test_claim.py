@@ -91,7 +91,18 @@ class NonceStoreTest(unittest.TestCase):
         nonce = self.store.issue("kaggle", ttl=5400, now=now)
         effective_ttl = self._issued_ttl(nonce, now)
         self.assertEqual(effective_ttl, 5400)
-        self.assertGreater(effective_ttl, 3600)  # harness/kaggle_lease.py DEFAULT_QUEUE_TIMEOUT_S
+        self.assertGreater(effective_ttl, 3600)  # 历史 queue 窗口下限，见 TTL 折回探针
+
+    def test_claim_ttl_probe_5400_passthrough_7201_capped(self):
+        """TTL 折回探针：请求 5400 原样生效；请求 7201 封顶 7200；MAX_TTL_S 仍为 7200。"""
+        now = 1_700_000_000.0
+        self.assertEqual(claim.MAX_TTL_S, 7200, "MAX_TTL 上限不变")
+        nonce = self.store.issue("kaggle", ttl=5400, now=now)
+        self.assertEqual(self._issued_ttl(nonce, now), 5400)
+        nonce = self.store.issue("kaggle", ttl=7201, now=now)
+        self.assertEqual(self._issued_ttl(nonce, now), 7200)
+        nonce = self.store.issue("kaggle", ttl=7200, now=now)
+        self.assertEqual(self._issued_ttl(nonce, now), 7200)
 
     def test_ttl_capped_at_new_maximum(self):
         now = 1_700_000_000.0

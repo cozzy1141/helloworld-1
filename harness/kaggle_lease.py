@@ -65,10 +65,10 @@ TERMINAL_STATUSES = (LEASE_STOPPED, LEASE_LOST)
 SESSION_MAX_S = 12 * 3600
 DRAIN_AT_S = 11 * 3600
 DEFAULT_DRAIN_GRACE_S = 300
-#: push 后多久还没 running 判 REGISTER 超时。
-DEFAULT_REGISTER_TIMEOUT_S = 5400
-#: QUEUED 超过该时长判排队超时；与宿主侧超时窗口保持一致。
-DEFAULT_QUEUE_TIMEOUT_S = 3600
+#: push 后多久还没 running 判 REGISTER 超时（折回宿主 7200）。
+DEFAULT_REGISTER_TIMEOUT_S = 7200
+#: QUEUED 超过该时长判排队超时；与宿主侧超时窗口保持一致（折回宿主 7200）。
+DEFAULT_QUEUE_TIMEOUT_S = 7200
 #: 接班退避：首次立即试，失败后 base 起翻倍，封顶 max。
 DEFAULT_SUCCESSOR_BACKOFF_S = 30
 DEFAULT_SUCCESSOR_BACKOFF_MAX_S = 600
@@ -83,7 +83,7 @@ DEFAULT_ACCOUNTS_FILE = HARNESS_DIR / "kaggle-accounts.json"
 DEFAULT_BOOTSTRAP = HARNESS_DIR.parent / "kaggle" / "bootstrap.py"
 DEFAULT_CLAIM_URL = "https://colab.uglycat.cc/v1/executor/claim"
 DEFAULT_CLAIM_BACKEND = "kaggle"
-DEFAULT_CLAIM_TTL_S = 5400
+DEFAULT_CLAIM_TTL_S = 7200
 NONCE_DATASET_PREFIX = "bridge-nonce-"
 DEFAULT_LEASE_FILE = "~/.config/bridge/kaggle-lease.json"
 STATE_FILENAME = "kaggle-lease-state.json"
@@ -981,7 +981,9 @@ class KaggleLeaseController:
         for account in ordered:
             if not account.enabled:
                 continue
-            if any(
+            # 全部槽位都被占用才跳过账号；任一槽空闲即可接班/补位
+            # （any 会导致 max_concurrent>1 时单槽退役后整账号被跳过）。
+            if all(
                 self._holding(account, slot) is not None for slot in range(account.max_concurrent)
             ):
                 continue

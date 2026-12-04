@@ -191,11 +191,15 @@ def test_parse_kernel_status():
     assert kl.parse_kernel_status("") == "unknown"
 
 
-def test_timeout_defaults_keep_claim_and_registration_windows_aligned():
+def test_timeout_defaults_fold_back_to_host_7200():
+    """TTL 折回：queue/register/claim 三默认值与宿主 7200 对齐。"""
     cfg = kl.KaggleLeaseConfig()
-    assert kl.DEFAULT_QUEUE_TIMEOUT_S == 3600
-    assert kl.DEFAULT_REGISTER_TIMEOUT_S == 5400
-    assert kl.DEFAULT_CLAIM_TTL_S == 5400
+    assert kl.DEFAULT_QUEUE_TIMEOUT_S == 7200
+    assert kl.DEFAULT_REGISTER_TIMEOUT_S == 7200
+    assert kl.DEFAULT_CLAIM_TTL_S == 7200
+    assert cfg.queue_timeout_s == 7200
+    assert cfg.register_timeout_s == 7200
+    assert cfg.claim_ttl_s == 7200
     assert cfg.claim_ttl_s >= cfg.queue_timeout_s
     assert cfg.register_timeout_s >= cfg.queue_timeout_s
 
@@ -544,6 +548,76 @@ def test_no_successor_when_all_budgets_exhausted(tmp_path):
     assert dead["successor_needed"] is True, "预算耗尽时保持待接班，下日重试"
     assert dead["successor_attempts"] >= 1
     assert len(ctrl.store.all()) == 1
+
+
+# ── _pick_account 槽位占用回归（any→all）────────────────────────────────
+
+
+def _active_lease_in_slot(ctrl, slot: int, started: float = T0, account=None) -> dict:
+    account = account or ctrl.accounts[0]
+    rec = ctrl._start_lease(account, started, slot=slot)
+    assert rec is not None
+    rec["status"] = kl.LEASE_ACTIVE
+    rec["started"] = started
+    rec["expires_at"] = int(started + ctrl.cfg.session_max_s)
+    rec["drain_at"] = int(started + ctrl.cfg.drain_at_s)
+    ctrl.store.upsert(rec)
+    ctrl.api.statuses[rec["ref"]] = "running"
+    return rec
+
+
+def test_pick_account_with_free_slot_succeeds_and_successor_same_tick(tmp_path):
+    """回归：max_concurrent=4 三槽 live 一槽退役 → pick 仍选该账号，
+    同 tick 接班成功且 successor_attempts 保持 0（any 缺陷下整账号被跳过）。"""
+    acct = make_account(tmp_path, "balsercamps", max_concurrent=4)
+    ctrl, api, _ = make_ctrl(tmp_path, [acct])
+    for slot in (0, 1, 2):
+        _active_lease_in_slot(ctrl, slot)
+    # 任一槽空闲即可 pick（不再是任一槽占用即跳过）
+    assert ctrl._pick_account(T0).slug == "balsercamps"
+    dying = _active_lease_in_slot(ctrl, 3)
+    api.statuses[dying["ref"]] = "error"
+    ctrl.reconcile(now=T0 + 60)
+    dead = ctrl.store.get(dying["id"])
+    assert dead["status"] == kl.LEASE_LOST
+    assert dead["successor_needed"] is False, "有空槽时应同 tick 接班"
+    assert dead["successor_attempts"] == 0, "pick 成功不应累计退避次数"
+    assert dead["successor_ref"], "应记录接班 ref"
+    successor = ctrl.store.get(dead["successor_ref"])
+    assert successor["status"] in kl.LIVE_STATUSES
+    assert successor["slot"] == 3, "接班应补回退役的槽位"
+    assert successor["predecessor"] == dead["id"]
+    live = [r for r in ctrl.store.all() if r["status"] in kl.LIVE_STATUSES]
+    assert len(live) == 4
+
+
+def test_pick_account_none_and_backoff_when_all_slots_live(tmp_path):
+    """全槽 live 时 pick 返回 None，待接班记录进入退避。"""
+    acct = make_account(tmp_path, "balsercamps", max_concurrent=2)
+    ctrl, api, _ = make_ctrl(tmp_path, [acct])
+    _active_lease_in_slot(ctrl, 0)
+    _active_lease_in_slot(ctrl, 1)
+    # 同槽再起一个租约（时间戳不同 → ref 不同）：它退役后 slot0 仍被另一个 live 租约占用
+    extra = _active_lease_in_slot(ctrl, 0, started=T0 + 60)
+    assert ctrl._pick_account(T0 + 61) is None, "全槽占用才跳过账号"
+    api.statuses[extra["ref"]] = "error"
+    ctrl.reconcile(now=T0 + 120)
+    dead = ctrl.store.get(extra["id"])
+    assert dead["status"] == kl.LEASE_LOST
+    assert dead["successor_needed"] is True, "全槽占用时保持待接班"
+    assert dead["successor_attempts"] == 1, "pick 失败累计一次退避"
+    assert dead["successor_backoff_s"] == ctrl.cfg.successor_backoff_s
+    assert dead["successor_next_at"] == int(T0 + 120 + ctrl.cfg.successor_backoff_s)
+    live = [r for r in ctrl.store.all() if r["status"] in kl.LIVE_STATUSES]
+    assert len(live) == 2, "全槽占用不应再 push"
+
+
+def test_pick_account_none_when_budget_exhausted(tmp_path):
+    """预算耗尽（槽位尚有空闲）时 pick 返回 None。"""
+    acct = make_account(tmp_path, "balsercamps", max_concurrent=2, max_starts_per_day=1)
+    ctrl, _api, _ = make_ctrl(tmp_path, [acct], max_starts=1)
+    _active_lease_in_slot(ctrl, 0)  # 用掉当天唯一配额，slot1 空闲
+    assert ctrl._pick_account(T0) is None, "预算耗尽应跳过账号"
 
 
 # ── starts 预算 ──────────────────────────────────────────────────────────
