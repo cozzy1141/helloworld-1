@@ -65,6 +65,32 @@
 - 构建策略：产物只用于本地校验和报告登记；本段不提交 `public/`，不部署，不写 `main`。
 - 本检查点随后普通 push 到 `oa-rebuild-20261203-r3`，并用 `ls-remote` 自证。
 
+## 段1执行记录（进行中）
+
+### 1.0 段1开工检查点
+
+- Gate0：显式远端 `HEAD` rc=0；`main=35b20c9`；重建分支起点=`ea04ede`。
+- 独占克隆：`/work/one-agent/rebuild-seg1-20261204T001001Z`，`tree:0 + sparse`，`src/`、`public/`、`worker/`、`reports/`、package 文件均在位。
+- 本段构建产物仅作本地校验和登记，不提交 `public/`，不部署，不写 `main`。
+
+### 1.1 依赖与类型检查
+
+| 命令 | 结果 |
+|---|---|
+| `npm ci --no-audit --no-fund` | rc=0，275 packages |
+| `npm run typecheck:app` | rc=0 |
+| `npx tsc -p tsconfig.json` | rc=0 |
+
+### 1.2 双构建确定性
+
+- 两次 `npm run build:wave3` 均 rc=0；Vite 5.4.21，764 modules transformed。
+- 两次构建各 123 个 `public/` 文件，逐文件 sha256 完全一致。
+- 两次均生成 32 个 `wave3-app-*.js` chunk，清单一致。
+- 新入口：`public/assets/wave3-app-Dqyes9CO.js`；`public/index.html` 唯一 module 入口指向该文件。
+- `public/index.html` sha256：`be0e7cc5cf8f5bf4b73490026cc6a4ecb9180fdf8ed524ef9eac898b1d8429bb`。
+- 构建警告仅为 Vite CJS API、publicDir/outDir 同目录和大 chunk 提示；两次 rc 均为 0。
+- 本地生成的新增 `public` 文件后续清理，不纳入本段提交或推送。
+
 ## 段0执行记录
 
 | 项 | 结果 |
