@@ -563,7 +563,38 @@ def render_markdown(result: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI 入口：读三路输入路径，跑 run_recalibration，写 Markdown+JSON 报告。"""
+    """CLI 入口：读三路输入路径，跑 run_recalibration，写 Markdown+JSON 报告。
+
+    只读输入、只写报告文件（--out-dir），影子先行，不改任何生产参数。
+    """
+    import argparse
+
+    ap = argparse.ArgumentParser(description="SNT-4 影子再标定（只出报告）")
+    ap.add_argument("--params", required=True, help="h1-params-v{N}.json 参数表")
+    ap.add_argument("--survival", required=True, help="survival JSONL 租约观测")
+    ap.add_argument("--sessions", required=True, help="sessions 汇总 JSON")
+    ap.add_argument("--out-dir", required=True, help="报告输出目录（md+json）")
+    ap.add_argument("--current-phi", type=float, default=CURRENT_PHI)
+    ap.add_argument("--cost-underage", type=float, default=DEFAULT_COST_UNDERAGE)
+    ap.add_argument("--cost-overage", type=float, default=DEFAULT_COST_OVERAGE)
+    ap.add_argument("--interrupt-cost-min", type=float, default=DEFAULT_INTERRUPT_COST_MIN)
+    args = ap.parse_args(argv)
+
+    params = load_params(args.params)
+    records = load_survival_jsonl(args.survival)
+    sessions = load_sessions(args.sessions)
+    result = run_recalibration(
+        params, records, sessions,
+        current_phi=args.current_phi,
+        cost_underage=args.cost_underage,
+        cost_overage=args.cost_overage,
+        interrupt_cost_min=args.interrupt_cost_min,
+    )
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "recalibration-report.md").write_text(render_markdown(result), encoding="utf-8")
+    (out / "recalibration-report.json").write_text(render_json(result), encoding="utf-8")
+    print(f"shadow report written: {out}/recalibration-report.md (+ .json)")
     return 0
 
 
