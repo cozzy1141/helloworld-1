@@ -486,7 +486,26 @@ def render_json(result: dict[str, Any]) -> str:
 
 def render_markdown(result: dict[str, Any]) -> str:
     """再标定结果渲染为 Markdown 报告（影子结论，shadow_only）。"""
-    lines = ["# SNT-4 再标定报告（影子，shadow_only）", ""]
+    lines = [
+        "# SNT-4 再标定报告（影子，shadow_only，不改生产参数）",
+        "",
+        f"- shadow_only: {result.get('shadow_only')}",
+        f"- 输入: params_version={result.get('inputs', {}).get('params_version')}, "
+        f"n_records={result.get('inputs', {}).get('n_records')}, "
+        f"n_sessions={result.get('inputs', {}).get('n_sessions')}",
+        f"- P3 基线有效吞吐: {P3_BASELINE_EFFECTIVE_MIN_PER_DAY} 分钟/天",
+        "",
+        "## 再标定项（现值 vs 新值 + 推导链）",
+        "",
+        "| 项 | 现值 | 新值 | diff |",
+        "|---|---|---|---|",
+    ]
+    for it in result.get("items", []):
+        cur = it.get("current", it.get("critical_quantile"))
+        new = it.get("new", it.get("base_load_min_per_session"))
+        diff = it.get("diff", "")
+        lines.append(f"| {it.get('name')} | {cur} | {new} | {diff} |")
+    lines.append("")
     return "\n".join(lines) + "\n"
 
 
