@@ -15,7 +15,10 @@
 
 ## 改动清单
 
-已完成：
+- `harness/claim.py` 将 `MAX_TTL_S` 从 3600 提高到 7200，并更新上限注释和 CLI 帮助。签发限幅与 CLI 元数据共用该常量。
+- `tests/test_claim.py` 更新上限测试，并新增 Kaggle 5400 秒和默认 600 秒两项测试。
+
+## 调用方审计表
 
 | 文件/调用点 | 请求 TTL | 修复后有效 TTL | 处理与旧语义依赖 |
 |---|---:|---:|---|
@@ -97,4 +100,4 @@ tests.test_run_remote.MainTest::test_template_executes_locally
 
 ## 后续任务书
 
-独立复验 V3 增量 + V5 重跑 → 合 main → 推远端 → GHCR 统一车 → 冒烟：镜像内 `kaggle --version`、`kaggle-lease status`、claim 坏 nonce 返回 403、issue 产生 43 字符 nonce、有效 TTL 探针 5400、控制器 tick 的 PATH 含 `~/.local/bin`。本 lane 不执行合入与部署。
+后续独立复验先执行 V3 增量验证，再执行 V5 双侧全量复跑。满足合入条件后，合入 `main`、推送并触发 GHCR 统一镜像构建。镜像冒烟覆盖 `kaggle --version`、`kaggle-lease status`、无效 claim nonce 返回 HTTP 403、签发 nonce 长度为 43 字符、有效 TTL 为 5400 秒，以及控制器 tick 的 PATH 包含 `~/.local/bin`。nonce 探针仅记录长度。
