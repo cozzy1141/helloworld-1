@@ -373,6 +373,9 @@ func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried *migrati
 	opts.Want = ""
 	lastWhy := ""
 	for {
+		if r.ctx.Err() != nil || !r.migrationOn() || !time.Now().Before(deadline) {
+			return preflight.Target{}, false, lastWhy
+		}
 		var targets []preflight.Target
 		rejected := ""
 		if r.admitFn != nil {
