@@ -1,53 +1,104 @@
 #!/usr/bin/env python3
-"""Deterministic SNT-2 lease-record generator skeleton for estimator tests."""
+"""SNT-2 合成回收测试数据生成器：已知分段危害真值 → 区间删失租约记录。"""
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 from pathlib import Path
 from typing import Any
 
+# 真值：colab 每分钟 cause-specific hazard（9 段）
+H_CAP = (0.30, 0.20, 0.10, 0.06, 0.04, 0.03, 0.02, 0.015, 0.01)
+H_REC = (0.05, 0.08, 0.10, 0.08, 0.05, 0.03, 0.02, 0.015, 0.01)
+BETA_BUSY = math.log(2.0)
+BETA_STARTS24 = 0.02
+BETA_LOAD = 0.30
+EDGES = (2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 240.0, 720.0)
+PROBE_CADENCE_MIN = 2.0
+N_ACCOUNTS = 8
 
-def generate_records(*, seed: int = 20261204, n: int = 100) -> list[dict[str, Any]]:
-    """Return placeholder records using the SNT-1 schema."""
+
+def _seg_bounds(i: int) -> tuple[float, float]:
+    lo = 0.0 if i == 0 else EDGES[i - 1]
+    return lo, EDGES[i]
+
+
+def _sample_death(rng: random.Random, lam: float) -> tuple[float, str]:
+    """按分段指数 + 竞争风险抽死亡时间与死因。"""
+    u = rng.random()
+    target = -math.log(u) / lam
+    cum = 0.0
+    for s in range(len(EDGES)):
+        lo, hi = _seg_bounds(s)
+        seg_len = hi - lo if s < len(EDGES) - 1 else 480.0
+        h_tot = H_CAP[s] + H_REC[s]
+        seg_haz = h_tot * seg_len
+        if cum + seg_haz >= target or s == len(EDGES) - 1:
+            t = lo + (target - cum) / h_tot
+            cause = "platform_cap" if rng.random() < H_CAP[s] / h_tot else "recycled_1006"
+            return t, cause
+        cum += seg_haz
+    return EDGES[-1] + (target - cum) / (H_CAP[-1] + H_REC[-1]), "recycled_1006"
+
+
+def generate_records(*, seed: int = 20261204, n: int = 600, provider: str = "colab") -> list[dict[str, Any]]:
     rng = random.Random(seed)
-    now = 1_796_000_000.0
-    return [
-        {
-            "lease_id": f"synthetic-{i}",
-            "provider": "colab",
-            "account": f"acct-{i % 5}",
-            "generation": 1,
-            "t_allocate": now - rng.uniform(0, 86400),
-            "t_register": now - rng.uniform(0, 86400),
-            "queue_s": 1.0,
-            "t_kernel_start": None,
-            "setup_s": 1.0,
-            "state_timeline": [],
-            "starts_24h_at_alloc": 1,
-            "quota_tier": "synthetic",
-            "last_alive_probe": now - 120,
-            "first_dead_probe": None,
-            "death_cause": "unknown",
-            "successor": None,
-            "sessions": [],
-        }
-        for i in range(n)
-    ]
+    base = 1_796_000_000.0
+    rows: list[dict[str, Any]] = []
+    for i in range(n):
+        account = f"acct-{rng.randrange(N_ACCOUNTS)}"
+        busy = 1.0 if rng.random() < 0.5 else 0.0
+        starts24 = float(rng.randrange(0, 21))
+        load = rng.random()
+        eta = BETA_BUSY * busy + BETA_STARTS24 * starts24 + BETA_LOAD * load
+        lam = math.exp(eta)
+        t_death, cause = _sample_death(rng, lam)
+        # 25% 在死亡前被计划停止（删失）
+        censored = rng.random() < 0.25
+        t_allocate = base - 86400.0
+        if censored:
+            C = rng.uniform(0.5, min(t_death, 720.0))
+            rows.append(_row(i, provider, account, t_allocate, None, base - 86400.0 + C * 60.0, "", busy, starts24, load))
+        else:
+            L = math.floor(t_death / PROBE_CADENCE_MIN) * PROBE_CADENCE_MIN
+            R = L + PROBE_CADENCE_MIN
+            rows.append(_row(i, provider, account, t_allocate, base - 86400.0 + L * 60.0, base - 86400.0 + R * 60.0, cause, busy, starts24, load))
+    return rows
+
+
+def _row(i: int, provider: str, account: str, t_alloc: float, last_alive: float | None, first_dead: float | None,
+         cause: str, busy: float, starts24: float, load: float) -> dict[str, Any]:
+    return {
+        "lease_id": f"synthetic-{i}", "provider": provider, "account": account,
+        "t_allocate": t_alloc, "t_register": t_alloc + 5.0,
+        "last_alive_probe": last_alive, "first_dead_probe": first_dead,
+        "death_cause": cause, "state_timeline": [], "starts_24h_at_alloc": starts24,
+        "quota_tier": "synthetic", "successor": None, "sessions": [{"x": 1}] if busy else [],
+        "busy": busy, "load": load,
+    }
+
+
+def truth() -> dict[str, Any]:
+    return {"h_platform_cap": list(H_CAP), "h_recycled_1006": list(H_REC),
+            "beta_busy": BETA_BUSY, "beta_starts24": BETA_STARTS24, "beta_load": BETA_LOAD}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--truth-out", default="")
     parser.add_argument("--seed", type=int, default=20261204)
-    parser.add_argument("--n", type=int, default=100)
+    parser.add_argument("--n", type=int, default=600)
     args = parser.parse_args(argv)
     target = Path(args.out)
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("w", encoding="utf-8") as fh:
         for row in generate_records(seed=args.seed, n=args.n):
             fh.write(json.dumps(row) + "\n")
+    if args.truth_out:
+        Path(args.truth_out).write_text(json.dumps(truth(), indent=2) + "\n", encoding="utf-8")
     return 0
 
 
