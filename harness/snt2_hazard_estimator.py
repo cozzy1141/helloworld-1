@@ -82,3 +82,65 @@ def load_jsonl(path: str | Path) -> list[LeaseRecord]:
             if line.strip():
                 out.append(parse_record(json.loads(line)))
     return out
+
+
+@dataclass(frozen=True)
+class Obs:
+    """一条租约的删失观测（分钟制）。event=True 为死于 cause 的区间删失 (L,R]；否则在 C 处删失。"""
+    provider: str
+    account: str
+    event: bool
+    cause: str
+    L: float
+    R: float
+    x: tuple[float, float, float]  # busy, starts24, load
+
+
+def _segment_bounds(i: int) -> tuple[float, float]:
+    lo = 0.0 if i == 0 else SEGMENT_EDGES_MIN[i - 1]
+    return lo, SEGMENT_EDGES_MIN[i]
+
+
+def _cum_span(seg: int, t: float) -> float:
+    """[0, t] 与第 seg 段的重叠长度（最后一段无上界）。"""
+    if t <= 0.0:
+        return 0.0
+    lo, hi = _segment_bounds(seg)
+    if t <= lo:
+        return 0.0
+    if seg == N_SEGMENTS - 1 or t < hi:
+        return t - lo
+    return hi - lo
+
+
+def _spans(t: float) -> tuple[float, ...]:
+    return tuple(_cum_span_diff(s, t) for s in range(N_SEGMENTS))
+
+
+def _cum_span_diff(seg: int, t: float) -> float:
+    return _cum_span(seg, t) - (_cum_span(seg, SEGMENT_EDGES_MIN[seg - 1]) if seg > 0 and t > SEGMENT_EDGES_MIN[seg - 1] else (0.0 if seg == 0 else _cum_span(seg, min(t, SEGMENT_EDGES_MIN[seg - 1]))))
+
+
+def to_observations(records: Iterable[LeaseRecord]) -> list[Obs]:
+    """SNT-1 记录 → 区间删失观测；时间窗 [t_allocate, probe]，分钟制。"""
+    out: list[Obs] = []
+    for r in records:
+        base = r.t_allocate
+        if r.first_dead_probe is not None and r.death_cause:
+            L = max(0.0, (r.last_alive_probe or r.first_dead_probe) - base) / 60.0
+            R = max(L + 1e-9, (r.first_dead_probe - base) / 60.0)
+            out.append(Obs(r.provider, r.account, True, r.death_cause, L, R, (r.busy, r.starts_24h_at_alloc, r.load)))
+        elif r.last_alive_probe is not None:
+            C = max(0.0, (r.last_alive_probe - base) / 60.0)
+            out.append(Obs(r.provider, r.account, False, "", C, C, (r.busy, r.starts_24h_at_alloc, r.load)))
+    return out
+
+
+def _scaler(obs: Sequence[Obs]) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    n = max(len(obs), 1)
+    means = tuple(sum(o.x[j] for o in obs) / n for j in range(3))
+    scales = []
+    for j in range(3):
+        var = sum((o.x[j] - means[j]) ** 2 for o in obs) / n
+        scales.append(math.sqrt(var) if var > 1e-12 else 1.0)
+    return means, tuple(scales)
