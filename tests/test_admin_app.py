@@ -839,7 +839,7 @@ class RoutesTableTest(unittest.TestCase):
     公开路由集合不变。路由行为由 test_admin_extended 等 HTTP 套件覆盖。"""
 
     def test_routes_table_complete(self):
-        self.assertEqual(len(aa.ROUTES), 49)
+        self.assertEqual(len(aa.ROUTES), 57)
         seen = set()
         for method, pattern, name, needs_auth in aa.ROUTES:
             self.assertIn(method, ("GET", "POST", "DELETE"), pattern)
@@ -874,6 +874,9 @@ class RoutesTableTest(unittest.TestCase):
             "/api/accounts/([a-z0-9_-]{1,32})/test": "/api/accounts/foo-bar_1/test",
             "/api/accounts/([a-z0-9_-]{1,32})/reset": "/api/accounts/foo-bar_1/reset",
             "/api/accounts/([a-z0-9_-]{1,32})": "/api/accounts/foo-bar_1",
+            "/api/pools/([a-z]+)/([0-9A-Za-z_.-]{1,128})/stop": "/api/pools/kaggle/L1-2_3/stop",
+            "/api/pools/([a-z]+)/([0-9A-Za-z_.-]{1,128})/takeover": "/api/pools/kaggle/L1-2_3/takeover",
+            "/api/pools/([a-z]+)/([0-9A-Za-z_.-]{1,128})/sentinel": "/api/pools/kaggle/L1-2_3/sentinel",
         }
         for _method, pattern, _name, _auth in aa.ROUTES:
             sample = examples.get(pattern, pattern.replace("\\.", "."))
