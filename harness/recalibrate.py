@@ -440,3 +440,37 @@ def adapt_params_v3(
         "frailty": frailty,
         "baseline": {"p3_effective_min_per_day": P3_BASELINE_EFFECTIVE_MIN_PER_DAY},
     }
+
+
+def run_recalibration(
+    params: dict[str, Any],
+    records: list[dict[str, Any]],
+    sessions: dict[str, Any],
+    *,
+    current_phi: float = CURRENT_PHI,
+    current_rul: float = CURRENT_RUL_GUARD,
+    current_takeover: float = CURRENT_TAKEOVER,
+    cost_underage: float = DEFAULT_COST_UNDERAGE,
+    cost_overage: float = DEFAULT_COST_OVERAGE,
+    interrupt_cost_min: float = DEFAULT_INTERRUPT_COST_MIN,
+) -> dict[str, Any]:
+    """编排：影子校准曲线 → Φ/RUL/接班/newsvendor/τ 矩阵 → params_v3 适配。"""
+    curve = calibration_curve(records, params)
+    phi = recalibrate_phi(curve, current_phi=current_phi)
+    rul = recalibrate_rul_guard(sessions, current=current_rul)
+    takeover = recalibrate_takeover(records, params, current=current_takeover)
+    nv = newsvendor_target(sessions, cost_underage=cost_underage, cost_overage=cost_overage)
+    tau = tau_matrix(records, params, interrupt_cost_min=interrupt_cost_min)
+    v3 = adapt_params_v3(params, phi, rul, takeover, nv, tau)
+    return {
+        "shadow_only": True,
+        "inputs": {
+            "params_version": params.get("version"),
+            "n_records": len(records),
+            "n_sessions": sessions.get("total_sessions"),
+        },
+        "calibration_curve": curve,
+        "items": [phi, rul, takeover, nv],
+        "tau_matrix": tau,
+        "params_v3": v3,
+    }
