@@ -181,3 +181,55 @@ def test_t104708_fixture_fold():
     all_recs = log.fold_all(now=T0 + 40000)
     assert set(all_recs) == {"T104708", "T104709"}
     assert all_recs["T104709"]["regime"] == "active"
+
+
+# ── 三源钩子定向测试 ─────────────────────────────────────────────────────
+
+@pytest.fixture()
+def survival_env(tmp_path, monkeypatch):
+    p = tmp_path / "hook-events.jsonl"
+    monkeypatch.setenv(sl.ENV_LOG_PATH, str(p))
+    sl._LOGS.clear()
+    yield p
+    sl._LOGS.clear()
+
+
+def test_kaggle_hooks_write_events(tmp_path, survival_env):
+    import kaggle_lease as kl
+
+    token = tmp_path / "token"
+    token.write_text("a:fake\n")
+    acct = kl.KaggleAccount(slug="a", username="a", token_file=str(token), enabled=True,
+                            max_starts_per_day=10, max_concurrent=1)
+    cfg = kl.KaggleLeaseConfig(
+        state_file=str(tmp_path / "lease.json"), claim_url="http://x", claim_backend="kaggle",
+        claim_ttl_s=600, nonce_channel="env", session_max_s=43200, drain_at_s=39600,
+        drain_grace_s=300, register_timeout_s=1800, max_starts_per_day=10,
+        bootstrap_path=str(ROOT / "kaggle" / "bootstrap.py"),
+    )
+
+    class Api:
+        def push(self, spec, env): self.ref = spec.ref
+        def status(self, ref, env): return "running"
+        def delete(self, ref, env): pass
+        def datasets_upsert(self, d, env): pass
+        def datasets_delete(self, ref, env): pass
+
+    class Issuer:
+        def issue(self, backend="kaggle", ttl=600): return "n"
+
+    ctrl = kl.KaggleLeaseController(
+        cfg, [acct], api=Api(), store=kl.LeaseStore(tmp_path / "state.json"),
+        budget=kl.StartBudget(tmp_path / "budget.json", 10), claimer=Issuer(),
+        channel=kl.KernelNonceChannel("env"),
+        builder=kl.KernelBuilder(cfg.bootstrap_path, root=tmp_path / "k"), now=lambda: T0,
+    )
+    rec = ctrl._start_lease(acct, T0)
+    assert rec is not None
+    ctrl._tick_lease(rec, T0 + 600)   # queued -> running -> active
+    ctrl._retire(rec, "kernel_error", T0 + 5000, lost=True)
+    log = sl.SurvivalEventLog(survival_env)
+    names = [e["event"] for e in log.events(rec["id"])]
+    assert names == [sl.EVENT_REGISTER_START, sl.EVENT_RUNNING, sl.EVENT_ACTIVE, sl.EVENT_DEATH]
+    death = log.events(rec["id"])[-1]
+    assert death["data"]["cause"] == "kernel_error" and death["data"]["lost"] is True
