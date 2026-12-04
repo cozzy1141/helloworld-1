@@ -1188,10 +1188,13 @@ func minInt(a, b int) int {
 	return b
 }
 
+// memAdmitLogger 是判定日志的 logger 来源；测试可替换以捕获输出。
+var memAdmitLogger = logx.Default
+
 // logMemAdmit 输出 MEM-1 投影准入的结构化判定日志（放行/拒绝原因、投影值、
 // 预留合计、画像 est、上限），供验收与影子对照直接 grep。
 func logMemAdmit(backend, label string, admitted bool, used, reservedMB, estMB, projected, limit, totalMB int64, maxPct float64) {
-	logx.Default().Info("mem_admit",
+	memAdmitLogger().Info("mem_admit",
 		"backend", backend, "kind", label, "admitted", admitted,
 		"used_mb", used, "reserved_mb", reservedMB, "est_mb", estMB,
 		"projected_mb", projected, "limit_mb", limit,
