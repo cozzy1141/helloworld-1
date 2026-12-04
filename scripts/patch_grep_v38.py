@@ -35,7 +35,7 @@
 
 用法：
   python3 scripts/patch_grep_v38.py \
-      --src public/assets/index-d174332543.js \
+      --src tests/fixtures/legacy-index/index-d174332543.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

@@ -23,8 +23,8 @@
   T9 旧产物负向基线（--baseline-js）：复现 A=0 / B=两会话之和
 
 用法：
-  python3 tests/session_accounting_v42_backtest.py --js public/assets/index-a53b9e082d.js \
-      [--baseline-js public/assets/index-bf013bef6d.js] [--out reports/session-accounting-v42]
+  python3 tests/session_accounting_v42_backtest.py --js tests/fixtures/legacy-index/index-a53b9e082d.js \
+      [--baseline-js tests/fixtures/legacy-index/index-bf013bef6d.js] [--out reports/session-accounting-v42]
 """
 import argparse
 import json

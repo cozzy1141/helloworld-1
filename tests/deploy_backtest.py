@@ -13,7 +13,7 @@
 
 用法：
   python3 tests/deploy_backtest.py \
-      --js public/assets/index-0948cf6b12.js \
+      --js tests/fixtures/legacy-index/index-0948cf6b12.js \
       --worker src/index.js \
       --out reports/deploy-backtest-v23
 """

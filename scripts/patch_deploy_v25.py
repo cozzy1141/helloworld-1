@@ -16,7 +16,7 @@
 
 用法：
   python3 scripts/patch_deploy_v25.py \
-      --js public/assets/index-dc3f0fac6c.js \
+      --js tests/fixtures/legacy-index/index-dc3f0fac6c.js \
       --worker src/index.js \
       --html public/index.html \
       --out public/assets

@@ -28,7 +28,7 @@
 
 用法：
   python3 scripts/patch_budget_ledger_v41.py \
-      --src public/assets/index-8bb9e939e2.js \
+      --src tests/fixtures/legacy-index/index-8bb9e939e2.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

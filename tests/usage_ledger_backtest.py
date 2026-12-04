@@ -28,8 +28,8 @@
   T14 静态门禁：终态结算同时挂在 finish 与 error 两条路径；旧产物无 helper（负基线）
 
 用法：
-  python3 tests/usage_ledger_backtest.py --js public/assets/index-ae71dce928.js \
-      [--baseline-js public/assets/index-12fa006187.js] [--out reports/usage-ledger-v39]
+  python3 tests/usage_ledger_backtest.py --js tests/fixtures/legacy-index/index-ae71dce928.js \
+      [--baseline-js tests/fixtures/legacy-index/index-12fa006187.js] [--out reports/usage-ledger-v39]
 """
 import argparse
 import json

@@ -9,7 +9,7 @@
 
 用法：
   export MOX_API_KEY=...   # 必需，不写入仓库
-  python3 tests/live_session_accounting_v42.py --js public/assets/index-a53b9e082d.js \
+  python3 tests/live_session_accounting_v42.py --js tests/fixtures/legacy-index/index-a53b9e082d.js \
       [--base https://jpn.cdn.moxuna.com/v1] [--model deepseek-flash] [--out reports/session-accounting-v42]
 """
 import argparse

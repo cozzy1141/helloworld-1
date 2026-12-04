@@ -34,8 +34,8 @@ OpenAI / Anthropic 的线上格式，不做任何配对校验。同一个上游�
 
 用法：
   python3 scripts/patch_tool_pair_v46.py \
-      --src public/assets/index-<prev>.js \
-      --out public/assets/index-<new>.js
+      --src tests/fixtures/legacy-index/index-<prev>.js \
+      --out tests/fixtures/legacy-index/index-<new>.js
 """
 import argparse
 import hashlib

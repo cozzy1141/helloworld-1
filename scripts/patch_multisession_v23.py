@@ -17,7 +17,7 @@
 
 用法：
   python3 scripts/patch_multisession_v23.py \
-      --src public/assets/index-ca374d806f.js \
+      --src tests/fixtures/legacy-index/index-ca374d806f.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

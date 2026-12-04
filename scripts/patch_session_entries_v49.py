@@ -37,7 +37,7 @@
 
 用法：
   python3 scripts/patch_session_entries_v49.py \
-      --src public/assets/index-96f833cf00.js \
+      --src tests/fixtures/legacy-index/index-96f833cf00.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

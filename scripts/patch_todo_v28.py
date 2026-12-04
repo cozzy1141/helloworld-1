@@ -25,9 +25,9 @@
 
 用法：
   python3 scripts/patch_todo_v28.py \
-      --src public/assets/index-bce50394f8.js \
+      --src tests/fixtures/legacy-index/index-bce50394f8.js \
       --out public/assets/ --html public/index.html \
-      --css public/assets/index-7282b95bd7.css
+      --css tests/fixtures/legacy-index/index-7282b95bd7.css
 """
 import argparse
 import hashlib

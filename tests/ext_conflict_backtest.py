@@ -13,7 +13,7 @@ Gi·Rs·$p 三条生效路径的真实源码片段，在 Node 沙箱里回放确
 
 用法：
   python3 tests/ext_conflict_backtest.py \
-      --js public/assets/index-e704608123.js \
+      --js tests/fixtures/legacy-index/index-e704608123.js \
       --out reports/ext-conflict-backtest-v19
 """
 import argparse

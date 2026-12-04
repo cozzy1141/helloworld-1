@@ -12,7 +12,7 @@
 
 用法：
   export MOX_API_KEY=...
-  python3 tests/live_matrix_v36.py --js public/assets/index-<hash>.js --out reports/matrix-v36
+  python3 tests/live_matrix_v36.py --js tests/fixtures/legacy-index/index-<hash>.js --out reports/matrix-v36
 """
 import argparse
 import json

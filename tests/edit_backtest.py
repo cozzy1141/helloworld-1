@@ -33,8 +33,8 @@
   T18  schema/描述/工具清单
 
 用法：
-  python3 tests/edit_backtest.py --js public/assets/index-<new>.js \
-      [--baseline-js public/assets/index-62d421990d.js] \
+  python3 tests/edit_backtest.py --js tests/fixtures/legacy-index/index-<new>.js \
+      [--baseline-js tests/fixtures/legacy-index/index-62d421990d.js] \
       [--out reports/edit-v37]
 """
 import argparse

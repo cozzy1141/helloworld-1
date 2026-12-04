@@ -12,7 +12,7 @@
      的同一对象引用 push（与内置 self-check 完全一致的做法）。
 
 用法：
-  python3 scripts/patch_hook_v18.py --src public/assets/index-e293f269eb.js \
+  python3 scripts/patch_hook_v18.py --src tests/fixtures/legacy-index/index-e293f269eb.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

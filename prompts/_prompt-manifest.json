@@ -1,5 +1,6 @@
 {
-  "bundle": "public/assets/index-6b43af336f.js",
+  "source": "prompts/*.md",
+  "historicalBundle": "tests/fixtures/legacy-index/index-6b43af336f.js",
   "bundleBytes": 953863,
   "generatedBy": "scripts/prompt_extract.mjs",
   "prompts": {

@@ -8,7 +8,7 @@
 
 用法：
   python3 scripts/patch_deploy_v24.py \
-      --js public/assets/index-0948cf6b12.js \
+      --js tests/fixtures/legacy-index/index-0948cf6b12.js \
       --worker src/index.js \
       --html public/index.html \
       --out public/assets

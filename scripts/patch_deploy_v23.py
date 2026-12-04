@@ -15,7 +15,7 @@
 
 用法：
   python3 scripts/patch_deploy_v23.py \
-      --js public/assets/index-ca374d806f.js \
+      --js tests/fixtures/legacy-index/index-ca374d806f.js \
       --worker src/index.js \
       --html public/index.html \
       --out public/assets

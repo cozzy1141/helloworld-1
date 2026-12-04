@@ -147,7 +147,7 @@ function main() {
     generatedAt: new Date().toISOString(),
     mode: args.mode,
     skeleton: "one-agent/eval Phase D",
-    bundle: "public/assets/index-6b43af336f.js",
+    bundle: "tests/fixtures/legacy-index/index-6b43af336f.js",
     note:
       args.mode === "reference"
         ? "Deterministic reference baseline (tokens/cost/turns are 0; pass --metrics to merge a real agent run)."

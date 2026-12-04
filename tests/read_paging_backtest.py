@@ -29,8 +29,8 @@ write/read 工具（不打桩 read 逻辑）：
   T16 分页不影响 write/grep/list 工具存在性
 
 用法：
-  python3 tests/read_paging_backtest.py --js public/assets/index-<new>.js \
-      [--baseline-js public/assets/index-b6279fe4db.js] \
+  python3 tests/read_paging_backtest.py --js tests/fixtures/legacy-index/index-<new>.js \
+      [--baseline-js tests/fixtures/legacy-index/index-b6279fe4db.js] \
       [--out reports/read-paging-v36]
 """
 import argparse

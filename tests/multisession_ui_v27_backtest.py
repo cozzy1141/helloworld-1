@@ -7,7 +7,7 @@
 独立 oracle 复算期望值，断言路径 C 的全部不变量。
 
 用法：
-  python3 tests/multisession_ui_v27_backtest.py --js public/assets/index-a6e0eb2d4b.js
+  python3 tests/multisession_ui_v27_backtest.py --js tests/fixtures/legacy-index/index-a6e0eb2d4b.js
   # 基线产物（未打 v27 补丁）应 FAIL；补丁后产物应全 PASS。
 """
 import argparse

@@ -30,8 +30,8 @@
 
 用法：
   python3 tests/py_warm_backtest.py \
-      --js public/assets/index-e92b6e2fb3.js \
-      --baseline-js public/assets/index-3228728831.js \
+      --js tests/fixtures/legacy-index/index-e92b6e2fb3.js \
+      --baseline-js tests/fixtures/legacy-index/index-3228728831.js \
       --sandbox-src src/index.js --index-html public/index.html \
       [--out reports/py-warm-v48]
 """

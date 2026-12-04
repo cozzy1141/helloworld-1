@@ -34,7 +34,7 @@
 
 用法：
   python3 scripts/patch_budget_guard_v40.py \
-      --src public/assets/index-481e4c4e49.js \
+      --src tests/fixtures/legacy-index/index-481e4c4e49.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

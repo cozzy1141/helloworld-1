@@ -28,8 +28,8 @@
 用法：
   export MOX_API_KEY=...
   python3 tests/live_tool_budget_v45.py \
-      --js public/assets/index-<v45>.js \
-      --baseline-js public/assets/index-01cb5d1829.js \
+      --js tests/fixtures/legacy-index/index-<v45>.js \
+      --baseline-js tests/fixtures/legacy-index/index-01cb5d1829.js \
       [--out reports/live-tool-budget-v45]
 """
 import argparse

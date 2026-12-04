@@ -7,7 +7,7 @@ LOG=eval/acceptance-evidence/backtests.log
 st() { echo "[$1] exit=$2 @ $(date -u +%H:%M:%SZ)" >> "$LOG"; }
 
 echo "### P0 oracle (old live bundle vs baseline)" >> "$LOG"
-python3 tests/session_entries_v49_backtest.py --js public/assets/index-6b43af336f.js --baseline-js public/assets/index-96f833cf00.js >> "$LOG" 2>&1; st p0 $?
+python3 tests/session_entries_v49_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-96f833cf00.js >> "$LOG" 2>&1; st p0 $?
 
 echo "### Full TS suite" >> "$LOG"
 bash tests/run_oa_wave3_full_suite.sh >> "$LOG" 2>&1; st fullts $?

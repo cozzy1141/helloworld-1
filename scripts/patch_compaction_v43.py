@@ -30,7 +30,7 @@
 
 用法：
   python3 scripts/patch_compaction_v43.py \
-      --src public/assets/index-a53b9e082d.js [--dry-run]
+      --src tests/fixtures/legacy-index/index-a53b9e082d.js [--dry-run]
 """
 import argparse
 import hashlib
@@ -286,7 +286,7 @@ def apply(src: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", default="public/assets/index-a53b9e082d.js")
+    ap.add_argument("--src", default="tests/fixtures/legacy-index/index-a53b9e082d.js")
     ap.add_argument("--out", default=None)
     ap.add_argument("--html", default="public/index.html")
     ap.add_argument("--dry-run", action="store_true")

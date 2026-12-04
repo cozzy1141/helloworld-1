@@ -21,8 +21,8 @@
 用法：
   export MOX_API_KEY=...
   python3 tests/live_tool_pair_v46.py \
-      --js public/assets/index-<v46>.js \
-      --baseline-js public/assets/index-10b4d2a6ac.js \
+      --js tests/fixtures/legacy-index/index-<v46>.js \
+      --baseline-js tests/fixtures/legacy-index/index-10b4d2a6ac.js \
       [--out reports/live-tool-pair-v46]
 """
 import argparse

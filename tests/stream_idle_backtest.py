@@ -15,7 +15,7 @@
   8. 静态检查：TTFB 定时器已改为 per-chunk 重置，且超时走同一 ni() 状态
 
 用法：
-  python3 tests/stream_idle_backtest.py --js public/assets/index-<hash>.js
+  python3 tests/stream_idle_backtest.py --js tests/fixtures/legacy-index/index-<hash>.js
 """
 import argparse
 import json

@@ -10,7 +10,7 @@
      且已不在 .composer-send（按钮行）。
 
 用法：
-  python3 tests/cache_backtest.py --js public/assets/index-3b8be6b8e3.js
+  python3 tests/cache_backtest.py --js tests/fixtures/legacy-index/index-3b8be6b8e3.js
 """
 import argparse
 import json

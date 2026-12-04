@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """one-agent · v49 会话 entry 类型 / 分支摘要 / fork-clone-tree 命令回测
 
-对照基线：public/assets/index-96f833cf00.js（v48）
+对照基线：tests/fixtures/legacy-index/index-96f833cf00.js（v48）
 
 覆盖：
   S1 静态门禁：新产物带 v49 helper / 11 种 entry 的导入导出分支 / 命令入口；
@@ -24,8 +24,8 @@
 
 用法：
   python3 tests/session_entries_v49_backtest.py \
-      --js public/assets/index-<v49>.js \
-      --baseline-js public/assets/index-96f833cf00.js
+      --js tests/fixtures/legacy-index/index-<v49>.js \
+      --baseline-js tests/fixtures/legacy-index/index-96f833cf00.js
 """
 import argparse
 import json

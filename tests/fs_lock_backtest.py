@@ -36,8 +36,8 @@
 
 用法：
   python3 tests/fs_lock_backtest.py \
-      --js public/assets/index-<v47>.js \
-      --baseline-js public/assets/index-69e5b409b3.js \
+      --js tests/fixtures/legacy-index/index-<v47>.js \
+      --baseline-js tests/fixtures/legacy-index/index-69e5b409b3.js \
       [--out reports/fs-lock-v47]
 """
 import argparse
