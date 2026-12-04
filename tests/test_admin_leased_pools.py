@@ -196,3 +196,51 @@ class AdminPoolsTest(unittest.TestCase):
         self.assertEqual(code, 200, sv)
         self.assertEqual(sv["leases"][0]["id"], "S1")
         self.assertIn("survival_log", sv)
+
+    # —— 标记双格式 round-trip ——
+
+    def test_marker_roundtrip_dual_format(self):
+        self.login()
+        self.write_kg({"L1": {"id": "L1", "account": "balsercamps", "status": "active"}},
+                      marker={"lease_id": "L1", "provider": "kaggle"})
+        code, snap = self.req("GET", "/api/pools/kaggle")
+        self.assertTrue(snap["leases"][0]["sentinel"])  # 旧格式可读
+        # 开哨兵：写回必须是 leases 字典格式
+        code, out = self.req("POST", "/api/pools/kaggle/L1/sentinel", {"enabled": True})
+        self.assertEqual(code, 200, out)
+        doc = json.loads(Path(self.pools_paths.sentinel_marker_file).read_text())
+        self.assertIn("leases", doc)
+        self.assertNotIn("lease_id", doc)
+        self.assertIn("L1", doc["leases"])
+        # 关哨兵：从字典摘除
+        code, out = self.req("POST", "/api/pools/kaggle/L1/sentinel", {"enabled": False})
+        self.assertEqual(code, 200)
+        doc = json.loads(Path(self.pools_paths.sentinel_marker_file).read_text())
+        self.assertNotIn("L1", doc.get("leases", {}))
+        code, snap = self.req("GET", "/api/pools/kaggle")
+        self.assertFalse(snap["leases"][0]["sentinel"])
+
+    # —— 控制操作 + 审计 ——
+
+    def test_stop_takeover_and_audit(self):
+        self.login()
+        self.write_kg({"L1": {"id": "L1", "account": "balsercamps", "status": "active"}})
+        code, out = self.req("POST", "/api/pools/kaggle/L1/takeover", {})
+        self.assertEqual(code, 200, out)
+        self.assertTrue(out["lease"]["draining"])
+        code, out = self.req("POST", "/api/pools/kaggle/L1/stop", {})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["lease"]["status"], "stopped")
+        code, out = self.req("POST", "/api/pools/kaggle/NOPE/stop", {})
+        self.assertEqual(code, 404)
+        events = self.audit_events()
+        self.assertIn("pool_takeover", events)
+        self.assertIn("pool_stop", events)
+
+    def test_survival_control_via_manager(self):
+        self.login()
+        code, out = self.req("POST", "/api/pools/survival/S1/stop", {})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.leases_stub.stopped, [("S1", "manual")])
+        code, out = self.req("POST", "/api/pools/survival/S1/takeover", {})
+        self.assertEqual(self.leases_stub.drained, ["S1"])
