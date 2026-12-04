@@ -244,3 +244,62 @@ class AdminPoolsTest(unittest.TestCase):
         self.assertEqual(self.leases_stub.stopped, [("S1", "manual")])
         code, out = self.req("POST", "/api/pools/survival/S1/takeover", {})
         self.assertEqual(self.leases_stub.drained, ["S1"])
+
+    # —— 导入：校验 / 探针先行 / 0600 / 不回显 ——
+
+    def test_import_rejects_bad_payload(self):
+        self.login()
+        code, body = self.req("POST", "/api/accounts/import",
+                              {"provider": "unknown", "account": {"slug": "a", "token": "tokentoken"}})
+        self.assertEqual(code, 400, body)
+        code, body = self.req("POST", "/api/accounts/import", {"provider": "kaggle"})
+        self.assertEqual(code, 400, body)
+
+    def test_import_probe_first_and_no_secret_echo(self):
+        self.login()
+        # 探针失败：不落盘、不进账号配置、422
+        code, body = self.req("POST", "/api/accounts/import", {
+            "provider": "kaggle",
+            "account": {"slug": "acct9", "username": "u9", "token": "bad-token-000"}})
+        self.assertEqual(code, 422, body)
+        self.assertFalse(body["results"][0]["ok"])
+        self.assertEqual(body["results"][0]["error_code"], "probe_failed")
+        self.assertFalse(list(Path(self.pools_paths.token_dir).glob("*"))) if Path(
+            self.pools_paths.token_dir).exists() else None
+        # 探针通过：token 落 0600 文件，账号配置与响应都不含 token 明文
+        code, body = self.req("POST", "/api/accounts/import", {
+            "provider": "kaggle",
+            "account": {"slug": "acct1", "username": "u1", "token": "good-token-123456"}})
+        self.assertEqual(code, 200, body)
+        r = body["results"][0]
+        self.assertTrue(r["ok"])
+        self.assertNotIn("good-token-123456", json.dumps(body))
+        tf = Path(r["token_file"])
+        self.assertTrue(tf.exists())
+        self.assertEqual(stat.S_IMODE(tf.stat().st_mode), 0o600)
+        self.assertEqual(tf.read_text().strip(), "good-token-123456")
+        acct_doc = json.loads(Path(self.pools_paths.kaggle_accounts_file).read_text())
+        self.assertNotIn("good-token-123456", json.dumps(acct_doc))
+        self.assertEqual(acct_doc["accounts"][-1]["slug"], "acct1")
+        self.assertEqual(acct_doc["accounts"][-1]["token_file"], r["token_file"])
+        self.assertIn("account_import", self.audit_events())
+
+    def test_import_batch_mixed(self):
+        self.login()
+        code, body = self.req("POST", "/api/accounts/import", {
+            "provider": "modelscope",
+            "accounts": [
+                {"slug": "ms1", "site": "cn", "token": "good-token-111111"},
+                {"slug": "ms2", "site": "cn", "token": "bad-token-000"},
+                {"slug": "bad slug", "site": "cn", "token": "good-token-222222"},
+            ]})
+        self.assertEqual(code, 200, body)
+        oks = [r["ok"] for r in body["results"]]
+        self.assertEqual(oks, [True, False, False])
+        self.assertEqual(body["results"][2]["error_code"], "bad_slug")
+        self.assertNotIn("good-token", json.dumps(body))
+        self.assertEqual(len(self.probe_calls), 2)  # 校验失败的不探针
+
+
+if __name__ == "__main__":
+    unittest.main()
