@@ -113,3 +113,26 @@ class BoundaryCaseTest(unittest.TestCase):
         ]
         takeover = rc.recalibrate_takeover(records, lp.SEED, current=0.8)
         self.assertEqual(takeover["new"], 0.5)
+
+
+class ParamsV3StructureTest(unittest.TestCase):
+    def test_shadow_adapter_has_required_sections(self):
+        result = rc.run_recalibration(
+            lp.SEED,
+            [],
+            {"total_sessions": 0},
+        )
+        v3 = result["params_v3"]
+        self.assertEqual(v3["schema"], "params_v3")
+        self.assertEqual(v3["version"], 3)
+        self.assertTrue(v3["shadow_only"])
+        self.assertEqual(set(v3["dispatch"]), {
+            "phi", "rul_guard_survival", "takeover_quantile"
+        })
+        self.assertEqual(set(v3["newsvendor"]), {
+            "critical_quantile", "base_load_min_per_session", "base_load_min_per_day"
+        })
+        self.assertEqual(set(v3["providers"]), set(lp.SEED["providers"]))
+        self.assertEqual(set(v3["frailty"]), set(lp.SEED["accounts"]))
+        self.assertEqual(set(v3["tau_matrix_s"]), set(lp.SEED["tau_s"]))
+        self.assertEqual(v3["baseline"]["p3_effective_min_per_day"], 16456.0)
