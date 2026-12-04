@@ -770,6 +770,11 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_, _ = w.Write([]byte(Page))
+		case p == "/favicon.ico" || strings.HasSuffix(p, "/favicon.ico"):
+			// 浏览器打开面板时总会探一次 favicon：静默 204，
+			// 避免每次访问都在日志里刷一条 404 噪音。后缀匹配以兼容
+			// 反代保留前缀（/dash/favicon.ico）的形态。
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
 		}

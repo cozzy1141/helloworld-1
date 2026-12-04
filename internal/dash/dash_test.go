@@ -312,6 +312,25 @@ func TestPageAndUnknownPath(t *testing.T) {
 	}
 }
 
+func TestFaviconSilentNoContent(t *testing.T) {
+	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
+	c := New(rt, Config{History: 10})
+	srv := httptest.NewServer(c.Handler(""))
+	defer srv.Close()
+
+	// 浏览器探 favicon 不应产生 404 噪音：静默 204。
+	for _, p := range []string{"/favicon.ico", "/dash/favicon.ico"} {
+		resp, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("%s status = %d，应为 204", p, resp.StatusCode)
+		}
+	}
+}
+
 func TestBasicAuthGuard(t *testing.T) {
 	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
 	c := New(rt, Config{History: 10})

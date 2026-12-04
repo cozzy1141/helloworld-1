@@ -36,10 +36,25 @@
 - `internal/sched`：PASS
 - `internal/dash`：PASS
 
-全量测试、`go vet` 和与 `e0b1fd9` 基线的包/失败集对账待完成。
+全量与基线对账已完成（Go 1.27.4）：
+
+- `go test ./... -count=1`（本分支）：rc=0，47 个包 `ok`，0 个 FAIL。
+- `go test ./... -count=1`（基线 `e0b1fd9`，独立 worktree）：rc=0，47 个包 `ok`，0 个 FAIL。
+- 包集合 diff：完全一致；失败集均为空。无新增失败、无回归。
+- `go vet ./...`：rc=0，无告警。
+
+## favicon 404 噪音
+
+- 根因：浏览器打开面板必探 `/favicon.ico`，落入路由 default 分支返回 404，每次访问刷一条日志噪音。
+- 修复：`internal/dash/dash.go` 路由新增 `/favicon.ico` 静默分支，返回 `204 No Content`；后缀匹配兼容反代保留前缀（`/dash/favicon.ico`）的形态。
+- 测试：`TestFaviconSilentNoContent` 覆盖 `/favicon.ico` 与 `/dash/favicon.ico` 均为 204；`TestPageAndUnknownPath` 仍保证其它未知路径为 404。
 
 ## 复验裁定对应关系
 
-- missing-policy：已修复。策略文件不存在或读不到时三池 Gate 为 `Known=false`，页面走「启用门状态未知」。
-- favicon 404：沿用复验裁定 PASS，本修复未触碰。
+- missing-policy：已修复。策略文件不存在/损坏/不可读时三池 Gate 为 `Known=false`，页面显式走「启用门状态未知」（`page.go` renderThreePool 的 `!g.known` 分支，warn 徽标 + 「当前 floor 暂无数据」）。
+- favicon 404：已修复（见上）。
 - 0.75%→0.8%：沿用复验裁定 PASS，本修复未触碰。
+
+## 完成标记
+
+DASH-POLICY-FIX-DONE
