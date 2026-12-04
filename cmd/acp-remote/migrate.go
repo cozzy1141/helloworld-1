@@ -443,16 +443,27 @@ func (r *acpRunner) prepareMigrationLease(ctx context.Context, target preflight.
 // 返回 (最终结果, 最终 client, fatal)。fatal 非空表示预算耗尽——此时任务
 // 记录已写、调用方直接返回 fatal 文案。
 func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result, targets []preflight.Target, i int) (sessionclient.Result, *client.Client, *stepResult) {
+	var source preflight.Target
+	if i >= 0 && i < len(targets) {
+		source = targets[i]
+	}
+	for {
+		mres, mc, nextSource, fatal := r.migrateSessionRound(src, res, source, r.currentBackend(targets, i))
+		if fatal != nil || mres.Exited || !mres.Migratable || r.ctx.Err() != nil || !r.migrationOn() {
+			return mres, mc, fatal
+		}
+		// A successful takeover ended the previous interruption. Time spent
+		// running on the replacement and its later failure starts a new round.
+		src, res, source = mc, mres, nextSource
+	}
+}
+
+func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Result, source preflight.Target, srcName string) (sessionclient.Result, *client.Client, preflight.Target, *stepResult) {
 	cfg := migrationConfigFromEnv()
-	srcName := r.currentBackend(targets, i)
 	start := time.Now()
 	deadline := start.Add(cfg.total)
-	tried := map[string]bool{}
-	if i >= 0 && i < len(targets) {
-		// 所有别名都标上：同一台死租约可能以 "colab" / "colab-e" / runtime id
-		// 三种面目回来，只标一个键就会把它重新选中（F2）。
-		markLeaseTried(tried, targets[i])
-	}
+	tried := map[string]bool{srcName: true}
+	markLeaseTried(tried, source)
 	r.mgr.NoteRemoteFailure(srcName, res.Reason)
 	r.logf("MIGRATE-START trace=%s from=%s reason=%s code=%s budget=%s leases=%d",
 		r.cfg.trace, srcName, res.Reason, res.ErrorCode, cfg.total, cfg.maxLeases)
@@ -564,15 +575,11 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 				s.syncOnce("migrated")
 			}
 			r.inflight.releaseAll()
-			if mres.Exited {
-				return mres, mc, nil
+			if !mres.Exited && mres.Migratable {
+				r.logf("MIGRATE-DEAD trace=%s to=%s reason=%s code=%s", r.cfg.trace, tgtName, mres.Reason, mres.ErrorCode)
+				r.migrateEvent("died", curName, tgtName, time.Since(step), mres.ErrorCode, true)
 			}
-			// 重建后的会话又断了：预算内继续换租约，绝不把传输错误丢回 codeg。
-			r.logf("MIGRATE-DEAD trace=%s to=%s reason=%s code=%s", r.cfg.trace, tgtName, mres.Reason, mres.ErrorCode)
-			r.migrateEvent("died", curName, tgtName, time.Since(step), mres.ErrorCode, true)
-			r.mgr.NoteRemoteFailure(tgtName, mres.Reason)
-			cur, curName, last = mc, tgtName, mres
-			continue
+			return mres, mc, target, nil
 		}
 
 		// session/load 没成功（超时/参数错误/adapter 错误）：这条租约上根本没
@@ -604,7 +611,7 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 	msg := fmt.Sprintf("会话迁移预算耗尽（%s/最多 %d 条租约）：%s (error_code=%s backend=%s trace=%s reason=%s)",
 		cfg.total, cfg.maxLeases, last.Reason, last.ErrorCode, exhaustedTo, r.cfg.trace, reason)
 	r.endTask(1, msg)
-	return last, cur, &stepResult{action: stepFatal, code: 1, fatal: msg}
+	return last, cur, preflight.Target{}, &stepResult{action: stepFatal, code: 1, fatal: msg}
 }
 
 // forcePushWorkspace 把本地工作区对齐到新租约（迁移专用）。
