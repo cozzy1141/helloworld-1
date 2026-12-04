@@ -279,3 +279,22 @@ def account_limit(provider: str, slug: str, paths: PoolPaths) -> int:
         if row["slug"] == slug:
             return int(row.get("limit") or 0)
     return 0
+
+
+def status_text(status: Any) -> str:
+    return STATUS_TEXT.get(str(status or ""), str(status or "") or "未知")
+
+
+def register_trio(provider: str, rec: dict[str, Any]) -> dict[str, int]:
+    """REGISTER 三件套：超时秒数 / 推送时刻 / REGISTER 截止时刻。"""
+    timeout = {
+        "kaggle": KAGGLE_REGISTER_TIMEOUT_S,
+        "modelscope": MODELSCOPE_REGISTER_TIMEOUT_S,
+        "survival": SURVIVAL_REGISTER_TIMEOUT_S,
+    }.get(provider, SURVIVAL_REGISTER_TIMEOUT_S)
+    since_push = int(_number(rec.get("since_push") or rec.get("started") or rec.get("created"), 0))
+    return {
+        "timeout_s": timeout,
+        "since_push": since_push,
+        "deadline": since_push + timeout if since_push else 0,
+    }
