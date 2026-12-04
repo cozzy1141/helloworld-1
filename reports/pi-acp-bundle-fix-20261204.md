@@ -100,3 +100,30 @@ bundle、更新 sha256 销钉（`harness/artifacts-colab.json` 与
 旧 bundle（sha c383…）`session/prompt` 超时无响应（复现上一轮失败模式）；
 新 bundle（sha a5d0…）两轮 prompt 均 `end_turn` 收尾
 （`/tmp/fix-acp-fallback.log` vs `/tmp/old-acp-fallback.log`）。
+
+## 段3 全量测试对账（分支 vs main 基线）
+
+同环境（Python 3.13.18 / pytest 8.4.2），命令
+`python3 -m pytest -q --tb=no -p no:cacheprovider --junitxml=...`：
+
+| Side | passed | failed |
+|---|---:|---:|
+| `fix/pi-acp-180-bundle-20261204` | 1174 | 25 |
+| `main` @ `fb149d8` | 1174 | 25 |
+
+失败 nodeid 排序后对称差为 0（only_branch=[], only_main=[]），
+与升级报告的基线失败集一致（环境/可选依赖类，与本修复无关）。
+JUnit XML 与日志：`/work/acpfix-test-results/{branch,main}.{xml,log}`。
+
+## 结论
+
+- 定位：适配器收尾单点依赖 `agent_settled`，缺乏兜底；pi 1.8.0 侧事件面与 1.5.2 一致，
+  失败模式为 settle 事件丢失/错位时 `session/prompt` 永久挂起（负向实测可复现）。
+- 修复：`agent_settled` 主收尾 + `agent_end` 2s 空闲兜底 + 防重复 settle；
+  新 bundle sha256 `a5d0223886245cfc848efdfd2057c275423e028fd4d13c914c00f6e19326630b`，
+  清单与 `modelscope_lease.py` 销钉一致更新。
+- 实测：1.5.2 / 1.8.0 × 裸 prompt / 工具调用 × 两轮（resume），全部 end_turn，含 thinking。
+- 对账：1174 passed / 25 failed，双侧对称差 0。
+- 分支 `fix/pi-acp-180-bundle-20261204` 推送至远端，不合 main，不部署；生产仍 pin pi 1.5.2。
+
+PI-ACP-BUNDLE-FIX-DONE
