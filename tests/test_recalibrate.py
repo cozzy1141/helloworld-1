@@ -28,15 +28,17 @@ class HandCalcTest(unittest.TestCase):
         self.assertTrue(close(rc.young_daly_tau(10.0, 8.0), math.sqrt(160.0)))
 
     def test_tau_matrix_queue_quantiles_handcalc(self):
-        # 手算：queue_s = 30,60,...,600 (20 条)，q50 取第 10 小 = 330，q90 取第 18 小 = 570
+        # 手算（线性插值分位）：queue_s = 30,60,...,600 (20 条)，
+        # q50: pos=0.5*19=9.5 → (qs[9]+qs[10])/2 = (300+330)/2 = 315
+        # q90: pos=0.9*19=17.1 → 540 + 0.1*(570-540) = 543
         recs = [{"provider": "kaggle", "account": None, "duration_s": 60.0,
                  "died": False, "busy": True, "backend": "kaggle",
                  "queue_s": 30.0 * i} for i in range(1, 21)]
         tm = rc.tau_matrix(recs, lp.SEED, interrupt_cost_min=14.5)
         m = tm["matrix"]["kaggle"]
         self.assertEqual(m["queue_n"], 20)
-        self.assertTrue(close(m["queue_q50_s"], 330.0))
-        self.assertTrue(close(m["queue_q90_s"], 570.0))
+        self.assertTrue(close(m["queue_q50_s"], 315.0))
+        self.assertTrue(close(m["queue_q90_s"], 543.0))
         # 手算 Young–Daly：M = 均值(315s)/60 = 5.25min，τ = sqrt(2*14.5*5.25)
         self.assertTrue(close(m["young_daly_tau_s"], math.sqrt(2 * 14.5 * 5.25)))
         self.assertTrue(close(m["current_tau_s"], 240.0))
