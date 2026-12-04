@@ -359,6 +359,7 @@ type pump struct {
 	sentOff           uint64        // 已写进连接的 stdin 字节数（对端不报偏移时用）
 	takeoverBytes     uint64        // 接管请求只计入执行端的 stdin 偏移
 	stdinAck          bool          // 当前附件支持实时 stdin 确认
+	stdinWriteEnd     atomic.Uint64 // 当前附件已开始写出的本地偏移上界
 
 	// transportDeath 记下本次会话第一次「传输层死亡」的原因（1006/RST/读超时/
 	// 写失败……）。租约整体消失后，重拨只会得到拨号错误，最后一条错误里已经
@@ -827,6 +828,7 @@ func (p *pump) startStdinSender(bg *sync.WaitGroup, done chan struct{}, c *conn,
 	go func() {
 		defer bg.Done()
 		off := stdinOff
+		p.stdinWriteEnd.Store(off)
 		for {
 			data, eof, err := cfg.Input.Read(off, 32<<10, done)
 			if err != nil {
@@ -837,6 +839,8 @@ func (p *pump) startStdinSender(bg *sync.WaitGroup, done chan struct{}, c *conn,
 				_ = c.write(proto.CtrlFrame(proto.Ctrl{EOF: true}))
 				return
 			}
+			// The ACK can arrive before WriteMessage returns.
+			p.stdinWriteEnd.Store(off + uint64(len(data)))
 			if err := c.write(proto.New(proto.TypeStdin, data)); err != nil {
 				p.noteWriteErr(err)
 				ws.Close()
@@ -960,7 +964,7 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 			}
 		case proto.TypeStdinAck:
 			if ack, ok := proto.ParseSeq(f.Data); p.stdinAck && ok {
-				if off, valid := p.inputOffset(ack); valid && off <= cfg.Input.End() {
+				if off, valid := p.inputOffset(ack); valid && off <= p.stdinWriteEnd.Load() {
 					cfg.Input.Release(off)
 				}
 			}

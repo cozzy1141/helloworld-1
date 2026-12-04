@@ -107,6 +107,95 @@ func TestPumpResumeFromCarriesPersistedCredentials(t *testing.T) {
 	}
 }
 
+func TestPumpTakeoverStdinAckAndOffsetGap(t *testing.T) {
+	for _, gap := range []bool{false, true} {
+		name := "resume"
+		if gap {
+			name = "reload"
+		}
+		t.Run(name, func(t *testing.T) {
+			in := NewInput(32)
+			in.RebaseTo(100)
+			in.Append([]byte("prompt\n"))
+			up := websocket.Upgrader{}
+			var attaches int
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ws, err := up.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer ws.Close()
+				_, data, err := ws.ReadMessage()
+				if err != nil {
+					return
+				}
+				f, _ := proto.Parse(data)
+				hello, _ := proto.ParseHello(f.Data)
+				if !hello.StdinAck {
+					t.Error("client did not negotiate stdin ACK")
+				}
+				mu.Lock()
+				attaches++
+				n := attaches
+				mu.Unlock()
+				wel := proto.Welcome{Protocol: proto.ProtocolVersion, StdinAck: true, ResumeToken: "token"}
+				if n > 1 {
+					wel.Resumed, wel.StdinOff = true, uint64(len("load\nprompt\n"))
+					if gap {
+						wel.StdinOff++
+					}
+				}
+				_ = ws.WriteMessage(websocket.BinaryMessage, proto.WelcomeFrame(wel))
+				if n == 1 {
+					for _, want := range []string{"load\n", "prompt\n"} {
+						_, data, err := ws.ReadMessage()
+						f, _ := proto.Parse(data)
+						if err != nil || f.Type != proto.TypeStdin || string(f.Data) != want {
+							t.Errorf("stdin = %q, %v; want %q", f.Data, err, want)
+							return
+						}
+					}
+					if got := in.Base(); got != 100 {
+						t.Errorf("before ACK base = %d; want 100", got)
+					}
+					_ = ws.WriteMessage(websocket.BinaryMessage, proto.StdinAckFrame(wel.StdinOff+uint64(len("load\nprompt\n"))))
+					return
+				}
+				if !gap {
+					_ = ws.WriteMessage(websocket.BinaryMessage, proto.ExitFrame(0))
+				}
+				_ = ws.SetReadDeadline(time.Now().Add(time.Second))
+				if _, data, err := ws.ReadMessage(); err == nil {
+					t.Errorf("unexpected replay: %q", data)
+				}
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			res := Run(ctx, Config{
+				Dial: func(ctx context.Context) (*websocket.Conn, error) {
+					ws, _, err := websocket.DefaultDialer.DialContext(ctx, wsURLOf(srv), nil)
+					return ws, err
+				},
+				Resume: true, StdinBase: 100, Input: in, Retain: 1,
+				Takeover:  func(tio TakeoverIO) error { return tio.WriteLine([]byte("load")) },
+				BaseDelay: time.Millisecond, MaxAttempts: 3,
+			})
+			if got := in.Base(); got != 107 {
+				t.Fatalf("after ACK base = %d; want 107", got)
+			}
+			if gap {
+				if res.ErrorCode != "stdin_offset_gap" || !res.Migratable || res.Fallback {
+					t.Fatalf("expected full reload result: %+v", res)
+				}
+			} else if !res.Exited || res.Code != 0 {
+				t.Fatalf("expected resumed exit: %+v", res)
+			}
+		})
+	}
+}
+
 func TestPumpResumeFromUnknownSessionFailsExplicitly(t *testing.T) {
 	up := websocket.Upgrader{}
 	var mu sync.Mutex

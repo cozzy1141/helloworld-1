@@ -481,6 +481,13 @@ type migrationFixture struct {
 
 func newMigrationFixture(t *testing.T, adapter string) *migrationFixture {
 	t.Helper()
+	return newMigrationFixtureWithTargets(t, adapter, func(b *fakeLease) []preflight.Target {
+		return []preflight.Target{b.target}
+	})
+}
+
+func newMigrationFixtureWithTargets(t *testing.T, adapter string, targets func(*fakeLease) []preflight.Target) *migrationFixture {
+	t.Helper()
 	t.Setenv("BRIDGE_SESSION_MIGRATE", "1")
 	t.Setenv("BRIDGE_ABNORMAL_CLOSE_RETRIES", "0")
 	t.Setenv("BRIDGE_SESSION_MIGRATE_RECHECK", "50ms")
@@ -510,7 +517,8 @@ func newMigrationFixture(t *testing.T, adapter string) *migrationFixture {
 	inR, inW := io.Pipe()
 	r.setupIO(inR, out)
 	r.opts = preflight.Options{NeedSession: true, Agent: "pi", EstMB: 200, RemoteOnly: true}
-	r.admitFn = func(preflight.Options) []preflight.Target { return []preflight.Target{leaseB.target} }
+	candidates := targets(leaseB)
+	r.admitFn = func(preflight.Options) []preflight.Target { return candidates }
 	fx := &migrationFixture{r: r, out: out, lg: lg, inW: inW, done: make(chan struct{}), leaseA: leaseA, leaseB: leaseB, root: root, local: local, remote: remote}
 	go func() {
 		defer close(fx.done)
@@ -612,6 +620,58 @@ func TestMigrationDoesNotReplayCompletedTurn(t *testing.T) {
 	fx.write(t, `{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"two"}]}}`)
 	if !fx.out.waitFor(t, "from-home-lease-b", 20*time.Second) {
 		t.Fatalf("迁移后新 prompt 应由 lease-b 执行: %s", fx.out.String())
+	}
+}
+
+// Set BRIDGE_TEST_MIGRATION_UPTIME=11m to exercise the real 10+ minute fault injection.
+func TestMigrationGetsFreshBudgetAfterSecondLeaseDies(t *testing.T) {
+	t.Setenv("BRIDGE_SESSION_MIGRATE_BUDGET", "3s")
+	t.Setenv("BRIDGE_SESSION_MIGRATE_LEASES", "1")
+	uptime := 4 * time.Second
+	if value := os.Getenv("BRIDGE_TEST_MIGRATION_UPTIME"); value != "" {
+		var err error
+		uptime, err = time.ParseDuration(value)
+		if err != nil || uptime <= 10*time.Minute {
+			t.Fatalf("BRIDGE_TEST_MIGRATION_UPTIME must exceed 10m: %q", value)
+		}
+	}
+	var leaseC *fakeLease
+	fx := newMigrationFixtureWithTargets(t, adapterScript(t, t.TempDir()), func(b *fakeLease) []preflight.Target {
+		leaseC = newFakeLease(t, "lease-c", t.TempDir())
+		return []preflight.Target{b.target, leaseC.target}
+	})
+	t.Cleanup(func() { _ = fx.inW.Close() })
+	sid := "sid-resume"
+	fx.seed(t, `{"type":"session","id":"`+sid+`","cwd":"`+fx.remote+`"}`+"\n"+
+		`{"type":"message","message":{"role":"assistant","stopReason":"end_turn","content":[{"type":"text","text":"done"}]}}`+"\n")
+	fx.leaseA.kill()
+	if !fx.lg.waitFor(t, "MIGRATE-TAKEOVER-OK", 10*time.Second) {
+		t.Fatal("lease-b did not load the session")
+	}
+	fx.write(t, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"on B"}]}}`)
+	if !fx.out.waitFor(t, "from-home-lease-b", 10*time.Second) {
+		t.Fatal("lease-b did not execute the prompt")
+	}
+	time.Sleep(uptime)
+	fx.leaseB.kill()
+	if !fx.lg.waitFor(t, "MIGRATE-START trace=t-l3fix3 from=lease-b", 10*time.Second) {
+		t.Fatal("lease-b failure did not start a new migration round")
+	}
+	if !fx.lg.waitFor(t, "MIGRATE-STDIN-BASE trace=t-l3fix3 base=", 10*time.Second) {
+		t.Fatal("migration did not establish an input base")
+	}
+	if !fx.lg.waitFor(t, "SESSION-TAKEOVER-OK backend=lease-c", 10*time.Second) {
+		t.Fatal("lease-c did not finish takeover")
+	}
+	fx.write(t, `{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"`+sid+`","prompt":[{"type":"text","text":"on C"}]}}`)
+	if !fx.out.waitFor(t, "from-home-lease-c", 10*time.Second) {
+		t.Fatalf("lease-c did not execute the prompt: %s", fx.out.String())
+	}
+	_ = fx.inW.Close()
+	select {
+	case <-fx.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("runner did not exit after stdin closed")
 	}
 }
 
