@@ -48,6 +48,7 @@ sys.path.insert(0, str(HARNESS_DIR))
 
 from datetime import UTC
 
+import admin_pools as pools  # noqa: E402
 import claim  # noqa: E402
 import config  # noqa: E402
 import cred  # noqa: E402
@@ -246,6 +247,8 @@ class App:
         rotation_controller: Any | None = None,
         ensure_leases: list[str] | None = None,
         ensure_interval_s: float = 300.0,
+        pools_paths: Any | None = None,
+        pool_probe: Any | None = None,
         log_dir: str | Path | None = None,
         job_log_dir: str | Path | None = None,
         drive_rclone_bin: str | None = None,
@@ -393,6 +396,11 @@ class App:
         # 不会因为升级后台就自动烧 Colab 配额。
         self.ensure_leases = [s.strip() for s in (ensure_leases or []) if s.strip()]
         self.ensure_interval_s = max(5.0, float(ensure_interval_s))
+        # 租约池区（kaggle/modelscope/survival）：路径全部可注入，测试用临时目录。
+        self.pools_paths = pools_paths or pools.default_paths(
+            survival_state_file=self.lease_config.state_file
+        )
+        self._pool_probe = pool_probe or pools.default_probe
         self._ensure_thread: threading.Thread | None = None
         self._worker: threading.Thread | None = None
         self._cpu_threads: list[threading.Thread] = []
