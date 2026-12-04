@@ -287,6 +287,12 @@ func (m *Manager) ColabAdmissionForPool(cands []Candidate, now time.Time, sessio
 // inflight 为空表示本次决策没有记账（拒绝、预留关闭或写失败）：预留是
 // 尽力而为的防聚集提示，写失败不阻塞准入。
 func (m *Manager) ColabAdmissionForPoolReserved(cands []Candidate, now time.Time, sessionSlots bool) (ColabAdmission, string) {
+	return m.ColabAdmissionForPoolReservedPin(cands, now, sessionSlots, nil, "", 0)
+}
+
+// ColabAdmissionForPoolReservedPin 是带 PIN-1 pin 的非原子准入入口。
+func (m *Manager) ColabAdmissionForPoolReservedPin(cands []Candidate, now time.Time, sessionSlots bool,
+	pin *PinLease, pinMode string, pinAffinity float64) (ColabAdmission, string) {
 	label := poolLabel(cands)
 	if m == nil {
 		return ColabAdmission{Admitted: false, Reason: label + " pool: scheduler not initialized", Code: WaitReasonLeaseUnknown}, ""
@@ -298,7 +304,7 @@ func (m *Manager) ColabAdmissionForPoolReserved(cands []Candidate, now time.Time
 	if m.Colab != nil {
 		inflight = m.Colab.InflightCounts(now)
 	}
-	res := m.poolDecide(cands, inflight, now, sessionSlots)
+	res := m.poolDecidePin(cands, inflight, now, sessionSlots, pin, pinMode, pinAffinity)
 	if len(res.admitted) == 0 {
 		return res.rejection(len(cands)), ""
 	}
@@ -332,13 +338,21 @@ func (m *Manager) ColabAdmissionForPoolReserved(cands []Candidate, now time.Time
 // 与 ColabAdmissionForPoolReserved 的契约一致：返回的 inflight 句柄必须由
 // 调用方在绑定结束时交还（ReleaseColabInflight），写失败时句柄为空。
 func (m *Manager) ColabAdmissionForPoolClaim(cands []Candidate, now time.Time, sessionSlots bool) (ColabAdmission, string) {
+	return m.ColabAdmissionForPoolClaimPin(cands, now, sessionSlots, nil, "", 0)
+}
+
+// ColabAdmissionForPoolClaimPin 是带 PIN-1 pin 的原子 claim 入口：pin 非空且
+// 合法时 strict 过滤候选 / prefer 加亲和奖励（语义见 poolDecidePin），其余
+// 与 ColabAdmissionForPoolClaim 逐字一致（同一把文件锁内读在途+打分+记预留）。
+func (m *Manager) ColabAdmissionForPoolClaimPin(cands []Candidate, now time.Time, sessionSlots bool,
+	pin *PinLease, pinMode string, pinAffinity float64) (ColabAdmission, string) {
 	if m == nil || m.Colab == nil {
-		return m.ColabAdmissionForPoolReserved(cands, now, sessionSlots)
+		return m.ColabAdmissionForPoolReservedPin(cands, now, sessionSlots, pin, pinMode, pinAffinity)
 	}
 	p := m.Colab.inflightPath()
 	if p == "" {
 		// 租约状态未启用（无租约文件）：预留本来就关闭了，退回非原子路径。
-		return m.ColabAdmissionForPoolReserved(cands, now, sessionSlots)
+		return m.ColabAdmissionForPoolReservedPin(cands, now, sessionSlots, pin, pinMode, pinAffinity)
 	}
 	if len(cands) == 0 {
 		return ColabAdmission{Admitted: false, Reason: poolLabel(cands) + " pool: no lease candidates", Code: WaitReasonLeaseUnknown}, ""
@@ -364,7 +378,7 @@ func (m *Manager) ColabAdmissionForPoolClaim(cands []Candidate, now time.Time, s
 			for name, e := range f.Reservations {
 				counts[name] = len(e.Expires)
 			}
-			res := m.poolDecide(cands, counts, now, sessionSlots)
+			res := m.poolDecidePin(cands, counts, now, sessionSlots, pin, pinMode, pinAffinity)
 			if len(res.admitted) == 0 {
 				adm = res.rejection(len(cands))
 				// 拒绝不记账（没有中标租约，也就没有要交还的东西）。
@@ -381,7 +395,7 @@ func (m *Manager) ColabAdmissionForPoolClaim(cands []Candidate, now time.Time, s
 		})
 	if err != nil {
 		// 文件锁/IO 失败：退回非原子决策（防聚集降级），不阻塞派发。
-		return m.ColabAdmissionForPoolReserved(cands, now, sessionSlots)
+		return m.ColabAdmissionForPoolReservedPin(cands, now, sessionSlots, pin, pinMode, pinAffinity)
 	}
 	return adm, reserved
 }
@@ -403,6 +417,9 @@ type poolOutcome struct {
 	admitted   []poolScored
 	rejects    []string
 	rejectCode string
+	// pinNote 是 PIN-1 pin 判定记录（strict 过滤/代次失效/prefer 降级/probe
+	// 观测），由调用方打日志；不参与准入与排序。
+	pinNote string
 }
 
 // poolLabel 返回这组池候选的类别名（colab/kaggle/modelscope），用于拒绝文案。
@@ -426,17 +443,81 @@ func (o poolOutcome) rejection(n int) ColabAdmission {
 	if label == "" {
 		label = LeaseKindColab
 	}
+	reason := fmt.Sprintf("%s pool: all %d leases rejected: %s", label, n, strings.Join(o.rejects, "; "))
+	if o.pinNote != "" {
+		reason = o.pinNote + "；" + reason
+	}
 	return ColabAdmission{
 		Admitted: false,
-		Reason:   fmt.Sprintf("%s pool: all %d leases rejected: %s", label, n, strings.Join(o.rejects, "; ")),
+		Reason:   reason,
 		Code:     code,
 	}
 }
 
-// poolDecide 对候选逐台准入并按分数降序排序。纯函数：不发网络请求、不写文件，
-// 在途数由调用方传入（非原子路径与原子 claim 共用同一份打分逻辑）。
+// poolDecide 是无 pin 的旧入口（行为与改动前逐字一致）。
 func (m *Manager) poolDecide(cands []Candidate, inflight map[string]int, now time.Time, sessionSlots bool) poolOutcome {
+	return m.poolDecidePin(cands, inflight, now, sessionSlots, nil, "", 0)
+}
+
+// poolDecidePin 对候选逐台准入并按分数降序排序（PIN-1 pin 感知版）。纯函数：
+// 不发网络请求、不写文件，在途数由调用方传入。
+//
+// pin 非空且合法时：
+//   - strict：候选集先按 pin 过滤（backend/runtime_id/代次三者命中才留下），
+//     未命中的候选记入 rejects 并带 pin 原因码；硬门（colabAdmission 全部门限）
+//     照常——门不过的 pin 目标同样进 rejects，整池被拒时拒绝原因与码都带 pin；
+//   - prefer：候选全留，命中 pin 的候选由 PinAffinityOf 算出亲和奖励写进
+//     Candidate.PinAffinity（成本项，见 costdispatch）；代次不符时奖励为 0，
+//     pin 失效降级为普通池选（pinNote 记录降级原因，由调用方打日志）；
+//   - probe：只在 pinNote 记录判定，不过滤、不加奖励。
+func (m *Manager) poolDecidePin(cands []Candidate, inflight map[string]int, now time.Time,
+	sessionSlots bool, pin *PinLease, pinMode string, pinAffinity float64) poolOutcome {
 	out := poolOutcome{label: poolLabel(cands)}
+	if pin != nil && pin.Valid() {
+		switch pinMode {
+		case PinModeStrict:
+			kept := make([]Candidate, 0, 1)
+			for _, c := range cands {
+				l := m.pinLeaseOf(c)
+				if ok, why := pinLeaseMatch(*pin, l); ok {
+					kept = append(kept, c)
+					continue
+				} else {
+					code := WaitReasonPinMismatch
+					if strings.Contains(why, "generation") {
+						code = WaitReasonPinGeneration
+					}
+					out.rejects = append(out.rejects, fmt.Sprintf("%s: pin 过滤未命中（%s）", c.Name, why))
+					if out.rejectCode == "" {
+						out.rejectCode = code
+					}
+				}
+			}
+			cands = kept
+			if len(cands) == 0 {
+				out.pinNote = fmt.Sprintf("strict pin %s：候选集全部被过滤（代次/租约不符）", pin.String())
+				return out
+			}
+			out.pinNote = fmt.Sprintf("strict pin %s：候选集缩为 %d 台", pin.String(), len(cands))
+		case PinModePrefer:
+			for i := range cands {
+				l := m.pinLeaseOf(cands[i])
+				if bonus, ok := PinAffinityOf(l, *pin, pinAffinity); ok {
+					cands[i].PinAffinity = bonus
+				} else if _, why := pinLeaseMatch(*pin, l); why != "" {
+					out.pinNote = fmt.Sprintf("prefer pin %s 失效（%s），降级普通池选", pin.String(), why)
+				}
+			}
+		case PinModeProbe:
+			hit := 0
+			for _, c := range cands {
+				if ok, _ := pinLeaseMatch(*pin, m.pinLeaseOf(c)); ok {
+					hit++
+				}
+			}
+			out.pinNote = fmt.Sprintf("probe pin %s：命中 %d/%d 台（仅观测）", pin.String(), hit, len(cands))
+		}
+	}
 	for _, c := range cands {
 		n := 0
 		if inflight != nil {
@@ -456,8 +537,14 @@ func (m *Manager) poolDecide(cands []Candidate, inflight map[string]int, now tim
 		}
 		ps := poolScored{adm: adm, cand: c, score: poolScore(c, n)}
 		if m.costDispatchEnabled() {
+			// 广义成本开启时亲和奖励作为新成本项在 costScore 内计入
+			// （CostBreakdown.PinAffinityBonus，H2 公式本体其它项不动）。
 			ps.cost = costScore(c, n, now)
 			ps.score = ps.cost.Score
+		} else if c.PinAffinity > 0 {
+			// 影子关时仍走现行 poolScore 口径，亲和奖励直接叠加在分数上，
+			// 保证 prefer 模式在影子关时也生效（量级同样可配、默认保守）。
+			ps.score += c.PinAffinity
 		}
 		out.admitted = append(out.admitted, ps)
 	}
@@ -502,4 +589,24 @@ func poolScore(c Candidate, inflight int) float64 {
 		return 1.0 / ((1.0 + loadPerCPU) * (1.0 + float64(inflight)))
 	}
 	return float64(free) / (1.0 + loadPerCPU)
+}
+
+// pinLeaseOf 由候选反查其租约元数据（PIN-1 代次校验用）：优先从租约状态里
+// 按 kind+名字+runtime_id 取完整租约（含 generation）；查不到时退回用候选
+// 自带字段拼一条（generation 为 0，走 EffectiveGeneration 回退）。
+func (m *Manager) pinLeaseOf(c Candidate) ColabLease {
+	kind := c.LeaseKind()
+	if m != nil && m.Colab != nil && kind != "" {
+		if l, ok := m.Colab.LeaseForKind(kind, c.Name, c.RuntimeID); ok {
+			return l
+		}
+	}
+	return ColabLease{
+		Backend:     c.Name,
+		Kind:        kind,
+		ID:          c.RuntimeID,
+		Status:      c.LeaseStatus,
+		ExpiresAt:   c.LeaseExpiresAt,
+		Accelerator: c.Accelerator,
+	}
 }
