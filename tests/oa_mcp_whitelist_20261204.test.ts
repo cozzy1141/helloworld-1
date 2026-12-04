@@ -57,3 +57,57 @@ function postRpc(id: string, rpc: unknown, captured: { url?: string; body?: stri
     {},
   );
 }
+
+// ---------- 正向面：登记上游经代理面透传 ----------
+
+test("deepwiki: tools/list 经代理面到达登记上游并透传响应", async () => {
+  const captured: { url?: string; body?: string } = {};
+  const reply = { jsonrpc: "2.0", id: 1, result: { tools: [{ name: "ask_question" }] } };
+  const response = await postRpc(
+    "deepwiki",
+    { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    captured,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(captured.url, "https://mcp.deepwiki.com/mcp");
+  assert.match(captured.body ?? "", /tools\/list/);
+  assert.deepEqual(await response.json(), reply);
+});
+
+test("deepwiki: tools/call 经代理面透传（正向调用链完整）", async () => {
+  const captured: { url?: string; body?: string } = {};
+  const reply = { jsonrpc: "2.0", id: 7, result: { content: [{ type: "text", text: "ok" }] } };
+  const response = await postRpc(
+    "deepwiki",
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_question", arguments: { repoName: "a/b", question: "q" } } },
+    captured,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(captured.url, "https://mcp.deepwiki.com/mcp");
+  assert.match(captured.body ?? "", /tools\/call/);
+  assert.deepEqual(await response.json(), reply);
+});
+
+test("context7: tools/list 经代理面到达登记上游", async () => {
+  const captured: { url?: string; body?: string } = {};
+  const reply = { jsonrpc: "2.0", id: 2, result: { tools: [{ name: "get-library-docs" }] } };
+  const response = await postRpc(
+    "context7",
+    { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    captured,
+  );
+  assert.equal(response.status, 200);
+  assert.equal(captured.url, "https://mcp.context7.com/mcp");
+  assert.deepEqual(await response.json(), reply);
+});
+
+test("纯 URL 登记不触发 MCP_AUTH_REQUIRED（S5=A fail-open 不变）", async () => {
+  const captured: { url?: string; body?: string } = {};
+  const response = await postRpc(
+    "context7",
+    { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} },
+    captured,
+  );
+  assert.equal(response.status, 200);
+  assert.notEqual(response.headers.get("x-oa-mcp-auth"), "denied");
+});
