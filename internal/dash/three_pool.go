@@ -222,7 +222,11 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 		}
 	}
 	var allLive, colabLive int
-	params := loadLeaseParams(cfg.LeaseParamsPath)
+	paramsPath := cfg.LeaseParamsPath
+	if paramsPath == "" {
+		paramsPath = defaultLeaseParamsPath()
+	}
+	params := loadLeaseParams(paramsPath)
 	for _, src := range cSources(cfg) {
 		ss := SupplySource{Key: src.key, Name: src.name, Path: src.path, State: "missing"}
 		if src.path == "" {
@@ -310,25 +314,67 @@ func detailFor(source string, l sched.ColabLease, p leaseParamsFile) LeaseDetail
 }
 func metricFor(source string, p leaseParamsFile) RuntimeMetric {
 	m := RuntimeMetric{Source: source, Window: "24h", State: "暂无 24h 有效运行数据"}
-	var n int
-	var rul float64
+	var n, minutesN, completionN, p95N, lossN, rulN int
+	var minutes, completion, p95, loss, rul float64
 	for _, x := range p.Leases {
-		if strings.EqualFold(x.Provider, source) || (source == "modelscope-cn" && strings.EqualFold(x.Provider, "modelscope")) || (source == "modelscope-ai" && strings.EqualFold(x.Provider, "modelscope")) {
-			n++
-			if x.RUL != nil {
-				rul += *x.RUL
-			}
+		if !providerMatches(source, x.Provider) {
+			continue
+		}
+		n++
+		if x.EffectiveMinutes != nil {
+			minutes += *x.EffectiveMinutes
+			minutesN++
+		}
+		if x.CompletionRate != nil {
+			completion += *x.CompletionRate
+			completionN++
+		}
+		if x.StartP95 != nil {
+			p95 += *x.StartP95
+			p95N++
+		}
+		if x.InterruptionLoss != nil {
+			loss += *x.InterruptionLoss
+			lossN++
+		}
+		if x.RUL != nil {
+			rul += *x.RUL
+			rulN++
 		}
 	}
-	if n > 0 {
-		m.Samples = n
-		if rul > 0 {
-			v := rul / float64(n)
-			m.MedianRULSeconds = &v
-		}
-		m.State = "已观测"
+	if n == 0 {
+		return m
+	}
+	m.Samples = n
+	m.State = "已观测"
+	if minutesN > 0 {
+		m.EffectiveMinutes = &minutes
+	}
+	if completionN > 0 {
+		v := completion / float64(completionN)
+		m.CompletionRate = &v
+	}
+	if p95N > 0 {
+		v := p95 / float64(p95N)
+		m.EffectiveStartP95 = &v
+	}
+	if lossN > 0 {
+		m.InterruptionLoss = &loss
+	}
+	if rulN > 0 {
+		v := rul / float64(rulN)
+		m.MedianRULSeconds = &v
 	}
 	return m
+}
+
+func providerMatches(source, provider string) bool {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	source = strings.ToLower(strings.TrimSpace(source))
+	if source == "modelscope-cn" || source == "modelscope-ai" {
+		return provider == "modelscope" || provider == source
+	}
+	return provider == source
 }
 
 func defaultLeaseParamsPath() string {
