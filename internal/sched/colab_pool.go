@@ -39,16 +39,43 @@ const InflightTTL = 60 * time.Second
 
 // —— 在途预留（文件持久化，colab-inflight.json，与 colab-lease.json 同目录）——
 
-// inflightEntry 是一台租约的在途预留：每条预留各有自己的到期时间（一次派发
-// 一条）。计数 = 未过期的条数。旧格式（count + expires_at）读进来时
-// Expires 为空，按 0 条处理（安全方向：旧预留直接失效，不阻塞准入）。
-type inflightEntry struct {
-	Expires []int64 `json:"expires"`
+// inflightReservation 是一笔在途预留：到期时间 + 该笔声明的 est_mb（MEM-1）。
+type inflightReservation struct {
+	Expires int64 `json:"expires"`
+	EstMB   int64 `json:"est_mb,omitempty"`
 }
+
+// inflightEntry 是一台租约的在途预留：每条预留各有自己的到期时间（一次派发
+// 一条）。计数 = 未过期的条数。
+//
+// MEM-1 双读双写兼容：v2（version=2）写 Reservations（每笔带 est_mb）并继续
+// 双写 Expires（只含到期时间），老版本二进制只读 Expires 计数不受影响；读 v1
+// 文件（只有 Expires）时由 reservationsOf 合成 est_mb=0 的条目，计数不变、
+// MB 合计为 0（安全方向）；更老的 count+expires_at 格式两者皆空，按 0 条处理。
+type inflightEntry struct {
+	Expires      []int64               `json:"expires"` // 双写：v1 兼容计数
+	Reservations []inflightReservation `json:"reservations,omitempty"`
+}
+
+// inflightFileVersion 是当前写入的格式版本；读时接受 0/1/2（双读见 reservationsOf）。
+const inflightFileVersion = 2
 
 type inflightFile struct {
 	Version      int                      `json:"version"`
 	Reservations map[string]inflightEntry `json:"reservations"`
+}
+
+// reservationsOf 双读一条预留清单：v2 有 Reservations 直接用；v1 只有 Expires
+// 时合成 est_mb=0 的条目（计数口径与老版本一致）。
+func (e inflightEntry) reservationsOf() []inflightReservation {
+	if len(e.Reservations) > 0 {
+		return e.Reservations
+	}
+	out := make([]inflightReservation, 0, len(e.Expires))
+	for _, ts := range e.Expires {
+		out = append(out, inflightReservation{Expires: ts})
+	}
+	return out
 }
 
 // inflightPath 由租约文件位置推导；租约状态未启用时返回 ""（预留关闭）。
@@ -71,38 +98,71 @@ func (s *ColabRuntimeState) InflightCounts(now time.Time) map[string]int {
 		return out
 	}
 	for name, e := range f.Reservations {
-		if n := countUnexpired(e.Expires, now.Unix()); n > 0 {
+		if n := countUnexpiredRes(e.reservationsOf(), now.Unix()); n > 0 {
 			out[name] = n
 		}
 	}
 	return out
 }
 
-// countUnexpired 数出未过期的条数（每条预留独立到期，不过期的不算）。
-func countUnexpired(expires []int64, nowUnix int64) int {
+// InflightReservedMB 返回各后端未过期在途预留的 est_mb 合计（MEM-1 投影准入用）。
+// 文件缺失/损坏按空处理；v1 旧格式没有 est_mb，合计为 0。
+func (s *ColabRuntimeState) InflightReservedMB(now time.Time) map[string]int64 {
+	out := map[string]int64{}
+	p := s.inflightPath()
+	if p == "" {
+		return out
+	}
+	var f inflightFile
+	if readJSON(p, &f) != nil {
+		return out
+	}
+	for name, e := range f.Reservations {
+		var sum int64
+		for _, r := range e.reservationsOf() {
+			if r.Expires > now.Unix() {
+				sum += r.EstMB
+			}
+		}
+		if sum > 0 {
+			out[name] = sum
+		}
+	}
+	return out
+}
+
+// countUnexpiredRes 数出未过期的预留条数（每条预留独立到期，不过期的不算）。
+func countUnexpiredRes(rs []inflightReservation, nowUnix int64) int {
 	n := 0
-	for _, e := range expires {
-		if e > nowUnix {
+	for _, r := range rs {
+		if r.Expires > nowUnix {
 			n++
 		}
 	}
 	return n
 }
 
-// pruneExpired 去掉已过期的条目，返回剩余条数。
-func pruneExpired(expires []int64, nowUnix int64) []int64 {
-	out := expires[:0]
-	for _, e := range expires {
-		if e > nowUnix {
-			out = append(out, e)
+// pruneExpiredRes 去掉已过期的预留条目（保留各自 est_mb），返回剩余清单。
+func pruneExpiredRes(rs []inflightReservation, nowUnix int64) []inflightReservation {
+	out := rs[:0]
+	for _, r := range rs {
+		if r.Expires > nowUnix {
+			out = append(out, r)
 		}
 	}
 	return out
 }
 
-// ReserveInflight 给某后端记一笔在途 +1，TTL 内有效。写失败时返回错误，
-// 调用方应忽略（预留是尽力而为的防聚集提示，不应阻塞准入）。
+// ReserveInflight 给某后端记一笔在途 +1（est_mb=0），TTL 内有效。
+// 写失败时返回错误，调用方应忽略（预留是尽力而为的防聚集提示，不应阻塞准入）。
 func (s *ColabRuntimeState) ReserveInflight(backend string, ttl time.Duration, now time.Time) error {
+	return s.ReserveInflightMB(backend, ttl, now, 0)
+}
+
+// ReserveInflightMB 给某后端记一笔在途预留（含 est_mb，MEM-1 投影准入用），
+// TTL 内有效；与会话数预留同文件同生命周期同路径，双写 v1 计数（Expires）
+// 与 v2 清单（Reservations）。写失败时返回错误，调用方应忽略。
+func (s *ColabRuntimeState) ReserveInflightMB(backend string, ttl time.Duration, now time.Time, estMB int64) error {
 	p := s.inflightPath()
 	if p == "" || backend == "" {
 		return nil
@@ -110,52 +170,71 @@ func (s *ColabRuntimeState) ReserveInflight(backend string, ttl time.Duration, n
 	if ttl <= 0 {
 		ttl = InflightTTL
 	}
-	return updateJSON(p, &inflightFile{Version: 1, Reservations: map[string]inflightEntry{}},
+	return updateJSON(p, &inflightFile{Version: inflightFileVersion, Reservations: map[string]inflightEntry{}},
 		func(v any) error {
 			f := v.(*inflightFile)
+			f.Version = inflightFileVersion
 			if f.Reservations == nil {
 				f.Reservations = map[string]inflightEntry{}
 			}
-			// 顺手清掉过期条目，避免文件无限增长。
+			// 顺手清掉过期条目，避免文件无限增长（双读后统一按清单清）。
 			for name, e := range f.Reservations {
-				e.Expires = pruneExpired(e.Expires, now.Unix())
-				if len(e.Expires) == 0 {
+				rs := pruneExpiredRes(e.reservationsOf(), now.Unix())
+				if len(rs) == 0 {
 					delete(f.Reservations, name)
 				} else {
+					e.Reservations = rs
+					e.Expires = expiresOf(rs)
 					f.Reservations[name] = e
 				}
 			}
 			// 每条预留独立到期：新派发只追加一条，不刷新已有条目的 TTL，
 			// 计数 = 过去 60 秒内的派发数，不会越积越多。
 			e := f.Reservations[backend]
-			e.Expires = append(e.Expires, now.Add(ttl).Unix())
+			rs := append(e.reservationsOf(), inflightReservation{Expires: now.Add(ttl).Unix(), EstMB: estMB})
+			e.Reservations = rs
+			e.Expires = expiresOf(rs)
 			f.Reservations[backend] = e
 			return nil
 		})
 }
 
+// expiresOf 从预留清单提炼 v1 双写用的到期时间列表。
+func expiresOf(rs []inflightReservation) []int64 {
+	out := make([]int64, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, r.Expires)
+	}
+	return out
+}
+
 // ReleaseInflight 给某后端减一笔在途（绑定成功/失败后调用；TTL 会兜底）。
+// MEM-1：释放与会话数预留同路径——去掉最早到期的那条预留，其 est_mb
+// 随之释放（L3FIX2 释放点一并释放 MB）。
 func (s *ColabRuntimeState) ReleaseInflight(backend string) error {
 	p := s.inflightPath()
 	if p == "" || backend == "" {
 		return nil
 	}
-	return updateJSON(p, &inflightFile{Version: 1, Reservations: map[string]inflightEntry{}},
+	return updateJSON(p, &inflightFile{Version: inflightFileVersion, Reservations: map[string]inflightEntry{}},
 		func(v any) error {
 			f := v.(*inflightFile)
+			f.Version = inflightFileVersion
 			e, ok := f.Reservations[backend]
 			if !ok {
 				return errNoWrite
 			}
-			// 去掉一条（最早到期的那条，即最先记下的那笔预留）。
-			e.Expires = pruneExpired(e.Expires, time.Now().Unix())
-			if len(e.Expires) == 0 {
+			// 去掉一条（最早到期的那条，即最先记下的那笔预留），est_mb 一并去掉。
+			rs := pruneExpiredRes(e.reservationsOf(), time.Now().Unix())
+			if len(rs) == 0 {
 				return errNoWrite
 			}
-			e.Expires = e.Expires[1:]
-			if len(e.Expires) == 0 {
+			rs = rs[1:]
+			if len(rs) == 0 {
 				delete(f.Reservations, backend)
 			} else {
+				e.Reservations = rs
+				e.Expires = expiresOf(rs)
 				f.Reservations[backend] = e
 			}
 			return nil
@@ -184,26 +263,33 @@ func (s *ColabRuntimeState) RenewInflight(backend string, ttl time.Duration, now
 		ttl = InflightTTL
 	}
 	renewed := false
-	err := updateJSON(p, &inflightFile{Version: 1, Reservations: map[string]inflightEntry{}},
+	err := updateJSON(p, &inflightFile{Version: inflightFileVersion, Reservations: map[string]inflightEntry{}},
 		func(v any) error {
 			f := v.(*inflightFile)
+			f.Version = inflightFileVersion
 			if f.Reservations == nil {
 				f.Reservations = map[string]inflightEntry{}
 			}
 			for name, e := range f.Reservations {
-				e.Expires = pruneExpired(e.Expires, now.Unix())
-				if len(e.Expires) == 0 {
+				rs := pruneExpiredRes(e.reservationsOf(), now.Unix())
+				if len(rs) == 0 {
 					delete(f.Reservations, name)
 				} else {
+					e.Reservations = rs
+					e.Expires = expiresOf(rs)
 					f.Reservations[name] = e
 				}
 			}
 			e, ok := f.Reservations[backend]
-			if !ok || len(e.Expires) == 0 {
+			rs := e.reservationsOf()
+			if !ok || len(rs) == 0 {
 				return errNoWrite
 			}
-			// 条数不变：丢最早到期的一条，追加本次续期的那条。
-			e.Expires = append(e.Expires[1:], now.Add(ttl).Unix())
+			// 条数不变：丢最早到期的一条（保留其 est_mb），追加本次续期的那条。
+			kept := rs[0]
+			rs = append(rs[1:], inflightReservation{Expires: now.Add(ttl).Unix(), EstMB: kept.EstMB})
+			e.Reservations = rs
+			e.Expires = expiresOf(rs)
 			f.Reservations[backend] = e
 			renewed = true
 			return nil
@@ -287,12 +373,26 @@ func (m *Manager) ColabAdmissionForPool(cands []Candidate, now time.Time, sessio
 // inflight 为空表示本次决策没有记账（拒绝、预留关闭或写失败）：预留是
 // 尽力而为的防聚集提示，写失败不阻塞准入。
 func (m *Manager) ColabAdmissionForPoolReserved(cands []Candidate, now time.Time, sessionSlots bool) (ColabAdmission, string) {
-	return m.ColabAdmissionForPoolReservedPin(cands, now, sessionSlots, nil, "", 0)
+	return m.ColabAdmissionForPoolReservedPinMem(cands, now, sessionSlots, nil, "", 0, 0)
 }
 
 // ColabAdmissionForPoolReservedPin 是带 PIN-1 pin 的非原子准入入口。
 func (m *Manager) ColabAdmissionForPoolReservedPin(cands []Candidate, now time.Time, sessionSlots bool,
 	pin *PinLease, pinMode string, pinAffinity float64) (ColabAdmission, string) {
+	return m.ColabAdmissionForPoolReservedPinMem(cands, now, sessionSlots, pin, pinMode, pinAffinity, 0)
+}
+
+// ColabAdmissionForPoolReservedMB 与 ColabAdmissionForPoolReserved 相同，但额外
+// 带 est_mb（MEM-1）：投影准入门用它，选中的预留也按 est_mb 记账。
+func (m *Manager) ColabAdmissionForPoolReservedMB(cands []Candidate, now time.Time, sessionSlots bool, estMB int64) (ColabAdmission, string) {
+	return m.ColabAdmissionForPoolReservedPinMem(cands, now, sessionSlots, nil, "", 0, estMB)
+}
+
+// ColabAdmissionForPoolReservedPinMem 是 PIN+MEM 并集的非原子准入核心：
+// pin 语义（strict 过滤/prefer 亲和/代次）与 MEM-1 投影准入同时生效，
+// 选中的预留按 estMB 以 v2 清单记账（双写 v1 Expires）。
+func (m *Manager) ColabAdmissionForPoolReservedPinMem(cands []Candidate, now time.Time, sessionSlots bool,
+	pin *PinLease, pinMode string, pinAffinity float64, estMB int64) (ColabAdmission, string) {
 	label := poolLabel(cands)
 	if m == nil {
 		return ColabAdmission{Admitted: false, Reason: label + " pool: scheduler not initialized", Code: WaitReasonLeaseUnknown}, ""
@@ -301,10 +401,12 @@ func (m *Manager) ColabAdmissionForPoolReservedPin(cands []Candidate, now time.T
 		return ColabAdmission{Admitted: false, Reason: label + " pool: no lease candidates", Code: WaitReasonLeaseUnknown}, ""
 	}
 	var inflight map[string]int
+	var reservedMB map[string]int64
 	if m.Colab != nil {
 		inflight = m.Colab.InflightCounts(now)
+		reservedMB = m.Colab.InflightReservedMB(now)
 	}
-	res := m.poolDecidePin(cands, inflight, now, sessionSlots, pin, pinMode, pinAffinity)
+	res := m.poolDecidePinMem(cands, inflight, reservedMB, estMB, now, sessionSlots, pin, pinMode, pinAffinity)
 	if len(res.admitted) == 0 {
 		return res.rejection(len(cands)), ""
 	}
@@ -313,7 +415,7 @@ func (m *Manager) ColabAdmissionForPoolReservedPin(cands []Candidate, now time.T
 	if m.Colab != nil {
 		// 尽力而为：写失败也不阻塞准入（防聚集降级为无预留）。只有真写进去
 		// 的那一笔才算“持有”，交还时不会误扣别人的预留。
-		if err := m.Colab.ReserveInflight(best.cand.Name, InflightTTL, now); err == nil {
+		if err := m.Colab.ReserveInflightMB(best.cand.Name, InflightTTL, now, estMB); err == nil {
 			reserved = best.cand.Name
 		}
 	}
@@ -341,47 +443,68 @@ func (m *Manager) ColabAdmissionForPoolReservedPin(cands []Candidate, now time.T
 // 与 ColabAdmissionForPoolReserved 的契约一致：返回的 inflight 句柄必须由
 // 调用方在绑定结束时交还（ReleaseColabInflight），写失败时句柄为空。
 func (m *Manager) ColabAdmissionForPoolClaim(cands []Candidate, now time.Time, sessionSlots bool) (ColabAdmission, string) {
-	return m.ColabAdmissionForPoolClaimPin(cands, now, sessionSlots, nil, "", 0)
+	return m.ColabAdmissionForPoolClaimPinMem(cands, now, sessionSlots, nil, "", 0, 0)
 }
 
 // ColabAdmissionForPoolClaimPin 是带 PIN-1 pin 的原子 claim 入口：pin 非空且
-// 合法时 strict 过滤候选 / prefer 加亲和奖励（语义见 poolDecidePin），其余
+// 合法时 strict 过滤候选 / prefer 加亲和奖励（语义见 poolDecidePinMem），其余
 // 与 ColabAdmissionForPoolClaim 逐字一致（同一把文件锁内读在途+打分+记预留）。
 func (m *Manager) ColabAdmissionForPoolClaimPin(cands []Candidate, now time.Time, sessionSlots bool,
 	pin *PinLease, pinMode string, pinAffinity float64) (ColabAdmission, string) {
+	return m.ColabAdmissionForPoolClaimPinMem(cands, now, sessionSlots, pin, pinMode, pinAffinity, 0)
+}
+
+// ColabAdmissionForPoolClaimMB 是带 est_mb 的原子 claim（MEM-1）：读在途计数与
+// MB 预留合计、投影准入打分、记一笔带 est_mb 的预留，同一把文件锁完成。
+func (m *Manager) ColabAdmissionForPoolClaimMB(cands []Candidate, now time.Time, sessionSlots bool, estMB int64) (ColabAdmission, string) {
+	return m.ColabAdmissionForPoolClaimPinMem(cands, now, sessionSlots, nil, "", 0, estMB)
+}
+
+// ColabAdmissionForPoolClaimPinMem 是 PIN+MEM 并集的原子 claim 核心：同一把
+// 文件锁内读在途计数与 MB 合计、做 pin 过滤/亲和与 MEM 投影打分、记一笔带
+// estMB 的 v2 预留。pin 落点/代次语义与 MEM 投影门同时生效，互不回退。
+func (m *Manager) ColabAdmissionForPoolClaimPinMem(cands []Candidate, now time.Time, sessionSlots bool,
+	pin *PinLease, pinMode string, pinAffinity float64, estMB int64) (ColabAdmission, string) {
 	if m == nil || m.Colab == nil {
-		return m.ColabAdmissionForPoolReservedPin(cands, now, sessionSlots, pin, pinMode, pinAffinity)
+		return m.ColabAdmissionForPoolReservedPinMem(cands, now, sessionSlots, pin, pinMode, pinAffinity, estMB)
 	}
 	p := m.Colab.inflightPath()
 	if p == "" {
 		// 租约状态未启用（无租约文件）：预留本来就关闭了，退回非原子路径。
-		return m.ColabAdmissionForPoolReservedPin(cands, now, sessionSlots, pin, pinMode, pinAffinity)
+		return m.ColabAdmissionForPoolReservedPinMem(cands, now, sessionSlots, pin, pinMode, pinAffinity, estMB)
 	}
 	if len(cands) == 0 {
 		return ColabAdmission{Admitted: false, Reason: poolLabel(cands) + " pool: no lease candidates", Code: WaitReasonLeaseUnknown}, ""
 	}
 	var adm ColabAdmission
 	reserved := ""
-	err := updateJSON(p, &inflightFile{Version: 1, Reservations: map[string]inflightEntry{}},
+	err := updateJSON(p, &inflightFile{Version: inflightFileVersion, Reservations: map[string]inflightEntry{}},
 		func(v any) error {
 			f := v.(*inflightFile)
+			f.Version = inflightFileVersion
 			if f.Reservations == nil {
 				f.Reservations = map[string]inflightEntry{}
 			}
 			// 顺手清过期条目，让「看见的在途」与真实持有对齐。
-			for name, e := range f.Reservations {
-				e.Expires = pruneExpired(e.Expires, now.Unix())
-				if len(e.Expires) == 0 {
-					delete(f.Reservations, name)
-				} else {
-					f.Reservations[name] = e
-				}
-			}
 			counts := make(map[string]int, len(f.Reservations))
+			reservedMB := make(map[string]int64, len(f.Reservations))
 			for name, e := range f.Reservations {
-				counts[name] = len(e.Expires)
+				rs := pruneExpiredRes(e.reservationsOf(), now.Unix())
+				if len(rs) == 0 {
+					delete(f.Reservations, name)
+					continue
+				}
+				var sum int64
+				for _, r := range rs {
+					sum += r.EstMB
+				}
+				e.Reservations = rs
+				e.Expires = expiresOf(rs)
+				f.Reservations[name] = e
+				counts[name] = len(rs)
+				reservedMB[name] = sum
 			}
-			res := m.poolDecidePin(cands, counts, now, sessionSlots, pin, pinMode, pinAffinity)
+			res := m.poolDecidePinMem(cands, counts, reservedMB, estMB, now, sessionSlots, pin, pinMode, pinAffinity)
 			if len(res.admitted) == 0 {
 				adm = res.rejection(len(cands))
 				// 拒绝不记账（没有中标租约，也就没有要交还的东西）。
@@ -389,7 +512,9 @@ func (m *Manager) ColabAdmissionForPoolClaimPin(cands []Candidate, now time.Time
 			}
 			best := res.admitted[0]
 			e := f.Reservations[best.cand.Name]
-			e.Expires = append(e.Expires, now.Add(InflightTTL).Unix())
+			rs := append(e.reservationsOf(), inflightReservation{Expires: now.Add(InflightTTL).Unix(), EstMB: estMB})
+			e.Reservations = rs
+			e.Expires = expiresOf(rs)
 			f.Reservations[best.cand.Name] = e
 			adm = best.adm
 			adm.Reason = poolBestReason(adm.Reason, len(res.admitted), best.score)
@@ -401,7 +526,7 @@ func (m *Manager) ColabAdmissionForPoolClaimPin(cands []Candidate, now time.Time
 		})
 	if err != nil {
 		// 文件锁/IO 失败：退回非原子决策（防聚集降级），不阻塞派发。
-		return m.ColabAdmissionForPoolReservedPin(cands, now, sessionSlots, pin, pinMode, pinAffinity)
+		return m.ColabAdmissionForPoolReservedPinMem(cands, now, sessionSlots, pin, pinMode, pinAffinity, estMB)
 	}
 	return adm, reserved
 }
@@ -462,7 +587,7 @@ func (o poolOutcome) rejection(n int) ColabAdmission {
 
 // poolDecide 是无 pin 的旧入口（行为与改动前逐字一致）。
 func (m *Manager) poolDecide(cands []Candidate, inflight map[string]int, now time.Time, sessionSlots bool) poolOutcome {
-	return m.poolDecidePin(cands, inflight, now, sessionSlots, nil, "", 0)
+	return m.poolDecidePinMem(cands, inflight, nil, 0, now, sessionSlots, nil, "", 0)
 }
 
 // poolDecidePin 对候选逐台准入并按分数降序排序（PIN-1 pin 感知版）。纯函数：
@@ -477,6 +602,21 @@ func (m *Manager) poolDecide(cands []Candidate, inflight map[string]int, now tim
 //     pin 失效降级为普通池选（pinNote 记录降级原因，由调用方打日志）；
 //   - probe：只在 pinNote 记录判定，不过滤、不加奖励。
 func (m *Manager) poolDecidePin(cands []Candidate, inflight map[string]int, now time.Time,
+	sessionSlots bool, pin *PinLease, pinMode string, pinAffinity float64) poolOutcome {
+	return m.poolDecidePinMem(cands, inflight, nil, 0, now, sessionSlots, pin, pinMode, pinAffinity)
+}
+
+// poolDecideMem 是带 MEM-1 投影准入的版本：reservedMB 是各后端在途预留的
+// est_mb 合计，estMB 是本次会话的画像 est；每台候选在内存门上额外做
+// 「已用 + 预留合计 + 本次 est」的投影判定。
+func (m *Manager) poolDecideMem(cands []Candidate, inflight map[string]int, reservedMB map[string]int64, estMB int64, now time.Time, sessionSlots bool) poolOutcome {
+	return m.poolDecidePinMem(cands, inflight, reservedMB, estMB, now, sessionSlots, nil, "", 0)
+}
+
+// poolDecidePinMem 是 PIN+MEM 并集的纯函数决策核心：pin strict 过滤/
+// prefer 亲和（代次校验不回退）之后，每台候选再过 MEM-1 投影准入门
+// （colabAdmissionMem，est/reserved 为 0 时不触发，与旧行为一致）。
+func (m *Manager) poolDecidePinMem(cands []Candidate, inflight map[string]int, reservedMB map[string]int64, estMB int64, now time.Time,
 	sessionSlots bool, pin *PinLease, pinMode string, pinAffinity float64) poolOutcome {
 	out := poolOutcome{label: poolLabel(cands)}
 	if pin != nil && pin.Valid() {
@@ -533,7 +673,11 @@ func (m *Manager) poolDecidePin(cands []Candidate, inflight map[string]int, now 
 		// “已用 + 在途”算，burst 里后到的派发自动避开刚被占的租约。
 		adj := c
 		adj.Sessions = c.Sessions + int64(n)
-		adm := m.colabAdmission(adj, now, sessionSlots)
+		var rmb int64
+		if reservedMB != nil {
+			rmb = reservedMB[c.Name]
+		}
+		adm := m.colabAdmissionMem(adj, now, sessionSlots, estMB, rmb)
 		if !adm.Admitted {
 			out.rejects = append(out.rejects, fmt.Sprintf("%s: %s", c.Name, adm.Reason))
 			if out.rejectCode == "" && adm.Code != "" {
