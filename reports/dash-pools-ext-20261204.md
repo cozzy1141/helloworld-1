@@ -1,0 +1,24 @@
+# DASH-POOLS-EXT-DONE
+
+状态：实现中。
+
+## 链路记录
+
+- 远端：`https://github.com/stickland1101/bridge.git`
+- 工作分支：`feat/dash-pools-ext-20261204`
+- 开工基线：`fix/dash-policy-known-20261204`，头 `331a8a34d23970a04832c486190b14eabb8fe780`
+- 三池父分支头：`feat/dash-three-pool-20261203`，头 `e0b1fd99289bde67c5d109f3a18f1d4a6f82b3db`
+- Gate0：通过，`git ls-remote` rc=0。
+- 骨架：已建立，待实现细节与最终测试对账。
+
+## 范围
+
+本 lane 只扩展 `internal/dash/` 的只读三池展示，并维护本报告；不改 sched/floor/admission 逻辑，不合 main，不部署。
+
+## 测试对账
+
+待实现后填写。
+
+## 部署后 agent-browser 复验清单
+
+待实现后填写路径、元素和预期文案。
