@@ -1,4 +1,3 @@
-"""SNT1 survival event log (skeleton)."""
 """SNT1 生存日志：事件 schema + JSONL 追加写入器 + 折叠 + sessions join。
 
 设计契约（与 SNT-2 估计器对齐）：
@@ -397,3 +396,59 @@ def fold_file(
     log = SurvivalEventLog(log_path)
     sessions = load_sessions(sessions_path) if sessions_path else []
     return log.fold_all(sessions, now=now)
+
+
+# —— 顶层入口：供三源租约控制器接入，失败绝不阻断主流程 ——
+
+_LOGS: dict[str, SurvivalEventLog] = {}
+_LOGS_LOCK = threading.Lock()
+
+
+def get_log(path: str | Path | None = None) -> SurvivalEventLog:
+    """按路径缓存 SurvivalEventLog（进程内单例）。"""
+    p = str(Path(path).expanduser()) if path else str(default_log_path())
+    with _LOGS_LOCK:
+        log = _LOGS.get(p)
+        if log is None:
+            log = SurvivalEventLog(p)
+            _LOGS[p] = log
+        return log
+
+
+def record(
+    provider: str,
+    account: str,
+    lease_id: str,
+    event: str,
+    data: dict[str, Any] | None = None,
+    *,
+    ts: float | None = None,
+    path: str | Path | None = None,
+) -> bool:
+    """三源钩子统一入口：写入一条生存事件。任何异常都只返回 False。"""
+    try:
+        return get_log(path).append(provider, account, lease_id, event, data, ts=ts)
+    except Exception:  # noqa: BLE001 — 生存日志永不阻断租约主流程
+        return False
+
+
+def _main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="SNT1 survival log 工具")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_fold = sub.add_parser("fold", help="折叠事件文件为生存记录 JSON")
+    p_fold.add_argument("events")
+    p_fold.add_argument("--sessions", default="")
+    p_fold.add_argument("--now", type=float, default=0.0)
+    args = parser.parse_args(argv)
+    if args.cmd == "fold":
+        now = args.now or None
+        recs = fold_file(args.events, args.sessions or None, now=now)
+        print(json.dumps(recs, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
