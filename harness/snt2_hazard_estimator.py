@@ -113,12 +113,13 @@ def _cum_span(seg: int, t: float) -> float:
     return hi - lo
 
 
-def _spans(t: float) -> tuple[float, ...]:
-    return tuple(_cum_span_diff(s, t) for s in range(N_SEGMENTS))
-
-
-def _cum_span_diff(seg: int, t: float) -> float:
-    return _cum_span(seg, t) - (_cum_span(seg, SEGMENT_EDGES_MIN[seg - 1]) if seg > 0 and t > SEGMENT_EDGES_MIN[seg - 1] else (0.0 if seg == 0 else _cum_span(seg, min(t, SEGMENT_EDGES_MIN[seg - 1]))))
+def _seg_span(seg: int, t: float) -> float:
+    """第 seg 段与 [0, t] 的重叠长度。"""
+    lo, hi = _segment_bounds(seg)
+    if t <= lo:
+        return 0.0
+    upper = t if (seg == N_SEGMENTS - 1 or t < hi) else hi
+    return upper - lo
 
 
 def to_observations(records: Iterable[LeaseRecord]) -> list[Obs]:
