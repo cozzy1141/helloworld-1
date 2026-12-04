@@ -5,21 +5,27 @@
 - 显式远端：`https://github.com/stickland1101/colab-lab.git`
 - 基线分支：`fix/kaggle-cli-image-20261204` @ `c0824815f1a7c91825d7df20be56a91b5fa0bc78`
 - `main`：`dfedcd985d6a050c93fc23e12160209b9496398c`
-- Gate0 ref 校验：已使用 staging 凭据路径 `/work/credstage/.git-credentials` 执行 `git ls-remote`，rc=0；两 ref 均与指定 SHA 一致。凭据内容未读取、打印或写入。
-- 隔离工作树：`/work/colab-lab-ttl`，`blob:none` 克隆，分支 `fix/claim-max-ttl-20261204` 从指定基线切出。
-- Gate0.2：本报告骨架已写入，待首次提交并推送后闭合。
+- Gate0 ref 校验：已使用 staging 凭据路径 `/work/credstage/.git-credentials` 对显式远端执行 `git ls-remote`，rc=0；`fix/kaggle-cli-image-20261204`、`main`、本分支三 ref 分别与指定 SHA 一致。凭据内容未读取、打印或写入。
+- 隔离工作树：`/work/colab-lab-ttl`，`blob:none` 克隆，分支 `fix/claim-max-ttl-20261204` 从骨架提交 `03f7e5140e92c0466d495c26f5925603bfd18248` 检出。
+- Gate0.2：报告骨架提交 `03f7e5140e92c0466d495c26f5925603bfd18248` 已成功推送；本分支只推目标修复分支。
 
 ## 根因
 
-待补：`harness/claim.py` 的 `MAX_TTL_S=3600` 将 Kaggle 请求 TTL 5400 钳制为 3600，与 `DEFAULT_QUEUE_TIMEOUT_S=3600` 同刻到期，队列满时 bootstrap/register 没有余量。
+`harness/claim.py` 的 `MAX_TTL_S=3600` 将 Kaggle 请求 TTL 5400 钳制为有效 TTL 3600，与 `harness/kaggle_lease.py` 的 `DEFAULT_QUEUE_TIMEOUT_S=3600` 同刻到期。队列满时 kernel 启动后，bootstrap/register 没有剩余 nonce 有效期，REGISTER 会与过期竞速。目标有效 TTL 为 5400，较队列超时多 1800 秒。
 
 ## 改动清单
 
-待补。
+已完成：
 
-## 调用方审计表
+| 文件/调用点 | 请求 TTL | 修复后有效 TTL | 处理与旧语义依赖 |
+|---|---:|---:|---|
+| `harness/claim.py:issue` 默认与 CLI `--ttl` 默认 | 600 | 600 | 默认行为保持不变；CLI 上限文案由 `1..3600` 改为 `1..7200`。|
+| `harness/kaggle_lease.py:LocalClaimIssuer.issue` 默认；`KaggleLeaseController._start_lease` 传入 `cfg.claim_ttl_s` | 5400（`DEFAULT_CLAIM_TTL_S`） | 5400 | 不依赖旧 3600 钳制；现满足 5400 > `DEFAULT_QUEUE_TIMEOUT_S=3600`。|
+| `harness/modelscope_lease.py:LocalClaimIssuer.issue` 默认；控制器传入 `cfg.claim_ttl_s` | 600（`DEFAULT_CLAIM_TTL_S`） | 600 | 不依赖旧 3600 钳制。|
+| `harness/claim.py:main` 的 `store.issue(args.backend, args.ttl)` | CLI 显式值，经 `[1, 7200]` | 同上限幅规则 | 没有调用方依赖旧 3600；上限同步到 7200。|
+| 测试中的 `NonceStore.issue`/issuer 调用 | 600、5400、99999、10（按测试） | 分别 600、5400、7200、10 | 覆盖默认、Kaggle、上限及过期语义；无生产行为依赖。|
 
-待补：逐一记录所有 `NonceStore.issue` 调用点的请求 TTL、修复后有效 TTL，以及是否依赖旧的 3600 钳制语义。
+审计范围内的全部生产 `NonceStore.issue` 转发点为 Kaggle 和 ModelScope 两个 `LocalClaimIssuer`，以及 claim CLI；`harness/__main__.py` 只是工具路由，没有独立 issue 默认值。`harness/admin_auth.py:issue` 是会话 cookie 签发，不是 `NonceStore`，不属于本次 TTL 上限。没有发现依赖旧 3600 钳制语义的调用方，因此无需改请求值或保留兼容钳制说明。
 
 ## 定向与双侧全量结果
 
