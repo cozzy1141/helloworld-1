@@ -298,3 +298,44 @@ def register_trio(provider: str, rec: dict[str, Any]) -> dict[str, int]:
         "since_push": since_push,
         "deadline": since_push + timeout if since_push else 0,
     }
+
+
+def build_card(
+    provider: str,
+    rec: dict[str, Any],
+    marker: dict[str, Any],
+    budget: dict[str, Any],
+    paths: PoolPaths,
+    now: float,
+) -> dict[str, Any]:
+    """一张租约池卡片：人话状态/排队时长/预算条/哨兵徽标/REGISTER 三件套。"""
+    lease_id = str(rec.get("id") or "")
+    account = str(rec.get("account") or "")
+    used = int(budget.get("accounts", {}).get(account, 0))
+    expires = int(_number(rec.get("expires_at"), 0))
+    row = marker_lease(marker, lease_id)
+    return {
+        "provider": provider,
+        "id": lease_id,
+        "account": account,
+        "backend": str(rec.get("backend") or f"{provider}-{account}"),
+        "site": str(rec.get("site") or ""),
+        "status": str(rec.get("status") or ""),
+        "status_text": status_text(rec.get("status")),
+        "role": str(rec.get("role") or "active"),
+        "draining": bool(rec.get("draining")),
+        "queue_latency_s": int(_number(rec.get("queue_latency_s"), 0)),
+        "started": int(_number(rec.get("started") or rec.get("created"), 0)),
+        "expires_at": expires,
+        "remaining_s": max(0, expires - int(now)) if expires else None,
+        "sentinel": bool(rec.get("sentinel")) or row is not None,
+        "sentinel_since": int(_number((row or {}).get("since"), 0)) if row else 0,
+        "register": register_trio(provider, rec),
+        "budget": {"day": budget.get("day") or "", "used": used,
+                   "limit": account_limit(provider, account, paths) if provider in POOL_PROVIDERS else 0},
+        "endpoint": str(rec.get("endpoint") or ""),
+        "probe_failures": int(_number(rec.get("probe_failures"), 0)),
+        "last_error": str(rec.get("last_error") or rec.get("error") or "")[:200],
+        "lost_reason": str(rec.get("lost_reason") or ""),
+        "generation": int(_number(rec.get("generation"), 1)),
+    }
