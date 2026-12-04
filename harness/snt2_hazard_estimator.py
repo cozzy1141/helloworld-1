@@ -138,11 +138,12 @@ def to_observations(records: Iterable[LeaseRecord]) -> list[Obs]:
 
 
 def _scaler(obs: Sequence[Obs]) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """只做尺度变换（不中心化），保证 eta = Σ β_raw·x_raw，危害量纲与真值可比。"""
     n = max(len(obs), 1)
-    means = tuple(sum(o.x[j] for o in obs) / n for j in range(3))
+    means = (0.0, 0.0, 0.0)
     scales = []
     for j in range(3):
-        var = sum((o.x[j] - means[j]) ** 2 for o in obs) / n
+        var = sum(o.x[j] ** 2 for o in obs) / n
         scales.append(math.sqrt(var) if var > 1e-12 else 1.0)
     return means, tuple(scales)
 
@@ -170,7 +171,7 @@ def _loglik_grad(
     grad_b = [0.0] * 3
     loglik = 0.0
     for o in obs:
-        xs = [(o.x[j] - means[j]) / scales[j] for j in range(3)]
+        xs = [o.x[j] / scales[j] for j in range(3)]  # means 恒为 0，只缩放
         eta = sum(b * x for b, x in zip(betas, xs))
         lam = frailty.get(o.account, 1.0) * math.exp(eta)
         if not o.event:
@@ -335,7 +336,7 @@ def _eb_frailty(
     deaths: dict[str, float] = {}
     exposure: dict[str, float] = {}
     for o in obs:
-        xs = [(o.x[j] - means[j]) / scales[j] for j in range(3)]
+        xs = [o.x[j] / scales[j] for j in range(3)]  # means 恒为 0，只缩放
         eta = sum(b * x for b, x in zip(betas_raw, xs))
         lam = math.exp(eta)
         t = o.R if o.event else o.R
