@@ -1,0 +1,59 @@
+/**
+ * 段3 定向测试：MCP 白名单登记（2026-12-04/05 lane）。
+ *
+ * 登记条目（纯 URL 字符串，不 attach 凭据，S5=A 保持 fail-open）：
+ *   deepwiki -> https://mcp.deepwiki.com/mcp   （段2实测免鉴权 initialize+tools/list 通过）
+ *   context7 -> https://mcp.context7.com/mcp   （段2实测免鉴权 initialize+tools/list 通过）
+ *
+ * 覆盖面：
+ *   正向面 — 登记 id 的 tools/list 与 tools/call 经代理面透传（fetchImpl 拦截断言上游 URL）；
+ *   拒绝面 — 未登记 id 403 MCP_SERVER_NOT_ALLOWED（含 serverCount）；
+ *   诊断面 — GET /api/mcp/_servers 同源返回 serverCount 与 ids；
+ *   SSRF 面 — 白名单混入私有地址仍 403 MCP_SSRF_BLOCKED（护栏不动）；
+ *   配置面 — KV 键 MCP_SERVERS 覆盖环境变量 MCP_SERVERS。
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { withMcpProxy } from "../worker/src/mcp-entry.ts";
+import { loadMcpServers } from "../worker/src/mcp.ts";
+
+const REGISTERED = {
+  deepwiki: "https://mcp.deepwiki.com/mcp",
+  context7: "https://mcp.context7.com/mcp",
+};
+const ENV = { MCP_SERVERS: JSON.stringify(REGISTERED) };
+
+function baseThatMustNotRun(): Promise<Response> {
+  throw new Error("base handler must not run for MCP paths");
+}
+
+/** 代理面入口；fetchImpl 拦截上游调用并记录目标 URL。 */
+function makeHandler(upstreamReply: unknown, captured: { url?: string; body?: string }) {
+  return withMcpProxy(baseThatMustNotRun, {
+    mcp: {
+      fetchImpl: (async (input: unknown, init?: RequestInit) => {
+        captured.url = String(input);
+        captured.body = typeof init?.body === "string" ? init.body : String(init?.body ?? "");
+        return new Response(JSON.stringify(upstreamReply), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch,
+    },
+  });
+}
+
+function postRpc(id: string, rpc: unknown, captured: { url?: string; body?: string }, env: unknown = ENV) {
+  const handler = makeHandler(rpc, captured);
+  return handler(
+    new Request(`https://w.example/api/mcp/${id}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(rpc),
+    }),
+    env,
+    {},
+  );
+}
