@@ -2,6 +2,9 @@ package dash
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -105,6 +108,48 @@ func TestCachedThreePoolFallsBackToStaleOnFailureAndPanic(t *testing.T) {
 	stale = c.cachedThreePool()
 	if !stale.Stale || stale.Error == "" {
 		t.Fatalf("panic refresh did not fall back stale: %+v", stale)
+	}
+}
+
+func TestCollectThreePoolWiresLeaseRuntimeMetrics(t *testing.T) {
+	dir := t.TempDir()
+	policy := filepath.Join(dir, "sched.json")
+	lease := filepath.Join(dir, "colab.json")
+	params := filepath.Join(dir, "lease-params.json")
+	for path, body := range map[string]string{
+		policy: `{"floor":{"include_leased_pools":false}}`,
+		lease:  `{"updated":1700000000,"leases":[{"backend":"colab-a","account":"a","status":"active","expires_at":4102444800}]}`,
+		params: `{"leases":[{"provider":"colab","account":"a","backend":"colab-a","effective_minutes_24h":42.5,"completion_rate_24h":0.75,"effective_start_p95_s_24h":12,"interruption_loss_min_24h":3.5,"rul_median_s":600}]}`,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := collectThreePool(Config{
+		ColabLeasePath: lease, LeaseParamsPath: params,
+		KaggleLeasePath:       filepath.Join(dir, "missing-kaggle.json"),
+		ModelScopeCNLeasePath: filepath.Join(dir, "missing-ms-cn.json"),
+	}, policy, nil)
+	if len(state.Metrics) == 0 {
+		t.Fatal("missing metric rows")
+	}
+	m := state.Metrics[0]
+	if m.EffectiveMinutes == nil || *m.EffectiveMinutes != 42.5 || m.CompletionRate == nil || *m.CompletionRate != 0.75 || m.EffectiveStartP95 == nil || *m.EffectiveStartP95 != 12 || m.InterruptionLoss == nil || *m.InterruptionLoss != 3.5 {
+		t.Fatalf("runtime metrics not wired: %+v", m)
+	}
+	if state.Gate.IncludeLeasedPools || state.Gate.CurrentFloorCount != 1 {
+		t.Fatalf("reserved pools changed floor semantics: %+v", state.Gate)
+	}
+}
+
+func TestThreePoolPageContainsSegmentBLabels(t *testing.T) {
+	for _, want := range []string{
+		"S5 启用门已开启", "S5 启用门未开启", "启用门状态未知",
+		"未启用储备池，当前 floor 仅计 Colab", "有效状态", "暂无数据",
+	} {
+		if !strings.Contains(Page, want) {
+			t.Fatalf("Page missing %q", want)
+		}
 	}
 }
 

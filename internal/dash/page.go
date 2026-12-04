@@ -1049,10 +1049,11 @@ body.modal-open .content{overflow:hidden}
           </div>
         </section>
         <section class="three-pool" aria-label="三池供给与租约观测">
-          <div id="threePoolGate" class="three-pool-gate"><span class="spinner" aria-hidden="true"></span><div><strong>正在加载供给池状态</strong><p>读取只读租约观测…</p></div></div>
+          <div class="section-bar"><h2>三池供给与租约观测</h2><span>只读 · 储备池未启用</span></div>
+          <div id="threePoolGate" class="three-pool-gate"><span class="spinner" aria-hidden="true"></span><div><strong>启用门状态加载中</strong><p>未启用状态待确认 · 读取只读租约观测…</p></div></div>
           <div id="threePoolSources" class="three-pool-sources"></div>
-          <div id="threePoolMetrics" class="three-pool-metrics"></div>
-          <div id="threePoolLeases" class="three-pool-table"></div>
+          <div id="threePoolMetrics" class="three-pool-metrics" aria-label="有效运行指标"></div>
+          <div id="threePoolLeases" class="three-pool-table" aria-label="三池租约明细"></div>
         </section>
       </section>
       <section class="view" id="backends">
@@ -1721,17 +1722,30 @@ body.modal-open .content{overflow:hidden}
 
   function emptyQueue(){return ''}
 
-  function metricValue(v, suffix){return v===null||v===undefined||!isFinite(Number(v))?'未观测':(Number(v).toFixed(Number(v)%1?1:0)+(suffix||''))}
-  function leaseTime(ts){return ts?new Date(Number(ts)*1000).toLocaleString('zh-CN',{hour12:false}):'未观测'}
+  function metricValue(v, suffix){return v===null||v===undefined||!isFinite(Number(v))?'暂无数据':(Number(v).toFixed(Number(v)%1?1:0)+(suffix||''))}
+  function leaseTime(ts){return ts?new Date(Number(ts)*1000).toLocaleString('zh-CN',{hour12:false}):'暂无数据'}
+  function leaseValidity(l){
+    if(l.degraded)return '降级，不接新会话';
+    if(l.draining)return '排空，不接新会话';
+    var s=String(l.status||'').toLowerCase(), exp=Number(l.expires_at)||0;
+    if(exp>0&&exp<=Math.floor(Date.now()/1000))return '已过期，不可服务';
+    if(s==='active'||s==='starting')return '有效，可服务';
+    if(s==='stopped')return '已停止';
+    if(s==='lost'||s==='failed')return '已失联';
+    return '暂无数据';
+  }
   function renderThreePool(tp){
     if(!tp)return;
-    var g=tp.gate||{};
-    threePoolGate.innerHTML='<span class="dot '+(g.known&&g.include_leased_pools?'ok':'warn')+'"></span><div><strong>'+esc(g.include_leased_pools?'S5 启用门已开启':'S5 启用门未开启')+'</strong><p>'+esc(g.text||'启用门状态未知')+' · 当前 floor '+esc(g.current_floor_count===undefined?'未观测':g.current_floor_count)+'</p></div>';
+    var g=tp.gate||{}, gateText, floorText;
+    if(!g.known){gateText='启用门状态未知'; floorText='当前 floor 暂无数据';}
+    else if(g.include_leased_pools){gateText='S5 启用门已开启'; floorText='当前 floor '+esc(g.current_floor_count===undefined?'暂无数据':g.current_floor_count);}
+    else{gateText='S5 启用门未开启'; floorText='未启用储备池，当前 floor 仅计 Colab（'+esc(g.current_floor_count===undefined?'暂无数据':g.current_floor_count)+'）';}
+    threePoolGate.innerHTML='<span class="dot '+(g.known&&g.include_leased_pools?'ok':'warn')+'"></span><div><strong>'+gateText+'</strong><p>'+esc(g.text||'启用门状态未知')+' · '+floorText+'</p></div>';
     threePoolSources.innerHTML=(tp.sources||[]).map(function(s){var state=s.state==='observed'?'已观测':(s.state==='invalid'?'数据损坏':(s.state==='empty'?'未配置':'暂无数据'));return '<article class="three-pool-source"><h3>'+esc(s.name||s.key)+'</h3><div class="source-state">'+esc(state)+'</div><div class="source-count">'+(s.state==='observed'?esc(s.serviceable)+' 可服务':'—')+'</div><div class="source-meta">租约 '+esc(s.total||0)+' · 活跃/启动 '+esc(s.active_starting||0)+' · 排空 '+esc(s.draining||0)+(s.error?' · '+esc(s.error):'')+'</div></article>'}).join('');
     var by={};(tp.metrics||[]).forEach(function(m){by[m.source]=m});
     threePoolMetrics.innerHTML=(tp.sources||[]).map(function(s){var m=by[s.key]||{};return '<article class="three-pool-metric"><span>'+esc(s.name||s.key)+' · 24h</span><strong>'+esc(metricValue(m.effective_minutes,' 分'))+'</strong><small>有效运行 · 完成率 '+esc(metricValue(m.completion_rate,'%'))+' · 启动 p95 '+esc(metricValue(m.effective_start_p95,'s'))+'</small><small>中断损失 '+esc(metricValue(m.interruption_loss,' 分'))+' · RUL '+esc(metricValue(m.median_rul_s,'s'))+'</small></article>'}).join('');
-    var rows=(tp.leases||[]).map(function(l){return '<tr><td>'+esc(l.source||'—')+'</td><td>'+esc(l.account||'—')+'</td><td>'+esc(l.backend||'—')+'</td><td>'+esc(l.status||'未观测')+'</td><td>'+esc(l.role||'—')+'</td><td>'+esc(leaseTime(l.expires_at))+'</td><td>'+esc(metricValue(l.s_h_30m))+' / '+esc(metricValue(l.s_h_2h))+'</td><td>'+esc(metricValue(l.rul_s,'s'))+'</td><td>'+esc(l.busy===undefined?'未观测':(l.busy?'是':'否'))+'</td><td>'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td><td>'+esc(leaseTime(l.updated))+'</td></tr>'}).join('');
-    threePoolLeases.innerHTML='<table><thead><tr><th>来源</th><th>账号</th><th>后端</th><th>状态</th><th>角色</th><th>到期时间</th><th>S(H) 30m / 2h</th><th>RUL</th><th>busy</th><th>draining / degraded</th><th>数据时间</th></tr></thead><tbody>'+(rows||'<tr><td colspan="11">暂无租约观测</td></tr>')+'</tbody></table>';
+    var rows=(tp.leases||[]).map(function(l){return '<tr><td>'+esc(l.source||'—')+'</td><td>'+esc(l.account||'—')+'</td><td>'+esc(l.backend||'—')+'</td><td>'+esc(l.status||'暂无数据')+'</td><td>'+esc(leaseValidity(l))+'</td><td>'+esc(l.role||'—')+'</td><td>'+esc(leaseTime(l.expires_at))+'</td><td>'+esc(metricValue(l.s_h_30m))+' / '+esc(metricValue(l.s_h_2h))+'</td><td>'+esc(metricValue(l.rul_s,'s'))+'</td><td>'+esc(l.busy===undefined?'暂无数据':(l.busy?'是':'否'))+'</td><td>'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td><td>'+esc(leaseTime(l.updated))+'</td></tr>'}).join('');
+    threePoolLeases.innerHTML='<table><thead><tr><th>来源</th><th>账号</th><th>后端</th><th>状态</th><th>有效状态</th><th>角色</th><th>到期时间</th><th>S(H) 30m / 2h</th><th>RUL</th><th>busy</th><th>draining / degraded</th><th>数据时间</th></tr></thead><tbody>'+(rows||'<tr><td colspan="12">暂无租约观测</td></tr>')+'</tbody></table>';
   }
   function render(st){
     renderThreePool(st&&st.three_pool);
