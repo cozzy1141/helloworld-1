@@ -275,9 +275,10 @@ def record_event(
         "pi_version": str(pi_version if pi_version is not None else detect_pi_version()),
     }
     row.update(extra)
-    target = Path(path or os.environ.get(EVENT_LOG_ENV, "")).expanduser()
-    if not str(target):
+    raw = str(path) if path else os.environ.get(EVENT_LOG_ENV, "")
+    if not raw:
         return row
+    target = Path(raw).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
