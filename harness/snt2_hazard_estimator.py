@@ -253,7 +253,7 @@ def _unflatten(theta: Sequence[float], n_active: int) -> tuple[list[list[float]]
 def fit_provider(
     obs: Sequence[Obs],
     *,
-    max_iter: int = 400,
+    max_iter: int = 3000,
     tol: float = 1e-9,
     frailty: dict[str, float] | None = None,
 ) -> dict[str, Any]:
@@ -267,11 +267,25 @@ def fit_provider(
     cause_idx = {c: i for i, c in enumerate(causes)}
     means, scales = _scaler(obs)
     fr = dict(frailty or {})
-    # 初值：全局死亡率平摊到各段
+    # 初值：按段（死亡数/暴露）初始化，死亡段按区间中点归属
     deaths = sum(1 for o in obs if o.event)
-    exposure = sum(o.R for o in obs)
-    global_rate = (deaths + 0.5) / max(exposure, 1.0)
-    log_h0 = [[math.log(global_rate / len(causes))] * len(causes) for _ in range(N_SEGMENTS)]
+    events_seg = [0.0] * N_SEGMENTS
+    exposure_seg = [0.0] * N_SEGMENTS
+    for o in obs:
+        for s in range(N_SEGMENTS):
+            exposure_seg[s] += _seg_span(s, o.R)
+        if o.event:
+            mid = 0.5 * (o.L + o.R)
+            for s in range(N_SEGMENTS):
+                lo, hi = _segment_bounds(s)
+                if lo <= mid < hi or (s == N_SEGMENTS - 1 and mid >= lo):
+                    events_seg[s] += 1.0
+                    break
+    global_rate = (deaths + 0.5) / max(sum(exposure_seg), 1.0)
+    log_h0 = [
+        [math.log(max((events_seg[s] + 0.5) / max(exposure_seg[s], 1.0), global_rate * 1e-3) / len(causes)) for _ in causes]
+        for s in range(N_SEGMENTS)
+    ]
     theta = _flatten(log_h0, [0.0, 0.0, 0.0])
 
     def objective(th: Sequence[float]) -> tuple[float, list[float]]:
@@ -339,16 +353,18 @@ def _eb_frailty(
         xs = [o.x[j] / scales[j] for j in range(3)]  # means 恒为 0，只缩放
         eta = sum(b * x for b, x in zip(betas_raw, xs))
         lam = math.exp(eta)
-        t = o.R if o.event else o.R
+        # 区间删失死亡用区间中点近似暴露时刻，避免上界 R 系统性高估累积危害
+        t = 0.5 * (o.L + o.R) if o.event else o.R
         B = sum(H[s] * _seg_span(s, t) for s in range(N_SEGMENTS))
         exposure[o.account] = exposure.get(o.account, 0.0) + lam * B
         if o.event:
             deaths[o.account] = deaths.get(o.account, 0.0) + 1.0
     inv_theta = 1.0 / max(theta_var, 1e-6)
-    return {
-        a: (inv_theta + deaths.get(a, 0.0)) / (inv_theta + exposure.get(a, 0.0))
-        for a in set(exposure) | set(deaths)
-    }
+    out = {}
+    for a in set(exposure) | set(deaths):
+        u = (inv_theta + deaths.get(a, 0.0)) / (inv_theta + exposure.get(a, 0.0))
+        out[a] = min(max(u, 0.25), 4.0)  # 夹紧防 EB 正反馈发散
+    return out
 
 
 def estimate_provider(obs: Sequence[Obs], *, eb_rounds: int = 3, theta_var: float = 1.0) -> dict[str, Any]:

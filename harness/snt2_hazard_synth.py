@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 # 真值：colab 每分钟 cause-specific hazard（9 段）
-H_CAP = (0.30, 0.20, 0.10, 0.06, 0.04, 0.03, 0.02, 0.015, 0.01)
-H_REC = (0.05, 0.08, 0.10, 0.08, 0.05, 0.03, 0.02, 0.015, 0.01)
+H_CAP = (0.050, 0.030, 0.020, 0.012, 0.008, 0.005, 0.004, 0.003, 0.002)
+H_REC = (0.010, 0.012, 0.010, 0.008, 0.005, 0.003, 0.002, 0.0015, 0.001)
 BETA_BUSY = math.log(2.0)
 BETA_STARTS24 = 0.02
 BETA_LOAD = 0.30
@@ -58,7 +58,7 @@ def generate_records(*, seed: int = 20261204, n: int = 600, provider: str = "col
         t_allocate = base - 86400.0
         # 独立随机删失：先抽删失时刻 C（与死亡时间独立），C < t_death 则删失于 C，否则死亡
         C = rng.uniform(0.5, 720.0)
-        if rng.random() < 0.25 and C < t_death:
+        if rng.random() < 0.5 and C < t_death:
             rows.append(_row(i, provider, account, t_allocate, base - 86400.0 + C * 60.0, None, "", busy, starts24, load))
         else:
             L = math.floor(t_death / PROBE_CADENCE_MIN) * PROBE_CADENCE_MIN
