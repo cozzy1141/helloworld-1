@@ -145,3 +145,92 @@ def _scaler(obs: Sequence[Obs]) -> tuple[tuple[float, ...], tuple[float, ...]]:
         var = sum((o.x[j] - means[j]) ** 2 for o in obs) / n
         scales.append(math.sqrt(var) if var > 1e-12 else 1.0)
     return means, tuple(scales)
+
+
+def _loglik_grad(
+    log_h: list[list[float]],  # [seg][cause_idx] -> log hazard（每分钟）
+    betas: Sequence[float],
+    obs: Sequence[Obs],
+    cause_idx: dict[str, int],
+    active_causes: tuple[str, ...],
+    means: Sequence[float],
+    scales: Sequence[float],
+    frailty: dict[str, float],
+    l2_beta: float = 1e-4,
+) -> tuple[float, list[list[float]], list[float]]:
+    """区间删失竞争风险对数似然及对 log_h / β 的解析梯度。
+
+    死亡租约（死因 c0，区间 (L,R]）: P = Σ_s (h_{s,c0}/H_s)·(S(a_s)-S(b_s));
+    删失租约: S(C)。S(t)=exp(-λ·B(t))，λ = u_account·exp(β·x_std)，
+    B(t) = Σ_s H_s·seg_span(s, t)。
+    """
+    n_active = len(active_causes)
+    H = [sum(math.exp(log_h[s][c]) for c in range(n_active)) for s in range(N_SEGMENTS)]
+    grad_h = [[0.0] * n_active for _ in range(N_SEGMENTS)]
+    grad_b = [0.0] * 3
+    loglik = 0.0
+    for o in obs:
+        xs = [(o.x[j] - means[j]) / scales[j] for j in range(3)]
+        eta = sum(b * x for b, x in zip(betas, xs))
+        lam = frailty.get(o.account, 1.0) * math.exp(eta)
+        if not o.event:
+            B = sum(H[s] * _seg_span(s, o.R) for s in range(N_SEGMENTS))
+            loglik -= lam * B
+            for s in range(N_SEGMENTS):
+                sp = _seg_span(s, o.R)
+                if sp <= 0.0:
+                    continue
+                for c in range(n_active):
+                    grad_h[s][c] -= lam * math.exp(log_h[s][c]) * sp
+            for j in range(3):
+                grad_b[j] -= xs[j] * lam * B
+            continue
+        c0 = cause_idx[o.cause]
+        # 每段与 (L,R] 的交叠
+        segs: list[tuple[int, float, float]] = []
+        for s in range(N_SEGMENTS):
+            lo, hi = _segment_bounds(s)
+            a = max(o.L, lo)
+            b = min(o.R, hi) if s < N_SEGMENTS - 1 else o.R
+            if a < b:
+                segs.append((s, a, b))
+        P = 0.0
+        B_cache: dict[float, float] = {}
+
+        def B_of(t: float) -> float:
+            if t not in B_cache:
+                B_cache[t] = sum(H[s] * _seg_span(s, t) for s in range(N_SEGMENTS))
+            return B_cache[t]
+
+        D: list[float] = []
+        S_a: list[float] = []
+        S_b: list[float] = []
+        for s, a, b in segs:
+            sa = math.exp(-lam * B_of(a))
+            sb = math.exp(-lam * B_of(b))
+            S_a.append(sa)
+            S_b.append(sb)
+            q = math.exp(log_h[s][c0]) / H[s] if H[s] > 0 else 0.0
+            D.append(q * (sa - sb))
+            P += D[-1]
+        if P <= 0.0:
+            P = 1e-300
+        loglik += math.log(P)
+        inv_P = 1.0 / P
+        for k, (s, a, b) in enumerate(segs):
+            q0 = math.exp(log_h[s][c0]) / H[s] if H[s] > 0 else 0.0
+            Ba, Bb = B_of(a), B_of(b)
+            for sc in range(N_SEGMENTS):
+                for c in range(n_active):
+                    h = math.exp(log_h[sc][c])
+                    dq = q0 if (sc == s and c == c0) else 0.0
+                    dq -= q0 * (h / H[sc] if H[sc] > 0 else 0.0)
+                    dD = -lam * h * (S_a[k] * _seg_span(sc, a) - S_b[k] * _seg_span(sc, b))
+                    grad_h[sc][c] += inv_P * (dq * D[k] + q0 * dD)
+            for j in range(3):
+                grad_b[j] += inv_P * q0 * (-xs[j] * lam) * (S_a[k] * Ba - S_b[k] * Bb)
+    if l2_beta > 0:
+        for j, b in enumerate(betas):
+            loglik -= 0.5 * l2_beta * b * b
+            grad_b[j] -= l2_beta * b
+    return loglik, grad_h, grad_b
