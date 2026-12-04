@@ -527,7 +527,38 @@ def render_markdown(result: dict[str, Any]) -> str:
     phi = next((i for i in result.get("items", []) if i.get("name") == "phi_hazard_penalty"), {})
     if phi.get("suggestion"):
         lines += ["", f"> ⚠️ {phi['suggestion']}"]
-    lines.append("")
+    tau = result.get("tau_matrix", {})
+    lines += [
+        "",
+        "## τ 矩阵（Young–Daly τ≈√(2·C·M)，queue_s 经验分位数）",
+        "",
+        f"C = {tau.get('interrupt_cost_min')} 分钟/次；{tau.get('formula', '')}",
+        "",
+        "| provider | 现行 tau_s | queue_n | q50_s | q90_s | Young–Daly τ_s | diff_s |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for prov, m in (tau.get("matrix") or {}).items():
+        q50 = m.get("queue_q50_s")
+        q90 = m.get("queue_q90_s")
+        diff = m.get("diff_s")
+        lines.append(f"| {prov} | {m.get('current_tau_s')} | {m.get('queue_n')} | "
+                     f"{'' if q50 is None else round(q50, 1)} | {'' if q90 is None else round(q90, 1)} | "
+                     f"{round(m.get('young_daly_tau_s', 0.0), 4)} | "
+                     f"{'' if diff is None else round(diff, 4)} |")
+    v3 = result.get("params_v3", {})
+    lines += [
+        "",
+        "## params_v3 适配器（影子产物）",
+        "",
+        f"- schema={v3.get('schema')} version={v3.get('version')} shadow_only={v3.get('shadow_only')}",
+        f"- dispatch={v3.get('dispatch')}",
+        f"- newsvendor={v3.get('newsvendor')}",
+        f"- providers={sorted((v3.get('providers') or {}).keys())}",
+        "",
+        "只出报告与影子产物，不改生产派发/供给参数；影子 ≥24h 后 canary 单账号，",
+        "指标仍是会话有效运行。",
+        "",
+    ]
     return "\n".join(lines) + "\n"
 
 
