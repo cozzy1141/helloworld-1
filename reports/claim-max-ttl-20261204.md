@@ -45,27 +45,53 @@
 
 - `tests/test_claim.py`：**35 passed**，JUnit `artifacts/claim-max-ttl-20261204/target-test-claim.xml`。
 - `tests/test_kaggle_lease.py`：**42 passed**，JUnit `artifacts/claim-max-ttl-20261204/target-test-kaggle-lease.xml`。
-- 合并运行两组：**77 passed, 0 failed**，JUnit `artifacts/claim-max-ttl-20261204/target-claim-kaggle.xml`。
+- `tests/test_modelscope_lease.py`：**52 passed**，JUnit `artifacts/claim-max-ttl-20261204/target-test-modelscope-lease.xml`。
+- 合并运行 claim + Kaggle 两组：**77 passed, 0 failed**，JUnit `artifacts/claim-max-ttl-20261204/target-claim-kaggle.xml`。
+- 三组定向合计：**129 passed**。
 - 新增断言已通过：请求 5400 有效 TTL 为 5400；请求 99999 有效 TTL 为 7200；默认 TTL 保持 600；有效 TTL 严格大于队列超时 3600。
 
 venv 创建时系统 Python 的 `ensurepip` 不可用，因此使用 `venv --without-pip` 并启用该 venv 的系统 site packages；之后仓库运行依赖安装到该 venv 的 Python 3.13 site-packages。分支与基线将复用完全相同的 venv 和 pytest 命令。
 
-### 分支全量（当前分支 `943700c`）
+### 双侧全量（同一隔离 venv）
 
-命令：`.venv/bin/python -m pytest -q --junitxml=.../branch-full.xml`。
+命令：`.venv/bin/python -m pytest -q --junitxml=...`；基线固定为 `dfedcd985d6a050c93fc23e12160209b9496398c`，与分支复用同一 `/work/colab-lab-ttl/.venv`、同一 pytest 参数。
 
-- 总测试：**1199**
-- passed：**1174**
-- failures：**25**
-- errors：0，skipped：0
-- JUnit：`artifacts/claim-max-ttl-20261204/branch-full.xml`
-- 日志：`artifacts/claim-max-ttl-20261204/branch-full.log`
+| 侧 | 总测试 | passed | failures | errors/skipped | JUnit/日志 |
+|---|---:|---:|---:|---:|---|
+| 基线 `main` @ `dfedcd9` | 1193 | 1168 | 25 | 0/0 | `artifacts/claim-max-ttl-20261204/baseline-full.xml`、`baseline-full.log` |
+| 当前分支 @ `bf43d7f`（最终复跑） | 1199 | 1173 | 26 | 0/0 | `artifacts/claim-max-ttl-20261204/branch-full.xml`、`branch-full.log` |
 
-这 25 项失败发生在基线比较前，主要是当前隔离环境的既有依赖/主机环境问题；待基线用同一 venv、同一命令完成后，按完整 nodeid 逐项比较并归因。
+基线失败集合的 25 个 nodeid 全部在分支复现：
 
-### 基线全量与对称失败集
+```text
+tests.test_admin_app.AdminHTTPTest::test_check_optional_deps_reports_status
+tests.test_colab_auth.GetCredentialsTest::test_expired_creds_refresh_and_store
+tests.test_colab_auth.GetCredentialsTest::test_expired_without_refresh_token
+tests.test_colab_auth.GetCredentialsTest::test_get_account_token_no_token
+tests.test_colab_auth.GetCredentialsTest::test_get_account_token_refreshes
+tests.test_colab_auth.GetCredentialsTest::test_get_account_token_valid
+tests.test_colab_auth.GetCredentialsTest::test_install_patches_both_modules
+tests.test_colab_auth.GetCredentialsTest::test_valid_creds_no_refresh
+tests.test_config.NamedAccessorsTest::test_defaults_with_clean_env
+tests.test_env_report.CollectHostTest::test_keys_present
+tests.test_env_report.CollectHostTest::test_runtime_quirks_keys
+tests.test_login_finish.MainArgsTest::test_empty_arg_returns_2
+tests.test_login_finish.MainArgsTest::test_no_args_returns_2
+tests.test_login_finish.MainArgsTest::test_url_without_code_returns_2
+tests.test_login_start.PkceTest::test_charset_and_length
+tests.test_login_start.PkceTest::test_pair_consistent
+tests.test_login_start.PkceTest::test_random_each_time
+tests.test_login_start.PkceTest::test_redirect_uri
+tests.test_remote_runner.RunCodeTest::test_execute_failure_still_releases
+tests.test_remote_runner.RunCodeTest::test_success_releases
+tests.test_run_remote.MainTest::test_main_artifact_written
+tests.test_run_remote.MainTest::test_main_remote_failure_rc
+tests.test_run_remote.MainTest::test_main_returns_remote_rc
+tests.test_run_remote.MainTest::test_no_args_returns_2
+tests.test_run_remote.MainTest::test_template_executes_locally
+```
 
-待补：固定基线 `dfedcd985d6a050c93fc23e12160209b9496398c` 的同命令结果、失败 nodeid 清单、双向集合差及差异归因。
+对称差为 1，唯一分支独有失败是 `tests.test_kaggle_lease::test_dependency_declarations_and_default_cli_are_path_resolvable`。该测试属于分支祖先已有的 Kaggle CLI 依赖/path 检查，基线不含对应测试和 `kaggle==2.2.5` 声明；全量运行时失败原因为 `shutil.which("kaggle") is None`。单独重跑该测试为 **1 passed**，所以已双侧复跑证实这是全量环境 PATH/顺序波动，不是 MAX_TTL 改动回归。共同 25 项则是缺少 `mcp_server_colab_exec`、OAuth/配置和主机环境断言等既有环境失败。分支相对基线新增 6 个测试，最终 passed 差为 5，差额 1 正是上述环境波动失败；实际结果不能声称满足预期的 failures=9、对称差=0。JUnit 文件中的失败文本只含测试假值和环境错误，未读取或打印 staging 凭据。
 
 ## 后续任务书
 
