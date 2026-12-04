@@ -77,3 +77,42 @@ def test_v2_marker_passthrough_and_bad_rows_dropped(tmp_path):
     marker = sn.load_marker(_write_json(tmp_path / "m.json", doc))
     assert set(marker["leases"]) == {"a"}
     assert marker["leases"]["a"]["slot"] == 2
+
+
+# --- Kaggle 槽 2 默认哨兵 ------------------------------------------------------
+
+
+def test_sentinel_slot_defaults_to_2_when_max_concurrent_ge_3():
+    assert sn.sentinel_slot(1) is None
+    assert sn.sentinel_slot(2) is None
+    assert sn.sentinel_slot(3) == 2
+    assert sn.sentinel_slot(5) == 2
+    assert sn.sentinel_slot(5, enabled=False) is None
+    assert sn.sentinel_slot(5, configured_slot=0) == 0
+
+
+def test_generation_mode_rotates_busy_idle():
+    assert [sn.generation_mode(g) for g in range(6)] == [
+        "busy", "idle", "busy", "idle", "busy", "idle",
+    ]
+    assert sn.generation_mode(1, busy_on_even=False) == "busy"
+    assert sn.kaggle_sentinel_mode({"generation": 3}) == "idle"
+    assert sn.kaggle_sentinel_mode({"generation": 4}) == "busy"
+
+
+def test_kaggle_sentinel_policy_expires_start_plus_13h_no_drain():
+    rec = {"id": "k1", "provider": "kaggle", "sentinel": True, "started": T0}
+    out = sn.apply_policy(rec, now=T0)
+    assert out["expires_at"] == int(T0 + 13 * 3600)
+    assert out["drain_at"] == out["expires_at"]  # 无独立 drain 窗口
+    assert out["skip_drain"] is True
+    assert out["skip_successor_preopen"] is True
+    assert out["sentinel"] is True
+
+
+def test_non_kaggle_policy_keeps_existing_expiry():
+    rec = {"id": "m1", "provider": "modelscope", "sentinel": True,
+           "started": T0, "expires_at": int(T0 + 3600)}
+    out = sn.apply_policy(rec, now=T0)
+    assert out["expires_at"] == int(T0 + 3600)
+    assert out["skip_drain"] is True  # 记录模式同样不排空
