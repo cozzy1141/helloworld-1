@@ -111,3 +111,40 @@ test("纯 URL 登记不触发 MCP_AUTH_REQUIRED（S5=A fail-open 不变）", asy
   assert.equal(response.status, 200);
   assert.notEqual(response.headers.get("x-oa-mcp-auth"), "denied");
 });
+
+// ---------- 拒绝面：未登记 id ----------
+
+test("未登记 id 返回 403 MCP_SERVER_NOT_ALLOWED 且携带 serverCount", async () => {
+  const handler = makeHandler({}, {});
+  const response = await handler(
+    new Request("https://w.example/api/mcp/not-registered", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }),
+    ENV,
+    {},
+  );
+  assert.equal(response.status, 403);
+  const body = (await response.json()) as { code: string; serverCount: number };
+  assert.equal(body.code, "MCP_SERVER_NOT_ALLOWED");
+  assert.equal(body.serverCount, 2);
+});
+
+// ---------- 诊断面：_servers ----------
+
+test("GET /api/mcp/_servers 同源返回 serverCount 与已登记 ids", async () => {
+  const handler = makeHandler({}, {});
+  const response = await handler(
+    new Request("https://w.example/api/mcp/_servers", {
+      method: "GET",
+      headers: { origin: "https://w.example" },
+    }),
+    ENV,
+    {},
+  );
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as { serverCount: number; servers: string[] };
+  assert.equal(body.serverCount, 2);
+  assert.deepEqual([...body.servers].sort(), ["context7", "deepwiki"]);
+});
