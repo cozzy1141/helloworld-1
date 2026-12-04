@@ -181,3 +181,56 @@ def set_marker_lease(
         rows.pop(str(lease_id), None)
     save_marker(doc, path)
     return doc
+
+
+# —— 池状态读取（兼容内部 state 字典形态与 published 列表形态）——
+
+
+def _read_json(path: str | Path, default: Any) -> Any:
+    try:
+        return json.loads(Path(path).expanduser().read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def _atomic_write(path: str | Path, doc: Any) -> None:
+    p = Path(path).expanduser()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1))
+    os.replace(tmp, p)
+
+
+def load_pool_leases(path: str | Path) -> dict[str, dict[str, Any]]:
+    """读池状态文件为 {lease_id: rec}；leases 为 dict 或 list 都认。"""
+    doc = _read_json(path, {})
+    if not isinstance(doc, dict):
+        return {}
+    leases = doc.get("leases")
+    rows: dict[str, dict[str, Any]] = {}
+    if isinstance(leases, dict):
+        for k, v in leases.items():
+            if isinstance(v, dict) and str(k):
+                rows[str(k)] = dict(v)
+    elif isinstance(leases, list):
+        for v in leases:
+            if isinstance(v, dict) and str(v.get("id") or ""):
+                rows[str(v["id"])] = dict(v)
+    return rows
+
+
+def save_pool_leases(path: str | Path, rows: dict[str, dict[str, Any]], now: float) -> None:
+    _atomic_write(path, {"version": 1, "updated": int(now), "leases": rows})
+
+
+def load_budget(path: str | Path) -> dict[str, Any]:
+    doc = _read_json(path, {})
+    if not isinstance(doc, dict):
+        return {"day": "", "accounts": {}}
+    accounts = doc.get("accounts")
+    return {
+        "day": str(doc.get("day") or ""),
+        "accounts": {str(k): int(_number(v)) for k, v in accounts.items()}
+        if isinstance(accounts, dict)
+        else {},
+    }
