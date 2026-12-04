@@ -213,7 +213,127 @@ cd repo && git sparse-checkout init --cone \
 
 ## 2. one-agent 已实现面
 
-(段 2 待填)
+### 2.0 取证对象与依赖口径（关键前提）
+
+**one-agent 用的是哪些 Pi 包？**（`package.json:19-21`，`package-lock.json:15` 同步）
+
+```
+@earendil-works/pi-agent-core   1.6.1   ← agentLoop / Agent / 工具执行 / abort
+@earendil-works/pi-ai           1.6.1   ← provider / retry+overflow 分类器 / Usage / compat
+@earendil-works/pi-codemode     1.6.1   ← QuickJS 受限 JS
+```
+
+**没有** `@earendil-works/pi-coding-agent`（CLI 主机）。这一条决定了整份审计的分流口径：
+
+> 凡属 `pi-coding-agent` 的**终端/TUI 专属**变更（OSC 7577 终端恢复、`--agent-dir`、`/tree`、`/model`、`/login`、`/export` HTML、keybinding、`getShellConfig()`、Windows 控制台、`--session-dir` 旗标、`/scrape`…）对 one-agent **不适用**（浏览器 SPA + Cloudflare Worker，没有终端）。
+> 只有落到 **pi-ai / pi-agent-core / pi-codemode** 的变更，或 one-agent **自己重实现了同等行为**的变更，才是真实缺口。
+
+**版本继承关系**：1.6.0 与 1.6.1 的修复（含 #9986 Esc 配对、#12088 `128+signal`、#12154 栈溢出、#12205 字符串 id）**已在 pinned 1.6.1 里的 pi-agent-core/pi-ai 中**，属“继承已修”；1.7.0 与 1.8.0 的变更**全部不在 1.6.1 里**，属“尚未进入”。这是本报告分级的主轴。
+
+### 2.1 能力域 A — MCP 协议层（**真实功能**，非排除项）
+
+| 已实现 | 证据（file:line） |
+|---|---|
+| 浏览器侧 Streamable HTTP JSON-RPC 客户端，全程经 Worker 网关（`/api/mcp/<serverId>`），浏览器不知道上游 URL | `src/mcp/client.ts:1-20`；`worker/src/mcp.ts:1-30` |
+| `initialize` + `notifications/initialized` 握手，捕获 `Mcp-Session-Id`，协商 `protocolVersion` | `src/mcp/client.ts:256-285`（`initialize()`） |
+| 默认协议版本 **`2025-06-18`**，可被构造参数覆盖 | `src/mcp/client.ts:159`（`DEFAULT_PROTOCOL`）；`:81-82` |
+| `tools/list` 跟随 `nextCursor`（有界，`MAX_LIST_PAGES`） | `src/mcp/client.ts:288-303` |
+| `tools/call`；JSON 或 SSE（`text/event-stream`）两种响应均接受 | `src/mcp/client.ts:420-431` |
+| 握手后回写 `Mcp-Session-Id` 与 `mcp-protocol-version` 头 | `src/mcp/client.ts:323`、`:371` |
+| Worker 网关：allowlist（数据非代码）、SSRF 拦截（RFC1918/loopback/link-local/metadata）、按会话限流、D1 best-effort 日志、重定向不跟随 | `worker/src/mcp.ts:1-25`；`worker/src/allowlist.ts:1-20` |
+| 凭据注入门禁（S5=A）：带上游 `headers` 的条目需网关 token，否则 `401 MCP_AUTH_REQUIRED` 且零上游字节；其余 fail-open | `worker/src/mcp.ts:25-30` |
+| 跨域策略：无同源/白名单不输出 `access-control-allow-origin`，异源在配置加载前 `403 CROSS_ORIGIN_DENIED` | `worker/src/mcp.ts:31-39` |
+| 客户端注册表：`McpToolRegistry`、只读硬门禁（写工具默认不进模型工具面）、UI 写工具需人工批准 | `src/app/mcp-registry.ts:1-25`、`:440-524` |
+| MCP 面板 UI（工具列表/失败状态/服务器配置） | `src/ui/McpToolsPanel.tsx`、`src/ui/McpServerConfig.tsx`；挂载于 `src/app/wave3-app.tsx:1463` |
+| 真实 MCP 服务器集成测试夹具（官方 SDK 起服务端） | `tests/fixtures/i4-mcp-server/server.mjs:16-18`；`tests/api-collection/s5-verify-mcp-driver.mjs:20-21` |
+
+**结论**：MCP 注册表/网关/面板是**完整落地的真实功能**（与用户裁定一致）。缺口不在“有没有”，而在**协议修订版与传输健壮性**（见 §3 P0）。
+
+### 2.2 能力域 B — 会话与目录
+
+| 已实现 | 证据 |
+|---|---|
+| JSONL 会话树：append-only 条目、`parentId` 链、可移动 `leafId`、树导航（revert）、fork 生成 `BranchSummaryEntry` | `src/session/manager.ts:1-25` |
+| `SessionManager.inMemory()` 供测试/UI 使用 | `src/session/manager.ts`（同名导出） |
+| 浏览器侧会话持久化：localStorage 每会话一份 JSONL 快照，无密钥材料；SSR/禁存储降级为内存 | `src/app/sessionStore.ts:1-12` |
+| 分支遍历**用迭代 while 循环**（非递归），并以 `seen` 集防环 | `src/compaction/entries.ts:255-267` |
+
+**差异**：无 `SessionManager.open(path)` / `getCustomSessionDir()` / `usesDefaultSessionDir()` 的磁盘目录语义——one-agent 的会话存储是 localStorage + IDB，不是文件系统目录。1.8-B2/1.8-A1 的**目录语义**在浏览器语境下不存在，但其**可观测结果**（新建/派生会话不串目录）在 one-agent 已由“单会话单 key”天然满足。
+
+### 2.3 能力域 C — 用量与成本
+
+| 已实现 | 证据 |
+|---|---|
+| 双账本：turn ledger（每次 provider 尝试一条 `turn:<id>:attempt:<n>`）与 condenser ledger（压缩/摘要按 `usage_id` 独立） | `src/providers/metering.ts:1-18` |
+| provider 上报的**已计费成本**（`cost.totalFromProvider === true`）覆盖目录估算价 | `src/providers/metering.ts:11-18` |
+| Usage 契约：`EMPTY_USAGE` / `addUsage` / `totalFromProvider` | `src/contracts/usage.ts` |
+
+**差异**：无 `pi.appendUsage()` 等价物（one-agent 不宿主 Pi 扩展），因此**子代理用量**是否折入成本页需要单独核实（见 §3 P1）。
+
+### 2.4 能力域 D — 提示词/上下文通知
+
+**未实现**：`src` 全树无 `notices.cacheMisses` / `notices.cacheWarming` / `notices.compactionCosts` / `notices.reasoningDrops` / `showCacheMissNotices`（grep 零命中）。one-agent 的压缩成本/缓存可视化走自己的 UI 层，而非 Pi 的 transcript notice 设置体系。
+
+### 2.5 能力域 E — 重试与失败分类
+
+| 已实现 | 证据 |
+|---|---|
+| 分类委派给 pi-ai 1.6.1 的官方分类器：`isRetryableAssistantError`（传输/5xx/429 措辞）、`isContextOverflow`（上下文溢出） | `src/providers/fallback.ts:1-25`（import 行 `:22-24`） |
+| 失败类：`none \| overflow \| retryable \| fatal \| aborted`；**overflow 不重试**，交给压缩（避免静默换模型改预算） | `src/providers/fallback.ts:26-42` |
+| 有序 provider/model fallback，流式事件先缓冲后回放，保证失败尝试的事件不会漏进 agent loop | `src/providers/fallback.ts:14-20` |
+| Pi 1.6.1 已把 520/524/525、gateway “temporarily unavailable”、限速措辞视为可重试；配额/计费耗尽视为致命 | `src/providers/fallback.ts:8-13`（注释即口径） |
+
+**差异**：分类器本体在 pi-ai 1.6.1，因此 1.8-F6 新增的可重试项（Google `MALFORMED_RESPONSE`、`upstream_error: upstream SSE stream failed`、Node socket 码 `read ECONNRESET`/`write EPIPE`/`connect ETIMEDOUT`、Bedrock `Too many tokens`）与 1.8“OpenCode Go 请求体超限应触发压缩而非重试”均不在其中（见 §3 P1）。
+
+### 2.6 能力域 F — 压缩与上下文重建
+
+| 已实现 | 证据 |
+|---|---|
+| 确定性观测掩码（零 LLM 调用，保留 tool-call/tool-result 配对），作为第一层 | `src/compaction/mask.ts:1-15` |
+| LLM 摘要压缩（独立开关） | `src/compaction/summarize.ts`（761 行） |
+| 触发条件严格对齐 Pi：`contextTokens > contextWindow - reserveTokens`；估算升级为 js-tiktoken `o200k_base` 并与上次 provider 真实 usage 对账 | `src/compaction/shouldCompact.ts:1-16` |
+| 摘要替换 `firstKeptEntryId` 之前的历史，保留尾部逐字回放；找不到锚点时回退到上一次压缩之后 | `src/compaction/entries.ts:381-430` |
+| 分支/转录重建全部**迭代**实现（无递归） | `src/compaction/entries.ts:255-267`、`:395-425` |
+
+**结论**：1.6.1-F1 / 1.8-F7 的“约 12 万条目 `Maximum call stack size exceeded`”在 one-agent 的实现路径上**结构性不存在**（迭代遍历 + Map 索引），属“已由设计规避”。
+
+### 2.7 能力域 G — 工具与执行
+
+| 已实现 | 证据 |
+|---|---|
+| 工具→执行后端显式全路由：`shell/bash/node/npm`→WebContainer，`python/py`→Pyodide，`codemode/quickjs`→QuickJS；未知工具/语言返回结构化 `isError` 而非静默成功 | `src/agent/toolRouter.ts:1-20`、`:50-75` |
+| 执行结果带 `truncated: { stdout, stderr, stdoutDroppedBytes, stderrDroppedBytes }`（尾部保留 `keepTailUtf8`） | `src/execution/backends.ts:149-166` |
+| 超时/取消时 `exitCode: null`（信号语义） | `src/execution/backends.ts:149` |
+| 工具失败回灌 `isError` | `src/agent/toolLoop.ts:178-184`、`:347` |
+| lint/test 修复闭环（预算内、maxRounds 上限、可分轮恢复） | `src/agent/loop.ts:1-25` |
+| 任务族工具（`list_tasks` 等）+ 任务树 UI | `src/tools/taskTools.ts`；`src/agent/task.ts:1-20` |
+| 文件工具（read/write/edit/list/grep/find）**不在 `src/`**，属已部署 bundle 谱系（见 `DESIGN_SUBAGENT.md:8-12` 对 bundle 内 `read/list/grep/find/extract` 的逐行取证） | `DESIGN_SUBAGENT.md:8-12` |
+
+**差异**：无 `full_output_error` 原因字段（1.6.1-A2/1.8-F8）；信号退出码用 `null` 而非 `128+signal`（1.8-F10）。
+
+### 2.8 能力域 H — Skill 加载
+
+| 已实现 | 证据 |
+|---|---|
+| **渐进披露**：工具列表只带 frontmatter 的短描述，完整 `SKILL.md` 正文仅在工具被调用时披露 | `src/skills/loader.ts:1-14` |
+| 无 YAML 依赖的自带 frontmatter 解析器；adapter 无关（Node fs / 浏览器 VFS 同源） | `src/skills/loader.ts:1-20` |
+
+**结论**：1.8-F5“每个活跃会话常驻整份 SKILL.md”**已由设计规避**（按需披露，不常驻）。
+
+### 2.9 能力域 I — 图像生成 / classify
+
+**未实现**：`src` 全树无 `models.classify`、`generateImages`、`/images`、决策模型、`responseId` 的任何消费（grep 命中的 `classify` 均为 MCP 错误分类 `classifyMcpError` 或失败分类 `classifyAssistantFailure`，与本域无关）。
+
+### 2.10 能力域 J — 终端恢复 / 遥测 / 补丁类
+
+| 项 | 结论 | 证据 |
+|---|---|---|
+| OSC 7577 终端恢复（1.7-N1/A1/A3/A4） | **不适用**：无终端 | 浏览器 SPA + Worker |
+| 安装遥测移除（1.7-B1） | **不适用**：one-agent 无 `/api/report-install`、无 `PI_TELEMETRY`（grep 零命中） | `src`、`worker` grep |
+| `getShellConfig()` / `SHELL_COMMAND_ENV_VAR`（1.8-B1） | **不适用**：不 spawn shell 的扩展宿主 | — |
+| `cross-spawn` / `minimatch` CVE（1.8-C2/C3） | **部分适用**：lock 里 `cross-spawn@7.0.6`（由 `@modelcontextprotocol/sdk` 拉入，仅测试夹具用）、`undici@7.30.1`（由 `miniflare` 拉入，仅本地 dev） | `package-lock.json` 实测 |
+| 全局搜索（用户裁定真实功能） | **已实现且为真实检索**：仅搜真实存在的会话标题 + JSONL 消息正文 + 活跃会话转录；空查询不返回“全部”，无匹配不回退演示行 | `src/app/globalSearch.ts:1-25`；`tests/global_search.test.ts` |
+| 扩展组件 `render()` readonly（1.6.0-B1） | **不适用**：one-agent 不宿主 Pi TUI 扩展 | — |
 
 ## 3. 缺口清单 (P0/P1/P2)
 
