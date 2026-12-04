@@ -474,3 +474,26 @@ def run_recalibration(
         "tau_matrix": tau,
         "params_v3": v3,
     }
+
+
+# —— Block5c 骨架：报告渲染 + CLI 入口（只出报告文件，不改生产） ——
+
+
+def render_json(result: dict[str, Any]) -> str:
+    """再标定结果渲染为 JSON 字符串（报告的机读伴档）。"""
+    return json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
+
+
+def render_markdown(result: dict[str, Any]) -> str:
+    """再标定结果渲染为 Markdown 报告（影子结论，shadow_only）。"""
+    lines = ["# SNT-4 再标定报告（影子，shadow_only）", ""]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：读三路输入路径，跑 run_recalibration，写 Markdown+JSON 报告。"""
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
