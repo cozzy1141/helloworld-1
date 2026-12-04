@@ -313,3 +313,46 @@ def fit_provider(
         "n": len(obs),
         "deaths": deaths,
     }
+
+
+def _eb_frailty(
+    obs: Sequence[Obs],
+    fit: dict[str, Any],
+    betas_raw: Sequence[float],
+    *,
+    theta_var: float = 1.0,
+) -> dict[str, float]:
+    """经验 Bayes gamma frailty：后验 Gamma(1/θ + d_a, 1/θ + E_a) 的均值。
+
+    小样本账号因先验项 1/θ 被向 provider 均值（frailty=1）收缩。
+    """
+    H = [sum(math.exp(v) for v in row) for row in fit["log_h"]]
+    means, scales = fit["means"], fit["scales"]
+    deaths: dict[str, float] = {}
+    exposure: dict[str, float] = {}
+    for o in obs:
+        xs = [(o.x[j] - means[j]) / scales[j] for j in range(3)]
+        eta = sum(b * x for b, x in zip(betas_raw, xs))
+        lam = math.exp(eta)
+        t = o.R if o.event else o.R
+        B = sum(H[s] * _seg_span(s, t) for s in range(N_SEGMENTS))
+        exposure[o.account] = exposure.get(o.account, 0.0) + lam * B
+        if o.event:
+            deaths[o.account] = deaths.get(o.account, 0.0) + 1.0
+    inv_theta = 1.0 / max(theta_var, 1e-6)
+    return {
+        a: (inv_theta + deaths.get(a, 0.0)) / (inv_theta + exposure.get(a, 0.0))
+        for a in set(exposure) | set(deaths)
+    }
+
+
+def estimate_provider(obs: Sequence[Obs], *, eb_rounds: int = 3, theta_var: float = 1.0) -> dict[str, Any]:
+    """单 provider 估计：EB frailty 外循环 + 内层回溯梯度上升。"""
+    fit = fit_provider(obs, frailty={})
+    frailty: dict[str, float] = {}
+    for _ in range(max(eb_rounds, 1)):
+        frailty = _eb_frailty(obs, fit, fit["betas_std"], theta_var=theta_var)
+        fit = fit_provider(obs, frailty=frailty)
+    # β 换算到原始量纲
+    betas_raw = [fit["betas_std"][j] / fit["scales"][j] for j in range(3)]
+    return {**fit, "betas_raw": betas_raw, "frailty": frailty}
