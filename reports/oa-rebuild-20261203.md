@@ -209,6 +209,10 @@ OA-REBUILD-SEG1-DONE
 - 独占克隆：`/work/one-agent-rebuild-seg2-20260404`，`tree:0 + sparse`。
 - 本段约束：只推 `oa-rebuild-20261203-r3`；不写 `main`、不部署、不修改已提交 `public/`。
 - 浏览器证据目标：本地临时构建预览、默认入口/vault-env 双态、已删入口按全局搜索真实检索口径定性、MCP 注册表列举/调用/响应、console/network 零报错。
+- 环境恢复：staging `/work/credstage/.config/git/credentials` 存在，397B/0600；复制到 `~/.config/git/credentials` 和 `/work/credstage/.git-credentials`，未读取内容。
+- Gate0：显式远端 `HEAD` rc=0；`main=35b20c9`；恢复起点=`b962c92`；仓库 identity=`one-agent <one-agent@users.noreply.github.com>`。
+- 独占克隆：`/work/one-agent-rebuild-seg2-20260404`，`tree:0 + sparse`；本检查点只登记恢复，不改 `public/`。
+
 - 恢复 Gate0：凭据源存在 397B；显式远端 `HEAD` rc=0；`main=35b20c9`；恢复时分支头=`b9576bb`。
 - 迁移恢复遵守禁本地打包约束；继续复用段1已生成入口记录，不重新执行 Vite 构建。
 
