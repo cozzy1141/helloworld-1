@@ -27,8 +27,20 @@
 | test_shadow_adapter_has_required_sections | ParamsV3StructureTest | schema=params_v3/version=3/shadow_only；dispatch/newsvendor/providers/frailty/tau_matrix_s 键集；基线 16456.0 |
 
 > 报告正文此前「3 个定向手算测试」为旧数，现更正为 8 个（实测全绿）。
+## 双侧全量对账（第 3 步，实测）
 
-## 后续步骤
+- 环境：Python 3.13.18 / pytest 8.4.2，同一 `/usr/bin/python3`；分支 `/work/colab-lab-snt4`，main 基线 `1e662f9` 独立工作树 `/work/colab-lab-snt4-main`（`git worktree --detach`）。
+- 命令（两侧同）：`python3 -m pytest -q -rf --tb=line -p no:cacheprovider`。
 
-1. 分支与 `main` 同环境全量对账（对称差）。
-2. 补完方法/推导链、τ 矩阵、参数适配、标红口径、影子先行说明。
+| 侧 | 提交 | 结果 | 总测试 |
+|---|---|---|---|
+| 分支 | `feat/snt4-recalibration-20261204` @`3d86ff0` | 25 failed, 1182 passed（183.8s） | 1207 |
+| main 基线 | `1e662f9` | 25 failed, 1193 passed（182.5s） | 1218 |
+
+- **失败集对称差 = 空**：分支独有失败 0 项，main 独有失败 0 项；两侧 25F 逐项一致（已知基线 25F）。
+- 无单侧独有失败 → 无需隔离重跑判 flake。25F 在两侧均确定性复现：
+  - 21 项 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`（镜像缺可选依赖，属环境缺陷）。
+  - 4 项 `AssertionError`（宿主环境相关断言）：`test_admin_app::test_check_optional_deps_reports_status`、`test_config::test_defaults_with_clean_env`、`test_env_report::test_keys_present`、`test_env_report::test_runtime_quirks_keys`。
+- 分支多 8 项 `test_recalibrate.py`（全绿）；main 比分支多 11 项其他用例（分叉后 main 新增）。
+- 结论：**分支未引入回归**，25F 全为既有环境/宿主基线失败，与 SNT-4 改动无关。
+
