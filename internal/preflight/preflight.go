@@ -42,6 +42,10 @@ type Options struct {
 	Agent string
 	// EstMB 是远端进程的预估常驻内存；0 表示不做内存准入。
 	EstMB int64
+	// Lane 是派发侧声明的 lane 类（audit/build-go/test-go/build-node/pytest/
+	// crawl/merge，来自 BRIDGE_LANE）；准入用画像 p90，声明只选 lane 类、
+	// 与 EstMB 取大防低估；未声明走 agent 类默认画像（MEM-1）。
+	Lane string
 	// RemoteOnly 排除本机后端（acp-remote / sync 必须远端）。
 	RemoteOnly bool
 	// AdapterPath 是远端 adapter 路径；非空时走 router 的 allowed-roots 检查。
@@ -681,11 +685,20 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 	}
 	// ROOTFIX-L3FIX5：用原子 claim（读在途 + 打分 + 记预留同一把文件锁）——
 	// 非原子的读-评-写会让一批同时到达的派发各自看到 0 在途，全落同一台。
+	// MEM-1：est 取画像 p90 与 Options.EstMB 的较大值（声明只选 lane 类防低估，
+	// 未声明走 agent 类默认画像），投影准入门与 MB 预留都用它。
+	estMB := opts.EstMB
+	if mgr != nil {
+		estMB = mgr.Policy.ProfileEstMB(opts.Agent, opts.Lane, opts.EstMB)
+	}
+	// PIN+MEM 并集：pinPtr/PinMode/PinAffinity（PIN 落点与代次语义不回退）
+	// 与 estMB 同时传入 ClaimPinMem，strict 过滤/prefer 亲和、投影门与
+	// MB 预留记账在同一把文件锁内一并生效。
 	var pinPtr *sched.PinLease
 	if opts.pinActive() {
 		pinPtr = &pin
 	}
-	adm, inflight := mgr.ColabAdmissionForPoolClaimPin(cands, now, opts.NeedSession, pinPtr, opts.PinMode, opts.pinAffinityOf())
+	adm, inflight := mgr.ColabAdmissionForPoolClaimPinMem(cands, now, opts.NeedSession, pinPtr, opts.PinMode, opts.pinAffinityOf(), estMB)
 	if !adm.Admitted {
 		// 拒绝不记账（ColabAdmissionForPoolClaim 返回值里的句柄必为空）。
 		if cache != nil {

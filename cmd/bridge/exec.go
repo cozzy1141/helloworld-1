@@ -121,6 +121,7 @@ type execSession struct {
 	tlPath   string
 	traceID  string
 	estMB    int64
+	lane     string
 	policy   sched.Policy
 	mgr      *sched.Manager
 	opts     preflight.Options
@@ -151,13 +152,20 @@ func newExecSession(f execFlags) *execSession {
 	}
 	s.policy = loadExecPolicy()
 	s.estMB = f.estMB
+	// MEM-1 声明通道：BRIDGE_EST_MB 声明 est_mb（低于显式 -est-mb，高于策略默认）。
+	if s.estMB <= 0 {
+		if v, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("BRIDGE_EST_MB")), 10, 64); err == nil && v > 0 {
+			s.estMB = v
+		}
+	}
 	if s.estMB <= 0 && s.f.agent != "" {
 		s.estMB = s.policy.RemoteCost(s.f.agent)
 	}
+	s.lane = strings.TrimSpace(os.Getenv("BRIDGE_LANE"))
 	s.mgr = sched.NewManager(s.policy, sched.OpenStore(""))
 	s.opts = preflight.Options{
 		Want: s.f.backend, NeedSession: false, Agent: s.f.agent,
-		EstMB: s.estMB, RemoteOnly: s.f.remoteOnly,
+		EstMB: s.estMB, Lane: s.lane, RemoteOnly: s.f.remoteOnly,
 		Routing: &s.policy.Routing,
 	}
 	return s

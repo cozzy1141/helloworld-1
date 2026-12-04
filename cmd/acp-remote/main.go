@@ -1331,7 +1331,7 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 	cfgPath := fs.String("config", "", "backends.json 路径")
 	cwd := fs.String("cwd", "", "本地工作目录（会按 path_map 映射到远端）")
 	adapter := fs.String("adapter", "", "远端 adapter 可执行文件路径")
-	envKeys := fs.String("env", "ANTHROPIC_AUTH_TOKEN,ANTHROPIC_BASE_URL,ANTHROPIC_API_KEY,ANTHROPIC_MODEL,ANTHROPIC_DEFAULT_FABLE_MODEL,ANTHROPIC_DEFAULT_HAIKU_MODEL,ANTHROPIC_DEFAULT_OPUS_MODEL,ANTHROPIC_DEFAULT_SONNET_MODEL,ANTHROPIC_REASONING_MODEL,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,CLAUDE_CODE_ATTRIBUTION_HEADER,CLAUDE_CODE_EXECUTABLE,CLAUDE_CONFIG_DIR,NODE_OPTIONS,UV_THREADPOOL_SIZE,PI_ACPINATOR_PI_BIN,PI_ACPINATOR_APPROVAL,PI_ACP_APPROVAL_MODE", "逗号分隔的本地环境变量白名单")
+	envKeys := fs.String("env", "ANTHROPIC_AUTH_TOKEN,ANTHROPIC_BASE_URL,ANTHROPIC_API_KEY,ANTHROPIC_MODEL,ANTHROPIC_DEFAULT_FABLE_MODEL,ANTHROPIC_DEFAULT_HAIKU_MODEL,ANTHROPIC_DEFAULT_OPUS_MODEL,ANTHROPIC_DEFAULT_SONNET_MODEL,ANTHROPIC_REASONING_MODEL,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,CLAUDE_CODE_ATTRIBUTION_HEADER,CLAUDE_CODE_EXECUTABLE,CLAUDE_CONFIG_DIR,NODE_OPTIONS,UV_THREADPOOL_SIZE,PI_ACPINATOR_PI_BIN,PI_ACPINATOR_APPROVAL,PI_ACP_APPROVAL_MODE,BRIDGE_EST_MB,BRIDGE_LANE", "逗号分隔的本地环境变量白名单")
 	var sets multiFlag
 	fs.Var(&sets, "set", "额外下发 KEY=VALUE，可重复（覆盖 -env）")
 	verbose := fs.Bool("log", false, "把 session 生命周期日志写到 stderr")
@@ -1342,7 +1342,7 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 	syncMode := fs.String("sync", syncModePushIfManifestMismatch, "工作区同步：none|push|pull|both|push-if-manifest-mismatch（默认会话级按 manifest 判断）")
 	syncMaxMB := fs.Int64("sync-max-mb", 64, "push 前本地目录大小上限（MB，0=不限）")
 	syncIfMissing := fs.Bool("sync-if-missing", true, "远端 cwd 不存在时先把本地工作区推上去（新 runtime 自愈）")
-	estMB := fs.Int64("est-mb", 0, "远端进程预估常驻内存 MB（0=按 agent 策略值）")
+	estMB := fs.Int64("est-mb", 0, "远端进程预估常驻内存 MB（0=读 BRIDGE_EST_MB，再按 agent 策略值）")
 	traceFlag := fs.String("trace", "", "trace id（默认随机生成）")
 	tasksFlag := fs.String("tasks", tasklog.DefaultPath(), "任务历史 JSONL（off=关闭）")
 	envFile := fs.Bool("env-file", true, "敏感环境变量写入远端 0600 临时文件，不进 argv")
@@ -1460,6 +1460,7 @@ type acpConfig struct {
 	agent     string
 	policy    sched.Policy
 	estMB     int64
+	lane      string
 }
 
 // loadAcpConfig 加载路由并派生本地/远端工作目录、路径映射与 trace。
@@ -1512,9 +1513,17 @@ func loadAcpConfig(f *acpFlags) (*acpConfig, error) {
 	cfg.agent = agentFromAdapter(f.adapter)
 	cfg.policy = acpPolicy()
 	cfg.estMB = f.estMB
+	// MEM-1 声明通道：派发侧经 BRIDGE_EST_MB 声明 est_mb（优先级高于策略默认，
+	// 低于显式 -est-mb）；BRIDGE_LANE 声明 lane 类，准入用画像 p90。
+	if cfg.estMB <= 0 {
+		if v, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("BRIDGE_EST_MB")), 10, 64); err == nil && v > 0 {
+			cfg.estMB = v
+		}
+	}
 	if cfg.estMB <= 0 {
 		cfg.estMB = cfg.policy.RemoteCost(cfg.agent)
 	}
+	cfg.lane = strings.TrimSpace(os.Getenv("BRIDGE_LANE"))
 	return cfg, nil
 }
 
@@ -2197,7 +2206,7 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	}
 	ctx := context.Background()
 	mgr := sched.NewManager(cfg.policy, sched.OpenStore(""))
-	opts := preflight.Options{NeedSession: true, Agent: cfg.agent, EstMB: cfg.estMB, RemoteOnly: true,
+	opts := preflight.Options{NeedSession: true, Agent: cfg.agent, EstMB: cfg.estMB, Lane: cfg.lane, RemoteOnly: true,
 		Routing: &cfg.policy.Routing, AdapterPath: f.adapter,
 		ExecutorsDir: filepath.Join(filepath.Dir(f.cfgPath), "executors")}
 	// PIN-1：flag/env 填充 pin 字段（flag 优先于 env，见 resolvePinOptions）。
