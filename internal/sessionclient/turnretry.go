@@ -648,15 +648,18 @@ type TurnRetrier struct {
 	pendingMethod map[string]string // 请求 id 原始 JSON -> method（只记 session/prompt 与 session/new）
 	errText       strings.Builder   // 本 turn 累积的 agent 文本
 	// L4：end_turn 零产出判定的 turn 内状态，每个 turn 开头/注入重试时重置。
-	evidence    strings.Builder // 本 turn 命中的供应商瞬断证据片段（429/502/503/504/overloaded/重试标记）
-	sawToolCall bool            // 本 turn 是否出现过 tool_call（实质产出）
-	sawText     bool            // 本 turn 是否出现过实质 agent 文本（实质产出）
-	attempts    int             // 当前 prompt 已注入的重试次数
-	held        []byte          // 扣住的 rejected 响应（重试排期中）
-	heldID      string          // 扣住的响应的 id（原始 JSON）：注入 id 时放行要改回原 prompt id
-	retryCause  string          // 本次重试的原因
-	timer       *time.Timer
-	gen         int // 代际：每次放弃/新 prompt +1，过期定时器靠它认出自己已失效
+	evidence                 strings.Builder // 本 turn 命中的供应商瞬断证据片段（429/502/503/504/overloaded/重试标记）
+	sawToolCall              bool            // 本 turn 是否出现过 tool_call（实质产出）
+	sawText                  bool            // 本 turn 是否出现过实质 agent 文本（实质产出）
+	sawAgentText             bool
+	usageSession             string
+	contextUsed, contextSize int64
+	attempts                 int    // 当前 prompt 已注入的重试次数
+	held                     []byte // 扣住的 rejected 响应（重试排期中）
+	heldID                   string // 扣住的响应的 id（原始 JSON）：注入 id 时放行要改回原 prompt id
+	retryCause               string // 本次重试的原因
+	timer                    *time.Timer
+	gen                      int // 代际：每次放弃/新 prompt +1，过期定时器靠它认出自己已失效
 	// unknown 是已接受命令中断后的未闭合 tool_call 清单（A §3.6）：
 	// 注入“继续”prompt 时首段即 unknown 通知。由 acp-remote 在首个
 	// prompt 到达时从 ledger 读入；为空时注入文案与原来完全一致。
@@ -842,6 +845,7 @@ func (t *TurnRetrier) resetTurnStateLocked() {
 	t.evidence.Reset()
 	t.sawToolCall = false
 	t.sawText = false
+	t.sawAgentText = false
 }
 
 // observeTurnStateLocked 按行累计 L4 判定需要的 turn 状态：供应商瞬断
@@ -852,6 +856,25 @@ func (t *TurnRetrier) resetTurnStateLocked() {
 // L4 判定不会触发（与 TestTurnRetrierToolOutput504NotRetried 一致）。
 // 调用方持有 t.mu。
 func (t *TurnRetrier) observeTurnStateLocked(line []byte) {
+	if bytes.Contains(line, []byte(`"usage_update"`)) {
+		var msg struct {
+			Method string `json:"method"`
+			Params struct {
+				SessionID string `json:"sessionId"`
+				Update    struct {
+					Kind string `json:"sessionUpdate"`
+					Used int64  `json:"used"`
+					Size int64  `json:"size"`
+				} `json:"update"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(line, &msg) == nil && msg.Method == "session/update" &&
+			msg.Params.SessionID == t.sessionID && msg.Params.Update.Kind == "usage_update" &&
+			msg.Params.Update.Used >= 0 && msg.Params.Update.Size > 0 {
+			t.usageSession = msg.Params.SessionID
+			t.contextUsed, t.contextSize = msg.Params.Update.Used, msg.Params.Update.Size
+		}
+	}
 	if !t.sawToolCall && (bytes.Contains(line, []byte(`"tool_call"`)) || bytes.Contains(line, []byte(`"tool_call_update"`))) {
 		t.sawToolCall = true
 	}
@@ -946,7 +969,7 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 
 // ObserveServerLine 处理一行服务端回来的原始行。返回要写给 codeg 的字节：
 // nil 表示扣住（进入重试排期），其余原样或改 id 后放行。
-func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
+func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 	if t == nil {
 		return line
 	}
@@ -955,6 +978,7 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 	}
 	if text, ok := parseAgentMessageChunk(line); ok {
 		t.mu.Lock()
+		t.sawAgentText = t.sawAgentText || strings.TrimSpace(text) != ""
 		if t.errText.Len() < errTextCap {
 			if rem := errTextCap - t.errText.Len(); len(text) > rem {
 				text = text[:rem]
@@ -1027,14 +1051,30 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 		} else {
 			dec = turnRetryDecision{rule: "not-failed"}
 		}
+	} else if stopReason == "empty" {
+		dec = turnRetryDecision{rule: "empty-with-output"}
+		if !t.sawAgentText && !t.sawToolCall {
+			dec = turnRetryDecision{retry: true, rule: "empty-turn", cause: "empty turn"}
+			// floor(size * 0.9) without multiplying the full int64 size.
+			threshold := t.contextSize/10*9 + t.contextSize%10*9/10
+			if t.sessionID != "" && t.usageSession == t.sessionID && t.contextUsed > threshold {
+				dec = turnRetryDecision{rule: "veto:context-usage>90%"}
+				text := fmt.Sprintf("上下文用量已超过 90%%（%d/%d），请先压缩上下文或新建会话后继续。", t.contextUsed, t.contextSize)
+				defer func() { out = append(AgentMessageChunk(t.sessionID, text), out...) }()
+			}
+		}
 	} else {
 		dec = decideTurnRetry(stopReason, combined)
+	}
+	limit := t.cfg.Attempts
+	if stopReason == "empty" {
+		limit = min(limit, 2)
 	}
 	traceSuffix := ""
 	if t.traceID != "" {
 		traceSuffix = " trace=" + t.traceID
 	}
-	if dec.retry && t.attempts < t.cfg.Attempts {
+	if dec.retry && t.attempts < limit {
 		if t.sessionID == "" {
 			// 没有 sessionId 拼不出“继续”prompt：不扣，直接放行。
 			t.logf("TURN-RETRY-SKIP stopReason=%s cause=%s rule=%s%s（无 sessionId）", stopReason, dec.cause, dec.rule, traceSuffix)
@@ -1059,14 +1099,14 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 		gen := t.gen
 		t.timer = time.AfterFunc(delay, func() { t.fireRetry(gen) })
 		t.logf("TURN-RETRY-SCHEDULED attempt=%d/%d delay=%s stopReason=%s cause=%s rule=%s form=%s session=%s%s",
-			t.attempts, t.cfg.Attempts, delay, stopReason, dec.cause, rule, form, t.sessionID, traceSuffix)
+			t.attempts, limit, delay, stopReason, dec.cause, rule, form, t.sessionID, traceSuffix)
 		if t.onRetryScheduled != nil {
 			// 落盘先于注入（A §3.4）：崩溃后恢复能查到这次排期。
 			t.onRetryScheduled(t.attempts, dec.cause)
 		}
 		return nil
 	}
-	if dec.retry && t.attempts >= t.cfg.Attempts {
+	if dec.retry && t.attempts >= limit {
 		// 预算用尽：原 rejected 放行（重试 turn 的放行要改回原 id）。
 		if injected {
 			rewritten := rewriteResponseID(line, resp.id, t.promptID)

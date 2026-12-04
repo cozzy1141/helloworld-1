@@ -1326,3 +1326,74 @@ func TestTurnRetrierResumeRequiresPrompt(t *testing.T) {
 	}
 	h.noInject(t, 50*time.Millisecond)
 }
+
+const emptyPromptResponse = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"empty\"}}\n"
+
+func TestTurnRetrierEmptyRetriesOnlyWithoutOutput(t *testing.T) {
+	for _, tc := range []struct{ name, output string }{
+		{"empty", ""},
+		{"text", string(chunkTextLine("working"))},
+		{"tool", `{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRetryHarness(t, 3)
+			h.tr.ObserveClientLine([]byte(promptReq))
+			if tc.output != "" {
+				h.tr.ObserveServerLine([]byte(tc.output))
+			}
+			got := h.tr.ObserveServerLine([]byte(emptyPromptResponse))
+			if tc.output == "" {
+				if got != nil || !h.hasLog("delay=") {
+					t.Fatalf("expected backoff and held response, got %s", got)
+				}
+				h.waitInject(t)
+			} else if string(got) != emptyPromptResponse || h.tr.Attempts() != 0 {
+				t.Fatalf("turn with output should pass through, got %s", got)
+			}
+		})
+	}
+}
+
+func TestTurnRetrierEmptyStopsAfterTwoRetries(t *testing.T) {
+	h := newRetryHarness(t, 5)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	response := []byte(emptyPromptResponse)
+	for attempt := 1; attempt <= 2; attempt++ {
+		if got := h.tr.ObserveServerLine(response); got != nil {
+			t.Fatalf("attempt %d forwarded early: %s", attempt, got)
+		}
+		req, ok := parseClientRequest([]byte(h.waitInject(t)))
+		if !ok {
+			t.Fatal("invalid retry prompt")
+		}
+		response = rewriteResponseID([]byte(emptyPromptResponse), "7", req.id)
+	}
+	got := h.tr.ObserveServerLine(response)
+	resp, ok := parseServerResponse(got)
+	if !ok || resp.id != "7" || resp.stopReason != "empty" || h.tr.Attempts() != 2 {
+		t.Fatalf("expected original prompt to complete after two retries, got %s", got)
+	}
+}
+
+func TestTurnRetrierEmptyHighContextUsageVeto(t *testing.T) {
+	for _, used := range []int{90, 91} {
+		t.Run(fmt.Sprint(used), func(t *testing.T) {
+			h := newRetryHarness(t, 3)
+			h.tr.ObserveServerLine(fmt.Appendf(nil, `{"method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"usage_update","used":%d,"size":100}}}`, used))
+			h.tr.ObserveClientLine([]byte(promptReq))
+			h.tr.ObserveServerLine(fmt.Appendf(nil, `{"method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"usage_update","used":%d,"size":100}}}`, used))
+			got := h.tr.ObserveServerLine([]byte(emptyPromptResponse))
+			if used == 90 {
+				if got != nil || h.tr.Attempts() != 1 {
+					t.Fatalf("90%% should allow the retry, got %s", got)
+				}
+				return
+			}
+			notice, response, _ := strings.Cut(string(got), "\n")
+			text, ok := parseAgentMessageChunk([]byte(notice))
+			if !ok || !strings.Contains(text, "压缩上下文或新建会话") || !strings.Contains(notice, `"sessionId":"sess-1"`) || response != emptyPromptResponse || h.tr.Attempts() != 0 {
+				t.Fatalf("expected visible context veto before prompt response, got %s", got)
+			}
+		})
+	}
+}
