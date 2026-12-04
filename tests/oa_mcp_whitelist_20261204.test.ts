@@ -148,3 +148,48 @@ test("GET /api/mcp/_servers 同源返回 serverCount 与已登记 ids", async ()
   assert.equal(body.serverCount, 2);
   assert.deepEqual([...body.servers].sort(), ["context7", "deepwiki"]);
 });
+
+// ---------- SSRF 面：护栏不动 ----------
+
+test("白名单混入私有地址仍 403 MCP_SSRF_BLOCKED（SSRF 护栏不受登记影响）", async () => {
+  const env = {
+    MCP_SERVERS: JSON.stringify({
+      ...REGISTERED,
+      evil: "https://169.254.169.254/latest/meta-data",
+    }),
+  };
+  const captured: { url?: string; body?: string } = {};
+  const response = await postRpc(
+    "evil",
+    { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    captured,
+    env,
+  );
+  assert.equal(response.status, 403);
+  assert.equal(((await response.json()) as { code: string }).code, "MCP_SSRF_BLOCKED");
+  assert.equal(captured.url, undefined); // 上游零字节
+});
+
+test("白名单混入非 https 目标返回 400 MCP_BAD_TARGET", async () => {
+  const env = { MCP_SERVERS: JSON.stringify({ plain: "http://mcp.example/mcp" }) };
+  const response = await postRpc(
+    "plain",
+    { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    {},
+    env,
+  );
+  assert.equal(response.status, 400);
+  assert.equal(((await response.json()) as { code: string }).code, "MCP_BAD_TARGET");
+});
+
+// ---------- 配置面：KV 覆盖 env ----------
+
+test("KV 键 MCP_SERVERS 优先于环境变量 MCP_SERVERS", async () => {
+  const kv = {
+    get: async (key: string) =>
+      key === "MCP_SERVERS" ? JSON.stringify({ deepwiki: "https://mcp.deepwiki.com/mcp" }) : null,
+  };
+  const loaded = await loadMcpServers({ kv, env: JSON.stringify(REGISTERED) });
+  assert.equal(loaded.origin, "kv");
+  assert.deepEqual(Object.keys(loaded.servers), ["deepwiki"]);
+});
