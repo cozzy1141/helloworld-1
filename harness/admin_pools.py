@@ -516,3 +516,51 @@ def validate_import_entry(provider: str, entry: Any) -> dict[str, str]:
         out["site"] = site
         out["owner"] = str(entry.get("owner") or slug).strip() or slug
     return out
+
+
+def default_probe(provider: str, entry: dict[str, Any], timeout_s: float = 8.0) -> tuple[bool, str]:
+    """默认探针：真 HTTP 验证凭据；测试用注入的假 probe 替换。只返回 ok/detail。"""
+    try:
+        if provider == "kaggle":
+            req = urllib.request.Request(
+                "https://www.kaggle.com/api/v1/kernels/list?pageSize=1",
+                headers={"Authorization": "Basic " + _basic(entry["username"], entry["token"])},
+            )
+        else:
+            base = _modelscope_api_base(entry.get("site") or "cn")
+            req = urllib.request.Request(
+                base.rstrip("/") + "/models?pageSize=1",
+                headers={"Authorization": "Bearer " + entry["token"]},
+            )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            resp.read(256)
+            return True, f"http_{resp.status}"
+    except Exception as exc:  # noqa: BLE001 — 探针失败原因脱敏后返回
+        return False, f"{type(exc).__name__}"
+
+
+def _basic(user: str, token: str) -> str:
+    import base64
+
+    return base64.b64encode(f"{user}:{token}".encode()).decode()
+
+
+def _modelscope_api_base(site: str) -> str:
+    return {
+        "cn": "https://modelscope.cn/openapi/v1",
+        "ai": "https://www.modelscope.ai/openapi/v1",
+    }.get(site, "https://modelscope.cn/openapi/v1")
+
+
+def write_token_file(path: str | Path, token: str) -> str:
+    """凭据只落 0600 文件；返回落盘路径。父目录一并 0700。"""
+    p = Path(path).expanduser()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(p.parent, 0o700)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(token + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(p, 0o600)
+    return str(p)
