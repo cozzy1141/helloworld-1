@@ -371,7 +371,93 @@ src/compaction/entries.ts:255     export function getBranchEntries(...)   // 迭
 
 ## 3. 缺口清单 (P0/P1/P2)
 
-(段 3 待填)
+分级口径：
+
+- **P0** = 使真实功能对**合规服务端/用户**产生静默失败或挂起，须先修；
+- **P1** = 上游 1.7/1.8 的新增能力或修复落在 one-agent **实际使用的路径**上，用户可感知；
+- **P2** = 语义/可见性/供应链卫生，或当前产品形态未启用。
+
+每条均标「上游来源」+「one-agent 证据」。
+
+### 3.1 P0
+
+#### P0-1 · MCP JSON-RPC 请求 ID 严格 `===` 匹配，字符串回显服务端不匹配
+
+- **上游来源**：1.6.1-F4 / 1.8-F1「MCP requests to servers that echo request IDs as strings timing out」（#12205、#12224）。
+- **证据**：`src/mcp/client.ts:215` `private nextId = 1`（发出的是 **number**）；`:350` `const id = this.nextId++;`；`:422` SSE 匹配用**严格相等** `message.id === requestId`，仅在 `messages.length === 1` 时回退 `messages[0]`。
+- **影响**：服务端按 JSON-RPC 规范允许的「字符串回显 id」返回、且该 SSE 响应含多条消息（如进度通知 + 结果）时，匹配失败 → 返回 `undefined` 或挂到超时，工具调用静默失败。这正是上游在 1.6.1 修掉的 bug，而 one-agent 的**自研客户端**仍带着它。
+- **建议**：匹配前归一化 `String(message.id) === String(requestId)`；保留单消息回退但只作最后手段。改动约 1 行。
+- **验证方式**：起一个 echo-string-id 且回 2 条 SSE 消息的 mock 服务器，断言 `callTool` 拿到结果而非 `undefined`。
+
+#### P0-2 · MCP 仅支持有状态 `initialize` + 2025-06-18，无 2026-07-28 无状态修订
+
+- **上游来源**：1.8-N1 / 1.8-A2「MCP 2026-07-28，无状态修订；拒绝 `initialize` 的服务端以 2026-07-28 通信；工具列表变化用 `subscriptions/listen` 跟踪」。
+- **证据**：`src/mcp/client.ts:159` `DEFAULT_PROTOCOL = "2025-06-18"`；`:256-285` `initialize()` 是硬前置；`:288` `listTools()` 首行 `await this.ensureInitialized()` → **无条件先握手**；全树 `2026-07-28` / `subscriptions/listen` / `server/discover` 均 **0 命中**（本轮实测）。
+- **影响**：**拒绝 `initialize` 的无状态 MCP 服务器完全无法接入**，MCP 注册表（用户裁定的真实功能）对新一代服务器失效。对仍支持 2025-06-18 的服务器无影响。
+- **升级触发条件**：白名单出现任一「仅支持 2026-07-28」的服务器时，立即升为阻断级。
+- **建议**：按上游策略——先 `initialize`，被拒则回退 `2026-07-28` + `server/discover`；配置支持 `protocol: "2026-07-28"`；用 `subscriptions/listen` 跟踪工具变更。可与 P0-1 同批实现。
+
+### 3.2 P1
+
+#### P1-1 · 重试/溢出分类法冻结在 pi-ai 1.6.1，缺 1.7/1.8 新增项
+
+- **上游来源**：1.8-F6（Google `MALFORMED_RESPONSE`；OpenCode Go 请求体超限应触发压缩而非重试；Bedrock `Too many tokens` 节流；`upstream_error: upstream SSE stream failed`；`Connection closed.`；Node socket 码 `read ECONNRESET` / `write EPIPE` / `connect ETIMEDOUT`）。
+- **证据**：`src/providers/fallback.ts:22-24` 直接 import pi-ai 的 `isRetryableAssistantError` / `isContextOverflow`；依赖锁定 `pi-ai@1.6.1`（`package.json:20`）。
+- **影响**：上述临时性失败在 one-agent 里会被判为 `fatal` 直接抛给用户；OpenCode Go 请求体超限会被重试而不是触发压缩，形成用户可见的报错循环。
+- **建议**：升级 `pi-ai` 至 1.8.0（注意 BREAKING：`openrouter-images`→`openrouter-chat-images`，对未接入出图的 one-agent 无影响）；或在 `fallback.ts` 补一层本地分类兜底。
+
+#### P1-2 · 子代理用量未折入成本/会话统计（`pi.appendUsage()` 等价能力缺失）
+
+- **上游来源**：1.8-N5「`pi.appendUsage()` 让扩展登记会话消息未承载的模型用量（如子代理的），footer 成本与会话统计计入」（#12654）。
+- **证据**：`src/providers/metering.ts:1-18` 只有 turn ledger 与 condenser ledger，**无子代理账本/聚合**；`src` 全树 `appendUsage` **0 命中**；子代理在已部署 bundle 谱系里以**独立内核 + 独立 messages** 运行（`DESIGN_SUBAGENT.md:8-12`：`__piSubRun`「在独立 Um 内核 + 独立 messages 里跑子任务」）。
+- **影响**：每次委派子代理的真实 token/成本**大概率不计入**用户看到的成本页（子代理上下文与主会话隔离）。
+- **不确定性（诚实标注）**：bundle 是否另有汇总路径未在 `src` 取证；需在 bundle 侧以一次带子代理的会话核对成本增量后再定级。若确认漏计则维持 P1，若已汇总则关闭。
+- **建议**：为子代理执行加 usage 回调，把其 `Usage` 以 `subagent:<id>` 键并入同一账本，主会话 footer 汇总时计入。
+
+#### P1-3 · 升级路径本身：1.6.1 → 1.8.0 的 pi-ai / pi-agent-core API 漂移未评估
+
+- **上游来源**：1.8-B1/B2/B3、1.6.0-B1（均为 BREAKING）。
+- **证据**：`package.json:19-21` 三点锁定 1.6.1；`src/agent/agent.ts:1-5` 明确「deliberately does NOT use `AgentHarness`（1.6.1 不存在）」——代码是按 1.6.1 的具体 API 面写的。
+- **影响**：直接升 1.8.0 时 `agent.ts` / `turn.ts` / `fallback.ts` 的 import 面与类型可能断裂；这是 P0-1/P0-2/P1-1 修复的**前置成本**。
+- **建议**：先在分支跑「仅升 pi-* 到 1.8.0」的 `npm run typecheck:app` + 现有 TS 测试，产出断裂清单，再决定逐项迁移或本地兜底。
+
+### 3.3 P2
+
+| ID | 缺口 | 上游来源 | one-agent 证据 | 影响 / 建议 |
+|---|---|---|---|---|
+| P2-1 | 工具输出截断无 `full_output_error` 原因字段 | 1.6.1-A2 / 1.8-F8 | `src/execution/backends.ts:155-160` 仅有 `stdout/stderr` 布尔与 `*DroppedBytes` | 浏览器后端不落临时文件，「无法保存全文的原因」语义不同；建议补 `truncated.reason`（`cap`/`backend`/`quota`），模型可据此判断 |
+| P2-2 | 被信号终止的命令退出码为 `null` 而非 `128+signal` | 1.8-F10 / 1.6.0-F3 | `src/execution/backends.ts:152` `exitCode: timedOut \|\| cancelled ? null : exitCode` | 模型无法区分 SIGTERM(143)/SIGKILL(137)/超时；建议超时→`124`、取消→`130`、信号→`128+n` |
+| P2-3 | `find` 路径模式是否已改为相对搜索目录 | 1.6.0-C1（#12066） | 文件工具不在 `src/`，在 bundle 谱系（`DESIGN_SUBAGENT.md:8-12` 列 `find`） | 需在 bundle 侧验证 `src/*.ts` 是否不再匹配 `pkg/src/a.ts`；未对齐则补回归用例 |
+| P2-4 | MCP 配置无 `$schema` 校验 | 1.8-N2（#12563） | one-agent 用 localStorage `McpServerConfigStore`（`src/mcp/serverConfig.ts`），非 `mcp.json` 文件 | 配置 UI 易写错协议字段；建议在 `McpServerConfig.tsx` 加字段级校验（等价于 schema 作用），无需引入 mcp.json |
+| P2-5 | codemode 图像生成 / 决策模型 `classify()` / `responseId` 未接入 | 1.8-N4、1.8-A2、1.7-N2、1.7-A2、1.7-A5、1.6.1-N1/N3 | `src` 全树 `generateImages` / `models.classify` / `responseId` **0 命中**（`classify` 命中项均为 MCP/失败分类，无关） | 当前产品未用出图/分类，不影响现有功能；若路线图要「出图/低成本分类」则升 P1 |
+| P2-6 | 无 `notices.cacheMisses/cacheWarming/compactionCosts/reasoningDrops` 可见性 | 1.6.1-B1 | `src` 全树 grep **0 命中** | 用户看不到缓存未命中/推理被丢弃/压缩花费；建议在成本或诊断面板加同义提示（不必照搬 Pi 的四设置拆分） |
+| P2-7 | `cross-spawn@7.0.6`（<7.1.2）、`undici@7.30.1` 命中上游披露的 CVE | 1.8-C2（GHSA-ghv9-86vm-4v8m）、1.8-C3、1.6.0 undici 六条 | `package-lock.json` 实测：`node_modules/cross-spawn 7.0.6`（由 `@modelcontextprotocol/sdk` 拉入）、`node_modules/undici 7.30.1`（由 `miniflare` 拉入） | **均为 dev/test 依赖**（MCP 夹具、wrangler dev），不进入浏览器产物与 Worker 运行时；仍建议抬到 7.1.2 / 8.12.4+ 以清供应链告警 |
+| P2-8 | MCP 工具列表变更无 `subscriptions/listen` 订阅 | 1.8-N1（子项） | `src/mcp/client.ts:288-303` 仅在 `listTools()` 时拉取 | 已由 P0-2 协议层覆盖；单列以免遗漏「服务器热更新工具后客户端不刷新」 |
+
+### 3.4 明确**不构成缺口**的项（已由设计规避 / 已由 1.6.1 继承修复 / 架构不适用）
+
+| 项 | 上游来源 | 理由（证据） |
+|---|---|---|
+| 12 万条目栈溢出 `Maximum call stack size exceeded` | 1.6.1-F1 / 1.8-F7 | one-agent 分支遍历与转录重建均**迭代**（`src/compaction/entries.ts:255-267`、`:395-425`），结构性无递归深栈 |
+| 每个会话常驻整份 `SKILL.md` | 1.8-F5 | 渐进披露：正文仅在工具调用时披露（`src/skills/loader.ts:1-14`） |
+| Esc 中断批量工具调用缺结果 | 1.6.0-F2 / 1.8-F9 | 由 pi-agent-core 1.6.1 继承（1.6.0 已修）；one-agent 走 `agentLoop` + `AbortController`（`src/agent/queues.ts:272-294`、`src/agent/toolLoop.ts:206`） |
+| 1.6.0 / 1.6.1 的重试与 overflow 修复 | 1.6.1-F2/F3 | 已含于 pinned `pi-ai@1.6.1` |
+| 会话串目录 / `--session-dir` 误判 | 1.8-B2 / 1.8-F2 / 1.8-A1 | 浏览器端为单会话单 key（`src/app/sessionStore.ts`），无文件系统目录语义 |
+| `!!` 命令计入上下文估算 | 1.7-F2 | one-agent 无 Pi 的 `!`/`!!` 终端命令面 |
+| 扩展组件 `render()` readonly | 1.6.0-B1 | 不宿主 Pi TUI 扩展 |
+| 安装遥测移除 | 1.7-B1 | one-agent 无 `/api/report-install`、无 `PI_TELEMETRY`（grep 0 命中），已与上游同向 |
+
+### 3.5 缺口计数与总体判断
+
+| 级别 | 数量 | 条目 |
+|---|---|---|
+| **P0** | 2 | P0-1（MCP 字符串 id 匹配）、P0-2（MCP 2026-07-28 无状态修订） |
+| **P1** | 3 | P1-1（重试分类法）、P1-2（子代理用量）、P1-3（升级漂移评估） |
+| **P2** | 8 | P2-1 … P2-8 |
+
+**总体判断**：one-agent 在**压缩/上下文重建、skill 加载、MCP 网关安全面（allowlist/SSRF/鉴权门禁/限流/跨域）、全局搜索**上已对齐或领先于 Pi 同期能力；真实缺口高度集中在 **MCP 协议修订版与传输健壮性（2 项 P0）**，其次是 **依赖版本落后带来的重试语义与用量统计（P1）**。P2 多为可见性与语义细节，不阻塞。
+
+**建议执行顺序**：P0-1（1 行）→ P0-2（协议回退）→ P1-3（升级可行性）→ P1-1（随升级或本地兜底）→ P1-2（子代理记账，先核实）→ P2 批量清理。
 
 ## 4. 排除项
 
