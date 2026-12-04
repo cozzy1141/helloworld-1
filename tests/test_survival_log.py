@@ -233,3 +233,82 @@ def test_kaggle_hooks_write_events(tmp_path, survival_env):
     assert names == [sl.EVENT_REGISTER_START, sl.EVENT_RUNNING, sl.EVENT_ACTIVE, sl.EVENT_DEATH]
     death = log.events(rec["id"])[-1]
     assert death["data"]["cause"] == "kernel_error" and death["data"]["lost"] is True
+
+
+def test_modelscope_hooks_write_events(tmp_path, survival_env):
+    import modelscope_lease as ml
+
+    site = ml.SiteConfig(name="www", api_base="https://www.modelscope.cn/api/v1",
+                         studio_git_base="https://www.modelscope.cn",
+                         app_domain="modelscope.cn", hardware="cpu")
+    acct = ml.MsAccount(slug="stickland", site="www", owner="stickland", enabled=True,
+                        max_deploys_per_day=20, max_concurrent=1)
+    table = ml.SiteTable(sites=[site], accounts=[acct])
+    cfg = ml.MsLeaseConfig(state_file=str(tmp_path / "ms.json"), session_max_s=43200,
+                           drain_at_s=39600, drain_grace_s=300, register_timeout_s=1800,
+                           max_deploys_per_day=20, claim_url="http://x", claim_backend="modelscope",
+                           claim_ttl_s=600, max_wake_attempts=3, max_probe_failures=5)
+
+    class Api:
+        def stop(self, space): pass
+
+    class Issuer:
+        def issue(self, backend="modelscope", ttl=600): return "n"
+
+    ctrl = ml.ModelscopeLeaseController(
+        cfg, table, api_factory=lambda a, s: Api(), store=ml.LeaseStore(tmp_path / "st.json"),
+        budget=ml.DeployBudget(tmp_path / "b.json", 20), claimer=Issuer(),
+        channel=ml.StudioNonceChannel("env"), builder=object(), pusher=object(),
+        token_loader=lambda p: "t", now=lambda: T0,
+    )
+    rec = {"id": "stickland/bridge-ms-stickland#g1", "account": "stickland", "owner": "stickland",
+           "repo": "bridge-ms-stickland", "status": ml.LEASE_ACTIVE, "started": T0}
+    ctrl._retire(rec, "platform_stopped", T0 + 100, lost=True)
+    log = sl.SurvivalEventLog(survival_env)
+    evs = log.events(rec["id"])
+    assert [e["event"] for e in evs] == [sl.EVENT_DEATH]
+    assert evs[0]["provider"] == "modelscope" and evs[0]["data"]["cause"] == "platform_stopped"
+
+
+def test_colab_hooks_write_events(tmp_path, survival_env):
+    import executor_lease as el
+    import scheduler as sch  # StateStore 与既有测试一致
+
+    OK_STDOUT = ("__BRIDGE_PID__ 4242\n__BRIDGE_NODE__ 22.23.4\n__BRIDGE_PI__ 1.5.2\n"
+                 "__BRIDGE_BOOTSTRAP__ ok\n")
+
+    class RT:
+        def allocate(self, token, accelerator, notebook_hash=None):
+            return {"endpoint": "m-s-test", "proxy_url": "https://p.invalid",
+                    "proxy_token": "pt"}
+        def start_keepalive(self, token, endpoint):
+            return threading.Event()
+        def create_session(self, proxy_url, proxy_token):
+            return "k1"
+        def execute_code(self, proxy_url, proxy_token, kernel_id, code, **kw):
+            return OK_STDOUT, "", 0
+        def unassign(self, token, endpoint):
+            pass
+        def allocate_existing(self, token, accelerator, notebook_hash=None, *, endpoint=""):
+            return {"endpoint": "m-s-test", "proxy_url": "https://p.invalid",
+                    "proxy_token": "pt"}
+
+    store = sch.StateStore(tmp_path / "state.json")
+    cfg = el.LeaseConfig(bridge_url="https://x/bridge", bridge_sha256="deadbeef",
+                         ttl_s=3600, monitor_interval_s=60, sync_workspace=False)
+    rt = RT()
+    mgr2 = el.LeaseManager(
+        store, token_for=lambda slug: "t", relay_token="relay",
+        config=cfg, allocate=rt.allocate, start_keepalive=rt.start_keepalive,
+        create_session=rt.create_session, execute_code=rt.execute_code,
+        unassign=rt.unassign, allocate_existing=rt.allocate_existing,
+    )
+    rec = mgr2.create("primary", async_=False)
+    assert rec["status"] == el.LEASE_ACTIVE
+    mgr2.stop(rec["id"], reason="ttl", async_=False)
+    log = sl.SurvivalEventLog(survival_env)
+    names = [e["event"] for e in log.events(rec["id"])]
+    assert names == [sl.EVENT_REGISTER_START, sl.EVENT_ACTIVE, sl.EVENT_DEATH]
+    assert log.events(rec["id"])[1]["data"]["pi_version"] == "1.5.2"
+    assert log.events(rec["id"])[-1]["data"]["cause"] == "ttl"
+    mgr2.shutdown()
