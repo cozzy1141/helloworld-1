@@ -137,7 +137,8 @@ def test_fold_death_interval_and_planned_regime(log_path):
     log.append("colab", "acct", "C1", sl.EVENT_DRAINING, ts=T0 + 39600)
     log.append("colab", "acct", "C1", sl.EVENT_DEATH, {"cause": "drained", "lost": False}, ts=T0 + 39900)
     rec = log.fold("C1", now=T0 + 40000)
-    assert rec["queue_s"] == 30.0 and rec["register_s"] == 30.0
+    # colab 无排队事件：queue_s=0，register_s=注册总耗时
+    assert rec["queue_s"] == 0.0 and rec["register_s"] == 30.0
     assert rec["death_interval"] == 39870.0 and rec["regime"] == "planned"
     assert rec["busy_timeline"] == [[T0 + 30, T0 + 39900]]
     assert rec["pi_version"] == "0.9.1"
