@@ -51,6 +51,11 @@ func cmdDash(args []string) {
 	schedFile := fs.String("sched", sched.DefaultPath(), "调度策略文件（空表示关闭调度视图）")
 	leasesFile := fs.String("leases", sched.DefaultLeasesPath(), "调度租约文件")
 	colabLease := fs.String("colab-lease", sched.DefaultColabLeasePath(), "Colab 生命周期租约文件（admin 发布）")
+	kaggleLease := fs.String("kaggle-lease", sched.DefaultKaggleLeasePath(), "Kaggle 生命周期租约文件（只读）")
+	modelScopeLease := fs.String("modelscope-lease", sched.DefaultModelScopeLeasePath(), "ModelScope 生命周期租约文件（只读）")
+	modelScopeCNLease := fs.String("modelscope-cn-lease", *modelScopeLease, "ModelScope 国内租约文件（只读）")
+	modelScopeAILease := fs.String("modelscope-ai-lease", "", "ModelScope 国际租约文件（只读；空表示无观测）")
+	leaseParams := fs.String("lease-params", "", "lease-params.json 观测文件（只读）")
 	colabControl := fs.String("colab-control", sched.DefaultColabControlPath(), "Colab 排空控制文件")
 	colabHealth := fs.String("colab-health", sched.DefaultColabHealthPath(), "Colab 失败冷却文件")
 	tasksFile := fs.String("tasks", tasklog.DefaultPath(), "trace 级任务历史 JSONL（空表示不展示）")
@@ -130,33 +135,37 @@ func cmdDash(args []string) {
 	}
 
 	col := dash.New(rt, dash.Config{
-		Placement:          placeStore,
-		History:            *hist,
-		ProcsLimit:         *procs,
-		StatePath:          *state,
-		QueuePath:          *queuePath,
-		Version:            "v" + Version,
-		AdminStore:         adminStore,
-		LogStore:           logStore,
-		TrustProxy:         *trustProxy,
-		SessionEventsPath:  *eventsFile,
-		BackendsPath:       cfgPath,
-		SchedPolicyPath:    *schedFile,
-		LeasesPath:         *leasesFile,
-		ColabLeasePath:     *colabLease,
-		ColabControlPath:   *colabControl,
-		ColabHealthPath:    *colabHealth,
-		TasksPath:          *tasksFile,
-		TasksN:             *tasksN,
-		ExecQueuePath:      *execQueueFile,
-		RelayControlPath:   *relayControl,
-		RelayStatusPath:    *relayStatus,
-		ExecutorsPath:      *executorsState,
-		ProxyStatusPath:    *proxyStatus,
-		AgentsOn:           *agentsOn,
-		AgentsManifestPath: *agentsManifest,
-		AgentOpsPath:       *agentOps,
-		AgentStatusPath:    *agentStatus,
+		Placement:             placeStore,
+		History:               *hist,
+		ProcsLimit:            *procs,
+		StatePath:             *state,
+		QueuePath:             *queuePath,
+		Version:               "v" + Version,
+		AdminStore:            adminStore,
+		LogStore:              logStore,
+		TrustProxy:            *trustProxy,
+		SessionEventsPath:     *eventsFile,
+		BackendsPath:          cfgPath,
+		SchedPolicyPath:       *schedFile,
+		LeasesPath:            *leasesFile,
+		ColabLeasePath:        *colabLease,
+		KaggleLeasePath:       *kaggleLease,
+		ModelScopeCNLeasePath: *modelScopeCNLease,
+		ModelScopeAILeasePath: *modelScopeAILease,
+		LeaseParamsPath:       *leaseParams,
+		ColabControlPath:      *colabControl,
+		ColabHealthPath:       *colabHealth,
+		TasksPath:             *tasksFile,
+		TasksN:                *tasksN,
+		ExecQueuePath:         *execQueueFile,
+		RelayControlPath:      *relayControl,
+		RelayStatusPath:       *relayStatus,
+		ExecutorsPath:         *executorsState,
+		ProxyStatusPath:       *proxyStatus,
+		AgentsOn:              *agentsOn,
+		AgentsManifestPath:    *agentsManifest,
+		AgentOpsPath:          *agentOps,
+		AgentStatusPath:       *agentStatus,
 		LocalSys: func() proto.SysInfo {
 			return server.CollectSysInfo("local", "/")
 		},

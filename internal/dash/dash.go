@@ -148,6 +148,8 @@ type Snapshot struct {
 	Pins map[string]placement.Pin `json:"pins,omitempty"`
 	// Sched 是资源调度视图：本地水位 + 租约 + 策略。
 	Sched *SchedState `json:"sched,omitempty"`
+	// ThreePool 是四个 leased-runtime 供给源的只读观测视图。
+	ThreePool *ThreePoolState `json:"three_pool,omitempty"`
 	// Relay 是 relay group 的启停控制视图。
 	Relay *RelayState `json:"relay,omitempty"`
 	// Tasks 是 trace 级任务历史（bridge exec / acp-remote 写入，最近 N 条）。
@@ -229,9 +231,13 @@ type Config struct {
 	SchedPolicyPath string
 	LeasesPath      string
 	// Colab 生命周期文件。空表示用 bridge 的标准路径（BRIDGE_COLAB_* 可覆盖）。
-	ColabLeasePath   string
-	ColabControlPath string
-	ColabHealthPath  string
+	ColabLeasePath        string
+	KaggleLeasePath       string
+	ModelScopeCNLeasePath string
+	ModelScopeAILeasePath string
+	LeaseParamsPath       string
+	ColabControlPath      string
+	ColabHealthPath       string
 
 	// Relay 控制/状态文件：控制文件由面板写入、relay 读取；状态文件反向。
 	// 任一为空则关闭面板的“Relay 域”启停视图。
@@ -289,6 +295,14 @@ type Collector struct {
 	// 这里只留一份内存快照，不落盘、不进曲线，避免两套历史互相打架。
 	profMu   sync.Mutex
 	profiles map[string]profileSample
+
+	// threePoolMu 保护三池页的 60 秒缓存。三池采集读多个状态文件，
+	// 页面请求只拿缓存副本，避免并发 Refresh 或调用方改写缓存。
+	threePoolMu       sync.Mutex
+	threePoolCached   *ThreePoolState
+	threePoolCachedAt time.Time
+	threePoolNow      func() time.Time
+	threePoolCollect  func() (*ThreePoolState, error)
 }
 
 // principalFrom 从请求上下文取认证主体。
@@ -309,13 +323,17 @@ func New(rt *router.Router, cfg Config) *Collector {
 		cfg.ProcsLimit = 12
 	}
 	c := &Collector{
-		rt:       rt,
-		cfg:      cfg,
-		hist:     newHistoryStore(cfg.StatePath),
-		ring:     map[string][]Sample{},
-		snap:     Snapshot{TS: time.Now().Unix()},
-		stamps:   map[string]fileStamp{},
-		profiles: map[string]profileSample{},
+		rt:           rt,
+		cfg:          cfg,
+		hist:         newHistoryStore(cfg.StatePath),
+		ring:         map[string][]Sample{},
+		snap:         Snapshot{TS: time.Now().Unix()},
+		stamps:       map[string]fileStamp{},
+		profiles:     map[string]profileSample{},
+		threePoolNow: time.Now,
+	}
+	c.threePoolCollect = func() (*ThreePoolState, error) {
+		return collectThreePool(c.cfg, c.cfg.SchedPolicyPath, nil), nil
 	}
 	// 起始指纹：构造时的 Router 刚从同一份文件加载，不必再 Reload 一次。
 	for _, kind := range []string{"backends", "sched"} {
@@ -353,6 +371,9 @@ func (c *Collector) Snapshot() Snapshot {
 		Tasks:        append([]tasklog.Record{}, c.snap.Tasks...),
 		Failures:     append([]sessionlog.Event{}, c.snap.Failures...),
 		Backends:     make([]Backend, len(c.snap.Backends)),
+	}
+	if c.snap.ThreePool != nil {
+		out.ThreePool = cloneThreePoolState(c.snap.ThreePool)
 	}
 	if c.snap.Sched != nil {
 		s := *c.snap.Sched
@@ -551,6 +572,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	out.Queue = readQueue(c.cfg.QueuePath)
 	out.Sched = schedState
 	out.Relay = relayState
+	out.ThreePool = c.cachedThreePool()
 
 	// 会话生命周期事件：从 shim 写的 JSONL 读尾部，聚合成会话与失败列表。
 	out.Sessions = []sessionlog.Session{}
@@ -711,6 +733,12 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleKill(w, r)
 		case strings.HasSuffix(p, "/api/sessions"):
 			c.handleSessions(w, r)
+		case strings.HasSuffix(p, "/api/three-pool"):
+			snap := c.Snapshot()
+			if snap.ThreePool == nil {
+				snap.ThreePool = &ThreePoolState{Sources: []SupplySource{}, Metrics: []RuntimeMetric{}, Leases: []LeaseDetail{}, Gate: FloorGate{Text: "启用门状态未知"}}
+			}
+			writeJSON(w, snap.ThreePool)
 		case strings.HasSuffix(p, "/api/sched"):
 			snap := c.Snapshot()
 			if snap.Sched == nil {
@@ -742,6 +770,11 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_, _ = w.Write([]byte(Page))
+		case p == "/favicon.ico" || strings.HasSuffix(p, "/favicon.ico"):
+			// 浏览器打开面板时总会探一次 favicon：静默 204，
+			// 避免每次访问都在日志里刷一条 404 噪音。后缀匹配以兼容
+			// 反代保留前缀（/dash/favicon.ico）的形态。
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
 		}

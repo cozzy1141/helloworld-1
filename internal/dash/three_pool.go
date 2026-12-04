@@ -1,0 +1,389 @@
+package dash
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/sched"
+)
+
+// ThreePoolState is the read-only supply view used by the dash. It deliberately
+// contains lease health metadata only; credentials and session identifiers are
+// never copied from the source files.
+type ThreePoolState struct {
+	Sources []SupplySource  `json:"sources"`
+	Metrics []RuntimeMetric `json:"metrics"`
+	Leases  []LeaseDetail   `json:"leases"`
+	Gate    FloorGate       `json:"gate"`
+	Error   string          `json:"error,omitempty"`
+	Stale   bool            `json:"stale,omitempty"`
+}
+
+const threePoolCacheTTL = 60 * time.Second
+
+// cachedThreePool returns an isolated three-pool snapshot. A successful
+// collection is reused for 60 seconds; a failed refresh serves the last good
+// snapshot and marks it stale so the page can explain that it is old.
+func (c *Collector) cachedThreePool() *ThreePoolState {
+	c.threePoolMu.Lock()
+	defer c.threePoolMu.Unlock()
+
+	now := time.Now()
+	if c.threePoolNow != nil {
+		now = c.threePoolNow()
+	}
+	if c.threePoolCached != nil && !now.Before(c.threePoolCachedAt) && now.Sub(c.threePoolCachedAt) < threePoolCacheTTL {
+		return cloneThreePoolState(c.threePoolCached)
+	}
+
+	state, err := c.collectThreePool()
+	if err == nil && state != nil {
+		state = cloneThreePoolState(state)
+		state.Stale = false
+		c.threePoolCached = state
+		c.threePoolCachedAt = now
+		return cloneThreePoolState(state)
+	}
+
+	message := "三池数据采集失败"
+	if err != nil {
+		message += ": " + err.Error()
+	}
+	if c.threePoolCached != nil {
+		state = cloneThreePoolState(c.threePoolCached)
+		state.Stale = true
+		state.Error = message
+		return state
+	}
+	return &ThreePoolState{
+		Sources: []SupplySource{}, Metrics: []RuntimeMetric{}, Leases: []LeaseDetail{},
+		Stale: true, Error: message,
+	}
+}
+
+func (c *Collector) collectThreePool() (state *ThreePoolState, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			state = nil
+			err = fmt.Errorf("三池数据采集 panic: %v", recovered)
+		}
+	}()
+	if c.threePoolCollect == nil {
+		return collectThreePool(c.cfg, c.cfg.SchedPolicyPath, nil), nil
+	}
+	return c.threePoolCollect()
+}
+
+// cloneThreePoolState is deliberately explicit: the pointer fields in lease
+// and metric rows must be copied too, or a caller can mutate the cache through
+// a returned snapshot.
+func cloneThreePoolState(in *ThreePoolState) *ThreePoolState {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Sources = append([]SupplySource(nil), in.Sources...)
+	out.Metrics = make([]RuntimeMetric, len(in.Metrics))
+	for i, metric := range in.Metrics {
+		out.Metrics[i] = metric
+		out.Metrics[i].EffectiveMinutes = cloneFloat(metric.EffectiveMinutes)
+		out.Metrics[i].CompletionRate = cloneFloat(metric.CompletionRate)
+		out.Metrics[i].EffectiveStartP95 = cloneFloat(metric.EffectiveStartP95)
+		out.Metrics[i].InterruptionLoss = cloneFloat(metric.InterruptionLoss)
+		out.Metrics[i].MedianRULSeconds = cloneFloat(metric.MedianRULSeconds)
+	}
+	out.Leases = make([]LeaseDetail, len(in.Leases))
+	for i, lease := range in.Leases {
+		out.Leases[i] = lease
+		out.Leases[i].SH30m = cloneFloat(lease.SH30m)
+		out.Leases[i].SH2h = cloneFloat(lease.SH2h)
+		out.Leases[i].RULSeconds = cloneFloat(lease.RULSeconds)
+		out.Leases[i].Busy = cloneBool(lease.Busy)
+	}
+	return &out
+}
+
+func cloneFloat(in *float64) *float64 {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+func cloneBool(in *bool) *bool {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+type SupplySource struct {
+	Key            string `json:"key"`
+	Name           string `json:"name"`
+	Path           string `json:"path,omitempty"`
+	State          string `json:"state"` // observed, missing, invalid, empty
+	Total          int    `json:"total"`
+	Serviceable    int    `json:"serviceable"`
+	ActiveStarting int    `json:"active_starting"`
+	Active         string `json:"active,omitempty"`
+	Warm           string `json:"warm,omitempty"`
+	Draining       int    `json:"draining"`
+	Updated        int64  `json:"updated,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+type RuntimeMetric struct {
+	Source            string   `json:"source"`
+	Window            string   `json:"window"`
+	EffectiveMinutes  *float64 `json:"effective_minutes,omitempty"`
+	CompletionRate    *float64 `json:"completion_rate,omitempty"`
+	EffectiveStartP95 *float64 `json:"effective_start_p95_s,omitempty"`
+	InterruptionLoss  *float64 `json:"interruption_loss_min,omitempty"`
+	MedianRULSeconds  *float64 `json:"median_rul_s,omitempty"`
+	Samples           int      `json:"samples"`
+	GeneratedAt       int64    `json:"generated_at,omitempty"`
+	State             string   `json:"state"`
+}
+
+type LeaseDetail struct {
+	Source     string   `json:"source"`
+	Account    string   `json:"account,omitempty"`
+	Backend    string   `json:"backend,omitempty"`
+	Status     string   `json:"status,omitempty"`
+	Role       string   `json:"role,omitempty"`
+	ExpiresAt  int64    `json:"expires_at,omitempty"`
+	SH30m      *float64 `json:"s_h_30m,omitempty"`
+	SH2h       *float64 `json:"s_h_2h,omitempty"`
+	RULSeconds *float64 `json:"rul_s,omitempty"`
+	Busy       *bool    `json:"busy,omitempty"`
+	Draining   bool     `json:"draining,omitempty"`
+	Degraded   bool     `json:"degraded,omitempty"`
+	Updated    int64    `json:"updated,omitempty"`
+}
+
+type FloorGate struct {
+	Known                bool   `json:"known"`
+	IncludeLeasedPools   bool   `json:"include_leased_pools"`
+	CurrentFloorCount    int    `json:"current_floor_count"`
+	ColabOnlyServiceable int    `json:"colab_only_serviceable"`
+	AllPoolsServiceable  int    `json:"all_pools_serviceable"`
+	Text                 string `json:"text"`
+}
+
+type leaseParamsFile struct {
+	GeneratedAt int64 `json:"generated_at"`
+	Now         int64 `json:"now"`
+	Leases      []struct {
+		Provider         string   `json:"provider"`
+		Account          string   `json:"account"`
+		Backend          string   `json:"backend"`
+		ID               string   `json:"id"`
+		Busy             *bool    `json:"busy"`
+		S30m             *float64 `json:"S_30m"`
+		S2h              *float64 `json:"S_2h"`
+		RUL              *float64 `json:"rul_median_s"`
+		EffectiveMinutes *float64 `json:"effective_minutes_24h"`
+		CompletionRate   *float64 `json:"completion_rate_24h"`
+		StartP95         *float64 `json:"effective_start_p95_s_24h"`
+		InterruptionLoss *float64 `json:"interruption_loss_min_24h"`
+	} `json:"leases"`
+}
+
+type poolSource struct{ key, name, path, kind string }
+
+func (c *Collector) threePoolSources() []poolSource {
+	return []poolSource{
+		{"colab", "Colab", c.cfg.ColabLeasePath, sched.LeaseKindColab},
+		{"kaggle", "Kaggle", c.cfg.KaggleLeasePath, sched.LeaseKindKaggle},
+		{"modelscope-cn", "ModelScope 国内", c.cfg.ModelScopeCNLeasePath, sched.LeaseKindModelScope},
+		{"modelscope-ai", "ModelScope 国际", c.cfg.ModelScopeAILeasePath, sched.LeaseKindModelScope},
+	}
+}
+
+func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *ThreePoolState {
+	out := &ThreePoolState{Sources: []SupplySource{}, Metrics: []RuntimeMetric{}, Leases: []LeaseDetail{}}
+	pol, policyKnown, polErr := sched.LoadPolicyWithStatus(policyPath)
+	if polErr != nil || !policyKnown {
+		out.Gate.Text = "启用门状态未知：策略文件不可读或未明确配置"
+	} else {
+		out.Gate.Known = true
+		out.Gate.IncludeLeasedPools = pol.Floor.IncludesLeasedPools()
+		if out.Gate.IncludeLeasedPools {
+			out.Gate.Text = "启用门已翻牌：当前 floor 按跨池口径计数"
+		} else {
+			out.Gate.Text = "启用门未翻牌：当前 floor 只计 Colab，Kaggle/ModelScope 仅影子展示"
+		}
+	}
+	var allLive, colabLive int
+	paramsPath := cfg.LeaseParamsPath
+	if paramsPath == "" {
+		paramsPath = defaultLeaseParamsPath()
+	}
+	params := loadLeaseParams(paramsPath)
+	for _, src := range cSources(cfg) {
+		ss := SupplySource{Key: src.key, Name: src.name, Path: src.path, State: "missing"}
+		if src.path == "" {
+			ss.State = "empty"
+		} else {
+			var f struct {
+				Updated int64              `json:"updated"`
+				Leases  []sched.ColabLease `json:"leases"`
+			}
+			raw, err := os.ReadFile(src.path)
+			if err != nil {
+				ss.Error = err.Error()
+			} else if err := json.Unmarshal(raw, &f); err != nil {
+				ss.State = "invalid"
+				ss.Error = "租约文件格式无效"
+			} else {
+				ss.State = "observed"
+				ss.Updated = f.Updated
+				ss.Total = len(f.Leases)
+				state := sched.LoadColabRuntimeStateFromSources([]sched.LeaseSource{{Kind: src.kind, Path: src.path}}, cfg.ColabControlPath, cfg.ColabHealthPath)
+				live := state.LiveLeasesForPoolKind(src.kind, time.Now())
+				ss.Serviceable = len(live)
+				allLive += ss.Serviceable
+				if src.kind == sched.LeaseKindColab {
+					colabLive += ss.Serviceable
+				}
+				for _, l := range f.Leases {
+					if l.Status == "active" || l.Status == "starting" {
+						ss.ActiveStarting++
+					}
+					if l.Role == "active" {
+						ss.Active = l.Backend
+					}
+					if l.Role == "warm" {
+						ss.Warm = l.Backend
+					}
+					if l.Draining {
+						ss.Draining++
+					}
+					out.Leases = append(out.Leases, detailFor(src.key, l, params))
+				}
+			}
+		}
+		out.Sources = append(out.Sources, ss)
+		out.Metrics = append(out.Metrics, metricFor(src.key, params))
+	}
+	out.Gate.ColabOnlyServiceable = colabLive
+	out.Gate.AllPoolsServiceable = allLive
+	out.Gate.CurrentFloorCount = colabLive
+	if out.Gate.IncludeLeasedPools {
+		out.Gate.CurrentFloorCount = allLive
+	}
+	sort.Slice(out.Leases, func(i, j int) bool {
+		if out.Leases[i].Source != out.Leases[j].Source {
+			return out.Leases[i].Source < out.Leases[j].Source
+		}
+		return out.Leases[i].Backend < out.Leases[j].Backend
+	})
+	return out
+}
+
+func cSources(cfg Config) []poolSource {
+	return []poolSource{{"colab", "Colab", cfg.ColabLeasePath, sched.LeaseKindColab}, {"kaggle", "Kaggle", cfg.KaggleLeasePath, sched.LeaseKindKaggle}, {"modelscope-cn", "ModelScope 国内", cfg.ModelScopeCNLeasePath, sched.LeaseKindModelScope}, {"modelscope-ai", "ModelScope 国际", cfg.ModelScopeAILeasePath, sched.LeaseKindModelScope}}
+}
+func loadLeaseParams(path string) leaseParamsFile {
+	var p leaseParamsFile
+	if path != "" {
+		b, _ := os.ReadFile(path)
+		_ = json.Unmarshal(b, &p)
+	}
+	return p
+}
+func detailFor(source string, l sched.ColabLease, p leaseParamsFile) LeaseDetail {
+	d := LeaseDetail{Source: source, Account: l.Account, Backend: l.Backend, Status: l.Status, Role: l.Role, ExpiresAt: l.ExpiresAt, Draining: l.Draining, Degraded: l.Degraded, Updated: l.Updated}
+	for _, x := range p.Leases {
+		if x.Backend == l.Backend && (x.Account == "" || x.Account == l.Account) {
+			d.Busy = x.Busy
+			d.SH30m = x.S30m
+			d.SH2h = x.S2h
+			d.RULSeconds = x.RUL
+			break
+		}
+	}
+	return d
+}
+func metricFor(source string, p leaseParamsFile) RuntimeMetric {
+	m := RuntimeMetric{Source: source, Window: "24h", State: "暂无 24h 有效运行数据"}
+	var n, minutesN, completionN, p95N, lossN, rulN int
+	var minutes, completion, p95, loss, rul float64
+	for _, x := range p.Leases {
+		if !providerMatches(source, x.Provider) {
+			continue
+		}
+		n++
+		if x.EffectiveMinutes != nil {
+			minutes += *x.EffectiveMinutes
+			minutesN++
+		}
+		if x.CompletionRate != nil {
+			completion += *x.CompletionRate
+			completionN++
+		}
+		if x.StartP95 != nil {
+			p95 += *x.StartP95
+			p95N++
+		}
+		if x.InterruptionLoss != nil {
+			loss += *x.InterruptionLoss
+			lossN++
+		}
+		if x.RUL != nil {
+			rul += *x.RUL
+			rulN++
+		}
+	}
+	if n == 0 {
+		return m
+	}
+	m.Samples = n
+	m.State = "已观测"
+	if minutesN > 0 {
+		m.EffectiveMinutes = &minutes
+	}
+	if completionN > 0 {
+		v := completion / float64(completionN)
+		m.CompletionRate = &v
+	}
+	if p95N > 0 {
+		v := p95 / float64(p95N)
+		m.EffectiveStartP95 = &v
+	}
+	if lossN > 0 {
+		m.InterruptionLoss = &loss
+	}
+	if rulN > 0 {
+		v := rul / float64(rulN)
+		m.MedianRULSeconds = &v
+	}
+	return m
+}
+
+func providerMatches(source, provider string) bool {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	source = strings.ToLower(strings.TrimSpace(source))
+	if source == "modelscope-cn" || source == "modelscope-ai" {
+		return provider == "modelscope" || provider == source
+	}
+	return provider == source
+}
+
+func defaultLeaseParamsPath() string {
+	if v := os.Getenv("BRIDGE_LEASE_PARAMS"); v != "" {
+		return v
+	}
+	h, e := os.UserHomeDir()
+	if e != nil || h == "" {
+		return ""
+	}
+	return filepath.Join(h, ".config", "bridge", "lease-params.json")
+}

@@ -356,6 +356,44 @@ func TestLoadPolicyPartialKeepsDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadPolicyWithStatus(t *testing.T) {
+	dir := t.TempDir()
+	tests := []struct {
+		name      string
+		path      string
+		body      string
+		wantKnown bool
+		wantValue bool
+		wantErr   bool
+	}{
+		{name: "missing", path: filepath.Join(dir, "missing.json")},
+		{name: "explicit false", path: filepath.Join(dir, "false.json"), body: `{"floor":{"include_leased_pools":false}}`, wantKnown: true},
+		{name: "explicit true", path: filepath.Join(dir, "true.json"), body: `{"floor":{"include_leased_pools":true}}`, wantKnown: true, wantValue: true},
+		{name: "corrupt", path: filepath.Join(dir, "corrupt.json"), body: `{`, wantErr: true},
+		{name: "unreadable", path: dir, wantErr: true},
+		{name: "field omitted", path: filepath.Join(dir, "omitted.json"), body: `{"mode":"observe"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.body != "" {
+				if err := os.WriteFile(tt.path, []byte(tt.body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p, known, err := LoadPolicyWithStatus(tt.path)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error = %v, want error %v", err, tt.wantErr)
+			}
+			if known != tt.wantKnown {
+				t.Fatalf("known = %v, want %v (policy=%+v)", known, tt.wantKnown, p)
+			}
+			if p.Floor.IncludesLeasedPools() != tt.wantValue && !tt.wantErr {
+				t.Fatalf("include_leased_pools = %v, want %v", p.Floor.IncludesLeasedPools(), tt.wantValue)
+			}
+		})
+	}
+}
+
 func TestProcClassify(t *testing.T) {
 	cli := []string{"/home/collin/.codeg/npm-global/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude", "--output-format", "stream-json"}
 	if isAdapterArgv(cli) {

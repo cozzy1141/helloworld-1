@@ -427,31 +427,51 @@ func intPtr(v int) *int { return &v }
 
 // LoadPolicy 读取策略文件；文件不存在时返回默认值，不是错误。
 // 部分字段缺失时保留默认值；maps 会整体替换，因此配置里只需写要覆盖的键。
+// 调用方需要区分“文件缺失”和“明确配置”时使用 LoadPolicyWithStatus。
 func LoadPolicy(path string) (Policy, error) {
+	p, _, err := LoadPolicyWithStatus(path)
+	return p, err
+}
+
+// LoadPolicyWithStatus 读取策略文件，并返回 floor.include_leased_pools
+// 是否在文件中被明确配置为布尔值。文件缺失仍沿用 LoadPolicy 的默认策略
+// 语义，但 known 为 false，供只读展示层避免把默认值当成用户配置。
+func LoadPolicyWithStatus(path string) (Policy, bool, error) {
 	p := DefaultPolicy()
 	if path == "" {
-		return p, nil
+		return p, false, nil
 	}
 	// 运维/测试的快速关闭开关：BRIDGE_SCHED=off|0|false。
 	switch strings.ToLower(strings.TrimSpace(path)) {
 	case "off", "0", "false", "none":
 		p.Mode = ModeOff
-		return p, nil
+		return p, false, nil
 	}
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return p, nil
+		return p, false, nil
 	}
 	if err != nil {
-		return p, err
+		return p, false, err
 	}
-	if len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return DefaultPolicy(), err
-		}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		p.normalize()
+		return p, false, nil
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return DefaultPolicy(), false, err
 	}
 	p.normalize()
-	return p, nil
+
+	var fields struct {
+		Floor struct {
+			IncludeLeasedPools *bool `json:"include_leased_pools"`
+		} `json:"floor"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return DefaultPolicy(), false, err
+	}
+	return p, fields.Floor.IncludeLeasedPools != nil, nil
 }
 
 // SavePolicy 原子落盘策略文件：临时文件 + rename，0600。
