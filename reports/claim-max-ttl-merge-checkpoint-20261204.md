@@ -34,3 +34,11 @@
   - `tests/test_run_remote.py::MainTest::test_no_args_returns_2`
   - `tests/test_run_remote.py::MainTest::test_template_executes_locally`
 - FullA conclusion: the observed failure set contains exactly the expected nine IDs; no additional failure was observed. Baseline-side re-run and main push are deferred to the next segment as instructed.
+
+## FullB
+
+- Test tree: baseline `dfedcd985d6a050c93fc23e12160209b9496398c`; clean checkout, Python 3.13.18, pytest 8.4.2, Kaggle CLI 2.2.5 from `/work/claim2992-fullb-venv/bin`, with the venv `bin` first on PATH. Baseline requirements were installed with explicit `kaggle==2.2.5` and `six==1.17.0`; HOME and TMPDIR were isolated.
+- Full command: `pytest -q --tb=short --junitxml=/work/claim2992-fullb-results/full.xml`.
+- Full result: **1193 total / 1184 passed / 9 failed**, completed in 180.69 s. The pytest process returned 1 because the nine expected shared failures were present; JUnit was written.
+- Failure ID comparison against FullA: **9 baseline failures, 9 merge-tree failures, symmetric difference 0**. All nine IDs are the shared list recorded in FullA: `test_check_optional_deps_reports_status`, `test_defaults_with_clean_env`, `test_keys_present`, `test_runtime_quirks_keys`, `test_main_artifact_written`, `test_main_remote_failure_rc`, `test_main_returns_remote_rc`, `test_no_args_returns_2`, and `test_template_executes_locally` under their recorded test classes and files.
+- FullB conclusion: the baseline and merge-tree failure sets match exactly; no cpu_runner re-run was needed. The checkpoint is ready for the final report and main push.
