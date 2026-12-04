@@ -505,6 +505,28 @@ def render_markdown(result: dict[str, Any]) -> str:
         new = it.get("new", it.get("base_load_min_per_session"))
         diff = it.get("diff", "")
         lines.append(f"| {it.get('name')} | {cur} | {new} | {diff} |")
+    lines += ["", "### 推导链", ""]
+    for it in result.get("items", []):
+        lines.append(f"**{it.get('name')}**")
+        for step in it.get("derivation_chain", []):
+            lines.append(f"- {step}")
+        lines.append("")
+    curve = result.get("calibration_curve", [])
+    lines += [
+        "## 影子校准曲线（模型预测中断率 vs 实际分箱）",
+        "",
+        "| 箱 | n | 预测均值 | 实际中断率 | 偏差 | 红标 |",
+        "|---|---|---|---|---|---|",
+    ]
+    for b in curve:
+        bias = b.get("bias")
+        bias_s = f"{bias:.1%}" if bias is not None else "n/a"
+        red = "🟥 RED" if b.get("red") else ""
+        lines.append(f"| {b['bin']} | {b['n']} | {b['pred_mean']:.4f} | "
+                     f"{b['actual_rate']:.4f} | {bias_s} | {red} |")
+    phi = next((i for i in result.get("items", []) if i.get("name") == "phi_hazard_penalty"), {})
+    if phi.get("suggestion"):
+        lines += ["", f"> ⚠️ {phi['suggestion']}"]
     lines.append("")
     return "\n".join(lines) + "\n"
 
