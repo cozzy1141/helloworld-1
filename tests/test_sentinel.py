@@ -178,3 +178,57 @@ def test_colab_sentinel_accounts_exempt_and_marked():
     assert sn.drain_exempt({"provider": "kaggle", "account": "cozzy1147"}) is False
     plain = {"id": "c2", "provider": "colab", "account": "cozzy1141"}
     assert sn.mark_colab_sentinel(plain) == plain  # 非哨兵账号不标记
+
+
+# --- 停止计数：n>=20/层 或 14 天 -------------------------------------------------
+
+
+def _survival_log(path: Path, rows: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+def test_survival_death_count_per_provider_mode_layer(tmp_path):
+    rows = (
+        [{"provider": "kaggle", "mode": "busy", "event": "death"} for _ in range(20)]
+        + [{"provider": "kaggle", "mode": "idle", "event": "lost"} for _ in range(5)]
+        + [{"provider": "modelscope", "mode": "busy", "event": "lost"} for _ in range(7)]
+        + [{"provider": "kaggle", "mode": "busy", "event": "tick"}]
+        + ["not-json", {"provider": "kaggle", "mode": "busy", "dead": True}]
+    )
+    log = _survival_log(tmp_path / "survival.jsonl", rows)
+    assert sn.survival_death_count(log, "kaggle", "busy") == 21  # 20 death + dead:true
+    assert sn.survival_death_count(log, "kaggle", "idle") == 5
+    assert sn.survival_death_count(log, "modelscope", "busy") == 7
+    assert sn.survival_death_count(tmp_path / "missing.jsonl", "kaggle", "busy") == 0
+
+
+def test_disabled_reason_death_limit_and_14_days(tmp_path):
+    rec = {"id": "k1", "sentinel_since": T0}
+    assert sn.disabled_reason(rec, T0 + 1, death_count=20) == f"death_count>={sn.SENTINEL_DEATH_LIMIT}"
+    assert sn.disabled_reason(rec, T0 + 1, death_count=19) == ""
+    assert sn.disabled_reason(rec, T0 + sn.SENTINEL_MAX_AGE_S, death_count=0) == "enabled_for_14_days"
+    assert sn.disabled_reason(rec, T0 + sn.SENTINEL_MAX_AGE_S - 1, death_count=0) == ""
+    assert sn.should_disable(rec, T0 + 1, death_count=20) is True
+    assert sn.should_disable(rec, T0 + 1, death_count=19) is False
+
+
+# --- pi_version 与 regime 事件记录 ----------------------------------------------
+
+
+def test_record_event_writes_jsonl_with_pi_version_and_regime(tmp_path, monkeypatch):
+    monkeypatch.setenv(sn.PI_VERSION_ENV, "pi-9.9.9-test")
+    log = tmp_path / "events.jsonl"
+    row = sn.regime_event(log, "h1", provider="kaggle", lease_id="k1", mode="busy", now=T0)
+    assert row["event"] == "regime" and row["regime"] == "h1"
+    assert row["pi_version"] == "pi-9.9.9-test" and row["ts"] == int(T0)
+    back = json.loads(log.read_text().splitlines()[0])
+    assert back == row
+    assert sn.detect_pi_version() == "pi-9.9.9-test"
+
+
+def test_record_event_without_path_returns_row_only(monkeypatch):
+    monkeypatch.delenv(sn.PI_VERSION_ENV, raising=False)
+    monkeypatch.delenv("COLAB_LAB_PI_VERSION", raising=False)
+    row = sn.record_event(None, event="tick", provider="kaggle")
+    assert row["event"] == "tick" and "pi_version" in row
