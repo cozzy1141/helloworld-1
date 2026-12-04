@@ -84,3 +84,32 @@ class CalibrationRedFlagTest(unittest.TestCase):
         phi = rc.recalibrate_phi(curve)
         self.assertEqual(phi["red_bins"], [0])
         self.assertIn("建议 Φ 再标定", phi["suggestion"])
+
+
+class BoundaryCaseTest(unittest.TestCase):
+    def test_empty_and_missing_inputs_are_stale(self):
+        rul = rc.recalibrate_rul_guard({}, current=0.5)
+        self.assertTrue(rul["stale"])
+        self.assertEqual(rul["new"], 0.5)
+
+        takeover = rc.recalibrate_takeover([], lp.SEED, current=0.8)
+        self.assertTrue(takeover["stale"])
+        self.assertEqual(takeover["new"], 0.8)
+
+        nv = rc.newsvendor_target({"total_sessions": 0})
+        self.assertTrue(nv["stale"])
+        self.assertIsNone(nv["base_load_min_per_session"])
+
+        self.assertEqual(rc.calibration_curve([], lp.SEED), [])
+
+    def test_rul_and_takeover_clamp_at_boundaries(self):
+        rul = rc.recalibrate_rul_guard(
+            {"long_sessions": 10, "long_survived": 0}, current=0.5
+        )
+        self.assertEqual(rul["new"], 0.3)
+        records = [
+            {"provider": "colab", "account": None, "duration_s": 100000.0,
+             "busy": False, "died": False}
+        ]
+        takeover = rc.recalibrate_takeover(records, lp.SEED, current=0.8)
+        self.assertEqual(takeover["new"], 0.5)
