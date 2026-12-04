@@ -16,3 +16,21 @@
 - Python 3.13.18, pytest 8.4.2, Kaggle CLI 2.2.5 resolved from the new venv via PATH.
 - `tests/test_claim.py tests/test_kaggle_lease.py tests/test_modelscope_lease.py`: **129 passed** in 16.40 s.
 - TTL probe: `MAX_TTL_S == 7200`, 5400 → 5400 and 7201 → 7200. No nonce/token values printed.
+
+## FullA
+
+- Test tree: `cfe5973e8c8f54742daaceea605bf0ca0cc59390`; clean checkout, Python 3.13.18, pytest 8.4.2, Kaggle CLI 2.2.5 from `/work/claim2992-fulla-venv/bin`, with the venv `bin` first on PATH. HOME and TMPDIR were isolated.
+- Targeted confirmation immediately before the full run: `tests/test_claim.py tests/test_kaggle_lease.py tests/test_modelscope_lease.py` — **129 passed** in 17.67 s.
+- Full command: `pytest -q --tb=short --junitxml=/work/claim2992-fulla-results/full.xml`.
+- Full result: **1199 total / 1190 passed / 9 failed**, completed in 176.03 s. The pytest process returned 1 because the nine expected shared failures were present. JUnit was written before process exit.
+- Failure IDs (all nine, matching the verification report):
+  - `tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status`
+  - `tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env`
+  - `tests/test_env_report.py::CollectHostTest::test_keys_present`
+  - `tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys`
+  - `tests/test_run_remote.py::MainTest::test_main_artifact_written`
+  - `tests/test_run_remote.py::MainTest::test_main_remote_failure_rc`
+  - `tests/test_run_remote.py::MainTest::test_main_returns_remote_rc`
+  - `tests/test_run_remote.py::MainTest::test_no_args_returns_2`
+  - `tests/test_run_remote.py::MainTest::test_template_executes_locally`
+- FullA conclusion: the observed failure set contains exactly the expected nine IDs; no additional failure was observed. Baseline-side re-run and main push are deferred to the next segment as instructed.
