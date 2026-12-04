@@ -153,4 +153,49 @@ diff /tmp/rebuild-b1.txt /tmp/rebuild-b2.txt → 空（18/18 文件逐文件 sha
 - OBS-1（`SnapshotStoragePanel` 旧文案“OA_SECRET_SOURCE=env（默认…）”）仍随 bundle 存在，属源码文案 follow-up；本报告不以该文案作默认源判据，判据为 `??"vault"`=1 / `??"env"`=0 与 V0。
 - B2 的浏览器证据用 `--init-script` 在页面 JS 前注入（未改 `index.html`，未触禁面）。
 
-OA-REBUILD-DONE
+## 段1构建续跑（2026-12-04）
+
+### Gate0 与检查点
+
+- 显式远端：`https://github.com/stickland1101/one-agent.git`。
+- Gate0：`git ls-remote <显式远端> HEAD` rc=0；实测远端 HEAD=`35b20c99af7d86287879320836a23402df4be53c`。
+- 续跑起点：段0 `ea04ede`；段1开工检查点 `d23c581`；构建结果检查点 `170b49bf72e5e84020795a351b5ee8069a2368b2`。
+- `oa-rebuild-20261203-r3` 远端头已由 `ls-remote` 自证为 `170b49b`；`main` 仍为 `35b20c9`。
+- 本段仅推重建分支；未写 `main`，未部署。
+
+### 双 tsc 与双构建
+
+| 项 | 结果 |
+|---|---|
+| `npm ci --no-audit --no-fund` | rc=0，275 packages |
+| `npm run typecheck:app` | rc=0 |
+| `npx tsc -p tsconfig.json` | rc=0 |
+| 第一次 `npm run build:wave3` | rc=0，Vite 5.4.21，764 modules transformed |
+| 第二次 `npm run build:wave3` | rc=0，Vite 5.4.21，764 modules transformed |
+| 双构建逐文件 sha256 | 一致，均为 123 个 `public/` 文件 |
+| `wave3-app` chunk 清单 | 两次一致，32 个 chunk |
+
+构建生成的新入口登记为 `public/assets/wave3-app-Dqyes9CO.js`；构建时 `public/index.html` 指向该入口，唯一 `type="module"` 主入口。`public/index.html` sha256 为 `be0e7cc5cf8f5bf4b73490026cc6a4ecb9180fdf8ed524ef9eac898b1d8429bb`。临时构建产物已清理，未提交 `public/`，未部署。
+
+### 全量测试
+
+完整 sparse 测试支持面（含 `skills/` 与 `eslint-rules/`）下执行：
+
+- 命令：`OUT=/tmp/oa-seg1-full2 bash tests/run_oa_wave3_full_suite.sh`
+- 结果：**573 tests / 572 pass / 0 fail / 1 skip**，rc=0。
+- 与段0基线 `573/572/0/1` 对照：新增 FAIL=0。
+- 首次不完整 sparse 运行的 3 个失败均为测试夹具缺失：`eslint-rules/no-direct-code-fetch.mjs` 未复制，以及 `skills/code-review`、`skills/write-tests` 未在 sparse 面；补齐脚本明确复制的支持面后复跑为上述正式读数，不计为产品失败。
+
+### A4 面字节对照
+
+- `git diff 35b20c99af7d86287879320836a23402df4be53c -- src worker`：空。
+- `src/execution/secret-sink.ts`：blob `2544f423d0354246d080b42a82a61e9fef541bde`，含 `MAX_EVER_SEEN_VALUES = 128`，与 main 相同。
+- `src/execution/secret-redaction.ts`：blob `026d358e26feff8d3cec6483accbe8e97ca133e3`，含 `CREDENTIAL_SHAPES`，与 main 相同。
+- `worker/src/proxy.ts`、`worker/src/ratelimit.ts` 与 main 均逐字节相同；Worker tree=`3755e761a7fcb826e531a167b827a9ea5443991b`。
+- 当前工作树 `public/` 状态干净；构建生成的 14 个未跟踪新 chunk 已清理，未进入提交。
+
+### 本段边界
+
+本段完成构建、类型检查、全量测试和 A4 面门禁；B4 横幅真机、vault hint 双态、线上入口/旧入口 404、console/network 复验归属后续真机段，尚未以本段 DONE 代替。回滚仍按既有 `public/` 恢复、报告提交 revert、旧入口恢复和部署版本回滚路径执行。
+
+OA-REBUILD-SEG1-DONE
