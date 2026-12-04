@@ -116,3 +116,65 @@ def test_non_kaggle_policy_keeps_existing_expiry():
     out = sn.apply_policy(rec, now=T0)
     assert out["expires_at"] == int(T0 + 3600)
     assert out["skip_drain"] is True  # 记录模式同样不排空
+
+
+# --- 接班只在 lost 后 / ModelScope 记录模式 ------------------------------------
+
+
+def test_takeover_only_after_lost():
+    base = {"id": "k1", "provider": "kaggle", "sentinel": True}
+    for status in ("starting", "active", "stopped", "draining"):
+        assert sn.takeover_allowed({**base, "status": status}) is False
+    assert sn.takeover_allowed({**base, "status": "lost"}) is True
+    assert sn.takeover_allowed({**base, "status": "LOST"}) is True
+    assert sn.takeover_allowed({"id": "k1", "provider": "kaggle", "status": "lost"}) is False
+
+
+def test_takeover_via_marker_without_flag():
+    marker = {"leases": {"k9": {"provider": "kaggle", "slot": 2, "mode": "busy", "since": 1}}}
+    assert sn.takeover_allowed({"id": "k9", "status": "lost"}, marker) is True
+    assert sn.takeover_allowed({"id": "k9", "status": "active"}, marker) is False
+
+
+def test_modelscope_record_mode_never_takes_over():
+    assert sn.provider_mode("modelscope") == "record"
+    assert sn.provider_mode("kaggle") == "sentinel"
+    rec = {"id": "m1", "provider": "modelscope", "sentinel": True, "status": "lost"}
+    assert sn.takeover_allowed(rec) is False
+
+
+def test_simulated_tick_sequence_takeover_and_record_mode():
+    marker = {"leases": {
+        "k1": {"provider": "kaggle", "slot": 2, "mode": "busy", "since": T0},
+        "m1": {"provider": "modelscope", "slot": 0, "mode": "busy", "since": T0},
+    }}
+    kaggle = {"id": "k1", "provider": "kaggle", "status": "active"}
+    ms = {"id": "m1", "provider": "modelscope", "status": "active"}
+    for tick in range(3):  # 活跃 tick：一律不接班
+        kaggle["status"], ms["status"] = "active", "active"
+        assert sn.takeover_allowed(kaggle, marker) is False
+        assert sn.takeover_allowed(ms, marker) is False
+        tick += 1
+    kaggle["status"] = "lost"  # lost tick：kaggle 接班，modelscope 仍关
+    ms["status"] = "lost"
+    assert sn.takeover_allowed(kaggle, marker) is True
+    assert sn.takeover_allowed(ms, marker) is False
+
+
+# --- Colab 哨兵账号排空豁免 + 标记 --------------------------------------------
+
+
+def test_colab_sentinel_accounts_exempt_and_marked():
+    assert sn.colab_sentinel_account("cozzy1147") is True
+    assert sn.colab_sentinel_account("cozzy1180") is True
+    assert sn.colab_sentinel_account("cozzy1141") is False
+    assert sn.colab_sentinel_account("x", accounts=["x"]) is True
+    rec = {"id": "c1", "provider": "colab", "account": "cozzy1147"}
+    assert sn.drain_exempt(rec) is True
+    out = sn.mark_colab_sentinel(rec)
+    assert out["sentinel"] is True and out["skip_drain"] is True
+    assert out["sentinel_account"] == "cozzy1147"
+    assert sn.drain_exempt({"provider": "colab", "account": "cozzy1141"}) is False
+    assert sn.drain_exempt({"provider": "kaggle", "account": "cozzy1147"}) is False
+    plain = {"id": "c2", "provider": "colab", "account": "cozzy1141"}
+    assert sn.mark_colab_sentinel(plain) == plain  # 非哨兵账号不标记
