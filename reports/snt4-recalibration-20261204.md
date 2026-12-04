@@ -44,3 +44,24 @@
 - 分支多 8 项 `test_recalibrate.py`（全绿）；main 比分支多 11 项其他用例（分叉后 main 新增）。
 - 结论：**分支未引入回归**，25F 全为既有环境/宿主基线失败，与 SNT-4 改动无关。
 
+## 方法总览与推导链
+
+- 模块：`harness/recalibrate.py`（仅标准库，纯函数可回放）。三路可注入输入：SNT-2 版本化参数表 `h1-params-v{N}.json`（与 `lease_params.SEED` 同构）、survival JSONL 租约观测、sessions 汇总 JSON（会话有效运行口径）。
+- 编排 `run_recalibration`：`calibration_curve`（影子校准）→ `recalibrate_phi` → `recalibrate_rul_guard` → `recalibrate_takeover` → `newsvendor_target` → `tau_matrix` → `adapt_params_v3`。所有输出 `shadow_only=True`，只写报告（md+json），**不改任何生产派发/供给参数**。
+- 预测口径：单条租约预测中断率 = `1 - S(duration)`，`S` 复用 `lease_params.survival_at`（含账号 frailty）。
+
+### Φ（H2 广义成本派发危害惩罚）再标定口径
+
+- 校准比 `ratio = Σ(n·actual_rate) / Σ(n·pred_mean)`（事件加权，比逐箱均值更稳）。
+- `Φ_raw = Φ_current × ratio`，`Φ_current` 默认 1.0；钳制到 `[0.5·Φc, 2.0·Φc]`（`PHI_SCALE_CLAMP`），超界记 `clamped=True`。
+- 语义：ratio>1 即实际中断多于预测 → 模型低估风险 → 提 Φ（更厌恶风险派发）；反之降。红箱存在时给再标定建议，但**只写报告，绝不自动改参**。
+
+### RUL 护栏门槛再标定口径
+
+- 现行 `S(H)>=0.5`（长会话护栏）；新值取 `long_survived / long_sessions`，钳制到 `[0.3, 0.9]`（`RUL_GUARD_CLAMP`）保留两位小数；`long_sessions<=0` 时保留现值并标 `stale`。
+
+### H3 接班分位数再标定口径
+
+- 现行 `S(H)<0.8` 触发接班（H=各 provider τ，取自参数表 `tau_s`）。校准因子 `k = 实际存活率 / 模型预测 S 均值`；要保持「真实存活 < 目标」触发→ 等价模型阈值 `q_new = current / k`，钳制到 `[0.5, 0.95]`（`TAKEOVER_CLAMP`）。无观测时保留现值并标 `stale`。
+
+
