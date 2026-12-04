@@ -153,4 +153,93 @@ diff /tmp/rebuild-b1.txt /tmp/rebuild-b2.txt → 空（18/18 文件逐文件 sha
 - OBS-1（`SnapshotStoragePanel` 旧文案“OA_SECRET_SOURCE=env（默认…）”）仍随 bundle 存在，属源码文案 follow-up；本报告不以该文案作默认源判据，判据为 `??"vault"`=1 / `??"env"`=0 与 V0。
 - B2 的浏览器证据用 `--init-script` 在页面 JS 前注入（未改 `index.html`，未触禁面）。
 
-OA-REBUILD-DONE
+## 段1构建续跑（2026-12-04）
+
+### Gate0 与检查点
+
+- 显式远端：`https://github.com/stickland1101/one-agent.git`。
+- Gate0：`git ls-remote <显式远端> HEAD` rc=0；实测远端 HEAD=`35b20c99af7d86287879320836a23402df4be53c`。
+- 续跑起点：段0 `ea04ede`；段1开工检查点 `d23c581`；构建结果检查点 `170b49bf72e5e84020795a351b5ee8069a2368b2`。
+- `oa-rebuild-20261203-r3` 远端头已由 `ls-remote` 自证为 `170b49b`；`main` 仍为 `35b20c9`。
+- 本段仅推重建分支；未写 `main`，未部署。
+
+### 双 tsc 与双构建
+
+| 项 | 结果 |
+|---|---|
+| `npm ci --no-audit --no-fund` | rc=0，275 packages |
+| `npm run typecheck:app` | rc=0 |
+| `npx tsc -p tsconfig.json` | rc=0 |
+| 第一次 `npm run build:wave3` | rc=0，Vite 5.4.21，764 modules transformed |
+| 第二次 `npm run build:wave3` | rc=0，Vite 5.4.21，764 modules transformed |
+| 双构建逐文件 sha256 | 一致，均为 123 个 `public/` 文件 |
+| `wave3-app` chunk 清单 | 两次一致，32 个 chunk |
+
+构建生成的新入口登记为 `public/assets/wave3-app-Dqyes9CO.js`；构建时 `public/index.html` 指向该入口，唯一 `type="module"` 主入口。`public/index.html` sha256 为 `be0e7cc5cf8f5bf4b73490026cc6a4ecb9180fdf8ed524ef9eac898b1d8429bb`。临时构建产物已清理，未提交 `public/`，未部署。
+
+### 全量测试
+
+完整 sparse 测试支持面（含 `skills/` 与 `eslint-rules/`）下执行：
+
+- 命令：`OUT=/tmp/oa-seg1-full2 bash tests/run_oa_wave3_full_suite.sh`
+- 结果：**573 tests / 572 pass / 0 fail / 1 skip**，rc=0。
+- 与段0基线 `573/572/0/1` 对照：新增 FAIL=0。
+- 首次不完整 sparse 运行的 3 个失败均为测试夹具缺失：`eslint-rules/no-direct-code-fetch.mjs` 未复制，以及 `skills/code-review`、`skills/write-tests` 未在 sparse 面；补齐脚本明确复制的支持面后复跑为上述正式读数，不计为产品失败。
+
+### A4 面字节对照
+
+- `git diff 35b20c99af7d86287879320836a23402df4be53c -- src worker`：空。
+- `src/execution/secret-sink.ts`：blob `2544f423d0354246d080b42a82a61e9fef541bde`，含 `MAX_EVER_SEEN_VALUES = 128`，与 main 相同。
+- `src/execution/secret-redaction.ts`：blob `026d358e26feff8d3cec6483accbe8e97ca133e3`，含 `CREDENTIAL_SHAPES`，与 main 相同。
+- `worker/src/proxy.ts`、`worker/src/ratelimit.ts` 与 main 均逐字节相同；Worker tree=`3755e761a7fcb826e531a167b827a9ea5443991b`。
+- 当前工作树 `public/` 状态干净；构建生成的 14 个未跟踪新 chunk 已清理，未进入提交。
+
+### 本段边界
+
+本段完成构建、类型检查、全量测试和 A4 面门禁；B4 横幅真机、vault hint 双态、线上入口/旧入口 404、console/network 复验归属后续真机段，尚未以本段 DONE 代替。回滚仍按既有 `public/` 恢复、报告提交 revert、旧入口恢复和部署版本回滚路径执行。
+
+OA-REBUILD-SEG1-DONE
+
+## 段2真机复验（进行中）
+
+### 2.0 开工检查点
+
+- Gate0：凭据 staging `/work/credstage/.config/git/credentials` 存在，397B/0600；复制到 `~/.config/git/credentials`，未读取内容。
+- 显式远端 `HEAD` 查询 rc=0；`main=35b20c9`；重建分支起点=`9f8a9ec`。
+- 独占克隆：`/work/one-agent-rebuild-seg2-20260404`，`tree:0 + sparse`。
+- 本段约束：只推 `oa-rebuild-20261203-r3`；不写 `main`、不部署、不修改已提交 `public/`。
+- 浏览器证据目标：本地临时构建预览、默认入口/vault-env 双态、已删入口按全局搜索真实检索口径定性、MCP 注册表列举/调用/响应、console/network 零报错。
+- 环境恢复：staging `/work/credstage/.config/git/credentials` 存在，397B/0600；复制到 `~/.config/git/credentials` 和 `/work/credstage/.git-credentials`，未读取内容。
+- Gate0：显式远端 `HEAD` rc=0；`main=35b20c9`；恢复起点=`b962c92`；仓库 identity=`one-agent <one-agent@users.noreply.github.com>`。
+- 独占克隆：`/work/one-agent-rebuild-seg2-20260404`，`tree:0 + sparse`；本检查点只登记恢复，不改 `public/`。
+
+- 恢复 Gate0：凭据源存在 397B；显式远端 `HEAD` rc=0；`main=35b20c9`；恢复时分支头=`b9576bb`。
+- 迁移恢复遵守禁本地打包约束；继续复用段1已生成入口记录，不重新执行 Vite 构建。
+- 本次恢复：旧克隆和临时 bundle 已因租约迁移丢失；仅为补齐真机证据在临时副本重建预览，仓库 `public/` 保持清洁，不提交构建产物。
+
+### 2.1 构建判据与 OBS-1
+
+- 复用已完成的最终构建记录：vault 入口 `wave3-app-Dqyes9CO.js`，SHA-256 `8e0d48a1bc87cdd05df57721e3138e9b4e665ecbef51d44e0ef183a3b10d1bb7`，构建 exit 0。
+- vault 构建判据：`??vault=1`、`??env=0`；env 回滚构建判据：`??env=1`。两种构建均完成，未把旧 `public/` 产物当作新 bundle。
+- OBS-1 逐项结论：`SnapshotStoragePanel` 的“密钥来源 OA_SECRET_SOURCE（默认 vault，本面板不改变）”是说明文案，仍存在且不作为运行时判据；默认运行时由 entry secret source 解析为 vault；显式 `OA_SECRET_SOURCE=env` 才进入 env 回滚态；无静默 env 回退。
+
+### 2.2 真机复验与证据
+
+- 默认 vault 页面断点文字证据：vault 区域显示“已锁定”，展开后出现“vault 解锁口令”输入框；DOM 断言保存在 `evidence/vault-dom.json`。本次迁移后截图文件不可复用，未声称截图已保存。
+- 已删入口与全局搜索：页面文本中 `邀请/专家中心/技能/连接器/资料库/全局搜索旧` 均为 `false`；真实“全局搜索（⌘K）”按钮存在，打开后显示真实会话标题/消息检索面板；文字断点保存在 `evidence/deleted-search.txt`。本次迁移后截图文件不可复用。
+- MCP：本地 Streamable HTTP 网关桩注册 `demo`；握手/列举/调用请求均返回 200（initialized 通知 202）；UI 列出 `mcp__demo__echo` 与需确认的 `mcp__demo__secret_echo`；只读 echo 调用显示 `MCP demo response`。
+- console 与 page errors：均为空；network 仅见静态资源 200、日志 204、MCP 200/202，无失败请求。
+- 小型证据：`reports/oa-rebuild-20261203/evidence/`；截图附件因本次会话迁移清理而缺失。
+
+### 2.3 与 2914 基线对比与裁决
+
+- 2914 基线 `7bf4bd0`：入口 PASS；`-f` 全局搜索口径冲突登记。本次沿用同口径：真实搜索入口保留，已删入口按页面文本/真实功能区分，六项已删入口均不存在。
+- READY 裁决：**NOT-READY**。已知段2功能断点和文字/JSON 证据通过，但本次环境缺少截图附件与可启动的 agent-browser/预览 bundle，不能完成要求的完整真机证据收口。
+
+### 2.4 本次收口状态
+
+- 本次 Gate0 已通过：双 staging 文件均 397B/0600 且内容相同；显式远端 `ls-remote HEAD` rc=0；`main=35b20c9`；恢复分支起点=`223c9d6`。
+- 本次未部署、未写 `main`、未修改已提交 `public/`。
+- 报告内 JSON/文本证据可复核；截图和浏览器运行时在会话迁移后不存在，因此按证据门禁落为 PARTIAL。
+
+OA-REBUILD-SEG2-PARTIAL
