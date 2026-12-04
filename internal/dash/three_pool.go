@@ -16,12 +16,14 @@ import (
 // contains lease health metadata only; credentials and session identifiers are
 // never copied from the source files.
 type ThreePoolState struct {
-	Sources []SupplySource  `json:"sources"`
-	Metrics []RuntimeMetric `json:"metrics"`
-	Leases  []LeaseDetail   `json:"leases"`
-	Gate    FloorGate       `json:"gate"`
-	Error   string          `json:"error,omitempty"`
-	Stale   bool            `json:"stale,omitempty"`
+	Sources      []SupplySource  `json:"sources"`
+	Metrics      []RuntimeMetric `json:"metrics"`
+	Leases       []LeaseDetail   `json:"leases"`
+	Gate         FloorGate       `json:"gate"`
+	Sentinel     SentinelMarker  `json:"sentinel"`
+	KaggleBudget KaggleBudget    `json:"kaggle_budget"`
+	Error        string          `json:"error,omitempty"`
+	Stale        bool            `json:"stale,omitempty"`
 }
 
 const threePoolCacheTTL = 60 * time.Second
@@ -104,11 +106,26 @@ func cloneThreePoolState(in *ThreePoolState) *ThreePoolState {
 		out.Leases[i].SH2h = cloneFloat(lease.SH2h)
 		out.Leases[i].RULSeconds = cloneFloat(lease.RULSeconds)
 		out.Leases[i].Busy = cloneBool(lease.Busy)
+		out.Leases[i].Register = cloneRegister(lease.Register)
 	}
+	out.Gate.Contribs = append([]FloorContrib(nil), in.Gate.Contribs...)
+	out.Sentinel = SentinelMarker{Source: in.Sentinel.Source, Leases: map[string]SentinelLease{}}
+	for k, v := range in.Sentinel.Leases {
+		out.Sentinel.Leases[k] = v
+	}
+	out.KaggleBudget = KaggleBudget{Day: in.KaggleBudget.Day, State: in.KaggleBudget.State, Accounts: append([]KaggleBudgetAccount(nil), in.KaggleBudget.Accounts...)}
 	return &out
 }
 
 func cloneFloat(in *float64) *float64 {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+func cloneRegister(in *RegisterTriple) *RegisterTriple {
 	if in == nil {
 		return nil
 	}
@@ -153,28 +170,42 @@ type RuntimeMetric struct {
 }
 
 type LeaseDetail struct {
-	Source     string   `json:"source"`
-	Account    string   `json:"account,omitempty"`
-	Backend    string   `json:"backend,omitempty"`
-	Status     string   `json:"status,omitempty"`
-	Role       string   `json:"role,omitempty"`
-	ExpiresAt  int64    `json:"expires_at,omitempty"`
-	SH30m      *float64 `json:"s_h_30m,omitempty"`
-	SH2h       *float64 `json:"s_h_2h,omitempty"`
-	RULSeconds *float64 `json:"rul_s,omitempty"`
-	Busy       *bool    `json:"busy,omitempty"`
-	Draining   bool     `json:"draining,omitempty"`
-	Degraded   bool     `json:"degraded,omitempty"`
-	Updated    int64    `json:"updated,omitempty"`
+	Source       string          `json:"source"`
+	Account      string          `json:"account,omitempty"`
+	Backend      string          `json:"backend,omitempty"`
+	Status       string          `json:"status,omitempty"`
+	Role         string          `json:"role,omitempty"`
+	ExpiresAt    int64           `json:"expires_at,omitempty"`
+	SH30m        *float64        `json:"s_h_30m,omitempty"`
+	SH2h         *float64        `json:"s_h_2h,omitempty"`
+	RULSeconds   *float64        `json:"rul_s,omitempty"`
+	Busy         *bool           `json:"busy,omitempty"`
+	Draining     bool            `json:"draining,omitempty"`
+	Degraded     bool            `json:"degraded,omitempty"`
+	Updated      int64           `json:"updated,omitempty"`
+	Sentinel     bool            `json:"sentinel,omitempty"`
+	SentinelMode string          `json:"sentinel_mode,omitempty"`
+	Site         string          `json:"site,omitempty"`
+	QueueLatency string          `json:"queue_latency,omitempty"`
+	Register     *RegisterTriple `json:"register,omitempty"`
+}
+
+type FloorContrib struct {
+	Source        string `json:"source"`
+	Serviceable   int    `json:"serviceable"`
+	SentinelCount int    `json:"sentinel_count"`
+	Counted       int    `json:"counted"` // floor 口径内计数（哨兵不计）
 }
 
 type FloorGate struct {
-	Known                bool   `json:"known"`
-	IncludeLeasedPools   bool   `json:"include_leased_pools"`
-	CurrentFloorCount    int    `json:"current_floor_count"`
-	ColabOnlyServiceable int    `json:"colab_only_serviceable"`
-	AllPoolsServiceable  int    `json:"all_pools_serviceable"`
-	Text                 string `json:"text"`
+	Known                bool           `json:"known"`
+	Configured           bool           `json:"configured"` // include_leased_pools 键是否显式配置
+	IncludeLeasedPools   bool           `json:"include_leased_pools"`
+	CurrentFloorCount    int            `json:"current_floor_count"`
+	ColabOnlyServiceable int            `json:"colab_only_serviceable"`
+	AllPoolsServiceable  int            `json:"all_pools_serviceable"`
+	Contribs             []FloorContrib `json:"contribs,omitempty"`
+	Text                 string         `json:"text"`
 }
 
 type leaseParamsFile struct {
