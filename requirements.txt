@@ -4,6 +4,8 @@
 google-auth==2.62.2
 google-auth-oauthlib==1.5.0
 mcp-server-colab-exec==0.1.0
+kaggle==2.2.5
+six==1.17.0
 # rclone 是外部二进制依赖（vault 备份用），不是 pip 包；最低 1.60：
 #   apt install rclone 或见 https://rclone.org/downloads/
 #   本机 /usr/bin/rclone v1.60.1-DEV

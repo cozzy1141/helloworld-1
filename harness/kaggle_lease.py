@@ -66,9 +66,9 @@ SESSION_MAX_S = 12 * 3600
 DRAIN_AT_S = 11 * 3600
 DEFAULT_DRAIN_GRACE_S = 300
 #: push 后多久还没 running 判 REGISTER 超时。
-DEFAULT_REGISTER_TIMEOUT_S = 1800
-#: QUEUED 超过该时长判排队超时（attempt3 实测 >69 分钟仍 QUEUED，health 503）。
-DEFAULT_QUEUE_TIMEOUT_S = 900
+DEFAULT_REGISTER_TIMEOUT_S = 5400
+#: QUEUED 超过该时长判排队超时；与宿主侧超时窗口保持一致。
+DEFAULT_QUEUE_TIMEOUT_S = 3600
 #: 接班退避：首次立即试，失败后 base 起翻倍，封顶 max。
 DEFAULT_SUCCESSOR_BACKOFF_S = 30
 DEFAULT_SUCCESSOR_BACKOFF_MAX_S = 600
@@ -83,7 +83,7 @@ DEFAULT_ACCOUNTS_FILE = HARNESS_DIR / "kaggle-accounts.json"
 DEFAULT_BOOTSTRAP = HARNESS_DIR.parent / "kaggle" / "bootstrap.py"
 DEFAULT_CLAIM_URL = "https://colab.uglycat.cc/v1/executor/claim"
 DEFAULT_CLAIM_BACKEND = "kaggle"
-DEFAULT_CLAIM_TTL_S = 1800
+DEFAULT_CLAIM_TTL_S = 5400
 NONCE_DATASET_PREFIX = "bridge-nonce-"
 DEFAULT_LEASE_FILE = "~/.config/bridge/kaggle-lease.json"
 STATE_FILENAME = "kaggle-lease-state.json"
@@ -650,6 +650,7 @@ def _push_env(account: KaggleAccount, nonce_env: dict[str, str], cfg: KaggleLeas
     env = os.environ.copy()
     env["KAGGLE_USERNAME"] = user
     env["KAGGLE_KEY"] = key
+    env["KAGGLE_API_TOKEN"] = key
     env["BRIDGE_LEASE_TTL_S"] = str(cfg.session_max_s)
     env.update(nonce_env)
     return env
@@ -703,7 +704,8 @@ class CliKaggleApi:
             self.datasets_version(dataset, env)
 
     def datasets_delete(self, ref: str, env: dict[str, str]) -> None:
-        self._run(["datasets", "delete", "-d", ref, "-y"], env, timeout=120)
+        # Kaggle CLI 2.x takes the dataset ref as a positional argument.
+        self._run(["datasets", "delete", ref, "-y"], env, timeout=120)
 
 
 # —— 控制器 ——
@@ -751,14 +753,21 @@ class KaggleLeaseController:
         account = self._account(rec.get("account") or "") or KaggleAccount(
             slug=rec.get("account") or ""
         )
+        env = self._env(account)
         try:
-            self.api.datasets_delete(ref, self._env(account))
+            self.api.datasets_delete(ref, env)
         except Exception as exc:  # noqa: BLE001 — cleanup failure is recorded, never swallowed
+            detail = _redact(
+                str(exc),
+                env.get("KAGGLE_KEY", ""),
+                env.get("KAGGLE_API_TOKEN", ""),
+                env.get("KAGGLE_USERNAME", ""),
+            )[:300]
             rec["last_error"] = _redact(f"dataset_delete_failed:{type(exc).__name__}")
             rec["updated"] = now
             self._last_error = rec["last_error"]
             self.store.upsert(rec)
-            _log(f"dataset_delete_failed id={rec.get('id')} err={type(exc).__name__}")
+            _log(f"dataset_delete_failed id={rec.get('id')} err={type(exc).__name__} detail={detail}")
             return False
         rec["nonce_dataset_deleted_at"] = int(now)
         rec["nonce_dataset"] = ""

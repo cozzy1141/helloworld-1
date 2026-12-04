@@ -46,10 +46,10 @@ try:  # Linux 容器内一定有；其它平台退化为进程内锁
 except ImportError:  # pragma: no cover - 仅非 POSIX 平台
     fcntl = None  # type: ignore[assignment]
 
-#: 默认存活 10 分钟；上限 1 小时，避免误发长期凭据。
+#: 默认存活 10 分钟；上限 2 小时，避免误发长期凭据。
 DEFAULT_TTL_S = 600
 MIN_TTL_S = 1
-MAX_TTL_S = 3600
+MAX_TTL_S = 7200
 #: 256 位随机 → token_urlsafe 约 43 字符，足够抗爆破。
 NONCE_BYTES = 32
 STORE_FILENAME = "claim-nonces.json"
@@ -251,7 +251,7 @@ def _parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
     pi = sub.add_parser("issue", help="签发一个一次性 nonce（stdout 只打印明文）")
     pi.add_argument("--backend", required=True, help="绑定的 backend 名，如 kaggle")
-    pi.add_argument("--ttl", type=int, default=DEFAULT_TTL_S, help="存活秒数（1..3600）")
+    pi.add_argument("--ttl", type=int, default=DEFAULT_TTL_S, help="存活秒数（1..7200）")
     sub.add_parser("pending", help="打印未使用且未过期的 nonce 数")
     return p
 
