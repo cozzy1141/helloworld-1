@@ -199,3 +199,14 @@ diff /tmp/rebuild-b1.txt /tmp/rebuild-b2.txt → 空（18/18 文件逐文件 sha
 本段完成构建、类型检查、全量测试和 A4 面门禁；B4 横幅真机、vault hint 双态、线上入口/旧入口 404、console/network 复验归属后续真机段，尚未以本段 DONE 代替。回滚仍按既有 `public/` 恢复、报告提交 revert、旧入口恢复和部署版本回滚路径执行。
 
 OA-REBUILD-SEG1-DONE
+
+## 段2真机复验（进行中）
+
+### 2.0 开工检查点
+
+- Gate0：凭据 staging `/work/credstage/.config/git/credentials` 存在，397B/0600；复制到 `~/.config/git/credentials`，未读取内容。
+- 显式远端 `HEAD` 查询 rc=0；`main=35b20c9`；重建分支起点=`9f8a9ec`。
+- 独占克隆：`/work/one-agent/rebuild-seg2-20261204T012730Z`，`tree:0 + sparse`。
+- 本段约束：只推 `oa-rebuild-20261203-r3`；不写 `main`、不部署、不修改已提交 `public/`。
+- 浏览器证据目标：本地临时构建预览、默认入口/vault-env 双态、已删入口按全局搜索真实检索口径定性、MCP 注册表列举/调用/响应、console/network 零报错。
+
