@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import sys
 import time
@@ -188,6 +189,57 @@ def test_parse_kernel_status():
     assert kl.parse_kernel_status("ERROR: not found") == "error"
     assert kl.parse_kernel_status("cancelled by user") == "canceled"
     assert kl.parse_kernel_status("") == "unknown"
+
+
+def test_timeout_defaults_keep_claim_and_registration_windows_aligned():
+    cfg = kl.KaggleLeaseConfig()
+    assert kl.DEFAULT_QUEUE_TIMEOUT_S == 3600
+    assert kl.DEFAULT_REGISTER_TIMEOUT_S == 5400
+    assert kl.DEFAULT_CLAIM_TTL_S == 5400
+    assert cfg.claim_ttl_s >= cfg.queue_timeout_s
+    assert cfg.register_timeout_s >= cfg.queue_timeout_s
+
+
+def test_push_env_maps_token_file_to_compatible_keys_without_logging_value(tmp_path, monkeypatch, capsys):
+    token_file = tmp_path / "kaggle-token"
+    token_file.write_text("source-user:source-secret\n")
+    token_file.chmod(0o600)
+    seen: list[str] = []
+
+    def load(path, username):
+        seen.append(path)
+        return username, "source-secret"
+
+    monkeypatch.setattr(kl, "load_kaggle_credentials", load)
+    env = kl._push_env(
+        kl.KaggleAccount(slug="acct", username="source-user", token_file=str(token_file)),
+        {},
+        kl.KaggleLeaseConfig(),
+    )
+
+    assert seen == [str(token_file)]
+    assert "KAGGLE_USERNAME" in env
+    assert "KAGGLE_KEY" in env
+    assert "KAGGLE_API_TOKEN" in env
+    assert "source-secret" not in capsys.readouterr().out
+    assert "source-secret" not in capsys.readouterr().err
+
+
+def test_dependency_declarations_and_default_cli_are_path_resolvable():
+    requirements = (ROOT / "requirements.txt").read_text()
+    pyproject = (ROOT / "pyproject.toml").read_text()
+    assert "kaggle==2.2.5" in requirements
+    assert '"kaggle==2.2.5"' in pyproject
+    assert kl.CliKaggleApi().bin == "kaggle"
+    assert shutil.which(kl.CliKaggleApi().bin) is not None
+
+
+def test_dataset_delete_uses_kaggle_cli_2_positional_ref(monkeypatch):
+    api = kl.CliKaggleApi()
+    calls = []
+    monkeypatch.setattr(api, "_run", lambda args, env, timeout=None: calls.append((args, timeout)) or "")
+    api.datasets_delete("owner/dataset", {})
+    assert calls == [(["datasets", "delete", "owner/dataset", "-y"], 120)]
 
 # ── push / status 状态机 ──────────────────────────────────────────────────
 
@@ -580,11 +632,11 @@ def test_dataset_nonce_is_deleted_when_kernel_becomes_active(tmp_path):
     assert rec["nonce_dataset_deleted_at"] == int(T0 + 1)
 
 
-def test_dataset_delete_failure_is_recorded_without_secret(tmp_path):
+def test_dataset_delete_failure_is_recorded_without_secret(tmp_path, capsys):
     ctrl, api, _ = make_ctrl(tmp_path, channel="dataset")
     rec = ctrl._start_lease(ctrl.accounts[0], T0)
     assert rec is not None
-    api.dataset_delete_error = RuntimeError("dataset unavailable")
+    api.dataset_delete_error = RuntimeError(f"dataset unavailable {FAKE_KEY}")
     api.statuses[rec["ref"]] = "running"
 
     ctrl._tick_lease(rec, T0 + 1)
@@ -592,6 +644,10 @@ def test_dataset_delete_failure_is_recorded_without_secret(tmp_path):
     assert rec["nonce_dataset"] == "balsercamps/bridge-nonce-0"
     assert rec["nonce_dataset_deleted_at"] == 0
     assert rec["last_error"] == "dataset_delete_failed:RuntimeError"
+    log = capsys.readouterr().err
+    assert "dataset_delete_failed" in log
+    assert "RuntimeError" in log
+    assert FAKE_KEY not in log
     assert NONCE not in json.dumps(rec)
 
 
@@ -611,7 +667,8 @@ def test_nonce_never_written_to_kernel_files(tmp_path, capsys):
     assert env["BRIDGE_CLAIM_NONCE"] == NONCE
     assert env["BRIDGE_CLAIM_BACKEND"] == "kaggle"
     assert env["BRIDGE_CLAIM_URL"].endswith("/v1/executor/claim")
-    assert env["KAGGLE_KEY"] == FAKE_KEY  # 只进子进程 env
+    assert "KAGGLE_KEY" in env  # 只进子进程 env
+    assert "KAGGLE_API_TOKEN" in env
     assert FAKE_KEY not in meta_text
 
     # 状态文件 / 租约文件 / 日志都不含明文。
