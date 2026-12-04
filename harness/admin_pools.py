@@ -339,3 +339,43 @@ def build_card(
         "lost_reason": str(rec.get("lost_reason") or ""),
         "generation": int(_number(rec.get("generation"), 1)),
     }
+
+
+def survival_log_tail(path: str | Path, limit: int = 20) -> list[dict[str, Any]]:
+    """生存日志（JSONL）尾部 N 条；缺文件返回空表。只取非敏感字段。"""
+    if not path:
+        return []
+    try:
+        lines = Path(path).expanduser().read_text().splitlines()
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for line in lines[-max(1, limit) * 4:]:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        out.append({
+            "ts": _number(row.get("ts") or row.get("time") or row.get("at"), 0),
+            "provider": str(row.get("provider") or row.get("kind") or ""),
+            "mode": str(row.get("mode") or ""),
+            "event": str(row.get("event") or row.get("type") or row.get("status") or ""),
+        })
+    return out[-max(1, limit):]
+
+
+def _pool_state_file(provider: str, paths: PoolPaths) -> str:
+    return {
+        "kaggle": paths.kaggle_state_file,
+        "modelscope": paths.modelscope_state_file,
+        "survival": paths.survival_state_file,
+    }[provider]
+
+
+def _pool_budget_file(provider: str, paths: PoolPaths) -> str:
+    return {
+        "kaggle": paths.kaggle_budget_file,
+        "modelscope": paths.modelscope_budget_file,
+    }.get(provider, "")
