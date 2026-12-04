@@ -401,3 +401,64 @@ def snapshot_pool(provider: str, paths: PoolPaths, now: float | None = None) -> 
         "sentinel_enabled": [k for k in marker.get("leases", {})],
         "survival_log": survival_log_tail(paths.survival_log_file, 12) if provider == "survival" else [],
     }
+
+
+# —— 池控制操作（文件态池直接改状态文件；survival 由 admin 的 LeaseManager 接管）——
+
+
+class PoolError(Exception):
+    def __init__(self, message: str, error_code: str = "pool_error", status: int = 400) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.status = status
+
+
+def _require_pool_provider(provider: str) -> str:
+    if provider not in POOL_PROVIDERS:
+        raise PoolError(f"该操作只支持 kaggle/modelscope 池：{provider}", "bad_provider", 404)
+    return provider
+
+
+def _require_lease_id(lease_id: str) -> str:
+    if not LEASE_ID_RE.match(lease_id or ""):
+        raise PoolError("非法租约 id", "bad_lease_id")
+    return lease_id
+
+
+def stop_pool_lease(provider: str, lease_id: str, paths: PoolPaths, now: float) -> dict[str, Any]:
+    """停租约：状态落 stopped + 摘哨兵标记；返回更新后的记录。"""
+    _require_pool_provider(provider)
+    _require_lease_id(lease_id)
+    state = _pool_state_file(provider, paths)
+    rows = load_pool_leases(state)
+    rec = rows.get(lease_id)
+    if rec is None:
+        raise PoolError(f"没有这个租约：{lease_id}", "lease_not_found", 404)
+    rec["status"] = "stopped"
+    rec["lost_reason"] = "manual_stop"
+    rec["updated"] = int(now)
+    rec["sentinel"] = False
+    rows[lease_id] = rec
+    save_pool_leases(state, rows, now)
+    set_marker_lease(lease_id, provider=provider, enabled=False, now=now, path=paths.sentinel_marker_file)
+    return dict(rec)
+
+
+def takeover_pool_lease(provider: str, lease_id: str, paths: PoolPaths, now: float) -> dict[str, Any]:
+    """接班：当前租约标 draining 让位，由控制器开后继接班。"""
+    _require_pool_provider(provider)
+    _require_lease_id(lease_id)
+    state = _pool_state_file(provider, paths)
+    rows = load_pool_leases(state)
+    rec = rows.get(lease_id)
+    if rec is None:
+        raise PoolError(f"没有这个租约：{lease_id}", "lease_not_found", 404)
+    if rec.get("status") not in ("active", "starting", "queued", "draining"):
+        raise PoolError(f"租约当前状态 {rec.get('status')} 不能接班", "bad_state", 409)
+    rec["draining"] = True
+    rec["draining_since"] = int(now)
+    rec["role"] = "draining"
+    rec["updated"] = int(now)
+    rows[lease_id] = rec
+    save_pool_leases(state, rows, now)
+    return dict(rec)
