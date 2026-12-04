@@ -1,0 +1,10 @@
+{"account": "kaggle-acct-a", "data": {"backend": "kaggle-a", "predecessor": "", "slot": 0}, "event": "register_start", "lease_id": "T104708", "provider": "kaggle", "seq": 1, "ts": 1800000000.0, "ts_iso": "2027-01-15T08:00:00.000+00:00"}
+{"account": "kaggle-acct-a", "data": {"latency_s": 60}, "event": "queued", "lease_id": "T104708", "provider": "kaggle", "seq": 2, "ts": 1800000060.0, "ts_iso": "2027-01-15T08:01:00.000+00:00"}
+{"account": "kaggle-acct-a", "data": {"queue_latency_s": 540}, "event": "running", "lease_id": "T104708", "provider": "kaggle", "seq": 3, "ts": 1800000540.0, "ts_iso": "2027-01-15T08:09:00.000+00:00"}
+{"account": "kaggle-acct-a", "data": {"queue_latency_s": 540}, "event": "active", "lease_id": "T104708", "provider": "kaggle", "seq": 4, "ts": 1800000600.0, "ts_iso": "2027-01-15T08:10:00.000+00:00"}
+{"account": "kaggle-acct-a", "data": {}, "event": "alive", "lease_id": "T104708", "provider": "kaggle", "seq": 5, "ts": 1800001200.0, "ts_iso": "2027-01-15T08:20:00.000+00:00"}
+{"account": "kaggle-acct-a", "data": {}, "event": "alive", "lease_id": "T104708", "provider": "kaggle", "seq": 6, "ts": 1800001800.0, "ts_iso": "2027-01-15T08:30:00.000+00:00"}
+{"account": "kaggle-acct-a", "data": {}, "event": "draining", "lease_id": "T104708", "provider": "kaggle", "seq": 7, "ts": 1800039600.0, "ts_iso": "2027-01-15T19:00:00.000+00:00"}
+{"account": "kaggle-acct-a", "data": {"cause": "drained", "lost": false}, "event": "death", "lease_id": "T104708", "provider": "kaggle", "seq": 8, "ts": 1800039900.0, "ts_iso": "2027-01-15T19:05:00.000+00:00"}
+{"account": "kaggle-acct-a", "data": {"gap_s": 62, "successor_id": "T104709"}, "event": "successor_start", "lease_id": "T104708", "provider": "kaggle", "seq": 9, "ts": 1800039962.0, "ts_iso": "2027-01-15T19:06:02.000+00:00"}
+{"account": "kaggle-acct-a", "data": {"backend": "kaggle-a", "predecessor": "T104708", "slot": 0}, "event": "register_start", "lease_id": "T104709", "provider": "kaggle", "seq": 1, "ts": 1800039962.0, "ts_iso": "2027-01-15T19:06:02.000+00:00"}

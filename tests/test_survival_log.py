@@ -103,3 +103,80 @@ def test_record_never_raises(log_path):
     blocker = log_path.parent / "blocker"
     blocker.write_text("x")
     assert sl.record("kaggle", "a", "L2", sl.EVENT_ACTIVE, path=blocker / "f.jsonl") is False
+
+
+def _full_lease_log(log_path):
+    log = sl.SurvivalEventLog(log_path)
+    log.append("kaggle", "acct", "L1", sl.EVENT_REGISTER_START, ts=T0)
+    log.append("kaggle", "acct", "L1", sl.EVENT_QUEUED, ts=T0 + 60)
+    log.append("kaggle", "acct", "L1", sl.EVENT_RUNNING, ts=T0 + 540)
+    log.append("kaggle", "acct", "L1", sl.EVENT_ACTIVE, ts=T0 + 600)
+    log.append("kaggle", "acct", "L1", sl.EVENT_ALIVE, ts=T0 + 1200)
+    log.append("kaggle", "acct", "L1", sl.EVENT_DEATH, {"cause": "kernel_error", "lost": True}, ts=T0 + 5000)
+    log.append("kaggle", "acct", "L1", sl.EVENT_SUCCESSOR, {"successor_id": "L2", "gap_s": 45}, ts=T0 + 5045)
+    return log
+
+
+def test_fold_full_record(log_path):
+    log = _full_lease_log(log_path)
+    rec = log.fold("L1", now=T0 + 6000)
+    assert rec["provider"] == "kaggle" and rec["account"] == "acct" and rec["lease_id"] == "L1"
+    assert rec["queue_s"] == 540.0 and rec["register_s"] == 600.0 and rec["t_register"] == T0 + 600
+    assert rec["last_alive"] == T0 + 1200
+    assert rec["death_interval"] == 4400.0 and rec["death_cause"] == "kernel_error"
+    assert rec["successor_gap"] == 45.0
+    assert rec["busy_timeline"] == [[T0 + 600, T0 + 5000]]
+    assert rec["starts_24h"] == 1 and rec["regime"] == "lost"
+    assert rec["sessions"] == [] and rec["checkpoint_loss_min"] is None
+
+
+def test_fold_death_interval_and_planned_regime(log_path):
+    log = sl.SurvivalEventLog(log_path)
+    log.append("colab", "acct", "C1", sl.EVENT_REGISTER_START, ts=T0)
+    log.append("colab", "acct", "C1", sl.EVENT_ACTIVE, {"pi_version": "0.9.1"}, ts=T0 + 30)
+    log.append("colab", "acct", "C1", sl.EVENT_DRAINING, ts=T0 + 39600)
+    log.append("colab", "acct", "C1", sl.EVENT_DEATH, {"cause": "drained", "lost": False}, ts=T0 + 39900)
+    rec = log.fold("C1", now=T0 + 40000)
+    assert rec["queue_s"] == 30.0 and rec["register_s"] == 30.0
+    assert rec["death_interval"] == 39870.0 and rec["regime"] == "planned"
+    assert rec["busy_timeline"] == [[T0 + 30, T0 + 39900]]
+    assert rec["pi_version"] == "0.9.1"
+
+
+def test_sessions_join_and_checkpoint_loss(log_path):
+    log = _full_lease_log(log_path)
+    sessions = [
+        {"session_id": "s1", "lease_id": "L1", "started_at": T0 + 700,
+         "last_checkpoint_at": T0 + 4800, "pi_version": "0.9.1"},
+        {"session_id": "s2", "lease_id": "OTHER", "started_at": T0, "last_checkpoint_at": T0},
+    ]
+    rec = log.fold("L1", sessions=sessions, now=T0 + 6000)
+    assert [s["session_id"] for s in rec["sessions"]] == ["s1"]
+    assert abs(rec["checkpoint_loss_min"] - (5000 - 4800) / 60.0) < 1e-3
+    assert rec["pi_version"] == "0.9.1"
+
+
+def test_load_sessions_skips_bad_lines(tmp_path):
+    sp = tmp_path / "sessions.jsonl"
+    sp.write_text('{"session_id": "s1", "lease_id": "L1"}\nnot-json\n{"session_id": "s2"}\n')
+    sess = sl.load_sessions(sp)
+    assert [s["session_id"] for s in sess] == ["s1", "s2"]
+    assert sl.load_sessions(tmp_path / "missing.jsonl") == []
+
+
+def test_t104708_fixture_fold():
+    """真实 Kaggle T104708 事件序列 fixture 的离线 fold 证据。"""
+    fixture = ROOT / "tests" / "fixtures" / "survival-t104708-events.jsonl"
+    log = sl.SurvivalEventLog(fixture)
+    rec = log.fold("T104708", now=T0 + 40000)
+    assert rec["provider"] == "kaggle" and rec["account"] == "kaggle-acct-a"
+    assert rec["queue_s"] == 540.0 and rec["register_s"] == 600.0
+    assert rec["t_register"] == T0 + 600 and rec["last_alive"] == T0 + 1800
+    assert rec["death_cause"] == "drained" and rec["regime"] == "planned"
+    assert rec["death_interval"] == 39300.0
+    assert rec["successor_gap"] == 62.0
+    assert rec["busy_timeline"] == [[T0 + 600, T0 + 39900]]
+    assert rec["starts_24h"] == 2  # T104708 + T104709 两次起租都在 24h 窗口内
+    all_recs = log.fold_all(now=T0 + 40000)
+    assert set(all_recs) == {"T104708", "T104709"}
+    assert all_recs["T104709"]["regime"] == "active"
