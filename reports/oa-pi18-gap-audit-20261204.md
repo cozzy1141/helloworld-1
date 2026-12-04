@@ -44,6 +44,40 @@ cd repo && git sparse-checkout init --cone \
 - 其余差异全部落在构建产物（`public/assets/index-*.js`）与测试/脚本的样板行、`reports/oa-obs-a-fix-20261204.md`（分支未含）。
 - **结论**：审计对象（agent 运行时、工具、MCP、provider、会话、压缩、执行后端）在两棵树上等价，故「one-agent 已实现面」的取证在本分支进行即等价于对 `main @ fca91a7` 取证。
 
+### 0.3b 二次接力复验（2026-12-05，工作区重建后）
+
+上一轮的工作区被清理（`/work/one-agent/repo` 不存在），本轮全程重做门禁并重克隆，**不复用任何旧产物**：
+
+| 步骤 | 结果 |
+|---|---|
+| 凭据 | `cp /work/credstage/.config/git/credentials` → 0600（397 B） |
+| `git ls-remote` | **rc=0** |
+| 重克隆 | `--filter=tree:0 --depth 1 --branch audit/oa-pi18-gap-20261204` rc=0，HEAD=`e196b0c`（段 2 已包含） |
+| sparse-checkout | cone 模式，`src worker scripts reports skills prompts public eval tests original .` |
+
+**基线漂移复验**：本轮 `ls-remote` 实测 `main` 已由冻结基线 `fca91a7` 前进到 **`e47c6e3`**。复验结论——审计面**未受漂移影响**：
+
+```
+git diff --stat refs/remotes/origin/main HEAD -- src worker schema.sql package.json
+  → src/config/prompts.ts | 7 ++++---   (仅此一个文件)
+```
+
+即本报告对 `fca91a7` 的取证结论**同样成立于 main 当前 HEAD `e47c6e3`**。下游 `src`/`worker` 面在两次实测中均未变化。
+
+**关键取证行复核（本轮逐行重读，非沿用上轮记忆）**：
+
+```
+src/mcp/client.ts:159      const DEFAULT_PROTOCOL = "2025-06-18";
+src/mcp/client.ts:215        private nextId = 1;
+src/mcp/client.ts:350          const id = this.nextId++;
+src/mcp/client.ts:422          const match = messages.find((message) => message.id === requestId) ??
+src/execution/backends.ts:152    exitCode: timedOut || cancelled ? null : exitCode,
+src/execution/backends.ts:155-160  truncated: { stdout, stderr, *DroppedBytes }
+src/compaction/entries.ts:255     export function getBranchEntries(...)   // 迭代 while，无递归
+```
+
+全树计数复核：`2026-07-28` / `subscriptions/listen` / `server/discover` → **0 命中**；`notices.` / `generateImages` / `appendUsage` → **0 命中**。
+
 ### 0.4 分段与推送计划
 
 | 段 | 内容 | marker 前置条件 |
