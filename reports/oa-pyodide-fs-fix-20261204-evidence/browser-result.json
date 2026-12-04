@@ -1,0 +1,58 @@
+{
+  "rows": [
+    {
+      "id": "first_execution",
+      "ok": true,
+      "detail": {
+        "exitCode": 0,
+        "stdout": "OA_FIRST 42\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "write_before_refresh",
+      "ok": true,
+      "detail": {
+        "exitCode": 0,
+        "stdout": "WRITE_OK\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "file_io_after_refresh",
+      "ok": true,
+      "detail": {
+        "exitCode": 0,
+        "stdout": "OA_REFRESH_42\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "exception_recovery",
+      "ok": true,
+      "detail": {
+        "errorExitCode": 1,
+        "errorStderr": "Traceback (most recent call last):\n  File \"/lib/python314.zip/_pyodide/_base.py\", line 619, in eval_code_async\n    await CodeRunner(\n    ...<10 lines>...\n    .run_async(globals, locals)\n  File \"/lib/python314.zip/_pyodide/_base.py\", line 420, in run_async\n    coroutine = eval(self.code, globals, locals)\n  File \"<exec>\", line 1, in <module>\nValueError: OA_UI_BOOM\n",
+        "recoveredExitCode": 0,
+        "recoveredStdout": "OA_RECOVERED\n"
+      }
+    },
+    {
+      "id": "hard_timeout_recovery",
+      "ok": true,
+      "detail": {
+        "timedOut": true,
+        "exitCode": null,
+        "elapsedMs": 1501,
+        "stdout": "start\n",
+        "stderr": "\nETIMEOUT: python execution exceeded 1500ms and the Pyodide worker was terminated (browser-side hard kill; partial output above is kept). The runtime is re-created on the next call.\n",
+        "readyAfterKill": false,
+        "recoveryExitCode": 0,
+        "recoveryStdout": "recovered\n"
+      }
+    }
+  ],
+  "allOk": true,
+  "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+  "totalMs": 19274
+}
