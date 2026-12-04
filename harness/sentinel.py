@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import os
 import time
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _dist_version
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,11 @@ SURVIVAL_LOG_ENV = "COLAB_LAB_SURVIVAL_LOG"
 SENTINEL_MAX_AGE_S = 14 * 24 * 3600
 SENTINEL_DEATH_LIMIT = 20
 KAGGLE_SENTINEL_MAX_S = 13 * 3600
+LEASE_LOST = "lost"
+RECORD_MODE_PROVIDERS = frozenset({"modelscope"})
+COLAB_SENTINEL_ACCOUNTS = ("cozzy1147", "cozzy1180")
+PI_VERSION_ENV = "PI_VERSION"
+EVENT_LOG_ENV = "COLAB_LAB_SENTINEL_EVENT_LOG"
 
 
 def _number(value: Any, default: float = 0.0) -> float:
@@ -128,8 +135,49 @@ def generation_mode(generation: int, busy_on_even: bool = True) -> str:
 
 
 def colab_sentinel_account(account: str, accounts: list[str] | tuple[str, ...] = ()) -> bool:
-    configured = set(accounts or ("cozzy1147", "cozzy1180"))
+    configured = set(accounts or COLAB_SENTINEL_ACCOUNTS)
     return str(account) in configured
+
+
+def provider_mode(provider: str) -> str:
+    """``record`` providers (modelscope) only observe; takeover stays off."""
+    return "record" if str(provider).lower() in RECORD_MODE_PROVIDERS else "sentinel"
+
+
+def takeover_allowed(rec: dict[str, Any], marker: Any = None) -> bool:
+    """Sentinel takeover (接班) fires only after the lease is lost.
+
+    Record-mode providers (modelscope) never trigger a takeover; the marker
+    only records state there.
+    """
+    if not is_sentinel(rec, marker):
+        return False
+    if provider_mode(sentinel_provider(rec)) == "record":
+        return False
+    return str(rec.get("status") or "").lower() == LEASE_LOST
+
+
+def drain_exempt(rec: dict[str, Any]) -> bool:
+    """Colab sentinel accounts are exempt from drain (排空豁免)."""
+    if sentinel_provider(rec) != "colab":
+        return False
+    account = str(rec.get("account") or rec.get("id") or "")
+    return colab_sentinel_account(account)
+
+
+def mark_colab_sentinel(rec: dict[str, Any]) -> dict[str, Any]:
+    """Mark a Colab lease record as a sentinel account (drain-exempt)."""
+    if drain_exempt(rec):
+        account = str(rec.get("account") or rec.get("id") or "")
+        rec["sentinel"] = True
+        rec["skip_drain"] = True
+        rec["sentinel_account"] = account
+    return rec
+
+
+def kaggle_sentinel_mode(rec: dict[str, Any]) -> str:
+    """busy/idle rotates by generation for the Kaggle sentinel slot."""
+    return generation_mode(int(_number(rec.get("generation"), 0)))
 
 
 def survival_death_count(path: str | Path | None, provider: str, mode: str) -> int:
@@ -180,3 +228,80 @@ def apply_policy(rec: dict[str, Any], now: float | None = None) -> dict[str, Any
     rec["sentinel"] = True
     rec.setdefault("sentinel_mode", "busy")
     return rec
+
+
+def should_disable(
+    rec: dict[str, Any], now: float, *, death_count: int, enabled_since: float | None = None
+) -> bool:
+    """Stop counting once a layer hits SENTINEL_DEATH_LIMIT deaths or 14 days."""
+    return bool(disabled_reason(rec, now, death_count=death_count, enabled_since=enabled_since))
+
+
+def detect_pi_version() -> str:
+    """Best-effort pi version: env first, then installed package metadata."""
+    env_version = str(
+        os.environ.get(PI_VERSION_ENV) or os.environ.get("COLAB_LAB_PI_VERSION") or ""
+    ).strip()
+    if env_version:
+        return env_version
+    for dist in ("pi-coding-agent", "@earendil-works/pi-coding-agent"):
+        try:
+            return _dist_version(dist)
+        except PackageNotFoundError:
+            continue
+    return ""
+
+
+def record_event(
+    path: str | Path | None,
+    *,
+    event: str,
+    provider: str = "",
+    lease_id: str = "",
+    mode: str = "",
+    regime: str = "",
+    pi_version: str | None = None,
+    now: float | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Append one JSONL event row carrying pi_version and regime fields."""
+    row: dict[str, Any] = {
+        "ts": int(now if now is not None else time.time()),
+        "event": str(event),
+        "provider": str(provider),
+        "lease_id": str(lease_id),
+        "mode": str(mode),
+        "regime": str(regime),
+        "pi_version": str(pi_version if pi_version is not None else detect_pi_version()),
+    }
+    row.update(extra)
+    target = Path(path or os.environ.get(EVENT_LOG_ENV, "")).expanduser()
+    if not str(target):
+        return row
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    return row
+
+
+def regime_event(
+    path: str | Path | None,
+    regime: str,
+    *,
+    provider: str = "",
+    lease_id: str = "",
+    mode: str = "",
+    pi_version: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record a regime change event with pi_version attached."""
+    return record_event(
+        path,
+        event="regime",
+        provider=provider,
+        lease_id=lease_id,
+        mode=mode,
+        regime=regime,
+        pi_version=pi_version,
+        now=now,
+    )
