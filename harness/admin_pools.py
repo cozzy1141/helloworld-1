@@ -462,3 +462,57 @@ def takeover_pool_lease(provider: str, lease_id: str, paths: PoolPaths, now: flo
     rows[lease_id] = rec
     save_pool_leases(state, rows, now)
     return dict(rec)
+
+
+def set_pool_sentinel(
+    provider: str, lease_id: str, enabled: bool, paths: PoolPaths, now: float
+) -> dict[str, Any]:
+    """哨兵开关：标记文件 + 池记录双写；survival 池只写标记文件。"""
+    if provider not in PROVIDERS:
+        raise PoolError(f"未知池：{provider}", "bad_provider", 404)
+    _require_lease_id(lease_id)
+    doc = set_marker_lease(
+        lease_id, provider=provider, enabled=enabled, now=now, path=paths.sentinel_marker_file
+    )
+    state = _pool_state_file(provider, paths)
+    if provider in POOL_PROVIDERS:
+        rows = load_pool_leases(state)
+        rec = rows.get(lease_id)
+        if rec is None:
+            raise PoolError(f"没有这个租约：{lease_id}", "lease_not_found", 404)
+        rec["sentinel"] = bool(enabled)
+        rec["sentinel_since"] = int(now) if enabled else 0
+        rec["updated"] = int(now)
+        rows[lease_id] = rec
+        save_pool_leases(state, rows, now)
+    return {"lease_id": lease_id, "sentinel": bool(enabled), "marker_leases": sorted(doc.get("leases", {}))}
+
+
+# —— 账号导入：探针先行，凭据只落 0600 文件，永不回显 ——
+
+
+ProbeFn = Callable[[str, dict[str, Any]], tuple[bool, str]]
+
+
+def validate_import_entry(provider: str, entry: Any) -> dict[str, str]:
+    """校验单条导入项；返回归一化后的 {slug, token, ...}，token 不外泄。"""
+    if provider not in POOL_PROVIDERS:
+        raise PoolError("provider 只能是 kaggle 或 modelscope", "bad_provider")
+    if not isinstance(entry, dict):
+        raise PoolError("账号项必须是 JSON 对象", "bad_entry")
+    slug = str(entry.get("slug") or "").strip().lower()
+    if not SLUG_RE.match(slug):
+        raise PoolError("slug 只能小写字母/数字/_/-，1-32 位", "bad_slug")
+    token = str(entry.get("token") or "")
+    if len(token) < 8:
+        raise PoolError("token 太短，不是合法凭据", "bad_token")
+    out = {"slug": slug, "token": token, "note": str(entry.get("note") or "")[:200]}
+    if provider == "kaggle":
+        out["username"] = str(entry.get("username") or slug).strip() or slug
+    else:
+        site = str(entry.get("site") or "cn").strip().lower()
+        if not re.match(r"^[a-z0-9_-]{1,16}$", site):
+            raise PoolError("site 非法", "bad_site")
+        out["site"] = site
+        out["owner"] = str(entry.get("owner") or slug).strip() or slug
+    return out
