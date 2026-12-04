@@ -234,3 +234,82 @@ def _loglik_grad(
             loglik -= 0.5 * l2_beta * b * b
             grad_b[j] -= l2_beta * b
     return loglik, grad_h, grad_b
+
+
+def _flatten(log_h: list[list[float]], betas: Sequence[float]) -> list[float]:
+    return [v for row in log_h for v in row] + list(betas)
+
+
+def _unflatten(theta: Sequence[float], n_active: int) -> tuple[list[list[float]], list[float]]:
+    log_h = [list(theta[s * n_active:(s + 1) * n_active]) for s in range(N_SEGMENTS)]
+    return log_h, list(theta[N_SEGMENTS * n_active:])
+
+
+def fit_provider(
+    obs: Sequence[Obs],
+    *,
+    max_iter: int = 400,
+    tol: float = 1e-9,
+    frailty: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """单个 provider 的分段竞争风险 MLE（回溯线搜索梯度上升）。"""
+    obs = [o for o in obs if o.provider == (obs[0].provider if obs else "")]
+    if not obs:
+        raise ValueError("没有可用的租约观测")
+    causes = sorted({o.cause for o in obs if o.event})
+    if not causes:
+        raise ValueError("该 provider 无死亡事件，无法拟合")
+    cause_idx = {c: i for i, c in enumerate(causes)}
+    means, scales = _scaler(obs)
+    fr = dict(frailty or {})
+    # 初值：全局死亡率平摊到各段
+    deaths = sum(1 for o in obs if o.event)
+    exposure = sum(o.R for o in obs)
+    global_rate = (deaths + 0.5) / max(exposure, 1.0)
+    log_h0 = [[math.log(global_rate / len(causes))] * len(causes) for _ in range(N_SEGMENTS)]
+    theta = _flatten(log_h0, [0.0, 0.0, 0.0])
+
+    def objective(th: Sequence[float]) -> tuple[float, list[float]]:
+        lh, bt = _unflatten(th, len(causes))
+        ll, gh, gb = _loglik_grad(lh, bt, obs, cause_idx, tuple(causes), means, scales, fr)
+        return ll, _flatten(gh, gb)
+
+    loglik, grad = objective(theta)
+    step = 0.5
+    converged = False
+    iterations = 0
+    for iterations in range(1, max_iter + 1):
+        gmax = max((abs(g) for g in grad), default=0.0)
+        if gmax <= 1e-10:
+            converged = True
+            break
+        direction = [g / gmax for g in grad]
+        accepted = False
+        for _ in range(60):
+            cand = [t + step * d for t, d in zip(theta, direction)]
+            cand_ll, cand_grad = objective(cand)
+            if cand_ll >= loglik - 1e-12:
+                improvement = cand_ll - loglik
+                theta, loglik, grad = cand, cand_ll, cand_grad
+                step = min(step * 1.3, 10.0)
+                accepted = True
+                if improvement < tol * (1.0 + abs(loglik)):
+                    converged = True
+                break
+            step *= 0.5
+        if converged or not accepted or step < 1e-12:
+            break
+    lh, bt = _unflatten(theta, len(causes))
+    return {
+        "causes": causes,
+        "cause_idx": cause_idx,
+        "log_h": lh,
+        "betas_std": bt,
+        "means": means,
+        "scales": scales,
+        "loglik": loglik,
+        "iterations": iterations,
+        "converged": converged,
+        "n": len(obs),
+        "deaths": deaths,
+    }
