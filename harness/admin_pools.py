@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Admin 租约池聚合：kaggle / modelscope / survival 三池快照 + 控制 + 账号导入。
+
+设计约束：
+- stdlib-only，所有路径可注入（测试用临时目录），默认走环境变量/家目录。
+- 凭据只写 0600 文件，永不进入返回值、日志、审计字段。
+- 标记文件双格式兼容：旧 ``{"lease_id": "..."}`` 与 SNT-3
+  ``{"leases": {id: {...}}}`` 字典并存；写回时统一用 leases 字典，
+  读旧格式时自动归一化（与 feat/snt3-sentinel-slots-20261204 的
+  sentinel.normalize_marker 语义一致）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+HARNESS_DIR = Path(__file__).resolve().parent
+
+PROVIDERS = ("kaggle", "modelscope", "survival")
+POOL_PROVIDERS = ("kaggle", "modelscope")  # 文件态池；survival 走 admin 的 LeaseManager
+
+SLUG_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+LEASE_ID_RE = re.compile(r"^[0-9A-Za-z_.-]{1,128}$")
+
+SENTINEL_STATE_ENV = "COLAB_LAB_SENTINEL_STATE"
+DEFAULT_SENTINEL_STATE = "~/.local/state/colab-lab/kaggle-sentinel.json"
+SURVIVAL_LOG_ENV = "COLAB_LAB_SURVIVAL_LOG"
+
+KAGGLE_REGISTER_TIMEOUT_S = 5400
+MODELSCOPE_REGISTER_TIMEOUT_S = 1800
+SURVIVAL_REGISTER_TIMEOUT_S = 5400
+
+DEFAULT_KAGGLE_STATE = "~/.local/state/colab-lab/kaggle-lease-state.json"
+DEFAULT_MODELSCOPE_STATE = "~/.local/state/colab-lab/modelscope-lease-state.json"
+DEFAULT_KAGGLE_BUDGET = "~/.local/state/colab-lab/kaggle-lease-budget.json"
+DEFAULT_MODELSCOPE_BUDGET = "~/.local/state/colab-lab/modelscope-lease-budget.json"
+DEFAULT_SURVIVAL_STATE = "~/.config/bridge/colab-lease.json"
+DEFAULT_KAGGLE_ACCOUNTS = str(HARNESS_DIR / "kaggle-accounts.json")
+DEFAULT_MODELSCOPE_SITES = str(HARNESS_DIR / "modelscope-accounts.json")
+
+#: 人话状态：把机器 status 翻给管理员看。
+STATUS_TEXT = {
+    "queued": "排队等资源",
+    "starting": "启动中（等 REGISTER）",
+    "active": "在线服务中",
+    "draining": "让位中（等接班）",
+    "stopping": "停机中",
+    "stopped": "已停止",
+    "failed": "失败",
+    "lost": "丢失（疑似死亡）",
+    "none": "无租约",
+}
+
+
+@dataclass
+class PoolPaths:
+    """三池用到的全部文件路径；测试整体替换为临时目录。"""
+
+    kaggle_state_file: str = DEFAULT_KAGGLE_STATE
+    modelscope_state_file: str = DEFAULT_MODELSCOPE_STATE
+    kaggle_budget_file: str = DEFAULT_KAGGLE_BUDGET
+    modelscope_budget_file: str = DEFAULT_MODELSCOPE_BUDGET
+    survival_state_file: str = DEFAULT_SURVIVAL_STATE
+    kaggle_accounts_file: str = DEFAULT_KAGGLE_ACCOUNTS
+    modelscope_sites_file: str = DEFAULT_MODELSCOPE_SITES
+    sentinel_marker_file: str = DEFAULT_SENTINEL_STATE
+    survival_log_file: str = ""
+    token_dir: str = ""  # 导入凭据落盘目录；空 = 按 provider 默认位置
+
+    def resolve(self) -> "PoolPaths":
+        """环境变量覆盖（与 config/sentinel 的约定一致）。"""
+        return PoolPaths(
+            kaggle_state_file=os.environ.get("COLAB_LAB_KAGGLE_STATE", self.kaggle_state_file),
+            modelscope_state_file=os.environ.get(
+                "COLAB_LAB_MODELSCOPE_STATE", self.modelscope_state_file
+            ),
+            kaggle_budget_file=os.environ.get("COLAB_LAB_KAGGLE_BUDGET", self.kaggle_budget_file),
+            modelscope_budget_file=os.environ.get(
+                "COLAB_LAB_MODELSCOPE_BUDGET", self.modelscope_budget_file
+            ),
+            survival_state_file=os.environ.get(
+                "COLAB_LAB_SURVIVAL_STATE", self.survival_state_file
+            ),
+            kaggle_accounts_file=self.kaggle_accounts_file,
+            modelscope_sites_file=self.modelscope_sites_file,
+            sentinel_marker_file=os.environ.get(SENTINEL_STATE_ENV, self.sentinel_marker_file),
+            survival_log_file=os.environ.get(SURVIVAL_LOG_ENV, self.survival_log_file),
+            token_dir=self.token_dir,
+        )
+
+
+def default_paths(survival_state_file: str = "") -> PoolPaths:
+    p = PoolPaths()
+    if survival_state_file:
+        p.survival_state_file = survival_state_file
+    return p.resolve()
+
+
+# —— 标记文件：双格式兼容 ——
+
+
+def _number(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_marker(doc: Any) -> dict[str, Any]:
+    """归一化为 ``{"leases": {id: row}}``；旧 ``lease_id`` 单租约并入字典。"""
+    if not isinstance(doc, dict):
+        return {"leases": {}}
+    leases = doc.get("leases")
+    rows: dict[str, Any] = {}
+    if isinstance(leases, dict):
+        for lease_id, row in leases.items():
+            if isinstance(row, dict) and str(lease_id):
+                rows[str(lease_id)] = dict(row)
+    elif isinstance(leases, list):  # published 文件是列表形态
+        for row in leases:
+            if isinstance(row, dict) and str(row.get("id") or ""):
+                rows[str(row["id"])] = dict(row)
+    legacy_id = str(doc.get("lease_id") or "").strip()
+    if legacy_id and legacy_id not in rows:
+        rows[legacy_id] = {
+            "provider": str(doc.get("provider") or "kaggle"),
+            "slot": int(_number(doc.get("slot"), 0)),
+            "mode": str(doc.get("mode") or "busy"),
+            "since": _number(doc.get("since") or doc.get("started"), 0),
+        }
+    out = {k: v for k, v in doc.items() if k not in ("lease_id", "leases")}
+    out["leases"] = rows
+    return out
+
+
+def load_marker(path: str | Path | None = None) -> dict[str, Any]:
+    p = Path(path or os.environ.get(SENTINEL_STATE_ENV, DEFAULT_SENTINEL_STATE)).expanduser()
+    try:
+        doc = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {"leases": {}}
+    return normalize_marker(doc)
+
+
+def save_marker(doc: dict[str, Any], path: str | Path | None = None) -> None:
+    """原子写回；统一用 leases 字典格式（旧 lease_id 字段不再保留）。"""
+    p = Path(path or os.environ.get(SENTINEL_STATE_ENV, DEFAULT_SENTINEL_STATE)).expanduser()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    norm = normalize_marker(doc)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(norm, ensure_ascii=False, indent=1))
+    os.replace(tmp, p)
+
+
+def marker_lease(doc: Any, lease_id: str) -> dict[str, Any] | None:
+    row = normalize_marker(doc).get("leases", {}).get(str(lease_id))
+    return dict(row) if isinstance(row, dict) else None
+
+
+def set_marker_lease(
+    lease_id: str, *, provider: str, enabled: bool, now: float, path: str | Path | None = None
+) -> dict[str, Any]:
+    """哨兵开关落标记文件；enable 写入 leases 字典，disable 摘除。返回新标记。"""
+    doc = load_marker(path)
+    rows = doc.setdefault("leases", {})
+    if enabled:
+        rows[str(lease_id)] = {
+            "provider": provider,
+            "slot": 2,
+            "mode": "busy",
+            "since": int(now),
+        }
+    else:
+        rows.pop(str(lease_id), None)
+    save_marker(doc, path)
+    return doc
