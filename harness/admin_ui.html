@@ -611,6 +611,31 @@
       </div>
     </div>
   </section>
+  <!-- 租约池 -->
+  <section id="tab-pools">
+    <div class="card">
+      <div class="card-head">
+        <h2>租约池</h2>
+        <div class="row"><button class="act" id="poolsRefresh">刷新</button></div>
+      </div>
+      <div class="hint" id="poolsSummary">加载中…</div>
+      <div class="pool-grid" id="poolGrid"></div>
+    </div>
+    <div class="card">
+      <h2>导入账号（探针先行）</h2>
+      <div class="hint">凭据只经探针验证后写入 0600 文件，响应与页面永不回显。批量：每行一个 JSON。</div>
+      <div class="row" style="margin-top:8px; flex-wrap: wrap">
+        <select id="poolImportProvider"><option value="kaggle">kaggle</option><option value="modelscope">modelscope</option></select>
+        <input id="poolImportSlug" placeholder="slug" size="14">
+        <input id="poolImportUser" placeholder="username（kaggle）/ site 如 cn（modelscope）" size="22">
+        <input id="poolImportToken" type="password" placeholder="token / API 密钥" size="28" autocomplete="off">
+        <button class="act primary" id="poolImportBtn">导入单条</button>
+      </div>
+      <textarea id="poolImportBatch" placeholder='批量：每行一个 JSON，如 {"slug":"a1","username":"u1","token":"..."}&#10;{"slug":"a2","site":"cn","token":"..."}（modelscope）'></textarea>
+      <div class="row" style="margin-top:8px"><button class="act" id="poolImportBatchBtn">批量导入</button></div>
+      <div class="hint" id="poolImportResult" style="margin-top:8px"></div>
+    </div>
+  </section>
 </main>
 
 <div id="toast" aria-live="polite" aria-atomic="true"></div>
