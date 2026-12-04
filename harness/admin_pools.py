@@ -564,3 +564,67 @@ def write_token_file(path: str | Path, token: str) -> str:
         os.fsync(fh.fileno())
     os.chmod(p, 0o600)
     return str(p)
+
+
+def _default_token_path(provider: str, entry: dict[str, str], paths: PoolPaths) -> str:
+    if paths.token_dir:
+        return str(Path(paths.token_dir).expanduser() / f"{provider}-{entry['slug']}.token")
+    home = Path.home()
+    if provider == "kaggle":
+        return str(home / ".config" / "kaggle" / f"token-{entry['slug']}")
+    return str(home / ".config" / "modelscope" / f"token-{entry['slug']}-{entry.get('site', 'cn')}")
+
+
+def _upsert_account(provider: str, entry: dict[str, str], token_file: str, paths: PoolPaths) -> None:
+    """账号配置 upsert：只写 token_file 路径，**token 值不进配置文件**。"""
+    if provider == "kaggle":
+        path, key = paths.kaggle_accounts_file, "accounts"
+        row = {
+            "slug": entry["slug"], "username": entry.get("username") or entry["slug"],
+            "token_file": token_file, "enabled": True, "note": entry.get("note") or "",
+        }
+    else:
+        path, key = paths.modelscope_sites_file, "accounts"
+        row = {
+            "slug": entry["slug"], "site": entry.get("site") or "cn",
+            "owner": entry.get("owner") or entry["slug"], "token_file": token_file,
+            "enabled": True, "note": entry.get("note") or "",
+        }
+    doc = _read_json(path, {})
+    if not isinstance(doc, dict):
+        doc = {"version": 1, key: []}
+    rows = doc.setdefault(key, [])
+    if not isinstance(rows, list):
+        raise PoolError("账号配置损坏（accounts 不是列表）", "accounts_corrupt", 500)
+    rows[:] = [r for r in rows if isinstance(r, dict) and str(r.get("slug") or "") != entry["slug"]]
+    rows.append(row)
+    _atomic_write(path, doc)
+
+
+def import_accounts(
+    provider: str,
+    entries: list[Any],
+    paths: PoolPaths,
+    probe: ProbeFn | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """单/批量导入：逐条先探针，通过才落 0600 凭据 + 账号配置。返回逐条结果（无 token）。"""
+    probe = probe or default_probe
+    results: list[dict[str, Any]] = []
+    for raw in entries:
+        try:
+            entry = validate_import_entry(provider, raw)
+        except PoolError as exc:
+            results.append({"slug": str(raw.get("slug") or "") if isinstance(raw, dict) else "",
+                            "ok": False, "error_code": exc.error_code, "error": str(exc)})
+            continue
+        safe = {k: v for k, v in entry.items() if k != "token"}
+        ok, detail = probe(provider, entry)
+        if not ok:
+            results.append({**safe, "ok": False, "error_code": "probe_failed",
+                            "error": f"探针未通过：{detail}"})
+            continue
+        token_file = write_token_file(_default_token_path(provider, entry, paths), entry["token"])
+        _upsert_account(provider, entry, token_file, paths)
+        results.append({**safe, "ok": True, "token_file": token_file})
+    return results
