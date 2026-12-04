@@ -217,4 +217,29 @@ OA-REBUILD-SEG1-DONE
 - 迁移恢复遵守禁本地打包约束；继续复用段1已生成入口记录，不重新执行 Vite 构建。
 - 本次恢复：旧克隆和临时 bundle 已因租约迁移丢失；仅为补齐真机证据在临时副本重建预览，仓库 `public/` 保持清洁，不提交构建产物。
 
+### 2.1 构建判据与 OBS-1
 
+- 复用已完成的最终构建记录：vault 入口 `wave3-app-Dqyes9CO.js`，SHA-256 `8e0d48a1bc87cdd05df57721e3138e9b4e665ecbef51d44e0ef183a3b10d1bb7`，构建 exit 0。
+- vault 构建判据：`??vault=1`、`??env=0`；env 回滚构建判据：`??env=1`。两种构建均完成，未把旧 `public/` 产物当作新 bundle。
+- OBS-1 逐项结论：`SnapshotStoragePanel` 的“密钥来源 OA_SECRET_SOURCE（默认 vault，本面板不改变）”是说明文案，仍存在且不作为运行时判据；默认运行时由 entry secret source 解析为 vault；显式 `OA_SECRET_SOURCE=env` 才进入 env 回滚态；无静默 env 回退。
+
+### 2.2 真机复验与证据
+
+- 默认 vault 页面断点文字证据：vault 区域显示“已锁定”，展开后出现“vault 解锁口令”输入框；DOM 断言保存在 `evidence/vault-dom.json`。本次迁移后截图文件不可复用，未声称截图已保存。
+- 已删入口与全局搜索：页面文本中 `邀请/专家中心/技能/连接器/资料库/全局搜索旧` 均为 `false`；真实“全局搜索（⌘K）”按钮存在，打开后显示真实会话标题/消息检索面板；文字断点保存在 `evidence/deleted-search.txt`。本次迁移后截图文件不可复用。
+- MCP：本地 Streamable HTTP 网关桩注册 `demo`；握手/列举/调用请求均返回 200（initialized 通知 202）；UI 列出 `mcp__demo__echo` 与需确认的 `mcp__demo__secret_echo`；只读 echo 调用显示 `MCP demo response`。
+- console 与 page errors：均为空；network 仅见静态资源 200、日志 204、MCP 200/202，无失败请求。
+- 小型证据：`reports/oa-rebuild-20261203/evidence/`；截图附件因本次会话迁移清理而缺失。
+
+### 2.3 与 2914 基线对比与裁决
+
+- 2914 基线 `7bf4bd0`：入口 PASS；`-f` 全局搜索口径冲突登记。本次沿用同口径：真实搜索入口保留，已删入口按页面文本/真实功能区分，六项已删入口均不存在。
+- READY 裁决：**NOT-READY**。已知段2功能断点和文字/JSON 证据通过，但本次环境缺少截图附件与可启动的 agent-browser/预览 bundle，不能完成要求的完整真机证据收口。
+
+### 2.4 本次收口状态
+
+- 本次 Gate0 已通过：双 staging 文件均 397B/0600 且内容相同；显式远端 `ls-remote HEAD` rc=0；`main=35b20c9`；恢复分支起点=`223c9d6`。
+- 本次未部署、未写 `main`、未修改已提交 `public/`。
+- 报告内 JSON/文本证据可复核；截图和浏览器运行时在会话迁移后不存在，因此按证据门禁落为 PARTIAL。
+
+OA-REBUILD-SEG2-PARTIAL
