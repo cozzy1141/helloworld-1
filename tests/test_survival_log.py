@@ -57,3 +57,49 @@ def test_idempotent_lease_seq(log_path):
     log2 = sl.SurvivalEventLog(log_path)
     assert log2.append("colab", "a", "L1", sl.EVENT_ALIVE, ts=T0, seq=5) is False
     assert len(log2.events("L1")) == 3
+
+
+def test_truncated_tail_tolerated_and_repaired(log_path):
+    log = sl.SurvivalEventLog(log_path)
+    log.append("kaggle", "a", "L1", sl.EVENT_REGISTER_START, ts=T0)
+    log.append("kaggle", "a", "L1", sl.EVENT_ACTIVE, ts=T0 + 1)
+    with open(log_path, "ab") as fh:
+        fh.write(b'{"ts": 99, "lease_id": "L1", "seq": 3, "ev')  # 截断尾行
+    log2 = sl.SurvivalEventLog(log_path)
+    assert [e["seq"] for e in log2.events("L1")] == [1, 2]
+    assert log2.append("kaggle", "a", "L1", sl.EVENT_ALIVE, ts=T0 + 2) is True
+    log3 = sl.SurvivalEventLog(log_path)
+    assert [e["seq"] for e in log3.events("L1")] == [1, 2, 3]
+    # 完整但缺换行的尾行：补换行而不是丢弃
+    with open(log_path, "ab") as fh:
+        fh.write(json.dumps({"ts": T0 + 3, "ts_iso": "x", "provider": "kaggle", "account": "a",
+                             "lease_id": "L1", "seq": 4, "event": "alive", "data": {}}).encode())
+    log4 = sl.SurvivalEventLog(log_path)
+    assert [e["seq"] for e in log4.events("L1")] == [1, 2, 3, 4]
+
+
+def test_missing_and_empty_file(log_path):
+    log = sl.SurvivalEventLog(log_path)
+    assert log.events() == [] and log.lease_ids() == [] and log.fold("NOPE") is not None
+    log_path.write_text("")
+    assert sl.SurvivalEventLog(log_path).events() == []
+
+
+def test_concurrent_append_unique_seq(log_path):
+    log = sl.SurvivalEventLog(log_path)
+    def worker(n):
+        for i in range(50):
+            assert log.append("modelscope", "a", "L1", sl.EVENT_ALIVE, ts=T0 + i)
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    seqs = sorted(e["seq"] for e in log.events("L1"))
+    assert seqs == list(range(1, 201))
+
+
+def test_record_never_raises(log_path):
+    assert sl.record("kaggle", "a", "L1", sl.EVENT_ACTIVE, path=log_path, ts=T0) is True
+    # 父路径是普通文件 → mkdir/open 必然失败，record 必须吞掉异常返回 False
+    blocker = log_path.parent / "blocker"
+    blocker.write_text("x")
+    assert sl.record("kaggle", "a", "L2", sl.EVENT_ACTIVE, path=blocker / "f.jsonl") is False
