@@ -241,10 +241,13 @@ func (c *Collector) threePoolSources() []poolSource {
 func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *ThreePoolState {
 	out := &ThreePoolState{Sources: []SupplySource{}, Metrics: []RuntimeMetric{}, Leases: []LeaseDetail{}}
 	pol, policyKnown, polErr := sched.LoadPolicyWithStatus(policyPath)
+	out.Sentinel = loadSentinelMarker(sentinelMarkerPath())
+	out.KaggleBudget = loadKaggleBudget(kaggleBudgetPath())
 	if polErr != nil || !policyKnown {
 		out.Gate.Text = "启用门状态未知：策略文件不可读或未明确配置"
 	} else {
 		out.Gate.Known = true
+		out.Gate.Configured = policyKnown
 		out.Gate.IncludeLeasedPools = pol.Floor.IncludesLeasedPools()
 		if out.Gate.IncludeLeasedPools {
 			out.Gate.Text = "启用门已翻牌：当前 floor 按跨池口径计数"
@@ -260,12 +263,13 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 	params := loadLeaseParams(paramsPath)
 	for _, src := range cSources(cfg) {
 		ss := SupplySource{Key: src.key, Name: src.name, Path: src.path, State: "missing"}
+		sentinelLive := 0
 		if src.path == "" {
 			ss.State = "empty"
 		} else {
 			var f struct {
-				Updated int64              `json:"updated"`
-				Leases  []sched.ColabLease `json:"leases"`
+				Updated int64      `json:"updated"`
+				Leases  []leaseRow `json:"leases"`
 			}
 			raw, err := os.ReadFile(src.path)
 			if err != nil {
@@ -287,6 +291,9 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 				for _, l := range f.Leases {
 					if l.Status == "active" || l.Status == "starting" {
 						ss.ActiveStarting++
+						if out.Sentinel.sentinelFor(l.ID) != nil {
+							sentinelLive++
+						}
 					}
 					if l.Role == "active" {
 						ss.Active = l.Backend
@@ -297,12 +304,17 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 					if l.Draining {
 						ss.Draining++
 					}
-					out.Leases = append(out.Leases, detailFor(src.key, l, params))
+					out.Leases = append(out.Leases, detailFor(src.key, l, params, out.Sentinel))
 				}
 			}
 		}
 		out.Sources = append(out.Sources, ss)
 		out.Metrics = append(out.Metrics, metricFor(src.key, params))
+		counted := ss.Serviceable - sentinelLive
+		if counted < 0 {
+			counted = 0
+		}
+		out.Gate.Contribs = append(out.Gate.Contribs, FloorContrib{Source: src.key, Serviceable: ss.Serviceable, SentinelCount: sentinelLive, Counted: counted})
 	}
 	out.Gate.ColabOnlyServiceable = colabLive
 	out.Gate.AllPoolsServiceable = allLive
@@ -330,8 +342,24 @@ func loadLeaseParams(path string) leaseParamsFile {
 	}
 	return p
 }
-func detailFor(source string, l sched.ColabLease, p leaseParamsFile) LeaseDetail {
-	d := LeaseDetail{Source: source, Account: l.Account, Backend: l.Backend, Status: l.Status, Role: l.Role, ExpiresAt: l.ExpiresAt, Draining: l.Draining, Degraded: l.Degraded, Updated: l.Updated}
+
+// leaseRow 是租约发布文件的一行：sched.ColabLease 字段加上 kaggle/modelscope
+// 发布的扩展只读字段（site/探活/queue_latency 等）。
+type leaseRow struct {
+	sched.ColabLease
+	leaseExtra
+}
+
+func detailFor(source string, l leaseRow, p leaseParamsFile, marker SentinelMarker) LeaseDetail {
+	d := LeaseDetail{Source: source, Account: l.Account, Backend: l.Backend, Status: l.Status, Role: l.Role, ExpiresAt: l.ExpiresAt, Draining: l.Draining, Degraded: l.Degraded, Updated: l.Updated, Site: l.Site}
+	if sl := marker.sentinelFor(l.ID); sl != nil {
+		d.Sentinel = true
+		d.SentinelMode = sentinelModeText(sl.Mode)
+	}
+	if l.QueueLatencyS > 0 {
+		d.QueueLatency = humanDuration(l.QueueLatencyS)
+	}
+	d.Register = func() *RegisterTriple { t := registerTripleFrom(l.Status, l.Degraded, l.leaseExtra); return &t }()
 	for _, x := range p.Leases {
 		if x.Backend == l.Backend && (x.Account == "" || x.Account == l.Account) {
 			d.Busy = x.Busy
