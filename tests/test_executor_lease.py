@@ -32,7 +32,7 @@ PROXY_TOKEN = "proxy-token-do-not-leak"
 OK_STDOUT = (
     "__BRIDGE_PID__ 4242\n"
     "__BRIDGE_NODE__ 22.23.4\n"
-    "__BRIDGE_PI__ 1.5.2\n"
+    "__BRIDGE_PI__ 1.8.0\n"
     "__BRIDGE_STATE__ cached\n"
     "__BRIDGE_BOOTSTRAP__ ok\n"
 )
@@ -154,7 +154,7 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(rec["accelerator"], "CPU")
         self.assertEqual(rec["endpoint"], "m-s-test")
         self.assertEqual(rec["pid"], "4242")
-        self.assertEqual(rec["pi_version"], "1.5.2")
+        self.assertEqual(rec["pi_version"], "1.8.0")
         self.assertEqual(len(self.rt.allocate_calls), 1)
         tok, acc, nbh = self.rt.allocate_calls[0]
         self.assertEqual(
@@ -473,7 +473,7 @@ class LeaseManagerTest(unittest.TestCase):
             "pid": 4242,
             "log": "/tmp/bridge-serve.log",
             "bridge_sha256": "deadbeef",
-            "pi_version": "1.5.2",
+            "pi_version": "1.8.0",
             "node_version": "22.23.4",
             "error": None,
             "reason": None,
@@ -748,7 +748,7 @@ class LeaseManagerTest(unittest.TestCase):
 
     def test_pi_version_from_package(self):
         self.assertEqual(
-            el._pi_version_from_package("@earendil-works/pi-coding-agent@1.5.2"), "1.5.2"
+            el._pi_version_from_package("@earendil-works/pi-coding-agent@1.8.0"), "1.8.0"
         )
         self.assertEqual(el._pi_version_from_package("pi"), "")
 
@@ -1104,8 +1104,8 @@ class LeaseManagerTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     el.LeaseConfig(pi_package=package)
         self.assertEqual(
-            el.LeaseConfig(pi_package="@earendil-works/pi-coding-agent@1.5.2").pi_package,
-            "@earendil-works/pi-coding-agent@1.5.2",
+            el.LeaseConfig(pi_package="@earendil-works/pi-coding-agent@1.8.0").pi_package,
+            "@earendil-works/pi-coding-agent@1.8.0",
         )
 
     def test_bootstrap_kill_old_uses_list_form_pkill(self):

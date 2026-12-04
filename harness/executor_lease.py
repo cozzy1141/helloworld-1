@@ -86,7 +86,7 @@ DEFAULT_DISPLAY_ACCELERATOR = "CPU"
 DEFAULT_RELAY_URL = "wss://colab-relay.stickland.top/v1/tunnel/register"
 DEFAULT_NAME = "colab"
 DEFAULT_ROOTS = "/work,/tmp,/content"
-DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.5.2"
+DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"
 DEFAULT_TTL_S = 6 * 3600
 BOOTSTRAP_TIMEOUT_S = 900
 #: 探活参数可由 COLAB_LEASE_PROBE_* 环境变量覆盖（见 config.py）；非法值
@@ -630,7 +630,7 @@ def load_artifacts(path: str = "") -> dict[str, Any]:
 
 
 def _pi_version_from_package(package: str) -> str:
-    """从 @scope/pi-coding-agent@1.5.2 提取 1.5.2；取不到返回空。"""
+    """从 @scope/pi-coding-agent@1.8.0 提取版本号；取不到返回空。"""
     import re as _re
 
     m = _re.search(r"@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", package.strip())

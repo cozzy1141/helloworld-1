@@ -23,7 +23,7 @@ Colab CPU runtime（colab-lab admin 持有 lease）
   /usr/local/bin/bridge serve -connect wss://colab-relay.stickland.top/v1/tunnel/register
       -name colab -roots /work,/tmp,/content ...
   ├─ /v1/exec     → bridge exec -backend colab -- nproc
-  └─ /v1/session  → pi 1.5.2
+  └─ /v1/session  → pi 1.8.0
 ```
 
 第二条 relay 的目的：**不改动主 relay / agent 后端**。Colab 侧 token 泄漏也只影响
@@ -49,7 +49,7 @@ Colab CPU runtime（colab-lab admin 持有 lease）
 因此 bootstrap 做三件事：
 
 1. 把 `/tools/node/bin/{node,npm,npx}` symlink 到 `/usr/local/bin`；
-2. `npm i -g --prefix /usr/local @earendil-works/pi-coding-agent@1.5.2`，并用执行端
+2. `npm i -g --prefix /usr/local @earendil-works/pi-coding-agent@1.8.0`，并用执行端
    实际 PATH（`env -i PATH=/usr/local/bin:...`）验证 `pi --version`；
    **已装且版本一致时跳过 npm**；
 3. `ensure_roots()` 创建 `-roots` 里的目录。Colab 只有 `/content`，没有 `/work`；
@@ -304,7 +304,7 @@ bridge exec -backend colab -cwd /work -- nproc
 
 # 4) 通过 relay 执行
 bridge exec -backend colab -cwd /work -- 'node --version && pi --version'
-# 期望 v22.23.x / 1.5.2
+# 期望 v22.23.x / 1.8.0
 
 # 5) pi 会话（只在 shim/backends 已配置时）
 #    放置规则 cwd:/home/collin/colab-run → colab，然后在那个目录起 pi
