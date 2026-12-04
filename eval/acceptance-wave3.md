@@ -3,7 +3,7 @@
 - Marker: `OA-Wave3-Acceptance`
 - Date: 2026-11-27 (UTC)
 - 对象 bundle: `public/assets/wave3-app-Cvq9KQYX.js` · 310,950 B · md5 `d92761c8cae75ffff75f31f6e56ec481`
-- Live bundle（未动）: `public/assets/index-6b43af336f.js` · md5 `062c3ed66686c707853eeedd454ca829`；`public/index.html` 仍引用旧 bundle（`grep -c wave3-app public/index.html` = 0）
+- Live bundle（未动）: `tests/fixtures/legacy-index/index-6b43af336f.js` · md5 `062c3ed66686c707853eeedd454ca829`；`public/index.html` 仍引用旧 bundle（`grep -c wave3-app public/index.html` = 0）
 - 验收环境：真实 Chromium（Playwright）headless，经隔离本地静态服务加载，**不是** jsdom/静态分析，不碰 live。
 
 ## 0. 为什么不用 P0 oracle

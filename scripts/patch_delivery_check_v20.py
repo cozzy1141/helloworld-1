@@ -15,7 +15,7 @@
 
 用法：
   python3 scripts/patch_delivery_check_v20.py \
-      --src public/assets/index-e704608123.js \
+      --src tests/fixtures/legacy-index/index-e704608123.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

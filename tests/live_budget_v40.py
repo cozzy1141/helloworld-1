@@ -13,7 +13,7 @@
 
 用法：
   export MOX_API_KEY=...
-  python3 tests/live_budget_v40.py --js public/assets/index-<hash>.js --out reports/live-budget-v40
+  python3 tests/live_budget_v40.py --js tests/fixtures/legacy-index/index-<hash>.js --out reports/live-budget-v40
 """
 import argparse
 import json

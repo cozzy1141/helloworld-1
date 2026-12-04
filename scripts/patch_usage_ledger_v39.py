@@ -36,7 +36,7 @@
 
 用法：
   python3 scripts/patch_usage_ledger_v39.py \
-      --src public/assets/index-12fa006187.js \
+      --src tests/fixtures/legacy-index/index-12fa006187.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

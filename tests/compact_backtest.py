@@ -15,7 +15,7 @@
 内的函数挂到 globalThis.__T，从而在测试里调用到产物中的真实函数。
 
 用法：
-  python3 tests/compact_backtest.py --js public/assets/index-999dec157f.js
+  python3 tests/compact_backtest.py --js tests/fixtures/legacy-index/index-999dec157f.js
 """
 import argparse
 import json

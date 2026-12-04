@@ -7,7 +7,7 @@ P1 注入块），外加 provider JSON 深比较与静态接线门禁。共 57 �
 
 用法：
   python3 tests/p1_events_compat_usage_backtest.py \
-      --js public/assets/index-9d9cfceffd.js \
+      --js tests/fixtures/legacy-index/index-9d9cfceffd.js \
       --compat public/assets/providers/compat
 """
 import argparse
@@ -210,7 +210,7 @@ function h(point, patch, priority, extra) {
   check('C13', ['toPi','fromPi','combine','group','totals','entry','cost'].every((k) => typeof window.__piUsageP1[k] === 'function') && typeof window.__piProviderCompatP1 === 'function', 'window.__piUsageP1 / __piProviderCompatP1 暴露');
 
   // ── D 静态接线与不变量 14 项 ──
-  check('D1', fs.existsSync('public/assets/index-6b43af336f.js') && src.includes('__piV49DoFork') && src.includes('__piUsageLedgerV39') && src.includes('__piBudgetGuardV40') && !src.includes('index-0b8c7508f5.js'), 'P0 基线标记保留');
+  check('D1', fs.existsSync('tests/fixtures/legacy-index/index-6b43af336f.js') && src.includes('__piV49DoFork') && src.includes('__piUsageLedgerV39') && src.includes('__piBudgetGuardV40') && !src.includes('index-0b8c7508f5.js'), 'P0 基线标记保留');
   check('D2', crypto.createHash('sha256').update(src).digest('hex').slice(0,10) === path.basename(JS).replace('index-','').replace('.js',''), 'bundle 文件名 = sha256 前 10 位');
   check('D3', !/\d{13}/.test(eventSrc + usageSrc) && !/Math\.random/.test(eventSrc + usageSrc) && !/generatedAt/.test(usageSrc), '无时间戳/随机源（确定性）');
   check('D4', src.includes('async processEvents(e) {\n    await __piP1DispatchEvent(e, this);') && src.includes('static::零扩展快返回锚点') === false && src.includes('no_handlers'), 'agent core 10 事件桥接 + 零 handler 快路径');

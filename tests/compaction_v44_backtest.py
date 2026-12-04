@@ -33,8 +33,8 @@
 
 用法：
   python3 tests/compaction_v44_backtest.py \
-      --js public/assets/index-<v44>.js \
-      --baseline-js public/assets/index-50bb82fe33.js \
+      --js tests/fixtures/legacy-index/index-<v44>.js \
+      --baseline-js tests/fixtures/legacy-index/index-50bb82fe33.js \
       [--out reports/compaction-v44]
 """
 import argparse

@@ -24,8 +24,8 @@
   T12 消息求和与账本一致时取 max，不出现双倍
 
 用法：
-  python3 tests/budget_ledger_v41_backtest.py --js public/assets/index-<hash>.js \
-      [--baseline-js public/assets/index-8bb9e939e2.js] [--out reports/budget-ledger-v41]
+  python3 tests/budget_ledger_v41_backtest.py --js tests/fixtures/legacy-index/index-<hash>.js \
+      [--baseline-js tests/fixtures/legacy-index/index-8bb9e939e2.js] [--out reports/budget-ledger-v41]
   传 --baseline-js 时会在旧产物上跑同一套断言，作为「压缩后预算归零」的负向基线记录。
 """
 import argparse

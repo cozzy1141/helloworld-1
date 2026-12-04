@@ -59,8 +59,8 @@ OpenHands `src/utils/automation-debug-prompt.ts`：
 
 用法：
   python3 scripts/patch_tool_budget_v45.py \
-      --src public/assets/index-01cb5d1829.js \
-      --out public/assets/index-<hash>.js
+      --src tests/fixtures/legacy-index/index-01cb5d1829.js \
+      --out tests/fixtures/legacy-index/index-<hash>.js
 """
 import argparse
 import hashlib

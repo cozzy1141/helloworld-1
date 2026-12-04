@@ -1,8 +1,8 @@
 // 版本化提示词的唯一运行时入口。
 //
 // 文本在编译期通过 Vite `?raw` 内联进产物——运行时不 fetch、不读盘、
-// 不依赖网络。prompts/*.md 是对 `public/assets/index-6b43af336f.js` 的逐字抽取，
-// 由 `scripts/prompt_extract.mjs check` 保证一致（见 prompts/README.md）。
+// 不依赖网络。prompts/*.md 是版本控制中的权威文本，
+// 由 `scripts/prompt_extract.mjs check` 按 manifest 校验（见 prompts/README.md）。
 //
 // 命名与 bundle 符号对应：
 //   SYSTEM_PROMPT            <- Ug（静态系统基座）
@@ -29,8 +29,7 @@ export const TOOL_CALL_FORMAT: string = toolCallFormatRaw;
  * 完整清单见 prompts/_prompt-manifest.json。
  */
 export const PROMPT_PROVENANCE = {
-  bundle: "public/assets/index-6b43af336f.js",
-  bundleBytes: 953863,
+  source: "prompts/_prompt-manifest.json",
   system: {
     symbol: "Ug",
     bundleOffset: 590124,

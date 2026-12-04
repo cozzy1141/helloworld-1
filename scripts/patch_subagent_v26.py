@@ -9,7 +9,7 @@
 
 用法：
   python3 scripts/patch_subagent_v26.py \
-      --src public/assets/index-33e10bcd40.js \
+      --src tests/fixtures/legacy-index/index-33e10bcd40.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

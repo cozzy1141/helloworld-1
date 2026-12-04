@@ -25,7 +25,7 @@ document / de 桩回放：
    11) 负向：恶意 HTML、非法 status、超量 items 均被安全处理
 
 用法：
-  python3 tests/todo_v28_backtest.py --js public/assets/index-1bf0ad1dd5.js
+  python3 tests/todo_v28_backtest.py --js tests/fixtures/legacy-index/index-1bf0ad1dd5.js
 """
 import argparse
 import subprocess

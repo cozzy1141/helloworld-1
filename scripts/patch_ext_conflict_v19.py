@@ -18,7 +18,7 @@
 
 用法：
   python3 scripts/patch_ext_conflict_v19.py \
-      --src public/assets/index-0e458e004c.js \
+      --src tests/fixtures/legacy-index/index-0e458e004c.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

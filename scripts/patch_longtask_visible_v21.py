@@ -17,7 +17,7 @@
 
 用法：
   python3 scripts/patch_longtask_visible_v21.py \
-      --src public/assets/index-ba300ec461.js \
+      --src tests/fixtures/legacy-index/index-ba300ec461.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

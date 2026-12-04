@@ -182,7 +182,7 @@
     return {
       generatedAt: new Date().toISOString(),
       skeleton: 'one-agent/eval Phase D',
-      bundle: 'public/assets/index-6b43af336f.js',
+      bundle: 'tests/fixtures/legacy-index/index-6b43af336f.js',
       gate: gateInfo(),
       totals: { total: t.total, pass: t.pass, fail: t.fail, pending: t.pending, tokens: t.tokens, cost: t.cost, turns: t.turns },
       results: rows,

@@ -14,7 +14,7 @@ extensions 合并 IIFE（V21_BUILTIN 段）真实源码，在 Node 沙箱里回�
 
 用法：
   python3 tests/longtask_visible_backtest.py \
-      --js public/assets/index-c47e794093.js \
+      --js tests/fixtures/legacy-index/index-c47e794093.js \
       --out reports/longtask-visible-backtest-v21
 """
 import argparse

@@ -7,7 +7,7 @@
 
 用法：
   python3 scripts/patch_p1_events_compat_usage.py \
-      --src public/assets/index-6b43af336f.js --out public/assets
+      --src tests/fixtures/legacy-index/index-6b43af336f.js --out public/assets
 """
 import argparse
 import hashlib
@@ -687,7 +687,7 @@ async function uc() {''')
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", default="public/assets/index-6b43af336f.js")
+    ap.add_argument("--src", default="tests/fixtures/legacy-index/index-6b43af336f.js")
     ap.add_argument("--out", default="public/assets")
     ap.add_argument("--compat", default=None, help="embedded.json 路径（默认从 --out 推断）")
     ap.add_argument("--html", default=None, help="兼容参数：不写 live 入口；仅当显式给出且内容含 src 名时替换")

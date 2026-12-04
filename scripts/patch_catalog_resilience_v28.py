@@ -19,7 +19,7 @@
 
 用法：
   python3 scripts/patch_catalog_resilience_v28.py \
-      --src public/assets/index-e654a4f253.js \
+      --src tests/fixtures/legacy-index/index-e654a4f253.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

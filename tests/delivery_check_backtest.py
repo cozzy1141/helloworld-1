@@ -12,7 +12,7 @@
 
 用法：
   python3 tests/delivery_check_backtest.py \
-      --js public/assets/index-ba300ec461.js \
+      --js tests/fixtures/legacy-index/index-ba300ec461.js \
       --out reports/delivery-check-backtest-v20
 """
 import argparse, hashlib, json, re, subprocess

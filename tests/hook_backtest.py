@@ -12,7 +12,7 @@
   C. 不变量：默认不注册时 stats 语义、CAPS 契约、chain 内核优先顺序未被破坏
 
 用法：
-  python3 tests/hook_backtest.py --js public/assets/index-0e458e004c.js \
+  python3 tests/hook_backtest.py --js tests/fixtures/legacy-index/index-0e458e004c.js \
       --out reports/hook-backtest-v18
 """
 import argparse

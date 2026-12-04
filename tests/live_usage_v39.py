@@ -14,7 +14,7 @@
 
 用法：
   export MOX_API_KEY=...
-  python3 tests/live_usage_v39.py --js public/assets/index-<hash>.js --out reports/live-usage-v39
+  python3 tests/live_usage_v39.py --js tests/fixtures/legacy-index/index-<hash>.js --out reports/live-usage-v39
 """
 import argparse
 import json

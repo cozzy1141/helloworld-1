@@ -16,7 +16,7 @@
 
 用法：
   python3 scripts/patch_session_accounting_v42.py \
-      --src public/assets/index-bf013bef6d.js [--dry-run]
+      --src tests/fixtures/legacy-index/index-bf013bef6d.js [--dry-run]
 """
 import argparse
 import hashlib

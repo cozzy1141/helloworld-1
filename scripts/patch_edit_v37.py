@@ -33,7 +33,7 @@
 
 用法：
   python3 scripts/patch_edit_v37.py \
-      --src public/assets/index-62d421990d.js \
+      --src tests/fixtures/legacy-index/index-62d421990d.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

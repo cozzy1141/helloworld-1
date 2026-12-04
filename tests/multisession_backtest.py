@@ -11,7 +11,7 @@ orchestrate / 后台宿主），在 Node vm 里用最小浏览器 mock 加载产
   - 独立 oracle：由测试侧按规范独立复算期望的 runner 数量 / busy 状态，与产物实测比对。
 
 用法：
-  python3 tests/multisession_backtest.py --js public/assets/index-6ae0302a1f.js
+  python3 tests/multisession_backtest.py --js tests/fixtures/legacy-index/index-6ae0302a1f.js
 """
 import argparse
 import json

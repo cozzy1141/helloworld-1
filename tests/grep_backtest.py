@@ -25,8 +25,8 @@
 T9 的旧产物基线在独立进程跑（8s 超时 = UI 冻结），新产物应在 2s 内拒绝。
 
 用法：
-  python3 tests/grep_backtest.py --js public/assets/index-<new>.js \
-      --baseline-js public/assets/index-d174332543.js --out reports/grep-v38
+  python3 tests/grep_backtest.py --js tests/fixtures/legacy-index/index-<new>.js \
+      --baseline-js tests/fixtures/legacy-index/index-d174332543.js --out reports/grep-v38
 """
 import argparse
 import json

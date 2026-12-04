@@ -12,7 +12,7 @@ fake executor 隔离测试"编排逻辑"：
 独立 oracle：测试侧按规范复算 activeCount / 上限拒绝数，与产物实测比对。
 
 用法：
-  python3 tests/subagent_backtest.py --js public/assets/index-bae96fb698.js
+  python3 tests/subagent_backtest.py --js tests/fixtures/legacy-index/index-bae96fb698.js
 """
 import argparse
 import json

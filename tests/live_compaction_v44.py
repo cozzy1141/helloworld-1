@@ -15,8 +15,8 @@
 
 用法：
   MOX_API_KEY=... python3 tests/live_compaction_v44.py \
-      --js public/assets/index-50671b93e0.js \
-      --baseline-js public/assets/index-50bb82fe33.js \
+      --js tests/fixtures/legacy-index/index-50671b93e0.js \
+      --baseline-js tests/fixtures/legacy-index/index-50bb82fe33.js \
       --out reports/live-compaction-v44
 """
 import argparse

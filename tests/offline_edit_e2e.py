@@ -14,8 +14,8 @@
 旧产物在这 3 个场景下都会多花一轮（或直接改不动），新产物各 1 次调用完成。
 
 用法：
-  python3 tests/offline_edit_e2e.py --js public/assets/index-d174332543.js \
-      --baseline-js public/assets/index-62d421990d.js --out reports/edit-v37
+  python3 tests/offline_edit_e2e.py --js tests/fixtures/legacy-index/index-d174332543.js \
+      --baseline-js tests/fixtures/legacy-index/index-62d421990d.js --out reports/edit-v37
 """
 import argparse
 import json

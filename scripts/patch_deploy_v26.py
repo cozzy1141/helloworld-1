@@ -14,7 +14,7 @@
 
 用法：
   python3 scripts/patch_deploy_v26.py \
-      --js public/assets/index-33e10bcd40.js \
+      --js tests/fixtures/legacy-index/index-33e10bcd40.js \
       --worker src/index.js \
       --html public/index.html \
       --out public/assets

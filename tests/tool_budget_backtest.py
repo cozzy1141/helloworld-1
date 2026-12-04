@@ -39,8 +39,8 @@
 
 用法：
   python3 tests/tool_budget_backtest.py \
-      --js public/assets/index-<v45>.js \
-      --baseline-js public/assets/index-01cb5d1829.js \
+      --js tests/fixtures/legacy-index/index-<v45>.js \
+      --baseline-js tests/fixtures/legacy-index/index-01cb5d1829.js \
       [--out reports/tool-budget-v45]
 """
 import argparse

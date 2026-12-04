@@ -41,8 +41,8 @@ one-agent 的 target 等于 trigger（100%），等于没有余量。
 
 用法：
   python3 scripts/patch_compaction_v44.py \
-      --src public/assets/index-50bb82fe33.js \
-      --out public/assets/index-<hash>.js
+      --src tests/fixtures/legacy-index/index-50bb82fe33.js \
+      --out tests/fixtures/legacy-index/index-<hash>.js
 """
 import argparse
 import hashlib

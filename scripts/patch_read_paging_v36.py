@@ -26,7 +26,7 @@
 
 用法：
   python3 scripts/patch_read_paging_v36.py \
-      --src public/assets/index-b6279fe4db.js \
+      --src tests/fixtures/legacy-index/index-b6279fe4db.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

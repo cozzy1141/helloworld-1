@@ -14,7 +14,7 @@
 
 用法：
   python3 scripts/patch_cachelabel_v27.py \
-      --src public/assets/index-a6e0eb2d4b.js \
+      --src tests/fixtures/legacy-index/index-a6e0eb2d4b.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

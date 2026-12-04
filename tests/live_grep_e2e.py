@@ -13,7 +13,7 @@
 
 用法：
   export MOX_API_KEY=...
-  python3 tests/live_grep_e2e.py --js public/assets/index-<hash>.js \
+  python3 tests/live_grep_e2e.py --js tests/fixtures/legacy-index/index-<hash>.js \
       --base-url https://jpn.cdn.moxuna.com/v1 --model deepseek-flash \
       --out reports/grep-v38-live [--only G1-context,G2-count]
 """

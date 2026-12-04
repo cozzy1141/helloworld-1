@@ -23,8 +23,8 @@
   B12 设置页字段与 prefs 持久化收集存在
 
 用法：
-  python3 tests/budget_guard_backtest.py --js public/assets/index-bbd9bda7e6.js \
-      [--baseline-js public/assets/index-481e4c4e49.js] [--out reports/budget-guard-v40]
+  python3 tests/budget_guard_backtest.py --js tests/fixtures/legacy-index/index-bbd9bda7e6.js \
+      [--baseline-js tests/fixtures/legacy-index/index-481e4c4e49.js] [--out reports/budget-guard-v40]
 """
 import argparse
 import json

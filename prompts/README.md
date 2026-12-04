@@ -1,17 +1,17 @@
 # prompts/ — 版本化提示词
 
-本目录存放 OnePagent（one-agent）运行时可用的**权威提示词文本**。文件内容必须与当前激活 bundle 中的提示词**逐字一致**；不是参照、不是改写，而是同一份字符串。
+本目录存放 OnePagent（one-agent）运行时可用的**权威提示词文本**。`prompts/*.md` 是版本控制中的唯一运行时来源；应用通过 Vite `?raw` 编译期内联，不读取旧 bundle。
 
-- 基线 bundle：`public/assets/index-6b43af336f.js`（953,863 B，P0 / v48，HEAD `4a01a16`）
-- 生成/校验脚本：`scripts/prompt_extract.mjs`
-- 机读清单：`prompts/_prompt-manifest.json`（符号、bundle 字节偏移、长度、sha256）
+- 校验脚本：`scripts/prompt_extract.mjs`
+- 机读清单：`prompts/_prompt-manifest.json`（历史符号、长度与 sha256）
+- 历史 bundle 仅作为回测 fixture 保存在 `tests/fixtures/legacy-index/`，不再作为 prompt 提取的默认输入。
 
 ```
-node scripts/prompt_extract.mjs write   # 从 bundle 重新生成 prompts/*.md
-node scripts/prompt_extract.mjs check   # 校验 prompts/*.md 与 bundle 解码文本逐字相等
+node scripts/prompt_extract.mjs check   # 校验权威提示词与 manifest 的长度和 sha256
+node scripts/prompt_extract.mjs write <bundlePath>   # 仅用于显式导入历史 bundle
 ```
 
-`check` 模式会打印每个文件的 md/bundle 字节数与 sha256，并以 `ALL PROMPTS VERBATIM OK` 结束。CI / PR 必须附上这次 `check` 的输出。
+`check` 模式会打印每个文件的字符数与 sha256，并以 `ALL VERSIONED PROMPTS OK` 结束。CI / PR 必须附上这次 `check` 的输出。
 
 ## 文件
 
@@ -69,4 +69,4 @@ Ug                     // 本目录 system.md（静态基座）
 
 ## 许可
 
-以上提示词均取自本仓库自身产物（`public/assets/index-6b43af336f.js`），非第三方拷贝；随本仓库许可分发。调研中参考的上游项目（Pi、OpenHands、bolt.diy 等）仅用于方法论借鉴，未拷贝其提示词或代码，详见交付报告。
+以上提示词均为本仓库版本化文本；随本仓库许可分发。历史 bundle fixture 仅用于回归测试，不作为应用运行时来源。调研中参考的上游项目（Pi、OpenHands、bolt.diy 等）仅用于方法论借鉴，未拷贝其提示词或代码，详见交付报告。

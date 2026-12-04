@@ -2,7 +2,7 @@
   "generatedAt": "2026-11-28T07:22:18.121Z",
   "mode": "buggy",
   "skeleton": "one-agent/eval Phase D",
-  "bundle": "public/assets/index-6b43af336f.js",
+  "bundle": "tests/fixtures/legacy-index/index-6b43af336f.js",
   "note": "As-shipped baseline: Tier A bugs and Tier B stubs fail by design.",
   "tiers": {
     "A": {

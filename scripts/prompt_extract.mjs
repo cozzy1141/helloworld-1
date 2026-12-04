@@ -1,12 +1,9 @@
-// Prompt extractor / verifier for the P0 live bundle.
+// Verify versioned prompts from their committed manifest. An explicit bundle
+// path remains available for historical extraction, but normal checks do not
+// depend on a legacy public asset.
 //
-//   node scripts/prompt_extract.mjs write   # (re)generate prompts/*.md from the bundle
-//   node scripts/prompt_extract.mjs check   # verify prompts/*.md == decoded bundle text
-//
-// The point of "write" living here is that the prompt files are *generated* from
-// the bundle instead of hand-transcribed, so byte identity is guaranteed by
-// construction. "check" re-derives the text from the bundle and compares it to
-// the committed .md files, so a reviewer can prove the files track the bundle.
+//   node scripts/prompt_extract.mjs check
+//   node scripts/prompt_extract.mjs write <bundlePath>   # historical import only
 //
 // Everything is plain Node (no deps). We only decode the specific string
 // literals we care about via `new Function`, never executing bundle logic.
@@ -18,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
-const BUNDLE = process.argv[3] || 'public/assets/index-6b43af336f.js';
+const BUNDLE = process.argv[3] || null;
 
 function readBundle() {
   const p = path.resolve(ROOT, BUNDLE);
@@ -230,13 +227,37 @@ function checkMode(ex) {
   process.exit(ok ? 0 : 1);
 }
 
+function checkAuthoritative() {
+  const manifestPath = path.resolve(ROOT, 'prompts/_prompt-manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  let ok = true;
+  for (const [key, rel] of Object.entries(FILES)) {
+    const p = path.resolve(ROOT, rel);
+    const prompt = fs.readFileSync(p, 'utf8');
+    const expected = manifest.prompts[key];
+    const digest = sha256(prompt);
+    const same = !!expected && digest === expected.sha256 && prompt.length === expected.chars;
+    console.log(`[${same ? 'PASS' : 'FAIL'}] ${rel} chars=${prompt.length} sha256=${digest}`);
+    if (!same) ok = false;
+  }
+  for (const [name, expected] of Object.entries(manifest.companions || {})) {
+    const present = typeof expected.text === 'string' || (typeof expected.prefix === 'string' && typeof expected.suffix === 'string');
+    console.log(`[${present ? 'PASS' : 'FAIL'}] companion ${name} manifest`);
+    if (!present) ok = false;
+  }
+  console.log(ok ? '\\nALL VERSIONED PROMPTS OK' : '\\nPROMPT MANIFEST MISMATCH');
+  process.exit(ok ? 0 : 1);
+}
+
 const mode = process.argv[2];
-const bundle = readBundle();
-const ex = extract(bundle.text);
-console.log(`bundle: ${bundle.path} (${bundle.bytes} B)`);
-if (mode === 'write') writeMode(ex);
-else if (mode === 'check') checkMode(ex);
-else {
-  console.error('usage: node scripts/prompt_extract.mjs write|check [bundlePath]');
+if (mode === 'check' && !BUNDLE) checkAuthoritative();
+else if ((mode === 'write' || mode === 'check') && BUNDLE) {
+  const bundle = readBundle();
+  const ex = extract(bundle.text);
+  console.log(`bundle: ${bundle.path} (${bundle.bytes} B)`);
+  if (mode === 'write') writeMode(ex);
+  else checkMode(ex);
+} else {
+  console.error('usage: node scripts/prompt_extract.mjs check | write|check <bundlePath>');
   process.exit(2);
 }

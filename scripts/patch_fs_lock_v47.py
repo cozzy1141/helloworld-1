@@ -33,8 +33,8 @@ assistant 消息里的所有 toolCall）。而 `edit` 工具的执行体是典�
 
 用法：
   python3 scripts/patch_fs_lock_v47.py \
-      --src public/assets/index-<prev>.js \
-      --out public/assets/index-<new>.js
+      --src tests/fixtures/legacy-index/index-<prev>.js \
+      --out tests/fixtures/legacy-index/index-<new>.js
 """
 import argparse
 import hashlib

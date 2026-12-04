@@ -23,7 +23,7 @@
 
 用法：
   python3 scripts/patch_stream_idle_v32.py \
-      --src public/assets/index-104b65a7f1.js \
+      --src tests/fixtures/legacy-index/index-104b65a7f1.js \
       --out public/assets/ --html public/index.html
 """
 import argparse

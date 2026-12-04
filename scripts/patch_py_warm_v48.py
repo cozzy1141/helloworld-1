@@ -21,7 +21,7 @@
      JS 路径显式 post `execute`，让宿主能区分「运行时加载 / 依赖安装 / 用户代码」。
 
 用法：
-  python3 scripts/patch_py_warm_v48.py [--src public/assets/index-<cur>.js] [--dry-run]
+  python3 scripts/patch_py_warm_v48.py [--src tests/fixtures/legacy-index/index-<cur>.js] [--dry-run]
 """
 import argparse
 import hashlib
@@ -366,7 +366,7 @@ def apply(text, patches, label, log):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", default=str(ROOT / "public/assets/index-3228728831.js"))
+    ap.add_argument("--src", default=str(ROOT / "tests/fixtures/legacy-index/index-3228728831.js"))
     ap.add_argument("--sandbox-src", default=str(ROOT / "src/index.js"))
     ap.add_argument("--index-html", default=str(ROOT / "public/index.html"))
     ap.add_argument("--dry-run", action="store_true")

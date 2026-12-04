@@ -41,8 +41,8 @@
 
 用法：
   python3 tests/tool_pair_backtest.py \
-      --js public/assets/index-<v46>.js \
-      --baseline-js public/assets/index-10b4d2a6ac.js \
+      --js tests/fixtures/legacy-index/index-<v46>.js \
+      --baseline-js tests/fixtures/legacy-index/index-10b4d2a6ac.js \
       [--out reports/tool-pair-v46]
 """
 import argparse

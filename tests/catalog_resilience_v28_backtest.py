@@ -14,7 +14,7 @@ __piLoadCatalog / oc 及 \$s、ey 状态），在 Node 里用可控的 fetch / i
 另做静态校验：旧永久缓存模式已移除、fetch 主路径与 cache-bust 存在、sy 守卫仍在。
 
 用法：
-  python3 tests/catalog_resilience_v28_backtest.py --js public/assets/index-907c42b0c2.js
+  python3 tests/catalog_resilience_v28_backtest.py --js tests/fixtures/legacy-index/index-907c42b0c2.js
 """
 import argparse
 import subprocess
