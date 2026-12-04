@@ -280,7 +280,7 @@ func TestMigrationTargetReleasesUnusedInflight(t *testing.T) {
 			Backend: client.Backend{Name: "lease-a"}, Lease: schedLease("lease-a"), Inflight: "lease-a",
 		}}
 	}
-	if _, ok := r.migrationTarget(time.Now().Add(120*time.Millisecond), map[string]bool{"lease:lease-a": true}, 30*time.Millisecond); ok {
+	if _, ok := r.migrationTarget(time.Now().Add(120*time.Millisecond), &migrationTried{source: leaseGeneration{identity: "lease:lease-a"}}, 30*time.Millisecond); ok {
 		t.Fatal("候选都被试过时应放弃")
 	}
 	if got := inflightTotal(mgr); got != 0 {
@@ -297,7 +297,7 @@ func TestMigrationTargetReleasesUnusedInflight(t *testing.T) {
 			{Backend: client.Backend{Name: "lease-b"}, Lease: schedLease("lease-b")},
 		}
 	}
-	got, ok := r.migrationTarget(time.Now().Add(5*time.Second), map[string]bool{"lease:lease-a": true}, 10*time.Millisecond)
+	got, ok := r.migrationTarget(time.Now().Add(5*time.Second), &migrationTried{source: leaseGeneration{identity: "lease:lease-a"}}, 10*time.Millisecond)
 	if !ok || got.Backend.Name != "lease-b" {
 		t.Fatalf("应改选 b: %+v ok=%v", got, ok)
 	}

@@ -48,7 +48,7 @@ func TestMigrationTargetSkipsDeadLease(t *testing.T) {
 	r.admitFn = func(preflight.Options) []preflight.Target {
 		return []preflight.Target{dead, alive}
 	}
-	got, ok := r.migrationTarget(time.Now().Add(2*time.Second), map[string]bool{}, 10*time.Millisecond)
+	got, ok := r.migrationTarget(time.Now().Add(2*time.Second), &migrationTried{}, 10*time.Millisecond)
 	if !ok {
 		t.Fatal("有健康候选时应换租约")
 	}
@@ -67,7 +67,7 @@ func TestMigrationTargetAllDeadReportsReason(t *testing.T) {
 		return []preflight.Target{dead, draining}
 	}
 	start := time.Now()
-	_, ok, why := r.migrationTargetWithReason(time.Now().Add(30*time.Second), map[string]bool{}, 10*time.Millisecond)
+	_, ok, why := r.migrationTargetWithReason(time.Now().Add(30*time.Second), &migrationTried{}, 10*time.Millisecond)
 	if ok {
 		t.Fatal("全死/排空不应选出目标")
 	}
@@ -88,8 +88,7 @@ func TestMigrationTargetDedupesLeaseAliases(t *testing.T) {
 		Backend: client.Backend{Name: "colab"}, // 后端行名
 		Lease:   sched.ColabLease{Backend: "colab-e", ID: "lease-42", Status: "lost"},
 	}
-	tried := map[string]bool{}
-	markLeaseTried(tried, src)
+	tried := &migrationTried{source: migrationLeaseGeneration(src)}
 	// 预检把同一条租约以另一个 backend 行名返回（id 与 lease 名不变）。
 	same := preflight.Target{
 		Backend: client.Backend{Name: "colab-alt"},
@@ -227,5 +226,53 @@ func TestMigrateExhaustionSurfacesACPFrames(t *testing.T) {
 	if !bytes.Contains(frames[0], []byte(`"sessionId":"sess-7"`)) || !bytes.Contains(frames[0], []byte(`"sessionUpdate":"agent_message_chunk"`)) ||
 		!bytes.Contains(frames[1], []byte(`"id":"prompt-7"`)) || !bytes.Contains(frames[1], []byte(`"error":`)) {
 		t.Fatalf("unexpected frames: %s", &out)
+	}
+}
+
+func TestMigrationTriedRefreshConv2947(t *testing.T) {
+	for _, change := range []string{"membership", "health", "generation"} {
+		t.Run(change, func(t *testing.T) {
+			r, _ := testRunner(t, nil)
+			r.ctx = context.Background()
+			source := migrateTargetFixture("colab-e", sched.ColabLease{Status: "lost"}, "")
+			candidate := migrateTargetFixture("colab-b", sched.ColabLease{Status: "active", Started: 1}, "")
+			alias := candidate
+			alias.Backend.Name = "colab-b-alias"
+			tried := &migrationTried{source: migrationLeaseGeneration(source)}
+			calls := 0
+			r.admitFn = func(preflight.Options) []preflight.Target {
+				calls++
+				switch calls {
+				case 1, 2:
+					return []preflight.Target{source, candidate, alias}
+				case 3:
+					switch change {
+					case "membership":
+						return []preflight.Target{candidate, alias}
+					case "health":
+						dead := candidate
+						dead.Lease.Degraded = true
+						return []preflight.Target{source, dead}
+					case "generation":
+						candidate.Lease.Started++
+					}
+				}
+				return []preflight.Target{source, candidate}
+			}
+			deadline := time.Now().Add(time.Second)
+			first, ok := r.migrationTarget(deadline, tried, time.Millisecond)
+			if !ok || first.Backend.Name != "colab-b" {
+				t.Fatalf("expected colab-b, got %+v", first)
+			}
+			tried.mark(first)
+			got, ok, reason := r.migrationTargetWithReason(deadline, tried, time.Millisecond)
+			wantCalls := 3
+			if change == "health" {
+				wantCalls++
+			}
+			if !ok || got.Backend.Name != "colab-b" || calls != wantCalls {
+				t.Fatalf("expected colab-b after %s change on call %d, got %+v calls=%d reason=%s", change, wantCalls, got, calls, reason)
+			}
+		})
 	}
 }

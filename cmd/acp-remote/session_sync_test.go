@@ -391,7 +391,7 @@ func TestMigrationTargetSkipsTriedLeases(t *testing.T) {
 			{Backend: client.Backend{Name: "b"}, Lease: schedLease("b")},
 		}
 	}
-	got, ok := r.migrationTarget(time.Now().Add(5*time.Second), map[string]bool{"lease:a": true}, 10*time.Millisecond)
+	got, ok := r.migrationTarget(time.Now().Add(5*time.Second), &migrationTried{source: leaseGeneration{identity: "lease:a"}}, 10*time.Millisecond)
 	if !ok || got.Backend.Name != "b" {
 		t.Fatalf("应选 b: %+v ok=%v", got, ok)
 	}
@@ -406,7 +406,7 @@ func TestMigrationTargetWaitsForRecheckThenGivesUp(t *testing.T) {
 	var calls int
 	r.admitFn = func(preflight.Options) []preflight.Target { calls++; return nil }
 	start := time.Now()
-	if _, ok := r.migrationTarget(time.Now().Add(120*time.Millisecond), map[string]bool{}, 20*time.Millisecond); ok {
+	if _, ok := r.migrationTarget(time.Now().Add(120*time.Millisecond), &migrationTried{}, 20*time.Millisecond); ok {
 		t.Fatal("没有健康租约应返回 false")
 	}
 	if calls < 2 {

@@ -187,48 +187,72 @@ func (r *acpRunner) migrationOn() bool {
 	return migrationConfigFromEnv().enabled
 }
 
-// leaseKey 是一条租约的唯一标识（迁移时不能回到已用过的那条）。
-//
-// 同一台物理租约可能以不同后端行名出现（"colab" / "colab-e"），也可能
-// 一份目标只带 Lease、另一份只带 Backend。ROOTFIX-L5FIX F2 用别名集合
-// 去重：runtime id 最可靠，其次是租约名，最后是后端名。
-func leaseAliases(t preflight.Target) []string {
-	var keys []string
+// leaseKey identifies a runtime even when preflight returns it under another backend name.
+func leaseKey(t preflight.Target) string {
 	if t.Lease.ID != "" {
-		keys = append(keys, "id:"+t.Lease.ID)
+		return "id:" + t.Lease.ID
+	}
+	if t.Health.RuntimeID != "" {
+		return "id:" + t.Health.RuntimeID
 	}
 	if t.Lease.Backend != "" {
-		keys = append(keys, "lease:"+t.Lease.Backend)
+		return "lease:" + t.Lease.Backend
 	}
-	if t.Backend.Name != "" {
-		keys = append(keys, "backend:"+t.Backend.Name)
-	}
-	return keys
+	return "backend:" + t.Backend.Name
 }
 
-func leaseKey(t preflight.Target) string {
-	if keys := leaseAliases(t); len(keys) > 0 {
-		return keys[0]
-	}
-	return ""
+type leaseGeneration struct {
+	identity string
+	started  int64
 }
 
-// markLeaseTried 把一条租约的所有别名标成已试过：重选时只要命中任一
-// 别名就跳过，不会因为两次预检返回的 Backend/Lease 字段不同而回到同一条
-// 死租约（F2：to= 不得等于被 kill 的死租约）。
-func markLeaseTried(tried map[string]bool, t preflight.Target) {
-	for _, k := range leaseAliases(t) {
-		tried[k] = true
-	}
+func migrationLeaseGeneration(t preflight.Target) leaseGeneration {
+	return leaseGeneration{identity: leaseKey(t), started: t.Lease.Started}
 }
 
-func leaseTried(tried map[string]bool, t preflight.Target) bool {
-	for _, k := range leaseAliases(t) {
-		if tried[k] {
-			return true
+// migrationTried tracks attempts within one observed candidate set. The source
+// stays excluded until its generation changes or a health transition is observed.
+type migrationTried struct {
+	source   leaseGeneration
+	attempts map[leaseGeneration]bool
+	previous map[leaseGeneration]bool
+}
+
+func (t *migrationTried) mark(target preflight.Target) {
+	if t.attempts == nil {
+		t.attempts = make(map[leaseGeneration]bool)
+	}
+	t.attempts[migrationLeaseGeneration(target)] = true
+}
+
+func (t *migrationTried) refresh(current map[leaseGeneration]bool) {
+	if t.previous != nil {
+		oldHealth, wasPresent := t.previous[t.source]
+		newHealth, isPresent := current[t.source]
+		if wasPresent && isPresent && oldHealth != newHealth {
+			t.source = leaseGeneration{}
+		}
+		membershipChanged := len(t.previous) != len(current)
+		for lease := range current {
+			if _, present := t.previous[lease]; !present {
+				membershipChanged = true
+			}
+		}
+		if membershipChanged {
+			clear(t.attempts)
+		} else {
+			for lease := range t.attempts {
+				if current[lease] != t.previous[lease] {
+					delete(t.attempts, lease)
+				}
+			}
 		}
 	}
-	return false
+	t.previous = current
+}
+
+func (t *migrationTried) contains(lease leaseGeneration) bool {
+	return lease == t.source || t.attempts[lease]
 }
 
 // migrationLeaseDead 判断一条候选租约是否已经不可能承接迁移，返回原因
@@ -329,8 +353,8 @@ func (r *acpRunner) migrateEvent(phase, from, to string, dur time.Duration, resu
 }
 
 // migrationTarget 选一条健康租约（排除已用过的），preflight 拒绝时每
-// recheck 周期重试，直到预算耗尽。保留旧签名供既有测试/调用方使用。
-func (r *acpRunner) migrationTarget(deadline time.Time, tried map[string]bool, recheck time.Duration) (preflight.Target, bool) {
+// recheck 周期重试，直到预算耗尽。
+func (r *acpRunner) migrationTarget(deadline time.Time, tried *migrationTried, recheck time.Duration) (preflight.Target, bool) {
 	t, ok, _ := r.migrationTargetWithReason(deadline, tried, recheck)
 	return t, ok
 }
@@ -343,9 +367,8 @@ func (r *acpRunner) migrationTarget(deadline time.Time, tried map[string]bool, r
 //   - 跳过 tried 里的租约（含所有别名）；
 //   - 跳过已死/已过期/已排空/执行端已判死的租约——绝不把会话迁到刚被
 //     kill 的那条上；
-//   - 预检给了候选但全部被上面两条排除：立即返回原因，不空转到预算耗尽；
-//   - 预检一条候选都没给：按 recheck 继续等（新租约可能马上出现）。
-func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried map[string]bool, recheck time.Duration) (preflight.Target, bool, string) {
+//   - 明确全死时立即返回；已试候选或空候选按 recheck 观察变化。
+func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried *migrationTried, recheck time.Duration) (preflight.Target, bool, string) {
 	opts := r.opts
 	opts.Want = ""
 	lastWhy := ""
@@ -358,17 +381,40 @@ func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried map[stri
 			targets, rejected = remoteTargets(r.cfg.rt, r.ctx, "", opts, true, r.cfg.trace)
 		}
 		now := time.Now()
-		if len(targets) > 0 {
-			sel := -1
-			var skipped []string
-			for i, t := range targets {
-				// 先判“已死”：死因比“已试过”更能解释为什么换不了租约。
-				if why := r.migrationLeaseDead(t, now); why != "" {
-					skipped = append(skipped, migrationTargetName(t)+": "+why)
+		candidates := make(map[leaseGeneration]int, len(targets))
+		health := make(map[leaseGeneration]bool, len(targets))
+		dead := make([]string, len(targets))
+		for i, target := range targets {
+			lease := migrationLeaseGeneration(target)
+			dead[i] = r.migrationLeaseDead(target, now)
+			if previous, duplicate := candidates[lease]; duplicate {
+				prefer := dead[previous] != "" && dead[i] == "" ||
+					dead[previous] == "" && dead[i] == "" && targets[previous].Inflight == "" && target.Inflight != ""
+				if !prefer {
 					continue
 				}
-				if leaseTried(tried, t) {
-					skipped = append(skipped, migrationTargetName(t)+": 已试过")
+			}
+			candidates[lease] = i
+			health[lease] = dead[i] == ""
+		}
+		tried.refresh(health)
+		if len(targets) > 0 {
+			sel := -1
+			shouldRecheck := false
+			var skipped []string
+			for i, target := range targets {
+				lease := migrationLeaseGeneration(target)
+				if candidates[lease] != i {
+					continue
+				}
+				if dead[i] != "" {
+					shouldRecheck = shouldRecheck || tried.attempts[lease]
+					skipped = append(skipped, migrationTargetName(target)+": "+dead[i])
+					continue
+				}
+				shouldRecheck = true
+				if tried.contains(lease) {
+					skipped = append(skipped, migrationTargetName(target)+": 已试过")
 					continue
 				}
 				sel = i
@@ -377,23 +423,27 @@ func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried map[stri
 			// ROOTFIX-L3FIX2：本次 Choose 最多记一笔预留，只有被选中的落点
 			// 能承接它；其余（已被试过的租约、死租约、或直接被拒的排列）
 			// 一律交还，不能把预留挂在弃用的目标上靠 TTL 兜底。
-			for i, t := range targets {
-				if i != sel {
-					r.discardInflight(t.Inflight)
+			released := make(map[string]bool)
+			for _, target := range targets {
+				id := target.Inflight
+				if id != "" && !released[id] && (sel < 0 || id != targets[sel].Inflight) {
+					r.discardInflight(id)
+					released[id] = true
 				}
 			}
 			if sel >= 0 {
 				return targets[sel], true, ""
 			}
-			// 有候选、但没有一条能换：这是「无可换目标」，立即带原因返回。
-			// 继续等只会把预算空转到 exhausted，正是 L5R4 项2 的失败面。
 			lastWhy = "全部候选不可用: " + strings.Join(skipped, "; ")
-			return preflight.Target{}, false, lastWhy
+			if !shouldRecheck {
+				return preflight.Target{}, false, lastWhy
+			}
+		} else {
+			if rejected == "" {
+				rejected = "预检无可用目标"
+			}
+			lastWhy = rejected
 		}
-		if rejected == "" {
-			rejected = "预检无可用目标"
-		}
-		lastWhy = rejected
 		if r.cfg.rt != nil {
 			for _, b := range r.cfg.rt.Config().Backends {
 				r.cfg.rt.Invalidate(b.Name)
@@ -463,8 +513,12 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	cfg := migrationConfigFromEnv()
 	start := time.Now()
 	deadline := start.Add(cfg.total)
-	tried := map[string]bool{srcName: true}
-	markLeaseTried(tried, source)
+	// rebase 对账：2939 侧把旧实现拆成 migrateSession/migrateSessionRound，
+	// tried-set 仍是 map[string]bool（按名字别名）；2951 侧改成按「租约身份+generation」
+	// 跟踪。这里保留 2939 的函数切分与 srcName 日志语义，只把 tried-set 换成
+	// 2951 的 migrationTried：源租约按 source 的 generation 排除（generation 变了
+	// 就不再排除），旧签名里的 targets/i 在本轮已由调用方折算成 source/srcName。
+	tried := &migrationTried{source: migrationLeaseGeneration(source)}
 	r.mgr.NoteRemoteFailure(srcName, res.Reason)
 	r.logf("MIGRATE-START trace=%s from=%s reason=%s code=%s budget=%s leases=%d",
 		r.cfg.trace, srcName, res.Reason, res.ErrorCode, cfg.total, cfg.maxLeases)
@@ -516,7 +570,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		}
 		// 接手新租约的预留：绑定成功（OnWelcome）/失败/再改选都会交还。
 		r.inflight.holdTarget(target)
-		markLeaseTried(tried, target)
+		tried.mark(target)
 		tgtName := migrationTargetName(target)
 		lastTo = tgtName
 		if !announced {
