@@ -1,0 +1,17 @@
+{
+  "browser": "HeadlessChrome/158.0.0.0",
+  "url": "http://127.0.0.1:18787/harness.html",
+  "indexURL": "/proxy/pyodide/v314.0.7/full/",
+  "rows": [
+    {"id":"S1_boot","ok":true,"detail":{"ready":true,"ms":9829}},
+    {"id":"S2_print_1_plus_1","ok":true,"detail":{"exitCode":0,"stdout":"2\n","stderr":""}},
+    {"id":"S3_tool_loop_python","ok":true,"detail":{"isError":false,"text":"10 tool-face\n","backend":"pyodide","exitCode":0}},
+    {"id":"S4_python_error","ok":true,"detail":{"exitCode":1,"stderrContains":"Traceback (most recent call last)","message":"ValueError: oa-boom"}},
+    {"id":"S5_package_missing_visible","ok":true,"detail":{"exitCode":1,"stderrContains":"ModuleNotFoundError"}},
+    {"id":"S6_timeout_hard_kill","ok":true,"detail":{"timedOut":true,"exitCode":null,"cancelled":false,"elapsedMs":1502,"stdout":"start\n","stderrContains":"ETIMEOUT","readyAfterKill":false}},
+    {"id":"S7_recovery_after_kill","ok":true,"detail":{"ready":true,"exitCode":0,"stdout":"recovered\n"}},
+    {"id":"S8_csp_worker_src","ok":true,"detail":{"cspHasWorkerSrc":true,"cspHasWasmUnsafeEval":true}}
+  ],
+  "allOk": true,
+  "totalMs": 20813
+}

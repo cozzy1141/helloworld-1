@@ -1,0 +1,6 @@
+agent-browser console capture for session oa-pyodide-reverify-0c9dc9c6ffeb:
+
+(no console messages reported after first execution, file IO, exception recovery, and timeout harness runs)
+
+agent-browser errors:
+(no page errors reported)
