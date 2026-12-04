@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // 哨兵标记来源状态：missing 文件不存在 / legacy 旧 lease_id 单值格式 /
@@ -188,4 +189,58 @@ func loadKaggleBudget(path string) KaggleBudget {
 	}
 	sort.Slice(out.Accounts, func(i, j int) bool { return out.Accounts[i].Slug < out.Accounts[j].Slug })
 	return out
+}
+
+// sentinelFor 返回标记中某租约的哨兵记录；不在标记中返回 nil。
+func (m SentinelMarker) sentinelFor(leaseID string) *SentinelLease {
+	if m.Leases == nil || leaseID == "" {
+		return nil
+	}
+	if l, ok := m.Leases[leaseID]; ok {
+		return &l
+	}
+	return nil
+}
+
+// sentinelModeText 把标记模式转成人话：busy 占用中 / idle 空闲 / record 记录。
+func sentinelModeText(mode string) string {
+	switch mode {
+	case "busy":
+		return "busy 占用中"
+	case "idle":
+		return "idle 空闲"
+	case "record":
+		return "record 仅记录"
+	default:
+		return mode
+	}
+}
+
+// leaseExtra 是租约发布文件中哨兵/细节相关的扩展字段（kaggle/modelscope
+// 发布的 public row 比 sched.ColabLease 多出这些只读字段）。
+type leaseExtra struct {
+	Site          string `json:"site,omitempty"`
+	ProbeFailures int    `json:"probe_failures,omitempty"`
+	LastProbeAt   int64  `json:"last_probe_at,omitempty"`
+	LastError     string `json:"last_error,omitempty"`
+	QueueLatencyS int64  `json:"queue_latency_s,omitempty"`
+	Generation    int    `json:"generation,omitempty"`
+}
+
+// RegisterTriple 是 REGISTER 三件套，全部由租约文件字段推导（dash 不新增探测）：
+// Active 租约是否 active；Healthy 本地预留口健康（probe_failures==0 且无 last_error
+// 且未 degraded，口径见报告）；ClaimConsumed 是否已走过 REGISTER（status 已进入
+// active/running，即 claim 已消费）。
+type RegisterTriple struct {
+	Active        bool `json:"active"`
+	Healthy       bool `json:"healthy"`
+	ClaimConsumed bool `json:"claim_consumed"`
+}
+
+// registerTripleFrom 由租约行字段推导 REGISTER 三件套。
+func registerTripleFrom(status string, degraded bool, extra leaseExtra) RegisterTriple {
+	s := strings.ToLower(strings.TrimSpace(status))
+	live := s == "active" || s == "running"
+	healthy := live && !degraded && extra.ProbeFailures == 0 && strings.TrimSpace(extra.LastError) == ""
+	return RegisterTriple{Active: live, Healthy: healthy, ClaimConsumed: live}
 }
