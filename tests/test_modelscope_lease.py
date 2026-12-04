@@ -943,6 +943,25 @@ class SleepingWakeTest(ControllerTestBase):
 
 
 class TakeoverTest(ControllerTestBase):
+    def test_record_marker_logs_loss_and_disables_successor(self):
+        marker = self.base / "sentinel.json"
+        event_log = self.base / "events.jsonl"
+        import os
+        os.environ["COLAB_LAB_SENTINEL_STATE"] = str(marker)
+        os.environ["COLAB_LAB_SENTINEL_EVENT_LOG"] = str(event_log)
+        self.addCleanup(os.environ.pop, "COLAB_LAB_SENTINEL_STATE", None)
+        self.addCleanup(os.environ.pop, "COLAB_LAB_SENTINEL_EVENT_LOG", None)
+        rec = self.start_first()
+        marker.write_text(json.dumps({"leases": {rec["id"]: {"provider": "modelscope", "mode": "busy"}}}))
+        self.api.status_value = "deployfailed"
+        self.ctrl.reconcile()
+        stored = self.store.get(rec["id"])
+        self.assertEqual(stored["status"], ml.LEASE_LOST)
+        self.assertFalse(stored["successor_needed"])
+        events = [json.loads(line) for line in event_log.read_text().splitlines()]
+        self.assertEqual(events[-1]["event"], "lost")
+        self.assertEqual(events[-1]["provider"], "modelscope")
+
     def test_platform_failure_stops_then_redeploys_same_space(self):
         self.start_first()
         self.api.status_value = "running"
