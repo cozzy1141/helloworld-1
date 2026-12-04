@@ -308,3 +308,40 @@ def recalibrate_takeover(
         "stale": False,
         "derivation_chain": chain,
     }
+
+
+def newsvendor_target(
+    sessions: dict[str, Any],
+    *,
+    cost_underage: float = DEFAULT_COST_UNDERAGE,
+    cost_overage: float = DEFAULT_COST_OVERAGE,
+) -> dict[str, Any]:
+    """newsvendor 基荷目标（影子计算）。
+
+    临界分位数 F* = Cu/(Cu+Co)（成本比可注入）；基荷目标 = 会话有效时长
+    分布的 F* 分位（线性插值），并折算成分钟/天（× total_sessions/window_days）。
+    """
+    cu, co = float(cost_underage), float(cost_overage)
+    chain = [f"可注入成本比 Cu={cu}（缺货：损失的有效分钟）, Co={co}（过剩：闲置基荷分钟）",
+             f"临界分位数 F* = Cu/(Cu+Co) = {cu}/({cu}+{co}) = {cu / (cu + co):.6f}"]
+    f_star = cu / (cu + co)
+    qs = sessions.get("effective_duration_quantiles_min") or {}
+    pts = [(float(p), float(v)) for p, v in qs.items()]
+    per_sess = _quantile_interp(pts, f_star) if pts else None
+    total = int(sessions.get("total_sessions", 0) or 0)
+    days = float(sessions.get("window_days", 1.0) or 1.0)
+    per_day = per_sess * total / days if per_sess is not None and total > 0 else None
+    chain.append(f"会话有效时长分位点 {sorted(pts)} → F*={f_star:.4f} 插值 = "
+                 + (f"{per_sess:.4f} 分钟/会话" if per_sess is not None else "无分位数据 → stale"))
+    if per_day is not None:
+        chain.append(f"折算分钟/天 = {per_sess:.4f} × {total}/{days} = {per_day:.2f}")
+    return {
+        "name": "newsvendor_base_load",
+        "critical_quantile": f_star,
+        "cost_underage": cu,
+        "cost_overage": co,
+        "base_load_min_per_session": per_sess,
+        "base_load_min_per_day": per_day,
+        "stale": per_sess is None,
+        "derivation_chain": chain,
+    }
