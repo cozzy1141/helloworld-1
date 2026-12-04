@@ -559,6 +559,7 @@ func (r *acpRunner) onResume(reason string) {
 // 20s 定时器可能刚好错过，突然死亡时会丢最后一轮。这里只观察不改写，
 // 同步是异步的（失败只记日志，重试留给下个周期）。
 func (r *acpRunner) onSessionLine(line []byte) {
+	r.notePromptResponse(line)
 	// ROOTFIX-L3FIX5：把真实 adapter 的 initialize 应答缓存下来，排队期
 	// 本地应答 initialize 时用它（capabilities 与直连完全一致）。
 	r.rememberInitializeProfile(line)

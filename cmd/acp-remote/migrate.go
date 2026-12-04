@@ -623,6 +623,11 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	r.migrateEvent("exhausted", srcName, exhaustedTo, time.Since(start), reason, true)
 	msg := fmt.Sprintf("会话迁移预算耗尽（%s/最多 %d 条租约）：%s (error_code=%s backend=%s trace=%s reason=%s)",
 		cfg.total, cfg.maxLeases, last.Reason, last.ErrorCode, exhaustedTo, r.cfg.trace, reason)
+	code := "migration_exhausted"
+	if noAlt != "" {
+		code = "no_alternative_lease"
+	}
+	r.surfaceFatal(code, curName, msg)
 	r.endTask(1, msg)
 	return last, cur, preflight.Target{}, &stepResult{action: stepFatal, code: 1, fatal: msg}
 }

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -198,5 +200,32 @@ func TestMigrateSessionAllDeadExhaustedWithReason(t *testing.T) {
 	detail := toStr(exhausted["error"])
 	if !strings.Contains(detail, "colab-a: lease lost") {
 		t.Fatalf("exhausted 原因应写清为什么没有目标，得到 %q", detail)
+	}
+}
+
+func TestMigrateExhaustionSurfacesACPFrames(t *testing.T) {
+	r, _ := testRunner(t, nil)
+	r.ctx = context.Background()
+	var out bytes.Buffer
+	r.rawOutWriter = &out
+	r.notePromptRequest([]byte(`{"jsonrpc":"2.0","id":"prompt-7","method":"session/prompt","params":{"sessionId":"sess-7"}}`))
+	dead := migrateTargetFixture("colab-e", sched.ColabLease{Status: "lost"}, "")
+	r.admitFn = func(preflight.Options) []preflight.Target { return []preflight.Target{dead} }
+	_, _, fatal := r.migrateSession(nil, migrateResult(), []preflight.Target{dead}, 0)
+	if fatal == nil {
+		t.Fatal("expected migration exhaustion")
+	}
+	frames := bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n"))
+	if len(frames) != 2 {
+		t.Fatalf("expected notification then error, got %s", &out)
+	}
+	for i, frame := range frames {
+		if !json.Valid(frame) || !bytes.Contains(frame, []byte("error_code=no_alternative_lease backend=colab-e trace=")) {
+			t.Fatalf("invalid fatal frame %d: %s", i, frame)
+		}
+	}
+	if !bytes.Contains(frames[0], []byte(`"sessionId":"sess-7"`)) || !bytes.Contains(frames[0], []byte(`"sessionUpdate":"agent_message_chunk"`)) ||
+		!bytes.Contains(frames[1], []byte(`"id":"prompt-7"`)) || !bytes.Contains(frames[1], []byte(`"error":`)) {
+		t.Fatalf("unexpected frames: %s", &out)
 	}
 }

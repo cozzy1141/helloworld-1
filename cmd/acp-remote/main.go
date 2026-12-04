@@ -1743,7 +1743,10 @@ type acpRunner struct {
 	requeueWanted bool
 	// writeMu 串行化我们自己写给 codeg 的应答（排队期本地握手），
 	// 避免与 pump 的输出交错成半行。
-	writeMu sync.Mutex
+	writeMu          sync.Mutex
+	promptMu         sync.Mutex
+	pendingPrompt    json.RawMessage
+	pendingPromptSID string
 
 	// —— ROOTFIX-L5R5-ITEM4：冷启动分级预算 ——
 	// cold 非空表示本次派发有可准入租约、按「冷启动预算 + 就绪 deadline」
@@ -1959,8 +1962,10 @@ func (r *acpRunner) setupIO(stdin io.Reader, stdout io.Writer) {
 		// 时若有待重试，先把扣住的 rejected 响应放行。放行必须绕开重试
 		// writer（写 rawOutWriter），否则它会被再次扣住。
 		if fwd := r.turnRetry.ObserveClientLine(line); fwd != nil && r.rawOutWriter != nil {
-			_, _ = r.rawOutWriter.Write(fwd)
+			r.writeUpstream(fwd)
+			r.notePromptResponse(fwd)
 		}
+		r.notePromptRequest(line)
 		// 会话 id：codeg 的 session/prompt / session/load 都带 sessionId，
 		// 这是唯一可靠的来源（session/new 的响应我们不解析）。拿到就开
 		// 持续同步——每个 turn_end、20s、断线接回都会增量拉会话文件。
@@ -2405,6 +2410,7 @@ func (r *acpRunner) handleStepError(backend string, err error, errCode string, i
 		return stepResult{action: stepExit, code: code}
 	}
 	msg := fmt.Sprintf(spec.fatalFormat, err, backend, r.cfg.trace)
+	r.surfaceFatal(errCode, backend, msg)
 	r.endTask(1, msg)
 	return stepResult{action: stepFatal, code: 1, fatal: msg}
 }
@@ -2954,6 +2960,7 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	r.endAttempt(res.Code, res.Reason, res.ErrorCode)
 	msg := fmt.Sprintf("远端会话异常结束: %s (error_code=%s code=%d backend=%s trace=%s)",
 		res.Reason, res.ErrorCode, res.Code, b.Name, r.cfg.trace)
+	r.surfaceFatal(res.ErrorCode, r.currentBackend(targets, i), msg)
 	return stepResult{action: stepFatal, code: 1, fatal: msg}
 }
 
