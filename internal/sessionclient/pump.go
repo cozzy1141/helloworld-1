@@ -745,7 +745,7 @@ func (p *pump) serveHandshake(c *conn) (seqMode, ackMode bool, stdinOff uint64, 
 				if !valid {
 					return false, false, stdinOff, outcome{kind: outReload, err: fmt.Errorf("invalid remote stdin offset %d", wel.StdinOff)}, false
 				}
-				if cfg.ResumeFrom != nil && wel.Resumed && !p.established {
+				if cfg.ResumeFrom != nil && wel.Resumed {
 					// 跨进程 attach：本进程的输入日志只有 codeg 这次重连发来的
 					// initialize/session/load，而执行端已经收过旧进程的 stdin。
 					// 把新字节平移到执行端的偏移之后接着发；否则新日志的
