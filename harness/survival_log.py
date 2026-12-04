@@ -334,3 +334,66 @@ class SurvivalEventLog:
             if float(ev.get("ts") or 0) >= ref - 86400.0:
                 n += 1
         return n
+
+    def fold_all(
+        self,
+        sessions: Iterable[dict[str, Any]] | None = None,
+        *,
+        now: float | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        sess = list(sessions or [])
+        return {lid: self.fold(lid, sess, now=now) for lid in self.lease_ids()}
+
+
+# —— schema 校验 ——
+
+EVENT_FIELDS = ("ts", "ts_iso", "provider", "account", "lease_id", "seq", "event", "data")
+
+
+def validate_event(ev: dict[str, Any]) -> list[str]:
+    """校验事件字段契约；返回缺陷列表（空列表=合法）。"""
+    errs: list[str] = []
+    for f in EVENT_FIELDS:
+        if f not in ev:
+            errs.append(f"missing:{f}")
+    if "provider" in ev and ev["provider"] not in PROVIDERS:
+        errs.append(f"bad_provider:{ev.get('provider')}")
+    seq = ev.get("seq")
+    if "seq" in ev and (not isinstance(seq, int) or seq < 1):
+        errs.append(f"bad_seq:{seq}")
+    if "ts" in ev and not isinstance(ev["ts"], (int, float)):
+        errs.append(f"bad_ts:{ev.get('ts')}")
+    if "data" in ev and not isinstance(ev["data"], dict):
+        errs.append("bad_data")
+    return errs
+
+
+# —— sessions 桥接 ——
+
+
+def load_sessions(path: str | Path) -> list[dict[str, Any]]:
+    """读取 bridge sessions.jsonl；跳过非法/截断行。行契约：
+    session_id, lease_id, provider, account, started_at, ended_at,
+    last_checkpoint_at, pi_version。"""
+    p = Path(path).expanduser()
+    if not p.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        obj = _parse_line(line)
+        if obj is None:
+            continue
+        out.append(obj)
+    return out
+
+
+def fold_file(
+    log_path: str | Path,
+    sessions_path: str | Path | None = None,
+    *,
+    now: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """从事件文件 + 可选 sessions 文件折叠出全部生存记录。"""
+    log = SurvivalEventLog(log_path)
+    sessions = load_sessions(sessions_path) if sessions_path else []
+    return log.fold_all(sessions, now=now)
