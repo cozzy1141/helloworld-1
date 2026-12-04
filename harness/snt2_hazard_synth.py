@@ -60,7 +60,7 @@ def generate_records(*, seed: int = 20261204, n: int = 600, provider: str = "col
         t_allocate = base - 86400.0
         if censored:
             C = rng.uniform(0.5, min(t_death, 720.0))
-            rows.append(_row(i, provider, account, t_allocate, None, base - 86400.0 + C * 60.0, "", busy, starts24, load))
+            rows.append(_row(i, provider, account, t_allocate, base - 86400.0 + C * 60.0, None, "", busy, starts24, load))
         else:
             L = math.floor(t_death / PROBE_CADENCE_MIN) * PROBE_CADENCE_MIN
             R = L + PROBE_CADENCE_MIN
