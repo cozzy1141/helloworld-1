@@ -1661,6 +1661,35 @@ $('#jobRows').addEventListener('click', async (e) => {
   } catch (err) { toast(err.message, true); }
 });
 
+
+async function poolImport(batch) {
+  const provider = $('#poolImportProvider').value;
+  let accounts;
+  if (batch) {
+    accounts = $('#poolImportBatch').value.split('\n').map(l => l.trim()).filter(Boolean)
+      .map(l => { try { return JSON.parse(l); } catch (e) { return { slug: l, __bad: true }; } });
+    if (!accounts.length) { toast('批量框是空的', true); return; }
+  } else {
+    accounts = [{ slug: $('#poolImportSlug').value.trim(),
+      username: $('#poolImportUser').value.trim(), site: $('#poolImportUser').value.trim(),
+      token: $('#poolImportToken').value }];
+  }
+  const out = $('#poolImportResult');
+  out.textContent = '探针验证中…';
+  try {
+    const res = await api('/api/accounts/import', { method: 'POST', body: { provider, accounts } });
+    out.textContent = res.results.map(r => `${r.slug || '(空)'}: ${r.ok ? '已导入 → ' + r.token_file : '失败 ' + (r.error_code || '') + ' ' + (r.error || '')}`).join('\n');
+    $('#poolImportToken').value = '';
+    await refreshPools();
+  } catch (e) {
+    // 422 时服务端仍带逐条结果
+    out.textContent = e.message;
+    toast(e.message, true);
+  }
+}
+$('#poolImportBtn').addEventListener('click', () => poolImport(false));
+$('#poolImportBatchBtn').addEventListener('click', () => poolImport(true));
+
 (async function boot() {
   try {
     const s = await api('/api/session');
