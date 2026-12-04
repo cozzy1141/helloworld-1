@@ -55,3 +55,36 @@ admin UI 新增「租约池」区，覆盖 kaggle / modelscope / survival 三池
 - `harness/admin_pools.py`：全模块为本分支新增（路径/标记双格式/池读取/卡片聚合/控制操作/导入）。
 - `harness/admin_ui.html`：新增 nav 按钮、`tab-pools` 区、卡片 CSS、渲染与导入 JS。
 - `tests/test_admin_app.py`：路由表白名单同步（49→56、新增正则示例）。
+
+## 测试对账
+
+定向单测 `tests/test_admin_leased_pools.py`（9 例，全部通过，本环境实跑）：
+
+- 未鉴权：7 条新路由全部 401 `unauthenticated`（无会话 + 无 CSRF）。
+- fixture 解析：kaggle 快照卡片字段（人话状态/排队 12s/预算 3/10/REGISTER 5400s/旧标记哨兵识别）；
+  modelscope 与 survival 快照。
+- 标记 round-trip：旧 `lease_id` → 开哨兵写 `leases` 字典 → 关哨兵摘除 → 快照复核。
+- 控制操作：接班 draining、停租约 stopped、未知租约 404、审计事件落盘；survival 走 StubLeaseManager。
+- 导入：非法 provider 400、缺参 400；探针失败 422 且不落盘；成功落 0600 token 文件、
+  账号配置与响应均不含 token 明文、审计 `account_import`；批量混合结果 + 校验失败不探针。
+
+双侧全量对账（同环境、同命令 `pytest tests/ -q`，本回合实跑）：
+
+| 侧 | 结果 | 失败集 |
+| --- | --- | --- |
+| 分支 feat/admin-leased-pools-20261204 | 66 failed / 1142 passed | 见下 |
+| main fb149d8（基线） | 66 failed / 1133 passed | 基线既有失败（含 test_run_remote 缺模块等环境项） |
+
+失败集对称差 = 0（comm -3 为空）；分支比 main 多出的 9 个 passed 即本分支新增定向单测。
+
+## 部署后 agent-browser 复验清单
+
+1. 登录后 nav 出现「租约池」，点击进入三池卡片正常渲染（移动视口 390px 单列）。
+2. 卡片上人话状态/预算条/REGISTER 三件套与 `GET /api/pools/*` 返回一致。
+3. 哨兵徽标与标记文件（`leases` 字典）一致；开/关哨兵后卡片徽标即时变化。
+4. 停租约/接班按钮弹二次确认，确认后状态变化且审计日志出现对应事件。
+5. 导入单条 + 批量：探针失败的条目显示失败原因、不落盘；成功条目只显示 token_file 路径，
+   页面源码与网络响应均搜不到 token 明文；磁盘 token 文件权限 0600。
+6. 未登录访问任一新 API 返回 401；POST 缺 CSRF 头返回 403。
+
+ADMIN-POOLS-DONE
