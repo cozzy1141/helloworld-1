@@ -127,3 +127,15 @@ JUnit XML 与日志：`/work/acpfix-test-results/{branch,main}.{xml,log}`。
 - 分支 `fix/pi-acp-180-bundle-20261204` 推送至远端，不合 main，不部署；生产仍 pin pi 1.5.2。
 
 PI-ACP-BUNDLE-FIX-DONE
+
+## 托管核验（bridge-artifacts，补齐于收尾回合）
+
+- `https://github.com/stickland1101/bridge-artifacts.git` main 新头
+  `04ac1ccf451fbd27224b7d901660be3b9e8710be`（提交信息注明 pi-acp bundle settle fallback a5d02238）。
+- `main:pi-acp-pkg.cjs` 经 GitHub contents API（blob sha `c7a56da3…`）与
+  raw 提交级 URL 双路核验，sha256 =
+  `a5d0223886245cfc848efdfd2057c275423e028fd4d13c914c00f6e19326630b`（608639B），
+  与本地 `/work/pi-acp-pkg.cjs` 一致。
+- 与 colab-lab 两处销钉一致：`harness/artifacts-colab.json` 与
+  `harness/modelscope_lease.py` 的 `pi-acp-pkg` sha256 均为 `a5d02238…`。
+- 新租约 bootstrap 按清单拉取将通过 sha256 校验。
