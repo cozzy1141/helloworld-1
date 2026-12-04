@@ -68,3 +68,19 @@ class PhiRecalibrationTest(unittest.TestCase):
         self.assertTrue(close(extreme["ratio"], 10.0))
         self.assertTrue(close(extreme["new"], 2.0))
         self.assertTrue(extreme["clamped"])
+
+
+class CalibrationRedFlagTest(unittest.TestCase):
+    def test_red_flag_requires_bias_and_minimum_n(self):
+        records = [
+            {"provider": "colab", "account": None, "duration_s": 600.0,
+             "busy": False, "died": True}
+            for _ in range(5)
+        ]
+        curve = rc.calibration_curve(records, lp.SEED, n_bins=1, min_bin_n=5)
+        self.assertEqual(len(curve), 1)
+        self.assertGreater(abs(curve[0]["bias"]), 0.20)
+        self.assertTrue(curve[0]["red"])
+        phi = rc.recalibrate_phi(curve)
+        self.assertEqual(phi["red_bins"], [0])
+        self.assertIn("建议 Φ 再标定", phi["suggestion"])
