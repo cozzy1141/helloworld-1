@@ -12,6 +12,8 @@ Branch: `feat/snt1-survival-schema-20261204`
 
 待填写：定向测试、全量测试、main 基线对账、真实事件 fixture。
 
+检查点：续跑回合从 2e5fbbe 继续；本提交仅验证推送链路（push chain check）。
+
 ## Mapping and limitations
 
 待填写。
