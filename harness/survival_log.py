@@ -123,3 +123,137 @@ class SurvivalEventLog:
             seq = ev.get("seq")
             if lid and isinstance(seq, int):
                 self._seqs[lid] = max(self._seqs.get(lid, 0), seq)
+
+    # —— 写入 ——
+
+    def append(
+        self,
+        provider: str,
+        account: str,
+        lease_id: str,
+        event: str,
+        data: dict[str, Any] | None = None,
+        *,
+        ts: float | None = None,
+        seq: int | None = None,
+    ) -> bool:
+        """追加一个事件；返回是否真正写入。
+
+        幂等：显式 seq <= 该租约已有最大 seq 时为空操作（返回 False）；
+        未给 seq 时自动分配 max+1。每行 flush + fsync。
+        """
+        if not lease_id:
+            return False
+        ts = float(ts) if ts is not None else time.time()
+        with self._lock:
+            cur = self._seqs.get(lease_id, 0)
+            if seq is not None and int(seq) <= cur:
+                return False
+            if seq is None:
+                seq = cur + 1
+            rec = {
+                "ts": ts,
+                "ts_iso": _iso(ts),
+                "provider": provider,
+                "account": account,
+                "lease_id": lease_id,
+                "seq": int(seq),
+                "event": event,
+                "data": data or {},
+            }
+            line = json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n"
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path, "ab") as fh:
+                fh.write(line.encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._seqs[lease_id] = int(seq)
+            return True
+
+    # —— 读取 ——
+
+    def events(self, lease_id: str | None = None) -> list[dict[str, Any]]:
+        """读出全部事件（跳过非法/截断行）；可按 lease_id 过滤。"""
+        if not self.path.exists():
+            return []
+        out: list[dict[str, Any]] = []
+        for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
+            ev = _parse_line(line)
+            if ev is None:
+                continue
+            if lease_id is not None and ev.get("lease_id") != lease_id:
+                continue
+            out.append(ev)
+        return out
+
+    def lease_ids(self) -> list[str]:
+        seen: dict[str, None] = {}
+        for ev in self.events():
+            lid = str(ev.get("lease_id") or "")
+            if lid:
+                seen.setdefault(lid, None)
+        return list(seen)
+
+    # —— 折叠 ——
+
+    def fold(
+        self,
+        lease_id: str,
+        sessions: Iterable[dict[str, Any]] | None = None,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """把一条租约的事件序列折叠成完整生存记录。"""
+        evs = sorted(self.events(lease_id), key=lambda e: (e.get("seq") or 0, e.get("ts") or 0))
+        now = float(now) if now is not None else time.time()
+        provider = ""
+        account = ""
+        t_push = t_queued = t_running = t_register = None
+        last_alive = None
+        t_draining = None
+        death: dict[str, Any] | None = None
+        successor: dict[str, Any] | None = None
+        pi_version = None
+        busy: list[list[float]] = []
+        span_start: float | None = None
+        for ev in evs:
+            provider = provider or str(ev.get("provider") or "")
+            account = account or str(ev.get("account") or "")
+            ts = float(ev.get("ts") or 0)
+            name = str(ev.get("event") or "")
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            if data.get("pi_version"):
+                pi_version = pi_version or str(data["pi_version"])
+            if name == EVENT_REGISTER_START and t_push is None:
+                t_push = ts
+            elif name == EVENT_WAKE and t_push is None:
+                t_push = ts
+            elif name == EVENT_QUEUED and t_queued is None:
+                t_queued = ts
+            elif name == EVENT_RUNNING and t_running is None:
+                t_running = ts
+            elif name == EVENT_ACTIVE:
+                if t_register is None:
+                    t_register = ts
+                if span_start is None:
+                    span_start = ts
+            elif name == EVENT_ALIVE:
+                last_alive = ts if last_alive is None else max(last_alive, ts)
+            elif name == EVENT_DRAINING and t_draining is None:
+                t_draining = ts
+            elif name == EVENT_DEATH:
+                death = {"ts": ts, "cause": str(data.get("cause") or ""), "lost": bool(data.get("lost"))}
+            elif name == EVENT_SUCCESSOR:
+                successor = {"ts": ts, "successor_id": str(data.get("successor_id") or ""),
+                             "gap_s": data.get("gap_s")}
+        if last_alive is None and t_register is not None:
+            last_alive = t_register
+        end = None
+        if death is not None:
+            end = death["ts"]
+        elif t_draining is not None:
+            end = t_draining
+        elif span_start is not None:
+            end = now
+        if span_start is not None and end is not None and end >= span_start:
+            busy.append([span_start, end])
