@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+import survival_log
 from colab_templates import (
     _BOOTSTRAP_TEMPLATE,
     _KILL_TEMPLATE,
@@ -1062,6 +1063,14 @@ class LeaseManager:
                 self._cancel.pop(lease_id, None)
                 raise
         self._publish()
+        survival_log.record(
+            "colab",
+            account,
+            lease_id,
+            survival_log.EVENT_REGISTER_START,
+            {"name": lease_name, "role": role, "accelerator": self.cfg.display_accelerator},
+            ts=now,
+        )
         if async_:
             self._spawn(self._bootstrap, lease_id, account)
         else:
@@ -1078,6 +1087,14 @@ class LeaseManager:
 
     def mark_draining(self, lease_id: str) -> dict[str, Any]:
         """把 active 租约标为 draining：不再接新流量，只等在跑的排空。"""
+        survival_log.record(
+            "colab",
+            (self.get(lease_id) or {}).get("account") or "",
+            lease_id,
+            survival_log.EVENT_DRAINING,
+            {},
+            ts=self.now(),
+        )
         rec = self.get(lease_id)
         if rec.get("status") != LEASE_ACTIVE:
             raise LeaseBadState(
@@ -1121,6 +1138,14 @@ class LeaseManager:
                 f"只有 starting/active 租约能 promote，当前是 {rec.get('status')}",
                 "lease_bad_state",
             )
+        survival_log.record(
+            "colab",
+            rec.get("account") or "",
+            lease_id,
+            survival_log.EVENT_ACTIVE,
+            {"role": "promoted"},
+            ts=self.now(),
+        )
         return (
             self._update(
                 lease_id, role="active", draining=False, draining_since=None, updated=self.now()
@@ -1652,6 +1677,14 @@ class LeaseManager:
                 )
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=False)
                 return
+            survival_log.record(
+                "colab",
+                account,
+                lease_id,
+                survival_log.EVENT_ACTIVE,
+                {"endpoint": endpoint, "pi_version": updated.get("pi_version")},
+                ts=now,
+            )
             # 新租约就绪：后台同步工作目录（不阻塞，失败不影响租约）。
             # P0-4：只有年龄已达 sync_min_age_s 的 active 才同步；否则交给
             # monitor 到点再传（刚建好的租约很可能 300s 就被回收）。
@@ -1680,6 +1713,14 @@ class LeaseManager:
                 updated=self.now(),
                 endpoint=endpoint or None,
                 error=_redact(f"{type(exc).__name__}: {exc}", token, self.relay_token),
+            )
+            survival_log.record(
+                "colab",
+                account,
+                lease_id,
+                survival_log.EVENT_DEATH,
+                {"cause": "bootstrap_failed", "lost": True},
+                ts=self.now(),
             )
         finally:
             self._forget(threading.current_thread())
@@ -1854,6 +1895,14 @@ class LeaseManager:
                 self._live.pop(lease_id, None)
                 self._cancel.pop(lease_id, None)
                 self._stopping.discard(lease_id)
+            survival_log.record(
+                "colab",
+                (self.store.find_lease(lease_id) or {}).get("account") or "",
+                lease_id,
+                survival_log.EVENT_DEATH,
+                {"cause": reason, "lost": False},
+                ts=self.now(),
+            )
             self._forget(threading.current_thread())
 
     # —— 重启恢复 / 监控 ——
@@ -2031,6 +2080,14 @@ class LeaseManager:
                 lost_reason=lost_reason or _lost_reason_from(exc),
                 error=_redact(f"恢复失败：{type(exc).__name__}: {exc}", token),
             )
+            survival_log.record(
+                "colab",
+                rec.get("account") or "",
+                lease_id,
+                survival_log.EVENT_DEATH,
+                {"cause": lost_reason or _lost_reason_from(exc), "lost": True},
+                ts=self.now(),
+            )
 
     def request_probe(self) -> None:
         """唤醒监控线程立刻跑一轮探活（死亡事件路径用，不改任何阈值）。
@@ -2159,6 +2216,14 @@ class LeaseManager:
                 new_rec = existing
             self._update(
                 new_rec["id"], rotated_from=old_id, rotated_from_endpoint=old_endpoint or None
+            )
+            survival_log.record(
+                "colab",
+                account,
+                old_id,
+                survival_log.EVENT_SUCCESSOR,
+                {"successor_id": new_rec["id"]},
+                ts=self.now(),
             )
             try:
                 self._update(old_id, rotation="done", updated=self.now())
@@ -2315,6 +2380,9 @@ class LeaseManager:
                     probe_failures=0,
                     degraded=False,
                     error=None,
+                )
+                survival_log.record(
+                    "colab", account, lease_id, survival_log.EVENT_ALIVE, {}, ts=self.now()
                 )
                 return
             failures = int(rec.get("probe_failures") or 0) + 1
