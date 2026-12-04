@@ -45,3 +45,56 @@ Marker（末行）：`SNT1-SCHEMA-DONE`
   `alive` 取最大、`draining`、`death`、`successor_start`）。重复写入因幂等不会落到文件，
   折叠无需去重；若历史存在重复 seq，折叠按排序后首/最大值取定，结果确定。
 - **记录入口 `record()` 绝不抛异常**：任何写入失败只返回 `False`，永不阻断租约主流程。
+
+## 三源钩子落点（事件写入接线）
+
+统一入口 `survival_log.record(provider, account, lease_id, event, data, ts=)`；三源在既有
+生命周期代码点调用，均为旁路写入、失败不影响主流程（`record()` 捕获全部异常返回 `False`）。
+
+### Kaggle — `harness/kaggle_lease.py`
+- `_start_lease()`：`register_start`（data: backend/slot/ref/predecessor）。
+- `_tick_lease()`：`queued`（QUEUED 且未超时）、`running`（starting→running）、`active`
+  （迁入 LEASE_ACTIVE）、`alive`（active 且平台 running）、`draining`（到 drain_at 首次标脏）。
+- `_retire()`：`death`（data: cause/lost）。
+- `_start_successors()`：`successor_start`（写在旧租约上，data: successor_id/gap_s）。
+
+### ModelScope — `harness/modelscope_lease.py`
+- `_start_lease()`：`register_start`（data: backend/site/generation/predecessor）。
+- `_wake()`：`wake`（sleeping 重建，data: attempts）。
+- `_tick_lease()`：`active`、`alive`、`queued`（PLATFORM_STARTING）、`draining`。
+- `_retire()`：`death`；`_start_successors()`：`successor_start`。
+
+### Colab — `harness/executor_lease.py`
+- `LeaseManager.create()`：`register_start`（data: name/role/accelerator）。
+- `_bootstrap()`：`active`（data: endpoint/pi_version）、失败分支 `death`（cause=bootstrap_failed, lost=True）。
+- `mark_draining()`：`draining`；`promote()`：`active`（data: role=promoted）。
+- `_stop_worker()`：`death`（cause=reason, lost=False）；`_recover()`：`death`（lost=True）。
+- `_rotate_worker()`：`successor_start`（写在旧租约上）；`_probe_active()`：`alive`（探活成功）。
+
+## 双侧对账（本回合复跑自证）
+
+同一解释器、同一命令 `python3 -m pytest -q --tb=no` 两侧复跑：
+
+| 侧别 | 提交 | collected | passed | failed |
+| --- | --- | ---: | ---: | ---: |
+| 分支 | `1b901cb85734b9ed16e8bd289c064ad85d51fdf2` | 1214 | 1189 | 25 |
+| 基线 | `fb149d8a193d82524cb031b013185a65538039f6` | 1199 | 1174 | 25 |
+
+- 失败集**对称差 = 0**（两集合完全相同；25 条相同失败均为既有环境/主机/MCP-SDK 兼容问题，
+  集中在 `test_admin_app`、`test_colab_auth`、`test_config`、`test_env_report`、`test_login_*`、
+  `test_remote_runner`、`test_run_remote`；本分支未引入新失败）。
+- 分支比基线多 **15** 条测试（1214-1199），即新增的 `tests/test_survival_log.py` 定向测试，
+  且全部通过（+15 passed 完全对齐 1189-1174）。
+- **合入前须先 rebase 至现 main `1e662f9` 后重跑双侧对账**：本对账基于分叉点 `fb149d8`，
+  main 已前进；rebase 后失败集与通过数须重新确认再合入。
+
+## T104708 fixture fold 证据
+
+`tests/fixtures/survival-t104708-events.jsonl`（10 行，真实 Kaggle 事件序列）离线 fold
+（用例 `test_t104708_fixture_fold`）：
+
+- `queue_s=540`、`register_s=600`、`t_register=+600`、`last_alive=+1800`。
+- `death_cause="drained"`、`regime="planned"`（落在 `PLANNED_CAUSES` 内）、`death_interval=39300`。
+- `successor_gap=62`（写在旧租约的 `successor_start`）、`busy_timeline=[[+600,+39900]]`。
+- `starts_24h=2`（T104708 与 T104709 两次起租同在 24h 窗内）；`fold_all` 得
+  `{T104708, T104709}`，T104709 为 `regime="active"`。
