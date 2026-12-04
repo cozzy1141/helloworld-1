@@ -202,7 +202,8 @@ def _loglik_grad(
                 B_cache[t] = sum(H[s] * _seg_span(s, t) for s in range(N_SEGMENTS))
             return B_cache[t]
 
-        D: list[float] = []
+        D: list[float] = []  # 裸区间概率 S(a)-S(b)
+        Q: list[float] = []  # q_{s,c0}
         S_a: list[float] = []
         S_b: list[float] = []
         for s, a, b in segs:
@@ -211,8 +212,9 @@ def _loglik_grad(
             S_a.append(sa)
             S_b.append(sb)
             q = math.exp(log_h[s][c0]) / H[s] if H[s] > 0 else 0.0
-            D.append(q * (sa - sb))
-            P += D[-1]
+            Q.append(q)
+            D.append(sa - sb)
+            P += q * (sa - sb)
         if P <= 0.0:
             P = 1e-300
         loglik += math.log(P)
@@ -223,10 +225,12 @@ def _loglik_grad(
             for sc in range(N_SEGMENTS):
                 for c in range(n_active):
                     h = math.exp(log_h[sc][c])
-                    dq = q0 if (sc == s and c == c0) else 0.0
-                    dq -= q0 * (h / H[sc] if H[sc] > 0 else 0.0)
                     dD = -lam * h * (S_a[k] * _seg_span(sc, a) - S_b[k] * _seg_span(sc, b))
-                    grad_h[sc][c] += inv_P * (dq * D[k] + q0 * dD)
+                    dq = 0.0
+                    if sc == s:
+                        q_sc = h / H[sc] if H[sc] > 0 else 0.0
+                        dq = (q_sc if c == c0 else 0.0) - q_sc * q0
+                    grad_h[sc][c] += inv_P * (dq * D[k] + Q[k] * dD)
             for j in range(3):
                 grad_b[j] += inv_P * q0 * (-xs[j] * lam) * (S_a[k] * Ba - S_b[k] * Bb)
     if l2_beta > 0:
