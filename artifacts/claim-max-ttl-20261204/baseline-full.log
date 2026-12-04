@@ -1,0 +1,716 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.18, pytest-8.4.2, pluggy-1.7.0
+rootdir: /tmp/colab-lab-ttl-baseline
+configfile: pyproject.toml
+plugins: langsmith-0.16.1, platformdirs-4.14.8, typeguard-4.6.1, anyio-4.16.0
+collected 1197 items
+
+tests/test_account_prep.py .................                             [  1%]
+tests/test_acp_agent_env_migrate.py ....                                 [  1%]
+tests/test_acp_env.py .....                                              [  2%]
+tests/test_admin_app.py .......F........................................ [  6%]
+..                                                                       [  6%]
+tests/test_admin_drive.py ..................................             [  9%]
+tests/test_admin_extended.py .........................                   [ 11%]
+tests/test_admin_lease_routes.py ..............                          [ 12%]
+tests/test_bench_matmul.py ........                                      [ 13%]
+tests/test_bridge_executor.py ...................                        [ 14%]
+tests/test_claim.py .................................                    [ 17%]
+tests/test_colab_auth.py ......FFFFFFF                                   [ 18%]
+tests/test_colab_proxy.py ......................                         [ 20%]
+tests/test_config.py .....F....                                          [ 21%]
+tests/test_cpu_runner.py ...................                             [ 22%]
+tests/test_cred.py ...............                                       [ 24%]
+tests/test_deploy_cf.py ..........................                       [ 26%]
+tests/test_deploy_cf_routes.py .......                                   [ 26%]
+tests/test_drive_creds.py .............                                  [ 27%]
+tests/test_drive_phase2.py ................                              [ 29%]
+tests/test_drive_rclone_onedrive.py .............                        [ 30%]
+tests/test_drive_scheduler.py ...........                                [ 31%]
+tests/test_env_report.py .........FF.                                    [ 32%]
+tests/test_executor_lease.py ........................................... [ 35%]
+.........................................                                [ 39%]
+tests/test_gpu.py ...........                                            [ 40%]
+tests/test_harness_main.py .....                                         [ 40%]
+tests/test_hazard.py .......................                             [ 42%]
+tests/test_kaggle_lease.py ..........................................    [ 46%]
+tests/test_keepalive_scripts.py ......                                   [ 46%]
+tests/test_lease_params.py ...................................           [ 49%]
+tests/test_logging_setup.py .........                                    [ 50%]
+tests/test_login_finish.py FFF                                           [ 50%]
+tests/test_login_start.py FFFF                                           [ 50%]
+tests/test_modelscope_lease.py ......................................... [ 54%]
+...........                                                              [ 55%]
+tests/test_pool_scaleout_optimizations.py ...............                [ 56%]
+tests/test_probe_assign.py ...........................                   [ 58%]
+tests/test_remote_runner.py FF................                           [ 60%]
+tests/test_rotation.py ................................................. [ 64%]
+..............................................                           [ 68%]
+tests/test_rotation_controller.py ...................................... [ 71%]
+...........................................................              [ 76%]
+tests/test_rotation_dual_lease.py .........................              [ 78%]
+tests/test_rotation_executor_events.py ..........................        [ 80%]
+tests/test_rotation_l2fix3.py ....................                       [ 82%]
+tests/test_rotation_l2fix4.py .............................              [ 84%]
+tests/test_rotation_portfix.py ........................                  [ 86%]
+tests/test_rotation_reachability.py ..........                           [ 87%]
+tests/test_rotation_rescue.py ................................           [ 90%]
+tests/test_run_remote.py FFFFF                                           [ 90%]
+tests/test_scheduler.py .....................                            [ 92%]
+tests/test_supply_policy.py ..........................................   [ 95%]
+tests/test_uploads.py ............                                       [ 96%]
+tests/test_vault_backup.py ..............................                [ 99%]
+tests/test_waf_exempt.py .........                                       [100%]
+
+=================================== FAILURES ===================================
+____________ AdminHTTPTest.test_check_optional_deps_reports_status _____________
+
+self = <test_admin_app.AdminHTTPTest testMethod=test_check_optional_deps_reports_status>
+
+    def test_check_optional_deps_reports_status(self):
+        # 自检本身不能把 OAuth 模块 import 进来（懒加载）。注意：全量运行时
+        # 其它测试模块可能已经 import 过这些模块，所以断言的是“调用前后没有
+        # 新增”，而不是“从来没 import 过”。
+        def _oauth_mods():
+            return {
+                m
+                for m in sys.modules
+                if m in ("mcp_server_colab_exec", "google_auth_oauthlib")
+                or m.startswith(("mcp_server_colab_exec.", "google_auth_oauthlib."))
+            }
+    
+        before = _oauth_mods()
+        deps = aa.check_optional_deps()
+        self.assertIn("google_auth_oauthlib", deps)
+        self.assertIn("mcp_server_colab_exec", deps)
+        self.assertIn("rclone", deps)
+        # 本机三者都装了：自检应报版本而不是 missing。
+        for name, status in deps.items():
+>           self.assertNotIn("missing", status, name)
+E           AssertionError: 'missing' unexpectedly found in 'missing (not installed)' : mcp_server_colab_exec
+
+tests/test_admin_app.py:811: AssertionError
+___________ GetCredentialsTest.test_expired_creds_refresh_and_store ____________
+
+self = <test_colab_auth.GetCredentialsTest testMethod=test_expired_creds_refresh_and_store>
+
+    def test_expired_creds_refresh_and_store(self):
+        fake = FakeCreds(expired=True, valid=False)
+        self._creds_mock(fake)
+        with mock.patch.object(ca, "store_authorized_user") as store:
+>           out = ca.get_credentials()
+                  ^^^^^^^^^^^^^^^^^^^^
+
+tests/test_colab_auth.py:126: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def get_credentials():
+        """替代 colab_runtime.get_credentials：vault → Credentials（必要时刷新并回写）。"""
+        from google.auth.transport.requests import Request as GoogleRequest
+        from google.oauth2.credentials import Credentials
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:48: ModuleNotFoundError
+____________ GetCredentialsTest.test_expired_without_refresh_token _____________
+
+self = <test_colab_auth.GetCredentialsTest testMethod=test_expired_without_refresh_token>
+
+    def test_expired_without_refresh_token(self):
+        fake = FakeCreds(expired=True, valid=False, refresh_token=None)
+        self._creds_mock(fake)
+        with self.assertRaises(VaultError):
+>           ca.get_credentials()
+
+tests/test_colab_auth.py:136: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def get_credentials():
+        """替代 colab_runtime.get_credentials：vault → Credentials（必要时刷新并回写）。"""
+        from google.auth.transport.requests import Request as GoogleRequest
+        from google.oauth2.credentials import Credentials
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:48: ModuleNotFoundError
+______________ GetCredentialsTest.test_get_account_token_no_token ______________
+
+self = <test_colab_auth.GetCredentialsTest testMethod=test_get_account_token_no_token>
+
+    def test_get_account_token_no_token(self):
+        FakeVault.store = {ca.account_entry("a"): {"refresh_token": "rt"}}
+        fake = FakeCreds(expired=False, valid=True, token=None)
+        self._creds_mock(fake)
+        with self.assertRaises(VaultError):
+>           ca.get_account_token("a")
+
+tests/test_colab_auth.py:157: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def get_account_token(slug: str) -> str:
+        """解出该账号的 access token，过期就刷新并把新值写回仓库。"""
+        from google.auth.transport.requests import Request as GoogleRequest
+        from google.oauth2.credentials import Credentials
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:125: ModuleNotFoundError
+_____________ GetCredentialsTest.test_get_account_token_refreshes ______________
+
+self = <test_colab_auth.GetCredentialsTest testMethod=test_get_account_token_refreshes>
+
+    def test_get_account_token_refreshes(self):
+        FakeVault.store = {ca.account_entry("a"): {"refresh_token": "rt"}}
+        fake = FakeCreds(expired=True, valid=False, token=None)
+        self._creds_mock(fake)
+>       self.assertEqual(ca.get_account_token("a"), "access-2")
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_colab_auth.py:148: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+slug = 'a'
+
+    def get_account_token(slug: str) -> str:
+        """解出该账号的 access token，过期就刷新并把新值写回仓库。"""
+        from google.auth.transport.requests import Request as GoogleRequest
+        from google.oauth2.credentials import Credentials
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:125: ModuleNotFoundError
+_______________ GetCredentialsTest.test_get_account_token_valid ________________
+
+self = <test_colab_auth.GetCredentialsTest testMethod=test_get_account_token_valid>
+
+    def test_get_account_token_valid(self):
+        FakeVault.store = {ca.account_entry("a"): {"token": "t1"}}
+        fake = FakeCreds(expired=False, valid=True, token="t1")
+        self._creds_mock(fake)
+>       self.assertEqual(ca.get_account_token("a"), "t1")
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_colab_auth.py:142: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+slug = 'a'
+
+    def get_account_token(slug: str) -> str:
+        """解出该账号的 access token，过期就刷新并把新值写回仓库。"""
+        from google.auth.transport.requests import Request as GoogleRequest
+        from google.oauth2.credentials import Credentials
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:125: ModuleNotFoundError
+_____________ GetCredentialsTest.test_install_patches_both_modules _____________
+
+self = <test_colab_auth.GetCredentialsTest testMethod=test_install_patches_both_modules>
+
+    def test_install_patches_both_modules(self):
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+tests/test_colab_auth.py:160: ModuleNotFoundError
+________________ GetCredentialsTest.test_valid_creds_no_refresh ________________
+
+self = <test_colab_auth.GetCredentialsTest testMethod=test_valid_creds_no_refresh>
+
+    def test_valid_creds_no_refresh(self):
+        fake = FakeCreds(expired=False, valid=True)
+        self._creds_mock(fake)
+        with mock.patch.object(ca, "store_authorized_user") as store:
+>           out = ca.get_credentials()
+                  ^^^^^^^^^^^^^^^^^^^^
+
+tests/test_colab_auth.py:117: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def get_credentials():
+        """替代 colab_runtime.get_credentials：vault → Credentials（必要时刷新并回写）。"""
+        from google.auth.transport.requests import Request as GoogleRequest
+        from google.oauth2.credentials import Credentials
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:48: ModuleNotFoundError
+_______________ NamedAccessorsTest.test_defaults_with_clean_env ________________
+
+self = <test_config.NamedAccessorsTest testMethod=test_defaults_with_clean_env>
+
+    def test_defaults_with_clean_env(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+>           self.assertEqual(config.config_dir(), Path.home() / ".config" / "colab-lab")
+E           AssertionError: PosixPath('/tmp/.config/colab-lab') != PosixPath('/root/.config/colab-lab')
+
+tests/test_config.py:78: AssertionError
+______________________ CollectHostTest.test_keys_present _______________________
+
+self = <test_env_report.CollectHostTest testMethod=test_keys_present>
+
+    def test_keys_present(self):
+        out = er.collect_host()
+        for key in (
+            "hostname",
+            "python",
+            "platform",
+            "machine",
+            "cpu_count",
+            "ram_total_mib",
+            "disk_root_total_gib",
+            "disk_root_free_gib",
+            "colab_env",
+            "evidence_sources",
+        ):
+            self.assertIn(key, out)
+        self.assertEqual(out["cpu_count"], __import__("os").cpu_count())
+>       self.assertTrue(out["python"].startswith("3.11"))
+E       AssertionError: False is not true
+
+tests/test_env_report.py:123: AssertionError
+___________________ CollectHostTest.test_runtime_quirks_keys ___________________
+
+self = <test_env_report.CollectHostTest testMethod=test_runtime_quirks_keys>
+
+    def test_runtime_quirks_keys(self):
+        out = er.collect_runtime_quirks()
+        for key in (
+            "content_dir_exists",
+            "content_writable",
+            "passwordless_sudo",
+            "nvcc_present",
+            "pip_freeze_count",
+        ):
+            self.assertIn(key, out)
+>       self.assertFalse(out["content_dir_exists"])  # 本机没有 /content
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError: True is not false
+
+tests/test_env_report.py:135: AssertionError
+____________________ MainArgsTest.test_empty_arg_returns_2 _____________________
+
+self = <test_login_finish.MainArgsTest testMethod=test_empty_arg_returns_2>
+
+    def setUp(self):
+>       import login_finish as lf
+
+tests/test_login_finish.py:19: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    #!/usr/bin/env python3
+    """阶段 2：用粘贴回来的回跳 URL 换 token，写入 colab-exec 的缓存位置。
+    
+    用法：
+        python3 login_finish.py 'http://localhost:8765/?state=...&code=4/0AX...&scope=...'
+    
+    成功后 token 落在 ~/.config/colab-exec/token.json，
+    mcp-server-colab-exec 会直接复用（它读的就是这个文件）。
+    """
+    
+    from __future__ import annotations
+    
+    import json
+    import os
+    import sys
+    from pathlib import Path
+    
+    # loopback 回跳是 http://，oauthlib 默认拒绝非 https；这是本地回环，不是明文外传
+    os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
+    
+    from google.auth.transport.requests import Request as GoogleRequest
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+>   from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES
+E   ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/login_finish.py:24: ModuleNotFoundError
+_____________________ MainArgsTest.test_no_args_returns_2 ______________________
+
+self = <test_login_finish.MainArgsTest testMethod=test_no_args_returns_2>
+
+    def setUp(self):
+>       import login_finish as lf
+
+tests/test_login_finish.py:19: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    #!/usr/bin/env python3
+    """阶段 2：用粘贴回来的回跳 URL 换 token，写入 colab-exec 的缓存位置。
+    
+    用法：
+        python3 login_finish.py 'http://localhost:8765/?state=...&code=4/0AX...&scope=...'
+    
+    成功后 token 落在 ~/.config/colab-exec/token.json，
+    mcp-server-colab-exec 会直接复用（它读的就是这个文件）。
+    """
+    
+    from __future__ import annotations
+    
+    import json
+    import os
+    import sys
+    from pathlib import Path
+    
+    # loopback 回跳是 http://，oauthlib 默认拒绝非 https；这是本地回环，不是明文外传
+    os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
+    
+    from google.auth.transport.requests import Request as GoogleRequest
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+>   from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES
+E   ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/login_finish.py:24: ModuleNotFoundError
+_________________ MainArgsTest.test_url_without_code_returns_2 _________________
+
+self = <test_login_finish.MainArgsTest testMethod=test_url_without_code_returns_2>
+
+    def setUp(self):
+>       import login_finish as lf
+
+tests/test_login_finish.py:19: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    #!/usr/bin/env python3
+    """阶段 2：用粘贴回来的回跳 URL 换 token，写入 colab-exec 的缓存位置。
+    
+    用法：
+        python3 login_finish.py 'http://localhost:8765/?state=...&code=4/0AX...&scope=...'
+    
+    成功后 token 落在 ~/.config/colab-exec/token.json，
+    mcp-server-colab-exec 会直接复用（它读的就是这个文件）。
+    """
+    
+    from __future__ import annotations
+    
+    import json
+    import os
+    import sys
+    from pathlib import Path
+    
+    # loopback 回跳是 http://，oauthlib 默认拒绝非 https；这是本地回环，不是明文外传
+    os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
+    
+    from google.auth.transport.requests import Request as GoogleRequest
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+>   from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES
+E   ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/login_finish.py:24: ModuleNotFoundError
+_______________________ PkceTest.test_charset_and_length _______________________
+
+self = <test_login_start.PkceTest testMethod=test_charset_and_length>
+
+    def setUp(self):
+>       import login_start as ls
+
+tests/test_login_start.py:22: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    #!/usr/bin/env python3
+    """阶段 1：生成 Google 授权链接（免浏览器环境用「粘贴回跳 URL」流程）。
+    
+    为什么不用 package 自带的 run_local_server()：那要求授权后的 302 能打到
+    **本机** localhost:<port>。用户在自己电脑上点授权，回跳会落到用户自己的
+    localhost，我们的服务器收不到。所以这里拆成两步：
+        1) 现在：只生成 URL，把 PKCE verifier 存盘
+        2) 用户授权后把地址栏里那条 http://localhost:8765/?code=... 整条粘回来
+        3) login_finish.py 用 code + verifier 换 token
+    
+    用法： python3 login_start.py
+    """
+    
+    from __future__ import annotations
+    
+    import base64
+    import hashlib
+    import json
+    import secrets
+    from pathlib import Path
+    
+    from google_auth_oauthlib.flow import InstalledAppFlow
+>   from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES, TOKEN_CACHE_PATH
+E   ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/login_start.py:23: ModuleNotFoundError
+________________________ PkceTest.test_pair_consistent _________________________
+
+self = <test_login_start.PkceTest testMethod=test_pair_consistent>
+
+    def setUp(self):
+>       import login_start as ls
+
+tests/test_login_start.py:22: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    #!/usr/bin/env python3
+    """阶段 1：生成 Google 授权链接（免浏览器环境用「粘贴回跳 URL」流程）。
+    
+    为什么不用 package 自带的 run_local_server()：那要求授权后的 302 能打到
+    **本机** localhost:<port>。用户在自己电脑上点授权，回跳会落到用户自己的
+    localhost，我们的服务器收不到。所以这里拆成两步：
+        1) 现在：只生成 URL，把 PKCE verifier 存盘
+        2) 用户授权后把地址栏里那条 http://localhost:8765/?code=... 整条粘回来
+        3) login_finish.py 用 code + verifier 换 token
+    
+    用法： python3 login_start.py
+    """
+    
+    from __future__ import annotations
+    
+    import base64
+    import hashlib
+    import json
+    import secrets
+    from pathlib import Path
+    
+    from google_auth_oauthlib.flow import InstalledAppFlow
+>   from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES, TOKEN_CACHE_PATH
+E   ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/login_start.py:23: ModuleNotFoundError
+________________________ PkceTest.test_random_each_time ________________________
+
+self = <test_login_start.PkceTest testMethod=test_random_each_time>
+
+    def setUp(self):
+>       import login_start as ls
+
+tests/test_login_start.py:22: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    #!/usr/bin/env python3
+    """阶段 1：生成 Google 授权链接（免浏览器环境用「粘贴回跳 URL」流程）。
+    
+    为什么不用 package 自带的 run_local_server()：那要求授权后的 302 能打到
+    **本机** localhost:<port>。用户在自己电脑上点授权，回跳会落到用户自己的
+    localhost，我们的服务器收不到。所以这里拆成两步：
+        1) 现在：只生成 URL，把 PKCE verifier 存盘
+        2) 用户授权后把地址栏里那条 http://localhost:8765/?code=... 整条粘回来
+        3) login_finish.py 用 code + verifier 换 token
+    
+    用法： python3 login_start.py
+    """
+    
+    from __future__ import annotations
+    
+    import base64
+    import hashlib
+    import json
+    import secrets
+    from pathlib import Path
+    
+    from google_auth_oauthlib.flow import InstalledAppFlow
+>   from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES, TOKEN_CACHE_PATH
+E   ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/login_start.py:23: ModuleNotFoundError
+__________________________ PkceTest.test_redirect_uri __________________________
+
+self = <test_login_start.PkceTest testMethod=test_redirect_uri>
+
+    def setUp(self):
+>       import login_start as ls
+
+tests/test_login_start.py:22: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    #!/usr/bin/env python3
+    """阶段 1：生成 Google 授权链接（免浏览器环境用「粘贴回跳 URL」流程）。
+    
+    为什么不用 package 自带的 run_local_server()：那要求授权后的 302 能打到
+    **本机** localhost:<port>。用户在自己电脑上点授权，回跳会落到用户自己的
+    localhost，我们的服务器收不到。所以这里拆成两步：
+        1) 现在：只生成 URL，把 PKCE verifier 存盘
+        2) 用户授权后把地址栏里那条 http://localhost:8765/?code=... 整条粘回来
+        3) login_finish.py 用 code + verifier 换 token
+    
+    用法： python3 login_start.py
+    """
+    
+    from __future__ import annotations
+    
+    import base64
+    import hashlib
+    import json
+    import secrets
+    from pathlib import Path
+    
+    from google_auth_oauthlib.flow import InstalledAppFlow
+>   from mcp_server_colab_exec.colab_runtime import CLIENT_CONFIG, SCOPES, TOKEN_CACHE_PATH
+E   ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/login_start.py:23: ModuleNotFoundError
+_______________ RunCodeTest.test_execute_failure_still_releases ________________
+
+self = <test_remote_runner.RunCodeTest testMethod=test_execute_failure_still_releases>
+
+    def test_execute_failure_still_releases(self):
+        fake = FakeCR()
+        fake.fail_execute = True
+>       with self._patched(fake):
+             ^^^^^^^^^^^^^^^^^^^
+
+tests/test_remote_runner.py:78: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <test_remote_runner.RunCodeTest testMethod=test_execute_failure_still_releases>
+fake = <test_remote_runner.FakeCR object at 0x7f25e39c2900>
+
+    def _patched(self, fake):
+        # 注意：不能用 patch.dict(sys.modules) 换掉 colab_runtime——
+        # `from mcp_server_colab_exec import colab_runtime` 会先取父包上已绑定
+        # 的属性，全量运行时真实模块早已被别的测试 import 过，dict 替换会被绕过。
+        # 直接 patch 真实模块的 5 个函数才是可靠的。
+>       from mcp_server_colab_exec import colab_runtime as real_cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+tests/test_remote_runner.py:54: ModuleNotFoundError
+______________________ RunCodeTest.test_success_releases _______________________
+
+self = <test_remote_runner.RunCodeTest testMethod=test_success_releases>
+
+    def test_success_releases(self):
+        fake = FakeCR()
+>       with self._patched(fake):
+             ^^^^^^^^^^^^^^^^^^^
+
+tests/test_remote_runner.py:67: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <test_remote_runner.RunCodeTest testMethod=test_success_releases>
+fake = <test_remote_runner.FakeCR object at 0x7f25f1ffdd10>
+
+    def _patched(self, fake):
+        # 注意：不能用 patch.dict(sys.modules) 换掉 colab_runtime——
+        # `from mcp_server_colab_exec import colab_runtime` 会先取父包上已绑定
+        # 的属性，全量运行时真实模块早已被别的测试 import 过，dict 替换会被绕过。
+        # 直接 patch 真实模块的 5 个函数才是可靠的。
+>       from mcp_server_colab_exec import colab_runtime as real_cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+tests/test_remote_runner.py:54: ModuleNotFoundError
+_____________________ MainTest.test_main_artifact_written ______________________
+
+self = <test_run_remote.MainTest testMethod=test_main_artifact_written>
+
+    def setUp(self):
+>       import run_remote as rm
+
+tests/test_run_remote.py:22: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+harness/run_remote.py:27: in <module>
+    colab_auth.install()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def install() -> None:
+        """打补丁。两个模块都要换：server 若用 from-import 会绑定独立引用。"""
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:69: ModuleNotFoundError
+_____________________ MainTest.test_main_remote_failure_rc _____________________
+
+self = <test_run_remote.MainTest testMethod=test_main_remote_failure_rc>
+
+    def setUp(self):
+>       import run_remote as rm
+
+tests/test_run_remote.py:22: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+harness/run_remote.py:27: in <module>
+    colab_auth.install()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def install() -> None:
+        """打补丁。两个模块都要换：server 若用 from-import 会绑定独立引用。"""
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:69: ModuleNotFoundError
+_____________________ MainTest.test_main_returns_remote_rc _____________________
+
+self = <test_run_remote.MainTest testMethod=test_main_returns_remote_rc>
+
+    def setUp(self):
+>       import run_remote as rm
+
+tests/test_run_remote.py:22: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+harness/run_remote.py:27: in <module>
+    colab_auth.install()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def install() -> None:
+        """打补丁。两个模块都要换：server 若用 from-import 会绑定独立引用。"""
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:69: ModuleNotFoundError
+_______________________ MainTest.test_no_args_returns_2 ________________________
+
+self = <test_run_remote.MainTest testMethod=test_no_args_returns_2>
+
+    def setUp(self):
+>       import run_remote as rm
+
+tests/test_run_remote.py:22: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+harness/run_remote.py:27: in <module>
+    colab_auth.install()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def install() -> None:
+        """打补丁。两个模块都要换：server 若用 from-import 会绑定独立引用。"""
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:69: ModuleNotFoundError
+___________________ MainTest.test_template_executes_locally ____________________
+
+self = <test_run_remote.MainTest testMethod=test_template_executes_locally>
+
+    def setUp(self):
+>       import run_remote as rm
+
+tests/test_run_remote.py:22: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+harness/run_remote.py:27: in <module>
+    colab_auth.install()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def install() -> None:
+        """打补丁。两个模块都要换：server 若用 from-import 会绑定独立引用。"""
+>       from mcp_server_colab_exec import colab_runtime as cr
+E       ModuleNotFoundError: No module named 'mcp_server_colab_exec'
+
+harness/colab_auth.py:69: ModuleNotFoundError
+------ generated xml file: /tmp/colab-lab-ttl-baseline-artifacts/full.xml ------
+=========================== short test summary info ============================
+FAILED tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh
+FAILED tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+FAILED tests/test_env_report.py::CollectHostTest::test_keys_present - Asserti...
+FAILED tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys - ...
+FAILED tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2 - M...
+FAILED tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2 - Mod...
+FAILED tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2
+FAILED tests/test_login_start.py::PkceTest::test_charset_and_length - ModuleN...
+FAILED tests/test_login_start.py::PkceTest::test_pair_consistent - ModuleNotF...
+FAILED tests/test_login_start.py::PkceTest::test_random_each_time - ModuleNot...
+FAILED tests/test_login_start.py::PkceTest::test_redirect_uri - ModuleNotFoun...
+FAILED tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases
+FAILED tests/test_remote_runner.py::RunCodeTest::test_success_releases - Modu...
+FAILED tests/test_run_remote.py::MainTest::test_main_artifact_written - Modul...
+FAILED tests/test_run_remote.py::MainTest::test_main_remote_failure_rc - Modu...
+FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc - Modu...
+FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2 - ModuleNot...
+FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally - M...
+================= 25 failed, 1172 passed in 174.16s (0:02:54) ==================
