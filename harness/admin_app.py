@@ -4169,6 +4169,8 @@ class Handler(BaseHTTPRequestHandler):
     def _route_accounts_import(self, query, m, session):
         body = self._body()
         provider = str(body.get("provider") or "").strip()
+        if provider not in pools.POOL_PROVIDERS:
+            raise ApiError("provider 只能是 kaggle 或 modelscope", "bad_provider")
         entries = body.get("accounts")
         if body.get("account") is not None:
             entries = [body["account"]]
