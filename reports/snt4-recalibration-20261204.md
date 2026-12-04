@@ -106,6 +106,12 @@
 | 失败集对称差 | 0（完全一致，无回归） |
 | 25F 构成 | 21 × `ModuleNotFoundError: mcp_server_colab_exec`（环境）+ 4 × `AssertionError`（宿主断言） |
 
+## 结论
+
+定向测试全绿（8/8）；分支与 main `1e662f9` 失败集对称差为空，无回归；报告各节（方法/Φ-RUL-接班口径/校准标红/τ 矩阵/newsvendor/params_v3/影子约束/测试数字）已补齐。只推 `feat/snt4-recalibration-20261204`，未合 main、未部署、未改生产参数。
+
+SNT4-RECAL-DONE
+
 
 
 
