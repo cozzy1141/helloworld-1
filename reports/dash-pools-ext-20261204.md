@@ -23,3 +23,4 @@
 
 待实现后填写路径、元素和预期文案。
 - resume1 续跑：已对齐远端头 9bdc4af，c12ed32 仍为祖先；推送链自证检查点。
+- resume2 续跑（本回合）：Gate0 复验 rc=0；远端头 cfb17a8（基于 main 4da252d，merge-base --is-ancestor 4da252d 实测 YES，c12ed32 仍为祖先，无需 rebase）；工作树已 reset --hard 至 cfb17a8，基线 `go test ./internal/dash/` 实跑绿；sentinel.go 尚未落地，从第一块起分块写。
