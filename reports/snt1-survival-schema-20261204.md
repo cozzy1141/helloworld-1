@@ -98,3 +98,28 @@ Marker（末行）：`SNT1-SCHEMA-DONE`
 - `successor_gap=62`（写在旧租约的 `successor_start`）、`busy_timeline=[[+600,+39900]]`。
 - `starts_24h=2`（T104708 与 T104709 两次起租同在 24h 窗内）；`fold_all` 得
   `{T104708, T104709}`，T104709 为 `regime="active"`。
+
+## 部署边界
+
+本报告中的 Kaggle T104708 是**离线 fixture fold** 证据，非线上抓取。首个真实部署后产生的
+全生命周期行（register_start→running→active→alive…→draining→death→successor_start）由
+**合入车（merge 车）**在真实运行时写入，届时才具备端到端线上生存记录；本分支只交付
+schema、写入器、折叠与接线，不含线上真实数据。
+
+## 安全与范围
+
+- Gate0：凭据 staging 到 `~/.config/git/credentials`（权限 600），显式远端 `git ls-remote` rc=0；
+  分支头 `1b901cb`、main 头 `1e662f9` 与预期一致。
+- 凭据内容未读取/打印/写入测试输出、报告或提交；密钥不入代码/报告/提交。
+- 只推 `feat/snt1-survival-schema-20261204`；不合 main、不部署、不本地打包、不改调度/drain/预算语义。
+- 独立工作目录 `/work/colab-lab-snt1`（未共用 `/work/colab-lab`）；基线用独立 worktree
+  `/work/colab-lab-snt1-baseline`（detach `fb149d8`），互不干扰。
+- 执行落点：本轮在 remote 后端（pi-remote）工作目录内完成定向复跑、全量双侧对账与报告撰写，
+  推送至远端 origin 本分支。
+
+## 提交与检查点
+
+实现 + 15 定向测试在 `1b901cb`（自分叉点 `2e5fbbe` 起共 17 个 checkpoint commit）；本回合
+仅新增报告终稿提交，按 ≤80 行/块逐块 commit+push 检查点。分支最终头见收尾消息回读。
+
+SNT1-SCHEMA-DONE
