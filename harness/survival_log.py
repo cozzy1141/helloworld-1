@@ -257,3 +257,80 @@ class SurvivalEventLog:
             end = now
         if span_start is not None and end is not None and end >= span_start:
             busy.append([span_start, end])
+        queue_s = 0.0
+        if t_push is not None:
+            if t_running is not None:
+                queue_s = max(0.0, t_running - t_push)
+            elif t_queued is not None and t_register is not None:
+                queue_s = max(0.0, t_register - t_push)
+        register_s = max(0.0, t_register - t_push) if (t_register is not None and t_push is not None) else None
+        t_death = death["ts"] if death else None
+        death_interval = (t_death - t_register) if (t_death is not None and t_register is not None) else None
+        successor_gap = None
+        if successor is not None:
+            successor_gap = successor["gap_s"]
+            if successor_gap is None and t_death is not None:
+                successor_gap = max(0.0, successor["ts"] - t_death)
+        sess = [s for s in (sessions or []) if str(s.get("lease_id") or "") == lease_id]
+        for s in sess:
+            pv = s.get("pi_version")
+            if pv and not pi_version:
+                pi_version = str(pv)
+        checkpoint_loss_min = None
+        if t_death is not None and sess:
+            losses = []
+            for s in sess:
+                start = float(s.get("started_at") or 0)
+                if start and start > t_death:
+                    continue
+                anchor = float(s.get("last_checkpoint_at") or start or t_death)
+                losses.append(max(0.0, (t_death - anchor) / 60.0))
+            checkpoint_loss_min = max(losses) if losses else 0.0
+        if death is None:
+            regime = "active"
+        elif death["lost"] or death["cause"] not in PLANNED_CAUSES:
+            regime = "lost"
+        else:
+            regime = "planned"
+        ref = t_death if t_death is not None else now
+        starts_24h = self._count_starts_24h(provider, account, ref)
+        return {
+            "provider": provider,
+            "account": account,
+            "lease_id": lease_id,
+            "queue_s": round(queue_s, 3),
+            "register_s": round(register_s, 3) if register_s is not None else None,
+            "t_register": t_register,
+            "last_alive": last_alive,
+            "death_interval": round(death_interval, 3) if death_interval is not None else None,
+            "death_cause": death["cause"] if death else None,
+            "successor_gap": round(float(successor_gap), 3) if successor_gap is not None else None,
+            "busy_timeline": busy,
+            "starts_24h": starts_24h,
+            "sessions": [
+                {
+                    "session_id": s.get("session_id"),
+                    "started_at": s.get("started_at"),
+                    "ended_at": s.get("ended_at"),
+                    "last_checkpoint_at": s.get("last_checkpoint_at"),
+                    "pi_version": s.get("pi_version"),
+                }
+                for s in sess
+            ],
+            "checkpoint_loss_min": round(checkpoint_loss_min, 3) if checkpoint_loss_min is not None else None,
+            "pi_version": pi_version,
+            "regime": regime,
+        }
+
+    def _count_starts_24h(self, provider: str, account: str, ref: float) -> int:
+        if not provider or not account:
+            return 0
+        n = 0
+        for ev in self.events():
+            if ev.get("event") != EVENT_REGISTER_START:
+                continue
+            if ev.get("provider") != provider or ev.get("account") != account:
+                continue
+            if float(ev.get("ts") or 0) >= ref - 86400.0:
+                n += 1
+        return n
