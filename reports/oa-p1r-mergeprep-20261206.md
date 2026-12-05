@@ -35,3 +35,19 @@
 | 候选重放失败处置 | `git cherry-pick --abort` 回 seg0；预备分支废弃时删远端目标分支即可，对 main 零影响 |
 
 （seg0 骨架；以下章节随seg1–终稿补齐。）
+
+## seg0-relay（fresh relay 复测与续推点）
+
+- relay 形态：fresh relay lane。前任 lane（conv 3591）因租约迁移中断未收口，本 lane **不 resume 旧会话**，只按仓内报告与远端分支事实续推。
+- Gate0 复测（本 lane 实测，2026-12-06）：
+  - 凭据：`/work/credstage/.git-credentials` → `~/.config/git/credentials`，mode=600、size=397，两处 sha256 前缀同为 `c543bdee`（值未输出、未入库/未入报告）；`credential.helper=store --file=$HOME/.config/git/credentials`。
+  - `git ls-remote https://github.com/stickland1101/one-agent.git HEAD` → **rc=0**（匿名探测 rc=128，证明该远端需鉴权，非公开仓）。
+  - 三值回读：`HEAD`=`refs/heads/main`=`17d62c0b5038733ca23ccd5762e3887ba01f2042`；源 `refs/heads/fix/oa-p1-postmerge-residual-20261206`=`793f2975ed47c963be0c5128f0c4df1e04866c28`；目标 `refs/heads/merge/oa-p1r-mergeprep-20261206`=`b19aa7742cd0a0e45c007b525c09d12170dd61d3`（**已存在 → 续推，不重做已完成对账**）。
+  - 取仓：独占目录 `/work/oa-p1r-relay-20261206/repo`，`git clone --filter=tree:0 --no-checkout --sparse`（`.git` 620 KB、350 个远端 ref）；**未** raw 全量 clone、**未** `blob:none`、**未** `fetch --all`。
+  - 工具链：git 2.43.0 / Node v22.23.4 / npm 10.8.2 / Python 3.13.18。
+- 前任已完成段（本 lane 只核验、不重做）：
+  - 重放：`main 17d62c0` 之上已有 5 个重放提交（`5e56e2e aa1a7f0 53d6989 92be97e b19aa77`）＝源 `8a309c4 467e5b2 8c13d62 a0f37ef 793f297` 的重演。
+  - 等价性实测：`diff origin/fix/oa-p1-postmerge-residual-20261206 origin/merge/oa-p1r-mergeprep-20261206` 仅 1 文件差异（本预备报告，+37 行），源树 `ad575c7f838bb3b99c292783bd23e2018dd4d15a` 之外的代码/证据面**零漂移**。
+- 待补段（本 lane 承担）：merge-tree 双向预演与冲突面登记；双侧全量对账（typecheck + 全量套件，失败集逐名一致）；终稿（合入顺序、冲突处理、合入后第 6 步复验清单）。
+
+（seg0-relay 检查点；seg1–终稿补齐。）
