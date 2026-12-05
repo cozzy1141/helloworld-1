@@ -85,3 +85,13 @@ main × feat：`git merge-tree --write-tree --messages main feat`，rc=0，
 pin 定向子集（`test_kaggle_lease.py test_claim.py test_executor_lease.py`）
 两侧均通过：165 passed（基线 30.46s，候选 32.26s）。
 推 main 硬门：全量失败集对称差=0，pin 子集双侧全绿，允许进入推前复核。
+
+## 段 5：推 main 前门与推送
+
+推送前重新读取显式远端 URL，确认 `refs/heads/main` 仍为
+`31c03b772b4e1e79b24e2e9ff643e192859d47c9`；基线未被移动。
+本分支包含两个真实 merge commit：
+`49770e3b2882697a07e9d209b516811e2d3a03a5`（feat）与
+`fd9023f37494b0edfa032a000f440aabffbd9563`（fix）。
+满足双侧测试对账硬门后，将以快进方式把当前 merge 分支推到远端 main；
+推送后以显式 URL 回读 main，并做两个 merge commit 的祖先检查。
