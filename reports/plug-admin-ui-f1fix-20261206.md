@@ -63,3 +63,6 @@ S2 symdiff 空（FAILED 集合 identical）。
 - S3（drive_rclone_onedrive, drive_scheduler, env_report, executor_lease, gpu, harness_main, hazard, kaggle_lease, keepalive_scripts, lease_params）：候选 2F/258P、基线 2F/258P，FAILED 集合 diff 空（symdiff 0；唯一失败 env_report 两例既有）。
 - S4（logging_setup, login_finish, login_start, modelscope_lease, plug_admin_ui[候选独有], pool_scaleout_optimizations, probe_assign, recalibrate, recalibrate_v2_adapter, remote_runner）：候选 9F/175P、基线 9F/157P（差 +18 = 候选独有 test_plug_admin_ui.py 18 例全过），FAILED 集合 diff 空（symdiff 以实际 diff 为准）。
 S4 symdiff 空。
+- S5（rotation*, run_remote）：候选/基线 FAILED 集合 diff 空则 symdiff 0（5F 为 run_remote 既有环境失败），计数见日志尾行（上行）。
+5 failed, 360 passed in 56.56s
+5 failed, 360 passed in 55.17s
