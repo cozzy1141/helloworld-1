@@ -467,6 +467,13 @@ func (r *acpRunner) migrationTarget(deadline time.Time, tried *migrationTried, r
 //     kill 的那条上；
 //   - 明确全死时立即返回；已试候选或空候选按 recheck 观察变化。
 func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried *migrationTried, recheck time.Duration) (preflight.Target, bool, string) {
+	return r.migrationTargetLedger(deadline, tried, recheck, nil)
+}
+
+// migrationTargetLedger 是 migrationTargetWithReason 的账本版（FI-FIX-20261206）：
+// 额外的 *migrationLedger 用来把「冷却等待」计入账本，而不是算成一次失败尝试。
+// nil 时行为与旧签名完全一致（旧单测不受影响）。
+func (r *acpRunner) migrationTargetLedger(deadline time.Time, tried *migrationTried, recheck time.Duration, ledger *migrationLedger) (preflight.Target, bool, string) {
 	opts := r.opts
 	opts.Want = ""
 	lastWhy := ""
@@ -503,6 +510,10 @@ func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried *migrati
 			sel := -1
 			shouldRecheck := false
 			var skipped []string
+			// cooling 是「活着但还在健康冷却」的候选：它们既不是已试过，
+			// 也不是死的，只能等；等到点必须重选，而不是当成失败烧名额。
+			var cooling []string
+			var earliestCool time.Duration
 			for i, target := range targets {
 				lease := migrationLeaseGeneration(target)
 				if candidates[lease] != i {
@@ -516,6 +527,13 @@ func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried *migrati
 				shouldRecheck = true
 				if tried.contains(lease) {
 					skipped = append(skipped, migrationTargetName(target)+": 已试过")
+					continue
+				}
+				if left := r.migrationCooldownLeft(target, now); left > 0 {
+					cooling = append(cooling, fmt.Sprintf("%s: cooldown %s left", migrationTargetName(target), left.Round(time.Second)))
+					if earliestCool == 0 || left < earliestCool {
+						earliestCool = left
+					}
 					continue
 				}
 				sel = i
@@ -535,9 +553,37 @@ func (r *acpRunner) migrationTargetWithReason(deadline time.Time, tried *migrati
 			if sel >= 0 {
 				return targets[sel], true, ""
 			}
-			lastWhy = "全部候选不可用: " + strings.Join(skipped, "; ")
+			switch {
+			case len(cooling) > 0 && len(skipped) == 0:
+				lastWhy = "全部候选在冷却: " + strings.Join(cooling, "; ")
+			case len(cooling) > 0:
+				lastWhy = "全部候选不可用: " + strings.Join(append(skipped, cooling...), "; ")
+			default:
+				lastWhy = "全部候选不可用: " + strings.Join(skipped, "; ")
+			}
 			if !shouldRecheck {
 				return preflight.Target{}, false, lastWhy
+			}
+			// 冷却中的候选：在墙钟允许的范围内等到最早一条租约解冻，
+			// 而不是按 recheck 空转，也不是当它已经失败。
+			if earliestCool > 0 {
+				wait := earliestCool
+				if left := time.Until(deadline) - minCooldownMargin; wait > left {
+					wait = left
+				}
+				if wait > 0 {
+					r.logf("MIGRATE-COOLDOWN-WAIT trace=%s 等待冷却租约 %s（最早解冻），原因: %s",
+						r.cfg.trace, wait.Round(time.Second), lastWhy)
+					if ledger != nil {
+						ledger.bumpCooldown(wait)
+					}
+					select {
+					case <-r.ctx.Done():
+						return preflight.Target{}, false, lastWhy
+					case <-time.After(wait):
+					}
+					continue
+				}
 			}
 		} else {
 			if rejected == "" {
