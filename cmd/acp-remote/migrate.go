@@ -863,9 +863,11 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			r.cfg.trace, tgtName, att.degraded, loadErr)
 		r.migrateEvent("load-failed", curName, tgtName, time.Since(step), loadErr, true)
 		r.mgr.NoteRemoteFailure(tgtName, loadErr)
+		// 该租约确实不可用（瞬时重试已用尽）：这时才占用一条租约名额。
+		ledger.bumpLease()
 		cur, curName, last = mc, tgtName, mres
 	}
-	r.logf("MIGRATE-EXHAUSTED trace=%s from=%s dur=%s reason=%s", r.cfg.trace, srcName, time.Since(start), exhaustedReason(noAlt))
+	r.logf("MIGRATE-EXHAUSTED trace=%s from=%s dur=%s reason=%s ledger=%s", r.cfg.trace, srcName, ledger.wall(), exhaustedReason(noAlt), ledger.text())
 	if !announced {
 		// 一条租约都没选到：显式记成 to=-，别留空字段。
 		startEvent("-")
@@ -877,14 +879,24 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		exhaustedTo = "-"
 	}
 	reason := exhaustedReason(noAlt)
-	r.migrateEvent("exhausted", srcName, exhaustedTo, time.Since(start), reason, true)
-	msg := fmt.Sprintf("会话迁移预算耗尽（%s/最多 %d 条租约）：%s (error_code=%s backend=%s trace=%s reason=%s)",
-		cfg.total, cfg.maxLeases, last.Reason, last.ErrorCode, exhaustedTo, r.cfg.trace, reason)
+	// 可恢复性（FI-FIX-20261206 缺陷 3）：墙钟还有剩余，或还有在途 prompt 时，
+	// 这是「可重试类」结束——不能与鉴权/永久失败共用一个可判读标记。
+	recoverable := !ledger.wallExhausted(time.Now()) || r.promptInFlight()
+	r.migrateEvent("exhausted", srcName, exhaustedTo, time.Since(start), fmt.Sprintf("%s recoverable=%v ledger=%s", reason, recoverable, ledger.text()), true)
+	msg := fmt.Sprintf("会话迁移预算耗尽（%s/最多 %d 条租约）：%s (error_code=%s backend=%s trace=%s reason=%s; attempts=%d retries=%d cooldown_waits=%d wall=%s recoverable=%v)",
+		cfg.total, cfg.maxLeases, last.Reason, last.ErrorCode, exhaustedTo, r.cfg.trace, reason,
+		ledger.attempts, ledger.retries, ledger.cooldownWaits, ledger.wall().Round(time.Second), recoverable)
 	code := "migration_exhausted"
 	if noAlt != "" {
 		code = "no_alternative_lease"
 	}
-	r.surfaceFatal(code, curName, msg)
+	// 耗尽后必须拆掉半开会话/连接（FI-2）：否则后续 resume 落到废弃的会话泵上
+	// 静默 no-op，要人工 acp_cancel+acp_disconnect 才能重新发起迁移。
+	r.teardownExhausted(cur, lastTo != "" && lastTo != srcName)
+	if recoverable {
+		r.rec.ErrorCode = code + "_recoverable"
+	}
+	r.surfaceFatalRecoverable(code, curName, msg, recoverable)
 	r.endTask(1, msg)
 	return last, cur, preflight.Target{}, &stepResult{action: stepFatal, code: 1, fatal: msg}
 }
@@ -902,6 +914,44 @@ func sleepWithin(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// teardownExhausted 在迁移耗尽后拆掉半开的会话/连接（FI-FIX-20261206 缺陷 2）。
+//
+// 只拆「真正被尝试过的目标租约」：源租约已经死透（Migratable 前提），去动它
+// 的会话只會把可能可恢复的现场弄脏。杀掉目标端的同 sid 会话与适配器进程，
+// 下次 resume 就不会落到「连接还在、会话泵已死」的僵尸态、静默 no-op。
+func (r *acpRunner) teardownExhausted(c *client.Client, attempted bool) {
+	r.inflight.releaseAll()
+	if c == nil || !attempted {
+		return
+	}
+	sid := r.currentSID()
+	if sid != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := c.KillSession(ctx, sid)
+		cancel()
+		if err != nil {
+			r.logf("MIGRATE-TEARDOWN trace=%s sid=%s kill_session=err err=%v", r.cfg.trace, sid, err)
+		} else {
+			r.logf("MIGRATE-TEARDOWN trace=%s sid=%s kill_session=ok", r.cfg.trace, sid)
+		}
+	}
+	if pid := r.remotePID.Load(); pid > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := c.Kill(ctx, int(pid), "KILL")
+		cancel()
+		if err != nil {
+			r.logf("MIGRATE-TEARDOWN trace=%s pid=%d kill_adapter=err err=%v", r.cfg.trace, pid, err)
+		} else {
+			r.logf("MIGRATE-TEARDOWN trace=%s pid=%d kill_adapter=ok", r.cfg.trace, pid)
+		}
+		r.remotePID.Store(0)
+	}
+	if r.flushOut != nil {
+		_ = r.flushOut()
+	}
+	r.migrateEvent("teardown", "", "-", 0, "kill session + adapter: 杜绝耗尽后僵尸连接", true)
 }
 
 // forcePushWorkspace 把本地工作区对齐到新租约（迁移专用）。

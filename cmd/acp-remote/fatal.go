@@ -33,6 +33,22 @@ func (r *acpRunner) notePromptResponse(line []byte) {
 }
 
 func (r *acpRunner) surfaceFatal(code, backend, detail string) {
+	r.surfaceFatalRecoverable(code, backend, detail, false)
+}
+
+// surfaceFatalRecoverable 与 surfaceFatal 相同，但额外在 error 帧的 data 里
+// 标注 recoverable / stop_reason（FI-FIX-20261206 缺陷 3）。
+//
+// 为什么要这个：真实故障注入里，耗尽最终被下游读成 turn_end
+// stopReason=auth_required（251575ms），与真的鉴权失败完全无法区分，监督层
+// 于是把可恢复的迁移耗尽当成永久失败处理。bridge 不伪造下游的 turn_end，
+// 但必须把「这是可恢复类」结构化地带出去：
+//   - error.data.error_code：原 code（旧判读不变）；
+//   - error.data.recoverable：true/false；
+//   - error.data.stop_reason：migration_exhausted_recoverable 等可判读值。
+//
+// 文字保留原 code（旧日志 grep 不变）。
+func (r *acpRunner) surfaceFatalRecoverable(code, backend, detail string, recoverable bool) {
 	if code == "" {
 		code = "remote_session_failed"
 	}
@@ -48,9 +64,16 @@ func (r *acpRunner) surfaceFatal(code, backend, detail string) {
 		r.writeUpstream(sessionclient.AgentMessageChunk(sid, text))
 	}
 	if len(id) > 0 {
+		data := map[string]any{
+			"error_code":  code,
+			"recoverable": recoverable,
+		}
+		if recoverable {
+			data["stop_reason"] = code + "_recoverable"
+		}
 		frame, _ := json.Marshal(map[string]any{
 			"jsonrpc": "2.0", "id": id,
-			"error": map[string]any{"code": -32000, "message": text},
+			"error": map[string]any{"code": -32000, "message": text, "data": data},
 		})
 		r.writeUpstream(frame)
 	}
