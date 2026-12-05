@@ -21,6 +21,15 @@ database_id = "52212a74-73cb-4e5a-b479-ff902477af38"
 binding = "LOG_KV"
 id = "ad6f37cf40f447e0ab95863a4d0dee5d"
 
+# MCP 白名单数据面（worker/src/mcp.ts:74/151/522-536）：binding 名必须是
+# MCP_SERVERS_KV，键名 MCP_SERVERS；KV 优先于同名 var，写入即生效、无需 redeploy。
+# 复用上面同一个命名空间（不额外开命名空间/不加 secret）：该命名空间目前只存
+# `rl:*` 限流计数（src/log-api.js:79，TTL 90s）与这个 `MCP_SERVERS`，键面不重叠，
+# 且没有任何枚举/清理逻辑会碰到裸键名。日后若要独立命名空间，只换 id、binding 名不动。
+[[kv_namespaces]]
+binding = "MCP_SERVERS_KV"
+id = "ad6f37cf40f447e0ab95863a4d0dee5d"
+
 [vars]
 LOG_ENV = "production"
 LOG_SAMPLE_RATE = "1"
