@@ -57,3 +57,19 @@ main 源码
 - 新 bundle retry/失败相关控制文案 token 计数为 `74`，用于本地静态面检查。
 - `live_bundle_exists=PASS`；Vite 仅报告既有大 chunk warning，构建成功。
 - 本块未执行部署、未写生产 KV。
+
+## 终稿单块（分支-only，监督执行部署）
+
+- 全量对账：`tests/run_oa_wave3_full_suite.sh` 为 `587/586/0/1`（tests/pass/fail/skip），与基线一致；新增 FAIL=`0`，rc=`0`。本终稿不重跑该套件。
+- 发布前监督命令：`git checkout fix/oa-obs1-bundle-20261205`；`npm ci`；`bash scripts/build-wave3-release.sh`；核对 `public/index.html` 唯一引用与 `public/assets/wave3-app-*.js`；记录旧 Worker deployment version。
+- 3202 路线：在修复分支工作树先执行 `npm ci && bash scripts/build-wave3-release.sh`，再以受控 CI secret 环境依次执行 `bash scripts/seed-mcp-kv.sh`、`bash scripts/deploy-ci.sh`；由监督在生产环境批准后运行，当前分支-only工作未执行。
+- `deploy-ci.sh` 顺序为记录回滚版本、写 `LOG_QUERY_KEY`、`npx wrangler deploy`、记录新版本；凭据只来自 CI secrets，不写报告或仓库。
+- 回滚：保存部署前 version id 到 `.secrets/rollback-version.txt`，执行 `CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... bash scripts/rollback.sh`；脚本已修正为回滚后抓取首页、动态解析 `/assets/wave3-app-*.js` 并探测资产。旧固定 `/assets/index-e293f269eb.js` 是已登记脚本缺陷。
+- 回滚后若动态入口为空或资产非 2xx，立即停止并按 API 列出 deployments 后人工指定正确 version；不得猜测版本或改 KV。
+- 部署后门 1：`curl -fsS https://agent.stickland.top/` 解析 live bundle，下载该 bundle，SHA-256 必须不同于 `d371944c...4545369`，且 bundle 内 `mcp-server-retry` 计数 `>=1`。
+- 部署后门 2：生产页面必须出现 OBS-1 retry 控件；执行一次真实 MCP retry 任务，确认失败态控件出现、retry 计数 `>=1`，浏览器 console error 为 `0`。
+- 部署后门 3：运行 `python3 scripts/verify_mcp_online.py https://agent.stickland.top`，要求 `_servers` 为 `serverCount=2, origin=kv`，deepwiki/context7 均完成 initialize + tools/list；从 `tools/list` 取一个真实工具名后，对同一 MCP endpoint POST `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"<listed-tool>","arguments":{}}}`，记录 HTTP 200 和 RPC result 成功证据。
+- 任一门失败：停止扩大流量，记录实际 HTML/bundle hash、Worker version 和失败响应，按回滚步骤恢复并复测 OBS-1/OBS-2。
+- 本分支只推修复分支；未写 `main`、未部署、未写生产 KV。
+
+OA-OBS1-BUNDLEFIX-DONE
