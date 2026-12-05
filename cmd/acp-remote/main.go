@@ -1302,6 +1302,11 @@ type acpFlags struct {
 	mcpURL          string
 	mcpSecret       string
 	mcpWrapper      string
+	// PIN-1 lease pin：-pin-lease/-pin-mode flag，缺省回落 env
+	// BRIDGE_PIN_LEASE/BRIDGE_PIN_MODE/BRIDGE_PIN_AFFINITY（flag 优先于 env）。
+	pinLease    string
+	pinMode     string
+	pinAffinity string
 }
 
 var errNoAdapter = errors.New("acp-remote: 缺少 -adapter")
@@ -1354,6 +1359,10 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 	mcpURL := fs.String("mcp-url", envOr("CODEG_MCP_WS_URL", "wss://colab.uglycat.cc/v1/mcp"), "codeg-mcp WebSocket 入口")
 	mcpSecret := fs.String("mcp-secret-file", defaultMCPSecretPath(), "控制面 mcp-relay 共享密钥文件（0600）")
 	mcpWrapper := fs.String("mcp-wrapper", "/usr/local/bin/codeg-mcp", "远端 codeg-mcp 客户端安装路径")
+	// PIN-1：flag 缺省取同名 env，显式给 flag 时 flag 优先（flag 包默认行为）。
+	pinLease := fs.String("pin-lease", envOr("BRIDGE_PIN_LEASE", ""), "pin 目标租约 backend:runtime_id:generation（代次必填；空=不 pin；env BRIDGE_PIN_LEASE）")
+	pinMode := fs.String("pin-mode", envOr("BRIDGE_PIN_MODE", ""), "pin 模式 strict|prefer|probe（env BRIDGE_PIN_MODE）")
+	pinAffinity := fs.String("pin-affinity", envOr("BRIDGE_PIN_AFFINITY", ""), "prefer 亲和奖励量级（分钟等价，空=保守默认；env BRIDGE_PIN_AFFINITY）")
 	if err := fs.Parse(args); err != nil {
 		return nil, &flagParseError{err: err, usage: usage.String()}
 	}
@@ -1387,7 +1396,32 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 		localAdapter: *localAdapter, noLocalFallback: *noLocalFallback,
 		pathRewrite: *pathRewrite, mcpTunnel: *mcpTunnel, mcpURL: *mcpURL,
 		mcpSecret: *mcpSecret, mcpWrapper: *mcpWrapper,
+		pinLease: *pinLease, pinMode: *pinMode, pinAffinity: *pinAffinity,
 	}, nil
+}
+
+// resolvePinOptions 把 flag/env 解析成 preflight.Options 的 pin 字段。
+// flag 与 env 同填时 flag 优先（parseAcpFlags 里 flag 缺省值就是 env，显式
+// flag 覆盖）；pin-lease 非法（格式/代次）直接报错，不静默忽略。
+func resolvePinOptions(f *acpFlags) (lease sched.PinLease, mode string, affinity float64, err error) {
+	lease, err = sched.ParsePinLease(f.pinLease)
+	if err != nil {
+		return lease, "", 0, fmt.Errorf("-pin-lease/BRIDGE_PIN_LEASE: %w", err)
+	}
+	mode = strings.ToLower(strings.TrimSpace(f.pinMode))
+	switch mode {
+	case "", sched.PinModeStrict, sched.PinModePrefer, sched.PinModeProbe:
+	default:
+		return lease, "", 0, fmt.Errorf("-pin-mode/BRIDGE_PIN_MODE 非法 %q（应为 strict|prefer|probe）", f.pinMode)
+	}
+	if strings.TrimSpace(f.pinAffinity) != "" {
+		v, perr := strconv.ParseFloat(strings.TrimSpace(f.pinAffinity), 64)
+		if perr != nil || v < 0 {
+			return lease, mode, 0, fmt.Errorf("-pin-affinity/BRIDGE_PIN_AFFINITY 必须是非负浮点，得到 %q", f.pinAffinity)
+		}
+		affinity = v
+	}
+	return lease, mode, affinity, nil
 }
 
 func main() {
@@ -2166,6 +2200,18 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	opts := preflight.Options{NeedSession: true, Agent: cfg.agent, EstMB: cfg.estMB, RemoteOnly: true,
 		Routing: &cfg.policy.Routing, AdapterPath: f.adapter,
 		ExecutorsDir: filepath.Join(filepath.Dir(f.cfgPath), "executors")}
+	// PIN-1：flag/env 填充 pin 字段（flag 优先于 env，见 resolvePinOptions）。
+	if pinLease, pinMode, pinAffinity, perr := resolvePinOptions(f); perr != nil {
+		return 1, perr.Error()
+	} else if pinLease.Valid() || strings.TrimSpace(f.pinMode) != "" {
+		opts.PinLease = pinLease
+		opts.PinMode = pinMode
+		opts.PinAffinity = pinAffinity
+		if f.verbose {
+			fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s pin lease=%s mode=%s affinity=%.2f\n",
+				cfg.trace, pinLease.String(), pinMode, pinAffinity)
+		}
+	}
 	targets, rejected := remoteTargets(cfg.rt, ctx, f.backend, opts, f.fallback, cfg.trace)
 	// ROOTFIX-L5FIX F1：预检给了目标不代表它们此刻能接客。draining/full/
 	// cooldown/不可达的租约可能在预检之后才落盘（或在池路径里被当成候选），

@@ -54,6 +54,10 @@ type ColabLease struct {
 	ExpiresAt     int64  `json:"expires_at,omitempty"`
 	Started       int64  `json:"started,omitempty"`
 	Updated       int64  `json:"updated,omitempty"`
+	// Generation 是租约代次（PIN-1 pin 校验用）：每次租约轮转/重新发布都应
+	// 递增。旧文件没有该字段时按 0 处理，由 EffectiveGeneration 回退到
+	// updated 时间戳当代次（见 pin.go）。
+	Generation int64 `json:"generation,omitempty"`
 }
 
 type colabLeaseFile struct {
