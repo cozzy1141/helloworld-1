@@ -21,9 +21,11 @@
 
 import {
   createVault,
+  probeVaultIndexState,
   VaultError,
   type RotateOptions,
   type Vault,
+  type VaultIndexState,
   type VaultKeyMetadata,
   type VaultStorage,
 } from "./secret-vault.ts";
@@ -61,6 +63,17 @@ export interface CredentialResolver {
   lock(): void;
   rotate(options?: RotateOptions): Promise<number>;
   listKeys(): Promise<VaultKeyMetadata[]>;
+  /**
+   * Write one entry through the unlocked vault handle. Optional seam for
+   * first-time initialization: resolvers built without it simply cannot
+   * create vaults, and callers must fail closed rather than downgrade.
+   */
+  put?(key: string, plaintext: string): Promise<void>;
+  /**
+   * Passphrase-free index probe for first-time initialization: `empty` only
+   * when no entry exists to verify against. Optional, like `put`.
+   */
+  probeIndexState?(): Promise<VaultIndexState>;
 }
 
 export interface CredentialResolverOptions {
@@ -210,6 +223,20 @@ export function createCredentialResolver(options: CredentialResolverOptions = {}
       } catch (error) {
         throw new CredentialResolutionError(mapVaultError(error));
       }
+    },
+    async put(key: string, plaintext: string): Promise<void> {
+      if (source !== "vault") throw new CredentialResolutionError("INVALID_CONFIG");
+      const active = requireUnlocked();
+      try {
+        await active.put(key, plaintext);
+      } catch (error) {
+        if (error instanceof CredentialResolutionError) throw error;
+        throw new CredentialResolutionError(mapVaultError(error));
+      }
+    },
+    async probeIndexState(): Promise<VaultIndexState> {
+      if (source !== "vault" || !vaultStorage) return "unavailable";
+      return probeVaultIndexState(vaultStorage);
     },
   };
 }

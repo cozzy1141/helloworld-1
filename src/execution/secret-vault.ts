@@ -381,6 +381,27 @@ async function readIndex(storage: VaultStorage): Promise<VaultIndex> {
   return parseIndex(await storageGet(storage, INDEX_STORAGE_KEY));
 }
 
+/**
+ * Coarse index state for the first-time-initialization surface: `empty` only
+ * when there is provably no entry to verify a passphrase against (index
+ * absent, or present with zero keys). A corrupt index or a storage failure
+ * is `unavailable`, never `empty` — callers must not offer (or attempt) a
+ * creation that could mask a damaged existing vault. Reads no envelope and
+ * needs no passphrase.
+ */
+export type VaultIndexState = "empty" | "ready" | "unavailable";
+
+export async function probeVaultIndexState(storage: VaultStorage): Promise<VaultIndexState> {
+  try {
+    const raw = await storageGet(storage, INDEX_STORAGE_KEY);
+    if (raw === null) return "empty";
+    const index = parseIndex(raw);
+    return index.keys.length === 0 ? "empty" : "ready";
+  } catch {
+    return "unavailable";
+  }
+}
+
 async function deriveKey(
   passphrase: string,
   salt: string,
