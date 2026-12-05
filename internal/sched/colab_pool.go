@@ -619,6 +619,14 @@ func (m *Manager) poolDecideMem(cands []Candidate, inflight map[string]int, rese
 func (m *Manager) poolDecidePinMem(cands []Candidate, inflight map[string]int, reservedMB map[string]int64, estMB int64, now time.Time,
 	sessionSlots bool, pin *PinLease, pinMode string, pinAffinity float64) poolOutcome {
 	out := poolOutcome{label: poolLabel(cands)}
+	// pinCode 是 strict 候选过滤（pin 面）产生的原因码，与逐台硬门的候选级
+	// 原因码（out.rejectCode）分开收集，只在没有任何候选级码时才回退使用。
+	// 否则「候选集里先过滤掉一台非 pin 租约」就会把 pin_mismatch 钉成主因，
+	// 遮蔽 pin 目标真正的硬门码——直调 poolDecidePinMem（未经
+	// FilterLeasesForPinStrict 预过滤的多候选池）时 MEM 投影压力码
+	// resource_pressure_mem 被遮蔽就是这么来的（D1）。这与 decide.go 的
+	// waitReasonPriority 一致：pin 码只是候选过滤的附加因，优先级垫底。
+	pinCode := ""
 	if pin != nil && pin.Valid() {
 		switch pinMode {
 		case PinModeStrict:
@@ -634,14 +642,16 @@ func (m *Manager) poolDecidePinMem(cands []Candidate, inflight map[string]int, r
 						code = WaitReasonPinGeneration
 					}
 					out.rejects = append(out.rejects, fmt.Sprintf("%s: pin 过滤未命中（%s）", c.Name, why))
-					if out.rejectCode == "" {
-						out.rejectCode = code
+					// 代次不符比单纯不命中更具体：同批多个未命中时取代次码。
+					if code == WaitReasonPinGeneration || pinCode == "" {
+						pinCode = code
 					}
 				}
 			}
 			cands = kept
 			if len(cands) == 0 {
 				out.pinNote = fmt.Sprintf("strict pin %s：候选集全部被过滤（代次/租约不符）", pin.String())
+				out.rejectCode = pinCode
 				return out
 			}
 			out.pinNote = fmt.Sprintf("strict pin %s：候选集缩为 %d 台", pin.String(), len(cands))
@@ -707,6 +717,11 @@ func (m *Manager) poolDecidePinMem(cands []Candidate, inflight map[string]int, r
 		}
 		return out.admitted[i].cand.Name < out.admitted[j].cand.Name
 	})
+	// 候选级硬门码优先；只有它们全都不出码（例如整池只剩 pin 过滤这一层）
+	// 时才回退到 pin 面的码，避免 pin_mismatch 遮蔽 MEM/租约等硬门原因。
+	if out.rejectCode == "" {
+		out.rejectCode = pinCode
+	}
 	return out
 }
 
