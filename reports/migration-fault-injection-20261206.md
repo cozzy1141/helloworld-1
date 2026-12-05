@@ -114,3 +114,30 @@ bridge 自身不发 turn_end/stopReason，只把失败当 JSON-RPC error 上抛�
 脚本类用例 + 2 个包级 FAIL），
 `only-base=[] only-branch=[] symmetric_diff=0`。这 13 项是 sparse 缺 `deploy/`
 造成的采集伪影，与本次改动无关，两侧一致故不影响对称差。
+
+第二轮（sparse 含 `deploy/`，消除采集伪影）：
+- 基线 `f0f697a`：`BASE2_RC=0`，失败集 **∅**；
+- 分支 `dba72b6`+文档提交：`BRANCH3_RC=0`，失败集 **∅**；
+- `only-base=[] only-branch=[] symmetric_diff_size=0`。
+
+中间有一次 `internal/sessionclient/TestPumpAbnormalCloseExhaustion` 失败（10.06s，
+`connection reset by peer` 与 1006 分类竞态），单独连跑 3×/3× 在**两侧**均通过，
+判定为负载下的 flake（该包本次未改动：`git diff --stat f0f697a..HEAD` 仅
+`cmd/acp-remote/{migrate.go,fatal.go}` 与两份测试、一份报告）；空载重跑全量
+`BRANCH3_RC=0`。故按失败集对称差口径不记入差异。
+
+## 结论
+
+- 缺陷 1（尝试次数/墙钟混账 + 不查 sched 冷却）：账本分离、冷却等待与同租约
+  退避重试落地，瞬时 i/o timeout 不再一次吃掉整段预算或一条租约名额。
+- 缺陷 2（耗尽后僵尸连接）：耗尽即拆（目标租约 kill 同 sid 会话+适配器进程）
+  并在有在途 prompt 时自动重驱一次，后续 resume 能真正重新发起迁移。
+- 缺陷 3（stopReason 不可判读）：结构化 `error.data.{error_code,recoverable,stop_reason}`
+  + 任务记录 `*_recoverable` 码，与 `auth_required` 类永久失败可区分。
+- 定向测试 7 项 + 既有迁移回归全绿；双侧全量失败集对称差 0。分支-only，未合 main。
+
+分支：`feat/migration-takeover-retry-20261206`（远端 head 见最后一次 push）。
+复现命令：`go test ./cmd/acp-remote/ -run 'TestFI' -count=1`；
+`go test ./... -count=1`（基线/分支各一次取失败集做对称差）。
+
+FI-FIX-DONE
