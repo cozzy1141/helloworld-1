@@ -17,7 +17,7 @@ if [ "${#bundles[@]}" -gt 1 ]; then
     | sort -nr | head -1 | cut -d' ' -f2-)
 fi
 bundle="public/assets/$entry"
-if ! rg -q 'mcp-server-retry' "$bundle"; then
+if ! grep -q 'mcp-server-retry' "$bundle"; then
   echo "release bundle lacks mcp-server-retry: $bundle" >&2
   exit 1
 fi
@@ -45,7 +45,7 @@ tmp.write_text("".join(lines), encoding="utf-8")
 os.replace(tmp, path)
 PY
 
-live=$(rg -o '/assets/wave3-app-[^" ]+\.js' public/index.html)
+live=$(grep -oE '/assets/wave3-app-[^" ]+\.js' public/index.html)
 test "$live" = "/assets/$entry"
 test -f "public${live}"
 printf 'wave3 release entry: %s\n' "$live"
