@@ -21,3 +21,26 @@
 - 失败集对称差为 0 后才允许推送 main；计数差异逐项归类。
 
 SNT1-MERGE-SEG0
+
+## 收尾检查点：双侧机器对账、定向测试、启用门
+
+- 候选树：`2141ee3e0a364da577035dc8f913f8b0c0b881f6`；第一父 seg0：`952a7307ba381eb571c0d60a19e7cb512b161df7`。
+- 基线树：`a9447b91e20074f3ef794a8559ce7125accaaa16`。
+- 同一环境、同一命令：`env PYTHONPATH=harness python3 -m pytest -q --tb=no --junitxml=.snt1-junit.xml`。
+- 候选 JUnit：1261 total，1236 passed，25 failed。
+- 基线 JUnit：1244 total，1219 passed，25 failed。
+- 机器化失败节点比较：candidate-baseline = `[]`；baseline-candidate = `[]`；对称差 = `0`。
+- 候选定向命令：`env PYTHONPATH=harness python3 -m pytest -q tests/test_survival_log.py --tb=short` → `17 passed`。
+- 新增 17 条测试归属 `tests/test_survival_log.py`，其通过数解释候选比基线多 17。
+
+### 启用门逐项核对
+
+- `floor.include_leased_pools`：候选树无该启用符号或新增引用；本合入未修改调度/启用配置。
+- `evaluate_supply(..., enabled=False)`：默认仍为关闭；关闭时只写 shadow，不扣预算、不进全局计数、不建租约。
+- `EffectiveInventory.deficit`：仍按 `floor - serviceable - in_flight` 计算；储备/Colab 作为补货来源另算，不直接计入服务 floor。
+- `effective_min_serving` / `starts_budget_floor`：仍受 `max_serving=N-1` 约束，保留一个账号作轮换/故障储备。
+- 结论：启用门保持关闭，储备不计入 floor 的既有语义未被 SNT1 改动。
+
+- 回滚恒等：回滚目标 `a9447b91e20074f3ef794a8559ce7125accaaa16`；候选 merge 第一父为 seg0，seg0 第一父为该基线。
+
+SNT1-MERGE-CHECKPOINT
