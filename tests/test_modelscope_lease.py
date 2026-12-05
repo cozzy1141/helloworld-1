@@ -944,13 +944,25 @@ class SleepingWakeTest(ControllerTestBase):
 
 class TakeoverTest(ControllerTestBase):
     def test_record_marker_logs_loss_and_disables_successor(self):
-        marker = self.base / "sentinel.json"
-        event_log = self.base / "events.jsonl"
+        """V3 调和：哨兵 lost 事件必须经 SNT-1 ``survival_log.record`` 落统一生存日志。
+
+        同时断言旧旁路文件（``COLAB_LAB_SENTINEL_EVENT_LOG``）**未被创建**，
+        即接线点不再开并行通道。
+        """
         import os
+
+        import survival_log
+
+        marker = self.base / "sentinel.json"
+        survival = self.base / "survival-events.jsonl"
+        bypass = self.base / "legacy-sentinel-events.jsonl"
         os.environ["COLAB_LAB_SENTINEL_STATE"] = str(marker)
-        os.environ["COLAB_LAB_SENTINEL_EVENT_LOG"] = str(event_log)
-        self.addCleanup(os.environ.pop, "COLAB_LAB_SENTINEL_STATE", None)
-        self.addCleanup(os.environ.pop, "COLAB_LAB_SENTINEL_EVENT_LOG", None)
+        os.environ["SURVIVAL_LOG_PATH"] = str(survival)
+        os.environ["COLAB_LAB_SENTINEL_EVENT_LOG"] = str(bypass)
+        for key in ("COLAB_LAB_SENTINEL_STATE", "SURVIVAL_LOG_PATH", "COLAB_LAB_SENTINEL_EVENT_LOG"):
+            self.addCleanup(os.environ.pop, key, None)
+        survival_log._LOGS.pop(str(survival), None)
+        self.addCleanup(survival_log._LOGS.pop, str(survival), None)
         rec = self.start_first()
         marker.write_text(json.dumps({"leases": {rec["id"]: {"provider": "modelscope", "mode": "busy"}}}))
         self.api.status_value = "deployfailed"
@@ -958,9 +970,54 @@ class TakeoverTest(ControllerTestBase):
         stored = self.store.get(rec["id"])
         self.assertEqual(stored["status"], ml.LEASE_LOST)
         self.assertFalse(stored["successor_needed"])
-        events = [json.loads(line) for line in event_log.read_text().splitlines()]
-        self.assertEqual(events[-1]["event"], "lost")
-        self.assertEqual(events[-1]["provider"], "modelscope")
+        rows = [json.loads(line) for line in survival.read_text().splitlines()]
+        names = [row["event"] for row in rows]
+        # lost 且 successor 抑制 → sentinel_lost（不走 EVENT_DEATH，不重复计数）。
+        # 注：本用例 marker 在起租后写入，故不起 regime 行（见下一条用例）。
+        self.assertIn("sentinel_lost", names)
+        last = rows[-1]
+        self.assertEqual(last["event"], "sentinel_lost")
+        self.assertEqual(last["provider"], "modelscope")
+        self.assertEqual(last["lease_id"], rec["id"])
+        self.assertTrue(last["data"]["sentinel"])
+        self.assertTrue(last["data"]["lost"])
+        self.assertFalse(last["data"]["successor_needed"])
+        # SNT-1 schema 契约字段齐备（seq 单调、data 为 dict）。
+        for row in rows:
+            self.assertEqual(survival_log.validate_event(row), [])
+        # 无旁路文件（V3：不新造并行通道）。
+        self.assertFalse(bypass.exists(), "接线点仍写 COLAB_LAB_SENTINEL_EVENT_LOG 旁路文件")
+
+    def test_sentinel_regime_event_lands_in_survival_log(self):
+        """V3 调和：起租时的哨兵 regime 记账也走 survival_log.record（无旁路文件）。"""
+        import os
+
+        import sentinel
+        import survival_log
+
+        marker = self.base / "sentinel.json"
+        survival = self.base / "survival-events.jsonl"
+        bypass = self.base / "legacy-sentinel-events.jsonl"
+        # 租约 id 可预测（账号#g1），故 marker 先写好再起租。
+        lease_id = "stickland/bridge-ms-stickland#g1"
+        marker.write_text(json.dumps({"leases": {lease_id: {"provider": "modelscope", "mode": "busy"}}}))
+        os.environ["COLAB_LAB_SENTINEL_STATE"] = str(marker)
+        os.environ["SURVIVAL_LOG_PATH"] = str(survival)
+        os.environ["COLAB_LAB_SENTINEL_EVENT_LOG"] = str(bypass)
+        for key in ("COLAB_LAB_SENTINEL_STATE", "SURVIVAL_LOG_PATH", "COLAB_LAB_SENTINEL_EVENT_LOG"):
+            self.addCleanup(os.environ.pop, key, None)
+        survival_log._LOGS.pop(str(survival), None)
+        self.addCleanup(survival_log._LOGS.pop, str(survival), None)
+        rec = self.start_first()
+        rows = [json.loads(line) for line in survival.read_text().splitlines()]
+        regime = [row for row in rows if row["event"] == sentinel.SENTINEL_EVENT_REGIME]
+        self.assertEqual(len(regime), 1, rows)
+        self.assertEqual(regime[0]["provider"], "modelscope")
+        self.assertEqual(regime[0]["lease_id"], rec["id"])
+        self.assertEqual(regime[0]["data"]["regime"], "record")
+        self.assertEqual(regime[0]["data"]["mode"], "busy")
+        self.assertTrue(regime[0]["data"]["sentinel"])
+        self.assertFalse(bypass.exists(), "接线点仍写 COLAB_LAB_SENTINEL_EVENT_LOG 旁路文件")
 
     def test_platform_failure_stops_then_redeploys_same_space(self):
         self.start_first()

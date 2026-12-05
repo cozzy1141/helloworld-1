@@ -1375,19 +1375,43 @@ class ModelscopeLeaseController:
     def _record_sentinel_event(
         self, rec: dict[str, Any], marker: dict[str, Any], event: str, now: float
     ) -> None:
+        """哨兵接线事件统一经 SNT-1 ``survival_log.record`` 发出（V3 调和）。
+
+        接线初版走 ``sentinel.regime_event`` / ``sentinel.record_event`` 写
+        ``COLAB_LAB_SENTINEL_EVENT_LOG`` 旁路 JSONL（且该 env 默认未设时事件被静默
+        丢弃）。V3 调和后本接线点不再开任何旁路文件，全部按 SNT-1 已合入的 schema
+        （ts/ts_iso/provider/account/lease_id/seq/event/data）落统一生存日志。
+
+        事件名映射（见 ``sentinel.SENTINEL_EVENT_*``）：
+
+        * ``regime`` → ``SENTINEL_EVENT_REGIME``（data.regime="record"）；
+        * ``lost``   → ``SENTINEL_EVENT_LOST``（**不用** ``survival_log.EVENT_DEATH``：
+          ``_retire(lost=True)`` 已写过 death 行，再写会让死亡计数重复）。
+        """
         row = self._sentinel_row(rec, marker)
         if row is None:
             return
-        kwargs = {
-            "provider": "modelscope",
-            "lease_id": str(rec.get("id") or ""),
+        data: dict[str, Any] = {
+            "sentinel": True,
             "mode": str(row.get("mode") or ""),
-            "now": now,
+            "pi_version": sentinel.detect_pi_version(),
         }
         if event == "regime":
-            sentinel.regime_event(None, "record", **kwargs)
+            name = sentinel.SENTINEL_EVENT_REGIME
+            data["regime"] = "record"
         else:
-            sentinel.record_event(None, event=event, **kwargs)
+            name = sentinel.SENTINEL_EVENT_LOST
+            data["cause"] = f"sentinel_{event}"
+            data["lost"] = True
+            data["successor_needed"] = False
+        survival_log.record(
+            "modelscope",
+            rec.get("account") or "",
+            str(rec.get("id") or ""),
+            name,
+            data,
+            ts=now,
+        )
 
     def _settle_lost_sentinel(self, rec: dict[str, Any], marker: dict[str, Any], now: float) -> None:
         if self._sentinel_row(rec, marker) is None:
