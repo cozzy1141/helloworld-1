@@ -200,4 +200,52 @@ second_parent    = 7553f41168f0b0a59359f7370f0d7b032de8d691   # rebase 后 feat 
 `harness/admin_pools.py`、`harness/hazard.py`、`harness/recalibrate.py`）**改动为空**
 ——即本合入未触碰 SNT-2/SNT-4 实现与 supply/floor 策略语义。
 
+## seg4 · 双侧全量对账（对称差 0）+ 启用门 4 项
+
+### 4.1 对账口径（同一环境同一命令）
+
+二轮容器迁移后，rebase 再次幂等重放（第三轮，SHA 见 4.4），候选树仍为
+`d6c464cea772a56179e14b78ca4095cd76881f90`（**三次独立执行得到同一树哈希**）。
+两侧各自独立工作树、`--detach` 到对应提交，命令完全相同：
+
+```
+# A 侧（现 main）
+cd <wt-main>  && env PYTHONPATH=harness python3 -m pytest -q --tb=no --junitxml=/tmp/snt3-main-side.xml
+# B 侧（候选树）
+cd <wt-cand>  && env PYTHONPATH=harness python3 -m pytest -q --tb=no --junitxml=/tmp/snt3-cand-side.xml
+```
+
+环境：Python 3.13.18 / pytest 8.4.2，`PYTHONPATH=harness`。
+
+### 4.2 计数与失败集机器化比较（按 `classname::test_name`）
+
+| 侧 | tests | failures | errors | passed |
+|----|-------|----------|--------|--------|
+| A 现 main `168c5a9` | 1261 | 25 | 0 | 1236 |
+| B 候选树 `d6c464c` | 1268 | 25 | 0 | 1243 |
+
+```
+A(main)  tests=(1261, 25, 0, 0) cases=1261 failset=25
+B(cand)  tests=(1268, 25, 0, 0) cases=1268 failset=25
+A-only (0):
+B-only (0):
+SYMMETRIC_DIFFERENCE=0
+```
+
+**失败集逐条同名同序**（`identical order: True`），25 条均为环境预存（`ModuleNotFound` 类：
+缺 `httpx`/`playwright` 等宿主依赖），与本合入无关；分布：
+`test_colab_auth.GetCredentialsTest` 7、`test_run_remote.MainTest` 5、`test_login_start.PkceTest` 4、
+`test_login_finish.MainArgsTest` 3、`test_env_report.CollectHostTest` 2、`test_remote_runner.RunCodeTest` 2、
+`test_admin_app.AdminHTTPTest` 1、`test_config.NamedAccessorsTest` 1。
+
+### 4.3 计数差 +7 逐项归类（新增测试归属，无既有用例增减）
+
+`tests 1261 → 1268`，`passed 1236 → 1243`，差 **+7**，全部为接线新增用例（消失用例 0 条）：
+
+| 归属 | 数量 | 用例 |
+|------|------|------|
+| `tests/test_kaggle_lease.py` | +3 | `test_marker_hit_applies_policy_and_allows_lost_takeover`、`test_marker_enables_slot_two_placeholder`、`test_empty_sentinel_marker_keeps_existing_drain_behavior` |
+| `tests/test_modelscope_lease.py::TakeoverTest` | +2 | `test_record_marker_logs_loss_and_disables_successor`、`test_sentinel_regime_event_lands_in_survival_log` |
+| `tests/test_rotation.py::DrainExemptWiringTest` | +2 | `test_marker_hit_exempts_drain_and_historical_field_does_not`、`test_empty_marker_matches_missing_marker_baseline` |
+
 SNT3-MERGE-PARTIAL
