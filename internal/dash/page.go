@@ -892,6 +892,9 @@ body.modal-open .content{overflow:hidden}
   white-space:pre;word-break:break-all;tab-size:2;
 }
 .log-view .lv-err{color:var(--danger)}
+  #logs .log-tools .input{min-height:44px}
+  .log-line{white-space:pre-wrap;word-break:break-all}
+  .log-event{padding:6px 10px;margin:0 0 8px;border:1px solid var(--line);border-radius:8px;background:var(--surface);font-size:12px}
 .log-view .lv-warn{color:var(--warning)}
 .log-meta{margin:8px 0 0;color:var(--muted);font-size:12px;font-family:var(--font-mono);word-break:break-all}
 .log-sources-admin{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
@@ -1160,6 +1163,8 @@ body.modal-open .content{overflow:hidden}
           <div id="threePoolGate" class="three-pool-gate"><span class="spinner" aria-hidden="true"></span><div><strong>启用门状态加载中</strong><p>未启用状态待确认 · 读取只读租约观测…</p></div></div>
           <div id="threePoolSources" class="three-pool-sources"></div>
           <div id="threePoolMetrics" class="three-pool-metrics" aria-label="有效运行指标"></div>
+          <div class="section-bar" style="margin-top:14px"><h2>常驻供给</h2><span>resident · onboard 后自动出现</span></div>
+          <div id="threePoolResidents" class="three-pool-sources" aria-label="常驻供给"></div>
           <div id="threePoolLeases" class="three-pool-table" aria-label="三池租约明细"></div>
           <div id="threePoolFloor" class="three-pool-floor" aria-label="floor 贡献段"></div>
         </section>
@@ -1247,7 +1252,14 @@ body.modal-open .content{overflow:hidden}
               <label class="chk"><input type="checkbox" id="logAuto"> 自动刷新</label>
               <button class="btn" id="logReload" type="button">刷新</button>
             </div>
+            <div class="log-tools" aria-label="日志过滤">
+              <label>provider <select id="logFProvider" class="input"><option value="">全部</option></select></label>
+              <label>backend <select id="logFBackend" class="input"><option value="">全部</option></select></label>
+              <label>event <select id="logFEvent" class="input"><option value="">全部</option></select></label>
+              <label>level <select id="logFLevel" class="input"><option value="">全部</option></select></label>
+            </div>
             <div class="log-meta" id="logMeta"></div>
+            <div id="logEvents"></div>
             <pre class="log-view" id="logView">选择日志源以查看内容…</pre>
             <div id="logSourcesAdmin" hidden class="log-sources-admin"></div>
           </div>
@@ -1299,18 +1311,18 @@ body.modal-open .content{overflow:hidden}
               <label>负载门 max_load_per_cpu <input id="rtMaxLoad" class="input" type="number" min="0.1" step="0.1" value="1" /></label>
               <button class="btn primary" id="rtMaxLoadSave" type="button">保存负载门</button>
             </div>
-            <div class="notice">preflight 的硬门槛：执行端 Load1 &gt; CPU × 该值即拒收（与内存/槽位无关）。2026-11-24 实测：2 核 Colab、缺省 1.0 时线就是 Load1 &gt; 2.0，负载在 2.0 上下抖动时新会话一会儿能上一会儿被拒。注意 sched.json 里的 remote/colab max_load_per_cpu 是另一套（只供 sched manager 用），改那里不影响 preflight；均衡打分也绕不过这道门。</div>
+            <div class="notice">preflight 的硬门槛：执行端 Load1 &gt; CPU × 该值即拒收（与内存/槽位无关）。2026-11-24 实测：2 核临时执行端、缺省 1.0 时线就是 Load1 &gt; 2.0，负载在 2.0 上下抖动时新会话一会儿能上一会儿被拒。注意 sched.json 里 remote 与临时执行端两段的 max_load_per_cpu 是另一套（只供 sched manager 用），改那里不影响 preflight；均衡打分也绕不过这道门。</div>
             <div class="tbl-wrap"><table class="tbl"><thead><tr><th>后端</th><th>地址</th><th>优先级</th><th>并发</th><th>状态</th><th>密钥</th></tr></thead><tbody id="stBackends"></tbody></table></div>
           </div>
         </div>
         <div class="panel" style="margin-top:12px">
           <div class="panel-head"><div><h2>负载门总览</h2><p>三处 max_load_per_cpu 同名不同职；下面的值都来自磁盘当前生效配置</p></div></div>
           <div class="panel-body"><div id="stGates"></div>
-            <div class="notice">backends.json 顶层管 preflight 拒收（Load1 &gt; CPU × 阈值）；sched.json remote/colab 只管调度器准入，改它们不会放开或收紧 preflight。均衡打分也绕不过 preflight 硬门。</div>
+            <div class="notice">backends.json 顶层管 preflight 拒收（Load1 &gt; CPU × 阈值）；sched.json 的 remote/临时执行端两段只管调度器准入，改它们不会放开或收紧 preflight。均衡打分也绕不过 preflight 硬门。</div>
           </div>
         </div>
         <div class="panel" style="margin-top:12px">
-          <div class="panel-head"><div><h2>调度策略</h2><p>local / remote / affinity / colab / reap 全部可编辑；未修改的字段保存时保留磁盘原值</p></div>
+          <div class="panel-head"><div><h2>调度策略</h2><p>local / remote / affinity / 临时执行端 / reap 全部可编辑；未修改的字段保存时保留磁盘原值</p></div>
             <button class="btn primary" id="schedSave" type="button">保存调度策略</button>
           </div>
           <div class="panel-body">
@@ -1329,21 +1341,21 @@ body.modal-open .content{overflow:hidden}
               </div>
               <label style="color:var(--muted);font-size:12px">est_mb（按 agent 的远端内存预算，JSON 对象） <textarea id="scRemoteEst" class="input" spellcheck="false"></textarea></label>
             </div>
-            <div class="sched-group"><h3>Colab 临时执行端（独立的更保守准入）</h3>
-              <div class="notice" id="scColabHint"></div>
+            <div class="sched-group"><h3>临时执行端策略段（独立的更保守准入）</h3>
+              <div class="notice" id="scLeasedHint"></div>
               <div class="sched-grid">
-                <label>max_load_per_cpu <input id="scColabMaxLoad" class="input" type="number" min="0.1" step="0.1"></label>
-                <label>enabled <span class="sched-inline"><input id="scColabEnabled" type="checkbox"> 启用</span></label>
-                <label>require_lease <span class="sched-inline"><input id="scColabRequireLease" type="checkbox"> 必须有效租约</span></label>
-                <label>drain_before_s <input id="scColabDrain" class="input" type="number" min="0" step="1"></label>
-                <label>min_remaining_s <input id="scColabMinRemaining" class="input" type="number" min="0" step="1"></label>
-                <label>reserve_slots <input id="scColabReserveSlots" class="input" type="number" step="1"></label>
-                <label>max_mem_used_pct <input id="scColabMaxMem" class="input" type="number" min="0" step="1"></label>
-                <label>failure_threshold <input id="scColabFailThreshold" class="input" type="number" min="1" step="1"></label>
-                <label>failure_cooldown_s <input id="scColabCoolS" class="input" type="number" min="0" step="1"></label>
-                <label>rotation_lead_s <input id="scColabRotationLead" class="input" type="number" min="0" step="1"></label>
-                <label>affinity_scope <select id="scColabAffinityScope" class="input"><option value="lease">lease（租约换代即遗忘）</option><option value="backend">backend（只看后端名）</option></select></label>
-                <label>prefer_stable <span class="sched-inline"><input id="scColabPreferStable" type="checkbox"> 常驻执行端优先</span></label>
+                <label>max_load_per_cpu <input id="scLeasedMaxLoad" class="input" type="number" min="0.1" step="0.1"></label>
+                <label>enabled <span class="sched-inline"><input id="scLeasedEnabled" type="checkbox"> 启用</span></label>
+                <label>require_lease <span class="sched-inline"><input id="scLeasedRequireLease" type="checkbox"> 必须有效租约</span></label>
+                <label>drain_before_s <input id="scLeasedDrain" class="input" type="number" min="0" step="1"></label>
+                <label>min_remaining_s <input id="scLeasedMinRemaining" class="input" type="number" min="0" step="1"></label>
+                <label>reserve_slots <input id="scLeasedReserveSlots" class="input" type="number" step="1"></label>
+                <label>max_mem_used_pct <input id="scLeasedMaxMem" class="input" type="number" min="0" step="1"></label>
+                <label>failure_threshold <input id="scLeasedFailThreshold" class="input" type="number" min="1" step="1"></label>
+                <label>failure_cooldown_s <input id="scLeasedCoolS" class="input" type="number" min="0" step="1"></label>
+                <label>rotation_lead_s <input id="scLeasedRotationLead" class="input" type="number" min="0" step="1"></label>
+                <label>affinity_scope <select id="scLeasedAffinityScope" class="input"><option value="lease">lease（租约换代即遗忘）</option><option value="backend">backend（只看后端名）</option></select></label>
+                <label>prefer_stable <span class="sched-inline"><input id="scLeasedPreferStable" type="checkbox"> 常驻执行端优先</span></label>
               </div>
             </div>
             <div class="sched-group"><h3>本地预算（local）</h3>
@@ -1503,7 +1515,7 @@ body.modal-open .content{overflow:hidden}
   var shell=$('#shell'), content=$('#content'), grid=$('#grid'), qbox=$('#qbox');
   var pageTitle=$('#pageTitle'), health=$('#health'), refreshAt=$('#refreshAt');
   var sub=$('#sub'), avail=$('#avail'), segbar=$('#segbar');
-  var threePoolGate=$('#threePoolGate'), threePoolSources=$('#threePoolSources'), threePoolMetrics=$('#threePoolMetrics'), threePoolLeases=$('#threePoolLeases'), threePoolFloor=$('#threePoolFloor');
+  var threePoolGate=$('#threePoolGate'), threePoolSources=$('#threePoolSources'), threePoolMetrics=$('#threePoolMetrics'), threePoolLeases=$('#threePoolLeases'), threePoolFloor=$('#threePoolFloor'), threePoolResidents=$('#threePoolResidents');
   var sideDot=$('#sideDot'), sideText=$('#sideText'), ver=$('#ver'), foot=$('#foot');
   var notice=$('#notice'), noticeText=$('#noticeText'), toastEl=$('#toast');
   var modal=$('#modal'), mBody=$('#mBody'), mOk=$('#mOk'), mCancel=$('#mCancel'), mClose=$('#mClose');
@@ -1678,7 +1690,7 @@ body.modal-open .content{overflow:hidden}
     }).join('')+'</dl>';
   }
 
-  // 动态卡片：colab 一条租约一张、server 一台执行端一张。
+  // 动态卡片：租约类一张一条、服务器类一台一张（统一 dynCard 渲染）。
   // 两者都保留"离线/过期也展示"的语义，只有 backends.json 的传统卡片
   // 继续按"离线隐藏"处理（见 render）。
   function remainTxt(b){
@@ -1706,7 +1718,7 @@ body.modal-open .content{overflow:hidden}
     return '<div class="meters">'+
       meter('任务槽',(b.active||0)+' / '+(b.max_jobs||0),jobPct,tone(jobPct))+
       meter('会话',(Number(b.max_sessions)||0)?((b.sessions||0)+' / '+b.max_sessions):'—',sessPct,tone(sessPct))+
-      (memTotal?meter('内存',Math.round(memUsed)+' / '+Math.round(memTotal)+' MB',memPct,tone(memPct)):'')+
+      (memTotal?meter('内存',Math.round(memUsed)+' / '+Math.round(memTotal)+' MB',memPct,tone(memPct)):(Number(b.mem_pct)?meter('内存',Math.round(Number(b.mem_pct))+'%',Number(b.mem_pct),tone(Number(b.mem_pct))):''))+
       meter('负载',load.toFixed(2),loadPct,tone(loadPct))+
       '</div>';
   }
@@ -1733,6 +1745,7 @@ body.modal-open .content{overflow:hidden}
     if(Number(b.max_sessions)) bits.push('会话 '+(Number(b.sessions)||0)+'/'+b.max_sessions);
     var memTotal=Number(b.mem_total_mb)||0;
     if(memTotal) bits.push('内存 '+Math.round(Math.max(0,memTotal-(Number(b.mem_avail_mb)||0)))+'/'+Math.round(memTotal)+'M');
+    if(!memTotal&&Number(b.mem_pct)) bits.push('内存 '+Math.round(Number(b.mem_pct))+'%');
     if(Number(b.cpu)) bits.push('负载 '+(Number(b.load1)||0).toFixed(2)+'/'+b.cpu+' 核');
     return bits.join(' · ');
   }
@@ -1742,29 +1755,58 @@ body.modal-open .content{overflow:hidden}
     return t?('<div class="card-peek">'+esc(t)+'</div>'):'';
   }
 
-  function colabCard(b){
+  // 动态卡（discovery 驱动）：kind 非空的卡片统一走这里渲染。provider/kind
+  // 徽标、租约到期倒计时与 role、余额/续航/区域/规格、roots、代理信息全部
+  // 按卡片字段条件渲染，字段缺失就不显示对应行；前端不判定任何 provider。
+  function dynCard(b){
     var role=b.role_badge||b.role||b.status||'unknown';
     var nowS=Math.floor(Date.now()/1000);
-    var chips=badge(b.ok?'在线':'离线', b.ok?'badge-success':'badge-danger', true)+
-      badge(role, roleTone(role), false);
+    var chips=badge(b.ok?'在线':'离线', b.ok?'badge-success':'badge-danger', true);
+    if(b.provider) chips+=badge(esc(b.provider),'badge-outline',false);
+    var kindTxt=b.provider_kind||b.kind;
+    if(kindTxt) chips+=badge(esc(kindTxt),'badge-outline',false);
+    chips+=badge(esc(role), roleTone(role), false);
     if(b.expired) chips+=badge('已过期','badge-danger',false);
     if(b.draining&&String(role).toLowerCase()!=='draining') chips+=badge('排空中','badge-warning',false);
     if(b.degraded) chips+=badge('降级','badge-warning',false);
+    if(b.stale) chips+=badge('状态过期','badge-warning',false);
     if(Number(b.cooldown_until)>nowS) chips+=badge('冷却中','badge-warning',false);
+    var endpointParts=[];
+    if(b.account) endpointParts.push(b.account);
+    endpointParts.push(b.status||role);
+    var endpoint=endpointParts.join(' · ');
+    var side=b.expires_at?'<span class="mono">'+esc(remainTxt(b))+'</span>'
+      :'<span>'+(b.ok?(Math.round(Number(b.latency_ms)||0)+' ms'):'—')+'</span>';
     var head='<header class="card-head"><div class="card-id">'+
       '<div class="card-name"><h2>'+esc(b.name)+'</h2>'+chips+'</div>'+
-      '<div class="card-endpoint mono">'+esc(b.account||'—')+' · '+esc(b.status||role)+'</div>'+
+      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(endpoint||b.url||'—')+'</div>'+
       cardPeekHtml(b)+'</div>'+
-      '<div class="card-side"><span class="mono">'+esc(remainTxt(b))+'</span>'+
-      (b.url?'<span class="mono" title="'+esc(b.url)+'">'+esc(b.url)+'</span>':'')+
+      '<div class="card-side">'+side+
+      (b.url&&b.expires_at?'<span class="mono" title="'+esc(b.url)+'">'+esc(b.url)+'</span>':'')+
       cardToggle(b)+'</div></header>';
     var body='';
-    body+='<div class="card-meta">'+
-      '<span>账号 <b>'+esc(b.account||'—')+'</b></span>'+
-      '<span>角色 <b>'+esc(role)+'</b></span>'+
-      '<span>状态 <b>'+esc(b.status||'—')+'</b></span>'+
-      (b.drain_until>nowS?'<span>排空至 '+esc(fmtTime(b.drain_until))+'</span>':'')+
-      '</div>';
+    var meta=[];
+    if(b.provider) meta.push('<span>provider <b>'+esc(b.provider)+'</b></span>');
+    if(b.provider_kind) meta.push('<span>类型 <b>'+esc(b.provider_kind)+'</b></span>');
+    if(b.account) meta.push('<span>账号 <b>'+esc(b.account)+'</b></span>');
+    meta.push('<span>角色 <b>'+esc(role)+'</b></span>');
+    meta.push('<span>状态 <b>'+esc(b.status||'—')+'</b></span>');
+    if(b.region) meta.push('<span>区域 <b>'+esc(b.region)+'</b></span>');
+    if(b.size) meta.push('<span>规格 <b>'+esc(b.size)+'</b></span>');
+    if(b.instance_id) meta.push('<span>实例 <b class="mono">'+esc(b.instance_id)+'</b></span>');
+    if(Number(b.drain_until)>nowS) meta.push('<span>排空至 '+esc(fmtTime(b.drain_until))+'</span>');
+    if(b.expires_at) meta.push('<span>剩余 <b>'+esc(remainTxt(b))+'</b></span>');
+    body+='<div class="card-meta">'+meta.join('')+'</div>';
+    if(b.balance){
+      var bal=b.balance;
+      body+='<div class="card-meta"><span>余额 <b>'+esc(bal.amount===undefined?'—':Number(bal.amount).toFixed(2))+' '+esc(bal.currency||'')+'</b></span>'+
+        (Number(bal.runway_h)?'<span>续航 <b>约 '+esc(Math.round(Number(bal.runway_h)||0))+' h</b></span>':'')+'</div>';
+    }
+    var roots=(b.roots||[]).join(' · ');
+    if(roots){
+      body+='<div class="card-meta"><span title="'+esc(roots)+'">roots <b>'+esc(roots)+'</b></span>'+
+        '<span>会话上限 <b>'+esc(b.max_sessions||'—')+'</b></span></div>';
+    }
     if(b.proxy){
       var p=b.proxy;
       body+='<div class="card-meta">'+
@@ -1773,35 +1815,14 @@ body.modal-open .content{overflow:hidden}
         '<span>权重 <b>'+esc(p.weight)+'</b></span>'+
         (p.stale?badge('代理状态过期','badge-warning',false):'')+
         '</div>';
-    }else{
+    }else if(!b.provider){
       body+='<div class="card-meta"><span class="tl-muted">代理状态未上报</span></div>';
     }
     body+=dynMetersOrNotice(b);
     return cardShell(b,head,body);
   }
 
-  function serverCard(b){
-    var chips=badge(b.ok?'在线':'离线', b.ok?'badge-success':'badge-danger', true)+
-      badge('server','badge-outline',false);
-    if(b.stale) chips+=badge('状态过期','badge-warning',false);
-    var head='<header class="card-head"><div class="card-id">'+
-      '<div class="card-name"><h2>'+esc(b.name)+'</h2>'+chips+'</div>'+
-      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(b.url||'—')+'</div>'+
-      cardPeekHtml(b)+'</div>'+
-      '<div class="card-side"><span>'+(b.ok?(Math.round(Number(b.latency_ms)||0)+' ms'):'—')+'</span>'+
-      cardToggle(b)+'</div></header>';
-    var body='';
-    var roots=(b.roots||[]).join(' · ');
-    body+='<div class="card-meta">'+
-      '<span>kind <b>server</b></span>'+
-      '<span>会话上限 <b>'+esc(b.max_sessions||'—')+'</b></span>'+
-      '<span title="'+esc(roots)+'">roots <b>'+esc(roots||'—')+'</b></span>'+
-      '</div>';
-    body+=dynMetersOrNotice(b);
-    return cardShell(b,head,body);
-  }
-
-  // dynMetersOrNotice 是动态卡片（colab/server）的画像区：
+  // dynMetersOrNotice 是动态卡片的画像区：
   //   - 探活成功：正常仪表；
   //   - 探活失败但有历史成功画像：继续显示仪表，并标注数据年龄
   //    （"画像为 42s 前"），不让整卡只剩一行错误；
@@ -1809,7 +1830,7 @@ body.modal-open .content{overflow:hidden}
   //    只作为详情展示。
   function dynMetersOrNotice(b){
     var stale=!!b.profile_stale||Number(b.profile_age_s)>0;
-    var hasNumbers=!!(Number(b.max_jobs)||Number(b.max_sessions)||Number(b.mem_total_mb)||
+    var hasNumbers=!!(Number(b.max_jobs)||Number(b.max_sessions)||Number(b.mem_total_mb)||Number(b.mem_pct)||
       Number(b.load1)||Number(b.sessions)||Number(b.active));
     var out='';
     if(b.ok){
@@ -1828,8 +1849,7 @@ body.modal-open .content{overflow:hidden}
   }
 
   function card(b){
-    if(b.kind==='colab') return colabCard(b);
-    if(b.kind==='server') return serverCard(b);
+    if(b.kind) return dynCard(b);
     return legacyCard(b);
   }
   function legacyCard(b){
@@ -1951,11 +1971,16 @@ body.modal-open .content{overflow:hidden}
     var g=tp.gate||{}, gateText, floorText;
     if(g.state==='unknown'||(!g.known&&g.state!=='closed')){gateText='启用门状态未知'; floorText='当前 floor 暂无数据';}
     else if(g.state==='open'||g.include_leased_pools){gateText='S5 启用门已开启'; floorText='当前 floor '+esc(g.current_floor_count===undefined?'暂无数据':g.current_floor_count);}
-    else{gateText='S5 启用门已关闭'; floorText='当前 floor 仅计 Colab（'+esc(g.current_floor_count===undefined?'暂无数据':g.current_floor_count)+'）';}
+    else{gateText='S5 启用门已关闭'; floorText='当前 floor 仅计 '+esc(g.floor_pool||'默认池')+'（'+esc(g.current_floor_count===undefined?'暂无数据':g.current_floor_count)+'）';}
     threePoolGate.innerHTML='<span class="dot '+(g.state==='open'?'ok':'warn')+'"></span><div><strong>'+gateText+'</strong><p>'+esc(g.text||'启用门状态未知')+(g.basis?' · 依据：'+esc(g.basis):'')+' · '+floorText+'</p></div>';
     threePoolSources.innerHTML=(tp.sources||[]).map(function(s){var state=s.state==='observed'?'已观测':(s.state==='invalid'?'数据损坏':(s.state==='empty'?'未配置':'暂无数据'));return '<article class="three-pool-source"><h3>'+esc(s.name||s.key)+'</h3><div class="source-state">'+esc(state)+'</div><div class="source-count">'+(s.state==='observed'?esc(s.serviceable)+' 可服务':'—')+'</div><div class="source-meta">租约 '+esc(s.total||0)+' · 活跃/启动 '+esc(s.active_starting||0)+' · 排空 '+esc(s.draining||0)+(s.error?' · '+esc(s.error):'')+'</div></article>'}).join('');
     var by={};(tp.metrics||[]).forEach(function(m){by[m.source]=m});
     threePoolMetrics.innerHTML=(tp.sources||[]).map(function(s){var m=by[s.key]||{};return '<article class="three-pool-metric"><span>'+esc(s.name||s.key)+' · 24h</span><strong>'+esc(metricValue(m.effective_minutes,' 分'))+'</strong><small>有效运行 · 完成率 '+esc(metricValue(m.completion_rate,'%'))+' · 启动 p95 '+esc(metricValue(m.effective_start_p95,'s'))+'</small><small>中断损失 '+esc(metricValue(m.interruption_loss,' 分'))+' · RUL '+esc(metricValue(m.median_rul_s,'s'))+'</small></article>'}).join('');
+    if(threePoolResidents){
+      var residents=tp.residents||[];
+      threePoolResidents.innerHTML=residents.length?residents.map(function(s){var state=s.state==='observed'?'已观测':(s.state==='invalid'?'数据损坏':(s.state==='empty'?'未配置':'暂无数据'));return '<article class="three-pool-source"><h3>'+esc(s.name||s.key)+'</h3><div class="source-state">'+esc(state)+'</div><div class="source-count">'+(s.state==='observed'?esc(s.serviceable)+' 可服务':'—')+'</div><div class="source-meta">后端 '+esc(s.total||0)+(s.draining?' · 排空 '+esc(s.draining):'')+(s.updated?' · 更新 '+esc(leaseTime(s.updated)):'')+(s.error?' · '+esc(s.error):'')+'</div></article>'}).join('')
+        :'<article class="three-pool-source"><div class="source-meta">暂无常驻执行端接入（onboard 后自动出现于此）</div></article>';
+    }
     leaseRows=(tp.leases||[]);
     renderLeases();
     threePoolFloor.innerHTML=renderFloorSeg(tp.gate||{},tp.sentinel||{},tp.kaggle_budget||{});
@@ -1964,8 +1989,8 @@ body.modal-open .content{overflow:hidden}
     var contribs=(g.contribs||[]).map(function(c){return '<span class="floor-chip">'+esc(c.source)+' 计入 '+esc(c.counted)+' / 可服务 '+esc(c.serviceable)+(c.sentinel_count?' · 哨兵不计 '+esc(c.sentinel_count):'')+'</span>'}).join('')||'<span class="floor-chip">暂无 floor 贡献数据</span>';
     var switchText=g.configured===undefined?'开关状态未知':(g.configured?(g.include_leased_pools?'include_leased_pools=已配置·开':'include_leased_pools=已配置·关'):'include_leased_pools 未配置（默认关）');
     var srcText=sent.source==='current'?'哨兵标记：当前格式（leases 字典）':(sent.source==='legacy'?'哨兵标记：旧格式（lease_id）':(sent.source==='invalid'?'哨兵标记：文件损坏，无徽标':'哨兵标记：未读到，无徽标'));
-    var budgetText=budget.state==='observed'?(budget.accounts||[]).map(function(a){return esc(a.slug)+' '+esc(a.used)+'/'+esc(a.cap)+'（剩 '+esc(a.remaining)+'）'}).join(' · ')||'今日暂无预算消耗':(budget.state==='invalid'?'Kaggle 预算文件损坏':'Kaggle 预算未读到');
-    return '<div class="floor-seg"><strong>floor 段</strong><p>'+esc(switchText)+' · Colab floor '+esc(g.colab_only_serviceable===undefined?'暂无数据':g.colab_only_serviceable)+' · 跨池 '+esc(g.all_pools_serviceable===undefined?'暂无数据':g.all_pools_serviceable)+'</p><div class="floor-chips">'+contribs+'</div><p class="floor-meta">'+esc(srcText)+' · '+esc(budgetText)+'</p></div>';
+    var budgetText=budget.state==='observed'?(budget.accounts||[]).map(function(a){return esc(a.slug)+' '+esc(a.used)+'/'+esc(a.cap)+'（剩 '+esc(a.remaining)+'）'}).join(' · ')||'今日暂无预算消耗':(budget.state==='invalid'?'预算文件损坏':'预算未读到');
+    return '<div class="floor-seg"><strong>floor 段</strong><p>'+esc(switchText)+' · '+esc(g.floor_pool||'默认池')+' floor '+esc(g.colab_only_serviceable===undefined?'暂无数据':g.colab_only_serviceable)+' · 跨池 '+esc(g.all_pools_serviceable===undefined?'暂无数据':g.all_pools_serviceable)+'</p><div class="floor-chips">'+contribs+'</div><p class="floor-meta">'+esc(srcText)+' · '+esc(budgetText)+'</p></div>';
   }
 
   // 租约行按需渲染：只把当前页的行写进 DOM（默认 10 行/页），翻页时
@@ -1996,7 +2021,7 @@ body.modal-open .content{overflow:hidden}
   }
   RERENDER.leases=renderLeases;
   // ---------- 执行端卡片：可见窗口式按需渲染 ----------
-  // 卡片总量可能是几十张（每张一条 colab 租约）：首屏只渲染 CARD_BATCH 张，
+  // 卡片总量可能是几十张（每张一条动态租约）：首屏只渲染 CARD_BATCH 张，
   // 滚到底部哨兵（或手动点“加载更多”）时再补下一批；加上卡片默认折叠，
   // 单次刷新要拼的 HTML 与 DOM 节点都不是全量。
   var CARD_BATCH=6, gridLimit=CARD_BATCH, gridObs=null;
@@ -2055,8 +2080,8 @@ body.modal-open .content{overflow:hidden}
   function render(st){
     renderThreePool(st&&st.three_pool);
     var all=(st&&st.backends)||[];
-    // 离线隐藏只针对 backends.json 的传统卡片（kind 为空）：colab 租约卡
-    // 与 server 执行端卡即使探活失败也保留，租约/元数据本身仍有排障价值。
+    // 离线隐藏只针对 backends.json 的传统卡片（kind 为空）：动态卡
+    // 即使探活失败也保留，租约/元数据本身仍有排障价值。
     var shown=all.filter(function(b){return b.ok||!!b.kind});
     // bs 只含在线卡片：概览计数、容量汇总、标题状态都按在线口径。
     var bs=shown.filter(function(b){return b.ok});
@@ -2116,37 +2141,37 @@ body.modal-open .content{overflow:hidden}
       var cliN=Number(sc.local_cli)||0, cliMax=Number(sc.max_local_cli)||0;
       var adapterN=Number(sc.local_adapters)||0, adapterMax=Number(sc.max_local_adapters)||0;
       var schedTone=cliMax>0&&cliN>=cliMax?'warn':tone(cliMax?cliN/cliMax*100:0);
-      // Colab 是临时执行端：Sched 卡片展示池子汇总（在线台数、总负载、
-      // 最闲的一台），而不是只贴第一条租约。租约细节在各自的卡片上。
-      var colabTxt='', colabWarn=false;
+      // leased 池汇总：Sched 卡片展示池子在线台数、总负载与最闲的一台，
+      // 而不是只贴第一条租约。租约细节在各自的卡片上。
+      var poolTxt='', poolWarn=false;
       var pool=sc.colab_pool;
       if(pool&&Number(pool.total)>0){
-        colabTxt=' · colab 在线 '+esc(pool.online)+'/'+esc(pool.total);
-        colabTxt+=' 负载 '+(Number(pool.load1)||0).toFixed(2);
-        if(pool.idle_backend) colabTxt+=' · 最闲 '+esc(pool.idle_backend)+' '+(Number(pool.idle_load1)||0).toFixed(2);
-        if(Number(pool.draining)>0) colabTxt+=' · 排空 '+esc(pool.draining);
-        if(Number(pool.expired)>0) colabTxt+=' · 过期 '+esc(pool.expired);
-        if(Number(pool.draining)>0||Number(pool.expired)>0||Number(pool.online)<Number(pool.total)) colabWarn=true;
+        poolTxt=' · '+esc(pool.provider||'leased')+' 在线 '+esc(pool.online)+'/'+esc(pool.total);
+        poolTxt+=' 负载 '+(Number(pool.load1)||0).toFixed(2);
+        if(pool.idle_backend) poolTxt+=' · 最闲 '+esc(pool.idle_backend)+' '+(Number(pool.idle_load1)||0).toFixed(2);
+        if(Number(pool.draining)>0) poolTxt+=' · 排空 '+esc(pool.draining);
+        if(Number(pool.expired)>0) poolTxt+=' · 过期 '+esc(pool.expired);
+        if(Number(pool.draining)>0||Number(pool.expired)>0||Number(pool.online)<Number(pool.total)) poolWarn=true;
       }else{
-        // 未配置 colab 租约文件时保持旧展示：单条租约状态 + 排空/冷却标记。
+        // 未配置租约文件时保持旧展示：单条租约状态 + 排空/冷却标记。
         var cleases=(sc.colab&&sc.colab.leases)||[];
         if(cleases.length){
           var cl=cleases[0], nowS=Math.floor(Date.now()/1000);
           var remain=cl.expires_at?cl.expires_at-nowS:0;
-          colabTxt=' · colab '+esc(cl.status||'?')+(remain>0?(' '+Math.round(remain/60)+'m'):'');
-          if(remain<=0&&cl.expires_at) colabWarn=true;
+          poolTxt=' · leased '+esc(cl.status||'?')+(remain>0?(' '+Math.round(remain/60)+'m'):'');
+          if(remain<=0&&cl.expires_at) poolWarn=true;
           var ctl=sc.colab.control&&sc.colab.control[cl.backend];
-          if(ctl&&ctl.drain_until>nowS){colabTxt+=' drain';colabWarn=true}
+          if(ctl&&ctl.drain_until>nowS){poolTxt+=' drain';poolWarn=true}
           var hl=sc.colab.health&&sc.colab.health[cl.backend];
-          if(hl&&hl.cooldown_until>nowS){colabTxt+=' cool';colabWarn=true}
+          if(hl&&hl.cooldown_until>nowS){poolTxt+=' cool';poolWarn=true}
         }
       }
-      if(colabWarn) schedTone='warn';
+      if(poolWarn) schedTone='warn';
       var eq=(st&&st.exec_queue)||[];
       var eqTxt=eq.length?(' · 执行排队 '+eq.length):'';
       if(eq.length) schedTone='warn';
       setFact('Sched',cliN+' / '+cliMax,
-        '余量 '+Math.round(headroom)+'MB · adapter '+adapterN+'/'+adapterMax+' · '+(sc.mode||'')+colabTxt+eqTxt,
+        '余量 '+Math.round(headroom)+'MB · adapter '+adapterN+'/'+adapterMax+' · '+(sc.mode||'')+poolTxt+eqTxt,
         schedTone);
     }else{sf.hidden=true}
 
@@ -2828,14 +2853,40 @@ body.modal-open .content{overflow:hidden}
         '<button class="btn primary mini-btn" id="srcAdd" type="button">添加</button>'+
       '</div>';
   }
+  function logFillSelect(id, vals){
+    var el=document.getElementById(id);
+    if(!el) return '';
+    var keep=el.value||'';
+    el.innerHTML='<option value="">全部</option>'+(vals||[]).map(function(v){return '<option value="'+esc(v)+'">'+esc(v)+'</option>'}).join('');
+    if(keep&&(vals||[]).indexOf(keep)>=0) el.value=keep;
+    return el.value;
+  }
+  function logEntryLine(e){
+    var bits=[];
+    if(e.ts) bits.push(esc(fmtTime(e.ts)));
+    bits.push(esc(e.level||''));
+    if(e.provider) bits.push(esc(e.provider)+(e.inferred?' (inferred)':''));
+    if(e.backend) bits.push(esc(e.backend));
+    if(e.kind) bits.push(esc(e.kind));
+    if(e.event) bits.push(esc(e.event));
+    var out='<span class="mono tl-muted">'+bits.join(' · ')+'</span>';
+    if(e.session_id) out+=' <span class="mono">sid:'+esc(e.session_id)+'</span>';
+    out+=' '+esc(e.msg||'');
+    return out;
+  }
   async function loadLog(){
     var sel=$('#logSource'), view=$('#logView'), meta=$('#logMeta');
     if(!sel||!view) return;
     var src=sel.value;
     if(!src){view.textContent='（无可用日志源）';if(meta)meta.textContent='';return}
     var lines=$('#logLines')?$('#logLines').value:'200';
+    var qs='source='+encodeURIComponent(src)+'&lines='+lines;
+    [['logFProvider','provider'],['logFBackend','backend'],['logFEvent','event'],['logFLevel','level']].forEach(function(pair){
+      var el=document.getElementById(pair[0]);
+      if(el&&el.value) qs+='&'+pair[1]+'='+encodeURIComponent(el.value);
+    });
     try{
-      var r=await fetch('api/logs?source='+encodeURIComponent(src)+'&lines='+lines,{cache:'no-store'});
+      var r=await fetch('api/logs?'+qs,{cache:'no-store'});
       var j=await r.json();
       if(meta){
         var bits=[];
@@ -2847,7 +2898,23 @@ body.modal-open .content{overflow:hidden}
         if(j&&j.ok) bits.push((j.lines||[]).length+' 行');
         meta.textContent=bits.join(' · ');
       }
-      if(j&&j.ok){view.innerHTML=colorLog((j.lines||[]).join('\n'))||'（空文件）'}
+      if(j&&j.ok){
+        var f=j.facets||{};
+        logFillSelect('logFProvider',f.providers);
+        logFillSelect('logFBackend',f.backends);
+        logFillSelect('logFEvent',f.events);
+        logFillSelect('logFLevel',f.levels);
+        var evBox=document.getElementById('logEvents');
+        if(evBox){
+          var evs=j.events||[];
+          evBox.innerHTML=evs.length?('<div class="section-bar"><span>生命周期事件</span></div>'+evs.map(function(e){return '<div class="log-event"><div class="log-line">'+logEntryLine(e)+'</div></div>'}).join('')):'';
+        }
+        if(Array.isArray(j.entries)){
+          view.innerHTML=j.entries.length?j.entries.map(function(e){return '<div class="log-line">'+logEntryLine(e)+'</div>'}).join(''):'（过滤后无匹配日志）';
+        }else{
+          view.innerHTML=colorLog((j.lines||[]).join('\n'))||'（空文件）';
+        }
+      }
       else{view.textContent='加载失败：'+((j&&j.error)||'HTTP '+r.status)}
     }catch(e){view.textContent='请求失败：'+(e&&e.message?e.message:'网络错误')}
   }
@@ -2858,6 +2925,10 @@ body.modal-open .content{overflow:hidden}
   if($('#logReload')){
     $('#logReload').addEventListener('click',loadLogSources);
     $('#logSource').addEventListener('change',loadLog);
+    ['logFProvider','logFBackend','logFEvent','logFLevel'].forEach(function(id){
+      var el=document.getElementById(id);
+      if(el) el.addEventListener('change',loadLog);
+    });
     $('#logAuto').addEventListener('change',function(e){if(e.target.checked) loadLog(); logAuto(e.target.checked)});
   }
   document.addEventListener('click',async function(e){
@@ -2989,13 +3060,13 @@ body.modal-open .content{overflow:hidden}
         est_mb:scObj('scRemoteEst','est_mb')},
       affinity:{enabled:!!(document.getElementById('scAffEnabled')||{}).checked,ttl_hours:scInt('scAffTTL',0),
         max_entries:scInt('scAffMaxEntries',0),wait_s:scInt('scAffWait',0),strict:!!(document.getElementById('scAffStrict')||{}).checked},
-      colab:{enabled:!!(document.getElementById('scColabEnabled')||{}).checked,
-        require_lease:!!(document.getElementById('scColabRequireLease')||{}).checked,
-        drain_before_s:scInt('scColabDrain',0),min_remaining_s:scInt('scColabMinRemaining',0),
-        reserve_slots:scInt('scColabReserveSlots',0),max_load_per_cpu:scNum('scColabMaxLoad',0),
-        max_mem_used_pct:scNum('scColabMaxMem',0),failure_threshold:scInt('scColabFailThreshold',0),
-        failure_cooldown_s:scInt('scColabCoolS',0),rotation_lead_s:scInt('scColabRotationLead',0),
-        affinity_scope:scStr('scColabAffinityScope'),prefer_stable:!!(document.getElementById('scColabPreferStable')||{}).checked},
+      colab:{enabled:!!(document.getElementById('scLeasedEnabled')||{}).checked,
+        require_lease:!!(document.getElementById('scLeasedRequireLease')||{}).checked,
+        drain_before_s:scInt('scLeasedDrain',0),min_remaining_s:scInt('scLeasedMinRemaining',0),
+        reserve_slots:scInt('scLeasedReserveSlots',0),max_load_per_cpu:scNum('scLeasedMaxLoad',0),
+        max_mem_used_pct:scNum('scLeasedMaxMem',0),failure_threshold:scInt('scLeasedFailThreshold',0),
+        failure_cooldown_s:scInt('scLeasedCoolS',0),rotation_lead_s:scInt('scLeasedRotationLead',0),
+        affinity_scope:scStr('scLeasedAffinityScope'),prefer_stable:!!(document.getElementById('scLeasedPreferStable')||{}).checked},
       reap:{enabled:!!(document.getElementById('scReapEnabled')||{}).checked,dry_run:!!(document.getElementById('scReapDryRun')||{}).checked,
         min_age_s:scInt('scReapMinAge',0),keep_newest:scInt('scReapKeepNewest',0),scope:scStr('scReapScope'),
         sigkill:!!(document.getElementById('scReapSigkill')||{}).checked,max_kills:scInt('scReapMaxKills',0),
@@ -3022,7 +3093,7 @@ body.modal-open .content{overflow:hidden}
   function rtExecHint(n){
     if(n==='local') return '本机后端';
     if(n==='agent') return '常驻执行端';
-    if(n==='colab') return 'Colab 临时执行端';
+    if(n==='colab') return '临时执行端';
     return '后端';
   }
   function renderExecList(names, checkedSet){
@@ -3091,12 +3162,12 @@ body.modal-open .content{overflow:hidden}
       scSet('scRemoteMaxLoad',sr.max_load_per_cpu); scSet('scRemoteMemReserve',sr.mem_reserve_mb);
       scSet('scRemoteSafety',sr.safety); scSet('scRemoteQueueWait',sr.queue_wait_s);
       scSet('scRemoteEst',JSON.stringify(sr.est_mb||{},null,2));
-      scSet('scColabMaxLoad',sc.max_load_per_cpu); scChk('scColabEnabled',!!sc.enabled);
-      scChk('scColabRequireLease',!!sc.require_lease); scSet('scColabDrain',sc.drain_before_s);
-      scSet('scColabMinRemaining',sc.min_remaining_s); scSet('scColabReserveSlots',sc.reserve_slots);
-      scSet('scColabMaxMem',sc.max_mem_used_pct); scSet('scColabFailThreshold',sc.failure_threshold);
-      scSet('scColabCoolS',sc.failure_cooldown_s); scSet('scColabRotationLead',sc.rotation_lead_s);
-      scSet('scColabAffinityScope',sc.affinity_scope||'lease'); scChk('scColabPreferStable',!!sc.prefer_stable);
+      scSet('scLeasedMaxLoad',sc.max_load_per_cpu); scChk('scLeasedEnabled',!!sc.enabled);
+      scChk('scLeasedRequireLease',!!sc.require_lease); scSet('scLeasedDrain',sc.drain_before_s);
+      scSet('scLeasedMinRemaining',sc.min_remaining_s); scSet('scLeasedReserveSlots',sc.reserve_slots);
+      scSet('scLeasedMaxMem',sc.max_mem_used_pct); scSet('scLeasedFailThreshold',sc.failure_threshold);
+      scSet('scLeasedCoolS',sc.failure_cooldown_s); scSet('scLeasedRotationLead',sc.rotation_lead_s);
+      scSet('scLeasedAffinityScope',sc.affinity_scope||'lease'); scChk('scLeasedPreferStable',!!sc.prefer_stable);
       scSet('scLocalCgroup',sl.cgroup||''); scSet('scLocalMemReserve',sl.mem_reserve_mb);
       scSet('scLocalSafetyMB',sl.safety_mb); scSet('scLocalMaxCLI',sl.max_local_cli);
       scSet('scLocalMaxAdapters',sl.max_local_adapters); scSet('scLocalPressure',sl.pressure_full_limit);
@@ -3115,7 +3186,7 @@ body.modal-open .content{overflow:hidden}
       scSet('scReapRemoteQueuedTimeout',sp.remote_queued_timeout_s);
       scSet('scAgents',JSON.stringify(sd.agents||{},null,2));
       var rh=$('#scRemoteHint'); if(rh) rh.textContent='当前生效 '+((j.gates||[])[1]||{}).value+'：sched manager 的远端准入，preflight 不认这里。';
-      var ch=$('#scColabHint'); if(ch) ch.textContent='当前生效 '+((j.gates||[])[2]||{}).value+'：仅 Colab 的调度准入，与 backends.json 的负载门无关。';
+      var ch=$('#scLeasedHint'); if(ch) ch.textContent='当前生效 '+((j.gates||[])[2]||{}).value+'：仅临时执行端策略段的准入，与 backends.json 的负载门无关。';
       var tb=$('#stBackends');
       if(tb){
         tb.innerHTML=(j.backends||[]).map(function(b){
@@ -3159,7 +3230,7 @@ body.modal-open .content{overflow:hidden}
       try{ payload=schedPayload(); }
       catch(pe){ toast('调度 JSON 字段格式错误：'+(pe.message||pe),'danger'); return; }
       if(!(payload.remote.max_load_per_cpu>0)||!(payload.colab.max_load_per_cpu>0)){
-        toast('remote/colab max_load_per_cpu 必须 > 0','danger'); return;
+        toast('remote 与临时执行端 max_load_per_cpu 必须 > 0','danger'); return;
       }
       try{
         var sr2=await postDash('api/settings',{op:'save_sched',sched:payload,expected:SETTINGS_VERSIONS});
