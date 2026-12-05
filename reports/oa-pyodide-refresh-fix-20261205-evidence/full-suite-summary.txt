@@ -1,0 +1,13 @@
+full-suite dual summary (fresh relay, sequential foreground, separate OUT)
+candidate: e5826439aead3cb8ae5658b4f2abc59b978def29 rc=0 elapsed=713s tests=588 pass=587 fail=0 cancelled=0 skipped=1
+baseline main: b2fa2e01e58b343c0730ef83511caee46c979b65 rc=0 elapsed=700s tests=590 pass=589 fail=0 cancelled=0 skipped=1
+command (both, only OUT differs): OUT=<side-out> bash tests/run_oa_wave3_full_suite.sh
+candidate OUT: /work/oa-pyodide-refresh-OUT-cand-01a245ed-77e6-7407-aba0-a96ed26c3db2
+baseline OUT: /work/oa-pyodide-refresh-OUT-base-01a245ed-77e6-7407-aba0-a96ed26c3db2
+fail_cand: {}
+fail_base: {}
+symmetric_diff_fails: {}
+only_in_cand_names: P4b bootstrap HOME/CWD /home/pyodide + /tmp IDBFS mounts (fix's new test)
+only_in_base_names: C2b, C2c, C2d (MCP client tests added on main after candidate merge-base 8ad22f1)
+name_count_delta: cand 588 vs base 590 (= -3 base-added +1 cand-added)
+typecheck:app rc=0; tsc -p tsconfig.json rc=0

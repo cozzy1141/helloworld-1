@@ -1,0 +1,26 @@
+{
+  "session": "oa-pyodide-refresh-01a245ed",
+  "url": "http://127.0.0.1:8877/",
+  "build_entry": "wave3-app-ovCNnHUW.js",
+  "build_sha256": "f83be650fc1d4c1bbfab3ab0a24f93a50e7585fdecc2e9e8598c7b7071fbc926",
+  "indexURL": "/proxy/pyodide/v314.0.7/full/",
+  "write": {
+    "stdout": "HOME /home/pyodide CWD /home/pyodide\nWROTE\n",
+    "stderr": "",
+    "outcome": "done"
+  },
+  "reload": {
+    "real_agent_browser_reload": true,
+    "factory_after_reload": "function",
+    "prior_result_key_after_reload": null
+  },
+  "read": {
+    "stdout": "/home/pyodide/oa_pyodide_refresh_probe.txt = AFTER_RELOAD_42\noa_rel_probe.txt = AFTER_RELOAD_REL_42\n/tmp/oa_pyodide_refresh_probe.txt = AFTER_RELOAD_TMP_42\n",
+    "stderr": "",
+    "outcome": "done"
+  },
+  "criterion": "AFTER_RELOAD readback on /home/pyodide, relative (CWD=/home/pyodide) and /tmp after real reload",
+  "console_bytes": 0,
+  "errors_bytes": 0,
+  "screenshot": "after-reload.png"
+}
