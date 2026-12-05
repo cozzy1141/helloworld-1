@@ -982,6 +982,19 @@ body.modal-open .content{overflow:hidden}
   .card-toggle{min-height:44px;padding:8px 14px;font-size:13px}
   .grid-more{min-height:44px;font-size:13px}
   .pager-btns .btn{min-width:44px;min-height:44px}
+  /* F1(复验 PARTIAL)：日志页 #logSource 的选项文本(名称·大小·年龄)固有宽度
+     可达 393px，在 390px 视口溢出横向滚动。此前 d18049c 只给 .src-add
+     .input 收了 min-width:0，漏了 .log-tools 里的 label/select：flex 项的
+     自动最小尺寸按 min-content 算，label/select 不能收缩就会把容器撑出
+     视口。这里把收口补齐：label 与 select 都可收缩到容器内(select 文本
+     由浏览器截断、下拉展开不受影响)，高度仍由上方 .input{min-height:44px}
+     与 .chk 规则保证。放在本块( base .log-tools/.input 之后 )确保级联生效。 */
+  .log-tools{min-width:0;max-width:100%}
+  .log-tools label{min-width:0;max-width:100%}
+  .log-tools label:has(> .input){flex:1 1 120px}
+  #logs .log-tools label:has(> #logSource){flex:2 1 180px}
+  .log-tools .input{min-width:0;max-width:100%;flex:1 1 auto}
+  #logSource{min-width:0;max-width:100%;flex:1 1 auto}
 }
 /* 窄屏表格：一行一卡，列名来自 data-label。放在样式表末尾，确保盖掉
    前面 .tbl / .three-pool-table 的固定列宽与 nowrap。 */
