@@ -347,6 +347,183 @@ class AdminAggregateHttpTest(unittest.TestCase):
         conn.close()
         self.assertEqual(resp.status, 401)
 
+    def test_aggregate_discovered_kaggle_inherits_legacy_faces(self):
+        self.login()
+        now = int(time.time())
+        Path(self.pools_paths.kaggle_state_file).write_text(json.dumps({
+            "version": 1, "updated": now,
+            "leases": {"balsercamps/k1": {"id": "balsercamps/k1", "account": "balsercamps",
+                                          "backend": "kaggle-balsercamps", "status": "active",
+                                          "since_push": now - 600, "expires_at": now + 3600}},
+        }))
+        Path(self.pools_paths.kaggle_budget_file).write_text(json.dumps(
+            {"day": "20261206", "accounts": {"balsercamps": 3}}))
+        self.publish_fixtures(float(now))
+        code, agg = self.req("GET", "/api/pools")
+        self.assertEqual(code, 200, agg)
+        by_name = {p["provider"]: p for p in agg["providers"]}
+        kaggle_card = by_name["kaggle"]["leases"][0]
+        self.assertEqual(kaggle_card["controls"], {"stop": True, "takeover": True, "sentinel": True})
+        self.assertEqual(kaggle_card["budget"], {"day": "20261206", "used": 3, "limit": 10})
+        self.assertEqual(kaggle_card["register"]["since_push"], now - 600)
+        self.assertEqual(kaggle_card["register"]["timeout_s"], 5400)
+        self.assertEqual(by_name["kaggle"].get("legacy_key"), "kaggle")
+        prized_card = by_name["prized"]["leases"][0]
+        self.assertIsNone(prized_card["register"])
+        self.assertEqual(prized_card["readiness"],
+                         {"health_200": True, "real_session": True, "migration_gate": True})
+        self.assertEqual(prized_card["controls"], {"stop": False, "takeover": False, "sentinel": False})
+        acme_card = by_name["acme"]["leases"][0]
+        self.assertEqual(acme_card["controls"], {"stop": False, "takeover": False, "sentinel": False})
+
+
+class F1AggregateFallbackTest(unittest.TestCase):
+    """3556 F1 回归：discovered 条目缺 controls/budget/REGISTER 面时回退 legacy。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.now = int(time.time())
+        self.paths = ap.PoolPaths(
+            kaggle_state_file=str(self.base / "kaggle-lease-state.json"),
+            modelscope_state_file=str(self.base / "modelscope-lease-state.json"),
+            kaggle_budget_file=str(self.base / "kaggle-budget.json"),
+            modelscope_budget_file=str(self.base / "modelscope-budget.json"),
+            survival_state_file=str(self.base / "colab-lease.json"),
+            kaggle_accounts_file=str(self.base / "kaggle-accounts.json"),
+            modelscope_sites_file=str(self.base / "modelscope-accounts.json"),
+            sentinel_marker_file=str(self.base / "none-sentinel.json"),
+            provider_status_dir=str(self.base / "provider-status"),
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _agg_card(self, agg, provider):
+        entry = next(p for p in agg["providers"] if p["provider"] == provider)
+        return entry, entry["leases"][0]
+
+    def test_f1_kaggle_controller_discovered_inherits_legacy(self):
+        now = float(self.now)
+        Path(self.paths.kaggle_state_file).write_text(json.dumps({"version": 1, "leases": {"owner/k1": {
+            "id": "owner/k1", "backend": "kaggle-acct", "account": "acct", "status": "active",
+            "role": "active", "expires_at": self.now + 1800, "since_push": self.now - 600,
+            "probe_failures": 0, "queue_latency_s": 42, "site": "x"}}}))
+        Path(self.paths.kaggle_accounts_file).write_text(json.dumps(
+            {"accounts": [{"slug": "acct", "max_starts_per_day": 10}]}))
+        Path(self.paths.kaggle_budget_file).write_text(json.dumps(
+            {"day": "d", "accounts": {"acct": 3}}))
+
+        class _Store:
+            def __init__(self, now_ts):
+                self._now_ts = now_ts
+            def all(self):
+                return [{"id": "owner/k1", "backend": "kaggle-acct", "account": "acct",
+                         "status": "active", "role": "active",
+                         "expires_at": self._now_ts + 1800, "probe_failures": 0}]
+
+        class _Budget:
+            def remaining(self, slug, _now, limit=None):
+                return 7
+        ctrl = object.__new__(kl.KaggleLeaseController)
+        ctrl.store, ctrl.budget = _Store(self.now), _Budget()
+        ctrl.cfg = kl.KaggleLeaseConfig(state_dir=str(self.base))
+        ctrl._session_count = lambda rec: 1
+        ctrl._last_error = ""
+        ctrl._publish_provider_status(now)
+        legacy = {"kaggle": ap.snapshot_pool("kaggle", self.paths, now)}
+        agg = ap.aggregate_pool_snapshots(self.paths, legacy, now=now)
+        entry, card = self._agg_card(agg, "kaggle")
+        self.assertEqual(entry.get("legacy_key"), "kaggle")
+        self.assertEqual(card["controls"], {"stop": True, "takeover": True, "sentinel": True})
+        self.assertEqual(card["budget"], {"day": "d", "used": 3, "limit": 10})
+        self.assertEqual(card["register"]["since_push"], self.now - 600)
+        self.assertEqual(card["register"]["timeout_s"], 5400)
+        self.assertEqual(card["balance"], {"amount": 7.0, "currency": "starts", "runway_h": None})
+        self.assertEqual(card["queue_latency_s"], 42)
+        self.assertEqual(card["account"], "acct")
+
+    def test_f1_modelscope_discovered_inherits_legacy(self):
+        now = float(self.now)
+        Path(self.paths.modelscope_state_file).write_text(json.dumps({"version": 1, "leases": {"o/ms1": {
+            "id": "o/ms1", "backend": "ms-acct", "account": "macct", "status": "active",
+            "expires_at": self.now + 1800, "since_push": self.now - 300, "site": "cn"}}}))
+        Path(self.paths.modelscope_sites_file).write_text(json.dumps(
+            {"accounts": [{"slug": "macct", "max_deploys_per_day": 20}]}))
+        Path(self.paths.modelscope_budget_file).write_text(json.dumps(
+            {"day": "d", "accounts": {"macct": 2}}))
+        ps.publish_status("modelscope", kind="leased", status_dir=self.paths.provider_status_dir,
+                          now=now, backends=[{"name": "ms-acct", "state": "active", "health_ok": True,
+                                               "instance_id": "o/ms1",
+                                               "lease": {"role": "active", "expires_at": self.now + 1800},
+                                               "balance": {"amount": 18, "currency": "starts", "runway_h": None}}])
+        legacy = {"modelscope": ap.snapshot_pool("modelscope", self.paths, now)}
+        agg = ap.aggregate_pool_snapshots(self.paths, legacy, now=now)
+        entry, card = self._agg_card(agg, "modelscope")
+        self.assertEqual(entry.get("legacy_key"), "modelscope")
+        self.assertEqual(card["controls"], {"stop": True, "takeover": True, "sentinel": True})
+        self.assertEqual(card["budget"], {"day": "d", "used": 2, "limit": 20})
+        self.assertEqual(card["register"]["since_push"], self.now - 300)
+        self.assertEqual(card["register"]["timeout_s"], 1800)
+        self.assertEqual(card["site"], "cn")
+
+    def test_f1_survival_colab_alias_discovered_inherits_legacy(self):
+        now = float(self.now)
+        Path(self.paths.survival_state_file).write_text(json.dumps({"version": 1, "leases": {"lease1": {
+            "id": "lease1", "backend": "colab-b1", "account": "main", "status": "active",
+            "expires_at": self.now + 1800, "since_push": self.now - 120}}}))
+        ps.publish_status("colab", kind="leased", status_dir=self.paths.provider_status_dir, now=now,
+                          backends=[{"name": "colab-b1", "state": "active", "health_ok": True,
+                                     "instance_id": "lease1",
+                                     "lease": {"role": "active", "expires_at": self.now + 1800}}])
+        legacy = {"survival": ap.snapshot_pool("survival", self.paths, now)}
+        agg = ap.aggregate_pool_snapshots(self.paths, legacy, now=now)
+        entry, card = self._agg_card(agg, "colab")
+        self.assertEqual(entry.get("legacy_key"), "survival")
+        self.assertEqual(card["controls"], {"stop": True, "takeover": True, "sentinel": True})
+        self.assertEqual(card["register"]["since_push"], self.now - 120)
+        self.assertEqual(card["register"]["timeout_s"], 5400)
+
+    def test_f1_discovered_own_faces_win_over_legacy(self):
+        card = {"id": "L1", "backend": "b1", "kind": "leased",
+                "controls": {"stop": True, "takeover": False, "sentinel": False},
+                "budget": {"day": "x", "used": 1, "limit": 99},
+                "register": {"timeout_s": 5, "since_push": 111, "deadline": 222},
+                "balance": {"amount": 1, "currency": "USD", "runway_h": 2}}
+        legacy = {"id": "L1", "backend": "b1", "kind": "leased",
+                  "controls": {"stop": True, "takeover": True, "sentinel": True},
+                  "budget": {"day": "d", "used": 9, "limit": 10},
+                  "register": {"timeout_s": 5400, "since_push": 999, "deadline": 1000},
+                  "balance": {"amount": 9, "currency": "starts", "runway_h": None}}
+        merged = ap._apply_legacy_faces(card, legacy)
+        self.assertEqual(merged["controls"], card["controls"])
+        self.assertEqual(merged["budget"], card["budget"])
+        self.assertEqual(merged["register"], card["register"])
+        self.assertEqual(merged["balance"], card["balance"])
+        resident = dict(card, kind="resident", register=None)
+        self.assertIsNone(ap._apply_legacy_faces(resident, legacy)["register"])
+
+    def test_f1_unmatched_discovered_lease_not_inherited(self):
+        now = float(self.now)
+        ps.publish_status("kaggle", kind="leased", status_dir=self.paths.provider_status_dir, now=now,
+                          backends=[{"name": "b1", "state": "active", "instance_id": "L1"},
+                                    {"name": "b2", "state": "active", "instance_id": "L2"}])
+        legacy = {"kaggle": {"provider": "kaggle", "leases": [{
+            "id": "L1", "backend": "b1", "account": "acct",
+            "controls": {"stop": True, "takeover": True, "sentinel": True},
+            "budget": {"day": "d", "used": 3, "limit": 10},
+            "register": {"timeout_s": 5400, "since_push": self.now - 60, "deadline": self.now + 5340},
+        }]}}
+        agg = ap.aggregate_pool_snapshots(self.paths, legacy, now=now)
+        entry = next(p for p in agg["providers"] if p["provider"] == "kaggle")
+        by_id = {c["id"]: c for c in entry["leases"]}
+        self.assertEqual(by_id["L1"]["controls"], {"stop": True, "takeover": True, "sentinel": True})
+        self.assertEqual(by_id["L1"]["budget"], {"day": "d", "used": 3, "limit": 10})
+        self.assertEqual(by_id["L1"]["register"]["since_push"], self.now - 60)
+        self.assertEqual(by_id["L2"]["controls"], {"stop": False, "takeover": False, "sentinel": False})
+        self.assertEqual(by_id["L2"]["budget"]["limit"], 0)
+        self.assertEqual(by_id["L2"]["register"]["since_push"], 0)
+
 
 class UiGrepGateTest(unittest.TestCase):
     def test_admin_ui_no_provider_literals(self):

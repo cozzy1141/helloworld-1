@@ -42,3 +42,10 @@ BEFORE_FIX legacy budget/register: {'day': 'd', 'used': 3, 'limit': 10} {'timeou
 - A 只改 `harness/admin_pools.py:aggregate_pool_snapshots` 一处聚合逻辑：discovered 条目按 lease 匹配 legacy 卡，缺面时继承 legacy 的 controls/budget/REGISTER（及空缺的 legacy-only 展示字段）；discovered 自带非缺面值优先。
 - B 需同时改 kaggle/modelscope/colab 三控制器发布面并扩冻结契约（controls/budget 不在契约字段内），跨面且回归面大，与“优先最小面”相悖。
 - A 还能修复任何已部署的旧发布文档（无需等控制器升级），且新 provider（无 legacy 对应）不受影响。
+
+## seg2 修复（A 聚合层）+ 会话迁移注记
+
+- 注记：上一执行器（hostname 359b25a3661b）传输中断后会话迁移到新执行器（hostname 3ebc443334e1），旧克隆未推送修复丢失于旧盘；远端 seg0/seg1（e7be2a4）完整，已在新执行器于 `/work/colab-lab-plug-f1fix` 重克隆续修（独占目录含 plug-f1fix），修复代码按 seg1 已定 A 方案重落，结果与迁移前自测一致（见下）。
+- 改动：`harness/admin_pools.py` 新增 `_find_legacy_card`（id/instance_id/backend 匹配）+ `_apply_legacy_faces`；`aggregate_pool_snapshots` 在 discovered 与 legacy 同 canonical 时按同 lease 回退缺面，并置 `legacy_key`。匹配规则：controls 全假视为缺面、budget.limit=0 视为缺面、register.since_push=0 视为缺面才继承 legacy；discovered 任一 controls 为真 / budget.limit 非零 / register.since_push 非零则自带面优先；resident 不继承 register；多 lease 未匹配不误配，单 lease 对单 lease 时 sole 回退。
+- 新增回归：`tests/test_plug_admin_ui.py` +6 例（HTTP 聚合 kaggle 继承 F1、真 KaggleLeaseController 离线复现转绿、modelscope、survival→colab 别名、discovered 自带面优先、未匹配 lease 不继承）→ `test_plug_admin_ui.py` 18 passed（原 12）。
+- 3556 离线复现（修复后）：discovered controls={stop,takeover,sentinel 全 True}、budget={day:d,used:3,limit:10}、register.since_push=<now-600>，与 legacy 一致；discovered balance 7 starts 保留。

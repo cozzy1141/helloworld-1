@@ -574,6 +574,74 @@ def snapshot_pool(provider: str, paths: PoolPaths, now: float | None = None) -> 
     }
 
 
+def _find_legacy_card(card: dict[str, Any], legacy_cards: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """按 lease 身份在 legacy 卡中找对应卡：id / instance_id / backend 依次匹配。"""
+    pairs = (("id", "id"), ("instance_id", "id"), ("backend", "backend"), ("backend", "id"))
+    for disc_key, legacy_key in pairs:
+        disc_val = str(card.get(disc_key) or "")
+        if not disc_val:
+            continue
+        for legacy_card in legacy_cards:
+            if str(legacy_card.get(legacy_key) or "") == disc_val:
+                return legacy_card
+    return None
+
+
+def _apply_legacy_faces(card: dict[str, Any], legacy_card: dict[str, Any] | None) -> dict[str, Any]:
+    """discovered 卡缺面时回退 legacy 对应面（F1 修复，聚合层方案 A）。
+
+    控制器发布的状态文档不带 controls/budget/REGISTER 面，discovered 卡
+    这三面恒为只读默认（controls 全假 / budget.limit=0 / register
+    since_push=0）；此时按同 lease 的 legacy 卡继承这三面。discovered
+    自带面的值（任一 controls 为真、budget.limit 非零、register
+    since_push 非零）视为已自带，优先保留、不被 legacy 覆盖。
+    其余仅在 discovered 为空/零而 legacy 非空时补齐展示与诊断字段。
+    """
+    if legacy_card is None:
+        return card
+    merged = dict(card)
+    legacy_controls = legacy_card.get("controls")
+    disc_controls = card.get("controls")
+    if isinstance(legacy_controls, dict) and legacy_controls and (
+        not isinstance(disc_controls, dict)
+        or not any(disc_controls.get(k) for k in ("stop", "takeover", "sentinel"))
+    ):
+        controls = dict(disc_controls) if isinstance(disc_controls, dict) else {}
+        for key, value in legacy_controls.items():
+            controls[key] = bool(value)
+        merged["controls"] = controls
+    legacy_budget = legacy_card.get("budget")
+    disc_budget = card.get("budget")
+    if isinstance(legacy_budget, dict) and legacy_budget and (
+        not isinstance(disc_budget, dict) or not disc_budget.get("limit")
+    ):
+        merged["budget"] = dict(legacy_budget)
+    if merged.get("kind") != "resident":
+        legacy_register = legacy_card.get("register")
+        disc_register = card.get("register")
+        if isinstance(legacy_register, dict) and legacy_register.get("since_push") and (
+            not isinstance(disc_register, dict) or not disc_register.get("since_push")
+        ):
+            merged["register"] = dict(legacy_register)
+    if merged.get("balance") is None and isinstance(legacy_card.get("balance"), dict):
+        merged["balance"] = dict(legacy_card["balance"])
+    for key in ("site", "queue_latency_s", "probe_failures", "started",
+                "last_error", "lost_reason", "endpoint", "sentinel_since"):
+        if merged.get(key) in (None, "", 0) and legacy_card.get(key) not in (None, "", 0):
+            merged[key] = legacy_card[key]
+    if not merged.get("sentinel") and legacy_card.get("sentinel"):
+        merged["sentinel"] = True
+    if not merged.get("expires_at") and legacy_card.get("expires_at"):
+        merged["expires_at"] = legacy_card["expires_at"]
+        if merged.get("remaining_s") is None:
+            merged["remaining_s"] = legacy_card.get("remaining_s")
+    legacy_id = str(legacy_card.get("id") or "")
+    if legacy_id and legacy_id in (str(card.get("id") or ""), str(card.get("instance_id") or "")):
+        if legacy_card.get("account"):
+            merged["account"] = legacy_card["account"]
+    return merged
+
+
 def aggregate_pool_snapshots(
     paths: PoolPaths,
     legacy_snapshots: dict[str, Any],
@@ -586,6 +654,9 @@ def aggregate_pool_snapshots(
     provider 只出现一次；legacy 转换仅在有在场后端时入列，空池不制造列）。
     ``legacy``：旧三池快照原样保留一版（退役计划：全部 leased 控制器改为
     发布 provider-status 文档后，下一版删除 ``legacy`` 映射与按名路由）。
+    同一 canonical provider 既有 discovered 文档又有 legacy 快照时，
+    discovered 条目仍优先，但其卡片缺面（controls/budget/REGISTER）
+    按同 lease 回退 legacy 对应面（见 ``_apply_legacy_faces``）。
     """
     now_f = time.time() if now is None else float(now)
     providers_by_key: dict[str, dict[str, Any]] = {}
@@ -601,6 +672,25 @@ def aggregate_pool_snapshots(
     for legacy_key, snap in (legacy_snapshots or {}).items():
         canonical = canonical_provider(legacy_key)
         if canonical in providers_by_key:
+            entry = providers_by_key[canonical]
+            legacy_cards = (
+                [c for c in (snap.get("leases") or []) if isinstance(c, dict)]
+                if isinstance(snap, dict)
+                else []
+            )
+            disc_cards = entry.get("leases") or []
+            if legacy_cards and disc_cards:
+                merged_cards = []
+                for card in disc_cards:
+                    if not isinstance(card, dict):
+                        merged_cards.append(card)
+                        continue
+                    legacy_card = _find_legacy_card(card, legacy_cards)
+                    if legacy_card is None and len(disc_cards) == 1 and len(legacy_cards) == 1:
+                        legacy_card = legacy_cards[0]
+                    merged_cards.append(_apply_legacy_faces(card, legacy_card))
+                entry["leases"] = merged_cards
+            entry["legacy_key"] = legacy_key
             continue
         converted = pstatus.doc_from_legacy_snapshot(
             snap, provider_name=LEGACY_PROVIDER_ALIASES.get(legacy_key, legacy_key), now=now_f
