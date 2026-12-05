@@ -794,9 +794,36 @@ body.modal-open .content{overflow:hidden}
   .dialog-foot .btn{flex:1;min-height:40px}
   .toast{top:calc(8px + env(safe-area-inset-top))}
 }
-:root[data-device=mobile] .kill{width:36px;height:36px}
+/* 触屏尺寸和窄屏文字覆盖：表格继续使用已有横向滚动容器。 */
+@media (max-width:640px){
+  body{font-size:14px}
+  .icon-btn,.burger{width:44px;height:44px}
+  .dialog-head .icon-btn{width:44px;height:44px}
+  .more summary{min-height:44px}
+  .kill{width:44px;height:44px}
+  .btn,.btn.small{min-height:44px;padding:8px 14px;font-size:14px}
+  .btn.danger,.mini-btn{min-height:44px;padding:8px 12px;font-size:14px}
+  .filter-chip{min-height:44px;padding:8px 12px;font-size:14px}
+  .input{min-height:44px;padding:8px 10px;font-size:14px}
+  input[type=checkbox]{width:20px;height:20px}
+  .log-tools,.fail-toolbar{gap:8px}
+  .log-tools label,.fail-toolbar label,.sched-grid label{font-size:14px}
+  .src-row{align-items:flex-start;gap:8px;padding:10px 0}
+  .src-row .src-name{min-width:76px}
+  .src-row .src-path{flex:1;min-width:0;max-width:none;white-space:normal;overflow-wrap:anywhere}
+  .src-add .input{min-width:0;width:100%}
+  .src-add .btn{width:100%}
+  .tbl-wrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .tbl{font-size:14px}
+  .tbl th{font-size:14px;padding:10px 8px}
+  .tbl td{padding:10px 8px}
+  .tbl .cmd{font-size:14px;overflow-wrap:anywhere;white-space:normal}
+  .kv dd,.card-endpoint{white-space:normal;overflow-wrap:anywhere}
+  .sess-card-head .sid{font-size:14px;overflow-wrap:anywhere}
+  .place-target{min-height:44px;padding:10px 12px}
+  .menu button{min-height:44px;font-size:14px}
+}
 :root[data-device=mobile] .nav-link{min-height:44px}
-:root[data-device=mobile] .menu button{min-height:40px}
 
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important}
@@ -897,6 +924,15 @@ body.modal-open .content{overflow:hidden}
 .fail-toolbar label{color:var(--muted);font-size:12px;display:inline-flex;align-items:center;gap:6px}
 .filter-chip{padding:3px 10px;border:1px solid var(--control-border);border-radius:999px;font-size:11px;color:var(--muted);cursor:pointer}
 .filter-chip.is-active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+/* Keep the mobile touch sizing after page-specific admin rules. */
+@media (max-width:640px){
+  .notice .btn,.btn,.btn.small,.btn.danger,.mini-btn{min-height:44px;min-width:44px;padding:8px 12px;font-size:14px}
+  .input{min-height:44px;padding:8px 10px;font-size:14px}
+  .log-tools .chk,.sched-inline,.gate-row label,label:has(> input[type=checkbox]),label:has(> input[type=radio]){min-height:44px;align-items:center}
+  .kill{width:44px;height:44px}
+  .menu button{min-height:44px;font-size:14px}
+  .src-add .btn{width:100%}
+}
 </style>
 </head>
 <body>
