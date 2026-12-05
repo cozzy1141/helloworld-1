@@ -22,3 +22,12 @@ prep=3bd74dfc17d3bde65f3f6e5ff79d1abef400be17。
 
 后续门：独立复核两步 merge-tree、串行两次 --no-ff merge、pin/树差异核对、
 双侧全量 pytest 对称性、推 main、GHCR manifest、ACP 冒烟、regime 事件与终稿。
+
+## 段 1：merge-tree 独立复核
+
+公共合并基：fb149d8a193d82524cb031b013185a65538039f6。
+main × feat：`git merge-tree --write-tree --messages main feat`，rc=0，
+候选树=7548b42f652b38ac39712fcd388196ca2e69d336，冲突输出为空。
+候选 × fix：以候选树建立临时双父候选提交后运行同命令，rc=0，
+复合树=43b3aaddc2a8f4d594e41d88c27b337248ce576e，冲突输出为空。
+两棵树与预演给定值一致；未发现冲突，继续串行真实合入。
