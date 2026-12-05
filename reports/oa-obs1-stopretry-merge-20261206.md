@@ -84,3 +84,13 @@ dirs, detached worktrees, `node_modules` shared from the clone.
 Merge head (readback): `f2545f8a1c51a3be26bad91524c10e1d690c1bd4`
 
 OA-SR-MERGE-DONE
+
+## seg-final — main push readback
+- Report commit `810f0f182ee78cb925e2c27b732b7cf8b1576d19` pushed
+  (`f2545f8..810f0f1  main -> main`, rc=0) and read back via explicit-remote
+  `git ls-remote … refs/heads/main`.
+- This readback commit records that SHA; the resulting main head is stated in the
+  commit message and in the lane's final report line.
+- Merge-base with the pre-merge main: `4d254ec`; merged branch head: `7932ef8`.
+
+OA-SR-MERGE-DONE
