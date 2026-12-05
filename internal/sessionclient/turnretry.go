@@ -66,20 +66,52 @@ type TurnRetryConfig struct {
 	Attempts  int
 	BaseDelay time.Duration
 	MaxDelay  time.Duration
+	// EmptyBackoffFloor 是 empty 回合落在「Pi 自动重试退避窗口内」时的
+	// 最小等待（扩容 A，12-04/12-05 证据）：Pi 自己还在退避里重试同一个
+	// 上游请求时注入 continue，只会再撞一次同样的 empty。0 表示用
+	// DefaultEmptyBackoffFloor（35s，覆盖 Pi 的 30s 退避档）。
+	EmptyBackoffFloor time.Duration
 }
+
+// DefaultEmptyBackoffFloor 是 empty 回合在 Pi 退避窗口内的默认最小等待：
+// Pi 的内置 auto_retry 退避档位最高 30s，加 5s 余量确保「等过 Pi 这一档」。
+const DefaultEmptyBackoffFloor = 35 * time.Second
+
+// EmptyRetryLimit 是 empty 回合的重试上限（扩容 A：有界 ≤3 次）。
+// 与 cfg.Attempts 取小：显式配更小的预算时以配置为准。
+const EmptyRetryLimit = 3
+
+// migrateContinueBackoffWindow 是「刚发生迁移 continue 注入」的有效窗口：
+// 迁移接管后的头一个 empty 回合，Pi 往往还在原退避里，按退避期处理。
+const migrateContinueBackoffWindow = 5 * time.Minute
 
 // DefaultTurnRetryConfig 是默认预算：初始 120s（对齐 504 响应体的
 // retry_after=120），倍数 2，上限 480s，最多 3 次；确定性抖动下总等待
 // 672–1008 秒（期望 840 秒）。codeg 的 idle timeout 已调到 1800s，
 // 3 次退避 + 4 个 turn 各自的运行时间仍在窗内。
 func DefaultTurnRetryConfig() TurnRetryConfig {
-	return TurnRetryConfig{Attempts: 3, BaseDelay: 120 * time.Second, MaxDelay: 480 * time.Second}
+	return TurnRetryConfig{
+		Attempts:          3,
+		BaseDelay:         120 * time.Second,
+		MaxDelay:          480 * time.Second,
+		EmptyBackoffFloor: DefaultEmptyBackoffFloor,
+	}
+}
+
+// emptyBackoffFloor 返回生效的 empty 退避下限。
+func (c TurnRetryConfig) emptyBackoffFloor() time.Duration {
+	if c.EmptyBackoffFloor > 0 {
+		return c.EmptyBackoffFloor
+	}
+	return DefaultEmptyBackoffFloor
 }
 
 // TurnRetryConfigFromEnv 从 BRIDGE_TURN_RETRY_* 读预算（沿用 BRIDGE_* 风格）。
 // BRIDGE_TURN_RETRY_ATTEMPTS：最大重试次数，默认 3，0 关闭，上限 10。
 // BRIDGE_TURN_RETRY_BASE_DELAY：初始退避，默认 120s（"120s"/"2m" 或纯秒数）。
 // BRIDGE_TURN_RETRY_MAX_DELAY：单次退避上限，默认 480s（格式同上）。
+// BRIDGE_TURN_RETRY_EMPTY_FLOOR：empty 回合在 Pi 退避窗口内的最小等待，
+// 默认 35s（扩容 A）。
 // 非法值退回默认值，不致命。
 func TurnRetryConfigFromEnv(getenv func(string) (string, bool)) TurnRetryConfig {
 	cfg := DefaultTurnRetryConfig()
@@ -100,6 +132,14 @@ func TurnRetryConfigFromEnv(getenv func(string) (string, bool)) TurnRetryConfig 
 		if d, ok := parseRetryDelay(v); ok {
 			cfg.MaxDelay = d
 		}
+	}
+	if v, ok := getenv("BRIDGE_TURN_RETRY_EMPTY_FLOOR"); ok {
+		if d, ok := parseRetryDelay(v); ok {
+			cfg.EmptyBackoffFloor = d
+		}
+	}
+	if cfg.EmptyBackoffFloor <= 0 {
+		cfg.EmptyBackoffFloor = DefaultEmptyBackoffFloor
 	}
 	if cfg.Attempts < 0 {
 		cfg.Attempts = 0
@@ -660,6 +700,10 @@ type TurnRetrier struct {
 	retryCause               string // 本次重试的原因
 	timer                    *time.Timer
 	gen                      int // 代际：每次放弃/新 prompt +1，过期定时器靠它认出自己已失效
+	// migrateContinueAt 是最近一次迁移 continue 注入的时间（零值=从未注入）。
+	// 扩容 A：注入后的头一个 empty 回合按「Pi 还在退避」处理，continue 前
+	// 至少等 EmptyBackoffFloor，不要立刻再撞一次 empty。
+	migrateContinueAt time.Time
 	// unknown 是已接受命令中断后的未闭合 tool_call 清单（A §3.6）：
 	// 注入“继续”prompt 时首段即 unknown 通知。由 acp-remote 在首个
 	// prompt 到达时从 ledger 读入；为空时注入文案与原来完全一致。
@@ -795,6 +839,9 @@ func (t *TurnRetrier) ResumeInterruptedTurn(cause, lastPrompt string) bool {
 	t.retryCause = ""
 	t.errText.Reset()
 	t.resetTurnStateLocked()
+	// 扩容 A：记下迁移 continue 刚注入的时刻。注入后的头一个 empty
+	// 回合按「Pi 还在退避」处理，continue 前排到 ≥EmptyBackoffFloor。
+	t.migrateContinueAt = time.Now()
 	id := turnRetryIDPrefix + "migrate"
 	rawID := strconv.Quote(id)
 	t.pendingMethod[rawID] = "session/prompt"
@@ -846,6 +893,44 @@ func (t *TurnRetrier) resetTurnStateLocked() {
 	t.sawToolCall = false
 	t.sawText = false
 	t.sawAgentText = false
+}
+
+// turnInPiAutoRetryBackoffLocked 报告本回合是否落在 Pi 自动重试的退避窗口内
+// （扩容 A，12-05 证据）：
+//   - 本回合转录里出现 Pi 适配器的重试标记（"Retrying (attempt N/M, waiting Ns)"
+//     / "Retry finished, resuming."）：Pi 自己正等退避档重试同一个上游请求；
+//   - 或本回合落在上次迁移 continue 注入后的 migrateContinueBackoffWindow 内：
+//     刚接手的租约上 Pi 往往还在原退避里。
+//
+// 这两种情况下立刻注入 continue 只会再撞一次 empty，必须先等过 Pi 的退避档。
+// 调用方持有 t.mu。
+func (t *TurnRetrier) turnInPiAutoRetryBackoffLocked() bool {
+	if retryMarkerRe.MatchString(t.errText.String()) || retryMarkerRe.MatchString(t.evidence.String()) {
+		return true
+	}
+	if !t.migrateContinueAt.IsZero() && time.Since(t.migrateContinueAt) < migrateContinueBackoffWindow {
+		return true
+	}
+	return false
+}
+
+// applyEmptyBackoffFloor 把 empty 回合在 Pi 退避窗口内的等待抬到
+// cfg.EmptyBackoffFloor（默认 35s，覆盖 Pi 30s 退避档）。不在退避窗口内
+// 时原样返回（普通 empty 仍用确定性退避）。
+func applyEmptyBackoffFloor(cfg TurnRetryConfig, delay time.Duration, rule string, inPiBackoff bool) (time.Duration, string) {
+	if !inPiBackoff {
+		return delay, rule
+	}
+	if floor := cfg.emptyBackoffFloor(); delay < floor {
+		return floor, rule + "+pi-backoff-floor"
+	}
+	return delay, rule
+}
+
+// emptyBudgetExhaustedText 是 empty 回合重试预算用尽后的可见错误文本
+// （扩容 A：连续 empty 不得以 end_turn/empty 静默收尾）。
+func emptyBudgetExhaustedText(attempts int) string {
+	return fmt.Sprintf("会话中断 (error_code=empty_turn_exhausted): 连续 %d 次 empty 回合（Pi 自动重试退避窗口内已按 ≥35s 等待）仍无任何产出，已停止自动重试；请检查上游网关/模型状态后重发。", attempts)
 }
 
 // observeTurnStateLocked 按行累计 L4 判定需要的 turn 状态：供应商瞬断
@@ -1037,6 +1122,8 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 	// （Tier 1 收敛判定：否决优先）。
 	var dec turnRetryDecision
 	form := "rejected"
+	// emptyInPiBackoff：本回合 empty 是否落在 Pi 自动重试退避窗口内（扩容 A）。
+	emptyInPiBackoff := false
 	if stopReason == "end_turn" {
 		if isEndTurn504Text(t.errText.String()) {
 			dec = turnRetryDecision{retry: true, rule: "end_turn_text_504", cause: "HTTP 504"}
@@ -1053,8 +1140,14 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 		}
 	} else if stopReason == "empty" {
 		dec = turnRetryDecision{rule: "empty-with-output"}
-		if !t.sawAgentText && !t.sawToolCall {
+		if !t.sawText && !t.sawToolCall {
 			dec = turnRetryDecision{retry: true, rule: "empty-turn", cause: "empty turn"}
+			// 扩容 A：empty 回合的重试要感知 Pi 自动重试退避。
+			// 注意判定看 sawText（实质产出）而不是 sawAgentText（任何文本）：
+			// 12-05 证据里退避期 empty 回合唯一的「文本」就是适配器的
+			// "Retrying (attempt 1/3, waiting 30s)..." 状态提示，它不算产出；
+			// 用 sawAgentText 会把本回合误判成有产出、永不重试。
+			emptyInPiBackoff = t.turnInPiAutoRetryBackoffLocked()
 			// floor(size * 0.9) without multiplying the full int64 size.
 			threshold := t.contextSize/10*9 + t.contextSize%10*9/10
 			if t.sessionID != "" && t.usageSession == t.sessionID && t.contextUsed > threshold {
@@ -1068,7 +1161,8 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 	}
 	limit := t.cfg.Attempts
 	if stopReason == "empty" {
-		limit = min(limit, 2)
+		// 扩容 A：empty 回合有界重试 ≤3 次（配置更小时以配置为准）。
+		limit = min(limit, EmptyRetryLimit)
 	}
 	traceSuffix := ""
 	if t.traceID != "" {
@@ -1096,6 +1190,7 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 		t.held = append([]byte(nil), line...)
 		t.heldID = resp.id
 		delay, rule := computeRetryDelay(t.cfg, t.attempts, t.sessionID, combined, dec)
+		delay, rule = applyEmptyBackoffFloor(t.cfg, delay, rule, emptyInPiBackoff)
 		gen := t.gen
 		t.timer = time.AfterFunc(delay, func() { t.fireRetry(gen) })
 		t.logf("TURN-RETRY-SCHEDULED attempt=%d/%d delay=%s stopReason=%s cause=%s rule=%s form=%s session=%s%s",
@@ -1108,19 +1203,27 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 	}
 	if dec.retry && t.attempts >= limit {
 		// 预算用尽：原 rejected 放行（重试 turn 的放行要改回原 id）。
+		// 扩容 A：empty 回合预算用尽时不得以 empty 静默收尾——先发一条可见
+		// 错误文本，再把原响应放行。
+		var notice []byte
+		if stopReason == "empty" {
+			notice = AgentMessageChunk(t.sessionID, emptyBudgetExhaustedText(t.attempts))
+			t.logf("TURN-RETRY-VISIBLE-ERROR code=empty_turn_exhausted attempts=%d/%d session=%s%s",
+				t.attempts, limit, t.sessionID, traceSuffix)
+		}
 		if injected {
 			rewritten := rewriteResponseID(line, resp.id, t.promptID)
 			if rewritten == nil {
 				t.logf("TURN-RETRY-ID-REWRITE-MISS id=%s（原样放行）", resp.id)
-				return line
+				return append(notice, line...)
 			}
 			t.logf("TURN-RETRY-OUTCOME exhausted attempts=%d/%d session=%s rule=%s%s",
 				t.attempts, t.cfg.Attempts, t.sessionID, dec.rule, traceSuffix)
-			return rewritten
+			return append(notice, rewritten...)
 		}
 		t.logf("TURN-RETRY-OUTCOME exhausted attempts=%d/%d session=%s rule=%s%s",
 			t.attempts, t.cfg.Attempts, t.sessionID, dec.rule, traceSuffix)
-		return line
+		return append(notice, line...)
 	}
 	if injected {
 		// 重试 turn 的响应：成功或不可重试时，改回原 prompt id 再放行，

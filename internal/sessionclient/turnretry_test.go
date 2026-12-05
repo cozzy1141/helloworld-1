@@ -1354,13 +1354,21 @@ func TestTurnRetrierEmptyRetriesOnlyWithoutOutput(t *testing.T) {
 	}
 }
 
-func TestTurnRetrierEmptyStopsAfterTwoRetries(t *testing.T) {
-	h := newRetryHarness(t, 5)
+// TestTurnRetrierEmptyBoundedAtThreeThenVisibleError（扩容 A，12-05 证据）：
+// 退避期连续 empty。empty 重试有界 ≤3 次；三次重试都回来 empty 时不得
+// 静默放行（end_turn/empty），必须显形一条可见错误文本。
+func TestTurnRetrierEmptyBoundedAtThreeThenVisibleError(t *testing.T) {
+	h := newRetryHarness(t, 5) // cfg 5 → empty 上限被 EmptyRetryLimit=3 夹住
+	h.tr.cfg.EmptyBackoffFloor = 20 * time.Millisecond
 	h.tr.ObserveClientLine([]byte(promptReq))
 	response := []byte(emptyPromptResponse)
-	for attempt := 1; attempt <= 2; attempt++ {
+	for attempt := 1; attempt <= EmptyRetryLimit; attempt++ {
+		h.tr.ObserveServerLine(chunkTextLine(piRetryingMarker))
 		if got := h.tr.ObserveServerLine(response); got != nil {
-			t.Fatalf("attempt %d forwarded early: %s", attempt, got)
+			t.Fatalf("attempt %d 应扣住响应排期重试，却提前放行：%s", attempt, got)
+		}
+		if !h.hasLog("pi-backoff-floor") {
+			t.Fatalf("退避期 empty 应记 pi-backoff-floor，现有日志：%v", h.logs)
 		}
 		req, ok := parseClientRequest([]byte(h.waitInject(t)))
 		if !ok {
@@ -1368,10 +1376,93 @@ func TestTurnRetrierEmptyStopsAfterTwoRetries(t *testing.T) {
 		}
 		response = rewriteResponseID([]byte(emptyPromptResponse), "7", req.id)
 	}
+	if h.tr.Attempts() != EmptyRetryLimit {
+		t.Fatalf("empty 重试应被夹到 %d 次，got %d", EmptyRetryLimit, h.tr.Attempts())
+	}
+	// 第 %d 次重试也回来 empty：预算耗尽，必须显形。
+	h.tr.ObserveServerLine(chunkTextLine(piRetryingMarker))
 	got := h.tr.ObserveServerLine(response)
-	resp, ok := parseServerResponse(got)
-	if !ok || resp.id != "7" || resp.stopReason != "empty" || h.tr.Attempts() != 2 {
-		t.Fatalf("expected original prompt to complete after two retries, got %s", got)
+	notice, rest, ok := strings.Cut(string(got), "\n")
+	text, parsed := parseAgentMessageChunk([]byte(notice))
+	if !ok || !parsed || !strings.Contains(text, "empty_turn_exhausted") {
+		t.Fatalf("预算耗尽应先发可见错误文本，got %q", got)
+	}
+	if resp, ok := parseServerResponse([]byte(rest)); !ok || resp.id != "7" || resp.stopReason != "empty" {
+		t.Fatalf("可见错误后应把原响应（id 改回 7）放行，got %q", rest)
+	}
+	if !h.hasLog("TURN-RETRY-VISIBLE-ERROR code=empty_turn_exhausted") {
+		t.Fatalf("应记可见错误日志，现有日志：%v", h.logs)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// piRetryingMarker 是 pi-acp 适配器在 Pi auto_retry 退避期间发的那行提示。
+const piRetryingMarker = "Retrying (attempt 1/3, waiting 30s)..."
+
+// TestTurnRetrierEmptyWaitsPastPiBackoffThenRetrySucceeds（扩容 A，12-05 证据）：
+// 退避期 empty → continue 注入要等过 Pi 的 30s 退避档（≥EmptyBackoffFloor），
+// 等完之后的重试 turn 正常结束。
+func TestTurnRetrierEmptyWaitsPastPiBackoffThenRetrySucceeds(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	floor := 80 * time.Millisecond
+	h.tr.cfg.EmptyBackoffFloor = floor
+	h.tr.ObserveClientLine([]byte(promptReq))
+	// 本回合转录里有 Pi 自己的重试标记：它还在退避里。
+	h.tr.ObserveServerLine(chunkTextLine(piRetryingMarker))
+	start := time.Now()
+	if got := h.tr.ObserveServerLine([]byte(emptyPromptResponse)); got != nil {
+		t.Fatalf("退避期 empty 应扣住响应排期重试，got %s", got)
+	}
+	if !h.hasLog("pi-backoff-floor") {
+		t.Fatalf("应把等待抬到 pi-backoff-floor，现有日志：%v", h.logs)
+	}
+	select {
+	case line := <-h.ch:
+		t.Fatalf("退避未满就注入了：%s", line)
+	case <-time.After(floor / 2):
+	}
+	injected := h.waitInject(t)
+	if elapsed := time.Since(start); elapsed < floor {
+		t.Fatalf("continue 注入前应等满 ≥%s，实际 %s", floor, elapsed)
+	}
+	req, ok := parseClientRequest([]byte(injected))
+	if !ok {
+		t.Fatal("invalid retry prompt")
+	}
+	// 重试 turn 正常完成：视为这次重试救了 turn，id 改回原 prompt。
+	endTurn := rewriteResponseID([]byte("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"), "7", req.id)
+	resp, ok := parseServerResponse(h.tr.ObserveServerLine(endTurn))
+	if !ok || resp.id != "7" || resp.stopReason != "end_turn" {
+		t.Fatalf("重试 turn 应以原 prompt id 正常结束，got %+v", resp)
+	}
+	if !h.hasLog("TURN-RETRY-OUTCOME saved") {
+		t.Fatalf("应记 OUTCOME saved，现有日志：%v", h.logs)
+	}
+}
+
+// TestTurnRetrierEmptyRetryInBackoffDeducesDefaultFloor：默认配置下（无 env
+// 覆盖）退避期 floor 必须是 35s，覆盖 Pi 的 30s 退避档；非退避期不抬。
+func TestTurnRetrierEmptyBackoffFloorDefault(t *testing.T) {
+	cfg := DefaultTurnRetryConfig()
+	if cfg.emptyBackoffFloor() != 35*time.Second {
+		t.Fatalf("默认 empty 退避下限应为 35s，got %s", cfg.emptyBackoffFloor())
+	}
+	if EmptyRetryLimit != 3 {
+		t.Fatalf("empty 重试上限应为 3，got %d", EmptyRetryLimit)
+	}
+	if d, rule := applyEmptyBackoffFloor(cfg, 5*time.Second, "empty-turn", true); d != 35*time.Second || !strings.Contains(rule, "pi-backoff-floor") {
+		t.Fatalf("退避期 5s 应抬到 35s，got %s rule=%s", d, rule)
+	}
+	if d, rule := applyEmptyBackoffFloor(cfg, 96*time.Second, "empty-turn", true); d != 96*time.Second || rule != "empty-turn" {
+		t.Fatalf("已超过下限时不改写，got %s rule=%s", d, rule)
+	}
+	if d, rule := applyEmptyBackoffFloor(cfg, 5*time.Second, "empty-turn", false); d != 5*time.Second || rule != "empty-turn" {
+		t.Fatalf("非退避期不抬，got %s rule=%s", d, rule)
+	}
+	if got := TurnRetryConfigFromEnv(func(k string) (string, bool) {
+		return map[string]string{"BRIDGE_TURN_RETRY_EMPTY_FLOOR": "40s"}[k], true
+	}); got.EmptyBackoffFloor != 40*time.Second {
+		t.Fatalf("env 覆盖应生效，got %s", got.EmptyBackoffFloor)
 	}
 }
 
@@ -1394,6 +1485,8 @@ func TestTurnRetrierEmptyHighContextUsageVeto(t *testing.T) {
 			if !ok || !strings.Contains(text, "压缩上下文或新建会话") || !strings.Contains(notice, `"sessionId":"sess-1"`) || response != emptyPromptResponse || h.tr.Attempts() != 0 {
 				t.Fatalf("expected visible context veto before prompt response, got %s", got)
 			}
+			// 扩容 A：>90% 上下文不重试，且不得注入。
+			h.noInject(t, 100*time.Millisecond)
 		})
 	}
 }
