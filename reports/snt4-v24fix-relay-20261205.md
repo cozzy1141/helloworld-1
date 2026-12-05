@@ -41,3 +41,19 @@
 - 定向命令：`PYTHONPATH=harness python3 -m pytest tests/test_recalibrate.py -q`。
 - 定向结果：**8 passed in 0.11s**，rc=0。
 
+## 双侧全量对账
+
+- 两侧同命令：`PYTHONPATH=harness python3 -m pytest -q -rf --tb=line -p no:cacheprovider`。
+- 分支侧：`f685837236cb48a47bf86ed291a8469ca6da0e4f`，
+  **25 failed, 1182 passed**，共 1207 项。
+- 现 main 侧：`168c5a9ccf3224051d6981b0954d0c4151f4f26a`，
+  **25 failed, 1236 passed**，共 1261 项。
+- 失败节点集合：分支 25、main 25；分支独有 0，main 独有 0，
+  **失败集对称差=0**。
+- 共享失败为环境/宿主限制：缺少 `mcp_server_colab_exec` 的导入失败，
+  以及 optional dependency、配置路径和 runtime host 断言；未出现 SNT-4
+  独有失败。
+- 基线迁移：旧记录曾以 `a9447b9` 为 main；本回合 Gate0 实测现 main
+  已为 `168c5a9`（SNT-1 合入后），因此本报告以 `168c5a9` 双侧重跑
+  数字为准。
+
