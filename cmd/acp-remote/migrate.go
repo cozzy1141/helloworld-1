@@ -700,8 +700,24 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	noAlt := ""
 	// 源租约的会话已死，它占的那笔池内在途预留先交还（会话已不在它上面）。
 	r.inflight.releaseAll()
-	for leases := 0; leases < cfg.maxLeases; leases++ {
-		if time.Now().After(deadline) || r.ctx.Err() != nil {
+	// 账本：尝试次数与墙钟分开记（FI-FIX-20261206，见 migrationLedger）。
+	ledger := newMigrationLedger(start, cfg)
+	redrives := 0
+	for {
+		if !ledger.slotsLeft() {
+			// 名额用完 / 无可换租约：先把待处理 prompt 自动重驱一次（FI-2）。
+			if redrives < 1 && r.promptInFlight() && time.Until(deadline) >= cfg.loadBudget+cfg.takeoverDelay {
+				redrives++
+				ledger.resetRound()
+				tried = &migrationTried{source: migrationLeaseGeneration(source)}
+				r.logf("MIGRATE-REDRIVE trace=%s reason=exhausted prompt_in_flight sid=%s ledger=%s",
+					r.cfg.trace, r.currentSID(), ledger.text())
+				r.migrateEvent("redrive", srcName, "-", ledger.wall(), "exhausted: re-drive pending prompt once", false)
+				continue
+			}
+			break
+		}
+		if ledger.wallExhausted(time.Now()) || r.ctx.Err() != nil {
 			break
 		}
 		if !fullLoad && !r.migrationOn() {
@@ -710,7 +726,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		}
 		// 上一轮（或迁移前）的预留已随换租约作废：改选前先交还，避免重选时叠加。
 		r.inflight.releaseAll()
-		target, ok, why := r.migrationTargetWithReason(deadline, tried, cfg.recheck)
+		target, ok, why := r.migrationTargetLedger(deadline, tried, cfg.recheck, ledger)
 		if !ok {
 			noAlt = why
 			break
@@ -729,6 +745,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		if err != nil {
 			r.logf("MIGRATE-PREPARE-ERR trace=%s to=%s err=%v", r.cfg.trace, tgtName, err)
 			r.migrateEvent("prepare", curName, tgtName, time.Since(step), err.Error(), true)
+			ledger.bumpLease()
 			cur, curName = c, tgtName
 			continue
 		}
@@ -740,6 +757,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		if fullLoad && s == nil {
 			cleanupEnvFile(c, envPath)
 			r.logf("MIGRATE-LOAD-FAILED trace=%s to=%s err=stdin offset gap requires a session syncer", r.cfg.trace, tgtName)
+			ledger.bumpLease()
 			continue
 		}
 		if s != nil {
@@ -748,6 +766,7 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 				r.logf("MIGRATE-SESSION-PUSH-ERR trace=%s to=%s err=%v", r.cfg.trace, tgtName, perr)
 				r.migrateEvent("push-session", curName, tgtName, time.Since(step), perr.Error(), true)
 				cleanupEnvFile(c, envPath)
+				ledger.bumpLease()
 				cur, curName = c, tgtName
 				continue
 			}
@@ -769,14 +788,51 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		}
 		r.applyGitSnapshot(r.ctx, c, tgtName)
 
-		attemptCfg := cfg
-		attemptCfg.loadBudget = clampTimeout(cfg.loadBudget, deadline)
-		att, mres, mc := r.takeoverLease(c, argv, envPath, tgtName, in, resume, attemptCfg, fullLoad)
-		cleanupEnvFile(c, envPath)
-		// push-session 就已经降级（控制面没有会话文件）的话，整个迁移也是降级。
-		if degraded {
-			att.degraded = true
+		// 同一租约上的加载重试循环（FI-FIX-20261206 缺陷 1）：一次 session/load
+		// 的 i/o timeout 只是目标端瞬时卡顿，不直接等于「这条租约作废」。
+		// 退避重试 + 等该租约冷却解冻，都不消耗「最多 N 条租约」的名额。
+		var att takeoverResult
+		var mres sessionclient.Result
+		var mc *client.Client
+		for sameLease := 0; ; sameLease++ {
+			attemptCfg := cfg
+			attemptCfg.loadBudget = clampTimeout(cfg.loadBudget, deadline)
+			att, mres, mc = r.takeoverLease(c, argv, envPath, tgtName, in, resume, attemptCfg, fullLoad)
+			// takeoverLease 自己跑过降级（把目标端会话换成空会话）后就没有
+			// 可重试的原始会话了，只能换租约。
+			degradedTried := att.degraded
+			if degraded {
+				att.degraded = true
+			}
+			if att.ok || degradedTried {
+				break
+			}
+			if !loadFailureRetryable(att.err) || sameLease >= cfg.leaseRetries ||
+				!ledger.canRetry() || ledger.wallExhausted(time.Now()) {
+				break
+			}
+			wait, why := cfg.takeoverDelay, "backoff"
+			if left := r.migrationCooldownLeft(target, time.Now()); left > 0 {
+				wait, why = left, "cooldown"
+				if budget := time.Until(deadline) - minCooldownMargin - cfg.loadTimeout; budget < wait {
+					wait = budget
+				}
+				if wait <= 0 {
+					break
+				}
+				ledger.bumpCooldown(wait)
+			} else {
+				ledger.bumpRetry()
+			}
+			r.logf("MIGRATE-LEASE-RETRY trace=%s to=%s n=%d wait=%s why=%s err=%s",
+				r.cfg.trace, tgtName, sameLease+1, wait.Round(time.Millisecond), why, shortErr(att.err))
+			r.migrateEvent("lease-retry", curName, tgtName, time.Since(step),
+				fmt.Sprintf("%s retry %d: %s", why, sameLease+1, shortErr(att.err)), false)
+			if !sleepWithin(r.ctx, wait) {
+				break
+			}
 		}
+		cleanupEnvFile(c, envPath)
 
 		if att.ok {
 			// session/load 真的成功了：会话已在新租约上重建，这才是 resumed。
@@ -831,6 +887,21 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	r.surfaceFatal(code, curName, msg)
 	r.endTask(1, msg)
 	return last, cur, preflight.Target{}, &stepResult{action: stepFatal, code: 1, fatal: msg}
+}
+
+// sleepWithin 等待 d，可被 ctx 取消；返回 false 表示上下文已取消。
+func sleepWithin(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // forcePushWorkspace 把本地工作区对齐到新租约（迁移专用）。
