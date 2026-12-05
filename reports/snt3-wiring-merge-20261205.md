@@ -130,4 +130,74 @@ env PYTHONPATH=harness python3 -m pytest -q -p no:cacheprovider \
 
 **未激活声明**：本块未激活任何真实哨兵、未启动任何 kernel、未部署。
 
+## seg3 · rebase 重放修正 + merge-tree 复演
+
+**容器迁移重放说明（如实记录）**：seg1 的 rebase 产物与候选树为上一容器内本地对象，
+会话迁移（旧租约传输中断）后本地工作树被清空、远端仅存已推的 `merge/snt3-wiring-20261205`
+（`5728a56`，seg0–seg2 在位）。本轮**按同一解法重放** rebase（同一显式远端、同一
+`feat @231986bd` → `main @168c5a9c`，同样 2 处 import 冲突、同解法），故 SHA 与 seg1 表不同：
+
+| 旧（feat 原链） | seg1 首轮重放 | **本轮最终重放（以此为准）** | 提交 |
+|----|----|----|------|
+| `cbfe52d` | `202c6ea` | `cdc81d0` | docs: add snt3 wiring lane checkpoint |
+| `4906e8c` | `fc95194` | `6712146` | feat: wire sentinel policy into kaggle lease ticks |
+| `9ea8e4a` | `ffa9c38` | `33de938` | feat: wire record mode into modelscope lease events |
+| `73f01b5` | `91a5bfd` | `e670718` | checkpoint: report skeleton + push-chain proof |
+| `e6dbb8d` | `a04798b` | `94fc5d0` | feat: colab drain-exempt recognized by rotation plan |
+| `231986b` | `3ec8298` | `12c164d` | docs: finalize bilateral reconciliation report |
+| — | `440f9c8` | `7553f41` | **fix: V3 调和（seg2 落点）** |
+
+冲突项与解法、Kaggle 供给重叠核查结论**不变**（见 seg1）：`harness/kaggle_lease.py`、
+`harness/modelscope_lease.py` 各 1 处 import 块文本重叠冲突，双侧保留
+`import sentinel` / `import survival_log`；main 侧 7200s 超时折回与后继补位 `any→all`
+保持不变，feat 侧 `skip_drain` 守卫与哨兵接线保持不变。
+
+重放后同口径定向自证（rebase + V3 产物）：
+
+```
+env PYTHONPATH=harness python3 -m pytest -q --tb=short -p no:cacheprovider \
+  tests/test_sentinel.py tests/test_kaggle_lease.py tests/test_modelscope_lease.py \
+  tests/test_rotation.py tests/test_rotation_controller.py
+315 passed in 23.72s
+```
+
+### 3.1 merge-tree 复演（零冲突）
+
+```
+$ git merge-tree --write-tree main rebase/snt3-wiring
+d6c464cea772a56179e14b78ca4095cd76881f90
+rc=0        # 零冲突
+```
+
+**候选树哈希（写死供复核）**：`d6c464cea772a56179e14b78ca4095cd76881f90`。
+两次独立容器内执行（首轮容器 / 本轮容器）得到**同一树哈希**，且与实际
+`--no-ff` 合入提交的树逐位相等：
+
+```
+$ git merge --no-ff -m "scratch: candidate merge rehearsal" rebase/snt3-wiring
+cand_commit      = 5d97d0174002dc38784a98a4bc2921912c5047ed
+cand_tree        = d6c464cea772a56179e14b78ca4095cd76881f90   # == merge-tree 候选树
+first_parent     = 168c5a9ccf3224051d6981b0954d0c4151f4f26a   # 回滚点
+second_parent    = 7553f41168f0b0a59359f7370f0d7b032de8d691   # rebase 后 feat 头
+```
+
+候选树 `d6c464c` 与现 main 的**完整改动面**（仅接线相关 + 报告 + 测试）：
+
+```
+ harness/kaggle_lease.py         |  42 ++++++++++++-
+ harness/modelscope_lease.py     |  68 +++++++++++++++++++++
+ harness/rotation.py             |  52 +++++++++++++++-
+ harness/rotation_controller.py  |   3 +
+ harness/sentinel.py             |  41 +++++++++++--
+ reports/snt3-wiring-20261205.md | 127 ++++++++++++++++++++++++++++++++++++++++
+ tests/test_kaggle_lease.py      |  39 ++++++++++++
+ tests/test_modelscope_lease.py  |  76 ++++++++++++++++++
+ tests/test_rotation.py          |  84 ++++++++++++++++++++
+ 9 files changed, 526 insertions(+), 6 deletions(-)
+```
+
+供给/启用门相关实现文件（`harness/supply_policy.py`、`harness/sched.py`、
+`harness/admin_pools.py`、`harness/hazard.py`、`harness/recalibrate.py`）**改动为空**
+——即本合入未触碰 SNT-2/SNT-4 实现与 supply/floor 策略语义。
+
 SNT3-MERGE-PARTIAL
