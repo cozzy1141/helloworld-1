@@ -55,3 +55,33 @@ bridge 自身不发 turn_end/stopReason，只把失败当 JSON-RPC error 上抛�
    定向 + 双侧全量对账（失败集对称差 0）。
 
 （后续段落填充故障注入全过程、证据、测试结果与终稿 marker。）
+
+## seg1–seg2 · 修复落地（4 个代码块 + 2 个测试块，逐块 push）
+
+提交：`efbe53b` 账本+冷却探针 / `582cd8b` 选路等冷却 / `5e3b2bf` 同租约重试 /
+`60e7f82` 耗尽拆除+重驱+可恢复码 / `e0bd7e3`、`dba72b6` 单测。
+
+1. **账本（migrate.go: migrationLedger）**：`attempts`（占「最多 N 条租约」名额）、
+   `retries`（同租约瞬时重试）、`cooldownWaits/cooldownSpent`（冷却等待）、`roundUsed`
+   分开记；`wallExhausted()` 只看墙钟；`text()` 输出
+   `attempts=N(round=x/y) retries=r cooldown_waits=w cooldown=… wall=…`。
+   只有「该租约确实不可用」才 `bumpLease()`，瞬时失败只 `bumpRetry()`。
+2. **选路查冷却（migrationCooldownLeft / migrationTargetLedger）**：读
+   `r.mgr.Colab.Health[name].CooldownUntil`（`NoteRemoteFailure` 写入、可跨进程）；
+   冷却中的候选记 `cooldown: Xs left` 并**等到最早解冻**（`minCooldownMargin=5s`
+   余量，受 deadline 硬约束），不再「选中即烧名额」，也不会为冷却候选空等
+   （有健康候选时直接选健康的）。
+3. **同租约重试（migrateSessionRound 内层循环）**：`session/load` i/o timeout 等
+   瞬时失败先在同租约上退避重试（`BRIDGE_SESSION_MIGRATE_LEASE_RETRIES`，默认 3），
+   若该租约已被 sched 记冷却则等到解冻再试；`takeoverLease` 已跑过降级
+   （目标端会话已被换成空会话）时不原地重试，直接换租约——语义安全。
+4. **耗尽后拆除 + 重驱（teardownExhausted / MIGRATE-REDRIVE）**：耗尽时对**真正尝试过**
+   的目标租约 kill 同 sid 会话 + 适配器进程（源租约不动），交还在途预留并 flush；
+   若还有在途 prompt 且墙钟够，自动重驱**一次**（重置本轮名额、重建 tried）。
+5. **可恢复码（surfaceFatalRecoverable）**：error 帧带
+   `data:{error_code, recoverable, stop_reason}`；耗尽可恢复时
+   `stop_reason=migration_exhausted_recoverable`（永久失败不带 stop_reason、
+   `recoverable=false`）。文字文案保留原 error_code，旧 grep 不受影响。
+
+设计取舍：keep `takeoverAttempts=2`/`loadBudget=60s` 不变（L5「死亡确认+加载≤120s」
+判据不破），把「再来一次」上移为租约级重试，受 10m 墙钟与 `leaseRetries` 双重约束。
