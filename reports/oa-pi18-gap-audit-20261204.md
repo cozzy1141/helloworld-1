@@ -1,11 +1,26 @@
 # one-agent Pi 1.6–1.8 缺口审计报告 (2026-12-04)
 
-- 基线: **main @ fca91a7**（`fca91a717755eb48c870980c75a8048d8bc60c73`）
+- 基线: **main @ fca91a7**（`fca91a717755eb48c870980c75a8048d8bc60c73`，任务冻结口径）
+- 基线漂移: main 已前进到 `e47c6e3`；本轮复验 **`src`/`worker` 面仅差 `src/config/prompts.ts`**，结论同样成立（见 §0.3b）
 - 审计分支: `audit/oa-pi18-gap-20261204`（本报告唯一写入面）
-- 状态: 进行中（段 0 检查点已推送；正文分块推送）
-- 结论标记: **PENDING**
+- 状态: **已完成（终稿）** — 段 0 / 0b / 1 / 2 / 3 / 4+5 均已分块推送
+- 结论标记: **OA-PI18-AUDIT-DONE**
 
-> 接力说明：本报告接力自 conv 3141 的未收口骨架（骨架误记基线 `b81e67f`，本版按任务口径更正为 `fca91a7`，并以 ls-remote 实测复核）。
+> 接力说明：本报告接力自 conv 3141 的未收口骨架（骨架误记基线 `b81e67f`，本版按任务口径更正为 `fca91a7`，并以 ls-remote 实测复核）。第二接力轮因工作区被清理而全程重做门禁、重克隆、重验证（见 §0.3b）。
+
+### 结论速览（TL;DR）
+
+| 项 | 值 |
+|---|---|
+| 上游变更面 | Pi **1.6.0 / 1.6.1 / 1.7.0 / 1.8.0**（npm `latest=1.8.0`，2026-12-03） |
+| one-agent 锁版本 | `pi-agent-core` / `pi-ai` / `pi-codemode` **均 1.6.1**（无 `pi-coding-agent`） |
+| 真实缺口 | **P0 × 2**、**P1 × 3**、**P2 × 8** |
+| P0 主干 | MCP 协议层：字符串 id 匹配（P0-1）、2026-07-28 无状态修订缺失（P0-2） |
+| P1 主干 | 重试分类法停在 1.6.1（P1-1）、子代理用量未入账（P1-2）、1.6.1→1.8.0 升级漂移未评估（P1-3） |
+| 已对齐/领先 | 压缩与上下文重建、skill 渐进披露、MCP 网关安全面、全局搜索 |
+| 排除项 | 邀请 / 专家中心 / 技能市场 / 连接器目录 / 资料库（用户裁定非功能，grep 零命中） |
+| 不得排除 | **全局搜索**、**MCP 注册表**（真实功能，已入场评级） |
+| 收口标记 | **OA-PI18-AUDIT-DONE** |
 
 ---
 
@@ -461,8 +476,99 @@ src/compaction/entries.ts:255     export function getBranchEntries(...)   // 迭
 
 ## 4. 排除项
 
-(段 4 待填)
+### 4.1 用户已裁定「非功能」的入口（不纳入缺口）
+
+用户裁定：**邀请 / 专家中心 / 技能市场 / 连接器目录 / 资料库** 为非功能入口，审计中一律排除。
+
+**本轮实测排除证据**（`src` + `worker` 全树 grep，工作区重建后重跑）：
+
+```
+邀请      → hits=0
+专家中心  → hits=0
+技能市场  → hits=0
+连接器    → hits=0
+资料库    → hits=0
+```
+
+与仓库既有审计一致：`reports/oa-57a-relink-s1s2-20261202.md:118`「已删入口零命中：邀请 / 专家中心 / 技能 / 连接器 / 资料库在 `src/**` 各 0」；`:198` 的 R8 判定「邀请/专家中心/技能/连接器/资料库不存在；MCP 注册表/面板在场；全局搜索为真功能（⌘K）」。
+
+> **注（口径边界）**：`技能` 作为**技能市场入口**排除；但 `skills/` 的**加载器运行时能力**（`src/skills/loader.ts`）是真实能力，已在 §2.8 取证，**不在排除之列**。同理 `连接器` 作为目录入口排除，但 MCP 服务器接入能力（`src/mcp/*`、`worker/src/mcp.ts`）是真实功能，见 §2.1。
+
+### 4.2 用户已明示「是真实功能」的两项（**不得**计入排除）
+
+| 功能 | 状态 | 证据（本轮实测） |
+|---|---|---|
+| **全局搜索** | 真实本地检索，非占位 | `src/app/globalSearch.ts`（10,140 B）、`tests/global_search.test.ts`（15,268 B）、`reports/oa-globalsearch-real-20261201.md` |
+| **MCP 注册表** | 真实功能（Worker 网关 + 客户端注册表 + 面板 UI） | `src/app/mcp-registry.ts`（19,295 B）、`worker/src/mcp.ts`、`src/ui/McpToolsPanel.tsx`、`src/app/wave3-app.tsx:1463` |
+
+这两项在 §3 中**按真实功能参与缺口评级**（MCP 注册表直接对应 2 项 P0，见 P0-1/P0-2）。
+
+### 4.3 架构性不适用（不是缺口，是宿主形态不同）
+
+one-agent = 浏览器 SPA + Cloudflare Worker，**不是终端 CLI**（`package.json` 中无 `pi-coding-agent`，仅用 `pi-agent-core` / `pi-ai` / `pi-codemode`）。因此以下 `pi-coding-agent` 终端专属面不适用：OSC 7577 终端恢复、`--agent-dir`、`getShellConfig()` / `SHELL_COMMAND_ENV_VAR`、Windows 控制台与 keybinding、`/tree` `/model` `/login` `/export` HTML、`--session-dir` 旗标、安装遥测。逐条理由见 §2.10 与 §3.4。
 
 ## 5. 证据与来源 URL
 
-(段 4 待填)
+### 5.1 上游来源（本轮实时抓取，非记忆）
+
+| 内容 | URL | 本轮实测 |
+|---|---|---|
+| Pi Changelog 总页 | `https://pi.dev/changelog` | HTTP 200，149,299 B |
+| Pi 1.8.0 发布说明 | `https://pi.dev/changelog/releases/1.8.0` | HTTP 200，44,682 B |
+| Pi 1.7.0 发布说明 | `https://pi.dev/changelog/releases/1.7.0` | HTTP 200，33,727 B |
+| Pi 1.6.1 发布说明 | `https://pi.dev/changelog/releases/1.6.1` | HTTP 200，42,234 B |
+| Pi 1.6.0 发布说明 | `https://pi.dev/changelog/releases/1.6.0` | HTTP 200，47,209 B |
+| npm `@earendil-works/pi-coding-agent` | `https://registry.npmjs.org/@earendil-works/pi-coding-agent` | HTTP 200，`latest=1.8.0`，`1.8.0` 发布 2026-12-03 |
+| npm `@earendil-works/pi-agent-core` | `https://registry.npmjs.org/@earendil-works/pi-agent-core` | HTTP 200，`latest=1.8.0` |
+| npm `@earendil-works/pi-ai` | `https://registry.npmjs.org/@earendil-works/pi-ai` | HTTP 200，`latest=1.8.0` |
+| npm `@earendil-works/pi-codemode` | `https://registry.npmjs.org/@earendil-works/pi-codemode` | HTTP 200，`latest=1.8.0` |
+| GitHub Release 1.8.0 | `https://github.com/earendil-works/pi/releases/tag/v1.8.0` | changelog 页面引用 |
+| MCP 协议版本文档 | `https://docs.pi.dev/latest/mcp#protocol-versions` | changelog 引用（1.8-N1） |
+| `pi.appendUsage()` 文档 | `https://docs.pi.dev/latest/extensions#piappendusagerecord` | changelog 引用（1.8-N5） |
+| codemode 出图文档 | `https://docs.pi.dev/latest/codemode#generate-images` | changelog 引用（1.7-N2 / 1.8-N4） |
+| Terminal 会话恢复 | `https://docs.pi.dev/latest/terminal-setup#program-resume` | changelog 引用（1.7-N1，本仓库不适用） |
+
+### 5.2 one-agent 侧取证索引（file:line）
+
+均在本分支 `audit/oa-pi18-gap-20261204`，且已验与 `main @ fca91a7`（及当前 `main @ e47c6e3`）的 `src`/`worker` 面等价。
+
+| 能力域 | 证据 |
+|---|---|
+| 依赖锁版本 | `package.json:19-21`、`package-lock.json:15` |
+| MCP 客户端 | `src/mcp/client.ts:159`、`:215`、`:256-285`、`:288-303`、`:350`、`:420-431`；跨域/会话头 `:323`、`:371` |
+| MCP 网关 | `worker/src/mcp.ts:1-39`、`worker/src/allowlist.ts:1-20` |
+| MCP 注册表/面板 | `src/app/mcp-registry.ts`、`src/ui/McpToolsPanel.tsx`、`src/ui/McpServerConfig.tsx`、`src/app/wave3-app.tsx:1463` |
+| 会话管理 | `src/session/manager.ts:1-25`、`src/app/sessionStore.ts:1-12` |
+| 压缩/转录 | `src/compaction/entries.ts:255-267`、`:381-430`、`src/compaction/shouldCompact.ts:1-16`、`src/compaction/mask.ts:1-15` |
+| 用量计量 | `src/providers/metering.ts:1-18`、`src/contracts/usage.ts` |
+| 重试/失败分类 | `src/providers/fallback.ts:1-42`（import 行 `:22-24`） |
+| 工具路由/执行 | `src/agent/toolRouter.ts:1-20`、`:50-75`、`src/execution/backends.ts:152`、`:155-160`、`src/agent/toolLoop.ts:178-184`、`:347` |
+| Skill 加载 | `src/skills/loader.ts:1-20` |
+| 全局搜索 | `src/app/globalSearch.ts:1-25`、`tests/global_search.test.ts` |
+| agent 内核集成 | `src/agent/agent.ts:1-5`、`src/agent/turn.ts:1-16`、`src/agent/queues.ts:272-294` |
+| 子代理（bundle 谱系） | `DESIGN_SUBAGENT.md:8-12` |
+| 排除项零命中佐证 | §4.1 本轮 grep；`reports/oa-57a-relink-s1s2-20261202.md:118`、`:198` |
+
+### 5.3 可复现命令
+
+```bash
+# 凭据与连通性（rc=0 即过）
+mkdir -p ~/.config/git
+cp /work/credstage/.config/git/credentials ~/.config/git/credentials && chmod 600 ~/.config/git/credentials
+git config --global credential.helper store
+git ls-remote https://github.com/stickland1101/one-agent.git    # rc=0
+
+# 克隆（tree:0 + depth 1）后 sparse-checkout
+git clone --filter=tree:0 --depth 1 --branch audit/oa-pi18-gap-20261204 \
+  https://github.com/stickland1101/one-agent.git repo
+cd repo && git sparse-checkout init --cone \
+  && git sparse-checkout set src worker scripts reports skills prompts public eval tests original .
+
+# 基线漂移复验（本轮实测：main 已 fca91a7 → e47c6e3，审计面仍仅差 prompts.ts）
+git fetch --depth 1 origin main:refs/remotes/origin/main
+git diff --stat origin/main HEAD -- src worker schema.sql package.json
+
+# 关键缺口取证
+grep -n "DEFAULT_PROTOCOL\|nextId\|message.id === requestId" src/mcp/client.ts
+grep -rn "2026-07-28\|subscriptions/listen\|server/discover" src worker   # 0
+```
