@@ -163,4 +163,81 @@
 
 与源报告 §D1a/§D1b 记录的入口名、字节数、sha256 前缀**完全一致**（复现成功）；本 lane 仍**不部署**，线上同源判定留给合入后第 6 步。
 
-（seg2 检查点；终稿见下。）
+（seg2 检查点；以下为终稿。）
+
+## seg3 · 合入顺序、冲突处理与合入后第 6 步复验清单（终稿）
+
+### 3.1 预演结论（全部为实测）
+
+| 门 | 结果 |
+|---|---|
+| rebase 等价（源 5 提交 → `main 17d62c0` 之上） | 已在前序段完成并复核：源码/测试/证据面零漂移，仅多本预备报告 |
+| `merge-tree --write-tree main(17d62c0) × 候选(bf0881f)` | **rc=0，冲突 0**；结果树 `f828bccdd18db86df830c5ccca31b34ef25accab` **= 候选树本身** |
+| `merge-tree --write-tree main(17d62c0) × 源(793f297)` | **rc=0，冲突 0**；结果树 `ad575c7f838bb3b99c292783bd23e2018dd4d15a` **= 源树** |
+| 冲突标记扫描（结果树 `git grep '^<<<<<<<|^>>>>>>>'`） | 0 命中 |
+| 双侧 typecheck | main rc=0 / 候选 rc=0（各 0 诊断） |
+| 双侧全量 | main 625/624/0/1 vs 候选 630/629/0/1；失败集 ∅=∅；skip 同名同 1；`only_main=∅` |
+| 定向/专项（候选） | probe 17/17、backtest 13/13、oracle 67/67 |
+| 构建入口 | main `BuZOe9fO`(90521bed…) / 候选 `Dy9WXb_D`(e41d3c72…)，与源报告逐字一致 |
+
+**合入后 main 的树应为 `f828bccd…`**（即候选树）；若实际不符，立即停手回滚（§3.5）。
+
+### 3.2 合入顺序（建议，P1 先合）
+
+1. **P1 残项 r2 先合（零冲突）**
+   ```bash
+   git fetch https://github.com/stickland1101/one-agent.git main merge/oa-p1r-mergeprep-20261206
+   git switch -c merge-run main            # 不直接改 main 工作区
+   git merge --no-ff FETCH_HEAD -m "merge(oa-p1r): P1 残项 r2 (D2 subagent usage wiring; OA-P1-RESIDUAL-R2-PARTIAL)"
+   git rev-parse HEAD^{tree}                # 必须 == f828bccd…（候选树）
+   ```
+   - 若组织要求线性历史：对 8 个提交 `git rebase main` 后再合，**但 hash 全变**，§3.4 第 2–5 项必须整轮重跑后重新留证。
+   - 禁 `--squash`（会丢重放等价性与证据文件的提交边界，除非同步重跑 §3.4）。
+2. **`merge/oa-stopretry-mergeprep-20261206` 后合**：必先 `git rebase main`（其旧基 `274d9e0`，否则朴素三方必冲突于 `src/app/wave3-app.tsx`）。rebase 后与 P1 的改动 hunk **不相交**（`--merge-base=main` 双向预演 rc=0，结果树同为 `247f5b2c…`），仅两处**相邻插入点**（候选插在 424 后 / stopretry 插在 423 后；候选 817 / stopretry 814）需并存保留。
+3. **其余在飞分支**（`merge/oa-p1-mergeprep-20261205`、`merge/oa-p2-mergeprep-20261205`、`verify/oa-p1-postmerge-20261205`）与 P1 改动集**无文件交集**，顺序任意。
+4. 合入前若 `main` 已前进：以新 main 重跑 `git merge-tree --write-tree <new-main> bf0881f`；**本报告结论只对 `17d62c0` 有效**。
+
+### 3.3 冲突处理口径（若出现）
+
+| 冲突文件 | 事实 | 处置 |
+|---|---|---|
+| `src/app/wave3-app.tsx` | 唯一潜在冲突面（与 stopretry 分支）；P1 侧 7 个 hunk（`+41,6 / +128,7 / +164,4 / +223,23 / +329,2 / +467,1 / +861,15`），stopretry 侧多为独立插入点 | **禁整文件 ours/theirs、禁 `-X ours|theirs` 静默**；按 hunk 并存保留，保留 P1 的 `__piSubUsageSinkAttached` / `legacy-sub-` / `__piSubRuntime` 接线与 stopretry 的 retry/stop 逻辑 |
+| `src/providers/subagentUsage.ts`、`tests/providers_subagent_usage.test.ts` | 与现有在飞分支无交集 | 若被他人改动：以 P1 版本为基线，逐个 hunk 语义合并，保留双方新增用例 |
+| `public/assets/index-9ef2b59f40.js`、`reports/**` | 纯新增 | 不参与冲突；`public/assets` 下构建产物**不入库**（本预备提交只含报告与证据） |
+
+冲突解决后**必须**：`npm ci` → `typecheck:app` rc=0 → 全量套件（期望 630/629/0/1）→ `build:wave3` 入口仍为 `Dy9WXb_D`；任一项不符即回滚。
+
+### 3.4 合入后第 6 步复验清单（发布门；本 lane 未执行，禁部署）
+
+1. **远端回读**：`git ls-remote https://github.com/stickland1101/one-agent.git refs/heads/main` → 新头 = 合入提交；`git rev-parse <新头>^{tree}` = `f828bccd…`。
+2. **类型**：合入后的 main 工作树 `npm ci && npm run typecheck:app` → rc=0、0 诊断。
+3. **全量**：`OUT=<隔离目录> bash tests/run_oa_wave3_full_suite.sh` → 期望 **630 / 629 / 0 / 1**；失败集必须 ∅；skip 必须仍是同名 1 项（`A4 R-c … [BLOCKED-CODEKNIFE]`）；新增 5 例在列。
+4. **定向**：`node scripts/probe_pi_retry_taxonomy.mjs` = 17/17；`python3 tests/subagent_usage_rec_backtest.py` = 13/13；`python3 tests/session_entries_v49_backtest.py --js …/index-9ef2b59f40.js --baseline-js tests/fixtures/legacy-index/index-96f833cf00.js` = 67/67。
+5. **构建同源**：`npm run build:wave3` → 入口 **`wave3-app-Dy9WXb_D.js`**（1,052,842 B，sha256 `e41d3c72…`）逐字节一致；不一致先查 lock/Node 版本再谈部署。
+6. **线上与活体（D1b + D2b）**：部署后回读线上首页/入口 → 入口切为 `wave3-app-Dy9WXb_D.js`；bundle 计数 `__piSubUsageSinkAttached` / `legacy-sub-` / `__piSubRuntime` = **1 / 2 / 1**；再用真实子代理委派比对 `subagent:<id>:<seq>` 与父会话成本增量，回填源报告 D1b/D2b 的 BLOCKED。**需部署授权与 vault/用户 key 解锁，本 lane 明确不做。**
+
+### 3.5 回滚点
+
+| 点 | 值 |
+|---|---|
+| main（基线，未被本 lane 写入） | `17d62c0b5038733ca23ccd5762e3887ba01f2042`，树 `b3e5ff30427ea4c553c39f01a44f364d156e8dc7` |
+| 候选尖（预演对象） | `bf0881fb1b9c68cff43b07c1128f2314892cd8dd`，树 `f828bccd…` |
+| 源尖 | `793f2975ed47c963be0c5128f0c4df1e04866c28`，树 `ad575c7f…` |
+| 合入后回滚 | `git revert -m 1 <merge-commit>`（保历史）或 `git reset --hard 17d62c0b50…`（仅未部署时）；预演分支删除对 main 零影响 |
+
+### 3.6 结论
+
+| 项 | 判定 | 依据 |
+|---|---|---|
+| rebase 到当前 main | **DONE** | 零漂移等价（见 seg1） |
+| merge-tree 预演 | **DONE** | rc=0、0 冲突、结果树 = 候选树 `f828bccd…` |
+| 冲突面登记 | **DONE** | 仅 `wave3-app.tsx`（stopretry 旧基所致）+ 相邻插入点处理口径 |
+| 双侧 typecheck | **PASS** | 0/0 |
+| 双侧全量对账 | **PASS** | 625/624/0/1 vs 630/629/0/1；失败集 ∅、skip 同名同 1、`only_main=∅` |
+| 定向/专项 | **PASS** | 17/17、13/13、67/67 |
+| 合入顺序与第 6 步清单 | **DONE** | §3.2 / §3.4 |
+| D1b 线上同源、D2b 活体委派 | **携带 BLOCKED** | 需合入 + 部署 + vault/用户 key；本 lane 分支-only、不部署，不冒充 DONE |
+
+- 本 lane 只推 `merge/oa-p1r-mergeprep-20261206`；**未写 main**（`main` 仍 `17d62c0b50…`）、**未部署**、未本地打包任何 Docker 镜像（构建仅走本租约内 `npm run build:wave3`）。
+- 落点：后端 `colab-e`，hostname `02bdabdae80c`（迁移前 `359b25a3661b`）；控制面 `hcss-ecs-47d5`。
+- 终判：**OA-P1R-MERGEPREP-DONE**
