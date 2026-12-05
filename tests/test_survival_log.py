@@ -97,6 +97,26 @@ def test_concurrent_append_unique_seq(log_path):
     assert seqs == list(range(1, 201))
 
 
+def test_default_paths_are_provider_specific(tmp_path, monkeypatch):
+    monkeypatch.delenv(sl.ENV_LOG_PATH, raising=False)
+    monkeypatch.setattr(sl.Path, "home", staticmethod(lambda: tmp_path))
+    assert sl.default_log_path("kaggle") == tmp_path / ".local/state/colab-lab/kaggle-survival.jsonl"
+    assert sl.default_log_path("colab") == tmp_path / ".local/state/colab-lab/colab-survival.jsonl"
+    assert sl.default_log_path("modelscope") == tmp_path / ".local/state/colab-lab/modelscope-survival.jsonl"
+
+
+def test_record_defaults_follow_provider(tmp_path, monkeypatch):
+    monkeypatch.delenv(sl.ENV_LOG_PATH, raising=False)
+    monkeypatch.setattr(sl.Path, "home", staticmethod(lambda: tmp_path))
+    sl._LOGS.clear()
+    for provider in sl.PROVIDERS:
+        assert sl.record(provider, "acct", provider, sl.EVENT_ACTIVE, ts=T0)
+        path = sl.default_log_path(provider)
+        assert path.name == f"{provider}-survival.jsonl"
+        assert sl.SurvivalEventLog(path).events(provider)[0]["provider"] == provider
+    sl._LOGS.clear()
+
+
 def test_record_never_raises(log_path):
     assert sl.record("kaggle", "a", "L1", sl.EVENT_ACTIVE, path=log_path, ts=T0) is True
     # 父路径是普通文件 → mkdir/open 必然失败，record 必须吞掉异常返回 False
@@ -120,7 +140,16 @@ def _full_lease_log(log_path):
 def test_fold_full_record(log_path):
     log = _full_lease_log(log_path)
     rec = log.fold("L1", now=T0 + 6000)
+    canonical = {
+        "lease_id", "provider", "account", "generation", "t_allocate",
+        "t_kernel_start", "queue_s", "t_register", "setup_s", "state_timeline",
+        "starts_24h_at_alloc", "quota_tier", "last_alive_probe", "first_dead_probe",
+        "death_cause", "successor", "sessions",
+    }
+    assert canonical <= rec.keys()
     assert rec["provider"] == "kaggle" and rec["account"] == "acct" and rec["lease_id"] == "L1"
+    assert rec["generation"] is None and rec["quota_tier"] is None
+    assert rec["successor"] == {"lease_id": "L2", "gap_s": 45.0}
     assert rec["queue_s"] == 540.0 and rec["register_s"] == 600.0 and rec["t_register"] == T0 + 600
     assert rec["last_alive"] == T0 + 1200
     assert rec["death_interval"] == 4400.0 and rec["death_cause"] == "kernel_error"
@@ -171,13 +200,17 @@ def test_t104708_fixture_fold():
     log = sl.SurvivalEventLog(fixture)
     rec = log.fold("T104708", now=T0 + 40000)
     assert rec["provider"] == "kaggle" and rec["account"] == "kaggle-acct-a"
-    assert rec["queue_s"] == 540.0 and rec["register_s"] == 600.0
-    assert rec["t_register"] == T0 + 600 and rec["last_alive"] == T0 + 1800
+    assert rec["queue_s"] == 540.0 and rec["setup_s"] == 600.0
+    assert rec["register_s"] == rec["setup_s"] == 600.0
+    assert rec["t_register"] == T0 + 600 and rec["last_alive_probe"] == T0 + 1800
+    assert rec["first_dead_probe"] == T0 + 39900
     assert rec["death_cause"] == "drained" and rec["regime"] == "planned"
     assert rec["death_interval"] == 39300.0
     assert rec["successor_gap"] == 62.0
-    assert rec["busy_timeline"] == [[T0 + 600, T0 + 39900]]
-    assert rec["starts_24h"] == 2  # T104708 + T104709 两次起租都在 24h 窗口内
+    assert rec["successor"] == {"lease_id": "T104709", "gap_s": 62.0}
+    assert rec["state_timeline"] == [[T0 + 600, T0 + 39900]]
+    assert rec["busy_timeline"] == rec["state_timeline"]
+    assert rec["starts_24h_at_alloc"] == rec["starts_24h"] == 2  # T104708 + T104709
     all_recs = log.fold_all(now=T0 + 40000)
     assert set(all_recs) == {"T104708", "T104709"}
     assert all_recs["T104709"]["regime"] == "active"
