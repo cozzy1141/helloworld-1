@@ -503,6 +503,9 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
 .pager-btns{display:flex;align-items:center;gap:6px}
 .pager-btns .btn[disabled]{opacity:.4;cursor:default}
 .pager-btns .btn svg{width:14px;height:14px}
+.three-pool-table .pager{padding:8px 10px;margin:0}
+.three-pool-table .pager + table th{border-top:1px solid var(--line)}
+.qlist .pager{padding:0 0 8px}
 .card-body{padding:14px 20px 18px;min-width:0}
 .card-meta{display:flex;flex-wrap:wrap;gap:4px 14px;margin-bottom:14px;color:var(--muted);font-size:12px;line-height:1.5}
 .card-meta b{color:var(--text);font-weight:500}
@@ -1901,8 +1904,8 @@ body.modal-open .content{overflow:hidden}
     threePoolSources.innerHTML=(tp.sources||[]).map(function(s){var state=s.state==='observed'?'已观测':(s.state==='invalid'?'数据损坏':(s.state==='empty'?'未配置':'暂无数据'));return '<article class="three-pool-source"><h3>'+esc(s.name||s.key)+'</h3><div class="source-state">'+esc(state)+'</div><div class="source-count">'+(s.state==='observed'?esc(s.serviceable)+' 可服务':'—')+'</div><div class="source-meta">租约 '+esc(s.total||0)+' · 活跃/启动 '+esc(s.active_starting||0)+' · 排空 '+esc(s.draining||0)+(s.error?' · '+esc(s.error):'')+'</div></article>'}).join('');
     var by={};(tp.metrics||[]).forEach(function(m){by[m.source]=m});
     threePoolMetrics.innerHTML=(tp.sources||[]).map(function(s){var m=by[s.key]||{};return '<article class="three-pool-metric"><span>'+esc(s.name||s.key)+' · 24h</span><strong>'+esc(metricValue(m.effective_minutes,' 分'))+'</strong><small>有效运行 · 完成率 '+esc(metricValue(m.completion_rate,'%'))+' · 启动 p95 '+esc(metricValue(m.effective_start_p95,'s'))+'</small><small>中断损失 '+esc(metricValue(m.interruption_loss,' 分'))+' · RUL '+esc(metricValue(m.median_rul_s,'s'))+'</small></article>'}).join('');
-    var rows=(tp.leases||[]).map(function(l){return '<tr><td>'+esc(l.source||'—')+'</td><td>'+esc(l.account||'—')+'</td><td>'+esc(l.backend||'—')+'</td><td>'+esc(l.status||'暂无数据')+'</td><td>'+esc(leaseValidity(l))+'</td><td>'+esc(l.role||'—')+'</td><td>'+esc(leaseTime(l.expires_at))+'</td><td>'+esc(survivalValue(l.s_h_30m,l.s_h_30m_samples))+' / '+esc(survivalValue(l.s_h_2h,l.s_h_2h_samples))+'</td><td>'+esc(survivalValue(l.rul_s,l.rul_samples))+'</td><td>'+esc(l.busy===undefined?'暂无数据':(l.busy?'是':'否'))+'</td><td>'+(l.sentinel?'<span class="sentinel-badge">哨兵</span> '+esc(l.sentinel_mode||''):'—')+'</td><td>'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td><td>'+esc(leaseTime(l.updated))+'</td></tr>'}).join('');
-    threePoolLeases.innerHTML='<table><thead><tr><th>来源</th><th>账号</th><th>后端</th><th>状态</th><th>有效状态</th><th>角色</th><th>到期时间</th><th>S(H) 30m / 2h</th><th>RUL</th><th>busy</th><th>哨兵</th><th>draining / degraded</th><th>数据时间</th></tr></thead><tbody>'+(rows||'<tr><td colspan="13">暂无租约观测</td></tr>')+'</tbody></table>';
+    leaseRows=(tp.leases||[]);
+    renderLeases();
     threePoolFloor.innerHTML=renderFloorSeg(tp.gate||{},tp.sentinel||{},tp.kaggle_budget||{});
   }
   function renderFloorSeg(g,sent,budget){
@@ -1912,6 +1915,34 @@ body.modal-open .content{overflow:hidden}
     var budgetText=budget.state==='observed'?(budget.accounts||[]).map(function(a){return esc(a.slug)+' '+esc(a.used)+'/'+esc(a.cap)+'（剩 '+esc(a.remaining)+'）'}).join(' · ')||'今日暂无预算消耗':(budget.state==='invalid'?'Kaggle 预算文件损坏':'Kaggle 预算未读到');
     return '<div class="floor-seg"><strong>floor 段</strong><p>'+esc(switchText)+' · Colab floor '+esc(g.colab_only_serviceable===undefined?'暂无数据':g.colab_only_serviceable)+' · 跨池 '+esc(g.all_pools_serviceable===undefined?'暂无数据':g.all_pools_serviceable)+'</p><div class="floor-chips">'+contribs+'</div><p class="floor-meta">'+esc(srcText)+' · '+esc(budgetText)+'</p></div>';
   }
+  }
+
+  // 租约行按需渲染：只把当前页的行写进 DOM（默认 10 行/页），翻页时
+  // 重算切片。data-label 是移动端叠行布局用的列名。
+  var LEASE_PER=10, leaseRows=[];
+  function leaseRow(l){
+    return '<tr>'+
+      '<td data-label="来源">'+esc(l.source||'—')+'</td>'+
+      '<td data-label="账号">'+esc(l.account||'—')+'</td>'+
+      '<td data-label="后端">'+esc(l.backend||'—')+'</td>'+
+      '<td data-label="状态">'+esc(l.status||'暂无数据')+'</td>'+
+      '<td data-label="有效状态">'+esc(leaseValidity(l))+'</td>'+
+      '<td data-label="角色">'+esc(l.role||'—')+'</td>'+
+      '<td data-label="到期时间">'+esc(leaseTime(l.expires_at))+'</td>'+
+      '<td data-label="S(H) 30m / 2h">'+esc(metricValue(l.s_h_30m))+' / '+esc(metricValue(l.s_h_2h))+'</td>'+
+      '<td data-label="RUL">'+esc(metricValue(l.rul_s,'s'))+'</td>'+
+      '<td data-label="busy">'+esc(l.busy===undefined?'暂无数据':(l.busy?'是':'否'))+'</td>'+
+      '<td data-label="draining / degraded">'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td>'+
+      '<td data-label="数据时间">'+esc(leaseTime(l.updated))+'</td></tr>';
+  }
+  function renderLeases(){
+    var pg=pageSlice('leases',leaseRows,LEASE_PER);
+    var rows=pg.items.map(leaseRow).join('');
+    threePoolLeases.innerHTML=pagerHtml('leases',pg,'条租约')+
+      '<table><thead><tr><th>来源</th><th>账号</th><th>后端</th><th>状态</th><th>有效状态</th><th>角色</th><th>到期时间</th><th>S(H) 30m / 2h</th><th>RUL</th><th>busy</th><th>draining / degraded</th><th>数据时间</th></tr></thead><tbody>'+
+      (rows||'<tr><td colspan="12">暂无租约观测</td></tr>')+'</tbody></table>';
+  }
+  RERENDER.leases=renderLeases;
   // ---------- 执行端卡片：可见窗口式按需渲染 ----------
   // 卡片总量可能是几十张（每张一条 colab 租约）：首屏只渲染 CARD_BATCH 张，
   // 滚到底部哨兵（或手动点“加载更多”）时再补下一批；加上卡片默认折叠，
@@ -2188,29 +2219,40 @@ body.modal-open .content{overflow:hidden}
     var list=(st&&st.tasks)||[];
     var on=!!(st&&st.tasks_on);
     if(sub) sub.textContent=on?(list.length+' 条最近任务'):'未启用（bridge dash -tasks PATH）';
-    if(!on){
+    taskRows=list; taskOn=on;
+    renderTaskRows();
+  }
+  // 任务历史行同样按需渲染：接口一次回上百条，DOM 里只留当前页。
+  var TASK_PER=20, taskRows=[], taskOn=false;
+  function taskRow(t){
+    var code=(t.exit_code===0||t.exit_code)?t.exit_code:'—';
+    var dur=t.dur_ms?Math.round(t.dur_ms)+'ms':'—';
+    var rss=t.peak_rss_mb?t.peak_rss_mb+'MB':'—';
+    var target=esc(t.argv0||t.adapter||'—');
+    var bits=['<span class="badge badge-xs badge-outline">'+esc(t.kind||'task')+'</span>',
+      '<span class="src-name">'+esc(t.trace||'')+'</span>',
+      '<span class="tl-muted">'+esc(t.mode||'')+' · '+esc(t.backend||'')+' · '+target+'</span>',
+      '<span class="tl-muted">code '+esc(code)+' · '+dur+' · '+rss+'</span>'];
+    if(t.remote_pid) bits.push('<span class="tl-muted">pid '+esc(t.remote_pid)+'</span>');
+    if(t.error_code) bits.push('<span class="bad">'+esc(t.error_code)+'</span>');
+    else if(t.error) bits.push('<span class="bad">'+esc(String(t.error).slice(0,90))+'</span>');
+    return '<div class="src-row">'+bits.join(' ')+'</div>';
+  }
+  function renderTaskRows(){
+    var box=$('#taskList');
+    if(!box) return;
+    if(!taskOn){
       box.innerHTML='<div class="tl-muted">未配置任务历史文件；bridge exec / acp-remote 默认写入 tasks.jsonl。</div>';
       return;
     }
-    if(!list.length){
+    if(!taskRows.length){
       box.innerHTML='<div class="tl-muted">暂无任务记录</div>';
       return;
     }
-    box.innerHTML=list.map(function(t){
-      var code=(t.exit_code===0||t.exit_code)?t.exit_code:'—';
-      var dur=t.dur_ms?Math.round(t.dur_ms)+'ms':'—';
-      var rss=t.peak_rss_mb?t.peak_rss_mb+'MB':'—';
-      var target=esc(t.argv0||t.adapter||'—');
-      var bits=['<span class="badge badge-xs badge-outline">'+esc(t.kind||'task')+'</span>',
-        '<span class="src-name">'+esc(t.trace||'')+'</span>',
-        '<span class="tl-muted">'+esc(t.mode||'')+' · '+esc(t.backend||'')+' · '+target+'</span>',
-        '<span class="tl-muted">code '+esc(code)+' · '+dur+' · '+rss+'</span>'];
-      if(t.remote_pid) bits.push('<span class="tl-muted">pid '+esc(t.remote_pid)+'</span>');
-      if(t.error_code) bits.push('<span class="bad">'+esc(t.error_code)+'</span>');
-      else if(t.error) bits.push('<span class="bad">'+esc(String(t.error).slice(0,90))+'</span>');
-      return '<div class="src-row">'+bits.join(' ')+'</div>';
-    }).join('');
+    var pg=pageSlice('tasks',taskRows,TASK_PER);
+    box.innerHTML=pagerHtml('tasks',pg,'条任务')+pg.items.map(taskRow).join('');
   }
+  RERENDER.tasks=renderTaskRows;
 
   async function loadTasks(){
     try{
