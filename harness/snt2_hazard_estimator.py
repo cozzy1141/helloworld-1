@@ -391,25 +391,34 @@ def _provider_table(obs: Sequence[Obs], fit: dict[str, Any]) -> dict[str, Any]:
     causes = fit["causes"]
     H = [sum(math.exp(v) for v in row) for row in fit["log_h"]]
     deaths_by_cause = {c: 0 for c in CAUSES}
+    deaths_seg_cause = [[0 for _ in CAUSES] for _ in range(N_SEGMENTS)]
     exposure_min = [0.0] * N_SEGMENTS
     for o in obs:
         for s in range(N_SEGMENTS):
             exposure_min[s] += _seg_span(s, o.R)
         if o.event and o.cause in deaths_by_cause:
             deaths_by_cause[o.cause] += 1
+            mid = 0.5 * (o.L + o.R)
+            for s in range(N_SEGMENTS):
+                lo, hi = _segment_bounds(s)
+                if lo <= mid < hi or (s == N_SEGMENTS - 1 and mid >= lo):
+                    deaths_seg_cause[s][CAUSES.index(o.cause)] += 1
+                    break
     hazard_by_cause: dict[str, list[float]] = {}
     rel_error: dict[str, list[float | None]] = {}
     upper95: dict[str, list[float | None]] = {}
-    for c in CAUSES:
+    for ci, c in enumerate(CAUSES):
         if c in causes:
-            ci = fit["cause_idx"][c]
-            hazard_by_cause[c] = [math.exp(fit["log_h"][s][ci]) for s in range(N_SEGMENTS)]
+            fi = fit["cause_idx"][c]
+            hazard_by_cause[c] = [math.exp(fit["log_h"][s][fi]) for s in range(N_SEGMENTS)]
         else:
             hazard_by_cause[c] = [0.0] * N_SEGMENTS
-        d = deaths_by_cause[c]
-        rel_error[c] = [round(1.0 / math.sqrt(d), 6) if d > 0 else None for _ in range(N_SEGMENTS)]
+        rel_error[c] = [
+            round(1.0 / math.sqrt(deaths_seg_cause[s][ci]), 6) if deaths_seg_cause[s][ci] > 0 else None
+            for s in range(N_SEGMENTS)
+        ]
         upper95[c] = [
-            round(ZERO_DEATH_UPPER_BOUND / exposure_min[s], 9) if d == 0 and exposure_min[s] > 0 else None
+            round(ZERO_DEATH_UPPER_BOUND / exposure_min[s], 9) if deaths_seg_cause[s][ci] == 0 and exposure_min[s] > 0 else None
             for s in range(N_SEGMENTS)
         ]
     return {
@@ -417,6 +426,9 @@ def _provider_table(obs: Sequence[Obs], fit: dict[str, Any]) -> dict[str, Any]:
         "hazard_total": [round(h, 9) for h in H],
         "n_leases": len(obs),
         "deaths_by_cause": deaths_by_cause,
+        "deaths_by_segment_cause": [
+            {c: deaths_seg_cause[s][ci] for ci, c in enumerate(CAUSES)} for s in range(N_SEGMENTS)
+        ],
         "exposure_min_by_segment": [round(e, 3) for e in exposure_min],
         "rel_error_by_cause": rel_error,
         "zero_death_upper95_by_cause": upper95,
