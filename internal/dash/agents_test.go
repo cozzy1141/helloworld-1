@@ -90,6 +90,29 @@ func TestAgentsViewGET(t *testing.T) {
 	}
 }
 
+func TestAgentsViewShowsUnloadedAsStopped(t *testing.T) {
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "m.yaml")
+	status := filepath.Join(dir, "s.json")
+	if err := agents.SaveManifest(manifest, &agents.Manifest{Agents: []agents.ManifestAgent{{RegistryID: "codebuddy-remote"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := agents.SaveStatusFile(status, &agents.AgentStatusFile{Agents: []agents.AgentStatusRec{{RegistryID: "codebuddy-remote", Registration: agents.RegUnloaded}}}); err != nil {
+		t.Fatal(err)
+	}
+	rows := agents.BuildRows(&agents.Manifest{Agents: []agents.ManifestAgent{{RegistryID: "codebuddy-remote"}}}, &agents.AgentStatusFile{Agents: []agents.AgentStatusRec{{RegistryID: "codebuddy-remote", Registration: agents.RegUnloaded}}})
+	var found *agents.AgentRow
+	for i := range rows {
+		if rows[i].RegistryID == "codebuddy-remote" {
+			found = &rows[i]
+			break
+		}
+	}
+	if found == nil || found.Registration != agents.RegUnloaded {
+		t.Fatalf("unloaded agent row = %+v", rows)
+	}
+}
+
 func TestAgentsDisabled(t *testing.T) {
 	rt := loadRouter(t, `{"name":"local","local":true,"priority":0}`)
 	c := New(rt, Config{History: 5}) // 未启用 agents
