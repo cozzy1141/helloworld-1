@@ -1,6 +1,6 @@
 # Dash mobile merge report 20261205
 
-- Status: IN PROGRESS — rebase + bilateral tests done; merge/Actions pending below.
+- Status: DONE — rebased union landed on main; bilateral green; Actions success (below).
 - Remote (explicit): https://github.com/stickland1101/bridge.git
 - Base main: d57484f33434244461c4f96ff7173c4659b62698 (list-ux landed)
 - Incoming: feat/dash-mobile-20261205 @ cc15f5707c76437f6c5ff29fd8f9fff85533f7b8
@@ -91,3 +91,21 @@ Rebase replayed 8 feat commits onto d57484f. Stops and resolutions:
   differ only in tree provenance, which is exactly the reconciliation asked.
 - Sample tail (merge side): `ok github.com/stickland1101/bridge/test/a2a 39.066s`;
   main side: `ok .../test/a2a 36.798s`; no `^FAIL` lines in either log.
+
+## GitHub Actions + landing
+
+- Merged `merge/dash-mobile-20261205` into main with `--no-ff` and pushed:
+  main d57484f..fe0935a2962a93736d7fe211df2602426c92451c ("merge(dash-mobile):
+  land dash mobile adaptation (rebased, union) 20261205").
+- Actions (queried via api.github.com with the credential-store token;
+  token value not recorded here): workflow "Docker images", run
+  47537855480, head_branch=main, head_sha=fe0935a2962a93736d7fe211df2602426c92451c,
+  status=completed, conclusion=success.
+  https://github.com/stickland1101/bridge/actions/runs/47537855480
+- No local packaging and no control-plane build were used to produce the
+  landing; the image build is GitHub Actions'. This knife does not deploy
+  (deployment belongs to the harvest round).
+- This report-final chunk is committed directly on main after the Actions
+  conclusion above; its own push triggers a follow-up Actions run on the
+  docs-only commit, whose conclusion is reported in the closing marker.
+- Marker: DASH-MOBILE-MERGE-DONE
