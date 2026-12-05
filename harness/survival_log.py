@@ -40,19 +40,20 @@ ENV_LOG_PATH = "SURVIVAL_LOG_PATH"
 ENV_SESSIONS_PATH = "SURVIVAL_SESSIONS_PATH"
 DEFAULT_FILENAME = "survival-events.jsonl"
 DEFAULT_SESSIONS_FILENAME = "sessions.jsonl"
+_PROVIDER_FILENAMES = {
+    "kaggle": "kaggle-survival.jsonl",
+    "colab": "colab-survival.jsonl",
+    "modelscope": "modelscope-survival.jsonl",
+}
 
 
-def default_log_path() -> Path:
-    """默认事件日志路径：SURVIVAL_LOG_PATH 覆盖，否则 state_dir()/survival-events.jsonl。"""
+def default_log_path(provider: str | None = None) -> Path:
+    """返回 provider 专属默认路径；显式环境覆盖保留兼容性。"""
     raw = os.environ.get(ENV_LOG_PATH)
     if raw:
         return Path(raw).expanduser()
-    try:
-        import config
-
-        return config.state_dir() / DEFAULT_FILENAME
-    except Exception:  # noqa: BLE001 — config 不可用时退回 ~/.local/state
-        return Path.home() / ".local" / "state" / "colab-lab" / DEFAULT_FILENAME
+    filename = _PROVIDER_FILENAMES.get(provider or "", DEFAULT_FILENAME)
+    return Path.home() / ".local" / "state" / "colab-lab" / filename
 
 
 def default_sessions_path() -> Path:
@@ -404,9 +405,9 @@ _LOGS: dict[str, SurvivalEventLog] = {}
 _LOGS_LOCK = threading.Lock()
 
 
-def get_log(path: str | Path | None = None) -> SurvivalEventLog:
+def get_log(path: str | Path | None = None, provider: str | None = None) -> SurvivalEventLog:
     """按路径缓存 SurvivalEventLog（进程内单例）。"""
-    p = str(Path(path).expanduser()) if path else str(default_log_path())
+    p = str(Path(path).expanduser()) if path else str(default_log_path(provider))
     with _LOGS_LOCK:
         log = _LOGS.get(p)
         if log is None:
@@ -427,7 +428,7 @@ def record(
 ) -> bool:
     """三源钩子统一入口：写入一条生存事件。任何异常都只返回 False。"""
     try:
-        return get_log(path).append(provider, account, lease_id, event, data, ts=ts)
+        return get_log(path, provider).append(provider, account, lease_id, event, data, ts=ts)
     except Exception:  # noqa: BLE001 — 生存日志永不阻断租约主流程
         return False
 
