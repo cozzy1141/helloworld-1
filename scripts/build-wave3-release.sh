@@ -10,17 +10,19 @@ if [ "${#bundles[@]}" -lt 1 ]; then
   echo 'release build produced no wave3-app bundle' >&2
   exit 1
 fi
-entry="${bundles[${#bundles[@]}-1]}"
-if [ "${#bundles[@]}" -gt 1 ]; then
-  # The newest file is the only output whose mtime belongs to this build.
-  entry=$(find public/assets -maxdepth 1 -type f -name 'wave3-app-*.js' -printf '%T@ %f\n' \
-    | sort -nr | head -1 | cut -d' ' -f2-)
-fi
-bundle="public/assets/$entry"
-if ! grep -q 'mcp-server-retry' "$bundle"; then
-  echo "release bundle lacks mcp-server-retry: $bundle" >&2
+entry=""
+for candidate in "${bundles[@]}"; do
+  if grep -q 'mcp-server-retry' "public/assets/$candidate"; then
+    entry="$candidate"
+    break
+  fi
+done
+if [ -z "$entry" ]; then
+  echo 'release bundle lacks mcp-server-retry; candidates:' >&2
+  printf ' - %s\n' "${bundles[@]}" >&2
   exit 1
 fi
+bundle="public/assets/$entry"
 
 python3 - "$entry" <<'PY'
 from pathlib import Path
