@@ -137,8 +137,8 @@ test("server config UI exposes both protocol versions and renders the saved sele
   registry.addConfig({ name: "Versioned", url: "https://mcp.example.test/mcp", protocol: "2026-07-28" });
   const html = renderToStaticMarkup(createElement(McpServerConfig, { registry }));
   assert.ok(html.includes('data-testid="mcp-config-protocol"'));
-  assert.ok(html.includes('<option value="2025-06-18">2025-06-18</option>'));
-  assert.ok(html.includes('<option value="2026-07-28">2026-07-28</option>'));
+  assert.match(html, /<option value="2025-06-18"[^>]*>2025-06-18<\/option>/);
+  assert.match(html, /<option value="2026-07-28"[^>]*>2026-07-28<\/option>/);
   assert.ok(html.includes("MCP 协议：2026-07-28"));
 });
 
