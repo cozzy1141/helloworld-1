@@ -241,13 +241,15 @@ export async function runCommandToBuffer(
   if (result.stdout) buffer.append("stdout", result.stdout);
   if (result.stderr) buffer.append("stderr", result.stderr);
   if (result.truncated.stdout || result.truncated.stderr) {
-    buffer.pushLine("system", "（输出已截断，保留尾部）");
+    const reason = result.truncated.reason === "backend" ? "运行时安全上限" :
+      result.truncated.reason === "quota" ? "存储配额" : "输出上限";
+    buffer.pushLine("system", `（输出已截断，原因：${reason}，保留尾部）`);
   }
-  // 超时/取消必须可见：否则终端只会看到一个没有输出的 exit null。
+  // 超时/取消必须可见，并保留可对账的退出码。
   if (result.timedOut) {
-    buffer.pushLine("stderr", `超时：执行超过 ${options.timeoutMs ?? "后端默认"} ms，已终止运行时（部分输出保留）`);
+    buffer.pushLine("stderr", `超时：执行超过 ${options.timeoutMs ?? "后端默认"} ms，已终止运行时（退出码 124，部分输出保留）`);
   } else if (result.cancelled) {
-    buffer.pushLine("stderr", "已取消：执行被中止，运行时已终止");
+    buffer.pushLine("stderr", "已取消：执行被中止，运行时已终止（退出码 130）");
   }
   buffer.pushLine("system", `exit ${result.exitCode ?? "null"} · ${result.durationMs}ms`);
 }

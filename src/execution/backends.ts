@@ -30,6 +30,9 @@ const NO_TRUNCATION: Readonly<TruncationInfo> = Object.freeze({
   stderrDroppedBytes: 0,
 });
 
+const TIMEOUT_EXIT_CODE = 124;
+const CANCEL_EXIT_CODE = 130;
+
 export interface TailSlice {
   text: string;
   droppedBytes: number;
@@ -130,12 +133,17 @@ function resultFrom(
   let stderr = outcome.stderr;
   let timedOut = false;
   let cancelled = false;
+  let terminationReason: RunResult["terminationReason"];
   switch (outcome.status) {
     case "timeout":
       timedOut = true;
+      terminationReason = "timeout";
+      exitCode = TIMEOUT_EXIT_CODE;
       break;
     case "cancel":
       cancelled = true;
+      terminationReason = "cancelled";
+      exitCode = CANCEL_EXIT_CODE;
       break;
     case "error": {
       exitCode = 1;
@@ -149,7 +157,7 @@ function resultFrom(
   const stdout = keepTailUtf8(outcome.stdout, opts?.maxOutputBytes);
   const err = keepTailUtf8(stderr, opts?.maxOutputBytes);
   return {
-    exitCode: timedOut || cancelled ? null : exitCode,
+    exitCode,
     stdout: stdout.text,
     stderr: err.text,
     truncated: {
@@ -157,9 +165,11 @@ function resultFrom(
       stderr: err.droppedBytes > 0,
       stdoutDroppedBytes: stdout.droppedBytes,
       stderrDroppedBytes: err.droppedBytes,
+      ...((stdout.droppedBytes > 0 || err.droppedBytes > 0) ? { reason: "cap" as const } : {}),
     },
     timedOut,
     cancelled,
+    ...(terminationReason ? { terminationReason } : {}),
     durationMs: Math.max(0, Date.now() - startedAt),
   };
 }
