@@ -191,17 +191,91 @@ def test_parse_kernel_status():
     assert kl.parse_kernel_status("") == "unknown"
 
 
-def test_timeout_defaults_fold_back_to_host_7200():
-    """TTL 折回：queue/register/claim 三默认值与宿主 7200 对齐。"""
+def test_timeout_defaults_queue_patience_20261205():
+    """2026-12-05 队列耐心修复：queue 21600（6h 排队耐心）、register 1800（按首次 RUNNING 计）、
+    claim 25200（= 队列 21600 + 注册 1800 + 余量 1800）。"""
     cfg = kl.KaggleLeaseConfig()
-    assert kl.DEFAULT_QUEUE_TIMEOUT_S == 7200
-    assert kl.DEFAULT_REGISTER_TIMEOUT_S == 7200
-    assert kl.DEFAULT_CLAIM_TTL_S == 7200
-    assert cfg.queue_timeout_s == 7200
-    assert cfg.register_timeout_s == 7200
-    assert cfg.claim_ttl_s == 7200
-    assert cfg.claim_ttl_s >= cfg.queue_timeout_s
-    assert cfg.register_timeout_s >= cfg.queue_timeout_s
+    assert kl.DEFAULT_QUEUE_TIMEOUT_S == 21600
+    assert kl.DEFAULT_REGISTER_TIMEOUT_S == 1800
+    assert kl.DEFAULT_CLAIM_TTL_S == 25200
+    assert cfg.queue_timeout_s == 21600
+    assert cfg.register_timeout_s == 1800
+    assert cfg.claim_ttl_s == 25200
+    assert cfg.claim_ttl_s >= cfg.queue_timeout_s + cfg.register_timeout_s
+    assert kl.DEFAULT_MAX_CONCURRENT == 5, "batch CPU 并发上限 5（含 QUEUED），票数占满"
+
+
+def test_queued_5h_then_running_activates_without_register_timeout(tmp_path):
+    """2026-12-05 队列耐心：排队 5 小时后才 running，不应被 register_timeout 误杀，
+    started_at 记录首次 RUNNING 时刻，queue_latency_s 仍按 push 起计。"""
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)  # push，queued
+    rec = ctrl.store.all()[0]
+    assert rec["status"] == kl.LEASE_STARTING
+    five_h = 5 * 3600
+    ctrl.reconcile(now=T0 + five_h - 60)  # 排队 5h-1min，仍 STARTING
+    rec = ctrl.store.get(rec["id"])
+    assert rec["status"] == kl.LEASE_STARTING, "queue_timeout_s=21600 内不退休"
+    api.statuses[rec["ref"]] = "running"
+    ctrl.reconcile(now=T0 + five_h)  # 首次观测到 RUNNING
+    live = ctrl.store.get(rec["id"])
+    assert live["status"] == kl.LEASE_ACTIVE, "长排队后启动应正常激活"
+    assert live["started_at"] == T0 + five_h, "started_at = 首次 RUNNING 时刻"
+    assert live["queue_latency_s"] == five_h
+    # 启动后 20 分钟仍活着（register 窗口 1800s 内 REGISTER 成功，不误杀）
+    ctrl.reconcile(now=T0 + five_h + 20 * 60)
+    live = ctrl.store.get(rec["id"])
+    assert live["status"] == kl.LEASE_ACTIVE
+    assert live["lost_reason"] == ""
+
+
+def test_register_timeout_counts_from_started_at(tmp_path):
+    """2026-12-05：register 截止 = started_at + register_timeout_s。
+    启动后 31 分钟（>1800s）仍未 REGISTER（仍 STARTING）→ register_timeout；
+    而 20 分钟时不判死。"""
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    rec = ctrl.store.all()[0]
+    # 模拟：kernel 已在 T0+100 首次 RUNNING（写入 started_at），但租约仍 STARTING（未 REGISTER）
+    rec["started_at"] = T0 + 100
+    ctrl.store.upsert(rec)
+    api.statuses[rec["ref"]] = "unknown"
+    ctrl.reconcile(now=T0 + 100 + 20 * 60)  # 启动后 20 分钟：不判死
+    rec = ctrl.store.get(rec["id"])
+    assert rec["status"] == kl.LEASE_STARTING
+    ctrl.reconcile(now=T0 + 100 + 31 * 60)  # 启动后 31 分钟：判 register_timeout
+    dead = ctrl.store.get(rec["id"])
+    assert dead["status"] == kl.LEASE_LOST
+    assert dead["lost_reason"] == "register_timeout"
+
+
+def test_register_timeout_falls_back_to_pushed_at_without_started_at(tmp_path):
+    """旧记录无 started_at：回退 pushed_at 计 register 截止。"""
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    rec = ctrl.store.all()[0]
+    assert not rec.get("started_at"), "新记录 pushed 时 started_at 为 0"
+    api.statuses[rec["ref"]] = "unknown"
+    ctrl.reconcile(now=T0 + ctrl.cfg.register_timeout_s)  # 恰好到点：未超
+    assert ctrl.store.get(rec["id"])["status"] == kl.LEASE_STARTING
+    ctrl.reconcile(now=T0 + ctrl.cfg.register_timeout_s + 1)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["lost_reason"] == "register_timeout"
+
+
+def test_queue_timeout_at_21600_retires_queued_kernel(tmp_path):
+    """2026-12-05：QUEUED 满 21600s（6h）判 queue_timeout 退休。"""
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    rec = ctrl.store.all()[0]
+    ctrl.reconcile(now=T0 + 21600 - 1)
+    assert ctrl.store.get(rec["id"])["status"] == kl.LEASE_STARTING
+    ctrl.reconcile(now=T0 + 21600)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["status"] == kl.LEASE_LOST
+    assert dead["lost_reason"] == "queue_timeout"
+    assert dead["queue_timeout"] is True
+    assert dead["queue_latency_s"] == 21600
 
 
 def test_push_env_maps_token_file_to_compatible_keys_without_logging_value(tmp_path, monkeypatch, capsys):

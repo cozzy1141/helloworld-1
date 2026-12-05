@@ -49,7 +49,8 @@ except ImportError:  # pragma: no cover - 仅非 POSIX 平台
 #: 默认存活 10 分钟；上限 2 小时，避免误发长期凭据。
 DEFAULT_TTL_S = 600
 MIN_TTL_S = 1
-MAX_TTL_S = 7200
+#: 上限 25200s（7h）= 队列 21600 + 注册 1800 + 余量 1800（2026-12-05 队列耐心修复，与长排队相容）。
+MAX_TTL_S = 25200
 #: 256 位随机 → token_urlsafe 约 43 字符，足够抗爆破。
 NONCE_BYTES = 32
 STORE_FILENAME = "claim-nonces.json"
@@ -251,7 +252,7 @@ def _parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
     pi = sub.add_parser("issue", help="签发一个一次性 nonce（stdout 只打印明文）")
     pi.add_argument("--backend", required=True, help="绑定的 backend 名，如 kaggle")
-    pi.add_argument("--ttl", type=int, default=DEFAULT_TTL_S, help="存活秒数（1..7200）")
+    pi.add_argument("--ttl", type=int, default=DEFAULT_TTL_S, help="存活秒数（1..25200）")
     sub.add_parser("pending", help="打印未使用且未过期的 nonce 数")
     return p
 

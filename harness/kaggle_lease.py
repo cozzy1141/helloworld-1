@@ -67,10 +67,11 @@ TERMINAL_STATUSES = (LEASE_STOPPED, LEASE_LOST)
 SESSION_MAX_S = 12 * 3600
 DRAIN_AT_S = 11 * 3600
 DEFAULT_DRAIN_GRACE_S = 300
-#: push 后多久还没 running 判 REGISTER 超时（折回宿主 7200）。
-DEFAULT_REGISTER_TIMEOUT_S = 7200
-#: QUEUED 超过该时长判排队超时；与宿主侧超时窗口保持一致（折回宿主 7200）。
-DEFAULT_QUEUE_TIMEOUT_S = 7200
+#: 首次观测到 RUNNING 后多久还没 REGISTER 上判超时（2026-12-05 队列耐心修复：1800=30min）。
+DEFAULT_REGISTER_TIMEOUT_S = 1800
+#: QUEUED 超过该时长判排队超时（2026-12-05 队列耐心修复：21600=6h，平台 batch CPU 准入是随机彩票，
+#: 重推会清零排队位置，故给足长排队耐心）。
+DEFAULT_QUEUE_TIMEOUT_S = 21600
 #: 接班退避：首次立即试，失败后 base 起翻倍，封顶 max。
 DEFAULT_SUCCESSOR_BACKOFF_S = 30
 DEFAULT_SUCCESSOR_BACKOFF_MAX_S = 600
@@ -85,7 +86,10 @@ DEFAULT_ACCOUNTS_FILE = HARNESS_DIR / "kaggle-accounts.json"
 DEFAULT_BOOTSTRAP = HARNESS_DIR.parent / "kaggle" / "bootstrap.py"
 DEFAULT_CLAIM_URL = "https://colab.uglycat.cc/v1/executor/claim"
 DEFAULT_CLAIM_BACKEND = "kaggle"
-DEFAULT_CLAIM_TTL_S = 7200
+#: claim nonce TTL：队列 21600 + 注册 1800 + 余量 1800 = 25200（2026-12-05 队列耐心修复）。
+DEFAULT_CLAIM_TTL_S = 25200
+#: 账号默认并发票数：Kaggle batch CPU 并发上限 5（含 QUEUED），占满最大化准入机会。
+DEFAULT_MAX_CONCURRENT = 5
 NONCE_DATASET_PREFIX = "bridge-nonce-"
 DEFAULT_LEASE_FILE = "~/.config/bridge/kaggle-lease.json"
 STATE_FILENAME = "kaggle-lease-state.json"
@@ -157,7 +161,7 @@ class KaggleAccount:
     token_file: str = ""
     enabled: bool = True
     max_starts_per_day: int = DEFAULT_MAX_STARTS_PER_DAY
-    max_concurrent: int = 1
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT
     note: str = ""
 
     @property
@@ -217,7 +221,7 @@ def _account_from_doc(row: Any, default_starts: int) -> KaggleAccount | None:
         token_file=str(row.get("token_file") or ""),
         enabled=bool(row.get("enabled", True)),
         max_starts_per_day=starts,
-        max_concurrent=max(1, _as_int(row.get("max_concurrent"), 1)),
+        max_concurrent=max(1, _as_int(row.get("max_concurrent"), DEFAULT_MAX_CONCURRENT)),
         note=str(row.get("note") or ""),
     )
 
@@ -442,6 +446,7 @@ def public_row(rec: dict[str, Any]) -> dict[str, Any]:
         "endpoint": rec.get("endpoint") or "",
         "expires_at": int(rec.get("expires_at") or 0),
         "started": int(rec.get("started") or 0),
+        "started_at": int(rec.get("started_at") or 0),
         "updated": int(rec.get("updated") or 0),
         "probe_failures": int(rec.get("probe_failures") or 0),
         "last_probe_at": int(rec.get("last_probe_at") or 0),
@@ -887,6 +892,7 @@ class KaggleLeaseController:
             "endpoint": "",
             "created": now,
             "pushed_at": now,
+            "started_at": 0,
             "started": now,
             "updated": now,
             "expires_at": int(now + self.cfg.session_max_s),
@@ -993,13 +999,20 @@ class KaggleLeaseController:
                 self._retire(rec, "queue_timeout", now, lost=True)
                 self._settle_lost_sentinel(rec, marker)
                 return
-        # 3) REGISTER 超时 → 死亡
-        if rec.get("status") == LEASE_STARTING and since_push > self.cfg.register_timeout_s:
-            # queued/unknown 都算没 REGISTER 上；控制面没等到 bridge serve 心跳。
-            self._retire(rec, "register_timeout", now, lost=True)
-            self._settle_lost_sentinel(rec, marker)
-            return
+        # 3) REGISTER 超时 → 死亡（按首次 RUNNING 时刻计；旧记录无 started_at 回退 pushed_at）。
+        #    本 tick 已观测到 running 时先走激活分支（写入 started_at），不在此判死；
+        #    仍 queued 时由 queue_timeout 统辖（长排队耐心内不因 register 超时退休）。
+        if rec.get("status") == LEASE_STARTING and status not in ("running", "queued"):
+            started_at = _as_float(rec.get("started_at"))
+            register_base = started_at if started_at > 0 else _as_float(rec.get("pushed_at"))
+            if now > register_base + self.cfg.register_timeout_s:
+                # queued/unknown 都算没 REGISTER 上；控制面没等到 bridge serve 心跳。
+                self._retire(rec, "register_timeout", now, lost=True)
+                self._settle_lost_sentinel(rec, marker)
+                return
         if rec.get("status") == LEASE_STARTING and status == "running":
+            if _as_float(rec.get("started_at")) <= 0:
+                rec["started_at"] = now  # 首次观测到 RUNNING 的时刻
             rec["queue_latency_s"] = int(max(0.0, since_push))
             survival_log.record(
                 "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_RUNNING,
