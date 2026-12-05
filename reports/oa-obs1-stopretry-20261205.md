@@ -29,7 +29,25 @@
 - 注：本 lane 中途会话迁移丢失旧租约未提交改动；seg0 已推远端未受损，代码以 `986754f` 在新租约重放并即时逐块推送（磁盘现状为准）。
 
 ## seg3 — 验证（双侧全量失败集对称差 + 双 tsc + agent-browser 真任务）
-- (pending)
+### 全量双侧对账
+- 同命令仅 OUT 隔离、顺序跑：候选 `OUT=/tmp/oa-stopretry-out-cand2 bash tests/run_oa_wave3_full_suite.sh` → **607 tests / 606 pass / 0 fail / 1 skip, rc=0**；基线 main@274d9e0（fresh tree:0 clone + 同 cone sparse）`OUT=/tmp/oa-stopretry-out-base` → **606 / 605 / 0 / 1, rc=0**。
+- 逐行抽 `not ok` 名集合：双侧失败集均 `{}`，**对称差 `{}`**；测试名差集候选独有恰新增回归测试 1 名、基线独有为空（607=606+1）。
+- 类型门：候选与基线 `tsc -p tsconfig.json`、`tsc -p tsconfig.app.json` 均 **rc=0**；定向 `tests/run_oa_obs1_stopretry_20261205.sh` rc=0（1/1）。
+- 首轮候选跑 sparse 漏 `eslint-rules/`、`public/` 致 fetch_lint/P5 两假阴性，已如实作废该轮、补齐稀疏集后双侧重跑（不沿用首轮结果）。证据 `oa-obs1-stopretry-20261205-evidence/full-suite-summary.txt`。
+
+### agent-browser 真任务（session `oa-stopretry`，headless，mock/env 辅助轨 — 非 vault 真生成）
+- 租约内 `npm i -g agent-browser`（首试 npm cache ENOENT 后以新 cache 重试 rc=0）+ `agent-browser install`（Chrome 158 已装），先 `skills get core` 再 `skills get dogfood`。构建 `OA_SECRET_SOURCE=env npm run build:wave3` rc=0（入口 `wave3-app-C6QI64FH.js`，临时切 index 后还原、构建产物已删）；本地 mock 服务供给 `public/` + 按 prompt 标记应答 `/api/proxy`（fail-first 500→SSE、slow SSE）+ 日志 sink，harness 注入 `process.env.OA_SECRET_SOURCE=env` shim（仅本地供给层、未入 shipped 代码）。vault 未解锁、未冒充真生成完成面，假 key 仅本地。
+- ① 发 `OA_STOPRETRY_FAILFIRST` → `generation-panel data-state=error`、状态为 mock 500、`generation-retry` 在位（Stop 不在位），截图 `01-retry-error.png`；点 Retry → mock attempt2 同 prompt → `done`、`RETRY_OK_42`、Retry 消失，截图 `02-retry-success.png`。
+- ② 发 `OA_STOPRETRY_SLOW` → `streaming` 且流出 `STOP_PARTIAL_1 STOP_PARTIAL_2`、`generation-stop` 在位，截图 `03-stop-streaming.png`；点 Stop → `stopped`、Stop 消失、partial 进入 message-list transcript。
+- ③ 真实 reload → message-list 仍含 `STOP_PARTIAL_1` 与 `RETRY_OK_42`（刷新读回成立），截图 `04-after-stop-reload.png`。
+- Console 面：flow 与 reload 两轮 `console`/`errors` 捕获均 **0 字节**。Network 面：除被测意图的 fail-first `POST /api/proxy` 500 外其余 200；初版 harness 未实现 `/api/logs/ingest` sink 致 pi-logger 3×404，已补 harness 路由后清日志 reload 复核 **5 请求全 200**、无意外失败。证据 `browser-result.json` + 4 截图，浏览器会话与 mock 服务已关闭。
+
+### 不变量核验
+- 全局搜索保留：未触碰 `GlobalSearch`（`global-search-open` 入口与 ⌘K 仍在，浏览器 snapshot 可见）。
+- 已删入口仍不存在：`邀请/专家中心/技能/连接器/资料库/斐波那契/PLAN.md` 在 live shell 源（wave3-app/GlobalSearch）命中均为 0；本次只新增生成操作条按钮（真实状态驱动），无装饰填充入口。
+- 部署面零写入：`public/index.html` 已还原至 `wave3-app-BZUnn3qe.js`，构建产物未跟踪入仓。
 
 ## 结论
-- (pending)
+- 3432 两缺口已在前端面闭合：生成失败态有 Retry（同请求重发、错误态清除、不重复 user 条目）；生成中主区有 Stop（中断当前 turn、部分文本落 transcript 并刷新读回）。双侧全量失败集对称差 ∅、双 tsc 双侧 rc=0、jsdom 定向与 agent-browser 真任务（mock/env 轨）全 PASS、console/errors 零。vault 真生成完成面仍 gated 用户解锁，未冒充。未写 main、未部署、未 force-push。
+
+OA-OBS1-STOPRETRY-DONE
