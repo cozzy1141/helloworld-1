@@ -29,6 +29,7 @@ canary，且 canary 只开**单账号**；评估指标始终是**会话有效运
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import sys
@@ -62,18 +63,36 @@ DEFAULT_COST_OVERAGE = 1.0
 DEFAULT_INTERRUPT_COST_MIN = 14.5
 
 SCHEMA_PARAMS_V3 = "params_v3"
+SCHEMA_PARAMS_V2_RAW = "h1-params-v2"
+
+#: 退化守卫原因码：任一触发都必须 stale=True 并把原因写进报告（阻断项）。
+GUARD_ZERO_HAZARD = "zero_hazard_vector"
+GUARD_UNMEASURED = "unmeasured_provider"
+GUARD_NO_LEASES = "no_leases"
+GUARD_NO_TAU_BASELINE = "no_tau_baseline"
+GUARD_ZERO_PRED = "zero_predicted_interruption"
+GUARD_EMPTY_CURVE = "empty_calibration_curve"
+
+
+class ProviderKeyError(ValueError):
+    """provider 键无法归一到参数表键（禁止静默默认落 colab）。"""
 
 
 # —— 薄 IO：三路输入全部路径可注入 ——
 
 
-def load_params(path: str | Path) -> dict[str, Any]:
-    """读取 SNT-2 版本化参数表（h1-params-v{N}.json）。"""
+def load_params(path: str | Path, *, normalize: bool = True) -> dict[str, Any]:
+    """读取 SNT-2 版本化参数表（h1-params-v{N}.json）。
+
+    ``normalize=True``（默认）时先过 SNT-4 消费侧归一化层
+    （``adapt_v2_params``）：h1-params-v2 的双向量/frailty 位置在入口处就补齐，
+    SEED/v1 形状输入不发生变化（幂等）。
+    """
     with open(path, "r", encoding="utf-8") as fh:
         doc = json.load(fh)
     if not isinstance(doc, dict) or "providers" not in doc:
         raise ValueError(f"参数表缺少 providers 字段: {path}")
-    return doc
+    return adapt_v2_params(doc) if normalize else doc
 
 
 def load_survival_jsonl(path: str | Path) -> list[dict[str, Any]]:
@@ -85,7 +104,9 @@ def load_survival_jsonl(path: str | Path) -> list[dict[str, Any]]:
             if not line:
                 continue
             rec = json.loads(line)
-            rec.setdefault("provider", lp.normalize_provider(str(rec.get("backend", ""))))
+            rec["provider"] = normalize_provider_key(
+                str(rec.get("provider") or rec.get("backend") or "")
+            )
             rec.setdefault("account", rec.get("account") or None)
             dur = rec.get("duration_s")
             if dur is None:
@@ -104,6 +125,124 @@ def load_sessions(path: str | Path) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise ValueError(f"sessions 汇总不是 JSON 对象: {path}")
     return doc
+
+
+def normalize_provider_key(name: str) -> str:
+    """provider 键统一走 ``lease_params.normalize_provider()``，但禁止默落 colab。"""
+    raw = str(name or "").strip().lower()
+    key = lp.normalize_provider(raw)
+    if key == lp.PROVIDER_COLAB and not raw.startswith(lp.PROVIDER_COLAB):
+        raise ProviderKeyError(
+            f"provider 键无法归一: {name!r}（normalize_provider 会默落 colab，消费侧拒绝）"
+        )
+    return key
+
+
+def _vec_all_zero(vec: Any) -> bool:
+    """危害向量是否退化（空或全零）。"""
+    vals = [float(x) for x in (vec or ())]
+    return (not vals) or all(v == 0.0 for v in vals)
+
+
+def provider_guard(provider: str, pdoc: dict | None, *, n_records: int = 0) -> dict:
+    """退化守卫（阻断项）：全零危害向量 / measured=false / n_leases==0。"""
+    pdoc = pdoc or {}
+    idle = pdoc.get("hazard_idle") or pdoc.get("hazard_total") or []
+    busy = pdoc.get("hazard_busy") or pdoc.get("hazard_total") or []
+    reasons: list[str] = []
+    zero_idle, zero_busy = _vec_all_zero(idle), _vec_all_zero(busy)
+    if zero_idle or zero_busy:
+        reasons.append(GUARD_ZERO_HAZARD)
+    measured = bool(pdoc.get("measured", False))
+    if not measured:
+        reasons.append(GUARD_UNMEASURED)
+    n_leases = int(pdoc.get("n_leases", n_records) or 0)
+    if n_leases <= 0:
+        reasons.append(GUARD_NO_LEASES)
+    return {
+        "provider": provider,
+        "stale": bool(reasons),
+        "reasons": reasons,
+        "hazard_idle_all_zero": zero_idle,
+        "hazard_busy_all_zero": zero_busy,
+        "measured": measured,
+        "n_leases": n_leases,
+        "shadow_only": True,
+    }
+
+
+def adapt_v2_params(params: dict[str, Any], *, strict_provider: bool = True) -> dict[str, Any]:
+    """h1-params-v2 → SNT-4 消费形状的归一化层（不改 SNT-2 契约）。
+
+    1. ``providers[p].hazard_idle = hazard_total``；
+       ``hazard_busy = hazard_total × exp(betas[p].busy)``（幂等：已有双向量则不动）；
+    2. ``accounts[p][a] = {"frailty": frailty[p][a], "measured": true}``（已有 accounts 则不动）；
+    3. provider 键统一归一（strict 时无法归一即报 ``ProviderKeyError``）；
+    4. ``tau_s`` 不注入（缺基线由 ``tau_matrix`` 显式标注 ``no_tau_baseline``）；
+    5. 归一化元数据写入 ``normalization`` 字段，供报告与守卫引用。
+    """
+    if not isinstance(params, dict) or "providers" not in params:
+        raise ValueError("参数表缺少 providers 字段")
+    out = copy.deepcopy(params)
+    meta: dict[str, Any] = {
+        "applied": False,
+        "source_format": params.get("format"),
+        "renamed": {},
+        "collisions": [],
+        "providers": {},
+        "frailty_moved": 0,
+        "tau_baseline_present": bool(params.get("tau_s")),
+    }
+    betas = params.get("betas") or {}
+    new_providers: dict[str, Any] = {}
+    for raw_key, pdoc in (params.get("providers") or {}).items():
+        key = normalize_provider_key(raw_key) if strict_provider else raw_key
+        if key in new_providers:
+            meta["collisions"].append(raw_key)
+            raise ProviderKeyError(f"归一后键冲突: {raw_key!r} → {key!r}")
+        if key != raw_key:
+            meta["renamed"][raw_key] = key
+        pdoc = dict(pdoc or {})
+        haz_idle = pdoc.get("hazard_idle") or pdoc.get("hazard_total") or []
+        haz_busy = pdoc.get("hazard_busy") or []
+        busy_mult, mult_src = 1.0, "unchanged"
+        if not pdoc.get("hazard_idle") and haz_idle:
+            beta = betas.get(raw_key) or betas.get(key) or {}
+            if "busy" in beta:
+                busy_mult, mult_src = math.exp(float(beta["busy"])), "exp(betas.busy)"
+            else:
+                mult_src = "missing_betas.busy_default_1.0"
+            meta["applied"] = True
+        if not haz_busy:
+            haz_busy = [float(x) * busy_mult for x in haz_idle]
+            meta["applied"] = True
+        pdoc["hazard_idle"] = [float(x) for x in haz_idle]
+        pdoc["hazard_busy"] = [float(x) for x in haz_busy]
+        meta["providers"][key] = {
+            "raw_key": raw_key,
+            "busy_multiplier": busy_mult,
+            "busy_multiplier_source": mult_src,
+        }
+        new_providers[key] = pdoc
+    out["providers"] = new_providers
+    if not out.get("accounts"):
+        accounts: dict[str, Any] = {}
+        for prov, ad in (params.get("frailty") or {}).items():
+            pkey = normalize_provider_key(prov) if strict_provider else prov
+            row: dict[str, Any] = {}
+            for acct, val in (ad or {}).items():
+                try:
+                    row[acct] = {"frailty": float(val), "measured": True}
+                except (TypeError, ValueError):
+                    continue
+            if row:
+                accounts[pkey] = row
+                meta["frailty_moved"] += len(row)
+        if accounts:
+            out["accounts"] = accounts
+            meta["applied"] = True
+    out["normalization"] = meta
+    return out
 
 
 def _quantile_interp(sorted_qs: list[tuple[float, float]], q: float) -> float | None:
@@ -128,8 +267,9 @@ def _quantile_interp(sorted_qs: list[tuple[float, float]], q: float) -> float | 
 
 def predicted_interruption(rec: dict[str, Any], params: dict[str, Any]) -> float:
     """单条租约的模型预测中断率 = 1 - S(duration)（乘账号 frailty）。"""
+    prov = normalize_provider_key(rec.get("provider") or lp.PROVIDER_COLAB)
     s = lp.survival_at(
-        rec.get("provider", "colab"),
+        prov,
         rec.get("account"),
         rec["duration_s"],
         busy=bool(rec.get("busy")),
@@ -169,6 +309,7 @@ def calibration_curve(
         actual = sum(1 for _, r in chunk if r.get("died")) / len(chunk)
         bias = (actual - pred_mean) / pred_mean if pred_mean > 0 else None
         red = bias is not None and abs(bias) > red_bias and len(chunk) >= min_bin_n
+        pred_zero = pred_mean <= 0.0
         bins.append({
             "bin": b,
             "n": len(chunk),
@@ -178,6 +319,9 @@ def calibration_curve(
             "actual_rate": actual,
             "bias": bias,
             "red": red,
+            # 退化守卫：预测中断≡0 时该箱不得渲染为「无偏差」
+            "stale": pred_zero,
+            "reason": GUARD_ZERO_PRED if pred_zero else None,
         })
     return bins
 
@@ -203,7 +347,28 @@ def recalibrate_phi(
     for b in curve:
         num += b["n"] * b["actual_rate"]
         den += b["n"] * b["pred_mean"]
-    ratio = (num / den) if den > 0 else 1.0
+    # 退化守卫（阻断项）：无分母 ⇒ 无校准信号，必须 stale 并给 reason，
+    # 禁止输出「predicted_interruption≡0 同时 ratio=1.0、stale=False」的伪稳定结论。
+    degenerate = den <= 0.0
+    if degenerate:
+        reason = GUARD_ZERO_PRED if curve else GUARD_EMPTY_CURVE
+        chain.append(f"Σn·pred_mean = {den:.3f} ≤ 0（预测中断全零或校准曲线为空）"
+                     f" → ratio 不可估，stale=True，reason={reason}，保留现值 Φ")
+        return {
+            "name": "phi_hazard_penalty",
+            "current": current_phi,
+            "new": current_phi,
+            "diff": 0.0,
+            "ratio": None,
+            "clamped": False,
+            "red_bins": [],
+            "suggestion": None,
+            "stale": True,
+            "reason": reason,
+            "shadow_only": True,
+            "derivation_chain": chain,
+        }
+    ratio = num / den
     raw = current_phi * ratio
     lo, hi = clamp[0] * current_phi, clamp[1] * current_phi
     new = min(max(raw, lo), hi)
@@ -231,7 +396,8 @@ def recalibrate_phi(
         "clamped": clamped,
         "red_bins": red_bins,
         "suggestion": suggestion,
-        "stale": not bool(curve),
+        "stale": False,
+        "reason": None,
         "shadow_only": True,
         "derivation_chain": chain,
     }
@@ -265,6 +431,7 @@ def recalibrate_rul_guard(
         "new": new,
         "diff": new - current,
         "stale": stale,
+        "reason": "no_long_sessions" if stale else None,
         "shadow_only": True,
         "derivation_chain": chain,
     }
@@ -288,17 +455,24 @@ def recalibrate_takeover(
     if not records:
         chain.append("生存日志为空 → 保留现值并标 stale")
         return {"name": "takeover_quantile", "current": current, "new": current,
-                "diff": 0.0, "stale": True, "shadow_only": True,
-                "derivation_chain": chain}
+                "diff": 0.0, "stale": True, "reason": GUARD_EMPTY_CURVE,
+                "shadow_only": True, "derivation_chain": chain}
     pred_sum = 0.0
     actual_surv = 0.0
     for r in records:
-        s = lp.survival_at(r.get("provider", "colab"), r.get("account"),
+        s = lp.survival_at(normalize_provider_key(r.get("provider") or lp.PROVIDER_COLAB),
+                           r.get("account"),
                            r["duration_s"], busy=bool(r.get("busy")), params=params)
         pred_sum += s
         actual_surv += 0.0 if r.get("died") else 1.0
     pred_mean = pred_sum / len(records)
     actual_rate = actual_surv / len(records)
+    if pred_mean <= 0.0:
+        # 退化守卫：模型 S≡ 0 时 k 不可估，不得拿现值充当信号。
+        chain.append("模型预测 S 均值 = 0 → k 不可估，保留现值并标 stale")
+        return {"name": "takeover_quantile", "current": current, "new": current,
+                "diff": 0.0, "stale": True, "reason": GUARD_ZERO_HAZARD,
+                "shadow_only": True, "derivation_chain": chain}
     k = (actual_rate / pred_mean) if pred_mean > 0 else 1.0
     raw = current / k if k > 0 else current
     new = round(min(max(raw, clamp[0]), clamp[1]), 4)
@@ -310,6 +484,7 @@ def recalibrate_takeover(
         "new": new,
         "diff": new - current,
         "stale": False,
+        "reason": None,
         "shadow_only": True,
         "derivation_chain": chain,
     }
@@ -348,6 +523,7 @@ def newsvendor_target(
         "base_load_min_per_session": per_sess,
         "base_load_min_per_day": per_day,
         "stale": per_sess is None,
+        "reason": "no_quantile_data" if per_sess is None else None,
         "shadow_only": True,
         "derivation_chain": chain,
     }
@@ -382,13 +558,16 @@ def tau_matrix(
         q = r.get("queue_s")
         if q is None:
             continue
-        by_prov.setdefault(r.get("provider", "colab"), []).append(float(q))
+        by_prov.setdefault(normalize_provider_key(r.get("provider") or lp.PROVIDER_COLAB),
+                           []).append(float(q))
     matrix: dict[str, Any] = {}
     for prov in sorted(set(tau_s) | set(by_prov)):
         qs = sorted(by_prov.get(prov, []))
         m_min = (sum(qs) / len(qs) / 60.0) if qs else 0.0
         yd = young_daly_tau(interrupt_cost_min, m_min)
-        cur = float(tau_s.get(prov, 0.0) or 0.0)
+        baseline = tau_s.get(prov)
+        baseline_present = baseline is not None and float(baseline or 0.0) > 0.0
+        cur = float(baseline) if baseline_present else None
         q50 = _empirical_quantile(qs, 0.5) if qs else None
         q90 = _empirical_quantile(qs, 0.9) if qs else None
         matrix[prov] = {
@@ -398,14 +577,57 @@ def tau_matrix(
             "mean_queue_min": m_min,
             "young_daly_tau_s": yd,
             "current_tau_s": cur,
-            "diff_s": (yd - cur) if cur > 0 else None,
+            "baseline_present": baseline_present,
+            # 无 tau_s 基线时 diff_s 必须显式 null + reason，绝不渲染为 0 差异
+            "diff_s": (yd - cur) if baseline_present else None,
+            "diff_reason": None if baseline_present else GUARD_NO_TAU_BASELINE,
+            "stale": not baseline_present,
             "shadow_only": True,
         }
     chain = [f"C = {interrupt_cost_min} 分钟/次（可注入 --interrupt-cost-min）",
              "τ_p = √(2·C·M_p)，M_p = 该 provider queue_s 经验均值(分钟)；"
-             "Kaggle 等排队分布由 queue_s 经验分位数 q50/q90 进入 τ 矩阵"]
+             "Kaggle 等排队分布由 queue_s 经验分位数 q50/q90 进入 τ 矩阵",
+             f"无 tau_s 基线的 provider 标 diff_s=null + diff_reason={GUARD_NO_TAU_BASELINE}"]
     return {"interrupt_cost_min": interrupt_cost_min, "matrix": matrix,
             "shadow_only": True, "derivation_chain": chain}
+
+
+#: params_v3 里只能靠 shadow_only_map 标记的节点（键集被既有契约锁定的容器/纯标量区）。
+SHADOW_CONTAINER_KEYS = ("providers", "frailty", "tau_matrix_s")
+SHADOW_SCALAR_SECTIONS = ("dispatch", "newsvendor")
+
+
+def _shadow_only_map(v3: dict[str, Any]) -> dict[str, bool]:
+    """枚举无法内联 shadow_only 的子节点（容器/纯标量区），供递归审计用。"""
+    marks: dict[str, bool] = {}
+    for sec in SHADOW_SCALAR_SECTIONS:
+        marks[f"params_v3.{sec}"] = True
+        for key in sorted(v3.get(sec) or {}):
+            marks[f"params_v3.{sec}.{key}"] = True
+    for sec in SHADOW_CONTAINER_KEYS:
+        marks[f"params_v3.{sec}"] = True
+    for prov in sorted(v3.get("frailty") or {}):
+        marks[f"params_v3.frailty.{prov}"] = True
+    return marks
+
+
+def provider_guards(params: dict[str, Any], records: list[dict[str, Any]]) -> dict[str, Any]:
+    """逐个 provider 跑退化守卫，并汇总成报告用的 degraded/stale 清单。"""
+    seen: dict[str, int] = {}
+    for r in records:
+        prov = normalize_provider_key(r.get("provider") or lp.PROVIDER_COLAB)
+        seen[prov] = seen.get(prov, 0) + 1
+    guards = {
+        prov: provider_guard(prov, pdoc, n_records=seen.get(prov, 0))
+        for prov, pdoc in (params.get("providers") or {}).items()
+    }
+    stale = sorted(p for p, g in guards.items() if g["stale"])
+    return {
+        "providers": guards,
+        "stale_providers": stale,
+        "degraded": bool(stale),
+        "shadow_only": True,
+    }
 
 
 def adapt_params_v3(
@@ -415,19 +637,39 @@ def adapt_params_v3(
     takeover: dict[str, Any],
     nv: dict[str, Any],
     tau: dict[str, Any],
+    *,
+    guards: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """参数适配器：汇总再标定结果为仿真器 params_v3 兼容结构（影子产物）。"""
+    """参数适配器：汇总再标定结果为仿真器 params_v3 兼容结构（影子产物）。
+
+    加固项：``params_v3`` 内部子项（``dispatch``/``newsvendor``/``providers.*``/
+    ``frailty.*``/``baseline``）逐项带 ``shadow_only``；键集被既有契约锁定的
+    容器/纯标量区不允许新增兄弟键，改用 ``shadow_only_map`` 逐路径标记。
+    """
+    guards = guards or {}
     providers: dict[str, Any] = {}
     for prov, pdoc in (params.get("providers") or {}).items():
+        g = guards.get(prov) or provider_guard(prov, pdoc)
+        reasons = list(g.get("reasons") or [])
         providers[prov] = {
             "hazard_idle": list(pdoc.get("hazard_idle") or []),
             "hazard_busy": list(pdoc.get("hazard_busy") or []),
             "measured": bool(pdoc.get("measured", False)),
+            "stale": bool(g.get("stale")),
+            "stale_reasons": reasons,
+            "shadow_only": True,
         }
-    accts = (params.get("accounts") or {})
-    frailty = {p: {a: r.get("frailty") for a, r in (ad or {}).items()}
-               for p, ad in accts.items()}
-    return {
+    frailty: dict[str, Any] = {}
+    for prov, ad in (params.get("accounts") or {}).items():
+        frailty[prov] = {
+            acct: {
+                "frailty": rec.get("frailty"),
+                "measured": bool(rec.get("measured", True)),
+                "shadow_only": True,
+            }
+            for acct, rec in (ad or {}).items()
+        }
+    v3: dict[str, Any] = {
         "schema": SCHEMA_PARAMS_V3,
         "version": 3,
         "shadow_only": True,
@@ -442,11 +684,17 @@ def adapt_params_v3(
             "base_load_min_per_session": nv["base_load_min_per_session"],
             "base_load_min_per_day": nv["base_load_min_per_day"],
         },
-        "tau_matrix_s": tau["matrix"],
+        "tau_matrix_s": {p: {**m, "shadow_only": True}
+                         for p, m in (tau.get("matrix") or {}).items()},
         "providers": providers,
         "frailty": frailty,
-        "baseline": {"p3_effective_min_per_day": P3_BASELINE_EFFECTIVE_MIN_PER_DAY},
+        "baseline": {
+            "p3_effective_min_per_day": P3_BASELINE_EFFECTIVE_MIN_PER_DAY,
+            "shadow_only": True,
+        },
     }
+    v3["shadow_only_map"] = _shadow_only_map(v3)
+    return v3
 
 
 def run_recalibration(
@@ -468,7 +716,8 @@ def run_recalibration(
     takeover = recalibrate_takeover(records, params, current=current_takeover)
     nv = newsvendor_target(sessions, cost_underage=cost_underage, cost_overage=cost_overage)
     tau = tau_matrix(records, params, interrupt_cost_min=interrupt_cost_min)
-    v3 = adapt_params_v3(params, phi, rul, takeover, nv, tau)
+    guards = provider_guards(params, records)
+    v3 = adapt_params_v3(params, phi, rul, takeover, nv, tau, guards=guards["providers"])
     return {
         "shadow_only": True,
         "inputs": {
@@ -476,6 +725,8 @@ def run_recalibration(
             "n_records": len(records),
             "n_sessions": sessions.get("total_sessions"),
         },
+        "params_normalization": params.get("normalization"),
+        "guards": guards,
         "calibration_curve": curve,
         "items": [phi, rul, takeover, nv],
         "tau_matrix": tau,
@@ -504,14 +755,15 @@ def render_markdown(result: dict[str, Any]) -> str:
         "",
         "## 再标定项（现值 vs 新值 + 推导链）",
         "",
-        "| 项 | 现值 | 新值 | diff |",
-        "|---|---|---|---|",
+        "| 项 | 现值 | 新值 | diff | stale | reason |",
+        "|---|---|---|---|---|---|",
     ]
     for it in result.get("items", []):
         cur = it.get("current", it.get("critical_quantile"))
         new = it.get("new", it.get("base_load_min_per_session"))
         diff = it.get("diff", "")
-        lines.append(f"| {it.get('name')} | {cur} | {new} | {diff} |")
+        lines.append(f"| {it.get('name')} | {cur} | {new} | {diff} | "
+                     f"{it.get('stale')} | {it.get('reason') or ''} |")
     lines += ["", "### 推导链", ""]
     for it in result.get("items", []):
         lines.append(f"**{it.get('name')}**")
@@ -522,18 +774,49 @@ def render_markdown(result: dict[str, Any]) -> str:
     lines += [
         "## 影子校准曲线（模型预测中断率 vs 实际分箱）",
         "",
-        "| 箱 | n | 预测均值 | 实际中断率 | 偏差 | 红标 |",
-        "|---|---|---|---|---|---|",
+        "| 箱 | n | 预测均值 | 实际中断率 | 偏差 | 红标 | stale | reason |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for b in curve:
         bias = b.get("bias")
         bias_s = f"{bias:.1%}" if bias is not None else "n/a"
         red = "🟥 RED" if b.get("red") else ""
         lines.append(f"| {b['bin']} | {b['n']} | {b['pred_mean']:.4f} | "
-                     f"{b['actual_rate']:.4f} | {bias_s} | {red} |")
+                     f"{b['actual_rate']:.4f} | {bias_s} | {red} | "
+                     f"{b.get('stale')} | {b.get('reason') or ''} |")
     phi = next((i for i in result.get("items", []) if i.get("name") == "phi_hazard_penalty"), {})
     if phi.get("suggestion"):
         lines += ["", f"> ⚠️ {phi['suggestion']}"]
+    guards = result.get("guards") or {}
+    lines += [
+        "",
+        "## 退化守卫（全零危害向量 / measured=false / n_leases==0）",
+        "",
+        f"- degraded: {guards.get('degraded')}；stale providers: {guards.get('stale_providers')}",
+        "",
+        "| provider | measured | n_leases | idle 全零 | busy 全零 | stale | reasons |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for prov, g in (guards.get("providers") or {}).items():
+        lines.append(f"| {prov} | {g.get('measured')} | {g.get('n_leases')} | "
+                     f"{g.get('hazard_idle_all_zero')} | {g.get('hazard_busy_all_zero')} | "
+                     f"{g.get('stale')} | {','.join(g.get('reasons') or []) or '-'} |")
+    norm = result.get("params_normalization") or {}
+    if norm:
+        lines += [
+            "",
+            "## 参数归一化层（h1-params-v2 → 消费形状）",
+            "",
+            f"- applied={norm.get('applied')} source_format={norm.get('source_format')} "
+            f"frailty_moved={norm.get('frailty_moved')} "
+            f"tau_baseline_present={norm.get('tau_baseline_present')}",
+            "",
+            "| provider | raw_key | busy 乘子 | 来源 |",
+            "|---|---|---|---|",
+        ]
+        for prov, m in (norm.get("providers") or {}).items():
+            lines.append(f"| {prov} | {m.get('raw_key')} | {m.get('busy_multiplier')} | "
+                         f"{m.get('busy_multiplier_source')} |")
     tau = result.get("tau_matrix", {})
     lines += [
         "",
@@ -541,17 +824,19 @@ def render_markdown(result: dict[str, Any]) -> str:
         "",
         f"C = {tau.get('interrupt_cost_min')} 分钟/次；{tau.get('formula', '')}",
         "",
-        "| provider | 现行 tau_s | queue_n | q50_s | q90_s | Young–Daly τ_s | diff_s |",
-        "|---|---|---|---|---|---|---|",
+        "| provider | 现行 tau_s | queue_n | q50_s | q90_s | Young–Daly τ_s | diff_s | 基线 |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for prov, m in (tau.get("matrix") or {}).items():
         q50 = m.get("queue_q50_s")
         q90 = m.get("queue_q90_s")
         diff = m.get("diff_s")
+        baseline = "有基线" if m.get("baseline_present") else (
+            f"无基线（{m.get('diff_reason') or GUARD_NO_TAU_BASELINE}）")
         lines.append(f"| {prov} | {m.get('current_tau_s')} | {m.get('queue_n')} | "
                      f"{'' if q50 is None else round(q50, 1)} | {'' if q90 is None else round(q90, 1)} | "
                      f"{round(m.get('young_daly_tau_s', 0.0), 4)} | "
-                     f"{'' if diff is None else round(diff, 4)} |")
+                     f"{'无基线' if diff is None else round(diff, 4)} | {baseline} |")
     v3 = result.get("params_v3", {})
     lines += [
         "",
