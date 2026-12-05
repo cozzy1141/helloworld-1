@@ -50,9 +50,19 @@
 
 语义面（非文本，沿用预备 §2.4）：main 侧改 claim/kaggle 租约族、feat 改 colab executor 族，文本零重叠；仍须 Seg3 双侧门禁 + 冒烟覆盖跨族交互（claim TTL 25200 拒绝新语义不得被冒烟误用 >25200）；双开关独立；`interrupt/bridge` 无实现分支不得宣传；`SystemExit(2)` 外部 rc 映射为 A/B 观测项，本仓不可见。预备的假想树 `300e5ddc…` 为预备 lane 本地 merge-tree 产物（未入远端对象库，本机按需拉取失败已记录），本刀以实测树 `858087e0` 为准，假想树仅作预演沿革。
 
-## Seg2 Rebase + 合入构造（待填）
+## Seg2 Rebase 实演 + 合入构造（已构造，待 Seg3 门禁后才推 main）
 
-- 按 Seg1 决策执行 rebase（若预备表/冲突面要求）或直接 `--no-ff` 合入构造，记录新头/父链/冲突处置；合入源原哈希是否保留为祖先按实际构造如实登记。
+按题面「rebase 后双侧…」与 3531 §2.5 重演点，先在独立克隆真实执行 rebase，再做 `--no-ff` 合入构造，两者树等价性实测如下：
+
+| 项 | 实测 |
+| --- | --- |
+| Rebase 对象/目标 | `feat/colab-blocking-bootstrap-20261205` @ `8825da3a…` → `origin/main` @ `90c0dde…`（专用克隆 `git clone --depth 1 --filter=tree:0 --sparse --branch feat/…` 后定向 fetch 加深至含 merge-base `f5260ef`；首次浅层态 rebase 出现 add/add 假冲突系深度不足伪象，已 abort 并加深后重演，不计入冲突面） |
+| Rebase 结果 | **16/16 干净，rc=0，零冲突**，新头 R=`66942381d74e12412223f01ec85287ce28620564`；`R^{tree}` = `858087e075095b2c8e841d50f3915cf030f3c591`，与 Seg1 merge-tree 结果**逐字一致** |
+| R 证据落点 | 已 push 至 `rebased/colab-bootstrap-20261206` @ `66942381…` 并 ls-remote 回读同值（main 未动）；R 相对 H' 差恰为 feat 7 文件（+623/−5） |
+| 合入构造（最终入 main 的父链） | 在合入分支（H' + 骨架 `d4945ad` + Seg1 `0935324`）上 `git merge --no-ff origin/feat/colab-blocking-bootstrap-20261205`，策略 `ort`，**零冲突 rc=0**；合并提交 M=`33ba7b543bf85e8edc25154caadb69b8200404c8`，parents=`0935324…` + `8825da3…`，subject=`merge(colab-bootstrap): feat/colab-blocking-bootstrap-20261205 -> main (opt-in blocking bootstrap, default off)` |
+| 树等价核验 | M 的树 `c0e3f05d9676322ee60fa3e102494dac7621744b` vs MT/R 树：差**仅** `reports/colab-bootstrap-merge-20261206.md`（本合入报告，+68 行骨架至 Seg1 时点）；代码/测试树与 rebase 后树完全一致 |
+| 为何 parent2 取原 feat 而非 R | 原 feat `8825da3a` 是 3459 DONE + 3470 复验 PASS（`9c1e18e3`，在其上仅加复验报告文档提交、代码树不变）的被合对象；树既已证明与 rebase 后逐字一致，取原哈希为 parent 可使被合对象本身成为 main 祖先（repo 历次合入刀惯例，如 3485 合并提交 `f494c79` parent2=原 feat `5a9e0bb`），不丢已验链；R 仅作 rebase 实演证据分支，不进 main 父链（`merge-base --is-ancestor R M` rc=1 为预期，报告如实登记） |
+| main 状态 | Seg3 门禁通过前**不推 main**；本段仅在合入分支 checkpoint 并回读（main 仍 `90c0dde…`） |
 
 ## Seg3 双侧全量测试门禁（待填）
 
