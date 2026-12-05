@@ -635,10 +635,11 @@ class LeaseManagerTest(unittest.TestCase):
 
     # —— bootstrap 内容 ——
 
-    def test_bootstrap_default_render_has_no_blocking_suffix(self):
+    def test_bootstrap_default_render_keeps_blocking_disabled(self):
         code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
-        self.assertNotIn("wait_for_bridge(pid)", code)
-        self.assertNotIn("__BRIDGE_HEARTBEAT__", code)
+        self.assertIn("wait_for_bridge(pid)", code)
+        self.assertIn("__BRIDGE_HEARTBEAT__", code)
+        self.assertIn('os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "1" if BOOTSTRAP_BLOCKING_DEFAULT else "0")', code)
         manifest = el.load_artifacts()
         baseline = el._render(el._BOOTSTRAP_TEMPLATE, {
             "BRIDGE_URL": self.cfg.bridge_url,
@@ -671,6 +672,7 @@ class LeaseManagerTest(unittest.TestCase):
             "ACCELERATOR": self.cfg.display_accelerator,
         })
         self.assertTrue(code.startswith(baseline))
+        self.assertIn("BOOTSTRAP_BLOCKING_DEFAULT = False", code)
 
     def test_bootstrap_blocking_render_contains_wait_and_uses_long_timeout(self):
         cfg = el.LeaseConfig(bootstrap_blocking=True, bootstrap_timeout_s=60)

@@ -211,6 +211,10 @@ class LeaseConfig:
     """非敏感配置。真正的 token 永远由 token_for 在运行时取。"""
 
     def __post_init__(self) -> None:
+        if self.blocking_maintenance_policy not in ("queue", "interrupt", "bridge"):
+            raise ValueError(
+                "blocking_maintenance_policy 只能是 queue/interrupt/bridge"
+            )
         # name / pi_package 会渲染进 Colab 侧模板的 shell 命令行，创建时即
         # 做白名单校验（见 validate_lease_name / validate_npm_package）。
         validate_lease_name(self.name)
@@ -258,6 +262,9 @@ class LeaseConfig:
     #: execute_code 的请求超时拉长，避免 15 分钟旧上限截断实验。
     bootstrap_blocking: bool = False
     bootstrap_blocking_timeout_s: int = 13 * 3600
+    #: 阻塞 bootstrap 时维护 cell 的显式处置选项。queue 保持现有
+    #: execute_code 调用链和顺序；其余策略留给后续实验实现，默认不改变维护语义。
+    blocking_maintenance_policy: str = "queue"
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
@@ -709,11 +716,10 @@ def build_bootstrap(
             "ACCELERATOR": cfg.display_accelerator,
         },
     )
-    if cfg.bootstrap_blocking:
-        rendered += _render(
-            _BLOCKING_BOOTSTRAP_SUFFIX,
-            {"BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking)},
-        )
+    rendered += _render(
+        _BLOCKING_BOOTSTRAP_SUFFIX,
+        {"BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking)},
+    )
     return rendered
 
 
