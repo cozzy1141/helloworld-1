@@ -1,0 +1,24 @@
+{"side": "feat", "file": "tests/test_account_prep.py", "rc": 0, "timeout": false, "failed": [], "seconds": 8.547}
+{"side": "main", "file": "tests/test_account_prep.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.461}
+{"side": "feat", "file": "tests/test_acp_agent_env_migrate.py", "rc": 0, "timeout": false, "failed": [], "seconds": 2.183}
+{"side": "main", "file": "tests/test_acp_agent_env_migrate.py", "rc": 0, "timeout": false, "failed": [], "seconds": 1.876}
+{"side": "feat", "file": "tests/test_acp_env.py", "rc": 0, "timeout": false, "failed": [], "seconds": 1.911}
+{"side": "main", "file": "tests/test_acp_env.py", "rc": 0, "timeout": false, "failed": [], "seconds": 1.934}
+{"side": "feat", "file": "tests/test_admin_app.py", "rc": 1, "timeout": false, "failed": ["tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status"], "seconds": 40.123}
+{"side": "main", "file": "tests/test_admin_app.py", "rc": 1, "timeout": false, "failed": ["tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status"], "seconds": 45.739}
+{"side": "feat", "file": "tests/test_admin_drive.py", "rc": 0, "timeout": false, "failed": [], "seconds": 27.199}
+{"side": "main", "file": "tests/test_admin_drive.py", "rc": 0, "timeout": false, "failed": [], "seconds": 36.141}
+{"side": "feat", "file": "tests/test_admin_extended.py", "rc": 0, "timeout": false, "failed": [], "seconds": 34.074}
+{"side": "main", "file": "tests/test_admin_extended.py", "rc": 0, "timeout": false, "failed": [], "seconds": 28.119}
+{"side": "feat", "file": "tests/test_admin_lease_routes.py", "rc": 0, "timeout": false, "failed": [], "seconds": 14.5}
+{"side": "main", "file": "tests/test_admin_lease_routes.py", "rc": 0, "timeout": false, "failed": [], "seconds": 20.001}
+{"side": "feat", "file": "tests/test_admin_leased_pools.py", "rc": 0, "timeout": false, "failed": [], "seconds": 12.086}
+{"side": "main", "file": "tests/test_admin_leased_pools.py", "rc": 0, "timeout": false, "failed": [], "seconds": 9.182}
+{"side": "feat", "file": "tests/test_bench_matmul.py", "rc": 0, "timeout": false, "failed": [], "seconds": 1.896}
+{"side": "main", "file": "tests/test_bench_matmul.py", "rc": 0, "timeout": false, "failed": [], "seconds": 3.201}
+{"side": "feat", "file": "tests/test_bridge_executor.py", "rc": 0, "timeout": false, "failed": [], "seconds": 2.566}
+{"side": "main", "file": "tests/test_bridge_executor.py", "rc": 0, "timeout": false, "failed": [], "seconds": 1.964}
+{"side": "feat", "file": "tests/test_claim.py", "rc": 0, "timeout": false, "failed": [], "seconds": 14.755}
+{"side": "main", "file": "tests/test_claim.py", "rc": 0, "timeout": false, "failed": [], "seconds": 14.744}
+{"side": "feat", "file": "tests/test_colab_auth.py", "rc": 1, "timeout": false, "failed": ["tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store", "tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid", "tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules", "tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh"], "seconds": 4.974}
+{"side": "main", "file": "tests/test_colab_auth.py", "rc": 1, "timeout": false, "failed": ["tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store", "tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid", "tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules", "tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh"], "seconds": 8.07}
