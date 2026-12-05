@@ -38,7 +38,7 @@ vault 模式下 `saveSettings()` 只把 API key 写内存 `SecretSink`，而生�
   已删入口仍不存在核查；密钥面扫描（仅哨兵串）。
 - seg5：终报定稿（实际落点 hostname 与后端、逐段推送回读）。
 
-状态：seg0/seg1 已推，seg2 定向测试完成。
+状态：seg2 已推，seg3 fail-closed 抽查完成。
 
 ## seg1 写路径实现
 
@@ -75,5 +75,18 @@ vault 模式下 `saveSettings()` 只把 API key 写内存 `SecretSink`，而生�
 结果：新增 6/6 通过；既有定向套件全绿：`run_oa_vault_init` 5/5、
 `run_oa_secret_resolver_adopt` 10/10、`run_oa_secret_vault_14c2` 10/10、
 `run_oa_secret_vault_wiring` 10/10、`run_oa_vault_write_contract` 15/15。
+
+## seg3 fail-closed 抽查（3469 复验面）
+
+在同一套件新增 K7–K9（哨兵口令/错口令，无真实密钥）：
+
+- K7 错口令：unlock 拒绝 `UNLOCK_FAILED`，session 保持 `locked`，
+  `resolveCredential` 拒绝，index 不变（provider+verifier 两条目仍在）。
+- K8 空 vault：`probeInitialization()=="empty"`，unlock 拒绝 `NO_VERIFIER`，
+  `lastFailure==NO_VERIFIER`，不假解锁。
+- K9 损坏 vault：index 非 JSON → `NO_VERIFIER` 拒绝；全部信封密文篡改 →
+  unlock 拒绝（any-canary 语义下无一可解密才拒绝，与 vault-session R1 一致）。
+
+结果：套件 9/9 通过。
 
 OA-VAULT-KEYFIX-PARTIAL

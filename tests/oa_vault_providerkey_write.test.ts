@@ -20,6 +20,8 @@
  *   K5 no-put resolver seam fails visible.
  *   K6 public settings storage never carries the sentinel (sync save only
  *      persists the public projection).
+ *   K7-K9 fail-closed抽查 (seg3): wrong passphrase, empty vault and corrupt
+ *      vault/index still refuse (NO_VERIFIER face, 3469 re-verification).
  *
  * Sentinel strings only. No real credential material anywhere in this file.
  */
@@ -32,9 +34,15 @@ import {
   type CredentialResolver,
 } from "../src/execution/host-credentials.ts";
 import { MemorySecretSink } from "../src/execution/secret-sink.ts";
-import type { VaultStorage } from "../src/execution/secret-vault.ts";
+import {
+  entryStorageKey,
+  INDEX_STORAGE_KEY,
+  type VaultStorage,
+} from "../src/execution/secret-vault.ts";
 import {
   createVaultSession,
+  NO_VERIFIER_CODE,
+  VaultUnlockError,
   VAULT_VERIFIER_KEY,
 } from "../src/execution/vault-session.ts";
 import {
@@ -216,4 +224,87 @@ test("K6: public settings storage never carries the sentinel", async () => {
   }
   const stored = JSON.parse(storage.data.get("oa-wave3-settings-v1") ?? "{}") as Record<string, unknown>;
   assert.deepEqual(Object.keys(stored).sort(), ["baseUrl", "modelId", "provider"]);
+});
+
+const WRONG_PASS = "wrong-passphrase-sentinel";
+
+async function seededVault(): Promise<{ storage: ReturnType<typeof memoryVaultStorage>; resolver: CredentialResolver }> {
+  const storage = memoryVaultStorage();
+  const resolver = vaultResolver(storage, PASS);
+  assert.equal(typeof resolver.put, "function");
+  await resolver.put!(VAULT_VERIFIER_KEY, "oa-vault-verifier/v1");
+  await persistSettingsKeyToVault(settingsWithKey(SENTINEL), resolver);
+  return { storage, resolver };
+}
+
+test("K7: wrong passphrase still refuses after the write path exists", async () => {
+  const { storage } = await seededVault();
+  const resolver = vaultResolver(storage);
+  const session = createVaultSession({ resolver, verifyKey: PROVIDER_CREDENTIAL_KEY });
+  await assert.rejects(session.unlock(WRONG_PASS), (error: unknown) => {
+    assert.ok(error instanceof VaultUnlockError);
+    assert.equal((error as VaultUnlockError).code, "UNLOCK_FAILED");
+    return true;
+  });
+  assert.equal(session.snapshot().status, "locked");
+  assert.notEqual(session.snapshot().status, "unlocked");
+  await assert.rejects(session.resolveCredential(PROVIDER_CREDENTIAL_KEY));
+  // Index untouched by the failed unlock.
+  const probe = vaultResolver(storage, PASS);
+  assert.deepEqual(
+    (await probe.listKeys()).map((k) => k.name).sort(),
+    [PROVIDER_CREDENTIAL_KEY, VAULT_VERIFIER_KEY].sort(),
+  );
+  session.dispose();
+});
+
+test("K8: empty vault still NO_VERIFIER (no false unlocked)", async () => {
+  const storage = memoryVaultStorage();
+  const resolver = vaultResolver(storage);
+  const session = createVaultSession({ resolver, verifyKey: PROVIDER_CREDENTIAL_KEY });
+  assert.equal(await session.probeInitialization(), "empty");
+  await assert.rejects(session.unlock(PASS), (error: unknown) => {
+    assert.ok(error instanceof VaultUnlockError);
+    assert.equal((error as VaultUnlockError).code, NO_VERIFIER_CODE);
+    return true;
+  });
+  assert.equal(session.snapshot().status, "locked");
+  assert.equal(session.snapshot().lastFailure, NO_VERIFIER_CODE);
+  session.dispose();
+});
+
+test("K9: corrupt index / fully tampered envelopes still refuse unlock", async () => {
+  // Corrupt index bytes.
+  const corruptIndex = memoryVaultStorage();
+  corruptIndex.data.set(INDEX_STORAGE_KEY, "{not-json-sentinel");
+  const s1 = createVaultSession({ resolver: vaultResolver(corruptIndex) });
+  try {
+    await assert.rejects(s1.unlock(PASS), (error: unknown) => {
+      assert.ok(error instanceof VaultUnlockError);
+      assert.equal((error as VaultUnlockError).code, NO_VERIFIER_CODE);
+      return true;
+    });
+    assert.equal(s1.snapshot().status, "locked");
+  } finally {
+    s1.dispose();
+  }
+
+  // Every envelope tampered: the any-canary unlock (vault-session R1) must
+  // still refuse because no entry decrypts under the passphrase.
+  const { storage } = await seededVault();
+  for (const name of [VAULT_VERIFIER_KEY, PROVIDER_CREDENTIAL_KEY]) {
+    const entryKey = entryStorageKey(name);
+    const raw = storage.data.get(entryKey);
+    assert.ok(typeof raw === "string" && raw.length > 0);
+    const envelope = JSON.parse(raw as string) as { ciphertext: string };
+    envelope.ciphertext = `00${envelope.ciphertext.slice(2)}`;
+    storage.data.set(entryKey, JSON.stringify(envelope));
+  }
+  const s2 = createVaultSession({ resolver: vaultResolver(storage) });
+  try {
+    await assert.rejects(s2.unlock(PASS));
+    assert.equal(s2.snapshot().status, "locked");
+  } finally {
+    s2.dispose();
+  }
 });
