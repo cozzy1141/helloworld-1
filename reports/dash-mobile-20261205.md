@@ -68,3 +68,5 @@ dark mode 复测结果：`theme=dark`，390px 页面和 body `scrollWidth` 均�
 - `4371cca`：移动触控和窄屏布局修复、浏览器证据
 
 DASH-MOBILE-DONE
+
+续跑记录：租约迁移后按显式远端恢复隔离 clone；Gate0 通过，远端 main 与任务分支已核对。
