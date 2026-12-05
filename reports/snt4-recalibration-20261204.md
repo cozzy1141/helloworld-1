@@ -44,6 +44,22 @@
 - 分支多 8 项 `test_recalibrate.py`（全绿）；main 比分支多 11 项其他用例（分叉后 main 新增）。
 - 结论：**分支未引入回归**，25F 全为既有环境/宿主基线失败，与 SNT-4 改动无关。
 
+## 现 main `31c03b7` 复核对账（补对账回合）
+
+- 背景：07:34 监督收割裁定上轮对账基线为旧 main `1e662f9`，现 main 已前移至 `31c03b7`（Kaggle pick+TTL foldback 合入）。以现 main 重跑复核。
+- 环境/命令同前：Python 3.13.18 / pytest 8.4.2，`python3 -m pytest -q -rf --tb=line -p no:cacheprovider`。
+- main 侧：独立 worktree `/work/colab-lab-snt4-main` 先 `git fetch <url> main` 再 detach 到 `31c03b7`。
+
+| 侧 | 提交 | 结果 | 总测试 |
+|---|---|---|---|
+| 分支 | `feat/snt4-recalibration-20261204` @`b7ca842` | 25 failed, 1182 passed | 1207 |
+| 现 main（复核） | `31c03b7` | 25 failed, 1197 passed（200.4s） | 1222 |
+
+- **失败集对称差 = 空**：分支独有 0 项、现 main 独有 0 项；25F 与上轮逐项一致（21× `ModuleNotFoundError: mcp_server_colab_exec` + 4× 宿主 `AssertionError`）。无单侧独有失败 → 无需隔离重跑。
+- delta `1e662f9→31c03b7` 触及：`harness/kaggle_lease.py`、`tests/test_claim.py`、`tests/test_kaggle_lease.py`，及 `reports/kaggle-pick-ttl-{foldback,merge}-20261205.md`；**未触及 `harness/recalibrate.py` 与 `tests/test_recalibrate.py`**（recalibrate 文件面零改动）。故总测试 1218→1222（+4 来自 delta 新增用例），失败集不变。
+- 结论：以现 main `31c03b7` 复核，分支仍**未引入回归**，对称差为空。
+
+
 ## 方法总览与推导链
 
 - 模块：`harness/recalibrate.py`（仅标准库，纯函数可回放）。三路可注入输入：SNT-2 版本化参数表 `h1-params-v{N}.json`（与 `lease_params.SEED` 同构）、survival JSONL 租约观测、sessions 汇总 JSON（会话有效运行口径）。
@@ -102,13 +118,14 @@
 |---|---|
 | 定向单测 `tests/test_recalibrate.py` | 8 passed（0.06s） |
 | 分支全量 | 25F / 1182P / 共 1207 |
-| main `1e662f9` 全量 | 25F / 1193P / 共 1218 |
-| 失败集对称差 | 0（完全一致，无回归） |
+| main `1e662f9`（旧基线） | 25F / 1193P / 共 1218 |
+| **现 main `31c03b7`（复核）** | **25F / 1197P / 共 1222** |
+| 失败集对称差（vs 31c03b7） | **0（完全一致，无回归）** |
 | 25F 构成 | 21 × `ModuleNotFoundError: mcp_server_colab_exec`（环境）+ 4 × `AssertionError`（宿主断言） |
 
 ## 结论
 
-定向测试全绿（8/8）；分支与 main `1e662f9` 失败集对称差为空，无回归；报告各节（方法/Φ-RUL-接班口径/校准标红/τ 矩阵/newsvendor/params_v3/影子约束/测试数字）已补齐。只推 `feat/snt4-recalibration-20261204`，未合 main、未部署、未改生产参数。
+定向测试全绿（8/8）；分支与现 main `31c03b7`（及旧基线 `1e662f9`）失败集对称差均为空，无回归；报告各节（方法/Φ-RUL-接班口径/校准标红/τ 矩阵/newsvendor/params_v3/影子约束/测试数字）已补齐。只推 `feat/snt4-recalibration-20261204`，未合 main、未部署、未改生产参数。
 
 SNT4-RECAL-DONE
 
