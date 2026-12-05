@@ -85,3 +85,32 @@ bridge 自身不发 turn_end/stopReason，只把失败当 JSON-RPC error 上抛�
 
 设计取舍：keep `takeoverAttempts=2`/`loadBudget=60s` 不变（L5「死亡确认+加载≤120s」
 判据不破），把「再来一次」上移为租约级重试，受 10m 墙钟与 `leaseRetries` 双重约束。
+
+## seg2 · 定向测试（全部通过）
+
+`go test ./cmd/acp-remote/ -run 'TestFI' -count=1` → ok（7 个新用例，2.87s）：
+
+| 用例 | 覆盖 |
+|---|---|
+| `TestFILedgerSeparatesAttemptsFromWall` | 重试/冷却不占名额；`resetRound` 不伪造 attempts；墙钟耗尽 |
+| `TestFICooldownCandidateWaitedNotBurned` | 冷却候选等到解冻才选中；`cooldownWaits>0`、`attempts=0`；`MIGRATE-COOLDOWN-WAIT` |
+| `TestFICooldownSkipsToHealthyCandidate` | 有健康候选时不空等（<500ms、无冷却等待） |
+| `TestFIExhaustionTeardownKillsSession` | 耗尽向目标租约 kill 同 sid 会话；`attempted=false` 时不动源租约 |
+| `TestFIExhaustionRedrivesOncePendingPrompt` | 在途 prompt → 恰好重驱 1 次；帧带 `recoverable=true` 与 `migration_exhausted_recoverable` |
+| `TestFISurfaceFatalRecoverableDistinguishesCode` | 可恢复 vs 永久失败：`data.recoverable`/`stop_reason` 区分，文案无 `auth_required` |
+| `TestFILoadTimeoutRetriesOnSameLease` | 端到端：load 连续 2 次 i/o timeout 后同租约第 3 次成功——1 次 `MIGRATE-START`、2 次 `MIGRATE-LEASE-RETRY`、0 次 `LOAD-FAILED`/`EXHAUSTED`，turn 续跑并正常 turn_end |
+
+既有回归：`-run "Migrat|Takeover|Load|Exhaust"` → ok（16.9s），L3FIX4 的
+重试/降级/预算用例、F2 的选路用例、`TestMigrateExhaustionSurfacesACPFrames`
+（chunk+error 两帧契约）全部保持通过。
+
+## seg3 · 双侧全量对账
+
+配置：基线 = `f0f697a`（独立克隆 `/tmp/fi-fix/base`，同一 sparse 集），分支 =
+`feat/migration-takeover-retry-20261206`；两侧同一 Go 1.27.4、`GOTOOLCHAIN=local`、
+`go test ./... -count=1 -timeout 1800s`，顺序执行避免端口/临时目录互相污染。
+
+第一轮（sparse 不含 `deploy/`）：两侧失败集完全相同 —— 15 项（13 个 deploy
+脚本类用例 + 2 个包级 FAIL），
+`only-base=[] only-branch=[] symmetric_diff=0`。这 13 项是 sparse 缺 `deploy/`
+造成的采集伪影，与本次改动无关，两侧一致故不影响对称差。
