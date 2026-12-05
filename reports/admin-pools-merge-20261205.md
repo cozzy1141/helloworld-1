@@ -20,7 +20,8 @@
 - Main: 1,197 passed, 25 failed, 1,222 collected.
 - Candidate: 1,197 passed, 25 failed, 1,222 collected.
 - Failure-set symmetric difference: 0; all 25 failures are the pre-existing missing `mcp_server_colab_exec` environment dependency.
-- Candidate pool-directed run: `tests/test_admin_leased_pools.py` passed (70); `tests/test_admin_app.py` had 1 environment-only optional-dependency assertion failure and 70 other tests passed.
+- Candidate pool-directed run: `tests/test_admin_leased_pools.py` passed (22); `tests/test_admin_app.py` had 49 passed and 1 environment-only optional-dependency assertion failure.
+- The missing dependency is `mcp_server_colab_exec`; the same failure is present on main and candidate.
 
 ## Image and smoke evidence
 
