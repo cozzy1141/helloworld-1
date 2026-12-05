@@ -96,4 +96,38 @@ env PYTHONPATH=harness python3 -m pytest -q --tb=short -p no:cacheprovider \
 315 passed in 24.26s
 ```
 
+## seg2 · V3 调和落点（3219 V3 PARTIAL 项，逐项核查）
+
+**核查范围**：`git diff 1e662f9..origin/feat/snt3-wiring-20261205` 中全部带
+`sentinel.`/日志写入的新增行（接线引入的所有事件记录路径）。
+
+| # | 接线点（文件:函数） | 核查证据 | 结论 |
+|---|--------------------|----------|------|
+| 1 | `harness/modelscope_lease.py:ModelscopeLeaseController._record_sentinel_event` | 原实现调 `sentinel.regime_event(None,"record",…)` / `sentinel.record_event(None,event=…)`；`sentinel.record_event` 在 `path=None` 时按 `COLAB_LAB_SENTINEL_EVENT_LOG` 写**旁路 JSONL**，该 env 未设时事件**静默丢弃** | **旁路 → 已改**：直调 `survival_log.record("modelscope", account, lease_id, name, data, ts=now)` |
+| 2 | 事件名映射（同一函数） | `regime` → `SENTINEL_EVENT_REGIME`，`data={regime:"record", mode, pi_version, sentinel:true}`；`lost` → `SENTINEL_EVENT_LOST`，`data={cause:"sentinel_lost", lost:true, successor_needed:false, mode, pi_version, sentinel:true}` | 沿用 SNT-1 `event`/`data{}` 契约；**不用** `EVENT_DEATH`，因 `_retire(lost=True)` 已写 death 行，避免死亡计数重复 |
+| 3 | `modelscope_lease.py:ModelscopeLeaseController._settle_lost_sentinel` | record 模式置 `successor_needed=False` 后调 `_record_sentinel_event(rec, marker, "lost", now)` | 随 #1 统一走 `survival_log.record`（覆盖 wake_exhausted/budget_exhausted/wake_failed/platform_*/register_timeout 共 6 条死亡路径） |
+| 4 | `modelscope_lease.py:ModelscopeLeaseController.start_lease` | 起租处调 `_record_sentinel_event(rec, marker, "regime", now)` | 随 #1 统一走 `survival_log.record` |
+| 5 | `harness/kaggle_lease.py:KaggleLeaseController._apply_sentinel / _settle_lost_sentinel / _sentinel_slot / kaggle_sentinel_mode` | 核查：**无任何日志写入**（只改 rec 内存字段 + `store.upsert`）；Kaggle 事件已由 main SNT-1 埋点经 `survival_log.record` 发出（register_start/death/queued/running/active/alive/draining/successor，行号见 grep 自证） | **本就统一入口**，不改 |
+| 6 | `harness/rotation.py:_drain_exempt_ids / _plan_rotation` 守卫；`harness/rotation_controller.py:_lease_views` | 纯决策/只读回字段（`sentinel/skip_drain`），无日志写入 | **无旁路**，不改 |
+| 7 | `harness/sentinel.py:record_event / regime_event` | 保留给离线单测；`grep -rn "record_event\|regime_event" --include=*.py harness/` → 生产代码 **0 调用点**（仅本模块定义 + modelscope docstring 注释）；docstring 已标注 legacy、生产接线点不得再用 | 不新造并行通道 |
+
+**空 marker 语义不变（本次未触碰）**：改动只换事件落盘通道；
+`normalize_marker` / `is_sentinel` / `drain_exempt` / `marker_lease` 行为未改。
+空或缺 marker ⇒ `_sentinel_row()` 返回 `None` ⇒ 不产生任何事件行 ⇒ 与接线前逐字等价。
+
+**定向自证**（V3 后）：
+
+```
+env PYTHONPATH=harness python3 -m pytest -q -p no:cacheprovider \
+  tests/test_modelscope_lease.py::TakeoverTest
+7 passed in 1.11s
+```
+
+其中 `test_sentinel_regime_event_lands_in_survival_log` 与
+`test_record_marker_logs_loss_and_disables_successor` 断言：事件落生存日志、
+`validate_event(row) == []`（SNT-1 schema 契约齐备）、且
+`COLAB_LAB_SENTINEL_EVENT_LOG` **旁路文件未被创建**。
+
+**未激活声明**：本块未激活任何真实哨兵、未启动任何 kernel、未部署。
+
 SNT3-MERGE-PARTIAL
