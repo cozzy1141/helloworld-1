@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/sessionlog"
 )
 
 func testThreePoolCollector(now *time.Time, collect func() (*ThreePoolState, error)) *Collector {
@@ -111,6 +114,45 @@ func TestCachedThreePoolFallsBackToStaleOnFailureAndPanic(t *testing.T) {
 	}
 }
 
+func TestLoadSessionMetricsFromLifecycleEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.jsonl")
+	now := time.Unix(1700001000, 0)
+	events := []sessionlog.Event{
+		{TS: 1700000000, ID: "a", Kind: sessionlog.KindStart, Backend: "colab-a"},
+		{TS: 1700000010, ID: "a", Kind: sessionlog.KindConnect, Backend: "colab-a"},
+		{TS: 1700000070, ID: "a", Kind: sessionlog.KindDisconnect, Backend: "colab-a"},
+		{TS: 1700000090, ID: "a", Kind: sessionlog.KindResume, Backend: "colab-a"},
+		{TS: 1700000150, ID: "a", Kind: sessionlog.KindEnd, Backend: "colab-a"},
+		{TS: 1700000200, ID: "b", Kind: sessionlog.KindStart, Backend: "kaggle-a"},
+		{TS: 1700000210, ID: "b", Kind: sessionlog.KindConnect, Backend: "kaggle-a"},
+		{TS: 1700000270, ID: "b", Kind: sessionlog.KindEnd, Backend: "kaggle-a", Fail: true, Code: 1},
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := json.NewEncoder(f)
+	for _, e := range events {
+		if err := enc.Encode(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := loadSessionMetrics(path, now)
+	if got["colab"].Samples != 1 || got["colab"].Completed != 1 {
+		t.Fatalf("colab counts = %+v", got["colab"])
+	}
+	if got["colab"].Minutes != 2 || got["colab"].LossMin != 1/3.0 {
+		t.Fatalf("colab durations = %+v", got["colab"])
+	}
+	if got["kaggle"].Completed != 0 || got["kaggle"].Minutes != 1 {
+		t.Fatalf("kaggle failure = %+v", got["kaggle"])
+	}
+}
+
 func TestCollectThreePoolWiresLeaseRuntimeMetrics(t *testing.T) {
 	dir := t.TempDir()
 	policy := filepath.Join(dir, "sched.json")
@@ -142,6 +184,16 @@ func TestCollectThreePoolWiresLeaseRuntimeMetrics(t *testing.T) {
 	}
 }
 
+func TestSurvivalValuesExposeInsufficientSamples(t *testing.T) {
+	v := 0.75
+	if got, n := sampleValue(&v, 2); got != nil || n != 2 {
+		t.Fatalf("insufficient samples = %v/%d", got, n)
+	}
+	if got, n := sampleValue(&v, 5); got == nil || *got != v || n != 5 {
+		t.Fatalf("sufficient samples = %v/%d", got, n)
+	}
+}
+
 func TestCollectThreePoolGatePolicyStatus(t *testing.T) {
 	dir := t.TempDir()
 	tests := []struct {
@@ -153,6 +205,7 @@ func TestCollectThreePoolGatePolicyStatus(t *testing.T) {
 		wantText    string
 	}{
 		{name: "missing", path: filepath.Join(dir, "missing.json"), wantText: "启用门状态未知"},
+		{name: "omitted key", path: filepath.Join(dir, "omitted.json"), body: `{"mode":"observe"}`, wantText: "缺少 floor.include_leased_pools"},
 		{name: "explicit false", path: filepath.Join(dir, "false.json"), body: `{"floor":{"include_leased_pools":false}}`, wantKnown: true, wantText: "启用门未翻牌"},
 		{name: "explicit true", path: filepath.Join(dir, "true.json"), body: `{"floor":{"include_leased_pools":true}}`, wantKnown: true, wantInclude: true, wantText: "启用门已翻牌"},
 		{name: "corrupt", path: filepath.Join(dir, "corrupt.json"), body: `{`, wantText: "启用门状态未知"},
@@ -178,8 +231,8 @@ func TestCollectThreePoolGatePolicyStatus(t *testing.T) {
 
 func TestThreePoolPageContainsSegmentBLabels(t *testing.T) {
 	for _, want := range []string{
-		"S5 启用门已开启", "S5 启用门未开启", "启用门状态未知",
-		"未启用储备池，当前 floor 仅计 Colab", "有效状态", "暂无数据",
+		"S5 启用门已开启", "S5 启用门已关闭", "启用门状态未知",
+		"当前 floor 仅计 Colab", "依据：", "有效状态", "暂无数据",
 	} {
 		if !strings.Contains(Page, want) {
 			t.Fatalf("Page missing %q", want)

@@ -1724,6 +1724,7 @@ body.modal-open .content{overflow:hidden}
   function emptyQueue(){return ''}
 
   function metricValue(v, suffix){return v===null||v===undefined||!isFinite(Number(v))?'暂无数据':(Number(v).toFixed(Number(v)%1?1:0)+(suffix||''))}
+  function survivalValue(v,n){return v===null||v===undefined?'样本不足（'+(Number(n)||0)+'）':metricValue(v)}
   function leaseTime(ts){return ts?new Date(Number(ts)*1000).toLocaleString('zh-CN',{hour12:false}):'暂无数据'}
   function leaseValidity(l){
     if(l.degraded)return '降级，不接新会话';
@@ -1738,14 +1739,14 @@ body.modal-open .content{overflow:hidden}
   function renderThreePool(tp){
     if(!tp)return;
     var g=tp.gate||{}, gateText, floorText;
-    if(!g.known){gateText='启用门状态未知'; floorText='当前 floor 暂无数据';}
-    else if(g.include_leased_pools){gateText='S5 启用门已开启'; floorText='当前 floor '+esc(g.current_floor_count===undefined?'暂无数据':g.current_floor_count);}
-    else{gateText='S5 启用门未开启'; floorText='未启用储备池，当前 floor 仅计 Colab（'+esc(g.current_floor_count===undefined?'暂无数据':g.current_floor_count)+'）';}
-    threePoolGate.innerHTML='<span class="dot '+(g.known&&g.include_leased_pools?'ok':'warn')+'"></span><div><strong>'+gateText+'</strong><p>'+esc(g.text||'启用门状态未知')+' · '+floorText+'</p></div>';
+    if(g.state==='unknown'||(!g.known&&g.state!=='closed')){gateText='启用门状态未知'; floorText='当前 floor 暂无数据';}
+    else if(g.state==='open'||g.include_leased_pools){gateText='S5 启用门已开启'; floorText='当前 floor '+esc(g.current_floor_count===undefined?'暂无数据':g.current_floor_count);}
+    else{gateText='S5 启用门已关闭'; floorText='当前 floor 仅计 Colab（'+esc(g.current_floor_count===undefined?'暂无数据':g.current_floor_count)+'）';}
+    threePoolGate.innerHTML='<span class="dot '+(g.state==='open'?'ok':'warn')+'"></span><div><strong>'+gateText+'</strong><p>'+esc(g.text||'启用门状态未知')+(g.basis?' · 依据：'+esc(g.basis):'')+' · '+floorText+'</p></div>';
     threePoolSources.innerHTML=(tp.sources||[]).map(function(s){var state=s.state==='observed'?'已观测':(s.state==='invalid'?'数据损坏':(s.state==='empty'?'未配置':'暂无数据'));return '<article class="three-pool-source"><h3>'+esc(s.name||s.key)+'</h3><div class="source-state">'+esc(state)+'</div><div class="source-count">'+(s.state==='observed'?esc(s.serviceable)+' 可服务':'—')+'</div><div class="source-meta">租约 '+esc(s.total||0)+' · 活跃/启动 '+esc(s.active_starting||0)+' · 排空 '+esc(s.draining||0)+(s.error?' · '+esc(s.error):'')+'</div></article>'}).join('');
     var by={};(tp.metrics||[]).forEach(function(m){by[m.source]=m});
     threePoolMetrics.innerHTML=(tp.sources||[]).map(function(s){var m=by[s.key]||{};return '<article class="three-pool-metric"><span>'+esc(s.name||s.key)+' · 24h</span><strong>'+esc(metricValue(m.effective_minutes,' 分'))+'</strong><small>有效运行 · 完成率 '+esc(metricValue(m.completion_rate,'%'))+' · 启动 p95 '+esc(metricValue(m.effective_start_p95,'s'))+'</small><small>中断损失 '+esc(metricValue(m.interruption_loss,' 分'))+' · RUL '+esc(metricValue(m.median_rul_s,'s'))+'</small></article>'}).join('');
-    var rows=(tp.leases||[]).map(function(l){return '<tr><td>'+esc(l.source||'—')+'</td><td>'+esc(l.account||'—')+'</td><td>'+esc(l.backend||'—')+'</td><td>'+esc(l.status||'暂无数据')+'</td><td>'+esc(leaseValidity(l))+'</td><td>'+esc(l.role||'—')+'</td><td>'+esc(leaseTime(l.expires_at))+'</td><td>'+esc(metricValue(l.s_h_30m))+' / '+esc(metricValue(l.s_h_2h))+'</td><td>'+esc(metricValue(l.rul_s,'s'))+'</td><td>'+esc(l.busy===undefined?'暂无数据':(l.busy?'是':'否'))+'</td><td>'+(l.sentinel?'<span class="sentinel-badge">哨兵</span> '+esc(l.sentinel_mode||''):'—')+'</td><td>'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td><td>'+esc(leaseTime(l.updated))+'</td></tr>'}).join('');
+    var rows=(tp.leases||[]).map(function(l){return '<tr><td>'+esc(l.source||'—')+'</td><td>'+esc(l.account||'—')+'</td><td>'+esc(l.backend||'—')+'</td><td>'+esc(l.status||'暂无数据')+'</td><td>'+esc(leaseValidity(l))+'</td><td>'+esc(l.role||'—')+'</td><td>'+esc(leaseTime(l.expires_at))+'</td><td>'+esc(survivalValue(l.s_h_30m,l.s_h_30m_samples))+' / '+esc(survivalValue(l.s_h_2h,l.s_h_2h_samples))+'</td><td>'+esc(survivalValue(l.rul_s,l.rul_samples))+'</td><td>'+esc(l.busy===undefined?'暂无数据':(l.busy?'是':'否'))+'</td><td>'+(l.sentinel?'<span class="sentinel-badge">哨兵</span> '+esc(l.sentinel_mode||''):'—')+'</td><td>'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td><td>'+esc(leaseTime(l.updated))+'</td></tr>'}).join('');
     threePoolLeases.innerHTML='<table><thead><tr><th>来源</th><th>账号</th><th>后端</th><th>状态</th><th>有效状态</th><th>角色</th><th>到期时间</th><th>S(H) 30m / 2h</th><th>RUL</th><th>busy</th><th>哨兵</th><th>draining / degraded</th><th>数据时间</th></tr></thead><tbody>'+(rows||'<tr><td colspan="13">暂无租约观测</td></tr>')+'</tbody></table>';
     threePoolFloor.innerHTML=renderFloorSeg(tp.gate||{},tp.sentinel||{},tp.kaggle_budget||{});
   }
@@ -2929,8 +2930,8 @@ body.modal-open .content{overflow:hidden}
   // agent-ops.jsonl，由 bridge agent reconcile 消费。写仅 admin。
   function agentRegLabel(r){
     if(r==='loaded') return '<span class="badge badge-xs badge-success"><span class="dot"></span>已加载</span>';
-    if(r==='unloaded') return '<span class="badge badge-xs badge-outline">已卸载</span>';
-    return '<span class="badge badge-xs badge-outline">未知</span>';
+    if(r==='unloaded') return '<span class="badge badge-xs badge-outline">已停用（未加载）</span>';
+    return '<span class="badge badge-xs badge-outline">未知（未上报）</span>';
   }
   function agentSmokeLabel(sm){
     if(!sm) return '<span class="tl-muted">—</span>';

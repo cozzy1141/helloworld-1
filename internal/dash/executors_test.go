@@ -334,6 +334,9 @@ func TestColabLeaseCardsExpand(t *testing.T) {
 	if _, ok := by["colab-e"]; ok {
 		t.Fatal("stopped 租约不应出卡片")
 	}
+	if by["colab-d"].Status != "active" || !by["colab-d"].Expired {
+		t.Fatalf("过期租约应保留并标记不可服务：%+v", by["colab-d"])
+	}
 
 	a := by["colab-a"]
 	if a.Account != "primary" || a.RoleBadge != "active" || a.Status != "active" {

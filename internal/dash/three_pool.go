@@ -3,6 +3,7 @@ package dash
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -177,8 +178,11 @@ type LeaseDetail struct {
 	Role         string          `json:"role,omitempty"`
 	ExpiresAt    int64           `json:"expires_at,omitempty"`
 	SH30m        *float64        `json:"s_h_30m,omitempty"`
+	SH30mSamples int             `json:"s_h_30m_samples,omitempty"`
 	SH2h         *float64        `json:"s_h_2h,omitempty"`
+	SH2hSamples  int             `json:"s_h_2h_samples,omitempty"`
 	RULSeconds   *float64        `json:"rul_s,omitempty"`
+	RULSamples   int             `json:"rul_samples,omitempty"`
 	Busy         *bool           `json:"busy,omitempty"`
 	Draining     bool            `json:"draining,omitempty"`
 	Degraded     bool            `json:"degraded,omitempty"`
@@ -199,7 +203,9 @@ type FloorContrib struct {
 
 type FloorGate struct {
 	Known                bool           `json:"known"`
-	Configured           bool           `json:"configured"` // include_leased_pools 键是否显式配置
+	Configured           bool           `json:"configured"`      // include_leased_pools 键是否显式配置
+	State                string         `json:"state,omitempty"` // open/closed/unknown
+	Basis                string         `json:"basis,omitempty"`
 	IncludeLeasedPools   bool           `json:"include_leased_pools"`
 	CurrentFloorCount    int            `json:"current_floor_count"`
 	ColabOnlyServiceable int            `json:"colab_only_serviceable"`
@@ -220,6 +226,9 @@ type leaseParamsFile struct {
 		S30m             *float64 `json:"S_30m"`
 		S2h              *float64 `json:"S_2h"`
 		RUL              *float64 `json:"rul_median_s"`
+		S30mSamples      int      `json:"s_h_30m_samples"`
+		S2hSamples       int      `json:"s_h_2h_samples"`
+		RULSamples       int      `json:"rul_samples"`
 		EffectiveMinutes *float64 `json:"effective_minutes_24h"`
 		CompletionRate   *float64 `json:"completion_rate_24h"`
 		StartP95         *float64 `json:"effective_start_p95_s_24h"`
@@ -243,17 +252,26 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 	pol, policyKnown, polErr := sched.LoadPolicyWithStatus(policyPath)
 	out.Sentinel = loadSentinelMarker(sentinelMarkerPath())
 	out.KaggleBudget = loadKaggleBudget(kaggleBudgetPath())
-	if polErr != nil || !policyKnown {
+	if polErr != nil {
+		out.Gate.State = "unknown"
 		out.Gate.Text = "启用门状态未知：策略文件不可读或未明确配置"
-	} else {
+	} else if policyKnown {
 		out.Gate.Known = true
 		out.Gate.Configured = policyKnown
 		out.Gate.IncludeLeasedPools = pol.Floor.IncludesLeasedPools()
 		if out.Gate.IncludeLeasedPools {
+			out.Gate.State, out.Gate.Basis = "open", "策略文件明确配置 true"
 			out.Gate.Text = "启用门已翻牌：当前 floor 按跨池口径计数"
 		} else {
+			out.Gate.State, out.Gate.Basis = "closed", "策略文件明确配置 false"
 			out.Gate.Text = "启用门未翻牌：当前 floor 只计 Colab，Kaggle/ModelScope 仅影子展示"
 		}
+	} else if policyFileObserved(policyPath) {
+		out.Gate.State, out.Gate.Basis = "closed", "策略文件缺少 floor.include_leased_pools，按默认值 false"
+		out.Gate.Text = "启用门关闭：缺少 floor.include_leased_pools，依据默认值 false；当前 floor 只计 Colab"
+	} else {
+		out.Gate.State = "unknown"
+		out.Gate.Text = "启用门状态未知：策略文件缺失或未提供可读配置"
 	}
 	var allLive, colabLive int
 	paramsPath := cfg.LeaseParamsPath
@@ -261,6 +279,7 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 		paramsPath = defaultLeaseParamsPath()
 	}
 	params := loadLeaseParams(paramsPath)
+	eventMetrics := loadSessionMetrics(cfg.SessionEventsPath, time.Now())
 	for _, src := range cSources(cfg) {
 		ss := SupplySource{Key: src.key, Name: src.name, Path: src.path, State: "missing"}
 		sentinelLive := 0
@@ -309,7 +328,7 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 			}
 		}
 		out.Sources = append(out.Sources, ss)
-		out.Metrics = append(out.Metrics, metricFor(src.key, params))
+		out.Metrics = append(out.Metrics, metricFor(src.key, params, eventMetrics[src.key]))
 		counted := ss.Serviceable - sentinelLive
 		if counted < 0 {
 			counted = 0
@@ -329,6 +348,14 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 		return out.Leases[i].Backend < out.Leases[j].Backend
 	})
 	return out
+}
+
+func policyFileObserved(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	return err == nil && len(strings.TrimSpace(string(raw))) > 0
 }
 
 func cSources(cfg Config) []poolSource {
@@ -363,16 +390,47 @@ func detailFor(source string, l leaseRow, p leaseParamsFile, marker SentinelMark
 	for _, x := range p.Leases {
 		if x.Backend == l.Backend && (x.Account == "" || x.Account == l.Account) {
 			d.Busy = x.Busy
-			d.SH30m = x.S30m
-			d.SH2h = x.S2h
-			d.RULSeconds = x.RUL
+			d.SH30m, d.SH30mSamples = sampleValue(x.S30m, x.S30mSamples)
+			d.SH2h, d.SH2hSamples = sampleValue(x.S2h, x.S2hSamples)
+			d.RULSeconds, d.RULSamples = sampleValue(x.RUL, x.RULSamples)
 			break
 		}
 	}
 	return d
 }
-func metricFor(source string, p leaseParamsFile) RuntimeMetric {
+
+const minimumSurvivalSamples = 5
+
+func sampleValue(v *float64, n int) (*float64, int) {
+	if v == nil {
+		return nil, n
+	}
+	if n == 0 {
+		n = 1
+	}
+	if n < minimumSurvivalSamples {
+		return nil, n
+	}
+	return v, n
+}
+
+func metricFor(source string, p leaseParamsFile, events sessionMetric) RuntimeMetric {
 	m := RuntimeMetric{Source: source, Window: "24h", State: "暂无 24h 有效运行数据"}
+	if events.Samples > 0 {
+		m.Samples = events.Samples
+		m.State = "已由 sessions.jsonl 观测"
+		m.EffectiveMinutes = floatPtr(events.Minutes)
+		if events.Ended > 0 {
+			v := float64(events.Completed) / float64(events.Ended)
+			m.CompletionRate = &v
+		}
+		if len(events.Starts) > 0 {
+			v := percentile95(events.Starts)
+			m.EffectiveStartP95 = &v
+		}
+		m.InterruptionLoss = floatPtr(events.LossMin)
+		return m
+	}
 	var n, minutesN, completionN, p95N, lossN, rulN int
 	var minutes, completion, p95, loss, rul float64
 	for _, x := range p.Leases {
@@ -425,6 +483,24 @@ func metricFor(source string, p leaseParamsFile) RuntimeMetric {
 		m.MedianRULSeconds = &v
 	}
 	return m
+}
+
+func floatPtr(v float64) *float64 { return &v }
+
+func percentile95(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	v := append([]float64(nil), values...)
+	sort.Float64s(v)
+	i := int(math.Ceil(float64(len(v))*0.95)) - 1
+	if i < 0 {
+		i = 0
+	}
+	if i >= len(v) {
+		i = len(v) - 1
+	}
+	return v[i]
 }
 
 func providerMatches(source, provider string) bool {
