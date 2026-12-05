@@ -1,0 +1,1 @@
+{"bundle_sha256": "a5d0223886245cfc848efdfd2057c275423e028fd4d13c914c00f6e19326630b", "event": "regime", "lease_id": "colab-lab-pi180merge-20261205", "main_head": "f7b8da4dd0467b8e420e7a90fbb658bc23fc5948", "mode": "merge-handoff", "pi_version": "1.8.0", "provider": "colab-lab", "regime": "pi 1.5.2 -> pi 1.8.0", "ts": 1796433660}

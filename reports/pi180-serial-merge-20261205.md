@@ -95,3 +95,48 @@ pin 定向子集（`test_kaggle_lease.py test_claim.py test_executor_lease.py`�
 `fd9023f37494b0edfa032a000f440aabffbd9563`（fix）。
 满足双侧测试对账硬门后，将以快进方式把当前 merge 分支推到远端 main；
 推送后以显式 URL 回读 main，并做两个 merge commit 的祖先检查。
+
+## 段 6：main 与 GHCR 证据
+
+已将 `merge/pi180-serial-20261205` 快进推到 main；推送前 main 仍为
+`31c03b772b4e1e79b24e2e9ff643e192859d47c9`，推后显式 URL 回读为
+`f7b8da4dd0467b8e420e7a90fbb658bc23fc5948`。两个 merge commit 均通过祖先检查。
+
+GHCR 匿名 registry manifest 证据：tag `f7b8da4` 可解析，OCI index digest
+为 `sha256:530a14de1ca7653bdf639efdae7937d6dc19146624c3ddc44d1ec2c7f7b4a71e`；
+`latest` 回读同一 digest，linux/amd64 子 manifest 可解析，镜像 config label
+`org.opencontainers.image.revision` 为完整 main SHA。镜像标签符合 docker.yml 的
+`latest` + `<short-sha>` 规则。环境没有 docker，未执行 docker pull、容器重启或
+容器 healthy 声明；这些动作交给部署侧按 handoff 判据执行。
+
+## 段 7：bundle 校验、ACP 冒烟与部署 handoff
+
+从 bundle URL 下载的 `/tmp/pi-acp-pkg-a5d02238.cjs` sha256 为
+`a5d0223886245cfc848efdfd2057c275423e028fd4d13c914c00f6e19326630b`，`node --check`
+通过。使用本地 npm 安装的 pi 1.8.0 与该 bundle 启动 ACP 驱动；initialize 成功，
+但 session/new 返回 `Authentication required: Configure an API key or log in with
+an OAuth provider`，因此裸 prompt 与 bash 工具 prompt 均未达到 end_turn。ACP 冒烟门
+失败，不能宣称运行时冒烟通过。
+
+部署侧 handoff 判据：新镜像 digest 可解析且与 Actions 记录一致；容器 healthy；
+新租约 bootstrap 下载 bundle 后 sha256 等于 `a5d02238...26630b`；ACP 裸 prompt
+和 bash 工具 prompt 都返回 end_turn 且含助手文本；全部满足后，才把生产 pin 从
+1.5.2 切到 1.8.0并重启生产容器。本租约未执行生产 pin 切换或容器重启。
+
+## 段 8：sentinel regime 事件与回滚
+
+`harness/sentinel.py` 提供代码级 `record_event`/`regime_event` 登记面。
+本报告随 merge 分支提交 `reports/pi180-serial-regime-event.jsonl`，记录
+`pi 1.5.2 -> pi 1.8.0`、bundle `a5d02238...26630b`、时点、租约和新 main 头；
+该文件是合入证据，不代表部署侧运行时生存日志已经写入。生产切换完成后由部署侧
+按同一登记机制写运行时事件。
+
+若 ACP 或部署 handoff 失败，回滚面为按当前 main 的两个 merge commit 反向提交，
+回到 `31c03b772b4e1e79b24e2e9ff643e192859d47c9`；判据是 `git merge-base --is-ancestor`
+两 merge commit 与目标回滚头均核对，并确认生产 pin 恢复 1.5.2。当前因 ACP
+凭据缺失，报告末行采用 PARTIAL。
+
+- 后端落点：GitHub `main`
+- 租约：`colab-lab-pi180merge-20261205`
+
+COLAB-PI180-MERGE-PARTIAL
