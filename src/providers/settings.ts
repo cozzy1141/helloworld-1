@@ -219,7 +219,11 @@ export function loadSettings(
  * render a specific, non-transient degradation notice (V12b) instead of
  * pretending the write succeeded.
  */
-export type SettingsSaveCode = "STORAGE_UNAVAILABLE" | "STORAGE_WRITE_FAILED" | "SECRET_BLOCKED";
+export type SettingsSaveCode =
+  | "STORAGE_UNAVAILABLE"
+  | "STORAGE_WRITE_FAILED"
+  | "SECRET_BLOCKED"
+  | "VAULT_KEY_WRITE_FAILED";
 
 export interface SettingsSaveResult {
   ok: boolean;
@@ -233,9 +237,79 @@ export const SETTINGS_SAVE_FAILED_MESSAGE =
   "保存失败：浏览器本地存储不可写（配额已满或隐私模式）。本次修改仅在当前会话内存中生效，刷新后会丢失。";
 
 /**
+ * Shown when the vault-mode write of the provider key did not land (locked
+ * vault, no `put` seam, or a storage failure). The non-secret fields and the
+ * session-sink value still applied (fail-open), but in vault mode the sink
+ * value alone is unreadable by the provider call site, so the operator must
+ * unlock the vault and save again. Never contains key material.
+ */
+export const VAULT_KEY_WRITE_FAILED_MESSAGE =
+  "保存失败：金库未解锁或不可写，API key 未落入金库。本次修改仅在当前会话内存中生效；解锁金库后重新保存即可写入。";
+
+/**
+ * Structural seam for the vault-mode key write: exactly the `put` face of
+ * `CredentialResolver` (host-credentials.ts) that vault initialization uses
+ * for the verifier entry, narrowed so this module needs no concrete import.
+ */
+export interface VaultKeyWriteResolver {
+  readonly source: string;
+  readonly locked: boolean;
+  put?(key: string, plaintext: string): Promise<void>;
+}
+
+/**
+ * Vault-mode write path for the provider key (OA-VAULT-KEYFIX, 2026-12-06).
+ *
+ * `saveSettings` above is synchronous and therefore only ever reaches the
+ * session sink; in vault mode the provider call site reads *only* the vault
+ * entry under the credential key, so a key saved that way resolved as
+ * `UNKNOWN_KEY` until now (3558 OBS-1 preparation). This async companion is
+ * the missing write half: it puts the same in-memory value through the same
+ * `resolver.put` face as the initialization verifier, so a lock/unlock cycle
+ * reads the key back from the vault.
+ *
+ * Semantics:
+ *   - No resolver, or `source !== "vault"` (explicit `env` rollback): no-op
+ *     success — the sink/localStorage behaviour of `saveSettings` is the
+ *     whole contract there and is unchanged (G0: env fallback retained).
+ *   - Vault mode but locked, or the resolver has no `put` seam: fail-visible
+ *     (`VAULT_KEY_WRITE_FAILED`), nothing is written and no env downgrade
+ *     happens. The caller keeps running on the in-memory value (fail-open
+ *     for the turn, loud for the operator), matching `saveSettings`.
+ *   - Vault mode unlocked: `put(credentialKey, apiKey)` — including the
+ *     empty string when the operator cleared the field, which overwrites any
+ *     previous entry with an empty plaintext that resolves as UNKNOWN_KEY
+ *     rather than silently resurrecting the old key.
+ *
+ * The plaintext is handed to the resolver's memory only; it is never logged,
+ * serialized, or embedded in the result.
+ */
+export async function persistSettingsKeyToVault(
+  settings: AppSettings,
+  resolver: VaultKeyWriteResolver | null | undefined,
+  credentialKey: string = SETTINGS_CREDENTIAL_KEY,
+): Promise<SettingsSaveResult> {
+  if (!resolver || resolver.source !== "vault") return { ok: true };
+  if (typeof resolver.put !== "function" || resolver.locked) {
+    return { ok: false, code: "VAULT_KEY_WRITE_FAILED", message: VAULT_KEY_WRITE_FAILED_MESSAGE };
+  }
+  const apiKey = typeof settings.apiKey === "string" ? settings.apiKey : "";
+  const key = typeof credentialKey === "string" && credentialKey ? credentialKey : SETTINGS_CREDENTIAL_KEY;
+  try {
+    await resolver.put(key, apiKey);
+    return { ok: true };
+  } catch {
+    return { ok: false, code: "VAULT_KEY_WRITE_FAILED", message: VAULT_KEY_WRITE_FAILED_MESSAGE };
+  }
+}
+
+/**
  * Persist settings. The key is written to the session sink; localStorage gets
  * only the public projection. If the projection somehow still contained the key
- * the write is refused rather than leaking it.
+ * the write is refused rather than leaking it. In vault mode this synchronous
+ * path is only half of the save: the app additionally calls
+ * `persistSettingsKeyToVault` so the same value lands in the vault entry the
+ * provider call site reads (OA-VAULT-KEYFIX, 2026-12-06).
  *
  * Fail-open is preserved (the turn must keep running on the in-memory value),
  * but a failure is *reported* to the caller so the UI can show it — silently

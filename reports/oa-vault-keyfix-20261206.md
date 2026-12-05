@@ -38,5 +38,22 @@ vault 模式下 `saveSettings()` 只把 API key 写内存 `SecretSink`，而生�
   已删入口仍不存在核查；密钥面扫描（仅哨兵串）。
 - seg5：终报定稿（实际落点 hostname 与后端、逐段推送回读）。
 
-状态：seg0 骨架（本段）。
+状态：seg0 骨架完成，seg1 实现中。
+
+## seg1 写路径实现
+
+- `src/providers/settings.ts`：新增 `VAULT_KEY_WRITE_FAILED` 结果码、
+  `VAULT_KEY_WRITE_FAILED_MESSAGE`（不含密钥材料）与异步面
+  `persistSettingsKeyToVault(settings, resolver, credentialKey?)`：vault 模式经
+  `resolver.put(OA_PROVIDER_API_KEY, apiKey)` 落金库（与初始化 verifier 同一
+  `put` 面）；无 resolver / `source!==vault`（env 回滚）为 no-op 成功，env 兜底
+  语义不变；锁定 / 无 `put` 缝 / 写失败为 fail-visible，不降级 env；空 key 写入
+  空明文覆盖旧条目（解析为 UNKNOWN_KEY，不复活旧 key）。同步 `saveSettings()`
+  签名与 sink/公共投影落盘语义不变。
+- `src/app/wave3-app.tsx`：`applySettings` 保存后在 vault 模式补写金库
+  （按值去重，失败经既有 `settingsSaveError` 告警面可见）；生成路径在解析前
+  补完成未落库的写入（仅写不读，返回值仍只来自金库条目/env 回滚，锁定/损坏
+  仍 fail-closed）。去重引用只存「已落库值」标量，不新增密钥副本面。
+- 本段自检：双 tsc（root + app）rc=0。定向测试在 seg2。
+
 OA-VAULT-KEYFIX-PARTIAL
