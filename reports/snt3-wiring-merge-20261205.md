@@ -248,4 +248,49 @@ SYMMETRIC_DIFFERENCE=0
 | `tests/test_modelscope_lease.py::TakeoverTest` | +2 | `test_record_marker_logs_loss_and_disables_successor`、`test_sentinel_regime_event_lands_in_survival_log` |
 | `tests/test_rotation.py::DrainExemptWiringTest` | +2 | `test_marker_hit_exempts_drain_and_historical_field_does_not`、`test_empty_marker_matches_missing_marker_baseline` |
 
+### 4.4 接线定向测试复跑（候选侧）
+
+```
+env PYTHONPATH=harness python3 -m pytest -q -p no:cacheprovider \
+  tests/test_sentinel.py tests/test_kaggle_lease.py tests/test_modelscope_lease.py \
+  tests/test_rotation.py tests/test_rotation_controller.py
+315 passed in 11.01s          # 五个接线相关文件全绿
+
+env PYTHONPATH=harness python3 -m pytest -q -p no:cacheprovider \
+  tests/test_sentinel.py tests/test_modelscope_lease.py tests/test_kaggle_lease.py \
+  tests/test_rotation.py -k "sentinel or marker"
+26 passed, 192 deselected
+```
+
+与**实现期基线 21 passed** 的差为 **+5**：实现期新增用例 2 条（`19+2=21`），
+本轮同选择集 `19+7=26`，多出的 5 条即 4.3 表中 kaggle +3、rotation +2；
+既有 19 条 SNT-1 sentinel 用例一条未减（4.2 对称差 0 佐证）。
+
+### 4.5 启用门 4 项逐项核对（结论：全部保持关闭/不变）
+
+| # | 门 | 核查命令与结果 | 结论 |
+|---|----|----------------|------|
+| ① | `floor.include_leased_pools` 保持关闭且不改其读取逻辑 | `grep -rn "include_leased_pools" --include=*.py harness/ \| wc -l` → **0**（该键只存在于 supervisor `sched.json` 与历史报告，代码侧无读取点→本合入不可能改动它） | 关闭不变 |
+| ② | `evaluate_supply` 默认 `enabled=False` 不变 | `harness/supply_policy.py:742 def evaluate_supply(…, enabled: bool = False, …)`；`git diff main <cand> -- harness/supply_policy.py` → **空** | 不变 |
+| ③ | 储备不计入 floor 语义不变 | `SupplyState.gross_gap = floor - serviceable - in_flight`（`supply_policy.py:528-529`，储备/Colab 另作补货来源）；`supply_policy.py` 整体 diff 为空 | 不变 |
+| ④ | 接线只写 shadow/生存日志：不扣预算、不进全局计数、不建租约 | `git diff main <cand> -- harness/ \| grep "^+" \| grep -cE "budget\.\|consume\(\|start_lease\(\|create_lease\|metrics\.\|COUNTER"` → **0**；接线只改 `rec` 内存字段 + `store.upsert` + `survival_log.record` | 符合 |
+
+补充：`harness/sched.py`、`harness/admin_pools.py`、`harness/hazard.py`、`harness/recalibrate.py`
+diff 均为空 —— 本合入未触碰启用门逻辑与 SNT-2/SNT-4 实现。
+
+### 4.6 第三轮（最终落地）rebase SHA
+
+| 旧（feat 原链） | **最终重放（以此为准）** | 提交 |
+|----|----|------|
+| `cbfe52d` | `b1ec87a` | docs: add snt3 wiring lane checkpoint |
+| `4906e8c` | `2d8f909` | feat: wire sentinel policy into kaggle lease ticks |
+| `9ea8e4a` | `b4c805c` | feat: wire record mode into modelscope lease events |
+| `73f01b5` | `dfe4ed1` | checkpoint: report skeleton + push-chain proof |
+| `e6dbb8d` | `0585b54` | feat: colab drain-exempt recognized by rotation plan |
+| `231986b` | `6057f61` | docs: finalize bilateral reconciliation report |
+| — | `720e560` | **fix: V3 调和（seg2 落点）** |
+
+（seg1/seg3 表中的 SHA 是前两轮容器的重放产物；三轮合入的**树内容逐位相同**，
+`d6c464c` 三次一致即证。以本节为最终准据。）
+
 SNT3-MERGE-PARTIAL
