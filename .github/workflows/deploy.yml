@@ -129,8 +129,11 @@ jobs:
 
       - name: edit 离线端到端（v37 · 脚本化模型重放 baseline 实测调用序列）
         run: python3 tests/offline_edit_e2e.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-62d421990d.js --out reports/edit-offline-e2e-v37
+      # v38 的 find 相对路径语义只存在于升级后的旧 bundle：6b43af336f 含旧 v38
+      # helper 但无 __piGrepV38RelativeFind，新 T10 相对路径断言会红（run
+      # 47547772679 / 47543595663）。回测 pin 到升级产物 977。
       - name: grep/find 检索工具回测（v38）
-        run: python3 tests/grep_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-d174332543.js --out reports/grep-backtest-v38
+        run: python3 tests/grep_backtest.py --js tests/fixtures/legacy-index/index-977f244e94.js --baseline-js tests/fixtures/legacy-index/index-d174332543.js --out reports/grep-backtest-v38
 
       - name: 用量会计回测（v39 · 终态回填/回合会话汇总/费用口径）
         run: python3 tests/usage_ledger_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-12fa006187.js --out reports/usage-ledger-v39
