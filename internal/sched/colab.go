@@ -9,6 +9,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/logx"
 )
 
 // 本文件是"Colab 调度模块"的状态面：
@@ -396,6 +398,11 @@ type ColabAdmission struct {
 	Lease   ColabLease
 	Drain   ColabControl
 	Health  ColabHealth
+	// —— MEM-1 投影准入的结构化字段（判定日志与验收对账用） ——
+	MemEstMB       int64 // 本次会话采用的 est（画像 p90 与声明值取大）
+	MemReservedMB  int64 // 该后端在途预留的 est_mb 合计
+	MemProjectedMB int64 // 已用 + 预留合计 + 本次 est 的投影值
+	MemLimitMB     int64 // MaxMemUsedPct × MemTotal 的上限
 }
 
 // normalizeLeaseKind 把租约类别归一化；空/未知返回 ""。
@@ -461,6 +468,21 @@ func (m *Manager) ColabExecAdmission(c Candidate, now time.Time) ColabAdmission 
 }
 
 func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) ColabAdmission {
+	return m.colabAdmissionMem(c, now, sessionSlots, 0, 0)
+}
+
+// ColabAdmissionMem 是带 MEM-1 投影准入的会话准入：在既有内存门之外，
+// 用 (MemTotal-MemAvail)+reservedMB+estMB ≤ MaxMemUsedPct×MemTotal 做投影判定。
+func (m *Manager) ColabAdmissionMem(c Candidate, now time.Time, estMB, reservedMB int64) ColabAdmission {
+	return m.colabAdmissionMem(c, now, true, estMB, reservedMB)
+}
+
+// ColabExecAdmissionMem 是一次性任务版本的投影准入（不查会话保留槽位）。
+func (m *Manager) ColabExecAdmissionMem(c Candidate, now time.Time, estMB, reservedMB int64) ColabAdmission {
+	return m.colabAdmissionMem(c, now, false, estMB, reservedMB)
+}
+
+func (m *Manager) colabAdmissionMem(c Candidate, now time.Time, sessionSlots bool, estMB, reservedMB int64) ColabAdmission {
 	kind := c.LeaseKind()
 	if kind == "" {
 		return ColabAdmission{Admitted: true, RemainingS: -1, Code: WaitReasonOK}
@@ -628,6 +650,22 @@ func (m *Manager) colabAdmission(c Candidate, now time.Time, sessionSlots bool) 
 		if usedPct > pol.MaxMemUsedPct {
 			return reject(WaitReasonResourcePressureMem, fmt.Sprintf("%s memory %.0f%% > %.0f%%", label, usedPct, pol.MaxMemUsedPct))
 		}
+	}
+	// MEM-1 投影准入门：已用 + 在途预留合计 + 本次 est 不超过 MaxMemUsedPct×总内存。
+	// estMB/reservedMB 都为 0 时与旧行为逐字一致（不触发投影门）。
+	if c.MemTotalMB > 0 && (estMB > 0 || reservedMB > 0) {
+		used := c.MemTotalMB - c.MemAvailMB
+		projected := used + reservedMB + estMB
+		limit := int64(float64(c.MemTotalMB) * pol.MaxMemUsedPct / 100)
+		adm.MemEstMB, adm.MemReservedMB = estMB, reservedMB
+		adm.MemProjectedMB, adm.MemLimitMB = projected, limit
+		if projected > limit {
+			logMemAdmit(c.Name, label, false, used, reservedMB, estMB, projected, limit, c.MemTotalMB, pol.MaxMemUsedPct)
+			return reject(WaitReasonResourcePressureMem, fmt.Sprintf(
+				"%s memory projected %dMB (used %d + reserved %d + est %d) > limit %dMB (%.0f%% of %dMB)",
+				label, projected, used, reservedMB, estMB, limit, pol.MaxMemUsedPct, c.MemTotalMB))
+		}
+		logMemAdmit(c.Name, label, true, used, reservedMB, estMB, projected, limit, c.MemTotalMB, pol.MaxMemUsedPct)
 	}
 	if c.CPU > 0 && c.Load1 > float64(c.CPU)*pol.MaxLoadPerCPU {
 		return reject(WaitReasonResourcePressureCPU, fmt.Sprintf("%s load %.2f > %.2f", label, c.Load1,
@@ -1148,4 +1186,17 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// memAdmitLogger 是判定日志的 logger 来源；测试可替换以捕获输出。
+var memAdmitLogger = logx.Default
+
+// logMemAdmit 输出 MEM-1 投影准入的结构化判定日志（放行/拒绝原因、投影值、
+// 预留合计、画像 est、上限），供验收与影子对照直接 grep。
+func logMemAdmit(backend, label string, admitted bool, used, reservedMB, estMB, projected, limit, totalMB int64, maxPct float64) {
+	memAdmitLogger().Info("mem_admit",
+		"backend", backend, "kind", label, "admitted", admitted,
+		"used_mb", used, "reserved_mb", reservedMB, "est_mb", estMB,
+		"projected_mb", projected, "limit_mb", limit,
+		"mem_total_mb", totalMB, "max_mem_used_pct", maxPct)
 }

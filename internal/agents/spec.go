@@ -355,6 +355,9 @@ func driverEnvWhitelist(d Driver) string {
 		}
 		add(d.Auth.BaseURLEnv)
 	}
+	// MEM-1 声明通道：派发侧的 est_mb / lane 声明经这两个 env 转发到远端。
+	add("BRIDGE_EST_MB")
+	add("BRIDGE_LANE")
 	return strings.Join(keys, ",")
 }
 

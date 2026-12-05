@@ -298,6 +298,9 @@ type Policy struct {
 	// 用指针 + omitempty：没有显式配置时 SavePolicy 不新增字段，
 	// 保持既有 sched.json 生成器输出逐字不变；nil 时用内置默认值。
 	Plateau *PlateauPolicy `json:"plateau,omitempty"`
+	// MemProfile 是 MEM-1 内存画像可配覆盖段（agent 类 × lane 类 p90）。
+	// nil 时完全用代码常量播种值（memprofile.go），不改变既有行为。
+	MemProfile *MemProfilePolicy `json:"mem_profile,omitempty"`
 }
 
 // FloorPolicy 是「服务容量地板」的计数口径。
