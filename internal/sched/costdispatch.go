@@ -168,6 +168,11 @@ type CostBreakdown struct {
 	HazardPenalty    float64
 	ColdStartPenalty float64
 	PackReward       float64
+	// PinAffinityBonus 是 PIN-1 prefer 模式的亲和奖励成本项（分钟等价，>=0，
+	// 越大越倾向选中 pin 目标租约）。这是新增成本项，不改动 H2 既有公式
+	// 的其它项；候选未带亲和（Candidate.PinAffinity==0）时该项为 0，分数与
+	// 改动前逐字一致。pin 本身是候选过滤，不从这里走。
+	PinAffinityBonus float64
 
 	// SurvivalGain 是存活增益 = ExpectedEffectiveMin。
 	SurvivalGain float64
@@ -285,14 +290,20 @@ func costScore(c Candidate, inflight int, now time.Time) CostBreakdown {
 	if c.Sessions > 0 {
 		b.PackReward = packRewardPerUsedSessionMin * float64(c.Sessions)
 	}
+	// PIN-1 亲和奖励新成本项（prefer 模式）：由候选上的 PinAffinity 带入。
+	b.PinAffinityBonus = c.PinAffinity
+	if b.PinAffinityBonus < 0 {
+		b.PinAffinityBonus = 0
+	}
 
 	// 权重。
 	b.TierWeight = tierWeight(c.Tier)
 	b.ProviderWeight = providerWeightShadow(c.LeaseKind())
 	b.ProviderWeightReserved = providerWeightTable(c.LeaseKind())
 
-	// score = max(0, 存活增益 - 成本) × 权重
-	net := b.SurvivalGain - (b.TauCost + b.QueueCost + b.HazardPenalty + b.ColdStartPenalty) + b.PackReward
+	// score = max(0, 存活增益 - 成本 + 亲和奖励) × 权重
+	// （亲和奖励是新增正项，H2 既有成本项与公式结构不动）
+	net := b.SurvivalGain - (b.TauCost + b.QueueCost + b.HazardPenalty + b.ColdStartPenalty) + b.PackReward + b.PinAffinityBonus
 	if net < 0 {
 		net = 0
 	}

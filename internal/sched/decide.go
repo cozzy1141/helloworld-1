@@ -45,6 +45,10 @@ const (
 	WaitReasonAgentUnsupported     = "agent_unsupported"
 	WaitReasonRemoteDisabled       = "remote_disabled"
 	WaitReasonAffinityWait         = "affinity_wait"
+	// PIN-1 pin 原因码：strict 候选过滤未命中 / 代次不符 / strict 排队超时。
+	WaitReasonPinMismatch   = "pin_mismatch"
+	WaitReasonPinGeneration = "pin_generation_mismatch"
+	WaitReasonPinTimeout    = "pin_timeout"
 )
 
 // waitReasonText 是原因码的一句话中文说明（sched why 的 wait_reason 行用）。
@@ -92,6 +96,12 @@ func WaitReasonText(code string) string {
 		return "远端已被禁用"
 	case WaitReasonAffinityWait:
 		return "在等 affinity 后端恢复"
+	case WaitReasonPinMismatch:
+		return "pin 目标租约不在当前候选集（strict 候选过滤未命中）"
+	case WaitReasonPinGeneration:
+		return "pin 代次与租约当前代次不符，pin 失效"
+	case WaitReasonPinTimeout:
+		return "strict pin 排队超时，目标租约一直未通过硬门"
 	default:
 		return "未知原因"
 	}
@@ -120,6 +130,11 @@ var waitReasonPriority = []string{
 	WaitReasonRemoteDisabled,
 	WaitReasonAgentUnsupported,
 	WaitReasonBackendNotConfigured,
+	// pin 原因码排在末尾：pin 只是候选过滤/等待附加因，真正的硬门原因
+	// （租约临期/排空/冷却等）优先级更高，仍由既有顺序裁决。
+	WaitReasonPinMismatch,
+	WaitReasonPinGeneration,
+	WaitReasonPinTimeout,
 }
 
 // pickWaitReasonCode 按优先级从一组原因码里取主因；没有码时返回 ""。
@@ -195,6 +210,10 @@ type Candidate struct {
 	LeaseStatus    string
 	LeaseExpiresAt int64
 	Accelerator    string
+	// PinAffinity 是 PIN-1 prefer 模式给该候选附加的亲和奖励（分钟等价的
+	// 成本项，越大越倾向选中）。0 表示无亲和；由调用方在装配候选时按 pin
+	// 目标租约填入。pin 本身是候选过滤，不混进这个字段。
+	PinAffinity float64
 	// Draining 是租约文件里的排空标志（热轮转）：该租约不再接新会话，
 	// 但已有会话的接续不受影响。由 buildSchedCandidates 从租约文件打上；
 	// 准入本身仍以 ColabAdmission 读 lease 文件为准，这里只做展示/排障。
