@@ -44,6 +44,7 @@ import {
   catalogSnapshot,
   loadSettings,
   modelOptions,
+  persistSettingsKeyToVault,
   saveSettings,
   type AppSettings,
   type SettingsSaveResult,
@@ -413,6 +414,13 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   /** Non-null after a settings write failed: rendered as a persistent alert (V12b). */
   const [settingsSaveError, setSettingsSaveError] = useState<SettingsSaveResult | null>(null);
+  /**
+   * OA-VAULT-KEYFIX: last apiKey value known to have landed in the vault entry
+   * (null = none known this session). Dedupes the per-keystroke save path and
+   * lets the generation path complete a pending write exactly once. Holds no
+   * key material beyond what `settings` state already holds.
+   */
+  const vaultPersistedKeyRef = useRef<string | null>(null);
   /** A4 R-d′: the mirror's last failed write, read on every render (setSessions
    *  and setSessionRev re-render right after the failing call, so no new
    *  subscription machinery is needed). */
@@ -482,6 +490,29 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     // successful write clears the notice; the in-memory value always applies
     // (fail-open), and the notice never carries key material.
     setSettingsSaveError(saved.ok ? null : saved);
+    // OA-VAULT-KEYFIX: in vault mode the sink write above is invisible to the
+    // provider call site (it reads only the vault entry), so land the same
+    // value through the resolver's `put` face — the same face vault
+    // initialization uses for the verifier. Env mode is a no-op inside the
+    // helper. A failure is loud, never a silent env downgrade.
+    const vaultResolver = services.credentialResolver;
+    if (
+      vaultResolver?.source === "vault" &&
+      typeof vaultResolver.put === "function" &&
+      next.apiKey !== vaultPersistedKeyRef.current
+    ) {
+      const writtenKey = next.apiKey;
+      void persistSettingsKeyToVault(next, vaultResolver, services.credentialKey).then((vaultSaved) => {
+        if (vaultSaved.ok) {
+          vaultPersistedKeyRef.current = writtenKey;
+          setSettingsSaveError((current) =>
+            current?.code === "VAULT_KEY_WRITE_FAILED" ? null : current,
+          );
+        } else {
+          setSettingsSaveError(vaultSaved);
+        }
+      });
+    }
     const modelChanged =
       next.provider !== settings.provider || next.modelId !== settings.modelId;
     if (modelChanged) {
@@ -735,6 +766,25 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     // Provider call-site adoption (14C3, kept across the beautify refactor): default
     // env mode returns the settings key verbatim; vault mode is fail-closed and
     // never falls back to env.
+    // OA-VAULT-KEYFIX: complete a not-yet-landed vault write for the current
+    // in-memory key before resolving, so save-then-generate cannot race the
+    // async put. This writes only — the value returned below still comes
+    // exclusively from the vault entry (or the env rollback), never from the
+    // sink, and a locked/corrupt vault still fails closed at resolve.
+    const generationResolver = services.credentialResolver;
+    if (
+      generationResolver?.source === "vault" &&
+      typeof generationResolver.put === "function" &&
+      active.apiKey &&
+      active.apiKey !== vaultPersistedKeyRef.current
+    ) {
+      const healSaved = await persistSettingsKeyToVault(
+        active,
+        generationResolver,
+        services.credentialKey,
+      );
+      if (healSaved.ok) vaultPersistedKeyRef.current = active.apiKey;
+    }
     try {
       active = {
         ...active,
