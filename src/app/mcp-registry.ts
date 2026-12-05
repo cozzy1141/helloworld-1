@@ -334,6 +334,7 @@ export class McpToolRegistry implements McpUiRegistryApi {
       route: this.route,
       fetchImpl: this.fetchImpl,
       timeoutMs: this.timeoutMs,
+      protocolVersion: config.protocol,
     });
     try {
       const info = await client.initialize();

@@ -24,6 +24,7 @@ import {
   filterMcpUiTools,
   needsApproval,
 } from "../src/ui/McpToolsPanel.tsx";
+import { McpServerConfig } from "../src/ui/McpServerConfig.tsx";
 
 class MemoryStorage implements McpStorageLike {
   private readonly rows = new Map<string, string>();
@@ -70,14 +71,19 @@ test("server config: add / edit / delete with confirmation, localStorage persist
   const added = registry.addConfig({
     name: "Demo Server",
     url: "https://mcp.example.test/mcp",
+    protocol: "2026-07-28",
     authHeader: { name: "X-Api-Key", value: "test-token" },
   });
   assert.equal(added.id, "demo_server");
+  assert.equal(added.protocol, "2026-07-28");
+  assert.ok(storage.raw().includes("2026-07-28"), "protocol version must be persisted");
   assert.equal(registry.getConfigs().length, 1);
   // Write-side contract (reports/oa-vault-write-contract-20261201.md): the
   // header NAME is persisted, the value never is. A store rebuilt in the same
   // session still resolves the value from the session secret sink.
-  assert.equal(new McpServerConfigStore(storage).get("demo_server")?.authHeader?.value, "test-token");
+  const reloaded = new McpServerConfigStore(storage).get("demo_server");
+  assert.equal(reloaded?.protocol, "2026-07-28");
+  assert.equal(reloaded?.authHeader?.value, "test-token");
   assert.ok(
     !storage.raw().includes("test-token"),
     "secret must NOT be persisted in localStorage (it lives in session memory only)",
@@ -120,6 +126,20 @@ test("server config: add / edit / delete with confirmation, localStorage persist
     () => registry.addConfig({ name: "Bad", url: "https://mcp.example.test/mcp", authHeader: { name: "Authorization: Bearer", value: "test-token" } }),
     /鉴权头名称/,
   );
+  assert.throws(
+    () => registry.addConfig({ name: "Bad", url: "https://mcp.example.test/mcp", protocol: "2030-01-01" as "2025-06-18" }),
+    /协议版本/,
+  );
+});
+
+test("server config UI exposes both protocol versions and renders the saved selection", () => {
+  const registry = new McpToolRegistry({ storage: new MemoryStorage(), autoConnect: false });
+  registry.addConfig({ name: "Versioned", url: "https://mcp.example.test/mcp", protocol: "2026-07-28" });
+  const html = renderToStaticMarkup(createElement(McpServerConfig, { registry }));
+  assert.ok(html.includes('data-testid="mcp-config-protocol"'));
+  assert.ok(html.includes('<option value="2025-06-18">2025-06-18</option>'));
+  assert.ok(html.includes('<option value="2026-07-28">2026-07-28</option>'));
+  assert.ok(html.includes("MCP 协议：2026-07-28"));
 });
 
 test("connection status: timeout / HTTP error / handshake failure get distinct messages", async () => {
@@ -184,14 +204,14 @@ test("connection status: timeout / HTTP error / handshake failure get distinct m
 });
 
 test("proxy handshake uses /api/mcp/<id> only and never sends the local auth value", async () => {
-  const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+  const seen: Array<{ url: string; headers: Record<string, string>; protocol?: string }> = [];
   const fetchImpl: typeof fetch = async (input, init) => {
     const headers: Record<string, string> = {};
     new Headers((init as RequestInit).headers).forEach((value, key) => {
       headers[key] = value;
     });
-    seen.push({ url: String(input), headers });
-    const body = JSON.parse(String((init as RequestInit).body)) as { id: number; method: string };
+    const body = JSON.parse(String((init as RequestInit).body)) as { id: number; method: string; params?: { protocolVersion?: string } };
+    seen.push({ url: String(input), headers, protocol: body.params?.protocolVersion });
     const result =
       body.method === "initialize"
         ? { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "stub", version: "1" } }
@@ -209,6 +229,7 @@ test("proxy handshake uses /api/mcp/<id> only and never sends the local auth val
   registry.addConfig({
     name: "demo",
     url: "https://secret-upstream.example/mcp",
+    protocol: "2026-07-28",
     authHeader: { name: "X-Api-Key", value: "test-token" },
   });
   const status = await registry.testConnection("demo");
@@ -216,6 +237,7 @@ test("proxy handshake uses /api/mcp/<id> only and never sends the local auth val
   assert.ok(seen.every((item) => item.url.includes("/api/mcp/demo")), "browser must use the Worker route");
   assert.ok(seen.every((item) => !item.url.includes("secret-upstream.example")), "browser must not dial upstream");
   assert.ok(seen.every((item) => !Object.values(item.headers).some((value) => value.includes("test-token"))));
+  assert.equal(seen.find((item) => item.protocol)?.protocol, "2026-07-28");
 });
 
 test("read-only tool can be called directly; write tool is blocked until approved", async () => {

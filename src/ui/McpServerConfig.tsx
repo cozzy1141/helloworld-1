@@ -20,6 +20,8 @@ import type { FormEvent, ReactElement } from "react";
 
 import {
   maskMcpSecret,
+  MCP_PROTOCOL_VERSIONS,
+  type McpProtocolVersion,
   type McpServerConfigInput,
   type McpUiRegistryApi,
 } from "../mcp/serverConfig.ts";
@@ -42,6 +44,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
   const writeState = registry.getWriteState?.();
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
+  const [protocol, setProtocol] = useState<McpProtocolVersion>("2025-06-18");
   const [headerName, setHeaderName] = useState("");
   const [headerValue, setHeaderValue] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -52,6 +55,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
   function resetForm(): void {
     setName("");
     setUrl("");
+    setProtocol("2025-06-18");
     setHeaderName("");
     setHeaderValue("");
     setEditingId(null);
@@ -71,7 +75,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
               value: headerValue || existing?.authHeader?.value || "",
             }
           : undefined;
-      input = { name, url, ...(authHeader ? { authHeader } : {}) };
+      input = { name, url, protocol, ...(authHeader ? { authHeader } : {}) };
       if (editingId) registry.updateConfig(editingId, input);
       else registry.addConfig(input);
       resetForm();
@@ -115,6 +119,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
                   </span>
                 </div>
                 <div style={styles.note}>URL：{config.url}</div>
+                <div style={styles.note}>MCP 协议：{config.protocol}</div>
                 <div style={styles.note}>
                   鉴权头：{config.authHeader?.name ?? "无"} · {config.authHeader ? MASK : "未配置"}
                 </div>
@@ -156,6 +161,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
                       setEditingId(config.id);
                       setName(config.name);
                       setUrl(config.url);
+                      setProtocol(config.protocol ?? "2025-06-18");
                       setHeaderName(config.authHeader?.name ?? "");
                       setHeaderValue("");
                       setFormError(null);
@@ -224,6 +230,17 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
             placeholder="https://mcp.example.com/mcp"
             style={styles.input}
           />
+        </label>
+        <label style={styles.label}>
+          MCP 协议版本
+          <select
+            data-testid="mcp-config-protocol"
+            value={protocol}
+            onChange={(event) => setProtocol(event.target.value as McpProtocolVersion)}
+            style={styles.input}
+          >
+            {MCP_PROTOCOL_VERSIONS.map((version) => <option key={version} value={version}>{version}</option>)}
+          </select>
         </label>
         <label style={styles.label}>
           鉴权头名称（可选）

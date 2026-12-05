@@ -67,6 +67,8 @@ export interface McpInitializeResult {
   [key: string]: unknown;
 }
 
+export type McpProtocolVersion = "2025-06-18" | "2026-07-28";
+
 export interface McpClientOptions {
   /** Allowlisted server id. The browser only ever sends this id. */
   server: string;
@@ -79,7 +81,7 @@ export interface McpClientOptions {
   /** Per-request timeout in ms. Default 30000. */
   timeoutMs?: number;
   /** Protocol version requested in `initialize`. Default `2025-06-18`. */
-  protocolVersion?: string;
+  protocolVersion?: McpProtocolVersion;
   /** Client identity sent in `initialize`. */
   clientInfo?: { name: string; version: string };
   /** Capabilities advertised in `initialize`. Default `{}`. */
@@ -156,7 +158,8 @@ interface JsonRpcResponse {
 }
 
 const DEFAULT_ROUTE = "/api/mcp";
-const DEFAULT_PROTOCOL = "2025-06-18";
+const DEFAULT_PROTOCOL: McpProtocolVersion = "2025-06-18";
+const SUPPORTED_PROTOCOLS: readonly McpProtocolVersion[] = ["2025-06-18", "2026-07-28"];
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_LIST_PAGES = 50;
 
@@ -226,7 +229,11 @@ export class McpClient {
     this.route = (options.route ?? DEFAULT_ROUTE).replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS;
-    this.protocolVersion = options.protocolVersion ?? DEFAULT_PROTOCOL;
+    const protocol = options.protocolVersion ?? DEFAULT_PROTOCOL;
+    if (!(SUPPORTED_PROTOCOLS as readonly string[]).includes(protocol)) {
+      throw new McpProtocolError(`不支持的 MCP 协议版本: ${protocol}`);
+    }
+    this.protocolVersion = protocol;
     this.clientInfo = options.clientInfo ?? { name: "one-agent", version: "1.0.0" };
     this.capabilities = options.capabilities ?? {};
     this.authToken = options.authToken?.trim() || undefined;
@@ -269,7 +276,10 @@ export class McpClient {
         { beforeInit: true },
       )) as McpInitializeResult;
       if (result && typeof result.protocolVersion === "string") {
-        this.protocolVersion = result.protocolVersion;
+        if (!(SUPPORTED_PROTOCOLS as readonly string[]).includes(result.protocolVersion)) {
+          throw new McpProtocolError(`服务器返回不支持的 MCP 协议版本: ${result.protocolVersion}`);
+        }
+        this.protocolVersion = result.protocolVersion as McpProtocolVersion;
       }
       this.initResult = result;
       await this.notify("notifications/initialized", {}, signal);

@@ -67,6 +67,10 @@ export interface McpStorageLike {
   removeItem(key: string): void;
 }
 
+export type McpProtocolVersion = "2025-06-18" | "2026-07-28";
+
+export const MCP_PROTOCOL_VERSIONS: readonly McpProtocolVersion[] = ["2025-06-18", "2026-07-28"];
+
 export interface McpAuthHeaderInput {
   /** Header name (e.g. `X-API-Key`). Never a browser request header in this UI. */
   name: string;
@@ -79,6 +83,8 @@ export interface McpServerConfigInput {
   name: string;
   /** Upstream Streamable HTTP endpoint (https), metadata for the operator. */
   url: string;
+  /** MCP protocol requested during initialize. */
+  protocol?: McpProtocolVersion;
   authHeader?: McpAuthHeaderInput;
 }
 
@@ -97,6 +103,8 @@ export interface PersistedMcpServerRecord {
   id: string;
   name: string;
   url: string;
+  /** Protocol requested during initialize. Older records omit it. */
+  protocol?: McpProtocolVersion;
   /** Header name only; the value lives in the session `SecretSink`. */
   authHeader?: { name: string };
 }
@@ -139,6 +147,12 @@ export interface McpConfigValidation {
   error?: string;
 }
 
+function validateProtocol(raw: unknown): McpProtocolVersion | undefined {
+  return typeof raw === "string" && (MCP_PROTOCOL_VERSIONS as readonly string[]).includes(raw)
+    ? raw as McpProtocolVersion
+    : undefined;
+}
+
 /** Header-name grammar, shared by the form validator and the hydration path. */
 const HEADER_NAME = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 
@@ -162,7 +176,9 @@ export function validateMcpServerConfig(input: McpServerConfigInput): McpConfigV
   const url = typeof input?.url === "string" ? input.url.trim() : "";
   const urlError = validateUrl(url);
   if (urlError) return { error: urlError };
-  const config: McpServerConfigInput = { name, url };
+  const protocol = input?.protocol === undefined ? "2025-06-18" : validateProtocol(input.protocol);
+  if (!protocol) return { error: "MCP 协议版本不受支持" };
+  const config: McpServerConfigInput = { name, url, protocol };
   if (input.authHeader) {
     const headerName = input.authHeader.name?.trim() ?? "";
     const headerValue = input.authHeader.value ?? "";
@@ -189,13 +205,15 @@ function hydratePersistedRecord(
   const url = typeof record.url === "string" ? record.url.trim() : "";
   const urlError = validateUrl(url);
   if (urlError) return { error: urlError };
+  const protocol = record.protocol === undefined ? "2025-06-18" : validateProtocol(record.protocol);
+  if (!protocol) return { error: "MCP 协议版本非法" };
   const header = record.authHeader;
   const headerName = header && typeof header.name === "string" ? header.name.trim() : "";
-  if (!headerName) return { config: { name, url } };
+  if (!headerName) return { config: { name, url, protocol } };
   if (!HEADER_NAME.test(headerName)) return { error: "鉴权头名称非法" };
   const value = header && typeof header.value === "string" ? header.value : "";
   if (value.length > 2048) return { error: "鉴权头值过长" };
-  return { config: { name, url, authHeader: { name: headerName, value } } };
+  return { config: { name, url, protocol, authHeader: { name: headerName, value } } };
 }
 
 /** Never call this with a secret in a log line — it is only for persistence/render. */
@@ -253,6 +271,7 @@ export class McpServerConfigStore {
       id: config.id,
       name: config.name,
       url: config.url,
+      protocol: config.protocol,
       ...(config.authHeader ? { authHeader: { name: config.authHeader.name } } : {}),
     };
   }
@@ -386,6 +405,7 @@ export class McpServerConfigStore {
     const merged: McpServerConfigInput = {
       name: patch.name ?? current.name,
       url: patch.url ?? current.url,
+      protocol: patch.protocol ?? current.protocol,
       ...(patch.authHeader !== undefined
         ? { authHeader: patch.authHeader }
         : current.authHeader
