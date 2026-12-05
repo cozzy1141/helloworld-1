@@ -28,3 +28,41 @@
   `git diff --stat origin/main..HEAD -- '*.go'` empty; all 20 changed files
   are under reports/). The merge lands feat's reports/evidence and records
   this reconciliation; no list-ux or mobile semantics are dropped.
+
+## Conflict disposition (union; no side's semantics dropped)
+
+Rebase replayed 8 feat commits onto d57484f. Stops and resolutions:
+
+1. `reports/dash-mobile-20261205.md` add/add at e7751f4, then content
+   conflicts at 63e0882 / 3db8de3 / 4f583a9: main already carries the feat
+   report's final form (landed via d18049c) while feat commits are earlier
+   intermediate drafts. Union = keep main final text, keep feat-unique
+   lines (the 63e0882 resume record). Intermediate commits became empty
+   and were dropped by git automatically.
+2. `internal/dash/page.go` at 4371cca, hunk 1: feat context re-adds
+   `:root[data-device=mobile] .kill{width:36px;height:36px}`, which main
+   deliberately deleted (44px rule in the <=640px block replaces it).
+   Kept main: the 36px override is NOT resurrected.
+3. `internal/dash/page.go` at 4371cca, hunk 2 (trailing <=640px block):
+   feat subset vs main superset — main adds `label:has(> input[type=radio])`,
+   `.kill{44px}`, `.menu button{44px}`, list-ux controls
+   (`.card-toggle`, `.grid-more`, `.pager-btns .btn`) and the following
+   `@media (max-width:760px)` tbl-stack/data-label block. Kept main
+   superset verbatim; every feat rule already exists inside it.
+4. Shared <=640px block + trailing admin-override block auto-merged:
+   byte-identical between feat@4371cca and main@d18049c (evidence PNG/JSON
+   files also byte-identical; verified by per-file blob comparison).
+5. 9983e22 (remove kill-36/menu-40 mobile overrides; add radio-label,
+   kill/menu 44px) and 5e0ca4b: git dropped both as "patch contents already
+   upstream" — d18049c contains the same removals/additions.
+6. cc15f57 report conflict: union = feat final appendix (V5/V6 correction,
+   root-cause note, `-fixed` evidence) appended after main text, plus the
+   rebase resume record. `reports/dash-mobile-fix-20261205.md`: main's
+   skeleton superseded by feat final sections 1-7 (same 30-target data,
+   expanded); its section-6 "main did not touch internal/dash" claim is
+   historical (pre-list-ux) and is superseded by this report.
+7. Preserved-semantics spot checks on merged tree (page.go): tbl-stack x18,
+   data-label x20, `.btn/.filter-chip/.input/.kill/.menu button` 44px rules,
+   `.tbl-wrap{overflow-x:auto}`, radio-label rule present; kill-36 and
+   menu-40 mobile overrides absent. List-ux pagination/on-demand rendering,
+   three-pool gate/sentinel/floor code: untouched (zero code diff).
