@@ -38,8 +38,15 @@ Colab 官方口径是 idle timeout 只在代码执行终止后计时。现版 bo
 
 ## 实验设计
 
-待补充单账号 A/B、观测和判定细节。
+由主代理在控制面排期执行，不在本 lane 切生产：同一账号 A/B 依次创建两台租约，一台旧模式、一台阻塞模式。两组均只做空闲观测，每组至少 60 分钟。记录 bootstrap 完成时间、每次心跳、维护请求及其排队延迟、kernel/serve 退出时间和 runtime 释放时间。
+
+每次死亡按 `idle reclaim`、`12h cap`、`其他` 分类；若是其他，保留 Colab/API、serve 日志尾和控制面错误分类。阻塞组生存时间与既有 idle KM 基线（中位 6.1 分钟）比较，报告中位数、10 分钟死亡率、删失样本和死因分布。判据是阻塞组中位存活至少 30 分钟，且 kill、probe、workspace sync、凭据同步和 npm ci 维护路径无破坏；同时满足才建议启用。
+
+实验期间默认维护策略是 `queue`。每次维护请求必须记录请求时刻、实际执行时刻和完成时刻，以量化阻塞造成的延迟。若 queue 造成不可接受延迟，主代理另行选择 interrupt 或 bridge 通道，并保留对应语义和对照数据。
 
 ## 验证记录
 
-待补充定向测试、全量测试及与 main 基线的失败集对账。
+- 定向命令：`pytest -q tests/test_executor_lease.py`
+- 结果：87 passed，rc=0；证据文件：`/tmp/colab-blocking-targeted.out`
+- 覆盖：默认渲染保持 `BOOTSTRAP_BLOCKING_DEFAULT=False`、环境开关、阻塞超时、30 秒心跳格式、PID 死亡非零退出和日志尾输出。
+- 全量测试及与 main 基线的失败集对账：待执行（实现与报告已推送后进行）。
