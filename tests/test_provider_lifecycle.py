@@ -240,6 +240,46 @@ def test_dash_state_publishes_balance_runway_state(tmp_path):
     assert TOKEN not in dash_path.read_text()
 
 
+def test_dash_state_matches_frozen_contract_schema(tmp_path):
+    # 冻结契约：provider/kind/updated_at/backends/events 必备，
+    # backends 子项含 name/state/exec_endpoint/region/size/balance，
+    # events 子项含 ts/kind/note；旧扁平键向后兼容保留。
+    provider = FakeProvider()
+    lc = make_lifecycle(tmp_path, provider, token_source=lambda delivery: TOKEN)
+    lc.onboard(spec())
+    lc.onboard(prov.ProvisionSpec(provider="fakebox", name="fb-2", region="r1", size="s"))
+    dash_path = tmp_path / "dash.json"
+    dash = lc.publish_dash_state(dash_path, name="fb-1")
+    # —— 契约键集 ——
+    assert {"provider", "kind", "updated_at", "backends", "events"} <= set(dash)
+    assert dash["provider"] == "fakebox"
+    assert dash["kind"] == prov.KIND_RESIDENT
+    assert isinstance(dash["updated_at"], int)
+    assert dash["updated_at"] == dash["updated"]  # 与旧键同值
+    # —— backends：该 provider 全部记录，按 name 定序 ——
+    assert isinstance(dash["backends"], list)
+    assert [b["name"] for b in dash["backends"]] == ["fb-1", "fb-2"]
+    fb1 = dash["backends"][0]
+    assert fb1["state"] == pl.STATE_ACTIVE
+    assert fb1["exec_endpoint"] == "fakebox:inst-1"
+    assert fb1["region"] == "r1" and fb1["size"] == "s"
+    assert fb1["balance"] == {"amount": 100.0, "runway_h": 12.5}
+    # —— events：history 映射为 {ts,kind,note} ——
+    assert isinstance(dash["events"], list) and dash["events"]
+    for ev in dash["events"]:
+        assert {"ts", "kind", "note"} <= set(ev)
+        assert isinstance(ev["ts"], int) and isinstance(ev["kind"], str) and ev["kind"]
+    assert any(ev["kind"] == pl.STATE_ACTIVE for ev in dash["events"])
+    # —— 向后兼容旧键 ——
+    for old in ("updated", "name", "profile", "state", "balance", "runway_h",
+                "amount", "instance_id", "region", "size", "exec_endpoint", "version"):
+        assert old in dash, old
+    assert dash["state"] == pl.STATE_ACTIVE and dash["runway_h"] == 12.5
+    on_disk = json.loads(dash_path.read_text())
+    assert on_disk == dash
+    assert TOKEN not in dash_path.read_text()
+
+
 # —— leased adapters 接口对齐 ——
 
 

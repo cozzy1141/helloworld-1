@@ -565,27 +565,67 @@ class ProviderLifecycle:
     def publish_dash_state(self, dash_path: str | Path, *, provider_name: str = "", name: str = "") -> dict[str, Any]:
         """把 resident provider 的 balance/runway/state 写到 dash 状态文件。
 
-        文件 schema（三池页读取，字段无秘密）：
-        {updated, provider, name, kind, profile, state, balance:{amount,runway_h}|null,
-         instance_id, region, size, exec_endpoint}
+        文件 schema（冻结契约 + 向后兼容，字段无秘密）：
+        契约键 ``provider/kind/updated_at/backends/events`` 必备，其中
+        ``backends`` 为该 provider 全部记录的数组，每项含
+        ``{name,state,exec_endpoint,region,size,balance:{amount,runway_h}}``
+        （另带 ``provider/kind/profile/instance_id`` 镜像字段）；
+        ``events`` 为所选记录 ``history`` 的 ``{ts,kind,note}`` 列表
+        （``kind`` 取 history 的 state）。旧扁平键
+        ``{version,updated,name,profile,state,balance,runway_h,amount,
+        instance_id,region,size,exec_endpoint}`` 全部保留，``updated_at``
+        与 ``updated`` 同值（int 秒），存量三池页读取不受影响。
         """
         provider_name = provider_name or self.provider.name
+        doc = self.store.load()
+        rows_all = [r for r in doc["records"].values() if r.get("provider") == provider_name]
         if name:
             rec = self._require(provider_name, name)
+        elif rows_all:
+            rec = max(rows_all, key=lambda r: int(r.get("updated") or 0))
         else:
-            doc = self.store.load()
-            rows = [r for r in doc["records"].values() if r.get("provider") == provider_name]
-            if not rows:
-                raise LifecycleError(f"no lifecycle record for provider {provider_name!r}")
-            rec = max(rows, key=lambda r: int(r.get("updated") or 0))
+            raise LifecycleError(f"no lifecycle record for provider {provider_name!r}")
         try:
             bal = self.provider.balance()
         except Exception:  # noqa: BLE001 — dash 发布不因余额查询失败而整体失败
             bal = None
         instance = rec.get("instance") or {}
+        # backends：该 provider 全部记录（按 name 定序），确保所选 rec 在列
+        rows = sorted(rows_all, key=lambda r: str(r.get("name") or ""))
+        if not any(r.get("name") == rec.get("name") for r in rows):
+            rows = [rec, *rows]
+
+        def _backend(r: dict[str, Any]) -> dict[str, Any]:
+            inst = r.get("instance") if isinstance(r.get("instance"), dict) else {}
+            return {
+                "name": r.get("name"),
+                "provider": r.get("provider"),
+                "kind": r.get("kind"),
+                "profile": r.get("profile"),
+                "state": r.get("state"),
+                "instance_id": inst.get("id"),
+                "exec_endpoint": inst.get("exec_endpoint"),
+                "region": inst.get("region"),
+                "size": inst.get("size"),
+                "balance": {
+                    "amount": bal.get("amount") if isinstance(bal, dict) else None,
+                    "runway_h": bal.get("runway_h") if isinstance(bal, dict) else None,
+                },
+            }
+
+        events = [
+            {
+                "ts": int(h.get("ts") or 0) if isinstance(h, dict) else 0,
+                "kind": str(h.get("state") or h.get("note") or "") if isinstance(h, dict) else "",
+                "note": str(h.get("note") or "") if isinstance(h, dict) else "",
+            }
+            for h in (rec.get("history") or [])
+        ]
+        now = int(self._now())
         dash = {
             "version": STORE_VERSION,
-            "updated": int(self._now()),
+            "updated": now,
+            "updated_at": now,
             "provider": rec.get("provider"),
             "name": rec.get("name"),
             "kind": rec.get("kind"),
@@ -598,6 +638,8 @@ class ProviderLifecycle:
             "region": instance.get("region") if isinstance(instance, dict) else None,
             "size": instance.get("size") if isinstance(instance, dict) else None,
             "exec_endpoint": instance.get("exec_endpoint") if isinstance(instance, dict) else None,
+            "backends": [_backend(r) for r in rows],
+            "events": events,
         }
         _atomic_write_json(Path(dash_path).expanduser(), dash)
         return dash

@@ -64,7 +64,7 @@ def test_spec_defaults_match_contract():
     assert spec.relay_url.endswith("/register-prized")
     assert spec.suspend_ttl == "2h"
     assert spec.roots == "/work,/tmp"
-    assert pb.pi_version_from_package(spec.pi_package) == "1.5.2"
+    assert pb.pi_version_from_package(spec.pi_package) == "1.8.0"
     assert spec.profile == pb.PROFILE_VM_SYSTEMD
 
 
@@ -108,7 +108,7 @@ def test_vm_systemd_install_script_contents():
     # Node 22 + npm 装 pi
     assert "node-v${NODE_VERSION}-linux-${arch}.tar.xz" in script or "nodejs.org/dist" in script
     assert "npm install -g --prefix /usr/local" in script
-    assert "1.5.2" in script
+    assert "1.8.0" in script
     # artifacts sha256 校验落盘：清单里每个工件的 url+sha 都应出现
     manifest = json.loads((ROOT / "harness" / "artifacts-colab.json").read_text())
     for art in manifest["artifacts"]:

@@ -54,10 +54,9 @@ TOKEN_DELIVERIES = (TOKEN_FILE, TOKEN_NONCE_CLAIM)
 #: relay 注册路由基址；具体 provider 路由为 ``<base>/register-<provider>``。
 DEFAULT_RELAY_BASE = "wss://code.stickland.top/v1/tunnel"
 
-#: pi 版本沿用任务共享契约口径 1.5.2（参数化，单点可改）。注：存量
-#: executor_lease/kaggle bootstrap 现行默认是 1.8.0，本模块不改动它们，
-#: 只在新通用路径上用契约口径；如 bridge 侧确认以 1.8.0 为准，改这一行即可。
-DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.5.2"
+#: pi 版本与生产 pin / 存量 executor_lease·kaggle bootstrap 默认一致（1.8.0，
+#: 参数化单点可改）；改这一行即切换通用路径的 pi 版本。
+DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"
 DEFAULT_NODE_VERSION = "22.14.0"
 DEFAULT_SUSPEND_TTL = "2h"
 DEFAULT_ROOTS = "/work,/tmp"
@@ -91,7 +90,7 @@ def validate_service_name(name: str) -> str:
 
 
 def pi_version_from_package(package: str) -> str:
-    """从 ``@scope/pi-coding-agent@1.5.2`` 提取版本号；取不到返回空。
+    """从 ``@scope/pi-coding-agent@1.8.0`` 提取版本号；取不到返回空。
 
     从 executor_lease._pi_version_from_package 抽出（实现一字不改），
     executor_lease 现委托到这里，避免两处口径漂移。
