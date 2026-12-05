@@ -49,4 +49,6 @@ Colab 官方口径是 idle timeout 只在代码执行终止后计时。现版 bo
 - 定向命令：`pytest -q tests/test_executor_lease.py`
 - 结果：87 passed，rc=0；证据文件：`/tmp/colab-blocking-targeted.out`
 - 覆盖：默认渲染保持 `BOOTSTRAP_BLOCKING_DEFAULT=False`、环境开关、阻塞超时、30 秒心跳格式、PID 死亡非零退出和日志尾输出。
-- 全量测试及与 main 基线的失败集对账：待执行（实现与报告已推送后进行）。
+全量测试采用两种方式验证：直接执行 `pytest -q tests/` 在 feat 和 `origin/main` 都达到 600 秒命令上限，均记录为未完成而不是通过。随后用相同的逐文件 runner 对 55 个测试文件逐一执行，每文件 pytest 超时阈值 45 秒；两侧均只有 `tests/test_snt2_hazard_estimator.py` 超时。feat 与 main 各有 25 个失败 nodeid，集合差异为 0；feat-only 和 main-only 均为空。feat 的 `test_admin_app.py` 初次文件运行超过 45 秒，重跑完成为 1 failed、49 passed，唯一失败与 main 相同，均为环境中未安装 `mcp_server_colab_exec` 的可选依赖状态检查。
+
+证据文件：`reports/colab-blocking-bootstrap-20261205-test-evidence.txt`。完整输出另保存在本次执行环境的 `/tmp/colab-blocking-feat-full.out`、`/tmp/colab-blocking-main-full.out`；定向输出为 `/tmp/colab-blocking-targeted.out`。
