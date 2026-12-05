@@ -38,6 +38,12 @@ import { resolveProviderCredential } from "../providers/credential.ts";
 import type { CredentialResolver, SecretSource } from "../execution/host-credentials.ts";
 import { resolveEntrySecretSource } from "./entry-secret-source.ts";
 import { attemptUsageId, UsageLedger } from "../providers/metering.ts";
+import {
+  attachSubagentUsageRecorder,
+  createSubagentUsageSink,
+  subagentRunFromResult,
+  type SubagentUsageSink,
+} from "../providers/subagentUsage.ts";
 import { createProviderRegistry, type ProviderRegistry } from "../providers/registry.ts";
 import {
   catalogMeta,
@@ -119,6 +125,13 @@ export interface Wave3AppOptions {
    * Omitted for a brand-new session, which generates a fresh UUID.
    */
   opencodeSessionId?: string;
+  /**
+   * Host-provided subagent runtime (`window.__piSub`-shaped: `run`/`runMany`).
+   * When present — or when the host page already published `__piSubRuntime` /
+   * `__piSub` on globalThis — finished runs are folded into the session usage
+   * ledger under `subagent:<id>:<seq>` (P1-2 residual D2). Absent → no-op.
+   */
+  subagentRuntime?: object;
 }
 
 export interface Wave3Services {
@@ -148,6 +161,10 @@ export interface Wave3Services {
   catalogAsOf: string;
   /** Frozen usage/cost ledger fed by every Pi assistant message. */
   usage: UsageLedger;
+  /** Delegated runs recorded into `usage` as `subagent:<id>:<seq>` entries. */
+  recordSubagentUsage?: SubagentUsageSink;
+  /** True when a host subagent runtime was found and wrapped at boot. */
+  subagentRuntimeAttached?: boolean;
   systemPrompt: string;
   runCommand?: (command: string, buffer: TerminalBuffer) => Promise<void>;
   /** Tool-call loop bound to the injected browser backends and this session's budget. */
@@ -203,6 +220,29 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     },
   });
   usage.setActiveModel(initialSettings.provider, initialSettings.modelId);
+  // P1-2 residual (postmerge D2): the subagent sink/attach pair was test-only
+  // because no app entry wired it. Create the sink over this session's ledger
+  // (catalog pricing for the boot model) and wrap any host subagent runtime
+  // that is actually present; metering failures never break boot/delegation.
+  const recordSubagentUsage: SubagentUsageSink = createSubagentUsageSink({
+    ledger: usage,
+    provider: initialSettings.provider,
+    model: initialSettings.modelId,
+    priceCost: makePriceCost(catalog, initialSettings.provider, initialSettings.modelId, {}),
+  });
+  const subagentRuntimeCandidate =
+    options.subagentRuntime ??
+    (globalThis as { __piSubRuntime?: object; __piSub?: object }).__piSubRuntime ??
+    (globalThis as { __piSub?: object }).__piSub;
+  let subagentRuntimeAttached = false;
+  if (subagentRuntimeCandidate && typeof subagentRuntimeCandidate === "object") {
+    try {
+      attachSubagentUsageRecorder(subagentRuntimeCandidate, recordSubagentUsage);
+      subagentRuntimeAttached = true;
+    } catch {
+      subagentRuntimeAttached = false;
+    }
+  }
   const approvals = new ApprovalController({ mode: "ask" });
   const terminal = new TerminalBuffer();
   terminal.pushLine("system", "Wave 3 shell ready · MCP via Worker (Streamable HTTP) · sandbox = WebContainer/Pyodide");
@@ -286,6 +326,8 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     catalog,
     catalogAsOf,
     usage,
+    recordSubagentUsage,
+    subagentRuntimeAttached,
     systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     ...(runCommand ? { runCommand } : {}),
     ...(toolLoop ? { toolLoop } : {}),
@@ -422,6 +464,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [generation, setGeneration] = useState<GenerationState>(idleGeneration);
   const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
   const busyRef = useRef(false);
+  const subagentFallbackSeq = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   // OBS-1 Stop/Retry (3432): the last failed generation request in this
   // session, kept so the Retry entry can re-send the identical prompt with
@@ -815,6 +858,21 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       if (event.type === "tool_execution_end") {
         const output = safeError(toolResultText(event.result), active.apiKey).slice(0, 500);
         terminal.pushLine(event.isError ? "stderr" : "stdout", `[tool:${event.toolName}] ${output || (event.isError ? "failed" : "ok")}`);
+        // P1-2 residual (D2): a delegated subagent's spend lives on its own
+        // child messages / `details.subagent` record, never in this turn's
+        // assistant usage. Offer the result to the subagent sink so it lands
+        // as `subagent:<id>:<seq>` in the same ledger (no-op without usage).
+        if (event.toolName === "subagent") {
+          try {
+            subagentFallbackSeq.current += 1;
+            const run = subagentRunFromResult(event.result, `legacy-sub-${subagentFallbackSeq.current}`);
+            if (run && services.recordSubagentUsage?.({ ...run, turnId })) {
+              setUsageSnapshot(services.usage.snapshot());
+            }
+          } catch {
+            // Metering must never break the generation path.
+          }
+        }
       }
       if (event.type === "message_update") {
         const update = event.assistantMessageEvent;
