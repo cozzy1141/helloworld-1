@@ -55,6 +55,11 @@ export function pyodideWorkerMain(): void {
     | { type: "exec"; id: string; code: string; packages?: string[] }
     | { type: "flush" };
 
+  // Mounted to IDBFS so writes survive a page reload. Kept inline (not a
+  // module constant) because this function is serialized with `toString()`
+  // into a Blob Worker, where module scope does not exist.
+  const PERSISTED_MOUNTS = ["/tmp", "/home/pyodide"];
+
   const scope = self as unknown as {
     onmessage: ((event: { data?: unknown }) => void) | null;
     postMessage: (message: unknown) => void;
@@ -117,12 +122,19 @@ export function pyodideWorkerMain(): void {
           const fs = runtime?.FS;
           const idbfs = fs?.filesystems?.IDBFS;
           if (!fs || !idbfs) throw new Error("Pyodide IDBFS is unavailable");
-          try {
-            fs.mkdir("/tmp");
-          } catch {
-            // Pyodide commonly creates /tmp during startup.
+          // Persist every directory a user naturally writes into. `/tmp` was the
+          // only mount before, but Python's HOME and default CWD is
+          // `/home/pyodide` — so `open('f','w')`, `~/f` and `/home/pyodide/f`
+          // landed on MEMFS and vanished on reload (3257 FAIL). Each mount is a
+          // separate IDBFS rooted at its mountpoint, so both survive refresh.
+          for (const path of PERSISTED_MOUNTS) {
+            try {
+              fs.mkdir(path);
+            } catch {
+              // Pyodide commonly creates /tmp and /home/pyodide during startup.
+            }
+            fs.mount(idbfs, {}, path);
           }
-          fs.mount(idbfs, {}, "/tmp");
           await syncFilesystem(true);
           post({ type: "ready" });
         } catch (error) {
