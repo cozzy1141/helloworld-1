@@ -34,12 +34,22 @@ Do not touch merge/snt4-20261205 or lane 3404 work. Do not change floor.include_
 - current main at skeleton time: f5260efbd1903f04b270558c1686f1f46291bfc4
 - merge/snt4-20261205 at skeleton time: 43b315eed0203fb9813f85951494569386a5e419 (not in main)
 
+## SNT-4 landing (serial guard satisfied)
+
+- SNT-4 merge landed on main at 2026-12-05T14:43Z: merge commit e9dcae8dd467193a6a75b0871bfa2dc51b677c54 (`merge: SNT-4 recalibration adaptation into main (feat/snt4-recalibration-20261204 @ecf4447, bilateral failure-set symdiff 0)`), incorporating merge/snt4-20261205 head 00dac16fef0beff0cc867d60f18b0db6550d16ef. Verified: `merge-base --is-ancestor origin/merge/snt4-20261205 origin/main` = YES; e237987 (prior head) also ancestor.
+- SNT-4 lane then pushed one docs-only commit 9bddea9356dba1130f109280782aa44fdf0a2118 (reports/snt4-merge-20261205.md only, SNT4-MERGE-DONE). Current main at rebase time = 9bddea9. harness/tests identical between e9dcae8 and 9bddea9 (diff name-only = that one report).
+- Polling: ls-remote every ~2-5 min from 13:35Z; landed at ~14:43Z (within the ~90 min guard window, after a ~40 min quiet stretch on the SNT-4 branch at e237987).
+- Rebase: merge/kaggle-queue-patience-20261205 rebased onto origin/main (first onto e9dcae8, then onto 9bddea9 after the docs commit), 10 commits replayed, zero conflicts (disjoint file sets as analysed). Post-rebase diff vs main = exactly: harness/claim.py, harness/kaggle-accounts.json, harness/kaggle_lease.py, reports/kaggle-queue-patience-20261205.md, reports/kaggle-queue-patience-merge-20261205.md, tests/test_claim.py, tests/test_kaggle_lease.py.
+- Directed tests post-rebase: `pytest tests/test_claim.py tests/test_kaggle_lease.py -q` -> 88 passed.
+- Register semantics (post-rebase tree, unchanged lines): harness/kaggle_lease.py:1006-1008 (started_at read; register_base = started_at if >0 else pushed_at; deadline now > register_base + register_timeout_s), first-RUNNING started_at write at lines 1014-1015; DEFAULT_REGISTER_TIMEOUT_S=1800 (line 71), DEFAULT_QUEUE_TIMEOUT_S=21600 (line 74), DEFAULT_CLAIM_TTL_S=25200 (line 90); harness/claim.py MAX_TTL_S=25200 (line 53).
+- Full bilateral vs new main (9bddea9 code-identical to e9dcae8): running in background, results to be filled in below before pushing main.
+
 ## Status
 
-- SNT-4 landed head: PENDING (polling ls-remote every ~5 min, max ~90 min from 2026-12-05T13:35Z)
-- New main head: PENDING
-- Bilateral reconciliation: PENDING
-- Directed tests: PENDING
+- SNT-4 landed head: 00dac16fef0beff0cc867d60f18b0db6550d16ef in main e9dcae8dd467193a6a75b0871bfa2dc51b677c54; main then 9bddea9356dba1130f109280782aa44fdf0a2118 (docs-only)
+- New main head (ours): PENDING (merge push not yet done; bilateral first)
+- Bilateral reconciliation: IN PROGRESS (vs new main, both sides same executor env)
+- Directed tests: 88 passed post-rebase
 - GH Actions run: PENDING
 - Image rev: PENDING
 - Controller pid / params readback: PENDING
