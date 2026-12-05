@@ -1,0 +1,494 @@
+{
+ "nv": {
+  "base_load_min_per_day": 6850.0,
+  "base_load_min_per_session": 34.25,
+  "cost_overage": 1.0,
+  "cost_underage": 3.0,
+  "critical_quantile": 0.75,
+  "derivation_chain": [
+   "可注入成本比 Cu=3.0（缺货：损失的有效分钟）, Co=1.0（过剩：闲置基荷分钟）",
+   "临界分位数 F* = Cu/(Cu+Co) = 3.0/(3.0+1.0) = 0.750000",
+   "会话有效时长分位点 [(0.5, 18.0), (0.9, 44.0)] → F*=0.7500 插值 = 34.2500 分钟/会话",
+   "折算分钟/天 = 34.2500 × 200/1.0 = 6850.00"
+  ],
+  "name": "newsvendor_base_load",
+  "shadow_only": true,
+  "stale": false
+ },
+ "phi": {
+  "clamped": true,
+  "current": 1.0,
+  "derivation_chain": [
+   "现值 Φ = 1.0（H2 广义成本派发危害惩罚，归一化权重）",
+   "校准比 ratio = Σ箱内实际死亡数 / Σ箱内 n·pred_mean（事件加权，比逐箱均值更稳）",
+   "ratio = 3.000 / 0.952 = 3.151067",
+   "Φ_raw = 1.0 × 3.151067 = 3.151067 → 钳制到 [0.500, 2.000] = 2.000000"
+  ],
+  "diff": 1.0,
+  "name": "phi_hazard_penalty",
+  "new": 2.0,
+  "ratio": 3.1510674733932595,
+  "red_bins": [],
+  "shadow_only": true,
+  "stale": false,
+  "suggestion": null
+ },
+ "preds": [
+  0.7822483313210222,
+  0.12380179077368059,
+  0.045608276331532305,
+  0.0003999200106655776
+ ],
+ "rul": {
+  "current": 0.5,
+  "derivation_chain": [
+   "现值 RUL 护栏 S(H)>=0.5（H2 广义成本派发的长会话护栏）",
+   "长会话样本 long_sessions=40, long_survived=33 → 经验未中断比例 = 33/40 = 0.8250",
+   "钳制到 [0.3, 0.9] 并保留两位小数 → 0.82"
+  ],
+  "diff": 0.31999999999999995,
+  "name": "rul_guard_threshold",
+  "new": 0.82,
+  "shadow_only": true,
+  "stale": false
+ },
+ "run": {
+  "calibration_curve": [
+   {
+    "actual_rate": 1.0,
+    "bias": 2499.5000333334738,
+    "bin": 0,
+    "n": 1,
+    "pred_max": 0.0003999200106655776,
+    "pred_mean": 0.0003999200106655776,
+    "pred_min": 0.0003999200106655776,
+    "red": false
+   },
+   {
+    "actual_rate": 0.0,
+    "bias": -1.0,
+    "bin": 1,
+    "n": 1,
+    "pred_max": 0.045608276331532305,
+    "pred_mean": 0.045608276331532305,
+    "pred_min": 0.045608276331532305,
+    "red": false
+   },
+   {
+    "actual_rate": 1.0,
+    "bias": 7.077427586068433,
+    "bin": 2,
+    "n": 1,
+    "pred_max": 0.12380179077368059,
+    "pred_mean": 0.12380179077368059,
+    "pred_min": 0.12380179077368059,
+    "red": false
+   },
+   {
+    "actual_rate": 1.0,
+    "bias": 0.2783664214549995,
+    "bin": 3,
+    "n": 1,
+    "pred_max": 0.7822483313210222,
+    "pred_mean": 0.7822483313210222,
+    "pred_min": 0.7822483313210222,
+    "red": false
+   }
+  ],
+  "inputs": {
+   "n_records": 4,
+   "n_sessions": 200,
+   "params_version": 1
+  },
+  "items": [
+   {
+    "clamped": true,
+    "current": 1.0,
+    "derivation_chain": [
+     "现值 Φ = 1.0（H2 广义成本派发危害惩罚，归一化权重）",
+     "校准比 ratio = Σ箱内实际死亡数 / Σ箱内 n·pred_mean（事件加权，比逐箱均值更稳）",
+     "ratio = 3.000 / 0.952 = 3.151067",
+     "Φ_raw = 1.0 × 3.151067 = 3.151067 → 钳制到 [0.500, 2.000] = 2.000000"
+    ],
+    "diff": 1.0,
+    "name": "phi_hazard_penalty",
+    "new": 2.0,
+    "ratio": 3.1510674733932595,
+    "red_bins": [],
+    "shadow_only": true,
+    "stale": false,
+    "suggestion": null
+   },
+   {
+    "current": 0.5,
+    "derivation_chain": [
+     "现值 RUL 护栏 S(H)>=0.5（H2 广义成本派发的长会话护栏）",
+     "长会话样本 long_sessions=40, long_survived=33 → 经验未中断比例 = 33/40 = 0.8250",
+     "钳制到 [0.3, 0.9] 并保留两位小数 → 0.82"
+    ],
+    "diff": 0.31999999999999995,
+    "name": "rul_guard_threshold",
+    "new": 0.82,
+    "shadow_only": true,
+    "stale": false
+   },
+   {
+    "current": 0.8,
+    "derivation_chain": [
+     "现值接班分位数 S(H)<0.8（H=各 provider τ，取自参数表 tau_s）",
+     "n=4：模型预测 S 均值=0.7620，实际存活率=0.2500，k=0.328090",
+     "q_new = 0.8 / k = 2.4384 → 钳制到 [0.5, 0.95] = 0.95"
+    ],
+    "diff": 0.1499999999999999,
+    "name": "takeover_quantile",
+    "new": 0.95,
+    "shadow_only": true,
+    "stale": false
+   },
+   {
+    "base_load_min_per_day": 6850.0,
+    "base_load_min_per_session": 34.25,
+    "cost_overage": 1.0,
+    "cost_underage": 3.0,
+    "critical_quantile": 0.75,
+    "derivation_chain": [
+     "可注入成本比 Cu=3.0（缺货：损失的有效分钟）, Co=1.0（过剩：闲置基荷分钟）",
+     "临界分位数 F* = Cu/(Cu+Co) = 3.0/(3.0+1.0) = 0.750000",
+     "会话有效时长分位点 [(0.5, 18.0), (0.9, 44.0)] → F*=0.7500 插值 = 34.2500 分钟/会话",
+     "折算分钟/天 = 34.2500 × 200/1.0 = 6850.00"
+    ],
+    "name": "newsvendor_base_load",
+    "shadow_only": true,
+    "stale": false
+   }
+  ],
+  "params_v3": {
+   "baseline": {
+    "p3_effective_min_per_day": 16456.0
+   },
+   "dispatch": {
+    "phi": 2.0,
+    "rul_guard_survival": 0.82,
+    "takeover_quantile": 0.95
+   },
+   "frailty": {
+    "colab": {
+     "cozzy1141": 0.252112,
+     "cozzy1147": 0.075526,
+     "cozzy1148": 0.970458,
+     "cozzy1149": 0.142542,
+     "cozzy1163": 0.737953,
+     "cozzy1174": 0.814293,
+     "cozzy1178": 1.161368,
+     "cozzy1180": 1.288063,
+     "primary": 0.16437
+    }
+   },
+   "newsvendor": {
+    "base_load_min_per_day": 6850.0,
+    "base_load_min_per_session": 34.25,
+    "critical_quantile": 0.75
+   },
+   "providers": {
+    "colab": {
+     "hazard_busy": [
+      0.0,
+      0.0,
+      0.0526,
+      0.0,
+      0.0014,
+      0.0037,
+      0.0031,
+      0.0016,
+      0.0002
+     ],
+     "hazard_idle": [
+      0.0088,
+      0.0271,
+      0.2851,
+      0.0218,
+      0.0055,
+      0.0017,
+      0.0009,
+      0.0012,
+      0.0026
+     ],
+     "measured": true
+    },
+    "kaggle": {
+     "hazard_busy": [
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002
+     ],
+     "hazard_idle": [
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002,
+      0.0002
+     ],
+     "measured": false
+    },
+    "modelscope": {
+     "hazard_busy": [
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001
+     ],
+     "hazard_idle": [
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001
+     ],
+     "measured": false
+    }
+   },
+   "schema": "params_v3",
+   "shadow_only": true,
+   "source_params_version": 1,
+   "tau_matrix_s": {
+    "colab": {
+     "current_tau_s": 75.0,
+     "diff_s": -75.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    },
+    "colab_newapi_workspace_sync": {
+     "current_tau_s": 240.0,
+     "diff_s": -240.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    },
+    "kaggle": {
+     "current_tau_s": 240.0,
+     "diff_s": -240.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    },
+    "modelscope": {
+     "current_tau_s": 168.0,
+     "diff_s": -168.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    },
+    "ms-ai": {
+     "current_tau_s": 132.0,
+     "diff_s": -132.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    },
+    "ms-cn": {
+     "current_tau_s": 200.0,
+     "diff_s": -200.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    }
+   },
+   "version": 3
+  },
+  "shadow_only": true,
+  "tau_matrix": {
+   "derivation_chain": [
+    "C = 14.5 分钟/次（可注入 --interrupt-cost-min）",
+    "τ_p = √(2·C·M_p)，M_p = 该 provider queue_s 经验均值(分钟)；Kaggle 等排队分布由 queue_s 经验分位数 q50/q90 进入 τ 矩阵"
+   ],
+   "interrupt_cost_min": 14.5,
+   "matrix": {
+    "colab": {
+     "current_tau_s": 75.0,
+     "diff_s": -75.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    },
+    "colab_newapi_workspace_sync": {
+     "current_tau_s": 240.0,
+     "diff_s": -240.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    },
+    "kaggle": {
+     "current_tau_s": 240.0,
+     "diff_s": -240.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    },
+    "modelscope": {
+     "current_tau_s": 168.0,
+     "diff_s": -168.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    },
+    "ms-ai": {
+     "current_tau_s": 132.0,
+     "diff_s": -132.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    },
+    "ms-cn": {
+     "current_tau_s": 200.0,
+     "diff_s": -200.0,
+     "mean_queue_min": 0.0,
+     "queue_n": 0,
+     "queue_q50_s": null,
+     "queue_q90_s": null,
+     "shadow_only": true,
+     "young_daly_tau_s": 0.0
+    }
+   },
+   "shadow_only": true
+  }
+ },
+ "surv_colab_acct_3600": 0.875073943445643,
+ "surv_colab_busy_3600": 0.6736800392488677,
+ "surv_colab_none_3600": 0.17086184038716706,
+ "takeover": {
+  "current": 0.8,
+  "derivation_chain": [
+   "现值接班分位数 S(H)<0.8（H=各 provider τ，取自参数表 tau_s）",
+   "n=4：模型预测 S 均值=0.7620，实际存活率=0.2500，k=0.328090",
+   "q_new = 0.8 / k = 2.4384 → 钳制到 [0.5, 0.95] = 0.95"
+  ],
+  "diff": 0.1499999999999999,
+  "name": "takeover_quantile",
+  "new": 0.95,
+  "shadow_only": true,
+  "stale": false
+ },
+ "tau": {
+  "derivation_chain": [
+   "C = 14.5 分钟/次（可注入 --interrupt-cost-min）",
+   "τ_p = √(2·C·M_p)，M_p = 该 provider queue_s 经验均值(分钟)；Kaggle 等排队分布由 queue_s 经验分位数 q50/q90 进入 τ 矩阵"
+  ],
+  "interrupt_cost_min": 14.5,
+  "matrix": {
+   "colab": {
+    "current_tau_s": 75.0,
+    "diff_s": -75.0,
+    "mean_queue_min": 0.0,
+    "queue_n": 0,
+    "queue_q50_s": null,
+    "queue_q90_s": null,
+    "shadow_only": true,
+    "young_daly_tau_s": 0.0
+   },
+   "colab_newapi_workspace_sync": {
+    "current_tau_s": 240.0,
+    "diff_s": -240.0,
+    "mean_queue_min": 0.0,
+    "queue_n": 0,
+    "queue_q50_s": null,
+    "queue_q90_s": null,
+    "shadow_only": true,
+    "young_daly_tau_s": 0.0
+   },
+   "kaggle": {
+    "current_tau_s": 240.0,
+    "diff_s": -240.0,
+    "mean_queue_min": 0.0,
+    "queue_n": 0,
+    "queue_q50_s": null,
+    "queue_q90_s": null,
+    "shadow_only": true,
+    "young_daly_tau_s": 0.0
+   },
+   "modelscope": {
+    "current_tau_s": 168.0,
+    "diff_s": -168.0,
+    "mean_queue_min": 0.0,
+    "queue_n": 0,
+    "queue_q50_s": null,
+    "queue_q90_s": null,
+    "shadow_only": true,
+    "young_daly_tau_s": 0.0
+   },
+   "ms-ai": {
+    "current_tau_s": 132.0,
+    "diff_s": -132.0,
+    "mean_queue_min": 0.0,
+    "queue_n": 0,
+    "queue_q50_s": null,
+    "queue_q90_s": null,
+    "shadow_only": true,
+    "young_daly_tau_s": 0.0
+   },
+   "ms-cn": {
+    "current_tau_s": 200.0,
+    "diff_s": -200.0,
+    "mean_queue_min": 0.0,
+    "queue_n": 0,
+    "queue_q50_s": null,
+    "queue_q90_s": null,
+    "shadow_only": true,
+    "young_daly_tau_s": 0.0
+   }
+  },
+  "shadow_only": true
+ }
+}
