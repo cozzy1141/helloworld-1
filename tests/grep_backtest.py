@@ -525,8 +525,13 @@ def main() -> int:
         old = _redos_probe(baseline, timeout=8)
         redos.append(("T9 负向基线：旧实现遇到 (a|a)*$ 8s 内不返回（UI 冻结）", old["timeout"], f"timeout={old['timeout']} ms={old['ms']}"))
         new = _redos_probe(js_path, timeout=20)
-        ok_new = (not new["timeout"]) and new["out"] and new["out"].get("isError") and new["ms"] < 2000
-        redos.append(("T9 新实现毫秒级拒绝 (a|a)*$ 且给出原因", bool(ok_new), json.dumps(new["out"] or {}, ensure_ascii=False)[:300] + f" ms={new['ms']}"))
+        # The subprocess wall time includes loading the 800KB browser bundle;
+        # the probe's `ms` field measures the actual tool execution. Keep the
+        # old implementation's process timeout check above, but use the inner
+        # measurement for the new implementation's latency assertion.
+        new_tool_ms = (new["out"] or {}).get("ms", new["ms"])
+        ok_new = (not new["timeout"]) and new["out"] and new["out"].get("isError") and new_tool_ms < 2000
+        redos.append(("T9 新实现毫秒级拒绝 (a|a)*$ 且给出原因", bool(ok_new), json.dumps(new["out"] or {}, ensure_ascii=False)[:300] + f" tool_ms={new_tool_ms} wall_ms={new['ms']}"))
 
     checks = [(s[0], bool(s[1]), "静态") for s in static] + [
         (r["name"], bool(r["pass"]), r.get("detail", "")) for r in rows
