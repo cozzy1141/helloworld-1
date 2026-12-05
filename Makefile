@@ -17,7 +17,7 @@ TEST_ENV := env -u BRIDGE_AGENT
 REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 
 .PHONY: all build test regress e2e realtest vet bundle clean \
-	docker-build docker-relay docker-executor docker-smoke lint vuln dist specs
+	docker-build docker-relay docker-executor docker-smoke lint vuln dist specs sec-check
 
 all: build
 
@@ -37,6 +37,10 @@ vuln:
 
 test:
 	go test ./...
+
+# 安全加固结构回归（tunnel/.ssh/allowed_roots/relay 租约/config-guard）。
+sec-check:
+	bash test/sec_hardening_regress.sh
 
 regress: build
 	$(REGRESS_ENV) bash test/regress.sh ./$(BIN)
