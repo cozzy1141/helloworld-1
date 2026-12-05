@@ -60,12 +60,16 @@ function fakePyodideModuleURL(): string {
     export async function loadPyodide(options) {
       const out = { batched: () => {} };
       const err = { batched: () => {} };
+      // Instrument the FS so a test can prove which paths are mounted to
+      // IDBFS and that syncfs(false) runs after every execution.
+      const record = { mounts: [], syncs: [] };
+      globalThis.__PYODIDE_FS_RECORD__ = record;
       const runtime = {
         FS: {
           filesystems: { IDBFS: {} },
-          mkdir() {},
-          mount() {},
-          syncfs(_populate, callback) { queueMicrotask(() => callback()); },
+          mkdir(path) { record.mkdirs = (record.mkdirs || []).concat(String(path)); },
+          mount(_filesystem, _options, path) { record.mounts.push(String(path)); },
+          syncfs(populate, callback) { record.syncs.push(Boolean(populate)); queueMicrotask(() => callback()); },
         },
         setStdout(stream) { Object.assign(out, stream); },
         setStderr(stream) { Object.assign(err, stream); },
@@ -224,6 +228,32 @@ test("P3 bootstrap: 包加载失败回传 pkgerror（包名 + 原因），不落
     assert.match(String(failure.message), /pure Python 3 wheel/);
   } finally {
     harness.restore();
+  }
+});
+
+test("P4b bootstrap: HOME/CWD `/home/pyodide` 与 `/tmp` 都挂载到 IDBFS，且每次执行后 syncfs(false) 持久化（3257 刷新丢文件的根因）", async () => {
+  const globals = globalThis as unknown as { __PYODIDE_FS_RECORD__?: { mounts: string[]; syncs: boolean[] } };
+  delete globals.__PYODIDE_FS_RECORD__;
+  const harness = await bootRealBootstrap();
+  try {
+    harness.send({ type: "boot", indexURL: "/proxy/pyodide/v314.0.7/full/", moduleURL: fakePyodideModuleURL() });
+    await harness.waitFor("ready");
+    const record = globals.__PYODIDE_FS_RECORD__;
+    assert.ok(record, "fake FS must record mounts/syncs");
+    assert.deepEqual(
+      [...record.mounts].sort(),
+      ["/home/pyodide", "/tmp"],
+      "IDBFS must be mounted at HOME (/home/pyodide) as well as /tmp; mounting only /tmp loses open('f','w') on reload",
+    );
+    assert.equal(record.syncs.at(-1), true, "boot must populate from IDBFS (syncfs(true)) before ready");
+
+    harness.send({ type: "exec", id: "e4b", code: "open('probe.txt','w').write('x')" });
+    await harness.waitFor("done");
+    assert.equal(record.syncs.at(-1), false, "every exec must end with syncfs(false) so writes persist");
+    assert.ok(record.syncs.filter((p) => p === false).length >= 1);
+  } finally {
+    harness.restore();
+    delete globals.__PYODIDE_FS_RECORD__;
   }
 });
 
