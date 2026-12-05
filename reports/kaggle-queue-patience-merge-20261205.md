@@ -8,7 +8,20 @@ Do not touch merge/snt4-20261205 or lane 3404 work. Do not change floor.include_
 
 ## Gate0
 
-- pending fill-in after skeleton push
+- `mkdir -p ~/.config/git` done (executor HOME=/tmp).
+- Source credentials verified by existence/size/perm only (content never read/printed): size=397 perm=600 at /work/credstage/.git-credentials.
+- Installed to ~/.config/git/credentials, chmod 600 (size=397 perm=600 re-stat).
+- `git ls-remote https://github.com/stickland1101/colab-lab.git` rc=0. At that moment: main=f5260efbd1903f04b270558c1686f1f46291bfc4, feat/kaggle-queue-patience-20261205=c3bd48c1c4053eeb6f80c69077cfc191f2ba650e, merge/snt4-20261205=43b315eed0203fb9813f85951494569386a5e419.
+- tree:0 clone to /work/colab-lab-patience-merge-20261205 (explicit remote only; no remote inferred from lease files).
+- Skeleton checkpoint pushed: cce58f4f91beeef9d4d005f9d5297788a7fc342a on merge/kaggle-queue-patience-20261205.
+
+## Prep before SNT-4 landing
+
+- feat c3bd48c is directly based on main f5260ef (merge-base=f5260ef), so pre-SNT-4 rebase is identity.
+- Directed tests on merge branch (= feat + skeleton): `pytest tests/test_claim.py tests/test_kaggle_lease.py -q` -> 88 passed in 16.75s.
+- Full bilateral baseline prep started in background (feat side first, --ignore=tests/test_snt2_hazard_estimator.py, .done-file polling); main side (f5260ef worktree /work/patience-mainbase-20261205) to follow. NOTE: this baseline is against pre-SNT-4 main and MUST be re-run against new main after SNT-4 lands before merging main.
+- Register semantics (pre-rebase, feat tree): harness/kaggle_lease.py:1002-1015 comment+logic; register_base = started_at if >0 else pushed_at (line 1007); deadline check line 1008; started_at first written on first RUNNING observation lines 1014-1015. Constants: DEFAULT_REGISTER_TIMEOUT_S=1800 (line 71), DEFAULT_QUEUE_TIMEOUT_S=21600 (line 74), DEFAULT_CLAIM_TTL_S=25200 (line 90); harness/claim.py MAX_TTL_S=25200 (line 53).
+- SNT-4 guard at prep time: `merge-base --is-ancestor origin/merge/snt4-20261205 origin/main` = NO. Main NOT pushed (hard guard).
 
 ## Skeleton checkpoint
 
@@ -19,7 +32,7 @@ Do not touch merge/snt4-20261205 or lane 3404 work. Do not change floor.include_
 
 ## Status
 
-- SNT-4 landed head: PENDING
+- SNT-4 landed head: PENDING (polling ls-remote every ~5 min, max ~90 min from 2026-12-05T13:35Z)
 - New main head: PENDING
 - Bilateral reconciliation: PENDING
 - Directed tests: PENDING
