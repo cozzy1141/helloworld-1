@@ -50,4 +50,49 @@
   - 等价性实测：`diff origin/fix/oa-p1-postmerge-residual-20261206 origin/merge/oa-p1r-mergeprep-20261206` 仅 1 文件差异（本预备报告，+37 行），源树 `ad575c7f838bb3b99c292783bd23e2018dd4d15a` 之外的代码/证据面**零漂移**。
 - 待补段（本 lane 承担）：merge-tree 双向预演与冲突面登记；双侧全量对账（typecheck + 全量套件，失败集逐名一致）；终稿（合入顺序、冲突处理、合入后第 6 步复验清单）。
 
-（seg0-relay 检查点；seg1–终稿补齐。）
+（seg0-relay 检查点；seg1 见下。）
+
+## seg1 · rebase 复核 + merge-tree 预演与冲突面
+
+### 1.1 重放等价性（复核前任成果，不重做）
+
+| 项 | 实测 |
+|---|---|
+| 候选分支提交序列（vs `main 17d62c0`） | `c4cb923 5e56e2e aa1a7f0 53d6989 92be97e b19aa77 3cac28e`（前 6 个为前任重放 + 本次 seg0-relay 报告提交） |
+| 对应源提交 | `8a309c4 467e5b2 8c13d62 a0f37ef 793f297`（源尖） |
+| 树差异 | `diff 793f297 3cac28e` = **仅** `reports/oa-p1r-mergeprep-20261206.md`（本预备报告）；源码/测试/证据面**零漂移** |
+| 源树 / 候选树（seg0 时） | `ad575c7f838bb3b99c292783bd23e2018dd4d15a` / 候选 = 源树 + 报告文件 |
+| 结论 | 重放已完成且等价，本 lane **不重放**；仅补 merge-tree、双侧全量与终稿 |
+
+候选相对 main 的改动面：**26 文件（23 新增 / 3 修改），+30479 / −6**。
+
+- 修改：`src/app/wave3-app.tsx`、`src/providers/subagentUsage.ts`、`tests/providers_subagent_usage.test.ts`
+- 新增（代码/工具）：`scripts/patch_subagent_usage_rec.py`、`tests/subagent_usage_rec_backtest.py`、`public/assets/index-9ef2b59f40.js`（legacy 补丁产物 fixture）
+- 新增（报告/证据）：`reports/oa-p1-postmerge-residual-20261206.md`、`…-r2-20261206.md` 及两份 `-evidence/` 目录、本预备报告
+
+### 1.2 merge-tree 预演（只读，不落工作树）
+
+| # | 预演 | 结果树 | rc | 冲突 |
+|---|---|---|---|---|
+| A | `git merge-tree --write-tree main(17d62c0) × 候选(3cac28e)` | `5a811a6d9bdeeae9073f26a03c6f02d73a0dc548` | **0** | **0 文件**；结果树与候选树 OID **逐字节相同**（`main` 是候选祖先，`merge-base = main`） |
+| B | `git merge-tree --write-tree main(17d62c0) × 源(793f297)` | `ad575c7f838bb3b99c292783bd23e2018dd4d15a` | **0** | **0 文件**；结果树 = 源树 |
+| C | 冲突标记扫描（A 的结果树 `git grep -l '^<<<<<<<|^>>>>>>>'`） | — | 0 | 无冲突残留 |
+
+结论：**候选合入当前 main 零冲突**，合入后 main 树应为 `5a811a6d…`（= 候选树）。
+
+### 1.3 冲突面（与在飞分支的交叉）
+
+以「各分支相对 `main 17d62c0` 的改动集」取交集：
+
+| 在飞分支 | 改动文件数 | 与候选交集 |
+|---|---|---|
+| `merge/oa-stopretry-mergeprep-20261206` | 11 | **`src/app/wave3-app.tsx`** |
+| `merge/oa-p1-mergeprep-20261205` | 1 | ∅ |
+| `merge/oa-p2-mergeprep-20261205` | 1 | ∅ |
+| `verify/oa-p1-postmerge-20261205` | 91 | ∅ |
+
+- 朴素三方（自动 `merge-base = 274d9e0`，即 stopretry 的旧基）`stopretry × 候选` → **rc=1，`src/app/wave3-app.tsx` 内容冲突**；`main × stopretry` 同样 rc=1。根因是 stopretry 基线是旧 main（`274d9e0`），其 diff 里含 main 已自行改动的同一区域，**不是 P1 候选引入**。
+- 以 `main` 为显式基（`--merge-base=main`，等价于 stopretry 先 rebase 到当前 main 再与候选合并）：两个方向 **rc=0、结果树同为 `5a405c4b35b32d56e4cc2fa20364b80aa16ca76e`** → **无实质冲突**，仅相邻 hunk（候选插在 424 后 / stopretry 插在 423 后、候选 817 / stopretry 814），文本不相交。
+- 冲突处理口径：见终稿 §合入顺序，**P1 残项先合（零冲突）**；stopretry 若随后合入，必须先 `git rebase main` 再合，冲突只会在 `wave3-app.tsx` 的相邻插入点做「并存保留」，禁 ours/theirs 整文件取舍。
+
+（seg1 检查点；seg2 双侧全量对账、终稿见下。）
