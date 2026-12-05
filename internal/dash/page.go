@@ -978,6 +978,10 @@ body.modal-open .content{overflow:hidden}
   .kill{width:44px;height:44px}
   .menu button{min-height:44px;font-size:14px}
   .src-add .btn{width:100%}
+  /* 列表体验新增的控件也跟上触屏尺寸：卡片详情按钮、加载更多、翻页按钮。 */
+  .card-toggle{min-height:44px;padding:8px 14px;font-size:13px}
+  .grid-more{min-height:44px;font-size:13px}
+  .pager-btns .btn{min-width:44px;min-height:44px}
 }
 /* 窄屏表格：一行一卡，列名来自 data-label。放在样式表末尾，确保盖掉
    前面 .tbl / .three-pool-table 的固定列宽与 nowrap。 */
