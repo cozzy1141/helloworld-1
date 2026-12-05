@@ -438,7 +438,7 @@ def _provider_table(obs: Sequence[Obs], fit: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_parameters(records: Sequence[LeaseRecord], *, updated_at: str = "") -> EstimateResult:
+def build_parameters(records: Sequence[LeaseRecord], *, updated_at: str = "", fit_kw: dict[str, Any] | None = None) -> EstimateResult:
     """全量估计：按 provider 分组拟合，输出 h1-params-v2 参数表 + diff。"""
     obs = to_observations(records)
     if not obs:
@@ -451,7 +451,7 @@ def build_parameters(records: Sequence[LeaseRecord], *, updated_at: str = "") ->
     frailty: dict[str, dict[str, float]] = {}
     meta: dict[str, Any] = {}
     for prov, rows in sorted(providers.items()):
-        fit = estimate_provider(rows)
+        fit = estimate_provider(rows, **(fit_kw or {}))
         prov_tables[prov] = _provider_table(rows, fit)
         betas[prov] = dict(zip(COVARIATES, [round(b, 6) for b in fit["betas_raw"]]))
         frailty[prov] = {a: round(u, 6) for a, u in sorted(fit["frailty"].items())}
@@ -491,9 +491,9 @@ def _diff_params(prev: dict[str, Any], curr: dict[str, Any]) -> list[dict[str, A
     return out
 
 
-def estimate_records(records: Iterable[LeaseRecord], prev: dict[str, Any] | None = None, **_: Any) -> EstimateResult:
+def estimate_records(records: Iterable[LeaseRecord], prev: dict[str, Any] | None = None, fit_kw: dict[str, Any] | None = None, **_: Any) -> EstimateResult:
     """拟合 SNT-2 参数；prev 为上一版本参数表时产出 diff。"""
-    result = build_parameters(list(records))
+    result = build_parameters(list(records), fit_kw=fit_kw)
     result.diff.extend(_diff_params(prev or {}, result.parameters))
     return result
 
