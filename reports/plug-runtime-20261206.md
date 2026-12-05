@@ -117,11 +117,59 @@ offboard dry-run 同样输出排空/迁移等待/注销后端/注销 relay 组/�
 - token 值未写入代码、报告、输出；dry-run 在 token 生成前以形状校验（`validateShape`）代替密钥长度校验。
 - 与 colab-lab lane 的共享契约以 §3 为准：kind 两分法 + provider 推导 register + bootstrap/onboard 元数据；若对方 lane 需要增补字段，须先对齐 §3 口径再改（本 lane 未单方扩展契约外语义）。
 
-## 8. 改动文件
+## 8. 契约对齐补充（UI/日志 schema，2026-12-06 用户定：UI/日志随接随显示）
+
+对齐推送头：`23515d2df1a96021f9d746afa4f302edd7aac56f`（ls-remote 核对；本节补记于其后的报告提交）。bridge dash UI lane（conv 3526）按本节字段渲染。
+
+### 8.1 状态 schema
+
+```
+{provider, kind, updated_at,
+ backends:[{name, state, health_ok, load, mem_pct, sessions:{active,max},
+            lease:{role,remaining_s,expires_at}|null,
+            balance:{amount,currency,runway_h}|null, region, size, instance_id}],
+ events:[{ts,event,backend,detail}]}
+```
+
+- 类型：`internal/executor` 的 `StatusSnapshot/BackendStatus`（`lifecycle.go`），JSON 键面逐字如上；`Policy.StatusSnapshotFor(state, health, updatedAt, events)` 构造，`HealthView` 由调用方从探活结果投影（executor 不依赖 client 细节）。`ts/updated_at` 为 RFC3339。
+- `kind` = `RuntimeCategory()` 两分法（resident/leased）；`state` 是生命周期状态（`planned`→`onboarded`→`registered`，摘除侧 `draining`→`deregistered`），与 `health_ok`（探活布尔）正交；注册态由 relay 上报（§8.2 的 register 事件），onboard 命令本身不冒充已注册。
+- `lease`：resident（含 legacy）恒 `null`；leased 在调用方给出租约视图时填 `{role,remaining_s,expires_at}`（expires_at 为 Unix 秒）。
+- `balance`：当前无厂商余额数据源，恒 `null`（键存在）；待 provider 余额源接入后由同一字段填，非本 lane 猜测数值。
+- `region/size`：策略新增两个可选展示字段（`region`/`size`，不参与调度，空=空串）；onboard 新增 `-region`/`-size` 旗标。`instance_id` 取 onboard 元数据。
+- onboard/offboard 输出：文本模式在人类段之后固定附「生命周期日志:」行与「状态快照:」JSON 段；`-json` 模式的 `plan.status`/`plan.logs` 同形（真实执行在完成后回填 executed 事件与 `onboarded`/`deregistered` 状态，失败走 stderr 的 error 事件行）。
+
+### 8.2 日志 schema 与三处发射面
+
+```
+{ts, level, provider, backend, kind, event, session_id?, msg}
+   event ∈ onboard|register|health|drain|migrate|offboard|error|info
+```
+
+同形类型三份（executor/relay/sched 各一份，字段名一致，dash 按字段名解析）：
+
+| 发射面 | 事件 | 说明 |
+| --- | --- | --- |
+| `bridge executor onboard/offboard` | onboard（planned/executed）、drain/migrate/offboard（planned→executed）、error（失败） | 计划里带 `planned:` 明细；真实执行追加 `executed:`；`register` 不由本命令冒充，待执行端真连上 relay 后由 relay 发 |
+| relay（`internal/relay`） | register（注册成功/同名顶替 warn）、error（各类注册拒绝）、health（隧道断开：异常→error、计划内→info） | 旧文本日志（`REGISTER OK …`/`DISCONNECT …` 等）逐字保留，结构化行只是同源追加；msg 避开旧计数断言子串。多 group 模式走无 `relay[<id>]` 前缀的日志通道保持纯 JSON，组内 provider 唯一时填 `provider` |
+| sched（`internal/sched`） | drain（排空设置/清除）、error（排空写失败） | `Manager.Lifecyclef` 钩子，默认 nil 不发（行为不变）；`bridge sched drain/resume` CLI 接到 stderr JSON 行。`kind` 由后端有无活跃租约归一（有→leased、无→resident） |
+
+- `session_id`：schema 支持，当前三处发射面均为空（省略键）；会话级事件归 shim/会话日志面，不在本对齐范围冒充。
+- relay 的 `/v1/health` 高频探活不逐条发日志（防刷屏）；health 事件只出现在隧道断开分类点（与旧 DISCONNECT-CLASS 同源）。
+
+### 8.3 测试
+
+- `internal/executor/lifecycle_test.go`：快照键面全断言（lease/balance=null、sessions、region/size/instance_id、events）、健康投影（mem_pct=75% 口径、leased lease 填写、resident 恒 null）、日志键面与 session_id 省略/出现、计划 status/logs 与事件枚举。
+- `internal/sched/lifecycle_test.go`：drain/resume 两行 JSON 可解析、字段齐、resident/leased kind 归一。
+- `internal/relay/lifecycle_test.go`：真实注册（走 register-prized 别名）发 register 行、abrupt 断开发 health/error 行、未白名单拒绝发 error 行；kind 归一与 Logf 回落。
+- `cmd/bridge/executor_onboard_test.go`：dry-run 输出含结构化段（`planned`/`draining`、lease/balance=null）、真实 onboard 回填 `executed`+`onboarded`、offboard 三事件 drain→migrate→offboard 有序断言。
+- 全量回归重跑：`go test -p 2 ./...` rc=0，47 包 ok、0 FAIL，与 §5 基线对称差仍为空。
+
+## 9. 改动文件
 
 - 一级：`internal/executor/policy.go`、`internal/executor/apply.go`、`internal/executor/onboard.go`（新）
 - `internal/preflight/preflight.go`、`internal/sched/{colab,decide}.go`、`internal/relay/relay.go`
 - `internal/client/client.go`（`Backend.Provider`）、`cmd/bridge/{executor,executor_onboard,sched,schedwire,relay,relaygroups}.go`
 - 测试：`internal/{executor,preflight,sched,relay}` 与 `cmd/bridge` 新增 resident/onboard 用例（见 §5）
+- 对齐批次（§8）：`internal/executor/lifecycle.go`（新）、`internal/relay/relay.go` 生命周期行、`internal/sched/{lifecycle,decide,colab}.go`、`cmd/bridge/{executor,executor_onboard,sched,relaygroups}.go` 及对应 `lifecycle*_test.go`
 
 PLUG-RUNTIME-DONE
