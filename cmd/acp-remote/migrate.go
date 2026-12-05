@@ -67,6 +67,11 @@ type migrationConfig struct {
 	loadBudget          time.Duration
 	// minLoadTimeout 是「还值得再试一次」的最小剩余预算。
 	minLoadTimeout time.Duration
+
+	// leaseRetries 是同一目标租约上「瞬时失败」的重试上限（FI-FIX-20261206）。
+	// 一次 session/load i/o timeout 只是目标端瞬间卡顿，不该直接等于
+	// 「这条租约作废」——旧实现就是这么把 3 条冷却中的租约烧成 exhausted 的。
+	leaseRetries int
 }
 
 // loadPhaseWorstCase 是加载阶段（首次 + 重试 + 降级 + 两次间隔）的最坏总耗时。
@@ -82,6 +87,11 @@ func (c migrationConfig) loadPhaseWorstCase() time.Duration {
 // deathConfirmReserve 是租约死亡确认（1006 + 同租约 resume 判死）的预算余量。
 // L5R2 实测 51s（P3 conv 1857：00:35:41 死亡 -> 00:36:32 确认）。
 const deathConfirmReserve = 55 * time.Second
+
+// minCooldownMargin 是「等冷却」时必须给后续尝试留的余量：等到只剩
+// 0 秒再去拨号，等于把最后一次机会扔掉。冷却等待最多等到
+// deadline - minCooldownMargin。
+const minCooldownMargin = 5 * time.Second
 
 // migrationDeadline 是 L5 判据：迁移总时长（含死亡确认）≤ 120s。
 const migrationDeadline = 120 * time.Second
@@ -100,6 +110,7 @@ func migrationConfigFromEnv() migrationConfig {
 		loadDegradedTimeout: 12 * time.Second,
 		loadBudget:          60 * time.Second,
 		minLoadTimeout:      200 * time.Millisecond,
+		leaseRetries:        3,
 	}
 	if v := strings.TrimSpace(os.Getenv("BRIDGE_SESSION_MIGRATE")); v == "0" || strings.EqualFold(v, "off") || strings.EqualFold(v, "false") {
 		c.enabled = false
@@ -130,6 +141,9 @@ func migrationConfigFromEnv() migrationConfig {
 	}
 	if d := durationEnv("BRIDGE_MIGRATE_LOAD_BUDGET"); d > 0 {
 		c.loadBudget = d
+	}
+	if n := atoiOrTolerant(envOr("BRIDGE_SESSION_MIGRATE_LEASE_RETRIES", "3"), 3); n >= 0 {
+		c.leaseRetries = n
 	}
 	if c.loadBudget > c.total {
 		c.loadBudget = c.total
@@ -285,6 +299,90 @@ func (r *acpRunner) migrationLeaseDead(t preflight.Target, now time.Time) string
 		}
 	}
 	return ""
+}
+
+// migrationLedger 把「尝试次数」与「墙钟」分开记账（FI-FIX-20261206）。
+//
+// 旧实现把两者混成同一笔：选中一条租约立刻 mark 成「已试」，一次
+// session/load 的 i/o timeout 就吃掉一条租约名额；三条 admit 但实际在
+// 健康冷却里的租约各烧一轮后，251s 就报「预算耗尽（10m0s）」，而墙钟
+// 还剩 6 分钟没用。这里明确分开：
+//   - attempts：真正占用「最多 N 条租约」名额的尝试（判定该租约不可用）；
+//   - retries：同一租约上的瞬时失败重试（i/o timeout 类），不占名额；
+//   - cooldownWaits：等某条租约冷却到期的时间，不占名额也不计失败。
+//
+// 三者都受墙钟 deadline 硬约束：账本只解释「为什么结束」，不放宽预算。
+type migrationLedger struct {
+	start         time.Time
+	deadline      time.Time
+	maxLeases     int
+	roundUsed     int // 本轮已占用的租约名额（重驱时归零）
+	attempts      int // 全程占用的租约名额合计
+	retries       int // 同一租约瞬时重试次数
+	maxRetries    int
+	cooldownWaits int
+	cooldownSpent time.Duration
+}
+
+func newMigrationLedger(start time.Time, cfg migrationConfig) *migrationLedger {
+	return &migrationLedger{
+		start: start, deadline: start.Add(cfg.total),
+		maxLeases: cfg.maxLeases, maxRetries: cfg.leaseRetries,
+	}
+}
+
+func (l *migrationLedger) wall() time.Duration { return time.Since(l.start) }
+
+// slotsLeft 报告本轮还能不能再试一条租约。
+func (l *migrationLedger) slotsLeft() bool { return l.roundUsed < l.maxLeases }
+
+// canRetry 报告同一租约上的瞬时重试还有没有余额。
+func (l *migrationLedger) canRetry() bool { return l.retries < l.maxRetries }
+
+func (l *migrationLedger) bumpLease() { l.roundUsed++; l.attempts++ }
+func (l *migrationLedger) bumpRetry() { l.retries++ }
+
+func (l *migrationLedger) bumpCooldown(d time.Duration) {
+	l.cooldownWaits++
+	l.cooldownSpent += d
+}
+
+// resetRound 给「耗尽后重驱一次」重新开一轮名额（attempts 不归零，账不造假）。
+func (l *migrationLedger) resetRound() { l.roundUsed = 0 }
+
+// wallExhausted 表示墙钟（而不是次数）已经用完。
+func (l *migrationLedger) wallExhausted(now time.Time) bool { return !now.Before(l.deadline) }
+
+// text 是给日志/终稿文案用的账本摘要。
+func (l *migrationLedger) text() string {
+	return fmt.Sprintf("attempts=%d(round=%d/%d) retries=%d cooldown_waits=%d cooldown=%s wall=%s/%s",
+		l.attempts, l.roundUsed, l.maxLeases, l.retries, l.cooldownWaits,
+		l.cooldownSpent.Round(time.Millisecond), l.wall().Round(time.Second),
+		time.Duration(l.deadline.Sub(l.start)).Round(time.Second))
+}
+
+// migrationCooldownLeft 返回该目标在 sched 健康账本里还剩多少冷却时间。
+//
+// 冷却中的租约「不是已经试过」，只是「还没到点」：选路必须能把它和
+// 失败区分开，否则一边烧名额一边假装在尝试（FI-FIX-20261206 根因之一）。
+func (r *acpRunner) migrationCooldownLeft(t preflight.Target, now time.Time) time.Duration {
+	if r == nil || r.mgr == nil || r.mgr.Colab == nil {
+		return 0
+	}
+	var left time.Duration
+	for _, name := range []string{t.Backend.Name, t.Lease.Backend} {
+		if name == "" {
+			continue
+		}
+		h := r.mgr.Colab.Health[name]
+		if h.CooldownUntil <= now.Unix() {
+			continue
+		}
+		if d := time.Duration(h.CooldownUntil-now.Unix()) * time.Second; d > left {
+			left = d
+		}
+	}
+	return left
 }
 
 func migrationTargetName(t preflight.Target) string {
