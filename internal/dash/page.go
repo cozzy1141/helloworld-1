@@ -1967,7 +1967,6 @@ body.modal-open .content{overflow:hidden}
     var budgetText=budget.state==='observed'?(budget.accounts||[]).map(function(a){return esc(a.slug)+' '+esc(a.used)+'/'+esc(a.cap)+'（剩 '+esc(a.remaining)+'）'}).join(' · ')||'今日暂无预算消耗':(budget.state==='invalid'?'Kaggle 预算文件损坏':'Kaggle 预算未读到');
     return '<div class="floor-seg"><strong>floor 段</strong><p>'+esc(switchText)+' · Colab floor '+esc(g.colab_only_serviceable===undefined?'暂无数据':g.colab_only_serviceable)+' · 跨池 '+esc(g.all_pools_serviceable===undefined?'暂无数据':g.all_pools_serviceable)+'</p><div class="floor-chips">'+contribs+'</div><p class="floor-meta">'+esc(srcText)+' · '+esc(budgetText)+'</p></div>';
   }
-  }
 
   // 租约行按需渲染：只把当前页的行写进 DOM（默认 10 行/页），翻页时
   // 重算切片。data-label 是移动端叠行布局用的列名。
