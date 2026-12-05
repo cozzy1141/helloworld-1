@@ -16,12 +16,14 @@ import (
 // contains lease health metadata only; credentials and session identifiers are
 // never copied from the source files.
 type ThreePoolState struct {
-	Sources []SupplySource  `json:"sources"`
-	Metrics []RuntimeMetric `json:"metrics"`
-	Leases  []LeaseDetail   `json:"leases"`
-	Gate    FloorGate       `json:"gate"`
-	Error   string          `json:"error,omitempty"`
-	Stale   bool            `json:"stale,omitempty"`
+	Sources      []SupplySource  `json:"sources"`
+	Metrics      []RuntimeMetric `json:"metrics"`
+	Leases       []LeaseDetail   `json:"leases"`
+	Gate         FloorGate       `json:"gate"`
+	Sentinel     SentinelMarker  `json:"sentinel"`
+	KaggleBudget KaggleBudget    `json:"kaggle_budget"`
+	Error        string          `json:"error,omitempty"`
+	Stale        bool            `json:"stale,omitempty"`
 }
 
 const threePoolCacheTTL = 60 * time.Second
@@ -104,11 +106,26 @@ func cloneThreePoolState(in *ThreePoolState) *ThreePoolState {
 		out.Leases[i].SH2h = cloneFloat(lease.SH2h)
 		out.Leases[i].RULSeconds = cloneFloat(lease.RULSeconds)
 		out.Leases[i].Busy = cloneBool(lease.Busy)
+		out.Leases[i].Register = cloneRegister(lease.Register)
 	}
+	out.Gate.Contribs = append([]FloorContrib(nil), in.Gate.Contribs...)
+	out.Sentinel = SentinelMarker{Source: in.Sentinel.Source, Leases: map[string]SentinelLease{}}
+	for k, v := range in.Sentinel.Leases {
+		out.Sentinel.Leases[k] = v
+	}
+	out.KaggleBudget = KaggleBudget{Day: in.KaggleBudget.Day, State: in.KaggleBudget.State, Accounts: append([]KaggleBudgetAccount(nil), in.KaggleBudget.Accounts...)}
 	return &out
 }
 
 func cloneFloat(in *float64) *float64 {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+func cloneRegister(in *RegisterTriple) *RegisterTriple {
 	if in == nil {
 		return nil
 	}
@@ -153,28 +170,42 @@ type RuntimeMetric struct {
 }
 
 type LeaseDetail struct {
-	Source     string   `json:"source"`
-	Account    string   `json:"account,omitempty"`
-	Backend    string   `json:"backend,omitempty"`
-	Status     string   `json:"status,omitempty"`
-	Role       string   `json:"role,omitempty"`
-	ExpiresAt  int64    `json:"expires_at,omitempty"`
-	SH30m      *float64 `json:"s_h_30m,omitempty"`
-	SH2h       *float64 `json:"s_h_2h,omitempty"`
-	RULSeconds *float64 `json:"rul_s,omitempty"`
-	Busy       *bool    `json:"busy,omitempty"`
-	Draining   bool     `json:"draining,omitempty"`
-	Degraded   bool     `json:"degraded,omitempty"`
-	Updated    int64    `json:"updated,omitempty"`
+	Source       string          `json:"source"`
+	Account      string          `json:"account,omitempty"`
+	Backend      string          `json:"backend,omitempty"`
+	Status       string          `json:"status,omitempty"`
+	Role         string          `json:"role,omitempty"`
+	ExpiresAt    int64           `json:"expires_at,omitempty"`
+	SH30m        *float64        `json:"s_h_30m,omitempty"`
+	SH2h         *float64        `json:"s_h_2h,omitempty"`
+	RULSeconds   *float64        `json:"rul_s,omitempty"`
+	Busy         *bool           `json:"busy,omitempty"`
+	Draining     bool            `json:"draining,omitempty"`
+	Degraded     bool            `json:"degraded,omitempty"`
+	Updated      int64           `json:"updated,omitempty"`
+	Sentinel     bool            `json:"sentinel,omitempty"`
+	SentinelMode string          `json:"sentinel_mode,omitempty"`
+	Site         string          `json:"site,omitempty"`
+	QueueLatency string          `json:"queue_latency,omitempty"`
+	Register     *RegisterTriple `json:"register,omitempty"`
+}
+
+type FloorContrib struct {
+	Source        string `json:"source"`
+	Serviceable   int    `json:"serviceable"`
+	SentinelCount int    `json:"sentinel_count"`
+	Counted       int    `json:"counted"` // floor 口径内计数（哨兵不计）
 }
 
 type FloorGate struct {
-	Known                bool   `json:"known"`
-	IncludeLeasedPools   bool   `json:"include_leased_pools"`
-	CurrentFloorCount    int    `json:"current_floor_count"`
-	ColabOnlyServiceable int    `json:"colab_only_serviceable"`
-	AllPoolsServiceable  int    `json:"all_pools_serviceable"`
-	Text                 string `json:"text"`
+	Known                bool           `json:"known"`
+	Configured           bool           `json:"configured"` // include_leased_pools 键是否显式配置
+	IncludeLeasedPools   bool           `json:"include_leased_pools"`
+	CurrentFloorCount    int            `json:"current_floor_count"`
+	ColabOnlyServiceable int            `json:"colab_only_serviceable"`
+	AllPoolsServiceable  int            `json:"all_pools_serviceable"`
+	Contribs             []FloorContrib `json:"contribs,omitempty"`
+	Text                 string         `json:"text"`
 }
 
 type leaseParamsFile struct {
@@ -210,10 +241,13 @@ func (c *Collector) threePoolSources() []poolSource {
 func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *ThreePoolState {
 	out := &ThreePoolState{Sources: []SupplySource{}, Metrics: []RuntimeMetric{}, Leases: []LeaseDetail{}}
 	pol, policyKnown, polErr := sched.LoadPolicyWithStatus(policyPath)
+	out.Sentinel = loadSentinelMarker(sentinelMarkerPath())
+	out.KaggleBudget = loadKaggleBudget(kaggleBudgetPath())
 	if polErr != nil || !policyKnown {
 		out.Gate.Text = "启用门状态未知：策略文件不可读或未明确配置"
 	} else {
 		out.Gate.Known = true
+		out.Gate.Configured = policyKnown
 		out.Gate.IncludeLeasedPools = pol.Floor.IncludesLeasedPools()
 		if out.Gate.IncludeLeasedPools {
 			out.Gate.Text = "启用门已翻牌：当前 floor 按跨池口径计数"
@@ -229,12 +263,13 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 	params := loadLeaseParams(paramsPath)
 	for _, src := range cSources(cfg) {
 		ss := SupplySource{Key: src.key, Name: src.name, Path: src.path, State: "missing"}
+		sentinelLive := 0
 		if src.path == "" {
 			ss.State = "empty"
 		} else {
 			var f struct {
-				Updated int64              `json:"updated"`
-				Leases  []sched.ColabLease `json:"leases"`
+				Updated int64      `json:"updated"`
+				Leases  []leaseRow `json:"leases"`
 			}
 			raw, err := os.ReadFile(src.path)
 			if err != nil {
@@ -256,6 +291,9 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 				for _, l := range f.Leases {
 					if l.Status == "active" || l.Status == "starting" {
 						ss.ActiveStarting++
+						if out.Sentinel.sentinelFor(l.ID) != nil {
+							sentinelLive++
+						}
 					}
 					if l.Role == "active" {
 						ss.Active = l.Backend
@@ -266,12 +304,17 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 					if l.Draining {
 						ss.Draining++
 					}
-					out.Leases = append(out.Leases, detailFor(src.key, l, params))
+					out.Leases = append(out.Leases, detailFor(src.key, l, params, out.Sentinel))
 				}
 			}
 		}
 		out.Sources = append(out.Sources, ss)
 		out.Metrics = append(out.Metrics, metricFor(src.key, params))
+		counted := ss.Serviceable - sentinelLive
+		if counted < 0 {
+			counted = 0
+		}
+		out.Gate.Contribs = append(out.Gate.Contribs, FloorContrib{Source: src.key, Serviceable: ss.Serviceable, SentinelCount: sentinelLive, Counted: counted})
 	}
 	out.Gate.ColabOnlyServiceable = colabLive
 	out.Gate.AllPoolsServiceable = allLive
@@ -299,8 +342,24 @@ func loadLeaseParams(path string) leaseParamsFile {
 	}
 	return p
 }
-func detailFor(source string, l sched.ColabLease, p leaseParamsFile) LeaseDetail {
-	d := LeaseDetail{Source: source, Account: l.Account, Backend: l.Backend, Status: l.Status, Role: l.Role, ExpiresAt: l.ExpiresAt, Draining: l.Draining, Degraded: l.Degraded, Updated: l.Updated}
+
+// leaseRow 是租约发布文件的一行：sched.ColabLease 字段加上 kaggle/modelscope
+// 发布的扩展只读字段（site/探活/queue_latency 等）。
+type leaseRow struct {
+	sched.ColabLease
+	leaseExtra
+}
+
+func detailFor(source string, l leaseRow, p leaseParamsFile, marker SentinelMarker) LeaseDetail {
+	d := LeaseDetail{Source: source, Account: l.Account, Backend: l.Backend, Status: l.Status, Role: l.Role, ExpiresAt: l.ExpiresAt, Draining: l.Draining, Degraded: l.Degraded, Updated: l.Updated, Site: l.Site}
+	if sl := marker.sentinelFor(l.ID); sl != nil {
+		d.Sentinel = true
+		d.SentinelMode = sentinelModeText(sl.Mode)
+	}
+	if l.QueueLatencyS > 0 {
+		d.QueueLatency = humanDuration(l.QueueLatencyS)
+	}
+	d.Register = func() *RegisterTriple { t := registerTripleFrom(l.Status, l.Degraded, l.leaseExtra); return &t }()
 	for _, x := range p.Leases {
 		if x.Backend == l.Backend && (x.Account == "" || x.Account == l.Account) {
 			d.Busy = x.Busy
