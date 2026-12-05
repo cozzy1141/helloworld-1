@@ -62,3 +62,24 @@ claim nonce TTL=7200；register 按 since_push 计）都与「长排队」不相
 
 慢文件单独双侧对账（timeout 1200s）：`tests/test_snt2_hazard_estimator.py` 双侧均 **9 passed**
 （feat 550.7s / main 557.2s）。
+
+## 慢测试定性
+
+全量套件约 89-90% 处停顿 25 分钟的问题文件为 `tests/test_snt2_hazard_estimator.py`：
+其 `setUpClass` 调用 `snt2_hazard_estimator.estimate_records`（N=600 合成记录、EB 拟合），
+单测得耗时约 **189s 纯 CPU 计算**——无真实 sleep、无网络超时重试、无死锁（py-spy 不可用，
+以独立计时脚本定性：generate 0.0s / parse 0.0s / fit 188.7s）。双侧同构，属对称慢测试，
+不影响对账结论。
+
+## 部署后控制器重启与生效核验步骤
+
+1. 部署含本分支代码的控制器镜像/代码，并确认账号配置 `max_concurrent=5`
+   （`harness/kaggle-accounts.json` 已随分支改为 5；若线上账号配置独立维护，需同步改 5）。
+2. 重启 Kaggle lease 控制器进程（使新常量生效）：`systemctl restart <kaggle-lease 控制器>`
+   或等效 supervisor 重启。
+3. 核验：控制器日志应出现新默认值；`python3 -m harness.claim issue --backend kaggle --ttl 25200`
+   成功签发（stdout 出 nonce），`--ttl 25201` 返回 rc=2 拒绝；
+   观察新 push 的 kernel 在 QUEUED 下超过 2 小时不再出现 `queue_timeout` 退休，
+   首次 RUNNING 后写入 `started_at`，30 分钟内 REGISTER 正常激活；`queue_latency_s` 仍按 push 起计。
+
+收尾标记：KAGGLE-QUEUE-PATIENCE-DONE
