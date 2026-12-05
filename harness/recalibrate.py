@@ -70,6 +70,7 @@ GUARD_ZERO_HAZARD = "zero_hazard_vector"
 GUARD_UNMEASURED = "unmeasured_provider"
 GUARD_NO_LEASES = "no_leases"
 GUARD_NO_TAU_BASELINE = "no_tau_baseline"
+GUARD_NO_DUAL_VECTOR = "missing_dual_vector"
 GUARD_ZERO_PRED = "zero_predicted_interruption"
 GUARD_EMPTY_CURVE = "empty_calibration_curve"
 
@@ -150,6 +151,10 @@ def provider_guard(provider: str, pdoc: dict | None, *, n_records: int = 0) -> d
     idle = pdoc.get("hazard_idle") or pdoc.get("hazard_total") or []
     busy = pdoc.get("hazard_busy") or pdoc.get("hazard_total") or []
     reasons: list[str] = []
+    # 原始 h1-params-v2 只有 hazard_total：消费路径读不到 hazard_idle 即会静默退化，
+    # 所以「无显式双向量」自身就是一个阻断理由。
+    if "hazard_total" in pdoc and "hazard_idle" not in pdoc:
+        reasons.append(GUARD_NO_DUAL_VECTOR)
     zero_idle, zero_busy = _vec_all_zero(idle), _vec_all_zero(busy)
     if zero_idle or zero_busy:
         reasons.append(GUARD_ZERO_HAZARD)
@@ -165,6 +170,7 @@ def provider_guard(provider: str, pdoc: dict | None, *, n_records: int = 0) -> d
         "reasons": reasons,
         "hazard_idle_all_zero": zero_idle,
         "hazard_busy_all_zero": zero_busy,
+        "dual_vector_present": "hazard_idle" in pdoc and "hazard_busy" in pdoc,
         "measured": measured,
         "n_leases": n_leases,
         "shadow_only": True,

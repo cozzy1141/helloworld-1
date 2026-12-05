@@ -263,6 +263,28 @@ class DegenerationGuardTest(unittest.TestCase):
                          params["providers"]["colab"]["hazard_busy"][1])
 
 
+    def test_guard_missing_dual_vector(self):
+        """原始 h1-params-v2（只有 hazard_total）也必须被标 stale。"""
+        pdoc = {"hazard_total": [0.01] * 9, "measured": True, "n_leases": 100}
+        g = rc.provider_guard("colab", pdoc)
+        self.assertTrue(g["stale"])
+        self.assertIn(rc.GUARD_NO_DUAL_VECTOR, g["reasons"])
+        self.assertFalse(g["dual_vector_present"])
+
+    def test_raw_v2_side_is_flagged_by_guard(self):
+        """防御纵深：未适配的 v2 表直接入路径时，守卫 + Φ 守卫两层都要报。"""
+        params = rc.adapt_v2_params(v2_table())  # 取一份归一化后的干净表作参照
+        self.assertFalse(rc.provider_guard("colab", params["providers"]["colab"])["stale"])
+        raw = v2_table()
+        g = rc.provider_guard("colab", raw["providers"]["colab"])
+        self.assertTrue(g["stale"])
+        res = rc.run_recalibration(raw, records(), sessions())
+        phi = next(i for i in res["items"] if i["name"] == "phi_hazard_penalty")
+        self.assertTrue(phi["stale"])
+        self.assertEqual(phi["reason"], rc.GUARD_ZERO_PRED)
+        self.assertTrue(res["guards"]["degraded"])
+
+
 class TauBaselineTest(unittest.TestCase):
     """清单 4：无 tau_s 基线必须显式标 no_baseline（null + reason），不得是 0 差异。"""
 
