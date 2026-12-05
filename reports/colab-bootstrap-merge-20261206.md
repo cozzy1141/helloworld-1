@@ -73,7 +73,8 @@
 | 1 | [0:12) `test_account_prep`…`test_colab_auth` | 8F/239P | 8F/239P | **∅**（含 `test_admin_app` 双侧同 1F/49P、`test_colab_auth` 双侧同 7F/6P，逐文件 passed/timeout 亦一致） | DONE，chunk1 JSONL+失败文件原文已上 Drive `chunk1-rawfailing/` 并 lsl 回读 |
 | 2 | [12:24) `test_colab_proxy`…`test_executor_lease` | 3F/250P | 3F/245P | **∅**（`test_config` 双侧同 1F、`test_env_report` 双侧同 2F；定向 Gate A：merged **89P** vs baseline **84P**，差 +5 恰为 feat 新增 5 测试，新头未触该文件故期望 89 成立） | DONE，chunk2 已上 Drive `chunk2-rawfailing/` 回读 |
 | 3 | [24:36) `test_gpu`…`test_probe_assign` | 7F/240P* | 7F/240P* | **∅**（`test_login_finish` 双侧同 3F、`test_login_start` 双侧同 4F，均为缺 `mcp_server_colab_exec`；*该两文件双侧均 0 passed，汇总行无 passed 字样，计数按 0 计） | DONE，chunk3 已上 Drive `chunk3-rawfailing/` 回读 |
-| 4–5 | 待跑 | — | — | — | 进行中 |
+| 4 | [36:48) `test_recalibrate`…`test_rotation_rescue` | 2F/412P | 2F/412P | **∅**（`test_remote_runner` 双侧同 2F；新增自 base 的 `test_recalibrate`/`test_recalibrate_v2_adapter` 双侧同全过） | DONE，chunk4 已上 Drive `chunk4-rawfailing/` 回读 |
+| 5 | [48:57) `test_run_remote`…`test_waf_exempt` | 待跑 | 待跑 | 待测（含慢文件 `test_snt2_hazard_estimator` 180s/侧超时预期） | 进行中 |
 
 ## Seg4 --no-ff 合入 main + push + ls-remote 回读（待填）
 
