@@ -58,6 +58,7 @@ if str(HARNESS_DIR) not in sys.path:
 
 import claim  # noqa: E402
 import config  # noqa: E402
+import provider_status as pstatus  # noqa: E402
 import sentinel  # noqa: E402
 import survival_log  # noqa: E402
 
@@ -1810,6 +1811,59 @@ class ModelscopeLeaseController:
                 _log(f"successor_slow latency={latency}s target={self.cfg.successor_target_s}s")
         return started
 
+    def _publish_provider_status(self, now: float) -> None:
+        """统一发布 provider 状态 JSON（冻结契约）：best-effort，失败不影响租约。
+
+        生命周期事件由快照差分生成（onboard/register/drain/offboard/health），
+        并经契约日志行落 stderr；deploy 日预算以 balance 呈现
+        （amount=今日剩余次数，currency=starts，与其他 provider 的
+        starts 呈现口径一致；站点信息保留在公开租约文件而非状态契约中）。
+        """
+        try:
+            backends = []
+            for rec in self.store.all():
+                balance = None
+                try:
+                    balance = {
+                        "amount": float(self.budget.remaining(str(rec.get("account") or ""), now)),
+                        "currency": "starts",
+                        "runway_h": None,
+                    }
+                except Exception:  # noqa: BLE001 — 预算读失败不阻断状态发布
+                    balance = None
+                try:
+                    active = self._session_count(rec)
+                except Exception:  # noqa: BLE001
+                    active = None
+                backends.append({
+                    "name": rec.get("backend") or rec.get("id"),
+                    "state": rec.get("status"),
+                    "health_ok": not rec.get("degraded") and _as_int(rec.get("probe_failures")) == 0,
+                    "sessions": {"active": active or 0, "max": 0},
+                    "lease": {
+                        "role": rec.get("role") or "",
+                        "expires_at": int(_as_float(rec.get("expires_at"))),
+                    },
+                    "balance": balance,
+                    "region": rec.get("site") or "",
+                    "instance_id": rec.get("id") or "",
+                })
+
+            def _on_events(events: list[dict[str, Any]]) -> None:
+                for event in events:
+                    _log(json.dumps(pstatus.make_log_record(
+                        level="INFO", provider="modelscope", backend=event["backend"],
+                        kind="leased", event=event["event"], msg=event.get("detail") or event["event"],
+                        ts=event.get("ts") or int(now),
+                    ), ensure_ascii=False))
+
+            pstatus.publish_status(
+                "modelscope", kind="leased", backends=backends,
+                preferred=str(self.cfg.account_state_dir()), now=now, on_events=_on_events,
+            )
+        except Exception as exc:  # noqa: BLE001 — 状态发布失败只记账，不影响租约
+            self._last_error = _redact(f"provider_status_publish_failed:{type(exc).__name__}")
+
     # —— 主循环 ——
 
     def reconcile(self, now: float | None = None) -> dict[str, Any]:
@@ -1822,6 +1876,7 @@ class ModelscopeLeaseController:
             self.store.publish(self.cfg.state_file, now)
         except (OSError, ValueError) as exc:  # noqa: BLE001 — 发布失败不影响租约
             self._last_error = _redact(f"publish_failed:{type(exc).__name__}")
+        self._publish_provider_status(now)
         return self.snapshot(now=now, started=started)
 
     def snapshot(self, now: float | None = None, started: int = 0) -> dict[str, Any]:

@@ -249,6 +249,7 @@ class App:
         ensure_interval_s: float = 300.0,
         pools_paths: Any | None = None,
         pool_probe: Any | None = None,
+        provider_status_dir: str = "",
         log_dir: str | Path | None = None,
         job_log_dir: str | Path | None = None,
         drive_rclone_bin: str | None = None,
@@ -402,6 +403,8 @@ class App:
         self.pools_paths = pools_paths or pools.default_paths(
             survival_state_file=self.lease_config.state_file
         )
+        if provider_status_dir:
+            self.pools_paths.provider_status_dir = provider_status_dir
         self._pool_probe = pool_probe or pools.default_probe
         self._ensure_thread: threading.Thread | None = None
         self._worker: threading.Thread | None = None
@@ -802,8 +805,20 @@ class App:
     # —— 租约池区（kaggle / modelscope / survival）——
 
     def pool_snapshot(self, provider: str) -> dict[str, Any]:
-        """survival 池走内存 LeaseManager；其余池读状态文件。哨兵标记双格式兼容。"""
+        """survival 池走内存 LeaseManager；其余池读状态文件。哨兵标记双格式兼容。
+
+        discovery provider（任意名）经 provider-status 文档构建快照；
+        colab 是 survival 池的控制器规范名，无状态文档时回落 survival 快照。
+        """
         now = time.time()
+        if provider == "colab":
+            try:
+                return pools.snapshot_pool(provider, self.pools_paths, now=now)
+            except pools.PoolError:
+                snap = self.pool_snapshot("survival")
+                snap = dict(snap)
+                snap["provider"] = "colab"
+                return snap
         if provider == "survival":
             marker = pools.load_marker(self.pools_paths.sentinel_marker_file)
             cards = [
@@ -822,18 +837,29 @@ class App:
             }
         return pools.snapshot_pool(provider, self.pools_paths, now=now)
 
+    def pools_aggregate(self) -> dict[str, Any]:
+        """聚合全部 provider 状态（discovery 驱动）+ legacy 三池兼容映射。"""
+        legacy = {p: self.pool_snapshot(p) for p in pools.PROVIDERS}
+        return pools.aggregate_pool_snapshots(self.pools_paths, legacy, now=time.time())
+
     def pool_stop(self, provider: str, lease_id: str) -> dict[str, Any]:
+        if provider == "colab":
+            provider = "survival"
         if provider == "survival":
             return self.leases.stop(lease_id, force_unassign=False, reason="manual", async_=True)
         return pools.stop_pool_lease(provider, lease_id, self.pools_paths, time.time())
 
     def pool_takeover(self, provider: str, lease_id: str) -> dict[str, Any]:
+        if provider == "colab":
+            provider = "survival"
         if provider == "survival":
             return self.leases.mark_draining(lease_id)
         return pools.takeover_pool_lease(provider, lease_id, self.pools_paths, time.time())
 
     def pool_sentinel(self, provider: str, lease_id: str, enabled: bool) -> dict[str, Any]:
         now = time.time()
+        if provider == "colab":
+            provider = "survival"
         if provider == "survival":
             self.store.update_lease(
                 lease_id, sentinel=bool(enabled), sentinel_since=int(now) if enabled else 0
@@ -3500,12 +3526,14 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("POST", "/api/onedrive/accounts/delete", "_route_onedrive_account_delete", True),
     ("POST", "/api/backup/target", "_route_backup_target", True),
     ("POST", "/api/backup/run-once", "_route_backup_run_once", True),
+    ("GET", "/api/pools", "_route_pools_aggregate", True),
     ("GET", "/api/pools/kaggle", "_route_pool_kaggle", True),
     ("GET", "/api/pools/modelscope", "_route_pool_modelscope", True),
     ("GET", "/api/pools/survival", "_route_pool_survival", True),
-    ("POST", "/api/pools/([a-z]+)/([0-9A-Za-z_.-]{1,128})/stop", "_route_pool_stop", True),
-    ("POST", "/api/pools/([a-z]+)/([0-9A-Za-z_.-]{1,128})/takeover", "_route_pool_takeover", True),
-    ("POST", "/api/pools/([a-z]+)/([0-9A-Za-z_.-]{1,128})/sentinel", "_route_pool_sentinel", True),
+    ("GET", "/api/pools/([a-z0-9_-]+)", "_route_pool_generic", True),
+    ("POST", "/api/pools/([a-z0-9_-]+)/([0-9A-Za-z_.-]{1,128})/stop", "_route_pool_stop", True),
+    ("POST", "/api/pools/([a-z0-9_-]+)/([0-9A-Za-z_.-]{1,128})/takeover", "_route_pool_takeover", True),
+    ("POST", "/api/pools/([a-z0-9_-]+)/([0-9A-Za-z_.-]{1,128})/sentinel", "_route_pool_sentinel", True),
     ("POST", "/api/accounts/import", "_route_accounts_import", True),
 ]
 
@@ -4123,10 +4151,20 @@ class Handler(BaseHTTPRequestHandler):
         self.app.audit("lease_stop", lease=m.group(1), force_unassign=force, ip=self.client_ip())
         return self._json(202, rec)
 
+    def _route_pools_aggregate(self, query, m, session):
+        return self._json(200, self.app.pools_aggregate())
+
     def _pool_route(self, provider: str):
-        if provider not in pools.PROVIDERS:
+        try:
+            snap = self.app.pool_snapshot(provider)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        except (KeyError, ValueError):
             return self._json_error(404, "unknown_pool", f"没有这个池：{provider}")
-        return self._json(200, self.app.pool_snapshot(provider))
+        return self._json(200, snap)
+
+    def _route_pool_generic(self, query, m, session):
+        return self._pool_route(m.group(1))
 
     def _route_pool_kaggle(self, query, m, session):
         return self._pool_route("kaggle")

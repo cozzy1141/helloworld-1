@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+import provider_status as pstatus
 import survival_log
 from colab_templates import (
     _BLOCKING_BOOTSTRAP_SUFFIX,
@@ -1034,6 +1035,30 @@ class LeaseManager:
             except (OSError, ValueError):
                 # 公开视图写失败不能影响租约本身；ValueError 只会来自
                 # 非有限数（旧记录），宁可本轮不发布也不写坏契约文件。
+                pass
+            # 统一 provider 状态发布（冻结契约）：与公开视图同一拍、同一锁内
+            # 顺带写 provider-status/colab.json；事件由快照差分生成
+            # （onboard/register/drain/offboard/health），失败静默不影响租约。
+            try:
+                pstatus.publish_status(
+                    "colab",
+                    kind="leased",
+                    backends=[
+                        {
+                            "name": row["backend"],
+                            "state": row["status"],
+                            "health_ok": not row["degraded"] and row["probe_failures"] == 0,
+                            "sessions": {"active": 0, "max": int(getattr(self.cfg, "max_sessions", 0) or 0)},
+                            "lease": {"role": row["role"], "expires_at": row["expires_at"]},
+                            "instance_id": row["id"],
+                        }
+                        for row in rows
+                    ],
+                    preferred=str(Path(path).expanduser().parent),
+                    now=float(self.now()),
+                    logger=logger,
+                )
+            except Exception:  # noqa: BLE001 — 状态发布失败不能影响租约本身
                 pass
 
     # —— 创建 ——

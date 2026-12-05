@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -23,6 +24,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 HARNESS_DIR = Path(__file__).resolve().parent
+if str(HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(HARNESS_DIR))
+
+import provider_status as pstatus  # noqa: E402
 
 PROVIDERS = ("kaggle", "modelscope", "survival")
 POOL_PROVIDERS = ("kaggle", "modelscope")  # 文件态池；survival 走 admin 的 LeaseManager
@@ -43,6 +48,15 @@ DEFAULT_MODELSCOPE_STATE = "~/.local/state/colab-lab/modelscope-lease-state.json
 DEFAULT_KAGGLE_BUDGET = "~/.local/state/colab-lab/kaggle-lease-budget.json"
 DEFAULT_MODELSCOPE_BUDGET = "~/.local/state/colab-lab/modelscope-lease-budget.json"
 DEFAULT_SURVIVAL_STATE = "~/.config/bridge/colab-lease.json"
+DEFAULT_PROVIDER_STATUS_DIR = "~/.local/state/colab-lab/provider-status"
+# legacy 池名 → 控制器规范 provider 名（survival 池即 colab 控制器）；聚合时按
+# canonical 名去重，discovered 状态文档优先于 legacy 兼容映射。
+LEGACY_PROVIDER_ALIASES = {"survival": "colab"}
+
+
+def canonical_provider(provider: Any) -> str:
+    name = str(provider or "").strip().lower()
+    return LEGACY_PROVIDER_ALIASES.get(name, name)
 DEFAULT_KAGGLE_ACCOUNTS = str(HARNESS_DIR / "kaggle-accounts.json")
 DEFAULT_MODELSCOPE_SITES = str(HARNESS_DIR / "modelscope-accounts.json")
 
@@ -74,6 +88,7 @@ class PoolPaths:
     sentinel_marker_file: str = DEFAULT_SENTINEL_STATE
     survival_log_file: str = ""
     token_dir: str = ""  # 导入凭据落盘目录；空 = 按 provider 默认位置
+    provider_status_dir: str = DEFAULT_PROVIDER_STATUS_DIR
 
     def resolve(self) -> "PoolPaths":
         """环境变量覆盖（与 config/sentinel 的约定一致）。"""
@@ -94,6 +109,9 @@ class PoolPaths:
             sentinel_marker_file=os.environ.get(SENTINEL_STATE_ENV, self.sentinel_marker_file),
             survival_log_file=os.environ.get(SURVIVAL_LOG_ENV, self.survival_log_file),
             token_dir=self.token_dir,
+            provider_status_dir=os.environ.get(
+                pstatus.ENV_STATUS_DIR, self.provider_status_dir
+            ),
         )
 
 
@@ -308,21 +326,66 @@ def build_card(
     budget: dict[str, Any],
     paths: PoolPaths,
     now: float,
+    *,
+    kind: str = "leased",
+    controls: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
-    """一张租约池卡片：人话状态/排队时长/预算条/哨兵徽标/REGISTER 三件套。"""
+    """一张租约池卡片：人话状态/排队时长/预算条/哨兵徽标/REGISTER 三件套。
+
+    discovery 泛化字段（kind/balance/health_ok/load/mem_pct/sessions/
+    region/size/instance_id/readiness/controls）与 legacy 字段并存：
+    leased 显示 REGISTER 三件套，resident 显示等价三件套 readiness
+    （health 200 / 真会话 / 迁移门），不使用 nonce 领取语义。
+    """
     lease_id = str(rec.get("id") or "")
     account = str(rec.get("account") or "")
     used = int(budget.get("accounts", {}).get(account, 0))
+    limit = account_limit(provider, account, paths) if provider in POOL_PROVIDERS else 0
     expires = int(_number(rec.get("expires_at"), 0))
     row = marker_lease(marker, lease_id)
+    kind_name = str(kind or rec.get("kind") or "leased").strip().lower()
+    if kind_name not in pstatus.PROVIDER_KINDS:
+        kind_name = "leased"
+    balance_raw = rec.get("balance") if isinstance(rec.get("balance"), dict) else None
+    if balance_raw is not None:
+        balance = {
+            "amount": _number(balance_raw.get("amount"), 0) if balance_raw.get("amount") is not None else None,
+            "currency": str(balance_raw.get("currency") or ""),
+            "runway_h": _number(balance_raw.get("runway_h"), 0) if balance_raw.get("runway_h") is not None else None,
+        }
+    elif limit > 0:
+        # starts/deploys 日预算是 balance 的一种呈现（amount=今日剩余次数）。
+        balance = {"amount": float(max(0, limit - used)), "currency": "starts", "runway_h": None}
+    else:
+        balance = None
+    sessions_raw = rec.get("sessions") if isinstance(rec.get("sessions"), dict) else {}
+    sessions = {
+        "active": int(_number(sessions_raw.get("active"), 0)),
+        "max": int(_number(sessions_raw.get("max"), 0)),
+    }
+    health_ok = rec.get("health_ok") if isinstance(rec.get("health_ok"), bool) else None
+    if controls is None:
+        controls = (
+            {"stop": True, "takeover": True, "sentinel": True}
+            if provider in PROVIDERS
+            else {"stop": False, "takeover": False, "sentinel": False}
+        )
+    readiness = (
+        pstatus.resident_readiness(
+            {"health_ok": health_ok, "sessions": sessions,
+             "migration_gate": rec.get("migration_gate")}
+        )
+        if kind_name == "resident"
+        else None
+    )
     return {
         "provider": provider,
         "id": lease_id,
         "account": account,
         "backend": str(rec.get("backend") or f"{provider}-{account}"),
         "site": str(rec.get("site") or ""),
-        "status": str(rec.get("status") or ""),
-        "status_text": status_text(rec.get("status")),
+        "status": str(rec.get("status") or rec.get("state") or ""),
+        "status_text": status_text(rec.get("status") or rec.get("state")),
         "role": str(rec.get("role") or "active"),
         "draining": bool(rec.get("draining")),
         "queue_latency_s": int(_number(rec.get("queue_latency_s"), 0)),
@@ -331,14 +394,28 @@ def build_card(
         "remaining_s": max(0, expires - int(now)) if expires else None,
         "sentinel": bool(rec.get("sentinel")) or row is not None,
         "sentinel_since": int(_number((row or {}).get("since"), 0)) if row else 0,
-        "register": register_trio(provider, rec),
-        "budget": {"day": budget.get("day") or "", "used": used,
-                   "limit": account_limit(provider, account, paths) if provider in POOL_PROVIDERS else 0},
+        "register": None if kind_name == "resident" else register_trio(provider, rec),
+        "budget": {"day": budget.get("day") or "", "used": used, "limit": limit},
         "endpoint": str(rec.get("endpoint") or ""),
         "probe_failures": int(_number(rec.get("probe_failures"), 0)),
         "last_error": str(rec.get("last_error") or rec.get("error") or "")[:200],
         "lost_reason": str(rec.get("lost_reason") or ""),
         "generation": int(_number(rec.get("generation"), 1)),
+        # —— discovery 泛化字段 ——
+        "kind": kind_name,
+        "state": str(rec.get("state") or rec.get("status") or ""),
+        "health_ok": health_ok,
+        "load": _number(rec.get("load"), 0) if rec.get("load") is not None else None,
+        "mem_pct": _number(rec.get("mem_pct"), 0) if rec.get("mem_pct") is not None else None,
+        "sessions": sessions,
+        "balance": balance,
+        "region": str(rec.get("region") or ""),
+        "size": str(rec.get("size") or ""),
+        "instance_id": str(rec.get("instance_id") or ""),
+        "migration_gate": rec.get("migration_gate") if isinstance(rec.get("migration_gate"), bool) else None,
+        "degraded": bool(rec.get("degraded")),
+        "controls": dict(controls),
+        "readiness": readiness,
     }
 
 
@@ -382,11 +459,103 @@ def _pool_budget_file(provider: str, paths: PoolPaths) -> str:
     }.get(provider, "")
 
 
+def status_dirs(paths: PoolPaths) -> list[str]:
+    """discovery 扫描目录（靠前优先）：显式配置 > 各 legacy 状态文件同级
+    ``provider-status/`` 约定目录。显式目录由环境变量/PoolPaths 给出时，
+    同级目录只是补充来源（同名 provider 以靠前目录为准）。"""
+    candidates: list[str] = []
+    primary = os.environ.get(pstatus.ENV_STATUS_DIR, "") or paths.provider_status_dir
+    if primary:
+        candidates.append(primary)
+    for state_file in (
+        paths.kaggle_state_file,
+        paths.modelscope_state_file,
+        paths.survival_state_file,
+    ):
+        if state_file:
+            candidates.append(str(Path(state_file).expanduser().parent / "provider-status"))
+    seen: set[str] = set()
+    out: list[str] = []
+    for cand in candidates:
+        key = str(Path(cand).expanduser())
+        if key not in seen:
+            seen.add(key)
+            out.append(cand)
+    return out
+
+
+def discovered_docs(paths: PoolPaths) -> list[dict[str, Any]]:
+    return pstatus.discover_status_docs(status_dirs(paths))
+
+
+def _card_from_backend(
+    doc: dict[str, Any], backend: dict[str, Any], marker: dict[str, Any],
+    paths: PoolPaths, now: float,
+) -> dict[str, Any]:
+    lease = backend.get("lease") if isinstance(backend.get("lease"), dict) else {}
+    rec: dict[str, Any] = {
+        "id": str(backend.get("instance_id") or backend.get("name") or ""),
+        "account": str(backend.get("name") or ""),
+        "backend": str(backend.get("name") or ""),
+        "status": str(backend.get("state") or ""),
+        "state": str(backend.get("state") or ""),
+        "role": str(lease.get("role") or "active"),
+        "draining": str(backend.get("state") or "") == "draining"
+        or str(lease.get("role") or "") == "draining",
+        "expires_at": int(_number(lease.get("expires_at"), 0)),
+        "health_ok": backend.get("health_ok"),
+        "load": backend.get("load"),
+        "mem_pct": backend.get("mem_pct"),
+        "sessions": backend.get("sessions") or {"active": 0, "max": 0},
+        "balance": backend.get("balance"),
+        "region": backend.get("region") or "",
+        "size": backend.get("size") or "",
+        "instance_id": backend.get("instance_id") or "",
+        "migration_gate": backend.get("migration_gate"),
+        "degraded": bool(backend.get("degraded")),
+        "kind": doc.get("kind") or "leased",
+    }
+    return build_card(
+        str(doc.get("provider") or ""), rec, marker,
+        {"day": "", "accounts": {}}, paths, now,
+        kind=str(doc.get("kind") or "leased"),
+        controls={"stop": False, "takeover": False, "sentinel": False},
+    )
+
+
+def discovered_snapshot(doc: dict[str, Any], paths: PoolPaths, now: float) -> dict[str, Any]:
+    """discovered provider（任意名）的只读快照：冻结契约 backends + UI 卡片。"""
+    marked = pstatus.mark_stale(doc, now=now)
+    marker = load_marker(paths.sentinel_marker_file)
+    cards = [
+        _card_from_backend(marked, backend, marker, paths, now)
+        for backend in marked.get("backends") or []
+    ]
+    return {
+        "provider": str(marked.get("provider") or ""),
+        "kind": str(marked.get("kind") or "leased"),
+        "generated_at": int(now),
+        "updated_at": int(_number(marked.get("updated_at"), 0)),
+        "stale": bool(marked.get("stale")),
+        "degraded": bool(marked.get("degraded")),
+        "age_s": marked.get("age_s"),
+        "leases": cards,
+        "backends": marked.get("backends") or [],
+        "events": marked.get("events") or [],
+        "accounts": [],
+        "sentinel_enabled": sorted(marker.get("leases", {})),
+        "survival_log": [],
+    }
+
+
 def snapshot_pool(provider: str, paths: PoolPaths, now: float | None = None) -> dict[str, Any]:
-    """一个池的只读快照：卡片 + 账号 + 预算 + 哨兵标记 + 生存日志尾部。"""
-    if provider not in PROVIDERS:
-        raise ValueError(f"未知池：{provider}")
+    """一个池的只读快照：legacy 三池走状态文件，任意新 provider 走 discovery。"""
     now = time.time() if now is None else now
+    if provider not in PROVIDERS:
+        for doc in discovered_docs(paths):
+            if canonical_provider(doc.get("provider")) == canonical_provider(provider):
+                return discovered_snapshot(doc, paths, now)
+        raise PoolError(f"未知池：{provider}", "unknown_pool", 404)
     marker = load_marker(paths.sentinel_marker_file)
     budget = load_budget(_pool_budget_file(provider, paths)) if provider in POOL_PROVIDERS else {"day": "", "accounts": {}}
     rows = load_pool_leases(_pool_state_file(provider, paths))
@@ -396,11 +565,67 @@ def snapshot_pool(provider: str, paths: PoolPaths, now: float | None = None) -> 
     ]
     return {
         "provider": provider,
+        "kind": "leased",
         "generated_at": int(now),
         "leases": cards,
         "accounts": load_pool_accounts(provider, paths) if provider in POOL_PROVIDERS else [],
         "sentinel_enabled": [k for k in marker.get("leases", {})],
         "survival_log": survival_log_tail(paths.survival_log_file, 12) if provider == "survival" else [],
+    }
+
+
+def aggregate_pool_snapshots(
+    paths: PoolPaths,
+    legacy_snapshots: dict[str, Any],
+    now: float | None = None,
+) -> dict[str, Any]:
+    """聚合全部 provider 状态（discovery 驱动）+ legacy 三池兼容映射。
+
+    ``providers``：在场 provider 的冻结契约文档（附 UI 卡片 ``leases``）。
+    来源优先级：discovered 状态文档 > legacy 快照兼容转换（同一 canonical
+    provider 只出现一次；legacy 转换仅在有在场后端时入列，空池不制造列）。
+    ``legacy``：旧三池快照原样保留一版（退役计划：全部 leased 控制器改为
+    发布 provider-status 文档后，下一版删除 ``legacy`` 映射与按名路由）。
+    """
+    now_f = time.time() if now is None else float(now)
+    providers_by_key: dict[str, dict[str, Any]] = {}
+    for doc in discovered_docs(paths):
+        marked = pstatus.mark_stale(doc, now=now_f)
+        entry = dict(marked)
+        snap = discovered_snapshot(doc, paths, now_f)
+        entry["leases"] = snap["leases"]
+        entry["legacy_key"] = next(
+            (k for k, v in LEGACY_PROVIDER_ALIASES.items() if v == entry["provider"]), ""
+        )
+        providers_by_key[canonical_provider(entry["provider"])] = entry
+    for legacy_key, snap in (legacy_snapshots or {}).items():
+        canonical = canonical_provider(legacy_key)
+        if canonical in providers_by_key:
+            continue
+        converted = pstatus.doc_from_legacy_snapshot(
+            snap, provider_name=LEGACY_PROVIDER_ALIASES.get(legacy_key, legacy_key), now=now_f
+        )
+        if converted is None or not converted["backends"]:
+            continue
+        entry = dict(pstatus.mark_stale(converted, now=now_f))
+        entry["leases"] = list(snap.get("leases") or [])
+        entry["legacy_key"] = legacy_key
+        providers_by_key[canonical] = entry
+    providers = [providers_by_key[k] for k in sorted(providers_by_key)]
+    events: list[dict[str, Any]] = []
+    for entry in providers:
+        for event in entry.get("events") or []:
+            row = dict(event)
+            row.setdefault("provider", entry.get("provider", ""))
+            row.setdefault("kind", entry.get("kind", "leased"))
+            events.append(row)
+    events.sort(key=lambda e: int(_number(e.get("ts"), 0)))
+    return {
+        "generated_at": int(now_f),
+        "providers": providers,
+        "events": events[-50:],
+        "legacy": legacy_snapshots or {},
+        "importable_providers": list(POOL_PROVIDERS),
     }
 
 
