@@ -203,9 +203,10 @@ PUSH_RC=0
 3. **门禁覆盖边界**：本次门禁是 Go 全量（47 包/1831 用例）+ dist 静态锚点/语义/语法；
    **不含** live pi 行为验证（见 §9 冒烟任务书），故“合入完成”不等于“行为验收完成”。
 4. **临时 CI 资产**（分支-only，未进 main）：`gate/piacp-gate-runner-20261206`
-   （workflow `piacp-settled-gate`，push 到 `gate/**` 或 dispatch 即可复跑）；
-   `gate/piacp-settled-20261206`（首版，dispatch 需 default branch，已弃用）、
-   `merge/piacp-settled-merge-20261206`（seg0 检查点）。需要清理可直接删这三个分支，不影响 main。
+   （workflow `piacp-settled-gate`；向该分支再推提交即可复跑，`gate/**` 触发）；
+   `merge/piacp-settled-merge-20261206`（seg0 检查点，`99d6f24`）。
+   首版 `gate/piacp-settled-20261206` 因 `workflow_dispatch` 要求 default branch 而不可用，已删除。
+   余下两个分支可直接删，不影响 main。
 5. **Actions 连带构建**：推 main 触发既有 `docker.yml`（build+push GHCR），属构建不属部署。
 
 ## 11. 交付物索引
@@ -218,5 +219,19 @@ PUSH_RC=0
 | 门禁运行 | Actions run 47579150415（base/head 双 job 均 success） |
 | 门禁证据 | artifact 15958030303 / 15956739460；本地 `/work/bridge-merge-20261206/evid/` |
 | 锚点脚本 | `/work/bridge-merge-20261206/evid/anchor_check.py`（与 workflow 内联版同逻辑） |
+
+## 12. 交付回读（closeout）
+
+| 项 | 值 |
+|---|---|
+| 快进合入 | `f0f697a..de38791` -> main（无 merge commit） |
+| 报告提交（正文） | `2997360c0a5b0171e9a095869096574536b48bd6`（2997360，docs-only） |
+| 报告 blob / 字节 | `3ab7e55849091fad2197f1951c3c513930ff07b7` / 14429 bytes（2997360 版，末行 marker 唯一） |
+| `ls-remote` main 回读 | main = `2997360`（rc=0，报告推后） |
+| 内容回读方式 | GitHub contents API（`?ref=main`）解码比对：标题、末行 marker 命中 1 次；`raw.githubusercontent` 推送后短时间 404（CDN 延迟），不作为判据 |
+| 门禁运行 | Actions run **47579150415**：`gate (base)`、`gate (head)` 双 job 均 success |
+| 连带构建（Actions，非部署） | 47580050763（de38791）被 `docker.yml` 的 concurrency 取消（同 group 后续 push 取消前一运行）；**47580204958**（2997360）relay / control / executor 三镜像均 success |
+| 源分支 | `merge/piacp-settled-mergeprep-20261206` = `de38791`（未改写） |
+| 本收尾节所在提交 | 紧随本节的 docs-only 提交（sha 由 closeout 的 `ls-remote` 回读，文件内不自引用） |
 
 PIACP-SETTLED-MERGE-DONE
