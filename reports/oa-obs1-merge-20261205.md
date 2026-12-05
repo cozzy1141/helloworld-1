@@ -1,6 +1,6 @@
 # OA-OBS1 merge receipt — 2026-12-05
 
-- Marker: `OA-OBS1-CICD-FIX-PARTIAL` (CI/CD 修复、部署和服务面验证完成；生产浏览器 retry 交互复核受本机缺少浏览器运行时阻断)
+- Marker: `OA-OBS1-MERGE-PARTIAL` (CI/CD 修复、生产切换和 OBS-1/OBS-2 服务面验证完成；生产浏览器 retry 交互复核受本机缺少浏览器运行时阻断)
 - Remote: `https://github.com/stickland1101/one-agent.git`
 - Base anchor: `main@e8ac70ed673677d09f3b14031366bf324b6c9f99`
 - 3250 final: `fix/oa-obs1-bundle-20261205@4f2fe776b03dca952b866e18be5ebe3fe9d7b8ef`
@@ -47,4 +47,11 @@
 - OBS-2 合法工具调用：DeepWiki `tools/list` 返回 `read_wiki_structure` schema（必填 `repoName`）；调用 `read_wiki_structure(repoName="vitejs/vite")` → HTTP 200、JSON-RPC result 成功、`isError=false`。
 - OBS-1 页面交互仍未完成：环境中未发现 `agent-browser`、Playwright/Puppeteer 包或浏览器二进制。静态 bundle 标记只证明代码已上线，不能替代点击 retry 后观察失败横幅清除的浏览器证据。
 
-**OA-OBS1-CICD-FIX-PARTIAL**
+## 协调员生产复核（2026-12-05 06:24Z）
+
+- 当前首页入口：`/assets/wave3-app-uJkBSp-g.js`；bundle HTTP 200；SHA-256 `bdcdded8db30bf64a31cf503b50106d1043898919cf48efacce1130b132c8b1d`；`mcp-server-retry` 命中 1 次；HTML `cf-cache-status=HIT` 且 ETag 为新 bundle 的 ETag。
+- OBS-1 上线成功面等价证据：线上 bundle 已包含 `mcp-server-retry`，且入口已从旧 `wave3-app-BZUnn3qe.js` 切换；Actions run `47486562215` 的部署、线上冒烟和 MCP 白名单步骤均 success。
+- OBS-2 当前在线成功面：`GET /api/mcp/_servers` → `{"serverCount":2,"origin":"kv","servers":["context7","deepwiki"]}`；DeepWiki initialize HTTP 200（server `DeepWiki 4.0.2`）；tools/list HTTP 200，工具为 `ask_wiki_question`、`read_wiki_contents`、`read_wiki_structure`；合法 `tools/call(read_wiki_structure, {"repoName":"vitejs/vite"})` HTTP 200，`isError=false`，有 result。
+- UI 交互限制：当前环境仍没有 `agent-browser`、Playwright/Puppeteer 或浏览器二进制，因此没有把 bundle 命中和 API 成功面写成真实页面 retry 点击后的横幅清除证据。
+
+**OA-OBS1-MERGE-PARTIAL**
