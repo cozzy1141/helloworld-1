@@ -727,6 +727,78 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertTrue(any("__BRIDGE_HEARTBEAT__" in line and "pid=4242" in line for line in lines))
         self.assertTrue(any("__BRIDGE_EXIT__" in line and "serve failed" in line for line in lines))
 
+    def test_restart_serve_blocking_timeout_not_capped_at_300(self):
+        # F2：默认关时 _restart_serve 仍为旧 min(bootstrap_timeout_s,300)
+        # 封顶；阻塞开时去掉封顶，与 _bootstrap 等待 cell 一致拉长（默认
+        # 13h）。同一 FakeRuntime 里重启后探活通过即返回 True，差别只在
+        # execute_code 收到的 timeout 参数。
+        rec = self.mgr.create("primary", async_=False)
+        live = dict(self.mgr._live[rec["id"]])
+        boots = lambda: [
+            e for e in self.rt.execs if "__BRIDGE_BOOTSTRAP__" in e["code"]
+        ]
+        self.assertEqual(len(boots()), 1)
+        self.assertTrue(
+            self.mgr._restart_serve(rec["id"], self.mgr.get(rec["id"]), live, TOKEN)
+        )
+        self.assertEqual(boots()[-1]["timeout"], 300, "默认关仍是旧 300s 封顶")
+        self.cfg.bootstrap_blocking = True
+        self.cfg.bootstrap_timeout_s = 60
+        self.assertTrue(
+            self.mgr._restart_serve(rec["id"], self.mgr.get(rec["id"]), live, TOKEN)
+        )
+        self.assertEqual(
+            boots()[-1]["timeout"],
+            13 * 3600,
+            "阻塞开时应为 max(60, bootstrap_blocking_timeout_s=13h)，不得被 300s 封顶",
+        )
+
+    def test_bootstrap_blocking_two_stage_active_before_wait_same_kernel(self):
+        # F3：阻塞配置下 _bootstrap 两阶段——首 cell 只启动 serve 并返回
+        # （不含等待段），先完成 rc/marker 检查与 STARTING->ACTIVE，再以
+        # 同一 live kernel 发独立 wait cell；wait cell 以 SystemExit(2)
+        # 语义的 rc=2 返回也不得把已 ACTIVE 的租约拖回失败。
+        self.cfg.bootstrap_blocking = True
+        self.cfg.bootstrap_timeout_s = 60
+        calls: list[dict] = []
+
+        def fake_execute(proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint):
+            kind = "wait" if "__BRIDGE_HEARTBEAT__" in code else "bootstrap"
+            calls.append(
+                {
+                    "kind": kind,
+                    "kernel_id": kernel_id,
+                    "code": code,
+                    "timeout": timeout,
+                    "statuses": {
+                        r["id"]: r["status"] for r in self.store.leases()
+                    },
+                }
+            )
+            if kind == "wait":
+                return "__BRIDGE_EXIT__ pid=4242 log_tail=serve failed\n", "", 2
+            return OK_STDOUT, "", 0
+
+        self.mgr.execute_code = fake_execute
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+        self.assertEqual([c["kind"] for c in calls], ["bootstrap", "wait"])
+        first, wait = calls
+        self.assertNotIn("wait_for_bridge(pid)", first["code"])
+        self.assertNotIn("__BRIDGE_HEARTBEAT__", first["code"])
+        self.assertEqual(first["timeout"], 60, "首阶段只是启 serve，用普通 bootstrap 超时")
+        self.assertEqual(list(first["statuses"].values()), [el.LEASE_STARTING])
+        compile(wait["code"], "<blocking-wait>", "exec")
+        self.assertIn("wait_for_bridge(pid)", wait["code"])
+        self.assertIn("pid = 4242", wait["code"])
+        self.assertEqual(wait["kernel_id"], first["kernel_id"], "wait cell 必须用同一 live kernel")
+        self.assertGreaterEqual(wait["timeout"], 13 * 3600)
+        self.assertEqual(
+            wait["statuses"][rec["id"]],
+            el.LEASE_ACTIVE,
+            "ACTIVE 迁移必须先于 wait cell 调度",
+        )
+
     def test_bootstrap_uses_env_for_token_and_symlinks_node(self):
         code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
         self.assertIn("BRIDGE_TOKEN", code)

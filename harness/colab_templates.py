@@ -666,6 +666,16 @@ def wait_for_bridge(pid):
 wait_for_bridge(pid)
 '''
 
+# Standalone second-stage blocking cell (F3): after _bootstrap's first cell
+# has started serve and the lease has already migrated STARTING->ACTIVE, this
+# header restores the names the suffix assumes in the bootstrap cell
+# (os/time/LOG/pid) on the same live kernel, then the same suffix follows.
+_BLOCKING_WAIT_TEMPLATE = r'''
+import os, time
+LOG = @@LOG@@
+pid = @@PID@@
+'''
+
 _KILL_TEMPLATE = r"""
 import os, signal, subprocess, time
 NAME = @@NAME@@
