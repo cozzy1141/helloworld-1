@@ -67,6 +67,8 @@ export interface McpInitializeResult {
   [key: string]: unknown;
 }
 
+export type McpProtocolMode = "auto" | "2026-07-28";
+
 export interface McpClientOptions {
   /** Allowlisted server id. The browser only ever sends this id. */
   server: string;
@@ -80,6 +82,8 @@ export interface McpClientOptions {
   timeoutMs?: number;
   /** Protocol version requested in `initialize`. Default `2025-06-18`. */
   protocolVersion?: string;
+  /** Protocol selection. `auto` preserves the stateful handshake and falls back to stateless MCP. */
+  protocol?: McpProtocolMode;
   /** Client identity sent in `initialize`. */
   clientInfo?: { name: string; version: string };
   /** Capabilities advertised in `initialize`. Default `{}`. */
@@ -157,6 +161,7 @@ interface JsonRpcResponse {
 
 const DEFAULT_ROUTE = "/api/mcp";
 const DEFAULT_PROTOCOL = "2025-06-18";
+const STATELESS_PROTOCOL = "2026-07-28";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_LIST_PAGES = 50;
 
@@ -209,6 +214,8 @@ export class McpClient {
   private readonly clientInfo: { name: string; version: string };
   private readonly capabilities: Record<string, unknown>;
   private protocolVersion: string;
+  private readonly protocol: McpProtocolMode;
+  private stateless = false;
   /** Browser-held gateway credential (model B). Never logged or persisted here. */
   private authToken?: string;
 
@@ -227,6 +234,10 @@ export class McpClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS;
     this.protocolVersion = options.protocolVersion ?? DEFAULT_PROTOCOL;
+    this.protocol = options.protocol ?? "auto";
+    if (this.protocol !== "auto" && this.protocol !== STATELESS_PROTOCOL) {
+      throw new McpProtocolError(`不支持的 MCP 协议模式: ${this.protocol}`);
+    }
     this.clientInfo = options.clientInfo ?? { name: "one-agent", version: "1.0.0" };
     this.capabilities = options.capabilities ?? {};
     this.authToken = options.authToken?.trim() || undefined;
@@ -253,31 +264,66 @@ export class McpClient {
     return `${this.workerBase}${this.route}/${encodeURIComponent(this.server)}`;
   }
 
-  /** initialize + notifications/initialized. Idempotent and concurrency-safe. */
+  /** initialize + notifications/initialized, or stateless server discovery. Idempotent and concurrency-safe. */
   async initialize(signal?: AbortSignal): Promise<McpInitializeResult> {
     if (this.initResult) return this.initResult;
     if (this.initPromise) return this.initPromise;
     this.initPromise = (async () => {
-      const result = (await this.request(
-        "initialize",
-        {
-          protocolVersion: this.protocolVersion,
-          capabilities: this.capabilities,
-          clientInfo: this.clientInfo,
-        },
-        signal,
-        { beforeInit: true },
-      )) as McpInitializeResult;
-      if (result && typeof result.protocolVersion === "string") {
-        this.protocolVersion = result.protocolVersion;
+      if (this.protocol === STATELESS_PROTOCOL) return this.discover(signal);
+      try {
+        const result = (await this.request(
+          "initialize",
+          {
+            protocolVersion: this.protocolVersion,
+            capabilities: this.capabilities,
+            clientInfo: this.clientInfo,
+          },
+          signal,
+          { beforeInit: true },
+        )) as McpInitializeResult;
+        if (result && typeof result.protocolVersion === "string") this.protocolVersion = result.protocolVersion;
+        this.initResult = result;
+        await this.notify("notifications/initialized", {}, signal);
+        return result;
+      } catch (error) {
+        if (!this.isStatelessInitializationRejection(error)) throw error;
+        return this.discover(signal);
       }
-      this.initResult = result;
-      await this.notify("notifications/initialized", {}, signal);
-      return result;
     })().finally(() => {
       this.initPromise = undefined;
     });
     return this.initPromise;
+  }
+
+  private isStatelessInitializationRejection(error: unknown): boolean {
+    return error instanceof McpRpcError || (error instanceof McpHttpError && error.status === 400);
+  }
+
+  private async discover(signal?: AbortSignal): Promise<McpInitializeResult> {
+    this.stateless = true;
+    this.protocolVersion = STATELESS_PROTOCOL;
+    const result = (await this.request("server/discover", {}, signal, { beforeInit: true, stateless: true })) as {
+      supportedVersions?: unknown;
+      capabilities?: Record<string, unknown>;
+      instructions?: string;
+      _meta?: Record<string, unknown>;
+    };
+    if (!Array.isArray(result?.supportedVersions) || !result.supportedVersions.includes(STATELESS_PROTOCOL)) {
+      throw new McpProtocolError("MCP server/discover 不支持 2026-07-28");
+    }
+    const serverInfo = result._meta?.["io.modelcontextprotocol/serverInfo"];
+    const info: McpServerInfo =
+      serverInfo && typeof serverInfo === "object" && typeof (serverInfo as any).name === "string" && typeof (serverInfo as any).version === "string"
+        ? (serverInfo as McpServerInfo)
+        : { name: this.server, version: "stateless" };
+    const discovered: McpInitializeResult = {
+      protocolVersion: STATELESS_PROTOCOL,
+      capabilities: result.capabilities ?? {},
+      serverInfo: info,
+      ...(typeof result.instructions === "string" ? { instructions: result.instructions } : {}),
+    };
+    this.initResult = discovered;
+    return discovered;
   }
 
   private async ensureInitialized(signal?: AbortSignal): Promise<void> {
@@ -338,17 +384,29 @@ export class McpClient {
     this.sessionId = undefined;
     this.initResult = undefined;
     this.initPromise = undefined;
+    this.stateless = false;
   }
 
   private async request(
     method: string,
     params: Record<string, unknown>,
     signal: AbortSignal | undefined,
-    options: { beforeInit?: boolean } = {},
+    options: { beforeInit?: boolean; stateless?: boolean } = {},
   ): Promise<unknown> {
     if (!options.beforeInit) await this.ensureInitialized(signal);
     const id = this.nextId++;
-    const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    const requestParams = options.stateless || this.stateless
+      ? {
+          ...params,
+          _meta: {
+            ...(params._meta && typeof params._meta === "object" ? params._meta : {}),
+            "io.modelcontextprotocol/protocolVersion": STATELESS_PROTOCOL,
+            "io.modelcontextprotocol/clientInfo": this.clientInfo,
+            "io.modelcontextprotocol/clientCapabilities": this.capabilities,
+          },
+        }
+      : params;
+    const body = JSON.stringify({ jsonrpc: "2.0", id, method, params: requestParams });
     const message = await this.post(body, id, signal, Boolean(options.beforeInit));
     return unwrap(message, `${method} (id=${id})`);
   }
@@ -368,7 +426,7 @@ export class McpClient {
       accept: "application/json, text/event-stream",
     };
     if (!beforeInit && this.sessionId) headers["mcp-session-id"] = this.sessionId;
-    if (!beforeInit) headers["mcp-protocol-version"] = this.protocolVersion;
+    if (!beforeInit || this.stateless) headers["mcp-protocol-version"] = this.protocolVersion;
     if (this.authToken) headers["authorization"] = `Bearer ${this.authToken}`;
     return headers;
   }
@@ -419,7 +477,7 @@ export class McpClient {
 
       if (contentType.includes("text/event-stream")) {
         const messages = parseSseMessages(text);
-        const match = messages.find((message) => message.id === requestId) ??
+        const match = messages.find((message) => String(message.id) === String(requestId)) ??
           (messages.length === 1 ? messages[0] : undefined);
         return match;
       }

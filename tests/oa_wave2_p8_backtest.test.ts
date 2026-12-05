@@ -395,6 +395,86 @@ test("C2 client parses an SSE (text/event-stream) response", async () => {
   assert.equal((result.content[0] as any).text, "content of /b.txt: hello");
 });
 
+test("C2b client matches string-echoed JSON-RPC ids among multiple SSE messages", async () => {
+  const calls: Array<{ method: string; id?: number }> = [];
+  const fetchImpl = (async (_url: string | URL | Request, init: RequestInit = {}) => {
+    const body = parseRpcBody(init.body);
+    calls.push({ method: body.method, id: body.id });
+    if (body.method === "initialize") {
+      return new Response(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "echo", version: "1" } },
+      }), { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "echo-session" } });
+    }
+    if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+    const responseId = String(body.id);
+    const sse = [
+      { jsonrpc: "2.0", method: "notifications/progress", params: { progress: 1 } },
+      { jsonrpc: "2.0", id: responseId, result: { content: [{ type: "text", text: "matched" }] } },
+    ].map((message) => `event: message\ndata: ${JSON.stringify(message)}\n\n`).join("");
+    return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+  }) as unknown as typeof fetch;
+
+  const client = new McpClient({ server: SERVER_ID, workerBase: WORKER, fetchImpl });
+  const result = await client.callTool("read_text_file", { path: "/echo.txt" });
+  assert.equal((result.content[0] as any).text, "matched");
+  assert.equal(calls.find((call) => call.method === "tools/call")?.id, 2);
+});
+
+test("C2c client falls back to stateless discovery when initialize is rejected", async () => {
+  const calls: Array<{ method: string; body: any; headers: Headers }> = [];
+  const fetchImpl = (async (_url: string | URL | Request, init: RequestInit = {}) => {
+    const body = parseRpcBody(init.body);
+    const headers = new Headers(init.headers);
+    calls.push({ method: body.method, body, headers });
+    if (body.method === "initialize") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "initialize is not supported" } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (body.method === "server/discover") {
+      return new Response(JSON.stringify({
+        jsonrpc: "2.0", id: body.id,
+        result: { supportedVersions: ["2026-07-28"], capabilities: {}, _meta: { "io.modelcontextprotocol/serverInfo": { name: "stateless", version: "1" } } },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    assert.equal(body.method, "tools/list");
+    assert.equal(body.params._meta["io.modelcontextprotocol/protocolVersion"], "2026-07-28");
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: TOOLS } }), {
+      status: 200, headers: { "content-type": "application/json" },
+    });
+  }) as unknown as typeof fetch;
+  const client = new McpClient({ server: SERVER_ID, workerBase: WORKER, fetchImpl });
+  const tools = await client.listTools();
+  assert.equal(tools.length, 3);
+  assert.equal(client.negotiatedVersion, "2026-07-28");
+  assert.equal(client.session, undefined);
+  assert.deepEqual(calls.map((call) => call.method), ["initialize", "server/discover", "tools/list"]);
+  assert.equal(calls[1].headers.get("mcp-protocol-version"), "2026-07-28");
+  assert.equal(calls[2].headers.get("mcp-protocol-version"), "2026-07-28");
+});
+
+test("C2d client can select stateless mode without sending initialize", async () => {
+  const methods: string[] = [];
+  const fetchImpl = (async (_url: string | URL | Request, init: RequestInit = {}) => {
+    const body = parseRpcBody(init.body);
+    methods.push(body.method);
+    if (body.method === "server/discover") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { supportedVersions: ["2026-07-28"], capabilities: {} } }), {
+        status: 200, headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [] } }), {
+      status: 200, headers: { "content-type": "application/json" },
+    });
+  }) as unknown as typeof fetch;
+  const client = new McpClient({ server: SERVER_ID, workerBase: WORKER, fetchImpl, protocol: "2026-07-28" });
+  assert.deepEqual(await client.listTools(), []);
+  assert.deepEqual(methods, ["server/discover", "tools/list"]);
+});
+
 test("C3 client surfaces JSON-RPC and HTTP errors", async () => {
   const rpcErrorFetch = (async (_url: string | URL | Request, init: RequestInit = {}) => {
     const body = parseRpcBody(init.body);

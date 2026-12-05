@@ -31,6 +31,7 @@ import {
   McpProtocolError,
   McpRpcError,
   McpTimeoutError,
+  type McpProtocolMode,
 } from "./client.ts";
 
 /**
@@ -79,6 +80,8 @@ export interface McpServerConfigInput {
   name: string;
   /** Upstream Streamable HTTP endpoint (https), metadata for the operator. */
   url: string;
+  /** Protocol selection; `auto` falls back to stateless MCP when initialize is rejected. */
+  protocol?: McpProtocolMode;
   authHeader?: McpAuthHeaderInput;
 }
 
@@ -97,6 +100,7 @@ export interface PersistedMcpServerRecord {
   id: string;
   name: string;
   url: string;
+  protocol?: McpProtocolMode;
   /** Header name only; the value lives in the session `SecretSink`. */
   authHeader?: { name: string };
 }
@@ -162,7 +166,11 @@ export function validateMcpServerConfig(input: McpServerConfigInput): McpConfigV
   const url = typeof input?.url === "string" ? input.url.trim() : "";
   const urlError = validateUrl(url);
   if (urlError) return { error: urlError };
+  if (input.protocol !== undefined && input.protocol !== "auto" && input.protocol !== "2026-07-28") {
+    return { error: "协议模式非法" };
+  }
   const config: McpServerConfigInput = { name, url };
+  if (input.protocol !== undefined) config.protocol = input.protocol;
   if (input.authHeader) {
     const headerName = input.authHeader.name?.trim() ?? "";
     const headerValue = input.authHeader.value ?? "";
@@ -189,13 +197,17 @@ function hydratePersistedRecord(
   const url = typeof record.url === "string" ? record.url.trim() : "";
   const urlError = validateUrl(url);
   if (urlError) return { error: urlError };
+  if (record.protocol !== undefined && record.protocol !== "auto" && record.protocol !== "2026-07-28") {
+    return { error: "协议模式非法" };
+  }
+  const protocol = record.protocol === undefined ? {} : { protocol: record.protocol };
   const header = record.authHeader;
   const headerName = header && typeof header.name === "string" ? header.name.trim() : "";
-  if (!headerName) return { config: { name, url } };
+  if (!headerName) return { config: { name, url, ...protocol } };
   if (!HEADER_NAME.test(headerName)) return { error: "鉴权头名称非法" };
   const value = header && typeof header.value === "string" ? header.value : "";
   if (value.length > 2048) return { error: "鉴权头值过长" };
-  return { config: { name, url, authHeader: { name: headerName, value } } };
+  return { config: { name, url, ...protocol, authHeader: { name: headerName, value } } };
 }
 
 /** Never call this with a secret in a log line — it is only for persistence/render. */
@@ -253,6 +265,7 @@ export class McpServerConfigStore {
       id: config.id,
       name: config.name,
       url: config.url,
+      ...(config.protocol === undefined ? {} : { protocol: config.protocol }),
       ...(config.authHeader ? { authHeader: { name: config.authHeader.name } } : {}),
     };
   }
@@ -386,6 +399,11 @@ export class McpServerConfigStore {
     const merged: McpServerConfigInput = {
       name: patch.name ?? current.name,
       url: patch.url ?? current.url,
+      ...(patch.protocol !== undefined
+        ? { protocol: patch.protocol }
+        : current.protocol !== undefined
+          ? { protocol: current.protocol }
+          : {}),
       ...(patch.authHeader !== undefined
         ? { authHeader: patch.authHeader }
         : current.authHeader
