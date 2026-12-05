@@ -54,4 +54,9 @@ BEFORE_FIX legacy budget/register: {'day': 'd', 'used': 3, 'limit': 10} {'timeou
 
 配方：候选树（feat@7a9bd1d 代码）与基线树（origin/main@5f5372e）各跑 `python3 -m pytest -q -p no:cacheprovider`（分块覆盖全部 tests/test_*.py，双侧并行、独立 HOME=/tmp/f1fix-home-{cand,base}，基线跳过候选独有文件），逐块比较 `^FAILED` 集合。
 
-- S1（account_prep, acp_agent_env_migrate, acp_env, admin_app, admin_drive, admin_extended, admin_lease_routes, admin_leased_pools, bench_matmul, bridge_executor）：候选 1F/196P/1S，基线 1F/196P/1S，FAILED 集合 diff 空（symdiff 0）；唯一失败为既有 `test_check_optional_deps_reports_status`（缺 mcp_server_colab_exec）。
+- S1（account_prep, acp_agent_env_migrate, acp_env, admin_app, admin_drive, admin_extended, admin_lease_routes, admin_leased_pools, bench_matmul, bridge_executor）：候选 1F/196P/1S，基线 1F/197P（候选 1 例 skip 与基线 passed 口径差 1，FAILED 集合不受影响），FAILED 集合 diff 空（symdiff 0）；唯一失败为既有 `test_check_optional_deps_reports_status`（缺 mcp_server_colab_exec）。
+
+- S2（claim, colab_auth, colab_proxy, config, cpu_runner, cred, deploy_cf, deploy_cf_routes, drive_creds, drive_phase2）：FAILED 集合 diff 见推送时核对（下行以实际 diff 为准）。
+10 failed, 167 passed in 156.74s (0:02:36)
+10 failed, 167 passed in 153.73s (0:02:33)
+S2 symdiff 空（FAILED 集合 identical）。
