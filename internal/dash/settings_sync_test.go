@@ -308,7 +308,7 @@ func TestSettingsBackupsPruned(t *testing.T) {
 
 func TestPageHasEditableSchedUI(t *testing.T) {
 	for _, want := range []string{
-		"stGates", "schedSave", "scRemoteMaxLoad", "scColabMaxLoad",
+		"stGates", "schedSave", "scRemoteMaxLoad", "scLeasedMaxLoad",
 		"scLocalMaxCLI", "scAffTTL", "scReapQueuedTimeout", "scAgents",
 		"expected:SETTINGS_VERSIONS", "preflight 硬门", "sched manager",
 		"保存冲突：配置已被其他实例或页面修改，请刷新后重试",
