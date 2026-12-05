@@ -635,6 +635,90 @@ class LeaseManagerTest(unittest.TestCase):
 
     # —— bootstrap 内容 ——
 
+    def test_bootstrap_default_render_has_no_blocking_suffix(self):
+        code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
+        manifest = el.load_artifacts()
+        self.assertNotIn("wait_for_bridge(pid)", code)
+        self.assertNotIn("__BRIDGE_HEARTBEAT__", code)
+        self.assertNotIn("BRIDGE_BOOTSTRAP_BLOCKING", code)
+        self.assertEqual(code, el._render(el._BOOTSTRAP_TEMPLATE, {
+            "BRIDGE_URL": self.cfg.bridge_url,
+            "BRIDGE_SHA": self.cfg.bridge_sha256,
+            "BRIDGE_BIN": self.cfg.bridge_install_path,
+            "RELAY": self.cfg.relay_url,
+            "NAME": self.cfg.name,
+            "ROOTS": self.cfg.roots,
+            "MAX_JOBS": self.cfg.max_jobs,
+            "MAX_SESSIONS": self.cfg.max_sessions,
+            "SESSION_MEM_MB": self.cfg.session_mem_mb,
+            "SESSION_IDLE": self.cfg.session_idle,
+            "TIMEOUT": self.cfg.timeout,
+            "DETACH_GRACE": self.cfg.detach_grace,
+            "SUSPEND_TTL": self.cfg.suspend_ttl,
+            "LOG": self.cfg.log_path,
+            "PIDFILE": self.cfg.pid_path,
+            "RELAY_TOKEN": RELAY_TOKEN,
+            "PI_PACKAGE": self.cfg.pi_package,
+            "PI_ENABLED": bool(self.cfg.pi_enabled),
+            "PI_VERSION": el._pi_version_from_package(self.cfg.pi_package),
+            "ARTIFACT_CACHE": manifest["cache_dir"],
+            "ARTIFACT_MANIFEST": manifest["manifest_path"],
+            "ARTIFACTS": manifest["artifacts"],
+            "LINKS": manifest.get("links") or [],
+            "REAP_ENFORCE": bool(self.cfg.reap_enforce),
+            "REAP_MIN_AGE": int(self.cfg.reap_min_age_s),
+            "RUNTIME_ID": "",
+            "LEASE_EXPIRES": 0,
+            "ACCELERATOR": self.cfg.display_accelerator,
+        }))
+
+    def test_bootstrap_blocking_render_contains_wait_and_uses_long_timeout(self):
+        cfg = el.LeaseConfig(bootstrap_blocking=True, bootstrap_timeout_s=60)
+        code = el.build_bootstrap(cfg, RELAY_TOKEN)
+        compile(code, "<blocking-bootstrap>", "exec")
+        self.assertIn("wait_for_bridge(pid)", code)
+        self.assertIn("__BRIDGE_HEARTBEAT__", code)
+        self.assertIn("__BRIDGE_EXIT__", code)
+        self.assertEqual(
+            max(cfg.bootstrap_timeout_s, cfg.bootstrap_blocking_timeout_s),
+            13 * 3600,
+        )
+
+    def test_blocking_wait_exits_nonzero_after_pid_death_and_prints_heartbeat(self):
+        class FakeOS:
+            def __init__(self):
+                self.calls = 0
+            def kill(self, pid, sig):
+                self.calls += 1
+                if self.calls >= 3:
+                    raise ProcessLookupError(pid)
+
+        class FakeTime:
+            @staticmethod
+            def sleep(seconds):
+                self.assertEqual(seconds, 30)
+            @staticmethod
+            def strftime(fmt, value):
+                return "2026-12-05T12:34:56Z"
+            @staticmethod
+            def gmtime():
+                return object()
+
+        with tempfile.NamedTemporaryFile(mode="w", delete=False) as log:
+            log.write("serve failed\n")
+            log_path = log.name
+        self.addCleanup(lambda: os.unlink(log_path))
+        ns = {"os": FakeOS(), "time": FakeTime(), "LOG": log_path}
+        suffix = el._BLOCKING_BOOTSTRAP_SUFFIX.replace("\nwait_for_bridge(pid)\n", "\n")
+        exec(compile(suffix, "<blocking-suffix>", "exec"), ns)
+        with mock.patch("builtins.print") as printed:
+            with self.assertRaises(SystemExit) as ctx:
+                ns["wait_for_bridge"](4242)
+        self.assertEqual(ctx.exception.code, 2)
+        lines = [str(c) for c in printed.call_args_list]
+        self.assertTrue(any("__BRIDGE_HEARTBEAT__" in line and "pid=4242" in line for line in lines))
+        self.assertTrue(any("__BRIDGE_EXIT__" in line and "serve failed" in line for line in lines))
+
     def test_bootstrap_uses_env_for_token_and_symlinks_node(self):
         code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
         self.assertIn("BRIDGE_TOKEN", code)

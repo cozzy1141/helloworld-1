@@ -52,6 +52,7 @@ from typing import Any
 import config
 import survival_log
 from colab_templates import (
+    _BLOCKING_BOOTSTRAP_SUFFIX,
     _BOOTSTRAP_TEMPLATE,
     _KILL_TEMPLATE,
     _PROBE_TEMPLATE,
@@ -674,7 +675,7 @@ def build_bootstrap(
             "links": [],
         }
     )
-    return _render(
+    rendered = _render(
         _BOOTSTRAP_TEMPLATE,
         {
             "BRIDGE_URL": cfg.bridge_url,
@@ -708,6 +709,9 @@ def build_bootstrap(
             "ACCELERATOR": cfg.display_accelerator,
         },
     )
+    if cfg.bootstrap_blocking:
+        rendered += _BLOCKING_BOOTSTRAP_SUFFIX
+    return rendered
 
 
 def build_kill_script(cfg: LeaseConfig) -> str:
