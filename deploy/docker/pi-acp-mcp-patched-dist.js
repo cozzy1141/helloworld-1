@@ -91,6 +91,11 @@ function stripAnsi(s) {
   return s.replace(ANSI_ESCAPE_REGEX, "");
 }
 var SESSION_STATS_TIMEOUT_MS = 1e3;
+// Bound for how long an in-flight pi auto-retry may suppress settling
+// (see piAcp.retryLifecycle). pi caps its own backoff at maxAgentDelayMs.
+var RETRY_WATCHDOG_MS = Number(process.env.PI_ACP_RETRY_WATCHDOG_MS) > 0
+  ? Number(process.env.PI_ACP_RETRY_WATCHDOG_MS)
+  : 18e4;
 var PiRpcProcess = class _PiRpcProcess {
   child;
   pending = /* @__PURE__ */ new Map();
@@ -937,7 +942,15 @@ var PiAcpSession = class {
   // settleTurn() reported every such turn as a normal end_turn and
   // the error was invisible to the client.
   turnError = null;
-  turnEmpty = false;
+  // pi auto-retry lifecycle (piAcp.retryLifecycle): pi pauses the run for
+  // the backoff window, so the turn must not be reported as finished while a
+  // retry is pending, and a give-up must be reported as a failure.
+  retryPending = false;
+  retryAttempt = 0;
+  retryMaxAttempts = 0;
+  retryLastError = null;
+  retryExhausted = false;
+  retryWatchdogTimer = null;
   // Current in-flight turn (if any). Additional prompts are queued.
   pendingTurn = null;
   turnQueue = [];
@@ -1096,8 +1109,79 @@ var PiAcpSession = class {
     }
     await this.flushEmits();
   }
+  cancelRetryWatchdog() {
+    if (this.retryWatchdogTimer) {
+      clearTimeout(this.retryWatchdogTimer);
+      this.retryWatchdogTimer = null;
+    }
+  }
+  // Re-armed on every retry signal; a wedged pi must not hang the prompt.
+  armRetryWatchdog() {
+    this.cancelRetryWatchdog();
+    this.retryWatchdogTimer = setTimeout(() => {
+      this.retryWatchdogTimer = null;
+      if (!this.pendingTurn) return;
+      this.retryExhausted = true;
+      this.retryLastError = this.retryLastError ?? `no retry progress within ${RETRY_WATCHDOG_MS}ms`;
+      this.retryPending = false;
+      void this.settleTurn();
+    }, RETRY_WATCHDOG_MS);
+    this.retryWatchdogTimer.unref?.();
+  }
+  resetRetryState() {
+    this.cancelRetryWatchdog();
+    this.retryPending = false;
+    this.retryExhausted = false;
+    this.retryAttempt = 0;
+    this.retryMaxAttempts = 0;
+    this.retryLastError = null;
+  }
+  retryFailureText() {
+    const attempts = this.retryAttempt > 0
+      ? `${this.retryAttempt}/${this.retryMaxAttempts || this.retryAttempt}`
+      : "all";
+    const detail = this.retryLastError ? ` Last error: ${this.retryLastError}` : "";
+    return `Pi auto-retry exhausted (attempts ${attempts}); the turn failed and no further retries will be attempted.${detail}`;
+  }
   async settleTurn() {
+    this.cancelRetryWatchdog();
     await this.publishContextUsage();
+    // Retry exhaustion is a failure with retry context, not a clean end_turn:
+    // publish a visible error chunk plus error metadata before completing.
+    if (!this.cancelRequested && this.retryExhausted && this.pendingTurn) {
+      const text = this.retryFailureText();
+      this.retryExhausted = false;
+      this.emit({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text },
+        _meta: {
+          piAcp: {
+            error: {
+              kind: "auto_retry_exhausted",
+              attempts: this.retryAttempt,
+              maxAttempts: this.retryMaxAttempts,
+              message: this.retryLastError ?? null
+            }
+          }
+        }
+      });
+      await this.flushEmits();
+      this.turnError = null;
+      this.retryPending = false;
+      this.pendingTurn?.resolve("error");
+      this.pendingTurn = null;
+      this.inAgentLoop = false;
+      const queued = this.turnQueue.shift();
+      if (queued) {
+        this.startTurn(queued);
+      } else {
+        this.emit({
+          sessionUpdate: "session_info_update",
+          _meta: { piAcp: { queueDepth: 0, running: false } }
+        });
+      }
+      return;
+    }
     // Surface a terminal pi error to the client instead of masking it
     // as a normal end_turn: emit the error text (so it is visible in
     // the transcript) and resolve the turn as "error". Cancel keeps
@@ -1423,6 +1507,12 @@ var PiAcpSession = class {
         break;
       }
       case "auto_retry_start": {
+        this.retryPending = true;
+        this.retryExhausted = false;
+        this.retryAttempt = Number(ev.attempt) || this.retryAttempt;
+        this.retryMaxAttempts = Number(ev.maxAttempts) || this.retryMaxAttempts;
+        this.retryLastError = typeof ev.errorMessage === "string" ? ev.errorMessage : this.retryLastError;
+        this.armRetryWatchdog();
         this.emit({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: formatAutoRetryMessage(ev) }
@@ -1430,9 +1520,19 @@ var PiAcpSession = class {
         break;
       }
       case "auto_retry_end": {
+        const retryRecovered = ev.success !== false;
+        this.retryPending = false;
+        this.cancelRetryWatchdog();
+        if (!retryRecovered) {
+          this.retryExhausted = true;
+          this.retryLastError = typeof ev.finalError === "string" ? ev.finalError : this.retryLastError;
+        }
         this.emit({
           sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: "Retry finished, resuming." }
+          content: {
+            type: "text",
+            text: retryRecovered ? "Retry finished, resuming." : `Retry failed: ${this.retryLastError ?? "pi auto-retry gave up"}`
+          }
         });
         break;
       }
@@ -1480,10 +1580,21 @@ var PiAcpSession = class {
         break;
       }
       case "agent_end": {
+        // willRetry marks the backoff of an automatic retry: the run is still
+        // alive, so this is not the end of the user's turn.
+        if (ev.willRetry === true) {
+          this.retryPending = true;
+          this.armRetryWatchdog();
+          break;
+        }
         this.inAgentLoop = false;
         break;
       }
       case "agent_settled": {
+        // The run is over: clear stale retry flags, then settle (settleTurn()
+        // still reports an exhausted retry visibly).
+        this.retryPending = false;
+        this.cancelRetryWatchdog();
         void this.settleTurn();
         break;
       }
