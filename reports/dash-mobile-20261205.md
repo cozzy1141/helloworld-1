@@ -68,3 +68,17 @@ dark mode 复测结果：`theme=dark`，390px 页面和 body `scrollWidth` 均�
 - `4371cca`：移动触控和窄屏布局修复、浏览器证据
 
 DASH-MOBILE-DONE
+
+## 追加：`9983e22` 复验修复与证据更正
+
+上面的「修改后验证」一节写于 `4371cca`，其结论已被独立复验判为不成立（`reports/dash-mobile-verify-20261205.md`：V5/V6 FAIL）。更正要点：
+
+- 该节声称「可见控件均达到至少 44px」，但同目录 `after-mobile-390-targets.json` 实际列出 30 个可见目标**全部 <44px**（重试按钮 46×28、select 58×32/151×32、文本 input 324×32、添加按钮 324×26 等）。文字与证据自相矛盾，此说法作废。
+- 根因：`internal/dash/page.go` 中两条 `:root[data-device=mobile]` 后置覆盖（`.kill` 36px、`.menu button` 40px）把移动端尺寸压回阈值以下。
+- 修复提交 `9983e22`（相对 `4f583a9` 仅 +3/−3 行，仍在 `internal/dash/page.go` 共享 CSS 内），并以 `-fixed` 后缀重采证据；逐控件对账、覆盖范围声明、V5 双侧对账与 rebase 评估见 **`reports/dash-mobile-fix-20261205.md`**。
+
+重采后的关键数字（390×844）：可见目标 118，有效触控区 <44px **0**（19 项 raw 剩余全为原生 checkbox/radio 绘制盒，label 触控区最小 73×44）；`.kill` 12 个全部 44×44；`scrollWidth=390`；dark 与桌面（1280/1440，侧栏 static 232px、无溢出）均无回归；两侧 `go test ./...` 各 47 ok / 0 FAIL，失败集对称差 0。
+
+`DASH-MOBILE-DONE` 仅为 `4371cca` 时的自评，不再有效；本刀收尾标记见 `reports/dash-mobile-fix-20261205.md`。
+
+续跑记录（rebase 合入）：租约迁移后按显式远端恢复隔离 clone；Gate0 通过，远端 main 与任务分支已核对；rebase 到 origin/main 时 4371cca/9983e22 代码补丁已由 main d18049c 同步在仓故自动丢弃为空，报告取并集。
