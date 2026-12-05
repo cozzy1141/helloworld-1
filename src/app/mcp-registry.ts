@@ -28,6 +28,7 @@ import {
   McpServerConfigStore,
   classifyMcpError,
   mcpServerId,
+  normalizeMcpProtocolMode,
   type McpFailureReason,
   type McpServerConfig,
   type McpServerConfigInput,
@@ -144,6 +145,7 @@ export class McpToolRegistry implements McpUiRegistryApi {
   private readonly timeoutMs: number;
   private readonly autoConnect: boolean;
   private readonly clients = new Map<string, McpClient>();
+  private readonly toolSubscriptions = new Map<string, () => void>();
   private readonly sources = new Map<string, McpToolSource>();
   private readonly connectedUiTools = new Map<string, UiMcpTool[]>();
   private readonly sharedUiTools = new Map<string, UiMcpTool[]>();
@@ -328,17 +330,20 @@ export class McpToolRegistry implements McpUiRegistryApi {
       });
     }
     this.setStatus(id, { state: "testing", message: "正在通过 /api/mcp 握手…" });
+    const protocolMode = normalizeMcpProtocolMode(config.protocol) ?? "auto";
     const client = new McpClient({
       server: id,
       workerBase: this.workerBase,
       route: this.route,
       fetchImpl: this.fetchImpl,
       timeoutMs: this.timeoutMs,
-      protocol: config.protocol,
+      protocol: protocolMode,
+      protocolVersion: protocolMode === "2026-07-28" ? "2026-07-28" : "2025-06-18",
     });
     try {
       const info = await client.initialize();
       this.assertHandshake(info);
+      this.stopToolSubscription(id);
       this.clients.set(id, client);
       // OBS-1/OBS-2: a successful retry clears that server's failure banner at
       // once, so the settings "重试" control discharges the red banner instead
@@ -378,6 +383,7 @@ export class McpToolRegistry implements McpUiRegistryApi {
       this.connectedUiTools.set(id, tools);
       this.errors.splice(0, this.errors.length, ...this.errors.filter((item) => item.server !== id));
       await this.addSource({ server: id, client });
+      this.startToolSubscription(id, client);
       this.notify();
       return tools;
     } catch (error) {
@@ -486,8 +492,23 @@ export class McpToolRegistry implements McpUiRegistryApi {
     this.notify();
   }
 
+  private startToolSubscription(server: string, client: McpClient): void {
+    this.stopToolSubscription(server);
+    this.toolSubscriptions.set(server, client.subscribeToolsChanged(() => {
+      void this.refreshServer(server).catch(() => undefined);
+    }));
+  }
+
+  private stopToolSubscription(server: string): void {
+    const unsubscribe = this.toolSubscriptions.get(server);
+    if (!unsubscribe) return;
+    this.toolSubscriptions.delete(server);
+    unsubscribe();
+  }
+
   private clearServerTools(server: string): void {
     const id = mcpServerId(server);
+    this.stopToolSubscription(id);
     const prefix = `mcp__${id}__`;
     for (let i = this.exposedList.length - 1; i >= 0; i--) {
       if (this.exposedList[i].server === id || this.exposedList[i].name.toLowerCase().startsWith(prefix)) {

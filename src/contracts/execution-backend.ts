@@ -35,6 +35,9 @@ export interface RunOptions {
   maxOutputBytes?: number;
 }
 
+/** 截断来源：帮助调用方判断是否还能请求/恢复完整输出。 */
+export type TruncationReason = "cap" | "backend" | "quota";
+
 /** 截断标记：区分「原始输出」与「被裁剪后返回的输出」。 */
 export interface TruncationInfo {
   stdout: boolean;
@@ -42,12 +45,17 @@ export interface TruncationInfo {
   /** 每流实际丢弃的字节数（便于审计/报告）。 */
   stdoutDroppedBytes: number;
   stderrDroppedBytes: number;
+  /** 有截断时说明原因；旧的自定义后端可省略，表示未知。 */
+  reason?: TruncationReason;
 }
 
 /**
  * `run()` 的返回值。stdout/stderr 已按 `maxOutputBytes` 截断（尾部保留）；
- * exitCode 在正常退出时为进程码，被超时/取消杀死时为 null 且 timedOut=true。
+ * exitCode 在正常退出时为进程码；超时使用 shell 惯例 124，调用方取消使用
+ * 130。由运行时报告的信号退出码（128+n）原样保留。
  */
+export type TerminationReason = "timeout" | "cancelled";
+
 export interface RunResult {
   exitCode: number | null;
   stdout: string;
@@ -56,6 +64,8 @@ export interface RunResult {
   timedOut: boolean;
   /** 取消信号是否导致终止。 */
   cancelled: boolean;
+  /** 非正常终止的机器可读原因；正常退出时省略。 */
+  terminationReason?: TerminationReason;
   /** 墙钟耗时（毫秒）。 */
   durationMs: number;
 }

@@ -316,7 +316,7 @@ class FakeWorker implements PyodideWorkerLike {
   }
 }
 
-test("P5 硬超时：CPU 卡死被 terminate，timedOut=true / exitCode=null / ETIMEOUT 可见，下次自动重建", async () => {
+test("P5 硬超时：CPU 卡死被 terminate，timedOut=true / exitCode=124 / ETIMEOUT 可见，下次自动重建", async () => {
   FakeWorker.created = 0;
   const workers: FakeWorker[] = [];
   const backend = createPyodideWorkerBackend({
@@ -339,7 +339,8 @@ test("P5 硬超时：CPU 卡死被 terminate，timedOut=true / exitCode=null / E
   await backend.boot();
   const result = await backend.run("while True: pass");
   assert.equal(result.timedOut, true, "a stuck Python cell must report timedOut");
-  assert.equal(result.exitCode, null);
+  assert.equal(result.exitCode, 124);
+  assert.equal(result.terminationReason, "timeout");
   assert.equal(result.cancelled, false);
   assert.match(result.stdout, /before-loop/, "streamed output before the hang must be kept");
   assert.match(result.stderr, /ETIMEOUT: python execution exceeded 25ms/);
@@ -417,7 +418,8 @@ test("P8 主动取消：signal 中止立刻 terminate，cancelled=true 且 ECANC
   setTimeout(() => controller.abort(), 10);
   const result = await pending;
   assert.equal(result.cancelled, true);
-  assert.equal(result.exitCode, null);
+  assert.equal(result.exitCode, 130);
+  assert.equal(result.terminationReason, "cancelled");
   assert.match(result.stderr, /ECANCEL/);
   assert.equal(workers[0].terminated, true);
 });

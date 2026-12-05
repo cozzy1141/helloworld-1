@@ -291,6 +291,7 @@ export class ToolLoop {
         exitCode: runResult.exitCode,
         timedOut: runResult.timedOut,
         cancelled: runResult.cancelled,
+        ...(runResult.terminationReason ? { terminationReason: runResult.terminationReason } : {}),
         durationMs: runResult.durationMs,
         lines: projection.lines,
         bytes: projection.bytes,
@@ -391,6 +392,7 @@ function truncateInfo(decision: RouteSuccess, result: { truncated: TruncationInf
     stderr: result.truncated.stderr,
     stdoutDroppedBytes: result.truncated.stdoutDroppedBytes,
     stderrDroppedBytes: result.truncated.stderrDroppedBytes,
+    ...(result.truncated.reason ? { reason: result.truncated.reason } : {}),
     backend: decision.kind,
   };
 }

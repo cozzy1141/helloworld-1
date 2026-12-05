@@ -67,7 +67,13 @@ export interface McpInitializeResult {
   [key: string]: unknown;
 }
 
+/** Canonical internal protocol mode: stateful first (with stateless fallback), or stateless only. */
 export type McpProtocolMode = "auto" | "2026-07-28";
+
+/** Wire protocol versions a server may negotiate. */
+export type McpProtocolVersion = "2025-06-18" | "2026-07-28";
+
+export type McpToolsChangedListener = () => void;
 
 export interface McpClientOptions {
   /** Allowlisted server id. The browser only ever sends this id. */
@@ -81,7 +87,7 @@ export interface McpClientOptions {
   /** Per-request timeout in ms. Default 30000. */
   timeoutMs?: number;
   /** Protocol version requested in `initialize`. Default `2025-06-18`. */
-  protocolVersion?: string;
+  protocolVersion?: McpProtocolVersion;
   /** Protocol selection. `auto` preserves the stateful handshake and falls back to stateless MCP. */
   protocol?: McpProtocolMode;
   /** Client identity sent in `initialize`. */
@@ -155,13 +161,15 @@ export class McpProtocolError extends McpError {
 interface JsonRpcResponse {
   jsonrpc?: string;
   id?: number | string | null;
+  method?: string;
   result?: unknown;
   error?: { code?: number; message?: string; data?: unknown };
 }
 
 const DEFAULT_ROUTE = "/api/mcp";
-const DEFAULT_PROTOCOL = "2025-06-18";
+const DEFAULT_PROTOCOL: McpProtocolVersion = "2025-06-18";
 const STATELESS_PROTOCOL = "2026-07-28";
+const SUPPORTED_PROTOCOLS: readonly McpProtocolVersion[] = ["2025-06-18", "2026-07-28"];
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_LIST_PAGES = 50;
 
@@ -223,6 +231,9 @@ export class McpClient {
   private sessionId?: string;
   private initResult?: McpInitializeResult;
   private initPromise?: Promise<McpInitializeResult>;
+  private readonly toolsChangedListeners = new Set<McpToolsChangedListener>();
+  private toolsChangedAbort?: AbortController;
+  private toolsChangedPromise?: Promise<void>;
 
   constructor(options: McpClientOptions) {
     if (!options || typeof options.server !== "string") {
@@ -233,7 +244,11 @@ export class McpClient {
     this.route = (options.route ?? DEFAULT_ROUTE).replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS;
-    this.protocolVersion = options.protocolVersion ?? DEFAULT_PROTOCOL;
+    const requestedVersion = options.protocolVersion ?? DEFAULT_PROTOCOL;
+    if (!(SUPPORTED_PROTOCOLS as readonly string[]).includes(requestedVersion)) {
+      throw new McpProtocolError(`不支持的 MCP 协议版本: ${requestedVersion}`);
+    }
+    this.protocolVersion = requestedVersion;
     this.protocol = options.protocol ?? "auto";
     if (this.protocol !== "auto" && this.protocol !== STATELESS_PROTOCOL) {
       throw new McpProtocolError(`不支持的 MCP 协议模式: ${this.protocol}`);
@@ -281,7 +296,12 @@ export class McpClient {
           signal,
           { beforeInit: true },
         )) as McpInitializeResult;
-        if (result && typeof result.protocolVersion === "string") this.protocolVersion = result.protocolVersion;
+        if (result && typeof result.protocolVersion === "string") {
+          if (!(SUPPORTED_PROTOCOLS as readonly string[]).includes(result.protocolVersion)) {
+            throw new McpProtocolError(`服务器返回不支持的 MCP 协议版本: ${result.protocolVersion}`);
+          }
+          this.protocolVersion = result.protocolVersion as McpProtocolVersion;
+        }
         this.initResult = result;
         await this.notify("notifications/initialized", {}, signal);
         return result;
@@ -358,8 +378,81 @@ export class McpClient {
     return (await this.request("tools/call", { name, arguments: args }, signal)) as McpCallToolResult;
   }
 
+  /**
+   * Listen for Streamable HTTP `notifications/tools/list_changed` events.
+   * One GET SSE stream is shared by all listeners and reconnects after close.
+   */
+  subscribeToolsChanged(listener: McpToolsChangedListener): () => void {
+    this.toolsChangedListeners.add(listener);
+    if (this.toolsChangedListeners.size === 1) void this.startToolsChangedStream();
+    return () => {
+      this.toolsChangedListeners.delete(listener);
+      if (!this.toolsChangedListeners.size) {
+        this.toolsChangedAbort?.abort();
+        this.toolsChangedAbort = undefined;
+      }
+    };
+  }
+
+  private async startToolsChangedStream(): Promise<void> {
+    if (this.toolsChangedPromise || !this.toolsChangedListeners.size) return;
+    this.toolsChangedPromise = (async () => {
+      let delay = 250;
+      while (this.toolsChangedListeners.size) {
+        try {
+          await this.ensureInitialized();
+          const controller = new AbortController();
+          this.toolsChangedAbort = controller;
+          const response = await this.fetchImpl(this.endpoint(), {
+            method: "GET",
+            headers: {
+              accept: "text/event-stream",
+              "mcp-session-id": this.sessionId ?? "",
+              "mcp-protocol-version": this.protocolVersion,
+              ...(this.authToken ? { authorization: `Bearer ${this.authToken}` } : {}),
+            },
+            signal: controller.signal,
+          });
+          if (!response.ok || !response.body) {
+            throw new McpHttpError(response.status, await response.text().catch(() => ""));
+          }
+          delay = 250;
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          while (this.toolsChangedListeners.size) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            buffer += decoder.decode(chunk.value, { stream: true });
+            const blocks = buffer.split(/\r?\n\r?\n/);
+            buffer = blocks.pop() ?? "";
+            for (const message of parseSseMessages(blocks.join("\n\n"))) {
+              if (message.method !== "notifications/tools/list_changed") continue;
+              for (const callback of this.toolsChangedListeners) callback();
+            }
+          }
+          try { await reader.cancel(); } catch { /* stream already closed */ }
+        } catch (error) {
+          if (this.toolsChangedAbort?.signal.aborted || !this.toolsChangedListeners.size) break;
+          void error;
+        } finally {
+          this.toolsChangedAbort = undefined;
+        }
+        if (!this.toolsChangedListeners.size) break;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(delay * 2, 5_000);
+      }
+    })().finally(() => {
+      this.toolsChangedPromise = undefined;
+    });
+    await this.toolsChangedPromise;
+  }
+
   /** Best-effort session termination (Streamable HTTP DELETE). Never throws. */
   async close(signal?: AbortSignal): Promise<void> {
+    this.toolsChangedListeners.clear();
+    this.toolsChangedAbort?.abort();
+    this.toolsChangedAbort = undefined;
     if (!this.sessionId) {
       this.reset();
       return;

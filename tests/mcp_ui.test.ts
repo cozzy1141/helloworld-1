@@ -14,6 +14,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { McpToolRegistry } from "../src/app/mcp-registry.ts";
 import {
+  MCP_CONFIG_STORAGE_KEY,
   McpServerConfigStore,
   type McpStorageLike,
 } from "../src/mcp/serverConfig.ts";
@@ -24,6 +25,7 @@ import {
   filterMcpUiTools,
   needsApproval,
 } from "../src/ui/McpToolsPanel.tsx";
+import { McpServerConfig } from "../src/ui/McpServerConfig.tsx";
 
 class MemoryStorage implements McpStorageLike {
   private readonly rows = new Map<string, string>();
@@ -70,14 +72,19 @@ test("server config: add / edit / delete with confirmation, localStorage persist
   const added = registry.addConfig({
     name: "Demo Server",
     url: "https://mcp.example.test/mcp",
+    protocol: "2026-07-28",
     authHeader: { name: "X-Api-Key", value: "test-token" },
   });
   assert.equal(added.id, "demo_server");
+  assert.equal(added.protocol, "2026-07-28");
+  assert.ok(storage.raw().includes("2026-07-28"), "protocol version must be persisted");
   assert.equal(registry.getConfigs().length, 1);
   // Write-side contract (reports/oa-vault-write-contract-20261201.md): the
   // header NAME is persisted, the value never is. A store rebuilt in the same
   // session still resolves the value from the session secret sink.
-  assert.equal(new McpServerConfigStore(storage).get("demo_server")?.authHeader?.value, "test-token");
+  const reloaded = new McpServerConfigStore(storage).get("demo_server");
+  assert.equal(reloaded?.protocol, "2026-07-28");
+  assert.equal(reloaded?.authHeader?.value, "test-token");
   assert.ok(
     !storage.raw().includes("test-token"),
     "secret must NOT be persisted in localStorage (it lives in session memory only)",
@@ -109,9 +116,50 @@ test("server config: add / edit / delete with confirmation, localStorage persist
     /仅支持 https/,
   );
   assert.throws(
+    () => registry.addConfig({ name: " ", url: "https://mcp.example.test/mcp" }),
+    /请填写服务器名称/,
+  );
+  assert.throws(
+    () => registry.addConfig({ name: "Bad", url: "https://user:secret@mcp.example.test/mcp" }),
+    /不得内嵌凭据/,
+  );
+  assert.throws(
     () => registry.addConfig({ name: "Bad", url: "https://mcp.example.test/mcp", authHeader: { name: "Authorization: Bearer", value: "test-token" } }),
     /鉴权头名称/,
   );
+  assert.throws(
+    () => registry.addConfig({ name: "Bad", url: "https://mcp.example.test/mcp", protocol: "2030-01-01" as unknown as "auto" }),
+    /协议版本/,
+  );
+});
+
+test("server config UI exposes both protocol versions and renders the saved selection", () => {
+  const registry = new McpToolRegistry({ storage: new MemoryStorage(), autoConnect: false });
+  registry.addConfig({ name: "Versioned", url: "https://mcp.example.test/mcp", protocol: "2026-07-28" });
+  const html = renderToStaticMarkup(createElement(McpServerConfig, { registry }));
+  assert.ok(html.includes('data-testid="mcp-config-protocol"'));
+  assert.match(html, /<option value="auto"[^>]*>auto（2025-06-18，initialize 被拒时回落无状态）<\/option>/);
+  assert.match(html, /<option value="2026-07-28"[^>]*>2026-07-28（无状态）<\/option>/);
+  assert.ok(html.includes("MCP 协议：2026-07-28"));
+});
+
+test("server config hydrates legacy auto and 2025-06-18 protocol records as auto", () => {
+  const storage = new MemoryStorage();
+  storage.setItem(
+    MCP_CONFIG_STORAGE_KEY,
+    JSON.stringify([
+      { id: "legacy_auto", name: "Legacy Auto", url: "https://mcp.example.test/auto", protocol: "auto" },
+      { id: "legacy_2025", name: "Legacy 2025", url: "https://mcp.example.test/2025", protocol: "2025-06-18" },
+      { id: "legacy_none", name: "Legacy None", url: "https://mcp.example.test/none" },
+      { id: "legacy_2026", name: "Legacy 2026", url: "https://mcp.example.test/2026", protocol: "2026-07-28" },
+    ]),
+  );
+  const store = new McpServerConfigStore(storage);
+  assert.equal(store.list().length, 4, "no legacy protocol record may be dropped");
+  assert.equal(store.get("legacy_auto")?.protocol, "auto");
+  assert.equal(store.get("legacy_2025")?.protocol, "auto");
+  assert.equal(store.get("legacy_none")?.protocol, "auto");
+  assert.equal(store.get("legacy_2026")?.protocol, "2026-07-28");
 });
 
 test("connection status: timeout / HTTP error / handshake failure get distinct messages", async () => {
@@ -176,18 +224,25 @@ test("connection status: timeout / HTTP error / handshake failure get distinct m
 });
 
 test("proxy handshake uses /api/mcp/<id> only and never sends the local auth value", async () => {
-  const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+  const seen: Array<{ url: string; method: string; headers: Record<string, string>; protocol?: string }> = [];
   const fetchImpl: typeof fetch = async (input, init) => {
     const headers: Record<string, string> = {};
     new Headers((init as RequestInit).headers).forEach((value, key) => {
       headers[key] = value;
     });
-    seen.push({ url: String(input), headers });
-    const body = JSON.parse(String((init as RequestInit).body)) as { id: number; method: string };
+    const body = JSON.parse(String((init as RequestInit).body)) as { id: number; method: string; params?: { protocolVersion?: string; _meta?: Record<string, string> } };
+    seen.push({
+      url: String(input),
+      method: body.method,
+      headers,
+      protocol: body.params?.protocolVersion ?? body.params?._meta?.["io.modelcontextprotocol/protocolVersion"],
+    });
     const result =
-      body.method === "initialize"
-        ? { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "stub", version: "1" } }
-        : { tools: [] };
+      body.method === "server/discover"
+        ? { supportedVersions: ["2026-07-28"], capabilities: {} }
+        : body.method === "initialize"
+          ? { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "stub", version: "1" } }
+          : { tools: [] };
     return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), {
       status: 200,
       headers: { "content-type": "application/json", "mcp-session-id": "session-1" },
@@ -201,6 +256,7 @@ test("proxy handshake uses /api/mcp/<id> only and never sends the local auth val
   registry.addConfig({
     name: "demo",
     url: "https://secret-upstream.example/mcp",
+    protocol: "2026-07-28",
     authHeader: { name: "X-Api-Key", value: "test-token" },
   });
   const status = await registry.testConnection("demo");
@@ -208,6 +264,8 @@ test("proxy handshake uses /api/mcp/<id> only and never sends the local auth val
   assert.ok(seen.every((item) => item.url.includes("/api/mcp/demo")), "browser must use the Worker route");
   assert.ok(seen.every((item) => !item.url.includes("secret-upstream.example")), "browser must not dial upstream");
   assert.ok(seen.every((item) => !Object.values(item.headers).some((value) => value.includes("test-token"))));
+  assert.deepEqual(seen.map((item) => item.method), ["server/discover"], "explicit 2026 mode must discover statelessly without initialize");
+  assert.equal(seen.find((item) => item.protocol)?.protocol, "2026-07-28");
 });
 
 test("read-only tool can be called directly; write tool is blocked until approved", async () => {

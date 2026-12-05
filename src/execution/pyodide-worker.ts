@@ -410,9 +410,8 @@ export class PyodideWorkerBackend implements ExecutionBackend {
     const startedAt = Date.now();
     if (!this.ready) throw new Error("Pyodide worker backend is not booted; call boot() first");
     const limit = opts?.timeoutMs === undefined ? this.defaultTimeoutMs : opts.timeoutMs;
-    const cap = Math.max(1, Math.floor(opts?.maxOutputBytes ?? STREAM_CAP_BYTES));
-    const stdout = new TailBuffer(cap);
-    const stderr = new TailBuffer(cap);
+    const stdout = new TailBuffer(STREAM_CAP_BYTES);
+    const stderr = new TailBuffer(STREAM_CAP_BYTES);
     const id = `py-${++this.execSeq}`;
 
     // One exec at a time: the worker is a single Python runtime.
@@ -557,14 +556,17 @@ export class PyodideWorkerBackend implements ExecutionBackend {
     let exitCode = outcome.exitCode;
     let timedOut = false;
     let cancelled = false;
+    let terminationReason: RunResult["terminationReason"];
     switch (outcome.status) {
       case "timeout":
         timedOut = true;
-        exitCode = null;
+        terminationReason = "timeout";
+        exitCode = 124;
         break;
       case "cancel":
         cancelled = true;
-        exitCode = null;
+        terminationReason = "cancelled";
+        exitCode = 130;
         break;
       case "pyerror":
         stderr.push(`${outcome.traceback || `${outcome.errorName ?? "PythonError"}: ${outcome.message ?? ""}`}`);
@@ -594,9 +596,13 @@ export class PyodideWorkerBackend implements ExecutionBackend {
         stderr: errDropped > 0,
         stdoutDroppedBytes: outDropped,
         stderrDroppedBytes: errDropped,
+        ...((stdout.buffer.dropped > 0 || stderr.buffer.dropped > 0)
+          ? { reason: "backend" as const }
+          : (outDropped > 0 || errDropped > 0) ? { reason: "cap" as const } : {}),
       },
       timedOut,
       cancelled,
+      ...(terminationReason ? { terminationReason } : {}),
       durationMs: Math.max(0, Date.now() - startedAt),
     };
   }

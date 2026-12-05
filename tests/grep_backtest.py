@@ -294,6 +294,8 @@ if (process.env.GREP_REDOS === '1') {
       ['/workspace/aa.md', MD[0]],
       ['/workspace/bb.md', MD[1]],
       ['/workspace/cc.md', MD[2]],
+      ['/workspace/src/a.ts', 'export const a = 1;'],
+      ['/workspace/pkg/src/b.ts', 'export const b = 2;'],
     ]) await seed(N, p, c);
     if (O) {
       await seed(O, '/workspace/pricing.js', PRICING);
@@ -407,6 +409,10 @@ if (process.env.GREP_REDOS === '1') {
     check('T10 find details total=3 nextOffset=1', n10.details.total === 3 && n10.details.nextOffset === 1, JSON.stringify(n10.details || {}));
     const n10b = await N.call('find', { pattern: '\\.md$', limit: 1, offset: 2, path: '/workspace' });
     check('T10 find offset=2 取到第 3 个', T(n10b).indexOf('cc.md') >= 0 && T(n10b).indexOf('aa.md') < 0, JSON.stringify(T(n10b)));
+    const n10d = await N.call('find', { pattern: '^src/.*\\.ts$', path: '/workspace' });
+    check('T10 find 相对搜索目录只匹配根目录下的 src', T(n10d).indexOf('/workspace/src/a.ts') >= 0 && T(n10d).indexOf('/workspace/pkg/src/b.ts') < 0, JSON.stringify(T(n10d)));
+    const n10e = await N.call('find', { pattern: '^.*\\.ts$', path: '/workspace/src' });
+    check('T10 find 搜索根目录边界正确', T(n10e).indexOf('/workspace/src/a.ts') >= 0 && T(n10e).indexOf('/workspace/pkg/src/b.ts') < 0, JSON.stringify(T(n10e)));
     if (O) {
       const o10 = await O.call('find', { pattern: '\\.md$', limit: 1, offset: 2, path: '/workspace' });
       check('T10 负向基线：旧 find 忽略 limit/offset', T(o10).split('\n').length >= 3, JSON.stringify(T(o10)));
@@ -519,8 +525,13 @@ def main() -> int:
         old = _redos_probe(baseline, timeout=8)
         redos.append(("T9 负向基线：旧实现遇到 (a|a)*$ 8s 内不返回（UI 冻结）", old["timeout"], f"timeout={old['timeout']} ms={old['ms']}"))
         new = _redos_probe(js_path, timeout=20)
-        ok_new = (not new["timeout"]) and new["out"] and new["out"].get("isError") and new["ms"] < 2000
-        redos.append(("T9 新实现毫秒级拒绝 (a|a)*$ 且给出原因", bool(ok_new), json.dumps(new["out"] or {}, ensure_ascii=False)[:300] + f" ms={new['ms']}"))
+        # The subprocess wall time includes loading the 800KB browser bundle;
+        # the probe's `ms` field measures the actual tool execution. Keep the
+        # old implementation's process timeout check above, but use the inner
+        # measurement for the new implementation's latency assertion.
+        new_tool_ms = (new["out"] or {}).get("ms", new["ms"])
+        ok_new = (not new["timeout"]) and new["out"] and new["out"].get("isError") and new_tool_ms < 2000
+        redos.append(("T9 新实现毫秒级拒绝 (a|a)*$ 且给出原因", bool(ok_new), json.dumps(new["out"] or {}, ensure_ascii=False)[:300] + f" tool_ms={new_tool_ms} wall_ms={new['ms']}"))
 
     checks = [(s[0], bool(s[1]), "静态") for s in static] + [
         (r["name"], bool(r["pass"]), r.get("detail", "")) for r in rows

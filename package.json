@@ -15,6 +15,10 @@
   "dependencies": {
     "wrangler": "^4.162.0"
   },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "undici": "8.14.1"
+  },
   "devDependencies": {
     "@earendil-works/pi-agent-core": "1.8.0",
     "@earendil-works/pi-ai": "1.8.0",

@@ -20,9 +20,12 @@ import type { FormEvent, ReactElement } from "react";
 
 import {
   maskMcpSecret,
+  MCP_PROTOCOL_MODES,
+  normalizeMcpProtocolMode,
   type McpServerConfigInput,
   type McpUiRegistryApi,
 } from "../mcp/serverConfig.ts";
+import type { McpProtocolMode } from "../mcp/client.ts";
 
 export interface McpServerConfigProps {
   registry: McpUiRegistryApi;
@@ -42,6 +45,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
   const writeState = registry.getWriteState?.();
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
+  const [protocol, setProtocol] = useState<McpProtocolMode>("auto");
   const [headerName, setHeaderName] = useState("");
   const [headerValue, setHeaderValue] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -52,6 +56,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
   function resetForm(): void {
     setName("");
     setUrl("");
+    setProtocol("auto");
     setHeaderName("");
     setHeaderValue("");
     setEditingId(null);
@@ -71,7 +76,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
               value: headerValue || existing?.authHeader?.value || "",
             }
           : undefined;
-      input = { name, url, ...(authHeader ? { authHeader } : {}) };
+      input = { name, url, protocol, ...(authHeader ? { authHeader } : {}) };
       if (editingId) registry.updateConfig(editingId, input);
       else registry.addConfig(input);
       resetForm();
@@ -115,6 +120,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
                   </span>
                 </div>
                 <div style={styles.note}>URL：{config.url}</div>
+                <div style={styles.note}>MCP 协议：{normalizeMcpProtocolMode(config.protocol) ?? "auto"}</div>
                 <div style={styles.note}>
                   鉴权头：{config.authHeader?.name ?? "无"} · {config.authHeader ? MASK : "未配置"}
                 </div>
@@ -156,6 +162,7 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
                       setEditingId(config.id);
                       setName(config.name);
                       setUrl(config.url);
+                      setProtocol(normalizeMcpProtocolMode(config.protocol) ?? "auto");
                       setHeaderName(config.authHeader?.name ?? "");
                       setHeaderValue("");
                       setFormError(null);
@@ -224,6 +231,17 @@ export function McpServerConfig(props: McpServerConfigProps): ReactElement {
             placeholder="https://mcp.example.com/mcp"
             style={styles.input}
           />
+        </label>
+        <label style={styles.label}>
+          MCP 协议
+          <select
+            data-testid="mcp-config-protocol"
+            value={protocol}
+            onChange={(event) => setProtocol(event.target.value as McpProtocolMode)}
+            style={styles.input}
+          >
+            {MCP_PROTOCOL_MODES.map((mode) => <option key={mode} value={mode}>{mode === "auto" ? "auto（2025-06-18，initialize 被拒时回落无状态）" : "2026-07-28（无状态）"}</option>)}
+          </select>
         </label>
         <label style={styles.label}>
           鉴权头名称（可选）

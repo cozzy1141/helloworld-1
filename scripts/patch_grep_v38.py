@@ -44,6 +44,7 @@ import sys
 from pathlib import Path
 
 MARK = "__piGrepV38"
+RELATIVE_FIND_MARK = "__piGrepV38RelativeFind"
 
 HELPER = r'''// ── v38: 检索工具（grep 上下文/输出模式/分页/长行窗口 + 正则安全） ──────────
 // 纯函数，便于单测；默认参数（context=0/outputMode=content/limit=200/offset=0，
@@ -318,6 +319,7 @@ NEW_BLOCK = '''    {
         });
       },
     },
+    // __piGrepV38RelativeFind: path filters are rooted and patterns match relative paths.
     {
       name: "find",
       label: "查找文件名",
@@ -345,10 +347,18 @@ NEW_BLOCK = '''    {
         }
         const limit = __piGrepV38Int(f.limit, 200, 1, 1000),
           offset = __piGrepV38Int(f.offset, 0, 0, 1e6),
-          _ = f.path ? e(String(f.path)) : "",
+          _ = f.path ? e(String(f.path)).replace(/\/+$/, "") : "",
           P = await te(n()),
           R = (await te(H)).filter((L) => lt(L.path)),
-          D = [...P, ...R].filter((L) => (!_ || L.path.startsWith(_)) && T.test(L.path));
+          D = [...P, ...R].filter((L) => {
+            const inRoot = !_ || L.path === _ || L.path.startsWith(_ + "/");
+            if (!inRoot) return false;
+            const relative = _ ? L.path.slice(_.length).replace(/^\/+/, "") : L.path;
+            T.lastIndex = 0;
+            return T.test(relative);
+          });
+        // Marker is deliberately separate from the original v38 marker: old
+        // v38 bundles must be upgraded before this script becomes idempotent.
         if (!D.length) return de("(没有匹配的文件)", { count: 0, matched: 0, total: 0, offset, nextOffset: null });
         const page = D.slice(offset, offset + limit);
         const rows = page.map(
@@ -384,9 +394,10 @@ def main() -> int:
 
     src_path = Path(args.src)
     src = src_path.read_text(encoding="utf-8")
-    if MARK in src:
-        print(f"已是 {MARK}，跳过（幂等）")
+    if RELATIVE_FIND_MARK in src:
+        print(f"已是 {RELATIVE_FIND_MARK}，跳过（幂等）")
         return 0
+    has_helper = MARK not in src
 
     start_marker = '    {\n      name: "grep",'
     end_marker = '    {\n      name: "extract",'
@@ -396,18 +407,22 @@ def main() -> int:
         print("未找到 grep/find 工具块锚点，拒绝修改", file=sys.stderr)
         return 2
     old_block = src[i:j]
-    for needle in ('name: "grep"', 'name: "find"', "T.test(st[Ge])", "L.length >= 200"):
+    for needle in ('name: "grep"', 'name: "find"'):
         if needle not in old_block:
             print(f"锚点块内容与预期不符（缺 {needle}），拒绝修改", file=sys.stderr)
             return 2
+    if "T.test(st[Ge])" not in old_block and "T.test(L.path)" not in old_block:
+        print("锚点块内容与预期不符（缺旧 find 正则匹配表达式），拒绝修改", file=sys.stderr)
+        return 2
 
     helper_anchor = "\n\nfunction ig(t) {\n"
-    if src.count(helper_anchor) != 1:
+    if has_helper and src.count(helper_anchor) != 1:
         print("helper 插入锚点不唯一，拒绝修改", file=sys.stderr)
         return 2
 
     out_src = src[:i] + NEW_BLOCK + src[j:]
-    out_src = out_src.replace(helper_anchor, "\n\n" + HELPER + "\nfunction ig(t) {\n", 1)
+    if has_helper:
+        out_src = out_src.replace(helper_anchor, "\n\n" + HELPER + "\nfunction ig(t) {\n", 1)
 
     h = hashlib.sha256(out_src.encode("utf-8")).hexdigest()
     name = f"index-{h[:10]}.js"
@@ -435,8 +450,8 @@ def main() -> int:
             print(f"警告：{html_path} 未引用 {old_js}，未修改", file=sys.stderr)
 
     # 幂等自检：二次执行应跳过
-    if MARK not in out_path.read_text(encoding="utf-8"):
-        print("产物缺少幂等标记", file=sys.stderr)
+    if RELATIVE_FIND_MARK not in out_path.read_text(encoding="utf-8"):
+        print("产物缺少相对 find 幂等标记", file=sys.stderr)
         return 2
     return 0
 

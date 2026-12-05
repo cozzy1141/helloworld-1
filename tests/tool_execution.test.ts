@@ -208,6 +208,21 @@ test("capability gaps are explicit errors, never fake successes", async () => {
   assert.match(textOf(js), /ECAP/);
 });
 
+test("backend results identify cap truncation and signal-style termination", async () => {
+  const { backends } = makeFixtures();
+  const capped = await backends.pyodide.run("print('abcdefgh')", { maxOutputBytes: 4 });
+  assert.equal(capped.truncated.stdout, true);
+  assert.equal(capped.truncated.reason, "cap");
+  assert.equal(capped.exitCode, 0);
+
+  const controller = new AbortController();
+  controller.abort();
+  const cancelled = await backends.pyodide.run("print('cancelled')", { signal: controller.signal });
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.exitCode, 130);
+  assert.equal(cancelled.terminationReason, "cancelled");
+});
+
 test("keepTailUtf8 keeps the tail and never splits a code point", () => {
   const sliced = keepTailUtf8("a".repeat(20) + "\u{1F600}", 4);
   assert.equal(sliced.droppedBytes, 20);
