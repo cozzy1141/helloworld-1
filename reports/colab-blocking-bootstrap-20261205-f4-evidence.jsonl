@@ -46,3 +46,27 @@
 {"side": "main", "file": "tests/test_env_report.py", "rc": 1, "timeout": false, "failed": ["tests/test_env_report.py::CollectHostTest::test_keys_present", "tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys"], "seconds": 26.306}
 {"side": "feat", "file": "tests/test_executor_lease.py", "rc": 0, "timeout": false, "failed": [], "seconds": 12.252}
 {"side": "main", "file": "tests/test_executor_lease.py", "rc": 0, "timeout": false, "failed": [], "seconds": 9.339}
+{"side": "feat", "file": "tests/test_gpu.py", "rc": 0, "timeout": false, "failed": [], "seconds": 9.285}
+{"side": "main", "file": "tests/test_gpu.py", "rc": 0, "timeout": false, "failed": [], "seconds": 9.794}
+{"side": "feat", "file": "tests/test_harness_main.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.731}
+{"side": "main", "file": "tests/test_harness_main.py", "rc": 0, "timeout": false, "failed": [], "seconds": 10.977}
+{"side": "feat", "file": "tests/test_hazard.py", "rc": 0, "timeout": false, "failed": [], "seconds": 32.087}
+{"side": "main", "file": "tests/test_hazard.py", "rc": 0, "timeout": false, "failed": [], "seconds": 36.299}
+{"side": "feat", "file": "tests/test_kaggle_lease.py", "rc": 0, "timeout": false, "failed": [], "seconds": 9.438}
+{"side": "main", "file": "tests/test_kaggle_lease.py", "rc": 0, "timeout": false, "failed": [], "seconds": 8.444}
+{"side": "feat", "file": "tests/test_keepalive_scripts.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.055}
+{"side": "main", "file": "tests/test_keepalive_scripts.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.8}
+{"side": "feat", "file": "tests/test_lease_params.py", "rc": 0, "timeout": false, "failed": [], "seconds": 6.244}
+{"side": "main", "file": "tests/test_lease_params.py", "rc": 0, "timeout": false, "failed": [], "seconds": 7.335}
+{"side": "feat", "file": "tests/test_logging_setup.py", "rc": 0, "timeout": false, "failed": [], "seconds": 6.938}
+{"side": "main", "file": "tests/test_logging_setup.py", "rc": 0, "timeout": false, "failed": [], "seconds": 6.144}
+{"side": "feat", "file": "tests/test_login_finish.py", "rc": 1, "timeout": false, "failed": ["tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2", "tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2", "tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2"], "seconds": 7.694}
+{"side": "main", "file": "tests/test_login_finish.py", "rc": 1, "timeout": false, "failed": ["tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2", "tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2", "tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2"], "seconds": 3.271}
+{"side": "feat", "file": "tests/test_login_start.py", "rc": 1, "timeout": false, "failed": ["tests/test_login_start.py::PkceTest::test_charset_and_length", "tests/test_login_start.py::PkceTest::test_pair_consistent", "tests/test_login_start.py::PkceTest::test_random_each_time", "tests/test_login_start.py::PkceTest::test_redirect_uri"], "seconds": 3.215}
+{"side": "main", "file": "tests/test_login_start.py", "rc": 1, "timeout": false, "failed": ["tests/test_login_start.py::PkceTest::test_charset_and_length", "tests/test_login_start.py::PkceTest::test_pair_consistent", "tests/test_login_start.py::PkceTest::test_random_each_time", "tests/test_login_start.py::PkceTest::test_redirect_uri"], "seconds": 8.903}
+{"side": "feat", "file": "tests/test_modelscope_lease.py", "rc": 0, "timeout": false, "failed": [], "seconds": 11.255}
+{"side": "main", "file": "tests/test_modelscope_lease.py", "rc": 0, "timeout": false, "failed": [], "seconds": 10.148}
+{"side": "feat", "file": "tests/test_pool_scaleout_optimizations.py", "rc": 0, "timeout": false, "failed": [], "seconds": 8.132}
+{"side": "main", "file": "tests/test_pool_scaleout_optimizations.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.958}
+{"side": "feat", "file": "tests/test_probe_assign.py", "rc": 0, "timeout": false, "failed": [], "seconds": 2.616}
+{"side": "main", "file": "tests/test_probe_assign.py", "rc": 0, "timeout": false, "failed": [], "seconds": 2.974}
