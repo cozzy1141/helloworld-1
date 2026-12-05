@@ -66,3 +66,28 @@ Rebase replayed 8 feat commits onto d57484f. Stops and resolutions:
    `.tbl-wrap{overflow-x:auto}`, radio-label rule present; kill-36 and
    menu-40 mobile overrides absent. List-ux pagination/on-demand rendering,
    three-pool gate/sentinel/floor code: untouched (zero code diff).
+
+## Bilateral go test reconciliation (both sides, detached + polled)
+
+- Toolchain: Go 1.27.1 linux/amd64 at /work/go/bin/go (preinstalled 1.27.x
+  on this lease; `GOTOOLCHAIN=local`). No local packaging/build artifacts.
+- Method: separate detached worktrees (/tmp/wt-main @ d57484f,
+  /tmp/wt-merge @ 533777e; full checkouts incl. deploy/ — avoiding the
+  sparse-tree artifact documented in dash-mobile-fix-20261205.md sec.5),
+  separate GOCACHE/GOPATH per side, `go test ./... -count=1`, run detached
+  with nohup/setsid and polled by log/rc files (no foreground long runs).
+- Cache note: under heavy host load the merge side's cold compile was
+  seeded by copying the completed main-side GOCACHE (content-addressed;
+  `-count=1` still executes every test). Discarded initial merge attempt
+  rc=143 (killed by operator for reseeding) is not counted as a result.
+- Original counts (parsed from full logs; FAIL lines incl. setup failures):
+  - main side @ d57484f: rc=0, ok=47, FAIL=0, setup-failed=0, [no test files]=4
+  - merge side @ 533777e: rc=0, ok=47, FAIL=0, setup-failed=0, [no test files]=4
+  - normalized failure-set symmetric difference: 0 (empty == empty)
+  - ok-set / notest-set symmetric difference: 0 (identical package sets)
+  - Baseline required by task (47 ok / 0 FAIL): matched exactly on both sides.
+- Code-tree identity: `diff -rq wt-main/internal wt-merge/internal` empty and
+  `git diff origin/main..533777e` touches only reports/ — the two test runs
+  differ only in tree provenance, which is exactly the reconciliation asked.
+- Sample tail (merge side): `ok github.com/stickland1101/bridge/test/a2a 39.066s`;
+  main side: `ok .../test/a2a 36.798s`; no `^FAIL` lines in either log.
