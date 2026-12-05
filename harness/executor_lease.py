@@ -252,6 +252,11 @@ class LeaseConfig:
     reap_enforce: bool = False
     reap_min_age_s: int = 900
     bootstrap_timeout_s: int = BOOTSTRAP_TIMEOUT_S
+    #: 实验开关：生成的 bootstrap 默认仍立即返回；远端环境变量
+    #: BRIDGE_BOOTSTRAP_BLOCKING=1 可独立开启等待循环。启用此配置时把
+    #: execute_code 的请求超时拉长，避免 15 分钟旧上限截断实验。
+    bootstrap_blocking: bool = False
+    bootstrap_blocking_timeout_s: int = 13 * 3600
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
@@ -697,6 +702,7 @@ def build_bootstrap(
             "LINKS": manifest.get("links") or [],
             "REAP_ENFORCE": bool(cfg.reap_enforce),
             "REAP_MIN_AGE": int(cfg.reap_min_age_s),
+            "BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking),
             "RUNTIME_ID": lease_id,
             "LEASE_EXPIRES": int(expires_at or 0),
             "ACCELERATOR": cfg.display_accelerator,
@@ -1641,7 +1647,11 @@ class LeaseManager:
                 proxy_token,
                 kernel_id,
                 code,
-                timeout=self.cfg.bootstrap_timeout_s,
+                timeout=(
+                    max(self.cfg.bootstrap_timeout_s, self.cfg.bootstrap_blocking_timeout_s)
+                    if self.cfg.bootstrap_blocking
+                    else self.cfg.bootstrap_timeout_s
+                ),
                 access_token=token,
                 endpoint=endpoint,
             )
