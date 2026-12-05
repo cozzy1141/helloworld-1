@@ -21,7 +21,7 @@ import {
   type Usage,
 } from "../contracts/usage.ts";
 
-/** Pi 1.6.1 Usage (subset we consume). */
+/** Pi 1.6–1.8 Usage (subset we consume). */
 export interface PiUsageLike {
   input?: number;
   output?: number;

@@ -1,14 +1,22 @@
 /**
  * Ordered provider/model fallback (blueprint Phase 6).
  *
- * Classification is delegated to Pi 1.6.1's own classifiers so we stay in lock
- * step with the upstream retry taxonomy:
+ * Classification is delegated to Pi's own classifiers so we stay in lock step
+ * with the upstream retry taxonomy:
  *   - `@earendil-works/pi-ai/utils/retry`   → transient/transport/5xx/429 wording
  *   - `@earendil-works/pi-ai/utils/overflow` → context overflow
  *
  * Pi already treats 520/524/525 identically (Cloudflare unknown/timeout/TLS),
  * gateway "temporarily unavailable" wording, and rate-limit wording as
  * retryable; quota/billing exhaustion stays fatal.
+ *
+ * Dependency floor is `pi-ai@1.8.0` (audit item P1-1): 1.6.1 froze the taxonomy
+ * and classified Google `MALFORMED_RESPONSE`, Bedrock `Throttling error: Too
+ * many tokens`, gateway `upstream_error: upstream SSE stream failed`, and bare
+ * Node socket codes (`read ECONNRESET` / `write EPIPE` / `connect ETIMEDOUT`)
+ * as fatal, while treating an OpenCode Go request-body overflow (`decoded body
+ * exceeds N bytes`) as retryable instead of overflow. 1.8.0 fixes all four; do
+ * not downgrade `pi-ai` below 1.8.0 without restoring a local taxonomy layer.
  *
  * Context overflow is NOT retried here. Overflow is Phase 1's compaction job;
  * silently moving to another model would hide it and change the prompt budget

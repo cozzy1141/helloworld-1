@@ -160,3 +160,56 @@ test("fatal errors stop the chain immediately", async () => {
   assert.equal(seen[0].failure, "fatal");
   assert.equal(backup.state.callCount, 0);
 });
+test("Pi 1.8.0 taxonomy: 1.7/1.8 新增临时失败与压缩判定（P1-1 修复面）", () => {
+  const c = (errorMessage: string) => classifyAssistantFailure({ stopReason: "error", errorMessage });
+
+  // 1.8-F6：Google MALFORMED_RESPONSE / Bedrock 节流 / 网关上游 SSE 断流
+  // / 裸 Node socket 码 —— 1.6.1 判 fatal（直接抛给用户），1.8.0 判 retryable。
+  assert.equal(c("provider stopped with: malformed_response"), "retryable");
+  assert.equal(c("Throttling error: Too many tokens, please wait before trying again."), "retryable");
+  assert.equal(c("upstream_error: upstream SSE stream failed"), "retryable");
+  assert.equal(c("Connection closed."), "retryable");
+  assert.equal(c("read ECONNRESET"), "retryable");
+  assert.equal(c("write EPIPE"), "retryable");
+  assert.equal(c("connect ETIMEDOUT 1.2.3.4:443"), "retryable");
+
+  // 1.8-F6：OpenCode Go 请求体超限属于压缩（overflow），不是重试。
+  assert.equal(
+    c("400: upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes in request"),
+    "overflow",
+  );
+
+  // 升级不得放宽既有不变式：配额耗尽仍 fatal，上下文超限仍 overflow。
+  assert.equal(c("insufficient_quota"), "fatal");
+  assert.equal(c("prompt is too long: 213462 tokens > 200000 maximum"), "overflow");
+});
+
+test("OpenCode Go 请求体超限：不再消耗下一候选重试，交回压缩路径", async () => {
+  const primary = createFauxCore({
+    models: [{ id: "primary-1", name: "Primary", contextWindow: 128000, maxTokens: 4096 }],
+  });
+  primary.setResponses([
+    fauxAssistantMessage("", {
+      stopReason: "error",
+      errorMessage:
+        "400: upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes in request",
+    }),
+  ]);
+  const backup = createFauxCore({
+    models: [{ id: "backup-1", name: "Backup", contextWindow: 128000, maxTokens: 4096 }],
+  });
+  backup.setResponses([fauxAssistantMessage("should not be reached")]);
+
+  const seen: FallbackAttempt[] = [];
+  const streamFn = createFallbackStreamFn({
+    candidates: [candidate("primary", "primary-1", primary), candidate("backup", "backup-1", backup)],
+    onAttempt: (attempt) => seen.push(attempt),
+  });
+  const stream: any = await (streamFn as any)(fauxModel(primary, "primary-1"), { messages: [] }, {});
+  const result = await stream.result();
+
+  assert.equal(result.stopReason, "error");
+  assert.equal(seen.length, 1, "overflow must not walk the candidate chain");
+  assert.equal(seen[0].failure, "overflow");
+  assert.equal(backup.state.callCount, 0);
+});
