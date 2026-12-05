@@ -48,6 +48,7 @@ sys.path.insert(0, str(HARNESS_DIR))
 
 from datetime import UTC
 
+import admin_pools as pools  # noqa: E402
 import claim  # noqa: E402
 import config  # noqa: E402
 import cred  # noqa: E402
@@ -246,6 +247,8 @@ class App:
         rotation_controller: Any | None = None,
         ensure_leases: list[str] | None = None,
         ensure_interval_s: float = 300.0,
+        pools_paths: Any | None = None,
+        pool_probe: Any | None = None,
         log_dir: str | Path | None = None,
         job_log_dir: str | Path | None = None,
         drive_rclone_bin: str | None = None,
@@ -393,6 +396,11 @@ class App:
         # 不会因为升级后台就自动烧 Colab 配额。
         self.ensure_leases = [s.strip() for s in (ensure_leases or []) if s.strip()]
         self.ensure_interval_s = max(5.0, float(ensure_interval_s))
+        # 租约池区（kaggle/modelscope/survival）：路径全部可注入，测试用临时目录。
+        self.pools_paths = pools_paths or pools.default_paths(
+            survival_state_file=self.lease_config.state_file
+        )
+        self._pool_probe = pool_probe or pools.default_probe
         self._ensure_thread: threading.Thread | None = None
         self._worker: threading.Thread | None = None
         self._cpu_threads: list[threading.Thread] = []
@@ -788,6 +796,54 @@ class App:
                     self.relay_token = fresh
                     self.leases.relay_token = fresh
             return self.leases.ensure(account, ttl_s=ttl_s, async_=True)
+
+    # —— 租约池区（kaggle / modelscope / survival）——
+
+    def pool_snapshot(self, provider: str) -> dict[str, Any]:
+        """survival 池走内存 LeaseManager；其余池读状态文件。哨兵标记双格式兼容。"""
+        now = time.time()
+        if provider == "survival":
+            marker = pools.load_marker(self.pools_paths.sentinel_marker_file)
+            cards = [
+                pools.build_card(
+                    "survival", rec, marker, {"day": "", "accounts": {}}, self.pools_paths, now
+                )
+                for rec in self.leases.list()
+            ]
+            return {
+                "provider": "survival",
+                "generated_at": int(now),
+                "leases": cards,
+                "accounts": [],
+                "sentinel_enabled": sorted(marker.get("leases", {})),
+                "survival_log": pools.survival_log_tail(self.pools_paths.survival_log_file, 12),
+            }
+        return pools.snapshot_pool(provider, self.pools_paths, now=now)
+
+    def pool_stop(self, provider: str, lease_id: str) -> dict[str, Any]:
+        if provider == "survival":
+            return self.leases.stop(lease_id, force_unassign=False, reason="manual", async_=True)
+        return pools.stop_pool_lease(provider, lease_id, self.pools_paths, time.time())
+
+    def pool_takeover(self, provider: str, lease_id: str) -> dict[str, Any]:
+        if provider == "survival":
+            return self.leases.mark_draining(lease_id)
+        return pools.takeover_pool_lease(provider, lease_id, self.pools_paths, time.time())
+
+    def pool_sentinel(self, provider: str, lease_id: str, enabled: bool) -> dict[str, Any]:
+        now = time.time()
+        if provider == "survival":
+            self.store.update_lease(
+                lease_id, sentinel=bool(enabled), sentinel_since=int(now) if enabled else 0
+            )
+        out = pools.set_pool_sentinel(
+            provider, lease_id, enabled, self.pools_paths, now
+        )
+        return out
+
+    def pool_import(self, provider: str, entries: list[Any]) -> list[dict[str, Any]]:
+        # 探针先行；结果里只有 slug/token_file，凭据永不回显。
+        return pools.import_accounts(provider, entries, self.pools_paths, probe=self._pool_probe)
 
     def _ensure_loop(self) -> None:
         """opt-in：定期确保配置的账号有 active/starting lease。
@@ -3442,6 +3498,13 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("POST", "/api/onedrive/accounts/delete", "_route_onedrive_account_delete", True),
     ("POST", "/api/backup/target", "_route_backup_target", True),
     ("POST", "/api/backup/run-once", "_route_backup_run_once", True),
+    ("GET", "/api/pools/kaggle", "_route_pool_kaggle", True),
+    ("GET", "/api/pools/modelscope", "_route_pool_modelscope", True),
+    ("GET", "/api/pools/survival", "_route_pool_survival", True),
+    ("POST", "/api/pools/([a-z]+)/([0-9A-Za-z_.-]{1,128})/stop", "_route_pool_stop", True),
+    ("POST", "/api/pools/([a-z]+)/([0-9A-Za-z_.-]{1,128})/takeover", "_route_pool_takeover", True),
+    ("POST", "/api/pools/([a-z]+)/([0-9A-Za-z_.-]{1,128})/sentinel", "_route_pool_sentinel", True),
+    ("POST", "/api/accounts/import", "_route_accounts_import", True),
 ]
 
 
@@ -4057,6 +4120,79 @@ class Handler(BaseHTTPRequestHandler):
         rec = self.app.leases.stop(m.group(1), force_unassign=force, reason="manual", async_=True)
         self.app.audit("lease_stop", lease=m.group(1), force_unassign=force, ip=self.client_ip())
         return self._json(202, rec)
+
+    def _pool_route(self, provider: str):
+        if provider not in pools.PROVIDERS:
+            return self._json_error(404, "unknown_pool", f"没有这个池：{provider}")
+        return self._json(200, self.app.pool_snapshot(provider))
+
+    def _route_pool_kaggle(self, query, m, session):
+        return self._pool_route("kaggle")
+
+    def _route_pool_modelscope(self, query, m, session):
+        return self._pool_route("modelscope")
+
+    def _route_pool_survival(self, query, m, session):
+        return self._pool_route("survival")
+
+    def _route_pool_stop(self, query, m, session):
+        provider, lease_id = m.group(1), m.group(2)
+        try:
+            rec = self.app.pool_stop(provider, lease_id)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        self.app.audit("pool_stop", provider=provider, lease=lease_id, ip=self.client_ip())
+        return self._json(200, {"lease": rec})
+
+    def _route_pool_takeover(self, query, m, session):
+        provider, lease_id = m.group(1), m.group(2)
+        try:
+            rec = self.app.pool_takeover(provider, lease_id)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        self.app.audit("pool_takeover", provider=provider, lease=lease_id, ip=self.client_ip())
+        return self._json(200, {"lease": rec})
+
+    def _route_pool_sentinel(self, query, m, session):
+        provider, lease_id = m.group(1), m.group(2)
+        body = self._body()
+        enabled = bool(body.get("enabled"))
+        try:
+            out = self.app.pool_sentinel(provider, lease_id, enabled)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        self.app.audit(
+            "pool_sentinel", provider=provider, lease=lease_id, enabled=enabled, ip=self.client_ip()
+        )
+        return self._json(200, out)
+
+    def _route_accounts_import(self, query, m, session):
+        body = self._body()
+        provider = str(body.get("provider") or "").strip()
+        if provider not in pools.POOL_PROVIDERS:
+            raise ApiError("provider 只能是 kaggle 或 modelscope", "bad_provider")
+        entries = body.get("accounts")
+        if body.get("account") is not None:
+            entries = [body["account"]]
+        if not isinstance(entries, list) or not entries:
+            raise ApiError("需要 account（单条）或 accounts（批量）", "bad_import")
+        if len(entries) > 50:
+            raise ApiError("单次最多导入 50 条", "bad_import")
+        try:
+            results = self.app.pool_import(provider, entries)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        ok = sum(1 for r in results if r.get("ok"))
+        # 审计只记数量与 slug，凭据永不进审计。
+        self.app.audit(
+            "account_import",
+            provider=provider,
+            total=len(results),
+            ok=ok,
+            slugs=[r.get("slug") for r in results],
+            ip=self.client_ip(),
+        )
+        return self._json(200 if ok else 422, {"provider": provider, "results": results})
 
     def _route_logout(
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None
