@@ -301,5 +301,167 @@ class AdminPoolsTest(unittest.TestCase):
         self.assertEqual(len(self.probe_calls), 2)  # 校验失败的不探针
 
 
+class _FakeResp:
+    """最小 urlopen 响应替身：支持 with 上下文 + status + read。"""
+
+    def __init__(self, status=200, body=b"{}"):
+        self.status = status
+        self._body = body
+
+    def read(self, n=None):  # noqa: D401
+        return self._body if n is None else self._body[:n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class DefaultProbeF1Test(unittest.TestCase):
+    """F1 回归：modelscope 探针必须真校验凭据（旧 /models 列表端点假 token 也 200）。"""
+
+    FAKE = "faketokenFAKE1234567890abcdef"
+
+    def setUp(self):
+        self.calls = []
+        self._orig = ap.urllib.request.urlopen
+
+    def tearDown(self):
+        ap.urllib.request.urlopen = self._orig
+
+    def _install(self, handler):
+        def fake_urlopen(req, timeout=None):
+            self.calls.append(req)
+            return handler(req)
+
+        ap.urllib.request.urlopen = fake_urlopen
+
+    def test_modelscope_fake_token_401_is_rejected_without_fallback(self):
+        def handler(req):
+            raise __import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+                req.full_url, 401, "Unauthorized", None, None)
+
+        self._install(handler)
+        ok, detail = ap.default_probe("modelscope", {"slug": "p", "token": self.FAKE, "site": "cn"})
+        self.assertFalse(ok)
+        self.assertEqual(detail, "HTTPError")
+        self.assertEqual(len(self.calls), 1, "401 后不得再回退兜圈")
+        self.assertIn("/openapi/v1/users/me", self.calls[0].full_url)
+        self.assertNotIn("/models?", self.calls[0].full_url)
+
+    def test_modelscope_403_on_ai_site_is_rejected(self):
+        def handler(req):
+            raise __import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+                req.full_url, 403, "Forbidden", None, None)
+
+        self._install(handler)
+        ok, detail = ap.default_probe("modelscope", {"slug": "p", "token": self.FAKE, "site": "ai"})
+        self.assertFalse(ok)
+        self.assertEqual(detail, "HTTPError")
+        self.assertTrue(self.calls[0].full_url.startswith("https://www.modelscope.ai/openapi/v1/users/me"))
+
+    def test_modelscope_valid_token_ok(self):
+        self._install(lambda req: _FakeResp(200))
+        ok, detail = ap.default_probe("modelscope", {"slug": "p", "token": self.FAKE, "site": "cn"})
+        self.assertTrue(ok)
+        self.assertEqual(detail, "http_200")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_modelscope_falls_back_to_login_on_non_auth_error(self):
+        def handler(req):
+            if "/openapi/v1/users/me" in req.full_url:
+                raise __import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+                    req.full_url, 404, "Not Found", None, None)
+            return _FakeResp(200)
+
+        self._install(handler)
+        ok, detail = ap.default_probe("modelscope", {"slug": "p", "token": self.FAKE, "site": "cn"})
+        self.assertTrue(ok, detail)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("/api/v1/login", self.calls[1].full_url)
+        self.assertEqual(self.calls[1].get_method(), "POST")
+
+    def test_modelscope_fallback_rejection_is_failure(self):
+        def handler(req):
+            code = 404 if "/openapi/v1/users/me" in req.full_url else 400
+            raise __import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+                req.full_url, code, "x", None, None)
+
+        self._install(handler)
+        ok, detail = ap.default_probe("modelscope", {"slug": "p", "token": self.FAKE, "site": "cn"})
+        self.assertFalse(ok)
+        self.assertEqual(detail, "HTTPError_404/HTTPError")
+
+    def test_probe_never_hits_unauthenticated_models_list(self):
+        """回归护栏：探针不得再打不校验凭据的模型列表端点。"""
+        self._install(lambda req: _FakeResp(200))
+        ap.default_probe("modelscope", {"slug": "p", "token": self.FAKE, "site": "cn"})
+        for req in self.calls:
+            self.assertNotIn("/models?pageSize", req.full_url)
+
+    def test_kaggle_probe_unchanged(self):
+        self._install(lambda req: _FakeResp(200))
+        ok, detail = ap.default_probe("kaggle", {"slug": "p", "token": self.FAKE, "username": "u"})
+        self.assertTrue(ok)
+        self.assertEqual(detail, "http_200")
+        self.assertIn("kaggle.com/api/v1/kernels/list", self.calls[0].full_url)
+        self.assertTrue(self.calls[0].headers.get("Authorization", "").startswith("Basic "))
+
+        def handler(req):
+            raise __import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+                req.full_url, 401, "Unauthenticated", None, None)
+
+        self.calls = []
+        self._install(handler)
+        ok, detail = ap.default_probe("kaggle", {"slug": "p", "token": self.FAKE, "username": "u"})
+        self.assertFalse(ok)
+        self.assertEqual(detail, "HTTPError")
+
+
+class ImportFakeTokenNoWriteTest(unittest.TestCase):
+    """F1 端到端：真实 default_probe + 服务端 401 → 422 语义（ok=False）且不落盘。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.paths = ap.PoolPaths(
+            modelscope_state_file=str(base / "ms-state.json"),
+            modelscope_budget_file=str(base / "ms-budget.json"),
+            modelscope_sites_file=str(base / "ms-accounts.json"),
+            kaggle_accounts_file=str(base / "kg-accounts.json"),
+            kaggle_budget_file=str(base / "kg-budget.json"),
+            survival_state_file=str(base / "colab-lease.json"),
+            sentinel_marker_file=str(base / "marker.json"),
+            survival_log_file=str(base / "survival.jsonl"),
+            token_dir=str(base / "tokens"),
+        )
+        self.base = base
+        self._orig = ap.urllib.request.urlopen
+
+    def tearDown(self):
+        ap.urllib.request.urlopen = self._orig
+        self.tmp.cleanup()
+
+    def test_modelscope_fake_token_no_token_file_no_account_row(self):
+        def handler(req):
+            raise __import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+                req.full_url, 401, "Unauthorized", None, None)
+
+        ap.urllib.request.urlopen = lambda req, timeout=None: handler(req)
+        results = ap.import_accounts(
+            "modelscope",
+            [{"slug": "msfake", "site": "cn", "token": "faketokenFAKE1234567890abcdef"}],
+            self.paths,
+        )
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0]["ok"])
+        self.assertEqual(results[0]["error_code"], "probe_failed")
+        self.assertNotIn("faketoken", json.dumps(results))
+        token_dir = self.base / "tokens"
+        self.assertFalse(token_dir.exists() and list(token_dir.glob("*")))
+        self.assertFalse((self.base / "ms-accounts.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
