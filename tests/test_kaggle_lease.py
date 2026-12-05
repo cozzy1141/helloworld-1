@@ -40,6 +40,14 @@ class FakeApi:
         self.statuses: dict[str, str] = {}
         self.push_error: Exception | None = None
         self.status_error: Exception | None = None
+        self.diagnostics: dict[str, bytes] = {
+            "logs.txt": b"startup failed token " + (b"A" * 40),
+            "output/error.txt": b"traceback\n",
+        }
+        self.diagnostics_error: Exception | None = None
+        self.diagnostics_calls: list[str] = []
+        self.events: list[str] = []
+        self.delete_error: Exception | None = None
 
     def push(self, spec: kl.KernelSpec, env: dict[str, str]) -> None:
         if self.push_error is not None:
@@ -53,7 +61,17 @@ class FakeApi:
         return self.statuses.get(ref, "unknown")
 
     def delete(self, ref: str, env: dict[str, str]) -> None:
+        self.events.append("delete")
+        if self.delete_error is not None:
+            raise self.delete_error
         self.deleted.append(ref)
+
+    def fetch_kernel_diagnostics(self, ref: str, env: dict[str, str]) -> dict[str, bytes]:
+        self.events.append("diagnostics")
+        self.diagnostics_calls.append(ref)
+        if self.diagnostics_error is not None:
+            raise self.diagnostics_error
+        return dict(self.diagnostics)
 
     def list_kernels(self, owner: str, env: dict[str, str]) -> str:
         return "ref,status\n"
@@ -482,6 +500,66 @@ def test_kernel_complete_is_dead_too(tmp_path):
     dead = ctrl.store.get(rec["id"])
     assert dead["status"] == kl.LEASE_LOST
     assert dead["lost_reason"] == "kernel_complete"
+
+
+def test_kernel_error_captures_redacted_diagnostics_before_delete(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.cfg.state_dir = str(tmp_path / "diag-state")
+    rec = active_lease(ctrl)
+    api.statuses[rec["ref"]] = "error"
+
+    ctrl.reconcile(now=T0 + 60)
+
+    dead = ctrl.store.get(rec["id"])
+    assert api.diagnostics_calls == [rec["ref"]]
+    assert api.events == ["diagnostics", "delete"]
+    assert api.deleted == [rec["ref"]]
+    path = Path(dead["kernel_error_log"])
+    assert path.is_file()
+    text = path.read_text()
+    assert "logs.txt" in text and "output/error.txt" in text
+    assert "lost_reason=kernel_error" in text
+    assert "A" * 40 not in text
+    assert "<redacted-token>" in text
+    assert dead["last_error"].startswith("kernel_error_diagnostics_saved:")
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_kernel_error_capture_failure_is_recorded_and_does_not_block_delete(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path)
+    ctrl.cfg.state_dir = str(tmp_path / "diag-state")
+    rec = active_lease(ctrl)
+    api.statuses[rec["ref"]] = "error"
+    api.diagnostics_error = RuntimeError("output unavailable")
+
+    ctrl.reconcile(now=T0 + 60)
+
+    dead = ctrl.store.get(rec["id"])
+    assert api.diagnostics_calls == [rec["ref"]]
+    assert api.events == ["diagnostics", "delete"]
+    assert api.deleted == [rec["ref"]]
+    assert dead["last_error"] == "kernel_error_diagnostics_failed:RuntimeError"
+    assert "kernel_error_diagnostics_failed" in ctrl.snapshot()["last_error"]
+
+
+def test_cli_diagnostics_uses_logs_and_output_commands(tmp_path, monkeypatch):
+    api = kl.CliKaggleApi()
+    commands = []
+
+    def run(args, env, timeout=None):
+        commands.append((args, timeout))
+        if args[1] == "logs":
+            return "kernel log\n"
+        output_dir = Path(args[args.index("-p") + 1])
+        (output_dir / "result.txt").write_text("output\n")
+        return ""
+
+    monkeypatch.setattr(api, "_run", run)
+    files = api.fetch_kernel_diagnostics("owner/kernel", {})
+    assert files == {"logs.txt": b"kernel log\n", "output/result.txt": b"output\n"}
+    assert commands[0] == (["kernels", "logs", "owner/kernel"], 120)
+    assert commands[1][0][:3] == ["kernels", "output", "owner/kernel"]
+    assert commands[1][1] == 300
 
 
 def test_register_timeout_marks_dead(tmp_path):
