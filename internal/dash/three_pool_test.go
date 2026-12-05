@@ -213,3 +213,127 @@ func TestCachedThreePoolConcurrentReads(t *testing.T) {
 		t.Fatalf("concurrent caller mutation leaked: %q", got)
 	}
 }
+
+func TestLoadSentinelMarkerDualFormat(t *testing.T) {
+	dir := t.TempDir()
+	cur := filepath.Join(dir, "current.json")
+	leg := filepath.Join(dir, "legacy.json")
+	bad := filepath.Join(dir, "bad.json")
+	os.WriteFile(cur, []byte(`{"leases":{"k1":{"provider":"kaggle","slot":2,"mode":"busy","since":100}}}`), 0o600)
+	os.WriteFile(leg, []byte(`{"lease_id":"k2","provider":"kaggle","mode":"idle","started":50}`), 0o600)
+	os.WriteFile(bad, []byte(`{not json`), 0o600)
+	m := loadSentinelMarker(cur)
+	if m.Source != SentinelCurrent || m.Leases["k1"].Mode != "busy" || m.Leases["k1"].Slot != 2 {
+		t.Fatalf("current format parse: %+v", m)
+	}
+	m = loadSentinelMarker(leg)
+	if m.Source != SentinelLegacy || m.Leases["k2"].Mode != "idle" || m.Leases["k2"].Since != 50 {
+		t.Fatalf("legacy format parse: %+v", m)
+	}
+	if m := loadSentinelMarker(bad); m.Source != SentinelInvalid {
+		t.Fatalf("corrupt marker should degrade to invalid, got %q", m.Source)
+	}
+	if m := loadSentinelMarker(filepath.Join(dir, "nope.json")); m.Source != SentinelMissing {
+		t.Fatalf("missing marker should be missing, got %q", m.Source)
+	}
+}
+
+func TestHumanDuration(t *testing.T) {
+	for sec, want := range map[int64]string{
+		0: "0秒", 45: "45秒", 60: "1分钟", 300: "5分钟", 3725: "1小时2分",
+		86400: "1天", 90000: "1天1小时",
+	} {
+		if got := humanDuration(sec); got != want {
+			t.Fatalf("humanDuration(%d) = %q, want %q", sec, got, want)
+		}
+	}
+}
+
+func TestLoadKaggleBudget(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "budget.json")
+	os.WriteFile(p, []byte(`{"version":1,"day":"2026-12-05","accounts":{"acct-a":3}}`), 0o600)
+	b := loadKaggleBudget(p)
+	if b.State != "observed" || b.Day != "2026-12-05" || len(b.Accounts) != 1 {
+		t.Fatalf("budget parse: %+v", b)
+	}
+	a := b.Accounts[0]
+	if a.Used != 3 || a.Cap != defaultKaggleBudgetCap || a.Remaining != defaultKaggleBudgetCap-3 {
+		t.Fatalf("budget account: %+v", a)
+	}
+	if got := loadKaggleBudget(filepath.Join(dir, "nope.json")); got.State != SentinelMissing {
+		t.Fatalf("missing budget state = %q", got.State)
+	}
+	os.WriteFile(p, []byte(`{`), 0o600)
+	if got := loadKaggleBudget(p); got.State != SentinelInvalid {
+		t.Fatalf("corrupt budget state = %q", got.State)
+	}
+}
+
+func TestCollectThreePoolSentinelBadgeAndFloorExcludesSentinel(t *testing.T) {
+	dir := t.TempDir()
+	policy := filepath.Join(dir, "sched.json")
+	lease := filepath.Join(dir, "colab.json")
+	marker := filepath.Join(dir, "sentinel.json")
+	os.WriteFile(policy, []byte(`{"floor":{"include_leased_pools":true}}`), 0o600)
+	os.WriteFile(lease, []byte(`{"updated":1700000000,"leases":[
+		{"backend":"colab-a","account":"a","kind":"colab","id":"L1","status":"active","expires_at":4102444800},
+		{"backend":"colab-b","account":"b","kind":"colab","id":"L2","status":"active","expires_at":4102444800}
+	]}`), 0o600)
+	os.WriteFile(marker, []byte(`{"leases":{"L2":{"provider":"colab","slot":2,"mode":"busy","since":1}}}`), 0o600)
+	t.Setenv("COLAB_LAB_SENTINEL_STATE", marker)
+	t.Setenv("BRIDGE_KAGGLE_BUDGET", filepath.Join(dir, "no-budget.json"))
+	state := collectThreePool(Config{ColabLeasePath: lease}, policy, nil)
+	if state.Sentinel.Source != SentinelCurrent {
+		t.Fatalf("sentinel source = %q", state.Sentinel.Source)
+	}
+	var l1, l2 *LeaseDetail
+	for i := range state.Leases {
+		if state.Leases[i].Backend == "colab-a" {
+			l1 = &state.Leases[i]
+		}
+		if state.Leases[i].Backend == "colab-b" {
+			l2 = &state.Leases[i]
+		}
+	}
+	if l1 == nil || l2 == nil {
+		t.Fatalf("leases missing: %+v", state.Leases)
+	}
+	if l1.Sentinel || l2.Sentinel != true || l2.SentinelMode == "" {
+		t.Fatalf("sentinel badge wrong: l1=%+v l2=%+v", l1, l2)
+	}
+	var colab *FloorContrib
+	for i := range state.Gate.Contribs {
+		if state.Gate.Contribs[i].Source == "colab" {
+			colab = &state.Gate.Contribs[i]
+		}
+	}
+	if colab == nil || colab.Serviceable != 2 || colab.SentinelCount != 1 || colab.Counted != 1 {
+		t.Fatalf("floor contrib should exclude sentinel: %+v", colab)
+	}
+	if !state.Gate.Configured || !state.Gate.IncludeLeasedPools {
+		t.Fatalf("gate configured/include wrong: %+v", state.Gate)
+	}
+}
+
+func TestRegisterTripleAndQueueLatencyHuman(t *testing.T) {
+	tr := registerTripleFrom("active", false, leaseExtra{ProbeFailures: 0, LastError: ""})
+	if !tr.Active || !tr.Healthy || !tr.ClaimConsumed {
+		t.Fatalf("active lease triple: %+v", tr)
+	}
+	tr = registerTripleFrom("starting", false, leaseExtra{ProbeFailures: 2, LastError: "boom"})
+	if tr.Active || tr.Healthy || tr.ClaimConsumed {
+		t.Fatalf("starting lease triple: %+v", tr)
+	}
+	if got := humanDuration(3725); got != "1小时2分" {
+		t.Fatalf("queue latency human = %q", got)
+	}
+}
+
+func TestThreePoolPageContainsSentinelAndFloorSeg(t *testing.T) {
+	for _, want := range []string{"哨兵", "floor 段", "未配置（默认关）", "哨兵不计", "threePoolFloor"} {
+		if !strings.Contains(Page, want) {
+			t.Fatalf("Page missing %q", want)
+		}
+	}
+}
