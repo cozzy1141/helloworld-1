@@ -127,3 +127,125 @@ func pinMemCandidatesD(t *testing.T, names ...string) []Candidate {
 	}
 	return out
 }
+
+// —— D3：PIN 与 MEM 同时非零的正式组合用例 ——
+
+// S1 strict 命中 + MEM 放行（est=200，used 5000 → 投影 5200 ≤ 6800）：
+// 只准入 pin 目标，投影字段落库，预留按 est 记账。
+func TestPinMemStrictHitAndMemAdmit(t *testing.T) {
+	m := pinMemManager(t)
+	now := time.Now()
+	cands := []Candidate{pinMemCandidate("colab-a", 3000), pinMemCandidate("colab-d", 3000)}
+	adm, inflight := m.ColabAdmissionForPoolClaimPinMem(cands, now, true, pinToD(1), PinModeStrict, 0, 200)
+	if !adm.Admitted || inflight != "colab-d" {
+		t.Fatalf("strict 命中且投影放行应准入 colab-d 并记账: %+v inflight=%q", adm, inflight)
+	}
+	if adm.MemProjectedMB != 5200 || adm.MemEstMB != 200 || adm.MemLimitMB != 6800 {
+		t.Fatalf("投影结构化字段错: %+v", adm)
+	}
+	if !strings.Contains(adm.Reason, "strict pin") {
+		t.Fatalf("准入文案应带 strict pin 记录: %s", adm.Reason)
+	}
+	if got := m.Colab.InflightReservedMB(now)["colab-d"]; got != 200 {
+		t.Fatalf("预留 est 应记 200MB，实际 %d", got)
+	}
+}
+
+// S2 strict 命中 + MEM 拒绝（est=900，used 6000 → 投影 6900 > 6800）：
+// 整池拒绝、不记账、码为 resource_pressure_mem，文案同时带 pin 与投影原因。
+func TestPinMemStrictHitAndMemReject(t *testing.T) {
+	m := pinMemManager(t)
+	now := time.Now()
+	cands := []Candidate{pinMemCandidate("colab-a", 2000), pinMemCandidate("colab-d", 2000)}
+	adm, inflight := m.ColabAdmissionForPoolClaimPinMem(cands, now, true, pinToD(1), PinModeStrict, 0, 900)
+	if adm.Admitted || inflight != "" {
+		t.Fatalf("投影超限应拒绝且不记账: %+v inflight=%q", adm, inflight)
+	}
+	if adm.Code != WaitReasonResourcePressureMem {
+		t.Fatalf("码应为 %s: %q %s", WaitReasonResourcePressureMem, adm.Code, adm.Reason)
+	}
+	if !strings.Contains(adm.Reason, "strict pin") || !strings.Contains(adm.Reason, "memory projected 6900MB") {
+		t.Fatalf("拒绝文案应同时带 pin 与投影原因: %s", adm.Reason)
+	}
+	if got := m.Colab.InflightReservedMB(now)["colab-d"]; got != 0 {
+		t.Fatalf("拒绝不应记账，实际预留 %dMB", got)
+	}
+}
+
+// S3 strict 代次不符 + MEM 压力：代次码优先且不回退（PIN 面硬失败不因 MEM 放宽）。
+func TestPinMemStrictGenerationMismatchWithMemPressure(t *testing.T) {
+	m := pinMemManager(t)
+	now := time.Now()
+	cands := []Candidate{pinMemCandidate("colab-d", 2000)} // 投影 6900 > 6800
+	adm, inflight := m.ColabAdmissionForPoolClaimPinMem(cands, now, true, pinToD(99), PinModeStrict, 0, 900)
+	if adm.Admitted || inflight != "" {
+		t.Fatalf("代次不符应拒绝: %+v", adm)
+	}
+	if adm.Code != WaitReasonPinGeneration {
+		t.Fatalf("码应为 %s，实际 %q: %s", WaitReasonPinGeneration, adm.Code, adm.Reason)
+	}
+	if !strings.Contains(adm.Reason, "generation") {
+		t.Fatalf("文案应带代次原因: %s", adm.Reason)
+	}
+}
+
+// S4 prefer 命中 + MEM 放行：候选全留，pin 目标靠亲和奖励胜出（亲和 5.0）。
+func TestPinMemPreferHitAndMemAdmit(t *testing.T) {
+	m := pinMemManager(t)
+	now := time.Now()
+	cands := []Candidate{pinMemCandidate("colab-a", 3000), pinMemCandidate("colab-d", 3000)}
+	res := m.poolDecidePinMem(cands, nil, nil, 200, now, true, pinToD(1), PinModePrefer, 5.0)
+	if len(res.admitted) != 2 {
+		t.Fatalf("prefer 模式应两台都保留: %+v", res.admitted)
+	}
+	if res.admitted[0].cand.Name != "colab-d" {
+		t.Fatalf("亲和奖励应让 pin 目标排第一: %v", res.admitted[0].cand.Name)
+	}
+	if res.admitted[0].cand.PinAffinity != 5.0 {
+		t.Fatalf("pin 目标应带上亲和奖励: %+v", res.admitted[0].cand)
+	}
+	for _, a := range res.admitted {
+		if a.adm.MemProjectedMB != 5200 {
+			t.Fatalf("两台投影都应是 5200: %+v", a.adm)
+		}
+	}
+}
+
+// S5 pin 不命中（prefer 代次失效降级）+ MEM 拒绝：pin 面只留 pinNote，
+// 主因仍是 MEM 投影压力码，不被 pin 记录遮蔽。
+func TestPinMemPreferMissAndMemReject(t *testing.T) {
+	m := pinMemManager(t)
+	now := time.Now()
+	cands := []Candidate{pinMemCandidate("colab-a", 2000)} // 既非 pin 目标又投影超限
+	res := m.poolDecidePinMem(cands, nil, nil, 900, now, true, pinToD(99), PinModePrefer, 5.0)
+	if len(res.admitted) != 0 {
+		t.Fatalf("投影超限应全拒: %+v", res.admitted)
+	}
+	if res.rejectCode != WaitReasonResourcePressureMem {
+		t.Fatalf("码应为 %s，实际 %q", WaitReasonResourcePressureMem, res.rejectCode)
+	}
+	if !strings.Contains(res.pinNote, "失效") || !strings.Contains(res.pinNote, "降级") {
+		t.Fatalf("prefer 代次失效应记降级 pinNote: %q", res.pinNote)
+	}
+}
+
+// S6 strict 命中 + 仅靠预留把投影顶过限（est=200、reserved=1500 → 6700 放行；
+// reserved=1700 → 6900 拒绝）：PIN 命中面下 reservedMB 边界与 MEM 门同口径。
+func TestPinMemStrictReservedMBBoundary(t *testing.T) {
+	m := pinMemManager(t)
+	now := time.Now()
+	cands := []Candidate{pinMemCandidate("colab-d", 3000)} // used 5000
+	okRes := map[string]int64{"colab-d": 1500}
+	res := m.poolDecidePinMem(cands, nil, okRes, 200, now, true, pinToD(1), PinModeStrict, 0)
+	if len(res.admitted) != 1 || res.admitted[0].adm.MemProjectedMB != 6700 {
+		t.Fatalf("6700 ≤ 6800 应放行: %+v", res.admitted)
+	}
+	if res.admitted[0].adm.MemReservedMB != 1500 {
+		t.Fatalf("预留字段应为 1500: %+v", res.admitted[0].adm)
+	}
+	badRes := map[string]int64{"colab-d": 1700}
+	res = m.poolDecidePinMem(cands, nil, badRes, 200, now, true, pinToD(1), PinModeStrict, 0)
+	if len(res.admitted) != 0 || res.rejectCode != WaitReasonResourcePressureMem {
+		t.Fatalf("6900 > 6800 应被 MEM 门拒绝: %+v code=%q", res.admitted, res.rejectCode)
+	}
+}
