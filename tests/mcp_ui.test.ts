@@ -109,6 +109,14 @@ test("server config: add / edit / delete with confirmation, localStorage persist
     /仅支持 https/,
   );
   assert.throws(
+    () => registry.addConfig({ name: " ", url: "https://mcp.example.test/mcp" }),
+    /请填写服务器名称/,
+  );
+  assert.throws(
+    () => registry.addConfig({ name: "Bad", url: "https://user:secret@mcp.example.test/mcp" }),
+    /不得内嵌凭据/,
+  );
+  assert.throws(
     () => registry.addConfig({ name: "Bad", url: "https://mcp.example.test/mcp", authHeader: { name: "Authorization: Bearer", value: "test-token" } }),
     /鉴权头名称/,
   );
