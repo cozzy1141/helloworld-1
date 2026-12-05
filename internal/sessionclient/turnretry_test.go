@@ -1326,3 +1326,315 @@ func TestTurnRetrierResumeRequiresPrompt(t *testing.T) {
 	}
 	h.noInject(t, 50*time.Millisecond)
 }
+
+const emptyPromptResponse = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"empty\"}}\n"
+
+func TestTurnRetrierEmptyRetriesOnlyWithoutOutput(t *testing.T) {
+	for _, tc := range []struct{ name, output string }{
+		{"empty", ""},
+		{"text", string(chunkTextLine("working"))},
+		{"tool", `{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRetryHarness(t, 3)
+			h.tr.ObserveClientLine([]byte(promptReq))
+			if tc.output != "" {
+				h.tr.ObserveServerLine([]byte(tc.output))
+			}
+			got := h.tr.ObserveServerLine([]byte(emptyPromptResponse))
+			if tc.output == "" {
+				if got != nil || !h.hasLog("delay=") {
+					t.Fatalf("expected backoff and held response, got %s", got)
+				}
+				h.waitInject(t)
+			} else if string(got) != emptyPromptResponse || h.tr.Attempts() != 0 {
+				t.Fatalf("turn with output should pass through, got %s", got)
+			}
+		})
+	}
+}
+
+// TestTurnRetrierEmptyBoundedAtThreeThenVisibleError（扩容 A，12-05 证据）：
+// 退避期连续 empty。empty 重试有界 ≤3 次；三次重试都回来 empty 时不得
+// 静默放行（end_turn/empty），必须显形一条可见错误文本。
+func TestTurnRetrierEmptyBoundedAtThreeThenVisibleError(t *testing.T) {
+	h := newRetryHarness(t, 5) // cfg 5 → empty 上限被 EmptyRetryLimit=3 夹住
+	h.tr.cfg.EmptyBackoffFloor = 20 * time.Millisecond
+	h.tr.ObserveClientLine([]byte(promptReq))
+	response := []byte(emptyPromptResponse)
+	for attempt := 1; attempt <= EmptyRetryLimit; attempt++ {
+		h.tr.ObserveServerLine(chunkTextLine(piRetryingMarker))
+		if got := h.tr.ObserveServerLine(response); got != nil {
+			t.Fatalf("attempt %d 应扣住响应排期重试，却提前放行：%s", attempt, got)
+		}
+		if !h.hasLog("pi-backoff-floor") {
+			t.Fatalf("退避期 empty 应记 pi-backoff-floor，现有日志：%v", h.logs)
+		}
+		req, ok := parseClientRequest([]byte(h.waitInject(t)))
+		if !ok {
+			t.Fatal("invalid retry prompt")
+		}
+		response = rewriteResponseID([]byte(emptyPromptResponse), "7", req.id)
+	}
+	if h.tr.Attempts() != EmptyRetryLimit {
+		t.Fatalf("empty 重试应被夹到 %d 次，got %d", EmptyRetryLimit, h.tr.Attempts())
+	}
+	// 第 %d 次重试也回来 empty：预算耗尽，必须显形。
+	h.tr.ObserveServerLine(chunkTextLine(piRetryingMarker))
+	got := h.tr.ObserveServerLine(response)
+	notice, rest, ok := strings.Cut(string(got), "\n")
+	text, parsed := parseAgentMessageChunk([]byte(notice))
+	if !ok || !parsed || !strings.Contains(text, "empty_turn_exhausted") {
+		t.Fatalf("预算耗尽应先发可见错误文本，got %q", got)
+	}
+	if resp, ok := parseServerResponse([]byte(rest)); !ok || resp.id != "7" || resp.stopReason != "empty" {
+		t.Fatalf("可见错误后应把原响应（id 改回 7）放行，got %q", rest)
+	}
+	if !h.hasLog("TURN-RETRY-VISIBLE-ERROR code=empty_turn_exhausted") {
+		t.Fatalf("应记可见错误日志，现有日志：%v", h.logs)
+	}
+	h.noInject(t, 100*time.Millisecond)
+}
+
+// piRetryingMarker 是 pi-acp 适配器在 Pi auto_retry 退避期间发的那行提示。
+const piRetryingMarker = "Retrying (attempt 1/3, waiting 30s)..."
+
+// TestTurnRetrierEmptyWaitsPastPiBackoffThenRetrySucceeds（扩容 A，12-05 证据）：
+// 退避期 empty → continue 注入要等过 Pi 的 30s 退避档（≥EmptyBackoffFloor），
+// 等完之后的重试 turn 正常结束。
+func TestTurnRetrierEmptyWaitsPastPiBackoffThenRetrySucceeds(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	floor := 80 * time.Millisecond
+	h.tr.cfg.EmptyBackoffFloor = floor
+	h.tr.ObserveClientLine([]byte(promptReq))
+	// 本回合转录里有 Pi 自己的重试标记：它还在退避里。
+	h.tr.ObserveServerLine(chunkTextLine(piRetryingMarker))
+	start := time.Now()
+	if got := h.tr.ObserveServerLine([]byte(emptyPromptResponse)); got != nil {
+		t.Fatalf("退避期 empty 应扣住响应排期重试，got %s", got)
+	}
+	if !h.hasLog("pi-backoff-floor") {
+		t.Fatalf("应把等待抬到 pi-backoff-floor，现有日志：%v", h.logs)
+	}
+	select {
+	case line := <-h.ch:
+		t.Fatalf("退避未满就注入了：%s", line)
+	case <-time.After(floor / 2):
+	}
+	injected := h.waitInject(t)
+	if elapsed := time.Since(start); elapsed < floor {
+		t.Fatalf("continue 注入前应等满 ≥%s，实际 %s", floor, elapsed)
+	}
+	req, ok := parseClientRequest([]byte(injected))
+	if !ok {
+		t.Fatal("invalid retry prompt")
+	}
+	// 重试 turn 正常完成：视为这次重试救了 turn，id 改回原 prompt。
+	endTurn := rewriteResponseID([]byte("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"), "7", req.id)
+	resp, ok := parseServerResponse(h.tr.ObserveServerLine(endTurn))
+	if !ok || resp.id != "7" || resp.stopReason != "end_turn" {
+		t.Fatalf("重试 turn 应以原 prompt id 正常结束，got %+v", resp)
+	}
+	if !h.hasLog("TURN-RETRY-OUTCOME saved") {
+		t.Fatalf("应记 OUTCOME saved，现有日志：%v", h.logs)
+	}
+}
+
+// TestTurnRetrierEmptyRetryInBackoffDeducesDefaultFloor：默认配置下（无 env
+// 覆盖）退避期 floor 必须是 35s，覆盖 Pi 的 30s 退避档；非退避期不抬。
+func TestTurnRetrierEmptyBackoffFloorDefault(t *testing.T) {
+	cfg := DefaultTurnRetryConfig()
+	if cfg.emptyBackoffFloor() != 35*time.Second {
+		t.Fatalf("默认 empty 退避下限应为 35s，got %s", cfg.emptyBackoffFloor())
+	}
+	if EmptyRetryLimit != 3 {
+		t.Fatalf("empty 重试上限应为 3，got %d", EmptyRetryLimit)
+	}
+	if d, rule := applyEmptyBackoffFloor(cfg, 5*time.Second, "empty-turn", true); d != 35*time.Second || !strings.Contains(rule, "pi-backoff-floor") {
+		t.Fatalf("退避期 5s 应抬到 35s，got %s rule=%s", d, rule)
+	}
+	if d, rule := applyEmptyBackoffFloor(cfg, 96*time.Second, "empty-turn", true); d != 96*time.Second || rule != "empty-turn" {
+		t.Fatalf("已超过下限时不改写，got %s rule=%s", d, rule)
+	}
+	if d, rule := applyEmptyBackoffFloor(cfg, 5*time.Second, "empty-turn", false); d != 5*time.Second || rule != "empty-turn" {
+		t.Fatalf("非退避期不抬，got %s rule=%s", d, rule)
+	}
+	if got := TurnRetryConfigFromEnv(func(k string) (string, bool) {
+		return map[string]string{"BRIDGE_TURN_RETRY_EMPTY_FLOOR": "40s"}[k], true
+	}); got.EmptyBackoffFloor != 40*time.Second {
+		t.Fatalf("env 覆盖应生效，got %s", got.EmptyBackoffFloor)
+	}
+}
+
+func TestTurnRetrierEmptyHighContextUsageVeto(t *testing.T) {
+	for _, used := range []int{90, 91} {
+		t.Run(fmt.Sprint(used), func(t *testing.T) {
+			h := newRetryHarness(t, 3)
+			h.tr.ObserveServerLine(fmt.Appendf(nil, `{"method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"usage_update","used":%d,"size":100}}}`, used))
+			h.tr.ObserveClientLine([]byte(promptReq))
+			h.tr.ObserveServerLine(fmt.Appendf(nil, `{"method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"usage_update","used":%d,"size":100}}}`, used))
+			got := h.tr.ObserveServerLine([]byte(emptyPromptResponse))
+			if used == 90 {
+				if got != nil || h.tr.Attempts() != 1 {
+					t.Fatalf("90%% should allow the retry, got %s", got)
+				}
+				return
+			}
+			notice, response, _ := strings.Cut(string(got), "\n")
+			text, ok := parseAgentMessageChunk([]byte(notice))
+			if !ok || !strings.Contains(text, "压缩上下文或新建会话") || !strings.Contains(notice, `"sessionId":"sess-1"`) || response != emptyPromptResponse || h.tr.Attempts() != 0 {
+				t.Fatalf("expected visible context veto before prompt response, got %s", got)
+			}
+			// 扩容 A：>90% 上下文不重试，且不得注入。
+			h.noInject(t, 100*time.Millisecond)
+		})
+	}
+}
+
+// ---- 扩容 B（12-04 证据）：freeblock / billing 类失败显形 ----
+
+// TestTurnRetrierFreeblockNoticeSurfacesVisibleFatal：上游 HTTP 200 freeblock
+// 通知（model=notice / id 前缀 chatcmpl-freeblock / 正文「当前客户端不支持」）
+// 必须显形为可见 fatal，并以停止重试循环收尾，不得静默放行 end_turn。
+func TestTurnRetrierFreeblockNoticeSurfacesVisibleFatal(t *testing.T) {
+	cases := []struct {
+		name string
+		line []byte
+	}{
+		{"正文 当前客户端不支持", chunkTextLine("当前客户端不支持该模型，请升级客户端后再试。")},
+		{"id 前缀 chatcmpl-freeblock", []byte("{\"id\":\"chatcmpl-freeblock-7f31\",\"model\":\"notice\",\"choices\":[{\"message\":{\"content\":\"freeblock\"}}]}\n")},
+		{"model=notice", []byte("{\"model\":\"notice\",\"content\":\"当前会话已被网关限流\"}\n")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRetryHarness(t, 3)
+			h.tr.ObserveClientLine([]byte(promptReq))
+			got := h.tr.ObserveServerLine(tc.line)
+			first, rest, _ := strings.Cut(string(got), "\n")
+			text, ok := parseAgentMessageChunk([]byte(first))
+			if !ok || !strings.Contains(text, "provider_freeblock") {
+				t.Fatalf("freeblock 通知应先显形为可见错误文本，got %q", got)
+			}
+			if !strings.Contains(rest, strings.TrimSpace(string(tc.line))) {
+				t.Fatalf("显形后原行仍应放行，got %q", rest)
+			}
+			// 停止重试循环：end_turn 不得再补一条判断/扣住响应。
+			endTurn := "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+			if g := h.tr.ObserveServerLine([]byte(endTurn)); string(g) != endTurn {
+				t.Fatalf("end_turn 应原样放行，got %q", g)
+			}
+			h.noInject(t, 100*time.Millisecond)
+			if h.hasLog("TURN-RETRY-SCHEDULED") {
+				t.Fatalf("freeblock 不得进入重试循环，现有日志：%v", h.logs)
+			}
+			if !h.hasLog("TURN-RETRY-VISIBLE-ERROR code=provider_freeblock") {
+				t.Fatalf("应记可见 fatal 日志，现有日志：%v", h.logs)
+			}
+		})
+	}
+}
+
+// TestTurnRetrierBillingSurfacesVisibleFatal：billing 类 402/403/401 必须显形，
+// 且不进入重试循环（响应照常放行，绝不静默）。
+func TestTurnRetrierBillingSurfacesVisibleFatal(t *testing.T) {
+	for _, tc := range []struct{ name, errText string }{
+		{"402 计费", "API Error: 402 Payment Required"},
+		{"403 权限", "API Error: 403 Forbidden"},
+		{"401 凭据", "API Error: 401 Unauthorized"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRetryHarness(t, 3)
+			h.tr.ObserveClientLine([]byte(promptReq))
+			got := h.tr.ObserveServerLine(chunkTextLine(tc.errText))
+			first, rest, _ := strings.Cut(string(got), "\n")
+			text, ok := parseAgentMessageChunk([]byte(first))
+			if !ok || !strings.Contains(text, "provider_billing_blocked") {
+				t.Fatalf("billing 失败应先显形为可见错误文本，got %q", got)
+			}
+			if !strings.Contains(rest, strings.TrimSpace(tc.errText)) {
+				t.Fatalf("显形后原 chunk 仍应放行，got %q", rest)
+			}
+			if g := h.tr.ObserveServerLine([]byte(rejected7)); string(g) != rejected7 {
+				t.Fatalf("可见 fatal 后 rejected 应原样放行，got %q", g)
+			}
+			h.noInject(t, 100*time.Millisecond)
+			if h.hasLog("TURN-RETRY-SCHEDULED") {
+				t.Fatalf("billing 失败不得进入重试循环，现有日志：%v", h.logs)
+			}
+			if !h.hasLog("TURN-RETRY-VISIBLE-ERROR code=provider_billing_blocked") {
+				t.Fatalf("应记可见 fatal 日志，现有日志：%v", h.logs)
+			}
+		})
+	}
+}
+
+// TestTurnRetrierBillingVisibleEvenWhenHolding：已扣着待重试响应时识别到
+// billing fatal，要作废排期、把扣住的响应放行（不能让 codeg 等不到响应）。
+func TestTurnRetrierBillingVisibleReleasesHeldResponse(t *testing.T) {
+	h := newRetryHarness(t, 3)
+	h.tr.ObserveClientLine([]byte(promptReq))
+	// 先来一次可重试的 504 排期（响应被扣住）。
+	if got := h.tr.ObserveServerLine([]byte(chunk504)); got == nil {
+		t.Fatal("504 chunk 应原样放行")
+	}
+	if got := h.tr.ObserveServerLine([]byte(rejected7)); got != nil {
+		t.Fatalf("504 rejected 应被扣住排期，got %q", got)
+	}
+	// 排期期间识别到 billing fatal：显形 + 放行扣住的响应。
+	got := h.tr.ObserveServerLine(chunkTextLine("API Error: 402 Payment Required"))
+	notice, rest, _ := strings.Cut(string(got), "\n")
+	text, ok := parseAgentMessageChunk([]byte(notice))
+	if !ok || !strings.Contains(text, "provider_billing_blocked") {
+		t.Fatalf("应先显形，got %q", got)
+	}
+	if !strings.Contains(rest, `"id":7`) || !strings.Contains(rest, `"rejected"`) {
+		t.Fatalf("扣住的响应应被放行，got %q", rest)
+	}
+	h.noInject(t, 150*time.Millisecond)
+}
+
+// TestClassifyProviderFatal：分类器的正/负样本（避免正常文本误判）。
+func TestClassifyProviderFatal(t *testing.T) {
+	cases := []struct {
+		text string
+		want string
+	}{
+		{"当前客户端不支持该模型，请升级客户端后再试。", ProviderFatalFreeblock},
+		{`{"id":"chatcmpl-freeblock-9","model":"notice"}`, ProviderFatalFreeblock},
+		{"API Error: 402 Payment Required", ProviderFatalBilling},
+		{"API Error: 403 Forbidden", ProviderFatalBilling},
+		{"API Error: 401 Unauthorized", ProviderFatalBilling},
+		{`{"status":402,"error":{"message":"insufficient_quota"}}`, ProviderFatalBilling},
+		{"Done. Crawl is running in the background.", ""},
+		{"we returned 403 rows from the API", ""},
+		{"API Error: 504 Gateway time-out", ""},
+		{"", ""},
+	}
+	for _, c := range cases {
+		got, ok := ClassifyProviderFatal(c.text)
+		if got != c.want || ok != (c.want != "") {
+			t.Errorf("ClassifyProviderFatal(%q) = (%q,%v), want (%q)", c.text, got, ok, c.want)
+		}
+	}
+}
+
+// TestTurnRetrierFreeblockSurfacedWhenRetryDisabled：turn 重试关闭时也要显形
+// （扩容 B 的显形与重试开关无关）。
+func TestTurnRetrierFreeblockSurfacedWhenRetryDisabled(t *testing.T) {
+	tr := NewTurnRetrier(TurnRetryConfig{Attempts: 0}, nil, nil)
+	tr.ObserveClientLine([]byte(promptReq))
+	got := tr.ObserveServerLine(chunkTextLine("当前客户端不支持该模型，请升级客户端后再试。"))
+	first, rest, _ := strings.Cut(string(got), "\n")
+	text, ok := parseAgentMessageChunk([]byte(first))
+	if !ok || !strings.Contains(text, "provider_freeblock") {
+		t.Fatalf("重试关闭时也应显形，got %q", got)
+	}
+	if !strings.Contains(rest, "当前客户端不支持") {
+		t.Fatalf("显形后原行仍应放行，got %q", rest)
+	}
+	// 同一会话只显形一次。
+	again := tr.ObserveServerLine(chunkTextLine("当前客户端不支持"))
+	if strings.Contains(string(again), "provider_freeblock") {
+		t.Fatalf("同一会话不应重复显形，got %q", again)
+	}
+}

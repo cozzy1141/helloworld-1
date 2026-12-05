@@ -66,20 +66,52 @@ type TurnRetryConfig struct {
 	Attempts  int
 	BaseDelay time.Duration
 	MaxDelay  time.Duration
+	// EmptyBackoffFloor 是 empty 回合落在「Pi 自动重试退避窗口内」时的
+	// 最小等待（扩容 A，12-04/12-05 证据）：Pi 自己还在退避里重试同一个
+	// 上游请求时注入 continue，只会再撞一次同样的 empty。0 表示用
+	// DefaultEmptyBackoffFloor（35s，覆盖 Pi 的 30s 退避档）。
+	EmptyBackoffFloor time.Duration
 }
+
+// DefaultEmptyBackoffFloor 是 empty 回合在 Pi 退避窗口内的默认最小等待：
+// Pi 的内置 auto_retry 退避档位最高 30s，加 5s 余量确保「等过 Pi 这一档」。
+const DefaultEmptyBackoffFloor = 35 * time.Second
+
+// EmptyRetryLimit 是 empty 回合的重试上限（扩容 A：有界 ≤3 次）。
+// 与 cfg.Attempts 取小：显式配更小的预算时以配置为准。
+const EmptyRetryLimit = 3
+
+// migrateContinueBackoffWindow 是「刚发生迁移 continue 注入」的有效窗口：
+// 迁移接管后的头一个 empty 回合，Pi 往往还在原退避里，按退避期处理。
+const migrateContinueBackoffWindow = 5 * time.Minute
 
 // DefaultTurnRetryConfig 是默认预算：初始 120s（对齐 504 响应体的
 // retry_after=120），倍数 2，上限 480s，最多 3 次；确定性抖动下总等待
 // 672–1008 秒（期望 840 秒）。codeg 的 idle timeout 已调到 1800s，
 // 3 次退避 + 4 个 turn 各自的运行时间仍在窗内。
 func DefaultTurnRetryConfig() TurnRetryConfig {
-	return TurnRetryConfig{Attempts: 3, BaseDelay: 120 * time.Second, MaxDelay: 480 * time.Second}
+	return TurnRetryConfig{
+		Attempts:          3,
+		BaseDelay:         120 * time.Second,
+		MaxDelay:          480 * time.Second,
+		EmptyBackoffFloor: DefaultEmptyBackoffFloor,
+	}
+}
+
+// emptyBackoffFloor 返回生效的 empty 退避下限。
+func (c TurnRetryConfig) emptyBackoffFloor() time.Duration {
+	if c.EmptyBackoffFloor > 0 {
+		return c.EmptyBackoffFloor
+	}
+	return DefaultEmptyBackoffFloor
 }
 
 // TurnRetryConfigFromEnv 从 BRIDGE_TURN_RETRY_* 读预算（沿用 BRIDGE_* 风格）。
 // BRIDGE_TURN_RETRY_ATTEMPTS：最大重试次数，默认 3，0 关闭，上限 10。
 // BRIDGE_TURN_RETRY_BASE_DELAY：初始退避，默认 120s（"120s"/"2m" 或纯秒数）。
 // BRIDGE_TURN_RETRY_MAX_DELAY：单次退避上限，默认 480s（格式同上）。
+// BRIDGE_TURN_RETRY_EMPTY_FLOOR：empty 回合在 Pi 退避窗口内的最小等待，
+// 默认 35s（扩容 A）。
 // 非法值退回默认值，不致命。
 func TurnRetryConfigFromEnv(getenv func(string) (string, bool)) TurnRetryConfig {
 	cfg := DefaultTurnRetryConfig()
@@ -100,6 +132,14 @@ func TurnRetryConfigFromEnv(getenv func(string) (string, bool)) TurnRetryConfig 
 		if d, ok := parseRetryDelay(v); ok {
 			cfg.MaxDelay = d
 		}
+	}
+	if v, ok := getenv("BRIDGE_TURN_RETRY_EMPTY_FLOOR"); ok {
+		if d, ok := parseRetryDelay(v); ok {
+			cfg.EmptyBackoffFloor = d
+		}
+	}
+	if cfg.EmptyBackoffFloor <= 0 {
+		cfg.EmptyBackoffFloor = DefaultEmptyBackoffFloor
 	}
 	if cfg.Attempts < 0 {
 		cfg.Attempts = 0
@@ -182,6 +222,58 @@ var (
 	// （D §3.3）。acp-remote 看不到 HTTP 响应头，这是唯一通道。
 	retryAfterRe = regexp.MustCompile(`(?i)retry[-_]after\s*[:=]\s*(\d+)`)
 )
+
+// 扩容 B（12-04 证据）：两类「上游明确不让继续」的失败——freeblock 通知与
+// billing 类 401/402/403。它们以前都会被归成「不可重试」然后静默放行，
+// codeg 只看到 turn 正常结束（end_turn/empty），会话就死了。
+const (
+	// ProviderFatalFreeblock：网关 freeblock 通知（HTTP 200 正常返回）。
+	ProviderFatalFreeblock = "provider_freeblock"
+	// ProviderFatalBilling：计费/凭据/权限类确定性失败（401/402/403）。
+	ProviderFatalBilling = "provider_billing_blocked"
+)
+
+var (
+	// freeblockNoticeRe：freeblock 通知的三路判据（任一命中即认）：
+	//   - id 前缀 chatcmpl-freeblock（HTTP 200 的 chat completions 形状）；
+	//   - model=notice（通知型号，不是真模型）；
+	//   - 正文「当前客户端不支持…」。
+	freeblockNoticeRe = regexp.MustCompile(`(?i)chatcmpl-freeblock|"model"\s*:\s*"notice"|当前客户端不支持`)
+	// billingStatusRe：错误形状下的 401/402/403（计费/凭据/权限类）。只在
+	// 「像错误」的上下文里认：API Error: 前缀、status/status_code=、或状态码
+	// 后紧跟标准原因词，避开正常回复里讨论 HTTP 403 的误判。
+	billingStatusRe = regexp.MustCompile(`(?i)(?:api\s+error\s*:\s*|status(?:_code)?["']?\s*[:=]\s*)(401|402|403)\b|\b(401|402|403)\s+(?:unauthorized|payment\s+required|forbidden)\b`)
+	// billingKeywordRe：不带状态码的计费/配额类确定性失败语义。
+	billingKeywordRe = regexp.MustCompile(`(?i)insufficient[_-]?quota|insufficient[_-]?credits?|payment\s+required|\bbilling\b[^.\n]{0,40}\b(?:required|blocked|disabled|error|failed|issue|exhausted)\b`)
+)
+
+// ClassifyProviderFatal 判断一段文本是否属于「可见 fatal」类上游失败，返回
+// 分类码（空串=不是）。判定只看文本，不改变 turn 级重试判定（重试判定仍然
+// 认 401/402/403 为不可重试）；显形与停止重试循环由调用方做。
+func ClassifyProviderFatal(text string) (string, bool) {
+	if strings.TrimSpace(text) == "" {
+		return "", false
+	}
+	if freeblockNoticeRe.MatchString(text) {
+		return ProviderFatalFreeblock, true
+	}
+	if billingStatusRe.MatchString(text) || billingKeywordRe.MatchString(text) {
+		return ProviderFatalBilling, true
+	}
+	return "", false
+}
+
+// providerFatalNotice 拼发给 codeg 的可见错误文本（agent_message_chunk）。
+func providerFatalNotice(sessionID, code string) []byte {
+	reason := "上游返回确定性失败，重试无意义"
+	switch code {
+	case ProviderFatalFreeblock:
+		reason = "上游网关 freeblock（HTTP 200 通知：model=notice / chatcmpl-freeblock / 当前客户端不支持），本回合无法继续；请更换模型或升级客户端后重发"
+	case ProviderFatalBilling:
+		reason = "上游计费/凭据/权限类失败（401/402/403），自动重试无意义且可能继续扣费；请检查凭据、余额或配额后重发"
+	}
+	return AgentMessageChunk(sessionID, fmt.Sprintf("会话中断 (error_code=%s): %s", code, reason))
+}
 
 // end_turn 文本里才认的明确 504 信号（严格版，见 isEndTurn504Text）：
 //   - "API Error: 504"（Claude 式错误前缀）；
@@ -648,15 +740,27 @@ type TurnRetrier struct {
 	pendingMethod map[string]string // 请求 id 原始 JSON -> method（只记 session/prompt 与 session/new）
 	errText       strings.Builder   // 本 turn 累积的 agent 文本
 	// L4：end_turn 零产出判定的 turn 内状态，每个 turn 开头/注入重试时重置。
-	evidence    strings.Builder // 本 turn 命中的供应商瞬断证据片段（429/502/503/504/overloaded/重试标记）
-	sawToolCall bool            // 本 turn 是否出现过 tool_call（实质产出）
-	sawText     bool            // 本 turn 是否出现过实质 agent 文本（实质产出）
-	attempts    int             // 当前 prompt 已注入的重试次数
-	held        []byte          // 扣住的 rejected 响应（重试排期中）
-	heldID      string          // 扣住的响应的 id（原始 JSON）：注入 id 时放行要改回原 prompt id
-	retryCause  string          // 本次重试的原因
-	timer       *time.Timer
-	gen         int // 代际：每次放弃/新 prompt +1，过期定时器靠它认出自己已失效
+	evidence                 strings.Builder // 本 turn 命中的供应商瞬断证据片段（429/502/503/504/overloaded/重试标记）
+	sawToolCall              bool            // 本 turn 是否出现过 tool_call（实质产出）
+	sawText                  bool            // 本 turn 是否出现过实质 agent 文本（实质产出）
+	sawAgentText             bool
+	usageSession             string
+	contextUsed, contextSize int64
+	attempts                 int    // 当前 prompt 已注入的重试次数
+	held                     []byte // 扣住的 rejected 响应（重试排期中）
+	heldID                   string // 扣住的响应的 id（原始 JSON）：注入 id 时放行要改回原 prompt id
+	retryCause               string // 本次重试的原因
+	timer                    *time.Timer
+	gen                      int // 代际：每次放弃/新 prompt +1，过期定时器靠它认出自己已失效
+	// migrateContinueAt 是最近一次迁移 continue 注入的时间（零值=从未注入）。
+	// 扩容 A：注入后的头一个 empty 回合按「Pi 还在退避」处理，continue 前
+	// 至少等 EmptyBackoffFloor，不要立刻再撞一次 empty。
+	migrateContinueAt time.Time
+	// providerFatal 是本 turn 识别出的「可见 fatal」分类（freeblock / billing，
+	// 扩容 B）。非空时停止重试循环，并把可见错误文本发给 codeg，不得以
+	// end_turn/empty 静默收尾。
+	providerFatal   string
+	fatalNoticeSent bool // 本 turn 已发过可见 fatal 文本（防重）
 	// unknown 是已接受命令中断后的未闭合 tool_call 清单（A §3.6）：
 	// 注入“继续”prompt 时首段即 unknown 通知。由 acp-remote 在首个
 	// prompt 到达时从 ledger 读入；为空时注入文案与原来完全一致。
@@ -792,6 +896,9 @@ func (t *TurnRetrier) ResumeInterruptedTurn(cause, lastPrompt string) bool {
 	t.retryCause = ""
 	t.errText.Reset()
 	t.resetTurnStateLocked()
+	// 扩容 A：记下迁移 continue 刚注入的时刻。注入后的头一个 empty
+	// 回合按「Pi 还在退避」处理，continue 前排到 ≥EmptyBackoffFloor。
+	t.migrateContinueAt = time.Now()
 	id := turnRetryIDPrefix + "migrate"
 	rawID := strconv.Quote(id)
 	t.pendingMethod[rawID] = "session/prompt"
@@ -842,6 +949,102 @@ func (t *TurnRetrier) resetTurnStateLocked() {
 	t.evidence.Reset()
 	t.sawToolCall = false
 	t.sawText = false
+	t.sawAgentText = false
+	t.providerFatal = ""
+	t.fatalNoticeSent = false
+}
+
+// turnInPiAutoRetryBackoffLocked 报告本回合是否落在 Pi 自动重试的退避窗口内
+// （扩容 A，12-05 证据）：
+//   - 本回合转录里出现 Pi 适配器的重试标记（"Retrying (attempt N/M, waiting Ns)"
+//     / "Retry finished, resuming."）：Pi 自己正等退避档重试同一个上游请求；
+//   - 或本回合落在上次迁移 continue 注入后的 migrateContinueBackoffWindow 内：
+//     刚接手的租约上 Pi 往往还在原退避里。
+//
+// 这两种情况下立刻注入 continue 只会再撞一次 empty，必须先等过 Pi 的退避档。
+// 调用方持有 t.mu。
+func (t *TurnRetrier) turnInPiAutoRetryBackoffLocked() bool {
+	if retryMarkerRe.MatchString(t.errText.String()) || retryMarkerRe.MatchString(t.evidence.String()) {
+		return true
+	}
+	if !t.migrateContinueAt.IsZero() && time.Since(t.migrateContinueAt) < migrateContinueBackoffWindow {
+		return true
+	}
+	return false
+}
+
+// applyEmptyBackoffFloor 把 empty 回合在 Pi 退避窗口内的等待抬到
+// cfg.EmptyBackoffFloor（默认 35s，覆盖 Pi 30s 退避档）。不在退避窗口内
+// 时原样返回（普通 empty 仍用确定性退避）。
+func applyEmptyBackoffFloor(cfg TurnRetryConfig, delay time.Duration, rule string, inPiBackoff bool) (time.Duration, string) {
+	if !inPiBackoff {
+		return delay, rule
+	}
+	if floor := cfg.emptyBackoffFloor(); delay < floor {
+		return floor, rule + "+pi-backoff-floor"
+	}
+	return delay, rule
+}
+
+// emptyBudgetExhaustedText 是 empty 回合重试预算用尽后的可见错误文本
+// （扩容 A：连续 empty 不得以 end_turn/empty 静默收尾）。
+func emptyBudgetExhaustedText(attempts int) string {
+	return fmt.Sprintf("会话中断 (error_code=empty_turn_exhausted): 连续 %d 次 empty 回合（Pi 自动重试退避窗口内已按 ≥35s 等待）仍无任何产出，已停止自动重试；请检查上游网关/模型状态后重发。", attempts)
+}
+
+// surfaceProviderFatalDisabled 是 turn 重试关闭（Attempts=0）时的显形路径：
+// 识别到 freeblock/billing 类可见 fatal 时，在行前插一条可见错误文本。
+// 本会话已显形过时返回 nil（防重）。
+func (t *TurnRetrier) surfaceProviderFatalDisabled(line []byte) []byte {
+	text := string(line)
+	if chunk, ok := parseAgentMessageChunk(line); ok {
+		text = chunk
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.fatalNoticeSent {
+		return nil
+	}
+	code, ok := ClassifyProviderFatal(text)
+	if !ok {
+		return nil
+	}
+	t.providerFatal = code
+	t.fatalNoticeSent = true
+	t.logf("TURN-RETRY-VISIBLE-ERROR code=%s session=%s（turn 重试关闭，仍显形）", code, t.sessionID)
+	return append(providerFatalNotice(t.sessionID, code), line...)
+}
+
+// detectProviderFatalLocked 识别这一行是否带「可见 fatal」信号（扩容 B）：
+// freeblock 通知或 billing 类 401/402/403。首次命中时返回要写给 codeg 的
+// 可见错误文本（可能带上已扣住的响应，避免 codeg 等不到响应）并在内部
+// 停掉重试循环；其余情况返回 nil。调用方持有 t.mu。
+func (t *TurnRetrier) detectProviderFatalLocked(raw []byte, text string) []byte {
+	if t.providerFatal != "" {
+		return nil
+	}
+	code, ok := ClassifyProviderFatal(text)
+	if !ok {
+		code, ok = ClassifyProviderFatal(string(raw))
+	}
+	if !ok {
+		return nil
+	}
+	t.providerFatal = code
+	out := providerFatalNotice(t.sessionID, code)
+	if !t.fatalNoticeSent {
+		t.fatalNoticeSent = true
+		t.logf("TURN-RETRY-VISIBLE-ERROR code=%s session=%s attempts=%d（freeblock/billing 显形，停止重试循环）",
+			code, t.sessionID, t.attempts)
+	}
+	// 停止重试循环：停定时器、作废已排期的注入、把扣住的响应放行，
+	// 不把会话拖到「end_turn/empty 静默结束」。
+	t.stopTimerLocked()
+	t.gen++
+	if held := t.takeHeldLocked(); held != nil {
+		return append(out, held...)
+	}
+	return out
 }
 
 // observeTurnStateLocked 按行累计 L4 判定需要的 turn 状态：供应商瞬断
@@ -852,6 +1055,25 @@ func (t *TurnRetrier) resetTurnStateLocked() {
 // L4 判定不会触发（与 TestTurnRetrierToolOutput504NotRetried 一致）。
 // 调用方持有 t.mu。
 func (t *TurnRetrier) observeTurnStateLocked(line []byte) {
+	if bytes.Contains(line, []byte(`"usage_update"`)) {
+		var msg struct {
+			Method string `json:"method"`
+			Params struct {
+				SessionID string `json:"sessionId"`
+				Update    struct {
+					Kind string `json:"sessionUpdate"`
+					Used int64  `json:"used"`
+					Size int64  `json:"size"`
+				} `json:"update"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(line, &msg) == nil && msg.Method == "session/update" &&
+			msg.Params.SessionID == t.sessionID && msg.Params.Update.Kind == "usage_update" &&
+			msg.Params.Update.Used >= 0 && msg.Params.Update.Size > 0 {
+			t.usageSession = msg.Params.SessionID
+			t.contextUsed, t.contextSize = msg.Params.Update.Used, msg.Params.Update.Size
+		}
+	}
 	if !t.sawToolCall && (bytes.Contains(line, []byte(`"tool_call"`)) || bytes.Contains(line, []byte(`"tool_call_update"`))) {
 		t.sawToolCall = true
 	}
@@ -888,6 +1110,9 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 			switch req.method {
 			case "session/prompt":
 				t.promptID = req.id
+				// 新的 turn：清掉上一 turn 的显形状态（扩容 B）。
+				t.providerFatal = ""
+				t.fatalNoticeSent = false
 				if req.sessionID != "" {
 					t.sessionID = req.sessionID
 				}
@@ -946,15 +1171,21 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 
 // ObserveServerLine 处理一行服务端回来的原始行。返回要写给 codeg 的字节：
 // nil 表示扣住（进入重试排期），其余原样或改 id 后放行。
-func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
+func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 	if t == nil {
 		return line
 	}
 	if t.disabled() {
+		// 扩容 B：显形与重试开关无关——重试关闭时 freeblock/billing 类失败
+		// 仍要发可见错误文本，不能静默放行 end_turn/empty。
+		if surfaced := t.surfaceProviderFatalDisabled(line); surfaced != nil {
+			return surfaced
+		}
 		return t.observeResumeResponse(line)
 	}
 	if text, ok := parseAgentMessageChunk(line); ok {
 		t.mu.Lock()
+		t.sawAgentText = t.sawAgentText || strings.TrimSpace(text) != ""
 		if t.errText.Len() < errTextCap {
 			if rem := errTextCap - t.errText.Len(); len(text) > rem {
 				text = text[:rem]
@@ -966,19 +1197,32 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 		if isSubstantiveAgentText(text) {
 			t.sawText = true
 		}
+		// 扩容 B：agent 文本里出现 freeblock 通知 / billing 类确定性
+		// 失败时立即显形，并停掉重试循环（不再扣响应、不再注入）。
+		released := t.detectProviderFatalLocked(line, text)
 		t.mu.Unlock()
+		if released != nil {
+			return append(released, line...)
+		}
 		return line
 	}
 	resp, ok := parseServerResponse(line)
 	if !ok {
 		t.mu.Lock()
 		t.observeTurnStateLocked(line)
+		released := t.detectProviderFatalLocked(line, string(line))
 		t.mu.Unlock()
+		if released != nil {
+			return append(released, line...)
+		}
 		return line
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.observeTurnStateLocked(line)
+	// 扩容 B：freeblock / billing 类确定性失败统一显形为可见 fatal，
+	// 不得以 end_turn/empty 静默收尾。
+	t.detectProviderFatalLocked(line, string(line))
 	method := t.pendingMethod[resp.id]
 	delete(t.pendingMethod, resp.id)
 	if method == "" {
@@ -1005,6 +1249,40 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 	if resp.errMsg != "" {
 		combined += "\n" + resp.errMsg
 	}
+	// 扩容 B：识别到 freeblock / billing 类确定性失败后不再进入任何重试
+	// 分支：本次响应原样放行（若尚未发过可见错误文本，先补一条），
+	// 绝不以 end_turn/empty 静默收尾。
+	if code, fatal := ClassifyProviderFatal(combined); fatal && t.providerFatal == "" {
+		t.providerFatal = code
+		t.logf("TURN-RETRY-VISIBLE-ERROR code=%s session=%s attempts=%d（响应文本判定）", code, t.sessionID, t.attempts)
+	}
+	if t.providerFatal != "" {
+		var out []byte
+		if !t.fatalNoticeSent {
+			t.fatalNoticeSent = true
+			out = providerFatalNotice(t.sessionID, t.providerFatal)
+		}
+		t.stopTimerLocked()
+		t.gen++
+		t.held, t.heldID = nil, ""
+		// 留可观测日志：显形不等于静默，SKIP/OUTCOME 照旧要能查到（rule= 仍写
+		// 底层判定规则，另加 fatal= 标记显形分类）。
+		fatalTrace := ""
+		if t.traceID != "" {
+			fatalTrace = " trace=" + t.traceID
+		}
+		fatalRule := decideTurnRetry(stopReason, combined).rule
+		t.logf("TURN-RETRY-SKIP stopReason=%s rule=%s fatal=%s session=%s%s（可见 fatal，不重试）",
+			stopReason, fatalRule, t.providerFatal, t.sessionID, fatalTrace)
+		t.logf("TURN-RETRY-OUTCOME skipped attempts=%d/%d session=%s rule=%s fatal=%s%s",
+			t.attempts, t.cfg.Attempts, t.sessionID, fatalRule, t.providerFatal, fatalTrace)
+		if injected && t.promptID != "" {
+			if rewritten := rewriteResponseID(line, resp.id, t.promptID); rewritten != nil {
+				return append(out, rewritten...)
+			}
+		}
+		return append(out, line...)
+	}
 	// end_turn 只按 agent 文本判定（不含 errMsg）：响应 error.message
 	// 里可能带陈旧的 turn 中错误，而 turn 本身已成功（见文件头注释）。
 	// 其余 stopReason 沿用 combined（含 errMsg）。
@@ -1013,6 +1291,8 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 	// （Tier 1 收敛判定：否决优先）。
 	var dec turnRetryDecision
 	form := "rejected"
+	// emptyInPiBackoff：本回合 empty 是否落在 Pi 自动重试退避窗口内（扩容 A）。
+	emptyInPiBackoff := false
 	if stopReason == "end_turn" {
 		if isEndTurn504Text(t.errText.String()) {
 			dec = turnRetryDecision{retry: true, rule: "end_turn_text_504", cause: "HTTP 504"}
@@ -1027,14 +1307,37 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 		} else {
 			dec = turnRetryDecision{rule: "not-failed"}
 		}
+	} else if stopReason == "empty" {
+		dec = turnRetryDecision{rule: "empty-with-output"}
+		if !t.sawText && !t.sawToolCall {
+			dec = turnRetryDecision{retry: true, rule: "empty-turn", cause: "empty turn"}
+			// 扩容 A：empty 回合的重试要感知 Pi 自动重试退避。
+			// 注意判定看 sawText（实质产出）而不是 sawAgentText（任何文本）：
+			// 12-05 证据里退避期 empty 回合唯一的「文本」就是适配器的
+			// "Retrying (attempt 1/3, waiting 30s)..." 状态提示，它不算产出；
+			// 用 sawAgentText 会把本回合误判成有产出、永不重试。
+			emptyInPiBackoff = t.turnInPiAutoRetryBackoffLocked()
+			// floor(size * 0.9) without multiplying the full int64 size.
+			threshold := t.contextSize/10*9 + t.contextSize%10*9/10
+			if t.sessionID != "" && t.usageSession == t.sessionID && t.contextUsed > threshold {
+				dec = turnRetryDecision{rule: "veto:context-usage>90%"}
+				text := fmt.Sprintf("上下文用量已超过 90%%（%d/%d），请先压缩上下文或新建会话后继续。", t.contextUsed, t.contextSize)
+				defer func() { out = append(AgentMessageChunk(t.sessionID, text), out...) }()
+			}
+		}
 	} else {
 		dec = decideTurnRetry(stopReason, combined)
+	}
+	limit := t.cfg.Attempts
+	if stopReason == "empty" {
+		// 扩容 A：empty 回合有界重试 ≤3 次（配置更小时以配置为准）。
+		limit = min(limit, EmptyRetryLimit)
 	}
 	traceSuffix := ""
 	if t.traceID != "" {
 		traceSuffix = " trace=" + t.traceID
 	}
-	if dec.retry && t.attempts < t.cfg.Attempts {
+	if dec.retry && t.attempts < limit {
 		if t.sessionID == "" {
 			// 没有 sessionId 拼不出“继续”prompt：不扣，直接放行。
 			t.logf("TURN-RETRY-SKIP stopReason=%s cause=%s rule=%s%s（无 sessionId）", stopReason, dec.cause, dec.rule, traceSuffix)
@@ -1056,31 +1359,40 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) []byte {
 		t.held = append([]byte(nil), line...)
 		t.heldID = resp.id
 		delay, rule := computeRetryDelay(t.cfg, t.attempts, t.sessionID, combined, dec)
+		delay, rule = applyEmptyBackoffFloor(t.cfg, delay, rule, emptyInPiBackoff)
 		gen := t.gen
 		t.timer = time.AfterFunc(delay, func() { t.fireRetry(gen) })
 		t.logf("TURN-RETRY-SCHEDULED attempt=%d/%d delay=%s stopReason=%s cause=%s rule=%s form=%s session=%s%s",
-			t.attempts, t.cfg.Attempts, delay, stopReason, dec.cause, rule, form, t.sessionID, traceSuffix)
+			t.attempts, limit, delay, stopReason, dec.cause, rule, form, t.sessionID, traceSuffix)
 		if t.onRetryScheduled != nil {
 			// 落盘先于注入（A §3.4）：崩溃后恢复能查到这次排期。
 			t.onRetryScheduled(t.attempts, dec.cause)
 		}
 		return nil
 	}
-	if dec.retry && t.attempts >= t.cfg.Attempts {
+	if dec.retry && t.attempts >= limit {
 		// 预算用尽：原 rejected 放行（重试 turn 的放行要改回原 id）。
+		// 扩容 A：empty 回合预算用尽时不得以 empty 静默收尾——先发一条可见
+		// 错误文本，再把原响应放行。
+		var notice []byte
+		if stopReason == "empty" {
+			notice = AgentMessageChunk(t.sessionID, emptyBudgetExhaustedText(t.attempts))
+			t.logf("TURN-RETRY-VISIBLE-ERROR code=empty_turn_exhausted attempts=%d/%d session=%s%s",
+				t.attempts, limit, t.sessionID, traceSuffix)
+		}
 		if injected {
 			rewritten := rewriteResponseID(line, resp.id, t.promptID)
 			if rewritten == nil {
 				t.logf("TURN-RETRY-ID-REWRITE-MISS id=%s（原样放行）", resp.id)
-				return line
+				return append(notice, line...)
 			}
 			t.logf("TURN-RETRY-OUTCOME exhausted attempts=%d/%d session=%s rule=%s%s",
 				t.attempts, t.cfg.Attempts, t.sessionID, dec.rule, traceSuffix)
-			return rewritten
+			return append(notice, rewritten...)
 		}
 		t.logf("TURN-RETRY-OUTCOME exhausted attempts=%d/%d session=%s rule=%s%s",
 			t.attempts, t.cfg.Attempts, t.sessionID, dec.rule, traceSuffix)
-		return line
+		return append(notice, line...)
 	}
 	if injected {
 		// 重试 turn 的响应：成功或不可重试时，改回原 prompt id 再放行，

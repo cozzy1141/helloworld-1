@@ -937,6 +937,7 @@ var PiAcpSession = class {
   // settleTurn() reported every such turn as a normal end_turn and
   // the error was invisible to the client.
   turnError = null;
+  turnEmpty = false;
   // Current in-flight turn (if any). Additional prompts are queued.
   pendingTurn = null;
   turnQueue = [];
@@ -1111,7 +1112,7 @@ var PiAcpSession = class {
       await this.flushEmits();
       this.pendingTurn?.resolve("error");
     } else {
-      const reason = this.cancelRequested ? "cancelled" : "end_turn";
+      const reason = this.cancelRequested ? "cancelled" : this.turnEmpty ? "empty" : "end_turn";
       this.pendingTurn?.resolve(reason);
     }
     this.pendingTurn = null;
@@ -1168,6 +1169,7 @@ var PiAcpSession = class {
   startTurn(t) {
     this.cancelRequested = false;
     this.turnError = null;
+    this.turnEmpty = false;
     this.inAgentLoop = false;
     this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject };
     void this.maybeAutoTitle(t.title);
@@ -1467,6 +1469,7 @@ var PiAcpSession = class {
         // later non-error turn_end clears it (pi may retry after an
         // error and succeed).
         const msg = ev.message;
+        this.turnEmpty = msg?.role === "assistant" && msg?.stopReason === "empty";
         if (msg?.role === "assistant" && msg?.stopReason === "error") {
           this.turnError = typeof msg.errorMessage === "string" && msg.errorMessage
             ? msg.errorMessage
