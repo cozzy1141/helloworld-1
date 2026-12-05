@@ -26,7 +26,7 @@ RELAY_TOKEN = "relay-shared-secret-for-admin-test"
 OK_STDOUT = (
     "__BRIDGE_PID__ 4242\n"
     "__BRIDGE_NODE__ 22.23.4\n"
-    "__BRIDGE_PI__ 1.5.2\n"
+    "__BRIDGE_PI__ 1.8.0\n"
     "__BRIDGE_STATE__ cached\n"
     "__BRIDGE_BOOTSTRAP__ ok\n"
 )

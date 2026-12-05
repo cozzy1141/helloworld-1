@@ -30,7 +30,7 @@ nonce 配置来源（按优先级）
     __KAGGLE_TOKEN__ source=dataset:... len=64
     __BRIDGE_PID__ 1234
     __BRIDGE_NODE__ 22.23.4
-    __BRIDGE_PI__ 1.5.2
+    __BRIDGE_PI__ 1.8.0
     __BRIDGE_STATE__ downloaded
     __BRIDGE_ARTIFACTS__ {...}
     __BRIDGE_LEASE__ {"kind":"kaggle","id":"...","expires_at":...}
@@ -71,7 +71,7 @@ DETACH_GRACE = os.environ.get("BRIDGE_SESSION_DETACH_GRACE", "90s")
 SUSPEND_TTL = os.environ.get("BRIDGE_SESSION_SUSPEND_TTL", "2h")
 LOG = os.environ.get("BRIDGE_LOG", "/tmp/bridge-serve.log")
 PIDFILE = os.environ.get("BRIDGE_PIDFILE", "/tmp/bridge-kaggle.pid")
-PI_PACKAGE = os.environ.get("BRIDGE_PI_PACKAGE", "@earendil-works/pi-coding-agent@1.5.2")
+PI_PACKAGE = os.environ.get("BRIDGE_PI_PACKAGE", "@earendil-works/pi-coding-agent@1.8.0")
 PI_ENABLED = os.environ.get("BRIDGE_PI", "1") not in ("0", "false", "off", "no")
 LEASE_TTL_S = int(float(os.environ.get("BRIDGE_LEASE_TTL_S", str(12 * 3600))))
 NODE_VERSION = os.environ.get("BRIDGE_NODE_VERSION", "22.23.4")
