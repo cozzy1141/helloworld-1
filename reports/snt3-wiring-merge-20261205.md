@@ -293,4 +293,68 @@ diff 均为空 —— 本合入未触碰启用门逻辑与 SNT-2/SNT-4 实现。
 （seg1/seg3 表中的 SHA 是前两轮容器的重放产物；三轮合入的**树内容逐位相同**，
 `d6c464c` 三次一致即证。以本节为最终准据。）
 
-SNT3-MERGE-PARTIAL
+## seg5 · 合入结果（--no-ff）与终稿结论
+
+### 5.1 合入提交
+
+```
+$ git checkout merge/snt3-wiring-20261205
+$ git merge --no-ff rebase/snt3-wiring
+merge_commit = f5c69d878481fe9fa319e14d97e5fdbd5fc95769
+tree         = 2106b39b87df54eee037046f46e9b970d5c6c06d
+parent1      = 0dff5cfe853708faae993342d7b343a9b1075384   # 合入分支（首父链 → 168c5a9 回滚点）
+parent2      = 720e56054c083b19b0ca4cee096f21fa5601977c   # rebase 后 feat 头
+```
+
+首父链自顶向下：`f5c69d8 → 0dff5cf(seg4b) → 99b505d(seg4a) → f697ae9(seg3) → 5728a56(seg2)
+→ dec6060(seg1) → e534f25(seg0) → 168c5a9(回滚点)` —— **回滚点在第一父链内**，可直线回退。
+
+合入树与候选树的关系（精确核对）：
+
+```
+$ git diff --stat d6c464c f5c69d8          # 候选树 → 合入树
+ reports/snt3-wiring-merge-20261205.md | 296 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 296 insertions(+)
+$ git diff --stat d6c464c f5c69d8 -- harness/ tests/
+（空）
+```
+
+即：合入树 = 候选树 `d6c464c` + 合并报告一份；**代码/测试面 0 差异**，
+故 4.2 的双侧对账结论对合入后 main 直接成立（下方 5.2 再做整树复跑佐证）。
+
+### 5.2 合入后整树复跑（与现 main 对账，第三次独立验证）
+
+```
+# 合入树 f5c69d8 独立工作树，命令与 4.1 完全相同
+env PYTHONPATH=harness python3 -m pytest -q --tb=no --junitxml=/tmp/snt3-merged-side.xml
+25 failed, 1243 passed in 198.64s (0:03:18)
+
+A(main 168c5a9)  tests=1261 failset=25
+B(merged f5c69d8) tests=1268 failset=25
+A-only (0):   B-only (0):   SYMMETRIC_DIFFERENCE=0
+cand failset == merged failset : True（25 条逐条同名同序）
+```
+
+### 5.3 结论汇总
+
+| 项 | 结果 |
+|----|------|
+| rebase | `feat @231986b` → `main @168c5a9`，2 处 import 冲突（kaggle/modelscope），双侧保留 `sentinel`+`survival_log`（seg1/seg3/4.6） |
+| V3 调和 | 接线事件**全部**经 SNT-1 `survival_log.record`；唯一旁路点 `modelscope_lease._record_sentinel_event` 已改写、旧旁路文件不再产生（seg2 逐项 + 两条用例断言 `bypass.exists()==False`） |
+| merge-tree | `--write-tree` 零冲突，候选树 `d6c464c`；三轮容器独立执行**同一树哈希** |
+| 双侧对账 | 对称差 **0**（两次：候选树、合入树），失败集 25 条环境预存、同名同序；计数差 +7 全部为接线新增用例 |
+| 接线定向 | 五文件 `315 passed`；`-k "sentinel or marker"` 26 passed（基线 21 → +5，见 4.3/4.4） |
+| 启用门 | ①`floor.include_leased_pools` 关闭且代码侧无读取点 ②`evaluate_supply(enabled=False)` 不变 ③储备不计 floor 不变 ④接线只写 shadow/生存日志（新增行 `budget./consume(/start_lease(/create_lease/metrics./COUNTER` 命中 0） |
+| 未触碰 | `supply_policy.py`/`sched.py`/`admin_pools.py`/`hazard.py`/`recalibrate.py` diff 为空；未改 SNT-2/SNT-4 实现；未改 rotation/supply 策略语义 |
+| 哨兵状态 | **未激活**哨兵、**未启动** kernel、**未部署**、未写真实租约 |
+| 回滚点 | `168c5a9ccf3224051d6981b0954d0c4151f4f26a`（回滚：`git push --force-with-lease origin 168c5a9:main`，或 revert 合入提交） |
+| 待监督 | 镜像构建/GHCR 推送/拉 GHCR 部署由**监督执行**；本 lane 未打包、未 build、未部署 |
+
+**改动面（候选树 vs main，9 文件 +526/−6）**：`harness/{kaggle_lease,modelscope_lease,rotation,
+rotation_controller,sentinel}.py`、`tests/{test_kaggle_lease,test_modelscope_lease,test_rotation}.py`、
+`reports/snt3-wiring-20261205.md`。
+
+**空 marker 语义未变**：`normalize_marker` / `is_sentinel` / `drain_exempt` / `marker_lease`
+行为未改；空或缺 marker ⇒ `_sentinel_row()` 返回 `None` ⇒ 零事件行，与接线前逐字等价。
+
+SNT3-MERGE-DONE
