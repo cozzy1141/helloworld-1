@@ -38,7 +38,7 @@ vault 模式下 `saveSettings()` 只把 API key 写内存 `SecretSink`，而生�
   已删入口仍不存在核查；密钥面扫描（仅哨兵串）。
 - seg5：终报定稿（实际落点 hostname 与后端、逐段推送回读）。
 
-状态：seg0 骨架完成，seg1 实现中。
+状态：seg0/seg1 已推，seg2 定向测试完成。
 
 ## seg1 写路径实现
 
@@ -55,5 +55,25 @@ vault 模式下 `saveSettings()` 只把 API key 写内存 `SecretSink`，而生�
   补完成未落库的写入（仅写不读，返回值仍只来自金库条目/env 回滚，锁定/损坏
   仍 fail-closed）。去重引用只存「已落库值」标量，不新增密钥副本面。
 - 本段自检：双 tsc（root + app）rc=0。定向测试在 seg2。
+
+## seg2 定向测试（哨兵串）
+
+新增 `tests/oa_vault_providerkey_write.test.ts`（+ 既有惯例 runner
+`tests/run_oa_vault_providerkey_write.sh`，tsc emit → `node --test`）：
+
+- K1（3558 复现转绿）：初始化仅 verifier 时同步 `saveSettings` 只进 sink、
+  vault 解析仍 UNKNOWN_KEY（复现缺口）；`persistSettingsKeyToVault` 后 vault
+  index 含 `OA_PROVIDER_API_KEY`+verifier，session 锁定→解锁读回哨兵一致，
+  新 resolver（模拟刷新）再解锁亦一致。
+- K2：锁定 vault 写失败 `VAULT_KEY_WRITE_FAILED`、零写入、不降级 env。
+- K3：env 回滚未动——无 resolver/env resolver 均为 no-op 成功，legacy env
+  解析逐字返回（含空串→""）。
+- K4：清空 key 持久化空明文覆盖旧条目，解析 UNKNOWN_KEY 不复活。
+- K5：无 `put` 缝的 vault resolver 失败可见。
+- K6：公共 settings 存储载荷只有 provider/modelId/baseUrl，永不含哨兵。
+
+结果：新增 6/6 通过；既有定向套件全绿：`run_oa_vault_init` 5/5、
+`run_oa_secret_resolver_adopt` 10/10、`run_oa_secret_vault_14c2` 10/10、
+`run_oa_secret_vault_wiring` 10/10、`run_oa_vault_write_contract` 15/15。
 
 OA-VAULT-KEYFIX-PARTIAL
