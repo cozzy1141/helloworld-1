@@ -170,7 +170,9 @@ class NonceStore:
         if ttl < MIN_TTL_S:
             ttl = MIN_TTL_S
         if ttl > MAX_TTL_S:
-            ttl = MAX_TTL_S
+            # 2026-12-05 队列耐心修复：超上限直接拒绝（抛错），不封顶——封顶会把 25201 悄悄变成
+            # 25200 长期凭据，与裁决口径（25200 可签发、25201 必须被拒）冲突。
+            raise ValueError(f"ttl 超过上限 {MAX_TTL_S}s：{ttl}")
         now = time.time() if now is None else float(now)
         nonce = secrets.token_urlsafe(NONCE_BYTES)
         digest = _hash_nonce(nonce)
@@ -276,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 0
+    # 注：issue() 对 ttl>MAX_TTL_S 抛 ValueError 由上方捕获返回 2（拒绝而非封顶）。
     if args.cmd == "pending":
         print(store.pending())
         return 0
