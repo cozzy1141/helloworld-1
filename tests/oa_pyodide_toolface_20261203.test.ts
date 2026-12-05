@@ -61,6 +61,12 @@ function fakePyodideModuleURL(): string {
       const out = { batched: () => {} };
       const err = { batched: () => {} };
       const runtime = {
+        FS: {
+          filesystems: { IDBFS: {} },
+          mkdir() {},
+          mount() {},
+          syncfs(_populate, callback) { queueMicrotask(() => callback()); },
+        },
         setStdout(stream) { Object.assign(out, stream); },
         setStderr(stream) { Object.assign(err, stream); },
         async loadPackagesFromImports(code) {

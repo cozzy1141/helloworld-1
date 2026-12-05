@@ -52,7 +52,8 @@ const STREAM_CAP_BYTES = 256 * 1024;
 export function pyodideWorkerMain(): void {
   type WorkerMessage =
     | { type: "boot"; indexURL?: string; moduleURL?: string }
-    | { type: "exec"; id: string; code: string; packages?: string[] };
+    | { type: "exec"; id: string; code: string; packages?: string[] }
+    | { type: "flush" };
 
   const scope = self as unknown as {
     onmessage: ((event: { data?: unknown }) => void) | null;
@@ -64,7 +65,23 @@ export function pyodideWorkerMain(): void {
     loadPackagesFromImports?(code: string): Promise<void>;
     setStdout?(stream: { batched?(line: string): void }): void;
     setStderr?(stream: { batched?(line: string): void }): void;
+    FS?: {
+      mkdir(path: string): void;
+      mount(filesystem: unknown, options: Record<string, never>, path: string): void;
+      syncfs(populate: boolean, callback: (error?: unknown) => void): void;
+      filesystems?: { IDBFS?: unknown };
+    };
   } | null = null;
+
+  const syncFilesystem = (populate: boolean): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const fs = runtime?.FS;
+      if (!fs) {
+        reject(new Error("Pyodide filesystem is unavailable"));
+        return;
+      }
+      fs.syncfs(populate, (error) => (error ? reject(error) : resolve()));
+    });
 
   const post = (message: unknown): void => {
     try {
@@ -97,11 +114,25 @@ export function pyodideWorkerMain(): void {
             throw new Error("pyodide.mjs did not export loadPyodide");
           }
           runtime = (await mod.loadPyodide({ indexURL })) as typeof runtime;
+          const fs = runtime?.FS;
+          const idbfs = fs?.filesystems?.IDBFS;
+          if (!fs || !idbfs) throw new Error("Pyodide IDBFS is unavailable");
+          try {
+            fs.mkdir("/tmp");
+          } catch {
+            // Pyodide commonly creates /tmp during startup.
+          }
+          fs.mount(idbfs, {}, "/tmp");
+          await syncFilesystem(true);
           post({ type: "ready" });
         } catch (error) {
           post({ type: "crash", message: `pyodide worker boot failed: ${describe(error)}` });
         }
       })();
+      return;
+    }
+    if (data.type === "flush") {
+      void syncFilesystem(false).catch(() => undefined);
       return;
     }
     if (data.type === "exec") {
@@ -120,28 +151,41 @@ export function pyodideWorkerMain(): void {
         } catch {
           // stream hooks are optional on older runtimes
         }
-        if (typeof active.loadPackagesFromImports === "function") {
-          try {
-            await active.loadPackagesFromImports(data.code);
-          } catch (pkgError) {
-            post({
-              type: "pkgerror",
-              id,
-              packages: Array.isArray(data.packages) ? data.packages : [],
-              message: describe(pkgError),
-            });
-            return;
-          }
-        }
+        let result: Record<string, unknown>;
         try {
+          if (typeof active.loadPackagesFromImports === "function") {
+            try {
+              await active.loadPackagesFromImports(data.code);
+            } catch (pkgError) {
+              result = {
+                type: "pkgerror",
+                id,
+                packages: Array.isArray(data.packages) ? data.packages : [],
+                message: describe(pkgError),
+              };
+              try {
+                await syncFilesystem(false);
+              } catch (error) {
+                err(`IDBFS sync failed: ${describe(error)}`);
+              }
+              post(result);
+              return;
+            }
+          }
           const value = await active.runPythonAsync(data.code);
           if (value !== undefined && value !== null) out(String(value));
-          post({ type: "done", id });
+          result = { type: "done", id };
         } catch (error) {
-          const name = String((error as { name?: unknown })?.name ?? "PythonError");
+          const name = String((error as { name?: unknown }).name ?? "PythonError");
           const message = describe(error);
-          post({ type: "pyerror", id, name, message, traceback: message });
+          result = { type: "pyerror", id, name, message, traceback: message };
         }
+        try {
+          await syncFilesystem(false);
+        } catch (error) {
+          err(`IDBFS sync failed: ${describe(error)}`);
+        }
+        post(result);
       })();
     }
   };
@@ -385,6 +429,13 @@ export class PyodideWorkerBackend implements ExecutionBackend {
       let onAbort: (() => void) | undefined;
 
       const hardKill = (): void => {
+        // Ask the worker to flush any queued filesystem changes before killing
+        // it. A CPU-bound Python frame may not service this message in time.
+        try {
+          worker.postMessage({ type: "flush" });
+        } catch {
+          // Worker may already be gone.
+        }
         // A CPU-bound Python frame cannot be interrupted cooperatively; the
         // only honest browser-side guarantee is to kill the thread.
         this.kill();
