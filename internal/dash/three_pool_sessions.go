@@ -32,6 +32,13 @@ type sessionEvents struct {
 // session is counted when it overlaps the window, including sessions started
 // before the cutoff and still running inside it.
 func loadSessionMetrics(path string, now time.Time) map[string]sessionMetric {
+	return loadSessionMetricsKnown(path, now, nil)
+}
+
+// loadSessionMetricsKnown 同 loadSessionMetrics，但额外接受 discovery 的
+// provider 键：backend 名先按已知键做最长前缀匹配（带分隔边界），命中
+// 不了才回落到 legacy 前缀表。known 为空时行为与旧版完全一致。
+func loadSessionMetricsKnown(path string, now time.Time, known []string) map[string]sessionMetric {
 	groups := map[string][]sessionlog.Event{}
 	if path == "" {
 		return nil
@@ -52,7 +59,7 @@ func loadSessionMetrics(path string, now time.Time) map[string]sessionMetric {
 	cutoff := float64(now.Add(-metricWindow).Unix())
 	out := map[string]sessionMetric{}
 	for _, events := range groups {
-		if m, source, ok := measureSession(events, cutoff, float64(now.Unix())); ok {
+		if m, source, ok := measureSessionKnown(events, cutoff, float64(now.Unix()), known); ok {
 			cur := out[source]
 			cur.Samples += m.Samples
 			cur.Minutes += m.Minutes
@@ -67,6 +74,10 @@ func loadSessionMetrics(path string, now time.Time) map[string]sessionMetric {
 }
 
 func measureSession(events []sessionlog.Event, cutoff, now float64) (sessionMetric, string, bool) {
+	return measureSessionKnown(events, cutoff, now, nil)
+}
+
+func measureSessionKnown(events []sessionlog.Event, cutoff, now float64, known []string) (sessionMetric, string, bool) {
 	if len(events) == 0 {
 		return sessionMetric{}, "", false
 	}
@@ -90,7 +101,7 @@ func measureSession(events []sessionlog.Event, cutoff, now float64) (sessionMetr
 	if end < cutoff {
 		return sessionMetric{}, "", false
 	}
-	source := sourceForBackend(backend)
+	source := sourceForBackendKnown(backend, known)
 	if source == "" {
 		return sessionMetric{}, "", false
 	}
@@ -154,6 +165,28 @@ func eventSeconds(e sessionlog.Event, start float64) float64 {
 		return start + float64(e.MS)/1000
 	}
 	return float64(e.TS)
+}
+
+// sourceForBackendKnown 先按 discovery 已知键匹配（最长前缀 + 分隔边界），
+// 再回落 legacy 表。legacy 表只为存量会话指标保留，新 provider 走前者。
+func sourceForBackendKnown(backend string, known []string) string {
+	b := strings.ToLower(strings.TrimSpace(backend))
+	best := ""
+	for _, k := range known {
+		k = strings.ToLower(strings.TrimSpace(k))
+		if k == "" {
+			continue
+		}
+		if b == k || strings.HasPrefix(b, k+"-") || strings.HasPrefix(b, k+"_") || strings.HasPrefix(b, k+".") {
+			if len(k) > len(best) {
+				best = k
+			}
+		}
+	}
+	if best != "" {
+		return best
+	}
+	return sourceForBackend(backend)
 }
 
 func sourceForBackend(backend string) string {

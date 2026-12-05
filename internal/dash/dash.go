@@ -69,6 +69,20 @@ type Backend struct {
 	// Colab 租约；"server" = 一台常驻服务器执行端。前端据此选择渲染方式，
 	// 并且只对传统卡片保留"离线隐藏"规则。
 	Kind string `json:"kind,omitempty"`
+	// Provider/ProviderKind 是 discovery 动态卡片的归属：provider 名与类别
+	//（resident|leased）全部来自 provider status 文件，前端只显示不判定。
+	Provider     string `json:"provider,omitempty"`
+	ProviderKind string `json:"provider_kind,omitempty"`
+	// Priority 参与卡片排序（降序、健康优先）：backends.json 后端取其配置
+	// 优先级，discovery 卡片取 status 文件 priority 或同名后端优先级。
+	Priority int `json:"priority,omitempty"`
+	// MemPct 是 status 文件直接上报的内存占用百分比（动态卡片无 mem 总量时用）。
+	MemPct float64 `json:"mem_pct,omitempty"`
+	// Balance/Region/Size/InstanceID 是契约里 resident 后端的展示字段。
+	Balance    *ProviderBalance `json:"balance,omitempty"`
+	Region     string           `json:"region,omitempty"`
+	Size       string           `json:"size,omitempty"`
+	InstanceID string           `json:"instance_id,omitempty"`
 	// Colab 租约元数据。
 	Account       string `json:"account,omitempty"`
 	Role          string `json:"role,omitempty"`
@@ -150,6 +164,9 @@ type Snapshot struct {
 	Sched *SchedState `json:"sched,omitempty"`
 	// ThreePool 是四个 leased-runtime 供给源的只读观测视图。
 	ThreePool *ThreePoolState `json:"three_pool,omitempty"`
+	// Providers 是 discovery 到的每 provider 一份 status 快照（原文契约形），
+	// 前端日志过滤/事件行与卡片徽标都从这里取数据，不写死任何 provider。
+	Providers []ProviderStatus `json:"providers,omitempty"`
 	// Relay 是 relay group 的启停控制视图。
 	Relay *RelayState `json:"relay,omitempty"`
 	// Tasks 是 trace 级任务历史（bridge exec / acp-remote 写入，最近 N 条）。
@@ -250,6 +267,10 @@ type Config struct {
 	// ProxyStatusPath 是 colab_proxy 写的状态文件（连接数/权重/模式）。
 	// 空表示租约卡不展示代理信息。
 	ProxyStatusPath string
+	// ProviderStatusDir 是 provider status discovery 目录（每 provider 一份
+	// status JSON）。为空时走 defaultProviderStatusDir()（环境变量或
+	// ~/.config/bridge/provider-status.d）。目录缺失只是不发现新 provider。
+	ProviderStatusDir string
 	// LeaseURL 可覆盖租约健康探测地址（测试或多实例部署用）。
 	// 为空时按 colab-a…d → 127.0.0.1:19002…19005 的固定表推导。
 	LeaseURL func(sched.ColabLease) string
@@ -375,6 +396,7 @@ func (c *Collector) Snapshot() Snapshot {
 	if c.snap.ThreePool != nil {
 		out.ThreePool = cloneThreePoolState(c.snap.ThreePool)
 	}
+	out.Providers = cloneProviderStatuses(c.snap.Providers)
 	if c.snap.Sched != nil {
 		s := *c.snap.Sched
 		s.Leases = append([]sched.Lease{}, c.snap.Sched.Leases...)
@@ -419,6 +441,10 @@ func (c *Collector) Snapshot() Snapshot {
 		if c.snap.Backends[i].Proxy != nil {
 			pi := *c.snap.Backends[i].Proxy
 			out.Backends[i].Proxy = &pi
+		}
+		if c.snap.Backends[i].Balance != nil {
+			bl := *c.snap.Backends[i].Balance
+			out.Backends[i].Balance = &bl
 		}
 	}
 	out.Queue.Running = append([]QueueItem{}, c.snap.Queue.Running...)
@@ -475,6 +501,15 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	proxy := loadProxyStatusReadOnly(c.cfg.ProxyStatusPath)
 	colabCards, colabNames := c.collectColabCards(ctx, schedState, proxy, relayState)
 	serverCards, serverNames := c.collectServerCards(ctx, relayState, execs, colabNames)
+	// discovery 视图：每 provider 一份 status 文件展开成卡片；同名已被
+	// 租约卡/服务器卡覆盖的 backend 不重复出卡（见下方 suppressed）。
+	providerStatuses := loadProviderStatuses(c.providerStatusDirOf())
+	priorityByName := map[string]int{}
+	for _, b := range ordered {
+		priorityByName[b.Name] = b.Priority
+	}
+	providerCards := providerCards(providerStatuses, priorityByName, time.Now())
+	providerNames := providerNameSet(providerStatuses)
 	colabExecs := map[string]bool{}
 	for name, e := range execs {
 		if strings.EqualFold(strings.TrimSpace(e.Kind), "colab") {
@@ -501,6 +536,11 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		if len(serverCards) > 0 && serverNames[name] {
 			return true
 		}
+		// discovery 卡片已覆盖同名 backend 时旧卡片让位（status 文件是
+		// provider 侧的最新事实）；文件删除（offboard）后自动恢复旧卡。
+		if len(providerCards) > 0 && providerNames[name] {
+			return true
+		}
 		return false
 	}
 	for _, b := range ordered {
@@ -521,6 +561,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 			SessionIdleS: row.Health.SessionIdleS,
 			Note:         row.Health.ErrText,
 			Sys:          c.sysFor(ctx, row),
+			Priority:     b.Priority,
 		}
 		if e.Local {
 			e.Note = "本机执行"
@@ -564,6 +605,15 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	// 再列 colab 租约与服务器执行端。
 	out.Backends = append(out.Backends, colabCards...)
 	out.Backends = append(out.Backends, serverCards...)
+	// discovery 卡片最后追加（已在 providerCards 内按 priority 降序、
+	// 健康优先排好）；某 backend 已被租约/服务器卡覆盖时不重复出卡。
+	for _, pc := range providerCards {
+		if colabNames[pc.Name] || serverNames[pc.Name] {
+			continue
+		}
+		out.Backends = append(out.Backends, pc)
+	}
+	out.Providers = providerStatuses
 	if schedState != nil {
 		schedState.ColabPool = summarizeColabPool(colabCards)
 	}
