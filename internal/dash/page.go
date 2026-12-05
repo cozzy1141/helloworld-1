@@ -979,6 +979,27 @@ body.modal-open .content{overflow:hidden}
   .menu button{min-height:44px;font-size:14px}
   .src-add .btn{width:100%}
 }
+/* 窄屏表格：一行一卡，列名来自 data-label。放在样式表末尾，确保盖掉
+   前面 .tbl / .three-pool-table 的固定列宽与 nowrap。 */
+@media (max-width:760px){
+  table.tbl-stack{display:block;width:100%;min-width:0;border-collapse:collapse}
+  table.tbl-stack thead{display:none}
+  table.tbl-stack tbody{display:block}
+  table.tbl-stack tr{display:block;margin:0 0 10px;padding:2px 0;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--surface)}
+  table.tbl-stack tr:last-child{margin-bottom:0}
+  table.tbl-stack td{display:flex;align-items:baseline;justify-content:space-between;gap:12px;width:auto;max-width:none;padding:5px 12px;border:0;text-align:right;white-space:normal;overflow:visible;overflow-wrap:anywhere}
+  table.tbl-stack td::before{content:attr(data-label);flex:0 0 auto;max-width:52%;color:var(--muted);font-size:12px;font-weight:500;text-align:left;white-space:normal}
+  table.tbl-stack td:not([data-label])::before{display:none}
+  table.tbl-stack td:not([data-label]){justify-content:flex-start;text-align:left}
+  table.tbl-stack td[colspan]{display:block;text-align:left}
+  table.tbl-stack td.cmd{font-size:12px;max-width:none;width:auto;white-space:normal}
+  table.tbl-stack td.act{width:auto}
+  table.tbl-stack .kill{width:44px;height:44px}
+  table.tbl-stack .pager{display:block}
+  .tbl-wrap:has(> table.tbl-stack){overflow:visible;border:0}
+  .three-pool-table:has(> table.tbl-stack){overflow:visible;border:0;background:transparent;padding-left:0;padding-right:0}
+  .three-pool-table table.tbl-stack th,.three-pool-table table.tbl-stack td{white-space:normal}
+}
 </style>
 </head>
 <body>
@@ -1555,6 +1576,33 @@ body.modal-open .content{overflow:hidden}
     if(RERENDER[key]) RERENDER[key]();
   });
 
+  // ---------- 窄屏表格叠行 ----------
+  // 宽屏仍然是真表格；≤760px 时 CSS 把每行变成一张小卡片，列名取 td 上的
+  // data-label。这里从一个表头把列名写进每个单元格，静态表（设置页后端表、
+  // agents 表）也不用改各自的构造器。
+  function decorateTables(root){
+    var host=root||document;
+    var tables=host.querySelectorAll('.content table, table');
+    for(var i=0;i<tables.length;i++){
+      var t=tables[i];
+      var heads=t.querySelectorAll('thead th');
+      if(!heads.length) continue;
+      if(!t.classList.contains('tbl-stack')) t.classList.add('tbl-stack');
+      var labels=[];
+      for(var h=0;h<heads.length;h++) labels.push((heads[h].textContent||'').trim());
+      var trs=t.querySelectorAll('tbody tr');
+      for(var r=0;r<trs.length;r++){
+        var tds=trs[r].children;
+        for(var c=0;c<tds.length;c++){
+          var td=tds[c];
+          if(td.tagName!=='TD'||td.hasAttribute('data-label')) continue;
+          if(!labels[c]) continue;
+          td.setAttribute('data-label',labels[c]);
+        }
+      }
+    }
+  }
+
   function meter(label,value,pct,t){
     return '<div class="meter"><div class="meter-top"><span>'+esc(label)+'</span><b>'+esc(value)+'</b></div>'+
       '<div class="track"><i class="'+(t||'')+'" style="width:'+clamp(pct,0,100).toFixed(1)+'%"></i></div></div>';
@@ -1941,6 +1989,7 @@ body.modal-open .content{overflow:hidden}
     threePoolLeases.innerHTML=pagerHtml('leases',pg,'条租约')+
       '<table><thead><tr><th>来源</th><th>账号</th><th>后端</th><th>状态</th><th>有效状态</th><th>角色</th><th>到期时间</th><th>S(H) 30m / 2h</th><th>RUL</th><th>busy</th><th>draining / degraded</th><th>数据时间</th></tr></thead><tbody>'+
       (rows||'<tr><td colspan="12">暂无租约观测</td></tr>')+'</tbody></table>';
+    decorateTables(threePoolLeases);
   }
   RERENDER.leases=renderLeases;
   // ---------- 执行端卡片：可见窗口式按需渲染 ----------
@@ -1970,6 +2019,8 @@ body.modal-open .content{overflow:hidden}
       var chart=el.querySelector('[data-spark]');
       if(chart) chart.innerHTML=spark(b,Number(b.sys.cpu)||1);
     });
+    // 展开卡片带的进程表也要补上窄屏列名。
+    decorateTables(grid);
     watchGridSentinel();
   }
   function stopGridObs(){ if(gridObs){gridObs.disconnect();gridObs=null} }
@@ -2127,6 +2178,7 @@ body.modal-open .content{overflow:hidden}
     renderPlaceTargets(bs.filter(function(b){return !b.kind}));
     if(!sectionsReady){sectionsReady=true;refreshSections()}
     spy();
+    decorateTables(document);
   }
 
   // applyMe 根据后端下发的身份控制写操作与管理入口的可见性。
@@ -3082,6 +3134,7 @@ body.modal-open .content{overflow:hidden}
           td.textContent=(n in okByName)?(okByName[n]?'在线':'离线'):'—';
         });
       }catch(e2){}
+      decorateTables(document);
     }catch(e){}
   }
   document.addEventListener('click',async function(e){
