@@ -32,3 +32,7 @@ Pending.
 - Conv 3215 V2/V3/V4 passed; expected 422 resource logs are Chromium behavior and are not product console errors.
 
 ADMIN-POOLS-MERGE-PARTIAL (in progress)
+
+## Resume completion checkpoint
+
+Gate0 passed; resumed from deployed main `5982daa`.
