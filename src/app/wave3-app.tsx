@@ -299,7 +299,7 @@ export interface Wave3AppProps {
 }
 
 interface GenerationState {
-  phase: "idle" | "streaming" | "done" | "error";
+  phase: "idle" | "streaming" | "done" | "error" | "stopped";
   text: string;
   status: string;
   model: string;
@@ -423,6 +423,15 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
   const busyRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  // OBS-1 Stop/Retry (3432): the last failed generation request in this
+  // session, kept so the Retry entry can re-send the identical prompt with
+  // its original prior context. Cleared when a turn succeeds or is stopped.
+  const [lastFailedGeneration, setLastFailedGeneration] = useState<{
+    text: string;
+    sessionId: string;
+    prior: AgentMessage[];
+  } | null>(null);
+  const stopCurrentRef = useRef<(() => void) | null>(null);
 
   // S3 wiring (B4/B9): the host owns the vault session; subscribe so the
   // snapshot panel re-reads on lock transitions. No session → unavailable.
@@ -548,6 +557,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     sessionStore.writeActiveId(id);
     void history.save(record, { secrets: activeSecretValues() });
     setGeneration(idleGeneration());
+    setLastFailedGeneration(null);
     setSessionRev((value) => value + 1);
     setPlusOpen(false);
     setDrawerOpen(false);
@@ -566,6 +576,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     setActiveSessionId(record.opencodeSessionId || record.id);
     sessionStore.writeActiveId(record.opencodeSessionId || record.id);
     setGeneration(idleGeneration());
+    setLastFailedGeneration(null);
     setSessionRev((value) => value + 1);
     setDrawerOpen(false);
   };
@@ -669,23 +680,41 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     })();
   };
 
-  const onSend = async (text: string) => {
+  const onSend = async (
+    text: string,
+    options?: { appendUser?: boolean; priorOverride?: AgentMessage[] },
+  ) => {
     const user = userMessage(text);
-    const existing = sessionStore.get(activeSessionId);
-    const title =
-      !existing || existing.title === "未命名会话" ? titleFromPrompt(text) : undefined;
-    appendTranscript(
-      { role: "user", content: [{ type: "text", text }], timestamp: new Date().toISOString() },
-      title,
-    );
-    terminal.pushLine("system", `user ▸ ${text}`);
-    budget.recordTokens(Math.ceil(text.length / 4));
-    setBudgetSnapshot(budget.snapshot());
+    const appendUser = options?.appendUser !== false;
+    if (!appendUser && busyRef.current) return;
+    if (appendUser) {
+      const existing = sessionStore.get(activeSessionId);
+      const title =
+        !existing || existing.title === "未命名会话" ? titleFromPrompt(text) : undefined;
+      appendTranscript(
+        { role: "user", content: [{ type: "text", text }], timestamp: new Date().toISOString() },
+        title,
+      );
+      terminal.pushLine("system", `user ▸ ${text}`);
+      budget.recordTokens(Math.ceil(text.length / 4));
+      setBudgetSnapshot(budget.snapshot());
+    } else {
+      terminal.pushLine("system", `retry ▸ ${text}`);
+    }
+    // Snapshot the exact prior context this request runs with, before any
+    // failure transcript entries are appended. Retry reuses this snapshot so
+    // it re-sends the same request instead of re-reading a transcript that
+    // now also contains the failure record.
+    const turnPrior = (options?.priorOverride ??
+      (appendUser ? (manager.transcript().slice(0, -1) as AgentMessage[]) : manager.transcript())) as AgentMessage[];
+    const rememberFailed = () =>
+      setLastFailedGeneration({ text, sessionId: activeSessionId, prior: turnPrior });
 
     if (busyRef.current) {
       const note = "上一条生成仍在进行；当前输入已记入会话，但未排队发送给模型。";
       appendTranscript({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
       setGeneration((current) => ({ ...current, phase: "error", status: note }));
+      rememberFailed();
       return;
     }
 
@@ -723,6 +752,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         timestamp: new Date().toISOString(),
       });
       setGeneration((current) => ({ ...current, phase: "error", status: message, totalMs: Date.now() - startedAt }));
+      rememberFailed();
       return;
     }
 
@@ -730,16 +760,53 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       const note = "生成未发起：点右上角 ▤ 打开右侧面板，在「模型与网关」填入自己的 API key（仅保存在本次会话内存，不写入 localStorage，刷新后需重新填写）。";
       appendTranscript({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
       setGeneration((current) => ({ ...current, phase: "error", status: note, totalMs: Date.now() - startedAt }));
+      rememberFailed();
       return;
     }
 
     busyRef.current = true;
     const controller = new AbortController();
     abortRef.current = controller;
-    const prior = manager.transcript().slice(0, -1) as AgentMessage[];
+    const prior = turnPrior;
     let streamText = "";
     let firstTokenMs: number | null = null;
     let providerError = "";
+    // Dedicated Stop (OBS-1/3432 gap 2): only a turn the user explicitly
+    // stopped takes the stopped path below. Aborts caused by switching or
+    // creating a session keep their previous behaviour and are not relabelled.
+    let stopRequested = false;
+    let stoppedPersisted = false;
+    const requestStop = () => {
+      stopRequested = true;
+      controller.abort();
+    };
+    stopCurrentRef.current = requestStop;
+    const persistStoppedPartial = () => {
+      if (stoppedPersisted) return;
+      stoppedPersisted = true;
+      stopCurrentRef.current = null;
+      setLastFailedGeneration(null);
+      const partial = streamText;
+      appendTranscript({
+        role: "assistant",
+        content: [
+          {
+            type: "text",
+            text: partial.trim() ? partial : "生成已停止（尚无已生成文本）。",
+          },
+        ],
+        timestamp: new Date().toISOString(),
+      });
+      terminal.pushLine("system", "生成已停止：已生成的部分文本已保存到会话。");
+      setGeneration((current) => ({
+        ...current,
+        phase: "stopped",
+        text: partial || current.text,
+        status: "已停止生成（部分文本已保存到会话）",
+        firstTokenMs,
+        totalMs: Date.now() - startedAt,
+      }));
+    };
 
     const handleEvent = (event: AgentEvent) => {
       if (event.type === "tool_execution_start") {
@@ -761,6 +828,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       if (event.type === "message_end" && event.message.role === "assistant") {
         const assistant = event.message;
         if (assistant.stopReason === "error" || assistant.stopReason === "aborted") {
+          if (stopRequested) return;
           providerError = safeError(assistant.errorMessage || `provider stopped: ${assistant.stopReason}`, active.apiKey);
           const detail = `模型请求失败（${assistant.stopReason}）：${providerError}`;
           appendTranscript({
@@ -814,6 +882,12 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         // Real ask-mode gate: no tool executes before the human decides.
         beforeToolCall: approvalBeforeToolCall(approvals),
       });
+      if (stopRequested) {
+        const producedText = produced.map((message) => assistantText(message)).join("");
+        if (producedText && !streamText) streamText = producedText;
+        persistStoppedPartial();
+        return;
+      }
       if (providerError) throw new Error(providerError);
       const finalText = produced.map((message) => assistantText(message)).join("").trim();
       const textToShow = finalText || streamText.trim();
@@ -823,6 +897,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         content: [{ type: "text", text: textToShow }],
         timestamp: new Date().toISOString(),
       });
+      setLastFailedGeneration(null);
       setGeneration((current) => ({
         ...current,
         phase: "done",
@@ -832,6 +907,10 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         totalMs: Date.now() - startedAt,
       }));
     } catch (error) {
+      if (stopRequested) {
+        persistStoppedPartial();
+        return;
+      }
       const message = safeError(error, active.apiKey);
       appendTranscript({
         role: "assistant",
@@ -845,10 +924,27 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         status: message,
         totalMs: Date.now() - startedAt,
       }));
+      rememberFailed();
     } finally {
       busyRef.current = false;
       abortRef.current = null;
+      if (stopCurrentRef.current === requestStop) stopCurrentRef.current = null;
     }
+  };
+
+  // OBS-1 Stop/Retry (3432): Stop aborts only the current turn (the turn
+  // closure persists its partial text); Retry clears the failed-generation
+  // record and re-sends the same prompt with its original prior context,
+  // without appending a duplicate user message to the transcript.
+  const stopGeneration = useCallback(() => {
+    stopCurrentRef.current?.();
+  }, []);
+  const retryFailedGeneration = () => {
+    const failed = lastFailedGeneration;
+    if (!failed || failed.sessionId !== activeSessionId || busyRef.current) return;
+    setLastFailedGeneration(null);
+    setGeneration((current) => ({ ...current, phase: "idle", status: "等待首 token…" }));
+    void onSend(failed.text, { appendUser: false, priorOverride: failed.prior });
   };
 
   const onTerminal = async (command: string) => {
@@ -1249,6 +1345,21 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               inputId="composer-input"
               placeholder="输入任务，Enter 发送，Shift+Enter 换行"
             />
+            {generation.phase === "streaming" || generation.phase === "error" ? (
+              <div className="wb-generation-actions" data-testid="generation-actions" data-state={generation.phase}>
+                <span className="wb-generation-actions-status" data-testid="generation-actions-status">{generation.status}</span>
+                {generation.phase === "streaming" ? (
+                  <button type="button" className="wb-generation-stop" data-testid="generation-stop" aria-label="Stop generation（停止生成）" onClick={stopGeneration}>
+                    Stop 停止生成
+                  </button>
+                ) : null}
+                {generation.phase === "error" && lastFailedGeneration?.sessionId === activeSessionId ? (
+                  <button type="button" className="wb-generation-retry" data-testid="generation-retry" aria-label="Retry generation（重试生成）" onClick={retryFailedGeneration}>
+                    Retry 重试生成
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             <div className="wb-composer-tools">
               <div className="wb-plus-wrap">
                 <button type="button" className="wb-round-tool" data-testid="composer-plus" aria-label="更多操作" onClick={() => setPlusOpen((value) => !value)}>＋</button>
@@ -1677,6 +1788,11 @@ const WORKBUDDY_CSS = `
   background: var(--oa-bg,#f4f4f4) !important; font-size: 13px !important; padding: 6px 14px !important;
 }
 .wb-composer-shell [data-testid="composer"] button:disabled { opacity: .45; cursor: not-allowed; }
+.wb-generation-actions { display: flex; align-items: center; gap: 8px; padding: 6px 4px 0; font-size: 12px; }
+.wb-generation-actions-status { flex: 1; min-width: 0; color: var(--oa-text-muted,#5c5c5c); overflow-wrap: anywhere; }
+.wb-generation-stop, .wb-generation-retry { flex: none; border-radius: 999px; padding: 5px 12px; font-size: 12px; }
+.wb-generation-stop { border: 1px solid var(--oa-warning-border,#c9bda0); background: var(--oa-warning-bg,#f1efe8); color: var(--oa-warning,#73613a); }
+.wb-generation-retry { border: 1px solid var(--oa-accent-border,#b5c1be); background: var(--oa-accent-bg,#e7eded); color: var(--oa-accent,#4f6f6a); }
 .wb-composer-tools { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 4px 2px; }
 .wb-round-tool { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--oa-border,#d9d9d9); background: var(--oa-surface,#ffffff); font-size: 18px; line-height: 1; }
 .wb-composer-hint { flex: 1; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; }

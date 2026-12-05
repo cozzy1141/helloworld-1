@@ -1,0 +1,22 @@
+oa-obs1-stopretry-20261205 double-sided full-suite reconciliation
+Command (both sides, sequential, isolated OUT):
+  OUT=<side-out> bash tests/run_oa_wave3_full_suite.sh
+
+Candidate  fix/oa-obs1-stopretry-20261205 (code+test commits; report seg3 appended after)
+  OUT=/tmp/oa-stopretry-out-cand2
+  tests 607 / pass 606 / fail 0 / skipped 1, rc=0
+
+Baseline   main @ 274d9e03d783e7af1ebec02695b831bc848ca75d (fresh tree:0 clone, cone sparse src tests reports scripts skills prompts worker .github eslint-rules public)
+  OUT=/tmp/oa-stopretry-out-base
+  tests 606 / pass 605 / fail 0 / skipped 1, rc=0
+
+Failure sets: candidate {} ; baseline {} ; symmetric difference {} (extracted `not ok` name sets, comm -3 empty)
+
+Test-name sets: candidate-only = "generation failure exposes Retry that re-sends the same prompt and clears the error phase; Stop persists partial text to the transcript" (the new regression test); baseline-only = none. 607 = 606 + 1.
+
+Aborted first candidate run (not used): sparse set had missed eslint-rules/ and public/, producing fetch_lint ERR_MODULE_NOT_FOUND and pyodide_lockin P5 ENOENT public/index.html (2 fails) — environment artifacts of the sparse checkout, honestly discarded; sparse set completed and both sides re-run as above (same precedent handling as oa-pyodide-refresh lane).
+
+Type gates:
+  candidate tsc -p tsconfig.json rc=0 ; tsc -p tsconfig.app.json rc=0
+  baseline  tsc -p tsconfig.json rc=0 ; tsc -p tsconfig.app.json rc=0
+  targeted tests/run_oa_obs1_stopretry_20261205.sh rc=0 (1/1 PASS)
