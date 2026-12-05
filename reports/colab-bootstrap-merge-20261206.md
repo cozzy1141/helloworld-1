@@ -64,9 +64,14 @@
 | 为何 parent2 取原 feat 而非 R | 原 feat `8825da3a` 是 3459 DONE + 3470 复验 PASS（`9c1e18e3`，在其上仅加复验报告文档提交、代码树不变）的被合对象；树既已证明与 rebase 后逐字一致，取原哈希为 parent 可使被合对象本身成为 main 祖先（repo 历次合入刀惯例，如 3485 合并提交 `f494c79` parent2=原 feat `5a9e0bb`），不丢已验链；R 仅作 rebase 实演证据分支，不进 main 父链（`merge-base --is-ancestor R M` rc=1 为预期，报告如实登记） |
 | main 状态 | Seg3 门禁通过前**不推 main**；本段仅在合入分支 checkpoint 并回读（main 仍 `90c0dde…`） |
 
-## Seg3 双侧全量测试门禁（待填）
+## Seg3 双侧全量测试门禁（进行中，逐块 checkpoint）
 
-- 口径：`pytest -q -p no:randomly`，基线 `90c0dde` 与合入树同解释器/同依赖/同参数同步重跑（基线 25F 口径）；失败集去重排序求对称差，门禁=对称差为零。慢段单文件拆分口径若沿用 3485 合入口径须在此明示并双侧一致。
+口径（双侧同解释器 Python 3.13.18 / pytest 8.4.2 / 同参数，基线 25F 口径同步重跑而非沿用历史数）：合并树 M=`33ba7b5`（worktree `/tmp/bootstrap-merged`）vs 基线 H'=M 第一父链上 `90c0dde`（worktree `/tmp/bootstrap-baseline`）；文件范围 = H' 树全部 `tests/test_*.py` **57 文件**（双侧文件集合完全一致，实测）；逐文件 `timeout 180 python3 -m pytest -q -p no:randomly --tb=short <FILE>`、同文件 merged/baseline 交错成对、分块 ≤12 文件；失败集由每文件输出 `FAILED` 行解析去重，passed/timeout 逐文件记录；原始日志/JSONL 只上 Drive `gdrive:colab-lab-data/merge-bootstrap-20261206/`（写前 `rclone about gdrive:` 实测 Total 15GiB / Free 7.155GiB，rc=0），不进 git。环境缺 `mcp_server_colab_exec`（与历史 25F 基线同环境，未装依赖）。
+
+| 块 | 文件区间 | merged (F/P) | baseline (F/P) | 本块对称差 | 状态 |
+|---|---|---|---|---|---|
+| 1 | [0:12) `test_account_prep`…`test_colab_auth` | 8F/239P | 8F/239P | **∅**（含 `test_admin_app` 双侧同 1F/49P、`test_colab_auth` 双侧同 7F/6P，逐文件 passed/timeout 亦一致） | DONE，chunk1 JSONL+失败文件原文已上 Drive `chunk1-rawfailing/` 并 lsl 回读 |
+| 2–5 | 待跑 | — | — | — | 进行中 |
 
 ## Seg4 --no-ff 合入 main + push + ls-remote 回读（待填）
 
