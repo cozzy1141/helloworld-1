@@ -107,6 +107,7 @@ _STATUS_TOKENS = (
     ("failed", "failed"),
 )
 _SECRET_ENV_HINTS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "BRIDGE_CLAIM_NONCE", "BRIDGE_TOKEN")
+_TOKEN_SHAPED_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9_-]{32,}(?![A-Za-z0-9])")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 
@@ -115,12 +116,17 @@ def _log(msg: str) -> None:
 
 
 def _redact(text: Any, *secrets: str) -> str:
-    """把已知秘密从文本里抹掉；日志/异常落盘前的最后一道闸。"""
+    """把已知秘密和长 token 形字符串从文本里抹掉。"""
     out = str(text)
     for secret in secrets:
         if secret:
             out = out.replace(secret, "<redacted>")
-    return out
+    return _TOKEN_SHAPED_RE.sub("<redacted-token>", out)
+
+
+def _redact_bytes(data: bytes, *secrets: str) -> str:
+    """把 Kaggle 输出按文本读取并在最终落盘前脱敏。"""
+    return _redact(data.decode("utf-8", errors="replace"), *secrets)
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -340,6 +346,27 @@ class StartBudget:
 
 
 # —— 租约存储 + 发布 ——
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _atomic_write_json(path: Path, doc: Any) -> None:
@@ -695,6 +722,41 @@ class CliKaggleApi:
     def list_kernels(self, owner: str, env: dict[str, str]) -> str:
         return self._run(["kernels", "list", "--user", owner], env, timeout=120)
 
+    def fetch_kernel_diagnostics(self, ref: str, env: dict[str, str]) -> dict[str, bytes]:
+        """拉取 kernel logs 和 output 到临时目录，调用方负责脱敏后落盘。
+
+        logs 与 output 分别尝试：任一成功都保留可用证据，另一路失败写入
+        `fetch_errors.txt`（只含来源和异常类型）；两路都失败才抛错。
+        """
+        temp_parent = "/dev/shm" if Path("/dev/shm").is_dir() else None
+        files: dict[str, bytes] = {}
+        errors: list[str] = []
+        with tempfile.TemporaryDirectory(prefix="kaggle-kernel-output-", dir=temp_parent) as root:
+            output_dir = Path(root) / "output"
+            output_dir.mkdir()
+            try:
+                logs = self._run(["kernels", "logs", ref], env, timeout=120)
+                files["logs.txt"] = logs.encode("utf-8", errors="replace")
+            except Exception as exc:  # noqa: BLE001 — 另一路输出仍可能可用
+                errors.append(f"logs:{type(exc).__name__}")
+            try:
+                self._run(
+                    ["kernels", "output", ref, "-p", str(output_dir), "-q", "-o"],
+                    env,
+                    timeout=300,
+                )
+                for path in sorted(output_dir.rglob("*")):
+                    if path.is_file():
+                        rel = path.relative_to(output_dir).as_posix()
+                        files[f"output/{rel}"] = path.read_bytes()
+            except Exception as exc:  # noqa: BLE001 — logs 仍可能可用
+                errors.append(f"output:{type(exc).__name__}")
+        if not files:
+            raise RuntimeError(";".join(errors) or "empty_diagnostics")
+        if errors:
+            files["fetch_errors.txt"] = ("\n".join(errors) + "\n").encode()
+        return files
+
     def datasets_create(self, dataset: NonceDataset, env: dict[str, str]) -> None:
         self._run(["datasets", "create", "-p", str(dataset.path)], env)
 
@@ -797,7 +859,9 @@ class KaggleLeaseController:
                 env.get("KAGGLE_API_TOKEN", ""),
                 env.get("KAGGLE_USERNAME", ""),
             )[:300]
-            rec["last_error"] = _redact(f"dataset_delete_failed:{type(exc).__name__}")
+            detail = _redact(f"dataset_delete_failed:{type(exc).__name__}")
+            prior = str(rec.get("last_error") or "")
+            rec["last_error"] = f"{prior};{detail}" if prior else detail
             rec["updated"] = now
             self._last_error = rec["last_error"]
             self.store.upsert(rec)
@@ -929,6 +993,57 @@ class KaggleLeaseController:
 
     # —— 死亡 / 退休 ——
 
+    def _capture_kernel_error(self, rec: dict[str, Any], now: float) -> None:
+        """在删除 kernel 前抓取 logs/output，并将脱敏结果写入 state 目录。
+
+        抓取或落盘失败只写入 `last_error`（含异常类型），不抛错、不阻塞
+        后续删除 kernel 与接班逻辑。
+        """
+        account = self._account(rec.get("account") or "") or KaggleAccount(
+            slug=rec.get("account") or ""
+        )
+        try:
+            env = self._env(account)
+            files = self.api.fetch_kernel_diagnostics(rec["ref"], env)
+            if not isinstance(files, dict) or not files:
+                raise RuntimeError("empty_diagnostics")
+            root = self.cfg.account_state_dir()
+            root.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(root, 0o700)
+            except OSError:
+                pass
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+            safe_ref = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(rec["ref"]))
+            path = root / f"kaggle-kernel-error-{safe_ref}-{stamp}.log"
+            lines = [
+                f"kernel_ref={safe_ref}",
+                f"captured_at={stamp}",
+                "lost_reason=kernel_error",
+                f"last_status={rec.get('last_status') or ''}",
+                f"pushed_at={int(_as_float(rec.get('pushed_at')))}",
+                f"started_at={int(_as_float(rec.get('started_at')))}",
+                f"queue_latency_s={int(_as_float(rec.get('queue_latency_s')))}",
+                f"nonce_dataset={rec.get('nonce_dataset') or ''}",
+            ]
+            secrets = [
+                env.get("KAGGLE_KEY", ""),
+                env.get("KAGGLE_API_TOKEN", ""),
+                env.get("KAGGLE_USERNAME", ""),
+            ]
+            for name, data in sorted(files.items()):
+                lines.extend([f"\n===== {name} =====", _redact_bytes(bytes(data), *secrets)])
+            payload = ("\n".join(lines) + "\n").encode("utf-8")
+            _atomic_write_bytes(path, payload)
+            rec["kernel_error_log"] = str(path)
+            rec["last_error"] = f"kernel_error_diagnostics_saved:{path.name}"
+            self._last_error = rec["last_error"]
+            return
+        except Exception as exc:  # noqa: BLE001 — capture failure is part of state
+            rec["last_error"] = f"kernel_error_diagnostics_failed:{type(exc).__name__}"
+            self._last_error = rec["last_error"]
+            _log(f"kernel_error_diagnostics_failed id={rec.get('id')} err={type(exc).__name__}")
+
     def _retire(self, rec: dict[str, Any], reason: str, now: float, *, lost: bool) -> None:
         rec["status"] = LEASE_LOST if lost else LEASE_STOPPED
         rec["lost_reason"] = reason
@@ -937,10 +1052,14 @@ class KaggleLeaseController:
         rec["successor_needed"] = True
         rec["successor_since"] = int(now)
         account = self._account(rec.get("account") or "") or KaggleAccount(slug=rec["account"])
+        if reason == "kernel_error":
+            self._capture_kernel_error(rec, now)
         try:
             self.api.delete(rec["ref"], self._env(account))
         except Exception as exc:  # noqa: BLE001 — 删不掉也按终态记账
-            rec["last_error"] = _redact(f"delete_failed:{type(exc).__name__}")
+            detail = _redact(f"delete_failed:{type(exc).__name__}")
+            prior = str(rec.get("last_error") or "")
+            rec["last_error"] = f"{prior};{detail}" if prior else detail
         self._delete_nonce_dataset(rec, now)
         self.store.upsert(rec)
         _log(f"retired id={rec['id']} reason={reason} lost={lost}")
