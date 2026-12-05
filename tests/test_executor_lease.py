@@ -635,6 +635,170 @@ class LeaseManagerTest(unittest.TestCase):
 
     # —— bootstrap 内容 ——
 
+    def test_bootstrap_default_render_keeps_blocking_disabled(self):
+        code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
+        self.assertIn("wait_for_bridge(pid)", code)
+        self.assertIn("__BRIDGE_HEARTBEAT__", code)
+        self.assertIn('os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "1" if BOOTSTRAP_BLOCKING_DEFAULT else "0")', code)
+        manifest = el.load_artifacts()
+        baseline = el._render(el._BOOTSTRAP_TEMPLATE, {
+            "BRIDGE_URL": self.cfg.bridge_url,
+            "BRIDGE_SHA": self.cfg.bridge_sha256,
+            "BRIDGE_BIN": self.cfg.bridge_install_path,
+            "RELAY": self.cfg.relay_url,
+            "NAME": self.cfg.name,
+            "ROOTS": self.cfg.roots,
+            "MAX_JOBS": self.cfg.max_jobs,
+            "MAX_SESSIONS": self.cfg.max_sessions,
+            "SESSION_MEM_MB": self.cfg.session_mem_mb,
+            "SESSION_IDLE": self.cfg.session_idle,
+            "TIMEOUT": self.cfg.timeout,
+            "DETACH_GRACE": self.cfg.detach_grace,
+            "SUSPEND_TTL": self.cfg.suspend_ttl,
+            "LOG": self.cfg.log_path,
+            "PIDFILE": self.cfg.pid_path,
+            "RELAY_TOKEN": RELAY_TOKEN,
+            "PI_PACKAGE": self.cfg.pi_package,
+            "PI_ENABLED": bool(self.cfg.pi_enabled),
+            "PI_VERSION": el._pi_version_from_package(self.cfg.pi_package),
+            "ARTIFACT_CACHE": manifest["cache_dir"],
+            "ARTIFACT_MANIFEST": manifest["manifest_path"],
+            "ARTIFACTS": manifest["artifacts"],
+            "LINKS": manifest.get("links") or [],
+            "REAP_ENFORCE": bool(self.cfg.reap_enforce),
+            "REAP_MIN_AGE": int(self.cfg.reap_min_age_s),
+            "RUNTIME_ID": "",
+            "LEASE_EXPIRES": 0,
+            "ACCELERATOR": self.cfg.display_accelerator,
+        })
+        self.assertTrue(code.startswith(baseline))
+        self.assertIn("BOOTSTRAP_BLOCKING_DEFAULT = False", code)
+
+    def test_bootstrap_blocking_render_contains_wait_and_uses_long_timeout(self):
+        cfg = el.LeaseConfig(bootstrap_blocking=True, bootstrap_timeout_s=60)
+        code = el.build_bootstrap(cfg, RELAY_TOKEN)
+        compile(code, "<blocking-bootstrap>", "exec")
+        self.assertIn("wait_for_bridge(pid)", code)
+        self.assertIn("__BRIDGE_HEARTBEAT__", code)
+        self.assertIn("__BRIDGE_EXIT__", code)
+        self.assertIn('os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING"', code)
+        self.assertEqual(
+            max(cfg.bootstrap_timeout_s, cfg.bootstrap_blocking_timeout_s),
+            13 * 3600,
+        )
+
+    def test_blocking_wait_exits_nonzero_after_pid_death_and_prints_heartbeat(self):
+        class FakeOS:
+            def __init__(self):
+                self.calls = 0
+            def kill(self, pid, sig):
+                self.calls += 1
+                if self.calls >= 3:
+                    raise ProcessLookupError(pid)
+
+        class FakeTime:
+            @staticmethod
+            def sleep(seconds):
+                self.assertEqual(seconds, 30)
+            @staticmethod
+            def strftime(fmt, value):
+                return "2026-12-05T12:34:56Z"
+            @staticmethod
+            def gmtime():
+                return object()
+
+        with tempfile.NamedTemporaryFile(mode="w", delete=False) as log:
+            log.write("serve failed\n")
+            log_path = log.name
+        self.addCleanup(lambda: os.unlink(log_path))
+        fake_os = FakeOS()
+        fake_os.environ = {}
+        ns = {"os": fake_os, "time": FakeTime(), "LOG": log_path}
+        suffix = el._render(
+            el._BLOCKING_BOOTSTRAP_SUFFIX,
+            {"BOOTSTRAP_BLOCKING_DEFAULT": True},
+        ).replace("\nwait_for_bridge(pid)\n", "\n")
+        exec(compile(suffix, "<blocking-suffix>", "exec"), ns)
+        with mock.patch("builtins.print") as printed:
+            with self.assertRaises(SystemExit) as ctx:
+                ns["wait_for_bridge"](4242)
+        self.assertEqual(ctx.exception.code, 2)
+        lines = [str(c) for c in printed.call_args_list]
+        self.assertTrue(any("__BRIDGE_HEARTBEAT__" in line and "pid=4242" in line for line in lines))
+        self.assertTrue(any("__BRIDGE_EXIT__" in line and "serve failed" in line for line in lines))
+
+    def test_restart_serve_blocking_timeout_not_capped_at_300(self):
+        # F2：默认关时 _restart_serve 仍为旧 min(bootstrap_timeout_s,300)
+        # 封顶；阻塞开时去掉封顶，与 _bootstrap 等待 cell 一致拉长（默认
+        # 13h）。同一 FakeRuntime 里重启后探活通过即返回 True，差别只在
+        # execute_code 收到的 timeout 参数。
+        rec = self.mgr.create("primary", async_=False)
+        live = dict(self.mgr._live[rec["id"]])
+        boots = lambda: [
+            e for e in self.rt.execs if "__BRIDGE_BOOTSTRAP__" in e["code"]
+        ]
+        self.assertEqual(len(boots()), 1)
+        self.assertTrue(
+            self.mgr._restart_serve(rec["id"], self.mgr.get(rec["id"]), live, TOKEN)
+        )
+        self.assertEqual(boots()[-1]["timeout"], 300, "默认关仍是旧 300s 封顶")
+        self.cfg.bootstrap_blocking = True
+        self.cfg.bootstrap_timeout_s = 60
+        self.assertTrue(
+            self.mgr._restart_serve(rec["id"], self.mgr.get(rec["id"]), live, TOKEN)
+        )
+        self.assertEqual(
+            boots()[-1]["timeout"],
+            13 * 3600,
+            "阻塞开时应为 max(60, bootstrap_blocking_timeout_s=13h)，不得被 300s 封顶",
+        )
+
+    def test_bootstrap_blocking_two_stage_active_before_wait_same_kernel(self):
+        # F3：阻塞配置下 _bootstrap 两阶段——首 cell 只启动 serve 并返回
+        # （不含等待段），先完成 rc/marker 检查与 STARTING->ACTIVE，再以
+        # 同一 live kernel 发独立 wait cell；wait cell 以 SystemExit(2)
+        # 语义的 rc=2 返回也不得把已 ACTIVE 的租约拖回失败。
+        self.cfg.bootstrap_blocking = True
+        self.cfg.bootstrap_timeout_s = 60
+        calls: list[dict] = []
+
+        def fake_execute(proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint):
+            kind = "wait" if "__BRIDGE_HEARTBEAT__" in code else "bootstrap"
+            calls.append(
+                {
+                    "kind": kind,
+                    "kernel_id": kernel_id,
+                    "code": code,
+                    "timeout": timeout,
+                    "statuses": {
+                        r["id"]: r["status"] for r in self.store.leases()
+                    },
+                }
+            )
+            if kind == "wait":
+                return "__BRIDGE_EXIT__ pid=4242 log_tail=serve failed\n", "", 2
+            return OK_STDOUT, "", 0
+
+        self.mgr.execute_code = fake_execute
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+        self.assertEqual([c["kind"] for c in calls], ["bootstrap", "wait"])
+        first, wait = calls
+        self.assertNotIn("wait_for_bridge(pid)", first["code"])
+        self.assertNotIn("__BRIDGE_HEARTBEAT__", first["code"])
+        self.assertEqual(first["timeout"], 60, "首阶段只是启 serve，用普通 bootstrap 超时")
+        self.assertEqual(list(first["statuses"].values()), [el.LEASE_STARTING])
+        compile(wait["code"], "<blocking-wait>", "exec")
+        self.assertIn("wait_for_bridge(pid)", wait["code"])
+        self.assertIn("pid = 4242", wait["code"])
+        self.assertEqual(wait["kernel_id"], first["kernel_id"], "wait cell 必须用同一 live kernel")
+        self.assertGreaterEqual(wait["timeout"], 13 * 3600)
+        self.assertEqual(
+            wait["statuses"][rec["id"]],
+            el.LEASE_ACTIVE,
+            "ACTIVE 迁移必须先于 wait cell 调度",
+        )
+
     def test_bootstrap_uses_env_for_token_and_symlinks_node(self):
         code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
         self.assertIn("BRIDGE_TOKEN", code)

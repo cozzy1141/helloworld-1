@@ -1,0 +1,41 @@
+Colab blocking bootstrap validation evidence
+Generated: 2026-12-05
+Branch: feat/colab-blocking-bootstrap-20261205
+
+Targeted:
+$ pytest -q tests/test_executor_lease.py
+........................................................................ [ 82%]
+...............                                                          [100%]
+87 passed in 5.86s
+rc=0
+
+Feature full-suite attempt:
+$ pytest -q tests/
+Reached the 600s command limit before pytest completed. Output was retained at
+/tmp/colab-blocking-feat-full.out. This is recorded as incomplete, not pass.
+The first isolated failure was the pre-existing optional dependency status test:
+tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+mcp_server_colab_exec is not installed in this environment.
+
+Main full-suite attempt:
+$ pytest -q tests/
+Reached the same 600s command limit before pytest completed. Output was retained at
+/tmp/colab-blocking-main-full.out. This is recorded as incomplete, not pass.
+
+Per-file reconciliation (same runner, 55 files, pytest -q FILE --tb=short,
+45s timeout per file):
+- feature: 25 failed nodeids, one timeout: tests/test_snt2_hazard_estimator.py
+- main:    25 failed nodeids, one timeout: tests/test_snt2_hazard_estimator.py
+- feature-only failed nodeids: none
+- main-only failed nodeids: none
+- timeout-set difference: none
+- equality: PASS (failure nodeid sets and timeout sets identical)
+
+The feature test_admin_app.py run was repeated after the initial per-file runner
+and completed in 35.51s: 1 failed, 49 passed. Its sole failure is the same
+optional dependency status test as main. The initial 45s timeout for that file
+was discarded from the reconciliation after this rerun.
+
+Shared failed test causes include the unavailable optional module
+mcp_server_colab_exec and environment-dependent env/report expectations. The
+feature-specific tests in tests/test_executor_lease.py pass 87/87.

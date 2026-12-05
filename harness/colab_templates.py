@@ -629,6 +629,53 @@ print("__BRIDGE_REAP__", json.dumps(reap_state, sort_keys=True))
 print("__BRIDGE_BOOTSTRAP__ ok")
 '''
 
+_BLOCKING_BOOTSTRAP_SUFFIX = r'''
+
+BOOTSTRAP_BLOCKING_DEFAULT = @@BOOTSTRAP_BLOCKING_DEFAULT@@
+
+
+def _bridge_pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _bridge_log_tail():
+    try:
+        with open(LOG, "r", errors="replace") as f:
+            return f.read()[-800:]
+    except OSError:
+        return ""
+
+
+def wait_for_bridge(pid):
+    blocking = str(os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "1" if BOOTSTRAP_BLOCKING_DEFAULT else "0")).lower()
+    if blocking not in ("1", "true", "yes", "on"):
+        return
+    while _bridge_pid_alive(pid):
+        time.sleep(30)
+        if _bridge_pid_alive(pid):
+            print("__BRIDGE_HEARTBEAT__", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "pid=" + str(pid), flush=True)
+    tail = _bridge_log_tail()
+    print("__BRIDGE_EXIT__ pid=" + str(pid) + " log_tail=" + tail, flush=True)
+    raise SystemExit(2)
+
+
+wait_for_bridge(pid)
+'''
+
+# Standalone second-stage blocking cell (F3): after _bootstrap's first cell
+# has started serve and the lease has already migrated STARTING->ACTIVE, this
+# header restores the names the suffix assumes in the bootstrap cell
+# (os/time/LOG/pid) on the same live kernel, then the same suffix follows.
+_BLOCKING_WAIT_TEMPLATE = r'''
+import os, time
+LOG = @@LOG@@
+pid = @@PID@@
+'''
+
 _KILL_TEMPLATE = r"""
 import os, signal, subprocess, time
 NAME = @@NAME@@

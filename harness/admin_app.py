@@ -357,6 +357,8 @@ class App:
             bridge_sha256=self.bridge_sha256,
             ttl_s=lease_ttl_s,
             state_file=str(Path(lease_state_file).expanduser()) if lease_state_file else "",
+            bootstrap_blocking=str(os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "0")).lower()
+            in ("1", "true", "yes", "on"),
         )
         if lease_manager is not None:
             self.leases = lease_manager

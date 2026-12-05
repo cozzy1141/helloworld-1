@@ -52,6 +52,8 @@ from typing import Any
 import config
 import survival_log
 from colab_templates import (
+    _BLOCKING_BOOTSTRAP_SUFFIX,
+    _BLOCKING_WAIT_TEMPLATE,
     _BOOTSTRAP_TEMPLATE,
     _KILL_TEMPLATE,
     _PROBE_TEMPLATE,
@@ -210,6 +212,10 @@ class LeaseConfig:
     """非敏感配置。真正的 token 永远由 token_for 在运行时取。"""
 
     def __post_init__(self) -> None:
+        if self.blocking_maintenance_policy not in ("queue", "interrupt", "bridge"):
+            raise ValueError(
+                "blocking_maintenance_policy 只能是 queue/interrupt/bridge"
+            )
         # name / pi_package 会渲染进 Colab 侧模板的 shell 命令行，创建时即
         # 做白名单校验（见 validate_lease_name / validate_npm_package）。
         validate_lease_name(self.name)
@@ -252,6 +258,16 @@ class LeaseConfig:
     reap_enforce: bool = False
     reap_min_age_s: int = 900
     bootstrap_timeout_s: int = BOOTSTRAP_TIMEOUT_S
+    #: 实验开关：生成的 bootstrap 默认仍立即返回；远端环境变量
+    #: BRIDGE_BOOTSTRAP_BLOCKING=1 可独立开启等待循环。启用此配置时，
+    #: _bootstrap 首阶段只启 serve、ACTIVE 后同 kernel 发独立 wait cell，
+    #: _restart_serve 也不再 300s 封顶；二者等待请求超时均按
+    #: bootstrap_blocking_timeout_s（默认 13h）拉长，避免旧上限截断实验。
+    bootstrap_blocking: bool = False
+    bootstrap_blocking_timeout_s: int = 13 * 3600
+    #: 阻塞 bootstrap 时维护 cell 的显式处置选项。queue 保持现有
+    #: execute_code 调用链和顺序；其余策略留给后续实验实现，默认不改变维护语义。
+    blocking_maintenance_policy: str = "queue"
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
@@ -652,7 +668,8 @@ def _render(template: str, values: dict[str, Any]) -> str:
 
 
 def build_bootstrap(
-    cfg: LeaseConfig, relay_token: str, lease_id: str = "", expires_at: float | None = None
+    cfg: LeaseConfig, relay_token: str, lease_id: str = "", expires_at: float | None = None,
+    *, include_blocking_wait: bool = True,
 ) -> str:
     """生成 Colab 侧执行的 Python。**只在内存里存在，不落 state/日志。**
 
@@ -669,7 +686,7 @@ def build_bootstrap(
             "links": [],
         }
     )
-    return _render(
+    rendered = _render(
         _BOOTSTRAP_TEMPLATE,
         {
             "BRIDGE_URL": cfg.bridge_url,
@@ -697,10 +714,45 @@ def build_bootstrap(
             "LINKS": manifest.get("links") or [],
             "REAP_ENFORCE": bool(cfg.reap_enforce),
             "REAP_MIN_AGE": int(cfg.reap_min_age_s),
+            "BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking),
             "RUNTIME_ID": lease_id,
             "LEASE_EXPIRES": int(expires_at or 0),
             "ACCELERATOR": cfg.display_accelerator,
         },
+    )
+    # V1 裁决已定：默认渲染恒追加后缀（env 开关可覆盖渲染默认，字节不一致
+    # 但默认关时 wait_for_bridge 立即返回）。include_blocking_wait=False 只
+    # 用于阻塞配置下 _bootstrap 的首阶段 cell：该 cell 只启动 serve 并
+    # 返回，等待由同 kernel 的第二阶段独立 wait cell 承担（见
+    # build_blocking_wait_script），这样 STARTING->ACTIVE 迁移不会被
+    # 最长 13h 的等待 cell 卡住。默认 True 保持既有渲染/默认关行为不变。
+    if include_blocking_wait:
+        rendered += _render(
+            _BLOCKING_BOOTSTRAP_SUFFIX,
+            {"BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking)},
+        )
+    return rendered
+
+
+def build_blocking_wait_script(cfg: LeaseConfig, pid: Any) -> str:
+    """生成第二阶段阻塞等待 cell（F3，与首阶段 bootstrap 同一 live kernel）。
+
+    只依赖 ``@@LOG@@``/``@@PID@@`` 与公共后缀：后缀里的
+    ``wait_for_bridge`` 仍先读远端 ``BRIDGE_BOOTSTRAP_BLOCKING``，env 显式
+    关闭时立即返回（与首阶段渲染同一 env 语义）；env 未设时渲染默认
+    ``True`` 使本 cell 进入心跳等待。pid 取首阶段 ``__BRIDGE_PID__``
+    marker，非法值原样传入（远端 int() 失败即走退出路径，与后缀既有
+    语义一致）。
+    """
+    try:
+        pid_value: Any = int(pid)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        pid_value = pid
+    header = _render(
+        _BLOCKING_WAIT_TEMPLATE, {"LOG": cfg.log_path, "PID": pid_value}
+    )
+    return header + _render(
+        _BLOCKING_BOOTSTRAP_SUFFIX, {"BOOTSTRAP_BLOCKING_DEFAULT": True}
     )
 
 
@@ -1630,11 +1682,18 @@ class LeaseManager:
                 # 远端 serve 还没启动；释放刚分配的 runtime，避免孤儿。
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=True)
                 return
+            # F3 两阶段（仅阻塞配置）：首阶段 cell 不含等待段，只启动 serve
+            # 并返回，好让下面的 rc/marker 检查与 STARTING->ACTIVE 迁移先
+            # 发生；ACTIVE 之后再用同一 live kernel 发独立 wait cell。第二
+            # 阶段超时在那一步单独给。默认关走原单 cell 路径（include=True、
+            # 原超时），行为不变。
+            blocking = bool(self.cfg.bootstrap_blocking)
             code = build_bootstrap(
                 self._lease_cfg(rec),
                 self.relay_token,
                 lease_id=lease_id,
                 expires_at=rec.get("expires_at"),
+                include_blocking_wait=not blocking,
             )
             stdout, stderr, rc = self.execute_code(
                 proxy_url,
@@ -1696,6 +1755,43 @@ class LeaseManager:
                     age = 0.0
                 if age >= float(getattr(self.cfg, "sync_min_age_s", 900.0) or 0.0):
                     self._start_workspace_sync(lease_id)
+            if blocking and (cancel is None or not cancel.is_set()):
+                # 第二阶段：同一 live kernel 上发独立 wait cell 占 kernel 等
+                # serve pid 死亡（心跳/SystemExit(2) 语义在远端后缀里）。到
+                # 这一步租约已 ACTIVE，wait cell 的 rc 只记录不判失败：
+                # SystemExit(2) cell 的 rc 映射在 mcp 库中、本仓看不到，
+                # A/B 须实测记录原始 rc/stdout；pid 真死了由 probe/monitor
+                # 走 degraded/restart/lost，而不是这里把 ACTIVE 拖回失败态。
+                wait_pid = updated.get("pid")
+                try:
+                    _wait_out, _wait_err, wait_rc = self.execute_code(
+                        proxy_url,
+                        proxy_token,
+                        kernel_id,
+                        build_blocking_wait_script(self._lease_cfg(rec), wait_pid),
+                        timeout=max(
+                            int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S),
+                            int(
+                                getattr(self.cfg, "bootstrap_blocking_timeout_s", 0)
+                                or 13 * 3600
+                            ),
+                        ),
+                        access_token=token,
+                        endpoint=endpoint,
+                    )
+                    logger.info(
+                        "blocking_bootstrap_wait_done lease_id=%s pid=%s rc=%s",
+                        lease_id,
+                        wait_pid,
+                        wait_rc,
+                    )
+                except Exception as exc:  # noqa: BLE001 — 已 ACTIVE，不拖回失败态
+                    logger.warning(
+                        "blocking_bootstrap_wait_failed lease_id=%s pid=%s error=%s",
+                        lease_id,
+                        wait_pid,
+                        _redact(f"{type(exc).__name__}: {exc}", token, self.relay_token),
+                    )
         except Exception as exc:  # noqa: BLE001 — 租约失败必须留下可诊断状态
             if keepalive is not None:
                 try:
@@ -2288,8 +2384,11 @@ class LeaseManager:
         """runtime 活着但 serve 死了：原地重跑 bootstrap（kill_old + start_bridge）。
 
         返回 True 表示重启后探活通过。任何异常/超时都返回 False，调用方继续
-        走失败计数（不会因此丢租约）。阻塞 monitor 线程最多 300 秒；热
-        runtime 上 artifacts/pi 都有缓存，通常 1 分钟内完成。
+        走失败计数（不会因此丢租约）。默认关时阻塞 monitor 线程最多 300 秒
+        （旧封顶不变）；热 runtime 上 artifacts/pi 都有缓存，通常 1 分钟内
+        完成。阻塞配置开时去掉 300s 封顶，与 _bootstrap 的等待超时一致
+        拉长到 max(bootstrap_timeout_s, bootstrap_blocking_timeout_s)
+        （默认 13h），否则重启 cell 里的等待会被客户端 300s 超时截断。
         """
         try:
             code = build_bootstrap(
@@ -2303,7 +2402,17 @@ class LeaseManager:
                 live.get("proxy_token") or "",
                 live.get("kernel_id") or "",
                 code,
-                timeout=min(int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S), 300),
+                timeout=(
+                    max(
+                        int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S),
+                        int(
+                            getattr(self.cfg, "bootstrap_blocking_timeout_s", 0)
+                            or 13 * 3600
+                        ),
+                    )
+                    if self.cfg.bootstrap_blocking
+                    else min(int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S), 300)
+                ),
                 access_token=token,
                 endpoint=live.get("endpoint") or rec.get("endpoint") or "",
             )
