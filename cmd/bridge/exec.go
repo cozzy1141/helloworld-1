@@ -777,15 +777,23 @@ func pct(v float64) string {
 }
 
 func mustRouter(path string) *router.Router {
+	rt, used, err := loadRouterConfig(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "加载配置 %s 失败: %v\n", used, err)
+		os.Exit(1)
+	}
+	return rt
+}
+
+// loadRouterConfig 是 mustRouter 的可测形式：path 为空时用 defaultConfigPath()
+// 解析（D5：$HOME → /home/collin → user.Current()），返回实际使用的路径供
+// 错误文案/排障回读。
+func loadRouterConfig(path string) (*router.Router, string, error) {
 	if path == "" {
 		path = defaultConfigPath()
 	}
 	rt, err := router.Load(path)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "加载配置 %s 失败: %v\n", path, err)
-		os.Exit(1)
-	}
-	return rt
+	return rt, path, err
 }
 
 // pickRemoteBackend 用于 sync：必须选一个真正的远端执行端。

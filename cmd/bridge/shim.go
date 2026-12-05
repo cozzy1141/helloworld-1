@@ -1364,12 +1364,60 @@ func envOr(k, def string) string {
 	return def
 }
 
+// collinHome 是控制宿主的约定 home（配置属于 collin，而 bridge 常以 root
+// 通过 sudo/systemd 跑，此时 $HOME 与 user.Current() 都可能指向 /root）。
+const collinHome = "/home/collin"
+
+// configHomes 返回 backends.json 默认路径的候选 home，按优先级去重：
+//
+//  1. $HOME——生产上控制宿主的 HOME 就是 /home/collin；测试/fakehome 靠它隔离；
+//  2. /home/collin——sudo/systemd 下 HOME 可能为空或为 /root，但配置属于 collin；
+//  3. user.Current().HomeDir——兜底（旧行为，只在前面都拿不到配置时生效）。
+func configHomes() []string {
+	var out []string
+	add := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			return
+		}
+		for _, x := range out {
+			if x == h {
+				return
+			}
+		}
+		out = append(out, h)
+	}
+	add(os.Getenv("HOME"))
+	add(collinHome)
+	if u, err := user.Current(); err == nil {
+		add(u.HomeDir)
+	}
+	return out
+}
+
+// defaultConfigPath 解析 backends.json 的默认路径。
+//
+// D5：旧实现直接取 user.Current().HomeDir，root 下永远是 /root/.config/...，
+// fakehome（HOME=临时目录）与生产 /home/collin 都失效，`bridge sched why`
+// 默认路径于是硬失败。现在先按 $HOME 找**真实存在的**配置，再依次回退
+// /home/collin、user.Current()；都不存在时返回最高优先级的候选路径（保持
+// “保存配置时也有地方写”的旧语义），最后才是 /etc/bridge/backends.json。
 func defaultConfigPath() string {
 	if v := os.Getenv("BRIDGE_CONFIG"); v != "" {
 		return v
 	}
-	if u, err := user.Current(); err == nil && u.HomeDir != "" {
-		return filepath.Join(u.HomeDir, ".config", "bridge", "backends.json")
+	first := ""
+	for _, h := range configHomes() {
+		p := filepath.Join(h, ".config", "bridge", "backends.json")
+		if first == "" {
+			first = p
+		}
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	if first != "" {
+		return first
 	}
 	return "/etc/bridge/backends.json"
 }
