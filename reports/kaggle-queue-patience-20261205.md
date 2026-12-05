@@ -33,3 +33,32 @@ claim nonce TTL=7200；register 按 since_push 计）都与「长排队」不相
   代码默认同时改为 5）。
 - `tests/test_claim.py` / `tests/test_kaggle_lease.py`：更新并新增定向单测（见下）。
 - successor/退休逻辑不变；`queue_latency_s` 仍按 push 起计，记录不变。
+
+## 自测证据（定向单测）
+
+`python3 -m pytest tests/test_claim.py tests/test_kaggle_lease.py -q` → **88 passed**（改动后全绿）。
+
+- V1 排队耐心：`test_queued_5h_then_running_activates_without_register_timeout` —— 排队 5h-1min 仍
+  STARTING（21600 内不退休）；第 5 小时首次 RUNNING 正常激活为 ACTIVE，`started_at` 记录首次
+  RUNNING 时刻，`queue_latency_s`=5h；启动后 20 分钟 reconcile 仍 ACTIVE、无 lost_reason（不误杀）。
+- V2 register 按 started_at 计：`test_register_timeout_counts_from_started_at` —— started_at 后
+  20 分钟不判死，31 分钟（>1800s）仍 STARTING 判 `register_timeout`。
+  `test_register_timeout_falls_back_to_pushed_at_without_started_at` —— 旧记录无 started_at 回退
+  pushed_at，恰好到点未超、+1s 判 register_timeout。
+- V3 claim TTL：`test_claim_ttl_probe_5400_passthrough_25200_issued_25201_rejected` —— 5400 原样、
+  25200 原样签发、25201 与 99999 均抛 ValueError 被拒且不落盘（pending 数不变）。
+- V4 queue 退休语义：`test_queue_timeout_at_21600_retires_queued_kernel` —— QUEUED 满 21600s 判
+  `queue_timeout` 退休，`queue_latency_s`=21600；21600-1s 仍 STARTING。
+- 默认值锁定：`test_timeout_defaults_queue_patience_20261205` 断言 21600/1800/25200 与
+  claim_ttl >= queue + register，以及 `DEFAULT_MAX_CONCURRENT == 5`。
+
+## 双侧对账（改动树 vs main 基线 f5260ef）
+
+主对账（双侧一致 `--ignore=tests/test_snt2_hazard_estimator.py`，timeout 1500s）：
+
+- feat 分支 3c75864：**25 failed / 1247 passed**（329.4s）
+- main 基线 f5260ef：**25 failed / 1243 passed**（328.8s）
+- 失败集逐条 sort 后 diff：**对称差 0**（25 条 FAILED 双侧完全一致；passed 差 4 = 本 lane 新增单测）
+
+慢文件单独双侧对账（timeout 1200s）：`tests/test_snt2_hazard_estimator.py` 双侧均 **9 passed**
+（feat 550.7s / main 557.2s）。
