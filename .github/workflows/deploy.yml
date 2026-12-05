@@ -72,6 +72,11 @@ jobs:
       - name: 新 bundle 评测门（eval Tier A/B 30/30）
         run: node eval/runner.mjs --mode reference
 
+      # MCP 白名单配置面回归（纯静态）：KV 绑定 MCP_SERVERS_KV 必须在 wrangler.toml 里、
+      # CI seed 必须在部署之前、部署后必须有线上验证。缺绑定会静默让「写 KV 即生效」失效。
+      - name: MCP 白名单配置面回归（KV 绑定/seed/验证三件套）
+        run: bash tests/run_mcp_kv_wiring_20261205.sh
+
       # v18–v48 回测 pin 到 P0 旧 bundle（仍随 public/assets 部署）；
       # live 新 bundle 的门在上面三步。
       - name: HookBus v18 证据化自检回测
