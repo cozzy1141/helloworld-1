@@ -27,4 +27,17 @@
   provider 子对象逐项带 `shadow_only=True`。
 - 生产参数、部署与 main 合并均未执行。
 
-<!-- append-next -->
+## 改动清单与定向测试
+
+- `harness/recalibrate.py`：为空校准曲线的 Φ 输出增加 `stale=True`，并保留
+  Φ 当前值/新值；再标定项、τ 矩阵容器及 provider 子项均显式标记
+  `shadow_only=True`。
+- `tests/test_recalibrate.py`：新增空 Φ stale 且保现值断言；新增四个
+  `items`、τ 矩阵容器和各 provider 子项的逐项 shadow-only 断言；已有
+  newsvendor 缺省分位数据 stale 断言保留并锁定。
+- 提交并推送检查点：
+  `725cb13482c62c5aa6b2f511146194c1edb9a5f6`（实现）、
+  `f685837236cb48a47bf86ed291a8469ca6da0e4f`（定向断言）。
+- 定向命令：`PYTHONPATH=harness python3 -m pytest tests/test_recalibrate.py -q`。
+- 定向结果：**8 passed in 0.11s**，rc=0。
+
