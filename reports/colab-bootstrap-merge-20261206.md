@@ -147,4 +147,9 @@
 
 实际落点 = 远端 `main`（合入）与 `merge/colab-bootstrap-20261206`（同尖 ff 双写记录链）；后端 = GitHub 显式远端，运行主机名 `c781f8d0c7f3`。范围声明：只合入，未部署、未拉镜像、未启 kernel、未改预算/probe/spec，启用门保持关闭；保活/H3 合入排本刀后。
 
+### 推后回读验证（终稿提交后追加，tip-independent）
+
+- 终稿提交 `236c5d7c2a672c72d79cfac03fa6c34ddcb8323e` push 后实测快照：`refs/heads/main` = `refs/heads/merge/colab-bootstrap-20261206` = `236c5d7…`（同尖，range `fd68d77..236c5d7` ff 双推）；`refs/heads/feat/colab-blocking-bootstrap-20261205` 仍 `8825da3a…`。
+- 本追加段提交后 main 尖只会因本文件文档提交 ff 前进；判据不变：M=`33ba7b5` 与原 feat `8825da3a` 为 `origin/main` 祖先（Seg4 已验 rc=0）、`90c0dde` 为祖先、无强推；最终尖以收尾 `ls-remote` 回读为准（收尾消息报告）。marker 行保持全文唯一并居文末。
+
 COLAB-BOOTSTRAP-MERGE-DONE
