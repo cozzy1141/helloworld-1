@@ -32,6 +32,10 @@ RECORD_MODE_PROVIDERS = frozenset({"modelscope"})
 COLAB_SENTINEL_ACCOUNTS = ("cozzy1147", "cozzy1180")
 PI_VERSION_ENV = "PI_VERSION"
 EVENT_LOG_ENV = "COLAB_LAB_SENTINEL_EVENT_LOG"
+#: 哨兵接线事件名（V3 调和）：接线点一律经 SNT-1 ``survival_log.record`` 落到统一
+#: 生存日志，不开旁路文件、不新造并行通道。
+SENTINEL_EVENT_REGIME = "regime"        # 租约起始时的哨兵 regime 记账（record 模式只观测）
+SENTINEL_EVENT_LOST = "sentinel_lost"   # 哨兵租约 lost 且 successor 已抑制（非 EVENT_DEATH，避免与 _retire 已写的 death 行重复计数）
 
 
 def _number(value: Any, default: float = 0.0) -> float:
@@ -157,12 +161,36 @@ def takeover_allowed(rec: dict[str, Any], marker: Any = None) -> bool:
     return str(rec.get("status") or "").lower() == LEASE_LOST
 
 
-def drain_exempt(rec: dict[str, Any]) -> bool:
-    """Colab sentinel accounts are exempt from drain (排空豁免)."""
+def drain_exempt(rec: dict[str, Any], marker: Any = None) -> bool:
+    """Colab sentinel accounts are exempt from drain (排空豁免).
+
+    When ``marker`` is provided the marker is the single authority: the lease
+    must additionally have a matching ``provider: colab`` row in the marker.
+    A missing/empty marker authorises nothing (behaviour stays identical to the
+    pre-wiring baseline), and a lease record's historical ``sentinel`` /
+    ``skip_drain`` flags can never re-enable the exemption on their own.
+
+    Without ``marker`` the legacy account-only check is kept for direct callers
+    (e.g. ``mark_colab_sentinel``) that operate on a live record.
+    """
     if sentinel_provider(rec) != "colab":
         return False
     account = str(rec.get("account") or rec.get("id") or "")
-    return colab_sentinel_account(account)
+    if not colab_sentinel_account(account):
+        return False
+    if marker is None:
+        return True
+    rows = normalize_marker(marker).get("leases", {})
+    if not rows:
+        return False
+    rid = str(rec.get("id") or "")
+    for key in (rid, account):
+        if not key:
+            continue
+        row = rows.get(key)
+        if isinstance(row, dict) and str(row.get("provider") or "colab").lower() == "colab":
+            return True
+    return False
 
 
 def mark_colab_sentinel(rec: dict[str, Any]) -> dict[str, Any]:
@@ -264,7 +292,12 @@ def record_event(
     now: float | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    """Append one JSONL event row carrying pi_version and regime fields."""
+    """Legacy helper: append one JSONL row carrying pi_version and regime fields.
+
+    V3 调和（SNT-3 接线合入）：生产接线点**不得**再走本函数写旁路文件
+    （``COLAB_LAB_SENTINEL_EVENT_LOG`` 未设时事件会被静默丢弃）。租约接线统一经
+    SNT-1 ``survival_log.record`` 发出，本函数仅保留给离线单测/工具直调。
+    """
     row: dict[str, Any] = {
         "ts": int(now if now is not None else time.time()),
         "event": str(event),

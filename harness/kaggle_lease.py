@@ -50,6 +50,7 @@ if str(HARNESS_DIR) not in sys.path:
 
 import claim  # noqa: E402
 import config  # noqa: E402
+import sentinel  # noqa: E402
 import survival_log  # noqa: E402
 
 # —— 常量 ——
@@ -741,6 +742,33 @@ class KaggleLeaseController:
         self._now = now
         self._last_error = ""
 
+    def _sentinel_marker(self) -> dict[str, Any]:
+        return sentinel.load_marker()
+
+    def _apply_sentinel(self, rec: dict[str, Any], marker: dict[str, Any], now: float) -> None:
+        if not sentinel.is_sentinel(rec, marker):
+            return
+        rec["provider"] = "kaggle"
+        rec["sentinel"] = True
+        sentinel.apply_policy(rec, now)
+        rec["sentinel_mode"] = sentinel.kaggle_sentinel_mode(rec)
+        row = sentinel.marker_lease(marker, str(rec.get("id") or ""))
+        if row is not None and row.get("since"):
+            rec.setdefault("sentinel_since", row["since"])
+
+    def _settle_lost_sentinel(self, rec: dict[str, Any], marker: dict[str, Any]) -> None:
+        if sentinel.is_sentinel(rec, marker):
+            rec["successor_needed"] = sentinel.takeover_allowed(rec, marker)
+            self.store.upsert(rec)
+
+    def _sentinel_slot(self, account: KaggleAccount, marker: dict[str, Any]) -> int | None:
+        rows = marker.get("leases") if isinstance(marker, dict) else None
+        enabled = isinstance(rows, dict) and any(
+            isinstance(row, dict) and str(row.get("provider") or "kaggle").lower() == "kaggle"
+            for row in rows.values()
+        )
+        return sentinel.sentinel_slot(account.max_concurrent, enabled=enabled)
+
     # —— 账号 / 环境 ——
 
     def _env(self, account: KaggleAccount, nonce: str = "") -> dict[str, str]:
@@ -876,7 +904,10 @@ class KaggleLeaseController:
             "predecessor": (predecessor or {}).get("id") or "",
             "nonce_dataset": nonce_dataset.ref if nonce_dataset is not None else "",
             "nonce_dataset_deleted_at": 0,
+            "provider": "kaggle",
+            "generation": _as_int((predecessor or {}).get("generation"), 0) + 1,
         }
+        self._apply_sentinel(rec, self._sentinel_marker(), now)
         self.store.upsert(rec)
         _log(f"started account={account.slug} backend={rec['backend']} ref={rec['ref']}")
         survival_log.record(
@@ -939,8 +970,11 @@ class KaggleLeaseController:
 
         since_push = now - _as_float(rec.get("pushed_at"))
         # 1) kernel 终态 → 死亡
+        marker = self._sentinel_marker()
+        self._apply_sentinel(rec, marker, now)
         if status in ("complete", "error", "canceled", "failed"):
             self._retire(rec, f"kernel_{status}", now, lost=True)
+            self._settle_lost_sentinel(rec, marker)
             return
         # 2) QUEUED 超时 → 判 queue_timeout（attempt3：>69 分钟仍 QUEUED，health 503）。
         #    push->active 预算 8 分钟；15 分钟仍排不上就没必要继续等，直接接班。
@@ -957,11 +991,13 @@ class KaggleLeaseController:
                     f"limit={self.cfg.queue_timeout_s}s"
                 )
                 self._retire(rec, "queue_timeout", now, lost=True)
+                self._settle_lost_sentinel(rec, marker)
                 return
         # 3) REGISTER 超时 → 死亡
         if rec.get("status") == LEASE_STARTING and since_push > self.cfg.register_timeout_s:
             # queued/unknown 都算没 REGISTER 上；控制面没等到 bridge serve 心跳。
             self._retire(rec, "register_timeout", now, lost=True)
+            self._settle_lost_sentinel(rec, marker)
             return
         if rec.get("status") == LEASE_STARTING and status == "running":
             rec["queue_latency_s"] = int(max(0.0, since_push))
@@ -991,7 +1027,7 @@ class KaggleLeaseController:
             return
 
         # 5) 11h 主动排空：标 draining，等空后删 kernel
-        if now >= _as_float(rec.get("drain_at")):
+        if now >= _as_float(rec.get("drain_at")) and not rec.get("skip_drain"):
             if not rec.get("draining"):
                 rec["draining"] = True
                 rec["draining_since"] = int(now)
@@ -1087,10 +1123,14 @@ class KaggleLeaseController:
             r.get("account") for r in self.store.all() if r.get("successor_needed")
         }
         started = 0
+        marker = self._sentinel_marker()
         for account in self.accounts:
             if not account.enabled or account.slug in pending_accounts:
                 continue
+            reserved = self._sentinel_slot(account, marker)
             for slot in range(account.max_concurrent):
+                if slot == reserved:
+                    continue  # marker-enabled slot 2 remains the sentinel placeholder
                 if self._holding(account, slot) is not None:
                     continue
                 if self._start_lease(account, now, slot=slot) is not None:

@@ -29,6 +29,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+import sentinel
+
 # 租约状态（与 executor_lease.py 保持一致）
 STARTING = "starting"
 ACTIVE = "active"
@@ -230,6 +232,10 @@ class LeaseView:
     #: 死亡已确认（探活 lost / relay death event 落到终态）：可以立即释放
     #: 账号槽位，不等 ``unassign_after_s``。状态不明（stopped）时保持 False。
     death_confirmed: bool = False
+    #: 历史哨兵标记（由 ``mark_colab_sentinel`` 写进租约记录）。仅供审计/读回；
+    #: 排空豁免只认 marker，**不会**据这些历史字段重新启用（见 ``_drain_exempt_ids``）。
+    sentinel: bool = False
+    skip_drain: bool = False
 
 
 @dataclass(frozen=True)
@@ -816,7 +822,32 @@ def _in_rotation_lead_window(
     return False
 
 
-def _active_should_drain(active: LeaseView, now: float, cfg: RotationConfig) -> bool:
+def _drain_exempt_ids(
+    leases: Iterable[LeaseView], marker: Any = None
+) -> frozenset[str]:
+    """marker 授权为排空豁免的租约 id 集合（Colab 哨兵账号）。
+
+    只认 marker（经 ``sentinel.load_marker()`` 载入并归一的 v2 形状）：
+
+    * marker 缺失/空（``{"leases": {}}``）→ 返回空集，于是 plan 行为与接线前
+      **逐字等价**（照常按临期/降级产生 MarkDraining）；
+    * 只有租约记录上的历史 ``sentinel`` / ``skip_drain`` 字段而 marker 缺失时，
+      不会据此重新启用豁免（这两个字段不参与判定）。
+    """
+    rows = sentinel.normalize_marker(marker).get("leases", {}) if marker is not None else {}
+    if not rows:
+        return frozenset()
+    exempt: set[str] = set()
+    for view in leases:
+        rec = {"id": str(view.id), "account": str(view.account), "provider": "colab"}
+        if sentinel.drain_exempt(rec, marker):
+            exempt.add(str(view.id))
+    return frozenset(exempt)
+
+
+def _active_should_drain(
+    active: LeaseView, now: float, cfg: RotationConfig
+) -> bool:
     """当前 active 是否到了可以交接的时候。
 
     * 已 draining：继续交接流程；
@@ -825,6 +856,9 @@ def _active_should_drain(active: LeaseView, now: float, cfg: RotationConfig) -> 
 
     健康且 remaining > lead_s 的 active **绝不**因为 warm READY 就被 draining，
     否则常驻 warm 会让每次 warm 就绪都把健康的 active 踢掉。
+
+    排空豁免（Colab 哨兵账号）由 ``_plan_rotation`` 在 MarkDraining 决策处单独
+    识别（见 ``drain_exempt_ids``），本函数保持纯函数。
     """
     if active.draining:
         return True
@@ -1128,8 +1162,12 @@ def plan(
     backend_load: dict[str, dict[str, Any]] | None = None,
     unreachable_backends: Iterable[str] = (),
     creates_last_hour: int = 0,
+    marker: dict[str, Any] | None = None,
 ) -> Plan:
     """``_plan_impl`` 的结果再过一遍全局创建速率熔断（P0-1）。"""
+    if marker is None:
+        # 标记加载统一走 sentinel.load_marker()（缺失/空文档归一为 {"leases": {}}）。
+        marker = sentinel.load_marker()
     out = _plan_impl(
         now,
         cfg,
@@ -1139,6 +1177,7 @@ def plan(
         rescued_leases=rescued_leases,
         backend_load=backend_load,
         unreachable_backends=unreachable_backends,
+        marker=marker,
     )
     _apply_create_rate_limit(out, cfg, creates_last_hour)
     return out
@@ -1154,6 +1193,7 @@ def _plan_impl(
     rescued_leases: Iterable[str] = (),
     backend_load: dict[str, dict[str, Any]] | None = None,
     unreachable_backends: Iterable[str] = (),
+    marker: dict[str, Any] | None = None,
 ) -> Plan:
     """给出一轮轮转 + pool 应该执行的动作。
 
@@ -1196,6 +1236,7 @@ def _plan_impl(
         leases,
         active_sessions=active_sessions,
         rescued_leases=rescued_leases,
+        marker=marker,
     )
     if not cfg.enabled:
         return out
@@ -1350,6 +1391,7 @@ def _plan_rotation(
     *,
     active_sessions: int | None = None,
     rescued_leases: Iterable[str] = (),
+    marker: dict[str, Any] | None = None,
 ) -> Plan:
     """纯轮转决策（原来的 ``plan()`` 主体）。"""
     out = Plan(now=now)
@@ -1360,6 +1402,8 @@ def _plan_rotation(
     active = _pick_active(leases)
     warm = _pick_warm(leases)
     out.active, out.warm = active, warm
+    # Colab 排空豁免：只认 marker 授权（空/缺 marker → 空集 → 行为与接线前逐字等价）。
+    drain_exempt_ids = _drain_exempt_ids(leases, marker)
     # 近期失败过的 warm 账号不能在同一条决策里被再次选中；否则 warm bootstrap
     # 失败后会立即在同一账号上重试，连续撞 412/惩罚态。
     # “近期”= FAILED_LEASE_EXCLUDE_S 窗口内（与 bring-up 退避上限对齐）：租约
@@ -1539,6 +1583,12 @@ def _plan_rotation(
     # active 会被常驻 warm 每 tick 踢下去。
     if warm and warm.status == ACTIVE:
         if not active.draining:
+            # Colab 排空豁免：marker 命中则永不主动 MarkDraining（后续 tick 不会再
+            # 产生），让哨兵账号自然到期后由 failover 接管；空/缺 marker → 空集，
+            # 与接线前逐字等价。
+            if str(active.id) in drain_exempt_ids:
+                out.reason = "warm ready, active drain-exempt"
+                return out
             if not _active_should_drain(active, now, cfg):
                 out.reason = "warm ready, active healthy"
                 return out

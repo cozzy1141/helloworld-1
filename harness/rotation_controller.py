@@ -2702,6 +2702,9 @@ class RotationController:
                         rec.get("started") is not None
                         and str(rec.get("status") or "") in (rot.FAILED, rot.LOST)
                     ),
+                    # 历史哨兵字段：只读回供审计；排空豁免只认 marker，plan 不据它启用。
+                    sentinel=bool(rec.get("sentinel")),
+                    skip_drain=bool(rec.get("skip_drain")),
                 )
             )
         return views

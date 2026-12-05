@@ -58,6 +58,7 @@ if str(HARNESS_DIR) not in sys.path:
 
 import claim  # noqa: E402
 import config  # noqa: E402
+import sentinel  # noqa: E402
 import survival_log  # noqa: E402
 
 # —— 常量 ——
@@ -1363,6 +1364,63 @@ class ModelscopeLeaseController:
         self._now = now
         self._last_error = ""
 
+    def _sentinel_marker(self) -> dict[str, Any]:
+        return sentinel.load_marker()
+
+    def _sentinel_row(self, rec: dict[str, Any], marker: dict[str, Any]) -> dict[str, Any] | None:
+        if not sentinel.is_sentinel(rec, marker):
+            return None
+        return sentinel.marker_lease(marker, str(rec.get("id") or "")) or {}
+
+    def _record_sentinel_event(
+        self, rec: dict[str, Any], marker: dict[str, Any], event: str, now: float
+    ) -> None:
+        """哨兵接线事件统一经 SNT-1 ``survival_log.record`` 发出（V3 调和）。
+
+        接线初版走 ``sentinel.regime_event`` / ``sentinel.record_event`` 写
+        ``COLAB_LAB_SENTINEL_EVENT_LOG`` 旁路 JSONL（且该 env 默认未设时事件被静默
+        丢弃）。V3 调和后本接线点不再开任何旁路文件，全部按 SNT-1 已合入的 schema
+        （ts/ts_iso/provider/account/lease_id/seq/event/data）落统一生存日志。
+
+        事件名映射（见 ``sentinel.SENTINEL_EVENT_*``）：
+
+        * ``regime`` → ``SENTINEL_EVENT_REGIME``（data.regime="record"）；
+        * ``lost``   → ``SENTINEL_EVENT_LOST``（**不用** ``survival_log.EVENT_DEATH``：
+          ``_retire(lost=True)`` 已写过 death 行，再写会让死亡计数重复）。
+        """
+        row = self._sentinel_row(rec, marker)
+        if row is None:
+            return
+        data: dict[str, Any] = {
+            "sentinel": True,
+            "mode": str(row.get("mode") or ""),
+            "pi_version": sentinel.detect_pi_version(),
+        }
+        if event == "regime":
+            name = sentinel.SENTINEL_EVENT_REGIME
+            data["regime"] = "record"
+        else:
+            name = sentinel.SENTINEL_EVENT_LOST
+            data["cause"] = f"sentinel_{event}"
+            data["lost"] = True
+            data["successor_needed"] = False
+        survival_log.record(
+            "modelscope",
+            rec.get("account") or "",
+            str(rec.get("id") or ""),
+            name,
+            data,
+            ts=now,
+        )
+
+    def _settle_lost_sentinel(self, rec: dict[str, Any], marker: dict[str, Any], now: float) -> None:
+        if self._sentinel_row(rec, marker) is None:
+            return
+        if sentinel.provider_mode(sentinel.sentinel_provider(rec)) == "record":
+            rec["successor_needed"] = False
+            self.store.upsert(rec)
+            self._record_sentinel_event(rec, marker, "lost", now)
+
     # —— 账号 / 站点 ——
 
     def _site(self, account: MsAccount | None) -> SiteConfig | None:
@@ -1507,6 +1565,7 @@ class ModelscopeLeaseController:
             "predecessor": (predecessor or {}).get("id") or "",
         }
         self.store.upsert(rec)
+        self._record_sentinel_event(rec, self._sentinel_marker(), "regime", now)
         self._last_error = ""
         _log(f"started id={rec['id']} backend={rec['backend']} space={space.name}")
         survival_log.record(
@@ -1524,12 +1583,15 @@ class ModelscopeLeaseController:
         space = self._space(rec)
         rec["wake_attempts"] = _as_int(rec.get("wake_attempts")) + 1
         rec["sleeping_at"] = int(now)
+        marker = self._sentinel_marker()
         if rec["wake_attempts"] > self.cfg.max_wake_attempts:
             self._retire(rec, "wake_exhausted", now, lost=True)
+            self._settle_lost_sentinel(rec, marker, now)
             return
         limit = account.max_deploys_per_day or self.cfg.max_deploys_per_day
         if not self.budget.consume(account.slug, now, limit):
             self._retire(rec, "budget_exhausted", now, lost=True)
+            self._settle_lost_sentinel(rec, marker, now)
             return
         try:
             # 旧实例已销毁，老 nonce 也已消费：重建前必须换一枚新 nonce。
@@ -1544,6 +1606,7 @@ class ModelscopeLeaseController:
         except Exception as exc:  # noqa: BLE001
             rec["last_error"] = _redact(f"wake_failed:{type(exc).__name__}")
             self._retire(rec, "wake_failed", now, lost=True)
+            self._settle_lost_sentinel(rec, marker, now)
             return
         rec["status"] = LEASE_STARTING
         rec["deployed_at"] = int(now)
@@ -1619,11 +1682,14 @@ class ModelscopeLeaseController:
             self._wake(rec, account, api, now)
             return
         # 2) 平台失败 / 已停 → 死亡
+        marker = self._sentinel_marker()
         if platform in PLATFORM_FAILED:
             self._retire(rec, f"platform_{platform}", now, lost=True)
+            self._settle_lost_sentinel(rec, marker, now)
             return
         if platform == PLATFORM_STOPPED:
             self._retire(rec, "platform_stopped", now, lost=True)
+            self._settle_lost_sentinel(rec, marker, now)
             return
         # 3) 运行中 / 启动中 / 未知
         if platform == PLATFORM_RUNNING:
@@ -1652,11 +1718,13 @@ class ModelscopeLeaseController:
             if now - _as_float(rec.get("deployed_at")) > self.cfg.register_timeout_s:
                 self.store.upsert(rec)
                 self._retire(rec, "register_timeout", now, lost=True)
+                self._settle_lost_sentinel(rec, marker, now)
                 return
         else:  # unknown
             if now - _as_float(rec.get("deployed_at")) > self.cfg.register_timeout_s:
                 self.store.upsert(rec)
                 self._retire(rec, "register_timeout", now, lost=True)
+                self._settle_lost_sentinel(rec, marker, now)
                 return
 
         # 4) 12h 硬上限
