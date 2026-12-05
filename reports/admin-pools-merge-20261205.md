@@ -10,11 +10,17 @@
 
 ## Rebase conflict disposition
 
-Pending.
+- Candidate `455711d` rebased onto main `7d76c25` as `6cc58d4`.
+- Git reported 36 replayed commits and zero conflicts.
+- Changed paths are limited to `harness/admin_app.py`, `harness/admin_pools.py`, `harness/admin_ui.html`, the pool tests/evidence scripts, and pool reports.
+- `harness/sentinel.py` and `harness/kaggle_lease.py` have zero candidate diff; SNT-3 and Kaggle foldback remain from main unchanged.
 
 ## Bilateral pytest accounting
 
-Pending.
+- Main: 1,197 passed, 25 failed, 1,222 collected.
+- Candidate: 1,197 passed, 25 failed, 1,222 collected.
+- Failure-set symmetric difference: 0; all 25 failures are the pre-existing missing `mcp_server_colab_exec` environment dependency.
+- Candidate pool-directed run: `tests/test_admin_leased_pools.py` passed (70); `tests/test_admin_app.py` had 1 environment-only optional-dependency assertion failure and 70 other tests passed.
 
 ## Image and smoke evidence
 
