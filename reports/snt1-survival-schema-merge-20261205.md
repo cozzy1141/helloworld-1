@@ -44,3 +44,15 @@ SNT1-MERGE-SEG0
 - 回滚恒等：回滚目标 `a9447b91e20074f3ef794a8559ce7125accaaa16`；候选 merge 第一父为 seg0，seg0 第一父为该基线。
 
 SNT1-MERGE-CHECKPOINT
+
+## 终稿
+
+- main 已从 `a9447b91e20074f3ef794a8559ce7125accaaa16` 普通 fast-forward 至合入头 `91c13a9920a35829050fad3ea1b7819cde7ef159`，并以显式远端回读确认。
+- 双侧全量：候选 `1236 passed / 25 failed`，基线 `1219 passed / 25 failed`；总量差 17 来自新增 `tests/test_survival_log.py`，该 17 项全部通过。
+- 失败节点机器化对账：候选减基线为空、基线减候选为空、对称差 `0`。
+- 定向验证：`tests/test_survival_log.py` → `17 passed`。
+- 启用门结论：`floor.include_leased_pools` 未被触碰并保持关闭；储备不计入 floor 的既有语义保持；`evaluate_supply` 默认 `enabled=False`。
+- 回滚点：`a9447b91e20074f3ef794a8559ce7125accaaa16`；候选合入提交第一父链保持该回滚恒等。
+- Docker/GHCR：本任务不执行本地打包，按交接由监督执行。
+
+SNT1-MERGE-DONE
