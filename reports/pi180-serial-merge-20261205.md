@@ -58,3 +58,30 @@ main × feat：`git merge-tree --write-tree --messages main feat`，rc=0，
 各含 pi 1.8.0；`harness/artifacts-colab.json` 与 `harness/modelscope_lease.py`
 各含完整 bundle SHA-256 `a5d0223886245cfc848efdfd2057c275423e028fd4d13c914c00f6e19326630b`；
 旧 `c3834966` 命中为 0。当前树未出现冲突标记。
+
+## 段 4：双侧测试对账
+
+基线 worktree `/tmp/pi180-wt-main`（31c03b7）与候选 worktree
+`/tmp/pi180-wt-candidate`（2eeb2a8）均完成全量 `pytest -q`：各
+1197 passed、25 failed；失败集对称差为 0，候选无新增失败。共同失败集如下：
+`tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status`；
+`tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store`、
+`test_expired_without_refresh_token`、`test_get_account_token_no_token`、
+`test_get_account_token_refreshes`、`test_get_account_token_valid`、
+`test_install_patches_both_modules`、`test_valid_creds_no_refresh`；
+`tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env`；
+`tests/test_env_report.py::CollectHostTest::test_keys_present`、`test_runtime_quirks_keys`；
+`tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2`、
+`test_no_args_returns_2`、`test_url_without_code_returns_2`；
+`tests/test_login_start.py::PkceTest::test_charset_and_length`、`test_pair_consistent`、
+`test_random_each_time`、`test_redirect_uri`；
+`tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases`、
+`test_success_releases`；
+`tests/test_run_remote.py::MainTest::test_main_artifact_written`、
+`test_main_remote_failure_rc`、`test_main_returns_remote_rc`、`test_no_args_returns_2`、
+`test_template_executes_locally`。失败原因为两侧共同的环境依赖缺少
+`mcp_server_colab_exec` 等，未由本 lane 引入。
+
+pin 定向子集（`test_kaggle_lease.py test_claim.py test_executor_lease.py`）
+两侧均通过：165 passed（基线 30.46s，候选 32.26s）。
+推 main 硬门：全量失败集对称差=0，pin 子集双侧全绿，允许进入推前复核。
