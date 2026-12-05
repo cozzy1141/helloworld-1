@@ -1,0 +1,30 @@
+# SNT-4 V2/V4 修复独立复验接力报告
+
+## 范围与 Gate0
+
+- 任务：SNT-4 模型回填/再标定 V2 stale 契约、V4 shadow-only 契约的分支-only 复验。
+- 显式远端：`https://github.com/stickland1101/colab-lab.git`。
+- 工作分支：`feat/snt4-recalibration-20261204`。
+- Gate0 远端实测：`main=168c5a9ccf3224051d6981b0954d0c4151f4f26a`。
+- Gate0 远端目标分支：`d636214b19c1f20315160c1681fd8bca50646b07`。
+- 凭据安装：从 `/work/credstage/.git-credentials` 复制到
+  `~/.config/git/credentials`，仅核验 `size=397`、`mode=600`，未读取内容。
+- `git ls-remote`：rc=0；未从租约文件推断远端。
+- 落点工作树：`/work/colab-lab-snt4fix3`，`tree:0` 克隆并跟踪
+  `origin/feat/snt4-recalibration-20261204`。
+- 实际执行后端：本地 pi 工作树；未使用远端执行器。
+- 抢救检查点已存在：`d636214`；本回合未重做已推检查点。
+
+## V2/V4 修复证据
+
+- V2 `recalibrate_phi([] , current_phi=x)` 返回 `stale=True`，并保留
+  `current=x`、`new=x`。
+- V2 `newsvendor_target` 在缺省有效时长分位数据时返回显式
+  `stale=True`，基荷结果保持 `None`。
+- V4 `result["items"]` 中 phi、RUL、接班、newsvendor 四项逐项带
+  `shadow_only=True`。
+- V4 `result["tau_matrix"]` 带 `shadow_only=True`，其 `matrix` 中每个
+  provider 子对象逐项带 `shadow_only=True`。
+- 生产参数、部署与 main 合并均未执行。
+
+<!-- append-next -->
