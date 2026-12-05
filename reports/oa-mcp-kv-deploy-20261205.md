@@ -1,9 +1,10 @@
 # OA MCP 白名单 · 部署路线更正与 KV seed 落地 — 2026-12-05
 
 - 分支: `chore/oa-mcp-kv-seed-20261205`
-- 基线: `origin/main @ e47c6e3`（`Merge OA-MCP whitelist registration ... [skip ci]`）
-- 状态: **骨架（段0/段1/段2 完成，段3 合入待 3199 收口，段4 生产验证待 Actions 绿）**
-- marker: `OA-MCP-KVDEPLOY-DONE`（终稿，末行；本骨架阶段尚未打）
+- 基线: `origin/main @ e47c6e3`（`Merge OA-MCP whitelist registration ... [skip ci]`）；合入时 main 已前进到
+  `b690a4b`（3199 Pyodide 合入刀落地的最后一个提交），本分支已 rebase 到它
+- 状态: **终稿 — 已合入 main 并完成生产验证（见段3/段4）**
+- marker: `OA-MCP-KVDEPLOY-DONE`（末行）
 
 本 lane 目标：把 3176 lane（`reports/oa-mcp-whitelist-20261204.md`）登记的 2 个 MCP 上游
 （deepwiki / context7）真正弄上生产面，并留下可复验的判据与回滚路径。
@@ -95,22 +96,58 @@ Pyodide 修复分支 `fix/oa-pyodide-fs-persist-20261204` 亦未触及 `wrangler
 （其 `deploy.yml` 差异纯属「基于旧 main」，合入时 main 侧变更不成冲突面）。仍需在
 3199 落地后以新 main 头 rebase + 复跑本段验证。
 
-## 段3 合入（待 3199 收口后）
+## 段3 合入（已完成，串行门按序通过）
 
-- 预备分支已推送：`chore/oa-mcp-kv-seed-20261205` @ `c81e0e5`（两个提交：改动 + 配置面回归）
-- 前置：`git ls-remote origin refs/heads/main` 前进（3199 落地）→ 本分支 rebase 到新 main →
-  本地复跑：`bash tests/run_mcp_kv_wiring_20261205.sh`、`tests/oa_mcp_whitelist_20261204.test.ts`（9/9）、
-  `npx wrangler deploy --dry-run`（确认双 KV 绑定仍被识别）→ 推 main
-- 提交信息**不带 `[skip ci]`**，以便 push 即触发 CI → 部署
-- 待补：合入 commit sha、Actions run 结论
+- 串行门全程遵守：`e47c6e3` → 轮询期间**未写 main**；3199 的复验门先由 IN-PROGRESS 转
+  `OA-PYODIDE-REVERIFY2-DONE`（`35e08a1`），再由 3199 本刀合入 main：`0e870b0`（修复合入） +
+  `b690a4b`（块②全套件对账）。`git ls-remote` 确认 main = `b690a4b` 后才动 main。
+- 等它的 CI 跑完再推：3199 那次 push 的 run `47456381528` 为 `completed success`（含部署+冒烟）
+  之后才推本分支，避免 `concurrency.cancel-in-progress` 把串行写者的验证打断。
+- rebase 后本地复跑全绿：
+  - `bash tests/run_mcp_kv_wiring_20261205.sh` → 5/5
+  - `tests/oa_mcp_whitelist_20261204.test.ts`（tsc 编译后 node --test）→ 9/9
+  - `npx wrangler deploy --dry-run` → 绑定表含 `env.LOG_KV` 与 `env.MCP_SERVERS_KV`（同 id）
+- 合入：`b690a4b..30aaf09` fast-forward 推 `HEAD:main`，**提交信息不带 `[skip ci]`** → push 即触发
+  CI+部署。push 时 main 头：`30aaf09`。
+- Actions（run `47457326429`，head `30aaf09`）：`ci` **success** → `deploy-production` **success**；
+  关键步骤逐步全绿：
+  - `ci` #11 `MCP 白名单配置面回归（KV 绑定/seed/验证三件套）` → success
+  - `deploy-production` #5 `MCP 白名单 KV seed（幂等）` → success
+  - #6 `部署到 Cloudflare（one-agent）` → success；#7 `线上冒烟验证` → success
+  - #8 `线上 MCP 白名单验证` → success
+- 日志摘录（部署 job，见 `oa-mcp-kv-deploy-20261205-evidence/ci-deploy-log-excerpt.txt`）：
+  ```
+  ==> [1/3] 目标 KV：binding=MCP_SERVERS_KV namespace=ad6f37cf40f447e0ab95863a4d0dee5d key=MCP_SERVERS
+  KV seed 校验通过：serverCount = 2
+  ==> MCP_SERVERS KV seed 完成（幂等；无需 redeploy 即生效）
+  env.MCP_SERVERS_KV (ad6f37cf40f447e0ab95863a4d0dee5d)             KV Namespace
+  ✅ _servers 装载: serverCount=2 origin=kv servers=['context7', 'deepwiki']
+  ==> 验证通过：白名单 2 项已在生产面生效，上游可 initialize/tools-list，首页正常
+  ```
 
-## 段4 生产验证（待 Actions 绿后）
+## 段4 生产验证（独立复验，不采信 CI 自证）
 
-- 待补：`_servers` 实测（`serverCount=2`、`origin="kv"`、ids 含 deepwiki/context7）
-- 待补：`POST /api/mcp/deepwiki` initialize + tools/list 实测报文摘要；context7 同
-- 待补：首页冒烟
-- 注：本 lane 无 gh 登录、看不到 Actions 日志，故以「生产面可观测状态」作为部署是否生效的判据
-  （KV 值变化无需 redeploy 即可生效 ⇒ `origin` 由 `default` 变 `kv` 是绑定+seed 双双成功的直接证据）
+验证时间 2026-12-05 00:59Z，证据目录 `reports/oa-mcp-kv-deploy-20261205-evidence/`：
+
+1. `GET /api/mcp/_servers`（同源 `Origin: https://agent.stickland.top`）→ **200**
+   `{"serverCount":2,"origin":"kv","servers":["context7","deepwiki"]}`（`servers-same-origin.json`）
+   - 匿名口径 → `{"serverCount":2,"origin":"kv"}`，**不下发 ids**（`servers-anonymous.json`）
+   - `origin:"kv"` 是「绑定上线 + KV key 写入」双双成功的直接证据（代码路径 KV > env；var 面仍为空）
+   - 响应未发 `access-control-allow-origin`（`vary: origin` 依旧）⇒ 跨源口径未放宽（`servers-headers.txt`）
+2. `POST /api/mcp/deepwiki`：`initialize` **200**（`text/event-stream`，`x-oa-mcp: worker`、
+   `x-oa-mcp-server: deepwiki`）→ `serverInfo {name:"DeepWiki", version:"4.0.2"}`，protocolVersion
+   `2025-03-26`，无 `mcp-session-id`（无状态）；`tools/list` **200** →
+   `[ask_wiki_question, read_wiki_contents, read_wiki_structure]`
+   （`deepwiki-initialize.txt` / `deepwiki-initialize-headers.txt` / `deepwiki-tools-list.txt`）
+3. `POST /api/mcp/context7`：`initialize` **200** → `serverInfo {name:"Context7", version:"4.9.4"}`；
+   `tools/list` **200** → `[resolve-library-id, query-docs]`（`context7-initialize.txt` / `context7-tools-list.txt`）
+4. 未登记 id 仍拒：`POST /api/mcp/notion` → **403** `MCP_SERVER_NOT_ALLOWED` + `serverCount:2`
+   （`not-allowed-403.json`）⇒ fail-closed 语义未变，只是白名单内容非空
+5. 首页冒烟：`GET /` → **200**（3153 bytes，渲染骨架 `id="app"` 在位，`home.html`）
+6. 脚本复验：`python3 scripts/verify_mcp_online.py https://agent.stickland.top` → **rc=0**，四项全绿
+
+与登记前对照：同一 URL 在 2026-12-05 00:0xZ 实测为 `{"serverCount":0,"origin":"default"}` +
+`POST /api/mcp/deepwiki → 403`；现为 `serverCount:2, origin:"kv"` + 两条上游可 initialize/tools-list。
 
 ## 段5 回滚
 
@@ -119,3 +156,18 @@ Pyodide 修复分支 `fix/oa-pyodide-fs-persist-20261204` 亦未触及 `wrangler
 - 绑定回滚：从 `wrangler.toml` 删 `MCP_SERVERS_KV` 块 → 下次部署生效；`LOG_KV` 绑定与日志面不受影响
 - 值守判据：回滚后 `GET /api/mcp/_servers` 应回 `serverCount:0, origin:"default"`（或旧值），
   且 `POST /api/mcp/deepwiki` 回 403 `MCP_SERVER_NOT_ALLOWED`
+- 不改代码的即时回滚演练（可选、无需部署）：用 `scripts/seed-mcp-kv.sh` 指向一个空对象文件
+  （`MCP_SERVERS_FILE=/tmp/empty.json`，`{}` 会被脚本拒绝 —— 属有意设计：空白名单请走「删键」，
+  避免把「配错成空」和「主动下线」混成同一个动作）
+
+## 段6 遗留与提醒
+
+- `MCP_SERVERS` 与 `LOG_KV` 共用同一命名空间（`ad6f37cf…`）：当前键面为 `rl:*`（限流，TTL 90s）
+  与裸键 `MCP_SERVERS`，无重叠、无枚举清理逻辑。若要隔离，改 `wrangler.toml` 里
+  `MCP_SERVERS_KV` 的 `id` 即可，脚本/CI/代码都不用动。
+- 本 lane 未新增任何 secret、未改 Worker 代码；`MCP_SERVERS` 值是纯 URL，不 attach 上游凭据，
+  S5=A 的 fail-open/attach-gate 口径不变。
+- 后续若再加 MCP 上游：改 `scripts/mcp-servers.json` → 推 main（或单独跑 seed 步骤）即可生效；
+  线上判据脚本的 `serverCount` 期望值需同步（当前硬编码 2）。
+
+OA-MCP-KVDEPLOY-DONE

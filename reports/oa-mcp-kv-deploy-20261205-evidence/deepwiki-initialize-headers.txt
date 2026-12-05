@@ -1,0 +1,18 @@
+HTTP/2 200 
+date: Sat, 05 Dec 2026 00:59:31 GMT
+content-type: text/event-stream
+content-length: 4117
+cache-control: no-cache, no-transform
+vary: origin
+access-control-allow-headers: content-type, accept, authorization, mcp-session-id, mcp-protocol-version, last-event-id, x-oa-session, x-trace-id
+access-control-allow-methods: POST, GET, DELETE, OPTIONS
+access-control-expose-headers: mcp-session-id, mcp-protocol-version, x-oa-mcp, x-oa-mcp-server, x-oa-mcp-auth, www-authenticate
+access-control-max-age: 86400
+x-oa-mcp: worker
+x-oa-mcp-server: deepwiki
+report-to: {"group":"cf-nel","max_age":604800,"endpoints":[{"url":"https://a.nel.cloudflare.com/report/v4?s=NZ185MAUgoMG4iOHycP%2B4hN6D%2BVxv5lt4Cqg50ixtF7SI8XmOpYsNN6GVH4kY%2BmhzMUlkqTdStrX61lvvifMgUNzPaemkZpggF5mil%2F9S9Lq7aWdaUARRVXYqBcdbD%2B8GwtVKxpG"}]}
+nel: {"report_to":"cf-nel","success_fraction":0.0,"max_age":604800}
+server: cloudflare
+cf-ray: a64f1bcd0dc6fe13-SIN
+alt-svc: h3=":443"; ma=86400
+

@@ -1,0 +1,16 @@
+HTTP/2 403 
+date: Sat, 05 Dec 2026 00:59:37 GMT
+content-type: application/json; charset=utf-8
+content-length: 109
+cache-control: no-store
+vary: origin
+access-control-allow-headers: content-type, accept, authorization, mcp-session-id, mcp-protocol-version, last-event-id, x-oa-session, x-trace-id
+access-control-allow-methods: POST, GET, DELETE, OPTIONS
+access-control-expose-headers: mcp-session-id, mcp-protocol-version, x-oa-mcp, x-oa-mcp-server, x-oa-mcp-auth, www-authenticate
+access-control-max-age: 86400
+report-to: {"group":"cf-nel","max_age":604800,"endpoints":[{"url":"https://a.nel.cloudflare.com/report/v4?s=STJQn970mQoTjKF9yXLpIfsrqvFMwhdOY%2BLv97hsph8VlUetShc%2FQVW1sfmcy8CihZ9U42UiYzbiGP3IECV3nedTiSQo%2BzssBe%2BvXOkXbuGPvMCUflKtlK4SB4Eg5O%2FR1NUT9m%2FV"}]}
+nel: {"report_to":"cf-nel","success_fraction":0.0,"max_age":604800}
+server: cloudflare
+cf-ray: a64f1bf5ead5d209-SIN
+alt-svc: h3=":443"; ma=86400
+

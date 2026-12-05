@@ -1,0 +1,304 @@
+﻿2026-12-05T00:57:12.6279512Z Current runner version: '2.338.2'
+##[group]Runner Image Provisioner
+Hosted Compute Agent
+Version: 20261111.635
+Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+Build Date: 2026-11-11T01:49:01Z
+Worker ID: {1b086150-c6b9-49e2-a619-3cba2817a74e}
+Region: westus
+Cloud: Azure
+##[endgroup]
+##[group]Operating System
+Ubuntu
+26.04.1
+LTS
+##[endgroup]
+##[group]Runner Image
+Image: ubuntu-26.04
+Version: 20261129.15.1
+Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261129.15/images/ubuntu/Ubuntu2604-Readme.md
+Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261129.15
+##[endgroup]
+##[group]GITHUB_TOKEN Permissions
+Contents: read
+Metadata: read
+Packages: read
+##[endgroup]
+Secret source: Actions
+Cache mode: write
+Prepare workflow directory
+Prepare all required actions
+Getting action download info
+Download action repository 'actions/checkout@v4' (SHA:11d5960a326750d5838078e36cf38b85af677262)
+Download action repository 'actions/setup-node@v4' (SHA:49933ea5288caeca8642d1e84afbd3f7d6820020)
+Complete job name: deploy-production
+##[group]Run actions/checkout@v4
+with:
+  repository: stickland1101/one-agent
+  token: ***
+  ssh-strict: true
+  ssh-user: git
+  persist-credentials: true
+  clean: true
+  sparse-checkout-cone-mode: true
+  fetch-depth: 1
+  fetch-tags: false
+  show-progress: true
+  lfs: false
+  submodules: false
+  set-safe-directory: true
+  allow-unsafe-pr-checkout: false
+##[endgroup]
+Syncing repository: stickland1101/one-agent
+##[group]Getting Git version info
+Working directory is '/home/runner/work/one-agent/one-agent'
+[command]/usr/bin/git version
+git version 2.56.1
+##[endgroup]
+Temporarily overriding HOME='/home/runner/work/_temp/aa7b4b03-f1a6-4ccf-a6e9-0d3c0bf0566d' before making global git config changes
+Adding repository directory to the temporary git global config as a safe directory
+[command]/usr/bin/git config --global --add safe.directory /home/runner/work/one-agent/one-agent
+Deleting the contents of '/home/runner/work/one-agent/one-agent'
+##[group]Initializing the repository
+[command]/usr/bin/git init /home/runner/work/one-agent/one-agent
+hint: Using 'master' as the name for the initial branch. This default branch name
+hint: will change to "main" in Git 3.0. To configure the initial branch name
+hint: to use in all of your new repositories, which will suppress this warning,
+hint: call:
+hint:
+hint: 	git config --global init.defaultBranch <name>
+hint:
+hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+hint: 'development'. The just-created branch can be renamed via this command:
+hint:
+hint: 	git branch -m <name>
+hint:
+hint: Disable this message with "git config set advice.defaultBranchName false"
+Initialized empty Git repository in /home/runner/work/one-agent/one-agent/.git/
+[command]/usr/bin/git remote add origin https://github.com/stickland1101/one-agent
+##[endgroup]
+##[group]Disabling automatic garbage collection
+[command]/usr/bin/git config --local gc.auto 0
+##[endgroup]
+##[group]Setting up auth
+[command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+[command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+[command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+[command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+[command]/usr/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ***
+##[endgroup]
+##[group]Fetching the repository
+[command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +30aaf09dd2bb810a1f253d66f196c9c1d3210620:refs/remotes/origin/main
+From https://github.com/stickland1101/one-agent
+ * [new ref]         30aaf09dd2bb810a1f253d66f196c9c1d3210620 -> origin/main
+##[endgroup]
+##[group]Determining the checkout info
+##[endgroup]
+[command]/usr/bin/git sparse-checkout disable
+[command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+##[group]Checking out the ref
+[command]/usr/bin/git checkout --progress --force -B main refs/remotes/origin/main
+Switched to a new branch 'main'
+branch 'main' set up to track 'origin/main'.
+##[endgroup]
+[command]/usr/bin/git log -1 --format=%H
+30aaf09dd2bb810a1f253d66f196c9c1d3210620
+##[group]Run actions/setup-node@v4
+with:
+  node-version: 22
+  cache: npm
+  always-auth: false
+  check-latest: false
+  token: ***
+##[endgroup]
+Found in cache @ /opt/hostedtoolcache/node/22.23.5/x64
+(node:2171) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+##[group]Environment details
+node: v22.23.5
+npm: 10.9.9
+yarn: 1.22.22
+##[endgroup]
+[command]/opt/hostedtoolcache/node/22.23.5/x64/bin/npm config get cache
+/home/runner/.npm
+Cache hit for: node-cache-Linux-x64-npm-eacb13c146611ee63b71c87d12b51a899f53e42a46fe95d6d8ddc31190cd2d7a
+(node:2171) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+Received 12582912 of 124061301 (10.1%), 12.0 MBs/sec
+Received 119866997 of 124061301 (96.6%), 57.2 MBs/sec
+Received 124061301 of 124061301 (100.0%), 57.6 MBs/sec
+Cache Size: ~118 MB (124061301 B)
+[command]/usr/bin/tar -xf /home/runner/work/_temp/5a42db69-d9d8-40bf-b0df-604db387f6b7/cache.tzst -P -C /home/runner/work/one-agent/one-agent --use-compress-program unzstd
+Cache restored successfully
+Cache restored from key: node-cache-Linux-x64-npm-eacb13c146611ee63b71c87d12b51a899f53e42a46fe95d6d8ddc31190cd2d7a
+##[group]Run npm ci
+[36;1mnpm ci[0m
+shell: /usr/bin/bash -e {0}
+##[endgroup]
+npm warn deprecated whatwg-encoding@3.1.1: Use @exodus/bytes instead for a more spec-conformant and faster implementation
+npm warn deprecated node-domexception@1.0.0: Use your platform's native DOMException instead
+
+added 275 packages, and audited 276 packages in 14s
+
+61 packages are looking for funding
+  run `npm fund` for details
+
+6 vulnerabilities (1 moderate, 4 high, 1 critical)
+
+To address issues that do not require attention, run:
+  npm audit fix
+
+To address all issues (including breaking changes), run:
+  npm audit fix --force
+
+Run `npm audit` for details.
+##[group]Run bash scripts/seed-mcp-kv.sh
+[36;1mbash scripts/seed-mcp-kv.sh[0m
+shell: /usr/bin/bash -e {0}
+env:
+  CLOUDFLARE_API_TOKEN: ***
+  CLOUDFLARE_ACCOUNT_ID: ***
+##[endgroup]
+==> [1/3] 目标 KV：binding=MCP_SERVERS_KV namespace=ad6f37cf40f447e0ab95863a4d0dee5d key=MCP_SERVERS
+    值：{"context7":"https://mcp.context7.com/mcp","deepwiki":"https://mcp.deepwiki.com/mcp"}
+==> [2/3] 写入 HTTP 200
+==> [3/3] 读回：{"context7":"https://mcp.context7.com/mcp","deepwiki":"https://mcp.deepwiki.com/mcp"}
+KV seed 校验通过：serverCount = 2
+==> MCP_SERVERS KV seed 完成（幂等；无需 redeploy 即生效）
+##[group]Run bash scripts/deploy-ci.sh
+[36;1mbash scripts/deploy-ci.sh[0m
+shell: /usr/bin/bash -e {0}
+env:
+  CLOUDFLARE_API_TOKEN: ***
+  CLOUDFLARE_ACCOUNT_ID: ***
+  LOG_QUERY_KEY: ***
+##[endgroup]
+==> [1/4] 记录部署前生效版本（回滚点）
+   回滚点版本: ad46ed1a-8a30-49bd-bb2a-686bf39c9e9f
+==> [2/4] 写入查询密钥 secret
+────────────────────
+🌀 Creating the secret for the Worker "one-agent"
+✨ Success! Uploaded secret LOG_QUERY_KEY
+==> [3/4] 部署 Worker + 静态资源
+Cloudflare collects anonymous telemetry about your usage of Wrangler. Learn more at https://github.com/cloudflare/workers-sdk/tree/main/packages/wrangler/telemetry.md
+🌀 Building list of assets...
+✨ Read 110 files from the assets directory /home/runner/work/one-agent/one-agent/public
+🌀 Starting asset upload...
+No updated asset files to upload. Proceeding with deployment...
+Total Upload: 169.57 KiB / gzip: 47.36 KiB
+Your Worker has access to the following bindings:
+Binding                                                           Resource                  
+env.LOG_KV (ad6f37cf40f447e0ab95863a4d0dee5d)                     KV Namespace              
+env.MCP_SERVERS_KV (ad6f37cf40f447e0ab95863a4d0dee5d)             KV Namespace              
+env.DB (one-agent-logs)                                           D1 Database               
+env.ASSETS                                                        Assets                    
+env.LOG_ENV ("production")                                        Environment Variable      
+env.LOG_SAMPLE_RATE ("1")                                         Environment Variable      
+env.LOG_ASSET_SAMPLE_RATE ("0.05")                                Environment Variable      
+
+Uploaded one-agent (3.06 sec)
+Deployed one-agent triggers (0.48 sec)
+  https://one-agent.campsbalser.workers.dev
+Current Version ID: 59dfc6bf-b906-4c5f-8ac4-e1b0f2c9eb57
+==> [4/4] 记录部署后版本
+   新生效版本: 59dfc6bf-b906-4c5f-8ac4-e1b0f2c9eb57
+==> CI 部署完成
+##[group]Run bash scripts/verify_online.sh
+[36;1mbash scripts/verify_online.sh[0m
+shell: /usr/bin/bash -e {0}
+env:
+  LOG_QUERY_KEY: ***
+##[endgroup]
+==> 关键路径可达性
+  /                                      200
+  /logs.html                             200
+  /assets/index-ca374d806f.js            200
+  /assets/index-7282b95bd7.css           200
+  /assets/pi-tiktoken.js                 200
+  /assets/pi-logger-c5fd8d090d.js        200
+  /assets/pi-log-viewer.js               200
+  /favicon.1e6bda1f.ico                  200
+  /robots.txt                            200
+  /sandbox                               200
+  /preview                               200
+  /container                             200
+==> 线上冒烟回测
+
+=== 0 · 环境自检 ===
+  [PASS] health 200 且 D1 可用 — status=200 rows=13398
+  [PASS] health 反映查询密钥开关 — query_key_required=True
+  [PASS] 查询接口无 key 时拒绝 — status=401
+
+=== A · 历史事件流回放（online 模式跳过批量注入，避免污染生产库） ===
+  [PASS] online 模式仅做冒烟回放 — 见 B/C 段
+
+=== B · 真实请求流回放（业务回归与采集埋点） ===
+  [PASS] 首页 / → 200 — actual=200 bytes=3153
+  [PASS] 主 JS /assets/index-999dec157f.js → 200 — actual=200 bytes=803370
+  [PASS] 主 CSS /assets/index-7282b95bd7.css → 200 — actual=200 bytes=55547
+  [PASS] 日志 SDK /assets/pi-logger-c5fd8d090d.js → 200 — actual=200 bytes=7778
+  [PASS] tiktoken /assets/pi-tiktoken.js → 200 — actual=200 bytes=3421373
+  [PASS] favicon /favicon.1e6bda1f.ico → 200 — actual=200 bytes=139538
+  [PASS] robots /robots.txt → 200 — actual=200 bytes=4507
+  [PASS] Pyodide 沙箱 /sandbox → 200 — actual=200 bytes=21137
+  [PASS] 预览页 /preview → 200 — actual=200 bytes=1488
+  [PASS] WebContainer 页 /container → 200 — actual=200 bytes=17366
+  [PASS] 未知 API /api/unknown → 404 — actual=404 bytes=33
+  [PASS] 响应回写 X-Trace-Id 且可透传自定义 trace — got=067ce0444d03ada6
+  [PASS] 首页 CSP 头保持原样 — default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sh
+  [PASS] 首页引用 pi-logger.js
+  [PASS] /api/proxy 缺 url → 400 — actual=400
+  [PASS] /api/proxy 非法 JSON → 400 — actual=400
+  [PASS] /api/proxy SSRF 私网拦截 → 400 — actual=400
+  [PASS] /api/proxy URL 携带密钥拦截 → 400 — actual=400
+  [PASS] /api/proxy 跨源拒绝 → 403 — actual=403
+  [PASS] /api/github 非白名单拒绝 — actual=400
+  [PASS] 同一 traceId 的请求流聚合成链路 — events=200
+  [PASS] 链路含 access/proxy 埋点事件 — kinds={'access': 161, 'proxy': 26, 'github': 13}
+  [PASS] 拒绝类日志不含密钥明文 — SSRF/密钥参数场景已被脱敏或仅记录原因
+
+=== C · 安全与边界 ===
+  [PASS] 跨源上报被拒绝 — status=403
+  [PASS] 非法 JSON 被拒绝 — status=400
+  [PASS] 超批量上限被拒绝 — status=400
+  [PASS] 非法 traceId 被拒绝（SQL 参数化） — status=400
+  [PASS] 注入参数不破坏查询 — status=200 total=0
+  [PASS] 日志表未被注入破坏 — rows=13414
+
+=== 汇总: 33/33 通过，0 失败 ===
+报告: reports/backtest-online.md / reports/backtest-online.json
+##[group]Run python3 scripts/verify_mcp_online.py https://agent.stickland.top
+[36;1mpython3 scripts/verify_mcp_online.py https://agent.stickland.top[0m
+shell: /usr/bin/bash -e {0}
+##[endgroup]
+==> 线上 MCP 白名单验证 base=https://agent.stickland.top
+==> [1/3] 白名单装载诊断 GET /api/mcp/_servers
+  ✅ _servers 装载: serverCount=2 origin=kv servers=['context7', 'deepwiki']
+==> [2/3] 代理面真打上游 initialize + tools/list
+  ✅ POST /api/mcp/deepwiki: serverInfo=DeepWiki tools=3 ['ask_wiki_question', 'read_wiki_contents', 'read_wiki_structure']
+  ✅ POST /api/mcp/context7: serverInfo=Context7 tools=2 ['resolve-library-id', 'query-docs']
+==> [3/3] 首页冒烟
+  ✅ GET /: HTTP 200，3023 bytes，渲染骨架在位
+
+==> 验证通过：白名单 2 项已在生产面生效，上游可 initialize/tools-list，首页正常
+Post job cleanup.
+(node:2412) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+Cache hit occurred on the primary key node-cache-Linux-x64-npm-eacb13c146611ee63b71c87d12b51a899f53e42a46fe95d6d8ddc31190cd2d7a, not saving cache.
+Post job cleanup.
+[command]/usr/bin/git version
+git version 2.56.1
+Temporarily overriding HOME='/home/runner/work/_temp/0ec0ce9c-07f7-4b6a-b14f-5eef50a4b8b6' before making global git config changes
+Adding repository directory to the temporary git global config as a safe directory
+[command]/usr/bin/git config --global --add safe.directory /home/runner/work/one-agent/one-agent
+[command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+[command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+http.https://github.com/.extraheader
+[command]/usr/bin/git config --local --unset-all http.https://github.com/.extraheader
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+[command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+[command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+Cleaning up orphan processes
+##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, actions/setup-node@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
