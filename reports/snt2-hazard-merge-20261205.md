@@ -59,7 +59,11 @@ V2 provider 键契约的消费适配归 **SNT-4** 面；本合入只发版本化
 
 - 合入前 main 回滚点：`32bac1cd6ee18b95ce8935ab5ee4d1882beed3fb`。
 - 占位分支初始检查点已推送：`ddf0443d5d17823c2717dedbb072dea6d90e0b57`；随后以 rebase 候选检查点更新为 `3a5e5b0987f0419f9f09b6d97c9223796325877c`。
-- 待执行：对 `main` 做 `--no-ff` 合入并推送，随后等待 GitHub Actions、拉取 GHCR `ghcr.io/stickland1101/colab-lab:latest` 并核对镜像 rev。
-- 本机容器运行时不可用：`docker`、`podman`、`nerdctl`、`buildah`、`ctr` 均不存在，未执行本地 build/打包，也无法在本机重建容器或给出 healthy 证据。若远端 Actions/GHCR 可读，将记录其结果；无法取得容器健康证据时本报告保持 PARTIAL。
+- 合入已完成：`git merge --no-ff` 生成 `9ff9824170c5957a36da27f15d7cc832ab60d6bc`，父提交为回滚点 `32bac1cd6ee18b95ce8935ab5ee4d1882beed3fb` 与候选报告提交 `a0a74394d2f0466d05418ac747cf073f1566bc42`。
+- 远端 main 回读：`9ff9824170c5957a36da27f15d7cc832ab60d6bc refs/heads/main`。
+- GitHub Actions：Docker image run `47490825067`，head=`9ff9824170c5957a36da27f15d7cc832ab60d6bc`，status=`completed`，conclusion=`success`（2026-12-05T06:49:30Z）。
+- GHCR 拉取/镜像 rev：未能取得。GitHub Packages API 对当前凭据返回 HTTP 403；GHCR token 认证后的 `latest` manifest 请求返回 HTTP 404，无法核实 `latest` 的 OCI digest 或其内置 rev。
+- 容器健康：本机 `docker`、`podman`、`nerdctl`、`buildah`、`ctr` 均不存在，未执行本地 build/打包，也无法重建容器并给出 healthy 证据；因此不能声称容器健康。清理旧镜像与 build cache 同样无可执行容器运行时。
+- 由于 GHCR rev 与容器健康证据缺失，本报告结论为 PARTIAL；已完成的远端 main 合入与 Actions 成功证据均保留。
 
 SNT2-MERGE-PARTIAL
