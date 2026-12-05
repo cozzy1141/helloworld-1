@@ -170,4 +170,17 @@ Pyodide 修复分支 `fix/oa-pyodide-fs-persist-20261204` 亦未触及 `wrangler
 - 后续若再加 MCP 上游：改 `scripts/mcp-servers.json` → 推 main（或单独跑 seed 步骤）即可生效；
   线上判据脚本的 `serverCount` 期望值需同步（当前硬编码 2）。
 
+## 段7 收口补记（main 漂移与复跑）
+
+- 推 docs 终稿时遇到 main 漂移：3199 刀在 `30aaf09` 之后又推了块⑤/⑥终稿 `52c9f3b`
+  （`[OA-PYODIDE-MERGE-DONE]`，仅报告）。先等它的 run `47458226057` 绿，再 rebase 到
+  `52c9f3b` 推 `8030236`（仍是纯文档提交，配置面零变化）。
+- 该 docs 提交（无 `[skip ci]`）的 run `47459095389`：`ci` **success** → `deploy-production`
+  **success**（`MCP 白名单 KV seed` / `部署` / `线上冒烟` / `线上 MCP 白名单验证` 四步全绿）
+  ⇒ seed 步骤在真实 KV 上第二次执行仍幂等，`_servers` 复测仍 `serverCount=2, origin:"kv"`，
+  `verify_mcp_online.py` rc=0（deepwiki 3 tools / context7 2 tools）。
+- 本补记提交带 `[skip ci]`：纯文字补记，配置已由上面两次运行（`47457326429`、`47459095389`）
+  验证过，再触发一次全量 CI+部署无收益；避免形成「文档提交→部署→再记 run id→再部署」的循环。
+  配置面本身的合入（`30aaf09`）是无 `[skip ci]` 的，符合「push main 触发部署」的口径。
+
 OA-MCP-KVDEPLOY-DONE
