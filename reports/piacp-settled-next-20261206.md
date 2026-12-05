@@ -80,3 +80,72 @@ Branch: `merge/piacp-settled-mergeprep-20261206`（分支-only：不合 main、�
 
 - 注意：mergeprep 报告里的 `7e4903c5...` 是 **未含 `turnEmpty` 行**的端口版本；
   `b10aa82` 补回该行后 dist 身份为 `081e5c7d...`，后续合入/pin 以它为准。
+
+## 4. 定向测试与双侧失败集对账
+
+- 工具链：**go1.27.4 linux/amd64**（`go.dev/dl` 官方 tarball，sha256
+  `7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840` 与官方 JSON 一致，
+  解包到 `/tmp/goroot`）；node **v22.23.4**。仅测试用，未在本地打包任何 Docker 镜像。
+- 基线：独立 worktree `/tmp/piacp-next-base` @ `f0f697a`（main，`git worktree add --detach`，
+  与端口树共用对象库，不额外 clone）；端口侧 `/tmp/piacp-next-relay` @ `1dafbd5`。
+- 环境：`CGO_ENABLED=0 GOFLAGS=-mod=mod`，模块缓存 `GOMODCACHE=/tmp/gomodcache`
+  （依赖经 proxy.golang.org），`-count=1` 关缓存。
+- 首次定向子集（端口侧）先跑通：
+
+| 包 | 结果 |
+|---|---|
+| `./internal/sessionclient/` | ok 13.827s |
+| `./internal/a2aacp/` | ok 0.108s |
+| `./internal/session/` | ok 0.013s |
+| `./internal/sessionfile/` | ok 0.062s |
+
+- 双侧全量 `go test -count=1 -json ./...`：
+
+| 侧 | 包数 | 用例数 | FAIL |
+|---|---|---|---|
+| base `f0f697a`（main） | 47 | 1831 | **0** |
+| head `1dafbd5`（prep，含端口） | 47 | 1831 | **0** |
+
+- 对账（逐名，`package\ttest`）：
+  - 失败集 base = ∅，head = ∅，**集合相等**（无“仅在端口侧失败”的用例，也无基线独有失败）；
+  - 包集合对称差 = ∅；
+  - 用例名集合对称差 = **0**（1831 vs 1831 完全同名）。
+- 结论：端口只改 `deploy/docker/pi-acp-mcp-patched-dist.js`（+ 报告），Go 侧零影响；
+  不存在需要“与基线同步重跑逐名对齐”的失败项（两侧皆绿）。
+
+## 5. 落点与分支头
+
+| 项 | 值 |
+|---|---|
+| 落点后端 | 本 lane 租约容器（Colab 系执行端；控制面 `hcss-ecs-47d5` 本回合不可用，未在其上落任何产物） |
+| hostname | `02bdabdae80c` |
+| 远端 | `https://github.com/stickland1101/bridge.git`（显式） |
+| 分支 | `merge/piacp-settled-mergeprep-20261206` |
+| rebase 后头 | `1dafbd53017b836a2900946ed29546c8a411f3a8`（1dafbd5，skeleton 检查点） |
+| 本报告提交后头 | 见 §7 推送回读（checkpoint 3，docs-only） |
+| main | 保持 `f0f697a16d4da83d03f7e14d63e65c1c700774bb`，本 lane 未写 main |
+| 端口提交 | `69bf93f`（dist +113/-2）、`b10aa82`（turnEmpty 行）——rebase 无改写，SHA 不变 |
+
+## 6. 下一步合入条件（本 lane 不执行）
+
+1. 独立 merge lane 合入前重读 main 头；若 main 已漂移，必须在**新 main** 上重跑锚点、
+   `node --check` 与 `git merge-tree --write-tree <new-main> <prep-head>`（不得复用本报告/
+   mergeprep 的旧 merge-tree 结论）。
+2. merge-tree 预期 0 冲突（diff 面仅 dist + reports）；有冲突则按 anchor 语义手工对齐，
+   重点仍是 `turnEmpty` 复位行与 retry 生命周期字段。
+3. 合入后在合并头复跑：锚点 11/11、`node --check` rc=0、`go test -count=1 ./...` 47/47 绿。
+4. pin 切换（另 lane）：从合并头跑 `scripts/build-pi-acp-pkg.sh`（构建只走租约或
+   GitHub workflow，禁止本地打包 Docker 镜像），记录 esbuild 精确版本；上传
+   `bridge-artifacts` 并修掉 sidecar `c3834966...` vs 实际 `a5d02238...` 的预存不一致；
+   同步 bridge `internal/artifact/agents.json` 与 colab-lab `harness/artifacts-colab.json`、
+   `harness/modelscope_lease.py`；部署重启后核 sha 一致 + 7 用例矩阵 + 真实 pi 重试探针。
+5. 回滚保留现网 `a5d02238...` bundle 与三处旧 pin。
+
+## 7. 推送回读
+
+- `1dafbd5` skeleton（checkpoint 1）-> 回读一致。
+- `a0f1f2059fc644ef7b6cbf869a275df79dc30814`（a0f1f20）checkpoint 2
+  （rebase + 锚点 + 语法）-> 回读一致。
+- 本段 checkpoint 3（测试对账 + 本报告终稿，docs-only）：见本提交。
+
+PIACP-SETTLED-NEXT-DONE
