@@ -31,10 +31,10 @@ export interface CronPanelProps {
 }
 
 const STATUS_COLOR: Record<ScheduleView["status"], string> = {
-  scheduled: "#2563eb",
-  ran: "#15803d",
-  "missed (tab closed)": "#b45309",
-  "catch-up running": "#7c3aed",
+  scheduled: "var(--oa-accent,#4f6f6a)",
+  ran: "var(--oa-success,#476b4f)",
+  "missed (tab closed)": "var(--oa-warning,#73613a)",
+  "catch-up running": "var(--oa-accent,#4f6f6a)",
 };
 
 export function CronPanel(props: CronPanelProps): React.JSX.Element {
@@ -54,11 +54,11 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
   return (
     <section
       aria-label={title}
-      style={{ font: "13px/1.45 ui-sans-serif, system-ui, sans-serif", color: "#111827", padding: 12 }}
+      style={{ font: "13px/1.45 ui-sans-serif, system-ui, sans-serif", color: "var(--oa-text,#1a1a1a)", padding: 12 }}
     >
       <header style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 12 }}>
         <h2 style={{ margin: 0, fontSize: 15 }}>{title}</h2>
-        <span style={{ color: "#4b5563" }}>{views.length} plan(s) · tab-only scheduler</span>
+        <span style={{ color: "var(--oa-text-secondary,#3d3d3d)" }}>{views.length} plan(s) · tab-only scheduler</span>
       </header>
 
       <div
@@ -66,9 +66,9 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
         style={{
           marginTop: 8,
           padding: "6px 10px",
-          border: "1px solid #f59e0b",
-          background: "#fffbeb",
-          color: "#92400e",
+          border: "1px solid var(--oa-warning-border,#c9bda0)",
+          background: "var(--oa-warning-bg,#f1efe8)",
+          color: "var(--oa-warning,#73613a)",
           borderRadius: 6,
         }}
       >
@@ -76,7 +76,7 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
         (tab closed)，不会重放。
       </div>
 
-      <p style={{ margin: "6px 0 10px", color: "#4b5563" }}>
+      <p style={{ margin: "6px 0 10px", color: "var(--oa-text-secondary,#3d3d3d)" }}>
         仅当前标签页：60 秒轮询只在本页存活期间工作；没有 Worker 触发器，也没有跨页面的补跑。
       </p>
 
@@ -129,7 +129,7 @@ export function CronPanel(props: CronPanelProps): React.JSX.Element {
       ) : null}
 
       {views.length === 0 ? (
-        <p style={{ color: "#6b7280" }}>No cron plans yet.</p>
+        <p style={{ color: "var(--oa-text-muted,#5c5c5c)" }}>No cron plans yet.</p>
       ) : (
         <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
           {views.map((view) => (
@@ -152,16 +152,16 @@ function CronRow({
   return (
     <li
       style={{
-        border: "1px solid #e5e7eb",
+        border: "1px solid var(--oa-border,#d9d9d9)",
         borderRadius: 8,
         padding: "8px 10px",
         margin: "0 0 8px",
-        background: schedule.enabled ? "#fff" : "#f9fafb",
+        background: schedule.enabled ? "var(--oa-surface,#ffffff)" : "var(--oa-surface-2,#ececec)",
       }}
     >
       <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
         <strong>{schedule.title}</strong>
-        <code style={{ fontSize: 11, color: "#374151" }}>{schedule.cron} (UTC)</code>
+        <code style={{ fontSize: 11, color: "var(--oa-text-secondary,#3d3d3d)" }}>{schedule.cron} (UTC)</code>
         <span
           style={{
             color: STATUS_COLOR[view.status],
@@ -176,9 +176,9 @@ function CronRow({
         {view.missedText ? (
           <span
             style={{
-              color: "#b45309",
-              border: "1px solid #fcd34d",
-              background: "#fffbeb",
+              color: "var(--oa-warning,#73613a)",
+              border: "1px solid var(--oa-warning-border,#c9bda0)",
+              background: "var(--oa-warning-bg,#f1efe8)",
               borderRadius: 4,
               padding: "0 5px",
               fontSize: 11,
@@ -187,22 +187,22 @@ function CronRow({
             missed (tab closed)
           </span>
         ) : null}
-        {view.missedText ? <span style={{ color: "#b45309", fontSize: 11 }}>{view.missedText}</span> : null}
-        {!schedule.enabled ? <span style={{ color: "#6b7280", fontSize: 11 }}>disabled</span> : null}
+        {view.missedText ? <span style={{ color: "var(--oa-warning,#73613a)", fontSize: 11 }}>{view.missedText}</span> : null}
+        {!schedule.enabled ? <span style={{ color: "var(--oa-text-muted,#5c5c5c)", fontSize: 11 }}>disabled</span> : null}
       </div>
 
-      <div style={{ color: "#374151", marginTop: 4, whiteSpace: "pre-wrap" }}>{schedule.brief}</div>
+      <div style={{ color: "var(--oa-text-secondary,#3d3d3d)", marginTop: 4, whiteSpace: "pre-wrap" }}>{schedule.brief}</div>
 
       <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 4, fontSize: 11 }}>
-        <span style={{ color: "#4b5563" }}>
+        <span style={{ color: "var(--oa-text-secondary,#3d3d3d)" }}>
           {view.nextRunLabel} · {view.nextRunAt ? new Date(view.nextRunAt).toISOString() : "—"}
         </span>
-        <span style={{ color: "#92400e" }}>{view.honestyLabel}</span>
+        <span style={{ color: "var(--oa-warning,#73613a)" }}>{view.honestyLabel}</span>
         {schedule.lastRunAt ? (
-          <span style={{ color: "#6b7280" }}>last run {new Date(schedule.lastRunAt).toISOString()}</span>
+          <span style={{ color: "var(--oa-text-muted,#5c5c5c)" }}>last run {new Date(schedule.lastRunAt).toISOString()}</span>
         ) : null}
         {schedule.lastTaskId ? (
-          <span style={{ color: "#6b7280", fontFamily: "ui-monospace, monospace" }}>task {schedule.lastTaskId}</span>
+          <span style={{ color: "var(--oa-text-muted,#5c5c5c)", fontFamily: "ui-monospace, monospace" }}>task {schedule.lastTaskId}</span>
         ) : null}
         {onDelete ? (
           <button

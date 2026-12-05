@@ -7,28 +7,33 @@
 <meta name="color-scheme" content="dark light" />
 <title>one agent · 日志台</title>
 <style>
-  :root{--bg:#0b0d10;--panel:#14181e;--line:#262c35;--fg:#e6e9ef;--dim:#8b95a6;--accent:#5ae6a0;--warn:#f0c674;--err:#f08a8a}
+  :root{color-scheme:dark;--bg:#111111;--panel:#1a1a1a;--line:#333333;--fg:#e8e8e8;--dim:#ababab;--accent:#93b3ad;--warn:#b3a37f;--err:#c69a9a;--primary-bg:#232d2b;--primary-border:#465550;--primary-fg:#93b3ad;--alert-bg:#282222;--alert-border:#6e5555;--alert-fg:#c69a9a}
+  :root[data-theme=light]{color-scheme:light;--bg:#f4f4f4;--panel:#ffffff;--line:#d9d9d9;--fg:#1a1a1a;--dim:#5c5c5c;--accent:#4f6f6a;--warn:#73613a;--err:#7c4a4a;--primary-bg:#e7eded;--primary-border:#b5c1be;--primary-fg:#4f6f6a;--alert-bg:#f2ebeb;--alert-border:#cdb0b0;--alert-fg:#7c4a4a}
   *{box-sizing:border-box}html{background:var(--bg);color:var(--fg)}
   body{margin:0;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang SC",monospace;padding:22px;max-width:1280px;margin:0 auto}
   h1{font-size:17px;margin:0 0 4px;font-weight:600}p.sub{color:var(--dim);margin:0 0 18px;font-size:12px}
   .bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:16px}
   input,select,button{font:inherit;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
   input{min-width:230px}button{cursor:pointer}button:hover{border-color:var(--accent)}
-  button.primary{background:#1c3a2c;border-color:#2c6a49;color:#a9f3cd}
+  button.primary{background:var(--primary-bg);border-color:var(--primary-border);color:var(--primary-fg)}
   .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:18px}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
   .card .k{color:var(--dim);font-size:11px}.card .v{font-size:20px;margin-top:4px;font-weight:600}
-  .alerts{margin-bottom:16px}.alert{background:#2a1d1d;border:1px solid #6b3636;color:#f0a5a5;border-radius:6px;padding:8px 12px;margin-bottom:6px;font-size:12px}
+  .alerts{margin-bottom:16px}.alert{background:var(--alert-bg);border:1px solid var(--alert-border);color:var(--alert-fg);border-radius:6px;padding:8px 12px;margin-bottom:6px;font-size:12px}
   .ok{color:var(--accent)}
   table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
   th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);font-size:12px;vertical-align:top}
   th{color:var(--dim);font-weight:500;position:sticky;top:0;background:var(--panel)}
   tr:last-child td{border-bottom:0}td.msg{max-width:420px;word-break:break-word}
   .lv-error{color:var(--err)}.lv-warn{color:var(--warn)}.lv-info{color:var(--accent)}.lv-debug{color:var(--dim)}
-  .tid{color:#7fb8ff;cursor:pointer;text-decoration:underline dotted}
+  .tid{color:var(--accent);cursor:pointer;text-decoration:underline dotted}
   .muted{color:var(--dim)}#trace{display:none;margin-top:16px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;white-space:pre-wrap;font-size:12px}
   #status{color:var(--dim);font-size:12px;margin-left:auto}
 </style>
+<script>
+      /* 主题选择存 localStorage（oa-theme）；与主界面同一选择，加载前先上墙避免闪屏 */
+      try { var t = localStorage.getItem('oa-theme'); document.documentElement.dataset.theme = (t === 'dark' || t === 'light') ? t : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); } catch (e) {}
+    </script>
 </head>
 <body>
   <h1>one agent · 日志台</h1>

@@ -396,24 +396,24 @@ export function Approval(props: ApprovalProps): ReactElement {
 }
 
 const styles = {
-  root: { font: "13px/1.45 ui-sans-serif, system-ui, sans-serif", color: "#111827" } as const,
+  root: { font: "13px/1.45 ui-sans-serif, system-ui, sans-serif", color: "var(--oa-text,#1a1a1a)" } as const,
   header: { display: "flex", alignItems: "baseline", gap: 12, marginBottom: 6 } as const,
   title: { margin: 0, fontSize: 15 } as const,
-  muted: { color: "#6b7280", fontSize: 12 } as const,
+  muted: { color: "var(--oa-text-muted,#5c5c5c)", fontSize: 12 } as const,
   small: { fontSize: 12 } as const,
   modeRow: { display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" as const, marginBottom: 8 } as const,
-  input: { padding: "4px 8px", borderRadius: 6, border: "1px solid #d1d5db", font: "inherit", minWidth: 220 } as const,
+  input: { padding: "4px 8px", borderRadius: 6, border: "1px solid var(--oa-border-strong,#b8b8b8)", font: "inherit", minWidth: 220 } as const,
   list: { listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column" as const, gap: 8 } as const,
-  item: { border: "1px solid #fcd34d", background: "#fffbeb", borderRadius: 8, padding: 8, display: "flex", flexDirection: "column" as const, gap: 6 } as const,
+  item: { border: "1px solid var(--oa-warning-border,#c9bda0)", background: "var(--oa-warning-bg,#f1efe8)", borderRadius: 8, padding: 8, display: "flex", flexDirection: "column" as const, gap: 6 } as const,
   itemHead: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" as const } as const,
-  kindBadge: { fontSize: 11, textTransform: "uppercase" as const, border: "1px solid #f59e0b", color: "#92400e", borderRadius: 4, padding: "0 4px" } as const,
+  kindBadge: { fontSize: 11, textTransform: "uppercase" as const, border: "1px solid var(--oa-warning-border,#c9bda0)", color: "var(--oa-warning,#73613a)", borderRadius: 4, padding: "0 4px" } as const,
   target: { fontFamily: "ui-monospace, monospace", flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" } as const,
-  reason: { color: "#4b5563" } as const,
-  preview: { margin: 0, maxHeight: 160, overflow: "auto", background: "#fff", border: "1px solid #e5e7eb", borderRadius: 6, padding: 6, fontFamily: "ui-monospace, monospace", fontSize: 12 } as const,
+  reason: { color: "var(--oa-text-secondary,#3d3d3d)" } as const,
+  preview: { margin: 0, maxHeight: 160, overflow: "auto", background: "var(--oa-surface,#ffffff)", border: "1px solid var(--oa-border,#d9d9d9)", borderRadius: 6, padding: 6, fontFamily: "ui-monospace, monospace", fontSize: 12 } as const,
   actions: { display: "flex", gap: 8 } as const,
-  button: { padding: "3px 8px", borderRadius: 6, border: "1px solid #d1d5db", background: "#fff", cursor: "pointer", font: "inherit" } as const,
-  primary: { padding: "3px 8px", borderRadius: 6, border: "1px solid #86efac", background: "#ecfdf5", cursor: "pointer", font: "inherit" } as const,
-  danger: { padding: "3px 8px", borderRadius: 6, border: "1px solid #fca5a5", background: "#fff", cursor: "pointer", font: "inherit" } as const,
+  button: { padding: "3px 8px", borderRadius: 6, border: "1px solid var(--oa-border-strong,#b8b8b8)", background: "var(--oa-surface,#ffffff)", cursor: "pointer", font: "inherit" } as const,
+  primary: { padding: "3px 8px", borderRadius: 6, border: "1px solid var(--oa-success-border,#b7c2ba)", background: "var(--oa-success-bg,#e9edea)", cursor: "pointer", font: "inherit" } as const,
+  danger: { padding: "3px 8px", borderRadius: 6, border: "1px solid var(--oa-error-border,#cdb0b0)", background: "var(--oa-surface,#ffffff)", cursor: "pointer", font: "inherit" } as const,
 };
 
 export default Approval;

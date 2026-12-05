@@ -36,20 +36,20 @@ const TYPE_MARKER: Record<string, string> = {
  */
 const META_ACCENT: Record<string, { marker: string; preview: CSSProperties }> = {
   thinking_level_change: {
-    marker: "#7c3aed",
-    preview: { color: "#5b21b6", background: "#f5f3ff", border: "1px solid #ddd6fe" },
+    marker: "var(--oa-accent,#4f6f6a)",
+    preview: { color: "var(--oa-accent,#4f6f6a)", background: "var(--oa-accent-bg,#e7eded)", border: "1px solid var(--oa-accent-border,#b5c1be)" },
   },
   label: {
-    marker: "#1d4ed8",
-    preview: { color: "#1e40af", background: "#eff6ff", border: "1px solid #bfdbfe" },
+    marker: "var(--oa-accent,#4f6f6a)",
+    preview: { color: "var(--oa-accent,#4f6f6a)", background: "var(--oa-accent-bg,#e7eded)", border: "1px solid var(--oa-accent-border,#b5c1be)" },
   },
   custom: {
-    marker: "#0f766e",
-    preview: { color: "#115e59", background: "#f0fdfa", border: "1px solid #99f6e4" },
+    marker: "var(--oa-accent,#4f6f6a)",
+    preview: { color: "var(--oa-accent,#4f6f6a)", background: "var(--oa-accent-bg,#e7eded)", border: "1px solid var(--oa-accent-border,#b5c1be)" },
   },
   system_checkpoint: {
-    marker: "#475569",
-    preview: { color: "#334155", background: "#f1f5f9", border: "1px solid #cbd5e1" },
+    marker: "var(--oa-text-secondary,#3d3d3d)",
+    preview: { color: "var(--oa-text-secondary,#3d3d3d)", background: "var(--oa-accent-bg,#e7eded)", border: "1px solid var(--oa-accent-border,#b5c1be)" },
   },
 };
 
@@ -199,20 +199,20 @@ function TreeBranch({ node, depth, showIds }: { node: SessionTreeNode; depth: nu
 }
 
 const styles = {
-  root: { font: "13px/1.45 ui-sans-serif, system-ui, sans-serif", color: "#111827" } as const,
+  root: { font: "13px/1.45 ui-sans-serif, system-ui, sans-serif", color: "var(--oa-text,#1a1a1a)" } as const,
   header: { display: "flex", alignItems: "baseline", gap: 12, marginBottom: 6 } as const,
   title: { margin: 0, fontSize: 15 } as const,
-  muted: { color: "#6b7280", fontSize: 12 } as const,
+  muted: { color: "var(--oa-text-muted,#5c5c5c)", fontSize: 12 } as const,
   list: { listStyle: "none", margin: 0, padding: 0 } as const,
   scroll: { maxWidth: "100%", overflowX: "auto", overflowY: "hidden", paddingBottom: 4 } as const,
   node: { margin: "2px 0" } as const,
-  marker: { width: 14, color: "#6b7280" } as const,
-  role: { fontFamily: "ui-monospace, monospace", color: "#374151", whiteSpace: "nowrap" as const } as const,
-  leafBadge: { fontSize: 10, color: "#15803d", border: "1px solid #bbf7d0", borderRadius: 4, padding: "0 4px" } as const,
-  branchBadge: { fontSize: 10, color: "#92400e", border: "1px solid #fcd34d", borderRadius: 4, padding: "0 4px" } as const,
-  id: { fontFamily: "ui-monospace, monospace", fontSize: 11, color: "#9ca3af" } as const,
-  preview: { flex: 1, minWidth: 60, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "#4b5563" } as const,
-  summary: { flex: 1, minWidth: 60, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "#92400e", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 4, padding: "0 4px" } as const,
+  marker: { width: 14, color: "var(--oa-text-muted,#5c5c5c)" } as const,
+  role: { fontFamily: "ui-monospace, monospace", color: "var(--oa-text-secondary,#3d3d3d)", whiteSpace: "nowrap" as const } as const,
+  leafBadge: { fontSize: 10, color: "var(--oa-success,#476b4f)", border: "1px solid var(--oa-success-border,#b7c2ba)", borderRadius: 4, padding: "0 4px" } as const,
+  branchBadge: { fontSize: 10, color: "var(--oa-warning,#73613a)", border: "1px solid var(--oa-warning-border,#c9bda0)", borderRadius: 4, padding: "0 4px" } as const,
+  id: { fontFamily: "ui-monospace, monospace", fontSize: 11, color: "var(--oa-text-muted,#5c5c5c)" } as const,
+  preview: { flex: 1, minWidth: 60, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "var(--oa-text-secondary,#3d3d3d)" } as const,
+  summary: { flex: 1, minWidth: 60, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "var(--oa-warning,#73613a)", background: "var(--oa-warning-bg,#f1efe8)", border: "1px solid var(--oa-warning-border,#c9bda0)", borderRadius: 4, padding: "0 4px" } as const,
 };
 
 export default SessionTree;

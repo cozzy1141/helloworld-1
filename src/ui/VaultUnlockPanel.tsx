@@ -151,8 +151,8 @@ const CARD_STYLE: Record<string, string | number> = {
   gap: "6px",
   padding: "8px 10px",
   borderRadius: "12px",
-  border: "1px solid #E4E7EA",
-  background: "#FBFBF9",
+  border: "1px solid var(--oa-border,#d9d9d9)",
+  background: "var(--oa-surface,#ffffff)",
   fontSize: "12px",
   lineHeight: "1.5",
 };
@@ -169,24 +169,24 @@ const INPUT_STYLE: Record<string, string | number> = {
   minWidth: "0",
   padding: "5px 8px",
   borderRadius: "8px",
-  border: "1px solid #D6DBE0",
-  background: "#fff",
+  border: "1px solid var(--oa-border-strong,#b8b8b8)",
+  background: "var(--oa-surface,#ffffff)",
   fontSize: "12px",
 };
 
 const BUTTON_STYLE: Record<string, string | number> = {
   padding: "5px 10px",
   borderRadius: "8px",
-  border: "1px solid #DDE5E2",
-  background: "#fff",
-  color: "#0E9F8E",
+  border: "1px solid var(--oa-border,#d9d9d9)",
+  background: "var(--oa-surface,#ffffff)",
+  color: "var(--oa-accent,#4f6f6a)",
   fontWeight: 600,
   fontSize: "12px",
 };
 
-const NOTICE_STYLE: Record<string, string | number> = { color: "#8A6D3B", fontSize: "11px" };
-const ERROR_STYLE: Record<string, string | number> = { color: "#B42318", fontSize: "11px" };
-const HINT_STYLE: Record<string, string | number> = { color: "#6B7280", fontSize: "11px" };
+const NOTICE_STYLE: Record<string, string | number> = { color: "var(--oa-warning,#73613a)", fontSize: "11px" };
+const ERROR_STYLE: Record<string, string | number> = { color: "var(--oa-error,#7c4a4a)", fontSize: "11px" };
+const HINT_STYLE: Record<string, string | number> = { color: "var(--oa-text-muted,#5c5c5c)", fontSize: "11px" };
 
 export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
   const {

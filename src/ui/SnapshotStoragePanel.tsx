@@ -321,8 +321,8 @@ export function initialSnapshotPanelModel(source: SnapshotPanelSource = {}): Sna
 }
 
 const CELL: CSSProperties = { padding: "2px 6px 2px 0", verticalAlign: "top", wordBreak: "break-word" };
-const HEAD: CSSProperties = { ...CELL, textAlign: "left", fontWeight: 600, color: "#6b7280" };
-const DT: CSSProperties = { color: "#6b7280", fontWeight: 400 };
+const HEAD: CSSProperties = { ...CELL, textAlign: "left", fontWeight: 600, color: "var(--oa-text-muted,#5c5c5c)" };
+const DT: CSSProperties = { color: "var(--oa-text-muted,#5c5c5c)", fontWeight: 400 };
 const DL: CSSProperties = {
   display: "grid",
   gridTemplateColumns: "minmax(64px, max-content) 1fr",
@@ -335,7 +335,7 @@ const DD: CSSProperties = { margin: 0, wordBreak: "break-word" };
 function StateBlock({ model }: { model: SnapshotVaultPanelModel }): ReactElement {
   const phase = model.phase;
   const color =
-    phase === "error" ? "#b42318" : phase === "locked" ? "#8a5a00" : phase === "loading" ? "#6b7280" : "#374151";
+    phase === "error" ? "var(--oa-error,#7c4a4a)" : phase === "locked" ? "var(--oa-warning,#73613a)" : phase === "loading" ? "var(--oa-text-muted,#5c5c5c)" : "var(--oa-text-secondary,#3d3d3d)";
   return (
     <div data-testid={`snapshot-panel-${phase}`} data-phase={phase} style={{ fontSize: 12, color }}>
       {model.note}

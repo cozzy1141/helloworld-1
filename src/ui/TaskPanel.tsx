@@ -37,10 +37,10 @@ export interface TaskPanelProps {
 }
 
 const STATUS_COLOR: Record<Task["status"], string> = {
-  open: "#6b7280",
-  "in-progress": "#2563eb",
-  blocked: "#b91c1c",
-  done: "#15803d",
+  open: "var(--oa-text-muted,#5c5c5c)",
+  "in-progress": "var(--oa-accent,#4f6f6a)",
+  blocked: "var(--oa-error,#7c4a4a)",
+  done: "var(--oa-success,#476b4f)",
 };
 
 const STATUS_MARKER: Record<Task["status"], string> = {
@@ -71,11 +71,11 @@ export function TaskPanel(props: TaskPanelProps): React.JSX.Element {
   return (
     <section
       aria-label={title}
-      style={{ font: "13px/1.45 ui-sans-serif, system-ui, sans-serif", color: "#111827", padding: 12 }}
+      style={{ font: "13px/1.45 ui-sans-serif, system-ui, sans-serif", color: "var(--oa-text,#1a1a1a)", padding: 12 }}
     >
       <header style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 12 }}>
         <h2 style={{ margin: 0, fontSize: 15 }}>{title}</h2>
-        <span style={{ color: "#4b5563", fontVariantNumeric: "tabular-nums" }}>
+        <span style={{ color: "var(--oa-text-secondary,#3d3d3d)", fontVariantNumeric: "tabular-nums" }}>
           {progress.done}/{progress.total} done · {progress.percent}%
           {progress.inProgress ? ` · ${progress.inProgress} in progress` : ""}
           {progress.blocked ? ` · ${progress.blocked} blocked` : ""}
@@ -88,9 +88,9 @@ export function TaskPanel(props: TaskPanelProps): React.JSX.Element {
           style={{
             marginTop: 8,
             padding: "6px 10px",
-            border: "1px solid #f59e0b",
-            background: "#fffbeb",
-            color: "#92400e",
+            border: "1px solid var(--oa-warning-border,#c9bda0)",
+            background: "var(--oa-warning-bg,#f1efe8)",
+            color: "var(--oa-warning,#73613a)",
             borderRadius: 6,
           }}
         >
@@ -106,7 +106,7 @@ export function TaskPanel(props: TaskPanelProps): React.JSX.Element {
           gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
           gap: 8,
           margin: "10px 0 4px",
-          color: "#374151",
+          color: "var(--oa-text-secondary,#3d3d3d)",
         }}
       >
         <SummaryBucket label="Done" items={summaryProgress.done} storeCount={progress.done} />
@@ -118,14 +118,14 @@ export function TaskPanel(props: TaskPanelProps): React.JSX.Element {
         <SummaryBucket label="Blocked" items={summaryProgress.blocked} storeCount={progress.blocked} />
       </div>
       {summary && mismatches.length ? (
-        <p style={{ margin: "4px 0 8px", color: "#92400e" }}>
+        <p style={{ margin: "4px 0 8px", color: "var(--oa-warning,#73613a)" }}>
           {mismatches.length} task(s) disagree with the summary Progress section:{" "}
           {mismatches.map((check) => check.title).join(", ")}
         </p>
       ) : null}
 
       {roots.length === 0 ? (
-        <p style={{ color: "#6b7280" }}>{emptyText}</p>
+        <p style={{ color: "var(--oa-text-muted,#5c5c5c)" }}>{emptyText}</p>
       ) : (
         <ul style={{ listStyle: "none", margin: "8px 0 0", padding: 0 }}>
           {roots.map((node) => (
@@ -144,13 +144,13 @@ function ProgressBar({ progress }: { progress: ReturnType<typeof deriveProgress>
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={progress.percent}
-      style={{ height: 6, borderRadius: 3, background: "#e5e7eb", marginTop: 10, overflow: "hidden" }}
+      style={{ height: 6, borderRadius: 3, background: "var(--oa-border,#d9d9d9)", marginTop: 10, overflow: "hidden" }}
     >
       <div
         style={{
           width: `${Math.min(100, Math.max(0, progress.percent))}%`,
           height: "100%",
-          background: "#15803d",
+          background: "var(--oa-success,#476b4f)",
         }}
       />
     </div>
@@ -171,14 +171,14 @@ function SummaryBucket({
     <div
       title={items.length ? items.join("\n") : "empty"}
       style={{
-        border: `1px solid ${consistent ? "#d1d5db" : "#f59e0b"}`,
+        border: `1px solid ${consistent ? "var(--oa-border-strong,#b8b8b8)" : "var(--oa-warning-border,#c9bda0)"}`,
         borderRadius: 6,
         padding: "4px 8px",
-        background: consistent ? "#fff" : "#fffbeb",
+        background: consistent ? "var(--oa-surface,#ffffff)" : "var(--oa-warning-bg,#f1efe8)",
       }}
     >
       <strong>{label}</strong> {items.length}
-      <span style={{ color: consistent ? "#6b7280" : "#92400e" }}> / store {storeCount}</span>
+      <span style={{ color: consistent ? "var(--oa-text-muted,#5c5c5c)" : "var(--oa-warning,#73613a)" }}> / store {storeCount}</span>
     </div>
   );
 }
@@ -220,18 +220,18 @@ function TaskBranch({
         >
           {task.title}
         </span>
-        <span style={{ color: "#6b7280", fontFamily: "ui-monospace, monospace", fontSize: 11 }}>{task.id}</span>
+        <span style={{ color: "var(--oa-text-muted,#5c5c5c)", fontFamily: "ui-monospace, monospace", fontSize: 11 }}>{task.id}</span>
         {task.acceptance.length ? (
-          <span style={{ color: "#4b5563" }}>
+          <span style={{ color: "var(--oa-text-secondary,#3d3d3d)" }}>
             acceptance {acceptanceDone}/{task.acceptance.length}
           </span>
         ) : null}
-        {blockers.length ? <span style={{ color: "#b91c1c" }}>blockedBy {blockers.join(", ")}</span> : null}
+        {blockers.length ? <span style={{ color: "var(--oa-error,#7c4a4a)" }}>blockedBy {blockers.join(", ")}</span> : null}
         {summaryState !== "unknown" ? (
           <span
             style={{
-              color: check?.consistent ? "#15803d" : "#92400e",
-              border: `1px solid ${check?.consistent ? "#bbf7d0" : "#fcd34d"}`,
+              color: check?.consistent ? "var(--oa-success,#476b4f)" : "var(--oa-warning,#73613a)",
+              border: `1px solid ${check?.consistent ? "var(--oa-success-border,#b7c2ba)" : "var(--oa-warning-border,#c9bda0)"}`,
               borderRadius: 4,
               padding: "0 4px",
               fontSize: 11,
@@ -243,7 +243,7 @@ function TaskBranch({
         ) : null}
       </div>
       {task.goal ? (
-        <div style={{ paddingLeft: node.depth * 16 + 24, color: "#4b5563" }}>{task.goal}</div>
+        <div style={{ paddingLeft: node.depth * 16 + 24, color: "var(--oa-text-secondary,#3d3d3d)" }}>{task.goal}</div>
       ) : null}
       {node.children.length ? (
         <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>

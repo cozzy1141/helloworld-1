@@ -614,7 +614,7 @@ var ASSET_CSP = [
   "default-src 'none'",
   // 'wasm-unsafe-eval'：live shell 用 Pyodide（浏览器内 WASM）执行 Python，需要放开
   // WebAssembly 编译/实例化。它只是 wasm-eval，不等于 'unsafe-eval'（不放行 eval/new Function）。
-  "script-src 'self' 'wasm-unsafe-eval' 'sha256-wzQpQEujdNwn9dcUJw3RsOXqDI7oKioq41yvXThKXUM=' 'sha256-ufxZ7fpI6hol0RYv9HWRwhKXzCiVvQ6ruLMf63AukZs='",
+  "script-src 'self' 'wasm-unsafe-eval' 'sha256-way6OgrcFZ2uh4WzFZ0a3Sq6luPiOCVMhw/oTdXh+yw=' 'sha256-ufxZ7fpI6hol0RYv9HWRwhKXzCiVvQ6ruLMf63AukZs=' 'sha256-mlhcl8KvRMBubolx1UzRVvtrLvmdAfcDS8F4933afDE='",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://avatars.githubusercontent.com https://github.com",
   "connect-src 'self'",

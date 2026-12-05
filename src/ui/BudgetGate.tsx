@@ -96,7 +96,7 @@ export function BudgetGate(props: BudgetGateProps): ReactElement {
               <span style={styles.label}>{row.label}</span>
               <span style={styles.barTrack}>
                 <span
-                  style={{ ...styles.barFill, width: `${pct(row.used, row.limit)}%`, background: hot ? "#b91c1c" : "#2563eb" }}
+                  style={{ ...styles.barFill, width: `${pct(row.used, row.limit)}%`, background: hot ? "var(--oa-error,#7c4a4a)" : "var(--oa-accent,#4f6f6a)" }}
                 />
               </span>
               <span data-testid="budget-value" style={hot ? styles.valueHot : styles.value}>
@@ -111,19 +111,19 @@ export function BudgetGate(props: BudgetGateProps): ReactElement {
 }
 
 const styles = {
-  root: { font: "12px/1.4 ui-sans-serif, system-ui, sans-serif", color: "#111827", border: "1px solid #e5e7eb", borderRadius: 8, padding: "6px 10px", background: "#f9fafb" } as const,
+  root: { font: "12px/1.4 ui-sans-serif, system-ui, sans-serif", color: "var(--oa-text,#1a1a1a)", border: "1px solid var(--oa-border,#d9d9d9)", borderRadius: 8, padding: "6px 10px", background: "var(--oa-surface-2,#ececec)" } as const,
   header: { display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" as const, marginBottom: 4 } as const,
   title: { margin: 0, fontSize: 13 } as const,
-  muted: { color: "#6b7280" } as const,
-  ok: { fontSize: 11, color: "#15803d", border: "1px solid #bbf7d0", borderRadius: 4, padding: "0 4px" } as const,
-  exhausted: { fontSize: 11, color: "#b91c1c", border: "1px solid #fecaca", borderRadius: 4, padding: "0 4px" } as const,
+  muted: { color: "var(--oa-text-muted,#5c5c5c)" } as const,
+  ok: { fontSize: 11, color: "var(--oa-success,#476b4f)", border: "1px solid var(--oa-success-border,#b7c2ba)", borderRadius: 4, padding: "0 4px" } as const,
+  exhausted: { fontSize: 11, color: "var(--oa-error,#7c4a4a)", border: "1px solid var(--oa-error-border,#cdb0b0)", borderRadius: 4, padding: "0 4px" } as const,
   rows: { listStyle: "none", margin: 0, padding: 0, display: "grid", gridTemplateColumns: "repeat(2, minmax(220px, 1fr))", gap: "2px 18px" } as const,
   row: { display: "flex", alignItems: "center", gap: 6 } as const,
-  label: { width: 64, color: "#4b5563" } as const,
-  barTrack: { flex: 1, height: 6, borderRadius: 3, background: "#e5e7eb", overflow: "hidden" } as const,
+  label: { width: 64, color: "var(--oa-text-secondary,#3d3d3d)" } as const,
+  barTrack: { flex: 1, height: 6, borderRadius: 3, background: "var(--oa-border,#d9d9d9)", overflow: "hidden" } as const,
   barFill: { display: "block", height: 6 } as const,
-  value: { fontVariantNumeric: "tabular-nums" as const, color: "#374151", minWidth: 84, textAlign: "right" as const } as const,
-  valueHot: { fontVariantNumeric: "tabular-nums" as const, color: "#b91c1c", fontWeight: 700, minWidth: 84, textAlign: "right" as const } as const,
+  value: { fontVariantNumeric: "tabular-nums" as const, color: "var(--oa-text-secondary,#3d3d3d)", minWidth: 84, textAlign: "right" as const } as const,
+  valueHot: { fontVariantNumeric: "tabular-nums" as const, color: "var(--oa-error,#7c4a4a)", fontWeight: 700, minWidth: 84, textAlign: "right" as const } as const,
 };
 
 export default BudgetGate;

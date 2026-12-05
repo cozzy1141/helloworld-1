@@ -255,25 +255,25 @@ export async function runCommandToBuffer(
 }
 
 const styles = {
-  root: { font: "13px/1.45 ui-monospace, monospace", border: "1px solid #1f2937", borderRadius: 8, overflow: "hidden", background: "#0b1020", color: "#e5e7eb" } as const,
-  header: { display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", background: "#111827", borderBottom: "1px solid #1f2937" } as const,
-  dot: { width: 10, height: 10, borderRadius: 5, background: "#22c55e", display: "inline-block" } as const,
+  root: { font: "13px/1.45 ui-monospace, monospace", border: "1px solid var(--oa-border-strong,#b8b8b8)", borderRadius: 8, overflow: "hidden", background: "var(--oa-code-bg,#ececec)", color: "var(--oa-code-text,#262626)" } as const,
+  header: { display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", background: "var(--oa-surface-3,#dedede)", borderBottom: "1px solid var(--oa-border-strong,#b8b8b8)" } as const,
+  dot: { width: 10, height: 10, borderRadius: 5, background: "var(--oa-success,#476b4f)", display: "inline-block" } as const,
   title: { margin: 0, fontSize: 13, flex: 1 } as const,
-  muted: { color: "#8b93a1", fontSize: 12 } as const,
+  muted: { color: "var(--oa-text-muted,#5c5c5c)", fontSize: 12 } as const,
   screen: { margin: 0, minHeight: 160, maxHeight: 320, overflow: "auto", padding: "8px 10px", fontFamily: "ui-monospace, monospace", fontSize: 12 } as const,
   line: { display: "flex", gap: 6, whiteSpace: "pre-wrap" as const } as const,
-  prompt: { color: "#6b7280", userSelect: "none" as const } as const,
+  prompt: { color: "var(--oa-text-muted,#5c5c5c)", userSelect: "none" as const } as const,
   // Long one-line payloads (tool JSON, eval reports) wrap instead of forcing
   // the terminal into horizontal scrolling.
   text: { flex: 1, minWidth: 0, overflowWrap: "anywhere" as const, wordBreak: "break-word" as const } as const,
-  stdout: { color: "#e5e7eb" } as const,
-  stderr: { color: "#fca5a5" } as const,
-  system: { color: "#93c5fd" } as const,
-  command: { color: "#86efac" } as const,
-  inputRow: { display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", background: "#111827", borderTop: "1px solid #1f2937" } as const,
-  input: { flex: 1, minWidth: 0, padding: "5px 8px", borderRadius: 6, border: "1px solid #334155", background: "#0b1020", color: "inherit", font: "inherit" } as const,
-  button: { padding: "4px 8px", borderRadius: 6, border: "1px solid #334155", background: "transparent", color: "inherit", cursor: "pointer", font: "inherit" } as const,
-  primary: { padding: "4px 10px", borderRadius: 6, border: "1px solid #2563eb", background: "#1e3a8a", color: "#dbeafe", cursor: "pointer", font: "inherit" } as const,
+  stdout: { color: "var(--oa-code-text,#262626)" } as const,
+  stderr: { color: "var(--oa-error,#7c4a4a)" } as const,
+  system: { color: "var(--oa-accent,#4f6f6a)" } as const,
+  command: { color: "var(--oa-success,#476b4f)" } as const,
+  inputRow: { display: "flex", alignItems: "center", gap: 6, padding: "6px 10px", background: "var(--oa-surface-3,#dedede)", borderTop: "1px solid var(--oa-border-strong,#b8b8b8)" } as const,
+  input: { flex: 1, minWidth: 0, padding: "5px 8px", borderRadius: 6, border: "1px solid var(--oa-border-strong,#b8b8b8)", background: "var(--oa-code-bg,#ececec)", color: "inherit", font: "inherit" } as const,
+  button: { padding: "4px 8px", borderRadius: 6, border: "1px solid var(--oa-border-strong,#b8b8b8)", background: "transparent", color: "inherit", cursor: "pointer", font: "inherit" } as const,
+  primary: { padding: "4px 10px", borderRadius: 6, border: "1px solid var(--oa-accent-border,#b5c1be)", background: "var(--oa-accent-bg,#e7eded)", color: "var(--oa-accent,#4f6f6a)", cursor: "pointer", font: "inherit" } as const,
 };
 
 export default Terminal;
