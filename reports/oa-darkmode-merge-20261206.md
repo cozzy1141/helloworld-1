@@ -123,11 +123,23 @@ treat this merge as worker-wide saturation zero.
   `aaca19f533a9b66f51617298277e2970a3a87a30` — no concurrent advance, so no
   stop/re-rebase was triggered) and this branch was fast-forward pushed to
   main (no force-push, no history rewrite, no other lane's commits touched).
-- Push readback (new main head, this report's parent chain, and merge-base
-  vs feat) is recorded in the seg-final docs commit that follows on main;
-  merge-base(main, feat/oa-darkmode-20261205) after the merge is the replayed
-  implementation line's new location — verified by ls-remote + git merge-base
-  in that commit's evidence. Triggering GitHub Actions deployment is the
-  direct consequence of the main push (deploy.yml on push to main).
+- Push readback after the fast-forward push (this seg-final commit is a
+  docs-only follow-up on top of it):
+  - `git push origin merge/oa-darkmode-20261205:main` -> `aaca19f..180f404`
+    (fast-forward, rc=0, no force-push).
+  - `git ls-remote` after push: main = `180f404157620df8e91913633dc6bf298d8d97e7`
+    = merge/oa-darkmode-20261205 head at that moment; feat unchanged at
+    `e3b6317f41145c628bbe384e1f13c7141713b7e7`.
+  - `git merge-base origin/main origin/merge/oa-darkmode-20261205` =
+    `180f404157620df8e91913633dc6bf298d8d97e7` (branch fully contained in main);
+    `git merge-base origin/main origin/feat/oa-darkmode-20261205` =
+    `274d9e03d783e7af1ebec02695b831bc848ca75d` (feat's original base, as
+    expected after replay). `aaca19f` verified ancestor of new main.
+  - New main history added by this merge: `bb80ac4` skeleton -> `75c56cf`
+    replayed implementation (8b39c81) -> `829f7aa` replayed report (e3b6317)
+    -> `f087443` seg1 checkpoint -> `180f404` this final report, then this
+    seg-final docs commit (pushed to both main and the merge branch).
+  - The main push triggers GitHub Actions (deploy.yml on push to main),
+    which rebuilds via scripts/build-wave3-release.sh and deploys.
 
 OA-DARKMODE-MERGE-DONE
