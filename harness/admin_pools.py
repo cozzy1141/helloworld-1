@@ -16,6 +16,7 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -519,24 +520,70 @@ def validate_import_entry(provider: str, entry: Any) -> dict[str, str]:
 
 
 def default_probe(provider: str, entry: dict[str, Any], timeout_s: float = 8.0) -> tuple[bool, str]:
-    """默认探针：真 HTTP 验证凭据；测试用注入的假 probe 替换。只返回 ok/detail。"""
+    """默认探针：真 HTTP 验证凭据；测试用注入的假 probe 替换。只返回 ok/detail（不含凭据）。"""
     try:
         if provider == "kaggle":
             req = urllib.request.Request(
                 "https://www.kaggle.com/api/v1/kernels/list?pageSize=1",
                 headers={"Authorization": "Basic " + _basic(entry["username"], entry["token"])},
             )
-        else:
-            base = _modelscope_api_base(entry.get("site") or "cn")
-            req = urllib.request.Request(
-                base.rstrip("/") + "/models?pageSize=1",
-                headers={"Authorization": "Bearer " + entry["token"]},
-            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                resp.read(256)
+                return True, f"http_{resp.status}"
+        return _modelscope_probe(entry, timeout_s)
+    except Exception as exc:  # noqa: BLE001 — 探针失败原因脱敏后返回
+        return False, f"{type(exc).__name__}"
+
+
+def _modelscope_probe(entry: dict[str, Any], timeout_s: float = 8.0) -> tuple[bool, str]:
+    """modelscope 凭据探针：只认服务端真校验 Bearer 的端点。
+
+    F1 修复（2026-12-05）：旧实现打 ``/openapi/v1/models?pageSize=1``，该列表端点
+    不校验凭据（伪造 Bearer 也回 200），导致假 token 判成功并落盘 0600。
+    现改用身份端点 ``GET /openapi/v1/users/me``：伪造/缺失 Bearer → 401
+    ``InvalidAuthentication``（cn 与 ai 站点一致实测）。
+    若该端点给出非鉴权类失败（404/405/5xx/网络异常），回退到官方 SDK 的
+    ``POST /api/v1/login``（body ``{"AccessToken": token}``，伪造 → 400
+    ``Code 10010103009``）再判一次；任一路径明确拒绝即判失败。
+    """
+    token = str(entry["token"])
+    site = str(entry.get("site") or "cn")
+    root = _modelscope_site_root(site).rstrip("/")
+    primary_reason = ""
+    try:
+        req = urllib.request.Request(
+            root + "/openapi/v1/users/me",
+            headers={"Authorization": "Bearer " + token},
+        )
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             resp.read(256)
             return True, f"http_{resp.status}"
-    except Exception as exc:  # noqa: BLE001 — 探针失败原因脱敏后返回
-        return False, f"{type(exc).__name__}"
+    except urllib.error.HTTPError as exc:
+        # 401/403 = 服务端明确拒绝该 token，直接判失败，不做回退（避免兜圈判真）。
+        if exc.code in (401, 403):
+            return False, f"HTTPError"
+        primary_reason = f"HTTPError_{exc.code}"
+    except Exception as exc:  # noqa: BLE001
+        primary_reason = type(exc).__name__
+    try:
+        body = json.dumps({"AccessToken": token}).encode("utf-8")
+        req = urllib.request.Request(
+            root + "/api/v1/login",
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            resp.read(256)
+            return True, f"http_{resp.status}"
+    except Exception as exc:  # noqa: BLE001
+        reason = type(exc).__name__
+        if primary_reason and primary_reason != reason:
+            reason = f"{primary_reason}/{reason}"
+        return False, reason
 
 
 def _basic(user: str, token: str) -> str:
@@ -545,11 +592,15 @@ def _basic(user: str, token: str) -> str:
     return base64.b64encode(f"{user}:{token}".encode()).decode()
 
 
-def _modelscope_api_base(site: str) -> str:
+def _modelscope_site_root(site: str) -> str:
     return {
-        "cn": "https://modelscope.cn/openapi/v1",
-        "ai": "https://www.modelscope.ai/openapi/v1",
-    }.get(site, "https://modelscope.cn/openapi/v1")
+        "cn": "https://modelscope.cn",
+        "ai": "https://www.modelscope.ai",
+    }.get(site, "https://modelscope.cn")
+
+
+def _modelscope_api_base(site: str) -> str:
+    return _modelscope_site_root(site) + "/openapi/v1"
 
 
 def write_token_file(path: str | Path, token: str) -> str:
