@@ -96,6 +96,11 @@ class BoundaryCaseTest(unittest.TestCase):
         self.assertTrue(takeover["stale"])
         self.assertEqual(takeover["new"], 0.8)
 
+        phi = rc.recalibrate_phi([], current_phi=1.25)
+        self.assertTrue(phi["stale"])
+        self.assertEqual(phi["current"], 1.25)
+        self.assertEqual(phi["new"], 1.25)
+
         nv = rc.newsvendor_target({"total_sessions": 0})
         self.assertTrue(nv["stale"])
         self.assertIsNone(nv["base_load_min_per_session"])
@@ -135,4 +140,9 @@ class ParamsV3StructureTest(unittest.TestCase):
         self.assertEqual(set(v3["providers"]), set(lp.SEED["providers"]))
         self.assertEqual(set(v3["frailty"]), set(lp.SEED["accounts"]))
         self.assertEqual(set(v3["tau_matrix_s"]), set(lp.SEED["tau_s"]))
+        self.assertTrue(all(item["shadow_only"] for item in result["items"]))
+        self.assertTrue(result["tau_matrix"]["shadow_only"])
+        self.assertTrue(all(
+            item["shadow_only"] for item in result["tau_matrix"]["matrix"].values()
+        ))
         self.assertEqual(v3["baseline"]["p3_effective_min_per_day"], 16456.0)
