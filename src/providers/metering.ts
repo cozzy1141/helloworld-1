@@ -1,12 +1,18 @@
 /**
  * Usage metering (blueprint Phase 6).
  *
- * Two ledgers, never merged:
+ * Three ledgers, never merged:
  *   - turn ledger   : per user turn, one entry per provider attempt
  *                     (`turn:<turnId>:attempt:<n>`)
  *   - condenser ledger : compaction/summary calls, keyed by an OpenHands-style
  *                     `usage_id` (`condenser:<condenserId>:<seq>`) so summary
  *                     spend is reported separately from agent spend.
+ *   - subagent ledger : delegated subagent runs (`subagent:<subagentId>:<seq>`).
+ *                     A subagent runs in its own kernel with its own message
+ *                     set, so its usage never appears in the parent's messages;
+ *                     this ledger is the only path that folds that spend into
+ *                     the session total (audit item P1-2, Pi 1.8-N5
+ *                     `pi.appendUsage()` equivalent).
  *
  * Provider usage is mapped through the frozen contract's `totalFromProvider`.
  * When the provider reports a *billed* cost (`cost.totalFromProvider === true`
@@ -102,7 +108,7 @@ export function mapPiUsage(pi: PiUsageLike | undefined, options: PiUsageMapOptio
   return { usage: mapped, costSource: "none" };
 }
 
-export type UsageKind = "turn" | "condenser";
+export type UsageKind = "turn" | "condenser" | "subagent";
 
 export interface LedgerEntry {
   /** Stable usage id; recording the same id twice replaces the entry. */
@@ -112,11 +118,14 @@ export interface LedgerEntry {
   turnId: string;
   provider: string;
   model: string;
-  /** 1-based attempt number within the turn. */
+  /** 1-based attempt number within the turn (always 1 for `kind: "subagent"`). */
   attempt: number;
+  /** Subagent run id; set only for `kind: "subagent"`. */
+  subagentId?: string;
   usage: Usage;
   costSource: CostSource;
-  at: number;
+  /** Writable/order stamp; `record()` fills it in when the caller omits it. */
+  at?: number;
 }
 
 export interface TurnMeter {
@@ -133,12 +142,28 @@ export interface CondenserMeter {
   costSource: CostSource;
 }
 
+/** One delegated subagent run's spend. */
+export interface SubagentMeter {
+  usageId: string;
+  /** Subagent run id (the `subagent:<id>:<seq>` key, minus the prefix). */
+  subagentId: string;
+  /** Parent turn that delegated the run; empty when unknown. */
+  turnId: string;
+  provider: string;
+  model: string;
+  usage: Usage;
+  costSource: CostSource;
+  at: number;
+}
+
 export interface LedgerSnapshot {
   turns: TurnMeter[];
   condensers: CondenserMeter[];
+  subagents: SubagentMeter[];
   total: Usage;
   turnCount: number;
   condenserCount: number;
+  subagentCount: number;
   /** Model currently selected in the app (`provider/modelId`), for per-model spend. */
   activeModel: string;
   /** Ledger spend attributed to `activeModel` only; no fabricated usage. */
@@ -156,6 +181,14 @@ export function attemptUsageId(turnId: string, attempt: number): string {
 /** OpenHands-style separate usage id for a condenser call. */
 export function condenserUsageId(condenserId: string, seq = 1): string {
   return `condenser:${condenserId}:${seq}`;
+}
+
+/**
+ * Usage id for one delegated subagent run. `seq` distinguishes repeated runs of
+ * the same subagent id; recording the same pair twice replaces (no double count).
+ */
+export function subagentUsageId(subagentId: string, seq = 1): string {
+  return `subagent:${subagentId}:${seq}`;
 }
 
 function sum(entries: LedgerEntry[]): Usage {
@@ -217,6 +250,43 @@ export class UsageLedger {
     return mapped;
   }
 
+  /**
+   * Record one subagent run's usage (audit item P1-2).
+   *
+   * The caller owns usage extraction (see `subagentUsage.ts`): the subagent
+   * kernel reports its own `Usage`, and this method only writes it into the
+   * session ledger under `subagent:<subagentId>:<seq>`.
+   */
+  recordSubagentPi(options: {
+    subagentId: string;
+    turnId?: string;
+    provider: string;
+    model: string;
+    seq?: number;
+    piUsage: PiUsageLike | undefined;
+    priceCost?: (usage: Usage) => number | undefined;
+    base?: Usage;
+    at?: number;
+  }): PiUsageMapping & { usageId: string } {
+    const usageId = subagentUsageId(options.subagentId, options.seq ?? 1);
+    const mapped = this.recordPi({
+      usageId,
+      kind: "subagent",
+      turnId: options.turnId ?? "",
+      provider: options.provider,
+      model: options.model,
+      attempt: 1,
+      piUsage: options.piUsage,
+      ...(options.priceCost ? { priceCost: options.priceCost } : {}),
+      ...(options.base ? { base: options.base } : {}),
+      ...(options.at !== undefined ? { at: options.at } : {}),
+    });
+    // `recordPi` writes the entry; stamp the subagent id on it as well.
+    const entry = this.entries.get(usageId);
+    if (entry) entry.subagentId = options.subagentId;
+    return { ...mapped, usageId };
+  }
+
   turn(turnId: string): TurnMeter | undefined {
     const attempts = [...this.entries.values()]
       .filter((entry) => entry.kind === "turn" && entry.turnId === turnId)
@@ -235,7 +305,7 @@ export class UsageLedger {
   condensers(): CondenserMeter[] {
     return [...this.entries.values()]
       .filter((entry) => entry.kind === "condenser")
-      .sort((a, b) => a.at - b.at)
+      .sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
       .map((entry) => ({
         usageId: entry.usageId,
         turnId: entry.turnId,
@@ -244,7 +314,24 @@ export class UsageLedger {
       }));
   }
 
-  /** Session-wide total (turns + condensers). */
+  /** Delegated subagent runs, oldest first. */
+  subagents(): SubagentMeter[] {
+    return [...this.entries.values()]
+      .filter((entry) => entry.kind === "subagent")
+      .sort((a, b) => (a.at ?? 0) - (b.at ?? 0))
+      .map((entry) => ({
+        usageId: entry.usageId,
+        subagentId: entry.subagentId ?? "",
+        turnId: entry.turnId,
+        provider: entry.provider,
+        model: entry.model,
+        usage: entry.usage,
+        costSource: entry.costSource,
+        at: entry.at ?? 0,
+      }));
+  }
+
+  /** Session-wide total (turns + condensers + subagents). */
   total(): Usage {
     return sum([...this.entries.values()]);
   }
@@ -259,14 +346,21 @@ export class UsageLedger {
     return sum([...this.entries.values()].filter((entry) => entry.kind === "condenser"));
   }
 
+  /** Delegated subagent spend only (included in `total()`, not in `turnTotal()`). */
+  subagentTotal(): Usage {
+    return sum([...this.entries.values()].filter((entry) => entry.kind === "subagent"));
+  }
+
   snapshot(): LedgerSnapshot {
     const active = this.activeModelRef;
     return {
       turns: this.turns(),
       condensers: this.condensers(),
+      subagents: this.subagents(),
       total: this.total(),
       turnCount: this.turns().length,
       condenserCount: this.condensers().length,
+      subagentCount: this.subagents().length,
       activeModel: active ? `${active.provider}/${active.modelId}` : "",
       activeModelUsage: active ? this.usageForModel(active.provider, active.modelId) : EMPTY_USAGE,
     };
@@ -287,5 +381,18 @@ export function describeTurnMeter(meter: TurnMeter): string[] {
       `#${attempt.attempt} ${attempt.provider}/${attempt.model} · in ${attempt.usage.input} · out ${attempt.usage.output} · $${attempt.usage.cost.toFixed(6)} (${attempt.costSource})`,
   );
   rows.push(`合计 in ${meter.total.input} · out ${meter.total.output} · $${meter.cost.toFixed(6)}`);
+  return rows;
+}
+/**
+ * Display rows for the metering panel's subagent section: one row per delegated
+ * run plus a subtotal. Deterministic data only; UI wiring is a separate owner.
+ */
+export function describeSubagentMeters(meters: SubagentMeter[]): string[] {
+  const rows = meters.map(
+    (meter) =>
+      `${meter.subagentId || "-"} ${meter.provider}/${meter.model} · in ${meter.usage.input} · out ${meter.usage.output} · $${meter.usage.cost.toFixed(6)} (${meter.costSource})`,
+  );
+  const total = meters.reduce<Usage>((acc, meter) => addUsage(acc, meter.usage), EMPTY_USAGE);
+  rows.push(`子代理合计 in ${total.input} · out ${total.output} · $${total.cost.toFixed(6)}`);
   return rows;
 }
