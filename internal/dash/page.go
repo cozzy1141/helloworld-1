@@ -460,6 +460,49 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
 .card-name h2{font-size:15px;font-weight:600;line-height:1.4;letter-spacing:-.01em;overflow-wrap:anywhere}
 .card-endpoint{margin-top:4px;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--muted);font-size:12px}
 .card-side{display:flex;flex-direction:column;align-items:flex-end;gap:1px;flex:none;color:var(--muted);font-size:12px;line-height:1.5;white-space:nowrap;font-variant-numeric:tabular-nums}
+/* 卡片默认折叠：头部常驻，卡体（仪表/画像/进程）展开时才渲染 */
+.card-toggle{
+  margin-top:7px;
+  min-height:26px;
+  padding:2px 10px;
+  border:1px solid var(--line);
+  border-radius:999px;
+  background:transparent;
+  color:var(--muted);
+  font:inherit;
+  font-size:11px;
+  cursor:pointer;
+  transition:background var(--fast),color var(--fast),border-color var(--fast);
+}
+.card-toggle:hover{background:var(--subtle);border-color:color-mix(in srgb,var(--accent) 28%,var(--line));color:var(--text)}
+.card-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.card-peek{margin-top:5px;color:var(--muted);font-size:11px;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.card.card-open .card-body{margin-top:12px;border-top:1px solid color-mix(in srgb,var(--line) 62%,transparent)}
+.card-body .more{margin-top:14px}
+.card-body .more summary{padding:0}
+.card-body .more-body{padding:2px 0 0}
+/* 卡片窗口：滚到底部哨兵时再补下一批 */
+.grid-end{grid-column:1/-1;display:grid;padding:2px 0}
+.grid-more{
+  width:100%;
+  min-height:42px;
+  border:1px dashed var(--line);
+  border-radius:var(--radius-control);
+  background:transparent;
+  color:var(--muted);
+  font:inherit;
+  font-size:12px;
+  cursor:pointer;
+  transition:background var(--fast),color var(--fast);
+}
+.grid-more:hover{background:var(--subtle);color:var(--text)}
+.grid-note{text-align:center;color:var(--muted);font-size:11px;line-height:1.6}
+/* 分页条：长表只渲染当前页 */
+.pager{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 8px;color:var(--muted);font-size:11px;line-height:1.6}
+.pager-info{font-variant-numeric:tabular-nums}
+.pager-btns{display:flex;align-items:center;gap:6px}
+.pager-btns .btn[disabled]{opacity:.4;cursor:default}
+.pager-btns .btn svg{width:14px;height:14px}
 .card-body{padding:14px 20px 18px;min-width:0}
 .card-meta{display:flex;flex-wrap:wrap;gap:4px 14px;margin-bottom:14px;color:var(--muted);font-size:12px;line-height:1.5}
 .card-meta b{color:var(--text);font-weight:500}
@@ -1472,6 +1515,43 @@ body.modal-open .content{overflow:hidden}
     }
   }
 
+  // ---------- 按需渲染：分页 / 可见窗口 ----------
+  // 长列表（三池租约、任务历史…）不再一次性把全部行列写进 DOM：页码和
+  // 每一步的切片只在这里算，渲染时只输出当前页；翻页走事件委托，与
+  // 5s 自动刷新互不干扰（刷新不会把用户踢回第一页）。
+  var LAZY={}, RERENDER={};
+  function lazyState(key,per){
+    var st=LAZY[key]||(LAZY[key]={page:0,per:per||10});
+    if(per) st.per=per;
+    return st;
+  }
+  function pageSlice(key,items,per){
+    var st=lazyState(key,per);
+    var pages=Math.max(1,Math.ceil(items.length/st.per));
+    if(st.page>pages-1) st.page=pages-1;
+    if(st.page<0) st.page=0;
+    var start=st.page*st.per;
+    return {page:st.page,pages:pages,per:st.per,start:start,total:items.length,
+      items:items.slice(start,start+st.per)};
+  }
+  function pagerHtml(key,pg,unit){
+    var info='共 '+pg.total+' '+(unit||'条')+' · 第 '+(pg.page+1)+'/'+pg.pages+' 页';
+    if(pg.pages<2) return '<div class="pager"><span class="pager-info">'+esc(info)+'</span></div>';
+    return '<div class="pager"><span class="pager-info">'+esc(info)+'</span><span class="pager-btns">'+
+      '<button class="btn small" type="button" data-page="'+esc(key)+'" data-d="-1"'+(pg.page<1?' disabled':'')+' aria-label="上一页" title="上一页">'+IC.chevL+'</button>'+
+      '<button class="btn small" type="button" data-page="'+esc(key)+'" data-d="1"'+(pg.page>=pg.pages-1?' disabled':'')+' aria-label="下一页" title="下一页">'+IC.chevR+'</button>'+
+      '</span></div>';
+  }
+  document.addEventListener('click',function(e){
+    var b=e.target.closest('[data-page]');
+    if(!b||b.disabled) return;
+    var key=b.getAttribute('data-page'), st=LAZY[key];
+    if(!st) return;
+    e.preventDefault();
+    st.page=Math.max(0,st.page+(Number(b.getAttribute('data-d'))||0));
+    if(RERENDER[key]) RERENDER[key]();
+  });
+
   function meter(label,value,pct,t){
     return '<div class="meter"><div class="meter-top"><span>'+esc(label)+'</span><b>'+esc(value)+'</b></div>'+
       '<div class="track"><i class="'+(t||'')+'" style="width:'+clamp(pct,0,100).toFixed(1)+'%"></i></div></div>';
@@ -1575,6 +1655,38 @@ body.modal-open .content{overflow:hidden}
       meter('负载',load.toFixed(2),loadPct,tone(loadPct))+
       '</div>';
   }
+  // ---------- 卡片默认折叠 + 懒构建 ----------
+  // CARD_OPEN 是展开态的内存；5s 刷新重渲染后仍保持。卡体只在展开时才
+  // 拼字符串（进程表、系统画像、仪表），折叠态只有头部，DOM 里不留垃圾。
+  var CARD_OPEN={};
+  function cardOpen(b){return !!CARD_OPEN[b.name]}
+  function cardShell(b,head,body){
+    if(!cardOpen(b)) return '<article class="card" data-b="'+esc(b.name)+'">'+head+'</article>';
+    var inner=(typeof body==='function')?body():body;
+    return '<article class="card card-open" data-b="'+esc(b.name)+'">'+head+
+      '<div class="card-body">'+inner+'</div></article>';
+  }
+  function cardToggle(b){
+    var open=cardOpen(b);
+    return '<button class="card-toggle" type="button" data-card-toggle="'+esc(b.name)+'" data-k="cardbtn-'+
+      esc(b.name)+'" aria-expanded="'+(open?'true':'false')+'">'+(open?'收起':'详情')+'</button>';
+  }
+  // 折叠态用一行数字代替整块仪表，保证不展开也能看出机器忙不忙。
+  function cardPeek(b){
+    var bits=[];
+    if(Number(b.max_jobs)) bits.push('槽 '+(Number(b.active)||0)+'/'+b.max_jobs);
+    if(Number(b.max_sessions)) bits.push('会话 '+(Number(b.sessions)||0)+'/'+b.max_sessions);
+    var memTotal=Number(b.mem_total_mb)||0;
+    if(memTotal) bits.push('内存 '+Math.round(Math.max(0,memTotal-(Number(b.mem_avail_mb)||0)))+'/'+Math.round(memTotal)+'M');
+    if(Number(b.cpu)) bits.push('负载 '+(Number(b.load1)||0).toFixed(2)+'/'+b.cpu+' 核');
+    return bits.join(' · ');
+  }
+  function cardPeekHtml(b){
+    if(cardOpen(b)) return '';
+    var t=cardPeek(b);
+    return t?('<div class="card-peek">'+esc(t)+'</div>'):'';
+  }
+
   function colabCard(b){
     var role=b.role_badge||b.role||b.status||'unknown';
     var nowS=Math.floor(Date.now()/1000);
@@ -1586,10 +1698,12 @@ body.modal-open .content{overflow:hidden}
     if(Number(b.cooldown_until)>nowS) chips+=badge('冷却中','badge-warning',false);
     var head='<header class="card-head"><div class="card-id">'+
       '<div class="card-name"><h2>'+esc(b.name)+'</h2>'+chips+'</div>'+
-      '<div class="card-endpoint mono">'+esc(b.account||'—')+' · '+esc(b.status||role)+'</div></div>'+
+      '<div class="card-endpoint mono">'+esc(b.account||'—')+' · '+esc(b.status||role)+'</div>'+
+      cardPeekHtml(b)+'</div>'+
       '<div class="card-side"><span class="mono">'+esc(remainTxt(b))+'</span>'+
-      (b.url?'<span class="mono" title="'+esc(b.url)+'">'+esc(b.url)+'</span>':'')+'</div></header>';
-    var body='<div class="card-body">';
+      (b.url?'<span class="mono" title="'+esc(b.url)+'">'+esc(b.url)+'</span>':'')+
+      cardToggle(b)+'</div></header>';
+    var body='';
     body+='<div class="card-meta">'+
       '<span>账号 <b>'+esc(b.account||'—')+'</b></span>'+
       '<span>角色 <b>'+esc(role)+'</b></span>'+
@@ -1608,8 +1722,7 @@ body.modal-open .content{overflow:hidden}
       body+='<div class="card-meta"><span class="tl-muted">代理状态未上报</span></div>';
     }
     body+=dynMetersOrNotice(b);
-    body+='</div>';
-    return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
+    return cardShell(b,head,body);
   }
 
   function serverCard(b){
@@ -1618,9 +1731,11 @@ body.modal-open .content{overflow:hidden}
     if(b.stale) chips+=badge('状态过期','badge-warning',false);
     var head='<header class="card-head"><div class="card-id">'+
       '<div class="card-name"><h2>'+esc(b.name)+'</h2>'+chips+'</div>'+
-      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(b.url||'—')+'</div></div>'+
-      '<div class="card-side"><span>'+(b.ok?(Math.round(Number(b.latency_ms)||0)+' ms'):'—')+'</span></div></header>';
-    var body='<div class="card-body">';
+      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(b.url||'—')+'</div>'+
+      cardPeekHtml(b)+'</div>'+
+      '<div class="card-side"><span>'+(b.ok?(Math.round(Number(b.latency_ms)||0)+' ms'):'—')+'</span>'+
+      cardToggle(b)+'</div></header>';
+    var body='';
     var roots=(b.roots||[]).join(' · ');
     body+='<div class="card-meta">'+
       '<span>kind <b>server</b></span>'+
@@ -1628,8 +1743,7 @@ body.modal-open .content{overflow:hidden}
       '<span title="'+esc(roots)+'">roots <b>'+esc(roots||'—')+'</b></span>'+
       '</div>';
     body+=dynMetersOrNotice(b);
-    body+='</div>';
-    return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
+    return cardShell(b,head,body);
   }
 
   // dynMetersOrNotice 是动态卡片（colab/server）的画像区：
@@ -1666,15 +1780,16 @@ body.modal-open .content{overflow:hidden}
   function legacyCard(b){
     var s=b.sys||{};
     var live=!!(b.ok&&s&&s.ok);
-    var agents=(b.procs||[]).filter(function(p){return p.agent}).length;
     var head='<header class="card-head"><div class="card-id">'+
       '<div class="card-name"><h2>'+esc(b.name)+'</h2>'+
       badge(b.ok?'在线':'离线',b.ok?'badge-success':'badge-danger',true)+
       '<span class="tag">'+(b.local?'本机':'远端')+'</span></div>'+
-      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(b.url||(b.local?'local':''))+'</div></div>'+
+      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(b.url||(b.local?'local':''))+'</div>'+
+      cardPeekHtml(b)+'</div>'+
       '<div class="card-side"><span>'+(b.ok?(Math.round(Number(b.latency_ms)||0)+' ms'):'—')+'</span>'+
-      (live&&s.uptime_s?'<span>运行 '+dur(s.uptime_s)+'</span>':'')+'</div></header>';
-    var body='<div class="card-body">';
+      (live&&s.uptime_s?'<span>运行 '+dur(s.uptime_s)+'</span>':'')+
+      cardToggle(b)+'</div></header>';
+    var body='';
     if(!b.ok){
       body+='<div class="notice danger">'+IC.alert+'<span class="grow">'+esc(b.note||b.err||'后端不可达')+'</span></div>';
     }else if(!live){
@@ -1707,13 +1822,17 @@ body.modal-open .content{overflow:hidden}
         '</div>';
       body+='<div class="chart" data-spark="1"></div>';
     }
-    body+='</div>';
-    var inner=systemFacts(b)+procTable(b);
-    if(live&&inner){
-      body+='<details class="more" data-k="more-'+(b.name||'')+'"'+(agents?' data-open="1" open':'')+'>'+
-        '<summary>系统画像与进程'+IC.chevD+'</summary><div class="more-body">'+inner+'</div></details>';
-    }
-    return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
+    // 卡体懒构建：只有展开时才拼系统画像与进程表（procTable 是最重的一段）。
+    return cardShell(b,head,function(){
+      var inner=systemFacts(b)+procTable(b);
+      var agents=(b.procs||[]).filter(function(p){return p.agent}).length;
+      var out=body;
+      if(live&&inner){
+        out+='<details class="more" data-k="more-'+(b.name||'')+'"'+(agents?' data-open="1" open':'')+'>'+
+          '<summary>系统画像与进程'+IC.chevD+'</summary><div class="more-body">'+inner+'</div></details>';
+      }
+      return out;
+    });
   }
 
   function emptyBackends(total){
@@ -1793,6 +1912,61 @@ body.modal-open .content{overflow:hidden}
     var budgetText=budget.state==='observed'?(budget.accounts||[]).map(function(a){return esc(a.slug)+' '+esc(a.used)+'/'+esc(a.cap)+'（剩 '+esc(a.remaining)+'）'}).join(' · ')||'今日暂无预算消耗':(budget.state==='invalid'?'Kaggle 预算文件损坏':'Kaggle 预算未读到');
     return '<div class="floor-seg"><strong>floor 段</strong><p>'+esc(switchText)+' · Colab floor '+esc(g.colab_only_serviceable===undefined?'暂无数据':g.colab_only_serviceable)+' · 跨池 '+esc(g.all_pools_serviceable===undefined?'暂无数据':g.all_pools_serviceable)+'</p><div class="floor-chips">'+contribs+'</div><p class="floor-meta">'+esc(srcText)+' · '+esc(budgetText)+'</p></div>';
   }
+  // ---------- 执行端卡片：可见窗口式按需渲染 ----------
+  // 卡片总量可能是几十张（每张一条 colab 租约）：首屏只渲染 CARD_BATCH 张，
+  // 滚到底部哨兵（或手动点“加载更多”）时再补下一批；加上卡片默认折叠，
+  // 单次刷新要拼的 HTML 与 DOM 节点都不是全量。
+  var CARD_BATCH=6, gridLimit=CARD_BATCH, gridObs=null;
+  var LAST_SHOWN=[], LAST_TOTAL=0;
+  function renderGrid(){
+    var shown=LAST_SHOWN||[], total=LAST_TOTAL||0;
+    if(!shown.length){ patch(grid,emptyBackends(total)); stopGridObs(); return; }
+    gridLimit=Math.min(Math.max(gridLimit,CARD_BATCH),shown.length);
+    var vis=shown.slice(0,gridLimit);
+    var html=vis.map(card).join('');
+    if(vis.length<shown.length){
+      html+='<div class="grid-end" data-grid-sentinel="1"><button class="grid-more" type="button" data-grid-more="1">加载更多 · 还有 '+
+        (shown.length-vis.length)+' 张（滚动到底部自动加载）</button></div>';
+    }else if(shown.length>CARD_BATCH){
+      html+='<div class="grid-end"><span class="grid-note">已显示全部 '+shown.length+' 张卡片</span></div>';
+    }
+    patch(grid,html);
+    // 趋势图只能给已展开的卡片填：折叠卡片没有 [data-spark] 节点。
+    vis.forEach(function(b){
+      if(!(b.ok&&b.sys&&b.sys.ok)) return;
+      var el=grid.querySelector('[data-b="'+String(b.name).replace(/"/g,'\\"')+'"]');
+      if(!el) return;
+      var chart=el.querySelector('[data-spark]');
+      if(chart) chart.innerHTML=spark(b,Number(b.sys.cpu)||1);
+    });
+    watchGridSentinel();
+  }
+  function stopGridObs(){ if(gridObs){gridObs.disconnect();gridObs=null} }
+  function gridMore(){
+    gridLimit+=CARD_BATCH;
+    renderGrid();
+  }
+  function watchGridSentinel(){
+    stopGridObs();
+    if(!('IntersectionObserver' in window)) return;
+    var s=grid.querySelector('[data-grid-sentinel]');
+    if(!s) return;
+    gridObs=new IntersectionObserver(function(es){
+      for(var i=0;i<es.length;i++){
+        if(es[i].isIntersecting){ stopGridObs(); gridMore(); return; }
+      }
+    },{rootMargin:'240px 0px'});
+    gridObs.observe(s);
+  }
+  document.addEventListener('click',function(e){
+    if(e.target.closest('[data-grid-more]')){ gridMore(); return; }
+    var tg=e.target.closest('[data-card-toggle]');
+    if(!tg) return;
+    var n=tg.getAttribute('data-card-toggle');
+    if(CARD_OPEN[n]) delete CARD_OPEN[n]; else CARD_OPEN[n]=true;
+    renderGrid();
+  });
+
   function render(st){
     renderThreePool(st&&st.three_pool);
     var all=(st&&st.backends)||[];
@@ -1898,14 +2072,8 @@ body.modal-open .content{overflow:hidden}
     refreshAt.textContent=fmtTime(st&&st.ts);
     ver.textContent=(st&&st.version)||'bridge';
 
-    patch(grid,shown.length?shown.map(card).join(''):emptyBackends(total));
-    shown.forEach(function(b){
-      if(!(b.ok&&b.sys&&b.sys.ok)) return;
-      var el=grid.querySelector('[data-b="'+String(b.name).replace(/"/g,'\\"')+'"]');
-      if(!el) return;
-      var chart=el.querySelector('[data-spark]');
-      if(chart) chart.innerHTML=spark(b,Number(b.sys.cpu)||1);
-    });
+    LAST_SHOWN=shown; LAST_TOTAL=total;
+    renderGrid();
 
     var qhtml=queuePanel(st&&st.queue);
     patch(qbox,qhtml);
