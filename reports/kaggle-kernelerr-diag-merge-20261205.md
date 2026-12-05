@@ -71,9 +71,17 @@ pytest tests/test_kaggle_lease.py tests/test_claim.py -q
 
 ## 5. main 推进与祖先核验
 
-- 推送：`merge/kaggle-kernelerr-diag-20261205` → `origin/main`（fast-forward，`e9ddb03` 为合并尖祖先，未强推）。
-- `git ls-remote` 回验：`refs/heads/main` == 本分支合并尖（见下方推送后回填值）。
-- 祖先核验：`git merge-base --is-ancestor 5a9e0bbd51f78a765e62b09c118153b8c8dd728f origin/main` → rc=0（feat 5a9e0bb 是 main 祖先）。
+- 推送：`merge/kaggle-kernelerr-diag-20261205` → `origin/main`（fast-forward：`e9ddb03..bf174ef`，未强推）。
+- `git ls-remote` 回验（推送后实测）：
+  - `refs/heads/main` = `bf174ef7794290d6c9a50c39f9e508b2a14a7c0d`
+  - `refs/heads/merge/kaggle-kernelerr-diag-20261205` = `bf174ef7794290d6c9a50c39f9e508b2a14a7c0d`（main == 合并分支尖）
+  - `refs/heads/feat/kaggle-kernelerr-diag-20261205` = `5a9e0bbd51f78a765e62b09c118153b8c8dd728f`（仍为合入前哈希，未被改写）
+- 合并提交：`f494c7988761195aef78f8d655d8e7ebea22014a`（父 `a8de446` + `5a9e0bb`），位于 main 历史中，报告提交 `bf174ef` 为其子。
+- 祖先核验（对 `origin/main`）：
+  - `merge-base --is-ancestor 5a9e0bb… origin/main` → **rc=0**（feat 5a9e0bb 是 main 祖先）
+  - `merge-base --is-ancestor e9ddb03… origin/main` → **rc=0**（基线 main 仍是祖先，历史线性未改写）
+
+> 说明：本报告随合并点之后一个提交入仓（`bf174ef`），故 main 尖 = 本报告提交，合并提交 `f494c79` 为其父；上述哈希与 rc 为推送后实测值。
 
 ## 6. 范围声明
 
