@@ -203,7 +203,9 @@ type FloorContrib struct {
 
 type FloorGate struct {
 	Known                bool           `json:"known"`
-	Configured           bool           `json:"configured"` // include_leased_pools 键是否显式配置
+	Configured           bool           `json:"configured"`      // include_leased_pools 键是否显式配置
+	State                string         `json:"state,omitempty"` // open/closed/unknown
+	Basis                string         `json:"basis,omitempty"`
 	IncludeLeasedPools   bool           `json:"include_leased_pools"`
 	CurrentFloorCount    int            `json:"current_floor_count"`
 	ColabOnlyServiceable int            `json:"colab_only_serviceable"`
@@ -250,17 +252,26 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 	pol, policyKnown, polErr := sched.LoadPolicyWithStatus(policyPath)
 	out.Sentinel = loadSentinelMarker(sentinelMarkerPath())
 	out.KaggleBudget = loadKaggleBudget(kaggleBudgetPath())
-	if polErr != nil || !policyKnown {
+	if polErr != nil {
+		out.Gate.State = "unknown"
 		out.Gate.Text = "启用门状态未知：策略文件不可读或未明确配置"
-	} else {
+	} else if policyKnown {
 		out.Gate.Known = true
 		out.Gate.Configured = policyKnown
 		out.Gate.IncludeLeasedPools = pol.Floor.IncludesLeasedPools()
 		if out.Gate.IncludeLeasedPools {
+			out.Gate.State, out.Gate.Basis = "open", "策略文件明确配置 true"
 			out.Gate.Text = "启用门已翻牌：当前 floor 按跨池口径计数"
 		} else {
+			out.Gate.State, out.Gate.Basis = "closed", "策略文件明确配置 false"
 			out.Gate.Text = "启用门未翻牌：当前 floor 只计 Colab，Kaggle/ModelScope 仅影子展示"
 		}
+	} else if policyFileObserved(policyPath) {
+		out.Gate.State, out.Gate.Basis = "closed", "策略文件缺少 floor.include_leased_pools，按默认值 false"
+		out.Gate.Text = "启用门关闭：缺少 floor.include_leased_pools，依据默认值 false；当前 floor 只计 Colab"
+	} else {
+		out.Gate.State = "unknown"
+		out.Gate.Text = "启用门状态未知：策略文件缺失或未提供可读配置"
 	}
 	var allLive, colabLive int
 	paramsPath := cfg.LeaseParamsPath
@@ -337,6 +348,14 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 		return out.Leases[i].Backend < out.Leases[j].Backend
 	})
 	return out
+}
+
+func policyFileObserved(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	return err == nil && len(strings.TrimSpace(string(raw))) > 0
 }
 
 func cSources(cfg Config) []poolSource {

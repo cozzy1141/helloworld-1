@@ -205,6 +205,7 @@ func TestCollectThreePoolGatePolicyStatus(t *testing.T) {
 		wantText    string
 	}{
 		{name: "missing", path: filepath.Join(dir, "missing.json"), wantText: "启用门状态未知"},
+		{name: "omitted key", path: filepath.Join(dir, "omitted.json"), body: `{"mode":"observe"}`, wantText: "缺少 floor.include_leased_pools"},
 		{name: "explicit false", path: filepath.Join(dir, "false.json"), body: `{"floor":{"include_leased_pools":false}}`, wantKnown: true, wantText: "启用门未翻牌"},
 		{name: "explicit true", path: filepath.Join(dir, "true.json"), body: `{"floor":{"include_leased_pools":true}}`, wantKnown: true, wantInclude: true, wantText: "启用门已翻牌"},
 		{name: "corrupt", path: filepath.Join(dir, "corrupt.json"), body: `{`, wantText: "启用门状态未知"},
@@ -230,8 +231,8 @@ func TestCollectThreePoolGatePolicyStatus(t *testing.T) {
 
 func TestThreePoolPageContainsSegmentBLabels(t *testing.T) {
 	for _, want := range []string{
-		"S5 启用门已开启", "S5 启用门未开启", "启用门状态未知",
-		"未启用储备池，当前 floor 仅计 Colab", "有效状态", "暂无数据",
+		"S5 启用门已开启", "S5 启用门已关闭", "启用门状态未知",
+		"当前 floor 仅计 Colab", "依据：", "有效状态", "暂无数据",
 	} {
 		if !strings.Contains(Page, want) {
 			t.Fatalf("Page missing %q", want)
