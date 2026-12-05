@@ -292,6 +292,9 @@ type Manager struct {
 	Usage func() LocalUsage
 	// Admission 可注入平台期账本（测试用）；nil 时按租约目录懒初始化。
 	Admission *AdmissionLedger
+	// Lifecyclef 接收生命周期日志（排空/恢复等，schema 见 lifecycle.go）；
+	// nil 表示不发（默认，行为与从前一致）。由 CLI 层接日志通道。
+	Lifecyclef func(LifecycleLog)
 
 	admissionOnce sync.Once
 	admission     *AdmissionLedger

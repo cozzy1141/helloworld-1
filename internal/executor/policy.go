@@ -110,6 +110,9 @@ type Policy struct {
 	Onboard     OnboardMeta `json:"onboard,omitempty"`
 	Provisioner string      `json:"provisioner,omitempty"`
 	InstanceID  string      `json:"instance_id,omitempty"`
+	// Region/Size 是状态 schema 的可选展示字段（厂商侧区域/规格），不参与调度。
+	Region string `json:"region,omitempty"`
+	Size   string `json:"size,omitempty"`
 
 	// Tunnel 是执行端自己要连的注册地址（wss://relay/v1/tunnel/register）。
 	// bridge 只用它做校验与展示：真正拨号的是执行端，不是控制面。
@@ -529,6 +532,8 @@ func (p *Policy) normalize() {
 	p.Provider = strings.ToLower(strings.TrimSpace(p.Provider))
 	p.Bootstrap.Profile = strings.ToLower(strings.TrimSpace(p.Bootstrap.Profile))
 	p.Bootstrap.PiVersion = strings.TrimSpace(p.Bootstrap.PiVersion)
+	p.Region = strings.TrimSpace(p.Region)
+	p.Size = strings.TrimSpace(p.Size)
 	p.Bootstrap.ArtifactsManifest = strings.TrimSpace(p.Bootstrap.ArtifactsManifest)
 	// onboard 元数据双写同步：Onboard 与顶层 Provisioner/InstanceID 任写其一。
 	if p.Onboard.Provisioner == "" {

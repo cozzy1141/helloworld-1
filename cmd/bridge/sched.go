@@ -66,6 +66,8 @@ func cmdSched(args []string) {
 	fs.Parse(flags)
 
 	policy, mgr := loadSchedPolicy(&logger{})
+	// 生命周期日志 schema：排空/恢复的结构化行走 stderr（stdout 保持人类行）。
+	mgr.Lifecyclef = func(l sched.LifecycleLog) { fmt.Fprintln(os.Stderr, l.LogLine()) }
 	switch sub {
 	case "colab":
 		printSchedColab(*cfgPath, &policy, mgr, *agent, *cwd)

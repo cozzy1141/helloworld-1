@@ -71,6 +71,8 @@ func cmdExecutor(args []string) {
 	obArtifacts := fs.String("artifacts-manifest", "", "onboard: bootstrap 的 artifacts 清单")
 	obProvisioner := fs.String("provisioner", "", "onboard: provisioner 元数据")
 	obInstanceID := fs.String("instance-id", "", "onboard: instance_id 元数据")
+	obRegion := fs.String("region", "", "onboard: 区域（状态 schema region）")
+	obSize := fs.String("size", "", "onboard: 规格（状态 schema size）")
 	obTimeout := fs.Duration("timeout", 5*time.Minute, "offboard: 排空等待上限（超时强制摘除）")
 	fs.Parse(args[1:])
 
@@ -96,7 +98,7 @@ func cmdExecutor(args []string) {
 			Roots: splitComma(*obRoots), Agents: splitComma(*obAgents),
 			MaxConcurrent: *obMaxConcurrent, Priority: *obPriority,
 			Bootstrap:   executor.Bootstrap{Profile: *obProfile, PiVersion: *obPiVersion, ArtifactsManifest: *obArtifacts},
-			Provisioner: *obProvisioner, InstanceID: *obInstanceID,
+			Provisioner: *obProvisioner, InstanceID: *obInstanceID, Region: *obRegion, Size: *obSize,
 		}
 		runExecutorOnboard(polDir, opts, o, *jsonOut)
 		return

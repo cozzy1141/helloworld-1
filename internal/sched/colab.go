@@ -846,9 +846,11 @@ func (m *Manager) ColabDrain(backend string, d time.Duration, reason string) err
 		until = time.Now()
 	}
 	if err := m.Colab.SetDrain(backend, until, reason); err != nil {
+		m.emitLifecycle("error", "error", backend, "drain set failed: "+err.Error())
 		return err
 	}
 	m.Colab.reload()
+	m.emitLifecycle("drain", "info", backend, "drain set: no new sessions (reason="+reason+")")
 	return nil
 }
 
@@ -858,9 +860,11 @@ func (m *Manager) ColabResume(backend string) error {
 		return fmt.Errorf("colab 状态未启用")
 	}
 	if err := m.Colab.ClearDrain(backend); err != nil {
+		m.emitLifecycle("error", "error", backend, "drain clear failed: "+err.Error())
 		return err
 	}
 	m.Colab.reload()
+	m.emitLifecycle("drain", "info", backend, "drain cleared: new sessions allowed")
 	return nil
 }
 

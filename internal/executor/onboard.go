@@ -61,7 +61,11 @@ type OnboardOptions struct {
 	Bootstrap   Bootstrap
 	Provisioner string
 	InstanceID  string
-	LeaseFile   string // 仅 leased 时允许；resident 传了会 validateShape 拒绝
+	Region      string
+	Size        string
+	// Now 是计划时间戳（状态/日志 schema 的 ts/updated_at）；零值取 time.Now。
+	Now       time.Time
+	LeaseFile string // 仅 leased 时允许；resident 传了会 validateShape 拒绝
 }
 
 // OnboardPlan 是 PlanOnboard 的结果：策略 + 全部待办渲染。
@@ -77,6 +81,10 @@ type OnboardPlan struct {
 	BootstrapPackage   string   `json:"bootstrap_package"`
 	Steps              []string `json:"steps"`
 	VerifyChecklist    []string `json:"verify_checklist"`
+	// Status/Logs 是状态与日志 schema 的对齐面（见 lifecycle.go）：
+	// 计划态 state=planned，真实执行由 CLI 追加 executed 事件并更新 state。
+	Status StatusSnapshot `json:"status"`
+	Logs   []LifecycleLog `json:"logs"`
 }
 
 // PortsAllocBase 是未知 provider 顺延分配的基址（避开既有 18880–18882、
@@ -201,6 +209,8 @@ func PlanOnboard(o OnboardOptions, existing []Policy) (OnboardPlan, error) {
 		Agents:        append([]string(nil), agents...),
 		Listen:        Listen{Backend: backendPort, Relay: relayPort},
 		Onboard:       OnboardMeta{Provisioner: strings.TrimSpace(o.Provisioner), InstanceID: strings.TrimSpace(o.InstanceID)},
+		Region:        strings.TrimSpace(o.Region),
+		Size:          strings.TrimSpace(o.Size),
 	}
 	p.Tunnel = "wss://" + relayHost + p.RegisterPath()
 	p.normalize()
@@ -237,6 +247,13 @@ func PlanOnboard(o OnboardOptions, existing []Policy) (OnboardPlan, error) {
 		fmt.Sprintf("向后端 %s 发一条无害实测命令（如 true）验证往返（exec 或会话均可）", p.Name),
 		fmt.Sprintf("stat %s 为 0600 且属主正确 —— token 未裸奔", p.TokenFile),
 	}
+	now := o.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	event := p.NewStatusEvent(now, EventOnboard, fmt.Sprintf("planned: token %s backend=%d relay=%d register=%s", p.TokenFile, backendPort, relayPort, p.RegisterPath()))
+	plan.Status = p.StatusSnapshotFor("planned", nil, now, []StatusEvent{event})
+	plan.Logs = []LifecycleLog{p.NewLifecycleLog(now, "info", EventOnboard, event.Detail)}
 	return plan, nil
 }
 
@@ -443,6 +460,10 @@ type OffboardPlan struct {
 	TokenFile    string   `json:"token_file"`
 	Steps        []string `json:"steps"`
 	Checklist    []string `json:"checklist"`
+	// Status/Logs 同 OnboardPlan：计划态 state=draining，三步事件依次
+	// drain→migrate→offboard（真实执行由 CLI 回填 executed 明细）。
+	Status StatusSnapshot `json:"status"`
+	Logs   []LifecycleLog `json:"logs"`
 }
 
 // PlanOffboard 生成摘除计划：排空、迁移等待、注销、吊销。
@@ -470,6 +491,17 @@ func PlanOffboard(p Policy) OffboardPlan {
 		"bridge sched why —— 本后端不再是候选（已注销而非暂时离线）",
 		fmt.Sprintf("curl http://127.0.0.1:%d/v1/health —— relay 组已 disabled 或本后端不在 agents", p.Listen.Relay),
 		"执行端侧：停 bridge serve（systemd stop/disable 或容器 stop），确认不再重连注册",
+	}
+	now := time.Now()
+	plan.Status = p.StatusSnapshotFor("draining", nil, now, []StatusEvent{
+		p.NewStatusEvent(now, EventDrain, fmt.Sprintf("planned: drain %s reason=offboard（停新会话）", p.Name)),
+		p.NewStatusEvent(now, EventMigrate, fmt.Sprintf("planned: wait sessions -> 0 on backend %d", p.Listen.Backend)),
+		p.NewStatusEvent(now, EventOffboard, fmt.Sprintf("planned: deregister backend/relay %d, revoke token", p.Listen.Relay)),
+	})
+	plan.Logs = []LifecycleLog{
+		p.NewLifecycleLog(now, "info", EventDrain, plan.Status.Events[0].Detail),
+		p.NewLifecycleLog(now, "info", EventMigrate, plan.Status.Events[1].Detail),
+		p.NewLifecycleLog(now, "info", EventOffboard, plan.Status.Events[2].Detail),
 	}
 	return plan
 }

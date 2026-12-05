@@ -100,6 +100,10 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 		LeaseGrace:   os.Getenv("BRIDGE_RELAY_LEASE_GRACE") == "1",
 		// provider 推导的 register-<provider> 别名（legacy 组为空，只有默认路径）。
 		RegisterPaths: executor.RegisterPathsFor(pols),
+		// 生命周期日志 schema：组内 provider 一致时填（一组多厂商留空），
+		// 日志行走无 "relay[<id>]" 前缀的通道，保持纯 JSON 可解析。
+		Provider:      groupProvider(pols),
+		LifecycleLogf: func(line string) { log.Printf("%s", line) },
 		DeathSink:     death,
 		Logf: func(format string, args ...any) {
 			all := make([]any, 0, len(args)+1)
@@ -148,6 +152,23 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 	log.Printf("relay[%s] group 就绪 listen=%s backends=%v enabled=%v",
 		id, g.listen, names, g.enabled)
 	return g, nil
+}
+
+// groupProvider 组内 provider 唯一时返回它，否则空（多厂商同组不冒充）。
+func groupProvider(pols []executor.Policy) string {
+	seen := map[string]bool{}
+	one := ""
+	for _, p := range pols {
+		if p.Provider == "" {
+			continue
+		}
+		seen[p.Provider] = true
+		one = p.Provider
+	}
+	if len(seen) == 1 {
+		return one
+	}
+	return ""
 }
 
 func (g *relayGroup) refreshLoop(d time.Duration) {

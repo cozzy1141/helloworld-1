@@ -18,6 +18,9 @@ func TestExecutorOnboardDryRunPrized(t *testing.T) {
 		"19021", "18883", "/v1/tunnel/register-prized",
 		"max_concurrent 2", "priority 100", "pi,claude,qoder", "/work,/tmp",
 		"location = /v1/tunnel/register-prized", "[dry-run] 未写入任何文件",
+		// 契约对齐：生命周期日志行 + 状态快照段。
+		"生命周期日志:", `"event":"onboard"`, `"provider":"prized"`, `"kind":"resident"`,
+		"状态快照:", `"state": "planned"`, `"lease": null`, `"balance": null`, `"health_ok": false`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("onboard dry-run 输出缺 %q:\n%s", want, out)
@@ -44,6 +47,9 @@ func TestExecutorOnboardOffboardRoundTrip(t *testing.T) {
 	if !strings.Contains(out, "已生成 token 文件") {
 		t.Fatalf("onboard 应生成 token:\n%s", out)
 	}
+	if !strings.Contains(out, `"state": "onboarded"`) || !strings.Contains(out, "executed: token+policy written") {
+		t.Fatalf("真实 onboard 应回填 executed 事件与 onboarded 状态:\n%s", out)
+	}
 	tokPath := filepath.Join(home, ".config", "bridge", "prized.token")
 	fi, err := os.Stat(tokPath)
 	if err != nil {
@@ -65,6 +71,13 @@ func TestExecutorOnboardOffboardRoundTrip(t *testing.T) {
 	})
 	if !strings.Contains(out, "[dry-run]") || !strings.Contains(out, "排空") || !strings.Contains(out, "吊销") {
 		t.Fatalf("offboard dry-run 输出:\n%s", out)
+	}
+	// 契约对齐：三事件 drain→migrate→offboard 有序、状态 draining。
+	iDrain := strings.Index(out, `"event":"drain"`)
+	iMigrate := strings.Index(out, `"event":"migrate"`)
+	iOff := strings.Index(out, `"event":"offboard"`)
+	if !(iDrain >= 0 && iDrain < iMigrate && iMigrate < iOff) || !strings.Contains(out, `"state": "draining"`) {
+		t.Fatalf("offboard 状态/事件序不对:\n%s", out)
 	}
 	if _, err := os.Stat(filepath.Join(polDir, "prized.json")); err != nil {
 		t.Fatal("offboard dry-run 不应删策略")
