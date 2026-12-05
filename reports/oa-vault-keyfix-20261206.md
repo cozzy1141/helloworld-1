@@ -38,7 +38,7 @@ vault 模式下 `saveSettings()` 只把 API key 写内存 `SecretSink`，而生�
   已删入口仍不存在核查；密钥面扫描（仅哨兵串）。
 - seg5：终报定稿（实际落点 hostname 与后端、逐段推送回读）。
 
-状态：seg3 已推，seg4 门禁完成。
+状态：seg4 已推，seg5 定稿。
 
 ## seg1 写路径实现
 
@@ -103,11 +103,46 @@ vault 模式下 `saveSettings()` 只把 API key 写内存 `SecretSink`，而生�
 可验证面为：候选相对 main 的 `git diff --name-status` 无任何删除条目，
 新增仅本报告、本套件与 runner 三件新文件，无已删入口复活。
 
-密钥面：对 `origin/main..HEAD` 的 diff437 扫描 `sk-`/`ghp_`/PAT/AKIA/Bearer 等
+密钥面：对 `origin/main..HEAD` 的 diff 扫描 `sk-`/`ghp_`/PAT/AKIA/Bearer 等
 真实密钥形态零命中；测试与报告中仅哨兵串（passphrase/key 均带 sentinel 标记）。
 
 修复面 2 的 mock 代理请求面：本段以解析层证据收口（K1 证明填 key 落库后
 锁定→解锁可解析，即生成路径的前置条件转绿）；带 mock 代理的整机生成请求与
 生产真生成按任务分工由监督第 6 步复验，本报告不冒称已验。
 
-OA-VAULT-KEYFIX-PARTIAL
+## seg5 定稿（实施完成，待第 6 步复验）
+
+逐段推送回读（`ls-remote` 逐段核对一致）：
+
+- seg0 `482381d` Gate0 骨架 + 计划
+- seg1 `0bef3fd` 写路径实现（settings 异步落库面 + wave3-app 保存/生成接线）
+- seg2 `841db4f` 定向套件 K1–K6 + runner
+- seg3 `f245e74` fail-closed 抽查 K7–K9
+- seg4 `07beb53` 门禁（双侧全量对称差 0、双 tsc 双树 rc=0、密钥面扫描）
+- seg5 本提交：定稿
+
+实际落点：hostname `02bdabdae80c`，后端为会话迁移后的新 executor 容器
+（/work 独立克隆 `/work/one-agent-vault-keyfix`；凭据经 `/work/credstage`
+补_stage 后在本后端重做 Gate0：397 字节 / 600 权限、`main` 与预期一致无漂移。
+上一 turn 原容器（`359b25a3661b`）克隆未推送即随迁移丢失，无已推成果需恢复，
+此处如实注记而非沿用旧盘自证。）
+
+改动面（相对 main 仅 5 文件，无删除）：
+
+- `src/providers/settings.ts`：`persistSettingsKeyToVault` +
+  `VAULT_KEY_WRITE_FAILED` 码与可见文案；env/无 resolver 时 no-op。
+- `src/app/wave3-app.tsx`：保存后补写金库（值去重、失败可见）+ 生成前补完成
+  未落库写入（仅写、保持 fail-closed 读语义）。
+- `tests/oa_vault_providerkey_write.test.ts` +
+  `tests/run_oa_vault_providerkey_write.sh`：K1–K9（哨兵串）。
+
+残留（不冒称已验，交第 6 步）：
+
+- 带 mock 代理的整机生成请求、生产真生成补验（按分工由监督第 6 步执行）；
+- `loadSettings` 存量明文迁移仍只进 sink（同步路径），vault 模式下该存量 key
+  需重新保存一次才落金库——不在本任务修复面，记为已知残留。
+
+未合 main、未部署、未写任何生产密钥。分支
+`fix/oa-vault-providerkey-20261206` 停留在本提交，待第 6 步复验。
+
+OA-VAULT-KEYFIX-DONE
