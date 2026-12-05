@@ -419,7 +419,7 @@ export class McpClient {
 
       if (contentType.includes("text/event-stream")) {
         const messages = parseSseMessages(text);
-        const match = messages.find((message) => message.id === requestId) ??
+        const match = messages.find((message) => String(message.id) === String(requestId)) ??
           (messages.length === 1 ? messages[0] : undefined);
         return match;
       }

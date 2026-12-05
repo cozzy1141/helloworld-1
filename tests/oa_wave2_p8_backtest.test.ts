@@ -395,6 +395,33 @@ test("C2 client parses an SSE (text/event-stream) response", async () => {
   assert.equal((result.content[0] as any).text, "content of /b.txt: hello");
 });
 
+test("C2b client matches string-echoed JSON-RPC ids among multiple SSE messages", async () => {
+  const calls: Array<{ method: string; id?: number }> = [];
+  const fetchImpl = (async (_url: string | URL | Request, init: RequestInit = {}) => {
+    const body = parseRpcBody(init.body);
+    calls.push({ method: body.method, id: body.id });
+    if (body.method === "initialize") {
+      return new Response(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "echo", version: "1" } },
+      }), { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "echo-session" } });
+    }
+    if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+    const responseId = String(body.id);
+    const sse = [
+      { jsonrpc: "2.0", method: "notifications/progress", params: { progress: 1 } },
+      { jsonrpc: "2.0", id: responseId, result: { content: [{ type: "text", text: "matched" }] } },
+    ].map((message) => `event: message\ndata: ${JSON.stringify(message)}\n\n`).join("");
+    return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+  }) as unknown as typeof fetch;
+
+  const client = new McpClient({ server: SERVER_ID, workerBase: WORKER, fetchImpl });
+  const result = await client.callTool("read_text_file", { path: "/echo.txt" });
+  assert.equal((result.content[0] as any).text, "matched");
+  assert.equal(calls.find((call) => call.method === "tools/call")?.id, 2);
+});
+
 test("C3 client surfaces JSON-RPC and HTTP errors", async () => {
   const rpcErrorFetch = (async (_url: string | URL | Request, init: RequestInit = {}) => {
     const body = parseRpcBody(init.body);
