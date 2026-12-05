@@ -31,3 +31,16 @@ main × feat：`git merge-tree --write-tree --messages main feat`，rc=0，
 候选 × fix：以候选树建立临时双父候选提交后运行同命令，rc=0，
 复合树=43b3aaddc2a8f4d594e41d88c27b337248ce576e，冲突输出为空。
 两棵树与预演给定值一致；未发现冲突，继续串行真实合入。
+
+## 段 2：第一步真实合入 feat
+
+已在 `merge/pi180-serial-20261205` 执行 `git merge --no-ff`
+`3464200d4e886cb97662e6c6a7095ed10ec581e5`。
+第一 merge commit：`49770e3b2882697a07e9d209b516811e2d3a03a5`；
+其树 `b2954c3f222513b522b8fbb49cdf2d75226250ea`。
+与候选树 `7548b42f...` 的文件差异只有本 lane 报告
+`reports/pi180-serial-merge-20261205.md`。
+
+第一步 pin 核查：`harness/executor_lease.py` 与 `kaggle/bootstrap.py`
+均含 pi 1.8.0；此时 bundle 销钉仍为基线旧值（各一处），符合串行顺序；
+当前未出现冲突标记。下一步合入 fix 并核对四处最终 pin。
