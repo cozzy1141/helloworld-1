@@ -60,3 +60,4 @@ BEFORE_FIX legacy budget/register: {'day': 'd', 'used': 3, 'limit': 10} {'timeou
 10 failed, 167 passed in 156.74s (0:02:36)
 10 failed, 167 passed in 153.73s (0:02:33)
 S2 symdiff 空（FAILED 集合 identical）。
+- S3（drive_rclone_onedrive, drive_scheduler, env_report, executor_lease, gpu, harness_main, hazard, kaggle_lease, keepalive_scripts, lease_params）：候选 2F/258P、基线 2F/258P，FAILED 集合 diff 空（symdiff 0；唯一失败 env_report 两例既有）。
