@@ -70,3 +70,27 @@
 {"side": "main", "file": "tests/test_pool_scaleout_optimizations.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.958}
 {"side": "feat", "file": "tests/test_probe_assign.py", "rc": 0, "timeout": false, "failed": [], "seconds": 2.616}
 {"side": "main", "file": "tests/test_probe_assign.py", "rc": 0, "timeout": false, "failed": [], "seconds": 2.974}
+{"side": "feat", "file": "tests/test_remote_runner.py", "rc": 1, "timeout": false, "failed": ["tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases", "tests/test_remote_runner.py::RunCodeTest::test_success_releases"], "seconds": 4.998}
+{"side": "main", "file": "tests/test_remote_runner.py", "rc": 1, "timeout": false, "failed": ["tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases", "tests/test_remote_runner.py::RunCodeTest::test_success_releases"], "seconds": 7.538}
+{"side": "feat", "file": "tests/test_rotation.py", "rc": 0, "timeout": false, "failed": [], "seconds": 7.361}
+{"side": "main", "file": "tests/test_rotation.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.57}
+{"side": "feat", "file": "tests/test_rotation_controller.py", "rc": 0, "timeout": false, "failed": [], "seconds": 10.261}
+{"side": "main", "file": "tests/test_rotation_controller.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.91}
+{"side": "feat", "file": "tests/test_rotation_dual_lease.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.589}
+{"side": "main", "file": "tests/test_rotation_dual_lease.py", "rc": 0, "timeout": false, "failed": [], "seconds": 3.349}
+{"side": "feat", "file": "tests/test_rotation_executor_events.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.995}
+{"side": "main", "file": "tests/test_rotation_executor_events.py", "rc": 0, "timeout": false, "failed": [], "seconds": 7.281}
+{"side": "feat", "file": "tests/test_rotation_l2fix3.py", "rc": 0, "timeout": false, "failed": [], "seconds": 3.013}
+{"side": "main", "file": "tests/test_rotation_l2fix3.py", "rc": 0, "timeout": false, "failed": [], "seconds": 6.715}
+{"side": "feat", "file": "tests/test_rotation_l2fix4.py", "rc": 0, "timeout": false, "failed": [], "seconds": 8.156}
+{"side": "main", "file": "tests/test_rotation_l2fix4.py", "rc": 0, "timeout": false, "failed": [], "seconds": 8.533}
+{"side": "feat", "file": "tests/test_rotation_portfix.py", "rc": 0, "timeout": false, "failed": [], "seconds": 7.652}
+{"side": "main", "file": "tests/test_rotation_portfix.py", "rc": 0, "timeout": false, "failed": [], "seconds": 3.539}
+{"side": "feat", "file": "tests/test_rotation_reachability.py", "rc": 0, "timeout": false, "failed": [], "seconds": 3.217}
+{"side": "main", "file": "tests/test_rotation_reachability.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.151}
+{"side": "feat", "file": "tests/test_rotation_rescue.py", "rc": 0, "timeout": false, "failed": [], "seconds": 2.985}
+{"side": "main", "file": "tests/test_rotation_rescue.py", "rc": 0, "timeout": false, "failed": [], "seconds": 2.916}
+{"side": "feat", "file": "tests/test_run_remote.py", "rc": 1, "timeout": false, "failed": ["tests/test_run_remote.py::MainTest::test_main_artifact_written", "tests/test_run_remote.py::MainTest::test_main_remote_failure_rc", "tests/test_run_remote.py::MainTest::test_main_returns_remote_rc", "tests/test_run_remote.py::MainTest::test_no_args_returns_2", "tests/test_run_remote.py::MainTest::test_template_executes_locally"], "seconds": 2.802}
+{"side": "main", "file": "tests/test_run_remote.py", "rc": 1, "timeout": false, "failed": ["tests/test_run_remote.py::MainTest::test_main_artifact_written", "tests/test_run_remote.py::MainTest::test_main_remote_failure_rc", "tests/test_run_remote.py::MainTest::test_main_returns_remote_rc", "tests/test_run_remote.py::MainTest::test_no_args_returns_2", "tests/test_run_remote.py::MainTest::test_template_executes_locally"], "seconds": 3.7}
+{"side": "feat", "file": "tests/test_scheduler.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.815}
+{"side": "main", "file": "tests/test_scheduler.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.471}
