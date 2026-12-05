@@ -1015,7 +1015,14 @@ export async function handleMcpProxy(
       throw new McpForbiddenError("MCP_REDIRECT_BLOCKED", `拒绝跟随上游重定向（${upstream.status}）`);
     }
 
-    const outBytes = method === "DELETE" ? new Uint8Array(0) : await readBodyWithLimit(upstream.body, limiter.maxResponseBytes);
+    // GET is the Streamable HTTP notification channel. Keep its SSE body
+    // streaming so the browser can receive tools/list_changed notifications;
+    // POST responses remain bounded and buffered for the JSON-RPC client.
+    const outBytes = method === "GET"
+      ? undefined
+      : method === "DELETE"
+        ? new Uint8Array(0)
+        : await readBodyWithLimit(upstream.body, limiter.maxResponseBytes);
 
     const headers = new Headers(corsHeaders);
     for (const name of FORWARD_RESPONSE_HEADERS) {
@@ -1034,14 +1041,14 @@ export async function handleMcpProxy(
       method,
       status: upstream.status,
       durMs: (deps.now ?? Date.now)() - started,
-      bytes: outBytes.byteLength,
+      bytes: outBytes?.byteLength ?? 0,
       ...(rpcMethod ? { rpcMethod } : {}),
       ...(authState !== "none" ? { auth: authState } : {}),
     };
     deps.log?.(log);
     await settleLog(logToD1(env, log, request, deps), deps);
 
-    return new Response(outBytes as unknown as BodyInit, {
+    return new Response(method === "GET" ? upstream.body : outBytes as unknown as BodyInit, {
       status: upstream.status,
       headers,
     });

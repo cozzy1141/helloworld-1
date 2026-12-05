@@ -69,6 +69,8 @@ export interface McpInitializeResult {
 
 export type McpProtocolVersion = "2025-06-18" | "2026-07-28";
 
+export type McpToolsChangedListener = () => void;
+
 export interface McpClientOptions {
   /** Allowlisted server id. The browser only ever sends this id. */
   server: string;
@@ -153,6 +155,7 @@ export class McpProtocolError extends McpError {
 interface JsonRpcResponse {
   jsonrpc?: string;
   id?: number | string | null;
+  method?: string;
   result?: unknown;
   error?: { code?: number; message?: string; data?: unknown };
 }
@@ -219,6 +222,9 @@ export class McpClient {
   private sessionId?: string;
   private initResult?: McpInitializeResult;
   private initPromise?: Promise<McpInitializeResult>;
+  private readonly toolsChangedListeners = new Set<McpToolsChangedListener>();
+  private toolsChangedAbort?: AbortController;
+  private toolsChangedPromise?: Promise<void>;
 
   constructor(options: McpClientOptions) {
     if (!options || typeof options.server !== "string") {
@@ -322,8 +328,81 @@ export class McpClient {
     return (await this.request("tools/call", { name, arguments: args }, signal)) as McpCallToolResult;
   }
 
+  /**
+   * Listen for Streamable HTTP `notifications/tools/list_changed` events.
+   * One GET SSE stream is shared by all listeners and reconnects after close.
+   */
+  subscribeToolsChanged(listener: McpToolsChangedListener): () => void {
+    this.toolsChangedListeners.add(listener);
+    if (this.toolsChangedListeners.size === 1) void this.startToolsChangedStream();
+    return () => {
+      this.toolsChangedListeners.delete(listener);
+      if (!this.toolsChangedListeners.size) {
+        this.toolsChangedAbort?.abort();
+        this.toolsChangedAbort = undefined;
+      }
+    };
+  }
+
+  private async startToolsChangedStream(): Promise<void> {
+    if (this.toolsChangedPromise || !this.toolsChangedListeners.size) return;
+    this.toolsChangedPromise = (async () => {
+      let delay = 250;
+      while (this.toolsChangedListeners.size) {
+        try {
+          await this.ensureInitialized();
+          const controller = new AbortController();
+          this.toolsChangedAbort = controller;
+          const response = await this.fetchImpl(this.endpoint(), {
+            method: "GET",
+            headers: {
+              accept: "text/event-stream",
+              "mcp-session-id": this.sessionId ?? "",
+              "mcp-protocol-version": this.protocolVersion,
+              ...(this.authToken ? { authorization: `Bearer ${this.authToken}` } : {}),
+            },
+            signal: controller.signal,
+          });
+          if (!response.ok || !response.body) {
+            throw new McpHttpError(response.status, await response.text().catch(() => ""));
+          }
+          delay = 250;
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          while (this.toolsChangedListeners.size) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            buffer += decoder.decode(chunk.value, { stream: true });
+            const blocks = buffer.split(/\r?\n\r?\n/);
+            buffer = blocks.pop() ?? "";
+            for (const message of parseSseMessages(blocks.join("\n\n"))) {
+              if (message.method !== "notifications/tools/list_changed") continue;
+              for (const callback of this.toolsChangedListeners) callback();
+            }
+          }
+          try { await reader.cancel(); } catch { /* stream already closed */ }
+        } catch (error) {
+          if (this.toolsChangedAbort?.signal.aborted || !this.toolsChangedListeners.size) break;
+          void error;
+        } finally {
+          this.toolsChangedAbort = undefined;
+        }
+        if (!this.toolsChangedListeners.size) break;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(delay * 2, 5_000);
+      }
+    })().finally(() => {
+      this.toolsChangedPromise = undefined;
+    });
+    await this.toolsChangedPromise;
+  }
+
   /** Best-effort session termination (Streamable HTTP DELETE). Never throws. */
   async close(signal?: AbortSignal): Promise<void> {
+    this.toolsChangedListeners.clear();
+    this.toolsChangedAbort?.abort();
+    this.toolsChangedAbort = undefined;
     if (!this.sessionId) {
       this.reset();
       return;

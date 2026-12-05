@@ -345,10 +345,16 @@ NEW_BLOCK = '''    {
         }
         const limit = __piGrepV38Int(f.limit, 200, 1, 1000),
           offset = __piGrepV38Int(f.offset, 0, 0, 1e6),
-          _ = f.path ? e(String(f.path)) : "",
+          _ = f.path ? e(String(f.path)).replace(/\/+$/, "") : "",
           P = await te(n()),
           R = (await te(H)).filter((L) => lt(L.path)),
-          D = [...P, ...R].filter((L) => (!_ || L.path.startsWith(_)) && T.test(L.path));
+          D = [...P, ...R].filter((L) => {
+            const inRoot = !_ || L.path === _ || L.path.startsWith(_ + "/");
+            if (!inRoot) return false;
+            const relative = _ ? L.path.slice(_.length).replace(/^\/+/, "") : L.path;
+            T.lastIndex = 0;
+            return T.test(relative);
+          });
         if (!D.length) return de("(没有匹配的文件)", { count: 0, matched: 0, total: 0, offset, nextOffset: null });
         const page = D.slice(offset, offset + limit);
         const rows = page.map(

@@ -294,6 +294,8 @@ if (process.env.GREP_REDOS === '1') {
       ['/workspace/aa.md', MD[0]],
       ['/workspace/bb.md', MD[1]],
       ['/workspace/cc.md', MD[2]],
+      ['/workspace/src/a.ts', 'export const a = 1;'],
+      ['/workspace/pkg/src/b.ts', 'export const b = 2;'],
     ]) await seed(N, p, c);
     if (O) {
       await seed(O, '/workspace/pricing.js', PRICING);
@@ -407,6 +409,10 @@ if (process.env.GREP_REDOS === '1') {
     check('T10 find details total=3 nextOffset=1', n10.details.total === 3 && n10.details.nextOffset === 1, JSON.stringify(n10.details || {}));
     const n10b = await N.call('find', { pattern: '\\.md$', limit: 1, offset: 2, path: '/workspace' });
     check('T10 find offset=2 取到第 3 个', T(n10b).indexOf('cc.md') >= 0 && T(n10b).indexOf('aa.md') < 0, JSON.stringify(T(n10b)));
+    const n10d = await N.call('find', { pattern: '^src/.*\\.ts$', path: '/workspace' });
+    check('T10 find 相对搜索目录只匹配根目录下的 src', T(n10d).indexOf('/workspace/src/a.ts') >= 0 && T(n10d).indexOf('/workspace/pkg/src/b.ts') < 0, JSON.stringify(T(n10d)));
+    const n10e = await N.call('find', { pattern: '^.*\\.ts$', path: '/workspace/src' });
+    check('T10 find 搜索根目录边界正确', T(n10e).indexOf('/workspace/src/a.ts') >= 0 && T(n10e).indexOf('/workspace/pkg/src/b.ts') < 0, JSON.stringify(T(n10e)));
     if (O) {
       const o10 = await O.call('find', { pattern: '\\.md$', limit: 1, offset: 2, path: '/workspace' });
       check('T10 负向基线：旧 find 忽略 limit/offset', T(o10).split('\n').length >= 3, JSON.stringify(T(o10)));
