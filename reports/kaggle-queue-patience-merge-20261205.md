@@ -22,6 +22,7 @@ Do not touch merge/snt4-20261205 or lane 3404 work. Do not change floor.include_
 - Full bilateral baseline prep started in background (feat side first, --ignore=tests/test_snt2_hazard_estimator.py, .done-file polling); main side (f5260ef worktree /work/patience-mainbase-20261205) to follow. NOTE: this baseline is against pre-SNT-4 main and MUST be re-run against new main after SNT-4 lands before merging main.
 - Register semantics (pre-rebase, feat tree): harness/kaggle_lease.py:1002-1015 comment+logic; register_base = started_at if >0 else pushed_at (line 1007); deadline check line 1008; started_at first written on first RUNNING observation lines 1014-1015. Constants: DEFAULT_REGISTER_TIMEOUT_S=1800 (line 71), DEFAULT_QUEUE_TIMEOUT_S=21600 (line 74), DEFAULT_CLAIM_TTL_S=25200 (line 90); harness/claim.py MAX_TTL_S=25200 (line 53).
 - SNT-4 guard at prep time: `merge-base --is-ancestor origin/merge/snt4-20261205 origin/main` = NO. Main NOT pushed (hard guard).
+- Session migration note (2026-12-05T13:47Z): previous executor lease died; local clone/test logs lost, but remote checkpoint 520e5ab intact. Gate0 re-passed in new executor (credstage size=397 perm=600 staged again, installed chmod 600, ls-remote rc=0). tree:0 re-clone, checkout merge branch @520e5ab, directed tests re-verified 88 passed. Pre-migration feat full-suite run was interrupted (~70%, result unknown) -> re-run launched in background with .done polling; authoritative bilateral MUST be re-run vs new main after SNT-4 lands regardless.
 
 ## Skeleton checkpoint
 
