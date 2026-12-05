@@ -65,6 +65,7 @@ func cmdDash(args []string) {
 	relayStatus := fs.String("relay-status", relayctl.DefaultStatusPath(), "relay 域状态文件（relay 写入，面板读取；空表示关闭启停视图）")
 	executorsState := fs.String("executors", executor.DefaultStatePath(), "executor apply 状态文件 executors.json（面板只读；空表示不按执行端展开服务器卡片）")
 	proxyStatus := fs.String("proxy-status", defaultProxyStatusPath(), "colab_proxy 状态文件（面板只读：连接数/权重/模式；空表示不展示）")
+	providerStatusDir := fs.String("provider-status-dir", "", "provider status discovery 目录（每 provider 一份 status JSON；空表示 ~/.config/bridge/provider-status.d 或 BRIDGE_PROVIDER_STATUS_DIR）")
 	agentsOn := fs.Bool("agents", true, "启用 Agents 视图（remote agent 驱动状态 + 意向队列）")
 	agentsManifest := fs.String("agents-manifest", agents.DefaultManifestPath(), "remote agent manifest 路径（期望态）")
 	agentOps := fs.String("agent-ops", agents.DefaultOpsPath(), "agent 意向队列文件（面板只写不消费）")
@@ -162,6 +163,7 @@ func cmdDash(args []string) {
 		RelayStatusPath:       *relayStatus,
 		ExecutorsPath:         *executorsState,
 		ProxyStatusPath:       *proxyStatus,
+		ProviderStatusDir:     *providerStatusDir,
 		AgentsOn:              *agentsOn,
 		AgentsManifestPath:    *agentsManifest,
 		AgentOpsPath:          *agentOps,

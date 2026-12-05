@@ -84,8 +84,24 @@ func (c *Collector) handleLogs(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// 结构化视图（plug-ui 冻结契约）：lines 保持原样兼容，entries 为解析后
+	// 条目，facets 为数据驱动的过滤选项，events 为 provider 生命周期事件。
+	// 已知 provider/backend 集合来自当前快照（discovery + 卡片），新 provider
+	// 一 onboard 就自动出现在过滤器与条目归属里，无需改代码。
+	q := r.URL.Query()
+	snap := c.Snapshot()
+	byBackend, kindByProvider, providers := knownProviderMaps(snap.Providers, snap.Backends)
+	entries := parseLogLines(body, byBackend, kindByProvider, providers)
+	statusEvents := providerStatusLogEntries(snap.Providers)
+	if statusEvents == nil {
+		statusEvents = []LogEntry{}
+	}
+	union := append(append([]LogEntry{}, entries...), statusEvents...)
+	filtered := filterLogEntries(entries, q.Get("provider"), q.Get("backend"), q.Get("event"), q.Get("level"))
+	filteredEvents := filterLogEntries(statusEvents, q.Get("provider"), q.Get("backend"), q.Get("event"), q.Get("level"))
 	writeJSON(w, map[string]any{
 		"ok": true, "source": src, "lines": body,
+		"entries": filtered, "facets": logFacets(union), "events": filteredEvents,
 		"path": meta.Path, "origin": meta.Origin, "size": meta.Size, "mtime": meta.MTime,
 	})
 }
