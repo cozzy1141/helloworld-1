@@ -942,6 +942,7 @@ var PiAcpSession = class {
   // settleTurn() reported every such turn as a normal end_turn and
   // the error was invisible to the client.
   turnError = null;
+  turnEmpty = false;
   // pi auto-retry lifecycle (piAcp.retryLifecycle): pi pauses the run for
   // the backoff window, so the turn must not be reported as finished while a
   // retry is pending, and a give-up must be reported as a failure.
