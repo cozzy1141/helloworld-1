@@ -85,9 +85,22 @@ Worker 侧的 `env.MCP_SERVERS_KV` 是 `undefined`，KV 根本没被读。因此
 - `verify_mcp_online.py` 负向实测（当前生产）：`_servers`/两条上游探测全会红、首页绿，rc=1
   —— 证明脚本确实能识别「未生效」状态，不是空转 ✅
 
+附带补一个**配置面回归**（`tests/mcp_kv_wiring_20261205.test.ts` + `tests/run_mcp_kv_wiring_20261205.sh`，
+CI 里作独立步骤）：把「绑定必须在、seed 必须在部署前、部署后必须有验证」钉成静态断言 ——
+3176 的缺口本质是「没人测过配置面」，这条测试就是补这个洞。负向实测：删绑定 → 红；
+把 seed 移到部署之后 → 红；恢复 → 5/5 绿。
+
+与串行门的冲突预检：`git merge-tree` 对 3199 当前分支（仅新增报告）rc=0 无冲突；
+Pyodide 修复分支 `fix/oa-pyodide-fs-persist-20261204` 亦未触及 `wrangler.toml`
+（其 `deploy.yml` 差异纯属「基于旧 main」，合入时 main 侧变更不成冲突面）。仍需在
+3199 落地后以新 main 头 rebase + 复跑本段验证。
+
 ## 段3 合入（待 3199 收口后）
 
-- 前置：`git ls-remote origin refs/heads/main` 前进（3199 落地）→ 本分支 rebase 到新 main → 本地复跑段2 验证 → 推 main
+- 预备分支已推送：`chore/oa-mcp-kv-seed-20261205` @ `c81e0e5`（两个提交：改动 + 配置面回归）
+- 前置：`git ls-remote origin refs/heads/main` 前进（3199 落地）→ 本分支 rebase 到新 main →
+  本地复跑：`bash tests/run_mcp_kv_wiring_20261205.sh`、`tests/oa_mcp_whitelist_20261204.test.ts`（9/9）、
+  `npx wrangler deploy --dry-run`（确认双 KV 绑定仍被识别）→ 推 main
 - 提交信息**不带 `[skip ci]`**，以便 push 即触发 CI → 部署
 - 待补：合入 commit sha、Actions run 结论
 
