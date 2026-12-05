@@ -17,3 +17,17 @@
 - 回滚点登记：`e47c6e3`（合入前 main 头，回滚恒等基准）
 - 修复证据：`fix/oa-pyodide-fs-persist-20261204` @ `49253cf`（与 3140 复验同源）
 - 说明：3185 预演提交 `742fde9` 未在本仓库 ref 中（报告引用编号），其结论已由本次 merge-tree 重跑独立复现
+
+## 块②  候选树全量套件 vs 基线 — PASS
+
+- 统一 runner：`tests/run_oa_wave3_full_suite.sh`（tsc 全量编译 + `node --test`；`npm ci` 于本 lane 安装 275 包，锁文件一致）
+- 两侧工作树：基线 `e47c6e3`（`git worktree` 检出）/ 候选 = 合入树 `e87e69d`（= 纯候选树 `43c1b5b8` + 仅本报告文件，`git diff --stat` 已证 1 文件 19 行）
+
+| 树 | tests | pass | fail | cancelled | skipped |
+|---|---|---|---|---|---|
+| 基线 `e47c6e3` | 582 | 581 | **0** | 0 | 1 |
+| 候选 `e87e69d` | 582 | 581 | **0** | 0 | 1 |
+
+- **失败集差异 = 0**（两侧 `^not ok` 均为空；基线 `{}` → 候选 `{}`）
+- 测试名集合逐行 `diff` 一致（582/582，无新增/缺失用例；修复分支仅改既有 `tests/oa_pyodide_toolface_20261203.test.ts` +6 行，未加新文件）
+- 代码改动面：`src/execution/pyodide-worker.ts`（+68/-17）、`tests/oa_pyodide_toolface_20261203.test.ts`（+6）；`public/`、`worker/` 零改动
