@@ -66,3 +66,17 @@ S4 symdiff 空。
 - S5（rotation*, run_remote）：候选/基线 FAILED 集合 diff 空则 symdiff 0（5F 为 run_remote 既有环境失败），计数见日志尾行（上行）。
 5 failed, 360 passed in 56.56s
 5 failed, 360 passed in 55.17s
+
+## seg4 定向 / 鉴权 / 浏览器（迁移前执行器同树实测 + 本机复跑定向）
+
+- 定向套件（test_plug_admin_ui + test_admin_app + test_admin_leased_pools + test_executor_lease + test_kaggle_lease + test_modelscope_lease + test_logging_setup + test_claim）：**332 passed / 1 failed**，唯一失败 `test_check_optional_deps_reports_status`（缺可选依赖 mcp_server_colab_exec，与 3556 基线同项）。
+- 未鉴权：`GET /api/pools` **401** —— `test_aggregate_requires_auth` 通过，浏览器 fixture 下 curl 同为 401。
+- 假 token 不落盘：`test_modelscope_fake_token_401_is_rejected_without_fallback`、`test_modelscope_fake_token_no_token_file_no_account_row` 两例通过（探针失败 422 口径不变、无 token 文件/账号行落盘）。
+- 浏览器对照（真 admin App fixture：kaggle/modelscope/colab 三份 discovered 文档 + 对应 legacy 文件并存，agent-browser）：1280 宽三卡均有「接班/开哨兵/停租约」、kaggle 预算条 30%（3/10）、modelscope 10%（2/20）、REGISTER 显示真实值（推 10m/5m/2m 前）；390×844 视口 `innerWidth=390, docScrollWidth=390, bodyScrollWidth=390`，三卡 right=367，池区无横向溢出，按钮仍齐全。
+- resident 不回归：prized 卡 register=null + readiness {health_200,real_session,migration_gate} 三件套全真、controls 只读（test_aggregate_discovered_kaggle_inherits_legacy_faces 同例断言）。
+
+## seg5 环境注记
+
+- 本会话再次迁移：现执行器 hostname `26c0e14ccc2c`（前序 359b25a3661b → 3ebc443334e1）；远端 seg0-seg2 与 seg3 S1-S5 报告均已推送（feat 头以 ls-remote 为准），本地未推送盘面丢失不影响已推部分。双侧基线头：`5f5372eb287f4116f7eb0561044ca5aa2b9c23a3`（现 main，rebase 后基线）。
+- 代码树：`7a9bd1d`（seg2 修复批，含 admin_pools A 方案 + 6 例 F1 回归）；其后均为本报告分段追加。
+- S6（scheduler, sentinel, snt2_hazard_estimator, supply_policy, survival_log, uploads, vault_backup, waf_exempt）双侧并行运行中（机器高负载下 supply/snt2 重模拟测缓慢），完成后补 symdiff 结论与终判行。
