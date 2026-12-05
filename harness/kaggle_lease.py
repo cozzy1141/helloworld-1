@@ -50,6 +50,7 @@ if str(HARNESS_DIR) not in sys.path:
 
 import claim  # noqa: E402
 import config  # noqa: E402
+import survival_log  # noqa: E402
 
 # —— 常量 ——
 
@@ -878,6 +879,15 @@ class KaggleLeaseController:
         }
         self.store.upsert(rec)
         _log(f"started account={account.slug} backend={rec['backend']} ref={rec['ref']}")
+        survival_log.record(
+            "kaggle",
+            rec["account"],
+            rec["id"],
+            survival_log.EVENT_REGISTER_START,
+            {"backend": rec["backend"], "slot": slot, "ref": rec["ref"],
+             "predecessor": rec["predecessor"]},
+            ts=now,
+        )
         return rec
 
     # —— 死亡 / 退休 ——
@@ -897,6 +907,14 @@ class KaggleLeaseController:
         self._delete_nonce_dataset(rec, now)
         self.store.upsert(rec)
         _log(f"retired id={rec['id']} reason={reason} lost={lost}")
+        survival_log.record(
+            "kaggle",
+            rec.get("account") or "",
+            rec["id"],
+            survival_log.EVENT_DEATH,
+            {"cause": reason, "lost": bool(lost)},
+            ts=now,
+        )
 
     # —— 单租约推进 ——
 
@@ -928,6 +946,10 @@ class KaggleLeaseController:
         #    push->active 预算 8 分钟；15 分钟仍排不上就没必要继续等，直接接班。
         if rec.get("status") == LEASE_STARTING and status == "queued":
             rec["queue_latency_s"] = int(max(0.0, since_push))
+            survival_log.record(
+                "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_QUEUED,
+                {"latency_s": rec["queue_latency_s"]}, ts=now,
+            )
             if since_push >= self.cfg.queue_timeout_s:
                 rec["queue_timeout"] = True
                 _log(
@@ -943,12 +965,24 @@ class KaggleLeaseController:
             return
         if rec.get("status") == LEASE_STARTING and status == "running":
             rec["queue_latency_s"] = int(max(0.0, since_push))
+            survival_log.record(
+                "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_RUNNING,
+                {"queue_latency_s": rec["queue_latency_s"]}, ts=now,
+            )
             rec["status"] = LEASE_ACTIVE
             rec["started"] = now
             rec["expires_at"] = int(now + self.cfg.session_max_s)
             rec["drain_at"] = int(now + self.cfg.drain_at_s)
             self._delete_nonce_dataset(rec, now)
             _log(f"active id={rec['id']}")
+            survival_log.record(
+                "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_ACTIVE,
+                {"queue_latency_s": rec["queue_latency_s"]}, ts=now,
+            )
+        elif rec.get("status") == LEASE_ACTIVE and status == "running":
+            survival_log.record(
+                "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_ALIVE, {}, ts=now
+            )
 
         # 4) 12h 硬上限 → 退休（无论会话是否归零）
         if now >= _as_float(rec.get("expires_at")):
@@ -962,6 +996,10 @@ class KaggleLeaseController:
                 rec["draining"] = True
                 rec["draining_since"] = int(now)
                 _log(f"draining id={rec['id']}")
+                survival_log.record(
+                    "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_DRAINING,
+                    {}, ts=now,
+                )
             sessions = self._session_count(rec)
             grace_done = now - _as_float(rec.get("draining_since")) >= self.cfg.drain_grace_s
             if sessions == 0 or (sessions is None and grace_done):
@@ -1030,6 +1068,10 @@ class KaggleLeaseController:
                 rec["successor_next_at"] = 0
                 rec["updated"] = now
                 self.store.upsert(rec)
+                survival_log.record(
+                    "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_SUCCESSOR,
+                    {"successor_id": new["id"], "gap_s": latency}, ts=now,
+                )
                 started += 1
                 if latency > self.cfg.successor_target_s:
                     _log(f"successor_slow latency={latency}s target={self.cfg.successor_target_s}s")

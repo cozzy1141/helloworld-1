@@ -58,6 +58,7 @@ if str(HARNESS_DIR) not in sys.path:
 
 import claim  # noqa: E402
 import config  # noqa: E402
+import survival_log  # noqa: E402
 
 # —— 常量 ——
 
@@ -1508,6 +1509,11 @@ class ModelscopeLeaseController:
         self.store.upsert(rec)
         self._last_error = ""
         _log(f"started id={rec['id']} backend={rec['backend']} space={space.name}")
+        survival_log.record(
+            "modelscope", rec["account"], rec["id"], survival_log.EVENT_REGISTER_START,
+            {"backend": rec["backend"], "site": site.name, "generation": generation,
+             "predecessor": rec["predecessor"]}, ts=now,
+        )
         return rec
 
     # —— Sleeping 唤醒（重建） ——
@@ -1546,6 +1552,10 @@ class ModelscopeLeaseController:
         rec["updated"] = int(now)
         rec["last_error"] = ""
         self.store.upsert(rec)
+        survival_log.record(
+            "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_WAKE,
+            {"attempts": rec["wake_attempts"]}, ts=now,
+        )
         _log(
             f"wake space={space.name} attempts={rec['wake_attempts']} "
             f"deploy=ok status=starting"
@@ -1570,6 +1580,10 @@ class ModelscopeLeaseController:
                 rec["last_error"] = _redact(f"stop_failed:{type(exc).__name__}")
         self.store.upsert(rec)
         _log(f"retired id={rec['id']} reason={reason} lost={lost}")
+        survival_log.record(
+            "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_DEATH,
+            {"cause": reason, "lost": bool(lost)}, ts=now,
+        )
 
     # —— 单租约推进 ——
 
@@ -1620,9 +1634,21 @@ class ModelscopeLeaseController:
                 rec["drain_at"] = int(now + self.cfg.drain_at_s)
                 rec["ready_at"] = int(now)
                 _log(f"active id={rec['id']} space={space.name}")
+                survival_log.record(
+                    "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_ACTIVE,
+                    {"site": rec.get("site")}, ts=now,
+                )
             else:
                 rec["ready_at"] = int(rec.get("ready_at") or now)
+                survival_log.record(
+                    "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_ALIVE,
+                    {}, ts=now,
+                )
         elif platform in PLATFORM_STARTING:
+            survival_log.record(
+                "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_QUEUED,
+                {"platform": platform}, ts=now,
+            )
             if now - _as_float(rec.get("deployed_at")) > self.cfg.register_timeout_s:
                 self.store.upsert(rec)
                 self._retire(rec, "register_timeout", now, lost=True)
@@ -1644,6 +1670,10 @@ class ModelscopeLeaseController:
                 rec["draining"] = True
                 rec["draining_since"] = int(now)
                 _log(f"draining id={rec['id']}")
+                survival_log.record(
+                    "modelscope", rec.get("account") or "", rec["id"],
+                    survival_log.EVENT_DRAINING, {}, ts=now,
+                )
             sessions = self._session_count(rec)
             grace_done = now - _as_float(rec.get("draining_since")) >= self.cfg.drain_grace_s
             if sessions == 0 or (sessions is None and grace_done):
@@ -1703,6 +1733,10 @@ class ModelscopeLeaseController:
             rec["successor_id"] = new["id"]
             rec["updated"] = int(now)
             self.store.upsert(rec)
+            survival_log.record(
+                "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_SUCCESSOR,
+                {"successor_id": new["id"], "gap_s": latency}, ts=now,
+            )
             started += 1
             if latency > self.cfg.successor_target_s:
                 _log(f"successor_slow latency={latency}s target={self.cfg.successor_target_s}s")
