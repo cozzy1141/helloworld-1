@@ -47,3 +47,13 @@ main 源码
 - `src/index.js` 对成功 `/assets/` 响应设置 `public, max-age=31536000, immutable`；HTML 为 `max-age=30, stale-while-revalidate=86400`。
 - 因此陈旧根因是：CI 未重建 + Vite 不更新入口 + 旧 hashed bundle 仍被入口引用；immutable 头会放大旧入口指向的旧 bundle 生命周期。
 - 最小修复必须在 CI 部署前构建并原子更新入口，且入口响应必须短缓存/可重新验证；hashed bundle 可继续 immutable。
+
+## 构建检查单段（@8eeca58，分支-only）
+
+- Gate0、`npm ci` 和 `timeout 300 bash scripts/build-wave3-release.sh` 均返回 `rc=0`。
+- 入口为 `/assets/wave3-app-uJkBSp-g.js`，文件存在且入口引用一致。
+- 旧 bundle SHA-256：`d371944c...4545369`；新 live bundle：`bdcdded8...132c8b1d`。
+- `bundle_hash_changed=PASS`；新 bundle 的 `mcp-server-retry` 实现计数为 `1`（≥1）。
+- 新 bundle retry/失败相关控制文案 token 计数为 `74`，用于本地静态面检查。
+- `live_bundle_exists=PASS`；Vite 仅报告既有大 chunk warning，构建成功。
+- 本块未执行部署、未写生产 KV。
