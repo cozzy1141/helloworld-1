@@ -15,4 +15,9 @@ curl -sS -X POST \
   -d "{\"strategy\":\"percentage\",\"versions\":[{\"version_id\":\"$V\",\"percentage\":100}]}" \
   "https://api.cloudflare.com/client/v4/accounts/$ACC/workers/scripts/one-agent/deployments" | head -c 800
 echo ""
-echo "回滚后请验证 https://agent.stickland.top/ 与 /assets/index-e293f269eb.js"
+echo "回滚后验证首页及其当前 hashed Wave 3 bundle："
+html="$(curl -fsS https://agent.stickland.top/)"
+asset="$(printf '%s' "$html" | grep -oE '/assets/wave3-app-[^\" ]+\.js' | head -1)"
+test -n "$asset" || { echo "回滚后未找到 wave3-app 入口" >&2; exit 1; }
+curl -fsS -o /dev/null "https://agent.stickland.top$asset"
+printf '回滚后入口可访问: %s\n' "$asset"
