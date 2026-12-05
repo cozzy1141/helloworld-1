@@ -231,6 +231,8 @@ def recalibrate_phi(
         "clamped": clamped,
         "red_bins": red_bins,
         "suggestion": suggestion,
+        "stale": not bool(curve),
+        "shadow_only": True,
         "derivation_chain": chain,
     }
 
@@ -263,6 +265,7 @@ def recalibrate_rul_guard(
         "new": new,
         "diff": new - current,
         "stale": stale,
+        "shadow_only": True,
         "derivation_chain": chain,
     }
 
@@ -285,7 +288,8 @@ def recalibrate_takeover(
     if not records:
         chain.append("生存日志为空 → 保留现值并标 stale")
         return {"name": "takeover_quantile", "current": current, "new": current,
-                "diff": 0.0, "stale": True, "derivation_chain": chain}
+                "diff": 0.0, "stale": True, "shadow_only": True,
+                "derivation_chain": chain}
     pred_sum = 0.0
     actual_surv = 0.0
     for r in records:
@@ -306,6 +310,7 @@ def recalibrate_takeover(
         "new": new,
         "diff": new - current,
         "stale": False,
+        "shadow_only": True,
         "derivation_chain": chain,
     }
 
@@ -343,6 +348,7 @@ def newsvendor_target(
         "base_load_min_per_session": per_sess,
         "base_load_min_per_day": per_day,
         "stale": per_sess is None,
+        "shadow_only": True,
         "derivation_chain": chain,
     }
 
@@ -393,12 +399,13 @@ def tau_matrix(
             "young_daly_tau_s": yd,
             "current_tau_s": cur,
             "diff_s": (yd - cur) if cur > 0 else None,
+            "shadow_only": True,
         }
     chain = [f"C = {interrupt_cost_min} 分钟/次（可注入 --interrupt-cost-min）",
              "τ_p = √(2·C·M_p)，M_p = 该 provider queue_s 经验均值(分钟)；"
              "Kaggle 等排队分布由 queue_s 经验分位数 q50/q90 进入 τ 矩阵"]
     return {"interrupt_cost_min": interrupt_cost_min, "matrix": matrix,
-            "derivation_chain": chain}
+            "shadow_only": True, "derivation_chain": chain}
 
 
 def adapt_params_v3(
