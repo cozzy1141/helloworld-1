@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/executor"
@@ -105,6 +106,7 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 
 			// 临时运行时元信息：Kind 来自 backends.json，其余由执行端自报。
 			Kind:           row.Backend.Kind,
+			Provider:       row.Backend.Provider,
 			RuntimeKind:    h.RuntimeKind,
 			RuntimeID:      h.RuntimeID,
 			LeaseStatus:    h.LeaseStatus,
@@ -120,6 +122,13 @@ func buildSchedCandidates(ctx context.Context, rt *router.Router, agent string, 
 				// started 用于广义成本派发（影子）的存活年龄/危害判定；
 				// 缺失为 0，costdispatch 按年龄 0 处理。
 				c.LeaseStartedAt = l.Started
+			}
+		}
+		// resident 排空开关在 colab-control（Control 按后端名键控）：打到
+		// Draining 上供 why 展示；准入由 candidateAdmission 按 Control 判。
+		if mgr != nil && mgr.Colab != nil && c.IsResidentRuntime() {
+			if ctl, ok := mgr.Colab.Control[c.Name]; ok && ctl.DrainUntil > time.Now().Unix() {
+				c.Draining = true
 			}
 		}
 		out = append(out, c)

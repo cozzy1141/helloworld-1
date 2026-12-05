@@ -205,6 +205,7 @@ type Candidate struct {
 	// —— 临时运行时（Colab）——
 	// Kind 来自 backends.json；其余来自执行端自报的 runtime 租约。
 	Kind           string
+	Provider       string // 厂商名（backends.json 的 provider），resident 展示用
 	RuntimeKind    string
 	RuntimeID      string
 	LeaseStatus    string
@@ -1253,6 +1254,20 @@ func (m *Manager) candidateAdmission(c Candidate, remoteAllowed bool, estMB int6
 		return false, WaitReasonExecutionSlot, "saturated"
 	case !fit:
 		return false, remoteFitsCode(fcode), "resource"
+	}
+	// resident 排空（offboard 的第一步）：只停新会话，已有 affinity 的接续
+	// 不受影响（fitForAffinity 不查这里），与 leased 的 manual drain 同语义。
+	// 排空开关借 colab-control.json（按后端名键控，与租约无关），leased
+	// 候选的排空仍走下面的 ColabAdmission，这里只补 resident 分支。
+	if c.IsResidentRuntime() && m.Colab != nil {
+		if ctl, ok := m.Colab.Control[c.Name]; ok && ctl.DrainUntil > now.Unix() {
+			reason := strings.TrimSpace(ctl.Reason)
+			if reason == "" {
+				reason = "manual"
+			}
+			return false, WaitReasonLeaseDraining, "resident drain: " + reason + "（" +
+				shortDuration(ctl.DrainUntil-now.Unix()) + " left）"
+		}
 	}
 	if c.IsLeasedRuntime() {
 		adm := m.ColabAdmission(c, now)

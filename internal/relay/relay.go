@@ -75,6 +75,11 @@ type Config struct {
 	// LeaseGrace 为 true 时，colab 组允许缺省 lease 标识的注册（仅告警），供执行端
 	// 升级的过渡窗口使用；lease 标识存在但不符时仍然拒绝。
 	LeaseGrace bool
+	// RegisterPaths 是额外的注册端点路径（按 provider 推导的
+	// /v1/tunnel/register-<provider>）。默认 RegisterPath 始终注册；
+	// 这里列出的路径与默认路径指向同一个 handleRegister。空 = 只有默认路径
+	// （legacy 行为逐字不变）。
+	RegisterPaths []string
 	// DeathSink 接收异常断开的死亡信号（写共享事件文件 + 死亡标记文件）。
 	// nil 时只在内存里记一份（/v1/agents 的 dead 可见），不落盘。
 	DeathSink DeathSink
@@ -758,9 +763,41 @@ func New(cfg Config) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(RegisterPath, s.handleRegister)
+	seen := map[string]bool{RegisterPath: true}
+	for _, p := range s.cfg.RegisterPaths {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] || !validRegisterPath(p) {
+			continue
+		}
+		seen[p] = true
+		mux.HandleFunc(p, s.handleRegister)
+	}
 	mux.HandleFunc("/v1/agents", s.handleAgents)
 	mux.HandleFunc("/v1/health", s.handleHealth)
 	return mux
+}
+
+// validRegisterPath 只接受 /v1/tunnel/register[-<provider>] 形态，避免把
+// ServeMux 的通配/重定向语义（{}、尾随斜杠）当成注册端点。
+func validRegisterPath(p string) bool {
+	if !strings.HasPrefix(p, RegisterPath) {
+		return false
+	}
+	rest := p[len(RegisterPath):]
+	if rest == "" {
+		return true
+	}
+	if !strings.HasPrefix(rest, "-") || len(rest) < 2 {
+		return false
+	}
+	for _, r := range rest[1:] {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // registerMsg 是注册握手的首帧。Mux 是 v2 新增字段：旧 relay 会忽略它，

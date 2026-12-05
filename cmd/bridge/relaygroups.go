@@ -98,7 +98,9 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 		LeaseFiles:   leaseFiles,
 		RequireLease: pols[0].IsLeasedRuntime(),
 		LeaseGrace:   os.Getenv("BRIDGE_RELAY_LEASE_GRACE") == "1",
-		DeathSink:    death,
+		// provider 推导的 register-<provider> 别名（legacy 组为空，只有默认路径）。
+		RegisterPaths: executor.RegisterPathsFor(pols),
+		DeathSink:     death,
 		Logf: func(format string, args ...any) {
 			all := make([]any, 0, len(args)+1)
 			all = append(all, id)

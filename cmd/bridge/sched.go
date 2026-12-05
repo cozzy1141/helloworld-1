@@ -400,6 +400,9 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 				shadowTag(enabled), cb.OldScore, cb.Score, cb.HazardPerMin, cb.ExpectedEffectiveMin,
 				cb.TauCost, cb.QueueCost, cb.HazardPenalty, cb.ColdStartPenalty, cb.PackReward,
 				cb.TierWeight, orDash(c.Tier), cb.ProviderWeight, cb.Guardrailed, cb.AgeMin, cb.Slots)
+		} else if c.IsResidentRuntime() {
+			// resident：健康/负载/内存/槽位归一化结论（不裸露原始探活错误）。
+			fmt.Printf("        %s\n", mgr.ResidentWhy(c, policy.RemoteCost(agent)))
 		}
 	}
 }

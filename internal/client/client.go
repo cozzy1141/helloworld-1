@@ -61,6 +61,9 @@ type Backend struct {
 	// Kind 标注执行端的运行时类型；目前用于 "colab"（临时 CPU runtime，
 	// 有租约/TTL）。留空表示普通常驻执行端，走通用调度规则。
 	Kind string `json:"kind,omitempty"`
+	// Provider 是厂商名（如 prized）；apply 仅对显式 provider 的策略写入，
+	// legacy 条目没有这个键（字节级零回归）。
+	Provider string `json:"provider,omitempty"`
 }
 
 // Client 绑定一个远端后端。
