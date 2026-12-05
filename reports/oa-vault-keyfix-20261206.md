@@ -1,0 +1,42 @@
+# OA vault provider-key 写路径修复（实施）2026-12-06
+
+分支：`fix/oa-vault-providerkey-20261206`（基线 `main@17d62c0`）
+远端（显式）：`https://github.com/stickland1101/one-agent.git`
+禁令遵守：不写 main、不部署、不写任何生产密钥（代码与测试仅哨兵串）。
+
+## Gate0（seg0）
+
+- 落点：hostname `02bdabdae80c`，后端为迁移后新 executor 容器（/work 独立克隆
+  `/work/one-agent-vault-keyfix`，映射控制面 `/home/collin/one-agent-vault-keyfix`）。
+  注记：上一 turn 因网关/会话迁移中断，原容器克隆丢失且未推送（远端无 fix 分支、
+  无任何已推提交），凭据 stage 于续接后补齐；Gate0 在本后端重做，不沿用旧盘自证。
+- 凭据：`cp /work/credstage/.git-credentials` 至 `~/.config/git/credentials`，
+  `chmod 600`，`credential.helper store`，`gc.auto 0`；只核 `397` 字节 /
+  `600` 权限，值永不打印。
+- 远端回读：`main=17d62c0b5038733ca23ccd5762e3887ba01f2042`（与任务预期一致，无漂移）；
+  `verify/oa-obs1-gen-prep-20261206=b4698a07a2c408e01c3c0c2c0523e6df4ee450a5`。
+- 取仓：`git clone --filter=tree:0 --sparse --no-checkout` 独占克隆（未用 blob:none），
+  后 `sparse-checkout disable` 全展开并建 fix 分支于 origin/main。
+
+## 背景（3558 实证缺口）
+
+vault 模式下 `saveSettings()` 只把 API key 写内存 `SecretSink`，而生成路径
+`resolveProviderCredential` 在 vault 模式只读 `OA_PROVIDER_API_KEY` 条目；
+产品侧唯一 `resolver.put()` 是金库初始化写 verifier。结果：初始化后填入 key
+仍报 `credential resolution failed: UNKNOWN_KEY`，mock 代理零请求，vault index
+只有 verifier。根因是写路径缺失，不是读路径。
+
+## 修复计划（逐段）
+
+- seg1：写路径实现——settings 层新增 vault 落盘面，经同一 `resolver.put(OA_PROVIDER_API_KEY)`
+  写金库（与初始化 verifier 同一 resolver 面）；env 模式跳过 vault 写、保持兜底不变；
+  同步 `saveSettings()` 签名与公共字段落盘语义不回归；vault 写失败可见（不吞错）。
+- seg2：定向测试（哨兵串）——vault 写→锁定→解锁读回一致、index 含 provider key 条目；
+  env 兜底不回归；空 key 清除后不可解析。
+- seg3：fail-closed 抽查——错口令 / 损坏 vault / 空 vault 仍拒绝（NO_VERIFIER 面，3469 复验面）。
+- seg4：门禁——定向测试全过 + 双 tsc rc=0 + 双侧全量失败集对称差 0（候选 vs main 同配方）；
+  已删入口仍不存在核查；密钥面扫描（仅哨兵串）。
+- seg5：终报定稿（实际落点 hostname 与后端、逐段推送回读）。
+
+状态：seg0 骨架（本段）。
+OA-VAULT-KEYFIX-PARTIAL
