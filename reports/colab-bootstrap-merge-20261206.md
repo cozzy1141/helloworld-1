@@ -18,12 +18,37 @@
 | `timeout 60 git ls-remote <远端> HEAD` | rc=0，回读 `90c0ddedbeb58ba03532560105dba5389413df1b`（与题面 main `90c0dde` 一致） |
 | `git ls-remote refs/heads/main feat/...` | main=`90c0dde…`、feat=`8825da3acb34a5047ee1882e212cc5f7bfb71dfc`（与题面一致，详见终稿回读表） |
 | 取仓方式 | `git clone --depth 1 --filter=tree:0 --sparse --branch main`（禁 `blob:none`、禁全量 clone） |
-| 实际后端与主机名 | remote 优先；后端=GitHub 远端 `github.com/stickland1101/colab-lab.git`；主机名见终稿（运行机 hostname 实测） |
+| 实际后端与主机名 | remote 优先；后端=GitHub 远端 `github.com/stickland1101/colab-lab.git`；本运行机 hostname=`c781f8d0c7f3`（Seg0 实测） |
 | 数据产物纪律 | 只写 Drive（rclone 配置 `/work/rclone-stage/rclone.conf`、二进制 `/work/rclone-bin-stage/rclone`，写前 `rclone about` 查余量），不写本地数据产物、不进 git（工作克隆/测试日志为过程文件，终稿注明实际处置） |
 
-## Seg1 3531 预备表 × 新头 merge-tree 冲突面重算（待填）
+## Seg1 3531 预备表 × 新头 merge-tree 冲突面重算（已重算，待 rebase/测试段）
 
-- 待取 3531 预备报告（`merge/bootstrap-mergeprep-20261206` @ `992d3d0`）预备表，逐项对新头 `90c0dde` vs `8825da3a` 的 `git merge-tree` 结果重算：冲突文件/区块、与预备表预期差、处置决策（是否需 rebase、冲突解决策略）。禁改预算/probe/spec，启用门关闭。
+3531 预备报告 `reports/bootstrap-mergeprep-20261206.md`（`merge/bootstrap-mergeprep-20261206` @ `992d3d00c26d3c954e895d975aadf1694fd2efd8`）基线为旧 main `e9ddb03`，§2.5 强制：main 漂移至新头 H' 后须按 H' 重演（重算 merge-base、重跑 merge-tree、重核七文件、双侧门禁基线改 H'），禁沿用旧树作合入结果。本刀 H'=现 main `90c0ddedbeb58ba03532560105dba5389413df1b`（3485 kernelerr 已落地，Gate0 回读）。
+
+| 项 | 3531 预演（旧头 e9ddb03） | 本刀重算（新头 90c0dde） |
+| --- | --- | --- |
+| merge-base(feat, main) | `f5260efbd1903f04b270558c1686f1f46291bfc4` | **仍 `f5260efb…`**（实测） |
+| 提交距离 | base..main=60（预备时浅取计数）、base..feat=16 | depth=120 定向 fetch 后：base..main=**78**（至 e9ddb03 为 70，3485 链 +8）、base..feat=16、main..feat=16、feat..main=78 |
+| merge-tree 命令 | `git merge-tree --write-tree --name-only --merge-base=f5260ef… origin/main origin/feat/…`（git 2.43.0） | 同命令（显式 base 与自动 base 两路均跑） |
+| 结果 | rc=0，树 `47abe41de1229e2437462a08c138ccfb76a2ce0c`，无冲突文件 | **rc=0，树 `858087e075095b2c8e841d50f3915cf030f3c591`，仅输出树行、无冲突文件（文本层零冲突）** |
+| 合并树 vs main | = feat 7 文件（+623/−5） | **恰 = feat 7 文件（623 insertions / 5 deletions），与预演逐文件一致** |
+| 合并树 vs feat | = main 侧 17 文件 | **恰 = main 侧 19 文件**（17 + 3485 落地文件，见下） |
+| 新旧合并树差 | — | `47abe41d`→`858087e0` 差恰为 3485 落地 4 文件：`harness/kaggle_lease.py`(+127/−4)、`tests/test_kaggle_lease.py`(+78)、`reports/kaggle-kernelerr-diag-20261205.md`(A +167)、`reports/kaggle-kernelerr-diag-merge-20261205.md`(A +90)；即 H' 相对 e9ddb03 的全部增量，无额外漂移 |
+| 双侧改动交集 | 0 | **0**（`comm` 比对 base..H' 19 文件与 base..feat 7 文件交集为空，rc=0） |
+
+逐文件处置（沿用预备表 §2.2，H' 未触碰 feat 任一文件，故处置不变；executor 代码面行号在新合并树复 grep 与预演一致）：
+
+| # | 文件（feat 相对 f5260ef） | H' 侧是否改动 | 处置 |
+|---|---|---|---|
+| 1 | `harness/admin_app.py` M +2 | 否 | 取 feat 版：`LeaseConfig.bootstrap_blocking` 由 env `BRIDGE_BOOTSTRAP_BLOCKING`（1/true/yes/on）读、默认关。与远端 env 覆盖为两道开关，冒烟须双记 |
+| 2 | `harness/colab_templates.py` M +47 | 否 | 取 feat 版：`_BLOCKING_BOOTSTRAP_SUFFIX`/`_BLOCKING_WAIT_TEMPLATE`。V1 裁决默认渲染多尾部后缀（+934 字节，行为等价），合入不得改渲染分支求字节一致 |
+| 3 | `harness/executor_lease.py` M +119 | 否 | 取 feat 版（语义核心）：`bootstrap_blocking=False` 默认关、13h 超时、策略三值校验（仅 queue 实现，余两值同 queue 行为，诚实口径）；F2 `_restart_serve` 阻塞开去 300s 封顶；F3 两阶段（首阶段启 serve→ACTIVE CAS→同 kernel wait，wait rc 只记日志不拖回失败态）。新合并树复 grep：字段 `:266-267`、策略校验 `:215-217`、`_kill_remote:916`、`sync_workspace:1354`、`_sync_git_credentials:1488`、`_start_npm_ci:1545`、`_probe_once:2343`、`_restart_serve:2381`、`_probe_active:2433`、`_stop_worker:1899`、`_recover:2060`，与预演 §3.3 一致 |
+| 4 | `tests/test_executor_lease.py` M +164 | 否 | 取 feat 版：新增 5 测试（默认关渲染、阻塞渲染+长超时、pid 死后非零+心跳、`test_restart_serve_blocking_timeout_not_capped_at_300`、`test_bootstrap_blocking_two_stage_active_before_wait_same_kernel`） |
+| 5 | `reports/colab-blocking-bootstrap-20261205.md` A +145 | 否（main 无此路径） | 原样带入（3459 实现报告 + V3 F1–F4） |
+| 6 | `reports/colab-blocking-bootstrap-20261205-f4-evidence.jsonl` A +110 | 否 | 原样带入（F4 历史证据 55 文件×双侧；本刀新证据另记，不覆盖冒充） |
+| 7 | `reports/colab-blocking-bootstrap-20261205-test-evidence.txt` A +41 | 否 | 原样带入但标注陈旧（V3 前 87 passed 检查点，已被 89 passed 取代，定向数以本刀复算为准） |
+
+语义面（非文本，沿用预备 §2.4）：main 侧改 claim/kaggle 租约族、feat 改 colab executor 族，文本零重叠；仍须 Seg3 双侧门禁 + 冒烟覆盖跨族交互（claim TTL 25200 拒绝新语义不得被冒烟误用 >25200）；双开关独立；`interrupt/bridge` 无实现分支不得宣传；`SystemExit(2)` 外部 rc 映射为 A/B 观测项，本仓不可见。预备的假想树 `300e5ddc…` 为预备 lane 本地 merge-tree 产物（未入远端对象库，本机按需拉取失败已记录），本刀以实测树 `858087e0` 为准，假想树仅作预演沿革。
 
 ## Seg2 Rebase + 合入构造（待填）
 
