@@ -669,7 +669,14 @@ async function api(path, opts = {}) {
     showLogin();
     throw new Error(data.error || '未登录');
   }
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  if (!res.ok) {
+    // F2：保留 status + 响应体。422（导入逐条失败）没有顶层 error 字段，
+    // 逐条原因在 results[].error 里，调用方要用得上，不能只剩 'HTTP 422'。
+    const err = new Error(data.error || ('HTTP ' + res.status));
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -1678,14 +1685,29 @@ async function poolImport(batch) {
   out.textContent = '探针验证中…';
   try {
     const res = await api('/api/accounts/import', { method: 'POST', body: { provider, accounts } });
-    out.textContent = res.results.map(r => `${r.slug || '(空)'}: ${r.ok ? '已导入 → ' + r.token_file : '失败 ' + (r.error_code || '') + ' ' + (r.error || '')}`).join('\n');
-    $('#poolImportToken').value = '';
+    out.textContent = formatImportResults(res.results);
     await refreshPools();
   } catch (e) {
-    // 422 时服务端仍带逐条结果
-    out.textContent = e.message;
-    toast(e.message, true);
+    // 422 时服务端仍带逐条结果（F2）：逐条展示 results[].error；无逐条信息才退回 message。
+    const results = (e.data && Array.isArray(e.data.results)) ? e.data.results : null;
+    if (results && results.length) {
+      out.textContent = formatImportResults(results);
+      const failed = results.filter(r => !r.ok).length;
+      toast(`导入失败：${failed} 条未通过探针（详见下方逐条原因）`, true);
+    } else {
+      out.textContent = e.message;
+      toast(e.message, true);
+    }
+  } finally {
+    // F3：失败（含 catch）也清空口令输入，避免明文 token 留在页面输入框里。
+    if (batch) { $('#poolImportBatch').value = ''; } else { $('#poolImportToken').value = ''; }
   }
+}
+
+function formatImportResults(results) {
+  return (results || []).map(r =>
+    `${r.slug || '(空)'}: ${r.ok ? '已导入 → ' + r.token_file : '失败 ' + (r.error_code || '') + ' ' + (r.error || '')}`
+  ).join('\n');
 }
 $('#poolImportBtn').addEventListener('click', () => poolImport(false));
 $('#poolImportBatchBtn').addEventListener('click', () => poolImport(true));

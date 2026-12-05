@@ -284,6 +284,18 @@ class AdminPoolsTest(unittest.TestCase):
         self.assertEqual(acct_doc["accounts"][-1]["token_file"], r["token_file"])
         self.assertIn("account_import", self.audit_events())
 
+    def test_import_422_body_carries_per_item_error(self):
+        """F2 前提：422 响应体带 results[].error/error_code（前端逐条展示的数据源）。"""
+        self.login()
+        code, body = self.req("POST", "/api/accounts/import", {
+            "provider": "kaggle",
+            "account": {"slug": "acct9", "username": "u9", "token": "bad-token-000"}})
+        self.assertEqual(code, 422, body)
+        self.assertNotIn("error", body, "顶层不应有 error 字段（前端须读 results[]）")
+        row = body["results"][0]
+        self.assertEqual(row["error_code"], "probe_failed")
+        self.assertTrue(str(row["error"]).startswith("探针未通过："), row["error"])
+
     def test_import_batch_mixed(self):
         self.login()
         code, body = self.req("POST", "/api/accounts/import", {
@@ -461,6 +473,50 @@ class ImportFakeTokenNoWriteTest(unittest.TestCase):
         token_dir = self.base / "tokens"
         self.assertFalse(token_dir.exists() and list(token_dir.glob("*")))
         self.assertFalse((self.base / "ms-accounts.json").exists())
+
+
+class UiImportErrorSurfaceTest(unittest.TestCase):
+    """F2/F3：422 逐条错误要在页面展示；失败路径也要清空口令输入。"""
+
+    UI = Path(__file__).resolve().parent.parent / "harness" / "admin_ui.html"
+
+    def test_api_preserves_422_body(self):
+        """api() 不能只 throw 'HTTP 422'，必须带上响应体供调用方逐条展示。"""
+        src = self.UI.read_text()
+        self.assertIn("err.data = data", src)
+        self.assertIn("err.status = res.status", src)
+        self.assertNotIn("if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));", src)
+
+    def test_pool_import_catch_renders_results_and_clears_input(self):
+        src = self.UI.read_text()
+        start = src.index("async function poolImport(")
+        end = src.index("function formatImportResults(", start)
+        body = src[start:end]
+        self.assertIn("e.data.results", body)
+        self.assertIn("formatImportResults(results)", body)
+        self.assertIn("} finally {", body)
+        finally_block = body[body.index("} finally {"):]
+        self.assertIn("$('#poolImportToken').value = ''", finally_block)
+        self.assertIn("$('#poolImportBatch').value = ''", finally_block)
+
+    def test_node_ui_harness_behaviour(self):
+        """真跑抽取出来的 api()/poolImport()：422 逐条 error 渲染 + 失败清空 + 成功不回归。"""
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node 不可用，跳过 JS 行为证据（静态断言已覆盖）")
+        harness = Path(__file__).resolve().parent / "ui_harness_pool_import.mjs"
+        proc = subprocess.run([node, str(harness)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("UI_HARNESS_OK", proc.stdout)
+
+    def test_admin_ui_html_exposes_harness_hooks(self):
+        """harness 依赖的函数名必须存在（防抽取式证据悄悄失效）。"""
+        src = self.UI.read_text()
+        for fn in ("async function api(", "async function poolImport(", "function formatImportResults("):
+            self.assertIn(fn, src)
 
 
 if __name__ == "__main__":
