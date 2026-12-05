@@ -4,7 +4,7 @@
 - 分支：`feat/colab-blocking-bootstrap-20261205`
 - 执行后端：remote（本 lane）；租约 hostname：未分配，本 lane 不执行生产切换
 - 代码仓库：`https://github.com/stickland1101/colab-lab.git`
-- 状态：代码已实现，实验待主代理排期
+- 状态：代码已实现，V3 修复（F1–F4）已完成本轮实测，实验待主代理排期
 
 ## 背景与假设
 
@@ -95,6 +95,51 @@ Colab 官方口径是 idle timeout 只在代码执行终止后计时。现版 bo
 
 ### F4 回归
 
-- 状态：pending（本节先随代码与报告草稿推送检查点，再分块跑双侧对账增量回填）。
-- 定向：`pytest -q tests/test_executor_lease.py` 本轮实测 89 passed（新增 F2/F3 两条测试；检查点推送前实测 rc=0）。
-- 双侧对账口径（沿复验）：55 个 `tests/test_*.py`、两侧同参 `python3 -m pytest -q <FILE> --tb=short`、单文件超时 180s/侧、同文件 feat/main 交错成对；逐块结果增量写入 `reports/colab-blocking-bootstrap-20261205-f4-evidence.jsonl`（逐行 JSON：side/file/rc/timeout/failed/seconds）并逐块 commit+push。双侧失败集合差集为空且超时集合一致才算过；直接全量 pytest 不宣称通过。对照树为基线 `f5260efbd1903f04b270558c1686f1f46291bfc4`（feat 与 main 的 merge-base、复验基线；当前 main tip 已另有无关推进，两侧文件数为 57，不在其口径内）。
+- 定向：`pytest -q tests/test_executor_lease.py` 本轮实测 **89 passed, rc=0**（新增 F2/F3 两条测试覆盖；检查点与收尾各复跑均为 89 passed）。
+- 双侧对账口径（沿复验）：55 个 `tests/test_*.py`、两侧同参 `python3 -m pytest -q <FILE> --tb=short`、单文件超时 180s/侧、同文件 feat/main 交错成对（先 feat 后 main 逐文件成对执行）。对照树为基线 `f5260efbd1903f04b270558c1686f1f46291bfc4`（feat 与 main 的 merge-base、复验基线；当前 main tip 已另有无关推进，两侧文件数为 57，不在其口径内）。
+- 防丢失执行：检查点 `1f78e4d`（代码+F2/F3 测试+本报告草稿）先行 push 成功后才跑 F4；F4 分五块执行（`[0:12)`、`[12:24)`、`[24:36)`、`[36:48)`、`[48:55)`，每块 ≤12 文件、单次调用 <1800s），每块结果增量写入 `reports/colab-blocking-bootstrap-20261205-f4-evidence.jsonl`（逐行 JSON：`side`/`file`/`rc`/`timeout`/`failed`/`seconds`，共 110 行）并逐块 commit+push（证据提交依次 `dcd99c2`、`2ee7b92`、`f63092b`、`27f0684`、`6f787a7`）。失败 nodeid 由每文件输出的 `FAILED` 汇总行原文解析，原始输出留存于执行环境 `/tmp/f4-out/` 备查（未入库）。
+- 本轮实测结果原文（由证据 JSONL 集合比较，非抄上一轮 sanity 集合）：
+
+```text
+rows=110 sides feat=55 main=55 files=55
+failed: feat=25 main=25 intersection=25
+feat-only=[]
+main-only=[]
+feat timeouts=['tests/test_snt2_hazard_estimator.py']
+main timeouts=['tests/test_snt2_hazard_estimator.py'] timeout-diff=[]
+per-file differences: none
+seconds sum: feat=716.0 main=726.8
+```
+
+  双侧相同的失败 nodeid 全集（25 个，按文件：`test_admin_app.py` 1、`test_colab_auth.py` 7、`test_config.py` 1、`test_env_report.py` 2、`test_login_finish.py` 3、`test_login_start.py` 4、`test_remote_runner.py` 2、`test_run_remote.py` 5）：
+
+```text
+tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store
+tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token
+tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token
+tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes
+tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid
+tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules
+tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh
+tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+tests/test_env_report.py::CollectHostTest::test_keys_present
+tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2
+tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2
+tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2
+tests/test_login_start.py::PkceTest::test_charset_and_length
+tests/test_login_start.py::PkceTest::test_pair_consistent
+tests/test_login_start.py::PkceTest::test_random_each_time
+tests/test_login_start.py::PkceTest::test_redirect_uri
+tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases
+tests/test_remote_runner.py::RunCodeTest::test_success_releases
+tests/test_run_remote.py::MainTest::test_main_artifact_written
+tests/test_run_remote.py::MainTest::test_main_remote_failure_rc
+tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
+tests/test_run_remote.py::MainTest::test_no_args_returns_2
+tests/test_run_remote.py::MainTest::test_template_executes_locally
+```
+
+- 判定：双侧失败集合差集为空且超时集合一致（同为 `{tests/test_snt2_hazard_estimator.py}`），F4 过。直接全量 `pytest -q tests/` 不作为通过依据、不宣称通过（沿复验口径）。
+- 远端头与工作树：F4 末块推送后 `git ls-remote https://github.com/stickland1101/colab-lab.git refs/heads/feat/colab-blocking-bootstrap-20261205` 实测为 `6f787a76bd882815de66fe24aa0c1e0bfda2f5ed`；本报告回填提交为其子提交、推送后即最终头（提交内无法自引自身 hash，最终头以收尾时 ls-remote 回验原文为准）。回填前工作树干净（`git status --porcelain` 为空），回填提交推送后同样保持干净。上一轮（已丢失会话）自报的失败集计数仅作 sanity 对照，本节全部数值与集合为本轮分块实测并已逐块推送的证据。
