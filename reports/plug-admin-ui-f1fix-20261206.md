@@ -80,3 +80,19 @@ S4 symdiff 空。
 - 本会话再次迁移：现执行器 hostname `26c0e14ccc2c`（前序 359b25a3661b → 3ebc443334e1）；远端 seg0-seg2 与 seg3 S1-S5 报告均已推送（feat 头以 ls-remote 为准），本地未推送盘面丢失不影响已推部分。双侧基线头：`5f5372eb287f4116f7eb0561044ca5aa2b9c23a3`（现 main，rebase 后基线）。
 - 代码树：`7a9bd1d`（seg2 修复批，含 admin_pools A 方案 + 6 例 F1 回归）；其后均为本报告分段追加。
 - S6（scheduler, sentinel, snt2_hazard_estimator, supply_policy, survival_log, uploads, vault_backup, waf_exempt）双侧并行运行中（机器高负载下 supply/snt2 重模拟测缓慢），完成后补 symdiff 结论与终判行。
+
+## seg6 S6 结局与双侧总账（PARTIAL 原因）
+
+- S6（scheduler, sentinel, snt2_hazard_estimator, supply_policy, survival_log, uploads, vault_backup, waf_exempt）双侧并行运行 35 分钟：候选跑过 45 例全过（scheduler+sentinel+SyntheticRecovery+ParameterTableFormat 前 2 例）、基线同步跑过 43 例全过、无一例失败分叉；随后候选卡在 `test_snt2_hazard_estimator.ParameterTableFormatTest.test_version_diff` 的第三轮纯 CPU 拟合（py-spy 实测 `_loglik_grad→fit_provider→estimate_provider→estimate_records`，双树同栈），基线同点已先行停跑。期间机器负载 24–29（多 lane 并行构建争抢），该拟合在 6+ 分钟墙钟内无完成迹象，故停跑 S6 并以 PARTIAL 收尾，不以未完成数据冒充全量 symdiff。
+- S6 文件双树一致性（`diff -q` 逐个）：`tests/test_{scheduler,sentinel,snt2_hazard_estimator,supply_policy,survival_log,uploads,vault_backup,waf_exempt}.py` 与 `harness/{snt2_hazard_estimator,snt2_hazard_synth,scheduler,sentinel,supply_policy}.py` **全部 IDENTICAL**（候选与 main@5f5372e 逐字相同）；本 lane 改动面（admin_pools/admin_app/plug 测试）全部落在 S1/S4，已双侧跑完。
+- 双侧总账（S1–S5，分块同配方，FAILED 集合逐块 diff 空）：候选 **1156 passed / 27 failed / 1 skipped**，基线 **1139 passed / 27 failed**，**symdiff 0**（passed 差 +17 = 候选独有 test_plug_admin_ui.py 18 例全过 − S1 口径 skip 差 1）。27F = 3556 基线 25F（可选依赖缺失、colab_auth/login 环境耦合、env_report/config 家目录耦合等既有失败）+ cpu_runner 2 例时序失败（双侧同现、并行高负载下触发，与本改动无关）。
+- 判定汇总：F1 离线复现转绿 ✓；kaggle/modelscope/survival(colab) 三卡按钮+预算条+REGISTER 数值恢复 ✓（离线+浏览器双证）；resident 三件套不回归 ✓；leased REGISTER 不回归 ✓；/api/pools 未鉴权 401 ✓；假 token 422 不落盘 ✓；定向 332P/1F（唯一失败既有 optional-deps）✓；390px 池区无溢出 ✓；双侧 symdiff 0 —— S1–S5 全量分块达成，S6 因重拟合慢测在高负载下未跑完（文件双树 identical 已核）→ **PARTIAL**。
+
+## 报告实际落点
+
+- 写于 executor 克隆 `/work/colab-lab-plug-f1fix/reports/plug-admin-ui-f1fix-20261206.md`（control 拼写 `/home/collin/colab-lab-plug-f1fix/...`），随分支 `feat/plug-admin-ui-20261206` 推送到 `https://github.com/stickland1101/colab-lab.git`，未合 main、未部署、未改启用门。
+- 实际落点 hostname：`26c0e14ccc2c`（本次续接执行器；前序执行器 359b25a3661b → 3ebc443334e1 会话迁移丢失本地盘面，已推 seg0–seg2 不受影响）；后端：executor pi 工作区克隆（独占目录含 plug-f1fix）。
+- rebase 后基线头：`5f5372eb287f4116f7eb0561044ca5aa2b9c23a3`（现 main，冲突 0）。
+- 代码批：`7a9bd1dff8e27f52755d1de30347d6caf6533419`（seg2，A 聚合层修复 + 6 例 F1 回归）；其后均为本报告逐段推送，终头以 `ls-remote refs/heads/feat/plug-admin-ui-20261206` 回读为准。
+
+PLUG-ADMIN-UI-F1FIX-PARTIAL
