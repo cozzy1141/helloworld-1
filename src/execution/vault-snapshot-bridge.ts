@@ -88,5 +88,13 @@ export function bridgeResolverToSnapshotStorage(
     },
     rotate: (options?: RotateOptions): Promise<number> => base.rotate(options),
     listKeys: (): Promise<VaultKeyMetadata[]> => base.listKeys(),
+    // First-time initialization seams delegate to the credential leg only:
+    // writing/probing the shared index must not touch the snapshot leg,
+    // whose handle already mirrors unlock/lock above. Absent on the base
+    // resolver stays absent here (fail-closed at the session layer).
+    ...(typeof base.put === "function" ? { put: (key: string, plaintext: string) => base.put!(key, plaintext) } : {}),
+    ...(typeof base.probeIndexState === "function"
+      ? { probeIndexState: () => base.probeIndexState!() }
+      : {}),
   };
 }

@@ -1,0 +1,17 @@
+Full-suite reconciliation (tests/run_oa_wave3_full_suite.sh, detached runs, log polling)
+Baseline: main 274d9e03d783e7af1ebec02695b831bc848ca75d (detached worktree)
+Fix: fix/oa-vault-init-20261205 working tree at time of run (skeleton f3e086d + uncommitted fix, compiled from working tree)
+base: tests=606 pass=605 fail=0 cancelled=0 skipped=1 todo=0 (TAP summary)
+fix:  tests=611 pass=610 fail=0 cancelled=0 skipped=1 todo=0 (TAP summary)
+parsed: base_tests=606 fix_tests=611
+only_in_fix=5
+  + [pass] I1 initialize on an empty vault creates the verifier entry and enters unlocked state
+  + [pass] I2 refresh starts locked: setup hidden by probe, wrong passphrase rejected, correct unlocks via verifier canary
+  + [pass] I3 initialize refusals are local, secret-free, and write nothing
+  + [pass] I4 panel: first-time setup only when empty; mismatch/weak write nothing; create unlocks; refresh locks again
+  + [pass] I5 bridge delegates put/probe to the credential leg and mirrors unlock
+only_in_base=0
+status_changed_common=0
+base_pass=605 base_fail=0 base_skip=1
+fix_pass=610 fix_fail=0 fix_skip=1
+Symmetric difference: exactly the 5 new oa_vault_init tests, all pass; zero common-test status changes; zero regressions.

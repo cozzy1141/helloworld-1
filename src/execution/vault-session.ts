@@ -21,6 +21,11 @@
  *     (`VAULT-UNAVAILABLE`) and every credential call keeps its existing path.
  *     `OA_SECRET_SOURCE` is never read or written here; its default is now
  *     `vault` (deployment switch), with explicit `env` as the rollback.
+ *   - First-time initialization (`initialize`) is the only creation path: it
+ *     re-probes the index, refuses unless provably `empty`, writes the
+ *     dedicated verifier entry, verifies it, and only then enters the same
+ *     unlocked state `unlock` produces. An empty vault still fail-closes
+ *     `unlock` with `NO_VERIFIER`; initialization never downgrades to env.
  *
  * Idle policy (documented decision for the report): the deadline is the wall
  * clock — time spent with the tab hidden counts, hiding never extends a
@@ -58,6 +63,19 @@ export const VAULT_UNAVAILABLE_CODE = "VAULT-UNAVAILABLE" as const;
  */
 export const NO_VERIFIER_CODE = "NO_VERIFIER" as const;
 
+/**
+ * Dedicated first entry written by `initialize`: its (public, non-secret)
+ * plaintext can only be read back with the chosen passphrase, so later
+ * unlocks verify against it as a canary exactly like any credential entry.
+ * It is deliberately not a credential key, so a provider lookup can never
+ * mistake the sentinel for a real API key.
+ */
+export const VAULT_VERIFIER_KEY = "OA_VAULT_VERIFIER" as const;
+export const VAULT_VERIFIER_PLAINTEXT = "oa-vault-verifier/v1" as const;
+
+/** Coarse passphrase-free state used to offer first-time initialization. */
+export type VaultInitializationState = "empty" | "ready" | "unavailable";
+
 export type VaultSessionStatus = "unavailable" | "locked" | "unlocked" | "timed-out";
 
 export type VaultUnlockFailureCode =
@@ -66,7 +84,9 @@ export type VaultUnlockFailureCode =
   | "EMPTY_PASSPHRASE"
   | "WEAK_PASSPHRASE"
   | "PASSPHRASE_TOO_LONG"
-  | "UNLOCK_FAILED";
+  | "UNLOCK_FAILED"
+  | "ALREADY_INITIALIZED"
+  | "INIT_FAILED";
 
 export type VaultLockReason = "manual" | "timeout" | "dispose" | "read-failed";
 
@@ -145,6 +165,14 @@ export interface VaultSession {
   subscribe(listener: () => void): () => void;
   snapshot(): VaultSessionSnapshot;
   unlock(passphrase: string): Promise<void>;
+  /**
+   * First-time creation: validate like `unlock`, re-probe, write+verify the
+   * verifier entry, then enter the unlocked state. Refuses when the vault is
+   * not provably empty (`ALREADY_INITIALIZED` / `INIT_FAILED`).
+   */
+  initialize(passphrase: string): Promise<void>;
+  /** Passphrase-free probe: `empty` only when no entry can verify a passphrase. */
+  probeInitialization(): Promise<VaultInitializationState>;
   lock(reason?: VaultLockReason): void;
   /** Fail-closed credential read: refuses unless unlocked and inside the deadline. */
   resolveCredential(key: string): Promise<string>;
@@ -391,6 +419,97 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
     }
   }
 
+  /** Shared local passphrase gate for unlock and first-time initialization. */
+  function passphraseProblem(candidate: string): VaultUnlockFailureCode | null {
+    if (candidate.trim().length === 0) return "EMPTY_PASSPHRASE";
+    if (candidate.length < MIN_VAULT_PASSPHRASE_LENGTH) return "WEAK_PASSPHRASE";
+    if (candidate.length > MAX_VAULT_PASSPHRASE_LENGTH) return "PASSPHRASE_TOO_LONG";
+    return null;
+  }
+
+  /** The single unlocked-state entry shared by unlock and initialize. */
+  function enterUnlocked(candidate: string): void {
+    secretBytes = encodePassphrase(candidate);
+    try {
+      options.onSecretBuffer?.(secretBytes);
+    } catch {
+      // Observability must not block a successful unlock.
+    }
+    lastLockReason = null;
+    status = "unlocked";
+    expiresAt = timers.now() + idleTimeoutMs;
+    armTimer();
+    notify();
+  }
+
+  async function probeInitialization(): Promise<VaultInitializationState> {
+    if (source !== "vault" || !resolver || typeof resolver.probeIndexState !== "function") {
+      return "unavailable";
+    }
+    if (status === "unlocked") return "ready";
+    try {
+      return await resolver.probeIndexState();
+    } catch {
+      return "unavailable";
+    }
+  }
+
+  async function initialize(passphrase: string): Promise<void> {
+    lastFailure = null;
+    lastFailureResolverCode = null;
+    if (
+      source !== "vault" ||
+      !resolver ||
+      typeof resolver.put !== "function" ||
+      typeof resolver.probeIndexState !== "function"
+    ) {
+      lastFailure = VAULT_UNAVAILABLE_CODE;
+      notify();
+      throw new VaultUnlockError(VAULT_UNAVAILABLE_CODE);
+    }
+    const candidate = typeof passphrase === "string" ? passphrase : "";
+    const problem = passphraseProblem(candidate);
+    if (problem !== null) {
+      lastFailure = problem;
+      notify();
+      throw new VaultUnlockError(problem);
+    }
+    // Re-probe immediately before writing: initialization is offered only for
+    // a provably empty index, and must never overwrite an existing vault.
+    const probe = await probeInitialization();
+    if (probe === "ready") {
+      lastFailure = "ALREADY_INITIALIZED";
+      notify();
+      throw new VaultUnlockError("ALREADY_INITIALIZED");
+    }
+    if (probe !== "empty") {
+      lastFailure = "INIT_FAILED";
+      notify();
+      throw new VaultUnlockError("INIT_FAILED");
+    }
+    // Lock first: a previous handle is never reused for the new passphrase.
+    applyLock("manual");
+    try {
+      resolver.unlock(candidate);
+      await resolver.put(VAULT_VERIFIER_KEY, VAULT_VERIFIER_PLAINTEXT);
+      await verifyPassphrase(options.verifyKey ?? null);
+    } catch (error) {
+      applyLock("manual");
+      if (error instanceof VaultUnlockError) {
+        lastFailure = error.code;
+        lastFailureResolverCode = error.resolverCode;
+        notify();
+        throw error;
+      }
+      const resolverCode = resolverCodeOf(error);
+      lastFailure = "INIT_FAILED";
+      lastFailureResolverCode = resolverCode;
+      notify();
+      throw new VaultUnlockError("INIT_FAILED", resolverCode);
+    }
+    enterUnlocked(candidate);
+  }
+
   async function unlock(passphrase: string): Promise<void> {
     lastFailure = null;
     lastFailureResolverCode = null;
@@ -400,21 +519,11 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
       throw new VaultUnlockError(VAULT_UNAVAILABLE_CODE);
     }
     const candidate = typeof passphrase === "string" ? passphrase : "";
-    if (candidate.trim().length === 0) {
-      lastFailure = "EMPTY_PASSPHRASE";
+    const problem = passphraseProblem(candidate);
+    if (problem !== null) {
+      lastFailure = problem;
       notify();
-      throw new VaultUnlockError("EMPTY_PASSPHRASE");
-    }
-    if (candidate.length < MIN_VAULT_PASSPHRASE_LENGTH) {
-      lastFailure = "WEAK_PASSPHRASE";
-      notify();
-      throw new VaultUnlockError("WEAK_PASSPHRASE");
-    }
-
-    if (candidate.length > MAX_VAULT_PASSPHRASE_LENGTH) {
-      lastFailure = "PASSPHRASE_TOO_LONG";
-      notify();
-      throw new VaultUnlockError("PASSPHRASE_TOO_LONG");
+      throw new VaultUnlockError(problem);
     }
 
     // Lock first: a previous handle is never reused for a new passphrase.
@@ -437,17 +546,7 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
       throw new VaultUnlockError("UNLOCK_FAILED", resolverCode);
     }
 
-    secretBytes = encodePassphrase(candidate);
-    try {
-      options.onSecretBuffer?.(secretBytes);
-    } catch {
-      // Observability must not block a successful unlock.
-    }
-    lastLockReason = null;
-    status = "unlocked";
-    expiresAt = timers.now() + idleTimeoutMs;
-    armTimer();
-    notify();
+    enterUnlocked(candidate);
   }
 
   function touch(): void {
@@ -497,6 +596,8 @@ export function createVaultSession(options: VaultSessionOptions = {}): VaultSess
       return cached;
     },
     unlock,
+    initialize,
+    probeInitialization,
     lock(reason: VaultLockReason = "manual"): void {
       lockNow(reason);
     },

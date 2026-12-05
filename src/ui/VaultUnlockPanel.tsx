@@ -13,6 +13,10 @@
  *     localStorage/IndexedDB write anywhere in this file.
  *   - Validation failures (empty / too short / wrong passphrase) show visible
  *     text and perform zero network requests; the component never calls fetch.
+ *   - First-time setup is offered only when the session probe proves the
+ *     vault empty: set + confirm inputs validate locally (zero writes on
+ *     local failure), then `session.initialize` creates the vault and enters
+ *     the unlocked state. A non-empty/unavailable vault never shows it.
  *   - No vault handle → `VAULT-UNAVAILABLE`, never a silent env downgrade.
  *   - `OA_SECRET_SOURCE` is never read or written here; its default is now
  *     `vault` (deployment switch), with explicit `env` as the rollback.
@@ -37,6 +41,7 @@ import {
   VAULT_UNAVAILABLE_CODE,
   VaultUnlockError,
   createVaultSession,
+  type VaultInitializationState,
   type VaultSession,
   type VaultSessionSnapshot,
 } from "../execution/vault-session.ts";
@@ -98,6 +103,27 @@ export function describeUnlockFailure(error: unknown): string {
     if (typeof code === "string" && code.length > 0) return "解锁失败";
   }
   return "解锁失败";
+}
+
+/** Code-only first-initialization failure text: never includes a passphrase. */
+export function describeInitFailure(error: unknown): string {
+  if (error instanceof VaultUnlockError) {
+    switch (error.code) {
+      case VAULT_UNAVAILABLE_CODE:
+        return `${VAULT_UNAVAILABLE_TEXT}：当前部署未接入 vault（fail-closed，不会回退到 env 读取）`;
+      case "EMPTY_PASSPHRASE":
+        return "口令不能为空";
+      case "WEAK_PASSPHRASE":
+        return `口令太短：至少 ${MIN_VAULT_PASSPHRASE_LENGTH} 个字符`;
+      case "PASSPHRASE_TOO_LONG":
+        return `口令过长：最多 ${MAX_VAULT_PASSPHRASE_LENGTH} 个字符`;
+      case "ALREADY_INITIALIZED":
+        return "vault 已初始化，请使用解锁";
+      default:
+        return "初始化失败";
+    }
+  }
+  return "初始化失败";
 }
 
 function statusLine(snapshot: VaultSessionSnapshot, source: SecretSource): string {
@@ -194,6 +220,11 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
   const [passphrase, setPassphrase] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [initOpen, setInitOpen] = useState(false);
+  const [initPassphrase, setInitPassphrase] = useState("");
+  const [initConfirm, setInitConfirm] = useState("");
+  const [initError, setInitError] = useState<string | null>(null);
+  const [initProbe, setInitProbe] = useState<VaultInitializationState | "unknown">("unknown");
 
   const unavailable = snapshot.status === "unavailable";
   const unlocked = snapshot.status === "unlocked";
@@ -207,6 +238,37 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
   // session records why it locked and the surface reads that instead of
   // guessing. The two copies are mutually exclusive by construction.
   const relockedAfterReadFailure = !unlocked && snapshot.lastLockReason === "read-failed";
+
+  // First-time setup is offered only on positive proof of an empty vault.
+  // The probe is a passphrase-free index read; unknown/ready/unavailable all
+  // keep the entry hidden (fail-closed), and unlocking hides it too.
+  useEffect(() => {
+    if (unavailable) {
+      setInitProbe("unavailable");
+      return;
+    }
+    if (unlocked) {
+      setInitProbe("ready");
+      return;
+    }
+    if (typeof session.probeInitialization !== "function") {
+      setInitProbe("unavailable");
+      return;
+    }
+    let cancelled = false;
+    setInitProbe("unknown");
+    void session
+      .probeInitialization()
+      .then((state) => {
+        if (!cancelled) setInitProbe(state);
+      })
+      .catch(() => {
+        if (!cancelled) setInitProbe("unavailable");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session, unavailable, unlocked]);
 
   async function onSubmit(event: { preventDefault: () => void }): Promise<void> {
     event.preventDefault();
@@ -222,6 +284,45 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
       setOpen(false);
     } catch (failure) {
       setError(describeUnlockFailure(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onInitSubmit(event: { preventDefault: () => void }): Promise<void> {
+    event.preventDefault();
+    if (busy) return;
+    const candidate = initPassphrase;
+    const confirm = initConfirm;
+    // Clear both controlled inputs before any (possibly slow) KDF work.
+    setInitPassphrase("");
+    setInitConfirm("");
+    // Local validation only: on failure the session (and storage) is untouched.
+    if (candidate.trim().length === 0) {
+      setInitError("口令不能为空");
+      return;
+    }
+    if (candidate.length < MIN_VAULT_PASSPHRASE_LENGTH) {
+      setInitError(`口令太短：至少 ${MIN_VAULT_PASSPHRASE_LENGTH} 个字符`);
+      return;
+    }
+    if (candidate.length > MAX_VAULT_PASSPHRASE_LENGTH) {
+      setInitError(`口令过长：最多 ${MAX_VAULT_PASSPHRASE_LENGTH} 个字符`);
+      return;
+    }
+    if (candidate !== confirm) {
+      setInitError("两次口令不一致");
+      return;
+    }
+    setBusy(true);
+    try {
+      await session.initialize(candidate);
+      setInitError(null);
+      setInitOpen(false);
+      setOpen(false);
+      setInitProbe("ready");
+    } catch (failure) {
+      setInitError(describeInitFailure(failure));
     } finally {
       setBusy(false);
     }
@@ -253,18 +354,40 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
             立即锁定
           </button>
         ) : unavailable ? null : (
-          <button
-            type="button"
-            data-testid="vault-unlock-toggle"
-            style={BUTTON_STYLE}
-            aria-expanded={open}
-            onClick={() => {
-              setOpen((current) => !current);
-              setError(null);
-            }}
-          >
-            {open ? "收起" : "解锁"}
-          </button>
+          <span style={{ display: "flex", gap: "6px" }}>
+            <button
+              type="button"
+              data-testid="vault-unlock-toggle"
+              style={BUTTON_STYLE}
+              aria-expanded={open}
+              onClick={() => {
+                setOpen((current) => !current);
+                setInitOpen(false);
+                setError(null);
+                setInitError(null);
+              }}
+            >
+              {open ? "收起" : "解锁"}
+            </button>
+            {initProbe === "empty" ? (
+              <button
+                type="button"
+                data-testid="vault-init-toggle"
+                style={BUTTON_STYLE}
+                aria-expanded={initOpen}
+                onClick={() => {
+                  setInitOpen((current) => !current);
+                  setOpen(false);
+                  setInitPassphrase("");
+                  setInitConfirm("");
+                  setError(null);
+                  setInitError(null);
+                }}
+              >
+                首次设置
+              </button>
+            ) : null}
+          </span>
         )}
       </div>
 
@@ -312,6 +435,58 @@ export function VaultUnlockPanel(props: VaultUnlockPanelProps): ReactElement {
           {error ? (
             <span data-testid="vault-unlock-error" role="alert" style={ERROR_STYLE}>
               {error}
+            </span>
+          ) : null}
+        </form>
+      ) : null}
+
+      {initOpen && !unavailable && !unlocked ? (
+        <form data-testid="vault-init-form" onSubmit={onInitSubmit} style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+          <input
+            data-testid="vault-init-input"
+            aria-label="vault 初始口令"
+            type="password"
+            name="oa-vault-init-passphrase"
+            autoComplete="new-password"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            value={initPassphrase}
+            disabled={busy}
+            style={{ ...INPUT_STYLE, width: "100%", boxSizing: "border-box" }}
+            onChange={(event) => {
+              setInitPassphrase(event.target.value);
+              setInitError(null);
+            }}
+          />
+          <input
+            data-testid="vault-init-confirm-input"
+            aria-label="确认 vault 初始口令"
+            type="password"
+            name="oa-vault-init-confirm"
+            autoComplete="new-password"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            value={initConfirm}
+            disabled={busy}
+            style={{ ...INPUT_STYLE, width: "100%", boxSizing: "border-box" }}
+            onChange={(event) => {
+              setInitConfirm(event.target.value);
+              setInitError(null);
+            }}
+          />
+          <div>
+            <button type="submit" data-testid="vault-init-submit" style={BUTTON_STYLE} disabled={busy}>
+              创建 vault
+            </button>
+          </div>
+          <span data-testid="vault-init-notice" style={NOTICE_STYLE}>
+            {VAULT_PANEL_NOTICE}
+          </span>
+          {initError ? (
+            <span data-testid="vault-init-error" role="alert" style={ERROR_STYLE}>
+              {initError}
             </span>
           ) : null}
         </form>
