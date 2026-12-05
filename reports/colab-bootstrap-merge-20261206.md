@@ -74,7 +74,23 @@
 | 2 | [12:24) `test_colab_proxy`…`test_executor_lease` | 3F/250P | 3F/245P | **∅**（`test_config` 双侧同 1F、`test_env_report` 双侧同 2F；定向 Gate A：merged **89P** vs baseline **84P**，差 +5 恰为 feat 新增 5 测试，新头未触该文件故期望 89 成立） | DONE，chunk2 已上 Drive `chunk2-rawfailing/` 回读 |
 | 3 | [24:36) `test_gpu`…`test_probe_assign` | 7F/240P* | 7F/240P* | **∅**（`test_login_finish` 双侧同 3F、`test_login_start` 双侧同 4F，均为缺 `mcp_server_colab_exec`；*该两文件双侧均 0 passed，汇总行无 passed 字样，计数按 0 计） | DONE，chunk3 已上 Drive `chunk3-rawfailing/` 回读 |
 | 4 | [36:48) `test_recalibrate`…`test_rotation_rescue` | 2F/412P | 2F/412P | **∅**（`test_remote_runner` 双侧同 2F；新增自 base 的 `test_recalibrate`/`test_recalibrate_v2_adapter` 双侧同全过） | DONE，chunk4 已上 Drive `chunk4-rawfailing/` 回读 |
-| 5 | [48:57) `test_run_remote`…`test_waf_exempt` | 待跑 | 待跑 | 待测（含慢文件 `test_snt2_hazard_estimator` 180s/侧超时预期） | 进行中 |
+| 5 | [48:57) `test_run_remote`…`test_waf_exempt` | 5F/150P* | 5F/150P* | **∅**（`test_run_remote` 双侧同 5F/0P；`test_snt2_hazard_estimator` 双侧同 180s timeout、`rc=124`；*passedNone 文件按 0P 计：`test_login_finish`/`test_login_start`/`test_run_remote` 双侧原文汇总行均无 passed 字样，慢文件 timeout 无计数） | DONE，chunk5 + 全量 `all.jsonl`（114 行）已上 Drive `chunk5-rawfailing/` 回读 |
+
+**全量聚合（57 文件×2 侧=114 行，逐块实测后集合比较）**：
+
+| 判据 | merged M=`33ba7b5` | baseline H'=`90c0dde` | 结果 |
+| --- | --- | --- | --- |
+| 失败 nodeid 集 | 25 | 25 | 交集 25；**merged-only=[]、baseline-only=[]、对称差=∅** |
+| passed 合计（慢文件 timeout 侧无计数按 0） | 1291 | 1286 | 差 **+5**，唯一来源 `test_executor_lease.py` 89 vs 84（见 Gate A） |
+| timeout 集合 | `{tests/test_snt2_hazard_estimator.py}` | 同左 | **timeout-diff=∅**（双侧均 180.0/180.1s、rc=124） |
+| per-file differences | — | — | 除 executor passed +5 外，逐文件 failed 集/passed 数/timeout 三项全一致（`per-file differences: none`，executor 的 5 项失败面差异为 0） |
+| 耗时合计 | 698.5s | 732.7s | 仅记录，不作判据 |
+
+- 失败集构成（双侧完全一致，与 feat F4 历史 25 全集逐 nodeid 比对集合相等）：`test_admin_app.py` 1、`test_colab_auth.py` 7、`test_config.py` 1、`test_env_report.py` 2、`test_login_finish.py` 3、`test_login_start.py` 4、`test_remote_runner.py` 2、`test_run_remote.py` 5，共 25；均为环境缺失类预存在失败（缺 `mcp_server_colab_exec` 等，与历史基线口径同步重跑所得，非沿用历史数）。
+- Gate A 定向：`tests/test_executor_lease.py` merged **89 passed** vs baseline **84 passed**，差 +5 恰为 feat 新增 5 测试（默认关渲染、阻塞渲染+长超时、pid 死后非零+心跳、`test_restart_serve_blocking_timeout_not_capped_at_300`、`test_bootstrap_blocking_two_stage_active_before_wait_same_kernel`）；Seg1 已核 H' 未触该文件，89 为新头下正确期望值。
+- F1/F2/F3 代码面临合并树复核：Seg1 复 grep 行号与预备 §3.3 一致（`_kill_remote:916`、`sync_workspace:1354`、`_sync_git_credentials:1488`、`_start_npm_ci:1545`、`_probe_once:2343`、`_restart_serve:2381`、`_probe_active:2433`、`_stop_worker:1899`、`_recover:2060`；字段 `:266-267`、策略校验 `:215-217`、模板后缀/等待模板、admin env 读取均在案）。`blocking_maintenance_policy` 仍为仅 queue 实现、三值同行为的诚实口径，`SystemExit(2)` 外部 rc 映射仍为冒烟 A/B 观测项。
+- 原始证据：逐块 `chunk{N}.jsonl` + 全量 `all.jsonl` + 失败文件双侧原文已上 Drive `gdrive:colab-lab-data/merge-bootstrap-20261206/chunk{1..5}-rawfailing/`（逐块 lsl 回读在案）；数据产物未进 git（本报告仅记聚合与构成）、未留本地数据产物（`/tmp` 过程件用后清理）。
+- **Gate B 判定：PASS**（对称差=∅、timeout-diff=∅、per-file differences: none）。
 
 ## Seg4 --no-ff 合入 main + push + ls-remote 回读（待填）
 
