@@ -1,0 +1,64 @@
+{
+  "lane": "oa-obs1-stopretry-20261205",
+  "track": "mock/env auxiliary track (NOT vault real generation; vault completion face remains gated on user unlock)",
+  "agent_browser": {
+    "install": "npm i -g agent-browser (fresh cache after one npm cache ENOENT) && agent-browser install; version 0.45.0, Chrome 158 already installed",
+    "session": "oa-stopretry",
+    "headless": true,
+    "skills_read": ["core", "dogfood"]
+  },
+  "harness": {
+    "build": "OA_SECRET_SOURCE=env npm run build:wave3 rc=0, entry wave3-app-C6QI64FH.js (temporary local index.html switch, restored after; build artifacts deleted untracked)",
+    "server": "local node mock server on 127.0.0.1:8917 serving public/ + POST /api/proxy by prompt marker + POST /api/logs/ingest sink; env shim window.process.env.OA_SECRET_SOURCE=env injected by the harness server only (not shipped code). Dummy key only; envelope.url ignored by the mock."
+  },
+  "steps": [
+    {
+      "step": "send OA_STOPRETRY_FAILFIRST probe",
+      "expect": "generation error phase with Retry entry",
+      "result": "PASS",
+      "evidence": "generation-panel data-state=error; generation-actions-status='500: mock upstream 500 (intentional fail-first)'; generation-retry present ('Retry 重试生成'); generation-stop absent. Screenshot 01-retry-error.png"
+    },
+    {
+      "step": "click generation-retry",
+      "expect": "same prompt re-sent, error phase cleared",
+      "result": "PASS",
+      "evidence": "mock log attempt2 prompt='OA_STOPRETRY_FAILFIRST probe' (identical); panel data-state=done; generation-stream='RETRY_OK_42'; generation-retry absent. Screenshot 02-retry-success.png"
+    },
+    {
+      "step": "send OA_STOPRETRY_SLOW probe, wait partial",
+      "expect": "streaming phase streams partial text and exposes Stop",
+      "result": "PASS",
+      "evidence": "data-state=streaming; generation-stream='STOP_PARTIAL_1 STOP_PARTIAL_2 '; generation-stop present. Screenshot 03-stop-streaming.png"
+    },
+    {
+      "step": "click generation-stop",
+      "expect": "turn interrupted; partial text written to transcript",
+      "result": "PASS",
+      "evidence": "data-state=stopped; generation-stop absent; message-list text includes STOP_PARTIAL_1 (transcript), generation-stream retains partial."
+    },
+    {
+      "step": "reload page (real agent-browser reload)",
+      "expect": "stopped partial text and retry success readable after refresh",
+      "result": "PASS",
+      "evidence": "after reload message-list includes both STOP_PARTIAL_1 and RETRY_OK_42. Screenshot 04-after-stop-reload.png"
+    }
+  ],
+  "proxy_requests": [
+    { "marker": "FAILFIRST", "attempt": 1, "prompt": "OA_STOPRETRY_FAILFIRST probe", "mock_response": "HTTP 500 (intentional)" },
+    { "marker": "FAILFIRST", "attempt": 2, "prompt": "OA_STOPRETRY_FAILFIRST probe", "mock_response": "SSE RETRY_OK_42" },
+    { "marker": "SLOW", "attempt": 1, "prompt": "OA_STOPRETRY_SLOW probe", "mock_response": "SSE STOP_PARTIAL_1/2 held open until Stop abort" }
+  ],
+  "console": { "flow_capture_bytes": 0, "reload_capture_bytes": 0 },
+  "page_errors": { "flow_capture_bytes": 0, "reload_capture_bytes": 0 },
+  "network": {
+    "flow": "all requests 200 except the intentional fail-first POST /api/proxy 500 under test; initial harness also lacked the /api/logs/ingest sink (3x404 from pi-logger) — harness route added afterwards and re-verified",
+    "reload_after_sink_fix": "5 requests, all 200 (document, pi-logger script, bundle, css, favicon); zero unexpected failures"
+  },
+  "screenshots": [
+    "01-retry-error.png",
+    "02-retry-success.png",
+    "03-stop-streaming.png",
+    "04-after-stop-reload.png"
+  ],
+  "vault_note": "No vault unlock was performed and no real-provider generation is claimed; credential path exercised is the explicit env rollback source with a dummy local key against the mock proxy."
+}
