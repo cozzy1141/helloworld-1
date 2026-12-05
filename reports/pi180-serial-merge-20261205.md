@@ -44,3 +44,17 @@ main × feat：`git merge-tree --write-tree --messages main feat`，rc=0，
 第一步 pin 核查：`harness/executor_lease.py` 与 `kaggle/bootstrap.py`
 均含 pi 1.8.0；此时 bundle 销钉仍为基线旧值（各一处），符合串行顺序；
 当前未出现冲突标记。下一步合入 fix 并核对四处最终 pin。
+
+## 段 3：第二步真实合入 fix 与最终树核对
+
+已执行 `git merge --no-ff`
+`a03c7baed553f6c17014db6246157d5f11238f02`。
+第二 merge commit：`fd9023f37494b0edfa032a000f440aabffbd9563`；
+其树 `b644a15fc2c838966f57246e41b3f210554ec076`。
+与预演复合树 `43b3aaddc2a8f4d594e41d88c27b337248ce576e` 的差异只有本 lane
+报告 `reports/pi180-serial-merge-20261205.md`。
+
+最终 pin 核查通过：`harness/executor_lease.py` 与 `kaggle/bootstrap.py`
+各含 pi 1.8.0；`harness/artifacts-colab.json` 与 `harness/modelscope_lease.py`
+各含完整 bundle SHA-256 `a5d0223886245cfc848efdfd2057c275423e028fd4d13c914c00f6e19326630b`；
+旧 `c3834966` 命中为 0。当前树未出现冲突标记。
