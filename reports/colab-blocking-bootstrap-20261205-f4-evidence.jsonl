@@ -22,3 +22,27 @@
 {"side": "main", "file": "tests/test_claim.py", "rc": 0, "timeout": false, "failed": [], "seconds": 14.744}
 {"side": "feat", "file": "tests/test_colab_auth.py", "rc": 1, "timeout": false, "failed": ["tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store", "tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid", "tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules", "tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh"], "seconds": 4.974}
 {"side": "main", "file": "tests/test_colab_auth.py", "rc": 1, "timeout": false, "failed": ["tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store", "tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes", "tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid", "tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules", "tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh"], "seconds": 8.07}
+{"side": "feat", "file": "tests/test_colab_proxy.py", "rc": 0, "timeout": false, "failed": [], "seconds": 21.279}
+{"side": "main", "file": "tests/test_colab_proxy.py", "rc": 0, "timeout": false, "failed": [], "seconds": 27.364}
+{"side": "feat", "file": "tests/test_config.py", "rc": 1, "timeout": false, "failed": ["tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env"], "seconds": 3.276}
+{"side": "main", "file": "tests/test_config.py", "rc": 1, "timeout": false, "failed": ["tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env"], "seconds": 3.925}
+{"side": "feat", "file": "tests/test_cpu_runner.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.563}
+{"side": "main", "file": "tests/test_cpu_runner.py", "rc": 0, "timeout": false, "failed": [], "seconds": 6.078}
+{"side": "feat", "file": "tests/test_cred.py", "rc": 0, "timeout": false, "failed": [], "seconds": 9.358}
+{"side": "main", "file": "tests/test_cred.py", "rc": 0, "timeout": false, "failed": [], "seconds": 7.918}
+{"side": "feat", "file": "tests/test_deploy_cf.py", "rc": 0, "timeout": false, "failed": [], "seconds": 7.602}
+{"side": "main", "file": "tests/test_deploy_cf.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.448}
+{"side": "feat", "file": "tests/test_deploy_cf_routes.py", "rc": 0, "timeout": false, "failed": [], "seconds": 6.585}
+{"side": "main", "file": "tests/test_deploy_cf_routes.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.092}
+{"side": "feat", "file": "tests/test_drive_creds.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.275}
+{"side": "main", "file": "tests/test_drive_creds.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.105}
+{"side": "feat", "file": "tests/test_drive_phase2.py", "rc": 0, "timeout": false, "failed": [], "seconds": 13.605}
+{"side": "main", "file": "tests/test_drive_phase2.py", "rc": 0, "timeout": false, "failed": [], "seconds": 20.469}
+{"side": "feat", "file": "tests/test_drive_rclone_onedrive.py", "rc": 0, "timeout": false, "failed": [], "seconds": 30.632}
+{"side": "main", "file": "tests/test_drive_rclone_onedrive.py", "rc": 0, "timeout": false, "failed": [], "seconds": 26.816}
+{"side": "feat", "file": "tests/test_drive_scheduler.py", "rc": 0, "timeout": false, "failed": [], "seconds": 8.747}
+{"side": "main", "file": "tests/test_drive_scheduler.py", "rc": 0, "timeout": false, "failed": [], "seconds": 10.29}
+{"side": "feat", "file": "tests/test_env_report.py", "rc": 1, "timeout": false, "failed": ["tests/test_env_report.py::CollectHostTest::test_keys_present", "tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys"], "seconds": 32.105}
+{"side": "main", "file": "tests/test_env_report.py", "rc": 1, "timeout": false, "failed": ["tests/test_env_report.py::CollectHostTest::test_keys_present", "tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys"], "seconds": 26.306}
+{"side": "feat", "file": "tests/test_executor_lease.py", "rc": 0, "timeout": false, "failed": [], "seconds": 12.252}
+{"side": "main", "file": "tests/test_executor_lease.py", "rc": 0, "timeout": false, "failed": [], "seconds": 9.339}
