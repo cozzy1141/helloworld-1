@@ -200,21 +200,22 @@ ENTRYPOINT ["/usr/local/bin/entrypoint-a2a-server.sh"]
 # - 多了 python3（codeg-mcp-relay、claude-transcript-sync 都是 Python 脚本）、
 #   nodejs + npm（bridge agent create 要 npm install 驱动，如 command-code 要求 Node >=22；
 #   alpine:3.22 自带 node 22.23.5，满足要求）、
-#   rsync + openssh-client + autossh（transcript-sync / tunnel 要用）、
+#   rsync + openssh-client（transcript-sync / path-mirror 要用；
+#   反向 tunnel service 已于 2026-12-02 删除，控制面不再需要 autossh/SSH -R）、
 #   bash + curl + procps（健康检查与 entrypoint 脚本要用）；
 # - 不带 systemd：每个 service 本身就是单进程，信号由 PID 1 直接处理；
 # - 不设 USER：compose 里各 service 用 user: "1000:1000"（collin）跑，
 #   与宿主 volume 的属主一致；镜像只保证 /home/bridge 属主是 1000，
 #   并给 uid 1000 补一个 /etc/passwd 入口（collin，home /home/bridge）：
 #   没有它，Go 的 user.Current() 与 ssh 的 getpwuid 都会失败，
-#   dash 读不到 backends.json、tunnel 的 autossh 起不来。
+#   dash 读不到 backends.json、ssh 的 getpwuid 失败。
 FROM alpine:3.22 AS control
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="bridge-control" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.description="bridge control-plane glue: relay, dash, mcp-relay, tunnel, transcript-sync"
+      org.opencontainers.image.description="bridge control-plane glue: relay, dash, mcp-relay, transcript-sync"
 
-RUN apk add --no-cache ca-certificates tzdata bash python3 rsync openssh-client autossh curl wget procps nodejs npm \
+RUN apk add --no-cache ca-certificates tzdata bash python3 rsync openssh-client curl wget procps nodejs npm \
     && mkdir -p /home/bridge \
     && chown 1000:1000 /home/bridge \
     && addgroup -g 1000 collin \

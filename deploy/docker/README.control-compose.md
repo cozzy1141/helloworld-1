@@ -5,9 +5,10 @@
 ## 现在是什么
 
 控制面原来靠 5 条 cron（每分钟）+ 5 个 keepalive 脚本保活，`offload-keepalive.sh`
-一个脚本里管 4 件事：mcp-relay :18990、SSH -R 隧道、transcript-sync daemon、
-exec-path-mirror。relay 和 dash 已经在 Docker 里（`run-control-docker.sh`），
-其余 6 个还是宿主进程 + pidfile。
+一个脚本里管 4 件事：mcp-relay :18990、transcript-sync daemon、exec-path-mirror，
+以及一条控制面 -> 执行端的 SSH -R 隧道（已于 2026-12-02 随执行端下线删除，
+2026-12-06 从 keepalive 脚本中同步移除）。relay 和 dash 已经在 Docker 里
+（`run-control-docker.sh`），其余 6 个还是宿主进程 + pidfile。
 
 ## Compose 里有什么
 
@@ -21,8 +22,7 @@ exec-path-mirror。relay 和 dash 已经在 Docker 里（`run-control-docker.sh`
 | dash-tasks | `bridge dash`（带 tasks） | 8767 | 凭据只传 `-auth-file`（0600 文件），口令不进 argv/ps |
 | mcp-relay | Python `codeg-mcp-relay` | 18990 | 必须 `pid: host` + 挂宿主 `/tmp` + 挂 `/usr/local/bin/codeg-mcp` |
 | mcp-bridge | `bridge mcp-bridge` | 18995 | 依赖 mcp-relay healthy |
-| tunnel | `autossh -R 18991/18996` | — | 断了 autossh 自己退出，Docker 再拉起 |
-| transcript-sync | Python `claude-transcript-sync` | — | 挂 `~/.claude` + state + `.ssh` |
+| transcript-sync | Python `claude-transcript-sync` | — | 挂 `~/.claude` + state + `.ssh`（目录只读，仅 known_hosts 单文件可写） |
 | ui-proxy | `bridge ui-proxy` | 18771 | 入口先等 codeg 3080 就绪 |
 | path-mirror | 每 60s 跑 `exec-path-mirror.sh` | — | 唯一还留着的轮询，幂等 |
 | a2a-server | `a2a-server`（A2A v1.0） | 18993 | 强制 bearer 文件 + 镜像内 ACP adapter；见下节 |

@@ -1,9 +1,14 @@
 #!/bin/bash
-# 保持 Claude offload 的 MCP stdio 隧道常驻：
-#   控制面 codeg-mcp-relay (:18990) + 控制面 -> 执行端 SSH -R (:18991)
-#   控制面 bridge mcp-bridge (:18995, WS) + SSH -R (:18996)，供执行端
-#   acp-remote 的 codeg-mcp wrapper 经本机隧道直连控制面，绕过公网 relay
-#   （公网 wss://colab.uglycat.cc 拒绝来自执行端出口 IP 的握手，403）。
+# 保持 Claude offload 的 MCP stdio relay 常驻：
+#   控制面 codeg-mcp-relay (:18990)
+#   控制面 bridge mcp-bridge (:18995, WS)
+#   控制面 claude-transcript-sync + 执行端路径镜像
+#
+# 安全加固（2026-12-06）：本脚本曾经维护一条控制面 -> 执行端的 SSH -R
+# 反向隧道（8.219.203.228 的 18991/18996）。执行端已下线，隧道的唯一
+# 用途随之消失，故整段删除：本脚本不再建立任何对外 SSH 反向端口。
+# compose.control.yml 的 tunnel service 已于 2026-12-02 删除；若未来
+# 恢复执行端，必须重新评估是否需要 -R，不要直接恢复旧转发。
 # 由 cron（cron.service，独立于 codeg.service）每分钟拉起，codeg 重启不会带走。
 set -u
 STATE=/home/collin/.local/state/bridge
@@ -46,14 +51,6 @@ tcp_open() { # host port
   timeout 3 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null
 }
 
-# 执行端反向端口：从远端 root 侧连 127.0.0.1:18991，验证 -R 转发真的落地。
-remote_tcp_open() { # host port
-  timeout 8 ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${SSH_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}" -o BatchMode=yes \
-    -o ConnectTimeout=5 -o ControlMaster=auto \
-    -o ControlPath=/tmp/offload-keepalive-%r@%h:%p -o ControlPersist=120 \
-    "root@$1" "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$2'" 2>/dev/null
-}
-
 kill_pidfile() { # pidfile  description
   local pf=$1 what=$2 p
   [ -s "$pf" ] || return 0
@@ -70,18 +67,6 @@ if ! pid_alive "$STATE/mcp-relay.pid" 'codeg-mcp-relay' || ! tcp_open 127.0.0.1 
     >> "$STATE/mcp-relay.stdout" 2>&1 < /dev/null 9>&- &
   echo $! > "$STATE/mcp-relay.pid"
   log "started relay pid=$!"
-fi
-
-if ! pid_alive "$STATE/mcp-tunnel.pid" '18991' || ! remote_tcp_open 8.219.203.228 18991 || ! remote_tcp_open 8.219.203.228 18996; then
-  # SSH -N 进程活着但反向端口不转发（半开/假死）也要重建，否则永远卡在"进程在"。
-  kill_pidfile "$STATE/mcp-tunnel.pid" tunnel
-  nohup ssh -N -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${SSH_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}" -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-    -R 127.0.0.1:18991:127.0.0.1:18990 \
-    -R 127.0.0.1:18996:127.0.0.1:18995 root@8.219.203.228 \
-    >> "$STATE/mcp-tunnel.log" 2>&1 < /dev/null 9>&- &
-  echo $! > "$STATE/mcp-tunnel.pid"
-  log "started tunnel pid=$!"
 fi
 
 if ! pid_alive "$STATE/claude-transcript-sync.pid" 'claude-transcript-sync'; then

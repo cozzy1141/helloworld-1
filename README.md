@@ -208,8 +208,10 @@ install -m 0755 deploy/claude-sched /home/collin/.local/bin/claude-sched
 远端 claude 的 MCP 有两种模式（`sched.json` 的 `agents.claude.remote_mode`）：
 
 - `transparent`：保留 `--mcp-config`，把 `codeg-mcp` 改写成执行端的
-  `codeg-mcp-relay`，由 `deploy/offload-keepalive.sh` 维持的控制面 relay + SSH -R
-  把 host tools 留在控制面执行。**要求 relay 正在跑**；wrapper 会检查 pidfile，
+  `codeg-mcp-relay`，由 `deploy/offload-keepalive.sh` 维持的控制面 relay 把
+  host tools 留在控制面执行（控制面 -> 执行端的 SSH -R 反向隧道已于
+  2026-12-02 随执行端下线删除，此模式需要执行端能直连控制面 mcp-bridge）。
+  **要求 relay 正在跑**；wrapper 会检查 pidfile，
   不在就退回 `autonomous`。
 - `autonomous`：剥掉 `--mcp-config`，远端 claude 用自己的 Bash/Read/Edit 在远端
   工作区跑；UI 文件树不实时。
@@ -420,7 +422,7 @@ deploy/
   claude-sched        带资源调度的 claude wrapper（CLAUDE_CODE_EXECUTABLE）
   claude-bridge       透明 MCP relay 版 claude wrapper（无调度，保留作回退）
   codeg-mcp-relay*.py MCP stdio relay（控制面 server / 执行端 client）
-  offload-keepalive.sh 维持 relay + SSH -R 常驻（cron）
+  offload-keepalive.sh 维持 mcp-relay 常驻（cron；SSH -R 隧道已删除）
   sched.json.example  调度策略模板（默认 observe）
 test/regress.sh      端到端回归（反向架构）
 test/reverse_test.sh 反向挂载专项（空载/重连/断联）

@@ -39,8 +39,11 @@ server {
 }
 
 # ---- 443：给反向隧道一个确定的入口（wss 经 nginx 终止 TLS）----
+# 注意：443 由 stream 层持有并解 proxy_protocol，http 层只能监听
+# 127.0.0.1:1443；严禁在此写 `listen 443 ssl`（会与 stream 抢端口，
+# 并让 config-guard 把正确配置判成漂移→回滚，正是 2026-12-02 事故路径）。
 server {
-    listen 443 ssl;
+    listen 127.0.0.1:1443 ssl proxy_protocol;
     http2 on;
     server_name code.stickland.top;
     client_max_body_size 200M;
