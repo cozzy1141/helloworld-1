@@ -49,3 +49,9 @@ BEFORE_FIX legacy budget/register: {'day': 'd', 'used': 3, 'limit': 10} {'timeou
 - 改动：`harness/admin_pools.py` 新增 `_find_legacy_card`（id/instance_id/backend 匹配）+ `_apply_legacy_faces`；`aggregate_pool_snapshots` 在 discovered 与 legacy 同 canonical 时按同 lease 回退缺面，并置 `legacy_key`。匹配规则：controls 全假视为缺面、budget.limit=0 视为缺面、register.since_push=0 视为缺面才继承 legacy；discovered 任一 controls 为真 / budget.limit 非零 / register.since_push 非零则自带面优先；resident 不继承 register；多 lease 未匹配不误配，单 lease 对单 lease 时 sole 回退。
 - 新增回归：`tests/test_plug_admin_ui.py` +6 例（HTTP 聚合 kaggle 继承 F1、真 KaggleLeaseController 离线复现转绿、modelscope、survival→colab 别名、discovered 自带面优先、未匹配 lease 不继承）→ `test_plug_admin_ui.py` 18 passed（原 12）。
 - 3556 离线复现（修复后）：discovered controls={stop,takeover,sentinel 全 True}、budget={day:d,used:3,limit:10}、register.since_push=<now-600>，与 legacy 一致；discovered balance 7 starts 保留。
+
+## seg3 双侧全量（分块同配方，逐块推报告）
+
+配方：候选树（feat@7a9bd1d 代码）与基线树（origin/main@5f5372e）各跑 `python3 -m pytest -q -p no:cacheprovider`（分块覆盖全部 tests/test_*.py，双侧并行、独立 HOME=/tmp/f1fix-home-{cand,base}，基线跳过候选独有文件），逐块比较 `^FAILED` 集合。
+
+- S1（account_prep, acp_agent_env_migrate, acp_env, admin_app, admin_drive, admin_extended, admin_lease_routes, admin_leased_pools, bench_matmul, bridge_executor）：候选 1F/196P/1S，基线 1F/196P/1S，FAILED 集合 diff 空（symdiff 0）；唯一失败为既有 `test_check_optional_deps_reports_status`（缺 mcp_server_colab_exec）。
