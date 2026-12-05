@@ -1,0 +1,1 @@
+rc=0, diagnostics=0 (npm run typecheck:app, empty output)

@@ -95,4 +95,72 @@
 - 以 `main` 为显式基（`--merge-base=main`，等价于 stopretry 先 rebase 到当前 main 再与候选合并）：两个方向 **rc=0、结果树同为 `5a405c4b35b32d56e4cc2fa20364b80aa16ca76e`** → **无实质冲突**，仅相邻 hunk（候选插在 424 后 / stopretry 插在 423 后、候选 817 / stopretry 814），文本不相交。
 - 冲突处理口径：见终稿 §合入顺序，**P1 残项先合（零冲突）**；stopretry 若随后合入，必须先 `git rebase main` 再合，冲突只会在 `wave3-app.tsx` 的相邻插入点做「并存保留」，禁 ours/theirs 整文件取舍。
 
-（seg1 检查点；seg2 双侧全量对账、终稿见下。）
+（seg1 检查点；seg2 见下。）
+
+## seg2 · 双侧全量对账（本轮实测）
+
+### 2.0 迁移与 Gate0 复发（本段起点）
+
+- **会话迁移**：seg1 之后执行端由 `359b25a3661b` 迁到 `02bdabdae80c`（后端 `colab-e`），旧租约磁盘不随会话迁移 —— `/work/oa-p1r-relay-20261206/**` 与 `/work/credstage/**` 全部消失，本 lane 从零重建。
+- **以远端为准续推**：`ls-remote` 回读 `main=17d62c0b50…`、源 `fix/oa-p1-postmerge-residual-20261206=793f2975…`、目标 `merge/oa-p1r-mergeprep-20261206=bf0881fb1b…`（= 本 lane seg1 已推头）→ seg0/seg0-relay/seg1 **不重做**，自 seg2 续推。
+- **凭据复发**：`/work/credstage/.git-credentials` 不存在；凭据由会话快照恢复至 `~/.config/git/credentials`（mode 600、size 397、sha256 前缀 `c543bdee`，与 seg0 同一指纹；值未输出、未入库）。`credential.helper=store --file=$HOME/.config/git/credentials`；`git ls-remote <显式远端> HEAD` **rc=0** 后才继续。
+- **取仓**：独占目录 `/work/oa-p1r-relay-20261206/repo`，`git clone --filter=tree:0 --no-checkout --sparse`（`.git` 696 KB、351 个远端 ref）；未 raw 全量 clone、未 `blob:none`、未 `fetch --all`。
+- **工具链**：git 2.43.0 / Node v22.23.4 / npm 10.8.2 / Python 3.13.18。
+
+### 2.1 双工作树与依赖面
+
+| 项 | main 侧 | 候选侧 |
+|---|---|---|
+| 工作树 | `/work/oa-p1r-relay-20261206/main-wt` @ `17d62c0`（detached） | `/work/oa-p1r-relay-20261206/cand-wt` @ `bf0881f`（detached，树 `f828bccdd18db86df830c5ccca31b34ef25accab`） |
+| 检出文件数 | 1311 | 1334 |
+| `package.json` / `package-lock.json` blobs | `48b4086f315c` / `b512dbc73630` | 同左（**逐字节一致**） |
+| 依赖 | `npm ci` → 273 包，锁面未改写 | 复用同树 `node_modules` 软链（依赖面同源） |
+
+### 2.2 typecheck（`npm run typecheck:app`）
+
+| 侧 | rc | 诊断 |
+|---|---|---|
+| main `17d62c0` | **0** | 0（输出 0 行） |
+| 候选 `bf0881f` | **0** | 0（输出 0 行） |
+
+### 2.3 全量套件（同跑器、同 Node、两侧隔离 OUT）
+
+跑器 `tests/run_oa_wave3_full_suite.sh` sha256 前缀 `1f4aa2da`（**两侧同哈希**）；`OUT=/tmp/oa-p1r-full-main` / `/tmp/oa-p1r-full-cand`。
+
+| 项 | main `17d62c0` | 候选 `bf0881f` |
+|---|---|---|
+| tests / pass / fail / skipped | **625 / 624 / 0 / 1** | **630 / 629 / 0 / 1** |
+| 自洽性（tests = pass+fail+skipped） | ✓ | ✓ |
+| 失败集 | **∅** | **∅** |
+| skip 集 | `A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]` ×1 | 同名同 1 项 |
+| 输出 sha256 前缀 / 字节 | `4e642352719947d8…` / 149516 | `fccb4d8ccf52a862…` / 150946 |
+| 套件耗时 | 334.8 s | 513.2 s |
+| `only_main` / `only_cand` | ∅ / — | — / **5 例** |
+
+`only_cand`（5 例，全部 PASS，恰为 D2 子代理用量面新增用例）：
+1. `legacy direct result with rec.usage is recorded under a synthesised id`
+2. `legacy direct result without usage still records nothing`
+3. `subagentRunFromResult reads v26 registry and legacy direct shapes`
+4. `wave3 services wire the subagent sink and wrap a host runtime`
+5. `wave3 services without a host runtime still expose the sink`
+
+**对账判定**：失败集对称差 **∅**、skip 集对称差 **∅**、`only_main = ∅`，新增 5 例全在候选侧且全 PASS，基线（main 同轮重跑）与本侧逐名一致 → **无回归（PASS）**。
+
+### 2.4 定向与专项（候选侧，源报告口径复跑）
+
+| 命令 | 结果 |
+|---|---|
+| `node scripts/probe_pi_retry_taxonomy.mjs` | **17/17 PASS**，rc=0 |
+| `python3 tests/subagent_usage_rec_backtest.py` | **ALL PASS（13/13）**，rc=0 |
+| `python3 tests/session_entries_v49_backtest.py --js public/assets/index-9ef2b59f40.js --baseline-js tests/fixtures/legacy-index/index-96f833cf00.js` | **67/67 PASS**，rc=0 |
+
+### 2.5 构建入口（复核源报告 D1 口径；未部署、未写 main）
+
+| 侧 | 入口 | 字节 | sha256 前缀 |
+|---|---|---|---|
+| main `17d62c0` | `wave3-app-BuZOe9fO.js` | 1049882 | `90521beda2b9…` |
+| 候选 `bf0881f` | `wave3-app-Dy9WXb_D.js` | 1052842 | `e41d3c720b0a…` |
+
+与源报告 §D1a/§D1b 记录的入口名、字节数、sha256 前缀**完全一致**（复现成功）；本 lane 仍**不部署**，线上同源判定留给合入后第 6 步。
+
+（seg2 检查点；终稿见下。）

@@ -1,0 +1,38 @@
+{
+ "main": {
+  "tests": 625,
+  "pass": 624,
+  "fail": 0,
+  "skip": 1,
+  "only_cand": [
+   "legacy direct result with rec.usage is recorded under a synthesised id",
+   "legacy direct result without usage still records nothing",
+   "subagentRunFromResult reads v26 registry and legacy direct shapes",
+   "wave3 services wire the subagent sink and wrap a host runtime",
+   "wave3 services without a host runtime still expose the sink"
+  ],
+  "only_main": [],
+  "fails": [],
+  "skips": [
+   "A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]"
+  ]
+ },
+ "cand": {
+  "tests": 630,
+  "pass": 629,
+  "fail": 0,
+  "skip": 1,
+  "only_main": [],
+  "only_cand": [
+   "legacy direct result with rec.usage is recorded under a synthesised id",
+   "legacy direct result without usage still records nothing",
+   "subagentRunFromResult reads v26 registry and legacy direct shapes",
+   "wave3 services wire the subagent sink and wrap a host runtime",
+   "wave3 services without a host runtime still expose the sink"
+  ],
+  "fails": [],
+  "skips": [
+   "A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]"
+  ]
+ }
+}

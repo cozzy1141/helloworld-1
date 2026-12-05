@@ -1,0 +1,26 @@
+## A main x candidate
+f828bccdd18db86df830c5ccca31b34ef25accab
+rc_a=0
+## B main x source 793f297
+ad575c7f838bb3b99c292783bd23e2018dd4d15a
+rc_b=0
+## C naive stopretry x candidate (auto base)
+3db5e213cd4ca5733c018e9a6aab295727396ef4
+src/app/wave3-app.tsx
+
+Auto-merging src/app/wave3-app.tsx
+CONFLICT (content): Merge conflict in src/app/wave3-app.tsx
+rc_c=1
+## D main x stopretry (auto base)
+dbb61c37caf3fcea0a33dd99be233a602222f1e3
+src/app/wave3-app.tsx
+
+Auto-merging src/app/wave3-app.tsx
+CONFLICT (content): Merge conflict in src/app/wave3-app.tsx
+rc_d=1
+## E base=main: merge(stopretry,candidate)
+247f5b2c4193f8ac5c59c9fcf5f33505e11f9667
+rc_e=0
+## F base=main: merge(candidate,stopretry)
+247f5b2c4193f8ac5c59c9fcf5f33505e11f9667
+rc_f=0
