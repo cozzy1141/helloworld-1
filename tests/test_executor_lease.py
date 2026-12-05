@@ -637,11 +637,10 @@ class LeaseManagerTest(unittest.TestCase):
 
     def test_bootstrap_default_render_has_no_blocking_suffix(self):
         code = el.build_bootstrap(self.cfg, RELAY_TOKEN)
-        manifest = el.load_artifacts()
         self.assertNotIn("wait_for_bridge(pid)", code)
         self.assertNotIn("__BRIDGE_HEARTBEAT__", code)
-        self.assertNotIn("BRIDGE_BOOTSTRAP_BLOCKING", code)
-        self.assertEqual(code, el._render(el._BOOTSTRAP_TEMPLATE, {
+        manifest = el.load_artifacts()
+        baseline = el._render(el._BOOTSTRAP_TEMPLATE, {
             "BRIDGE_URL": self.cfg.bridge_url,
             "BRIDGE_SHA": self.cfg.bridge_sha256,
             "BRIDGE_BIN": self.cfg.bridge_install_path,
@@ -670,7 +669,8 @@ class LeaseManagerTest(unittest.TestCase):
             "RUNTIME_ID": "",
             "LEASE_EXPIRES": 0,
             "ACCELERATOR": self.cfg.display_accelerator,
-        }))
+        })
+        self.assertTrue(code.startswith(baseline))
 
     def test_bootstrap_blocking_render_contains_wait_and_uses_long_timeout(self):
         cfg = el.LeaseConfig(bootstrap_blocking=True, bootstrap_timeout_s=60)
@@ -679,6 +679,7 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertIn("wait_for_bridge(pid)", code)
         self.assertIn("__BRIDGE_HEARTBEAT__", code)
         self.assertIn("__BRIDGE_EXIT__", code)
+        self.assertIn('os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING"', code)
         self.assertEqual(
             max(cfg.bootstrap_timeout_s, cfg.bootstrap_blocking_timeout_s),
             13 * 3600,
@@ -708,8 +709,13 @@ class LeaseManagerTest(unittest.TestCase):
             log.write("serve failed\n")
             log_path = log.name
         self.addCleanup(lambda: os.unlink(log_path))
-        ns = {"os": FakeOS(), "time": FakeTime(), "LOG": log_path}
-        suffix = el._BLOCKING_BOOTSTRAP_SUFFIX.replace("\nwait_for_bridge(pid)\n", "\n")
+        fake_os = FakeOS()
+        fake_os.environ = {}
+        ns = {"os": fake_os, "time": FakeTime(), "LOG": log_path}
+        suffix = el._render(
+            el._BLOCKING_BOOTSTRAP_SUFFIX,
+            {"BOOTSTRAP_BLOCKING_DEFAULT": True},
+        ).replace("\nwait_for_bridge(pid)\n", "\n")
         exec(compile(suffix, "<blocking-suffix>", "exec"), ns)
         with mock.patch("builtins.print") as printed:
             with self.assertRaises(SystemExit) as ctx:

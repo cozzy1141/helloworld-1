@@ -631,6 +631,8 @@ print("__BRIDGE_BOOTSTRAP__ ok")
 
 _BLOCKING_BOOTSTRAP_SUFFIX = r'''
 
+BOOTSTRAP_BLOCKING_DEFAULT = @@BOOTSTRAP_BLOCKING_DEFAULT@@
+
 
 def _bridge_pid_alive(pid):
     try:
@@ -649,6 +651,9 @@ def _bridge_log_tail():
 
 
 def wait_for_bridge(pid):
+    blocking = str(os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "1" if BOOTSTRAP_BLOCKING_DEFAULT else "0")).lower()
+    if blocking not in ("1", "true", "yes", "on"):
+        return
     while _bridge_pid_alive(pid):
         time.sleep(30)
         if _bridge_pid_alive(pid):

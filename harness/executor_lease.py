@@ -710,7 +710,10 @@ def build_bootstrap(
         },
     )
     if cfg.bootstrap_blocking:
-        rendered += _BLOCKING_BOOTSTRAP_SUFFIX
+        rendered += _render(
+            _BLOCKING_BOOTSTRAP_SUFFIX,
+            {"BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking)},
+        )
     return rendered
 
 
