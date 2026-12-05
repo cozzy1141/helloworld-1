@@ -72,16 +72,16 @@ pytest tests/test_kaggle_lease.py tests/test_claim.py -q
 ## 5. main 推进与祖先核验
 
 - 推送：`merge/kaggle-kernelerr-diag-20261205` → `origin/main`（fast-forward：`e9ddb03..bf174ef`，未强推）。
-- `git ls-remote` 回验（推送后实测）：
-  - `refs/heads/main` = `bf174ef7794290d6c9a50c39f9e508b2a14a7c0d`
-  - `refs/heads/merge/kaggle-kernelerr-diag-20261205` = `bf174ef7794290d6c9a50c39f9e508b2a14a7c0d`（main == 合并分支尖）
+- `git ls-remote` 回验（推送后实测快照）：
+  - `refs/heads/main` = `bf174ef…` → `28020fb…`（随本报告回填提交前进，均为 fast-forward）
+  - `refs/heads/merge/kaggle-kernelerr-diag-20261205` = 与 main 同尖（main == 合并分支尖，逐次 fast-forward）
   - `refs/heads/feat/kaggle-kernelerr-diag-20261205` = `5a9e0bbd51f78a765e62b09c118153b8c8dd728f`（仍为合入前哈希，未被改写）
-- 合并提交：`f494c7988761195aef78f8d655d8e7ebea22014a`（父 `a8de446` + `5a9e0bb`），位于 main 历史中，报告提交 `bf174ef` 为其子。
+- 合并提交：`f494c7988761195aef78f8d655d8e7ebea22014a`（父 `a8de446` + `5a9e0bb`），已落在 `origin/main` 历史中（`merge-base --is-ancestor f494c79 origin/main` → rc=0）。
 - 祖先核验（对 `origin/main`）：
   - `merge-base --is-ancestor 5a9e0bb… origin/main` → **rc=0**（feat 5a9e0bb 是 main 祖先）
-  - `merge-base --is-ancestor e9ddb03… origin/main` → **rc=0**（基线 main 仍是祖先，历史线性未改写）
+  - `merge-base --is-ancestor e9ddb03… origin/main` → **rc=0**（基线 main 仍是祖先，历史未改写/未强推）
 
-> 说明：本报告随合并点之后一个提交入仓（`bf174ef`），故 main 尖 = 本报告提交，合并提交 `f494c79` 为其父；上述哈希与 rc 为推送后实测值。
+> 说明：main 尖 = 本 lane 合并分支尖（合并提交 `f494c79` 之后依次为报告提交 `bf174ef` 与本回填提交，均为普通 fast-forward 追加）。上表哈希为各次 `git ls-remote`/`is-ancestor` 实测值；因报告本身随合并点之后入仓，main 尖会随这些文档提交前进，判据以“合并提交在 main 历史中 + feat 为祖先”为准。
 
 ## 6. 范围声明
 
