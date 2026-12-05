@@ -94,3 +94,17 @@
 {"side": "main", "file": "tests/test_run_remote.py", "rc": 1, "timeout": false, "failed": ["tests/test_run_remote.py::MainTest::test_main_artifact_written", "tests/test_run_remote.py::MainTest::test_main_remote_failure_rc", "tests/test_run_remote.py::MainTest::test_main_returns_remote_rc", "tests/test_run_remote.py::MainTest::test_no_args_returns_2", "tests/test_run_remote.py::MainTest::test_template_executes_locally"], "seconds": 3.7}
 {"side": "feat", "file": "tests/test_scheduler.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.815}
 {"side": "main", "file": "tests/test_scheduler.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.471}
+{"side": "feat", "file": "tests/test_sentinel.py", "rc": 0, "timeout": false, "failed": [], "seconds": 10.911}
+{"side": "main", "file": "tests/test_sentinel.py", "rc": 0, "timeout": false, "failed": [], "seconds": 11.843}
+{"side": "feat", "file": "tests/test_snt2_hazard_estimator.py", "rc": null, "timeout": true, "failed": [], "seconds": 180.118}
+{"side": "main", "file": "tests/test_snt2_hazard_estimator.py", "rc": null, "timeout": true, "failed": [], "seconds": 180.041}
+{"side": "feat", "file": "tests/test_supply_policy.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.547}
+{"side": "main", "file": "tests/test_supply_policy.py", "rc": 0, "timeout": false, "failed": [], "seconds": 3.706}
+{"side": "feat", "file": "tests/test_survival_log.py", "rc": 0, "timeout": false, "failed": [], "seconds": 8.146}
+{"side": "main", "file": "tests/test_survival_log.py", "rc": 0, "timeout": false, "failed": [], "seconds": 6.421}
+{"side": "feat", "file": "tests/test_uploads.py", "rc": 0, "timeout": false, "failed": [], "seconds": 6.093}
+{"side": "main", "file": "tests/test_uploads.py", "rc": 0, "timeout": false, "failed": [], "seconds": 5.837}
+{"side": "feat", "file": "tests/test_vault_backup.py", "rc": 0, "timeout": false, "failed": [], "seconds": 6.249}
+{"side": "main", "file": "tests/test_vault_backup.py", "rc": 0, "timeout": false, "failed": [], "seconds": 6.954}
+{"side": "feat", "file": "tests/test_waf_exempt.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.264}
+{"side": "main", "file": "tests/test_waf_exempt.py", "rc": 0, "timeout": false, "failed": [], "seconds": 4.705}
