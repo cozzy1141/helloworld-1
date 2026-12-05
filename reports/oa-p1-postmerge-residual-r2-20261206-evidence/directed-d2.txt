@@ -1,0 +1,156 @@
+tests/providers_subagent_usage.test.ts(329,37): error TS2339: Property 'length' does not exist on type '{}'.
+tsc_rc=2
+TAP version 13
+# Subtest: billed provider cost overrides the catalog estimate via totalFromProvider
+ok 1 - billed provider cost overrides the catalog estimate via totalFromProvider
+  ---
+  duration_ms: 6.158197
+  type: 'test'
+  ...
+# Subtest: without a billed cost, catalog pricing wins; Pi estimate is last resort
+ok 2 - without a billed cost, catalog pricing wins; Pi estimate is last resort
+  ---
+  duration_ms: 2.545362
+  type: 'test'
+  ...
+# Subtest: contract totalFromProvider override semantics are respected
+ok 3 - contract totalFromProvider override semantics are respected
+  ---
+  duration_ms: 0.448175
+  type: 'test'
+  ...
+# Subtest: turn ledger aggregates attempts; condenser spend stays separate
+ok 4 - turn ledger aggregates attempts; condenser spend stays separate
+  ---
+  duration_ms: 5.925522
+  type: 'test'
+  ...
+# Subtest: recording the same usage id twice replaces instead of double counting
+ok 5 - recording the same usage id twice replaces instead of double counting
+  ---
+  duration_ms: 2.464565
+  type: 'test'
+  ...
+# Subtest: usage id helpers are stable and namespaced
+ok 6 - usage id helpers are stable and namespaced
+  ---
+  duration_ms: 0.328191
+  type: 'test'
+  ...
+# Subtest: sumPiUsageMessages sums every usage block and counts what it metered
+ok 7 - sumPiUsageMessages sums every usage block and counts what it metered
+  ---
+  duration_ms: 19.103126
+  type: 'test'
+  ...
+# Subtest: sumPiUsageMessages reports not-metered instead of zero
+ok 8 - sumPiUsageMessages reports not-metered instead of zero
+  ---
+  duration_ms: 0.702548
+  type: 'test'
+  ...
+# Subtest: a billed child sample keeps the aggregate billed
+ok 9 - a billed child sample keeps the aggregate billed
+  ---
+  duration_ms: 15.423521
+  type: 'test'
+  ...
+# Subtest: extractSubagentUsage prefers child messages over a reported aggregate
+ok 10 - extractSubagentUsage prefers child messages over a reported aggregate
+  ---
+  duration_ms: 0.5767
+  type: 'test'
+  ...
+# Subtest: the sink writes one subagent entry and the session total picks it up
+ok 11 - the sink writes one subagent entry and the session total picks it up
+  ---
+  duration_ms: 8.087244
+  type: 'test'
+  ...
+# Subtest: the sink records nothing when a run carries no usage
+ok 12 - the sink records nothing when a run carries no usage
+  ---
+  duration_ms: 0.433008
+  type: 'test'
+  ...
+# Subtest: re-recording the same subagent id and seq replaces instead of double counting
+ok 13 - re-recording the same subagent id and seq replaces instead of double counting
+  ---
+  duration_ms: 0.969396
+  type: 'test'
+  ...
+# Subtest: catalog pricing and billed provider cost both land on subagent entries
+ok 14 - catalog pricing and billed provider cost both land on subagent entries
+  ---
+  duration_ms: 6.758906
+  type: 'test'
+  ...
+# Subtest: attachSubagentUsageRecorder wraps run/runMany without changing results
+ok 15 - attachSubagentUsageRecorder wraps run/runMany without changing results
+  ---
+  duration_ms: 8.207727
+  type: 'test'
+  ...
+# Subtest: attaching twice is idempotent and a failing sink never breaks delegation
+ok 16 - attaching twice is idempotent and a failing sink never breaks delegation
+  ---
+  duration_ms: 9.33824
+  type: 'test'
+  ...
+# Subtest: subagent usage ids are namespaced apart from turns and condensers
+ok 17 - subagent usage ids are namespaced apart from turns and condensers
+  ---
+  duration_ms: 0.526149
+  type: 'test'
+  ...
+# Subtest: describeSubagentMeters renders one row per run plus a subtotal
+ok 18 - describeSubagentMeters renders one row per run plus a subtotal
+  ---
+  duration_ms: 8.90847
+  type: 'test'
+  ...
+# Subtest: unknown attribution falls back without inventing a provider
+ok 19 - unknown attribution falls back without inventing a provider
+  ---
+  duration_ms: 0.535918
+  type: 'test'
+  ...
+# Subtest: legacy direct result with rec.usage is recorded under a synthesised id
+ok 20 - legacy direct result with rec.usage is recorded under a synthesised id
+  ---
+  duration_ms: 0.744525
+  type: 'test'
+  ...
+# Subtest: legacy direct result without usage still records nothing
+ok 21 - legacy direct result without usage still records nothing
+  ---
+  duration_ms: 8.739629
+  type: 'test'
+  ...
+# Subtest: subagentRunFromResult reads v26 registry and legacy direct shapes
+ok 22 - subagentRunFromResult reads v26 registry and legacy direct shapes
+  ---
+  duration_ms: 0.484025
+  type: 'test'
+  ...
+# Subtest: wave3 services wire the subagent sink and wrap a host runtime
+ok 23 - wave3 services wire the subagent sink and wrap a host runtime
+  ---
+  duration_ms: 92.898753
+  type: 'test'
+  ...
+# Subtest: wave3 services without a host runtime still expose the sink
+ok 24 - wave3 services without a host runtime still expose the sink
+  ---
+  duration_ms: 15.264028
+  type: 'test'
+  ...
+1..24
+# tests 24
+# suites 0
+# pass 24
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 2929.119474

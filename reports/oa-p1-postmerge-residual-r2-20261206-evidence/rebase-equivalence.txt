@@ -1,0 +1,26 @@
+P1 残项 r2 rebase 等价性证据（2026-12-06）
+
+显式远端: https://github.com/stickland1101/one-agent.git
+检查点: 6d537ebeb460a3bf2ef062f4196e416dc1d39f2f (parent aaca19f)
+终稿基点: 17d62c0b5038733ca23ccd5762e3887ba01f2042
+终稿 HEAD: a0f37ef42c25b8b967d510b1dfb13d1d327c6d05 (报告提交前)
+
+背景：本刀执行期间 main 连续前进
+  aaca19f (vault 合入) -> 6c180f2 (darkmode + obs1-stopretry 合入) -> 17d62c0 (CI v38 合入)
+检查点在 aaca19f；终稿按任务「rebase 到当前 main」重放到 17d62c0。
+
+Rebase 结果
+  git rebase 17d62c0：4 个提交全部重演，冲突文件 0。
+  重演提交：8a309c4 / 467e5b2 / 8c13d62 / a0f37ef。
+
+内容零漂移（逐行集合比对，不含 diff 头）
+  检查点 diff(aaca19f..6d537eb) 新增行 sha256 = a06aab39aa9627d207fcd51e7192014d2eb361a663eabb2f34c501a9f4f09f8f
+  终稿   diff(17d62c0..HEAD)    新增行 sha256 = a06aab39aa9627d207fcd51e7192014d2eb361a663eabb2f34c501a9f4f09f8f
+  检查点 diff(aaca19f..6d537eb) 删除行 sha256 = d60f1785685347d96c47ea25bbd0a3a70947a2c757c5420014b76fe476548d4b
+  终稿   diff(17d62c0..HEAD)    删除行 sha256 = d60f1785685347d96c47ea25bbd0a3a70947a2c757c5420014b76fe476548d4b
+  => 两个基线下本分支新增/删除的内容逐字节一致；差异仅来自主分支上下文与 blob 索引。
+
+主分支两次前进与本分支改动面交集
+  6c180f2 触及 src/app/wave3-app.tsx（darkmode/stopretry），与本分支同文件但 hunk 不相交，git 自动合并成功；
+  重放后两边的标记同时存在：ThemeToggle/useOaTheme + recordSubagentUsage/subagentRuntimeAttached。
+  17d62c0 仅触及 .github/workflows/deploy.yml、两份报告、tests/fixtures/legacy-index/index-977f244e94.js（新 fixture 链接），与本分支 0 文件交集。
