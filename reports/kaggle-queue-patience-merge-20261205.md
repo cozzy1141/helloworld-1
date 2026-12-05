@@ -42,13 +42,14 @@ Do not touch merge/snt4-20261205 or lane 3404 work. Do not change floor.include_
 - Rebase: merge/kaggle-queue-patience-20261205 rebased onto origin/main (first onto e9dcae8, then onto 9bddea9 after the docs commit), 10 commits replayed, zero conflicts (disjoint file sets as analysed). Post-rebase diff vs main = exactly: harness/claim.py, harness/kaggle-accounts.json, harness/kaggle_lease.py, reports/kaggle-queue-patience-20261205.md, reports/kaggle-queue-patience-merge-20261205.md, tests/test_claim.py, tests/test_kaggle_lease.py.
 - Directed tests post-rebase: `pytest tests/test_claim.py tests/test_kaggle_lease.py -q` -> 88 passed.
 - Register semantics (post-rebase tree, unchanged lines): harness/kaggle_lease.py:1006-1008 (started_at read; register_base = started_at if >0 else pushed_at; deadline now > register_base + register_timeout_s), first-RUNNING started_at write at lines 1014-1015; DEFAULT_REGISTER_TIMEOUT_S=1800 (line 71), DEFAULT_QUEUE_TIMEOUT_S=21600 (line 74), DEFAULT_CLAIM_TTL_S=25200 (line 90); harness/claim.py MAX_TTL_S=25200 (line 53).
-- Full bilateral vs new main (9bddea9 code-identical to e9dcae8): running in background, results to be filled in below before pushing main.
+- Full bilateral vs new main (9bddea9 code-identical to e9dcae8): DONE in this executor env, `--ignore=tests/test_snt2_hazard_estimator.py`: merge tree **25F/1283P** (422.6s), new main 9bddea9-tree **25F/1279P** (291.0s); FAILED sets sorted byte-identical, **symdiff=0**; passed +4 = new patience tests. Slow file tests/test_snt2_hazard_estimator.py re-run separately on merge side in background (see final addendum; SNT-4 lane already recorded it 9P/0F on both its sides and patience touches no snt2 code).
+- Pre-push main check and merge push: see Status section below (filled at push time).
 
 ## Status
 
 - SNT-4 landed head: 00dac16fef0beff0cc867d60f18b0db6550d16ef in main e9dcae8dd467193a6a75b0871bfa2dc51b677c54; main then 9bddea9356dba1130f109280782aa44fdf0a2118 (docs-only)
 - New main head (ours): PENDING (merge push not yet done; bilateral first)
-- Bilateral reconciliation: IN PROGRESS (vs new main, both sides same executor env)
+- Bilateral reconciliation: DONE vs new main 9bddea9 (25F both, symdiff 0, +4 passed)
 - Directed tests: 88 passed post-rebase
 - GH Actions run: PENDING
 - Image rev: PENDING
