@@ -647,11 +647,21 @@ def load_artifacts(path: str = "") -> dict[str, Any]:
 
 
 def _pi_version_from_package(package: str) -> str:
-    """从 @scope/pi-coding-agent@1.8.0 提取版本号；取不到返回空。"""
-    import re as _re
+    """从 @scope/pi-coding-agent@x.y.z 提取版本号；取不到返回空。
 
-    m = _re.search(r"@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", package.strip())
-    return m.group(1) if m else ""
+    PLUG-PROVIDER lane 起实现抽到 ``provider_bootstrap.pi_version_from_package``
+    共享（语义不变，原正则一字未改）；此处保留同名入口兼容存量调用与测试。
+    懒导入避免与 provider_bootstrap 的模块级导入成环。
+    """
+    try:
+        from provider_bootstrap import pi_version_from_package
+
+        return pi_version_from_package(package)
+    except Exception:  # noqa: BLE001 — 共享模块不可用时退回原实现，绝不改语义
+        import re as _re
+
+        m = _re.search(r"@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", package.strip())
+        return m.group(1) if m else ""
 
 
 # 用 .replace 而不是 f-string：脚本里本身有大量 {}，f-string 可读性太差。
