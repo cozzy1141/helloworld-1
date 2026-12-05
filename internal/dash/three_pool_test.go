@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/sessionlog"
 )
 
 func testThreePoolCollector(now *time.Time, collect func() (*ThreePoolState, error)) *Collector {
@@ -111,6 +114,45 @@ func TestCachedThreePoolFallsBackToStaleOnFailureAndPanic(t *testing.T) {
 	}
 }
 
+func TestLoadSessionMetricsFromLifecycleEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.jsonl")
+	now := time.Unix(1700001000, 0)
+	events := []sessionlog.Event{
+		{TS: 1700000000, ID: "a", Kind: sessionlog.KindStart, Backend: "colab-a"},
+		{TS: 1700000010, ID: "a", Kind: sessionlog.KindConnect, Backend: "colab-a"},
+		{TS: 1700000070, ID: "a", Kind: sessionlog.KindDisconnect, Backend: "colab-a"},
+		{TS: 1700000090, ID: "a", Kind: sessionlog.KindResume, Backend: "colab-a"},
+		{TS: 1700000150, ID: "a", Kind: sessionlog.KindEnd, Backend: "colab-a"},
+		{TS: 1700000200, ID: "b", Kind: sessionlog.KindStart, Backend: "kaggle-a"},
+		{TS: 1700000210, ID: "b", Kind: sessionlog.KindConnect, Backend: "kaggle-a"},
+		{TS: 1700000270, ID: "b", Kind: sessionlog.KindEnd, Backend: "kaggle-a", Fail: true, Code: 1},
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := json.NewEncoder(f)
+	for _, e := range events {
+		if err := enc.Encode(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := loadSessionMetrics(path, now)
+	if got["colab"].Samples != 1 || got["colab"].Completed != 1 {
+		t.Fatalf("colab counts = %+v", got["colab"])
+	}
+	if got["colab"].Minutes != 2 || got["colab"].LossMin != 1/3.0 {
+		t.Fatalf("colab durations = %+v", got["colab"])
+	}
+	if got["kaggle"].Completed != 0 || got["kaggle"].Minutes != 1 {
+		t.Fatalf("kaggle failure = %+v", got["kaggle"])
+	}
+}
+
 func TestCollectThreePoolWiresLeaseRuntimeMetrics(t *testing.T) {
 	dir := t.TempDir()
 	policy := filepath.Join(dir, "sched.json")
@@ -139,6 +181,16 @@ func TestCollectThreePoolWiresLeaseRuntimeMetrics(t *testing.T) {
 	}
 	if state.Gate.IncludeLeasedPools || state.Gate.CurrentFloorCount != 1 {
 		t.Fatalf("reserved pools changed floor semantics: %+v", state.Gate)
+	}
+}
+
+func TestSurvivalValuesExposeInsufficientSamples(t *testing.T) {
+	v := 0.75
+	if got, n := sampleValue(&v, 2); got != nil || n != 2 {
+		t.Fatalf("insufficient samples = %v/%d", got, n)
+	}
+	if got, n := sampleValue(&v, 5); got == nil || *got != v || n != 5 {
+		t.Fatalf("sufficient samples = %v/%d", got, n)
 	}
 }
 
