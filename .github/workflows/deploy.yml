@@ -173,6 +173,9 @@ jobs:
       - name: 安装依赖
         run: npm ci
 
+      - name: 生成并切换 Wave 3 生产 bundle
+        run: bash scripts/build-wave3-release.sh
+
       # MCP 白名单 seed（幂等）：写入 KV 键 MCP_SERVERS，KV 优先于 env var、写入即生效。
       # 必须在部署前跑：本次部署同时新增 MCP_SERVERS_KV 绑定（wrangler.toml），
       # 部署后该绑定才可读；seed 先落地可在同一次运行里就拿到「已装载」状态。
