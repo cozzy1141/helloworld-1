@@ -71,7 +71,8 @@
 | 块 | 文件区间 | merged (F/P) | baseline (F/P) | 本块对称差 | 状态 |
 |---|---|---|---|---|---|
 | 1 | [0:12) `test_account_prep`…`test_colab_auth` | 8F/239P | 8F/239P | **∅**（含 `test_admin_app` 双侧同 1F/49P、`test_colab_auth` 双侧同 7F/6P，逐文件 passed/timeout 亦一致） | DONE，chunk1 JSONL+失败文件原文已上 Drive `chunk1-rawfailing/` 并 lsl 回读 |
-| 2–5 | 待跑 | — | — | — | 进行中 |
+| 2 | [12:24) `test_colab_proxy`…`test_executor_lease` | 3F/250P | 3F/245P | **∅**（`test_config` 双侧同 1F、`test_env_report` 双侧同 2F；定向 Gate A：merged **89P** vs baseline **84P**，差 +5 恰为 feat 新增 5 测试，新头未触该文件故期望 89 成立） | DONE，chunk2 已上 Drive `chunk2-rawfailing/` 回读 |
+| 3–5 | 待跑 | — | — | — | 进行中 |
 
 ## Seg4 --no-ff 合入 main + push + ls-remote 回读（待填）
 
