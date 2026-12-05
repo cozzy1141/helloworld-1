@@ -1,0 +1,3 @@
+tsc -p tsconfig.app.json  rc=0
+tsc -p tsconfig.json      rc=0
+vite build (temp outDir) completed; bundle contains the first-time setup entry; public/ untouched.
