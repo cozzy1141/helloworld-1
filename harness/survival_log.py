@@ -208,8 +208,11 @@ class SurvivalEventLog:
         now = float(now) if now is not None else time.time()
         provider = ""
         account = ""
+        generation = None
+        quota_tier = None
         t_push = t_queued = t_running = t_register = None
         last_alive = None
+        first_dead_probe = None
         t_draining = None
         death: dict[str, Any] | None = None
         successor: dict[str, Any] | None = None
@@ -224,14 +227,18 @@ class SurvivalEventLog:
             data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
             if data.get("pi_version"):
                 pi_version = pi_version or str(data["pi_version"])
+            if data.get("generation") is not None and generation is None:
+                generation = data["generation"]
+            if data.get("quota_tier") is not None and quota_tier is None:
+                quota_tier = data["quota_tier"]
             if name == EVENT_REGISTER_START and t_push is None:
                 t_push = ts
+            if name == EVENT_RUNNING and t_running is None:
+                t_running = ts
             elif name == EVENT_WAKE and t_push is None:
                 t_push = ts
             elif name == EVENT_QUEUED and t_queued is None:
                 t_queued = ts
-            elif name == EVENT_RUNNING and t_running is None:
-                t_running = ts
             elif name == EVENT_ACTIVE:
                 if t_register is None:
                     t_register = ts
@@ -242,12 +249,13 @@ class SurvivalEventLog:
             elif name == EVENT_DRAINING and t_draining is None:
                 t_draining = ts
             elif name == EVENT_DEATH:
-                death = {"ts": ts, "cause": str(data.get("cause") or ""), "lost": bool(data.get("lost"))}
+                if first_dead_probe is None:
+                    first_dead_probe = ts
+                if death is None:
+                    death = {"ts": ts, "cause": str(data.get("cause") or ""), "lost": bool(data.get("lost"))}
             elif name == EVENT_SUCCESSOR:
-                successor = {"ts": ts, "successor_id": str(data.get("successor_id") or ""),
+                successor = {"ts": ts, "lease_id": str(data.get("successor_id") or ""),
                              "gap_s": data.get("gap_s")}
-        if last_alive is None and t_register is not None:
-            last_alive = t_register
         end = None
         if death is not None:
             end = death["ts"]
@@ -294,29 +302,49 @@ class SurvivalEventLog:
             regime = "planned"
         ref = t_death if t_death is not None else now
         starts_24h = self._count_starts_24h(provider, account, ref)
+        successor_row = None
+        if successor is not None:
+            successor_row = {
+                "lease_id": successor["lease_id"],
+                "gap_s": round(float(successor_gap), 3) if successor_gap is not None else None,
+            }
+        session_rows = [
+            {
+                "session_id": s.get("session_id"),
+                "started_at": s.get("started_at"),
+                "ended_at": s.get("ended_at"),
+                "last_checkpoint_at": s.get("last_checkpoint_at"),
+                "pi_version": s.get("pi_version"),
+            }
+            for s in sess
+        ]
+        setup_s = round(register_s, 3) if register_s is not None else None
         return {
+            # Design §3 canonical 17-field survival record.
+            "lease_id": lease_id,
             "provider": provider,
             "account": account,
-            "lease_id": lease_id,
+            "generation": generation,
+            "t_allocate": t_push,
+            "t_kernel_start": t_running,
             "queue_s": round(queue_s, 3),
-            "register_s": round(register_s, 3) if register_s is not None else None,
             "t_register": t_register,
+            "setup_s": setup_s,
+            "state_timeline": busy,
+            "starts_24h_at_alloc": starts_24h,
+            "quota_tier": quota_tier,
+            "last_alive_probe": last_alive,
+            "first_dead_probe": first_dead_probe,
+            "death_cause": death["cause"] if death else None,
+            "successor": successor_row,
+            "sessions": session_rows,
+            # Historical aliases and derived fields retained for existing readers.
+            "register_s": setup_s,
             "last_alive": last_alive,
             "death_interval": round(death_interval, 3) if death_interval is not None else None,
-            "death_cause": death["cause"] if death else None,
             "successor_gap": round(float(successor_gap), 3) if successor_gap is not None else None,
             "busy_timeline": busy,
             "starts_24h": starts_24h,
-            "sessions": [
-                {
-                    "session_id": s.get("session_id"),
-                    "started_at": s.get("started_at"),
-                    "ended_at": s.get("ended_at"),
-                    "last_checkpoint_at": s.get("last_checkpoint_at"),
-                    "pi_version": s.get("pi_version"),
-                }
-                for s in sess
-            ],
             "checkpoint_loss_min": round(checkpoint_loss_min, 3) if checkpoint_loss_min is not None else None,
             "pi_version": pi_version,
             "regime": regime,
