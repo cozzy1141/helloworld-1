@@ -38,7 +38,7 @@ vault 模式下 `saveSettings()` 只把 API key 写内存 `SecretSink`，而生�
   已删入口仍不存在核查；密钥面扫描（仅哨兵串）。
 - seg5：终报定稿（实际落点 hostname 与后端、逐段推送回读）。
 
-状态：seg2 已推，seg3 fail-closed 抽查完成。
+状态：seg3 已推，seg4 门禁完成。
 
 ## seg1 写路径实现
 
@@ -88,5 +88,26 @@ vault 模式下 `saveSettings()` 只把 API key 写内存 `SecretSink`，而生�
   unlock 拒绝（any-canary 语义下无一可解密才拒绝，与 vault-session R1 一致）。
 
 结果：套件 9/9 通过。
+
+## seg4 门禁
+
+同配方双侧全量（`tests/run_oa_wave3_full_suite.sh`，树专属 `OUT`）：
+
+- 候选（fix 分支）：634 tests，633 pass，0 fail，1 skipped。
+- main（`17d62c0` 参照树，同命令）：625 tests，624 pass，0 fail，1 skipped。
+- 差额恰为新增 9 例（K1–K9）；两侧失败集均为空，**对称差 0**；
+  skip 为同一 A4 BLOCKED-CODEKNIFE 已知残留（两侧同名同标记）。
+- 双 tsc：候选与 main 两树 `tsconfig.json` / `tsconfig.app.json` 均 rc=0。
+
+已删入口核查：仓内无 `PLAN.md`（删除清单在控制面，本执行器不可见，如实注记）；
+可验证面为：候选相对 main 的 `git diff --name-status` 无任何删除条目，
+新增仅本报告、本套件与 runner 三件新文件，无已删入口复活。
+
+密钥面：对 `origin/main..HEAD` 的 diff437 扫描 `sk-`/`ghp_`/PAT/AKIA/Bearer 等
+真实密钥形态零命中；测试与报告中仅哨兵串（passphrase/key 均带 sentinel 标记）。
+
+修复面 2 的 mock 代理请求面：本段以解析层证据收口（K1 证明填 key 落库后
+锁定→解锁可解析，即生成路径的前置条件转绿）；带 mock 代理的整机生成请求与
+生产真生成按任务分工由监督第 6 步复验，本报告不冒称已验。
 
 OA-VAULT-KEYFIX-PARTIAL
