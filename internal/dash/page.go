@@ -460,6 +460,52 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
 .card-name h2{font-size:15px;font-weight:600;line-height:1.4;letter-spacing:-.01em;overflow-wrap:anywhere}
 .card-endpoint{margin-top:4px;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--muted);font-size:12px}
 .card-side{display:flex;flex-direction:column;align-items:flex-end;gap:1px;flex:none;color:var(--muted);font-size:12px;line-height:1.5;white-space:nowrap;font-variant-numeric:tabular-nums}
+/* 卡片默认折叠：头部常驻，卡体（仪表/画像/进程）展开时才渲染 */
+.card-toggle{
+  margin-top:7px;
+  min-height:26px;
+  padding:2px 10px;
+  border:1px solid var(--line);
+  border-radius:999px;
+  background:transparent;
+  color:var(--muted);
+  font:inherit;
+  font-size:11px;
+  cursor:pointer;
+  transition:background var(--fast),color var(--fast),border-color var(--fast);
+}
+.card-toggle:hover{background:var(--subtle);border-color:color-mix(in srgb,var(--accent) 28%,var(--line));color:var(--text)}
+.card-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.card-peek{margin-top:5px;color:var(--muted);font-size:11px;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.card.card-open .card-body{margin-top:12px;border-top:1px solid color-mix(in srgb,var(--line) 62%,transparent)}
+.card-body .more{margin-top:14px}
+.card-body .more summary{padding:0}
+.card-body .more-body{padding:2px 0 0}
+/* 卡片窗口：滚到底部哨兵时再补下一批 */
+.grid-end{grid-column:1/-1;display:grid;padding:2px 0}
+.grid-more{
+  width:100%;
+  min-height:42px;
+  border:1px dashed var(--line);
+  border-radius:var(--radius-control);
+  background:transparent;
+  color:var(--muted);
+  font:inherit;
+  font-size:12px;
+  cursor:pointer;
+  transition:background var(--fast),color var(--fast);
+}
+.grid-more:hover{background:var(--subtle);color:var(--text)}
+.grid-note{text-align:center;color:var(--muted);font-size:11px;line-height:1.6}
+/* 分页条：长表只渲染当前页 */
+.pager{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 8px;color:var(--muted);font-size:11px;line-height:1.6}
+.pager-info{font-variant-numeric:tabular-nums}
+.pager-btns{display:flex;align-items:center;gap:6px}
+.pager-btns .btn[disabled]{opacity:.4;cursor:default}
+.pager-btns .btn svg{width:14px;height:14px}
+.three-pool-table .pager{padding:8px 10px;margin:0}
+.three-pool-table .pager + table th{border-top:1px solid var(--line)}
+.qlist .pager{padding:0 0 8px}
 .card-body{padding:14px 20px 18px;min-width:0}
 .card-meta{display:flex;flex-wrap:wrap;gap:4px 14px;margin-bottom:14px;color:var(--muted);font-size:12px;line-height:1.5}
 .card-meta b{color:var(--text);font-weight:500}
@@ -794,9 +840,36 @@ body.modal-open .content{overflow:hidden}
   .dialog-foot .btn{flex:1;min-height:40px}
   .toast{top:calc(8px + env(safe-area-inset-top))}
 }
-:root[data-device=mobile] .kill{width:36px;height:36px}
+/* 触屏尺寸和窄屏文字覆盖：表格继续使用已有横向滚动容器。 */
+@media (max-width:640px){
+  body{font-size:14px}
+  .icon-btn,.burger{width:44px;height:44px}
+  .dialog-head .icon-btn{width:44px;height:44px}
+  .more summary{min-height:44px}
+  .kill{width:44px;height:44px}
+  .btn,.btn.small{min-height:44px;padding:8px 14px;font-size:14px}
+  .btn.danger,.mini-btn{min-height:44px;padding:8px 12px;font-size:14px}
+  .filter-chip{min-height:44px;padding:8px 12px;font-size:14px}
+  .input{min-height:44px;padding:8px 10px;font-size:14px}
+  input[type=checkbox]{width:20px;height:20px}
+  .log-tools,.fail-toolbar{gap:8px}
+  .log-tools label,.fail-toolbar label,.sched-grid label{font-size:14px}
+  .src-row{align-items:flex-start;gap:8px;padding:10px 0}
+  .src-row .src-name{min-width:76px}
+  .src-row .src-path{flex:1;min-width:0;max-width:none;white-space:normal;overflow-wrap:anywhere}
+  .src-add .input{min-width:0;width:100%}
+  .src-add .btn{width:100%}
+  .tbl-wrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .tbl{font-size:14px}
+  .tbl th{font-size:14px;padding:10px 8px}
+  .tbl td{padding:10px 8px}
+  .tbl .cmd{font-size:14px;overflow-wrap:anywhere;white-space:normal}
+  .kv dd,.card-endpoint{white-space:normal;overflow-wrap:anywhere}
+  .sess-card-head .sid{font-size:14px;overflow-wrap:anywhere}
+  .place-target{min-height:44px;padding:10px 12px}
+  .menu button{min-height:44px;font-size:14px}
+}
 :root[data-device=mobile] .nav-link{min-height:44px}
-:root[data-device=mobile] .menu button{min-height:40px}
 
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important}
@@ -897,6 +970,40 @@ body.modal-open .content{overflow:hidden}
 .fail-toolbar label{color:var(--muted);font-size:12px;display:inline-flex;align-items:center;gap:6px}
 .filter-chip{padding:3px 10px;border:1px solid var(--control-border);border-radius:999px;font-size:11px;color:var(--muted);cursor:pointer}
 .filter-chip.is-active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+/* Keep the mobile touch sizing after page-specific admin rules. */
+@media (max-width:640px){
+  .notice .btn,.btn,.btn.small,.btn.danger,.mini-btn{min-height:44px;min-width:44px;padding:8px 12px;font-size:14px}
+  .input{min-height:44px;padding:8px 10px;font-size:14px}
+  .log-tools .chk,.sched-inline,.gate-row label,label:has(> input[type=checkbox]),label:has(> input[type=radio]){min-height:44px;align-items:center}
+  .kill{width:44px;height:44px}
+  .menu button{min-height:44px;font-size:14px}
+  .src-add .btn{width:100%}
+  /* 列表体验新增的控件也跟上触屏尺寸：卡片详情按钮、加载更多、翻页按钮。 */
+  .card-toggle{min-height:44px;padding:8px 14px;font-size:13px}
+  .grid-more{min-height:44px;font-size:13px}
+  .pager-btns .btn{min-width:44px;min-height:44px}
+}
+/* 窄屏表格：一行一卡，列名来自 data-label。放在样式表末尾，确保盖掉
+   前面 .tbl / .three-pool-table 的固定列宽与 nowrap。 */
+@media (max-width:760px){
+  table.tbl-stack{display:block;width:100%;min-width:0;border-collapse:collapse}
+  table.tbl-stack thead{display:none}
+  table.tbl-stack tbody{display:block}
+  table.tbl-stack tr{display:block;margin:0 0 10px;padding:2px 0;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--surface)}
+  table.tbl-stack tr:last-child{margin-bottom:0}
+  table.tbl-stack td{display:flex;align-items:baseline;justify-content:space-between;gap:12px;width:auto;max-width:none;padding:5px 12px;border:0;text-align:right;white-space:normal;overflow:visible;overflow-wrap:anywhere}
+  table.tbl-stack td::before{content:attr(data-label);flex:0 0 auto;max-width:52%;color:var(--muted);font-size:12px;font-weight:500;text-align:left;white-space:normal}
+  table.tbl-stack td:not([data-label])::before{display:none}
+  table.tbl-stack td:not([data-label]){justify-content:flex-start;text-align:left}
+  table.tbl-stack td[colspan]{display:block;text-align:left}
+  table.tbl-stack td.cmd{font-size:12px;max-width:none;width:auto;white-space:normal}
+  table.tbl-stack td.act{width:auto}
+  table.tbl-stack .kill{width:44px;height:44px}
+  table.tbl-stack .pager{display:block}
+  .tbl-wrap:has(> table.tbl-stack){overflow:visible;border:0}
+  .three-pool-table:has(> table.tbl-stack){overflow:visible;border:0;background:transparent;padding-left:0;padding-right:0}
+  .three-pool-table table.tbl-stack th,.three-pool-table table.tbl-stack td{white-space:normal}
+}
 </style>
 </head>
 <body>
@@ -1436,6 +1543,70 @@ body.modal-open .content{overflow:hidden}
     }
   }
 
+  // ---------- 按需渲染：分页 / 可见窗口 ----------
+  // 长列表（三池租约、任务历史…）不再一次性把全部行列写进 DOM：页码和
+  // 每一步的切片只在这里算，渲染时只输出当前页；翻页走事件委托，与
+  // 5s 自动刷新互不干扰（刷新不会把用户踢回第一页）。
+  var LAZY={}, RERENDER={};
+  function lazyState(key,per){
+    var st=LAZY[key]||(LAZY[key]={page:0,per:per||10});
+    if(per) st.per=per;
+    return st;
+  }
+  function pageSlice(key,items,per){
+    var st=lazyState(key,per);
+    var pages=Math.max(1,Math.ceil(items.length/st.per));
+    if(st.page>pages-1) st.page=pages-1;
+    if(st.page<0) st.page=0;
+    var start=st.page*st.per;
+    return {page:st.page,pages:pages,per:st.per,start:start,total:items.length,
+      items:items.slice(start,start+st.per)};
+  }
+  function pagerHtml(key,pg,unit){
+    var info='共 '+pg.total+' '+(unit||'条')+' · 第 '+(pg.page+1)+'/'+pg.pages+' 页';
+    if(pg.pages<2) return '<div class="pager"><span class="pager-info">'+esc(info)+'</span></div>';
+    return '<div class="pager"><span class="pager-info">'+esc(info)+'</span><span class="pager-btns">'+
+      '<button class="btn small" type="button" data-page="'+esc(key)+'" data-d="-1"'+(pg.page<1?' disabled':'')+' aria-label="上一页" title="上一页">'+IC.chevL+'</button>'+
+      '<button class="btn small" type="button" data-page="'+esc(key)+'" data-d="1"'+(pg.page>=pg.pages-1?' disabled':'')+' aria-label="下一页" title="下一页">'+IC.chevR+'</button>'+
+      '</span></div>';
+  }
+  document.addEventListener('click',function(e){
+    var b=e.target.closest('[data-page]');
+    if(!b||b.disabled) return;
+    var key=b.getAttribute('data-page'), st=LAZY[key];
+    if(!st) return;
+    e.preventDefault();
+    st.page=Math.max(0,st.page+(Number(b.getAttribute('data-d'))||0));
+    if(RERENDER[key]) RERENDER[key]();
+  });
+
+  // ---------- 窄屏表格叠行 ----------
+  // 宽屏仍然是真表格；≤760px 时 CSS 把每行变成一张小卡片，列名取 td 上的
+  // data-label。这里从一个表头把列名写进每个单元格，静态表（设置页后端表、
+  // agents 表）也不用改各自的构造器。
+  function decorateTables(root){
+    var host=root||document;
+    var tables=host.querySelectorAll('.content table, table');
+    for(var i=0;i<tables.length;i++){
+      var t=tables[i];
+      var heads=t.querySelectorAll('thead th');
+      if(!heads.length) continue;
+      if(!t.classList.contains('tbl-stack')) t.classList.add('tbl-stack');
+      var labels=[];
+      for(var h=0;h<heads.length;h++) labels.push((heads[h].textContent||'').trim());
+      var trs=t.querySelectorAll('tbody tr');
+      for(var r=0;r<trs.length;r++){
+        var tds=trs[r].children;
+        for(var c=0;c<tds.length;c++){
+          var td=tds[c];
+          if(td.tagName!=='TD'||td.hasAttribute('data-label')) continue;
+          if(!labels[c]) continue;
+          td.setAttribute('data-label',labels[c]);
+        }
+      }
+    }
+  }
+
   function meter(label,value,pct,t){
     return '<div class="meter"><div class="meter-top"><span>'+esc(label)+'</span><b>'+esc(value)+'</b></div>'+
       '<div class="track"><i class="'+(t||'')+'" style="width:'+clamp(pct,0,100).toFixed(1)+'%"></i></div></div>';
@@ -1539,6 +1710,38 @@ body.modal-open .content{overflow:hidden}
       meter('负载',load.toFixed(2),loadPct,tone(loadPct))+
       '</div>';
   }
+  // ---------- 卡片默认折叠 + 懒构建 ----------
+  // CARD_OPEN 是展开态的内存；5s 刷新重渲染后仍保持。卡体只在展开时才
+  // 拼字符串（进程表、系统画像、仪表），折叠态只有头部，DOM 里不留垃圾。
+  var CARD_OPEN={};
+  function cardOpen(b){return !!CARD_OPEN[b.name]}
+  function cardShell(b,head,body){
+    if(!cardOpen(b)) return '<article class="card" data-b="'+esc(b.name)+'">'+head+'</article>';
+    var inner=(typeof body==='function')?body():body;
+    return '<article class="card card-open" data-b="'+esc(b.name)+'">'+head+
+      '<div class="card-body">'+inner+'</div></article>';
+  }
+  function cardToggle(b){
+    var open=cardOpen(b);
+    return '<button class="card-toggle" type="button" data-card-toggle="'+esc(b.name)+'" data-k="cardbtn-'+
+      esc(b.name)+'" aria-expanded="'+(open?'true':'false')+'">'+(open?'收起':'详情')+'</button>';
+  }
+  // 折叠态用一行数字代替整块仪表，保证不展开也能看出机器忙不忙。
+  function cardPeek(b){
+    var bits=[];
+    if(Number(b.max_jobs)) bits.push('槽 '+(Number(b.active)||0)+'/'+b.max_jobs);
+    if(Number(b.max_sessions)) bits.push('会话 '+(Number(b.sessions)||0)+'/'+b.max_sessions);
+    var memTotal=Number(b.mem_total_mb)||0;
+    if(memTotal) bits.push('内存 '+Math.round(Math.max(0,memTotal-(Number(b.mem_avail_mb)||0)))+'/'+Math.round(memTotal)+'M');
+    if(Number(b.cpu)) bits.push('负载 '+(Number(b.load1)||0).toFixed(2)+'/'+b.cpu+' 核');
+    return bits.join(' · ');
+  }
+  function cardPeekHtml(b){
+    if(cardOpen(b)) return '';
+    var t=cardPeek(b);
+    return t?('<div class="card-peek">'+esc(t)+'</div>'):'';
+  }
+
   function colabCard(b){
     var role=b.role_badge||b.role||b.status||'unknown';
     var nowS=Math.floor(Date.now()/1000);
@@ -1550,10 +1753,12 @@ body.modal-open .content{overflow:hidden}
     if(Number(b.cooldown_until)>nowS) chips+=badge('冷却中','badge-warning',false);
     var head='<header class="card-head"><div class="card-id">'+
       '<div class="card-name"><h2>'+esc(b.name)+'</h2>'+chips+'</div>'+
-      '<div class="card-endpoint mono">'+esc(b.account||'—')+' · '+esc(b.status||role)+'</div></div>'+
+      '<div class="card-endpoint mono">'+esc(b.account||'—')+' · '+esc(b.status||role)+'</div>'+
+      cardPeekHtml(b)+'</div>'+
       '<div class="card-side"><span class="mono">'+esc(remainTxt(b))+'</span>'+
-      (b.url?'<span class="mono" title="'+esc(b.url)+'">'+esc(b.url)+'</span>':'')+'</div></header>';
-    var body='<div class="card-body">';
+      (b.url?'<span class="mono" title="'+esc(b.url)+'">'+esc(b.url)+'</span>':'')+
+      cardToggle(b)+'</div></header>';
+    var body='';
     body+='<div class="card-meta">'+
       '<span>账号 <b>'+esc(b.account||'—')+'</b></span>'+
       '<span>角色 <b>'+esc(role)+'</b></span>'+
@@ -1572,8 +1777,7 @@ body.modal-open .content{overflow:hidden}
       body+='<div class="card-meta"><span class="tl-muted">代理状态未上报</span></div>';
     }
     body+=dynMetersOrNotice(b);
-    body+='</div>';
-    return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
+    return cardShell(b,head,body);
   }
 
   function serverCard(b){
@@ -1582,9 +1786,11 @@ body.modal-open .content{overflow:hidden}
     if(b.stale) chips+=badge('状态过期','badge-warning',false);
     var head='<header class="card-head"><div class="card-id">'+
       '<div class="card-name"><h2>'+esc(b.name)+'</h2>'+chips+'</div>'+
-      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(b.url||'—')+'</div></div>'+
-      '<div class="card-side"><span>'+(b.ok?(Math.round(Number(b.latency_ms)||0)+' ms'):'—')+'</span></div></header>';
-    var body='<div class="card-body">';
+      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(b.url||'—')+'</div>'+
+      cardPeekHtml(b)+'</div>'+
+      '<div class="card-side"><span>'+(b.ok?(Math.round(Number(b.latency_ms)||0)+' ms'):'—')+'</span>'+
+      cardToggle(b)+'</div></header>';
+    var body='';
     var roots=(b.roots||[]).join(' · ');
     body+='<div class="card-meta">'+
       '<span>kind <b>server</b></span>'+
@@ -1592,8 +1798,7 @@ body.modal-open .content{overflow:hidden}
       '<span title="'+esc(roots)+'">roots <b>'+esc(roots||'—')+'</b></span>'+
       '</div>';
     body+=dynMetersOrNotice(b);
-    body+='</div>';
-    return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
+    return cardShell(b,head,body);
   }
 
   // dynMetersOrNotice 是动态卡片（colab/server）的画像区：
@@ -1630,15 +1835,16 @@ body.modal-open .content{overflow:hidden}
   function legacyCard(b){
     var s=b.sys||{};
     var live=!!(b.ok&&s&&s.ok);
-    var agents=(b.procs||[]).filter(function(p){return p.agent}).length;
     var head='<header class="card-head"><div class="card-id">'+
       '<div class="card-name"><h2>'+esc(b.name)+'</h2>'+
       badge(b.ok?'在线':'离线',b.ok?'badge-success':'badge-danger',true)+
       '<span class="tag">'+(b.local?'本机':'远端')+'</span></div>'+
-      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(b.url||(b.local?'local':''))+'</div></div>'+
+      '<div class="card-endpoint mono" title="'+esc(b.url||'')+'">'+esc(b.url||(b.local?'local':''))+'</div>'+
+      cardPeekHtml(b)+'</div>'+
       '<div class="card-side"><span>'+(b.ok?(Math.round(Number(b.latency_ms)||0)+' ms'):'—')+'</span>'+
-      (live&&s.uptime_s?'<span>运行 '+dur(s.uptime_s)+'</span>':'')+'</div></header>';
-    var body='<div class="card-body">';
+      (live&&s.uptime_s?'<span>运行 '+dur(s.uptime_s)+'</span>':'')+
+      cardToggle(b)+'</div></header>';
+    var body='';
     if(!b.ok){
       body+='<div class="notice danger">'+IC.alert+'<span class="grow">'+esc(b.note||b.err||'后端不可达')+'</span></div>';
     }else if(!live){
@@ -1671,13 +1877,17 @@ body.modal-open .content{overflow:hidden}
         '</div>';
       body+='<div class="chart" data-spark="1"></div>';
     }
-    body+='</div>';
-    var inner=systemFacts(b)+procTable(b);
-    if(live&&inner){
-      body+='<details class="more" data-k="more-'+(b.name||'')+'"'+(agents?' data-open="1" open':'')+'>'+
-        '<summary>系统画像与进程'+IC.chevD+'</summary><div class="more-body">'+inner+'</div></details>';
-    }
-    return '<article class="card" data-b="'+esc(b.name)+'">'+head+body+'</article>';
+    // 卡体懒构建：只有展开时才拼系统画像与进程表（procTable 是最重的一段）。
+    return cardShell(b,head,function(){
+      var inner=systemFacts(b)+procTable(b);
+      var agents=(b.procs||[]).filter(function(p){return p.agent}).length;
+      var out=body;
+      if(live&&inner){
+        out+='<details class="more" data-k="more-'+(b.name||'')+'"'+(agents?' data-open="1" open':'')+'>'+
+          '<summary>系统画像与进程'+IC.chevD+'</summary><div class="more-body">'+inner+'</div></details>';
+      }
+      return out;
+    });
   }
 
   function emptyBackends(total){
@@ -1746,8 +1956,8 @@ body.modal-open .content{overflow:hidden}
     threePoolSources.innerHTML=(tp.sources||[]).map(function(s){var state=s.state==='observed'?'已观测':(s.state==='invalid'?'数据损坏':(s.state==='empty'?'未配置':'暂无数据'));return '<article class="three-pool-source"><h3>'+esc(s.name||s.key)+'</h3><div class="source-state">'+esc(state)+'</div><div class="source-count">'+(s.state==='observed'?esc(s.serviceable)+' 可服务':'—')+'</div><div class="source-meta">租约 '+esc(s.total||0)+' · 活跃/启动 '+esc(s.active_starting||0)+' · 排空 '+esc(s.draining||0)+(s.error?' · '+esc(s.error):'')+'</div></article>'}).join('');
     var by={};(tp.metrics||[]).forEach(function(m){by[m.source]=m});
     threePoolMetrics.innerHTML=(tp.sources||[]).map(function(s){var m=by[s.key]||{};return '<article class="three-pool-metric"><span>'+esc(s.name||s.key)+' · 24h</span><strong>'+esc(metricValue(m.effective_minutes,' 分'))+'</strong><small>有效运行 · 完成率 '+esc(metricValue(m.completion_rate,'%'))+' · 启动 p95 '+esc(metricValue(m.effective_start_p95,'s'))+'</small><small>中断损失 '+esc(metricValue(m.interruption_loss,' 分'))+' · RUL '+esc(metricValue(m.median_rul_s,'s'))+'</small></article>'}).join('');
-    var rows=(tp.leases||[]).map(function(l){return '<tr><td>'+esc(l.source||'—')+'</td><td>'+esc(l.account||'—')+'</td><td>'+esc(l.backend||'—')+'</td><td>'+esc(l.status||'暂无数据')+'</td><td>'+esc(leaseValidity(l))+'</td><td>'+esc(l.role||'—')+'</td><td>'+esc(leaseTime(l.expires_at))+'</td><td>'+esc(survivalValue(l.s_h_30m,l.s_h_30m_samples))+' / '+esc(survivalValue(l.s_h_2h,l.s_h_2h_samples))+'</td><td>'+esc(survivalValue(l.rul_s,l.rul_samples))+'</td><td>'+esc(l.busy===undefined?'暂无数据':(l.busy?'是':'否'))+'</td><td>'+(l.sentinel?'<span class="sentinel-badge">哨兵</span> '+esc(l.sentinel_mode||''):'—')+'</td><td>'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td><td>'+esc(leaseTime(l.updated))+'</td></tr>'}).join('');
-    threePoolLeases.innerHTML='<table><thead><tr><th>来源</th><th>账号</th><th>后端</th><th>状态</th><th>有效状态</th><th>角色</th><th>到期时间</th><th>S(H) 30m / 2h</th><th>RUL</th><th>busy</th><th>哨兵</th><th>draining / degraded</th><th>数据时间</th></tr></thead><tbody>'+(rows||'<tr><td colspan="13">暂无租约观测</td></tr>')+'</tbody></table>';
+    leaseRows=(tp.leases||[]);
+    renderLeases();
     threePoolFloor.innerHTML=renderFloorSeg(tp.gate||{},tp.sentinel||{},tp.kaggle_budget||{});
   }
   function renderFloorSeg(g,sent,budget){
@@ -1757,6 +1967,91 @@ body.modal-open .content{overflow:hidden}
     var budgetText=budget.state==='observed'?(budget.accounts||[]).map(function(a){return esc(a.slug)+' '+esc(a.used)+'/'+esc(a.cap)+'（剩 '+esc(a.remaining)+'）'}).join(' · ')||'今日暂无预算消耗':(budget.state==='invalid'?'Kaggle 预算文件损坏':'Kaggle 预算未读到');
     return '<div class="floor-seg"><strong>floor 段</strong><p>'+esc(switchText)+' · Colab floor '+esc(g.colab_only_serviceable===undefined?'暂无数据':g.colab_only_serviceable)+' · 跨池 '+esc(g.all_pools_serviceable===undefined?'暂无数据':g.all_pools_serviceable)+'</p><div class="floor-chips">'+contribs+'</div><p class="floor-meta">'+esc(srcText)+' · '+esc(budgetText)+'</p></div>';
   }
+
+  // 租约行按需渲染：只把当前页的行写进 DOM（默认 10 行/页），翻页时
+  // 重算切片。data-label 是移动端叠行布局用的列名。
+  var LEASE_PER=10, leaseRows=[];
+  function leaseRow(l){
+    return '<tr>'+
+      '<td data-label="来源">'+esc(l.source||'—')+'</td>'+
+      '<td data-label="账号">'+esc(l.account||'—')+'</td>'+
+      '<td data-label="后端">'+esc(l.backend||'—')+'</td>'+
+      '<td data-label="状态">'+esc(l.status||'暂无数据')+'</td>'+
+      '<td data-label="有效状态">'+esc(leaseValidity(l))+'</td>'+
+      '<td data-label="角色">'+esc(l.role||'—')+'</td>'+
+      '<td data-label="到期时间">'+esc(leaseTime(l.expires_at))+'</td>'+
+      '<td data-label="S(H) 30m / 2h">'+esc(metricValue(l.s_h_30m))+' / '+esc(metricValue(l.s_h_2h))+'</td>'+
+      '<td data-label="RUL">'+esc(metricValue(l.rul_s,'s'))+'</td>'+
+      '<td data-label="busy">'+esc(l.busy===undefined?'暂无数据':(l.busy?'是':'否'))+'</td>'+
+      '<td data-label="draining / degraded">'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td>'+
+      '<td data-label="数据时间">'+esc(leaseTime(l.updated))+'</td></tr>';
+  }
+  function renderLeases(){
+    var pg=pageSlice('leases',leaseRows,LEASE_PER);
+    var rows=pg.items.map(leaseRow).join('');
+    threePoolLeases.innerHTML=pagerHtml('leases',pg,'条租约')+
+      '<table><thead><tr><th>来源</th><th>账号</th><th>后端</th><th>状态</th><th>有效状态</th><th>角色</th><th>到期时间</th><th>S(H) 30m / 2h</th><th>RUL</th><th>busy</th><th>draining / degraded</th><th>数据时间</th></tr></thead><tbody>'+
+      (rows||'<tr><td colspan="12">暂无租约观测</td></tr>')+'</tbody></table>';
+    decorateTables(threePoolLeases);
+  }
+  RERENDER.leases=renderLeases;
+  // ---------- 执行端卡片：可见窗口式按需渲染 ----------
+  // 卡片总量可能是几十张（每张一条 colab 租约）：首屏只渲染 CARD_BATCH 张，
+  // 滚到底部哨兵（或手动点“加载更多”）时再补下一批；加上卡片默认折叠，
+  // 单次刷新要拼的 HTML 与 DOM 节点都不是全量。
+  var CARD_BATCH=6, gridLimit=CARD_BATCH, gridObs=null;
+  var LAST_SHOWN=[], LAST_TOTAL=0;
+  function renderGrid(){
+    var shown=LAST_SHOWN||[], total=LAST_TOTAL||0;
+    if(!shown.length){ patch(grid,emptyBackends(total)); stopGridObs(); return; }
+    gridLimit=Math.min(Math.max(gridLimit,CARD_BATCH),shown.length);
+    var vis=shown.slice(0,gridLimit);
+    var html=vis.map(card).join('');
+    if(vis.length<shown.length){
+      html+='<div class="grid-end" data-grid-sentinel="1"><button class="grid-more" type="button" data-grid-more="1">加载更多 · 还有 '+
+        (shown.length-vis.length)+' 张（滚动到底部自动加载）</button></div>';
+    }else if(shown.length>CARD_BATCH){
+      html+='<div class="grid-end"><span class="grid-note">已显示全部 '+shown.length+' 张卡片</span></div>';
+    }
+    patch(grid,html);
+    // 趋势图只能给已展开的卡片填：折叠卡片没有 [data-spark] 节点。
+    vis.forEach(function(b){
+      if(!(b.ok&&b.sys&&b.sys.ok)) return;
+      var el=grid.querySelector('[data-b="'+String(b.name).replace(/"/g,'\\"')+'"]');
+      if(!el) return;
+      var chart=el.querySelector('[data-spark]');
+      if(chart) chart.innerHTML=spark(b,Number(b.sys.cpu)||1);
+    });
+    // 展开卡片带的进程表也要补上窄屏列名。
+    decorateTables(grid);
+    watchGridSentinel();
+  }
+  function stopGridObs(){ if(gridObs){gridObs.disconnect();gridObs=null} }
+  function gridMore(){
+    gridLimit+=CARD_BATCH;
+    renderGrid();
+  }
+  function watchGridSentinel(){
+    stopGridObs();
+    if(!('IntersectionObserver' in window)) return;
+    var s=grid.querySelector('[data-grid-sentinel]');
+    if(!s) return;
+    gridObs=new IntersectionObserver(function(es){
+      for(var i=0;i<es.length;i++){
+        if(es[i].isIntersecting){ stopGridObs(); gridMore(); return; }
+      }
+    },{rootMargin:'240px 0px'});
+    gridObs.observe(s);
+  }
+  document.addEventListener('click',function(e){
+    if(e.target.closest('[data-grid-more]')){ gridMore(); return; }
+    var tg=e.target.closest('[data-card-toggle]');
+    if(!tg) return;
+    var n=tg.getAttribute('data-card-toggle');
+    if(CARD_OPEN[n]) delete CARD_OPEN[n]; else CARD_OPEN[n]=true;
+    renderGrid();
+  });
+
   function render(st){
     renderThreePool(st&&st.three_pool);
     var all=(st&&st.backends)||[];
@@ -1862,14 +2157,8 @@ body.modal-open .content{overflow:hidden}
     refreshAt.textContent=fmtTime(st&&st.ts);
     ver.textContent=(st&&st.version)||'bridge';
 
-    patch(grid,shown.length?shown.map(card).join(''):emptyBackends(total));
-    shown.forEach(function(b){
-      if(!(b.ok&&b.sys&&b.sys.ok)) return;
-      var el=grid.querySelector('[data-b="'+String(b.name).replace(/"/g,'\\"')+'"]');
-      if(!el) return;
-      var chart=el.querySelector('[data-spark]');
-      if(chart) chart.innerHTML=spark(b,Number(b.sys.cpu)||1);
-    });
+    LAST_SHOWN=shown; LAST_TOTAL=total;
+    renderGrid();
 
     var qhtml=queuePanel(st&&st.queue);
     patch(qbox,qhtml);
@@ -1892,6 +2181,7 @@ body.modal-open .content{overflow:hidden}
     renderPlaceTargets(bs.filter(function(b){return !b.kind}));
     if(!sectionsReady){sectionsReady=true;refreshSections()}
     spy();
+    decorateTables(document);
   }
 
   // applyMe 根据后端下发的身份控制写操作与管理入口的可见性。
@@ -1984,29 +2274,40 @@ body.modal-open .content{overflow:hidden}
     var list=(st&&st.tasks)||[];
     var on=!!(st&&st.tasks_on);
     if(sub) sub.textContent=on?(list.length+' 条最近任务'):'未启用（bridge dash -tasks PATH）';
-    if(!on){
+    taskRows=list; taskOn=on;
+    renderTaskRows();
+  }
+  // 任务历史行同样按需渲染：接口一次回上百条，DOM 里只留当前页。
+  var TASK_PER=20, taskRows=[], taskOn=false;
+  function taskRow(t){
+    var code=(t.exit_code===0||t.exit_code)?t.exit_code:'—';
+    var dur=t.dur_ms?Math.round(t.dur_ms)+'ms':'—';
+    var rss=t.peak_rss_mb?t.peak_rss_mb+'MB':'—';
+    var target=esc(t.argv0||t.adapter||'—');
+    var bits=['<span class="badge badge-xs badge-outline">'+esc(t.kind||'task')+'</span>',
+      '<span class="src-name">'+esc(t.trace||'')+'</span>',
+      '<span class="tl-muted">'+esc(t.mode||'')+' · '+esc(t.backend||'')+' · '+target+'</span>',
+      '<span class="tl-muted">code '+esc(code)+' · '+dur+' · '+rss+'</span>'];
+    if(t.remote_pid) bits.push('<span class="tl-muted">pid '+esc(t.remote_pid)+'</span>');
+    if(t.error_code) bits.push('<span class="bad">'+esc(t.error_code)+'</span>');
+    else if(t.error) bits.push('<span class="bad">'+esc(String(t.error).slice(0,90))+'</span>');
+    return '<div class="src-row">'+bits.join(' ')+'</div>';
+  }
+  function renderTaskRows(){
+    var box=$('#taskList');
+    if(!box) return;
+    if(!taskOn){
       box.innerHTML='<div class="tl-muted">未配置任务历史文件；bridge exec / acp-remote 默认写入 tasks.jsonl。</div>';
       return;
     }
-    if(!list.length){
+    if(!taskRows.length){
       box.innerHTML='<div class="tl-muted">暂无任务记录</div>';
       return;
     }
-    box.innerHTML=list.map(function(t){
-      var code=(t.exit_code===0||t.exit_code)?t.exit_code:'—';
-      var dur=t.dur_ms?Math.round(t.dur_ms)+'ms':'—';
-      var rss=t.peak_rss_mb?t.peak_rss_mb+'MB':'—';
-      var target=esc(t.argv0||t.adapter||'—');
-      var bits=['<span class="badge badge-xs badge-outline">'+esc(t.kind||'task')+'</span>',
-        '<span class="src-name">'+esc(t.trace||'')+'</span>',
-        '<span class="tl-muted">'+esc(t.mode||'')+' · '+esc(t.backend||'')+' · '+target+'</span>',
-        '<span class="tl-muted">code '+esc(code)+' · '+dur+' · '+rss+'</span>'];
-      if(t.remote_pid) bits.push('<span class="tl-muted">pid '+esc(t.remote_pid)+'</span>');
-      if(t.error_code) bits.push('<span class="bad">'+esc(t.error_code)+'</span>');
-      else if(t.error) bits.push('<span class="bad">'+esc(String(t.error).slice(0,90))+'</span>');
-      return '<div class="src-row">'+bits.join(' ')+'</div>';
-    }).join('');
+    var pg=pageSlice('tasks',taskRows,TASK_PER);
+    box.innerHTML=pagerHtml('tasks',pg,'条任务')+pg.items.map(taskRow).join('');
   }
+  RERENDER.tasks=renderTaskRows;
 
   async function loadTasks(){
     try{
@@ -2836,6 +3137,7 @@ body.modal-open .content{overflow:hidden}
           td.textContent=(n in okByName)?(okByName[n]?'在线':'离线'):'—';
         });
       }catch(e2){}
+      decorateTables(document);
     }catch(e){}
   }
   document.addEventListener('click',async function(e){
