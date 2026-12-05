@@ -1,6 +1,6 @@
 # Dash mobile F1 CSS fix 20261206
 
-- Status: IN PROGRESS (seg2 verification complete; seg3 closure pending)
+- Status: DONE (seg3 closure — this commit)
 - Branch: fix/dash-mobile-f1-20261206 (branch-only; no main write, no deploy, no local packaging)
 - Remote (explicit): https://github.com/stickland1101/bridge.git
 - Base main: f0f697a16d4da83d03f7e14d63e65c1c700774bb
@@ -28,9 +28,11 @@
 - seg1 `4e00ef1bdf55ddd5cf184df5ccc1b4242e3296f6`: CSS fix in
   `internal/dash/page.go` (+ targeted regression test). Pushed; `ls-remote`
   read-back matched.
-- seg2: agent-browser local-preview verification (390px + desktop, screenshots,
-  console/network), targeted + bilateral test reconciliation, Drive evidence.
-- seg3: final closure (this file's last commit).
+- seg2 `559c11392d5c9aaac1142800f3e3082571b8d210`: agent-browser local-preview
+  verification (390px + desktop, screenshots, console/network), targeted +
+  bilateral test reconciliation, Drive evidence. Pushed; `ls-remote`
+  read-back matched, and main was re-read at f0f697a (unchanged).
+- seg3: final closure (this commit): status/marker flip only, no code change.
 
 ## Defect analysis
 
@@ -160,12 +162,26 @@ this lease); caches under /tmp. No test artifacts enter git.
 
 ## Compliance
 
-- Branch-only: only `fix/dash-mobile-f1-20261206` was pushed (seg0, seg1, and
-  this seg2 report). No write to main, no deploy, no dist/bundle/docker local
-  packaging (the /tmp preview binary was build-for-preview only and is removed
-  at cleanup).
+- Branch-only: only `fix/dash-mobile-f1-20261206` was pushed (seg0, seg1,
+  seg2, seg3). No write to main (re-read unchanged at f0f697a), no deploy, no
+  dist/bundle/docker local packaging (the /tmp preview binary was
+  build-for-preview only).
 - No secret/token value was written to any file, prompt line, or this report;
   the preview ran loopback no-auth and needed no credentials. The git
   credential staging was handled by byte count/mode only (Gate0).
 
-DASH-MOBILE-F1FIX-PARTIAL
+## Closure (seg3)
+
+- Final branch diff vs main f0f697a: `internal/dash/page.go` (+13 CSS lines),
+  `internal/dash/dash_mobile_f1_test.go` (new), and this report — nothing else.
+- Local cleanup done after Drive upload verification: preview HOME/binaries,
+  evidence working copies, the main-baseline worktree, and the /tmp Go
+  toolchain/caches were removed. The Drive folder above is the sole retained
+  copy of screenshots/metrics/test logs; nothing of it is in git.
+- Acceptance: 390px logs page has no element overflow and all toolbar touch
+  targets >=44px; desktop 1280 metrics identical main vs fix (no regression);
+  console/errors empty and network zero-failure on fix runs; targeted and
+  full bilateral failure sets symmetric-difference 0 (one disclosed tunnel
+  timing flake on main's first full run, green on rerun on both sides).
+
+DASH-MOBILE-F1FIX-DONE
