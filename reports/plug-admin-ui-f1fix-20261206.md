@@ -13,3 +13,32 @@
 - 计划：先 rebase 现 main（冲突逐项登记）→ 选最小修复面（A 聚合层回退 legacy 面 / B 发布层补面，二选一留证）→ 新增 F1 回归用例 → 定向测试 + 双侧 symdiff 0 → 401/假token 422/390px 抽查。
 
 （seg0 骨架，逐段追加）
+
+## seg1 rebase（现 main 为基线）
+
+- seg0：骨架批 `eec0ed4b069380d15664cc908a2d631e27aa0d85` 已 push 并 `ls-remote` 回读一致（feat=eec0ed4，main=5f5372e）。
+- rebase：`git rebase origin/main`（`5f5372eb287f4116f7eb0561044ca5aa2b9c23a3`）**干净完成，冲突 0 项**（4 commits：fac4ebe/35e95d5/b32a501/eec0ed4 顺序重放）。
+- rebase 后基线头：`5f5372e`；本地 HEAD=`87dcdd5`（骨架批重写后），`origin/main..HEAD` 共 4 commits；双侧基线以现 main `5f5372e` 为准（不再是旧基线 e9ddb03）。
+- 重叠面说明：现 main 自 e9ddb03 起改过 admin_app/executor_lease/kaggle_lease（blocking bootstrap 等），rebase 文本干净；`git diff b32a501..HEAD` 在这些文件上的差异均为 main 侧改动合入，`admin_pools.py`/`provider_status.py` 无改动。
+
+## seg1 F1 离线复现（修复前，3556 方法原样）
+
+用真 `KaggleLeaseController._publish_provider_status` 写 discovered 文档，再 `aggregate_pool_snapshots`：
+
+```
+BEFORE_FIX discovered controls: {'stop': False, 'takeover': False, 'sentinel': False}
+BEFORE_FIX discovered budget: {'day': '', 'used': 0, 'limit': 0}
+BEFORE_FIX discovered register: {'timeout_s': 5400, 'since_push': 0, 'deadline': 0}
+BEFORE_FIX legacy controls: {'stop': True, 'takeover': True, 'sentinel': True}
+BEFORE_FIX legacy budget/register: {'day': 'd', 'used': 3, 'limit': 10} {'timeout_s': 5400, 'since_push': <now-600>, ...}
+```
+
+结论：F1 在 rebase 后仍可复现（与 3556 实测一致）。
+
+## seg1 修复面选择（留证）
+
+选 **A. 聚合层**回退（最小面），弃 B：
+
+- A 只改 `harness/admin_pools.py:aggregate_pool_snapshots` 一处聚合逻辑：discovered 条目按 lease 匹配 legacy 卡，缺面时继承 legacy 的 controls/budget/REGISTER（及空缺的 legacy-only 展示字段）；discovered 自带非缺面值优先。
+- B 需同时改 kaggle/modelscope/colab 三控制器发布面并扩冻结契约（controls/budget 不在契约字段内），跨面且回归面大，与“优先最小面”相悖。
+- A 还能修复任何已部署的旧发布文档（无需等控制器升级），且新 provider（无 legacy 对应）不受影响。
