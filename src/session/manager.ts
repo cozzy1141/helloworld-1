@@ -117,6 +117,25 @@ function sanitizeSessionHeader(header: Record<string, unknown>): Record<string, 
   return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
+/** First content line when it is a typeless header object, else undefined. */
+function firstTypelessHeaderLine(jsonl: string): Record<string, unknown> | undefined {
+  for (const raw of jsonl.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      return undefined;
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    // A typed first line is an entry (or a typed-session header already
+    // captured by the parser); only a typeless object is our header line.
+    return typeof (value as Record<string, unknown>).type === "string" ? undefined : (value as Record<string, unknown>);
+  }
+  return undefined;
+}
+
 export class SessionManager {
   readonly state: SessionState;
   private readonly systemPrompt: string;
@@ -145,12 +164,17 @@ export class SessionManager {
 
   static fromJsonl(jsonl: string, systemPrompt = ""): SessionManager {
     const parsed = parseSessionJsonl(jsonl);
+    // `parseSessionJsonl` captures typed-session headers but skips typeless
+    // lines entirely — and the typeless first line is exactly where our
+    // export header (opencodeSessionId/title/leafId) lives. Scan for it
+    // explicitly so the leaf/title survive a plain `fromJsonl` replay.
+    const header = parsed.header ?? firstTypelessHeaderLine(jsonl);
     const headerLeafId =
-      parsed.header && typeof parsed.header.leafId === "string" ? parsed.header.leafId : undefined;
+      header && typeof header.leafId === "string" ? header.leafId : undefined;
     return SessionManager.inMemory({
       systemPrompt,
       entries: parsed.entries,
-      ...(parsed.header ? { header: parsed.header } : {}),
+      ...(header ? { header } : {}),
       ...(headerLeafId ? { leafId: headerLeafId } : {}),
     });
   }
