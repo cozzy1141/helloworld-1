@@ -2,6 +2,8 @@
 # Branch-only test harness on fix/piacp-pin-align-20261206; never on main.
 # Runs entirely inside GitHub Actions (no control-plane compilation, no Docker
 # build, no deploy, no bundle rebuild: dist/bundle bytes are out of scope).
+# rerun2: run 47593355277 head hit pre-existing relay timing flake
+# (TestRelayDisconnectLogsLiveStreams, 3s log-count deadline); recipe unchanged.
 name: piacp-pin-align-gate
 
 on:
