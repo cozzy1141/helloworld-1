@@ -137,3 +137,52 @@ rc=0（224 行）后以 headless 会话测生产 `https://agent.stickland.top/`�
 截图共 14 PNG（03 与 06 解锁态同图同 sha，作一证据面看待），本体随本分支
 `reports/evidence-oa-vault-obs1-closeout-20261206/screenshots/` 归档，`screenshots.sha256`
 同目录，逐文件清单见 seg2b。
+
+## seg2b 后端 API 面 + bundle 身份对位 + 截图清单
+
+后端口径说明：本执行后端（pi）工具面无独立 API Testing MCP `request` 工具，以下以 curl
+对生产端点发等价真实请求（同 URL/方法/载荷形态，响应实测为准），不冒称 MCP 调用。
+2026-12-06T02:35:51Z curl 批次 + 浏览器 network 终检（24 条）对账：
+
+| 端点 | 请求 | 实测 | 判定 |
+|---|---|---|---|
+| `GET /` | curl | HTTP 200（3263 B），入口 `assets/wave3-app-Dijh9RIt.js`（+`pi-logger-c5fd8d090d.js`） | PASS |
+| `POST /api/proxy` | `{url: https://jpn.cdn.moxuna.com/v1/chat/completions, headers: Bearer <哨兵>, body:{model, messages:[hello], stream:false}}`（形态依 `src/index.js handleProxy` 与 `src/providers/gateway-stream.ts:19`） | HTTP **401** `Invalid token (new_api_error)`（124 B）；非 400/404/502（proxy 已转发上游并回透状态） | PASS（哨兵预期拒绝面，承 R1 分栏，与 UI Round B 同面） |
+| `POST /api/logs/ingest` | 单条标注 probe 事件 `oa-vault-obs1-closeout api probe 20261206`（同浏览器遥测形态） | HTTP 200 `{"ok":true,"written":1,"rejected":0}`；浏览器期 ingest 亦 8×200 | PASS |
+| `GET /container` `/lab` | curl | 均 200（19,103 B / 31,068 B），均含 `localStorage.getItem('oa-theme')` boot，`--oa-` 引用 74 / 107 处，与 3705 seg-final 值逐一一致；无 `PLAN.md` | PASS（3705 深色面在线上仍在） |
+| 旧 bundle `wave3-app-wVuegqX5.js` | curl GET | HTTP **404** | PASS（入口已切换，非残留双活） |
+| browser network 终检 | `network requests` 24 条 | Document/Script/Stylesheet/favicon/ingest/provider 分片全 200；无 ERR/失败条目；`--status 400-599` 仅 2×`POST /api/proxy 401`（Round B 初发+Retry，request id 对位）；Round A（Stop 中止）与 Round C（锁定）均无 proxy 条目 | PASS（附 R1 注记：字面 4xx 非空、成因预期） |
+
+bundle 身份（部署切换实证，更新 R5(b)）：02:19:42Z curl 尚见 `wVuegqX5`，02:21:34Z 已切
+`wave3-app-Dijh9RIt.js`（1,053,776 B，sha256
+`8160499f6319dd769b1d5eb3ce7a1d70270d523ace70de177be69b1643c3f6bd`，etag `e41b9a5c…`）；
+新 bundle 标记：vault 组与 `wVuegqX5` 逐值同（`VAULT_KEY_WRITE_FAILED`=3、`金库未解锁或不可写`=1、
+`OA_PROVIDER_API_KEY`=2、`OA_VAULT_VERIFIER`=1、`credential resolution failed`=1、`UNKNOWN_KEY`=5、
+`VAULT_LOCKED`=2），P1 组新在（`__piSubUsageSinkAttached`=1、`legacy-sub-`=2、`__piSubRuntime`=1，
+旧 bundle 三者皆 0）。本机于 prep 树（= `main@cbf8b43` + reports-only 提交）`npm ci` rc=0（273 包）+
+`bash scripts/build-wave3-release.sh` rc=0，产出**同名 `Dijh9RIt`、同 sha256 `8160499f…`**——
+线上即 `main@cbf8b43` 构建逐字节同（reports-only 差异不入 vite 构建面）；构建产物已清理
+（`public/index.html` 还原、未跟踪 bundle 删除），工作树恢复干净。R5(b) 的部署事实至此独立
+证毕，剩 P1R lane 自行补 seg-final 报告尾巴（不阻塞本收口）。
+
+截图证据清单（`reports/evidence-oa-vault-obs1-closeout-20261206/screenshots/`，全量 sha256
+见同级 `screenshots.sha256` 并已 `sha256sum -c` 回读全 OK；03/06 同 sha 同面）：
+
+| # | 文件 | B | sha256 前 12 |
+|---|---|---|---|
+| 01 | `01-initial.png` | 41,672 | `6ebac3b33889` |
+| 02 | `02-vault-pass-filled.png` | 45,048 | `b271b039b149` |
+| 03 | `03-vault-created-unlocked.png` | 42,429 | `ba30e43a2189` |
+| 04 | `04-vault-locked.png` | 41,375 | `cca683b23685` |
+| 05 | `05-wrong-pass-locked.png` | 42,939 | `69a3507fd536` |
+| 06 | `06-correct-unlock.png` | 42,429 | `ba30e43a2189`（同 03） |
+| 07 | `07-model-config.png` | 65,987 | `2d613919b040` |
+| 08 | `08-apikey-filled.png` | 66,815 | `9a001ce4645f` |
+| 09 | `09-message-filled.png` | 43,273 | `df434de3656c` |
+| 10 | `10-stop-stopped.png` | 49,864 | `5725480b1394` |
+| 11 | `11-error401-retry.png` | 69,395 | `cd787266f03a` |
+| 12 | `12-after-retry-401.png` | 70,886 | `396df9b87e1d` |
+| 13 | `13-locked-send-vaultlocked.png` | 65,849 | `ee1ede68d00f` |
+| 14 | `14-cleaned-initial-again.png` | 43,930 | `f860be15313d` |
+
+状态：seg2 完成（真测段随 99a8e7f 推送 + 本段），待 seg3 收口任务书与终判。
