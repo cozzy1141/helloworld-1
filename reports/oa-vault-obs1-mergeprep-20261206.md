@@ -86,5 +86,44 @@
 | 全套件双侧 | **NOT-TESTED**（本 lane 只跑定向，见 seg4） | 3751 seg1 已给出 5508 vs cbf 双侧数（645 面）；本合入的双侧口径写 seg3，执行归合入刀 |
 
 
+## seg3 合入任务书（合入序 / 双侧回测口径 / 合入后第6步 / 串行序与 turn.ts 协调）
+
+执行者：后续合入刀（单一 main 写者串行执行）。本 lane 只成书、不合 main、不部署。合入对象终稿 HEAD 以各分支动手时刻 `ls-remote` 为准（seg1 快照：closeout `684f367`、Q1 候选 `c9f0424`、Q4 `d6abab6`、Q5 `d77171f`、Q6 `d05e326`、P1 verify `8813223`，main `cbf8b43`）。
+
+### 合入序（串行唯一 main 写者）
+
+| 步 | 对象 | 前置/形态 | 冲突预期（本 lane 实测） |
+|---|---|---|---|
+| S1 | closeout `684f367` 16 文件 | `--no-ff` 合入；合入 diff 须恰 seg2 的 16 文件、`src/tests` 零行 | main 为其祖先，rc=0（seg4 演练：合并树=c5fa391e） |
+| S2 | verify 报告 3697 `919c0af`、3709 `7b3651e` | 各单文件 `reports/oa-vault-prod-rerun2-20261206.md`、`reports/oa-vault-obs1-prod-rerun2-20261206.md`（先 3697 后 3709 或任意序） | 对 cbf 均 rc=0；合入前 ls-tree 验同名路径未被占用 |
+| S3 | P1 后复验 3751 终稿（`verify/oa-p1-postmerge-20261206`） | **须先于任何代码合入触发的新部署完成其 seg2–4**（其 verdict 锚 = cbf/Dijh9RIt；现 seg1 已完、seg2–4 待填）；若主头先行推进代码面，3751 写者须改判为对新主头复验并重跑 seg1 双侧，不得沿用 cbf 结论冒充新面。终稿 reports-only 合入 | 当前文件面与 S1/S2 零交集，rc=0 |
+| S4 | Q1 代码合入（候选 `mergeprep/oa-gapq1-20261206`，§其 mergeprep seg2 双侧对账须先落终稿） | 候选已在 cbf 基上重放（预测树 `db2f4de5…`）；合入前对当时 main 重跑 merge-tree + 等价性（树差仅其 mergeprep 报告） | 当前口径 rc=0；唯一交叠 wave3 与 main P1 面 hunk 不交（其 seg1 已证） |
+| S5 | Q6 代码合入（`feat/oa-gap-q6`，须先有其 DONE 终判+合入准备） | 先 rebase 到含 Q1 的新 main；重跑 wave3 名单与 `session/manager.ts`×Q5 在飞面 | 旧基两两 rc=0 不预支；以 rebase 后 merge-tree 为准 |
+| S6 | Q5 代码合入（`feat/oa-gap-q5`，须先 DONE+定向 runner 定名） | rebase 到当时 main；T1 字段并集、T4 行核、settings 面与 vault-keyfix 既有字段共存核 | 已知冲突仅 T1 两处单 hunk（对 Q1/Q4 各一） |
+| S7 | Q4 代码合入（`feat/oa-gap-q4`，须先有合入准备） | **最后合**（turn 最重）；T1 三方并集、**T2 单一复合 prepareNextTurn 必写**、T7 wave3 逐组并集；overflow-retry 用刷新后 tools | 已知：main×Q4 wave3 2 组、Q1×Q4 turn 1 组+wave3 6 组（markers 实测），逐组登记处置，禁静默 ours/theirs |
+| — | Q2/Q3 等其余差距队列 | 不在本序内逐一裁定；登记 Q1 mergeprep §1.4 已证 Q3 与 Q1 在 wave3 有真实语义交叠（静态 fileTools vs 动态装配），**Q3 必须在 Q1 之后 rebase**，其合入刀另立任务书引用本节 T 表 | — |
+
+每步通用门（缺一停）：动手前 ls-remote.main 与预测基一致（不一致先对候选 merge-tree 复核并更新预测树）；候选 rebase/重放逐提交登记、冲突逐 hunk 人工处置；双侧回测（下节）全绿才许推 main；推后 ls-remote 回读 main 头 + 生产 bundle 对位（新旧名/sha/标记组归属到该主头）；回滚点冻结 = 合入前 main 头 + 候选 tip + merge-tree 结果树，代码合入回滚用 `git revert -m 1 <merge>` 后重新部署对位，reports-only 回滚同法。
+
+### 双侧回测口径（每代码步必跑；S1/S2/S3 reports-only 步从简但不得免定向）
+
+- 同跑器 `tests/run_oa_wave3_full_suite.sh`、同 Node v22.23.4、隔离 OUT（两侧独立构建目录）；`package.json`/`package-lock.json` blob 三侧不一致则禁止共用 node_modules，逐侧 `npm ci --ignore-scripts`。
+- 对账对象：基线侧 = 合入前 main（S4 起逐级滚动基线），候选侧 = 合入树（演练工作树，先合后测序：merge-tree/本地合入→双侧→推 main）。
+- 三判据（逐名解析 TAP）：**失败集对称差=0**、**skip 集对称差=0**、only_base=∅；only_cand 须逐名归属为该刀新增测试且计数吻合，无未登记新增。现行锚：cbf8b43 = 645/644/0/1（3751 seg1 实测，基线轮日志完整性注记从其报告）；S1–S3 后计数应不变（零新测试）。
+- 两侧 `npm run typecheck:app` 均 rc=0。
+- 定向面清单（vault+OBS-1 本序必跑，合入树上）：`run_oa_vault_providerkey_write.sh`（K1–K9，9）、`run_oa_vault_write_contract.sh`（15）、`run_oa_secret_vault_wiring.sh`（10）、`run_oa_secret_vault_14c2.sh`、`run_oa_vault_init.sh`、`run_oa_obs1_stopretry_20261205.sh`（1，含 SR Stop/Retry）；S1 另加 `sha256sum -c` 14/14 与 `git diff main...HEAD --stat -- src tests worker public` 为空的机械自证。逐代码步追加本刀 runner：Q1 `run_oa_gap_q1_generation_tools.sh`(9)+i1 wiring；Q4 `run_oa_gap_q4_20261206.sh`(10，含 SR 回归)+queues/replay/masking/compaction/composer 相关集；Q5 以其 DONE 报告定名 runner（现无，不得冒领）；Q6 `run_oa_gap_q6_session_actions.sh`(25)。
+
+### 合入后第6步清单（每代码步部署后执行；reports-only 步执行 B 面+C 面快照）
+
+**A. 前端 agent-browser 真任务**（先 `skills get core` 再 `skills get dogfood`，新 session/profile，headless；哨兵值仅临时 600 文件、截图必须 password 掩码面）：vault 创建→`已解锁·空闲 15 分钟自动锁定`→立即锁定→错口令保持 locked（`口令错误`）→正确解锁→锁定态发送 `VAULT_LOCKED` 且无新增 proxy 条目；纯 UI 填哨兵 provider key→IDB `one-agent-idb/kv` entry hex 解码核 `OA_PROVIDER_API_KEY`+`OA_VAULT_VERIFIER` 且 `localStorage` 哨兵检 false；发送轮 streaming 内同回反复点 Stop（空转窗注记 closeout R3）落`已停止生成`；401 终态核 `UNKNOWN_KEY=false` 后点 Retry→新 request id 再 401；收尾 console/errors 0 字节、network 无 ERR（4xx 仅哨兵 proxy 401 且 request id 对位，R1 分栏表述）、PLAN 已删词条（含 `技能`/`search-overlay` DOM）全 false、清 IDB/localStorage 后 reload `首次设置` 重现；截图逐张登记 sha256。
+**B. 后端 API 面**：`GET /` 200 入口名/sha 与合入树本地构建预期对位（禁本地打包的合入刀改为：以部署构建产物 sha 回读 + 标记组计数归属，不在本机全量构建）；`POST /api/proxy`（哨兵 Bearer，形态依 closeout seg2b）预期 401 `Invalid token (new_api_error)` 而非 400/404/502；`POST /api/logs/ingest` 标注 probe 预期 200 `written>=1` 或以本轮浏览器 ingest 全 200 替代；`GET /container`、`/lab` 200 + theme boot + `--oa-` 计数复核；旧 bundle 名预期 404（名变更时）。工具面无 API Testing MCP 时以 curl 等价请求并在报告明示实际工具（closeout seg2b 口径）。
+**C. 切换窗归属**：测窗内入口名一旦切换，记录起止双值并按标记组（vault 组/P1 组/Q1 `assembleGenerationTools`/Q4 `prepareNextTurn`·`overflow-recovery`）逐组计数归属到具体主头，禁混判单一份结论。
+**D. NOT-TESTED 保留**：真实密钥生成成功、真实长流中途 Stop 部分文本仅真实凭据 lane 验（判据：非 401 完成文本/流中部分文本），任何一步不得以哨兵面替代宣称。
+
+### 串行序与 turn.ts 协调处置（汇总 seg1 T1–T7 到执行序）
+
+唯一 main 写者、逐刀「rebase→merge-tree→本地合入演练→双侧+定向→推 main→ls-remote 回读→部署对位→第6步」闭环后才开下一刀；T1 字段并集在 S4（Q1 落 `getTools?`）→S6（Q5 并 `thinkingLevel?` 两字段）→S7（Q4 并 `queues?/compaction?/onCompaction?`）逐级长大，每级回读 `GenerationTurnInput` 尾段全集；T2 复合只在 S7 写就复合合并代码并以「工具签名变+compaction 命中同回合」新定向用例钉住后方许合入（无此用例 Q4 不合）；Q6（S5）全程不碰 turn.ts，其与 turn 的唯一连带是 wave3 转录投影面，须在 S5 的 wave3 处置中与 Q1 装配面并集。任一在飞分支头在等待期漂移（seg1 已见 Q5/P1 lane 内推进），其合入刀以新头重跑本节全门，不得沿用本报告 03:11Z 快照的 rc 结论。
+
+
 ## 待填章节（续）
-3-5 见后段。
+4-5 见后段。
