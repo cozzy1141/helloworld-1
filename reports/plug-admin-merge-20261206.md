@@ -1,6 +1,6 @@
 # plug-admin-ui 合入刀（merge/plug-admin-20261206，串行 main 写者，只合入不部署）
 
-状态：**RUNNING**（Gate0 PASS；骨架检查点先推，§1 回读/§2 replay/§3 双侧全量/§4 FF 推 main 待执行）
+状态：**RUNNING**（Gate0 PASS；骨架检查点 b92c600 已推回读；§1 三头/漂移/六面交叉与 §2 merge-tree+replay 完成并分块回读；§3 双侧全量对账执行中，§4 FF 推 main 待裁决）
 
 - 任务：colab-lab plug-admin-ui 合入（串行 main 写者，本仓唯一写者；只合入不部署）。
 - 显式远端（未从租约文件推断）：`https://github.com/stickland1101/colab-lab.git`
@@ -43,13 +43,124 @@
 
 ## 1. 三头回读、main 漂移与文件面交叉（待执行）
 
-（骨架占位：回读现 main 与 prep/feat 头、祖先拓扑、保活 3821 与 foldback
-第 6 步复验两条并行分支-only lane 的头与文件面交叉逐项登记。）
+回读表（ls-remote + 定向 fetch 实测，与 prep §1/§1.1 预期逐项核对）：
+
+| ref | 头（全长） | 对 prep 预期的漂移 |
+| --- | --- | --- |
+| `refs/heads/main` | `11ea578d2f64b4b2aa631f9b6ca573024006eb4c` | prep §1.1 终头同值，**漂移 0**（foldback 刀 3787 已落地） |
+| `refs/heads/feat/plug-admin-ui-20261206` | `b4bd266ecd881f068df4d80a4ae839787c448cc0` | 一致 |
+| `refs/heads/prep/plug-admin-mergeprep-20261206` | `dd3ae6e3e72b0319590a4dc25e65a4e56b1b2bcf` | 一致（prep 终稿头） |
+| `refs/heads/verify/plug-admin-ui-step6-relay-20261206` | `951e51f116b43325aea928009d8ebcfb32e795f8` | 一致 |
+| `refs/heads/verify/plug-versiondiff-rerun-20261206` | `905f8e8ae50a25b2ecc3cffc228c1ab011c8ee02` | 一致（3738 报告头） |
+| `refs/heads/merge/colab-proxy-foldback-20261206` | `11ea578d2f64b4b2aa631f9b6ca573024006eb4c` | 与现 main 同值 |
+
+祖先拓扑（`merge-base`/`rev-list --left-right --count`/`--is-ancestor` 实测）：
+
+- `merge-base(main, feat)=5f5372eb287f4116f7eb0561044ca5aa2b9c23a3`，计数
+  `18 / 13`（main 侧 = provider prep 12 + 3761 merge 报告 1 + foldback 4 +
+  foldback merge 报告 1；feat 侧 13 提交清单见 §2）。`main` 不是 feat 祖先
+  （rc=1），`5f5372e` 是 feat 祖先（rc=0），与 prep §1.1 复证一致。
+- main 漂移：`521a165..11ea578` 共 5 提交（foldback 4 + merge 报告 1），
+  `521a165` 仍是新 main 祖先（rc=0）；prep 终稿（04:23Z）之后 main **再漂移 0**，
+  故 prep §3.1 门 1（起手 main = `11ea578`）满足、门 2（三头逐字）满足。
+- 保活 3763 面 `fix/colab-keepalive-monitor-20261206` @`dca82ed…`：
+  `merge-base(main,·)=5f5372e`，计数 `18 / 5`，`--is-ancestor · main` rc=1，
+  **未入 main**。nonce 3767 面 `fix/kaggle-nonce-dataset-ready-20261206`
+  @`7936b0a…`：`merge-base=5f5372e`，计数 `18 / 4`，rc=1，**未入 main**。
+  prep §3.1 门 3（保活/nonce 先行门）判定：两分支均未入 main，直接走 §3.2/§2。
+- relay 面 `merge-base=5f5372e`，计数 `18 / 5`，只增报告/.mcp.json/collection
+  7 文件零代码（与 prep §1 表同），非合入对象、不整分支 cherry-pick。
+
+文件面交叉（相对共同基线 `5f5372e` 的 `diff --name-only` 实测）：
+
+| 面 | 文件数 | 与 feat(16) 交集 | 处置 |
+| --- | --- | --- | --- |
+| feat（被验） | 16：harness 8（admin_app/admin_pools/admin_ui.html/executor_lease/kaggle_lease/logging_setup/modelscope_lease/provider_status）+ reports 2 + 截图 4 + tests 2；+2201/−76 | — | replay 对象（§2） |
+| 现 main（provider+foldback） | 17：provider 6（executor_lease M + prized_provider/provider_bootstrap/provider_lifecycle/providers/ssh_provider A）+ foldback 2（colab-proxy-keepalive.sh/test_keepalive_scripts.py）+ 报告 6 + provider 测试 3；+5179/−23 | **仅 `harness/executor_lease.py`** | provider hunk @@650 pi 委托与 feat @@53 import、@@1043 发布块远距，§2 replay Auto-merging 干净、双 hunk 共存实测（行号 §2） |
+| 保活修复面（fix @dca82ed） | 3：executor_lease.py + test_executor_lease.py + 报告 1；+473/−36 | **仅 `harness/executor_lease.py`** | hunk 与 feat 不重叠（prep §1 登记 @@261/602/819/2376/2384/2507 对 feat @@50/@@1026）；本刀在现 main 上 `merge-tree(main,·)` rc=0（树 `3f6ec338…`，§2）。其合并树运行时未测且不在候选树内；本刀为串行 main 写者期间该 lane 不写 main（任务约束） |
+| nonce 修复面（fix @7936b0a） | 5：kaggle_lease.py + kaggle/bootstrap.py + tests 2 + 报告 1；+559/−1 | **仅 `harness/kaggle_lease.py`** | prep §1 hunk 登记不重叠；本刀 `merge-tree(main,·)` rc=0（树 `b6f8537f…`，§2）；未入 main、不在候选树内 |
+| relay 复验 @951e51f | 7（.mcp.json + 报告 2 + collection 资产 4） | **0** | 不入候选树（防静默带入 .mcp.json/collection）；合入后第 6 步独立 lane 另行处置 |
+| versiondiff 复跑 @905f8e8 | 1 报告 | 0 | 只引用 3738 裁决，报告不入候选树 |
+
+并行分支-only lane 交叉（本刀起手 ls-remote + 定向 fetch 实测，两 lane 均不写 main）：
+
+- **3821 保活维护面修复 lane**：远端无带 3821 编号的新头；可见保活维护面分支为
+  `fix/colab-keepalive-monitor-20261206` @`dca82ed2971d3dfdac90ede80d812ef0fc1b2d94`
+  （上表行，executor_lease 面）与 `merge/keepalive-mergeprep-20261206`
+  @`9cc9d13cbd2824dd85892aba1fc16002e5906ef3`（基线 `e9ddb034…`，计数 `53 / 17`，
+  文件含 admin_app.py/colab_templates.py/executor_lease.py/test_executor_lease.py
+  与 blocking bootstrap 证据面，与 feat 交集 admin_app.py+executor_lease.py，
+  但基线远落后于现 main 且未入 main）。另 `exp/colab-keepalive-ab-20261206`
+  @`d3cdb6c…` 为 A/B 实验面（报告-only 3 提交，基线 5f5372e）。登记：本刀期间
+  三头均由其 lane 独占、本刀不写不合；若其一先行落地 main（与串行写者约束相悖
+  时以 ls-remote 为准），§2/§3 读数作废须在新基线重做——起手实测均未入 main。
+- **foldback 第 6 步复验 lane**：`verify/colab-proxy-foldback-postmerge-20261206`
+  @`615d1fcb6fc49ebe77607b1b2bcf`，merge-base = 现 main `11ea578` 本身
+  （计数 `0 / 3`），相对 main 只增
+  `reports/colab-proxy-foldback-postmerge-step6-20261206.md` 1 文件，与 feat 16
+  文件交集 **0**；`verify/colab-proxy-foldback-20261206` @`821cddf…` 为其前序
+  skeleton 面。登记：分支-only 复验面，对候选树零交叉，不入候选。
+
+语义交叉与 prep §1 一致并复核：冻结契约 `publish_dash_state`（provider）与
+admin `provider_status` 同口径、候选树同置两者由 §3 定向双侧封口；
+`provider_status.py` 纯标准库、顶层 import 不引入环；UI grep 门禁候选树
+`grep -iwE 'kaggle|modelscope|survival|prized|acme' harness/admin_ui.html`
+rc=1 零命中（§2 复测）。
 
 ## 2. merge-tree 预演与 replay（待执行）
 
-（骨架占位：按 prep 任务书 §3.2 执行 merge-tree 预演、13 提交 cherry-pick replay、
-树等价性核对；relay 与 versiondiff 报告不入候选树。）
+### 2.1 merge-tree 预演（现 main `11ea578`，只读）
+
+| 预演组合 | rc | 输出树 |
+| --- | --- | --- |
+| `main × feat(b4bd266)` | 0 | `62a16c3a810ea2079cff44ee6dec7f34ae8cf76e`（与 prep §3.2 预期锚逐字一致，无冲突路径） |
+| `main × keepalive-fix(dca82ed)` | 0 | `3f6ec338690172f39a31560dd26c694b32a75d1a`（信息登记，非候选） |
+| `main × nonce(7936b0a)` | 0 | `b6f8537f3e27ae604d0e5383a74d46060e4b4bff`（信息登记，非候选） |
+
+### 2.2 replay（合入分支 = main + 骨架 b92c600 + feat 13 提交按序 cherry-pick）
+
+**13/13 rc=0，冲突 0**；唯一 Auto-merging 为 `28f9e6d` 的
+`harness/executor_lease.py`（provider hunk 与 feat hunk 远距，无手工解冲、无 skip）：
+
+| feat 原提交 | replay 后 |
+| --- | --- |
+| `1dcee68` skeleton | `5c4da31` |
+| `28f9e6d` feat | `3e6e288`（Auto-merging executor_lease.py） |
+| `20607fd` docs final | `3393891` |
+| `87dcdd5` skeleton(f1fix) | `b563b8e` |
+| `e7be2a4` docs seg1 | `745131a` |
+| `7a9bd1d` fix(f1fix A) | `ec5ba71` |
+| `7525013` seg3 S1 | `35b5be1` |
+| `5a43366` seg3 S2 | `57b081b` |
+| `08df70b` seg3 S3 | `ef31df6` |
+| `9789c6a` seg3 S4 | `b064e1c` |
+| `c0d0af7` seg3 S5 | `bc1db8d` |
+| `764cc1b` seg4/seg5 | `f8676f7` |
+| `b4bd266` docs final PARTIAL | `5e9c7a8` |
+
+replay 检查点 `5e9c7a8a10922df87437ddb2acaa24e8635df59a`（树
+`e2e7742e360d9eb59760eefaabf6c721c8107a0c`）已推 `merge/plug-admin-20261206`
+并 ls-remote 回读（main 仍 `11ea578`）。等价性核对（全过）：
+
+- `git diff main..HEAD` 恰 **17 文件，+2268/−76**（feat 的 16 文件
+  +2201/−76 + 本合入报告骨架 67 行）；relay 的 `.mcp.json`/collection、
+  versiondiff 报告**不在**候选树内。
+- admin 面 9 文件（admin_app/admin_pools/admin_ui.html/provider_status/
+  kaggle_lease/modelscope_lease/logging_setup + test_plug_admin_ui/
+  test_admin_app）与 feat 头 diff **为空**；新 main 面（provider 六文件 +
+  foldback 两文件 + 其测试 4 文件）与 main diff **为空**。
+- `merge-tree(main, HEAD)` rc=0 输出树 = HEAD 树 `e2e7742…`（HEAD 为 main 后代）。
+- `executor_lease.py` 双 hunk 共存实测：53 行 `import provider_status as
+  pstatus`、650 行 `_pi_version_from_package`（provider 懒委托）、
+  1043 行 `pstatus.publish_status("colab",…)` 发布块。
+- UI grep 门禁 rc=1 零命中（同 §1）。
+- version_diff 三文件 blob 在候选/main/feat/relay/prep 五树逐字同一：
+  `tests/test_snt2_hazard_estimator.py=6efb7e22295d62d6cfa6682124673ec951205b77`、
+  `harness/snt2_hazard_estimator.py=dac7f4336917aa072e7d2388a00f3e0a957e940a`、
+  `harness/snt2_hazard_synth.py=ebdc17e41610f6ec1730a8d5afb56047059c20b8`
+  （候选 HEAD 复测同值，§3 version_diff 口径据此登记）。
+- 骨架回读：`merge/plug-admin-20261206=b92c6002b882b02356424adf98f8b031dafb1e21`
+  先推后动手（Gate0 段），main 未动。
 
 ## 3. 双侧全量对账（待执行）
 
