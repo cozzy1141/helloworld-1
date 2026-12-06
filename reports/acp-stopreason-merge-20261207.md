@@ -24,7 +24,15 @@
 
 ## S2 合入与三 pin 核对
 
-（待填）
+- 合入方式：git merge --no-ff origin/fix/acp-stopreason-valid-20261206
+- 合入提交：644e4188566789690799742d16e1a6704fcc7345
+- 双亲：71758834a17b487c2c5303c0cc51458af54ecc58（merge 分支检查点）+ b7aca3b3d362e198a5748708b784da3a54748c2b（候选）
+- 无冲突（merge-base == main 头）。
+- 三 pin 核对：
+  - internal/artifact/agents.json：sha256=1477fc8511ebbb9c8f2277b2ba2d49f8b7b0d370392edf99383676e5e4c3f549，required=true ✓
+  - bridge-artifacts pi-acp-pkg.cjs 重算 sha256=1477fc85…f549 ✓；pi-acp-pkg.cjs.sha256 文件内容一致 ✓；artifacts main @ e6a9113（repin 1477fc85）✓
+  - colab-lab 只读核对：harness/artifacts-colab.json 与 harness/modelscope_lease.py 均为 1477fc85…（未改动 colab-lab）✓
+- 结论：三 pin 一致，S2 PASS。
 
 ## S3 双侧对账
 
