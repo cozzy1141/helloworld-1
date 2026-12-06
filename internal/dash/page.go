@@ -1947,7 +1947,8 @@ body.modal-open .content{overflow:hidden}
   function emptyQueue(){return ''}
 
   function metricValue(v, suffix){return v===null||v===undefined||!isFinite(Number(v))?'暂无数据':(Number(v).toFixed(Number(v)%1?1:0)+(suffix||''))}
-  function survivalValue(v,n){return v===null||v===undefined?'样本不足（'+(Number(n)||0)+'）':metricValue(v)}
+  function percentValue(v){return v===null||v===undefined||!isFinite(Number(v))?'暂无数据':metricValue(Number(v)*100,'%')}
+  function survivalValue(v,n,suffix){return v===null||v===undefined?'样本不足（'+(Number(n)||0)+'）':metricValue(v,suffix)}
   function leaseTime(ts){return ts?new Date(Number(ts)*1000).toLocaleString('zh-CN',{hour12:false}):'暂无数据'}
   function leaseValidity(l){
     if(l.degraded)return '降级，不接新会话';
@@ -1959,6 +1960,22 @@ body.modal-open .content{overflow:hidden}
     if(s==='lost'||s==='failed')return '已失联';
     return '暂无数据';
   }
+  function leaseTier(l){
+    var s=String(l.status||'').trim().toLowerCase(), exp=Number(l.expires_at)||0, now=Math.floor(Date.now()/1000);
+    if(s==='lost'||s==='expired')return 3;
+    if(exp>0&&exp<=now)return 3;
+    if(s==='active'||s==='starting')return l.draining?1:0;
+    if(l.draining)return 1;
+    return 2;
+  }
+  function leaseCompare(a,b){
+    var ta=leaseTier(a),tb=leaseTier(b); if(ta!==tb)return ta-tb;
+    var ea=Number(a.expires_at)||0, eb=Number(b.expires_at)||0; if(ea!==eb)return eb-ea;
+    var sa=String(a.source||''),sb=String(b.source||''); if(sa!==sb)return sa<sb?-1:1;
+    var ba=String(a.backend||''),bb=String(b.backend||''); if(ba!==bb)return ba<bb?-1:1;
+    var aa=String(a.account||''),ab=String(b.account||''); if(aa!==ab)return aa<ab?-1:1;
+    return 0;
+  }
   function renderThreePool(tp){
     if(!tp)return;
     var g=tp.gate||{}, gateText, floorText;
@@ -1968,8 +1985,8 @@ body.modal-open .content{overflow:hidden}
     threePoolGate.innerHTML='<span class="dot '+(g.state==='open'?'ok':'warn')+'"></span><div><strong>'+gateText+'</strong><p>'+esc(g.text||'启用门状态未知')+(g.basis?' · 依据：'+esc(g.basis):'')+' · '+floorText+'</p></div>';
     threePoolSources.innerHTML=(tp.sources||[]).map(function(s){var state=s.state==='observed'?'已观测':(s.state==='invalid'?'数据损坏':(s.state==='empty'?'未配置':'暂无数据'));return '<article class="three-pool-source"><h3>'+esc(s.name||s.key)+'</h3><div class="source-state">'+esc(state)+'</div><div class="source-count">'+(s.state==='observed'?esc(s.serviceable)+' 可服务':'—')+'</div><div class="source-meta">租约 '+esc(s.total||0)+' · 活跃/启动 '+esc(s.active_starting||0)+' · 排空 '+esc(s.draining||0)+(s.error?' · '+esc(s.error):'')+'</div></article>'}).join('');
     var by={};(tp.metrics||[]).forEach(function(m){by[m.source]=m});
-    threePoolMetrics.innerHTML=(tp.sources||[]).map(function(s){var m=by[s.key]||{};return '<article class="three-pool-metric"><span>'+esc(s.name||s.key)+' · 24h</span><strong>'+esc(metricValue(m.effective_minutes,' 分'))+'</strong><small>有效运行 · 完成率 '+esc(metricValue(m.completion_rate,'%'))+' · 启动 p95 '+esc(metricValue(m.effective_start_p95,'s'))+'</small><small>中断损失 '+esc(metricValue(m.interruption_loss,' 分'))+' · RUL '+esc(metricValue(m.median_rul_s,'s'))+'</small></article>'}).join('');
-    leaseRows=(tp.leases||[]);
+    threePoolMetrics.innerHTML=(tp.sources||[]).map(function(s){var m=by[s.key]||{};var head='<span>'+esc(s.name||s.key)+' · 24h</span>';if(s.state==='observed'&&!(Number(m.samples)>0))return '<article class="three-pool-metric">'+head+'<strong>'+esc(m.state||'近24h无会话')+'</strong><small>近24h无会话 · 暂无运行指标</small></article>';return '<article class="three-pool-metric">'+head+'<strong>'+esc(metricValue(m.effective_minutes,' 分'))+'</strong><small>有效运行 · 完成率 '+esc(percentValue(m.completion_rate))+' · 启动 p95 '+esc(metricValue(m.effective_start_p95_s,'s'))+'</small><small>中断损失 '+esc(metricValue(m.interruption_loss_min,' 分'))+' · RUL '+esc(metricValue(m.median_rul_s,'s'))+'</small></article>'}).join('');
+    leaseRows=(tp.leases||[]).slice().sort(leaseCompare);
     renderLeases();
     threePoolFloor.innerHTML=renderFloorSeg(tp.gate||{},tp.sentinel||{},tp.kaggle_budget||{});
   }
@@ -1993,8 +2010,8 @@ body.modal-open .content{overflow:hidden}
       '<td data-label="有效状态">'+esc(leaseValidity(l))+'</td>'+
       '<td data-label="角色">'+esc(l.role||'—')+'</td>'+
       '<td data-label="到期时间">'+esc(leaseTime(l.expires_at))+'</td>'+
-      '<td data-label="S(H) 30m / 2h">'+esc(metricValue(l.s_h_30m))+' / '+esc(metricValue(l.s_h_2h))+'</td>'+
-      '<td data-label="RUL">'+esc(metricValue(l.rul_s,'s'))+'</td>'+
+      '<td data-label="S(H) 30m / 2h">'+esc(survivalValue(l.s_h_30m,l.s_h_30m_samples))+' / '+esc(survivalValue(l.s_h_2h,l.s_h_2h_samples))+'</td>'+
+      '<td data-label="RUL">'+esc(survivalValue(l.rul_s,l.rul_samples,'s'))+'</td>'+
       '<td data-label="busy">'+esc(l.busy===undefined?'暂无数据':(l.busy?'是':'否'))+'</td>'+
       '<td data-label="draining / degraded">'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td>'+
       '<td data-label="数据时间">'+esc(leaseTime(l.updated))+'</td></tr>';

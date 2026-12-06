@@ -536,6 +536,34 @@ func (r *acpRunner) sessionEvent(kind, detail string, fail bool) {
 	r.sesslog.Emit(kind, r.currentBackend(nil, -1), detail, 0, fail)
 }
 
+// emitEndOnce 写 KindEnd 恰好一次（同一 acp-remote 调用内）。dash 会话
+// 完成率按 END 的 code/fail 计数，缺失或重复都会扭曲口径：正常退出在
+// handleSessionResult 的 Exited 分支写、传输死亡写 code=1、coldstart/
+// queue 既有失败路径改走这里；换端（stepNext）与迁移续跑（stepMigrate）
+// 不写 END——会话在别处继续，最终终局才由后续路径或 runAcp 的兜底
+// defer 补写。backend 为空时用当前后端名。
+//
+// 与 bridge shim 的 END 不重复：shim 用自己的 sesslog 会话 ID 写 END
+// （cmd/bridge/shim.go finishRemoteSession），acp-remote 用本进程的
+// sesslog ID 写 END，两条 ID 各计一次、互不叠加在同一会话行上。
+func (r *acpRunner) emitEndOnce(code int, backend, reason string, fail bool) {
+	r.endMu.Lock()
+	defer r.endMu.Unlock()
+	if r.endEmitted || r.sesslog == nil {
+		return
+	}
+	r.endEmitted = true
+	if backend == "" {
+		backend = r.currentBackend(nil, -1)
+	}
+	r.sesslog.Emit(sessionlog.KindEnd, backend, reason, code, fail)
+}
+
+// emitEnd 是 emitEndOnce 的简写（后端取当前后端）。
+func (r *acpRunner) emitEnd(code int, reason string, fail bool) {
+	r.emitEndOnce(code, "", reason, fail)
+}
+
 // currentSyncer 返回当前同步器（迁移时用它推会话文件）。
 func (r *acpRunner) currentSyncer() *sessionSyncer {
 	r.syncMu.Lock()

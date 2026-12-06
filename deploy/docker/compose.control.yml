@@ -36,8 +36,9 @@
 #   所以 dash 的 codeg.service cgroup 水位在容器里可能不如宿主准，这是已知取舍）。
 # - 反向隧道 tunnel（autossh -R 到执行端）已于 2026-12-02 删除：其目标执行端已下线，
 #   保留只会反复重连失败。如未来恢复执行端，需重新评估是否需要 SSH 反向隧道。
-# - path-mirror 是唯一还留着轮询的 service：每 60s 跑一次，幂等、已镜像时立即返回；
-#   不需要绝对路径镜像就 `docker compose stop path-mirror`。
+# - 写死的 path-mirror（每 60s 跑一次、目标写死 8.219.203.228）已退役，改为配置驱动
+#   的 executor-link service：目标清单/转发/路径镜像全走配置文件，无目标时服务空转且
+#   健康，单目标失败按目标隔离。接入新执行端只需编辑 executor-link 配置，无需改镜像。
 
 name: bridge-control
 
@@ -328,18 +329,22 @@ services:
       retries: 3
       start_period: 10s
 
-  # 执行端绝对路径镜像：每 60s 跑一次，幂等、已镜像时立即返回；
-  # serve 重启后 namespace 重建，下一次循环自动补好。不需要就 stop 掉它。
-  path-mirror:
+  # 通用执行端链路（配置驱动）：目标清单/转发/路径镜像全走配置文件，
+  # 退役写死的 path-mirror。无目标时空转且健康；单目标失败按目标隔离。
+  # 配置：宿主 /home/collin/.config/bridge/executor-link.yaml（不存在则 entrypoint
+  # 建一份空配置=无目标=空转）。接入新执行端只需编辑该文件，无需改镜像。
+  executor-link:
     <<: *control-image
-    container_name: bridge-path-mirror
+    container_name: bridge-executor-link
     volumes:
-      # .ssh 整体只读；仅 known_hosts 单文件可写（path-mirror 的 ensure_known_hosts
-      # 及 ssh accept-new 均以 O_APPEND 原地追加，不 rename）。
-      - /home/collin/.ssh:/home/bridge/.ssh:ro
-      - /home/collin/.ssh/known_hosts:/home/bridge/.ssh/known_hosts:rw
-      - /home/collin/bridge/deploy/exec-path-mirror.sh:/home/bridge/deploy/exec-path-mirror.sh:ro
+      - /home/collin/.config/bridge:/home/bridge/.config/bridge
     tmpfs:
       - /tmp
     pids_limit: 64
-    entrypoint: ["/usr/local/bin/entrypoint-path-mirror.sh"]
+    entrypoint: ["/usr/local/bin/entrypoint-executor-link.sh"]
+    healthcheck:
+      test: ["CMD", "/bin/sh", "-c", "pgrep -f 'executor-link run' >/dev/null"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
