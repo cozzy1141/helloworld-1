@@ -7,7 +7,12 @@ Commits: seg0 `2a7bbb8` Gate0 skeleton → seg1 `0daeef5` implementation →
 seg2 `4672d67` tests → seg2-evidence `f7eb586` → seg3-evidence `8cce718` →
 seg-final this report commit.
 Each segment was pushed and `ls-remote` read back before the next began;
-`main` stayed `17d62c0` throughout (final readback below / in commit history).
+this lane pushed only `fix/oa-dark-residual-20261206` (never `main`).
+`main` was still `17d62c0` at every segment readback up to the seg3
+checkpoint (`8cce718`); at the seg-final readback it had advanced
+**externally** to `94be2cf` (another lane's merge — not this lane, which
+never pushed `main`). This branch remains based on `17d62c0` for the
+serial merge lane to replay/rebase.
 
 ## Gate0
 
