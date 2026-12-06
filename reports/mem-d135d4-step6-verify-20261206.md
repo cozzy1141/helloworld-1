@@ -53,3 +53,15 @@ Gate0 结论: PASS
   - 档C 缺配置报错：`HOME=<emptyC>`、collin/root 两处均无配置 → rc=1，报错路径=`$HOME/.config/bridge/backends.json`（`加载配置 /tmp/memstep6-evidence/emptyC/.config/bridge/backends.json 失败: ... no such file or directory`），不再是 `/root` 固定路径。
   - 档D `BRIDGE_CONFIG` 最高优（二进制）：`HOME=<emptyC>` 且 `BRIDGE_CONFIG=<fakeA 配置>` → rc=0，`would be: local / local`，不写租约。
 块3 结论: PASS
+
+## 块4 双侧对账：候选 vs 基线 main 同步重跑全量（51 包）
+- 口径：候选侧 = 本 verify 分支 HEAD（代码与 `2adf6cc…` 一致，仅本报告 .md 增量）；基线侧 = main `7b4adb2c96f30f56a307c8b1153a6b79f3e8e33b`（同仓 detached 定向 checkout 同步重跑，工具链/环境同块1：go1.27.4，`GOTOOLCHAIN=local CGO_ENABLED=0`，`-count=1 ./...`）。
+- 包名单对账：双侧 `go list ./...` 各 51 包且逐名一致（`diff` rc=0），其中 47 个有测试包 + 4 个 `[no test files]`（`test/a2a/{cmd/golden,harness,stub,stubserver}`）。
+- 正式首轮作废说明（如实登记，不入对账）：首次候选全量在稀疏 cone 未含 `deploy/` 时跑出 `cmd/a2a-server`/`cmd/bridge` 13 项读 `deploy/docker/*` 文件失败，定位为取仓稀疏面不全而非代码行为；扩稀疏含 `deploy/docs/.github/.claude/.pi` 后双侧正式重跑，以下为正式结果。
+| 侧 | HEAD | rc | ok 包 | FAIL 包 | FAIL 用例 |
+|----|------|----|-------|---------|-----------|
+| 候选 | verify `8729eb4…`（代码=`2adf6cc…`） | 0 | 47 | 无 | 无 |
+| 基线 main | `7b4adb2…` | 0 | 47 | 无 | 无 |
+- 失败集逐名对称差：包级 cand=∅、main=∅，对称差=∅；用例级 `--- FAIL` cand=∅、main=∅，对称差=∅。两轮正式跑均在宿主高负载下完成（loadavg ~17–19），无 flake 触发，故本块无需隔离/重复定性，不以 flake 口径冒充通过。
+- 触碰包在全量中：候选 `internal/sched 7.620s ok`、`cmd/bridge` ok、`internal/preflight 12.879s…`（首轮稀疏跑值；正式跑以日志为准，双侧全 ok）。
+块4 结论: PASS（正式双侧全量 rc 均为 0，失败集对称差=0）
