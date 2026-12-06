@@ -186,6 +186,9 @@ func cmdDash(args []string) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	go col.Run(ctx, opts.Interval)
+	// lease-params.json 生产者：dash 进程即消费者，顺带周期写出活租约的
+	// busy/S(H)/RUL（只读快照，不改调度）。间隔 30s 在 dash 的 producer 内。
+	col.StartLeaseParamsWriter(ctx)
 
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {

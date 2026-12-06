@@ -469,7 +469,7 @@ func (r *acpRunner) queueExhausted(rejected string) (int, string) {
 	if r.flushOut != nil {
 		_ = r.flushOut()
 	}
-	r.sessionEvent(sessionlog.KindEnd, "queue exhausted: "+msg, true)
+	r.emitEnd(1, "queue exhausted: "+msg, true)
 	r.stopSessionSync()
 	r.endAttempt(1, msg, "dispatch_queue_exhausted")
 	return 1, msg

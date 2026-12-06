@@ -355,7 +355,7 @@ func (c *coldStart) teardown() {
 	if sid := c.r.currentSID(); sid != "" {
 		c.r.writeUpstream(sessionErrorNotice(sid, msg))
 	}
-	c.r.sessionEvent(sessionlog.KindEnd, "coldstart expired: "+msg, true)
+	c.r.emitEnd(1, "coldstart expired: "+msg, true)
 	if c.r.flushOut != nil {
 		_ = c.r.flushOut()
 	}
