@@ -16,29 +16,29 @@ jobs:
           go-version-file: go.mod
       - name: candidate go test ./...
         run: |
-          go test ./... -count=1 2>&1 | tee cand.log; echo "cand_rc=${PIPESTATUS[0]}"
-          grep -E '^--- FAIL:' cand.log | sed -E 's/^--- FAIL: ([^ ]+).*/\1/' | sort -u > cand-fails.txt || true
-          grep -E '^FAIL[[:space:]]' cand.log | awk '{print $2}' | sort -u > cand-failpkgs.txt || true
-          echo "=== CANDIDATE FAIL TESTS ==="; cat cand-fails.txt; echo "=== CANDIDATE FAIL PKGS ==="; cat cand-failpkgs.txt
+          go test ./... -count=1 2>&1 | tee ${RUNNER_TEMP}/cand.log; echo "cand_rc=${PIPESTATUS[0]}"
+          grep -E '^--- FAIL:' ${RUNNER_TEMP}/cand.log | sed -E 's/^--- FAIL: ([^ ]+).*/\1/' | sort -u > ${RUNNER_TEMP}/cand-fails.txt || true
+          grep -E '^FAIL[[:space:]]' ${RUNNER_TEMP}/cand.log | awk '{print $2}' | sort -u > ${RUNNER_TEMP}/cand-failpkgs.txt || true
+          echo "=== CANDIDATE FAIL TESTS ==="; cat ${RUNNER_TEMP}/cand-fails.txt; echo "=== CANDIDATE FAIL PKGS ==="; cat ${RUNNER_TEMP}/cand-failpkgs.txt
       - uses: actions/checkout@v4
         with:
           ref: 2a109960c59f6e5456ea19dbe7f885e2dfb61d81
           clean: true
       - name: baseline go test ./...
         run: |
-          go test ./... -count=1 2>&1 | tee base.log; echo "base_rc=${PIPESTATUS[0]}"
-          grep -E '^--- FAIL:' cand.log | sed -E 's/^--- FAIL: ([^ ]+).*/\1/' | sort -u > cand-fails.txt || true
+          go test ./... -count=1 2>&1 | tee ${RUNNER_TEMP}/base.log; echo "base_rc=${PIPESTATUS[0]}"
+          grep -E '^--- FAIL:' ${RUNNER_TEMP}/cand.log | sed -E 's/^--- FAIL: ([^ ]+).*/\1/' | sort -u > ${RUNNER_TEMP}/cand-fails.txt || true
           grep -E '^--- FAIL:' base.log | sed -E 's/^--- FAIL: ([^ ]+).*/\1/' | sort -u > base-fails.txt || true
-          echo "=== BASELINE FAIL TESTS ==="; cat base-fails.txt
-          echo "=== SYMMETRIC DIFF (tests) ==="; comm -3 <(sort cand-fails.txt) <(sort base-fails.txt) || true
+          echo "=== BASELINE FAIL TESTS ==="; cat ${RUNNER_TEMP}/base-fails.txt
+          echo "=== SYMMETRIC DIFF (tests) ==="; comm -3 <(sort ${RUNNER_TEMP}/cand-fails.txt) <(sort ${RUNNER_TEMP}/base-fails.txt) || true
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: termdisplay-bilateral-logs
           path: |
-            cand.log
-            base.log
-            cand-fails.txt
-            base-fails.txt
+            ${{ runner.temp }}/cand.log
+            ${{ runner.temp }}/base.log
+            ${{ runner.temp }}/cand-fails.txt
+            ${{ runner.temp }}/base-fails.txt
           retention-days: 7
           if-no-files-found: ignore
