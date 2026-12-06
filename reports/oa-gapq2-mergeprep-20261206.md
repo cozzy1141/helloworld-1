@@ -40,3 +40,56 @@
 | 候选重放失败处置 | `git cherry-pick --abort` / `git rebase --abort` 回 seg0；预备分支废弃时删远端目标分支即可，对 main 零影响 |
 
 （seg0 骨架；seg1 变基预演与冲突清单见下段。）
+
+## seg1 · 变基预演（逐提交重放）+ 冲突清单
+
+### 1.1 重放方法与结果（实测，零冲突）
+
+以最新 `main@cc15983…` 为新基（seg0 提交 `e94a572` 之上），逐提交 cherry-pick Q2 四个有效提交（等价于 `git rebase --onto cc15983 94be2cf` 的线性重放；源链无合并提交，无跳过项）：
+
+| # | 源提交 | 重放后 | rc | 冲突 |
+|---|---|---|---|---|
+| 1 | `a8db925b` seg0 骨架（仅 Q2 报告） | `8e4c363c` | 0 | ∅ |
+| 2 | `483a2253` seg1-3 feat（代码+测试 12 文件，+577/−19） | `29567e79` | 0 | ∅（`src/app/wave3-app.tsx`、`src/index.js` Auto-merging 自动合入，无冲突标记） |
+| 3 | `679eb714` seg4 test fix（2 文件，+50/−2） | `5cd86c4b` | 0 | ∅ |
+| 4 | `0215c670` seg-final 文档（仅 Q2 报告） | `b21f37f2` | 0 | ∅ |
+
+- 全程无 `--abort`、无手工改码、无 ours/theirs 取舍；每步 `git status` 干净。
+
+### 1.2 等价性（逐 blob 复核）
+
+| 对照 | 实测 |
+|---|---|
+| 重放后 HEAD 树（`b21f37f2`，树 `a0516a8d444a0040469101e55260284daef7602d`） vs merge-tree 结果树 `d212b3c8…` | `git diff d212b3c8 HEAD` = **仅** `reports/oa-gapq2-mergeprep-20261206.md`（本预备 seg0 报告 42 行）；其余逐字节一致。合入刀口径（终稿定版）：合并对象为本预备分支终稿 HEAD，预测树由合入时 `merge-tree(当时main, 终稿HEAD)` 实测登记，且该结果树与 `d212b3c8…` 的差**只能是本预备报告（+证据摘要若入仓）**（不写终稿静态树 hash，避免文档提交自指） |
+| Q2 的 13 个文件 | HEAD / merge-tree 两侧 blob 逐一相同；其中 11 个非交叠文件 HEAD blob = feat blob（如 `terminalRoute.ts=00178a63…`、`main.tsx=0b1dad9c…`、Q2 测试 `f5dbc4ba…`） |
+| `src/app/wave3-app.tsx` | HEAD blob `e512317b…` = merge-tree blob `e512317b…`；vs feat 仅差 main 侧（Q1 等）hunk，vs main 仅差 Q2 5 hunk（§1.3），双侧改动完整并存 |
+| `src/index.js` | HEAD blob `d9c332c1…` = merge-tree blob `d9c332c1…`；vs main 仅差 Q2 的 ASSET_CSP 四指令 + handleAsset Referrer 共 5 hunk |
+| HEAD vs `origin/main@cc15983` 总 diff | 14 文件 +694/−19 = Q2 原 13 文件（+652/−19）+ 本预备报告 42 行；文件集/增删行与 feat vs `94be2cf` 完全吻合 |
+| 合并后符号并存（结果树） | wave3：Q2 侧 `routeTerminalCommand`×2、`EBACKEND`×1 与 main/Q1 侧 `getGenerationTools`×6、`recordSubagentUsage`×5、`attachSubagentUsageRecorder`×2、`__piSub`×5 同在册；index.js：Q2 `esm.sh` 扩展与 main 侧 `CONTAINER_CSP`/`LAB_CSP` 面并存，Q2 diff 内无 `unsafe-eval`/`unsafe-inline` 新增行（复验 ① 段全文回读同口径） |
+
+### 1.3 冲突清单（main × Q2，本刀合入面）
+
+**结论：冲突文件 0、冲突 hunk 0。** `git merge-tree --write-tree --name-only cc15983 0215c670` rc=0、结果树 `d212b3c8…`；结果树冲突标记（`^<<<<<<<`/`^>>>>>>>`）扫描 0 命中；逐提交重放同样全程 rc=0。
+
+文件交集（基点 `94be2cf` 后双侧改动集）仅 2 文件：
+
+| 文件 | main 侧（基点后，共 58 步含 Q1 合入） | Q2 侧 | 判定 |
+|---|---|---|---|
+| `src/app/wave3-app.tsx` | 15 hunk：Q1 `generationTools` import/接口/services getter/create 装配/`runGenerationTurn` 调用点、subagentUsage import/接口/字段/`recordSubagentUsage` 记账、发送点等（基点行 28–931） | 5 hunk：`terminalRoute` import（基点 25 行后）、SYSTEM_PROMPT 文案（169–170）、shell ready 文案（209）、删旧静态 `runCommand` 定义（217–221）、在 backends 注册后新增路由版 `runCommand`（238 后插入） | **hunk 不相交**：最近邻为 main 在基点 206 行后插入 create 装配块与 Q2 改 209 行文案/删 217 行起旧定义相邻，及基点 267 行后 main hunk 与 Q2 238 行后插入相隔约 29 行；文本自动合并且语义并存（结果树已核：路由版 `runCommand` 与 Q1 `getGenerationTools` 同在，见 §1.2 计数） |
+| `src/index.js` | 19 hunk：全部在 `CONTAINER_HTML`/`LAB_HTML` 内联页与 server 行（基点行 999–1572），Q2 触点零覆盖 | 5 hunk：`ASSET_CSP` 的 script/connect/worker/frame 四指令（基点 617–632）+ `handleAsset` 的 HTML Referrer（基点 1976 后） | **hunk 不相交**：两侧区域相隔 360+ 行；自动合并且 CSP 两面（ASSET 扩展集与 CONTAINER/LAB 同信任集）并存 |
+| 其余 Q2 文件（`main.tsx`、`terminalRoute.ts`、`backends.ts`、`vite-env.d.ts`、`public/index.html`、`package{,-lock}.json`、Q2 测试/运行器/报告） | main 侧零改动（`package.json` 仅 Q2 新增 `quickjs-wasi` 一行） | Q2 新增/修改 | 无交集 |
+| main 侧其余改动（`generationTools.ts`、`turn.ts`、`subagentUsage.ts`、dark/Q1/vault 测试与报告证据等） | — | Q2 零改动 | 无交集 |
+
+### 1.4 交叉面（与在飞分支，本刀不处置、登记给合入顺序）
+
+以候选 HEAD（`b21f37f2`，含 seg0 报告提交在祖先链）与下列在飞分支做 `merge-tree` 预演（朴素三方及 `--merge-base=cc15983` 显式基两口径；显式基口径仅作「以新 main 为基重放后是否新增冲突」的登记信号，真正的合入顺序处置以各刀自身 rebase 实测为准）：
+
+| 在飞分支 | tip | 与候选预演 | 登记 |
+|---|---|---|---|
+| `feat/oa-gap-q3-20261206` | `ec6fe00` | **rc=1，`src/app/wave3-app.tsx` 内容冲突**（两口径同，结果树冲突在 `mcpSources` 行后、backends 注释前锚点） | 真实语义交叠：Q3 在同一锚点插入 VFS/fileTools 块并保留旧静态 `runCommand` 定义（旧基形态），Q2 删除该旧定义并在 backends 注册后新增路由版。处置：**Q2 先合（本刀）**；Q3 后合刀须先 rebase 到含 Q2 的新 main，保留 Q3 的 VFS 块、删除其旧静态 `runCommand` 行、保留 Q2 路由版 `runCommand`（含缺席「未接入」零执行语义），禁整文件 ours/theirs；fileTools 与动态装配（Q1）的既有并存口径（Q1 预备 §1.4）不变 |
+| `feat/oa-gap-q4-20261206` | `d6abab6` | 朴素三方 rc=1（`turn.ts`+`wave3-app.tsx`，旧基所致，Q1 预备已登记同面）；`--merge-base=cc15983` 口径 **rc=0** | Q2 未新增冲突面；Q4 后合仍须先 rebase 并复合 `prepareNextTurn` 单例（Q1 刷新 + Q4 上下文手术），见 Q1 预备 §1.4/§3.2 |
+| `feat/oa-gap-q5-20261206` | `2af23f2` | 朴素三方 rc=1（`turn.ts`+`wave3-app.tsx`，旧基所致）；`--merge-base=cc15983` 口径 **rc=0** | Q2 未新增冲突面；Q5 后合仍须先 rebase 到当时 main 实测 |
+| `feat/oa-gap-q6-20261206` | `c0d3a27` | rc=0（两口径同） | 顺序任意；合入前仍以当时 main 重跑 merge-tree |
+| `merge/oa-stopretry-mergeprep-20261206` | `d452394` | 朴素三方 rc=1（`wave3-app.tsx`，旧基 `274d9e0` 所致）；`--merge-base=cc15983` 口径 wave3 自动合并、仅 `src/index.js` ASSET_CSP script-src sha 行 rc=1 | 非 Q2 引入：stopretry 对 `src/index.js` 代码面零改动，其冲突行是旧基 sha 与新基 sha 在同一行的人工基假象；其 rebase 到含 Q2 的新 main 后须保留 Q2 的 `https://esm.sh` 脚本信任扩展与新基 sha 行，禁回退旧行。顺序上 stopretry 在 Q2 之后合入亦可，仍须先 rebase 实测 |
+
+（seg1 完成；seg2 双侧对账见下段。）
