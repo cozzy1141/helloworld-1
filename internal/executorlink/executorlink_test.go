@@ -81,6 +81,64 @@ func TestValidateRejects(t *testing.T) {
 	}
 }
 
+// TestLoadRejectsUnknownFields 验证严格解码：含未知字段的配置必须报错（fail-closed），
+// 不得静默忽略；错误信息需指明未知字段名。
+func TestLoadRejectsUnknownFields(t *testing.T) {
+	cases := map[string]struct {
+		yml   string
+		field string
+	}{
+		"顶层未知字段": {
+			yml:   "version: 1\ntargets: []\nbogus_top: true\n",
+			field: "bogus_top",
+		},
+		"目标未知字段": {
+			yml:   "version: 1\ntargets:\n  - name: x\n    host: 127.0.0.1\n    bogus_field: 123\n",
+			field: "bogus_field",
+		},
+		"转发未知字段": {
+			yml:   "version: 1\ntargets:\n  - name: x\n    host: h\n    forwards:\n      - remote_port: 1\n        local_port: 2\n        bogus_fwd: 1\n",
+			field: "bogus_fwd",
+		},
+		"镜像未知字段": {
+			yml:   "version: 1\ntargets:\n  - name: x\n    host: h\n    path_mirrors:\n      - src: /a\n        dst: /b\n        bogus_mirror: 1\n",
+			field: "bogus_mirror",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Load(strings.NewReader(tc.yml))
+			if err == nil {
+				t.Fatalf("含未知字段 %q 的配置应报错，却通过了", tc.field)
+			}
+			if !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("错误信息应指明未知字段 %q，得到: %v", tc.field, err)
+			}
+		})
+	}
+}
+
+// TestLoadValidStillPassesUnderStrict 验证严格模式不拒绝既有合法配置（含全部已知字段）。
+func TestLoadValidStillPassesUnderStrict(t *testing.T) {
+	yml := `
+version: 1
+targets:
+  - name: a
+    host: 10.0.0.1
+    port: 22
+    user: root
+    forwards:
+      - remote_port: 18991
+        local_port: 18990
+    path_mirrors:
+      - src: /work
+        dst: /home/collin
+`
+	if _, err := Load(strings.NewReader(yml)); err != nil {
+		t.Fatalf("合法配置在严格模式下应仍通过: %v", err)
+	}
+}
+
 func TestEmptyTargetsIdleHealthy(t *testing.T) {
 	r := New(Config{Version: SupportedVersion}, Options{
 		BaseBackoff: time.Millisecond,

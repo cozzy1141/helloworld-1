@@ -169,6 +169,8 @@ func checkPort(p int, where string) error {
 func Load(r io.Reader) (Config, error) {
 	var c Config
 	dec := yaml.NewDecoder(r)
+	// 严格模式：未知字段必须报错（fail-closed），不得静默忽略。
+	dec.KnownFields(true)
 	if err := dec.Decode(&c); err != nil {
 		if errors.Is(err, io.EOF) {
 			c = Config{Version: SupportedVersion}
