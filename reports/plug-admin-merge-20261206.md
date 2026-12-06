@@ -279,3 +279,24 @@ version_diff 与 full-03 flake 复裁在本落点 fresh 补跑。第三次会话
 ## 5. 结论（待执行）
 
 （终稿标记 PLUG-ADMIN-MERGE-DONE，或 PARTIAL/BLOCKED 并写明缺口与解锁条件。）
+
+### 3.2 续跑补记（第五落点，本会话唯一合入 owner；前任 conv 3829 因模型路由失效空转已废弃）
+
+- Gate0 复核（本机 fresh）：`mkdir -p ~/.config/git` + 复制 `/work/credstage/.git-credentials`
+  至 `~/.config/git/credentials`（chmod 600；凭据值未打印未入仓）；
+  `git ls-remote https://github.com/stickland1101/colab-lab.git` rc=0；回读
+  `refs/heads/main = 11ea578d2f64b4b2aa631f9b6ca573024006eb4c`（锚点未漂移，串行写者前提成立）、
+  `merge/plug-admin-20261206 = 13888bcf…`、`feat/plug-admin-ui-20261206 = b4bd266e…` 逐字一致。
+- 已完账逐项回读复核（不重做）：§1/§2 已推（本报告 §1/§2 与 replay 表 13/13 rc=0、
+  merge-tree 锚 `62a16c3a…` 逐字在仓）；定向 393P/1F 双侧唯一既有红对称差 0；轻段双侧
+  （基线 1338P/26F 含 full-03 1 条时序 flake 首轮记录）；snt2-8 双侧 8 passed（782.91s/835.27s）对称差 0。
+- 本机工作树：`git worktree` 双树（cand @`13888bc` 代码面 = replay 树 `e2e7742…` 零代码漂移，
+  `5e9c7a8..13888bc` 仅报告 1 文件；base @`11ea578`），均 `sparse-checkout disable` 后
+  全量落盘确认（cand 61 / base 60 个 tests/test_*.py、harness 齐）— sparse 未排除候选文件面。
+- version_diff 三文件 blob 复核（本机）：cand/base 双树 `ls-tree` 逐字同一
+  `6efb7e22…`/`dac7f4336…`/`ebdc17e4…`，与 §2/3738 口径一致。
+- 续跑段（本落点 fresh，顺序单跑、双侧绝不同时；日志落 /work/plug-merge-logs）：
+  ① 候选 version_diff 对称 timeout 2400s（启动 09:14:41Z，load1=6.88 起点）；
+  ② 基线 version_diff 同口径 2400s；③ full-03 整段（6 文件：test_colab_auth/test_colab_proxy/
+  test_config/test_cpu_runner/test_cred/test_deploy_cf）双侧复裁 timeout 1800s，
+  30s loadavg 采样落 loadavg.log。逐字读数待本段后续分块补记入账。
