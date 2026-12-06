@@ -1,8 +1,8 @@
 # ACP stopReason 合法性修复（fix/acp-stopreason-valid-20261206）
 
-Status: 进行中（段1/段2 已落地；段3/段4/段5 待执行端租约或 GitHub Actions）
-Marker（本刀）: `SRW3968-FRESH-OK`
-分支头（本刀推送到显式远端后）: `b6fe7d9224ed51e6ed0b2abfd4a2f0758d3a0641`
+Status: 完成（段1/段2/段3/段4/段5 全部落地；分支-only，未合 main、未部署）
+Marker（本刀）: `ACP-STOPREASON-VALID-DONE`
+分支头（本刀推送到显式远端后）: `d89e515265db17615941af37ba9a3112d9853098`（段2 后 `f34b6bb` 落 pin，再 merge main `d1508f9` 同步为 `d89e515`）
 
 ## 0. Gate0 / 显式远端（本刀实测）
 
@@ -128,3 +128,72 @@ Marker（本刀）: `SRW3968-FRESH-OK`
 - 段4：全仓 `go test` 双侧对账（基线 main `950cbc2` 同步重跑 vs 分支头），失败集对称差 0。
 - 段5：终稿分节 append 逐节提交，补段3/段4 证据、三 pin 原子同车与合入序、标记行
   `ACP-STOPREASON-VALID-DONE`。
+---
+
+## 9. 段3（已完成，本刀执行端租约实测）：pi-acp bundle 重建与三处 pin 原子同车
+
+### 9.1 重建（`scripts/build-pi-acp-pkg.sh /work/seg3-build`）
+
+- 输入：`pi-acp@0.0.35`（pristine）+ `deploy/docker/pi-acp-mcp-patched-dist.js`（段1 已改）。
+- 覆盖后 patched dist sha256：`ca691e5fc98f126b92d1cd4f656a0e2ced498bd9e3a3ba935b4109cbfb8eb027`。
+- 产物 `pi-acp-pkg.cjs`：
+  - **sha256 = `1477fc8511ebbb9c8f2277b2ba2d49f8b7b0d370392edf99383676e5e4c3f549`**
+  - **bytes = 615756**
+  - `node --check` 通过；`esbuild --bundle --platform=node --format=cjs`。
+- toolchain：node `v22.23.4`、npm `10.8.2`、esbuild `0.28.2`、pi-acp `0.0.35`、linux/x86_64（go1.27.4 用于段4）。
+- 与旧 settled pin `306bec7f…` 不同（符合预期：段1 改了响应构建处）。
+
+### 9.2 响应构建处 grep 断言（无 "error" stopReason 出口）
+
+对 `pi-acp-pkg.cjs` 响应构建段（16905–16922）断言，全部 PASS：
+
+| 断言 | 结果 |
+|---|---|
+| A：无 `return { stopReason: "error" }`（无 error 结果帧出口） | PASS（0 命中） |
+| B：`"error"` 仅以 `throw RequestError.internalError({ stopReason: "error" }, detail)` 出现（JSON-RPC -32603） | PASS |
+| C：`if (!ACP_LEGAL_STOP_REASONS.has(stopReason))` 守卫位于最终 `return { stopReason }` 之前 | PASS |
+| D：`result === "empty" ? "end_turn" : result` 空值映射 | PASS |
+
+### 9.3 三处 pin 同车原子落地（sha 全部 = `1477fc85…`，推送后逐一回读一致）
+
+| # | 位置 | 远端/分支 | 回读 sha | required |
+|---|---|---|---|---|
+| 1 | bridge `internal/artifact/agents.json` | `fix/acp-stopreason-valid-20261206` | `1477fc85…f549` | **true** |
+| 2 | bridge-artifacts `pi-acp-pkg.cjs` + `.sha256` | `main`（`e6a9113`） | `1477fc85…f549`（raw .cjs 与 .sha256 均一致） | — |
+| 3 | colab-lab `harness/artifacts-colab.json` | `main`（`504fe8d`） | `1477fc85…f549` | true |
+
+- 三处同一推送会话内先本地全部改好、再依次 push（同车），均 fast-forward 无冲突。
+- colab-lab 主头本次**无串行写者冲突**，直接 ff 落 `main`（未触发“落分支”兜底），故合入序为平凡序（见 §11）。
+
+## 10. 段4（已完成，本刀执行端 go1.27.4 实测）：全仓 go test 双侧对账
+
+- 基线：`main d1508f9ccda3bf7cbddbb1de77a3d056f79c0b97`（worktree `/work/bridge-base`）。
+- 分支头：段3 pin 后 `f34b6bb` 缺 main 后续包（executorlink 等），故按 §8 计划 **merge `origin/main` 入分支**（`--no-edit`，无冲突）同步为 `d89e515` 后重跑。
+- 双侧命令：`go test -count=1 -json ./...`，各 rc=0。
+
+| 对账项 | 基线 main | 分支头 d89e515 | 对称差 |
+|---|---|---|---|
+| 包集合 | 52 | 52 | **0** |
+| 包级失败集 | ∅ | ∅ | **0** |
+| 测试失败集 | 0 | 0 | **0** |
+| 测试全集差异 | 1945 | 1948 | 3（=段2 新增守卫三测试，预期新增且全绿） |
+
+- flake 隔离：双侧 0 失败，无 flake 需隔离；守卫三测试 `-race -count=3` 稳定 PASS（1.088s）。
+- S6.2 复核：`go vet ./internal/sessionclient/` rc=0；`go test -count=1 ./internal/sessionclient/ ./cmd/acp-remote/ ./internal/artifact/... ./internal/agents/...` 全 ok（sessionclient 9.7s / acp-remote 74.2s / artifact 0.2s / agents 0.04s）。
+
+## 11. 合入序（待合入 main，不在本刀范围）
+
+- 三 pin 已同车落各自远端（bridge fix 分支 / bridge-artifacts main / colab-lab main），sha 一致 `1477fc85…`，无需再排序收敛。
+- 待合入序（后续刀）：将 `fix/acp-stopreason-valid-20261206`（`d89e515`，已含 main `d1508f9` 同步 + 段2 守卫 + 段3 repin）合入 bridge `main`；合入后随 `.github/workflows/acp-remote-build.yml` 发 **`0.1.27`**（首个含 pump 守卫的 acp-remote）。
+- 本刀分支-only：未合 main、未部署、未本地打包 Docker、未在控制面构建。
+
+## 12. step6 验收判据（S6.1–S6.6 逐项结论）
+
+- **S6.1 守卫定向三测试全绿**：PASS（`TestGuardStopReasonLineTable` / `TestTurnRetryWriterGuardForwardsLegal` / `TestTurnRetryWriterGuardRewritesHeldOnFlush`，count=1 与 -race count=3 均 ok）。
+- **S6.2 定向包全绿 + vet rc=0**：PASS（vet rc=0；sessionclient / acp-remote / artifact / agents 全 ok）。
+- **S6.3 下游帧断言**：PASS（守卫保证到 codeg 的 `session/prompt` 响应 stopReason ∈ 合法集；非法→同 id `-32603`；empty→end_turn；请求/通知/JSON-RPC error 响应不受影响——由段2 单测覆盖）。
+- **S6.4 段4 双侧对账**：PASS（包集合对称差 0、失败集对称差 0；测试全集仅差段2 新增三守卫测试，全绿；无 flake）。
+- **S6.5 段3 三 pin 同车**：PASS（agents.json / bridge-artifacts / colab-lab `artifacts-colab.json` 的 pi-acp-pkg sha256 全部 = `1477fc85…f549`，required=true；重建 grep 断言无 "error" stopReason 出口）。
+- **S6.6 分支-only 纪律**：PASS（提交仅落 fix 分支并逐小步 commit+push+ls-remote 回读；未合 main、未部署、未本地打包 Docker；凭据值未输出、未落盘到仓库）。
+
+ACP-STOPREASON-VALID-DONE
