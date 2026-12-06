@@ -138,7 +138,8 @@ Lane: merge lane（串行 main 写者，本仓唯一写者；只合入、不部�
 | FF 点代码树 | `7ee26d962a09fbda51a5934274fd870e50b29044`（门禁 head 树 = merge-tree 预演树）；FF 点含报告树 `b4a7bec17678e28992f35f0fca2dffdc77f893e4` |
 | 双侧对账结论 | Actions R2（run 47595801515）：失败集 base ∅ / head ∅、对称差 **0**；pass 差 = 新增 7 TestFI（base-only ∅）；包表 51 与 skip 4 双侧逐名一致 |
 | 源分支 | `feat/migration-takeover-retry-20261206` = `97f30b3`（未改写） |
-| 本报告提交链 | seg0 `8f5be87` → seg1 `8faed85` → seg2 发起 `fa52866` → seg2 R1 记录 `5398640` → seg2 PASS+§9 `fdd9d2e`（FF 点）；本节所在正文/收尾提交紧随其后（SHA 由推送后 `ls-remote` 回读，文件内不自引用） |
+| 本报告提交链 | seg0 `8f5be87` → seg1 `8faed85` → seg2 发起 `fa52866` → seg2 R1 记录 `5398640` → seg2 PASS+§9 `fdd9d2e`（FF 点）→ seg3 正文 `4b9d46788bd06f4a6f8b73f802db5f475302538b`（4b9d467，docs-only，推 main 后回读一致）→ 本收尾节紧随其后的 docs-only 提交（其 SHA 由推送后 `ls-remote` 回读，文件内不自引用；届时 main 头以该回读为准） |
+| 连带构建（Actions，非部署） | main 推送触发既有 `docker.yml`：FF 点 `fdd9d2e` run 47596250207、正文点 `4b9d467` run 47596319423，书写本收尾节时为 in_progress/pending（仓库 concurrency 下前序运行可能被后序取消，属既有行为）；本 lane 未用其产物 |
 | 落点 | executor hostname `47c331fcc1c7`，控制面 `hcss-ecs-47d5`；backend 为 pi harness（Tinsel Alpha 部署呈现） |
 | 部署状态 | **未部署**（只合入）；`acp-remote` 重建/分发与 >10m kill 复证见 §9 任务书 |
 
