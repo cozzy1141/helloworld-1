@@ -113,7 +113,7 @@ func RenderAntigravitySpec(registryID string) ([]byte, error) {
 		RegistryID:        registryID,
 		Name:              name,
 		Description:       desc,
-		Version:           "0.1.0",
+		Version:           "0.1.26",
 		DistributionKind:  "binary",
 		Source:            "registry",
 		SkillsSharedStore: false,
@@ -216,7 +216,7 @@ func RenderSpec(template Spec, d Driver, authKey string) (Spec, error) {
 	out.Name = d.DisplayName
 	out.Description = d.Description
 	if out.Version == "" {
-		out.Version = "0.1.0"
+		out.Version = "0.1.26"
 	}
 	if out.DistributionKind == "" {
 		out.DistributionKind = "binary"
