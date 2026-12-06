@@ -62,19 +62,24 @@
 
 ## git diff --stat（相对 origin/main）
 ```
- deploy/watchdog/canonical/code.stickland.top | 22 ++++++++
+ deploy/watchdog/canonical/code.stickland.top | 22 +++++++
  deploy/watchdog/config-guard.sh              |  3 +-
- reports/prized-canonical-sync-20261206.md    | 80 ++++++++++++++++++++++++++++
- 3 files changed, 104 insertions(+), 1 deletion(-)
+ reports/prized-canonical-sync-20261206.md    | 85 ++++++++++++++++++++++++++++
+ 3 files changed, 109 insertions(+), 1 deletion(-)
 ```
 仅含上述两文件 + reports/prized-canonical-sync-20261206.md；diff 无 listen 段改动行、无其他文件。
 
 ## 提交与远端核对
 - 骨架 SHA：07338e6dfdec29656f01d01f3f0d3a9eac45e649
-- 本报告首次完整版提交 SHA：FULL_REPORT_SHA_PLACEHOLDER（推送后 ls-remote 核对见下/最终返回）
-- 最终分支头 SHA：FINAL_HEAD_PLACEHOLDER（该值只能以含本报告提交推送后的 ls-remote 为准；补充确认提交将记录上一头并由最终 ls-remote 复核本头）
+- 本报告首次完整版提交 SHA：6ab4fb55b714ef62e29659a967fe249e1d039e72（推送后 ls-remote rc=0，与本地 HEAD 一致）
+- 最终分支头 SHA：本补充确认提交所在的头；首次完整版头 6ab4fb55b714ef62e29659a967fe249e1d039e72 已核对一致，本补充提交推送后以最终 ls-remote 为准（最终 SHA 见最终返回）
 - ls-remote 核对命令：`git ls-remote https://github.com/stickland1101/bridge.git refs/heads/ops/prized-canonical-sync-20261206`
 - ls-remote 核对输出（骨架）：07338e6dfdec29656f01d01f3f0d3a9eac45e649	refs/heads/ops/prized-canonical-sync-20261206
 - 禁止合并到 main，禁止推送 main：本 lane 未执行任何 main 推送/合并。
+
+## 补充确认（首次完整版推送后）
+- 首次完整版提交 SHA：6ab4fb55b714ef62e29659a967fe249e1d039e72
+- 推送后 ls-remote 输出：6ab4fb55b714ef62e29659a967fe249e1d039e72	refs/heads/ops/prized-canonical-sync-20261206（rc=0，与本地 HEAD 一致）
+- 本补充提交推送后将再次执行同一 ls-remote 核对，远端头 == 本地 HEAD，以最终 ls-remote 为准。
 
 PRIZED-CANONICAL-SYNC-DONE
