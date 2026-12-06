@@ -328,7 +328,13 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 			}
 		}
 		out.Sources = append(out.Sources, ss)
-		out.Metrics = append(out.Metrics, metricFor(src.key, params, eventMetrics[src.key]))
+		metric := metricFor(src.key, params, eventMetrics[src.key])
+		if ss.State == "observed" && metric.Samples == 0 {
+			// source 已观测但近24h无会话：与数据缺失（missing/invalid/empty）
+			// 区分，前端据此显示「近24h无会话」而非堆叠「暂无数据」。
+			metric.State = "近24h无会话"
+		}
+		out.Metrics = append(out.Metrics, metric)
 		counted := ss.Serviceable - sentinelLive
 		if counted < 0 {
 			counted = 0
@@ -341,13 +347,53 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 	if out.Gate.IncludeLeasedPools {
 		out.Gate.CurrentFloorCount = allLive
 	}
-	sort.Slice(out.Leases, func(i, j int) bool {
-		if out.Leases[i].Source != out.Leases[j].Source {
-			return out.Leases[i].Source < out.Leases[j].Source
-		}
-		return out.Leases[i].Backend < out.Leases[j].Backend
-	})
+	sortLeasesLiveFirst(out.Leases, time.Now().Unix())
 	return out
+}
+
+// leaseSortTier 是租约默认排序的分级：活租约优先（active/starting）→
+// draining → 其余 → 历史 lost/expired（状态即 lost/expired，或到期时间
+// 已过）沉底。分组内按到期时间倒序（见 sortLeasesLiveFirst）。
+func leaseSortTier(status string, draining bool, expiresAt, now int64) int {
+	s := strings.ToLower(strings.TrimSpace(status))
+	if s == "lost" || s == "expired" {
+		return 3
+	}
+	if expiresAt > 0 && expiresAt <= now {
+		return 3
+	}
+	if s == "active" || s == "starting" {
+		if draining {
+			return 1
+		}
+		return 0
+	}
+	if draining {
+		return 1
+	}
+	return 2
+}
+
+// sortLeasesLiveFirst 稳定排序租约明细：tier 升序、到期时间倒序、
+// source/backend/account 升序为确定性tie-break。分页在前端按此序切片，
+// 逻辑不变。
+func sortLeasesLiveFirst(leases []LeaseDetail, now int64) {
+	sort.SliceStable(leases, func(i, j int) bool {
+		ti, tj := leaseSortTier(leases[i].Status, leases[i].Draining, leases[i].ExpiresAt, now), leaseSortTier(leases[j].Status, leases[j].Draining, leases[j].ExpiresAt, now)
+		if ti != tj {
+			return ti < tj
+		}
+		if leases[i].ExpiresAt != leases[j].ExpiresAt {
+			return leases[i].ExpiresAt > leases[j].ExpiresAt
+		}
+		if leases[i].Source != leases[j].Source {
+			return leases[i].Source < leases[j].Source
+		}
+		if leases[i].Backend != leases[j].Backend {
+			return leases[i].Backend < leases[j].Backend
+		}
+		return leases[i].Account < leases[j].Account
+	})
 }
 
 func policyFileObserved(path string) bool {
@@ -429,10 +475,14 @@ func metricFor(source string, p leaseParamsFile, events sessionMetric) RuntimeMe
 			m.EffectiveStartP95 = &v
 		}
 		m.InterruptionLoss = floatPtr(events.LossMin)
+		// events 路径与 params 路径合并：前四项取 events，MedianRULSeconds
+		// 取 params 中该 provider 样本达标（>=5）租约 RUL 的中位数；无达标
+		// 样本时保持 nil（前端显暂无数据）。
+		m.MedianRULSeconds = medianRULFromParams(source, p)
 		return m
 	}
-	var n, minutesN, completionN, p95N, lossN, rulN int
-	var minutes, completion, p95, loss, rul float64
+	var n, minutesN, completionN, p95N, lossN int
+	var minutes, completion, p95, loss float64
 	for _, x := range p.Leases {
 		if !providerMatches(source, x.Provider) {
 			continue
@@ -454,10 +504,6 @@ func metricFor(source string, p leaseParamsFile, events sessionMetric) RuntimeMe
 			loss += *x.InterruptionLoss
 			lossN++
 		}
-		if x.RUL != nil {
-			rul += *x.RUL
-			rulN++
-		}
 	}
 	if n == 0 {
 		return m
@@ -478,11 +524,32 @@ func metricFor(source string, p leaseParamsFile, events sessionMetric) RuntimeMe
 	if lossN > 0 {
 		m.InterruptionLoss = &loss
 	}
-	if rulN > 0 {
-		v := rul / float64(rulN)
-		m.MedianRULSeconds = &v
-	}
+	m.MedianRULSeconds = medianRULFromParams(source, p)
 	return m
+}
+
+// medianRULFromParams 取该 provider 在 lease-params 中 RUL 样本达标
+// （rul_samples>=minimumSurvivalSamples）租约的 RUL 中位数；无达标样本
+// 返回 nil。偶数个样本取中间两值均值。
+func medianRULFromParams(source string, p leaseParamsFile) *float64 {
+	var vals []float64
+	for _, x := range p.Leases {
+		if !providerMatches(source, x.Provider) || x.RUL == nil || x.RULSamples < minimumSurvivalSamples {
+			continue
+		}
+		vals = append(vals, *x.RUL)
+	}
+	if len(vals) == 0 {
+		return nil
+	}
+	sort.Float64s(vals)
+	mid := len(vals) / 2
+	if len(vals)%2 == 1 {
+		v := vals[mid]
+		return &v
+	}
+	v := (vals[mid-1] + vals[mid]) / 2
+	return &v
 }
 
 func floatPtr(v float64) *float64 { return &v }
