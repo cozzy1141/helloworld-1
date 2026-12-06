@@ -100,3 +100,13 @@
 - seg2 在本 relay 段重跑（前租约 typecheck/定向结果随日志丢失不引用；全量套件前租约从未跑完）：同一跑器 `tests/run_oa_wave3_full_suite.sh`、同一 Node v22.23.4、同锁 `npm ci --ignore-scripts` 后共用 `node_modules` 软链，双侧隔离 OUT `/tmp/oa-gapq1-mp-full-{main,cand}-r2`，结果登记于下、终稿回填完整对账。
 
 （seg2-relay 检查点；双侧计数与对称差见段末更新。）
+
+## seg2（进行中检查点）· typecheck 与定向已实测，全量进行中
+
+| 项 | main `cbf8b43…` | 候选（rebased，HEAD 含本报告 docs 提交，代码面 = `34f1cc4`） |
+|---|---|---|
+| `npm run typecheck:app` | **rc=0**（0 诊断） | **rc=0**（0 诊断） |
+| 定向 `tests/run_oa_gap_q1_generation_tools.sh` | —（该文件为 Q1 新增，main 侧无此面） | **9/9 PASS，rc=0**（assemble 序/去重、指南幂等、服务级实时加入+写门、注册表移除、真实三工具回合、回合中 `prime_mcp` 动态刷新、审批拒绝不落账 + i1 两例，与复验定向逐名一致） |
+| 全量 `tests/run_oa_wave3_full_suite.sh` | 进行中（同跑器/同 Node v22.23.4/隔离 OUT） | 待主侧完成后同法跑，计数与对称差在 seg2 终段回填 |
+
+（seg2 检查点；以下为终稿，待全量与 build 回读完成后定版。）
