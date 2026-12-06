@@ -16,7 +16,7 @@ jobs:
           go-version-file: go.mod
       - name: candidate go test ./...
         run: |
-          go test ./... -count=1 2>&1 | tee ${RUNNER_TEMP}/cand.log; echo "cand_rc=${PIPESTATUS[0]}"
+          go test ./... -count=1 2>&1 | tee ${RUNNER_TEMP}/cand.log || true; echo "cand_rc=${PIPESTATUS[0]}"
           grep -E '^--- FAIL:' ${RUNNER_TEMP}/cand.log | sed -E 's/^--- FAIL: ([^ ]+).*/\1/' | sort -u > ${RUNNER_TEMP}/cand-fails.txt || true
           grep -E '^FAIL[[:space:]]' ${RUNNER_TEMP}/cand.log | awk '{print $2}' | sort -u > ${RUNNER_TEMP}/cand-failpkgs.txt || true
           echo "=== CANDIDATE FAIL TESTS ==="; cat ${RUNNER_TEMP}/cand-fails.txt; echo "=== CANDIDATE FAIL PKGS ==="; cat ${RUNNER_TEMP}/cand-failpkgs.txt
@@ -26,7 +26,7 @@ jobs:
           clean: true
       - name: baseline go test ./...
         run: |
-          go test ./... -count=1 2>&1 | tee ${RUNNER_TEMP}/base.log; echo "base_rc=${PIPESTATUS[0]}"
+          go test ./... -count=1 2>&1 | tee ${RUNNER_TEMP}/base.log || true; echo "base_rc=${PIPESTATUS[0]}"
           grep -E '^--- FAIL:' ${RUNNER_TEMP}/cand.log | sed -E 's/^--- FAIL: ([^ ]+).*/\1/' | sort -u > ${RUNNER_TEMP}/cand-fails.txt || true
           grep -E '^--- FAIL:' base.log | sed -E 's/^--- FAIL: ([^ ]+).*/\1/' | sort -u > base-fails.txt || true
           echo "=== BASELINE FAIL TESTS ==="; cat ${RUNNER_TEMP}/base-fails.txt
