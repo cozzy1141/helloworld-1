@@ -682,7 +682,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     return () => clearInterval(handle);
   }, [budget]);
 
-  const applySettings = (next: AppSettings) => {
+  const applySettings = (next: AppSettings, options?: { apiKeyExplicit?: boolean }) => {
     const saved = saveSettings(next);
     // V12b: a failed write must be visible, not silently swallowed. A later
     // successful write clears the notice; the in-memory value always applies
@@ -693,11 +693,24 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     // value through the resolver's `put` face — the same face vault
     // initialization uses for the verifier. Env mode is a no-op inside the
     // helper. A failure is loud, never a silent env downgrade.
+    // OA-GAP-Q5 eviction fix: after a reload the in-memory apiKey is "" by
+    // design (memory-only contract) while the real key sits in the vault
+    // entry, and `vaultPersistedKeyRef` is still null. A settings patch that
+    // does not touch the key field (thinking level, model, base URL, …)
+    // therefore carries "" without the operator clearing anything — landing
+    // it would overwrite the vault entry and the next generation would fail
+    // UNKNOWN_KEY. Only an explicit apiKey patch (the panel key input,
+    // including an explicit clear to "", whose overwrite semantics are the
+    // K4 contract) or a non-empty new key may write through to the vault;
+    // a carried empty value from a non-key patch never evicts the entry.
+    // The generation path still heals a non-empty unlanded key before
+    // resolving, and `persistSettingsKeyToVault` itself is unchanged.
     const vaultResolver = services.credentialResolver;
     if (
       vaultResolver?.source === "vault" &&
       typeof vaultResolver.put === "function" &&
-      next.apiKey !== vaultPersistedKeyRef.current
+      next.apiKey !== vaultPersistedKeyRef.current &&
+      (options?.apiKeyExplicit || next.apiKey)
     ) {
       const writtenKey = next.apiKey;
       void persistSettingsKeyToVault(next, vaultResolver, services.credentialKey).then((vaultSaved) => {
@@ -728,7 +741,10 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   };
 
   const updateSettings = (patch: Partial<AppSettings>) => {
-    applySettings({ ...settings, ...patch });
+    applySettings(
+      { ...settings, ...patch },
+      { apiKeyExplicit: Object.prototype.hasOwnProperty.call(patch, "apiKey") },
+    );
   };
 
   /** Persist the live manager as the one JSONL record the sidebar reads. */
