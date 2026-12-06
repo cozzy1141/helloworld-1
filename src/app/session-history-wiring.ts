@@ -150,7 +150,11 @@ export function restoreSessionManager(
     jsonlHeader(jsonl) ??
     (fallbackSessionId ? ({ opencodeSessionId: fallbackSessionId } as Record<string, unknown>) : undefined);
   if (!header) return parsed;
-  return SessionManager.inMemory({ systemPrompt, entries: parsed.entries, header });
+  // `parsed` already resolved the leaf (export header `leafId` when present,
+  // else the last entry); carry it explicitly so the header-preserving
+  // rebuild below does not silently jump the leaf back to the last entry
+  // after a navigate/fork was persisted (OA-GAP-Q6).
+  return SessionManager.inMemory({ systemPrompt, entries: parsed.entries, header, leafId: parsed.leafId });
 }
 
 function newest(a: StoredSession, b: StoredSession): StoredSession {

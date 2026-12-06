@@ -97,6 +97,24 @@ export interface SessionManagerOptions {
   systemPrompt?: string;
   entries?: SessionEntry[];
   header?: Record<string, unknown>;
+  /**
+   * Explicit write pointer (OA-GAP-Q6). Honoured only when it names an
+   * existing entry; otherwise the legacy fallback (last entry) applies.
+   * This is what makes a navigate-then-export round-trip lossless: the
+   * flat JSONL entry order alone cannot encode a leaf in the middle.
+   */
+  leafId?: string | null;
+}
+
+/**
+ * `leafId` travels in the export header line as transport metadata, but the
+ * manager's own leaf lives in `state.leafId`. Strip it from the stored
+ * header so a stale value can never be re-emitted by `toJsonl()` (which
+ * writes the stored header verbatim) and mislead a later `fromJsonl`.
+ */
+function sanitizeSessionHeader(header: Record<string, unknown>): Record<string, unknown> | undefined {
+  const { leafId: _transportLeafId, ...rest } = header;
+  return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
 export class SessionManager {
@@ -111,21 +129,44 @@ export class SessionManager {
 
   static inMemory(options: SessionManagerOptions = {}): SessionManager {
     const entries = (options.entries ?? []).slice();
-    const leafId = entries.length > 0 ? entries[entries.length - 1].id : null;
+    const requestedLeaf =
+      typeof options.leafId === "string" && entries.some((entry) => entry.id === options.leafId)
+        ? options.leafId
+        : undefined;
+    const leafId = requestedLeaf ?? (entries.length > 0 ? entries[entries.length - 1].id : null);
+    const header = options.header ? sanitizeSessionHeader(options.header) : undefined;
     const state: SessionState = {
       entries,
       leafId,
-      ...(options.header ? { header: options.header } : {}),
+      ...(header ? { header } : {}),
     };
     return new SessionManager(state, options.systemPrompt ?? "");
   }
 
   static fromJsonl(jsonl: string, systemPrompt = ""): SessionManager {
     const parsed = parseSessionJsonl(jsonl);
+    const headerLeafId =
+      parsed.header && typeof parsed.header.leafId === "string" ? parsed.header.leafId : undefined;
     return SessionManager.inMemory({
       systemPrompt,
       entries: parsed.entries,
       ...(parsed.header ? { header: parsed.header } : {}),
+      ...(headerLeafId ? { leafId: headerLeafId } : {}),
+    });
+  }
+
+  /**
+   * Deep copy (OA-GAP-Q6 clone semantics): entries round-trip through the
+   * same JSON normalisation that lands on disk, header and — crucially —
+   * the current leaf carry over even when the leaf is not the last entry.
+   */
+  clone(): SessionManager {
+    const header = this.state.header ? { ...this.state.header } : undefined;
+    return SessionManager.inMemory({
+      systemPrompt: this.systemPrompt,
+      entries: this.state.entries.map((entry) => SessionManager.normalize(entry)),
+      ...(header ? { header } : {}),
+      leafId: this.state.leafId,
     });
   }
 
