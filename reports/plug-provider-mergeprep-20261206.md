@@ -164,11 +164,101 @@ Gate0 与骨架段的 `ls-remote`（rc=0）：
 | 密钥面（复验 §7；fix 报告同口径） | 候选 diff（6 harness + 3 测试）扫描 `ghp_`/`github_pat_`/`sk-…`/`PRIVATE KEY`/`password=`/长 Bearer 串：**0 命中**；`api_key=` 形态 1 命中为 `prized_provider.py:108` 的参数赋值 `self._api_key = api_key`（标识符，非字面密钥） | 无新增风险面 |
 | `-session-mem-mb` 省略 / artifacts sha / shellcheck（复验 §4、附注 2–3） | 属 bootstrap 渲染层旧限定；渲染代码字节同实施头（见强证据），其覆盖用例在 §3 chunk05（`test_plug_provider_bootstrap` 14 例）同步重跑确认，结论待 §3 段回填 | 代码面仍成立，套件面待 §3 |
 
+## 5. 合入就绪结论与串行序建议
+
+合入就绪结论待 §3 终局（chunk09a + chunk02 flake 复裁）回填；下为已实测的
+冲突面、与他项串行序（证据均为本 lane 在迁移前后两落点实测，树哈希一致）。
+
+### 5.1 冲突面总表（plug-provider）
+
+- 文本冲突：**0**。`merge-tree main×feat` 与 `merge-tree main×prep(79f6e5b)`
+  均 rc=0、无冲突路径，输出树分别为 feat 树 `765a1ba…` 与 prep 树 `046d99b…`。
+- 逐文件面：12 文件清单见 §2.2（候选 11 + 本报告）。main 侧自 merge-base
+  改动 0 文件（merge-base 即当前 main 头 `5f5372e`，ls-remote 三次回读未变）。
+- 语义面：候选唯一改存量文件为 `harness/executor_lease.py`
+  （`_pi_version_from_package` 懒委托，兜底不变），其余为新增模块/测试/报告；
+  adapters 只委托不回写控制器（3656 §2/复验 §2 口径），§3/§4 已覆盖语义侧。
+
+### 5.2 与 colab-lab 其他待合入项的串行序建议
+
+队列判定基于本 lane `ls-remote` 全量回读（147 refs 级别列表）中可识别的
+20261206 mergeprep/step6 在飞项，逐项实测如下（非本 lane 评估的历史分支不入序）：
+
+| 序 | 项 | 现状证据 | 建议 |
+| --- | --- | --- | --- |
+| 1 | **plug-provider**（本 lane，prep 头见终局回读） | base=当前 main、零漂移、3656 step6 PASS、merge-tree 干净 | **先合**。由串行 main 写者合入本 prep 分支（或等价合入 `53fd1cd` + 本报告），合入后按 §6 复验 |
+| 2 | plug-admin-ui（`feat/plug-admin-ui-20261206=b4bd266`；step6 接力 `verify/plug-admin-ui-step6-relay-20261206` 迁移后回读已推进至 `fb87c60`，仍在 seg3 未见终稿标记） | base=`5f5372e`、13 提交；与 provider 文件交集仅 `harness/executor_lease.py`；交叉 `merge-tree provider×admin-ui` rc=0（树 `38f32f7…`，文本无冲突预测）；`merge-tree main×admin-ui` rc=0（树 `8c6cbc0…`） | **provider 合入后第二顺位，但须在新 main 上重做**：rebase/merge-tree 重演 + 其 step6 双侧对新基线重跑后才可合。语义复核点：admin-ui 新增 `harness/provider_status.py` 以 `{provider,kind,updated_at,backends,events}` 冻结契约归一状态文件（其 `backends[]` 子字段 health/load/migration_gate 等与 provider 的 `publish_dash_state` 子字段不同口径），合入后 step6 须验证归一对 provider dash 行的容忍（缺/多子字段降级不崩），不得只看文本干净 |
+| — | bootstrap-mergeprep（`merge/bootstrap-mergeprep-20261206=992d3d0`） | 其代码候选 `feat/colab-blocking-bootstrap-20261205=8825da3` 已于本 lane 实测为当前 main 祖先（`--is-ancestor` rc=0，代码已随 colab-bootstrap 合入落地至 `5f5372e`）；`merge-tree main×该分支` rc=0，合并树（`0625337…`）vs main 的 diff **仅** `reports/bootstrap-mergeprep-20261206.md` 一文件 | **不入代码合入队列**。main 写者可跳过/存档该分支，或选择性 cherry-pick 仅其报告文件（顺序无关、无代码影响）；严禁用该分支树覆盖现 main |
+| — | keepalive-mergeprep（`merge/keepalive-mergeprep-20261206=9cc9d13`） | 同上：代码候选同为 `8825da3`（已在 main）；`merge-tree main×该分支` rc=0，合并树（`ac52ca5…`）vs main 的 diff **仅** `reports/keepalive-mergeprep-20261206.md` 一文件 | **同上：不入代码合入队列**，可选仅 cherry-pick 报告文件，严禁用其（e9ddb03 基线）树覆盖现 main |
+
+串行纪律：main 写者一次只合一项、合后回读 main 头并按该项 §6/等价清单复验
+再下一项；plug-admin-ui 在 provider 合入后基线头变化，必须以新头重演，
+不得沿用其基于 `5f5372e` 的旧 merge-tree 树（`8c6cbc0…`）或旧双侧计数直接合入。
+
+## 6. 合入后第 6 步验证清单（串行 main 写者执行，含 HTTP 面端点清单与判据）
+
+前置记录：合入前 `ls-remote` 回读 pre-main 头 `H0`（本 lane 时点为 `5f5372e…`，
+写者以开刀时回读为准）与 prep 头 `Hp`；合入后回读 post-main 头 `H1` 全长留痕。
+构建只走租约/GitHub workflow，本清单不含本地 Docker 打包、不含部署（部署另行监督）。
+
+### 6.1 树与头一致性
+
+- [ ] `git diff --stat H0..H1` 文件面恰为 §2.2 的 12 文件（候选 11 + 本报告）；
+      若写者另加合入报告提交，其文件须单独登记，不得混入代码面。
+- [ ] `git diff H1..Hp -- harness tests` 为空（合入树 code/tests 与 prep rebase 头一致）；
+      `Hp` 的 rebase 头为 `79f6e5b`，其后 prep 提交仅本报告文件。
+- [ ] `merge-base(H0,H1)==H0` 且 H1 祖先链含 rebase 后六提交（`2722fbd…79f6e5b` 映射链）。
+
+### 6.2 定向套件 fresh（post-main 树）
+
+- [ ] `python3 -m pytest tests/test_executor_lease.py tests/test_provider_lifecycle.py tests/test_plug_provider_bootstrap.py tests/test_prized_provider.py tests/test_claim.py tests/test_kaggle_lease.py tests/test_modelscope_lease.py -q -p no:cacheprovider`
+      期望 **281 passed**（与 3656 §3 同口径；环境类差异须以 §6.3 对称差裁决，不以绝对数单独裁决）。
+      其中新增面计数：lifecycle 16 / bootstrap 14 / prized 17。
+
+### 6.3 全量双侧对账（post-main vs pre-main `H0` 同步重跑）
+
+- [ ] 同参数 `python3 -m pytest tests -q -p no:cacheprovider -rf`，按候选侧 60 文件
+      名排序切 10 段×6 文件（chunk09 可拆 09a snt2 9 例 + 09b 其余 110 例执行，
+      失败集并集口径等价）；基线侧缺失的 3 个新增测试文件记 N/A。
+- [ ] **判据（唯一裁决）**：失败集（`FAILED`/`ERROR` 去尾缀）逐名对称差 = 0。
+      3656/实施 lane 环境期望值（参考，非裁决）：post **25F/1347P** vs pre **25F/1300P**，
+      增量 +47；25 条失败类目：`test_admin_app` 1、`test_colab_auth` 7、`test_config` 1、
+      `test_env_report` 2、`test_login_finish` 3、`test_login_start` 4、`test_remote_runner` 2、
+      `test_run_remote` 5（根因：环境缺 `mcp_server_colab_exec` 等既有可选依赖）。
+- [ ] **时序 flake 处置**：`test_cpu_runner` 的 abort/timeout 用例在共享高负载落点
+      可单侧抖动（本 lane chunk02 实测：基线侧多一条 `test_timeout_kills_whole_process_group`，
+      子进程 1s 内未及写 pid 文件）。若对称差仅由该类计时用例构成，须在低负载窗口
+      重跑 chunk02 双侧复裁，不得以单轮抖动直接判 FAIL 或 PASS。
+- [ ] 记录执行环境：落点后端/hostname、`python3 --version`、HOME、是否全树检出
+      （sparse 缺 `kaggle/` 等目录会双侧同涨失败数，见本 lane §3 迁移续跑段）。
+
+### 6.4 HTTP 面端点清单与判据（先行清单，合入后按此核）
+
+本 diff 无新增监听型 HTTP 服务、无前端文件（§4 grep 0 证据），故无本地服务端点可 curl；
+出站/文件面判据如下，**不建 API Testing MCP collection、不跑浏览器面**，理由同 3656 §7：
+
+| 面 | 端点/契约（源码出处） | 合入后判据 |
+| --- | --- | --- |
+| Prized 出站（mock 契约） | 基址 `https://api.prized.dev/api/v1`（`harness/prized_provider.py:54`）：`POST /boxes`、`GET /boxes/{id}`、`POST /boxes/{id}/pause`、`POST /boxes/{id}/resume`、`DELETE /boxes/{id}`、`POST /boxes/{id}/auto-pause`、`GET /balance`、`POST /boxes/{id}/exec` | `test_prized_provider` **17/17 mock 全过**（create+poll、pause/resume/delete、balance/runway、4h 舰队余额门×2、503 退避 sleeps=[2.0,4.0] 与耗尽、auto_pause off、key 只从 0600 文件读且 0644 拒读、exec 秘密只在 `stdin_b64` 不进命令串）。无 key 文件/无真实 API 文档时**禁止 live 调用**（401 只证明无凭据，不证明代码对错） |
+| nonce-claim（既有 relay 面） | `POST /v1/executor/claim`（`harness/provider_bootstrap.py` 渲染产物，token_delivery=nonce-claim 时） | diff 未新增路由；判据为渲染面：`test_plug_provider_bootstrap` **14/14**，token 不进 unit/argv、只进 env 文件（0600）或 `write_file` 字节；第 6 步不发真实 claim（需 relay 租约环境，另行监督） |
+| dash 状态文件（非 HTTP） | `publish_dash_state(...)` 写 JSON 供池页读取（`harness/provider_lifecycle.py`） | 契约键 `{provider,kind,updated_at,backends,events}` 齐全且为旧扁平键超集；`updated_at==updated`（int 秒）；`backends[]` 子字段 `{name,state,exec_endpoint,region,size,balance:{amount,runway_h},provider,kind,profile,instance_id}`；`events[]={ts,kind,note}`；原子写 0600；文件内无 token。最小复现脚本（fakebox provider，3656 §4/复验 §6.2 原脚本口径）在 post-main 树复跑须全绿 |
+| pi 版本面（非 HTTP） | `provider_bootstrap.DEFAULT_PI_PACKAGE` / `executor_lease.DEFAULT_PI_PACKAGE` | 两处同为 `@earendil-works/pi-coding-agent@1.8.0`；默认 spec 渲染含 `PI_PACKAGE='...@1.8.0'`、`PI_VERSION='1.8.0'`，不含 `1.5.2` |
+| 监听面复核 | 变更 6 个 harness 文件 | grep `do_GET/do_POST/Flask/FastAPI/http.server/@app.` 计数仍为 **0**；post-main diff 若出现监听/前端文件，清单作废停步上报 |
+
+### 6.5 密钥面与收尾
+
+- [ ] 合入 diff 扫描 `ghp_`/`github_pat_`/`sk-…`/`PRIVATE KEY`/`password=`/长 Bearer 串 0 命中
+      （`prized_provider.py` 的 `self._api_key = api_key` 参数赋值不计字面密钥）；
+      凭据文件值不得进入提交/报告/日志。
+- [ ] post-main 双侧对称差非 0（非 flake）时：以 `H0` + prep rebase 头 `79f6e5b` 为回滚参照
+      回退本次合入，不得在合入刀内顺带改代码后直接宣 PASS（须新一轮双侧）。
+- [ ] 合入报告逐行记录：H0/Hp/H1 全长、§6.2 计数、§6.3 逐段表与总账、环境落点。
+
 ## 待完段（占位）
 
 1. §1 三头定位与漂移核对 —— 已完（见上）。
 2. §2 准备分支 rebase + merge-tree 预演 —— 已完（见上）。
 3. §3 双侧回测（rebase 后候选 vs 当前 main 基线同步重跑，失败集逐名对账）—— 进行中（10 段分块）。
 4. §4 偏离/限定复核 —— 轻量复核已完（见上），套件面待 §3 chunk05/06 结果回填。
-5. §5 合入就绪结论、与 colab-lab 其他待合入项的串行序建议 —— 待 §3。
-6. §6 合入后第 6 步验证清单（HTTP 面端点清单与判据）—— 待 §3。
+5. §5 合入就绪结论、与 colab-lab 其他待合入项的串行序建议 —— 串行序已落盘，结论待 §3 终局。
+6. §6 合入后第 6 步验证清单（HTTP 面端点清单与判据）—— 已落盘，待 §3 终局后终稿确认。
