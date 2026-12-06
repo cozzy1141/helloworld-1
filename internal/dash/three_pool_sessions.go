@@ -31,6 +31,14 @@ type sessionEvents struct {
 // loadSessionMetrics computes the 24h values from the raw lifecycle log. A
 // session is counted when it overlaps the window, including sessions started
 // before the cutoff and still running inside it.
+//
+// 口径（EffectiveMinutes）：按 session ID 分组、每会话至多一个开区间
+// （connected 指针串行化 CONNECT/RESUME→DISCONNECT/END），区间求和后跨
+// 会话相加——含迁移间隙与空闲连接时间，是「会话连接分钟」而非墙钟并集。
+// MIGRATE 事件本身不关区间、不重置 connected，其后的 CONNECT/RESUME 在
+// connected!=nil 时被忽略（见 measureSession），故无 DISCONNECT 的迁移
+// 不会双计、也不会多算一个 Starts 样本；有 DISCONNECT 的迁移则把迁移
+// 间隙计入 LossMin 而非 Minutes。开区间计到 now，区间起点以 cutoff 截断。
 func loadSessionMetrics(path string, now time.Time) map[string]sessionMetric {
 	groups := map[string][]sessionlog.Event{}
 	if path == "" {
