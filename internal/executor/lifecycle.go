@@ -17,7 +17,10 @@ package executor
 //   - balance：当前无厂商余额数据源，恒 null（待 provider 余额源接入）；
 //   - state 是生命周期状态（planned/onboarded/registered/draining/
 //     deregistered），与 health_ok（探活布尔）正交；
-//   - ts/updated_at 均为 RFC3339（Format(time.RFC3339)）。
+//   - ts/updated_at 均为 Unix 秒 int64（与 dash 消费端 ProviderStatus/
+//     ProviderEvent 的 int64、logparse 的 int ts 示例、colab-lab publish
+//     的 int 秒一致；旧 RFC3339 string 会使 typed int64 消费端整体
+//     unmarshal 失败而整份状态被跳过，故统一为 int 秒）。
 
 import (
 	"encoding/json"
@@ -50,7 +53,7 @@ func ValidLifecycleEvent(event string) bool {
 type StatusSnapshot struct {
 	Provider  string          `json:"provider"`
 	Kind      string          `json:"kind"`
-	UpdatedAt string          `json:"updated_at"`
+	UpdatedAt int64           `json:"updated_at"`
 	Backends  []BackendStatus `json:"backends"`
 	Events    []StatusEvent   `json:"events,omitempty"`
 }
@@ -91,17 +94,18 @@ type BalanceStatus struct {
 	RunwayH  float64 `json:"runway_h"`
 }
 
-// StatusEvent 是 events[] 的一条。
+// StatusEvent 是 events[] 的一条（ts 为 Unix 秒 int64）。
 type StatusEvent struct {
-	TS      string `json:"ts"`
+	TS      int64  `json:"ts"`
 	Event   string `json:"event"`
 	Backend string `json:"backend"`
 	Detail  string `json:"detail"`
 }
 
 // LifecycleLog 是日志 schema 的一行（onboard/offboard 输出与执行日志共用）。
+// TS 为 Unix 秒 int64，与 relay/sched 同形类型一致。
 type LifecycleLog struct {
-	TS        string `json:"ts"`
+	TS        int64  `json:"ts"`
 	Level     string `json:"level"`
 	Provider  string `json:"provider"`
 	Backend   string `json:"backend"`
@@ -120,19 +124,17 @@ func (l LifecycleLog) LogLine() string {
 	return string(raw)
 }
 
-func rfc3339(t time.Time) string { return t.Format(time.RFC3339) }
-
 // NewLifecycleLog 按 schema 造一行日志（ts 由调用方时刻决定，保证计划可测）。
 func (p Policy) NewLifecycleLog(ts time.Time, level, event, msg string) LifecycleLog {
 	return LifecycleLog{
-		TS: rfc3339(ts), Level: level, Provider: p.Provider, Backend: p.Name,
+		TS: ts.Unix(), Level: level, Provider: p.Provider, Backend: p.Name,
 		Kind: p.RuntimeCategory(), Event: event, Msg: msg,
 	}
 }
 
 // NewStatusEvent 同上，造状态 events[] 的一条。
 func (p Policy) NewStatusEvent(ts time.Time, event, detail string) StatusEvent {
-	return StatusEvent{TS: rfc3339(ts), Event: event, Backend: p.Name, Detail: detail}
+	return StatusEvent{TS: ts.Unix(), Event: event, Backend: p.Name, Detail: detail}
 }
 
 // HealthView 是填状态快照所需的健康/租约视图（调用方从探活结果投影，
@@ -186,7 +188,7 @@ func (p Policy) StatusSnapshotFor(state string, health *HealthView, updatedAt ti
 		events = []StatusEvent{}
 	}
 	return StatusSnapshot{
-		Provider: p.Provider, Kind: p.RuntimeCategory(), UpdatedAt: rfc3339(updatedAt),
+		Provider: p.Provider, Kind: p.RuntimeCategory(), UpdatedAt: updatedAt.Unix(),
 		Backends: []BackendStatus{bs}, Events: events,
 	}
 }

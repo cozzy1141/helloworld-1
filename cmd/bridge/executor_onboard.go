@@ -190,7 +190,7 @@ func runExecutorOffboard(polDir string, opts executor.Options, name string, cont
 		now := time.Now()
 		plan.Logs = append(plan.Logs, p.NewLifecycleLog(now, level, event, msg))
 		plan.Status.Events = append(plan.Status.Events, p.NewStatusEvent(now, event, msg))
-		plan.Status.UpdatedAt = now.Format(time.RFC3339)
+		plan.Status.UpdatedAt = now.Unix()
 	}
 
 	// 1) 排空：colab-control 按后端名键控（resident 同样生效，见 sched）。

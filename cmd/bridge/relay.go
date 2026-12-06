@@ -116,6 +116,10 @@ func cmdRelay(args []string) {
 	rs := relay.New(relay.Config{
 		Token: token, TokenSource: src, Backends: names, MaxConns: *maxConns,
 		BackendsSource: policySource, RegisterPaths: splitComma(*registerPaths),
+		// 单 relay 生产接线同样走纯 JSON 生命周期通道（flags=0，无时间戳
+		// 前缀）：与多 group 接线一致保证行首即 {。Provider 此路径无策略组
+		// 语义、留空（dash 侧按 backend 已知映射补齐），不冒充组厂商。
+		LifecycleLogf: pureJSONLifecycleLogf(os.Stderr),
 	})
 
 	// 先把所有端口占住再对外服务：任何一个起不来都应该整体失败，而不是带病运行。

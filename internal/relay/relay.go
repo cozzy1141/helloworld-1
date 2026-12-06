@@ -768,9 +768,11 @@ func New(cfg Config) *Server {
 
 // lifecycleLog 是日志 schema 的一行（与 executor.LifecycleLog 同形，
 // dash 只按字段名解析）：{ts,level,provider,backend,kind,event,session_id?,msg}。
+// ts 为 Unix 秒 int64，与 executor/sched 同形类型、dash logparse 的 int
+// ts 示例及状态 schema 的 int 秒口径一致。
 // event ∈ register|health|error（relay 只发这三类：注册到/断开/拒绝）。
 type lifecycleLog struct {
-	TS        string `json:"ts"`
+	TS        int64  `json:"ts"`
 	Level     string `json:"level"`
 	Provider  string `json:"provider"`
 	Backend   string `json:"backend"`
@@ -789,7 +791,7 @@ func (s *Server) logLifecycle(event, level, backend, msg string) {
 		kind = "leased"
 	}
 	line, err := json.Marshal(lifecycleLog{
-		TS: time.Now().Format(time.RFC3339), Level: level, Provider: s.cfg.Provider,
+		TS: time.Now().Unix(), Level: level, Provider: s.cfg.Provider,
 		Backend: backend, Kind: kind, Event: event, Msg: msg,
 	})
 	if err != nil {

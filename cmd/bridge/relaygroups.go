@@ -12,6 +12,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -27,6 +28,19 @@ import (
 	"github.com/stickland1101/bridge/internal/relay"
 	"github.com/stickland1101/bridge/internal/relayctl"
 )
+
+// pureJSONLifecycleLogf 返回生命周期行的纯 JSON 写出通道：flags=0 的
+// logger 只写行本身（+ 必要换行），不加标准 log 的时间戳前缀、不加
+// relay[<id>] 前缀。理由：生命周期行自带 ts（Unix 秒 int64），标准 log
+// 前缀纯属重复且破坏「行首即 {」的纯 JSON 契约——dash logparse 只对行首
+// { 走结构化路径，带前缀行会 fallthrough 到 legacy 文本解析而误判
+// inferred/colab（复验 3723 Item 5）。旧文本 relay 日志仍走 Logf 通道
+// （带时间戳 relay[<id>] 前缀），不受此通道影响。
+// 用 Print 而非 Printf：行内 % 等字符按字面输出，不作格式串解释。
+func pureJSONLifecycleLogf(out io.Writer) func(string) {
+	l := log.New(out, "", 0)
+	return func(line string) { l.Print(line) }
+}
 
 type relayGroup struct {
 	id     string
@@ -101,9 +115,10 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 		// provider 推导的 register-<provider> 别名（legacy 组为空，只有默认路径）。
 		RegisterPaths: executor.RegisterPathsFor(pols),
 		// 生命周期日志 schema：组内 provider 一致时填（一组多厂商留空），
-		// 日志行走无 "relay[<id>]" 前缀的通道，保持纯 JSON 可解析。
+		// 日志行走无时间戳前缀、无 "relay[<id>]" 前缀的纯 JSON 通道
+		// （pureJSONLifecycleLogf，flags=0），行首即 { 可结构化解析。
 		Provider:      groupProvider(pols),
-		LifecycleLogf: func(line string) { log.Printf("%s", line) },
+		LifecycleLogf: pureJSONLifecycleLogf(os.Stderr),
 		DeathSink:     death,
 		Logf: func(format string, args ...any) {
 			all := make([]any, 0, len(args)+1)

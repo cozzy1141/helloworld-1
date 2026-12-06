@@ -35,6 +35,10 @@ func TestSchedLifecycleDrainLogs(t *testing.T) {
 		if row["event"] != "drain" || row["backend"] != "prized" || row["kind"] != "resident" {
 			t.Fatalf("行不对: %v", row)
 		}
+		// ts 为 Unix 秒 int64（JSON number），与 executor/relay 同形（Item 6）。
+		if ts, ok := row["ts"].(float64); !ok || ts <= 0 {
+			t.Fatalf("ts 应为正数 Unix 秒（number）: %v (%T)", row["ts"], row["ts"])
+		}
 	}
 	if !strings.Contains(lines[0], "drain set") || !strings.Contains(lines[1], "drain cleared") {
 		t.Fatalf("排空/恢复语义行: %v", lines)

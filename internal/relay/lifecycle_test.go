@@ -67,6 +67,10 @@ func TestLifecycleRegisterAndDisconnectLines(t *testing.T) {
 	if _, ok := row["ts"]; !ok {
 		t.Fatalf("缺 ts: %v", row)
 	}
+	// ts 为 Unix 秒 int64（JSON number），三发射面契约一致（Item 6）。
+	if ts, ok := row["ts"].(float64); !ok || ts <= 0 {
+		t.Fatalf("ts 应为正数 Unix 秒（number）: %v (%T)", row["ts"], row["ts"])
+	}
 	m.Close()
 	hrow := find("health")
 	if hrow == nil {
