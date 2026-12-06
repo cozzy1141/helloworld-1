@@ -103,3 +103,23 @@ mergeprep 结论只对旧基 `17d62c0` 有效；main 已前进 8 提交（vault-
 - 续推点复核：候选 / 预备 / 本刀对当前 main 的祖先校验仍均 rc=1（未合入、无新漂移）；`merge-tree(main c0b5e22 × c206199)` 重演 **rc=0，结果树同为 `948bdcec7ed3d2a6c06c5d80597f521bbb86494e`**，与迁移前预测逐字节一致。后续在新租约重建本地预合并（同父母合同、同树）并跑双侧 typecheck + 定向 + 全量逐名对账，门禁全绿且终推前 main 未漂移才推 main 一次。
 
 （seg2c 检查点；重演对账见 seg2d。）
+
+## seg2d · 新租约重演双侧对账（基线 main `c0b5e22`）
+
+- 预合并（本地测试载体）：`main(c0b5e22) --no-ff × 287b86d` → `36eb659a55f4f3cf8950b49a0648374cc8fb6978`，树 `e76dcd64b206666632202daaa1806a2526962737` = merge-tree 预测树。双工作树 detached 重建（1315 / 1349 文件），两侧 `package.json`/`package-lock.json`/跑器哈希同 seg2；合入侧 `npm ci` 273 包 rc=0，main 侧软链复用。
+
+| 门 | main `c0b5e22` | 合入侧 `36eb659` |
+|---|---|---|
+| `npm run typecheck:app` | rc=0，0 诊断（183 s） | rc=0，0 诊断（178 s） |
+| 定向（仅合入侧） | — | probe **17/17**、subagent backtest **ALL PASS 13/13**、oracle **67/67**、vault K9 套件 **9/9**（含 c0b5 修复面） |
+| 全量 `run_oa_wave3_full_suite.sh` | **634 / 633 / 0 / 1**（711 s；日志 151069 B / sha256 `781c438e…`） | **639 / 638 / 0 / 1**（431 s；日志 152156 B / sha256 `c836f30b…`） |
+
+逐名对账：失败集对称差 **∅**、skip 集对称差 **∅**（同名 1 项 BLOCKED-CODEKNIFE）、`only_main=∅`、`only_cand` 恰 5 例 D2（同 seg2 名单）。本对仅对基线 `c0b5e22` 有效。
+
+## seg2e · main 二次漂移发现与停手（5508d80）
+
+- seg2d 跑完、拟写终推段时 `ls-remote` 发现 main 再次漂移：`c0b5e22` → **`5508d80880a67e68aeead0acb9551702e0f07293`**。未推 main、未抢写；`36eb659` 预合并（父 `c0b5e22`）作废，不作终推对象。
+- 漂移内容：dark-residual 合入一链 10 提交（`cb04f6b..5508d80`，含合并提交 `6eca8e2` 与 seg-final 文档提交），改动面 `src/index.js` + dark 测试两件 + 两份报告，与候选文件集**交集为空**；其报告载明 Actions run `47594515808`（head `6eca8e2`）success。
+- 重判：候选 / 预备 / 本刀对新 main 祖先校验仍均 rc=1（P1 未被他人合入）；`merge-tree(5508d80 × 287b86d)` **rc=0，结果树 `709bc3b1b5c5956ec74ebb2096a3c1b32c82d17b`**。处置：对 `5508d80` 重建预合并并整轮重跑双侧门禁（seg2f），终推前最后一刻再核 main。
+
+（seg2d/e 检查点；5508 对重跑见 seg2f。）
