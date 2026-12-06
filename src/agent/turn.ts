@@ -353,6 +353,11 @@ export async function runGenerationTurn(input: GenerationTurnInput): Promise<Age
 
   const config: AgentLoopConfig = {
     model: input.model,
+    // OA-GAP-Q5: this turn drives `agentLoop()` directly (not Agent.prompt),
+    // so Agent.createLoopConfig's reasoning derivation never runs here. The
+    // resolved level must be forwarded explicitly or it would silently
+    // stay off — `undefined` for off, the level itself otherwise.
+    reasoning: thinkingResolution.resolved === "off" ? undefined : thinkingResolution.resolved,
     convertToLlm: agent.convertToLlm,
     transformContext: agent.transformContext,
     getApiKey: agent.getApiKey,

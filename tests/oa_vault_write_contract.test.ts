@@ -76,6 +76,7 @@ function baseSettings(apiKey: string): AppSettings {
     provider: DEFAULT_PROVIDER,
     modelId: DEFAULT_MODEL_ID,
     baseUrl: DEFAULT_GATEWAY_BASE_URL,
+    thinkingLevel: "off",
     apiKey,
   };
 }
@@ -234,7 +235,7 @@ test("storage scan: a full write cycle leaves no secret-class plaintext anywhere
 
 test("contract projection: persisted settings/servers are structurally secret-free", () => {
   const projected = persistedSettings(baseSettings(W1_KEY));
-  assert.deepEqual(Object.keys(projected).sort(), ["baseUrl", "modelId", "provider"]);
+  assert.deepEqual(Object.keys(projected).sort(), ["baseUrl", "modelId", "provider", "thinkingLevel"]);
   assert.ok(!JSON.stringify(projected).includes(W1_KEY));
   assert.equal(payloadCarriesSecret(JSON.stringify(projected), W1_KEY), false);
   assert.equal(payloadCarriesSecret(`{"leak":"${W1_KEY}"}`, W1_KEY), true, "guard detects a regression");

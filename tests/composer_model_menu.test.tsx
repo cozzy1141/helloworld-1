@@ -170,6 +170,7 @@ test("Composer presets resolve to real registry models and only overwrite provid
     provider: "other",
     modelId: "other-model",
     baseUrl: "https://custom.example/v1",
+    thinkingLevel: "low",
     apiKey: "keep-me",
   };
   const switched = applyComposerModelPreset(settings, "Hy4 flash");
@@ -177,6 +178,7 @@ test("Composer presets resolve to real registry models and only overwrite provid
     provider: "openrouter",
     modelId: "tencent/hy4-flash",
     baseUrl: "https://custom.example/v1",
+    thinkingLevel: "low",
     apiKey: "keep-me",
   });
   assert.equal(applyComposerModelPreset(settings, "Unknown"), undefined);
@@ -237,6 +239,7 @@ test("switching the Composer menu changes the upstream model field and keeps x-o
         provider: "deepseek",
         modelId: "deepseek-v4-pro",
         baseUrl: GATEWAY,
+        thinkingLevel: "off",
         apiKey: KEY,
       });
 

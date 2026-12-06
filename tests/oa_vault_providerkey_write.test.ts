@@ -223,7 +223,7 @@ test("K6: public settings storage never carries the sentinel", async () => {
     assert.ok(!value.includes(SENTINEL), "persisted settings payload must not contain key material");
   }
   const stored = JSON.parse(storage.data.get("oa-wave3-settings-v1") ?? "{}") as Record<string, unknown>;
-  assert.deepEqual(Object.keys(stored).sort(), ["baseUrl", "modelId", "provider"]);
+  assert.deepEqual(Object.keys(stored).sort(), ["baseUrl", "modelId", "provider", "thinkingLevel"]);
 });
 
 const WRONG_PASS = "wrong-passphrase-sentinel";
