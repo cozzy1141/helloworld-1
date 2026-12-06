@@ -468,8 +468,19 @@ export function createStreamFnSummaryGenerator(
     const stream = streamFn(
       model,
       {
+        // Both shapes, matching the normal generation context: pi-ai's
+        // completions adapter reads the system prompt from the message
+        // stream (role=system), while responses/anthropic adapters read
+        // `context.systemPrompt` — the gateway provider's streamSimple does
+        // not fold the field into messages (compat `completeSimple` does,
+        // which is why `createPiSummaryGenerator` can pass the field only).
         systemPrompt: request.systemPrompt,
         messages: [
+          {
+            role: "system",
+            content: request.systemPrompt,
+            timestamp: Date.now(),
+          },
           {
             role: "user",
             content: [{ type: "text", text: request.promptText }],
