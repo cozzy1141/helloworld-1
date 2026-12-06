@@ -49,3 +49,40 @@ mergeprep 结论只对旧基 `17d62c0` 有效；main 已前进 8 提交（vault-
 - 串行纪律：合入前再次 `ls-remote` 核 main 未漂移（仍 `94be2cf…`）才许只推 main 一次；推送被拒（他人抢先）即停、重判状态，禁 force。
 
 （seg1 检查点；seg2 双侧对账见下。）
+
+## seg2 · 本地预合并 + 双侧对账（对当前 main 整轮重跑）
+
+### 预合并（本地、未推 main）
+
+- 再次 `ls-remote` 核 main 仍 `94be2cfe2e13695772e28451a13b750d9e086628` 后，本地以 `--no-ff` 合入工作分支尖 `613a3ea`，得预合并提交 `a4722158dda5143ecfa38d3c3f395eb444a5b9bb`（父：`94be2cf` + `613a3ea`），树 `295f5fca0c588e5986c4b977555b4800811f46fc` **与 seg1 的 merge-tree 结果树逐字节一致**，零冲突。该提交仅作受测载体；seg2 报告写定后，终推的 merge 提交以 seg2 后工作尖为第二父重建，终树相对受测树仅差本报告 seg2 段（终稿在工作分支补记实际 merge 提交与终树，并验非报告文件 diff 为空）。
+- 双工作树：main 侧 detached `94be2cf`（树 `f6d47931ebe6a0b0c8f7475703ccb479ec227a95`），合入侧 detached `a472215`（树 `295f5fca…`，1315 / 1349 文件）。两侧 `package.json`（sha256 `48b4086f…`）、`package-lock.json`（`b512dbc7…`）、跑器 `tests/run_oa_wave3_full_suite.sh`（`1f4aa2da…a9846`）逐字节一致；`npm ci`（273 包，rc=0）装于合入侧，main 侧软链复用。合入侧非报告 diff 面恰为候选代码 6 文件：`public/assets/index-9ef2b59f40.js`、`scripts/patch_subagent_usage_rec.py`、`src/app/wave3-app.tsx`、`src/providers/subagentUsage.ts`、`tests/providers_subagent_usage.test.ts`、`tests/subagent_usage_rec_backtest.py`。
+
+### typecheck 与定向（合入侧）
+
+| 门 | main `94be2cf` | 合入侧 `a472215` |
+|---|---|---|
+| `npm run typecheck:app` | rc=0，0 诊断（217 s） | rc=0，0 诊断（171 s） |
+| `node scripts/probe_pi_retry_taxonomy.mjs` | — | **17/17 PASS**，rc=0 |
+| `python3 tests/subagent_usage_rec_backtest.py` | — | **ALL PASS（13/13）**，rc=0 |
+| `python3 tests/session_entries_v49_backtest.py --js public/assets/index-9ef2b59f40.js --baseline-js tests/fixtures/legacy-index/index-96f833cf00.js` | — | **67/67 PASS**，rc=0 |
+
+### 双侧全量（同跑器、同 Node v22.23.4、隔离 OUT）
+
+| 项 | main `94be2cf` | 合入侧 `a472215` |
+|---|---|---|
+| tests / pass / fail / skipped | **634 / 633 / 0 / 1** | **639 / 638 / 0 / 1** |
+| 本地日志（字节 / sha256 前缀） | 151547 / `11ac372e21e0…` | 152377 / `249e5ad1f2ba…` |
+| 全程耗时 | 821 s | 540 s |
+
+逐名对账（解析 TAP 的 `ok/not ok N - <name>` 全名集）：
+
+| 集合 | 结果 |
+|---|---|
+| 失败集对称差（main △ 合入侧） | **∅（0）**——两侧失败集均为空 |
+| skip 集对称差 | **∅（0）**——两侧同名同 1 项：`A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]` |
+| `only_main`（仅 main 有的测试名） | **∅** |
+| `only_cand`（仅合入侧新增） | **5 例**，全为 D2 子代理用量面，与 mergeprep seg2 同名同集：`legacy direct result with rec.usage is recorded under a synthesised id`、`legacy direct result without usage still records nothing`、`subagentRunFromResult reads v26 registry and legacy direct shapes`、`wave3 services wire the subagent sink and wrap a host runtime`、`wave3 services without a host runtime still expose the sink` |
+
+计数较 mergeprep 旧基（625→634）多出的 9 例是 main 前进的 vault-keyfix 新测试，两侧同列。**双侧对账判定：失败集逐名对称差 = 0，满足推 main 门禁。**
+
+（seg2 检查点；seg3 终推与回读见下。）
