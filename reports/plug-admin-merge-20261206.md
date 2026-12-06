@@ -263,8 +263,13 @@ version_diff 与 full-03 flake 复裁在本落点 fresh 补跑。第三次会话
 
 - 候选 `full-snt2-8`：**rc=0，8 passed, 1 deselected in 782.91s**
   （`tests/test_snt2_hazard_estimator.py --deselect …::test_version_diff`，
-  timeout 2400s 内完成）。基线 snt2-8、双侧 version_diff、full-03 复裁
-  逐字读数见后续分块补记（本段推送时点进行中）。
+  timeout 2400s 内完成）。
+- 基线 `full-snt2-8`：**rc=0，8 passed, 1 deselected in 835.27s**
+  （timeout 2400s 内完成，起点 load1=9.30）。
+- snt2-8 段失败集对称差 = **0**（双侧均无 FAILED/ERROR，passed 绝对数同为 8，
+  deselected 同为 version_diff 1 例）。
+- version_diff 双侧对称 2400s 与 full-03 flake 复裁逐字读数见后续分块补记
+  （本段推送时点：候选 version_diff 已启动）。
 
 ## 4. FF 推 main 与部署车清单（待执行）
 
