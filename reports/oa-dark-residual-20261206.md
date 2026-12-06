@@ -1,10 +1,11 @@
-# one-agent 深色残留高饱和面修复 — OA-DARK-RESIDUAL-PARTIAL (seg3 checkpoint; baseline rerun pending, seg-final supersedes)
+# one-agent 深色残留高饱和面修复 — OA-DARK-RESIDUAL-DONE
 
 Base: `main` @ `17d62c0b5038733ca23ccd5762e3887ba01f2042`
 Branch: `fix/oa-dark-residual-20261206` (branch-only; `main` untouched, no deploy,
 no `build:wave3` local packaging; local `wrangler dev --local` only for seg3)
 Commits: seg0 `2a7bbb8` Gate0 skeleton → seg1 `0daeef5` implementation →
-seg2 `4672d67` tests → seg2-evidence `f7eb586` → seg-final this report commit.
+seg2 `4672d67` tests → seg2-evidence `f7eb586` → seg3-evidence `8cce718` →
+seg-final this report commit.
 Each segment was pushed and `ls-remote` read back before the next began;
 `main` stayed `17d62c0` throughout (final readback below / in commit history).
 
@@ -101,7 +102,7 @@ runner `tests/run_oa_dark_residual_20261206.sh`:
   | Run | tests | pass | fail | skipped | rc |
   |---|---|---|---|---|---|
   | baseline `main@17d62c0` (run 1) | 625 | 623 | 1 | 1 | 1 |
-  | baseline `main@17d62c0` (run 2, rerun) | 625 | in progress at this checkpoint | — | 1 | — |
+  | baseline `main@17d62c0` (run 2, rerun) | 625 | 624 | 0 | 1 | 0 |
   | candidate `fix/oa-dark-residual-20261206` | 631 | 630 | 0 | 1 | 0 |
 
   Per-name TAP diff (candidate vs baseline run 1): names-only-in-candidate =
@@ -111,10 +112,11 @@ runner `tests/run_oa_dark_residual_20261206.sh`:
   (`2351ms > 1800ms` wall-clock) under heavy shared-box load
   (load ~17–22 on 2 cores): the same test passed in the candidate full run
   and passed **3/3 isolated reruns on baseline** (2/2 each,
-  `oa_obs12_retry_banner`). Run 2 above is the baseline full-suite rerun taken
-  to resolve that flake at full-suite level; its result is recorded in the
-  seg-final commit superseding this checkpoint. This lane touches no
-  OBS/banner code path.
+  `oa_obs12_retry_banner`). Baseline run 2 (full rerun, isolated OUT) then
+  passed that test at full-suite level (`ok 264`, 625/624/0/1, rc=0).
+  Effective failure sets are therefore both ∅: **failure-set symmetric
+  difference = ∅**, pass-only-in-candidate = exactly the 6 new R-tests,
+  pass-only-in-baseline = ∅. This lane touches no OBS/banner code path.
 
 ## seg3 — real-browser evidence (agent-browser, local Worker only)
 
@@ -178,4 +180,4 @@ runner `tests/run_oa_dark_residual_20261206.sh`:
   the existing container/lab suites (10/10 above).
 - No other worker pages (`/sandbox`, `/preview`, logs) were changed.
 
-OA-DARK-RESIDUAL-PARTIAL
+OA-DARK-RESIDUAL-DONE
