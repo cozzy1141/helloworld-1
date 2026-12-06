@@ -100,5 +100,7 @@ Lane: merge lane（串行 main 写者，本仓唯一写者；本合入优先于�
 | aggregator 单测 | 候选树本地 10/10 OK；Actions head 侧 10/10 OK |
 | 冲突处理 | 无冲突（merge-tree rc=0，rebase 3/3 干净重放，无手工改写） |
 | 实际后端与 hostname | executor/remote（pi-remote），hostname=`bfc9cc765b0e` |
+| 报告提交链 | FF 点 `46fc105`（报告 v1 入 main）→ seg3 正文 `f24f6a9`（docs-only，推 main 后回读一致）→ 本收尾节所在提交紧随其后的 docs-only 提交（其 SHA 以推送后 `ls-remote` 回读为准，文件内不自引用） |
+| 最终 main 头 | 以本收尾节推送后的 `ls-remote` 回读为准（FF 点 `46fc105…`、正文点 `f24f6a9…` 见上；部署状态仍为未部署） |
 
 MCP-BROKER-MERGE-DONE
