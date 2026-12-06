@@ -124,4 +124,34 @@
 - 定向渲染断言（临时测试，运行后删除、未提交）：`RenderAntigravitySpec("antigravity-remote")` 解析后 `version==0.1.27`、`spec.binary.linux-x86_64.sha256==72968c13…` → PASS。
 - 全仓一致性 grep：非报告 `.go` 中 `0.1.27` 仅出现在 spec.go（2 处）+ driver_antigravity.go 注释；无残留 `0.1.26`、无残留 64-zeros 占位。
 
-<!-- CONTINUE -->
+## 6. 最终远端状态
+
+- 远端 main（最终头）：`ac0fd9c8ef014a9c7f2f067f705961a0303bda95`（含升版 + S4 回填提交）。
+- tag `v0.1.27`：对象 `c0c56cc…` → 解引用 `4543168fa5094aa1c07d08feeecda9d9c43328e9`（S3 合入头）。
+- 最终头 docker run `47712596795`（headSha=ac0fd9c）：`success`，control/relay/executor 均 success。
+- 最终头 GHCR（真实 sha 镜像，推荐部署用）：
+
+| 仓库 | tag | http | digest | rev 标签 |
+| --- | --- | --- | --- | --- |
+| `ghcr.io/stickland1101/bridge-control` | `ac0fd9c` | 200 | `sha256:daf79fdc88dbd2a9336e47e1fefd19235f78cec1c215b872ad00da5b700e773e` | `ac0fd9c8ef014a9c7f2f067f705961a0303bda95` ✅ |
+| `ghcr.io/stickland1101/bridge-relay` | `ac0fd9c` | 200 | `sha256:20af5f6c1a5ab56e6a3e6c45b1b6cc666ebc9980654ce4ecf1298b809287b533` | `ac0fd9c8ef014a9c7f2f067f705961a0303bda95` ✅ |
+
+> 镜像选择：`:ac0fd9c`（最终头）已将真实 sha `72968c13…` 编译入 spec 默认值；`:4543168`（S3 头）为占位 sha但部署时 spec 会由 dist tarball 重渲染。两者均可部署；**推荐 `:ac0fd9c`** 以获得仓内 pin 与镜像内默认值完全自洽。
+
+## 7. 控制面部署清单（监督在 DONE 后执行；本刀不部署）
+
+1. **拉 GHCR 新镜像**：`bridge-control` / `bridge-relay` 拉 `:ac0fd9c`（rev 标签 == 最终主头，真实 sha 已内置）。
+2. **relay/control 重建**：`docker run` 必须带 `-e HOME=/home/bridge`；**不要使用 `compose.relay.yml`**（会覆盖 HOME）；**保留镜像 entrypoint**。
+3. **acp-remote 0.1.27 dist 发布**：将 `acp-remote.tar.gz`（sha256 `72968c13…`）发布到 18766 白名单目录（`http://127.0.0.1:18766/acp-remote.tar.gz`）；用 `scripts/update-remote-specs.py` 从该 tarball 重渲染 spec（spec sha == `72968c13…`）；registry 指向 `ghcr.io/stickland1101/bridge-{relay,control}:ac0fd9c`（digest 见 §6）；**重灌 agent 缓存**（清旧 0.1.26 / 旧 sha 缓存条目）。
+4. **冒烟**：真 pi 会话 `end_turn`（断言输出含 `rawInput` 与 `content`、不含 `[Terminal:` 占位）+ stopReason 守卫面（合法 stopReason 正常；非法 stopReason 被守卫拒/纠正）。
+5. **第6步重试注入会话**：retry 注入不误关会话；非法 stopReason 改写面生效。
+6. **删旧镜像**：清理旧 0.1.26 / 旧 sha 的 GHCR 本地镜像与缓存。
+
+## 8. 完成判定自检
+
+- 最终文本含 marker ✅（见文末）
+- 远端 main 含升版（`7e1f3fd` 经 merge `4543168`）与回填提交（`ac0fd9c`）✅
+- tag `v0.1.27` 在远端 ✅
+- 报告含双侧对称差 0（§3）与产物 sha 双路一致（§5）✅
+
+ACP-REMOTE-0127-DONE
