@@ -44,5 +44,47 @@
 | T7 | `wave3-app.tsx` 发送点连带面（turn.ts 之外） | 装配 `getGenerationTools` 传 `getTools` | 传 `queues/compaction/onCompaction` + busy/steer 改线 | wave3 选择面未落地（现仅 settings 字段+turn 入参） | 会话行导出/树动作+转录按叶投影 | wave3 为最高碰撞文件：候选×Q4 共 6 组标记、main×Q4 2 组（对 P1R）。合入序见 seg3，逐组人工并集，禁整文件 ours/theirs |
 
 
+## seg2 closeout 逐文件 diff、合入文件面与禁区、生产面只读核对（本 lane 实测 2026-12-06T03:07Z）
+
+`git diff --stat/--name-status origin/main...origin/prep/oa-vault-obs1-closeout-20261206` 实测：16 文件、+274 行（文本 260+14）、`src/tests/worker/public/scripts` 变更文件数 **0**；closeout 6 提交（`8a627de` seg0…`684f367` seg3）全为 docs/evidence，无一代码提交。merge-base 即现 main，故三点/两点 diff 逐值相同。
+
+### 逐文件面（合入时须逐一对齐，blob 以 ls-tree 回读）
+
+| # | 路径 | B | blob 前缀 | 合入校验 |
+|---|---|---|---|---|
+| 1 | `reports/oa-vault-obs1-closeout-20261206.md` | 26,927 | `69e6868d` | 终判 `OA-VAULT-OBS1-CLOSEOUT-DONE` 在文末；合入树中该文件须与此 blob 逐字节同（除合入刀追加漂移注记外） |
+| 2 | `reports/evidence-oa-vault-obs1-closeout-20261206/screenshots.sha256` | 1,249 | `692f5032` | 14 行 sha256 清单，相对路径以 screenshots 目录为基 |
+| 3–16 | `…/screenshots/01-initial.png` … `14-cleaned-initial-again.png` | 41,375–70,886 | 见 closeout seg2b 表 | `03` 与 `06` 同 blob `0db81dfa`（同图同 sha `ba30e43a…`，解锁态两面）；其余 12 图 blob 互异。合入后在合入树跑 `sha256sum -c ../screenshots.sha256` 须 14/14 OK（本 lane seg4 已在演练树实跑） |
+
+文件面归类：文本报告 1 + sha 清单 1 + PNG 14 = 16。无源码面、无测试面、无 bundle 面、无 worker 面——合入 diff 的任何 `src/`/`tests/` 行即判越界（见禁区）。
+
+### 合入文件面（可合）vs 禁区（禁合/禁碰）
+
+可合（串行单 main 写者，序见 seg3）：closeout 上述 16 文件；其后两份 verify 报告单文件（`verify/oa-vault-prod-rerun2-20261206@919c0af:reports/oa-vault-prod-rerun2-20261206.md` 13,703 B、`verify/oa-vault-obs1-prod-rerun2-20261206@7b3651e:reports/oa-vault-obs1-prod-rerun2-20261206.md` 13,312 B，均对 `cbf8b43` merge-tree rc=0、树 `f4536b0…`/`da4eb07…`）；P1 verify 3751 终稿（其 seg2–4 完成后，reports-only 10 文件面，当前 tip `8813223` 仅 seg1）。
+
+禁区（本合入任务书内一律禁）：`merge/oa-p1-merge-20261206@bceb063`（seg0-only，已被 relay 取代，closeout R5c）；部署前旧尝试 `verify/oa-vault-obs1-prod-rerun-20261206` seg0 支；任何 `src/**`/`tests/**`/`worker/**`/`public/assets/**` 顺带变更（尤其 `wave3-app.tsx`、`turn.ts`、`settings.ts`——vault 写路径与 OBS-1 代码已在 main `cbf8b43` 祖先链内，见 closeout E5，本次合入只带证据不带代码）；同名路径双加（合入前 `git ls-tree main -- reports/oa-vault-obs1-closeout-20261206.md reports/oa-vault-prod-rerun2-20261206.md reports/oa-vault-obs1-prod-rerun2-20261206.md` 须皆空）。
+
+### 生产面只读核对清单（本 lane GET-only 实测，https://agent.stickland.top，2026-12-06T03:07:46–54Z，curl）
+
+| # | 核对面 | 请求 | 实测 | 与 closeout seg2b（02:35Z）对位 |
+|---|---|---|---|---|
+| P1 | 入口 | `GET /` | 200，3,263 B，标题 `one agent · 浏览器里的个人智能体`，etag `e41b9a5c…`（与 closeout bundle etag 同源）、入口 `assets/wave3-app-Dijh9RIt.js`+`assets/pi-logger-c5fd8d090d.js` | 同名同面 |
+| P2 | 线上 bundle 身份 | `GET /assets/wave3-app-Dijh9RIt.js` | 200，1,053,776 B，sha256 `8160499f6319dd769b1d5eb3ce7a1d70270d523ace70de177be69b1643c3f6bd` | 逐值同（`8160499f…3f6bd`） |
+| P3 | vault 标记组（bundle 内计数） | 本地 grep -o（上行下载件） | `VAULT_KEY_WRITE_FAILED`=3、`金库未解锁或不可写`=1、`OA_PROVIDER_API_KEY`=2、`OA_VAULT_VERIFIER`=1、`credential resolution failed`=1、`UNKNOWN_KEY`=5、`VAULT_LOCKED`=2 | 与 closeout seg2b 逐值同 |
+| P4 | P1 标记组 | 同上 | `__piSubUsageSinkAttached`=1、`legacy-sub-`=2、`__piSubRuntime`=1、`generation-stop`=4 | P1 三标记逐值同（`generation-stop` 为本 lane 补计，closeout 未列此项） |
+| P5 | 旧 bundle exit | `GET /assets/wave3-app-wVuegqX5.js` | **404** | 同（入口已切换、非双活） |
+| P6 | 深色面在线 | `GET /container` `/lab` | 均 200（19,103 B / 31,068 B）；均含 `localStorage.getItem('oa-theme')` boot×1；`--oa-` 引用 74 / 107；`PLAN.md` 计数 0 | 与 closeout/3705 值逐一同 |
+
+### NOT-TESTED 边界（本 lane 如实标注，不以引用充实测）
+
+| 面 | 本 lane | 依据/归属 |
+|---|---|---|
+| `POST /api/proxy` 哨兵 401、`POST /api/logs/ingest` probe 200 | **NOT-TESTED**（GET-only 纪律，含 ingest 写面） | closeout seg2b curl 等价实测（02:35Z 401 `new_api_error` / ingest `written=1`）+ 3709 浏览器面引证；合入后第 6 步由复验刀重跑（seg3 清单 B 面） |
+| 浏览器 vault 真任务（创建/锁定/错口令/解锁）、Stop/Retry、IDB 双条目、console/network、PLAN DOM 九词条 | **NOT-TESTED**（本租约无 agent-browser，未装） | closeout seg2a（02:29–02:34Z，session `oa-vault-closeout`，14 图）+ 3709 五面 PASS 引证；合入后第 6 步清单 A 面（seg3）要求新部署上重跑 |
+| 真实密钥生成成功、真实长流中途 Stop 部分文本 | **NOT-TESTED**（禁写生产密钥） | closeout R2/R3 保留项，仅真实凭据 lane 可验，哨兵面不替代 |
+| 本地构建与线上 bundle 逐字节 cmp | **NOT-TESTED**（本任务禁本地打包） | closeout seg2b 已证 `main@cbf8b43`+reports 树构建同名同 sha；reports-only 合入不改变构建面，合入刀在部署后以线上 sha 对位（seg3） |
+| 全套件双侧 | **NOT-TESTED**（本 lane 只跑定向，见 seg4） | 3751 seg1 已给出 5508 vs cbf 双侧数（645 面）；本合入的双侧口径写 seg3，执行归合入刀 |
+
+
 ## 待填章节（续）
-2-5 见后段。
+3-5 见后段。
