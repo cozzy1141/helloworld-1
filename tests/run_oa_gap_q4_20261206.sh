@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # OA-GAP-Q4 directional suite: compile src + the Q4 tests (turn-level
-# compaction/steering + Wave3 jsdom live path) to a temp dir and run them
-# with Node. Same harness shape as run_oa_obs1_stopretry_20261205.sh.
+# compaction/steering + Wave3 jsdom live path + F4 overflow shell face)
+# to a temp dir and run them with Node. Same harness shape as
+# run_oa_obs1_stopretry_20261205.sh.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,6 +18,7 @@ mapfile -t SRC < <(find src -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*
   "${SRC[@]}" \
   tests/oa_gap_q4_compaction_steering.test.ts \
   tests/oa_gap_q4_wave3_live.test.tsx \
+  tests/oa_gapq4_f4_overflow.test.tsx \
   tests/oa_obs1_stopretry_20261205.test.tsx \
   --outDir "$OUT" --rootDir . \
   --target ES2022 \
@@ -41,4 +43,5 @@ export OA_REPO_ROOT="$(pwd)"
 node --test \
   "$OUT/tests/oa_gap_q4_compaction_steering.test.js" \
   "$OUT/tests/oa_gap_q4_wave3_live.test.js" \
+  "$OUT/tests/oa_gapq4_f4_overflow.test.js" \
   "$OUT/tests/oa_obs1_stopretry_20261205.test.js"
