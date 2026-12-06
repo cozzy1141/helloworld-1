@@ -657,9 +657,10 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const openSessionRecord = (record: { opencodeSessionId?: string; id: string; jsonl: string }) => {
     abortRef.current?.abort();
     busyRef.current = false;
-    // Header-preserving restore: `fromJsonl` alone drops the typeless header
-    // line, and the next save would then write a session with no
-    // opencodeSessionId in its payload (see `restoreSessionManager`).
+    // Header-preserving restore: the helper re-attaches the typeless header
+    // line (and falls back to the record id), so the next save never writes
+    // a session with no opencodeSessionId in its payload (see
+    // `restoreSessionManager`; since OA-GAP-Q6 `fromJsonl` also retains it).
     const restored = restoreSessionManager(record.jsonl, services.systemPrompt, record.opencodeSessionId || record.id);
     setManager(restored);
     setActiveSessionId(record.opencodeSessionId || record.id);

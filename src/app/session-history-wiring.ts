@@ -112,10 +112,11 @@ const defaultDecode: HistoryDecoder = (jsonl) => {
 /**
  * The typeless first line a session JSONL starts with (`{"opencodeSessionId":…}`).
  *
- * `SessionManager.toJsonl()` emits it, but `parseSessionJsonl()` skips every
- * line without a `type`, so `SessionManager.fromJsonl()` drops the header. That
- * is fine for the transcript view and lossy for persistence: restoring a
- * durable record and then saving it again would write a header-less JSONL.
+ * `SessionManager.toJsonl()` emits it. `parseSessionJsonl()` skips every
+ * line without a `type`; since OA-GAP-Q6 `SessionManager.fromJsonl()`
+ * itself retains that typeless header (it carries export `leafId`/`title`),
+ * but this helper remains the shell's explicit re-attachment point and
+ * supplies the record-id fallback when the header line is missing.
  */
 export function jsonlHeader(jsonl: string): { opencodeSessionId?: string } | undefined {
   for (const raw of jsonl.split(/\r?\n/)) {
@@ -139,6 +140,8 @@ export function jsonlHeader(jsonl: string): { opencodeSessionId?: string } | und
  * Build the manager a restored record should open: entries from the real
  * parser, header re-attached so the fidelity round-trip is not lossy. Falls back
  * to the record's own `opencodeSessionId` when the header line is missing.
+ * (Since OA-GAP-Q6 `fromJsonl` already retains a typeless header; the
+ * re-attachment here is idempotent and covers the fallback-id case.)
  */
 export function restoreSessionManager(
   jsonl: string,
