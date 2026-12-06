@@ -94,3 +94,12 @@ mergeprep 结论只对旧基 `17d62c0` 有效；main 已前进 8 提交（vault-
 - 重判：对新 main 复核候选 / 预备 / 本刀尖的祖先校验均仍 **rc=1**，`git diff` 交集（漂移文件 × 候选文件）为空 → **P1 仍未合入**，不是他人已合入。处置：对新 main `c0b5e22` 重建预合并 + merge-tree 预演，并**整轮重跑双侧 typecheck 与全量对账**（不复用 seg2 对旧 main 的计数推新 main）；终推前最后一刻再 `ls-remote` 核 main，若再漂移则停手重判，禁 force、禁抢推。
 
 （seg2b 检查点；重跑结果见 seg2c。）
+
+## seg2c · 会话迁移续推（旧租约中断，新租约接力）
+
+- 中断事实：seg2b 后执行端会话迁移、旧租约传输中断（hostname `26c0e14ccc2c` → `fb4f7d79cbca`）；旧工作树与本地测试日志（`p1r-testlogs-*`、本地预合并提交）不随迁移，**以远端为准续推，不重做 seg0–seg2b**，本地日志证据在新租约整轮重演（下 seg2d）。
+- Gate0 复发（新租约实测）：`/work/credstage/.git-credentials` → `~/.config/git/credentials`（0600、397 B，值未输出、未入库），`credential.helper=store`；`git ls-remote` 显式远端 **rc=0**：`main=c0b5e223f5fa41a1e32bd139f5027963d6808572`、源=`793f2975…`、预备=`4168bc40…`、本刀=`c20619979729ec2798f105882eaf6b5f626244eb`。工具链不变（Node v22.23.4 / npm 10.8.2 / Python 3.13.18 / git 2.43.0）。
+- 取仓：独占重建 `/work/one-agent/p1r-merge-relay`，`git clone --filter=tree:0 --no-checkout` 检出 relay 分支 `c206199`；未 raw 全量 clone、未 `blob:none`、未 `fetch --all`。
+- 续推点复核：候选 / 预备 / 本刀对当前 main 的祖先校验仍均 rc=1（未合入、无新漂移）；`merge-tree(main c0b5e22 × c206199)` 重演 **rc=0，结果树同为 `948bdcec7ed3d2a6c06c5d80597f521bbb86494e`**，与迁移前预测逐字节一致。后续在新租约重建本地预合并（同父母合同、同树）并跑双侧 typecheck + 定向 + 全量逐名对账，门禁全绿且终推前 main 未漂移才推 main 一次。
+
+（seg2c 检查点；重演对账见 seg2d。）
