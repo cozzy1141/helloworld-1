@@ -92,3 +92,11 @@
 | `feat/oa-gap-q2-20261206` / `q5` / `q6` | `0215c67` / `f618255` / `43946d3` | rc=0（Q2 触 wave3 但 hunk 不交；Q5/Q6 与 Q1 文件集不交） | 顺序任意；合入前仍以当时 main 重跑 merge-tree |
 
 （seg1 完成；seg2 双侧对账见下。）
+
+## seg1-relay / seg2-relay（会话迁移续推检查点）
+
+- 两次网关迁移使执行端工作树与证据目录随旧租约消失（`PI_SESSION_ID=01a24929…` 同会话、后端同为 `gptload/stealth/tinsel-alpha` 环境回读）；远端已推检查点不受影响，本 lane 以远端为准续推、不重做 seg0/seg1。
+- relay 复核（每段实测）：凭据由本机 `/work/credstage/.git-credentials` 恢复至 `~/.config/git/credentials`（mode=600、size=397、sha256 前缀 `c543bdee`，与 seg0 指纹同，值未输出）→ 显式远端 `ls-remote` rc=0：`main=cbf8b43…`（无漂移）、`feat=5e406bf…`、`mergeprep/oa-gapq1-20261206=c8327ef…`（= seg1 文档头）。重建取仓为 `--filter=tree:0 --no-checkout` 定向克隆 + cand/main-wt 双工作树；`merge-tree(main × feat)` 复现 `831a1a1…`、rc=0，`diff 831a1a1 HEAD` 仍仅本报告一文件。
+- seg2 在本 relay 段重跑（前租约 typecheck/定向结果随日志丢失不引用；全量套件前租约从未跑完）：同一跑器 `tests/run_oa_wave3_full_suite.sh`、同一 Node v22.23.4、同锁 `npm ci --ignore-scripts` 后共用 `node_modules` 软链，双侧隔离 OUT `/tmp/oa-gapq1-mp-full-{main,cand}-r2`，结果登记于下、终稿回填完整对账。
+
+（seg2-relay 检查点；双侧计数与对称差见段末更新。）
