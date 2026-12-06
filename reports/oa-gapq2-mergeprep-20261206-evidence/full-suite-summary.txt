@@ -1,0 +1,52 @@
+OA-GAPQ2 mergeprep seg2 dual reconciliation summary (2026-12-06)
+Method: same runner tests/run_oa_wave3_full_suite.sh blob 89f1d5e7 (base/main/feat identical),
+same Node v22.23.4, candidate npm ci --ignore-scripts rc=0 (own lock, adds quickjs-wasi 3.6.2),
+main worktree shares candidate node_modules via symlink (superset, not committed), isolated OUTs.
+
+typecheck:app      main cc15983 rc=0 | candidate (code face b21f37f2) rc=0
+targeted Q2        candidate 10/10 PASS rc=0 (run_oa_gap_q2_terminal_route.sh)
+
+full suite main     652 tests / 651 pass / 0 fail / 1 skipped, rc=0, duration_ms 579316.727648
+full suite cand     662 tests / 660 pass / 1 fail / 1 skipped, rc=1, duration_ms 568365.225669
+skip (both, same)   A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE] # SKIP
+only_cand (test-name set, ok+not-ok union):
+  R1: node/npm/shell lines route to WebContainer, not Pyodide
+  R1: python executable, -c payloads and bare Python route to Pyodide
+  R1: restricted JS constructs route to codemode; empty stays shell
+  R2: services.runCommand dispatches each line to its routed backend
+  R3: missing routed backend without fallback reports 未接入 and executes nothing
+  R3: injected single executionBackend remains the fallback for unrouted kinds
+  R5: string output chunks from the real WC API reach stdout (not swallowed as .data)
+  R6: ASSET_CSP carries the Q2 boot directives without weakening the base
+  R4: main.tsx lazily injects both factories and keeps the Pyodide lock-in lines
+  R4: wave3-app keeps the executionBackend fallback expression (toolface P12)
+only_main (test-name set) = empty
+raw failure symdiff = {T2 cand only}:
+  T2: one unlock through the 14C2 UI opens the snapshot leg (locked -> ready)
+  cand full: not ok 322, phase 'loading' !== 'ready', duration_ms 5977.573629
+  main full: ok 312, duration_ms 4504.717559 (host load ~10 on 2 cores during both runs)
+flake disposition: isolated rerun of oa_s3_wiring.test.js from each side's compiled OUT:
+  main 7/7 PASS rc=0 (duration_ms 36257.844629) | cand 7/7 PASS rc=0 (duration_ms 30385.899153)
+  -> high-load timing flake; effective failure symdiff = empty. Q2 diff touches no vault
+     wiring/snapshot files. Merge knife: if T2 reds in post-merge full suite, isolate-rerun
+     oa_s3_wiring.test.js before judging; isolated PASS = flake release, isolated FAIL = gate fail.
+
+build:wave3 main     rc=0 entry wave3-app-C2Qllj32.js 1059567 B sha256 2890fe238d2b863a...
+build:wave3 cand     rc=0 entry wave3-app-BsEuSD5D.js 1062937 B sha256 d346ddb270644a07...
+  cand grep occurrences: __piWebContainerFactory x6, __piQuickJsFactory x6,
+  esm.sh/@webcontainer/api@1.6.4 x1, crossOriginIsolated x3, credentialless x3,
+  EBACKEND x4, route -> x1, create_task x3 (Q1 face coexists), recordSubagentUsage x2
+  lazy: wave3-app-portable-BmMaWIJD.js 73017 B, wave3-app-quickjs-DxHHhBGO.wasm 637405 B
+  build artifacts cleaned from both worktrees (untracked), not committed.
+
+global-search face   cand vs 94be2cf: GlobalSearch.tsx/globalSearch.ts/global_search.test.ts diff 0 lines
+worker face          cand vs 94be2cf: worker/ diff 0 lines
+
+log sha256 (evidence kept off-repo):
+  full-main.log        18e23b3fce4d5159a78a2a5d0deb8c4fefedf483546ff3760aa583b35fdb1b62 (155918 B)
+  full-cand.log        f6944942913d8486c38f5b3d8fd7b5a83f4e7250f1ad6d973cd4afabb378018c (158225 B)
+  isolated-s3-main.log 1314e8306007775c4866ddf697ef30ebdcc21215dfc1d80aa37efd6ab2292234
+  isolated-s3-cand.log d021d9bb02d0468923d859c6c77de4e3ad2bcc78b75ea9516b52ce92c2c918cc
+  targeted-q2.log      b24c2cf890f96f8907a1ca8e2b089b5ed8b87aebb2b0dbaa90f67a9bf0a37ccf
+  build-main.log       2d2ff360c6ca2ed22b1de521f5645a29cb24b1e77181991f6a85f3b35729ec69
+  build-cand.log       23bf86792f28638a64d17b3d00715fa96db86e98fd923932a532e6f852e77066

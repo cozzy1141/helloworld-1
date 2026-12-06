@@ -192,7 +192,11 @@ function immediateResult(
 // ---------------------------------------------------------------------------
 
 export interface WebContainerProcessLike {
-  output?: ReadableStream<{ stream?: string; data?: string }>;
+  // Real @webcontainer/api@1.6.4 yields plain string chunks on `output`;
+  // the {stream,data} object shape is kept for injected fakes/hosts that
+  // use it. consumeOutput accepts both (OA-GAP-Q2 真机实测：string chunk
+  // 若按 .data 读会把 stdout 吞成空串）。
+  output?: ReadableStream<string | { stream?: string; data?: string }>; 
   exit: Promise<number>;
   kill?: () => void;
   input?: { getWriter(): { write(chunk: string | Uint8Array): Promise<void>; releaseLock(): void } };
@@ -347,7 +351,7 @@ export class WebContainerBackend implements ExecutionBackend {
 }
 
 async function consumeOutput(
-  stream: ReadableStream<{ stream?: string; data?: string }>,
+  stream: ReadableStream<string | { stream?: string; data?: string }>,
   buffer: OutputBuffer,
   signal: AbortSignal,
 ): Promise<void> {
@@ -356,9 +360,13 @@ async function consumeOutput(
     while (!signal.aborted) {
       const { done, value } = await reader.read();
       if (done) break;
-      const chunk = value?.data ?? "";
-      if (value?.stream === "stderr") buffer.stderr += chunk;
-      else buffer.stdout += chunk;
+      if (typeof value === "string") {
+        buffer.stdout += value;
+      } else {
+        const chunk = value?.data ?? "";
+        if (value?.stream === "stderr") buffer.stderr += chunk;
+        else buffer.stdout += chunk;
+      }
     }
   } finally {
     try {
