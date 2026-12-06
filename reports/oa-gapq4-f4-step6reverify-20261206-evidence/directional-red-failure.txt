@@ -1,0 +1,22 @@
+not ok 10 - F4 shell: overflow-once compact-and-retry settles done with recovered transcript entry; overflow-twice terminates structured
+  ---
+  duration_ms: 37737.037621
+  type: 'test'
+  location: '/tmp/oa-gapq4-f4-reverify-red-dir/tests/oa_gapq4_f4_overflow.test.js:179:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    overflow-once recovery must settle done (state=error, calls=2, status=400: {"message":"400: maximum context length exceeded (mock gateway)"}, transcript=["done reading","OA_Q4_F4_OVERFLOW_ONCE probe","模型请求失败（error）：400: {\"message\":\"400: maximum context length exceeded (mock gateway)\"}","生成失败：400: {\"message\":\"400: maximum context length exceeded (mock gateway)\"}"])
+    
+    'error' !== 'done'
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: 'done'
+  actual: 'error'
+  operator: 'strictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///tmp/oa-gapq4-f4-reverify-red-dir/tests/oa_gapq4_f4_overflow.test.js:267:20)
+    async Test.run (node:internal/test_runner/test:1054:7)
+    async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3)
+  ...
+EXIT:1

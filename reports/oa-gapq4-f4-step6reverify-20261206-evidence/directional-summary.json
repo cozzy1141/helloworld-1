@@ -1,0 +1,52 @@
+{
+ "directional_candidate_467e8a2": {
+  "log": "directional-cand.log",
+  "tests": 11,
+  "pass": 11,
+  "fail": 0,
+  "skipped": 0,
+  "duration_ms": 243705.649975,
+  "okNames": [
+   "entry compaction: threshold appends a real compaction entry and rebuild survives JSONL round-trip",
+   "entry compaction: under threshold and disabled are no-ops (no entry, no summary call)",
+   "turn pre-turn compaction: first provider request already carries summary, not the raw log",
+   "steering: message queued during tool execution is injected at the next turn boundary",
+   "follow-up: queued after the agent would stop, it opens a new turn in the same run",
+   "overflow: exactly one compact-and-retry, retry context is masked",
+   "overflow twice: terminates after the single retry with structured errors only",
+   "summary generator adapter runs over the supplied streamFn",
+   "Q4 live: pre-turn entry compaction persists + steering queues and delivers mid-run",
+   "F4 shell: overflow-once compact-and-retry settles done with recovered transcript entry; overflow-twice terminates structured",
+   "generation failure exposes Retry that re-sends the same prompt and clears the error phase; Stop persists partial text to the transcript"
+  ],
+  "notOkNames": []
+ },
+ "directional_red_feeda9e_pre_fix": {
+  "log": "directional-red.log",
+  "tests": 11,
+  "pass": 10,
+  "fail": 1,
+  "skipped": 0,
+  "duration_ms": 160215.911599,
+  "okNames": [
+   "entry compaction: threshold appends a real compaction entry and rebuild survives JSONL round-trip",
+   "entry compaction: under threshold and disabled are no-ops (no entry, no summary call)",
+   "turn pre-turn compaction: first provider request already carries summary, not the raw log",
+   "steering: message queued during tool execution is injected at the next turn boundary",
+   "follow-up: queued after the agent would stop, it opens a new turn in the same run",
+   "overflow: exactly one compact-and-retry, retry context is masked",
+   "overflow twice: terminates after the single retry with structured errors only",
+   "summary generator adapter runs over the supplied streamFn",
+   "Q4 live: pre-turn entry compaction persists + steering queues and delivers mid-run",
+   "generation failure exposes Retry that re-sends the same prompt and clears the error phase; Stop persists partial text to the transcript"
+  ],
+  "notOkNames": [
+   "F4 shell: overflow-once compact-and-retry settles done with recovered transcript entry; overflow-twice terminates structured"
+  ]
+ },
+ "typecheck_candidate": {
+  "command": "npm run typecheck:app",
+  "rc": 0,
+  "errorTSLines": 0
+ }
+}
