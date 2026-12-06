@@ -48,7 +48,7 @@
   `/work/credstage/.git-credentials` 在位，复制到
   `~/.config/git/credentials` 后 ls-remote rc=0，三头与 §1 表逐字一致。
   foldback 第 6 步复验 lane 同期亦迁移推进，其头由 `615d1fc` 前进至
-  `752d9213ac11f5a9331f90901fdb3bf90604985`（仍只增其报告 1 文件、
+  `752d9213ac11f5a9331f90901fdb3bf360604985`（仍只增其报告 1 文件、
   merge-base = 现 main、计数 `0 / 5`，分支-only、与候选树零交叉，§1 登记据此更新）。
 - 骨架先行：本提交（main `11ea578` + 本报告骨架）先推
   `merge/plug-admin-20261206` 并 ls-remote 回读，之后才做 §1/§2/§3/§4。
