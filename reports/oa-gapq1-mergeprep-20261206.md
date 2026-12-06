@@ -200,3 +200,11 @@ Gate0：~/.config/git/credentials 只报元信息（mode/size/sha256 前缀，�
 - 本 lane 只推 `mergeprep/oa-gapq1-20261206`；**未写 main、未部署**、未本地打包 Docker 镜像（构建仅本地 `build:wave3` 回读且产物已清理）；凭据值全程未输出、未落盘、未入报告。
 - 落点：后端 `PI_PROVIDER=gptload` / `PI_MODEL=stealth/tinsel-alpha`（env 回读）；会话两次网关迁移后均以远端 `c8327ef` 检查点续推、无重做。
 - 终判：**OA-GAPQ1-MERGEPREP-DONE**
+
+## 终稿后续回读附记（seg-final push 后实测）
+
+- 终稿提交 `d06d404` 推送后 `ls-remote` 回读：`mergeprep/oa-gapq1-20261206=d06d4047a0f8165efefa67bc6de343eba659e52a`、`feat/oa-gap-q1-20261206=5e406bf…` 未变；`main` 已被他方推进至 `36fbfbff9fd19f65ad533ed28902da3ddf14bb00`（vault-obs1 closeout 合入：`Merge branch 'merge/oa-vault-obs1-20261206' into main (OA-VAULT-MERGE … onto cbf8b43)`，树 `a8587321…`）——**非本刀写入**，本刀对 main 零写、零 force。
+- 漂移影响核查（实测）：新 main 相对 `cbf8b43` 共 19 文件、+641 行，全部为 `reports/**` 报告与截图证据（`src/tests/scripts/public/worker` 代码面 **0 文件**）；与 Q1 文件集交集 ∅。`git merge-tree --write-tree --name-only origin/main(36fbfbf) HEAD(d06d404)` → **rc=0**，结果树 `842aac73b1f2e46cee5f8855595e3d2771a88f73`；结果树 vs `831a1a1…` 的 diff = 19 个 vault 报告/截图文件 + 本预备报告与证据摘要，代码/测试面逐字节不变。→ 本文对 `cbf8b43` 的全部结论（变基、冲突清单、双侧计数、构建入口）在新 main 上原样成立；合入刀仍须在 Gate0 以当时 main 重跑 merge-tree（§3.3 漂移条款），预期结果树即 `842aac7…`（若 main 再前进则按 knock-on 文件逐名解释）。
+- 本附记提交后 HEAD 再次前移，合入刀以其实测 `ls-remote` 终值为准（本文不写自指 hash）。
+
+终判：**OA-GAPQ1-MERGEPREP-DONE**
