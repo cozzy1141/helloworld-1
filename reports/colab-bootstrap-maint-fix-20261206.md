@@ -72,3 +72,59 @@ RotationController 建好后以其实时 `proxy_upstreams()` 绑定端口映射�
 `kernel_interrupt(...)`；默认实现只认外部库同名 `interrupt_kernel`
 （本仓无可核签名，不宣称生产可用），缺失/失败按 kernel 节流警告并降级
 queue。**queue**：完全保留 AB 时语义（含 restart 13h 不封顶，存量测试锁定）。
+
+## Seg3 测试
+
+定向（tests/test_executor_lease.py，基线 89P → 本刀 101P，新增 12）：
+
+| 新增测试 | 覆盖断言 |
+| --- | --- |
+| `BridgeMaintPolicyTest.test_bridge_probe_uses_health_not_kernel` | health ok+身份对 → alive 且 execute_code 调用数 0；_probe_active 全链路清零 |
+| `…test_bridge_probe_health_down_falls_back_to_assignments_not_kernel` | health 不可达 → runtime_alive 走只读 assignments、零 kernel cell |
+| `…test_bridge_probe_identity_mismatch_is_not_alive` | runtime_id 不符 → 非 alive（防同名旧 serve 冒充） |
+| `…test_bridge_restart_bounded_first_cell_and_detached_wait` | 首 cell 无 wait 段、超时=封顶值非 13h；wait 已发独立线程且 restart 先返回 |
+| `…test_bridge_kill_via_tunnel_stop_no_kernel_kill_cell` | stop 经隧道 exec kill、零 kernel kill cell、cleanup_error=None |
+| `…test_bridge_kill_falls_back_to_kernel_when_tunnel_unwired` | 隧道未接线 → 显式降级原 kill cell 且 stop 完成 |
+| `…test_bridge_policy_inert_when_blocking_off` | blocking 关 + policy=bridge → 仍走 legacy kernel 探活（面不被调用） |
+| `…test_queue_policy_probe_still_kernel_under_blocking` | queue 策略逐字不变（存量 restart 13h 测试另锁定） |
+| `…test_interrupt_policy_interrupts_before_probe_cell` | 注入假中断：先中断同 kernel 再发原探活 cell |
+| `…test_bridge_sync_chunks_via_tunnel_stdin_no_kernel` | kernel_id=None 时 sync 全程隧道：3 分片经 stdin 拼接等于 b64 原 blob、零 sync kernel cell |
+| `ServeClientTest` ×2 | HMAC v2 独立拼串核对 + 本地假 serve 真实 HTTP 往返（health 文档、exec NDJSON、签名头逐字） |
+
+全量双侧对账（待本段补入终值）：baseline `11ea578` vs candidate
+`53977de`（代码面 `a707f89`，其后仅报告提交），60 测试文件逐文件
+`timeout 180 pytest -q -p no:randomly` 双侧同解释器交错重跑，
+FAILED nodeid 集合对称差与 timeout 集合为判据，基线 26F/1347P 量级
+以同步重跑为准。定向在三台迁移 executor 上复证同为 101P。
+
+## Seg4 修复后 A/B 复验计划（预登记，本刀不执行、不部署）
+
+前置：须先有授权部署 lane 把本分支部署到实验台并核对部署产物提交全长；
+生产开关仍默认关，实验台以独立 store/独立 LeaseManager 运行，与 AB 同纪律。
+三臂（同账号依次、非并行，每臂 n≥3、观察窗 ≥2h 空闲无负载）：
+
+| 臂 | 配置 | 目的 |
+| --- | --- | --- |
+| A legacy | `bootstrap_blocking=False`（env 未设/显式 0） | 对照基线 |
+| B blocking+queue | `bootstrap_blocking=True`、`blocking_maintenance_policy=queue` | 复现 AB 饿死（维护腿预期仍破裂，作阴性对照） |
+| C blocking+bridge | `bootstrap_blocking=True`、`blocking_maintenance_policy=bridge` + serve_url_for 接线 | 验修复 |
+
+逐臂记录（每维护请求三时刻：请求/开始/完成）：ACTIVE 时刻、serve pid、
+每 ~60s 探活走哪条面（health/kernel）与结果、degraded/restart 事件与
+restart 首cell→health 确认时长、窗终 stop 的 kill 面与时长、env 实读
+（经隧道 exec `printenv`，不经 kernel）、unassign 与否、孤儿 holding 复查。
+窗终用 `stop()` 计时（另以隧道 env 探针验 serve 死活，区分新旧 proxy）。
+
+**维护腿判据（主判据，先于生存腿）**：C 臂探活成功率 = 成功探活次数 /
+应探次数 ≥95%（2h 窗、60s 间隔，允许 health 瞬时抖动按失败计数但不得
+出现 queued 超时形态）；restart 时长门控 = 任一次 `_restart_serve`
+从触发到 health 确认 ≤300s（封顶值）且 monitor 线程有后续 tick 证据
+（下一租约/同租约下一次探活按期发生），无 3390s 级冻结。kill 门控：
+窗终 stop 经隧道 kill ≤60s 达 STOPPED 且 cleanup_error 为空（或仅
+unassign 失败类），无 kernel kill queued 超时。任一门控破 = C 臂 FAIL。
+生存腿（次判据）：各臂报 n=3 存活样本（自然死亡/删失分类同 AB 口径：
+idle reclaim / 12h cap / 窗终删失 / 其他附原文），报中位与删失数；
+不以单样本外推。B 臂若维护腿仍破而 C 臂全过，方证归因于策略；
+三臂同破则查隧道面本身（relay 端口映射/签名）而非回滚结论。interrupt
+臂不入本轮（中断面签名未对装机库验证，须先独立核对 `interrupt_kernel`
+真实语义再预登记）。
