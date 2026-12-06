@@ -23,6 +23,7 @@ import { createRoot } from "react-dom/client";
 import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 
 import { createExecutionBackends } from "../execution/backends.ts";
+import { routeTerminalCommand } from "../execution/terminalRoute.ts";
 import { createPyodideWorkerBackend, type PyodideWorkerFactory } from "../execution/pyodide-worker.ts";
 import { createToolLoop, type ToolLoop } from "../agent/toolLoop.ts";
 import { runGenerationTurn } from "../agent/turn.ts";
@@ -195,8 +196,10 @@ const UNAVAILABLE_VAULT_SNAPSHOT = Object.freeze({
 }) as unknown as VaultSessionSnapshot;
 
 const SYSTEM_PROMPT =
-  "You are the one-agent assistant. Sessions are a JSONL tree; tools run either in a browser sandbox " +
-  "(WebContainer/Pyodide/QuickJS) or through the Worker MCP proxy.";
+  "You are the one-agent assistant. Sessions are a JSONL tree; tools run in a browser sandbox only " +
+  "(WebContainer for shell/Node, Pyodide for Python, QuickJS for restricted JS) or through the Worker MCP proxy. " +
+  "A runtime that is unavailable (for example WebContainer without cross-origin isolation) returns a structured " +
+  "EBACKEND error; nothing executes server-side.";
 
 const userMessage = (text: string): AgentMessage =>
   ({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }) as AgentMessage;
@@ -258,18 +261,13 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   }
   const approvals = new ApprovalController({ mode: "ask" });
   const terminal = new TerminalBuffer();
-  terminal.pushLine("system", "Wave 3 shell ready · MCP via Worker (Streamable HTTP) · sandbox = WebContainer/Pyodide");
+  terminal.pushLine("system", "Wave 3 shell ready · MCP via Worker (Streamable HTTP) · sandbox = WebContainer/Pyodide/QuickJS (浏览器内)");
 
   const mcp = new McpToolRegistry({
     readOnlyMode: options.mcpReadOnlyMode ?? true,
     allowWriteTools: options.mcpAllowWriteTools ?? [],
   });
   if (options.mcpSources?.length) await mcp.addSources(options.mcpSources);
-
-  const runCommand = options.executionBackend
-    ? (command: string, buffer: TerminalBuffer) =>
-        runCommandToBuffer(backends[options.executionBackend!.kind] ?? options.executionBackend!, command, buffer)
-    : undefined;
 
   // One backend is enough for manual terminal commands; model tool calls need
   // all three browser runtimes, created lazily from host-injected factories.
@@ -288,6 +286,29 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   if (options.executionBackend && !(options.executionBackend.kind === "pyodide" && pyodideWorkerFactory)) {
     backends[options.executionBackend.kind] = options.executionBackend;
   }
+
+  // Terminal dispatch (OA-GAP-Q2): route each typed line to its browser
+  // backend instead of sending everything to the single injected backend.
+  // A routed kind with no registered backend falls back to the injected
+  // executionBackend; with neither, the line is reported, never faked.
+  const runCommand =
+    options.executionBackend ||
+    (options.executionBackends && Object.keys(options.executionBackends).length > 0)
+      ? async (command: string, buffer: TerminalBuffer) => {
+          const route = routeTerminalCommand(command);
+          const fallback = options.executionBackend
+            ? (backends[options.executionBackend!.kind] ?? options.executionBackend!)
+            : undefined;
+          const backend = backends[route.kind] ?? fallback;
+          if (!backend) {
+            buffer.pushLine("command", `$ ${command}`);
+            buffer.pushLine("system", `（未接入 ${route.kind} 执行后端：命令未执行）`);
+            return;
+          }
+          buffer.pushLine("system", `route → ${route.kind}/${route.language}`);
+          await runCommandToBuffer(backend, route.command, buffer);
+        }
+      : undefined;
   if (Object.keys(backends).length > 0) budget.start();
   const toolLoop = Object.keys(backends).length > 0
     ? createToolLoop({

@@ -614,16 +614,25 @@ var ASSET_CSP = [
   "default-src 'none'",
   // 'wasm-unsafe-eval'：live shell 用 Pyodide（浏览器内 WASM）执行 Python，需要放开
   // WebAssembly 编译/实例化。它只是 wasm-eval，不等于 'unsafe-eval'（不放行 eval/new Function）。
-  "script-src 'self' 'wasm-unsafe-eval' 'sha256-way6OgrcFZ2uh4WzFZ0a3Sq6luPiOCVMhw/oTdXh+yw=' 'sha256-ufxZ7fpI6hol0RYv9HWRwhKXzCiVvQ6ruLMf63AukZs=' 'sha256-mlhcl8KvRMBubolx1UzRVvtrLvmdAfcDS8F4933afDE='",
+  "script-src 'self' 'wasm-unsafe-eval' 'sha256-way6OgrcFZ2uh4WzFZ0a3Sq6luPiOCVMhw/oTdXh+yw=' 'sha256-ufxZ7fpI6hol0RYv9HWRwhKXzCiVvQ6ruLMf63AukZs=' 'sha256-mlhcl8KvRMBubolx1UzRVvtrLvmdAfcDS8F4933afDE=' https://esm.sh",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://avatars.githubusercontent.com https://github.com",
-  "connect-src 'self'",
+  // OA-GAP-Q2: WebContainer 在主页面内 boot（main.tsx 懒工厂）所需的连接面，
+  // 与 /container 页 CONTAINER_CSP 同一信任集（esm.sh/jsdelivr 供应链 +
+  // webcontainer/stackblitz 运行时域名 + npm registry 供 WC 内安装）。
+  // 不放行 'unsafe-eval'/'unsafe-inline'：WC 核心的 eval 面在它自己的
+  // iframe/worker 上下文里，由其自身响应头管辖，不经本页 script-src。
+  "connect-src 'self' https://esm.sh https://cdn.jsdelivr.net https://*.webcontainer.io https://*.stackblitz.io https://*.staticblitz.com https://registry.npmjs.org data: blob:",
   // worker-src blob:：工具面 python 在 Blob Worker 里跑 Pyodide。主线程 Pyodide 只能
   // 定时器超时，CPU 密集 Python 会阻塞事件循环——只有 Worker 能被 terminate 硬杀。
   // 仍然是浏览器内执行（非服务端沙箱），worker 只从同源 /proxy/pyodide 拉运行时。
-  "worker-src blob:",
+  // OA-GAP-Q2: WC 运行时 worker 域（与 CONTAINER_CSP 同集）。
+  "worker-src blob: https://*.webcontainer.io https://*.stackblitz.io",
   "font-src 'self' data:",
-  "frame-src 'self' https://*.webcontainer.io https://*.stackblitz.io",
+  // frame-src bare https://stackblitz.com：WebContainer.boot() 在本页挂的
+  // headless iframe 是 bare stackblitz.com（非 *.stackblitz.io 子域），缺它
+  // boot 永远 pending（OA-CSPFIX 1876 真机根因，/container 页已修同款）。
+  "frame-src 'self' https://stackblitz.com https://*.webcontainer.io https://*.stackblitz.io",
   "base-uri 'none'",
   "form-action 'none'",
   "object-src 'none'"
@@ -1979,6 +1988,12 @@ async function handleAsset(request, env, logger) {
     // v25: credentialless 同样满足 COI，且不会阻断 GitHub 头像等无 CORP 的跨源图片
     headers.set("Cross-Origin-Opener-Policy", "same-origin");
     headers.set("Cross-Origin-Embedder-Policy", "credentialless");
+    // OA-GAP-Q2: 本页即 WC boot 页（main.tsx 懒工厂在主页内 boot），与
+    // containerReply/labReply 同理不能发 no-referrer——stackblitz.com/headless
+    // iframe 无 Referer 时 boot 永远 pending（OA-CSPFIX 1876 第二根因，Q2
+    // 对照实验在 wctestnoref/wctestcsp 两页复证）。仅 HTML 文档放宽，
+    // JS/CSS 等资产仍 no-referrer；跨源只发 origin，不泄路径。
+    headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   }
   // 收窄：只有**真实命中**的资产才 immutable；已删/不存在的资产 404 必须 no-store，
   // 否则浏览器与 CDN 会把 404 缓存一年（57A 入口切换时旧闭包 404 的实测缺陷）。
