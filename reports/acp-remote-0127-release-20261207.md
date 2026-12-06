@@ -66,4 +66,29 @@
 
 无 flake 需证伪（双侧零失败）。
 
+## 4. S3 合入与打标
+
+- 合入前确认远端 main 仍 `b822210`（无漂移），本刀为唯一 main 写者。
+- `git merge --no-ff release/acp-remote-0.1.27-20261207`（无 force）。
+- 合入提交（新主头）：`4543168fa5094aa1c07d08feeecda9d9c43328e9`
+  - 双亲：`b82221049f1eaccafe9f37ca42d522410c45d53c`（旧 main） + `cc476ee3b07a8187b4433e375b1bb0420925dde6`（release 头）
+  - `git merge-base --is-ancestor b822210 HEAD` → 0（旧 main 为祖先）✅
+- 推 main：`b822210..4543168`；`git ls-remote origin refs/heads/main` 回读 = `4543168fa5094aa1c07d08feeecda9d9c43328e9` ✅
+- tag：`v0.1.27`（annotated，对象 `c0c56ccad5d3918b7aa4f0d08e9627c6c0757699`）→ 解引用 `4543168…`；已推远端，`ls-remote` 回读一致 ✅
+
+### docker workflow（对新主头 4543168）
+
+- run `47711940211`（event=push, headSha=4543168…）：`completed/success`；jobs `control` / `relay` / `executor` 均 `success`。
+
+### GHCR 登记（只登记，不部署）
+
+| 仓库 | tag | http | digest | rev 标签 | version 标签 |
+| --- | --- | --- | --- | --- | --- |
+| `ghcr.io/stickland1101/bridge-control` | `4543168` | 200 | `sha256:97824cf43a39dd5cd101652a2a79e0d2ffa134954fadcc1fe97043ec9ca559b9` | `4543168fa5094aa1c07d08feeecda9d9c43328e9` ✅ | `0.1.27` |
+| `ghcr.io/stickland1101/bridge-relay` | `4543168` | 200 | `sha256:b168757381db09fd32abe3ff7ab95dedfe419470c19ca748e60f38c321319716` | `4543168fa5094aa1c07d08feeecda9d9c43328e9` ✅ | `0.1.27` |
+
+两仓 `:4543168` manifest 均 `http=200`（OCI index，多架构），`org.opencontainers.image.revision` 标签 == 新主头 `4543168…` ✅。
+
+> 说明：S3 主头 spec sha 仍为占位（S4 回填）。docker 镜像内编译的默认 sha 为占位值，但部署时 spec 由 `scripts/update-remote-specs.py` 从 `dist/acp-remote.tar.gz` 实 sha 重渲染（见 §7），故不影响部署自洽；仓内/main 最终头的 sha 钉子由 S4 回填为真实产物 sha。
+
 <!-- CONTINUE -->
