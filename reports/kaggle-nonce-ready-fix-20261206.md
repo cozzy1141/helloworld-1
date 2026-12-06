@@ -108,6 +108,13 @@ tests/test_run_remote.py::MainTest::test_template_executes_locally
 3. **控制器重启冒烟**（重启后依次核对）：单实例运行；claim 端点对无/nonce 错请求仍返回 403（fail-closed 未被重试逻辑绕开）；`kaggle-lease-state` 持续 ticking（updated 时间推进）；任一新租约推 kernel 前日志出现 `dataset_ready_wait_s=…`（或 `dataset_ready` 成功行），且无秘密外泄。
 4. **第 6 步看守**：盯守下一只秒准入 kernel——不应再因同一 claim-config-missing 竞态以 `kernel_error` 退休；若仍失败，先区分是 dataset 状态轮询 300s 超时（`dataset_ready_timeout`/`push_failed:TimeoutError`，属控制面侧）还是 bootstrap 600s 内仍无文件（`ClaimConfigurationError`，属挂载/通道侧），不要靠排队时长掩盖。
 
+## 合入前漂移注记（推送后读回，2026-12-06T03:41Z 后补）
+
+- 本分支切分时点 `origin/main` 复核为 `5f5372e…` 未漂移（Gate0 证据如上），双跑基线亦为该头。
+- 代码+报告首次推送后读回发现 `origin/main` 已漂移至 `521a165684e962d375bc0dc4d2dc4127927e8464`（plug-provider 合入，13 文件：`executor_lease.py`/`providers.py`/`provider_*.py`/`prized_provider.py`/`ssh_provider.py` 及 plug-provider 报告/测试）。漂移发生在长时全量双跑期间，非本 lane 写入。
+- 冲突面核查：漂移文件与本分支 5 文件零重叠（`harness/provider_bootstrap.py` 非 `kaggle/bootstrap.py`）；`git merge-tree --write-tree origin/main HEAD` rc=0、输出干净树 `d7aba79e9481f5d1ed254a4eca089a0c34a902dc`，无冲突标记。
+- 本 lane 不在证据完成后变基（避免代码基线与上文 `5f5372e` 对账证据错位）；请监督按上节串行顺序合入时以当时 `main` 复跑 targeted/全量对账，foldback conv3729 顺序不变。
+
 ## 纪律确认
 
 branch-only：未合 main、未推 main、未部署、未重启控制器或任何容器/进程；远端仅新增 `fix/kaggle-nonce-dataset-ready-20261206` 分支（骨架 `7af2b02` + 代码 `4446ec2` + 本报告提交，终稿 tip 以 `git ls-remote` 读回为准）。
