@@ -1,0 +1,89 @@
+{
+  "once": {
+    "state": "done",
+    "status": "",
+    "retry": false,
+    "bodyHasRecovered": true,
+    "server": {
+      "total": 2,
+      "once": 2,
+      "twice": 0,
+      "summary": 0,
+      "lines": [
+        {
+          "seq": 1,
+          "kind": "once",
+          "status": 400,
+          "onceCalls": 1,
+          "twiceCalls": 0,
+          "promptHead": "OA_Q4_F4_OVERFLOW_ONCE probe"
+        },
+        {
+          "seq": 2,
+          "kind": "once",
+          "status": 200,
+          "onceCalls": 2,
+          "twiceCalls": 0,
+          "promptHead": "OA_Q4_F4_OVERFLOW_ONCE probe"
+        }
+      ]
+    },
+    "persisted": {
+      "hasRecovered": true,
+      "hasModelFailDetail": false,
+      "hasGenFail": false,
+      "maxContextOccurrences": 0
+    }
+  },
+  "twice": {
+    "state": "error",
+    "status": "400: {\"message\":\"400: maximum context length exceeded (mock gateway)\"}",
+    "retry": true,
+    "bodyHasRecovered": true,
+    "server": {
+      "total": 4,
+      "once": 2,
+      "twice": 2,
+      "summary": 0,
+      "lines": [
+        {
+          "seq": 1,
+          "kind": "once",
+          "status": 400,
+          "onceCalls": 1,
+          "twiceCalls": 0,
+          "promptHead": "OA_Q4_F4_OVERFLOW_ONCE probe"
+        },
+        {
+          "seq": 2,
+          "kind": "once",
+          "status": 200,
+          "onceCalls": 2,
+          "twiceCalls": 0,
+          "promptHead": "OA_Q4_F4_OVERFLOW_ONCE probe"
+        },
+        {
+          "seq": 3,
+          "kind": "twice",
+          "status": 400,
+          "onceCalls": 2,
+          "twiceCalls": 1,
+          "promptHead": "OA_Q4_F4_OVERFLOW_TWICE probe"
+        },
+        {
+          "seq": 4,
+          "kind": "twice",
+          "status": 400,
+          "onceCalls": 2,
+          "twiceCalls": 2,
+          "promptHead": "OA_Q4_F4_OVERFLOW_TWICE probe"
+        }
+      ]
+    },
+    "persisted": {
+      "hasRecovered": true,
+      "genFailOccurrences": 1,
+      "maxContextOccurrences": 1
+    }
+  }
+}
