@@ -68,3 +68,13 @@
 - 判定：**PASS**（入口面不存在、合入零复活；上列残名如实登记，不冒称子串清零）。
 
 （seg1 完成；seg2 双侧全量对账见下段。seg1/seg2 检查点提交只落工作分支，合入后收尾报告将按 §3 口径在 Actions 成功后以基于合入后 main 的新提交入 main，入 main 前不推本检查点链至 main。）
+
+## seg2 · 双侧对账（进行中检查点：typecheck/定向/构建已实测，全量在跑）
+
+- 方法：同跑器（`run_oa_wave3_full_suite.sh` blob `89f1d5e7…` 双侧一致）、同 Node v22.23.4；候选侧以自身锁 `npm ci --ignore-scripts` rc=0（仓外 `node_modules`），main 侧 detached worktree `/work/oa-gapq2-merge-main36@cc15983` 共用该 `node_modules` 软链（超集含 `quickjs-wasi`，不入仓）；双侧隔离 OUT 顺序实跑，日志落执行端 `/tmp/oa-gapq2-merge-full-{main,cand}.log`。
+- `typecheck:app`：main `cc15983` rc=0（0 诊断）/ cand（合入树）rc=0（0 诊断）。
+- 定向（cand）：`tests/run_oa_gap_q2_terminal_route.sh` **10/10 PASS，rc=0**（R1×3/R2/R3×2/R5/R6/R4×2，与 3838/3742 逐名一致，7178ms）。
+- 构建 `build:wave3`：main rc=0 入口 `wave3-app-C2Qllj32.js`（1059567 B，sha256 前缀 `2890fe238d2b863a`，与 3838 main 侧逐字节同）；cand rc=0 入口 `wave3-app-BsEuSD5D.js`（1062937 B，sha256 前缀 `d346ddb270644a07`，与 3838 cand 逐字节同），cand 主 bundle grep：`__piWebContainerFactory`×6、`__piQuickJsFactory`×6、`esm.sh/@webcontainer/api@1.6.4`×1、`crossOriginIsolated`×3、`credentialless`×3、`EBACKEND`×4、`route →`×1、`create_task`×3、`recordSubagentUsage`×2；懒资产 `wave3-app-portable-BmMaWIJD.js` 73017 B、`wave3-app-quickjs-DxHHhBGO.wasm` 637405 B 同名同尺寸。双侧构建产物（untracked）已清理；未打包 Docker 镜像、未部署。
+- 双全量：顺序实跑中（同跑器同 Node、隔离 OUT `/tmp/oa-gapq2-merge-full-{main,cand}`，背景进程分段轮询，防单调用长等；开跑时本机 2 核 load ≈10.5，T2 时序 flake 风险登记在案）；计数/失败·skip 逐名对称差与 T2 隔离复跑（若触发）登记于本节终段；全量结论落位前不推 main。
+
+（seg2 检查点；双全量终数见本节更新段。）
