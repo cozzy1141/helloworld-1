@@ -1753,11 +1753,16 @@ type acpRunner struct {
 	// 绑定成功/失败/换端/迁移/退出都交还，不能只靠 60s TTL。
 	inflight *inflightHold
 	// admitFn 仅供测试注入：迁移时的租约准入。线上为 nil（走 preflight）。
-	admitFn  func(preflight.Options) []preflight.Target
-	sesslog  *sessionlog.Writer // 会话事件（迁移/同步可见性）
-	syncMu   sync.Mutex         //
-	syncer   *sessionSyncer     // 当前会话的同步器（session/new 后启动）
-	migrated atomic.Int64       // 已完成的跨租约迁移次数
+	admitFn func(preflight.Options) []preflight.Target
+	sesslog *sessionlog.Writer // 会话事件（迁移/同步可见性）
+	// END 事件恰好一次守卫（dash 完成率口径）：emitEndOnce 前置，
+	// endEmitted 置位后任何路径不再写 END（coldstart/queue 与正常终局
+	// 互斥）。sesslog 为 nil 时不消费该守卫。
+	endMu      sync.Mutex
+	endEmitted bool
+	syncMu     sync.Mutex     //
+	syncer     *sessionSyncer // 当前会话的同步器（session/new 后启动）
+	migrated   atomic.Int64   // 已完成的跨租约迁移次数
 
 	// —— HIB-WAKE-FIX：跨进程执行端会话凭据 ——
 	resumeStore     *resumeStore
@@ -2238,6 +2243,14 @@ func runAcp(f *acpFlags) (code int, fatalMsg string) {
 	// 先建好与 codeg 的字节流管道，再进连接期排队：排队期间 codeg 仍然
 	// 保持连接（不退出、不报 Initialize 失败），租约一到就继续建会话。
 	r := newAcpRunner(f, cfg, mgr, envPairs, time.Time{}, targets)
+	// END 事件兜底（恰好一次由 emitEndOnce 保证）：handleStepError 致命、
+	// 迁移耗尽、无可用后端等未走显式 emitEnd 的终止路径，抵达这里时按
+	// 最终退出码补一条 END；已写过的路径（正常退出/coldstart/queue）
+	// 不会重复。延迟绑定排队重入（runQueuedDispatch）在本函数内循环，
+	// 不触发此 defer，会话未终局前不会误写 END。
+	defer func() {
+		r.emitEnd(code, fatalMsg, code != 0)
+	}()
 	r.opts = opts
 	// ROOTFIX-L3FIX5：一开始就没有可用租约时，不再沉默排队等 codeg 60s
 	// 超时（那会得到 external_id=NULL 的空壳 cancelled）。先建延迟绑定态：
@@ -2969,6 +2982,7 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	if res.Exited {
 		r.mgr.NoteRemoteSuccess(b.Name)
 		r.pullWorkspace(c)
+		r.emitEnd(res.Code, res.Reason, res.Code != 0)
 		r.endTask(res.Code, "")
 		return stepResult{action: stepExit, code: res.Code}
 	}
@@ -3002,6 +3016,7 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 		}
 		r.markLocal("session start failed: " + res.ErrorCode)
 		code := runLocalFallback(r.f.localAdapter, r.cfg.localCwd, r.f.adapterArgs, r.envPairs, r.in, r.cfg.trace)
+		r.emitEndOnce(code, "local", "local fallback: "+res.ErrorCode, code != 0)
 		r.endTask(code, "")
 		return stepResult{action: stepExit, code: code}
 	}
@@ -3012,6 +3027,9 @@ func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Resu
 	// 收据按 transcript 判定，不按退出码。accepted 后 outcome unknown 时记 unknown 行。
 	r.maybeWriteReceipt()
 	r.maybeWriteUnknown(res)
+	// 传输死亡/重连耗尽（含不可回退的异常结束）：END 记 code=1、fail=true
+	//（res.Code 此时是 pump 的未知哨兵 255，不进 END 的 code 字段）。
+	r.emitEnd(1, res.Reason, true)
 	r.endAttempt(res.Code, res.Reason, res.ErrorCode)
 	msg := fmt.Sprintf("远端会话异常结束: %s (error_code=%s code=%d backend=%s trace=%s)",
 		res.Reason, res.ErrorCode, res.Code, b.Name, r.cfg.trace)

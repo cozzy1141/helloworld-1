@@ -1948,7 +1948,7 @@ body.modal-open .content{overflow:hidden}
 
   function metricValue(v, suffix){return v===null||v===undefined||!isFinite(Number(v))?'暂无数据':(Number(v).toFixed(Number(v)%1?1:0)+(suffix||''))}
   function percentValue(v){return v===null||v===undefined||!isFinite(Number(v))?'暂无数据':metricValue(Number(v)*100,'%')}
-  function survivalValue(v,n){return v===null||v===undefined?'样本不足（'+(Number(n)||0)+'）':metricValue(v)}
+  function survivalValue(v,n,suffix){return v===null||v===undefined?'样本不足（'+(Number(n)||0)+'）':metricValue(v,suffix)}
   function leaseTime(ts){return ts?new Date(Number(ts)*1000).toLocaleString('zh-CN',{hour12:false}):'暂无数据'}
   function leaseValidity(l){
     if(l.degraded)return '降级，不接新会话';
@@ -2010,8 +2010,8 @@ body.modal-open .content{overflow:hidden}
       '<td data-label="有效状态">'+esc(leaseValidity(l))+'</td>'+
       '<td data-label="角色">'+esc(l.role||'—')+'</td>'+
       '<td data-label="到期时间">'+esc(leaseTime(l.expires_at))+'</td>'+
-      '<td data-label="S(H) 30m / 2h">'+esc(metricValue(l.s_h_30m))+' / '+esc(metricValue(l.s_h_2h))+'</td>'+
-      '<td data-label="RUL">'+esc(metricValue(l.rul_s,'s'))+'</td>'+
+      '<td data-label="S(H) 30m / 2h">'+esc(survivalValue(l.s_h_30m,l.s_h_30m_samples))+' / '+esc(survivalValue(l.s_h_2h,l.s_h_2h_samples))+'</td>'+
+      '<td data-label="RUL">'+esc(survivalValue(l.rul_s,l.rul_samples,'s'))+'</td>'+
       '<td data-label="busy">'+esc(l.busy===undefined?'暂无数据':(l.busy?'是':'否'))+'</td>'+
       '<td data-label="draining / degraded">'+esc(l.draining?'是':'否')+' / '+esc(l.degraded?'是':'否')+'</td>'+
       '<td data-label="数据时间">'+esc(leaseTime(l.updated))+'</td></tr>';
