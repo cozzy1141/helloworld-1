@@ -216,11 +216,57 @@ test("R5: string output chunks from the real WC API reach stdout (not swallowed 
 });
 
 // ---------------------------------------------------------------------------
+// R6 — main-page boot CSP surface (seg3 真机三重阻断的机读钉)
+// ---------------------------------------------------------------------------
+
+test("R6: ASSET_CSP carries the Q2 boot directives without weakening the base", () => {
+  const server = readRepo("src/index.js");
+  const marker = "var ASSET_CSP = [";
+  const start = server.indexOf(marker);
+  assert.ok(start >= 0, "ASSET_CSP 定义未找到");
+  const bodyStart = start + marker.length;
+  const end = server.indexOf("].join(", bodyStart);
+  const literal = server.slice(bodyStart, end);
+  // 只在测试侧求值字面量数组（无插值/副作用），与 oa_container_csp 同法。
+  const directives = (new Function(`return [${literal}];`)() as string[]);
+  const dir = (name: string): string[] => {
+    const found = directives.find((d) => d.startsWith(name + " "));
+    assert.ok(found, `${name} 指令缺失`);
+    return found.split(/\s+/).slice(1);
+  };
+  assert.deepEqual(dir("default-src"), ["'none'"]);
+  assert.deepEqual(dir("object-src"), ["'none'"]);
+  const scriptSrc = dir("script-src");
+  assert.ok(scriptSrc.includes("https://esm.sh"), "script-src must admit the WC api module");
+  assert.ok(scriptSrc.includes("'self'"));
+  assert.ok(scriptSrc.includes("'wasm-unsafe-eval'"));
+  assert.ok(!scriptSrc.includes("'unsafe-eval'"), "script-src must not gain unsafe-eval");
+  assert.equal(scriptSrc.filter((t) => t.startsWith("'sha256-")).length, 3, "inline-script hashes retained");
+  assert.ok(dir("connect-src").includes("https://registry.npmjs.org"));
+  assert.ok(dir("connect-src").includes("https://esm.sh"));
+  assert.equal(dir("worker-src")[0], "blob:");
+  assert.ok(dir("frame-src").includes("https://stackblitz.com"), "bare stackblitz.com frame (1876 root cause)");
+  // handleAsset: HTML 文档在 COI 头之后下发 strict-origin referrer（WC 握手承重）。
+  const fnStart = server.indexOf("async function handleAsset");
+  const fnBody = server.slice(fnStart, server.indexOf("__name(handleAsset", fnStart));
+  const coepAt = fnBody.indexOf('headers.set("Cross-Origin-Embedder-Policy", "credentialless")');
+  const refAt = fnBody.indexOf('headers.set("Referrer-Policy", "strict-origin-when-cross-origin")');
+  assert.ok(coepAt >= 0 && refAt > coepAt, "handleAsset must relax referrer on COI html docs");
+  assert.match(readRepo("public/index.html"), /<meta name="referrer" content="strict-origin-when-cross-origin" \/>/);
+});
+
+// ---------------------------------------------------------------------------
 // R4 — entry wiring (source-text, same method as the lockin guards)
 // ---------------------------------------------------------------------------
 
 function readRepo(path: string): string {
-  return readFileSync(join(REPO, path), "utf8");
+  // Full-suite harness copies only src/ into OA_REPO_ROOT (no public/), so
+  // fall back to the working directory like the lockin guards do.
+  try {
+    return readFileSync(join(REPO, path), "utf8");
+  } catch {
+    return readFileSync(join(process.cwd(), path), "utf8");
+  }
 }
 
 test("R4: main.tsx lazily injects both factories and keeps the Pyodide lock-in lines", () => {

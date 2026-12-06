@@ -488,6 +488,8 @@ test("P13 ASSET_CSP 放行 Blob worker（否则 createPyodideWorkerFactory 在 l
   assert.ok(start >= 0);
   const end = serverSource.indexOf("].join(\"; \")", start);
   const assetCsp = serverSource.slice(start, end);
-  assert.match(assetCsp, /"worker-src blob:"/);
+  // OA-GAP-Q2: worker-src 在 blob: 之后追加了 webcontainer/stackblitz 域
+  // （与 CONTAINER_CSP 同集），故只钉 blob: 起始、不再要求引号紧邻。
+  assert.match(assetCsp, /"worker-src blob:/);
   assert.match(assetCsp, /'wasm-unsafe-eval'/);
 });
