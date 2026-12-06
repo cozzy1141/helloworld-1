@@ -224,7 +224,10 @@ type leaseExtra struct {
 	LastProbeAt   int64  `json:"last_probe_at,omitempty"`
 	LastError     string `json:"last_error,omitempty"`
 	QueueLatencyS int64  `json:"queue_latency_s,omitempty"`
-	Generation    int    `json:"generation,omitempty"`
+	// 注意：generation 不在这里。租约代次由内嵌的 sched.ColabLease.Generation
+	// （json:"generation,omitempty"）唯一携带；leaseExtra 再声明一次会让 go vet
+	// structtag 报重复标签，且按 encoding/json 同深度同名冲突规则把 generation
+	// 在 marshal/unmarshal 时双双丢弃（dash 读租约文件时代次静默丢失）。
 }
 
 // RegisterTriple 是 REGISTER 三件套，全部由租约文件字段推导（dash 不新增探测）：
