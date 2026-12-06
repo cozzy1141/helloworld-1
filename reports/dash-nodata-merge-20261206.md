@@ -29,3 +29,10 @@ DASH-NODATA-MERGE-DONE
 - `git show 950cbc2 --stat`：同上 5 文件，`5 files changed, 705 insertions(+), 18 deletions(-)`；双亲 `%P` = `0dc5f5545809d0aef235636050867ab525a9fcb9 0f87eeec0e4cee3a2cbfe382529dadfa935bf9ad`（祖先复核 `merge-base --is-ancestor` 双侧 rc=0）。
 - 与第 2 节呼应：变更面**不含 `internal/server`**、不含任何配置/门控/probe 文件，故第 2 节 `internal/server` 时序 flake 与本合入无关。
 - dash 修复落点逐文件：`page.go`（字段名对齐 `effective_start_p95_s`/`interruption_loss_min`、`percentValue` 百分比、`leaseTier`/`leaseCompare` 活租约优先、空态文案）、`three_pool.go`（`metricFor` 合并 events+params MedianRUL、`sortLeasesLiveFirst`、observed 空池 `近24h无会话`）、`three_pool_sessions.go`（EffectiveMinutes 口径注释）、`three_pool_nodata_fix_test.go`（7 个契约/回归测试，双侧 ok）。
+
+## 4. 门控与未触碰面
+
+- 启用门 `floor.include_leased_pools` 未动：`git diff --name-only 0dc5f55..950cbc2` 仅 5 文件（见第 3 节），不含任何 policy/gate 配置，门状态保持「未翻牌」。
+- probe spec 未动：diff 不含任何 probe/spec/deploy 配置文件；本刀未改任何代码与配置（报告文件为唯一变更）。
+- 无密钥/token/nonce 明文入报告：凭据仅经 `~/.config/git/credentials`（0600）+ git credential helper 或环境注入，报告与日志不含任何 secret 明文。
+- 部署状态：GHCR 车待监督执行，deployed 仍 0dc5f55；本刀只核状态未部署、未本地打包。GHCR 登记：`bridge-control:950cbc2` digest `sha256:91d7a9fa317147fa705118baa136113720e101c29a9ade0f0a06c4680a1437f8`、`bridge-relay:950cbc2` digest `sha256:cbeb3385a48d54262c158780e9e4bc2a650dd71ebeee6cdf401af03eab6d7b19`（均 HTTP 200，OCI index）；Actions `docker.yml` 对 950cbc2 的 run 47654277856 为 completed/success（2026-12-06T13:19:17Z）。
