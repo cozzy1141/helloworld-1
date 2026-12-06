@@ -1,0 +1,43 @@
+# Lightweight go test gate for feature branches.
+#
+# The control plane must not be built on the control-plane host; verification
+# runs here in GitHub Actions. Triggered on pushes to feature branches and on
+# pull requests, plus manual workflow_dispatch. This does NOT push images or
+# touch main; it only runs `go vet` + `go test ./...` so a branch can prove
+# its tests pass before merge (SegD bilateral comparison uses origin/main vs
+# the branch head with this same command).
+name: go test
+
+on:
+  push:
+    branches: ["feat/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gotest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: vet + test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test ./...
