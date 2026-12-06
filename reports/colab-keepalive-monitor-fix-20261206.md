@@ -113,4 +113,9 @@ A/B 维护腿判据（核心，逐项独立判定）：
 - 纪律自证：仅写分支 `fix/colab-keepalive-monitor-20261206`，未写 main、未合并、未部署、未改生产开关（`admin_app.py` 未触碰，`bootstrap_blocking` 默认仍 False）；未启 kernel、未建真实 lease、未做 Docker 构建/本地打包；凭据仅经 `~/.config/git/credentials`（0600）供 git，值未打印、未入报告。
 - 终态结论：代码修复、单测（含冻结复现与离线干跑）、双侧对称差 ∅ 均已完成；生产启用仍须独立 lane 按 Seg5 重跑 A/B 维护腿全判据——该复验是任务预定的第 6 步，不属本 lane 缺口。
 
+### 推后回读验证（终稿提交后追加，tip-independent）
+
+- 终稿提交 `3648b78add1b0745c99cfa3536be101c721defdf` push 后实测回读：`refs/heads/fix/colab-keepalive-monitor-20261206` = `3648b78add1b0745c99cfa3536be101c721defdf`（与本地 HEAD 一致）；`refs/heads/main` = `521a165684e962d375bc0dc4d2dc4127927e8464`（他 lane plug-provider 合入，本 lane 未写 main）。
+- 本追加段仅改本报告一节、文档提交 ff 前进分支尖，代码与双侧结论不变（代码尖仍为 `1bd3e2b632bf7de13ffe0f9458729cbd2fa70f50`）；最终分支尖以收尾 ls-remote 回读为准，marker 行保持全文唯一并居文末。
+
 COLAB-KA-MONITOR-FIX-DONE
