@@ -363,12 +363,12 @@ test("propose-only mode stages without landing; Apply lands the staged change", 
   assert.equal(await vfs.read("staged/out.md"), "staged bytes\n");
 });
 
-test("④ services wiring: injected vfs joins generationTools after execute; no-vfs surface unchanged", async () => {
+test("④ services wiring: injected vfs joins generationTools after execute (base set, ahead of Q1 task tools); no-vfs has no file tools", async () => {
   const vfs = memoryVfs();
   const withVfs = await createWave3Services({ vfs });
   try {
     assert.deepEqual(withVfs.fileTools.map((tool) => tool.name), ["read", "list", "grep", "find", "write", "edit"]);
-    assert.deepEqual(withVfs.generationTools.map((tool) => tool.name), ["execute", "read", "list", "grep", "find", "write", "edit"]);
+    assert.deepEqual(withVfs.generationTools.map((tool) => tool.name), ["execute", "read", "list", "grep", "find", "write", "edit", "create_task", "update_task", "complete_task", "list_tasks"], "OA-GAPQ1 dynamic assembly: base(execute+fileTools) ahead of task tools");
     assert.equal(withVfs.vfs, vfs);
     assert.equal(withVfs.vfsKind, "injected");
   } finally {
@@ -378,7 +378,7 @@ test("④ services wiring: injected vfs joins generationTools after execute; no-
   const plain = await createWave3Services({});
   try {
     assert.deepEqual(plain.fileTools, []);
-    assert.deepEqual(plain.generationTools.map((tool) => tool.name), ["execute"], "oa_i1 contract: no VFS in node -> [execute] only");
+    assert.deepEqual(plain.generationTools.map((tool) => tool.name), ["execute", "create_task", "update_task", "complete_task", "list_tasks"], "oa_i1 contract revised by Q1: no VFS in node -> no file tools, surface is Q1 base+task only");
     assert.equal(plain.vfs, undefined);
   } finally {
     plain.ticker.stop();
@@ -387,7 +387,7 @@ test("④ services wiring: injected vfs joins generationTools after execute; no-
   const optedOut = await createWave3Services({ vfs: memoryVfs(), enableFileTools: false });
   try {
     assert.deepEqual(optedOut.fileTools, []);
-    assert.deepEqual(optedOut.generationTools.map((tool) => tool.name), ["execute"]);
+    assert.deepEqual(optedOut.generationTools.map((tool) => tool.name), ["execute", "create_task", "update_task", "complete_task", "list_tasks"]);
   } finally {
     optedOut.ticker.stop();
   }
