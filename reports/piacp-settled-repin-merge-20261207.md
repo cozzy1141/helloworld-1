@@ -11,7 +11,7 @@
 
 ## 状态
 
-进行中（Gate0 / 候选裁决 / 合入 / 清单断言 / 定向测试 / 双侧全量已过；FF 待补）
+状态: DONE（Gate0 / 候选裁决 / 合入 / 清单断言 / 双侧全量 symdiff0 / 定向测试 / FF main 已过）
 
 ## Gate0（已确认）
 
@@ -99,6 +99,9 @@
 
 ## FF 回读
 
-待补（推前复核 main==前提头，无 force FF，推后回读）。
+- 推前 `git ls-remote` 复核 `refs/heads/main` = `10301d926ca610f55c38ede5867b84bd1e8f286b`（== 前提头，未漂移）。
+- 无 force FF：`git push origin 1119d3b1216426b156b198d235cf47a6c732b5d5:main` → `10301d9..1119d3b`。
+- 推后回读 `refs/heads/main` = `1119d3b1216426b156b198d235cf47a6c732b5d5`（== 合入头）。
+- 本报告终稿 commit 后再次回读终态 main（见下）。
 
 PIACP-SETTLED-REPIN-MERGE-DONE
