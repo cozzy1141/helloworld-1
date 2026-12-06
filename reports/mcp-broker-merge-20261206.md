@@ -84,14 +84,18 @@ Lane: merge lane（串行 main 写者，本仓唯一写者；本合入优先于�
 
 ## 8. 合入动作与交付回读
 
-（FF 推送与回读在本报告提交时写入正文；下表为合入后回读的权威记录面。）
+- 合入前回读：`git ls-remote <显式远端> refs/heads/main` = `3d0fe1a23d1ef3736aa29065d1e86b70bf554200`（与 Gate0 一致，无漂移）；`git merge-base --is-ancestor 3d0fe1a <candidate>` = YES（FF 可行）。
+- 推送：`git push origin HEAD:refs/heads/main` → `3d0fe1a..46fc105 HEAD -> main`，rc=0，纯快进（FF），无 merge commit，未 force-push；原 fix 分支 `397ece7` 未改写，rebase 只发生在新 merge 分支。
+- 推后回读：`ls-remote refs/heads/main` = `46fc10526f8df460b376a64b31e8c40caf5d5b44`（rc=0）；`merge/mcp-broker-sock-20261206` 同为 `46fc105`；源分支 `fix/mcp-broker-sock-20261206` 仍 `397ece7`；门禁分支 `gate/mcp-broker-gate-20261206` 仍 `e43fec8`（分支-only，未进 main）。
+- 本节所在提交为 FF 点之后的 docs-only 正文提交（其 SHA 由紧随的 closeout 提交记录，文件内不自引用）；届时 main 头以推送后 `ls-remote` 回读为准。推 main 连带触发仓库既有 `docker.yml`（build+push GHCR 镜像）属构建而非部署，本 lane 未使用其产物、未本地打包镜像。
 
 | 项 | 值 |
 |---|---|
 | 合入前 main 头 | `3d0fe1a23d1ef3736aa29065d1e86b70bf554200` |
 | fix 头（合入源，未改写） | `397ece70c348b2d577293686db903f93c3c5d46e` |
 | 候选（rebased 代码）头 | `59ea5926ba407bde87e703f5f497a71b8804f5c5`（树 `b9890a4d6134acc8c5f32c03f9ddbee31208a10a`） |
-| 合入方式 | FF（候选推 `refs/heads/main`，见 FF 后补记的推送回读），无 merge commit、未 force-push |
+| 合入方式 | FF `3d0fe1a..46fc105`（候选 `59ea592` + 本报告 v1 提交 `46fc105` 推 `refs/heads/main`），无 merge commit、未 force-push |
+| 合入后 main 头（FF 点回读） | `46fc10526f8df460b376a64b31e8c40caf5d5b44`（`ls-remote` rc=0）；其代码树与门禁 head 树 `b9890a4d…` 的差仅本报告文件（docs），代码一致 |
 | 双侧对账结论 | Actions R2（run 47599162167）：51 包，47 PASS 包 / 0 FAIL 包 / 4 无测；1834 pass / 0 fail / 4 skip（总 1838），双侧逐名对称差 **0** |
 | aggregator 单测 | 候选树本地 10/10 OK；Actions head 侧 10/10 OK |
 | 冲突处理 | 无冲突（merge-tree rc=0，rebase 3/3 干净重放，无手工改写） |
