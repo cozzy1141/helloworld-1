@@ -126,7 +126,7 @@
 
 ## 6. 最终远端状态
 
-- 远端 main（最终头）：`ac0fd9c8ef014a9c7f2f067f705961a0303bda95`（含升版 + S4 回填提交）。
+- 远端 main：最后含代码的提交 = `ac0fd9c8ef014a9c7f2f067f705961a0303bda95`（含升版 + S4 回填）；其上为本报告自身的文档提交（报告无法内嵌自身 sha，以 `git ls-remote refs/heads/main` 回读为准）。
 - tag `v0.1.27`：对象 `c0c56cc…` → 解引用 `4543168fa5094aa1c07d08feeecda9d9c43328e9`（S3 合入头）。
 - 最终头 docker run `47712596795`（headSha=ac0fd9c）：`success`，control/relay/executor 均 success。
 - 最终头 GHCR（真实 sha 镜像，推荐部署用）：
