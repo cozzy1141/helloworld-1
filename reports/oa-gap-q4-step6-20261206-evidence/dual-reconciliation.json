@@ -1,0 +1,33 @@
+{
+ "baseline": "c0b5e223f5fa41a1e32bd139f5027963d6808572",
+ "candidate": "d6abab6b0b9b51065af34550074d1bb0c1016e38 (verify branch code identical; + skeleton/evidence/docs only)",
+ "candidateCounts": {
+  "tests": 643,
+  "pass": 642,
+  "fail": 0,
+  "skipped": 1
+ },
+ "baselineCounts": {
+  "tests": 634,
+  "pass": 633,
+  "fail": 0,
+  "skipped": 1
+ },
+ "failureSymmetricDifference": [],
+ "skipSetsEqual": true,
+ "skippedNames": [
+  "A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]"
+ ],
+ "candidateOnlyPass": [
+  "Q4 live: pre-turn entry compaction persists + steering queues and delivers mid-run",
+  "entry compaction: threshold appends a real compaction entry and rebuild survives JSONL round-trip",
+  "entry compaction: under threshold and disabled are no-ops (no entry, no summary call)",
+  "follow-up: queued after the agent would stop, it opens a new turn in the same run",
+  "overflow twice: terminates after the single retry with structured errors only",
+  "overflow: exactly one compact-and-retry, retry context is masked",
+  "steering: message queued during tool execution is injected at the next turn boundary",
+  "summary generator adapter runs over the supplied streamFn",
+  "turn pre-turn compaction: first provider request already carries summary, not the raw log"
+ ],
+ "baselineOnlyPass": []
+}
