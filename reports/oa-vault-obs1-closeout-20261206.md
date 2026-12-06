@@ -91,3 +91,49 @@ bundle 内 P1 标记（`__piSubUsageSinkAttached`/`legacy-sub-`/`__piSubRuntime`
 | R6 | verify 报告未入 main | E1/E2 两份报告不在 main 树（seg1a 实测三路径皆无）；seg3 任务书记载其单文件合入序（merge-tree 已证 rc=0），本 prep 不提前复制以免与未来直合产生双加冲突 |
 
 状态：seg1 完成（对账 9fafcce 段 + 本段），待 seg2 真测后推送。
+
+## seg2a 前端真任务复核（agent-browser，session `oa-vault-closeout`，2026-12-06T02:29–02:34Z）
+
+工具链：`npm i -g agent-browser` rc=0（0.45.0）；`agent-browser install` 装 Chrome
+158.0.8127.107 rc=0；`install --with-deps` 的 apt 步超时未竟后，最小补装
+`libatk1.0-0t64/libatk-bridge2.0-0t64/libxcomposite1/libatspi2.0-0t64` rc=0 解决缺库
+（环境注记，非产品面）。顺序执行 `skills get core` rc=0（272 行）、`skills get dogfood`
+rc=0（224 行）后以 headless 会话测生产 `https://agent.stickland.top/`（标题
+`one agent · 浏览器里的个人智能体`，浏览器内脚本面含 `wave3-app-Dijh9RIt.js`，与 seg2b curl 一致）。
+哨兵口令（30 字符）/provider key（36 字符）随机生成仅存 600 临时文件，报告不记原值；
+字段均为 `type=password`（`VaultUnlockPanel.tsx`/`wave3-app.tsx:1569`），截图为掩码面。
+
+①vault 链：`首次设置`→填哨兵口令+确认→`创建 vault`→`已解锁 · 空闲 15 分钟自动锁定`
++ `立即锁定`（`data-vault-status=unlocked`）；IDB `one-agent-idb/kv` count=2（键 hex 解码
+含 `OA_VAULT_VERIFIER`+`index`）、`localStorage` 空。点 `立即锁定`→`locked`、`首次设置`
+按钮消失。错口令解锁→保持 `locked`、文案 `口令错误`。正确口令→`unlocked`。
+锁定态发送一轮见 ③。截图 01–06。判定 PASS（创建/锁定/错拒/正解锁闭环；解锁 KDF
+在负载下耗时数秒，以轮询到 `unlocked` 为准）。
+
+②OBS-1 写路径+真生成回合（与生成成功分栏，承 R1/R2）：`配置模型与网关`→网关默认
+`https://jpn.cdn.moxuna.com/v1` 未改→纯 UI `fill @API key` 哨兵 key→回读 IDB
+**count 2→3**、entry 键 hex 解码为 `[OA_PROVIDER_API_KEY, OA_VAULT_VERIFIER]`+`index`；
+`localStorage` 仅 `oa.wave3.active.v1/oa.wave3.sessions.v1/oa-wave3-settings-v1`，
+页内检 `localHasSentinelKey=false`、`localHasSentinelPass=false`。截图 07–09。写路径 PASS。
+
+③三轮发送（哨兵面）：
+- Round A（Stop）：Send 后 streaming（`等待首 token…`、Stop 在窗），页内每 100ms 重复点击
+  `generation-stop`，第 40 轮落定→面板 `已停止生成（部分文本已保存到会话）`、助手文
+  `生成已停止（尚无已生成文本）。`，正文无 401（响应前中止，network 无该轮 proxy 条目）。
+  判定：哨兵面 Stop 可达 PASS；空转窗时序同 R3（按钮先渲染、`stopCurrentRef` 后赋值，
+  单次点击可能落空，须同回反复点）；真实长流部分文本 Stop 未测（R2 同 lane 待验）。截图 10。
+- Round B（401+Retry）：再 Send→终态 `401 Invalid token (new_api_error)`（request id
+  `…6K3MyLElf`）、`UNKNOWN_KEY=false`、Retry 在窗；点 Retry→新 request id `…5UGS7NkN`
+  再次 401、`UNKNOWN_KEY=false`。判定：解析取到 vault 哨兵 key 并发出网关请求（预期拒绝面
+  PASS，承 R1 分栏）；Retry 重发 PASS。截图 11–12。
+- Round C（锁定 fail-closed）：`立即锁定`→发送→`生成失败：credential resolution failed:
+  VAULT_LOCKED`（network 无新增 proxy 条目，见 seg2b）；再以正确口令解锁成功（锁定未伤
+  vault）。判定 PASS。截图 13。
+
+④收尾面：`console` 0 字节、`errors` 0 字节（初始与终检）；PLAN 已删入口 DOM——
+`邀请/专家中心/技能/连接器/资料库/斐波那契/PLAN.md/PLAN/search-overlay` 全 `false`、
+`search-overlay` DOM 不存在；清本会话 IDB kv + `localStorage` 后 reload，`首次设置`
+重现（空 vault 复位，截图 14），生产数据未触碰。会话用后 `close` rc=0。
+截图共 14 PNG（03 与 06 解锁态同图同 sha，作一证据面看待），本体随本分支
+`reports/evidence-oa-vault-obs1-closeout-20261206/screenshots/` 归档，`screenshots.sha256`
+同目录，逐文件清单见 seg2b。
