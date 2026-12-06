@@ -271,8 +271,13 @@ export interface BeforeToolCallLikeResult {
 export function approvalBeforeToolCall(
   controller: ApprovalController,
   mapper: ApprovalRequestMapper = inferApprovalTarget,
+  options: { skipTool?: (toolName: string) => boolean } = {},
 ): (context: BeforeToolCallLikeContext, signal?: AbortSignal) => Promise<BeforeToolCallLikeResult | undefined> {
   return async (context) => {
+    // Caller-managed tools (e.g. Q3 file tools: reads exempt, writes gated
+    // inside their own execute) opt out here so the human is asked exactly
+    // once, at the layer that actually performs the write.
+    if (options.skipTool?.(context.toolCall.name)) return undefined;
     const info = mapper(context.toolCall.name, context.args);
     const approved = await controller.request({
       kind: info.kind,

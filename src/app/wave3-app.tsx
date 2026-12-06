@@ -82,6 +82,8 @@ import { Terminal, TerminalBuffer, runCommandToBuffer } from "../ui/Terminal.tsx
 import type { ExecutionBackend, ExecutionBackendKind } from "../contracts/execution-backend.ts";
 import type { Tool } from "../contracts/tool.ts";
 import type { VFS } from "../contracts/vfs.ts";
+import { applyProposedFileChanges, createFileTools, isReadOnlyFileTool, isWriteFileTool } from "../tools/fileTools.ts";
+import { READ_ONLY_BANNER, type WriterLease } from "../vfs/sync.ts";
 import type { McpToolSource } from "../tools/mcpTools.ts";
 import { activeSecretValues } from "../execution/secret-redaction.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
@@ -103,6 +105,14 @@ export interface Wave3AppOptions {
   executionBackends?: Partial<Record<ExecutionBackendKind, ExecutionBackend>>;
   /** Host-owned VFS used by ToolLoop for OPFS overflow (optional). */
   vfs?: VFS;
+  /**
+   * Q3 file tools: true = always wire them (memory VFS fallback when OPFS is
+   * unavailable); false = never; undefined = wire when a vfs is injected or
+   * OPFS is available in this browser, otherwise leave the tool surface as-is.
+   */
+  enableFileTools?: boolean;
+  /** Single-writer lease for the workspace VFS; readOnly=true rejects writes. */
+  vfsWriterLease?: WriterLease;
   /** Post-write lint/test gate options for ToolLoop (optional). */
   lintTest?: ConstructorParameters<typeof ToolLoop>[0]["lintTest"];
   /** Files whose diffs the agent proposed; rendered for accept/reject review. */
@@ -180,13 +190,22 @@ export interface Wave3Services {
   /**
    * Contract tools declared to the generation turn, assembled live on every
    * read (OA-GAP-Q1 dynamic registry): ToolLoop `execute` (when a browser
-   * backend exists) + goal-ledger task tools + the MCP registry's current
-   * tools. Kept as a getter so existing hosts reading `generationTools`
-   * observe servers connected/refreshed/removed after startup.
+   * backend exists) + Q3 file tools (when a VFS is wired, part of the base
+   * set) + goal-ledger task tools + the MCP registry's current tools. Kept
+   * as a getter so existing hosts reading `generationTools` observe servers
+   * connected/refreshed/removed after startup.
    */
   generationTools: Tool[];
   /** Assemble the generation tools for `sessionId` (default: creation session). */
   getGenerationTools(sessionId?: string): Tool[];
+  /** Q3: the six VFS file tools when wired, else empty. */
+  fileTools: Tool[];
+  /** Effective workspace VFS (injected, OPFS, or explicit memory fallback). */
+  vfs?: VFS;
+  vfsKind?: "injected" | "opfs" | "memory";
+  /** True when another tab holds the writer lease; writes are rejected EROFS. */
+  vfsReadOnly?: boolean;
+  releaseVfsLease?: () => Promise<void>;
 }
 
 /** Stable identity for "no vault session injected" (SSR + client agree). */
@@ -269,6 +288,57 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   });
   if (options.mcpSources?.length) await mcp.addSources(options.mcpSources);
 
+  // Q3 workspace VFS + file tools. Precedence: host-injected vfs, then OPFS
+  // when this browser offers it, then (only on explicit enableFileTools) an
+  // in-session memory VFS. With none of those the generation surface is left
+  // byte-identical to before Q3 — no fake file tools. The same effective VFS
+  // is handed to ToolLoop below, so overflow spill and file tools share the
+  // one host-owned writer; `vfs.sync()` at tool boundaries is the flush line.
+  const proposedChanges: FileChange[] = [...(options.proposedChanges ?? [])];
+  let effectiveVfs: VFS | undefined = options.vfs;
+  let vfsKind: Wave3Services["vfsKind"] = options.vfs ? "injected" : undefined;
+  let vfsLease: WriterLease | undefined = options.vfsWriterLease;
+  const fileToolsWanted = options.enableFileTools !== false;
+  if (!effectiveVfs && fileToolsWanted) {
+    try {
+      const { createOpfsBackend, opfsSupported } = await import("../vfs/opfs.ts");
+      if (opfsSupported()) {
+        const { Vfs } = await import("../vfs/vfs.ts");
+        effectiveVfs = new Vfs(await createOpfsBackend());
+        vfsKind = "opfs";
+        if (!vfsLease) {
+          const { acquireWriterLease } = await import("../vfs/sync.ts");
+          vfsLease = await acquireWriterLease("oa.workspace.writer");
+        }
+        terminal.pushLine("system", "工作区 VFS 已接入 OPFS（文件工具 read/list/grep/find/write/edit 可用）");
+      }
+    } catch {
+      effectiveVfs = undefined;
+      vfsKind = undefined;
+    }
+  }
+  if (!effectiveVfs && options.enableFileTools === true) {
+    const [{ MemoryBackend }, { Vfs }] = await Promise.all([
+      import("../vfs/adapters.ts"),
+      import("../vfs/vfs.ts"),
+    ]);
+    effectiveVfs = new Vfs(new MemoryBackend());
+    vfsKind = "memory";
+    terminal.pushLine("system", "文件工具使用内存 VFS（当前环境无 OPFS；刷新页面后工作区文件不保留）");
+  }
+  const leaseForFileTools = vfsLease;
+  const fileTools: Tool[] =
+    effectiveVfs && fileToolsWanted
+      ? createFileTools({
+          vfs: effectiveVfs,
+          isReadOnly: () => leaseForFileTools?.readOnly ?? false,
+          approveWrite: ({ path, toolName, preview }) =>
+            approvals.request({ kind: "write", target: path, toolName, preview }),
+          onProposeChange: (change) => {
+            proposedChanges.push(change);
+          },
+        })
+      : [];
   // One backend is enough for manual terminal commands; model tool calls need
   // all three browser runtimes, created lazily from host-injected factories.
   // An injected map replaces the defaults (used by tests / host overrides).
@@ -314,7 +384,7 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     ? createToolLoop({
         backends,
         budget,
-        ...(options.vfs ? { vfs: options.vfs } : {}),
+        ...(effectiveVfs ? { vfs: effectiveVfs } : {}),
         ...(options.lintTest ? { lintTest: options.lintTest } : {}),
         onEvent: (event) => {
           switch (event.type) {
@@ -338,11 +408,14 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
       })
     : undefined;
   // OA-GAP-Q1: generation tools are assembled from live sources, not pinned
-  // here. Base = ToolLoop `execute` (browser backends only); task tools bind
-  // to this shell's TaskStore; MCP tools are read from the registry on every
-  // assembly so late connections / tool-list changes / removals take effect
-  // from the next request (Pi dynamic tool loading semantics).
-  const baseGenerationTools: Tool[] = toolLoop ? [toolLoop.asTool()] : [];
+  // here. Base = ToolLoop `execute` (browser backends only) + Q3 file tools
+  // (OA-GAPQ3-MERGEPREP resolution per Q1 mergeprep section 3.2: fileTools
+  // join the base set, so assembleGenerationTools' first-name-wins dedup
+  // keeps them ahead of task/MCP sources on any name collision); task tools
+  // bind to this shell's TaskStore; MCP tools are read from the registry on
+  // every assembly so late connections / tool-list changes / removals take
+  // effect from the next request (Pi dynamic tool loading semantics).
+  const baseGenerationTools: Tool[] = [...(toolLoop ? [toolLoop.asTool()] : []), ...fileTools];
   const getGenerationTools = (sessionId?: string): Tool[] =>
     assembleGenerationTools(
       {
@@ -365,7 +438,7 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     approvals,
     terminal,
     mcp,
-    proposedChanges: options.proposedChanges ?? [],
+    proposedChanges,
     registry,
     ...(options.credentialResolver ? { credentialResolver: options.credentialResolver } : {}),
     ...(options.credentialKey ? { credentialKey: options.credentialKey } : {}),
@@ -385,6 +458,10 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
       return getGenerationTools();
     },
     getGenerationTools,
+    fileTools,
+    ...(effectiveVfs ? { vfs: effectiveVfs } : {}),
+    ...(vfsKind ? { vfsKind } : {}),
+    ...(vfsLease ? { vfsReadOnly: vfsLease.readOnly, releaseVfsLease: () => vfsLease!.release() } : {}),
   };
 }
 
@@ -1053,7 +1130,11 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         tools: turnTools,
         getTools: () => services.getGenerationTools(activeSessionId),
         // Real ask-mode gate: no tool executes before the human decides.
-        beforeToolCall: approvalBeforeToolCall(approvals),
+        // Q3 file tools skip this layer: reads are approval-free by design
+        // and write/edit ask once inside their own execute (single prompt).
+        beforeToolCall: approvalBeforeToolCall(approvals, undefined, {
+          skipTool: (name) => isReadOnlyFileTool(name) || isWriteFileTool(name),
+        }),
       });
       if (stopRequested) {
         const producedText = produced.map((message) => assistantText(message)).join("");
@@ -1294,6 +1375,18 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           style={{ padding: "6px 10px", background: "var(--oa-error-bg,#f2ebeb)", color: "var(--oa-error,#7c4a4a)", borderBottom: "1px solid var(--oa-error-border,#cdb0b0)", fontSize: 12 }}
         >
           设置迁移失败：本机旧的设置未能改写为脱敏格式（{settingsMigration.code ?? "STORAGE_WRITE_FAILED"}）。旧值可能仍在本机存储中，请在设置面板重新保存一次。
+        </div>
+      ) : null}
+
+      {/* Q3: another tab holds the workspace writer lease — file reads stay
+          available, writes reject EROFS with this same banner copy. */}
+      {services.vfsReadOnly ? (
+        <div
+          data-testid="vfs-readonly-banner"
+          role="alert"
+          style={{ padding: "6px 10px", background: "var(--oa-warning-bg,#f1efe8)", borderBottom: "1px solid var(--oa-warning-border,#c9bda0)", fontSize: 12 }}
+        >
+          {READ_ONLY_BANNER}
         </div>
       ) : null}
 
@@ -1732,8 +1825,25 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           <section className="wb-panel-section" aria-label="改动预览">
             <DiffPreview
               changes={services.proposedChanges}
-              onApply={(accepted) => {
-                terminal.pushLine("system", `已选择 ${accepted.length} 个文件（预览模式，未写盘）`);
+              onApply={async (accepted) => {
+                const appliedVfs = services.vfs;
+                if (!appliedVfs) {
+                  terminal.pushLine("system", `已选择 ${accepted.length} 个文件（预览模式，未写盘）`);
+                  return;
+                }
+                try {
+                  const applied = await applyProposedFileChanges(appliedVfs, accepted);
+                  for (let i = services.proposedChanges.length - 1; i >= 0; i--) {
+                    const pending = services.proposedChanges[i];
+                    if (accepted.some((change) => change.path === pending.path && change.newText === pending.newText)) {
+                      services.proposedChanges.splice(i, 1);
+                    }
+                  }
+                  terminal.pushLine("system", `已落盘 ${applied.length} 个文件到工作区 VFS：${applied.join(", ") || "（无）"}`);
+                  setSessionRev((value) => value + 1);
+                } catch (error) {
+                  terminal.pushLine("stderr", `改动落盘失败：${safeError(error, "")}`);
+                }
               }}
             />
           </section>
@@ -1792,6 +1902,7 @@ export async function mountWave3App(root: HTMLElement, options: Wave3AppOptions 
     services,
     unmount: () => {
       services.ticker.stop();
+      void services.releaseVfsLease?.();
       reactRoot.unmount();
     },
   };
