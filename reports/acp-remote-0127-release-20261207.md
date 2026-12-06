@@ -91,4 +91,37 @@
 
 > 说明：S3 主头 spec sha 仍为占位（S4 回填）。docker 镜像内编译的默认 sha 为占位值，但部署时 spec 由 `scripts/update-remote-specs.py` 从 `dist/acp-remote.tar.gz` 实 sha 重渲染（见 §7），故不影响部署自洽；仓内/main 最终头的 sha 钉子由 S4 回填为真实产物 sha。
 
+## 5. S4 构建 acp-remote 与 sha 回填
+
+### workflow_dispatch 构建
+
+- workflow `.github/workflows/acp-remote-build.yml`（ref = tag `v0.1.27` → headSha `4543168…`）。
+- run `47712457126`（event=workflow_dispatch）：`completed/success`。
+- artifact：`acp-remote-4543168fa5094aa1c07d08feeecda9d9c43328e9`（id `16013219198`，size `3817536` bytes，`expired=false`，digest `sha256:2a434615a74dad5131826da12d7ff023e1589f06ff1bcb1c420a22869b234980`）。
+
+### 产物 sha256（双路一致）
+
+该 workflow 实际产出目标：**linux/amd64 单一目标**（workflow 注释与 build 步骤 `GOOS=linux GOARCH=amd64`；无多架构）。
+
+| 项 | 值 |
+| --- | --- |
+| tarball 大小 | `3820276` bytes |
+| workflow 声明 sha256（`acp-remote.sha256`） | `72968c13091f069df552b4db91753a61c3ad366e7753e352dee607b6cf2c6c3e` |
+| 本地（租约）重算 `sha256sum acp-remote.tar.gz` | `72968c13091f069df552b4db91753a61c3ad366e7753e352dee607b6cf2c6c3e` |
+| 一致性 | **一致 ✅**（artifact 内 .sha256 == 本地重算） |
+
+解包后二进制：`acp-remote`（ELF 64-bit x86-64，statically linked，stripped），内层 `sha256sum acp-remote` = `71c89b933670c50621cc4eebe72b0ab9c4e584dfe8010a436e4c708b4499593b`。
+
+### spec + registry 回填
+
+- 回填提交将 `antigravityACPRemoteSHA256` 从 64-zeros 占位改为真实产物 sha `72968c13…`，注释指向 GH run `47712457126` / artifact `acp-remote-4543168…`。
+- 自洽关系：**spec sha (`antigravityACPRemoteSHA256`) == 产物 tarball sha256 == registry 记录（部署侧 dist tarball sha） == `72968c13…`**。
+- registry（控制面 9 个 remote spec + GHCR tag）为部署侧，由监督在部署时用 `scripts/update-remote-specs.py` 从同一 dist tarball 重渲染，保证与仓内 pin 同源。
+
+### 回填后定向自洽校验
+
+- `go build ./...` rc=0；`go test ./internal/agents/...` `ok`。
+- 定向渲染断言（临时测试，运行后删除、未提交）：`RenderAntigravitySpec("antigravity-remote")` 解析后 `version==0.1.27`、`spec.binary.linux-x86_64.sha256==72968c13…` → PASS。
+- 全仓一致性 grep：非报告 `.go` 中 `0.1.27` 仅出现在 spec.go（2 处）+ driver_antigravity.go 注释；无残留 `0.1.26`、无残留 64-zeros 占位。
+
 <!-- CONTINUE -->
