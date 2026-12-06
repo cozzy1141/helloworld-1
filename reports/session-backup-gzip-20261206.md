@@ -26,3 +26,29 @@ crontab、不动控制面现有快照。
 `.pi/agent/sessions`、`.claude/projects` 为空目录；
 `COLAB_LAB_SESSION_BACKUP_COLAB=0`，ROOT 指向
 `/tmp/*-root-session-backup-gzip-20261206`，未碰控制面数据。
+
+## 基线对照（改动前脚本，同一 fakehome，一轮）
+
+```text
+rc=0
+backup ok: /tmp/base-root-session-backup-gzip-20261206/20261206-063631 (1.6M apparent)
+created=20261206-063631
+5d578fcd5606949a3323a93cbff71a195e77010b89ddd070a0ff79f51ac268f2  1642496  codeg.db
+claude-projects: 0 files
+pi-sessions: 0 files
+plain codeg.db EXISTS
+codeg.db.gz absent (baseline)
+```
+
+## 新脚本第一轮（KEEP=2）
+
+```text
+rc=0
+backup ok: /tmp/new-root-session-backup-gzip-20261206/20261206-063658 (52K apparent)
+latest=/tmp/new-root-session-backup-gzip-20261206/20261206-063658
+-rw------- 1 root root  33K Dec  6 06:36 codeg.db.gz
+799ad47b67e103d2a02a0cb9ab0802a9a7c94de4e397a18fbabffa41ce50febd  32782  codeg.db.gz
+ASSERT codeg.db.gz EXISTS OK
+ASSERT no plaintext codeg.db OK
+ASSERT no tmp remains OK
+```
