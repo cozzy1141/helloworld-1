@@ -25,7 +25,7 @@
       "name": "pi-acp-pkg",
       "kind": "file",
       "url": "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/pi-acp-pkg.cjs",
-      "sha256": "c3834966465803081d543f184d1ed3aaf1fc11e6a767e29dda733a42f57f9602",
+      "sha256": "a5d0223886245cfc848efdfd2057c275423e028fd4d13c914c00f6e19326630b",
       "dest": "/work/pi-acp-pkg.cjs",
       "mode": "0644",
       "required": false

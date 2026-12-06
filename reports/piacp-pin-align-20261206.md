@@ -27,16 +27,28 @@ Lane: pin-align（前置 3662 合入后复验以 `PIACP-SETTLED-POSTMERGE-PARTIA
   `git clone --filter=tree:0 --sparse --branch main <显式 URL>` + sparse-checkout；
   worktree 宿主 hostname `fb4f7d79cbca`（执行端）。
 
-## 1. 待钉死问题（seg1 续）
+## 1. 两哈希谱系与钉死结论（seg1）
 
-- 谱系 A: `c3834966465803081d543f184d1ed3aaf1fc11e6a767e29dda733a42f57f9602`
-  （3662 §4：bridge-artifacts sidecar + bridge `internal/artifact/agents.json` @`7b4adb2`）
-- 谱系 B: `a5d0223886245cfc848efdfd2057c275423e028fd4d13c914c00f6e19326630b`
-  （3662 §4：artifacts 实际文件 608639 bytes + colab-lab 两文件 @`5f5372e` +
-  本机 `/work/pi-acp-pkg.cjs`，本 lane 已只读 `sha256sum` 复核一致、608639 bytes）
+- 谱系 A（stale 登记）: `c3834966465803081d543f184d1ed3aaf1fc11e6a767e29dda733a42f57f9602`
+- 谱系 B（钉死值）: `a5d0223886245cfc848efdfd2057c275423e028fd4d13c914c00f6e19326630b`
 
-须以构建/提交证据二选一钉死：哪一为现行 dist 谱系、另一为 stale 登记；
-钉死依据、改动文件、双侧数字见终稿。
+**结论：B 是现行分发文件谱系，A 是被现行文件取代后未跟更新的 stale 登记。**
+二选一钉死依据（构建/提交证据，本 lane 逐提交复算 blob sha256 与字节数）：
+
+| 证据 | 内容 |
+|---|---|
+| bridge-artifacts `50f3b9f`（2026-11-25） | 首次引入 `pi-acp-pkg.cjs`（607679 bytes）+ sidecar；该时点文件 sha256 == sidecar == `c3834966…`，登记当时正确 |
+| bridge `05b7497d`（2026-11-27） | `internal/artifact/agents.json` 首次登记 `c3834966…`（blame 唯此一提交，此后未再触碰该文件），与当时 artifacts 文件一致 |
+| bridge-artifacts `04ac1cc`（2026-12-04，artifacts main 头） | 仅改 `pi-acp-pkg.cjs`（+27 行 settle fallback，608639 bytes）→ 文件 sha256 变为 `a5d02238…`，提交信息明记 `sha256 a5d02238… for pi 1.8.0 compatibility`；**该提交未改 sidecar**（stat 1 file changed），sidecar 停留在 `c3834966…` —— stale 化起点 |
+| colab-lab `9a65f5d`（2026-12-04，同日） | `fix: pi-acp bundle settle fallback (agent_end idle guard) + sha256 pin update a5d02238`：`harness/artifacts-colab.json` 与 `harness/modelscope_lease.py` 两处由 `c3834966` 同步改为 `a5d02238` —— colab 侧已跟随现行文件对齐（main `5f5372e` 只读复核两文件同为 B） |
+| 本 lane 新鲜复算 | artifacts raw 下载文件 sha256 == `a5d02238…`、608639 bytes，与本机 `/work/pi-acp-pkg.cjs` 逐字节 `cmp` 一致；sidecar raw 内容仍为 `c3834966…` |
+
+即：A 只对应已被取代的 607679-byte 旧文件（2026-12-04 前），此后无任何
+现行文件/构建以 A 为 sha；两处 stale 登记（bridge `agents.json` +
+bridge-artifacts sidecar）都是 Dec4 文件更新时漏跟的登记面。钉死值 = B。
+本 lane 只改登记面：不重建 dist（`deploy/docker/pi-acp-mcp-patched-dist.js` 在
+`7b4adb2` 与本分支逐字节相同、未触碰）、不上传新 bundle（artifacts 仓
+`pi-acp-pkg.cjs` blob 不变）、不写任何仓 main、不部署、不改启用门。
 
 ## 2. 推送回读（逐段）
 
