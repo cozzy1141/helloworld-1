@@ -46,6 +46,17 @@
 // 400/401/402/403/404/422、上下文耗尽/413/预算耗尽一律不重试；只要本 turn
 // 有实质产出（tool_call 或非提示文本）就不重试——正常空 turn（agent 只回
 // 一句短文）不会被打扰。
+//
+// settle 宽限层（pump 第二层防御，2026-12-06）：pi-acp 旧 bundle 在 Pi
+// auto_retry 退避期（agent_end 后 2s settleFallback）误发 end_turn，
+// codeg 关回合后 agent 续跑的工具调用落入前端后台桶。与上面 L4 路径
+// 互斥的另一形态：本 turn 有 pi 重试证据（既有 retryMarkerRe 或
+// _meta.piAcp 重试字段）+ end_turn/empty + tool_call≥1（实质产出）→
+// 扣住响应不转发、不注入 continue，终局信号（session_info_update 且
+// _meta.piAcp.running==false）/静默窗（默认 180s）/总上限（默认 30min）/
+// cancel 等终局至多 5s/会话结束任一命中时原样放行一次。详见
+// holdGraceLocked 一节。无实质产出时走既有 L4 路径不变；无重试证据的
+// turn 响应直通。
 package sessionclient
 
 import (
@@ -71,6 +82,13 @@ type TurnRetryConfig struct {
 	// 上游请求时注入 continue，只会再撞一次同样的 empty。0 表示用
 	// DefaultEmptyBackoffFloor（35s，覆盖 Pi 的 30s 退避档）。
 	EmptyBackoffFloor time.Duration
+	// SettleGraceQuiet 是 pump settle 宽限层的静默窗（见文件头 settle grace
+	// 一节）：扣住误收尾的 prompt 响应后，距最后一条 session/update 超过
+	// 该时长即放行。0 表示用 DefaultSettleGraceQuiet（180s）。
+	SettleGraceQuiet time.Duration
+	// SettleGraceCap 是宽限层的总扣留上限：扣住起超过该时长必放行。
+	// 0 表示用 DefaultSettleGraceCap（30min）。
+	SettleGraceCap time.Duration
 }
 
 // DefaultEmptyBackoffFloor 是 empty 回合在 Pi 退避窗口内的默认最小等待：
@@ -85,6 +103,36 @@ const EmptyRetryLimit = 3
 // 迁移接管后的头一个 empty 回合，Pi 往往还在原退避里，按退避期处理。
 const migrateContinueBackoffWindow = 5 * time.Minute
 
+// DefaultSettleGraceQuiet 是宽限层默认静默窗：180s 无 session/update
+// 即认定 agent 已真正收尾，放行扣住的响应。须大于 pi-acp settleFallback
+// 的 2s 误发窗与 pi auto_retry 的退避档（最高 30s），又远小于 codeg 的
+// idle timeout 1800s。
+const DefaultSettleGraceQuiet = 180 * time.Second
+
+// DefaultSettleGraceCap 是宽限层默认总扣留上限：30min。codeg idle
+// timeout 为 1800s，扣满上限放行时仍能让 codeg 正常关回合。
+const DefaultSettleGraceCap = 30 * time.Minute
+
+// settleGraceCancelWait 是宽限层在 session/cancel 后等终局信号的上限：
+// cancel 转发后至多再等该时长，终局信号（running=false）未到即放行。
+const settleGraceCancelWait = 5 * time.Second
+
+// settleQuiet 返回生效的宽限层静默窗。
+func (c TurnRetryConfig) settleQuiet() time.Duration {
+	if c.SettleGraceQuiet > 0 {
+		return c.SettleGraceQuiet
+	}
+	return DefaultSettleGraceQuiet
+}
+
+// settleCap 返回生效的宽限层总扣留上限。
+func (c TurnRetryConfig) settleCap() time.Duration {
+	if c.SettleGraceCap > 0 {
+		return c.SettleGraceCap
+	}
+	return DefaultSettleGraceCap
+}
+
 // DefaultTurnRetryConfig 是默认预算：初始 120s（对齐 504 响应体的
 // retry_after=120），倍数 2，上限 480s，最多 3 次；确定性抖动下总等待
 // 672–1008 秒（期望 840 秒）。codeg 的 idle timeout 已调到 1800s，
@@ -95,6 +143,8 @@ func DefaultTurnRetryConfig() TurnRetryConfig {
 		BaseDelay:         120 * time.Second,
 		MaxDelay:          480 * time.Second,
 		EmptyBackoffFloor: DefaultEmptyBackoffFloor,
+		SettleGraceQuiet:  DefaultSettleGraceQuiet,
+		SettleGraceCap:    DefaultSettleGraceCap,
 	}
 }
 
@@ -112,6 +162,10 @@ func (c TurnRetryConfig) emptyBackoffFloor() time.Duration {
 // BRIDGE_TURN_RETRY_MAX_DELAY：单次退避上限，默认 480s（格式同上）。
 // BRIDGE_TURN_RETRY_EMPTY_FLOOR：empty 回合在 Pi 退避窗口内的最小等待，
 // 默认 35s（扩容 A）。
+// BRIDGE_SETTLE_GRACE_QUIET：settle 宽限层静默窗，默认 180s
+// （"180s"/"3m" 或纯秒数）；非法值退回默认。
+// BRIDGE_SETTLE_GRACE_CAP：settle 宽限层总扣留上限，默认 30min
+// （"30m" 或纯秒数）；非法值退回默认。
 // 非法值退回默认值，不致命。
 func TurnRetryConfigFromEnv(getenv func(string) (string, bool)) TurnRetryConfig {
 	cfg := DefaultTurnRetryConfig()
@@ -149,6 +203,22 @@ func TurnRetryConfigFromEnv(getenv func(string) (string, bool)) TurnRetryConfig 
 	}
 	if cfg.BaseDelay <= 0 {
 		cfg.BaseDelay = DefaultTurnRetryConfig().BaseDelay
+	}
+	if v, ok := getenv("BRIDGE_SETTLE_GRACE_QUIET"); ok {
+		if d, ok := parseRetryDelay(v); ok {
+			cfg.SettleGraceQuiet = d
+		}
+	}
+	if v, ok := getenv("BRIDGE_SETTLE_GRACE_CAP"); ok {
+		if d, ok := parseRetryDelay(v); ok {
+			cfg.SettleGraceCap = d
+		}
+	}
+	if cfg.SettleGraceQuiet <= 0 {
+		cfg.SettleGraceQuiet = DefaultSettleGraceQuiet
+	}
+	if cfg.SettleGraceCap <= 0 {
+		cfg.SettleGraceCap = DefaultSettleGraceCap
 	}
 	if cfg.MaxDelay < cfg.BaseDelay {
 		cfg.MaxDelay = cfg.BaseDelay
@@ -776,7 +846,33 @@ type TurnRetrier struct {
 	// 与 turn_retry 的预算无关（迁移不是重试），即使 Attempts=0 也要能改回
 	// 原 id，否则 codeg 等不到那条 prompt 的响应。
 	resumePending map[string]string
+	// --- settle 宽限层（第二层防御，2026-12-06）---
+	// 状态随 TurnRetrier 生命周期存活：TurnRetryWriter 与 TurnRetrier 都在
+	// pump 的 serve 重连/迁移之外（acp-remote 复用同一 writer），故扣留期
+	// 断线重连或迁移接管时状态不丢、不重复放行（见各释放路径的恰好一次
+	// 清除）。graceHeld 与重试的 held 互斥（触发条件要求 tool_call≥1，
+	// L4/empty 重试要求零产出），同一时刻至多一个非空。
+	sawPiRetryMeta  bool      // 本 turn 出现过 _meta.piAcp 重试字段证据
+	graceHeld       []byte    // 宽限层扣住的 session/prompt 响应（原行）
+	graceHeldID     string    // 扣住响应的请求 id（原始 JSON）
+	graceOrigID     string    // 扣住时对应的原 prompt id（注入 id 时改回它）
+	graceStart      time.Time // 扣留开始时刻（nowFn）
+	graceLastUpdate time.Time // 最后一条 session/update 到达时刻（nowFn）
+	graceCancelAt   time.Time // 扣留期收到 session/cancel 的时刻（零值=未收到）
+	graceGen        int       // 宽限代际：每次扣留/放行/丢弃 +1，过期定时器靠它失效
+	graceTimer      settleTimer
+	graceReady      []byte // 定时器已放行但 emit 未设时暂存、待下次 Observe/Flush 带出
+	// nowFn/afterFunc 是宽限层时钟注入点（默认真实时钟/AfterFunc）；
+	// 测试用 fake clock 确定性推进，生产路径不变。重试定时器不走这里。
+	nowFn     func() time.Time
+	afterFunc func(time.Duration, func()) settleTimer
+	// emitDownstream 由 TurnRetryWriter 在构造时注册：定时器放行时把扣住的
+	// 响应直接写到下游（writer 的输出端），避免等下一帧才放行。
+	emitDownstream func([]byte)
 }
+
+// settleTimer 是宽限层单一定时器的句柄（*time.Timer 与测试 fake timer 共同满足）。
+type settleTimer interface{ Stop() bool }
 
 // NewTurnRetrier 构造重试器。logf 为 nil 时不打日志；inject 为 nil 时不注入
 // （只做判定，测试用）。
@@ -796,6 +892,10 @@ func NewTurnRetrier(cfg TurnRetryConfig, logf func(string, ...any), inject func(
 		inject:        inject,
 		pendingMethod: map[string]string{},
 		resumePending: map[string]string{},
+		nowFn:         time.Now,
+		afterFunc: func(d time.Duration, fn func()) settleTimer {
+			return time.AfterFunc(d, fn)
+		},
 	}
 }
 
@@ -891,6 +991,9 @@ func (t *TurnRetrier) ResumeInterruptedTurn(cause, lastPrompt string) bool {
 	// 的响应才是 codeg 要等的东西）。
 	t.stopTimerLocked()
 	t.held, t.heldID = nil, ""
+	// settle 宽限层与迁移 continue 共存时不得重复放行：扣住的响应直接
+	// 丢弃不转发（continue turn 的响应改回原 id 后才是 codeg 的答案）。
+	t.discardGraceLocked("migrate-resume")
 	t.gen++
 	t.attempts = 0
 	t.retryCause = ""
@@ -950,6 +1053,7 @@ func (t *TurnRetrier) resetTurnStateLocked() {
 	t.sawToolCall = false
 	t.sawText = false
 	t.sawAgentText = false
+	t.sawPiRetryMeta = false
 	t.providerFatal = ""
 	t.fatalNoticeSent = false
 }
@@ -1077,6 +1181,12 @@ func (t *TurnRetrier) observeTurnStateLocked(line []byte) {
 	if !t.sawToolCall && (bytes.Contains(line, []byte(`"tool_call"`)) || bytes.Contains(line, []byte(`"tool_call_update"`))) {
 		t.sawToolCall = true
 	}
+	// settle 宽限层证据：_meta.piAcp 里的重试字段（适配器版本不同，字段名
+	// 不固定，见 piAcpHasRetry）。判定须在 errTextCap 早退之前做：证据行
+	// 本身可能不含 providerEvidenceRe 命中的片段。
+	if !t.sawPiRetryMeta && bytes.Contains(line, []byte(`"piAcp"`)) && piAcpHasRetry(line) {
+		t.sawPiRetryMeta = true
+	}
 	if t.evidence.Len() >= errTextCap {
 		return
 	}
@@ -1126,6 +1236,14 @@ func (t *TurnRetrier) ObserveClientLine(line []byte) []byte {
 		return nil
 	}
 	if isClientCancel(line) {
+		// settle 宽限层：扣留期 cancel 只记时刻并等终局信号（至多
+		// settleGraceCancelWait 秒，见 graceDueLocked），不立即放行——
+		// adapter 收到 cancel 后会发 session_info_update running=false，
+		// 那才是真终局。cancel 行本身由调用方照常转发给 adapter
+		//（本函数返回 nil 即不额外产生下游字节）。
+		if t.noteGraceCancel() {
+			return nil
+		}
 		return t.abort("client cancel")
 	}
 	req, ok := parseClientRequest(line)
@@ -1183,6 +1301,22 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 		}
 		return t.observeResumeResponse(line)
 	}
+	// settle 宽限层：先收走已到期（定时器已放行暂存 / 本帧到达时刚到期）
+	// 的扣住响应，挂到本次返回前面；本次返回若为 nil（本帧又被扣），
+	// defer 把它放回暂存，保证恰好一次、不丢行。
+	pre := t.collectGraceDue()
+	defer func() {
+		if len(pre) == 0 {
+			return
+		}
+		if out == nil {
+			t.mu.Lock()
+			t.graceReady = append(append([]byte(nil), pre...), t.graceReady...)
+			t.mu.Unlock()
+			return
+		}
+		out = append(pre, out...)
+	}()
 	if text, ok := parseAgentMessageChunk(line); ok {
 		t.mu.Lock()
 		t.sawAgentText = t.sawAgentText || strings.TrimSpace(text) != ""
@@ -1200,9 +1334,15 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 		// 扩容 B：agent 文本里出现 freeblock 通知 / billing 类确定性
 		// 失败时立即显形，并停掉重试循环（不再扣响应、不再注入）。
 		released := t.detectProviderFatalLocked(line, text)
+		// settle 宽限层：更新行刷新静默窗；终局信号立即放行扣住响应
+		//（排在本行之后）；可见 fatal 出现时一并放行（真终局已到）。
+		graceRel := t.graceOnUpdateLineLocked(line, released != nil)
 		t.mu.Unlock()
 		if released != nil {
-			return append(released, line...)
+			return append(append(released, line...), graceRel...)
+		}
+		if graceRel != nil {
+			return append(append([]byte(nil), line...), graceRel...)
 		}
 		return line
 	}
@@ -1211,9 +1351,13 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 		t.mu.Lock()
 		t.observeTurnStateLocked(line)
 		released := t.detectProviderFatalLocked(line, string(line))
+		graceRel := t.graceOnUpdateLineLocked(line, released != nil)
 		t.mu.Unlock()
 		if released != nil {
-			return append(released, line...)
+			return append(append(released, line...), graceRel...)
+		}
+		if graceRel != nil {
+			return append(append([]byte(nil), line...), graceRel...)
 		}
 		return line
 	}
@@ -1265,6 +1409,9 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 		t.stopTimerLocked()
 		t.gen++
 		t.held, t.heldID = nil, ""
+		// settle 宽限层：可见 fatal 即真终局，先放行更早扣住的响应（在
+		// 本次响应之前），保证不悬挂、不重复。
+		graceRel := t.releaseGraceLocked("session-end")
 		// 留可观测日志：显形不等于静默，SKIP/OUTCOME 照旧要能查到（rule= 仍写
 		// 底层判定规则，另加 fatal= 标记显形分类）。
 		fatalTrace := ""
@@ -1278,10 +1425,23 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 			t.attempts, t.cfg.Attempts, t.sessionID, fatalRule, t.providerFatal, fatalTrace)
 		if injected && t.promptID != "" {
 			if rewritten := rewriteResponseID(line, resp.id, t.promptID); rewritten != nil {
-				return append(out, rewritten...)
+				return append(append(graceRel, out...), rewritten...)
 			}
 		}
-		return append(out, line...)
+		return append(append(graceRel, out...), line...)
+	}
+	// settle 宽限层（第二层防御）：pi 在 auto_retry 退避期被旧 bundle
+	// settleFallback 误发 end_turn/empty 时，agent 其实还在同一 prompt
+	// 里续跑。此时扣住响应不转发（codeg 保持 prompting，后续 update 落
+	// 前台），不注入 continue（agent 已自行续跑，注入会双倍驱动）。
+	// 互斥：本层要求 sawToolCall（实质产出），L4/empty 重试要求零产出，
+	// 两条路径不可能同 turn 命中；与 end_turn_text_504 同 turn 命中时
+	// 本层优先——pi 自己的重试已在途，再注入 continue 是重复驱动。
+	// 重试已扣住（held 非空）或宽限已扣住时不叠加，转既有判定。
+	if (stopReason == "end_turn" || stopReason == "empty") && t.sawToolCall &&
+		t.graceHeld == nil && t.held == nil && t.hasPiRetryEvidenceLocked() {
+		t.holdGraceLocked(resp.id, stopReason, line)
+		return nil
 	}
 	// end_turn 只按 agent 文本判定（不含 errMsg）：响应 error.message
 	// 里可能带陈旧的 turn 中错误，而 turn 本身已成功（见文件头注释）。
@@ -1448,10 +1608,31 @@ func (t *TurnRetrier) abort(reason string) []byte {
 	return held
 }
 
-// Flush 在会话结束时调用：放弃待重试并返回扣住的响应（调用方负责写出）。
+// Flush 在会话结束时调用：放行扣住的响应（重试扣住与宽限层扣住各至多
+// 一条，互斥）并带出定时器已放行暂存的字节，调用方负责写出。adapter
+// 退出/传输死亡走既有 result 路径最终落到这里，不悬挂。
 // 之后状态机仍可用于下一次会话（新 prompt 会重置每 turn 状态）。
 func (t *TurnRetrier) Flush() []byte {
-	return t.abort("session end")
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []byte
+	if t.graceReady != nil {
+		out = append(out, t.graceReady...)
+		t.graceReady = nil
+	}
+	if rel := t.releaseGraceLocked("session-end"); rel != nil {
+		out = append(out, rel...)
+	}
+	if t.held != nil {
+		t.gen++
+		t.stopTimerLocked()
+		out = append(out, t.takeHeldLocked()...)
+		t.logf("TURN-RETRY-ABORT reason=%s（放行扣住的响应）", "session end")
+	}
+	return out
 }
 
 func (t *TurnRetrier) stopTimerLocked() {
@@ -1537,6 +1718,431 @@ func rewriteResponseID(line []byte, oldRaw, newRaw string) []byte {
 	return nil
 }
 
+// --- settle 宽限层（pump 第二层防御，2026-12-06）---
+//
+// 背景：pi-acp 旧 bundle 在 Pi 自动重试退避期（agent_end 后 2s
+// settleFallback）误发 end_turn，codeg 关回合后 agent 续跑的工具调用
+// 落入前端后台活动桶。第一层修复在 bundle 重建+repin；本层在 pump 的
+// TurnRetrier 扣响应机制上扩展，对任何 adapter 的同类误收尾生效：
+// 本 turn 有 pi 重试证据（Retrying (attempt N/M / Retry finished,
+// resuming. / _meta.piAcp 重试字段）且 stopReason ∈ {end_turn, empty}
+// 且 tool_call≥1（实质产出，与 L4 零产出路径互斥）时，扣住该
+// session/prompt 响应不转发 codeg，继续转发后续 session/update，
+// 不注入 continue。释放任一命中即以原请求 id、原 stopReason 放行
+// 一次：终局信号（session_info_update 且 _meta.piAcp.running==false）、
+// 静默窗（距最后 session/update > SettleGraceQuiet，默认 180s）、总
+// 上限（SettleGraceCap，默认 30min）、扣留期 cancel 等终局至多 5s、
+// 会话结束 Flush（adapter 退出/传输死亡随既有路径）。无重试证据的
+// turn 响应直通，零新增延迟。
+
+// SetDownstreamEmit 注册定时器放行的下游写回调（TurnRetryWriter 在
+// 构造时注册）。未注册时定时器放行暂存 graceReady，由下一次
+// ObserveServerLine/Flush 带出。
+func (t *TurnRetrier) SetDownstreamEmit(fn func([]byte)) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.emitDownstream = fn
+	t.mu.Unlock()
+}
+
+// nowLocked 取当前时刻（时钟注入点，带兜底）。调用方持有 t.mu。
+func (t *TurnRetrier) nowLocked() time.Time {
+	if t.nowFn != nil {
+		return t.nowFn()
+	}
+	return time.Now()
+}
+
+// hasPiRetryEvidenceLocked 报告本 turn 是否出现 pi 重试证据（复用既有
+// retryMarkerRe 文本标记判定，外加 _meta.piAcp 重试字段）。调用方持有 t.mu。
+func (t *TurnRetrier) hasPiRetryEvidenceLocked() bool {
+	return t.sawPiRetryMeta ||
+		retryMarkerRe.MatchString(t.errText.String()) ||
+		retryMarkerRe.MatchString(t.evidence.String())
+}
+
+// holdGraceLocked 扣住本条 prompt 响应并开始宽限计时（单一定时器按
+// 最近到期点武装）。调用方持有 t.mu。
+func (t *TurnRetrier) holdGraceLocked(respID, stopReason string, line []byte) {
+	now := t.nowLocked()
+	t.graceHeld = append([]byte(nil), line...)
+	t.graceHeldID = respID
+	t.graceOrigID = t.promptID
+	t.graceStart = now
+	t.graceLastUpdate = now
+	t.graceCancelAt = time.Time{}
+	t.graceGen++
+	t.armGraceTimerLocked()
+	traceSuffix := ""
+	if t.traceID != "" {
+		traceSuffix = " trace=" + t.traceID
+	}
+	t.logf("SETTLE-GRACE-HOLD id=%s origID=%s stopReason=%s quiet=%s cap=%s%s",
+		respID, t.graceOrigID, stopReason, t.cfg.settleQuiet(), t.cfg.settleCap(), traceSuffix)
+}
+
+// releaseGraceLocked 取出宽限扣住的响应并恰好放行一次（状态先清、代际
+// 先进，再拼字节），无扣留时返回 nil。reason ∈ terminal/quiet/cap/
+// cancel/session-end，进日志含 prompt id 与扣留时长。调用方持有 t.mu。
+func (t *TurnRetrier) releaseGraceLocked(reason string) []byte {
+	if t.graceHeld == nil {
+		return nil
+	}
+	held := t.graceHeld
+	heldID := t.graceHeldID
+	origID := t.graceOrigID
+	heldFor := t.nowLocked().Sub(t.graceStart)
+	if heldFor < 0 {
+		heldFor = 0
+	}
+	t.graceHeld = nil
+	t.graceHeldID = ""
+	t.graceOrigID = ""
+	t.graceCancelAt = time.Time{}
+	t.graceGen++
+	t.stopGraceTimerLocked()
+	traceSuffix := ""
+	if t.traceID != "" {
+		traceSuffix = " trace=" + t.traceID
+	}
+	t.logf("SETTLE-GRACE-RELEASE reason=%s id=%s origID=%s heldFor=%s%s",
+		reason, heldID, origID, heldFor, traceSuffix)
+	// 注入的重试/迁移响应的 id 带前缀：放行时改回原 prompt id（与
+	// takeHeldLocked 同规则）；原 prompt 的响应 id 已在字节里，不变。
+	if isRetryID(heldID) && origID != "" {
+		if rewritten := rewriteResponseID(held, heldID, origID); rewritten != nil {
+			return rewritten
+		}
+		t.logf("SETTLE-GRACE-ID-REWRITE-MISS id=%s（原样放行）", heldID)
+	}
+	return held
+}
+
+// discardGraceLocked 丢弃宽限扣留不转发（迁移 continue 接管时用：
+// continue turn 的响应才是答案，扣住响应若再放行会重复）。调用方持有 t.mu。
+func (t *TurnRetrier) discardGraceLocked(reason string) {
+	if t.graceHeld == nil && t.graceReady == nil {
+		return
+	}
+	heldFor := t.nowLocked().Sub(t.graceStart)
+	if heldFor < 0 {
+		heldFor = 0
+	}
+	id := t.graceHeldID
+	t.graceHeld = nil
+	t.graceHeldID = ""
+	t.graceOrigID = ""
+	t.graceCancelAt = time.Time{}
+	t.graceReady = nil
+	t.graceGen++
+	t.stopGraceTimerLocked()
+	t.logf("SETTLE-GRACE-DISCARD reason=%s id=%s heldFor=%s（不转发，迁移 continue 的响应为准）", reason, id, heldFor)
+}
+
+func (t *TurnRetrier) stopGraceTimerLocked() {
+	if t.graceTimer != nil {
+		t.graceTimer.Stop()
+		t.graceTimer = nil
+	}
+}
+
+// graceDueLocked 按当前时刻判定时间类释放是否到期，优先级 cancel > cap
+// > quiet（同帧多到期取最严）。返回 (原因, 是否到期)。调用方持有 t.mu。
+func (t *TurnRetrier) graceDueLocked() (string, bool) {
+	if t.graceHeld == nil {
+		return "", false
+	}
+	now := t.nowLocked()
+	if !t.graceCancelAt.IsZero() && !now.Before(t.graceCancelAt.Add(settleGraceCancelWait)) {
+		return "cancel", true
+	}
+	if !now.Before(t.graceStart.Add(t.cfg.settleCap())) {
+		return "cap", true
+	}
+	if !now.Before(t.graceLastUpdate.Add(t.cfg.settleQuiet())) {
+		return "quiet", true
+	}
+	return "", false
+}
+
+// graceNextDeadlineLocked 返回最近的时间类到期点。调用方持有 t.mu 且
+// graceHeld 非空。
+func (t *TurnRetrier) graceNextDeadlineLocked() time.Time {
+	d := t.graceLastUpdate.Add(t.cfg.settleQuiet())
+	if capEnd := t.graceStart.Add(t.cfg.settleCap()); capEnd.Before(d) {
+		d = capEnd
+	}
+	if !t.graceCancelAt.IsZero() {
+		if cancelEnd := t.graceCancelAt.Add(settleGraceCancelWait); cancelEnd.Before(d) {
+			d = cancelEnd
+		}
+	}
+	return d
+}
+
+// armGraceTimerLocked 按最近到期点重武装单一定时器。调用方持有 t.mu。
+func (t *TurnRetrier) armGraceTimerLocked() {
+	t.stopGraceTimerLocked()
+	if t.graceHeld == nil {
+		return
+	}
+	d := t.graceNextDeadlineLocked().Sub(t.nowLocked())
+	if d < 0 {
+		d = 0
+	}
+	gen := t.graceGen
+	after := t.afterFunc
+	if after == nil {
+		after = func(d time.Duration, fn func()) settleTimer { return time.AfterFunc(d, fn) }
+	}
+	t.graceTimer = after(d, func() { t.onGraceTimer(gen) })
+}
+
+// onGraceTimer 是单一定时器回调：到期则放行（恰好一次，经 emitDownstream
+// 直达下游；未注册 emit 时暂存 graceReady），未到期（提前触发/竞态）则重武装。
+func (t *TurnRetrier) onGraceTimer(gen int) {
+	t.mu.Lock()
+	if gen != t.graceGen || t.graceHeld == nil {
+		t.mu.Unlock()
+		return
+	}
+	reason, due := t.graceDueLocked()
+	if !due {
+		t.armGraceTimerLocked()
+		t.mu.Unlock()
+		return
+	}
+	rel := t.releaseGraceLocked(reason)
+	emit := t.emitDownstream
+	if emit == nil {
+		t.graceReady = append(t.graceReady, rel...)
+		t.mu.Unlock()
+		return
+	}
+	t.mu.Unlock()
+	// 锁外 emit：下游可能阻塞在 writer 锁上，此刻不得持有状态机锁。
+	emit(rel)
+}
+
+// collectGraceDue 在每次 ObserveServerLine 入口收走到期/已放行的扣留响应：
+// 定时器先放行暂存的 graceReady 优先，其次按当前时刻惰性判定到期。
+func (t *TurnRetrier) collectGraceDue() []byte {
+	if t == nil || t.disabled() {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.graceReady != nil {
+		ready := t.graceReady
+		t.graceReady = nil
+		return ready
+	}
+	if reason, due := t.graceDueLocked(); due {
+		return t.releaseGraceLocked(reason)
+	}
+	return nil
+}
+
+// noteGraceCancel 在扣留期收到 session/cancel 时记时刻并重武装定时器
+// （至多等 settleGraceCancelWait 秒终局信号）。无扣留时返回 false。
+func (t *TurnRetrier) noteGraceCancel() bool {
+	if t == nil || t.disabled() {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.graceHeld == nil {
+		return false
+	}
+	if t.graceCancelAt.IsZero() {
+		t.graceCancelAt = t.nowLocked()
+		t.armGraceTimerLocked()
+		t.logf("SETTLE-GRACE-CANCEL id=%s（等终局信号至多 %s）", t.graceHeldID, settleGraceCancelWait)
+	}
+	return true
+}
+
+// graceOnUpdateLineLocked 处理扣留期的 session/update 行：普通更新刷新
+// 静默窗；终局信号（session_info_update 且 piAcp.running==false）或
+// fatal （force）立即放行并返回放行字节（排在当前行之后由调用方拼接）。
+// 无扣留时返回 nil。调用方持有 t.mu。
+func (t *TurnRetrier) graceOnUpdateLineLocked(line []byte, force bool) []byte {
+	if t.graceHeld == nil {
+		return nil
+	}
+	if force {
+		return t.releaseGraceLocked("session-end")
+	}
+	if isSettleTerminalLine(line) {
+		return t.releaseGraceLocked("terminal")
+	}
+	if isSessionUpdateLine(line) {
+		t.graceLastUpdate = t.nowLocked()
+		t.armGraceTimerLocked()
+	}
+	return nil
+}
+
+// isSessionUpdateLine 报告一行是否 session/update 通知（方法字段精确判定，
+// 解析失败时退化为子串判定）。
+func isSessionUpdateLine(line []byte) bool {
+	var msg struct {
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(line, &msg) == nil && msg.Method != "" {
+		return msg.Method == "session/update"
+	}
+	return bytes.Contains(line, []byte(`"session/update"`))
+}
+
+// isSettleTerminalLine 报告一行是否为宽限层终局信号：session/update 且
+// update.sessionUpdate == "session_info_update" 且 _meta.piAcp.running
+// ==false（pi-acp 真终态；running=true 的同类行不放行）。_meta 可挂在
+// update 或 params 等层级，判定只看 piAcp.running 本身。
+func isSettleTerminalLine(line []byte) bool {
+	if !bytes.Contains(line, []byte(`"session_info_update"`)) {
+		return false
+	}
+	var msg struct {
+		Method string `json:"method"`
+		Params *struct {
+			Update *struct {
+				SessionUpdate string `json:"sessionUpdate"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(line, &msg) != nil || msg.Method != "session/update" ||
+		msg.Params == nil || msg.Params.Update == nil ||
+		msg.Params.Update.SessionUpdate != "session_info_update" {
+		return false
+	}
+	return piAcpRunningIs(line, false)
+}
+
+// piAcpRunningIs 在行内任意 _meta.piAcp 对象中找 running 字段并与 want 比对。
+func piAcpRunningIs(line []byte, want bool) bool {
+	var v any
+	if json.Unmarshal(line, &v) != nil {
+		return false
+	}
+	found := false
+	var walk func(x any)
+	walk = func(x any) {
+		if found {
+			return
+		}
+		switch m := x.(type) {
+		case map[string]any:
+			for k, val := range m {
+				if k == "piAcp" {
+					if pm, ok := val.(map[string]any); ok {
+						if r, ok := pm["running"].(bool); ok && r == want {
+							found = true
+							return
+						}
+					}
+				}
+				walk(val)
+			}
+		case []any:
+			for _, e := range m {
+				walk(e)
+			}
+		}
+	}
+	walk(v)
+	return found
+}
+
+// piAcpHasRetry 报告行内的 _meta.piAcp 对象是否带重试证据：含 retr* 键
+// 且值非空/非 false，或任意字符串值命中既有 retryMarkerRe。running/
+// queueDepth/notify/startupInfo 等常规字段不命中。
+func piAcpHasRetry(line []byte) bool {
+	var v any
+	if json.Unmarshal(line, &v) != nil {
+		return false
+	}
+	hit := false
+	var walkValue func(x any)
+	walkValue = func(x any) {
+		switch val := x.(type) {
+		case map[string]any:
+			for k, sub := range val {
+				low := strings.ToLower(k)
+				if strings.Contains(low, "retr") && piAcpTruthy(sub) {
+					hit = true
+				}
+				walkValue(sub)
+				if hit {
+					return
+				}
+			}
+		case []any:
+			for _, e := range val {
+				walkValue(e)
+				if hit {
+					return
+				}
+			}
+		case string:
+			if retryMarkerRe.MatchString(val) {
+				hit = true
+			}
+		}
+	}
+	var walk func(x any)
+	walk = func(x any) {
+		if hit {
+			return
+		}
+		switch m := x.(type) {
+		case map[string]any:
+			for k, val := range m {
+				if k == "piAcp" {
+					walkValue(val)
+					if hit {
+						return
+					}
+					continue
+				}
+				walk(val)
+				if hit {
+					return
+				}
+			}
+		case []any:
+			for _, e := range m {
+				walk(e)
+				if hit {
+					return
+				}
+			}
+		}
+	}
+	walk(v)
+	return hit
+}
+
+func piAcpTruthy(v any) bool {
+	switch val := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return val
+	case float64:
+		return val != 0
+	case string:
+		return strings.TrimSpace(val) != ""
+	case map[string]any:
+		return len(val) > 0
+	case []any:
+		return len(val) > 0
+	}
+	return true
+}
+
 // turnRetryWriter 是包在 stdout 外层的按行 writer：把服务端回来的每行先过
 // TurnRetrier（扣住/改写 prompt 响应），其余原样写给下游。
 // 部分行（无换行）缓存在内，Flush 时原样放行。
@@ -1547,9 +2153,26 @@ type TurnRetryWriter struct {
 	part []byte
 }
 
-// NewTurnRetryWriter 构造 writer；tr 为 nil 时就是透传。
+// NewTurnRetryWriter 构造 writer；tr 为 nil 时就是透传。构造时把 writer
+// 注册为 TurnRetrier 的定时器放行通道（settle 宽限层 quiet/cap/cancel
+// 到期直接写下游，不等下一帧）。
 func NewTurnRetryWriter(out io.Writer, tr *TurnRetrier) *TurnRetryWriter {
-	return &TurnRetryWriter{out: out, tr: tr}
+	w := &TurnRetryWriter{out: out, tr: tr}
+	if tr != nil {
+		tr.SetDownstreamEmit(w.emitAsync)
+	}
+	return w
+}
+
+// emitAsync 供宽限层定时器回调使用：把放行的响应行直接写到下游。
+// 与 Write 同锁串行，字节序与同步路径一致（恰好一次由状态机保证）。
+func (w *TurnRetryWriter) emitAsync(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, _ = w.out.Write(b)
 }
 
 func (w *TurnRetryWriter) Write(p []byte) (int, error) {
