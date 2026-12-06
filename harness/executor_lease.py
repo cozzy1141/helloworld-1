@@ -51,6 +51,7 @@ from typing import Any
 
 import config
 import provider_status as pstatus
+import serve_client
 import survival_log
 from colab_templates import (
     _BLOCKING_BOOTSTRAP_SUFFIX,
@@ -266,9 +267,18 @@ class LeaseConfig:
     #: bootstrap_blocking_timeout_s（默认 13h）拉长，避免旧上限截断实验。
     bootstrap_blocking: bool = False
     bootstrap_blocking_timeout_s: int = 13 * 3600
-    #: 阻塞 bootstrap 时维护 cell 的显式处置选项。queue 保持现有
-    #: execute_code 调用链和顺序；其余策略留给后续实验实现，默认不改变维护语义。
+    #: 阻塞 bootstrap 时维护的显式处置选项（仅在 bootstrap_blocking=True 时生效，
+    #: 默认关时所有策略都走 legacy queue 路径，行为不变）：
+    #: queue = 现状，维护 cell 经同 kernel execute_code 串行排队在 wait cell 之后
+    #: （AB 实测饿死，见 reports/colab-bootstrap-ab-20261206.md）；
+    #: bridge = 探活走 serve /v1/health、kill/restart/小维护走 relay 隧道 exec
+    #: （serve 是脱离 kernel 的独立进程，不经 cell 队列），restart 首 cell 仍经
+    #: kernel 但有界超时，wait cell 拆到独立线程不占 monitor；
+    #: interrupt = 先请 kernel 中断当前执行（注入实现）再走原 cell 路径；
+    #: 中断面未接线时显式降级 queue 并记日志，绝不静默假装。
     blocking_maintenance_policy: str = "queue"
+    #: bridge 策略下 serve /v1/health 单次探测超时（秒，短：探活在 monitor 线程）。
+    serve_health_timeout_s: int = 10
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
@@ -527,6 +537,34 @@ def default_execute_code(
 
 def default_unassign(token: str, endpoint: str) -> Any:
     return _runtime().unassign_runtime(token, endpoint)
+
+
+def default_kernel_interrupt(
+    proxy_url: str,
+    proxy_token: str,
+    kernel_id: str,
+    *,
+    access_token: str,
+    endpoint: str,
+) -> bool:
+    """interrupt 策略的中断面（尽力而为，签名未对装机库验证）：
+
+    mcp-server-colab-exec 的公开面在本仓只见到 execute_code 等函数，
+    没有可核对的中断 API；这里只认同名 ``interrupt_kernel``（若装机库
+    恰好暴露）并按 execute_code 同款标识参数调用，属性不存在即返回
+    False——调用方据此显式降级 queue。本刀不宣称 interrupt 在生产可用。
+    """
+    fn = getattr(_runtime(), "interrupt_kernel", None)
+    if fn is None or not callable(fn):
+        return False
+    fn(
+        proxy_url,
+        proxy_token,
+        kernel_id,
+        access_token=access_token,
+        endpoint=endpoint,
+    )
+    return True
 
 
 def default_workspace_fetch(root: str = WORKSPACE_SRC_ROOT) -> bytes:
@@ -796,6 +834,10 @@ class LeaseManager:
         workspace_fetch: Callable[[], bytes] | None = None,
         now: Callable[[], float] | None = None,
         allocate_existing: Callable[..., dict[str, Any]] | None = None,
+        serve_health: Callable[[str], dict[str, Any] | None] | None = None,
+        serve_exec: Callable[..., tuple] | None = None,
+        serve_url_for: Callable[[str], str | None] | None = None,
+        kernel_interrupt: Callable[..., Any] | None = None,
     ) -> None:
         self.store = store
         self.token_for = token_for
@@ -811,6 +853,23 @@ class LeaseManager:
         self._custom_start_keepalive = start_keepalive is not None
         self.create_session = create_session or default_create_session
         self.execute_code = execute_code or default_execute_code
+        #: bridge 维护策略的 serve 面（blocking_maintenance_policy="bridge" 且
+        #: bootstrap_blocking=True 时才用；默认未注入 = 该面不可用，显式降级 queue）。
+        #: serve_health(name)->dict|None；serve_exec(name, argv, *, timeout_s, stdin)
+        #: ->(stdout, stderr, rc)；serve_url_for(name)->后端 relay base URL（如
+        #: http://127.0.0.1:19002），注入后健康/执行用 serve_client 真实现并以
+        #: relay_token（即 serve 的 BRIDGE_TOKEN）HMAC v2 签名。admin_app 在
+        #: RotationController 建好后经 serve_url_for 绑定端口映射（见 main）。
+        self.serve_health = serve_health
+        self.serve_exec = serve_exec
+        self.serve_url_for = serve_url_for
+        #: interrupt 策略的中断面：callable(proxy_url, proxy_token, kernel_id,
+        #: *, access_token, endpoint)。None = 未接线（显式降级 queue）。
+        self.kernel_interrupt = kernel_interrupt or default_kernel_interrupt
+        #: interrupt 面不可用告警按 kernel 节流（sync 分片会逐片走维护出口）。
+        self._interrupt_warned: set[str] = set()
+        #: bridge 面不可用降级告警按后端名节流（同上）。
+        self._bridge_fallback_warned: set[str] = set()
         self.unassign = unassign or default_unassign
         self.workspace_fetch = workspace_fetch or (
             lambda: default_workspace_fetch(self.cfg.workspace_src_root)
@@ -924,6 +983,178 @@ class LeaseManager:
         with self._lock:
             return self._cancel.get(lease_id)
 
+    # —— 阻塞维护策略：queue（现状）/ bridge（隧道 serve 面）/ interrupt ——
+
+    def _effective_maint_policy(self) -> str:
+        """实际维护策略：bootstrap_blocking 关时恒 queue（legacy 行为不变，
+        与策略配置无关）；开时取 cfg.blocking_maintenance_policy。"""
+        if not bool(getattr(self.cfg, "bootstrap_blocking", False)):
+            return "queue"
+        return str(getattr(self.cfg, "blocking_maintenance_policy", "queue") or "queue")
+
+    def _serve_base_url(self, name: str) -> str | None:
+        fn = self.serve_url_for
+        if fn is None or not name:
+            return None
+        try:
+            url = fn(name)
+        except Exception:  # noqa: BLE001 — 解析失败按面不可用
+            return None
+        return str(url).rstrip("/") if url else None
+
+    def _serve_surface_available(self, name: str) -> bool:
+        """隧道 serve 面是否已接线（注入 exec 或可解析后端 URL）。"""
+        if not name:
+            return False
+        if self.serve_exec is not None:
+            return True
+        return self._serve_base_url(name) is not None
+
+    def _serve_health_doc(self, name: str) -> tuple[bool, dict[str, Any] | None]:
+        """(隧道健康面可用?, /v1/health 文档)。注入优先，其次 serve_url_for 真实现。"""
+        if self.serve_health is not None:
+            try:
+                doc = self.serve_health(name)
+            except Exception:  # noqa: BLE001 — 面已接线但本次探不到 = 不可达
+                return True, None
+            return True, doc if isinstance(doc, dict) else None
+        url = self._serve_base_url(name)
+        if url:
+            timeout = float(getattr(self.cfg, "serve_health_timeout_s", 10) or 10)
+            return True, serve_client.bridge_health(url, timeout_s=timeout)
+        return False, None
+
+    def _serve_exec_cmd(
+        self, name: str, argv: Any, *, timeout_s: int = 60, stdin: str = ""
+    ) -> tuple[str, str, int]:
+        """经 relay 隧道在已注册 serve 上执行 argv（不经 kernel cell）。
+
+        面不可用抛 RuntimeError，调用方显式降级——不静默假装成功。
+        """
+        if self.serve_exec is not None:
+            return self.serve_exec(name, list(argv), timeout_s=int(timeout_s), stdin=stdin)
+        url = self._serve_base_url(name)
+        if not url:
+            raise RuntimeError(f"serve exec unavailable: no backend url for {name!r}")
+        return serve_client.bridge_exec(
+            url, self.relay_token, name, list(argv), timeout_s=int(timeout_s), stdin=stdin
+        )
+
+    def _maybe_interrupt_kernel(
+        self, proxy_url: str, proxy_token: str, kernel_id: str, token: str, endpoint: str
+    ) -> bool:
+        if not kernel_id:
+            return False
+        try:
+            ok = bool(
+                self.kernel_interrupt(
+                    proxy_url, proxy_token, kernel_id, access_token=token, endpoint=endpoint
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 — 中断失败只降级队列，不丢维护本身
+            ok = False
+            logger.warning(
+                "kernel_interrupt_error kernel_id=%s error=%s", kernel_id, type(exc).__name__
+            )
+        if not ok and kernel_id not in self._interrupt_warned:
+            self._interrupt_warned.add(kernel_id)
+            logger.warning(
+                "kernel_interrupt_unavailable kernel_id=%s: interrupt 策略无可用中断面，降级 queue",
+                kernel_id,
+            )
+        return ok
+
+    def _maint_execute_code(
+        self,
+        name: str,
+        proxy_url: str,
+        proxy_token: str,
+        kernel_id: str,
+        code: str,
+        *,
+        timeout: int,
+        access_token: str,
+        endpoint: str,
+    ) -> tuple[str, str, int]:
+        """维护代码的统一出口：bridge 策略经隧道 ``python3 -c`` 执行同一段代码
+        （不经 kernel 队列）；interrupt 策略先中断再走原 cell；其余原样
+        execute_code。隧道失败显式降级原 cell（记录在案，不静默）。"""
+        policy = self._effective_maint_policy()
+        if policy == "bridge" and name:
+            if self._serve_surface_available(name):
+                try:
+                    return self._serve_exec_cmd(
+                        name, ["/usr/bin/python3", "-c", code], timeout_s=int(timeout)
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "bridge_maint_fallback backend=%s error=%s: 隧道维护失败，降级 kernel cell",
+                        name,
+                        type(exc).__name__,
+                    )
+            elif name not in self._bridge_fallback_warned:
+                self._bridge_fallback_warned.add(name)
+                logger.warning(
+                    "bridge_maint_unavailable backend=%s: 隧道面未接线，降级 kernel cell",
+                    name,
+                )
+        elif policy == "interrupt":
+            self._maybe_interrupt_kernel(proxy_url, proxy_token, kernel_id, access_token, endpoint)
+        return self.execute_code(
+            proxy_url,
+            proxy_token,
+            kernel_id,
+            code,
+            timeout=timeout,
+            access_token=access_token,
+            endpoint=endpoint,
+        )
+
+    def _runtime_assigned(
+        self, token: str, endpoint: str, account: str, cfg: LeaseConfig
+    ) -> bool:
+        """只读查活 runtime 是否仍分配给本账号（/tun/m/assignments，不经 kernel）。"""
+        if not token or not endpoint:
+            return False
+        try:
+            got = self.allocate_existing(
+                token,
+                self.cfg.accelerator,
+                notebook_hash=self._nbh(account, cfg.name),
+                endpoint=endpoint,
+            )
+        except Exception:  # noqa: BLE001 — 查不到按不存活（恢复路径会再确认）
+            return False
+        return bool(got) and str(got.get("endpoint") or endpoint) == endpoint
+
+    def _bridge_kill_serve(self, name: str, cfg: LeaseConfig) -> bool:
+        """bridge 策略的 kill：经隧道 exec 杀 serve（与 _KILL_TEMPLATE 同逻辑的
+        shell 版）。serve 会在回 exit 帧前被杀掉，响应丢失属预期——成功判据
+        是 rc=0+marker，或 kill 后 /v1/health 不可达。面不可用返回 False。"""
+        try:
+            validate_lease_name(name)
+        except ValueError:
+            return False
+        import shlex
+
+        # [x] 括号技巧避免 pgrep 匹配到 sh 自身命令行。
+        pat_name = "[" + name[0] + "]" + name[1:]
+        pidfile = shlex.quote(cfg.pid_path)
+        script = (
+            f"pids=$(cat {pidfile} 2>/dev/null; pgrep -f 'bridge serve .* -name {pat_name}' 2>/dev/null); "
+            "for p in $pids; do kill -TERM $p 2>/dev/null; done; sleep 0.5; "
+            "for p in $pids; do kill -KILL $p 2>/dev/null; done; "
+            f"rm -f {pidfile}; echo __BRIDGE_KILLED__ ok"
+        )
+        try:
+            out, _err, rc = self._serve_exec_cmd(name, ["/bin/sh", "-c", script], timeout_s=30)
+        except Exception:  # noqa: BLE001 — 面不可用/连接随 serve 死亡中断都走下方判据
+            out, rc = "", -1
+        if rc == 0 and "__BRIDGE_KILLED__" in (out or ""):
+            return True
+        avail, doc = self._serve_health_doc(name)
+        return bool(avail and doc is None)
+
     def _kill_remote(
         self,
         proxy_url: str,
@@ -933,7 +1164,18 @@ class LeaseManager:
         endpoint: str,
         cfg: LeaseConfig | None = None,
     ) -> None:
-        """取消竞态兜底：bootstrap 已经拉起远端 serve 时，stop 可能已经错过了它。"""
+        """取消竞态兜底：bootstrap 已经拉起远端 serve 时，stop 可能已经错过了它。
+
+        bridge 策略且阻塞开时先经隧道杀 serve（不排 kernel 队列）；隧道面
+        不可用/失败才降级原 kill cell（其失败本来就只记日志不改状态）。
+        """
+        if not kernel_id and self._effective_maint_policy() != "bridge":
+            return
+        eff_cfg = cfg or self.cfg
+        if self._effective_maint_policy() == "bridge" and self._bridge_kill_serve(
+            eff_cfg.name, eff_cfg
+        ):
+            return
         if not kernel_id:
             return
         try:
@@ -1398,7 +1640,8 @@ class LeaseManager:
         """
         live = dict(self._live.get(lease_id) or {})
         kernel_id = live.get("kernel_id") or ""
-        if not kernel_id:
+        # bridge 策略（阻塞开）走隧道时不依赖 kernel；其余路径保持原 no-kernel 门。
+        if not kernel_id and self._effective_maint_policy() != "bridge":
             logger.warning("workspace_sync_skip lease_id=%s reason=no-kernel", lease_id)
             return False
         # P0-4：生存门控——只有 role=active 且存活 ≥ sync_min_age_s 才值得
@@ -1408,6 +1651,16 @@ class LeaseManager:
         if rec is None:
             logger.warning("workspace_sync_skip lease_id=%s reason=no-lease", lease_id)
             return False
+        backend_name = str(rec.get("name") or self.cfg.name)
+        # 传输方式在同步开始时定一次（中途不混用隧道/kernel 写同一文件）：
+        # bridge 策略且隧道面可用 → 全程隧道（分片经 stdin，避免 128KB argv
+        # 超 execve 单参数上限）；否则全程原 kernel cell（interrupt 策略经
+        # _maint_execute_code 先中断）。隧道中途失败整单失败、由 deferred
+        # 重试触发，不半路换道。
+        use_tunnel = (
+            self._effective_maint_policy() == "bridge"
+            and self._serve_surface_available(backend_name)
+        )
         ok, why = self._sync_gate(rec, self.now())
         if not ok:
             logger.info(
@@ -1435,32 +1688,48 @@ class LeaseManager:
         proxy_token = live.get("proxy_token") or ""
         token = live.get("token") or ""
         endpoint = live.get("endpoint") or ""
-        try:
-            self.execute_code(
+
+        def _run_code(code: str, *, timeout: int) -> tuple[str, str, int]:
+            if use_tunnel:
+                return self._serve_exec_cmd(
+                    backend_name, ["/usr/bin/python3", "-c", code], timeout_s=int(timeout)
+                )
+            return self._maint_execute_code(
+                backend_name,
                 proxy_url,
                 proxy_token,
                 kernel_id,
-                "open('/tmp/newapi-sync.tar.gz.b64','w').close()\n"
-                "print('__WORKSPACE_SYNC__ init')",
-                timeout=60,
+                code,
+                timeout=timeout,
                 access_token=token,
                 endpoint=endpoint,
             )
+
+        def _run_chunk(part: str, *, timeout: int) -> int:
+            if use_tunnel:
+                _o, _e, rc = self._serve_exec_cmd(
+                    backend_name,
+                    ["/bin/sh", "-c", "cat >> /tmp/newapi-sync.tar.gz.b64"],
+                    timeout_s=int(timeout),
+                    stdin=part,
+                )
+                return rc
+            code = (
+                f"open('/tmp/newapi-sync.tar.gz.b64','a').write({part!r})\n"
+                f"print('__WORKSPACE_SYNC__ chunk')"
+            )
+            _o, _e, rc = _run_code(code, timeout=timeout)
+            return rc
+
+        try:
+            _run_code(
+                "open('/tmp/newapi-sync.tar.gz.b64','w').close()\n"
+                "print('__WORKSPACE_SYNC__ init')",
+                timeout=60,
+            )
             for i in range(0, len(b64), chunk):
                 part = b64[i : i + chunk]
-                code = (
-                    f"open('/tmp/newapi-sync.tar.gz.b64','a').write({part!r})\n"
-                    f"print('__WORKSPACE_SYNC__ chunk {i // chunk}')"
-                )
-                _o, _e, rc = self.execute_code(
-                    proxy_url,
-                    proxy_token,
-                    kernel_id,
-                    code,
-                    timeout=120,
-                    access_token=token,
-                    endpoint=endpoint,
-                )
+                rc = _run_chunk(part, timeout=120)
                 if rc != 0:
                     raise RuntimeError(f"chunk {i // chunk} rc={rc}")
                 idx = i // chunk
@@ -1487,15 +1756,7 @@ class LeaseManager:
                 "os.unlink('/tmp/newapi-sync.tar.gz')\n"
                 "print('__WORKSPACE_SYNC__ ok')\n"
             )
-            stdout, stderr, rc = self.execute_code(
-                proxy_url,
-                proxy_token,
-                kernel_id,
-                done_code,
-                timeout=120,
-                access_token=token,
-                endpoint=endpoint,
-            )
+            stdout, stderr, rc = _run_code(done_code, timeout=120)
             if rc != 0:
                 raise RuntimeError(f"extract rc={rc} {(stderr or stdout or '')[-200:]}")
             logger.info(
@@ -1509,8 +1770,8 @@ class LeaseManager:
             )
             # P0：工作区解压成功后，尽力而为地同步 git 凭证并后台跑 npm ci。
             # 这两步失败只记 warning，不影响 sync_workspace 的返回值。
-            self._sync_git_credentials(lease_id, live)
-            self._start_npm_ci(lease_id, live)
+            self._sync_git_credentials(lease_id, live, backend_name=backend_name)
+            self._start_npm_ci(lease_id, live, backend_name=backend_name)
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -1520,7 +1781,9 @@ class LeaseManager:
             )
             return False
 
-    def _sync_git_credentials(self, lease_id: str, live: dict) -> bool:
+    def _sync_git_credentials(
+        self, lease_id: str, live: dict, *, backend_name: str = ""
+    ) -> bool:
         """把控制面 git 凭证送到远端（尽力而为，失败只记 warning）。
 
         读本地 newapi/.secrets/git-credentials（容器只挂载了 newapi 目录，
@@ -1530,10 +1793,11 @@ class LeaseManager:
         """
         proxy_url = live.get("proxy_url") or ""
         proxy_token = live.get("proxy_token") or ""
-        access_token = live.get("access_token") or ""
+        # _live 里 token 存于 "token" 键（无 "access_token"）；回退兼容。
+        access_token = live.get("access_token") or live.get("token") or ""
         kernel_id = live.get("kernel_id") or ""
         endpoint = live.get("endpoint") or ""
-        if not kernel_id:
+        if not kernel_id and self._effective_maint_policy() != "bridge":
             return False
         try:
             cred_path = Path(self.cfg.workspace_src_root) / GIT_CREDENTIALS_SRC
@@ -1556,7 +1820,8 @@ class LeaseManager:
             "print('__GITCRED__ ok')\n"
         )
         try:
-            _o, _e, rc = self.execute_code(
+            _o, _e, rc = self._maint_execute_code(
+                backend_name,
                 proxy_url,
                 proxy_token,
                 kernel_id,
@@ -1577,7 +1842,7 @@ class LeaseManager:
         logger.info("gitcred_synced lease_id=%s bytes=%d", lease_id, len(raw))
         return True
 
-    def _start_npm_ci(self, lease_id: str, live: dict) -> bool:
+    def _start_npm_ci(self, lease_id: str, live: dict, *, backend_name: str = "") -> bool:
         """在远端 /work/newapi 后台跑 npm ci（不阻塞，失败只记 warning）。
 
         用 Popen 脱离（start_new_session），execute_code 立刻返回，
@@ -1585,10 +1850,10 @@ class LeaseManager:
         """
         proxy_url = live.get("proxy_url") or ""
         proxy_token = live.get("proxy_token") or ""
-        access_token = live.get("access_token") or ""
+        access_token = live.get("access_token") or live.get("token") or ""
         kernel_id = live.get("kernel_id") or ""
         endpoint = live.get("endpoint") or ""
-        if not kernel_id:
+        if not kernel_id and self._effective_maint_policy() != "bridge":
             return False
         code = (
             "import subprocess\n"
@@ -1597,7 +1862,8 @@ class LeaseManager:
             "print('__NPM_CI__ started')\n"
         )
         try:
-            _o, _e, rc = self.execute_code(
+            _o, _e, rc = self._maint_execute_code(
+                backend_name,
                 proxy_url,
                 proxy_token,
                 kernel_id,
@@ -1966,24 +2232,32 @@ class LeaseManager:
                         "endpoint": endpoint,
                         "token": token,
                     }
-                if not live.get("kernel_id"):
-                    live["kernel_id"] = self.create_session(
-                        live.get("proxy_url") or "", live.get("proxy_token") or ""
+                kill_cfg = self._lease_cfg(rec)
+                bridged_kill = False
+                if self._effective_maint_policy() == "bridge":
+                    # 不需要 kernel：serve 活着就经隧道杀掉它（wait cell 随
+                    # pid 死亡自行退出）；这正是 AB 里 118.9s queued 超时的解。
+                    bridged_kill = self._bridge_kill_serve(kill_cfg.name, kill_cfg)
+                if not bridged_kill:
+                    if not live.get("kernel_id"):
+                        live["kernel_id"] = self.create_session(
+                            live.get("proxy_url") or "", live.get("proxy_token") or ""
+                        )
+                    code = build_kill_script(kill_cfg)
+                    stdout, stderr, rc = self._maint_execute_code(
+                        kill_cfg.name,
+                        live.get("proxy_url") or "",
+                        live.get("proxy_token") or "",
+                        live.get("kernel_id") or "",
+                        code,
+                        timeout=60,
+                        access_token=token,
+                        endpoint=endpoint,
                     )
-                code = build_kill_script(self._lease_cfg(rec))
-                stdout, stderr, rc = self.execute_code(
-                    live.get("proxy_url") or "",
-                    live.get("proxy_token") or "",
-                    live.get("kernel_id") or "",
-                    code,
-                    timeout=60,
-                    access_token=token,
-                    endpoint=endpoint,
-                )
-                if rc != 0:
-                    raise RuntimeError(
-                        f"kill script rc={rc} " f"{_redact((stderr or stdout or '')[-200:], token)}"
-                    )
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"kill script rc={rc} " f"{_redact((stderr or stdout or '')[-200:], token)}"
+                        )
             except Exception as exc:  # noqa: BLE001 — 远端进程杀不掉不阻塞状态收尾
                 cleanup_error = _redact(f"{type(exc).__name__}: {exc}", token)
             keepalive = live.get("keepalive")
@@ -2383,20 +2657,52 @@ class LeaseManager:
         token: str,
         endpoint: str,
         cfg: LeaseConfig | None = None,
+        *,
+        lease_id: str = "",
+        account: str = "",
     ) -> tuple[bool, str, bool]:
         """执行一次探活。返回 (alive, err, runtime_alive)。
 
         runtime_alive 表示 kernel 通路本身是通的（execute_code 正常返回）：
         此时 serve 死了可以原地重启；反之 kernel 都不通，runtime 很可能已死。
+
+        bridge 策略（阻塞开）先走 serve /v1/health 隧道面：health 通且
+        name/runtime_id 身份对上即 alive，不碰 kernel 队列；health 不可达
+        时 runtime_alive 改用只读 assignments 查活。健康面未接线才降级
+        kernel 探活（记日志）。interrupt 策略在发探活 cell 前先中断 kernel。
         """
+        eff_cfg = cfg or self.cfg
+        policy = self._effective_maint_policy()
+        if policy == "bridge":
+            avail, doc = self._serve_health_doc(eff_cfg.name)
+            if avail:
+                if doc and doc.get("ok"):
+                    doc_name = str(doc.get("name") or "")
+                    doc_rid = str(doc.get("runtime_id") or "")
+                    if (not doc_name or doc_name == eff_cfg.name) and (
+                        not lease_id or not doc_rid or doc_rid == lease_id
+                    ):
+                        return True, "", True
+                    return False, "bridge serve identity mismatch", True
+                runtime_alive = (
+                    self._runtime_assigned(token, endpoint, account, eff_cfg)
+                    if (account and endpoint)
+                    else False
+                )
+                return False, "bridge serve health unreachable", runtime_alive
+            logger.warning(
+                "bridge_probe_fallback backend=%s: serve 健康面未接线，降级 kernel 探活",
+                eff_cfg.name,
+            )
         if not kernel_id:
             return False, "no kernel", False
         try:
-            stdout, stderr, rc = self.execute_code(
+            stdout, stderr, rc = self._maint_execute_code(
+                eff_cfg.name,
                 proxy_url,
                 proxy_token,
                 kernel_id,
-                build_probe_script(cfg or self.cfg),
+                build_probe_script(eff_cfg),
                 timeout=PROBE_TIMEOUT_S,
                 access_token=token,
                 endpoint=endpoint,
@@ -2424,7 +2730,23 @@ class LeaseManager:
         完成。阻塞配置开时去掉 300s 封顶，与 _bootstrap 的等待超时一致
         拉长到 max(bootstrap_timeout_s, bootstrap_blocking_timeout_s)
         （默认 13h），否则重启 cell 里的等待会被客户端 300s 超时截断。
+
+        例外：bridge 策略（阻塞开）走 `_restart_serve_bridge`——首 cell
+        只启 serve 且恢复 300s 封顶、wait 拆到独立线程，monitor 不得被
+        13h 队列冻结（AB 实测冻结 3390s）。interrupt 策略先中断 kernel
+        再走本路径（13h 语义不变）。
         """
+        policy = self._effective_maint_policy()
+        if policy == "bridge":
+            return self._restart_serve_bridge(lease_id, rec, live, token)
+        if policy == "interrupt":
+            self._maybe_interrupt_kernel(
+                live.get("proxy_url") or "",
+                live.get("proxy_token") or "",
+                live.get("kernel_id") or "",
+                token,
+                live.get("endpoint") or rec.get("endpoint") or "",
+            )
         try:
             code = build_bootstrap(
                 self._lease_cfg(rec),
@@ -2460,10 +2782,107 @@ class LeaseManager:
                 token,
                 live.get("endpoint") or rec.get("endpoint") or "",
                 cfg=self._lease_cfg(rec),
+                lease_id=lease_id,
+                account=rec.get("account") or "",
             )
             return alive
         except Exception:  # noqa: BLE001 — 重启失败只影响本次探活，不改租约状态
             return False
+
+    def _restart_serve_bridge(
+        self, lease_id: str, rec: dict[str, Any], live: dict[str, Any], token: str
+    ) -> bool:
+        """bridge 策略的原地重启（阻塞开）：
+
+        serve 真死时 wait cell 按其 30s pid 轮询自行退出，kernel 随之空闲，
+        故重启首 cell 只需启 serve、不带等待段（同 _bootstrap 两阶段），且
+        超时恢复旧封顶 min(bootstrap_timeout_s, 300)——万一 wait 尚未退，
+        最多占住 monitor 封顶时长而非 13h。重启成功后第二阶段 wait cell
+        拆到独立线程（`_blocking_wait_worker`），monitor 立即返回；探活
+        确认走 serve /v1/health 隧道面，不发 kernel 探活 cell。
+        """
+        try:
+            code = build_bootstrap(
+                self._lease_cfg(rec),
+                self.relay_token,
+                lease_id=lease_id,
+                expires_at=rec.get("expires_at"),
+                include_blocking_wait=False,
+            )
+            stdout, _stderr, rc = self.execute_code(
+                live.get("proxy_url") or "",
+                live.get("proxy_token") or "",
+                live.get("kernel_id") or "",
+                code,
+                timeout=min(int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S), 300),
+                access_token=token,
+                endpoint=live.get("endpoint") or rec.get("endpoint") or "",
+            )
+            if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
+                return False
+            alive, _err, _runtime_alive = self._probe_once(
+                live.get("proxy_url") or "",
+                live.get("proxy_token") or "",
+                live.get("kernel_id") or "",
+                token,
+                live.get("endpoint") or rec.get("endpoint") or "",
+                cfg=self._lease_cfg(rec),
+                lease_id=lease_id,
+                account=rec.get("account") or "",
+            )
+            if not alive:
+                return False
+            self._spawn(
+                self._blocking_wait_worker,
+                lease_id,
+                _marker(stdout or "", "__BRIDGE_PID__"),
+                dict(live),
+                token,
+                rec,
+            )
+            return True
+        except Exception:  # noqa: BLE001 — 重启失败只影响本次探活，不改租约状态
+            return False
+
+    def _blocking_wait_worker(
+        self,
+        lease_id: str,
+        wait_pid: Any,
+        live: dict[str, Any],
+        token: str,
+        rec: dict[str, Any],
+    ) -> None:
+        """重启后的第二阶段 wait cell（独立线程，与 _bootstrap 第二阶段同语义：
+        rc 只记录、不把租约拖回失败；隧道 kill 杀 serve 后 pid 死亡，此
+        cell 随之退出）。"""
+        try:
+            _o, _e, wait_rc = self.execute_code(
+                live.get("proxy_url") or "",
+                live.get("proxy_token") or "",
+                live.get("kernel_id") or "",
+                build_blocking_wait_script(self._lease_cfg(rec), wait_pid),
+                timeout=max(
+                    int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S),
+                    int(getattr(self.cfg, "bootstrap_blocking_timeout_s", 0) or 13 * 3600),
+                ),
+                access_token=token,
+                endpoint=live.get("endpoint") or rec.get("endpoint") or "",
+            )
+            logger.info(
+                "blocking_bootstrap_wait_done lease_id=%s pid=%s rc=%s (restart)",
+                lease_id,
+                wait_pid,
+                wait_rc,
+            )
+        except Exception as exc:  # noqa: BLE001 — 已 ACTIVE，不拖回失败态
+            logger.warning(
+                "blocking_bootstrap_wait_failed lease_id=%s pid=%s error=%s",
+                lease_id,
+                wait_pid,
+                _redact(f"{type(exc).__name__}: {exc}", token, self.relay_token),
+            )
+        finally:
+            self._forget(threading.current_thread())
 
     def _probe_active(self, rec: dict[str, Any], now: float) -> None:
         """周期探活：lease 说 active，但远端 serve 可能已经消失。
@@ -2504,7 +2923,14 @@ class LeaseManager:
             proxy_token = live.get("proxy_token") or ""
             kernel_id = live.get("kernel_id") or ""
             alive, err, runtime_alive = self._probe_once(
-                proxy_url, proxy_token, kernel_id, token, endpoint, cfg=self._lease_cfg(rec)
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                token,
+                endpoint,
+                cfg=self._lease_cfg(rec),
+                lease_id=lease_id,
+                account=account,
             )
             if alive:
                 ok_n = int(self._probe_ok.get(lease_id) or 0) + 1
