@@ -1,6 +1,6 @@
 # bridge 迁移故障注入修复（3602 FI）合入报告 — 只合入不部署
 
-Status: **IN PROGRESS**（seg0 骨架检查点；双侧对账未完，不推 main）
+Status: **DONE**（`main` 已 FF 合入；仅合入，未部署、未重建/分发 `acp-remote`）
 Lane: merge lane（串行 main 写者，本仓唯一写者；只合入、不部署）
 远端（任务显式给定，**未从租约文件推断**）: `https://github.com/stickland1101/bridge.git`
 报告路径: `reports/migration-fi-merge-20261206.md`
@@ -95,10 +95,52 @@ Lane: merge lane（串行 main 写者，本仓唯一写者；只合入、不部�
 
 - 不在本任务书内扩大 kill 范围到未授权租约/生产会话；不顺手改 pin/改码；发现缺陷另开 fix lane。
 
-## 后续段落（逐段填充）
+## seg3 · 合入动作与回读（FF，无 merge commit）
 
-- seg0/seg1/seg2：已逐段落盘（上）。
-- seg3：合入动作（FF 推 main、回读新头与树）与最终对账结论——紧随本节其后。
-- §9 合入后冒烟任务书：已写入（上，本 lane 不执行）。
-- §12 交付回读：FF 后补。
+- 合入前回读：`git ls-remote <显式 URL> refs/heads/main` = `7b4adb2c96f30f56a307c8b1153a6b79f3e8e33b`（与 seg0 一致，无漂移）；`git merge-base --is-ancestor 7b4adb2 <candidate>` = YES（FF 可行）。
+- 候选（含 seg0–seg2 docs 检查点）头 `fdd9d2ee49f8abe4a21d771122bede3498543dae`，树 `b4a7bec17678e28992f35f0fca2dffdc77f893e4`；与门禁 head 树 `7ee26d96…` 的差仅本报告文件（docs 检查点提交），代码树一致。
+- 推送：`git push origin HEAD:refs/heads/main` → `7b4adb2..fdd9d2e HEAD -> main`，**rc=0，纯快进，未产生 merge commit**；未 force-push（原 feat 分支 `97f30b3` 未改写，rebase 只发生在新 merge 分支）。
+- 推后回读：`ls-remote refs/heads/main` = `fdd9d2e…`（rc=0）；`merge/migration-fi-merge-20261206` 同为 `fdd9d2e`；源分支 `feat/...` 仍 `97f30b3`、复验分支仍 `c3e2495`（含 step6 头 `62a0bf72` 为祖先）。
+- 推 main 连带触发既有 `docker.yml`（main push 即 build+push GHCR 镜像）——属构建、非部署；本 lane 未使用其产物、未打包任何本地 Docker 镜像。
+
+## 10. Validation 声明（本 lane）
+
+**已执行并留证（本 lane 亲自跑）**
+
+1. Gate0：凭据复制+0600+`credential.helper=store`、显式远端 `ls-remote` rc=0；取仓 `--filter=tree:0 --no-checkout` 独占目录（slug+时间戳），无 raw clone、无 `blob:none`、无 `fetch --all`。凭据值未打印、未写入仓库/报告。
+2. 对象 rebase：feat 10 提交干净 rebase 到现 main `7b4adb2`，候选代码树 `7ee26d96…` 与 `merge-tree --write-tree` 预演树逐字节一致（0 冲突、0 手工改写）；main 的 `pi-acp-mcp-patched-dist.js` 新版完整保留（与 main 的该文件 diff 为空）。
+3. seg1 定向（租约内 go1.27.4）：TestFI 7/7、迁移回归面、sessionclient pump 面、缩放版 FreshBudget 4/4 全 PASS（本机留证日志在 evid 目录，不入仓）。
+4. seg2 全量双侧：Actions R2 双 job success，base 47包/1827pass/0fail/4skip（总1831）、head 47包/1834pass/0fail/4skip（总1838），失败集逐名对称差 **0**，pass 差恰为新增 7 项 TestFI，`node --check` 双侧 rc=0；R1 的 INVALID（workflow 脚本 bug）已明记、不计对账。
+5. FF 推 main 成功（`7b4adb2..fdd9d2e`）并 `ls-remote` 回读新头一致；源 feat 分支未改写。
+
+**未执行（明确不在本 lane 范围）**
+
+- 未部署：未重启任何执行端、未重建/分发 `acp-remote` 二进制、未改任何 spec/pin/缓存（B 案串行分发见 §9.3，归后续 lane）。
+- 未在部署面做 >10m 真实运行 + 租约 kill 复证（§9.2 任务书交付后续 lane；feat 树上的真实 11m 证据为 step6 V4，本 lane seg1 只跑了缩放版）。
+- 未本地打包 Docker 镜像（构建面只有租约测试与 GitHub Actions；main push 连带 `docker.yml` 为既有构建流水线）。
+
+**零 delta 声明**：合入为 FF，main 代码树由 `83da79a6…` 变为门禁过的 `7ee26d96…`（仅叠本报告 docs 后为 `b4a7bec1…`）；合入动作本身未再改任何代码文件，未在 FF 后对同一代码树重复跑全量（重复的即门禁 head 树）。
+
+## 11. 遗留与风险
+
+1. **部署面未验**：合入完成 ≠ 行为验收完成。`migrate.go` 账本/冷却/同租约重试/耗尽拆除重驱 与 `fatal.go` 可恢复码面须按 §9.2 在部署面（或真实长跑 harness）复证，尤其 >10m 后 kill 的新回合语义。
+2. **B 案分发串行**：`acp-remote` 重建与 spec/pin/缓存分发是单写者串行链（§9.3），并行操作会造成 sha 与盘上不一致；合并后须由唯一 lane 串行执行并逐台回读。
+3. **临时 CI 资产（分支-only，未进 main）**：`gate/migration-fi-gate-20261206`（@ `204d48c`，workflow `migration-fi-gate`；向该分支再推提交即可复跑同一双侧门禁，计数脚本已修正版）；`merge/migration-fi-merge-20261206`（与 main 同头至 FF 点，其后随报告提交保持同步）。两分支确认无用后可删，不影响 main。
+4. **verify 分支现头** `c3e2495` 比 step6 终稿 `62a0bf72` 多一 docs 提交（复验2计划），不影响本合入对象 `97f30b3`，已在 seg0 明记。
+5. **负载 flake 史**：step6 R1/R2 与实施 seg3 均记录过高负载下时序/端口型 flake（两侧隔离复跑通过）。本 lane R2 在 Actions 干净环境一次双绿；后续本地复跑若遇同类不对称失败，应按同一口径双侧隔离判定，不得直接宣告候选缺陷或直接放行。
+
+## 12. 交付回读
+
+| 项 | 值 |
+|---|---|
+| 合入方式 | FF `7b4adb2..fdd9d2e`（rebased 候选 + 本报告 seg0–seg2 检查点），无 merge commit、未 force-push |
+| 新 main 头（FF 后回读） | `fdd9d2ee49f8abe4a21d771122bede3498543dae`，`ls-remote` rc=0 |
+| FF 点代码树 | `7ee26d962a09fbda51a5934274fd870e50b29044`（门禁 head 树 = merge-tree 预演树）；FF 点含报告树 `b4a7bec17678e28992f35f0fca2dffdc77f893e4` |
+| 双侧对账结论 | Actions R2（run 47595801515）：失败集 base ∅ / head ∅、对称差 **0**；pass 差 = 新增 7 TestFI（base-only ∅）；包表 51 与 skip 4 双侧逐名一致 |
+| 源分支 | `feat/migration-takeover-retry-20261206` = `97f30b3`（未改写） |
+| 本报告提交链 | seg0 `8f5be87` → seg1 `8faed85` → seg2 发起 `fa52866` → seg2 R1 记录 `5398640` → seg2 PASS+§9 `fdd9d2e`（FF 点）；本节所在正文/收尾提交紧随其后（SHA 由推送后 `ls-remote` 回读，文件内不自引用） |
+| 落点 | executor hostname `47c331fcc1c7`，控制面 `hcss-ecs-47d5`；backend 为 pi harness（Tinsel Alpha 部署呈现） |
+| 部署状态 | **未部署**（只合入）；`acp-remote` 重建/分发与 >10m kill 复证见 §9 任务书 |
+
+MIGRATION-FI-MERGE-DONE
 
