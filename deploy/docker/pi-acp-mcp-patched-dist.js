@@ -1145,6 +1145,15 @@ var PiAcpSession = class {
     return `Pi auto-retry exhausted (attempts ${attempts}); the turn failed and no further retries will be attempted.${detail}`;
   }
   async settleTurn() {
+    // Guard: never settle while a pi auto-retry is still pending (pi can
+    // emit agent_settled/agent_end inside the backoff window). Re-arm the
+    // watchdog and keep pendingTurn intact; the retry resolution (or the
+    // watchdog firing) settles the turn later. Exhaustion and cancel are
+    // terminal and must still settle visibly.
+    if (this.retryPending && !this.retryExhausted && !this.cancelRequested) {
+      this.armRetryWatchdog();
+      return;
+    }
     this.cancelRetryWatchdog();
     await this.publishContextUsage();
     // Retry exhaustion is a failure with retry context, not a clean end_turn:
@@ -1592,6 +1601,17 @@ var PiAcpSession = class {
         break;
       }
       case "agent_settled": {
+        // A retry is still pending (pi emitted agent_settled inside the
+        // auto-retry backoff window): suppress settling here so the turn
+        // stays alive until the retry resolves; re-arm the watchdog so a
+        // wedged retry still fails visibly instead of hanging, and keep
+        // pendingTurn intact. Exhausted retries and cancels fall through
+        // to settleTurn(), which reports them (error / cancelled) rather
+        // than a clean end_turn.
+        if (this.retryPending && !this.retryExhausted && !this.cancelRequested) {
+          this.armRetryWatchdog();
+          break;
+        }
         // The run is over: clear stale retry flags, then settle (settleTurn()
         // still reports an exhausted retry visibly).
         this.retryPending = false;
