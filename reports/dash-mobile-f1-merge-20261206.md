@@ -125,7 +125,8 @@ rebase（在 merge 分支上 cherry-pick，等价于 rebase 到当前 main，仅
 
 - 合入前回读：`git ls-remote <显式远端> refs/heads/main` = `2a109960c59f6e5456ea19dbe7f885e2dfb61d81`（与 Gate0 一致，无漂移）；`git merge-base --is-ancestor 2a10996 HEAD` = YES（FF 可行）。
 - 合入方式（本节）：候选 `39f7c51` + 本报告 v1 提交（即本节所在提交）以纯快进（FF）推 `refs/heads/main`，无 merge commit、未 force-push；原 fix 分支保留 `0181e39`。
-- 本节所在提交为 FF 点，其 SHA 由紧随的 seg3 docs 提交记录（文件内不自引用）；届时 main 头以推送后 `ls-remote` 回读为准，FF 点与最终头见 seg3/收尾节补记。
+- FF 落地回读：`git push origin HEAD:refs/heads/main` → `2a10996..ed9de47 HEAD -> main`，rc=0，纯快进；推后 `ls-remote refs/heads/main` = `ed9de47555d47ac682dd1e2ac77ce2cad35eb673`（rc=0），`merge/dash-mobile-f1-20261206` 同为 `ed9de47`，源分支 `fix/…` 仍 `0181e39`。
+- 本节所在提交为 FF 点（`ed9de47`），其后的 seg3/收尾为 docs-only 提交（文件内不自引用其自身 SHA）；最终 main 头以收尾节推送后 `ls-remote` 回读为准，链见下表。
 
 | 项 | 值 |
 |---|---|
@@ -134,9 +135,12 @@ rebase（在 merge 分支上 cherry-pick，等价于 rebase 到当前 main，仅
 | prep 头（结论源） | `36a00f61ec1e0c376804f9aa6d2e0a39803f0b51` |
 | 候选（rebased 代码）头 | `39f7c5182a00c083eab68a25d6cd894393e22d4f`（树 `cd0b6e62034a52994166022c2c98693ff43743b1`） |
 | 骨架检查点 | `a7fcaed76c74f663837d5b829814bd675c8aee54`（先推 `merge/dash-mobile-f1-20261206`） |
-| 合入方式 | FF `2a10996..<本报告 v1 提交>`（候选 + 本报告），无 merge commit、未 force-push |
+| 合入方式 | FF `2a10996..ed9de47`（候选 `39f7c51` + 本报告 v1 提交 `ed9de47` 推 `refs/heads/main`），无 merge commit、未 force-push |
+| 合入后 main 头（FF 点回读） | `ed9de47555d47ac682dd1e2ac77ce2cad35eb673`（`ls-remote` rc=0；其代码树与候选树 `cd0b6e62…` 的差仅本报告文件 docs，代码一致） |
 | 双侧对账结论 | 51 包：47 ok / 0 FAIL / 4 无测，双侧 rc=0，失败集对称差 **0**（§5） |
 | 定向结论 | `TestDashPageMobileF1LogSourceContainment` 等定向全 PASS；基线拷贝 RED 已证（§4） |
 | 冲突处理 | 无冲突（merge-tree 双向 rc=0 同树，cherry-pick 4/4 干净，无手工改写） |
 | 实际后端与 hostname | executor/remote（pi-remote），hostname=`fb4f7d79cbca` |
-| 最终 main 头 | 以本节 FF 点之后的 seg3/收尾 docs 提交推送后 `ls-remote` 回读为准（见紧随提交补记）；部署状态仍为未部署 |
+| 最终 main 头 | 以本节 seg3/收尾 docs 提交推送后的 `ls-remote` 回读为准（FF 点 `ed9de47555d47ac682dd1e2ac77ce2cad35eb673` 见上；部署状态仍为未部署） |
+
+DASH-MOBILE-F1-MERGE-DONE
