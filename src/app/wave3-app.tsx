@@ -60,9 +60,12 @@ import {
   catalogSnapshot,
   loadSettings,
   modelOptions,
+  normalizeThinkingLevel,
   persistSettingsKeyToVault,
   saveSettings,
+  thinkingLevelOptions,
   type AppSettings,
+  type AppThinkingLevel,
   type SettingsSaveResult,
   type SettingsMigrationResult,
 } from "../providers/settings.ts";
@@ -1214,6 +1217,14 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         onEvent: handleEvent,
         tools: turnTools,
         getTools: () => services.getGenerationTools(activeSessionId),
+        // OA-GAP-Q5: the persisted selection travels with the turn; pi-ai
+        // clamps it inside turn.ts and any fallback is surfaced, not silent.
+        thinkingLevel: active.thinkingLevel,
+        onThinkingLevelResolved: (resolution) => {
+          const note = `思考级别不可用：所选模型不支持 ${resolution.requested}，已回落为 ${resolution.resolved}。`;
+          terminal.pushLine("system", note);
+          setGeneration((current) => ({ ...current, status: note }));
+        },
         // Real ask-mode gate: no tool executes before the human decides.
         // Q3 file tools skip this layer: reads are approval-free by design
         // and write/edit ask once inside their own execute (single prompt).
@@ -1328,6 +1339,16 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     });
   }
   const observed = generation.phase === "done" && generation.text.trim().length > 0;
+  // OA-GAP-Q5: thinking options follow the selected model's catalog
+  // `reasoning` capability. A selection the new model cannot offer is
+  // displayed as its effective level ("off"); the stored setting is left
+  // untouched and the turn-time clamp reports the fallback explicitly.
+  const selectedThinkingOptions = thinkingLevelOptions(
+    pickerOptions.find((option) => `${option.provider}/${option.id}` === selectedKey)?.reasoning,
+  );
+  const effectiveThinkingLevel = selectedThinkingOptions.includes(settings.thinkingLevel)
+    ? settings.thinkingLevel
+    : "off";
 
   // Layout-only state. All service wiring above is untouched: the same
   // callbacks, stores and component props are simply projected into a
@@ -1801,6 +1822,29 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                   {pickerOptions.map((option) => (
                     <option key={`${option.provider}/${option.id}`} value={`${option.provider}/${option.id}`}>
                       {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                思考级别 {" "}
+                <select
+                  data-testid="thinking-level-select"
+                  aria-label="Thinking level"
+                  value={effectiveThinkingLevel}
+                  onChange={(event) => {
+                    const level: AppThinkingLevel = normalizeThinkingLevel(event.target.value);
+                    updateSettings({ thinkingLevel: level });
+                    manager.appendThinkingLevelChange(level);
+                    saveActiveSession();
+                    setSessionRev((value) => value + 1);
+                    terminal.pushLine("system", `思考级别已切换为 ${level}`);
+                  }}
+                  style={{ font: "inherit", padding: "3px 6px", border: "1px solid var(--oa-border-strong,#b8b8b8)", borderRadius: 6 }}
+                >
+                  {selectedThinkingOptions.map((level) => (
+                    <option key={level} value={level}>
+                      {level}
                     </option>
                   ))}
                 </select>
