@@ -23,6 +23,12 @@
  *       WebContainer factory in jsdom recording the real spawn call.
  *  D4 — the extracted static server.js actually serves files when
  *       run with node in a temp dir (cwd-relative root).
+ *  D5 — CONTAINER_CSP frame-src allows the current WebContainer
+ *       preview domain `https://*.webcontainer-api.io`
+ *       (`*.local-corp.webcontainer-api.io` server-ready URLs);
+ *       without it the preview iframe is CSP-blocked (proved live:
+ *       iframe blocked page, responseStatus=0, no network row;
+ *       adding it renders the served page and its app.js runs).
  */
 
 import test from "node:test";
@@ -90,6 +96,15 @@ test("D1/D2: templates use relative entry args and a cwd-relative static root", 
   // spawn cwd stays /workspace: WebContainer translates it to the real
   // workdir, so relative entries resolve against the mounted files.
   assert.ok(LAB_HTML.includes("var cwd = spec.cwd || '/workspace';"), "spawn cwd default must stay /workspace");
+});
+
+test("D5: CONTAINER_CSP frame-src allows *.webcontainer-api.io preview domain", () => {
+  assert.ok(
+    SRC.includes("\"frame-src https://stackblitz.com https://*.webcontainer.io https://*.webcontainer-api.io https://*.stackblitz.io\""),
+    "CONTAINER_CSP frame-src must include https://*.webcontainer-api.io (server-ready preview domain)",
+  );
+  // /lab reuses CONTAINER_CSP, so the fix reaches the lab preview iframe.
+  assert.match(SRC, /var LAB_CSP = CONTAINER_CSP;/);
 });
 
 type SpawnCall = { command: string; args: string[]; cwd?: string };

@@ -983,7 +983,10 @@ var CONTAINER_CSP = [
   // frame-src 必须同时放行 bare `https://stackblitz.com`：WebContainer.boot() 在本页内联
   // 挂一个 stackblitz.com 的 iframe（不是 *.stackblitz.io 子域）。1876 真机复测里删掉它
   // 会让 boot 永远停在 boot() 上（70s 挂死）；无 CSP 同页 12s 完成，故这是 V3 根因。
-  "frame-src https://stackblitz.com https://*.webcontainer.io https://*.stackblitz.io",
+  // 还必须放行 `https://*.webcontainer-api.io`：server-ready 预览地址现为
+  // `*.local-corp.webcontainer-api.io`，不在 `*.webcontainer.io` pattern 内，
+  // 缺它时预览 iframe 被 CSP 拦成 blocked 页（DV-1 复验实测，responseStatus=0 无网络行）。
+  "frame-src https://stackblitz.com https://*.webcontainer.io https://*.webcontainer-api.io https://*.stackblitz.io",
   "style-src 'unsafe-inline'",
   "img-src data: blob:",
   "font-src data:",
