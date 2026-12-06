@@ -36,3 +36,9 @@ DASH-NODATA-MERGE-DONE
 - probe spec 未动：diff 不含任何 probe/spec/deploy 配置文件；本刀未改任何代码与配置（报告文件为唯一变更）。
 - 无密钥/token/nonce 明文入报告：凭据仅经 `~/.config/git/credentials`（0600）+ git credential helper 或环境注入，报告与日志不含任何 secret 明文。
 - 部署状态：GHCR 车待监督执行，deployed 仍 0dc5f55；本刀只核状态未部署、未本地打包。GHCR 登记：`bridge-control:950cbc2` digest `sha256:91d7a9fa317147fa705118baa136113720e101c29a9ade0f0a06c4680a1437f8`、`bridge-relay:950cbc2` digest `sha256:cbeb3385a48d54262c158780e9e4bc2a650dd71ebeee6cdf401af03eab6d7b19`（均 HTTP 200，OCI index）；Actions `docker.yml` 对 950cbc2 的 run 47654277856 为 completed/success（2026-12-06T13:19:17Z）。
+
+## 5. 结论
+
+- 裁决：DASH-NODATA-MERGE-DONE。代码合入 950cbc2 已在 main（双亲 0dc5f55+0f87eee），本刀只补报告与复核，未重复合入、未改代码配置、未部署、未本地打包。
+- 双侧对账：基线 0dc5f55 vs 合入树 950cbc2 全量 `go test ./...` 双侧 rc=0、各 47 包 ok、失败集双空，对称差 `symdiff_lines=0`（第 2 节原文）。
+- 后续（监督执行 GHCR 车）：拉 main 镜像（bridge-control/bridge-relay:950cbc2，digest 见第 4 节）→ 部署 → 冒烟 → 删旧 0dc5f55。与 `fix/dash-metrics-producers-20261206`（@870c096）的 page.go 小重叠另刀处理，不在本刀范围。
