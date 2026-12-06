@@ -186,3 +186,75 @@ bundle 身份（部署切换实证，更新 R5(b)）：02:19:42Z curl 尚见 `wV
 | 14 | `14-cleaned-initial-again.png` | 43,930 | `f860be15313d` |
 
 状态：seg2 完成（真测段随 99a8e7f 推送 + 本段），待 seg3 收口任务书与终判。
+
+## seg3 收口任务书（合入序 + 部署后复测口径）与终判
+
+前置状态（实测更新，覆盖派发时「两刀在飞」前提）：3682 P1 与 3705 深色**均已落地且已部署**
+（3705：`6eca8e2`/`5508d80`；3682 经 P1R relay：`cbf8b43`，02:19→02:21Z 间生产切至
+其构建 `Dijh9RIt`，seg2b 已证与 `main@cbf8b43` 本地构建逐字节同）。本 prep 基点即 `cbf8b43`，
+合入序在二者之后已满足，唯一串行约束是 main 写者互斥。
+
+合入序（串行唯一 main 写者执行，本 lane 不合 main）：
+
+1. 合入前最后一刻 `git ls-remote <显式远端> refs/heads/main` 复核；若 main 自 `cbf8b43` 再
+   前进，先对 prep 做 merge-tree/`status` 复核（prep diff = 本报告 + evidence 截图目录，
+   reports-only，预期零代码冲突）；再前进若改 bundle 事实，本报告已测段不改写、另追加漂移注记。
+2. `--no-ff` 合入 `prep/oa-vault-obs1-closeout-20261206`；合入 diff 须仅
+   `reports/oa-vault-obs1-closeout-20261206.md` +
+   `reports/evidence-oa-vault-obs1-closeout-20261206/**`（15 文件），无 `src/`/`tests/` 变更，
+   推送前以 `git diff --stat main...prep` 自证。
+3. 其后按证据链时间序合入两 verify 报告单文件：先 3697
+   （`verify/oa-vault-prod-rerun2-20261206@919c0af` 的 `reports/oa-vault-prod-rerun2-20261206.md`），
+   再 3709（`verify/oa-vault-obs1-prod-rerun2-20261206@7b3651e` 的
+   `reports/oa-vault-obs1-prod-rerun2-20261206.md`）；对 `cbf8b43` 的 merge-tree 已证均 rc=0、
+   路径互不相交，任意先后亦干净，合入前仍复核同名路径未被他人占用（R6）。
+4. 勿合：`merge/oa-p1-merge-20261206@bceb063`（seg0-only 检查点，已被 P1R relay 取代，R5c）、
+   部署前旧尝试 `verify/oa-vault-obs1-prod-rerun-20261206@7f99c54`（3709 报告载其仅 seg0）。
+5. P1R lane 的 seg-final 报告尾巴（R5b 报告面）由其写者自行补记，不阻塞以上合入；
+   部署事实已由 seg2b 独立证毕。
+
+部署后复测口径（本 prep 合入触发的再部署、及后续每次部署共用）：
+
+1. **bundle 对位**：合入推送后 `ls-remote` 回读 main 头 → curl 生产入口名/sha256 与
+   `scripts/build-wave3-release.sh` 本地构建（同树）逐字节 `cmp`；src 无变更时预期仍为
+   `wave3-app-Dijh9RIt.js` / `8160499f…3f6bd`，旧名应 404。入口在测窗内切换须记起止双值并按
+   标记组（vault 组/P1 组计数）归属到具体主头，不得混判（本 lane 02:19→02:21Z 即一例）。
+2. **vault 真任务**：全新浏览器 profile（headless，`skills get core`→`dogfood` 先行），
+   哨兵口令走创建→锁定→错口令（保持 `locked`、`口令错误`）→正确解锁→锁定发送
+   `VAULT_LOCKED` 五态；IDB 以 entry hex 解码核 `OA_PROVIDER_API_KEY`/`OA_VAULT_VERIFIER`，
+   `localStorage` 哨兵检须 `false`；截图仅 password 掩码面。损坏 vault fail-closed 面
+   已由 3709 覆盖，常规复测不重复翻转密文，专项复测时按 3709 法执行。
+3. **OBS-1 生成面分栏**：纯 UI 填哨兵 key→IDB count/decode 回读（写路径判）；发送→
+   streaming 内同回反复点 Stop（空转窗注记 R3）→`已停止生成`；401 终态验 `UNKNOWN_KEY=false`
+   后点 Retry→新 request id 再 401（哨兵预期拒绝判定语，须胜于字面零 4xx 表述，R1）。
+4. **零报错面**：`console`/`errors` 0 字节；network 无 ERR，4xx 仅哨兵
+   `POST /api/proxy 401` 且与 UI request id 对位；PLAN 已删词条（含 `技能`、
+   `search-overlay` DOM 不存在）全 `false`；`/container`+`/lab` boot 脚本与 `--oa-` 计数复核。
+5. **后端 API 面**：`GET /` 200、`POST /api/proxy`（哨兵 Bearer）401 `new_api_error`、
+   `POST /api/logs/ingest` 标注 probe 200 `written>=1`（或以浏览器期 ingest 全 200 替代自写）；
+   无 API Testing MCP 的后端须在报告注明实际工具（本 lane：curl 等价请求，seg2b）。
+6. **未测保留项**：真实密钥生成成功、真实长流中途 Stop 部分文本（R2/R3）仅限真实凭据 lane
+   验，判据为非 401 完成文本 / 流中途停留部分文本，不得以哨兵面替代。
+
+终判表（本 lane 实测；E1–E5 为引用对位，标明）：
+
+| 面 | 实测 | 判定 |
+|---|---|---|
+| Gate0 | 凭据 397 B/600 + helper=store；显式 URL ls-remote rc=0；独占克隆 `/work/oa-vault-obs1-closeout-20261206`；骨架 `8a627de` 先推回读 | PASS |
+| 3682/3705 对账 | 深色先（`6eca8e2`→`5508d80`）、P1R 后（`cbf8b43`），祖先/merge-base/文件集实测；唯一同文件面 `wave3-app.tsx`（vault×P1，hunk 不交）；prep×main×verify merge-tree 均 rc=0 | PASS（前提已落地的更新口径） |
+| 证据链索引 | E1 3697 `919c0af`、E2 3709 `7b3651e`、E3 3683（run `47588485870` 引 3697）、E4 bundle `98bddeaf…`、E5 main 合入链，逐项定位登记；R1–R6 残留分栏 | PASS（引用+对位） |
+| 前端真任务（新 bundle） | vault 创建/锁定/错口令/解锁、`VAULT_LOCKED` fail-closed、写路径 IDB 双条目、Stop 落定、401+Retry（新 request id）、`localHasSentinel*=false`（seg2a） | PASS（哨兵面；真实生成/长流部分文本未测承 R2/R3） |
+| 后端 API | `/` 200、`POST /api/proxy` 401 new_api_error、`/api/logs/ingest` 200 written=1、`/container`·`/lab` token 计数与 3705 一致、旧 bundle 404（curl 等价，工具面已注明） | PASS |
+| bundle 身份 | 线上 `Dijh9RIt`/`8160499f…` 与本机 `main@cbf8b43`+reports 树构建逐字节同；vault 标记组与 `wVuegqX5` 逐值同、P1 标记组新在 | PASS |
+| console/network/PLAN | console/errors 各 0 B；network 无 ERR、4xx 仅哨兵 proxy 401×2（R1 分栏）；PLAN 九词条全 false、`search-overlay` 不存在 | PASS（附 R1 注记） |
+| 收口任务书 | 合入序 1–5（前置已满足、reports-only、勿合两旧分支）+ 部署后复测口径 1–6 已定 | PASS |
+| 纪律 | 只推本 prep 分支 5 检查点（骨架/seg1a/seg1b/seg2a/seg2b，+本 seg3）；main 全程 `cbf8b43` 未写；未部署（生产切换系 3682 lane 部署，非本刀）；哨兵值未入报告/截图（掩码面），临时文件 600 且不入 git | PASS |
+
+实际落点：后端 pi harness executor（hostname `bfc9cc765b0e`），独占克隆
+`/work/oa-vault-obs1-closeout-20261206`；证据目录
+`reports/evidence-oa-vault-obs1-closeout-20261206/`（14 PNG + `screenshots.sha256`）。
+逐段推送：seg0 `8a627de`、seg1a `9fafcce`、seg1b `873d49e`、seg2a `99a8e7f`、
+seg2b `3bcea2d`、seg3 本提交（哈希以推送后 `ls-remote` 回读为准，见收尾消息）；
+main 于各段回读均 `cbf8b43d4d89d7f351197ee6c44913e4a10483d5`。
+
+OA-VAULT-OBS1-CLOSEOUT-DONE
