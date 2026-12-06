@@ -36,8 +36,20 @@
 - 独占克隆：`/work/colab-lab-plug-admin-merge-20261206`，
   `git clone --filter=tree:0 --single-branch --branch main <显式远端>`
   （回读 `partialclonefilter=tree:0`、`promisor=true`），后续定向 fetch 指定 refspec。
-- 实际后端/主机：executor pi 工作区（bridge backend `colab-e`），hostname
-  `57e6e88056cb`，Python 3.13.18，pytest 8.4.2。
+- 实际后端/主机（骨架时点）：executor pi 工作区（bridge backend `colab-e`），
+  hostname `57e6e88056cb`，Python 3.13.18，pytest 8.4.2。
+- **会话迁移补记**：§3 双侧对账执行中网关错误致旧租约传输中断、会话迁移到新
+  执行器容器（bridge backend `colab-h`，hostname `294163fb3a8b`，同 Python
+  3.13.18 / pytest 8.4.2）。磁盘现状为准：远端 merge 分支检查点
+  （骨架 `b92c600` → replay `5e9c7a8` → §1/§2 段 `df5ce26`）完好且回读一致，
+  main 仍 `11ea578` 无漂移；旧容器上的 §3 部分日志（旧机 cand directed
+  393P/1F、full-01 134P/1F，逐字记录于迁移前驱动日志）随容器丢失不入账，
+  §3 改在本机 fresh 全量重跑（终稿 §3 为本机读数）。新机 Gate0 复核：
+  `/work/credstage/.git-credentials` 在位，复制到
+  `~/.config/git/credentials` 后 ls-remote rc=0，三头与 §1 表逐字一致。
+  foldback 第 6 步复验 lane 同期亦迁移推进，其头由 `615d1fc` 前进至
+  `752d9213ac11f5a9331f90901fdb3bf90604985`（仍只增其报告 1 文件、
+  merge-base = 现 main、计数 `0 / 5`，分支-only、与候选树零交叉，§1 登记据此更新）。
 - 骨架先行：本提交（main `11ea578` + 本报告骨架）先推
   `merge/plug-admin-20261206` 并 ls-remote 回读，之后才做 §1/§2/§3/§4。
 
