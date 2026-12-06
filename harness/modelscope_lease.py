@@ -633,7 +633,7 @@ PI_ACP_PKG_URL = (
     "https://raw.githubusercontent.com/stickland1101/bridge-artifacts/main/pi-acp-pkg.cjs"
 )
 PI_ACP_PKG_SHA256 = (
-    "a5d0223886245cfc848efdfd2057c275423e028fd4d13c914c00f6e19326630b"
+    "306bec7f0942f065026ec678d5ab4a8fe6cb0c6bdc294afe57f8145ff7feea8d"
 )
 PI_ACP_PKG_CJS = "/work/pi-acp-pkg.cjs"
 PI_ACP_PKG_MJS = "/work/pi-acp-pkg.mjs"
