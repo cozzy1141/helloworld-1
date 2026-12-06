@@ -42,3 +42,5 @@ jobs:
             ${{ runner.temp }}/base-fails.txt
           retention-days: 7
           if-no-files-found: ignore
+
+# rerun trigger
