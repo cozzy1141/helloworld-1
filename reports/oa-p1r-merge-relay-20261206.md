@@ -86,3 +86,11 @@ mergeprep 结论只对旧基 `17d62c0` 有效；main 已前进 8 提交（vault-
 计数较 mergeprep 旧基（625→634）多出的 9 例是 main 前进的 vault-keyfix 新测试，两侧同列。**双侧对账判定：失败集逐名对称差 = 0，满足推 main 门禁。**
 
 （seg2 检查点；seg3 终推与回读见下。）
+
+## seg2b · main 漂移发现与停手重判（seg2 后、终推前）
+
+- seg2 推 `c0d6095` 后的 `ls-remote` 回读发现 main 已漂移：`94be2cfe…` → **`c0b5e223f5fa41a1e32bd139f5027963d6808572`**。按纪律**未推 main、未抢写**，旧预合并 `a472215`（父为 `94be2cf`）作废，不作终推对象。
+- 漂移内容：仅一笔直推 main 的 CI-only 测试修复 `c0b5e22 fix(oa-ci): K9 tamper flake …`，单文件 `tests/oa_vault_providerkey_write.test.ts`（+11/−1），无 src/bundle 改动。
+- 重判：对新 main 复核候选 / 预备 / 本刀尖的祖先校验均仍 **rc=1**，`git diff` 交集（漂移文件 × 候选文件）为空 → **P1 仍未合入**，不是他人已合入。处置：对新 main `c0b5e22` 重建预合并 + merge-tree 预演，并**整轮重跑双侧 typecheck 与全量对账**（不复用 seg2 对旧 main 的计数推新 main）；终推前最后一刻再 `ls-remote` 核 main，若再漂移则停手重判，禁 force、禁抢推。
+
+（seg2b 检查点；重跑结果见 seg2c。）
