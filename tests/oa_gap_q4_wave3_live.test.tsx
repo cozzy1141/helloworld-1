@@ -182,7 +182,7 @@ test("Q4 live: pre-turn entry compaction persists + steering queues and delivers
   process.env.OA_SECRET_SOURCE = "env";
   const requests: CapturedRequest[] = [];
 
-  let releaseSlow: (() => void) | null = null;
+  let releaseSlow!: () => void;
   const slowGate = new Promise<void>((resolve) => {
     releaseSlow = resolve;
   });
@@ -350,7 +350,7 @@ test("Q4 live: pre-turn entry compaction persists + steering queues and delivers
       );
       assert.ok(!services.manager.toJsonl().includes("未排队"), "no 'recorded but not queued' dead-end note may be written");
 
-      releaseSlow?.();
+      releaseSlow();
       await waitFor(
         () => generationState(dom.win) === "done" && (dom.win.document.body.textContent ?? "").includes("STEERED_OK_42"),
         "steered delivery completes the run",
