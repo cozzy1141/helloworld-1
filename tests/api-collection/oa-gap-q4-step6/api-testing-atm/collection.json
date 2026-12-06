@@ -1,0 +1,109 @@
+{
+  "_format": "api-testing-mcp",
+  "exportedAt": "2026-12-06T03:08:05.227Z",
+  "count": 6,
+  "requests": [
+    {
+      "name": "q4-proxy-cross-origin",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/api/proxy",
+        "headers": {
+          "content-type": "application/json",
+          "origin": "https://evil.example"
+        },
+        "body": {}
+      },
+      "tags": [
+        "oa-gap-q4-step6",
+        "api"
+      ],
+      "createdAt": "2026-12-06T03:08:04.979Z",
+      "updatedAt": "2026-12-06T03:08:04.979Z"
+    },
+    {
+      "name": "q4-proxy-invalid-json",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/api/proxy",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "not-json"
+      },
+      "tags": [
+        "oa-gap-q4-step6",
+        "api"
+      ],
+      "createdAt": "2026-12-06T03:08:04.884Z",
+      "updatedAt": "2026-12-06T03:08:04.884Z"
+    },
+    {
+      "name": "q4-proxy-missing-url",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/api/proxy",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {}
+      },
+      "tags": [
+        "oa-gap-q4-step6",
+        "api"
+      ],
+      "createdAt": "2026-12-06T03:08:04.938Z",
+      "updatedAt": "2026-12-06T03:08:04.938Z"
+    },
+    {
+      "name": "q4-proxy-unsafe-upstream",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/api/proxy",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "url": "https://127.0.0.1:9/v1/chat/completions",
+          "headers": {},
+          "body": {
+            "model": "x",
+            "messages": []
+          }
+        }
+      },
+      "tags": [
+        "oa-gap-q4-step6",
+        "api"
+      ],
+      "createdAt": "2026-12-06T03:08:05.049Z",
+      "updatedAt": "2026-12-06T03:08:05.049Z"
+    },
+    {
+      "name": "q4-root",
+      "request": {
+        "method": "GET",
+        "url": "{{BASE_URL}}/"
+      },
+      "tags": [
+        "oa-gap-q4-step6",
+        "api"
+      ],
+      "createdAt": "2026-12-06T03:08:04.834Z",
+      "updatedAt": "2026-12-06T03:08:04.834Z"
+    },
+    {
+      "name": "q4-unknown-asset",
+      "request": {
+        "method": "GET",
+        "url": "{{BASE_URL}}/assets/does-not-exist-q4.js"
+      },
+      "tags": [
+        "oa-gap-q4-step6",
+        "api"
+      ],
+      "createdAt": "2026-12-06T03:08:05.066Z",
+      "updatedAt": "2026-12-06T03:08:05.066Z"
+    }
+  ]
+}

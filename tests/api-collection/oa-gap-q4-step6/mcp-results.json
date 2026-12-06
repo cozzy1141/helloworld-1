@@ -1,0 +1,43 @@
+{
+  "base": "http://127.0.0.1:8793",
+  "total": 7,
+  "passed": 7,
+  "failed": [],
+  "results": [
+    {
+      "id": "A1 GET / => 200 app shell (wave3 bundle script)",
+      "ok": true,
+      "detail": "status=200"
+    },
+    {
+      "id": "A2 POST /api/proxy invalid JSON => 400",
+      "ok": true,
+      "detail": "✅ PASS — 1/1 assertions passed"
+    },
+    {
+      "id": "A3 POST /api/proxy {} => 400 missing url",
+      "ok": true,
+      "detail": "✅ PASS — 2/2 assertions passed"
+    },
+    {
+      "id": "A4 POST /api/proxy cross-origin => 403",
+      "ok": true,
+      "detail": "✅ PASS — 2/2 assertions passed"
+    },
+    {
+      "id": "A5 POST /api/proxy loopback upstream => 400 upstream rejected",
+      "ok": true,
+      "detail": "✅ PASS — 2/2 assertions passed"
+    },
+    {
+      "id": "A6 GET unknown asset => 404",
+      "ok": true,
+      "detail": "✅ PASS — 1/1 assertions passed"
+    },
+    {
+      "id": "A7 collection + environment + Postman exported to project",
+      "ok": true,
+      "detail": "Colección exportada: 6 requests → /work/oa-gap-q4-step6-20261206/repo/tests/api-collection/oa-gap-q4-step6/api-testing-atm/collection.json | Entorno \"q4step6\" exportado (1 variables) → /work/oa-gap-q4"
+    }
+  ]
+}
