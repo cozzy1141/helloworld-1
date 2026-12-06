@@ -36,11 +36,18 @@
 
 ## S3 双侧对账
 
-（待填）
+- 基线树：/work/merge-base-main @ d1508f9ccda3bf7cbddbb1de77a3d056f79c0b97
+- 合入树：/work/merge-acp-20261207 @ 644e4188566789690799742d16e1a6704fcc7345
+- 基线：go vet ./... rc=0；go test ./... rc=0；包数 52（48 有测试包全 ok，4 包无测试文件）；失败集 ∅
+- 合入：go vet ./... rc=0；go test ./... rc=0；包数 52（48 有测试包全 ok，4 包无测试文件）；失败集 ∅
+- 失败集对称差 = ∅（0），包集合对称差 = ∅（0）。
+- 结论：双侧对称差 0，S3 PASS（未收窄 gate）。
 
 ## S3 定向三守卫测试
 
-（待填）
+- go test ./internal/sessionclient -run 'TestGuardStopReasonLineTable|TestTurnRetryWriterGuardForwardsLegal|TestTurnRetryWriterGuardRewritesHeldOnFlush' -count=1 -v → 3/3 PASS，rc=0
+- 同上 -race -count=3 → ok，rc=0
+- 结论：定向测试全绿。
 
 ## S4 推 main 与 Actions/GHCR 登记
 
