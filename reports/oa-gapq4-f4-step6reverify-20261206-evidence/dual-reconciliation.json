@@ -1,0 +1,39 @@
+{
+ "baseline": "f604c9565608f2bac2841e0811f62169c1f81dab",
+ "candidate": "467e8a2c5004cf14f65c79ce50549796b944998e (verify branch code identical; + skeleton/evidence/docs only)",
+ "candidateCounts": {
+  "tests": 644,
+  "pass": 643,
+  "fail": 0,
+  "skipped": 1,
+  "duration_ms": 505079.137716
+ },
+ "baselineCounts": {
+  "tests": 643,
+  "pass": 642,
+  "fail": 0,
+  "skipped": 1,
+  "duration_ms": 1419981.583026
+ },
+ "candidateNamesParsed": {
+  "pass": 643,
+  "fail": 0,
+  "skip": 1
+ },
+ "baselineNamesParsed": {
+  "pass": 642,
+  "fail": 0,
+  "skip": 1
+ },
+ "failureSymmetricDifference": [],
+ "skipSetsEqual": true,
+ "skippedNames": [
+  "A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]"
+ ],
+ "candidateOnlyPass": [
+  "F4 shell: overflow-once compact-and-retry settles done with recovered transcript entry; overflow-twice terminates structured"
+ ],
+ "baselineOnlyPass": [],
+ "candidateOnlyFail": [],
+ "baselineOnlyFail": []
+}
