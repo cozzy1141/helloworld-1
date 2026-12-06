@@ -66,6 +66,8 @@ func cmdSched(args []string) {
 	fs.Parse(flags)
 
 	policy, mgr := loadSchedPolicy(&logger{})
+	// 生命周期日志 schema：排空/恢复的结构化行走 stderr（stdout 保持人类行）。
+	mgr.Lifecyclef = func(l sched.LifecycleLog) { fmt.Fprintln(os.Stderr, l.LogLine()) }
 	switch sub {
 	case "colab":
 		printSchedColab(*cfgPath, &policy, mgr, *agent, *cwd)
@@ -400,6 +402,9 @@ func whySched(cfgPath string, policy *sched.Policy, mgr *sched.Manager, key, age
 				shadowTag(enabled), cb.OldScore, cb.Score, cb.HazardPerMin, cb.ExpectedEffectiveMin,
 				cb.TauCost, cb.QueueCost, cb.HazardPenalty, cb.ColdStartPenalty, cb.PackReward,
 				cb.TierWeight, orDash(c.Tier), cb.ProviderWeight, cb.Guardrailed, cb.AgeMin, cb.Slots)
+		} else if c.IsResidentRuntime() {
+			// resident：健康/负载/内存/槽位归一化结论（不裸露原始探活错误）。
+			fmt.Printf("        %s\n", mgr.ResidentWhy(c, policy.RemoteCost(agent)))
 		}
 	}
 }

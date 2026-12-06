@@ -268,6 +268,12 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			continue
 		}
 		if !row.OK {
+			if kind == "" {
+				// resident：relay 探活（backend url 即 relay 后端端口）的失败
+				// 只报归一化结论，不裸露拨号细节；无租约门控。
+				reject(b.Name, residentHealthReason(h), sched.WaitReasonBackendUnhealthy)
+				continue
+			}
 			reason := strings.TrimSpace(h.ErrText)
 			if reason == "" {
 				reason = "health check failed"
@@ -276,15 +282,37 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			continue
 		}
 		if rt.Saturated(h, opts.NeedSession) {
+			if kind == "" {
+				reject(b.Name, fmt.Sprintf("resident saturated: slots %s 已满", slotText(h, opts.NeedSession)), sched.WaitReasonExecutionSlot)
+				continue
+			}
 			reject(b.Name, fmt.Sprintf("saturated %s", slotText(h, opts.NeedSession)), sched.WaitReasonExecutionSlot)
 			continue
 		}
 		if !rt.ResourceFits(h, req) {
+			if kind == "" {
+				reject(b.Name, fmt.Sprintf("resident insufficient memory/load: mem_avail=%dMB load1=%.2f est=%dMB", h.MemAvailMB, h.Load1, opts.EstMB), "")
+				continue
+			}
 			reject(b.Name, "insufficient memory/load for EstMB="+fmt.Sprint(opts.EstMB), "")
 			continue
 		}
+		// resident 排空（offboard 第一步）：停新会话，已有会话不受影响。
+		if kind == "" && mgr != nil && mgr.Colab != nil {
+			if ctl, ok := mgr.Colab.Control[b.Name]; ok && ctl.DrainUntil > now.Unix() {
+				reason := strings.TrimSpace(ctl.Reason)
+				if reason == "" {
+					reason = "manual"
+				}
+				reject(b.Name, "resident drain: "+reason, sched.WaitReasonLeaseDraining)
+				continue
+			}
+		}
 
 		target := Target{Backend: b, Health: h, RemainingS: -1, Reason: "ready"}
+		if kind == "" {
+			target.Reason = fmt.Sprintf("resident ready: relay 健康探活通过，slots %s，load1 %.2f，mem_avail %dMB", slotText(h, opts.NeedSession), h.Load1, h.MemAvailMB)
+		}
 		if kind != "" {
 			adm := leasedAdmission(mgr, kind, b, h, now, opts.NeedSession)
 			target.Lease = adm.Lease
@@ -456,9 +484,37 @@ func leasedRuntimeKind(b client.Backend, h client.Health) string {
 			return sched.LeaseKindKaggle
 		case sched.LeaseKindModelScope:
 			return sched.LeaseKindModelScope
+		case sched.LeaseKindLeased:
+			switch strings.ToLower(strings.TrimSpace(b.Provider)) {
+			case sched.LeaseKindColab, sched.LeaseKindKaggle, sched.LeaseKindModelScope:
+				return strings.ToLower(strings.TrimSpace(b.Provider))
+			}
+			return sched.LeaseKindLeased
 		}
 	}
 	return ""
+}
+
+// residentHealthReason 把 resident 的探活失败归一化成可读文案：只报失败类别
+// 与状态码，绝不裸露 ErrText 里的拨号细节（IP/端口/系统报错）。
+func residentHealthReason(h client.Health) string {
+	switch h.Failure {
+	case client.FailHTTP:
+		if h.StatusCode > 0 {
+			return fmt.Sprintf("resident unhealthy: relay 健康探活未通过 (http %d)", h.StatusCode)
+		}
+		return "resident unhealthy: relay 健康探活未通过"
+	case client.FailTimeout:
+		return "resident unhealthy: relay 健康探活超时"
+	case client.FailRefused:
+		return "resident unhealthy: relay 健康探活被拒（后端未挂载）"
+	case client.FailDecode:
+		return "resident unhealthy: relay 健康探活响应不可读"
+	case client.FailUnreachable:
+		return "resident unhealthy: relay 健康探活不可达"
+	default:
+		return "resident unhealthy: relay 健康探活未通过"
+	}
 }
 
 func leasedAdmission(mgr *sched.Manager, kind string, b client.Backend, h client.Health,
@@ -481,6 +537,7 @@ func leasedAdmission(mgr *sched.Manager, kind string, b client.Backend, h client
 		FreeSessions:   h.FreeSessions,
 		PressureFull10: h.PressureFull10,
 		Kind:           b.Kind,
+		Provider:       b.Provider,
 		RuntimeKind:    h.RuntimeKind,
 		RuntimeID:      h.RuntimeID,
 		LeaseStatus:    h.LeaseStatus,

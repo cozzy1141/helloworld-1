@@ -34,14 +34,43 @@ import (
 
 // Kind 取值。
 //
-// colab / kaggle / modelscope 同属 leased-runtime（有租约 TTL 的临时运行时），
-// 共享租约准入与池化调度语义，差异只在各自的 sched 段与默认端口。
+// 策略 v2（plug-runtime 随接随用）：运行时分 resident（常驻，无租约）与
+// leased（带租约 TTL）两类。leased 的具体池仍用 colab/kaggle/modelscope
+// 三个既有值（与 sched/relay 组 B 共用同一套准入），新增 generic 值
+// "leased" 表示"带租约但池由 provider 指明"。空 kind 是 legacy agent：
+// 视为 resident 且走默认 register 路径（零回归，见 RegisterPath）。
+//
+// colab / kaggle / modelscope / leased 同属 leased-runtime（有租约 TTL 的
+// 临时运行时），共享租约准入与池化调度语义，差异只在各自的 sched 段与默认端口。
 const (
-	KindPlain      = ""           // 常驻执行端（agent 这类）
+	KindPlain      = ""           // 常驻执行端（agent 这类，legacy 无 kind）
+	KindResident   = "resident"   // 常驻型 provider（无租约服务器/厂商 VM）
+	KindLeased     = "leased"     // 通用带租约型（具体池看 provider）
 	KindColab      = "colab"      // 有租约 TTL 的临时运行时（Google Colab）
 	KindKaggle     = "kaggle"     // 有租约 TTL 的临时运行时（Kaggle）
 	KindModelScope = "modelscope" // 有租约 TTL 的临时运行时（魔搭 ModelScope）
 )
+
+// Bootstrap profile 取值（随接随用的 bootstrap 包渲染口径）。
+const (
+	BootstrapVMSystemd      = "vm-systemd"
+	BootstrapKernelBlocking = "kernel-blocking"
+	BootstrapDocker         = "docker"
+)
+
+// Bootstrap 是随接随用的启动包声明：执行端如何被拉起、装什么版本。
+// 全部可选；缺失时按 vm-systemd 渲染默认包（见 onboard.go）。
+type Bootstrap struct {
+	Profile           string `json:"profile,omitempty"`            // vm-systemd | kernel-blocking | docker
+	PiVersion         string `json:"pi_version,omitempty"`         // 期望的 pi 版本（安装清单用）
+	ArtifactsManifest string `json:"artifacts_manifest,omitempty"` // artifacts 清单路径/地址（安装列表用）
+}
+
+// OnboardMeta 是 onboard 时的人工/机器元数据（可选，不参与调度）。
+type OnboardMeta struct {
+	Provisioner string `json:"provisioner,omitempty"` // 谁/什么系统创建了这台执行端
+	InstanceID  string `json:"instance_id,omitempty"` // 厂商侧实例 id
+}
 
 // DefaultPorts 是各类执行端的默认本地端口：控制面这一侧的 relay 后端端口，
 // 以及执行端注册用的 relay 监听端口。两台不同机器上的同一类执行端会冲突，
@@ -70,7 +99,20 @@ const (
 type Policy struct {
 	Version int    `json:"version"`
 	Name    string `json:"name"`           // 执行端名，也是 backends.json 里的 name
-	Kind    string `json:"kind,omitempty"` // 空=常驻；colab/kaggle/modelscope=带租约 TTL
+	Kind    string `json:"kind,omitempty"` // 空/resident=常驻；leased/colab/kaggle/modelscope=带租约 TTL
+	// Provider 是厂商/供应商名（如 prized、kaggle）。非空时 register 路径
+	// 按 provider 推导为 register-<provider>；空走默认 register（legacy）。
+	Provider string `json:"provider,omitempty"`
+	// Bootstrap 是随接随用启动包声明（可选）。
+	Bootstrap Bootstrap `json:"bootstrap,omitempty"`
+	// Onboard 是 onboard 元数据（可选）。Provisioner/InstanceID 是同一组
+	// 元数据的顶层兼容写法：normalize 时与 Onboard 互相同步，两处可任写。
+	Onboard     OnboardMeta `json:"onboard,omitempty"`
+	Provisioner string      `json:"provisioner,omitempty"`
+	InstanceID  string      `json:"instance_id,omitempty"`
+	// Region/Size 是状态 schema 的可选展示字段（厂商侧区域/规格），不参与调度。
+	Region string `json:"region,omitempty"`
+	Size   string `json:"size,omitempty"`
 
 	// Tunnel 是执行端自己要连的注册地址（wss://relay/v1/tunnel/register）。
 	// bridge 只用它做校验与展示：真正拨号的是执行端，不是控制面。
@@ -237,8 +279,29 @@ func RelayArgsFor(group []Policy) ([]string, error) {
 		args = append(args, "-policy-dir", dir,
 			"-policy-relay-port", strconv.Itoa(group[0].Listen.Relay))
 	}
+	// provider 推导出的 register-<provider> 别名路径一并带上；组内全是
+	// legacy（无 provider）时不加该参数，命令行逐字不变。
+	if paths := RegisterPathsFor(group); len(paths) > 0 {
+		args = append(args, "-register-paths", strings.Join(paths, ","))
+	}
 	args = append(args, "-token-file", tokenFile)
 	return args, nil
+}
+
+// RegisterPathsFor 返回一组策略里非默认的 register 路径（去重、升序）。
+func RegisterPathsFor(group []Policy) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range group {
+		rp := p.RegisterPath()
+		if rp == DefaultRegisterPath || seen[rp] {
+			continue
+		}
+		seen[rp] = true
+		out = append(out, rp)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ColabRelayBackend 是热轮转里一个账号的 relay 后端：账号 slug → relay
@@ -274,22 +337,49 @@ func ColabRelayBackendArgs() []string {
 	return args
 }
 
-// IsLeasedRuntime 报告是否是带租约 TTL 的临时运行时（colab/kaggle/modelscope）。
+// IsLeasedRuntime 报告是否是带租约 TTL 的临时运行时
+// （colab/kaggle/modelscope 及 generic leased）。
 // 通用调度用它与 colab 专用判定区分：租约池准入、租约徽章、溢出层排位等
 // 对所有 leased-runtime 一致；代理/热轮转/后端表仍只属于 Colab（见 IsColab）。
 func (p Policy) IsLeasedRuntime() bool {
 	switch p.Kind {
-	case KindColab, KindKaggle, KindModelScope:
+	case KindColab, KindKaggle, KindModelScope, KindLeased:
 		return true
 	}
 	return false
 }
 
+// IsResidentRuntime 报告是否是常驻型（无租约）：kind=resident 或 legacy
+// 空 kind。legacy agent（无 kind）按契约视为 resident。
+func (p Policy) IsResidentRuntime() bool { return !p.IsLeasedRuntime() }
+
+// RuntimeCategory 返回 "resident" | "leased" 两分法类别（展示/契约用）。
+func (p Policy) RuntimeCategory() string {
+	if p.IsLeasedRuntime() {
+		return "leased"
+	}
+	return "resident"
+}
+
 // IsColab 报告是否是 Colab（热轮转、colab_proxy、ColabRelayBackends 专属）。
-func (p Policy) IsColab() bool { return p.Kind == KindColab }
+// generic leased 且 provider=colab 时也算 Colab（显式推导，不改变旧文件）。
+func (p Policy) IsColab() bool {
+	return p.Kind == KindColab || (p.Kind == KindLeased && strings.EqualFold(p.Provider, KindColab))
+}
 
 // SchedSection 返回该 kind 在 sched.json 里的策略段名（colab/kaggle/modelscope）。
+// generic leased 按 provider 指明的池选段，provider 不是具体池时回落 colab 段
+// （与 sched.Policy.LeasedRuntime 的未知回落一致）。
 func (p Policy) SchedSection() string {
+	if p.Kind == KindLeased {
+		switch strings.ToLower(strings.TrimSpace(p.Provider)) {
+		case KindKaggle:
+			return KindKaggle
+		case KindModelScope:
+			return KindModelScope
+		}
+		return KindColab
+	}
 	switch p.Kind {
 	case KindKaggle:
 		return KindKaggle
@@ -298,6 +388,54 @@ func (p Policy) SchedSection() string {
 	default:
 		return KindColab
 	}
+}
+
+// DefaultRegisterPath 是 legacy 的默认注册路径。
+const DefaultRegisterPath = "/v1/tunnel/register"
+
+var providerRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+// SanitizeProvider 把 provider 归一化（小写、去空白）；非法字符替换为 -。
+// 只用于推导路径时兜底清洗，Validate 仍按 providerRe 严格拒绝非法值。
+func SanitizeProvider(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// RegisterPathForProvider 按 provider 推导注册路径：非空 →
+// /v1/tunnel/register-<provider>；空 → 默认 /v1/tunnel/register（legacy）。
+func RegisterPathForProvider(provider string) string {
+	p := SanitizeProvider(provider)
+	if p == "" {
+		return DefaultRegisterPath
+	}
+	return DefaultRegisterPath + "-" + p
+}
+
+// RegisterPath 返回这份策略的注册路径（按 provider 推导）。
+// legacy agent 无 provider → 默认路径，逐字不变。
+func (p Policy) RegisterPath() string { return RegisterPathForProvider(p.Provider) }
+
+// EffectiveProvider 返回 provider；为空时对具体 leased kind 回落 kind 本身
+// （仅展示用，RegisterPath 只认显式 provider 以保 legacy 零回归）。
+func (p Policy) EffectiveProvider() string {
+	if p.Provider != "" {
+		return p.Provider
+	}
+	switch p.Kind {
+	case KindColab, KindKaggle, KindModelScope:
+		return p.Kind
+	}
+	return ""
 }
 
 // defaultBackendPort 按 kind 返回默认本地转发口。
@@ -314,12 +452,12 @@ func defaultBackendPort(kind string) int {
 }
 
 // defaultRelayPort 按 kind 返回默认注册入口：Colab 走组 A（18881），
-// kaggle/modelscope 走组 B（18882），常驻走 18880。
+// kaggle/modelscope/generic leased 走组 B（18882），常驻走 18880。
 func defaultRelayPort(kind string) int {
 	switch kind {
 	case KindColab:
 		return DefaultColabRelayPort
-	case KindKaggle, KindModelScope:
+	case KindKaggle, KindModelScope, KindLeased:
 		return DefaultLeasedRelayPort
 	}
 	return DefaultPlainRelayPort
@@ -391,10 +529,30 @@ func LoadDir(dir string) ([]Policy, error) {
 
 func (p *Policy) normalize() {
 	p.Kind = strings.ToLower(strings.TrimSpace(p.Kind))
+	p.Provider = strings.ToLower(strings.TrimSpace(p.Provider))
+	p.Bootstrap.Profile = strings.ToLower(strings.TrimSpace(p.Bootstrap.Profile))
+	p.Bootstrap.PiVersion = strings.TrimSpace(p.Bootstrap.PiVersion)
+	p.Region = strings.TrimSpace(p.Region)
+	p.Size = strings.TrimSpace(p.Size)
+	p.Bootstrap.ArtifactsManifest = strings.TrimSpace(p.Bootstrap.ArtifactsManifest)
+	// onboard 元数据双写同步：Onboard 与顶层 Provisioner/InstanceID 任写其一。
+	if p.Onboard.Provisioner == "" {
+		p.Onboard.Provisioner = strings.TrimSpace(p.Provisioner)
+	}
+	if p.Onboard.InstanceID == "" {
+		p.Onboard.InstanceID = strings.TrimSpace(p.InstanceID)
+	}
+	p.Provisioner = p.Onboard.Provisioner
+	p.InstanceID = p.Onboard.InstanceID
 	p.TokenFile = expandHome(p.TokenFile)
 	p.LeaseFile = expandHome(p.LeaseFile)
 	if p.Listen.Backend == 0 {
-		p.Listen.Backend = defaultBackendPort(p.Kind)
+		// generic leased 且 provider 指明具体池时，用该池默认口（仅缺省兜底）。
+		if p.Kind == KindLeased {
+			p.Listen.Backend = defaultBackendPort(p.Provider)
+		} else {
+			p.Listen.Backend = defaultBackendPort(p.Kind)
+		}
 	}
 	if p.Listen.Relay == 0 {
 		p.Listen.Relay = defaultRelayPort(p.Kind)
@@ -423,26 +581,44 @@ func (p *Policy) normalize() {
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // Validate 检查策略自身是否自洽。跨策略/跨配置的冲突在 Apply 阶段检查。
-func (p Policy) Validate() error {
+func (p Policy) Validate() error { return p.validate(true) }
+
+// validateShape 只查形状不查 token 内容（onboard dry-run 在 token 生成前用）。
+func (p Policy) validateShape() error { return p.validate(false) }
+
+func (p Policy) validate(checkSecret bool) error {
 	if !nameRe.MatchString(p.Name) {
 		return fmt.Errorf("name %q 非法：只允许小写字母、数字、- 和 _，最长 32", p.Name)
 	}
 	switch p.Kind {
-	case KindPlain, KindColab, KindKaggle, KindModelScope:
+	case KindPlain, KindResident, KindLeased, KindColab, KindKaggle, KindModelScope:
 	default:
-		return fmt.Errorf("kind %q 不支持（空、colab、kaggle 或 modelscope）", p.Kind)
+		return fmt.Errorf("kind %q 不支持（空、resident、leased、colab、kaggle 或 modelscope）", p.Kind)
+	}
+	if p.Provider != "" && !providerRe.MatchString(strings.ToLower(p.Provider)) {
+		return fmt.Errorf("provider %q 非法：只允许小写字母开头、字母/数字/-/_，最长 32", p.Provider)
+	}
+	switch p.Bootstrap.Profile {
+	case "", BootstrapVMSystemd, BootstrapKernelBlocking, BootstrapDocker:
+	default:
+		return fmt.Errorf("bootstrap.profile %q 不支持（vm-systemd、kernel-blocking 或 docker）", p.Bootstrap.Profile)
 	}
 	if p.TokenFile == "" {
 		return fmt.Errorf("token_file 必填：bridge 不接受没有密钥的执行端")
 	}
-	if n := p.SecretLen(); n < 24 {
-		return fmt.Errorf("token_file %s 不可用（读到 %d 字符，至少要 24）：先由执行端侧写入密钥", p.TokenFile, n)
+	if checkSecret {
+		if n := p.SecretLen(); n < 24 {
+			return fmt.Errorf("token_file %s 不可用（读到 %d 字符，至少要 24）：先由执行端侧写入密钥", p.TokenFile, n)
+		}
 	}
 	if p.Tunnel != "" && !strings.HasPrefix(p.Tunnel, "ws://") && !strings.HasPrefix(p.Tunnel, "wss://") {
 		return fmt.Errorf("tunnel 必须是 ws:// 或 wss:// 地址，收到 %q", p.Tunnel)
 	}
 	if p.IsLeasedRuntime() && p.LeaseFile == "" {
 		return fmt.Errorf("kind=%s 必须给 lease_file（否则调度器无法知道租约何时到期）", p.Kind)
+	}
+	if p.IsResidentRuntime() && p.LeaseFile != "" {
+		return fmt.Errorf("kind=%q 是常驻型，禁止 lease_file（健康走 relay 探活，无租约门控）", p.Kind)
 	}
 	if p.ProxyPort != 0 {
 		if !p.IsColab() {

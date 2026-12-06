@@ -75,6 +75,18 @@ type Config struct {
 	// LeaseGrace 为 true 时，colab 组允许缺省 lease 标识的注册（仅告警），供执行端
 	// 升级的过渡窗口使用；lease 标识存在但不符时仍然拒绝。
 	LeaseGrace bool
+	// RegisterPaths 是额外的注册端点路径（按 provider 推导的
+	// /v1/tunnel/register-<provider>）。默认 RegisterPath 始终注册；
+	// 这里列出的路径与默认路径指向同一个 handleRegister。空 = 只有默认路径
+	// （legacy 行为逐字不变）。
+	RegisterPaths []string
+	// Provider 是本组厂商名（组内策略 provider 一致时由 relaygroups 填），
+	// 仅用于生命周期日志 schema 的 provider 字段；为空不影响路由。
+	Provider string
+	// LifecycleLogf 接收一行结构化生命周期日志（单行 JSON，字段见
+	// logLifecycle）。为空时回落到 Logf（带前缀的多组模式请显式设置，
+	// 以便日志行保持纯 JSON 可解析）。旧的 Logf 文本行逐字保留。
+	LifecycleLogf func(line string)
 	// DeathSink 接收异常断开的死亡信号（写共享事件文件 + 死亡标记文件）。
 	// nil 时只在内存里记一份（/v1/agents 的 dead 可见），不落盘。
 	DeathSink DeathSink
@@ -754,13 +766,83 @@ func New(cfg Config) *Server {
 	return s
 }
 
+// lifecycleLog 是日志 schema 的一行（与 executor.LifecycleLog 同形，
+// dash 只按字段名解析）：{ts,level,provider,backend,kind,event,session_id?,msg}。
+// ts 为 Unix 秒 int64，与 executor/sched 同形类型、dash logparse 的 int
+// ts 示例及状态 schema 的 int 秒口径一致。
+// event ∈ register|health|error（relay 只发这三类：注册到/断开/拒绝）。
+type lifecycleLog struct {
+	TS        int64  `json:"ts"`
+	Level     string `json:"level"`
+	Provider  string `json:"provider"`
+	Backend   string `json:"backend"`
+	Kind      string `json:"kind"`
+	Event     string `json:"event"`
+	SessionID string `json:"session_id,omitempty"`
+	Msg       string `json:"msg"`
+}
+
+// logLifecycle 发一行结构化生命周期日志。kind 由 GroupKind 归一：
+// colab/kaggle/modelscope/leased → "leased"，其余 → "resident"。
+func (s *Server) logLifecycle(event, level, backend, msg string) {
+	kind := "resident"
+	switch s.cfg.GroupKind {
+	case "colab", "kaggle", "modelscope", "leased":
+		kind = "leased"
+	}
+	line, err := json.Marshal(lifecycleLog{
+		TS: time.Now().Unix(), Level: level, Provider: s.cfg.Provider,
+		Backend: backend, Kind: kind, Event: event, Msg: msg,
+	})
+	if err != nil {
+		return
+	}
+	if s.cfg.LifecycleLogf != nil {
+		s.cfg.LifecycleLogf(string(line))
+	} else if s.cfg.Logf != nil {
+		s.cfg.Logf("%s", string(line))
+	}
+}
+
 // Handler 返回注册端点与只读状态端点。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(RegisterPath, s.handleRegister)
+	seen := map[string]bool{RegisterPath: true}
+	for _, p := range s.cfg.RegisterPaths {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] || !validRegisterPath(p) {
+			continue
+		}
+		seen[p] = true
+		mux.HandleFunc(p, s.handleRegister)
+	}
 	mux.HandleFunc("/v1/agents", s.handleAgents)
 	mux.HandleFunc("/v1/health", s.handleHealth)
 	return mux
+}
+
+// validRegisterPath 只接受 /v1/tunnel/register[-<provider>] 形态，避免把
+// ServeMux 的通配/重定向语义（{}、尾随斜杠）当成注册端点。
+func validRegisterPath(p string) bool {
+	if !strings.HasPrefix(p, RegisterPath) {
+		return false
+	}
+	rest := p[len(RegisterPath):]
+	if rest == "" {
+		return true
+	}
+	if !strings.HasPrefix(rest, "-") || len(rest) < 2 {
+		return false
+	}
+	for _, r := range rest[1:] {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // registerMsg 是注册握手的首帧。Mux 是 v2 新增字段：旧 relay 会忽略它，
@@ -795,6 +877,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if err != nil || mt != websocket.TextMessage {
 		s.noteReject("", fmt.Sprintf("首帧读取失败: mt=%d err=%v", mt, err))
 		s.cfg.Logf("REGISTER read: mt=%d err=%v", mt, err)
+		s.logLifecycle("error", "error", "", "registration rejected: first frame read failed")
 		ws.Close()
 		return
 	}
@@ -802,6 +885,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal(data, &msg) != nil {
 		s.noteReject("", "首帧不是合法注册 JSON")
 		s.cfg.Logf("REGISTER bad json from %s", ws.RemoteAddr())
+		s.logLifecycle("error", "error", "", "registration rejected: bad register json")
 		ws.Close()
 		return
 	}
@@ -812,6 +896,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if !s.allowedName(msg.Name) {
 		s.noteReject(msg.Name, "不在后端白名单（策略里没有这个执行端）")
 		s.cfg.Logf("REGISTER reject name=%q not in backend list", msg.Name)
+		s.logLifecycle("error", "error", msg.Name, "registration rejected: backend not in allowlist")
 		ws.Close()
 		return
 	}
@@ -819,12 +904,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if err := auth.Verify(s.token(), msg.TS, msg.Nonce, "REGISTER", msg.Name, "", "", msg.Sig, now); err != nil {
 		s.noteReject(msg.Name, "验签失败: "+err.Error())
 		s.cfg.Logf("REGISTER auth name=%s: %v", msg.Name, err)
+		s.logLifecycle("error", "error", msg.Name, "registration rejected: signature verify failed")
 		ws.Close()
 		return
 	}
 	if !s.replay.Accept(msg.Nonce, now) {
 		s.noteReject(msg.Name, "nonce 重放")
 		s.cfg.Logf("REGISTER replay nonce=%s name=%s", msg.Nonce, msg.Name)
+		s.logLifecycle("error", "error", msg.Name, "registration rejected: nonce replay")
 		ws.Close()
 		return
 	}
@@ -834,6 +921,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		if reason := s.verifyLease(msg.Name, msg.Lease); reason != "" {
 			s.noteReject(msg.Name, reason)
 			s.cfg.Logf("REGISTER lease reject name=%s lease=%q: %s", msg.Name, msg.Lease, reason)
+			s.logLifecycle("error", "error", msg.Name, "registration rejected: lease check failed: "+reason)
 			ws.Close()
 			return
 		}
@@ -848,6 +936,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if err := ws.WriteMessage(websocket.TextMessage, []byte(ack)); err != nil {
 		s.noteReject(msg.Name, "注册应答写入失败: "+err.Error())
 		s.cfg.Logf("REGISTER ack write: %v", err)
+		s.logLifecycle("error", "error", msg.Name, "registration rejected: ack write failed")
 		ws.Close()
 		return
 	}
@@ -875,8 +964,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.closeAgent(old, "replaced")
 		s.cfg.Logf("REGISTER-REPLACED name=%s old_remote=%s old_uptime=%s old_streams=%d old_opened=%d",
 			msg.Name, old.remote, time.Since(old.since).Round(time.Second), st.Streams, st.Opened)
+		s.logLifecycle("register", "warn", msg.Name, "previous tunnel replaced by re-registration")
 	}
 	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d", msg.Name, ag.remote, muxVer(v2))
+	s.logLifecycle("register", "info", msg.Name, fmt.Sprintf("tunnel registered from %s mux=v%d", ag.remote, muxVer(v2)))
 	// agent 组（18880）的执行端 2026-11-28 已下线：此时仍有人用共享 token 注册
 	// 成功，极可能是误配或伪造，打告警以便被抓出来核查。token 校验不变。
 	if s.cfg.GroupKind == "agent" {
@@ -908,6 +999,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	kind, reason := classifyDisconnect(ag.mux.Err(), closedBy)
 	s.cfg.Logf("DISCONNECT-CLASS name=%s kind=%s dead=%v reason=%q",
 		msg.Name, kind, kind == DisconnectAbnormal, reason)
+	{
+		level := "info"
+		if kind == DisconnectAbnormal {
+			level = "error"
+		}
+		s.logLifecycle("health", level, msg.Name, fmt.Sprintf("tunnel disconnected: class=%s reason=%s streams=%d opened=%d uptime=%s", kind, reason, st.Streams, st.Opened, time.Since(ag.since).Round(time.Second)))
+	}
 	if kind == DisconnectAbnormal {
 		s.markExecutorDead(msg.Name, reason, ag.since)
 	}

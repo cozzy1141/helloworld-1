@@ -28,6 +28,10 @@ const (
 	LeaseKindColab      = "colab"
 	LeaseKindKaggle     = "kaggle"
 	LeaseKindModelScope = "modelscope"
+	// LeaseKindLeased 是 generic leased（kind=leased，池由 provider 指明）。
+	LeaseKindLeased = "leased"
+	// LeaseKindResident 是常驻型标记（kind=resident 或 legacy 空 kind）。
+	LeaseKindResident = "resident"
 )
 
 // ColabLease 是一条执行端租约的公开元数据。
@@ -414,6 +418,8 @@ func normalizeLeaseKind(kind string) string {
 		return LeaseKindKaggle
 	case LeaseKindModelScope:
 		return LeaseKindModelScope
+	case LeaseKindLeased:
+		return LeaseKindLeased
 	}
 	return ""
 }
@@ -434,15 +440,77 @@ func (l ColabLease) LeaseKind() string { return leaseKindDefault(l.Kind) }
 // 二者任一命中都算；Kind 优先（配置是权威）。
 func (c Candidate) LeaseKind() string {
 	for _, s := range []string{c.Kind, c.RuntimeKind} {
-		if k := normalizeLeaseKind(s); k != "" {
+		if k := normalizeLeaseKind(s); k != "" && k != LeaseKindLeased {
 			return k
+		}
+	}
+	for _, s := range []string{c.Kind, c.RuntimeKind} {
+		if normalizeLeaseKind(s) == LeaseKindLeased {
+			if pk := normalizeLeaseKind(c.Provider); pk != "" && pk != LeaseKindLeased {
+				return pk
+			}
+			return LeaseKindLeased
 		}
 	}
 	return ""
 }
 
-// IsLeasedRuntime 报告候选是否是带租约 TTL 的临时运行时（colab/kaggle/modelscope）。
+// IsLeasedRuntime 报告候选是否是带租约 TTL 的临时运行时（colab/kaggle/modelscope/leased）。
 func (c Candidate) IsLeasedRuntime() bool { return c.LeaseKind() != "" }
+
+// IsResidentRuntime 报告候选是否是常驻型（无租约）：kind=resident 或 legacy
+// 空 kind，且没有 leased runtime_kind 自报。
+func (c Candidate) IsResidentRuntime() bool { return !c.IsLeasedRuntime() }
+
+// ResidentWhy 给 resident 候选一句可读结论（sched why 展示层用）：
+// 只报健康/负载/内存/槽位/排空的归一化结论，不裸露任何原始探活错误。
+// 注意它不替代 candidateAdmission 的逐字原因串（那些是日志契约），
+// 只供 why 命令拼展示行。
+func (m *Manager) ResidentWhy(c Candidate, estMB int64) string {
+	if !c.IsResidentRuntime() {
+		return ""
+	}
+	label := "resident"
+	if p := strings.TrimSpace(c.Provider); p != "" {
+		label = "resident(" + p + ")"
+	}
+	if m != nil && m.Colab != nil {
+		if ctl, ok := m.Colab.Control[c.Name]; ok && ctl.DrainUntil > time.Now().Unix() {
+			return label + " draining（offboard 排空中，不接新会话）"
+		}
+	}
+	if !c.Healthy {
+		return label + " unhealthy：relay 健康探活未通过"
+	}
+	if !c.CanAgent {
+		return label + " agent unsupported：该执行端不具备此 agent"
+	}
+	if !c.CanSession {
+		return label + " session unsupported：该执行端不支持长会话"
+	}
+	pol := DefaultPolicy()
+	if m != nil {
+		pol = m.Policy
+	}
+	if fit, code := remoteFits(c, estMB, pol); !fit {
+		switch code {
+		case "slots":
+			return fmt.Sprintf("%s slots full：会话槽位 %d/%d 已满", label, c.Sessions, c.MaxSessions)
+		case "mem_host", "mem_cgroup":
+			return fmt.Sprintf("%s insufficient memory：可用内存 %dMB（单会话约 %dMB）", label, c.MemAvailMB, estMB)
+		case "load":
+			return fmt.Sprintf("%s load high：load1 %.2f / cpu %d", label, c.Load1, c.CPU)
+		case "psi":
+			return label + " pressure high：PSI full 超上限"
+		default:
+			return label + " resource insufficient：资源水位不足"
+		}
+	}
+	if c.Saturated {
+		return fmt.Sprintf("%s saturated：会话槽位 %d/%d 已满", label, c.Sessions, c.MaxSessions)
+	}
+	return fmt.Sprintf("%s ready：健康探活通过，槽位 %d/%d，load1 %.2f，可用内存 %dMB", label, c.Sessions, c.MaxSessions, c.Load1, c.MemAvailMB)
+}
 
 // IsColab 判断候选是否是 Colab（热轮转/colab_proxy 专属）。
 // kind 来自 backends.json，runtime_kind 来自执行端自报，二者任一命中都算。
@@ -816,9 +884,11 @@ func (m *Manager) ColabDrain(backend string, d time.Duration, reason string) err
 		until = time.Now()
 	}
 	if err := m.Colab.SetDrain(backend, until, reason); err != nil {
+		m.emitLifecycle("error", "error", backend, "drain set failed: "+err.Error())
 		return err
 	}
 	m.Colab.reload()
+	m.emitLifecycle("drain", "info", backend, "drain set: no new sessions (reason="+reason+")")
 	return nil
 }
 
@@ -828,9 +898,11 @@ func (m *Manager) ColabResume(backend string) error {
 		return fmt.Errorf("colab 状态未启用")
 	}
 	if err := m.Colab.ClearDrain(backend); err != nil {
+		m.emitLifecycle("error", "error", backend, "drain clear failed: "+err.Error())
 		return err
 	}
 	m.Colab.reload()
+	m.emitLifecycle("drain", "info", backend, "drain cleared: new sessions allowed")
 	return nil
 }
 

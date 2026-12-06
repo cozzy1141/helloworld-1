@@ -9,6 +9,10 @@ package main
 //	bridge executor check                  比对策略与配置，有漂移则退出码 1
 //	bridge executor relay [-name colab] [-all] [-control FILE] [-status FILE] [-print]
 //	                                       用策略参数起 relay（token 实时读）；-all 单进程托管全部 group
+//	bridge executor onboard -provider <p> -name <n> [-backend-port][-relay-port][-dry-run]
+//	                                       随接随用：生成 resident 策略/token 并渲染注册路由与 bootstrap 包
+//	bridge executor offboard -name <n> [-dry-run]
+//	                                       摘除：排空→等会话迁移→注销后端/relay 组→吊销 token
 //
 // 边界：策略文件由执行端侧（如 colab-lab）写，bridge 只负责把它变成控制面的
 // backends.json / sched.json / relay 参数。执行端不需要知道这些文件的存在。
@@ -29,7 +33,7 @@ import (
 )
 
 func cmdExecutor(args []string) {
-	const usage = "用法: bridge executor ls|show <name>|apply|check|relay [-dir DIR] [-name NAME] [-all] [-control FILE] [-status FILE] [-dry-run] [-no-mode] [-print] [-json]"
+	const usage = "用法: bridge executor ls|show <name>|apply|check|relay|onboard|offboard [-dir DIR] [-name NAME] [-provider P] [-backend-port N] [-relay-port N] [-all] [-control FILE] [-status FILE] [-dry-run] [-no-mode] [-print] [-json]"
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
@@ -52,6 +56,24 @@ func cmdExecutor(args []string) {
 	eventsPath := fs.String("executor-events", execstate.DefaultEventsPath(), "执行端死亡事件流（JSONL，异常断开时追加）")
 	deadPath := fs.String("executor-dead", execstate.DefaultDeadPath(), "执行端死亡标记文件（relay 写，sched 读）")
 	jsonOut := fs.Bool("json", false, "JSON 输出")
+	// onboard/offboard 专用旗标（定义在共用 FlagSet 上，其它子命令忽略）。
+	obProvider := fs.String("provider", "", "onboard: 厂商/供应商名（如 prized）")
+	obBackendPort := fs.Int("backend-port", 0, "onboard: relay 后端端口（0 按厂商默认/顺延分配）")
+	obRelayPort := fs.Int("relay-port", 0, "onboard: relay 监听端口（0 按厂商默认/顺延分配）")
+	obTokenFile := fs.String("token-file", "", "onboard: token 文件路径（默认 ~/.config/bridge/<name>.token）")
+	obRelayHost := fs.String("relay-host", "", "onboard: 执行端 -connect 主机名（默认 code.stickland.top）")
+	obRoots := fs.String("roots", "", "onboard: roots 逗号分隔（默认 /work,/tmp）")
+	obAgents := fs.String("agents", "", "onboard: agents 逗号分隔（默认按厂商）")
+	obMaxConcurrent := fs.Int("max-concurrent", 0, "onboard: 并发/会话上限（默认 2）")
+	obPriority := fs.Int("priority", 0, "onboard: 优先级（默认 100）")
+	obProfile := fs.String("profile", "", "onboard: bootstrap profile（vm-systemd|kernel-blocking|docker，默认 vm-systemd）")
+	obPiVersion := fs.String("pi-version", "", "onboard: bootstrap 的 pi 版本")
+	obArtifacts := fs.String("artifacts-manifest", "", "onboard: bootstrap 的 artifacts 清单")
+	obProvisioner := fs.String("provisioner", "", "onboard: provisioner 元数据")
+	obInstanceID := fs.String("instance-id", "", "onboard: instance_id 元数据")
+	obRegion := fs.String("region", "", "onboard: 区域（状态 schema region）")
+	obSize := fs.String("size", "", "onboard: 规格（状态 schema size）")
+	obTimeout := fs.Duration("timeout", 5*time.Minute, "offboard: 排空等待上限（超时强制摘除）")
 	fs.Parse(args[1:])
 
 	polDir := *dir
@@ -63,6 +85,26 @@ func cmdExecutor(args []string) {
 		SchedPath:    *schedPath,
 		DryRun:       *dryRun,
 		NoMode:       *noMode,
+	}
+
+	// onboard/offboard 在 loadPolicies 之前分流：onboard 造新策略、offboard
+	// 按名读单份，都不该被「目录里至少要有一份策略」的前置检查挡住。
+	switch sub {
+	case "onboard":
+		o := executor.OnboardOptions{
+			Provider: *obProvider, Name: *name,
+			BackendPort: *obBackendPort, RelayPort: *obRelayPort,
+			TokenFile: *obTokenFile, RelayHost: *obRelayHost,
+			Roots: splitComma(*obRoots), Agents: splitComma(*obAgents),
+			MaxConcurrent: *obMaxConcurrent, Priority: *obPriority,
+			Bootstrap:   executor.Bootstrap{Profile: *obProfile, PiVersion: *obPiVersion, ArtifactsManifest: *obArtifacts},
+			Provisioner: *obProvisioner, InstanceID: *obInstanceID, Region: *obRegion, Size: *obSize,
+		}
+		runExecutorOnboard(polDir, opts, o, *jsonOut)
+		return
+	case "offboard":
+		runExecutorOffboard(polDir, opts, *name, *controlPath, *obTimeout, *jsonOut)
+		return
 	}
 
 	pols, err := loadPolicies(polDir, *name)
@@ -245,6 +287,9 @@ func kindLabel(p executor.Policy) string {
 	if p.IsLeasedRuntime() {
 		return p.Kind
 	}
+	if p.Provider != "" {
+		return "常驻/" + p.Provider
+	}
 	return "常驻"
 }
 
@@ -253,6 +298,15 @@ func printExecutorShow(p executor.Policy, opts executor.Options) {
 	changes, checkErr := executor.Check([]executor.Policy{p}, opts)
 	fmt.Printf("策略    %s/%s.json\n", executor.DefaultDir(), p.Name)
 	fmt.Printf("类型    %s\n", kindLabel(p))
+	if p.Provider != "" {
+		fmt.Printf("厂商    %s（register 路径按此推导）\n", p.Provider)
+	}
+	if rp := p.RegisterPath(); rp != executor.DefaultRegisterPath {
+		fmt.Printf("注册    %s\n", rp)
+	}
+	if p.Bootstrap.Profile != "" {
+		fmt.Printf("启动包  profile=%s pi_version=%s artifacts=%s\n", p.Bootstrap.Profile, p.Bootstrap.PiVersion, p.Bootstrap.ArtifactsManifest)
+	}
 	fmt.Printf("后端    %s（backends.json 里的 url）\n", p.EffectiveBackendURL())
 	if p.ProxyURL() != "" {
 		fmt.Printf("代理    %s（colab_proxy :19000，直连回退 %s）\n", p.ProxyURL(), p.BackendURL())

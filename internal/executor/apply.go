@@ -317,8 +317,16 @@ func desiredBackend(p Policy, existing map[string]any) map[string]any {
 	e["agents"] = agents
 	if p.IsLeasedRuntime() {
 		e["kind"] = p.Kind
+	} else if p.Kind == KindResident {
+		// 显式 resident 才写 kind；legacy 空 kind 继续不写（apply 字节级零回归）。
+		e["kind"] = KindResident
 	} else {
 		delete(e, "kind")
+	}
+	if p.Provider != "" {
+		e["provider"] = p.Provider
+	} else {
+		delete(e, "provider")
 	}
 	delete(e, "local")
 	return e
@@ -508,7 +516,21 @@ func writeJSONAtomic(path string, v any) error {
 }
 
 func policyHash(p Policy) string {
-	sum := sha256.Sum256(mustMarshal(p))
+	// 空 bootstrap/onboard 是 struct omitempty 的假象：legacy 策略没有这两个
+	// 字段，hash 里剔掉才能保持升级前后 hash 不变（apply 零回归）。
+	raw := mustMarshal(p)
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) == nil {
+		for _, k := range []string{"bootstrap", "onboard"} {
+			if string(m[k]) == "{}" {
+				delete(m, k)
+			}
+		}
+		if cleaned, err := json.Marshal(m); err == nil {
+			raw = cleaned
+		}
+	}
+	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:8])
 }
 
