@@ -41,3 +41,15 @@ Gate0 结论: PASS
   - `TestPinMemPreferMissAndMemReject`：prefer 代次失效降级+MEM 拒绝，码 `resource_pressure_mem`，`pinNote` 含失效/降级。
   - `TestPinMemStrictReservedMBBoundary`：仅预留顶限——reserved 1500→投影 6700 放行且 `MemReservedMB=1500`；reserved 1700→6900 拒绝（日志两行 `mem_admit` 对应）。
 块2 结论: PASS
+
+## 块3 D5：defaultConfigPath 三档 + BRIDGE_CONFIG 最高优（单元 + 二进制 e2e）
+- 单元：`go test -count=1 -run 'TestDefaultConfigPath|TestSchedWhyRunsUnderFakeHome' -v ./cmd/bridge` → 3 项 PASS，`ok ... 0.142s`，rc=0。
+  - `TestDefaultConfigPathFollowsFakeHome`：$HOME 下有配置 → 默认路径即 fakehome 配置，`loadRouterConfig("")` 同路径。
+  - `TestDefaultConfigPathEnvWinsOverFakeHome`：`BRIDGE_CONFIG` 压过 $HOME 解析。
+  - `TestSchedWhyRunsUnderFakeHome`：fakehome 不带 `-config` 跑完 why（key/agent/would be/wait_reason/local 全在）且不写租约文件。
+- 二进制 e2e（本 lane 自编 `/tmp/memstep6-evidence/bridge-verify`，`go build ./cmd/bridge`，源码=candidate；状态 env 全指 temp 目录）：
+  - 档A $HOME 命中：`HOME=<fakeA>`（配置在 fakeA）→ rc=0，`would be: local / local`、`wait_reason: ok`，`LEASE_WRITTEN=no`。
+  - 档B 生产回退：`HOME=/root`（`/root/.config/bridge/backends.json` 不存在）、配置临时放 `/home/collin/.config/bridge/backends.json` → rc=0，同上输出；测后已删该临时配置并回读 `/home/collin/.config` 不存在（未污染 `/work/bridge`）。
+  - 档C 缺配置报错：`HOME=<emptyC>`、collin/root 两处均无配置 → rc=1，报错路径=`$HOME/.config/bridge/backends.json`（`加载配置 /tmp/memstep6-evidence/emptyC/.config/bridge/backends.json 失败: ... no such file or directory`），不再是 `/root` 固定路径。
+  - 档D `BRIDGE_CONFIG` 最高优（二进制）：`HOME=<emptyC>` 且 `BRIDGE_CONFIG=<fakeA 配置>` → rc=0，`would be: local / local`，不写租约。
+块3 结论: PASS
