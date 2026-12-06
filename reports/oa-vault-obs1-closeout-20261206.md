@@ -65,3 +65,29 @@ reports-only（+证据 PNG），变基预期零冲突；唯一需复核项是 ma
 bundle 内 P1 标记（`__piSubUsageSinkAttached`/`legacy-sub-`/`__piSubRuntime`）计数皆 0——
 即 `main@cbf8b43` 的 P1 代码**尚未部署上线**（02:14Z 才合入）。seg2 真测以测时线上
 实际 bundle 为准并记录其名/sha；cbf 部署切换后的 bundle 复核口径见 seg3 任务书。
+
+## seg1b 收口清单：证据链归档索引 + 残留项登记
+
+归档索引（报告本体均在各自分支，本 prep 不复制其正文，合入序见 seg3）：
+
+| # | 证据 | 定位（分支@头 / 文件 / 关键值） | 判定 |
+|---|---|---|---|
+| E1 | 3697 vault 生产复测 | `verify/oa-vault-prod-rerun2-20261206@919c0af29fdfe7aac662fc947123ce26aa09227e` / `reports/oa-vault-prod-rerun2-20261206.md`，marker `OA-VAULT-PROD-RERUN-PASS`；基线 `main@c0b5e22`；K1–K9 9/9 旁证、写路径 index 双条目、真发送脱离 `UNKNOWN_KEY` 改网关 401 | PASS（引报告） |
+| E2 | 3709 vault+OBS1 生产复测 | `verify/oa-vault-obs1-prod-rerun2-20261206@7b3651e09f38d93b0b8c8e477d4f401392b32642` / `reports/oa-vault-obs1-prod-rerun2-20261206.md`，marker `OA-VAULT-OBS1-PROD-PASS`；五面 PASS（vault 锁定/错口令/fail-closed/`VAULT_LOCKED`、哨兵写路径、Stop/Retry、console/network 零 ERR、PLAN DOM 全 false）；截图入 Drive `gdrive:oa-vault-obs1-prod-rerun2-20261206/`（18 PNG+sha256，写前 about rc=0 回读对位） | PASS（引报告） |
+| E3 | 3683 部署切换 | 3697 seg0 载：`main@c0b5e22`（K9 确定性 flake 直推）→ Actions run `47588485870` success → 生产入口切 `wave3-app-wVuegqX5.js`、Version `8f455325`；本后端无 GH 读口（API 未授权 404）未直读 Actions，以 E1/E2 与 seg1a/seg2 的生产实测（同名同 sha）为据 | PASS（引用+实测对位） |
+| E4 | bundle 身份（全链同一锚） | `wave3-app-wVuegqX5.js`，1,050,816 B，sha256 `98bddeaf6101bf58ff8ff86bf92344f141f11621e14ee134ea29c4ac13a14c17`（3697/3709 逐值同、3683 预注册、keyfix 候选构建；标记 `VAULT_KEY_WRITE_FAILED`=3、`金库未解锁或不可写`=1、`OA_PROVIDER_API_KEY`=2、`OA_VAULT_VERIFIER`=1、`credential resolution failed`=1、`UNKNOWN_KEY`=5）；本 lane 02:19Z curl 复测同值（seg1a） | PASS |
+| E5 | 代码合入链（main 上） | vault-keyfix：`fix/oa-vault-providerkey-20261206@a596253`→ 合并 `94be2cf`（onto `17d62c0`），文件 `src/providers/settings.ts`、`src/app/wave3-app.tsx`、K1–K9 测试2、报告 `oa-vault-keyfix{,-merge}-20261206.md`；OBS-1 Stop/Retry：合并 `f2545f8`（`merge/oa-stopretry-mergeprep-20261206@7932ef8` onto `4d254ec`），报告 `oa-obs1-stopretry{,-merge}-20261206.md`；vault 初装合并 `b71ccd3`（`OA-VAULT-MERGE`） | 已在 main（祖先实测） |
+| E6 | 本 prep 证据 | 本报告各段 + seg2 截图清单（文件/字节/sha256，见 seg2）；截图本体随本分支证据目录归档（见 seg2 登记） | seg2 落 |
+
+残留项逐项登记（不冒称、不计熔断）：
+
+| # | 残留 | 口径 |
+|---|---|---|
+| R1 | **哨兵 401 预期面（与写路径分栏）** | 3709：network 唯一 4xx 为 5×`POST /api/proxy 401`（初发+Retry×4，request id 对位），console/errors 0 B、无 ERR 条目。判定分栏：写路径（填 key→IDB index 含 `OA_PROVIDER_API_KEY`、`localHasSentinelKey=false`）PASS；生成回合以网关 401 `Invalid token (new_api_error)` 且 `UNKNOWN_KEY=false` 判「解析取到哨兵 key 且请求已发出」PASS（预期拒绝面）；字面「400–599 为空」不成立，终稿须分栏书写、不得冒充零 4xx |
+| R2 | **真实密钥生成成功未测** | 禁写/禁用生产密钥纪律下哨兵必 401；3697/3709 均如实登记未测。须另行真实凭据 lane 按分工验真生成，本收口不冒称 |
+| R3 | **Stop 空转窗时序注记** | 源码（现 main）：`generation-stop` 在 streaming 阶段即渲染（`wave3-app.tsx:1460`），但 `stopCurrentRef.current=requestStop` 在回合执行到凭据解析之后才赋值（`:876`，前有 apiKey 解析/空 key 的 error 返回）；哨兵回合快速 401 时按钮在窗而点击落空转窗（3709 前两测未停、改同回合页内反复点击后达 `stopped`）。判：哨兵面 Stop 可达 PASS（附注记）；真实模型长生成「部分文本中途停」未测，登记待 R2 的真实凭据 lane 一并验 |
+| R4 | idle 15 分钟口径 | 代码常量 `DEFAULT_VAULT_IDLE_TIMEOUT_MS=15*60*1000`（`src/execution/vault-session.ts:46`，现 main 未变）；真机 idle 倒计时/Snapshot 面由 3683 链 G6（旧刀）覆盖，本 lane seg2 不重复全跑，仅在真测中记录 UI「空闲 15 分钟自动锁定」文案面 |
+| R5 | 部署/报告尾巴 | (a) keyfix-merge 报告「部署复验追加段」在 main 上未出现（状态行仍「待 Actions 部署复验」），3683 证据以 E3 引用保管；(b) P1R relay 报告止于 seg2f，`cbf8b43` 部署状态待其 lane seg-final 或部署刀收口——本 lane 02:19Z 实测未上线，seg3 任务书把「cbf 构建部署后 bundle 对位 + vault/OBS1 快验」列为部署后复测第 1 项；(c) `merge/oa-p1-merge-20261206@bceb063` 为 seg0-only 非祖先检查点，已被 relay 链取代，收口合入时**勿合该分支** |
+| R6 | verify 报告未入 main | E1/E2 两份报告不在 main 树（seg1a 实测三路径皆无）；seg3 任务书记载其单文件合入序（merge-tree 已证 rc=0），本 prep 不提前复制以免与未来直合产生双加冲突 |
+
+状态：seg1 完成（对账 9fafcce 段 + 本段），待 seg2 真测后推送。
