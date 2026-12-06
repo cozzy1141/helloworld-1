@@ -44,3 +44,27 @@
 | 回滚路径 | 未推 main：本地弃工作分支即可，对 main 零影响；已推 main：`git revert -m 1 <merge-commit>` 保历史（本刀不预演回滚推送，触发须后续裁决） |
 
 （seg0 骨架检查点；seg1 合入演练与合入树核对、seg2 双侧对账、seg3 推送/Actions/回读见下段续写。）
+
+## seg1 · 合入演练 + 合入树核对 + 已删入口面（实测）
+
+### 1.1 漂移复核（合入前最后一读）
+
+- `ls-remote` 合入前复读：`main=cc15983664ff16bc881718d12402bb057d8e3e81`、`mergeprep=8138d8c3…`、`feat=0215c670…`、`verify=803915a5…` 均与 Gate0 同值，无漂移（漂移条款未触发）。
+
+### 1.2 合入演练（本地，`--no-ff`，零冲突，未推 main）
+
+| 项 | 实测 |
+|---|---|
+| 演练命令 | 工作分支 `merge/oa-gapq2-20261206`（基于 `cc15983` + seg0 骨架 `47e5aa9`，已推工作分支回读一致）上 `git merge --no-ff origin/mergeprep/oa-gapq2-20261206 -m "Merge branch 'mergeprep/oa-gapq2-20261206' into main (OA-GAPQ2-MERGE, GAP Q2 terminal dispatch + WC/QuickJS lazy factories)"` |
+| 结果 | rc=0，merge commit `2ce71ce670ce9f5b5788601b523c0c84600b88a5`（父1=`47e5aa9…` seg0 骨架、父2=`8138d8c…` mergeprep 终稿），策略 `ort`，冲突 0、手工改码 0、无 `-X ours/theirs`、无 squash |
+| 合入树 | `2201947992ba055c8cf7949fa20da42f8254a338`；对 merge-tree 预测树 `ac2dae5b…` 的 diff **仅** `reports/oa-gapq2-merge-20261206.md` 一文件（seg0 骨架 46 行）— 无第三文件，合入树核对 PASS |
+| 合入文件面 | `cc15983..2ce71ce` 共 16 文件 +968/−19 = mergeprep 面 15 文件（+922/−19，含 Q2 代码/测试/报告与 mergeprep 报告/证据）+ 本合入报告骨架；`worker/` diff = **0 行**（无新增服务端执行面） |
+| 符号并存（合入树） | wave3：Q2 侧 `routeTerminalCommand`×2、`EBACKEND`×1 与 main/Q1 侧 `getGenerationTools`×6、`recordSubagentUsage`×5、`attachSubagentUsageRecorder`×2、`__piSub`×5 同在册（与 3838 seg1 计数一致）；`main.tsx`：`__piWebContainerFactory`×2、`__piQuickJsFactory`×2 在册；Q1 面 `create_task` 在 `src/agent/generationTools.ts`/`taskTools.ts` 在册（bundle grep 于 seg2 构建复核） |
+
+### 1.3 已删入口面（`invitations/library/experts/skills/connectors` 必须仍不存在）
+
+- 导航/路由/JSX 入口面逐名核（合入树 `src/app/wave3-app.tsx`、`src/app/main.tsx`）：五词作为入口项、路由 `data-testid` 或 `className` 使用 **0 命中**；侧边栏 JSX 仅品牌/新建任务/最近会话/会话树/ vault 解锁/用户行，无对应入口按钮；中文标签 邀请/专家/连接器/技能 在 wave3/main 源码 0 命中。
+- 如实分栏（非入口同名子串，main 与合入树同在、本刀零新增）：`wave3-app.tsx` `<style>` 内残留 CSS 类定义 `.wb-library-table`（1890–1892）、`.wb-expert-*`（1896–1899）、`.wb-invite`（1901–1902）仅定义、无任何 JSX `className` 引用；`src/skills/` 目录为 agent 技能文件面（非 UI 入口），`src/index.js` 的 `one-agent-skills` UA 字符串为既有供应链标识。二者对 `cc15983` diff 均为 0 行，Q2 合入面未复活任何已删入口。
+- 判定：**PASS**（入口面不存在、合入零复活；上列残名如实登记，不冒称子串清零）。
+
+（seg1 完成；seg2 双侧全量对账见下段。seg1/seg2 检查点提交只落工作分支，合入后收尾报告将按 §3 口径在 Actions 成功后以基于合入后 main 的新提交入 main，入 main 前不推本检查点链至 main。）
