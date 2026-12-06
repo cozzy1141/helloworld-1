@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import secrets
 import time
@@ -52,8 +53,8 @@ def _canonical_query(raw: str) -> str:
 def sign_v2(token: str, ts: str, nonce: str, method: str, path: str, query: str, body_hash: str) -> str:
     mac = hmac.new(token.encode("utf-8"), digestmod=hashlib.sha256)
     for field in ("2", ts, nonce, method, path, _canonical_query(query), body_hash):
-        mac.write(field.encode("utf-8"))
-        mac.write(b"\n")
+        mac.update(field.encode("utf-8"))
+        mac.update(b"\n")
     return mac.hexdigest()
 
 
@@ -80,7 +81,7 @@ def bridge_health(base_url: str, timeout_s: float = HEALTH_TIMEOUT_S) -> dict[st
             if resp.status != 200:
                 return None
             raw = resp.read(262144)
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
         return None
     try:
         doc = json.loads(raw)
@@ -175,6 +176,6 @@ def bridge_exec(
         except Exception:  # noqa: BLE001
             pass
         raise RuntimeError(f"serve exec HTTP {exc.code}: {msg.strip()}") from exc
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         raise RuntimeError(f"serve exec unreachable: {type(exc).__name__}") from exc
     return "".join(out_parts), "".join(err_parts), rc
