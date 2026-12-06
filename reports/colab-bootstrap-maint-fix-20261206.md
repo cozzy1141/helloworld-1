@@ -42,3 +42,33 @@
 `queue` 逐字保持现状。另注意：serve 的 `/v1/kill` 端点有"拒绝杀服务自身"
 边界（Go bridge server 实现），故 kill-serve 不能用该端点，必须经隧道 exec
 由子进程杀 serve pid（或等价手段），见 Seg2。
+
+## Seg2 修复设计（`bridge` 优先、`interrupt` 注入点、`queue` 不变）
+
+门控总则：`_effective_maint_policy()` —— `bootstrap_blocking=False` 时恒
+`queue`（legacy 逐字不变，与策略配置无关）；阻塞开才按
+`blocking_maintenance_policy`（默认仍 `queue`，admin env
+`BRIDGE_BLOCKING_MAINTENANCE_POLICY` 只能选值，非法回退 queue）。
+
+**bridge（隧道 serve 面）**：bridge serve 是脱离 kernel 的独立进程且已
+WSS 注册 relay；relay 按后端本地端口转发 HTTP 到 serve。新增
+`harness/serve_client.py`（纯标准库）：`GET /v1/health` 免签只读；
+`POST /v1/exec` HMAC v2 签名与 Go `internal/auth` 逐字一致（token 即
+bootstrap 注入 serve 的 relay token/`BRIDGE_TOKEN`，签名测试以独立
+拼串与本地假 serve 双向核对）。LeaseManager 新注入面
+`serve_health`/`serve_exec`/`serve_url_for`（admin_app main 在
+RotationController 建好后以其实时 `proxy_upstreams()` 绑定端口映射；
+未接线时显式警告并降级 queue，绝不静默假装）。
+
+| 维护面 | bridge 策略行为 |
+| --- | --- |
+| 探活 `_probe_once` | 先 `/v1/health`：ok 且 name/runtime_id（=lease_id）身份对上即 alive；不可达则 runtime_alive 改只读 assignments 查活（不发 kernel cell）；身份不符记 mismatch。健康面未接线才降级 kernel 探活 |
+| restart `_restart_serve` | serve 真死时 wait cell 30s 轮询自退、kernel 自空：首 cell 同 `_bootstrap` 两阶段只启 serve（不含等待段）、超时恢复封顶 `min(bootstrap_timeout_s,300)`；探活确认走 health 面；第二阶段 wait 拆独立线程 `_blocking_wait_worker`（13h 语义保留），monitor 立即返回 |
+| kill `_stop_worker`/`_kill_remote` | 先隧道 exec 杀 serve（pidfile+pgrep 的 shell 版，括号技巧避自匹配；回帧丢失属预期，以 rc+marker 或 kill 后 health 不可达为成功）；失败降级原 kernel kill cell |
+| sync/gitcred/npm | 传输开始时定一次：bridge 全程隧道（分片经 exec stdin，避 128KB argv 超限；init/extract/gitcred/npm 经 `python3 -c` 同段代码）；中途失败整单失败由 deferred 重试，不半路换道 |
+| rotation/TTL | 不改调度逻辑：stop 的 kill 与 monitor 的 restart 已脱离队列，`_rotate_worker` predecessor 随之可达；`_recover` 不在 bridge 面内（其 create_session 语义仓内未证，Seg1 #7） |
+
+**interrupt**：`_maint_execute_code` 在发 cell 前调注入的
+`kernel_interrupt(...)`；默认实现只认外部库同名 `interrupt_kernel`
+（本仓无可核签名，不宣称生产可用），缺失/失败按 kernel 节流警告并降级
+queue。**queue**：完全保留 AB 时语义（含 restart 13h 不封顶，存量测试锁定）。
