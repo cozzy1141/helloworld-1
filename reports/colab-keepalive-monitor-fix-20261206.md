@@ -14,10 +14,26 @@
 - `git ls-remote https://github.com/stickland1101/colab-lab.git HEAD refs/heads/main …` rc=0。
 - 独占克隆：`/work/colab-lab-ka-fix`（新建目录，非共享旧树）。
 
-## Seg1 3701 证据回读与冻结机制定位（待填）
+## Seg1 3701 证据回读与冻结机制定位
 
-- 回读报告：`exp/colab-bootstrap-ab-20261206:reports/colab-bootstrap-ab-20261206.md`（及 `exp/colab-keepalive-ab-20261206:reports/colab-keepalive-ab-20261206.md` 对照）
-- monitor / `_restart_serve` 源码逐项举证：队列、锁、超时缺失（file:line）。
+回读源：`origin/exp/colab-bootstrap-ab-20261206:reports/colab-bootstrap-ab-20261206.md`（95 行，终判 KA-AB-FAIL）；对照 `origin/exp/colab-keepalive-ab-20261206:reports/colab-keepalive-ab-20261206.md`（3701 前置 BLOCKED 报告，非生存样本）。以下源码行号均指基线 main `5f5372e` 的 `harness/executor_lease.py`。
+
+3701 实测（报告 Seg2–Seg4）：blocking `9db8ae204cf3` 第 1/2 次探活于 ACTIVE 后 +119s/+239s 均 `Timed out waiting for kernel execution`，`01:30:50` degraded 后冻结，60min 内成功探活 0 次（`last_alive=None`）、存活 3629.9s 系窗终删失；legacy `4179a039b95b` 每 ~60s 探活成功至窗终、3627.1s。窗终维护：blocking env 探针 120.8s 超时、residue-kill 118.9s queued 超时，靠 unassign 整机释放；legacy 两者 0.7s/1.2s rc=0。
+
+冻结机制逐项举证（不猜）：
+
+| # | 环节 | 源码/实测证据 | 后果 |
+| --- | --- | --- | --- |
+| 1 | 同 kernel FIFO 队列 | `_bootstrap` 阻塞两阶段：首 cell 启动 serve 后，同一 `kernel_id` 发独立 wait cell（`executor_lease.py:1696` `include_blocking_wait=not blocking`，`:1771-1775` 以 `max(bootstrap_timeout_s, bootstrap_blocking_timeout_s=13h)` 发 `build_blocking_wait_script`）；wait cell 占 kernel 等 serve pid 死亡 | 其后所有同 kernel `execute_code`（探活/env/kill）排在 wait cell 之后 → 3701 自 +119s 起全部 queued 超时 |
+| 2 | 探活 queued 被误判为「runtime 活、serve 死」 | `_probe_once`（`:2343`）非 0 rc 分支（`:2378` 附近）无条件 `return False, f"probe rc=...", True`（`:2379`），不区分错误文本；3701 错误原文即 queued 超时 | `_probe_active`（`:2510`）`degraded and failures==degraded_at and runtime_alive` 成立 → 触发同 kernel `_restart_serve`，而不是走新 kernel 恢复 |
+| 3 | `_restart_serve` 阻塞时超时被拉到 13h | `executor_lease.py:2381-2418`：`bootstrap_blocking` 时 `timeout=max(bootstrap_timeout_s, bootstrap_blocking_timeout_s)`（默认 46800s），且 `build_bootstrap(...)` 默认 `include_blocking_wait=True`（`:2394-2399`，定义 `:672`）——重启 cell 本身还带等待段 | 重启 cell 排在 wait cell 之后、又给了 13h 客户端超时 → monitor 线程在同步 `execute_code` 里冻结（实测 3390s 至窗终） |
+| 4 | monitor 单线程同步调用、无旁路 | `_monitor_loop`（`:2210`）单线程顺序遍历租约同步调用 `_probe_active`（`:2240`）；`_probe_active` 同步调用 `_restart_serve`（`:2514`）；`execute_code` 无 cancel API（仓内先例 `harness/remote_runner.py:60-63` 明示阻塞调用不能真正中断远端 kernel） | 一次冻结卡死整轮监控：后续探活/TTL/maybe_rotate/workspace sync 全部停摆；`_probing` 集合（`:2462`）只防重入、不能解冻；失败计数冻结在 2，永远到不了 `probe_fail_limit=4` 的 `_recover` |
+| 5 | 无取消检查 | `_restart_serve` 全程不查 `self._stop`、不查 per-lease `_cancel` 事件（`stop()` 于 `:1857` 置位该事件，但重启路径从不读）；`_probe_active` 的 `finally` 只在返回后清 `_probing`（`:2531`） | 用户 stop/TTL 都不能让在途重启提前返回（当时） |
+| 6 | 状态不可观测 | `_restart_serve` 不写任何租约字段、不打日志（异常静默 `return False`，`:2430-2431`）；冻结期间 store 只有 `probe_failures=2/degraded=true`（3701 CP2–CP6 逐点如此） | 观测面与「正常 degraded 等下一周期」不可区分，这正是 3701 报告「store 仍报 active/degraded 掩盖维护死亡」 |
+| 7 | 降级/恢复路径被关死 | 唯一绕过旧 kernel 的路径是 `_recover`（`:2060`，`create_session` 新 kernel 后探活，`:2094-2100`），但其入口条件 `failures>=fail_limit`（`:2525-2528`）在冻结后不可达 | 「维护 cell 不被饿死」在当时设计下不成立：探活、restart、env、kill 全走同一 queued kernel；`blocking_maintenance_policy="queue"`（`:270`）仅校验取值（`:215`），无任何分支实现 |
+| 8 | 锁 | `_probe_active` 只在短临界区持 `_lock` 取 live 快照并登记 `_probing`（`:2455-2463`），探活/重启本身不在 `_lock` 内 | 排除「锁被长期持有冻住他方」：冻结是单 monitor 线程同步阻塞，不是锁；修复重点是给该同步调用加有界等待+取消+状态，而不是动锁 |
+
+结论：冻结 = (1) 同 kernel FIFO + (2) queued 错误误判 runtime_alive + (3) 13h 超时 + (4) 单线程同步监控 + (5)(6) 无取消/无状态 的叠加。任一环单独修都不足以保证「有界返回 + 状态推进」；Seg2 按此逐项修。注意 `_bootstrap` 阶段二 wait cell 在 bootstrap 工作线程（非 monitor 线程）且本就是阻塞保活实验的设计件，本 lane 不动它——修的是 monitor 侧对该队列的处置。
 
 ## Seg2 修复（待填）
 
