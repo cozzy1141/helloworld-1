@@ -6,7 +6,8 @@
 
 控制面原来靠 5 条 cron（每分钟）+ 5 个 keepalive 脚本保活，`offload-keepalive.sh`
 一个脚本里管 4 件事：mcp-relay :18990、SSH -R 隧道、transcript-sync daemon、
-exec-path-mirror。relay 和 dash 已经在 Docker 里（`run-control-docker.sh`），
+exec-path-mirror。写死的 SSH -R 隧道与 path-mirror 已退役，改由配置驱动的
+executor-link 承担。relay 和 dash 已经在 Docker 里（`run-control-docker.sh`），
 其余 6 个还是宿主进程 + pidfile。
 
 ## Compose 里有什么
@@ -21,10 +22,9 @@ exec-path-mirror。relay 和 dash 已经在 Docker 里（`run-control-docker.sh`
 | dash-tasks | `bridge dash`（带 tasks） | 8767 | 凭据只传 `-auth-file`（0600 文件），口令不进 argv/ps |
 | mcp-relay | Python `codeg-mcp-relay` | 18990 | 必须 `pid: host` + 挂宿主 `/tmp` + 挂 `/usr/local/bin/codeg-mcp` |
 | mcp-bridge | `bridge mcp-bridge` | 18995 | 依赖 mcp-relay healthy |
-| tunnel | `autossh -R 18991/18996` | — | 断了 autossh 自己退出，Docker 再拉起 |
 | transcript-sync | Python `claude-transcript-sync` | — | 挂 `~/.claude` + state + `.ssh` |
 | ui-proxy | `bridge ui-proxy` | 18771 | 入口先等 codeg 3080 就绪 |
-| path-mirror | 每 60s 跑 `exec-path-mirror.sh` | — | 唯一还留着的轮询，幂等 |
+| executor-link | `bridge executor-link run` | — | 配置驱动 tunnel/path-mirror；无目标空转健康，单目标隔离；见 `deploy/executor-link.example.yaml` |
 | a2a-server | `a2a-server`（A2A v1.0） | 18993 | 强制 bearer 文件 + 镜像内 ACP adapter；见下节 |
 
 共同点：`network_mode: host`（沿用原端口，外部零改动）、`restart: unless-stopped`、

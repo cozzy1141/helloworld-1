@@ -1,9 +1,8 @@
 #!/bin/bash
-# 保持 Claude offload 的 MCP stdio 隧道常驻：
-#   控制面 codeg-mcp-relay (:18990) + 控制面 -> 执行端 SSH -R (:18991)
-#   控制面 bridge mcp-bridge (:18995, WS) + SSH -R (:18996)，供执行端
-#   acp-remote 的 codeg-mcp wrapper 经本机隧道直连控制面，绕过公网 relay
-#   （公网 wss://colab.uglycat.cc 拒绝来自执行端出口 IP 的握手，403）。
+# 保持 Claude offload 的本地常驻件：
+#   控制面 codeg-mcp-relay (:18990) + 控制面 bridge mcp-bridge (:18995, WS)。
+# 写死的 SSH -R 反向隧道（:18991/:18996 到旧执行端）与 path-mirror 调用已退役，
+# 改由配置驱动的 executor-link（bridge executor-link run）承担，不再在这里复活写死主机。
 # 由 cron（cron.service，独立于 codeg.service）每分钟拉起，codeg 重启不会带走。
 set -u
 STATE=/home/collin/.local/state/bridge
@@ -46,14 +45,6 @@ tcp_open() { # host port
   timeout 3 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null
 }
 
-# 执行端反向端口：从远端 root 侧连 127.0.0.1:18991，验证 -R 转发真的落地。
-remote_tcp_open() { # host port
-  timeout 8 ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${SSH_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}" -o BatchMode=yes \
-    -o ConnectTimeout=5 -o ControlMaster=auto \
-    -o ControlPath=/tmp/offload-keepalive-%r@%h:%p -o ControlPersist=120 \
-    "root@$1" "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$2'" 2>/dev/null
-}
-
 kill_pidfile() { # pidfile  description
   local pf=$1 what=$2 p
   [ -s "$pf" ] || return 0
@@ -72,35 +63,11 @@ if ! pid_alive "$STATE/mcp-relay.pid" 'codeg-mcp-relay' || ! tcp_open 127.0.0.1 
   log "started relay pid=$!"
 fi
 
-if ! pid_alive "$STATE/mcp-tunnel.pid" '18991' || ! remote_tcp_open 8.219.203.228 18991 || ! remote_tcp_open 8.219.203.228 18996; then
-  # SSH -N 进程活着但反向端口不转发（半开/假死）也要重建，否则永远卡在"进程在"。
-  kill_pidfile "$STATE/mcp-tunnel.pid" tunnel
-  nohup ssh -N -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${SSH_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}" -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-    -R 127.0.0.1:18991:127.0.0.1:18990 \
-    -R 127.0.0.1:18996:127.0.0.1:18995 root@8.219.203.228 \
-    >> "$STATE/mcp-tunnel.log" 2>&1 < /dev/null 9>&- &
-  echo $! > "$STATE/mcp-tunnel.pid"
-  log "started tunnel pid=$!"
-fi
-
 if ! pid_alive "$STATE/claude-transcript-sync.pid" 'claude-transcript-sync'; then
   nohup /home/collin/.local/bin/claude-transcript-sync \
     >> "$STATE/claude-transcript-sync.stdout" 2>&1 < /dev/null 9>&- &
   echo $! > "$STATE/claude-transcript-sync.pid"
   log "started transcript sync pid=$!"
-fi
-
-# 执行端绝对路径镜像：把控制面拼写（/home/collin）bind 到执行端工作区，
-# 让 CLI 原生 Bash/Read/Write/Edit 也能直接用控制面绝对路径。脚本幂等；
-# serve 重启后 namespace 会重建，这里每分钟自动补上。
-if [ -f /home/collin/bridge/deploy/exec-path-mirror.sh ]; then
-  ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${SSH_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}" -o BatchMode=yes -o ConnectTimeout=8 \
-    -o ControlMaster=auto -o ControlPath=/tmp/offload-keepalive-%r@%h:%p \
-    -o ControlPersist=120 \
-    root@8.219.203.228 'bash -s' \
-    < /home/collin/bridge/deploy/exec-path-mirror.sh \
-    >> "$STATE/exec-path-mirror.log" 2>&1 || true
 fi
 
 exec 9>&-
