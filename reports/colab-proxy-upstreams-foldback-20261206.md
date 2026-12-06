@@ -202,4 +202,14 @@ keepalive 其余用例与 `test_colab_proxy.py` 全过。另跑 harness 相关
 （tip-independent：追加记录的文档提交只会使分支尖因此前进，上述判据不变），
 终稿消息亦报告同一回读值。
 
+### 推送后回读实测（追加于实现提交 `f143901` 推送后）
+
+- `git ls-remote https://github.com/stickland1101/colab-lab.git
+  refs/heads/fix/colab-proxy-upstreams-20261206 refs/heads/main` rc=0：
+  分支头 = `f1439015b5b6e09ed6765f28fd18bde848472a22`，
+  `main` = `5f5372eb287f4116f7eb0561044ca5aa2b9c23a3`（未被本 lane 改动）。
+- 本地祖先核验：`origin/main` 为分支头祖先（rc=0）、骨架 `cfa40c0` 为祖先（rc=0）。
+- 本追加段提交后分支尖只因本文件文档提交前进，判据不变；最终尖以收尾
+  `ls-remote` 回读为准（终稿消息报告）。
+
 COLAB-PROXY-FOLDBACK-DONE
