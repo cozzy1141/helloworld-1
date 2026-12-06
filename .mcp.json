@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "api-testing": {
+      "command": "npx",
+      "args": ["-y", "@cocaxcode/api-testing-mcp"]
+    }
+  }
+}

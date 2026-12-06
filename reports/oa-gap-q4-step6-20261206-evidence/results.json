@@ -1,0 +1,67 @@
+{
+  "note": "Transcribed verbatim values from pre-migration tool outputs (executor 47c331fcc1c7, agent-browser --session oa-gap-q4). Original screenshots (11 PNGs), mock-requests.jsonl and network dumps were stored only on that executor's lease disk and were lost in session migration; this file preserves their machine-read values. MCP results were regenerated identically (7/7) on the successor lease; see tests/api-collection/oa-gap-q4-step6/mcp-results.json.",
+  "directional_candidate": {
+    "runner": "tests/run_oa_gap_q4_20261206.sh",
+    "tests": 10, "pass": 10, "fail": 0, "skipped": 0, "rc": 0,
+    "duration_ms": 83696.557293,
+    "note": "Includes Q4 live jsdom test (26.7s) + SR stopretry (24.6s); React act() warnings on stderr only."
+  },
+  "typecheck_candidate": { "command": "npm run typecheck:app", "rc": 0, "errorTSLines": 0 },
+  "bundle_markers": {
+    "candidate_preview": "public/assets/wave3-app-Dvyankk2.js (build:wave3 rc=0, 1m52s)",
+    "counts_candidate": { "此前对话的压缩摘要": 1, "getSteeringMessages": 5, "getFollowUpMessages": 3, "prepareNextTurn": 14, "overflow-recovery": 2, "before-user-prompt": 1, "上下文已压缩": 2, "masked tool result": 1, "未排队": 0 },
+    "counts_baseline_bundle": { "此前对话的压缩摘要": 1, "getSteeringMessages": 4, "overflow-recovery": 0, "上下文已压缩": 0, "未排队": 1 },
+    "online": { "bundle": "wave3-app-Dijh9RIt.js", "counts": { "上下文已压缩": 0, "overflow-recovery": 0, "未排队": 1, "getSteeringMessages": 4 }, "meaning": "online is pre-Q4 baseline (feat not merged/deployed; deploy banned in this lane)" }
+  },
+  "browser_preview": {
+    "mount": { "url": "http://127.0.0.1:8791/", "scripts": ["/assets/pi-logger-c5fd8d090d.js", "/assets/wave3-app-Dvyankk2.js"], "planAbsent_textContent": ["邀请", "专家中心", "技能", "连接器", "资料库", "全局搜索旧"] },
+    "steering": {
+      "runningUI": { "state": "streaming", "buttonsWhileRunning": ["Steer"], "radios": ["Steer now", "Follow-up after finish"], "composerAbort": true, "generationStop": true },
+      "queued": { "queue": "steerOA_Q4_STEER_FACT_42EditCancel1 steering · 0 follow-upClear queue", "kind": "steering", "bodyHasWeiPaiDui": false },
+      "delivered": { "state": "done", "queueText": null, "assistant": "SLOW_PART_1 SLOW_DONE STEERED_OK_42", "mockSeq": "seq1 slow -> seq2 steerFact=true (same run)" }
+    },
+    "followup": {
+      "queued": { "queue": "follow-upOA_Q4_FOLLOW_FACT_77EditCancel0 steering · 1 follow-upClear queue", "kind": "follow-up" },
+      "delivered": { "state": "done", "queueText": null, "bodyIncludes": "FOLLOWUP_OK_77", "mockSeq": "seq3 slow -> seq4 followFact=true" }
+    },
+    "stop": { "state": "stopped", "status": "已停止生成（部分文本已保存到会话）", "stream": "SLOW_PART_1 ", "bodyHasSlowPart": true },
+    "compaction_entry": {
+      "setup": "model openrouter/openai/gpt-3.5-turbo-0613 (catalog window 4095) selected via UI; session seeded via IDB mirror one-agent-session-history with 8 early entries EARLYLOG1..8 (~6k tokens each) before existing tail; vault unlocked via UI",
+      "terminalLine": "上下文已压缩（compaction bc06a957-0cbe-4872-9783-b8db63d3383f）：48151 → 24155 tokens",
+      "turnLevelLine": "compaction（summary，before-user-prompt）：24155 → 24155 tokens",
+      "idbReadback": { "compactionCount": 1, "idPrefix": "bc06a957", "tokensBefore_entry": 48112, "hasFirstKept": true, "summaryLen": 80 },
+      "mockRequests": "seq1 summarySys=true early1=true bodyLen=97605 -> seq2 summarySys=true summaryPrefix=true bodyLen=2110 -> seq3 main factPrompt=true summaryPrefix=true early1=false early8=true bodyLen=97805; answer ANSWER_FROM_SUMMARY on resend",
+      "note": "First send's main request was classified slow by the mock (history contained OA_Q4_SLOW) and completed SLOW_DONE; mock classification reordered (factPrompt before slow) and resend produced ANSWER_FROM_SUMMARY. Mock-side artifact, not candidate behavior."
+    },
+    "overflow_once": {
+      "terminalLine": "compaction（summary，overflow-recovery）：24276 → 24276 tokens",
+      "mockSeq": "seq3 pre-turn summary -> seq4 main#1 overflowOnce -> seq5 recovery summary -> seq6 main#2 overflowOnce (success SSE OVERFLOW_RECOVERED_OK)",
+      "shellOutcome": { "state": "error", "status": "400: maximum context length exceeded (first attempt)", "recoveredTextLocation": "only in [data-testid=generation-stream] PRE element; transcript assistant entries are the two error lines", "codeCause": "src/app/wave3-app.tsx handleEvent sets providerError on first message_end error and appends failure transcript; after runGenerationTurn returns, `if (providerError) throw` fires even though retry succeeded (providerError never cleared on subsequent successful message_end)" },
+      "verdict": "FAIL at shell face; turn-level exactly-one-retry PASS"
+    },
+    "overflow_twice": {
+      "mockSeq": "seq7 pre-turn summary -> seq8 main#1 -> seq9 recovery summary -> seq10 main#2 -> terminated (no seq11 main)",
+      "state": "error", "retryBtn": true,
+      "recoveryLines": ["compaction（summary，overflow-recovery）：24276 → 24276 tokens", "compaction（summary，overflow-recovery）：24282 → 24282 tokens"]
+    },
+    "retry": { "evidence": "retry main request body sha256-prefix identical to original main#1 (b227ba65f800) = identical prior snapshot resent", "outcome": "error again (twice marker always 400) as expected" },
+    "console": { "messages": [] },
+    "network": "94 preview requests; all candidate/static/api-proxy 200; only non-200 = POST /api/logs/ingest 404 from local mock server (endpoint absent in mock; present on real Worker, verified 400-validation in MCP/manual probe). No candidate-caused network errors."
+  },
+  "browser_online": {
+    "url": "https://agent.stickland.top/",
+    "mounted": true,
+    "scripts": ["/assets/pi-logger-c5fd8d090d.js", "/assets/wave3-app-Dijh9RIt.js"],
+    "planAbsent_textContent_all_false": true,
+    "consoleMessages": [],
+    "networkNon200ForOnlineDomain": "none observed"
+  },
+  "mcp_backend": {
+    "target": "candidate Worker via wrangler dev --local 127.0.0.1:8793",
+    "package": "@cocaxcode/api-testing-mcp@0.14.3 (lease install)",
+    "results": "7/7 PASS (A1-A7), run twice (pre-migration + regenerated), identical",
+    "collection": "tests/api-collection/oa-gap-q4-step6/ (6 requests, {{BASE_URL}} placeholders)",
+    "db": "NOT VERIFIED (local emulation: Worker logs D1_ERROR no such table: logs; no DB assertions made)"
+  },
+  "worker_negative_diff": "git diff c0b5e22..d6abab6 -- worker src/index.js wrangler.toml = 0 lines"
+}
