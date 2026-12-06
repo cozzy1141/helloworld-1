@@ -22,3 +22,22 @@ Gate0 结论: PASS
 - 块3 D5：`defaultConfigPath` 三档 + `BRIDGE_CONFIG` 最高优、二进制 fakehome e2e 复跑
 - 块4 双侧对账：候选 vs 基线 main 同步重跑全量 51 包，失败集逐名对称差=0 才 PASS（flake 须双侧隔离+重复定性）
 - 块5 D4 面：`/dl/bridge/4cfc0f3b…` 回读 200+X-Bridge-Sha256、新租约 mem_* 上报抽查（health 只读）、`stage_bridge_bin.sh --check` dry-run（不真回滚、不重启）
+
+## 块1 D1 定向复跑（hostname fb4f7d79cbca）
+工具链：`/tmp/gosdk/bin/go`（go1.27.4 linux/amd64，`GOTOOLCHAIN=local CGO_ENABLED=0`）；对象 = candidate `2adf6cc…` 工作树。
+- 直调透出 MEM 码：`go test -count=1 -run 'TestPoolDecidePinMem|TestColabAdmissionReservedPinMem' -v ./internal/sched` → 3 项 PASS，`ok ... 0.026s`，rc=0。
+  - `TestPoolDecidePinMemUnfilteredMemNotMaskedByPin`：未预过滤 [colab-a 非pin, colab-d pin 且 6000+900=6900>6800] → `rejectCode=resource_pressure_mem`（断言内），`mem_admit admitted=false used=6000 reserved=0 est=900 projected=6900 limit=6800`。
+  - `TestColabAdmissionReservedPinMemUnfilteredCodeIsMem`：准入入口同场景码=`resource_pressure_mem`、不记账（断言内）。
+- 整池过滤保留 pin 码：`TestPoolDecidePinMemAllFilteredKeepsPinCode` PASS——整池未命中=`pin_mismatch`、整池代次不符=`pin_generation_mismatch`（断言内），未回归成“pin 码永不出现”。
+- 生产预过滤路径不变：candidate vs 同步基线 `f0f697a` 的 diff 仅 `cmd/bridge/{exec,shim}.go`、`internal/sched/colab_pool.go`、2 测试文件与实施报告，`internal/preflight` 零改动；`preflight.go:560` 仍先 `FilterLeasesForPinStrict` 缩租约再进决策。复跑 `go test -count=1 -run 'Mem|Pin|Strict|PoolDecide' ./internal/sched/ ./internal/preflight/` → 双 `ok`（0.218s/0.657s），rc=0。
+块1 结论: PASS
+
+## 块2 D3 PIN+MEM 6 用例常驻复跑
+- `go test -count=1 -run 'TestPinMem' -v ./internal/sched` → 6 项 PASS，`ok ... 0.025s`，rc=0。逐项（断言均在用例内）：
+  - `TestPinMemStrictHitAndMemAdmit`：strict 命中+放行（5000+200=5200≤6800），只准入 colab-d，`MemProjectedMB=5200/MemEstMB=200`，预留记账 `InflightReservedMB[colab-d]==200`。
+  - `TestPinMemStrictHitAndMemReject`：strict 命中+拒绝（6000+900=6900>6800），码 `resource_pressure_mem`，不记账（预留==0）。
+  - `TestPinMemStrictGenerationMismatchWithMemPressure`：代次不符+MEM 压力，码 `pin_generation_mismatch`。
+  - `TestPinMemPreferHitAndMemAdmit`：prefer 命中+放行，两台保留、pin 目标 `PinAffinity=5.0` 排第一、两台投影均 5200（日志双 `mem_admit admitted=true`）。
+  - `TestPinMemPreferMissAndMemReject`：prefer 代次失效降级+MEM 拒绝，码 `resource_pressure_mem`，`pinNote` 含失效/降级。
+  - `TestPinMemStrictReservedMBBoundary`：仅预留顶限——reserved 1500→投影 6700 放行且 `MemReservedMB=1500`；reserved 1700→6900 拒绝（日志两行 `mem_admit` 对应）。
+块2 结论: PASS
