@@ -11,7 +11,16 @@
 
 ## S1 祖先与差异审计
 
-（待填）
+- merge-base(main, cand) = d1508f9ccda3bf7cbddbb1de77a3d056f79c0b97（= main 头，无分叉，可 fast-forward 语义合入）
+- 候选领先 main 提交：7508e6e, 647801f, 76b5ba0, b6fe7d9, 926c91d, f34b6bb, d89e515(merge main), b7aca3b
+- name-only 差异（main...cand）共 13 文件：
+  - 守卫代码：internal/sessionclient/turnretry.go
+  - 测试：internal/sessionclient/stopreason_guard_test.go(新增), turnretry_test.go, settlegrace_test.go, tests/test_piacp_retry_settled.py, tests/piacp_acp_client.py, tests/fixtures/piacp-retry/{empty_180,error_cancel_180,terminal_error_180}.json
+  - bundle dist：deploy/docker/pi-acp-mcp-patched-dist.js
+  - 三 pin：internal/artifact/agents.json（仅 2 行：sha256→1477fc85…、required false→true）
+  - 报告：reports/acp-stopreason-valid-20261206.md, reports/stopreason-seg1-inventory-20261206.md
+- 无 deploy 启用门/compose/probe/spec 语义改动（deploy 下仅 dist 文件）；无密钥/token/nonce 明文（扫描命中仅 stopReason 字面量 max_tokens）。
+- 结论：差异范围符合预期，S1 PASS。
 
 ## S2 合入与三 pin 核对
 
