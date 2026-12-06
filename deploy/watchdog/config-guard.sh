@@ -64,7 +64,8 @@ fi
 # --- 校验 2：nginx 443 隧道入口必须存在 ---
 # 检查 443 监听块与隧道注册 location（两个标记缺一不可）
 if [ ! -f "$NGINX_CONF" ] || ! "$GREP_BIN" -q 'listen 443 ssl' "$NGINX_CONF" \
-   || ! "$GREP_BIN" -q '/v1/tunnel/register' "$NGINX_CONF"; then
+   || ! "$GREP_BIN" -q '/v1/tunnel/register' "$NGINX_CONF" \
+   || ! "$GREP_BIN" -q '/v1/tunnel/register-prized' "$NGINX_CONF"; then
   log "DRIFT: ${NGINX_CONF} missing 443 tunnel entry"
   drift=1
   if [ "$DRY_RUN" != "1" ] && [ -f "$CANON_DIR/code.stickland.top" ]; then
