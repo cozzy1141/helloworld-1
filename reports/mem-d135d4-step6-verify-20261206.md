@@ -63,5 +63,5 @@ Gate0 结论: PASS
 | 候选 | verify `8729eb4…`（代码=`2adf6cc…`） | 0 | 47 | 无 | 无 |
 | 基线 main | `7b4adb2…` | 0 | 47 | 无 | 无 |
 - 失败集逐名对称差：包级 cand=∅、main=∅，对称差=∅；用例级 `--- FAIL` cand=∅、main=∅，对称差=∅。两轮正式跑均在宿主高负载下完成（loadavg ~17–19），无 flake 触发，故本块无需隔离/重复定性，不以 flake 口径冒充通过。
-- 触碰包在全量中：候选 `internal/sched 7.620s ok`、`cmd/bridge` ok、`internal/preflight 12.879s…`（首轮稀疏跑值；正式跑以日志为准，双侧全 ok）。
+- 触碰包在正式全量中双侧均为 ok：候选 `cmd/bridge 30.789s`、`internal/sched 7.620s`、`internal/preflight 11.674s`；基线 `cmd/bridge 29.085s`、`internal/sched 5.442s`、`internal/preflight 12.406s`。
 块4 结论: PASS（正式双侧全量 rc 均为 0，失败集对称差=0）
