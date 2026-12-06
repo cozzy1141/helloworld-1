@@ -97,3 +97,72 @@
 - 逐名对账（TAP `ok/not ok/# SKIP` 程序提取，无重名）：main 652 名（ok 651/fail 0/skip 1）、cand 662 名（ok 660/fail 1/skip 1）。**原始失败集对称差 = {`OBS-1: a successful retry clears the failure banner within ≤1.8s`} 一名**；**skip 集对称差 = ∅**（同名同 1：`A4 R-c … [BLOCKED-CODEKNIFE]`）；**`only_main` = ∅、`only_cand` = Q2 新增十例**（R1 路由表×3、R2 services 三后端分派、R3 缺席零假执行、R3 单后端回退、R5 字符串 chunk、R6 CSP 面、R4 入口源码钉×2）— 与 3838/3742 登记逐名一致，差值纯由 Q2 面构成。
 - OBS-1 时序 flake 定性（按 seg0 预登记口径先隔离、后判定）：cand 全量中 OBS-1 红为 `banner clear delay 1955ms must be <= 1800ms`（`duration_ms=2092`，同段邻近用例被负载放大至 52s 量级），main 全量中同名 PASS（630ms）。双侧以已编译产物隔离复跑 `oa_obs12_retry_banner.test.js`：**cand 2/2 PASS rc=0、main 2/2 PASS rc=0**（`OA_REPO_ROOT` 各自指向本侧 OUT）。故 OBS-1 记高负载时序 flake 放行、**有效失败集对称差 = ∅、有效 skip 对称差 = ∅**；其原始红与隔离证据如实登记于上，不冒称原始全量 rc=0。合入后复验 lane 若 OBS-1 再单点红，仍须先隔离复跑定性。
 - seg2 判定：**PASS**（typecheck 双 rc=0 + 定向 10/10 + 双全量有效失败/skip 对称差 ∅ + 双构建与 3838 哈希逐字节同）。准予进入 seg3；推送前最后一读 `main` 仍须为 `cc15983…`，漂移即停。
+
+## seg3 · 推送 main + Actions 回读 + 报告入 main（终段）
+
+### 3.1 推送（一次 FF 普通 push，禁 force-push、禁 squash）
+
+| 项 | 实测 |
+|---|---|
+| 推送前最后一读 | `main=cc15983664ff16bc881718d12402bb057d8e3e81` 与 Gate0/seg1/seg2 同值，无漂移（漂移条款未触发） |
+| dry-run | `git push --dry-run origin 2ce71ce…:refs/heads/main` → `cc15983..2ce71ce` rc=0（先验 FF） |
+| 推送命令 | `git push origin 2ce71ce670ce9f5b5788601b523c0c84600b88a5:refs/heads/main`，rc=0，`cc15983..2ce71ce` fast-forward |
+| 合入 commit | `2ce71ce670ce9f5b5788601b523c0c84600b88a5`（父1 seg0 `47e5aa9…`、父2 mergeprep `8138d8c…`），树 `2201947992ba055c8cf7949fa20da42f8254a338`；对 merge-tree 预测树 `ac2dae5b…` 仅本报告骨架一文件（seg1 已核） |
+
+### 3.2 ls-remote 回读（推送后实测，rc=0）
+
+| ref | 回读值 |
+|---|---|
+| `HEAD` | `2ce71ce670ce9f5b5788601b523c0c84600b88a5` |
+| `refs/heads/main`（合入后） | `2ce71ce670ce9f5b5788601b523c0c84600b88a5` |
+| `refs/heads/mergeprep/oa-gapq2-20261206` | `8138d8c3aef4297ea84bd92b1b2f04f81bbfb92a`（未改写） |
+| `refs/heads/feat/oa-gap-q2-20261206` | `0215c670a1c9bb5d61a7fc6de4d60d6e61252389`（未改写） |
+| `refs/heads/verify/oa-gapq2-20261206` | `803915a5ef9a9315e923df2cf648bed3daae9944`（未改写） |
+| `refs/heads/merge/oa-gapq2-20261206`（工作分支） | 本终段入 main 前为 `1d7308b…`（seg2 终段），终段同步后以其自身 tip 为准（本文不写自指 hash） |
+
+- 入 main 文件面 `cc15983..2ce71ce`：16 文件 +968/−19（Q2 代码/测试/报告与 mergeprep 报告/证据 15 文件 + 本合入报告 seg0 骨架版），`worker/` diff 0 行，无计划外文件。
+
+### 3.3 Actions 回读（run1，合入 commit 触发）
+
+- `gh run view 47626832585`：status=`completed`、conclusion=`success`，headSha=`2ce71ce670ce9f5b5788601b523c0c84600b88a5`，createdAt=`2026-12-06T08:14:26Z`、updatedAt=`2026-12-06T08:21:45Z`；jobs：`ci=success`（08:14:29Z–08:20:57Z）、`deploy-production=success`（08:21:00Z–08:21:44Z）。URL：https://github.com/stickland1101/one-agent/actions/runs/47626832585
+
+### 3.4 部署分栏（如实，不冒称）
+
+| 面 | 状态 |
+|---|---|
+| 手工部署 | **未执行**（本刀禁部署；未跑 `wrangler deploy`、未手工触发部署、未打包 Docker 镜像；本地 `build:wave3` 仅验收、产物已清理不入仓） |
+| Actions 自动 job | run1 `47626832585` **success**（`ci` + `deploy-production` 双 job success；系仓既有 workflow 在 main push 后的自动运行，非本刀手工触发）——仅登记为 Actions 终态回读 |
+| 合入后真机面 | **归合入后复验 lane，本刀未做**：线上入口切换/响应头/agent-browser 真回合（含 WebContainer/QuickJS 真执行）须以合入后 main 独立复验；本刀只做合入与构建面核对，不以 Actions success 替代真机结论 |
+
+### 3.5 约束符合性
+
+- 本仓唯一 main 写者：本刀对 `main` 的写仅两次普通 FF push——合入 `2ce71ce` 一次（§3.1）+ 本报告终段基于合入后 main 的收尾提交一次（§3.6 登记口面）；无 force-push、无 squash；Q3/Q4/Q5/Q6/DV-1 分支本刀零触碰、零合入，写者序 Q2→DV-1→Q5→Q6 中本刀为当前 Q2 写者。
+- 纯前端：合入面仅 `src/**`+`tests/**`+`reports/**`+`package.json`/`package-lock.json`/`public/index.html` 既有面，未触 `worker/**` 新增执行面（diff 0 行）；WebContainer+Pyodide+QuickJS 浏览器内执行，无服务端沙箱。已删入口 `invitations/library/experts/skills/connectors` 在合入树导航/路由面仍不存在、合入零复活（seg1 逐名核，CSS 残名如实分栏）。
+- 凭据：只报元信息（mode=600/size=397/sha256 前缀 `c543bdee`），值全程未输出、未入仓。
+
+### 3.6 报告入 main（落位登记）
+
+- 按本刀 prompt 口径（区别于 Q1 刀终段仅落工作分支）：本报告 seg1/seg2/seg3 终段以基于合入后 `main@2ce71ce` 的普通 FF 提交入 `main` 并 `ls-remote` 回读终值；同终稿同步工作分支保分段链完整。报告入 main 的提交不写自指 hash（终值以推送后回读与工作分支附记为准）；该次入 main 推送按仓策略另行触发 Actions，其终态于工作分支附记回读，不回写 main 报告正文（避免自指链）。
+- 实际后端与主机名：`PI_PROVIDER=gptload` / `PI_MODEL=stealth/tinsel-alpha`；旧落点主机 `bfc9cc765b0e`（seg0–seg2 旧段）、网关迁移后续跑落点主机 `f5c2db855c17`（seg2 全量重跑–seg3）。
+
+### 3.7 回滚点（合入后）
+
+| 点 | 值 |
+|---|---|
+| 合入前 main | `cc15983664ff16bc881718d12402bb057d8e3e81`（树 `ae049fa9d4b98bc086225438abe2c1cfede22bb2`） |
+| 合入 merge commit（现 main，报告入 main 前） | `2ce71ce670ce9f5b5788601b523c0c84600b88a5`（树 `2201947992ba055c8cf7949fa20da42f8254a338`） |
+| 回滚 | `git revert -m 1 2ce71ce…` 保历史（本刀未触发；触发须后续裁决单执行，本 lane 不预演回滚推送） |
+
+### 3.8 结论
+
+| 项 | 判定 | 依据 |
+|---|---|---|
+| Gate0/漂移 | PASS | `main` 全程 `cc15983`（Gate0→推送前每读同值），续跑落后仍无漂移 |
+| 合入演练/合入树 | PASS | `--no-ff` rc=0 零冲突；合入树 `22019479` 对预测 `ac2dae5b` 仅本报告一文件；`worker/` diff 0 |
+| 双侧门禁 | PASS | typecheck 双 rc=0；定向 10/10；双全量 main 652/651/0/1 vs cand 原始 662/660/1/1、有效 662/661/0/1（失败/skip 有效对称差 ∅、`only_cand`=Q2 十例、OBS-1 高负载时序 flake 双侧隔离 2/2 PASS）；双构建与 3838 哈希逐字节同（旧落点段） |
+| 推送 main + 回读 | DONE | 一次 FF push `cc15983..2ce71ce` rc=0，ls-remote 回读 `main=2ce71ce…`，三源头未改写 |
+| Actions（合入触发） | DONE | run1 `47626832585` completed/success（ci+deploy-production 双 success） |
+| 手工部署/真机面 | 未执行（分栏） | 手工部署=未做；真机面归合入后复验 lane（§3.4） |
+| 报告入 main | 执行中（本终段） | 以基于 `2ce71ce` 的 FF 提交入 main 并回读（§3.6） |
+
+OA-GAPQ2-MERGE-DONE
