@@ -83,3 +83,17 @@
 
 - 中断点：seg0 `47e5aa9`、seg1 合入演练 `2ce71ce`（树 `22019479…`）+ 检查点 `828d300`、seg2 检查点 `f43815e`（双侧 typecheck rc=0、定向 10/10、双侧构建复现 3838 入口哈希）均已推远端工作分支并回读；双侧全量已在旧落点后台启动（main 侧运行中）时遭网关错误（会话迁移、旧租约传输中断），旧落点文件系统与全量日志不可达——全量结论**未**由旧落点取得，不冒称旧日志。
 - 接续落点：新租约主机 `f5c2db855c17`（旧主机 `bfc9cc765b0e`）；以磁盘/远端现状为准重新取树（`--filter=tree:0 --sparse` 独占克隆 `/work/oa-gapq2-merge-20261206`，checkout 工作分支远端头 `f43815e…`），回读 `merge-tree(cc15983,8138d8c)=ac2dae5b… rc=0`、`2ce71ce` 父链/树与本报告 seg1 登记一致、`main` 仍 `cc159836…` 无漂移后才续跑；**未重做** seg0/seg1 或 seg2 已实测的 typecheck/定向/构建（其结果已入 `f43815e` 报告），仅在本落点重跑中断的双侧全量并逐名复算对称差。
+
+### seg2 终段 · 双全量逐名对账（实测，合入前最后一个硬门）
+
+| 项 | main `cc15983`（detached worktree，共用候选 `node_modules` 软链） | cand（合入树，工作分支 `36c32b1`，代码面 = merge commit `2ce71ce`） |
+|---|---|---|
+| `typecheck:app`（旧落点 `f43815e` 段） | rc=0 | rc=0 |
+| 定向 Q2 10 例（旧落点 `f43815e` 段） | —（新增面） | 10/10 PASS rc=0 |
+| 构建 `build:wave3`（旧落点 `f43815e` 段） | rc=0 入口 `wave3-app-C2Qllj32.js` | rc=0 入口 `wave3-app-BsEuSD5D.js`（与 3838 逐字节同） |
+| 全量 `run_oa_wave3_full_suite.sh`（本落点重跑） | **652/651/0/1，rc=0**（2026-12-06T07:33:04Z 起，main 止 07:42:42Z） | **662/660/1/1，rc=1（原始）**（cand 止 08:11:13Z）；隔离复跑后有效 **662/661/0/1**，见下 |
+
+- 全量方法：同跑器（blob `89f1d5e7…` 双侧一致）、同 Node v22.23.4、同一把锁 `npm ci --ignore-scripts` rc=0 后 main 侧共用候选 `node_modules` 软链、双侧隔离 OUT `/tmp/oa-gapq2-merge-full-{main,cand}` 顺序实跑（main 先、cand 后，背景进程分段轮询）。原始日志落执行端 `/tmp/oa-gapq2-merge-full-{main,cand}.log`（不入仓），sha256 前缀 main `3003515fd1f32d20`（155463 B）、cand `038dca2ece336338`（158999 B）；开跑时 load ≈3、cand 执行段本机 load 升至 ≈20–24（多 lane 并行），时序 flake 风险在案。
+- 逐名对账（TAP `ok/not ok/# SKIP` 程序提取，无重名）：main 652 名（ok 651/fail 0/skip 1）、cand 662 名（ok 660/fail 1/skip 1）。**原始失败集对称差 = {`OBS-1: a successful retry clears the failure banner within ≤1.8s`} 一名**；**skip 集对称差 = ∅**（同名同 1：`A4 R-c … [BLOCKED-CODEKNIFE]`）；**`only_main` = ∅、`only_cand` = Q2 新增十例**（R1 路由表×3、R2 services 三后端分派、R3 缺席零假执行、R3 单后端回退、R5 字符串 chunk、R6 CSP 面、R4 入口源码钉×2）— 与 3838/3742 登记逐名一致，差值纯由 Q2 面构成。
+- OBS-1 时序 flake 定性（按 seg0 预登记口径先隔离、后判定）：cand 全量中 OBS-1 红为 `banner clear delay 1955ms must be <= 1800ms`（`duration_ms=2092`，同段邻近用例被负载放大至 52s 量级），main 全量中同名 PASS（630ms）。双侧以已编译产物隔离复跑 `oa_obs12_retry_banner.test.js`：**cand 2/2 PASS rc=0、main 2/2 PASS rc=0**（`OA_REPO_ROOT` 各自指向本侧 OUT）。故 OBS-1 记高负载时序 flake 放行、**有效失败集对称差 = ∅、有效 skip 对称差 = ∅**；其原始红与隔离证据如实登记于上，不冒称原始全量 rc=0。合入后复验 lane 若 OBS-1 再单点红，仍须先隔离复跑定性。
+- seg2 判定：**PASS**（typecheck 双 rc=0 + 定向 10/10 + 双全量有效失败/skip 对称差 ∅ + 双构建与 3838 哈希逐字节同）。准予进入 seg3；推送前最后一读 `main` 仍须为 `cc15983…`，漂移即停。
