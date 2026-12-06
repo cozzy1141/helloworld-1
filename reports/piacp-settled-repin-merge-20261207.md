@@ -104,4 +104,16 @@
 - 推后回读 `refs/heads/main` = `1119d3b1216426b156b198d235cf47a6c732b5d5`（== 合入头）。
 - 本报告终稿 commit 后再次回读终态 main（见下）。
 
+## 终态回读（本会话补记）
+
+- 本报告终稿 commit = `84442a60cbedf0ae3faecab98dbd1dfacb3ba8ee`（`docs(piacp): settled repin merge final report - FF main 1119d3b`），已推 `origin/main`：`1119d3b..84442a6`。
+- 终稿后 `git ls-remote origin refs/heads/main` = `84442a60cbedf0ae3faecab98dbd1dfacb3ba8ee`（== 终稿 commit，未漂移）。
+- 本会话复核（只读，未重做合入、未改代码）：
+  - `1119d3b`、`5fdb37a`、`ed4bc0b`、`d08ccf6`、`41b2374` 均为 `origin/main` 祖先。
+  - 合入提交 `5fdb37a` 树 = `e436842a84470d6ac841a69a602056a89bd2c1e9`，与 `merge-tree` 预测一致。
+  - `harness/artifacts-colab.json` pi-acp-pkg `sha256` = `306bec7f0942f065026ec678d5ab4a8fe6cb0c6bdc294afe57f8145ff7feea8d`、`required` = `true`；`harness/modelscope_lease.py` 的 `PI_ACP_PKG_SHA256` 同值。
+  - 双侧失败集 `diff` 空输出（各 25 行，对称差 0）。
+- 本补记提交仅补证据回读，不改代码、不重做合入；其后 main 头 = 本提交，最终远端头以收尾 `git ls-remote` 回读为准。
+- 报告路径：`reports/piacp-settled-repin-merge-20261207.md`。
+
 PIACP-SETTLED-REPIN-MERGE-DONE
