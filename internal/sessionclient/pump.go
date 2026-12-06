@@ -375,6 +375,33 @@ type pump struct {
 
 	wmu      sync.Mutex // 保护 writeErr
 	writeErr error      // 某条写路径先看到的传输失败（见 noteWriteErr）
+
+	// termDisp 是终端工具调用显示归一化器（见 termdisplay.go）：随 pump
+	// 生命周期存活、跨重连保留累积状态；重连重放已被 seq 去重挡住，
+	// 不会重复累积。仅 readLoop/Run 收尾的同一 goroutine 访问。
+	termDisp *termDisplay
+}
+
+// termDisplayTransformer 取（懒建）本 pump 的显示归一化器。
+func (p *pump) termDisplayTransformer() *termDisplay {
+	if p.termDisp == nil {
+		p.termDisp = newTermDisplay()
+	}
+	return p.termDisp
+}
+
+// flushTermDisplay 冲刷归一化器里未拼完的半行到 Stdout（原样），
+// 供会话收尾时绝不丢行；半行已写出则计入 hasOutput。
+func (p *pump) flushTermDisplay() {
+	if p.termDisp == nil {
+		return
+	}
+	if b := p.termDisp.flush(); len(b) > 0 {
+		if p.cfg.Stdout != nil {
+			_, _ = p.cfg.Stdout.Write(b)
+		}
+		p.hasOutput = true
+	}
 }
 
 // noteWriteErr 记下某条写路径（stdin/心跳/ping）先看到的传输失败。
@@ -507,6 +534,7 @@ func Run(ctx context.Context, cfg Config) Result {
 		case outExit:
 			return Result{Code: out.code, Exited: true, RemotePID: p.remotePID}
 		case outReload:
+			p.flushTermDisplay()
 			cfg.Logf("SESSION-RELOAD %v", out.err)
 			cfg.Event(sessionlog.KindDisconnect, out.err.Error(), true)
 			return Result{Code: 255, Reason: out.err.Error(), ErrorCode: "stdin_offset_gap", Migratable: true, RemotePID: p.remotePID}
@@ -624,6 +652,8 @@ func (p *pump) result(reason string) Result { return p.resultWith(reason, false)
 func (p *pump) resultTerminal(reason string) Result { return p.resultWith(reason, true) }
 
 func (p *pump) resultWith(reason string, terminal bool) Result {
+	// 收尾冲刷未拼完的显示归一化半行，绝不丢行（重连重试期不走这里）。
+	p.flushTermDisplay()
 	res := Result{
 		Code:           255,
 		NeverConnected: !p.established,
@@ -955,8 +985,15 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 			w := cfg.Stdout
 			if f.Type == proto.TypeStderr {
 				w = cfg.Stderr
+				_, _ = w.Write(f.Data)
+			} else {
+				// seq 去重之后、写出之前做终端显示归一化（见 termdisplay.go）：
+				// 跨 WS 帧拼行，只处理 session/update 的 tool_call(-update)，
+				// 其余字节原样透传。hasOutput/ack 记账仍按原始帧长度。
+				if out := p.termDisplayTransformer().feed(f.Data); len(out) > 0 {
+					_, _ = w.Write(out)
+				}
 			}
-			_, _ = w.Write(f.Data)
 			p.hasOutput = true
 			if ackMode {
 				if unacked += len(f.Data); unacked >= ackEveryBytes {
@@ -979,6 +1016,8 @@ func (p *pump) readLoop(c *conn, ws *websocket.Conn, seqMode, ackMode bool, aliv
 				code = 1
 			}
 			p.exited = true
+			// 退出前冲刷未拼完的半行（原样），绝不丢行。
+			p.flushTermDisplay()
 			out.kind, out.code = outExit, code
 			return out
 		}
