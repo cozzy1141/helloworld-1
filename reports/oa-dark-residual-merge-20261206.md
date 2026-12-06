@@ -56,6 +56,38 @@
   以 `--no-ff` 合入 `main`，保留可追溯合并点。
 - 推送 `main` 后由 GitHub Actions（`.github/workflows/deploy.yml`）跑 CI →
   `deploy-production`（build 并切换 wave3 bundle → wrangler 部署 → 线上冒烟）。
-- 状态：Gate0、变基与独立快验完成；合入推送与部署复验结果见文末追加段。
+- 状态：Gate0、变基与独立快验完成；合入推送与部署复验见下文追加段。
 
 OA-DARK-RESIDUAL-MERGE-PREP
+
+## 合入与部署复验（seg-final 回读）
+
+- 合入：`merge/oa-dark-residual-20261206 @ 2ae3cda`（变基后候选 `5469604` +
+  本报告预备段）以 `--no-ff` 合入 `main`，合并提交
+  `6eca8e2aa73c298283ebafac31d3771f12fefcad`（双亲 `c0b5e22` + `2ae3cda`）；
+  单次快进推送 `c0b5e22..6eca8e2 main`，推送后 ls-remote 回读一致
+  （`main=6eca8e2`、`merge/oa-dark-residual-20261206=2ae3cda`、源分支
+  `fix/oa-dark-residual-20261206=83fccd7` 未改写）。合入 diff 仅 5 文件：
+  `src/index.js`、dark-residual 测试两件、修复方报告与本报告。
+- Actions：run `47594515808`（head `6eca8e2`）**success**
+  （2026-12-06T01:43:07Z–01:50:05Z）；job `ci` success、`deploy-production`
+  success。
+- 生产 bundle 切换确认：部署后 `GET https://agent.stickland.top/` 入口仍为
+  `assets/wave3-app-wVuegqX5.js`，1,050,816 B，sha256
+  `98bddeaf6101bf58ff8ff86bf92344f141f11621e14ee134ea29c4ac13a14c17`，与变基后
+  本地 `build-wave3-release.sh` 重建逐字节一致（预登记值命中）。
+- `/container`+`/lab` 深色生产快验（curl + agent-browser 真机，会话
+  `oa-dark-residual-merge-prod`，生产域名）：
+
+  | 页 | HTTP | S>0.35 hex | stored dark | stored light | 隔离 | console/errors |
+  |---|---|---|---|---|---|---|
+  | `/container` | 200，19,103 B | **0**（合入前 4） | `data-theme=dark`，body `rgb(17,17,17)`，文字 `rgb(232,232,232)` | `data-theme=light`，body `rgb(244,244,244)` | `crossOriginIsolated=true` | 空 |
+  | `/lab` | 200，31,068 B | **0**（合入前 21） | `data-theme=dark`，body `rgb(17,17,17)`，primary `rgb(147,179,173)`（dark accent `#93b3ad`） | `data-theme=light`，body `rgb(244,244,244)` | `crossOriginIsolated=true` | 空 |
+
+  两页 HTML 均含 `localStorage.getItem('oa-theme')` boot 脚本、
+  `dataset.theme` 与 `:root[data-theme="dark"]` 完整 `--oa-*` token
+  （container 74 处、lab 107 处 `--oa-` 引用）；`/lab` 页面文本中
+  PLAN 已删词条（邀请/专家中心/技能/连接器/资料库/斐波那契/PLAN）全为
+  `false`。浏览器会话验证后已关闭。
+
+OA-DARK-RESIDUAL-MERGE-DONE
