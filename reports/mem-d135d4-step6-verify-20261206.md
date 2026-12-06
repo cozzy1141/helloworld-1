@@ -65,3 +65,18 @@ Gate0 结论: PASS
 - 失败集逐名对称差：包级 cand=∅、main=∅，对称差=∅；用例级 `--- FAIL` cand=∅、main=∅，对称差=∅。两轮正式跑均在宿主高负载下完成（loadavg ~17–19），无 flake 触发，故本块无需隔离/重复定性，不以 flake 口径冒充通过。
 - 触碰包在正式全量中双侧均为 ok：候选 `cmd/bridge 30.789s`、`internal/sched 7.620s`、`internal/preflight 11.674s`；基线 `cmd/bridge 29.085s`、`internal/sched 5.442s`、`internal/preflight 12.406s`。
 块4 结论: PASS（正式双侧全量 rc 均为 0，失败集对称差=0）
+
+## 块5 D4 面：/dl 回读、新租约 mem_* 抽查、stage --check dry-run
+### 5.1 /dl 全量回读（200 + X-Bridge-Sha256 + 字节校验）
+- `curl -fsS -D headers -o bridge-dl https://colab.uglycat.cc/dl/bridge/4cfc0f3b93576474904c03670878de46e5558391b7ad350bbfec00f6f705ba77` → rc=0，响应 `HTTP/2 200`、`content-length: 11542688`、`x-bridge-sha256: 4cfc0f3b…`（与 URL sha 一致）。
+- 本地校验：下载文件 11542688B，`sha256sum` = `4cfc0f3b93576474904c03670878de46e5558391b7ad350bbfec00f6f705ba77`；`./bridge-dl version` = `bridge f0f697a`；与本机 `/usr/local/bin/bridge` `cmp` 逐字节一致。
+### 5.2 新租约 mem_* 上报抽查（health 面只读）
+- 本宿主即 staging 后新租约实例：运行中 serve 为 `/usr/local/bin/bridge serve -name colab-h … -session-mem-mb 300`，二进制 mtime `2026-12-05 23:29:27Z`（bootstrap 时刻）、size 11542688、`version=f0f697a`、sha=`4cfc0f3b…`（同 5.1）；serve 日志首行 `2026-12-05T23:30:25Z bridge serve [reverse] name=colab-h …` 及 `session capacity: dynamic session_mem=300MB reserve=512MB safety=1.30 …`。非 secret 环境字段：`BRIDGE_RUNTIME_KIND=colab`、`BRIDGE_RUNTIME_ID=b94caf7c0da9`、`BRIDGE_LEASE_STATUS=active`。
+- health 代码面（同版二进制源码 `internal/server/server.go` handleHealth）：输出 `session_mem_mb` (:382)、`mem_headroom_mb` (:387)、`mem_total_mb=sysprobe.MemTotalMB()` (:413)、`mem_avail_mb=sysprobe.MemAvailableMB()` (:414)、`mem_working_mb=cg.WorkingMB` (:419) 等；安装二进制内 `mem_total_mb/mem_avail_mb/mem_working_mb/session_mem_mb/mem_headroom_mb` 字段串均存在。定向复跑 `go test -count=1 -run 'TestHealth|TestMetrics|TestSysinfo' -v ./internal/server` → 6 项 PASS（Health dynamic capacity/suspended/session capacity/resilience/child-home + Metrics），rc=0。
+- 本机同源只读采样（health 字段的 sysprobe 源）：`MemTotal=13286924kB (12975MB)`、`MemAvailable=2794032kB (2721MB)`（采样时刻，宿主高负载）、cgroup `memory.current=317616128`、`memory.max=max`；serve 日志近期仍有 session/exec 活动（累计 `exec start` 369 次），隧道与 handler 活面一致。
+- 限定（如实登记）：health 的 HTTP 字面响应由控制面经隧道轮询（relay backend 端口在控制宿主 127.0.0.1:1900x），本 lease 无本地 HTTP 监听、公网网关 `/v1/health` 与 `/api/leases` 均回 401，控制面 token 不在此宿主，故本次以“新租约二进制字节 + 同版 health 代码/测试 + 本机同源 sysprobe 采样 + 运行日志”做只读抽查，未冒充控制侧 HTTP 回读；全程只读，未发写请求、未重启任何服务。
+### 5.3 stage_bridge_bin.sh --check dry-run（不真回滚、不重启）
+- 脚本来源：colab-lab `feat/mem-d4-executor-dist-20261206` @ `2f6afc4d4496a051cddd1d5fc97e3faa585f9fee` 的 `harness/stage_bridge_bin.sh`（D4 报告所载路径；稀疏定向取 harness/docs）。
+- 无参 `--check` 在本执行端宿主如实失败：`找不到 admin 进程，也无法定位 /opt/bridge-bin/bridge`（该暂存面在控制面，本宿主无 /opt/bridge-bin）——未伪造默认路径结果。
+- 以回读字节做等价 dry-run：`TARGET=/tmp/memstep6-evidence/bridge-dl bash harness/stage_bridge_bin.sh --check` → rc=0，输出 `version: bridge f0f697a`、`sha256: 4cfc0f3b…`、` /dl/bridge/4cfc0f3b… -> HTTP 200`。脚本 `--check` 分支仅执行 version/sha256/curl，未写目标文件；本块未执行 `--rollback`/`--from-*`，未重启 admin/relay/serve。
+块5 结论: PASS（/dl 与新租约字节、stage --check dry-run 三面成立；health 抽查按上述限定口径只读完成）
