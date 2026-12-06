@@ -6,24 +6,27 @@
   - 额外暴露 workspace_* 工具：
       workspace_info / workspace_resolve
       workspace_read / workspace_write / workspace_list / workspace_grep
-      workspace_bash      在**执行端**跑命令（控制面路径自动翻译）
       workspace_control_bash 在**控制面**跑命令（执行端路径自动翻译）
-      workspace_sync      控制面 <-> 执行端双向同步
+    （原 workspace_bash / workspace_sync 已退役：执行端已下线，见下）
   - 路径按 bridge path_map 翻译（/home/collin/<x> <-> /work/<x>）；
-  - workspace_bash 执行前后做增量同步（较新者胜，不删除）；
+  - 已退役（2026-12-06）：workspace_bash / workspace_sync 及执行端 rsync/bridge
+    同步推送。workspace_write 只写控制面本地文件，不再推送到执行端；
+    在执行端跑命令改用原生 terminal 工具，控制面命令用 workspace_control_bash。
   - codeg-mcp 的 --token 原样传递，host tools 语义不变；--parent-pid 在拉起
     codeg-mcp 前去掉：relay 容器与宿主共享 PID 命名空间（PidMode=host），
     codeg 的 pid 在宿主上通常不存在，codeg-mcp 会误判父进程已死而立即退出
     （"parent process exited, shutting down"），导致 MCP 请求 60 秒超时。
+  - --socket-path 在拉起 codeg-mcp 前改写（见 _rewrite_socket_path）：codeg
+    已容器化，delegation UDS 在 codeg 容器的私有 /tmp 里，宿主 /tmp 无此文件。
 
 环境（由 codeg-mcp-relay.py 注入）：
   CODEG_REMOTE_CWD   执行端 CLI 的 cwd，例如 /work/bridge
   CODEG_REMOTE_HOME  执行端 CLI 的 HOME，例如 /tmp
   CODEG_BRIDGE_CONFIG /home/collin/.config/bridge/backends.json
-  BRIDGE_EXECUTOR    root@执行端（rsync/ssh 用）
+  CODEG_PROC_ROOT    扫描 codeg-server 宿主 pid 的 proc 根目录（默认 /proc；
+                     单测可指向伪造 proc 树）
   WORKSPACE_ALLOW_CONTROL_BASH=1 才暴露 workspace_control_bash
 """
-import fcntl
 import json
 import os
 import re
@@ -37,10 +40,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 MCP_BIN = os.environ.get("CODEG_MCP_BIN", "/usr/local/bin/codeg-mcp")
-BRIDGE_BIN = os.environ.get("CODEG_BRIDGE_BIN", "/home/collin/.local/bin/bridge")
 CONFIG = os.environ.get("CODEG_BRIDGE_CONFIG",
                         "/home/collin/.config/bridge/backends.json")
-EXECUTOR = os.environ.get("BRIDGE_EXECUTOR", "root@8.219.203.228")
 STATE = os.path.expanduser("~/.local/state/bridge")
 LOG = os.path.join(STATE, "workspace-mcp.log")
 LOCAL_HOME = os.path.expanduser("~") or "/home/collin"
@@ -48,9 +49,7 @@ REMOTE_CWD = os.environ.get("CODEG_REMOTE_CWD", "")
 REMOTE_HOME = os.environ.get("CODEG_REMOTE_HOME", "") or "/tmp"
 MAX_TOOL_BYTES = 1024 * 1024
 MAX_CMD_BYTES = 8 * 1024 * 1024
-AUTO_SYNC = os.environ.get("WORKSPACE_AUTO_SYNC", "1") == "1"
 CONTROL_BASH = os.environ.get("WORKSPACE_ALLOW_CONTROL_BASH", "1") == "1"
-SYNC_LOCK = os.path.join(STATE, "workspace-sync.lock")
 RELOAD_MARK = os.path.join(STATE, "workspace-mcp.reload")
 
 EXCLUDES = [
@@ -58,8 +57,6 @@ EXCLUDES = [
     "__pycache__", "*.pyc", ".offload-test", ".pytest_cache", ".mypy_cache",
     ".cache", "*.tmp", "*.swp", ".DS_Store", "/bridge",
 ]
-SSH_E = ("ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes "
-         "-o ConnectTimeout=10 -o ServerAliveInterval=15")
 
 
 def log(msg):
@@ -159,12 +156,6 @@ REMOTE_ROOT = REMOTE_CWD.rstrip("/") if REMOTE_CWD else ""
 LOCAL_ROOT = remote_to_local(REMOTE_ROOT) if REMOTE_ROOT else LOCAL_HOME
 LOCAL_PREFIX = max(PATH_MAP, key=lambda x: len(x)).rstrip("/") if PATH_MAP else LOCAL_HOME
 REMOTE_PREFIX = PATH_MAP.get(LOCAL_PREFIX, "/work").rstrip("/")
-SYNC_ROOT = LOCAL_ROOT if LOCAL_ROOT.startswith(LOCAL_PREFIX) else ""
-
-
-def syncable():
-    return bool(SYNC_ROOT and REMOTE_ROOT and
-                (REMOTE_ROOT == REMOTE_PREFIX or REMOTE_ROOT.startswith(REMOTE_PREFIX + "/")))
 
 
 INSTRUCTIONS = (
@@ -175,84 +166,19 @@ INSTRUCTIONS = (
     "executor `{rp}/...`. Both are accepted by the workspace_* tools. The executor "
     "normally installs a path mirror ({lp} -> {rp}, deploy/exec-path-mirror.sh), so "
     "native Read/Write/Edit/Bash accept both spellings too; if a native path fails, "
-    "fall back to workspace_read/workspace_bash.\n"
+    "fall back to workspace_read.\n"
     "- workspace_read / workspace_write / workspace_list / workspace_grep operate on "
-    "the control-plane workspace (absolute paths as shown in the conversation).\n"
-    "- workspace_bash runs on the executor: control paths in the command are "
-    "translated, the workspace is synced before/after, and output paths are "
-    "translated back.\n"
+    "the control-plane workspace (absolute paths as shown in the conversation). "
+    "workspace_write writes control-plane files only (no executor push).\n"
+    "- workspace_bash and workspace_sync are retired (the executor is offline): "
+    "use the native terminal tool to run shell commands, or "
+    "workspace_control_bash for commands on the control plane.\n"
     "- workspace_control_bash runs on the control plane (local fs, local tools, "
     "git/go/python there). Executor paths are translated.\n"
-    "- workspace_sync syncs both directions (newer file wins; never deletes).\n"
     "- workspace_resolve shows how a path maps between the two hosts.\n"
-    "Prefer workspace_bash/workspace_control_bash over native Bash when the command "
+    "Prefer workspace_control_bash over native Bash when the command "
     "uses absolute paths or must touch the control-plane workspace."
 )
-
-
-def _sync():
-    if not syncable():
-        return (False, "workspace is not under a syncable path_map root")
-    os.makedirs(STATE, exist_ok=True)
-    fd = os.open(SYNC_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return (True, "sync busy (another call holds the lock)")
-        excl = []
-        for e in EXCLUDES:
-            excl += ["--exclude", e]
-        return _rsync(excl)
-    finally:
-        os.close(fd)
-
-
-def _rsync(excl):
-    """Bidirectional, newer-wins, non-deleting sync of the workspace subdir."""
-    # 执行端 -> 控制面（执行端原生工具的新改动）
-    src = "%s:%s/" % (EXECUTOR, REMOTE_ROOT.rstrip("/"))
-    dst = SYNC_ROOT.rstrip("/") + "/"
-    ok1, msg1 = _rsync_one(excl + ["--update", "--chown=collin:collin"], src, dst)
-    # 控制面 -> 执行端（workspace_write / 本地编辑）
-    src2 = SYNC_ROOT.rstrip("/") + "/"
-    dst2 = "%s:%s/" % (EXECUTOR, REMOTE_ROOT.rstrip("/"))
-    ok2, msg2 = _rsync_one(excl + ["--update", "--chown=runner:runner"], src2, dst2)
-    if ok1 and ok2:
-        return (True, "")
-    return (False, "; ".join(x for x in (msg1, msg2) if x)[:400])
-
-
-def _rsync_one(args, src, dst, timeout=60):
-    cmd = ["rsync", "-a", "--timeout=30"] + args + ["-e", SSH_E, src, dst]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        if r.returncode != 0:
-            msg = (r.stderr or r.stdout).strip()[:300]
-            log("rsync failed: %s" % msg)
-            return False, msg
-        return True, ""
-    except Exception as e:
-        log("rsync exc: %s" % e)
-        return False, str(e)
-
-
-def push_file(path):
-    if not syncable():
-        return False, "not syncable"
-    try:
-        rel = os.path.relpath(path, SYNC_ROOT)
-    except Exception:
-        return False, "bad path"
-    if rel.startswith(".."):
-        return False, "outside workspace"
-    excl = []
-    for e in EXCLUDES:
-        excl += ["--exclude", e]
-    src = SYNC_ROOT.rstrip("/") + "/./" + rel
-    dst = "%s:%s/" % (EXECUTOR, REMOTE_ROOT.rstrip("/"))
-    return _rsync_one(excl + ["--relative", "--update", "--chown=runner:runner"],
-                      src, dst, timeout=60)
 
 
 def _limit(text, limit=MAX_CMD_BYTES):
@@ -261,23 +187,6 @@ def _limit(text, limit=MAX_CMD_BYTES):
     if len(text) > limit:
         return text[:limit] + "\n...[truncated %d bytes]" % (len(text) - limit)
     return text
-
-
-def bridge_exec(command, cwd=None, timeout=120):
-    """Run a shell command on the executor through the bridge relay."""
-    remote_cwd = to_remote(cwd or LOCAL_ROOT)
-    home = REMOTE_HOME or "/tmp"
-    cmd = "export HOME=%s; cd %s; %s" % (home, remote_cwd, command)
-    argv = [BRIDGE_BIN, "exec", "-backend", "agent", "-config", CONFIG,
-            "-cwd", remote_cwd, "-timeout", str(timeout), "--",
-            "/bin/sh", "-lc", cmd]
-    try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout + 20)
-        return r.returncode, translate_output(_limit(r.stdout)), translate_output(_limit(r.stderr))
-    except subprocess.TimeoutExpired:
-        return 124, "", "workspace_bash timeout after %ss" % timeout
-    except Exception as e:
-        return 1, "", "%s: %s" % (type(e).__name__, e)
 
 
 def control_exec(command, cwd=None, timeout=120):
@@ -339,8 +248,22 @@ def _atomic_write(path, content):
                 pass
 
 
+# Retired 2026-12-06: the executor backend (bridge exec / rsync to the
+# executor host) is offline. These names are no longer exposed in
+# WORKSPACE_TOOLS; handle_workspace_tool answers them with a retired error
+# (pointing at the native terminal tool) and Proxy routes calls for them
+# here instead of forwarding them to codeg-mcp.
+RETIRED_WORKSPACE_TOOLS = {"workspace_bash", "workspace_sync"}
+
+
 def handle_workspace_tool(name, a):
     try:
+        if name in RETIRED_WORKSPACE_TOOLS:
+            return text_result(
+                "%s is retired: the executor backend is offline; "
+                "use the native terminal tool to run shell commands "
+                "(or workspace_control_bash for control-plane commands; "
+                "workspace_write now writes control-plane files only)." % name, True)
         if name == "workspace_info":
             return text_result(json.dumps({
                 "control_host": os.uname().nodename,
@@ -349,8 +272,6 @@ def handle_workspace_tool(name, a):
                 "remote_cwd": REMOTE_CWD,
                 "remote_home": REMOTE_HOME,
                 "path_map": PATH_MAP,
-                "syncable": syncable(),
-                "auto_sync": AUTO_SYNC,
                 "control_bash": CONTROL_BASH,
                 "spellings": {
                     "control": LOCAL_ROOT,
@@ -378,8 +299,7 @@ def handle_workspace_tool(name, a):
             p = to_local(a["path"])
             content = a.get("content", "")
             _atomic_write(p, content)
-            ok, msg = push_file(p) if syncable() else (True, "")
-            return text_result("wrote %s%s" % (p, "" if ok else " (push failed: %s)" % msg))
+            return text_result("wrote %s" % p)
         if name == "workspace_list":
             p = to_local(a.get("path") or LOCAL_ROOT)
             rows = []
@@ -432,29 +352,6 @@ def handle_workspace_tool(name, a):
                     except Exception:
                         pass
             return text_result("\n".join(out))
-        if name == "workspace_bash":
-            command = translate_command(a["command"])
-            cwd = a.get("cwd") or LOCAL_ROOT
-            timeout = int(a.get("timeout_s") or 120)
-            want_sync = AUTO_SYNC and a.get("sync", True) is not False
-            notes = []
-            if want_sync and syncable():
-                ok, msg = _sync()
-                if not ok:
-                    notes.append("pre-sync: " + msg)
-            rc, out, err = bridge_exec(command, cwd, timeout)
-            if want_sync and syncable():
-                ok, msg = _sync()
-                if not ok:
-                    notes.append("post-sync: " + msg)
-            body = "exit=%d\n" % rc
-            if notes:
-                body += "sync: " + "; ".join(notes) + "\n"
-            if out:
-                body += "--- stdout ---\n" + out
-            if err:
-                body += "--- stderr ---\n" + err
-            return text_result(body, rc != 0)
         if name == "workspace_control_bash":
             if not CONTROL_BASH:
                 return text_result("workspace_control_bash disabled", True)
@@ -466,47 +363,15 @@ def handle_workspace_tool(name, a):
                                      lambda m, l=local: l, command)
             cwd = a.get("cwd") or LOCAL_ROOT
             timeout = int(a.get("timeout_s") or 120)
-            want_sync = bool(a.get("sync", False)) and syncable()
-            notes = []
-            if want_sync:
-                ok, msg = _sync()
-                if not ok:
-                    notes.append("pre-sync: " + msg)
+            # a.get("sync") is accepted for old clients and ignored: the
+            # executor sync it used to trigger is retired (see above).
             rc, out, err = control_exec(command, cwd, timeout)
-            if want_sync:
-                ok, msg = _sync()
-                if not ok:
-                    notes.append("post-sync: " + msg)
             body = "exit=%d\n" % rc
-            if notes:
-                body += "sync: " + "; ".join(notes) + "\n"
             if out:
                 body += "--- stdout ---\n" + out
             if err:
                 body += "--- stderr ---\n" + err
             return text_result(body, rc != 0)
-        if name == "workspace_sync":
-            d = a.get("direction", "both")
-            if not syncable():
-                return text_result("workspace is not under a syncable path_map root", True)
-            msgs = []
-            if d in ("push", "both"):
-                src = SYNC_ROOT.rstrip("/") + "/"
-                dst = "%s:%s/" % (EXECUTOR, REMOTE_ROOT.rstrip("/"))
-                excl = []
-                for e in EXCLUDES:
-                    excl += ["--exclude", e]
-                ok, msg = _rsync_one(excl + ["--update", "--chown=runner:runner"], src, dst)
-                msgs.append("push %s %s" % ("ok" if ok else "FAILED", msg))
-            if d in ("pull", "both"):
-                src = "%s:%s/" % (EXECUTOR, REMOTE_ROOT.rstrip("/"))
-                dst = SYNC_ROOT.rstrip("/") + "/"
-                excl = []
-                for e in EXCLUDES:
-                    excl += ["--exclude", e]
-                ok, msg = _rsync_one(excl + ["--update", "--chown=collin:collin"], src, dst)
-                msgs.append("pull %s %s" % ("ok" if ok else "FAILED", msg))
-            return text_result("\n".join(msgs))
         return text_result("unknown workspace tool: %s" % name, True)
     except Exception as e:
         log("tool %s error: %s: %s" % (name, type(e).__name__, e))
@@ -544,8 +409,8 @@ WORKSPACE_TOOLS = [
     },
     {
         "name": "workspace_write",
-        "description": "Write a text file in the control-plane workspace (atomic) and push "
-                       "it to the executor copy.",
+        "description": "Write a text file in the control-plane workspace (atomic, "
+                       "control plane only; no executor push).",
         "inputSchema": {
             "type": "object",
             "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
@@ -577,22 +442,6 @@ WORKSPACE_TOOLS = [
         },
     },
     {
-        "name": "workspace_bash",
-        "description": "Run a shell command on the EXECUTOR with the workspace synced. "
-                       "Control-plane absolute paths are translated to the executor "
-                       "mapping; output paths are translated back.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-                "cwd": {"type": "string", "description": "either path spelling"},
-                "timeout_s": {"type": "integer", "description": "default 120"},
-                "sync": {"type": "boolean", "description": "default true; sync before/after"},
-            },
-            "required": ["command"],
-        },
-    },
-    {
         "name": "workspace_control_bash",
         "description": "Run a shell command on the CONTROL PLANE (local fs, git, go, "
                        "python, installed binaries). Executor paths are translated to "
@@ -603,22 +452,8 @@ WORKSPACE_TOOLS = [
                 "command": {"type": "string"},
                 "cwd": {"type": "string", "description": "either path spelling"},
                 "timeout_s": {"type": "integer", "description": "default 120"},
-                "sync": {"type": "boolean", "description": "default false; sync before/after"},
             },
             "required": ["command"],
-        },
-    },
-    {
-        "name": "workspace_sync",
-        "description": "Sync the workspace between control and executor. Newer file wins; "
-                       "nothing is deleted. direction=push (control->executor), pull "
-                       "(executor->control), or both.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "direction": {"type": "string", "enum": ["push", "pull", "both"]}
-            },
-            "required": ["direction"],
         },
     },
 ]
@@ -654,6 +489,121 @@ def _strip_parent_pid(argv):
     return out
 
 
+CODEG_SERVER_BIN = "/usr/local/bin/codeg-server"
+
+
+def _proc_root():
+    """Proc root used to find the host codeg-server pid (env-overridable)."""
+    return os.environ.get("CODEG_PROC_ROOT") or "/proc"
+
+
+def _find_codeg_server_pids(proc_root=None):
+    """Pids under proc_root whose cmdline's first token is codeg-server.
+
+    cmdline is NUL-separated; the first token must be exactly
+    /usr/local/bin/codeg-server (strict equality, so e.g.
+    .../codeg-server-evil does not count). Returned sorted ascending.
+    """
+    root = proc_root or _proc_root()
+    pids = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return pids
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(root, name, "cmdline"), "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        if not data:
+            continue
+        first = data.split(b"\x00", 1)[0].decode("utf-8", "replace")
+        if first == CODEG_SERVER_BIN:
+            pids.append(int(name))
+    pids.sort()
+    return pids
+
+
+def _rewrite_socket_path(argv):
+    """Rewrite --socket-path via /proc/<codeg-server host pid>/root if needed.
+
+    codeg is now containerized: its delegation broker UDS lives in the
+    codeg container's private /tmp (e.g. /tmp/codeg-delegation-8.sock),
+    while the mcp-relay container mounts only the host /tmp, so the
+    direct path does not exist there and every broker round-trip fails
+    with ENOENT. Verified workaround: connect via
+    /proc/<host-pid>/root/tmp/codeg-delegation-8.sock (the codeg-server
+    host pid, readable because mcp-relay runs with pid: host).
+
+    For each --socket-path value (both "--socket-path <v>" and
+    "--socket-path=<v>"): keep it unchanged if it exists; otherwise
+    try <proc_root>/<pid>/root + <value> for each codeg-server pid and
+    use the first that exists (logging one line); if none exists, keep
+    the original value (logging one line). Proc root comes from
+    CODEG_PROC_ROOT (default /proc) so tests can inject a fake tree.
+    With no --socket-path (or no value) argv is returned unchanged.
+    Long term, giving codeg's /tmp a shared volume at rebuild time
+    makes this rewrite a no-op (the direct path then exists).
+    """
+    argv = list(argv)
+    # Fast path: no usable --socket-path value -> unchanged, no proc scan.
+    has_value = False
+    for i, a in enumerate(argv):
+        if a == "--socket-path" and i + 1 < len(argv) and argv[i + 1]:
+            has_value = True
+            break
+        if a.startswith("--socket-path=") and a[len("--socket-path="):]:
+            has_value = True
+            break
+    if not has_value:
+        return argv
+    proc_root = _proc_root()
+    pids = None  # scanned lazily, once
+
+    def rewritten(orig):
+        nonlocal pids
+        if not orig or os.path.exists(orig):
+            return orig
+        if pids is None:
+            pids = _find_codeg_server_pids(proc_root)
+        for pid in pids:
+            cand_root = os.path.join(proc_root, str(pid), "root")
+            cand = cand_root + (orig if orig.startswith("/") else "/" + orig)
+            if os.path.exists(cand):
+                log("socket-path rewrite: %s -> %s (via %s; "
+                    "codeg containerized, UDS in container /tmp)"
+                    % (orig, cand, cand_root))
+                return cand
+        log("socket-path not found via %s (codeg-server pids=%s); "
+            "keeping %s" % (proc_root, pids, orig))
+        return orig
+
+    out = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--socket-path" and i + 1 < len(argv):
+            out.append(a)
+            out.append(rewritten(argv[i + 1]))
+            i += 2
+            continue
+        if a.startswith("--socket-path="):
+            orig = a[len("--socket-path="):]
+            out.append("--socket-path=" + (rewritten(orig) if orig else orig))
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+# Alias: the argv-level operation, parallel to _strip_parent_pid.
+_rewrite_socket_argv = _rewrite_socket_path
+
+
 class Proxy:
     def __init__(self):
         self.out_lock = threading.Lock()
@@ -671,6 +621,8 @@ class Proxy:
         child_argv = _strip_parent_pid(sys.argv[1:])
         if len(child_argv) != len(sys.argv[1:]):
             log("stripped --parent-pid from codeg-mcp argv (host PID namespace)")
+        # Logs itself when it rewrites (or fails to find) a socket path.
+        child_argv = _rewrite_socket_path(child_argv)
         self.child = subprocess.Popen(
             [MCP_BIN] + child_argv,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
@@ -793,7 +745,9 @@ class Proxy:
             if method == "tools/call":
                 params = msg.get("params") or {}
                 name = params.get("name")
-                if name in WORKSPACE_NAMES:
+                if name in WORKSPACE_NAMES or name in RETIRED_WORKSPACE_TOOLS:
+                    # Retired names are answered locally with a retired
+                    # error instead of being forwarded to codeg-mcp.
                     # 放到线程池：慢命令不阻塞 MCP 心跳/其他 read。
                     self.pool.submit(self.handle_tool, mid, name,
                                      params.get("arguments") or {})

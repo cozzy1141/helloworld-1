@@ -21,8 +21,16 @@
 #   ps/docker top 只能看到路径；-auth user:pass 已废弃，新部署不要再用。
 #   （mcp-bridge 的 -secret-file、a2a-server 的 -bearer-token-file 同理。）
 # - mcp-relay 必须 pid: host + 挂宿主 /tmp + 挂 /usr/local/bin/codeg-mcp：
-#   它 spawn 的 codeg-mcp-workspace 要连宿主 /tmp/codeg-delegation-<codeg-pid>.sock，
-#   --parent-pid 必须是宿主 codeg 的真实 pid，容器隔离的 pid 命名空间会让它失效。
+#   codeg 已容器化（不再是宿主 systemd 服务），其 delegation broker UDS 在
+#   codeg 容器私有的 /tmp 里（如 /tmp/codeg-delegation-8.sock，容器内 pid 8），
+#   宿主 /tmp 并无此文件，aggregator 直连必然 ENOENT。aggregator
+#   （codeg-mcp-workspace.py 的 _rewrite_socket_path）在启动 codeg-mcp 前
+#   改写 --socket-path：直连不存在时扫描 /proc，找到 codeg-server 的宿主
+#   pid，改走 /proc/<宿主pid>/root + 原 socket 路径（pid: host 才能看见
+#   宿主 /proc）。长期方案：codeg 重建时给 /tmp 加一个与 mcp-relay 共享的
+#   卷，届时直连路径存在、改写自动成为 no-op。
+#   --parent-pid 仍在启动前去掉，理由不变：codeg 的 pid 在宿主上通常不存在，
+#   容器隔离的 pid 命名空间会让它失效。
 # - dash 必须 pid: host：/proc 与 kill 要看宿主，否则本地进程卡片失真
 #   （沿用 run-control-docker.sh 的做法；cgroupns 在 compose 里没有对应字段，
 #   所以 dash 的 codeg.service cgroup 水位在容器里可能不如宿主准，这是已知取舍）。
@@ -232,6 +240,14 @@ services:
       - /home/collin/.config/bridge:/home/collin/.config/bridge:ro
       - /home/collin/.local/bin/codeg-mcp-workspace:/home/collin/.local/bin/codeg-mcp-workspace:ro
       - /home/collin/bridge/deploy/codeg-mcp-workspace.py:/home/collin/bridge/deploy/codeg-mcp-workspace.py:ro
+      # 控制面工作区（workspace_write 等已退役执行端推送、只写控制面本地；
+      # 2026-12-06：未挂这些目录时 /home/collin/okx 不存在、bridge 只读
+      # 骨架 EROFS，workspace_write 10/10 失败）。go 工具链只读挂入：
+      - /home/collin/bridge:/home/collin/bridge:rw
+      - /home/collin/okx:/home/collin/okx:rw
+      - /home/collin/newapi:/home/collin/newapi:rw
+      - /home/collin/one-agent:/home/collin/one-agent:rw
+      - /home/collin/.local/go:/home/collin/.local/go:ro
       - /usr/local/bin/codeg-mcp:/usr/local/bin/codeg-mcp:ro
       - /tmp:/tmp
     pids_limit: 256
