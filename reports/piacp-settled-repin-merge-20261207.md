@@ -11,7 +11,7 @@
 
 ## 状态
 
-进行中（Gate0 / 候选裁决 / 合入 / 清单断言 / 定向测试已过；双侧全量与 FF 待补）
+进行中（Gate0 / 候选裁决 / 合入 / 清单断言 / 定向测试 / 双侧全量已过；FF 待补）
 
 ## Gate0（已确认）
 
@@ -76,11 +76,20 @@
 
 ## 双侧全量对账
 
-待补（后台运行中）。
+| 侧 | 头 | 结果 | 日志 | 失败集 |
+| --- | --- | --- | --- | --- |
+| baseline | `10301d926ca610f55c38ede5867b84bd1e8f286b` | `25 failed, 1373 passed in 1089.06s` | `/work/piacp-base-full.log` | `/work/piacp-base-fails.txt`（25 行） |
+| merged | `5fdb37af51e13fdc6adfdb9d394c716efcff2a2c`（merge 提交，树 `e436842a…`） | `25 failed, 1380 passed, 1 skipped in 820.63s` | `/work/piacp-merged-full.log` | `/work/piacp-merged-fails.txt`（25 行） |
+
+- baseline 与任务预期一致：`25F/1373P`。
+- merged 比 baseline 多 `+7` passed、多 `1 skipped`：来自本次移植的 case8（`PIACP_BUNDLE=/work/pi-acp-pkg.cjs` 全量跑时 7 passed；1 skipped 为可选旧 bundle 对照 `PIACP_BUNDLE_BASE` 未设）。
+- **失败集对称差 = 0**：`diff /work/piacp-base-fails.txt /work/piacp-merged-fails.txt` 空输出（rc=0）；`comm -3` 亦空输出（rc=0）；两侧各 25 条、逐条同名同序。
+- 25 条失败均为既存环境性失败（`ModuleNotFoundError: No module named 'mcp_server_colab_exec'` 及 HOME 假设差异等），baseline 与 merged 完全同构，非本次合入引入。
+- 说明：全量 merged 跑在 merge 提交 `5fdb37a` 上；其后的 `ed4bc0b` 仅改本报告，代码树不变，不影响测试结论。
 
 ## flake 裁决
 
-待补（如双侧失败集出现差集则按同侧隔离重跑 + 代码 diff 证明处理）。
+无需 flake 裁决：双侧失败集对称差为 0，未出现差集；不存在需要同侧隔离重跑或代码 diff 证明的失败差异。
 
 ## 定向测试
 
@@ -90,6 +99,6 @@
 
 ## FF 回读
 
-待补。
+待补（推前复核 main==前提头，无 force FF，推后回读）。
 
 PIACP-SETTLED-REPIN-MERGE-DONE
