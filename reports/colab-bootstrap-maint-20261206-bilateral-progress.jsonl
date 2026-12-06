@@ -106,3 +106,4 @@
 {"side": "candidate", "file": "test_scheduler.py", "rc": 0, "timeout": false, "dur_s": 63.0, "passed": 21, "failed_ids": [], "failed_n": 0, "tail": [".....................                                                    [100%]", "21 passed in 14.71s"]}
 {"side": "baseline", "file": "test_sentinel.py", "rc": 0, "timeout": false, "dur_s": 38.0, "passed": 19, "failed_ids": [], "failed_n": 0, "tail": ["...................                                                      [100%]", "19 passed in 2.91s"]}
 {"side": "candidate", "file": "test_sentinel.py", "rc": 0, "timeout": false, "dur_s": 84.2, "passed": 19, "failed_ids": [], "failed_n": 0, "tail": ["...................                                                      [100%]", "19 passed in 6.02s"]}
+{"side": "baseline", "file": "test_snt2_hazard_estimator.py", "rc": 124, "timeout": true, "dur_s": 200.3, "passed": 0, "failed_ids": [], "failed_n": 0, "tail": []}
