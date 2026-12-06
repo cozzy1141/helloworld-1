@@ -1,6 +1,6 @@
 # plug-admin-ui 合入刀（merge/plug-admin-20261206，串行 main 写者，只合入不部署）
 
-状态：**RUNNING**（Gate0 PASS；骨架检查点 b92c600 已推回读；§1 三头/漂移/六面交叉与 §2 merge-tree+replay 完成并分块回读；§3 双侧全量对账执行中，§4 FF 推 main 待裁决）
+状态：**RUNNING**（Gate0 PASS；§1/§2 完成分块回读；§3 定向双侧对称差 0、全量轻段双侧仅一条时序 flake 待低负载窗整段复裁、snt2-8 与 version_diff 待负载窗长超时重跑；§4 FF 推 main 待裁决）
 
 - 任务：colab-lab plug-admin-ui 合入（串行 main 写者，本仓唯一写者；只合入不部署）。
 - 显式远端（未从租约文件推断）：`https://github.com/stickland1101/colab-lab.git`
@@ -183,9 +183,74 @@ replay 检查点 `5e9c7a8a10922df87437ddb2acaa24e8635df59a`（树
 
 ## 3. 双侧全量对账（待执行）
 
-（骨架占位：候选 vs main 同步重跑全量，失败集逐名对称差判据；25F/26F 基线构成
-逐项核；flake 隔离复跑逐字记录；version_diff 对称 2400s 口径。构建只走执行端，
-禁控制面构建、禁本地打包。）
+方法（prep §3.3）：候选 replay 树（`5e9c7a8` 代码面，本机测试树为其后继
+report-only 头，代码/测试树逐字同一）vs 起手 main `11ea578`，双侧同解释器
+（Python 3.13.18 / pytest 8.4.2）、同参数
+`python3 -m pytest <文件> -q -p no:cacheprovider -rf`、独立 HOME
+（`/tmp/plug-home-{cand,base}`）、独立工作树顺序同步重跑，不并行。
+切段：排序后每段 6 文件（基线 59 文件切 10 段：9×6+5，剔除 snt2 文件单成段
+`-8`（deselect version_diff）与 `versiondiff`（2400s 对称单测）），
+候选独有 `test_plug_admin_ui.py` 在基线侧记 N/A 单独成段。
+判据唯一：失败集（`FAILED`/`ERROR` 节点 id）逐名对称差 = 0；
+passed 绝对数只登记。构建只走执行端，未用控制面构建、未本地打包。
+**中间账（snt2-8/version_diff 未完前不裁决）**，逐字读数：
+
+定向门（prep §2.3 面 12 文件，候选多 `test_plug_admin_ui`）：
+
+| 侧 | 结果 | 唯一失败 |
+| --- | --- | --- |
+| 候选 | **1 failed, 393 passed in 230.81s** | `test_admin_app::AdminHTTPTest::test_check_optional_deps_reports_status` |
+| 基线 | **1 failed, 375 passed in 261.94s** | 同上逐字一名 |
+
+- 定向失败集对称差 = **0**；passed 差 +18 = 候选独有 `test_plug_admin_ui.py`
+  18 例（单独成段复跑 **18 passed in 25.39s**，与定向内含计数一致）。
+  与 prep §2.3 读数（393P/1F vs 375P/1F）逐数一致。
+
+全量轻段（10 段切分，两侧同文件清单；snt2-8 与 version_diff 除外）：
+
+| 段 | 候选 | 基线 | 段对称差 |
+| --- | --- | --- | --- |
+| full-01 | 1F/134P | 1F/134P | 0 |
+| full-02 | 7F/105P | 7F/105P | 0 |
+| full-03 | 1F/98P | **2F/97P** | **1（flake，见下）** |
+| full-04 | 2F/152P | 2F/152P | 0 |
+| full-05 | 0F/136P | 0F/136P | 0 |
+| full-06 | 7F/92P | 7F/92P | 0 |
+| full-07 | 2F/112P | 2F/112P | 0 |
+| full-08 | 0F/294P | 0F/294P | 0 |
+| full-09 | 5F/106P | 5F/106P | 0 |
+| full-10 | 0F/110P | 0F/110P | 0 |
+| plugadminui（候选独有） | 0F/18P | N/A | — |
+| 小计（不含 snt2-8） | **25F/1357P** | **26F/1338P** | 仅 full-03 一条 |
+
+- 失败构成逐项核（25F 历史基线，prep §3.3）：候选 25 名与历史清单逐字一致
+  ——`test_admin_app` 1（`test_check_optional_deps_reports_status`，缺可选依赖
+  `mcp_server_colab_exec`）/ `test_colab_auth` 7 / `test_config` 1 /
+  `test_env_report` 2 / `test_login_finish` 3 / `test_login_start` 4 /
+  `test_remote_runner` 2 / `test_run_remote` 5（类目分布与 25F 表逐项相同）。
+  foldback 刀在 `bfc9` 机双侧多出的
+  `test_account_prep::test_proxy_coverage_gap_reported` 本机双侧**均通过**
+  （full-01 双侧同为 1F/134P），故本机基线预期为 25F 而非 26F——基线构成随落点
+  环境（backends.json 代理覆盖口径）漂移，裁决以本机 fresh 双侧集合相等为准
+  （prep §3.3），不照抄绝对数。
+- **flake 首轮逐字记录**：基线 full-03 首轮 `2 failed, 97 passed in 63.92s`
+  （load1≈20 时段），独有失败
+  `tests/test_cpu_runner.py::CpuRunnerTest::test_abort_event_terminates_quickly`
+  （计时窗抖动；候选 diff 不触 cpu_runner；provider prep chunk02 同款 flake
+  先例已归因时序）。按 prep §3.3 flake 条款：保留首轮记录，待低负载窗
+  （load1<8）整段双侧（候选+基线 full-03 同参数）顺序复裁；复裁轮双侧同名/
+  双侧消失且能归因时序才以复裁轮入总账，selective 单文件复跑不入账。
+  复裁结果见本节终稿补记（未完前全量总账不裁决、不 FF）。
+
+snt2-8 与 version_diff（进行中）：候选 snt2-8 首轮在共享落点严重争用下
+（load1≈17-21、CPU 份额约 10%，25min 仅消耗 142s CPU 无摘要）按 provider prep
+chunk09a 先例**主动中止该轮**（不入账，原始进程已停），改续跑驱动在低负载窗
+（load1<8 采样触发）长超时重跑：snt2-8 双侧 timeout 3600s、version_diff 双侧
+对称 timeout 2400s + 30s loadavg 采样落 log。version_diff 前置口径：
+三文件 blob 五树同一已于 §2 复核（候选头同值）；3738 裁决候选/基线双侧 PASS
+（1730s/1088s）。本节以 fresh 双侧结果为终裁；若任一侧 rc=124，按 prep §3.3
+记 BLOCKED 并判 PARTIAL、不 FF，除非据该条替代口径（同 blob + 3738 裁决）留痕
+另裁——终稿写明所选口径与逐字记录。
 
 ## 4. FF 推 main 与部署车清单（待执行）
 
