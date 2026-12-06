@@ -252,6 +252,20 @@ chunk09a 先例**主动中止该轮**（不入账，原始进程已停），改�
 记 BLOCKED 并判 PARTIAL、不 FF，除非据该条替代口径（同 blob + 3738 裁决）留痕
 另裁——终稿写明所选口径与逐字记录。
 
+### 3.1 重段补跑（第四落点 executor `6057fc005b13` / bridge backend `colab-d`，load1 起点 2.66）
+
+跨落点合并总账口径（沿 provider prep §3 先例：旧落点已完段与新落点续跑段合并入
+总账、逐段注明落点）：定向与全量轻段账以第三落点 `5608afaded70` fresh 双侧读数
+为准（上节表，前两落点 partial 读数仅作一致性旁证、不入总账）；snt2-8、
+version_diff 与 full-03 flake 复裁在本落点 fresh 补跑。第三次会话迁移补记：
+`5608afaded70` 上 snt2-8 首轮（load1≈17-21、CPU 份额约 10%）中止不入账后，
+会话再迁移至本落点（前两落点轻段计时读数均与本报告上节表逐数一致）。
+
+- 候选 `full-snt2-8`：**rc=0，8 passed, 1 deselected in 782.91s**
+  （`tests/test_snt2_hazard_estimator.py --deselect …::test_version_diff`，
+  timeout 2400s 内完成）。基线 snt2-8、双侧 version_diff、full-03 复裁
+  逐字读数见后续分块补记（本段推送时点进行中）。
+
 ## 4. FF 推 main 与部署车清单（待执行）
 
 （骨架占位：FF 推 main 后 ls-remote 回读新 main 值；部署车清单逐项登记；
