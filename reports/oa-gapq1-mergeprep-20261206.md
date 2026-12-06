@@ -110,3 +110,9 @@
 | 全量 `tests/run_oa_wave3_full_suite.sh` | 进行中（同跑器/同 Node v22.23.4/隔离 OUT） | 待主侧完成后同法跑，计数与对称差在 seg2 终段回填 |
 
 （seg2 检查点；以下为终稿，待全量与 build 回读完成后定版。）
+
+### seg2 主侧全量已实测（候选侧进行中，本段先落盘保底）
+
+- main `cbf8b43…` 全量（本 relay 实测，耗时 1156s，runner 退出码 1 仅因下述 1 fail）：**645 tests / 643 pass / 1 fail / 1 skipped**，日志 sha256 前缀 `9c5c1aaed5d8113b`（155031 B）。
+- 唯一失败：`OBS-1: a successful retry clears the failure banner within ≤1.8s`（`oa_obs12_retry_banner`，实测延迟 2065ms > 1800ms 上限）——时序敏感用例、高负载【load≈20】下 flake 定性待候选侧同测对照与隔离重跑（见 seg2 终段处置）；Q1 零触该面。
+- skip 1：`A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]`（既有已知 skip，与 p1r 基线同名）。
