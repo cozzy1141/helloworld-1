@@ -22,3 +22,10 @@ DASH-NODATA-MERGE-DONE
 
 - Gate0 重证：凭据自 `/work/credstage/.git-credentials` 复制至 `~/.config/git/credentials`（0600），`git ls-remote https://github.com/stickland1101/bridge.git refs/heads/main` rc=0，头 `074bf148f65ba4ef948807cca1d8f22d3f5e3a60`（= 报告 s1/s2 两提交之上，无漂移，FF 续写）。
 - 实际后端：pi-remote（executor 租约），hostname `544bb8063315`；未使用租约残留 checkout，clone 自显式远端。
+
+## 3. 变更面（合入提交 950cbc2）
+
+- `git diff --name-only 0dc5f55..950cbc2`（变更文件清单，完整 5 个，无其他）：`internal/dash/page.go`、`internal/dash/three_pool.go`、`internal/dash/three_pool_nodata_fix_test.go`（新增）、`internal/dash/three_pool_sessions.go`、`reports/dash-nodata-fields-fix-20261206.md`（候选报告）。
+- `git show 950cbc2 --stat`：同上 5 文件，`5 files changed, 705 insertions(+), 18 deletions(-)`；双亲 `%P` = `0dc5f5545809d0aef235636050867ab525a9fcb9 0f87eeec0e4cee3a2cbfe382529dadfa935bf9ad`（祖先复核 `merge-base --is-ancestor` 双侧 rc=0）。
+- 与第 2 节呼应：变更面**不含 `internal/server`**、不含任何配置/门控/probe 文件，故第 2 节 `internal/server` 时序 flake 与本合入无关。
+- dash 修复落点逐文件：`page.go`（字段名对齐 `effective_start_p95_s`/`interruption_loss_min`、`percentValue` 百分比、`leaseTier`/`leaseCompare` 活租约优先、空态文案）、`three_pool.go`（`metricFor` 合并 events+params MedianRUL、`sortLeasesLiveFirst`、observed 空池 `近24h无会话`）、`three_pool_sessions.go`（EffectiveMinutes 口径注释）、`three_pool_nodata_fix_test.go`（7 个契约/回归测试，双侧 ok）。
