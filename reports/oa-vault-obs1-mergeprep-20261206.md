@@ -1,5 +1,5 @@
 # one-agent vault+OBS-1 收口合入准备（OA-VAULT-OBS1-MERGEPREP）
-# 状态：SKELETON（分段写入中，终稿标记见文末）
+# 状态：终稿（分段推送：骨架→seg1→seg2→seg3→seg4，终稿标记见文末）
 
 - 任务分支：prep/oa-vault-obs1-mergeprep-20261206（分支-only，禁写 main、禁部署、禁本地打包）
 - 显式远端：https://github.com/stickland1101/one-agent
@@ -125,5 +125,57 @@
 唯一 main 写者、逐刀「rebase→merge-tree→本地合入演练→双侧+定向→推 main→ls-remote 回读→部署对位→第6步」闭环后才开下一刀；T1 字段并集在 S4（Q1 落 `getTools?`）→S6（Q5 并 `thinkingLevel?` 两字段）→S7（Q4 并 `queues?/compaction?/onCompaction?`）逐级长大，每级回读 `GenerationTurnInput` 尾段全集；T2 复合只在 S7 写就复合合并代码并以「工具签名变+compaction 命中同回合」新定向用例钉住后方许合入（无此用例 Q4 不合）；Q6（S5）全程不碰 turn.ts，其与 turn 的唯一连带是 wave3 转录投影面，须在 S5 的 wave3 处置中与 Q1 装配面并集。任一在飞分支头在等待期漂移（seg1 已见 Q5/P1 lane 内推进），其合入刀以新头重跑本节全门，不得沿用本报告 03:11Z 快照的 rc 结论。
 
 
-## 待填章节（续）
-4-5 见后段。
+## seg4 本地 merge 演练、定向校验、冲突总登记与终判
+
+### 4.1 演练方法与结果（本 lane 实测，演练提交不推远端、不合 main）
+
+独立 worktree `/work/oa-mergeprep-rehearse`（自 `origin/main@cbf8b43` detached）：`git merge --no-ff --no-commit origin/prep/oa-vault-obs1-closeout-20261206` → **rc=0，Automatic merge went well，零冲突**；暂存面恰 16 文件（seg2 表）、`git diff --cached -- src tests worker public scripts` 为空；本地演练合并提交 `3b4051c`（仅存本地 reflog 面，**未推任何远端refs**），其树 `c5fa391e7e3926366b4202b2cb8b47d5b27e4dfd` **与 closeout 树逐值同**（后代合入的必然结果，恰证无第二来源改动混入）。演练后该 worktree 已 `git worktree remove --force` 拆除，本报告分支工作树 porcelain=0。
+
+### 4.2 定向校验（演练合入树上实跑；`npm ci --ignore-scripts` 273 包 rc=0，未跑构建/打包脚本）
+
+| 校验 | 结果 |
+|---|---|
+| `sha256sum -c …/screenshots.sha256`（screenshots 目录下） | **14/14 OK，rc=0**（03/06 同 sha 同面，并存登记） |
+| `npm run typecheck:app` | **rc=0**，无诊断输出 |
+| `bash tests/run_oa_vault_providerkey_write.sh` | **9/9 pass，fail 0**（K1–K9 含错口令拒、空 vault `NO_VERIFIER`、损坏 index 拒解锁） |
+| `bash tests/run_oa_vault_write_contract.sh` | **15/15 pass，fail 0** |
+| `bash tests/run_oa_secret_vault_wiring.sh` | **10/10 pass，fail 0，rc=0**（pipefail 直截） |
+| `bash tests/run_oa_obs1_stopretry_20261205.sh` | **1/1 pass，fail 0，rc=0**（Stop 落部分文本 + Retry 同快照重发） |
+
+逻辑注记：演练树 `src/tests` blob 与 main 逐值同（reports-only），故上述定向结果同为现 main 基线面；合入刀仍须按 seg3 在合入树上重跑全套件双侧（对称差=0），本 lane 未跑全量（NOT-TESTED，seg2 表）。
+
+### 4.3 冲突逐项总登记（本 lane merge-tree 全量实测面）
+
+| 对 | rc | 冲突文件/hunk | 本任务书处置 |
+|---|---|---|---|
+| main × closeout | 0 | ∅ | S1 直接合入（演练已证） |
+| closeout × Q1 候选 / × P1 verify / × Q6 / × Q5(seg1a) | 0 | ∅ | 文件面不交，序任意 |
+| main × Q6 / main × Q5(03:16 头) / × P1 verify | 0 | ∅ | 各自合入刀仍须 rebase 后重跑 |
+| main × Q4 | 1 | `wave3-app.tsx` 2 组（对 P1R 面） | S7 由 Q4 合入刀逐组并集 |
+| Q1 候选 × Q4 | 1 | `turn.ts` 1 组（T1+T2 同区）+ `wave3-app.tsx` 6 组 | S7：T1 并集 + T2 复合 prepareNextTurn（禁用朴素自动合并结果）+ T7 逐组并集 |
+| Q1 候选 × Q5(03:16 头 `5c22e57`) | 1 | `turn.ts` 1 组（T1）+ `wave3-app.tsx` 1 组（runGenerationTurn 传参面） | S6：T1 并集 + wave3 传参字段并集（`getTools`/`thinkingLevel` 两组可选字段同调用共存） |
+| Q4 × Q5(03:16 头) | 1 | `turn.ts` 1 组（T1）；wave3 自动合并无标记 | S7 在 S6 已落新 main 上重跑，T1 三方并集后自洽 |
+| Q5 × Q6 | 0 | ∅（`manager.ts` 两侧 hunk 不交之旧基实测） | S5/S6 序下以 rebase 后复核为准 |
+
+### 4.4 lane 内漂移补记（seg1 03:11Z 快照之后，终稿前重读 2026-12-06T03:16Z）
+
+- Q5 `d77171f→5c22e57`（seg1b）：新增 `wave3-app.tsx` +44 行（thinking-level `<select data-testid="thinking-level-select">` 选择面 + 生成调用传 `thinkingLevel`/`onThinkingLevelResolved`）。据此更新：Q5 文件面增 M `wave3-app.tsx`；候选×Q5 新增 wave3 1 组冲突（见 4.3）；seg3 S6 的「wave3 选择面未落地」一句以本补记为准（选择面已落地、其定向 runner 仍待 DONE 定名）。
+- P1 verify `8813223→4d6d5cd`（seg2 完成）：生产 bundle `Dijh9RIt` 与 `cbf8b43` 构建 `cmp` 逐字节同、worker 端点清单探活 PASS（其证据面 15 文件）；与本 lane seg2 的 GET 只读对位（同名同 sha 同标记计数）三方互证。3751 余 seg3–4 待填，S3 前置不变。
+- main `cbf8b43`、closeout `684f367`、Q1 候选 `c9f0424`、Q4 `d6abab6`、Q6 `d05e326` 于 03:16Z 重读未动。**在飞头持续漂移为常态结论**：本报告所有 rc/树值均为快照，合入刀必须以动手时刻 ls-remote 重跑 merge-tree 与双侧，不得引用本报告数值代替实测。
+
+### 4.5 终判表（本 lane 实测面）
+
+| 面 | 实测 | 判定 |
+|---|---|---|
+| Gate0 | 凭据复制（397 B）+ ls-remote 显式远端 rc=0 + 独占克隆 porcelain=0 + 骨架 `764138e` 先推回读 | PASS |
+| seg1 main 回读/漂移/交叉/turn.ts | main 漂移=0（03:11Z 与 03:16Z 两读同）；Q1 3743 / P1 3751 在飞面登记；T1–T7 逐项（T2 复合为唯一真语义冲突） | PASS |
+| seg2 closeout 文件面/禁区/生产只读 | 16 文件逐一对齐（src/tests 0）；禁区 4 类明列；prod GET P1–P6 与 closeout seg2b 逐值同；NOT-TESTED 5 面如实分栏 | PASS |
+| seg3 合入任务书 | 合入序 S1–S7（含 3751 先于代码部署的前置）、双侧对称差=0 口径+定向清单、合入后第6步 A 后端 B 面/C 切换窗/D 保留、串行序+回滚点 | PASS（成书；执行归合入刀） |
+| seg4 merge 演练+定向 | 本地 --no-ff 合入 rc=0 树 `c5fa391e…`、未推 main；sha 14/14、typecheck rc=0、定向 9+15+10+1 全 pass fail 0；冲突 9 对逐项登记 | PASS |
+| 纪律 | 分支-only（本分支分段推送：骨架 `764138e`→seg1 `ef963ac`→seg2 `d2583f3`→seg3 `aaf5147`→本终稿）；main 全程 `cbf8b43` 未写（各段 ls-remote 回读）；未部署、未本地打包（无 build-wave3-release/Docker；仅 `npm ci --ignore-scripts` 装依赖于演练树，已拆除）；未写生产密钥（本 lane 无 POST 面） | PASS |
+
+实际落点：后端 pi harness（`PI_MODEL=stealth/tinsel-alpha`、`PI_PROVIDER=gptload`），主机名 `76ba248c8f1c`；独占克隆 `/work/oa-mergeprep-20261206`。终稿 ls-remote 回读值以推送后收尾回读为准：`prep/oa-vault-obs1-mergeprep-20261206` 头须与本提交一致、`main` 须仍为 `cbf8b43d4d89d7f351197ee6c44913e4a10483d5`。
+
+缺口（NOT-TESTED，不计入冒称）：全套件双侧本 lane 未跑（合入刀按 seg3 跑）；prod POST `/api/proxy`·`/api/logs/ingest` 与浏览器真任务本 lane 未测（closeout seg2 引证）；真实密钥生成/真实长流 Stop 未测（R2/R3，仅真实凭据 lane）；Q5 定向 runner 待其 DONE 定名。以上缺口均已在 seg2/seg3 转化为合入刀门禁，不构成任务书本身的未完成项。
+
+OA-VAULT-OBS1-MERGEPREP-DONE
