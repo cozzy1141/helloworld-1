@@ -33,11 +33,41 @@ export const DEFAULT_GATEWAY_BASE_URL = "https://jpn.cdn.moxuna.com/v1";
 export const DEFAULT_PROVIDER = "deepseek";
 export const DEFAULT_MODEL_ID = "deepseek-flash";
 
+/**
+ * Thinking levels understood by the settings surface (OA-GAP-Q5). Mirrors
+ * pi-ai's `MODEL_THINKING_LEVELS` order: `off` first, then increasing
+ * effort. A level outside this set is never persisted — `loadSettings`
+ * normalizes unknown/legacy values back to `"off"`.
+ */
+export const APP_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type AppThinkingLevel = (typeof APP_THINKING_LEVELS)[number];
+export const DEFAULT_THINKING_LEVEL: AppThinkingLevel = "off";
+
+export function isAppThinkingLevel(value: unknown): value is AppThinkingLevel {
+  return typeof value === "string" && (APP_THINKING_LEVELS as readonly string[]).includes(value);
+}
+
+/** Any non-recognized value (missing/legacy/corrupt) degrades to `"off"`, loudly typed but never thrown. */
+export function normalizeThinkingLevel(value: unknown): AppThinkingLevel {
+  return isAppThinkingLevel(value) ? value : DEFAULT_THINKING_LEVEL;
+}
+
+/**
+ * Levels offerable for a model, by catalog capability: a reasoning model
+ * offers the full ladder; anything else offers only `"off"` (its turn will
+ * clamp any stray non-off selection back to `"off"` and say so).
+ */
+export function thinkingLevelOptions(reasoning: boolean | undefined): AppThinkingLevel[] {
+  return reasoning ? [...APP_THINKING_LEVELS] : ["off"];
+}
+
 export interface AppSettings {
   provider: string;
   modelId: string;
   /** OpenAI-compatible base URL; requests are sent through same-origin /api/proxy. */
   baseUrl: string;
+  /** Persisted thinking level (OA-GAP-Q5). Non-secret; survives reload like provider/modelId. */
+  thinkingLevel: AppThinkingLevel;
   /**
    * User-supplied key. Never logged, never written to localStorage and never
    * serialized; it lives in the session `SecretSink` only (contract W1).
@@ -53,6 +83,8 @@ export interface ModelOption {
   costSource?: string;
   asOf?: string;
   vision?: boolean;
+  /** Catalog `reasoning` capability (OA-GAP-Q5): drives which thinking levels the panel offers. */
+  reasoning?: boolean;
 }
 
 /**
@@ -63,6 +95,7 @@ export interface PersistedAppSettings {
   provider: string;
   modelId: string;
   baseUrl: string;
+  thinkingLevel: AppThinkingLevel;
 }
 
 export interface SettingsStorage {
@@ -75,6 +108,7 @@ export function defaultSettings(): AppSettings {
     provider: DEFAULT_PROVIDER,
     modelId: DEFAULT_MODEL_ID,
     baseUrl: DEFAULT_GATEWAY_BASE_URL,
+    thinkingLevel: DEFAULT_THINKING_LEVEL,
     apiKey: "",
   };
 }
@@ -109,6 +143,7 @@ export function modelOptions(snapshot: CatalogSnapshot = catalogSnapshot()): Mod
         costSource: model.costSource,
         asOf: model.asOf,
         vision: model.vision,
+        reasoning: model.reasoning,
       });
     }
   }
@@ -122,7 +157,12 @@ export function modelOptions(snapshot: CatalogSnapshot = catalogSnapshot()): Mod
 
 /** Public projection: the exact bytes that may be persisted (no `apiKey`). */
 export function persistedSettings(settings: AppSettings): PersistedAppSettings {
-  return { provider: settings.provider, modelId: settings.modelId, baseUrl: settings.baseUrl };
+  return {
+    provider: settings.provider,
+    modelId: settings.modelId,
+    baseUrl: settings.baseUrl,
+    thinkingLevel: normalizeThinkingLevel(settings.thinkingLevel),
+  };
 }
 
 /**
@@ -176,6 +216,7 @@ export function loadSettings(
     provider,
     modelId,
     baseUrl: baseUrl.replace(/\/$/, ""),
+    thinkingLevel: normalizeThinkingLevel(parsed.thinkingLevel),
     apiKey: secrets.get(SETTINGS_CREDENTIAL_KEY) ?? "",
   };
 

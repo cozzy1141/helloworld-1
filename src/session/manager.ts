@@ -28,6 +28,7 @@ import {
   type BranchSummaryEntry,
   type EntryTimestamp,
   type MessageEntry,
+  type MetadataEntry,
   type SessionEntry,
   type SessionState,
   type TranscriptMessage,
@@ -174,6 +175,46 @@ export class SessionManager {
     });
     appendEntry(this.state, entry);
     return entry;
+  }
+
+  /**
+   * OA-GAP-Q5 producer for Pi's `thinking_level_change` metadata entry.
+   * This is the first production writer of that entry type: `entries.ts`
+   * already parses/renders it and `SessionTree` already displays it, but
+   * nothing emitted it before. The level is stored verbatim (validation
+   * against the settings ladder lives in `providers/settings.ts`); the
+   * resolved/clamped level, not the raw request, is what callers append.
+   */
+  appendThinkingLevelChange(thinkingLevel: string): MetadataEntry {
+    const entry: MetadataEntry = {
+      type: "thinking_level_change",
+      id: newId("thinking"),
+      parentId: this.state.leafId,
+      timestamp: new Date().toISOString(),
+      thinkingLevel,
+    };
+    appendEntry(this.state, entry);
+    return entry;
+  }
+
+  /**
+   * OA-GAP-Q5 reader: the thinking level in force on the active branch —
+   * the latest `thinking_level_change` entry on the root→leaf path, or
+   * `"off"` when the branch never recorded one. Walking the active branch
+   * (not the flat list) makes replay semantics branch-correct: reverting
+   * past a change restores the earlier level. This is the restore half of
+   * "replay restores the level" (acceptance ②).
+   */
+  currentThinkingLevel(): string {
+    const branch = this.activeBranch();
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i];
+      if (entry.type === "thinking_level_change") {
+        const level = (entry as MetadataEntry).thinkingLevel;
+        return typeof level === "string" && level ? level : "off";
+      }
+    }
+    return "off";
   }
 
   /**

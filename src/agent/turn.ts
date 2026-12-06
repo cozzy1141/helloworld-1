@@ -36,7 +36,9 @@ import {
   type AgentTool,
   type StreamFn,
 } from "@earendil-works/pi-agent-core";
+import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import type { Model } from "@earendil-works/pi-ai";
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 
 import { adaptTool } from "./agent.ts";
 import type { AgentQueues } from "./queues.ts";
@@ -100,6 +102,28 @@ export interface GenerationCompactionOutcome {
   firstKeptMessageIndex?: number;
 }
 
+/**
+ * Outcome of resolving a requested thinking level against a model's
+ * pi-ai capability surface (OA-GAP-Q5). `clamped` is the structured,
+ * non-silent signal: when true the caller must surface the fallback.
+ */
+export interface ThinkingLevelResolution {
+  requested: ModelThinkingLevel;
+  resolved: ModelThinkingLevel;
+  supported: ModelThinkingLevel[];
+  clamped: boolean;
+}
+
+export function resolveThinkingLevel(
+  model: Model<any>,
+  requested: ModelThinkingLevel | undefined,
+): ThinkingLevelResolution {
+  const req: ModelThinkingLevel = requested ?? "off";
+  const supported = getSupportedThinkingLevels(model);
+  const resolved = clampThinkingLevel(model, req);
+  return { requested: req, resolved, supported, clamped: resolved !== req };
+}
+
 export interface GenerationTurnInput {
   model: Model<any>;
   systemPrompt: string;
@@ -135,7 +159,17 @@ export interface GenerationTurnInput {
   compaction?: GenerationCompactionOptions;
   /** Q4: notified for every compaction that actually changed the context. */
   onCompaction?: (outcome: GenerationCompactionOutcome) => void;
+  /**
+   * OA-GAP-Q5: requested thinking level. Optional by design — absent means
+   * `"off"`, byte-identical to the pre-Q5 behaviour (the Q1/Q4
+   * coordination surface; see reports/oa-gap-q5-20261206.md). Resolved
+   * through pi-ai `clampThinkingLevel` against the model's own capability.
+   */
+  thinkingLevel?: ModelThinkingLevel;
+  /** Fired once when the requested level had to be clamped/fallen back. Never silent. */
+  onThinkingLevelResolved?: (resolution: ThinkingLevelResolution) => void;
 }
+
 
 interface ContextCompactionResult {
   messages: AgentMessage[];
@@ -276,11 +310,19 @@ export async function runGenerationTurn(input: GenerationTurnInput): Promise<Age
           ...input.messages,
         ];
 
+  // OA-GAP-Q5 + Q1/Q4 coordination: the resolved level replaces the former
+  //恒 `thinkingLevel: "off"` literal. With no input the resolution is
+  // exactly "off" (Q4's no-input verbatim contract holds); with a request
+  // pi-ai clamps it to the model's supported set and the fallback is
+  // reported through the callback instead of being swallowed.
+  const thinkingResolution = resolveThinkingLevel(input.model, input.thinkingLevel);
+  if (thinkingResolution.clamped) input.onThinkingLevelResolved?.(thinkingResolution);
+
   const agent = new Agent({
     initialState: {
       systemPrompt: input.systemPrompt,
       model: input.model,
-      thinkingLevel: "off",
+      thinkingLevel: thinkingResolution.resolved,
       messages,
       tools,
     },
