@@ -112,3 +112,9 @@
 {"side": "candidate", "file": "test_supply_policy.py", "rc": 0, "timeout": false, "dur_s": 56.4, "passed": 42, "failed_ids": [], "failed_n": 0, "tail": ["..........................................                               [100%]", "42 passed in 3.94s"]}
 {"side": "baseline", "file": "test_survival_log.py", "rc": 0, "timeout": false, "dur_s": 70.5, "passed": 17, "failed_ids": [], "failed_n": 0, "tail": [".................                                                        [100%]", "17 passed in 7.11s"]}
 {"side": "candidate", "file": "test_survival_log.py", "rc": 0, "timeout": false, "dur_s": 69.2, "passed": 17, "failed_ids": [], "failed_n": 0, "tail": [".................                                                        [100%]", "17 passed in 10.35s"]}
+{"side": "baseline", "file": "test_uploads.py", "rc": 0, "timeout": false, "dur_s": 18.1, "passed": 12, "failed_ids": [], "failed_n": 0}
+{"side": "candidate", "file": "test_uploads.py", "rc": 0, "timeout": false, "dur_s": 20.2, "passed": 12, "failed_ids": [], "failed_n": 0}
+{"side": "baseline", "file": "test_vault_backup.py", "rc": 0, "timeout": false, "dur_s": 20.4, "passed": 30, "failed_ids": [], "failed_n": 0}
+{"side": "candidate", "file": "test_vault_backup.py", "rc": 0, "timeout": false, "dur_s": 25.3, "passed": 30, "failed_ids": [], "failed_n": 0}
+{"side": "baseline", "file": "test_waf_exempt.py", "rc": 0, "timeout": false, "dur_s": 31.1, "passed": 9, "failed_ids": [], "failed_n": 0}
+{"side": "candidate", "file": "test_waf_exempt.py", "rc": 0, "timeout": false, "dur_s": 31.8, "passed": 9, "failed_ids": [], "failed_n": 0}

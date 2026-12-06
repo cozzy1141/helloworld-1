@@ -91,11 +91,24 @@ queue。**queue**：完全保留 AB 时语义（含 restart 13h 不封顶，存�
 | `…test_bridge_sync_chunks_via_tunnel_stdin_no_kernel` | kernel_id=None 时 sync 全程隧道：3 分片经 stdin 拼接等于 b64 原 blob、零 sync kernel cell |
 | `ServeClientTest` ×2 | HMAC v2 独立拼串核对 + 本地假 serve 真实 HTTP 往返（health 文档、exec NDJSON、签名头逐字） |
 
-全量双侧对账（待本段补入终值）：baseline `11ea578` vs candidate
-`53977de`（代码面 `a707f89`，其后仅报告提交），60 测试文件逐文件
-`timeout 180 pytest -q -p no:randomly` 双侧同解释器交错重跑，
-FAILED nodeid 集合对称差与 timeout 集合为判据，基线 26F/1347P 量级
-以同步重跑为准。定向在三台迁移 executor 上复证同为 101P。
+全量双侧对账（终值）：baseline `11ea578` vs candidate `53977de`
+（代码面 `a707f89`，其后仅报告/检查点提交），60 文件逐文件
+`pytest -q -p no:randomly --tb=short`（文件级 200s 超时）双侧同解释器
+交错重跑；原始进度逐行存 `reports/colab-bootstrap-maint-20261206-bilateral-progress.jsonl`
+（会话迁移三次，检查点分段续跑，共 120 行）。
+
+| 侧 | 结果 |
+| --- | --- |
+| baseline `11ea578` | 26F / 1338P，超时集 `{test_snt2_hazard_estimator.py}` |
+| candidate `53977de` | 26F / 1350P，超时集同上；ΔP=+12 恰为本刀新增定向测试 |
+| 失败集原始对称差 | 2（仅 test_cpu_runner 两条计时测试对调：baseline 挂 `test_timeout_kills_whole_process_group`、candidate 挂 `test_abort_event_terminates_quickly`） |
+| 稳定共同失败集 | 25 条双侧逐字同集（colab_auth 7、run_remote 5、login_start 4、login_finish 3、env_report 2、remote_runner 2、admin_app 1、config 1，均为本机缺凭据/依赖类） |
+
+cpu_runner 对调定性为负载 flake 并重跑对账：该文件双侧各重跑 2 次——
+baseline 先后挂 timeout、abort 两条后干净通过，candidate 两次干净
+19P；本刀 diff 不含 cpu_runner（仅 executor_lease/serve_client/
+admin_app/executor_lease 测试四文件）。同步重跑口径下失败集对称差为 0，
+超时集对称差 0。定向在四台迁移 executor 上复证同为 101P。
 
 ## Seg4 修复后 A/B 复验计划（预登记，本刀不执行、不部署）
 
