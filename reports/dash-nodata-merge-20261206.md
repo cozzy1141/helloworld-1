@@ -17,3 +17,8 @@ DASH-NODATA-MERGE-DONE
 - 失败集（`grep '^--- FAIL'` 去时长排序去重）原文：base FAIL 集为空（0 行）；merge FAIL 集为空（0 行）。
 - 对称差原文：`comm -3 fails-base fails-merge` 输出为空，`symdiff_lines=0`。
 - flake 定性：本轮双侧全量一次即全绿、对称差 0；此前同环境的全量首跑曾出现 `internal/server` 进程树清理测试（`TestDestroyKillsEscapedProcess` 10s 超时等）时序抖动，隔离复跑 3 次双侧均 rc=0、包级复跑双侧均 rc=0——定性为全量负载下的时序 flake，且该合入变更面不含 `internal/server`（见第 3 节），与本次 dash 修复无关。
+
+## 续跑基线确认（conv3963 续跑）
+
+- Gate0 重证：凭据自 `/work/credstage/.git-credentials` 复制至 `~/.config/git/credentials`（0600），`git ls-remote https://github.com/stickland1101/bridge.git refs/heads/main` rc=0，头 `074bf148f65ba4ef948807cca1d8f22d3f5e3a60`（= 报告 s1/s2 两提交之上，无漂移，FF 续写）。
+- 实际后端：pi-remote（executor 租约），hostname `544bb8063315`；未使用租约残留 checkout，clone 自显式远端。
