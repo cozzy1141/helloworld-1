@@ -7,7 +7,12 @@
 
 ## Gate0 凭据自证
 
-（待填）
+- 凭据自 /work/credstage/.git-credentials 复制到 ~/.config/git/credentials 与 ~/.git-credentials（600），credential.helper=store；未打印任何密钥。
+- GIT_TERMINAL_PROMPT=0 git ls-remote 三头 rc=0：
+  - main = d1508f9ccda3bf7cbddbb1de77a3d056f79c0b97（== 前提，无漂移）
+  - fix/acp-stopreason-valid-20261206 = b7aca3b3d362e198a5748708b784da3a54748c2b
+  - verify/acp-stopreason-valid-20261207 = 3be9bfc128dffdca0c3008b23c98fdad50bfd71a
+- Go 1.27.0 已就位（无需安装）。Gate0 PASS。
 
 ## S1 祖先与差异审计
 
@@ -51,8 +56,14 @@
 
 ## S4 推 main 与 Actions/GHCR 登记
 
-（待填）
+- 推 main：git push origin HEAD:main（非 force），d1508f9..ea7a653
+- 回读：refs/heads/main = ea7a653fc90d13ab77eb2a01f54ad8dca4074224（== 本地合入头）
+- GitHub Actions：Docker images workflow run 47710400910，branch=main，head_sha=ea7a653，event=push，status=in_progress（created 2026-12-06T22:29:29Z）
+- GHCR：bridge-control/bridge-relay :ea7a653 尚未出现（manifest 404；对照 :d1508f9 为 200，查询方法有效）。仅登记，不部署、不重启、不改启用门/probe/spec。
 
 ## S5 合入后下一步
 
-（待填）
+- 监督 GHCR 车：等 Docker images run 47710400910 完成、:ea7a653 镜像就绪并核 rev 标签后拉取/部署（本 lane 不部署）。
+- 0.1.27 发布车：镜像就绪后发布。
+- 重试注入 step6：发布后注入重试场景复验。
+- transcript-sync 排其后，注意 PyYAML 依赖提醒。
