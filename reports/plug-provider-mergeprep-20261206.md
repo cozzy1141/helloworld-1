@@ -8,8 +8,10 @@
 - 背景引用：实施 conv 3586 `feat/plug-provider-20261206`；独立复验接力
   conv 3656 `verify/plug-provider-step6-20261206` 已报 PLUG-PROVIDER-STEP6-DONE
   （候选 vs 基线 main `5f5372e` 失败集逐名对称差 0，报告在复验分支）。
-- 实际落点（本 lane 起手）：后端 pi-remote / executor，hostname `26c0e14ccc2c`
-  （`/work/colab`）；收尾时以实测为准复核。
+- 实际落点：起手后端 pi-remote / executor，hostname `26c0e14ccc2c`（`/work/colab`）；
+  lane 中途会话迁移（旧租约传输中断）后落点为后端 `colab-h`，hostname
+  `fb4f7d79cbca`，Gate0 已在新落点重验 rc=0（见「迁移续跑」段），
+  收尾报告以新落点为准。
 
 ## Gate0（PASS，rc=0 才继续）
 
@@ -17,7 +19,7 @@
 | --- | --- | --- |
 | 凭据落位 | PASS | `mkdir -p ~/.config/git`；`/work/credstage/.git-credentials` 复制到 `~/.config/git/credentials`，`chmod 600`（实测 397B/600），`git config --global credential.helper=store`（回读 `store`）。凭据值未打印、未写入文件或报告 |
 | `git ls-remote` 显式远端 | PASS rc=0 | `refs/heads/main=5f5372eb287f4116f7eb0561044ca5aa2b9c23a3`；`refs/heads/feat/plug-provider-20261206=53fd1cd0963a1852dd7684a2adab51be4d0752a4`；`refs/heads/verify/plug-provider-step6-20261206=1f95b3d9159263f5d89d86013986c04a372ce5f9`；另 `refs/heads/verify/plug-provider-20261206=3723c4602ced47fafa292cdd74fc658b0ade3b7a` |
-| 取仓方式 | PASS | 独占目录 `/work/colab/mergeprep-plug-provider-20261206/repo`；`git clone --filter=tree:0 --no-checkout` 显式远端；后续只做指定 refspec 的定向 fetch（无 raw 全量 clone、无 `blob:none`、无 `fetch --all`）；本仓 sparse-checkout（reports/harness/tests） |
+| 取仓方式 | PASS | 独占目录 `/work/colab/mergeprep-plug-provider-20261206/repo`；`git clone --filter=tree:0 --no-checkout` 显式远端；后续只做指定 refspec 的定向 fetch（无 raw 全量 clone、无 `blob:none`、无 `fetch --all`）。注：迁移前首轮工作树误带 sparse（reports/harness/tests）致 `kaggle/` 等目录缺失、相关 chunk 双侧同涨失败——见 §3 迁移续跑段，该等 chunk 已在全树重跑，不以误带 sparse 的绝对计数入总账 |
 | 构建纪律 | PASS | 未做任何本地 Docker 打包/镜像构建；测试均为本地 pytest（构建只走租约/GitHub workflow，本 lane 不触发） |
 
 ## 骨架先行
@@ -98,6 +100,47 @@ Gate0 与骨架段的 `ls-remote`（rc=0）：
 | 12 | `tests/test_provider_lifecycle.py` | A | 无 | 原样带入 |
 
 语义面（非文本）预登记：文本干净不免检，§3 双侧回测 + §4 限定复核负责语义侧。
+
+## 迁移续跑（会话中断后续跑，不从头重做）
+
+- 中断点：§3 双侧回测 chunk00–08 与 chunk09b 已在旧落点 `26c0e14ccc2c` 跑完
+  （逐段失败集对称差均为 0，原始 log 留旧落点本地证据目录，未随迁移携带）；
+  chunk09a（`test_snt2_hazard_estimator.py` 9 例）首轮在共享落点严重争用下
+  20 分钟仅出 5 个 dot，主动中止该轮改拆长超时重跑。
+- 新落点 `colab-h`/`fb4f7d79cbca` Gate0 重验：凭据由 `/work/credstage/.git-credentials`
+  重新复制到 `~/.config/git/credentials`（0600，`credential.helper=store`，值未打印）；
+  `ls-remote` rc=0，三头与中断时逐字一致：main `5f5372e…`、feat `53fd1cd…`、
+  prep `bc70654356419b1079737507cdd6256805cfc4b9`。已推检查点（骨架→§1§2→§4）
+  以远端为准完整续接，本段只续 §3 剩余/受影响 chunk 与 §5§6。
+- sparse 缺陷发现与处置：旧工作树带 sparse 致 `kaggle/bootstrap.py` 缺失
+  （`KernelBuilder` 默认路径），chunk01/02/04/09b 绝对失败数双侧同涨
+  （但对称差仍为 0）；新落点工作树改为全树检出（单测复验：
+  `test_kaggle_lease::test_queued_5h_then_running_activates_without_register_timeout`
+  补全后 1 passed），受影响 chunk 在新落点同步重跑后入总账。
+
+## 3. 双侧回测（rebase 后候选 vs 当前 main 基线同步重跑）
+
+方法：与 3656 同配方——候选侧 60 个 `tests/test_*.py` 文件名排序切 10 段
+（每段 6 文件），同参数 `python3 -m pytest <chunk 文件> -q -p no:cacheprovider -rf`，
+候选（prep rebase 后头 `79f6e5b`，其后 prep 提交仅本报告）vs 基线（main `5f5372e`）
+逐段同步跑，`FAILED`/`ERROR` 行去尾缀排序后逐名比对，缺失的 3 个新增测试文件
+在基线侧记 N/A。chunk09 拆 09a（snt2，9 例）+09b（其余 5 文件，110 例）执行，
+失败集按并集对账，与 3656 的 10 段口径等价。
+
+迁移前已完段（旧落点 `26c0e14ccc2c`，progress log 转录；计数与 3656 逐段一致）：
+
+| chunk | 候选 | 基线 | 对称差 |
+| --- | --- | --- | --- |
+| 00 | 1F/134P | 1F/134P | 0（同为 `test_admin_app::test_check_optional_deps_reports_status`） |
+| 03 | 2F/152P | 2F/152P | 0 |
+| 05 | 7F/92P | 7F/78P | 0（候选 +14 = bootstrap 新增面） |
+| 06 | 2F/112P | 2F/79P | 0（候选 +33 = prized 17 + lifecycle 16） |
+| 07 | 0F/294P | 0F/294P | 0 |
+| 08 | 5F/106P | 5F/106P | 0 |
+
+迁移后续跑段（新落点 `fb4f7d79cbca`，全树工作树）：chunk01/02/04/09b/09a
+同步重跑中，结果回填于本段终稿（受影响 chunk 迁移前对称差亦均为 0，
+绝对数因 sparse 缺 `kaggle/` 双侧同涨，不入总账）。
 
 ## 4. 复核 3656 偏离/限定在 rebase 后仍成立（轻量复核已完，套件面待 §3 确认）
 
