@@ -80,3 +80,16 @@ Gate0 结论: PASS
 - 无参 `--check` 在本执行端宿主如实失败：`找不到 admin 进程，也无法定位 /opt/bridge-bin/bridge`（该暂存面在控制面，本宿主无 /opt/bridge-bin）——未伪造默认路径结果。
 - 以回读字节做等价 dry-run：`TARGET=/tmp/memstep6-evidence/bridge-dl bash harness/stage_bridge_bin.sh --check` → rc=0，输出 `version: bridge f0f697a`、`sha256: 4cfc0f3b…`、` /dl/bridge/4cfc0f3b… -> HTTP 200`。脚本 `--check` 分支仅执行 version/sha256/curl，未写目标文件；本块未执行 `--rollback`/`--from-*`，未重启 admin/relay/serve。
 块5 结论: PASS（/dl 与新租约字节、stage --check dry-run 三面成立；health 抽查按上述限定口径只读完成）
+
+## 块6 终稿定性（独立复验，只测不修）
+- D1: PASS。未预过滤直调 `poolDecidePinMem`/准入入口透出 `resource_pressure_mem`（6900>6800），整池被过滤时保留 `pin_mismatch`/`pin_generation_mismatch`，生产 preflight 预过滤路径零改动且回归全过。
+- D3: PASS。PIN+MEM 常驻 6 用例复跑全过，strict/prefer × 放行/拒绝/代次/预留边界齐全，含投影字段与预留记账断言。
+- D5: PASS。`defaultConfigPath` $HOME命中/生产collin回退/缺配置报$HOME路径三档与 `BRIDGE_CONFIG` 最高优在单元与二进制 e2e 均成立，fakehome 不写租约。
+- 双侧对账: PASS。候选（正式跑时 verify `8729eb4…`，代码=`2adf6cc…`）与基线 main `7b4adb2…` 同步全量重跑同为 51 包名单、47 ok+4 无测试包、rc 均为 0，包级与用例级失败集对称差=0；无 flake 触发，未以隔离/重复定性冒充。首轮稀疏不全的作废跑已在块4 如实登记。
+- D4: PASS（限定口径见块5）。`/dl/bridge/4cfc0f3b…` 全量回读 200+`X-Bridge-Sha256`、11542688B sha 与URL一致且与本新租约（colab-h，staging后bootstrap）安装字节逐字节相同；`stage_bridge_bin.sh --check` 以回读字节 dry-run rc=0（无参默认路径在本宿主不可达已如实登记）；mem_* health 面以同版代码/测试/本机同源采样只读抽查，未冒充控制侧HTTP字面回读。
+- 相邻未修项（登记，不属被验面）：实施报告载明的 `defaultLogPath()` 与 `cmd/acp-remote` 同名配置 helper 本次未复验、未改动。
+- 纪律：分支-only `verify/mem-d135-d4-step6-20261206`，未写 main、未部署、未真回滚、未重启任何服务；测试二进制仅为本机 /tmp 临时产物。逐块 push 并 ls-remote 回读，骨架 `be5f396…` 起各块头均回读一致，终稿头以 push 后 ls-remote 回读为准。
+- 落点：hostname `fb4f7d79cbca`，后端 `PI_PROVIDER=gptload`，`PI_MODEL=stealth/tinsel-alpha`（pi harness）；被验头 candidate=`2adf6cc9bed1b6b51f63a801feea7867f9a51a05`，基线 main=`7b4adb2c96f30f56a307c8b1153a6b79f3e8e33b`，D4 分支=`e89bbfab4ad11f9d7b752f981b723735264d58aa`。
+- 后续：verdict PASS 后 MEM 合入准备排 bridge 串行（本 lane 不合入）。
+
+MEM-D135D4-STEP6-PASS
