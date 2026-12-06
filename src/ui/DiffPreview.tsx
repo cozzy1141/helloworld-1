@@ -13,7 +13,7 @@
  * Ownership: UI group.
  */
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import type { ReactElement } from "react";
 
 export interface FileChange {
@@ -214,8 +214,16 @@ export interface DiffPreviewProps {
 
 export function DiffPreview(props: DiffPreviewProps): ReactElement {
   const { changes, decisions, onApply, title = "Proposed changes", defaultCollapsed = false, contextLines } = props;
-  const diffs = useMemo(() => computeDiffs(changes, contextLines), [changes, contextLines]);
-  const totals = useMemo(() => summarizeDiffs(diffs), [diffs]);
+  // Deliberately NOT memoized on `changes` identity: the host shell owns a
+  // single stable array for the session and mutates it in place (push on
+  // propose, splice on apply — see createWave3Services in wave3-app.tsx).
+  // An identity-keyed useMemo froze this preview at its mount-time contents
+  // (browser walk OA-GAPQ3-R1: the panel kept rendering "No changes" while a
+  // proposed change sat in the array, even though Apply could land it).
+  // computeDiffs is a pure line diff over the current contents; the lists
+  // here are one agent turn's files, so recomputing per render is cheap.
+  const diffs = computeDiffs(changes, contextLines);
+  const totals = summarizeDiffs(diffs);
   const [accepted, setAccepted] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
     for (const change of changes) initial[change.path] = decisions?.[change.path] !== false;

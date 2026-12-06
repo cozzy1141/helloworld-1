@@ -1,0 +1,404 @@
+{
+  "meta": {
+    "startedAt": "2026-12-06T01:58:22.548Z",
+    "bundle": "assets/wave3-app-Cv1sLfYu.js",
+    "transport": "production-default vault bundle; local /api/proxy stand-in (scripted OpenAI-compatible SSE); no prod gateway, no real key",
+    "upstreamBase": "https://upstream.invalid/v1",
+    "providerModel": "deepseek/deepseek-flash",
+    "sentinel": "notes/sentinel.md",
+    "base": "http://127.0.0.1:41387",
+    "landedBytes": "beta sentinel\nsecond line\n",
+    "consoleErrors": [],
+    "finishedAt": "2026-12-06T01:59:18.217Z",
+    "pass": true
+  },
+  "checks": [
+    {
+      "id": "1.nav",
+      "desc": "candidate bundle served and mounted",
+      "pass": true,
+      "detail": "status=200"
+    },
+    {
+      "id": "2.opfs",
+      "desc": "OPFS VFS wired into services (terminal line)",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "3.seed",
+      "desc": "sentinel seeded into OPFS fixture",
+      "pass": true,
+      "detail": "true"
+    },
+    {
+      "id": "4a.vault",
+      "desc": "vault initialized and unlocked through its own panel",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "4.model",
+      "desc": "real registry model selected in UI",
+      "pass": true,
+      "detail": "selected=\"deepseek/deepseek-flash\""
+    },
+    {
+      "id": "4b.settings",
+      "desc": "gateway base + fake key typed into real settings inputs",
+      "pass": true,
+      "detail": "base=https://upstream.invalid/v1 keyLen=26"
+    },
+    {
+      "id": "5.preview-reject",
+      "desc": "first edit proposal shows approval preview with diff",
+      "pass": true,
+      "detail": "writenotes/sentinel.md· edit--- a/notes/sentinel.md +++ b/notes/sentinel.md -alpha sentinel -second line +beta sentinel +second lineApproveReject"
+    },
+    {
+      "id": "6.reject-click",
+      "desc": "human clicked Reject on first proposal",
+      "pass": true,
+      "detail": "via=[data-testid=\"approval-reject\"]"
+    },
+    {
+      "id": "7.repropose",
+      "desc": "model re-proposes edit after rejection; readback still alpha",
+      "pass": true,
+      "detail": "proxySeq=4 text=writenotes/sentinel.md· edit--- a/notes/sentinel.md +++ b/notes/sentinel.md -alpha sentinel -second line +beta sentinel "
+    },
+    {
+      "id": "8.approve-click",
+      "desc": "human clicked Approve on second proposal",
+      "pass": true,
+      "detail": "via=[data-testid=\"approval-approve\"]"
+    },
+    {
+      "id": "9.turnA",
+      "desc": "turn A completes with landed edit",
+      "pass": true,
+      "detail": "EDIT_DONE: sentinel updated after approval."
+    },
+    {
+      "id": "10.diffpreview",
+      "desc": "DiffPreview shows proposed change identical to landed bytes",
+      "pass": true,
+      "detail": "Proposed changes1 file · +1 -1Accept all▾notes/sentinel.md+1 -1acceptedAcceptReject@@ -1,2 +1,2 @@1-alpha sentinel1+beta sentinel22 second line1/1 file selected"
+    },
+    {
+      "id": "11.apply",
+      "desc": "DiffPreview Apply lands to VFS with terminal receipt",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "12.readback-turn",
+      "desc": "second turn reads file back via model tool",
+      "pass": true,
+      "detail": "READBACK_DONE: beta sentinel confirmed."
+    },
+    {
+      "id": "13.terminal",
+      "desc": "terminal records read/edit tool executions",
+      "pass": true,
+      "detail": " Wave 3 shell ready · MCP via Worker (Streamable HTTP) · sandbox = WebContainer/Pyodide 工作区 VFS 已接入 OPFS（文件工具 read/list/grep/find/write/edit 可用） user ▸ Read notes/sentinel.md and change alpha to beta.$$ tool read {\"path\""
+    },
+    {
+      "id": "14.gateway-envelope",
+      "desc": "7 proxied requests: frozen envelope, fake-key auth, stable session uuid, six file tools declared, scripted step expectations hold",
+      "pass": true,
+      "detail": "count=7 steps=1:?,2:true,3:true,4:true,5:true,6:?,7:true"
+    },
+    {
+      "id": "15.no-new-routes",
+      "desc": "browser touched no route besides static assets and pre-existing POST /api/proxy",
+      "pass": true,
+      "detail": "nonStatic=[{\"method\":\"POST\",\"path\":\"/api/proxy\",\"atMs\":41588},{\"method\":\"POST\",\"path\":\"/api/proxy\",\"atMs\":41851},{\"method\":\"POST\",\"path\":\"/api/proxy\",\"atMs\":42842},{\"method\":\"POST\",\"path\":\"/api/proxy\",\"atMs\":42984},{\"method\":\"POST\",\"path\":\"/api/proxy\",\"atMs\":44114},{\"method\":\"POST\",\"path\":\"/api/proxy\",\"atMs\":48096},{\"method\":\"POST\",\"path\":\"/api/proxy\",\"atMs\":48229}]"
+    },
+    {
+      "id": "16.opfs-readback",
+      "desc": "independent OPFS read returns landed beta bytes verbatim",
+      "pass": true,
+      "detail": "\"beta sentinel\\nsecond line\\n\""
+    },
+    {
+      "id": "17.no-page-errors",
+      "desc": "no uncaught page errors",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "id": "18.no-failed-requests",
+      "desc": "no hard request failures; ERR_ABORTED entries only on completed /api/proxy segments",
+      "pass": true,
+      "detail": "hard=[] benignAborts=[{\"atMs\":48202,\"segment\":6}]"
+    }
+  ],
+  "proxy": [
+    {
+      "step": 1,
+      "atMs": 41601,
+      "lastToolPreview": "",
+      "expect": "initial turn, no tool result consumed yet",
+      "envelopeUrl": "https://upstream.invalid/v1/chat/completions",
+      "authorizationPresent": true,
+      "authorizationIsFakeKey": true,
+      "sessionHeader": "2260bfd9-3975-48aa-819c-ea3500c0a8af",
+      "model": "deepseek-flash",
+      "stream": true,
+      "tools": [
+        "execute",
+        "read",
+        "list",
+        "grep",
+        "find",
+        "write",
+        "edit"
+      ]
+    },
+    {
+      "step": 2,
+      "atMs": 41861,
+      "lastToolPreview": "alpha sentinel\nsecond line\n",
+      "expect": "read result contains alpha sentinel verbatim",
+      "pass": true,
+      "envelopeUrl": "https://upstream.invalid/v1/chat/completions",
+      "authorizationPresent": true,
+      "authorizationIsFakeKey": true,
+      "sessionHeader": "2260bfd9-3975-48aa-819c-ea3500c0a8af",
+      "model": "deepseek-flash",
+      "stream": true,
+      "tools": [
+        "execute",
+        "read",
+        "list",
+        "grep",
+        "find",
+        "write",
+        "edit"
+      ]
+    },
+    {
+      "step": 3,
+      "atMs": 42843,
+      "lastToolPreview": "EREJECTED: edit rejected by user; nothing was written",
+      "expect": "edit result is EREJECTED (human rejected first proposal)",
+      "pass": true,
+      "envelopeUrl": "https://upstream.invalid/v1/chat/completions",
+      "authorizationPresent": true,
+      "authorizationIsFakeKey": true,
+      "sessionHeader": "2260bfd9-3975-48aa-819c-ea3500c0a8af",
+      "model": "deepseek-flash",
+      "stream": true,
+      "tools": [
+        "execute",
+        "read",
+        "list",
+        "grep",
+        "find",
+        "write",
+        "edit"
+      ]
+    },
+    {
+      "step": 4,
+      "atMs": 42989,
+      "lastToolPreview": "alpha sentinel\nsecond line\n",
+      "expect": "post-reject read still alpha, zero bytes landed",
+      "pass": true,
+      "envelopeUrl": "https://upstream.invalid/v1/chat/completions",
+      "authorizationPresent": true,
+      "authorizationIsFakeKey": true,
+      "sessionHeader": "2260bfd9-3975-48aa-819c-ea3500c0a8af",
+      "model": "deepseek-flash",
+      "stream": true,
+      "tools": [
+        "execute",
+        "read",
+        "list",
+        "grep",
+        "find",
+        "write",
+        "edit"
+      ]
+    },
+    {
+      "step": 5,
+      "atMs": 44135,
+      "lastToolPreview": "wrote notes/sentinel.md (26 bytes)",
+      "expect": "approved edit result reports wrote notes/sentinel.md",
+      "pass": true,
+      "envelopeUrl": "https://upstream.invalid/v1/chat/completions",
+      "authorizationPresent": true,
+      "authorizationIsFakeKey": true,
+      "sessionHeader": "2260bfd9-3975-48aa-819c-ea3500c0a8af",
+      "model": "deepseek-flash",
+      "stream": true,
+      "tools": [
+        "execute",
+        "read",
+        "list",
+        "grep",
+        "find",
+        "write",
+        "edit"
+      ]
+    },
+    {
+      "step": 6,
+      "atMs": 48096,
+      "lastToolPreview": "",
+      "expect": "second user turn asks to read again",
+      "envelopeUrl": "https://upstream.invalid/v1/chat/completions",
+      "authorizationPresent": true,
+      "authorizationIsFakeKey": true,
+      "sessionHeader": "2260bfd9-3975-48aa-819c-ea3500c0a8af",
+      "model": "deepseek-flash",
+      "stream": true,
+      "tools": [
+        "execute",
+        "read",
+        "list",
+        "grep",
+        "find",
+        "write",
+        "edit"
+      ]
+    },
+    {
+      "step": 7,
+      "atMs": 48233,
+      "lastToolPreview": "beta sentinel\nsecond line\n",
+      "expect": "readback result contains beta sentinel, no alpha left",
+      "pass": true,
+      "envelopeUrl": "https://upstream.invalid/v1/chat/completions",
+      "authorizationPresent": true,
+      "authorizationIsFakeKey": true,
+      "sessionHeader": "2260bfd9-3975-48aa-819c-ea3500c0a8af",
+      "model": "deepseek-flash",
+      "stream": true,
+      "tools": [
+        "execute",
+        "read",
+        "list",
+        "grep",
+        "find",
+        "write",
+        "edit"
+      ]
+    }
+  ],
+  "browserRequests": [
+    {
+      "method": "GET",
+      "path": "/",
+      "atMs": 2213
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-Cv1sLfYu.js",
+      "atMs": 2401
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-opfs-BC74ukvy.js",
+      "atMs": 5752
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-openai-completions-Cf_aKkSn.js",
+      "atMs": 40913
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-openai-prompt-cache-BmLgioFH.js",
+      "atMs": 40967
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-provider-retry-DFqO76Wx.js",
+      "atMs": 40973
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-github-copilot-headers-kPBla3da.js",
+      "atMs": 40981
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-transform-messages-MjK25UC6.js",
+      "atMs": 40992
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-openrouter-finish-reason-B-VQjVdQ.js",
+      "atMs": 41011
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-openrouter-cost-Dn0t07DV.js",
+      "atMs": 41020
+    },
+    {
+      "method": "GET",
+      "path": "/assets/wave3-app-sanitize-unicode-cmozpu7l.js",
+      "atMs": 41082
+    },
+    {
+      "method": "POST",
+      "path": "/api/proxy",
+      "atMs": 41588
+    },
+    {
+      "method": "POST",
+      "path": "/api/proxy",
+      "atMs": 41851
+    },
+    {
+      "method": "POST",
+      "path": "/api/proxy",
+      "atMs": 42842
+    },
+    {
+      "method": "POST",
+      "path": "/api/proxy",
+      "atMs": 42984
+    },
+    {
+      "method": "POST",
+      "path": "/api/proxy",
+      "atMs": 44114
+    },
+    {
+      "method": "POST",
+      "path": "/api/proxy",
+      "atMs": 48096
+    },
+    {
+      "method": "POST",
+      "path": "/api/proxy",
+      "atMs": 48229
+    },
+    {
+      "method": "GET",
+      "path": "/blank",
+      "atMs": 54553
+    }
+  ],
+  "console": [],
+  "pageErrors": [],
+  "failedRequests": [
+    {
+      "url": "http://127.0.0.1:PORT/api/proxy",
+      "failure": "net::ERR_ABORTED",
+      "atMs": 48202,
+      "method": "POST",
+      "shape": {
+        "envelopeUrl": "https://upstream.invalid/v1/chat/completions",
+        "model": "deepseek-flash",
+        "toolCount": 7,
+        "label": ""
+      }
+    }
+  ]
+}

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { renderToStaticMarkup } from "react-dom/server";
+// @ts-ignore jsdom has no bundled types in this repo (same as the existing DOM harness).
+import { JSDOM } from "jsdom";
 
 import {
   DiffPreview,
@@ -90,4 +92,49 @@ test("DiffPreview honours initial decisions in the footer count", () => {
   assert.match(html, /2\/3 files selected/);
   assert.match(html, /Apply 2 files/);
   assert.match(html, /data-path="src\/b.js" data-accepted="false"/);
+});
+
+test("OA-GAPQ3-R1: preview tracks a host-owned array mutated in place (same identity)", async () => {
+  // Regression (browser walk, 2026-12-06): createWave3Services keeps ONE
+  // stable proposedChanges array and push()/splice()es it as the agent
+  // proposes/applies changes. DiffPreview memoized diffs on the array
+  // identity, so the rendered preview froze at mount-time contents while
+  // Apply (reading the live array) still landed the change.
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: "http://127.0.0.1:8765/",
+  });
+  const win = dom.window as any;
+  const saved: Array<[string, PropertyDescriptor | undefined]> = [];
+  for (const key of ["window", "document", "Node", "Event", "MouseEvent", "HTMLElement", "navigator"]) {
+    saved.push([key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: win[key] });
+  }
+  const react = await import("react");
+  const client = await import("react-dom/client");
+  const changes: FileChange[] = [];
+  const rootEl = win.document.getElementById("root");
+  const root = client.createRoot(rootEl);
+  const render = async () => {
+    await react.act(async () => {
+      root.render(react.createElement(DiffPreview, { changes }));
+    });
+  };
+  try {
+    await render();
+    assert.match(rootEl.textContent ?? "", /No changes\./);
+    changes.push({ path: "notes/sentinel.md", oldText: "alpha sentinel\n", newText: "beta sentinel\n" });
+    await render();
+    assert.equal(rootEl.querySelectorAll('[data-testid="diff-file"]').length, 1, "pushed change must render without identity change");
+    assert.match(rootEl.textContent ?? "", /1 file/);
+    assert.match(rootEl.textContent ?? "", /beta sentinel/);
+    changes.splice(0, changes.length);
+    await render();
+    assert.match(rootEl.textContent ?? "", /No changes\./, "spliced-away change must disappear from the preview");
+  } finally {
+    await react.act(async () => { root.unmount(); });
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+  }
 });
