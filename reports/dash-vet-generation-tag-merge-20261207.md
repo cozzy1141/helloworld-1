@@ -187,8 +187,17 @@ base rc=rc=0 cand(1st) rc=rc=1 cand(rerun) rc=rc=0
 
 - 合入方式：在 main 基线 `082fd28` 上以 `git merge --no-ff` 生成 merge commit（本报告随合并提交进入 main）。
 - 合入前 main 实头：`082fd28d2e94e87d16a21274ea969d2e09126794`
-- 合入后新 main 头：以 `git ls-remote https://github.com/stickland1101/bridge.git main` push 后实测登记（见任务终稿 `DASH-VET-TAG-MERGE-DONE` 附新头）。
+- 合入后新 main 头（merge commit，push 后 `git ls-remote` 实测）：`e5a63e23b13166c1960bb08467cd6b4d810a6a75`（双亲 `082fd28d2e94e87d16a21274ea969d2e09126794` + `96b821a7a7eaa32dd5e1a22c78804680acc9ee36`）；本回填提交落地后 main 实头见任务终稿。
 - 只合入不部署：未执行任何镜像构建/部署，未动容器；GitHub Actions/GHCR 仅核对状态不干预（部署归看守）。
+
+### 3.1 Actions / GHCR 状态核对（只核对，不部署）
+
+- Docker images workflow run id `47684219494`，head sha `e5a63e2`，`completed / success`（control / relay / executor 三 job 全 success）。
+- 已出新 main 镜像标签（`docker/metadata-action` 输出，取自 run 47684219494 job 日志）：
+  - `ghcr.io/stickland1101/bridge-control:latest`、`ghcr.io/stickland1101/bridge-control:e5a63e2`
+  - `ghcr.io/stickland1101/bridge-relay:latest`、`ghcr.io/stickland1101/bridge-relay:e5a63e2`
+  - `ghcr.io/stickland1101/bridge-executor:latest`、`ghcr.io/stickland1101/bridge-executor:e5a63e2`
+- 未部署任何容器。
 
 ## 4. 对 executor-link 分支的影响（必读）
 
