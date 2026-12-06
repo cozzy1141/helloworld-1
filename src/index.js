@@ -992,7 +992,10 @@ var CONTAINER_CSP = [
   // frame-src 必须同时放行 bare `https://stackblitz.com`：WebContainer.boot() 在本页内联
   // 挂一个 stackblitz.com 的 iframe（不是 *.stackblitz.io 子域）。1876 真机复测里删掉它
   // 会让 boot 永远停在 boot() 上（70s 挂死）；无 CSP 同页 12s 完成，故这是 V3 根因。
-  "frame-src https://stackblitz.com https://*.webcontainer.io https://*.stackblitz.io",
+  // 还必须放行 `https://*.webcontainer-api.io`：server-ready 预览地址现为
+  // `*.local-corp.webcontainer-api.io`，不在 `*.webcontainer.io` pattern 内，
+  // 缺它时预览 iframe 被 CSP 拦成 blocked 页（DV-1 复验实测，responseStatus=0 无网络行）。
+  "frame-src https://stackblitz.com https://*.webcontainer.io https://*.webcontainer-api.io https://*.stackblitz.io",
   "style-src 'unsafe-inline'",
   "img-src data: blob:",
   "font-src data:",
@@ -1528,13 +1531,13 @@ var LAB_HTML = `<!doctype html>
 
   var TEMPLATES = {
     static: {
-      install: false, command: 'node', args: ['/workspace/server.js'], previewPort: 3000,
+      install: false, command: 'node', args: ['server.js'], previewPort: 3000,
       files: {
         '/workspace/server.js':
 \`const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const root = '/workspace';
+const root = process.cwd();
 const types = {'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json','.svg':'image/svg+xml'};
 http.createServer((req, res) => {
   let p = decodeURIComponent(req.url.split('?')[0]);
@@ -1617,7 +1620,7 @@ console.log('react app ready');\`
       }
     },
     node: {
-      install: false, command: 'node', args: ['/workspace/main.js'], previewPort: 0,
+      install: false, command: 'node', args: ['main.js'], previewPort: 0,
       files: {
         '/workspace/main.js':
 \`const os = require('os');
@@ -1852,6 +1855,15 @@ console.log('sum   ', data.reduce((a, b) => a + b, 0));\`
     var install = spec.install !== undefined ? spec.install : !!t.install;
     var command = spec.command || t.command || 'node';
     var args = spec.args || t.args || [];
+    // WebContainer 进程视角下 /workspace 不是真实路径（真实 cwd=/home/<id>/workspace，
+    // /workspace 只是 fs API 挂载视图）；spawn 时以 cwd + 相对路径定位挂载文件，
+    // 故把入口类参数的 /workspace/ 前缀归一化为相对路径（DV-1 根因，见 fileio 门禁 §6）。
+    args = args.map(function (a) {
+      var s = String(a);
+      if (s === '/workspace') return '.';
+      if (s.indexOf('/workspace/') === 0) return s.slice('/workspace/'.length);
+      return a;
+    });
     var cwd = spec.cwd || '/workspace';
 
     return ensureBoot().then(function () {
