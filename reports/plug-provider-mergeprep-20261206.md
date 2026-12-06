@@ -1,6 +1,6 @@
 # PLUG-PROVIDER 合入准备（prep/plug-provider-mergeprep-20261206 预演）
 
-状态：IN-PROGRESS（Gate0 PASS，骨架 `5381f7a` 已推回读；§1 漂移核对与 §2 rebase/merge-tree 预演完成并推检查点；§3 双侧回测进行中）
+状态：DONE（Gate0 PASS；§1 漂移 0、§2 rebase+merge-tree 干净、§3 双侧回测全量对称差 0（25F/1347P vs 25F/1300P）、§4 限定复核仍成立；合入就绪，待串行 main 写者合入，本 lane 未写 main、未部署）
 
 - 任务：colab-lab plug-provider 合入准备（分支-only 预演；禁写 main、禁部署）。
   本 lane 只做合入准备与合入后第 6 步清单，不执行合入，合入归串行 main 写者。
@@ -138,11 +138,41 @@ Gate0 与骨架段的 `ls-remote`（rc=0）：
 | 07 | 0F/294P | 0F/294P | 0 |
 | 08 | 5F/106P | 5F/106P | 0 |
 
-迁移后续跑段（新落点 `fb4f7d79cbca`，全树工作树）：chunk01/02/04/09b/09a
-同步重跑中，结果回填于本段终稿（受影响 chunk 迁移前对称差亦均为 0，
-绝对数因 sparse 缺 `kaggle/` 双侧同涨，不入总账）。
+迁移后续跑段（新落点 `fb4f7d79cbca`，全树工作树）终局如下（与上表已完段合并入总账）：
 
-## 4. 复核 3656 偏离/限定在 rebase 后仍成立（轻量复核已完，套件面待 §3 确认）
+| chunk | 候选 | 基线 | 对称差 | 出处 |
+| --- | --- | --- | --- | --- |
+| 01 | 7F/105P (73.16s) | 7F/105P (89.12s) | 0 | 新落点重跑（全树） |
+| 02 | 1F/98P (27.41s) | 1F/98P (21.34s) | 0（终裁轮，见下 flake 注） | 新落点第 3 轮 |
+| 04 | 0F/135P | 0F/135P | 0 | 新落点重跑（全树） |
+| 09b | 0F/110P | 0F/110P | 0 | 新落点重跑（全树） |
+| 09a | 0F/9P (1198.21s) | 0F/9P (567.36s) | 0 | 新落点长超时重跑（时长含共享落点争用） |
+
+chunk02 时序 flake 复裁（诚实留痕）：新落点第 2 轮 chunk02 为候选 2F/基线 3F、
+对称差 1 行——基线独有 `test_cpu_runner::test_timeout_kills_whole_process_group`
+（子进程 1s 超时窗内未及写 `pids.txt`，load≈20 时段），候选/基线双侧同现的
+`test_abort_event_terminates_quickly` 亦为计时抖动；候选 diff 不触 cpu_runner。
+该轮不入总账；负载回落窗口（load 1min≈4）第 3 轮双侧同参重跑得上表
+1F/98P、对称差 0（唯一失败双侧同为 `test_config::test_defaults_with_clean_env`，
+与 3656 chunk02 类目一致）。§6.3 已把此 flake 处置写入合入后清单。
+
+全量总账（逐段累加）：
+
+| 侧 | 提交 | 结果 |
+| --- | --- | --- |
+| 候选（rebase 后 prep） | `79f6e5b`（其上 prep 提交仅本报告） | **25 failed, 1347 passed**（1372 tests） |
+| 基线（当前 main） | `5f5372e` | **25 failed, 1300 passed**（1325 tests） |
+
+- **失败集逐名对称差 = 0**（逐段均为 0）：25 条类目与 3656/实施 lane 一致——
+  `test_admin_app` 1 / `test_colab_auth` 7 / `test_config` 1 / `test_env_report` 2 /
+  `test_login_finish` 3 / `test_login_start` 4 / `test_remote_runner` 2 /
+  `test_run_remote` 5，根因均为落点环境既有可选依赖缺失（`mcp_server_colab_exec` 等），
+  与 candidate diff 无关。
+- 1347−1300 = **47** = 新增三套件（bootstrap 14 + prized 17 + lifecycle 16），
+  分段归属 chunk05 +14、chunk06 +33 与 3656 逐段一致；总数与 3656 终局
+  （1347/1300、25F）**逐数一致**，分段/全树/落点差异未改变结果集。
+
+## 4. 复核 3656 偏离/限定在 rebase 后仍成立（轻量复核 + §3 套件面均已确认）
 
 3656（step6 relay）登记的限定共四类：① Prized 为 mock 契约、无真实 API 文档/密钥；
 ② diff 无监听型 HTTP 面、无前端面；③ dash 为文件契约（`publish_dash_state` JSON），
@@ -162,12 +192,16 @@ Gate0 与骨架段的 `ls-remote`（rc=0）：
 | Prized mock 契约限定（3656 §7；复验 §3/附注4） | 源码基址 `https://api.prized.dev/api/v1`（`prized_provider.py:54`），出站端点见 §6 清单；Bearer key 只从 0600 文件读（构造注释/测试）；本 lane 无该 key 文件、未调真实 API；`test_prized_provider` 为 mock 传输 17 例（`def test_` 计数 17，复验附注「17 非 18」口径再确认） | 限定仍成立（mock 面，非打通失败） |
 | 新增测试计数 | `def test_` 计数：bootstrap 14 + prized 17 + lifecycle 16 = **47**，与 3656 总账增量 47 一致 | 仍成立 |
 | 密钥面（复验 §7；fix 报告同口径） | 候选 diff（6 harness + 3 测试）扫描 `ghp_`/`github_pat_`/`sk-…`/`PRIVATE KEY`/`password=`/长 Bearer 串：**0 命中**；`api_key=` 形态 1 命中为 `prized_provider.py:108` 的参数赋值 `self._api_key = api_key`（标识符，非字面密钥） | 无新增风险面 |
-| `-session-mem-mb` 省略 / artifacts sha / shellcheck（复验 §4、附注 2–3） | 属 bootstrap 渲染层旧限定；渲染代码字节同实施头（见强证据），其覆盖用例在 §3 chunk05（`test_plug_provider_bootstrap` 14 例）同步重跑确认，结论待 §3 段回填 | 代码面仍成立，套件面待 §3 |
+| `-session-mem-mb` 省略 / artifacts sha / shellcheck（复验 §4、附注 2–3） | 属 bootstrap 渲染层旧限定；渲染代码字节同实施头（见强证据）；§3 chunk05 候选侧 92P vs 基线 78P 的 +14 即 `test_plug_provider_bootstrap` 全过（基线无此文件），渲染面套件确认 | 仍成立 |
 
 ## 5. 合入就绪结论与串行序建议
 
-合入就绪结论待 §3 终局（chunk09a + chunk02 flake 复裁）回填；下为已实测的
-冲突面、与他项串行序（证据均为本 lane 在迁移前后两落点实测，树哈希一致）。
+**结论：合入就绪（READY）。** §1 漂移 0（main 三次回读仍 `5f5372e`）、§2 rebase
+重放 rc=0 且 merge-tree 双预演 rc=0 无冲突、§3 全量双侧对称差 0
+（25F/1347P vs 25F/1300P，与 3656 逐数一致）、§4 四类限定在 rebase 后仍成立。
+准备分支 `prep/plug-provider-mergeprep-20261206` 可交串行 main 写者合入
+（合入树 = prep 树 `046d99b…` + 本报告后续文件更新，code/tests 与 `79f6e5b` 一致）；
+本 lane 未写 main、未部署。下为已实测的冲突面总表与串行序（证据为两落点实测）。
 
 ### 5.1 冲突面总表（plug-provider）
 
@@ -254,11 +288,15 @@ Gate0 与骨架段的 `ls-remote`（rc=0）：
       回退本次合入，不得在合入刀内顺带改代码后直接宣 PASS（须新一轮双侧）。
 - [ ] 合入报告逐行记录：H0/Hp/H1 全长、§6.2 计数、§6.3 逐段表与总账、环境落点。
 
-## 待完段（占位）
+## 终局回读与标记
 
-1. §1 三头定位与漂移核对 —— 已完（见上）。
-2. §2 准备分支 rebase + merge-tree 预演 —— 已完（见上）。
-3. §3 双侧回测（rebase 后候选 vs 当前 main 基线同步重跑，失败集逐名对账）—— 进行中（10 段分块）。
-4. §4 偏离/限定复核 —— 轻量复核已完（见上），套件面待 §3 chunk05/06 结果回填。
-5. §5 合入就绪结论、与 colab-lab 其他待合入项的串行序建议 —— 串行序已落盘，结论待 §3 终局。
-6. §6 合入后第 6 步验证清单（HTTP 面端点清单与判据）—— 已落盘，待 §3 终局后终稿确认。
+- 终稿以远端 `ls-remote` 回读为准（回读值见本 lane 完成消息，报告内不自引用终批头）：
+  `prep/plug-provider-mergeprep-20261206` = 本报告终稿提交；`main` 仍为
+  `5f5372eb287f4116f7eb0561044ca5aa2b9c23a3`（合入前未动）；
+  `feat/plug-provider-20261206` 仍为 `53fd1cd0963a1852dd7684a2adab51be4d0752a4`（实施原分支未动）。
+- 实际落点：迁移前 `26c0e14ccc2c`（pi-remote/executor）→ 迁移后后端 `colab-h`、
+  hostname `fb4f7d79cbca`（终局段与收尾以此为准）。
+- 段落推进：骨架 `5381f7a` → §1§2 `d88e7c5`/`79f6e5b` → §4 轻量复核 `bc70654` →
+  迁移续跑 §3 中间 `38ac595` → §5§6 `c231925` → 本终稿提交（逐段 push 并回读）。
+
+PLUG-PROVIDER-MERGEPREP-DONE
