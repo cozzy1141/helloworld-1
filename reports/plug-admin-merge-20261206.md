@@ -47,6 +47,13 @@
   §3 改在本机 fresh 全量重跑（终稿 §3 为本机读数）。新机 Gate0 复核：
   `/work/credstage/.git-credentials` 在位，复制到
   `~/.config/git/credentials` 后 ls-remote rc=0，三头与 §1 表逐字一致。
+- **二次会话迁移补记**：§3 在 `colab-h` 重跑期间网关错误再次致旧租约传输
+  中断，会话迁移到第三执行器容器（bridge backend `colab-e`，hostname
+  `5608afaded70`，Python 3.13.18 / pytest 8.4.2）。`colab-h` 上 §3 已完段
+  （cand directed 393P/1F，唯一失败同名）日志随容器丢失，同样不入账；
+  §3 最终以本机（`5608afaded70`）fresh 双侧全量为准，含 version_diff
+  对称 2400s 复跑。远端检查点经 ls-remote 复核完好：main 仍 `11ea578`、
+  merge 分支 `f6edb57`、三被验头逐字未动（本补记随之入仓）。
   foldback 第 6 步复验 lane 同期亦迁移推进，其头由 `615d1fc` 前进至
   `752d9213ac11f5a9331f90901fdb3bf360604985`（仍只增其报告 1 文件、
   merge-base = 现 main、计数 `0 / 5`，分支-only、与候选树零交叉，§1 登记据此更新）。
