@@ -32,6 +32,17 @@ Lane: merge lane（串行 main 写者，本仓唯一写者；只合入、不部�
 | 合入纪律（本 lane 执行口径） | 候选树（rebased，含本报告 seg0 起的 docs 提交）与 main `7b4adb2` **同步双侧全量对账**：同工具链、同命令 `go test ./... -count=1 -json`，逐名失败集对称差 = 0 且双侧计数可对账才允许推 main；若推 main 时非 FF 被拒，停止、以届时远端 main 为新基 **rebase 重跑**双侧对账，不 force-push。长测试分段增量落盘：每段结论追加本报告并逐段 push 到 `merge/migration-fi-merge-20261206` 检查点后再继续 |
 | 本 seg0 检查点 | 本提交（骨架）推 `refs/heads/merge/migration-fi-merge-20261206`，push 后 ls-remote 回读（SHA 见最终 §12，本文件内不自引用） |
 
+## seg1 · 候选定向测试（rebased 候选 53e2b86 树 + seg0 报告，租约内 go1.27.4，`GOTOOLCHAIN=local`，`-count=1`）
+
+| 命令 | 结果 |
+|---|---|
+| `go test ./cmd/acp-remote/ -run 'TestFI' -count=1 -v` | **PASS 7/7**，3.428s（Ledger/CooldownWaited/CooldownSkips/Teardown/RedriveOnce/SurfaceFatalRecoverable/LoadTimeoutRetriesOnSameLease rc=0，2026-12-06T01:52Z） |
+| `go test ./cmd/acp-remote/ -run 'Migrat\|Takeover\|Load\|Exhaust' -count=1` | **PASS** ok 25.795s rc=0 |
+| `go test ./internal/sessionclient/ -run 'TestPumpTakeoverStdinAckAndOffsetGap\|TestPumpLeaseDeath\|TestPumpTakeover\|TestPumpExecutorDeath\|TestPumpRetryBudget\|TestPumpResume' -count=1 -v` | **PASS** 9 项（含 stdin offset resume+reload 两子测），1.338s rc=0 |
+| `go test ./cmd/acp-remote/ -run 'TestMigrationGetsFreshBudgetAfterSecondLeaseDies\|TestMigrationIntegrationDualLeases\|TestMigrationResumesAbortedTailWithTurnEnd\|TestMigrationDoesNotReplayCompletedTurn' -count=1 -v` | **PASS 4/4**（缩放版 budget/uptime），7.657s rc=0 |
+
+**seg1 结论：PASS。** 本段结论随本提交逐段 push 到 merge 分支检查点（长全量测试前落盘）。
+
 ## 后续段落（逐段填充）
 
 - seg1：候选定向测试（TestFI 7 项 + 迁移/takeover 回归面）。
