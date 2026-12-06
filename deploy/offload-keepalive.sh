@@ -13,23 +13,6 @@ flock -n 9 || exit 0
 LOG="$STATE/offload-keepalive.log"
 log() { printf '%s %s\n' "$(date -Is)" "$*" >> "$LOG"; }
 
-# Host key pinning（deploy/ssh-known-hosts.sh，与脚本同目录）：
-# accept-new 已改为 StrictHostKeyChecking=yes + 已 pin 的 known_hosts。
-# ensure 已 pin 时是 no-op；未 pin 时首次运行 keyscan 写入（0600）并校验指纹。
-# pin 失败不静默回落 accept-new：本次 ssh 会因 yes 而失败，下次 cron 再试。
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ -f "$SCRIPT_DIR/ssh-known-hosts.sh" ]; then
-  . "$SCRIPT_DIR/ssh-known-hosts.sh"
-fi
-pin_host_key() {
-  if command -v ensure_known_hosts >/dev/null 2>&1; then
-    ensure_known_hosts 8.219.203.228 22 || log "WARN host key pinning 失败（下次重试；本次 ssh 仍用 StrictHostKeyChecking=yes）"
-  else
-    log "WARN ssh-known-hosts.sh 未加载，跳过 host key pinning"
-  fi
-}
-pin_host_key
-
 pid_alive() { # pidfile pattern
   local pf=$1 pat=$2 p
   [ -s "$pf" ] || return 1
