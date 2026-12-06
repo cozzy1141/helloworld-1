@@ -1,0 +1,210 @@
+{
+ "origin": "http://127.0.0.1:8793",
+ "seedViaNewDocument": {
+  "via": "new-document script (fallback not needed)"
+ },
+ "seedRestoredVisible": true,
+ "once": {
+  "state": "done",
+  "status": "",
+  "retryPresent": false,
+  "bodyHasRecovered": true,
+  "bodyCounts": {
+   "overflowRecovery": 1,
+   "compacted": 0,
+   "modelFail": 0,
+   "genFail": 0
+  },
+  "persisted": {
+   "hasRecovered": true,
+   "modelFailCount": 0,
+   "genFailCount": 0,
+   "maxContextCount": 0,
+   "hasSeed": true
+  },
+  "transcriptTail": [
+   {
+    "role": "toolResult",
+    "text": "F4RVLOG4 log log log log log log log log log log log log log log log log log log"
+   },
+   {
+    "role": "assistant",
+    "text": ""
+   },
+   {
+    "role": "toolResult",
+    "text": "F4RVLOG5 log log log log log log log log log log log log log log log log log log"
+   },
+   {
+    "role": "assistant",
+    "text": "done reading 5 F4REVERIFY seed"
+   },
+   {
+    "role": "user",
+    "text": "OA_Q4_F4REVERIFY_ONCE probe"
+   },
+   {
+    "role": "assistant",
+    "text": "F4REVERIFY_OVERFLOW_RECOVERED_OK"
+   }
+  ],
+  "server": {
+   "seq": 2,
+   "onceCalls": 2,
+   "twiceCalls": 0,
+   "summaryCalls": 0,
+   "total": 2,
+   "lines": [
+    {
+     "seq": 1,
+     "kind": "once",
+     "status": 400,
+     "onceCalls": 1,
+     "twiceCalls": 0,
+     "summaryCalls": 0,
+     "promptHead": "OA_Q4_F4REVERIFY_ONCE probe",
+     "bytes": 42733
+    },
+    {
+     "seq": 2,
+     "kind": "once",
+     "status": 200,
+     "onceCalls": 2,
+     "twiceCalls": 0,
+     "summaryCalls": 0,
+     "promptHead": "OA_Q4_F4REVERIFY_ONCE probe",
+     "bytes": 27204
+    }
+   ]
+  }
+ },
+ "twice": {
+  "state": "error",
+  "status": "400: {\"message\":\"400: maximum context length exceeded (mock gateway)\"}",
+  "retryPresent": true,
+  "bodyHasRecovered": true,
+  "bodyCounts": {
+   "overflowRecovery": 2,
+   "compacted": 0,
+   "modelFail": 0,
+   "genFail": 2
+  },
+  "persisted": {
+   "hasRecovered": true,
+   "modelFailCount": 0,
+   "genFailCount": 1,
+   "maxContextCount": 1,
+   "hasSeed": true
+  },
+  "transcriptTail": [
+   {
+    "role": "toolResult",
+    "text": "F4RVLOG5 log log log log log log log log log log log log log log log log log log"
+   },
+   {
+    "role": "assistant",
+    "text": "done reading 5 F4REVERIFY seed"
+   },
+   {
+    "role": "user",
+    "text": "OA_Q4_F4REVERIFY_ONCE probe"
+   },
+   {
+    "role": "assistant",
+    "text": "F4REVERIFY_OVERFLOW_RECOVERED_OK"
+   },
+   {
+    "role": "user",
+    "text": "OA_Q4_F4REVERIFY_TWICE probe"
+   },
+   {
+    "role": "assistant",
+    "text": "生成失败：400: {\"message\":\"400: maximum context length exceeded (mock gateway)\"}"
+   }
+  ],
+  "server": {
+   "seq": 4,
+   "onceCalls": 2,
+   "twiceCalls": 2,
+   "summaryCalls": 0,
+   "total": 4,
+   "lines": [
+    {
+     "seq": 1,
+     "kind": "once",
+     "status": 400,
+     "onceCalls": 1,
+     "twiceCalls": 0,
+     "summaryCalls": 0,
+     "promptHead": "OA_Q4_F4REVERIFY_ONCE probe",
+     "bytes": 42733
+    },
+    {
+     "seq": 2,
+     "kind": "once",
+     "status": 200,
+     "onceCalls": 2,
+     "twiceCalls": 0,
+     "summaryCalls": 0,
+     "promptHead": "OA_Q4_F4REVERIFY_ONCE probe",
+     "bytes": 27204
+    },
+    {
+     "seq": 3,
+     "kind": "twice",
+     "status": 400,
+     "onceCalls": 2,
+     "twiceCalls": 1,
+     "summaryCalls": 0,
+     "promptHead": "OA_Q4_F4REVERIFY_TWICE probe",
+     "bytes": 42904
+    },
+    {
+     "seq": 4,
+     "kind": "twice",
+     "status": 400,
+     "onceCalls": 2,
+     "twiceCalls": 2,
+     "summaryCalls": 0,
+     "promptHead": "OA_Q4_F4REVERIFY_TWICE probe",
+     "bytes": 27376
+    }
+   ]
+  }
+ },
+ "assertions": {
+  "seedVisible": true,
+  "onceDone": true,
+  "onceCallsExactly2": true,
+  "onceNoRetry": true,
+  "onceBodyRecovered": true,
+  "oncePersistedRecovered": true,
+  "oncePersistedNoFailLines": true,
+  "onceLastTranscriptIsRecovered": true,
+  "onceTerminalOverflowRecovery": true,
+  "twiceError": true,
+  "twiceCallsExactly2": true,
+  "twiceNoThirdMainCall": true,
+  "twiceRetryPresent": true,
+  "twiceStatusStructured": true,
+  "twicePersistedExactlyOneGenFail": true,
+  "twicePersistedExactlyOneMaxContext": true
+ },
+ "consoleErrors": [],
+ "logErrors": [
+  {
+   "level": "error",
+   "text": "Failed to load resource: the server responded with a status of 400 (Bad Request)"
+  },
+  {
+   "level": "error",
+   "text": "Failed to load resource: the server responded with a status of 400 (Bad Request)"
+  },
+  {
+   "level": "error",
+   "text": "Failed to load resource: the server responded with a status of 400 (Bad Request)"
+  }
+ ],
+ "timeoutSnapshot": null,
+ "allPass": true
+}

@@ -1,0 +1,4 @@
+{"seq":1,"kind":"once","status":400,"onceCalls":1,"twiceCalls":0,"summaryCalls":0,"promptHead":"OA_Q4_F4REVERIFY_ONCE probe","bytes":42733}
+{"seq":2,"kind":"once","status":200,"onceCalls":2,"twiceCalls":0,"summaryCalls":0,"promptHead":"OA_Q4_F4REVERIFY_ONCE probe","bytes":27204}
+{"seq":3,"kind":"twice","status":400,"onceCalls":2,"twiceCalls":1,"summaryCalls":0,"promptHead":"OA_Q4_F4REVERIFY_TWICE probe","bytes":42904}
+{"seq":4,"kind":"twice","status":400,"onceCalls":2,"twiceCalls":2,"summaryCalls":0,"promptHead":"OA_Q4_F4REVERIFY_TWICE probe","bytes":27376}
