@@ -75,5 +75,10 @@ flake 同侧隔离证明（不跨侧掩盖）：
 
 ## 远端头回读（报告推送后）
 
-见提交后回读：`git ls-remote` 分支头 == 本报告提交（若并行 lane 再前进，以远端实头为准）。
+- 推送前远端实头：`0beead503daa0bde39f73a193da5e2e71ebd0e7f`（并行 lane 的 SegD 结论提交），
+  本报告已 rebase 到其之上。
+- 首次推送：`0beead5..27c7429  feat/generic-executor-link-20261206 -> feat/generic-executor-link-20261206`，
+  回读分支头 = `27c7429353b1d667a9ebe2965f2252ea19e19644`。
+- 最终提交：本节文字修订后另起一个提交推送，回读分支头 == 本刀最终提交（哈希以 `git log -1` 为准；
+  报告不自指哈希，避免 amend 后失真）。若并行 lane 此后再次前进，以远端实头为准。
 EXECUTOR-LINK-NARROW-DONE
