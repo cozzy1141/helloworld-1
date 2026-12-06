@@ -47,9 +47,14 @@ class FakeApi:
         self.diagnostics_error: Exception | None = None
         self.diagnostics_calls: list[str] = []
         self.events: list[str] = []
+        self.call_order: list[str] = []
+        self.dataset_status_sequence: list[str] = []
+        self.dataset_status_default = "ready"
+        self.dataset_status_calls: list[str] = []
         self.delete_error: Exception | None = None
 
     def push(self, spec: kl.KernelSpec, env: dict[str, str]) -> None:
+        self.call_order.append("push")
         if self.push_error is not None:
             raise self.push_error
         self.pushed.append((spec, dict(env)))
@@ -77,10 +82,19 @@ class FakeApi:
         return "ref,status\n"
 
     def datasets_upsert(self, dataset: kl.NonceDataset, env: dict[str, str]) -> None:
+        self.call_order.append("datasets_upsert")
         payload = (dataset.path / "bridge-claim.json").read_bytes()
         self.dataset_created.append((dataset.ref, payload))
 
+    def datasets_status(self, ref: str, env: dict[str, str]) -> str:
+        self.call_order.append("datasets_status")
+        self.dataset_status_calls.append(ref)
+        if self.dataset_status_sequence:
+            return self.dataset_status_sequence.pop(0)
+        return self.dataset_status_default
+
     def datasets_delete(self, ref: str, env: dict[str, str]) -> None:
+        self.call_order.append("datasets_delete")
         if self.dataset_delete_error is not None:
             raise self.dataset_delete_error
         self.dataset_deleted.append(ref)
@@ -120,6 +134,10 @@ def make_ctrl(
     session_count=None,
     clock=None,
     max_starts: int = 10,
+    dataset_ready_timeout_s: int = kl.DEFAULT_DATASET_READY_TIMEOUT_S,
+    dataset_ready_poll_s: float = kl.DEFAULT_DATASET_READY_POLL_S,
+    sleep=None,
+    monotonic=None,
 ):
     accounts = (
         accounts
@@ -136,6 +154,8 @@ def make_ctrl(
         drain_at_s=11 * 3600,
         drain_grace_s=300,
         register_timeout_s=1800,
+        dataset_ready_timeout_s=dataset_ready_timeout_s,
+        dataset_ready_poll_s=dataset_ready_poll_s,
         max_starts_per_day=max_starts,
         bootstrap_path=str(ROOT / "kaggle" / "bootstrap.py"),
     )
@@ -152,6 +172,8 @@ def make_ctrl(
         builder=kl.KernelBuilder(cfg.bootstrap_path, root=tmp / "kernels"),
         session_count=session_count,
         now=clock or (lambda: T0),
+        sleep=sleep,
+        monotonic=monotonic,
     )
     return ctrl, api, issuer
 
@@ -842,6 +864,105 @@ def test_dataset_nonce_channel_builds_private_claim_and_attaches_source(tmp_path
     assert NONCE not in (spec.workdir / "script.py").read_text()
     assert NONCE not in json.dumps(meta)
     assert NONCE not in capsys.readouterr().err
+
+
+def test_parse_dataset_status_tokens():
+    assert kl.parse_dataset_status("ready") == "ready"
+    assert kl.parse_dataset_status("READY\n") == "ready"
+    assert kl.parse_dataset_status('{"status": "ready"}') == "ready"
+    assert kl.parse_dataset_status("blobs_received") == "processing"
+    assert kl.parse_dataset_status("reprocessing") == "processing"
+    assert kl.parse_dataset_status("not_yet_persisted") == "processing"
+    assert kl.parse_dataset_status("failed") == "failed"
+    assert kl.parse_dataset_status("deleted") == "deleted"
+    assert kl.parse_dataset_status("") == "unknown"
+    assert kl.parse_dataset_status("something else") == "unknown"
+
+
+def test_dataset_ready_processing_then_ready_waits_before_push(tmp_path, capsys):
+    clock = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    ctrl, api, _ = make_ctrl(
+        tmp_path,
+        channel="dataset",
+        dataset_ready_timeout_s=300,
+        dataset_ready_poll_s=10.0,
+        sleep=fake_sleep,
+        monotonic=lambda: clock[0],
+    )
+    api.dataset_status_sequence = ["processing", "blobs_received", "ready"]
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+    assert rec is not None
+    assert api.call_order == [
+        "datasets_upsert",
+        "datasets_status",
+        "datasets_status",
+        "datasets_status",
+        "push",
+    ], "必须等 dataset ready 后才 push kernel"
+    assert api.dataset_status_calls == ["balsercamps/bridge-nonce-0"] * 3
+    assert len(api.pushed) == 1
+    assert sleeps == [10.0, 10.0]
+    assert rec["dataset_ready_wait_s"] == 20
+    assert ctrl.budget.used("balsercamps", T0) == 1
+    err = capsys.readouterr().err
+    assert "dataset_ready_wait_s=20.0" in err
+    assert NONCE not in err
+    assert FAKE_KEY not in err
+    assert NONCE not in json.dumps(rec)
+
+
+def test_dataset_ready_timeout_walks_push_failed_cleanup(tmp_path, capsys):
+    clock = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    ctrl, api, _ = make_ctrl(
+        tmp_path,
+        channel="dataset",
+        dataset_ready_timeout_s=30,
+        dataset_ready_poll_s=10.0,
+        sleep=fake_sleep,
+        monotonic=lambda: clock[0],
+    )
+    api.dataset_status_default = "processing"
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+    assert rec is None
+    assert api.pushed == [], "超时不得 push kernel"
+    assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"], "走既有 push_failed 清理删 dataset"
+    assert ctrl.store.all() == []
+    assert ctrl.budget.used("balsercamps", T0) == 1, "budget.consume 在 build 前的语义不变"
+    assert ctrl._last_error.startswith("push_failed:TimeoutError")
+    assert api.call_order[0] == "datasets_upsert"
+    assert api.call_order[-1] == "datasets_delete"
+    assert "push" not in api.call_order
+    err = capsys.readouterr().err
+    assert "dataset_ready_timeout" in err
+    assert "dataset_ready_wait_s=30.0" in err
+    assert NONCE not in err
+    assert FAKE_KEY not in err
+
+
+def test_dataset_ready_failed_status_walks_push_failed_cleanup(tmp_path, capsys):
+    ctrl, api, _ = make_ctrl(tmp_path, channel="dataset")
+    api.dataset_status_sequence = ["processing", "failed"]
+    ctrl._sleep = lambda _s: None
+    ctrl._monotonic = lambda: 0.0
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+    assert rec is None
+    assert api.pushed == []
+    assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"]
+    assert ctrl._last_error.startswith("push_failed:RuntimeError")
+    err = capsys.readouterr().err
+    assert "dataset_ready_failed" in err
+    assert NONCE not in err
+    assert FAKE_KEY not in err
 
 
 def test_dataset_nonce_is_deleted_when_kernel_becomes_active(tmp_path):

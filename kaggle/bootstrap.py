@@ -86,6 +86,29 @@ CLAIM_BACKEND = os.environ.get("BRIDGE_CLAIM_BACKEND", "kaggle")
 CLAIM_DATASET_GLOB = os.environ.get(
     "BRIDGE_CLAIM_DATASET_GLOB", "/kaggle/input/*/bridge-claim.json"
 )
+
+
+def _env_float(names, default: float) -> float:
+    for name in names:
+        raw = os.environ.get(name, "")
+        if raw:
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                return float(default)
+    return float(default)
+
+
+#: dataset 通道等待上限/间隔（秒）：秒准入 kernel 可能在 dataset 挂载就绪前
+#: 启动，claim 文件会稍后出现；env/secrets 通道不重试（见 acquire_relay）。
+CLAIM_DATASET_RETRY_TIMEOUT_S = _env_float(
+    ("BRIDGE_CLAIM_DATASET_RETRY_TIMEOUT_S", "BRIDGE_CLAIM_DATASET_WAIT_TIMEOUT_S"), 600.0
+)
+CLAIM_DATASET_RETRY_POLL_S = _env_float(
+    ("BRIDGE_CLAIM_DATASET_RETRY_POLL_S", "BRIDGE_CLAIM_DATASET_WAIT_POLL_S"), 15.0
+)
+CLAIM_DATASET_WAIT_TIMEOUT_S = CLAIM_DATASET_RETRY_TIMEOUT_S
+CLAIM_DATASET_WAIT_POLL_S = CLAIM_DATASET_RETRY_POLL_S
 #: 领取返回的绝对到期时间（unix 秒）；0 表示用本地 start+LEASE_TTL_S。
 CLAIM_LEASE_EXPIRES_AT = 0
 
@@ -277,6 +300,70 @@ def _claim_from_environment(environ=None) -> dict[str, str]:
     }
 
 
+def _resolve_dataset_retry_value(param, env_names, module_default: float) -> float:
+    if param is not None:
+        try:
+            return max(0.0, float(param))
+        except (TypeError, ValueError):
+            return max(0.0, float(module_default))
+    for name in env_names:
+        raw = os.environ.get(name, "")
+        if raw:
+            try:
+                return max(0.0, float(raw))
+            except (TypeError, ValueError):
+                break
+    try:
+        return max(0.0, float(module_default))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def wait_for_claim_dataset(reader, timeout_s=None, poll_s=None, *, sleep=None, monotonic=None):
+    """重试读取 dataset claim 配置直到出现或截止；进度日志只含时长/路径/异常类型。
+
+    默认截止 600s、间隔 15s（``CLAIM_DATASET_RETRY_*``，可用同名 env 或参数覆盖）。
+    env/secrets 通道不经此等待。读取器返回空（含瞬时解析失败）即继续等待。
+    """
+    timeout = _resolve_dataset_retry_value(
+        timeout_s,
+        ("BRIDGE_CLAIM_DATASET_RETRY_TIMEOUT_S", "BRIDGE_CLAIM_DATASET_WAIT_TIMEOUT_S"),
+        CLAIM_DATASET_RETRY_TIMEOUT_S,
+    )
+    poll = _resolve_dataset_retry_value(
+        poll_s,
+        ("BRIDGE_CLAIM_DATASET_RETRY_POLL_S", "BRIDGE_CLAIM_DATASET_WAIT_POLL_S"),
+        CLAIM_DATASET_RETRY_POLL_S,
+    )
+    mono = monotonic if monotonic is not None else time.monotonic
+    sleep_fn = sleep if sleep is not None else time.sleep
+    start = mono()
+    polls = 0
+    while True:
+        polls += 1
+        err_type = ""
+        try:
+            config = reader()
+        except Exception as exc:  # noqa: BLE001 — 只报异常类型，不回显内容
+            config = {}
+            err_type = type(exc).__name__
+        if config:
+            return config
+        elapsed = max(0.0, mono() - start)
+        if elapsed >= timeout:
+            return {}
+        log(
+            "claim dataset 未就绪，等待重试 elapsed_s=%.0f timeout_s=%.0f poll_s=%.0f "
+            "attempt=%d pattern=%s%s"
+            % (elapsed, timeout, poll, polls, CLAIM_DATASET_GLOB, (" err=" + err_type) if err_type else "")
+        )
+        sleep_fn(min(poll, timeout - elapsed) if poll > 0 else 0.0)
+
+
+# 别名：便于按 wait 语义注入/引用。
+_wait_for_claim_dataset = wait_for_claim_dataset
+
+
 def acquire_relay(
     claim_url: str | None = None,
     claim_nonce: str | None = None,
@@ -286,9 +373,17 @@ def acquire_relay(
     secrets_client=None,
     secrets_factory=None,
     dataset_reader=None,
+    dataset_retry_timeout_s=None,
+    dataset_retry_poll_s=None,
+    dataset_timeout_s=None,
+    dataset_poll_s=None,
+    sleep=None,
+    monotonic=None,
 ) -> tuple[str, str, dict | None]:
     """按 env → Kaggle secrets → dataset 领取 relay 配置。
 
+    env/secrets 各只读一次；只有 dataset 通道在 claim 文件缺失时会重试等待
+    （默认 600s、间隔 15s），截止仍缺失仍抛 ``ClaimConfigurationError``。
     relay token 只有 claim 成功后才会返回给 ``main``，再由 ``start_bridge``
     注入 serve。来源读取器都可注入，便于不触网的单元测试。
     """
@@ -305,7 +400,17 @@ def acquire_relay(
             config = read_claim_secrets(secrets_client, secrets_factory)
         if not config:
             reader = dataset_reader or read_claim_dataset
-            config = reader()
+            config = wait_for_claim_dataset(
+                reader,
+                timeout_s=(
+                    dataset_retry_timeout_s
+                    if dataset_retry_timeout_s is not None
+                    else dataset_timeout_s
+                ),
+                poll_s=dataset_retry_poll_s if dataset_retry_poll_s is not None else dataset_poll_s,
+                sleep=sleep,
+                monotonic=monotonic,
+            )
         if not config:
             raise ClaimConfigurationError(
                 "claim 配置缺失；已尝试 environment:BRIDGE_CLAIM_URL+BRIDGE_CLAIM_NONCE, "

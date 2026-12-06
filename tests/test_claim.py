@@ -364,6 +364,121 @@ class BootstrapClaimTest(unittest.TestCase):
         }))
         self.assertEqual(self.mod.read_claim_dataset(str(path)), {})
 
+    def test_acquire_relay_retries_dataset_until_config_appears(self):
+        import contextlib
+        import io
+
+        clock = [0.0]
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        class CountingSecrets(_FakeSecrets):
+            def __init__(self, values):
+                super().__init__(values)
+                self.keys = []
+
+            def get_secret(self, name):
+                self.keys.append(name)
+                return super().get_secret(name)
+
+        secrets = CountingSecrets({})
+        calls = [0]
+        valid = {
+            "claim_url": self.url,
+            "claim_backend": "kaggle",
+            "lease_id": "owner/kernel",
+            "nonce": "dataset-nonce-after-wait",
+        }
+
+        def reader():
+            calls[0] += 1
+            return valid if calls[0] >= 3 else {}
+
+        self._respond(200, {"relay_token": "tok-after-dataset-retry", "backend": "kaggle"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            token, source, _meta = self.mod.acquire_relay(
+                environ={},
+                secrets_client=secrets,
+                dataset_reader=reader,
+                dataset_retry_timeout_s=600,
+                dataset_retry_poll_s=15,
+                sleep=fake_sleep,
+                monotonic=lambda: clock[0],
+            )
+        self.assertEqual(token, "tok-after-dataset-retry")
+        self.assertEqual(source, "claim")
+        self.assertEqual(calls[0], 3, "前两次缺失、第三次出现才成功")
+        self.assertEqual(sleeps, [15, 15])
+        self.assertEqual(clock[0], 30)
+        # env/secrets 只读一轮，不随 dataset 重试反复读。
+        self.assertEqual(
+            secrets.keys,
+            ["BRIDGE_CLAIM_URL", "BRIDGE_CLAIM_NONCE", "BRIDGE_CLAIM_BACKEND"],
+        )
+        progress = out.getvalue()
+        self.assertIn("claim dataset 未就绪，等待重试", progress)
+        self.assertIn("elapsed_s=0", progress)
+        self.assertIn("elapsed_s=15", progress)
+        self.assertNotIn("dataset-nonce-after-wait", progress)
+        self.assertEqual(self.httpd.seen, {"nonce": "dataset-nonce-after-wait", "backend": "kaggle"})
+
+    def test_acquire_relay_dataset_retry_deadline_raises_configuration_error(self):
+        import contextlib
+        import io
+
+        clock = [0.0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        calls = [0]
+
+        def reader():
+            calls[0] += 1
+            return {}
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(self.mod.ClaimConfigurationError) as ctx:
+                self.mod.acquire_relay(
+                    environ={},
+                    secrets_client=_FakeSecrets({}),
+                    dataset_reader=reader,
+                    dataset_retry_timeout_s=30,
+                    dataset_retry_poll_s=15,
+                    sleep=fake_sleep,
+                    monotonic=lambda: clock[0],
+                )
+        self.assertEqual(calls[0], 3, "0s/15s/30s 三次读取后截止")
+        self.assertEqual(clock[0], 30)
+        self.assertIn("dataset:/kaggle/input/<dataset-slug>/bridge-claim.json", str(ctx.exception))
+        progress = out.getvalue()
+        self.assertIn("claim dataset 未就绪，等待重试", progress)
+
+    def test_claim_dataset_retry_defaults_are_600s_15s(self):
+        saved = {
+            k: os.environ.pop(k)
+            for k in (
+                "BRIDGE_CLAIM_DATASET_RETRY_TIMEOUT_S",
+                "BRIDGE_CLAIM_DATASET_WAIT_TIMEOUT_S",
+                "BRIDGE_CLAIM_DATASET_RETRY_POLL_S",
+                "BRIDGE_CLAIM_DATASET_WAIT_POLL_S",
+            )
+            if k in os.environ
+        }
+        try:
+            mod = _load_bootstrap()
+        finally:
+            os.environ.update(saved)
+        self.assertEqual(mod.CLAIM_DATASET_RETRY_TIMEOUT_S, 600)
+        self.assertEqual(mod.CLAIM_DATASET_RETRY_POLL_S, 15)
+        cfg = mod.wait_for_claim_dataset(lambda: {"ok": True}, timeout_s=0)
+        self.assertEqual(cfg, {"ok": True})
+
     def test_acquire_relay_reads_dataset_claim_when_env_is_empty(self):
         path = Path(self._tmp.name) / "bridge-claim.json"
         path.write_text(
@@ -483,6 +598,7 @@ class BootstrapClaimTest(unittest.TestCase):
                 environ={"BRIDGE_CLAIM_NONCE": secret},
                 secrets_client=_FakeSecrets({}),
                 dataset_reader=lambda: {},
+                dataset_retry_timeout_s=0,
             )
         msg = str(ctx.exception)
         self.assertIn("environment:BRIDGE_CLAIM_URL+BRIDGE_CLAIM_NONCE", msg)
@@ -496,6 +612,7 @@ class BootstrapClaimTest(unittest.TestCase):
                 environ={"BRIDGE_RELAY_TOKEN": "token-must-not-bypass-claim"},
                 secrets_client=_FakeSecrets({}),
                 dataset_reader=lambda: {},
+                dataset_retry_timeout_s=0,
             )
 
     def test_read_relay_token_symbol_is_removed(self):
