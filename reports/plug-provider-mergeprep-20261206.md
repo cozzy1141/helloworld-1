@@ -99,11 +99,33 @@ Gate0 与骨架段的 `ls-remote`（rc=0）：
 
 语义面（非文本）预登记：文本干净不免检，§3 双侧回测 + §4 限定复核负责语义侧。
 
+## 4. 复核 3656 偏离/限定在 rebase 后仍成立（轻量复核已完，套件面待 §3 确认）
+
+3656（step6 relay）登记的限定共四类：① Prized 为 mock 契约、无真实 API 文档/密钥；
+② diff 无监听型 HTTP 面、无前端面；③ dash 为文件契约（`publish_dash_state` JSON），
+非 HTTP 端点；④ 修复批两项（dash 冻结契约三键、pi 默认 1.8.0）为候选内既成事实。
+上游更早复验（`verify/plug-provider-20261206`）的附注（`-session-mem-mb` 省略语义等价、
+`shellcheck` 口径、prized 计数 17 非 18）一并在下复核。
+
+强证据（先行）：§2 已证 `git diff feat..prep -- harness tests` 为空——rebase 后
+候选 code/tests 与实施头 `53fd1cd`（含 fix `815a6e0`→重放 `3ddc311`）逐字节相同，
+故 3656 的代码面限定在 rebase 后**构造上必然仍成立**；下述为独立轻量复跑，不只依赖此等价。
+
+| 限定/偏离 | rebase 后复核（本 lane 实测，候选工作树 @`79f6e5b`） | 判定 |
+| --- | --- | --- |
+| dash 冻结契约三键（3656 §4 红→绿的绿侧） | fakebox 最小复现：`{provider,kind,updated_at,backends,events}` 五键齐全；`updated_at==updated` True；`backends` 1 条（子键 `balance,exec_endpoint,instance_id,kind,name,profile,provider,region,size,state`），`events` 9 条（首条 `kind=new`） | 仍成立（绿） |
+| pi 默认 1.8.0（3656 §5） | `provider_bootstrap.DEFAULT_PI_PACKAGE` 与 `executor_lease.DEFAULT_PI_PACKAGE` 同为 `@earendil-works/pi-coding-agent@1.8.0`；`pi_version_from_package=1.8.0`；`BootstrapSpec(provider='prized',name='pb-1')` 默认即该串（该类强制参数为 provider/name，3656 简写 `BootstrapSpec()` 的等价构造）；`render_vm_systemd_install(spec)` 含 `PI_PACKAGE='...@1.8.0'` 与 `PI_VERSION='1.8.0'`、不含 `1.5.2`（6958 字符） | 仍成立 |
+| 无监听 HTTP 面（3656 §7） | 变更 6 个 harness 文件 grep `do_GET/do_POST/Flask/FastAPI/http.server/@app.` 逐文件计数 **0** | 仍成立 |
+| Prized mock 契约限定（3656 §7；复验 §3/附注4） | 源码基址 `https://api.prized.dev/api/v1`（`prized_provider.py:54`），出站端点见 §6 清单；Bearer key 只从 0600 文件读（构造注释/测试）；本 lane 无该 key 文件、未调真实 API；`test_prized_provider` 为 mock 传输 17 例（`def test_` 计数 17，复验附注「17 非 18」口径再确认） | 限定仍成立（mock 面，非打通失败） |
+| 新增测试计数 | `def test_` 计数：bootstrap 14 + prized 17 + lifecycle 16 = **47**，与 3656 总账增量 47 一致 | 仍成立 |
+| 密钥面（复验 §7；fix 报告同口径） | 候选 diff（6 harness + 3 测试）扫描 `ghp_`/`github_pat_`/`sk-…`/`PRIVATE KEY`/`password=`/长 Bearer 串：**0 命中**；`api_key=` 形态 1 命中为 `prized_provider.py:108` 的参数赋值 `self._api_key = api_key`（标识符，非字面密钥） | 无新增风险面 |
+| `-session-mem-mb` 省略 / artifacts sha / shellcheck（复验 §4、附注 2–3） | 属 bootstrap 渲染层旧限定；渲染代码字节同实施头（见强证据），其覆盖用例在 §3 chunk05（`test_plug_provider_bootstrap` 14 例）同步重跑确认，结论待 §3 段回填 | 代码面仍成立，套件面待 §3 |
+
 ## 待完段（占位）
 
-1. §1 三头定位与漂移核对（main / 实施 / 3656 复验，以 ls-remote 实测为准）。
-2. §2 准备分支 rebase 候选到当前 main + merge-tree 预演冲突面逐文件登记。
-3. §3 双侧回测（rebase 后候选 vs 当前 main 基线同步重跑，失败集逐名对账）。
-4. §4 复核 3656 报告登记的偏离/限定在 rebase 后仍成立。
-5. §5 合入就绪结论、与 colab-lab 其他待合入项的串行序建议。
-6. §6 合入后第 6 步验证清单（HTTP 面端点清单与判据）。
+1. §1 三头定位与漂移核对 —— 已完（见上）。
+2. §2 准备分支 rebase + merge-tree 预演 —— 已完（见上）。
+3. §3 双侧回测（rebase 后候选 vs 当前 main 基线同步重跑，失败集逐名对账）—— 进行中（10 段分块）。
+4. §4 偏离/限定复核 —— 轻量复核已完（见上），套件面待 §3 chunk05/06 结果回填。
+5. §5 合入就绪结论、与 colab-lab 其他待合入项的串行序建议 —— 待 §3。
+6. §6 合入后第 6 步验证清单（HTTP 面端点清单与判据）—— 待 §3。
