@@ -26,6 +26,10 @@ import { createExecutionBackends } from "../execution/backends.ts";
 import { createPyodideWorkerBackend, type PyodideWorkerFactory } from "../execution/pyodide-worker.ts";
 import { createToolLoop, type ToolLoop } from "../agent/toolLoop.ts";
 import { runGenerationTurn } from "../agent/turn.ts";
+import {
+  assembleGenerationTools,
+  withTaskToolGuide,
+} from "../agent/generationTools.ts";
 import { AgentQueues } from "../agent/queues.ts";
 import { TaskStore, createMemoryTaskPersistence } from "../agent/taskStore.ts";
 import type { TranscriptMessage } from "../compaction/entries.ts";
@@ -172,8 +176,16 @@ export interface Wave3Services {
   toolLoop?: ToolLoop;
   /** A4 R-a: outcome of the legacy-plaintext settings migration on load. */
   settingsMigration?: SettingsMigrationResult;
-  /** Contract tools declared to the generation turn (empty when no backend). */
+  /**
+   * Contract tools declared to the generation turn, assembled live on every
+   * read (OA-GAP-Q1 dynamic registry): ToolLoop `execute` (when a browser
+   * backend exists) + goal-ledger task tools + the MCP registry's current
+   * tools. Kept as a getter so existing hosts reading `generationTools`
+   * observe servers connected/refreshed/removed after startup.
+   */
   generationTools: Tool[];
+  /** Assemble the generation tools for `sessionId` (default: creation session). */
+  getGenerationTools(sessionId?: string): Tool[];
 }
 
 /** Stable identity for "no vault session injected" (SSR + client agree). */
@@ -304,7 +316,22 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
         },
       })
     : undefined;
-  const generationTools: Tool[] = toolLoop ? [toolLoop.asTool()] : [];
+  // OA-GAP-Q1: generation tools are assembled from live sources, not pinned
+  // here. Base = ToolLoop `execute` (browser backends only); task tools bind
+  // to this shell's TaskStore; MCP tools are read from the registry on every
+  // assembly so late connections / tool-list changes / removals take effect
+  // from the next request (Pi dynamic tool loading semantics).
+  const baseGenerationTools: Tool[] = toolLoop ? [toolLoop.asTool()] : [];
+  const getGenerationTools = (sessionId?: string): Tool[] =>
+    assembleGenerationTools(
+      {
+        baseTools: baseGenerationTools,
+        taskStore,
+        sessionId: opencodeSessionId,
+        getMcpTools: () => mcp.tools,
+      },
+      sessionId,
+    );
 
   return {
     manager,
@@ -333,7 +360,10 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     ...(runCommand ? { runCommand } : {}),
     ...(toolLoop ? { toolLoop } : {}),
     ...(initialSettingsMigration.result ? { settingsMigration: initialSettingsMigration.result } : {}),
-    generationTools,
+    get generationTools(): Tool[] {
+      return getGenerationTools();
+    },
+    getGenerationTools,
   };
 }
 
@@ -977,16 +1007,30 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       const model = services.registry.getModel(active.provider, active.modelId);
       if (!model) throw new Error(`model ${label} 不在注册表中`);
       const streamFn = createGatewayStreamFn(provider, active, undefined, undefined, activeSessionId);
+      // OA-GAP-Q1: assemble from live sources for the session active at send
+      // time; `getTools` lets `runGenerationTurn` refresh the declared set
+      // at prepareNextTurn boundaries if the MCP registry changes mid-run.
+      const turnTools = services.getGenerationTools(activeSessionId);
+      const guidedSystemPrompt = withTaskToolGuide(services.systemPrompt, turnTools);
+      // The session transcript carries its own leading system message (from
+      // `manager.transcript()`), which `runGenerationTurn` keeps verbatim;
+      // apply the same active-tool guidance to that copy for this request.
+      const turnPriorWithGuide = prior.map((message, index) =>
+        index === 0 && message.role === "system" && typeof message.content === "string"
+          ? { ...message, content: withTaskToolGuide(message.content, turnTools) }
+          : message,
+      );
       const produced = await runGenerationTurn({
         model,
-        systemPrompt: services.systemPrompt,
-        messages: prior,
+        systemPrompt: guidedSystemPrompt,
+        messages: turnPriorWithGuide,
         prompt: user,
         apiKey: active.apiKey,
         streamFn,
         signal: controller.signal,
         onEvent: handleEvent,
-        tools: services.generationTools,
+        tools: turnTools,
+        getTools: () => services.getGenerationTools(activeSessionId),
         // Real ask-mode gate: no tool executes before the human decides.
         beforeToolCall: approvalBeforeToolCall(approvals),
       });

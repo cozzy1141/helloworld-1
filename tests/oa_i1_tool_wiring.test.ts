@@ -48,7 +48,16 @@ test("createWave3Services exposes a budgeted ToolLoop backed by browser backends
   const services = await createWave3Services({ executionBackends: backends });
   try {
     assert.ok(services.toolLoop, "tool loop must be wired when a backend is injected");
-    assert.deepEqual(services.generationTools.map((tool) => tool.name), ["execute"]);
+    // OA-GAP-Q1: the generation surface is assembled live — ToolLoop `execute`
+    // first, then the goal-ledger task tools, then MCP registry tools
+    // (none connected here). See tests/oa_gap_q1_generation_tools.test.ts.
+    assert.deepEqual(services.generationTools.map((tool) => tool.name), [
+      "execute",
+      "create_task",
+      "update_task",
+      "complete_task",
+      "list_tasks",
+    ]);
 
     const result = await services.toolLoop!.execute({
       type: "toolCall",
