@@ -7,6 +7,11 @@
  * inline so a revert+fork is visible in the tree.
  *
  * Pure projection over `SessionManager.buildTree()`; ownership: UI group.
+ *
+ * OA-GAP-Q6 actions: when the host passes `onNavigate`/`onFork`, each row
+ * gains explicit action buttons (navigate always, fork only off-leaf — at
+ * the leaf there is no abandoned branch to summarise). Without callbacks
+ * the tree stays a pure display, as before.
  */
 
 import { useMemo } from "react";
@@ -110,10 +115,14 @@ export interface SessionTreeProps {
   manager: SessionManager;
   title?: string;
   showIds?: boolean;
+  /** Move the session leaf to this entry (revert). */
+  onNavigate?: (entryId: string) => void;
+  /** Fork a new branch at this entry (navigate + branch-summary boundary). */
+  onFork?: (entryId: string) => void;
 }
 
 export function SessionTree(props: SessionTreeProps): ReactElement {
-  const { manager, title = "Session tree", showIds = false } = props;
+  const { manager, title = "Session tree", showIds = false, onNavigate, onFork } = props;
   const roots = useMemo(() => manager.buildTree(), [manager, manager.entries.length, manager.leafId]);
   const branches = useMemo(() => manager.branchPoints(), [manager, manager.entries.length]);
 
@@ -133,7 +142,7 @@ export function SessionTree(props: SessionTreeProps): ReactElement {
         ) : (
           <ul style={styles.list}>
             {roots.map((node) => (
-              <TreeBranch key={node.entry.id} node={node} depth={0} showIds={showIds} />
+              <TreeBranch key={node.entry.id} node={node} depth={0} showIds={showIds} onNavigate={onNavigate} onFork={onFork} />
             ))}
           </ul>
         )}
@@ -142,7 +151,19 @@ export function SessionTree(props: SessionTreeProps): ReactElement {
   );
 }
 
-function TreeBranch({ node, depth, showIds }: { node: SessionTreeNode; depth: number; showIds: boolean }): ReactElement {
+function TreeBranch({
+  node,
+  depth,
+  showIds,
+  onNavigate,
+  onFork,
+}: {
+  node: SessionTreeNode;
+  depth: number;
+  showIds: boolean;
+  onNavigate?: (entryId: string) => void;
+  onFork?: (entryId: string) => void;
+}): ReactElement {
   const entry = node.entry;
   const marker = TYPE_MARKER[entry.type] ?? "?";
   const accent = META_ACCENT[entry.type];
@@ -151,6 +172,7 @@ function TreeBranch({ node, depth, showIds }: { node: SessionTreeNode; depth: nu
     <li style={styles.node}>
       <div
         data-testid="tree-node"
+        data-entry-id={entry.id}
         data-type={entry.type}
         data-kind={accent ? "meta" : "entry"}
         data-active={node.active}
@@ -186,11 +208,38 @@ function TreeBranch({ node, depth, showIds }: { node: SessionTreeNode; depth: nu
         >
           {previewOf(entry) || <span style={styles.muted}>（无文本）</span>}
         </span>
+        {onNavigate ? (
+          <button
+            type="button"
+            data-testid="tree-navigate"
+            data-entry-id={entry.id}
+            aria-label={`跳转到条目 ${entry.id.slice(0, 8)}`}
+            title="跳转到此条目（后续写入从这里分支）"
+            disabled={node.leaf}
+            onClick={() => onNavigate(entry.id)}
+            style={styles.action}
+          >
+            跳转
+          </button>
+        ) : null}
+        {onFork && !node.leaf ? (
+          <button
+            type="button"
+            data-testid="tree-fork"
+            data-entry-id={entry.id}
+            aria-label={`在条目 ${entry.id.slice(0, 8)} fork 新分支`}
+            title="在此条目 fork 新分支（原分支写入摘要边界）"
+            onClick={() => onFork(entry.id)}
+            style={styles.action}
+          >
+            fork
+          </button>
+        ) : null}
       </div>
       {node.children.length > 0 ? (
         <ul style={styles.list}>
           {node.children.map((child) => (
-            <TreeBranch key={child.entry.id} node={child} depth={depth + 1} showIds={showIds} />
+            <TreeBranch key={child.entry.id} node={child} depth={depth + 1} showIds={showIds} onNavigate={onNavigate} onFork={onFork} />
           ))}
         </ul>
       ) : null}
@@ -212,6 +261,7 @@ const styles = {
   branchBadge: { fontSize: 10, color: "var(--oa-warning,#73613a)", border: "1px solid var(--oa-warning-border,#c9bda0)", borderRadius: 4, padding: "0 4px" } as const,
   id: { fontFamily: "ui-monospace, monospace", fontSize: 11, color: "var(--oa-text-muted,#5c5c5c)" } as const,
   preview: { flex: 1, minWidth: 60, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "var(--oa-text-secondary,#3d3d3d)" } as const,
+  action: { flex: "none", fontSize: 11, lineHeight: 1.4, padding: "0 6px", cursor: "pointer", color: "var(--oa-text-secondary,#3d3d3d)", background: "transparent", border: "1px solid var(--oa-border,#d9d9d9)", borderRadius: 4 } as const,
   summary: { flex: 1, minWidth: 60, maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, color: "var(--oa-warning,#73613a)", background: "var(--oa-warning-bg,#f1efe8)", border: "1px solid var(--oa-warning-border,#c9bda0)", borderRadius: 4, padding: "0 4px" } as const,
 };
 
