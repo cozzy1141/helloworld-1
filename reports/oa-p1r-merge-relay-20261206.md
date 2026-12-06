@@ -19,3 +19,33 @@
 | 三方核对（骨架时点） | 候选祖先 rc=1、预备祖先 rc=1、`merge-base=17d62c0`（旧基）；main 自旧基仅 vault-keyfix 8 提交 → 未合入（详见终稿三方核对表） |
 
 （seg0 骨架；合入执行、双侧对账、推 main 回读与 CI/GHCR 只读登记随段补齐。）
+
+## seg1 · 三方核对定案 + 对当前 main 的 merge-tree 预演
+
+骨架检查点：本报告 seg0 提交 `5cb1345` 已推 `merge/oa-p1r-merge-relay-20261206`，`ls-remote` 回读该分支=`5cb1345066c8cea54d9bd0fc8c6dc67a34f29f6b`、main 未动（仍 `94be2cf`）。
+
+### 三方核对（合入状态定案：未合入）
+
+| 核对面 | 实测 | 判定 |
+|---|---|---|
+| 祖先关系 | `merge-base(main,候选)=17d62c0`；候选 / 预备 / 本刀骨架对 main 的 `merge-base --is-ancestor` 均 **rc=1** | 未合入 |
+| 合入提交 | main 自 `17d62c0` 的提交仅 vault-keyfix 8 个（`482381d..94be2cf`）；`git log --grep oa-p1r/P1残项/postmerge-residual` 于 main 无命中；`git cherry main 候选` 5 提交全为 `+`（无等价已合） | 无 P1 合入提交 |
+| 报告登记 | main 树 `reports/` 无 `oa-p1r-*` / `oa-p1-postmerge-*` 文件；main 的 `wave3-app.tsx` 中 `__piSubRuntime`/`legacy-sub-` 等候选标记计数 0（候选侧 3 行） | 未登记、代码未入 |
+
+### 对当前 main（94be2cf）的 merge-tree 预演（只读）
+
+mergeprep 结论只对旧基 `17d62c0` 有效；main 已前进 8 提交（vault-keyfix，改动面与候选交集仅 `src/app/wave3-app.tsx`：main 侧 +50 行的 vault 写路径 hunk 与候选侧 D2 接线 hunk 不相交）。对新 main 重跑：
+
+| 预演 | 结果树 | rc | 冲突 |
+|---|---|---|---|
+| `merge-tree main(94be2cf) × 源候选(793f297)` | `dae093feebca8eaed049ea20c22c60e0cb8320e7` | 0 | 0 文件 |
+| `merge-tree main(94be2cf) × 预备(4168bc4)` | `86c938e6ef9a719c83fc2f10494272f47eae9028` | 0 | 0 文件 |
+| `merge-tree main(94be2cf) × 本刀骨架(5cb1345)` | `b4f5288ae516f15355b0ddbcf39c0920c0165ac3` | 0 | 0 文件 |
+
+### 合入方式定案
+
+- 按 mergeprep §3.2 口径：以 `--no-ff` 合入本刀工作分支（其上含预备的等价重放 5 提交 + 预备报告 + 本报告），保留重放与证据提交边界，不 squash、不整文件 ours/theirs。merge-tree 对新 main 零冲突，**不做 rebase**（rebase 会全量改 hash 且无冲突收益；双侧门禁仍按本刀任务书对新 main 整轮重跑，不复用 mergeprep 旧基计数冒充）。
+- `wave3-app.tsx` 若终合出现相邻 hunk，并存保留 vault-keyfix 写路径与 P1 的 `__piSubUsageSinkAttached`/`legacy-sub-`/`__piSubRuntime` 接线（预演已证当前无文本冲突，终合树须与 merge-tree 结果树一致，否则停手）。
+- 串行纪律：合入前再次 `ls-remote` 核 main 未漂移（仍 `94be2cf…`）才许只推 main 一次；推送被拒（他人抢先）即停、重判状态，禁 force。
+
+（seg1 检查点；seg2 双侧对账见下。）
