@@ -1,0 +1,35 @@
+# TEMPORARY (termdisplay knife): full-test bilateral runner. Removed before final head.
+name: termdisplay-fulltest
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: "SHA to checkout and test (default: dispatch ref head)"
+        type: string
+        required: false
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: go test ./...
+        run: |
+          set -o pipefail
+          go test ./... -count=1 2>&1 | tee test-full.log
+          echo "=== FAIL NAMES ==="
+          grep -E '^--- FAIL' test-full.log || echo "(no FAIL tests)"
+          grep -E '^FAIL[[:space:]]' test-full.log || echo "(no FAIL packages)"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-full-log-${{ github.run_id }}
+          path: test-full.log
+          retention-days: 7
