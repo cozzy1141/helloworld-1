@@ -40,3 +40,55 @@
 | 候选重放失败处置 | `git cherry-pick --abort` / `git rebase --abort` 回 seg0；预备分支废弃时删远端目标分支即可，对 main 零影响 |
 
 （seg0 骨架；seg1 变基预演与冲突清单见下。）
+
+## seg1 · 变基预演（逐提交重放）+ 冲突清单
+
+### 1.1 重放方法与结果（实测，零冲突）
+
+以最新 `main@cbf8b43…` 为新基，在 seg0 提交 `9a46157` 之上逐提交 cherry-pick Q1 有效提交（等价于 `git rebase --onto origin/main c0b5e22…` 的线性重放；`b847a3f` 同步合并提交不重放——其 main 侧内容已在新基祖先链内，单独登记于下）：
+
+| # | 源提交 | 重放后 | rc | 冲突 |
+|---|---|---|---|---|
+| 1 | `fdab070` seg0 骨架（仅 Q1 报告） | `a87dd4a` | 0 | ∅ |
+| 2 | `9e46ab0` seg0-relay（仅 Q1 报告） | `4653c1f` | 0 | ∅ |
+| 3 | `3e9bc25` seg1 feat（代码+测试 6 文件，+613/−10） | `e05c9ca` | 0 | ∅（`src/app/wave3-app.tsx` Auto-merging 自动合入，无冲突标记） |
+| 4 | `68ca148` seg-sync 文档（仅 Q1 报告） | `63f295b` | 0 | ∅ |
+| 5 | `5e406bf` seg-final 文档（仅 Q1 报告） | `34f1cc4` | 0 | ∅ |
+
+- 跳过项登记：`b847a3f` 为 `Merge origin/main (c0b5e22) into feat` 的同步合并提交；新基 `cbf8b43` 的祖先链已包含 `c0b5e22` 及其后全部 main 提交，`--onto` 语义下该合并提交无独立 patch 可重放，不构成缺失面（等价性由 §1.2 逐 blob 复核闭环）。
+- 全程无 `--abort`、无手工改码、无 ours/theirs 取舍；每步 `git status` 干净。
+
+### 1.2 等价性（逐 blob 复核）
+
+| 对照 | 实测 |
+|---|---|
+| 重放后 HEAD 树（`34f1cc4`，本 seg1 文档提交前） vs merge-tree 结果树 `831a1a1…` | `git diff 831a1a1 HEAD` = **仅** `reports/oa-gapq1-mergeprep-20261206.md`（本预备 seg0 报告 42 行）；其余逐字节一致。合入刀口径（终稿 §3 定版）：合并对象为本预备分支终稿 HEAD，预测树由合入时 `merge-tree(当时main, 终稿HEAD)` 实测登记，且该结果树与 `831a1a1…` 的差**只能是本预备报告一文件**（不写终稿静态树 hash，避免文档提交自指） |
+| 非 wave3 的 Q1 文件（`generationTools.ts`、`turn.ts`、Q1 测试、i1 测试、运行器、Q1 报告） | feat / HEAD / merge-tree 三侧 blob **逐一相同**（如 `turn.ts=7228ff0b…`、`generationTools.ts=7732b357…`） |
+| `src/app/wave3-app.tsx` | HEAD blob `a6e661c2…` = merge-tree blob `a6e661c2…`；vs feat 仅差 main 侧 7 个 subagentUsage hunk，vs main 仅差 Q1 5 个 hunk（§1.3），双侧改动完整并存 |
+| HEAD vs `origin/main` 总 diff | 8 文件 +716/−10 = Q1 原 7 文件（+674/−10）+ 本预备报告；与 feat vs `c0b5e22` 的文件集/增删行完全吻合（wave3 行数受 main 侧插入位移影响仅在上下文，不增删 Q1 行） |
+| 合并后符号并存（结果树 wave3） | Q1 侧 `assembleGenerationTools`/`withTaskToolGuide`/`getGenerationTools`/`getTools` 与 main 侧 `recordSubagentUsage`/`attachSubagentUsageRecorder`/`subagentRunFromResult`/`__piSub` 全部在册（计数见证据 `seg1-equivalence.txt`） |
+
+### 1.3 冲突清单（main × Q1，本刀合入面）
+
+**结论：冲突文件 0、冲突 hunk 0。** `git merge-tree --write-tree --name-only origin/main origin/feat/oa-gap-q1-20261206` rc=0、结果树 `831a1a1…`，结果树冲突标记（`^<<<<<<<`/`^>>>>>>>`）扫描 0 命中；逐提交重放同样全程 rc=0。
+
+文件交集（`c0b5e22` 基点后双侧改动集）仅 1 文件：
+
+| 文件 | main 侧（基点后） | Q1 侧 | 判定 |
+|---|---|---|---|
+| `src/app/wave3-app.tsx` | 7 hunk：subagentUsage import、`Wave3AppOptions.subagentRuntime`、services 的 `recordSubagentUsage/subagentRuntimeAttached`、create 时 sink 接线、返回对象两字段、`subagentFallbackSeq`、tool_execution_end 的 subagent 记账块 | 8 hunk：generationTools import、services 接口 `generationTools` getter 注释+行、`getGenerationTools(sessionId?)`、create 时 `baseGenerationTools/getGenerationTools`、返回对象 getter、`runGenerationTurn` 调用点装配（`turnTools/guidedSystemPrompt/turnPriorWithGuide/tools/getTools`） | **hunk 不相交**：最近邻为返回对象处 main 插在基点 289 行后、Q1 改基点 294 行，相隔 `systemPrompt/runCommand/toolLoop/settingsMigration` 四行上下文，文本自动合并且语义并存（结果树已核：两字段与 getter 同在，见证据） |
+| `src/agent/generationTools.ts`（新增）、`src/agent/turn.ts`、Q1 测试/运行器、Q1 报告 | main 侧零改动 | Q1 新增/修改 | 无交集 |
+| main 侧其余改动（`src/index.js`、`src/providers/subagentUsage.ts`、dark 测试、legacy bundle、p1r 证据等） | — | Q1 零改动 | 无交集 |
+
+### 1.4 交叉面（与在飞分支，本刀不处置、登记给合入顺序）
+
+以候选 HEAD 与下列在飞分支做 `merge-tree` 预演（auto base 及 `--merge-base=origin/main` 显式基两口径）：
+
+| 在飞分支 | tip | 与候选预演 | 登记 |
+|---|---|---|---|
+| `feat/oa-gap-q3-20261206` | `ec6fe00` | **rc=1，`src/app/wave3-app.tsx` 内容冲突**（两口径同） | 真实语义交叠：Q3 把静态 `generationTools=[execute,…fileTools]` 并给 services 加 `fileTools/vfs*` 字段，Q1 改为实时 getter + `assembleGenerationTools`；且 Q3 改发送点 `beforeToolCall`（approval skip）与 Q1 同一调用点相邻。**Q1 先合**；Q3 后合刀须先 rebase 到含 Q1 的新 main，并把 fileTools 并入动态装配（base 或 `getGenerationTools`），禁整文件取舍 |
+| `feat/oa-gap-q4-20261206`（含其 verify 支 `80af6d5`，同源代码面） | `d6abab6` | **rc=1，`src/agent/turn.ts` + `src/app/wave3-app.tsx` 内容冲突** | 真实语义交叠：Q4 在 `runGenerationTurn` 内做 compaction/steering 编排（含 `prepareNextTurn`）与 Q1 的 `getTools` 动态刷新（同设 `prepareNextTurn`）同区；wave3 发送点亦相邻。**Q1 先合**；Q4 后合刀须单例 `prepareNextTurn` 复合两职责（工具刷新签名比较 + Q4 上下文手术），禁静默覆盖其一 |
+| `merge/oa-stopretry-mergeprep-20261206` | `d452394` | 朴素三方 rc=1（`wave3-app.tsx`，旧基 `274d9e0` 所致）；`--merge-base=main` 口径 **rc=0** | 非 Q1 引入：stopretry 先 rebase 到当前 main 后与 Q1 hunk 不相交；顺序上 stopretry 在 Q1 之后合入亦可，仍须先 rebase |
+| `feat/oa-gap-q2-20261206` / `q5` / `q6` | `0215c67` / `f618255` / `43946d3` | rc=0（Q2 触 wave3 但 hunk 不交；Q5/Q6 与 Q1 文件集不交） | 顺序任意；合入前仍以当时 main 重跑 merge-tree |
+
+（seg1 完成；seg2 双侧对账见下。）
