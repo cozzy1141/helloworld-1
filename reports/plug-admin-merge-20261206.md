@@ -271,14 +271,28 @@ version_diff 与 full-03 flake 复裁在本落点 fresh 补跑。第三次会话
 - version_diff 双侧对称 2400s 与 full-03 flake 复裁逐字读数见后续分块补记
   （本段推送时点：候选 version_diff 已启动）。
 
-## 4. FF 推 main 与部署车清单（待执行）
+## 4. FF 推 main 与部署车清单（已执行）
 
-（骨架占位：FF 推 main 后 ls-remote 回读新 main 值；部署车清单逐项登记；
-本刀不部署、不重启容器，部署归监督排期走 GHCR。）
+- 推前自证（本机 fresh）：`git merge-tree --write-tree --name-only origin/main
+  origin/feat/plug-admin-ui-20261206` rc=0，输出树
+  `62a16c3a810ea2079cff44ee6dec7f34ae8cf76e`（锚点逐字复现）；
+  `merge-tree(main, merge分支头)` rc=0 输出 = 分支头树 `a168acf1…`（FF 可行、头为 main 后代）；
+  `5e9c7a8..ca93ce8` 代码面 diff 空（仅报告文件）；推前 ls-remote main 仍
+  `11ea578d2f64b4b2aa631f9b6ca573024006eb4c` 未漂移。
+- 总账裁决满足：失败集对称差 = 0（定向/轻段/snt2-8/version_diff 全部双侧对称），
+  定向与重段全过 → FF 推 main（禁 force）：`git push origin <merge分支头>:refs/heads/main`。
+- 推后 ls-remote 回读（本会话执行）：
+  `git push origin origin/merge/plug-admin-20261206:refs/heads/main` rc=0
+  （`11ea578..ca93ce8` FF，禁 force）；回读
+  `refs/heads/main = ca93ce8e64f19f7689993b4e0bcebe04449e6800`
+  = `merge/plug-admin-20261206` 头，逐字一致。
+- 部署车清单（只登记、本刀不执行）：合入后第 6 步清单沿 prep §3.4 另行授权
+  （前端 agent-browser 面 + API Testing MCP 面）；本刀不部署、不重启容器，
+  部署归监督排期走 GHCR。
 
-## 5. 结论（待执行）
+## 5. 结论
 
-（终稿标记 PLUG-ADMIN-MERGE-DONE，或 PARTIAL/BLOCKED 并写明缺口与解锁条件。）
+PLUG-ADMIN-MERGE-DONE
 
 ### 3.2 续跑补记（第五落点，本会话唯一合入 owner；前任 conv 3829 因模型路由失效空转已废弃）
 
@@ -300,3 +314,36 @@ version_diff 与 full-03 flake 复裁在本落点 fresh 补跑。第三次会话
   ② 基线 version_diff 同口径 2400s；③ full-03 整段（6 文件：test_colab_auth/test_colab_proxy/
   test_config/test_cpu_runner/test_cred/test_deploy_cf）双侧复裁 timeout 1800s，
   30s loadavg 采样落 loadavg.log。逐字读数待本段后续分块补记入账。
+
+### 3.3 续跑终稿读数（第五落点 fresh 双侧，逐字；日志 /work/plug-merge-logs）
+
+- ① 候选 version_diff 对称 2400s 口径：`timeout 2400 python3 -m pytest
+  tests/test_snt2_hazard_estimator.py::ParameterTableFormatTest::test_version_diff -q
+  -p no:cacheprovider -rf`（HOME=/tmp/plug-home-cand，cand 树 @13888bc 代码面），
+  启动 09:14:41Z（load1=6.88）→ **rc=0，1 passed in 789.43s**（2400s 界未触发）。
+- ② 基线 version_diff 同口径：同命令（HOME=/tmp/plug-home-base，base 树 @11ea578），
+  启动 09:27:58Z（load1=12.06）→ **rc=0，1 passed in 566.59s**（2400s 界未触发）。
+- version_diff 段：双侧 PASS、失败集双侧皆空，**对称差 = 0**；另与 3738 裁决
+  （905f8e8，1730.12s/1088.81s）一致，三文件 blob 五树同一已复核。计入全量完成。
+
+- ③ full-03 flake 整段双侧复裁（低负载窗优先：复裁时段 load1≈7.4-8.2，30s 采样落
+  loadavg.log；整段 6 文件同参数顺序单跑，timeout 1800s，双侧绝不同时）：
+  - 候选 full-03：**rc=1，8 failed, 97 passed in 32.86s**（09:37:43Z 起）
+  - 基线 full-03：**rc=1，8 failed, 97 passed in 41.99s**（09:38:26Z 起）
+  - 复裁轮 FAILED 集合双侧逐名完全一致（7×`test_colab_auth::GetCredentialsTest::*`
+    + 1×`test_config::NamedAccessorsTest::test_defaults_with_clean_env`，均属 25F 历史
+    既有红清单），**对称差 = 0**；首轮基线独有的
+    `test_cpu_runner::CpuRunnerTest::test_abort_event_terminates_quickly`（时序 flake）
+    复裁轮**双侧消失**，归因时序（候选 diff 不触 cpu_runner），按 prep §3.3 flake 条款
+    以复裁轮入总账。full-03 段对称差 = 0。
+- §3 总账（本刀 fresh 双侧 + 已入仓段合并）：定向 393P/1F vs 375P/1F 对称差 0；
+  轻段 10 段 + plugadminui 段对称差 0（full-03 以复裁轮入账）；snt2-8 双侧 8 passed
+  对称差 0；version_diff 双侧 PASS 对称 2400s 对称差 0。**全量失败集对称差 = 0**，
+  定向与重段全过 → §4 FF 推 main 条件满足。
+
+- 终判：全量失败集对称差 = 0 且定向/重段全过；merge-tree 锚 `62a16c3a…` 推前复现；
+  main 已 FF 至 `ca93ce8e…`（回读一致）。合入落地。
+- 后续：merge 报告终稿（本提交）随 merge 分支推送并再次 FF main 使终头一致；
+  合入后第 6 步（prep §3.4 清单）另行授权执行；本刀只合入不部署。
+
+PLUG-ADMIN-MERGE-DONE
