@@ -41,3 +41,7 @@ executor-link：目标清单 / 转发规则 / 路径镜像全走配置文件；�
 本 lane 处置：compose 删除 path-mirror、新增 executor-link 服务；`entrypoint-path-mirror.sh`
 删除、`exec-path-mirror.sh` 参数化（src/dst）；`offload-keepalive.sh` 去掉 SSH -R 隧道与
 path-mirror 调用块（防复活）；Dockerfile 换 autossh 用途注释与 COPY；文档行同步。
+## 续跑 checkpoint（resume）
+
+- 远端分支头回读：`20bb9985…`（SegA 已推），main 前提 `c063c11`，Gate0 ls-remote rc=0。
+- 本地重克隆于分支头，与远端一致。继续待办段：SegB executor-link 实现+单测 → SegC compose/Dockerfile → SegD 双侧对账 → 结论段。
