@@ -368,8 +368,13 @@ func TestSettleGraceEmptyHeld(t *testing.T) {
 		t.Fatalf("应记 HOLD stopReason=empty，现有：%v", h.logs)
 	}
 	h.writeLine(t, graceTerminalLine(false))
-	if n := strings.Count(h.outString(), emptyPromptResponse); n != 1 {
-		t.Fatalf("终局应原样（stopReason=empty）放行一次（%d）：%q", n, h.outString())
+	// 守卫契约：empty 在下游出口就地改写为 end_turn（codeg 只认合法集）。
+	wantEndTurn := strings.Replace(emptyPromptResponse, `"stopReason":"empty"`, `"stopReason":"end_turn"`, 1)
+	if n := strings.Count(h.outString(), wantEndTurn); n != 1 {
+		t.Fatalf("终局应改写为 end_turn 放行一次（%d）：%q", n, h.outString())
+	}
+	if strings.Contains(h.outString(), emptyPromptResponse) {
+		t.Fatalf("empty 不得原样出现在下游：%q", h.outString())
 	}
 }
 
