@@ -57,9 +57,9 @@ const (
 	// antigravityModel 是网关侧实测支持 tools 的模型（见上方第 4 条）。
 	antigravityModel = "gemini-3.5-flash-lite"
 	// antigravityACPRemoteSHA256 是 acp-remote tarball 的 sha，与现有四个
-	// spec 一致。注意：relay 修复的新包（b72776cb…）升版仍在等用户点头，
-	// 届时与 pi-remote 一起升，不要只改这一处。
-	antigravityACPRemoteSHA256 = "c24af523a24b66a8a042314f889d3daf0240d1f054d414d390df93abd40c0760"
+	// spec 一致，随每次 acp-remote 发布整体更新（0.1.26 发布：GH run
+	// 47640382392 artifact acp-remote-16cddaf… 的 tarball sha256）。
+	antigravityACPRemoteSHA256 = "7ab2a847ac64e817c44e4fb3fafb45a7f8b4be6736f3b018d118e5af57d09824"
 )
 
 // antigravitySettingsJSON 是部署到各后端 $HOME/.gemini/antigravity-acp/
