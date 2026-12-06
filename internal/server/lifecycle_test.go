@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -66,8 +67,13 @@ func waitState(t *testing.T, tsURL, id, want string) proto.SessionInfo {
 func TestLifecycleObservableEndToEnd(t *testing.T) {
 	root := t.TempDir()
 	ts, _ := engineServer(t, Config{AllowedRoots: []string{root}, MaxSessions: 2, SessionDetachGrace: 30 * time.Second})
-	// 收到 "quit" 才退出，退出码 9。
-	argv := []string{"sh", "-c", `echo ready; while read l; do [ "$l" = quit ] && exit 9; echo "got $l"; done`}
+	// 收到 "quit" 后先等测试创建 quit-trigger 才退出（退出码 9）。
+	// 触发文件是为了让下面 ACTIVE -> SUSPENDED -> EXITED 的顺序成为确定性同步，
+	// 而不是寄希望于"服务端先处理断开、后处理进程退出"的 goroutine 调度：
+	// 旧脚本一收到 quit 就 exit 9，writeLoop 可能在 detach 之前先把 exit 帧
+	// 送给 c2（delivered=true），run() 随即销毁并出表，/v1/sessions 的轮询
+	// 根本看不见 EXITED 那一瞬，waitState 就会超时报 (absent)。
+	argv := []string{"sh", "-c", `echo ready; while IFS= read -r l; do if [ "$l" = quit ]; then while [ ! -f quit-trigger ]; do sleep 0.02; done; exit 9; fi; echo "got $l"; done`}
 
 	if got := listSessions(t, ts.URL); len(got.List) != 0 || got.Max != 2 || got.GraceS != 30 {
 		t.Fatalf("初始应为空表：%+v", got)
@@ -105,13 +111,27 @@ func TestLifecycleObservableEndToEnd(t *testing.T) {
 	}
 	c2.stdin("x\n")
 	c2.read(2*time.Second, true, c2.has("got x\n"))
+	// 服务端记账是异步的：客户端读到 "got x" 只证明输出帧已到，Ack 帧还在
+	// 服务端的读循环里待处理。先条件等待记账落地，再做原断言（断言不变）。
+	waitFor(t, 2*time.Second, "stdin/确认记账落地", func() bool {
+		s := findSession(t, ts.URL, "life")
+		return s != nil && s.StdinOff == 2 && s.OutAcked > 0
+	})
 	if s := findSession(t, ts.URL, "life"); s.StdinOff != 2 || s.OutAcked == 0 {
 		t.Fatalf("stdin/确认记账不对：%+v", s)
 	}
 
 	// ACTIVE -> SUSPENDED -> EXITED（离线期间进程退出）
+	// 先把 quit 送进服务端 stdin 队列并断开；等状态机确实落到 SUSPENDED
+	// （detach 已被服务端处理、quit 帧已在同一读循环里先进队列）之后，
+	// 才创建触发文件让进程退出。进程退出时必然无人附件，EXITED 会一直
+	// 保持到 c3 接回为止，轮询必然看得见，不再依赖两条 goroutine 的赛跑。
 	c2.stdin("quit\n")
 	c2.ws.Close()
+	waitState(t, ts.URL, "life", "SUSPENDED")
+	if err := os.WriteFile(filepath.Join(root, "quit-trigger"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	s = waitState(t, ts.URL, "life", "EXITED")
 	if s.ExitCode == nil || *s.ExitCode != 9 {
 		t.Fatalf("EXITED 应带退出码 9：%+v", s)
@@ -191,6 +211,17 @@ func TestQueueIsFIFOWithLivePositions(t *testing.T) {
 		return len(p) > 0 && p[len(p)-1] == 2
 	})
 
+	// b 的离队记账必须先落地：cancel 只保证 b 被移出队列（queued==2 那一刻
+	// 是在 leaveQueue 锁内看到的），b 的 goroutine 还要自己醒来、走完
+	// abandon 后才把 "b:context canceled" 写进 order。若不在这里等它，
+	// 紧接着的 release 把 a 放行后，a 的 goroutine 可能抢先 append，
+	// order 变成 [a b:...]，后面的顺序断言和 "a 拿到槽位" 等待都会误判。
+	waitFor(t, time.Second, "b 取消记账", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(order) == 1 && order[0] == "b:context canceled"
+	})
+
 	srv.releaseSession() // 移交给 a
 	waitFor(t, time.Second, "a 出队", queued(1))
 	if got := srv.sessionsSnapshot(); got.Running != 1 {
@@ -205,6 +236,15 @@ func TestQueueIsFIFOWithLivePositions(t *testing.T) {
 	if got := srv.sessionsSnapshot(); got.Queued != 1 || got.List[0].ID != "c" {
 		t.Fatalf("a 出队后 c 应仍在排队：%+v", got)
 	}
+	// c 被通知到位置 1 后再放行：不等这一记就 release，c 可能在 ready 与
+	// moved 同时就绪时直接走 ready 分支返回、吞掉位置 1 的反馈，
+	// 位置序列变成 [3 2]（产品侧 waitSessionSlotFor 已一并修复该吞没）。
+	waitFor(t, time.Second, "c 的位置前移到 1", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		p := pos["c"]
+		return len(p) > 0 && p[len(p)-1] == 1
+	})
 	srv.releaseSession() // 移交给 c
 	wg.Wait()
 

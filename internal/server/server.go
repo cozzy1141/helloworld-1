@@ -759,18 +759,30 @@ func (s *Server) waitSessionSlotFor(ctx context.Context, id, cwd string, onQueue
 	defer deadline.Stop()
 	keepalive := time.NewTicker(queueKeepalive)
 	defer keepalive.Stop()
+	// reported 是最近一次已反馈的位置（0 = 还没反馈过）。移交/自取槽位时
+	// 若还没反馈过最后的位置 1，必须先补这一记再返回：ready 关闭的那一刻
+	// waiter 可能正卡在 select 里、moved 也已就绪，醒来时 queuePos 已是 0，
+	// 下一轮反馈会被 pos>0 守卫吞掉，客户端会跳过"位置 1"直接拿到欢迎帧。
+	reported := 0
 	for {
 		// 动态容量可能在没有会话退出时变大（宿主回收了内存）。队首不需要等
 		// releaseSession 的移交，自己就能把新增的槽位拿走；后面的会收到 moved。
 		if s.tryTakeQueuedSlot(w) {
+			if onQueued != nil && reported != 1 {
+				onQueued(1)
+			}
 			logf("session dequeued backend=%s waited=%s cwd=%s (capacity)", s.cfg.Name, time.Since(w.since).Round(time.Millisecond), cwd)
 			return nil
 		}
 		if onQueued != nil && pos > 0 {
+			reported = pos
 			onQueued(pos)
 		}
 		select {
 		case <-w.ready:
+			if onQueued != nil && reported != 1 {
+				onQueued(1)
+			}
 			logf("session dequeued backend=%s waited=%s cwd=%s", s.cfg.Name, time.Since(w.since).Round(time.Millisecond), cwd)
 			return nil
 		case <-ctx.Done():
