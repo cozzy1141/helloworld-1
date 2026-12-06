@@ -1101,15 +1101,19 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         const assistant = event.message;
         if (assistant.stopReason === "error" || assistant.stopReason === "aborted") {
           if (stopRequested) return;
+          // Record only — do not persist a failure entry yet. The same run
+          // may still recover (turn-level overflow compact-and-retry emits a
+          // later successful message_end through this handler); a terminal
+          // error is persisted exactly once by the catch below when the
+          // post-run throw fires because no later success cleared this.
           providerError = safeError(assistant.errorMessage || `provider stopped: ${assistant.stopReason}`, active.apiKey);
-          const detail = `模型请求失败（${assistant.stopReason}）：${providerError}`;
-          appendTranscript({
-            role: "assistant",
-            content: [{ type: "text", text: detail }],
-            timestamp: new Date().toISOString(),
-          });
           return;
         }
+        // A successful assistant message supersedes any earlier error in
+        // this run (latest outcome wins): clear the recorded error so an
+        // overflow-recovered turn settles done instead of throwing on the
+        // first attempt's failure at the post-run check.
+        providerError = "";
         const mapped = services.usage.recordPi({
           usageId: attemptUsageId(turnId, 1),
           kind: "turn",
