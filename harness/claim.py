@@ -222,6 +222,25 @@ class NonceStore:
 
         return bool(self._transaction(fn, now))
 
+    def is_used(self, nonce: str, backend: str, now: float | None = None) -> bool:
+        """只查询 nonce 是否已消费（不改状态、不消耗）；用于控制器延迟删除 dataset。
+
+        未命中、backend 不符、已过期都返回 False；本方法不写存储（changed=False）。
+        """
+        if not isinstance(nonce, str) or not nonce:
+            return False
+        if not isinstance(backend, str) or not BACKEND_RE.match(backend):
+            return False
+        now = time.time() if now is None else float(now)
+        candidate = _hash_nonce(nonce)
+
+        def fn(doc, now):
+            self._prune(doc, now)
+            rec = doc["nonces"].get(candidate)
+            return False, bool(rec and rec.get("used") and rec.get("backend") == backend)
+
+        return bool(self._transaction(fn, now))
+
     def pending(self, now: float | None = None) -> int:
         """未使用且未过期的 nonce 数（诊断用，不泄露明文）。"""
         now = time.time() if now is None else float(now)

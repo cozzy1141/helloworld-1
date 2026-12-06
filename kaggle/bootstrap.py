@@ -101,8 +101,10 @@ def _env_float(names, default: float) -> float:
 
 #: dataset 通道等待上限/间隔（秒）：秒准入 kernel 可能在 dataset 挂载就绪前
 #: 启动，claim 文件会稍后出现；env/secrets 通道不重试（见 acquire_relay）。
+#: 2026-12-07 挂载竞态修复：600s 实证不足以覆盖 Kaggle 挂载滞后（排队 18601s 后
+#: 准入仍 600s 未见 claim 文件），上限提高到 1800s；poll 15s 不变。
 CLAIM_DATASET_RETRY_TIMEOUT_S = _env_float(
-    ("BRIDGE_CLAIM_DATASET_RETRY_TIMEOUT_S", "BRIDGE_CLAIM_DATASET_WAIT_TIMEOUT_S"), 600.0
+    ("BRIDGE_CLAIM_DATASET_RETRY_TIMEOUT_S", "BRIDGE_CLAIM_DATASET_WAIT_TIMEOUT_S"), 1800.0
 )
 CLAIM_DATASET_RETRY_POLL_S = _env_float(
     ("BRIDGE_CLAIM_DATASET_RETRY_POLL_S", "BRIDGE_CLAIM_DATASET_WAIT_POLL_S"), 15.0
@@ -322,8 +324,9 @@ def _resolve_dataset_retry_value(param, env_names, module_default: float) -> flo
 def wait_for_claim_dataset(reader, timeout_s=None, poll_s=None, *, sleep=None, monotonic=None):
     """重试读取 dataset claim 配置直到出现或截止；进度日志只含时长/路径/异常类型。
 
-    默认截止 600s、间隔 15s（``CLAIM_DATASET_RETRY_*``，可用同名 env 或参数覆盖）。
+    默认截止 1800s、间隔 15s（``CLAIM_DATASET_RETRY_*``，可用同名 env 或参数覆盖）。
     env/secrets 通道不经此等待。读取器返回空（含瞬时解析失败）即继续等待。
+    进度日志保留 attempt/elapsed/timeout/poll/pattern，便于判定挂载滞后。
     """
     timeout = _resolve_dataset_retry_value(
         timeout_s,
