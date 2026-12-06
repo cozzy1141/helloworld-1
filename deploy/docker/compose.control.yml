@@ -223,6 +223,10 @@ services:
       CODEG_MCP_RELAY_SECRET_FILE: /home/bridge/.local/state/bridge/mcp-relay.secret
       CODEG_MCP_RELAY_LOG: /home/bridge/.local/state/bridge/mcp-relay.log
       CODEG_MCP_BIN: /home/collin/.local/bin/codeg-mcp-workspace
+      # 执行端目标走 executor-link 配置（已挂 /home/collin/.config/bridge）；
+      # BRIDGE_EXECUTOR 默认空 = 走配置，不写死旧执行端。
+      BRIDGE_EXECUTOR: "${BRIDGE_EXECUTOR:-}"
+      BRIDGE_EXECUTOR_LINK: "${BRIDGE_EXECUTOR_LINK:-/home/collin/.config/bridge/executor-link.yaml}"
     volumes:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
       # MCP aggregator children run with HOME=/home/collin (relay spawn env):
@@ -284,15 +288,21 @@ services:
       start_period: 5s
 
   # transcript 双向同步 daemon：控制面 ~/.claude/projects <-> 执行端
+  # 执行端目标不再写死：走 executor-link 配置（BRIDGE_EXECUTOR_LINK 或
+  # ~/.config/bridge/executor-link.yaml）；无目标时空转健康、不连任何主机。
+  # 需要临时覆盖单个执行端时可设 BRIDGE_EXECUTOR（默认空 = 走配置）。
   transcript-sync:
     <<: *control-image
     container_name: bridge-transcript-sync
     environment:
       HOME: /home/bridge
-      BRIDGE_EXECUTOR: "${BRIDGE_EXECUTOR:-root@8.219.203.228}"
+      BRIDGE_EXECUTOR: "${BRIDGE_EXECUTOR:-}"
+      BRIDGE_EXECUTOR_LINK: "${BRIDGE_EXECUTOR_LINK:-/home/bridge/.config/bridge/executor-link.yaml}"
     volumes:
       - /home/collin/.claude:/home/bridge/.claude:rw
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
+      # executor-link 配置（目标清单）只读挂载，与 executor-link service 同一份。
+      - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro
       # .ssh 整体只读；仅 known_hosts 单文件可写（ssh accept-new 以 O_APPEND
       # 原地追加，不 rename，单文件 bind mount 的 inode 保持有效）。
       - /home/collin/.ssh:/home/bridge/.ssh:ro

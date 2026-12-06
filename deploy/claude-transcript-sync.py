@@ -34,7 +34,13 @@ import sys
 import tempfile
 import time
 
-HOST = os.environ.get("BRIDGE_EXECUTOR", "root@8.219.203.228")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import executor_target  # 配置驱动的执行端目标解析（复用 executor-link 配置面）
+
+# 执行端 ssh 目标不再写死：由 executor_target 从 executor-link 配置解析
+# （BRIDGE_EXECUTOR_LINK 或 ~/.config/bridge/executor-link.yaml），或用
+# BRIDGE_EXECUTOR 显式覆盖。无目标时 _ACTIVE["host"] 为 None，主循环空转。
+_ACTIVE = {"host": None, "port": executor_target.DEFAULT_SSH_PORT}
 LOCAL_ROOT = os.path.expanduser("~/.claude/projects")
 STATE = os.path.expanduser("~/.local/state/bridge")
 LOG = os.path.join(STATE, "claude-transcript-sync.log")
@@ -45,10 +51,20 @@ SSH_BASE = [
     "-o", "ControlPath=/tmp/claude-transcript-sync-%r@%h:%p",
     "-o", "ControlPersist=60",
 ]
-RSYNC_BASE = [
-    "rsync", "-a", "--update", "--timeout=30",
-    "-e", " ".join(SSH_BASE),
-]
+
+
+def ssh_base():
+    """当前目标的 ssh 选项；非 22 端口追加 -p（目标来自配置，不写死）。"""
+    base = list(SSH_BASE)
+    port = _ACTIVE.get("port") or executor_target.DEFAULT_SSH_PORT
+    if port != executor_target.DEFAULT_SSH_PORT:
+        base += ["-p", str(port)]
+    return base
+
+
+def rsync_base():
+    return ["rsync", "-a", "--update", "--timeout=30",
+            "-e", " ".join(ssh_base())]
 
 DEFAULT_CHILD_HOME = "/tmp"
 REDISCOVER_SECONDS = 60
@@ -87,8 +103,11 @@ def log(msg, key=None, throttle=LOG_THROTTLE_SECONDS):
 
 
 def ssh(args, timeout=20):
+    host = _ACTIVE["host"]
+    if host is None:
+        return 1, "", "no executor target configured"
     try:
-        r = subprocess.run(SSH_BASE + [HOST] + args, capture_output=True,
+        r = subprocess.run(ssh_base() + [host] + args, capture_output=True,
                            text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout, r.stderr
     except Exception as e:
@@ -114,8 +133,11 @@ def nsenter_cmd(pid, script, *args, **kwargs):
 
 def reset_ssh_master():
     """容器重建后旧 ControlMaster 可能挂死；重连前显式退出一次。"""
+    host = _ACTIVE["host"]
+    if host is None:
+        return
     try:
-        subprocess.run(SSH_BASE + ["-O", "exit", HOST], capture_output=True,
+        subprocess.run(ssh_base() + ["-O", "exit", host], capture_output=True,
                        text=True, timeout=10, stdin=subprocess.DEVNULL)
     except Exception:
         pass
@@ -257,7 +279,7 @@ def discover_target():
         candidates = [(pid, home, True) for pid, home in docker_serve_candidates()]
 
     if not candidates:
-        log("no bridge serve process found on %s" % HOST, key="discover-missing")
+        log("no bridge serve process found on %s" % _ACTIVE["host"], key="discover-missing")
         return None
 
     for pid, home_hint, trusted in candidates:
@@ -391,10 +413,10 @@ def tar_remote_files(pid, base, missing_ok=False):
 
 
 def rsync_pull(pid, root, remote_name, local_name):
-    src = "%s:%s/%s/" % (HOST, proc_root(pid, root), remote_name)
+    src = "%s:%s/%s/" % (_ACTIVE["host"], proc_root(pid, root), remote_name)
     dst = os.path.join(LOCAL_ROOT, local_name) + "/"
     os.makedirs(dst, exist_ok=True)
-    cmd = RSYNC_BASE + ["--chown=collin:collin", src, dst]
+    cmd = rsync_base() + ["--chown=collin:collin", src, dst]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
                            stdin=subprocess.DEVNULL)
@@ -433,7 +455,7 @@ def tar_pull(pid, root, remote_name, local_name):
     try:
         listfile.write("\n".join(changed) + "\n")
         listfile.close()
-        producer = SSH_BASE + [HOST, nsenter_cmd(
+        producer = ssh_base() + [_ACTIVE["host"], nsenter_cmd(
             pid, 'exec /bin/tar -C "$1" -cf - -T -', base)]
         consumer = ["/bin/tar", "-x", "-o", "-C", local_dir]
         ok, err = run_pipeline(producer, consumer, stdin_path=listfile.name)
@@ -478,12 +500,12 @@ def rsync_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
     if not ensure_remote_dir(pid, root, remote_dir, uid, gid):
         return False
     src = local_path + "/" if contents else local_path
-    dst = "%s:%s/%s/" % (HOST, proc_root(pid, root), remote_dir)
+    dst = "%s:%s/%s/" % (_ACTIVE["host"], proc_root(pid, root), remote_dir)
     extra = []
     if only_missing:
         # 反向补缺的安全关键：只创建远端缺失的文件，绝不覆盖远端已有文件。
         extra.append("--ignore-existing")
-    cmd = RSYNC_BASE + extra + ["--chown=%d:%d" % (uid, gid), src, dst]
+    cmd = rsync_base() + extra + ["--chown=%d:%d" % (uid, gid), src, dst]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
                            stdin=subprocess.DEVNULL)
@@ -545,7 +567,7 @@ def tar_push(pid, root, remote_dir, local_path, uid, gid, contents=False,
         listfile.write("\n".join(changed) + "\n")
         listfile.close()
         producer = ["/bin/tar", "-C", local_base, "-cf", "-", "-T", listfile.name]
-        consumer = SSH_BASE + [HOST, nsenter_cmd(
+        consumer = ssh_base() + [_ACTIVE["host"], nsenter_cmd(
             pid, 'exec /bin/tar -C "$1" -x -o -f -', remote_base,
             uid=uid, gid=gid)]
         ok, err = run_pipeline(producer, consumer)
@@ -718,6 +740,64 @@ def cycle(target):
     return ok
 
 
+def _load_targets_or_die():
+    """加载目标；配置非法时 fail-closed（返回 None 表示应退出）。"""
+    try:
+        return executor_target.resolve_targets()
+    except executor_target.ConfigError as e:
+        log("executor config invalid (fail-closed): %s" % e, key="config-invalid")
+        sys.stderr.write("claude-transcript-sync: 执行端配置非法（fail-closed）：%s\n" % e)
+        return None
+
+
+def _activate(t):
+    _ACTIVE["host"] = t["dest"]
+    _ACTIVE["port"] = t.get("port") or executor_target.DEFAULT_SSH_PORT
+
+
+def _sync_step(state, t):
+    """对单个目标跑一轮 rediscover+cycle；不抛错（失败隔离）。返回是否就绪。"""
+    now = time.time()
+    tgt = state["target"]
+    if tgt is None or now - state["discovered_at"] >= REDISCOVER_SECONDS:
+        new_target = discover_target()
+        state["discovered_at"] = now
+        if new_target is None:
+            state["target"] = None
+            state["failures"] += 1
+            if state["failures"] >= 2:
+                # 连续失败常见于容器重建后旧 mux/旧 PID 挂死；断开重连
+                log("resetting stale ssh control master", key="mux-reset:" + t["name"])
+                reset_ssh_master()
+                state["failures"] = 0
+            log("serve target not available on %s; retry in %ds" %
+                (_ACTIVE["host"], RETRY_SECONDS),
+                key="target-missing:" + t["name"])
+            return False
+        state["failures"] = 0
+        if new_target != tgt:
+            log("target name=%s pid=%d child_home=%s roots=%s uid=%d gid=%d" %
+                (t["name"], new_target["pid"], new_target["child_home"],
+                 ",".join("%s(%s)" % (r["path"], r["mode"])
+                          for r in new_target["roots"]),
+                 new_target["uid"], new_target["gid"]),
+                key="target:" + t["name"])
+        state["target"] = new_target
+        tgt = new_target
+    try:
+        ok = cycle(tgt)
+    except Exception as e:
+        log("cycle error name=%s: %s: %s" %
+            (t["name"], type(e).__name__, e), key="cycle-exc:" + t["name"])
+        ok = False
+    if not ok:
+        # PID/容器可能已变：下一轮立即重新发现，而不是继续撞旧 PID
+        log("cycle incomplete name=%s; rediscovering" % t["name"],
+            key="cycle-incomplete:" + t["name"])
+        state["target"] = None
+    return ok
+
+
 def main():
     os.makedirs(STATE, exist_ok=True)
     args = sys.argv[1:]
@@ -727,7 +807,15 @@ def main():
                 "usage: claude-transcript-sync push-session <session-id> <cwd>\n")
             return 2
         return push_session(args[1], args[2])
+
+    targets = _load_targets_or_die()
+    if targets is None:
+        return 1  # fail-closed：配置非法，拒绝启动
+
     if args and args[0] in ("--discover", "--check", "--once"):
+        # 单发路径用第一个目标（无目标时 _ACTIVE["host"] 保持 None -> discover 返回 None）。
+        if targets:
+            _activate(targets[0])
         target = discover_target()
         print(json.dumps(target, ensure_ascii=False))
         if target is None:
@@ -736,46 +824,27 @@ def main():
             return 0
         return 0 if cycle(target) else 1
 
-    log("start pid=%d host=%s" % (os.getpid(), HOST))
-    target = None
-    discovered_at = 0.0
-    discover_failures = 0
+    log("start pid=%d targets=%d" % (os.getpid(), len(targets)))
+    if not targets:
+        # 无目标配置：空转健康——不连任何主机、不刷错日志、进程保活。
+        log("no executor target configured; idle (not connecting)",
+            key="idle-no-target")
+        while True:
+            time.sleep(REDISCOVER_SECONDS)
+
+    # 逐目标隔离：每轮遍历所有目标，各目标独立 rediscover/cycle 状态与退避，
+    # 单目标失败只影响它自己（异常在 _sync_step / 此处被隔离），不拖垮其他目标或进程。
+    states = {t["name"]: {"target": None, "discovered_at": 0.0, "failures": 0}
+              for t in targets}
     while True:
-        now = time.time()
-        if target is None or now - discovered_at >= REDISCOVER_SECONDS:
-            new_target = discover_target()
-            discovered_at = now
-            if new_target is None:
-                target = None
-                discover_failures += 1
-                if discover_failures >= 2:
-                    # 连续失败常见于容器重建后旧 mux/旧 PID 挂死；断开重连
-                    log("resetting stale ssh control master", key="mux-reset")
-                    reset_ssh_master()
-                    discover_failures = 0
-                log("serve target not available on %s; retry in %ds" %
-                    (HOST, RETRY_SECONDS), key="target-missing")
-                time.sleep(RETRY_SECONDS)
-                continue
-            discover_failures = 0
-            if new_target != target:
-                log("target pid=%d child_home=%s roots=%s uid=%d gid=%d" %
-                    (new_target["pid"], new_target["child_home"],
-                     ",".join("%s(%s)" % (r["path"], r["mode"])
-                              for r in new_target["roots"]),
-                     new_target["uid"], new_target["gid"]), key="target")
-            target = new_target
-        try:
-            ok = cycle(target)
-        except Exception as e:
-            log("cycle error: %s: %s" % (type(e).__name__, e), key="cycle-exc")
-            ok = False
-        if not ok:
-            # PID/容器可能已变：下一轮立即重新发现，而不是继续撞旧 PID
-            log("cycle incomplete; rediscovering", key="cycle-incomplete")
-            target = None
-            time.sleep(1)
-            continue
+        for t in targets:
+            _activate(t)
+            try:
+                _sync_step(states[t["name"]], t)
+            except Exception as e:
+                log("target loop error name=%s: %s: %s" %
+                    (t["name"], type(e).__name__, e),
+                    key="target-loop-exc:" + t["name"])
         time.sleep(3)
 
 
