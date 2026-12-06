@@ -141,6 +141,7 @@ rebase（在 merge 分支上 cherry-pick，等价于 rebase 到当前 main，仅
 | 定向结论 | `TestDashPageMobileF1LogSourceContainment` 等定向全 PASS；基线拷贝 RED 已证（§4） |
 | 冲突处理 | 无冲突（merge-tree 双向 rc=0 同树，cherry-pick 4/4 干净，无手工改写） |
 | 实际后端与 hostname | executor/remote（pi-remote），hostname=`fb4f7d79cbca` |
-| 最终 main 头 | 以本节 seg3/收尾 docs 提交推送后的 `ls-remote` 回读为准（FF 点 `ed9de47555d47ac682dd1e2ac77ce2cad35eb673` 见上；部署状态仍为未部署） |
+| 报告提交链 | FF 点 `ed9de47`（报告 v1 入 main）→ seg3 正文 `33b09c4`（docs-only，推 main 后回读一致）→ 本收尾节所在提交紧随其后的 docs-only 提交（其 SHA 以推送后 `ls-remote` 回读为准，文件内不自引用） |
+| 最终 main 头 | 以本收尾节推送后的 `ls-remote` 回读为准（FF 点 `ed9de47555d47ac682dd1e2ac77ce2cad35eb673`、正文点 `33b09c4b94526b424d563fa9d1fba0bc490e33ce` 见上；部署状态仍为未部署） |
 
 DASH-MOBILE-F1-MERGE-DONE
