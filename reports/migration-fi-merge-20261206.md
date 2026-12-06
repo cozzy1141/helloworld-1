@@ -49,7 +49,7 @@ Lane: merge lane（串行 main 写者，本仓唯一写者；只合入、不部�
 - 执行端：**GitHub Actions** `migration-fi-gate`（run **47595642661**，分支 `gate/migration-fi-gate-20261206` @ `8f87f74`，event=push）。理由：本租约 2 vCPU 在 seg1 后 loadavg ~12（1min），与 step6 R1 高负载 flake 窗口同类；全量判据改走干净的 Actions `ubuntu-latest` 双 job（base/head 并行独立 job），本机仅 seg1 定向留证。构建未走本地 Docker。
 - 冻结对象：base = main `7b4adb2c96f30f56a307c8b1153a6b79f3e8e33b`（树 `83da79a6…`）；head = rebased 候选代码头 `53e2b8636b91475d113d6898b085bbc3582ccd86`（树 `7ee26d96…` = merge-tree 预演树；本报告 docs 提交只叠在其上、不改代码树）。
 - 每侧：`go list ./...` 包表 + `node --check deploy/docker/pi-acp-mcp-patched-dist.js` + `go test -count=1 -timeout 1800s -json ./...`，逐名计数由两侧 `gotest.json` artifact 计算。
-- 状态：run 已触发（in_progress，2026-12-06T01:56:39Z），等待双 job 终态后下载 artifact 计算对称差，再落 seg2 结论（下一检查点）。
+- 状态：run 47595642661 于双 job 的 full step 速败，经 artifact 取证为 **workflow 脚本 bug**（计数脚本误用 `python3 - <<PY > /tmp/count.py` 执行而非 `cat >` 写入，`sys.argv[1]` 索引错误后 `-e` 中止，全量测试未运行；head 侧 TestFI 定向步在 Actions 亦 PASS 7/7，artifact 15965061172）。该轮判 **INVALID**、不计对账；已修正 gate workflow（`cat > /tmp/count.py`）准备重推 gate 分支触发 R2。
 
 ## 后续段落（逐段填充）
 
