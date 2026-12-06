@@ -26,7 +26,11 @@ import { createExecutionBackends } from "../execution/backends.ts";
 import { routeTerminalCommand } from "../execution/terminalRoute.ts";
 import { createPyodideWorkerBackend, type PyodideWorkerFactory } from "../execution/pyodide-worker.ts";
 import { createToolLoop, type ToolLoop } from "../agent/toolLoop.ts";
-import { runGenerationTurn } from "../agent/turn.ts";
+import {
+  compactSessionBeforePrompt,
+  createStreamFnSummaryGenerator,
+  runGenerationTurn,
+} from "../agent/turn.ts";
 import {
   assembleGenerationTools,
   withTaskToolGuide,
@@ -34,6 +38,7 @@ import {
 import { AgentQueues } from "../agent/queues.ts";
 import { TaskStore, createMemoryTaskPersistence } from "../agent/taskStore.ts";
 import type { TranscriptMessage } from "../compaction/entries.ts";
+import type { CompactionSettings } from "../compaction/settings.ts";
 import { CronStore, createMemoryCronPersistence, type CreateScheduleInput } from "../cron/schedules.ts";
 import { createCronTicker, type CronTicker } from "../cron/wake.ts";
 import { Budget, type BudgetSnapshot } from "../execution/budget.ts";
@@ -148,6 +153,14 @@ export interface Wave3AppOptions {
    * ledger under `subagent:<id>:<seq>` (P1-2 residual D2). Absent → no-op.
    */
   subagentRuntime?: object;
+  /**
+   * Q4 compaction host override: settings for the pre-turn entry checkpoint
+   * and the live turn's in-loop checkpoints. Absent = Pi defaults resolved
+   * per model (`resolveCompactionSettings`).
+   */
+  compactionSettings?: CompactionSettings;
+  /** Q4: context-window override (host/test seam); absent = model window. */
+  compactionContextWindow?: number;
 }
 
 export interface Wave3Services {
@@ -206,6 +219,12 @@ export interface Wave3Services {
   /** True when another tab holds the writer lease; writes are rejected EROFS. */
   vfsReadOnly?: boolean;
   releaseVfsLease?: () => Promise<void>;
+  /**
+   * Q4 compaction settings override (absent = Pi defaults per model).
+   */
+  compactionSettings?: CompactionSettings;
+  /** Q4 context-window override (absent = model window at generation time). */
+  compactionContextWindow?: number;
 }
 
 /** Stable identity for "no vault session injected" (SSR + client agree). */
@@ -454,14 +473,16 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
     ...(runCommand ? { runCommand } : {}),
     ...(toolLoop ? { toolLoop } : {}),
     ...(initialSettingsMigration.result ? { settingsMigration: initialSettingsMigration.result } : {}),
-    get generationTools(): Tool[] {
-      return getGenerationTools();
-    },
-    getGenerationTools,
-    fileTools,
-    ...(effectiveVfs ? { vfs: effectiveVfs } : {}),
-    ...(vfsKind ? { vfsKind } : {}),
-    ...(vfsLease ? { vfsReadOnly: vfsLease.readOnly, releaseVfsLease: () => vfsLease!.release() } : {}),
+  get generationTools(): Tool[] {
+    return getGenerationTools();
+  },
+  getGenerationTools,
+  fileTools,
+  ...(effectiveVfs ? { vfs: effectiveVfs } : {}),
+  ...(vfsKind ? { vfsKind } : {}),
+  ...(vfsLease ? { vfsReadOnly: vfsLease.readOnly, releaseVfsLease: () => vfsLease!.release() } : {}),
+  ...(options.compactionSettings ? { compactionSettings: options.compactionSettings } : {}),
+  ...(options.compactionContextWindow ? { compactionContextWindow: options.compactionContextWindow } : {}),
   };
 }
 
@@ -601,6 +622,9 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [usageSnapshot, setUsageSnapshot] = useState(() => services.usage.snapshot());
   const busyRef = useRef(false);
   const subagentFallbackSeq = useRef(0);
+  // Q4: real generation-running flag driving Composer's steer/follow-up
+  // surface (was hardcoded false, making the queue UI unreachable).
+  const [isRunning, setIsRunning] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   // OBS-1 Stop/Retry (3432): the last failed generation request in this
   // session, kept so the Retry entry can re-send the identical prompt with
@@ -733,6 +757,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const startNewSession = () => {
     abortRef.current?.abort();
     busyRef.current = false;
+    setIsRunning(false);
     const id = globalThis.crypto?.randomUUID?.() ?? `session-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const fresh = SessionManager.inMemory({
       systemPrompt: services.systemPrompt,
@@ -770,6 +795,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const openSessionRecord = (record: { opencodeSessionId?: string; id: string; jsonl: string }) => {
     abortRef.current?.abort();
     busyRef.current = false;
+    setIsRunning(false);
     // Header-preserving restore: `fromJsonl` alone drops the typeless header
     // line, and the next save would then write a session with no
     // opencodeSessionId in its payload (see `restoreSessionManager`).
@@ -913,10 +939,19 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       setLastFailedGeneration({ text, sessionId: activeSessionId, prior: turnPrior });
 
     if (busyRef.current) {
-      const note = "上一条生成仍在进行；当前输入已记入会话，但未排队发送给模型。";
-      appendTranscript({ role: "assistant", content: [{ type: "text", text: note }], timestamp: new Date().toISOString() });
-      setGeneration((current) => ({ ...current, phase: "error", status: note }));
-      rememberFailed();
+      // Q4: a running turn no longer swallows input into a dead-end note.
+      // The user message is already appended above (durable transcript);
+      // enqueue the same message as steering so the loop injects it at the
+      // next turn boundary. (Composer normally queues directly and never
+      // reaches onSend while running; this is the programmatic-entry guard.
+      // No failed-generation record: the queued message will be delivered,
+      // so a Retry resend would duplicate it.)
+      queues.steer(user);
+      terminal.pushLine("system", `steer ▸ ${text}`);
+      setGeneration((current) => ({
+        ...current,
+        status: "生成进行中，输入已排队（steering），将于下一回合边界送达模型。",
+      }));
       return;
     }
 
@@ -986,9 +1021,10 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     }
 
     busyRef.current = true;
+    setIsRunning(true);
     const controller = new AbortController();
     abortRef.current = controller;
-    const prior = turnPrior;
+    let prior = turnPrior;
     let streamText = "";
     let firstTokenMs: number | null = null;
     let providerError = "";
@@ -1105,6 +1141,50 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       const model = services.registry.getModel(active.provider, active.modelId);
       if (!model) throw new Error(`model ${label} 不在注册表中`);
       const streamFn = createGatewayStreamFn(provider, active, undefined, undefined, activeSessionId);
+      // Q4: one gateway-backed summary generator shared by the pre-turn
+      // entry checkpoint and the turn's in-loop checkpoints — summaries go
+      // through the same Worker /api/proxy streamFn as generation, never a
+      // direct provider call and never a new server surface.
+      const summaryGenerate = createStreamFnSummaryGenerator(streamFn, model);
+      const modelContextWindow =
+        (model as { contextWindow?: number }).contextWindow ||
+        lookupModel(services.catalog, active.provider, active.modelId)?.contextWindow ||
+        128000;
+      const modelMaxOutputTokens =
+        (model as { maxTokens?: number }).maxTokens || 8192;
+      // Q4 pre-turn entry compaction (new user prompts only; Retry keeps its
+      // identical prior-context snapshot by SR contract). On success a real
+      // `compaction` entry lands in SessionManager + persisted JSONL, and
+      // the turn runs over summary + kept tail. Fail-open: a summary error
+      // leaves the original transcript untouched and the turn proceeds.
+      if (appendUser) {
+        try {
+          const compacted = await compactSessionBeforePrompt(manager, {
+            generate: summaryGenerate,
+            contextWindow: services.compactionContextWindow ?? modelContextWindow,
+            maxOutputTokens: modelMaxOutputTokens,
+            signal: controller.signal,
+            modelKey: `${active.provider}/${active.modelId}`,
+            ...(services.compactionSettings ? { settings: services.compactionSettings } : {}),
+          });
+          if (compacted) {
+            terminal.pushLine(
+              "system",
+              `上下文已压缩（compaction ${compacted.entry.id}）：${compacted.tokensBefore} → ${compacted.tokensAfter} tokens`,
+            );
+            saveActiveSession();
+            setSessionRev((value) => value + 1);
+            // Rebuilt transcript ends with the just-appended user prompt
+            // inside the kept tail; excluding it keeps the snapshot shape
+            // (prior + prompt) the turn expects.
+            prior = manager.transcript().slice(0, -1) as AgentMessage[];
+            setGeneration((current) => ({ ...current, status: "上下文已压缩，生成中…" }));
+          }
+        } catch (error) {
+          if (stopRequested) throw error;
+          terminal.pushLine("stderr", `压缩失败，已按原上下文继续：${safeError(error, active.apiKey)}`);
+        }
+      }
       // OA-GAP-Q1: assemble from live sources for the session active at send
       // time; `getTools` lets `runGenerationTurn` refresh the declared set
       // at prepareNextTurn boundaries if the MCP registry changes mid-run.
@@ -1112,7 +1192,8 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       const guidedSystemPrompt = withTaskToolGuide(services.systemPrompt, turnTools);
       // The session transcript carries its own leading system message (from
       // `manager.transcript()`), which `runGenerationTurn` keeps verbatim;
-      // apply the same active-tool guidance to that copy for this request.
+      // apply the same active-tool guidance to that copy after Q4 entry
+      // compaction has rewritten `prior`.
       const turnPriorWithGuide = prior.map((message, index) =>
         index === 0 && message.role === "system" && typeof message.content === "string"
           ? { ...message, content: withTaskToolGuide(message.content, turnTools) }
@@ -1135,6 +1216,22 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         beforeToolCall: approvalBeforeToolCall(approvals, undefined, {
           skipTool: (name) => isReadOnlyFileTool(name) || isWriteFileTool(name),
         }),
+        // Q4 live orchestration: shared queues (Composer chips + cron
+        // follow-ups drain at Pi boundaries) and compaction checkpoints
+        // (pre-turn / prepareNextTurn / overflow-recovery, single retry).
+        queues,
+        compaction: {
+          contextWindow: services.compactionContextWindow ?? modelContextWindow,
+          maxOutputTokens: modelMaxOutputTokens,
+          generate: summaryGenerate,
+          ...(services.compactionSettings ? { settings: services.compactionSettings } : {}),
+        },
+        onCompaction: (outcome) => {
+          terminal.pushLine(
+            "system",
+            `compaction（${outcome.mode}，${outcome.checkpoint}）：${outcome.tokensBefore} → ${outcome.tokensAfter} tokens`,
+          );
+        },
       });
       if (stopRequested) {
         const producedText = produced.map((message) => assistantText(message)).join("");
@@ -1181,6 +1278,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       rememberFailed();
     } finally {
       busyRef.current = false;
+      setIsRunning(false);
       abortRef.current = null;
       if (stopCurrentRef.current === requestStop) stopCurrentRef.current = null;
     }
@@ -1605,7 +1703,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
           <div className="wb-composer-shell">
             <Composer
               queues={queues}
-              isRunning={false}
+              isRunning={isRunning}
               onSend={onSend}
               storageKey={false}
               inputId="composer-input"
