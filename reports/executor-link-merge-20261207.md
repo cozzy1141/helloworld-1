@@ -81,6 +81,6 @@ main@c514ff8 ──┐
 ## 5. 远端状态
 
 - `merge/executor-link-20261207` = `9ba8e9e0d4cdfc8e6c5a876877238c8ea305ffbf`（含本报告）。
-- 对账全绿后 main 快进到 `9ba8e9e`（无 force-push），远端回读 main 头一致。
+- 对账全绿后 main 快进到 `0fb6249`（= 合入头 `9ba8e9e` + 本报告提交，无 force-push），远端回读 main 头一致。
 
 EXECUTOR-LINK-MERGE-DONE
