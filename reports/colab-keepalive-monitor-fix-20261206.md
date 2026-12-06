@@ -35,16 +35,30 @@
 
 结论：冻结 = (1) 同 kernel FIFO + (2) queued 错误误判 runtime_alive + (3) 13h 超时 + (4) 单线程同步监控 + (5)(6) 无取消/无状态 的叠加。任一环单独修都不足以保证「有界返回 + 状态推进」；Seg2 按此逐项修。注意 `_bootstrap` 阶段二 wait cell 在 bootstrap 工作线程（非 monitor 线程）且本就是阻塞保活实验的设计件，本 lane 不动它——修的是 monitor 侧对该队列的处置。
 
-## Seg2 修复（待填）
+## Seg2 修复
 
-- `_restart_serve` 有界：超时 + 取消 + 状态可观测。
-- 探活 queued 超时降级：维护 cell 不被探活队列饿死。
-- 不改生产开关默认值；不部署。
+只改 `harness/executor_lease.py`（+ `tests/test_executor_lease.py`），默认开关不变：`bootstrap_blocking=False`（`:266`）、`blocking_maintenance_policy="queue"`（`:270`）均未动；不改 `_bootstrap` 阶段二 wait cell（bootstrap 工作线程里的实验设计件），修的是 monitor 侧对其队列的处置。
 
-## Seg3 单测与离线干跑（待填）
+| 冻结环节（Seg1 #） | 修复 | 位置 |
+| --- | --- | --- |
+| #3 13h 超时 | `_restart_serve` 传给 `execute_code` 的 timeout 改为 `min(restart_serve_timeout_s, bootstrap_timeout_s)` 并 clamp `[1,300]`，恒与阻塞开关无关；新增配置 `restart_serve_timeout_s=300` | `LeaseConfig.restart_serve_timeout_s`；`_restart_serve` 超时计算 |
+| #3 带等待段 | 重启 cell 恒 `build_bootstrap(..., include_blocking_wait=False)`，打印 `__BRIDGE_BOOTSTRAP__ ok` 即返回（等待段留在 `_bootstrap` 阶段二，重启路径不再往同 kernel 重排等待 cell） | `_restart_serve` 内 `build_bootstrap` 调用 |
+| #4 同步冻结 | `execute_code` 在守护工作线程执行，主线程按 `time.monotonic()` deadline join 并以 50ms 步长轮询；远端无视 timeout 时本地仍按 `timeout_s` 返回 False。诚实边界：仓内已有先例注明 `execute_code` 无 cancel API、不能真正中断远端 kernel（`remote_runner.py:60-63`），故被放弃的远端 cell 可能仍在队列里、其结果被丢弃——这正是要靠下一项 queued 降级避开同 kernel 的原因 | `_restart_serve` 工作线程 + deadline 循环 |
+| #5 无取消 | join 循环每次轮询 `self._stop` 与 per-lease `_cancel` 事件（`stop()` 置位点不变）；启动前/ bootstrap 后/探活前各查一次；cancel 后立即返回并落 `cancelled` 状态 | `_cancelled()` + deadline 循环 |
+| #6 不可观测 | 全程写回租约字段 `restart_serve_state`（`running/succeeded/failed/timeout/cancelled`）、`restart_serve_started_at/finished_at/timeout_s/error`（error 经 `_redact`）；单飞登记 `_restarting_serve`，同 lease 第二个重启调用立即 False 并打 `lease_restart_serve_skipped` 警告；timeout/cancel/queued 均有 warning 日志。状态只在仍为 ACTIVE 时写（`_update_if`），stop 接管后不复活租约 | `_record()`、`__init__._restarting_serve` |
+| #2+#7 queued 误判与降级关死 | 新增 `_is_kernel_queued_error()`（匹配 `waiting for kernel execution` / `timed out waiting for kernel`，大小写不敏感）：`_probe_once` 非 0 rc 且命中 queued 时 `runtime_alive=False`；`_probe_active` 在 degraded 时刻命中 queued 则打 `lease_probe_queued ... skip_same_kernel_restart=1` 并跳过同 kernel 重启，失败计数继续推进，满 `probe_fail_limit` 走既有 `_recover`——它用 `create_session` 开新 kernel 探活（`:2094`，仍只读查活现存分配、不新建 runtime），维护 cell 绕开旧 queued kernel | `_KERNEL_QUEUED_MARKERS`、`_probe_once` rc!=0 分支、`_probe_active` queued 分支 |
+| #8 锁 | 不动锁：Seg1 已举证冻结非锁所致；新代码只在登记单飞集合时短持 `_lock` | — |
 
-- 新增单测覆盖冻结复现（假时钟/假队列注入，断言有界返回与状态推进）。
-- 离线干跑复现 A/B 维护腿场景：探活全 queued 时维护 cell 仍可达。
+行为变化边界（须在重跑 A/B 时复核，本 lane 不宣称已验证）：blocking 模式重启成功后不再补发 wait cell（旧实现从未真正工作过——带等待段的重启 cell 要等新 serve 再次死亡才返回）；queued 探活满 fail_limit 后 `_recover` 把 live kernel 换成新 kernel，后续探活走新 kernel。非阻塞默认路径除了「重启 timeout 恒封顶 + 状态字段 + queued 分类」外语义不变。
+
+## Seg3 单测与离线干跑（进行中，Seg4 双侧回测待填）
+
+- 更新既有 `test_restart_serve_blocking_timeout_not_capped_at_300` → `test_restart_serve_timeout_capped_even_when_blocking`：默认 300s、blocking+`bootstrap_timeout_s=60` 时为 60s（非 46800），重启代码无 `wait_for_bridge/__BRIDGE_HEARTBEAT__`，状态落 `succeeded` 且 started/finished/timeout/error 字段齐。
+- 新增 `test_probe_once_queued_error_is_not_runtime_alive`：queued 错误原文 → `runtime_alive=False`；普通 rc!=0 → `True` 不变。
+- 新增 `test_restart_serve_bounded_when_bootstrap_cell_queued`（冻结复现，假队列）：假 `execute_code` 的 bootstrap cell 挂在 `threading.Event` 上 5s 无视 timeout；`restart_serve_timeout_s=1` 时调用 <3s 返回 False，状态 `timeout`、字段齐、且未再发探活 cell。旧实现在此会等满 5s 并返回 True。
+- 新增 `test_restart_serve_cancellation_returns_promptly`（假队列+取消）：重启在途时可观测到状态 `running`，置位 per-lease cancel 事件后调用 promptly 返回 False、落 `cancelled`。
+- 新增 `test_probe_queued_recovers_on_new_kernel`（离线干跑复现 3701 维护腿，假队列+假时钟 `now` 参数注入）：旧 kernel-1 探活全 queued → degraded 时刻无任何同 kernel bootstrap cell、失败计数 1→4 推进 → `_recover` 在新 kernel-2 探活成功，`probe_failures=0/degraded=False/recovered=True`、live kernel 已切换；证明探活全 queued 时维护（recover 探活）cell 仍可达。
+- 定向结果（执行端 `76ba248c8f1c`）：`-k 'restart_serve or probe_queued or probe_once_queued or probe_degraded or probe_success'` → 10 passed；整文件 `tests/test_executor_lease.py` → 93 passed。
 
 ## Seg4 双侧回测（待填）
 

@@ -727,11 +727,12 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertTrue(any("__BRIDGE_HEARTBEAT__" in line and "pid=4242" in line for line in lines))
         self.assertTrue(any("__BRIDGE_EXIT__" in line and "serve failed" in line for line in lines))
 
-    def test_restart_serve_blocking_timeout_not_capped_at_300(self):
-        # F2：默认关时 _restart_serve 仍为旧 min(bootstrap_timeout_s,300)
-        # 封顶；阻塞开时去掉封顶，与 _bootstrap 等待 cell 一致拉长（默认
-        # 13h）。同一 FakeRuntime 里重启后探活通过即返回 True，差别只在
-        # execute_code 收到的 timeout 参数。
+    def test_restart_serve_timeout_capped_even_when_blocking(self):
+        # 3701 KA-AB-FAIL 修复：_restart_serve 同步跑在 monitor 线程上，
+        # 阻塞开时也必须封顶（旧实现拉到 13h 把 monitor 冻了 3390s），且
+        # 重启 cell 不得带等待段（带等待段要等新 serve 再次死亡才返回）。
+        # timeout = min(restart_serve_timeout_s, bootstrap_timeout_s) 且
+        # clamp [1,300]；重启后探活通过、状态字段落 succeeded。
         rec = self.mgr.create("primary", async_=False)
         live = dict(self.mgr._live[rec["id"]])
         boots = lambda: [
@@ -742,6 +743,14 @@ class LeaseManagerTest(unittest.TestCase):
             self.mgr._restart_serve(rec["id"], self.mgr.get(rec["id"]), live, TOKEN)
         )
         self.assertEqual(boots()[-1]["timeout"], 300, "默认关仍是旧 300s 封顶")
+        after = self.mgr.get(rec["id"])
+        self.assertEqual(after.get("restart_serve_state"), "succeeded")
+        self.assertEqual(after.get("restart_serve_timeout_s"), 300)
+        self.assertIsNotNone(after.get("restart_serve_started_at"))
+        self.assertGreaterEqual(
+            after.get("restart_serve_finished_at"), after.get("restart_serve_started_at")
+        )
+        self.assertIsNone(after.get("restart_serve_error"))
         self.cfg.bootstrap_blocking = True
         self.cfg.bootstrap_timeout_s = 60
         self.assertTrue(
@@ -749,9 +758,11 @@ class LeaseManagerTest(unittest.TestCase):
         )
         self.assertEqual(
             boots()[-1]["timeout"],
-            13 * 3600,
-            "阻塞开时应为 max(60, bootstrap_blocking_timeout_s=13h)，不得被 300s 封顶",
+            60,
+            "阻塞开时同样封顶：min(restart_serve_timeout_s=300, bootstrap_timeout_s=60)，绝不拉到 13h",
         )
+        self.assertNotIn("wait_for_bridge", boots()[-1]["code"])
+        self.assertNotIn("__BRIDGE_HEARTBEAT__", boots()[-1]["code"])
 
     def test_bootstrap_blocking_two_stage_active_before_wait_same_kernel(self):
         # F3：阻塞配置下 _bootstrap 两阶段——首 cell 只启动 serve 并返回
@@ -1007,6 +1018,164 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertIsNone(out.get("error"))
         boots = [e for e in self.rt.execs if "__BRIDGE_BOOTSTRAP__" in e["code"]]
         self.assertEqual(len(boots), 2, "degraded 时应原地重跑一次 bootstrap（1 创建 + 1 重启）")
+
+    def test_probe_once_queued_error_is_not_runtime_alive(self):
+        # 3701：探活 cell 排在 wait cell 后超时（"Timed out waiting for
+        # kernel execution"）时 kernel 通路根本没执行过，不能误判成
+        # 「kernel 通、serve 死」去触发同 kernel 重启；普通 rc!=0 仍是
+        # runtime_alive（serve 死、原地重启的合法入口不变）。
+        rec = self.mgr.create("primary", async_=False)
+        live = dict(self.mgr._live[rec["id"]])
+        queued = lambda *a, **k: ("", "Timed out waiting for kernel execution", 1)
+        self.mgr.execute_code = queued
+        alive, err, runtime_alive = self.mgr._probe_once(
+            live.get("proxy_url") or "", live.get("proxy_token") or "",
+            live.get("kernel_id") or "", TOKEN, live.get("endpoint") or "",
+        )
+        self.assertFalse(alive)
+        self.assertIn("waiting for kernel execution", err)
+        self.assertFalse(runtime_alive)
+        dead = lambda *a, **k: ("", "serve process gone", 1)
+        self.mgr.execute_code = dead
+        alive, err, runtime_alive = self.mgr._probe_once(
+            live.get("proxy_url") or "", live.get("proxy_token") or "",
+            live.get("kernel_id") or "", TOKEN, live.get("endpoint") or "",
+        )
+        self.assertFalse(alive)
+        self.assertTrue(runtime_alive)
+
+    def test_restart_serve_bounded_when_bootstrap_cell_queued(self):
+        # 冻结复现（假队列）：bootstrap cell 排在 wait cell 后挂住不返回
+        # （execute_code 的 timeout 参数被假实现无视，正是 3701 的情形）。
+        # _restart_serve 必须靠本地 deadline 有界返回 False、落 timeout
+        # 状态、且不再发探活 cell。此前实现同步阻塞在 execute_code 里，
+        # 按 13h 超时涨到天荒地老（本测试若回到旧实现会等满假队列的 5s
+        # 并返回 True）。
+        rec = self.mgr.create("primary", async_=False)
+        live = dict(self.mgr._live[rec["id"]])
+        self.cfg.bootstrap_blocking = True
+        self.cfg.bootstrap_timeout_s = 900
+        self.cfg.restart_serve_timeout_s = 1
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        seen: list[str] = []
+
+        def hanging(*args, **kwargs):
+            code = args[3] if len(args) > 3 else kwargs.get("code", "")
+            seen.append(code)
+            if "__BRIDGE_BOOTSTRAP__" in code:
+                gate.wait(5)
+                return OK_STDOUT, "", 0
+            return PROBE_ALIVE, "", 0
+
+        self.mgr.execute_code = hanging
+        started = time.monotonic()
+        done = self.mgr._restart_serve(rec["id"], self.mgr.get(rec["id"]), live, TOKEN)
+        elapsed = time.monotonic() - started
+        self.assertFalse(done)
+        self.assertLess(elapsed, 3, "queued 重启必须有界返回，不能等假队列的 5s")
+        after = self.mgr.get(rec["id"])
+        self.assertEqual(after.get("restart_serve_state"), "timeout")
+        self.assertEqual(after.get("restart_serve_timeout_s"), 1)
+        self.assertIsNotNone(after.get("restart_serve_started_at"))
+        self.assertGreaterEqual(
+            after.get("restart_serve_finished_at"), after.get("restart_serve_started_at")
+        )
+        self.assertIn("timeout", after.get("restart_serve_error") or "")
+        self.assertEqual(len(seen), 1, "超时后不应再发探活 cell")
+        self.assertIn("__BRIDGE_BOOTSTRAP__", seen[0])
+
+    def test_restart_serve_cancellation_returns_promptly(self):
+        # 取消复现（假队列 + 假时钟推进）：重启在途时 stop 置位 per-lease
+        # cancel 事件，_restart_serve 必须 promptly 返回 False 并落
+        # cancelled 状态（旧实现全程不读 cancel、只能等 execute_code）。
+        rec = self.mgr.create("primary", async_=False)
+        live = dict(self.mgr._live[rec["id"]])
+        self.cfg.bootstrap_blocking = True
+        self.cfg.restart_serve_timeout_s = 30
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        began = threading.Event()
+
+        def hanging(*args, **kwargs):
+            code = args[3] if len(args) > 3 else ""
+            if "__BRIDGE_BOOTSTRAP__" in code:
+                began.set()
+                gate.wait(5)
+                return OK_STDOUT, "", 0
+            return PROBE_ALIVE, "", 0
+
+        self.mgr.execute_code = hanging
+        result: list[bool] = []
+        worker = threading.Thread(
+            target=lambda: result.append(
+                self.mgr._restart_serve(rec["id"], self.mgr.get(rec["id"]), live, TOKEN)
+            )
+        )
+        worker.start()
+        self.assertTrue(began.wait(2), "重启 cell 应已在途")
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if self.mgr.get(rec["id"]).get("restart_serve_state") == "running":
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.mgr.get(rec["id"]).get("restart_serve_state"), "running")
+        cancel = self.mgr._cancel_event(rec["id"])
+        self.assertIsNotNone(cancel)
+        cancel.set()
+        worker.join(3)
+        self.assertFalse(worker.is_alive(), "取消后重启调用必须 promptly 返回")
+        self.assertEqual(result, [False])
+        after = self.mgr.get(rec["id"])
+        self.assertEqual(after.get("restart_serve_state"), "cancelled")
+        self.assertGreaterEqual(
+            after.get("restart_serve_finished_at"), after.get("restart_serve_started_at")
+        )
+
+    def test_probe_queued_recovers_on_new_kernel(self):
+        # 离线干跑复现 3701 维护腿：旧 kernel (kernel-1) 上探活全 queued
+        # 超时 → 跳过同 kernel 重启、失败计数推进到 fail_limit → _recover
+        # 在新 kernel (kernel-2) 上探活成功（维护 cell 可达）、清零失败。
+        self.cfg.probe_interval_s = 0.001
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(self.mgr._live[rec["id"]]["kernel_id"], "kernel-1")
+        calls: list[tuple[str, str]] = []
+
+        def fake_execute(proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint):
+            calls.append((kernel_id, code))
+            if "__BRIDGE_PROBE__" in code:
+                if kernel_id == "kernel-1":
+                    return "", "Timed out waiting for kernel execution", 1
+                return PROBE_ALIVE, "", 0
+            if "__BRIDGE_BOOTSTRAP__" in code:
+                return OK_STDOUT, "", 0
+            return "", "", 0
+
+        self.mgr.execute_code = fake_execute
+        sessions: list[tuple[str, str]] = []
+        self.mgr.create_session = lambda pu, pt: (sessions.append((pu, pt)), "kernel-2")[1]
+        cur = rec
+        base = time.time()
+        for tick in (1000, 2000, 3000, 4000):
+            self.mgr._probe_active(cur, base + float(tick))
+            cur = self.mgr.get(rec["id"])
+            if tick == 2000:
+                # degraded 时刻：不得往 queued 的旧 kernel 发重启 bootstrap
+                self.assertTrue(cur.get("degraded"))
+                self.assertEqual(cur.get("probe_failures"), 2)
+                self.assertFalse(any("__BRIDGE_BOOTSTRAP__" in c for _, c in calls))
+                self.assertIn("waiting for kernel execution", cur.get("error") or "")
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertEqual(out.get("probe_failures"), 0)
+        self.assertFalse(out.get("degraded"))
+        self.assertTrue(out.get("recovered"))
+        self.assertEqual(self.mgr._live[rec["id"]]["kernel_id"], "kernel-2")
+        self.assertTrue(any(k == "kernel-2" and "__BRIDGE_PROBE__" in c for k, c in calls))
+        self.assertFalse(
+            any("__BRIDGE_BOOTSTRAP__" in c for _, c in calls),
+            "queued 路径全程不应在旧 kernel 上发重启 bootstrap",
+        )
 
     def test_probe_success_clears_degraded(self):
         self.cfg.probe_interval_s = 0.001

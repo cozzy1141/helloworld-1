@@ -261,13 +261,23 @@ class LeaseConfig:
     #: 实验开关：生成的 bootstrap 默认仍立即返回；远端环境变量
     #: BRIDGE_BOOTSTRAP_BLOCKING=1 可独立开启等待循环。启用此配置时，
     #: _bootstrap 首阶段只启 serve、ACTIVE 后同 kernel 发独立 wait cell，
-    #: _restart_serve 也不再 300s 封顶；二者等待请求超时均按
-    #: bootstrap_blocking_timeout_s（默认 13h）拉长，避免旧上限截断实验。
+    #: 该 wait cell 的请求超时按 bootstrap_blocking_timeout_s（默认 13h）
+    #: 拉长。例外：_restart_serve 在 monitor 线程上同步执行，恒受
+    #: restart_serve_timeout_s 的 300s 硬封顶（见下），不再跟随此拉长——
+    #: 3701 正是死在这里。
     bootstrap_blocking: bool = False
     bootstrap_blocking_timeout_s: int = 13 * 3600
     #: 阻塞 bootstrap 时维护 cell 的显式处置选项。queue 保持现有
     #: execute_code 调用链和顺序；其余策略留给后续实验实现，默认不改变维护语义。
+    #: 例外是探活 queued 超时（见 _probe_once）：同 kernel 已排队时不走同 kernel
+    #: 重启、按失败计数走到 _recover 的新 kernel 探活，这是任何策略下都成立的
+    #: 降级路径，否则维护 cell 会被探活队列饿死（3701 KA-AB-FAIL）。
     blocking_maintenance_policy: str = "queue"
+    #: _restart_serve 的硬上限（秒）：同步跑在 monitor 线程上的重启 bootstrap
+    #: 无论阻塞开关如何都不超过这个时长，且同时受 bootstrap_timeout_s 约束
+    #: （取两者较小值，再 clamp 到 [1, 300]）。默认 300s 与历史非阻塞封顶一致，
+    #: 以前阻塞开时拉到 13h 是 3701 monitor 冻结 3390s 的直接原因。
+    restart_serve_timeout_s: int = 300
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
@@ -602,6 +612,17 @@ def _marker(stdout: str, name: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+#: 同 kernel 排队超时（3701 原文 "Timed out waiting for kernel execution"）：
+#: cell 排在阻塞 wait cell 之后、根本没在 kernel 上执行过。这与「kernel 通、
+#: serve 死」是两回事——前者同 kernel 重启只会继续排队，后者才适合原地重启。
+_KERNEL_QUEUED_MARKERS = ("waiting for kernel execution", "timed out waiting for kernel")
+
+
+def _is_kernel_queued_error(text: Any) -> bool:
+    low = str(text or "").lower()
+    return any(marker in low for marker in _KERNEL_QUEUED_MARKERS)
+
+
 # —— bootstrap（在 Colab kernel 里执行）——
 
 DEFAULT_ARTIFACT_CACHE = "/work/.cache/colab-lab/artifacts"
@@ -819,6 +840,9 @@ class LeaseManager:
         self._probe_wake = threading.Event()
         self._monitor: threading.Thread | None = None
         self._probing: set[str] = set()
+        #: _restart_serve 单飞登记：同 lease 已有重启在途时第二个调用立即
+        #: 返回 False，不再往同一 kernel 排第二个重启 cell。
+        self._restarting_serve: set[str] = set()
         #: 探活成功计数器：每 10 次成功打一条汇总（P0 观测补齐，不刷屏）。
         self._probe_ok: dict[str, int] = {}
         #: workspace sync 正在跑的租约：monitor 每 30s 扫一遍，防止年龄到达
@@ -2376,7 +2400,10 @@ class LeaseManager:
                 alive = False
             return alive, "" if alive else "bridge serve 不在了", True
         err = _redact((stderr or stdout or "")[-160:], token, self.relay_token)
-        return False, f"probe rc={rc} {err}", True
+        # queued 超时 = cell 根本没跑到（排在 wait cell 后），kernel 通路并
+        # 没有被证明是通的：runtime_alive=False 让 _probe_active 跳过同
+        # kernel 重启，按计数走到 _recover 的新 kernel 探活（维护降级路径）。
+        return False, f"probe rc={rc} {err}", not _is_kernel_queued_error(err)
 
     def _restart_serve(
         self, lease_id: str, rec: dict[str, Any], live: dict[str, Any], token: str
@@ -2384,51 +2411,161 @@ class LeaseManager:
         """runtime 活着但 serve 死了：原地重跑 bootstrap（kill_old + start_bridge）。
 
         返回 True 表示重启后探活通过。任何异常/超时都返回 False，调用方继续
-        走失败计数（不会因此丢租约）。默认关时阻塞 monitor 线程最多 300 秒
-        （旧封顶不变）；热 runtime 上 artifacts/pi 都有缓存，通常 1 分钟内
-        完成。阻塞配置开时去掉 300s 封顶，与 _bootstrap 的等待超时一致
-        拉长到 max(bootstrap_timeout_s, bootstrap_blocking_timeout_s)
-        （默认 13h），否则重启 cell 里的等待会被客户端 300s 超时截断。
+        走失败计数（不会因此丢租约）。
+
+        有界性（3701 KA-AB-FAIL 修复）：本方法同步跑在单线程 monitor 上，
+        因此三层封顶缺一不可——(1) 传给 execute_code 的 timeout 恒为
+        min(restart_serve_timeout_s, bootstrap_timeout_s) 并 clamp 到
+        [1, 300]，无论 bootstrap_blocking 开关如何（以前阻塞开时拉到 13h，
+        重启 cell 排在 wait cell 后把 monitor 冻了 3390s）；(2) execute_code
+        本身在守护工作线程里跑、主线程按 deadline join 并轮询取消事件，
+        即使远端不管 timeout 本地也按时返回（远端 cell 可能仍在队列里，
+        结果被丢弃，仓内 remote_runner 已注明 execute_code 没有 cancel API、
+        本地只能放弃等待）；(3) 同 lease 单飞，第二个调用立即 False。
+        重启 cell 恒用 include_blocking_wait=False：它必须打印
+        __BRIDGE_BOOTSTRAP__ ok 后就返回（旧实现带等待段时，cell 要等新
+        serve 再次死亡才返回、marker 检查永远到不了）；等待段是
+        _bootstrap 阶段二在工作线程里的事，monitor 不再往同 kernel 重排
+        一个等待 cell。全程把 restart_serve_state/started_at/
+        finished_at/timeout_s/error 写回租约（running/succeeded/failed/
+        timeout/cancelled），冻结与正常等待从此可区分。
         """
+        restarting = getattr(self, "_restarting_serve", None)
+        if restarting is None:
+            restarting = self._restarting_serve = set()  # type: ignore[attr-defined]
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                if lease_id in restarting:
+                    logger.warning("lease_restart_serve_skipped lease_id=%s reason=in_progress", lease_id)
+                    return False
+                restarting.add(lease_id)
+        elif lease_id in restarting:
+            return False
+        else:
+            restarting.add(lease_id)
+
+        def _record(state: str, error: str | None = None, *, running: bool = False) -> bool:
+            try:
+                now = self.now()
+                return self._update_if(
+                    lease_id,
+                    LEASE_ACTIVE,
+                    restart_serve_state=state,
+                    restart_serve_started_at=started_at,
+                    restart_serve_finished_at=None if running else now,
+                    restart_serve_timeout_s=timeout_s,
+                    restart_serve_error=error,
+                    updated=now,
+                ) is not None
+            except Exception:  # noqa: BLE001 — 状态写失败不能让 monitor 崩
+                return False
+
+        def _cancelled() -> bool:
+            stop = getattr(self, "_stop", None)
+            if stop is not None and stop.is_set():
+                return True
+            cancel = self._cancel_event(lease_id) if hasattr(self, "_cancel_event") else None
+            return cancel is not None and cancel.is_set()
+
+        started_at = self.now()
+        timeout_s = 300
         try:
+            raw_cap = getattr(self.cfg, "restart_serve_timeout_s", 300)
+            try:
+                cap = int(raw_cap)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                cap = 300
+            try:
+                boot_timeout = int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S)
+            except (TypeError, ValueError):
+                boot_timeout = BOOTSTRAP_TIMEOUT_S
+            timeout_s = min(max(cap, 1), 300, max(boot_timeout, 1))
+            if _cancelled():
+                _record("cancelled", "cancelled_before_start")
+                return False
+            if not _record("running", running=True):
+                return False  # 已不是 ACTIVE（stop/TTL 接管），别再动远端
             code = build_bootstrap(
                 self._lease_cfg(rec),
                 self.relay_token,
                 lease_id=lease_id,
                 expires_at=rec.get("expires_at"),
+                include_blocking_wait=False,
             )
-            stdout, stderr, rc = self.execute_code(
-                live.get("proxy_url") or "",
-                live.get("proxy_token") or "",
-                live.get("kernel_id") or "",
-                code,
-                timeout=(
-                    max(
-                        int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S),
-                        int(
-                            getattr(self.cfg, "bootstrap_blocking_timeout_s", 0)
-                            or 13 * 3600
-                        ),
+            endpoint = live.get("endpoint") or rec.get("endpoint") or ""
+            box: dict[str, Any] = {}
+
+            def _run() -> None:
+                try:
+                    box["value"] = self.execute_code(
+                        live.get("proxy_url") or "",
+                        live.get("proxy_token") or "",
+                        live.get("kernel_id") or "",
+                        code,
+                        timeout=timeout_s,
+                        access_token=token,
+                        endpoint=endpoint,
                     )
-                    if self.cfg.bootstrap_blocking
-                    else min(int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S), 300)
-                ),
-                access_token=token,
-                endpoint=live.get("endpoint") or rec.get("endpoint") or "",
+                except Exception as exc:  # noqa: BLE001 — 结果回主线程裁决
+                    box["error"] = exc
+
+            worker = threading.Thread(
+                target=_run, daemon=True, name=f"lease-restart-serve-{lease_id[:8]}"
             )
-            if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
+            worker.start()
+            deadline = time.monotonic() + float(timeout_s)
+            while worker.is_alive():
+                if _cancelled():
+                    logger.warning("lease_restart_serve_cancelled lease_id=%s", lease_id)
+                    _record("cancelled", "cancelled_while_running")
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning(
+                        "lease_restart_serve_timeout lease_id=%s timeout_s=%s",
+                        lease_id,
+                        timeout_s,
+                    )
+                    _record("timeout", f"restart_serve_timeout>{timeout_s}s")
+                    return False
+                worker.join(min(0.05, remaining))
+            if _cancelled():
+                _record("cancelled", "cancelled_after_bootstrap")
                 return False
-            alive, _err, _runtime_alive = self._probe_once(
+            if "error" in box:
+                exc = box["error"]
+                _record("failed", _redact(f"{type(exc).__name__}: {exc}", token, self.relay_token))
+                return False
+            try:
+                stdout, stderr, rc = box.get("value") or ("", "", 1)
+            except (TypeError, ValueError):
+                _record("failed", "bad_execute_code_result")
+                return False
+            if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
+                _record("failed", f"bootstrap_rc={rc}")
+                return False
+            alive, err, _runtime_alive = self._probe_once(
                 live.get("proxy_url") or "",
                 live.get("proxy_token") or "",
                 live.get("kernel_id") or "",
                 token,
-                live.get("endpoint") or rec.get("endpoint") or "",
+                endpoint,
                 cfg=self._lease_cfg(rec),
             )
-            return alive
-        except Exception:  # noqa: BLE001 — 重启失败只影响本次探活，不改租约状态
+            if alive:
+                _record("succeeded")
+                return True
+            _record("failed", _redact(err or "probe_after_restart_failed", token, self.relay_token))
             return False
+        except Exception as exc:  # noqa: BLE001 — 重启失败只影响本次探活
+            try:
+                _record("failed", _redact(f"{type(exc).__name__}: {exc}", token, self.relay_token))
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        finally:
+            restarting.discard(lease_id)
 
     def _probe_active(self, rec: dict[str, Any], now: float) -> None:
         """周期探活：lease 说 active，但远端 serve 可能已经消失。
@@ -2507,6 +2644,16 @@ class LeaseManager:
             )
             if updated is None:
                 return  # stop 已接管，别再触发恢复
+            if degraded and failures == degraded_at and not runtime_alive and _is_kernel_queued_error(err):
+                # 探活 cell 排在同 kernel 的 wait cell 后面超时（3701）：同
+                # kernel 重启只会继续排队、把 monitor 冻住，所以跳过重启，
+                # 让失败计数继续推进到 fail_limit，走 _recover 的新 kernel
+                # 探活——维护 cell 不被这条队列饿死。
+                logger.warning(
+                    "lease_probe_queued lease_id=%s failures=%s skip_same_kernel_restart=1",
+                    lease_id,
+                    failures,
+                )
             if degraded and failures == degraded_at and runtime_alive and kernel_id:
                 # runtime 还活着，只是 serve 死了：原地重启一次 serve；成功
                 # 则清零失败计数、取消 degraded，不必走完整恢复。每个失败
