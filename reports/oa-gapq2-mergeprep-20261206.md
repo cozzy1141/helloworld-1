@@ -93,3 +93,12 @@
 | `merge/oa-stopretry-mergeprep-20261206` | `d452394` | 朴素三方 rc=1（`wave3-app.tsx`，旧基 `274d9e0` 所致）；`--merge-base=cc15983` 口径 wave3 自动合并、仅 `src/index.js` ASSET_CSP script-src sha 行 rc=1 | 非 Q2 引入：stopretry 对 `src/index.js` 代码面零改动，其冲突行是旧基 sha 与新基 sha 在同一行的人工基假象；其 rebase 到含 Q2 的新 main 后须保留 Q2 的 `https://esm.sh` 脚本信任扩展与新基 sha 行，禁回退旧行。顺序上 stopretry 在 Q2 之后合入亦可，仍须先 rebase 实测 |
 
 （seg1 完成；seg2 双侧对账见下段。）
+
+## seg2 · 双侧对账（进行中检查点）
+
+- 方法：候选 HEAD `96e78fe5`（代码面 = 重放后 `b21f37f2`，其上仅本预备报告 docs 提交）与 main `cc15983` detached worktree 同跑器（blob `89f1d5e7…` 三侧一致）、同 Node v22.23.4；候选侧以自身锁 `npm ci --ignore-scripts` rc=0（仓外 `node_modules`），主侧共用该 `node_modules` 软链（超集含 `quickjs-wasi`，不入仓）；双侧隔离 OUT 顺序实跑。
+- `npm run typecheck:app`：候选 **rc=0**（0 诊断）/ main **rc=0**（0 诊断）。
+- 定向 `tests/run_oa_gap_q2_terminal_route.sh`（候选侧）：**10/10 PASS，rc=0**（R1 路由三例、R2 三后端分派、R3 缺席零执行+回退、R5 字符串 chunk、R6 CSP 面、R4 双工厂源码钉，与复验定向逐名一致）。
+- 双侧全量 `tests/run_oa_wave3_full_suite.sh`：实跑中（计数与逐名对账见终段）。
+
+（seg2 检查点；终段回填完整对账。）
