@@ -1,6 +1,6 @@
 # Colab 阻塞式 bootstrap 保活维护面饿死修复 — 2026-12-06
 
-状态：**进行中**（分支-only 实现；不合 main、不部署、不动生产开关）
+状态：**完成（分支-only，未合 main、未部署、生产开关未动）**
 
 - 显式远端：`https://github.com/stickland1101/colab-lab.git`（未从租约文件推断）
 - 分支：`fix/colab-bootstrap-maint-20261206`（骨架 @ `11ea578` = main 头，ls-remote 回读一致）
@@ -141,3 +141,30 @@ idle reclaim / 12h cap / 窗终删失 / 其他附原文），报中位与删失�
 三臂同破则查隧道面本身（relay 端口映射/签名）而非回滚结论。interrupt
 臂不入本轮（中断面签名未对装机库验证，须先独立核对 `interrupt_kernel`
 真实语义再预登记）。
+
+## Seg5 收尾、局限与读回
+
+提交链（本分支）：骨架 `195c946` → serve_client `b0bba4f` →
+维护面实现 `82ce795` → 定向测试 `a707f89` → 报告 Seg1 `ef2ef82` /
+Seg2 `53977de` / Seg3+Seg4 `32928cb` → 对账检查点若干 → Seg3 终值
+`75d3fe2` → 本段所在提交（其后继）。代码 diff 四文件：
+`harness/serve_client.py`（新）、`harness/executor_lease.py`、
+`harness/admin_app.py`、`tests/test_executor_lease.py`。
+
+局限（如实申报）：① `interrupt` 策略默认实现未对装机
+`mcp-server-colab-exec` 验证（本机无该库），仅注入点+显式降级；
+② `_recover` 的 create_session 后同 kernel 探活未纳入 bridge 面
+（Seg1 #7）；③ bridge 探活依赖 serve health 的 runtime_id 与
+lease_id 同源绑定（bootstrap 注入 `BRIDGE_RUNTIME_ID`），identity
+不符即判死走 restart——若未来 serve 侧改名须同步；④ 隧道 exec 的
+kill 回帧可能随进程死亡丢失，实现已以 health 不可达兜底；
+⑤ Seg4 三臂复验未执行（须部署授权 lane），本刀不宣称修复已在
+真实 Colab 上验证，只宣称代码级定向+双侧对账通过。
+
+终读回：本机 executor `57e66ce6ac38`；Gate0 本机重证 rc=0；
+`main` 仍 `11ea578d2f64b4b2aa631f9b6ca573024006eb4c`（ls-remote）；
+本分支写入 Seg3 终值时为 `75d3fe2b79c51ea86c899a579998fb56b8f4d502`，
+本段提交后以该提交的 ls-remote 回读为准（见执行日志终报）。
+agent 未在本机留下服务进程（对账 runner 已结束，无常驻）。
+
+**KA-MAINT-FIX-DONE**
