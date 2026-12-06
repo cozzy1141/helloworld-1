@@ -9,6 +9,18 @@ import {
 } from "@agentclientprotocol/sdk";
 
 // src/acp/auth.ts
+// The only stopReason values codeg's ACP deserializer accepts. A
+// session/prompt result frame carrying anything else makes codeg fail to
+// parse the turn (turn_end=rejected, session cancelled). Keep this in sync
+// with the ACP spec / codeg's deserializer; "empty" is deliberately absent
+// and is mapped to "end_turn" at the response builder.
+var ACP_LEGAL_STOP_REASONS = /* @__PURE__ */ new Set([
+  "end_turn",
+  "max_tokens",
+  "max_turn_requests",
+  "refusal",
+  "cancelled"
+]);
 var PI_SETUP_METHOD_ID = "pi_terminal_login";
 function getAuthMethods(opts) {
   const supportsTerminalAuthMeta = opts?.supportsTerminalAuthMeta ?? true;
@@ -942,6 +954,10 @@ var PiAcpSession = class {
   // settleTurn() reported every such turn as a normal end_turn and
   // the error was invisible to the client.
   turnError = null;
+  // Last terminal error text of the settled turn (provider error原文).
+  // Kept after settleTurn() clears turnError so the prompt handler can put
+  // it into the JSON-RPC error message it throws for a failed turn.
+  lastTurnError = null;
   turnEmpty = false;
   // pi auto-retry lifecycle (piAcp.retryLifecycle): pi pauses the run for
   // the backoff window, so the turn must not be reported as finished while a
@@ -1177,6 +1193,7 @@ var PiAcpSession = class {
       });
       await this.flushEmits();
       this.turnError = null;
+      this.lastTurnError = this.retryLastError ?? text;
       this.retryPending = false;
       this.pendingTurn?.resolve("error");
       this.pendingTurn = null;
@@ -1198,6 +1215,7 @@ var PiAcpSession = class {
     // its existing "cancelled" behaviour.
     const errorText = !this.cancelRequested ? this.turnError : null;
     this.turnError = null;
+    this.lastTurnError = errorText;
     if (errorText) {
       this.emit({
         sessionUpdate: "agent_message_chunk",
@@ -2837,11 +2855,32 @@ ${JSON.stringify(stats, null, 2)}`;
       }
     }
     const result = await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? void 0);
-    // Do not mask an "error" result as end_turn: the adapter now reports
-    // a terminal pi error (e.g. a rejected model call) as stopReason
-    // "error" so the client can tell a failed turn from a normal one.
-    // Only a concurrent cancel still maps error -> "cancelled".
-    const stopReason = result === "error" && session.wasCancelRequested() ? "cancelled" : result;
+    // Terminal pi error: reject the session/prompt request with a JSON-RPC
+    // error (code -32603) instead of a result frame. codeg's ACP
+    // deserializer only accepts a fixed stopReason set and "error" is not in
+    // it, so a result {stopReason:"error"} crashes codeg (turn_end=
+    // rejected, session cancelled). The provider error原文 travels in the
+    // error message so the pump can classify it (retryable vs fatal); the
+    // error text chunk was already emitted by settleTurn() so the
+    // transcript stays visible. A concurrent cancel still settles as
+    // "cancelled" (ACP-legal).
+    if (result === "error") {
+      if (session.wasCancelRequested()) {
+        return { stopReason: "cancelled" };
+      }
+      const detail = session.lastTurnError || "Pi agent ended with an error (no details).";
+      throw RequestError3.internalError({ stopReason: "error" }, detail);
+    }
+    // "empty" is not in the ACP stopReason set either; map it to end_turn at
+    // the response builder. Any other non-legal value is a bug and must not
+    // reach the client as a result frame.
+    const stopReason = result === "empty" ? "end_turn" : result;
+    if (!ACP_LEGAL_STOP_REASONS.has(stopReason)) {
+      throw RequestError3.internalError(
+        { stopReason },
+        `pi-acp produced invalid stopReason ${JSON.stringify(stopReason)}`
+      );
+    }
     return { stopReason };
   }
   async cancel(params) {

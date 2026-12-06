@@ -2143,6 +2143,102 @@ func piAcpTruthy(v any) bool {
 	return true
 }
 
+// acpLegalStopReasons 是 ACP 规范允许出现在 result.stopReason 里的取值集合，
+// 与 codeg 的反序列化器以及 pi-acp bundle 侧的 ACP_LEGAL_STOP_REASONS
+// （deploy/docker/pi-acp-mcp-patched-dist.js）保持一致。"empty" 不在集合内
+// （历史遗留值），由出口守卫就地映射为 "end_turn"。
+var acpLegalStopReasons = map[string]bool{
+	"end_turn":          true,
+	"max_tokens":        true,
+	"max_turn_requests": true,
+	"refusal":           true,
+	"cancelled":         true,
+}
+
+// stopReasonValueRe 定位行内 "stopReason":"..." 的取值字节段（容忍空白）。
+var stopReasonValueRe = regexp.MustCompile(`"stopReason"\s*:\s*"([^"]*)"`)
+
+// guardStopReasonLine 是 pump 转发出口的 stopReason 合法性守卫，只作用于最终
+// 写给下游（codeg）的帧，不影响 TurnRetrier 内部的扣留与重试分类：
+//   - 非 JSON-RPC 响应 / result 无 stopReason 的行（请求、通知、JSON-RPC
+//     error 响应、残行）原样放行；
+//   - stopReason 合法 → 原样放行；
+//   - stopReason == "empty" → 只改写该取值字节为 "end_turn"，其余不动；
+//   - 其余非法值（error/rejected/unknown/...）→ 整行改写为同 id 的
+//     JSON-RPC error 响应（code -32603，message 优先取行内 error.message，
+//     否则带原 stopReason），codeg 永远看不到非法 stopReason。
+// 返回改写后的行与是否发生过改写。
+func guardStopReasonLine(line []byte) ([]byte, bool) {
+	resp, ok := parseServerResponse(line)
+	if !ok || resp.stopReason == "" {
+		return line, false
+	}
+	switch {
+	case acpLegalStopReasons[resp.stopReason]:
+		return line, false
+	case resp.stopReason == "empty":
+		m := stopReasonValueRe.FindSubmatchIndex(line)
+		if m == nil {
+			return line, false
+		}
+		out := append([]byte(nil), line[:m[2]]...)
+		out = append(out, "end_turn"...)
+		out = append(out, line[m[3]:]...)
+		return out, true
+	default:
+		msg := fmt.Sprintf("agent turn ended with non-ACP stopReason %q", resp.stopReason)
+		if resp.errMsg != "" {
+			msg = resp.errMsg + " (stopReason=" + strconv.Quote(resp.stopReason) + ")"
+		}
+		out := []byte(`{"jsonrpc":"2.0","id":` + resp.id +
+			`,"error":{"code":-32603,"message":` + strconv.Quote(msg) + `}}` + "\n")
+		return out, true
+	}
+}
+
+// guardStopReasonOut 对一段可能含多行的转发字节逐行过守卫，返回改写后的
+// 字节与改写行数。无 "stopReason" 字样时原样返回（零开销快速路）。
+func guardStopReasonOut(out []byte) ([]byte, int) {
+	if !bytes.Contains(out, []byte(`"stopReason"`)) {
+		return out, 0
+	}
+	var res []byte
+	rewrites := 0
+	for len(out) > 0 {
+		i := bytes.IndexByte(out, '\n')
+		var line []byte
+		if i < 0 {
+			line = out
+			out = nil
+		} else {
+			line = out[:i+1]
+			out = out[i+1:]
+		}
+		g, n := guardStopReasonLine(line)
+		res = append(res, g...)
+		rewrites += boolToInt(n)
+	}
+	return res, rewrites
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// writeDownstream 是 TurnRetryWriter 唯一的下游写出口：先过 stopReason
+// 合法性守卫再写出，保证到 codeg 的最终转发帧一定合法。
+func (w *TurnRetryWriter) writeDownstream(b []byte) error {
+	out, rewrites := guardStopReasonOut(b)
+	if rewrites > 0 && w.tr != nil {
+		w.tr.logf("STOPREASON-GUARD rewrites=%d（非法 stopReason 已改写，不出下游）", rewrites)
+	}
+	_, err := w.out.Write(out)
+	return err
+}
+
 // turnRetryWriter 是包在 stdout 外层的按行 writer：把服务端回来的每行先过
 // TurnRetrier（扣住/改写 prompt 响应），其余原样写给下游。
 // 部分行（无换行）缓存在内，Flush 时原样放行。
@@ -2172,7 +2268,7 @@ func (w *TurnRetryWriter) emitAsync(b []byte) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	_, _ = w.out.Write(b)
+	_ = w.writeDownstream(b)
 }
 
 func (w *TurnRetryWriter) Write(p []byte) (int, error) {
@@ -2195,7 +2291,7 @@ func (w *TurnRetryWriter) Write(p []byte) (int, error) {
 		if out == nil {
 			continue
 		}
-		if _, err := w.out.Write(out); err != nil {
+		if err := w.writeDownstream(out); err != nil {
 			return len(p), err
 		}
 	}
@@ -2209,14 +2305,13 @@ func (w *TurnRetryWriter) Flush() error {
 	if len(w.part) > 0 {
 		line := w.part
 		w.part = nil
-		if _, err := w.out.Write(line); err != nil {
+		if err := w.writeDownstream(line); err != nil {
 			return err
 		}
 	}
 	if w.tr != nil {
 		if held := w.tr.Flush(); held != nil {
-			_, err := w.out.Write(held)
-			return err
+			return w.writeDownstream(held)
 		}
 	}
 	return nil

@@ -616,8 +616,13 @@ func TestTurnRetryWriterSplitsAndFlushes(t *testing.T) {
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(out.String(), rejected7) {
-		t.Fatalf("Flush 应放行扣住的响应，got %q", out.String())
+	// 守卫契约：扣住的 rejected 在 Flush 放行时改写为同 id 的 JSON-RPC error（-32603）。
+	wantErr := `{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"agent turn ended with non-ACP stopReason \"rejected\""}}` + "\n"
+	if !strings.HasSuffix(out.String(), wantErr) {
+		t.Fatalf("Flush 应把扣住的响应改写为 -32603，got %q", out.String())
+	}
+	if strings.Contains(out.String(), rejected7) {
+		t.Fatalf("Flush 后下游不得出现非法 stopReason：%q", out.String())
 	}
 	h.noInject(t, 100*time.Millisecond)
 }
