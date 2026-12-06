@@ -1,0 +1,46 @@
+# OA-GAP-Q2 合入刀（串行 main 写者，只合入不部署）· seg0 骨架
+
+- 日期：2026-12-06
+- 显式远端：`https://github.com/stickland1101/one-agent.git`（不从租约文件推断远端；租约 `/work/one-agent` 不是本刀工作树）
+- 工作分支（本报告分段检查点先推于此）：`merge/oa-gapq2-20261206`（自 `main` 起，upstream 已解除，push 一律显式 refspec）
+- 合入对象：`mergeprep/oa-gapq2-20261206` 终稿 HEAD `8138d8c3aef4297ea84bd92b1b2f04f81bbfb92a`（内含 Q2 四个有效提交重放到 `main@cc15983` 之上 + mergeprep 报告/证据摘要；3838 `OA-GAPQ2-MERGEPREP-DONE`）；源 `feat/oa-gap-q2-20261206@0215c670a1c9bb5d61a7fc6de4d60d6e61252389`（`OA-GAP-Q2-DONE`）；复验锚 `verify/oa-gapq2-20261206@803915a5ef9a9315e923df2cf648bed3daae9944`（3742 `OA-GAPQ2-PASS`，定向 10/10、候选全量 644/643/0/1 vs 基线 `94be2cf` 634/633/0/1 失败集对称差 0、浏览器三连真执行 PASS、双侧 typecheck rc=0、`build:wave3` 入口 `wave3-app-Dg1UIxj4.js` PASS）
+- 任务书：3838 mergeprep §3.3 合入刀提示词成稿；本刀 prompt 口径优先处：①合入以一次 FF 推 `main` 落地（禁 force-push、禁 squash）；②Actions 成功后，本报告收尾提交入 `main` 并回读（不沿用 Q1 刀「终段仅落工作分支」落位）；③双侧全量须本刀复算（失败集逐名），不只引用 3838 计数。
+- 实际后端与主机名：`PI_PROVIDER=gptload` / `PI_MODEL=stealth/tinsel-alpha`（env 回读）；主机名 `bfc9cc765b0e`
+- 约束：本仓唯一 main 写者（OA 写者序 Q2→DV-1→Q5→Q6，本刀为当前唯一写者）；只合入、不部署——部署走既有 Actions/bundle 切换口径，报告分栏（手工部署=未执行 / Actions 自动 job=回读终态 / 合入后真机面=归合入后复验 lane）；禁本地打包 Docker 镜像（构建仅本地 `build:wave3` 回读且产物不入仓）；纯前端约束不变（WebContainer+Pyodide+QuickJS，无服务端沙箱；`worker/` 不得新增执行面）。
+
+## Gate0（失败即停，seg0 实测）
+
+| 项 | 实测 |
+|---|---|
+| 凭据（只报元信息，不输出值） | `mkdir -p ~/.config/git` 后自 `/work/credstage/.git-credentials` 复制至 `~/.config/git/credentials`，mode=600、size=397，sha256 前缀 `c543bdee`；`credential.helper=store`；`timeout 60 git ls-remote <显式远端> HEAD` rc=0 后开工 |
+| `git ls-remote` 显式远端（开工回读） | rc=0：`HEAD=main=cc15983664ff16bc881718d12402bb057d8e3e81`（与预期 `cc15983` 一致，无漂移）；`mergeprep/oa-gapq2-20261206=8138d8c3aef4297ea84bd92b1b2f04f81bbfb92a`；`feat/oa-gap-q2-20261206=0215c670a1c9bb5d61a7fc6de4d60d6e61252389`；`verify/oa-gapq2-20261206=803915a5ef9a9315e923df2cf648bed3daae9944`；目标 `merge/oa-gapq2-20261206` 无回读行（不存在，seg0 起） |
+| 独占克隆 | `git clone --filter=tree:0 --sparse --no-checkout <显式远端> /work/oa-gapq2-merge-20261206` rc=0（禁全量 clone、禁 `blob:none`）；随后 `git sparse-checkout disable` 展开工作树；`origin` fetch/push 均 = 显式远端；工具链 git 2.43.0 / Node v22.23.4 / npm 10.8.2；`gh` 2.106.0 已登录 `stickland1101`（供 Actions 回读，token 不输出） |
+| 对象关系 | `merge-base(main, mergeprep)=cc159836…`；`rev-list --left-right --count main...mergeprep = 0 / 9`（mergeprep 为 main 的直系后代：seg0 `e94a572` + Q2 重放 4 提交 `8e4c363c 29567e79 5cd86c4b b21f37f2` + mergeprep docs 4 提交含终稿 `8138d8c`）；`main..mergeprep` 文件面 15 文件 +922/−19 = Q2 原 13 文件（+652/−19）+ mergeprep 报告/证据 2 文件 |
+| 树（冻结） | main `cc15983` 树 `ae049fa9d4b98bc086225438abe2c1cfede22bb2`；mergeprep `8138d8c` 树 `ac2dae5b4da48f714033584ba2eae524890784cc`；feat `0215c67` 树 `b3d0a9bfa407f5896b37f99a87b0e32c9db033ce`；verify `803915a` 树 `a6827a839bb9c858df520f84e6677dbff3521265`；基点 `94be2cf` 树 `f6d47931ebe6a0b0c8f7475703ccb479ec227a95` |
+| merge-tree 初演 | `git merge-tree --write-tree --name-only cc15983… 8138d8c…` → **rc=0**，结果树 `ac2dae5b…`（= mergeprep tip 树，因 mergeprep 以 `cc15983` 为基直系前进，merge-tree 平凡收敛于 tip 树）；无冲突文件行。与 3838 登记的 `merge-tree(main×feat)=d212b3c8…` 关系：feat 侧预演树加 mergeprep 报告/证据两文件即本预测树面（seg1 以合入树 diff 复核，不得出现第三文件） |
+| 依赖面 | `package.json`/`package-lock.json` 仅 Q2 新增 `quickjs-wasi 3.6.2` 直接依赖一行（3838 seg0 登记）；候选侧须以自身锁 `npm ci`，主侧对账共用候选 `node_modules` 软链（超集依赖，不入仓） |
+
+## 漂移条款（预登记）
+
+- Gate0 回读 main 头 = 预期 `cc15983`，无漂移。若后续任一回读点发现 main 已前进：停手，以当时 main 重锚 `merge-tree(当时main, 8138d8c)`，须 rc=0 且结果树对 mergeprep tip 的 diff 只能是新 main 自 `cc15983` 后的新增面（逐名登记）；有冲突即停，按 hunk 双侧并存处置，禁 `-X ours/theirs`、禁整文件取舍、禁静默 squash、禁抢写。特别：若新 main 已含 Q3 VFS 锚点面，wave3 同锚点口径见 mergeprep §1.4/§3.2（保留 VFS 块、删旧静态 `runCommand` 行、留 Q2 路由版 `runCommand`）。
+
+## 执行计划与硬门
+
+1. seg0（本段）：骨架提交并 push 工作分支 `merge/oa-gapq2-20261206`（自证起点）。
+2. seg1：工作分支上 `git merge --no-ff origin/mergeprep/oa-gapq2-20261206` 合入演练（本地，未推 main）、合入树核对（对预测树 `ac2dae5b…` 的 diff 只能是本报告一文件；符号并存回读：Q2 路由版 `runCommand`/`EBACKEND` 与 main/Q1 面 `getGenerationTools`/`recordSubagentUsage` 同在册；已删入口 `invitations/library/experts/skills/connectors` 在候选树仍不存在（导航/路由面逐名核，CSS 类名/UA 字符串等非入口同名子串如实分栏）；`worker/` 对 main diff=0）。
+3. seg2：双侧对账（同跑器 `tests/run_oa_wave3_full_suite.sh` blob 以实测为准、同 Node v22.23.4、双侧隔离 OUT 顺序实跑）：`typecheck:app` 双 rc=0；候选定向 `tests/run_oa_gap_q2_terminal_route.sh` 10/10；双侧全量失败集/skip 集/测试名集逐名对称差复算（期望：main 652/651/0/1 vs cand 662/661/0/1，`only_cand`=Q2 十例、`only_main=∅`；唯一例外 T2 vault 时序 flake——3838 候选侧原始红为 T2 且双侧隔离重跑 `oa_s3_wiring.test.js` 均 7/7 PASS：本刀若 T2 单点红，先隔离重跑定性，隔离 PASS 记 flake 放行、隔离 FAIL 才判门禁失败）；双侧 `build:wave3` 入口回读（期望 main `wave3-app-C2Qllj32.js` / cand `wave3-app-BsEuSD5D.js` 1062937 B sha256 前缀 `d346ddb270644a07`，产物不入仓）。
+4. seg3：任一硬门不符即停手 `-PARTIAL/BLOCKED`（未推 main 则不推）；全过且推送前最后一读 main 仍为 `cc15983`，则一次 FF 普通 push 合入 merge commit 至 `main`（禁 force）→ `ls-remote` 回读 → 等待并回读 Actions run 终态（成功才继续；失败则登记并停，不冒称、不手工补部署）→ 本报告终段提交入 `main`（基于合入后 main，普通 FF push，禁 force）并 `ls-remote` 回读终值；同终稿提交亦同步工作分支以保分段检查点链完整。
+5. 合入后真机面（线上入口切换/响应头/agent-browser 真回合）归合入后复验 lane，本刀只做合入与构建面核对并如实分栏，不冒称。
+
+## 回滚点（预冻结）
+
+| 点 | 值 |
+|---|---|
+| main（合入前） | `cc15983664ff16bc881718d12402bb057d8e3e81`，树 `ae049fa9d4b98bc086225438abe2c1cfede22bb2` |
+| mergeprep 终稿 HEAD（合并对象） | `8138d8c3aef4297ea84bd92b1b2f04f81bbfb92a`，树 `ac2dae5b4da48f714033584ba2eae524890784cc` |
+| feat 源尖 | `0215c670a1c9bb5d61a7fc6de4d60d6e61252389`，树 `b3d0a9bfa407f5896b37f99a87b0e32c9db033ce` |
+| verify 复验锚 | `803915a5ef9a9315e923df2cf648bed3daae9944` |
+| merge-tree 预测树 | `ac2dae5b4da48f714033584ba2eae524890784cc`（main×mergeprep） |
+| 回滚路径 | 未推 main：本地弃工作分支即可，对 main 零影响；已推 main：`git revert -m 1 <merge-commit>` 保历史（本刀不预演回滚推送，触发须后续裁决） |
+
+（seg0 骨架检查点；seg1 合入演练与合入树核对、seg2 双侧对账、seg3 推送/Actions/回读见下段续写。）
