@@ -27,6 +27,11 @@ pi 仍在重试时就看到 `turn_end`（stopReason=end_turn/empty），随后�
 * settled ：退避窗口内到达的 agent_settled（retryPending）不得 settle；
              retry 恢复并再次 agent_settled 后恰好 settle 一次（end_turn）。
 * noretry ：普通成功回合行为不变（单次 end_turn，无错误文本）。
+* terminal_error ：终局错误（stopReason=error）必须以 JSON-RPC error（code -32603）
+             拒绝 session/prompt，message 带供应商错误原文，错误文本 chunk 仍在转录里；
+             绝不得以 result {stopReason:"error"} 收尾（codeg 反序列化会崩）。
+* empty  ：stopReason=empty 在响应构建处映射 end_turn（empty 不在 ACP 合法集）。
+* error_cancel ：终局错误与 session/cancel 并发时 settle 为合法值 cancelled。
 
 bundle 来源：默认取仓内 ``artifacts/piacp-bundle/pi-acp-pkg.cjs``（本分支重建的
 修复版），可用环境变量 ``PIACP_BUNDLE`` 指向其它 bundle；``PIACP_BUNDLE_BASE``
@@ -105,11 +110,17 @@ class PiAcpRetrySettledTests(unittest.TestCase):
     def _assert_exhaust_visible(self, run: AcpRun, attempts: str) -> None:
         self.assertLess(run.elapsed_ms, 30000, "prompt should not hang")
         self.assertGreaterEqual(int(run.elapsed_ms), FIRST_BACKOFF_MS - 200)
-        # The pinned lineage (a5d02238) masks a failed turn as end_turn, so the
-        # visible error chunk is the only signal a client gets; the newer source
-        # lineage (0d6e275+) propagates "error" through stopReason. Both are fine,
-        # silently ending as a clean end_turn *without* the error chunk is not.
-        self.assertIn(run.stop_reason, ("end_turn", "error"))
+        # Exhaustion is a terminal error: the adapter must reject the prompt
+        # with a JSON-RPC error (code -32603) instead of a result frame, so
+        # codeg never sees an illegal stopReason ("error"). The visible error
+        # chunk and the auto_retry_exhausted meta stay in the transcript.
+        self.assertIsNone(run.stop_reason,
+                          f"exhausted turn must not return a result frame, got {run.raw_response}")
+        raw = run.raw_response or {}
+        self.assertNotIn("result", raw, "exhausted turn must not carry a result frame")
+        err = raw.get("error") or {}
+        self.assertEqual(err.get("code"), -32603,
+                         f"expected JSON-RPC internal error (-32603), got {err}")
         self.assertIn("auto-retry exhausted", run.transcript,
                       "retry exhaustion must be visible in the transcript")
         self.assertIn(attempts, run.transcript)
@@ -165,6 +176,45 @@ class PiAcpRetrySettledTests(unittest.TestCase):
         self.assertEqual(run.stop_reason, "end_turn")
         self.assertIn("PLAIN-OK", run.transcript)
         self.assertEqual(run.error_metas(), [])
+
+    # -- terminal error: 终局错误必须走 JSON-RPC error，不得走 result -----
+    def test_terminal_error_becomes_jsonrpc_error(self) -> None:
+        run = self._run(BUNDLE, "terminal_error_180.json")
+        self.assertLess(run.elapsed_ms, 10000, "prompt should not hang")
+        # No result frame: codeg only accepts the ACP stopReason set, and
+        # "error" is not in it.
+        self.assertIsNone(run.stop_reason,
+                          f"terminal error must not return a result frame, got {run.raw_response}")
+        raw = run.raw_response or {}
+        self.assertNotIn("result", raw, "terminal error must not carry a result frame")
+        err = raw.get("error") or {}
+        self.assertEqual(err.get("code"), -32603,
+                         f"expected JSON-RPC internal error (-32603), got {err}")
+        # Provider error原文 must survive for the pump to classify.
+        self.assertIn("inference_blocked", str(err.get("message")),
+                      f"error message must carry provider text, got {err.get('message')}")
+        # The error text chunk stays visible in the transcript.
+        self.assertIn("Pi agent ended with an error", run.transcript)
+        self.assertIn("inference_blocked", run.transcript)
+        self.assertEqual(run.error_metas(), [],
+                         "terminal error path must not emit the auto_retry_exhausted meta")
+
+    # -- empty: 空回合映射 end_turn（empty 不在 ACP 合法集）---------------
+    def test_empty_maps_to_end_turn(self) -> None:
+        run = self._run(BUNDLE, "empty_180.json")
+        self.assertLess(run.elapsed_ms, 10000, "prompt should not hang")
+        self.assertEqual(run.stop_reason, "end_turn",
+                         f"empty must map to end_turn, got {run.raw_response}")
+        self.assertEqual(run.error_metas(), [])
+
+    # -- error+cancel: 并发 cancel 必须以合法值 cancelled 收尾 -------------
+    def test_error_with_cancel_settles_cancelled(self) -> None:
+        run = self._run(BUNDLE, "error_cancel_180.json", cancel_after_ms=150)
+        self.assertLess(run.elapsed_ms, 10000, "prompt should not hang")
+        self.assertEqual(run.stop_reason, "cancelled",
+                         f"cancel must win the race and settle cancelled, got {run.raw_response}")
+        raw = run.raw_response or {}
+        self.assertNotIn("error", raw, "cancelled turn must not be a JSON-RPC error")
 
     # -- 旧 bundle 对照（可选）：证明用例能抓到退避期误收尾 ----------------
     @unittest.skipUnless(BUNDLE_BASE, "set PIACP_BUNDLE_BASE to the pre-fix bundle")

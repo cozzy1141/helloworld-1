@@ -101,8 +101,13 @@ def run_acp_prompt(bundle: Path | str, *, pi_command: str | Path, cwd: str | Pat
                    extra_env: dict | None = None,
                    prompt_text: str = "say hi",
                    hard_timeout_s: float = 60.0,
-                   after_done_s: float = 1.0) -> AcpRun:
-    """Run one prompt through `bundle` and return what the ACP client observed."""
+                   after_done_s: float = 1.0,
+                   cancel_after_ms: float | None = None) -> AcpRun:
+    """Run one prompt through `bundle` and return what the ACP client observed.
+
+    When `cancel_after_ms` is set, a `session/cancel` notification is sent that
+    many milliseconds after the prompt (used to exercise the error+cancel race).
+    """
     if NODE is None:
         raise RuntimeError("node is required to drive the pi-acp bundle")
     env = {
@@ -173,6 +178,15 @@ def run_acp_prompt(bundle: Path | str, *, pi_command: str | Path, cwd: str | Pat
         _send(proc, {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
                      "params": {"sessionId": session_id,
                                 "prompt": [{"type": "text", "text": prompt_text}]}})
+        if cancel_after_ms is not None:
+            def _cancel_later() -> None:
+                time.sleep(max(cancel_after_ms, 0.0) / 1000.0)
+                try:
+                    _send(proc, {"jsonrpc": "2.0", "method": "session/cancel",
+                                 "params": {"sessionId": session_id}})
+                except Exception:
+                    pass
+            threading.Thread(target=_cancel_later, daemon=True).start()
         while time.monotonic() < deadline:
             line = pump.pop(deadline - time.monotonic())
             if line is None:
