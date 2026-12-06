@@ -100,14 +100,37 @@ class FakeApi:
         self.dataset_deleted.append(ref)
 
 
+class FakeApiWithFiles(FakeApi):
+    """带 `datasets files` 清单的假 API（用于 ready 判定加强测试）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dataset_files_calls: list[str] = []
+        self.dataset_files_sequence: list[str] = []
+        self.dataset_files_default = (
+            "ref,status,size,lastUpdated\n"
+            "balsercamps/bridge-nonce-0/bridge-claim.json,complete,123,2026-12-07\n"
+        )
+
+    def datasets_files(self, ref: str, env: dict[str, str]) -> str:
+        self.dataset_files_calls.append(ref)
+        if self.dataset_files_sequence:
+            return self.dataset_files_sequence.pop(0)
+        return self.dataset_files_default
+
+
 class FakeIssuer:
     def __init__(self, nonce: str = NONCE) -> None:
         self.nonce = nonce
         self.calls: list[tuple[str, int]] = []
+        self.consumed: set[str] = set()
 
     def issue(self, backend: str = "kaggle", ttl: int = 600) -> str:
         self.calls.append((backend, ttl))
         return self.nonce
+
+    def is_consumed(self, nonce: str, backend: str = "kaggle") -> bool:
+        return nonce in self.consumed
 
 
 def make_account(tmp: Path, slug: str = "balsercamps", **kw) -> kl.KaggleAccount:
@@ -136,6 +159,7 @@ def make_ctrl(
     max_starts: int = 10,
     dataset_ready_timeout_s: int = kl.DEFAULT_DATASET_READY_TIMEOUT_S,
     dataset_ready_poll_s: float = kl.DEFAULT_DATASET_READY_POLL_S,
+    nonce_dataset_delete_grace_s: int = kl.DEFAULT_NONCE_DATASET_DELETE_GRACE_S,
     sleep=None,
     monotonic=None,
 ):
@@ -156,6 +180,7 @@ def make_ctrl(
         register_timeout_s=1800,
         dataset_ready_timeout_s=dataset_ready_timeout_s,
         dataset_ready_poll_s=dataset_ready_poll_s,
+        nonce_dataset_delete_grace_s=nonce_dataset_delete_grace_s,
         max_starts_per_day=max_starts,
         bootstrap_path=str(ROOT / "kaggle" / "bootstrap.py"),
     )
@@ -965,8 +990,105 @@ def test_dataset_ready_failed_status_walks_push_failed_cleanup(tmp_path, capsys)
     assert FAKE_KEY not in err
 
 
-def test_dataset_nonce_is_deleted_when_kernel_becomes_active(tmp_path):
-    ctrl, api, _ = make_ctrl(tmp_path, channel="dataset")
+def test_dataset_ready_requires_claim_file_in_listing(tmp_path, capsys):
+    clock = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    ctrl, _, _ = make_ctrl(
+        tmp_path,
+        channel="dataset",
+        dataset_ready_timeout_s=300,
+        dataset_ready_poll_s=10.0,
+        sleep=fake_sleep,
+        monotonic=lambda: clock[0],
+    )
+    api = FakeApiWithFiles()
+    api.dataset_status_default = "ready"
+    api.dataset_files_sequence = [
+        "ref,status,size,lastUpdated\nbalsercamps/bridge-nonce-0/other.txt,complete,1,2026-12-07\n",
+        "ref,status,size,lastUpdated\nbalsercamps/bridge-nonce-0/bridge-claim.json,complete,1,2026-12-07\n",
+    ]
+    ctrl.api = api
+
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+
+    assert rec is not None
+    assert len(api.pushed) == 1, "claim 文件出现在清单后才 push"
+    assert api.dataset_files_calls == ["balsercamps/bridge-nonce-0"] * 2
+    assert sleeps == [10.0]
+    assert rec["dataset_ready_wait_s"] == 10
+    err = capsys.readouterr().err
+    assert "file_missing=1" in err
+    assert "dataset_ready_wait_s=10.0" in err
+    assert NONCE not in err
+    assert FAKE_KEY not in err
+
+
+def test_dataset_ready_file_listing_timeout_cleans_up(tmp_path, capsys):
+    clock = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    ctrl, _, _ = make_ctrl(
+        tmp_path,
+        channel="dataset",
+        dataset_ready_timeout_s=30,
+        dataset_ready_poll_s=10.0,
+        sleep=fake_sleep,
+        monotonic=lambda: clock[0],
+    )
+    api = FakeApiWithFiles()
+    api.dataset_status_default = "ready"
+    api.dataset_files_default = (
+        "ref,status,size,lastUpdated\nbalsercamps/bridge-nonce-0/other.txt,complete,1,2026-12-07\n"
+    )
+    ctrl.api = api
+
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+
+    assert rec is None
+    assert api.pushed == []
+    assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"]
+    assert ctrl._last_error.startswith("push_failed:TimeoutError")
+    err = capsys.readouterr().err
+    assert "dataset_ready_timeout" in err
+    assert "file_missing=1" in err
+    assert NONCE not in err
+    assert FAKE_KEY not in err
+
+
+def test_dataset_file_listed_matches_basename_only():
+    listing = "ref,status\nowner/slug/bridge-claim.json,complete,1,2026\n"
+    assert kl.dataset_file_listed(listing, "bridge-claim.json") is True
+    assert kl.dataset_file_listed(listing, "bridge-claim.json.bak") is False
+    assert kl.dataset_file_listed("owner/slug/other.txt,complete", "bridge-claim.json") is False
+    assert kl.dataset_file_listed("", "bridge-claim.json") is False
+
+
+def test_dataset_nonce_delete_fallback_after_grace(tmp_path, capsys):
+    ctrl, api, _ = make_ctrl(
+        tmp_path, channel="dataset", nonce_dataset_delete_grace_s=100
+    )
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+    assert rec is not None
+    api.statuses[rec["ref"]] = "running"
+
+    ctrl._tick_lease(rec, T0 + 1)
+    assert api.dataset_deleted == [], "宽限期内不删"
+
+    ctrl._tick_lease(rec, T0 + 101)
+    assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"]
+    assert rec["nonce_dataset_deleted_at"] == int(T0 + 101)
+    assert "nonce_dataset_delete_fallback" in capsys.readouterr().err
+
+
+def test_dataset_nonce_is_not_deleted_until_claim_consumed(tmp_path):
+    ctrl, api, issuer = make_ctrl(tmp_path, channel="dataset")
     rec = ctrl._start_lease(ctrl.accounts[0], T0)
     assert rec is not None
     assert rec["nonce_dataset"] == "balsercamps/bridge-nonce-0"
@@ -974,15 +1096,23 @@ def test_dataset_nonce_is_deleted_when_kernel_becomes_active(tmp_path):
 
     ctrl._tick_lease(rec, T0 + 1)
 
+    assert api.dataset_deleted == [], "claim 未消费前不得删 dataset（挂载快照竞态）"
+    assert rec["nonce_dataset"] == "balsercamps/bridge-nonce-0"
+    assert rec["nonce_dataset_deleted_at"] == 0
+
+    issuer.consumed.add(NONCE)
+    ctrl._tick_lease(rec, T0 + 2)
+
     assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"]
     assert rec["nonce_dataset"] == ""
-    assert rec["nonce_dataset_deleted_at"] == int(T0 + 1)
+    assert rec["nonce_dataset_deleted_at"] == int(T0 + 2)
 
 
 def test_dataset_delete_failure_is_recorded_without_secret(tmp_path, capsys):
-    ctrl, api, _ = make_ctrl(tmp_path, channel="dataset")
+    ctrl, api, issuer = make_ctrl(tmp_path, channel="dataset")
     rec = ctrl._start_lease(ctrl.accounts[0], T0)
     assert rec is not None
+    issuer.consumed.add(NONCE)
     api.dataset_delete_error = RuntimeError(f"dataset unavailable {FAKE_KEY}")
     api.statuses[rec["ref"]] = "running"
 

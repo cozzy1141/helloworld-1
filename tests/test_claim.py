@@ -51,6 +51,14 @@ class NonceStoreTest(unittest.TestCase):
         self.assertTrue(self.store.consume(nonce, "kaggle"))
         self.assertFalse(self.store.consume(nonce, "kaggle"), "单次：第二次必须被拒")
 
+    def test_is_used_queries_without_consuming(self):
+        nonce = self.store.issue("kaggle", ttl=600)
+        self.assertFalse(self.store.is_used(nonce, "kaggle"), "未消费前为 False")
+        self.assertTrue(self.store.consume(nonce, "kaggle"))
+        self.assertTrue(self.store.is_used(nonce, "kaggle"), "消费后为 True")
+        self.assertFalse(self.store.is_used("never-issued-nonce", "kaggle"))
+        self.assertFalse(self.store.is_used(nonce, "colab"), "backend 不符为 False")
+
     def test_store_keeps_only_hash_not_plaintext(self):
         nonce = self.store.issue("kaggle")
         text = self.path.read_text()
@@ -459,7 +467,7 @@ class BootstrapClaimTest(unittest.TestCase):
         progress = out.getvalue()
         self.assertIn("claim dataset 未就绪，等待重试", progress)
 
-    def test_claim_dataset_retry_defaults_are_600s_15s(self):
+    def test_claim_dataset_retry_defaults_are_1800s_15s(self):
         saved = {
             k: os.environ.pop(k)
             for k in (
@@ -474,8 +482,10 @@ class BootstrapClaimTest(unittest.TestCase):
             mod = _load_bootstrap()
         finally:
             os.environ.update(saved)
-        self.assertEqual(mod.CLAIM_DATASET_RETRY_TIMEOUT_S, 600)
+        self.assertEqual(mod.CLAIM_DATASET_RETRY_TIMEOUT_S, 1800)
         self.assertEqual(mod.CLAIM_DATASET_RETRY_POLL_S, 15)
+        self.assertEqual(mod.CLAIM_DATASET_WAIT_TIMEOUT_S, 1800)
+        self.assertEqual(mod.CLAIM_DATASET_WAIT_POLL_S, 15)
         cfg = mod.wait_for_claim_dataset(lambda: {"ok": True}, timeout_s=0)
         self.assertEqual(cfg, {"ok": True})
 

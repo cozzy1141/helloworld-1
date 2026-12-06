@@ -81,6 +81,12 @@ DEFAULT_SUCCESSOR_TARGET_S = 300
 DEFAULT_POLL_S = 60.0
 DEFAULT_DATASET_READY_TIMEOUT_S = 300
 DEFAULT_DATASET_READY_POLL_S = 10.0
+#: nonce dataset 里 claim 文件的固定名字（kernel 侧 glob 为 /kaggle/input/*/bridge-claim.json）。
+DATASET_CLAIM_FILE = "bridge-claim.json"
+#: 首次 RUNNING 后延迟删除 nonce dataset 的兜底宽限（秒）：正常路径在 claim 被消费后
+#: 立即删除；控制器重启丢失内存 nonce 或 claim 始终未消费时，至少保留 2700s（> bootstrap
+#: 1800s 等待上限 + 余量），避免在挂载/领取完成前把 dataset 删掉（2026-12-07 竞态修复）。
+DEFAULT_NONCE_DATASET_DELETE_GRACE_S = 2700
 DEFAULT_MAX_STARTS_PER_DAY = 10
 #: Kaggle kernel 单个 batch 会话硬上限（秒）。
 KAGGLE_MAX_TIMEOUT_S = 12 * 3600
@@ -183,6 +189,20 @@ def parse_dataset_status(text: Any) -> str:
     return "unknown"
 
 
+def dataset_file_listed(text: Any, filename: str) -> bool:
+    """判断 `kaggle datasets files` 输出里是否出现指定文件名（只匹配完整文件名）。
+
+    Kaggle CLI 的清单行形如 ``owner/slug/bridge-claim.json,...``；按 basename 边界
+    匹配，避免把 ``bridge-claim.json.bak`` 之类误判为就绪。不回显清单内容。
+    """
+    name = str(filename or "").strip().lower()
+    if not name:
+        return False
+    low = str(text or "").lower()
+    pattern = r"(?<![a-z0-9._-])" + re.escape(name) + r"(?![a-z0-9._-])"
+    return re.search(pattern, low) is not None
+
+
 # —— 配置 ——
 
 
@@ -215,6 +235,8 @@ class KaggleLeaseConfig:
     poll_s: float = DEFAULT_POLL_S
     dataset_ready_timeout_s: int = DEFAULT_DATASET_READY_TIMEOUT_S
     dataset_ready_poll_s: float = DEFAULT_DATASET_READY_POLL_S
+    dataset_claim_file: str = DATASET_CLAIM_FILE
+    nonce_dataset_delete_grace_s: int = DEFAULT_NONCE_DATASET_DELETE_GRACE_S
     max_starts_per_day: int = DEFAULT_MAX_STARTS_PER_DAY
     claim_url: str = DEFAULT_CLAIM_URL
     claim_backend: str = DEFAULT_CLAIM_BACKEND
@@ -613,6 +635,10 @@ class LocalClaimIssuer:
     def issue(self, backend: str = DEFAULT_CLAIM_BACKEND, ttl: int = DEFAULT_CLAIM_TTL_S) -> str:
         return self.store.issue(backend, ttl)
 
+    def is_consumed(self, nonce: str, backend: str = DEFAULT_CLAIM_BACKEND) -> bool:
+        """只查询 nonce 是否已被消费（不消耗、不改状态），供控制器延迟删 dataset。"""
+        return self.store.is_used(nonce, backend)
+
 
 # —— kernel 目录构建 ——
 
@@ -809,6 +835,10 @@ class CliKaggleApi:
             self._run(["datasets", "status", ref], env, timeout=120)
         )
 
+    def datasets_files(self, ref: str, env: dict[str, str]) -> str:
+        """列出 dataset 文件清单（用于确认 claim 文件已可挂载，不只看 status）。"""
+        return self._run(["datasets", "files", ref], env, timeout=120)
+
 
 # —— 控制器 ——
 
@@ -845,6 +875,9 @@ class KaggleLeaseController:
         self._sleep = sleep if sleep is not None else time.sleep
         self._monotonic = monotonic if monotonic is not None else time.monotonic
         self._last_error = ""
+        # 内存中的 nonce 明文（按租约 id）：只在 push 成功后短暂持有，用于判断 claim
+        # 是否已被消费；绝不写入租约文件/日志/快照，删除 dataset 后立即丢弃。
+        self._pending_claims: dict[str, str] = {}
 
     def _sentinel_marker(self) -> dict[str, Any]:
         return sentinel.load_marker()
@@ -880,8 +913,10 @@ class KaggleLeaseController:
         return _push_env(account, nonce_env, self.cfg)
 
     def _delete_nonce_dataset(self, rec: dict[str, Any], now: float) -> bool:
+        rec_id = str(rec.get("id") or "")
         ref = str(rec.get("nonce_dataset") or "")
         if not ref:
+            self._pending_claims.pop(rec_id, None)
             return True
         account = self._account(rec.get("account") or "") or KaggleAccount(
             slug=rec.get("account") or ""
@@ -906,6 +941,7 @@ class KaggleLeaseController:
             return False
         rec["nonce_dataset_deleted_at"] = int(now)
         rec["nonce_dataset"] = ""
+        self._pending_claims.pop(str(rec.get("id") or ""), None)
         return True
 
     def _account(self, slug: str) -> KaggleAccount | None:
@@ -924,17 +960,26 @@ class KaggleLeaseController:
     # —— nonce dataset ready 等待 ——
 
     def _wait_for_nonce_dataset_ready(self, ref: str, env: dict[str, str]) -> float:
-        """轮询 dataset 状态直到 ready（有界）；只返回耗时，绝不记录秘密。
+        """轮询 dataset 状态与文件清单直到 ready 且 claim 文件可见（有界）；只返回耗时。
 
-        超时或终态失败抛错，由 ``_start_lease`` 的既有 push_failed 清理路径
-        删除 nonce dataset。旧 fake API 无此方法时跳过等待（保持兼容）。
+        Kaggle ``datasets status ready`` 只表示 dataset 处理完成，不等于 kernel
+        ``/kaggle/input`` 已挂载（2026-12-07 实证：ready 2s 后 kernel 600s 仍无文件）。
+        因此 ready 之后还要求 ``datasets files`` 清单出现 ``bridge-claim.json``；
+        文件清单 API 缺失时退回仅状态判定（兼容旧注入面）。超时或终态失败抛错，
+        由 ``_start_lease`` 的既有 push_failed 清理路径删除 nonce dataset。
         """
         status_fn = getattr(self.api, "datasets_status", None)
         if status_fn is None:
             status_fn = getattr(self.api, "dataset_status", None)
+        files_fn = getattr(self.api, "datasets_files", None)
+        if files_fn is None:
+            files_fn = getattr(self.api, "dataset_files", None)
+        claim_file = str(getattr(self.cfg, "dataset_claim_file", DATASET_CLAIM_FILE) or DATASET_CLAIM_FILE)
         if status_fn is None:
             _log(f"dataset_ready_skip ref={ref} reason=no_datasets_status_api dataset_ready_wait_s=0")
             return 0.0
+        if files_fn is None:
+            _log(f"dataset_files_skip ref={ref} reason=no_datasets_files_api file={claim_file}")
         timeout_s = max(
             0.0, _as_float(getattr(self.cfg, "dataset_ready_timeout_s", DEFAULT_DATASET_READY_TIMEOUT_S))
         )
@@ -945,6 +990,7 @@ class KaggleLeaseController:
         polls = 0
         while True:
             polls += 1
+            file_missing = 0
             try:
                 status = parse_dataset_status(status_fn(ref, env))
             except Exception as exc:  # noqa: BLE001 — 瞬时轮询失败按未就绪继续等到截止
@@ -955,24 +1001,49 @@ class KaggleLeaseController:
                 )
             elapsed = max(0.0, self._monotonic() - start)
             if status == "ready":
-                _log(f"dataset_ready ref={ref} dataset_ready_wait_s={elapsed:.1f} polls={polls}")
-                return elapsed
-            if status in ("failed", "deleted"):
+                file_visible = files_fn is None
+                if files_fn is not None:
+                    try:
+                        file_visible = dataset_file_listed(files_fn(ref, env), claim_file)
+                    except Exception as exc:  # noqa: BLE001 — 清单瞬时失败按未就绪继续等
+                        file_visible = False
+                        _log(
+                            f"dataset_files_wait ref={ref} err={type(exc).__name__} polls={polls}"
+                        )
+                if file_visible:
+                    _log(
+                        f"dataset_ready ref={ref} dataset_ready_wait_s={elapsed:.1f} "
+                        f"polls={polls} file={claim_file}"
+                    )
+                    return elapsed
+                file_missing = 1
+                _log(
+                    f"dataset_ready_wait ref={ref} status=ready file_missing=1 "
+                    f"dataset_ready_wait_s={elapsed:.1f} polls={polls}"
+                )
+                if elapsed >= timeout_s:
+                    _log(
+                        f"dataset_ready_timeout ref={ref} status=ready file_missing=1 "
+                        f"dataset_ready_wait_s={elapsed:.1f} timeout_s={timeout_s:.1f} polls={polls}"
+                    )
+                    raise TimeoutError("dataset_ready_timeout")
+            elif status in ("failed", "deleted"):
                 _log(
                     f"dataset_ready_failed ref={ref} status={status} "
                     f"dataset_ready_wait_s={elapsed:.1f} polls={polls}"
                 )
                 raise RuntimeError(f"dataset_status_{status}")
-            if elapsed >= timeout_s:
+            elif elapsed >= timeout_s:
                 _log(
-                    f"dataset_ready_timeout ref={ref} status={status} "
+                    f"dataset_ready_timeout ref={ref} status={status} file_missing={file_missing} "
                     f"dataset_ready_wait_s={elapsed:.1f} timeout_s={timeout_s:.1f} polls={polls}"
                 )
                 raise TimeoutError("dataset_ready_timeout")
-            _log(
-                f"dataset_ready_wait ref={ref} status={status} "
-                f"dataset_ready_wait_s={elapsed:.1f} polls={polls}"
-            )
+            else:
+                _log(
+                    f"dataset_ready_wait ref={ref} status={status} "
+                    f"dataset_ready_wait_s={elapsed:.1f} polls={polls}"
+                )
             self._sleep(min(poll_s, timeout_s - elapsed) if poll_s > 0 else 0.0)
 
     # —— 启动一个租约 ——
@@ -1015,6 +1086,9 @@ class KaggleLeaseController:
                 spec = self.builder.build(account, slug, self.cfg, self.channel)
                 env = self._env(account, nonce)
             self.api.push(spec, env)
+            if nonce:
+                # 只在内存里留到 claim 被消费/删除 dataset；不写任何文件或日志。
+                self._pending_claims[spec.ref] = nonce
             if self.builder.root is None:
                 shutil.rmtree(spec.workdir, ignore_errors=True)
         except Exception as exc:  # noqa: BLE001 — push 失败不拖垮整个 tick
@@ -1166,6 +1240,53 @@ class KaggleLeaseController:
             ts=now,
         )
 
+    # —— nonce dataset 延迟删除 ——
+
+    def _claim_consumed(self, nonce: str) -> bool:
+        """查询 claim nonce 是否已被 kernel 消费；无查询能力时返回 False。"""
+        checker = getattr(self.claimer, "is_consumed", None)
+        if checker is None or not nonce:
+            return False
+        try:
+            return bool(checker(nonce, self.cfg.claim_backend))
+        except Exception as exc:  # noqa: BLE001 — 查询失败按未消费处理，不删 dataset
+            _log(f"claim_consumed_check_failed err={type(exc).__name__}")
+            return False
+
+    def _maybe_delete_nonce_dataset(self, rec: dict[str, Any], now: float) -> None:
+        """claim 被消费后删除 nonce dataset；未消费时保留，避免挂载快照缺文件。
+
+        正常路径：bootstrap 读到 ``bridge-claim.json`` 并领取 relay 配置后 nonce 置
+        used，下一次 tick 即删 dataset。兜底：控制器重启丢失内存 nonce，或 claim
+        始终未被消费时，在 ``nonce_dataset_delete_grace_s`` 后删除，避免 dataset
+        泄漏；未消费且 kernel 卡住的路径会先由 register_timeout 退休并删 dataset。
+        """
+        ref = str(rec.get("nonce_dataset") or "")
+        if not ref:
+            return
+        rec_id = str(rec.get("id") or "")
+        nonce = self._pending_claims.get(rec_id, "")
+        if nonce and self._claim_consumed(nonce):
+            self._delete_nonce_dataset(rec, now)
+            return
+        grace = max(
+            0.0,
+            _as_float(
+                getattr(
+                    self.cfg,
+                    "nonce_dataset_delete_grace_s",
+                    DEFAULT_NONCE_DATASET_DELETE_GRACE_S,
+                )
+            ),
+        )
+        started_at = _as_float(rec.get("started_at"))
+        if grace > 0 and started_at > 0 and now - started_at >= grace:
+            _log(
+                f"nonce_dataset_delete_fallback id={rec_id} "
+                f"grace_s={grace:.0f} started_at={int(started_at)}"
+            )
+            self._delete_nonce_dataset(rec, now)
+
     # —— 单租约推进 ——
 
     def _tick_lease(self, rec: dict[str, Any], now: float) -> None:
@@ -1235,13 +1356,14 @@ class KaggleLeaseController:
             rec["started"] = now
             rec["expires_at"] = int(now + self.cfg.session_max_s)
             rec["drain_at"] = int(now + self.cfg.drain_at_s)
-            self._delete_nonce_dataset(rec, now)
+            self._maybe_delete_nonce_dataset(rec, now)
             _log(f"active id={rec['id']}")
             survival_log.record(
                 "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_ACTIVE,
                 {"queue_latency_s": rec["queue_latency_s"]}, ts=now,
             )
         elif rec.get("status") == LEASE_ACTIVE and status == "running":
+            self._maybe_delete_nonce_dataset(rec, now)
             survival_log.record(
                 "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_ALIVE, {}, ts=now
             )
