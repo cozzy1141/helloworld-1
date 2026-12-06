@@ -291,13 +291,23 @@ test("K9: corrupt index / fully tampered envelopes still refuse unlock", async (
 
   // Every envelope tampered: the any-canary unlock (vault-session R1) must
   // still refuse because no entry decrypts under the passphrase.
+  // Tamper by flipping the last hex char (0<->1), as in S3/W4: it always
+  // changes the ciphertext. The previous `00${slice(2)}` prefix rewrite was
+  // a no-op whenever the random ciphertext already started with "00"
+  // (1/256 per envelope), leaving a readable canary that let unlock succeed
+  // and this case fail with "Missing expected rejection." (CI run
+  // 47582079906 on 94be2cf; 2/300 pairs reproduced locally).
   const { storage } = await seededVault();
   for (const name of [VAULT_VERIFIER_KEY, PROVIDER_CREDENTIAL_KEY]) {
     const entryKey = entryStorageKey(name);
     const raw = storage.data.get(entryKey);
     assert.ok(typeof raw === "string" && raw.length > 0);
     const envelope = JSON.parse(raw as string) as { ciphertext: string };
-    envelope.ciphertext = `00${envelope.ciphertext.slice(2)}`;
+    const tampered =
+      envelope.ciphertext.slice(0, -1) +
+      (envelope.ciphertext.slice(-1) === "0" ? "1" : "0");
+    assert.notEqual(tampered, envelope.ciphertext);
+    envelope.ciphertext = tampered;
     storage.data.set(entryKey, JSON.stringify(envelope));
   }
   const s2 = createVaultSession({ resolver: vaultResolver(storage) });
