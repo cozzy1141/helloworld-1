@@ -1,0 +1,48 @@
+{
+  "checkedAt": "2026-12-05T20:03:15Z",
+  "explicitRemote": "https://github.com/stickland1101/one-agent.git",
+  "baseMain": "17d62c0b5038733ca23ccd5762e3887ba01f2042",
+  "online": {
+    "url": "https://agent.stickland.top/",
+    "entry": "wave3-app-BuZOe9fO.js",
+    "sha256": "90521beda2b92a912d10626ddb965e8b38c3e792fa0f54e8fd3a3da1e4f3b10d",
+    "bytes": 1049882,
+    "httpStatus": 200,
+    "etag": "\"3f8df5ce10e28d7c50c22c1c3f83409b\"",
+    "cfCacheStatus": "HIT"
+  },
+  "mainBuild": {
+    "base": "17d62c0b5038733ca23ccd5762e3887ba01f2042",
+    "entry": "wave3-app-BuZOe9fO.js",
+    "sha256": "90521beda2b92a912d10626ddb965e8b38c3e792fa0f54e8fd3a3da1e4f3b10d",
+    "bytes": 1049882,
+    "verdictVsOnline": "MATCH byte-identical (cmp rc=0)"
+  },
+  "branchBuild": {
+    "head": "a0f37ef42c25b8b967d510b1dfb13d1d327c6d05",
+    "entry": "wave3-app-Dy9WXb_D.js",
+    "sha256": "e41d3c720b0ad47004b96aa6afa127b1d12fde477b1d2ab913b01ec882aff2d5",
+    "bytes": 1052842,
+    "deployed": false,
+    "verdictVsOnline": "DIFF (branch-only; merge+deploy required before it can be online)"
+  },
+  "onlineContainsResidualWiring": {
+    "__piSubUsageSinkAttached": 0,
+    "legacy-sub-": 0,
+    "__piSubRuntime": 0,
+    "rec.usage": 0
+  },
+  "branchBuildContainsResidualWiring": {
+    "__piSubUsageSinkAttached": 1,
+    "legacy-sub-": 2,
+    "__piSubRuntime": 1
+  },
+  "legacyPatchedProduct": {
+    "path": "public/assets/index-9ef2b59f40.js",
+    "sha256": "9ef2b59f403b44ff5f805fcf6c1bcc06b4760539889eacd3b0f684250e5e7cfb",
+    "bytes": 954912,
+    "regeneratedFromFixture": "tests/fixtures/legacy-index/index-6b43af336f.js",
+    "regenerationVerdict": "MATCH byte-identical"
+  },
+  "historyNote": "At 19:37Z this run's first probe still saw online=wave3-app-CMlvGNwm.js (sha256 5d5ae579..., the 274d9e0 build). By 20:03Z online had switched to wave3-app-BuZOe9fO.js, byte-identical to the main 17d62c0 build; the deployment lag observed in the 3475 PARTIAL is therefore cleared for the current main baseline."
+}

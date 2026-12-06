@@ -1,0 +1,25 @@
+{
+  "checkedAt": "2026-12-06",
+  "onlineUrl": "https://agent.stickland.top/",
+  "onlineEntry": "wave3-app-CMlvGNwm.js",
+  "onlineBundleSha256": "5d5ae579ea8e09e6ae38dd26e4c957a113979981f35487f152a9282cc4039961",
+  "onlineBundleBytes": 1029246,
+  "localMain274BuildEntry": "wave3-app-CMlvGNwm.js",
+  "localMain274BuildSha256": "5d5ae579ea8e09e6ae38dd26e4c957a113979981f35487f152a9282cc4039961",
+  "localMain274BuildBytes": 1029246,
+  "verdictVsMain274": "MATCH byte-identical (D1 re-scoped to current main 274d9e0)",
+  "onlineContainsResidualWiring": {
+    "__piSubUsageSinkAttached": 0,
+    "legacy-sub-": 0,
+    "rec.usage": 0
+  },
+  "residualLocalBuildEntry": "wave3-app-DecCT5zk.js",
+  "residualLocalBuildSha256Prefix": "6990e20a40ad48139d2437d72bc7feb06a",
+  "residualLocalBuildContains": {
+    "__piSubUsageSinkAttached": 1,
+    "legacy-sub-": 2,
+    "__piSubRuntime": 1
+  },
+  "legacyPatchedProduct": "public/assets/index-9ef2b59f40.js",
+  "legacyPatchedSha256": "9ef2b59f403b44ff5f805fcf6c1bcc06b4760539889eacd3b0f684250e5e7cfb"
+}

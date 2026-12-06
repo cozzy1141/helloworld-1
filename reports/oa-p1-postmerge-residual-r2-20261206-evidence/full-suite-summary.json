@@ -1,0 +1,39 @@
+{
+  "runner": "tests/run_oa_wave3_full_suite.sh",
+  "runnerSha256": "1f4aa2dacac81b131e3a75880707b029272fcf5d13b8d46d6b6a45adb32a9846",
+  "node": "v22.23.4",
+  "base": "17d62c0b5038733ca23ccd5762e3887ba01f2042",
+  "branchHead": "a0f37ef42c25b8b967d510b1dfb13d1d327c6d05",
+  "main": {
+    "tests": 625,
+    "pass": 624,
+    "fail": 0,
+    "skipped": 1,
+    "tcRc": 0,
+    "stdoutSha256": "a5e6dd61eae0ba9b7c76c7498a16c10780c3361de95783883a89cd1138046dde"
+  },
+  "branch": {
+    "tests": 630,
+    "pass": 629,
+    "fail": 0,
+    "skipped": 1,
+    "tcRc": 0,
+    "stdoutSha256": "4947ebae31eece5735a3fbd53a1e83811b40b77be7f203239ed1201d0ab6467f"
+  },
+  "onlyBase": [],
+  "onlyBranch": [
+    "legacy direct result with rec.usage is recorded under a synthesised id",
+    "legacy direct result without usage still records nothing",
+    "subagentRunFromResult reads v26 registry and legacy direct shapes",
+    "wave3 services wire the subagent sink and wrap a host runtime",
+    "wave3 services without a host runtime still expose the sink"
+  ],
+  "failSetMain": [],
+  "failSetBranch": [],
+  "failSymmetricDiff": [],
+  "skipSetMain": ["A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]"],
+  "skipSetBranch": ["A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]"],
+  "skipSymmetricDiff": [],
+  "deltaTests": 5,
+  "deltaExplanation": "onlyBranch is exactly the 5 new subagent-usage cases added by this branch; no base test disappeared and no failure appeared."
+}

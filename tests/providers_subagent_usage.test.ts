@@ -12,8 +12,10 @@ import {
   attachSubagentUsageRecorder,
   createSubagentUsageSink,
   extractSubagentUsage,
+  subagentRunFromResult,
   sumPiUsageMessages,
 } from "../src/providers/subagentUsage.ts";
+import { createWave3Services } from "../src/app/wave3-app.tsx";
 
 // ── child message fixtures (Pi kernel shape: assistant messages carry `usage`) ──
 
@@ -261,4 +263,98 @@ test("unknown attribution falls back without inventing a provider", () => {
   const meter = ledger.subagents()[0];
   assert.equal(meter.provider, "subagent");
   assert.equal(meter.model, "unknown");
+});
+
+// ── P1 postmerge residual D2: legacy __piSubRun direct-result shape ─────────
+// The legacy runtime returns the tool result directly
+// ({content, details:{subagent:rec}}) and `rec` carries no id. With the
+// rec.usage collection patch the result carries usage; the recorder must
+// land it under a synthesised ledger key instead of dropping the spend.
+
+test("legacy direct result with rec.usage is recorded under a synthesised id", async () => {
+  const ledger = new UsageLedger();
+  const sink = createSubagentUsageSink({ ledger, provider: "p", model: "m" });
+  const runtime = {
+    run: async () => ({
+      content: [{ type: "text", text: "<subagent_result>" }],
+      details: {
+        subagent: {
+          turns: 3,
+          toolCalls: 5,
+          usage: { input: 2500, output: 300, cacheRead: 200, cacheWrite: 50, cost: 0.005 },
+        },
+      },
+    }),
+  };
+  const attached = attachSubagentUsageRecorder(runtime, sink);
+  await attached.run();
+  await attached.run();
+  assert.equal(ledger.subagents().length, 2);
+  assert.equal(ledger.subagents()[0].usageId, "subagent:legacy-sub-1:1");
+  assert.equal(ledger.subagents()[1].usageId, "subagent:legacy-sub-2:1");
+  assert.equal(ledger.subagentTotal().input, 5000);
+  assert.equal(ledger.subagentTotal().output, 600);
+});
+
+test("legacy direct result without usage still records nothing", async () => {
+  const ledger = new UsageLedger();
+  const sink = createSubagentUsageSink({ ledger, provider: "p", model: "m" });
+  const attached = attachSubagentUsageRecorder(
+    {
+      run: async () => ({
+        content: [{ type: "text", text: "done" }],
+        details: { subagent: { turns: 1, toolCalls: 0 } },
+      }),
+    },
+    sink,
+  );
+  await attached.run();
+  assert.equal(ledger.subagents().length, 0);
+  assert.equal(ledger.total().cost, 0);
+});
+
+test("subagentRunFromResult reads v26 registry and legacy direct shapes", () => {
+  const registryRun = subagentRunFromResult(
+    { ok: true, id: "sub-4", status: "done", result: { details: { subagent: { usage: { input: 9 } } } } },
+    "legacy-sub-1",
+  );
+  assert.equal(registryRun?.id, "sub-4");
+  assert.equal(registryRun?.usage?.input, 9);
+
+  const legacyRun = subagentRunFromResult(
+    { content: [], details: { subagent: { messages: childMessages } } },
+    "legacy-sub-7",
+  );
+  assert.equal(legacyRun?.id, "legacy-sub-7");
+  assert.equal(legacyRun?.messages?.length, 3);
+
+  assert.equal(subagentRunFromResult({ content: [] }, "legacy-sub-1"), undefined);
+  assert.equal(subagentRunFromResult(null, "legacy-sub-1"), undefined);
+});
+
+test("wave3 services wire the subagent sink and wrap a host runtime", async () => {
+  const hostRuntime = {
+    run: async () => ({
+      ok: true,
+      id: "sub-host",
+      result: { details: { subagent: { usage: { input: 33, output: 4, cost: 0.001 } } } },
+    }),
+  };
+  const services = await createWave3Services({ subagentRuntime: hostRuntime });
+  assert.equal(services.subagentRuntimeAttached, true);
+  assert.equal(typeof services.recordSubagentUsage, "function");
+  await hostRuntime.run();
+  const meters = services.usage.subagents();
+  assert.equal(meters.length, 1);
+  assert.equal(meters[0].usageId, "subagent:sub-host:1");
+  assert.equal(meters[0].usage.input, 33);
+});
+
+test("wave3 services without a host runtime still expose the sink", async () => {
+  const services = await createWave3Services();
+  assert.equal(services.subagentRuntimeAttached, false);
+  assert.ok(services.recordSubagentUsage);
+  const recorded = services.recordSubagentUsage?.({ id: "sub-direct", usage: { input: 5, output: 1 } });
+  assert.equal(recorded?.usageId, "subagent:sub-direct:1");
+  assert.equal(services.usage.subagentTotal().input, 5);
 });

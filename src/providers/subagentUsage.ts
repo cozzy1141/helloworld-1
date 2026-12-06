@@ -190,17 +190,29 @@ const ATTACHED = "__piSubUsageSinkAttached";
  * usage carriers we accept are `details.subagent.{usage,messages}`,
  * `result.usage` and a raw `messages` list. A result without a run id is not
  * recorded: a ledger key must point at a real run.
+ *
+ * Residual fix (P1 postmerge D2): the legacy `__piSubRun` returns the tool
+ * result directly — `{ content, details: { subagent: rec } }` — where `rec`
+ * carries no id at all. When (and only when) such a result carries an actual
+ * usage sample, the recorder synthesises a namespaced fallback id
+ * (`legacy-sub-<seq>`, one counter per attach) so the spend lands under a
+ * real key instead of vanishing; a usage-less result still records nothing.
  */
-function usageFromRunResult(value: unknown): SubagentUsageRun | undefined {
+function usageFromRunResult(value: unknown, fallbackId: () => string): SubagentUsageRun | undefined {
   if (!value || typeof value !== "object") return undefined;
   const result = value as Record<string, unknown>;
   const resultBody = (result.result ?? {}) as Record<string, unknown>;
-  const detail = (resultBody.details ?? {}) as Record<string, unknown>;
+  const detail = (resultBody.details ?? result.details ?? {}) as Record<string, unknown>;
   const subagent = (detail.subagent ?? {}) as Record<string, unknown>;
+
+  const usage = subagent.usage ?? result.usage ?? resultBody.usage;
+  const messages = subagent.messages ?? detail.messages ?? resultBody.messages ?? result.messages;
+  const hasUsageCarrier =
+    (usage !== null && typeof usage === "object") || (Array.isArray(messages) && messages.length > 0);
 
   const id = [result.id, result.sessionId, subagent.id].find(
     (candidate): candidate is string => typeof candidate === "string" && candidate.length > 0,
-  );
+  ) ?? (hasUsageCarrier ? fallbackId() : undefined);
   if (!id) return undefined;
 
   const run: SubagentUsageRun = { id };
@@ -208,11 +220,19 @@ function usageFromRunResult(value: unknown): SubagentUsageRun | undefined {
   const model = subagent.model ?? result.model;
   if (typeof provider === "string") run.provider = provider;
   if (typeof model === "string") run.model = model;
-  const usage = subagent.usage ?? result.usage ?? resultBody.usage;
   if (usage && typeof usage === "object") run.usage = usage as PiUsageLike;
-  const messages = subagent.messages ?? detail.messages ?? resultBody.messages ?? result.messages;
   if (Array.isArray(messages)) run.messages = messages;
   return run;
+}
+
+/**
+ * Extract a sink-ready run from one tool/runtime result (exported for call
+ * sites that see results outside `attachSubagentUsageRecorder`, e.g. the
+ * wave3 generation loop's `tool_execution_end`). `fallbackId` is used only
+ * when the result carries usage but no run id (legacy `__piSubRun` shape).
+ */
+export function subagentRunFromResult(value: unknown, fallbackId: string): SubagentUsageRun | undefined {
+  return usageFromRunResult(value, () => fallbackId);
 }
 
 /**
@@ -227,8 +247,9 @@ export function attachSubagentUsageRecorder<T extends object>(runtime: T, sink: 
   const target = runtime as Record<string, unknown>;
   if (target[ATTACHED]) return runtime;
 
+  let fallbackSeq = 0;
   const record = (value: unknown): void => {
-    const run = usageFromRunResult(value);
+    const run = usageFromRunResult(value, () => `legacy-sub-${++fallbackSeq}`);
     if (!run) return;
     try {
       sink(run);

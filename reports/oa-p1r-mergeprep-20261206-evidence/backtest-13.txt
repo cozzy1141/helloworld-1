@@ -1,0 +1,14 @@
+[PASS] baseline rec.usage absent
+[PASS] baseline anchor unique
+[PASS] patch rc=0
+[PASS] one product
+[PASS] rec.usage assignment exactly once
+[PASS] helper present once
+[PASS] node --check patched bundle
+[PASS] re-patch refused rc=2
+[PASS] rerun from baseline rc=0 deterministic
+[PASS] helper probe rc=0
+[PASS] billed sum keeps provider truth
+[PASS] estimate sum folds numeric + totalCost
+[PASS] no-usage returns undefined (never fabricated)
+RESULT ALL PASS
