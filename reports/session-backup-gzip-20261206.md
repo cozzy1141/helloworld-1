@@ -84,3 +84,39 @@ latest=/tmp/new-root-session-backup-gzip-20261206/20261206-063724
 ASSERT latest has codeg.db.gz OK
 ASSERT latest no plaintext OK
 ```
+
+## 压缩失败回退（额外断言）
+
+方法：脚本 `PATH=/usr/local/bin:...`，临时在 `/usr/local/bin/gzip` 放
+exit 1 的 stub 跑一轮，跑完删除 stub 并验证不存在、真 gzip 恢复。
+
+```text
+fallback_rc=0
+ERROR: gzip codeg.db failed; keeping plaintext codeg.db in /tmp/fallback-root-session-backup-gzip-20261206/20261206-063740
+backup ok: /tmp/fallback-root-session-backup-gzip-20261206/20261206-063740 (1.6M apparent)
+5d578fcd5606949a3323a93cbff71a195e77010b89ddd070a0ff79f51ac268f2  1642496  codeg.db
+ASSERT fallback plaintext codeg.db EXISTS OK
+ASSERT no partial .gz OK
+ASSERT log ERROR OK
+ASSERT fallback MANIFEST sha MATCH OK
+fallback integrity_check: ok
+fallback rows: 2000
+```
+
+## 体积对比
+
+- 本地合成库（重复文本，比例被夸大，仅作量级对照）：明文 1,642,496 B →
+  `codeg.db.gz` 32,782 B，省 1,609,714 B（gz 为明文的 2.00%）。
+- 真实库按任务背景：104M/份 → gzip 后约 59M/份，约省 45M/份；
+  按保留 24 份粗算约省 1.08G（任务背景数字的算术推算，非本地实测）。
+- 两轮输出差异：改动前 `backup ok ... (1.6M apparent)` + MANIFEST 记
+  `codeg.db`；改动后 `backup ok ... (52K apparent)` + MANIFEST 记
+  `codeg.db.gz`（回退时仍记 `codeg.db`）。
+
+## 结论与边界
+
+分支-only：代码 917da31 + 本报告分块提交均已推
+`fix/session-backup-gzip-db-20261206`；不合 main、不部署、未改 crontab、
+未动控制面现有快照。恢复须按脚本头注释先校验 integrity_check。
+
+SESSION-BACKUP-GZIP-DONE
