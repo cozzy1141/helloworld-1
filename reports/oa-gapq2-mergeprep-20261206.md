@@ -206,3 +206,13 @@ Gate0：~/.config/git/credentials 只报元信息（mode/size/sha256 前缀，�
 - 终判：**OA-GAPQ2-MERGEPREP-DONE**
 
 OA-GAPQ2-MERGEPREP-DONE
+
+## 终稿后续回读附记（seg-final push 后实测）
+
+- 终稿提交 `cfd6dcff` 推送后 `ls-remote` 回读：`mergeprep/oa-gapq2-20261206=cfd6dcffbcf961887d982e6f7620b7689e6bf29c`、`feat/oa-gap-q2-20261206=0215c670…` 未变、`verify/oa-gapq2-20261206=803915a…` 未变；`main=cc15983664ff16bc881718d12402bb057d8e3e81` **无漂移**——本刀对 main 零写、零 force。
+- 预测树复核（实测）：`git merge-tree --write-tree --name-only cc15983 cfd6dcff` → **rc=0**，结果树 `7d63eced43f11486415109de7304d54dd6e6d263`；结果树对 `d212b3c8…` 的 diff 恰为本预备报告与证据摘要两文件（§3.1 预测成立）。本附记提交仅改本报告一文件，其后合并预测树对 `7d63eced…` 的 diff 只能是本报告；合入刀仍须以其实测终稿 HEAD 与当时 main 重算 `merge-tree` 登记。
+- 本文对 `cc15983` 的全部结论（变基、冲突清单、双侧计数、构建入口）在回读时点原样成立。
+
+终判：**OA-GAPQ2-MERGEPREP-DONE**
+
+OA-GAPQ2-MERGEPREP-DONE
