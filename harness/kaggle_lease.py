@@ -78,6 +78,8 @@ DEFAULT_SUCCESSOR_BACKOFF_MAX_S = 600
 #: 接班目标延迟（tick 间隔 + push 预算须落在此值内）。
 DEFAULT_SUCCESSOR_TARGET_S = 300
 DEFAULT_POLL_S = 60.0
+DEFAULT_DATASET_READY_TIMEOUT_S = 300
+DEFAULT_DATASET_READY_POLL_S = 10.0
 DEFAULT_MAX_STARTS_PER_DAY = 10
 #: Kaggle kernel 单个 batch 会话硬上限（秒）。
 KAGGLE_MAX_TIMEOUT_S = 12 * 3600
@@ -157,6 +159,29 @@ def parse_kernel_status(text: str) -> str:
     return "unknown"
 
 
+def parse_dataset_status(text: Any) -> str:
+    """把 `kaggle datasets status` 输出归一为 ready/failed/deleted/processing/unknown。
+
+    Kaggle CLI 返回 DatabundleVersionStatus 的小写名（ready、failed、
+    blobs_received、reprocessing 等）；只认状态词，不回显任何凭据或原文。
+    """
+    low = str(text or "").lower()
+    match = re.search(r"\b(failed|error|deleted)\b", low)
+    if match:
+        return "failed" if match.group(1) in ("failed", "error") else "deleted"
+    if re.search(r"\bready\b", low):
+        return "ready"
+    if re.search(r"\b(complete|completed|succeeded|success)\b", low):
+        return "ready"
+    if re.search(
+        r"\b(not_yet_persisted|blobs_received|blobs_decompressed|blobs_copied_to_sds"
+        r"|individual_blobs_compressed|reprocessing|processing|pending|queued|in_progress)\b",
+        low,
+    ):
+        return "processing"
+    return "unknown"
+
+
 # —— 配置 ——
 
 
@@ -187,6 +212,8 @@ class KaggleLeaseConfig:
     successor_backoff_max_s: int = DEFAULT_SUCCESSOR_BACKOFF_MAX_S
     successor_target_s: int = DEFAULT_SUCCESSOR_TARGET_S
     poll_s: float = DEFAULT_POLL_S
+    dataset_ready_timeout_s: int = DEFAULT_DATASET_READY_TIMEOUT_S
+    dataset_ready_poll_s: float = DEFAULT_DATASET_READY_POLL_S
     max_starts_per_day: int = DEFAULT_MAX_STARTS_PER_DAY
     claim_url: str = DEFAULT_CLAIM_URL
     claim_backend: str = DEFAULT_CLAIM_BACKEND
@@ -776,6 +803,11 @@ class CliKaggleApi:
         # Kaggle CLI 2.x takes the dataset ref as a positional argument.
         self._run(["datasets", "delete", ref, "-y"], env, timeout=120)
 
+    def datasets_status(self, ref: str, env: dict[str, str]) -> str:
+        return parse_dataset_status(
+            self._run(["datasets", "status", ref], env, timeout=120)
+        )
+
 
 # —— 控制器 ——
 
@@ -796,6 +828,8 @@ class KaggleLeaseController:
         builder: KernelBuilder,
         session_count: Callable[[dict[str, Any]], int | None] | None = None,
         now: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] | None = None,
+        monotonic: Callable[[], float] | None = None,
     ):
         self.cfg = cfg
         self.accounts = accounts
@@ -807,6 +841,8 @@ class KaggleLeaseController:
         self.builder = builder
         self._session_count = session_count or (lambda rec: None)
         self._now = now
+        self._sleep = sleep if sleep is not None else time.sleep
+        self._monotonic = monotonic if monotonic is not None else time.monotonic
         self._last_error = ""
 
     def _sentinel_marker(self) -> dict[str, Any]:
@@ -884,6 +920,60 @@ class KaggleLeaseController:
                 return rec
         return None
 
+    # —— nonce dataset ready 等待 ——
+
+    def _wait_for_nonce_dataset_ready(self, ref: str, env: dict[str, str]) -> float:
+        """轮询 dataset 状态直到 ready（有界）；只返回耗时，绝不记录秘密。
+
+        超时或终态失败抛错，由 ``_start_lease`` 的既有 push_failed 清理路径
+        删除 nonce dataset。旧 fake API 无此方法时跳过等待（保持兼容）。
+        """
+        status_fn = getattr(self.api, "datasets_status", None)
+        if status_fn is None:
+            status_fn = getattr(self.api, "dataset_status", None)
+        if status_fn is None:
+            _log(f"dataset_ready_skip ref={ref} reason=no_datasets_status_api dataset_ready_wait_s=0")
+            return 0.0
+        timeout_s = max(
+            0.0, _as_float(getattr(self.cfg, "dataset_ready_timeout_s", DEFAULT_DATASET_READY_TIMEOUT_S))
+        )
+        poll_s = max(
+            0.0, _as_float(getattr(self.cfg, "dataset_ready_poll_s", DEFAULT_DATASET_READY_POLL_S))
+        )
+        start = self._monotonic()
+        polls = 0
+        while True:
+            polls += 1
+            try:
+                status = parse_dataset_status(status_fn(ref, env))
+            except Exception as exc:  # noqa: BLE001 — 瞬时轮询失败按未就绪继续等到截止
+                status = "unknown"
+                _log(
+                    f"dataset_ready_wait ref={ref} status=unknown "
+                    f"err={type(exc).__name__} polls={polls}"
+                )
+            elapsed = max(0.0, self._monotonic() - start)
+            if status == "ready":
+                _log(f"dataset_ready ref={ref} dataset_ready_wait_s={elapsed:.1f} polls={polls}")
+                return elapsed
+            if status in ("failed", "deleted"):
+                _log(
+                    f"dataset_ready_failed ref={ref} status={status} "
+                    f"dataset_ready_wait_s={elapsed:.1f} polls={polls}"
+                )
+                raise RuntimeError(f"dataset_status_{status}")
+            if elapsed >= timeout_s:
+                _log(
+                    f"dataset_ready_timeout ref={ref} status={status} "
+                    f"dataset_ready_wait_s={elapsed:.1f} timeout_s={timeout_s:.1f} polls={polls}"
+                )
+                raise TimeoutError("dataset_ready_timeout")
+            _log(
+                f"dataset_ready_wait ref={ref} status={status} "
+                f"dataset_ready_wait_s={elapsed:.1f} polls={polls}"
+            )
+            self._sleep(min(poll_s, timeout_s - elapsed) if poll_s > 0 else 0.0)
+
     # —— 启动一个租约 ——
 
     def _start_lease(
@@ -897,6 +987,7 @@ class KaggleLeaseController:
         nonce = ""
         nonce_dataset: NonceDataset | None = None
         dataset_root: Path | None = None
+        dataset_ready_wait_s = 0.0
         try:
             if not account.token_file:
                 raise ValueError(f"账号 {account.slug} 未配置 token_file")
@@ -915,6 +1006,7 @@ class KaggleLeaseController:
                 )
                 env = self._env(account)
                 self.api.datasets_upsert(nonce_dataset, env)
+                dataset_ready_wait_s = self._wait_for_nonce_dataset_ready(nonce_dataset.ref, env)
                 spec = self.builder.build(
                     account, slug, self.cfg, self.channel, [nonce_dataset.ref]
                 )
@@ -974,6 +1066,7 @@ class KaggleLeaseController:
             "predecessor": (predecessor or {}).get("id") or "",
             "nonce_dataset": nonce_dataset.ref if nonce_dataset is not None else "",
             "nonce_dataset_deleted_at": 0,
+            "dataset_ready_wait_s": int(round(dataset_ready_wait_s)),
             "provider": "kaggle",
             "generation": _as_int((predecessor or {}).get("generation"), 0) + 1,
         }
