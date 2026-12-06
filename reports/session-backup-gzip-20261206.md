@@ -52,3 +52,35 @@ ASSERT codeg.db.gz EXISTS OK
 ASSERT no plaintext codeg.db OK
 ASSERT no tmp remains OK
 ```
+
+## 完整性与 MANIFEST 一致性（第一轮快照）
+
+```text
+actual_sha=799ad47b67e103d2a02a0cb9ab0802a9a7c94de4e397a18fbabffa41ce50febd actual_bytes=32782
+manifest_sha=799ad47b67e103d2a02a0cb9ab0802a9a7c94de4e397a18fbabffa41ce50febd manifest_bytes=32782
+ASSERT MANIFEST sha+bytes MATCH OK
+5d578fcd5606949a3323a93cbff71a195e77010b89ddd070a0ff79f51ac268f2  /tmp/restored-codeg.db
+integrity_check: ok
+rows: 2000
+marker: gzip-ok-20261206
+sample: conversation-1999
+```
+说明：`gunzip -c codeg.db.gz > /tmp/restored-codeg.db` 后用 python sqlite3
+读回；解压文件 sha 与基线明文 `codeg.db` 的 sha 相同，数据一致。
+
+## KEEP=2 回收与 latest（再跑两轮，共三轮）
+
+KEEP=2 需第三轮才超过保留份数，故连跑第 2、3 轮（间隔 >1s 换时间戳）：
+
+```text
+rc2=0
+backup ok: /tmp/new-root-session-backup-gzip-20261206/20261206-063719 (52K apparent)
+after run2: 20261206-063658 20261206-063719 latest -> .../20261206-063719
+rc3=0
+backup ok: /tmp/new-root-session-backup-gzip-20261206/20261206-063724 (52K apparent)
+after run3 (KEEP=2): 20261206-063719 20261206-063724 latest
+snapshot count (dirs): 2
+latest=/tmp/new-root-session-backup-gzip-20261206/20261206-063724
+ASSERT latest has codeg.db.gz OK
+ASSERT latest no plaintext OK
+```
