@@ -4,7 +4,8 @@
 # - 镜像直接钉住已验证的 bridge-executor:2.3.0-d9bd939，不 build
 #   （执行端没有仓库，build 上下文 ../.. 在执行端不存在）；
 # - network_mode: host：会话内的 MCP wrapper 要连宿主 127.0.0.1:18996
-#   （SSH -R 隧道口），bridge 网络下 127.0.0.1 不通；
+#   （由控制面 executor-link 的 forwards 转到执行端本地；隧道不再写死，见
+#   deploy/executor-link.example.yaml），bridge 网络下 127.0.0.1 不通；
 # - 补齐运行容器全部 10 个挂载：/work、/opt/bridge/bin、pi、python3、node、
 #   /lib64、python3.11、CA 证书。缺任何一个都会导致 preflight 或会话失败；
 # - read_only: false 且无 /tmp tmpfs：与运行容器 inspect 结果一致。
