@@ -50,3 +50,12 @@ vault 模式下整页 reload 后：`loadSettings()` 按内存-only 契约返回 
 - **并行面**：终稿回读 `origin/main` 仍 `cc15983`（无漂移）；`/work/one-agent` 的 GAPQ6-verify 工作区未触碰。
 
 OA-GAPQ5-FIX-DONE（Q5 rebase 至 cc15983 三方合流 + vault eviction 复现/最小修复，定向 71/71 + 全套件双侧 665/652 复跑闭合）
+
+## 续跑补完（seg-final-addendum，主机迁移后核验）
+
+- **核验时点与回读（实测）**：续跑主机名 `5608afaded70`（前段 `bfc9cc765b0e`，会话迁移，各段以远端检查点衔接）；实际后端 `PI_PROVIDER=gptload`、`PI_MODEL=stealth/tinsel-alpha`（本机 env 回读，与代码无关）。`git ls-remote https://github.com/stickland1101/one-agent.git` 回读：`fix/oa-gapq5-eviction-20261206 = d41faa87e961f47f3176daba39eaacb320d1000b`、`main = cc15983664ff16bc881718d12402bb057d8e3e81`、`feat/oa-gap-q5-20261206 = 2af23f2db9e1205065c77d1e0fe5c69d1d5e7d47`、`verify/oa-gap-q5-20261206 = 69bac4a8c800a031f2b2b392ed96d5122508fa64`。报告文件已随 `d41faa8` push（远端回读全文至上一终稿行 `OA-GAPQ5-FIX-DONE`，无截断丢失；上回合聊天面终稿标记未发出，本节补完并以末行 `OA-GAPQ5-EVICTION-DONE` 为最终标记）。`git diff origin/main..d41faa8` = 11 文件、953+/7-，与本报告登记一致。
+- **修复内容（逐项）**：① rebase 至 `cc15983` 共 2 处冲突——`turn.ts` 接口面并列 Q1 `getTools` 与 Q5 `thinkingLevel/onThinkingLevelResolved`、解析行取 Q5 `thinkingResolution.resolved`；`wave3-app.tsx` 生成调用保留 Q1 `turnTools/getTools` 动态装配 + Q5 thinking 透传/回落。② eviction 最小修复（`a099b61`，仅 `wave3-app.tsx`）：`applySettings(next,{apiKeyExplicit})` vault 写条件新增 `(options?.apiKeyExplicit || next.apiKey)`，`updateSettings` 以 `hasOwnProperty(patch,"apiKey")` 传意图；非密钥补丁携带的重载空 key 不再覆写 vault 条目，显式改/清 key 字段（含 K4 的 `put("")` 覆写）与非空新 key 行为不变，composer preset 直调由同一非空守卫覆盖。不动面：`persistSettingsKeyToVault` 契约、env 模式、生成侧 heal、`saveSettings` 投影。③ 新增 `tests/oa_gapq5_vault_eviction.test.tsx` E1–E3（修复前红 1/2、修复后绿，见 (2)(3) 节）。
+- **双侧证据与对称差**：前段主机（`bfc9cc765b0e`）同树 `d41faa8` 全套件双侧已登记于 (4) 节——候选 **665/664/0/1-skip** vs main 基线 **652/650/1/1**，计数闭合 652+10(Q5)+3(E1–E3)=665，逐名差集候选独有恰 13 例（Q5 10 + E1–E3）、main 独有 0 例；基线唯一失败 `T2`（`oa_s3_wiring` settle `'loading'!=='ready'`）为并行负载 flake，其单跑复测 7/7 全绿，真实失败双侧均 0。续跑主机对同树复核：定向三方合流 11 文件重跑 **71/71 pass、0 fail、0 skip**，`npm run typecheck:app` rc=0。本机全套件复跑一次尝试因共享主机并发另一 lane 全量跑（load average ~15–18）超时未跑完：部分输出 520 ok / 1 例 `OBS-1 retry banner ≤1.8s` 计时失败（2146ms），该例单跑 2/2 复测全绿，登记为负载 flake、**不计入双侧结论**（双侧结论以同树前段证据为准，不以本次未完成跑冒领）。
+- **未冒领面**：未部署（无生产面动作）；未合入 main（`main` 仍 `cc15983`，ls-remote 回读在案，本 lane 分支-only）；未重跑真实浏览器（属实——本 lane 证据为 jsdom 活路径 + 真 vault resolver，真浏览器四档 envelope 为 69bac4a 复验段在案证据，本 lane 未重演）；Q4 编排面未单独三方合流（不在本单范围，见终稿未冒领）。
+
+OA-GAPQ5-EVICTION-DONE
