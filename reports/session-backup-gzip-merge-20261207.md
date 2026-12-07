@@ -17,3 +17,15 @@
 - `git ls-remote <显式远端> main refs/heads/fix/session-backup-gzip-db-20261206-r2 refs/heads/prep/session-backup-gzip-mergeprep-20261207 refs/heads/merge/session-backup-gzip-20261207` rc=0。
 - 实测头：main `dc74195cdfed473781b60b1f895a13bd3025b001`（与题设一致）；候选 `7471ddd7f4712997233a8ded4c9447a1547ca905`（一致）；prep `d9bc614d623be7260104ac35214c1eae290c3aa0`（一致）；合入分支。（创建前）不存在。
 - 裁决：前提不漂移，Gate0 PASS，进入 M1。
+
+## Seg1 M1 试合入（PASS）
+
+- 自前提 main `dc74195` 切出 `merge/session-backup-gzip-20261207`；`git merge --no-ff --no-edit 7471ddd7...` → rc=0（`Merge made by the 'ort' strategy.`）。
+- 冲突清单 `git diff --name-only --diff-filter=U` 为空，逐文件处置无需介入（无冲突）；合并树与首父 diff 恰为 `harness/session_backup_cron.sh`（+20/-3）、`reports/session-backup-gzip-20261206.md`（+122）。
+- 试合入 commit：`4e52e23f415f497997703482bea3096b92bb9691`，双亲 `dc74195cdfed473781b60b1f895a13bd3025b001` 与 `7471ddd7f4712997233a8ded4c9447a1547ca905`。
+- `git push origin merge/session-backup-gzip-20261207` 后 `ls-remote` 回读：`refs/heads/merge/session-backup-gzip-20261207 = 4e52e23f415f497997703482bea3096b92bb9691`（一致）。
+- 合入树四件在位核对：`git diff r2 HEAD -- harness/session_backup_cron.sh reports/session-backup-gzip-20261206.md` 为空；逐项动态复跑见 Seg3/M2 定向抽查。
+  - gzip：`gzip -9 -c "$tmp_db" > "$out/codeg.db.gz"`，成功删 `.codeg.db.tmp`。
+  - MANIFEST：循环 `for f in codeg.db.gz codeg.db pi-colab-sessions.tar.gz` 按实际存在文件写 sha256+bytes。
+  - KEEP=8：`KEEP=${COLAB_LAB_SESSION_BACKUP_KEEP:-24}` 与 `ls -1dt … | tail -n +$((keep+1))` + latest 保护原样（语义不变）。
+  - 回退：gzip 非零退出时删半成品 `.gz`、明文 `codeg.db` 转正、stderr `ERROR: gzip codeg.db failed; keeping plaintext codeg.db …`。
