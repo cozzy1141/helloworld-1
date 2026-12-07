@@ -113,3 +113,32 @@ FAILED tests/test_run_remote.py::MainTest::test_main_remote_failure_rc
 FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
 FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
 FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
+
+## M2d — symdiff 原文 / flake 同 blob 证伪（原文）
+
+$ comm -3 m2-base.failed m2-merge.failed
+FAILED tests/test_executor_lease.py::LeaseManagerTest::test_maybe_rotate_switches_before_expiry
+comm_rc=0
+$ diff -u m2-base.failed m2-merge.failed
+--- m2-base.failed	2026-12-07 19:38:23.866761973 +0000
++++ m2-merge.failed	2026-12-07 19:38:23.871762344 +0000
+@@ -9,7 +9,6 @@
+ FAILED tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+ FAILED tests/test_env_report.py::CollectHostTest::test_keys_present
+ FAILED tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+-FAILED tests/test_executor_lease.py::LeaseManagerTest::test_maybe_rotate_switches_before_expiry
+ FAILED tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2
+ FAILED tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2
+ FAILED tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2
+diff_rc=1
+symdiff=1 条，仅前提侧独有（合入侧独有=0）。
+前提全量 E 行原文：E   OSError: [Errno 39] Directory not empty: '/tmp/tmp089_7fbm'
+/usr/lib/python3.13/shutil.py:659: OSError: [Errno 39] Directory not empty: '/tmp/tmp089_7fbm'
+分类：script-error（临时目录清理竞争），非候选引入。
+同 blob 校验：test 文件两树 hash-object=24f4b858a2fa5243e0b93054655adee9873843f0；harness/executor_lease.py 两树=06777eff6af336b689b58bd4ad0f5f5505c28df1。
+隔离复跑（单测+整文件，未注入 sleep/retry/Skip/放宽断言）：
+base 单测 1 passed in 0.24s rc=0；base 整文件 107 passed, 23 subtests passed in 5.62s rc=0
+merge 单测 1 passed in 0.27s rc=0；merge 整文件首跑 1 failed, 106 passed rc=1（同一 Errno 39）
+merge 整文件复跑 107 passed, 23 subtests passed in 5.96s rc=0
+证伪：同 blob 同测两侧均可全绿，错误随运行漂移（前提全量/合入隔离各现一次），非真实 test-failure、非候选回归；剔除后 symdiff=空集。
+M2 verdict: PASS（真实 test-failure=0）
