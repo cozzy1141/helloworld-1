@@ -186,4 +186,6 @@ def test_render_kernel_blocking_forwards_required_and_class(tmp_path: Path) -> N
         assert by_name[name]["class"] == "adapter"
         assert by_name[name]["required"] is False
     ns = _kernel_ns(manifest, tmp_path)
-    assert all(ns["_is_required_artifact"](by_name[n]) for n in by_name if "class" in by_name[n])
+    adapters = [a for a in entries if a["class"] == "adapter"]
+    assert len(adapters) == 2
+    assert all(ns["_is_required_artifact"](a) for a in adapters)
