@@ -1275,3 +1275,36 @@ def test_marker_enables_slot_two_placeholder(tmp_path, monkeypatch):
     ctrl, api, _ = make_ctrl(tmp_path, [account])
     assert ctrl._ensure_pool(T0) == 2
     assert {int(row["slot"]) for row in ctrl.store.all()} == {0, 1}
+
+
+def test_nonce_dataset_slug_is_unique_and_secret_free():
+    first = kl.nonce_dataset_slug(0, T0)
+    second = kl.nonce_dataset_slug(0, T0 + 0.001)
+    assert first != second, "同一 slot 的连续两代必须拿到不同 dataset ref"
+    assert first.startswith("bridge-nonce-0-")
+    assert NONCE not in first
+    assert NONCE not in second
+    channel = kl.KernelNonceChannel("dataset")
+    suffix = kl.nonce_dataset_slug_suffix(0, T0)
+    assert channel.dataset_slug(0, suffix) == first
+
+
+def test_successor_start_uses_isolated_nonce_dataset_ref(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, channel="dataset", max_starts=2)
+    first = ctrl._start_lease(ctrl.accounts[0], T0)
+    second = ctrl._start_lease(ctrl.accounts[0], T0 + 1)
+    assert first is not None and second is not None
+    assert first["nonce_dataset"] != second["nonce_dataset"]
+    assert [ref for ref, _payload in api.dataset_created] == [
+        first["nonce_dataset"],
+        second["nonce_dataset"],
+    ]
+    assert len(api.pushed) == 2
+    for rec, (spec, _env) in zip((first, second), api.pushed):
+        meta = json.loads((spec.workdir / "kernel-metadata.json").read_text())
+        assert meta["dataset_sources"] == [rec["nonce_dataset"]]
+
+    first_dataset = first["nonce_dataset"]
+    ctrl._retire(first, "kernel_error", T0 + 2, lost=True)
+    assert api.dataset_deleted == [first_dataset]
+    assert second["nonce_dataset"] not in api.dataset_deleted, "前代退役不得删掉后代仍在用的 dataset"

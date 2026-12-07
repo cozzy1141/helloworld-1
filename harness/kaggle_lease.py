@@ -335,7 +335,7 @@ def nonce_dataset_slug_suffix(slot: int, now: float) -> str:
     """
     value = float(now)
     stamp = time.strftime("%Y%m%dt%H%M%S", time.gmtime(value))
-    millis = int((value - int(value)) * 1000) % 1000
+    millis = int(round((value - int(value)) * 1000)) % 1000
     return f"{stamp}{millis:03d}"
 
 
