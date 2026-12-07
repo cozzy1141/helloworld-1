@@ -33,3 +33,25 @@
 - Safe overwrite: `git push --force-with-lease=refs/heads/merge/...:21f416c...` -> rc=0 (21f416c...c19f487 forced update). Lease pinned to observed SHA; no unseen remote change overwritten.
 - ls-remote readback: refs/heads/merge/acp-errorpath-falseclose-20261207 = c19f4870c6b5c1071a7a8c457e069046c4c7324a (MATCH local).
 - M1 = PASS.
+
+## M2 — dual-side full reconciliation (isolated worktrees, same machine/interpreter)
+- Worktrees: /work/bridge/m2-main @ ba61d69 (prerequisite) vs /work/bridge/m2-merge @ c19f487 (merge result); detached; both clean.
+- Interpreter: /tmp/go-toolchain/go/bin/go = go1.27.4 linux/amd64 both sides; separate GOCACHE (/tmp/.cache/go-build-m2-main / -m2-merge) to remove cross-side compile contention.
+- Long runs: setsid detached + rc/log polling; no foreground long run. No sleep/retry/Skip/relaxed assertions added; test trees untouched.
+- `go vet ./...`: main rc=0, merge rc=0.
+- `go test -count=1 ./...` (first pass): main rc=0, merge rc=1.
+- First-pass FAIL sets, raw (`grep '^--- FAIL:' | sort -u`):
+  - main: (0 lines)
+  - merge: `--- FAIL: TestPumpLeaseDeathMigratableAfterRedialFailures (20.01s)`
+- First-pass symmetric diff raw (`comm -3`):
+	--- FAIL: TestPumpLeaseDeathMigratableAfterRedialFailures (20.01s)
+- Red-item classification: test-failure, NOT script-error. migrate_pump_test.go:248 expected dial failure; got Reason:cancelled from 20s context deadline (SESSION-RETRY -> SESSION-RESUMED, then no dial-failure error).
+- Flake disproof (same blob, dual-side isolated re-run): migrate_pump_test.go blob identical both sides = 286a9599fdc7e4f92d5b8dec75ec2e867fa809cc. Same command `go test -count=1 -run '^TestPumpLeaseDeathMigratableAfterRedialFailures$' -v ./internal/sessionclient/`: main PASS 0.03s rc=0, merge PASS 0.05s rc=0; no code/test changes.
+- Full-suite dual-side isolated re-run (same blobs, same interpreter): main rc=0, merge rc=0; 48 `ok` packages each side.
+- Re-run FAIL sets raw: main (0 lines), merge (0 lines).
+- Re-run symmetric diff raw (`comm -3`): (0 lines, empty). Gate symdiff=0 SATISFIED.
+- Targeted `go test -count=1 -run TestErrorPath -v ./internal/sessionclient/` on merge side: rc=0, 3/3 PASS:
+  - --- PASS: TestErrorPathFalseCloseRetryExhaustedThenFinalEndTurn (0.00s)
+  - --- PASS: TestErrorPathFalseCloseProviderFreeblockContinues (0.00s)
+  - --- PASS: TestErrorPathTrueTerminalStillSettlesLegalError (0.00s)
+- M2 = PASS (flake disproven at suite level; no assertion/test tampering).
