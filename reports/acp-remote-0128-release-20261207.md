@@ -82,4 +82,30 @@
 - 定向 `TestErrorPath` 三例：base 3/3 PASS、cand 3/3 PASS（rc=0）：`TestErrorPathFalseCloseRetryExhaustedThenFinalEndTurn`、`TestErrorPathFalseCloseProviderFreeblockContinues`、`TestErrorPathTrueTerminalStillSettlesLegalError`。
 - 无未证伪 flake；测试仅在租约 worktree 执行，长测试 detached（`nohup setsid`，短轮询），未在控制面构建。
 
+## 4. S3 合入与打标
+
+- 推送前 `git ls-remote origin refs/heads/main` = `e9d269a0554f5d9192934a7459725ad9eea5dda4`（== 派发/开工前提，无漂移），本刀为唯一 main 写者。
+- `git merge --no-ff release/acp-remote-0.1.28-20261207`（无 force）；合入提交（当时新主头）：**`dd8335e7a34f717609e41f15217f20fc73bdd7ef`**。
+- 双亲：`e9d269a0554f5d9192934a7459725ad9eea5dda4` + `b6bb5bb9240fdea90c96048d7794b03a13d63886`；`git merge-base --is-ancestor e9d269a HEAD` → rc=0 ✅。
+- 推 main：`e9d269a..dd8335e`，`ls-remote` 回读 = `dd8335e7a34f717609e41f15217f20fc73bdd7ef` ✅。
+- tag `v0.1.28`（annotated，对象 `ca3506fc50e73ea1a3d8351bc9d5daa16a73796c`）→ 解引用 `dd8335e7…`；已推，`ls-remote refs/tags/v0.1.28` 回读一致 ✅。
+
+### docker workflow（合入头 `dd8335e…`）
+
+| run | 触发 | headSha | status/conclusion | jobs |
+| --- | --- | --- | --- | --- |
+| `47813573753` | push | `dd8335e…` | `completed/success` | control / relay / executor 均 success |
+| `47813578494` | push（tag v0.1.28） | `dd8335e…` | `completed/success` | control / relay / executor 均 success |
+
+### GHCR 登记（合入头；只登记，不部署）
+
+| 仓库 | tag | http | index digest | rev label | version label |
+| --- | --- | --- | --- | --- | --- |
+| `ghcr.io/stickland1101/bridge-control` | `0.1.28` | 200 | `sha256:e7c9fcd83ae862ae5e28846e10e0c01d6256809700144f63ecd0003fcfe07149` | `dd8335e7…` ✅ | `0.1.28` |
+| `ghcr.io/stickland1101/bridge-control` | `dd8335e` | 200 | `sha256:e7c9fcd83ae862ae5e28846e10e0c01d6256809700144f63ecd0003fcfe07149` | `dd8335e7…` ✅ | `0.1.28` |
+| `ghcr.io/stickland1101/bridge-relay` | `0.1.28` | 200 | `sha256:d12535d0d602fa8af975740073160b56dad9767a15d62cff53ae9738eee8d842` | `dd8335e7…` ✅ | `0.1.28` |
+| `ghcr.io/stickland1101/bridge-relay` | `dd8335e` | 200 | `sha256:670c0e10f4ea592643a5439492e64750be00ea8904cbc62d31dcb69705d4c033` | `dd8335e7…` ✅ | `latest` |
+
+四组 manifest 均为 OCI index（2 manifests，含 linux/amd64），`org.opencontainers.image.revision` == 合入头 `dd8335e…` ✅。合入头 spec sha 仍为 64-zeros 占位；最终推荐镜像以 S4 回填头为准。
+
 <!-- SECTIONS-BELOW -->
