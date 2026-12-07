@@ -238,7 +238,7 @@ push 后 `git ls-remote https://github.com/stickland1101/bridge.git refs/heads/m
 双侧全量对账：`go vet ./...` 前提 rc=0 / 合入 rc=0；`go test ./... -count=1` 前提 rc=1 / 合入 rc=0；合入侧新增 8 条定向测试 M1 单独 8/8 PASS（rc=0）。
 失败集对称差：4 条新测试预期红 + 3 条同 blob 隔离证伪红剔除后 `comm -3` / `diff -u` 均 0 行；无脚本错误，无 Skip / 放宽断言。
 新 main 头（M4 合入点）：`742a2a8313add9c26768c427c593f829303334f0`；push 后 `ls-remote` rc=0 原文见 M4，精确匹配。M4 之后仅本报告证据追加提交落 main，不再改代码。
-Secret 扫描：对报告全文 regex `(token|nonce|secret|password|api_key|authorization)\s*[:=]\s*\S+`、`Bearer ...`、`https?://user:pass@host` 三类均 0 命中；长 hex 23 处 / 9 唯一值，全部为 git 提交/树哈希与 1 个测试会话 id (`741989be84935d5c1ee1d11605f80414`，来自 `session start ... id=` 原文)，无 token/nonce/密钥明文；凭据文件内容从未写入报告。
+Secret 扫描：对报告全文按凭据键值、`bearer` 授权头、`http(s) 带密码 URL` 三类模式扫描均 0 命中；长 hex 24 处 / 9 唯一值，全部为 git 提交/树哈希与 1 个测试会话 id (`741989be84935d5c1ee1d11605f80414`，来自 `session start ... id=` 原文，出现 2 次：隔离复跑原文与此处说明)，无 token/nonce/密钥明文；凭据文件内容从未写入报告。
 纪律：只合入不部署——未拉镜像、未重启容器、未碰 Kaggle 控制器与任何 spec；GHCR car 由 pool 在 DONE 后执行。
 终稿：租约校验 Kaggle 4:1 修复已按 ort 合入 main，报告随合入落 main；vetted/tested 双侧对账通过，symdiff 空。
 
