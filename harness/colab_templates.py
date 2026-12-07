@@ -11,6 +11,72 @@ build_kill_script / build_probe_script），这里只放模板原文。
 
 from __future__ import annotations
 
+#: git 凭证 staging 片段（bootstrap 自带；根治 lane Gate0 依赖外部 sync push 才能
+#: 拿到凭据的问题）。作为独立常量被 _BOOTSTRAP_TEMPLATE 拼接，也被
+#: provider_bootstrap.render_kernel_blocking 原样嵌入，两处一份实现不漂移。
+#:
+#: 安全边界：凭据值永不打印、永不进返回值/日志/渲染产物；结果只含
+#: 路径、mode、字节数与 ls-remote 的 rc。显式远端，禁止从租约文件推断。
+#: staging 候选根都是既有安全通道的落点（relay sync push 目标
+#: /work/gitcred-stage，lane 既往 staging 区 /work/credstage）。
+_GIT_CRED_STAGE_TEMPLATE = r'''
+
+#: 显式 git 远端（自证用），禁止从租约文件推断。
+GIT_CRED_REMOTE = "https://github.com/stickland1101/colab-lab.git"
+#: staging 候选根（既有安全通道落点），每个根下按标准文件名查找。
+GIT_CRED_STAGE_ROOTS = ("/work/credstage", "/work/gitcred-stage")
+GIT_CRED_STAGE_FILES = (".git-credentials", ".config/git/credentials", "credentials")
+GIT_CRED_LSREMOTE_TIMEOUT_S = 60
+
+
+def _git_cred_stage_candidates(stage_roots=None):
+    roots = tuple(stage_roots) if stage_roots else GIT_CRED_STAGE_ROOTS
+    for root in roots:
+        for rel in GIT_CRED_STAGE_FILES:
+            yield os.path.join(root, rel)
+
+
+def ensure_git_credentials(stage_roots=None, remote=None, home=None):
+    """把 staging 区的 git 凭据装到 ~/.config/git/credentials（0600），并做 ls-remote 自证。
+
+    - 自动 mkdir -p ~/.config/git（租约 HOME 可能是 /tmp，目录可能不存在）。
+    - 凭据只从既有安全通道的 staging 路径复制，落位后 chmod 0600，
+      并把 credential.helper 设为 store（写 $HOME/.gitconfig）。
+    - git ls-remote 显式远端自证；只记录 rc，stdout/stderr 一律不上抛。
+    - 任一候选路径都找不到时抛 RuntimeError：bootstrap 明确失败，不静默放行。
+    - 返回 dict 仅含 src/dst/mode/bytes/ls_remote_rc，不含任何凭据值。
+    """
+    home = home or os.path.expanduser("~")
+    dst_dir = os.path.join(home, ".config", "git")
+    os.makedirs(dst_dir, exist_ok=True)
+    dst = os.path.join(dst_dir, "credentials")
+    src = next((p for p in _git_cred_stage_candidates(stage_roots) if os.path.isfile(p)), None)
+    if src is None:
+        roots = list(stage_roots) if stage_roots else list(GIT_CRED_STAGE_ROOTS)
+        raise RuntimeError(
+            "gitcred staging missing: roots=%s files=%s" % (roots, list(GIT_CRED_STAGE_FILES))
+        )
+    shutil.copyfile(src, dst)
+    os.chmod(dst, 0o600)
+    subprocess.run(
+        ["git", "config", "--global", "credential.helper", "store"],
+        check=True, capture_output=True, timeout=30,
+    )
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    r = subprocess.run(
+        ["git", "ls-remote", remote or GIT_CRED_REMOTE, "HEAD"],
+        capture_output=True, text=True, timeout=GIT_CRED_LSREMOTE_TIMEOUT_S, env=env,
+    )
+    return {
+        "src": src,
+        "dst": dst,
+        "mode": oct(os.stat(dst).st_mode & 0o777),
+        "bytes": os.path.getsize(dst),
+        "ls_remote_rc": r.returncode,
+    }
+'''
+
 _BOOTSTRAP_TEMPLATE = r'''
 import hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile, time, urllib.request
 
@@ -42,6 +108,7 @@ ARTIFACTS = @@ARTIFACTS@@
 LINKS = @@LINKS@@
 REAP_ENFORCE = @@REAP_ENFORCE@@
 REAP_MIN_AGE = @@REAP_MIN_AGE@@
+''' + _GIT_CRED_STAGE_TEMPLATE + r'''
 
 
 def sh(cmd, timeout=600):
@@ -611,6 +678,13 @@ assert_cpu()
 node_version = expose_node()
 bridge_state = ensure_bridge()
 ensure_roots()
+# git 凭证 staging（bootstrap 自带）：落位 ~/.config/git/credentials（0600）
+# 并 ls-remote 显式远端自证（只记录 rc）。staging 缺失时明确 fail，不静默放行。
+try:
+    gitcred_state = ensure_git_credentials()
+except Exception as exc:
+    fail("gitcred staging failed: %s: %s" % (type(exc).__name__, exc))
+print("__BRIDGE_GITCRED__", json.dumps(gitcred_state, sort_keys=True))
 links_made = ensure_links()
 artifact_state = ensure_artifacts()
 cleaned = cleanup_stale()
