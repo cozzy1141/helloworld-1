@@ -50,3 +50,13 @@
 - 分类（单遍根因证据核，双侧 25 行逐字一致）：script-error **21**（全部 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`）；test-failure **4**（均为基线环境 `AssertionError`：`'missing' unexpectedly found in 'missing (not installed)' : mcp_server_colab_exec`、`PosixPath('/tmp/.config/colab-lab') != PosixPath('/root/.config/colab-lab')`、`False is not true`、`True is not false`）。分类一次执行失败模块取 traceback，不用于改判状态，非 flake retry。
 - Flake 证伪：失败涉及 8 个测试模块，`git rev-parse main:tests/<mod>.py` 与候选逐项比对 **8/8 同 blob**；`git diff --name-only 660e7f2 c0694b5` 仅 3 个并行池新增路径，不含任何失败测试文件。全程无 sleep、无 retry、无 skip、无放宽断言。
 - 并行池自带套件（`python3 -m unittest discover -s tests -p 'test_parallel_pool.py' -v`）：特征尖 `6f2d195` rc=0 / Ran 10 / OK；候选 `c0694b5` rc=0 / Ran 10 / OK；main `660e7f2` rc=5 / Ran 0（新增能力，非失败）。
+
+## R4 结论（仅针对新基准 660e7f2）
+
+- 判定输入：R1 0 冲突 / 0 人工合并、三交付 blob 逐字一致；R2 新增失败 0、失败集对称差空；R3 F2/F4 与并行池零重叠、`merge-tree` rc=0。结论：**GO**（仅对 `main=660e7f2cb7222355a33dd0b222ff2dd30cd32c36` 有效）。
+- 旧预演 4144（基准 `e86ffc4`）GO 作废；本 lane 不合入、不推 main、不部署，正式合入仍需用户另行裁决与授权。
+- 分段 push 与回读：骨架 `253258e…`（首推自证）→ 重放后 `71658c2…`（仅 prep force-with-lease）→ R1/R3 段 `07de705…` → R2 段 `ea5451fa71afc196b00783d393e835ebc3d5dd0`；每段 push 后 `git ls-remote origin refs/heads/prep/colab-parallel-pool-20261207` 与本地 HEAD 一致。
+- 终局回读：本段推送后再回读 prep 尖；`refs/heads/main` 远端仍为 `660e7f2cb7222355a33dd0b222ff2dd30cd32c36`（本 lane 未写入）。
+- 凭据/秘密扫描：报告、套件日志与分类证据中凭据值/token/nonce 命中 0（唯一公共字符串为远端仓库 owner，非秘密）。
+- 标记口径：`prep tip` 为重放后 prep 代码基线尖 `c0694b5ea57f142ffc52f32f9df807b2f807ea3a`；其后的报告分段提交仅为元数据，最终 branch tip 以末次 ls-remote 回读为准。
+COLAB-POOL-MERGEPREP2-DONE | prep tip=c0694b5ea57f142ffc52f32f9df807b2f807ea3a | GO
