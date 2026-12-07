@@ -39,11 +39,8 @@
   - `diff -u premise.failures merged.failures` → 无输出，`diff_rc=0`。
   - `comm -3 premise.failures merged.failures` → 无输出，`comm3_lines=0`。故门禁 symdiff=0。
 - 原始 FAILED 集（双侧同 25 条，去尾缀；按文件分组）：
-  - `test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status`
-`test_config.py::NamedAccessorsTest::test_defaults_with_clean_env`。
+  - `test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status`  - `test_config.py::NamedAccessorsTest::test_defaults_with_clean_env`。
   - `test_colab_auth.py::GetCredentialsTest::{test_expired_creds_refresh_and_store,test_expired_without_refresh_token,test_get_account_token_no_token,test_get_account_token_refreshes,test_get_account_token_valid,test_install_patches_both_modules,test_valid_creds_no_refresh}`。
   - `test_env_report.py::CollectHostTest::{test_keys_present,test_runtime_quirks_keys}`。
-  - `test_login_finish.py::MainArgsTest::{test_empty_arg_returns_2,test_no_args_returns_2,test_url_without_code_returns_2}`
-`test_login_start.py::PkceTest::{test_charset_and_length,test_pair_consistent,test_random_each_time,test_redirect_uri}`。
-  - `test_remote_runner.py::RunCodeTest::{test_execute_failure_still_releases,test_success_releases}`
-`test_run_remote.py::MainTest::{test_main_artifact_written,test_main_remote_failure_rc,test_main_returns_remote_rc,test_no_args_returns_2,test_template_executes_locally}`。
+  - `test_login_finish.py::MainArgsTest::{test_empty_arg_returns_2,test_no_args_returns_2,test_url_without_code_returns_2}`  - `test_login_start.py::PkceTest::{test_charset_and_length,test_pair_consistent,test_random_each_time,test_redirect_uri}`。
+  - `test_remote_runner.py::RunCodeTest::{test_execute_failure_still_releases,test_success_releases}`  - `test_run_remote.py::MainTest::{test_main_artifact_written,test_main_remote_failure_rc,test_main_returns_remote_rc,test_no_args_returns_2,test_template_executes_locally}`。
