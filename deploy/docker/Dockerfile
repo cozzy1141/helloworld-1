@@ -198,6 +198,10 @@ ENTRYPOINT ["/usr/local/bin/entrypoint-a2a-server.sh"]
 #   docker build --target control -t bridge-control:local -f deploy/docker/Dockerfile .
 # 与 relay/executor 两个 target 的区别：
 # - 多了 python3（codeg-mcp-relay、claude-transcript-sync 都是 Python 脚本）、
+#   py3-yaml（transcript-sync 目标解析走 executor-link.yaml，deploy/executor_target.py
+#   在配置文件存在时 import yaml；镜像内缺 PyYAML 会 fail-closed 拒绝启动——V5 合入前置，
+#   2026-12-07 合入刀补齐。alpine:3.22 的 PyYAML 包名为 py3-yaml（6.0.2-r0，main 仓库；
+#   旧版 Alpine 的 py3-pyyaml 已更名），提供 python3 的 yaml 模块）。
 #   nodejs + npm（bridge agent create 要 npm install 驱动，如 command-code 要求 Node >=22；
 #   alpine:3.22 自带 node 22.23.5，满足要求）、
 #   rsync + openssh-client（transcript-sync 要用；executor-link 用带自愈退避的 ssh）、
@@ -214,7 +218,7 @@ LABEL org.opencontainers.image.title="bridge-control" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.description="bridge control-plane glue: relay, dash, mcp-relay, executor-link, transcript-sync"
 
-RUN apk add --no-cache ca-certificates tzdata bash python3 rsync openssh-client curl wget procps nodejs npm \
+RUN apk add --no-cache ca-certificates tzdata bash python3 py3-yaml rsync openssh-client curl wget procps nodejs npm \
     && mkdir -p /home/bridge \
     && chown 1000:1000 /home/bridge \
     && addgroup -g 1000 collin \
