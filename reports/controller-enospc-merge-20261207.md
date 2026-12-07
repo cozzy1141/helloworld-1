@@ -76,3 +76,13 @@
   FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
 - 红项分类（script-error vs test-failure）：22 项为 script-error —— ModuleNotFoundError: No module named mcp_server_colab_exec（缺可选依赖/执行端模块）与 test_admin_app optional-deps 断言；3 项为 script-error —— HOME=/tmp 与期望 /root 路径断言（test_config.py:78、test_env_report.py:123/135）。均属本机环境性、双侧同因，非候选引入的 test-failure。
 - flake 证伪（同 blob 隔离 worktree 各 3 次复跑，无 sleep/retry/Skip）：红项 test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status → premise rc=1×3、merged rc=1×3（确定性红）；绿项 DiskWatermarkTest::test_write_failure_is_alerted_retried_and_does_not_block_tick → premise rc=0×3、merged rc=0×3（确定性绿）。红/绿均非 flake。
+
+## Seg4 M2 定向抽查 + M3（合入）
+- 定向抽查（注入点 `os.replace(dst=state)` 抛 OSError(28)，假时钟/假 sleep，无真实等待）：
+  - 合入树 @ 9bff3c3：tick_error=null（tick 不崩）、tick_snapshot.status=active；sleeps_during_enospc=[0.5,1.0,2.0,4.0]（backoff_exact=true，退避推进）；memory_authoritative=true、degraded=true、pending_in_memory=true；旧文件逐字节不变、tmp_files=[]；恢复 poll_recovered=true、recovered_doc_status=active、recovered_latest=true、degraded_after_recovery=false；日志含 disk_guard_degraded errno=28 disk_full=True 与 disk_guard_recovered degraded_s=0.000 probe_attempts=1；intervals 记录完整；sleeps_total 仍 [0.5,1,2,4]（探测无额外等待）。
+  - 前提侧 @ a7833ec（对照）：tick_error=OSError errno=28 str=No space left on device（按预期抛错）；sleeps=[]、memory_authoritative=false、recovered_doc_status=starting、recovered_latest=false。
+- 定向抽查裁决：合入树满足「不崩 / 退避推进 / 恢复补写最新文档」，前提侧同注入抛错，对照成立。
+- M3 合入：push 前 ls-remote main 仍为 a7833ec（无漂移），`git merge-base --is-ancestor a7833ec 9bff3c3` → FF_OK；`git push origin 9bff3c3...:refs/heads/main` → rc=0（a7833ec..9bff3c3 快进）。
+- ls-remote 回读 main == 9bff3c3cefd05d20026a492eb750723830b45923（rc=0，与合入 commit 逐字一致）。
+- 回滚点（前提 main 全 SHA）：a7833ecd60c99b6e43f7f16821721e755b4d8156。
+- 证据分支保留：fix/controller-enospc-20261207、verify/controller-enospc-step6-20261207 未删除；merge/controller-enospc-20261207 保留。
