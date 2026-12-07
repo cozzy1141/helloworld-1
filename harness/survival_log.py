@@ -13,12 +13,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
+
+import disk_guard as dg  # noqa: E402
+
+logger = logging.getLogger("colab_lab.survival_log")
 
 # —— 事件名 ——
 EVENT_REGISTER_START = "register_start"  # 起租：push/deploy/create 落地
@@ -87,10 +92,29 @@ def _parse_line(line: str) -> dict[str, Any] | None:
 class SurvivalEventLog:
     """append-only JSONL 事件写入器（幂等 + fsync + 尾行截断容忍）。"""
 
-    def __init__(self, path: str | Path):
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        now: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ):
         self.path = Path(path).expanduser()
         self._lock = threading.Lock()
         self._seqs: dict[str, int] = {}
+        self._now = now
+        self._monotonic = monotonic
+        # ENOSPC 降级：事件先入内存 pending，只读轮询探测恢复后补写（不丢已确认 REGISTER 等事件）。
+        self._pending: list[dict[str, Any]] = []
+        self._degraded = False
+        self._degraded_from = 0.0
+        self._intervals: list[dict[str, Any]] = []
+        self._backoff = dg.ExponentialBackoff(sleep=sleep, monotonic=monotonic)
+        self._probe_backoff = dg.ExponentialBackoff(
+            sleep=sleep, monotonic=monotonic, max_retries=None
+        )
+        self._next_probe_mono = 0.0
         self._repair_tail()
 
     # —— 尾行修复与索引 ——
@@ -113,8 +137,12 @@ class SurvivalEventLog:
                 # 否则 tail 是截断行：直接丢弃（截断到 head）
             if head != data:
                 tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-                tmp.write_bytes(head)
-                os.replace(tmp, self.path)
+                try:
+                    dg.atomic_write_bytes(tmp, head)
+                    os.replace(tmp, self.path)
+                except OSError:
+                    # 磁盘满时尾行修复失败不阻断打开：读侧本来就容忍截断尾行。
+                    pass
         for line in head.decode("utf-8", "replace").splitlines():
             ev = _parse_line(line)
             if ev is None:
@@ -162,28 +190,129 @@ class SurvivalEventLog:
                 "data": data or {},
             }
             line = json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n"
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.path, "ab") as fh:
-                fh.write(line.encode("utf-8"))
-                fh.flush()
-                os.fsync(fh.fileno())
+            if self._degraded:
+                # 降级中：事件入内存 pending（seq 已分配并记索引，幂等语义不变），只读轮询探测恢复。
+                self._pending.append(rec)
+                self._seqs[lease_id] = int(seq)
+                self._probe_locked()
+                return True
+            self._backoff.reset()
+            while True:
+                try:
+                    self._append_line(line)
+                    break
+                except OSError as exc:
+                    if not dg.is_disk_full_error(exc):
+                        # 非磁盘满（如父路径被占用）：保持既有契约，抛出由 record() 吞掉返回 False。
+                        raise
+                    delay = self._backoff.next_delay()
+                    if delay is None:
+                        self._enter_degraded_locked(rec, exc)
+                        return True
+                    self._backoff.wait(delay)
             self._seqs[lease_id] = int(seq)
             return True
+
+    def _append_line(self, line: str) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "ab") as fh:
+            fh.write(line.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    # —— ENOSPC 降级与恢复 ——
+
+    def _enter_degraded_locked(self, rec: dict[str, Any], exc: OSError) -> None:
+        self._degraded = True
+        self._degraded_from = self._now()
+        self._pending.append(rec)
+        self._seqs[str(rec.get("lease_id") or "")] = int(rec.get("seq") or 0)
+        self._probe_backoff.reset()
+        self._next_probe_mono = self._monotonic()
+        logger.warning(
+            "survival_log_degraded path=%s errno=%s disk_full=%s degraded_from=%.3f "
+            "(事件暂存内存，只读轮询等恢复)",
+            self.path, exc.errno, dg.is_disk_full_error(exc), self._degraded_from,
+        )
+
+    def _probe_locked(self) -> bool:
+        """降级期间的只读轮询探测：成功则把 pending 事件全部补写落盘并记录降级区间。"""
+        mono = self._monotonic()
+        if mono < self._next_probe_mono:
+            return False
+        delay = self._probe_backoff.next_delay()
+        assert delay is not None
+        self._next_probe_mono = mono + delay
+        if not self._pending:
+            return False
+        try:
+            for rec in self._pending:
+                self._append_line(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+        except OSError as exc:
+            logger.warning(
+                "survival_log_probe_failed path=%s errno=%s pending=%d",
+                self.path, exc.errno, len(self._pending),
+            )
+            return False
+        n = len(self._pending)
+        recovered_at = self._now()
+        self._intervals.append({
+            "path": str(self.path),
+            "degraded_from": self._degraded_from,
+            "recovered_at": recovered_at,
+            "degraded_s": round(recovered_at - self._degraded_from, 3),
+            "flushed": n,
+        })
+        self._pending = []
+        self._degraded = False
+        self._probe_backoff.reset()
+        logger.warning(
+            "survival_log_recovered path=%s degraded_s=%.3f flushed=%d (pending 事件已补写)",
+            self.path, recovered_at - self._degraded_from, n,
+        )
+        return True
+
+    def poll(self) -> bool:
+        """只读轮询恢复探测（控制器每 tick 调一次）；恢复返回 True。"""
+        with self._lock:
+            if not self._degraded:
+                return False
+            return self._probe_locked()
+
+    @property
+    def degraded(self) -> bool:
+        return self._degraded
+
+    def disk_status(self) -> dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "degraded": self._degraded,
+            "degraded_from": self._degraded_from if self._degraded else 0.0,
+            "pending": len(self._pending),
+            "intervals": [dict(i) for i in self._intervals],
+        }
 
     # —— 读取 ——
 
     def events(self, lease_id: str | None = None) -> list[dict[str, Any]]:
-        """读出全部事件（跳过非法/截断行）；可按 lease_id 过滤。"""
-        if not self.path.exists():
-            return []
+        """读出全部事件（跳过非法/截断行）；可按 lease_id 过滤。
+
+        降级期间把内存 pending 事件并入结果（内存态为权威），恢复补写后与文件一致。
+        """
         out: list[dict[str, Any]] = []
-        for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
-            ev = _parse_line(line)
-            if ev is None:
-                continue
-            if lease_id is not None and ev.get("lease_id") != lease_id:
-                continue
-            out.append(ev)
+        if self.path.exists():
+            for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
+                ev = _parse_line(line)
+                if ev is None:
+                    continue
+                if lease_id is not None and ev.get("lease_id") != lease_id:
+                    continue
+                out.append(ev)
+        if self._degraded:
+            for rec in self._pending:
+                if lease_id is not None and rec.get("lease_id") != lease_id:
+                    continue
+                out.append(dict(rec))
         return out
 
     def lease_ids(self) -> list[str]:
@@ -454,11 +583,28 @@ def record(
     ts: float | None = None,
     path: str | Path | None = None,
 ) -> bool:
-    """三源钩子统一入口：写入一条生存事件。任何异常都只返回 False。"""
+    """三源钩子统一入口：写入一条生存事件。任何异常都只返回 False。
+
+    ENOSPC 降级期间事件进入内存 pending（返回 True，语义不丢），恢复后自动补写。
+    """
     try:
         return get_log(path, provider).append(provider, account, lease_id, event, data, ts=ts)
     except Exception:  # noqa: BLE001 — 生存日志永不阻断租约主流程
         return False
+
+
+def poll_recovery() -> dict[str, bool]:
+    """对所有已缓存日志做一次只读轮询恢复探测（控制器每 tick 调一次，退避限频）。"""
+    with _LOGS_LOCK:
+        logs = list(_LOGS.values())
+    return {str(log.path): log.poll() for log in logs}
+
+
+def disk_status() -> dict[str, dict[str, Any]]:
+    """全部已缓存日志的 ENOSPC 降级状态（报告/测试用）。"""
+    with _LOGS_LOCK:
+        logs = list(_LOGS.values())
+    return {str(log.path): log.disk_status() for log in logs}
 
 
 def _main(argv: list[str] | None = None) -> int:
