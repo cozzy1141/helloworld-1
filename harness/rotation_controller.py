@@ -486,6 +486,82 @@ def read_relay_backend_states(
     return states
 
 
+def read_relay_target_evidence(
+    path: str | Path | None = None,
+    *,
+    now: float,
+    max_age_s: float = RELAY_STATUS_MAX_AGE_S,
+) -> dict[str, dict[str, Any]] | None:
+    """读 relay-status 的 backend_states/agents，给代理 target 选边提供证据。
+
+    返回 ``backend → {addr, port, listen, connected}``；``connected`` 三态：
+
+    * ``True``：backend_states 或 group.agents 明确有执行端连接；
+    * ``False``：明确没有（relay 未监听 / agents 列表明确不含该 backend）；
+    * ``None``：只有 listen 信息，**必须再叠加 /v1/health 探活**才能定论。
+
+    ``None`` 表示整份 relay-status 不可确认（缺失/损坏/过期）：调用方只能维持
+    原 target，不能据此改派——和端口对账同样的 fail-safe 口径。
+    """
+    states = read_relay_backend_states(path, now=now, max_age_s=max_age_s)
+    if states is None:
+        return None
+    doc = _read_json(path or default_relay_status_path()) or {}
+    groups = doc.get("groups") if isinstance(doc.get("groups"), list) else []
+    agent_backends: set[str] = set()
+    has_backend_agents = False
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        raw = group.get("agents")
+        if not isinstance(raw, list):
+            continue
+        for agent in raw:
+            if not isinstance(agent, dict):
+                continue
+            backend = agent.get("backend")
+            if isinstance(backend, str) and backend:
+                has_backend_agents = True
+                agent_backends.add(backend)
+            name = agent.get("name")
+            # 只有恰好等于已知 backend 名时才当作 backend 证据；
+            # "pi"/"claude" 这类 agent 类型名不能误判成后端在线。
+            if isinstance(name, str) and name in states:
+                has_backend_agents = True
+                agent_backends.add(name)
+    evidence: dict[str, dict[str, Any]] = {}
+    for name, state in states.items():
+        port = _addr_port(state.get("addr"))
+        connected: bool | None = None
+        raw_agents = state.get("agents")
+        if isinstance(raw_agents, list) and raw_agents:
+            connected = True
+        elif isinstance(raw_agents, int) and not isinstance(raw_agents, bool):
+            connected = raw_agents > 0
+        if connected is None:
+            for key in ("connected", "registered", "active"):
+                if state.get(key) is True:
+                    connected = True
+                    break
+                if state.get(key) is False:
+                    connected = False
+                    break
+        if connected is None and name in agent_backends:
+            connected = True
+        if connected is None and has_backend_agents and name not in agent_backends:
+            # group.agents 明确列了 backend，这里没有 → 该端没有执行端。
+            connected = False
+        if connected is None and not state.get("listen"):
+            connected = False
+        evidence[name] = {
+            "addr": state.get("addr"),
+            "port": port,
+            "listen": bool(state.get("listen")),
+            "connected": connected,
+        }
+    return evidence
+
+
 def _atomic_write_json(path: str | Path, doc: dict[str, Any]) -> None:
     """原子写 0600（委托 disk_guard：tmp+rename，失败清理 tmp 不留半截）；失败会抛错，
     调用方决定是记日志还是让 tick 失败。"""
@@ -1383,6 +1459,14 @@ class RotationController:
         #: 最近一次权重计算的输入（load/free_sessions）随状态文件回显，便于排障。
         self._proxy_weight_inputs: dict[str, dict[str, Any]] = {}
         self._proxy_mode = "single"
+        #: relay-status 证实的“租约实际 backend → 代理端口”。account_backends
+        #: 的映射名与 serve 注册名漂移时（primary→colab-a 但 serve 叫 colab），
+        #: 控制器按实际 backend 选 target；这里只补映射表里没有的名字，
+        #: 不覆盖显式映射。线上 proxy 进程仍需按这组 upstream 参数重启。
+        self._extra_proxy_upstreams: dict[str, tuple[str, int]] = {}
+        #: 本 tick 的 relay 执行端证据（None=不可确认），target 判活共用。
+        self._target_evidence: dict[str, dict[str, Any]] | None = None
+        self._verdict_cache: dict[str, bool | None] = {}
         self._state: dict[str, Any] | None = None
         #: 最近一轮的容量口径（账号数 N / min_serving / 上限 / 可服务条数）。
         self._capacity: dict[str, Any] = {}
@@ -2818,8 +2902,94 @@ class RotationController:
     # —— 代理 ——
 
     def proxy_upstreams(self) -> dict[str, tuple[str, int]]:
-        """relay backend 名 → (host, port)，供部署脚本/测试核对代理配置用。"""
-        return {ac.backend: (PROXY_HOST, ac.port) for ac in self.account_configs.values()}
+        """relay backend 名 → (host, port)，供部署脚本/测试核对代理配置用。
+
+        显式 account_backends 映射优先；relay-status 证据补进来的实际 backend
+        只在映射表没有同名条目时生效（避免覆盖用户手写的 primary 端口）。
+        """
+        out: dict[str, tuple[str, int]] = {
+            ac.backend: (PROXY_HOST, ac.port) for ac in self.account_configs.values()
+        }
+        for name, addr in self._extra_proxy_upstreams.items():
+            out.setdefault(name, addr)
+        return out
+
+    def _refresh_proxy_view_from_control(self) -> None:
+        """把控制文件里更高 generation 的写入同步回控制器内存视图。
+
+        2026-12-08 事故：人工写了 generation 8665 target=colab-i，而控制器
+        仍持有 8664/colab-a，下一次决策会按旧视图写回坏 target。以
+        generation 严格更大为准同步（同代冲突不抢写）。
+        """
+        control = _read_json(self.proxy_control_path)
+        if not isinstance(control, dict):
+            return
+        generation = control.get("generation")
+        if (
+            isinstance(generation, bool)
+            or not isinstance(generation, int)
+            or generation <= self._proxy_generation
+        ):
+            return
+        target = control.get("target")
+        if isinstance(target, str) and target:
+            self._proxy_target = target
+        self._proxy_generation = generation
+        self._load_proxy_targets(control)
+
+    def _load_target_evidence(
+        self, now: float, leases: Iterable[rot.LeaseView]
+    ) -> dict[str, dict[str, Any]] | None:
+        """读本 tick 的 relay 证据，并把租约实际 backend 补进代理上游表。"""
+        evidence = read_relay_target_evidence(self.relay_status_path, now=now)
+        self._target_evidence = evidence
+        self._verdict_cache = {}
+        configured = {ac.backend for ac in self.account_configs.values()}
+        extra: dict[str, tuple[str, int]] = {}
+        names = {lease.name for lease in leases if lease.name}
+        if evidence:
+            for name in names:
+                port = evidence.get(name, {}).get("port")
+                if (
+                    name not in configured
+                    and isinstance(port, int)
+                    and not isinstance(port, bool)
+                    and 1 <= port <= MAX_PORT
+                ):
+                    extra[name] = (PROXY_HOST, port)
+        self._extra_proxy_upstreams = extra
+        return evidence
+
+    def _backend_executor_verdict(
+        self,
+        name: str,
+        evidence: dict[str, dict[str, Any]] | None,
+        upstreams: dict[str, tuple[str, int]],
+    ) -> bool | None:
+        """backend 是否有连接执行端：True/False 明确，None=未知（不据此改派）。
+
+        relay-status 的 agents 证据优先；只有 listen 信息时再用 upstream
+        ``/v1/health`` 探活（503/空响应/拒连都算 False）。
+        """
+        key = str(name or "")
+        if not key:
+            return None
+        if key in self._verdict_cache:
+            return self._verdict_cache[key]
+        verdict: bool | None = None
+        entry = (evidence or {}).get(key)
+        if isinstance(entry, dict):
+            explicit = entry.get("connected")
+            if explicit is True:
+                verdict = True
+            elif explicit is False:
+                verdict = False
+        if verdict is None:
+            upstream = upstreams.get(key)
+            if upstream is not None:
+                verdict = self._probe_reachable(upstream[0], int(upstream[1]))
+        self._verdict_cache[key] = verdict
+        return verdict
 
     def _proxy_connections(self, backend: str) -> int | None:
         """读代理状态文件里某后端的当前连接数；文件缺失/过期返回 None。"""
@@ -3189,7 +3359,15 @@ class RotationController:
         for name in targets:
             if not isinstance(name, str) or not name:
                 continue
-            if name not in upstreams:
+            # 已写进 control 的 target（relay 证据暂时过期时可能不在当前上游表）
+            # 允许保留，避免下一 tick 把自己刚选的目标判成 unknown 而抖动；
+            # 新名字仍必须在上游表里。
+            known = (
+                name in upstreams
+                or name == self._proxy_target
+                or name in self._proxy_targets
+            )
+            if not known:
                 self._record_alert(
                     "proxy_unknown_target", f"代理目标 {name!r} 不在上游表里，拒绝切换"
                 )
@@ -3253,7 +3431,11 @@ class RotationController:
 
     def _set_proxy_target(self, target: str, now: float) -> bool:
         """轮转单 target 路径：切 target，同时保留已入池的 pool 后端。"""
-        if target not in self.proxy_upstreams():
+        if (
+            target not in self.proxy_upstreams()
+            and target != self._proxy_target
+            and target not in self._proxy_targets
+        ):
             self._record_alert(
                 "proxy_unknown_target", f"代理目标 {target!r} 不在上游表里，拒绝切换"
             )
@@ -3319,6 +3501,10 @@ class RotationController:
         应有的 relay 后端（primary → colab-a）。代理按端口拨号，两者是
         同一条 19002；解析只是让控制文件与状态不再每 tick 报
         proxy_unknown_target。
+
+        注意：``_ensure_proxy_target`` 在 relay-status/health 证实实际 backend
+        有连接执行端时**不调用本函数**（直接用租约实际 backend），避免
+        account_backends 的漂移名把 target 锁死在没有执行端的上游上。
         """
         if name in self.proxy_upstreams():
             return name
@@ -3399,13 +3585,29 @@ class RotationController:
         mode = "balance" if len(targets) > 1 else "single"
         self._set_proxy_targets(mode, targets, weights, now)
 
-    def _ensure_proxy_target(self, plan: rot.Plan, now: float) -> None:
-        """每 tick 结束后校准代理目标：draining 时指 warm，否则指 active。
+    def _ensure_proxy_target(
+        self,
+        plan: rot.Plan,
+        now: float,
+        *,
+        evidence: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """每 tick 结束后校准代理目标：以租约实际 backend + 执行端连通性为准。
+
+        旧实现只看 lease.status=active 和 account_backends 映射：primary 的
+        serve 注册名是 ``colab``（19002 有连接执行端），映射却是 ``colab-a``
+        （19006 已无执行端、upstream 探测 503/空），控制文件于是长期指向
+        colab-a。这里按 relay-status 的 backend_states/agents + /v1/health
+        判活：当前 target 明确无执行端时切到有连接执行端的 backend
+        （active 优先、warm 次之）；明确健康且 generation 已确立时不写，
+        避免无谓 bump。证据不足（None）时退回原映射口径，不猜。
 
         必须按**执行后**的最新租约状态算：plan 里的 active/warm 是执行前
         的快照（刚 MarkDraining 的 active 在快照里 draining 还是 False，
         直接用它会把目标错误地切回旧后端）。
         """
+        if evidence is None:
+            evidence = self._target_evidence
         try:
             leases = self._lease_views(list(self.lease_manager.list()))
         except Exception:  # noqa: BLE001 — 读失败时退回 plan 快照
@@ -3422,14 +3624,71 @@ class RotationController:
                 {"status": lease.status, "expires_at": lease.expires_at}, now
             )
 
+        upstreams = self.proxy_upstreams()
+
+        def verdict(name: str) -> bool | None:
+            return self._backend_executor_verdict(name, evidence, upstreams)
+
+        def target_for(lease: rot.LeaseView | None) -> str:
+            if lease is None:
+                return ""
+            actual = str(lease.name or "")
+            # 映射名与实际 serve 注册名漂移时，只要实际 backend 有连接执行端
+            # 且能作为代理上游，就用实际 backend，而不是映射表里的旧名字。
+            if actual in upstreams and verdict(actual) is True:
+                return actual
+            return self._resolve_proxy_target(actual, lease.account)
+
+        current = self._proxy_target or (
+            target_for(active) if alive(active) else target_for(warm)
+        )
+        current_verdict = verdict(current) if current else None
+
+        # draining 交接仍优先；warm 明确无执行端时不切，未知时保留旧语义。
+        if active is not None and active.draining and alive(warm) and warm.status == rot.ACTIVE:
+            target = target_for(warm)
+            if target and verdict(target) is not False:
+                self._set_proxy_target(target, now)
+            return
+
+        # 当前 target 明确健康且 generation 已确立：不写 control，不抖 generation。
+        if self._proxy_generation > 0 and current_verdict is True:
+            return
+
+        if current_verdict is False:
+            candidates: list[str] = []
+            for lease in (active, warm):  # active 优先，其次 warm
+                if not alive(lease):
+                    continue
+                candidate = target_for(lease)
+                if candidate and candidate != current and verdict(candidate) is True:
+                    candidates.append(candidate)
+            if candidates:
+                chosen = candidates[0]
+                logger.warning(
+                    "rotation proxy target retarget %s -> %s (no connected executor)",
+                    current,
+                    chosen,
+                )
+                self._record_alert(
+                    "proxy_target_retarget",
+                    f"代理目标 {current!r} 无连接执行端，已切到 {chosen!r}",
+                    backend=chosen,
+                )
+                self._set_proxy_target(chosen, now)
+            else:
+                self._record_alert(
+                    "proxy_target_no_executor",
+                    f"代理目标 {current!r} 无连接执行端，且没有可接管的 active/warm",
+                )
+            return
+
+        # 证据不足：维持原先按 active/warm 解析映射的行为（离线/回放也能跑）。
         if not alive(active):
             if alive(warm):
-                self._set_proxy_target(self._resolve_proxy_target(warm.name, warm.account), now)
+                self._set_proxy_target(target_for(warm), now)
             return
-        if active.draining and alive(warm) and warm.status == rot.ACTIVE:
-            self._set_proxy_target(warm.name, now)
-        else:
-            self._set_proxy_target(self._resolve_proxy_target(active.name, active.account), now)
+        self._set_proxy_target(target_for(active), now)
 
     # —— 主循环 ——
 
@@ -3482,6 +3741,9 @@ class RotationController:
         """跑一轮决策 + 执行（enabled=false 时只算 plan、不执行）。"""
         now = self.now() if now is None else float(now)
         self._reload_config()
+        # 人工/外部代理写入可能比控制器内存视图新（2026-12-08：8665/colab-i
+        # vs 8664/colab-a）。决策前先同步，否则下一 tick 会写回坏 target。
+        self._refresh_proxy_view_from_control()
         self._apply_managed_flag()
         # 磁盘满不能阻塞决策：先补写上一轮失败的文件，再做本轮 plan/execute。
         self._flush_pending_disk_writes()
@@ -3494,6 +3756,8 @@ class RotationController:
             list_failed = True
         self._settle_ledgers(rows)
         leases = self._lease_views(rows)
+        # relay 证据每 tick 读一次；target 判活、upstream 补名、可达性共用。
+        self._load_target_evidence(now, leases)
         # 死亡事件先消费：把对应租约的探活失败数抬到“再失败就 lost”，
         # 本轮 plan 就能看到即将失联的 active。
         self._consume_executor_events(now)
