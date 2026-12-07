@@ -14,3 +14,14 @@
   - `refs/heads/main` = `647e54a09af7df7083854e130689b650dfa9d42d`（前提未漂移）
   - `refs/heads/fix/colab-bootstrap-maint-20261206-r2` = `dc82e9f91380641780df1c2dd8ca78fc157cd246`
 - 租约轮换期间 /work 工作区被清，本报告数字以「远端分支 + verify 分支状态文件」为准重建核验，未重做已完成步骤。
+## Seg1 — M1 试合入与冲突处置
+
+- 试合入分支 `merge/ka-maint-20261207` 自前提 main `647e54a` 切出，`git merge --no-ff` 候选 `dc82e9f`。
+- 预演 `git merge-tree --write-tree --name-only 647e54a dc82e9f` → rc=1，唯一冲突文件 `harness/executor_lease.py`（与 mergeprep 报告 Seg3 一致）；`tests/test_executor_lease.py` 自动合并。
+- 冲突共 2 hunk，处置（按 mergeprep Seg1「双侧保留」原则）:
+  1. 导入段（自动合并且保留双 import）— 合入树 L53–54 原文：`import provider_status as pstatus`（KA-monitor 新增）与 `import serve_client`（KA-maint 新增）**都留**。
+  2. LeaseConfig 字段块 (~L272) — 并集：`blocking_maintenance_policy: str = "queue"` 双侧同值合并注释，另保留 main 侧 `restart_serve_timeout_s: int = 300` 与候选侧 `serve_health_timeout_s: int = 10`（双侧代码均有引用，getattr 兜底不变）。
+  3. `_restart_serve` 体 (~L2761) — 并集：候选侧策略分发（bridge→`_restart_serve_bridge`、interrupt→`_maybe_interrupt_kernel`，仅阻塞开时生效）置于 main 侧有界单飞机（`_restarting_serve`/`_record`/`_cancelled` + 300s 封顶）之前；默认关时 policy 恒 queue，走 main 有界路径，行为零变化。
+- 核验：冲突标记清零；`python3 -m py_compile harness/executor_lease.py` OK；AST 核查无缺失/未用顶层 import；引用点 `serve_client.bridge_health`/`bridge_exec`、`pstatus.publish_status` 均在树内。
+- 提交集核对：候选 34 个提交 subject 全部含于试合入（comm 差集 = 0）。
+- Checkpoint：试合入 commit `8da4ea1` 后立即 push `merge/ka-maint-20261207`，ls-remote 回读 = `8da4ea188a516699b6c58a0c0dfe71616fc98b96`，rc=0。
