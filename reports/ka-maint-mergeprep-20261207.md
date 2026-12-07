@@ -45,4 +45,16 @@ ls-remote 回读原文（开工与收尾一致）:
 - 失败集对称差：**0** —— 双侧失败 testcase ID 集合各 84 条且逐一相等（symmetric difference = ∅）。分类：junit failures=84、errors（脚本/收集错误）=0，双侧相同；84 均为租约环境缺可选依赖/凭据的测试失败，非代码回归。
 - 非对称项核查：`tests/test_executor_lease.py` r2 侧首跑 1 failed（teardown `shutil.rmtree` Directory-not-empty flake），隔离重跑 **101 passed ×3**，官方补跑 junit rc=0（101 passed）；`tests/test_snt2_hazard_estimator.py` 双侧同超时 rc=124（>180s），900s 上限重跑双侧各 **9 passed**（main 505.76s / r2 472.93s）。
 - merge-tree 预演 rc=0 与树相等证据见 Seg1（`f11dcd4a`）。
-<!--SEG-->
+## Seg3 — 合入刀交接清单（本 lane 不执行合入、不写 main）
+
+1. 前提：main = `647e54a09af7df7083854e130689b650dfa9d42d`（ls-remote 回读 rc=0）；候选 r2 @ `3e5812251d3f98b40828ff6ffe541df07791d57d`；原分支 `fix/colab-bootstrap-maint-20261206` @ `905566d` 保留作证据，禁 force-push。
+2. 刀第一步：把 r2 rebase 到 `647e54a`（新分支）。试合入预演 `git merge-tree --write-tree 647e54a r2` → **rc=1**，冲突仅 `harness/executor_lease.py`（2 hunk：LeaseConfig 字段块 ~L272、`_restart_serve` 体 ~L2761）；**导入段自动合并且保留双侧导入**（`import provider_status as pstatus` + `import serve_client`）；`tests/test_executor_lease.py` 自动合并。rebase 后再跑 merge-tree 预演，预期 **rc=0**。
+3. 开关默认关核验项（r2 树已核；刀在新 r3 上须复核同三处一致）：
+   - `harness/executor_lease.py:268` — `bootstrap_blocking: bool = False`
+   - `harness/executor_lease.py:279` — `blocking_maintenance_policy: str = "queue"`
+   - `harness/admin_app.py:361` — `os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "0")`（env 默认 "0"）
+   - 运行时兜底：`_effective_maint_policy` 在 blocking 关时恒返回 `"queue"`。
+4. 合入刀须在新基线重跑双侧全量（main@647e54a vs r3），失败集对称差=0 且 merge-tree rc=0 后再合入 main；本报告 Seg2 数字对应 aad9398c 基线，不得直接复用为 647e54a 口径。
+5. 禁止项：本 lane 写 main、部署、改网关凭据、打印任何密钥/token/nonce 明文、把 relay token 写入任何文件。
+
+KA-MAINT-MERGEPREP-DONE
