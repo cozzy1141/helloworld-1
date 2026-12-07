@@ -39,4 +39,30 @@
 - `tests/test_rotation_proxy_target.py`：新增 4 个离线确定性用例（见 §3）。
 - 本报告 `reports/rotation-proxy-target-20261208.md`。
 
+## 3. 确定性测试证据
+
+全部离线、注入 relay-status 与探活函数；无 `sleep`/`retry`/`Skip`/放宽断言。
+命令：`python3 -m pytest -q -p no:randomly tests/test_rotation_proxy_target.py`
+
+- 候选分支：`4 passed in 0.23s`（rc=0）。
+- 同文件复制到同步 main 基线（跑完即删，未改基线树）：
+  `3 failed, 1 passed in 0.29s`，rc=1。失败为
+  `test_dead_current_target_retargets_to_warm`、
+  `test_actual_backend_wins_over_mismatched_account_mapping`、
+  `test_newer_manual_control_is_not_overwritten`；
+  唯一通过的 `test_healthy_target_does_not_bump_generation` 正是控制组。
+  证据：`/tmp/rotation-proxy-target-20261208/evidence-baseline-newtests.log`。
+
+四个用例：
+1. `test_dead_current_target_retargets_to_warm`：当前 colab-a 无执行端、
+   active 租约仍 status=active；warm colab-b 有连接执行端 → control 切 colab-b，
+   generation 7→8，state.proxy.target 同步，告警 `proxy_target_retarget` 一次。
+2. `test_actual_backend_wins_over_mismatched_account_mapping`：primary 映射
+   colab-a(19006) 但 serve 注册名 colab(19002)，relay agents 与探活都证明
+   colab/colab-i 在线 → target=colab，`proxy_upstreams()[colab]=19002`。
+3. `test_healthy_target_does_not_bump_generation`：target 明确健康且 generation
+   已确立，连续两 tick 均无 plan actions、generation 保持 7、无 retarget 告警。
+4. `test_newer_manual_control_is_not_overwritten`：内存 8664/colab-a，人工写
+   8665/colab-i；本轮 draining 交接后 target 与 generation 均保持 8665。
+
 <!-- SECTIONS-PENDING -->
