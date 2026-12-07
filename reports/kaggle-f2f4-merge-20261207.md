@@ -58,3 +58,16 @@
   FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
   FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
 - 分类：21 项 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`（含派生用例）；`test_config.py` 1 项为 `HOME=/tmp` vs `/root` 路径断言；`test_env_report.py` 2 项为 HOME/Python 3.13 vs 3.11 断言；`test_admin_app.py` 1 项为 optional-deps 状态断言。双边基线同因，非本合入引入的 test-failure。
+
+## Seg4 M3 推 main / 回读 / 收尾
+- 推前复核：`git ls-remote origin refs/heads/main` 仍为 `e86ffc4...`（无漂移）；`git merge-base --is-ancestor e86ffc4 660e7f2` rc=0。
+- 证据分支先推：`660e7f2...:refs/heads/merge/kaggle-f2f4-20261207` → `[new branch]`，rc=0。
+- 一次 FF 推 main（无 force）：`git push origin 660e7f2...:refs/heads/main` → `e86ffc4..660e7f2`，rc=0。
+- 推后回读 rc=0：`refs/heads/main 660e7f2cb7222355a33dd0b222ff2dd30cd32c36`；`refs/heads/merge/kaggle-f2f4-20261207 660e7f2cb7222355a33dd0b222ff2dd30cd32c36`；新主头与候选尖逐字一致。随后本报告分段提交只前进证据分支，main 保持该 SHA。
+- 回滚点：前提 main `e86ffc4eb7cbcb527842634aac33f452a4ec6ce6`。
+- 残余风险：全量 rc=1 源自既定环境断言（缺 mcp_server_colab_exec、HOME=/tmp、Python 3.13 vs 3.11、optional-deps），失败集与基线 25/25 一致；未做真实部署/端到端验收；F2 的 15s 沉降与 F4 的挂载面证据行仅按 mock/单测覆盖。
+- 报告分段：seg0 `0ecf3650…`、seg1 `666ee360…`、seg2 `00fa5b01…`、seg3 `d7fb3198…`、seg4（本段）；每段 ≤40 行，每段 push 后 `ls-remote` 回读。
+- 纪律复核：未部署、未重启控制器、未调用 Kaggle/ModelScope 写 API、未改其他仓库主头；凭据值/token/nonce 明文未入报告或日志。
+- 完成标记：
+
+KAGGLE-F2F4-MERGE-DONE (main=660e7f2cb7222355a33dd0b222ff2dd30cd32c36)
