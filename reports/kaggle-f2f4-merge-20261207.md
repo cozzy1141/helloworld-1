@@ -1,0 +1,17 @@
+# Kaggle F2 + F4 合入报告（2026-12-07）
+
+- lane：colab-lab 合入 lane（pi-remote 派发；本 lane 未再派发子任务）。
+- 实际落点：Colab 内核容器 `hostname=b1fbb535b573`；`bridge serve -name colab-h`（roots=/work,/tmp,/content）；`BRIDGE_TASK_ID=BRIDGE_TRACE_ID=42570646`。
+- 实际模型/provider：`PI_MODEL=hy-4-flash`、`PI_PROVIDER=gptload`、`PI_SESSION_ID=01a250f7-bc35-74b6-b990-a8997222de0b`；不采用题面默认模型。
+- 远端：`https://github.com/stickland1101/colab-lab.git`；工作树 `/work/kaggle-f2f4-merge`（显式 fresh clone，不复用 `/work/colab-lab`）。
+- 纪律：只写 colab-lab main 与证据分支 `merge/kaggle-f2f4-20261207`；未部署、未改控制器运行态、未碰 Kaggle/ModelScope 池或其他仓库主头；未打印凭据/token/nonce 明文。
+
+## Seg0 Gate0 v3（先自证，rc=0）
+- 凭据：`/work/credstage/.git-credentials`（0600，397 bytes）与 `/work/credstage/rclone.conf`（0600，7438 bytes）均存在且权限正确；按既往规范用 `git -c credential.helper='store --file=/work/credstage/.git-credentials'` 注入，凭据值未输出。
+- `git ls-remote` 实测 rc=0，三锚点逐字一致：
+  - `refs/heads/main e86ffc4eb7cbcb527842634aac33f452a4ec6ce6`
+  - `refs/heads/fix/kaggle-f2-nonce-version-20261207 5ed9a50289b09b267725b3801a714d6fc80373d1`
+  - `refs/heads/fix/kaggle-f4-input-listing-20261207 7fd759b5853a57020ee2087793608ad2b2aee895`
+- 补充锚点：`refs/heads/verify/kaggle-f2-step6-20261207 cd86e1de558fdf99ffa5f65c06e6bebec0fc1585`，与题面一致；仅作证据，不代替本 lane 独立重验。
+- fresh clone 后 `git rev-parse HEAD` = `e86ffc4eb7cbcb527842634aac33f452a4ec6ce6`；前提 main 与回滚点：`e86ffc4eb7cbcb527842634aac33f452a4ec6ce6`。
+- Gate0 结论：PASS，未触发 KAGGLE-F2F4-MERGE-BLOCKED。
