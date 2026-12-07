@@ -34,3 +34,15 @@ FAIL
 ```
 
 - 复现确认：旧 `verifyLease` 因 `Backend != name` 恒判「无活跃租约」，Kaggle 4:1 注册被拒。
+
+## 设计抉择
+
+- 映射构建点：`cmd/bridge/relaygroups.go:newRelayGroup`。它是 lease_file 从执行端策略进入 relay 的唯一生产接线；
+  构建 `map[name][]lease_file`（同名多文件去重），随 `relay.Config` 传入 `Server`。不改 executors/sched，不硬编码 kaggle。
+- 新字段：`Config.LeaseFilesByName map[string][]string`。非空时 `verifyLease(name, lease)` 只查 `LeaseFilesByName[name]`：
+  - 该 name 无条目 → 直接「无活跃租约」，不回退组文件（防跨文件放行）。
+  - 只比 `ID == lease && leaseActive(now)`；`Backend` 仅作租约槽位身份记录，不再要求等于隧道名。
+  - 同 ID 存在但不活跃/过期 → 「lease 标识与活跃租约不符」；完全没有该 ID → 「无活跃租约」；读取/解析失败按旧优先级保留。
+- 回退语义：`LeaseFilesByName` 为空时逐字保留旧路径（`LeaseFiles`/`LeaseFile` + `Backend==name` + ID + active），
+  兼容直接构造 `relay.Config` 的旧调用方与 1:1 组；不是「任意文件任意活跃 ID 放行」。
+- 动态后端热加载仍只更新白名单/端口；lease 映射与现有 `LeaseFiles` 一样在 group 创建时固定，残余风险见末段。
