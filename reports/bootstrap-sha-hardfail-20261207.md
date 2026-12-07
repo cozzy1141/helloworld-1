@@ -44,4 +44,15 @@
 
 （定稿回填）
 
+## Seg2（T2 确定性测试证据）
+
+- 测试文件 `tests/test_bootstrap_sha_hardfail.py` 先行 checkpoint：初版 `e27fdb367e0345f785a0e5703f1549b296533f0d`，断言收紧修正 `3ce40eb48ed989ad593cb5244ab2d2eb4e5957f0`；均先 push 再运行，两次 push 后 `ls-remote` 回读一致。
+- 首次定向运行 `python3 -m pytest -q tests/test_bootstrap_sha_hardfail.py` rc=1（5 passed / 1 failed）：失败为测试断言把空 class 的非 adapter 也算入 required 集合，属测试写法过宽；仅改测试断言后重跑，实现代码未改。
+- 最终定向运行 rc=0，`6 passed in 0.46s`，无 failed/skipped/xfail；证据日志 `/work/colab-lab/t2-targeted-rerun.log`。
+- 假数据注入：全部 `_download`/`download` 被本地函数替换，URL 为 `.invalid`，无网络、无 sleep、无 retry、无 Skip、无放宽断言。
+- Colab kernel 模板：fake artifact `sha256` 声明 `0*64`、载荷实际 sha 不同 → `SystemExit(1)`，stdout 含 `artifact 安装硬失败`、`fake-adapter:fatal-sha-mismatch expected=… actual=…`，manifest 状态以 `fatal-sha-mismatch` 开头，落点未创建；不静默返回旧 `sha-mismatch`。
+- Colab kernel 模板：声明 sha 等于载荷 sha → `ensure_artifacts()` 精确返回 `{'fake-adapter': 'downloaded'}`，落点字节与载荷一致且无 `__BRIDGE_ERROR__`。
+- kernel-blocking 模板：同样覆盖失配硬失败（`expected=1*64`、实际 sha 精确断言）与一致通过；pin 漂移测试取真实 `claude-agent-acp` 条目，把 pin 改为 `f*64` 并注入实际载荷，错误明确含 `expected=f*64 actual=<实际 sha>`。
+- 渲染透传：从渲染脚本 `ARTIFACTS` 字面量断言两个 adapter 均有 `class=adapter`，且渲染定义段 `_is_required_artifact` 对二者返回真（即使 `required=False`）。
+
 BOOTSTRAP-SHA-HARDFAIL-PARTIAL
