@@ -1,12 +1,12 @@
 # rotation proxy target 选择修复（2026-12-08）
 
-状态：进行中（分支-only；不合 main、不部署、不重启线上 proxy）
+状态：完成（分支-only；不合 main、不部署、未重启线上 proxy）
 
 - 分支：`fix/rotation-proxy-target-20261208`
 - 基线：`main` @ `577345d08fd1dde24b9c6793bb4deb4bad8a52c1`
 - 远端：`https://github.com/stickland1101/colab-lab.git`（Gate0 `ls-remote HEAD` rc=0）
 - 工作目录：`/tmp/rotation-proxy-target-20261208`（独立 sparse clone）
-- 完成标记待写：`ROTATION-PROXY-TARGET-DONE`
+- 完成标记：`ROTATION-PROXY-TARGET-DONE`
 
 ## 1. 根因
 
@@ -124,4 +124,24 @@ FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
 FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
 ```
 
-<!-- SECTIONS-PENDING -->
+## 5. 代理 upstreams / 重启说明
+
+- 事故时 proxy 进程 upstream 表只有 `colab-a..colab-i`（19006/19017…），
+  **没有 `colab=19002`**：primary 租约 serve 注册名与 account_backends
+  `primary→colab-a` 漂移。修复后 `proxy_upstreams()` 会用 relay 证据补
+  `colab -> 127.0.0.1:19002`（不覆盖显式映射），控制文件可正确写 target=colab。
+- 线上 colab-proxy 进程目前仍是静态 upstream 参数启动；要真正转发到
+  `colab=19002`，必须把该 upstream 加入 proxy 启动参数并**重启 proxy 进程**。
+  本 lane 仅改代码与测试，**未改线上参数、未重启 19000**。
+- 现场临时修复保留：control generation 8665 target=`colab-i`，备份
+  `colab-proxy.json.bak-20261208-0629`；19000 根 200，75s 内未回滚。
+  修复后的每 tick 视图同步可避免旧内存视图再把 target 写回 `colab-a`。
+- 未做 merge、未部署、未重启任何线上 proxy；以上重启动作留待审批后执行。
+
+## 6. 结论
+
+- Gate0 rc=0；分支已 push 到 `origin/fix/rotation-proxy-target-20261208`。
+- 目标选择改为实际 backend + 执行端连通性；新增失败=0，对称差为空。
+- 完成标记（报告已含双 rc 与对称差原文后才写）：
+
+`ROTATION-PROXY-TARGET-DONE`
