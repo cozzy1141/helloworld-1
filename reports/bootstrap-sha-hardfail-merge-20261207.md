@@ -19,3 +19,11 @@
   - ④ credstage：fresh HOME 落位 0600、显式远端 ls-remote rc=0、staging 缺失 RuntimeError→rc=3；接线在 colab 模板与 kernel-blocking main 均在位。
 - 前提 main 侧其他语义在位：disk_guard/ENOSPC 接线、gzip 打包、Kaggle dataset mount 修复标记均未被候选覆盖（候选仅改 5 文件，0 冲突）。
 - 定向测试：sha 6 passed rc=0；credstage 9 passed rc=0；plug provider 14 passed rc=0。
+
+## Seg2 M2 双侧全量对账（rc / 计数 / 对称差原文）
+- 隔离 worktree：premise @ `6dbaa2a7368a47a56e7af1978c30aa0c18fcd397`、merged @ `58b25a2004b8134eea60a3724d14ea2472111298`；同机同解释器 Python 3.13.18 / pytest 8.4.2（双侧实测一致）。
+- 命令：`python3 -m pytest tests -q -p no:cacheprovider -rf`；`nohup setsid` 脱离运行，30s 间隔轮询 `.out` 与 `.rc`，两侧完整收尾（premise 431.59s / merged 431.58s）；未注入 sleep/retry、未 Skip、未放宽断言。
+- 双侧 rc 与计数：premise rc=1，`25 failed, 1411 passed, 8 skipped`；merged rc=1，`25 failed, 1417 passed, 8 skipped`。passed +6 来自候选新增 6 个确定性用例；failed/skipped 无差异。
+- 失败集提取：`grep '^FAILED ' *.out | sed 's/ - .*//' | sort -u` → premise 25 行、merged 25 行。
+- 对称差原文：`comm -23 premise.failures merged.failures` → （无输出，0 行）；`comm -13 premise.failures merged.failures` → （无输出，0 行）；`diff -u premise.failures merged.failures` → （无输出，rc=0）。symdiff=0+0=0，门禁达成。
+- red 项先分类再结论：见 Seg3；本段不据计数差异下结论。
