@@ -46,11 +46,21 @@
 
 ## 3. 测试证据
 
-（测试后回填）
+- T2 定向：`python3 -m pytest -q tests/test_bootstrap_sha_hardfail.py` 最终 `rc=0`，`6 passed in 0.46s`；测试文件先推送（`e27fdb3` → 断言修正 `3ce40eb`）再运行，假数据注入、精确断言、无 sleep/retry/Skip。
+- T2 覆盖：Colab kernel 与 kernel-blocking 两条路径的失配硬失败、一致通过；真实 adapter pin 漂移明确报 `expected/actual`；渲染产物透传 `class/required`。
+- T3 双侧：base `rc=1` / `25 failed, 1397 passed, 8 skipped`；branch `rc=1` / `25 failed, 1384 passed, 8 skipped`；失败集 `diff -u` 与 `comm -3` 原文均为空，`symdiff=0`。
+- T3 红项分类：21 条 `script-error`（`ModuleNotFoundError: mcp_server_colab_exec`）与 4 条 `test-failure`（`AssertionError`），两侧相同；25 节点隔离重跑两侧均 `25 failed`、隔离 `comm -3` 为空，flake 被证伪。
+- T4 trial merge：前提 `dc74195…` 与漂移后 main `a7833ecd…` 均 `rc=0`、无冲突；改动面 3M+2A（见 Seg4）。
 
-## 4. 合入后新租约 bootstrap 预期行为变化与回滚法
+## 4. 合入后新租约 bootstrap 预期行为变化、残余风险与回滚法
 
-（定稿回填）
+- 预期行为：新租约遇 sha 失配、pin 漂移或适配器落点缺失时 bootstrap 非零失败，控制面把租约标失败；不再静默跳过；sha 一致路径与可选非适配器异常语义保持。
+- 残余风险 1：分支基点 `aad9398c` 缺 premise main `dc74195…` 后合入的 19 个 main-only 测试，正式合入后应在完整 main 套件上复验；T4 已证明无冲突。
+- 残余风险 2：Gate0 后 main 漂移到 `a7833ecd…`（session-backup gzip 合并）；已追加该头的 trial merge，改动面无交集；全程未写 main。
+- 残余风险 3：基线环境缺 `mcp_server_colab_exec`，另有 HOME/Python 版本/`/content` 断言红项；两侧对称相同，非本修复引入。
+- 残余风险 4：上游 pin 非原子发布会让新租约按设计硬失败；发布侧需保证 pin 与产物原子一致。
+- 回滚法：对合入提交执行 `git revert`；或把 `harness/artifacts-colab.json`、`harness/colab_templates.py`、`harness/provider_bootstrap.py` 恢复到修复前 blob，再按需移除测试/报告。无部署、无控制器状态需回滚。
+- 回滚代价：恢复旧 `sha-mismatch` 静默语义，2026-12-06 事故风险回归。
 
 ## Seg2（T2 确定性测试证据）
 
@@ -128,4 +138,4 @@ FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally - M...
 - 原始合并日志：`/work/colab-lab/t4-merge-dc74195.log`、`/work/colab-lab/t4-merge-a7833ecd.log`。
 - 纪律：两个 trial 均为 detached 临时树；未 checkout main、未提交、未 push、未写远端 main。
 
-BOOTSTRAP-SHA-HARDFAIL-PARTIAL
+BOOTSTRAP-SHA-HARDFAIL-DONE
