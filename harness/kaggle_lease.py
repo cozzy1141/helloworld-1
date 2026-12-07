@@ -100,6 +100,9 @@ DEFAULT_CLAIM_TTL_S = 25200
 #: 账号默认并发票数：Kaggle batch CPU 并发上限 5（含 QUEUED），占满最大化准入机会。
 DEFAULT_MAX_CONCURRENT = 5
 NONCE_DATASET_PREFIX = "bridge-nonce-"
+#: 每次启动使用唯一 nonce dataset slug，避免多代 kernel 复用同一 slot 的 dataset ref
+#: （固定 slug 会让退役时的 datasets delete 波及仍在排队的同 slug 前代 kernel）。
+DEFAULT_UNIQUE_NONCE_DATASET = True
 DEFAULT_LEASE_FILE = "~/.config/bridge/kaggle-lease.json"
 STATE_FILENAME = "kaggle-lease-state.json"
 BUDGET_FILENAME = "kaggle-lease-budget.json"
@@ -249,6 +252,7 @@ class KaggleLeaseConfig:
     bootstrap_path: str = str(DEFAULT_BOOTSTRAP)
     kernel_timeout_s: int = KAGGLE_MAX_TIMEOUT_S
     dataset_sources: list[str] = field(default_factory=list)
+    nonce_dataset_unique: bool = DEFAULT_UNIQUE_NONCE_DATASET
     enable_gpu: bool = False
     provisioning: bool = True
 
@@ -320,6 +324,19 @@ def backend_name(slug: str, slot: int = 0) -> str:
 def kernel_slug(slug: str, slot: int, now: float) -> str:
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now))
     return f"bridge-kaggle-{slug}-{slot + 1}-{stamp}"
+
+
+def nonce_dataset_slug(slot: int, now: float) -> str:
+    """生成只含公开时间信息的唯一 dataset slug 后缀（不含 nonce 明文）。
+
+    同一 slot 的连续两代必须有不同 ref，否则前代 kernel 仍排队时，后代退役
+    调用的 ``datasets delete <owner>/bridge-nonce-<slot>`` 会一并删掉前代引用。
+    后缀用 UTC 秒 + 毫秒，确定性且可由测试注入时钟复现。
+    """
+    value = float(now)
+    stamp = time.strftime("%Y%m%dt%H%M%S", time.gmtime(value))
+    millis = int((value - int(value)) * 1000) % 1000
+    return f"{NONCE_DATASET_PREFIX}{int(slot)}-{stamp}{millis:03d}"
 
 # —— starts 预算（跨重启持久） ——
 
@@ -577,8 +594,12 @@ class KernelNonceChannel:
             return {"secrets": [self.secret_name]}
         return {}
 
-    def dataset_slug(self, slot: int) -> str:
-        return f"{NONCE_DATASET_PREFIX}{int(slot)}"
+    def dataset_slug(self, slot: int, suffix: str = "") -> str:
+        base = f"{NONCE_DATASET_PREFIX}{int(slot)}"
+        if not suffix:
+            return base
+        clean = re.sub(r"[^a-z0-9_-]+", "-", str(suffix).lower()).strip("-")
+        return f"{base}-{clean}" if clean else base
 
     def build_dataset(
         self,
@@ -590,8 +611,10 @@ class KernelNonceChannel:
         claim_backend: str,
         lease_id: str,
         nonce: str,
+        slug_suffix: str = "",
     ) -> NonceDataset:
-        path = Path(root) / self.dataset_slug(slot)
+        slug = self.dataset_slug(slot, slug_suffix)
+        path = Path(root) / slug
         path.mkdir(parents=True, exist_ok=True)
         (path / "bridge-claim.json").write_text(
             json.dumps(
@@ -609,8 +632,8 @@ class KernelNonceChannel:
         (path / "dataset-metadata.json").write_text(
             json.dumps(
                 {
-                    "title": self.dataset_slug(slot),
-                    "id": f"{owner}/{self.dataset_slug(slot)}",
+                    "title": slug,
+                    "id": f"{owner}/{slug}",
                     "licenses": [{"name": "CC0-1.0"}],
                     "is_private": True,
                 },
@@ -621,8 +644,8 @@ class KernelNonceChannel:
         )
         return NonceDataset(
             path=path,
-            ref=f"{owner}/{self.dataset_slug(slot)}",
-            slug=self.dataset_slug(slot),
+            ref=f"{owner}/{slug}",
+            slug=slug,
         )
 
 
@@ -1056,6 +1079,7 @@ class KaggleLeaseController:
             _log(f"budget_exhausted account={account.slug} day={utc_day(now)}")
             return None
         slug = kernel_slug(account.slug, slot, now)
+        dataset_slug_suffix = nonce_dataset_slug(slot, now) if self.cfg.nonce_dataset_unique else ""
         nonce = ""
         nonce_dataset: NonceDataset | None = None
         dataset_root: Path | None = None
@@ -1075,6 +1099,7 @@ class KaggleLeaseController:
                     claim_backend=self.cfg.claim_backend,
                     lease_id=lease_id,
                     nonce=nonce,
+                    slug_suffix=dataset_slug_suffix,
                 )
                 env = self._env(account)
                 self.api.datasets_upsert(nonce_dataset, env)
