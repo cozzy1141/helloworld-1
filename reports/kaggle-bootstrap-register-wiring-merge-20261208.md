@@ -20,3 +20,21 @@ fdec24ae1fd370bb40feb85a59a4a8ab9e321975	refs/heads/verify/kaggle-bootstrap-regi
 (merge 分支无输出=尚不存在; ls-remote rc=0; 三哈希精确匹配前提)
 
 Gate0 verdict: PASS（先推骨架，后跑测试）
+
+## M1 — 合入候选（ort）与定向测试（原文）
+
+$ git merge -s ort --no-ff --no-commit c940d23961301f154968e9bc478fe4a9afd569eb
+Automatic merge went well; stopped before committing as requested
+merge rc=0
+conflict surface (git diff --name-only --diff-filter=U): (empty)
+status: M kaggle/bootstrap.py; A reports/kaggle-bootstrap-register-wiring-20261208.md; A tests/test_kaggle_bootstrap_register_wiring.py
+merge commit: 5787c52cd64563c3cd0e8bd656eefadb61ab86b0
+parents: 95a482e541bbceb3d27f312bbec8b2b88663b0c5  c940d23961301f154968e9bc478fe4a9afd569eb
+
+$ python -m pytest -q tests/test_kaggle_bootstrap_register_wiring.py tests/test_claim.py tests/test_kaggle_f4_input_listing.py tests/test_kaggle_lease.py
+........................................................................ [ 59%]
+..................................................                       [100%]
+122 passed in 19.41s
+rc=0（与复验合入树定向 122P 一致）
+
+M1 verdict: PASS
