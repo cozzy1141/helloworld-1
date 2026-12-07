@@ -157,3 +157,28 @@ diff -u final: ''
 纪律：全程单次运行；无 sleep/retry 注入测试、无 Skip、无放宽断言；隔离复跑仅为 symdiff 证伪，不改任何代码。
 
 M2 结论：PASS（vet 0/0；test 1/0；4 条预期红 + 3 条同 blob 隔离证伪红剔除后 symdiff 空）。
+
+## M3 审计复核（廉价复核，不重做复验）
+合入 diff 文件清单原文（`git diff --name-status 19e635c HEAD`，含本 lane skeleton 报告）：
+```
+A	cmd/bridge/relay_lease_4to1_test.go
+M	cmd/bridge/relaygroups.go
+M	internal/relay/relay.go
+A	reports/relay-lease-kaggle-4to1-20261208.md
+A	reports/relay-lease-kaggle-4to1-merge-20261208.md
+```
+改动生产文件 = `cmd/bridge/relaygroups.go`、`internal/relay/relay.go`。其 added lines 中含 kaggle 的原文（`git diff -U0 ... | grep "^+" | grep -i kaggle`）：
+```
++	// 注册名 -> 该执行端策略绑定的租约文件。Kaggle 的隧道名与租约槽位名是
++	// 4:1（kaggle-probe 对 kaggle-balsercamps{,-2,-3,-4}），校验必须按
++	// Backend 是租约槽位身份，可与隧道名 4:1（如 kaggle-probe 对
++	// kaggle-balsercamps{,-2,-3,-4}）。为空时逐字回退 LeaseFiles/LeaseFile 旧语义。
+```
+对应合入树行号（均注释）：`cmd/bridge/relaygroups.go:96-97`；`internal/relay/relay.go:74-75`。
+不加白名单的精确行号证据（原文）：
+```
+cmd/bridge/relaygroups.go:96:	// 注册名 -> 该执行端策略绑定的租约文件。Kaggle 的隧道名与租约槽位名是
+cmd/bridge/relaygroups.go:97:	// 4:1（kaggle-probe 对 kaggle-balsercamps{,-2,-3,-4}），校验必须按
+internal/relay/relay.go:74:	// Backend 是租约槽位身份，可与隧道名 4:1（如 kaggle-probe 对
+internal/relay/relay.go:75:	// kaggle-balsercamps{,-2,-3,-4}）。为空时逐字回退 LeaseFiles/LeaseFile 旧语义。
+```
