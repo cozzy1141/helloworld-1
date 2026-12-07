@@ -39,15 +39,74 @@ rc=0
 
 ## S0：骨架
 
-- 进行中。
+- `git checkout -b merge/kaggle-claim-dataset-mount-20261207 b5d9650…` → HEAD = `b5d9650`。
+- 骨架提交 `529f012dd177dd47c19543ea0276c34703c88774`，已推远端。
+- 回读：`git ls-remote … refs/heads/merge/kaggle-claim-dataset-mount-20261207` → `529f012…`，rc=0。
+- 判定：**PASS**
 
 ## M1：合入
 
-- 待执行。
+```
+$ git merge --no-ff 62bb37d414f4504cfdba1435dad4c50477a3cda9 -m "merge: kaggle claim dataset mount race fix …"
+6 files changed, 480 insertions(+), 21 deletions(-)
+merge rc=0
+$ git status --porcelain   # 空
+```
+
+- 合入头 `9279b37`；**零冲突**（无报告文件层面取舍，代码零冲突）。
+- 改动面：`harness/claim.py`(M)、`harness/kaggle_lease.py`(M)、`kaggle/bootstrap.py`(M)、
+  `tests/test_claim.py`(M)、`tests/test_kaggle_lease.py`(M)、`reports/kaggle-claim-dataset-mount-fix-20261207.md`(A)。
+- 合入树定向测试（`/work/colab-lab` @ 9279b37）：
+
+```
+$ python3 -m pytest -q -p no:cacheprovider tests/test_kaggle_lease.py tests/test_claim.py
+103 passed in 18.19s
+$ python3 -m pytest -q -p no:cacheprovider tests/test_kaggle_lease.py -k dataset
+12 passed, 51 deselected in 0.58s
+```
+
+- 与复验基准（103 passed）一致。
+- 判定：**PASS**
 
 ## M2：双侧对账
 
-- 待执行。
+隔离 worktree（同机同解释器 Python 3.13.18 / pytest 8.4.2），命令
+`python3 -m pytest -q -p no:cacheprovider`：
+
+| 侧 | HEAD | 结果 | 耗时 |
+|---|---|---|---|
+| 前提 main | `b5d9650` | `25 failed, 1373 passed, 8 skipped` | 380.43s |
+| 合入树 | `9279b37` | `25 failed, 1378 passed, 8 skipped` | 1450.20s |
+
+失败集逐项对比（`grep '^FAILED' \| sort` 后 `diff`）：
+
+```
+$ diff /tmp/mg-base.failed /tmp/mg-merged.failed && echo SYMMETRIC-DIFF-EMPTY
+SYMMETRIC-DIFF-EMPTY
+$ wc -l /tmp/mg-base.failed /tmp/mg-merged.failed
+25 /tmp/mg-base.failed
+25 /tmp/mg-merged.failed
+```
+
+- 对称差 = **0**；两侧 25 个失败节点 id 完全一致（test_admin_app 1、test_colab_auth 7、
+  test_config 1、test_env_report 2、test_login_finish 3、test_login_start 4、
+  test_remote_runner 2、test_run_remote 5）。与复验基准 25F/1373P/8S vs 25F/1378P/8S 一致。
+- flaky 证伪（双侧隔离复跑，无 sleep/retry/Skip/放宽断言）：
+
+```
+# 合入树：只跑那 25 个节点 id
+$ python3 -m pytest -q -p no:cacheprovider <25 ids>
+25 failed in 3.23s        # 失败集逐项一致
+# 前提 main：同一做法
+25 failed / 失败集逐项一致（diff 为空，BASE-RERUN-IDENTICAL）
+```
+
+- 失败归因（双侧一致，非本刀引入）：21 个 `ModuleNotFoundError: No module named
+  'mcp_server_colab_exec'`（环境缺依赖）+ 4 个环境相关断言（`test_config` HOME 路径
+  `/tmp/.config/colab-lab` vs `/root/.config/colab-lab`、`test_env_report` 2 个键、
+  `test_admin_app` 可选依赖文案 `missing (not installed)`）。
+- 新增通过 5 个（1373→1378），与候选新增测试数一致。
+- 判定：**PASS**
 
 ## M3：语义抽查 + 密钥扫描
 
