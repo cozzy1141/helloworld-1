@@ -100,4 +100,13 @@ FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally - M...
 - `diff -u t3-recon/baseline-failures.txt t3-recon/branch-failures.txt` 原文：空（无输出，rc=0）。
 - `comm -3 t3-recon/baseline-failures.txt t3-recon/branch-failures.txt` 原文：空（无输出，rc=0）；门禁 symdiff=0。
 
+## Seg3c（T3 红项分类、flake 证伪与 main 漂移）
+
+- 红项分类（两侧完全一致）：`script-error` 21 条，均为 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`（可选依赖未安装，环境/脚本导入失败）；日志中同一异常行出现 21 次。
+- 红项分类（两侧完全一致）：`test-failure` 4 条，均为 `AssertionError`：`test_admin_app` 的 optional deps 状态、`test_config` 的 HOME `/tmp/.config` vs `/root/.config`、`test_env_report` 的 Python 3.11 前缀假设、`test_env_report` 的 `/content` 不存在假设。
+- 红项均非本次 bootstrap sha 改动引入：失败节点两侧逐字相同，`diff`/`comm -3` 对称差为空；新加 6 条 T2 测试在双侧全量中均通过。
+- flake 证伪：把全量失败集 25 个节点原样取出，在 base 与 branch 两个隔离 worktree 各重跑一次（同机同解释器）；base `rc=1` / `25 failed in 2.32s`，branch `rc=1` / `25 failed in 2.97s`。
+- 隔离重跑的 `comm -3 isolated-baseline-failures.txt isolated-branch-failures.txt` 原文：空（无输出，rc=0）；同一 blob 在不同隔离树中稳定失败，flake 假设被证伪。日志 `/work/colab-lab/t3-flake-{baseline,branch}.log`。
+- main 漂移说明：Seg3a push 后的 `ls-remote` 回读显示远端 main 从 Gate0 实测 `dc74195…` 前进到 `a7833ecd…`（session-backup gzip merge；改动面 `harness/session_backup_cron.sh` 与两份报告，和本次 bootstrap 三文件无交集）。T3 仍按 Gate0 锁定的前提 `dc74195…` 完成；T4 追加对 `a7833ecd…` 的 trial merge 复核，全程未写 main。
+
 BOOTSTRAP-SHA-HARDFAIL-PARTIAL
