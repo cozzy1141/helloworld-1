@@ -10,6 +10,10 @@
 # 直接 cp 可能拿到半事务）。只做本机快照；凭证库异地备份见
 # vault_backup_cron.sh。
 #
+# 恢复 codeg.db：先把快照里的 codeg.db.gz gunzip 到临时文件，用 sqlite3 对其
+# 执行 PRAGMA integrity_check 确认返回 ok（且行数/抽样数据无误）后再替换目标
+# 库；若某份快照因压缩失败回退为明文 codeg.db，则直接对该文件做同样校验。
+#
 # cron 示例（每 30 分钟，保留 24 份 ≈ 12 小时）：
 #   */30 * * * * /home/collin/colab-lab/harness/session_backup_cron.sh \
 #     >> "$HOME/.local/state/colab-lab/session-backup.log" 2>&1
@@ -72,15 +76,24 @@ snap() {  # snap <src> <name>
 snap "$HOME/.claude/projects" "claude-projects"
 snap "$HOME/.pi/agent/sessions" "pi-sessions"
 
-# —— 2) codeg.db：sqlite backup API，保证事务一致 ——
+# —— 2) codeg.db：sqlite backup API，保证事务一致；gzip -9 落盘省空间 ——
 if [ "$skip_db" != "1" ] && [ -f "$HOME/.local/share/codeg/codeg.db" ]; then
-  python3 - "$HOME/.local/share/codeg/codeg.db" "$out/codeg.db" <<'PY'
+  tmp_db="$out/.codeg.db.tmp"
+  python3 - "$HOME/.local/share/codeg/codeg.db" "$tmp_db" <<'PY'
 import sqlite3, sys
 src, dst = sys.argv[1], sys.argv[2]
 c = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
 with sqlite3.connect(dst) as d:
     c.backup(d)
 PY
+  if gzip -9 -c "$tmp_db" > "$out/codeg.db.gz"; then
+    rm -f "$tmp_db"
+  else
+    # 压缩失败不丢备份：删掉半成品 .gz，明文临时文件转正为 codeg.db。
+    echo "ERROR: gzip codeg.db failed; keeping plaintext codeg.db in $out" >&2
+    rm -f "$out/codeg.db.gz"
+    mv "$tmp_db" "$out/codeg.db"
+  fi
 fi
 
 # —— 3) 清单 ——
@@ -88,7 +101,8 @@ fi
   echo "created=$ts"
   echo "host=$(hostname)"
   echo "disk: $(du -sh "$out" | cut -f1) (apparent; 硬链接不重复计)"
-  for f in codeg.db pi-colab-sessions.tar.gz; do
+  # codeg.db.gz（正常）或 codeg.db（压缩失败回退）二选一，记录实际存在者。
+  for f in codeg.db.gz codeg.db pi-colab-sessions.tar.gz; do
     [ -f "$out/$f" ] && printf "%s  %s  %s\n" "$(sha256sum "$out/$f" | cut -d" " -f1)" "$(stat -c %s "$out/$f")" "$f"
   done
   for d in claude-projects pi-sessions; do
