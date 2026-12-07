@@ -65,3 +65,15 @@
 - pin 漂移定向（候选测试 `test_kernel_blocking_pin_drift_explicit_error`）：claude-agent-acp pin 改为 `f*64` → rc=1 且 expected/actual 打印；已含在 Seg1 的 6 passed。
 - credstage 四件语义无回归（合入树 fresh HOME 探针）：present → `dst_mode=0o600`、`ls_remote_rc=0`、`bytes=397`、`leaks_sentinel=false`；missing → `error_kind=RuntimeError`、`dst_exists=false`、`probe_rc=3`；真 git fresh HOME → `ls_remote_rc=0`、dst 在 fresh HOME 下、mode 0o600；前提树同探针 present/missing 结果一致。
 - 渲染透传：`render_kernel_blocking` 的 ARTIFACTS 行含 `required=False`、`class='adapter'`，两个 adapter 被 `_is_required_artifact` 判真，无回归。
+
+## Seg5 M3 合入 / 回读 / 残余风险 / 收尾
+- M3：push 前 ls-remote main 仍为 `6dbaa2a7368a47a56e7af1978c30aa0c18fcd397`（无漂移）；`git merge-base --is-ancestor 6dbaa2a 58b25a2` → rc=0；`git push origin 58b25a2004b8134eea60a3724d14ea2472111298:refs/heads/main` → rc=0（6dbaa2a..58b25a2 快进）。
+- 回读（rc=0）：`refs/heads/main 58b25a2004b8134eea60a3724d14ea2472111298`；合入分支同 SHA。证据分支保留：fix=`7a0cd65c39105b544506574fc7184affff879430`、verify=`eee11e687d612b2070900adb4fc157f3fbb9bfcd`。
+- 回滚点（前提 main 全 SHA）：`6dbaa2a7368a47a56e7af1978c30aa0c18fcd397`。
+- 报告分段提交：seg0 `e713e2ab…`、seg1 `1de547f4…`、seg2 `857c8de8…`、seg3 `68b6e7b3…`、seg4 `79287246…`、本段回读后完成；每段 ≤40 行，每段 push 后 ls-remote 回读。
+- 残余风险①：候选基座 aad9398 落后前提 main；本次按 6dbaa2a 重做 M1/M2（0 冲突、symdiff=0），未平移复验 V4（其试合基线 242770e）结论。
+- 残余风险②：双侧全量 rc=1 源自本机缺 mcp_server_colab_exec 与 HOME=/tmp 环境断言，25 失败双侧同因；未做真实部署端到端验收。
+- 残余风险③：sha 硬失败依赖声明 sha256 与 required/class 透传；若上游 manifest 删 sha 或将 adapter 降级为可选，保护面收缩（渲染透传测试已覆盖当前 manifest）。
+- 残余风险④：credstage `ls-remote` 仍只记录 rc 不阻断 bootstrap，凭据失效需 Gate0/外部门禁发现；本次未改网关凭据。
+- 纪律：未部署、未本地打包、未重启生产控制器/容器、未改网关凭据、未打印密钥/token/nonce 明文；只写合入分支与 main 的合入/报告提交；GHCR 车留给监督接力。
+- 完成标记：BOOTSTRAP-SHA-HARDFAIL-MERGE-DONE
