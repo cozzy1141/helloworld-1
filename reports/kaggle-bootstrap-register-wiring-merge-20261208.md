@@ -142,3 +142,22 @@ merge 单测 1 passed in 0.27s rc=0；merge 整文件首跑 1 failed, 106 passed
 merge 整文件复跑 107 passed, 23 subtests passed in 5.96s rc=0
 证伪：同 blob 同测两侧均可全绿，错误随运行漂移（前提全量/合入隔离各现一次），非真实 test-failure、非候选回归；剔除后 symdiff=空集。
 M2 verdict: PASS（真实 test-failure=0）
+
+## M3a — 合入树审计：diff 范围 / bootstrap 关键行（原文）
+
+$ git diff --name-status 32bf479aee297aa14716da1a7df56f193f5ae87e c940d23961301f154968e9bc478fe4a9afd569eb
+M	kaggle/bootstrap.py
+A	reports/kaggle-bootstrap-register-wiring-20261208.md
+A	tests/test_kaggle_bootstrap_register_wiring.py
+$ git diff --name-status 8d814ed HEAD（合入树，多一项本报告骨架）
+M	kaggle/bootstrap.py; A 上述实现报告; A 本报告; A 上述新测试
+bootstrap.py blob: candidate c940d239 = 合入树 = 13ab60c2f4b1fcaf43898e8a4f26418286d20afe
+关键行（合入树 kaggle/bootstrap.py，行号原文）：
+68: DEFAULT_REGISTER_NAME = "kaggle"
+69: CLAIM_BACKEND_TO_REGISTER_NAME = {"kaggle": "kaggle-probe"}
+252: return CLAIM_BACKEND_TO_REGISTER_NAME.get(backend, backend), "claim"
+253: return DEFAULT_REGISTER_NAME, "fallback"
+915-920: if CLAIM_LEASE_ID → env["BRIDGE_LEASE_ID"]=CLAIM_LEASE_ID; env["BRIDGE_RUNTIME_ID"]=CLAIM_LEASE_ID
+924: 无 lease_id 通道回退 env["BRIDGE_RUNTIME_ID"] = lease_id
+928-930: emit("__KAGGLE_REGISTER__", name=%s name_source=%s lease_source=%s)
+940-943: emit("__BRIDGE_LEASE__", json.dumps({"kind":"kaggle","id":lease_id,...}, sort_keys=True))
