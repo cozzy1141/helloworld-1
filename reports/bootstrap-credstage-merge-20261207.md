@@ -62,3 +62,10 @@
   FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
   FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
   FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
+## Seg4 M2（红项分类 / flake 证伪 / 定向抽查）
+- 红项分类（script-error vs test-failure）：22 项 script-error —— 21 项 ModuleNotFoundError: No module named 'mcp_server_colab_exec' + 1 项 optional-deps 断言（test_admin_app.py:811）；3 项 script-error —— HOME=/tmp 与期望 /root 路径断言（test_config.py:78、test_env_report.py:123/135）。双侧同因，非候选引入的 test-failure；本轮 test-failure=0。
+- flake 证伪（同 blob 隔离 worktree 固定 3 次复跑，无 sleep/retry/Skip/放宽断言）：红项 test_config defaults rc=1×6（双侧）、红项 admin_app optional-deps rc=1×6（双侧）；绿项 test_enospc_hardening.py::test_disk_guard_enospc_degrades_keeps_old_file_and_recovers rc=0×6（双侧）、test_bootstrap_credstage.py rc=0×3（merged）。红/绿均确定性，非 flake。
+- 注：首次绿项选择器沿用旧测试类 DiskWatermarkTest 导致 rc=4（node-id 不存在），已按同 blob 实际 collect 名更正重跑，rc=4 不计入测试失败。
+- 定向抽查（合入树 e98c075）：真 git fresh HOME → mode=0o600、helper_store=true、self_rc=0、verify_ls_remote_rc=0、probe_rc=0；V1 present → dst_mode=0o600、helper_store=true、ls_remote_calls=1、ls_rc=0、probe_rc=0；V1 missing → error_kind=RuntimeError、dst_exists=false、ls_remote_calls=0、probe_rc=3。
+- 对照（前提树 242770e）：V1 present / missing 均 has_snippet=false、bootstrap_calls_staging=false、probe_rc=2，复现缺口；合入树缺失路径 rc3 与前提 rc2 区分明确。
+- 定向测试：候选 9/9 rc=0；既有路径回归子集 125 passed rc=0。M2 PASS。
