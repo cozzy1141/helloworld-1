@@ -65,4 +65,33 @@
 4. `test_newer_manual_control_is_not_overwritten`：内存 8664/colab-a，人工写
    8665/colab-i；本轮 draining 交接后 target 与 generation 均保持 8665。
 
+## 4. 双边对账（候选分支 vs 同步 main 577345d）
+
+两侧命令均为 `python3 -m pytest -q -p no:randomly -rf tests`，顺序执行，
+长跑 detached + 日志轮询，无同 blob 时序 flake。原始日志：
+`/tmp/rotation-proxy-target-20261208/evidence/{candidate,baseline}-full.log(.rc)`。
+
+```text
+候选 HEAD   = 4c59ec136a20ee8cc5e4766360daaf92205e65cd
+基线 HEAD   = 577345d08fd1dde24b9c6793bb4deb4bad8a52c1
+CANDIDATE_RC=1  BASELINE_RC=1
+CANDIDATE_FAIL_COUNT=25  BASELINE_FAIL_COUNT=25
+候选尾行：25 failed, 1449 passed, 8 skipped, 60 subtests passed in 407.02s (0:06:47)
+基线尾行：25 failed, 1445 passed, 8 skipped, 60 subtests passed in 397.98s (0:06:37)
+```
+
+失败集对称差原文（先 `grep '^FAILED ' … | sed 's/ - .*//' | sort`，再 `comm -3`）：
+
+```text
+--- candidate-only (comm -23) ---
+--- baseline-only (comm -13) ---
+--- symmetric difference (comm -3) ---
+--- symdiff line count ---
+0
+```
+
+即对称差为空；新增失败 = 0。两侧 25 个失败同名同因（缺
+`mcp_server_colab_exec` / `httpx` 可选依赖与环境相关断言），与本次改动无关。
+候选多出的 4 passed 即 §3 新增用例。
+
 <!-- SECTIONS-PENDING -->
