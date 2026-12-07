@@ -56,3 +56,32 @@ $ cat m2-merge.rc /work/step6-logs/m2-merge.rc → 1
 E 行分类（两侧原文逐条，均 script-error/环境类，test-failure=0）：
 BASE: 21× ModuleNotFoundError: No module named 'mcp_server_colab_exec'; 1× 'missing' unexpectedly found in 'missing (not installed)' : mcp_server_colab_exec; 1× AssertionError: PosixPath('/tmp/.config/colab-lab') != PosixPath('/root/.config/colab-lab'); 1× AssertionError: False is not true; 1× AssertionError: True is not false; 1× OSError: [Errno 39] Directory not empty: '/tmp/tmp089_7fbm'
 MERGE: 上述 25 条中除 Errno 39 外逐字一致（21× 缺模块 + 4× 环境断言）；无新增红项
+
+## M2b — 前提树失败集原文（26 行；25 条为预期红/环境类，1 条为证伪 flake）
+$ grep "^FAILED " m2-base.log | sed "s/ - .*$//" | sort -u
+FAILED tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh
+FAILED tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+FAILED tests/test_env_report.py::CollectHostTest::test_keys_present
+FAILED tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+FAILED tests/test_executor_lease.py::LeaseManagerTest::test_maybe_rotate_switches_before_expiry
+FAILED tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2
+FAILED tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2
+FAILED tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2
+FAILED tests/test_login_start.py::PkceTest::test_charset_and_length
+FAILED tests/test_login_start.py::PkceTest::test_pair_consistent
+FAILED tests/test_login_start.py::PkceTest::test_random_each_time
+FAILED tests/test_login_start.py::PkceTest::test_redirect_uri
+FAILED tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases
+FAILED tests/test_remote_runner.py::RunCodeTest::test_success_releases
+FAILED tests/test_run_remote.py::MainTest::test_main_artifact_written
+FAILED tests/test_run_remote.py::MainTest::test_main_remote_failure_rc
+FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
+FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
+FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
