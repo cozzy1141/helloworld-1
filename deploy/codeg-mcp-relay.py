@@ -19,6 +19,9 @@ import sys
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import executor_target  # 配置驱动的执行端目标解析（复用 executor-link 配置面）
+
 LISTEN = os.environ.get("CODEG_MCP_RELAY_LISTEN", "127.0.0.1:18990")
 SECRET_FILE = os.environ.get("CODEG_MCP_RELAY_SECRET_FILE",
                              "/home/collin/.local/state/bridge/mcp-relay.secret")
@@ -33,6 +36,29 @@ ALLOWED_FLAGS = {
     "--features", "--custom-agents", "--disabled-agents",
 }
 REQUIRED_FLAGS = {"--parent-connection-id", "--socket-path", "--token", "--parent-pid"}
+
+
+def resolve_executor():
+    """codeg-mcp 子进程的 BRIDGE_EXECUTOR：不写死旧执行端。
+
+    codeg-mcp 是单执行端语义（一个 codeg 对应一台执行端）。目标来源优先级：
+      1. 环境变量 BRIDGE_EXECUTOR（显式覆盖，无写死默认）；
+      2. executor-link 配置：恰好一个 target 时用其 ssh 目的地；
+         无 target -> 空串（不设置，绝不回落到写死主机）；
+         多个 target -> 用第一个并告警（单执行端语义下的歧义）。
+    配置非法时 fail-closed：返回 None，调用方拒绝 spawn。
+    """
+    try:
+        targets = executor_target.resolve_targets()
+    except executor_target.ConfigError as e:
+        log("executor config invalid (fail-closed): %s" % e)
+        return None
+    if not targets:
+        return ""
+    if len(targets) > 1:
+        log("multiple executor targets configured (%d); relay is single-executor, "
+            "using first %s" % (len(targets), targets[0]["dest"]))
+    return targets[0]["dest"]
 
 
 def log(msg):
@@ -145,16 +171,24 @@ def handle(conn, addr, errlog):
             log("reject %s: bad home" % label)
             return
         log("spawn %s cwd=%s %s" % (label, cwd or "-", redact(args)))
+        executor = resolve_executor()
+        if executor is None:
+            # fail-closed：配置非法，拒绝 spawn（不带着半截配置继续）。
+            log("reject %s: executor config invalid" % label)
+            return
+        env = {"HOME": "/home/collin", "PATH": "/usr/local/bin:/usr/bin:/bin",
+               "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+               "CODEG_MCP_BIN": "/usr/local/bin/codeg-mcp",
+               "CODEG_BRIDGE_CONFIG": "/home/collin/.config/bridge/backends.json",
+               "CODEG_REMOTE_CWD": cwd, "CODEG_REMOTE_HOME": home}
+        if executor:
+            # 目标来自配置/显式 env；无目标时不设置（不写死旧执行端）。
+            env["BRIDGE_EXECUTOR"] = executor
         child = subprocess.Popen(
             [MCP_BIN] + args,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
             bufsize=0, close_fds=True, cwd="/home/collin",
-            env={"HOME": "/home/collin", "PATH": "/usr/local/bin:/usr/bin:/bin",
-                 "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
-                 "CODEG_MCP_BIN": "/usr/local/bin/codeg-mcp",
-                 "CODEG_BRIDGE_CONFIG": "/home/collin/.config/bridge/backends.json",
-                 "BRIDGE_EXECUTOR": "root@8.219.203.228",
-                 "CODEG_REMOTE_CWD": cwd, "CODEG_REMOTE_HOME": home},
+            env=env,
         )
         if rest:
             child.stdin.write(rest)
