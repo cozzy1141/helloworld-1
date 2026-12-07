@@ -425,8 +425,8 @@ def publish_status(
 
     ``status_dir`` 可为目录或完整 ``.json`` 文件路径。事件由新旧快照差分
     自动生成（onboard/register/drain/offboard/health），``events`` 参数可
-    追加发布方显式事件（migrate/error 等）。写失败抛 OSError，由调用方决定
-    是否吞掉（控制器发布失败不应影响租约本身，调用方需捕获）。
+    追加发布方显式事件（migrate/error 等）。写走 disk_guard：ENOSPC 重试耗尽
+    后降级内存态并返回（不抛），磁盘恢复后由下一次发布自动补写。
     """
     provider_name = str(provider or "").strip().lower()
     if not valid_provider_name(provider_name):
@@ -476,7 +476,11 @@ def publish_status(
         "events": (prev_events + new_events)[-MAX_EVENTS:],
     }
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # 满盘时建目录也可能失败：交给容错封装降级内存态，不阻断发布。
+        pass
     # 容错封装原子写：ENOSPC 时降级内存态（不抛），恢复后自动补写；仍返回 doc 供调用方使用。
     _writer_for(path).write(doc)
 

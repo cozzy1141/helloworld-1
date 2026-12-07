@@ -27,3 +27,14 @@
 - T3：双侧全量 pytest 对账 + 同 blob flake 隔离重跑证伪。
 - T4：trial merge rc=0（KA-maint 在飞，正式合入须 rebase 复核）。
 - T5：报告定稿（机制 / 改动面 / 证据 / 对账原文 / 残余风险）。
+
+## T2 集成收尾与确定性注入测试（本接续完成）
+
+- 新增 `tests/test_enospc_hardening.py`（5 例，0.73s 全绿）：假时钟/假 sleep 注入，断言退避序列 `[0.5,1,2,4]`；无 sleep/retry/skip/放宽断言。
+  1. `disk_guard` 降级期旧文件逐字节不变、tmp 清理、poll 补写 + 降级区间记录。
+  2. `NonceStore` 满盘 consume 成功且二次拒绝，恢复后 `used=True` 落盘。
+  3. `SurvivalEventLog` pending 事件内存幂等，恢复后按序 flush。
+  4. `provider_status` 降级期 offboard 只生成一次，后续 tick 不重发；恢复后文件仅一条 offboard。
+  5. `KaggleLeaseController.reconcile` 满盘 tick 不抛、状态文件保持旧版、内存态推进 ACTIVE；恢复 tick 补写且轮询继续。
+- 集成收尾：`claim.NonceStore._transaction` / `provider_status.publish_status` 的 `parent.mkdir` 也纳入 ENOSPC 容错（不抛，交给 writer 降级）；同步修正 publish 文档契约。
+- 局部验证：`test_enospc_hardening + test_claim + test_kaggle_lease + test_survival_log + test_provider_lifecycle` = 141 passed（29.62s）。

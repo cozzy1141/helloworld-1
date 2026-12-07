@@ -142,7 +142,11 @@ class NonceStore:
         容错封装（降级内存态），单进程控制器下语义不变。
         """
         parent = self.path.parent
-        parent.mkdir(parents=True, exist_ok=True)
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # 满盘时建目录也可能失败：读-改-写仍交给容错封装（内存态接管）。
+            pass
         try:
             os.chmod(parent, 0o700)
         except OSError:
