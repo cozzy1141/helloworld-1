@@ -14,3 +14,14 @@
   f90aa605ba89b15d6084c22d0a87db7c98380c07  refs/heads/fix/bootstrap-credstage-20261207
   a53b5ae9a411b148e76dea27fa9bb07350fb1b7c  refs/heads/verify/bootstrap-credstage-step6-20261207
 - 三头与题面逐字一致；merge/bootstrap-credstage-20261207 推送前不存在。Gate0 PASS。
+## Seg1 M1（试合入 + 合入树四件语义核对）
+- 合入分支 merge/bootstrap-credstage-20261207 自前提 main 242770e 切出；`git merge --no-ff --no-edit` 候选 f90aa60 → merge_rc=0（ort 策略，无冲突）。
+- 冲突处置：`git diff --name-only --diff-filter=U` → 空（count=0），无需逐文件人工处置，双侧语义原样保留。
+- 合入树 vs 第一父 diff 仅 4 文件（+352 行）：harness/colab_templates.py、harness/provider_bootstrap.py、tests/test_bootstrap_credstage.py、reports/bootstrap-credstage-20261207.md；对既有两文件删除行数=0。
+- main 侧语义在位：executor_lease 的 disk_guard/ResilientStateWriter 接线、kaggle_lease 的 nonce_dataset_slug_suffix/nonce_dataset_unique/output_dir.rglob("*") 挂载 claim 修复标记、session_backup_cron.sh 的 gzip -9 均保留。
+- 语义① fresh HOME 自动 staging + mode 0600：真 git 探针 RESULT_JSON bytes=397、mode=0o600、dst=.../.config/git/credentials，probe_rc=0；V1 假 git 探针 home_has_config_git_before=false、dst_mode=0o600、probe_rc=0。
+- 语义② helper=store + ls-remote rc0：fresh HOME 下 .gitconfig 命中 store，真 git `ls-remote <显式远端> HEAD` rc=0（自证 self_rc=0 + 独立复核 verify_ls_remote_rc=0）；假 git 探针 ls_remote_calls=1、只记 rc、SENTINEL stderr 未泄漏。
+- 语义③ staging 缺失硬失败 rc3：V1 假 git 探针 error_kind=RuntimeError、staging_missing=true、dst_exists=false、ls_remote_calls=0、probe_rc=3，无静默放行；候选定向单测 test_missing_staging_fails_explicitly 同证。
+- 语义④ 既有 bootstrap 无回归：候选定向 9 passed rc=0；回归子集 provider_bootstrap+kaggle_lease+claim+enospc_hardening 125 passed rc=0；bundle 校验/挂载 glob 相关既有代码零删除。
+- 合入 commit：e98c07501e3ab801e950ba5d6676ec3947c6eb0b（父 242770e + f90aa60）。
+- 合入分支已 push 并 ls-remote 回读：e98c07501e3ab801e950ba5d6676ec3947c6eb0b refs/heads/merge/bootstrap-credstage-20261207（rc=0，与本地一致）。M1 PASS。
