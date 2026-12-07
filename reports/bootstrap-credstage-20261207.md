@@ -49,3 +49,12 @@
 - 分支侧：→ **rc=1**，`25 failed, 1387 passed, 8 skipped in 907.23s`
 - 失败集逐行 diff：**对称差 = 0**（`diff` 无输出）；分支新增测试文件 0 失败
 - 红项分类：25 项全部为 script-error `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`（本租约缺该可选模块），双侧同源、main 基线自带，与本改动无关；无 test-failure 新增
+
+## Seg4 新租约预期行为、人工 sync push 退役说明、回滚
+
+- 新租约预期行为：bootstrap 载荷在执行端启动后即完成 staging——`mkdir -p ~/.config/git`、从既有通道落点（`/work/credstage` 或 sync push 目标 `/work/gitcred-stage`）复制凭据到 `~/.config/git/credentials`（0600）、`credential.helper=store`、`ls-remote` 显式远端自证（日志只记 rc）。lane Gate0 届时只需复核落位与 rc，无需等待/手工触发 sync push；若 staging 完全缺失，bootstrap 当场明确失败（非零退出 + `__BRIDGE_ERROR__ gitcred staging failed`），不再把 BLOCKED 延后到 lane
+- 人工 sync push 退役说明：合入后，sync push 仍保留为 staging 的**来源通道**（控制面→执行端投递），但不再需要人工补投来救 Gate0——bootstrap 自己完成落位与自证；人工“为救 Gate0 而手工 sync push”的操作可退役
+- 回滚法： revert 本分支提交即可（片段为独立常量，colab 模板与 kernel-blocking 渲染各一处拼接点）；generic 路径默认关闭，回滚不影响 resident provider。不改 main、不部署、不改网关凭据
+- 完成判定：远端分支含全部提交（`32da599`+报告终稿）、失败集与基线一致（对称差 0）、测试证据在案、文末 marker
+
+BOOTSTRAP-CREDSTAGE-DONE
