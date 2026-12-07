@@ -1,0 +1,29 @@
+# 控制器 ENOSPC 韧性硬化（接续完成 · branch-only）
+
+> 前任 conv4047 18:10 Stream-ended 重试耗尽死亡；本分支检查点完整，从 `13c2a31` 接续，不重做已完成部分。
+
+- 分支：`fix/controller-enospc-20261207` @ `13c2a3182942a4b4d55f381daf299541bda713d6`
+- 前提 main：`647e54a09af7df7083854e130689b650dfa9d42d`
+- 远端（显式）：https://github.com/stickland1101/colab-lab.git
+- Gate0：`git ls-remote` 双头 rc=0，main/分支头与上列逐字一致（未从租约文件推断）。凭据 `~/.config/git/credentials` 0600 + `credential.helper=store`。
+- 纪律：branch-only，不合入 main、不重启控制器、不推 kernel；长测试脱离运行 + 轮询日志。
+
+## T1 分支现状盘点（接续起点）
+
+已完成（分支已有 7 提交，工作树干净）：
+
+1. `9b430b0` 骨架报告 `reports/controller-enospc-20261207.md`
+2. `441279f` 新增 `harness/disk_guard.py`：原子写 tmp+fsync+replace、ENOSPC/EDQUOT 指数退避、降级内存态、只读轮询恢复补写、降级区间记录；时钟/sleep 可注入。
+3. `89439c9` `harness/kaggle_lease.py`：LeaseStore/StartBudget/发布走 disk_guard；reconcile 每 tick 调 `survival_log.poll_recovery()`。
+4. `4095da1` `harness/claim.py`：NonceStore 写走 disk_guard；锁文件打不开时退化为无锁执行，已确认 consume 内存态不丢。
+5. `c47bb6a` `harness/survival_log.py`：ENOSPC 降级 append（内存 pending + seq 索引）、只读轮询补写、`events()` 合并内存态、poll/disk_status API。
+6. `a155afd` `harness/rotation_controller.py`：`_atomic_write_json` 委托 disk_guard；控制器状态写走 writer；快照含 `disk_guard` 降级状态。
+7. `13c2a31` `harness/provider_status.py`：发布走 writer，降级以内存态为 prev 做事件差分（offboard 不刷屏）；`publish()` 返回 bool。
+
+未完成（本次接续范围）：
+
+- T2：确定性 ENOSPC 注入测试（无 sleep/retry/skip/放宽断言）；证明不崩、状态不损坏、恢复后继续 tick。
+- T2b：集成收尾核对（`parent.mkdir` 等仍可能在满盘抛错处；offboard 去重断言）。
+- T3：双侧全量 pytest 对账 + 同 blob flake 隔离重跑证伪。
+- T4：trial merge rc=0（KA-maint 在飞，正式合入须 rebase 复核）。
+- T5：报告定稿（机制 / 改动面 / 证据 / 对账原文 / 残余风险）。
