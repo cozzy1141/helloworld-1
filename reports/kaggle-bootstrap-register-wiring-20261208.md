@@ -124,3 +124,31 @@ $ python3 -m py_compile kaggle/bootstrap.py tests/test_kaggle_bootstrap_register
 [rc=0]
 ```
 前提 FAIL 集合 4F1P → 修复后 5P；token 隔离项前提已绿，作为零回归锚点。
+
+## 双侧对账（全量 pytest，后台跑 + 轮询）
+
+前提树：`git worktree add /work/colab-lab-main 32bf479`（main 实测头）；
+分支树：`/work/colab-lab-work`（本分支头 `2ca7f09`）。同环境同时后台跑：
+```
+$ python3 -m pytest -q --tb=line > /tmp/pytest-<side>.log 2>&1; echo $? > /tmp/pytest-<side>.rc
+```
+轮询约 13 分钟后双侧 rc 落盘。
+
+| 树 | rc | 结果行原文 |
+| --- | --- | --- |
+| main 32bf479 | 1 | `25 failed, 1430 passed, 8 skipped, 60 subtests passed in 787.44s (0:13:07)` |
+| 分支 2ca7f09 | 1 | `25 failed, 1435 passed, 8 skipped, 60 subtests passed in 789.00s (0:13:08)` |
+
+失败集（逐条 FAILED 行，去原因后缀）：
+```
+$ grep '^FAILED ' ... | sed 's/ - .*//' | sort > /tmp/fail-{main,branch}.txt
+$ diff /tmp/fail-main.txt /tmp/fail-branch.txt && echo SYMDIFF_EMPTY
+SYMDIFF_EMPTY
+```
+双侧 25F 逐条一致；分支 passed +5 = 新增 5 项测试全绿（前提 4F1P → 修复 5P，单独标注：
+新测试前提 FAIL 预期红、改后绿；其中 token 隔离项前提即绿作为零回归锚点）。
+
+红项分类（双侧 E 行逐字一致）：21× `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`
++ 4× `AssertionError`（admin_app optional-deps 状态、config HOME=/tmp 路径、
+env_report 宿主键 2 项）= 25 条均为 **script-error/环境类**；**test-failure=0**。
+无单侧独有失败，无需 flake 证伪；symdiff 空 → 本分支未引入回归。
