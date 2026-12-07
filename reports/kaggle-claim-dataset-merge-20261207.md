@@ -180,7 +180,9 @@ rc=0
 ```
 
 - main 快进 `b5d9650 → c3f5f81`（含合入 commit `9279b37`），`main == 合入头`，回读一致。
-- 本报告终版随后提交并推 main（二次回读见下）。
+- 本报告终版随后提交并推 main；终版推送后二次回读 `refs/heads/main` 与
+  `refs/heads/merge/kaggle-claim-dataset-mount-20261207` **完全相等、rc=0**
+  （为避免自指循环，报告不内嵌自身提交 sha；终版 main 头以本次回读输出为准）。
 
 ### 部署交接（本刀不执行，由监督/部署车判定）
 
