@@ -104,3 +104,16 @@ branch  vet rc=0  branch  test rc=0
 
 - symdiff rc=0（`comm -3` 亦无输出，rc=0）。首轮全量曾见分支侧 `TestRelayDisconnectLogsLiveStreams` 偶发超时；
   两侧定点各跑 5 次全 PASS，最终一轮全量干净，判定为负载相关 flake、与本改动无关。
+
+## 残余风险
+
+- name→lease_files 映射在 `newRelayGroup` 创建时固定；策略热变更 `lease_file` 或新增 name 不会即时刷新
+  （与既有 `LeaseFiles` 同生命周期），需重建/重启 relay group 后生效。
+- 执行端并行 lane 必须以 `-name kaggle-probe` + 租约 ID 注册；若仍用旧 name 或缺 lease，仍按既有语义拒绝。
+  本 lane 未做真实部署/端到端联调验证。
+- 同一租约文件内复用同一 ID 的多槽位按 ID 视为同一身份（目标语义：ID 即绑定凭证），Backend 仅作槽位身份记录。
+- `LeaseGrace` 仍由 `BRIDGE_RELAY_LEASE_GRACE` 全局控制；本次仅验证关态，开态缺省 lease 放行逻辑未改。
+- 落点后端：pi-remote 租约名 `colab-a`，hostname `62a424b03b68`（本机 `hostname` 自证；与并行 lane 同落点）。
+- 纪律：未合 main、未部署、未重启控制器；只改 relay 校验代码/测试与分支报告。
+
+BRIDGE-RELAY-LEASE-4TO1-DONE
