@@ -86,3 +86,11 @@
 - ls-remote 回读 main == 9bff3c3cefd05d20026a492eb750723830b45923（rc=0，与合入 commit 逐字一致）。
 - 回滚点（前提 main 全 SHA）：a7833ecd60c99b6e43f7f16821721e755b4d8156。
 - 证据分支保留：fix/controller-enospc-20261207、verify/controller-enospc-step6-20261207 未删除；merge/controller-enospc-20261207 保留。
+
+## Seg5 残余风险与收尾
+- 残余风险①：11:05 事故根因未完全证实 —— 仅时间相关性与截断 traceback 证据，无磁盘遥测/核心转储；本次为预防性硬化，不宣称已证实根因。
+- 残余风险②：降级态仅进程内存权威，恢复前重启会丢未落盘事件（V2 实测 pending 丢失）；建议后续加持久化 pending 队列 / WAL。
+- 残余风险③：非 ENOSPC 错误（EACCES/EIO 等）同样走退避降级路径；除 rotation 的 disk_write_failed 告警外，kaggle/claim/provider_status/survival_log 侧无显式 errno 分流告警，建议按 errno 分类。
+- 其余已知限制：候选基座 aad9398 落后前提 main，本次已按 a7833ec 复核语义（M1 双侧标记在位、M2 全量 symdiff=0）；双侧全量 rc=1 由本机缺 mcp_server_colab_exec 与 HOME 环境导致，双侧同因。
+- 纪律：未部署、未本地打包、未重启生产控制器/容器、未改网关凭据、未打印密钥/token/nonce 明文；只写合入分支与 main 的合入/报告提交；证据分支保留。
+- 完成标记：CONTROLLER-ENOSPC-MERGE-DONE
