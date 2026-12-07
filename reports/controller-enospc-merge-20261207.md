@@ -15,3 +15,19 @@
   909f226e4ad5af44d9ce09c412cb8c420b6f581b	refs/heads/fix/controller-enospc-20261207
   f1edd8fb0570f7f33f035b120a4e30ac1dc4eafd	refs/heads/verify/controller-enospc-step6-20261207
 - 三头与题面逐字一致；merge/controller-enospc-20261207 推送前不存在。Gate0 PASS。
+
+## Seg1 M1（试合入 + 合入树五件语义核对）
+- 合入分支：merge/controller-enospc-20261207 自前提 main a7833ec 切出；`git merge --no-ff --no-edit origin/fix/controller-enospc-20261207` → merge_rc=0，`Merge made by the 'ort' strategy.`。
+- 冲突：`git diff --name-only --diff-filter=U` → 空（count=0）；唯一重叠文件 harness/kaggle_lease.py 由 ort 自动合并，无需手工处置。
+- 双侧语义保留（合并树 vs 第一父 a7833ec 的 diff 仅 9 文件，均为候选引入面）：
+  - main 侧 kaggle_lease 挂载修复标记全部在位：DEFAULT_UNIQUE_NONCE_DATASET、nonce_dataset_unique、nonce_dataset_slug_suffix/nonce_dataset_slug、dataset_slug(slot,suffix)、output_dir.rglob("*") claim 匹配、slug_suffix 接线；executor_lease/serve_client/session_backup 等非重叠文件保持 main 原样。
+  - 候选侧 disk_guard 接线在位：import disk_guard as dg、ResilientStateWriter（LeaseStore/StartBudget/publish）、atomic_write_json 委托。
+- 五件语义核对（合并树实跑/审计）：
+  1) 原子写 fsync 与 os.replace 两处注入 ENOSPC：旧文件逐字节不变、tmp 清理（finally: tmp.unlink()）；disk_guard.atomic_write_bytes 覆盖。
+  2) ENOSPC 降级内存权威 + 退避序列精确：BACKOFF=[0.5,1,2,4]，tick 不抛、_load 取 memory 权威态、disk_status.degraded=true。
+  3) 恢复后补写最新文档：poll() 探测成功把 memory 最新 doc 落盘，intervals 记录 degraded_from/recovered_at/probe_attempts。
+  4) offboard/seq 无丢失无重复：provider_status 以内存态差分，降级期 offboard 仅 1 条；survival_log pending seq 幂等，恢复补写无重复。
+  5) rotation 契约保留：DiskWatermarkTest::test_write_failure_is_alerted_retried_and_does_not_block_tick 双侧 rc=0；max_retries=0 保留 _atomic_write_json 注入接缝，首失败 disk_write_failed + pending_disk_writes=2，下一 tick 补写。
+- 合并树定向测试：`pytest tests/test_enospc_hardening.py -q` → rc=0，5 passed；交叉 `pytest tests/test_kaggle_lease.py tests/test_claim.py + rotation 契约项` → rc=0，107 passed。
+- 合入 commit：9bff3c3cefd05d20026a492eb750723830b45923（父 a7833ec + 909f226）。
+- 合入分支已 push 并 ls-remote 回读：9bff3c3cefd05d20026a492eb750723830b45923 refs/heads/merge/controller-enospc-20261207（rc=0，与本地一致）。M1 PASS。
