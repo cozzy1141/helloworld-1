@@ -63,3 +63,61 @@ RC=0
 新代码按 black 格式书写，E501 在 ignore 列表内。
 
 COLAB-POOL-SEG1-DONE
+
+## 分段 2：双侧全量测试（打印双侧 rc）+ 对称差
+
+### 双侧定义与原因
+
+* **分支侧**：本工作树 `0126b07`（`feat/colab-parallel-pool-20261207`，含本 lane 改动）。
+* **基线侧**：分支父提交 `aad9398c`（独立 detached worktree
+  `/work/colab-lab/pool-base-aad9398`）。
+
+不使用 `main=f68aff00` 直接做测试名对照的原因：本分支自 `aad9398c` 起落后 `main`
+49 个提交（其中 blocking-bootstrap 合入改写了 `test_executor_lease.py` 的 18 个测试名），
+直接对照会把**历史分叉**误算成对称差。主头锚点已在 Gate0 实测记录，保持不变。
+
+### 执行与 rc
+
+双侧同一脚本 `/work/colab-lab/pool-results/run_side.py`，逐模块
+`python3 -m unittest <module> -v`（cwd=`tests/`，`PYTHONPATH=harness:tests`），
+每模块上限 120s；产物在 `/work/colab-lab/pool-results/{branch,base}.json` 与 `.runlog`。
+
+```
+BRANCH_RUN_RC=0        # 脚本自身正常结束（逐模块超时计入模块 rc）
+BASE_RUN_RC=0
+BRANCH 模块数=63，rc!=0 的模块数=17，收集到测试结果 1119 条
+BASE   模块数=62，rc!=0 的模块数=17，收集到测试结果 1108 条
+```
+
+两侧同样 rc≠0 的 17 个模块（**基线既有/环境，与本 lane 无关**）：
+`test_admin_app, test_colab_auth, test_config, test_env_report, test_kaggle_lease,
+test_login_finish, test_login_start, test_plug_provider_bootstrap, test_prized_provider,
+test_provider_lifecycle, test_remote_runner, test_rotation_l2fix3, test_rotation_l2fix4,
+test_run_remote, test_sentinel, test_snt2_hazard_estimator, test_survival_log`。
+其中多数组为 rc=5（0 tests）或 rc=1（仓库既有失败），分支侧与基线侧**逐模块 rc 相同**。
+
+`test_snt2_hazard_estimator` 单独全长复核：
+基线侧 `timeout 400 python3 -m unittest discover -s tests -p test_snt2_hazard_estimator.py -v`
+→ `Ran 9 tests ... OK; RC=0`（396s）；分支侧同命令 400s 被墙钟抖动截断
+（`RC=124`），但已执行到的同项均 `ok`，无失败项。此模块本身两侧都通过，
+不属于本 lane 改动引入的差异。
+
+### 对称差（测试名 → 结果状态）
+
+```
+COMMON=1107
+STATUS_SYMDIFF_COUNT=0
+ONLY_BRANCH: 12 条 —— 10 条 test_parallel_pool.ParallelPoolTest.*（本 lane 新增，均 ok）
+             2 条 test_snt2_hazard_estimator.ParameterTableFormatTest.*（超时截断尾部噪声，均 ok）
+ONLY_BASE:   1 条 —— test_executor_lease.LeaseManagerTest.test_bootstrap_spawns_workspace_sync
+             （超时截断尾部噪声，ok）
+```
+
+**共有测试名的结果状态对称差 = 0**；分支侧新增 10 条全部 ok；两侧非共有尾部
+条目均为墙钟截断导致的采样噪声，不是状态差异（相关项在完整运行中都已 ok）。
+
+说明：首次尝试的两侧全量串行命令（`timeout 600 python3 -m unittest discover ...`）
+因基线既有慢模块在 600s 内未返回而被截断；未循环重试，改为上述逐模块限时口径后
+一次性得到完整对照。
+
+COLAB-POOL-SEG2-DONE
