@@ -1,0 +1,35 @@
+{
+  "method": "OUT=<isolated> bash tests/run_oa_wave3_full_suite.sh; TAP names stripped of # SKIP suffix",
+  "candidate": {
+    "tree": "HEAD of merge/oa-gapq5-20261207 (pre-report tip faa4475)",
+    "tests": 713,
+    "pass": 712,
+    "fail": 0,
+    "skip": 1
+  },
+  "main": {
+    "tree": "12856dd80ed4e9ecac9eabd70fa96f681a287079",
+    "tests": 700,
+    "pass": 699,
+    "fail": 0,
+    "skip": 1
+  },
+  "fail_symdiff": [],
+  "skip_symdiff": [],
+  "only_cand": [
+    "E1: reload -> generate OK -> thinking change -> generate OK (no vault eviction)",
+    "E2: gateway-base patch after reload does not evict the vault entry",
+    "E3: explicit clear of the API-key field still overwrites the vault entry (K4 face)",
+    "Q5 acceptance ① (turn): a supported non-off level reaches the stream options verbatim",
+    "Q5 acceptance ① (turn): unsupported model falls back to off with a structured notice",
+    "Q5 acceptance ② (session): currentThinkingLevel is active-branch aware",
+    "Q5 acceptance ② (session): producer entry lands in JSONL and replay restores the level",
+    "Q5 acceptance ③: level persists across reload while apiKey stays memory-only",
+    "Q5 live path: panel select persists, appends the entry, and the proxy envelope carries the level",
+    "Q5 options: reasoning models offer the full ladder, others only off; catalog flag flows to ModelOption",
+    "Q5 resolveThinkingLevel: pi-ai clamp matrix (supported verbatim, unsupported structured)",
+    "Q5 settings shapes: legacy/invalid payloads load as off; persisted projection is exact",
+    "Q5 settings: default is off and only the documented ladder is accepted"
+  ],
+  "only_main": []
+}

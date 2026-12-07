@@ -1,0 +1,8 @@
+static gates (merged tip faa4475, pre-report):
+conflict markers in src/tests: 0
+resolveThinkingLevel defs: 1
+thinkingLevel: thinkingResolution.resolved: 1
+reasoning: explicit forwarding: 1 (src/agent/turn.ts:360)
+config.prepareNextTurn =: 1 (Q1 refresh -> Q4 compaction -> single {messages,tools})
+wave3: thinking-level-select=1 get generationTools()=1 skipTool=1 apiKeyExplicit=3
+vault guard literal (options?.apiKeyExplicit || next.apiKey)=1
