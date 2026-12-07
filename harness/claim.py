@@ -33,13 +33,14 @@ import secrets
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 HARNESS_DIR = Path(__file__).resolve().parent
 if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
 
 import config  # noqa: E402
+import disk_guard as dg  # noqa: E402
 
 try:  # Linux 容器内一定有；其它平台退化为进程内锁
     import fcntl
@@ -73,13 +74,26 @@ def _as_float(value: Any, default: float) -> float:
 class NonceStore:
     """nonce 的签发与一次性领取。路径注入以便测试；默认落在状态目录。"""
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        now: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.path = Path(path) if path else config.state_dir() / STORE_FILENAME
         self._lock_path = self.path.with_name(self.path.name + ".lock")
+        #: ENOSPC 容错写封装：降级时以内存态为准，已确认的 consume 不丢。
+        self._writer = dg.ResilientStateWriter(
+            self.path, label=STORE_FILENAME, now=now, sleep=sleep, monotonic=monotonic
+        )
 
     # —— 存储 ——
 
     def _load(self) -> dict[str, Any]:
+        if self._writer.degraded and self._writer.memory is not None:
+            return self._normalize(self._writer.memory)
         try:
             raw = self.path.read_text()
         except FileNotFoundError:
@@ -90,6 +104,10 @@ class NonceStore:
             doc = json.loads(raw)
         except ValueError:
             return {"version": STORE_VERSION, "nonces": {}}
+        return self._normalize(doc)
+
+    @staticmethod
+    def _normalize(doc: Any) -> dict[str, Any]:
         if not isinstance(doc, dict):
             return {"version": STORE_VERSION, "nonces": {}}
         nonces = doc.get("nonces")
@@ -111,34 +129,30 @@ class NonceStore:
         return {"version": STORE_VERSION, "nonces": clean}
 
     def _save(self, doc: dict[str, Any]) -> None:
-        parent = self.path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        data = json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
+        # ENOSPC 时指数退避重试，仍失败则降级内存态（不抛、不丢已确认 consume）。
+        self._writer.write(doc)
+
+    def disk_status(self) -> dict[str, Any]:
+        return self._writer.status()
 
     def _transaction(self, fn, now: float):
-        """在跨进程文件锁内做一次读-改-写；fn 返回 (changed, result)。"""
+        """在跨进程文件锁内做一次读-改-写；fn 返回 (changed, result)。
+
+        磁盘满时锁文件可能打不开（ENOSPC）：退化为无锁执行，读-改-写仍走
+        容错封装（降级内存态），单进程控制器下语义不变。
+        """
         parent = self.path.parent
         parent.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(parent, 0o700)
         except OSError:
             pass
-        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            if fcntl is not None:
+            fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            fd = -1
+        try:
+            if fd >= 0 and fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_EX)
             doc = self._load()
             changed, result = fn(doc, now)
@@ -146,11 +160,12 @@ class NonceStore:
                 self._save(doc)
             return result
         finally:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+            if fd >= 0:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
     @staticmethod
     def _prune(doc: dict[str, Any], now: float) -> bool:
