@@ -108,4 +108,30 @@
 
 四组 manifest 均为 OCI index（2 manifests，含 linux/amd64），`org.opencontainers.image.revision` == 合入头 `dd8335e…` ✅。合入头 spec sha 仍为 64-zeros 占位；最终推荐镜像以 S4 回填头为准。
 
+## 5. S4 构建、双路 sha 与回填
+
+- `gh workflow run acp-remote-build.yml --ref v0.1.28` → run `47814215725`（workflow_dispatch，headSha `dd8335e…`）：`completed/success`，build job success。
+- artifact：`acp-remote-dd8335e7a34f717609e41f15217f20fc73bdd7ef`（id `16057203180`，size `3821110` bytes，`expired=false`，artifact digest `sha256:ddcbbdd74222b2f329fd01134e37c83870666981d2084021381fa4f68c1aeb0a`）。workflow 仅 `GOOS=linux GOARCH=amd64` 单一目标；tarball 仅含 `acp-remote` 一项。
+
+| 项 | 值 |
+| --- | --- |
+| workflow 声明 sha256（`acp-remote.sha256`） | `1920ff57d523565f080fccb4a9a8db2d897c11e007d62dc4247276f6d6eda655` |
+| 本地（租约）重算 `sha256sum acp-remote.tar.gz` | `1920ff57d523565f080fccb4a9a8db2d897c11e007d62dc4247276f6d6eda655` |
+| 双路一致性 | **一致 ✅**（`SHA-TWO-WAY-MATCH=YES`） |
+| 内层二进制 sha256 | `13479a1a15ba9823f95028ad8ea0059708a267a40b1654608ed6cd656c3693e8`（ELF 64-bit x86-64，statically linked，stripped） |
+
+- 回填提交 `0b441f898e98ebf1c6f5d1a44ed1c306ae088185`（`chore(release): backfill acp-remote 0.1.28 tarball sha256`）：`antigravityACPRemoteSHA256` 由 64-zeros 改为 `1920ff57…`，注释指向 GH run `47814215725` / artifact `acp-remote-dd8335e…`；推前 main 实读 `3e16ccb…`（无漂移），推后 `ls-remote` 回读 = `0b441f8…` ✅。
+- 回填后定向核验：`go build ./...` rc=0；`go test -count=1 ./internal/agents/...` rc=0；临时渲染断言（运行后删除、未提交）输出 `version=0.1.28 sha=1920ff57…` → PASS；`git grep '0\.1\.27' -- '*.go'` rc=1（无残留 code-pin）；`git grep '0000…0000' -- .` rc=1（无残留占位）。
+
+### 最终头 docker workflow 与推荐部署镜像
+
+- run `47814389862`（headSha `0b441f898e98ebf1c6f5d1a44ed1c306ae088185`）：`completed/success`，control / relay / executor 均 success。
+
+| 仓库 | tag | http | index digest | rev label |
+| --- | --- | --- | --- | --- |
+| `ghcr.io/stickland1101/bridge-control` | `0b441f8` | 200 | `sha256:f0f0f07662b39ca9bdc6d9717abf746a46eed9c272ce39d44ded8c250c4eb8e0` | `0b441f8…` ✅ |
+| `ghcr.io/stickland1101/bridge-relay` | `0b441f8` | 200 | `sha256:3daebe5e19db41913eea029aaa3b2ca2548ae91181ef82d3df36e856464ef960` | `0b441f8…` ✅ |
+
+> **推荐部署镜像**：`ghcr.io/stickland1101/bridge-control:0b441f8` 与 `ghcr.io/stickland1101/bridge-relay:0b441f8`（回填头，rev label == `0b441f898e…`，真实 tarball sha 已编译入 spec 默认值）。tag `v0.1.28` / 合入头 `dd8335e` 镜像为占位 sha，仅作发布留痕；部署请用 `:0b441f8`。
+
 <!-- SECTIONS-BELOW -->
