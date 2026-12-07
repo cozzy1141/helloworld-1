@@ -55,3 +55,21 @@
   - --- PASS: TestErrorPathFalseCloseProviderFreeblockContinues (0.00s)
   - --- PASS: TestErrorPathTrueTerminalStillSettlesLegalError (0.00s)
 - M2 = PASS (flake disproven at suite level; no assertion/test tampering).
+
+## M3 — merge to main (only after M1/M2 green)
+- Pre-push drift check: `git ls-remote <explicit remote> main` -> ba61d6983247dfff6069892ece980d22271b15d3 (unchanged since Gate0).
+- Fast-forward proof: `git merge-base --is-ancestor ba61d69 c19f487` -> rc=0.
+- Command: `git push --force-with-lease=refs/heads/main:ba61d69... origin c19f4870c6b5c1071a7a8c457e069046c4c7324a:refs/heads/main` -> rc=0 (ba61d69..c19f487 fast-forward).
+- Post-push ls-remote readback: refs/heads/main = c19f4870c6b5c1071a7a8c457e069046c4c7324a (MATCH merged commit).
+- Rollback point (prerequisite main, full SHA): ba61d6983247dfff6069892ece980d22271b15d3.
+- Merged commit (full SHA): c19f4870c6b5c1071a7a8c457e069046c4c7324a.
+
+## M4 — report
+- Report written to main in 4 segments; each <=40 lines; push + ls-remote readback after each segment.
+- Report file on main: reports/acp-errorpath-falseclose-merge-20261207.md.
+
+## Verdict
+- Gate0 PASS; M1 PASS; M2 PASS; M3 PASS. Merge closed.
+- Scope discipline: no deploy, no local package build, no production container/controller restart, no gateway credential change; no secret/token/nonce printed or committed; only the merge branch and main merge/report commits written. GHCR car and 0.1.28 release left to supervision handoff.
+
+ACP-ERRORPATH-MERGE-DONE
