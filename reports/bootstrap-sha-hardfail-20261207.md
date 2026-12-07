@@ -109,4 +109,15 @@ FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally - M...
 - 隔离重跑的 `comm -3 isolated-baseline-failures.txt isolated-branch-failures.txt` 原文：空（无输出，rc=0）；同一 blob 在不同隔离树中稳定失败，flake 假设被证伪。日志 `/work/colab-lab/t3-flake-{baseline,branch}.log`。
 - main 漂移说明：Seg3a push 后的 `ls-remote` 回读显示远端 main 从 Gate0 实测 `dc74195…` 前进到 `a7833ecd…`（session-backup gzip merge；改动面 `harness/session_backup_cron.sh` 与两份报告，和本次 bootstrap 三文件无交集）。T3 仍按 Gate0 锁定的前提 `dc74195…` 完成；T4 追加对 `a7833ecd…` 的 trial merge 复核，全程未写 main。
 
+## Seg4（T4 trial merge）
+
+- 方法：从分支 repo 建两个临时 detached worktree，执行 `git merge --no-commit --no-ff <branch-head>`；branch head = `88d383b38abfc4f7131d08d5d82ff32c0dc4bc78`；只试合不提交、不 push。
+- 前提 trial：`wt-sha-hardfail-trial-dc74195` @`dc74195cdfed473781b60b1f895a13bd3025b001`，`rc=0`，输出 `Automatic merge went well; stopped before committing as requested`。
+- 前提 trial 冲突清单：空（`git diff --name-only --diff-filter=U` 无输出）。
+- 前提 trial 改动面（`git diff --cached --name-status`）：`M harness/artifacts-colab.json`、`M harness/colab_templates.py`、`M harness/provider_bootstrap.py`、`A reports/bootstrap-sha-hardfail-20261207.md`、`A tests/test_bootstrap_sha_hardfail.py`。
+- 漂移复核 trial：`wt-sha-hardfail-trial-a7833ecd` @`a7833ecd60c99b6e43f7f16821721e755b4d8156`（Seg3c 回读到的当前 main），`rc=0`，输出同上；冲突清单空。
+- 漂移复核改动面：与前提 trial 完全相同的 3M+2A 五个文件；当前 main 新增的 session-backup 文件未与本次改动面相交。
+- 原始合并日志：`/work/colab-lab/t4-merge-dc74195.log`、`/work/colab-lab/t4-merge-a7833ecd.log`。
+- 纪律：两个 trial 均为 detached 临时树；未 checkout main、未提交、未 push、未写远端 main。
+
 BOOTSTRAP-SHA-HARDFAIL-PARTIAL
