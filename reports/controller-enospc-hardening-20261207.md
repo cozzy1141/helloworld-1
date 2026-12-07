@@ -87,3 +87,17 @@
   FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2 - ModuleNot...
   FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally - M...
 - Flake 证伪：同一 test blob 隔离重跑 `test_write_failure_is_alerted_retried_and_does_not_block_tick`——main 3×rc=0、修复后分支 3×rc=0、旧分支 blob `0fca1e3` 3×rc=1（确定性失败，非 flake）。首轮分支独有失败即该项，根因为 rotation 的 `_atomic_write_json` 注入接缝被 writer 绕过；已改为 `max_retries=0` + 注入接缝 + 下一 tick 只读探测补写，见 `ef99a63`。
+
+## T5 定稿
+
+**机制**：状态写统一走 `disk_guard.ResilientStateWriter`——tmp+fsync+`os.replace` 原子替换、失败清 tmp；ENOSPC/EDQUOT 指数退避 `0.5→1→2→4`（上限 8s，4 次）后降级内存态，不再抛错崩进程；降级期间以内存为权威、只读退避探测，恢复后补写最新文档并记录 `degraded_from/recovered_at/degraded_s/probe_attempts`。offboard 刷屏由两处抑制：`provider_status` 降级时以 writer 内存态做事件差分；`survival_log` 用 seq 索引保证 pending 事件幂等。rotation 保留既有契约：首失败即告警+pending，下一 tick 探测补写，快照回显 `disk_guard` 状态。
+
+**改动面**：`harness/disk_guard.py`（新增）、`claim.py`、`kaggle_lease.py`、`provider_status.py`、`rotation_controller.py`、`survival_log.py`、`tests/test_enospc_hardening.py`（新增）、本报告。分支终点 `5b401f9`（`bd390ba`/`ef99a63` 为代码与对账 blob）。
+
+**测试证据**：5 例确定性注入测试 0.73s 全绿（假时钟/假 sleep、精确断言退避序列、无真实 sleep/retry/skip）；局部 253 passed；双侧全量 rc 与失败集对称差原文见 T3（两侧各 25 条共同失败，对称差为空）；flake 同 blob 隔离重跑证伪见 T3。
+
+**残余风险（如实标注）**：① 11:05 事故根因**未完全证实**——仅有 ENOSPC 时间相关性与 traceback 截断证据，无磁盘遥测/核心转储证明因果，本次为预防性硬化；② 降级态仅进程内存，若控制器在恢复前重启，未落盘事件仍会丢失；③ writer 对所有 `OSError` 一视同仁降级，非 ENOSPC 故障（权限/IO）可能被静默吞掉，仅 rotation 侧有 `disk_write_failed` 告警；④ 满盘持续期间探测仍会按退避产生告警日志；⑤ 双侧全量 rc=1 源于环境缺 `mcp_server_colab_exec`（两侧相同），非本分支引入；⑥ 执行期间 main 已前进，正式合入必须 rebase 并按 T4 清单复核。
+
+**派发与落点**：本轮无跨后端派发（派发纪律：只走 pi-remote）；实际落点后端为本 pi 会话工作区 `/work/colab-lab/wt-enospc-20261207`，长测试 nohup 脱离 + 轮询日志，推送均经显式远端 origin。未合入 main、未部署、未重启控制器、未推 kernel。
+
+CONTROLLER-ENOSPC-HARDENING-DONE
