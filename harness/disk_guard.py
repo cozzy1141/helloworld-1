@@ -147,6 +147,7 @@ class ResilientStateWriter:
         max_backoff_s: float = DEFAULT_MAX_BACKOFF_S,
         logger: logging.Logger | None = None,
         serialize: Callable[[Any], bytes] | None = None,
+        atomic_write: Callable[[Path, Any], None] | None = None,
     ) -> None:
         self.path = Path(path).expanduser()
         self.label = label or self.path.name
@@ -156,6 +157,8 @@ class ResilientStateWriter:
         self._serialize = serialize or (
             lambda doc: json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
         )
+        #: 可替换的落盘函数（接收 path/doc）；用于保留既有模块的原子写接缝。
+        self._atomic_write = atomic_write
         self._backoff = ExponentialBackoff(
             sleep=sleep,
             monotonic=monotonic,
@@ -201,9 +204,14 @@ class ResilientStateWriter:
 
     # —— 写 ——
 
+    def _write_doc(self, doc: Any) -> None:
+        if self._atomic_write is not None:
+            self._atomic_write(self.path, doc)
+        else:
+            atomic_write_bytes(self.path, self._serialize(doc))
+
     def write(self, doc: Any) -> bool:
         """写 doc；本调用最终落盘成功返回 True，降级只写内存返回 False。对 OSError 不抛出。"""
-        data = self._serialize(doc)
         if self._degraded:
             self._memory = doc
             self._probe()
@@ -211,7 +219,7 @@ class ResilientStateWriter:
         self._backoff.reset()
         while True:
             try:
-                atomic_write_bytes(self.path, data)
+                self._write_doc(doc)
                 return True
             except OSError as exc:
                 delay = self._backoff.next_delay()
@@ -254,9 +262,9 @@ class ResilientStateWriter:
         assert delay is not None  # max_retries=None 不会耗尽
         self._next_probe_mono = mono + delay
         self._probe_attempts += 1
-        data = self._serialize(self._memory) if self._memory is not None else b"{}"
+        doc = self._memory if self._memory is not None else {}
         try:
-            atomic_write_bytes(self.path, data)
+            self._write_doc(doc)
         except OSError as exc:
             self._log.warning(
                 "disk_guard_probe_failed label=%s path=%s errno=%s attempt=%d",

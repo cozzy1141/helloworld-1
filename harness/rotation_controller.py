@@ -2533,7 +2533,13 @@ class RotationController:
         key = str(path)
         w = self._disk_writers.get(key)
         if w is None:
-            w = dg.ResilientStateWriter(key, label=label)
+            # 轮转已有“失败即暂存、下一 tick 补写”的契约：本调用内不再重复退避，
+            # 由 _flush_pending_disk_writes 在下一 tick 只读探测补写；落盘仍走
+            # _atomic_write_json 接缝（既有注入/回归测试依赖该接缝）。
+            w = dg.ResilientStateWriter(
+                key, label=label, max_retries=0, base_backoff_s=0.0, max_backoff_s=0.0,
+                atomic_write=lambda p, d: _atomic_write_json(p, d),
+            )
             self._disk_writers[key] = w
         return w
 

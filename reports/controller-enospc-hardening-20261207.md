@@ -38,3 +38,14 @@
   5. `KaggleLeaseController.reconcile` 满盘 tick 不抛、状态文件保持旧版、内存态推进 ACTIVE；恢复 tick 补写且轮询继续。
 - 集成收尾：`claim.NonceStore._transaction` / `provider_status.publish_status` 的 `parent.mkdir` 也纳入 ENOSPC 容错（不抛，交给 writer 降级）；同步修正 publish 文档契约。
 - 局部验证：`test_enospc_hardening + test_claim + test_kaggle_lease + test_survival_log + test_provider_lifecycle` = 141 passed（29.62s）。
+
+## T4 trial merge 与在飞合入复核
+
+- Trial merge：`git worktree add --detach <tmp> 647e54a` + `git merge --no-edit <branch>` → **rc=0**（merge commit `65ee3b32`），无冲突；仅在临时 worktree 进行，未合入 main、未部署。
+- KA-maint 在飞：`origin/merge/ka-maint-20261207` @ `8da4ea188a516699b6c58a0c0dfe71616fc98b96`（`ls-remote` 与本地引用一致）。与本分支 trial merge `--no-commit --no-ff` 同样 rc=0，无 unmerged 路径；但**正式合入仍须 rebase 后复核**。
+- 须 rebase 复核的文件（同一 merge-base `aad9398` 之后的主线/在飞改动与本分支相邻）：
+  - 主线独有：`harness/executor_lease.py`、`tests/test_executor_lease.py`（若 KA-maint 继续改动同文件，冲突概率最高）；
+  - 主线报告：`reports/colab-keepalive-monitor-fix-20261206.md`、`reports/ka-monitor-merge-20261207.md`；
+  - KA-maint 独有：`harness/admin_app.py`（读取 `RotationController`/proxy 目标）、`harness/serve_client.py`、`reports/ka-maint-mergeprep-20261207.md`、`tests/test_executor_lease.py`；
+  - 本分支侧：`harness/rotation_controller.py`（快照新增 `disk_guard` 字段）、`harness/kaggle_lease.py`、`harness/provider_status.py`、`harness/survival_log.py`。
+- 合入纪律：正式合入前按更新后的 main/KA-maint 头 rebase 复核上述文件与双侧全量测试。
