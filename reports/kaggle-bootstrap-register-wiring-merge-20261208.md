@@ -1,0 +1,22 @@
+# Kaggle bootstrap 注册接线修复 — 串行合入 main
+
+- lane: colab-lab main 唯一写者（pi-remote / Colab 租约）
+- 远端（显式明文，非租约推断）: https://github.com/stickland1101/colab-lab.git
+- 前提 main: 8d814ed880493dd06522313d448f8d58213a17fe
+- 候选: fix/kaggle-bootstrap-register-wiring-20261208 @ c940d23961301f154968e9bc478fe4a9afd569eb（基于 32bf479）
+- 复验: verify/kaggle-bootstrap-register-wiring-step6-20261208 @ fdec24ae1fd370bb40feb85a59a4a8ab9e321975，报告 reports/kaggle-bootstrap-register-wiring-step6-20261208.md verdict PASS
+- 合入分支: merge/kaggle-bootstrap-register-wiring-20261208（从前提 main 切）
+- 约束: 只合入；不部署/不拉镜像/不重启容器/不碰 Kaggle 控制器/不调用 Kaggle 写 API/不改 spec；GHCR car 由 pool 在 DONE 后执行
+
+## Gate0 — 凭据与远端核验（原文）
+
+$ mkdir -p ~/.config/git; cp /work/credstage/credentials -> ~/.config/git/credentials + ~/.git-credentials; chmod 600; git config --global credential.helper store
+(rc=0; helper=store; 两文件 mode=600；凭据内容未打印)
+
+$ git ls-remote https://github.com/stickland1101/colab-lab.git refs/heads/main refs/heads/fix/kaggle-bootstrap-register-wiring-20261208 refs/heads/verify/kaggle-bootstrap-register-wiring-step6-20261208 refs/heads/merge/kaggle-bootstrap-register-wiring-20261208
+c940d23961301f154968e9bc478fe4a9afd569eb	refs/heads/fix/kaggle-bootstrap-register-wiring-20261208
+8d814ed880493dd06522313d448f8d58213a17fe	refs/heads/main
+fdec24ae1fd370bb40feb85a59a4a8ab9e321975	refs/heads/verify/kaggle-bootstrap-register-wiring-step6-20261208
+(merge 分支无输出=尚不存在; ls-remote rc=0; 三哈希精确匹配前提)
+
+Gate0 verdict: PASS（先推骨架，后跑测试）
