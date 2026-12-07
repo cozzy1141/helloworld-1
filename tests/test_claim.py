@@ -352,6 +352,25 @@ class BootstrapClaimTest(unittest.TestCase):
         finally:
             self.mod.CLAIM_DATASET_GLOB = old_glob
 
+    def test_read_claim_dataset_finds_version_subdirectory(self):
+        nested = Path(self._tmp.name) / "bridge-nonce-0" / "version-2"
+        nested.mkdir(parents=True)
+        path = nested / "bridge-claim.json"
+        path.write_text(json.dumps({
+            "claim_url": self.url,
+            "claim_backend": "kaggle",
+            "lease_id": "owner/kernel",
+            "nonce": "dataset-nonce",
+        }))
+        old_glob = self.mod.CLAIM_DATASET_GLOB
+        self.mod.CLAIM_DATASET_GLOB = str(Path(self._tmp.name) / "**" / "bridge-claim.json")
+        try:
+            doc = self.mod.read_claim_dataset()
+        finally:
+            self.mod.CLAIM_DATASET_GLOB = old_glob
+        self.assertEqual(doc["lease_id"], "owner/kernel")
+        self.assertEqual(doc["nonce"], "dataset-nonce")
+
     def test_read_claim_dataset_rejects_extra_field(self):
         path = Path(self._tmp.name) / "bridge-claim.json"
         path.write_text(json.dumps({

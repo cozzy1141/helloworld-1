@@ -876,7 +876,7 @@ def test_dataset_nonce_channel_builds_private_claim_and_attaches_source(tmp_path
     assert len(api.dataset_created) == 1
     ref, payload = api.dataset_created[0]
     claim = json.loads(payload)
-    assert ref == "balsercamps/bridge-nonce-0"
+    assert ref == f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"
     assert claim == {
         "claim_backend": "kaggle",
         "claim_url": "http://127.0.0.1:8790/v1/executor/claim",
@@ -930,7 +930,7 @@ def test_dataset_ready_processing_then_ready_waits_before_push(tmp_path, capsys)
         "datasets_status",
         "push",
     ], "必须等 dataset ready 后才 push kernel"
-    assert api.dataset_status_calls == ["balsercamps/bridge-nonce-0"] * 3
+    assert api.dataset_status_calls == [f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"] * 3
     assert len(api.pushed) == 1
     assert sleeps == [10.0, 10.0]
     assert rec["dataset_ready_wait_s"] == 20
@@ -960,7 +960,7 @@ def test_dataset_ready_timeout_walks_push_failed_cleanup(tmp_path, capsys):
     rec = ctrl._start_lease(ctrl.accounts[0], T0)
     assert rec is None
     assert api.pushed == [], "超时不得 push kernel"
-    assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"], "走既有 push_failed 清理删 dataset"
+    assert api.dataset_deleted == [f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"], "走既有 push_failed 清理删 dataset"
     assert ctrl.store.all() == []
     assert ctrl.budget.used("balsercamps", T0) == 1, "budget.consume 在 build 前的语义不变"
     assert ctrl._last_error.startswith("push_failed:TimeoutError")
@@ -982,7 +982,7 @@ def test_dataset_ready_failed_status_walks_push_failed_cleanup(tmp_path, capsys)
     rec = ctrl._start_lease(ctrl.accounts[0], T0)
     assert rec is None
     assert api.pushed == []
-    assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"]
+    assert api.dataset_deleted == [f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"]
     assert ctrl._last_error.startswith("push_failed:RuntimeError")
     err = capsys.readouterr().err
     assert "dataset_ready_failed" in err
@@ -1018,7 +1018,7 @@ def test_dataset_ready_requires_claim_file_in_listing(tmp_path, capsys):
 
     assert rec is not None
     assert len(api.pushed) == 1, "claim 文件出现在清单后才 push"
-    assert api.dataset_files_calls == ["balsercamps/bridge-nonce-0"] * 2
+    assert api.dataset_files_calls == [f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"] * 2
     assert sleeps == [10.0]
     assert rec["dataset_ready_wait_s"] == 10
     err = capsys.readouterr().err
@@ -1053,7 +1053,7 @@ def test_dataset_ready_file_listing_timeout_cleans_up(tmp_path, capsys):
 
     assert rec is None
     assert api.pushed == []
-    assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"]
+    assert api.dataset_deleted == [f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"]
     assert ctrl._last_error.startswith("push_failed:TimeoutError")
     err = capsys.readouterr().err
     assert "dataset_ready_timeout" in err
@@ -1082,7 +1082,7 @@ def test_dataset_nonce_delete_fallback_after_grace(tmp_path, capsys):
     assert api.dataset_deleted == [], "宽限期内不删"
 
     ctrl._tick_lease(rec, T0 + 101)
-    assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"]
+    assert api.dataset_deleted == [f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"]
     assert rec["nonce_dataset_deleted_at"] == int(T0 + 101)
     assert "nonce_dataset_delete_fallback" in capsys.readouterr().err
 
@@ -1091,19 +1091,19 @@ def test_dataset_nonce_is_not_deleted_until_claim_consumed(tmp_path):
     ctrl, api, issuer = make_ctrl(tmp_path, channel="dataset")
     rec = ctrl._start_lease(ctrl.accounts[0], T0)
     assert rec is not None
-    assert rec["nonce_dataset"] == "balsercamps/bridge-nonce-0"
+    assert rec["nonce_dataset"] == f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"
     api.statuses[rec["ref"]] = "running"
 
     ctrl._tick_lease(rec, T0 + 1)
 
     assert api.dataset_deleted == [], "claim 未消费前不得删 dataset（挂载快照竞态）"
-    assert rec["nonce_dataset"] == "balsercamps/bridge-nonce-0"
+    assert rec["nonce_dataset"] == f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"
     assert rec["nonce_dataset_deleted_at"] == 0
 
     issuer.consumed.add(NONCE)
     ctrl._tick_lease(rec, T0 + 2)
 
-    assert api.dataset_deleted == ["balsercamps/bridge-nonce-0"]
+    assert api.dataset_deleted == [f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"]
     assert rec["nonce_dataset"] == ""
     assert rec["nonce_dataset_deleted_at"] == int(T0 + 2)
 
@@ -1118,7 +1118,7 @@ def test_dataset_delete_failure_is_recorded_without_secret(tmp_path, capsys):
 
     ctrl._tick_lease(rec, T0 + 1)
 
-    assert rec["nonce_dataset"] == "balsercamps/bridge-nonce-0"
+    assert rec["nonce_dataset"] == f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"
     assert rec["nonce_dataset_deleted_at"] == 0
     assert rec["last_error"] == "dataset_delete_failed:RuntimeError"
     log = capsys.readouterr().err
@@ -1275,3 +1275,36 @@ def test_marker_enables_slot_two_placeholder(tmp_path, monkeypatch):
     ctrl, api, _ = make_ctrl(tmp_path, [account])
     assert ctrl._ensure_pool(T0) == 2
     assert {int(row["slot"]) for row in ctrl.store.all()} == {0, 1}
+
+
+def test_nonce_dataset_slug_is_unique_and_secret_free():
+    first = kl.nonce_dataset_slug(0, T0)
+    second = kl.nonce_dataset_slug(0, T0 + 0.001)
+    assert first != second, "同一 slot 的连续两代必须拿到不同 dataset ref"
+    assert first.startswith("bridge-nonce-0-")
+    assert NONCE not in first
+    assert NONCE not in second
+    channel = kl.KernelNonceChannel("dataset")
+    suffix = kl.nonce_dataset_slug_suffix(0, T0)
+    assert channel.dataset_slug(0, suffix) == first
+
+
+def test_successor_start_uses_isolated_nonce_dataset_ref(tmp_path):
+    ctrl, api, _ = make_ctrl(tmp_path, channel="dataset", max_starts=2)
+    first = ctrl._start_lease(ctrl.accounts[0], T0)
+    second = ctrl._start_lease(ctrl.accounts[0], T0 + 1)
+    assert first is not None and second is not None
+    assert first["nonce_dataset"] != second["nonce_dataset"]
+    assert [ref for ref, _payload in api.dataset_created] == [
+        first["nonce_dataset"],
+        second["nonce_dataset"],
+    ]
+    assert len(api.pushed) == 2
+    for rec, (spec, _env) in zip((first, second), api.pushed):
+        meta = json.loads((spec.workdir / "kernel-metadata.json").read_text())
+        assert meta["dataset_sources"] == [rec["nonce_dataset"]]
+
+    first_dataset = first["nonce_dataset"]
+    ctrl._retire(first, "kernel_error", T0 + 2, lost=True)
+    assert api.dataset_deleted == [first_dataset]
+    assert second["nonce_dataset"] not in api.dataset_deleted, "前代退役不得删掉后代仍在用的 dataset"

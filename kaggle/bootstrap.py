@@ -83,8 +83,10 @@ HEARTBEAT_S = int(float(os.environ.get("BRIDGE_HEARTBEAT_S", "60")))
 CLAIM_URL = os.environ.get("BRIDGE_CLAIM_URL", "")
 CLAIM_NONCE = os.environ.get("BRIDGE_CLAIM_NONCE", "")
 CLAIM_BACKEND = os.environ.get("BRIDGE_CLAIM_BACKEND", "kaggle")
+#: 用递归 glob 同时覆盖 /kaggle/input/<slug>/bridge-claim.json 与平台可能出现的
+#: /kaggle/input/<slug>/<version>/bridge-claim.json（2026-12-07 挂载布局疑点加固）。
 CLAIM_DATASET_GLOB = os.environ.get(
-    "BRIDGE_CLAIM_DATASET_GLOB", "/kaggle/input/*/bridge-claim.json"
+    "BRIDGE_CLAIM_DATASET_GLOB", "/kaggle/input/**/bridge-claim.json"
 )
 
 
@@ -239,7 +241,7 @@ def read_claim_dataset(pattern: str | None = None) -> dict[str, str]:
     try:
         import glob
 
-        paths = sorted(glob.glob(pattern or CLAIM_DATASET_GLOB))
+        paths = sorted(glob.glob(pattern or CLAIM_DATASET_GLOB, recursive=True))
     except Exception:
         return {}
     for path in paths:
