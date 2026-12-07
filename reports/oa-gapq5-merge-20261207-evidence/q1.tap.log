@@ -1,0 +1,64 @@
+TAP version 13
+# Subtest: assemble: base first, then task tools, then MCP; first name wins case-insensitively
+ok 1 - assemble: base first, then task tools, then MCP; first name wins case-insensitively
+  ---
+  duration_ms: 5.137498
+  type: 'test'
+  ...
+# Subtest: withTaskToolGuide appends the ledger guide only while task tools are active, never twice
+ok 2 - withTaskToolGuide appends the ledger guide only while task tools are active, never twice
+  ---
+  duration_ms: 0.854004
+  type: 'test'
+  ...
+# Subtest: services generation surface is live: MCP added after startup joins, write tools stay gated
+ok 3 - services generation surface is live: MCP added after startup joins, write tools stay gated
+  ---
+  duration_ms: 21.254105
+  type: 'test'
+  ...
+# Subtest: MCP removal is reflected on the next assembly (registry -> generation surface)
+ok 4 - MCP removal is reflected on the next assembly (registry -> generation surface)
+  ---
+  duration_ms: 2.686166
+  type: 'test'
+  ...
+# Subtest: one generated turn runs create_task, an MCP tool and execute for real
+ok 5 - one generated turn runs create_task, an MCP tool and execute for real
+  ---
+  duration_ms: 51.447325
+  type: 'test'
+  ...
+# Subtest: mid-run registry change reaches the next request in the same run (prepareNextTurn refresh)
+ok 6 - mid-run registry change reaches the next request in the same run (prepareNextTurn refresh)
+  ---
+  duration_ms: 13.550959
+  type: 'test'
+  ...
+# Subtest: ask-mode approval gate still guards the newly admitted task tools
+ok 7 - ask-mode approval gate still guards the newly admitted task tools
+  ---
+  duration_ms: 9.245344
+  type: 'test'
+  ...
+# Subtest: createWave3Services exposes a budgeted ToolLoop backed by browser backends
+ok 8 - createWave3Services exposes a budgeted ToolLoop backed by browser backends
+  ---
+  duration_ms: 31.21939
+  type: 'test'
+  ...
+# Subtest: a generated tool call runs on the WebContainer backend and returns its real output
+ok 9 - a generated tool call runs on the WebContainer backend and returns its real output
+  ---
+  duration_ms: 20.637011
+  type: 'test'
+  ...
+1..9
+# tests 9
+# suites 0
+# pass 9
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 1481.613935

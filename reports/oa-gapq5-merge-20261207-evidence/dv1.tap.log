@@ -1,0 +1,40 @@
+TAP version 13
+# Subtest: D1/D2: templates use relative entry args and a cwd-relative static root
+ok 1 - D1/D2: templates use relative entry args and a cwd-relative static root
+  ---
+  duration_ms: 2.074908
+  type: 'test'
+  ...
+# Subtest: D5: CONTAINER_CSP frame-src allows *.webcontainer-api.io preview domain
+ok 2 - D5: CONTAINER_CSP frame-src allows *.webcontainer-api.io preview domain
+  ---
+  duration_ms: 0.602276
+  type: 'test'
+  ...
+# Subtest: D3: run() normalises /workspace/-prefixed spawn args to relative paths
+ok 3 - D3: run() normalises /workspace/-prefixed spawn args to relative paths
+  ---
+  duration_ms: 393.898476
+  type: 'test'
+  ...
+# Subtest: D3b: default template entries spawn relative (static + node), bare /workspace -> '.'
+ok 4 - D3b: default template entries spawn relative (static + node), bare /workspace -> '.'
+  ---
+  duration_ms: 238.630293
+  type: 'test'
+  ...
+# Subtest: D4: extracted static server.js serves mounted files from cwd (real node)
+ok 5 - D4: extracted static server.js serves mounted files from cwd (real node)
+  ---
+  duration_ms: 219.576834
+  type: 'test'
+  ...
+1..5
+# tests 5
+# suites 0
+# pass 5
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 2033.113829

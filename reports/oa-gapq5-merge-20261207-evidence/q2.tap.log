@@ -1,0 +1,70 @@
+TAP version 13
+# Subtest: R1: node/npm/shell lines route to WebContainer, not Pyodide
+ok 1 - R1: node/npm/shell lines route to WebContainer, not Pyodide
+  ---
+  duration_ms: 16.106022
+  type: 'test'
+  ...
+# Subtest: R1: python executable, -c payloads and bare Python route to Pyodide
+ok 2 - R1: python executable, -c payloads and bare Python route to Pyodide
+  ---
+  duration_ms: 0.717567
+  type: 'test'
+  ...
+# Subtest: R1: restricted JS constructs route to codemode; empty stays shell
+ok 3 - R1: restricted JS constructs route to codemode; empty stays shell
+  ---
+  duration_ms: 0.451381
+  type: 'test'
+  ...
+# Subtest: R2: services.runCommand dispatches each line to its routed backend
+ok 4 - R2: services.runCommand dispatches each line to its routed backend
+  ---
+  duration_ms: 84.599514
+  type: 'test'
+  ...
+# Subtest: R3: missing routed backend without fallback reports 未接入 and executes nothing
+ok 5 - R3: missing routed backend without fallback reports 未接入 and executes nothing
+  ---
+  duration_ms: 10.418074
+  type: 'test'
+  ...
+# Subtest: R3: injected single executionBackend remains the fallback for unrouted kinds
+ok 6 - R3: injected single executionBackend remains the fallback for unrouted kinds
+  ---
+  duration_ms: 7.702051
+  type: 'test'
+  ...
+# Subtest: R5: string output chunks from the real WC API reach stdout (not swallowed as .data)
+ok 7 - R5: string output chunks from the real WC API reach stdout (not swallowed as .data)
+  ---
+  duration_ms: 1.292999
+  type: 'test'
+  ...
+# Subtest: R6: ASSET_CSP carries the Q2 boot directives without weakening the base
+ok 8 - R6: ASSET_CSP carries the Q2 boot directives without weakening the base
+  ---
+  duration_ms: 13.685713
+  type: 'test'
+  ...
+# Subtest: R4: main.tsx lazily injects both factories and keeps the Pyodide lock-in lines
+ok 9 - R4: main.tsx lazily injects both factories and keeps the Pyodide lock-in lines
+  ---
+  duration_ms: 5.512868
+  type: 'test'
+  ...
+# Subtest: R4: wave3-app keeps the executionBackend fallback expression (toolface P12)
+ok 10 - R4: wave3-app keeps the executionBackend fallback expression (toolface P12)
+  ---
+  duration_ms: 5.090049
+  type: 'test'
+  ...
+1..10
+# tests 10
+# suites 0
+# pass 10
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 1880.948497
