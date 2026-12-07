@@ -20,3 +20,16 @@
 - No main drift at Gate0; prerequisite main used as given.
 - HOME=/tmp; credentials stored at /tmp/.config/git/credentials mode 600. Credential values never printed, never in report or commit.
 - Gate0 = PASS.
+
+## M1 — trial merge into merge branch
+- Branch: merge/acp-errorpath-falseclose-20261207 recreated from prerequisite main ba61d6983247dfff6069892ece980d22271b15d3 (checkout -B; prior local tip 21f416c was a stale temp skeleton).
+- Command: git merge --no-ff 6e18641a2b096d205c7800f6e4ad8a1e06a0b46b -m "merge: acp-errorpath false-close fix (fix/acp-errorpath-falseclose-20261207)" -> rc=0, ort strategy.
+- Conflicts: none. `git diff --name-only --diff-filter=U` empty; conflict surface list: EMPTY.
+- Per-file disposition (both-sides-preserve): no conflict required no manual disposition; main-side files untouched, all 3 candidate files applied in full.
+- Changed files: internal/sessionclient/errorpath_falseclose_test.go (new, +195), internal/sessionclient/turnretry.go (+131/-9), reports/acp-errorpath-falseclose-fix-20261207.md (new, +104). Total +421/-9.
+- Merge commit: c19f4870c6b5c1071a7a8c457e069046c4c7324a; parents ba61d6983247dfff6069892ece980d22271b15d3 and 6e18641a2b096d205c7800f6e4ad8a1e06a0b46b.
+- Tree identity check: `git diff --stat 6e18641 c19f487` empty -> merged tree byte-identical to verified candidate.
+- Push of merge branch initially rejected (non-fast-forward): remote held stale skeleton 21f416cd22dbdcad582d3a63d961e86dcc80d12b (only a 34-line temp merge-report file, ahead of main).
+- Safe overwrite: `git push --force-with-lease=refs/heads/merge/...:21f416c...` -> rc=0 (21f416c...c19f487 forced update). Lease pinned to observed SHA; no unseen remote change overwritten.
+- ls-remote readback: refs/heads/merge/acp-errorpath-falseclose-20261207 = c19f4870c6b5c1071a7a8c457e069046c4c7324a (MATCH local).
+- M1 = PASS.
