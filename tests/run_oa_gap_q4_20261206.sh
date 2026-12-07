@@ -19,6 +19,7 @@ mapfile -t SRC < <(find src -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*
   tests/oa_gap_q4_compaction_steering.test.ts \
   tests/oa_gap_q4_wave3_live.test.tsx \
   tests/oa_gapq4_f4_overflow.test.tsx \
+  tests/oa_gap_q4q1_composite_prepare_next_turn.test.ts \
   tests/oa_obs1_stopretry_20261205.test.tsx \
   --outDir "$OUT" --rootDir . \
   --target ES2022 \
@@ -44,4 +45,5 @@ node --test \
   "$OUT/tests/oa_gap_q4_compaction_steering.test.js" \
   "$OUT/tests/oa_gap_q4_wave3_live.test.js" \
   "$OUT/tests/oa_gapq4_f4_overflow.test.js" \
+  "$OUT/tests/oa_gap_q4q1_composite_prepare_next_turn.test.js" \
   "$OUT/tests/oa_obs1_stopretry_20261205.test.js"
