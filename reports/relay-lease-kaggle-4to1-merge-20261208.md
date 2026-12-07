@@ -81,3 +81,36 @@ FAIL	github.com/stickland1101/bridge/cmd/bridge	25.090s
 FAIL	github.com/stickland1101/bridge/internal/server	29.478s
 ```
 合入侧 test 失败集原文：空（0 行）。
+
+### M2 失败集对称差（原始输出逐字）
+`comm -3 /tmp/m2-premise-fails.sorted /tmp/m2-merge-fails.sorted` 原文：
+```
+    --- FAIL: TestRelayGroupLeaseValidationMatrix/4to1-正例 (0.00s)
+    --- FAIL: TestRelayGroupLeaseValidationMatrix/过期条目 (0.00s)
+--- FAIL: TestNewRelayGroupRefreshLoop (0.00s)
+--- FAIL: TestRelayGroupLease4to1AcceptsSlotBackend (0.00s)
+--- FAIL: TestRelayGroupLeaseValidationMatrix (0.01s)
+--- FAIL: TestRunRecordsTombstoneOnExit (4.07s)
+FAIL	github.com/stickland1101/bridge/cmd/bridge	25.090s
+FAIL	github.com/stickland1101/bridge/internal/server	29.478s
+```
+`diff -u /tmp/m2-premise-fails.sorted /tmp/m2-merge-fails.sorted` 原文：
+```
+--- /tmp/m2-premise-fails.sorted	2026-12-07 19:18:24.088710912 +0000
++++ /tmp/m2-merge-fails.sorted	2026-12-07 19:18:24.089710986 +0000
+@@ -1,8 +0,0 @@
+-    --- FAIL: TestRelayGroupLeaseValidationMatrix/4to1-正例 (0.00s)
+-    --- FAIL: TestRelayGroupLeaseValidationMatrix/过期条目 (0.00s)
+---- FAIL: TestNewRelayGroupRefreshLoop (0.00s)
+---- FAIL: TestRelayGroupLease4to1AcceptsSlotBackend (0.00s)
+---- FAIL: TestRelayGroupLeaseValidationMatrix (0.01s)
+---- FAIL: TestRunRecordsTombstoneOnExit (4.07s)
+-FAIL	github.com/stickland1101/bridge/cmd/bridge	25.090s
+-FAIL	github.com/stickland1101/bridge/internal/server	29.478s
+```
+前提侧 4 条新测试预期红（单独标注，不计 symdiff）：
+1. `TestRelayGroupLease4to1AcceptsSlotBackend`
+2. `TestRelayGroupLeaseValidationMatrix/4to1-正例`
+3. `TestRelayGroupLeaseValidationMatrix/过期条目`
+4. `TestRelayGroupLeaseValidationMatrix`（父用例因子用例失败而红）
+包级 `FAIL github.com/stickland1101/bridge/cmd/bridge 25.090s` 为上述 4 条汇总行，同属预期，不是额外失败。
