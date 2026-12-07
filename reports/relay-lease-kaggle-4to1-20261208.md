@@ -76,3 +76,31 @@ PASS
 
 - 跨文件 ID 用 `name=kaggle-probe` 注册 MS 文件里的 `M1` 被拒，证明未放宽为「任意文件任意活跃 ID」。
 - `internal/relay/relay_lease_test.go` 既有 1:1 / grace / 多文件回退用例未改，仍由全量 `go test ./...` 覆盖（见双侧对账）。
+
+## 双侧对账
+
+- 前提侧：`git worktree add --detach /work/bridge-main-premise 19e635c`，head=`19e635ccfc02edc3a7455453b29842e6d7c87986`，tree=`48e65835104130053a8f83c04d075262f1536301`；
+  仅额外放入新测试文件（不改测试外代码）。分支侧 head=`dc5f03498fc4d5f77134b49f397081641c2ed3f3`，tree=`ad1b9272438b9db9736ece102c5eea61a18c9fab`。
+- 两侧分别后台跑 `go vet ./...` 与 `go test ./... -count=1`（轮询日志，不前台干等）。最终一轮 rc：
+
+```text
+premise vet rc=0  premise test rc=1
+branch  vet rc=0  branch  test rc=0
+```
+
+- 前提侧 FAIL 集原文（仅新测试预期红→绿，单独标注、不计入 symdiff）：
+
+```text
+--- FAIL: TestRelayGroupLease4to1AcceptsSlotBackend
+--- FAIL: TestRelayGroupLeaseValidationMatrix
+--- FAIL: TestRelayGroupLeaseValidationMatrix/4to1-正例
+--- FAIL: TestRelayGroupLeaseValidationMatrix/过期条目
+```
+
+- 剔除上述 4 条后失败集对称差原文（`diff -u premise_clean branch_clean`）：
+
+```text
+```
+
+- symdiff rc=0（`comm -3` 亦无输出，rc=0）。首轮全量曾见分支侧 `TestRelayDisconnectLogsLiveStreams` 偶发超时；
+  两侧定点各跑 5 次全 PASS，最终一轮全量干净，判定为负载相关 flake、与本改动无关。
