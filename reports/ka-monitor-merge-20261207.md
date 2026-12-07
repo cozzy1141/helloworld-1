@@ -30,3 +30,18 @@
 - 归因分开报：**脚本/收集错误 0**（两侧 pytest 均跑完并打印终态 summary 行，rc=1 纯由测试失败造成，无 collection/harness error）；**测试失败 25**，全部为既有环境失败且双侧一致：21× `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`（环境缺依赖）+ test_config 1（HOME 路径 `/tmp/.config` vs `/root/.config`）+ test_env_report 2（环境键）+ test_admin_app 1（可选依赖文案）；双侧错误型别 profile diff 空。
 - 定向复核（合并树）：`pytest tests/test_executor_lease.py` → **93 passed, rc=0**（主头侧 89，净 +4）。
 - 判定：**PASS**（对称差 0；25F 为基线环境失败，非本刀引入）。
+
+## Seg3 合入事实 + 开关核验 + 部署交接
+
+- 合入：merge lane `merge/ka-monitor-20261207`，`git merge --no-ff 0895eeb` 零冲突（merge-tree 预演 rc=0，树 `383b8498` = 合入树 `383b8498`）。
+- **合入提交 `a6f2dd80bec6307fe2f6930ac2b376beb591cabe`**，parents `aad9398c76d5…` + `0895eeb6341…`（代码提交 `1bd3e2b`），`git push origin merge/ka-monitor-20261207:main` 快进 `aad9398..a6f2dd8`；ls-remote 回读 main=`a6f2dd8` 一致。
+- 合入 diff 文件清单（相对 aad9398）：`harness/executor_lease.py` M、`tests/test_executor_lease.py` M、`reports/colab-keepalive-monitor-fix-20261206.md` A、`reports/ka-monitor-merge-20261207.md` A（本报告）。
+- 代码面核验：`diff aad9398 a6f2dd8 -- 两代码文件` 与候选三点 diff 内容逐行一致（473 行，仅 hunk 行号因 main 侧漂移偏移）；`admin_app.py`/`colab_templates.py`/`config.py` 合入 0 行改动。
+- **keepalive 生产开关合并后仍默认关**（在已推送的 main `a6f2dd8` 树实测）：
+  - flag 默认值：`harness/executor_lease.py:269` `bootstrap_blocking: bool = False`（合入 diff 未改该默认）；`:276` `blocking_maintenance_policy: str = "queue"`；`:281` `restart_serve_timeout_s: int = 300`。
+  - 配置回读：`LeaseConfig().bootstrap_blocking is False`、`blocking_maintenance_policy == 'queue'`、`restart_serve_timeout_s == 300`。
+  - 控制面/模板：`admin_app.py:361` `BRIDGE_BOOTSTRAP_BLOCKING` env 未设时报告 `"0"`；`colab_templates.py:654` 渲染默认 `"0"`（`BOOTSTRAP_BLOCKING_DEFAULT=False`）。
+- 部署交接（本 lane 不构建、不部署）：GHCR 车由监督接力——构建并推含 `a6f2dd8` 的镜像、宿主 sync 拉新镜像、控制器重启后冲烟；S0/S1/A-B 仍按 verify 报告解堵顺序，生产开关保持默认关直至另行授权。
+- 纪律自证：只写 main（本报告分段提交）与候选分支骨架；未改代码、未重跑全量（本段之前）、未部署、未动其他分支、未改网关凭据；凭据仅 0600 落盘供 git 使用。
+
+KA-MONITOR-MERGE-DONE
