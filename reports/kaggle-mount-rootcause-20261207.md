@@ -65,3 +65,24 @@
   （显式远端 `https://github.com/stickland1101/colab-lab.git`）。
 
 （分段写入：段 3）
+
+## 3. 流程修复与固化
+
+- **代际隔离成为硬约束**：一个 kernel 启动周期只能引用一个 freshly-built dataset ref；
+  该 ref 由 `nonce_dataset_slug_suffix()` 生成，随 kernel slug 同一时钟快照落盘。
+  任何退役/清理只按该 record 的 `nonce_dataset` 删除，禁止按 slot 通配删除。
+- **push 前门禁（既有修复保留）**：`_wait_for_nonce_dataset_ready()` 先查 status，
+  再查 `datasets files` 是否含 `bridge-claim.json`；不通过则走 push_failed 清理，
+  不进入预算已消耗后的 kernel push。测试用假 API 序列覆盖，无 sleep/retry。
+- **kernel 内读取门禁**：递归 glob 覆盖版本子目录；若平台布局再变，
+  用 `BRIDGE_CLAIM_DATASET_GLOB` 定点覆盖，无需改代码/重启控制器。
+- **本次执行未做**：重启控制器、推 kernel、datasets create/delete、kernels delete、
+  合 main、部署、消耗预算。控制器此前已由主代理停止，本代理保持停机状态。
+- **待授权后的只读复核清单**（有 token 时在控制面执行，本端不执行）：
+  1) `kaggle kernels status balsercamps/<已推 slug>` / `kernels output`；
+  2) `kaggle datasets list -s bridge-nonce-0`、`datasets status`、
+     `datasets files balsercamps/<ref>`；
+  3) 从一个成功挂载 dataset 的对照 kernel 读取 `/kaggle/input` 实际树；
+  4) 若出现 `/kaggle/input/<slug>/<version>/...`，确认分支的递归 glob 已覆盖。
+
+（分段写入：段 4）
