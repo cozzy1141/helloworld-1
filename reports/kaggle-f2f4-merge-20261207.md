@@ -22,3 +22,11 @@
 - F2：`git merge --no-ff 5ed9a502...` → ort rc=0，`unmerged_paths=0`；合入提交 `0d36780af206be7e397e1cedef6d1b52f46e04f5`，父提交 `e86ffc4eb7cbcb527842634aac33f452a4ec6ce6` + `5ed9a50289b09b267725b3801a714d6fc80373d1`；4 文件（`harness/kaggle_lease.py`、`tests/test_claim.py`、`tests/test_kaggle_lease.py`、`reports/kaggle-f2-20261207.md`）。
 - F4：基于新主头 `0d36780a...` 再 `git merge --no-ff 7fd759b5...` → ort rc=0，`unmerged_paths=0`；合入提交 `660e7f2cb7222355a33dd0b222ff2dd30cd32c36`，父提交 `0d36780af206be7e397e1cedef6d1b52f46e04f5` + `7fd759b5853a57020ee2087793608ad2b2aee895`；3 文件（`kaggle/bootstrap.py`、`tests/test_kaggle_f4_input_listing.py`、`reports/kaggle-f4-20261207.md`）。
 - 候选尖（供 FF 推 main）= `660e7f2cb7222355a33dd0b222ff2dd30cd32c36`；`git merge-base --is-ancestor e86ffc4 660e7f2` rc=0。
+
+## Seg2 定向与全量测试（本 lane 独立重验，不平移 step6 结论）
+- 环境实测：Python 3.13.18 / pytest 8.4.2 / `HOME=/tmp` / `mcp_server_colab_exec` 与 `mcp` 均不可导入 / `rclone` 不在 PATH / `/content` 存在；与 F2 交付基线同类，未做环境归一化、未跳过、未放宽断言。
+- F2 定向：`python3 -m pytest tests/test_claim.py tests/test_kaggle_lease.py -q -p no:cacheprovider -rf` → rc=0，**112 passed in 17.39s**（前提 106 → 合入 112，+6 全绿）。日志 `/tmp/kaggle-f2f4-merge/f2-target.log`。
+- F4 定向：`python3 -m pytest tests/test_kaggle_f4_input_listing.py -q -p no:cacheprovider -rf` → rc=0，**5 passed in 0.08s**。日志 `/tmp/kaggle-f2f4-merge/f4-target.log`。
+- 全量（仅跑一次）：`nohup setsid python3 -m pytest tests -q -p no:cacheprovider -rf` 后台完整收尾，rc=1，**25 failed, 1428 passed, 8 skipped in 383.62s**；passed = F2 全量基线 1423 + F4 新增 5，failed/skipped 未变。日志 `/tmp/kaggle-f2f4-merge/full.out`。
+- 失败集提取：`grep '^FAILED ' full.out | sed 's/ - .*$//' | sort -u` → 25 行；基线 25 行取自 `reports/bootstrap-sha-hardfail-merge-20261207.md` Seg3（与题面指定基线同为 25 个节点）。
+- 逐项比对：`diff -u baseline.failures merged.failures` 空输出（rc=0）；`comm -13` 新增 0、`comm -23` 缺失 0；25/25 完全一致，门禁通过。
