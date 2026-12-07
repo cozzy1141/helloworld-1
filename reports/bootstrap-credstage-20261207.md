@@ -18,3 +18,18 @@
 现行链：relay sync push（控制面 `executor_lease._sync_git_credentials` 经 execute_code 写 `/work/gitcred-stage/.git-credentials`，或 workspace 桥把 `/work/credstage` 推到执行端）→ lane Gate0 手工 `mkdir -p ~/.config/git && cp /work/credstage/.git-credentials ~/.config/git/credentials && chmod 600 && credential.helper=store && ls-remote rc=0`。新租约上 sync push 晚于 lane Gate0，导致 Gate0 反复 BLOCKED，靠人工 sync push 补投。
 
 候选注入点评估：① bootstrap 载荷（租约初始化脚本，`colab_templates._BOOTSTRAP_TEMPLATE` 经 `executor_lease.build_bootstrap` 渲染后跑在执行端）——**入选**，bootstrap 在 lane 之前执行、可读 staging 落点、失败可立即明确报错；② relay 注册回包——舍弃，回包契约不应携带 git 凭据，会扩大秘密面；③ 租约初始化脚本之外的控制面补推——即现行 sync push，保留作为 staging 来源，不作为修复点。
+
+## Seg2 实现与安全边界
+
+实现（一份片段，两处嵌入，不漂移）：
+
+- `harness/colab_templates.py` 新增 `_GIT_CRED_STAGE_TEMPLATE`，拼接进 `_BOOTSTRAP_TEMPLATE`（colab 租约 bootstrap 载荷），在 `ensure_roots()` 后调用 `ensure_git_credentials()`，打印 `__BRIDGE_GITCRED__ {json}`，异常走 `fail()` 明确退出非零
+- `harness/provider_bootstrap.py` 的 `render_kernel_blocking` 原样嵌入同一片段；`BootstrapSpec.git_cred_stage_roots`（默认 `()` = 关闭，resident provider 行为不变），配置后渲染期覆盖 `GIT_CRED_STAGE_ROOTS`，bootstrap 内 staging 缺失时 `SystemExit(1)` 明确报错
+- 片段行为：`mkdir -p ~/.config/git`（租约 HOME 可为 /tmp 且目录可能不存在）→ 按标准文件名（`.git-credentials` / `.config/git/credentials` / `credentials`）在 staging 根（`/work/credstage`、`/work/gitcred-stage`，均为既有安全通道落点）查找第一个命中 → `shutil.copyfile` 到 `~/.config/git/credentials` 并 `chmod 0600` → `git config --global credential.helper store` → `GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/stickland1101/colab-lab.git HEAD`（显式远端），返回/打印仅含 `src/dst/mode/bytes/ls_remote_rc`；任一候选都缺失时抛 `RuntimeError("gitcred staging missing...")`，bootstrap 明确失败不静默放行
+
+安全边界：
+
+- 凭据值永不进入：返回值、`__BRIDGE_GITCRED__` 日志行、报告、git 提交、镜像层、渲染产物；ls-remote 的 stdout/stderr 一律不上抛，只记录 rc
+- 凭据来源只走既有安全通道的 staging 落点（relay sync push 目标 `/work/gitcred-stage`、lane 既往 staging 区 `/work/credstage`），不从租约文件推断远端，远端硬编码为显式常量
+- 落位文件 0600；`credential.helper=store` 只写路径，不写值；测试用哨兵值断言序列化结果不含凭据
+- 网关凭据未触碰；未改任何网关/控制面配置
