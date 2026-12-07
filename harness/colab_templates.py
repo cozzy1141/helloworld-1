@@ -223,16 +223,68 @@ def _install_tar(tar_path, dest_dir, members):
         raise RuntimeError("tar 缺少成员: " + ",".join(missing))
 
 
+# —— sha 失配硬失败守卫（2026-12-07 根治 2026-12-06 pin 非原子窗口事故）——
+# 状态字符串约定：以 "fatal-"/"required-" 开头的状态一律被 ensure_artifacts
+# 视为硬失败（fail() → SystemExit(1) → 非零 rc → 控制面把租约标 bootstrap
+# 失败）。sha 失配对所有声明了 sha256 的工件一律硬失败；适配器类工件
+# （class/role=adapter，或已知 adapter 名）一律按 required 处理，不许静默跳过。
+
+ADAPTER_ARTIFACT_NAMES = {"claude-agent-acp", "pi-acpinator"}  # 与 reap_orphans 的 known 集合一致
+
+
+def _is_adapter_artifact(a):
+    cls = str(a.get("class") or a.get("role") or "").strip().lower()
+    if cls == "adapter":
+        return True
+    return str(a.get("name") or "").strip() in ADAPTER_ARTIFACT_NAMES
+
+
+def _is_required_artifact(a):
+    return bool(a.get("required")) or _is_adapter_artifact(a)
+
+
+def _artifact_missing(a):
+    """工件落点是否缺失（sha 校验通过/缓存命中后文件仍可能被删）。
+
+    file：dest 不存在即缺失；tar：任一成员在 dest_dir 下的落点不存在即缺失
+    （路径成员同时检查剥掉同名顶层目录的落点，与 _install_tar 的映射一致）。
+    """
+    kind = str(a.get("kind") or "file").strip().lower()
+    if kind == "tar":
+        dest_dir = str(a.get("dest_dir") or "")
+        if not dest_dir:
+            return True
+        base = os.path.basename(os.path.normpath(dest_dir))
+        for m in a.get("members") or []:
+            m = str(m).strip().strip("/")
+            if not m:
+                continue
+            cands = [os.path.join(dest_dir, m)]
+            top = m.split("/", 1)[0]
+            if "/" in m and top == base:
+                cands.append(os.path.join(dest_dir, m[len(top) + 1:]))
+            if not any(os.path.exists(c) for c in cands):
+                return True
+        return False
+    dest = str(a.get("dest") or "")
+    return not dest or not os.path.exists(dest)
+
+
 def ensure_artifact(a):
     """确保一个工件存在；返回状态字符串（cached/cache-hit/downloaded/error...）。
 
     缓存按**内容 sha256** 寻址：同一份二进制/包无论被多少个 lease 安装，
     磁盘上只留一份。没有预置 sha 的工件下载后算一次，把结果写进清单缓存路径，
     后续仍按内容寻址复用。
+
+    硬失败语义：sha 失配（声明了 expected sha 且下载/落盘内容不符）一律返回
+    "fatal-sha-mismatch expected=… actual=…"；required/适配器工件的任何异常返回
+    "required-…"。两者都会让 ensure_artifacts 整体 fail()。
     """
     name = str(a.get("name") or "").strip()
     if not name:
         return "skip:no-name"
+    required = _is_required_artifact(a)
     url = str(a.get("url") or "").strip()
     expected = str(a.get("sha256") or "").strip().lower()
     kind = str(a.get("kind") or "file").strip().lower()
@@ -245,7 +297,7 @@ def ensure_artifact(a):
         except OSError:
             expected = ""
     if expected and not _valid_sha(expected):
-        return "error:bad-sha"
+        return ("required-" if required else "") + "error:bad-sha"
     try:
         if kind == "tar":
             dest_dir = str(a.get("dest_dir") or "")
@@ -263,7 +315,8 @@ def ensure_artifact(a):
             data = _download(url)
             got = hashlib.sha256(data).hexdigest()
             if expected and got != expected:
-                return "sha-mismatch"
+                # sha 失配一律硬失败：只记 artifact 名 + 期望/实际 sha，不含任何凭据。
+                return "fatal-sha-mismatch expected=%s actual=%s" % (expected, got)
             cache_file = os.path.join(ARTIFACT_CACHE, "sha256", got)
             os.makedirs(os.path.dirname(cache_file), mode=0o700, exist_ok=True)
             tmp = cache_file + ".tmp"
@@ -288,7 +341,8 @@ def ensure_artifact(a):
         data = _download(url)
         got = hashlib.sha256(data).hexdigest()
         if expected and got != expected:
-            return "sha-mismatch"
+            # sha 失配一律硬失败：只记 artifact 名 + 期望/实际 sha，不含任何凭据。
+            return "fatal-sha-mismatch expected=%s actual=%s" % (expected, got)
         cache_file = os.path.join(ARTIFACT_CACHE, "sha256", got)
         os.makedirs(os.path.dirname(cache_file), mode=0o700, exist_ok=True)
         tmp = cache_file + ".tmp"
@@ -299,13 +353,18 @@ def ensure_artifact(a):
         _write_marker(name, got)
         return "downloaded"
     except Exception as exc:
-        required = bool(a.get("required"))
         state = "error:" + type(exc).__name__ + ": " + str(exc)[:160]
         return ("required-" + state) if required else state
 
 
 def ensure_artifacts():
-    """按清单安装工件并更新 manifest；单个失败不阻断 bridge/pi。"""
+    """按清单安装工件并更新 manifest。
+
+    硬失败语义（2026-12-07 起）：sha 失配（fatal-）或 required/适配器工件
+    落点缺失（required-missing），以及“状态声称已装好但落点文件缺失”的完整性
+    故障（fatal-missing），都会让整个 bootstrap 以非零码退出；普通可选工件的
+    下载异常仍不阻断 bridge/pi（保持既有语义）。
+    """
     doc = {"version": 1, "updated": int(time.time()), "artifacts": {}}
     try:
         with open(ARTIFACT_MANIFEST) as f:
@@ -314,18 +373,28 @@ def ensure_artifacts():
             doc["artifacts"] = old["artifacts"]
     except Exception:
         pass
-    required_errors = []
+    fatal_errors = []
     for a in ARTIFACTS or []:
         name = str(a.get("name") or "")
         state = ensure_artifact(a)
+        expected = str(a.get("sha256") or "").strip().lower()
         doc["artifacts"][name] = {
             "status": state,
             "sha256": str(a.get("sha256") or ""),
             "url": str(a.get("url") or ""),
             "updated": int(time.time()),
         }
-        if state.startswith("required-"):
-            required_errors.append(name + ":" + state)
+        if state.startswith("required-") or state.startswith("fatal-"):
+            fatal_errors.append(name + ":" + state)
+        elif _artifact_missing(a) and (
+            _is_required_artifact(a) or state in ("cached", "cache-hit", "downloaded")
+        ):
+            # 文件缺失硬失败：required/适配器工件落点缺失一律失败；状态声称
+            # 已装好却缺文件是完整性故障，同样失败。消息只带 artifact 名与 sha。
+            tag = "required-missing" if _is_required_artifact(a) else "fatal-missing"
+            if expected:
+                tag += " expected=" + expected
+            fatal_errors.append(name + ":" + tag)
     try:
         os.makedirs(os.path.dirname(ARTIFACT_MANIFEST), mode=0o700, exist_ok=True)
         tmp = ARTIFACT_MANIFEST + ".tmp"
@@ -337,8 +406,10 @@ def ensure_artifacts():
         os.replace(tmp, ARTIFACT_MANIFEST)
     except OSError:
         pass
-    if required_errors:
-        fail("必需工件安装失败: " + "; ".join(required_errors))
+    if fatal_errors:
+        # 硬失败：非零退出码 → 控制面把租约标 bootstrap 失败。消息只含
+        # artifact 名 + 状态（sha 失配时带期望/实际 sha），不含任何凭据。
+        fail("artifact 安装硬失败: " + "; ".join(fatal_errors))
     return {k: v.get("status") for k, v in doc["artifacts"].items()}
 
 

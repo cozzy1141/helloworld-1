@@ -664,6 +664,10 @@ def render_kernel_blocking(
                     "dest": str(a.get("dest") or ""),
                     "dest_dir": str(a.get("dest_dir") or ""),
                     "members": [str(m) for m in (a.get("members") or [])],
+                    # 2026-12-07 sha 硬失败守卫：required/class 必须透传进模板，
+                    # 否则适配器类工件（class=adapter）会被当成可选工件静默跳过。
+                    "required": bool(a.get("required")),
+                    "class": str(a.get("class") or ""),
                 }
             )
     header = (
@@ -795,16 +799,48 @@ def ensure_bridge():
     return "downloaded"
 
 
+# 2026-12-07 sha 失配硬失败守卫：sha 失配或文件缺失一律非零退出（租约标
+# bootstrap 失败）；适配器类工件（class/role=adapter 或已知 adapter 名）一律
+# 按 required 处理。消息只含 artifact 名 + 期望/实际 sha，不含任何凭据。
+ADAPTER_ARTIFACT_NAMES = {"claude-agent-acp", "pi-acpinator"}
+
+
+def _is_required_artifact(a):
+    cls = str(a.get("class") or a.get("role") or "").strip().lower()
+    return (
+        bool(a.get("required"))
+        or cls == "adapter"
+        or str(a.get("name") or "") in ADAPTER_ARTIFACT_NAMES
+    )
+
+
+def _artifact_present(a):
+    if a["kind"] == "tar":
+        return all(
+            os.path.exists(os.path.join(a["dest_dir"], os.path.basename(str(m).rstrip("/"))))
+            for m in a["members"]
+        )
+    return bool(a.get("dest")) and os.path.exists(a["dest"])
+
+
+def _hard_fail(msg):
+    print("__BRIDGE_ERROR__", "artifact 安装硬失败:", msg, flush=True)
+    raise SystemExit(1)
+
+
 def ensure_artifacts():
     states = {}
+    fatal = []
     for a in ARTIFACTS:
         name, url, want = a["name"], a["url"], a["sha256"]
+        required = _is_required_artifact(a)
         try:
             if a["kind"] == "tar":
                 data_dest = "/tmp/artifact-" + name + ".tar.gz"
                 got = download(url, data_dest)
                 if got != want:
-                    states[name] = "sha-mismatch"
+                    states[name] = "fatal-sha-mismatch"
+                    fatal.append(name + ":fatal-sha-mismatch expected=%s actual=%s" % (want, got))
                     continue
                 dest_dir = a["dest_dir"]
                 os.makedirs(dest_dir, exist_ok=True)
@@ -825,13 +861,20 @@ def ensure_artifacts():
                     continue
                 got = download(url, dest + ".tmp")
                 if got != want:
-                    states[name] = "sha-mismatch"
+                    states[name] = "fatal-sha-mismatch"
+                    fatal.append(name + ":fatal-sha-mismatch expected=%s actual=%s" % (want, got))
                     continue
                 os.chmod(dest + ".tmp", 0o755)
                 os.replace(dest + ".tmp", dest)
                 states[name] = "downloaded"
         except Exception as exc:
             states[name] = "error:" + type(exc).__name__
+            if required:
+                fatal.append(name + ":required-error:" + type(exc).__name__)
+        if required and not _artifact_present(a):
+            fatal.append(name + ":required-missing expected=%s" % want)
+    if fatal:
+        _hard_fail("; ".join(fatal))
     return states
 
 
