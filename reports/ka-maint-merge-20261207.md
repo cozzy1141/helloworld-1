@@ -36,3 +36,17 @@
 - `test_snt2_hazard_estimator.py` 双侧同 rc=124（>180s）→ 隔离复跑 900s 上限，双侧各 **rc=0、9 passed**（证伪为环境慢，非代码回归；无 sleep/retry/Skip、未放宽断言）。
 - 失败集 symdiff 原文：**main failed-set 25 条 == merge failed-set 25 条，symmetric difference = ∅（symdiff=0）**；全部为租约环境缺可选依赖/凭据的测试（auth/login/remote-runner/optional-deps 类），非代码回归。
 - 注：本租约缺依赖较多，失败数 25 与 mergeprep Seg2（aad9398c 基线、84F）口径不同属环境差异；门禁为双侧 symdiff=0，已满足。
+## Seg3 — M3 开关复核 + M4 合入事实 + 回滚点
+
+- M3 grep 自证（合入树 @8da4ea1，与 main 侧逐行一致）:
+  - `harness/executor_lease.py:270` — `bootstrap_blocking: bool = False`（default-off）
+  - `harness/executor_lease.py:285` — `blocking_maintenance_policy: str = "queue"`（default-off）
+  - `harness/admin_app.py:361` — `os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "0")`（env 默认 "0"）
+  - 运行时兜底：`_effective_maint_policy` 在 blocking 关时恒返回 `"queue"`。
+  - 结论：keepalive 相关开关三处仍 default-off，生产行为零变化。
+- M4 合入（M2/M3 全绿后执行）：`git push origin 8da4ea1:refs/heads/main` → 快进 `647e54a..8da4ea1`，rc=0；推后 ls-remote 回读 `refs/heads/main` = `8da4ea188a516699b6c58a0c0dfe71616fc98b96`（= merge/ka-maint-20261207，含候选全部提交）。
+- 报告分段写入 main：seg0 a829c31 → seg1 43d7c38 → seg2 27c20a4 → seg3 本段，每段 ≤40 行、每段 push 后 ls-remote 回读。
+- 回滚点：`647e54a09af7df7083854e130689b650dfa9d42d`（回滚命令 `git push -f origin 647e54a:refs/heads/main`，仅监督/本刀可执行）。
+- 禁止项均未触犯：未部署、未重启生产控制器、未改网关凭据、未打印任何密钥/token；长测试 setsid 脱离 + 轮询日志。
+
+KA-MAINT-MERGE-DONE
