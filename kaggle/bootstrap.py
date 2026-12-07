@@ -88,6 +88,8 @@ CLAIM_BACKEND = os.environ.get("BRIDGE_CLAIM_BACKEND", "kaggle")
 CLAIM_DATASET_GLOB = os.environ.get(
     "BRIDGE_CLAIM_DATASET_GLOB", "/kaggle/input/**/bridge-claim.json"
 )
+#: 挂载面证据根路径；只列路径，不读取任何文件。
+KAGGLE_INPUT_ROOT = "/kaggle/input"
 
 
 def _env_float(names, default: float) -> float:
@@ -289,6 +291,49 @@ def read_claim_secrets(
         "nonce": values["BRIDGE_CLAIM_NONCE"],
         "claim_backend": values.get("BRIDGE_CLAIM_BACKEND", "kaggle"),
     }
+
+
+def emit_claim_input_evidence(*, walk=None, glob_fn=None) -> None:
+    """claim dataset 查找失败时打印 /kaggle/input 递归挂载面证据。
+
+    只输出路径、claim glob 模式与命中数；不打开文件、不回显任何内容。
+    ``walk`` / ``glob_fn`` 可注入，便于离线确定性测试。
+    """
+    if glob_fn is None:
+        import glob as _glob
+
+        glob_fn = _glob.glob
+    walker = walk if walk is not None else os.walk
+
+    try:
+        hits = len(glob_fn(CLAIM_DATASET_GLOB, recursive=True))
+    except Exception:  # noqa: BLE001 — 证据输出不得改变 fail 路径
+        hits = 0
+
+    paths: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in walker(KAGGLE_INPUT_ROOT):
+            for name in dirnames:
+                paths.append(os.path.join(dirpath, name))
+            for name in filenames:
+                paths.append(os.path.join(dirpath, name))
+    except Exception:  # noqa: BLE001 — 证据输出不得改变 fail 路径
+        pass
+    paths.sort()
+
+    emit(
+        "__KAGGLE_INPUT_EVIDENCE__",
+        "root=%s glob=%s bridge_claim_hits=%d" % (KAGGLE_INPUT_ROOT, CLAIM_DATASET_GLOB, hits),
+    )
+    if not paths:
+        emit("__KAGGLE_INPUT_EVIDENCE__", "%s 为空" % KAGGLE_INPUT_ROOT)
+        return
+    emit(
+        "__KAGGLE_INPUT_EVIDENCE__",
+        "%s 递归清单 count=%d" % (KAGGLE_INPUT_ROOT, len(paths)),
+    )
+    for path in paths:
+        emit("__KAGGLE_INPUT_EVIDENCE__", "path=%s" % path)
 
 
 def _claim_from_environment(environ=None) -> dict[str, str]:
@@ -891,6 +936,10 @@ def main() -> int:
     # 先领取/解析 relay 配置；失败即 fail-closed（错误行不含秘密）。
     try:
         token, source, claim_meta = acquire_relay()
+    except ClaimConfigurationError as exc:
+        # dataset 查找失败：fail 之前留下当时 /kaggle/input 的挂载面证据。
+        emit_claim_input_evidence()
+        fail("claim 失败：%s" % exc)
     except ClaimError as exc:
         fail("claim 失败：%s" % exc)
     if claim_meta is not None:
