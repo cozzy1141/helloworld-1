@@ -1,0 +1,548 @@
+TAP version 13
+# Subtest: Composer presets resolve to real registry models and only overwrite provider/model
+ok 1 - Composer presets resolve to real registry models and only overwrite provider/model
+  ---
+  duration_ms: 8.688235
+  type: 'test'
+  ...
+# Subtest: switching the Composer menu changes the upstream model field and keeps x-opencode-session; Auto restores default
+ok 2 - switching the Composer menu changes the upstream model field and keeps x-opencode-session; Auto restores default
+  ---
+  duration_ms: 2821.37389
+  type: 'test'
+  ...
+# Subtest: A4 R-b: an MCP config write failure is refused visibly, with no half-write and no network
+ok 3 - A4 R-b: an MCP config write failure is refused visibly, with no half-write and no network
+  ---
+  duration_ms: 6.051357
+  type: 'test'
+  ...
+# Subtest: A4 R-b: a successful MCP write leaves no error state behind (no fake alarm)
+ok 4 - A4 R-b: a successful MCP write leaves no error state behind (no fake alarm)
+  ---
+  duration_ms: 0.699738
+  type: 'test'
+  ...
+# Subtest: A4 R-b2: a secret-carrying MCP payload is refused visibly and never written
+ok 5 - A4 R-b2: a secret-carrying MCP payload is refused visibly and never written
+  ---
+  duration_ms: 0.535093
+  type: 'test'
+  ...
+# Subtest: A4 R-b/R-b2 UI: the panel renders the write error with its code and a retry only when retryable
+ok 6 - A4 R-b/R-b2 UI: the panel renders the write error with its code and a retry only when retryable
+  ---
+  duration_ms: 24.254259
+  type: 'test'
+  ...
+# Subtest: A4 R-a: a failed legacy-plaintext migration is reported, fail-open, with no half-write
+ok 7 - A4 R-a: a failed legacy-plaintext migration is reported, fail-open, with no half-write
+  ---
+  duration_ms: 1.006975
+  type: 'test'
+  ...
+# Subtest: A4 R-a: a successful migration reports ok and scrubs the stored payload
+ok 8 - A4 R-a: a successful migration reports ok and scrubs the stored payload
+  ---
+  duration_ms: 0.496808
+  type: 'test'
+  ...
+# Subtest: A4 R-d′: a failed session mirror write is reported, fail-open, with no half-write
+ok 9 - A4 R-d′: a failed session mirror write is reported, fail-open, with no half-write
+  ---
+  duration_ms: 2.673051
+  type: 'test'
+  ...
+# Subtest: A4 R-d′: losing the active-session pointer is reported (scope active-id)
+ok 10 - A4 R-d′: losing the active-session pointer is reported (scope active-id)
+  ---
+  duration_ms: 0.375323
+  type: 'test'
+  ...
+# Subtest: A4 R-d′: a failed read-time scrub rewrite is reported instead of silently claiming the disk is clean
+ok 11 - A4 R-d′: a failed read-time scrub rewrite is reported instead of silently claiming the disk is clean
+  ---
+  duration_ms: 1.833454
+  type: 'test'
+  ...
+# Subtest: A4 R-d′: a successful mirror write clears any previous failure
+ok 12 - A4 R-d′: a successful mirror write clears any previous failure
+  ---
+  duration_ms: 0.970953
+  type: 'test'
+  ...
+# Subtest: A4 session-history:116 review: the fallback adapter propagates, save() reports WRITE_FAILED visibly
+ok 13 - A4 session-history:116 review: the fallback adapter propagates, save() reports WRITE_FAILED visibly
+  ---
+  duration_ms: 1.008071
+  type: 'test'
+  ...
+# Subtest: assemble: base first, then task tools, then MCP; first name wins case-insensitively
+ok 14 - assemble: base first, then task tools, then MCP; first name wins case-insensitively
+  ---
+  duration_ms: 5.867436
+  type: 'test'
+  ...
+# Subtest: withTaskToolGuide appends the ledger guide only while task tools are active, never twice
+ok 15 - withTaskToolGuide appends the ledger guide only while task tools are active, never twice
+  ---
+  duration_ms: 0.618307
+  type: 'test'
+  ...
+# Subtest: services generation surface is live: MCP added after startup joins, write tools stay gated
+ok 16 - services generation surface is live: MCP added after startup joins, write tools stay gated
+  ---
+  duration_ms: 22.40685
+  type: 'test'
+  ...
+# Subtest: MCP removal is reflected on the next assembly (registry -> generation surface)
+ok 17 - MCP removal is reflected on the next assembly (registry -> generation surface)
+  ---
+  duration_ms: 2.316367
+  type: 'test'
+  ...
+# Subtest: one generated turn runs create_task, an MCP tool and execute for real
+ok 18 - one generated turn runs create_task, an MCP tool and execute for real
+  ---
+  duration_ms: 52.175991
+  type: 'test'
+  ...
+# Subtest: mid-run registry change reaches the next request in the same run (prepareNextTurn refresh)
+ok 19 - mid-run registry change reaches the next request in the same run (prepareNextTurn refresh)
+  ---
+  duration_ms: 12.260413
+  type: 'test'
+  ...
+# Subtest: ask-mode approval gate still guards the newly admitted task tools
+ok 20 - ask-mode approval gate still guards the newly admitted task tools
+  ---
+  duration_ms: 10.920062
+  type: 'test'
+  ...
+# Subtest: Q5 settings: default is off and only the documented ladder is accepted
+ok 21 - Q5 settings: default is off and only the documented ladder is accepted
+  ---
+  duration_ms: 3.122387
+  type: 'test'
+  ...
+# Subtest: Q5 acceptance ③: level persists across reload while apiKey stays memory-only
+ok 22 - Q5 acceptance ③: level persists across reload while apiKey stays memory-only
+  ---
+  duration_ms: 0.991244
+  type: 'test'
+  ...
+# Subtest: Q5 settings shapes: legacy/invalid payloads load as off; persisted projection is exact
+ok 23 - Q5 settings shapes: legacy/invalid payloads load as off; persisted projection is exact
+  ---
+  duration_ms: 0.472022
+  type: 'test'
+  ...
+# Subtest: Q5 options: reasoning models offer the full ladder, others only off; catalog flag flows to ModelOption
+ok 24 - Q5 options: reasoning models offer the full ladder, others only off; catalog flag flows to ModelOption
+  ---
+  duration_ms: 15.747268
+  type: 'test'
+  ...
+# Subtest: Q5 resolveThinkingLevel: pi-ai clamp matrix (supported verbatim, unsupported structured)
+ok 25 - Q5 resolveThinkingLevel: pi-ai clamp matrix (supported verbatim, unsupported structured)
+  ---
+  duration_ms: 0.681609
+  type: 'test'
+  ...
+# Subtest: Q5 acceptance ① (turn): a supported non-off level reaches the stream options verbatim
+ok 26 - Q5 acceptance ① (turn): a supported non-off level reaches the stream options verbatim
+  ---
+  duration_ms: 5.575734
+  type: 'test'
+  ...
+# Subtest: Q5 acceptance ① (turn): unsupported model falls back to off with a structured notice
+ok 27 - Q5 acceptance ① (turn): unsupported model falls back to off with a structured notice
+  ---
+  duration_ms: 1.158541
+  type: 'test'
+  ...
+# Subtest: Q5 acceptance ② (session): producer entry lands in JSONL and replay restores the level
+ok 28 - Q5 acceptance ② (session): producer entry lands in JSONL and replay restores the level
+  ---
+  duration_ms: 2.436568
+  type: 'test'
+  ...
+# Subtest: Q5 acceptance ② (session): currentThinkingLevel is active-branch aware
+ok 29 - Q5 acceptance ② (session): currentThinkingLevel is active-branch aware
+  ---
+  duration_ms: 0.806104
+  type: 'test'
+  ...
+# Subtest: Q5 live path: panel select persists, appends the entry, and the proxy envelope carries the level
+ok 30 - Q5 live path: panel select persists, appends the entry, and the proxy envelope carries the level
+  ---
+  duration_ms: 1131.660123
+  type: 'test'
+  ...
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# An update to Wave3App inside a test was not wrapped in act(...).
+# When testing, code that causes React state updates should be wrapped into act(...):
+# act(() => {
+#   /* fire events that update state */
+# });
+# /* assert on the output */
+# This ensures that you're testing the behavior the user would see in the browser. Learn more at https://react.dev/link/wrap-tests-with-act
+# Subtest: E1: reload -> generate OK -> thinking change -> generate OK (no vault eviction)
+ok 31 - E1: reload -> generate OK -> thinking change -> generate OK (no vault eviction)
+  ---
+  duration_ms: 2309.68352
+  type: 'test'
+  ...
+# Subtest: E2: gateway-base patch after reload does not evict the vault entry
+ok 32 - E2: gateway-base patch after reload does not evict the vault entry
+  ---
+  duration_ms: 1151.264854
+  type: 'test'
+  ...
+# Subtest: E3: explicit clear of the API-key field still overwrites the vault entry (K4 face)
+ok 33 - E3: explicit clear of the API-key field still overwrites the vault entry (K4 face)
+  ---
+  duration_ms: 1917.650286
+  type: 'test'
+  ...
+# Subtest: createWave3Services exposes a budgeted ToolLoop backed by browser backends
+ok 34 - createWave3Services exposes a budgeted ToolLoop backed by browser backends
+  ---
+  duration_ms: 28.560164
+  type: 'test'
+  ...
+# Subtest: a generated tool call runs on the WebContainer backend and returns its real output
+ok 35 - a generated tool call runs on the WebContainer backend and returns its real output
+  ---
+  duration_ms: 17.025368
+  type: 'test'
+  ...
+# Subtest: K1: sink-only save is UNKNOWN_KEY; vault persist survives lock/unlock and reload
+ok 36 - K1: sink-only save is UNKNOWN_KEY; vault persist survives lock/unlock and reload
+  ---
+  duration_ms: 49.796075
+  type: 'test'
+  ...
+# Subtest: K2: locked vault fails visible, writes nothing, no env downgrade
+ok 37 - K2: locked vault fails visible, writes nothing, no env downgrade
+  ---
+  duration_ms: 4.653545
+  type: 'test'
+  ...
+# Subtest: K3: env rollback untouched (no-op persist, legacy resolve verbatim)
+ok 38 - K3: env rollback untouched (no-op persist, legacy resolve verbatim)
+  ---
+  duration_ms: 0.598046
+  type: 'test'
+  ...
+# Subtest: K4: clearing the key overwrites the vault entry (no resurrection)
+ok 39 - K4: clearing the key overwrites the vault entry (no resurrection)
+  ---
+  duration_ms: 14.833845
+  type: 'test'
+  ...
+# Subtest: K5: resolver without a put seam fails visible in vault mode
+ok 40 - K5: resolver without a put seam fails visible in vault mode
+  ---
+  duration_ms: 0.407214
+  type: 'test'
+  ...
+# Subtest: K6: public settings storage never carries the sentinel
+ok 41 - K6: public settings storage never carries the sentinel
+  ---
+  duration_ms: 0.302941
+  type: 'test'
+  ...
+# Subtest: K7: wrong passphrase still refuses after the write path exists
+ok 42 - K7: wrong passphrase still refuses after the write path exists
+  ---
+  duration_ms: 14.643505
+  type: 'test'
+  ...
+# Subtest: K8: empty vault still NO_VERIFIER (no false unlocked)
+ok 43 - K8: empty vault still NO_VERIFIER (no false unlocked)
+  ---
+  duration_ms: 1.226958
+  type: 'test'
+  ...
+# Subtest: K9: corrupt index / fully tampered envelopes still refuse unlock
+ok 44 - K9: corrupt index / fully tampered envelopes still refuse unlock
+  ---
+  duration_ms: 17.769324
+  type: 'test'
+  ...
+# Subtest: W1 settings: apiKey never reaches localStorage, same session still resolves it
+ok 45 - W1 settings: apiKey never reaches localStorage, same session still resolves it
+  ---
+  duration_ms: 2.15313
+  type: 'test'
+  ...
+# Subtest: W1 settings: after the session sink is dropped the key is gone (memory only)
+ok 46 - W1 settings: after the session sink is dropped the key is gone (memory only)
+  ---
+  duration_ms: 0.418561
+  type: 'test'
+  ...
+# Subtest: W1 settings: clearing the key removes it from the session sink
+ok 47 - W1 settings: clearing the key removes it from the session sink
+  ---
+  duration_ms: 0.224696
+  type: 'test'
+  ...
+# Subtest: W1 settings: legacy plaintext payload is migrated into the sink and scrubbed
+ok 48 - W1 settings: legacy plaintext payload is migrated into the sink and scrubbed
+  ---
+  duration_ms: 0.402802
+  type: 'test'
+  ...
+# Subtest: W2 mcp configs: authHeader.value never reaches localStorage
+ok 49 - W2 mcp configs: authHeader.value never reaches localStorage
+  ---
+  duration_ms: 1.40372
+  type: 'test'
+  ...
+# Subtest: W2 mcp configs: legacy plaintext record is migrated into the sink and scrubbed
+ok 50 - W2 mcp configs: legacy plaintext record is migrated into the sink and scrubbed
+  ---
+  duration_ms: 0.346367
+  type: 'test'
+  ...
+# Subtest: W2 mcp configs: removing or renaming the header drops the session secret
+ok 51 - W2 mcp configs: removing or renaming the header drops the session secret
+  ---
+  duration_ms: 0.674953
+  type: 'test'
+  ...
+# Subtest: storage scan: a full write cycle leaves no secret-class plaintext anywhere
+ok 52 - storage scan: a full write cycle leaves no secret-class plaintext anywhere
+  ---
+  duration_ms: 1.881924
+  type: 'test'
+  ...
+# Subtest: contract projection: persisted settings/servers are structurally secret-free
+ok 53 - contract projection: persisted settings/servers are structurally secret-free
+  ---
+  duration_ms: 0.684581
+  type: 'test'
+  ...
+# Subtest: secret sink: in-memory only, non-serializable, keys carry no secret
+ok 54 - secret sink: in-memory only, non-serializable, keys carry no secret
+  ---
+  duration_ms: 1.06843
+  type: 'test'
+  ...
+# Subtest: secret sink: configure returns a restore hook and the default stays session memory
+ok 55 - secret sink: configure returns a restore hook and the default stays session memory
+  ---
+  duration_ms: 0.44843
+  type: 'test'
+  ...
+# Subtest: mask text tells the truth about where the value lives
+ok 56 - mask text tells the truth about where the value lives
+  ---
+  duration_ms: 0.274553
+  type: 'test'
+  ...
+# Subtest: A4 R-a: a failed legacy-migration rewrite stays invisible (known residual lock-in)
+ok 57 - A4 R-a: a failed legacy-migration rewrite stays invisible (known residual lock-in)
+  ---
+  duration_ms: 0.451967
+  type: 'test'
+  ...
+# Subtest: A4 R-d': a failed mirror write stays invisible (known residual lock-in)
+ok 58 - A4 R-d': a failed mirror write stays invisible (known residual lock-in)
+  ---
+  duration_ms: 2.776144
+  type: 'test'
+  ...
+# Subtest: A4 R-d': the read-time scrub cleans the view but not the disk, and says nothing (known residual lock-in)
+ok 59 - A4 R-d': the read-time scrub cleans the view but not the disk, and says nothing (known residual lock-in)
+  ---
+  duration_ms: 0.521027
+  type: 'test'
+  ...
+# Subtest: task localStorage document never persists secret bytes
+ok 60 - task localStorage document never persists secret bytes
+  ---
+  duration_ms: 4.149258
+  type: 'test'
+  ...
+# Subtest: cron localStorage document never persists secret bytes
+ok 61 - cron localStorage document never persists secret bytes
+  ---
+  duration_ms: 0.943391
+  type: 'test'
+  ...
+# Subtest: inMemory starts empty and appends a parent chain
+ok 62 - inMemory starts empty and appends a parent chain
+  ---
+  duration_ms: 8.741227
+  type: 'test'
+  ...
+# Subtest: navigateTree moves the write pointer to an earlier entry
+ok 63 - navigateTree moves the write pointer to an earlier entry
+  ---
+  duration_ms: 0.95031
+  type: 'test'
+  ...
+# Subtest: acceptance \#3 — revert then fork creates a branch with a summary
+ok 64 - acceptance \#3 — revert then fork creates a branch with a summary
+  ---
+  duration_ms: 1.980692
+  type: 'test'
+  ...
+# Subtest: fork auto-summary truncates and includes abandoned assistant text
+ok 65 - fork auto-summary truncates and includes abandoned assistant text
+  ---
+  duration_ms: 0.36341
+  type: 'test'
+  ...
+# Subtest: fork without a prior navigate throws unless fromId is given
+ok 66 - fork without a prior navigate throws unless fromId is given
+  ---
+  duration_ms: 0.311637
+  type: 'test'
+  ...
+# Subtest: JSONL round-trips entries through the manager
+ok 67 - JSONL round-trips entries through the manager
+  ---
+  duration_ms: 0.57465
+  type: 'test'
+  ...
+# Subtest: custom ids let tests reason about the tree
+ok 68 - custom ids let tests reason about the tree
+  ---
+  duration_ms: 0.359945
+  type: 'test'
+  ...
+# Subtest: the four metadata entry kinds render dedicated markers and copy
+ok 69 - the four metadata entry kinds render dedicated markers and copy
+  ---
+  duration_ms: 18.569602
+  type: 'test'
+  ...
+# Subtest: treeNodeLabel carries the same semantics for each kind
+ok 70 - treeNodeLabel carries the same semantics for each kind
+  ---
+  duration_ms: 0.587641
+  type: 'test'
+  ...
+# Subtest: label entries without a label render the clear action
+ok 71 - label entries without a label render the clear action
+  ---
+  duration_ms: 0.218469
+  type: 'test'
+  ...
+1..71
+# tests 71
+# suites 0
+# pass 71
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 14570.478747
