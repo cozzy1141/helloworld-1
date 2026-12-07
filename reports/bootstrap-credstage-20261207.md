@@ -33,3 +33,19 @@
 - 凭据来源只走既有安全通道的 staging 落点（relay sync push 目标 `/work/gitcred-stage`、lane 既往 staging 区 `/work/credstage`），不从租约文件推断远端，远端硬编码为显式常量
 - 落位文件 0600；`credential.helper=store` 只写路径，不写值；测试用哨兵值断言序列化结果不含凭据
 - 网关凭据未触碰；未改任何网关/控制面配置
+
+## Seg3 测试证据
+
+定向测试（`tests/test_bootstrap_credstage.py`，9 tests，全绿，`python3 -m pytest tests/test_bootstrap_credstage.py -q` → `9 passed`，rc=0）：
+
+1. 假 staging 目录注入（哨兵凭据）→ 凭据落位 `~/.config/git/credentials`、mode=0600、字节数一致，`ls-remote` 以显式远端 + `GIT_TERMINAL_PROMPT=0` 调用且 rc 记入返回值；返回值序列化不含哨兵值；标准路径三变体（`.git-credentials` / `.config/git/credentials` / `credentials`）均命中
+2. staging 缺失 → `RuntimeError("gitcred staging missing...")` 明确失败，且不落位凭据文件、不跑 ls-remote
+3. HOME 指向无 `.config/git` 的临时目录（模拟 HOME=/tmp）→ 自动 `mkdir -p` 成功、落位 0600、rc=0
+4. 渲染层：colab 租约 bootstrap 与 kernel-blocking 各内嵌片段恰一份、可编译、含 `__BRIDGE_GITCRED__` marker；generic 默认 `GIT_CRED_STAGE_ROOTS = []`（关闭），配置 roots 后开启
+
+双侧全量对账（detached 跑、轮询日志，基线=当前 main `647e54a0`，对侧=分支 `c70ede8`）：
+
+- main 侧：`python3 -m pytest tests -q` → **rc=1**，`25 failed, 1382 passed, 8 skipped in 901.15s`
+- 分支侧：→ **rc=1**，`25 failed, 1387 passed, 8 skipped in 907.23s`
+- 失败集逐行 diff：**对称差 = 0**（`diff` 无输出）；分支新增测试文件 0 失败
+- 红项分类：25 项全部为 script-error `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`（本租约缺该可选模块），双侧同源、main 基线自带，与本改动无关；无 test-failure 新增
