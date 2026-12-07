@@ -129,6 +129,9 @@ class LeaseManagerTest(unittest.TestCase):
             ttl_s=3600,
             monitor_interval_s=0.02,
             sync_workspace=False,
+            # 2026-12-08：bootstrap 预同步会读 <root>/newapi/.secrets/
+            # git-credentials；指到临时目录，套件永不碰机器上的真实凭据。
+            workspace_src_root=str(self.base),
         )  # 默认关同步钩子；同步测试里单独打开
         self.mgr = el.LeaseManager(
             self.store,
@@ -359,6 +362,51 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(rec["status"], el.LEASE_FAILED)
         self.assertIn("bootstrap", rec["error"])
         self.assertTrue(self.rt.keepalives[0].is_set(), "失败后必须停 keepalive")
+
+    def test_bootstrap_presyncs_git_credentials_before_cell(self):
+        # 2026-12-08 credstage 死锁修复（方案 a）：cell 执行前先把凭据同步
+        # 到 runtime，凭据片段必须出现在 bootstrap cell 之前。假凭据只
+        # 用于断言顺序，本身不是任何真实凭据。
+        cred_dir = self.base / "newapi" / ".secrets"
+        cred_dir.mkdir(parents=True)
+        (cred_dir / "git-credentials").write_text(
+            "https://sentinel-user:sentinel-pass@github.com\n"
+        )
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+        codes = [e["code"] for e in self.rt.execs]
+        presync_idx = next(i for i, c in enumerate(codes) if "__GITCRED__" in c)
+        cell_idx = next(
+            i for i, c in enumerate(codes) if "__BRIDGE_BOOTSTRAP__" in c
+        )
+        self.assertLess(presync_idx, cell_idx, "凭据预同步必须在 bootstrap cell 之前")
+        self.assertIn(
+            "/work/gitcred-stage/.git-credentials", codes[presync_idx]
+        )
+        self.assertNotIn("sentinel-pass", json.dumps(rec, ensure_ascii=False))
+
+    def test_bootstrap_failure_error_keeps_stdout_and_stderr_tails(self):
+        # 2026-12-08：失败信息必须同时含 stdout 与 stderr 尾巴——cell 的
+        # fail() 把根因打到 stdout，IPython 格式化崩溃在 stderr；只存一边的
+        # 尾巴会让根因不可见。
+        def fake_execute(proxy_url, proxy_token, kernel_id, code, *, timeout,
+                         access_token, endpoint):
+            if "__BRIDGE_BOOTSTRAP__" in code:
+                return (
+                    "__BRIDGE_ERROR__ gitcred staging failed: RuntimeError: "
+                    "gitcred staging missing: roots=['/work/credstage']\n",
+                    "Traceback (most recent call last):\n"
+                    '  File "<ipython>", line 1, in <module>\n'
+                    "TypeError: object of ty\n",
+                    1,
+                )
+            return "", "", 0
+
+        self.mgr.execute_code = fake_execute
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_FAILED)
+        self.assertIn("gitcred staging missing", rec["error"])
+        self.assertIn("TypeError: object of ty", rec["error"])
 
     def test_token_never_persisted(self):
         rec = self.mgr.create("primary", async_=False)

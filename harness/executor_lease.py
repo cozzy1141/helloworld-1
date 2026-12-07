@@ -144,7 +144,11 @@ GIT_CREDENTIALS_SRC = "newapi/.secrets/git-credentials"
 GIT_CREDENTIALS_DST = "/work/gitcred-stage/.git-credentials"
 #: npm ci 后台日志（远端）。
 NPM_CI_LOG = "/tmp/npm-ci.log"
-MAX_ERROR_CHARS = 500
+#: 错误文本上限（字符）。2026-12-08 由 500 提到 4000：500 时 bootstrap
+#: 失败只存 stderr 末 500 字符，而 cell 的 fail() 把根因打到 stdout，
+#: 导致 gitcred 死锁的原始报错不可见（只剩 IPython 格式化崩溃的尾巴）。
+#: _redact 与 last_error 共用此上限。
+MAX_ERROR_CHARS = 4000
 #: Colab 用 notebook hash 识别“同一个 runtime 申请”。必须稳定，否则每次恢复都会
 #: 新开一份 runtime；命名空间和 GPU provider 区分开，避免误复用 GPU runtime。
 LEASE_NBH_PREFIX = "bridge-lease"
@@ -2008,6 +2012,25 @@ class LeaseManager:
                 # 远端 serve 还没启动；释放刚分配的 runtime，避免孤儿。
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=True)
                 return
+            # 2026-12-08 credstage 死锁修复（方案 a）：bootstrap cell 在第 5 步
+            # 硬性要求 runtime 上已有 git 凭据，而唯一写凭据的
+            # _sync_git_credentials 此前只在 sync_workspace（active 且年龄
+            # ≥900s）里跑——bootstrap 在 t=0 就要凭据，凭据最早 t=900s+ 才到，
+            # 新租约 100% 失败。改为在 cell 执行前先把凭据同步到 runtime
+            # （走同一 live kernel，与 cell 同一通道），让 cell 里的
+            # ensure_git_credentials 硬关卡能通过。硬关卡保留，不降级。
+            # 预同步失败只记 warning（_sync_git_credentials 内已记），仍进
+            # cell 由硬关卡裁决——此时错误信息已含 stdout 尾巴，可诊断。
+            presynced = self._sync_git_credentials(
+                lease_id,
+                dict(self._live.get(lease_id) or {}),
+                backend_name=str(rec.get("name") or self.cfg.name),
+            )
+            logger.info(
+                "bootstrap_gitcred_presync lease_id=%s ok=%s",
+                lease_id,
+                presynced,
+            )
             # F3 两阶段（仅阻塞配置）：首阶段 cell 不含等待段，只启动 serve
             # 并返回，好让下面的 rc/marker 检查与 STARTING->ACTIVE 迁移先
             # 发生；ACTIVE 之后再用同一 live kernel 发独立 wait cell。第二
@@ -2037,9 +2060,18 @@ class LeaseManager:
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=False)
                 return
             if rc != 0 or _marker(stdout or "", "__BRIDGE_BOOTSTRAP__") != "ok":
+                # 2026-12-08：只存 stderr 尾巴会丢根因——cell 的 fail() 把
+                # __BRIDGE_ERROR__ 打到 stdout，IPython 格式化崩溃的尾巴却在
+                # stderr；两边各取一半尾巴，stdout 在前（根因多半在那）。
+                tail = MAX_ERROR_CHARS // 2
                 raise RuntimeError(
                     "bootstrap 失败："
-                    + _redact((stderr or stdout or "")[-MAX_ERROR_CHARS:], token, self.relay_token)
+                    + _redact(
+                        "stdout=" + (stdout or "")[-tail:]
+                        + " stderr=" + (stderr or "")[-tail:],
+                        token,
+                        self.relay_token,
+                    )
                 )
             now = self.now()
             # compare-and-set：stop 若已把状态改成 stopping/stopped，这里必须失败，
