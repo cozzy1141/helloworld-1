@@ -93,12 +93,26 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 	}
 	leaseFiles := make([]string, 0, len(pols))
 	seenLease := map[string]bool{}
+	// 注册名 -> 该执行端策略绑定的租约文件。Kaggle 的隧道名与租约槽位名是
+	// 4:1（kaggle-probe 对 kaggle-balsercamps{,-2,-3,-4}），校验必须按
+	// 注册名选文件、只看 ID 活跃，不能拿 Backend==name 当身份约束。
+	leaseFilesByName := make(map[string][]string)
+	seenByName := make(map[string]map[string]bool)
 	for _, p := range pols {
-		if p.LeaseFile == "" || seenLease[p.LeaseFile] {
+		if p.LeaseFile == "" {
 			continue
 		}
-		seenLease[p.LeaseFile] = true
-		leaseFiles = append(leaseFiles, p.LeaseFile)
+		if !seenLease[p.LeaseFile] {
+			seenLease[p.LeaseFile] = true
+			leaseFiles = append(leaseFiles, p.LeaseFile)
+		}
+		if seenByName[p.Name] == nil {
+			seenByName[p.Name] = map[string]bool{}
+		}
+		if !seenByName[p.Name][p.LeaseFile] {
+			seenByName[p.Name][p.LeaseFile] = true
+			leaseFilesByName[p.Name] = append(leaseFilesByName[p.Name], p.LeaseFile)
+		}
 	}
 	cfg := relay.Config{
 		TokenSource: relay.TokenSourceFromFile(tokenFile),
@@ -106,12 +120,13 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 		BackendsSource: func() []relay.BackendSpec {
 			return policyBackendsFor(dir, port, tokenFile)
 		},
-		MaxConns:     maxConns,
-		GroupKind:    groupKind,
-		LeaseFile:    pols[0].LeaseFile,
-		LeaseFiles:   leaseFiles,
-		RequireLease: pols[0].IsLeasedRuntime(),
-		LeaseGrace:   os.Getenv("BRIDGE_RELAY_LEASE_GRACE") == "1",
+		MaxConns:         maxConns,
+		GroupKind:        groupKind,
+		LeaseFile:        pols[0].LeaseFile,
+		LeaseFiles:       leaseFiles,
+		LeaseFilesByName: leaseFilesByName,
+		RequireLease:     pols[0].IsLeasedRuntime(),
+		LeaseGrace:       os.Getenv("BRIDGE_RELAY_LEASE_GRACE") == "1",
 		// provider 推导的 register-<provider> 别名（legacy 组为空，只有默认路径）。
 		RegisterPaths: executor.RegisterPathsFor(pols),
 		// 生命周期日志 schema：组内 provider 一致时填（一组多厂商留空），
