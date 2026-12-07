@@ -55,4 +55,14 @@
 - kernel-blocking 模板：同样覆盖失配硬失败（`expected=1*64`、实际 sha 精确断言）与一致通过；pin 漂移测试取真实 `claude-agent-acp` 条目，把 pin 改为 `f*64` 并注入实际载荷，错误明确含 `expected=f*64 actual=<实际 sha>`。
 - 渲染透传：从渲染脚本 `ARTIFACTS` 字面量断言两个 adapter 均有 `class=adapter`，且渲染定义段 `_is_required_artifact` 对二者返回真（即使 `required=False`）。
 
+## Seg3a（T3 双侧全量：运行与计数）
+
+- 双侧工作树：base `wt-sha-hardfail-20261207-base` @`dc74195cdfed473781b60b1f895a13bd3025b001`，branch `wt-sha-hardfail-20261207` @`33cf40e691360b0d2ba068ce7e6a4368949eb6bf`；运行前均 clean。
+- 同机同解释器：`/usr/bin/python3`，`Python 3.13.18`，`pytest 8.4.2`；双方均用 `python3 -m pytest -q`。
+- 脱离运行：`setsid sh -c 'cd <dir> && python3 -m pytest -q > <log> 2>&1; echo $? > <rc>'`，每 5s 轮询 rc 文件与日志尾部，待进程自然结束。
+- baseline `rc=1`；summary `25 failed, 1397 passed, 8 skipped in 811.34s (0:13:31)`；日志 `/work/colab-lab/t3-baseline.log`，rc 文件 `/work/colab-lab/t3-baseline.rc`。
+- branch `rc=1`；summary `25 failed, 1384 passed, 8 skipped in 398.90s (0:06:38)`；日志 `/work/colab-lab/t3-branch.log`，rc 文件 `/work/colab-lab/t3-branch.rc`。
+- `--collect-only -q`：baseline 1430、branch 1417；差额 -13 = 分支基点 `aad9398c` 尚未包含 premise main `dc74195…` 后合入的 19 个 main-only 测试，加本轮新增 6 个测试；两侧失败集未受此影响。
+- 失败集文件：`/work/colab-lab/t3-recon/baseline-failures.txt` 与 `branch-failures.txt`，均由 `grep '^FAILED ' <log> | sort` 生成，各 25 条。
+
 BOOTSTRAP-SHA-HARDFAIL-PARTIAL
