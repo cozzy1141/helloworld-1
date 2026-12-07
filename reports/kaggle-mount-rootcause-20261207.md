@@ -86,3 +86,34 @@
   4) 若出现 `/kaggle/input/<slug>/<version>/...`，确认分支的递归 glob 已覆盖。
 
 （分段写入：段 4）
+
+## 4. 测试与基线对照
+
+- 定向测试（离线 mock）：
+  - 基线 `origin/main 647e54a`：`103 passed`。
+  - 分支：`106 passed`；新增 3 个确定性测试，均为假 API / 临时目录，无真实
+    sleep、无 retry 循环、无 Skip：
+    - `test_nonce_dataset_slug_is_unique_and_secret_free`
+    - `test_successor_start_uses_isolated_nonce_dataset_ref`
+    - `BootstrapClaimTest.test_read_claim_dataset_finds_version_subdirectory`
+- 全量测试（脱离运行 + 轮询日志）：
+  - 基线：`25 failed, 1382 passed, 8 skipped in 547.75s`。
+  - 分支：`25 failed, 1385 passed, 8 skipped in 554.81s`。
+  - 失败集合逐项 diff 完全一致（25/25），多出的 3 项通过即上述新增测试；
+    既有失败源于本环境缺 `mcp_server_colab_exec`、`HOME=/tmp` 期望差异及
+    全量顺序下 rotation 用例漂移，均与本分支改动无关。
+- 分段提交（8 段，每段 ≤150 行；报告每块 ≤40 行写一块推一块）：
+  `8187cb5 → 72a80d1 → aa2ee45 → 131712c → fd08a2f → 89d1f89 → 5187de4 → 47ccae5`。
+- 远端读回：`git ls-remote` 显示分支指向 `47ccae5…`；main 未动。
+
+## 5. 结论与边界
+
+- 代码层根因已在分支修复并冻结为测试：固定 slot dataset ref 的跨代复用/误删，
+  以及 bootstrap 单层 glob 盲区。二者均解释了“平台 ready 但 kernel 1800s 内
+  始终看不到 claim 文件”的非时序失败。
+- 平台层结论（真实挂载布局、已推 kernel 的 `dataset_sources`、dataset 版本时序）
+  因缺指定 token 无法在本端只读复核；不据推测下最终平台定论。
+- 未合入、未部署、未重启控制器、未推 kernel、未消耗预算；等待授权后再做
+  只读 API 复核与是否合入的决策。
+
+（报告完）
