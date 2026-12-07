@@ -44,3 +44,24 @@
    成功挂载 kernel 的 API 元数据对照；报告中不伪造该证据。
 
 （分段写入：段 2）
+
+## 2. 分支修复（只在该分支，未合 main）
+
+- `harness/kaggle_lease.py`
+  - 新增 `nonce_dataset_slug_suffix(slot, now)`：UTC 秒 + 毫秒，确定性、不含 nonce；
+    `nonce_dataset_slug()` 返回完整 `bridge-nonce-<slot>-<stamp><millis>`。
+  - `KaggleLeaseConfig.nonce_dataset_unique` 默认 `True`（可由测试/回滚显式关闭）。
+  - `KernelNonceChannel.dataset_slug(slot, suffix="")` 与 `build_dataset(..., slug_suffix="")`
+    支持后缀；`_start_lease()` 每代把唯一后缀传给 dataset 构建，写出的
+    `bridge-claim.json`、`kernel-metadata.json:dataset_sources`、租约 `nonce_dataset`
+    三者使用同一 ref。
+  - 效果：前代退役的 `datasets delete` 只命中它自己的唯一 ref，不再跨代误删。
+- `kaggle/bootstrap.py`
+  - `CLAIM_DATASET_GLOB` 默认改为 `/kaggle/input/**/bridge-claim.json`；
+    `glob.glob(..., recursive=True)` 同时覆盖一层 slug 目录与版本子目录，
+    `BRIDGE_CLAIM_DATASET_GLOB` 覆盖语义保持不变。
+- 未改：预算、claim TTL、删除 grace(2700s)、bootstrap 等待(1800s)、控制器运行状态。
+- 远端分支：`diag/kaggle-mount-rootcause-20261207`
+  （显式远端 `https://github.com/stickland1101/colab-lab.git`）。
+
+（分段写入：段 3）
