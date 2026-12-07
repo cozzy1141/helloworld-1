@@ -152,3 +152,25 @@ SYMDIFF_EMPTY
 + 4× `AssertionError`（admin_app optional-deps 状态、config HOME=/tmp 路径、
 env_report 宿主键 2 项）= 25 条均为 **script-error/环境类**；**test-failure=0**。
 无单侧独有失败，无需 flake 证伪；symdiff 空 → 本分支未引入回归。
+
+## 残余风险
+
+- gen7 四台 kernel 的 `script.py` 是 KernelBuilder 原样复制的旧 bootstrap，已烘焙且 claim 4/4 已消费；
+  本修复只进分支，**不会回填 gen7**；须待 gen8 重建并重推 dataset/kernel 才生效（本 lane 未部署）。
+- relay 18882 的 4:1 `verifyLease` 由 bridge 并行 lane 修复；本 lane 只做 colab-lab 侧接线，
+  两侧都落地后端注册链路才闭环；未重启 relay/控制器，未调用 Kaggle 写 API。
+- claim handler 回显 `backend=kaggle`（已代码确证）；显式映射表只在 claim 来源生效，
+  若控制面日后直接回显 `kaggle-probe` 则原样透传；其它 backend 值原样透传，不猜。
+- meta backend 缺失时按需求回退现默认 `kaggle`（`name_source=fallback`，emit 标明），
+  该形态不在 relay 白名单；生产依赖控制面持续回显 backend（已核查会回显）。
+- env `BRIDGE_NAME` 若被 kernel-metadata 显式注入会覆盖 claim 映射（按兼容需求保留），
+  部署侧需避免误注入；新测试已锁定优先级。
+- `__BRIDGE_LEASE__` 的 `id` 现为 claim lease_id（dataset 公开字段，非 token/nonce）；
+  token/nonce 仍未进 emit/argv（5 项测试含隔离断言）。
+- 全量双侧 rc=1 仅来自 25F 既有环境类 script-error，symdiff 空；未做真实 kernel 端到端验收。
+- 落点后端：本会话运行于 Colab 容器 `hostname=62a424b03b68`，`bridge serve -name colab-a`
+  （pi-remote 租约名 `colab-a`）；本 lane 未触碰该进程。
+
+完成标记：
+
+KAGGLE-BOOTSTRAP-REGISTER-WIRING-DONE
