@@ -3,7 +3,7 @@
 - 分支：`fix/dockerfile-executor-target-20261207`
 - 前提 main：`5e91eb96e9d6ff52971bf32c2ba2972a199423a5`
 - 远端（显式）：https://github.com/stickland1101/bridge.git
-- 状态：修复完成，待双侧对账收尾（Go 长测试轮询中）
+- 状态：完成（branch-only，未合入 main、未部署）
 
 ## Gate0 v3
 
@@ -58,7 +58,10 @@ COPY deploy/executor_target.py /usr/local/bin/executor_target.py
 
 ## 双侧对账
 
-- Go（前提 main vs 修复分支，`go vet ./...` + `go test ./...`，go1.27.4）：（待填）
+- Go（前提 main vs 修复分支，`go vet ./...` + `go test ./...`，go1.27.4，长测试 nohup 脱离轮询）：
+  - `go vet ./...`：前提侧 rc=0，修复侧 rc=0。
+  - `go test ./...`：前提侧 rc=0，修复侧 rc=0；两侧失败集均为空，对称差 0。
+  - 说明：首轮双侧并行跑时前提侧 `cmd/acp-remote` 的 `TestMigrationLoadPhaseStaysWithinBudget`（30s 预算）与 `cmd/bridge` 的 `TestNewRelayGroupRefreshLoop`（`127.0.0.1:18992 bind: address already in use`，两侧并行抢占端口）失败；改为前提侧单独重跑后 rc=0（修复侧首轮即 rc=0），最终失败集为空、对称差 0。
 - Python（`python3 -m unittest discover -s deploy -p 'test_*.py' -v`）：两侧均 `Ran 30 tests`；前提侧 `FAILED (failures=1)`（29 ok + 新增 `test_imported_local_modules_are_installed` FAIL，预期内），修复侧 `OK`（30 ok）。该差异为新增回归测试的预期红→绿，不计入 Go 对称差。
 
 ## 改动文件清单
