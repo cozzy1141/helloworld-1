@@ -182,3 +182,20 @@ cmd/bridge/relaygroups.go:97:	// 4:1（kaggle-probe 对 kaggle-balsercamps{,-2,-
 internal/relay/relay.go:74:	// Backend 是租约槽位身份，可与隧道名 4:1（如 kaggle-probe 对
 internal/relay/relay.go:75:	// kaggle-balsercamps{,-2,-3,-4}）。为空时逐字回退 LeaseFiles/LeaseFile 旧语义。
 ```
+
+分支谓词 grep（`git diff -U0 ... | grep "^+" | grep -nE '== *"kaggle"|case *"kaggle"|KindKaggle|LeaseKindKaggle'`，原文）：
+```
+NO kaggle predicate/branch in added production lines
+```
+说明：合入树 `internal/relay/relay.go:816: case "colab", "kaggle", "modelscope", "leased":` 为前提存量（前提树 `19e635c:internal/relay/relay.go:790` 同句，diff 未改），不是本次新增分支谓词。
+空映射回退 `requireBackend=true` 在位，行号原文：
+```
+internal/relay/relay.go:544://   - LeaseFilesByName 为空：回退旧语义（LeaseFiles/LeaseFile + backend==name + id==lease）。
+internal/relay/relay.go:568:	return s.verifyLeaseInFiles(name, lease, files, true)
+internal/relay/relay.go:575:func (s *Server) verifyLeaseInFiles(name, lease string, files []string, requireBackend bool) string {
+internal/relay/relay.go:591:			if requireBackend {
+internal/relay/relay.go:592:				if l.Backend != name {
+```
+语义：映射非空只查 `name` 绑定文件且不要求 `Backend==name`；映射为空逐字回退旧语义（`backend==name + id==lease`），`requireBackend=true` 位于 568 行调用点。
+
+M3 结论：PASS（4 文件候选 + 1 文件 skeleton 报告；新增生产行 kaggle 仅 4 行注释、无分支谓词；空映射回退在位）。
