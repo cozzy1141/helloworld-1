@@ -114,3 +114,34 @@ FAIL	github.com/stickland1101/bridge/internal/server	29.478s
 3. `TestRelayGroupLeaseValidationMatrix/过期条目`
 4. `TestRelayGroupLeaseValidationMatrix`（父用例因子用例失败而红）
 包级 `FAIL github.com/stickland1101/bridge/cmd/bridge 25.090s` 为上述 4 条汇总行，同属预期，不是额外失败。
+
+### M2 额外 symdiff：同 blob 隔离复跑证伪（贴原文）
+剩余 3 行（`TestNewRelayGroupRefreshLoop`、`TestRunRecordsTombstoneOnExit`、包级 `.../internal/server`）用同一 blob 隔离复跑：新 detached worktree `/tmp/m2-premise-iso` @19e635c，tree `48e65835104130053a8f83c04d075262f1536301`，`git status --porcelain` = `?? cmd/bridge/relay_lease_4to1_test.go`（与前提树同 blob）。
+命令（单次，-count=1，未改测试）：
+```
+go test ./cmd/bridge -run '^TestNewRelayGroupRefreshLoop$' -count=1 -v
+go test ./internal/server -run '^TestRunRecordsTombstoneOnExit$' -count=1 -v
+m2-iso-refresh.rc=0
+m2-iso-tombstone.rc=0
+```
+refresh 原文：
+```
+=== RUN   TestNewRelayGroupRefreshLoop
+2026/12/07 19:18:49 relay[18992] relay backend agent -> 127.0.0.1:19092（热加载）
+2026/12/07 19:18:49 relay[18992] 初始同步: +[agent] -[]
+2026/12/07 19:18:49 relay[18992] group 就绪 listen=127.0.0.1:18992 backends=[agent] enabled=true
+2026/12/07 19:18:49 relay[18992] relay backend agent -> 127.0.0.1:19092（热加载）
+2026/12/07 19:18:49 relay[18992] 策略热加载: +[agent] -[]
+--- PASS: TestNewRelayGroupRefreshLoop (0.07s)
+PASS
+ok  	github.com/stickland1101/bridge/cmd/bridge	0.075s
+```
+tombstone 原文：
+```
+=== RUN   TestRunRecordsTombstoneOnExit
+2026/12/07 19:18:40 session start backend=t pid=34467 id=741989be84935d5c1ee1d11605f80414 resumable=true cwd=/tmp/TestRunRecordsTombstoneOnExit3892618172/001 trace=
+2026/12/07 19:18:44 session end backend=t pid=34467 code=137 cwd=/tmp/TestRunRecordsTombstoneOnExit3892618172/001 id=741989be84935d5c1ee1d11605f80414 reason="exit delivered" attaches=1 age=4s trace=
+--- PASS: TestRunRecordsTombstoneOnExit (4.12s)
+PASS
+ok  	github.com/stickland1101/bridge/internal/server	4.129s
+```
