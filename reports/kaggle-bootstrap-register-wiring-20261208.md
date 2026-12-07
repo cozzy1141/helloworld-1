@@ -79,3 +79,26 @@ FAILED tests/test_kaggle_bootstrap_register_wiring.py::test_dataset_claim_wires_
 ```
 全量新测试未改前：`4 failed, 1 passed`（4F 即四项新接线断言，token 隔离项已绿），
 与背景一致：NAME=kaggle、lease=kaggle-<host>-<start>，claim lease_id 未接线。
+
+## 实现
+
+只改 `kaggle/bootstrap.py` 与其测试 `tests/test_kaggle_bootstrap_register_wiring.py`；
+未动 claim 协议 / controller 推送 / dataset 格式 / kaggle_lease.py。
+
+1. 注册名：新增 `DEFAULT_REGISTER_NAME=kaggle`、
+   `CLAIM_BACKEND_TO_REGISTER_NAME={"kaggle": "kaggle-probe"}` 与
+   `register_name_from_claim(meta, environ)`：env `BRIDGE_NAME` > claim meta backend（映射）> 默认。
+   `_apply_claim` 调用它写入 `NAME`/`CLAIM_NAME_SOURCE`。`claim_config` 不再用请求 backend
+   伪造响应字段，响应缺 backend 时 meta.backend 为空 → 真 fallback。
+2. lease 接线：`read_claim_dataset` 原本就返回四字段（含 lease_id）；`acquire_relay`
+   记 channel 并把 `claim_lease_id`/`lease_source` 写进 meta；`_apply_claim` 落到
+   `CLAIM_LEASE_ID`/`CLAIM_LEASE_SOURCE`；`start_bridge` 在 claim 路径同时写
+   `BRIDGE_LEASE_ID` 与 `BRIDGE_RUNTIME_ID` = lease_id 原文，env/secrets 通道保留
+   `runtime_id()` 回退。`pkill` 在 `_apply_claim` 之后执行，用的是新 NAME。
+3. emit：新增 `__KAGGLE_REGISTER__ name=... name_source=... lease_source=...`（Popen 前输出）；
+   `__BRIDGE_LEASE__` 的 `id` 改用实际 lease_id。全程不打印 token/nonce。
+4. 实测样本（离线注入）：
+```
+__KAGGLE_REGISTER__ name=kaggle-probe name_source=claim lease_source=claim
+__BRIDGE_LEASE__ {"expires_at": 1796711167, "id": "K-LEASE-1", "kind": "kaggle", "ttl_s": 43200}
+```

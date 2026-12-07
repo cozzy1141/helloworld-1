@@ -28,6 +28,7 @@ nonce 配置来源（按优先级）
 
     __KAGGLE_BOOTSTRAP__ ok
     __KAGGLE_TOKEN__ source=dataset:... len=64
+    __KAGGLE_REGISTER__ name=kaggle-probe name_source=claim lease_source=claim
     __BRIDGE_PID__ 1234
     __BRIDGE_NODE__ 22.23.4
     __BRIDGE_PI__ 1.8.0
@@ -61,6 +62,11 @@ RELAY_URL = os.environ.get(
     "BRIDGE_RELAY_URL", "wss://kaggle-relay.stickland.top/v1/tunnel/register"
 )
 NAME = os.environ.get("BRIDGE_NAME", "kaggle")
+#: serve 注册名解析：explicit env > claim meta backend（显式映射）> 现默认。
+#: 控制面 executor_claim_payload 原样回显 nonce backend=kaggle；relay 18882 白名单与
+#: bridge 生产策略 kaggle-probe.json 的实际注册名是 kaggle-probe（见本任务报告）。
+DEFAULT_REGISTER_NAME = "kaggle"
+CLAIM_BACKEND_TO_REGISTER_NAME = {"kaggle": "kaggle-probe"}
 ROOTS = os.environ.get("BRIDGE_ROOTS", "/work,/tmp,/kaggle/working")
 MAX_JOBS = int(os.environ.get("BRIDGE_MAX_JOBS", "2"))
 MAX_SESSIONS = int(os.environ.get("BRIDGE_MAX_SESSIONS", "2"))
@@ -117,6 +123,11 @@ CLAIM_DATASET_WAIT_TIMEOUT_S = CLAIM_DATASET_RETRY_TIMEOUT_S
 CLAIM_DATASET_WAIT_POLL_S = CLAIM_DATASET_RETRY_POLL_S
 #: 领取返回的绝对到期时间（unix 秒）；0 表示用本地 start+LEASE_TTL_S。
 CLAIM_LEASE_EXPIRES_AT = 0
+#: dataset claim 的租约 ID 原文；只由 claim 通道注入，env/secrets 无此字段。
+CLAIM_LEASE_ID = ""
+#: 证据来源标签：lease_source=claim|env|fallback；name_source=env|claim|fallback。
+CLAIM_LEASE_SOURCE = "fallback"
+CLAIM_NAME_SOURCE = "fallback"
 
 DEFAULT_ARTIFACT_CACHE = "/work/.cache/bridge/artifacts"
 DEFAULT_ARTIFACT_MANIFEST = "/work/.colab-lab/manifest.json"
@@ -218,16 +229,34 @@ def claim_config(url: str, nonce: str, backend: str, timeout: int = 20) -> dict:
     return {
         "relay_token": token,
         "tunnel": _s("tunnel"),
-        "backend": _s("backend", backend),
+        # 不凭请求 backend 伪造响应字段：缺 backend 时走注册名 fallback（emit 标明）。
+        "backend": _s("backend"),
         "lease_expires_at": expires,
         "bridge_url": _s("bridge_url"),
         "bridge_sha256": _s("bridge_sha256").lower(),
     }
 
 
+def register_name_from_claim(meta: dict | None, environ=None) -> tuple[str, str]:
+    """解析 serve 注册名，返回 ``(name, name_source)``。
+
+    优先级：env ``BRIDGE_NAME`` 显式设置 > claim meta backend（映射表）> 现默认。
+    只读公开字段，不接触 relay token / nonce。
+    """
+    env = os.environ if environ is None else environ
+    explicit = str(env.get("BRIDGE_NAME") or "").strip()
+    if explicit:
+        return explicit, "env"
+    backend = str((meta or {}).get("backend") or "").strip()
+    if backend:
+        return CLAIM_BACKEND_TO_REGISTER_NAME.get(backend, backend), "claim"
+    return DEFAULT_REGISTER_NAME, "fallback"
+
+
 def _apply_claim(meta: dict) -> None:
-    """把领取到的配置覆盖到模块级全局（隧道 / bridge 下载 / 租约到期）。"""
+    """把领取到的配置覆盖到模块级全局（隧道 / 注册名 / 租约 ID / 租约到期）。"""
     global RELAY_URL, BRIDGE_URL, BRIDGE_SHA256, CLAIM_LEASE_EXPIRES_AT
+    global CLAIM_LEASE_ID, CLAIM_LEASE_SOURCE, NAME, CLAIM_NAME_SOURCE
     if meta.get("tunnel"):
         RELAY_URL = meta["tunnel"]
     if meta.get("bridge_url"):
@@ -236,6 +265,14 @@ def _apply_claim(meta: dict) -> None:
         BRIDGE_SHA256 = meta["bridge_sha256"]
     if meta.get("lease_expires_at"):
         CLAIM_LEASE_EXPIRES_AT = int(meta["lease_expires_at"])
+    lease_id = str(meta.get("claim_lease_id") or "").strip()
+    if lease_id:
+        CLAIM_LEASE_ID = lease_id
+        CLAIM_LEASE_SOURCE = "claim"
+    else:
+        CLAIM_LEASE_ID = ""
+        CLAIM_LEASE_SOURCE = str(meta.get("lease_source") or "env").strip() or "env"
+    NAME, CLAIM_NAME_SOURCE = register_name_from_claim(meta)
 
 
 def read_claim_dataset(pattern: str | None = None) -> dict[str, str]:
@@ -442,14 +479,21 @@ def acquire_relay(
         "nonce": str(claim_nonce or "").strip(),
         "claim_backend": str(claim_backend or "").strip() or "kaggle",
     }
+    channel = "fallback"
     if explicit["claim_url"] and explicit["nonce"]:
         config = explicit
+        channel = "env"
     else:
         config = _claim_from_environment(environ)
+        if config:
+            channel = "env"
         if not config:
             config = read_claim_secrets(secrets_client, secrets_factory)
+            if config:
+                channel = "secrets"
         if not config:
             reader = dataset_reader or read_claim_dataset
+            channel = "dataset"
             config = wait_for_claim_dataset(
                 reader,
                 timeout_s=(
@@ -468,6 +512,13 @@ def acquire_relay(
                 "dataset:/kaggle/input/<dataset-slug>/bridge-claim.json"
             )
     meta = claim_config(config["claim_url"], config["nonce"], config["claim_backend"])
+    # dataset claim 的 lease_id 贯穿到 _apply_claim → start_bridge；env/secrets 无该字段。
+    claim_lease_id = str(config.get("lease_id") or "").strip()
+    if claim_lease_id:
+        meta["claim_lease_id"] = claim_lease_id
+        meta["lease_source"] = "claim"
+    else:
+        meta["lease_source"] = "env" if channel in ("env", "secrets") else "fallback"
     return meta["relay_token"], "claim", meta
 
 
@@ -861,10 +912,22 @@ def start_bridge(token: str) -> int:
     env = os.environ.copy()
     env["BRIDGE_TOKEN"] = token
     env["BRIDGE_RUNTIME_KIND"] = "kaggle"
-    env["BRIDGE_RUNTIME_ID"] = runtime_id()
+    if CLAIM_LEASE_ID:
+        # serve 的 -lease-id 优先读 BRIDGE_LEASE_ID；两个 ID 都写 claim 原文，
+        # 避免 relay 4:1 校验时按 name 查到的 lease 文件 ID 与注册值不一致。
+        env["BRIDGE_LEASE_ID"] = CLAIM_LEASE_ID
+        env["BRIDGE_RUNTIME_ID"] = CLAIM_LEASE_ID
+        lease_id = CLAIM_LEASE_ID
+    else:
+        # env/secrets 通道没有 lease_id：维持现 runtime_id() 回退。
+        lease_id = runtime_id()
+        env["BRIDGE_RUNTIME_ID"] = lease_id
     env["BRIDGE_LEASE_STATUS"] = "active"
     env["BRIDGE_LEASE_EXPIRES_AT"] = str(expires_at)
     env["BRIDGE_ACCELERATOR"] = "CPU"
+    emit("__KAGGLE_REGISTER__", "name=%s name_source=%s lease_source=%s" % (
+        NAME, CLAIM_NAME_SOURCE, CLAIM_LEASE_SOURCE,
+    ))
     os.makedirs(os.path.dirname(LOG) or "/tmp", exist_ok=True)
     with open(LOG, "ab", buffering=0) as logf:
         p = subprocess.Popen(
@@ -875,7 +938,7 @@ def start_bridge(token: str) -> int:
     with open(PIDFILE, "w") as f:
         f.write(str(p.pid))
     emit("__BRIDGE_LEASE__", json.dumps({
-        "kind": "kaggle", "id": env["BRIDGE_RUNTIME_ID"], "expires_at": expires_at,
+        "kind": "kaggle", "id": lease_id, "expires_at": expires_at,
         "ttl_s": LEASE_TTL_S,
     }, sort_keys=True))
     time.sleep(2.0)
