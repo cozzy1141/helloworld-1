@@ -32,3 +32,32 @@ Status: 完成机制核对 / 缺口补齐 / 回归测试（终稿证据见下节
   只刷新静默窗；可见 fatal 文本也只显形、不当场放行结算。
 - 释放条件仅 180s 静默 / 30min 上限 / cancel 后 5s / session-end；放行仍走
   出口守卫，保持合法 JSON-RPC error（S6 不回归）。
+
+### WIP 核对发现的缺口（本轮已补齐，checkpoint `3f232bc`）
+
+1. 首条 error 已删 `pendingMethod`，后续同 id 响应被当 UNTRACKED 直通：
+   `retry-exhausted → end_turn` 会双结算且最终结果错。现按 `graceHeldID` /
+   `promptID` 认领：后续终局错误替换扣留并重开静默窗，合法 end_turn 则
+   `discardGraceLocked("superseded-final")` 后作为唯一最终结算放行。
+2. provider_freeblock 命中既有 fatal 分支当场放行结算，绕开新守卫：
+   现将 `errorGraceCandidateLocked` 判定前置到 fatal 分支；可见 fatal 文本
+   照常显形一次，结算响应同样扣进宽限层。
+3. fatal 通知行（`force`）会经 `graceOnUpdateLineLocked` 立刻放行扣留：
+   改为 `force && !graceErrPath` 才放行，错误路径只刷新静默窗。
+
+## 回归测试（确定性，无 sleep / retry / Skip / 放宽断言）
+
+新增 `internal/sessionclient/errorpath_falseclose_test.go`，复用 fake clock +
+逐帧注入支架，全部断言在 `Advance` 返回后即刻判读：
+
+- `TestErrorPathFalseCloseRetryExhaustedThenFinalEndTurn`：retry-exhausted
+  后 thought/tool 继续、running:false 不可信、同会话**第二次**注入终局错误
+  仍扣住；最终 end_turn 恰好结算一次且为最终结果（静置 20min 不重复）。
+- `TestErrorPathFalseCloseProviderFreeblockContinues`：freeblock 可见文本只显形
+  一次，error + 第二次 rejected 均扣住，循环继续后 end_turn 唯一结算。
+- `TestErrorPathTrueTerminalStillSettlesLegalError`：无后续活动时静默窗到期
+  放行原 error，出口改写为 `-32603`（无 `stopReason:error` 出下游）；合法
+  end_turn 逐字节原样放行，S6 不回归。
+
+反证：把同一测试文件复制到 WIP `b5f7f5b` 工作树运行，前两例 FAIL
+（第二次终局错误当场结算 / freeblock 当场结算），第三例 PASS；终局三例全 PASS。
