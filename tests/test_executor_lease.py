@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib
 import io
 import json
@@ -1451,6 +1452,335 @@ class LeaseManagerTest(unittest.TestCase):
     def test_bootstrap_rejects_bad_lease_name(self):
         with self.assertRaises(ValueError):
             el.build_bootstrap(el.LeaseConfig(name="bad name"), RELAY_TOKEN)
+
+
+class BridgeMaintPolicyTest(unittest.TestCase):
+    """blocking 开时维护面不得经同 kernel cell 队列（AB 饿死修复）。
+
+    假 serve 面经构造注入（serve_health/serve_exec）；计数 wrapper 包住
+    execute_code 证明探活/kill/sync 没有发 kernel cell。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.rt = FakeRuntime()
+        self.cfg = el.LeaseConfig(
+            bridge_url="https://colab.example/dl/bridge/deadbeef",
+            bridge_sha256="deadbeef",
+            ttl_s=3600,
+            monitor_interval_s=0.02,
+            sync_workspace=False,
+        )
+        self.serve_doc = None
+        self.serve_exec_calls: list[dict] = []
+        self.exec_calls: list[dict] = []
+        self.mgr = el.LeaseManager(
+            self.store,
+            token_for=lambda slug: TOKEN,
+            relay_token=RELAY_TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=self._counting_execute,
+            unassign=self.rt.unassign,
+            allocate_existing=self.rt.allocate_existing,
+            serve_health=lambda name: self.serve_doc,
+            serve_exec=self._fake_serve_exec,
+        )
+
+    def _counting_execute(self, proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint):
+        self.exec_calls.append({"code": code, "timeout": timeout, "kernel_id": kernel_id})
+        return self.rt.execute_code(
+            proxy_url, proxy_token, kernel_id, code,
+            timeout=timeout, access_token=access_token, endpoint=endpoint,
+        )
+
+    def _fake_serve_exec(self, name, argv, *, timeout_s=60, stdin=""):
+        self.serve_exec_calls.append(
+            {"name": name, "argv": list(argv), "timeout_s": timeout_s, "stdin": stdin}
+        )
+        joined = " ".join(argv)
+        if "__BRIDGE_KILLED__" in joined:
+            self.serve_doc = None
+            return "__BRIDGE_KILLED__ ok\n", "", 0
+        return "", "", 0
+
+    def tearDown(self):
+        self.mgr.shutdown()
+        self._tmp.cleanup()
+
+    def _enable_bridge(self):
+        self.cfg.bootstrap_blocking = True
+        self.cfg.blocking_maintenance_policy = "bridge"
+        self.cfg.bootstrap_timeout_s = 60
+
+    def _healthy_doc(self, rec):
+        return {"ok": True, "name": self.cfg.name, "runtime_id": rec["id"]}
+
+    def test_bridge_probe_uses_health_not_kernel(self):
+        rec = self.mgr.create("primary", async_=False)
+        self._enable_bridge()
+        self.serve_doc = self._healthy_doc(rec)
+        self.exec_calls.clear()
+        alive, err, runtime_alive = self.mgr._probe_once(
+            "https://proxy.invalid", PROXY_TOKEN, "kernel-1", TOKEN, "m-s-test",
+            cfg=self.mgr._lease_cfg(rec), lease_id=rec["id"], account="primary",
+        )
+        self.assertTrue(alive)
+        self.assertTrue(runtime_alive)
+        self.assertEqual(self.exec_calls, [], "bridge 探活不得发 kernel cell")
+        # _probe_active 全链路：探活成功清零（seed 新鲜 rec 走完整路径）。
+        self.cfg.probe_interval_s = 0.001
+        self.mgr._probe_active(self.mgr.get(rec["id"]), time.time() + 1000)
+        out = self.mgr.get(rec["id"])
+        self.assertEqual(out.get("probe_failures"), 0)
+        self.assertIsNotNone(out.get("last_probe_at"))
+
+    def test_bridge_probe_health_down_falls_back_to_assignments_not_kernel(self):
+        rec = self.mgr.create("primary", async_=False)
+        self._enable_bridge()
+        self.serve_doc = None
+        self.exec_calls.clear()
+        alive, err, runtime_alive = self.mgr._probe_once(
+            "https://proxy.invalid", PROXY_TOKEN, "kernel-1", TOKEN, "m-s-test",
+            cfg=self.mgr._lease_cfg(rec), lease_id=rec["id"], account="primary",
+        )
+        self.assertFalse(alive)
+        self.assertTrue(runtime_alive, "runtime 仍分配时应允许走 restart 路径")
+        self.assertEqual(self.exec_calls, [], "health 不可达也不得发 kernel 探活 cell")
+        self.assertTrue(self.rt.alloc_existing_calls)
+
+    def test_bridge_probe_identity_mismatch_is_not_alive(self):
+        rec = self.mgr.create("primary", async_=False)
+        self._enable_bridge()
+        self.serve_doc = {"ok": True, "name": "colab", "runtime_id": "someone-else"}
+        alive, err, runtime_alive = self.mgr._probe_once(
+            "https://proxy.invalid", PROXY_TOKEN, "kernel-1", TOKEN, "m-s-test",
+            cfg=self.mgr._lease_cfg(rec), lease_id=rec["id"], account="primary",
+        )
+        self.assertFalse(alive)
+        self.assertIn("identity mismatch", err)
+
+    def test_bridge_restart_bounded_first_cell_and_detached_wait(self):
+        rec = self.mgr.create("primary", async_=False)
+        self._enable_bridge()
+        self.serve_doc = None
+        wait_gate = threading.Event()
+        seen: list[dict] = []
+
+        def fake_exec(proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint):
+            if "__BRIDGE_HEARTBEAT__" in code:
+                seen.append({"kind": "wait", "code": code, "timeout": timeout})
+                wait_gate.wait(10)
+                return "__BRIDGE_EXIT__ pid=4242\n", "", 2
+            if "__BRIDGE_BOOTSTRAP__" in code:
+                seen.append({"kind": "bootstrap", "code": code, "timeout": timeout})
+                self.serve_doc = self._healthy_doc(rec)
+                return OK_STDOUT, "", 0
+            seen.append({"kind": "other", "code": code, "timeout": timeout})
+            return PROBE_ALIVE, "", 0
+
+        self.mgr.execute_code = fake_exec
+        live = dict(self.mgr._live[rec["id"]])
+        try:
+            self.assertTrue(
+                self.mgr._restart_serve(rec["id"], self.mgr.get(rec["id"]), live, TOKEN)
+            )
+            boots = [s for s in seen if s["kind"] == "bootstrap"]
+            self.assertEqual(len(boots), 1)
+            self.assertEqual(boots[0]["timeout"], 60, "首 cell 恢复旧封顶 min(bootstrap_timeout,300)，不得 13h")
+            self.assertNotIn("wait_for_bridge(pid)", boots[0]["code"], "首 cell 只启 serve 不带等待段")
+            # wait 已在独立线程发出但 gate 未开 → _restart_serve 已返回（monitor 不被占住）。
+            deadline = time.time() + 5
+            while time.time() < deadline and not any(s["kind"] == "wait" for s in seen):
+                time.sleep(0.01)
+            waits = [s for s in seen if s["kind"] == "wait"]
+            self.assertEqual(len(waits), 1, "第二阶段 wait cell 应拆到独立线程发出")
+            self.assertGreaterEqual(waits[0]["timeout"], 13 * 3600)
+            self.assertFalse(wait_gate.is_set(), "wait 仍在 gated 时 restart 已返回")
+        finally:
+            wait_gate.set()
+
+    def test_bridge_kill_via_tunnel_stop_no_kernel_kill_cell(self):
+        rec = self.mgr.create("primary", async_=False)
+        self._enable_bridge()
+        self.serve_doc = self._healthy_doc(rec)
+        self.exec_calls.clear()
+        self.serve_exec_calls.clear()
+        out = self.mgr.stop(rec["id"], async_=False)
+        self.assertEqual(out["status"], el.LEASE_STOPPED)
+        self.assertIsNone(out.get("cleanup_error"))
+        kills = [c for c in self.serve_exec_calls if any("__BRIDGE_KILLED__" in a for a in c["argv"])]
+        self.assertEqual(len(kills), 1, "kill 应经隧道 exec 到达 serve")
+        self.assertEqual(kills[0]["name"], self.cfg.name)
+        kernel_kills = [c for c in self.exec_calls if "__BRIDGE_KILLED__" in c["code"]]
+        self.assertEqual(kernel_kills, [], "bridge kill 不得再排队 kernel kill cell")
+
+    def test_bridge_kill_falls_back_to_kernel_when_tunnel_unwired(self):
+        rec = self.mgr.create("primary", async_=False)
+        self._enable_bridge()
+        # 拆掉隧道面：kill 必须显式降级原 kernel cell 且 stop 仍完成。
+        self.mgr.serve_exec = None
+        self.mgr.serve_health = None
+        self.mgr.serve_url_for = None
+        self.exec_calls.clear()
+        out = self.mgr.stop(rec["id"], async_=False)
+        self.assertEqual(out["status"], el.LEASE_STOPPED)
+        self.assertIsNone(out.get("cleanup_error"))
+        kernel_kills = [c for c in self.exec_calls if "__BRIDGE_KILLED__" in c["code"]]
+        self.assertEqual(len(kernel_kills), 1, "隧道未接线时降级原 kill cell")
+
+    def test_bridge_policy_inert_when_blocking_off(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.cfg.blocking_maintenance_policy = "bridge"  # blocking 仍 False
+        self.serve_doc = self._healthy_doc(rec)
+        self.exec_calls.clear()
+        alive, _err, _ra = self.mgr._probe_once(
+            "https://proxy.invalid", PROXY_TOKEN, "kernel-1", TOKEN, "m-s-test",
+            cfg=self.mgr._lease_cfg(rec), lease_id=rec["id"], account="primary",
+        )
+        self.assertTrue(alive)
+        probes = [c for c in self.exec_calls if "__BRIDGE_PROBE__" in c["code"]]
+        self.assertEqual(len(probes), 1, "blocking 关时保持 legacy kernel 探活")
+
+    def test_queue_policy_probe_still_kernel_under_blocking(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.cfg.bootstrap_blocking = True
+        self.cfg.blocking_maintenance_policy = "queue"
+        self.serve_doc = self._healthy_doc(rec)
+        self.exec_calls.clear()
+        alive, _err, _ra = self.mgr._probe_once(
+            "https://proxy.invalid", PROXY_TOKEN, "kernel-1", TOKEN, "m-s-test",
+            cfg=self.mgr._lease_cfg(rec), lease_id=rec["id"], account="primary",
+        )
+        self.assertTrue(alive)
+        probes = [c for c in self.exec_calls if "__BRIDGE_PROBE__" in c["code"]]
+        self.assertEqual(len(probes), 1, "queue 策略保持现状 kernel 探活")
+
+    def test_interrupt_policy_interrupts_before_probe_cell(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.cfg.bootstrap_blocking = True
+        self.cfg.blocking_maintenance_policy = "interrupt"
+        calls: list[dict] = []
+
+        def fake_interrupt(proxy_url, proxy_token, kernel_id, *, access_token, endpoint):
+            calls.append({"kernel_id": kernel_id, "endpoint": endpoint})
+            return True
+
+        self.mgr.kernel_interrupt = fake_interrupt
+        self.exec_calls.clear()
+        alive, _err, _ra = self.mgr._probe_once(
+            "https://proxy.invalid", PROXY_TOKEN, "kernel-1", TOKEN, "m-s-test",
+            cfg=self.mgr._lease_cfg(rec), lease_id=rec["id"], account="primary",
+        )
+        self.assertTrue(alive)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["kernel_id"], "kernel-1")
+        probes = [c for c in self.exec_calls if "__BRIDGE_PROBE__" in c["code"]]
+        self.assertEqual(len(probes), 1, "中断后原探活 cell 照常执行")
+
+    def test_bridge_sync_chunks_via_tunnel_stdin_no_kernel(self):
+        self.cfg.sync_min_age_s = 0
+        self.cfg.workspace_chunk_chars = 100
+        rec = self.mgr.create("primary", async_=False)
+        self._enable_bridge()
+        blob = b"x" * 200
+        self.mgr.workspace_fetch = lambda: blob
+        # kernel 不可用也应能经隧道同步（bridge 策略不依赖 kernel）。
+        self.mgr._live[rec["id"]]["kernel_id"] = None
+        self.exec_calls.clear()
+        self.serve_exec_calls.clear()
+        self.assertTrue(self.mgr.sync_workspace(rec["id"]))
+        chunks = [c for c in self.serve_exec_calls if c["stdin"]]
+        self.assertEqual(len(chunks), 3)
+        joined = "".join(c["stdin"] for c in chunks)
+        self.assertEqual(joined, base64.b64encode(blob).decode("ascii"))
+        sync_cells = [c for c in self.exec_calls if "__WORKSPACE_SYNC__" in c["code"]]
+        self.assertEqual(sync_cells, [], "bridge sync 不得发 kernel sync cell")
+
+
+class ServeClientTest(unittest.TestCase):
+    """serve_client：HMAC 签名与本地假 serve 的真实 HTTP 往返。"""
+
+    def test_sign_v2_matches_spec_string(self):
+        import hashlib as _hl
+        import hmac as _hm
+
+        import serve_client as sc
+
+        token, ts, nonce = "tok-secret", "1700000000", "0123456789abcdef0123456789abcdef"
+        body_hash = _hl.sha256(b"{}").hexdigest()
+        expect_msg = f"2\n{ts}\n{nonce}\nPOST\n/v1/exec\n\n{body_hash}\n"
+        expect = _hm.new(token.encode(), expect_msg.encode(), _hl.sha256).hexdigest()
+        self.assertEqual(sc.sign_v2(token, ts, nonce, "POST", "/v1/exec", "", body_hash), expect)
+
+    def test_health_and_exec_against_local_fake_serve(self):
+        import base64 as _b64
+        import hashlib as _hl
+        import hmac as _hm
+        import json as _json
+        import threading as _th
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        import serve_client as sc
+
+        seen: dict = {}
+
+        token = "relay-tok"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path == "/v1/health":
+                    body = _json.dumps({"ok": True, "name": "colab", "runtime_id": "L1"}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length)
+                seen["body"] = raw
+                seen["sig"] = self.headers.get("X-Bridge-Sig")
+                seen["ts"] = self.headers.get("X-Bridge-Ts")
+                seen["nonce"] = self.headers.get("X-Bridge-Nonce")
+                lines = [
+                    {"t": "out", "d": _b64.b64encode(b"hello\n").decode()},
+                    {"t": "exit", "code": 3},
+                ]
+                payload = "".join(_json.dumps(x) + "\n" for x in lines).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = _th.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            doc = sc.bridge_health(base, timeout_s=5)
+            self.assertEqual(doc, {"ok": True, "name": "colab", "runtime_id": "L1"})
+            out, err, rc = sc.bridge_exec(base, token, "colab", ["echo", "hi"], timeout_s=5)
+            self.assertEqual((out, err, rc), ("hello\n", "", 3))
+            body_hash = _hl.sha256(seen["body"]).hexdigest()
+            expect_msg = f"2\n{seen['ts']}\n{seen['nonce']}\nPOST\n/v1/exec\n\n{body_hash}\n"
+            expect = _hm.new(token.encode(), expect_msg.encode(), _hl.sha256).hexdigest()
+            self.assertEqual(seen["sig"], expect, "exec 签名必须与 Go auth v2 逐字一致")
+            self.assertIsNone(sc.bridge_health(base + "x", timeout_s=1))
+        finally:
+            srv.shutdown()
 
 
 class WorkspaceFetchTest(unittest.TestCase):

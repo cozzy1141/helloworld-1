@@ -360,6 +360,14 @@ class App:
             state_file=str(Path(lease_state_file).expanduser()) if lease_state_file else "",
             bootstrap_blocking=str(os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "0")).lower()
             in ("1", "true", "yes", "on"),
+            # 阻塞维护策略：默认 queue（现状）；非法值回退 queue 而非启动即崩。
+            # 仅 bootstrap_blocking=True 时生效（LeaseManager 内部门控）。
+            blocking_maintenance_policy=(
+                str(os.environ.get("BRIDGE_BLOCKING_MAINTENANCE_POLICY", "queue")).lower()
+                if str(os.environ.get("BRIDGE_BLOCKING_MAINTENANCE_POLICY", "queue")).lower()
+                in ("queue", "interrupt", "bridge")
+                else "queue"
+            ),
         )
         if lease_manager is not None:
             self.leases = lease_manager
@@ -5121,6 +5129,19 @@ def main(argv: list[str] | None = None) -> int:
                 else None
             ),
         )
+        # bridge 维护策略（阻塞开时）经 relay 后端端口直达 serve 健康/执行面：
+        # 端口映射实时读 RotationController.proxy_upstreams()（端口迁移后
+        # 自动跟随），未命中返回 None → LeaseManager 显式降级 kernel cell。
+        _rotation_controller_ref = app.rotation_controller
+
+        def _serve_url_for(name: str, _rc=_rotation_controller_ref) -> str | None:
+            try:
+                hit = _rc.proxy_upstreams().get(name)
+            except Exception:  # noqa: BLE001 — 解析失败按面不可用
+                return None
+            return f"http://{hit[0]}:{hit[1]}" if hit else None
+
+        app.leases.serve_url_for = _serve_url_for
     except Exception as exc:  # noqa: BLE001
         print(f"警告：轮转控制器初始化失败：{exc}", file=sys.stderr)
     if not app.auth.has_password():
