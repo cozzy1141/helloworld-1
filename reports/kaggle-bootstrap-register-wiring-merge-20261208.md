@@ -38,3 +38,21 @@ $ python -m pytest -q tests/test_kaggle_bootstrap_register_wiring.py tests/test_
 rc=0（与复验合入树定向 122P 一致）
 
 M1 verdict: PASS
+
+## M2a — 双侧全量对账：后台启动与结果（原文）
+
+前提树 /work/v3-base = 8d814ed880493dd06522313d448f8d58213a17fe（clean, tree e6203f8）
+合入树 /work/merge-register-wiring = 85407035e7d84cb90ee2813cb926ec9ed598ddd3（含合入, tree 7ddda61）
+后台启动（setsid detached，写日志+rc，仅轮询；未前台长跑）：
+setsid sh -c 'cd /work/v3-base && python -m pytest -q --tb=line > .../m2-base.log 2>&1; echo $? > .../m2-base.rc' &
+setsid sh -c 'cd /work/merge-register-wiring && python -m pytest -q --tb=line > .../m2-merge.log 2>&1; echo $? > .../m2-merge.rc' &
+base pid=37560 merge pid=37561（Rl 态，轮询日志/rc 文件）
+
+$ cat m2-base.rc /work/step6-logs/m2-base.rc → 1
+26 failed, 1439 passed, 8 skipped, 60 subtests passed in 600.15s (0:10:00)
+$ cat m2-merge.rc /work/step6-logs/m2-merge.rc → 1
+25 failed, 1445 passed, 8 skipped, 60 subtests passed in 604.31s (0:10:04)
+
+E 行分类（两侧原文逐条，均 script-error/环境类，test-failure=0）：
+BASE: 21× ModuleNotFoundError: No module named 'mcp_server_colab_exec'; 1× 'missing' unexpectedly found in 'missing (not installed)' : mcp_server_colab_exec; 1× AssertionError: PosixPath('/tmp/.config/colab-lab') != PosixPath('/root/.config/colab-lab'); 1× AssertionError: False is not true; 1× AssertionError: True is not false; 1× OSError: [Errno 39] Directory not empty: '/tmp/tmp089_7fbm'
+MERGE: 上述 25 条中除 Errno 39 外逐字一致（21× 缺模块 + 4× 环境断言）；无新增红项
