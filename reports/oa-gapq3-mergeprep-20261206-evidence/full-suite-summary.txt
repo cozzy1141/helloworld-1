@@ -1,6 +1,6 @@
-OA-GAPQ3-MERGEPREP dual full-suite named reconciliation (2026-12-06, Node v22.23.4)
-main cc15983: ok=651 fail=0 skip=1 tests=652
-cand prep@5a56ecc-rebased (code face 588b121 + test-adapt 5a56ecc): ok=665 fail=0 skip=1 tests=666
+OA-GAPQ3-MERGEPREP dual full-suite named reconciliation @ main 076c8088 (Q2 landed), Node v22.23.4, 2026-12-07
+main 076c8088 (re-anchored, Q2 lock): ok=666 fail=0 skip=1 tests=667
+cand prep@97cb606 (code face 588b121 + adapt 5a56ecc): ok=665 fail=0 skip=1 tests=666
 only_cand (14):
   + MainThreadOps is the fallback actually wired when Worker is unavailable (ops smoke)
   + OA-GAPQ3-R1: preview tracks a host-owned array mutated in place (same identity)
@@ -16,10 +16,25 @@ only_cand (14):
   + ④ generation turn: model read of a seeded file is approval-free and verbatim
   + ④ generation turn: model write asks once (internal gate), lands, and proposes the identical change
   + ④ services wiring: injected vfs joins generationTools after execute (base set, ahead of Q1 task tools); no-vfs has no file tools
-only_main (0):
+only_main (15):
+  - D1/D2: templates use relative entry args and a cwd-relative static root
+  - D3: run() normalises /workspace/-prefixed spawn args to relative paths
+  - D3b: default template entries spawn relative (static + node), bare /workspace -> '.'
+  - D4: extracted static server.js serves mounted files from cwd (real node)
+  - D5: CONTAINER_CSP frame-src allows *.webcontainer-api.io preview domain
+  - R1: node/npm/shell lines route to WebContainer, not Pyodide
+  - R1: python executable, -c payloads and bare Python route to Pyodide
+  - R1: restricted JS constructs route to codemode; empty stays shell
+  - R2: services.runCommand dispatches each line to its routed backend
+  - R3: injected single executionBackend remains the fallback for unrouted kinds
+  - R3: missing routed backend without fallback reports 未接入 and executes nothing
+  - R4: main.tsx lazily injects both factories and keeps the Pyodide lock-in lines
+  - R4: wave3-app keeps the executionBackend fallback expression (toolface P12)
+  - R5: string output chunks from the real WC API reach stdout (not swallowed as .data)
+  - R6: ASSET_CSP carries the Q2 boot directives without weakening the base
 fail_main (0): []
 fail_cand (0): []
 fail_symdiff: []
-skip_main (1): ['A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]']
-skip_cand (1): ['A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE]']
+skip_main (1): ['A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE] # SKIP known residual / BLOCKED-CODEKNIFE: fails on this tree by design (pack §3.3 plan B was rejected). Re-run with OA_A4_EXPECT_RESIDUAL_RED=1 to reproduce the red evidence.']
+skip_cand (1): ['A4 R-c: an evicted value must not reach the mirror as plaintext [BLOCKED-CODEKNIFE] # SKIP known residual / BLOCKED-CODEKNIFE: fails on this tree by design (pack §3.3 plan B was rejected). Re-run with OA_A4_EXPECT_RESIDUAL_RED=1 to reproduce the red evidence.']
 skip_symdiff: []
