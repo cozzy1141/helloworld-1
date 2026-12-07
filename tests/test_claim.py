@@ -27,6 +27,7 @@ import admin_app as aa  # noqa: E402
 import claim  # noqa: E402
 import cred  # noqa: E402
 import executor_lease as el  # noqa: E402
+import kaggle_lease as kl  # noqa: E402
 import scheduler as sch  # noqa: E402
 
 RELAY_TOKEN = "relay-shared-secret-for-claim-test"
@@ -34,6 +35,43 @@ KAGGLE_TUNNEL = json.loads((ROOT / "harness" / "executor-kaggle.json").read_text
 
 
 # ── 存储 ──────────────────────────────────────────────────────────────────
+
+
+class ClaimNonceVersionTest(unittest.TestCase):
+    """F2：claim 文件里的 nonce 必须能区分前代/本次版本（离线、无 Kaggle 调用）。"""
+
+    def test_claim_payload_nonce_distinguishes_old_and_new_versions(self):
+        channel = kl.KernelNonceChannel("dataset")
+        with tempfile.TemporaryDirectory() as root:
+            old = channel.build_dataset(
+                root,
+                owner="balsercamps",
+                slot=0,
+                claim_url="http://127.0.0.1:8790/v1/executor/claim",
+                claim_backend="kaggle",
+                lease_id="old-generation",
+                nonce="nonce-from-old-version",
+                slug_suffix="old",
+            )
+            new = channel.build_dataset(
+                root,
+                owner="balsercamps",
+                slot=0,
+                claim_url="http://127.0.0.1:8790/v1/executor/claim",
+                claim_backend="kaggle",
+                lease_id="new-generation",
+                nonce="nonce-from-new-version",
+                slug_suffix="new",
+            )
+            old_payload = (old.path / "bridge-claim.json").read_bytes()
+            new_payload = (new.path / "bridge-claim.json").read_bytes()
+
+        self.assertEqual(kl.parse_claim_nonce(old_payload), "nonce-from-old-version")
+        self.assertEqual(kl.parse_claim_nonce(new_payload), "nonce-from-new-version")
+        self.assertNotEqual(
+            kl.parse_claim_nonce(old_payload), kl.parse_claim_nonce(new_payload)
+        )
+        self.assertEqual(kl.parse_claim_nonce(b"not-json"), "")
 
 
 class NonceStoreTest(unittest.TestCase):

@@ -14,6 +14,7 @@ import shutil
 import stat
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -119,6 +120,32 @@ class FakeApiWithFiles(FakeApi):
         return self.dataset_files_default
 
 
+class FakeApiWithNonce(FakeApiWithFiles):
+    """按序返回远端 claim 文件的 nonce，模拟 slot 复用时的旧版本/新版本推进。"""
+
+    def __init__(self, nonces: list[str]) -> None:
+        super().__init__()
+        self.dataset_nonce_sequence = list(nonces)
+        self.dataset_nonce_calls: list[str] = []
+
+    def datasets_fetch_file(self, ref: str, filename: str, env: dict[str, str]) -> bytes:
+        self.call_order.append("datasets_fetch_file")
+        self.dataset_nonce_calls.append(ref)
+        nonce = (
+            self.dataset_nonce_sequence.pop(0)
+            if self.dataset_nonce_sequence
+            else NONCE
+        )
+        return json.dumps(
+            {
+                "claim_url": "http://127.0.0.1:8790/v1/executor/claim",
+                "claim_backend": "kaggle",
+                "lease_id": "old-or-new",
+                "nonce": nonce,
+            }
+        ).encode("utf-8")
+
+
 class FakeIssuer:
     def __init__(self, nonce: str = NONCE) -> None:
         self.nonce = nonce
@@ -159,6 +186,7 @@ def make_ctrl(
     max_starts: int = 10,
     dataset_ready_timeout_s: int = kl.DEFAULT_DATASET_READY_TIMEOUT_S,
     dataset_ready_poll_s: float = kl.DEFAULT_DATASET_READY_POLL_S,
+    dataset_settle_s: float = 0.0,
     nonce_dataset_delete_grace_s: int = kl.DEFAULT_NONCE_DATASET_DELETE_GRACE_S,
     sleep=None,
     monotonic=None,
@@ -180,6 +208,7 @@ def make_ctrl(
         register_timeout_s=1800,
         dataset_ready_timeout_s=dataset_ready_timeout_s,
         dataset_ready_poll_s=dataset_ready_poll_s,
+        dataset_settle_s=dataset_settle_s,
         nonce_dataset_delete_grace_s=nonce_dataset_delete_grace_s,
         max_starts_per_day=max_starts,
         bootstrap_path=str(ROOT / "kaggle" / "bootstrap.py"),
@@ -1062,12 +1091,157 @@ def test_dataset_ready_file_listing_timeout_cleans_up(tmp_path, capsys):
     assert FAKE_KEY not in err
 
 
+def test_stale_ready_version_is_not_accepted_until_nonce_advances(tmp_path, capsys):
+    """旧版本 ready + 旧 claim 文件不得误判；nonce 推进到本次值后才 push。"""
+    clock = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    ctrl, _, _ = make_ctrl(
+        tmp_path,
+        channel="dataset",
+        dataset_ready_timeout_s=300,
+        dataset_ready_poll_s=10.0,
+        sleep=fake_sleep,
+        monotonic=lambda: clock[0],
+    )
+    api = FakeApiWithNonce(["nonce-from-previous-generation", NONCE])
+    api.dataset_status_default = "ready"
+    ctrl.api = api
+
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+
+    ref = f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"
+    assert rec is not None
+    assert len(api.pushed) == 1
+    assert api.dataset_nonce_calls == [ref, ref], "旧版本和新版本都必须读取远端 nonce 比对"
+    assert api.call_order == [
+        "datasets_upsert",
+        "datasets_status",
+        "datasets_fetch_file",
+        "datasets_status",
+        "datasets_fetch_file",
+        "push",
+    ]
+    assert sleeps == [10.0]
+    assert rec["dataset_ready_wait_s"] == 10
+    err = capsys.readouterr().err
+    assert "nonce_stale=1" in err
+    assert "nonce_verified=1" in err
+    assert NONCE not in err
+    assert FAKE_KEY not in err
+    assert NONCE not in json.dumps(rec)
+
+
+def test_stale_nonce_ready_never_advances_times_out_and_cleans_up(tmp_path, capsys):
+    """平台一直报 ready 但 claim 仍属旧版本：必须超时、不 push、走清理。"""
+    clock = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    ctrl, _, _ = make_ctrl(
+        tmp_path,
+        channel="dataset",
+        dataset_ready_timeout_s=30,
+        dataset_ready_poll_s=10.0,
+        sleep=fake_sleep,
+        monotonic=lambda: clock[0],
+    )
+    api = FakeApiWithNonce(["old-1", "old-2", "old-3", "old-4"])
+    api.dataset_status_default = "ready"
+    ctrl.api = api
+
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+
+    ref = f"balsercamps/{kl.nonce_dataset_slug(0, T0)}"
+    assert rec is None
+    assert api.pushed == []
+    assert api.dataset_deleted == [ref]
+    assert api.dataset_nonce_calls == [ref, ref, ref, ref]
+    assert ctrl._last_error.startswith("push_failed:TimeoutError")
+    err = capsys.readouterr().err
+    assert "dataset_ready_timeout" in err
+    assert "nonce_stale=1" in err
+    assert "dataset_ready_wait_s=30.0" in err
+    assert NONCE not in err
+
+
+def test_dataset_settle_wait_happens_between_ready_and_push(tmp_path, capsys):
+    """settle 等待必须落在 dataset 就绪核验之后、kernel push 之前。"""
+    clock = [0.0]
+    sleeps: list[float] = []
+    api_holder: list[FakeApiWithNonce] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+        if api_holder:
+            api_holder[0].call_order.append("settle")
+
+    ctrl, _, _ = make_ctrl(
+        tmp_path,
+        channel="dataset",
+        dataset_ready_timeout_s=300,
+        dataset_ready_poll_s=10.0,
+        dataset_settle_s=15.0,
+        sleep=fake_sleep,
+        monotonic=lambda: clock[0],
+    )
+    api = FakeApiWithNonce([NONCE])
+    api.dataset_status_default = "ready"
+    ctrl.api = api
+    api_holder.append(api)
+
+    rec = ctrl._start_lease(ctrl.accounts[0], T0)
+
+    assert rec is not None
+    assert api.call_order == [
+        "datasets_upsert",
+        "datasets_status",
+        "datasets_fetch_file",
+        "settle",
+        "push",
+    ]
+    assert sleeps == [15.0]
+    assert rec["dataset_settle_wait_s"] == 15
+    err = capsys.readouterr().err
+    assert "dataset_settle_wait_s=15.0" in err
+    assert NONCE not in err
+
+
+def test_default_dataset_settle_window_is_within_policy():
+    assert 10.0 <= kl.DEFAULT_DATASET_SETTLE_S <= 30.0
+    assert kl.KaggleLeaseConfig().dataset_settle_s == kl.DEFAULT_DATASET_SETTLE_S
+
+
 def test_dataset_file_listed_matches_basename_only():
     listing = "ref,status\nowner/slug/bridge-claim.json,complete,1,2026\n"
     assert kl.dataset_file_listed(listing, "bridge-claim.json") is True
     assert kl.dataset_file_listed(listing, "bridge-claim.json.bak") is False
     assert kl.dataset_file_listed("owner/slug/other.txt,complete", "bridge-claim.json") is False
     assert kl.dataset_file_listed("", "bridge-claim.json") is False
+
+
+def test_cli_datasets_fetch_file_reads_claim_from_downloaded_zip(tmp_path, monkeypatch):
+    api = kl.CliKaggleApi(bin="kaggle-fake")
+    payload = json.dumps({"nonce": NONCE}).encode("utf-8")
+
+    def fake_run(args: list[str], env: dict[str, str], timeout: int | None = None) -> str:
+        assert args[:3] == ["datasets", "download", "-d"]
+        target = Path(args[args.index("-p") + 1])
+        slug = args[3].split("/")[-1]
+        with zipfile.ZipFile(target / f"{slug}.zip", "w") as zf:
+            zf.writestr(f"{slug}/bridge-claim.json", payload)
+            zf.writestr(f"{slug}/other.txt", b"x")
+        return ""
+
+    monkeypatch.setattr(api, "_run", fake_run)
+    assert api.datasets_fetch_file("balsercamps/bridge-nonce-0", "bridge-claim.json", {}) == payload
+    assert kl.parse_claim_nonce(payload) == NONCE
 
 
 def test_dataset_nonce_delete_fallback_after_grace(tmp_path, capsys):
