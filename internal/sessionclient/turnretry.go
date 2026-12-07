@@ -862,6 +862,7 @@ type TurnRetrier struct {
 	graceGen        int       // 宽限代际：每次扣留/放行/丢弃 +1，过期定时器靠它失效
 	graceTimer      settleTimer
 	graceReady      []byte // 定时器已放行但 emit 未设时暂存、待下次 Observe/Flush 带出
+	graceErrPath    bool      // 错误路径扣留（2026-12-07 假关修复）：本次扣住的是 error/rejected 结算；终局行对它不可信，只刷新静默窗
 	// nowFn/afterFunc 是宽限层时钟注入点（默认真实时钟/AfterFunc）；
 	// 测试用 fake clock 确定性推进，生产路径不变。重试定时器不走这里。
 	nowFn     func() time.Time
@@ -1443,6 +1444,22 @@ func (t *TurnRetrier) ObserveServerLine(line []byte) (out []byte) {
 		t.holdGraceLocked(resp.id, stopReason, line)
 		return nil
 	}
+	// 错误路径假关守卫（2026-12-07，conv 4045/4050 实查证据）：pi 的
+	// 「Pi auto-retry exhausted」是单次 LLM 调用级失败信号，agent 循环
+	// 随后可能仍在继续（新一轮调用/工具结果驱动）。本 turn 有 pi 重试
+	// 证据 + 实质产出（tool_call）时，error/rejected 结算若未被 L4 重试
+	// 路径接管（不可重试判定 / 预算耗尽 / 无 sessionId / 注入否决），
+	// 先扣进宽限层而不立即转发：错误后 thought/tool 活动持续则静默窗
+	// 不断刷新、扣住不结算，codeg 保持 prompting，会话不会被标 cancelled；
+	// 真终局则在静默窗/总上限/cancel 等待/session-end 放行为合法 JSON-RPC
+	// error（stopReason 守卫照常放行 error 响应，S6 不受影响）。
+	if (stopReason == "error" || stopReason == "rejected") && t.sawToolCall &&
+		t.graceHeld == nil && t.held == nil && t.hasPiRetryEvidenceLocked() &&
+		!t.l4WillRetryLocked(stopReason, combined) {
+		t.holdGraceLocked(resp.id, stopReason, line)
+		t.graceErrPath = true
+		return nil
+	}
 	// end_turn 只按 agent 文本判定（不含 errMsg）：响应 error.message
 	// 里可能带陈旧的 turn 中错误，而 turn 本身已成功（见文件头注释）。
 	// 其余 stopReason 沿用 combined（含 errMsg）。
@@ -1734,6 +1751,19 @@ func rewriteResponseID(line []byte, oldRaw, newRaw string) []byte {
 // 上限（SettleGraceCap，默认 30min）、扣留期 cancel 等终局至多 5s、
 // 会话结束 Flush（adapter 退出/传输死亡随既有路径）。无重试证据的
 // turn 响应直通，零新增延迟。
+//
+// 错误路径扩展（第三层防御，2026-12-07，conv 4045/4050/4042/4048/4049/3906
+// 实查）：pi 报告「Pi auto-retry exhausted; the turn failed」时 pi-acp 以
+// JSON-RPC error 立即结算 session/prompt，但该信号只是单次 LLM 调用级
+// 失败——agent 循环随后仍继续（rejected 后 1s 起 thought/tool 持续数千行），
+// codeg 却已把会话标成 cancelled。因此 error/rejected 结算在「本 turn 有
+// pi 重试证据 + tool_call≥1 + 未被 L4 重试接管」时同样扣进宽限层
+// （graceErrPath=true），放行只靠 静默窗/总上限/cancel 等待/session-end：
+// 错误后活动持续则静默窗不断刷新、扣住不结算；真终局（错误后循环真正
+// 结束、无后续活动）在静默窗到期后放行，仍是合法 JSON-RPC error 响应，
+// stopReason 守卫（S6）不受影响。错误路径下 running:false 终局行不可信
+// （pi-acp 在同一 settleTurn 里即发出），对 graceErrPath 扣留只刷新静默窗、
+// 不触发 terminal 放行。
 
 // SetDownstreamEmit 注册定时器放行的下游写回调（TurnRetryWriter 在
 // 构造时注册）。未注册时定时器放行暂存 graceReady，由下一次
@@ -1763,6 +1793,29 @@ func (t *TurnRetrier) hasPiRetryEvidenceLocked() bool {
 		retryMarkerRe.MatchString(t.evidence.String())
 }
 
+// l4WillRetryLocked 预判 L4 重试路径是否会接管本次 error/rejected 结算
+// （与 ObserveServerLine 的 L4 分支取用条件一致：可重试判定 + 预算未耗尽
+// + 有 sessionId + 注入未被否决）。只读预判；onBeforeInject 回调本身是
+// 只读收据检查（fail-open），重复调用安全。调用方持有 t.mu。
+func (t *TurnRetrier) l4WillRetryLocked(stopReason, combined string) bool {
+	if stopReason != "error" && stopReason != "rejected" {
+		return false
+	}
+	if !decideTurnRetry(stopReason, combined).retry {
+		return false
+	}
+	if t.attempts >= t.cfg.Attempts {
+		return false
+	}
+	if t.sessionID == "" {
+		return false
+	}
+	if t.onBeforeInject != nil && !t.onBeforeInject(t.attempts+1) {
+		return false
+	}
+	return true
+}
+
 // holdGraceLocked 扣住本条 prompt 响应并开始宽限计时（单一定时器按
 // 最近到期点武装）。调用方持有 t.mu。
 func (t *TurnRetrier) holdGraceLocked(respID, stopReason string, line []byte) {
@@ -1773,6 +1826,7 @@ func (t *TurnRetrier) holdGraceLocked(respID, stopReason string, line []byte) {
 	t.graceStart = now
 	t.graceLastUpdate = now
 	t.graceCancelAt = time.Time{}
+	t.graceErrPath = false
 	t.graceGen++
 	t.armGraceTimerLocked()
 	traceSuffix := ""
@@ -1801,6 +1855,7 @@ func (t *TurnRetrier) releaseGraceLocked(reason string) []byte {
 	t.graceHeldID = ""
 	t.graceOrigID = ""
 	t.graceCancelAt = time.Time{}
+	t.graceErrPath = false
 	t.graceGen++
 	t.stopGraceTimerLocked()
 	traceSuffix := ""
@@ -1835,6 +1890,7 @@ func (t *TurnRetrier) discardGraceLocked(reason string) {
 	t.graceHeldID = ""
 	t.graceOrigID = ""
 	t.graceCancelAt = time.Time{}
+	t.graceErrPath = false
 	t.graceReady = nil
 	t.graceGen++
 	t.stopGraceTimerLocked()
@@ -1975,7 +2031,12 @@ func (t *TurnRetrier) graceOnUpdateLineLocked(line []byte, force bool) []byte {
 	if force {
 		return t.releaseGraceLocked("session-end")
 	}
-	if isSettleTerminalLine(line) {
+	// 错误路径扣留（graceErrPath）：pi-acp 在发出 error 结算的同一个
+	// settleTurn 里就会发 session_info_update running:false，false-close
+	// 现场里这条终局行后面照样有 thought/tool 活动，因此对错误路径扣留
+	// 终局行不可信——只按普通 session/update 刷新静默窗，放行交给
+	// 静默窗/总上限/cancel/session-end（graceDueLocked）。
+	if !t.graceErrPath && isSettleTerminalLine(line) {
 		return t.releaseGraceLocked("terminal")
 	}
 	if isSessionUpdateLine(line) {
