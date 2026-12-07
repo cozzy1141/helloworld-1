@@ -50,6 +50,7 @@ if str(HARNESS_DIR) not in sys.path:
 
 import claim  # noqa: E402
 import config  # noqa: E402
+import disk_guard as dg  # noqa: E402
 import provider_status as pstatus  # noqa: E402
 import sentinel  # noqa: E402
 import survival_log  # noqa: E402
@@ -349,15 +350,30 @@ def nonce_dataset_slug(slot: int, now: float) -> str:
 class StartBudget:
     """按账号、按 UTC 日计数；文件 0600、原子写。"""
 
-    def __init__(self, path: str | Path, default_limit: int = DEFAULT_MAX_STARTS_PER_DAY):
+    def __init__(
+        self,
+        path: str | Path,
+        default_limit: int = DEFAULT_MAX_STARTS_PER_DAY,
+        *,
+        now: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ):
         self.path = Path(path).expanduser()
         self.default_limit = default_limit
+        #: ENOSPC 容错写封装：降级时以内存态为准（见 _load）。
+        self._writer = dg.ResilientStateWriter(
+            self.path, label=BUDGET_FILENAME, now=now, sleep=sleep, monotonic=monotonic
+        )
 
     def _load(self) -> dict[str, Any]:
-        try:
-            doc = json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return {"version": STORE_VERSION, "day": "", "accounts": {}}
+        if self._writer.degraded and self._writer.memory is not None:
+            doc = self._writer.memory
+        else:
+            try:
+                doc = json.loads(self.path.read_text())
+            except (OSError, ValueError):
+                return {"version": STORE_VERSION, "day": "", "accounts": {}}
         if not isinstance(doc, dict):
             return {"version": STORE_VERSION, "day": "", "accounts": {}}
         accounts = doc.get("accounts")
@@ -370,21 +386,11 @@ class StartBudget:
         }
 
     def _save(self, doc: dict[str, Any]) -> None:
-        parent = self.path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        data = json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2).encode()
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, self.path)
+        # ENOSPC 时指数退避重试，仍失败则降级内存态（不抛、不崩）。
+        self._writer.write(doc)
+
+    def disk_status(self) -> dict[str, Any]:
+        return self._writer.status()
 
     def _today(self, now: float) -> dict[str, Any]:
         doc = self._load()
@@ -421,59 +427,42 @@ class StartBudget:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    parent = path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(parent, 0o700)
-    except OSError:
-        pass
-    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    """原子写（委托 disk_guard：tmp+rename，失败清理 tmp，目标文件不留半截）。"""
+    dg.atomic_write_bytes(path, data)
 
 
 def _atomic_write_json(path: Path, doc: Any) -> None:
-    parent = path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(parent, 0o700)
-    except OSError:
-        pass
-    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(doc, f, ensure_ascii=False, indent=2, allow_nan=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    """原子写 JSON（委托 disk_guard，保持既有格式：无尾换行、indent=2）。"""
+    dg.atomic_write_json(path, doc)
 
 
 class LeaseStore:
     """控制器内部状态 + bridge 公开租约文件（与 colab-lease.json 同 schema）。"""
 
-    def __init__(self, path: str | Path):
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        now: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ):
         self.path = Path(path).expanduser()
+        #: ENOSPC 容错写封装：降级时以内存态为准（见 _load）。
+        self._writer = dg.ResilientStateWriter(
+            self.path, label=STATE_FILENAME, now=now, sleep=sleep, monotonic=monotonic
+        )
+        self._publish_writers: dict[str, dg.ResilientStateWriter] = {}
+        self._clock = (now, sleep, monotonic)
 
     def _load(self) -> dict[str, Any]:
-        try:
-            doc = json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return {"version": STORE_VERSION, "updated": 0, "leases": {}}
+        if self._writer.degraded and self._writer.memory is not None:
+            doc = self._writer.memory
+        else:
+            try:
+                doc = json.loads(self.path.read_text())
+            except (OSError, ValueError):
+                return {"version": STORE_VERSION, "updated": 0, "leases": {}}
         if not isinstance(doc, dict):
             return {"version": STORE_VERSION, "updated": 0, "leases": {}}
         leases = doc.get("leases")
@@ -486,7 +475,13 @@ class LeaseStore:
         }
 
     def _save(self, doc: dict[str, Any]) -> None:
-        _atomic_write_json(self.path, doc)
+        # ENOSPC 时指数退避重试，仍失败则降级内存态（不抛、不崩）。
+        self._writer.write(doc)
+
+    def disk_status(self) -> dict[str, Any]:
+        out = self._writer.status()
+        out["publish"] = [w.status() for w in self._publish_writers.values()]
+        return out
 
     def all(self) -> list[dict[str, Any]]:
         return list(self._load()["leases"].values())
@@ -519,14 +514,23 @@ class LeaseStore:
             out.append(rec)
         return out
 
-    def publish(self, path: str | Path, now: float) -> None:
-        """原子发布 bridge 公开视图；不含任何 token / nonce。"""
+    def publish(self, path: str | Path, now: float) -> bool:
+        """原子发布 bridge 公开视图；不含任何 token / nonce。
+
+        走容错封装：ENOSPC 时降级内存态并返回 False（由调用方记账），不抛不崩。
+        """
+        target = Path(path).expanduser()
+        key = str(target)
+        writer = self._publish_writers.get(key)
+        if writer is None:
+            now_f, sleep, monotonic = self._clock
+            writer = dg.ResilientStateWriter(
+                target, label="kaggle-lease publish", now=now_f, sleep=sleep, monotonic=monotonic
+            )
+            self._publish_writers[key] = writer
         rows = [public_row(rec) for rec in self.all()]
         rows.sort(key=lambda r: (r["backend"], r["id"]))
-        _atomic_write_json(
-            Path(path).expanduser(),
-            {"version": 1, "updated": int(now), "leases": rows},
-        )
+        return writer.write({"version": 1, "updated": int(now), "leases": rows})
 
 
 def public_row(rec: dict[str, Any]) -> dict[str, Any]:
@@ -1573,6 +1577,11 @@ class KaggleLeaseController:
 
     def reconcile(self, now: float | None = None) -> dict[str, Any]:
         now = self._now() if now is None else float(now)
+        # 每 tick 一次只读轮询：磁盘从 ENOSPC 恢复后，survival 日志 pending 事件自动补写。
+        try:
+            survival_log.poll_recovery()
+        except Exception:  # noqa: BLE001 — 恢复轮询失败不影响租约主流程
+            pass
         for rec in self.store.all():
             if rec.get("status") in LIVE_STATUSES:
                 self._tick_lease(rec, now)

@@ -57,6 +57,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+import disk_guard as dg
 import logging_setup
 import relay_policy
 import rotation as rot
@@ -486,31 +487,9 @@ def read_relay_backend_states(
 
 
 def _atomic_write_json(path: str | Path, doc: dict[str, Any]) -> None:
-    """原子写 0600；失败会抛错，调用方决定是记日志还是让 tick 失败。"""
-    target = Path(path).expanduser()
-    parent = target.parent
-    if not parent.exists():
-        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-    else:
-        parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.tmp{os.getpid()}-{os.urandom(4).hex()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(doc, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, target)
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    """原子写 0600（委托 disk_guard：tmp+rename，失败清理 tmp 不留半截）；失败会抛错，
+    调用方决定是记日志还是让 tick 失败。"""
+    dg.atomic_write_json(path, doc, trailing_newline=True)
 
 
 @dataclass
@@ -1392,6 +1371,8 @@ class RotationController:
         self._alerts: list[dict[str, Any]] = []
         #: 写盘失败时暂存文档，下一 tick 开头后台补写（失败不阻塞决策）。
         self._pending_disk_writes: dict[str, dict[str, Any]] = {}
+        #: 每个状态文件的 ENOSPC 容错写封装（指数退避 -> 降级内存态 -> 只读轮询恢复补写）。
+        self._disk_writers: dict[str, dg.ResilientStateWriter] = {}
         self._disk_alert_level: dict[str, str] = {}
         self._proxy_generation = 0
         self._proxy_target = ""
@@ -2548,32 +2529,47 @@ class RotationController:
                 path=key,
             )
 
-    def _write_json_deferred(self, path: str | Path, doc: dict[str, Any], label: str) -> bool:
-        """落盘；失败只告警并暂存，下一 tick 由后台线程补写。"""
-        self._check_disk_watermark(path, label)
-        try:
-            _atomic_write_json(path, doc)
-        except OSError as exc:
-            self._record_alert(
-                "disk_write_failed",
-                f"{label} 写盘失败，后台重试：{exc}",
-                path=str(path),
+    def _disk_writer_for(self, path: str | Path, label: str) -> dg.ResilientStateWriter:
+        key = str(path)
+        w = self._disk_writers.get(key)
+        if w is None:
+            # 轮转已有“失败即暂存、下一 tick 补写”的契约：本调用内不再重复退避，
+            # 由 _flush_pending_disk_writes 在下一 tick 只读探测补写；落盘仍走
+            # _atomic_write_json 接缝（既有注入/回归测试依赖该接缝）。
+            w = dg.ResilientStateWriter(
+                key, label=label, max_retries=0, base_backoff_s=0.0, max_backoff_s=0.0,
+                atomic_write=lambda p, d: _atomic_write_json(p, d),
             )
-            self._pending_disk_writes[str(path)] = doc
-            logger.warning("rotation deferred write path=%s error=%s", path, exc)
-            return False
-        self._pending_disk_writes.pop(str(path), None)
-        return True
+            self._disk_writers[key] = w
+        return w
+
+    def _disk_guard_status(self) -> list[dict[str, Any]]:
+        return [w.status() for w in self._disk_writers.values()]
+
+    def _write_json_deferred(self, path: str | Path, doc: dict[str, Any], label: str) -> bool:
+        """落盘；ENOSPC 先指数退避重试，仍失败降级内存态并暂存，下一 tick 只读轮询补写。"""
+        self._check_disk_watermark(path, label)
+        writer = self._disk_writer_for(path, label)
+        if writer.write(doc):
+            self._pending_disk_writes.pop(str(path), None)
+            return True
+        self._record_alert(
+            "disk_write_failed",
+            f"{label} 写盘失败（已降级内存态，指数退避后只读轮询恢复）：路径 {path}",
+            path=str(path),
+        )
+        self._pending_disk_writes[str(path)] = doc
+        logger.warning("rotation deferred write (degraded) path=%s label=%s", path, label)
+        return False
 
     def _flush_pending_disk_writes(self) -> None:
-        """tick 开头补写上一轮失败的文件；失败继续留到下一 tick。"""
+        """tick 开头补写上一轮失败的文件；失败继续留到下一 tick（只读轮询，退避限频）。"""
         for path, doc in list(self._pending_disk_writes.items()):
-            try:
-                _atomic_write_json(path, doc)
-            except OSError as exc:
-                logger.warning("rotation deferred write retry failed path=%s error=%s", path, exc)
+            writer = self._disk_writer_for(path, Path(path).name)
+            if writer.write(doc):
+                self._pending_disk_writes.pop(path, None)
                 continue
-            self._pending_disk_writes.pop(path, None)
+            logger.warning("rotation deferred write retry still degraded path=%s", path)
 
     def _clear_alert_windows(self, *kinds: str) -> None:
         """清掉给定告警类型的限频游标（根因已消失）。
@@ -4088,6 +4084,8 @@ class RotationController:
             "rescue_outcomes": dict(self._rescue_outcomes),
             "proxy_generation": self._proxy_generation,
             "pending_disk_writes": len(self._pending_disk_writes),
+            # ENOSPC 降级状态与降级区间（磁盘满时内存态为准，恢复后自动补写）。
+            "disk_guard": self._disk_guard_status(),
         }
         self._state = doc
         self._write_json_deferred(self.state_path, doc, "rotation state")
