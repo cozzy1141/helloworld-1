@@ -151,4 +151,13 @@
 7. **冒烟 B（本车核心：真会话错误路径注入）**：在真 pi 会话中强制一次 LLM 终局错误后恢复续跑，断言会话状态保持 `in_progress`、prompt 只结算一次、转录中无 `rejected` 提前结算；另覆盖 `provider_freeblock` 类序列，并在**单会话内 ≥2 次终局错误注入**后仍满足同一组断言（对应单元测试 `TestErrorPathFalseCloseRetryExhaustedThenFinalEndTurn` / `TestErrorPathFalseCloseProviderFreeblockContinues` / `TestErrorPathTrueTerminalStillSettlesLegalError` 的真会话语义）。
 8. **收尾**：清理旧 0.1.27 / 旧 sha 本地镜像与缓存；保留 `rollback-0.1.27` 与旧 GHCR tag 至少到冒烟通过后再按监督指令处理。
 
-<!-- SECTIONS-BELOW -->
+## 8. 完成判定自检
+
+- 最终文本含 marker ✅（见文末）。
+- 远端 main 含升版 `602891e`（经 merge `dd8335e`）与 sha 回填 `0b441f8`；其上为本报告文档提交（最终头以 `ls-remote` 回读/收尾消息为准）✅。
+- tag `v0.1.28` 在远端，解引用合入头 `dd8335e…` ✅。
+- §2 三 pin 回读无漂移；§3 双侧 rc 与失败集对称差 0（含 flake 同 blob 证伪）；§4 合入头/tag/GHCR rev 核验；§5 artifact sha 双路一致与回填头；§6 推荐部署镜像与 §7 完整部署清单齐备 ✅。
+- 本刀未部署、未重启任何生产容器；本地未构建 Docker 镜像（仅 GitHub Actions 构建、租约下载 artifact 验 sha）；未在控制面构建/测试 ✅。
+- 未记录或打印任何 token/凭据值；未强推 main 或 tag ✅。
+
+ACP-REMOTE-0128-DONE
