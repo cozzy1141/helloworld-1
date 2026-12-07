@@ -137,13 +137,20 @@ test("C1: getTools + compaction in one turn — refreshed MCP tool runs and afte
     onEvent: () => {},
     tools: set.base,
     getTools: set.getTools,
-    compaction: compaction(),
+    compaction: {
+      contextWindow: 160,
+      maxOutputTokens: 256,
+      settings: MASK_SETTINGS,
+      generate: generateSummary(),
+    },
     onCompaction: (outcome) => outcomes.push(outcome),
   });
 
   assert.equal(seen.length, 3);
   assert.match(seen[1], /mcp__demo__read_file/, "refreshed tool must be declared on the second request");
   assert.ok(seen[1].includes(COMPACTION_SUMMARY_PREFIX) && seen[1].includes(SUMMARY_MARK));
+  assert.ok(seen[1].includes("[masked tool result]"));
+  assert.ok(!seen[1].includes(RAW_LOG), "the original large log must not survive the compaction");
   assert.match(toolResultTexts(produced), /EXTRA_TOOL_RAN/, "the newly connected tool must actually execute");
   assert.ok(outcomes.length >= 1 && outcomes.every((o) => o.checkpoint === "after-tool"));
   assert.equal(set.refreshCalls[0], "prime_mcp");
