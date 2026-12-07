@@ -15,3 +15,10 @@
 - 补充锚点：`refs/heads/verify/kaggle-f2-step6-20261207 cd86e1de558fdf99ffa5f65c06e6bebec0fc1585`，与题面一致；仅作证据，不代替本 lane 独立重验。
 - fresh clone 后 `git rev-parse HEAD` = `e86ffc4eb7cbcb527842634aac33f452a4ec6ce6`；前提 main 与回滚点：`e86ffc4eb7cbcb527842634aac33f452a4ec6ce6`。
 - Gate0 结论：PASS，未触发 KAGGLE-F2F4-MERGE-BLOCKED。
+
+## Seg1 两路串行重放（按仓库惯例 --no-ff merge commit，0 冲突）
+- 合入惯例：既往 F1/bootstrap 等均用 merge commit 入 main；两候选 merge-base 均为前提 main `e86ffc4...`，且 F2 与 F4 改动文件不相交，故采用等价 merge 而非 `rebase --onto`。
+- 证据分支：`merge/kaggle-f2f4-20261207`，自前提 main `e86ffc4...` 切出，全程未 force。
+- F2：`git merge --no-ff 5ed9a502...` → ort rc=0，`unmerged_paths=0`；合入提交 `0d36780af206be7e397e1cedef6d1b52f46e04f5`，父提交 `e86ffc4eb7cbcb527842634aac33f452a4ec6ce6` + `5ed9a50289b09b267725b3801a714d6fc80373d1`；4 文件（`harness/kaggle_lease.py`、`tests/test_claim.py`、`tests/test_kaggle_lease.py`、`reports/kaggle-f2-20261207.md`）。
+- F4：基于新主头 `0d36780a...` 再 `git merge --no-ff 7fd759b5...` → ort rc=0，`unmerged_paths=0`；合入提交 `660e7f2cb7222355a33dd0b222ff2dd30cd32c36`，父提交 `0d36780af206be7e397e1cedef6d1b52f46e04f5` + `7fd759b5853a57020ee2087793608ad2b2aee895`；3 文件（`kaggle/bootstrap.py`、`tests/test_kaggle_f4_input_listing.py`、`reports/kaggle-f4-20261207.md`）。
+- 候选尖（供 FF 推 main）= `660e7f2cb7222355a33dd0b222ff2dd30cd32c36`；`git merge-base --is-ancestor e86ffc4 660e7f2` rc=0。
