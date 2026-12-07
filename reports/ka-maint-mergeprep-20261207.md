@@ -37,4 +37,12 @@ ls-remote 回读原文（开工与收尾一致）:
 - 引用点核对（r2 树内实际引用）：`serve_client.bridge_health` L1024、`serve_client.bridge_exec` L1039；`pstatus.publish_status` L1285。AST 核查：无未用 import（除 `__future__.annotations`）、无缺失 import；`harness/serve_client.py` 与 `harness/provider_status.py` 均在 r2 树内；`python3 -m py_compile harness/executor_lease.py` OK。
 - 提交集核对：`git log --format=%s 11ea578d..905566d` 与 `73159e1..r2` 排序后 diff 为空（29/29，无丢失/重复/squash）。
 - 合并树预演（r2 相对其基线 aad9398c）：`git merge-tree --write-tree aad9398c76d533cfe4dbb7fe60bfff38a0cc7933 3e5812251d3f98b40828ff6ffe541df07791d57d` → **rc=0**，输出树 `f11dcd4ac0b9e6e50f97489d8fa4d0533097a9bc`，且 `git rev-parse r2^{tree}` = 同一树 —— rebase 结果 ≡ merge-tree 结果，逐字节一致。
+## Seg2 — 双侧全量对账（aad9398c 基线；本回合收尾未重跑，沿用已算完结果）
+
+- 口径：隔离 worktree 同机同解释器（Python 3.13.18 / pytest 8.4.2）；62 个 `tests/test_*.py` × 2 侧逐文件交错执行，单文件 180s/侧上限，junit XML 留档；两侧 tests/ 文件集合 diff 为空。
+- main 侧（aad9398c）：**1411 tests = 1319 passed / 84 failed / 8 skipped / 0 errors**；逐文件 rc：50 文件 rc=0、12 文件 rc≠0。
+- r2 侧（3e58122）：**1423 tests = 1331 passed / 84 failed / 8 skipped / 0 errors**（+12 为候选在 `tests/test_executor_lease.py` 新增的测试，89→101）；逐文件 rc：50 rc=0、13 rc≠0（内含 1 个 flake，见下）。
+- 失败集对称差：**0** —— 双侧失败 testcase ID 集合各 84 条且逐一相等（symmetric difference = ∅）。分类：junit failures=84、errors（脚本/收集错误）=0，双侧相同；84 均为租约环境缺可选依赖/凭据的测试失败，非代码回归。
+- 非对称项核查：`tests/test_executor_lease.py` r2 侧首跑 1 failed（teardown `shutil.rmtree` Directory-not-empty flake），隔离重跑 **101 passed ×3**，官方补跑 junit rc=0（101 passed）；`tests/test_snt2_hazard_estimator.py` 双侧同超时 rc=124（>180s），900s 上限重跑双侧各 **9 passed**（main 505.76s / r2 472.93s）。
+- merge-tree 预演 rc=0 与树相等证据见 Seg1（`f11dcd4a`）。
 <!--SEG-->
