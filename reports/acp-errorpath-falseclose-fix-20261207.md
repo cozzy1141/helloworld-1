@@ -61,3 +61,44 @@ Status: 完成机制核对 / 缺口补齐 / 回归测试（终稿证据见下节
 
 反证：把同一测试文件复制到 WIP `b5f7f5b` 工作树运行，前两例 FAIL
 （第二次终局错误当场结算 / freeblock 当场结算），第三例 PASS；终局三例全 PASS。
+
+## 测试执行与双侧对账
+
+执行环境：租约本机 `/usr/local/go/bin/go version go1.27.4`；测试 detached 启动
+（`setsid nohup … >/tmp/acperr_*.log 2>&1; echo $? >/tmp/acperr_*.rc`），只轮询
+日志行数与 `.rc`；测试代码内无 sleep / retry / Skip / 放宽断言。命令：
+
+```
+go test -count=1 -v ./internal/sessionclient/... ./internal/dispatch/... \
+  ./cmd/acp-remote/... ./cmd/bridge/...
+```
+
+改动前（WIP `b5f7f5b`，改动前既有测试集）：**rc=0**
+
+```
+ok  .../internal/sessionclient  11.302s
+ok  .../internal/dispatch       0.040s
+ok  .../cmd/acp-remote          75.827s
+ok  .../cmd/bridge              25.184s
+```
+
+改动后（终局代码 + 新增 3 例）：**rc=0**
+
+```
+ok  .../internal/sessionclient  11.063s
+ok  .../internal/dispatch       0.033s
+ok  .../cmd/acp-remote          76.126s
+ok  .../cmd/bridge              25.241s
+```
+
+失败集（两侧 `grep -E '^--- FAIL:|^[[:space:]]+--- FAIL:' | sort -u`）：前 0 条、
+后 0 条；对称差原文（`comm -3 /tmp/fail_before.txt /tmp/fail_after.txt`）：
+
+```
+(空，0 行；检查 rc=0)
+```
+
+对账口径：两侧均为改动前已存在的同一测试集；新增 3 例单列在上节（WIP 上红、
+终局绿），不把「修复使新测试转绿」算成对账退步。
+
+ACP-ERRORPATH-FALSECLOSE-DONE
