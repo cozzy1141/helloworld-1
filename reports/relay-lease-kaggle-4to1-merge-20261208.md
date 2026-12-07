@@ -199,3 +199,35 @@ internal/relay/relay.go:592:				if l.Backend != name {
 语义：映射非空只查 `name` 绑定文件且不要求 `Backend==name`；映射为空逐字回退旧语义（`backend==name + id==lease`），`requireBackend=true` 位于 568 行调用点。
 
 M3 结论：PASS（4 文件候选 + 1 文件 skeleton 报告；新增生产行 kaggle 仅 4 行注释、无分支谓词；空映射回退在位）。
+
+## M4 合入 main
+M1-M3 全绿后复核 `git ls-remote https://github.com/stickland1101/bridge.git refs/heads/main` 原文：`19e635ccfc02edc3a7455453b29842e6d7c87986	refs/heads/main`，rc=0（未移动）。
+命令：`git checkout main`；`git merge --no-ff -s ort -m "merge: relay lease kaggle 4:1 fix via merge/relay-lease-kaggle-4to1-20261208" merge/relay-lease-kaggle-4to1-20261208`。
+`main merge rc=0`；stdout 原文：
+```
+Merge made by the 'ort' strategy.
+ cmd/bridge/relay_lease_4to1_test.go               | 183 ++++++++++++++++++++
+ cmd/bridge/relaygroups.go                         |  33 +++-
+ internal/relay/relay.go                           |  38 +++-
+ reports/relay-lease-kaggle-4to1-20261208.md       | 119 +++++++++++++
+ reports/relay-lease-kaggle-4to1-merge-20261208.md | 201 ++++++++++++++++++++++
+ 5 files changed, 559 insertions(+), 15 deletions(-)
+ create mode 100644 cmd/bridge/relay_lease_4to1_test.go
+ create mode 100644 reports/relay-lease-kaggle-4to1-20261208.md
+ create mode 100644 reports/relay-lease-kaggle-4to1-merge-20261208.md
+```
+stderr 0 行；`git rev-list --parents -n1 HEAD` 原文：
+```
+742a2a8313add9c26768c427c593f829303334f0 19e635ccfc02edc3a7455453b29842e6d7c87986 11cd154af5ede5ba87873eae9881712c2071cb79
+```
+报告已在合入分支写完（M1-M3 分段 push 至 `11cd154`），随该 merge 一并落 main（文件清单见上 stdout 含 `reports/relay-lease-kaggle-4to1-merge-20261208.md`）。
+`git push origin main` rc=0；push stderr 原文：
+```
+To https://github.com/stickland1101/bridge.git
+   19e635c..742a2a8  main -> main
+```
+push 后 `git ls-remote https://github.com/stickland1101/bridge.git refs/heads/main` 原文：
+```
+742a2a8313add9c26768c427c593f829303334f0	refs/heads/main
+```
+`ls-remote rc=0`，与 merge 新头 `742a2a8313add9c26768c427c593f829303334f0` 精确一致。
