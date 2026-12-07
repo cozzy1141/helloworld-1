@@ -110,7 +110,63 @@ $ python3 -m pytest -q -p no:cacheprovider <25 ids>
 
 ## M3：语义抽查 + 密钥扫描
 
-- 待执行。
+在合入树（`9279b37`）grep：
+
+**(1) 首次 RUNNING 不删 / 消费后删 / 未消费 2700s 宽限**
+
+```
+89:DEFAULT_NONCE_DATASET_DELETE_GRACE_S = 2700
+1359:            self._maybe_delete_nonce_dataset(rec, now)   # 首次 RUNNING 分支
+1366:            self._maybe_delete_nonce_dataset(rec, now)   # active RUNNING tick
+1283:        if grace > 0 and started_at > 0 and now - started_at >= grace:
+```
+
+`_delete_nonce_dataset(` 的调用点仅 4 处：`_retire`（`:1231`，终态/退休无条件删，保持旧语义）、
+`_maybe_delete_nonce_dataset` 内两处（消费后 `:1270`、宽限到期 `:1288`）、定义本身。
+RUNNING 路径不再直接删。
+
+**(2) ready 判定须 files 含 bridge-claim.json**
+
+```
+85:  DATASET_CLAIM_FILE = "bridge-claim.json"
+192: def dataset_file_listed(text, filename) -> bool
+974: files_fn = getattr(self.api, "datasets_files", None)
+1007: file_visible = dataset_file_listed(files_fn(ref, env), claim_file)
+1021/1026: dataset_ready_wait|timeout … file_missing=1
+```
+
+**(3) bootstrap 1800s / 15s**
+
+```
+107: ("BRIDGE_CLAIM_DATASET_RETRY_TIMEOUT_S", "BRIDGE_CLAIM_DATASET_WAIT_TIMEOUT_S"), 1800.0
+110: ("BRIDGE_CLAIM_DATASET_RETRY_POLL_S", "BRIDGE_CLAIM_DATASET_WAIT_POLL_S"), 15.0
+```
+
+**无越界改动**：
+
+```
+$ git diff --name-status b5d9650 9279b37
+M harness/claim.py  M harness/kaggle_lease.py  M kaggle/bootstrap.py
+M tests/test_claim.py  M tests/test_kaggle_lease.py
+A reports/kaggle-claim-dataset-mount-fix-20261207.md  A reports/kaggle-claim-dataset-merge-20261207.md
+$ git diff --stat b5d9650 9279b37 -- '*probe*' '*sched*' '*floor*' '*spec*'
+(空)
+$ git diff --stat 62bb37d 9279b37 -- harness kaggle tests
+(空)   # 合入代码与候选代码逐字节一致
+```
+
+**密钥扫描**（`git diff b5d9650 9279b37` 全部新增行 542 行，扫
+`password|secret|token|api-key|PRIVATE KEY|eyJ|ghp_|sk-|AKIA`、40+ 位 base64/hex）：
+
+| 命中 | 行 | 说明 |
+|---|---|---|
+| `62bb37d414f4…` | 候选报告 3 处 | git SHA，误报 |
+| `b5d9650ef0da…` | 候选报告 3 处 | git SHA，误报 |
+| `d57d42ba0245…` | 候选报告 1 处 | git SHA，误报 |
+| `test_dataset_delete_failure_is_recorded_without_secret` | 候选报告 1 处 | 测试函数名（含 secret 单词），误报 |
+
+代码新增行（305 行）中 0 命中（`nonce` 相关 66 行均为变量/日志字段名，无明文值）；
+无 relay token、无 Kaggle 凭据、无私钥、无 nonce 明文。判定：**PASS**
 
 ## M4：推 main + 部署交接
 
