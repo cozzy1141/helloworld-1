@@ -170,8 +170,49 @@ $ git diff --stat 62bb37d 9279b37 -- harness kaggle tests
 
 ## M4：推 main + 部署交接
 
-- 待执行。
+```
+$ git push origin merge/kaggle-claim-dataset-mount-20261207:main
+   b5d9650..c3f5f81  merge/kaggle-claim-dataset-mount-20261207 -> main
+$ GIT_TERMINAL_PROMPT=0 git ls-remote … refs/heads/main refs/heads/merge/…
+c3f5f81655c41aa4ed3d298f779139e436d5b779	refs/heads/main
+c3f5f81655c41aa4ed3d298f779139e436d5b779	refs/heads/merge/kaggle-claim-dataset-mount-20261207
+rc=0
+```
+
+- main 快进 `b5d9650 → c3f5f81`（含合入 commit `9279b37`），`main == 合入头`，回读一致。
+- 本报告终版随后提交并推 main（二次回读见下）。
+
+### 部署交接（本刀不执行，由监督/部署车判定）
+
+1. GHCR 车：构建并推新镜像（本刀未本地打包、未在控制面构建）。
+2. 宿主 sync：宿主拉新镜像；核对新代码 md5（`harness/kaggle_lease.py`、`kaggle/bootstrap.py`、`harness/claim.py`）。
+3. 控制器重启后冲烟：
+   - 坏 nonce claim → **403**（现有语义保留，定向 103 passed 内含）；
+   - 新代码 md5 与镜像内一致；
+   - bootstrap 日志出现 `timeout_s=1800`、`poll_s=15`（`BRIDGE_CLAIM_DATASET_RETRY_*` 未覆盖时）。
+4. REGISTER 链：接班台 215807 / 215949 首次 RUNNING 时 dataset 不再被立即删除；
+   观察日志 `dataset_ready … file=bridge-claim.json`、`nonce_dataset_delete_fallback … grace_s=2700`。
 
 ## 总判定
 
-- 进行中（骨架）。
+**PASS** — Gate0/S0/M1/M2/M3/M4 全 PASS，无阻断项；main 已含修复，可交部署车。
+
+| 段 | 判定 | 关键证据 |
+|---|---|---|
+| Gate0 | PASS | ls-remote rc=0；main `b5d9650`、候选 `62bb37d` 与任务一致（无漂移） |
+| S0 | PASS | merge 分支从 `b5d9650` 建立，骨架 `529f012` 已推并回读 |
+| M1 | PASS | `merge --no-ff 62bb37d` rc=0 零冲突；合入头 `9279b37`；定向 103 passed |
+| M2 | PASS | 基线 25F/1373P/8S vs 合入 25F/1378P/8S；失败集 diff 空（对称差 0）；双侧隔离复跑 25 失败逐项一致 |
+| M3 | PASS | 三项修复在位（首次 RUNNING 不删/2700s、files ready、bootstrap 1800/15）；无 probe/sched/floor/spec 变更；密钥扫描仅 git SHA 与测试名误报 |
+| M4 | PASS | main 快进至 `c3f5f81`，回读 main == 合入头 |
+
+备注（非阻断）：
+
+1. `kaggle/bootstrap.py` `acquire_relay` docstring 仍写“600s”（代码 1800s），陈旧文档，本刀不改候选语义。
+2. 25 个基线失败为环境问题（21 个缺 `mcp_server_colab_exec` + 4 个 HOME/env 报告/可选依赖文案），双侧一致。
+
+KAGGLE-CLAIM-DATASET-MERGE-DONE
+
+## 总判定
+
+见文末（M4 后终版）。
