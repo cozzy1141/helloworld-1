@@ -102,3 +102,25 @@ FAILED tests/test_kaggle_bootstrap_register_wiring.py::test_dataset_claim_wires_
 __KAGGLE_REGISTER__ name=kaggle-probe name_source=claim lease_source=claim
 __BRIDGE_LEASE__ {"expires_at": 1796711167, "id": "K-LEASE-1", "kind": "kaggle", "ttl_s": 43200}
 ```
+
+## 测试矩阵
+
+新增文件 `tests/test_kaggle_bootstrap_register_wiring.py`（5 项，注入 urlopen/Popen，不触网不起进程）：
+
+| 用例 | 前提（未改代码） | 修复后 |
+| --- | --- | --- |
+| test_dataset_claim_wires_probe_name_and_claim_lease | FAIL：name=kaggle、lease=kaggle-<host>-<start> | PASS：name=kaggle-probe、两个 ID=K-LEASE-1 |
+| test_explicit_env_name_overrides_claim_backend | FAIL：name=kaggle | PASS：name=custom-probe、name_source=env |
+| test_missing_meta_backend_falls_back_to_default | FAIL：无 __KAGGLE_REGISTER__ 行 | PASS：name=kaggle、name_source=fallback |
+| test_no_lease_id_channel_falls_back_to_runtime_id | FAIL：无 lease_source=env | PASS：runtime_id 回退、lease_source=env、__BRIDGE_LEASE__ 同步 |
+| test_token_only_in_serve_env_not_argv_or_emit | PASS（既有形态） | PASS：token 只在 env，argv/emit 均无 |
+
+```
+$ python3 -m pytest tests/test_kaggle_bootstrap_register_wiring.py -q
+5 passed in 0.21s   [rc=0]
+$ python3 -m pytest tests/test_claim.py tests/test_kaggle_f4_input_listing.py tests/test_kaggle_lease.py -q
+117 passed in 19.16s   [rc=0]
+$ python3 -m py_compile kaggle/bootstrap.py tests/test_kaggle_bootstrap_register_wiring.py
+[rc=0]
+```
+前提 FAIL 集合 4F1P → 修复后 5P；token 隔离项前提已绿，作为零回归锚点。
