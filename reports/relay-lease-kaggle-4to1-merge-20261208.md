@@ -56,3 +56,28 @@ ok  	github.com/stickland1101/bridge/cmd/bridge	0.079s
 计数：1 顶层 + 7 子测试 = 8/8 PASS。
 
 M1 结论：PASS（ort rc=0、冲突面 0、合入树定向 8/8 PASS rc=0）。
+
+## M2 双侧全量对账（detached 写日志 + 轮询）
+前提树：`git worktree add --detach /tmp/m2-premise 19e635c` + 候选测试 blob（仅 untracked，`git status --porcelain` = `?? cmd/bridge/relay_lease_4to1_test.go`，tracked diff 0 行）；tree `48e65835104130053a8f83c04d075262f1536301`。
+合入树：`git worktree add --detach /tmp/m2-merge 018580c9c41cd58ba5f4943681834a1176471a41`（清工作区）。
+四任务 `setsid sh -c "cd <tree> && PATH=/usr/local/go/bin:$PATH <cmd> > /tmp/<name>.log 2>&1; echo $? > /tmp/<name>.rc"` 后台启动，仅轮询 rc 文件；每树单次运行，无 retry / 无 sleep 埋点 / 无 Skip / 未改断言。
+命令逐字：`go vet ./...`、`go test ./... -count=1`。rc 原文：
+```
+m2-premise-vet.rc=0
+m2-premise-test.rc=1
+m2-merge-vet.rc=0
+m2-merge-test.rc=0
+```
+两侧 vet 日志仅 `go: downloading ...`（前提 9 行 / 合入 10 行），无 vet 诊断；`grep -nE "build failed|\[build failed\]|panic:|signal: killed|cannot find|undefined:"` 四日志均 0 命中。
+前提侧 test 失败集原文（`grep -E "^(--- FAIL:|    --- FAIL:|FAIL[[:space:]]+github\.com/)"`）：
+```
+--- FAIL: TestNewRelayGroupRefreshLoop (0.00s)
+--- FAIL: TestRelayGroupLease4to1AcceptsSlotBackend (0.00s)
+--- FAIL: TestRelayGroupLeaseValidationMatrix (0.01s)
+    --- FAIL: TestRelayGroupLeaseValidationMatrix/4to1-正例 (0.00s)
+    --- FAIL: TestRelayGroupLeaseValidationMatrix/过期条目 (0.00s)
+FAIL	github.com/stickland1101/bridge/cmd/bridge	25.090s
+--- FAIL: TestRunRecordsTombstoneOnExit (4.07s)
+FAIL	github.com/stickland1101/bridge/internal/server	29.478s
+```
+合入侧 test 失败集原文：空（0 行）。
