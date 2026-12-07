@@ -121,3 +121,35 @@ ONLY_BASE:   1 条 —— test_executor_lease.LeaseManagerTest.test_bootstrap_sp
 一次性得到完整对照。
 
 COLAB-POOL-SEG2-DONE
+
+## 分段 3：收尾与交接
+
+### 最终状态
+
+* 分支：`feat/colab-parallel-pool-20261207`，分段提交 `0126b07`（实现+测试+seg1）、
+  `9d52120`（seg2）均已 `git push origin` 成功（rc=0）。
+* `main` 未被写入、未被 checkout、未被 push；本地 `main` 引用仅被 fetch 更新到
+  `f68aff00` 用于锚点/对照 worktree（detached，非本 lane 分支）。
+* 新增文件：`harness/parallel_pool.py`（默认关闭的纯策略层）、
+  `tests/test_parallel_pool.py`（10 项确定性测试）；报告即本文件。
+* 定向测试：10/10 ok，rc=0；编译检查 rc=0；双侧全量共有测试名 1107 项、
+  结果对称差=0（两侧 rc 及既有失败模块见分段 2）。
+
+### 已知边界 / 未完成项（设计范围之外，留给后续接线）
+
+1. 本 lane 交付的是**纯策略层**，`tick()` 返回 `open/close` 意图与 control dict，
+   不直接起租约、不写 control 文件；真正接线到 `rotation_controller` /
+   `colab_proxy` 守护进程属于集成 lane（仓库已有 v2 control、动态权重、pool 扩缩容
+   的主体逻辑，本模块提供独立、可确定性验证的决策层与开关默认值）。
+2. 双侧全量中的 17 个 rc≠0 模块与 `test_snt2_hazard_estimator` 的慢运行是基线既有
+   现象；本 lane 未修改它们，也未用 sleep/retry 掩盖。
+3. 前任停滞的 `find /` 未被重放；本轮所有 shell 命令均带 `timeout`，文件检索限定在
+   `/work` 浅层目录。
+
+### 交接语句
+
+实现、确定性测试、双侧全量对照与分段报告均已完成并推送；若流在此后中断，
+断点即为“等待集成 lane 将 `ParallelPool.tick()` 输出接到控制器与 proxy 守护进程”，
+无需重做本 lane 的设计或落码。
+
+COLAB-POOL-DONE
