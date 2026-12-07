@@ -25,3 +25,13 @@
 - 语义④ 既有 bootstrap 无回归：候选定向 9 passed rc=0；回归子集 provider_bootstrap+kaggle_lease+claim+enospc_hardening 125 passed rc=0；bundle 校验/挂载 glob 相关既有代码零删除。
 - 合入 commit：e98c07501e3ab801e950ba5d6676ec3947c6eb0b（父 242770e + f90aa60）。
 - 合入分支已 push 并 ls-remote 回读：e98c07501e3ab801e950ba5d6676ec3947c6eb0b refs/heads/merge/bootstrap-credstage-20261207（rc=0，与本地一致）。M1 PASS。
+## Seg2 M2（双侧全量对账：前提 main vs 合入结果）
+- 隔离 worktree：premise @ 242770ef88f1472d2200bd9fbc7ff01fa8abdad8、merged @ e98c07501e3ab801e950ba5d6676ec3947c6eb0b；同机同解释器 Python 3.13.18 / pytest 8.4.2（双侧实测一致）。
+- pytest 脱离运行：nohup setsid 后台 `python3 -m pytest tests -q`，按 30s 轮询 .out 日志与 .rc 文件；未注入 sleep/retry、未 Skip、未放宽断言。
+- 双侧 rc 原文：premise_rc=1、merged_rc=1。
+- 计数原文：
+  premise: 25 failed, 1402 passed, 8 skipped in 999.33s (0:16:39)
+  merged:  25 failed, 1411 passed, 8 skipped in 1012.85s (0:16:52)
+- passed 差 +9 = 候选新增 tests/test_bootstrap_credstage.py 的 9 例；failed/skipped 双侧一致。
+- 失败集提取：`grep '^FAILED ' *.out | sed 's/ - .*//' | sort -u` → premise 25 行、merged 25 行。
+- 失败集对称差原文：`diff -u premise.failures merged.failures` → （无输出，rc=0）；`comm -23 premise.failures merged.failures` → （空，0 行）；`comm -13 premise.failures merged.failures` → （空，0 行）；symdiff=0+0=0，门禁达成。
