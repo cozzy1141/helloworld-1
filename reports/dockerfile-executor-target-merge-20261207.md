@@ -78,6 +78,32 @@
 - **T4 负对照**（删 `executor_target.py` 后 --check）：rc=1，stderr 复现
   `ModuleNotFoundError: No module named 'executor_target'` → PASS（前提侧缺陷可复现）。
 
-## M4 合入执行（见下）
+## M4 合入执行（PASS）
 
-（合入后回填）
+- M1-M3 全 PASS 后将修复分支合入 main：merge commit `dc70427` 保留双亲 `[7717bc1, 1770ba0]`（第一亲为主线 main+骨架报告，第二亲为修复分支 tip 1770ba0），随后报告提交 `27223b5`。
+- 推远端 main：`5e91eb9..27223b5  main -> main`，rc=0。
+- ls-remote 回读 main 头：
+  ```
+  27223b59435c48c6c3c1c29f2e45cef4e465999e	refs/heads/main
+  rc=0
+  ```
+- 合入后 main 头：`27223b59435c48c6c3c1c29f2e45cef4e465999e`
+- 合入后树 diff 相对前提 main（5e91eb9）name-status：
+  ```
+  M	deploy/docker/Dockerfile
+  A	deploy/test_dockerfile_install.py
+  A	reports/dockerfile-executor-target-fix-20261207.md
+  A	reports/dockerfile-executor-target-merge-20261207.md
+  ```
+  即 Dockerfile +1 COPY（含 3 行注释）、新增回归测试、实现报告三件，外加本合入报告提交，符合预期；Dockerfile 改动仅为新增 `COPY deploy/executor_target.py /usr/local/bin/executor_target.py` 及其上方 3 行注释。
+
+## 结论
+
+- Gate0 v3：PASS
+- M1 试合入：PASS
+- M2 双侧对账：PASS（go vet 双侧 rc=0；go test 失败集对称差 0，唯一抖动 TestOrphanScanSkipsFrozenSession 已隔离重跑证伪；python 28→30）
+- M3 安装布局真跑：PASS（含 daemon 腿 targets=0 + idle (not connecting)；负对照复现 ModuleNotFoundError）
+- M4 合入执行：PASS（main 头 27223b5，双亲保留）
+- 未部署、未拉 GHCR 镜像、未改修复分支内容、未本地打包镜像。
+
+DOCKERFILE-EXECUTOR-TARGET-MERGE-DONE
