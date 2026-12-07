@@ -237,6 +237,10 @@ COPY --from=build /out/a2a-server /usr/local/bin/a2a-server
 COPY --from=executor /opt/bridge/acp-bun /opt/bridge/acp-bun
 COPY deploy/codeg-mcp-relay.py /usr/local/bin/codeg-mcp-relay
 COPY deploy/claude-transcript-sync.py /usr/local/bin/claude-transcript-sync
+# 上述两个脚本都 `import executor_target`（配置驱动的执行端目标解析）；脚本以
+# /usr/local/bin/<script> 运行时 sys.path 含脚本目录，模块必须安装在同一目录，
+# 否则镜像启动即 ModuleNotFoundError（2026-12-07 部署车实测）。
+COPY deploy/executor_target.py /usr/local/bin/executor_target.py
 COPY deploy/docker/entrypoint-ui-proxy.sh /usr/local/bin/entrypoint-ui-proxy.sh
 COPY deploy/docker/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-dash-tasks.sh
 COPY deploy/docker/entrypoint-executor-link.sh /usr/local/bin/entrypoint-executor-link.sh
