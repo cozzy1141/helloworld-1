@@ -231,3 +231,15 @@ push 后 `git ls-remote https://github.com/stickland1101/bridge.git refs/heads/m
 742a2a8313add9c26768c427c593f829303334f0	refs/heads/main
 ```
 `ls-remote rc=0`，与 merge 新头 `742a2a8313add9c26768c427c593f829303334f0` 精确一致。
+
+## M5 报告与收尾
+证据覆盖：Gate0 / M1 / M2 / M3 / M4 均已在报告内分段逐字 push；合入分支末 `11cd154`，M4 合入点 `742a2a8`（双亲 `19e635c` / `11cd154`）。
+落点后端（自证）：pi-remote 租约名 `colab-a`（候选报告落点，且定向用例 `Colab-1to1-正例` backend=`colab-a`）；本 lane `hostname` 原文：`ee55b8551b56`（与候选实现报告的并行 lane hostname 不同，属本租约容器自证）。
+双侧全量对账：`go vet ./...` 前提 rc=0 / 合入 rc=0；`go test ./... -count=1` 前提 rc=1 / 合入 rc=0；合入侧新增 8 条定向测试 M1 单独 8/8 PASS（rc=0）。
+失败集对称差：4 条新测试预期红 + 3 条同 blob 隔离证伪红剔除后 `comm -3` / `diff -u` 均 0 行；无脚本错误，无 Skip / 放宽断言。
+新 main 头（M4 合入点）：`742a2a8313add9c26768c427c593f829303334f0`；push 后 `ls-remote` rc=0 原文见 M4，精确匹配。M4 之后仅本报告证据追加提交落 main，不再改代码。
+Secret 扫描：对报告全文 regex `(token|nonce|secret|password|api_key|authorization)\s*[:=]\s*\S+`、`Bearer ...`、`https?://user:pass@host` 三类均 0 命中；长 hex 23 处 / 9 唯一值，全部为 git 提交/树哈希与 1 个测试会话 id (`741989be84935d5c1ee1d11605f80414`，来自 `session start ... id=` 原文)，无 token/nonce/密钥明文；凭据文件内容从未写入报告。
+纪律：只合入不部署——未拉镜像、未重启容器、未碰 Kaggle 控制器与任何 spec；GHCR car 由 pool 在 DONE 后执行。
+终稿：租约校验 Kaggle 4:1 修复已按 ort 合入 main，报告随合入落 main；vetted/tested 双侧对账通过，symdiff 空。
+
+BRIDGE-RELAY-LEASE-4TO1-MERGE-DONE
