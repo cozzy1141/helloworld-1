@@ -63,3 +63,17 @@ git push -q origin main
 echo '--- ls-remote seg3 ---'
 GIT_TERMINAL_PROMPT=0 git ls-remote 'https://github.com/stickland1101/colab-lab.git' refs/heads/main
 echo "seg3_commit=$(git rev-parse HEAD)"
+## Seg4 M3 合入 main（PASS）
+
+- M3 前置：`git fetch origin main` 后 `origin/main = dc74195cdfed473781b60b1f895a13bd3025b001`（未漂移）；`git merge-base --is-ancestor dc74195 4e52e23` → fast_forward_check=PASS。
+- 执行：`git push origin 4e52e23f415f497997703482bea3096b92bb9691:refs/heads/main` rc=0。
+- 推送后 ls-remote 回读：`refs/heads/main = 4e52e23f415f497997703482bea3096b92bb9691`；`refs/heads/merge/session-backup-gzip-20261207 = 4e52e23f415f497997703482bea3096b92bb9691`（一致）。
+- 证据分支保留：`refs/heads/fix/session-backup-gzip-db-20261206-r2 = 7471ddd7f4712997233a8ded4c9447a1547ca905`；`refs/heads/prep/session-backup-gzip-mergeprep-20261207 = d9bc614d623be7260104ac35214c1eae290c3aa0`；原始 `fix/session-backup-gzip-db-20261206`（f938e18…）亦未删改。
+- 回滚点（前提 main 全 SHA）：`dc74195cdfed473781b60b1f895a13bd3025b001`。回滚方式：`git push origin dc74195cdfed473781b60b1f895a13bd3025b001:refs/heads/main`（需强制场景按管控流程），本次未执行。
+- 禁止项遵守：未部署、未本地打包、未重启生产控制器/容器、未改网关凭据、未打印密钥/token；只写合入分支与 main 的合入/报告提交。
+
+## 裁决
+
+PASS。session-backup gzip（gzip 压缩 + MANIFEST + KEEP=8 保留 + gzip 失败回退明文）已合入 main @ `4e52e23f415f497997703482bea3096b92bb9691`；全量 symdiff=0、定向三例 PASS、main 回读一致。报告分段：Seg0 `d52b7580…`、Seg1 `e7b23b06…`、Seg2 `8dccd9ff…` → 格式修正 `66ff0fe8…`/`76ed1e77…`/`badfe566…`、Seg3 `07db9e90…`、本段回读后完成。
+
+SESSION-BACKUP-GZIP-MERGE-DONE
