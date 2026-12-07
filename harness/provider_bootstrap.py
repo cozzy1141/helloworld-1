@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from colab_templates import _GIT_CRED_STAGE_TEMPLATE
+
 # —— 共享契约常量（bridge 侧 lane 同一口径）——
 
 KIND_RESIDENT = "resident"
@@ -168,6 +170,11 @@ class BootstrapSpec:
     session_idle: str = "45m"
     timeout: str = "1h"
     detach_grace: str = "90s"
+    #: git 凭证 staging 根（bootstrap 自带 staging，见 colab_templates._GIT_CRED_STAGE_TEMPLATE）。
+    #: 空元组 = 不做 staging（resident provider 默认，行为不变）；配置后 bootstrap
+    #: 会把任一根下的标准凭据文件装到 ~/.config/git/credentials（0600）并做
+    #: ls-remote 自证，staging 缺失时明确失败。只存路径，永不存凭据值。
+    git_cred_stage_roots: tuple[str, ...] = ()
     extra_meta: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -225,6 +232,7 @@ class BootstrapSpec:
             "unit_file": self.unit_file,
             "service_user": self.service_user,
             "working_dir": self.working_dir,
+            "git_cred_stage_roots": [str(r) for r in self.git_cred_stage_roots],
         }
 
 
@@ -690,6 +698,9 @@ PI_VERSION = @@PI_VERSION@@
 NODE_VERSION = @@NODE_VERSION@@
 ROOTS = @@ROOTS@@
 ARTIFACTS = @@ARTIFACTS@@
+''' + _GIT_CRED_STAGE_TEMPLATE + r'''
+#: 渲染期覆盖 staging 根（空列表 = 不做 staging，见 BootstrapSpec.git_cred_stage_roots）。
+GIT_CRED_STAGE_ROOTS = @@GIT_CRED_STAGE_ROOTS@@
 
 
 def sha256_file(path):
@@ -848,6 +859,18 @@ def ensure_roots():
 def main():
     start = time.time()
     ensure_roots()
+    # git 凭证 staging（bootstrap 自带）：配置了 staging 根时，落位
+    # ~/.config/git/credentials（0600）并 ls-remote 显式远端自证（只记录 rc）；
+    # staging 缺失时明确退出非零，不静默放行。凭据值永不打印。
+    if GIT_CRED_STAGE_ROOTS:
+        try:
+            gitcred_state = ensure_git_credentials()
+        except Exception as exc:
+            print("__BRIDGE_GITCRED__ failed error=%s:%s" % (type(exc).__name__, exc), flush=True)
+            raise SystemExit(1)
+        print("__BRIDGE_GITCRED__", json.dumps(gitcred_state, sort_keys=True), flush=True)
+    else:
+        print("__BRIDGE_GITCRED__ skipped (no stage roots configured)", flush=True)
     node = ensure_node()
     artifact_state = ensure_artifacts()
     bridge_state = ensure_bridge()
@@ -898,6 +921,7 @@ if __name__ == "__main__":
         "NODE_VERSION": spec.node_version,
         "ROOTS": spec.roots,
         "ARTIFACTS": artifacts,
+        "GIT_CRED_STAGE_ROOTS": [str(r) for r in spec.git_cred_stage_roots],
     }
     out = body
     for key, value in values.items():
