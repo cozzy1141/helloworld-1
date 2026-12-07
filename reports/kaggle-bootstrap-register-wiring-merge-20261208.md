@@ -161,3 +161,19 @@ bootstrap.py blob: candidate c940d239 = 合入树 = 13ab60c2f4b1fcaf43898e8a4f26
 924: 无 lease_id 通道回退 env["BRIDGE_RUNTIME_ID"] = lease_id
 928-930: emit("__KAGGLE_REGISTER__", name=%s name_source=%s lease_source=%s)
 940-943: emit("__BRIDGE_LEASE__", json.dumps({"kind":"kaggle","id":lease_id,...}, sort_keys=True))
+
+## M3b — token/nonce 隔离复跑 / secret 扫描（原文）
+
+$ python /work/step6-logs/m3_isolated_secrets_check.py（独立进程，sentinel 注入 claim，指向合入树 bootstrap.py 同 blob 13ab60c2）
+ARGV: ['/usr/local/bin/bridge', 'serve', '-connect', 'wss://relay.example/register', '-name', 'kaggle-probe', ...]（无 token/nonce）
+EMIT: '__KAGGLE_REGISTER__ name=kaggle-probe name_source=claim lease_source=claim\n__BRIDGE_LEASE__ {"expires_at": ..., "id": "K-LEASE-1", "kind": "kaggle", "ttl_s": 43200}\n'
+TOKEN_IN_ARGV: False / NONCE_IN_ARGV: False / TOKEN_IN_EMIT: False / NONCE_IN_EMIT: False
+BRIDGE_TOKEN_MATCH: True / ISOLATED SECRET CHECK: PASS (rc=0)
+$ python -m pytest -q tests/test_kaggle_bootstrap_register_wiring.py::test_token_only_in_serve_env_not_argv_or_emit
+1 passed in 0.09s rc=0
+
+secret 扫描（git grep -I，三类模式，候选引入文件范围）：
+bearer 模式 0 命中；带密码 URL 模式 0 命中；
+凭据键值模式：bootstrap.py + 两份报告 0 命中；新测试文件 1 命中=tests/test_kaggle_bootstrap_register_wiring.py:27 合成夹具 sentinel（非真实凭据；blob a2bd3e904ad519c9e9e9ecf75cc1c099c61bed52 与候选一致；值不收录）。真实凭据命中=0。
+（全树历史文档另有命中，不在候选 diff 范围；凭据文件 mode=600、helper=store，全程未打印内容。）
+M3 verdict: PASS
