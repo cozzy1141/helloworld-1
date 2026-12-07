@@ -56,3 +56,23 @@ FAIL
 - `cmd/bridge/relaygroups.go`：构建 `leaseFilesByName[p.Name] = append(..., p.LeaseFile)`（按 name 去重），
   与既有 `LeaseFiles` 一起写入 `relay.Config`；只改 relay 校验接线，未改 executors/sched/部署。
 - 原前提 FAIL 测试在改后同一命令转绿：rc=0，`REGISTER OK name=kaggle-probe ...`。
+
+## 测试矩阵
+
+- 命令：`go test ./cmd/bridge -run 'TestRelayGroupLease' -count=1 -v`，rc=0，8/8 子用例 PASS。
+- 全部经 `newRelayGroup` 生产接线；Kaggle/MS 同组双文件，grace 关。结论：
+
+```text
+--- PASS: TestRelayGroupLease4to1AcceptsSlotBackend (0.01s)
+    --- PASS: TestRelayGroupLeaseValidationMatrix/4to1-正例 (0.00s)
+    --- PASS: TestRelayGroupLeaseValidationMatrix/错误ID (0.00s)        reason=无活跃租约
+    --- PASS: TestRelayGroupLeaseValidationMatrix/过期条目 (0.00s)      reason=lease 标识与活跃租约不符
+    --- PASS: TestRelayGroupLeaseValidationMatrix/跨文件ID (0.00s)      reason=无活跃租约
+    --- PASS: TestRelayGroupLeaseValidationMatrix/空lease (0.00s)       reason=缺少 lease 标识
+    --- PASS: TestRelayGroupLeaseValidationMatrix/MS-1to1-正例 (0.00s)
+    --- PASS: TestRelayGroupLeaseValidationMatrix/Colab-1to1-正例 (0.00s)
+PASS
+```
+
+- 跨文件 ID 用 `name=kaggle-probe` 注册 MS 文件里的 `M1` 被拒，证明未放宽为「任意文件任意活跃 ID」。
+- `internal/relay/relay_lease_test.go` 既有 1:1 / grace / 多文件回退用例未改，仍由全量 `go test ./...` 覆盖（见双侧对账）。
