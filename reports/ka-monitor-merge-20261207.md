@@ -1,15 +1,19 @@
-# KA-monitor 合入刀 — 报告骨架（seg0 Gate0）— 2026-12-07
+# KA-monitor 合入刀 — 最终报告 — 2026-12-07
 
 - 任务：`fix/colab-keepalive-monitor-20261206` 合入 `main`（本仓唯一 main 写者；合入后不部署，GHCR 车由监督接力）。
 - 远端（显式，未从租约文件推断）：https://github.com/stickland1101/colab-lab.git
-- 候选分支：`fix/colab-keepalive-monitor-20261206`（开工回读 `dca82ed2971d3dfdac90ede80d812ef0fc1b2d94`；本骨架提交推送后以远端回读为准）
-- 主头基准：`main @ aad9398c76d533cfe4dbb7fe60bfff38a0cc7933`（开工回读；若推进先 rebase 候选再合入）
-- 复验结论（verify/colab-keepalive-monitor-20261206 @ 85c2e15，报告在案）：代码复验 PASS（定向 5/5、整文件 93、双侧逐文件对称差 ∅），生产启用未通过（开关保持默认关）；修复未合入 main。
+- 状态：**合入完成、双侧对称差 0、生产开关仍默认关；不部署，交监督 GHCR 车。**
 
 ## Seg0 Gate0
 
-- `mkdir -p ~/.config/git`；从 `/work/credstage/.git-credentials` 复制到 `~/.config/git/credentials`（chmod 600，凭据值永不输出）。
-- `git ls-remote https://github.com/stickland1101/colab-lab.git` rc=0 自证（输出见后续段回填）。
-- 骨架提交先推候选分支（本提交），再动代码。
+- `mkdir -p ~/.config/git`；`cp /work/credstage/.git-credentials ~/.config/git/credentials`（chmod 0600；凭据值永不输出、未入报告）。
+- `GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/stickland1101/colab-lab.git` **rc=0** 自证。
+- 开工回读（任务书值一致，无漂移）：候选 `fix/colab-keepalive-monitor-20261206`=`dca82ed2971d3dfdac90ede80d812ef0fc1b2d94`，`main`=`aad9398c76d533cfe4dbb7fe60bfff38a0cc7933`（基准未推进，无需 rebase）。
+- 骨架先行：骨架提交 `0895eeb634126be845a305fe21a3b2580b3eb932`（本报告骨架）先推候选分支（`dca82ed..0895eeb`），再动代码/合入。
 
-（后续段：Seg1 回读双头/diff 面 → Seg2 双侧全量对称差 → Seg3 合入+推送+开关核验 → Seg4 终稿回读。文末 marker 待终稿落定。）
+## Seg1 回读与复验结论确认
+
+- merge-base(main, 候选)=`5f5372eb287f4116f7eb0561044ca5aa2b9c23a3`；`git merge-base --is-ancestor 1bd3e2b aad9398` rc=1（修复开工时未在 main）。
+- 三点 diff `5f5372e...0895eeb` 仅 4 文件：`harness/executor_lease.py`、`tests/test_executor_lease.py`、`reports/colab-keepalive-monitor-fix-20261206.md`、`reports/ka-monitor-merge-20261207.md`。
+- main 自基线对修复文件的漂移：仅 `executor_lease.py` 43 行（plug-provider：`provider_status` 发布、`_pi_version_from_package` 懒导入等，hunk 位于 :50/:647/:1036，与修复区不重叠）；`tests/test_executor_lease.py` 未改。
+- 复验结论（`verify/colab-keepalive-monitor-20261206` @ `85c2e15`，报告 `reports/colab-keepalive-monitor-step6-20261206.md` 在案）：代码复验 **PASS**（定向 5/5、整文件 93、双侧逐文件对称差 ∅）；生产启用 **未通过**——开关保持默认关，Seg5 四门 1过/1部分/2未就绪，A/B 不得开跑。
