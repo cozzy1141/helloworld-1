@@ -30,3 +30,31 @@
 - 全量（仅跑一次）：`nohup setsid python3 -m pytest tests -q -p no:cacheprovider -rf` 后台完整收尾，rc=1，**25 failed, 1428 passed, 8 skipped in 383.62s**；passed = F2 全量基线 1423 + F4 新增 5，failed/skipped 未变。日志 `/tmp/kaggle-f2f4-merge/full.out`。
 - 失败集提取：`grep '^FAILED ' full.out | sed 's/ - .*$//' | sort -u` → 25 行；基线 25 行取自 `reports/bootstrap-sha-hardfail-merge-20261207.md` Seg3（与题面指定基线同为 25 个节点）。
 - 逐项比对：`diff -u baseline.failures merged.failures` 空输出（rc=0）；`comm -13` 新增 0、`comm -23` 缺失 0；25/25 完全一致，门禁通过。
+
+## Seg3 失败集原文与分类（25/25 与基线逐行相同）
+  FAILED tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh
+  FAILED tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+  FAILED tests/test_env_report.py::CollectHostTest::test_keys_present
+  FAILED tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+  FAILED tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2
+  FAILED tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2
+  FAILED tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2
+  FAILED tests/test_login_start.py::PkceTest::test_charset_and_length
+  FAILED tests/test_login_start.py::PkceTest::test_pair_consistent
+  FAILED tests/test_login_start.py::PkceTest::test_random_each_time
+  FAILED tests/test_login_start.py::PkceTest::test_redirect_uri
+  FAILED tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases
+  FAILED tests/test_remote_runner.py::RunCodeTest::test_success_releases
+  FAILED tests/test_run_remote.py::MainTest::test_main_artifact_written
+  FAILED tests/test_run_remote.py::MainTest::test_main_remote_failure_rc
+  FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
+  FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
+  FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
+- 分类：21 项 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`（含派生用例）；`test_config.py` 1 项为 `HOME=/tmp` vs `/root` 路径断言；`test_env_report.py` 2 项为 HOME/Python 3.13 vs 3.11 断言；`test_admin_app.py` 1 项为 optional-deps 状态断言。双边基线同因，非本合入引入的 test-failure。
