@@ -46,3 +46,33 @@
   `comm -23 premise.failures merged.failures` → （空）
   `comm -13 premise.failures merged.failures` → （空）
   symdiff = 0 + 0 = 0（门禁 symdiff=0 达成）。
+
+## Seg3 M2（共同失败集原文 / 红项分类 / flake 证伪）
+- 共同失败集原文（25 行，双侧逐行相同；摘自 premise.failures == merged.failures）：
+  FAILED tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh
+  FAILED tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+  FAILED tests/test_env_report.py::CollectHostTest::test_keys_present
+  FAILED tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+  FAILED tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2
+  FAILED tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2
+  FAILED tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2
+  FAILED tests/test_login_start.py::PkceTest::test_charset_and_length
+  FAILED tests/test_login_start.py::PkceTest::test_pair_consistent
+  FAILED tests/test_login_start.py::PkceTest::test_random_each_time
+  FAILED tests/test_login_start.py::PkceTest::test_redirect_uri
+  FAILED tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases
+  FAILED tests/test_remote_runner.py::RunCodeTest::test_success_releases
+  FAILED tests/test_run_remote.py::MainTest::test_main_artifact_written
+  FAILED tests/test_run_remote.py::MainTest::test_main_remote_failure_rc
+  FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
+  FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
+  FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
+- 红项分类（script-error vs test-failure）：22 项为 script-error —— ModuleNotFoundError: No module named mcp_server_colab_exec（缺可选依赖/执行端模块）与 test_admin_app optional-deps 断言；3 项为 script-error —— HOME=/tmp 与期望 /root 路径断言（test_config.py:78、test_env_report.py:123/135）。均属本机环境性、双侧同因，非候选引入的 test-failure。
+- flake 证伪（同 blob 隔离 worktree 各 3 次复跑，无 sleep/retry/Skip）：红项 test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status → premise rc=1×3、merged rc=1×3（确定性红）；绿项 DiskWatermarkTest::test_write_failure_is_alerted_retried_and_does_not_block_tick → premise rc=0×3、merged rc=0×3（确定性绿）。红/绿均非 flake。
