@@ -69,6 +69,11 @@ type Config struct {
 	// LeaseFiles 是 group 内全部策略的租约文件（去重）。组 B 同时挂 kaggle 与
 	// modelscope 时两者租约文件不同，注册校验逐个文件匹配；为空时只用 LeaseFile。
 	LeaseFiles []string
+	// LeaseFilesByName 是注册名 -> 该执行端策略绑定的租约文件（去重）。
+	// 非空时 verifyLease 只查 name 对应的文件，且不再要求条目 Backend==name：
+	// Backend 是租约槽位身份，可与隧道名 4:1（如 kaggle-probe 对
+	// kaggle-balsercamps{,-2,-3,-4}）。为空时逐字回退 LeaseFiles/LeaseFile 旧语义。
+	LeaseFilesByName map[string][]string
 	// RequireLease 为 true 时，colab 组注册必须呈现与 LeaseFile 中活跃租约一致的
 	// lease 标识，否则拒绝（无活跃租约或标识不符）。agent 组不走这条校验。
 	RequireLease bool
@@ -534,8 +539,10 @@ func (l leaseFileEntry) leaseActive(now int64) bool {
 //
 // 语义：
 //   - lease 为空：LeaseGrace 过渡期放行（仅告警）；否则拒绝（缺 lease 标识）。
-//   - lease 非空：必须能在活跃租约文件里找到 backend==name 且 id==lease 的活跃条目，
-//     否则拒绝。区分"无活跃租约"与"标识不符"两种原因以便排查。
+//   - LeaseFilesByName 非空：只查 name 绑定的租约文件，条目 id==lease 且活跃即过；
+//     Backend 是租约槽位身份，不要求等于 name。name 无绑定文件即拒绝，不跨文件放行。
+//   - LeaseFilesByName 为空：回退旧语义（LeaseFiles/LeaseFile + backend==name + id==lease）。
+//     两种路径都区分"无活跃租约"与"标识不符"以便排查。
 func (s *Server) verifyLease(name, lease string) string {
 	if lease == "" {
 		if s.cfg.LeaseGrace {
@@ -544,6 +551,13 @@ func (s *Server) verifyLease(name, lease string) string {
 		}
 		return "缺少 lease 标识"
 	}
+	if len(s.cfg.LeaseFilesByName) > 0 {
+		files, ok := s.cfg.LeaseFilesByName[name]
+		if !ok || len(files) == 0 {
+			return "无活跃租约"
+		}
+		return s.verifyLeaseInFiles(name, lease, files, false)
+	}
 	if len(s.cfg.LeaseFiles) == 0 && s.cfg.LeaseFile == "" {
 		return "relay group 未配置 lease_file，无法校验租约"
 	}
@@ -551,8 +565,16 @@ func (s *Server) verifyLease(name, lease string) string {
 	if len(files) == 0 {
 		files = []string{s.cfg.LeaseFile}
 	}
+	return s.verifyLeaseInFiles(name, lease, files, true)
+}
+
+// verifyLeaseInFiles 在给定文件集合里查活跃租约。requireBackend 为 true 走旧
+// 语义（条目 Backend 必须等于注册名）；为 false 时只看 ID 与活跃态。
+// scopedSeen 记下"命中过范围"的条目：旧语义下是 backend==name，新语义下是
+// id==lease；用于把"ID 不活跃/不符"与"根本没有活跃租约"区分开。
+func (s *Server) verifyLeaseInFiles(name, lease string, files []string, requireBackend bool) string {
 	now := time.Now().Unix()
-	backendSeen := false
+	scopedSeen := false
 	readErr := ""
 	for _, file := range files {
 		raw, err := os.ReadFile(file)
@@ -566,16 +588,20 @@ func (s *Server) verifyLease(name, lease string) string {
 			continue
 		}
 		for _, l := range doc.Leases {
-			if l.Backend != name {
+			if requireBackend {
+				if l.Backend != name {
+					continue
+				}
+			} else if l.ID != lease {
 				continue
 			}
-			backendSeen = true
+			scopedSeen = true
 			if l.ID == lease && l.leaseActive(now) {
 				return ""
 			}
 		}
 	}
-	if backendSeen {
+	if scopedSeen {
 		return "lease 标识与活跃租约不符"
 	}
 	if readErr != "" {

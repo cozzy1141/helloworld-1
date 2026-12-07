@@ -46,3 +46,13 @@ FAIL
 - 回退语义：`LeaseFilesByName` 为空时逐字保留旧路径（`LeaseFiles`/`LeaseFile` + `Backend==name` + ID + active），
   兼容直接构造 `relay.Config` 的旧调用方与 1:1 组；不是「任意文件任意活跃 ID 放行」。
 - 动态后端热加载仍只更新白名单/端口；lease 映射与现有 `LeaseFiles` 一样在 group 创建时固定，残余风险见末段。
+
+## 实现
+
+- `internal/relay/relay.go`：`Config` 新增 `LeaseFilesByName map[string][]string`；`verifyLease` 分流：
+  非空映射按 `name` 取文件并调用 `verifyLeaseInFiles(..., requireBackend=false)`；空映射保留旧路径 `requireBackend=true`。
+- `verifyLeaseInFiles` 合并原遍历逻辑：新语义只要求 `ID==lease && leaseActive`，旧语义仍要求 `Backend==name`；
+  `scopedSeen`（旧=backend 命中，新=ID 命中）保持「无活跃租约 / lease 标识与活跃租约不符 / 读取失败」三类原因可区分。
+- `cmd/bridge/relaygroups.go`：构建 `leaseFilesByName[p.Name] = append(..., p.LeaseFile)`（按 name 去重），
+  与既有 `LeaseFiles` 一起写入 `relay.Config`；只改 relay 校验接线，未改 executors/sched/部署。
+- 原前提 FAIL 测试在改后同一命令转绿：rc=0，`REGISTER OK name=kaggle-probe ...`。
