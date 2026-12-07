@@ -326,8 +326,8 @@ def kernel_slug(slug: str, slot: int, now: float) -> str:
     return f"bridge-kaggle-{slug}-{slot + 1}-{stamp}"
 
 
-def nonce_dataset_slug(slot: int, now: float) -> str:
-    """生成只含公开时间信息的唯一 dataset slug 后缀（不含 nonce 明文）。
+def nonce_dataset_slug_suffix(slot: int, now: float) -> str:
+    """生成只含公开时间信息的唯一 slug 后缀（不含 nonce 明文）。
 
     同一 slot 的连续两代必须有不同 ref，否则前代 kernel 仍排队时，后代退役
     调用的 ``datasets delete <owner>/bridge-nonce-<slot>`` 会一并删掉前代引用。
@@ -336,7 +336,12 @@ def nonce_dataset_slug(slot: int, now: float) -> str:
     value = float(now)
     stamp = time.strftime("%Y%m%dt%H%M%S", time.gmtime(value))
     millis = int((value - int(value)) * 1000) % 1000
-    return f"{NONCE_DATASET_PREFIX}{int(slot)}-{stamp}{millis:03d}"
+    return f"{stamp}{millis:03d}"
+
+
+def nonce_dataset_slug(slot: int, now: float) -> str:
+    """完整 dataset slug（测试/日志断言用），前缀与 slot 只出现一次。"""
+    return f"{NONCE_DATASET_PREFIX}{int(slot)}-{nonce_dataset_slug_suffix(slot, now)}"
 
 # —— starts 预算（跨重启持久） ——
 
@@ -1079,7 +1084,9 @@ class KaggleLeaseController:
             _log(f"budget_exhausted account={account.slug} day={utc_day(now)}")
             return None
         slug = kernel_slug(account.slug, slot, now)
-        dataset_slug_suffix = nonce_dataset_slug(slot, now) if self.cfg.nonce_dataset_unique else ""
+        dataset_slug_suffix = (
+            nonce_dataset_slug_suffix(slot, now) if self.cfg.nonce_dataset_unique else ""
+        )
         nonce = ""
         nonce_dataset: NonceDataset | None = None
         dataset_root: Path | None = None
