@@ -25,3 +25,14 @@
 - 核验：冲突标记清零；`python3 -m py_compile harness/executor_lease.py` OK；AST 核查无缺失/未用顶层 import；引用点 `serve_client.bridge_health`/`bridge_exec`、`pstatus.publish_status` 均在树内。
 - 提交集核对：候选 34 个提交 subject 全部含于试合入（comm 差集 = 0）。
 - Checkpoint：试合入 commit `8da4ea1` 后立即 push `merge/ka-maint-20261207`，ls-remote 回读 = `8da4ea188a516699b6c58a0c0dfe71616fc98b96`，rc=0。
+## Seg2 — M2 双侧全量对账（前提 main 647e54a vs 合入结果 8da4ea1）
+
+- 口径：隔离 worktree 同机同解释器（Python 3.13.18 / pytest 8.4.2）；62 个 `tests/test_*.py` × 2 侧逐文件交错执行，单文件 180s/侧上限，junit XML 留档；两侧 tests/ 文件集合 diff 为空（TESTSET-DIFF-EMPTY）。
+- 状态落盘：每文件 checkpoint 推 `verify/ka-maint-bilateral-20261207` 的 `bilateral-results-20261207.jsonl`（126 条 = 124 + 2 条 900s 复跑），租约轮换后自该分支断点续跑，最终 ALL-DONE。
+- 双侧 totals（junit 聚合，900s 复跑优先）:
+  - main @647e54a: **1415 tests = 1382 passed / 25 failed / 8 skipped / 0 errors**
+  - merge @8da4ea1: **1427 tests = 1394 passed / 25 failed / 8 skipped / 0 errors**（+12 = 候选在 `tests/test_executor_lease.py` 新增测试）
+- 逐文件 rc：54/62 文件双侧 rc=0；8/62 文件双侧 rc=1 且失败数逐文件相等（test_admin_app 1、test_colab_auth 7、test_config 1、test_env_report 2、test_login_finish 3、test_login_start 4、test_remote_runner 2、test_run_remote 5）。
+- `test_snt2_hazard_estimator.py` 双侧同 rc=124（>180s）→ 隔离复跑 900s 上限，双侧各 **rc=0、9 passed**（证伪为环境慢，非代码回归；无 sleep/retry/Skip、未放宽断言）。
+- 失败集 symdiff 原文：**main failed-set 25 条 == merge failed-set 25 条，symmetric difference = ∅（symdiff=0）**；全部为租约环境缺可选依赖/凭据的测试（auth/login/remote-runner/optional-deps 类），非代码回归。
+- 注：本租约缺依赖较多，失败数 25 与 mergeprep Seg2（aad9398c 基线、84F）口径不同属环境差异；门禁为双侧 symdiff=0，已满足。
