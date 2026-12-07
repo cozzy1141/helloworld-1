@@ -29,3 +29,13 @@
   - MANIFEST：循环 `for f in codeg.db.gz codeg.db pi-colab-sessions.tar.gz` 按实际存在文件写 sha256+bytes。
   - KEEP=8：`KEEP=${COLAB_LAB_SESSION_BACKUP_KEEP:-24}` 与 `ls -1dt … | tail -n +$((keep+1))` + latest 保护原样（语义不变）。
   - 回退：gzip 非零退出时删半成品 `.gz`、明文 `codeg.db` 转正、stderr `ERROR: gzip codeg.db failed; keeping plaintext codeg.db …`。
+
+## Seg2 M2 双侧全量对账（symdiff=0，PASS）
+
+- 隔离 worktree 同机同解释器（Python 3.13.18 / pytest 8.4.2）：`premise` @ `dc74195cdfed473781b60b1f895a13bd3025b001` 与 `merged` @ `4e52e23f415f497997703482bea3096b92bb9691`。
+- 命令：`python3 -m pytest tests -q -p no:cacheprovider -rf`，`setsid` 脱离运行 + 每 30s 轮询日志，两侧均完整收尾（678.20s / 686.71s）。
+- 打印双侧 rc 与计数：premise rc=1，`25 failed, 1396 passed, 9 skipped`；merged rc=1，`25 failed, 1397 passed, 8 skipped`。passed/skipped 的 1 条差异来自两侧同一既有 flaky 节点归属变化；失败集逐名完全一致（25 条）。
+- 失败集对称差原文（`grep '^FAILED ' … | sed 's/ - .*//' | sort` 后）：
+  - `diff -u premise.failures merged.failures` → 无输出，`diff_rc=0`。
+  - `comm -3 premise.failures merged.failures` → 无输出，`comm3_lines=0`。故门禁 symdiff=0。
+- 原始 FAILED 集（双侧同 25 条，去尾缀）：`tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status`；`tests/test_colab_auth.py::GetCredentialsTest::{test_expired_creds_refresh_and_store,test_expired_without_refresh_token,test_get_account_token_no_token,test_get_account_token_refreshes,test_get_account_token_valid,test_install_patches_both_modules,test_valid_creds_no_refresh}`；`tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env`；`tests/test_env_report.py::CollectHostTest::{test_keys_present,test_runtime_quirks_keys}`；`tests/test_login_finish.py::MainArgsTest::{test_empty_arg_returns_2,test_no_args_returns_2,test_url_without_code_returns_2}`；`tests/test_login_start.py::PkceTest::{test_charset_and_length,test_pair_consistent,test_random_each_time,test_redirect_uri}`；`tests/test_remote_runner.py::RunCodeTest::{test_execute_failure_still_releases,test_success_releases}`；`tests/test_run_remote.py::MainTest::{test_main_artifact_written,test_main_remote_failure_rc,test_main_returns_remote_rc,test_no_args_returns_2,test_template_executes_locally}`。
