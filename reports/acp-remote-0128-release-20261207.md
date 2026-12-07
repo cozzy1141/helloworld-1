@@ -134,4 +134,21 @@
 
 > **推荐部署镜像**：`ghcr.io/stickland1101/bridge-control:0b441f8` 与 `ghcr.io/stickland1101/bridge-relay:0b441f8`（回填头，rev label == `0b441f898e…`，真实 tarball sha 已编译入 spec 默认值）。tag `v0.1.28` / 合入头 `dd8335e` 镜像为占位 sha，仅作发布留痕；部署请用 `:0b441f8`。
 
+## 6. 最终远端状态（代码头 / tag / 推荐镜像）
+
+- 最后代码提交：`0b441f898e98ebf1c6f5d1a44ed1c306ae088185`（sha 回填）；其上为报告文档提交。最终 main 头以收尾消息 / `git ls-remote origin refs/heads/main` 回读为准（报告无法内嵌自身提交 sha）。
+- tag `v0.1.28`：对象 `ca3506fc50e73ea1a3d8351bc9d5daa16a73796c` → 解引用合入头 `dd8335e7a34f717609e41f15217f20fc73bdd7ef`（远端已回读）。
+- 推荐部署镜像：`ghcr.io/stickland1101/bridge-control:0b441f8` + `ghcr.io/stickland1101/bridge-relay:0b441f8`，rev label == `0b441f898e…`，digest 见 §5。
+
+## 7. 控制面部署清单（监督在 DONE 后执行；本刀未部署、未重启任何生产容器）
+
+1. **发布前锁定**：记录当前在服版本/镜像 digest/tarball sha；确认 rollback 目标为 0.1.27（旧 tarball+`.sha256`、旧 sha `72968c13…`、旧镜像 tag `ac0fd9c` 均保留）。
+2. **dist 发布（acp-remote-dist / 18766 白名单）**：先把现役 0.1.27 的 `acp-remote.tar.gz` + `acp-remote.sha256` 归档到 `rollback-0.1.27/`；再将本车 artifact 的 `acp-remote.tar.gz`（3,821,110 B）与 `acp-remote.sha256`（`1920ff57d523565f080fccb4a9a8db2d897c11e007d62dc4247276f6d6eda655  acp-remote.tar.gz`）写入 dist 目录；发布后 `sha256sum -c acp-remote.sha256` 与 `curl http://127.0.0.1:18766/acp-remote.tar.gz | sha256sum` 双证一致。`rollback-0.1.27` 不得删除。
+3. **spec / registry 重渲染**：用 `scripts/update-remote-specs.py` 从同一 tarball 重渲染控制面 9 个 codeg remote spec，逐份断言 `version=0.1.28` 且 `spec.binary.linux-x86_64.sha256=1920ff57…`；registry 指向 §5/§6 的 `bridge-control:0b441f8` / `bridge-relay:0b441f8` 与对应 digest。
+4. **agent 缓存重灌（三处同步）**：对每台执行端清除旧 0.1.27 / 旧 sha `72968c13…` 的 agent 缓存条目，按新 spec 重新拉取；逐台回读 **spec sha、registry 记录、本地缓存 sha** 三者均 == `1920ff57…`。同时防 PATH 旧二进制回退：核实实际执行路径来自新 spec 解包目录，或将 PATH 上残留的旧 0.1.27 `acp-remote` 移走/覆盖；不得出现 cwd/PATH 旧二进制优先于 spec 的情况。
+5. **镜像切换与重启顺序**：只拉 GHCR `:0b441f8`（不在本地/控制面构建 Docker）；先重建/重启 **relay**，确认隧道与-health 正常，再重建/重启 **control**（executor 如随车则置于 relay 后、control 前）。`docker run` 必须带 `-e HOME=/home/bridge`、不要使用 `compose.relay.yml`、保留镜像 entrypoint。回滚顺序相反：先 control 回到 `rollback-0.1.27`，再 relay 回到旧 tag。
+6. **冒烟 A（基础）**：真 pi 会话 `end_turn` 输出含 `rawInput` 与 `content`、不含 `[Terminal:` 占位；stopReason 守卫面合法值正常、非法值被拒/纠正。
+7. **冒烟 B（本车核心：真会话错误路径注入）**：在真 pi 会话中强制一次 LLM 终局错误后恢复续跑，断言会话状态保持 `in_progress`、prompt 只结算一次、转录中无 `rejected` 提前结算；另覆盖 `provider_freeblock` 类序列，并在**单会话内 ≥2 次终局错误注入**后仍满足同一组断言（对应单元测试 `TestErrorPathFalseCloseRetryExhaustedThenFinalEndTurn` / `TestErrorPathFalseCloseProviderFreeblockContinues` / `TestErrorPathTrueTerminalStillSettlesLegalError` 的真会话语义）。
+8. **收尾**：清理旧 0.1.27 / 旧 sha 本地镜像与缓存；保留 `rollback-0.1.27` 与旧 GHCR tag 至少到冒烟通过后再按监督指令处理。
+
 <!-- SECTIONS-BELOW -->
