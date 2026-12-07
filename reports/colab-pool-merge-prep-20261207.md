@@ -41,3 +41,12 @@
 - `comm -12` 交集 = **0 行** → 零重叠，无须文件级处置；F2/F4 未在候选树上被回退（候选含 main 全部 7 文件且 blob 同源）。
 - `git merge-tree --write-tree 660e7f2 c0694b5`：rc=0，tree=`3c838e53f6287bbccfeb992d6abfb71681fe91ae`，`<<<<<<<` 计数 0。
 - `git merge-tree --write-tree 660e7f2 6f2d195`：rc=0，tree 同值，冲突标记 0。
+
+## R2 套件对账（候选 c0694b5 vs main 660e7f2）
+
+- 运行形态：长测试脱离运行 `nohup python3 run_suite.py > run.log 2>&1 &`（PID 95793），随后轮询日志至 `RUN_COMPLETE`；两侧各模块只跑一次，`cwd` 为各自 worktree，`PYTHONPATH=harness:tests`，普通模块 120s、`test_snt2_hazard_estimator` 单次 600s 上限（非重试）。
+- 双边 rc 与计数（逐字证据行）：`SIDE main suite_rc=1 modules=66 rc_nonzero=18 ok=1123 fail=4 error=21 skipped=8 failure_set=25`；`SIDE cand suite_rc=1 modules=67 rc_nonzero=18 ok=1133 fail=4 error=21 skipped=8 failure_set=25`。双侧 suite_rc=1 同源 25 项环境失败，候选多出的 10 项全为并行池 `ok`。
+- 失败集对称差逐字：`STATUS_SYMMETRIC_DIFF: (empty)`；`NEW_FAILURES_COUNT=0`；`MODULE_RC_DIFF: (empty)`；`FLAKE_CANDIDATES=0`。
+- 分类（单遍根因证据核，双侧 25 行逐字一致）：script-error **21**（全部 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`）；test-failure **4**（均为基线环境 `AssertionError`：`'missing' unexpectedly found in 'missing (not installed)' : mcp_server_colab_exec`、`PosixPath('/tmp/.config/colab-lab') != PosixPath('/root/.config/colab-lab')`、`False is not true`、`True is not false`）。分类一次执行失败模块取 traceback，不用于改判状态，非 flake retry。
+- Flake 证伪：失败涉及 8 个测试模块，`git rev-parse main:tests/<mod>.py` 与候选逐项比对 **8/8 同 blob**；`git diff --name-only 660e7f2 c0694b5` 仅 3 个并行池新增路径，不含任何失败测试文件。全程无 sleep、无 retry、无 skip、无放宽断言。
+- 并行池自带套件（`python3 -m unittest discover -s tests -p 'test_parallel_pool.py' -v`）：特征尖 `6f2d195` rc=0 / Ran 10 / OK；候选 `c0694b5` rc=0 / Ran 10 / OK；main `660e7f2` rc=5 / Ran 0（新增能力，非失败）。
