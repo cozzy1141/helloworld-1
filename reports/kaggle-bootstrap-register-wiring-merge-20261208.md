@@ -191,3 +191,26 @@ $ git show -s --format='%H%n%P%n%s' HEAD（merge commit 双亲原文）
 Merge kaggle bootstrap register wiring fix (verified candidate c940d239) into main
 $ git push origin main → "8d814ed..9110b9f  main -> main"（rc=0）
 post-push $ git ls-remote <remote> refs/heads/main → 9110b9fad6b6d526b2a3055f052eecdf946de7d4（与本地 HEAD 精确匹配）
+
+## M5 — 终稿 / verdict（原文）
+
+落点后端自证（本次合入实际运行的 Colab 租约）：
+$ hostname; uname -n; echo $HOSTNAME
+ee55b8551b56（三者一致）
+租约名（endpoint）: m-s-use4a8-2ihqldjplxtxb
+来源: /proc/1/environ → KMP_EXTRA_ARGS 中 --tunnel_background_save_url=.../m-s-use4a8-2ihqldjplxtxb/...（该 env 中唯一 m-s-* 值）
+
+Gate0=PASS（凭据 mode600/helper=store 未打印；三哈希精确匹配；骨架先推后测）
+M1=PASS（ort rc=0、冲突面空；定向 122 passed rc=0）
+M2=PASS（双侧 rc=1；基准 25F 环境类，合入 25F 同集；symdiff 1 条为 flake，同 blob 单测+整文件证伪后空集；真实 test-failure=0）
+M3=PASS（diff 仅 bootstrap.py+新测试+实现报告；关键行在位；token/nonce 隔离 PASS；真实凭据 0 命中）
+M4=PASS（merge commit 9110b9f，双亲 8d814ed + 4b5df89，push 后 ls-remote 精确匹配）
+双侧全量: base rc=1 :: 26 failed, 1439 passed, 8 skipped, 60 subtests passed in 600.15s (0:10:00)
+merge rc=1 :: 25 failed, 1445 passed, 8 skipped, 60 subtests passed in 604.31s (0:10:04)
+预期红=25 条环境类 script-error，逐条原文见 M2b/M2c；symdiff 原文（comm -3 / diff -u）与 flake 证伪见 M2d。
+残余边界: gen7 四台 kernel 的 script.py 已烘焙旧 bootstrap（claim 已消费）；本合入只覆盖代码树与离线测试，不宣称 live REGISTER。gen8 重推与控制器重启冒烟归 kaggle-tonight-watch。
+未执行: 部署/拉镜像/重启容器/碰 Kaggle 控制器/调用 Kaggle 写 API/改 spec；GHCR car 由 pool 在 DONE 后执行。
+落点: main @ 9110b9fad6b6d526b2a3055f052eecdf946de7d4 :: reports/kaggle-bootstrap-register-wiring-merge-20261208.md
+
+verdict: PASS
+KAGGLE-BOOTSTRAP-REGISTER-WIRING-MERGE-DONE
