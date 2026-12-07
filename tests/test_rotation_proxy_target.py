@@ -271,7 +271,12 @@ class TargetSelectionTest(ProxyTargetFixture):
                 lease_row("L2", "cozzy1141", "colab-i", role=rot.ROLE_WARM),
             ]
         )
-        ctl = self.controller(mgr, lambda host, port: port in (19006, 19017))
+        # 旧 target colab-a 已无执行端，人工写过去的 colab-i 才是健康的；
+        # 若控制器不刷新视图，会把 generation 再 bump 一次（8666）。
+        # 恰好本轮 draining 交接：旧逻辑会按内存里的 8664 再写一次 warm，
+        # 把人工 8665 覆盖成 8666（代理随后按 stale generation 拒收）。
+        mgr.rows[0]["draining"] = True
+        ctl = self.controller(mgr, lambda host, port: port == 19017)
         self.assertEqual(ctl._proxy_generation, 7)
         self.write_control("colab-i", 8665)
         ctl.tick(NOW)
