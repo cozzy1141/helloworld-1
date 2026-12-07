@@ -57,3 +57,11 @@
   FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
 - 红项分类（script-error vs test-failure）：22 项 script-error —— 21 项 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'` + 1 项 optional-deps 断言（test_admin_app.py）；3 项 script-error —— HOME=/tmp 与期望 /root 路径断言（test_config.py、test_env_report.py×2）。双侧同因，非候选引入 test-failure（候选引入 test-failure=0）。
 - flake 证伪（同 blob 隔离 worktree 各 3 次复跑，无 sleep/retry/Skip/放宽断言）：红项 admin_app optional-deps → premise rc=1×3、merged rc=1×3；绿项 test_bootstrap_credstage.py → premise rc=0×3、merged rc=0×3。红/绿均确定性，非 flake。
+
+## Seg4 M2 定向抽查（合入树 vs 前提树）
+- 同一注入脚本（假 `_download`，无网络/sleep/retry）分别加载两树 `harness/colab_templates.py`：
+  - 合入树 `58b25a2`：expected=`0000000000000000000000000000000000000000000000000000000000000000`、actual=`aa105c483578f815797a6e9da696da1577d89e6d120ccf674a99c3680f2d4182` → SystemExit rc=1，stdout 含 `__BRIDGE_ERROR__ artifact 安装硬失败: fake-adapter:fatal-sha-mismatch expected=… actual=…`，dest 未落盘；sha 一致时 rc=0、`downloaded`、dest 字节一致。
+  - 前提树 `6dbaa2a`：同失配注入 rc=0、state=`sha-mismatch`、无错误输出但 dest 未落盘 → 静默缺口复现（对照成立）；sha 一致 rc=0。
+- pin 漂移定向（候选测试 `test_kernel_blocking_pin_drift_explicit_error`）：claude-agent-acp pin 改为 `f*64` → rc=1 且 expected/actual 打印；已含在 Seg1 的 6 passed。
+- credstage 四件语义无回归（合入树 fresh HOME 探针）：present → `dst_mode=0o600`、`ls_remote_rc=0`、`bytes=397`、`leaks_sentinel=false`；missing → `error_kind=RuntimeError`、`dst_exists=false`、`probe_rc=3`；真 git fresh HOME → `ls_remote_rc=0`、dst 在 fresh HOME 下、mode 0o600；前提树同探针 present/missing 结果一致。
+- 渲染透传：`render_kernel_blocking` 的 ARTIFACTS 行含 `required=False`、`class='adapter'`，两个 adapter 被 `_is_required_artifact` 判真，无回归。
