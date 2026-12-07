@@ -17,3 +17,16 @@
 - 三点 diff `5f5372e...0895eeb` 仅 4 文件：`harness/executor_lease.py`、`tests/test_executor_lease.py`、`reports/colab-keepalive-monitor-fix-20261206.md`、`reports/ka-monitor-merge-20261207.md`。
 - main 自基线对修复文件的漂移：仅 `executor_lease.py` 43 行（plug-provider：`provider_status` 发布、`_pi_version_from_package` 懒导入等，hunk 位于 :50/:647/:1036，与修复区不重叠）；`tests/test_executor_lease.py` 未改。
 - 复验结论（`verify/colab-keepalive-monitor-20261206` @ `85c2e15`，报告 `reports/colab-keepalive-monitor-step6-20261206.md` 在案）：代码复验 **PASS**（定向 5/5、整文件 93、双侧逐文件对称差 ∅）；生产启用 **未通过**——开关保持默认关，Seg5 四门 1过/1部分/2未就绪，A/B 不得开跑。
+
+## Seg2 双侧全量对账（本 lane 全新跑，未沿用他人日志）
+
+- 口径：隔离 worktree 同机同解释器（Python 3.13.18 / pytest 8.4.2），单进程全量
+  `python3 -m pytest -q -p no:cacheprovider -p no:randomly`；`/tmp/ka-wt-main` @ `aad9398c`，`/tmp/ka-wt-merge` @ `a6f2dd8`；两侧 tests/ 文件集合 diff 空。未用 sleep/retry/Skip/放宽断言。
+- 双侧 rc 与终值：
+  - 主头 `aad9398c`：**rc=1**，`25 failed, 1378 passed, 8 skipped in 804.68s`
+  - 合并树 `a6f2dd8`：**rc=1**，`25 failed, 1382 passed, 8 skipped in 807.64s`（+4 恰为候选净增 KA 测试）
+- 失败集对称差：**0**——`grep '^FAILED' | sort` 双侧各 25 行，`diff` 为空，`SYMMETRIC-DIFF-EMPTY`，cand-only=0、base-only=0。
+- 失败构成（双侧逐名一致）：test_admin_app 1、test_colab_auth 7、test_config 1、test_env_report 2、test_login_finish 3、test_login_start 4、test_remote_runner 2、test_run_remote 5。
+- 归因分开报：**脚本/收集错误 0**（两侧 pytest 均跑完并打印终态 summary 行，rc=1 纯由测试失败造成，无 collection/harness error）；**测试失败 25**，全部为既有环境失败且双侧一致：21× `ModuleNotFoundError: No module named 'mcp_server_colab_exec'`（环境缺依赖）+ test_config 1（HOME 路径 `/tmp/.config` vs `/root/.config`）+ test_env_report 2（环境键）+ test_admin_app 1（可选依赖文案）；双侧错误型别 profile diff 空。
+- 定向复核（合并树）：`pytest tests/test_executor_lease.py` → **93 passed, rc=0**（主头侧 89，净 +4）。
+- 判定：**PASS**（对称差 0；25F 为基线环境失败，非本刀引入）。
