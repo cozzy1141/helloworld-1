@@ -22,19 +22,27 @@
 - 缺失：双侧全量 pytest 与 rc/passed/failed/skipped/失败集对称差未做；trial merge 未做；报告第 1–4 节仍为占位，marker 仍为 PARTIAL。
 - 缺失：旧稿基线仍写 `aad9398c`，需以 Seg0 实测 main `dc74195…` 为准并在 T5 定稿中说明。
 
-- 分支：`fix/bootstrap-sha-hardfail-20261207`，base = main `@aad9398c`（开工回读 `git ls-remote` 远端 main 头 = `aad9398c76d533cfe4dbb7fe60bfff38a0cc7933`，一致）。
+- 分支：`fix/bootstrap-sha-hardfail-20261207`；Gate0 前提 main = `dc74195cdfed473781b60b1f895a13bd3025b001`（开工 `ls-remote` 实测一致）；T3 期间远端 main 漂移到 `a7833ecd60c99b6e43f7f16821721e755b4d8156`（session-backup gzip 合并，改动面无交集），见 Seg3c/Seg4。
 - 远端（显式）：`https://github.com/stickland1101/colab-lab.git`（未从租约文件推断）。
 - Gate0：`mkdir -p ~/.config/git` + 凭据从 `/work/credstage/.git-credentials` 复制到 `~/.config/git/credentials`（0600，值不输出）；`git ls-remote <远端> refs/heads/main` rc=0 自证；骨架提交先推。
 - 背景：2026-12-06 pin 非原子窗口事故 —— bootstrap 下载 artifact sha 校验失败被静默跳过（`required=false`），新鲜租约缺适配器导致 initialize 全灭。根治：sha 失配必须硬失败。
-- 工作区说明：本 lane 使用独立 worktree `/work/colab-lab/wt-sha-hardfail-20261207`（共享 checkout `/work/colab-lab/repo` 多 lane 并发，避免互相切分支）。
+- 工作区说明：本 lane 全程使用隔离 worktree `/work/colab-lab/wt-sha-hardfail-20261207`，另建 base/trial 临时树；未 checkout 或写入 main 树。
 
-## 1. 现状（失配行为梳理）
+## 1. 机制总结（失配行为梳理）
 
-（实现后回填证据）
+- 事故机理：2026-12-06 pin 非原子窗口里，下载内容与声明 sha 不符时旧模板返回 `sha-mismatch` 并被可选工件语义吞掉；新鲜租约缺适配器，initialize 全灭。
+- 旧行为：`ensure_artifacts` 只聚合 `required-` 错误；`sha-mismatch` 非 fatal；适配器靠 `required=false` 之外的字段无法保证硬失败。
+- 新行为：任何声明 sha 的工件失配都返回 `fatal-sha-mismatch expected=… actual=…`；`ensure_artifacts` 把 `fatal-`/`required-` 汇总后 `fail()` 非零退出。
+- 新行为：`class/role=adapter` 或已知 adapter 名一律 required；落点缺失报 `required-missing`，状态声称成功但文件缺失报 `fatal-missing`；sha 一致仍走 cached/cache-hit/downloaded，可选非适配器下载异常仍不阻断。
+- 两条执行路径同步：Colab kernel bootstrap 模板与 kernel-blocking provider bootstrap 均内置同款守卫，后者渲染时透传 `required`/`class`。
 
-## 2. 改动点
+## 2. 改动面
 
-（实现后回填）
+- `harness/artifacts-colab.json`：两个 adapter 条目补 `class=adapter`。
+- `harness/colab_templates.py`：新增 adapter/required/missing 判定与 fatal 状态；`ensure_artifacts` 硬失败聚合。
+- `harness/provider_bootstrap.py`：`render_kernel_blocking` 透传 `required`/`class`；kernel-blocking 模板加 `_hard_fail` 守卫。
+- `tests/test_bootstrap_sha_hardfail.py`：6 条确定性测试（失配/一致/pin 漂移/渲染透传）。
+- `reports/bootstrap-sha-hardfail-20261207.md`：Seg0–Seg4 证据链与本定稿。
 
 ## 3. 测试证据
 
