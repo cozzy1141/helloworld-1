@@ -11,6 +11,17 @@
 - T1 初盘缺口：确定性 sha 失配/一致/pin 漂移测试、测试文件先行 checkpoint、双侧 rc/对称差对账、trial merge、定稿报告与完成 marker 均待本轮补齐。
 - 纪律保持：仅写接续分支；不合 main、不部署、不重启控制器/推 kernel、不做 Kaggle/魔搭写操作、不打印任何密钥或 token 明文。
 
+## Seg1（T1 完整盘点）
+
+- 盘点方法：`git show --stat/--format=fuller 417fd43` 读实现差异；`git log` 定位残稿 `62532a1`；全文读取本文件；工作区隔离路径 `wt-sha-hardfail-20261207` 与远端头一致且 clean。
+- 已完成：`harness/colab_templates.py` 的 Colab kernel 模板已把 sha 失配改为 `fatal-sha-mismatch expected=… actual=…`，`ensure_artifacts` 对 `fatal-`/`required-` 调用 `fail()` 非零退出；声明 sha 的所有工件均受守卫。
+- 已完成：同文件新增适配器识别（`class/role=adapter` 或 known names）、落点缺失检查（`required-missing`/`fatal-missing`），避免“状态成功但文件不存在”静默放行。
+- 已完成：`harness/provider_bootstrap.py` 的 kernel-blocking 模板加入同款硬失败（`_hard_fail` → `SystemExit(1)`），`render_kernel_blocking` 把 `required`/`class` 透传进ARTIFACTS。
+- 已完成：`harness/artifacts-colab.json` 两个 adapter 条目补 `class=adapter`；sha 一致路径仍走 cached/cache-hit/downloaded，普通可选工件下载异常仍不阻断。
+- 缺失：无任何确定性测试覆盖失配硬失败/一致通过/pin 漂移/required 透传；无测试文件先行 checkpoint。
+- 缺失：双侧全量 pytest 与 rc/passed/failed/skipped/失败集对称差未做；trial merge 未做；报告第 1–4 节仍为占位，marker 仍为 PARTIAL。
+- 缺失：旧稿基线仍写 `aad9398c`，需以 Seg0 实测 main `dc74195…` 为准并在 T5 定稿中说明。
+
 - 分支：`fix/bootstrap-sha-hardfail-20261207`，base = main `@aad9398c`（开工回读 `git ls-remote` 远端 main 头 = `aad9398c76d533cfe4dbb7fe60bfff38a0cc7933`，一致）。
 - 远端（显式）：`https://github.com/stickland1101/colab-lab.git`（未从租约文件推断）。
 - Gate0：`mkdir -p ~/.config/git` + 凭据从 `/work/credstage/.git-credentials` 复制到 `~/.config/git/credentials`（0600，值不输出）；`git ls-remote <远端> refs/heads/main` rc=0 自证；骨架提交先推。
