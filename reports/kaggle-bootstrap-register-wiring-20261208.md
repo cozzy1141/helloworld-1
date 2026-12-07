@@ -52,3 +52,30 @@ $ git add reports/kaggle-bootstrap-register-wiring-20261208.md && git commit -m 
 →注册名 `kaggle-probe`（显式映射表 `{"kaggle": "kaggle-probe"}`，仅对 claim 来源生效）；
 其他 backend 值原样透传；meta 缺 backend 回退现默认 `kaggle` 并 emit `name_source=fallback`；
 env `BRIDGE_NAME` 显式设置优先级最高（兼容测试注入）。lease-id 用 claim 原文，不改协议。
+
+## 前提 FAIL（未改代码，先写测试后改实现）
+
+新增 `tests/test_kaggle_bootstrap_register_wiring.py`，构造 dataset claim
+（`claim_backend=kaggle`、meta backend 回显 `kaggle`、`lease_id=K-LEASE-1`），
+注入 urlopen/Popen 走 `acquire_relay → _apply_claim → start_bridge` 参数拼装路径。
+未改 bootstrap 前执行（原文）：
+
+```
+$ python3 -m pytest tests/test_kaggle_bootstrap_register_wiring.py -q -x --tb=short
+F
+=================================== FAILURES ===================================
+_____________ test_dataset_claim_wires_probe_name_and_claim_lease ______________
+tests/test_kaggle_bootstrap_register_wiring.py:149: in test_dataset_claim_wires_probe_name_and_claim_lease
+    assert name == EXPECTED_REGISTER_NAME, (
+E   AssertionError: dataset claim 注册名错误: got name='kaggle' BRIDGE_LEASE_ID=None BRIDGE_RUNTIME_ID='kaggle-62a424b03b68-1796667961'
+E   assert 'kaggle' == 'kaggle-probe'
+E     
+E     - kaggle-probe
+E     + kaggle
+=========================== short test summary info ============================
+FAILED tests/test_kaggle_bootstrap_register_wiring.py::test_dataset_claim_wires_probe_name_and_claim_lease
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed in 0.79s
+```
+全量新测试未改前：`4 failed, 1 passed`（4F 即四项新接线断言，token 隔离项已绿），
+与背景一致：NAME=kaggle、lease=kaggle-<host>-<start>，claim lease_id 未接线。
