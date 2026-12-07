@@ -49,3 +49,8 @@
   - KA-maint 独有：`harness/admin_app.py`（读取 `RotationController`/proxy 目标）、`harness/serve_client.py`、`reports/ka-maint-mergeprep-20261207.md`、`tests/test_executor_lease.py`；
   - 本分支侧：`harness/rotation_controller.py`（快照新增 `disk_guard` 字段）、`harness/kaggle_lease.py`、`harness/provider_status.py`、`harness/survival_log.py`。
 - 合入纪律：正式合入前按更新后的 main/KA-maint 头 rebase 复核上述文件与双侧全量测试。
+
+### T4 在飞合入状态更新（执行期间观测）
+
+- 任务前提仍固定 `647e54a`（双侧对账与 trial merge 均按该 blob）。执行期间远端 main 前进到 `f68aff00f143ea342402a7339405302ee92e66d3`，本地共享 main worktree 在 `dc74195c`（KA-maint 合入 Segment 文档 + claim dataset mount 合入），非本任务写入。
+- 对新远端 main `f68aff0` 再试 merge 本分支 HEAD `ef99a63`：**rc=0、无 unmerged 路径**。正式合入仍须 rebase 到最新 main 后复核：`harness/executor_lease.py`、`tests/test_executor_lease.py`、`harness/admin_app.py`、`harness/serve_client.py` 与本分支的 `harness/rotation_controller.py` / `harness/kaggle_lease.py` / `harness/provider_status.py` / `harness/survival_log.py` 相邻接线。
