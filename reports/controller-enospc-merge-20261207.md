@@ -31,3 +31,18 @@
 - 合并树定向测试：`pytest tests/test_enospc_hardening.py -q` → rc=0，5 passed；交叉 `pytest tests/test_kaggle_lease.py tests/test_claim.py + rotation 契约项` → rc=0，107 passed。
 - 合入 commit：9bff3c3cefd05d20026a492eb750723830b45923（父 a7833ec + 909f226）。
 - 合入分支已 push 并 ls-remote 回读：9bff3c3cefd05d20026a492eb750723830b45923 refs/heads/merge/controller-enospc-20261207（rc=0，与本地一致）。M1 PASS。
+
+## Seg2 M2（双侧全量对账：前提 main vs 合入结果）
+- 隔离 worktree：premise @ a7833ec、merged @ 9bff3c3；同机同解释器 Python 3.13.18 / pytest 8.4.2（双侧实测一致）。
+- pytest 脱离运行：nohup setsid 后台执行 `python3 -m pytest tests -q`，按 30s 间隔轮询日志与 rc 文件；无真实 sleep/retry 注入、无 Skip/放宽断言。
+- 双侧 rc 原文：premise_rc=1、merged_rc=1。
+- 计数原文：
+  premise: 25 failed, 1397 passed, 8 skipped in 429.10s (0:07:09)
+  merged:  25 failed, 1402 passed, 8 skipped in 427.17s (0:07:07)
+- passed 差 +5 = 候选新增 tests/test_enospc_hardening.py 的 5 例；failed/skipped 计数双侧一致。
+- 失败集提取：`grep '^FAILED ' *.out | sed 's/ - .*//' | sort -u` → premise 25 行、merged 25 行。
+- 对称差原文：
+  `diff -u premise.failures merged.failures` → （无输出）
+  `comm -23 premise.failures merged.failures` → （空）
+  `comm -13 premise.failures merged.failures` → （空）
+  symdiff = 0 + 0 = 0（门禁 symdiff=0 达成）。
