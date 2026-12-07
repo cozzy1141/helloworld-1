@@ -20,3 +20,27 @@
   本地源码（只读）、离线可重复的 mock API 测试。
 
 （分段写入中：段 1/…）
+
+## 1. 结构性根因证据链（代码级可复现）
+
+1. **kernel slug 每代唯一，dataset slug 却按 slot 固定**。基线 `kernel_slug()` 用
+   UTC 秒戳，`KernelNonceChannel.dataset_slug(slot)` 固定返回
+   `bridge-nonce-<slot>`；`_start_lease()` 每代都 `datasets_upsert` 到同一个 ref。
+   因此 05:59 / 11:38 / 17:03 三代同 slot 的 kernel 在平台侧共享一个 dataset ref。
+2. **退役会删掉共享 ref，作用域不受代际限制**。`_delete_nonce_dataset()` 按
+   `nonce_dataset` 字符串调用 `datasets delete`；只要任一前代在claim已消费或
+   grace 到期后退役，就会删除后代仍引用的同一 dataset。主代理确认今日 `deleted_at=0`
+   只覆盖其抽查的那条记录，不能排除同 slot 其它代/重试路径的删除。
+3. **kernel metadata 不钉 dataset 版本**。本地 Kaggle CLI 2.0.2 的
+   `validate_dataset_string()` 明确支持 `owner/slug/version` 三段式，但基线
+   `KernelSpec.metadata()` 只写 `owner/slug`。长排队（5.4h）期间 upsert 产生新版本，
+   kernel 可能挂载到与当前 claim 文件不一致的快照；`ready` 状态与文件清单检查只证明
+   平台侧 dataset 可用，不能证明 kernel 侧 `/kaggle/input` 已挂到该版本。
+4. **bootstrap 只扫一层 glob**。基线 `CLAIM_DATASET_GLOB=/kaggle/input/*/bridge-claim.json`，
+   不能覆盖平台可能使用的 `/kaggle/input/<slug>/<version>/bridge-claim.json`。本执行端
+   因缺 token 无法直证实际布局，但该盲区与“平台 ready、kernel 内 1800s 始终不见文件”
+   的现象一致，属结构性（非等待时长）失败模式。
+5. **对照组缺口**：无 token 无法只读列出 balsercamps kernel / dataset，故未能给出
+   成功挂载 kernel 的 API 元数据对照；报告中不伪造该证据。
+
+（分段写入：段 2）
