@@ -27,3 +27,33 @@
 - 失败集提取：`grep '^FAILED ' *.out | sed 's/ - .*//' | sort -u` → premise 25 行、merged 25 行。
 - 对称差原文：`comm -23 premise.failures merged.failures` → （无输出，0 行）；`comm -13 premise.failures merged.failures` → （无输出，0 行）；`diff -u premise.failures merged.failures` → （无输出，rc=0）。symdiff=0+0=0，门禁达成。
 - red 项先分类再结论：见 Seg3；本段不据计数差异下结论。
+
+## Seg3 M2 共同失败集原文 / 红项分类 / flake 证伪
+- 共同失败集（25 行，双侧逐行相同；摘自 premise.failures == merged.failures）：
+  FAILED tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules
+  FAILED tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh
+  FAILED tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+  FAILED tests/test_env_report.py::CollectHostTest::test_keys_present
+  FAILED tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+  FAILED tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2
+  FAILED tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2
+  FAILED tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2
+  FAILED tests/test_login_start.py::PkceTest::test_charset_and_length
+  FAILED tests/test_login_start.py::PkceTest::test_pair_consistent
+  FAILED tests/test_login_start.py::PkceTest::test_random_each_time
+  FAILED tests/test_login_start.py::PkceTest::test_redirect_uri
+  FAILED tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases
+  FAILED tests/test_remote_runner.py::RunCodeTest::test_success_releases
+  FAILED tests/test_run_remote.py::MainTest::test_main_artifact_written
+  FAILED tests/test_run_remote.py::MainTest::test_main_remote_failure_rc
+  FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
+  FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
+  FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
+- 红项分类（script-error vs test-failure）：22 项 script-error —— 21 项 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'` + 1 项 optional-deps 断言（test_admin_app.py）；3 项 script-error —— HOME=/tmp 与期望 /root 路径断言（test_config.py、test_env_report.py×2）。双侧同因，非候选引入 test-failure（候选引入 test-failure=0）。
+- flake 证伪（同 blob 隔离 worktree 各 3 次复跑，无 sleep/retry/Skip/放宽断言）：红项 admin_app optional-deps → premise rc=1×3、merged rc=1×3；绿项 test_bootstrap_credstage.py → premise rc=0×3、merged rc=0×3。红/绿均确定性，非 flake。
