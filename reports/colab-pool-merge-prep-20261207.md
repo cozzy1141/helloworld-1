@@ -50,3 +50,12 @@
 - 并行池自带套件（`python3 -m unittest discover -s tests -p 'test_parallel_pool.py' -v`）：候选 `rc=0 / Ran 10 / OK`；特征尖 `rc=0 / Ran 10 / OK`；main `rc=5 / Ran 0 / NO TESTS RAN`（新增能力，非失败）。
 - 环境说明：会话迁移使旧租约本地日志丢失、远端已推送的 Gate0/R1/R3 段保留；本段在新租约重跑全套，main 计数与上轮同值；重放候选尖因 rebase 时间戳变为 `e561e1c5ad59e01ca5ad79834f06a0f5c6049661`（首轮 R1 段为 `1f68a09…`），两尖 tree/blob 相同，merge-tree tree 同为 `818983638d1dcc236f44c2eaffc71e45e42ef4bc`。
 - 秘密扫描：两份套件日志与对账输出中凭据值/token/nonce 形字符串命中 0（仅记录路径、权限与哈希）。
+
+## R4 结论（仅针对新基准 32bf479）
+
+- 判定输入：R1 `rc=0`、0 冲突 / 0 人工合并、三交付 blob 逐字一致；R2 新增失败 0、失败集对称差空、双边 25 项环境失败同集；R3 F2/F4 与 bootstrap (a) 同并行池零重叠、`merge-tree rc=0`。结论：**GO**（仅对 `main=32bf479aee297aa14716da1a7df56f193f5ae87e` 有效）。
+- 旧 GO（4144 / e86ffc4、4148 / 660e7f2）作废；本 lane 不合入、不推 main、不部署，正式合入仍需用户另行裁决与授权。
+- 分段 push 与回读：seg0 `cf6228c` → seg1 `e3fa181` → seg2 `0c0d85d` → seg3（本段），每段 push 后 `git ls-remote origin refs/heads/prep/colab-parallel-pool-20261207` 与本地 HEAD 一致；远端 main 仍为 `32bf479aee297aa14716da1a7df56f193f5ae87e`。
+- 凭据/秘密扫描：报告、套件日志与对账输出中凭据值/token/nonce 明文命中 0。
+- 标记口径：`prep tip` 为最终重放候选代码基线尖 `e561e1c5ad59e01ca5ad79834f06a0f5c6049661`（首轮同树尖 `1f68a09…`）；其后的报告分段提交仅为元数据，最终 branch tip 以末次 ls-remote 回读为准。
+COLAB-POOL-MERGEPREP3-DONE | prep tip=e561e1c5ad59e01ca5ad79834f06a0f5c6049661 | GO
