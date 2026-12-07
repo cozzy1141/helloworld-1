@@ -177,3 +177,17 @@ bearer 模式 0 命中；带密码 URL 模式 0 命中；
 凭据键值模式：bootstrap.py + 两份报告 0 命中；新测试文件 1 命中=tests/test_kaggle_bootstrap_register_wiring.py:27 合成夹具 sentinel（非真实凭据；blob a2bd3e904ad519c9e9e9ecf75cc1c099c61bed52 与候选一致；值不收录）。真实凭据命中=0。
 （全树历史文档另有命中，不在候选 diff 范围；凭据文件 mode=600、helper=store，全程未打印内容。）
 M3 verdict: PASS
+
+## M4 — 合入 main 与 push 复核（原文）
+
+pre-M4 $ git ls-remote <remote> refs/heads/main refs/heads/merge/kaggle-bootstrap-register-wiring-20261208
+8d814ed880493dd06522313d448f8d58213a17fe	refs/heads/main（未移动，gate re-check OK）
+4b5df896c23e507c9eac504e113033aaa8b131b4	refs/heads/merge/kaggle-bootstrap-register-wiring-20261208
+$ git checkout main && git reset --hard origin/main && git merge --no-ff -s ort merge/kaggle-bootstrap-register-wiring-20261208
+Merge made by the 'ort' strategy. (rc=0; conflict surface 为空)
+$ git show -s --format='%H%n%P%n%s' HEAD（merge commit 双亲原文）
+9110b9fad6b6d526b2a3055f052eecdf946de7d4
+8d814ed880493dd06522313d448f8d58213a17fe 4b5df896c23e507c9eac504e113033aaa8b131b4
+Merge kaggle bootstrap register wiring fix (verified candidate c940d239) into main
+$ git push origin main → "8d814ed..9110b9f  main -> main"（rc=0）
+post-push $ git ls-remote <remote> refs/heads/main → 9110b9fad6b6d526b2a3055f052eecdf946de7d4（与本地 HEAD 精确匹配）
