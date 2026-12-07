@@ -40,10 +40,37 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+
+HARNESS_DIR = Path(__file__).resolve().parent
+if str(HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(HARNESS_DIR))
+
+import disk_guard as dg  # noqa: E402
+
+#: 每个状态文件的 ENOSPC 容错写封装缓存（发布失败降级内存态，恢复后自动补写）。
+_WRITERS: dict[str, dg.ResilientStateWriter] = {}
+_WRITERS_LOCK = threading.Lock()
+
+
+def _writer_for(path: Path) -> dg.ResilientStateWriter:
+    key = str(path)
+    with _WRITERS_LOCK:
+        w = _WRITERS.get(key)
+        if w is None:
+            w = dg.ResilientStateWriter(
+                key,
+                label="provider status",
+                serialize=lambda doc: json.dumps(
+                    doc, ensure_ascii=False, indent=1, allow_nan=False
+                ).encode("utf-8"),
+            )
+            _WRITERS[key] = w
+        return w
 
 PROVIDER_KINDS = ("resident", "leased")
 LOG_EVENTS = frozenset(
@@ -417,6 +444,10 @@ def publish_status(
         path = status_path_for(provider_name)
 
     prev_doc = _load_doc(path)
+    writer = _writer_for(path)
+    if writer.degraded and writer.memory is not None:
+        # 降级期间以内存态为准，避免事件差分基于过期文件重复生成。
+        prev_doc = normalize_status_doc(writer.memory)
     prev_backends: dict[str, dict[str, Any]] = {}
     prev_events: list[dict[str, Any]] = []
     if prev_doc is not None and prev_doc["provider"] == provider_name:
@@ -446,18 +477,8 @@ def publish_status(
     }
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}-{threading.get_ident()}-{time.time_ns()}")
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh, ensure_ascii=False, indent=1, allow_nan=False)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    # 容错封装原子写：ENOSPC 时降级内存态（不抛），恢复后自动补写；仍返回 doc 供调用方使用。
+    _writer_for(path).write(doc)
 
     if on_events is not None:
         try:

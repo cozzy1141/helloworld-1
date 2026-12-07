@@ -1545,6 +1545,11 @@ class KaggleLeaseController:
 
     def reconcile(self, now: float | None = None) -> dict[str, Any]:
         now = self._now() if now is None else float(now)
+        # 每 tick 一次只读轮询：磁盘从 ENOSPC 恢复后，survival 日志 pending 事件自动补写。
+        try:
+            survival_log.poll_recovery()
+        except Exception:  # noqa: BLE001 — 恢复轮询失败不影响租约主流程
+            pass
         for rec in self.store.all():
             if rec.get("status") in LIVE_STATUSES:
                 self._tick_lease(rec, now)
