@@ -1,0 +1,10 @@
+# bootstrap sha 失配硬失败守卫合入报告（2026-12-07）
+
+## Seg0 Gate0 / 派发落点 / 前提与回滚点
+- 派发：当前会话即 `custom:pi-remote`，运行于 Colab 后端 `colab-h`（bridge serve -name colab-h，roots=/work,/tmp,/content）；未二次派发、未本地兜底。原因：题面要求派发只走 pi-remote；本会话由 bridge 以 pi-remote 派发并在题面工作目录 `/home/collin/colab-lab` 执行。
+- Gate0：`mkdir -p ~/.config/git` → `cp /work/credstage/.git-credentials ~/.config/git/credentials` → `chmod 600`，凭据值未输出；`git ls-remote` 显式远端 rc=0。
+- 远端（显式给定，未从租约推断）：`https://github.com/stickland1101/colab-lab.git`。
+- 实测头逐字一致：main=`6dbaa2a7368a47a56e7af1978c30aa0c18fcd397`；fix=`7a0cd65c39105b544506574fc7184affff879430`；verify=`eee11e687d612b2070900adb4fc157f3fbb9bfcd`。main 未漂移，无 BLOCKED。
+- 前提 main 即上述 SHA；回滚点（前提 main 全 SHA）：`6dbaa2a7368a47a56e7af1978c30aa0c18fcd397`。
+- 合入分支：`merge/bootstrap-sha-hardfail-20261207`，自前提 main 切出。
+- 证据分支保留不删：fix/verify 头如上。
