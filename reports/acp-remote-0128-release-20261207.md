@@ -46,4 +46,40 @@
 
 三 pin 全为 `1477fc85…f549` 且与任务书一致；未发现漂移，未做任何改动。
 
+## 3. S2 升版与双侧对账
+
+升版提交 `602891e84331961200c6c1e84106d84cabd39d4f`（`chore(release): bump acp-remote pins to 0.1.28 (sha placeholder)`）已推；改动仅 S1 的 3 处 code-pin（version×2、sha→64-zeros 占位），无逻辑改动。
+
+方法：隔离 worktree `/work/acp128-base`@`e9d269a`（基线树）与 `/work/acp128-cand`@`602891e`（升版树）；两侧各跑 `go vet ./...`、`go test -count=1 ./...`、`go test -count=1 -race ./internal/sessionclient`、定向 `TestErrorPath` 三例。失败集按 `sort` 后 `comm -3` 输出原文。
+
+### 3.1 首轮（发现 1 个 flake，已证伪）
+
+| 侧 | vet rc | test rc | race rc | errpath rc | 结果 |
+| --- | --- | --- | --- | --- | --- |
+| base | 0 | 0 | 0 | 0 | 48 ok / 0 FAIL |
+| cand | 0 | **1** | 0 | 0 | 47 ok / `internal/relay` FAIL |
+
+首轮 test 失败集对称差原文（`comm -3 base.fail cand.fail`）：
+
+```
+	--- FAIL: TestRelayDisconnectLogsLiveStreams (3.01s)
+	FAIL
+	FAIL
+	FAIL	github.com/stickland1101/bridge/internal/relay	3.480s
+```
+
+分类：**test-failure**（非 script-error）；断言「集群断开日志不全：REPLACED=1 DISCONNECT=1 STREAM-DROP=1」。同 blob 证伪：`git diff base..cand -- internal/relay` 为空，`relay_test.go` blob 两侧同为 `0bc09f2c80f9311ef3d3a0fff6aa6320b61fe4fe`；双侧隔离重跑完整 `internal/relay` 包均 `ok`（base 0.302s / cand 0.255s，rc=0），失败用例 `-count=5` 双侧各 **5/5 PASS**（rc=0）。据此判定该候选树唯一失败为 flake，非升版回归。
+
+### 3.2 最终隔离复跑（对账基线）
+
+| 侧 | vet rc | test rc | 包结果 | 失败集 |
+| --- | --- | --- | --- | --- |
+| base | 0 | 0 | 48 ok / 0 FAIL | 空 |
+| cand | 0 | 0 | 48 ok / 0 FAIL | 空 |
+
+- `comm -3` 对称差原文：VET `VET_SYMDIFF_LINES=0`（空）；TEST-FAIL `TEST_SYMDIFF_LINES=0`（空）；PKG-SET `PKG_SYMDIFF_LINES=0`（空）。**失败集对称差 = 0** ✅
+- `sessionclient -race`：base `ok …15.527s` rc=0；cand `ok …13.866s` rc=0。双侧绿。
+- 定向 `TestErrorPath` 三例：base 3/3 PASS、cand 3/3 PASS（rc=0）：`TestErrorPathFalseCloseRetryExhaustedThenFinalEndTurn`、`TestErrorPathFalseCloseProviderFreeblockContinues`、`TestErrorPathTrueTerminalStillSettlesLegalError`。
+- 无未证伪 flake；测试仅在租约 worktree 执行，长测试 detached（`nohup setsid`，短轮询），未在控制面构建。
+
 <!-- SECTIONS-BELOW -->
