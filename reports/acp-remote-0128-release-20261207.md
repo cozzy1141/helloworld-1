@@ -1,0 +1,85 @@
+# bridge acp-remote 0.1.28 发布报告（build + release only）
+
+- 日期：2026-12-07
+- 分支：`release/acp-remote-0.1.28-20261207`
+- 唯一合法远端（显式）：`https://github.com/stickland1101/bridge`（未从租约文件推断）
+- 前提 main（派发/开工实读一致）：`e9d269a0554f5d9192934a7459725ad9eea5dda4`
+- 上一版：`0.1.27`（发布车 `reports/acp-remote-0127-release-20261207.md`）
+- 本车范围：仅升版 + 构建 + 发布 + 报告；携带已合入 main 的错误路径假关修复（merge `c19f4870c6b5c1071a7a8c457e069046c4c7324a`，候选 `6e18641a2b096d205c7800f6e4ad8a1e06a0b46b`，第6步复验 PASS `838ab2f65b801ec91c5ac9a3412e6461f41b29ab`）。不改守卫语义/启用门/probe/spec 语义；控制面部署与冒烟由监督在 DONE 后执行，本刀不部署、不重启生产容器。
+
+## 0. Gate0
+
+- 凭据：`mkdir -p ~/.config/git` → `cp /work/credstage/.git-credentials ~/.config/git/credentials` → `chmod 600`；`credential.helper=store`。
+- `GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/stickland1101/bridge refs/heads/main` → rc=0，`e9d269a0554f5d9192934a7459725ad9eea5dda4`（== 派发前提 main，无漂移）。
+- `gh auth status`（使用 credential token，仅报状态）→ rc=0，`github.com` / 账号 `stickland1101` / `GH_TOKEN` / Active account=true；未打印 token 值。
+
+## 1. S0 骨架
+
+- 从开工实读 main `e9d269a` 建分支 `release/acp-remote-0.1.28-20261207`（worktree `/work/bridge-release-0128`）。
+- 骨架报告先行提交并推送；回读结果见下方“骨架回读”追加段。
+
+## 2. S1 钉子盘点（基线 `e9d269a`）
+
+命令：`git grep -n '0\.1\.27' -- .`（排除本报告）；`git grep -n -i -E 'antigravityACPRemoteSHA256|acp-remote.*sha|sha256.*acp-remote|ACPRemoteSHA' -- .`；`git grep -n -E 'pi-acp-pkg|1477fc85' -- .`。合计 `0.1.27` 命中 29 行：3 行 code-pin、26 行历史报告/文档；无测试夹具含 `0.1.27`（`cmd/acp-remote/deferred_frame_test.go:5,72` 的夹具为 `0.1.21`，非发布钉子）。
+
+### 2.1 须随本车升版/回填的 code-pin（实查 3 处）
+
+| 文件:行 | 基线内容 | 本车处置 |
+| --- | --- | --- |
+| `internal/agents/spec.go:116` | `Version: "0.1.27"`（RenderAntigravitySpec 渲染版本） | 升 `0.1.28` |
+| `internal/agents/spec.go:219` | `out.Version = "0.1.27"`（RenderSpec 兜底版本） | 升 `0.1.28` |
+| `internal/agents/driver_antigravity.go:59-62` | 注释「0.1.27 发布：GH run 47712457126 …」+ `antigravityACPRemoteSHA256 = "72968c13…c6c3e"` | 注释改指 0.1.28；sha 常量先置 64-zeros 占位，S4 用真实 artifact sha 回填 |
+
+> sha 相关钉子全仓仅 `antigravityACPRemoteSHA256` 一处 code-pin（被 `spec.go:138` 与 `driver_test.go:95` 引用）；其余命中均为历史报告或 workflow/Makefile 的构建期 sha 计算逻辑，非版本钉子。
+
+### 2.2 历史引用（保留不动）
+
+`reports/acp-remote-0127-release-20261207.md`（多行，含上一版 sha/tag/部署清单）、`reports/acp-stopreason-merge-20261207.md:67`、`reports/acp-stopreason-valid-20261206.md:97,101,187`、`reports/transcript-sync-genericize-merge-20261207.md:6`；以及各历史报告中的旧 acp-remote sha（0.1.20/0.1.24/0.1.26 等）均为历史事实，保留不改。
+
+### 2.3 pi-acp bundle 三 pin 回读核验（本修复未触 bundle，三 pin 保持不变）
+
+| pin | 远端/文件 | 实读值 | 结论 |
+| --- | --- | --- | --- |
+| colab pin | `stickland1101/colab-lab@main`（`f68aff00…`）`harness/artifacts-colab.json:27-32` | `pi-acp-pkg` sha256=`1477fc8511ebbb9c8f2277b2ba2d49f8b7b0d370392edf99383676e5e4c3f549`，`required=true` | 未漂移 ✅（只读核验，未写 colab-lab） |
+| modelscope pin | 同上 `harness/modelscope_lease.py:635-636` | `PI_ACP_PKG_SHA256 = "1477fc85…f549"` | 未漂移 ✅ |
+| bridge pin | `internal/artifact/agents.json:25-31` | `pi-acp-pkg` sha256=`1477fc8511ebbb9c8f2277b2ba2d49f8b7b0d370392edf99383676e5e4c3f549`，`required=true`，url/dest 不变 | 未漂移 ✅ |
+
+三 pin 全为 `1477fc85…f549` 且与任务书一致；未发现漂移，未做任何改动。
+
+## 3. S2 升版与双侧对账
+
+升版提交 `602891e84331961200c6c1e84106d84cabd39d4f`（`chore(release): bump acp-remote pins to 0.1.28 (sha placeholder)`）已推；改动仅 S1 的 3 处 code-pin（version×2、sha→64-zeros 占位），无逻辑改动。
+
+方法：隔离 worktree `/work/acp128-base`@`e9d269a`（基线树）与 `/work/acp128-cand`@`602891e`（升版树）；两侧各跑 `go vet ./...`、`go test -count=1 ./...`、`go test -count=1 -race ./internal/sessionclient`、定向 `TestErrorPath` 三例。失败集按 `sort` 后 `comm -3` 输出原文。
+
+### 3.1 首轮（发现 1 个 flake，已证伪）
+
+| 侧 | vet rc | test rc | race rc | errpath rc | 结果 |
+| --- | --- | --- | --- | --- | --- |
+| base | 0 | 0 | 0 | 0 | 48 ok / 0 FAIL |
+| cand | 0 | **1** | 0 | 0 | 47 ok / `internal/relay` FAIL |
+
+首轮 test 失败集对称差原文（`comm -3 base.fail cand.fail`）：
+
+```
+	--- FAIL: TestRelayDisconnectLogsLiveStreams (3.01s)
+	FAIL
+	FAIL
+	FAIL	github.com/stickland1101/bridge/internal/relay	3.480s
+```
+
+分类：**test-failure**（非 script-error）；断言「集群断开日志不全：REPLACED=1 DISCONNECT=1 STREAM-DROP=1」。同 blob 证伪：`git diff base..cand -- internal/relay` 为空，`relay_test.go` blob 两侧同为 `0bc09f2c80f9311ef3d3a0fff6aa6320b61fe4fe`；双侧隔离重跑完整 `internal/relay` 包均 `ok`（base 0.302s / cand 0.255s，rc=0），失败用例 `-count=5` 双侧各 **5/5 PASS**（rc=0）。据此判定该候选树唯一失败为 flake，非升版回归。
+
+### 3.2 最终隔离复跑（对账基线）
+
+| 侧 | vet rc | test rc | 包结果 | 失败集 |
+| --- | --- | --- | --- | --- |
+| base | 0 | 0 | 48 ok / 0 FAIL | 空 |
+| cand | 0 | 0 | 48 ok / 0 FAIL | 空 |
+
+- `comm -3` 对称差原文：VET `VET_SYMDIFF_LINES=0`（空）；TEST-FAIL `TEST_SYMDIFF_LINES=0`（空）；PKG-SET `PKG_SYMDIFF_LINES=0`（空）。**失败集对称差 = 0** ✅
+- `sessionclient -race`：base `ok …15.527s` rc=0；cand `ok …13.866s` rc=0。双侧绿。
+- 定向 `TestErrorPath` 三例：base 3/3 PASS、cand 3/3 PASS（rc=0）：`TestErrorPathFalseCloseRetryExhaustedThenFinalEndTurn`、`TestErrorPathFalseCloseProviderFreeblockContinues`、`TestErrorPathTrueTerminalStillSettlesLegalError`。
+- 无未证伪 flake；测试仅在租约 worktree 执行，长测试 detached（`nohup setsid`，短轮询），未在控制面构建。
+
+<!-- SECTIONS-BELOW -->
