@@ -24,4 +24,17 @@ ls-remote 回读原文（开工与收尾一致）:
 - 骨架先行：r2 = main@aad9398c + 空骨架提交 `73159e1` 先推送（rc=0），之后才 rebase 动代码。
 - 基线漂移说明：r2 的 rebase 基线与双侧测试基线均为 **aad9398c 时代的 main**（merge-base(905566d, aad9398c) = `11ea578d2f64b4b2aa631f9b6ca573024006eb4c`）。准备期间 main 前进到 `647e54a`（KA-monitor 合入：4 文件 +520/−36，其中 `harness/executor_lease.py` +205、`tests/test_executor_lease.py` +183）。
 - 合入刀前提已是 `647e54a`：刀必须把 r2 rebase 到 `647e54a`，并在 `harness/executor_lease.py` 导入段保留双侧导入——main 侧 `import provider_status as pstatus` 与候选侧 `import serve_client`。实测 `647e54a` 与 `aad9398c` 的 executor_lease.py 导入段逐行 identical（diff 验证，KA-monitor 未新增顶层 import），故该要求即「双侧导入保留」。
+## Seg1 — 冲突解决记录（merge-tree 证据原文）
+
+- 预演前三方合并：`git merge-tree --write-tree aad9398c76d533cfe4dbb7fe60bfff38a0cc7933 905566da0609c42b733712d93759ab0aebfa2228` → **rc=1**，唯一冲突文件 `harness/executor_lease.py`，唯一冲突 hunk 为导入行（base 两侧皆无；main 侧 `import provider_status as pstatus` 来自漂移提交 `3e6e288`；候选侧 `import serve_client`）。
+- rebase：29 个候选提交 replay 到 r2（= aad9398c + 骨架 `73159e1`）；冲突落在 `82ce795`，落地为 `2f25077`。解法 = 导入段双侧保留（isort 序，r2 树 L52–55 原文）：
+
+      import config
+      import provider_status as pstatus
+      import serve_client
+      import survival_log
+
+- 引用点核对（r2 树内实际引用）：`serve_client.bridge_health` L1024、`serve_client.bridge_exec` L1039；`pstatus.publish_status` L1285。AST 核查：无未用 import（除 `__future__.annotations`）、无缺失 import；`harness/serve_client.py` 与 `harness/provider_status.py` 均在 r2 树内；`python3 -m py_compile harness/executor_lease.py` OK。
+- 提交集核对：`git log --format=%s 11ea578d..905566d` 与 `73159e1..r2` 排序后 diff 为空（29/29，无丢失/重复/squash）。
+- 合并树预演（r2 相对其基线 aad9398c）：`git merge-tree --write-tree aad9398c76d533cfe4dbb7fe60bfff38a0cc7933 3e5812251d3f98b40828ff6ffe541df07791d57d` → **rc=0**，输出树 `f11dcd4ac0b9e6e50f97489d8fa4d0533097a9bc`，且 `git rev-parse r2^{tree}` = 同一树 —— rebase 结果 ≡ merge-tree 结果，逐字节一致。
 <!--SEG-->
