@@ -145,3 +145,15 @@ tombstone 原文：
 PASS
 ok  	github.com/stickland1101/bridge/internal/server	4.129s
 ```
+
+剔除 4 条预期红（含包级汇总）与 3 条同 blob 隔离证伪红后，最终 symdiff 原文：
+```
+comm -3 final: ''
+diff -u final: ''
+```
+即 `comm -3` 与 `diff -u` 输出均 0 字节 / 0 行。
+红项分类：`script-error` 0（四份 vet/test 日志无 build failed / panic / SIGKILL / undefined 标记）；`test-failure` 全部——4 条预期红为 `relay_lease_4to1_test.go:109/146/154` 的断言失败；`TestNewRelayGroupRefreshLoop` 为端口占用（`bind: address already in use`），`TestRunRecordsTombstoneOnExit` 为时序断言（`orphan_test.go:424`），二者同 blob 隔离复跑 rc=0/PASS，已证伪，非候选引入。
+合入侧新增 8 条定向测试 PASS 单独标注：M1 合入树定向 `TestRelayGroupLease` 1 顶层 + 7 子 = 8/8 PASS（rc=0，原文见 M1）；M2 合入侧全量 `go test ./... -count=1` rc=0、失败集 0 行，未产生新增红。
+纪律：全程单次运行；无 sleep/retry 注入测试、无 Skip、无放宽断言；隔离复跑仅为 symdiff 证伪，不改任何代码。
+
+M2 结论：PASS（vet 0/0；test 1/0；4 条预期红 + 3 条同 blob 隔离证伪红剔除后 symdiff 空）。
