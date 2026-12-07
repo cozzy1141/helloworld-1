@@ -69,3 +69,14 @@
 - 定向抽查（合入树 e98c075）：真 git fresh HOME → mode=0o600、helper_store=true、self_rc=0、verify_ls_remote_rc=0、probe_rc=0；V1 present → dst_mode=0o600、helper_store=true、ls_remote_calls=1、ls_rc=0、probe_rc=0；V1 missing → error_kind=RuntimeError、dst_exists=false、ls_remote_calls=0、probe_rc=3。
 - 对照（前提树 242770e）：V1 present / missing 均 has_snippet=false、bootstrap_calls_staging=false、probe_rc=2，复现缺口；合入树缺失路径 rc3 与前提 rc2 区分明确。
 - 定向测试：候选 9/9 rc=0；既有路径回归子集 125 passed rc=0。M2 PASS。
+## Seg5 M3（合入）+ 残余风险与收尾
+- M3：push 前 ls-remote main 仍为 242770ef88f1472d2200bd9fbc7ff01fa8abdad8（无漂移）；`git merge-base --is-ancestor 242770e e98c075` → FF_OK；`git push origin e98c075...:refs/heads/main` rc=0（242770e..e98c075 快进）。
+- 回读（rc=0）：e98c07501e3ab801e950ba5d6676ec3947c6eb0b refs/heads/main；merge 分支同 SHA；证据分支 fix=f90aa60、verify=a53b5ae9 均保留未删。
+- 回滚点（前提 main 全 SHA）：242770ef88f1472d2200bd9fbc7ff01fa8abdad8。
+- 报告分段提交：seg0..seg5 每段 append 后 push main 并 ls-remote 回读；本报告为 main 上唯一报告新增文件，未改候选报告/证据分支。
+- 残余风险①：候选基座 aad9398 落后前提 main；本次已按 242770e 重做 M1/M2（合并 0 冲突、symdiff=0），复验 V5 对 a7833ec 的结论未假设平移。
+- 残余风险②：generic kernel-blocking staging 默认 opt-in 关闭；若验收要求默认自愈属范围差异。
+- 残余风险③：ls-remote rc!=0 只记录不抛错（沿用题面「只记 rc」），凭据失效不阻断 bootstrap；Gate0 强校验需另设门禁。
+- 残余风险④：双侧全量 rc=1 源于本机缺 mcp_server_colab_exec 与 HOME=/tmp 环境断言，对称差 0；未端到端验证真实 relay sync push 时序，仅用 /work/credstage 暂存副本做 fresh HOME 真 git 自证，未打印任何凭据值。
+- 纪律：未部署、未本地打包、未重启生产控制器/容器、未改网关凭据、未打印密钥/token/nonce 明文；只写合入分支与 main 的合入/报告提交。
+- 完成标记：BOOTSTRAP-CREDSTAGE-MERGE-DONE
