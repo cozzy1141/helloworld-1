@@ -2,7 +2,7 @@ package sched
 
 import "testing"
 
-// 播种值 = 静态 EstMB（pi 200 / claude 300 / qoder 410 / default 300）× lane 系数。
+// 播种值 = 静态 EstMB（pi 200 / claude 300 / qoder 410 / codex 120 / default 300）× lane 系数。
 func TestMemProfileSeedValues(t *testing.T) {
 	p := DefaultPolicy()
 	cases := []struct {
@@ -13,6 +13,7 @@ func TestMemProfileSeedValues(t *testing.T) {
 		{"pi", "build-go", 300}, {"pi", "test-go", 300}, {"pi", "build-node", 300}, {"pi", "pytest", 300},
 		{"claude", "", 300}, {"claude", "audit", 300}, {"claude", "build-go", 450},
 		{"qoder", "", 410}, {"qoder", "pytest", 615}, // 410*1.5
+		{"codex", "", 120}, {"codex", "audit", 120}, {"codex", "build-go", 180}, // 120*1.5
 		{"default", "", 300}, {"other", "test-go", 450},
 		{"pi", "unknown-lane", 200}, // 未知 lane 走 agent 默认画像
 	}

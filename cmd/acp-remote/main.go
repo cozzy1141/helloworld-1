@@ -337,6 +337,8 @@ func acpPolicy() sched.Policy {
 func agentFromAdapter(path string) string {
 	p := strings.ToLower(path)
 	switch {
+	case strings.Contains(p, "codex"):
+		return "codex"
 	case strings.Contains(p, "claude"):
 		return "claude"
 	case strings.Contains(p, "qoder"):

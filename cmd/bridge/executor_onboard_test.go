@@ -16,7 +16,7 @@ func TestExecutorOnboardDryRunPrized(t *testing.T) {
 	})
 	for _, want := range []string{
 		"19021", "18883", "/v1/tunnel/register-prized",
-		"max_concurrent 2", "priority 100", "pi,claude,qoder", "/work,/tmp",
+		"max_concurrent 2", "priority 100", "pi,claude,qoder,codex", "/work,/tmp",
 		"location = /v1/tunnel/register-prized", "[dry-run] 未写入任何文件",
 		// 契约对齐：生命周期日志行 + 状态快照段。
 		"生命周期日志:", `"event":"onboard"`, `"provider":"prized"`, `"kind":"resident"`,

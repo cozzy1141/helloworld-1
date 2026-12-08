@@ -38,7 +38,7 @@ func TestPlanOnboardPrizedDefaults(t *testing.T) {
 	if p.MaxConcurrent != 2 || p.Priority != 100 {
 		t.Fatalf("max_concurrent/priority = %d/%d want 2/100", p.MaxConcurrent, p.Priority)
 	}
-	if got := strings.Join(p.Agents, ","); got != "pi,claude,qoder" {
+	if got := strings.Join(p.Agents, ","); got != "pi,claude,qoder,codex" {
 		t.Fatalf("agents = %s", got)
 	}
 	if got := strings.Join(p.Roots, ","); got != "/work,/tmp" {
@@ -228,6 +228,56 @@ func TestLegacyApplyByteStable(t *testing.T) {
 	if policyHash(again) != h1 {
 		t.Fatal("同内容 legacy 策略 hash 不稳定")
 	}
+}
+
+// TestOnboardCodexInBackends：codex 已注册为 agent 类，onboard 默认清单与
+// 派生的 backends.json 都必须声明它。
+func TestOnboardCodexInBackends(t *testing.T) {
+	dir := t.TempDir()
+	tok := writeTokenForTest(t, dir)
+	plan, err := PlanOnboard(OnboardOptions{Provider: "vps", Name: "vps", TokenFile: tok}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range plan.Policy.Agents {
+		if a == "codex" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("onboard 默认 agents 缺 codex: %v", plan.Policy.Agents)
+	}
+
+	backendsPath := filepath.Join(dir, "backends.json")
+	opts := Options{BackendsPath: backendsPath,
+		SchedPath: filepath.Join(dir, "sched.json"),
+		StatePath: filepath.Join(dir, "state.json")}
+	if _, err := Apply([]Policy{plan.Policy}, opts); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(backendsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Backends []struct {
+			Name   string   `json:"name"`
+			Agents []string `json:"agents"`
+		} `json:"backends"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Backends) != 1 || doc.Backends[0].Name != "vps" {
+		t.Fatalf("backends.json 条目异常: %s", raw)
+	}
+	for _, a := range doc.Backends[0].Agents {
+		if a == "codex" {
+			return
+		}
+	}
+	t.Fatalf("backends.json 的 agents 缺 codex: %v", doc.Backends[0].Agents)
 }
 
 func TestResidentApplyWritesKindAndProvider(t *testing.T) {

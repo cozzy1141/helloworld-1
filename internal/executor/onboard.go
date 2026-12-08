@@ -161,10 +161,12 @@ func PlanOnboard(o OnboardOptions, existing []Policy) (OnboardPlan, error) {
 	}
 	agents := o.Agents
 	if len(agents) == 0 {
+		// codex 已是注册的 agent 类（sched.Class/codex 与 codex 内存预算），
+		// 默认执行端清单必须能声明它，否则 backends.json 的 agents 里没有 codex。
 		if provider == "prized" {
-			agents = []string{"pi", "claude", "qoder"}
+			agents = []string{"pi", "claude", "qoder", "codex"}
 		} else {
-			agents = []string{"pi", "claude"}
+			agents = []string{"pi", "claude", "codex"}
 		}
 	}
 	roots := o.Roots

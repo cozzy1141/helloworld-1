@@ -659,6 +659,32 @@ func TestAgentFromAdapterQoder(t *testing.T) {
 	}
 }
 
+// TestAgentFromAdapterCodex: codex-acp 的 live adapter 路径必须映射到 codex，
+// 否则 est_mb 会取 pi 的 200（或按 claude 的 650MB 口径记账）。
+func TestAgentFromAdapterCodex(t *testing.T) {
+	cases := []struct{ path, want string }{
+		{"/work/codexacp/node_modules/@agentclientprotocol/codex-acp/dist/index.js", "codex"},
+		{"/work/codexacp/node_modules/@agentclientprotocol/codex-acp/dist/INDEX.JS", "codex"},
+		{"/work/CodexACP/codex-acp", "codex"},
+		{"/work/acp-bun/claude-agent-acp", "claude"},
+		{"/work/qoderclicn/node_modules/.bin/qoderclicn", "qoder"},
+		{"/work/pi-acpinator", "pi"},
+		{"/work/unknown", "pi"},
+	}
+	for _, c := range cases {
+		if got := agentFromAdapter(c.path); got != c.want {
+			t.Fatalf("agentFromAdapter(%q) = %q, want %q", c.path, got, c.want)
+		}
+	}
+	p := sched.DefaultPolicy()
+	if got := p.RemoteCost(agentFromAdapter("/work/codexacp/node_modules/@agentclientprotocol/codex-acp/dist/index.js")); got != 120 {
+		t.Fatalf("codex adapter 的 RemoteCost = %d, want 120", got)
+	}
+	if got := p.LocalCost("codex") + p.AdapterCost("codex"); got != 184 {
+		t.Fatalf("codex 内存预算 = %d, want 184", got)
+	}
+}
+
 func TestMultiFlagAndDefaultPaths(t *testing.T) {
 	var m multiFlag
 	if err := m.Set("A=1"); err != nil {
