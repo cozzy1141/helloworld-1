@@ -139,17 +139,17 @@ class NonceStoreTest(unittest.TestCase):
         self.assertEqual(effective_ttl, 5400)
         self.assertGreater(effective_ttl, 3600)  # 历史 queue 窗口下限，见 TTL 折回探针
 
-    def test_claim_ttl_probe_5400_passthrough_25200_issued_25201_rejected(self):
-        """TTL 探针（2026-12-05 队列耐心修复，拒绝口径）：5400 原样生效；25200 原样签发；
-        25201 必须被拒（ValueError），不允许封顶。"""
+    def test_claim_ttl_probe_5400_passthrough_32400_issued_32401_rejected(self):
+        """TTL 探针（2026-12-08 attempt4）：5400 原样生效；32400 原样签发；
+        32401 必须被拒（ValueError），不允许封顶。"""
         now = 1_700_000_000.0
-        self.assertEqual(claim.MAX_TTL_S, 25200, "MAX_TTL 上限 25200（队列 21600+注册 1800+余量 1800）")
+        self.assertEqual(claim.MAX_TTL_S, 32400, "MAX_TTL 上限 32400（队列 28800+注册 1800+余量 1800）")
         nonce = self.store.issue("kaggle", ttl=5400, now=now)
         self.assertEqual(self._issued_ttl(nonce, now), 5400)
-        nonce = self.store.issue("kaggle", ttl=25200, now=now)
-        self.assertEqual(self._issued_ttl(nonce, now), 25200)
+        nonce = self.store.issue("kaggle", ttl=32400, now=now)
+        self.assertEqual(self._issued_ttl(nonce, now), 32400)
         with self.assertRaises(ValueError):
-            self.store.issue("kaggle", ttl=25201, now=now)
+            self.store.issue("kaggle", ttl=32401, now=now)
         with self.assertRaises(ValueError):
             self.store.issue("kaggle", ttl=99999, now=now)
         # 被拒不落盘：pending 数不变

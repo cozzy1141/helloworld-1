@@ -285,17 +285,17 @@ def test_parse_kernel_status():
     assert kl.parse_kernel_status("") == "unknown"
 
 
-def test_timeout_defaults_queue_patience_20261205():
-    """2026-12-05 队列耐心修复：queue 21600（6h 排队耐心）、register 1800（按首次 RUNNING 计）、
-    claim 25200（= 队列 21600 + 注册 1800 + 余量 1800）。"""
+def test_timeout_defaults_queue_patience_20261208():
+    """2026-12-08 attempt4：queue 28800（8h 排队耐心）、register 1800（按首次 RUNNING 计）、
+    claim 32400（= 队列 28800 + 注册 1800 + 余量 1800）。"""
     cfg = kl.KaggleLeaseConfig()
-    assert kl.DEFAULT_QUEUE_TIMEOUT_S == 21600
+    assert kl.DEFAULT_QUEUE_TIMEOUT_S == 28800
     assert kl.DEFAULT_REGISTER_TIMEOUT_S == 1800
-    assert kl.DEFAULT_CLAIM_TTL_S == 25200
-    assert cfg.queue_timeout_s == 21600
+    assert kl.DEFAULT_CLAIM_TTL_S == 32400
+    assert cfg.queue_timeout_s == 28800
     assert cfg.register_timeout_s == 1800
-    assert cfg.claim_ttl_s == 25200
-    assert cfg.claim_ttl_s >= cfg.queue_timeout_s + cfg.register_timeout_s
+    assert cfg.claim_ttl_s == 32400
+    assert cfg.claim_ttl_s == cfg.queue_timeout_s + cfg.register_timeout_s + 1800
     assert kl.DEFAULT_MAX_CONCURRENT == 5, "batch CPU 并发上限 5（含 QUEUED），票数占满"
 
 
@@ -309,7 +309,7 @@ def test_queued_5h_then_running_activates_without_register_timeout(tmp_path):
     five_h = 5 * 3600
     ctrl.reconcile(now=T0 + five_h - 60)  # 排队 5h-1min，仍 STARTING
     rec = ctrl.store.get(rec["id"])
-    assert rec["status"] == kl.LEASE_STARTING, "queue_timeout_s=21600 内不退休"
+    assert rec["status"] == kl.LEASE_STARTING, "queue_timeout_s=28800 内不退休"
     api.statuses[rec["ref"]] = "running"
     ctrl.reconcile(now=T0 + five_h)  # 首次观测到 RUNNING
     live = ctrl.store.get(rec["id"])
@@ -357,19 +357,19 @@ def test_register_timeout_falls_back_to_pushed_at_without_started_at(tmp_path):
     assert dead["lost_reason"] == "register_timeout"
 
 
-def test_queue_timeout_at_21600_retires_queued_kernel(tmp_path):
-    """2026-12-05：QUEUED 满 21600s（6h）判 queue_timeout 退休。"""
+def test_queue_timeout_at_28800_retires_queued_kernel(tmp_path):
+    """2026-12-08 attempt4：QUEUED 满 28800s（8h）才判 queue_timeout 退休。"""
     ctrl, api, _ = make_ctrl(tmp_path)
     ctrl.reconcile(now=T0)
     rec = ctrl.store.all()[0]
-    ctrl.reconcile(now=T0 + 21600 - 1)
+    ctrl.reconcile(now=T0 + 28800 - 1)
     assert ctrl.store.get(rec["id"])["status"] == kl.LEASE_STARTING
-    ctrl.reconcile(now=T0 + 21600)
+    ctrl.reconcile(now=T0 + 28800)
     dead = ctrl.store.get(rec["id"])
     assert dead["status"] == kl.LEASE_LOST
     assert dead["lost_reason"] == "queue_timeout"
     assert dead["queue_timeout"] is True
-    assert dead["queue_latency_s"] == 21600
+    assert dead["queue_latency_s"] == 28800
 
 
 def test_push_env_maps_token_file_to_compatible_keys_without_logging_value(tmp_path, monkeypatch, capsys):

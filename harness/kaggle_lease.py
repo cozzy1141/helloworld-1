@@ -72,9 +72,9 @@ DRAIN_AT_S = 11 * 3600
 DEFAULT_DRAIN_GRACE_S = 300
 #: 首次观测到 RUNNING 后多久还没 REGISTER 上判超时（2026-12-05 队列耐心修复：1800=30min）。
 DEFAULT_REGISTER_TIMEOUT_S = 1800
-#: QUEUED 超过该时长判排队超时（2026-12-05 队列耐心修复：21600=6h，平台 batch CPU 准入是随机彩票，
-#: 重推会清零排队位置，故给足长排队耐心）。
-DEFAULT_QUEUE_TIMEOUT_S = 21600
+#: QUEUED 超过该时长判排队超时（2026-12-08 attempt4：28800=8h；平台 batch CPU 准入是随机彩票，
+#: 重推会清零排队位置，故覆盖已观测的 21528s 碰撞并保留 1h 余量）。
+DEFAULT_QUEUE_TIMEOUT_S = 28800
 #: 接班退避：首次立即试，失败后 base 起翻倍，封顶 max。
 DEFAULT_SUCCESSOR_BACKOFF_S = 30
 DEFAULT_SUCCESSOR_BACKOFF_MAX_S = 600
@@ -99,8 +99,8 @@ DEFAULT_ACCOUNTS_FILE = HARNESS_DIR / "kaggle-accounts.json"
 DEFAULT_BOOTSTRAP = HARNESS_DIR.parent / "kaggle" / "bootstrap.py"
 DEFAULT_CLAIM_URL = "https://colab.uglycat.cc/v1/executor/claim"
 DEFAULT_CLAIM_BACKEND = "kaggle"
-#: claim nonce TTL：队列 21600 + 注册 1800 + 余量 1800 = 25200（2026-12-05 队列耐心修复）。
-DEFAULT_CLAIM_TTL_S = 25200
+#: claim nonce TTL：队列 28800 + 注册 1800 + 余量 1800 = 32400（2026-12-08 attempt4）。
+DEFAULT_CLAIM_TTL_S = 32400
 #: 账号默认并发票数：Kaggle batch CPU 并发上限 5（含 QUEUED），占满最大化准入机会。
 DEFAULT_MAX_CONCURRENT = 5
 NONCE_DATASET_PREFIX = "bridge-nonce-"
