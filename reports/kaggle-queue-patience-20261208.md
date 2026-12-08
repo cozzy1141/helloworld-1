@@ -41,3 +41,15 @@ queue_timeout 的最坏代价是 1 次新的 starts 预算；不会因为每个 
 让控制器超过 20/天。相对 21600s，单个排队槽在退休前多等待 7200s，
 最多减少同一逻辑任务在一天内由过早退休造成的重推机会；代价是失败确认
 延后 2h。若 20 个槽都到期，依然是 20/20，而不是 20 × (28800/21600)。
+
+## 双边对账（pool 监督 bridge exec 确定性通道，2026-12-09 00:55-01:17 CST）
+
+执行面：Colab 租约 05739eaf69cf（bridge exec，mem_admit admitted=true）。
+基线 main 234c1be5649537cd79d5cc19eddc8e95e152eb02；候选分支 06bf0932b84c024f585f6b63dd08a70ded44181f（基于 main，合并 FF，MERGE_RC=0）。
+
+- 基线全量：25 failed, 1468 passed, 8 skipped, 66 subtests passed in 421.13s（BASE_RC=1，25F 为已知环境 script-error 集）。
+- 合并树定向：tests/test_claim.py + tests/test_kaggle_lease.py 112 passed in 20.04s。
+- 合并树全量（junitxml 对账）：BASE_FAILS 25 MERGED_FAILS 25，SYMDIFF []（失败集逐项一致，真实 test-failure=0）。
+- 结论：双边对账 PASS，候选可进入 step6 独立复验；step6 PASS 后串行合 main → GHCR 车 → tonight-watch 控制器重启时机（新队列耐心 8h 仅对新推 kernel 生效，在飞接班不受影响）。
+
+注：attempt5-7 lane（4200/4203/4204）均死于会话执行面竞态（同租约 remote 落点下 /work 可见性不确定，kind=execute 证据见 pool 状态 toolroute_correction_20261209），lane-fault=0；本双边由监督经 bridge exec 确定性通道补完，step6 仍须独立 lane 复验。
