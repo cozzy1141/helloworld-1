@@ -39,3 +39,9 @@ Go 双侧对账见合并报告（relay 为 Python 脚本，Go 面预期零差异
 合并→GHCR 车（bridge-control 镜像含新 relay）→重建 mcp-relay 容器→
 诊断 lane 复跑（bash 须落租约 host、tools/list 无 workspace_*）→
 QP attempt6 续双侧对账。
+
+## 5. 合并对账（2026-12-09）
+
+租约双侧（同一环境、Go 工具链 /work/go）：main vet rc0 / go test rc0；
+branch vet rc0 / go test rc0；失败集对称差 0（两侧均空）。
+Python：branch 过滤单测 10/10 PASS，executor_target 双侧 rc0。
