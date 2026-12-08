@@ -43,3 +43,21 @@ SYMDIFF_CONTENT=<EMPTY>
 ```
 - 真实 test-failure=0；无 flake 迹象，未触发同 blob 隔离复跑条件。
 - 环境类失败双侧一致才排除：抽样 2 项经两侧同参数复跑，归一化工作树路径后差异 0；证据为 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'` 与 `PosixPath('/tmp/.config/colab-lab') != PosixPath('/root/.config/colab-lab')`。
+## M2 针对性 4 项（通过）
+- 合入树 detached worktree 上执行 4 项新增测试；TARGETED_RC=0。
+- 原文：
+```
+....                                                                     [100%]
+4 passed in 0.15s
+```
+
+## M3 合入（通过）
+- merge 骨架分支 `merge/modelscope-studioapi-20261208` 先行推送 rc=0；head=b11d22e0dc39e529780ea0d4085aa348193c3688。
+- 推送前远端 main 二次校验=b11d22e0dc39e529780ea0d4085aa348193c3688，未移动。
+- `git merge --no-ff 55b0305f8adb11b2f9e62268cae702309c842a70` rc=0（ort 策略）；工作树干净。
+- merge commit=7c22b3a84379177f0bd5e655ac41c24b441cea61
+- parents: `7c22b3a84379177f0bd5e655ac41c24b441cea61 b11d22e0dc39e529780ea0d4085aa348193c3688 55b0305f8adb11b2f9e62268cae702309c842a70`
+- merge tree=9d6196391a83c453f5a9fabc7183190dc4e2c7af（与 M1/M2 合入树一致）。
+- `git push <指定远端> refs/heads/main:refs/heads/main` rc=0。
+- `git ls-remote` 回读 main=7c22b3a84379177f0bd5e655ac41c24b441cea61，与本地 `refs/heads/main` 一致。
+- merge 分支同步至该 merge commit 并推送 rc=0；远端 head=7c22b3a84379177f0bd5e655ac41c24b441cea61。
