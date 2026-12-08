@@ -275,3 +275,18 @@ def probe_degraded_at() -> int:
 
 def probe_timeout_s() -> int:
     return env_int("COLAB_LEASE_PROBE_TIMEOUT_S", 30, min=1)
+
+
+def execute_heartbeat_enabled() -> bool:
+    """monitor 的 execute_code 心跳开关（默认开）。"""
+    return bool(env_bool("COLAB_LEASE_EXECUTE_HEARTBEAT", True))
+
+
+def execute_heartbeat_interval_s() -> float:
+    """execute_code 心跳间隔（秒）：默认 600s，覆盖上游 ~20min idle 回收窗。"""
+    return env_float("COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S", 600.0, min=30.0)
+
+
+def execute_heartbeat_timeout_s() -> int:
+    """心跳 cell 的 execute_code 超时（秒）：kernel 忙时排队超过即放弃本轮。"""
+    return env_int("COLAB_LEASE_EXECUTE_HEARTBEAT_TIMEOUT_S", 60, min=5)

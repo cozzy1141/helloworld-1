@@ -25,6 +25,9 @@
 | `COLAB_LEASE_PROBE_FAIL_LIMIT` | int | `4` | 探活连续失败多少次后完整恢复/判 lost（至少 1） |
 | `COLAB_LEASE_PROBE_DEGRADED_AT` | int | `2` | 探活失败多少次标记 degraded（至少 1，不大于 FAIL_LIMIT） |
 | `COLAB_LEASE_PROBE_TIMEOUT_S` | int | `30` | 单次探活超时（秒，至少 1） |
+| `COLAB_LEASE_EXECUTE_HEARTBEAT` | bool | `1` | monitor 的 execute_code 心跳开关（关闭即回到纯探活） |
+| `COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S` | float | `600.0` | 心跳间隔（秒，至少 30） |
+| `COLAB_LEASE_EXECUTE_HEARTBEAT_TIMEOUT_S` | int | `60` | 单次心跳 execute_code 超时（秒，至少 5） |
 
 不在这里的变量：`OAUTHLIB_INSECURE_TRANSPORT`（login 的 setdefault，
 不是用户配置）、`LANG`/`LC_ALL`（cpu_runner 透传给子进程）、
@@ -46,6 +49,15 @@
 读入，非法值/`DEGRADED_AT > FAIL_LIMIT` 直接抛错）与
 `LeaseConfig.probe_interval_s/probe_fail_limit/probe_degraded_at`；
 测试：`tests/test_executor_lease.py::ProbeEnvTest`（改 env 后 reload 验证）。
+
+## execute_code 心跳（实验 2）
+
+`active` 租约的 monitor 每 `COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S`
+（默认 600s）给 kernel 发一个 trivial `print('lease-heartbeat')` cell，
+避免 bootstrap cell 跑完后 kernel 空闲到被上游按 idle 回收。心跳在独立
+worker 线程执行且单飞；失败只记日志和 `heartbeat_failures`，不碰探活计数、
+不触发恢复，也不改 `bootstrap_blocking`（实验 1）。关掉开关即完全回退。
+状态字段：`last_heartbeat_at` / `heartbeats` / `heartbeat_failures`。
 
 ## 租约健康摘要
 
