@@ -1585,6 +1585,259 @@ class LeaseManagerTest(unittest.TestCase):
             el.build_bootstrap(el.LeaseConfig(name="bad name"), RELAY_TOKEN)
 
 
+class ExecuteHeartbeatTest(unittest.TestCase):
+    """execute_code 心跳：按间隔触发、trivial、绝不干扰 lane/探活/monitor。
+
+    背景：bootstrap_blocking=False 下 kernel 从第 ~3 分钟起就 idle，而上游
+    Colab 按 region 回收 idle runtime（probe_failed_4x 实证 900-1200s 零
+    死亡、1200-1500s 占 66%）。心跳给 kernel 周期性 trivial cell，把 idle
+    窗口压到间隔（默认 600s）以内。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.store = sch.StateStore(self.base / "state.json")
+        self.rt = FakeRuntime()
+        self.cfg = el.LeaseConfig(
+            bridge_url="https://colab.example/dl/bridge/deadbeef",
+            bridge_sha256="deadbeef",
+            ttl_s=3600,
+            monitor_interval_s=0.02,
+            sync_workspace=False,
+            execute_heartbeat_interval_s=600.0,
+            execute_heartbeat_timeout_s=30,
+        )
+        self.mgr = el.LeaseManager(
+            self.store,
+            token_for=lambda slug: TOKEN,
+            relay_token=RELAY_TOKEN,
+            config=self.cfg,
+            allocate=self.rt.allocate,
+            start_keepalive=self.rt.start_keepalive,
+            create_session=self.rt.create_session,
+            execute_code=self.rt.execute_code,
+            unassign=self.rt.unassign,
+            allocate_existing=self.rt.allocate_existing,
+        )
+        self.lease_id = "aabbccddeeff"
+
+    def tearDown(self):
+        self.mgr.shutdown()
+        self._tmp.cleanup()
+
+    def _seed_active(self, *, started_age_s: float = 60.0):
+        now = time.time()
+        rec = {
+            "id": self.lease_id,
+            "account": "primary",
+            "status": el.LEASE_ACTIVE,
+            "accelerator": "CPU",
+            "name": "colab",
+            "role": "active",
+            "created": now - started_age_s - 60,
+            "started": now - started_age_s,
+            "updated": now - started_age_s,
+            "expires_at": now + 3600,
+            "endpoint": "m-s-test",
+            "last_probe_at": None,
+        }
+        self.store.add_lease(rec)
+        self.mgr._live[self.lease_id] = {
+            "token": TOKEN,
+            "endpoint": "m-s-test",
+            "proxy_url": "https://proxy.invalid",
+            "proxy_token": PROXY_TOKEN,
+            "kernel_id": "kernel-1",
+            "keepalive": None,
+        }
+        return rec
+
+    def _heartbeat_execs(self) -> list[dict]:
+        return [e for e in self.rt.execs if "lease-heartbeat" in e["code"]]
+
+    def _wait_for(self, pred, timeout: float = 5.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return pred()
+
+    def test_heartbeat_fires_after_interval_and_is_trivial(self):
+        self._seed_active(started_age_s=700.0)  # 默认间隔 600s，已到期
+        rec = self.mgr.get(self.lease_id)
+        self.assertTrue(self.mgr._maybe_execute_heartbeat(rec, time.time()))
+        self.assertTrue(
+            self._wait_for(lambda: len(self._heartbeat_execs()) >= 1),
+            "到间隔后应发出一次心跳 cell",
+        )
+        hb = self._heartbeat_execs()[0]
+        # trivial：就是一个 print marker，无状态无 IO，不携带 bootstrap/probe/同步逻辑。
+        self.assertEqual(hb["code"], el.HEARTBEAT_CODE)
+        self.assertLess(len(hb["code"]), 100)
+        self.assertNotIn("__BRIDGE_", hb["code"])
+        self.assertNotIn("__WORKSPACE_SYNC__", hb["code"])
+        self.assertEqual(hb["timeout"], 30)
+        # 成功后记录心跳时间与计数，租约仍是 ACTIVE。
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertEqual(out.get("heartbeats"), 1)
+        self.assertEqual(out.get("heartbeat_failures"), 0)
+        self.assertGreater(float(out.get("last_heartbeat_at") or 0), 0)
+
+    def test_heartbeat_respects_interval(self):
+        self._seed_active(started_age_s=599.0)  # 距默认间隔还差 1s
+        rec = self.mgr.get(self.lease_id)
+        self.assertFalse(self.mgr._maybe_execute_heartbeat(rec, time.time()))
+        time.sleep(0.2)
+        self.assertEqual(self._heartbeat_execs(), [])
+        self.assertEqual(self.mgr._heartbeating, set())
+        self.assertIsNone(self.mgr.get(self.lease_id).get("heartbeats"))
+
+    def test_heartbeat_disabled_is_noop(self):
+        self.cfg.execute_heartbeat = False
+        self._seed_active(started_age_s=10000.0)
+        rec = self.mgr.get(self.lease_id)
+        self.assertFalse(self.mgr._maybe_execute_heartbeat(rec, time.time()))
+        time.sleep(0.2)
+        self.assertEqual(self._heartbeat_execs(), [])
+        self.assertEqual(self.mgr._heartbeating, set())
+
+    def test_heartbeat_skips_without_live_kernel(self):
+        self._seed_active(started_age_s=700.0)
+        # live 缺失 / kernel 缺失都不发：没有可保活的对象，探活路径自理。
+        del self.mgr._live[self.lease_id]
+        rec = self.mgr.get(self.lease_id)
+        self.assertFalse(self.mgr._maybe_execute_heartbeat(rec, time.time()))
+        self.mgr._live[self.lease_id] = {"proxy_url": "https://proxy.invalid", "kernel_id": None}
+        self.assertFalse(self.mgr._maybe_execute_heartbeat(rec, time.time()))
+        time.sleep(0.2)
+        self.assertEqual(self._heartbeat_execs(), [])
+
+    def test_heartbeat_failure_does_not_touch_probe_state(self):
+        self.rt.exec_rc = 1
+        self._seed_active(started_age_s=700.0)
+        rec = self.mgr.get(self.lease_id)
+        with self.assertLogs(el.logger, level="WARNING") as logs:
+            self.assertTrue(self.mgr._maybe_execute_heartbeat(rec, time.time()))
+        self.assertTrue(self._wait_for(lambda: self.mgr._heartbeating == set()))
+        out = self.mgr.get(self.lease_id)
+        # 心跳失败只记日志/计数：不碰探活计数、不标 degraded、不写 error。
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertEqual(out.get("heartbeats"), 1)
+        self.assertEqual(out.get("heartbeat_failures"), 1)
+        self.assertIsNone(out.get("probe_failures"))
+        self.assertIsNone(out.get("error"))
+        self.assertFalse(out.get("degraded"))
+        # 失败也推进 last_heartbeat_at：防止 monitor 每 30s 重试堆满队列。
+        self.assertGreater(float(out.get("last_heartbeat_at") or 0), 0)
+        self.assertTrue(any("lease_heartbeat_failed" in line for line in logs.output))
+
+    def test_heartbeat_single_flight(self):
+        release = threading.Event()
+        calls: list[str] = []
+
+        def slow_exec(proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint):
+            calls.append(code)
+            release.wait(5)
+            return "hb", "", 0
+
+        self.mgr.execute_code = slow_exec
+        self._seed_active(started_age_s=700.0)
+        rec = self.mgr.get(self.lease_id)
+        self.assertTrue(self.mgr._maybe_execute_heartbeat(rec, time.time()))
+        self.assertTrue(
+            self._wait_for(lambda: self.mgr._heartbeating == {self.lease_id}),
+            "在途心跳应登记单飞",
+        )
+        # 在途期间再调多次：不排第二个心跳。
+        self.assertFalse(self.mgr._maybe_execute_heartbeat(rec, time.time() + 30))
+        self.assertFalse(self.mgr._maybe_execute_heartbeat(rec, time.time() + 60))
+        release.set()
+        self.assertTrue(self._wait_for(lambda: self.mgr._heartbeating == set()))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.mgr.get(self.lease_id).get("heartbeats"), 1)
+
+    def test_heartbeat_does_not_block_normal_execution(self):
+        """慢心跳跑在独立 worker：正常 lane cell 仍同步返回，探活状态不变。"""
+        entered = threading.Event()
+        release = threading.Event()
+        real_exec = self.mgr.execute_code
+        def gated_exec(proxy_url, proxy_token, kernel_id, code, *, timeout, access_token, endpoint):
+            if code == el.HEARTBEAT_CODE:
+                entered.set()
+                release.wait(5)
+            return real_exec(
+                proxy_url, proxy_token, kernel_id, code,
+                timeout=timeout, access_token=access_token, endpoint=endpoint,
+            )
+
+        self.mgr.execute_code = gated_exec
+        self._seed_active(started_age_s=700.0)
+        rec = self.mgr.get(self.lease_id)
+        self.assertTrue(self.mgr._maybe_execute_heartbeat(rec, time.time()))
+        try:
+            self.assertTrue(entered.wait(5), "心跳 worker 应已进入 execute_code")
+            # 心跳在途时发一个正常 cell：不能被引擎锁串行化，也不能被认成心跳。
+            start = time.monotonic()
+            _out, _err, rc = self.mgr.execute_code(
+                "https://proxy.invalid", PROXY_TOKEN, "kernel-1", "print('lane')",
+                timeout=5, access_token=TOKEN, endpoint="m-s-test",
+            )
+            self.assertEqual(rc, 0)
+            self.assertLess(time.monotonic() - start, 1.0)
+            self.assertTrue(any(e["code"] == "print('lane')" for e in self.rt.execs))
+            self.assertEqual(self._heartbeat_execs(), [])
+        finally:
+            release.set()
+        self.assertTrue(self._wait_for(lambda: self.mgr._heartbeating == set()))
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertIsNone(out.get("probe_failures"))
+        self.assertIsNone(out.get("error"))
+        self.assertEqual(out.get("heartbeats"), 1)
+
+    def test_monitor_loop_runs_heartbeat(self):
+        # 全链路：monitor 线程按 cfg 间隔给 active 租约发心跳。
+        self.cfg.execute_heartbeat_interval_s = 0.05
+        self.cfg.monitor_interval_s = 0.02
+        self._seed_active(started_age_s=10.0)
+        t = threading.Thread(target=self.mgr._monitor_loop, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(
+                self._wait_for(lambda: len(self._heartbeat_execs()) >= 2),
+                "monitor 循环应周期性发出心跳 cell",
+            )
+        finally:
+            self.mgr.shutdown()
+            t.join(timeout=5)
+        self.assertFalse(t.is_alive())
+        out = self.mgr.get(self.lease_id)
+        self.assertEqual(out["status"], el.LEASE_ACTIVE)
+        self.assertGreaterEqual(int(out.get("heartbeats") or 0), 2)
+
+    def test_heartbeat_env_overrides(self):
+        import config as cfg_mod
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "COLAB_LEASE_EXECUTE_HEARTBEAT": "0",
+                "COLAB_LEASE_EXECUTE_HEARTBEAT_INTERVAL_S": "900",
+                "COLAB_LEASE_EXECUTE_HEARTBEAT_TIMEOUT_S": "45",
+            },
+        ):
+            self.assertFalse(cfg_mod.execute_heartbeat_enabled())
+            self.assertEqual(cfg_mod.execute_heartbeat_interval_s(), 900.0)
+            self.assertEqual(cfg_mod.execute_heartbeat_timeout_s(), 45)
+        # 缺省：开、600s、60s。
+        self.assertTrue(cfg_mod.execute_heartbeat_enabled())
+        self.assertEqual(cfg_mod.execute_heartbeat_interval_s(), 600.0)
+        self.assertEqual(cfg_mod.execute_heartbeat_timeout_s(), 60)
+
+
 class BridgeMaintPolicyTest(unittest.TestCase):
     """blocking 开时维护面不得经同 kernel cell 队列（AB 饿死修复）。
 

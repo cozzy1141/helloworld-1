@@ -118,6 +118,17 @@ if PROBE_DEGRADED_AT > PROBE_FAIL_LIMIT:
         "COLAB_LEASE_PROBE_DEGRADED_AT 不能大于 COLAB_LEASE_PROBE_FAIL_LIMIT："
         f"{PROBE_DEGRADED_AT} > {PROBE_FAIL_LIMIT}"
     )
+#: execute_code 心跳（实验：kernel 活动 vs 上游 idle 回收）：active 租约的
+#: kernel 默认每 600s 收一个 trivial cell（print），消除 bootstrap cell 结束
+#: 后 20 分钟级的纯 idle 窗口——probe_failed_4x 实证 900-1200s 零死亡、
+#: 1200-1500s 占 66%，上游按 region 回收 idle runtime。开关/间隔/超时用
+#: COLAB_LEASE_EXECUTE_HEARTBEAT* 环境变量覆盖（见 config.py）。
+EXECUTE_HEARTBEAT_ENABLED = bool(config.execute_heartbeat_enabled())
+EXECUTE_HEARTBEAT_INTERVAL_S = config.execute_heartbeat_interval_s()
+EXECUTE_HEARTBEAT_TIMEOUT_S = config.execute_heartbeat_timeout_s()
+#: 心跳 cell 本体：一次 print，无状态、无 IO、毫秒级；带固定 marker 便于在
+#: 远端执行历史与本仓测试里识别心跳 cell。
+HEARTBEAT_CODE = "print('lease-heartbeat')"
 #: 到期前主动轮换：剩余时间低于 ROTATE_BEFORE_S 时标记 rotation=scheduled；
 #: 低于 ROTATE_GRACE_S 时停旧建新（单 runtime 槽位，无法双租约并行）。
 ROTATE_BEFORE_S = 1800
@@ -344,6 +355,16 @@ class LeaseConfig:
     restart_serve_timeout_s: int = 300
     #: bridge 策略下 serve /v1/health 单次探测超时（秒，短：探活在 monitor 线程）。
     serve_health_timeout_s: int = 10
+    #: execute_code 心跳：monitor 周期给活 kernel 发 trivial cell，防上游按
+    #: idle 回收 runtime（见 EXECUTE_HEARTBEAT_* 常量注释）。关掉即回到纯
+    #: 探活行为；心跳在 worker 线程执行，绝不占用 monitor，也不影响探活
+    #: 计数/恢复/错误状态。与 bootstrap_blocking（实验 1）正交。
+    execute_heartbeat: bool = EXECUTE_HEARTBEAT_ENABLED
+    execute_heartbeat_interval_s: float = EXECUTE_HEARTBEAT_INTERVAL_S
+    #: kernel 忙（lane 长 cell / wait cell 在队列里）时心跳等到本超时即放弃
+    #: 本轮；cell 本身仍在远端队列里最终执行（execute_code 无 cancel API），
+    #: kernel 活动的目的照样达成，harness 侧只记日志不触发任何恢复。
+    execute_heartbeat_timeout_s: int = EXECUTE_HEARTBEAT_TIMEOUT_S
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
@@ -973,6 +994,9 @@ class LeaseManager:
         #: workspace sync 正在跑的租约：monitor 每 30s 扫一遍，防止年龄到达
         #: sync_min_age_s 后重复 spawn 上传线程。
         self._syncing: set[str] = set()
+        #: execute_code 心跳在途的租约（单飞）：同一 kernel 的心跳未返回前
+        #: 不再排第二个 cell，避免心跳自身堆积。
+        self._heartbeating: set[str] = set()
         #: RotationController 接管后为 True：_monitor_loop 不再跑旧的
         #: maybe_rotate（单租约“停旧建新”），避免两套轮换互相打架。
         #: 回退：把控制器停掉（enabled=false）并把本标志置回 False，
@@ -2109,6 +2133,131 @@ class LeaseManager:
         if ok:
             self._start_workspace_sync(lease_id)
 
+    def _maybe_execute_heartbeat(self, rec: dict[str, Any], now: float) -> bool:
+        """monitor 每轮调：到间隔就给活 kernel 发一个 trivial execute_code 心跳。
+
+        返回是否真的排了一个心跳 worker（供监控/测试观测，monitor 忽略返回值）。
+        目标：消除 kernel 20 分钟级的纯 idle 窗口（上游 Colab 按 region 回收
+        idle runtime，probe_failed_4x 实证 900-1200s 零死亡、1200-1500s 占
+        66%；bootstrap_blocking=False 下 kernel 从第 3 分钟起就 idle）。约束：
+        - trivial：HEARTBEAT_CODE 一个 print，无状态无 IO；
+        - 不干扰 lane：worker 线程执行（绝不占 monitor，3701 教训）、超时短、
+          失败只记日志，不碰探活计数/恢复/error 字段；
+        - 单飞：同一租约在途心跳未返回前不重复发。
+        """
+        if not bool(getattr(self.cfg, "execute_heartbeat", EXECUTE_HEARTBEAT_ENABLED)):
+            return False
+        interval = float(
+            getattr(
+                self.cfg,
+                "execute_heartbeat_interval_s",
+                EXECUTE_HEARTBEAT_INTERVAL_S,
+            )
+            or EXECUTE_HEARTBEAT_INTERVAL_S
+        )
+        # 首跳基准用 started（bootstrap 完成时刻），回退 created；都缺失时
+        # 挂到 now（保守：宁可晚跳也不给状态不明的租约发 cell）。
+        last = float(
+            rec.get("last_heartbeat_at") or rec.get("started") or rec.get("created") or now
+        )
+        if now - last < interval:
+            return False
+        lease_id = str(rec.get("id") or "")
+        if not lease_id or lease_id in self._heartbeating:
+            return False
+        with self._lock:
+            if lease_id in self._heartbeating:
+                return False
+            live = dict(self._live.get(lease_id) or {})
+        # 没有 kernel 就没有可保活的对象：probe/恢复路径自理，这里不掺和。
+        if not live or not live.get("kernel_id"):
+            return False
+        if lease_id in self._restarting_serve:
+            return False  # 原地重启在途，别往同 kernel 再排 cell
+        with self._lock:
+            if lease_id in self._heartbeating:
+                return False
+            self._heartbeating.add(lease_id)
+        self._spawn(self._execute_heartbeat_worker, lease_id, live)
+        return True
+
+    def _execute_heartbeat_worker(self, lease_id: str, live: dict[str, Any]) -> None:
+        """心跳 worker（独立线程）：发一个 trivial cell，成败都只记日志/计数。
+
+        失败也推进 last_heartbeat_at：kernel 忙时 cell 会排队、execute_code
+        超时被丢弃（无 cancel API，远端最终仍会执行——kernel 活动目的照样
+        达成）；不推进会被 monitor 每 30s 重试堆满队列。计数走 find_lease
+        读-改-写，单飞保证同租约无并发心跳。
+        """
+        ok = False
+        try:
+            proxy_url = live.get("proxy_url") or ""
+            proxy_token = live.get("proxy_token") or ""
+            kernel_id = live.get("kernel_id") or ""
+            token = live.get("token") or ""
+            endpoint = live.get("endpoint") or ""
+            if not (proxy_url and kernel_id):
+                return  # live 信息不完整，等下一轮
+            timeout = int(
+                getattr(
+                    self.cfg,
+                    "execute_heartbeat_timeout_s",
+                    EXECUTE_HEARTBEAT_TIMEOUT_S,
+                )
+                or EXECUTE_HEARTBEAT_TIMEOUT_S
+            )
+            try:
+                _out, _err, rc = self.execute_code(
+                    proxy_url,
+                    proxy_token,
+                    kernel_id,
+                    HEARTBEAT_CODE,
+                    timeout=timeout,
+                    access_token=token,
+                    endpoint=endpoint,
+                )
+                ok = int(rc) == 0
+                if not ok:
+                    logger.warning(
+                        "lease_heartbeat_failed lease_id=%s rc=%s stderr=%s",
+                        lease_id,
+                        rc,
+                        _redact((_err or "")[-200:]),
+                    )
+            except Exception as exc:  # noqa: BLE001 — 心跳失败绝不触发恢复
+                logger.warning(
+                    "lease_heartbeat_failed lease_id=%s error=%s",
+                    lease_id,
+                    _redact(f"{type(exc).__name__}: {exc}"),
+                )
+            cur = self.store.find_lease(lease_id) or {}
+            attempts = int(cur.get("heartbeats") or 0) + 1
+            failures = int(cur.get("heartbeat_failures") or 0) + (0 if ok else 1)
+            self._update_if(
+                lease_id,
+                LEASE_ACTIVE,
+                last_heartbeat_at=self.now(),
+                heartbeats=attempts,
+                heartbeat_failures=failures,
+            )
+            if ok:
+                logger.info(
+                    "lease_heartbeat_ok lease_id=%s attempts=%d interval_s=%s",
+                    lease_id,
+                    attempts,
+                    int(getattr(self.cfg, "execute_heartbeat_interval_s", 0) or 0),
+                )
+        except Exception as exc:  # noqa: BLE001 — 单次心跳失败不影响监控
+            logger.warning(
+                "lease_heartbeat_error lease_id=%s error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
+        finally:
+            with self._lock:
+                self._heartbeating.discard(lease_id)
+            self._forget(threading.current_thread())
+
     def _sync_workspace_worker(self, lease_id: str) -> None:
         try:
             self.sync_workspace(lease_id)
@@ -2764,6 +2913,10 @@ class LeaseManager:
                 try:
                     self._maybe_deferred_workspace_sync(rec, now)
                 except Exception:  # noqa: BLE001 — 同步失败不能拖垮监控
+                    pass
+                try:
+                    self._maybe_execute_heartbeat(rec, now)
+                except Exception:  # noqa: BLE001 — 心跳失败不能拖垮监控
                     pass
 
     def maybe_rotate(self, rec: dict[str, Any], now: float) -> bool:
