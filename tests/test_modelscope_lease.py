@@ -418,6 +418,46 @@ class HttpStudioApiTest(ControllerTestBase):
         self.assertFalse(ml._is_duplicate_entity(ml.StudioApiError("InvalidAuthentication", "")))
         self.assertFalse(ml._is_duplicate_entity(ml.StudioApiError("http_500", "HTTP 500")))
 
+    def test_create_duplicate_entity_is_idempotent(self):
+        seen: list[tuple[str, str]] = []
+
+        def transport(method, url, headers, body):
+            seen.append((method, url))
+            return 409, json.dumps(
+                {"code": "DuplicateEntity", "message": "duplicate entity"}
+            )
+
+        api = ml.HttpStudioApi(self.table.site("cn"), TOKEN_SENTINEL, transport=transport)
+        space = ml.SpaceRef("stickland", "bridge-ms-stickland")
+        self.assertFalse(api.create(space, self.cfg))
+        self.assertEqual([m for m, _ in seen], ["POST"])
+        self.assertTrue(seen[0][1].endswith("/openapi/v1/studios"))
+
+    def test_create_http_409_without_code_is_idempotent(self):
+        seen: list[tuple[str, str]] = []
+
+        def transport(method, url, headers, body):
+            seen.append((method, url))
+            return 409, json.dumps({"message": "conflict"})
+
+        api = ml.HttpStudioApi(self.table.site("cn"), TOKEN_SENTINEL, transport=transport)
+        space = ml.SpaceRef("stickland", "bridge-ms-stickland")
+        self.assertFalse(api.create(space, self.cfg))
+        self.assertEqual([m for m, _ in seen], ["POST"])
+
+    def test_create_non_duplicate_error_still_raises_with_http_status(self):
+        def transport(method, url, headers, body):
+            return 401, json.dumps(
+                {"code": "InvalidAuthentication", "message": "bad token"}
+            )
+
+        api = ml.HttpStudioApi(self.table.site("cn"), TOKEN_SENTINEL, transport=transport)
+        with self.assertRaises(ml.StudioApiError) as ctx:
+            api.create(ml.SpaceRef("stickland", "bridge-ms-stickland"), self.cfg)
+        self.assertEqual(ctx.exception.code, "InvalidAuthentication")
+        self.assertEqual(ctx.exception.http_status, 401)
+        self.assertNotIn(TOKEN_SENTINEL, str(ctx.exception))
+
     def test_parse_status_envelope_and_runtime(self):
         info = ml.parse_studio_info({"data": {"status": "Sleeping", "app_port": 7860}})
         self.assertEqual(info.status, "sleeping")
@@ -476,6 +516,15 @@ class StartAndLeaseFileTest(ControllerTestBase):
             "https://modelscope.cn/studios/stickland/bridge-ms-stickland.git",
         )
         self.assertTrue(self.pusher.pushes[0][1], "push 应携带凭据但不明文留痕")
+
+    def test_start_failure_records_platform_code_and_http_status(self):
+        self.api.failures["create"] = ml.StudioApiError(
+            "DuplicateEntity", "HTTP 409 duplicate entity", http_status=409
+        )
+        self.assertIsNone(self.ctrl.start_lease("stickland", now=self.clock[0]))
+        self.assertIn("code=DuplicateEntity", self.ctrl._last_error)
+        self.assertIn("http=409", self.ctrl._last_error)
+        self.assertNotIn(TOKEN_SENTINEL, self.ctrl._last_error)
 
     def test_running_promotes_to_active_with_12h_ceiling(self):
         self.start_first()

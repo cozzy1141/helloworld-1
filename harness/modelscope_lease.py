@@ -138,6 +138,11 @@ def _redact(text: Any, *secrets: str) -> str:
     return out
 
 
+def _safe_error_code(value: Any) -> str:
+    """平台 code 只保留安全字符，避免把任意响应文本写进诊断字段。"""
+    return re.sub(r"[^A-Za-z0-9_.:-]", "", str(value or ""))[:80]
+
+
 def _as_int(value: Any, default: int = 0) -> int:
     try:
         return int(value)
@@ -1054,9 +1059,10 @@ class SpaceBuilder:
 class StudioApiError(RuntimeError):
     """平台错误；``code`` 是平台口径（InvalidAuthentication / QuotaLimitExceed / …）。"""
 
-    def __init__(self, code: str, message: str = ""):
+    def __init__(self, code: str, message: str = "", http_status: int | None = None):
         super().__init__(f"{code}: {_redact(message)}"[:MAX_ERROR_CHARS])
         self.code = code
+        self.http_status = http_status
 
 
 def _is_duplicate_entity(exc: StudioApiError) -> bool:
@@ -1174,13 +1180,13 @@ class HttpStudioApi:
             err = body_doc.get("error") if isinstance(body_doc.get("error"), dict) else {}
             err_code = str(body_doc.get("code") or err.get("code") or f"http_{code}")
             message = str(body_doc.get("message") or err.get("message") or "")
-            raise StudioApiError(err_code, f"HTTP {code} {message}")
+            raise StudioApiError(err_code, f"HTTP {code} {message}", http_status=code)
         return doc if isinstance(doc, dict) else {}
 
     # —— 平台操作 ——
 
     def create(self, space: SpaceRef, cfg: MsLeaseConfig) -> bool:
-        """建空间（= 建仓）；``AlreadyExists`` 视为幂等成功并返回 False。"""
+        """建空间（= 建仓）；已存在（DuplicateEntity / http_409）视为幂等成功并返回 False。"""
         body = {
             "owner": space.owner,
             "repo_name": space.repo,
@@ -1197,7 +1203,7 @@ class HttpStudioApi:
             self._request("POST", "studios", body)
             return True
         except StudioApiError as exc:
-            if "alreadyexists" in exc.code.lower() or "already exists" in str(exc).lower():
+            if _is_duplicate_entity(exc):
                 return False
             raise
 
@@ -1529,7 +1535,15 @@ class ModelscopeLeaseController:
             self._inject_nonce(api, space, lease_id=rec_id, runtime_id=run_id)
             api.deploy(space)
         except Exception as exc:  # noqa: BLE001 — 单代失败不拖垮整个 tick
-            self._last_error = _redact(f"start_failed:{type(exc).__name__}")
+            if isinstance(exc, StudioApiError):
+                code = _safe_error_code(getattr(exc, "code", ""))
+                http_status = getattr(exc, "http_status", None)
+                detail = f"start_failed:{type(exc).__name__} code={code}"
+                if http_status is not None:
+                    detail += f" http={int(http_status)}"
+                self._last_error = detail[:MAX_ERROR_CHARS]
+            else:
+                self._last_error = _redact(f"start_failed:{type(exc).__name__}")
             _log(f"start_failed account={account.slug} err={type(exc).__name__}")
             return None
         rec = {
