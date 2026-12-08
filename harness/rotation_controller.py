@@ -2187,7 +2187,7 @@ class RotationController:
           两类失败混在一个计数器里造成的。
 
         成功 READY（status=ACTIVE）立刻清零 bring-up / 死亡两套退避；
-        **短命计数例外**：只有该租约实际存活 ≥ ``SHORT_LIVED_S``（900s）才
+        **短命计数例外**：只有该租约实际存活 ≥ ``SHORT_LIVED_S``（1800s）才
         清零。ACTIVE 本身不构成存活证明——替换租约刚 READY 就被回收时，
         若在这里无条件清零，主循环会永远停在 ``failures=1``，连续 3 次
         短命也触发不了 ≥7200s 休整（COLAB-P0-1）。``pick_account`` 会分别
@@ -2204,7 +2204,7 @@ class RotationController:
                     changed = True
                 if self._death_backoff.pop(slug, None) is not None:
                     changed = True
-                # P0-1：短命计数只在“活够 900s”时清零。年龄取 started
+                # P0-1：短命计数只在“活够 1800s”时清零。年龄取 started
                 # （真正 READY 的时刻），缺失时回退 created；年龄未知/非有限
                 # 一律视为不满足存活门槛，宁可继续升级退避。
                 alive_s: float | None = None
@@ -2231,9 +2231,9 @@ class RotationController:
                 # 曾经 READY、随后确认丢失：runtime 回收，不是 bring-up 失败
                 # （哪怕只活了 300s）。不累加 bring-up 失败次数。
                 #
-                # P0-1：存活 < SHORT_LIVED_S（900s）算“短命死亡”，按账号做
+                # P0-1：存活 < SHORT_LIVED_S（1800s）算“短命死亡”，按账号做
                 # 指数退避 120→600→1800→7200s，连续 3 次休整 ≥7200s；
-                # 活过 900s 的死亡仍只给 DEATH_BACKOFF_S（120s），并清零
+                # 活过 1800s 的死亡仍只给 DEATH_BACKOFF_S（120s），并清零
                 # 短命计数（证明该账号能跑久，不该继续升级惩罚）。
                 self._backoff_counted.add(lease.id)
                 finished = float(lease.finished) if lease.finished is not None else now

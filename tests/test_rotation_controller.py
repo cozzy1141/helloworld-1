@@ -1643,22 +1643,25 @@ class ChurnP0ControllerTest(ControllerTest):
     """COLAB-CHURN-P0：短命退避升级（P0-1）与执行层预算兜底（P0-2）。"""
 
     def test_short_lived_deaths_escalate_and_persist(self):
+        # 现场主导模式：约 21 分钟死亡；旧 900s 阈值会判成正常死亡、只给 120s。
         ctl = self._controller(FakeLeaseManager())
         delays = []
         for i in range(3):
+            t = NOW - i
             row = lease_row(
                 f"S{i}",
                 "primary",
                 "colab-a",
                 status=rot.LOST,
-                created=NOW - 300,
-                started=NOW - 300,
-                finished=NOW - 10 - i,
+                created=t - 1270,
+                started=t - 1270,
+                finished=t - 10,
                 death_confirmed=True,
             )
             leases = ctl._lease_views([row])
-            ctl._update_bringup_backoff(NOW - i, leases)
-            delays.append(ctl._short_lived["primary"]["until"] - (NOW - i))
+            ctl._update_bringup_backoff(t, leases)
+            delays.append(ctl._short_lived["primary"]["until"] - t)
+        self.assertEqual(ctl._short_lived["primary"]["lifetime_s"], 1260.0)
         self.assertEqual(delays[0], 120.0)
         self.assertEqual(delays[1], 600.0)
         self.assertGreaterEqual(delays[2], 7200.0)
@@ -1679,21 +1682,22 @@ class ChurnP0ControllerTest(ControllerTest):
         )
         ctl._update_bringup_backoff(NOW, ctl._lease_views([short]))
         self.assertEqual(ctl._short_lived["primary"]["failures"], 1)
+        # 恰好 1800s 的死亡：半开区间的上界，按“活够”处理。
         long = lease_row(
             "L1", "primary", "colab-a", status=rot.LOST,
-            created=NOW - 4000, started=NOW - 4000, finished=NOW - 1,
+            created=NOW - 1801, started=NOW - 1801, finished=NOW - 1,
             death_confirmed=True,
         )
         ctl._update_bringup_backoff(NOW + 10, ctl._lease_views([long]))
-        self.assertNotIn("primary", ctl._short_lived, "活过 900s 的死亡应清零短命计数")
+        self.assertNotIn("primary", ctl._short_lived, "活过 1800s 的死亡应清零短命计数")
         self.assertEqual(
             ctl._death_backoff["primary"]["until"] - (NOW + 10), rot.DEATH_BACKOFF_S
         )
 
     def test_active_short_lived_does_not_reset_counter_trips_rest(self):
-        """P0-1 回归：ACTIVE 但存活 <900s 不得清零，3 连短命必须休整。
+        """P0-1 回归：ACTIVE 但存活 <1800s 不得清零，3 连短命必须休整。
 
-        生产主循环是「替换租约 READY → 只看一眼 ACTIVE → 300s 后死亡」。
+        生产主循环是「替换租约 READY → 只看一眼 ACTIVE → 约 21 分钟后死亡」。
         修复前 ACTIVE 无条件 pop，failures 永远回到 1，≥7200s 休整不触发。
         """
         ctl = self._controller(FakeLeaseManager())
@@ -1705,8 +1709,8 @@ class ChurnP0ControllerTest(ControllerTest):
                 f"A{i}",
                 "primary",
                 "colab-a",
-                created=t - 350,
-                started=t - 350,
+                created=t - 1270,
+                started=t - 1270,
             )
             ctl._update_bringup_backoff(t, ctl._lease_views([active]))
             self.assertEqual(
@@ -1719,9 +1723,9 @@ class ChurnP0ControllerTest(ControllerTest):
                 "primary",
                 "colab-a",
                 status=rot.LOST,
-                created=t - 350,
-                started=t - 350,
-                finished=t - 50,
+                created=t - 1270,
+                started=t - 1270,
+                finished=t - 10,
                 death_confirmed=True,
             )
             ctl._update_bringup_backoff(t + 10, ctl._lease_views([dead]))
@@ -1733,8 +1737,24 @@ class ChurnP0ControllerTest(ControllerTest):
         self.assertEqual(ctl._short_lived["primary"]["failures"], 3)
         self.assertEqual(ctl._short_lived["primary"]["last_lease"], "A2")
 
+    def test_active_at_old_900s_threshold_does_not_clear_counter(self):
+        """ACTIVE 活 900s 在旧口径下“够久”，新口径仍属短命，不能清零。"""
+        ctl = self._controller(FakeLeaseManager())
+        short = lease_row(
+            "S1", "primary", "colab-a", status=rot.LOST,
+            created=NOW - 1270, started=NOW - 1270, finished=NOW - 10,
+            death_confirmed=True,
+        )
+        ctl._update_bringup_backoff(NOW, ctl._lease_views([short]))
+        self.assertEqual(ctl._short_lived["primary"]["failures"], 1)
+        active = lease_row(
+            "A1", "primary", "colab-a", created=NOW - 900, started=NOW - 900,
+        )
+        ctl._update_bringup_backoff(NOW + 5, ctl._lease_views([active]))
+        self.assertEqual(ctl._short_lived["primary"]["failures"], 1)
+
     def test_active_long_enough_clears_short_lived_counter(self):
-        """等价存活证明：ACTIVE 活满 900s 才算该账号能跑久，可以清零。"""
+        """等价存活证明：ACTIVE 活满 1800s 才算该账号能跑久，可以清零。"""
         ctl = self._controller(FakeLeaseManager())
         short = lease_row(
             "S1", "primary", "colab-a", status=rot.LOST,
@@ -1746,7 +1766,7 @@ class ChurnP0ControllerTest(ControllerTest):
 
         old = lease_row(
             "A1", "primary", "colab-a",
-            created=NOW - 1200, started=NOW - 900,
+            created=NOW - 2400, started=NOW - 1800,
         )
         ctl._update_bringup_backoff(NOW + 5, ctl._lease_views([old]))
         self.assertNotIn("primary", ctl._short_lived)

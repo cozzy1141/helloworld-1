@@ -1631,9 +1631,23 @@ class ChurnP0Test(unittest.TestCase):
         self.assertEqual(rot.short_lived_backoff(2), 600.0)
         # 连续 3 次短命起必须至少休整 2 小时，防止继续换号试。
         self.assertGreaterEqual(rot.short_lived_backoff(3), 7200.0)
+        self.assertEqual(rot.short_lived_backoff(4), 7200.0)
         self.assertGreaterEqual(rot.short_lived_backoff(9), 7200.0)
-        self.assertTrue(rot.is_short_lived(899.0))
-        self.assertFalse(rot.is_short_lived(900.0))
+
+    def test_short_lived_threshold_covers_20_to_27_minute_deaths(self):
+        """主导死亡模式（中位 22-26 分钟）必须算短命，旧 900s 阈值会漏判。"""
+        self.assertEqual(rot.SHORT_LIVED_S, 1800.0)
+        # 半开区间 [0, 1800)：1800s 起算活够，不再升级退避。
+        for lifetime, expected in (
+            (899.0, True),
+            (900.0, True),
+            (1260.0, True),
+            (1799.0, True),
+            (1800.0, False),
+            (1801.0, False),
+        ):
+            with self.subTest(lifetime_s=lifetime):
+                self.assertEqual(rot.is_short_lived(lifetime), expected)
         self.assertTrue(rot.is_short_lived(None), "寿命未知按短命处理，宁可多退避")
 
     def test_create_rate_limit_drops_warm_but_keeps_active_failover(self):

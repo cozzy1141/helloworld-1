@@ -250,6 +250,18 @@ class TestCircuit(unittest.TestCase):
         self.assertEqual(sp.short_lived_failures(state, "colab", "acct"), 0)
         self.assertFalse(sp.circuit_open(state, "colab", "acct", NOW + 2000))
 
+    def test_threshold_matches_rotation_1800s(self):
+        state = sp.SupplyState()
+        self.assertTrue(
+            sp.record_death(state, "colab", "a", 1260.0, NOW)["short_lived"]
+        )
+        self.assertTrue(
+            sp.record_death(state, "colab", "b", 1799.0, NOW)["short_lived"]
+        )
+        self.assertFalse(
+            sp.record_death(state, "colab", "c", 1800.0, NOW)["short_lived"]
+        )
+
     def test_unknown_lifetime_is_short(self):
         state = sp.SupplyState()
         self.assertEqual(sp.record_death(state, "kaggle", "k1", None, NOW)["failures"], 1)

@@ -428,8 +428,8 @@ def record_death(
     """记录一次租约死亡，返回该账号的熔断条目。
 
     复用 ``rotation.is_short_lived`` / ``rotation.short_lived_backoff``：
-    短命（<900s 或未知）按 120→600→1800→7200 递增，连续 3 次起至少 7200s；
-    活够 900s 的正常死亡把连续短命计数清零（不熔断）。
+    短命（<1800s 或未知）按 120→600→1800→7200 递增，连续 3 次起至少 7200s；
+    活够 1800s 的正常死亡把连续短命计数清零（不熔断）。
     """
     key = acct_key(provider, account)
     entry = state.accounts.setdefault(
