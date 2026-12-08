@@ -19,3 +19,21 @@ Gate0 证据：
 克隆远端固定 URL 并检出 `diag/modelscope-studioapi-20261208`，HEAD=5891564f...b435。未碰 main、未合 main、未推 main、未本地打包。
 
 STATUS: IN_PROGRESS（marker 待最终段）
+
+## 段 2：调用链 / 平台状态 / 根因 / 修复（推送单元 4）
+
+调用链（静态读 `harness/modelscope_lease.py`，采用 pool 转录，未重做）：`_start_cold → _start_lease → api.create → build/GitPusher.push → StudioNonceChannel.inject(api.put_secret) → api.deploy`。平台 API 依次为：`POST /openapi/v1/studios`；git push `https://modelscope.cn/studios/{o}/{r}.git`（非 OpenAPI）；`POST /openapi/v1/studios/{o}/{r}/secrets`（409 回落 `PUT` 同路径）；`POST /openapi/v1/studios/{o}/{r}/deploy`。无 `start` API。只读诊断另用 `GET /openapi/v1/studios/{o}/{r}`。
+
+`_redact` 旧实现只留 `type(exc).__name__`，丢弃可安全记录的 `StudioApiError.code`（如 `DuplicateEntity`）与 `http_status`（如 409）；本次最小补记仅这两项，不记 message、token 或 Authorization 头。
+
+平台只读查询（采用 pool 转录）：`GET /studios/stickland/bridge-ms-stickland` → HTTP 200，`status=stopped`，`last_modified=2026-12-03T05:13:31.000Z`；studio 存在且已停，非删除。
+
+根因四归类：
+- (a) studio 不存在/被删：否，GET 200 证明存在。
+- (b) 已存在但 start/create 路径语义处理错：是。studio 已停应走 deploy；`create()` 旧逻辑只认 `AlreadyExists`，对平台实际 `DuplicateEntity` / `http_409` 抛错，deploy 前失败。红测复现同一路径。
+- (c) 配额/预算/限流：NOT-TESTED 平台侧；本地预算在 try 前已 consume（stickland:1 已消耗），非本地预算耗尽。
+- (d) token 权限/scope：NOT-TESTED 写权限；只读 GET 200 仅证明读路径可用，不推断写 scope。
+
+修复 diff 摘要（`harness/modelscope_lease.py`，+19/−5）：`create()` 改复用 `_is_duplicate_entity()`，DuplicateEntity / http_409 / AlreadyExists 一律视为幂等成功并继续 deploy；`StudioApiError` 新增可选 `http_status`；`_request()` 透传 HTTP 码；新增 `_safe_error_code()` 只保留安全字符；`_start_lease` 的 `last_error` 只补记 `code=<平台 code>` 与 `http=<状态码>`。
+
+针对性测试：新增 4 项；修复前 rc=1（`4 failed`，含 `http_status` 缺失与 409 未幂等）；修复后 rc=0（`4 passed`）。测试提交 `a15f580`；修复提交 `5858707`，推送后远端分支头 `58587076cd94f9ee9eec8f48a732ceb07445974d`。
