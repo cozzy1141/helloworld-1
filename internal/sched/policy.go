@@ -350,8 +350,8 @@ func DefaultPolicy() Policy {
 			SafetyMB:           200,
 			MaxLocalCLI:        1,
 			MaxLocalAdapters:   8,
-			AgentCostMB:        map[string]int64{"claude": 450, "pi": 80, "default": 300},
-			AdapterCostMB:      map[string]int64{"claude": 120, "pi": 60, "default": 100},
+			AgentCostMB:        map[string]int64{"claude": 450, "pi": 80, "codex": 120, "default": 300},
+			AdapterCostMB:      map[string]int64{"claude": 120, "pi": 60, "codex": 64, "default": 100},
 			PressureFullLimit:  10,
 			ResumeCostMB:       180,
 			ResumeSafetyMB:     32,
@@ -363,7 +363,7 @@ func DefaultPolicy() Policy {
 			Safety:        1.3,
 			MaxLoadPerCPU: 1.0,
 			QueueWaitS:    30,
-			EstMB:         map[string]int64{"claude": 300, "pi": 200, "qoder": 410, "default": 300},
+			EstMB:         map[string]int64{"claude": 300, "pi": 200, "qoder": 410, "codex": 120, "default": 300},
 		},
 		Affinity: AffinityPolicy{
 			Enabled:    boolPtr(true),
@@ -399,8 +399,11 @@ func DefaultPolicy() Policy {
 		},
 		Floor: FloorPolicy{IncludeLeasedPools: boolPtr(false)},
 		Agents: map[string]AgentPolicy{
-			"claude":  {Home: "local", Spill: "remote", RemoteMode: "autonomous"},
-			"pi":      {Home: "remote", Spill: "local", RemoteMode: "transparent"},
+			"claude": {Home: "local", Spill: "remote", RemoteMode: "autonomous"},
+			"pi":     {Home: "remote", Spill: "local", RemoteMode: "transparent"},
+			// codex 是 ACP 远端 adapter：本地只占 CLI 120MB + adapter 64MB，
+			// 不再套 claude 的 450MB CLI + 200MB safety = 650MB 口径。
+			"codex":   {Home: "remote", Spill: "local", RemoteMode: "transparent"},
 			"default": {Home: "local", Spill: "none", RemoteMode: "none"},
 		},
 	}
@@ -756,6 +759,8 @@ func Class(agent string) string {
 		return "default"
 	case strings.HasPrefix(a, "claude"):
 		return "claude"
+	case strings.HasPrefix(a, "codex"):
+		return "codex"
 	case strings.HasPrefix(a, "pi"):
 		return "pi"
 	}

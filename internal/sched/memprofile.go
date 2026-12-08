@@ -5,7 +5,7 @@
 // agent 类默认画像（即现有 Remote.EstMB 静态值）。
 //
 // 播种依据：初始值全部来自现有静态 EstMB（policy.go DefaultPolicy 的
-// Remote.EstMB：pi 200 / claude 300 / qoder 410 / default 300）；build/test
+// Remote.EstMB：pi 200 / claude 300 / qoder 410 / codex 120 / default 300）；build/test
 // 类 lane 在静态值上乘保守系数 1.5，其余 lane 系数 1.0。系数与播种值均为
 // MEM-1 估值，待 MEM-2 用真机 RSS p90 校准。
 //
