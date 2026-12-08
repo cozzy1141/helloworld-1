@@ -9,7 +9,7 @@ package agents
 //   - codex-acp 是 ACP 适配器包 @agentclientprotocol/codex-acp，pin 2.12.0；它本身不是
 //     agent，而是把 @openai/codex 包成 ACP。dist/index.js 带 #!/usr/bin/env node 且可执行，
 //     因此远端 acp-remote 直接把它当 adapter 执行即可（等价于 node dist/index.js）。
-//   - 模型/路由走 CODEX_HOME/config.toml：model_provider=gptload、model=deepseek-flash，
+//   - 模型/路由走 CODEX_HOME/config.toml：model_provider=gptload、model=deepseek-v4.1-flash，
 //     base_url=https://gptload.stickland.top/v1、wire_api=responses、
 //     env_key=CODEX_GPTLOAD_API_KEY，http_headers 必须同时有 x-opencode-session 与
 //     User-Agent: pi/1.0（缺一个网关就拒绝路由）。该 config.toml 由部署步骤写到
@@ -17,7 +17,7 @@ package agents
 //   - 认证走 gateway-key：CODEX_GPTLOAD_API_KEY（config.toml 的 env_key）与
 //     CODEX_API_KEY（ACP authenticate methodId=api-key）写同一个网关 key。
 //   - 已知现象：session/new 列出的模型仍是内置目录（gpt-6.2-sol 各档），实际跑的是
-//     config.toml 的 deepseek-flash；警告 Model metadata for deepseek-flash not found
+//     config.toml 的 deepseek-v4.1-flash；警告 Model metadata for deepseek-v4.1-flash not found
 //     属于 fallback 元数据，不阻塞。
 //
 // 认证拿不到网关 key 时，create 的 auth 步干净失败，不注册半成品。
@@ -26,7 +26,7 @@ const (
 	// codexPin 是实测可用的固定版本。升级须重走 create 的 2–6 步验证。
 	codexPin = "2.12.0"
 	// codexModel 是网关侧实测可用的模型（config.toml 的 model）。
-	codexModel = "deepseek-flash"
+	codexModel = "deepseek-v4.1-flash"
 	// codexAdapterRel 是 dist/index.js 相对安装前缀的路径。
 	codexAdapterRel = "node_modules/@agentclientprotocol/codex-acp/dist/index.js"
 )
@@ -55,7 +55,7 @@ func init() {
 		ModelConfig: ModelSpec{
 			Kind:  ModelConfig,
 			Model: codexModel,
-			Note:  "模型与路由写在 CODEX_HOME/config.toml（model_provider=gptload, model=deepseek-flash）；不是 ACP set_model。",
+			Note:  "模型与路由写在 CODEX_HOME/config.toml（model_provider=gptload, model=deepseek-v4.1-flash）；不是 ACP set_model。",
 		},
 		Auth: AuthSpec{
 			Kind:         AuthGatewayKey,
