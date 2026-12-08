@@ -1,6 +1,6 @@
 # Kaggle 队列耐心校准（attempt4，branch-only）
 
-分支：`fix/kaggle-queue-patience-20261208`  
+分支：`fix/kaggle-queue-patience-20261208`
 基线：`main` @ `234c1be5649537cd79d5cc19eddc8e95e152eb02`
 
 ## 1. 样本表与上限碰撞
