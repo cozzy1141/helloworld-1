@@ -113,3 +113,22 @@ SYMMETRIC DIFFERENCE（verbatim，base-only `<` / branch-only `>`）：
 ```
 
 `SYMDIFF_COUNT=0`；两侧失败集逐字一致。无差异，故无需 flake 同 blob 隔离复跑证伪。双侧 rc 均为 1 来自同一批环境/可选依赖缺失，分支未新增失败。
+
+## 段 4：tick 验证与残留风险（推送单元 7）
+
+tick 前：`/work/ms-token-stage-20261208/token-staging` 39B/600；`cp` rc=0、`chmod 600` rc=0；目标 39B/600。仅 stat/cp/chmod，未 cat/回显/写入 argv。
+
+tick 前预算：`status` 显示 `day=2026-12-08`、`accounts={}`、零活租约，故本后端今日额度未消耗，允许唯一一次验证。
+
+唯一一次 tick：`python3 harness/modelscope_lease.py --claim-url https://colab.uglycat.cc/v1/executor/claim tick`；rc=0。结果 `started=0`、`leases=[]`、`budget.accounts.stickland=1`、`last_error=start_failed:StudioApiError code=git_push_failed`。无 HTTP 状态码（git 传输层不返回 HTTP 码）；平台/内部 code=`git_push_failed`。未产生 executor_claim，未产生 endpoint。
+
+解读：初始 `DuplicateEntity/http_409` 早退已修复并跨过；本次 StudioApiError 发生在 `GitPusher.push`，即第二段阻塞。精确平台原因 NOT-TESTED（不猜测）：需用户侧核对 staging token 是否具备该 studio git 端点写/推送权限、git 端点可达性与仓库 ACL。
+
+残留风险：
+- `stickland:1` 今日额度已由本次 tick 消耗；本 lane 不再重试，不接受 --interval / run 常驻 / systemd。
+- 若用户侧修复 git push 权限/可达性，需由监督另行授权新的单 tick 验证；本次报告不预判其成功。
+- 双侧全量失败集一致，新增 4 项针对性测试通过；分支未引入回归。远端仅本诊断分支，未合 main、未推 main、未本地打包。
+
+STATUS: DONE（代码可修根因已修复并推送；tick 暴露的 git push 阻塞为用户/平台侧残留风险）
+
+MODELSCOPE-STUDIOAPI-DIAG-DONE
