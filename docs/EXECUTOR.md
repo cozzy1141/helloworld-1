@@ -17,10 +17,10 @@ runtime 里，让 Colab 成为 bridge 的一个后端（默认名字 `colab`）�
   bridge relay 主      :18880  ← code.stickland.top（不动）
   bridge relay colab   :18881  -backend colab=127.0.0.1:19002（独立 token，
                         由 `bridge executor relay -name colab` 拉起）
-        ← wss://colab-relay.stickland.top（复用现有 Cloudflare tunnel）
+        ← wss://colab.uglycat.cc（复用现有 Cloudflare tunnel path 路由）
 
 Colab CPU runtime（colab-lab admin 持有 lease）
-  /usr/local/bin/bridge serve -connect wss://colab-relay.stickland.top/v1/tunnel/register
+  /usr/local/bin/bridge serve -connect wss://colab.uglycat.cc/v1/tunnel/register
       -name colab -roots /work,/tmp,/content ...
   ├─ /v1/exec     → bridge exec -backend colab -- nproc
   └─ /v1/session  → pi 1.8.0
@@ -176,7 +176,8 @@ python3 harness/admin_app.py --port 8790 --trust-proxy --secure-cookie \
   --lease-accelerator '' --lease-ttl 39600
 ```
 
-如果暂时没有 `colab-relay.stickland.top` 的 DNS，可复用已经存在的路径路由：
+`colab-relay.stickland.top` 自 2026-12-08 实证无 DNS（DoH NXDOMAIN），已停用；
+统一复用已经存在的存活路径路由：
 
 ```bash
 --lease-relay-url wss://colab.uglycat.cc/v1/tunnel/register
@@ -284,9 +285,10 @@ python3 harness/deploy_cf.py status \
 ```
 
 > `--bridge-origin` 必须指向 **colab 专用 relay :18881**，不是主 relay :18880；
-> 否则 Colab 执行端会注册到主 relay 的 `agent` 后端上。若使用
-> `--lease-relay-url wss://colab-relay.stickland.top/v1/tunnel/register`，
-> 走 `--route` 那条 host 规则即可，不需要再挂 `colab.uglycat.cc` 的 path。
+> 否则 Colab 执行端会注册到主 relay 的 `agent` 后端上。
+> 2026-12-08 起 `colab-relay.stickland.top` 无 DNS，不再作为 `--lease-relay-url`；
+> 存活值为 `--lease-relay-url wss://colab.uglycat.cc/v1/tunnel/register`
+> （或通用 `wss://code.stickland.top/v1/tunnel/register`）。
 
 `apply` 默认**合并** ingress（读取现有配置，只覆盖本次给出的 host），不会把主后台
 域名或主 relay 的路由删掉；需要整体替换时加 `--replace`。

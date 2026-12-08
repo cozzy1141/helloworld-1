@@ -243,7 +243,9 @@ class MsLeaseConfig:
     sites_file: str = str(DEFAULT_SITES_FILE)
     app_port: int = DEFAULT_APP_PORT
     bridge_bin: str = "/usr/local/bin/bridge"
-    relay_fallback: str = "wss://colab-relay.stickland.top/v1/tunnel/register"
+    # 旧值 colab-relay.stickland.top 无 DNS（2026-12-08 实证）；改用 code vhost
+    # 通用 register 路由（WS 升级 101），避免生成的 app.py 回退到死主机。
+    relay_fallback: str = "wss://code.stickland.top/v1/tunnel/register"
 
     def account_state_dir(self) -> Path:
         return Path(self.state_dir).expanduser() if self.state_dir else config.state_dir()
