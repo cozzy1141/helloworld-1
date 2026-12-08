@@ -39,6 +39,16 @@ OK_STDOUT = (
 )
 PROBE_ALIVE = 'probe\n__BRIDGE_PROBE__ {"alive": true, "output": "bridge serve"}\n'
 PROBE_DEAD = 'probe\n__BRIDGE_PROBE__ {"alive": false, "output": ""}\n'
+# 迁移/轮换接管 gate 的假审计返回（只含元数据，无凭据值）。
+STAGING_OK = (
+    '__LEASE_STAGING__ {"installed": {"mode": "0o600", "bytes": 397}, '
+    '"ls_remote_rc": 0, "roots": [{"path": "/work/gitcred-stage/.git-credentials", '
+    '"mode": "0o600", "bytes": 397}], "worktree": true}'
+)
+STAGING_MISSING = (
+    '__LEASE_STAGING__ {"installed": null, "ls_remote_rc": 128, '
+    '"roots": [], "worktree": false}'
+)
 
 
 class FakeRuntime:
@@ -61,6 +71,9 @@ class FakeRuntime:
         self.exec_errors: list[str] = []
         self.endpoint = "m-s-test"
         self.probe_stdout = PROBE_ALIVE
+        # staging 审计的假返回；staging_after_gitcred=True 时，补投凭据后转为 OK。
+        self.staging_stdout = STAGING_OK
+        self.staging_after_gitcred = False
         # 置 True 时：一次 bootstrap 执行会让 serve 重新活过来（模拟原地重启成功）。
         self.restart_fixes_serve = False
 
@@ -111,6 +124,12 @@ class FakeRuntime:
         if "__BRIDGE_PROBE__" in code:
             return self.probe_stdout, "", 0
         self.execs.append({"code": code, "timeout": timeout})
+        if "__LEASE_STAGING__" in code:
+            if self.staging_after_gitcred and any(
+                "__GITCRED__" in e["code"] for e in self.execs
+            ):
+                self.staging_stdout = STAGING_OK
+            return self.staging_stdout, "", 0
         return self.exec_stdout, "", self.exec_rc
 
     def unassign(self, token, endpoint):
@@ -407,6 +426,70 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertEqual(rec["status"], el.LEASE_FAILED)
         self.assertIn("gitcred staging missing", rec["error"])
         self.assertIn("TypeError: object of ty", rec["error"])
+
+    # —— 迁移/轮换接管 staging 门禁（不经过 bootstrap 预同步的路径）——
+
+    def test_takeover_staging_ready_skips_backfill(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.execs.clear()
+        summary = self.mgr.ensure_lease_staging(rec["id"])
+        self.assertEqual(summary["ls_remote_rc"], 0)
+        self.assertTrue(summary["worktree"])
+        codes = [e["code"] for e in self.rt.execs]
+        self.assertEqual(len([c for c in codes if "__LEASE_STAGING__" in c]), 1)
+        self.assertFalse(any("__GITCRED__" in c for c in codes))
+        self.assertNotIn("sentinel", json.dumps(summary, ensure_ascii=False))
+
+    def test_takeover_staging_missing_is_backfilled_then_rechecked(self):
+        cred_dir = self.base / "newapi" / ".secrets"
+        cred_dir.mkdir(parents=True)
+        (cred_dir / "git-credentials").write_text(
+            "https://sentinel-user:sentinel-pass@github.com\n"
+        )
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.staging_stdout = STAGING_MISSING
+        self.rt.staging_after_gitcred = True
+        self.rt.execs.clear()
+        summary = self.mgr.ensure_lease_staging(rec["id"])
+        codes = [e["code"] for e in self.rt.execs]
+        audits = [i for i, c in enumerate(codes) if "__LEASE_STAGING__" in c]
+        cred_idx = next(i for i, c in enumerate(codes) if "__GITCRED__" in c)
+        self.assertEqual(len(audits), 2, "补齐前后各审计一次")
+        self.assertLess(audits[0], cred_idx)
+        self.assertLess(cred_idx, audits[1])
+        self.assertIn("/work/gitcred-stage/.git-credentials", codes[cred_idx])
+        self.assertEqual(summary["ls_remote_rc"], 0)
+        self.assertNotIn("sentinel-pass", json.dumps(summary, ensure_ascii=False))
+
+    def test_takeover_staging_missing_without_backfill_raises(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.staging_stdout = STAGING_MISSING
+        with self.assertRaises(el.LeaseError) as ctx:
+            self.mgr.ensure_lease_staging(rec["id"])
+        self.assertEqual(ctx.exception.error_code, "git_staging_missing")
+        self.assertIn("ls_remote_rc=128", str(ctx.exception))
+        self.assertIn(rec["id"], str(ctx.exception))
+        self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_ACTIVE)
+
+    def test_takeover_staging_audit_without_marker_fails_closed(self):
+        rec = self.mgr.create("primary", async_=False)
+        self.rt.staging_stdout = ""
+        with self.assertRaises(el.LeaseError) as ctx:
+            self.mgr.ensure_lease_staging(rec["id"])
+        self.assertEqual(ctx.exception.error_code, "git_staging_audit_failed")
+
+    def test_takeover_staging_unknown_lease_raises(self):
+        with self.assertRaises(el.LeaseNotFound):
+            self.mgr.ensure_lease_staging("0" * 12)
+
+    def test_normal_bootstrap_does_not_run_takeover_staging_gate(self):
+        # 32bf479 已验证的正常路径不得被本 gate 改动：bootstrap cell 仍在，
+        # 且不得出现接管审计代码。
+        rec = self.mgr.create("primary", async_=False)
+        codes = [e["code"] for e in self.rt.execs]
+        self.assertTrue(any("__BRIDGE_BOOTSTRAP__" in c for c in codes))
+        self.assertFalse(any("__LEASE_STAGING__" in c for c in codes))
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
 
     def test_token_never_persisted(self):
         rec = self.mgr.create("primary", async_=False)

@@ -166,6 +166,13 @@ class FakeLeaseManager:
         self.calls.append(("promote", lease_id))
         return dict(row)
 
+    def ensure_lease_staging(self, lease_id: str) -> dict:
+        # 默认 staging 就绪；staging_error 置值可模拟补齐失败。
+        self.calls.append(("ensure_lease_staging", lease_id))
+        if getattr(self, "staging_error", None) is not None:
+            raise self.staging_error
+        return {"lease_id": lease_id, "ls_remote_rc": 0}
+
     def release_runtime(self, lease_id: str) -> dict:
         row = self._find(lease_id)
         row["unassigned"] = True
@@ -372,6 +379,109 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(history[1]["lease_id"], "L1")
         self.assertEqual(history[1]["at"], NOW)
         self.assertEqual(history[1]["status_before"], "active")
+
+    def test_promote_runs_staging_gate_before_lane_dispatch(self):
+        # 接管（promote）之后、切代理目标（lane 分发）之前必须校验 staging。
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 3601,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        kinds = [c[0] for c in mgr.calls]
+        self.assertIn(("ensure_lease_staging", "L2"), mgr.calls)
+        self.assertLess(kinds.index("promote"), kinds.index("ensure_lease_staging"))
+        self.assertEqual(self._control()["target"], "colab-b")
+        self.assertFalse(
+            any(a["kind"] == "successor_staging_failed" for a in self._state()["alerts"])
+        )
+
+    def test_promote_staging_failure_blocks_dispatch_and_alerts(self):
+        # staging 补不齐时明确告警 + 拒绝切 target，不把 rc=128 静默交给 Gate0。
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 3601,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        mgr.staging_error = el.LeaseError(
+            "租约 L2 git staging 缺失/失效：ls_remote_rc=128", "git_staging_missing"
+        )
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        self.assertIn(("promote", "L2"), mgr.calls)
+        self.assertIn(("ensure_lease_staging", "L2"), mgr.calls)
+        control = self._control()
+        self.assertNotEqual((control or {}).get("target"), "colab-b")
+        alerts = self._state()["alerts"]
+        failed = [a for a in alerts if a["kind"] == "successor_staging_failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("L2", failed[0]["message"])
+        self.assertIn("git_staging_missing", failed[0]["message"])
+
+    def test_promote_without_staging_capability_keeps_legacy_behavior(self):
+        # 老 manager / 非租约 provider 没有 ensure_lease_staging 时保持原行为，
+        # 不把“未接线”误判成 staging 失败。
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 3601,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        mgr.ensure_lease_staging = None  # 模拟老 manager 没有该能力
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        self.assertIn(("promote", "L2"), mgr.calls)
+        self.assertNotIn(("ensure_lease_staging", "L2"), mgr.calls)
+        self.assertEqual(self._control()["target"], "colab-b")
+
+    def test_staging_gate_retries_and_clears_when_ready(self):
+        mgr = FakeLeaseManager(
+            [
+                lease_row(
+                    "L1",
+                    "primary",
+                    "colab-a",
+                    expires_at=NOW + 3500,
+                    draining=True,
+                    draining_since=NOW - 3601,
+                ),
+                lease_row("L2", "cozzy1141", "colab-b", role=rot.ROLE_WARM),
+            ]
+        )
+        mgr.staging_error = el.LeaseError("staging missing", "git_staging_missing")
+        ctl = self._controller(mgr)
+        ctl.tick(NOW)
+        self.assertEqual(ctl._staging_blocked, {"colab-b": "L2"})
+        # 补投完成后下一 tick 复审通过，拦住的 target 自动放行。
+        mgr.staging_error = None
+        ctl.tick(NOW + 1)
+        self.assertEqual(ctl._staging_blocked, {})
+        self.assertIn(("ensure_lease_staging", "L2"), mgr.calls)
+        self.assertEqual(self._control()["target"], "colab-b")
 
     def test_duplicate_active_cleanup_is_warned(self):
         # 两个 role=active 的 holding 租约：plan 按最新 created 挑 active，
