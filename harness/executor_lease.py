@@ -88,7 +88,16 @@ TERMINAL_STATUSES = frozenset({LEASE_STOPPED, LEASE_FAILED, LEASE_LOST})
 #: CPU 运行时必须传空字符串；传 "CPU" 会得到 GPU variant + accelerator=CPU。
 DEFAULT_ACCELERATOR = ""
 DEFAULT_DISPLAY_ACCELERATOR = "CPU"
-DEFAULT_RELAY_URL = "wss://colab-relay.stickland.top/v1/tunnel/register"
+#: 双语境安全值：code vhost 的通用 register 路由（DNS 正常、WS 升级 101）。
+#: 该常量同时是 Colab LeaseConfig 的 relay_url 默认与 admin backend_tunnel 的
+#: 末级回退；旧值 colab-relay.stickland.top 无 DNS（getent rc=2 / DoH NXDOMAIN），
+#: 换成 code-host 通用路由后 Colab 与未知 backend 均落到存活端点。
+#: Kaggle 语境有专用路由，见 DEFAULT_KAGGLE_RELAY_URL 与 backend_tunnel()。
+DEFAULT_RELAY_URL = "wss://code.stickland.top/v1/tunnel/register"
+#: Kaggle 专用注册路由：code vhost 显式 location，WS 升级 101（非前端兜底 200）。
+#: backend_tunnel("kaggle") 在 executor-kaggle.json 缺失时回退到这里，
+#: 保证 kaggle claim 绝不落到 Colab 或通用端点。
+DEFAULT_KAGGLE_RELAY_URL = "wss://code.stickland.top/v1/tunnel/register-kaggle"
 DEFAULT_NAME = "colab"
 DEFAULT_ROOTS = "/work,/tmp,/content"
 DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"

@@ -637,6 +637,10 @@ class App:
                 tunnel = doc.get("tunnel") if isinstance(doc, dict) else None
                 if isinstance(tunnel, str) and tunnel:
                     return tunnel
+        # Kaggle 专用兜底：executor-kaggle.json / relay-backends/kaggle.json 均缺失时
+        # 也不能落到 Colab 或通用端点（colab-relay 死主机事故的末级入口）。
+        if backend == "kaggle":
+            return lease.DEFAULT_KAGGLE_RELAY_URL
         return self.lease_config.relay_url
 
     def executor_claim_payload(self, backend: str, now: float | None = None) -> dict[str, Any]:
