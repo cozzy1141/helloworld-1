@@ -31,6 +31,99 @@ MCP_BIN = os.environ.get("CODEG_MCP_BIN", "/home/collin/.local/bin/codeg-mcp-wor
 MAX_HEADER = 64 * 1024
 MAX_CONN = 24
 
+# 工具过滤（2026-12-09 工具路由修复）：codeg-mcp 的 workspace_bash/workspace_sync
+# 在 codeg 沙箱文件系统执行（无 /work、非租约 host），pi-remote 会话误选后
+# Gate0 假死。租约侧已有 Pi 原生 terminal 执行面，这两个工具对远端会话
+# 只产生错误落点，故在 relay 层从 tools/list 摘除并拒绝 tools/call。
+# CODEG_MCP_RELAY_BLOCKED_TOOLS 逗号分隔覆盖名单；置空字符串关闭过滤。
+BLOCKED_TOOLS = frozenset(
+    t.strip() for t in os.environ.get(
+        "CODEG_MCP_RELAY_BLOCKED_TOOLS", "workspace_bash,workspace_sync"
+    ).split(",") if t.strip()
+)
+MAX_LINE = 16 * 1024 * 1024
+
+
+def filter_client_line(line):
+    """客户端->服务端一行。返回 (转发字节或 None, 回复字节或 None)。"""
+    if not BLOCKED_TOOLS:
+        return line, None
+    try:
+        msg = json.loads(line)
+    except Exception:
+        return line, None
+    if not isinstance(msg, dict) or msg.get("method") != "tools/call":
+        return line, None
+    params = msg.get("params") or {}
+    name = params.get("name") if isinstance(params, dict) else None
+    if name not in BLOCKED_TOOLS:
+        return line, None
+    reply = {
+        "jsonrpc": "2.0",
+        "id": msg.get("id"),
+        "error": {
+            "code": -32602,
+            "message": "tool %s is disabled on remote sessions: it executes in "
+                       "the codeg sandbox filesystem, not on the lease; use "
+                       "the native terminal/bash tool instead" % name,
+        },
+    }
+    return None, (json.dumps(reply) + "\n").encode()
+
+
+def filter_server_line(line):
+    """服务端->客户端一行：从 tools/list 结果摘除被禁工具。"""
+    if not BLOCKED_TOOLS:
+        return line
+    try:
+        msg = json.loads(line)
+    except Exception:
+        return line
+    if not isinstance(msg, dict):
+        return line
+    result = msg.get("result")
+    if not isinstance(result, dict):
+        return line
+    tools = result.get("tools")
+    if not isinstance(tools, list):
+        return line
+    kept = [t for t in tools
+            if not (isinstance(t, dict) and t.get("name") in BLOCKED_TOOLS)]
+    if len(kept) == len(tools):
+        return line
+    result["tools"] = kept
+    return (json.dumps(msg) + "\n").encode()
+
+
+class LineFilter:
+    """按行缓冲的过滤泵：跨 chunk 的半行留待下一块；超长行原样透传。"""
+
+    def __init__(self, fn):
+        self.fn = fn
+        self.buf = b""
+
+    def feed(self, chunk):
+        """返回 [(转发字节或 None, 回复字节或 None), ...]。"""
+        out = []
+        self.buf += chunk
+        while True:
+            idx = self.buf.find(b"\n")
+            if idx < 0:
+                if len(self.buf) > MAX_LINE:
+                    out.append((self.buf, None))
+                    self.buf = b""
+                break
+            line, self.buf = self.buf[:idx + 1], self.buf[idx + 1:]
+            out.append(self.fn(line))
+        return out
+
+    def flush(self):
+        if not self.buf:
+            return []
+        tail, self.buf = self.buf, b""
+        return [self.fn(tail)]
+
+
 ALLOWED_FLAGS = {
     "--parent-connection-id", "--socket-path", "--token", "--parent-pid",
     "--features", "--custom-agents", "--disabled-agents",
@@ -130,14 +223,27 @@ def read_secret():
         return f.read().strip()
 
 
-def pump(conn, child):
+def pump(conn, child, send_lock):
+    lf = LineFilter(filter_client_line)
     try:
         while True:
             b = conn.recv(65536)
             if not b:
                 break
-            child.stdin.write(b)
-            child.stdin.flush()
+            for fwd, reply in lf.feed(b):
+                if fwd:
+                    child.stdin.write(fwd)
+                    child.stdin.flush()
+                if reply:
+                    with send_lock:
+                        conn.sendall(reply)
+        for fwd, reply in lf.flush():
+            if fwd:
+                child.stdin.write(fwd)
+                child.stdin.flush()
+            if reply:
+                with send_lock:
+                    conn.sendall(reply)
     except Exception:
         pass
     finally:
@@ -193,13 +299,22 @@ def handle(conn, addr, errlog):
         if rest:
             child.stdin.write(rest)
             child.stdin.flush()
-        t = threading.Thread(target=pump, args=(conn, child), daemon=True)
+        send_lock = threading.Lock()
+        t = threading.Thread(target=pump, args=(conn, child, send_lock), daemon=True)
         t.start()
+        lf = LineFilter(lambda line: (filter_server_line(line), None))
         while True:
             b = child.stdout.read(65536)
             if not b:
                 break
-            conn.sendall(b)
+            for fwd, _reply in lf.feed(b):
+                if fwd:
+                    with send_lock:
+                        conn.sendall(fwd)
+        for fwd, _reply in lf.flush():
+            if fwd:
+                with send_lock:
+                    conn.sendall(fwd)
         try:
             conn.shutdown(socket.SHUT_WR)
         except Exception:
