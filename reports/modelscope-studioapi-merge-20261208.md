@@ -61,3 +61,16 @@ SYMDIFF_CONTENT=<EMPTY>
 - `git push <指定远端> refs/heads/main:refs/heads/main` rc=0。
 - `git ls-remote` 回读 main=7c22b3a84379177f0bd5e655ac41c24b441cea61，与本地 `refs/heads/main` 一致。
 - merge 分支同步至该 merge commit 并推送 rc=0；远端 head=7c22b3a84379177f0bd5e655ac41c24b441cea61。
+## V2 观察项（如实记录，不扩范围）
+- 独立复验观察：若平台在响应 `message` / `code` 字段回显 token，`StudioApiError` 的 `str()` / `code` 会带上它；main 与 diag 表现相同，非本次 diff 引入。
+- 本次新增 `last_error` 仅补记 `code=` / `http=`，不含 message、token 或 Authorization 头；观察项不计回归，不在本 lane 扩范围修复。
+
+## Verdict
+- Gate0 PASS：远端三 ref 与预期逐字一致，main 未移动。
+- M1 PASS：merge-tree rc=0，仅 3 文件，无 main 外漂移，新增行密钥模式命中 0。
+- M2 PASS：双侧 rc=1，失败集各 25 行逐字一致，SYMDIFF_COUNT=0，真实 test-failure=0；4 项针对性测试全绿。
+- M3 PASS：merge 骨架先推；merge commit 双亲可查；main 已推远端并回读一致。
+- 合入后 main head（M3 merge commit）：7c22b3a84379177f0bd5e655ac41c24b441cea61
+- 纪律确认：GHCR 车由监督代理在合入后执行；本 lane 只做合入与报告推送。
+
+MODELSCOPE-STUDIOAPI-MERGE-DONE
