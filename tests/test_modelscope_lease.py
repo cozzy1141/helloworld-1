@@ -1189,7 +1189,87 @@ class CrossAccountFailoverTest(ControllerTestBase):
 
 # —— 7. CLI / 快照 ——
 
-# —— 7. CLI / 快照 ——
+# —— 7. 冷启动（零活租约） ——
+
+
+class ColdStartTest(ControllerTestBase):
+    def test_zero_live_leases_tick_cold_starts_cn_space(self):
+        snap = self.ctrl.reconcile()
+        self.assertEqual(snap["started"], 1)
+        rows = self.store.all()
+        self.assertEqual(len(rows), 1)
+        rec = rows[0]
+        self.assertEqual(rec["site"], "cn")
+        self.assertEqual(rec["account"], "stickland")
+        self.assertEqual(rec["backend"], "modelscope-cn-stickland")
+        self.assertEqual(rec["status"], ml.LEASE_STARTING)
+        self.assertEqual(rec["endpoint"], "https://stickland-bridge-ms-stickland.ms.show")
+        self.assertIn("deploy", self.api.ops())
+        self.assertEqual(self.budget.used("stickland", self.clock[0]), 1)
+        published = json.loads(self.lease_file.read_text())["leases"]
+        self.assertEqual(len(published), 1)
+        self.assertEqual(published[0]["site"], "cn")
+        self.assertNotIn(NONCE_SENTINEL, json.dumps(published))
+        self.assertNotIn(TOKEN_SENTINEL, json.dumps(published))
+
+    def test_manual_stop_then_tick_cold_starts_next_generation(self):
+        first = self.start_first()
+        self.ctrl._retire(first, "manual_stop", self.clock[0], lost=False, successor=False)
+        self.assertFalse(first["successor_needed"])
+        snap = self.ctrl.reconcile()
+        self.assertEqual(snap["started"], 1)
+        rows = {rec["id"]: rec for rec in self.store.all()}
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[first["id"]]["status"], ml.LEASE_STOPPED)
+        new = rows["stickland/bridge-ms-stickland#g2"]
+        self.assertEqual(new["predecessor"], first["id"])
+        self.assertEqual(new["status"], ml.LEASE_STARTING)
+        self.assertEqual(new["site"], "cn")
+
+    def test_cold_start_requires_budget_headroom(self):
+        for acct in self.table.accounts:
+            for _ in range(self.max_deploys_per_day):
+                self.budget.consume(acct.slug, self.clock[0], self.max_deploys_per_day)
+        snap = self.ctrl.reconcile()
+        self.assertEqual(snap["started"], 0)
+        self.assertEqual(self.store.all(), [])
+        self.assertEqual(self.api.calls, [])
+        self.assertEqual(self.pusher.pushes, [])
+
+    def test_live_lease_blocks_cold_start(self):
+        self.start_first()
+        self.api.status_value = "running"
+        snap = self.ctrl.reconcile()
+        self.assertEqual(snap["started"], 0)
+        self.assertEqual(len(self.store.all()), 1)
+        self.assertEqual(self.api.count("deploy"), 1)
+
+    def test_pending_successor_suppresses_cold_start(self):
+        first = self.start_first()
+        self.ctrl._retire(first, "manual_stop", self.clock[0], lost=False, successor=True)
+        with mock.patch.object(self.ctrl, "_start_successors", return_value=0), mock.patch.object(
+            self.ctrl, "_start_cold", wraps=self.ctrl._start_cold
+        ) as cold:
+            snap = self.ctrl.reconcile()
+        cold.assert_not_called()
+        self.assertEqual(snap["started"], 0)
+        self.assertEqual(len(self.store.all()), 1)
+
+    def test_cold_start_never_exceeds_daily_deploy_cap(self):
+        for _ in range(self.max_deploys_per_day + 5):
+            snap = self.ctrl.reconcile()
+            self.assertEqual(snap["started"], 1)
+            for rec in self.store.all():
+                if rec["status"] in ml.LIVE_STATUSES:
+                    self.ctrl._retire(
+                        rec, "manual_stop", self.clock[0], lost=False, successor=False
+                    )
+        self.assertEqual(self.budget.used("stickland", self.clock[0]), 20)
+        self.assertEqual(self.budget.used("cozzy1146", self.clock[0]), 5)
+        self.assertEqual(len(self.store.all()), 25)
+
+
+# —— 8. CLI / 快照 ——
 
 
 class CliAndSnapshotTest(ControllerTestBase):

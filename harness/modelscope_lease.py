@@ -1813,6 +1813,34 @@ class ModelscopeLeaseController:
                 _log(f"successor_slow latency={latency}s target={self.cfg.successor_target_s}s")
         return started
 
+    def _start_cold(self, now: float) -> int:
+        """冷启动：账号零活租约且预算有余时起一个空间（每 tick 最多一个）。
+
+        12-03 那批 ``manual_stop`` 终态记录不置 ``successor_needed``，接班路径
+        不会接管它们。这里按账号维度补一个入口，仍复用 ``_start_lease`` 的
+        预算记账 / nonce 注入 / 租约发布 / 日志路径，不新开部署通道。
+        """
+        account = self._pick_account(now)
+        if account is None:
+            return 0
+        # 取该账号首槽最近一代作前任：保留历史终态记录，且已有空间走
+        # create 幂等（不再重复 build/push），直接 deploy 重建。
+        previous: dict[str, Any] | None = None
+        for rec in self.store.all():
+            if rec.get("account") != account.slug or _as_int(rec.get("slot")) != 0:
+                continue
+            if previous is None or _as_int(rec.get("generation")) > _as_int(
+                previous.get("generation")
+            ):
+                previous = rec
+        if self._start_lease(account, now, slot=0, predecessor=previous) is None:
+            return 0
+        _log(
+            f"cold_start account={account.slug} site={account.site} "
+            f"backend={backend_name(account, 0)}"
+        )
+        return 1
+
     def _publish_provider_status(self, now: float) -> None:
         """统一发布 provider 状态 JSON（冻结契约）：best-effort，失败不影响租约。
 
@@ -1870,10 +1898,17 @@ class ModelscopeLeaseController:
 
     def reconcile(self, now: float | None = None) -> dict[str, Any]:
         now = self._now() if now is None else float(now)
-        for rec in self.store.all():
+        records = self.store.all()
+        # 冷启动只看 tick 开始时的存量：本 tick 内刚死亡/退休的租约交给接班路径。
+        live_at_start = any(rec.get("status") in LIVE_STATUSES for rec in records)
+        for rec in records:
             if rec.get("status") in LIVE_STATUSES:
                 self._tick_lease(rec, now)
+        has_pending = any(rec.get("successor_needed") for rec in self.store.all())
         started = self._start_successors(now)
+        if started == 0 and not has_pending and not live_at_start:
+            # 零活租约 + 无接班任务（manual_stop 不置位）→ 冷起一个空间。
+            started = self._start_cold(now)
         try:
             self.store.publish(self.cfg.state_file, now)
         except (OSError, ValueError) as exc:  # noqa: BLE001 — 发布失败不影响租约
