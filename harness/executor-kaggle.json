@@ -4,7 +4,7 @@
  "note": "P0 草稿，未 apply。bridge 34fec3e 仅支持 kind=colab，故此处 kind=colab；P1 需 bridge 增加 kind=kaggle。端口由试绑选定：19013 已被 colab-e 占用，故 backend=19018 / proxy=19019 / relay=18882。",
  "kind": "colab",
  "proxy_port": 19019,
- "tunnel": "wss://kaggle-relay.stickland.top/v1/tunnel/register",
+ "tunnel": "wss://code.stickland.top/v1/tunnel/register-kaggle",
  "token_file": "~/.config/bridge/kaggle.token",
  "lease_file": "~/.config/bridge/kaggle-lease.json",
  "roots": [

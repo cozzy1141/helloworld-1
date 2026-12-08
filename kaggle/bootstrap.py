@@ -59,7 +59,7 @@ BRIDGE_BIN = os.environ.get("BRIDGE_BIN", "/usr/local/bin/bridge")
 BRIDGE_URL = os.environ.get("BRIDGE_URL", "")
 BRIDGE_SHA256 = os.environ.get("BRIDGE_SHA256", "").lower()
 RELAY_URL = os.environ.get(
-    "BRIDGE_RELAY_URL", "wss://kaggle-relay.stickland.top/v1/tunnel/register"
+    "BRIDGE_RELAY_URL", "wss://code.stickland.top/v1/tunnel/register-kaggle"
 )
 NAME = os.environ.get("BRIDGE_NAME", "kaggle")
 #: serve 注册名解析：explicit env > claim meta backend（显式映射）> 现默认。
