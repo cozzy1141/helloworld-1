@@ -151,6 +151,47 @@ WORKSPACE_SYNC_TIMEOUT_S = 300
 #: 同步时经 execute_code 写到远端 /work/gitcred-stage/.git-credentials。
 GIT_CREDENTIALS_SRC = "newapi/.secrets/git-credentials"
 GIT_CREDENTIALS_DST = "/work/gitcred-stage/.git-credentials"
+#: 迁移/轮换接管后的 staging 审计标记。远端只 stat 路径（存在/权限/大小），
+#: 绝不读凭据内容、不回传凭据值；ls-remote 只记 rc，stdout/stderr 一律丢弃。
+LEASE_STAGING_MARKER = "__LEASE_STAGING__"
+LEASE_STAGING_AUDIT_CODE = r'''
+import json, os, stat, subprocess
+_roots = []
+for _root in ("/work/credstage", "/work/gitcred-stage"):
+    for _rel in (".git-credentials", ".config/git/credentials", "credentials"):
+        _path = os.path.join(_root, _rel)
+        try:
+            _st = os.stat(_path)
+        except OSError:
+            continue
+        if stat.S_ISREG(_st.st_mode):
+            _roots.append({"path": _path, "mode": oct(_st.st_mode & 0o777), "bytes": _st.st_size})
+_worktree = os.path.isdir("/work") and (
+    os.path.isdir("/work/newapi")
+    or os.path.isdir("/work/.git")
+    or os.path.isfile("/work/.git")
+)
+_installed = None
+_dst = os.path.join(os.path.expanduser("~"), ".config", "git", "credentials")
+try:
+    _st = os.stat(_dst)
+    _installed = {"path": _dst, "mode": oct(_st.st_mode & 0o777), "bytes": _st.st_size}
+except OSError:
+    pass
+_env = dict(os.environ)
+_env["GIT_TERMINAL_PROMPT"] = "0"
+try:
+    _p = subprocess.run(
+        ["git", "ls-remote", "https://github.com/stickland1101/colab-lab.git", "HEAD"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, env=_env,
+    )
+    _ls_rc = _p.returncode
+except Exception:
+    _ls_rc = -1
+print("__LEASE_STAGING__ " + json.dumps({
+    "roots": _roots, "worktree": _worktree, "installed": _installed, "ls_remote_rc": _ls_rc,
+}, sort_keys=True))
+'''
 #: npm ci 后台日志（远端）。
 NPM_CI_LOG = "/tmp/npm-ci.log"
 #: 错误文本上限（字符）。2026-12-08 由 500 提到 4000：500 时 bootstrap
@@ -1879,6 +1920,111 @@ class LeaseManager:
             return False
         logger.info("gitcred_synced lease_id=%s bytes=%d", lease_id, len(raw))
         return True
+
+    def ensure_lease_staging(self, lease_id: str) -> dict[str, Any]:
+        """迁移/轮换接管的 git staging 门禁（lane 分发前调用）。
+
+        只针对 ``lease_id`` 这一个租约的 runtime：审计远端 staging 文件
+        （存在/权限/大小，绝不读凭据内容），缺失/失效时用既有安全通道
+        ``_sync_git_credentials`` 补投并复审；补不齐抛 LeaseError，明确阻断
+        lane 分发，绝不把 ls-remote rc=128 静默留给 Gate0。正常 bootstrap
+        路径（32bf479 的 create 预同步）不调用本方法。
+
+        返回值只含元数据（文件数/worktree/ls-remote rc），不含凭据值。
+        """
+        rec = self.store.find_lease(lease_id)
+        if rec is None:
+            raise LeaseNotFound(f"租约不存在：{lease_id}")
+        live = dict(self._live.get(lease_id) or {})
+        backend_name = str(rec.get("name") or self.cfg.name)
+        proxy_url = live.get("proxy_url") or ""
+        proxy_token = live.get("proxy_token") or ""
+        access_token = live.get("access_token") or live.get("token") or ""
+        kernel_id = live.get("kernel_id") or ""
+        endpoint = live.get("endpoint") or ""
+        if not kernel_id and self._effective_maint_policy() != "bridge":
+            raise LeaseError(
+                f"租约 {lease_id} 无 live kernel，无法校验 git staging",
+                "git_staging_unavailable",
+            )
+
+        def _audit() -> dict[str, Any]:
+            stdout, _stderr, rc = self._maint_execute_code(
+                backend_name,
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                LEASE_STAGING_AUDIT_CODE,
+                timeout=60,
+                access_token=access_token,
+                endpoint=endpoint,
+            )
+            if rc != 0:
+                raise LeaseError(
+                    f"租约 {lease_id} staging 审计失败 rc={rc}",
+                    "git_staging_audit_failed",
+                )
+            raw = _marker(stdout or "", LEASE_STAGING_MARKER)
+            if not raw:
+                raise LeaseError(
+                    f"租约 {lease_id} staging 审计无返回（lane Gate0 不可判定）",
+                    "git_staging_audit_failed",
+                )
+            try:
+                data = json.loads(raw)
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise LeaseError(
+                    f"租约 {lease_id} staging 审计结果不可解析：{type(exc).__name__}",
+                    "git_staging_audit_failed",
+                ) from exc
+            return data if isinstance(data, dict) else {}
+
+        def _ready(data: dict[str, Any]) -> bool:
+            roots = data.get("roots")
+            has_cred = isinstance(roots, list) and any(
+                isinstance(item, dict)
+                and str(item.get("path") or "").startswith(
+                    ("/work/credstage", "/work/gitcred-stage")
+                )
+                and int(item.get("bytes") or 0) > 0
+                for item in roots
+            )
+            return bool(has_cred and data.get("worktree") and data.get("ls_remote_rc") == 0)
+
+        data = _audit()
+        if not _ready(data):
+            # 自动补 staging：走既有安全通道把凭据投到 /work/gitcred-stage，
+            # 再复审一次。补不齐时下面明确报错，不静默放行。
+            self._sync_git_credentials(lease_id, live, backend_name=backend_name)
+            data = _audit()
+        if not _ready(data):
+            raise LeaseError(
+                "租约 %s git staging 缺失/失效：cred_files=%s worktree=%s "
+                "installed=%s ls_remote_rc=%s（不向 lane 放行 rc=128）"
+                % (
+                    lease_id,
+                    len(data.get("roots") or []),
+                    bool(data.get("worktree")),
+                    bool(data.get("installed")),
+                    data.get("ls_remote_rc"),
+                ),
+                "git_staging_missing",
+            )
+        summary = {
+            "lease_id": lease_id,
+            "cred_files": len(data.get("roots") or []),
+            "worktree": bool(data.get("worktree")),
+            "installed": bool(data.get("installed")),
+            "ls_remote_rc": data.get("ls_remote_rc"),
+        }
+        logger.info(
+            "lease_staging_ready lease_id=%s cred_files=%s worktree=%s ls_remote_rc=%s",
+            lease_id,
+            summary["cred_files"],
+            summary["worktree"],
+            summary["ls_remote_rc"],
+        )
+        return summary
 
     def _start_npm_ci(self, lease_id: str, live: dict, *, backend_name: str = "") -> bool:
         """在远端 /work/newapi 后台跑 npm ci（不阻塞，失败只记 warning）。

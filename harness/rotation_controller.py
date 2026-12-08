@@ -211,6 +211,8 @@ ALERT_REPEAT_LIMITED_KINDS = frozenset(
     {
         "successor_failed",
         "successor_stuck",
+        # staging 补不齐时每 tick 都会重试并告警，必须限频。
+        "successor_staging_failed",
         "min_serving_unmet",
         "lease_unreachable",
         "primary_port_migration_unverified",
@@ -1452,6 +1454,10 @@ class RotationController:
         self._disk_alert_level: dict[str, str] = {}
         self._proxy_generation = 0
         self._proxy_target = ""
+        #: 迁移/轮换 staging 门禁：backend -> 待修好的 lease_id。被拦住的
+        #: backend 在 staging 复审通过前拒绝切 target（含 ClearDraining /
+        #: _ensure_proxy_target 的后续切靶），每 tick 重试直到就绪。
+        self._staging_blocked: dict[str, str] = {}
         #: 代理 control v2：targets = 轮转 target + pool 后端；mode 记录
         #: single/pool。旧代理只读 target/generation，v2 字段向后兼容。
         self._proxy_targets: list[str] = []
@@ -3431,6 +3437,15 @@ class RotationController:
 
     def _set_proxy_target(self, target: str, now: float) -> bool:
         """轮转单 target 路径：切 target，同时保留已入池的 pool 后端。"""
+        if target in self._staging_blocked:
+            # staging 未就绪的租约绝不能成为 lane 分发目标。告警已在接管/
+            # 复审处记录，这里只拒绝写 control，不重复刷屏。
+            logger.warning(
+                "rotation staging gate blocks proxy target=%s lease_id=%s",
+                target,
+                self._staging_blocked[target],
+            )
+            return False
         if (
             target not in self.proxy_upstreams()
             and target != self._proxy_target
@@ -3741,6 +3756,8 @@ class RotationController:
         """跑一轮决策 + 执行（enabled=false 时只算 plan、不执行）。"""
         now = self.now() if now is None else float(now)
         self._reload_config()
+        # staging 门禁被拦住的 backend 每 tick 复审；就绪后自动放行 target。
+        self._retry_blocked_staging(now)
         # 人工/外部代理写入可能比控制器内存视图新（2026-12-08：8665/colab-i
         # vs 8664/colab-a）。决策前先同步，否则下一 tick 会写回坏 target。
         self._refresh_proxy_view_from_control()
@@ -3985,6 +4002,54 @@ class RotationController:
         ledger = self._ledgers.setdefault(account, rot.UsageLedger())
         return rot.budget_exhausted_reason(ledger.snapshot(now), budget, self.config) or ""
 
+    def _ensure_takeover_staging(
+        self, lease_id: str, backend: str = ""
+    ) -> tuple[bool, str]:
+        """接管后、切代理目标（lane 分发）前的 git staging 门禁。
+
+        只有实现了 ``ensure_lease_staging`` 的 manager 才受门禁约束；老测试桩
+        /非租约 provider 没有这个能力时保持原行为（兼容回退），不把“未接线”
+        误判成 staging 失败。真 LeaseManager 上补不齐会抛错，这里转成显式
+        告警 + 拒绝切 target，不让 rc=128 静默流到 lane Gate0。
+        """
+        ensure = getattr(self.lease_manager, "ensure_lease_staging", None)
+        if not callable(ensure):
+            return True, "not-applicable"
+        try:
+            ensure(lease_id)
+            if backend:
+                self._staging_blocked.pop(backend, None)
+            return True, "ok"
+        except Exception as exc:  # noqa: BLE001 — 转成显式告警，绝不静默放行
+            if backend:
+                self._staging_blocked[backend] = lease_id
+            code = getattr(exc, "error_code", "") or type(exc).__name__
+            return False, f"{code}: {exc}"
+
+    def _retry_blocked_staging(self, now: float) -> None:
+        """每 tick 复审被 staging 门禁拦住的 backend，就绪后自动放行。
+
+        enabled=false 是 dry-run：不执行动作、不写代理控制文件，也不能因复审
+        去远端补投凭据（那会产生真实副作用）。
+        """
+        if not self.config.enabled:
+            return
+        for backend, lease_id in list(self._staging_blocked.items()):
+            ok, why = self._ensure_takeover_staging(lease_id, backend)
+            if ok:
+                logger.info(
+                    "rotation staging gate cleared backend=%s lease_id=%s",
+                    backend,
+                    lease_id,
+                )
+                continue
+            self._record_alert(
+                "successor_staging_failed",
+                f"租约 {lease_id} git staging 仍不可用：{why}，继续拦住代理目标 {backend!r}",
+                lease_id=lease_id,
+                backend=backend,
+            )
+
     def _execute_one(
         self,
         action: Any,
@@ -4064,7 +4129,24 @@ class RotationController:
                 "role": rot.ROLE_ACTIVE,
                 "status_after": (rec or {}).get("status"),
             }
-            self._set_proxy_target(action.backend, now)
+            # 2026-12-09 staging 墙：promote = 租约接管，_set_proxy_target = lane
+            # 分发。分发前必须校验/补齐该租约的 /work/credstage + /work worktree
+            # + 凭据；补不齐明确告警且不切 target，禁止把 ls-remote rc=128
+            # 静默交给 lane Gate0。bootstrap 正常路径（32bf479）不经过这里。
+            staged, staging_why = self._ensure_takeover_staging(
+                action.lease_id, str(action.backend or "")
+            )
+            detail["staging"] = "ok" if staged else staging_why
+            if not staged:
+                self._record_alert(
+                    "successor_staging_failed",
+                    f"租约 {action.lease_id} 接管后 git staging 校验失败："
+                    f"{staging_why}，拒绝切代理目标（lane 不放行）",
+                    lease_id=action.lease_id,
+                    backend=action.backend,
+                )
+            else:
+                self._set_proxy_target(action.backend, now)
             # 只有“warm 后继接管”才算 successor 根因消失。pool 成员被提拔成
             # active 是容量接管，不证明 successor 选号/拉起链路恢复；旧实现
             # 无条件清窗，L5R3 02:47:41 的“windows cleared”就是这么把
