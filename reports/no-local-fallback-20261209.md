@@ -26,3 +26,7 @@ TestRewriteArgsAddsNoLocalFallback PASS（追加 + 不重复）；go vet PASS。
 
 合并→GHCR 车→注册表 7 agent spec 重存（args 带新 flag，回读核验）→
 诊断复跑（须绑定租约或排队，永不沙箱）→QP attempt7。
+
+## 5. 合并对账（2026-12-09）
+
+租约双侧：main go test rc0；branch go test rc0；失败集对称差 0。
