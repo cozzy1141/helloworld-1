@@ -35,3 +35,37 @@ gen8 已 manual_stop 退役，gen9 四台 QUEUED（预算 4/20，预计 14:12-15
 | colab.uglycat.cc/v1/tunnel/register | 400 | 101 | 活（Colab 专用） |
 | code.stickland.top/v1/tunnel/register-colab | 200 HTML 前端兜底 | — | 非 WS 路由，不可用作 tunnel |
 | code.stickland.top/v1/tunnel/register-unknownxyz、/nope | 200 HTML 前端兜底 | — | 非 WS 路由 |
+
+全仓 `grep kaggle-relay / colab-relay / *.stickland.top` 命中逐项处置：
+
+| 位置 | 性质 | 处置 |
+|---|---|---|
+| harness/executor-kaggle.json:7 | kaggle tunnel 字段 | 改为 register-kaggle |
+| kaggle/bootstrap.py:62 | BRIDGE_RELAY_URL 默认值 | 改为 register-kaggle |
+| harness/executor_lease.py:91 | DEFAULT_RELAY_URL 默认值 | 改为 code 通用 register（见 §3 取舍） |
+| harness/admin_app.py:626 backend_tunnel | kaggle 末级回退 | 新增 kaggle 专用兜底常量 |
+| harness/modelscope_lease.py:246 | relay_fallback 默认值 | 改为 code 通用 register |
+| docs/EXECUTOR.md:20/23/179/288 | 用户-facing URL 示例 | 改为存活端点，标注死主机 |
+| tests/test_claim.py:580 | `kaggle-relay.example` 测试夹具（非 stickland.top） | 保留 |
+| harness/deploy_cf.py:414、tests/test_deploy_cf_routes.py:38/46 | `--route` 语法示例/夹具，非 tunnel 默认值 | 保留 |
+| reports/nonce-claim-20261202.md:42/61/149 | 历史报告 | 保留（记录原状） |
+
+结论：**代码与配置中已无指向无 DNS 记录主机的 tunnel 默认值**（测试/历史文档中的死主机名仅作负面断言或史料）。
+
+## 3. 改动文件与双语境取舍
+
+改动文件：
+- `harness/executor-kaggle.json`、`kaggle/bootstrap.py`：kaggle 两处值统一到 `wss://code.stickland.top/v1/tunnel/register-kaggle`。
+- `harness/executor_lease.py`：`DEFAULT_RELAY_URL` 改为 `wss://code.stickland.top/v1/tunnel/register`（通用 register，DNS 正常、WS 101）；
+  新增 `DEFAULT_KAGGLE_RELAY_URL = wss://code.stickland.top/v1/tunnel/register-kaggle`。
+- `harness/admin_app.py`：`backend_tunnel()` 在配置文件缺失且 `backend == "kaggle"` 时返回 kaggle 专用兜底，
+  绝不落回 Colab/通用端点。
+- `harness/modelscope_lease.py`、`docs/EXECUTOR.md`：清理死主机默认值/建议值。
+- `tests/test_kaggle_tunnel_host_20261208.py`：新增 6 条确定性断言。
+
+取舍说明：`DEFAULT_RELAY_URL` 同时服务 Colab（`LeaseConfig.relay_url` 默认）与 admin `backend_tunnel()`
+末级回退（含 kaggle）。把它设成 `register-kaggle` 会让 Colab 租约注册错端点；保留死主机更不行。
+双语境安全值取 **code-host 通用 `wss://code.stickland.top/v1/tunnel/register`**（存活、WS 101），
+Colab 的专用存活端点仍由 `executor-colab.json` / `relay-backends/*.json`（`colab.uglycat.cc`）与
+`run_lab.sh` 显式 `--lease-relay-url` 提供；kaggle 语境则由专用配置 + `backend_tunnel` 专用兜底
+强制落到 `register-kaggle`。
