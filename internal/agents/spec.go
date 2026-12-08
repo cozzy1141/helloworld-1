@@ -106,6 +106,7 @@ func RenderAntigravitySpec(registryID string) ([]byte, error) {
 		"-log",
 		"-mcp-wrapper", "/work/.bridge/bin/codeg-mcp",
 		"-fallback",
+		"-no-local-fallback",
 		"--",
 	)
 	args = append(args, d.ACPArgs...)
@@ -294,6 +295,19 @@ func rewriteArgs(args []string, d Driver) []string {
 		default:
 			out = append(out, a)
 		}
+	}
+	// 2026-12-09 工具路由修复：远端 agent 禁止本地 adapter 回退。本地回退
+	// 在 codeg 沙箱文件系统运行 adapter（无 /work、非租约 host），pi 的
+	// bash 落点错误且证据不可信；无租约时应走延迟绑定排队而非沙箱运行。
+	sawNoLocalFallback := false
+	for _, a := range out {
+		if a == "-no-local-fallback" {
+			sawNoLocalFallback = true
+			break
+		}
+	}
+	if !sawNoLocalFallback {
+		out = append(out, "-no-local-fallback")
 	}
 	// 模板没有 -env 时补上驱动的认证白名单：acp-remote 只转发 -env 列出的键，
 	// 缺了它认证 key 永远到不了远端 adapter（opencode 模板正好没有 -env）。

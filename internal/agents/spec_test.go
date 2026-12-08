@@ -385,3 +385,29 @@ func TestApplyAcpRemoteGOMEMLimitNil(t *testing.T) {
 		t.Errorf("nil env 未补默认值: %v", env)
 	}
 }
+
+func TestRewriteArgsAddsNoLocalFallback(t *testing.T) {
+	// 2026-12-09：远端 spec 必须带 -no-local-fallback，禁止沙箱本地回退。
+	args := []string{"-cwd", "/tmp", "-backend", "colab", "-adapter", "/work/x.cjs", "-log", "-fallback", "-set", "K=V"}
+	out := rewriteArgs(args, Driver{AdapterPath: "/work/pi-acp-pkg.cjs"})
+	found := false
+	for _, a := range out {
+		if a == "-no-local-fallback" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("rewriteArgs 输出缺少 -no-local-fallback: %v", out)
+	}
+	// 已带该 flag 时不重复追加。
+	out2 := rewriteArgs(out, Driver{AdapterPath: "/work/pi-acp-pkg.cjs"})
+	n := 0
+	for _, a := range out2 {
+		if a == "-no-local-fallback" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("-no-local-fallback 应恰出现 1 次，实际 %d: %v", n, out2)
+	}
+}
