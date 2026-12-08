@@ -22,3 +22,24 @@ A	reports/modelscope-studioapi-diag-20261208.md
 M	tests/test_modelscope_lease.py
 ```
 - diff 新增行 202 行；密钥模式命中总数 0（PAT/token/AKIA/私钥头/Bearer 各类均为 0）。
+## M2 bilateral 全量（通过）
+- 两侧全新 detached worktree：main tree=78a2429fc73234a88802ae949181350eec124800；merge tree=9d6196391a83c453f5a9fabc7183190dc4e2c7af（与 M1 合入树一致）。
+- 命令 `python -m pytest -q --tb=no`；`setsid nohup` 后台脱离，日志/rc 分离，轮询至两进程退出。
+- MAIN_RC=1；MAIN SUMMARY: `25 failed, 1464 passed, 8 skipped, 66 subtests passed in 642.92s (0:10:42)`
+- MERGE_RC=1；MERGE SUMMARY: `25 failed, 1468 passed, 8 skipped, 66 subtests passed in 651.54s (0:10:51)`
+- 失败集各 25 行；merge 侧多出的 4 passed 为新增针对性测试。
+- SYMDIFF_RC=0；SYMDIFF_COUNT=0；`diff -u main.sorted merge.sorted` 空。
+- 双侧 rc+symdiff 原文：
+```
+MAIN_RC=1
+MERGE_RC=1
+SYMDIFF_RC=0
+SYMDIFF_COUNT=0
+```
+SYMDIFF_CONTENT=<EMPTY>
+
+- SYMDIFF VERBATIM（下方代码块为空即双侧失败集逐字一致）：
+```
+```
+- 真实 test-failure=0；无 flake 迹象，未触发同 blob 隔离复跑条件。
+- 环境类失败双侧一致才排除：抽样 2 项经两侧同参数复跑，归一化工作树路径后差异 0；证据为 `ModuleNotFoundError: No module named 'mcp_server_colab_exec'` 与 `PosixPath('/tmp/.config/colab-lab') != PosixPath('/root/.config/colab-lab')`。
