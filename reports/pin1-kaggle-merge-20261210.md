@@ -69,3 +69,19 @@ merged-test.rc=0
 - preflight 行: premise `ok .../internal/preflight 18.420s`;
   merged `ok .../internal/preflight 18.653s` (含新增 pin_kaggle_pool_test.go)。
 M2 结论: 双边全绿 (vet 0/0, test 0/0)
+
+## M2b 失败集 symdiff 与分类
+- 提取: `grep -E "^(--- FAIL:|    --- FAIL:|FAIL github\\.com/)" <log>`
+  premise 原始失败集: 空 (grep_rc=1); merged 原始失败集: 空 (grep_rc=1)。
+- 原始 `comm -3 premise-fails.sorted merged-fails.sorted` 输出: 空, comm_rc=0。
+- 原始 `diff -u premise-fails merged-fails` 输出: 空, diff_rc=0。
+- 归一化(去 duration 再 sort, 两侧均 52 行): `comm -3` 空 comm_rc1=0;
+  `diff -u` 空 diff_rc=0; `comm -23`/`comm -13` 均空。
+- 即 raw 与 normalized(包状态) symdiff 均为空, 且双边全绿满足放行条件。
+- script-error 分类 grep
+  `build failed|[setup failed]|panic:|signal: killed|cannot find package|undefined:|syntax error|test timed out`
+  四日志(premise/merged x vet/test)逐项计数均 0 -> script-error=0。
+- test-failure: 两侧均 0 条 `--- FAIL` -> test-failure=0。
+- 无 flake 隔离复跑必要 (无红可证伪, symdiff 本就为空); 未改断言/无 Skip/
+  无 sleep/retry 注入; 每侧全量单次运行 (`-count=1`), 顺序跑避免资源干扰。
+M2b 结论: PASS (symdiff 空, 全绿, script-error 0 / test-failure 0)
