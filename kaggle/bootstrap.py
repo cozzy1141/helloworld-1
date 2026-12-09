@@ -47,6 +47,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -131,6 +132,27 @@ CLAIM_NAME_SOURCE = "fallback"
 
 DEFAULT_ARTIFACT_CACHE = "/work/.cache/bridge/artifacts"
 DEFAULT_ARTIFACT_MANIFEST = "/work/.colab-lab/manifest.json"
+
+#: pi ACP 适配器双文件（与 ``harness/artifacts-colab.json`` 的 pi-acp-pkg 条目同源）：
+#: cjs 是 CJS bundle，直接作 .mjs 跑会报 "require is not defined"，故 bootstrap
+#: 在 cjs 下载并 sha 校验通过后自生成 mjs wrapper（0755，适配器按可执行文件
+#: 直接 execve）。本文件是 Kaggle script kernel 的单文件 ``script.py``，kernel
+#: 侧无 harness 包可 import，故 ``PI_ACP_MJS_SOURCE`` 为
+#: ``harness/modelscope_lease.py`` 中同名模板的逐字副本；
+#: ``tests/test_kaggle_bootstrap_pi_acp_mjs.py`` 以 335B 字面量 + 魔搭模板
+#: 双钉住防漂移。
+PI_ACP_PKG_CJS = "/work/pi-acp-pkg.cjs"
+PI_ACP_PKG_MJS = "/work/pi-acp-pkg.mjs"
+PI_ACP_MJS_SOURCE = """#!/usr/bin/env node
+// 由 modelscope bootstrap 生成：pi-acp-pkg 是 CJS bundle，
+// 直接作 .mjs 运行会报 "require is not defined"，故用 createRequire 加载。
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const pkg = require('@@CJS@@');
+
+export default pkg;
+"""
 
 _START = time.time()
 _STATE = {"child": None, "stopping": False}
@@ -664,7 +686,7 @@ def ensure_bridge() -> str:
     return "downloaded"
 
 
-# —— 5) 工件（adapter/CLI，可选、单个失败不阻断）——
+# —— 5) 工件（adapter/CLI，可选、单个失败不阻断；pi-acp-pkg 例外：硬失败）——
 
 
 def _artifact_doc() -> dict:
@@ -756,6 +778,84 @@ def _install_file(src: str, dest: str) -> None:
     os.replace(tmp, dest)
 
 
+def _pi_acp_mjs_path_for(cjs_path: str) -> str:
+    if cjs_path.endswith(".cjs"):
+        return cjs_path[: -len(".cjs")] + ".mjs"
+    return cjs_path + ".mjs"
+
+
+def _is_pi_acp_pkg_artifact(name: str, dest: str = "") -> bool:
+    return (
+        name == "pi-acp-pkg"
+        or dest == PI_ACP_PKG_CJS
+        or os.path.basename(dest) == "pi-acp-pkg.cjs"
+    )
+
+
+def ensure_pi_acp_mjs_wrapper(cjs_path=None, mjs_path=None) -> str:
+    """由已就绪的 cjs 生成 mjs wrapper 并校正 0755；内容一致时幂等不重写。
+
+    cjs 缺失或写盘失败抛 RuntimeError（消息含 ``pi-acp-pkg.mjs wrapper``）——
+    调用方把失败转成 ``fatal-`` 状态后由 ``ensure_artifacts`` 硬失败
+    （``fail()`` → 非零退出），绝不静默跳过：缺 mjs 时 bridge 会话会在
+    initialize 前失败。路径缺省读模块级常量；显式 cjs 路径的 mjs 落同目录
+    ``.mjs``。
+    """
+    cjs_path = str(cjs_path or PI_ACP_PKG_CJS)
+    if not mjs_path:
+        mjs_path = (
+            PI_ACP_PKG_MJS
+            if cjs_path == PI_ACP_PKG_CJS
+            else _pi_acp_mjs_path_for(cjs_path)
+        )
+    mjs_path = str(mjs_path)
+    if not os.path.isfile(cjs_path):
+        raise RuntimeError("pi-acp-pkg.mjs wrapper: cjs 不存在: %s" % cjs_path)
+    source = PI_ACP_MJS_SOURCE.replace("@@CJS@@", cjs_path)
+    tmp = mjs_path + ".tmp"
+    try:
+        parent = os.path.dirname(os.path.abspath(mjs_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        try:
+            with open(mjs_path, encoding="utf-8") as f:
+                current = f.read()
+        except OSError:
+            current = None
+        if current != source:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(source)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, mjs_path)
+        if stat.S_IMODE(os.stat(mjs_path).st_mode) != 0o755:
+            os.chmod(mjs_path, 0o755)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise RuntimeError(
+            "pi-acp-pkg.mjs wrapper 生成失败: %s: %s" % (type(exc).__name__, exc)
+        ) from exc
+    return mjs_path
+
+
+def _ensure_pi_acp_mjs_if_cjs_present() -> None:
+    """清单无 pi-acp-pkg 条目时：默认 cjs 已在位则补齐 mjs，否则不凭空失败。
+
+    生成失败同样硬失败（fail），与有条目路径同纪律。
+    """
+    if not os.path.isfile(PI_ACP_PKG_CJS):
+        return
+    try:
+        ensure_pi_acp_mjs_wrapper()
+    except Exception as exc:  # noqa: BLE001 — 统一转硬失败，消息不含秘密
+        fail(
+            "pi-acp-pkg mjs wrapper 硬失败: fatal-pi-acp-mjs-error: %s: %s"
+            % (type(exc).__name__, str(exc)[:160])
+        )
+
+
 def _ensure_artifact(a: dict) -> str:
     name = str(a.get("name") or "").strip()
     if not name:
@@ -786,25 +886,46 @@ def _ensure_artifact(a: dict) -> str:
             _install_tar(cache_file, dest_dir, members)
             return "downloaded"
         dest = str(a.get("dest") or "")
+        is_pi_acp = _is_pi_acp_pkg_artifact(name, dest)
         if not dest:
-            return "error:bad-manifest"
+            return "fatal-pi-acp-mjs-error:bad-manifest" if is_pi_acp else "error:bad-manifest"
         if expected and os.path.exists(dest) and sha256_file(dest) == expected:
+            if is_pi_acp:
+                ensure_pi_acp_mjs_wrapper(dest)
             return "cached"
         cache_file = os.path.join(cache_dir, "sha256", expected) if expected else ""
         if cache_file and os.path.exists(cache_file) and sha256_file(cache_file) == expected:
             _install_file(cache_file, dest)
+            if is_pi_acp:
+                ensure_pi_acp_mjs_wrapper(dest)
             return "cache-hit"
         tmp = os.path.join("/tmp", "artifact-" + name)
         got = download(url, tmp)
         if expected and got != expected:
+            if is_pi_acp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                return "fatal-sha-mismatch expected=%s actual=%s" % (expected, got)
             return "sha-mismatch"
         cache_file = os.path.join(cache_dir, "sha256", got)
         os.makedirs(os.path.dirname(cache_file), mode=0o700, exist_ok=True)
         shutil.copyfile(tmp, cache_file)
         os.unlink(tmp)
         _install_file(cache_file, dest)
+        if is_pi_acp:
+            ensure_pi_acp_mjs_wrapper(dest)
         return "downloaded"
     except Exception as exc:
+        if _is_pi_acp_pkg_artifact(name, str(a.get("dest") or "")):
+            # pi-acp-pkg 硬失败纪律（与 Colab sha 守卫同口径）：wrapper 生成
+            # 失败记 fatal-pi-acp-mjs-*，cjs 下载/安装失败记 fatal-pi-acp-pkg-*；
+            # ensure_artifacts 写 manifest 后 fail() 非零退出，不静默放行。
+            if "pi-acp-pkg.mjs wrapper" in str(exc):
+                return "fatal-pi-acp-mjs-error: " + str(exc)[:160]
+            return "fatal-pi-acp-pkg-error:%s: %s" % (
+                type(exc).__name__, str(exc)[:120])
         state = "error:" + type(exc).__name__ + ": " + str(exc)[:120]
         return ("required-" + state) if a.get("required") else state
 
@@ -813,6 +934,7 @@ def ensure_artifacts() -> dict:
     doc = _artifact_doc()
     rows = doc.get("artifacts") or []
     if not rows:
+        _ensure_pi_acp_mjs_if_cjs_present()
         return {"skipped": True}
     cache_dir = str(doc.get("cache_dir") or DEFAULT_ARTIFACT_CACHE)
     manifest_path = str(doc.get("manifest_path") or DEFAULT_ARTIFACT_MANIFEST)
@@ -831,6 +953,15 @@ def ensure_artifacts() -> dict:
         os.replace(manifest_path + ".tmp", manifest_path)
     except OSError:
         pass
+    fatal = [
+        "%s:%s" % (k, v) for k, v in results.items() if str(v).startswith("fatal-")
+    ]
+    if fatal:
+        # 硬失败：manifest 已落盘留证，非零退出 → 控制面把租约标失败。
+        # 只含工件名与状态/sha（fatal-sha-mismatch 带期望/实际 sha），不含秘密。
+        fail("pi-acp-pkg mjs wrapper 硬失败: " + "; ".join(fatal))
+    if "pi-acp-pkg" not in results:
+        _ensure_pi_acp_mjs_if_cjs_present()
     bad = [k for k, v in results.items() if str(v).startswith("required-")]
     if bad:
         log("必需工件失败：%s（继续，不阻断 pi）" % ",".join(bad))
