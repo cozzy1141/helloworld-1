@@ -41,6 +41,7 @@ dry-run——每 tick 用 enabled=true 的语义算 plan、写状态文件，不
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
@@ -63,6 +64,60 @@ import relay_policy
 import rotation as rot
 
 logger = logging_setup.get_logger("rotation")
+
+#: 回收周期：rotation 循环每小时做一次 gc + malloc_trim（memfix r2）。
+TRIM_INTERVAL_S = 3600.0
+
+
+def _rss_mb(status_path: str = "/proc/self/status") -> int | None:
+    """读 /proc/self/status 的 VmRSS 换算成 MB；读不到返回 None（不抛）。"""
+    try:
+        with open(status_path, encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) // 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _load_libc():
+    """定位 libc（glibc）；找不到返回 None（非 glibc 平台安全降级）。"""
+    import ctypes
+    import ctypes.util
+
+    name = ctypes.util.find_library("c")
+    if not name:
+        return None
+    return ctypes.CDLL(name)
+
+
+def malloc_trim() -> bool:
+    """glibc malloc_trim(0)；不可用/失败时 no-op 并记 debug 日志，绝不抛。"""
+    try:
+        libc = _load_libc()
+        if libc is None:
+            logger.debug("malloc_trim unavailable: libc not found")
+            return False
+        fn = getattr(libc, "malloc_trim", None)
+        if fn is None:
+            logger.debug("malloc_trim unavailable: symbol missing (non-glibc)")
+            return False
+        fn(0)
+        return True
+    except Exception as exc:  # noqa: BLE001 — 回收失败不影响轮换
+        logger.debug("malloc_trim no-op: %s", exc)
+        return False
+
+
+def gc_and_trim() -> int | None:
+    """一次回收：gc.collect() + malloc_trim(0)，返回回收后的 rss_mb。"""
+    gc.collect()
+    malloc_trim()
+    return _rss_mb()
+
 
 # —— 用户拍板的参数默认值（见模块 docstring）——
 DEFAULT_LEAD_S = 3600.0
@@ -4547,6 +4602,7 @@ class RotationController:
             "updated": now,
             "enabled": bool(self.config.enabled),
             "executed": executed,
+            "rss_mb": _rss_mb(),
             "config": {
                 "lead_s": self.config.lead_s,
                 "window_s": self.config.window_s,
@@ -4631,6 +4687,20 @@ class RotationController:
         }
         self._state = doc
         self._write_json_deferred(self.state_path, doc, "rotation state")
+        logger.info(
+            "rotation tick executed=%s reason=%s actions=%d rss_mb=%s",
+            executed,
+            plan.reason,
+            len(plan.actions),
+            doc["rss_mb"],
+            extra=logging_setup.make_extra(
+                event="rotation_tick",
+                rss_mb=doc["rss_mb"],
+                executed=executed,
+                reason=plan.reason,
+                actions=len(plan.actions),
+            ),
+        )
 
     def snapshot(self) -> dict[str, Any]:
         """最近一次 tick 的状态（admin overview / UI 读它，不另起状态源）。"""
@@ -4646,6 +4716,7 @@ class RotationController:
             "updated": self.now(),
             "enabled": bool(self.config.enabled),
             "executed": False,
+            "rss_mb": _rss_mb(),
             "config": {
                 "lead_s": self.config.lead_s,
                 "window_s": self.config.window_s,
@@ -4718,8 +4789,21 @@ class RotationController:
         interval = max(1.0, float(self.tick_interval_s))
         step = max(0.1, min(EXECUTOR_EVENTS_WATCH_INTERVAL_S, interval))
         next_tick = self.now() + interval
+        next_trim = self.now() + TRIM_INTERVAL_S
         while not self._stop.is_set():
             now = self.now()
+            # 每小时回收一次：gc + glibc malloc_trim，压住 arena/pymalloc 留存。
+            if now >= next_trim:
+                try:
+                    rss = gc_and_trim()
+                    logger.info(
+                        "rotation gc+malloc_trim rss_mb=%s",
+                        rss,
+                        extra=logging_setup.make_extra(event="rotation_gc_trim", rss_mb=rss),
+                    )
+                except Exception as exc:  # noqa: BLE001 — 回收失败不能杀掉线程
+                    logger.warning("rotation gc/trim failed error=%s", exc)
+                next_trim = self.now() + TRIM_INTERVAL_S
             if now >= next_tick:
                 try:
                     self.tick(now)

@@ -221,6 +221,14 @@ class ControllerTest(unittest.TestCase):
         except (OSError, json.JSONDecodeError):
             return None
 
+    def test_tick_state_and_log_include_rss_mb(self):
+        mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 100)])
+        ctl = self._controller(mgr)
+        with self.assertLogs("colab_lab.rotation", level="INFO") as logs:
+            ctl.tick(NOW)
+        self.assertIn("rss_mb", self._state(), "tick 状态应带 rss_mb")
+        self.assertIn("rotation tick", "\n".join(logs.output), "tick 日志应带 rss_mb")
+
     def test_disabled_is_dry_run(self):
         write_config(self.config_path, enabled=False)
         mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 100)])

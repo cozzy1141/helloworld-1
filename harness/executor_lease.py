@@ -41,6 +41,7 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -159,6 +160,11 @@ WORKSPACE_PATHS = (
     "newapi/.git",
 )
 WORKSPACE_CHUNK_CHARS = 131072  # base64 分片，每片 128KB
+#: 流式上传每片读取的原始字节数：与 WORKSPACE_CHUNK_CHARS 对齐（96KB 原始
+#: ≈ 128K b64 字符）。每片必须是 3 的倍数，逐片 b64 拼接后才等于整段 b64。
+WORKSPACE_CHUNK_RAW_BYTES = (WORKSPACE_CHUNK_CHARS // 4) * 3
+#: 连续上传多少片后复核一次租约 / kernel 存活（避免每片都多打一次探针）。
+WORKSPACE_UPLOAD_BATCH = 8
 WORKSPACE_SYNC_TIMEOUT_S = 300
 #: git 凭证源（相对 WORKSPACE_SRC_ROOT）：容器只挂载了 newapi 目录，
 #: 读不到宿主 ~/.git-credentials。宿主侧把凭证副本放到
@@ -731,6 +737,55 @@ def default_workspace_fetch(root: str = WORKSPACE_SRC_ROOT) -> bytes:
     return r.stdout
 
 
+def default_workspace_fetch_to_file(root: str = WORKSPACE_SRC_ROOT) -> str:
+    """同 default_workspace_fetch，但把 tar 的 stdout 流式写进临时文件。
+
+    memfix r2：旧实现用 ``subprocess.run(capture_output=True)`` 把整包 tar
+    bytes（newapi 约 22.5MB）读进内存，再叠加 base64 文本（约 30MB）与
+    subprocess 的管道副本，单次同步峰值 +82MB。这里让 tar 直接落盘，上传时
+    再按片读文件，整条链路不再持有全量 tar / b64。
+
+    返回临时文件路径；失败时删除临时文件并抛出带上下文的 RuntimeError。
+    调用方负责在 finally 里删除返回的文件。
+    """
+    src_root = Path(root).expanduser()
+    missing = [p for p in WORKSPACE_PATHS if not (src_root / p).exists()]
+    if missing:
+        raise RuntimeError(f"workspace source missing: {', '.join(missing)} under {src_root}")
+    cmd = [
+        "tar",
+        "-czf",
+        "-",
+        "-C",
+        str(src_root),
+        "--exclude=node_modules",
+        "--exclude=*/node_modules",
+        "--",
+        *WORKSPACE_PATHS,
+    ]
+    fd, tmp = tempfile.mkstemp(prefix="newapi-sync-", suffix=".tar.gz")
+    os.close(fd)
+    try:
+        with open(tmp, "wb") as out:
+            r = subprocess.run(
+                cmd, stdout=out, stderr=subprocess.PIPE, timeout=WORKSPACE_SYNC_TIMEOUT_S
+            )
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"workspace fetch failed rc={r.returncode} "
+                f"{(r.stderr or b'')[-200:].decode('utf-8', 'replace')}"
+            )
+        if os.path.getsize(tmp) == 0:
+            raise RuntimeError("workspace fetch returned empty tarball")
+        return tmp
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def sha256_file(path: str | Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -982,6 +1037,7 @@ class LeaseManager:
         execute_code: Callable[..., tuple] | None = None,
         unassign: Callable[[str, str], Any] | None = None,
         workspace_fetch: Callable[[], bytes] | None = None,
+        workspace_fetch_file: Callable[[], str] | None = None,
         now: Callable[[], float] | None = None,
         allocate_existing: Callable[..., dict[str, Any]] | None = None,
         serve_health: Callable[[str], dict[str, Any] | None] | None = None,
@@ -1021,9 +1077,14 @@ class LeaseManager:
         #: bridge 面不可用降级告警按后端名节流（同上）。
         self._bridge_fallback_warned: set[str] = set()
         self.unassign = unassign or default_unassign
-        self.workspace_fetch = workspace_fetch or (
-            lambda: default_workspace_fetch(self.cfg.workspace_src_root)
+        # bytes 版 fetch 保留为兼容/测试注入面；生产默认走流式文件版
+        # （workspace_fetch_file），sync 只在 workspace_fetch 被显式覆盖时才用它。
+        self._default_fetch = lambda: default_workspace_fetch(self.cfg.workspace_src_root)
+        self.workspace_fetch = workspace_fetch or self._default_fetch
+        self._default_fetch_file = lambda: default_workspace_fetch_to_file(
+            self.cfg.workspace_src_root
         )
+        self.workspace_fetch_file = workspace_fetch_file or self._default_fetch_file
         self.now = now or time.time
         self._lock = threading.RLock()
         self._live: dict[str, dict[str, Any]] = {}
@@ -1784,15 +1845,146 @@ class LeaseManager:
             return self.start_keepalive(token, endpoint)
         return refreshing_start_keepalive(self.token_for, account, endpoint)
 
+    @staticmethod
+    def _classify_sync_reason(exc: Exception | None = None, stderr: Any = None) -> str:
+        """把上传/探针失败归成稳定的 distinct reason（不含 token 等敏感值）。
+
+        只对异常“消息”/stderr 做关键字匹配，不用异常类型名（``RuntimeError``
+        自身含 "runtime"，会误判成 runtime_released）。
+        """
+        msg = ""
+        if stderr:
+            msg += " " + str(stderr)
+        if exc is not None:
+            msg += " " + str(exc)
+        low = msg.lower()
+        if "404" in msg:
+            return "upload_404"
+        for tok in ("close", "closed", "websocket", "connection reset", "broken pipe"):
+            if tok in low:
+                return "upload_closed"
+        if "kernel" in low:
+            return "kernel_dead"
+        if "runtime" in low:
+            return "runtime_released"
+        if exc is not None:
+            return "upload_error:" + type(exc).__name__
+        return "upload_failed"
+
+    def _lease_active(self, lease_id: str) -> bool:
+        rec = self.store.find_lease(lease_id)
+        return bool(rec) and rec.get("status") == LEASE_ACTIVE
+
+    def _fresh_token(self, lease_id: str, fallback: str) -> str:
+        """取该租约账号当前 OAuth token（bootstrap 时捕获的可能已过期）。"""
+        try:
+            rec = self.store.find_lease(lease_id) or {}
+            account = rec.get("account") or ""
+            if account:
+                tok = self.token_for(account)
+                if tok:
+                    return tok
+        except Exception:  # noqa: BLE001 — 取 token 失败退回捕获值
+            pass
+        return fallback
+
+    def _record_sync_error(self, lease_id: str, reason: str) -> None:
+        """把 distinct reason 写进租约记录（发布为 last_error），失败静默。"""
+        try:
+            self._update(lease_id, error=f"workspace_sync_failed:{reason}")
+        except Exception:  # noqa: BLE001 — 可观测性写入失败不影响租约
+            pass
+
+    def _probe_kernel(self, live: dict[str, Any], backend_name: str = "") -> tuple[bool, str]:
+        """轻量复核 kernel 存活：rc==0 即存活（404/断连会抛异常或返回非 0）。"""
+        if not (live.get("kernel_id") or ""):
+            return False, "kernel_dead"
+        proxy_url = live.get("proxy_url") or ""
+        proxy_token = live.get("proxy_token") or ""
+        kernel_id = live.get("kernel_id") or ""
+        access_token = live.get("token") or ""
+        endpoint = live.get("endpoint") or ""
+        try:
+            _o, err, rc = self._maint_execute_code(
+                backend_name,
+                proxy_url,
+                proxy_token,
+                kernel_id,
+                "print('__WS_PING__')",
+                timeout=15,
+                access_token=access_token,
+                endpoint=endpoint,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return False, self._classify_sync_reason(exc)
+        if rc != 0:
+            return False, self._classify_sync_reason(None, err)
+        return True, ""
+
+    def _pre_batch_check(
+        self,
+        lease_id: str,
+        token_override: str = "",
+        *,
+        backend_name: str = "",
+        use_tunnel: bool = False,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """每批分片上传前：租约仍 active +（非隧道时）kernel 存活，并取最新 live 信息。"""
+        if not self._lease_active(lease_id):
+            return False, "runtime_released", {}
+        live = dict(self._live.get(lease_id) or {})
+        if token_override:
+            live["token"] = token_override
+        # bridge 隧道路径不经 kernel cell，自然也不做 kernel ping。
+        if use_tunnel:
+            return True, "", live
+        if not (live.get("kernel_id") or ""):
+            return False, "kernel_dead", live
+        ok, why = self._probe_kernel(live, backend_name=backend_name)
+        if not ok:
+            return False, why, live
+        return True, "", live
+
+    def _acquire_workspace_tar(self) -> tuple[str, bool]:
+        """取待同步 tar 的本地文件路径，返回 (path, 是否由本方法创建需删除)。
+
+        优先用流式文件源（默认，tar 直接落盘）；仅在 workspace_fetch 被显式
+        覆盖（bytes 版注入/测试）时，把 bytes 落成临时文件再流式上传。
+        """
+        if self.workspace_fetch_file is not self._default_fetch_file:
+            return str(self.workspace_fetch_file()), False
+        if self.workspace_fetch is not self._default_fetch:
+            blob = self.workspace_fetch()
+            fd, tmp = tempfile.mkstemp(prefix="newapi-sync-", suffix=".tar.gz")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(blob)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            return tmp, True
+        return str(self._default_fetch_file()), True
+
     def sync_workspace(self, lease_id: str) -> bool:
         """新租约就绪后：把控制面最新 /home/collin/newapi 推到 Colab runtime。
 
-        同步失败返回 False（记日志，不阻塞租约）。分片 base64 经
-        execute_code 写入远端，再解码解压到 /work/newapi。只在 bootstrap
-        成功后由后台线程调用；此时租约已是 active、还没有会话在上面跑，
-        覆盖是安全的。_recover 不调它（同一 runtime，/work 还在）。
-        解压成功后另做两步（尽力而为，失败不影响返回值）：同步 git 凭证
-        到 /work/gitcred-stage，并后台跑 npm ci 重建 node_modules。
+        同步失败返回 False（记日志，不阻塞租约）。memfix r2 起全程流式：
+        tar 落临时文件、按 3 字节对齐逐片读文件 -> 逐片 base64 经维护通道
+        （kernel cell / bridge 隧道）追加到远端 /tmp/newapi-sync.tar.gz.b64，
+        再解码解压到 /work/newapi。只在 bootstrap 成功后由后台线程调用；
+        此时租约已是 active、还没有会话在上面跑，覆盖是安全的。_recover
+        不调它（同一 runtime，/work 还在）。解压成功后另做两步（尽力而为，
+        失败不影响返回值）：同步 git 凭证到 /work/gitcred-stage，并后台跑
+        npm ci 重建 node_modules。
+
+        B2：每批分片前复核租约 active + kernel 存活（隧道路径只查租约）；
+        失败给出 distinct reason（upload_404 / upload_closed / kernel_dead /
+        runtime_released）写进租约 last_error，并至多带刷新后信息重试一次
+        （init 截断语义保证幂等）。main 侧的 role/年龄门控与 bridge 隧道
+        传输方式在同步开始时定一次，中途不混用隧道/kernel 写同一文件。
         """
         live = dict(self._live.get(lease_id) or {})
         kernel_id = live.get("kernel_id") or ""
@@ -1827,7 +2019,7 @@ class LeaseManager:
             )
             return False
         try:
-            blob = self.workspace_fetch()
+            tar_path, owns = self._acquire_workspace_tar()
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "workspace_sync_failed lease_id=%s stage=fetch error=%s",
@@ -1835,14 +2027,92 @@ class LeaseManager:
                 _redact(f"{type(exc).__name__}: {exc}"),
             )
             return False
-        b64 = base64.b64encode(blob).decode("ascii")
-        chunk = int(
-            getattr(self.cfg, "workspace_chunk_chars", WORKSPACE_CHUNK_CHARS)
-            or WORKSPACE_CHUNK_CHARS
-        )
+        try:
+            try:
+                size = os.path.getsize(tar_path)
+            except OSError as exc:  # noqa: BLE001
+                logger.warning(
+                    "workspace_sync_failed lease_id=%s stage=fetch error=%s",
+                    lease_id,
+                    _redact(f"{type(exc).__name__}: {exc}"),
+                )
+                return False
+            if size <= 0:
+                logger.warning(
+                    "workspace_sync_failed lease_id=%s stage=fetch error=empty tarball",
+                    lease_id,
+                )
+                return False
+            chunk_chars = int(
+                getattr(self.cfg, "workspace_chunk_chars", WORKSPACE_CHUNK_CHARS)
+                or WORKSPACE_CHUNK_CHARS
+            )
+            # 3 字节对齐：逐片 b64 拼接后与整段 b64 逐字节一致。
+            raw_chunk = max(3, (max(4, chunk_chars) // 4) * 3)
+            total = (size + raw_chunk - 1) // raw_chunk
+            for attempt in (1, 2):
+                try:
+                    reason = self._upload_workspace_once(
+                        lease_id,
+                        tar_path,
+                        size,
+                        raw_chunk,
+                        total,
+                        attempt,
+                        backend_name=backend_name,
+                        use_tunnel=use_tunnel,
+                    )
+                except Exception as exc:  # noqa: BLE001 — 意外异常也要归成 reason
+                    reason = self._classify_sync_reason(exc)
+                if not reason:
+                    return True
+                self._record_sync_error(lease_id, reason)
+                logger.warning(
+                    "workspace_sync_failed lease_id=%s stage=upload attempt=%d reason=%s",
+                    lease_id,
+                    attempt,
+                    reason,
+                )
+                retryable = (
+                    attempt < 2
+                    and reason != "runtime_released"
+                    and self._lease_active(lease_id)
+                )
+                if not retryable:
+                    return False
+                # 退让一拍让 runtime 侧稳定；下一轮会用刷新后的 live 信息。
+                time.sleep(0.5)
+            return False
+        finally:
+            if owns:
+                try:
+                    os.unlink(tar_path)
+                except OSError:
+                    pass
+
+    def _upload_workspace_once(
+        self,
+        lease_id: str,
+        tar_path: str,
+        size: int,
+        raw_chunk: int,
+        total: int,
+        attempt: int,
+        *,
+        backend_name: str = "",
+        use_tunnel: bool = False,
+    ) -> str:
+        """跑一次完整上传；成功返回 ""，失败返回 distinct reason。"""
+        if not self._lease_active(lease_id):
+            return "runtime_released"
+        live = dict(self._live.get(lease_id) or {})
+        kernel_id = live.get("kernel_id") or ""
+        if not kernel_id and not use_tunnel:
+            return "kernel_dead"
         proxy_url = live.get("proxy_url") or ""
         proxy_token = live.get("proxy_token") or ""
-        token = live.get("token") or ""
+        # 用账号当前 token（bootstrap 捕获的 OAuth access token 可能已过期）。
+        token = self._fresh_token(lease_id, live.get("token") or "")
         endpoint = live.get("endpoint") or ""
 
         def _run_code(code: str, *, timeout: int) -> tuple[str, str, int]:
@@ -1861,7 +2131,7 @@ class LeaseManager:
                 endpoint=endpoint,
             )
 
-        def _run_chunk(part: str, *, timeout: int) -> int:
+        def _run_chunk(part: str, seq: int, *, timeout: int) -> int:
             if use_tunnel:
                 _o, _e, rc = self._serve_exec_cmd(
                     backend_name,
@@ -1872,70 +2142,108 @@ class LeaseManager:
                 return rc
             code = (
                 f"open('/tmp/newapi-sync.tar.gz.b64','a').write({part!r})\n"
-                f"print('__WORKSPACE_SYNC__ chunk')"
+                f"print('__WORKSPACE_SYNC__ chunk {seq}')"
             )
             _o, _e, rc = _run_code(code, timeout=timeout)
             return rc
 
+        # init：截断远端 b64（重试时同样先截断，保证远端幂等）。
         try:
-            _run_code(
+            _o, _e, rc = _run_code(
                 "open('/tmp/newapi-sync.tar.gz.b64','w').close()\n"
                 "print('__WORKSPACE_SYNC__ init')",
                 timeout=60,
             )
-            for i in range(0, len(b64), chunk):
-                part = b64[i : i + chunk]
-                rc = _run_chunk(part, timeout=120)
+        except Exception as exc:  # noqa: BLE001
+            return self._classify_sync_reason(exc)
+        if rc != 0:
+            return self._classify_sync_reason(None, _e)
+
+        total_b64 = ((size + 2) // 3) * 4
+        with open(tar_path, "rb") as f:
+            for seq in range(total):
+                if seq % WORKSPACE_UPLOAD_BATCH == 0:
+                    ok, why, fresh = self._pre_batch_check(
+                        lease_id,
+                        token,
+                        backend_name=backend_name,
+                        use_tunnel=use_tunnel,
+                    )
+                    if not ok:
+                        return why
+                    # 刷新连接参数：同步期间若发生 recover，proxy/kernel 会变。
+                    proxy_url = fresh.get("proxy_url") or proxy_url
+                    proxy_token = fresh.get("proxy_token") or proxy_token
+                    kernel_id = fresh.get("kernel_id") or kernel_id
+                    token = fresh.get("token") or token
+                    endpoint = fresh.get("endpoint") or endpoint
+                buf = f.read(raw_chunk)
+                if not buf:
+                    return "upload_failed"
+                part = base64.b64encode(buf).decode("ascii")
+                try:
+                    rc = _run_chunk(part, seq, timeout=120)
+                except Exception as exc:  # noqa: BLE001
+                    why = self._classify_sync_reason(exc)
+                    logger.warning(
+                        "workspace_sync_chunk_failed lease_id=%s attempt=%d chunk=%d/%d reason=%s",
+                        lease_id,
+                        attempt,
+                        seq,
+                        total,
+                        why,
+                    )
+                    return why
                 if rc != 0:
-                    raise RuntimeError(f"chunk {i // chunk} rc={rc}")
-                idx = i // chunk
-                if idx and idx % 20 == 0:
+                    why = self._classify_sync_reason(None, _e)
+                    logger.warning(
+                        "workspace_sync_chunk_failed lease_id=%s attempt=%d chunk=%d/%d reason=%s rc=%d",
+                        lease_id,
+                        attempt,
+                        seq,
+                        total,
+                        why,
+                        rc,
+                    )
+                    return why
+                if seq and seq % 20 == 0:
                     logger.info(
                         "workspace_sync_progress lease_id=%s chunks=%d sent_bytes=%d "
                         "total_b64=%d",
                         lease_id,
-                        idx,
-                        i + len(part),
-                        len(b64),
+                        seq,
+                        seq * raw_chunk,
+                        total_b64,
                     )
-            done_code = (
-                "import base64, tarfile\n"
-                "raw = open('/tmp/newapi-sync.tar.gz.b64','rb').read()\n"
-                "open('/tmp/newapi-sync.tar.gz','wb').write(base64.b64decode(raw))\n"
-                "with tarfile.open('/tmp/newapi-sync.tar.gz','r:gz') as tf:\n"
-                "    for m in tf.getmembers():\n"
-                "        if m.name.startswith('/') or '..' in m.name.split('/'):\n"
-                "            continue\n"
-                "        tf.extract(m, '/work')\n"
-                "import os\n"
-                "os.unlink('/tmp/newapi-sync.tar.gz.b64')\n"
-                "os.unlink('/tmp/newapi-sync.tar.gz')\n"
-                "print('__WORKSPACE_SYNC__ ok')\n"
-            )
+        done_code = (
+            "import base64, tarfile\n"
+            "raw = open('/tmp/newapi-sync.tar.gz.b64','rb').read()\n"
+            "open('/tmp/newapi-sync.tar.gz','wb').write(base64.b64decode(raw))\n"
+            "with tarfile.open('/tmp/newapi-sync.tar.gz','r:gz') as tf:\n"
+            "    for m in tf.getmembers():\n"
+            "        if m.name.startswith('/') or '..' in m.name.split('/'):\n"
+            "            continue\n"
+            "        tf.extract(m, '/work')\n"
+            "import os\n"
+            "os.unlink('/tmp/newapi-sync.tar.gz.b64')\n"
+            "os.unlink('/tmp/newapi-sync.tar.gz')\n"
+            "print('__WORKSPACE_SYNC__ ok')\n"
+        )
+        try:
             stdout, stderr, rc = _run_code(done_code, timeout=120)
-            if rc != 0:
-                raise RuntimeError(f"extract rc={rc} {(stderr or stdout or '')[-200:]}")
-            logger.info(
-                "workspace_synced lease_id=%s bytes=%d chunks=%d",
-                lease_id,
-                len(blob),
-                (len(b64) + chunk - 1) // chunk,
-            )
-            self._update_if(
-                lease_id, LEASE_ACTIVE, workspace_synced_at=self.now(), updated=self.now()
-            )
-            # P0：工作区解压成功后，尽力而为地同步 git 凭证并后台跑 npm ci。
-            # 这两步失败只记 warning，不影响 sync_workspace 的返回值。
-            self._sync_git_credentials(lease_id, live, backend_name=backend_name)
-            self._start_npm_ci(lease_id, live, backend_name=backend_name)
-            return True
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "workspace_sync_failed lease_id=%s stage=upload error=%s",
-                lease_id,
-                _redact(f"{type(exc).__name__}: {exc}"),
-            )
-            return False
+            return self._classify_sync_reason(exc)
+        if rc != 0:
+            return self._classify_sync_reason(None, stderr or stdout)
+        logger.info("workspace_synced lease_id=%s bytes=%d chunks=%d", lease_id, size, total)
+        self._update_if(
+            lease_id, LEASE_ACTIVE, workspace_synced_at=self.now(), updated=self.now()
+        )
+        # P0：工作区解压成功后，尽力而为地同步 git 凭证并后台跑 npm ci。
+        fresh = dict(self._live.get(lease_id) or {})
+        self._sync_git_credentials(lease_id, fresh, backend_name=backend_name)
+        self._start_npm_ci(lease_id, fresh, backend_name=backend_name)
+        return ""
 
     def _sync_git_credentials(
         self, lease_id: str, live: dict, *, backend_name: str = ""
