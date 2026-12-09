@@ -70,9 +70,13 @@ type Config struct {
 	// modelscope 时两者租约文件不同，注册校验逐个文件匹配；为空时只用 LeaseFile。
 	LeaseFiles []string
 	// LeaseFilesByName 是注册名 -> 该执行端策略绑定的租约文件（去重）。
-	// 非空时 verifyLease 只查 name 对应的文件，且不再要求条目 Backend==name：
-	// Backend 是租约槽位身份，可与隧道名 4:1（如 kaggle-probe 对
-	// kaggle-balsercamps{,-2,-3,-4}）。为空时逐字回退 LeaseFiles/LeaseFile 旧语义。
+	// 非空时 verifyLease 只查 name 对应的文件；具名槽位注册（kaggle-<slug>[-N]）
+	// 必须条目 Backend==name 且 ID==lease 逐租约绑定。仅遗留共享隧道名
+	// （组类别名 colab/kaggle/modelscope 与旧探针名 kaggle-probe）保留 4:1
+	// 兼容：条目 Backend 是槽位名，可与共享隧道名不同，如 kaggle-probe 对
+	// kaggle-balsercamps{,-2,-3,-4}。未被任何策略枚举的槽位名走动态租约名
+	// 路径（allowedName 的 leaseBackedName + verifyLease 严格扫描兜底）。
+	// 为空时逐字回退 LeaseFiles/LeaseFile 旧语义。
 	LeaseFilesByName map[string][]string
 	// RequireLease 为 true 时，colab 组注册必须呈现与 LeaseFile 中活跃租约一致的
 	// lease 标识，否则拒绝（无活跃租约或标识不符）。agent 组不走这条校验。
@@ -181,12 +185,82 @@ type agent struct {
 	closed string
 }
 
+// legacySharedTunnelNames 是仍兼容的共享隧道名：组类别名与旧探针名。
+// 这些名字下多台租约共用一个隧道名（4:1），条目 Backend 是槽位名而非
+// 隧道名，故只豁免 Backend==name；ID==lease 且活跃仍必须成立。具名槽位
+// 注册名（kaggle-balsercamps、colab-a 等）不在此列，须逐租约绑定。
+var legacySharedTunnelNames = map[string]bool{
+	"colab": true, "kaggle": true, "kaggle-probe": true, "modelscope": true,
+}
+
+func isLegacySharedTunnelName(name string) bool {
+	return legacySharedTunnelNames[name]
+}
+
 // allowedName 报告某个后端名当前是否允许注册。
+// 除策略白名单外，活跃租约文件里有 Backend==name 条目的具名槽位也放行
+// （动态每租约名）：新账号/新槽位策略未枚举时不挡注册，端口由策略
+// 热加载补上；仍须过 HMAC 验签与 verifyLease 绑定校验。
 func (s *Server) allowedName(name string) bool {
 	s.mu.RLock()
 	ok := s.allowed[name]
 	s.mu.RUnlock()
-	return ok
+	if ok {
+		return true
+	}
+	return s.leaseBackedName(name)
+}
+
+// leaseFilesUnion 返回本 group 全部租约文件（去重、确定性顺序）。
+func (s *Server) leaseFilesUnion() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	names := make([]string, 0, len(s.cfg.LeaseFilesByName))
+	for n := range s.cfg.LeaseFilesByName {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		for _, f := range s.cfg.LeaseFilesByName[n] {
+			add(f)
+		}
+	}
+	for _, f := range s.cfg.LeaseFiles {
+		add(f)
+	}
+	add(s.cfg.LeaseFile)
+	return out
+}
+
+// leaseBackedName 报告 name 是否是租约文件里 Backend==name 的活跃条目。
+// 只读本机小文件；注册是低频路径，文件读失败按未命中处理。
+func (s *Server) leaseBackedName(name string) bool {
+	if name == "" {
+		return false
+	}
+	now := time.Now().Unix()
+	for _, file := range s.leaseFilesUnion() {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		var doc leaseFileDoc
+		if json.Unmarshal(raw, &doc) != nil {
+			continue
+		}
+		for _, l := range doc.Leases {
+			if l.Backend == name && l.leaseActive(now) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // slotFor 返回某个后端的连接配额（动态后端按需创建）。
@@ -542,8 +616,11 @@ func (l leaseFileEntry) leaseActive(now int64) bool {
 //
 // 语义：
 //   - lease 为空：LeaseGrace 过渡期放行（仅告警）；否则拒绝（缺 lease 标识）。
-//   - LeaseFilesByName 非空：只查 name 绑定的租约文件，条目 id==lease 且活跃即过；
-//     Backend 是租约槽位身份，不要求等于 name。name 无绑定文件即拒绝，不跨文件放行。
+//   - LeaseFilesByName 非空且 name 有绑定：只查 name 绑定的租约文件；
+//     具名槽位注册须条目 Backend==name 且 ID==lease 且活跃（逐租约绑定），
+//     仅遗留共享名（isLegacySharedTunnelName）豁免 Backend==name 走 4:1。
+//   - name 无绑定文件：动态每租约名兜底——全组租约文件按 Backend==name
+//     严格扫描（与 allowedName 的 leaseBackedName 同口径）。
 //   - LeaseFilesByName 为空：回退旧语义（LeaseFiles/LeaseFile + backend==name + id==lease）。
 //     两种路径都区分"无活跃租约"与"标识不符"以便排查。
 func (s *Server) verifyLease(name, lease string) string {
@@ -557,7 +634,12 @@ func (s *Server) verifyLease(name, lease string) string {
 	if len(s.cfg.LeaseFilesByName) > 0 {
 		files, ok := s.cfg.LeaseFilesByName[name]
 		if !ok || len(files) == 0 {
-			return "无活跃租约"
+			// 动态每租约名：策略尚未枚举该槽位时全组严格扫描兜底。
+			files = s.leaseFilesUnion()
+			if len(files) == 0 {
+				return "无活跃租约"
+			}
+			return s.verifyLeaseInFiles(name, lease, files, true)
 		}
 		return s.verifyLeaseInFiles(name, lease, files, false)
 	}
@@ -571,8 +653,9 @@ func (s *Server) verifyLease(name, lease string) string {
 	return s.verifyLeaseInFiles(name, lease, files, true)
 }
 
-// verifyLeaseInFiles 在给定文件集合里查活跃租约。requireBackend 为 true 走旧
-// 语义（条目 Backend 必须等于注册名）；为 false 时只看 ID 与活跃态。
+// verifyLeaseInFiles 在给定文件集合里查活跃租约。requireBackend 为 true 走
+// 严格语义（条目 Backend 必须等于注册名且 ID==lease 且活跃）；为 false 时
+// 按 ID..活跃找条目，具名槽位另须 Backend==name，遗留共享名豁免此项。
 // scopedSeen 记下"命中过范围"的条目：旧语义下是 backend==name，新语义下是
 // id==lease；用于把"ID 不活跃/不符"与"根本没有活跃租约"区分开。
 func (s *Server) verifyLeaseInFiles(name, lease string, files []string, requireBackend bool) string {
@@ -595,11 +678,19 @@ func (s *Server) verifyLeaseInFiles(name, lease string, files []string, requireB
 				if l.Backend != name {
 					continue
 				}
-			} else if l.ID != lease {
+				scopedSeen = true
+				if l.ID == lease && l.leaseActive(now) {
+					return ""
+				}
+				continue
+			}
+			if l.ID != lease {
 				continue
 			}
 			scopedSeen = true
-			if l.ID == lease && l.leaseActive(now) {
+			// 具名槽位须 Backend==name 逐租约绑定；遗留共享名（组类别名/
+			// kaggle-probe）保留 4:1：槽位 Backend 可不同于共享隧道名。
+			if (l.Backend == name || isLegacySharedTunnelName(name)) && l.leaseActive(now) {
 				return ""
 			}
 		}
