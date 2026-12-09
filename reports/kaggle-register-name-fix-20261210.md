@@ -54,3 +54,29 @@
   slot0 沿用旧通用策略端口 19018，其余 19020–19023 独立端口
   （19019 留作旧 proxy_port 预留）。`relay_policy.reconcile` 会把模板
   装进策略目录，部署车道 apply 时生效。
+- bridge `internal/relay/relay.go:693` `verifyLeaseInFiles` 收紧：
+  LeaseFilesByName 路径不再只看 ID——具名槽位注册须条目
+  `Backend==注册名 && ID==lease` 且活跃才放行，跨槽组合拒绝原因
+  「lease 标识与活跃租约不符」；`:626` `verifyLease` 对未被策略
+  枚举的槽位名全组严格扫描兜底，`:204` `allowedName` 新增
+  `leaseBackedName`（`:243`）：租约文件里有 Backend==name 活跃条目
+  即放行（仍须过 HMAC 验签 + 上述绑定校验）。
+- 19018 目标选择：改名本身即恢复选择语义——每槽位有独立策略名与
+  独立后端端口（slot0=19018），bridge backends.json 生成每槽位候选，
+  sched 按候选名绑租约、按端口采样健康（`internal/sched/colab.go`
+  准入段对 `c.Name`/`lease.Backend` 双名查 ExecutorDead），
+  runner-up 轮换走既有 `fallbackLeaseKind`/`HealthyPoolLeaseKind`
+  池兜底。异名不再顶替，死亡标记按名隔离，一台断开不再殃及同组。
+- 单租约等价：只有一台时，注册名由 `kaggle` 变为
+  `kaggle-balsercamps`（端口不变仍是 19018），relay/check 行为面
+  （token 验签、单次 nonce、隧道转发）逐字不变；env/secrets 通道
+  无 lease_id 时仍回退 `kaggle`，与旧行为一致。
+- 遗留兼容（保留路径，明示收紧计划）：共享名
+  `colab`/`kaggle`/`kaggle-probe`/`modelscope` 仍走旧 4:1（只豁免
+  Backend==name，ID==lease+活跃仍必备，见 relay.go:196
+  `legacySharedTunnelNames`）。旧 kernel 在部署窗口内继续可用；
+  部署车道摘掉 kaggle/kaggle-probe 通用策略、确认无旧名注册流量
+  后，删该集合中的 kaggle 两名即完成迁移收紧。
+- 安全面：注册名/token/nonce 纪律不变——token 只走 claim 响应进
+  serve 环境，不进 argv/emit（既有接线测试仍覆盖）；新派生只读
+  公开字段 lease_id，错误信息不回显 claim 正文。
