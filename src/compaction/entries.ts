@@ -204,7 +204,8 @@ export function appendJsonlLine(jsonl: string, entry: SessionEntry): string {
   return jsonl.endsWith("\n") ? `${jsonl}${line}\n` : `${jsonl}\n${line}\n`;
 }
 
-const ENTRY_TYPES = new Set([
+/** Entry `type` values that denote a session entry (vs. the typeless header line). */
+export const SESSION_ENTRY_TYPES: ReadonlySet<string> = new Set([
   "message",
   "compaction",
   "branch_summary",
@@ -217,6 +218,8 @@ const ENTRY_TYPES = new Set([
   "custom",
   "system_checkpoint",
 ]);
+
+const ENTRY_TYPES = SESSION_ENTRY_TYPES;
 
 /** Parse a Pi-style session JSONL, skipping the optional header and blank lines. */
 export function parseSessionJsonl(jsonl: string): { entries: SessionEntry[]; header?: Record<string, unknown> } {

@@ -191,13 +191,17 @@ test("restore: durable-only session restores with byte-identical JSONL and real 
   assert.equal(result.record?.jsonl, record.jsonl);
   assert.equal(result.record?.opencodeSessionId, "d1");
   // Fidelity: the real parser rebuilds exactly the entries that were saved
-  // (toJsonl drops the header line by design, so entries are the invariant).
+  // (entries are the invariant; the header round-trips separately below).
   const reparsed = SessionManager.fromJsonl(result.record!.jsonl, "");
   const original = SessionManager.fromJsonl(record.jsonl, "");
   assert.deepEqual(reparsed.entries, original.entries);
-  // `fromJsonl` alone drops the typeless header line; the restore helper the
-  // shell uses must put it back, otherwise the next save loses opencodeSessionId.
-  assert.equal(reparsed.header, undefined, "documents the parser behaviour this helper compensates for");
+  // OA-GAP-Q6 behaviour change: `fromJsonl` now retains the typeless header
+  // line (it is the export channel for leafId/title; the low-level
+  // `parseSessionJsonl` still skips typeless lines). The restore helper the
+  // shell uses still re-attaches the header explicitly and supplies the
+  // record-id fallback, so a header-less file keeps its opencodeSessionId
+  // on the next save.
+  assert.deepEqual(reparsed.header, { opencodeSessionId: "d1" }, "fromJsonl retains the typeless header (OA-GAP-Q6)");
   const rebuilt = restoreSessionManager(result.record!.jsonl, "", result.record!.opencodeSessionId);
   assert.deepEqual(rebuilt.header, { opencodeSessionId: "d1" });
   assert.deepEqual(rebuilt.entries, original.entries);

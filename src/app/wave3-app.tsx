@@ -18,7 +18,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { ReactElement } from "react";
+import type { ChangeEvent, ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 
@@ -71,6 +71,14 @@ import {
 } from "../providers/settings.ts";
 import { applyComposerModelPreset, COMPOSER_MODEL_PRESETS, composerModelLabel } from "../providers/composerModels.ts";
 import { SessionManager } from "../session/manager.ts";
+import {
+  downloadSessionExport,
+  forkSessionAt,
+  navigateSessionTo,
+  parseSessionImport,
+  readSessionFileText,
+  serializeSessionExport,
+} from "../session/sessionActions.ts";
 import { Approval, ApprovalController, approvalBeforeToolCall } from "../ui/Approval.tsx";
 import { BudgetGate } from "../ui/BudgetGate.tsx";
 import { VaultUnlockPanel } from "../ui/VaultUnlockPanel.tsx";
@@ -605,6 +613,9 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   const [sessions, setSessions] = useState<SessionSummary[]>(() => sessionStore.list());
   const [budgetSnapshot, setBudgetSnapshot] = useState<BudgetSnapshot>(() => budget.snapshot());
   const [sessionRev, setSessionRev] = useState(0);
+  /** OA-GAP-Q6: last session-import failure, rendered in the sidebar (file-picker path). */
+  const [sessionImportError, setSessionImportError] = useState<string | null>(null);
+  const sessionImportInputRef = useRef<HTMLInputElement | null>(null);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   /** Non-null after a settings write failed: rendered as a persistent alert (V12b). */
   const [settingsSaveError, setSettingsSaveError] = useState<SettingsSaveResult | null>(null);
@@ -750,12 +761,16 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
   /** Persist the live manager as the one JSONL record the sidebar reads. */
   const saveActiveSession = (title?: string) => {
     const previous = sessionStore.get(activeSessionId);
+    const resolvedTitle = title ?? previous?.title ?? "未命名会话";
     const record = {
       id: activeSessionId,
       opencodeSessionId: activeSessionId,
-      title: title ?? previous?.title ?? "未命名会话",
+      title: resolvedTitle,
       updatedAt: Date.now(),
-      jsonl: manager.toJsonl(),
+      // OA-GAP-Q6: export serializer carries the current leaf in the header
+      // so a persisted navigate/fork restores to the same leaf, not the
+      // last entry in flat order.
+      jsonl: serializeSessionExport(manager, { title: resolvedTitle }),
     };
     setSessions(sessionStore.save(record));
     sessionStore.writeActiveId(activeSessionId);
@@ -797,7 +812,7 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       opencodeSessionId: id,
       title: "未命名会话",
       updatedAt: Date.now(),
-      jsonl: fresh.toJsonl(),
+      jsonl: serializeSessionExport(fresh, { title: "未命名会话" }),
     };
     setSessions(sessionStore.save(record));
     sessionStore.writeActiveId(id);
@@ -815,9 +830,10 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
     abortRef.current?.abort();
     busyRef.current = false;
     setIsRunning(false);
-    // Header-preserving restore: `fromJsonl` alone drops the typeless header
-    // line, and the next save would then write a session with no
-    // opencodeSessionId in its payload (see `restoreSessionManager`).
+    // Header-preserving restore: the helper re-attaches the typeless header
+    // line (and falls back to the record id), so the next save never writes
+    // a session with no opencodeSessionId in its payload (see
+    // `restoreSessionManager`; since OA-GAP-Q6 `fromJsonl` also retains it).
     const restored = restoreSessionManager(record.jsonl, services.systemPrompt, record.opencodeSessionId || record.id);
     setManager(restored);
     setActiveSessionId(record.opencodeSessionId || record.id);
@@ -924,6 +940,126 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
         return;
       }
       if (id === activeSessionId) startNewSession();
+    })();
+  };
+
+  // OA-GAP-Q6 session actions: SessionTree navigate/fork + JSONL export/import.
+  // All pure frontend (Blob download / file picker); no gateway route is hit.
+  // Mutating actions refuse while a generation is streaming, when the leaf
+  // is owned by the in-flight turn.
+  const handleTreeNavigate = (entryId: string) => {
+    if (busyRef.current) {
+      terminal.pushLine("system", "生成进行中，无法跳转会话树；请等待当前回合结束或先停止生成。");
+      return;
+    }
+    const result = navigateSessionTo(manager, entryId);
+    if (!result.ok) {
+      terminal.pushLine("system", `跳转失败：${result.error.message}`);
+      return;
+    }
+    saveActiveSession();
+    setSessionRev((value) => value + 1);
+    terminal.pushLine("system", `已跳转到条目 ${entryId.slice(0, 8)}，后续写入从这里继续分支。`);
+  };
+
+  const handleTreeFork = (entryId: string) => {
+    if (busyRef.current) {
+      terminal.pushLine("system", "生成进行中，无法 fork 会话树；请等待当前回合结束或先停止生成。");
+      return;
+    }
+    const result = forkSessionAt(manager, entryId);
+    if (!result.ok) {
+      terminal.pushLine("system", `fork 失败：${result.error.message}`);
+      return;
+    }
+    saveActiveSession();
+    setSessionRev((value) => value + 1);
+    terminal.pushLine("system", `已在条目 ${entryId.slice(0, 8)} fork 新分支，原分支摘要已记录为边界。`);
+  };
+
+  const exportSessionRow = (session: SessionSummary) => {
+    let targetManager: SessionManager | undefined;
+    if (session.id === activeSessionId) {
+      targetManager = manager;
+    } else {
+      const record = sessionStore.get(session.id);
+      if (record) targetManager = SessionManager.fromJsonl(record.jsonl, services.systemPrompt);
+    }
+    if (!targetManager || targetManager.entries.length === 0) {
+      terminal.pushLine("system", `导出失败：「${session.title}」不在本机镜像中或没有条目，无法读取内容。`);
+      return;
+    }
+    const result = downloadSessionExport(targetManager, { title: session.title });
+    if (result.ok) {
+      terminal.pushLine("system", `已导出会话「${session.title}」为 ${result.filename}。`);
+    } else {
+      terminal.pushLine("system", `导出失败：${result.error.message}`);
+    }
+  };
+
+  const adoptImportedJsonl = (jsonl: string) => {
+    if (busyRef.current) {
+      setSessionImportError("导入失败：生成进行中，无法导入会话；请等待当前回合结束或先停止生成。");
+      return;
+    }
+    const parsed = parseSessionImport(jsonl, services.systemPrompt);
+    if (!parsed.ok) {
+      // Structured failure; the current session is untouched (parsing built
+      // a throwaway candidate, never adopted).
+      setSessionImportError(`导入失败：${parsed.error.message}`);
+      terminal.pushLine("system", `导入失败：${parsed.error.message}`);
+      return;
+    }
+    abortRef.current?.abort();
+    busyRef.current = false;
+    const candidateId =
+      parsed.sessionId && !sessionStore.get(parsed.sessionId) ? parsed.sessionId : undefined;
+    const id =
+      candidateId ??
+      (globalThis.crypto?.randomUUID?.() ?? `session-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    const title = parsed.title ?? "导入的会话";
+    const imported = SessionManager.inMemory({
+      systemPrompt: services.systemPrompt,
+      entries: parsed.manager.entries,
+      header: { opencodeSessionId: id, title },
+      leafId: parsed.manager.leafId,
+    });
+    const record = {
+      id,
+      opencodeSessionId: id,
+      title,
+      updatedAt: Date.now(),
+      jsonl: serializeSessionExport(imported, { title }),
+    };
+    setSessions(sessionStore.save(record));
+    sessionStore.writeActiveId(id);
+    void history.save(record, { secrets: activeSecretValues() });
+    setManager(imported);
+    setActiveSessionId(id);
+    setGeneration(idleGeneration());
+    setLastFailedGeneration(null);
+    setSessionImportError(null);
+    setSessionRev((value) => value + 1);
+    setDrawerOpen(false);
+    terminal.pushLine("system", `已导入会话「${title}」（${parsed.entries} 条）。`);
+  };
+
+  const onSessionImportFile = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    // Reset so picking the same file again still fires a change next time.
+    event.target.value = "";
+    if (!file) return;
+    setSessionImportError(null);
+    void (async () => {
+      let text: string;
+      try {
+        text = await readSessionFileText(file);
+      } catch {
+        setSessionImportError("导入失败：读取文件失败。");
+        terminal.pushLine("system", "导入失败：读取文件失败。");
+        return;
+      }
+      adoptImportedJsonl(text);
     })();
   };
 
@@ -1422,7 +1558,10 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
       .map((block) => String((block as { text?: unknown }).text ?? ""))
       .join("");
   };
-  const messages = manager.entries.filter((entry) => entry.type === "message");
+  // OA-GAP-Q6: the live transcript follows the current leaf (active branch),
+  // so a tree navigate/fork visibly rewinds the conversation; abandoned
+  // branches remain in the JSONL/tree but leave the live transcript.
+  const messages = manager.activeBranch().filter((entry) => entry.type === "message");
 
   // Real corpus for global search: SessionStore snapshots (titles + JSONL message
   // text) plus the live transcript of the active session. Nothing is invented;
@@ -1623,6 +1762,19 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
                     </button>
                     <button
                       type="button"
+                      className="wb-recent-export"
+                      data-testid={`recent-export-${index}`}
+                      aria-label={`导出会话 ${session.title}`}
+                      title="导出为 JSONL 文件（本机下载）"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        exportSessionRow(session);
+                      }}
+                    >
+                      导出
+                    </button>
+                    <button
+                      type="button"
                       className="wb-recent-delete"
                       data-testid={`recent-delete-${index}`}
                       aria-label={`删除会话 ${session.title}`}
@@ -1639,8 +1791,31 @@ export function Wave3App({ services }: Wave3AppProps): ReactElement {
               ))}
             </ul>
           )}
+          <button
+            type="button"
+            className="wb-session-import"
+            data-testid="session-import"
+            onClick={() => sessionImportInputRef.current?.click()}
+          >
+            导入会话 JSONL
+          </button>
+          <input
+            ref={sessionImportInputRef}
+            type="file"
+            data-testid="session-import-input"
+            accept=".jsonl,.json,.txt,text/plain,application/json"
+            aria-label="选择要导入的会话 JSONL 文件"
+            tabIndex={-1}
+            style={{ display: "none" }}
+            onChange={onSessionImportFile}
+          />
+          {sessionImportError ? (
+            <p className="wb-session-import-error" data-testid="session-import-error" role="alert">
+              {sessionImportError}
+            </p>
+          ) : null}
           <section className="wb-tree-section" aria-label="会话树">
-            <SessionTree manager={manager} showIds />
+            <SessionTree manager={manager} showIds onNavigate={handleTreeNavigate} onFork={handleTreeFork} />
           </section>
         </div>
 
@@ -2157,6 +2332,19 @@ const WORKBUDDY_CSS = `
 }
 .wb-recent-row:hover .wb-recent-delete, .wb-recent-delete:focus-visible { opacity: 1; }
 .wb-recent-delete:hover { background: var(--oa-error-bg,#f2ebeb); color: var(--oa-error,#7c4a4a); }
+.wb-recent-export {
+  flex: none; height: 22px; line-height: 1; padding: 0 6px; margin-right: 2px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--oa-text-muted,#5c5c5c); font-size: 11px;
+  opacity: 0; transition: opacity .12s ease;
+}
+.wb-recent-row:hover .wb-recent-export, .wb-recent-export:focus-visible { opacity: 1; }
+.wb-recent-export:hover { background: var(--oa-surface-2,#ececec); color: var(--oa-text,#1a1a1a); }
+.wb-session-import {
+  margin-top: 8px; width: 100%; padding: 6px 10px; border-radius: 10px;
+  border: 1px solid var(--oa-border,#d9d9d9); background: transparent; color: var(--oa-text-secondary,#3d3d3d); font-size: 12px;
+}
+.wb-session-import:hover { background: var(--oa-surface-2,#ececec); }
+.wb-session-import-error { margin: 6px 0 0; font-size: 12px; color: var(--oa-error,#7c4a4a); }
 .wb-empty-recent { margin: 4px 2px; color: var(--oa-text-muted,#5c5c5c); font-size: 12px; line-height: 1.6; }
 .wb-tree-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--oa-border,#d9d9d9); max-height: 34vh; overflow-x: hidden; overflow-y: auto; }
 .wb-tree-section [data-testid="session-tree-scroll"] { overflow-x: auto; overflow-y: hidden; }
