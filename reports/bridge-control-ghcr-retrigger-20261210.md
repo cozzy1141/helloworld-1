@@ -45,3 +45,25 @@
   `sha256:6f333d70118f90632ecf0cca6be46b71cd9d60e01f1ea2e88848dd5b68518f77`
 - `bridge-relay:latest` digest 与 `sha-038d515` 相同（relay 已滚动到新头）。
 - control tags/list 中含 `038d515` 的 tag：无（共 146 个 tag）。
+
+## Actions / CNB 证据与卡点定位
+
+### GitHub Actions（对新头无 run）
+
+- `actions/runs?head_sha=038d515…` 返回 `total_count: 0`，无 Docker workflow run。
+- 同查 `497bc7e…` 亦 `total_count: 0`：两次 main push 事件均未产生 Actions run
+  （与先例 bc9376c「push produced no Actions run」的 dropped-event 类一致）。
+- 邻近 run 48291054095（3100069）状态仍为 `queued`、无 jobs（已排队 4 小时以上）。
+- 更早 run 48285873803 等在 3–7 秒内 failure，jobs 无日志
+  （`log not found`）：指向 runner 启动层问题，而非 Dockerfile 构建失败。
+
+### CNB（relay-only 的顺序证据）
+
+- `.cnb.yml` 的 main push 流水线按 `relay executor control` 顺序循环构建，
+  `set -eu`：前一 target 失败即中断，后续 target 不执行。
+- 实测顺序结果与 497bc7e 相同：relay 的 `sha-038d515` 已发布，
+  executor 的 `038d515`/`sha-038d515` 均 ABSENT，control 两 tag 均 ABSENT。
+- 推论（非日志实证）：CNB 在 executor 阶段中断或超时，故 control 未被构建。
+- 限制：本 lane 无 CNB 构建日志凭据（公开 API 查询 404），
+  故不能给出 executor 阶段的失败日志尾部，此点须由监督/用户侧查 CNB。
+- 结论类不变：partial publish 再次发生，空提交重触发本身不能修复发布侧问题。
