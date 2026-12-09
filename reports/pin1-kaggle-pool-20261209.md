@@ -112,3 +112,52 @@ generation via `updated` fallback (EffectiveGeneration), as in the real pin.
   TestFilterLeasesForPinStrict.
 - Toolchain: go1.27.5 linux/amd64 (go.mod requires go 1.27), installed locally
   because the executor image had no Go toolchain.
+
+## Bilateral comparison (premise main@038d515 vs candidate)
+- Premise note: 038d515 is one `ci: retrigger` commit on top of 497bc7e;
+  `git diff --stat 497bc7e..038d515` is empty (identical tree), so the
+  candidate base and premise main code trees match exactly.
+- Full suite, both detached + polled to completion:
+  candidate: `go test ./... -count=1` -> EXIT=0
+  baseline:  `go test ./... -count=1` -> EXIT=0
+  Both: 48 ok packages, 0 FAIL; preflight 19.739s vs 19.050s,
+  sched 4.280s vs 4.275s (timing only).
+- Package symmetric diff (parsed ok/FAIL/? status per package, verbatim):
+  candidate packages=52 baseline packages=52
+  candidate-only: []
+  baseline-only: []
+  status diffs: []
+  candidate FAIL pkgs: []
+  baseline FAIL pkgs: []
+  Classification: no red on either side; no script-error, no test-failure.
+- Targeted bilateral (same 10 tests; baseline tree + only the new test file):
+  baseline EXIT=1:
+    --- FAIL: TestChooseStrictPinKaggleHit
+    --- FAIL: TestChooseStrictPinKaggleHitWithWant
+    --- FAIL: TestChooseStrictPinKaggleGenericSampledNoRuntimeID
+    --- PASS: TestChooseStrictPinKaggleGenerationMismatch
+    --- PASS: TestChooseStrictPinKaggleSampledOtherLeaseRejected
+    --- PASS: TestChooseNoPinKaggleRowUnchanged
+    --- PASS: TestChooseStrictPinHit (Colab)
+    --- PASS: TestChoosePinGenerationMismatch (Colab)
+    --- PASS: TestChoosePreferPinHit (Colab)
+    --- PASS: TestWaitStrictPinTimeout
+  Baseline failure verbatim reason:
+  `strict pin kaggle-balsercamps-5:...:1765261200：仅允许租约 kaggle-balsercamps-5，当前后端 kaggle 被过滤`
+  Candidate: same tests all PASS (directed run above). This is the exact
+  production failure reproduced on premise main and fixed on candidate.
+
+## Files changed
+- internal/preflight/preflight.go (+101/-5): pool-aware strict row gate +
+  sampled-lease pin resolution with anti-false-admission corroboration.
+- internal/preflight/pin_kaggle_pool_test.go (new): 6 production-shape tests.
+- reports/pin1-kaggle-pool-20261209.md: this report.
+- No sched/client/cmd changes; no control-plane config, no deploy, no main merge.
+
+## Conclusion
+Strict pin can now pin a pi-remote session to a specified Kaggle lease
+(backend row `kaggle` + lease `kaggle-balsercamps-N` + generation=updated),
+with generation mismatch rejected with pin reason and wrong-lease tunnels
+rejected. Colab pin semantics and no-pin dispatch are unchanged (bilateral
+full-suite symmetric diff empty). Option (b) remains a follow-up lane.
+PIN1-KAGGLE-DONE
