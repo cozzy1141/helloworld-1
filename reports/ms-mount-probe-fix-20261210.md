@@ -60,3 +60,33 @@
 - death_cause 独立为 mount_unmounted，并加入 PLANNED_CAUSES：
   fold regime=planned（控制器计划性介入），与自然 lost 样本严格分口径；
   death 行 lost=False。哨兵结算沿既有 _settle_lost_sentinel（不双计）。
+
+## 确定性测试（tests/test_modelscope_lease.py 新增 10 例，无 sleep/重试/Skip）
+- MountProbeTest（fake 注入探针 + FakeClock 推进）：已挂载不回收；
+  未挂载超阈回收一次且接班 g2 继承计数（mount_recovered 事件、独立
+  death_cause、fold regime=planned）；179s 冷启宽限内不误杀、恰满 180s
+  才起计时；未知 None 不触发且打断连续性须重新攒满阈值；接班链回收
+  达界（max=2 演练）后停手 give_up 只记一次、stop 总数封顶；探针抛
+  异常收敛为 unknown 不拖垮 tick。
+- RelayMountProbeDefaultTest（纯本地 fake relay-status 文件，不触网）：
+  connected=True→True；仅他后端 agent→False；listen=False→False；
+  状态过期且无端口配置→None。
+- 首跑 1 红为自写断言错误（successor_needed 在同 tick 接班启动后按
+  既有语义清零并回填 successor_id），非代码缺陷；断言改为核
+  successor_id=g2（更强），未放宽。分类：test-failure（测试自身）。
+
+## 双边对账（premise main beba864 vs 分支 43db17c，全量 pytest）
+```
+premise: 25 failed, 1538 passed, 8 skipped, 66 subtests passed in 962.93s  rc=1
+branch:  25 failed, 1548 passed, 8 skipped, 66 subtests passed in 927.45s  rc=1
+branch failures: 25 premise failures: 25
+--- symmetric difference (comm -3) ---
+symdiff lines: 0
+```
+- 双边 rc 均为 1（基线红项导致）；失败集逐字一致（seg4 附原文）。
+- 红项分类（script-error vs test-failure）：25 项全为环境基线
+  script-error 非本分支 test-failure：21×ModuleNotFoundError
+  'mcp_server_colab_exec'，1×其缺失衍生断言，1×HOME=/tmp 与 /root
+  路径差，1×python 版本断言(3.11)，1×/content 存在断言。
+- 定向复跑：branch tests/test_modelscope_lease.py+test_survival_log.py
+  96 passed rc=0；premise 同文件 86 passed rc=0（差 +10 为新增用例）。
