@@ -21,3 +21,27 @@
 - 方式：`git commit --allow-empty` 后 push origin main，ls-remote 核对新头一致。
 - 零 diff 证明：`git diff 497bc7e..038d515` 输出 0 字节，`--stat` 为空。
 - 即：038d515 与 497bc7e 代码树完全相同，仅触发发布流水线。
+
+## 发布证据（GHCR manifest，registry API 等价于 manifest inspect）
+
+本机无 docker CLI，以 GHCR registry API 查询 manifest 并记录 digest。
+
+### 重触发前（497bc7e）
+
+- `bridge-control:497bc7e` ABSENT（404 MANIFEST_UNKNOWN）
+- `bridge-control:sha-497bc7e` ABSENT（404 MANIFEST_UNKNOWN）
+- `bridge-relay:sha-497bc7e` EXISTS
+  `sha256:dd78ebfa0eb05703cd7b0e371d43e4e61db1b20d27ed69199f37f65db43c7759`
+- `bridge-relay:497bc7e`（裸 tag）ABSENT；CNB 发布使用 `sha-<short7>` tag 形式。
+- `bridge-control:latest` EXISTS，但 digest `sha256:d820c38c…2782d11`
+  与 `sha-eaf72e0` 相同，即 latest 仍停留在 eaf72e0（ci(cnb) 提交），非 497bc7e。
+
+### 重触发后轮询（038d515，推送后约 50 分钟，含续跑 20+ 分钟）
+
+- `bridge-control:038d515` ABSENT（404 MANIFEST_UNKNOWN）
+- `bridge-control:sha-038d515` ABSENT（404 MANIFEST_UNKNOWN）
+- `bridge-relay:038d515`（裸 tag）ABSENT（404）
+- `bridge-relay:sha-038d515` EXISTS（约推送后 2 分钟出现）
+  `sha256:6f333d70118f90632ecf0cca6be46b71cd9d60e01f1ea2e88848dd5b68518f77`
+- `bridge-relay:latest` digest 与 `sha-038d515` 相同（relay 已滚动到新头）。
+- control tags/list 中含 `038d515` 的 tag：无（共 146 个 tag）。
