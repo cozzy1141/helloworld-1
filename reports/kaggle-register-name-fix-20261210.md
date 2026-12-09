@@ -168,3 +168,5 @@ bridge 双边失败集均为空，symdiff 空；红项分类：无红项。
    若未来放宽并发模型须同步改为代际名。
 6. 本车道未合入、未部署、未改 spec；上线效果（REGISTER-REPLACED
    归零、sentinel refresh 解锁）须部署车道以生产观测闭环验证。
+
+KAGGLE-REGISTER-NAME-FIX-DONE
