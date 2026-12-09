@@ -13,7 +13,7 @@
 # 替代 GitHub 的 type=gha 缓存；首次运行缓存未命中是正常的，只会慢一些。
 # 认证：用密钥仓库里的 ${GHCR_PAT} 登录 GHCR（classic PAT，仅 write:packages）；
 # 绝不要把真实 token 写进本文件。密钥仓库路径是占位符，用户建好组织和密钥
-# 仓库后把 <ORG> 换成真实组织名（见 cnb-pilot-colab-lab-runbook.md）。
+# 仓库后把 stickland.top 换成真实组织名（见 cnb-pilot-colab-lab-runbook.md）。
 # 触发说明：CNB 只监听 CNB 自己的仓库；GitHub 侧代码需镜像到 CNB
 # （git push --mirror），镜像延迟最长约 1 小时。
 # 已知差异（相对 docker.yml）：无 paths 过滤——PR 流水线对所有到 main 的 PR
@@ -23,7 +23,7 @@ main:
   push:
     - name: docker-build-push
       imports:
-        - https://cnb.cool/<ORG>/cnb-secrets/-/blob/main/colab-lab.yml
+        - https://cnb.cool/stickland.top/cnb-secrets/-/blob/main/colab-lab.yml
       services:
         - docker
       stages:
@@ -60,7 +60,7 @@ main:
   tag_push:
     - name: docker-build-push-tag
       imports:
-        - https://cnb.cool/<ORG>/cnb-secrets/-/blob/main/colab-lab.yml
+        - https://cnb.cool/stickland.top/cnb-secrets/-/blob/main/colab-lab.yml
       services:
         - docker
       stages:
