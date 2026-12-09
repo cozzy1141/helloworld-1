@@ -1,0 +1,226 @@
+# one-agent CNB build pipeline (CNB 试点，只代替构建；代码真相源仍是 GitHub)。
+# 来源：.github/workflows/deploy.yml（ci + deploy-production）与
+#       .github/workflows/vendor-models-dev.yml（每周 models.dev 刷新）。
+# 触发方式：
+#   - main push：ci 全部步骤 + deploy-production，按 stage 顺序执行。
+#   - crontab: 17 3 * * 1（对应原 schedule cron '17 3 * * 1'，CNB 定时任务按 Asia/Shanghai）：抓取 + 校验 + 开 CNB 合并请求。
+# 已知差异（相对 GitHub Actions）：
+#   - GitHub concurrency group 用 CNB lock 近似：one-agent-deploy / models-dev-refresh，
+#     cancel-in-progress: true；lock 语义未核实（不等同于 GitHub 的 group 去重/取消语义）。
+#   - GitHub 的 `environment: production` 在 CNB 无等价物，已直接去掉。
+#   - actions/checkout 与 actions/setup-node 无对应 step：CNB 自动拉取代码，运行环境用 docker.image: node:22。
+#   - CNB 无 GITHUB_OUTPUT；主 JS 一致性检查 stage 前先准备 /tmp/cnb-github-output 临时文件，原检查命令不变。
+#   - 密钥只写变量名、不写值：imports 指向 https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml。
+#     该仓库目前只有 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID；LOG_QUERY_KEY 尚无。
+#     deploy-ci.sh:10 与 verify_online.sh:5 均有硬性 `: "${LOG_QUERY_KEY:?}"`。
+#     翻译时照常从 imports 引用该变量，未绕过守卫；首次 CNB 运行预计在该守卫处停止，
+#     需补齐 LOG_QUERY_KEY 后复验。Cloudflare token 到位只能保证 wrangler 相关步骤。
+#   - 原「打开刷新 PR」用 peter-evans/create-pull-request@v6（GitHub API）。CNB 无该 action，
+#     改用流水线内置 CNB_TOKEN 调 CNB OpenAPI POST /{repo}/-/pulls，
+#     仓库/API 地址用内置变量 CNB_REPO_SLUG / CNB_API_ENDPOINT；不调 GitHub API、不写任何 token 值。
+#   - 4 核不够再上调到 8 核（runner.cpus: 4 起步）。
+
+main:
+  push:
+  - name: one-agent-ci-then-deploy-production
+    imports:
+    - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
+    runner: {tags: cnb:arch:amd64, cpus: 4}
+    lock:
+      key: one-agent-deploy
+      cancel-in-progress: true
+    docker:
+      image: node:22
+    env:
+      GITHUB_OUTPUT: /tmp/cnb-github-output
+    stages:
+    - name: 环境准备：Python3（python 回测调用 node；node:22 镜像通常已自带）
+      script: |-
+        set -eu
+        if ! command -v python3 >/dev/null 2>&1; then
+          apt-get update -qq && apt-get install -y -qq python3
+        fi
+        python3 -V
+        node -v
+    - name: 主 JS 引用检查输出文件准备（CNB 无 GITHUB_OUTPUT，以临时文件模拟；原检查命令原样照搬）
+      script: ': > "${GITHUB_OUTPUT}"'
+    - name: 安装依赖
+      script: npm ci
+    - name: 生成并切换 Wave 3 生产 bundle
+      script: bash scripts/build-wave3-release.sh
+    - name: Worker 构建校验（dry-run）
+      env:
+        CLOUDFLARE_API_TOKEN: $CLOUDFLARE_API_TOKEN
+        CLOUDFLARE_ACCOUNT_ID: $CLOUDFLARE_ACCOUNT_ID
+      script: npx wrangler deploy --dry-run --outdir /tmp/dryrun
+    - name: catalog 数据一致性校验
+      script: |
+        cp public/assets/catalog-data-v3.js /tmp/catalog-check.mjs
+        node -e "
+          import('/tmp/catalog-check.mjs').then(m => {
+            const n = Object.keys(m.DATA).length;
+            if (n < 1000) { console.error('catalog 模型数异常:', n); process.exit(1); }
+            console.log('catalog OK:', n, 'models');
+          });
+        "
+    - name: 主 JS 与 index.html 引用一致性
+      script: |
+        # live 入口是 index.html 里 type="module" 的主脚本（切换后为 wave3-app-*.js，
+        # 不再是旧的 index-<hash>.js）；只校验引用存在，不假设文件名形态。
+        js=$(grep 'type="module"' public/index.html | grep -oE 'src="/assets/[^"]+\.js"' | head -1 | sed -E 's#src="/assets/##; s#"$##')
+        test -n "$js" || { echo "index.html 里没有找到 type=module 的主 JS 引用"; exit 1; }
+        test -f "public/assets/$js" || { echo "index.html 引用的 $js 不存在"; exit 1; }
+        echo "主 JS 引用一致: $js"
+        echo "js=public/assets/$js" >> "$GITHUB_OUTPUT"
+    - name: 新 bundle 类型检查（tsc 项目 + app + Worker）
+      script: |
+        npx tsc -p tsconfig.json
+        npm run typecheck:app
+        npx tsc worker/src/*.ts --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --skipLibCheck --allowImportingTsExtensions --types node --lib ES2022,DOM
+    - name: 新 bundle 全量 TS 套件（197）
+      script: bash tests/run_oa_wave3_full_suite.sh
+    - name: 新 bundle 评测门（eval Tier A/B 30/30）
+      script: node eval/runner.mjs --mode reference
+    - name: MCP 白名单配置面回归（KV 绑定/seed/验证三件套）
+      script: bash tests/run_mcp_kv_wiring_20261205.sh
+    - name: HookBus v18 证据化自检回测
+      script: python3 tests/hook_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --out reports/hook-backtest-v18
+    - name: 扩展冲突消解回测（v19）
+      script: python3 tests/ext_conflict_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --out reports/ext-conflict-backtest-v19
+    - name: 交付自检回测（v20）
+      script: python3 tests/delivery_check_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --out reports/delivery-check-backtest-v20
+    - name: 长程任务面板可见性回测（v21）
+      script: python3 tests/longtask_visible_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --out reports/longtask-visible-backtest-v21
+    - name: compact 扩展回测（默认开启 + 压缩生效）
+      script: python3 tests/compact_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js
+    - name: 多会话并发回测（v23 · 运行器注册表）
+      script: python3 tests/multisession_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js
+    - name: Subagent 增强回测（v26 · 并行编排/可观测/深度竞态修复）
+      script: python3 tests/subagent_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js
+    - name: 缓存命中率与字段位置回测（v27 · 格式感知分母 + 夹取 + Enter 行）
+      script: python3 tests/cache_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js
+    - name: 前台多会话并发 UI 回测（v27 · 发送接入注册表/事件路由/ve 竞态修复）
+      script: python3 tests/multisession_ui_v27_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js
+    - name: catalog 加载韧性回测（v28 · fetch 主路径/重试/cache-bust/失败重置缓存）
+      script: python3 tests/catalog_resilience_v28_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js
+    - name: 可视化任务清单回测（v28 · 三态/别名/去重/乱序/XSS/不默认挂载）
+      script: python3 tests/todo_v28_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js
+    - name: 代理 TTFB 超时与客户端取消回测（v29）
+      script: python3 tests/proxy_timeout_backtest.py --src src/index.js
+    - name: 流式 body 空闲看门狗回测（v32）
+      script: python3 tests/stream_idle_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --out reports/stream-idle-backtest-v32
+    - name: read 分页回测（v36 · offset/limit/续读提示/无损还原）
+      script: python3 tests/read_paging_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-b6279fe4db.js --out reports/read-paging-backtest-v36
+    - name: edit 容错/批量回测（v37 · 行号/CRLF/缩进/replace_all/批量原子）
+      script: python3 tests/edit_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-62d421990d.js --size-baseline-js tests/fixtures/legacy-index/index-d174332543.js --out reports/edit-backtest-v37
+    - name: edit 离线端到端（v37 · 脚本化模型重放 baseline 实测调用序列）
+      script: python3 tests/offline_edit_e2e.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-62d421990d.js --out reports/edit-offline-e2e-v37
+    - name: grep/find 检索工具回测（v38）
+      script: python3 tests/grep_backtest.py --js tests/fixtures/legacy-index/index-977f244e94.js --baseline-js tests/fixtures/legacy-index/index-d174332543.js --out reports/grep-backtest-v38
+    - name: 用量会计回测（v39 · 终态回填/回合会话汇总/费用口径）
+      script: python3 tests/usage_ledger_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-12fa006187.js --out reports/usage-ledger-v39
+    - name: 会话预算护栏回测（v40 · token/USD 预算/max_tokens 压缩/零网络拦截）
+      script: python3 tests/budget_guard_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-481e4c4e49.js --out reports/budget-guard-v40
+    - name: 会话预算账本回测（v41 · 压缩不归零/会话分桶/去重/持久化）
+      script: python3 tests/budget_ledger_v41_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-8bb9e939e2.js --out reports/budget-ledger-v41
+    - name: 会话级用量归属回测（v42 · 并发交错/预算隔离/压缩/子代理/重试）
+      script: python3 tests/session_accounting_v42_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-bf013bef6d.js --out reports/session-accounting-v42
+    - name: 工具输出预算回测（v45 · 头尾保真/代理对/零回归/1MB 性能）
+      script: python3 tests/tool_budget_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-01cb5d1829.js --out reports/tool-budget-v45
+    - name: 出站工具消息配对回测（v46 · 悬空/零结果/孤立/重复 tool 消息不再 400）
+      script: python3 tests/tool_pair_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-10b4d2a6ac.js --out reports/tool-pair-v46
+    - name: 同路径写工具串行化回测（v47 · 并行批次内 edit/write 不丢改动）
+      script: python3 tests/fs_lock_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-69e5b409b3.js --out reports/fs-lock-v47
+    - name: Pyodide 沙箱预热/阶段化超时回测（v48 · issue
+      script: python3 tests/py_warm_backtest.py --js tests/fixtures/legacy-index/index-6b43af336f.js --baseline-js tests/fixtures/legacy-index/index-3228728831.js --sandbox-src src/index.js --index-html public/index.html --out reports/py-warm-v48
+    - name: 安装依赖
+      script: npm ci
+    - name: 生成并切换 Wave 3 生产 bundle
+      script: bash scripts/build-wave3-release.sh
+    - name: MCP 白名单 KV seed（幂等）
+      env:
+        CLOUDFLARE_API_TOKEN: $CLOUDFLARE_API_TOKEN
+        CLOUDFLARE_ACCOUNT_ID: $CLOUDFLARE_ACCOUNT_ID
+      script: bash scripts/seed-mcp-kv.sh
+    - name: 部署到 Cloudflare（one-agent）
+      env:
+        CLOUDFLARE_API_TOKEN: $CLOUDFLARE_API_TOKEN
+        CLOUDFLARE_ACCOUNT_ID: $CLOUDFLARE_ACCOUNT_ID
+        LOG_QUERY_KEY: $LOG_QUERY_KEY
+      script: bash scripts/deploy-ci.sh
+    - name: 线上冒烟验证
+      env:
+        LOG_QUERY_KEY: $LOG_QUERY_KEY
+      script: bash scripts/verify_online.sh
+    - name: 线上 MCP 白名单验证
+      script: python3 scripts/verify_mcp_online.py https://agent.stickland.top
+  'crontab: 17 3 * * 1':
+  - name: models-dev-catalog-refresh
+    lock:
+      key: models-dev-refresh
+      cancel-in-progress: true
+    docker:
+      image: node:22
+    stages:
+    - name: 抓取并构建快照
+      script: node scripts/vendor-models-dev.mjs
+    - name: 校验快照（模型数护栏 / sha256 / 0 价占位符 / 五个 provider）
+      script: node scripts/vendor-models-dev.mjs --check
+    - name: 快照契约测试
+      script: node --test tests/vendor_models_dev.test.mts
+    - name: 打开刷新 PR（CNB 合并请求，POST /{repo}/-/pulls）
+      script: |
+        set -eu
+        : "${CNB_REPO_SLUG:?CNB_REPO_SLUG is required}"
+        : "${CNB_TOKEN:?CNB_TOKEN (pipeline built-in) is required}"
+        API="${CNB_API_ENDPOINT:-https://api.cnb.cool}"
+        BRANCH="chore/models-dev-refresh"
+        REPO="${CNB_REPO_SLUG}"
+
+        git config user.name "CNB CI"
+        git config user.email "cnb-ci@cnb.cool"
+        git add -- src/providers/models.dev.json src/providers/_meta.json
+        if git diff --cached --quiet; then
+          echo "models.dev snapshot unchanged; no branch push / no new PR"
+        else
+          git checkout -B "${BRANCH}"
+          git commit -m "chore(catalog): refresh models.dev snapshot"
+          # 用流水线内置 CNB_TOKEN 通过 HTTPS 推送刷新分支（用户名固定为 cnb）；token 值不落盘、不写进本文件。
+          AUTH_BASIC="$(printf 'cnb:%s' "${CNB_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.extraheader=Authorization: Basic ${AUTH_BASIC}" push --force \
+            "https://cnb.cool/${REPO}.git" "HEAD:refs/heads/${BRANCH}"
+        fi
+
+        # 已有同分支 open 合并请求时不重复开；没有才 POST /{repo}/-/pulls。
+        PR_LIST="$(curl -fsS -H "Authorization: Bearer ${CNB_TOKEN}" \
+          -H 'Accept: application/vnd.cnb.api+json' \
+          "${API}/${REPO}/-/pulls?state=open&page=1&page_size=100")"
+        EXISTING="$(printf '%s' "${PR_LIST}" | node -e '
+        let s = "";
+        process.stdin.on("data", d => { s += d; });
+        process.stdin.on("end", () => {
+          const arr = JSON.parse(s);
+          const hit = Array.isArray(arr) && arr.find(p => {
+            const ref = p.head && p.head.ref ? p.head.ref : "";
+            return ref === "refs/heads/chore/models-dev-refresh" || ref === "chore/models-dev-refresh";
+          });
+          process.stdout.write(hit ? String(hit.number || "") : "");
+        });
+        ')"
+        if [ -n "${EXISTING}" ]; then
+          echo "existing CNB merge request #${EXISTING} for ${BRANCH}; refreshed branch pushed, no duplicate PR"
+          exit 0
+        fi
+
+        PAYLOAD='{"base":"main","head":"chore/models-dev-refresh","title":"chore(catalog): weekly models.dev refresh","body":"CNB 定时任务自动刷新 models.dev 快照。请检查 src/providers/models.dev.json 与 src/providers/_meta.json 的模型数、抓取日期和价格漂移；合并后重新构建 bundle 生效（本流水线不部署）。"}'
+        STATUS="$(curl -sS -o /tmp/cnb-pr-response.json -w '%{http_code}' -X POST \
+          -H "Authorization: Bearer ${CNB_TOKEN}" \
+          -H 'Content-Type: application/json' \
+          -H 'Accept: application/vnd.cnb.api+json' \
+          -d "${PAYLOAD}" "${API}/${REPO}/-/pulls")"
+        if [ "${STATUS}" != "201" ]; then
+          echo "CNB merge request creation failed: HTTP ${STATUS}"
+          cat /tmp/cnb-pr-response.json
+          exit 1
+        fi
+        echo "CNB merge request created: $(cat /tmp/cnb-pr-response.json)"
