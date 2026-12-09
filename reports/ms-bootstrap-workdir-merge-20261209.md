@@ -65,3 +65,17 @@ tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
 tests/test_run_remote.py::MainTest::test_no_args_returns_2
 tests/test_run_remote.py::MainTest::test_template_executes_locally
 ```
+
+## 红分类 (26 红; 依据双边实际输出分组, 与 step6 conv4283 分类一致: 21+5)
+- script-error 21 (ModuleNotFoundError: No module named 'mcp_server_colab_exec',
+  经 harness/colab_auth.py install() / run_remote 等导入路径):
+  test_colab_auth.py 7 + test_login_finish.py 3 + test_login_start.py 4 +
+  test_remote_runner.py 2 + test_run_remote.py 5 = 21.
+- test-failure 5 (非上述脚本错误; 真实断言/环境检查失败):
+  test_admin_app.py::test_check_optional_deps_reports_status (1),
+  test_config.py::test_defaults_with_clean_env (1),
+  test_env_report.py::test_keys_present / test_runtime_quirks_keys (2),
+  test_kaggle_bootstrap_register_wiring.py::test_dataset_claim_wires_probe_name_and_claim_lease (1,
+  含 kaggle 注册名漂移红).
+- 合计 21+5=26, 与 premise/merged 双边 FAILED 计数一致; 无新增红, 无消失红 (symdiff=0).
+- 残余风险: 真实 studio 睡眠窗口未验证; 合入后由 S5 overflow 真机验证覆盖, 不阻塞合入.
