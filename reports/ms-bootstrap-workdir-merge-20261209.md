@@ -21,3 +21,17 @@
   tests/test_modelscope_lease.py (599 insertions, 29 deletions).
 - 候选引用: fix/ms-bootstrap-workdir-20261209 @752fd7e2d52b52de45f67d30dd259200e2b27b3a.
 - Step6 复验引用: verify/ms-bootstrap-workdir-step6-20261209 @c8c402af83a2a2e4ff1a611171d19571b3d60bc7 (PASS, 前 lane).
+
+## M2 双边全量 (detached, 后台 nohup + rcfile 轮询; 未重跑于报告续跑回合)
+- 命令 (两边相同): python3 -m pytest -q -p no:cacheprovider -n 4
+- Premise: detached @73e37c854c865875996e4ec11abb9c0fd750c037, tree a970a9e7f4f6dc26824f58f6495a21b8dc5fdd21
+  rc=1; 26 failed, 1532 passed, 8 skipped, 66 subtests passed in 219.59s (0:03:39)
+- Merged: detached @3fc447041440708074be9ed575492ba671aa8a8c, tree 7e2da2f6124b3acbf5f3315b7fddd7be764c260d
+  rc=1; 26 failed, 1537 passed, 8 skipped, 2 warnings, 66 subtests passed in 344.62s (0:05:44)
+- FAILED 计数: premise=26, merged=26. Passed 差 +5 (candidate 新增 modelscope 测试).
+- 提取: grep -E "^FAILED " | sed 去 "FAILED " 与 " - .*" 后缀 | sort
+- comm -3 premise.failed merged.failed 对称差原文 (逐字, 转录):
+```
+<empty>
+```
+- symdiff lines=0; diff premise.failed merged.failed: identical (rc=0). 期望 symdiff=0 达成.
