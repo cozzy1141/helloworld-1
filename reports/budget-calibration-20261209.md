@@ -49,3 +49,32 @@
   - 已服务集 `{primary(11:36 仍 active)}` vs 新创建允许集 fixed `{cozzy1178,cozzy1180}`
     → `+{primary} / -{cozzy1178,cozzy1180}`；这是预算门只约束新 CreateLease、
     不撤销既有租约的合法差异（见块 3）。
+
+## 块 3 / 主矛盾定位与修复（口径一致，不手调额度）
+
+- primary 双侧解释（11:36）：① plan 候选 `hours_24h=17.51`、`budget_hours_24h=16`、
+  `ok=False`；② 执行层 `_budget_block_reason` 取同一 `_effective_budget`，
+  `remain_24h=16-17.51=-1.52h`，`min(window_s, remain24, remain7d)-lead_s < min_window_s`
+  → 拦下**新创建**；③ `usage_detail` 24h/7d 桶按 `created→finished` 累计得到
+  17.51h/51h，投影 19:34 是滚动桶到点滚出，不是“授权恢复”。
+- primary 11:36 仍 active 与上述拦截并存：预算门只守 `CreateLease`，
+  `_plan_rotation` 的 active/promote 路径不会因预算反向 `StopLease`；
+  这是合法差异，不能用“活跃即未超预算”反推账本错误。
+- 根因分层结论：**记账窗口本身三层一致**（同为滚动 24h/7d、同一 `usage_detail`
+  来源）；**主矛盾是档位归属**——控制面把 T2 的 24h=16h 与 T4 的 7d=30h
+  拼到同一账号，plan/exec 各自忠实执行了错配预算；次生是拦截阈值
+  `lead_s + min_window_s` 让“预算剩余为正”也不一定放行（本例 remain 负数，非主导）。
+- 仓内没有 `~/bin/survival-tiers.py`（外部控制面写 `rotation.json` 的档位预算），
+  本 lane 按边界不改控制面；根因的外部写入侧作为后续 follow-up 记录，不在本分支假装修复。
+- 修复（仅预算/账本相关文件）：
+  - `harness/rotation.py`：新增 `SURVIVAL_TIERS` 与纯函数
+    `reconcile_tier_budget()`；仅当 **7d 命中档位表且 24h 命中另一档**时判跨档，
+    按 24h 定位档位回填同档 7d；starts 原值不动；旧默认 4h/20h（非档位 7d）不受影响。
+  - `harness/rotation_controller.py::_as_budget`：解析 rotation.json per-account
+    budget 后调用归一函数，写 `分档预算归属已归一` 告警；`_effective_budget`
+    自动取归一后的同一预算，执行层与 plan 层同源。
+  - `harness/rotation.py::pick_account`：候选行新增 `budget_hours_24h/7d/
+    starts_24h`，把生效预算暴露到①层供双侧对账。
+- 未做：未合并远端侧分支 `feat/sched-budget-priority-20261203`（`c19a0a1` 的
+  min(推导,分档) 口径不在 main，属另一 lane）；未改并行池/Kaggle/魔搭/bootstrap；
+  未把任何 30h 手改成 70h——90h/40h/120h 全部来自任务书档位表按 24h 归属回填。
