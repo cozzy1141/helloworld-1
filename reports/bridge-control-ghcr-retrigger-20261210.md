@@ -67,3 +67,31 @@
 - 限制：本 lane 无 CNB 构建日志凭据（公开 API 查询 404），
   故不能给出 executor 阶段的失败日志尾部，此点须由监督/用户侧查 CNB。
 - 结论类不变：partial publish 再次发生，空提交重触发本身不能修复发布侧问题。
+
+## 影响与补救路
+
+### 影响（本 lane 边界内）
+
+- paired control car 仍欠账：control 容器仍停留在旧镜像（任务前提
+  :30bf976），本 lane 未部署、未重建容器，故未改变该状态。
+- relay `latest`/`sha-038d515` 已滚动（digest 见上），但 038d515 与
+  497bc7e 代码树零 diff，不存在代码版本分叉；control `latest` 仍为
+  eaf72e0 对应 digest（`sha256:d820c38c…2782d11`）。
+- executor 同样缺失 497bc7e/038d515 两 tag 形式（latest 仍为旧 digest
+  `sha256:235a239a…077fd9`），即 partial 范围不止 control 一个 target。
+
+### 补救路（监督侧，lane 不执行）
+
+1. 查 CNB 对 038d515 的构建日志，定位 executor 阶段中断/超时原因；
+   考虑让三 target 互不阻塞（如同 GH matrix 的 fail-fast:false），
+   使 control 不被 executor 单点失败连带阻断。workflow 修改须监督决策。
+2. 恢复 GitHub Actions 发布路径：497bc7e/038d515 均无 run、
+   3100069 长期 queued、邻近 run 秒级 failure 无日志，属发布侧问题，
+   非本次空提交可修复。
+3. 发布侧修复后，以新空提交重触发（或 CNB 重跑同一 sha），先核对
+   control+relay（裸 tag 与 sha- tag 两形式）manifest 与 digest 均存在。
+4. 镜像齐备后由监督执行 paired car：relay+control 同 tag 一并部署，
+   核对 6 个 control 容器脱离 :30bf976 且 healthy；lane 不部署。
+
+VERDICT BLOCKED
+BRIDGE-CONTROL-GHCR-RETRIGGER-DONE
