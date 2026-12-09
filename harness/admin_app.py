@@ -641,6 +641,10 @@ class App:
         # 也不能落到 Colab 或通用端点（colab-relay 死主机事故的末级入口）。
         if backend == "kaggle":
             return lease.DEFAULT_KAGGLE_RELAY_URL
+        # ModelScope 专用兜底：relay-backends/modelscope.json / executor-modelscope.json
+        # 均缺失时也不能落到 Colab relay_url（18881 组未注册 ms backend，会被拒）。
+        if backend == "modelscope":
+            return lease.DEFAULT_MODELSCOPE_RELAY_URL
         return self.lease_config.relay_url
 
     def executor_claim_payload(self, backend: str, now: float | None = None) -> dict[str, Any]:
