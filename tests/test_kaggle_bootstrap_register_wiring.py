@@ -21,8 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # 控制面 executor_claim_payload 对 nonce backend=kaggle 的原样回显（已核实）。
 CLAIM_BACKEND_VALUE = "kaggle"
-# relay 18882 白名单里的 kaggle 注册名（bridge 生产策略 kaggle-probe.json，已核实）。
-EXPECTED_REGISTER_NAME = "kaggle-probe"
+# relay 18882 白名单里的 kaggle 注册名（bridge 生产策略 kaggle.json，27b332c 已改；
+# 旧探针策略同组退役，新 kernel 注册名是 kaggle 而非旧探针名）。
+EXPECTED_REGISTER_NAME = "kaggle"
 LEASE_ID = "K-LEASE-1"
 TOKEN = "tok-KAGGLE-REGISTER-WIRING-sentinel"
 
