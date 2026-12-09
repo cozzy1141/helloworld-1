@@ -29,3 +29,35 @@ Code checkpoint: 88d331f8b108366eed0ab5c6254091314f447069 (skeleton 2ffc0b9 之�
   lease backend there.
 - Targeted baseline on premise main reproduces verbatim (see bilateral section):
   `仅允许租约 kaggle-balsercamps-5，当前后端 kaggle 被过滤`.
+
+## Options evaluated
+
+### (a) Pool-aware pin backend semantics — ADOPT
+- When pin.Backend names a live lease in the row's leased kind, the generic row
+  (e.g. `kaggle`) is a valid entry point for that lease; row filter becomes
+  pool-aware, then generation + sampled-lease consistency decide admission.
+- Why: minimal, single-package (internal/preflight only, +101/-5), reuses the
+  already-sampled row health, preserves Colab semantics exactly (row name ==
+  lease backend is the first branch), no-pin path untouched.
+- Integrity guard: admission is NOT granted by lease-file existence alone.
+  The sampled executor identity must not contradict the pin (see Implementation).
+
+### (b) Per-lease executor policies for Kaggle leases — REJECT (follow-up)
+- Generating kaggle-balsercamps-N.json sharing tunnel ports 19018/19020 makes
+  portCount>1, which existing code deliberately treats as untrustworthy for
+  direct probes (leaseDirectURL also refuses shared ports), so probes would
+  still be skipped and nothing changes.
+- Real per-lease tunnels need relay registration names per lease on the
+  executor/controller side (outside this repo), a much larger change.
+- Follow-up (separate lane): per-lease relay registration + per-lease executor
+  policies with distinct ports, then pool direct-probe path decides for Kaggle
+  without single-lease fallback.
+
+### (c) Alternatives considered — REJECT
+- Rewrite pin.Backend to generic `kaggle` at parse time: loses specific lease
+  identity (balsercamps-5 vs -3), generation/runtime checks degrade to
+  backend-generic, strict pin could silently land on any current Kaggle lease.
+- Synthesize pool candidates from the generic kaggle.json policy: needs the
+  same sampled-identity corroboration, but touches pool cache/probe semantics;
+  the single-lease fallback already has the sampled health, so it is smaller
+  and safer to fix the fallback.
