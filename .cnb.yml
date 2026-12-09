@@ -1,0 +1,509 @@
+# bridge CNB 流水线：从 GitHub Actions 四个 workflow 迁移，不扩大测试/构建范围。
+#
+# imports：CNB 语法要求 imports 挂在 pipeline 上；所有需要 secrets 的 pipeline
+# 顶部都引用同一密钥仓库 URL：
+#   https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
+# 该 env 文件允许的变量名仅：GHCR_PAT / CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID。
+# bridge 构建只需要 GHCR_PAT；本文件不写任何真实值。
+#
+# 未核实（迁移时未实测，按 GitHub 行为做近似，不要当成已证实）：
+#   - PR 事件检出源分支还是合并结果：CNB 文档描述 pull_request 为预合并结果，但本迁移未实测核实。
+#   - lock 精确语义：用 CNB pipeline lock + cancel-in-progress 近似 GitHub concurrency，未核实等价。
+#   - 从 CNB Runner 向 ghcr.io/stickland1101/* 推镜像是否可行：依赖 GHCR_PAT 与网络策略，未核实。
+
+# ---------------------------------------------------------------------------
+# docker.yml：main push / v* tag_push 构建并推 GHCR；PR 只构建不推。
+# 3 个目标 relay/executor/control（CNB 无 matrix，按原顺序循环三次 --target）。
+# a2a-server 目标故意不构建：docker.yml 不构建它。
+# ---------------------------------------------------------------------------
+main:
+  push:
+    - name: docker-images-main-push
+      imports:
+        - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
+      services:
+        - docker
+      docker:
+        image: docker:27-cli
+      lock:
+        key: docker-${CNB_EVENT}-${CNB_BRANCH}
+        expires: 3600
+        timeout: 3600
+        wait: false
+        cancel-in-progress: true
+        cancel-in-wait: true
+      stages:
+        - name: build and push relay/executor/control to GHCR
+          timeout: 90m
+          script: |
+            set -eu
+            # CNB_COMMIT_SHORT 是 8 位；服务器拉取使用 7 位，必须截断。
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            VERSION="$SHORT7"
+            echo "$GHCR_PAT" | docker login ghcr.io -u stickland1101 --password-stdin
+            for target in relay executor control; do
+              IMAGE="ghcr.io/stickland1101/bridge-${target}"
+              EXTRA_TAG=""
+              if [ "${CNB_IS_TAG:-}" = "true" ]; then
+                VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
+                EXTRA_TAG="--tag ${IMAGE}:${VERSION}"
+              fi
+              docker buildx build \
+                --file deploy/docker/Dockerfile \
+                --target "$target" \
+                --build-arg "VERSION=${VERSION}" \
+                --tag "${IMAGE}:latest" \
+                --tag "${IMAGE}:sha-${SHORT7}" \
+                ${EXTRA_TAG} \
+                --cache-from "type=registry,ref=${IMAGE}:buildcache" \
+                --cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max" \
+                --push \
+                .
+            done
+
+  pull_request:
+    - name: docker-images-pr-build-only
+      imports:
+        - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
+      ifModify:
+        - "deploy/docker/**"
+        - "cmd/**"
+        - "internal/**"
+        - "go.mod"
+        - "go.sum"
+        - ".github/workflows/docker.yml"
+      services:
+        - docker
+      docker:
+        image: docker:27-cli
+      lock:
+        key: docker-${CNB_EVENT}-${CNB_BRANCH}
+        expires: 3600
+        timeout: 3600
+        wait: false
+        cancel-in-progress: true
+        cancel-in-wait: true
+      stages:
+        - name: build relay/executor/control (no login, no push)
+          timeout: 90m
+          script: |
+            set -eu
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            VERSION="$SHORT7"
+            # PR 不登录 GHCR、不 push；cache-from 为只读 registry 缓存。
+            for target in relay executor control; do
+              IMAGE="ghcr.io/stickland1101/bridge-${target}"
+              EXTRA_TAG=""
+              if [ "${CNB_IS_TAG:-}" = "true" ]; then
+                VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
+                EXTRA_TAG="--tag ${IMAGE}:${VERSION}"
+              fi
+              docker buildx build \
+                --file deploy/docker/Dockerfile \
+                --target "$target" \
+                --build-arg "VERSION=${VERSION}" \
+                --tag "${IMAGE}:latest" \
+                --tag "${IMAGE}:sha-${SHORT7}" \
+                ${EXTRA_TAG} \
+                --cache-from "type=registry,ref=${IMAGE}:buildcache" \
+                .
+            done
+    - name: go-test-pr
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      lock:
+        key: gotest-${CNB_EVENT}-${CNB_BRANCH}
+        expires: 3600
+        timeout: 3600
+        wait: false
+        cancel-in-progress: true
+        cancel-in-wait: true
+      stages:
+        - name: build + executorlink test
+          timeout: 30m
+          script: |
+            set -eu
+            go version
+            go build ./...
+            go test ./internal/executorlink/...
+
+
+"v*":
+  tag_push:
+    - name: docker-images-tag-push
+      imports:
+        - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
+      services:
+        - docker
+      docker:
+        image: docker:27-cli
+      lock:
+        key: docker-${CNB_EVENT}-${CNB_BRANCH}
+        expires: 3600
+        timeout: 3600
+        wait: false
+        cancel-in-progress: true
+        cancel-in-wait: true
+      stages:
+        - name: build and push relay/executor/control to GHCR (tag)
+          timeout: 90m
+          script: |
+            set -eu
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            # tag 触发去掉 v 前缀作为 VERSION；非 tag 用 7 位短 SHA。
+            VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
+            echo "$GHCR_PAT" | docker login ghcr.io -u stickland1101 --password-stdin
+            for target in relay executor control; do
+              IMAGE="ghcr.io/stickland1101/bridge-${target}"
+              docker buildx build \
+                --file deploy/docker/Dockerfile \
+                --target "$target" \
+                --build-arg "VERSION=${VERSION}" \
+                --tag "${IMAGE}:latest" \
+                --tag "${IMAGE}:sha-${SHORT7}" \
+                --tag "${IMAGE}:${VERSION}" \
+                --cache-from "type=registry,ref=${IMAGE}:buildcache" \
+                --cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max" \
+                --push \
+                .
+            done
+
+# ---------------------------------------------------------------------------
+# go-test.yml：范围严格按原文——go build ./... + go test ./internal/executorlink/...
+# 不扩大为全量 go vet / go test：基线有 pre-existing structtag vet 问题。
+# setup-go 改成 golang 镜像；缓存改成 volumes copy-on-write。
+# ---------------------------------------------------------------------------
+"feat/**":
+  push:
+    - name: go-test-feat-push
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      lock:
+        key: gotest-${CNB_EVENT}-${CNB_BRANCH}
+        expires: 3600
+        timeout: 3600
+        wait: false
+        cancel-in-progress: true
+        cancel-in-wait: true
+      stages:
+        - name: build + executorlink test
+          timeout: 30m
+          script: |
+            set -eu
+            go version
+            go build ./...
+            go test ./internal/executorlink/...
+
+$:
+  web_trigger_go_test:
+    - name: go-test-manual-web
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      stages:
+        - name: build + executorlink test
+          timeout: 30m
+          script: |
+            set -eu
+            go version
+            go build ./...
+            go test ./internal/executorlink/...
+  api_trigger_go_test:
+    - name: go-test-manual-api
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      stages:
+        - name: build + executorlink test
+          timeout: 30m
+          script: |
+            set -eu
+            go version
+            go build ./...
+            go test ./internal/executorlink/...
+
+# ---------------------------------------------------------------------------
+# piacp-pin-align-gate.yml：分支专属门禁（仅 fix/piacp-pin-align-20261206），
+# base=7b4adb2... / head=该分支双 side 对照；go test ./... 全量保留。
+# upload-artifact 用 ORAS 推到 CNB OCI 制品库（通用 OCI 制品），不是 GitHub
+# Actions artifact；保留期与下载入口不完全等价（未核实二者是否一一对应）。
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# acp-remote-build.yml：仅手动触发（web_trigger / api_trigger）。
+# web_trigger 页面按钮定义通常在 .cnb/web_trigger.yml；本任务只允许新增
+# .cnb.yml，故未创建按钮定义文件，事件本身已在下方配置。
+# ---------------------------------------------------------------------------
+  web_trigger_acp_remote_build:
+    - name: acp-remote-build-manual-web
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      stages:
+        - name: build linux/amd64 acp-remote + archive
+          timeout: 30m
+          script: |
+            set -eu
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+              go build -trimpath -ldflags "-s -w" -o acp-remote ./cmd/acp-remote
+            ./acp-remote -h >/dev/null 2>&1 || true
+            tar -czf acp-remote.tar.gz acp-remote
+            sha256sum acp-remote.tar.gz | tee acp-remote.sha256
+            sha256sum acp-remote
+        - name: upload acp-remote to CNB OCI artifacts
+          image: ghcr.io/oras-project/oras
+          timeout: 10m
+          script: |
+            set -eu
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            echo "$CNB_TOKEN" | oras login "$CNB_OCI_REGISTRY" -u "$CNB_TOKEN_USER_NAME" --password-stdin
+            oras push "${CNB_OCI_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/acp-remote:${SHORT7}" \
+              acp-remote.tar.gz acp-remote.sha256
+  api_trigger_acp_remote_build:
+    - name: acp-remote-build-manual-api
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      stages:
+        - name: build linux/amd64 acp-remote + archive
+          timeout: 30m
+          script: |
+            set -eu
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+              go build -trimpath -ldflags "-s -w" -o acp-remote ./cmd/acp-remote
+            ./acp-remote -h >/dev/null 2>&1 || true
+            tar -czf acp-remote.tar.gz acp-remote
+            sha256sum acp-remote.tar.gz | tee acp-remote.sha256
+            sha256sum acp-remote
+        - name: upload acp-remote to CNB OCI artifacts
+          image: ghcr.io/oras-project/oras
+          timeout: 10m
+          script: |
+            set -eu
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            echo "$CNB_TOKEN" | oras login "$CNB_OCI_REGISTRY" -u "$CNB_TOKEN_USER_NAME" --password-stdin
+            oras push "${CNB_OCI_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/acp-remote:${SHORT7}" \
+              acp-remote.tar.gz acp-remote.sha256
+"fix/piacp-pin-align-20261206":
+  push:
+    - name: piacp-pin-align-gate-base
+      ifModify:
+        - ".github/workflows/piacp-pin-align-gate.yml"
+        - "internal/artifact/agents.json"
+      env:
+        GATE_SIDE: base
+        BASE_REF: "7b4adb2c96f30f56a307c8b1153a6b79f3e8e33b"
+        HEAD_REF: "fix/piacp-pin-align-20261206"
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      stages:
+        - name: checkout base @ 7b4adb2
+          timeout: 10m
+          script: |
+            set -eu
+            git fetch --depth=1 origin "$BASE_REF"
+            git checkout --detach FETCH_HEAD
+        - name: toolchain + pin identity
+          timeout: 10m
+          script: |
+            set -eu
+            command -v python3 >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends python3)
+            go version
+            echo "SIDE=$GATE_SIDE"
+            echo "HEAD_SHA=$(git rev-parse HEAD)"
+            echo "HEAD_TREE=$(git rev-parse HEAD^{tree})"
+            python3 -c "import json; m=json.load(open('internal/artifact/agents.json')); print('PIACP_PIN_SHA256=' + [a['sha256'] for a in m['artifacts'] if a['name']=='pi-acp-pkg'][0])"
+        - name: directional tests + full go test ./...
+          timeout: 60m
+          script: |
+            set -eu
+            DIRECTIONAL_STATUS=0
+            TEST_STATUS=0
+            COUNT_STATUS=0
+            go test -count=1 -timeout 10m ./internal/artifact/... ./internal/agents/... > directional.txt 2>&1 || DIRECTIONAL_STATUS=$?
+            cat directional.txt
+            go test -count=1 -timeout 20m -json ./... > gotest.json 2> gotest.stderr || TEST_STATUS=$?
+            echo "GO_TEST_NONZERO=$TEST_STATUS"
+            tail -30 gotest.stderr || true
+            python3 - <<'PY' > gate-summary.txt || COUNT_STATUS=$?
+            import json, sys
+            pkg_pass, pkg_fail = set(), set()
+            t_pass, t_fail, t_skip = set(), set(), set()
+            reasons = []
+            for raw in open(sys.argv[1] if len(sys.argv) > 1 else "gotest.json", encoding="utf-8", errors="replace"):
+                raw = raw.strip()
+                if not raw.startswith("{"):
+                    continue
+                try:
+                    e = json.loads(raw)
+                except Exception:
+                    continue
+                a, p, t = e.get("Action"), e.get("Package"), e.get("Test")
+                if t:
+                    if a == "pass":
+                        t_pass.add((p, t))
+                    elif a == "fail":
+                        t_fail.add((p, t))
+                        reasons.append((p, t, "test_fail"))
+                    elif a == "skip":
+                        t_skip.add((p, t))
+                elif p:
+                    if a == "pass":
+                        pkg_pass.add(p)
+                    elif a == "fail":
+                        pkg_fail.add(p)
+                        reasons.append((p, "-", "package_fail"))
+            print(f"PACKAGES_PASS={len(pkg_pass)}")
+            print(f"PACKAGES_FAIL={len(pkg_fail)}")
+            print(f"TESTS_PASS={len(t_pass)}")
+            print(f"TESTS_FAIL={len(t_fail)}")
+            print(f"TESTS_SKIP={len(t_skip)}")
+            print(f"TESTS_TOTAL={len(t_pass)+len(t_fail)+len(t_skip)}")
+            if len(pkg_pass) + len(pkg_fail) < 40:
+                reasons.append(("-", "-", f"too_few_packages:{len(pkg_pass)+len(pkg_fail)}"))
+            for p, t, r in sorted(reasons):
+                print(f"FAIL_REASON\t{p}\t{t}\t{r}")
+            print("GATE_" + ("GREEN" if not reasons else "RED"))
+            sys.exit(0 if not reasons else 1)
+            PY
+            cat gate-summary.txt
+            printf '%s\n' "$DIRECTIONAL_STATUS" > directional.status
+            printf '%s\n' "$TEST_STATUS" > gotest.status
+            printf '%s\n' "$COUNT_STATUS" > count.status
+        - name: upload gate evidence to CNB OCI artifacts
+          image: ghcr.io/oras-project/oras
+          timeout: 10m
+          script: |
+            set -eu
+            echo "$CNB_TOKEN" | oras login "$CNB_OCI_REGISTRY" -u "$CNB_TOKEN_USER_NAME" --password-stdin
+            oras push "${CNB_OCI_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/piacp-pin-align-gate-${GATE_SIDE}:${CNB_COMMIT_SHORT}" \
+              gotest.json gotest.stderr gate-summary.txt directional.txt directional.status gotest.status count.status
+        - name: gate verdict
+          timeout: 5m
+          script: |
+            set -eu
+            grep -q '^GATE_GREEN$' gate-summary.txt
+            for f in directional.status gotest.status count.status; do
+              test "$(cat "$f")" = "0"
+            done
+
+    - name: piacp-pin-align-gate-head
+      ifModify:
+        - ".github/workflows/piacp-pin-align-gate.yml"
+        - "internal/artifact/agents.json"
+      env:
+        GATE_SIDE: head
+        BASE_REF: "7b4adb2c96f30f56a307c8b1153a6b79f3e8e33b"
+        HEAD_REF: "fix/piacp-pin-align-20261206"
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      stages:
+        - name: checkout head @ fix/piacp-pin-align-20261206
+          timeout: 10m
+          script: |
+            set -eu
+            git fetch --depth=1 origin "$HEAD_REF"
+            git checkout --detach FETCH_HEAD
+        - name: toolchain + pin identity
+          timeout: 10m
+          script: |
+            set -eu
+            command -v python3 >/dev/null 2>&1 || (apt-get update && apt-get install -y --no-install-recommends python3)
+            go version
+            echo "SIDE=$GATE_SIDE"
+            echo "HEAD_SHA=$(git rev-parse HEAD)"
+            echo "HEAD_TREE=$(git rev-parse HEAD^{tree})"
+            python3 -c "import json; m=json.load(open('internal/artifact/agents.json')); print('PIACP_PIN_SHA256=' + [a['sha256'] for a in m['artifacts'] if a['name']=='pi-acp-pkg'][0])"
+        - name: directional tests + full go test ./...
+          timeout: 60m
+          script: |
+            set -eu
+            DIRECTIONAL_STATUS=0
+            TEST_STATUS=0
+            COUNT_STATUS=0
+            go test -count=1 -timeout 10m ./internal/artifact/... ./internal/agents/... > directional.txt 2>&1 || DIRECTIONAL_STATUS=$?
+            cat directional.txt
+            go test -count=1 -timeout 20m -json ./... > gotest.json 2> gotest.stderr || TEST_STATUS=$?
+            echo "GO_TEST_NONZERO=$TEST_STATUS"
+            tail -30 gotest.stderr || true
+            python3 - <<'PY' > gate-summary.txt || COUNT_STATUS=$?
+            import json, sys
+            pkg_pass, pkg_fail = set(), set()
+            t_pass, t_fail, t_skip = set(), set(), set()
+            reasons = []
+            for raw in open(sys.argv[1] if len(sys.argv) > 1 else "gotest.json", encoding="utf-8", errors="replace"):
+                raw = raw.strip()
+                if not raw.startswith("{"):
+                    continue
+                try:
+                    e = json.loads(raw)
+                except Exception:
+                    continue
+                a, p, t = e.get("Action"), e.get("Package"), e.get("Test")
+                if t:
+                    if a == "pass":
+                        t_pass.add((p, t))
+                    elif a == "fail":
+                        t_fail.add((p, t))
+                        reasons.append((p, t, "test_fail"))
+                    elif a == "skip":
+                        t_skip.add((p, t))
+                elif p:
+                    if a == "pass":
+                        pkg_pass.add(p)
+                    elif a == "fail":
+                        pkg_fail.add(p)
+                        reasons.append((p, "-", "package_fail"))
+            print(f"PACKAGES_PASS={len(pkg_pass)}")
+            print(f"PACKAGES_FAIL={len(pkg_fail)}")
+            print(f"TESTS_PASS={len(t_pass)}")
+            print(f"TESTS_FAIL={len(t_fail)}")
+            print(f"TESTS_SKIP={len(t_skip)}")
+            print(f"TESTS_TOTAL={len(t_pass)+len(t_fail)+len(t_skip)}")
+            if len(pkg_pass) + len(pkg_fail) < 40:
+                reasons.append(("-", "-", f"too_few_packages:{len(pkg_pass)+len(pkg_fail)}"))
+            for p, t, r in sorted(reasons):
+                print(f"FAIL_REASON\t{p}\t{t}\t{r}")
+            print("GATE_" + ("GREEN" if not reasons else "RED"))
+            sys.exit(0 if not reasons else 1)
+            PY
+            cat gate-summary.txt
+            printf '%s\n' "$DIRECTIONAL_STATUS" > directional.status
+            printf '%s\n' "$TEST_STATUS" > gotest.status
+            printf '%s\n' "$COUNT_STATUS" > count.status
+        - name: upload gate evidence to CNB OCI artifacts
+          image: ghcr.io/oras-project/oras
+          timeout: 10m
+          script: |
+            set -eu
+            echo "$CNB_TOKEN" | oras login "$CNB_OCI_REGISTRY" -u "$CNB_TOKEN_USER_NAME" --password-stdin
+            oras push "${CNB_OCI_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/piacp-pin-align-gate-${GATE_SIDE}:${CNB_COMMIT_SHORT}" \
+              gotest.json gotest.stderr gate-summary.txt directional.txt directional.status gotest.status count.status
+        - name: gate verdict
+          timeout: 5m
+          script: |
+            set -eu
+            grep -q '^GATE_GREEN$' gate-summary.txt
+            for f in directional.status gotest.status count.status; do
+              test "$(cat "$f")" = "0"
+            done
