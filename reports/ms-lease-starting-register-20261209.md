@@ -80,3 +80,50 @@ TARGETED_RC=0
 ```
 
 拒绝用例保持绿：错误 ID（`K-WRONG` → `无活跃租约`）、过期（`expires_at=1` → `lease 标识与活跃租约不符`）、跨文件 ID（`M1` 在 kaggle 文件 → `无活跃租约`）、空 lease（`缺少 lease 标识`）；`TestLeaseActiveStatusMatrix` 同时确认 `draining/lost/stopped` 与 `starting`+过期仍判不活跃。未使用 sleep/retry/Skip，未放宽断言以修 flaky。
+
+## 6. 双边全量 `go test ./...`（premise vs 分支）
+
+两侧均 detached 后台跑并轮询日志；同版本 Go 1.27.4 / 同一 module cache。
+
+- premise blob `30bf976ad5fa5878caed8dd46c0ebbf64e5d83e8`，分支 blob `ad8ec6fac12f4ee53395fdddbec21c7cfe68f7b4`。
+- 第 1 轮：premise **rc=0**（日志无 `FAIL`）；分支 **rc=1**（含 1 个 package 失败）。失败集对称差原文（branch-only）：
+
+```
+--- FAIL: TestDestroyEscapedSkipsLiveSession
+FAIL	github.com/stickland1101/bridge/internal/server	28.333s
+```
+
+- 第 2 轮（显式 rc 捕获）：premise **rc=0**，分支 **rc=0**；两侧失败集均为空，对称差为空。
+
+### 红项分类与 flake 证伪
+
+- 分类：`TestDestroyEscapedSkipsLiveSession` 是 **test-failure**（断言 `destroy_test.go:238: 应恰有 1 个逃逸进程，实际 []`），**不是 script-error**（无编译/依赖/命令缺失/脚本错误），位于 `internal/server`，与 relay 租约改动无代码路径重叠。
+- Flake 证伪（同 blob 重跑，未改任何代码/断言）：
+
+```
+blob=ad8ec6fac12f4ee53395fdddbec21c7cfe68f7b4   # 分支
+branch rerun 1 rc=0 ok
+branch rerun 2 rc=0 ok
+branch rerun 3 rc=0 ok
+branch rerun 4（首次抽样）rc=1 --- FAIL: TestDestroyEscapedSkipsLiveSession
+    destroy_test.go:238: 应恰有 1 个逃逸进程，实际 []
+branch rerun 5 rc=0 ok
+
+blob=30bf976ad5fa5878caed8dd46c0ebbf64e5d83e8   # premise
+premise rerun 1 rc=1 --- FAIL: TestDestroyEscapedSkipsLiveSession
+premise rerun 2 rc=0 ok
+premise rerun 3 rc=0 ok
+```
+
+同一 blob 上同测试 pass/fail 交替，且 premise 亦可复现失败，证明第 1 轮 branch-only 失败为既有 flake，不是本次修复引入。未对该测试做 sleep/retry/Skip 或放宽断言。
+
+## 7. 残余风险与未做事项
+
+- `starting` 被纳入注册活跃态后，魔搭 serving 在控制器仍未观测到 `platform=running` 时即可注册；这是本修复的目标语义，但依赖控制器最终签发并按时刷新/过期租约。若控制器长期停在 `starting` 且不再续期，`expires_at` 仍会在到期后关闭注册窗口。
+- 本次只放宽注册时的 `leaseActive`；调度/健康探针若另行读取 `status`，其行为未改，需由控制器状态机演进保证一致性。
+- HMAC token（`auth.Verify`）、精确 lease id、按 name 绑定文件/旧语义 backend+id 与过期判断均未改；`draining/lost/stopped` 仍拒绝。
+- Gate0 首次 `ls-remote` rc=128 的处置：仅使用任务给定凭据源与允许的 `~/.git-credentials` 落点 + store helper，未猎取其他凭据；最终 rc=0 后才 clone。
+- 派发后端标注为 pi-remote；实际落点为 `/work/bridge/ms-lease-starting`（pi 执行器）。控制面 Go 存在但 workspace sync SSH 超时，故本机安装 Go 1.27.4 做验证；两侧结果均以该版本取得。
+- 未合 main、未部署；分支所有检查点已 push，远端分支 `fix/ms-lease-starting-register-20261209`。
+
+MS-LEASE-STARTING-REGISTER-DONE
