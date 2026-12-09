@@ -24,7 +24,8 @@
 ## 4. 终局
 - 待双边结果; 通过后 FF 合入 main 并推送 (push 前 fetch, 漂移则 rebase 重验, 禁 force)
 
-## 5. 续跑 Gate0 / rebase / merge (本 lane 实测)
+## 5. 续跑复核 Gate0 / rebase / merge (骨架既有记载 + 本回合复核/合入实测)
+- 区分说明: 本文 Gate0/premise/候选头/752fd7e 祖先结论骨架作者 (d679261) 已记载; 本回合仅以新 ls-remote/rebase 复核确认同一结论 (非重复计数), merge ort 与 merged 头 629c934 为本回合实际执行 (骨架时尚未 merge)
 - Gate0: `mkdir -p ~/.config/git`; 三源首中 `/work/gitcred-stage/.git-credentials` -> cp `~/.config/git/credentials`; chmod 600; `git ls-remote https://github.com/stickland1101/colab-lab.git main` 输出 `6fa7a1f6bb92adec0b1fdff94763184338b60b82 refs/heads/main`, rc=0
 - clone 到 `/work/colab-lab`; 切 `merge/kaggle-register-name-test-20261209` 头 `d6792615c7d1da62dda5a38ea428aa8dafe59a23` (预期一致, 未重建骨架)
 - premise 实测 `origin/main=6fa7a1f6bb92adec0b1fdff94763184338b60b82` (预期 6fa7a1f); 候选实测 `b6437cdeee28b7502c12ae23e12b07a42f2479a9` (未变)
@@ -33,9 +34,16 @@
 - merge (ort): `git merge --no-ff -s ort origin/fix/kaggle-register-name-test-20261209`, merge_rc=0; merged 头 `629c93432a42f79df476688918898ab136a81fba`, 合并树 `baecfd9b2f013d85f8d70b13247f02c80ba6a7ab`
 - 合入 diff vs premise: 仅 `tests/test_kaggle_bootstrap_register_wiring.py` (EXPECTED_REGISTER_NAME kaggle-probe->kaggle) + 候选报告 + 本合入报告骨架; `kaggle/bootstrap.py` 无 diff (未改)
 
-## 6. 双边全量 detached 启动 (checkpoint)
+## 6. 双边全量 detached 启动 attempt1 (checkpoint, 已被 §7 取代)
 - 启动时刻 UTC: 2026-12-09T14:58:19Z; hostname: `90f8b6b6f976`
 - 命令 (两边相同): `python3 -m pytest -q -p no:cacheprovider -n 4`
 - premise 工作区: `/work/kaggle-merge-bilateral/premise` @ `6fa7a1f6bb92adec0b1fdff94763184338b60b82`; 日志 `/work/kaggle-merge-bilateral/logs/premise.log`; rcfile `/work/kaggle-merge-bilateral/logs/premise.rc`; nohup pid 11203
 - merged 工作区: `/work/kaggle-merge-bilateral/merged` @ `629c93432a42f79df476688918898ab136a81fba`; 日志 `/work/kaggle-merge-bilateral/logs/merged.log`; rcfile `/work/kaggle-merge-bilateral/logs/merged.rc`; nohup pid 11206
 - 启动记录落盘: `/work/kaggle-merge-bilateral/logs/start.txt`; 本块 push 后在本回合内轮询 rcfile 直到两边完成
+
+## 7. 续跑复核: attempt1 script-error 与 attempt2 重跑启动
+- 续跑 Gate0 复核 (2026-12-09T15:23Z): 三源首中 `/work/gitcred-stage/.git-credentials` -> `~/.config/git/credentials` chmod 600; `git ls-remote https://github.com/stickland1101/colab-lab.git main merge/... fix/...` rc=0, 输出 main=`6fa7a1f6bb92adec0b1fdff94763184338b60b82`, merge=`bfcf81994f1a4036605a30a24b51de2afcd6b9d3`, candidate=`b6437cdeee28b7502c12ae23e12b07a42f2479a9` (与骨架记载一致, 未重做 rebase/merge, 合并头仍 629c934)
+- attempt1 结果: 两边 rcfile 均为 `4`, 日志原文 `python -m pytest: error: unrecognized arguments: -n` (执行环境缺 pytest-xdist, script-error, 非测试红; 日志已存 `logs/attempt1/`, 无测试运行)
+- 环境修复: `python3 -m pip install pytest-xdist` rc=0, 装 `pytest-xdist-3.8.0` + `execnet-2.1.2`; `import xdist` = 3.8.0, pytest 9.2.0
+- attempt2 启动时刻 UTC: 2026-12-09T15:23:30Z; 同命令 `python3 -m pytest -q -p no:cacheprovider -n 4`; premise 工作区 `/work/kaggle-merge-bilateral/premise` @6fa7a1f pid 21271, merged 工作区 `/work/kaggle-merge-bilateral/merged` @629c934 (tree baecfd9) pid 21274; 日志/rcfile 路径同 §6, 启动记录追加至 `logs/start.txt`
+- 本节 push 后在本回合内轮询 rcfile 直到两边完成, 再按 §3 判据做 comm -3 与红分类
