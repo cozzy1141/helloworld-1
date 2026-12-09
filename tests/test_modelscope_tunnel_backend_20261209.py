@@ -9,11 +9,15 @@ not in backend list」。根因：``backend_tunnel("modelscope")`` 依次查
 兜底 ``DEFAULT_KAGGLE_RELAY_URL``，modelscope 没有。leased 组在 relay 18882，
 入口 ``wss://code.stickland.top/v1/tunnel/register-kaggle``。
 
-放置对齐（21:18 运维验证）：``relay-backends/*.json`` 会被 keepalive 的
-``relay_policy.reconcile`` 同步到 bridge executors 策略目录，minimal 的纯 tunnel
-文件缺 ``token_file`` 等策略字段会被 relay 拒读；实际生效放置是
-``harness/executor-modelscope.json``（``backend_tunnel`` 第二顺位，与 kaggle 的
-``executor-kaggle.json`` 同构），不在 relay_policy 的 src-dir glob 内，不会被误同步。
+放置对齐（2026-12-09 21:18 / 12-10 05:48 两次运维实证对账）：``backend_tunnel``
+第一顺位读 ``relay-backends/<backend>.json``、第二顺位读 ``executor-<backend>.json``，
+只读 ``tunnel`` 字段；而 keepalive 每分钟跑 ``relay_policy.reconcile`` 把
+``relay-backends/*.json`` 全量同步进 bridge executors 策略目录，minimal 纯 tunnel
+文件缺 ``token_file`` 等策略字段会被 relay 拒读。故定案两处都带：根目录
+``executor-modelscope.json`` 保留 minimal 隧道文件（不在 relay_policy 的 src glob
+内、同步不到，安全），``relay-backends/modelscope.json`` 与注册名模板
+``relay-backends/modelscope-cn-stickland.json`` 带完整 policy 字段（参照同目录
+kaggle-balsercamps 系列），同步进 executors 目录后字段完整、不坏 policy 同步。
 
 覆盖：(i) 配置文件存在时返回 register-kaggle；(ii) 配置均缺失时仍返回专用兜底；
 (iii) kaggle 既有行为不变；(iv) 未知 backend 仍回落 lease_config.relay_url。
@@ -57,14 +61,49 @@ def test_executor_modelscope_json_tunnel_is_register_kaggle():
     assert set(doc) == {"version", "name", "kind", "tunnel"}
 
 
-def test_modelscope_config_not_shipped_in_relay_backends_sync_dir():
-    """不得把 minimal tunnel 文件放进 relay-backends/ 同步目录（21:18 实证）。
+def _complete_ms_policy(name: str, backend_port: int) -> dict:
+    doc = json.loads(
+        (ROOT / "harness" / "relay-backends" / f"{name}.json").read_text(encoding="utf-8")
+    )
+    assert doc["version"] == 1
+    assert doc["name"] == name
+    assert doc["kind"] == "modelscope"
+    assert doc["tunnel"] == EXPECTED_MODELSCOPE_TUNNEL
+    # relay_policy 同步进 executors 策略目录后 relay 可读的完整字段集（对齐同目录模板）。
+    assert doc["token_file"] == "~/.config/bridge/modelscope.token"
+    assert doc["lease_file"] == "~/.config/bridge/modelscope-lease.json"
+    assert doc["roots"]
+    assert doc["sessions"]["max"] >= 1
+    assert doc["listen"] == {"backend": backend_port, "relay": 18882}
+    return doc
 
-    keepalive 每分钟跑 ``relay_policy.reconcile --src-dir harness/relay-backends``，
-    该目录下每个 ``*.json`` 都会被写入 bridge executors 策略目录；缺 token_file
-    的文件会被 relay 拒读。生效放置在根目录 executor-modelscope.json（第二顺位）。
-    """
-    assert not (ROOT / "harness" / "relay-backends" / "modelscope.json").exists()
+
+def test_relay_backends_modelscope_json_is_complete_policy():
+    """relay-backends/modelscope.json 带完整字段，reconcile 同步后不被 relay 拒读。"""
+    _complete_ms_policy("modelscope", 19024)
+
+
+def test_relay_backends_modelscope_cn_stickland_json_is_complete_policy():
+    """注册名模板 modelscope-cn-stickland.json 完整且 backend=19019（05:48 实证口）。"""
+    _complete_ms_policy("modelscope-cn-stickland", 19019)
+
+
+def test_relay_policy_reconcile_syncs_complete_policies(tmp_path: Path):
+    """executor policy 同步不坏：reconcile 全量同步后 ms/colab 策略字段均完整。"""
+    import relay_policy
+
+    src = ROOT / "harness" / "relay-backends"
+    summary = relay_policy.reconcile(tmp_path, src, {})
+    for name in ("modelscope.json", "modelscope-cn-stickland.json", "colab-a.json"):
+        assert name in summary["written"]
+        doc = json.loads((tmp_path / name).read_text(encoding="utf-8"))
+        assert doc["token_file"]
+        assert doc["listen"]["backend"]
+    ms = json.loads((tmp_path / "modelscope.json").read_text(encoding="utf-8"))
+    assert ms["tunnel"] == EXPECTED_MODELSCOPE_TUNNEL
+    assert ms["listen"]["relay"] == 18882
+    colab_a = json.loads((tmp_path / "colab-a.json").read_text(encoding="utf-8"))
+    assert colab_a["listen"] == {"backend": 19002, "relay": 18881}
 
 
 def test_backend_tunnel_modelscope_resolves_from_executor_json():
@@ -131,3 +170,24 @@ def test_backend_tunnel_unknown_falls_back_to_lease_relay_url(
     monkeypatch.setattr(aa, "HARNESS_DIR", tmp_path)
     app = _app_with_relay(SENTINEL_RELAY_URL)
     assert app.backend_tunnel("unknown-backend") == SENTINEL_RELAY_URL
+
+
+def test_backend_tunnel_modelscope_cn_resolves_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """注册名 modelscope-cn-stickland：仓内文件解析、缺文件时家族兜底均为 register-kaggle。"""
+    app = _app_with_relay(SENTINEL_RELAY_URL)
+    assert app.backend_tunnel("modelscope-cn-stickland") == EXPECTED_MODELSCOPE_TUNNEL
+    monkeypatch.setattr(aa, "HARNESS_DIR", tmp_path)
+    assert app.backend_tunnel("modelscope-cn-stickland") == lease.DEFAULT_MODELSCOPE_RELAY_URL
+
+
+def test_backend_tunnel_colab_behavior_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """colab 既有行为不变：从 executor-colab.json 读隧道；缺文件回落 lease relay_url。"""
+    expected = json.loads((ROOT / "harness" / "executor-colab.json").read_text())["tunnel"]
+    app = _app_with_relay(SENTINEL_RELAY_URL)
+    assert app.backend_tunnel("colab") == expected
+    monkeypatch.setattr(aa, "HARNESS_DIR", tmp_path)
+    assert app.backend_tunnel("colab") == SENTINEL_RELAY_URL

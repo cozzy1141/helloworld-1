@@ -643,7 +643,9 @@ class App:
             return lease.DEFAULT_KAGGLE_RELAY_URL
         # ModelScope 专用兜底：relay-backends/modelscope.json / executor-modelscope.json
         # 均缺失时也不能落到 Colab relay_url（18881 组未注册 ms backend，会被拒）。
-        if backend == "modelscope":
+        # 家族前缀一并覆盖：注册名 backend（如 modelscope-cn-stickland，见
+        # modelscope_lease.backend_name）在 claim 回退路径下同样属 leased 组。
+        if isinstance(backend, str) and (backend == "modelscope" or backend.startswith("modelscope-")):
             return lease.DEFAULT_MODELSCOPE_RELAY_URL
         return self.lease_config.relay_url
 

@@ -1,0 +1,28 @@
+{
+ "version": 1,
+ "name": "modelscope",
+ "kind": "modelscope",
+ "tunnel": "wss://code.stickland.top/v1/tunnel/register-kaggle",
+ "token_file": "~/.config/bridge/modelscope.token",
+ "lease_file": "~/.config/bridge/modelscope-lease.json",
+ "roots": [
+  "/work",
+  "/tmp"
+ ],
+ "sessions": {
+  "max": 2,
+  "idle": "45m"
+ },
+ "path_map": {
+  "/home/collin": "/work"
+ },
+ "priority": 60,
+ "max_concurrent": 2,
+ "agents": [
+  "pi"
+ ],
+ "listen": {
+  "backend": 19024,
+  "relay": 18882
+ }
+}
