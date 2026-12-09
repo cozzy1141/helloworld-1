@@ -1,8 +1,14 @@
 #!/bin/bash
 # 保持 Claude offload 的本地常驻件：
-#   控制面 codeg-mcp-relay (:18990) + 控制面 bridge mcp-bridge (:18995, WS)。
-# 写死的 SSH -R 反向隧道（:18991/:18996 到旧执行端）与 path-mirror 调用已退役，
-# 改由配置驱动的 executor-link（bridge executor-link run）承担，不再在这里复活写死主机。
+#   控制面 codeg-mcp-relay (:18990) + 控制面 bridge mcp-bridge (:18995, WS)
+#   控制面 claude-transcript-sync + 执行端路径镜像
+#
+# 安全加固（2026-12-06）：本脚本曾经维护一条控制面 -> 执行端的 SSH -R
+# 反向隧道（8.219.203.228 的 18991/18996）。执行端已下线，隧道唯一用途随之消失，
+# 故整段删除：本脚本不再建立任何对外 SSH 反向端口。compose.control.yml 的
+# tunnel service 已于 2026-12-02 删除；写死的 path-mirror / 旧主机同样退役，
+# 改由配置驱动的 executor-link（bridge executor-link run）承担。若未来恢复执行端，
+# 必须重新评估是否需要 -R，不要直接恢复旧转发。
 # 由 cron（cron.service，独立于 codeg.service）每分钟拉起，codeg 重启不会带走。
 set -u
 STATE=/home/collin/.local/state/bridge

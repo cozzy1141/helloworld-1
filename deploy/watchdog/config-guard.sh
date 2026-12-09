@@ -7,7 +7,9 @@
 # 校验项：
 #   1) /etc/bridge/relay.env   必须声明回环注册方式：RELAY_LISTEN=127.0.0.1:18880
 #      或非空 RELAY_POLICY_DIR（单进程多 group 模式）
-#   2) nginx code.stickland.top 必须含 `listen 443 ssl` 与 443 段的隧道注册 location
+#   2) nginx code.stickland.top 必须含 `listen 127.0.0.1:1443 ssl proxy_protocol`
+#      与 443 段的隧道注册 location。http 层严禁 `listen 443 ssl`（443 由
+#      stream 层持有，http 层只监听 1443 并解 proxy_protocol）。
 #
 # 黄金副本放在 /opt/canonical/（只读、非 git 仓库，避免被服务器上的 WIP 误伤）。
 #
@@ -61,12 +63,15 @@ if [ "$relay_bind_ok" -ne 1 ]; then
   fi
 fi
 
-# --- 校验 2：nginx 443 隧道入口必须存在 ---
-# 检查 443 监听块与隧道注册 location（两个标记缺一不可）
-if [ ! -f "$NGINX_CONF" ] || ! "$GREP_BIN" -q 'listen 443 ssl' "$NGINX_CONF" \
+# --- 校验 2：nginx 443 段隧道入口必须存在 ---
+# 443 由 stream 层持有，http 层只能监听 127.0.0.1:1443 并解 proxy_protocol；
+# http 层严禁 `listen 443 ssl`（与 stream 抢端口，config-guard 会把正确配置
+# 判成漂移→回滚，正是 2026-12-02 事故路径）。
+# 检查 1443 监听块与两个注册 location（普通 + prized）缺一不可。
+if [ ! -f "$NGINX_CONF" ] || ! "$GREP_BIN" -Fq 'listen 127.0.0.1:1443 ssl proxy_protocol' "$NGINX_CONF" \
    || ! "$GREP_BIN" -q '/v1/tunnel/register' "$NGINX_CONF" \
    || ! "$GREP_BIN" -q '/v1/tunnel/register-prized' "$NGINX_CONF"; then
-  log "DRIFT: ${NGINX_CONF} missing 443 tunnel entry"
+  log "DRIFT: ${NGINX_CONF} missing 1443 proxy_protocol tunnel entry"
   drift=1
   if [ "$DRY_RUN" != "1" ] && [ -f "$CANON_DIR/code.stickland.top" ]; then
     "$CP_BIN" -f "$CANON_DIR/code.stickland.top" "$NGINX_CONF" && need_nginx_reload=1

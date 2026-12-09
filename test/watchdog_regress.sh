@@ -78,7 +78,7 @@ CG="$ROOT/deploy/watchdog/config-guard.sh"
 CANON="$MOCK/canon"; mkdir -p "$CANON"
 # 构造正确的黄金副本
 printf 'RELAY_TOKEN=realsecret1234567890\nRELAY_LISTEN=127.0.0.1:18880\nRELAY_BACKEND=agent=127.0.0.1:19001\n' > "$CANON/relay.env"
-printf 'server { listen 443 ssl; location = /v1/tunnel/register { proxy_pass http://127.0.0.1:18880; } }\n' > "$CANON/code.stickland.top"
+printf 'server { listen 127.0.0.1:1443 ssl proxy_protocol; location = /v1/tunnel/register { proxy_pass http://127.0.0.1:18880; } }\n' > "$CANON/code.stickland.top"
 RELAY="$MOCK/relay.env"; NGINX="$MOCK/nginx.conf"
 export CANON_DIR="$CANON" RELAY_ENV="$RELAY" NGINX_CONF="$NGINX"
 MATTC="$MOCK/maint_cfg"; export MAINT_FLAG="$MATTC"; rm -f "$MATTC"
@@ -97,7 +97,7 @@ grep_call 'systemctl restart bridge-relay' && ok "relay 恢复后重启 bridge-r
 # 用例6：nginx 漂移 → 恢复 + reload（且 nginx -t 通过）
 cp "$CANON/relay.env" "$RELAY"; printf 'server { listen 80; }\n' > "$NGINX"; reset_calls
 bash "$CG" >/dev/null 2>&1
-grep -q '443 ssl' "$NGINX" && ok "nginx 漂移被纠正" || no "nginx 漂移应被纠正"
+grep -q '127.0.0.1:1443 ssl proxy_protocol' "$NGINX" && ok "nginx 漂移被纠正" || no "nginx 漂移应被纠正"
 grep_call 'nginx -t' && ok "reload 前执行 nginx -t" || no "应先 nginx -t"
 grep_call 'systemctl reload nginx' && ok "nginx 恢复后 reload" || no "应 reload nginx"
 
