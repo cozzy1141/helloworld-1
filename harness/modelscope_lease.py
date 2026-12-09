@@ -896,6 +896,11 @@ def ensure_vendored_artifacts():
                     target = str(link.get("target") or "")
                     if not lname or not target:
                         continue
+                    # npm tarball 的 cli.js 常是 0644：软链目标必须补执行位，
+                    # 否则 /usr/local/bin/pi 仍然 not found/permission denied。
+                    target_abs = target if os.path.isabs(target) else os.path.join(dest, target)
+                    if os.path.isfile(target_abs):
+                        os.chmod(target_abs, os.stat(target_abs).st_mode | 0o111)
                     ldest = os.path.join(
                         os.environ.get("MS_BIN_DIR") or "/usr/local/bin", lname
                     )

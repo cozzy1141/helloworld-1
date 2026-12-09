@@ -108,4 +108,17 @@ symdiff lines: 0
    再跑 pi-ms-cn-probe 真会话，要求 Initialize 成功、external_id 非空、有 transcript。
 4. 回滚：分支提交逐条 revert；旧 generation 仍可用（新字段均为 env 可覆盖/缺失容错）。
 
+
+## 6. 收尾补强（全量跑完后）
+
+本地解压给 `node/npm/npx/pi` 软链目标补执行位（npm tarball 的 `cli.js` 常是 0644，
+不补会重现 `/usr/local/bin/pi not found`）；测试 tar 包改为 0644 权限并断言
+`os.access(..., X_OK)`。双边全量跑在补强前提交 `b1718b3`，补强后定向复跑：
+
+```
+$ python3 -m pytest tests/test_modelscope_lease.py -q -p no:cacheprovider
+69 passed, 2 warnings, 8 subtests passed in 5.54s
+rc=0
+```
+
 MS-BOOTSTRAP-WORKDIR-DONE

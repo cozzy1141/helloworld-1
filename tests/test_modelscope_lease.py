@@ -973,7 +973,7 @@ class GeneratedAppBootstrapTest(ControllerTestBase):
                 for rel, payload in files.items():
                     info = tarfile.TarInfo(root + "/" + rel)
                     info.size = len(payload)
-                    info.mode = 0o755
+                    info.mode = 0o644  # npm tarball 常见权限：执行位要靠 bootstrap 补
                     tf.addfile(info, __import__("io").BytesIO(payload))
             return path
 
@@ -1025,6 +1025,8 @@ class GeneratedAppBootstrapTest(ControllerTestBase):
         self.assertTrue((pi_dest / "package.json").is_file())
         self.assertTrue((bin_dir / "node").is_symlink())
         self.assertTrue((bin_dir / "pi").is_symlink())
+        self.assertTrue(os.access(bin_dir / "node", os.X_OK))
+        self.assertTrue(os.access(bin_dir / "pi", os.X_OK))
         # 第二次命中 marker，不重复解压。
         self.assertIn("node:cached", ns["ensure_vendored_artifacts"]())
 
