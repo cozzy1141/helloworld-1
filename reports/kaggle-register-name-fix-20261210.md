@@ -29,3 +29,28 @@
 4. 旧校验放行同名：premise `:578` `verifyLeaseInFiles` 在
    LeaseFilesByName 路径 `requireBackend=false`，只看 ID 活跃不看
    Backend——同名注册各自的 lease 都合法，relay 无法区分五台。
+
+## 设计
+
+注册名 = lease 文件 Backend = 控制面 `backend_name(slug, slot)`，三处同源：
+
+- colab-lab `kaggle/bootstrap.py:79` 新增 `register_name_from_lease_id`：
+  解析 claim `lease_id` 的 kernel slug 还原槽位名
+  （`bridge-kaggle-<slug>-<slot+1>-<stamp>` →
+  `kaggle-<slug>`/`kaggle-<slug>-<slot+1>`）；无法按生产形态解析时
+  全串净化兜底（小写、非字母数字折为 `-`、前缀 `kaggle-`）。
+  纯函数：无随机、无时间，同一租约重启同名，不同 slug/slot 不同名。
+- `:266` `register_name_from_claim` 优先级改为 env `BRIDGE_NAME` >
+  claim lease_id 派生 > claim backend 映射（仅 env/secrets 通道遗留）
+  > 默认 `kaggle`。dataset 是 Kaggle 生产通道，其余通道不可达。
+- `harness/kaggle_lease.py:348` 同名镜像函数；`:1267` 起租约记录的
+  `backend` 改由 `register_name_from_lease_id(lease_id)` 派生（派生不
+  出才回退 backend_name 口径），lease 文件 Backend 与注册名恒等。
+  槽位唯一性由控制器保证：`_start_lease` 按空闲槽位起租约、接班也
+  挑空闲槽位（`_start_successors` 的 `_holding` 扫描），并发租约
+  slug/slot 组合必不重合；同槽后代同名只发生在前代退场之后。
+- 槽位策略模板 `harness/relay-backends/kaggle-balsercamps{,-2..-5}.json`：
+  kind=kaggle、relay 18882、lease_file 共用 kaggle-lease.json；
+  slot0 沿用旧通用策略端口 19018，其余 19020–19023 独立端口
+  （19019 留作旧 proxy_port 预留）。`relay_policy.reconcile` 会把模板
+  装进策略目录，部署车道 apply 时生效。
