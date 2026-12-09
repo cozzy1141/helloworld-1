@@ -121,6 +121,10 @@ class ControllerTestBase(unittest.TestCase):
     max_deploys_per_day = 20
 
     def setUp(self) -> None:
+        # 离线测试不触网：generation 构建期预装缓存开关默认关闭。
+        vendor_off = mock.patch.dict(os.environ, {"MS_BOOTSTRAP_VENDOR": "0"})
+        vendor_off.start()
+        self.addCleanup(vendor_off.stop)
         self._tmp = tempfile.TemporaryDirectory(prefix="ms-lease-test-")
         self.addCleanup(self._tmp.cleanup)
         self.base = Path(self._tmp.name)
@@ -765,6 +769,22 @@ class GeneratedAppBootstrapTest(ControllerTestBase):
             "PI_ACP_SHA256": sha,
         }
 
+    def test_install_pi_acp_pkg_creates_missing_work_parent(self):
+        """S5 复现：新容器 /work 不存在时，cjs/mjs 两条路径都要能落盘。"""
+        bundle, sha = self._bundle()
+        work = self.base / "work-recreated"
+        env = {
+            "PI_ACP_CJS": str(work / "pi-acp-pkg.cjs"),
+            "PI_ACP_MJS": str(work / "pi-acp-pkg.mjs"),
+            "PI_ACP_URL": bundle.as_uri(),
+            "PI_ACP_SHA256": sha,
+        }
+        self.assertFalse(work.exists(), "前置：模拟唤醒新容器里 /work 缺失")
+        ns = self.load_app_namespace(env)
+        self.assertEqual(ns["install_pi_acp_pkg"](), env["PI_ACP_MJS"])
+        self.assertEqual(Path(env["PI_ACP_CJS"]).read_bytes(), bundle.read_bytes())
+        self.assertTrue(Path(env["PI_ACP_MJS"]).is_file())
+
     def test_template_installs_curl_and_pi_acp_pair(self):
         app = self.rendered_app()
         self.assertIn("def ensure_curl", app)
@@ -856,7 +876,7 @@ class GeneratedAppBootstrapTest(ControllerTestBase):
                 self.assertEqual(which.call_args[0][0], "curl")
                 run.assert_not_called()
 
-    def test_ensure_curl_apt_then_python_fallback(self):
+    def test_ensure_curl_python_fast_path_before_apt(self):
         curl_bytes = b"#!/bin/sh\nexit 0\n"
         curl_src = self.base / "curl-static"
         curl_src.write_bytes(curl_bytes)
@@ -869,15 +889,24 @@ class GeneratedAppBootstrapTest(ControllerTestBase):
                 "BRIDGE_CURL_BIN": str(dest),
             }
         )
-        # which 始终 None：模拟「没有 curl」，apt-get 不存在（FileNotFoundError）。
+        # which 始终 None：模拟「没有 curl」；静态快路径必须先命中，apt 不被调用。
+        with mock.patch.object(ns["shutil"], "which", return_value=None):
+            with mock.patch.object(
+                ns["subprocess"], "run", side_effect=AssertionError("不该跑 apt")
+            ) as run:
+                self.assertEqual(ns["ensure_curl"](), str(dest))
+                run.assert_not_called()
+        self.assertEqual(dest.read_bytes(), curl_bytes)
+        self.assertTrue(os.access(dest, os.X_OK))
+
+    def test_ensure_curl_falls_back_to_apt_when_fast_path_unavailable(self):
+        ns = self.load_app_namespace({"BRIDGE_CURL_URL": "", "BRIDGE_CURL_SHA256": ""})
         with mock.patch.object(ns["shutil"], "which", return_value=None):
             with mock.patch.object(
                 ns["subprocess"], "run", side_effect=FileNotFoundError("no apt-get")
             ) as run:
-                self.assertEqual(ns["ensure_curl"](), str(dest))
-                self.assertEqual(run.call_count, 1, "apt-get update 失败后立即走兜底")
-        self.assertEqual(dest.read_bytes(), curl_bytes)
-        self.assertTrue(os.access(dest, os.X_OK))
+                self.assertEqual(ns["ensure_curl"](), "")
+                self.assertEqual(run.call_count, 1, "快路径不可用时才走 apt 兜底")
 
     def test_ensure_curl_missing_is_recorded_not_fatal(self):
         ns = self.load_app_namespace(
@@ -915,6 +944,108 @@ class GeneratedAppBootstrapTest(ControllerTestBase):
         self.assertTrue(ns["STATE"]["pi_acp"].startswith("failed:"))
         self.assertIn("curl", ns["status_doc"]())
         self.assertIn("pi_acp", ns["status_doc"]())
+
+    def test_bootstrap_tooling_records_timing_ms(self):
+        bundle, sha = self._bundle()
+        env = self._work_env(bundle.as_uri(), sha)
+        env.update({"BRIDGE_CURL_URL": "", "BRIDGE_CURL_SHA256": ""})
+        ns = self.load_app_namespace(env)
+        ns["ensure_vendored_artifacts"] = lambda: "none"
+        with mock.patch.object(ns["shutil"], "which", return_value="/usr/bin/curl"):
+            ns["bootstrap_tooling"]()
+        doc = ns["status_doc"]()
+        for key in ("vendor", "vendor_s", "curl_s", "pi_acp_s", "bootstrap_s"):
+            self.assertIn(key, doc)
+        self.assertGreaterEqual(doc["bootstrap_s"], doc["curl_s"])
+
+    def test_vendor_local_extract_is_fast_and_idempotent(self):
+        import tarfile
+
+        vendor = self.base / "vendor"
+        vendor.mkdir()
+        curl = vendor / "curl-static"
+        curl.write_bytes(b"static-curl")
+        curl_sha = hashlib.sha256(curl.read_bytes()).hexdigest()
+
+        def make_tar(name: str, root: str, files: dict[str, bytes]) -> Path:
+            path = vendor / name
+            with tarfile.open(path, "w:xz" if name.endswith(".xz") else "w:gz") as tf:
+                for rel, payload in files.items():
+                    info = tarfile.TarInfo(root + "/" + rel)
+                    info.size = len(payload)
+                    info.mode = 0o644  # npm tarball 常见权限：执行位要靠 bootstrap 补
+                    tf.addfile(info, __import__("io").BytesIO(payload))
+            return path
+
+        node_tar = make_tar(
+            "node.tar.xz", "node-v22.14.0-linux-x64", {"bin/node": b"node-bin"}
+        )
+        pi_tar = make_tar(
+            "pi.tgz", "package", {"package.json": b"{}", "dist/bundle/cli.js": b"pi"}
+        )
+
+        def spec(name, kind, path, sha, dest, marker, links=()):
+            return {
+                "name": name, "kind": kind, "path": str(path), "sha256": sha,
+                "dest": str(dest), "marker": marker, "links": list(links),
+            }
+
+        node_dest = self.base / "installed" / "node-root"
+        pi_dest = self.base / "installed" / "pi-root"
+        bin_dir = self.base / "installed" / "bin"
+        specs = [
+            spec("curl", "file", curl, curl_sha, bin_dir / "curl", ""),
+            spec(
+                "node", "tar.xz", node_tar,
+                hashlib.sha256(node_tar.read_bytes()).hexdigest(),
+                node_dest, "bin/node",
+                [{"name": "node", "target": str(node_dest / "bin/node")}],
+            ),
+            spec(
+                "pi", "tar.gz", pi_tar,
+                hashlib.sha256(pi_tar.read_bytes()).hexdigest(),
+                pi_dest, "package.json",
+                [{"name": "pi", "target": str(pi_dest / "dist/bundle/cli.js")}],
+            ),
+        ]
+        env = {
+            "MS_VENDOR_DIR": str(vendor),
+            "MS_VENDOR_SPECS": json.dumps(specs),
+            "MS_BIN_DIR": str(bin_dir),
+        }
+        ns = self.load_app_namespace(env)
+        t0 = time.monotonic()
+        result = ns["ensure_vendored_artifacts"]()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 30, "本地解压必须在 30s 内")
+        for token in ("curl:installed", "node:installed", "pi:installed"):
+            self.assertIn(token, result)
+        self.assertTrue((bin_dir / "curl").is_file())
+        self.assertTrue((node_dest / "bin/node").is_file())
+        self.assertTrue((pi_dest / "package.json").is_file())
+        self.assertTrue((bin_dir / "node").is_symlink())
+        self.assertTrue((bin_dir / "pi").is_symlink())
+        self.assertTrue(os.access(bin_dir / "node", os.X_OK))
+        self.assertTrue(os.access(bin_dir / "pi", os.X_OK))
+        # 第二次命中 marker，不重复解压。
+        self.assertIn("node:cached", ns["ensure_vendored_artifacts"]())
+
+    def test_generation_injects_curl_and_vendor_specs(self):
+        fake_specs = [{"name": "curl", "kind": "file"}]
+        with mock.patch.object(
+            ml, "build_vendor_specs",
+            return_value=(fake_specs, "https://example.test/curl", "a" * 64),
+        ):
+            self.start_first()
+        app = (self.workdir_for(self.stickland) / "app.py").read_text()
+        dockerfile = (self.workdir_for(self.stickland) / "Dockerfile").read_text()
+        self.assertIn("https://example.test/curl", app)
+        self.assertIn("a" * 64, app)
+        self.assertIn(json.dumps(fake_specs, sort_keys=True), app)
+        self.assertIn("COPY .ms-bootstrap /app/.ms-bootstrap", dockerfile)
+        self.assertNotIn("@@BRIDGE_CURL_URL@@", app)
+        self.assertNotIn("@@MS_VENDOR_SPECS@@", app)
+        self.assertNotIn("@@VENDOR_COPY@@", dockerfile)
 
 
 # —— 5. Sleeping 重建 ——
