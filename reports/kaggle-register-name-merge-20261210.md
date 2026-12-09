@@ -48,3 +48,24 @@ Merge made by the 'ort' strategy.
 - 合入树定向: `go test ./internal/relay -run 'TestPerLeaseSlotNamesCoexistNoReplace|TestPerLeaseBindingRejectsCrossSlot|TestDynamicLeaseBackedSlotNameAccepted|TestLegacySharedNamesStillAccepted' -count=1 -v`
   结果 4/4 PASS, `targeted4_rc=0`, `ok .../internal/relay 0.033s`。
 M1 结论: PASS
+
+## M2 双边全量 (premise main vs merged, 顺序单跑)
+- worktree: premise detached @98f5300328de..., merged detached @2574ca04...
+- 方法: 单个 detached 脚本顺序跑 (不并行双侧), 写 log+.rc, 回合内轮询
+  `bilateral.done` 至完成, 无后台任务遗留 (`ps` 无 run-bilateral/go test)。
+- 每侧逐字: `go vet ./...`; `go test ./... -count=1`
+  环境 `PATH=/tmp/gosdk/bin:$PATH`, BRIDGE_AGENT unset, go1.27.4。
+- 时间: start 2026-12-09T20:13:49Z, done 2026-12-09T20:19:14Z。
+- rc 原文:
+```
+premise-vet.rc=0
+premise-test.rc=0
+merged-vet.rc=0
+merged-test.rc=0
+```
+- premise-vet.log 11 行 (仅 go downloading), merged-vet.log 0 行。
+- test ok 计数: premise `ok=48 notest=4`; merged `ok=48 notest=4`
+  (含新增 internal/relay 包, 两侧同包数: 新测试在 relay 包内)。
+- merged relay 行: `ok github.com/stickland1101/bridge/internal/relay 0.315s`
+- premise relay 行: `ok github.com/stickland1101/bridge/internal/relay 0.231s`
+M2 结论: 双边全绿 (vet 0/0, test 0/0)
