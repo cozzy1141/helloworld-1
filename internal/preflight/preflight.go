@@ -260,9 +260,13 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			}
 		}
 		// PIN-1 strict 单租约路径：候选过滤为指定租约——后端名不是 pin 目标
-		// 直接拒（带 pin 原因码），不进入硬门评估。
+		// 直接拒（带 pin 原因码），不进入硬门评估。池感知例外（PIN-1 Kaggle
+		// 池修复）：行名是池类别通用名（如 kaggle）而 pin.Backend 是该类别
+		// 池内租约名（如 kaggle-balsercamps-5）时，该行也是 pin 的候选入口，
+		// 放行后由下面的代次/采样租约校验决定准入；这不改变行名==pin.Backend
+		// 的既有 Colab 语义。
 		if opts.pinActive() && opts.PinMode == sched.PinModeStrict &&
-			!strings.EqualFold(b.Name, strings.TrimSpace(opts.PinLease.Backend)) {
+			!strictPinAllowsBackendRow(mgr, kind, b.Name, opts.PinLease, now) {
 			reject(b.Name, fmt.Sprintf("strict pin %s：仅允许租约 %s，当前后端 %s 被过滤",
 				opts.PinLease.String(), opts.PinLease.Backend, b.Name), sched.WaitReasonPinMismatch)
 			continue
@@ -330,15 +334,27 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 				continue
 			}
 			// PIN-1 代次校验（单租约路径）：pin 命中后端但租约代次已变，pin 失效。
+			// 池感知解析见 pinLeaseForSampledRow：kaggle 等通用行（行名 != 租约名）
+			// 按池内目标租约校验代次，并确认采样到的执行端与 pin 不矛盾后才放行；
+			// 行名==租约名（Colab 既有形态）走原 PinMatchesLease，语义不变。
 			if opts.pinActive() && (opts.PinMode == sched.PinModeStrict || opts.PinMode == sched.PinModePrefer) {
-				if ok, why := sched.PinMatchesLease(opts.PinLease, adm.Lease); !ok {
+				lease, ok, why := pinLeaseForSampledRow(mgr, kind, b.Name, h, adm.Lease, opts.PinLease, now)
+				if !ok {
 					if opts.PinMode == sched.PinModeStrict {
-						reject(b.Name, fmt.Sprintf("strict pin %s 失效：%s", opts.PinLease.String(), why),
-							sched.WaitReasonPinGeneration)
+						code := sched.WaitReasonPinMismatch
+						if strings.Contains(why, "generation") {
+							code = sched.WaitReasonPinGeneration
+						}
+						reject(b.Name, fmt.Sprintf("strict pin %s 失效：%s", opts.PinLease.String(), why), code)
 						continue
 					}
 					// prefer：代次不符降级池选，目标本轮不得亲和（此路径无奖励可加，仅记录）
 					target.Reason = fmt.Sprintf("prefer pin %s 失效（%s），降级普通选择", opts.PinLease.String(), why)
+				} else {
+					target.Lease = lease
+					if lease.Backend != adm.Lease.Backend && lease.ExpiresAt > 0 {
+						target.RemainingS = lease.ExpiresAt - now.Unix()
+					}
 				}
 			}
 			if adm.Reason != "" {
@@ -515,6 +531,86 @@ func residentHealthReason(h client.Health) string {
 	default:
 		return "resident unhealthy: relay 健康探活未通过"
 	}
+}
+
+// livePoolLeaseByBackend 在某类别的活租约池里按后端名（大小写不敏感）查租约。
+// 活租约口径与池准入一致（LiveLeasesForPoolKind：active/starting、未过期、
+// 未 degraded、未 draining）；查不到（无租约状态、该类别无此租约）返回 false。
+func livePoolLeaseByBackend(mgr *sched.Manager, kind string, now time.Time, backend string) (sched.ColabLease, bool) {
+	if mgr == nil || mgr.Colab == nil || strings.TrimSpace(kind) == "" {
+		return sched.ColabLease{}, false
+	}
+	backend = strings.TrimSpace(backend)
+	if backend == "" {
+		return sched.ColabLease{}, false
+	}
+	for _, l := range mgr.Colab.LiveLeasesForPoolKind(kind, now) {
+		if strings.EqualFold(strings.TrimSpace(l.Backend), backend) {
+			return l, true
+		}
+	}
+	return sched.ColabLease{}, false
+}
+
+// strictPinAllowsBackendRow 是 strict pin 单租约路径的行级门：行名 == pin.Backend
+// 是既有语义（Colab 行名即租约名）；池感知扩展是——行名 != pin.Backend、但
+// pin.Backend 命名该行类别池内的一条活租约时，该行也是 pin 的候选入口
+// （如 backends.json 的 kaggle 行对应租约 kaggle-balsercamps-5，行名与租约名
+// 本就不相等），放行后由 pinLeaseForSampledRow 做代次与采样一致性校验。
+// 常驻行（kind=="")与无租约状态时不扩展，行为与改动前逐字一致。
+func strictPinAllowsBackendRow(mgr *sched.Manager, kind, rowName string, pin sched.PinLease, now time.Time) bool {
+	if strings.EqualFold(strings.TrimSpace(rowName), strings.TrimSpace(pin.Backend)) {
+		return true
+	}
+	_, ok := livePoolLeaseByBackend(mgr, kind, now, pin.Backend)
+	return ok
+}
+
+// pinLeaseForSampledRow 解析单租约路径上应与 pin 校验的租约，返回
+// (校验租约, 是否命中, 不命中原因)；命中时调用方应把校验租约设为 Target.Lease。
+//
+//   - 采样租约本身命中（行名==租约名，或通用行健康自报的 runtime_id 已被
+//     LeaseForKind 解析到目标租约）：原样返回，Colab 既有语义不变；
+//   - 否则若 pin.Backend 命名该类别池内一条活租约：先用池内租约校验
+//     runtime_id/代次（代次不符给出精确 generation 原因），再确认采样到的
+//     执行端不与 pin 矛盾——采样 runtime_id 命中 pin、或采样是通用行且无
+//     任何身份信息（准入用的合成租约，租约视图为权威，另查目标租约临期门）
+//     时才认池内租约；采样到的是同池另一条具名租约时拒绝，strict 不落错租约。
+func pinLeaseForSampledRow(mgr *sched.Manager, kind, rowName string, h client.Health,
+	sampled sched.ColabLease, pin sched.PinLease, now time.Time) (sched.ColabLease, bool, string) {
+	if ok, _ := sched.PinMatchesLease(pin, sampled); ok {
+		return sampled, true, ""
+	}
+	_, sampledWhy := sched.PinMatchesLease(pin, sampled)
+	pinned, found := livePoolLeaseByBackend(mgr, kind, now, pin.Backend)
+	if !found {
+		return sampled, false, sampledWhy
+	}
+	if ok, why := sched.PinMatchesLease(pin, pinned); !ok {
+		return pinned, false, why
+	}
+	pinRID := strings.TrimSpace(pin.RuntimeID)
+	sampledRID := strings.TrimSpace(sampled.ID)
+	healthRID := strings.TrimSpace(h.RuntimeID)
+	if pinRID != "" && (sampledRID == pinRID || healthRID == pinRID) {
+		return pinned, true, ""
+	}
+	if strings.EqualFold(strings.TrimSpace(sampled.Backend), strings.TrimSpace(rowName)) && sampledRID == "" && healthRID == "" {
+		// 通用行无身份采样：池内目标租约的剩余时间门与准入硬门同口径补查
+		// （采样合成租约的到期来自健康自报，可能缺失）。
+		if mgr != nil && pinned.ExpiresAt > 0 {
+			pol := mgr.Policy.LeasedRuntime(kind)
+			remain := pinned.ExpiresAt - now.Unix()
+			if pol.MinRemainingS > 0 && remain < int64(pol.MinRemainingS) {
+				return pinned, false, fmt.Sprintf("pin 租约 %s expiring：剩余 %ds < min_remaining %ds", pinned.Backend, remain, pol.MinRemainingS)
+			}
+			if pol.DrainBeforeS > 0 && remain < int64(pol.DrainBeforeS) {
+				return pinned, false, fmt.Sprintf("pin 租约 %s draining：剩余 %ds < drain_before %ds", pinned.Backend, remain, pol.DrainBeforeS)
+			}
+		}
+		return pinned, true, ""
+	}
+	return sampled, false, fmt.Sprintf("backend %q != pin %q（采样租约与 pin 租约不一致）", sampled.Backend, pin.Backend)
 }
 
 func leasedAdmission(mgr *sched.Manager, kind string, b client.Backend, h client.Health,
