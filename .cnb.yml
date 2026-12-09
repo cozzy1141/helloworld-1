@@ -1,0 +1,81 @@
+# colab-lab Docker image -> GHCR, built on Tencent CNB (pilot)
+#
+# CNB 试点：与 .github/workflows/docker.yml 同义的 CNB 流水线。
+#   - main push：构建并推送，tags `latest` + `<7 位短 SHA>`
+#   - v* tag push：构建并推送，tags `<版本，去掉 v>` + `<7 位短 SHA>`
+#     （注意：docker.yml 的 `type=raw,value=latest,enable={{is_default_branch}}`
+#     只在默认分支 push 时打 latest，tag push 实际不打 latest；此处跟随
+#     配置的实际行为，而非 docker.yml 头部注释的说法）
+#   - PR 到 main：只构建不推送
+# 构建参数：VERSION（main 上为短 SHA，tag 上为去掉 v 的版本号）；与 Dockerfile
+# 的 ARG VERSION / LABEL version 对应。上下文为仓库根目录，默认 Dockerfile。
+# 缓存：GHCR registry 缓存（ghcr.io/stickland1101/colab-lab:buildcache），
+# 替代 GitHub 的 type=gha 缓存；首次运行缓存未命中是正常的，只会慢一些。
+# 认证：用密钥仓库里的 ${GHCR_PAT} 登录 GHCR（classic PAT，仅 write:packages）；
+# 绝不要把真实 token 写进本文件。密钥仓库路径是占位符，用户建好组织和密钥
+# 仓库后把 <ORG> 换成真实组织名（见 cnb-pilot-colab-lab-runbook.md）。
+# 触发说明：CNB 只监听 CNB 自己的仓库；GitHub 侧代码需镜像到 CNB
+# （git push --mirror），镜像延迟最长约 1 小时。
+# 已知差异（相对 docker.yml）：无 paths 过滤——PR 流水线对所有到 main 的 PR
+# 都跑；无 concurrency cancel-in-progress（CNB 的 lock 语义未核实，未启用）。
+
+main:
+  push:
+    - name: docker-build-push
+      imports:
+        - https://cnb.cool/<ORG>/cnb-secrets/-/blob/main/colab-lab.yml
+      services:
+        - docker
+      stages:
+        - name: build and push
+          script: |
+            set -eu
+            SHORT_SHA="$(printf '%s' "${CNB_COMMIT}" | cut -c1-7)"
+            echo "${GHCR_PAT}" | docker login ghcr.io -u stickland1101 --password-stdin
+            docker buildx build \
+              --build-arg "VERSION=${SHORT_SHA}" \
+              --label "org.opencontainers.image.revision=${CNB_COMMIT}" \
+              --label "org.opencontainers.image.source=https://github.com/stickland1101/colab-lab" \
+              --cache-from "type=registry,ref=ghcr.io/stickland1101/colab-lab:buildcache" \
+              --cache-to "type=registry,ref=ghcr.io/stickland1101/colab-lab:buildcache,mode=max,image-manifest=true,oci-mediatypes=true" \
+              -t "ghcr.io/stickland1101/colab-lab:latest" \
+              -t "ghcr.io/stickland1101/colab-lab:${SHORT_SHA}" \
+              --push .
+  pull_request:
+    - name: docker-build-only
+      services:
+        - docker
+      stages:
+        - name: build only (no push)
+          script: |
+            set -eu
+            SHORT_SHA="$(printf '%s' "${CNB_COMMIT}" | cut -c1-7)"
+            docker buildx build \
+              --build-arg "VERSION=${SHORT_SHA}" \
+              --cache-from "type=registry,ref=ghcr.io/stickland1101/colab-lab:buildcache" \
+              -t "ghcr.io/stickland1101/colab-lab:pr-check" \
+              --load .
+
+"v*":
+  tag_push:
+    - name: docker-build-push-tag
+      imports:
+        - https://cnb.cool/<ORG>/cnb-secrets/-/blob/main/colab-lab.yml
+      services:
+        - docker
+      stages:
+        - name: build and push
+          script: |
+            set -eu
+            SHORT_SHA="$(printf '%s' "${CNB_COMMIT}" | cut -c1-7)"
+            VERSION="${CNB_BRANCH#v}"
+            echo "${GHCR_PAT}" | docker login ghcr.io -u stickland1101 --password-stdin
+            docker buildx build \
+              --build-arg "VERSION=${VERSION}" \
+              --label "org.opencontainers.image.revision=${CNB_COMMIT}" \
+              --label "org.opencontainers.image.source=https://github.com/stickland1101/colab-lab" \
+              --cache-from "type=registry,ref=ghcr.io/stickland1101/colab-lab:buildcache" \
+              --cache-to "type=registry,ref=ghcr.io/stickland1101/colab-lab:buildcache,mode=max,image-manifest=true,oci-mediatypes=true" \
+              -t "ghcr.io/stickland1101/colab-lab:${VERSION}" \
+              -t "ghcr.io/stickland1101/colab-lab:${SHORT_SHA}" \
+              --push .
