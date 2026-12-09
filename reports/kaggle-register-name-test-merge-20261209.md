@@ -129,3 +129,12 @@ FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
 FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
 FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
 ```
+
+## 12. FF 合入与终局
+- FF 前提复核: `git fetch origin main merge/...` 后 remote main 仍为 `6fa7a1f6bb92adec0b1fdff94763184338b60b82` (无漂移), 且为合入头祖先 (`merge-base --is-ancestor` rc=0), FF 可达
+- FF 推送: `git push origin HEAD:refs/heads/main` 输出 `6fa7a1f..f0a9d67 HEAD -> main`, rc=0 (合入头含 ef52a87 原合入头 + §8 checkpoint 文档提交 f0a9d67, 测试树不变)
+- FF 后 ls-remote 核对: main 与 merge/kaggle-register-name-test-20261209 同为 `f0a9d67b9d5899a9ae05574ec3398b4bc8b3bf97` (main == 合入头)
+- 本报告 §9-§12 分块 (每块 <=40 行) 逐块 commit 并 push 到 main: §9=22b73a8, §10=5140f33, §11=0c77741, 本节为终局块; main 最终头以推送后 ls-remote 为准
+- diff 终核: premise..合入头仅测试文件期望常量对齐 (`EXPECTED_REGISTER_NAME kaggle-probe->kaggle`) + 两报告, 无生产代码 diff; bootstrap.py/relay/backends 未改
+- Verdict: PASS — 双边顺序全量 symdiff (comm -3) 恰为目标 stale 红 premise-only 一条 (merged-only 空, 共有 25 环境红一致), 同 blob 隔离重跑证非 flaky (premise 1 failed / merged 1 passed); 已 FF 合入 main 并逐块推送本报告终局
+KAGGLE-REGISTER-NAME-TEST-MERGE-DONE
