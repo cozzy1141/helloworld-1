@@ -1,0 +1,21 @@
+# Kaggle 注册名合入报告 (merge lane, 20261210)
+
+- 远端(写死): https://github.com/stickland1101/colab-lab.git
+- 候选: fix/kaggle-register-name-20261210 @5579fed61de7f912e63620dd7c70009fbda0aadb
+- 合入分支: merge/kaggle-register-name-20261210 @21ae586f412b68a61cb21b47ccf72d9997012832
+- step6 verify: verify/kaggle-register-name-step6-20261210 @abf0d3897c49940912093015d55b7dbe5cc8f1be (任务述 PASS)
+- 合入前 main (premise): beba86471a811c7d4e9c63a2e9ef31defa68fb17
+- 本租约: hostname `dca504b7430a`, pwd `/tmp`; 租约重置后本地重建, 先前本地未推 merge 已丢失
+
+## 1. Gate0
+- `mkdir -p ~/.config/git`; `cp /work/credstage/.git-credentials ~/.config/git/credentials`; `chmod 600` (600 verified; sha256 c543bdee29e637e8678be2cad1aeaced20fc586b3a47c711f051d926ea49466d 与源一致)
+- `git ls-remote https://github.com/stickland1101/colab-lab.git main fix/kaggle-register-name-20261210 fix/kaggle-register-name-test-20261209 verify/kaggle-register-name-step6-20261210` 输出:
+```
+5579fed61de7f912e63620dd7c70009fbda0aadb refs/heads/fix/kaggle-register-name-20261210
+b6437cdeee28b7502c12ae23e12b07a42f2479a9 refs/heads/fix/kaggle-register-name-test-20261209
+beba86471a811c7d4e9c63a2e9ef31defa68fb17 refs/heads/main
+abf0d3897c49940912093015d55b7dbe5cc8f1be refs/heads/verify/kaggle-register-name-step6-20261210
+```
+- ls-remote rc=0; main 实读 beba86471a811c7d4e9c63a2e9ef31defa68fb17 与预期一致, 无漂移
+- test 对齐分支 @b6437cdeee28b7502c12ae23e12b07a42f2479a9: `git merge-base --is-ancestor <test> origin/main` rc=0, 已在 premise main 内
+- 本次对该分支 `git merge` 输出 `Already up to date.` rc=0, 无重复合入; 远端只用固定 URL, 未从租约文件推断
