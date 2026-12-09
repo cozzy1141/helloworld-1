@@ -119,3 +119,23 @@ FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
 FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
 FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
 ```
+
+## 残留风险与未执行项（本刀 branch-only，均未做）
+- 未合入 main、未部署、未重启任何控制器、未改任何 agent spec（遵守禁令）。
+- 探针依赖控制面本机 relay-status.json 可读且新鲜（180s 窗）；若 relay
+  刷盘停滞且未配 mount_backend_ports，探针恒 None=fail-safe 不回收——
+  宁可漏检（回到人工介入）不误杀；部署时建议在 build_controller 注入
+  mount_backend_ports（modelscope-cn-stickland→19019 等控制面实测端口）。
+- /v1/health 兜底端口若被他进程占用会误判已挂载；relay-status 有条目
+  时以其 addr 为准，已降低该风险；全局无此 backend 时直接判 False。
+- 回收后接班冷启若 relay 仍故障，接班链 3 次后停手并 degraded 留痕，
+  不无限 churn；停手后仍需人工处理 relay 侧根因。
+- 真实控制面 relay-status / 19019 连通性未在本刀验收（仅 fake 本地
+  文件 + 注入探针离线确定性测试）；上线前建议值班观察首轮 ingest：
+  任一代 mount_recovered 事件后 ~60-180s 内应见 REGISTER 恢复。
+- 全量 25 红为环境基线（缺 mcp_server_colab_exec 等），需在装齐依赖
+  的环境另行确认；双边 symdiff=0 已证明非本分支引入。
+- 回滚：分支逐条 revert 43db17c；新字段均有默认值，旧记录缺字段
+  按 0/未知容错（_as_int/_as_float 路径），无需数据迁移。
+
+MS-MOUNT-PROBE-DONE
