@@ -101,6 +101,10 @@ DEFAULT_KAGGLE_RELAY_URL = "wss://code.stickland.top/v1/tunnel/register-kaggle"
 DEFAULT_NAME = "colab"
 DEFAULT_ROOTS = "/work,/tmp,/content"
 DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"
+#: codex ACP adapter：pin 与 provider_bootstrap / bridge 内嵌工件清单一致。
+#: 常驻装到隔离前缀 /work/codexacp（见 colab_templates.install_codex_acp）。
+DEFAULT_CODEX_ACP_PACKAGE = "@agentclientprotocol/codex-acp@2.12.0"
+DEFAULT_CODEX_ACP_PREFIX = "/work/codexacp"
 DEFAULT_TTL_S = 6 * 3600
 BOOTSTRAP_TIMEOUT_S = 900
 #: 探活参数可由 COLAB_LEASE_PROBE_* 环境变量覆盖（见 config.py）；非法值
@@ -288,10 +292,11 @@ class LeaseConfig:
             raise ValueError(
                 "blocking_maintenance_policy 只能是 queue/interrupt/bridge"
             )
-        # name / pi_package 会渲染进 Colab 侧模板的 shell 命令行，创建时即
-        # 做白名单校验（见 validate_lease_name / validate_npm_package）。
+        # name / pi_package / codex_package 会渲染进 Colab 侧模板的 shell 命令行，
+        # 创建时即做白名单校验（见 validate_lease_name / validate_npm_package）。
         validate_lease_name(self.name)
         validate_npm_package(self.pi_package)
+        validate_npm_package(self.codex_package)
 
     accelerator: str = DEFAULT_ACCELERATOR  # allocate_runtime 的第二个参数
     display_accelerator: str = DEFAULT_DISPLAY_ACCELERATOR
@@ -319,6 +324,8 @@ class LeaseConfig:
     pid_path: str = "/tmp/bridge-colab.pid"
     pi_package: str = DEFAULT_PI_PACKAGE
     pi_enabled: bool = True
+    codex_package: str = DEFAULT_CODEX_ACP_PACKAGE
+    codex_enabled: bool = True
     #: 远端工件清单（Bun/ACP adapter/npm 包之外的二进制）。空表示用
     #: harness/artifacts-colab.json。下载按 sha256 校验，落在内容寻址缓存里，
     #: Colab 重启后只要缓存还在就不重复下载。
@@ -405,6 +412,8 @@ class LeaseConfig:
             "relay_url": self.relay_url,
             "roots": self.roots,
             "pi_package": self.pi_package,
+            "codex_package": self.codex_package,
+            "codex_enabled": self.codex_enabled,
             "bridge_sha256": self.bridge_sha256,
             "bridge_url_configured": bool(self.bridge_url),
             "bridge_available": bool(self.bridge_path and Path(self.bridge_path).is_file()),
@@ -805,6 +814,11 @@ def _pi_version_from_package(package: str) -> str:
         return m.group(1) if m else ""
 
 
+def _codex_version_from_package(package: str) -> str:
+    """从 codex-acp 包名提取版本号；正则口径与 pi 共用。"""
+    return _pi_version_from_package(package)
+
+
 # 用 .replace 而不是 f-string：脚本里本身有大量 {}，f-string 可读性太差。
 def _quote(value: Any) -> str:
     """替换进 bootstrap 的字面量：用 Python repr，token 里即便有引号也安全。"""
@@ -859,6 +873,9 @@ def build_bootstrap(
             "PI_PACKAGE": cfg.pi_package,
             "PI_ENABLED": bool(cfg.pi_enabled),
             "PI_VERSION": _pi_version_from_package(cfg.pi_package),
+            "CODEX_ACP_PACKAGE": cfg.codex_package,
+            "CODEX_ENABLED": bool(cfg.codex_enabled),
+            "CODEX_ACP_VERSION": _codex_version_from_package(cfg.codex_package),
             "ARTIFACT_CACHE": manifest["cache_dir"],
             "ARTIFACT_MANIFEST": manifest["manifest_path"],
             "ARTIFACTS": manifest["artifacts"],
