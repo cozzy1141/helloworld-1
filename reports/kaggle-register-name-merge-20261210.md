@@ -166,3 +166,13 @@ KAGGLE-REGISTER-NAME-MERGE-DONE
   - script-error:ModuleNotFoundError tests/test_run_remote.py::MainTest::test_no_args_returns_2
   - script-error:ModuleNotFoundError tests/test_run_remote.py::MainTest::test_template_executes_locally
 - Run1-only extra: test_executor_lease LeaseManagerTest.test_maybe_rotate_switches_before_expiry tearDown OSError Errno39 Directory-not-empty (script-error flake; same failure isolated on premise 2/10, merged passes; executor_lease files unchanged beba864..5579fed)
+
+## 9. colab lane relation-to-remote + FF push final
+- Relation found on final fetch: local merged head 5579fed is ancestor of remote main 3ab935317c7448bd093a837c0de6def2e637c984 (merge-base=5579fed; remote log beba864<-5579fed<-21ae586 merge(kaggle-register-name-20261210)<-81773d6..3ab9353 docs sections1-7)
+- No force used: local main FF-updated 5579fed..3ab9353 (this report file), then §8 docs commit cf67425b6692d616613d769007a72709aacd41dd pushed 3ab9353..cf67425 rc=0
+- ls-remote after §8: main=cf67425b6692d616613d769007a72709aacd41dd merge/kaggle-register-name-20261210=21ae586f412b68a61cb21b47ccf72d9997012832
+- Bilateral verdict: premise beba864 rc=1 25F/1538P vs merged5579 run2 rc=1 25F/1544P, symdiff empty; 21 script-error + 4 test-failure identical both sides (§8 itemwise); run1 extra OSError is both-heads teardown flake, not a test-failure diff
+- Candidates in remote main: fix5579 ancestor=yes testb6437 ancestor=yes premise beba864 ancestor=yes (merge-base --is-ancestor rc=0 on 3ab9353)
+- This §9 chunk pushed FF after commit; remote main new head = push-result ls-remote in lane final output (not self-referential here)
+- Verdict: PASS
+KAGGLE-REGISTER-NAME-COLAB-MERGE-DONE
