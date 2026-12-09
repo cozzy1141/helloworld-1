@@ -181,6 +181,11 @@ _worktree = os.path.isdir("/work") and (
     os.path.isdir("/work/newapi")
     or os.path.isdir("/work/.git")
     or os.path.isfile("/work/.git")
+    # 认领/接管的真实落点可能是 /work/bridge worktree：此时 newapi 还没
+    # 同步下来、/work 本身也不是 repo 根。只认 newapi/.git 会把可用租约
+    # 误判成 worktree=False（2026-12-09 lane 4242 后控制器仍拦 colab-i）。
+    or os.path.isdir("/work/bridge/.git")
+    or os.path.isfile("/work/bridge/.git")
 )
 _installed = None
 _dst = os.path.join(os.path.expanduser("~"), ".config", "git", "credentials")

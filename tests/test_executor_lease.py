@@ -440,6 +440,49 @@ class LeaseManagerTest(unittest.TestCase):
         self.assertFalse(any("__GITCRED__" in c for c in codes))
         self.assertNotIn("sentinel", json.dumps(summary, ensure_ascii=False))
 
+    def test_staging_audit_accepts_bridge_worktree_without_newapi(self):
+        """回归 2026-12-09 误判：/work/bridge 是真 worktree，但 /work/newapi
+        还没同步下来、/work/.git 也不存在，旧口径把 worktree 误报为 False，
+        导致 cred_files=2 / ls_remote_rc=0 仍拒绝向 lane 放行。"""
+        import contextlib
+        import subprocess as subprocess_mod
+
+        real_isdir, real_isfile = os.path.isdir, os.path.isfile
+
+        def audit_isdir(path):
+            if path in ("/work", "/work/bridge", "/work/bridge/.git"):
+                return True
+            if path in ("/work/newapi", "/work/.git"):
+                return False
+            return real_isdir(path)
+
+        def audit_isfile(path):
+            if path in ("/work/.git", "/work/bridge/.git"):
+                return False
+            return real_isfile(path)
+
+        def audit_stat(path):
+            raise FileNotFoundError(path)  # 测试不碰任何真实凭据文件
+
+        class _Done:
+            returncode = 0
+
+        # 审计代码首行自行 import os/subprocess，因此必须在模块对象上打桩。
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(os.path, "isdir", side_effect=audit_isdir))
+            stack.enter_context(mock.patch.object(os.path, "isfile", side_effect=audit_isfile))
+            stack.enter_context(mock.patch.object(os, "stat", side_effect=audit_stat))
+            stack.enter_context(
+                mock.patch.object(subprocess_mod, "run", lambda *a, **k: _Done())
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                exec(el.LEASE_STAGING_AUDIT_CODE, {})
+        raw = buf.getvalue().split(el.LEASE_STAGING_MARKER, 1)[1].strip()
+        data = json.loads(raw)
+        self.assertTrue(data["worktree"])
+        self.assertEqual(data["ls_remote_rc"], 0)
+
     def test_takeover_staging_missing_is_backfilled_then_rechecked(self):
         cred_dir = self.base / "newapi" / ".secrets"
         cred_dir.mkdir(parents=True)
