@@ -79,3 +79,33 @@ $ python3 -m pytest tests/test_modelscope_lease.py tests/test_bootstrap_credstag
 113 passed, 2 warnings, 8 subtests passed in 6.57s
 rc=0
 ```
+
+## 4. 双边全量 pytest
+
+前提 main = `1cb766eaa913af2011f0573a90170613fa4404bf`，分支 HEAD = `b1718b3`；
+后台分离运行并轮询日志（未前台阻塞 >4min）。
+
+```
+main:   25 failed, 1510 passed, 8 skipped, 66 subtests passed in 643.59s (0:10:43)  rc=1
+branch: 25 failed, 1515 passed, 8 skipped, 2 warnings, 66 subtests passed in 644.61s  rc=1
+main failures: 25, branch failures: 25
+--- symmetric difference (comm -3) ---
+symdiff lines: 0
+```
+
+失败集对称差为空；25F 是环境缺 `mcp_server_colab_exec` 等模块的 script-error 基线，
+两边一致。新增 5 passed 来自本分支新增测试。
+
+## 5. 部署建议（本刀未执行）
+
+1. host sync：控制器主机先 `git fetch && git checkout fix/ms-bootstrap-workdir-20261209`
+   到独立工作目录跑验证；确认后再由值班按常规流程同步到部署目录（本刀不动部署目录）。
+2. MS tick 重启：同步后重启 ModelScope tick（只重启 MS tick，不碰 relay/其他控制器），
+   让新 `SpaceBuilder` 在下一次 generation 构建时注入 curl URL+sha 与 `.ms-bootstrap`。
+3. 新代际验证：观察下一次 sleeping→wake 新容器；读 `/status` 的
+   `vendor_s/curl_s/pi_acp_s/bootstrap_s`（目标 curl+pi 双文件 <20s、总解压 <30s），
+   确认 `/usr/local/bin/{curl,node,pi}` 可执行、`/work/pi-acp-pkg.{cjs,mjs}` 就位；
+   再跑 pi-ms-cn-probe 真会话，要求 Initialize 成功、external_id 非空、有 transcript。
+4. 回滚：分支提交逐条 revert；旧 generation 仍可用（新字段均为 env 可覆盖/缺失容错）。
+
+MS-BOOTSTRAP-WORKDIR-DONE
