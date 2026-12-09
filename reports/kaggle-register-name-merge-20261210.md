@@ -69,3 +69,24 @@ merged-test.rc=0
 - merged relay 行: `ok github.com/stickland1101/bridge/internal/relay 0.315s`
 - premise relay 行: `ok github.com/stickland1101/bridge/internal/relay 0.231s`
 M2 结论: 双边全绿 (vet 0/0, test 0/0)
+
+## M2b 失败集 symdiff 与分类
+- 提取: `grep -E "^(--- FAIL:|    --- FAIL:|FAIL github\\.com/)" <log>`
+  premise 原始失败集: 空 (none); merged 原始失败集: 空 (none)。
+- 原始 `comm -3 premise-fails.sorted merged-fails.sorted` 输出: 空, rc=0。
+- 原始 `diff -u premise merged` 输出: 空, diff_rc=0。
+- 归一化(去 duration 再 sort -u): 两侧均 0 行;
+  `comm -3` 空, `diff -u` 空 (norm_diff_rc=0)。
+- 即 raw 与 normalized symdiff 均为空, 且双边全绿满足放行条件。
+- script-error 分类 grep
+  `build failed|[build failed]|panic:|signal: killed|cannot find|undefined:|syntax error`
+  四日志 (premise/merged × vet/test) 均 0 命中 -> script-error=0。
+- test-failure: 两侧均 0 条 `--- FAIL` -> test-failure=0。
+- 无 flake 隔离复跑必要 (无红可证伪); 未改断言/无 Skip/无 sleep/retry 注入;
+  每侧全量单次运行 (`-count=1`), 顺序跑避免端口/资源干扰。
+M2b 结论: PASS (symdiff 空, 全绿, script-error 0 / test-failure 0)
+
+## M3 推 main 前复核
+- 本 chunk push 后 merge 头即待推 main 头 (见下一 chunk 提交号链)。
+- 推前将再次 `git ls-remote ... refs/heads/main` 核仍为 98f5300,
+  未移动才 FF; 若已移动则停推重做 merge (本报告下一 chunk 记录原文)。
