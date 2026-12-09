@@ -46,3 +46,26 @@ Merge made by the 'ort' strategy.
   双亲 `5bd8394349a9a9fb98c1526105876774b0b975ea 37a932008d484a50c98158a41ef579ef374a79fd`
   (rev-list --parents 原文; 第一亲含 skeleton checkpoint, 代码亲为候选)。
 M1 结论: PASS (ort rc=0, 无冲突, 仅候选 3 文件入树)
+
+## M2 双边全量 (premise main vs merged, 顺序单跑)
+- worktree: premise detached @d89277e550c9..., merged detached @30bde16cd752...
+- 方法: 单个 detached 脚本 (`nohup`, pid 记于本机 log) 顺序跑双侧
+  (不并行), 写 log+.rc, 回合内轮询 `bilateral.log`/`.rc` 至双边完成,
+  无后台任务遗留 (`ps` 无 run-bilateral)。
+- 每侧逐字: `go vet ./...`; `go test ./... -count=1`
+  环境 `PATH=/tmp/gotc/bin:$PATH`, BRIDGE_AGENT unset, go1.27.5。
+- 时间(UTC): start 2026-12-09T20:46:26Z; premise done 20:49:19Z;
+  merged done 20:51:56Z。
+- rc 原文:
+```
+premise-vet.rc=0
+premise-test.rc=0
+merged-vet.rc=0
+merged-test.rc=0
+```
+- vet.log 两侧均 0 行; test.log 两侧均 52 行。
+- test ok 计数: premise `ok=48 notest=4 FAILpkg=0`;
+  merged `ok=48 notest=4 FAILpkg=0` (两侧同 52 包)。
+- preflight 行: premise `ok .../internal/preflight 18.420s`;
+  merged `ok .../internal/preflight 18.653s` (含新增 pin_kaggle_pool_test.go)。
+M2 结论: 双边全绿 (vet 0/0, test 0/0)
