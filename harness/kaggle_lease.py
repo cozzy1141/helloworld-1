@@ -342,6 +342,28 @@ def backend_name(slug: str, slot: int = 0) -> str:
     return f"kaggle-{slug}" if slot <= 0 else f"kaggle-{slug}-{slot + 1}"
 
 
+_KERNEL_SLUG_RE = re.compile(r"^bridge-kaggle-([a-z0-9][a-z0-9_-]*)-(\d+)-(\d{8}T\d{6})$")
+
+
+def register_name_from_lease_id(lease_id: str) -> str:
+    """由 claim lease_id 确定性派生每租约唯一注册名（无随机、重启同名）。
+
+    生产形态 <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp> 还原为
+    backend_name(slug, slot)。与 kaggle/bootstrap.py 同名函数逐字镜像
+    （bootstrap 单文件独立运行）：lease 文件 Backend 字段取本函数值，
+    bootstrap serve 注册名取镜像函数值，两侧恒等由测试锁住。无法按
+    生产形态解析的 lease_id 走全串净化兜底，仍是 lease_id 的纯函数。
+    """
+    raw = str(lease_id or "").strip()
+    slug_part = raw.rsplit("/", 1)[-1]
+    m = _KERNEL_SLUG_RE.match(slug_part)
+    if m:
+        slug, slot_no = m.group(1), int(m.group(2))
+        return backend_name(slug, slot_no - 1)
+    cleaned = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+    return f"kaggle-{cleaned}" if cleaned else ""
+
+
 def kernel_slug(slug: str, slot: int, now: float) -> str:
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now))
     return f"bridge-kaggle-{slug}-{slot + 1}-{stamp}"
@@ -1239,7 +1261,10 @@ class KaggleLeaseController:
             nonce = ""  # 尽早丢掉明文引用（Python 不保证擦除，但不再持有）
         rec = {
             "id": spec.ref,
-            "backend": backend_name(account.slug, slot),
+            # Backend 即 serve 注册名：由 lease_id（=spec.ref=claim 文件 lease_id）
+            # 派生，与 bootstrap register_name_from_lease_id 恒等；派生不出时
+            # 回退 slot 口径的 backend_name。
+            "backend": register_name_from_lease_id(lease_id) or backend_name(account.slug, slot),
             "account": account.slug,
             "slot": slot,
             "kernel_slug": slug,
