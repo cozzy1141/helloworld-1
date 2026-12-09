@@ -80,3 +80,26 @@
 - 安全面：注册名/token/nonce 纪律不变——token 只走 claim 响应进
   serve 环境，不进 argv/emit（既有接线测试仍覆盖）；新派生只读
   公开字段 lease_id，错误信息不回显 claim 正文。
+
+## 定向测试（新增，全部确定性、无 sleep 重试凑绿）
+
+colab-lab：
+- `tests/test_kaggle_bootstrap_register_wiring.py`：生产形态 lease_id
+  派生（slot1/slot3/异账号异名、同槽后代同名）；两台租约经完整 claim
+  接线得到不同 `-name` argv 且同 claim 重走同名；无 meta backend 但
+  有 lease_id 时仍派生。既有 5 例中 2 例按新语义更新（通用 lease_id
+  期望名、缺 backend 回退需同时无 lease_id）。
+- `tests/test_kaggle_lease.py`：两侧 `register_name_from_lease_id`
+  镜像恒等（含空串/通用 id）；起租约记录 Backend == 派生注册名且与
+  lease 文件行 Backend/ID 一致；5 份槽位模板名/端口/lease_file 断言
+  （slot0 端口 == 旧 executor-kaggle 19018）。
+- 定向结果：两文件合计 `81 passed`。
+
+bridge（`internal/relay/relay_perlease_test.go`，新增 4 例全 PASS）：
+- 两槽位异名并发注册 Agents 共存、无 REGISTER-REPLACED；同名重注册
+  对照组仍出现 REGISTER-REPLACED（行为未误伤）。
+- 跨槽组合（kaggle-balsercamps-2+K1 / 反之）被拒且原因
+  「lease 标识与活跃租约不符」；正确配对与同名重启重注册放行。
+- 动态名：策略只枚举槽位 1 时，槽位 2 凭活跃条目放行、无条目名字
+  白名单拒绝；遗留名 kaggle/kaggle-probe 绑任意槽位活跃租约仍放行、
+  ID 不符仍拒绝。既有 4:1/MS/Colab 矩阵与 relay lease 测试不变全绿。
