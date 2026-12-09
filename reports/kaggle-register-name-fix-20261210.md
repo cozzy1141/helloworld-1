@@ -103,3 +103,32 @@ bridge（`internal/relay/relay_perlease_test.go`，新增 4 例全 PASS）：
 - 动态名：策略只枚举槽位 1 时，槽位 2 凭活跃条目放行、无条目名字
   白名单拒绝；遗留名 kaggle/kaggle-probe 绑任意槽位活跃租约仍放行、
   ID 不符仍拒绝。既有 4:1/MS/Colab 矩阵与 relay lease 测试不变全绿。
+
+## 双边对账：colab-lab（premise main beba864 vs 分支）
+
+全量 `python3 -m pytest tests/ -q`（同一租约、同一命令、先后跑）：
+
+```
+branch  rc=1  25 failed, 1544 passed, 8 skipped (619s)
+premise rc=1  25 failed, 1538 passed, 8 skipped (739s)
+$ comm -3 branch-failed.txt premise-failed.txt
+（空输出）
+$ diff branch-failed.txt premise-failed.txt && echo IDENTICAL
+IDENTICAL
+```
+
+失败集逐条同一（25 项，分支新增 6 例全绿，passed 差 +6 吻合）：
+test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status、
+test_colab_auth.py::GetCredentialsTest::{test_expired_creds_refresh_and_store,test_expired_without_refresh_token,test_get_account_token_no_token,test_get_account_token_refreshes,test_get_account_token_valid,test_install_patches_both_modules,test_valid_creds_no_refresh}、
+test_config.py::NamedAccessorsTest::test_defaults_with_clean_env、
+test_env_report.py::CollectHostTest::{test_keys_present,test_runtime_quirks_keys}、
+test_login_finish.py::MainArgsTest::{test_empty_arg_returns_2,test_no_args_returns_2,test_url_without_code_returns_2}、
+test_login_start.py::PkceTest::{test_charset_and_length,test_pair_consistent,test_random_each_time,test_redirect_uri}、
+test_remote_runner.py::RunCodeTest::{test_execute_failure_still_releases,test_success_releases}、
+test_run_remote.py::MainTest::{test_main_artifact_written,test_main_remote_failure_rc,test_main_returns_remote_rc,test_no_args_returns_2,test_template_executes_locally}。
+红项分类（先按脚本/环境错误 vs 测试失败）：**全部 25 项 script-error
+（环境类），零分支引入的 test-failure**——21 项
+`ModuleNotFoundError: mcp_server_colab_exec`（本租约无此模块，
+premise 同）、test_config 的 HOME=/tmp 与 /root 不符、env_report
+两项/Minor 环境探测断言与 admin_app 的 deps 文案断言，均为租约
+环境差异且 premise 逐条相同。symdiff 为空即证伪「本分支引入回归」。
