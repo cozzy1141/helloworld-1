@@ -78,3 +78,28 @@
 - 未做：未合并远端侧分支 `feat/sched-budget-priority-20261203`（`c19a0a1` 的
   min(推导,分档) 口径不在 main，属另一 lane）；未改并行池/Kaggle/魔搭/bootstrap；
   未把任何 30h 手改成 70h——90h/40h/120h 全部来自任务书档位表按 24h 归属回填。
+
+## 块 4 / 确定性回归与双侧基线对比
+
+- 新增 `tests/fixtures/budget-calibration-20261209.json`（任务事实 + 档位表；未给定值
+  明确标注为区间取样）与 `tests/test_budget_calibration_20261209.py`（4 条）：
+  档位归一、控制器解析层归一+告警、三层允许集一致且 fixed 集与解锁投影一致、
+  primary“新创建被拦/既有 active 不撤销”。无 `sleep`、无 `retry`、无 `Skip`、
+  无放宽断言；断言全为集合相等/数值相等。
+- 基线路径（绝对路径，detached worktree，sparse 排除 `data/*`）：
+  `/work/budget-calib-base-20261209` @ `1cb766eaa913af2011f0573a90170613fa4404bf`。
+  固定路径：`/work/budget-calib-20261209-093606`。
+- 双侧执行（同一时刻同步重跑，非跨次残留）：
+  - CAND `python3 /work/budget-calib-20261209-093606/tests/test_budget_calibration_20261209.py`
+    → rc=0，Ran 4 tests OK；打印 `symdiff=['cozzy1178']`（baseline 允许集 → fixed 允许集，
+    与投影差集逐项一致）。
+  - CAND `PYTHONPATH=/work/budget-calib-20261209-093606 python3 -m unittest discover -s
+    /work/budget-calib-20261209-093606/tests -p 'test_rotation*.py'` → rc=0，Ran 382 OK。
+  - BASE `PYTHONPATH=/work/budget-calib-base-20261209 python3 -m unittest discover -s
+    /work/budget-calib-base-20261209/tests -p 'test_rotation*.py'` → rc=0，Ran 382 OK。
+  - CAND/BASE `test_supply_policy.py`（绝对路径）→ 两侧 rc=0，Ran 43 OK。
+- 失败集：CAND={} / BASE={}；对称差 `{}`（满足“与同步基线重跑一致才算绿”）。
+  执行期仅见既有环境噪声 `gitcred_sync_skip ... no-local-cred` 与 broker round-trip
+  警告，均非测试失败；无 rotation/sched/budget 相关失败，故无需做失败分类迁移。
+- 新回归在基线上不可运行（依赖新增纯函数），故双侧比较使用同一套既有测试；
+  新回归本身作为 fixed-only 确定性证据记录，不伪造基线 rc。

@@ -628,7 +628,12 @@ def _as_budget(raw: Any, warnings: list[str], slug: str) -> rot.Budget:
         kwargs["max_starts_24h"] = starts
     elif starts is not None:
         warnings.append(f"账号 {slug} 的预算 max_starts_24h 非法（{starts!r}），用默认值")
-    return rot.Budget(**kwargs)
+    budget, reason = rot.reconcile_tier_budget(rot.Budget(**kwargs))
+    if reason:
+        # 跨档拼接会让 plan-candidate / _effective_budget / usage_detail 三层
+        # 各按一个档位解释同一账号（2026-12-08 11:32 全拦截的口径分叉）。
+        warnings.append(f"账号 {slug} 的分档预算归属已归一：{reason}")
+    return budget
 
 
 def _as_int(

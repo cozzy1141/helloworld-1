@@ -201,6 +201,52 @@ class Budget:
     max_starts_24h: int = 3
 
 
+#: survival-tiers 的档位表（任务书 2026-12-09 核实值）。
+#: 24h 小时数是档位判别键；7d 小时数/starts 必须随同一档位归属，
+#: 不允许“24h 取 T2、7d 取 T4”这类跨档拼接（2026-12-08 11:32 的根因）。
+SURVIVAL_TIERS: tuple[tuple[str, float, float, int], ...] = (
+    # (档位, 24h 小时, 7d 小时, starts/24h)
+    ("T1", 20.0, 120.0, 20),
+    ("T2", 16.0, 90.0, 22),
+    ("T3", 8.0, 40.0, 8),
+    ("T4", 4.0, 30.0, 6),
+)
+
+
+def reconcile_tier_budget(budget: "Budget") -> tuple["Budget", str | None]:
+    """把跨档拼接的预算归一到同一档（档位归属修复，不改档位数值）。
+
+    判据：用 24h 小时数唯一定位档位；若 7d 小时数不是该档位的 7d 值，
+    按档位表回填 7d（starts 保持配置原值，由 apply_budget_allocation 处理）。
+    24h 不匹配任何档位、或 7d 已一致时原样返回，避免影响非分档配置。
+
+    返回 (normalized_budget, reason)；reason 为 None 表示无需归一。
+    """
+    tier_by_7d = next(
+        (t for t in SURVIVAL_TIERS if abs(float(budget.max_hours_7d) - t[2]) <= 1e-9),
+        None,
+    )
+    # 7d 不在档位表（如旧默认 4h/20h）就不是分档配置，保持原样，避免把
+    # 非分档账号误判成跨档（既有测试与旧配置兼容）。
+    if tier_by_7d is None:
+        return budget, None
+    tier_by_24h = next(
+        (t for t in SURVIVAL_TIERS if abs(float(budget.max_hours_24h) - t[1]) <= 1e-9),
+        None,
+    )
+    if tier_by_24h is None or tier_by_24h is tier_by_7d:
+        return budget, None
+    name, hours_24h, hours_7d, _starts = tier_by_24h
+    normalized = Budget(
+        max_hours_24h=hours_24h,
+        max_hours_7d=hours_7d,
+        max_starts_24h=int(budget.max_starts_24h),
+    )
+    return normalized, (
+        f"tier_mismatch:{name} 7d={budget.max_hours_7d:.2f}h→{hours_7d:.2f}h"
+    )
+
+
 @dataclass(frozen=True)
 class Usage:
     hours_24h: float = 0.0
@@ -1100,6 +1146,11 @@ def pick_account(
                 "hours_24h": acc.usage.hours_24h,
                 "hours_7d": acc.usage.hours_7d,
                 "starts_24h": acc.usage.starts_24h,
+                # 预算校准：候选行同步暴露生效预算，便于与执行层
+                # _effective_budget / usage_detail 做双侧对账（同一对象）。
+                "budget_hours_24h": acc.budget.max_hours_24h,
+                "budget_hours_7d": acc.budget.max_hours_7d,
+                "budget_starts_24h": acc.budget.max_starts_24h,
             }
         )
         if ok:
