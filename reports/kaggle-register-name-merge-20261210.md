@@ -133,3 +133,36 @@ FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally - M...
 - 终核 diff: premise..merge 头仅 candidate 10 文件 (代码/模板/测试/候选报告); 本报告 chunks 为其后纯文档追加, 测试树不变
 - Verdict: PASS — 双边全量 premise rc=1 (25F/1538P) vs merged rc=1 (25F/1544P), comm -3 symdiff 空、diff IDENTICAL; 红项分类 21 script-error (mcp_server_colab_exec 缺失) + 4 环境类, 零分支引入失败, 无 flake 复跑需求; 已 FF 合入 main
 KAGGLE-REGISTER-NAME-MERGE-DONE
+
+## 8. colab 串行 lane 独立复验: Gate0/merge/bilateral symdiff
+- Gate0: hostname=001f05d4615e pwd=/tmp; mkdir -p ~/.config/git + cp /work/credstage/.git-credentials ~/.config/git/credentials (600); ls-remote rc=0 main=beba86471a811c7d4e9c63a2e9ef31defa68fb17 fix=5579fed61de7f912e63620dd7c70009fbda0aadb test=b6437cdeee28b7502c12ae23e12b07a42f2479a9
+- Local merge: premise beba864 ancestor-of fix 5579fed; test b6437cde ancestor-of fix (and of premise) => merge fix FF beba864..5579fed, merge test "Already up to date."
+- Bilateral sequential `python3 -m pytest tests/ -q -p no:cacheprovider`: premise rc=1 25F/1538P/8S; merged5579 run1 rc=1 26F/1543P (only extra teardown OSError, below)
+- Merged run2 rc=1 25F/1544P/8S; symdiff(premise,merged2)=0 empty (intersection=25 premise_only=0 merged_only=0)
+- Identical 25F classification: 21 script-error:ModuleNotFoundError + 4 test-failure:AssertionError, itemwise:
+  - test-failure:AssertionError tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+  - script-error:ModuleNotFoundError tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store
+  - script-error:ModuleNotFoundError tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token
+  - script-error:ModuleNotFoundError tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token
+  - script-error:ModuleNotFoundError tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes
+  - script-error:ModuleNotFoundError tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid
+  - script-error:ModuleNotFoundError tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules
+  - script-error:ModuleNotFoundError tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh
+  - test-failure:AssertionError tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+  - test-failure:AssertionError tests/test_env_report.py::CollectHostTest::test_keys_present
+  - test-failure:AssertionError tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+  - script-error:ModuleNotFoundError tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2
+  - script-error:ModuleNotFoundError tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2
+  - script-error:ModuleNotFoundError tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2
+  - script-error:ModuleNotFoundError tests/test_login_start.py::PkceTest::test_charset_and_length
+  - script-error:ModuleNotFoundError tests/test_login_start.py::PkceTest::test_pair_consistent
+  - script-error:ModuleNotFoundError tests/test_login_start.py::PkceTest::test_random_each_time
+  - script-error:ModuleNotFoundError tests/test_login_start.py::PkceTest::test_redirect_uri
+  - script-error:ModuleNotFoundError tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases
+  - script-error:ModuleNotFoundError tests/test_remote_runner.py::RunCodeTest::test_success_releases
+  - script-error:ModuleNotFoundError tests/test_run_remote.py::MainTest::test_main_artifact_written
+  - script-error:ModuleNotFoundError tests/test_run_remote.py::MainTest::test_main_remote_failure_rc
+  - script-error:ModuleNotFoundError tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
+  - script-error:ModuleNotFoundError tests/test_run_remote.py::MainTest::test_no_args_returns_2
+  - script-error:ModuleNotFoundError tests/test_run_remote.py::MainTest::test_template_executes_locally
+- Run1-only extra: test_executor_lease LeaseManagerTest.test_maybe_rotate_switches_before_expiry tearDown OSError Errno39 Directory-not-empty (script-error flake; same failure isolated on premise 2/10, merged passes; executor_lease files unchanged beba864..5579fed)
