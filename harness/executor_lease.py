@@ -166,11 +166,39 @@ WORKSPACE_SYNC_TIMEOUT_S = 300
 #: 同步时经 execute_code 写到远端 /work/gitcred-stage/.git-credentials。
 GIT_CREDENTIALS_SRC = "newapi/.secrets/git-credentials"
 GIT_CREDENTIALS_DST = "/work/gitcred-stage/.git-credentials"
+#: 租约上 git 默认 helper（2026-12-09：匿名 HTTPS 出口系统性 401）。
+#: 只写路径/helper 值，不写凭据值。bootstrap 以 root/HOME=/root 跑，
+#: lane 会话以 root/HOME=/tmp 跑，两个 .gitconfig 都要覆盖。
+GIT_CRED_DEFAULT_HELPER = "store --file=/work/gitcred-stage/.git-credentials"
+GIT_CRED_SESSION_HOMES = ("/root", "/tmp")
+#: 远端 execute_code 片段：staged 凭据存在才写全局 helper；缺文件静默跳过，
+#: 不抛错、不创建空凭据文件。bootstrap 片段的同义实现在 colab_templates。
+GIT_CRED_DEFAULT_CONFIG_CODE = r'''
+def _git_cred_default_config():
+    _stage = "/work/gitcred-stage/.git-credentials"
+    _helper = "store --file=/work/gitcred-stage/.git-credentials"
+    if not os.path.isfile(_stage):
+        return {"helper": _helper, "configs": [], "skipped": True}
+    _homes = []
+    for _home in (os.path.expanduser("~"), "/root", "/tmp"):
+        if _home and _home not in _homes and os.path.isdir(_home):
+            _homes.append(_home)
+    _written = []
+    for _home in _homes:
+        _cfg = os.path.join(_home, ".gitconfig")
+        subprocess.run(
+            ["git", "config", "--file", _cfg, "credential.helper", _helper],
+            check=True, capture_output=True, timeout=30,
+        )
+        _written.append(_cfg)
+    return {"helper": _helper, "configs": _written, "skipped": False}
+'''
 #: 迁移/轮换接管后的 staging 审计标记。远端只 stat 路径（存在/权限/大小），
 #: 绝不读凭据内容、不回传凭据值；ls-remote 只记 rc，stdout/stderr 一律丢弃。
 LEASE_STAGING_MARKER = "__LEASE_STAGING__"
 LEASE_STAGING_AUDIT_CODE = r'''
 import json, os, stat, subprocess
+''' + GIT_CRED_DEFAULT_CONFIG_CODE + r'''
 _roots = []
 for _root in ("/work/credstage", "/work/gitcred-stage"):
     for _rel in (".git-credentials", ".config/git/credentials", "credentials"):
@@ -198,6 +226,8 @@ try:
     _installed = {"path": _dst, "mode": oct(_st.st_mode & 0o777), "bytes": _st.st_size}
 except OSError:
     pass
+# 接管/claim 路径也要让租约 git 默认走 staged 凭据；缺文件时静默跳过。
+_default_helper = _git_cred_default_config()
 _env = dict(os.environ)
 _env["GIT_TERMINAL_PROMPT"] = "0"
 try:
@@ -210,6 +240,7 @@ except Exception:
     _ls_rc = -1
 print("__LEASE_STAGING__ " + json.dumps({
     "roots": _roots, "worktree": _worktree, "installed": _installed, "ls_remote_rc": _ls_rc,
+    "default_helper": _default_helper,
 }, sort_keys=True))
 '''
 #: npm ci 后台日志（远端）。
@@ -1913,7 +1944,8 @@ class LeaseManager:
 
         读本地 newapi/.secrets/git-credentials（容器只挂载了 newapi 目录，
         读不到宿主 ~/.git-credentials），经 execute_code 写到远端
-        /work/gitcred-stage/.git-credentials（600），并配 credential.helper。
+        /work/gitcred-stage/.git-credentials（600），并在 staged 文件存在时
+        配置默认 credential.helper（root/lane 两个 HOME）；缺文件静默跳过。
         失败不影响工作区同步本身。
         """
         proxy_url = live.get("proxy_url") or ""
@@ -1937,11 +1969,11 @@ class LeaseManager:
         b64 = base64.b64encode(raw).decode("ascii")
         code = (
             "import base64, os, subprocess\n"
-            "os.makedirs('/work/gitcred-stage', exist_ok=True)\n"
+            + GIT_CRED_DEFAULT_CONFIG_CODE
+            + "os.makedirs('/work/gitcred-stage', exist_ok=True)\n"
             f"open({GIT_CREDENTIALS_DST!r}, 'wb').write(base64.b64decode({b64!r}))\n"
             f"os.chmod({GIT_CREDENTIALS_DST!r}, 0o600)\n"
-            "subprocess.run(['git', 'config', '--global', 'credential.helper', "
-            f"'store --file {GIT_CREDENTIALS_DST}'], check=True)\n"
+            "_git_cred_default_config()\n"
             "print('__GITCRED__ ok')\n"
         )
         try:

@@ -27,6 +27,13 @@ GIT_CRED_REMOTE = "https://github.com/stickland1101/colab-lab.git"
 GIT_CRED_STAGE_ROOTS = ("/work/credstage", "/work/gitcred-stage")
 GIT_CRED_STAGE_FILES = (".git-credentials", ".config/git/credentials", "credentials")
 GIT_CRED_LSREMOTE_TIMEOUT_S = 60
+#: 默认凭据路径与 helper 值（2026-12-09：匿名 HTTPS 在租约出口系统性 401）。
+#: 只写路径，不写凭据值。
+GIT_CRED_DEFAULT_STAGE_FILE = "/work/gitcred-stage/.git-credentials"
+GIT_CRED_DEFAULT_HELPER = "store --file=/work/gitcred-stage/.git-credentials"
+#: bootstrap 以 root/HOME=/root 跑，lane 会话以 root/HOME=/tmp 跑；
+#: 两处 .gitconfig 都是租约上 git 实际会读的全局配置，都要覆盖。
+GIT_CRED_SESSION_HOMES = ("/root", "/tmp")
 
 
 def _git_cred_stage_candidates(stage_roots=None):
@@ -36,15 +43,45 @@ def _git_cred_stage_candidates(stage_roots=None):
             yield os.path.join(root, rel)
 
 
+def ensure_git_default_credential(stage_file=None, homes=None, home=None):
+    """staged 凭据存在时，把租约 git 全局 helper 指向它（不复制、不落空文件）。
+
+    - ``/work/gitcred-stage/.git-credentials`` 不存在时静默跳过，返回 skipped=True，
+      绝不抛错、绝不创建空凭据文件，也不改变既有 helper。
+    - 覆盖 bootstrap 的 HOME（root=/root）与 lane 会话的 HOME（/tmp），
+      通过 ``git config --file`` 精确写入各自的 .gitconfig。
+    - 返回值只含 helper 与配置路径，不含任何凭据值。
+    """
+    stage_file = stage_file or GIT_CRED_DEFAULT_STAGE_FILE
+    if not os.path.isfile(stage_file):
+        return {"helper": GIT_CRED_DEFAULT_HELPER, "configs": [], "skipped": True}
+    primary = home or os.path.expanduser("~")
+    selected = []
+    for candidate in (primary,) + tuple(homes if homes is not None else GIT_CRED_SESSION_HOMES):
+        if candidate and candidate not in selected and os.path.isdir(candidate):
+            selected.append(candidate)
+    written = []
+    for candidate in selected:
+        cfg = os.path.join(candidate, ".gitconfig")
+        subprocess.run(
+            ["git", "config", "--file", cfg, "credential.helper", GIT_CRED_DEFAULT_HELPER],
+            check=True, capture_output=True, timeout=30,
+        )
+        written.append(cfg)
+    return {"helper": GIT_CRED_DEFAULT_HELPER, "configs": written, "skipped": False}
+
+
 def ensure_git_credentials(stage_roots=None, remote=None, home=None):
     """把 staging 区的 git 凭据装到 ~/.config/git/credentials（0600），并做 ls-remote 自证。
 
     - 自动 mkdir -p ~/.config/git（租约 HOME 可能是 /tmp，目录可能不存在）。
     - 凭据只从既有安全通道的 staging 路径复制，落位后 chmod 0600，
       并把 credential.helper 设为 store（写 $HOME/.gitconfig）。
+    - staged 原文件存在时，再把默认 helper 指向它（覆盖 root/lane 两个 HOME），
+      缺文件时静默跳过，不因此失败、不创建空凭据文件。
     - git ls-remote 显式远端自证；只记录 rc，stdout/stderr 一律不上抛。
     - 任一候选路径都找不到时抛 RuntimeError：bootstrap 明确失败，不静默放行。
-    - 返回 dict 仅含 src/dst/mode/bytes/ls_remote_rc，不含任何凭据值。
+    - 返回 dict 仅含 src/dst/mode/bytes/ls_remote_rc/default_helper，不含任何凭据值。
     """
     home = home or os.path.expanduser("~")
     dst_dir = os.path.join(home, ".config", "git")
@@ -68,12 +105,16 @@ def ensure_git_credentials(stage_roots=None, remote=None, home=None):
         ["git", "ls-remote", remote or GIT_CRED_REMOTE, "HEAD"],
         capture_output=True, text=True, timeout=GIT_CRED_LSREMOTE_TIMEOUT_S, env=env,
     )
+    # 默认 helper 指向 staged 原文件：只在本租约确实 staging 过时写入，
+    # 缺文件时静默跳过，不影响本函数既有 staging 语义。
+    default_helper = ensure_git_default_credential(home=home)
     return {
         "src": src,
         "dst": dst,
         "mode": oct(os.stat(dst).st_mode & 0o777),
         "bytes": os.path.getsize(dst),
         "ls_remote_rc": r.returncode,
+        "default_helper": default_helper,
     }
 '''
 

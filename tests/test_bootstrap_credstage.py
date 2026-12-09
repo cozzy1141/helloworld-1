@@ -84,7 +84,7 @@ def test_fake_staging_lands_credentials_0600_and_records_ls_remote_rc(tmp_path):
     assert result["mode"] == "0o600"
     assert result["bytes"] == len(SENTINEL) + 1
     assert result["ls_remote_rc"] == 0
-    assert set(result) == {"src", "dst", "mode", "bytes", "ls_remote_rc"}
+    assert set(result) == {"src", "dst", "mode", "bytes", "ls_remote_rc", "default_helper"}
 
     # credential.helper 写 store；ls-remote 走显式远端 + GIT_TERMINAL_PROMPT=0
     cfg_calls = [c for c in fake.calls if c["argv"][:3] == ["git", "config", "--global"]]
@@ -106,7 +106,7 @@ def test_ls_remote_rc_recorded_only_on_failure(tmp_path):
     ns = load_snippet(fake)
     result = ns["ensure_git_credentials"](stage_roots=[str(stage)], home=str(tmp_path / "h"))
     assert result["ls_remote_rc"] == 128
-    assert set(result) == {"src", "dst", "mode", "bytes", "ls_remote_rc"}
+    assert set(result) == {"src", "dst", "mode", "bytes", "ls_remote_rc", "default_helper"}
     assert SENTINEL not in json.dumps(result, ensure_ascii=False)
 
 
@@ -119,6 +119,80 @@ def test_standard_staging_paths_all_hit(tmp_path, rel):
     result = ns["ensure_git_credentials"](stage_roots=[str(stage)], home=str(tmp_path / "h"))
     assert result["src"].endswith(rel)
     assert result["ls_remote_rc"] == 0
+
+
+# —— 1b) 默认 helper 指向 staged 凭据；缺文件静默跳过 ——
+
+
+def test_default_helper_written_for_bootstrap_and_session_homes(tmp_path):
+    stage_file = make_stage(tmp_path / "gitcred-stage")
+    boot_home = tmp_path / "root"
+    session_home = tmp_path / "tmp"
+    boot_home.mkdir()
+    session_home.mkdir()
+    fake = FakeSubprocess()
+    ns = load_snippet(fake)
+    result = ns["ensure_git_default_credential"](
+        stage_file=str(stage_file), homes=[str(boot_home), str(session_home)],
+        home=str(boot_home),
+    )
+    assert result == {
+        "helper": "store --file=/work/gitcred-stage/.git-credentials",
+        "configs": [
+            str(boot_home / ".gitconfig"),
+            str(session_home / ".gitconfig"),
+        ],
+        "skipped": False,
+    }
+    cfg_calls = [c for c in fake.calls if c["argv"][:3] == ["git", "config", "--file"]]
+    assert [c["argv"][3:] for c in cfg_calls] == [
+        [str(boot_home / ".gitconfig"), "credential.helper",
+         "store --file=/work/gitcred-stage/.git-credentials"],
+        [str(session_home / ".gitconfig"), "credential.helper",
+         "store --file=/work/gitcred-stage/.git-credentials"],
+    ]
+    assert SENTINEL not in json.dumps(result, ensure_ascii=False)
+    assert not tmp_path.joinpath("root", ".gitconfig").exists()  # 假 subprocess 不落盘
+
+
+def test_default_helper_silently_skips_when_staged_file_missing(tmp_path):
+    fake = FakeSubprocess()
+    ns = load_snippet(fake)
+    missing = tmp_path / "gitcred-stage" / ".git-credentials"
+    result = ns["ensure_git_default_credential"](
+        stage_file=str(missing), homes=[str(tmp_path / "root")]
+    )
+    assert result["skipped"] is True
+    assert result["configs"] == []
+    assert fake.calls == []
+    assert not missing.exists(), "缺文件时绝不能创建空凭据文件"
+
+
+def test_ensure_git_credentials_wires_default_helper(tmp_path):
+    stage = tmp_path / "credstage"
+    make_stage(stage)
+    staged_default = tmp_path / "gitcred-stage" / ".git-credentials"
+    make_stage(staged_default.parent)
+    boot_home = tmp_path / "root"
+    session_home = tmp_path / "tmp"
+    boot_home.mkdir()
+    session_home.mkdir()
+    fake = FakeSubprocess()
+    ns = load_snippet(fake)
+    # 把片段里的默认路径/HOME 指到临时目录，测试不碰真实 /root、/tmp 配置。
+    ns["GIT_CRED_DEFAULT_STAGE_FILE"] = str(staged_default)
+    ns["GIT_CRED_SESSION_HOMES"] = (str(session_home),)
+    result = ns["ensure_git_credentials"](
+        stage_roots=[str(stage)], home=str(boot_home)
+    )
+    assert result["default_helper"]["skipped"] is False
+    assert result["default_helper"]["helper"] == (
+        "store --file=/work/gitcred-stage/.git-credentials"
+    )
+    assert result["default_helper"]["configs"] == [
+        str(boot_home / ".gitconfig"), str(session_home / ".gitconfig"),
+    ]
+    assert SENTINEL not in json.dumps(result, ensure_ascii=False)
 
 
 # —— 2) staging 缺失：明确失败，不静默放行 ——

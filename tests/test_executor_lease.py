@@ -404,6 +404,24 @@ class LeaseManagerTest(unittest.TestCase):
         )
         self.assertNotIn("sentinel-pass", json.dumps(rec, ensure_ascii=False))
 
+    def test_gitcred_sync_defaults_helper_to_staged_file(self):
+        # 2026-12-09：helper 必须是 store --file=<path> 形式，且缺文件时静默跳过。
+        # 假凭据只用于触发预同步，不触网、不读真实凭据。
+        cred_dir = self.base / "newapi" / ".secrets"
+        cred_dir.mkdir(parents=True)
+        (cred_dir / "git-credentials").write_text(
+            "https://sentinel-user:sentinel-pass@github.com\n"
+        )
+        rec = self.mgr.create("primary", async_=False)
+        self.assertEqual(rec["status"], el.LEASE_ACTIVE)
+        code = next(
+            e["code"] for e in self.rt.execs if "__GITCRED__" in e["code"]
+        )
+        self.assertIn("store --file=/work/gitcred-stage/.git-credentials", code)
+        self.assertNotIn("store --file /work/gitcred-stage/.git-credentials", code)
+        self.assertIn("os.path.isfile", code)  # 缺 staged 文件时跳过，不创建空凭据
+        self.assertNotIn("sentinel-pass", json.dumps(rec, ensure_ascii=False))
+
     def test_bootstrap_failure_error_keeps_stdout_and_stderr_tails(self):
         # 2026-12-08：失败信息必须同时含 stdout 与 stderr 尾巴——cell 的
         # fail() 把根因打到 stdout，IPython 格式化崩溃在 stderr；只存一边的
