@@ -61,3 +61,28 @@ Code checkpoint: 88d331f8b108366eed0ab5c6254091314f447069 (skeleton 2ffc0b9 ä¹‹ä
   same sampled-identity corroboration, but touches pool cache/probe semantics;
   the single-lease fallback already has the sampled health, so it is smaller
   and safer to fix the fallback.
+
+## Implementation (internal/preflight/preflight.go only, +101/-5)
+- `strictPinAllowsBackendRow(mgr, kind, rowName, pin, now)`: strict row gate.
+  Row name == pin.Backend (existing Colab semantics) OR pin.Backend names a
+  live lease in that row's kind (LiveLeasesForPoolKind: active/starting,
+  unexpired, not degraded/draining). Resident rows (kind="") and nil lease
+  state never extend: byte-identical legacy behavior.
+- `pinLeaseForSampledRow(mgr, kind, rowName, health, sampledLease, pin, now)`:
+  1. Sampled lease itself matches pin -> return it (Colab/pooled path unchanged).
+  2. Else resolve pinned lease in the live pool by pin.Backend and run the
+     existing PinMatchesLease (backend + runtime_id + generation) on it, so
+     generation mismatch yields the precise generation reason.
+  3. Corroboration: sampled/health runtime_id == pin.RuntimeID, OR sampled
+     lease is the generic row synthetic lease with NO identity at all
+     (then pinned-lease expiry gates min_remaining/drain_before are re-checked
+     with the same policy thresholds). Admit with Target.Lease = pinned lease.
+  4. Sampled lease is a different named lease (tunnel serves balsercamps-4,
+     pin is -5): reject. Strict pin never silently lands on the wrong lease.
+- Strict rejection code: pin_generation_mismatch only when the failure reason
+  is generation; otherwise pin_mismatch (previously hardcoded generation).
+- Pool path (leasedPoolTarget) untouched: when per-lease probes exist it still
+  decides as before; this fix only repairs its undecided fallback.
+- Downstream: leaseDirectURL(lease.Backend) finds no kaggle-balsercamps-5.json
+  and falls back to the row URL (current tunnel), which is the correct target
+  when the lease view + sampled health corroborate the pin.
