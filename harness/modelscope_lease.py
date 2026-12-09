@@ -36,6 +36,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -47,6 +48,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -645,12 +647,25 @@ PI_ACP_PKG_SHA256 = (
 PI_ACP_PKG_CJS = "/work/pi-acp-pkg.cjs"
 PI_ACP_PKG_MJS = "/work/pi-acp-pkg.mjs"
 
+#: 静态 curl 快路径：generation 构建期下载一次算/核 sha256 后注入 URL+sha256，
+#: 执行端用 python 15s 内下载；apt-get 降兜底。sha 来自上游 sha256sum.txt。
+STATIC_CURL_URL = (
+    "https://github.com/moparisthebest/static-curl/releases/download/v8.21.0/curl-amd64"
+)
+STATIC_CURL_SHA256 = (
+    "e45ae1805ceb3f816e9768fbbaba05d98a2dc9c5577f66395f37660941d88e19"
+)
+#: generation 仓库内随镜像落盘的工件缓存目录（新容器重建后仍在）。
+MS_VENDOR_DIRNAME = ".ms-bootstrap"
+MS_NODE_VERSION = "22.14.0"
+MS_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"
+
 DOCKERFILE_TEMPLATE = """FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 \\
     BRIDGE_APP_PORT=@@APP_PORT@@
 WORKDIR /app
 COPY app.py /app/app.py
-EXPOSE @@APP_PORT@@
+@@VENDOR_COPY@@EXPOSE @@APP_PORT@@
 CMD ["python3", "-u", "/app/app.py"]
 """
 
@@ -671,6 +686,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -682,6 +699,9 @@ APP_PORT = @@APP_PORT@@
 SESSION_MAX_S = @@SESSION_MAX_S@@
 BRIDGE_BIN = os.environ.get("BRIDGE_BIN") or "@@BRIDGE_BIN@@"
 RELAY_FALLBACK = "@@RELAY_FALLBACK@@"
+# 构建期注入的静态 curl URL+sha256（env 已显式给出时不覆盖，测试可传空串关掉）。
+os.environ.setdefault("BRIDGE_CURL_URL", "@@BRIDGE_CURL_URL@@")
+os.environ.setdefault("BRIDGE_CURL_SHA256", "@@BRIDGE_CURL_SHA256@@")
 MAX_RESTARTS = 5
 
 # 新一代镜像 /work 是空的（只有 .cache）：这些资产**每次启动自愈**。
@@ -689,6 +709,12 @@ PI_ACP_CJS = os.environ.get("PI_ACP_CJS") or "@@PI_ACP_CJS@@"
 PI_ACP_MJS = os.environ.get("PI_ACP_MJS") or "@@PI_ACP_MJS@@"
 PI_ACP_URL = os.environ.get("PI_ACP_URL") or "@@PI_ACP_URL@@"
 PI_ACP_SHA256 = (os.environ.get("PI_ACP_SHA256") or "@@PI_ACP_SHA256@@").lower()
+# generation 仓库随镜像落盘的预下载缓存：新容器重建后仍在，本地解压零网络。
+VENDOR_DIR = os.environ.get("MS_VENDOR_DIR") or "@@MS_VENDOR_DIR@@"
+try:
+    VENDOR_SPECS = json.loads(os.environ.get("MS_VENDOR_SPECS") or "@@MS_VENDOR_SPECS@@")
+except Exception:  # noqa: BLE001 — 清单损坏不能阻塞启动
+    VENDOR_SPECS = []
 # pi-acp-pkg 是 CJS bundle，直接作 .mjs 跑会 ReferenceError: require is not defined。
 # 首行 shebang + 0755：pi 适配器按**可执行文件**直接 execve 这个路径，没有
 # shebang（或没有执行位）会 exit 126 / ENOEXEC，会话起不来。
@@ -713,6 +739,11 @@ STATE = {
     "boot_at": int(time.time()),
     "curl": "",
     "pi_acp": "",
+    "vendor": "",
+    "vendor_s": 0.0,
+    "curl_s": 0.0,
+    "pi_acp_s": 0.0,
+    "bootstrap_s": 0.0,
 }
 _LOCK = threading.Lock()
 _CFG = {}
@@ -771,6 +802,8 @@ def _download(url, dest, want_sha, mode=None, timeout=60):
     if not url or not want_sha:
         raise RuntimeError("缺 url/sha256")
     mode = _dest_mode(dest, mode)
+    # 新容器 /work 根本不存在：写 .tmp 之前必须建父目录（cjs/mjs 两条路径都覆盖）。
+    os.makedirs(os.path.dirname(os.path.abspath(dest)) or ".", exist_ok=True)
     tmp = dest + ".tmp"
     with urllib.request.urlopen(url, timeout=timeout) as resp, open(tmp, "wb") as fh:
         for chunk in iter(lambda: resp.read(1 << 20), b""):
@@ -783,34 +816,108 @@ def _download(url, dest, want_sha, mode=None, timeout=60):
     return dest
 
 
+def ensure_vendored_artifacts():
+    """从 generation 仓库随镜像落盘的缓存本地装 node/pi/curl，全程不触网。
+
+    魔搭每次唤醒是新容器，/work 为空；generation 仓库目录仍在镜像里。控制器
+    在构建 generation 时把静态 curl + node + pi 压缩包预下载进该目录并注入清单，
+    这里只做 sha256 校验 + 本地拷贝/解压（30s 预算，逐件打点）。
+    """
+    started = time.monotonic()
+    results = []
+    specs = VENDOR_SPECS if isinstance(VENDOR_SPECS, list) else []
+    for spec in specs:
+        if not isinstance(spec, dict):
+            continue
+        name = str(spec.get("name") or "file")
+        if time.monotonic() - started > 30:
+            results.append(name + ":timeout")
+            continue
+        src = str(spec.get("path") or os.path.join(VENDOR_DIR, name))
+        sha = str(spec.get("sha256") or "").lower()
+        try:
+            if not os.path.isfile(src):
+                results.append(name + ":missing")
+                continue
+            if _sha256(src) != sha:
+                results.append(name + ":sha_mismatch")
+                continue
+            kind = str(spec.get("kind") or "file")
+            marker = str(spec.get("marker") or "")
+            dest = str(spec.get("dest") or "")
+            if kind == "file" and dest:
+                if marker and os.path.isfile(dest) and _sha256(dest) == sha:
+                    results.append(name + ":cached")
+                    continue
+                os.makedirs(os.path.dirname(os.path.abspath(dest)) or ".", exist_ok=True)
+                tmp = dest + ".vendor.tmp"
+                shutil.copyfile(src, tmp)
+                os.chmod(tmp, int(spec.get("mode") or 0o755))
+                os.replace(tmp, dest)
+                results.append(name + ":installed")
+            elif kind in ("tar.xz", "tar.gz") and dest:
+                if marker and os.path.exists(os.path.join(dest, marker)):
+                    results.append(name + ":cached")
+                    continue
+                tmpdir = tempfile.mkdtemp(prefix="ms-vendor-")
+                try:
+                    mode = "r:xz" if kind == "tar.xz" else "r:gz"
+                    with tarfile.open(src, mode) as tf:
+                        members = []
+                        for item in tf.getmembers():
+                            clean = item.name.lstrip("/")
+                            if clean.startswith("..") or "/../" in clean:
+                                continue
+                            item.name = clean
+                            members.append(item)
+                        tf.extractall(tmpdir, members=members)
+                    parts = [p for p in os.listdir(tmpdir) if not p.startswith(".")]
+                    root = os.path.join(tmpdir, parts[0]) if len(parts) == 1 else tmpdir
+                    parent = os.path.dirname(os.path.abspath(dest)) or "."
+                    os.makedirs(parent, exist_ok=True)
+                    staged = os.path.join(parent, "." + os.path.basename(dest) + ".vendor")
+                    if os.path.isdir(staged):
+                        shutil.rmtree(staged)
+                    elif os.path.lexists(staged):
+                        os.unlink(staged)
+                    shutil.move(root, staged)
+                    if os.path.lexists(dest):
+                        backup = dest + ".old"
+                        if os.path.isdir(backup):
+                            shutil.rmtree(backup)
+                        elif os.path.lexists(backup):
+                            os.unlink(backup)
+                        os.replace(dest, backup)
+                    os.replace(staged, dest)
+                finally:
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+                for link in spec.get("links") or []:
+                    lname = str(link.get("name") or "")
+                    target = str(link.get("target") or "")
+                    if not lname or not target:
+                        continue
+                    ldest = os.path.join(
+                        os.environ.get("MS_BIN_DIR") or "/usr/local/bin", lname
+                    )
+                    os.makedirs(os.path.dirname(ldest) or ".", exist_ok=True)
+                    if os.path.lexists(ldest):
+                        os.unlink(ldest)
+                    os.symlink(target, ldest)
+                results.append(name + ":installed")
+            else:
+                results.append(name + ":unsupported")
+        except Exception as exc:  # noqa: BLE001 — 单个工件失败不阻塞
+            results.append(name + ":failed:" + type(exc).__name__)
+    return ",".join(results) or "none"
+
+
 def ensure_curl():
     """确保 curl 可用 —— bridge 的 ``artifacts ensure`` 把它当必需工具（缺失 exit=4）。
 
-    选定策略：**apt-get 安装为主**（镜像为 Debian 系 python:3.12-slim，容器内是
-    root，且 curl 是发行版包）。仅当显式提供 BRIDGE_CURL_URL +
-    BRIDGE_CURL_SHA256 时，才用 python 直接下载静态 curl 二进制兜底（新一代镜像
-    可能没有 apt 或源不可达）。两条都失败返回空串：只记账、不阻塞 bridge 启动。
+    快路径：**python 直接下载静态 curl 二进制**（URL+sha256 由 generation 构建期
+    注入），15s 超时；apt-get 降为兜底，唤醒窗口只有 13-195s，不能再占主路径。
+    两条都失败返回空串：只记账、不阻塞 bridge 启动。
     """
-    found = shutil.which("curl")
-    if found:
-        return found
-    try:
-        subprocess.run(
-            ["apt-get", "update", "-qq"],
-            check=False,
-            timeout=180,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        subprocess.run(
-            ["apt-get", "install", "-y", "--no-install-recommends", "curl"],
-            check=False,
-            timeout=180,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:  # noqa: BLE001 — 无 apt / 超时 → 走兜底
-        pass
     found = shutil.which("curl")
     if found:
         return found
@@ -819,11 +926,30 @@ def ensure_curl():
     dest = os.environ.get("BRIDGE_CURL_BIN") or "/usr/local/bin/curl"
     if url and want:
         try:
-            _download(url, dest, want, mode=0o755)
-        except Exception:  # noqa: BLE001
-            return ""
-        found = shutil.which("curl") or dest
-    return found or ""
+            _download(url, dest, want, mode=0o755, timeout=15)
+            found = shutil.which("curl") or dest
+            if found:
+                return found
+        except Exception:  # noqa: BLE001 — 静态下载失败 → apt 兜底
+            pass
+    try:
+        subprocess.run(
+            ["apt-get", "update", "-qq"],
+            check=False,
+            timeout=60,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["apt-get", "install", "-y", "--no-install-recommends", "curl"],
+            check=False,
+            timeout=60,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:  # noqa: BLE001 — 无 apt / 超时 → 记账但不阻塞
+        pass
+    return shutil.which("curl") or ""
 
 
 def install_pi_acp_pkg():
@@ -834,6 +960,9 @@ def install_pi_acp_pkg():
     ``/work/pi-acp-pkg.cjs``（原样，sha256 把关）+ ``/work/pi-acp-pkg.mjs``
     （createRequire 包装器，指向 .cjs）。缺文件或 sha 不符就重下，包装器每次对齐。
     """
+    # /work 在新容器里不存在：cjs 下载与 mjs 包装器写入前都建父目录。
+    os.makedirs(os.path.dirname(os.path.abspath(PI_ACP_CJS)) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(PI_ACP_MJS)) or ".", exist_ok=True)
     ok = os.path.isfile(PI_ACP_CJS) and _sha256(PI_ACP_CJS) == PI_ACP_SHA256
     if not ok:
         _download(PI_ACP_URL, PI_ACP_CJS, PI_ACP_SHA256, mode=0o644)
@@ -853,14 +982,24 @@ def install_pi_acp_pkg():
 
 
 def bootstrap_tooling():
-    """启动自检：curl（artifacts ensure 必需）+ pi-acp-pkg 双文件安装。
+    """启动自检：持久缓存 → curl → pi-acp-pkg，逐段秒数写 /status。
 
     失败只记账到 /status，不打断 bridge 启动（保命优先）。
     """
+    t0 = time.monotonic()
+    try:
+        vendor = ensure_vendored_artifacts()
+    except Exception as exc:  # noqa: BLE001
+        vendor = "failed:%s" % type(exc).__name__
+    _mark(vendor=vendor, vendor_s=round(time.monotonic() - t0, 3))
+
+    t1 = time.monotonic()
     curl = ensure_curl()
-    _mark(curl=curl or "missing")
+    _mark(curl=curl or "missing", curl_s=round(time.monotonic() - t1, 3))
     if not curl:
         sys.stderr.write("[ms-app] bootstrap: curl 不可用（artifacts ensure 会 exit=4）\\n")
+
+    t2 = time.monotonic()
     try:
         install_pi_acp_pkg()
     except Exception as exc:  # noqa: BLE001 — 资产失败不阻塞 bridge
@@ -868,6 +1007,8 @@ def bootstrap_tooling():
         sys.stderr.write("[ms-app] bootstrap: pi-acp-pkg 安装失败 %s\\n" % type(exc).__name__)
     else:
         _mark(pi_acp="ok")
+    _mark(pi_acp_s=round(time.monotonic() - t2, 3),
+          bootstrap_s=round(time.monotonic() - t0, 3))
     return curl
 
 
@@ -997,6 +1138,163 @@ if __name__ == "__main__":
 '''
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def vendor_cache_dir() -> Path:
+    """控制器侧一次性缓存目录（generation 构建期下载一次，之后复用）。"""
+    return Path(
+        os.environ.get("MS_BOOTSTRAP_CACHE_DIR")
+        or str(Path.home() / ".cache" / "colab-lab" / "ms-bootstrap")
+    )
+
+
+def _fetch_cached(url: str, want_sha: str = "", timeout: int = 8):
+    """下载到控制器缓存并返回 ``(path, sha256)``；给了 want_sha 就核对。
+
+    不伪造 sha：下载成功才算数，失败返回 None（generation 退化为无预装缓存）。
+    """
+    if not url:
+        return None
+    want = str(want_sha or "").lower()
+    try:
+        cache = vendor_cache_dir()
+        cache.mkdir(parents=True, exist_ok=True)
+        name = os.path.basename(urllib.parse.urlparse(url).path) or "artifact"
+        key = want[:16] if want else hashlib.sha256(url.encode()).hexdigest()[:16]
+        dest = cache / (key + "-" + name[:80])
+        if dest.is_file():
+            got = _sha256_file(dest)
+            if not want or got == want:
+                return dest, got
+        tmp = dest.with_name(dest.name + ".tmp")
+        req = urllib.request.Request(url, headers={"User-Agent": "colab-lab-ms-bootstrap/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as fh:
+            for chunk in iter(lambda: resp.read(1 << 20), b""):
+                fh.write(chunk)
+        got = _sha256_file(tmp)
+        if want and got != want:
+            raise RuntimeError("sha256 mismatch")
+        os.replace(tmp, dest)
+        return dest, got
+    except Exception:  # noqa: BLE001 — 离线/超时不阻塞 generation 构建
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+
+def resolve_static_curl(timeout: int = 8) -> tuple[str, str]:
+    """generation 构建期下载一次静态 curl 并核 sha，注入 URL+sha256。"""
+    url = os.environ.get("MS_BOOTSTRAP_CURL_URL") or STATIC_CURL_URL
+    sha = (os.environ.get("MS_BOOTSTRAP_CURL_SHA256") or STATIC_CURL_SHA256).lower()
+    _fetch_cached(url, sha, timeout)
+    return url, sha
+
+
+def _node_vendor_spec(timeout: int = 8):
+    """从 nodejs.org 的 SHASUMS256.txt 取 sha 并预下载 node 压缩包。"""
+    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(
+        os.environ.get("MS_BOOTSTRAP_ARCH") or os.uname().machine, ""
+    )
+    if not arch:
+        return None
+    base = "https://nodejs.org/dist/v%s" % MS_NODE_VERSION
+    name = "node-v%s-linux-%s.tar.xz" % (MS_NODE_VERSION, arch)
+    try:
+        with urllib.request.urlopen(base + "/SHASUMS256.txt", timeout=timeout) as resp:
+            sha = ""
+            for line in resp.read(65536).decode("utf-8", "replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].lstrip("*") == name:
+                    sha = parts[0].lower()
+                    break
+        if not sha:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    return _fetch_cached(base + "/" + name, sha, timeout), name, arch
+
+
+def _pi_vendor_spec(timeout: int = 8):
+    """从 npm registry 取 pi 包 tarball，现场算 sha256 后预下载。"""
+    name, version = MS_PI_PACKAGE.rsplit("@", 1)
+    try:
+        meta_url = "https://registry.npmjs.org/%s/%s" % (name.replace("/", "%2f"), version)
+        with urllib.request.urlopen(meta_url, timeout=timeout) as resp:
+            meta = json.load(resp)
+        url = str((meta.get("dist") or {}).get("tarball") or "")
+        return _fetch_cached(url, "", timeout)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def build_vendor_specs(workdir: Path, timeout: int = 8) -> tuple[list[dict], str, str]:
+    """generation 构建期预下载 curl/node/pi 进仓库，返回注入清单与 curl 参数。
+
+    ``MS_BOOTSTRAP_VENDOR=0`` 可离线关闭（测试/无网环境）；关闭时不伪造 sha、
+    不写缓存目录，执行端退回网络快路径+apt 兜底。
+    """
+    if os.environ.get("MS_BOOTSTRAP_VENDOR", "1") == "0":
+        return [], "", ""
+    curl_url, curl_sha = resolve_static_curl(timeout)
+    specs: list[dict] = []
+    vendor = Path(workdir) / MS_VENDOR_DIRNAME
+
+    def stage(filename: str, obtained) -> Path | None:
+        if not obtained:
+            return None
+        src = obtained[0]
+        try:
+            vendor.mkdir(parents=True, exist_ok=True)
+            dest = vendor / filename
+            if src.resolve() != dest.resolve():
+                shutil.copyfile(src, dest)
+            return dest
+        except OSError:
+            return None
+
+    curl = stage("curl-static", _fetch_cached(curl_url, curl_sha, timeout))
+    if curl:
+        specs.append({
+            "name": "curl", "kind": "file", "path": str(curl),
+            "sha256": curl_sha, "dest": "/usr/local/bin/curl", "mode": 0o755,
+        })
+    node = _node_vendor_spec(timeout)
+    if node and node[0]:
+        obtained, filename, arch = node
+        dest = stage(filename, obtained)
+        if dest:
+            root = "node-v%s-linux-%s" % (MS_NODE_VERSION, arch)
+            links = [
+                {"name": bin_name, "target": "/usr/local/lib/%s/bin/%s" % (root, bin_name)}
+                for bin_name in ("node", "npm", "npx")
+            ]
+            specs.append({
+                "name": "node", "kind": "tar.xz", "path": str(dest),
+                "sha256": obtained[1], "dest": "/usr/local/lib/" + root,
+                "marker": "bin/node", "links": links,
+            })
+    pi = _pi_vendor_spec(timeout)
+    if pi:
+        filename = "pi-coding-agent-%s.tgz" % MS_PI_PACKAGE.rsplit("@", 1)[1]
+        dest = stage(filename, pi)
+        if dest:
+            root = "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent"
+            specs.append({
+                "name": "pi", "kind": "tar.gz", "path": str(dest),
+                "sha256": pi[1], "dest": root, "marker": "package.json",
+                "links": [{"name": "pi", "target": root + "/dist/bundle/cli.js"}],
+            })
+    return specs, curl_url, curl_sha
+
+
 @dataclass(frozen=True)
 class SpaceRef:
     owner: str
@@ -1033,9 +1331,17 @@ class SpaceBuilder:
         parent = self.root or Path(tempfile.mkdtemp(prefix="modelscope-lease-"))
         workdir = parent / space.repo
         workdir.mkdir(parents=True, exist_ok=True)
-        (workdir / "Dockerfile").write_text(
-            DOCKERFILE_TEMPLATE.replace("@@APP_PORT@@", str(cfg.app_port or site.app_port))
+        # 构建期预下载进 generation 仓库：新容器重建后这些文件随镜像仍在。
+        vendor_specs, curl_url, curl_sha = build_vendor_specs(workdir)
+        dockerfile = DOCKERFILE_TEMPLATE.replace(
+            "@@APP_PORT@@", str(cfg.app_port or site.app_port)
         )
+        dockerfile = dockerfile.replace(
+            "@@VENDOR_COPY@@",
+            ("COPY %s /app/%s\n" % (MS_VENDOR_DIRNAME, MS_VENDOR_DIRNAME))
+            if vendor_specs else "",
+        )
+        (workdir / "Dockerfile").write_text(dockerfile)
         app = APP_PY_TEMPLATE
         for key, value in (
             ("@@BACKEND@@", backend_name(account, 0)),
@@ -1047,6 +1353,10 @@ class SpaceBuilder:
             ("@@PI_ACP_MJS@@", PI_ACP_PKG_MJS),
             ("@@PI_ACP_URL@@", PI_ACP_PKG_URL),
             ("@@PI_ACP_SHA256@@", PI_ACP_PKG_SHA256),
+            ("@@BRIDGE_CURL_URL@@", curl_url),
+            ("@@BRIDGE_CURL_SHA256@@", curl_sha),
+            ("@@MS_VENDOR_DIR@@", "/app/" + MS_VENDOR_DIRNAME),
+            ("@@MS_VENDOR_SPECS@@", json.dumps(vendor_specs, sort_keys=True)),
         ):
             app = app.replace(key, value)
         (workdir / "app.py").write_text(app)
