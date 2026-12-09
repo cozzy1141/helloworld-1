@@ -19,3 +19,14 @@ abf0d3897c49940912093015d55b7dbe5cc8f1be refs/heads/verify/kaggle-register-name-
 - ls-remote rc=0; main 实读 beba86471a811c7d4e9c63a2e9ef31defa68fb17 与预期一致, 无漂移
 - test 对齐分支 @b6437cdeee28b7502c12ae23e12b07a42f2479a9: `git merge-base --is-ancestor <test> origin/main` rc=0, 已在 premise main 内
 - 本次对该分支 `git merge` 输出 `Already up to date.` rc=0, 无重复合入; 远端只用固定 URL, 未从租约文件推断
+
+## 2. Merge (本地先行, 双边通过后才推 main)
+- clone 至 `/work/kagreg-merge-20261210/repo`; `checkout -b merge/kaggle-register-name-20261210 origin/main`
+- `git merge-base origin/main candidate` = beba86471a811c7d4e9c63a2e9ef31defa68fb17 (premise main, candidate 为其直继 8 commits)
+- `git merge-tree origin/main candidate` rc=0, 输出 tree `9b1413b051beb0d1bdef2b141cf00d839bc42627`
+- `git merge --no-ff -s ort origin/fix/kaggle-register-name-20261210` rc=0; merge commit `21ae586f412b68a61cb21b47ccf72d9997012832`
+- merge parents: beba86471a811c7d4e9c63a2e9ef31defa68fb17 + 5579fed61de7f912e63620dd7c70009fbda0aadb; tree `9b1413b051beb0d1bdef2b141cf00d839bc42627` (= candidate tree)
+- 合入 diff vs premise: 10 files, 500 insertions(+), 11 deletions(-):
+  `harness/kaggle_lease.py`, `harness/relay-backends/kaggle-balsercamps{,-2,-3,-4,-5}.json` (5),
+  `kaggle/bootstrap.py`, `reports/kaggle-register-name-fix-20261210.md`, `tests/test_kaggle_bootstrap_register_wiring.py`, `tests/test_kaggle_lease.py`
+- 约束: 未本地打包 Docker (无 docker build/package 执行); 本地 merge 未推前远端 main 不变
