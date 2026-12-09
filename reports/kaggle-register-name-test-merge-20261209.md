@@ -100,3 +100,32 @@ FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
 FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
 FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
 ```
+
+## 11. merged FAILED 集逐字 (25, 排序后, junitxml failures=25 一致)
+```
+FAILED tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules
+FAILED tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh
+FAILED tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+FAILED tests/test_env_report.py::CollectHostTest::test_keys_present
+FAILED tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+FAILED tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2
+FAILED tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2
+FAILED tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2
+FAILED tests/test_login_start.py::PkceTest::test_charset_and_length
+FAILED tests/test_login_start.py::PkceTest::test_pair_consistent
+FAILED tests/test_login_start.py::PkceTest::test_random_each_time
+FAILED tests/test_login_start.py::PkceTest::test_redirect_uri
+FAILED tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases
+FAILED tests/test_remote_runner.py::RunCodeTest::test_success_releases
+FAILED tests/test_run_remote.py::MainTest::test_main_artifact_written
+FAILED tests/test_run_remote.py::MainTest::test_main_remote_failure_rc
+FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
+FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2
+FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally
+```
