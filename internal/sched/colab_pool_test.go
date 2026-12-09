@@ -386,24 +386,25 @@ func TestLiveLeasesForPool(t *testing.T) {
 
 func TestPoolScore(t *testing.T) {
 	c := poolTestCandidate("colab-a", "lease-a", 2, 10, 0.2, 11000)
-	// free=8，load/cpu=0.1 → 8/1.1 ≈ 7.27。
-	if got := poolScore(c, 0); got < 7.2 || got > 7.3 {
-		t.Fatalf("score=%.2f，应≈7.27", got)
+	// free=8，load/cpu=0.1 → 8/1.1 ≈ 7.27；已有 2 个会话 ×1.05（P0-5）
+	// → ≈ 7.64。
+	if got := poolScore(c, 0); got < 7.6 || got > 7.7 {
+		t.Fatalf("score=%.2f，应≈7.64（含在用加权）", got)
 	}
-	// 在途扣 2：free=6 → 6/1.1 ≈ 5.45。
-	if got := poolScore(c, 2); got < 5.4 || got > 5.5 {
-		t.Fatalf("在途扣 2 后 score=%.2f，应≈5.45", got)
+	// 在途扣 2：free=6 → 6/1.1×1.05 ≈ 5.73。
+	if got := poolScore(c, 2); got < 5.7 || got > 5.8 {
+		t.Fatalf("在途扣 2 后 score=%.2f，应≈5.73", got)
 	}
-	// 无容量信号时退回只按负载。
+	// 无容量信号时退回只按负载（在用加权仍生效）。
 	c.MaxSessions = 0
 	c.FreeSessions = 0
-	if got := poolScore(c, 0); got < 0.90 || got > 0.91 {
+	if got := poolScore(c, 0); got < 0.95 || got > 0.96 {
 		t.Fatalf("无容量信号时 score=%.2f，应≈0.91", got)
 	}
-	// FreeSessions 兜底。
+	// FreeSessions 兜底：5/1.1×1.05 ≈ 4.77。
 	c.FreeSessions = 5
-	if got := poolScore(c, 0); got < 4.5 || got > 4.6 {
-		t.Fatalf("FreeSessions=5 时 score=%.2f，应≈4.55", got)
+	if got := poolScore(c, 0); got < 4.7 || got > 4.8 {
+		t.Fatalf("FreeSessions=5 时 score=%.2f，应≈4.77", got)
 	}
 }
 
@@ -728,4 +729,47 @@ func TestInflightRenewKeepsCountAndExtends(t *testing.T) {
 	if got := m.Colab.InflightCounts(now.Add(56 * time.Second)); len(got) != 0 {
 		t.Fatalf("交还 + 续期失败后不应有预留: %+v", got)
 	}
+}
+
+func TestPoolScorePrefersStableAndBusyLeases(t *testing.T) {
+	now := int64(1_800_000_000)
+	base := colabCandidate("colab", 2*time.Hour)
+	base.LeaseStarted = 0
+	base.Sessions = 0
+
+	fresh := base
+	fresh.LeaseStarted = now - 60 // 刚 READY 的空闲新租约
+
+	old := base
+	old.LeaseStarted = now - 1200 // 已稳定 20 分钟
+
+	busy := old
+	// 多一个会话、同时多一个槽位：free 不变，只比较“在用加权”。
+	busy.Sessions = 1
+	busy.MaxSessions++
+
+	unknown := base // 旧租约文件没有 started
+
+	if got, want := poolScoreAt(fresh, 0, now), poolScoreAt(base, 0, now)*0.8; !almostEqual(got, want) {
+		t.Fatalf("fresh idle lease should be down-weighted: got %v want %v", got, want)
+	}
+	if poolScoreAt(old, 0, now) <= poolScoreAt(fresh, 0, now) {
+		t.Fatalf("stable lease must outrank fresh idle lease: old=%v fresh=%v",
+			poolScoreAt(old, 0, now), poolScoreAt(fresh, 0, now))
+	}
+	if poolScoreAt(busy, 0, now) <= poolScoreAt(old, 0, now) {
+		t.Fatalf("busy lease must outrank idle lease: busy=%v idle=%v",
+			poolScoreAt(busy, 0, now), poolScoreAt(old, 0, now))
+	}
+	if got, want := poolScoreAt(unknown, 0, now), poolScoreAt(base, 0, now); !almostEqual(got, want) {
+		t.Fatalf("unknown age must not be adjusted: got %v want %v", got, want)
+	}
+}
+
+func almostEqual(a, b float64) bool {
+	d := a - b
+	if d < 0 {
+		d = -d
+	}
+	return d < 1e-9
 }

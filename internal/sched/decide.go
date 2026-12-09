@@ -210,7 +210,12 @@ type Candidate struct {
 	RuntimeID      string
 	LeaseStatus    string
 	LeaseExpiresAt int64
-	Accelerator    string
+	// LeaseStarted 是租约 bootstrap 完成（READY）的 unix 秒；0=未知（旧文件/
+	// 健康自报）。poolScore 用它区分“已稳定运行 ≥900s 的租约”和“刚建好
+	// 还没接过会话的租约”：后者很可能 300s 就被 Google 回收，派发过去只会
+	// 白跑一次 bootstrap（P0-5 打分反转）。
+	LeaseStarted int64
+	Accelerator  string
 	// PinAffinity 是 PIN-1 prefer 模式给该候选附加的亲和奖励（分钟等价的
 	// 成本项，越大越倾向选中）。0 表示无亲和；由调用方在装配候选时按 pin
 	// 目标租约填入。pin 本身是候选过滤，不混进这个字段。

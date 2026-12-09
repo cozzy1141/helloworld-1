@@ -102,9 +102,10 @@ func TestCostScoreBreakdown(t *testing.T) {
 	if math.Abs(b.Score-wantNet) > 1e-6 {
 		t.Errorf("score=%v, want %v", b.Score, wantNet)
 	}
-	// 旧分对照：free/(1+load) = 6/(1+0.2) = 5.0。
-	if math.Abs(b.OldScore-5.0) > 1e-9 {
-		t.Errorf("old_score=%v, want 5.0", b.OldScore)
+	// 旧分对照：free/(1+load) = 6/(1+0.2) = 5.0；P0-5 对在用租约
+	// （Sessions=3）×1.05，现行 poolScore = 5.25。
+	if math.Abs(b.OldScore-5.25) > 1e-9 {
+		t.Errorf("old_score=%v, want 5.25", b.OldScore)
 	}
 }
 

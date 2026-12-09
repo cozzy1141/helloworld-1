@@ -183,7 +183,7 @@ type CostBreakdown struct {
 	// ProviderWeightReserved 是 provider 权重常数表值（对照用，不生效）。
 	ProviderWeightReserved float64
 
-	// OldScore 是现行 free_sessions/(1+load_per_cpu) 打分（对照）。
+	// OldScore 是现行 poolScore（free/(1+load_per_cpu) × P0-5 租约偏好，对照）。
 	OldScore float64
 	// Score 是广义成本打分（越高越优）。
 	Score float64
