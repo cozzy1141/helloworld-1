@@ -1529,5 +1529,267 @@ class CliAndSnapshotTest(ControllerTestBase):
         self.assertIsNone(ctrl.start_lease("ghost", now=self.clock[0]))
 
 
+# —— 挂载探针：平台 running 但 relay 无执行端挂载（2026-12-10 盲区事故） ——
+
+
+class MountProbeTest(ControllerTestBase):
+    """fake 挂载状态注入：时钟全走 self.clock 推进，无 sleep、无重试、无放宽。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import survival_log
+
+        self.survival_log = survival_log
+        self.survival_path = self.base / "survival-mount.jsonl"
+        os.environ["SURVIVAL_LOG_PATH"] = str(self.survival_path)
+        self.addCleanup(os.environ.pop, "SURVIVAL_LOG_PATH", None)
+        survival_log._LOGS.pop(str(self.survival_path), None)
+        self.addCleanup(survival_log._LOGS.pop, str(self.survival_path), None)
+        self.mount_state: list[bool | None] = [True]
+        self._rebuild_ctrl()
+
+    def _rebuild_ctrl(self, probe=None) -> None:
+        if probe is None:
+            probe = lambda rec: self.mount_state[0]  # noqa: E731
+        self.ctrl = ml.ModelscopeLeaseController(
+            self.cfg,
+            self.table,
+            api_factory=lambda account, site: self.api,
+            store=self.store,
+            budget=self.budget,
+            claimer=self.claimer,
+            channel=self.channel,
+            builder=self.builder,
+            pusher=self.pusher,
+            token_loader=lambda path: TOKEN_SENTINEL,
+            mount_probe=probe,
+            now=lambda: self.clock[0],
+        )
+
+    def _rows(self, lease_id=None):
+        if not self.survival_path.exists():
+            return []
+        rows = [json.loads(x) for x in self.survival_path.read_text().splitlines() if x]
+        return [r for r in rows if lease_id is None or r.get("lease_id") == lease_id]
+
+    def _activate(self):
+        rec = self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()
+        stored = self.store.get(rec["id"])
+        self.assertEqual(stored["status"], ml.LEASE_ACTIVE)
+        return stored
+
+    def test_mounted_never_recovers(self):
+        rec = self._activate()
+        self.mount_state[0] = True
+        self.advance(self.cfg.mount_grace_s + self.cfg.mount_unmounted_timeout_s + 600)
+        self.ctrl.reconcile()
+        self.ctrl.reconcile()
+        stored = self.store.get(rec["id"])
+        self.assertEqual(stored["status"], ml.LEASE_ACTIVE)
+        self.assertEqual(stored["mount_last_state"], "mounted")
+        self.assertEqual(stored["mount_unmounted_since"], 0)
+        self.assertEqual(self.api.count("stop"), 0)
+        self.assertEqual([r for r in self._rows() if r["event"] == "mount_recovered"], [])
+
+    def test_unmounted_past_threshold_recovers_once_and_successor_starts(self):
+        rec = self._activate()
+        t0 = int(self.clock[0])
+        self.mount_state[0] = False
+        self.advance(self.cfg.mount_grace_s)
+        self.ctrl.reconcile()  # 宽限刚过：episode 起点，不回收
+        stored = self.store.get(rec["id"])
+        self.assertEqual(stored["mount_unmounted_since"], t0 + self.cfg.mount_grace_s)
+        self.assertEqual(stored["status"], ml.LEASE_ACTIVE)
+        self.advance(self.cfg.mount_unmounted_timeout_s - 1)
+        self.ctrl.reconcile()  # 差 1 秒：仍不回收
+        self.assertEqual(self.store.get(rec["id"])["status"], ml.LEASE_ACTIVE)
+        self.assertEqual(self.api.count("stop"), 0)
+        self.advance(1)
+        self.ctrl.reconcile()  # 达阈值：回收一次并接班冷启
+        first = self.store.get(rec["id"])
+        self.assertEqual(first["status"], ml.LEASE_STOPPED)
+        self.assertEqual(first["lost_reason"], ml.MOUNT_UNMOUNTED_CAUSE)
+        self.assertEqual(first["mount_recoveries"], 1)
+        # _retire 时 successor_needed=True；同 tick _start_successors 已起 g2 后
+        # 按既有语义清零并回填 successor_id（modelscope_lease.py L2342-2344）。
+        self.assertFalse(first["successor_needed"])
+        self.assertEqual(first.get("successor_id"), "stickland/bridge-ms-stickland#g2")
+        self.assertEqual(self.api.count("stop"), 1)
+        gens = {r["generation"]: r for r in self.store.all()}
+        self.assertEqual(set(gens), {1, 2})
+        self.assertEqual(gens[2]["predecessor"], rec["id"])
+        self.assertEqual(gens[2]["mount_recoveries"], 1)  # 接班链继承计数
+        # 生存日志：mount_recovered 事件 + 独立 death_cause，且 fold 非自然 lost。
+        rows = self._rows(rec["id"])
+        rec_events = [r for r in rows if r["event"] == "mount_recovered"]
+        self.assertEqual(len(rec_events), 1)
+        self.assertEqual(rec_events[0]["data"]["action"], "retire_successor")
+        self.assertEqual(rec_events[0]["data"]["cause"], "mount_unmounted")
+        deaths = [r for r in rows if r["event"] == "death"]
+        self.assertEqual(len(deaths), 1)
+        self.assertEqual(deaths[0]["data"]["cause"], "mount_unmounted")
+        self.assertFalse(deaths[0]["data"]["lost"])
+        folded = self.survival_log.SurvivalEventLog(self.survival_path).fold(
+            rec["id"], now=self.clock[0]
+        )
+        self.assertEqual(folded["death_cause"], "mount_unmounted")
+        self.assertEqual(folded["regime"], "planned")  # 不污染自然死亡样本口径
+
+    def test_cold_start_grace_window_does_not_kill(self):
+        self.mount_state[0] = False  # 冷启未 REGISTER 完时探针即报未挂载
+        rec = self.start_first()
+        self.api.status_value = "running"
+        self.ctrl.reconcile()  # t0 晋升 active，宽限内
+        for step in (60, 60, 59):  # 共 179s：含实测 ~60s REGISTER 恢复点
+            self.advance(step)
+            self.ctrl.reconcile()
+            stored = self.store.get(rec["id"])
+            self.assertEqual(stored["status"], ml.LEASE_ACTIVE)
+            self.assertEqual(stored["mount_unmounted_since"], 0)  # 宽限内不起计时
+        self.assertEqual(self.api.count("stop"), 0)
+        self.advance(1)  # 恰满宽限 180s：episode 起点，仍不回收
+        self.ctrl.reconcile()
+        stored = self.store.get(rec["id"])
+        self.assertEqual(stored["status"], ml.LEASE_ACTIVE)
+        self.assertEqual(stored["mount_unmounted_since"], int(self.clock[0]))
+        self.mount_state[0] = True  # REGISTER 到达：episode 清零
+        self.advance(10)
+        self.ctrl.reconcile()
+        stored = self.store.get(rec["id"])
+        self.assertEqual(stored["mount_unmounted_since"], 0)
+        self.assertEqual(self.api.count("stop"), 0)
+
+    def test_unknown_never_triggers_and_breaks_continuity(self):
+        rec = self._activate()
+        self.mount_state[0] = None
+        self.advance(self.cfg.mount_grace_s + self.cfg.mount_unmounted_timeout_s + 600)
+        self.ctrl.reconcile()
+        stored = self.store.get(rec["id"])
+        self.assertEqual(stored["status"], ml.LEASE_ACTIVE)
+        self.assertEqual(stored["mount_last_state"], "unknown")
+        self.assertEqual(stored["mount_unmounted_since"], 0)
+        # False episode 中插入未知间隙：连续性被打断，须重新攒满阈值。
+        self.mount_state[0] = False
+        self.ctrl.reconcile()  # episode 起点
+        self.advance(self.cfg.mount_unmounted_timeout_s - 1)
+        self.mount_state[0] = None
+        self.ctrl.reconcile()  # 未知到达：清零在途计时
+        self.assertEqual(self.store.get(rec["id"])["mount_unmounted_since"], 0)
+        self.mount_state[0] = False
+        self.ctrl.reconcile()  # 重新起点
+        self.advance(self.cfg.mount_unmounted_timeout_s - 1)
+        self.ctrl.reconcile()  # 差 1 秒：不回收
+        self.assertEqual(self.store.get(rec["id"])["status"], ml.LEASE_ACTIVE)
+        self.assertEqual(self.api.count("stop"), 0)
+
+    def test_recovery_bounded_per_lineage_then_gives_up(self):
+        self.cfg.max_mount_recoveries = 2
+        g1 = self._activate()
+        self.mount_state[0] = False
+
+        def drive_current_to_recover():
+            self.advance(self.cfg.mount_grace_s)
+            self.ctrl.reconcile()  # episode 起点
+            self.advance(self.cfg.mount_unmounted_timeout_s)
+            self.ctrl.reconcile()  # 超阈回收
+
+        drive_current_to_recover()
+        self.assertEqual(self.api.count("stop"), 1)
+        g2 = self.store.get("stickland/bridge-ms-stickland#g2")
+        self.assertEqual(g2["mount_recoveries"], 1)
+        self.api.status_value = "running"
+        self.ctrl.reconcile()  # g2 晋升 active
+        drive_current_to_recover()
+        self.assertEqual(self.api.count("stop"), 2)
+        g3 = self.store.get("stickland/bridge-ms-stickland#g3")
+        self.assertEqual(g3["mount_recoveries"], 2)
+        self.api.status_value = "running"
+        self.ctrl.reconcile()  # g3 晋升 active
+        drive_current_to_recover()  # 已达界：停手，不再 retire
+        stored = self.store.get(g3["id"])
+        self.assertEqual(stored["status"], ml.LEASE_ACTIVE)
+        self.assertTrue(stored["degraded"])
+        self.assertEqual(stored["last_error"], "mount_unmounted_recovery_exhausted")
+        self.assertTrue(stored["mount_recovery_exhausted"])
+        self.assertEqual(self.api.count("stop"), 2)  # 有界：总回收次数封顶 2
+        self.assertEqual(sorted(r["generation"] for r in self.store.all()), [1, 2, 3])
+        give_ups = [
+            r for r in self._rows(g3["id"])
+            if r["event"] == "mount_recovered" and r["data"].get("action") == "give_up_exhausted"
+        ]
+        self.assertEqual(len(give_ups), 1)
+        self.advance(self.cfg.mount_unmounted_timeout_s * 2)
+        self.ctrl.reconcile()  # 持续未挂载也不重复回收、不刷日志事件
+        self.assertEqual(self.api.count("stop"), 2)
+        give_ups = [
+            r for r in self._rows(g3["id"])
+            if r["event"] == "mount_recovered" and r["data"].get("action") == "give_up_exhausted"
+        ]
+        self.assertEqual(len(give_ups), 1)
+        _ = g1  # g1 身份已由 g2 predecessor 断言覆盖
+
+    def test_probe_exception_is_unknown_not_fatal(self):
+        def boom(rec):
+            raise RuntimeError("relay probe boom")
+
+        self._rebuild_ctrl(probe=boom)
+        rec = self._activate()
+        self.advance(self.cfg.mount_grace_s + self.cfg.mount_unmounted_timeout_s + 600)
+        self.ctrl.reconcile()
+        stored = self.store.get(rec["id"])
+        self.assertEqual(stored["status"], ml.LEASE_ACTIVE)
+        self.assertEqual(stored["mount_last_state"], "unknown")
+        self.assertEqual(self.api.count("stop"), 0)
+
+
+class RelayMountProbeDefaultTest(ControllerTestBase):
+    """默认探针读 fake relay-status 文件（纯本地文件，不触网）。"""
+
+    def _write_status(self, *, updated_offset=0, agents=None, states=None):
+        path = self.base / "relay-status.json"
+        now = int(self.clock[0])
+        doc = {
+            "updated": now + updated_offset,
+            "groups": [{
+                "backend_states": states if states is not None else [
+                    {"name": "modelscope-cn-stickland", "addr": "127.0.0.1:19019",
+                     "listen": True, "error": ""},
+                ],
+                "agents": agents if agents is not None else [
+                    {"backend": "modelscope-cn-stickland"}
+                ],
+            }],
+        }
+        path.write_text(json.dumps(doc))
+        return str(path)
+
+    def _probe(self, path):
+        cfg = ml.MsLeaseConfig(mount_relay_status_path=path)
+        return ml.relay_mount_probe(
+            {"backend": "modelscope-cn-stickland"}, cfg, now=self.clock[0]
+        )
+
+    def test_connected_true(self):
+        self.assertIs(self._probe(self._write_status()), True)
+
+    def test_other_backend_agent_only_is_explicit_false(self):
+        path = self._write_status(agents=[{"backend": "colab-a"}])
+        self.assertIs(self._probe(path), False)
+
+    def test_not_listening_is_explicit_false(self):
+        path = self._write_status(
+            agents=[],
+            states=[{"name": "modelscope-cn-stickland", "addr": "127.0.0.1:19019",
+                     "listen": False, "error": "address already in use"}],
+        )
+        self.assertIs(self._probe(path), False)
+
+    def test_stale_status_without_port_config_is_unknown(self):
+        path = self._write_status(updated_offset=-10000)
+        self.assertIsNone(self._probe(path))
+
+
 if __name__ == "__main__":
     unittest.main()
