@@ -57,3 +57,16 @@
 - premise 结果: rc=1, `26 failed, 1537 passed, 8 skipped, 2 warnings, 66 subtests passed in 406.26s`
 - premise FAILED 集含目标 stale 红: `FAILED tests/test_kaggle_bootstrap_register_wiring.py::test_dataset_claim_wires_probe_name_and_claim_lease`
 - merged 侧已于 premise rc 落盘后单独启动 (2026-12-09T16:23:45Z, 同命令, worktree @ef52a87), 本节 push 后轮询其 rc/junitxml 再做 symdiff
+## 9. 双边全量结果 (顺序执行, attempt3)
+- 执行序: premise 侧先跑完并 rc 落盘后才启动 merged 侧 (单侧, 未并行); 两侧同命令 `python3 -m pytest -q -p no:cacheprovider -n auto --junitxml=<side>.xml`, 外层 `timeout 2400`, exited rc 写 rcfile
+- premise @`6fa7a1f6bb92adec0b1fdff94763184338b60b82`: rc=1, `26 failed, 1537 passed, 8 skipped, 2 warnings, 66 subtests passed in 406.26s`; junitxml tests=1637 failures=26 errors=0 skipped=8
+- merged @`ef52a870ce0914eeacf7f75c8a8d577cb63a11eb`: rc=1, `25 failed, 1538 passed, 8 skipped, 2 warnings, 66 subtests passed in 416.48s`; junitxml tests=1637 failures=25 errors=0 skipped=8
+- 两侧 rc 均为 1 系共有红所致; passed 差恰 +1 (merged), failed 差恰 -1, skipped/subtests 一致
+- 同 blob 隔离重跑目标节点 (证非 flaky): premise 工作区 `1 failed in 0.15s`, merged 工作区 `1 passed in 0.08s`, 节点 `tests/test_kaggle_bootstrap_register_wiring.py::test_dataset_claim_wires_probe_name_and_claim_lease`
+
+### symdiff 逐字 (comm -3 premise_failed.txt merged_failed.txt)
+```
+FAILED tests/test_kaggle_bootstrap_register_wiring.py::test_dataset_claim_wires_probe_name_and_claim_lease
+```
+- `comm -23` (premise-only): 同上唯一一条; `comm -13` (merged-only): 空; `comm -12` 共有: 25 条
+- 判据: symdiff 恰为目标 stale 注册名红在 merged 侧消失, 无新增红, 其余 25 红两侧一致 (环境类, 分类见候选报告 §4 同集) -> PASS
