@@ -47,3 +47,13 @@
 - 环境修复: `python3 -m pip install pytest-xdist` rc=0, 装 `pytest-xdist-3.8.0` + `execnet-2.1.2`; `import xdist` = 3.8.0, pytest 9.2.0
 - attempt2 启动时刻 UTC: 2026-12-09T15:23:30Z; 同命令 `python3 -m pytest -q -p no:cacheprovider -n 4`; premise 工作区 `/work/kaggle-merge-bilateral/premise` @6fa7a1f pid 21271, merged 工作区 `/work/kaggle-merge-bilateral/merged` @629c934 (tree baecfd9) pid 21274; 日志/rcfile 路径同 §6, 启动记录追加至 `logs/start.txt`
 - 本节 push 后在本回合内轮询 rcfile 直到两边完成, 再按 §3 判据做 comm -3 与红分类
+
+## 8. 续跑 attempt3: Gate0 复核 + premise 侧完成 (checkpoint)
+- 会话迁移两轮磁盘重置 (clone/日志丢失), 本节起每完成一侧即分块 push 报告至合入分支防丢失; 三头以 ls-remote 复核: main=`6fa7a1f6bb92adec0b1fdff94763184338b60b82`, candidate=`b6437cdeee28b7502c12ae23e12b07a42f2479a9`, merge=`ef52a870ce0914eeacf7f75c8a8d577cb63a11eb`, rc=0
+- 凭据: `/work/gitcred-stage/.git-credentials` -> `~/.config/git/credentials` chmod 600 (值不打印)
+- 合入结构复核: merge 提交 `629c934` parents=`d6792615c7d1da62dda5a38ea428aa8dafe59a23`(premise 之子) + `b6437cdee...`(候选); premise 与候选均为 HEAD 祖先; `git diff --name-status premise..HEAD` 仅 `A reports/kaggle-register-name-test-20261209.md`, `A reports/kaggle-register-name-test-merge-20261209.md`, `M tests/test_kaggle_bootstrap_register_wiring.py` (无非测试代码 diff)
+- 环境: `pip install pytest-xdist` rc=0, xdist 3.8.0, nproc=2
+- premise 侧 (顺序第一, 单侧运行): worktree detached @6fa7a1f, 启动 2026-12-09T16:16:27Z, 命令 `timeout 2400 python3 -m pytest -q -p no:cacheprovider -n auto --junitxml=premise.xml`
+- premise 结果: rc=1, `26 failed, 1537 passed, 8 skipped, 2 warnings, 66 subtests passed in 406.26s`
+- premise FAILED 集含目标 stale 红: `FAILED tests/test_kaggle_bootstrap_register_wiring.py::test_dataset_claim_wires_probe_name_and_claim_lease`
+- merged 侧已于 premise rc 落盘后单独启动 (2026-12-09T16:23:45Z, 同命令, worktree @ef52a87), 本节 push 后轮询其 rc/junitxml 再做 symdiff
