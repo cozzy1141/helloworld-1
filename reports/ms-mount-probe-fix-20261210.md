@@ -28,3 +28,35 @@
 - L2050-2060：register_timeout 只管 starting/unknown，running 后永不触发。
 - L2200：provider_status `health_ok` 只看 degraded/probe_failures，
   故盲区内恒报 health_ok=true，与 19019=503 并存（与实测吻合）。
+
+## 修复设计（提交 43db17c，harness/modelscope_lease.py + survival_log.py）
+
+### 探针信号：relay-status 三态证据 + /v1/health 兜底（relay_mount_probe）
+- 首选 rotation_controller.read_relay_target_evidence（180s 新鲜度窗）：
+  connected=True 已挂载 / False 明确未挂载（含全局无此 backend）/ None 仅 listen。
+- connected=None 时兜底拨本机 relay 端口 /v1/health（read_backend_health）：
+  200=True，503/拒连/空响应=False；端口优先 relay-status 条目，其次配置映射
+  mount_backend_ports（如 modelscope-cn-stickland→19019）。
+- 两路皆无（文件缺失/过期且无端口）=None 未知：不起计时、不触发（fail-safe）。
+- 弃选：app.py 7860 /health 的 phase——serve 存活但隧道掉线时仍是 serving，
+  测不出 relay 无挂载；claim nonce 只在启动消费一次（claim.py 无后续心跳），
+  测不出运行中掉线。两者只作背景不入探针（报告内仅此结论，无任何密钥信息）。
+
+### 触发与回收（_tick_mount_probe，仅 platform=running 分支内）
+- 冷启宽限 DEFAULT_MOUNT_GRACE_S=180s：now<max(deployed_at,ready_at,started)
+  +180 时未挂载不起计时（实测冷启 REGISTER ~60s，180s 为 3 倍余量）。
+- 宽限后连续明确 False 达 DEFAULT_MOUNT_UNMOUNTED_TIMEOUT_S=300s 才回收；
+  True 清零计时，None 清零在途计时（连续性须连续证据构成）。
+- serve 原地重启不可行：MS 控制器只有平台 API 无进空间 exec 通道；
+  executor_lease 式隧道 restart 依赖挂载本身，挂载丢失时循环不可达。
+  故回退 retire（cause=mount_unmounted, lost=False）→ 接班冷启（既有路径）。
+- 有界：DEFAULT_MAX_MOUNT_RECOVERIES=3，按「前任 cause=mount_unmounted
+  才继承」计接班链次数；达界 degraded+last_error 留痕、give_up 事件只写
+  一次，不再 stop/deploy。wake 清 episode 与耗尽标记（不跨冷启窗口）。
+
+### 生存日志语义（不污染自然死亡样本）
+- 新事件 survival_log.EVENT_MOUNT_RECOVERED="mount_recovered"，data 含
+  action=retire_successor|give_up_exhausted、cause、unmounted_for_s、recoveries。
+- death_cause 独立为 mount_unmounted，并加入 PLANNED_CAUSES：
+  fold regime=planned（控制器计划性介入），与自然 lost 样本严格分口径；
+  death 行 lost=False。哨兵结算沿既有 _settle_lost_sentinel（不双计）。
