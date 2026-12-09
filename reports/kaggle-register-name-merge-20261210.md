@@ -123,3 +123,13 @@ FAILED tests/test_run_remote.py::MainTest::test_main_returns_remote_rc - Modu...
 FAILED tests/test_run_remote.py::MainTest::test_no_args_returns_2 - ModuleNot...
 FAILED tests/test_run_remote.py::MainTest::test_template_executes_locally - M...
 ```
+
+## 7. FF 推 main 与终局
+- FF 前复核: remote main 仍为 7f5737ebc01937bb6c8c3a96c7b1993edd1ea49d 之后无漂移 (fetch 实读), 且 premise beba864 为合入头祖先 (ancestor rc=0)
+- FF 推送 (双边通过后): `git push origin merge/kaggle-register-name-20261210` rc=0 (new branch); `git push origin merge/kaggle-register-name-20261210:refs/heads/main` 输出 `beba864..21ae586`, rc=0; 推送后 ls-remote main=merge/=21ae586f412b68a61cb21b47ccf72d9997012832
+- 本报告分块逐块 push (每块 <=40 行): §1=81773d6e414bae32e267044231a84317681cc0dc (21), §2=0024609afb21e605219f090682d9fca096d91adf (11)
+- §3=c382a1eb86f53352f0c233fc72f829deb192d9d5 (16), §4=510706f26efd35486f60ecaa3a3a4295813cc33e (19), §5=b402c249738c04228e07056a2ef9da27121d4f6b (29), §6=7f5737ebc01937bb6c8c3a96c7b1993edd1ea49d (29); 本节为终局块
+- main 最终头 = 本终局块 push 后 ls-remote 实读 (见合入 lane 终局输出; 本节不自指其自身 SHA)
+- 终核 diff: premise..merge 头仅 candidate 10 文件 (代码/模板/测试/候选报告); 本报告 chunks 为其后纯文档追加, 测试树不变
+- Verdict: PASS — 双边全量 premise rc=1 (25F/1538P) vs merged rc=1 (25F/1544P), comm -3 symdiff 空、diff IDENTICAL; 红项分类 21 script-error (mcp_server_colab_exec 缺失) + 4 环境类, 零分支引入失败, 无 flake 复跑需求; 已 FF 合入 main
+KAGGLE-REGISTER-NAME-MERGE-DONE
