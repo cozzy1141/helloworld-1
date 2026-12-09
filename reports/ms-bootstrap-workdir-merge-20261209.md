@@ -35,3 +35,33 @@
 <empty>
 ```
 - symdiff lines=0; diff premise.failed merged.failed: identical (rc=0). 期望 symdiff=0 达成.
+
+## M2 双边共有 FAILED 集 (26, 两边同一 sorted 集; 来源: 本会话转录 pytest 输出原文)
+```
+tests/test_admin_app.py::AdminHTTPTest::test_check_optional_deps_reports_status
+tests/test_colab_auth.py::GetCredentialsTest::test_expired_creds_refresh_and_store
+tests/test_colab_auth.py::GetCredentialsTest::test_expired_without_refresh_token
+tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_no_token
+tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_refreshes
+tests/test_colab_auth.py::GetCredentialsTest::test_get_account_token_valid
+tests/test_colab_auth.py::GetCredentialsTest::test_install_patches_both_modules
+tests/test_colab_auth.py::GetCredentialsTest::test_valid_creds_no_refresh
+tests/test_config.py::NamedAccessorsTest::test_defaults_with_clean_env
+tests/test_env_report.py::CollectHostTest::test_keys_present
+tests/test_env_report.py::CollectHostTest::test_runtime_quirks_keys
+tests/test_kaggle_bootstrap_register_wiring.py::test_dataset_claim_wires_probe_name_and_claim_lease
+tests/test_login_finish.py::MainArgsTest::test_empty_arg_returns_2
+tests/test_login_finish.py::MainArgsTest::test_no_args_returns_2
+tests/test_login_finish.py::MainArgsTest::test_url_without_code_returns_2
+tests/test_login_start.py::PkceTest::test_charset_and_length
+tests/test_login_start.py::PkceTest::test_pair_consistent
+tests/test_login_start.py::PkceTest::test_random_each_time
+tests/test_login_start.py::PkceTest::test_redirect_uri
+tests/test_remote_runner.py::RunCodeTest::test_execute_failure_still_releases
+tests/test_remote_runner.py::RunCodeTest::test_success_releases
+tests/test_run_remote.py::MainTest::test_main_artifact_written
+tests/test_run_remote.py::MainTest::test_main_remote_failure_rc
+tests/test_run_remote.py::MainTest::test_main_returns_remote_rc
+tests/test_run_remote.py::MainTest::test_no_args_returns_2
+tests/test_run_remote.py::MainTest::test_template_executes_locally
+```
