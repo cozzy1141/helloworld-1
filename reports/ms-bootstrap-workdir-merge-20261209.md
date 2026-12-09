@@ -79,3 +79,11 @@ tests/test_run_remote.py::MainTest::test_template_executes_locally
   含 kaggle 注册名漂移红).
 - 合计 21+5=26, 与 premise/merged 双边 FAILED 计数一致; 无新增红, 无消失红 (symdiff=0).
 - 残余风险: 真实 studio 睡眠窗口未验证; 合入后由 S5 overflow 真机验证覆盖, 不阻塞合入.
+
+## 终局
+- 合入结论: PASS (M1 merge rc=0; M2 双边 symdiff=0, 双 rc=1, 26F 双边一致).
+- 代码合入远端 main: 3fc447041440708074be9ed575492ba671aa8a8c (FF 73e37c8..3fc4470).
+- 本终局段写入前远端 main: dad6ecd61e7939928c269de09f8fcb0de7c2ea0e (其后仅本报告 docs 提交).
+- 报告自检: 本文件最后一行单独为终局 marker, 且 marker 全文仅出现一次 (见文末行).
+- 本 lane 未改代码 (报告续跑段), 未部署, 未改 spec.
+MS-BOOTSTRAP-WORKDIR-MERGE-DONE
