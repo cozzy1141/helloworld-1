@@ -765,6 +765,22 @@ class GeneratedAppBootstrapTest(ControllerTestBase):
             "PI_ACP_SHA256": sha,
         }
 
+    def test_install_pi_acp_pkg_creates_missing_work_parent(self):
+        """S5 复现：新容器 /work 不存在时，cjs/mjs 两条路径都要能落盘。"""
+        bundle, sha = self._bundle()
+        work = self.base / "work-recreated"
+        env = {
+            "PI_ACP_CJS": str(work / "pi-acp-pkg.cjs"),
+            "PI_ACP_MJS": str(work / "pi-acp-pkg.mjs"),
+            "PI_ACP_URL": bundle.as_uri(),
+            "PI_ACP_SHA256": sha,
+        }
+        self.assertFalse(work.exists(), "前置：模拟唤醒新容器里 /work 缺失")
+        ns = self.load_app_namespace(env)
+        self.assertEqual(ns["install_pi_acp_pkg"](), env["PI_ACP_MJS"])
+        self.assertEqual(Path(env["PI_ACP_CJS"]).read_bytes(), bundle.read_bytes())
+        self.assertTrue(Path(env["PI_ACP_MJS"]).is_file())
+
     def test_template_installs_curl_and_pi_acp_pair(self):
         app = self.rendered_app()
         self.assertIn("def ensure_curl", app)
