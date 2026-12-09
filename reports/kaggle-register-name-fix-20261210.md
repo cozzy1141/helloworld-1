@@ -132,3 +132,39 @@ test_run_remote.py::MainTest::{test_main_artifact_written,test_main_remote_failu
 premise 同）、test_config 的 HOME=/tmp 与 /root 不符、env_report
 两项/Minor 环境探测断言与 admin_app 的 deps 文案断言，均为租约
 环境差异且 premise 逐条相同。symdiff 为空即证伪「本分支引入回归」。
+
+## 双边对账：bridge（premise main 497bc7e vs 分支）
+
+全量 `/tmp/gotc/bin/go test ./... -count=1`（Go 1.27.5 租约本地工具链，
+go.mod 要求 1.27；本机 apt golang 为 1.22 不可用，故下载官方
+tarball 到租约 /tmp/gotc，控制面未跑构建）：
+
+```
+branch  rc=0  48 packages ok，--- FAIL 0 条
+premise rc=0  48 packages ok，--- FAIL 0 条
+$ comm -3 branch-failed.txt premise-failed.txt
+（空输出）
+```
+
+bridge 双边失败集均为空，symdiff 空；红项分类：无红项。
+
+## 残余风险与部署迁移（本车道不执行）
+
+1. 部署车道须：apply 5 份槽位模板 → 确认 backends.json 生成
+   kaggle-balsercamps{,-2..-5} 五候选（19018/19020–19023）→
+   摘掉旧 `kaggle.json`/`kaggle-probe.json` 通用策略（先观察旧名
+   注册归零再摘；摘早了旧 kernel 会被白名单拒）。
+2. env `BRIDGE_NAME` 仍可强制覆盖注册名（优先级最高）：生产 kernel
+   环境不设置此变量（kaggle_lease 不注入）；人工设置会绕开逐租约
+   绑定，属运维责任面，代码注释已明示。
+3. 槽位名长度：`kaggle-<slug>-<slot>`，slug 过长时超过 claim
+   BACKEND_RE 的 32 字符上限不影响注册名本身（注册名走 lease_id
+   派生，不走 nonce backend），但 relay 名无长度门，风险低。
+4. 动态 lease-backed 放行在 HMAC 验签之前读租约文件：未鉴权对端
+   只能借此探知槽位名存在性（lease 文件本就对 lease 面公开），
+   且放行后仍须验签 + 绑定校验，风险可接受。
+5. 通用 lease_id 净化兜底只对生产形态外的手工场景生效，生产
+   lease_id 恒走精确还原；同槽后代同名依赖控制器槽位独占不变式，
+   若未来放宽并发模型须同步改为代际名。
+6. 本车道未合入、未部署、未改 spec；上线效果（REGISTER-REPLACED
+   归零、sentinel refresh 解锁）须部署车道以生产观测闭环验证。
