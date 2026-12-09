@@ -49,15 +49,17 @@ test("zero-cost coding-plan placeholders were excluded at vendor time", () => {
 });
 
 test("prices come from models.dev with provenance", () => {
-  const model = lookupModel(snapshot, "anthropic", "claude-sonnet-4-5-20250929");
+  // Pinned model must exist in the vendored snapshot: claude-sonnet-4-5-20250929
+  // was removed upstream by the 2026-12-07 refresh; claude-opus-4-5 replaces it.
+  const model = lookupModel(snapshot, "anthropic", "claude-opus-4-5");
   assert.ok(model);
-  assert.equal(model.cost?.input, 3);
-  assert.equal(model.cost?.output, 15);
+  assert.equal(model.cost?.input, 5);
+  assert.equal(model.cost?.output, 25);
   assert.equal(model.costSource, "models.dev");
   assert.equal(model.asOf, meta.fetchDate);
 
-  // 1M input tokens at $3/1M.
-  assert.equal(estimateCost(model.cost, { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 }), 3);
+  // 1M input tokens at $5/1M.
+  assert.equal(estimateCost(model.cost, { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 }), 5);
 });
 
 test("fallback prices are only allowed with costSource/asOf stamps", () => {
@@ -73,9 +75,9 @@ test("fallback prices are only allowed with costSource/asOf stamps", () => {
 });
 
 test("makePriceCost is pluggable into the usage contract", () => {
-  const priceCost = makePriceCost(snapshot, "anthropic", "claude-sonnet-4-5-20250929");
+  const priceCost = makePriceCost(snapshot, "anthropic", "claude-opus-4-5");
   const cost = priceCost({ input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0 });
-  assert.equal(cost, 18);
+  assert.equal(cost, 30);
 });
 
 test("catalog panel shows snapshot date and model count, warns after 14 days", () => {
