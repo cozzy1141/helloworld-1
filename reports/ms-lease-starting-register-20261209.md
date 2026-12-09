@@ -49,3 +49,34 @@ premise 代码执行 `go test ./internal/relay/... ./cmd/bridge/...`：**rc=1**�
 ```
 REGISTER lease reject name=modelscope-cn-stickland lease="stickland/bridge-ms-stickland#g12": lease 标识与活跃租约不符
 ```
+
+## 4. 修复 diff 摘要（commit `6cc42a9`）
+
+`internal/relay/relay.go` 的 `leaseActive`：
+
+```diff
+-// leaseActive 报告一条租约是否处于可注册的活跃态：status 为 active（或旧文件
+-// 未写 status 时按活跃处理），且未过 expires_at。
++// leaseActive 报告一条租约是否处于可注册的活跃态：status 为 active/running，
++// 或控制器已签发但平台 deploying 窗口尚未翻 active 的 starting（旧文件未写
++// status 时亦按活跃处理），且未过 expires_at。starting 只是注册时可接受的
++// 活跃态：注册仍需 HMAC token 校验、精确 lease id 与未过期三项绑定，
++// draining/lost/stopped 与过期条目仍拒绝。
+ ...
+- case "", "active", "running":
++ case "", "active", "running", "starting":
+```
+
+沿用既有 `strings.ToLower(strings.TrimSpace(l.Status))` 归一化；未改 token 校验、未改 ID 精确匹配与作用域（按 name 绑定文件 / 旧语义 backend+id）、未改过期判断、未碰控制器状态机。改动面：仅 `internal/relay/relay.go`（6 insertions / 3 deletions）。
+
+## 5. 定向回归（修复后）
+
+`go test ./internal/relay/... ./cmd/bridge/...`（Go 1.27.4，commit `6cc42a9`）：**rc=0**：
+
+```
+ok  	github.com/stickland1101/bridge/internal/relay	0.494s
+ok  	github.com/stickland1101/bridge/cmd/bridge	24.895s
+TARGETED_RC=0
+```
+
+拒绝用例保持绿：错误 ID（`K-WRONG` → `无活跃租约`）、过期（`expires_at=1` → `lease 标识与活跃租约不符`）、跨文件 ID（`M1` 在 kaggle 文件 → `无活跃租约`）、空 lease（`缺少 lease 标识`）；`TestLeaseActiveStatusMatrix` 同时确认 `draining/lost/stopped` 与 `starting`+过期仍判不活跃。未使用 sleep/retry/Skip，未放宽断言以修 flaky。
