@@ -46,3 +46,22 @@ ALLDONE 2026-12-09T20:36:06+00:00
 - premise: rc=1, `25 failed, 1538 passed, 8 skipped, 2 warnings, 66 subtests passed in 387.30s`
 - merged: rc=1, `25 failed, 1544 passed, 8 skipped, 2 warnings, 66 subtests passed in 385.54s`
 - 双边 rc 原文: premise_rc=1, merged_rc=1; passed 差 +6 为 candidate 新增定向例, skipped/subtests 一致
+
+## 4. symdiff 与分类 (判据原文)
+失败集提取: `grep -E '^FAILED ' <side>.log | sed 's/^FAILED //' | sort > <side>-failed.txt` (两侧各 25)
+```
+$ comm -3 premise-failed.txt merged-failed.txt
+(空输出)
+comm_rc=0
+$ comm -23 premise-failed.txt merged-failed.txt
+(空输出)
+$ comm -13 premise-failed.txt merged-failed.txt
+(空输出)
+$ diff premise-failed.txt merged-failed.txt && echo IDENTICAL
+IDENTICAL
+```
+- comm -12 共有 25 条; symdiff 为空 => 满足合入判据, BLOCKED 条件 (symdiff 非空且非 flake) 不触发
+### 分类: script-error vs test-failure
+- script-error 21 项 (两侧恒等): `ModuleNotFoundError: No module named 'mcp_server_colab_exec'` (premise 日志 E 行 14+7=21), 本租约环境缺该模块, 非候选引入
+- 环境类 test-failure 4 项 (两侧恒等, 非分支引入): `test_config::test_defaults_with_clean_env` (HOME=/tmp 与 Path.home 不符)、`test_env_report` 2 项 (`test_keys_present`, `test_runtime_quirks_keys`)、`test_admin_app::test_check_optional_deps_reports_status`
+- 零分支引入 test-failure; 无不对称红项 => 无 flake 嫌疑, 不触发同 blob 隔离复跑
