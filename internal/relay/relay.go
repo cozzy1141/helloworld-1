@@ -520,14 +520,17 @@ type leaseFileDoc struct {
 	Leases []leaseFileEntry `json:"leases"`
 }
 
-// leaseActive 报告一条租约是否处于可注册的活跃态：status 为 active（或旧文件
-// 未写 status 时按活跃处理），且未过 expires_at。
+// leaseActive 报告一条租约是否处于可注册的活跃态：status 为 active/running，
+// 或控制器已签发但平台 deploying 窗口尚未翻 active 的 starting（旧文件未写
+// status 时亦按活跃处理），且未过 expires_at。starting 只是注册时可接受的
+// 活跃态：注册仍需 HMAC token 校验、精确 lease id 与未过期三项绑定，
+// draining/lost/stopped 与过期条目仍拒绝。
 func (l leaseFileEntry) leaseActive(now int64) bool {
 	if l.ExpiresAt != 0 && l.ExpiresAt < now {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(l.Status)) {
-	case "", "active", "running":
+	case "", "active", "running", "starting":
 		return true
 	default:
 		return false
