@@ -93,9 +93,10 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 	}
 	leaseFiles := make([]string, 0, len(pols))
 	seenLease := map[string]bool{}
-	// 注册名 -> 该执行端策略绑定的租约文件。Kaggle 的隧道名与租约槽位名是
-	// 4:1（kaggle-probe 对 kaggle-balsercamps{,-2,-3,-4}），校验必须按
-	// 注册名选文件、只看 ID 活跃，不能拿 Backend==name 当身份约束。
+	// 注册名 -> 该执行端策略绑定的租约文件。Kaggle 已改为每租约唯一注册名
+	// （与 lease 文件 Backend 同名，如 kaggle-balsercamps{,-2,...}），校验按
+	// 注册名选文件并做 Backend==name && ID==lease 逐租约绑定。遗留共享名
+	// （kaggle/kaggle-probe）仍走 relay 侧 4:1 兼容，待旧 kernel 退役。
 	leaseFilesByName := make(map[string][]string)
 	seenByName := make(map[string]map[string]bool)
 	for _, p := range pols {
