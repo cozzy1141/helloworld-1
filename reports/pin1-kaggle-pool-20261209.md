@@ -86,3 +86,29 @@ Code checkpoint: 88d331f8b108366eed0ab5c6254091314f447069 (skeleton 2ffc0b9 之�
 - Downstream: leaseDirectURL(lease.Backend) finds no kaggle-balsercamps-5.json
   and falls back to the row URL (current tunnel), which is the correct target
   when the lease view + sampled health corroborate the pin.
+
+## Tests — new Kaggle cases (internal/preflight/pin_kaggle_pool_test.go)
+Fixture reproduces production shape: one generic `kaggle` row, only
+`kaggle.json` executor policy, live leases kaggle-balsercamps-4/-5,
+generation via `updated` fallback (EffectiveGeneration), as in the real pin.
+1. TestChooseStrictPinKaggleHit — strict pin hits -5 (generation=updated): admitted.
+2. TestChooseStrictPinKaggleHitWithWant — Want=kaggle + pin -5: admitted.
+3. TestChooseStrictPinKaggleGenerationMismatch — generation+999: rejected,
+   code pin_generation_mismatch, reason contains "generation".
+4. TestChooseStrictPinKaggleSampledOtherLeaseRejected — tunnel serves -4,
+   pin -5: rejected pin_mismatch, no false admission.
+5. TestChooseStrictPinKaggleGenericSampledNoRuntimeID — health without
+   runtime_id: admitted with Target.Lease upgraded to pinned -5.
+6. TestChooseNoPinKaggleRowUnchanged — no pin: same selection as before.
+
+## Directed tests (candidate, detached, polled)
+- `go vet ./internal/preflight/ ./internal/sched/` -> vet_rc=0
+- `go test ./internal/preflight/ ./internal/sched/ -count=1 -v` -> EXIT=0
+  ok preflight 18.326s, ok sched 2.510s, 310 PASS, 0 FAIL.
+- All 6 new Kaggle tests PASS; Colab pin regression PASS:
+  TestChooseStrictPinHit, TestChoosePinGenerationMismatch,
+  TestChoosePreferPinHit, TestWaitStrictPinTimeout,
+  TestPoolDecidePin* (sched), TestPinLeaseMatchGeneration,
+  TestFilterLeasesForPinStrict.
+- Toolchain: go1.27.5 linux/amd64 (go.mod requires go 1.27), installed locally
+  because the executor image had no Go toolchain.
