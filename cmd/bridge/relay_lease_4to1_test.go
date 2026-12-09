@@ -116,13 +116,17 @@ func TestRelayGroupLeaseValidationMatrix(t *testing.T) {
 	future := time.Now().Add(time.Hour).Unix()
 	kg := fmt.Sprintf(`{"version":1,"leases":[{"backend":"kaggle-balsercamps","id":"K1","status":"active","expires_at":%d}]}`, future)
 	ms := fmt.Sprintf(`{"version":1,"leases":[{"backend":"modelscope-cn-stickland","id":"M1","status":"active","expires_at":%d}]}`, future)
+	// 魔搭 serve 在平台 deploying 窗口启动：控制器已签发租约但 tick 尚未观测到
+	// platform=running，status 仍为 starting；注册仍需 HMAC token + 精确 ID。
+	msStarting := fmt.Sprintf(`{"version":1,"leases":[{"backend":"modelscope-cn-stickland","id":"stickland/bridge-ms-stickland#g12","status":"starting","expires_at":%d}]}`, future)
 	expired := fmt.Sprintf(`{"version":1,"leases":[{"backend":"kaggle-balsercamps","id":"K1","status":"active","expires_at":%d}]}`, 1)
 
 	cases := []struct {
-		name, registerAs, lease, kgDoc, wantReason string
-		wantOK                                     bool
+		name, registerAs, lease, kgDoc, msDoc, wantReason string
+		wantOK                                            bool
 	}{
 		{name: "4to1-正例", registerAs: "kaggle-probe", lease: "K1", kgDoc: kg, wantOK: true},
+		{name: "MS-starting-正例", registerAs: "modelscope-cn-stickland", lease: "stickland/bridge-ms-stickland#g12", msDoc: msStarting, wantOK: true},
 		{name: "错误ID", registerAs: "kaggle-probe", lease: "K-WRONG", kgDoc: kg, wantReason: "无活跃租约"},
 		{name: "过期条目", registerAs: "kaggle-probe", lease: "K1", kgDoc: expired, wantReason: "lease 标识与活跃租约不符"},
 		{name: "跨文件ID", registerAs: "kaggle-probe", lease: "M1", kgDoc: kg, wantReason: "无活跃租约"},
@@ -131,8 +135,16 @@ func TestRelayGroupLeaseValidationMatrix(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			kgPath := writeNamedLeaseDoc(t, dir, "kaggle-lease.json", tc.kgDoc)
-			msPath := writeNamedLeaseDoc(t, dir, "modelscope-lease.json", ms)
+			kgDoc := tc.kgDoc
+			if kgDoc == "" {
+				kgDoc = kg
+			}
+			kgPath := writeNamedLeaseDoc(t, dir, "kaggle-lease.json", kgDoc)
+			msDoc := tc.msDoc
+			if msDoc == "" {
+				msDoc = ms
+			}
+			msPath := writeNamedLeaseDoc(t, dir, "modelscope-lease.json", msDoc)
 			tokenFile := write4to1Token(t, dir)
 			pols := []executor.Policy{
 				write4to1Policy(t, dir, tokenFile, "kaggle-probe", "kaggle", kgPath),

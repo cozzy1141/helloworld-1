@@ -63,6 +63,34 @@ func TestRegisterLeaseAcceptsActiveLease(t *testing.T) {
 	}
 }
 
+// leaseActive 状态矩阵：starting 是控制器签发、未过期的可注册活跃态；
+// 归一化沿用 TrimSpace+ToLower；draining/lost/stopped 与过期仍不活跃。
+func TestLeaseActiveStatusMatrix(t *testing.T) {
+	future := time.Now().Add(time.Hour).Unix()
+	for _, tc := range []struct {
+		status  string
+		expires int64
+		want    bool
+	}{
+		{"", future, true},
+		{"active", future, true},
+		{"running", future, true},
+		{"starting", future, true},
+		{"  STARTING ", future, true},
+		{"starting", 1, false},
+		{"draining", future, false},
+		{"lost", future, false},
+		{"stopped", future, false},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			l := leaseFileEntry{ID: "L1", Status: tc.status, ExpiresAt: tc.expires}
+			if got := l.leaseActive(time.Now().Unix()); got != tc.want {
+				t.Fatalf("status=%q expires=%d: leaseActive()=%v, want %v", tc.status, tc.expires, got, tc.want)
+			}
+		})
+	}
+}
+
 // 无租约标识：拒绝并记日志。
 func TestRegisterLeaseRejectsMissingLease(t *testing.T) {
 	leasePath := writeLeaseDoc(t, `{"version":1,"leases":[`+
