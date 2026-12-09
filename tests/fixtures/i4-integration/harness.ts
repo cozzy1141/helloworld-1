@@ -14,11 +14,11 @@
  * Run via: tests/fixtures/i4-integration/run.sh
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { hostname as osHostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { createElement, act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -36,6 +36,7 @@ import { handleMcpProxy, type McpLogEntry } from "../../../worker/src/mcp.ts";
 const REPO = process.cwd();
 const MCP_SERVER_SCRIPT = join(REPO, "tests", "fixtures", "i4-mcp-server", "server.mjs");
 const EVIDENCE = join(REPO, "eval", "i4-integration-evidence.json");
+const P8_EVIDENCE = join(REPO, "reports", "oa-mcp-p8", "i4-live-evidence.json");
 
 const MCP_PORT = Number(process.env.I4_MCP_PORT || "18080");
 const PROXY_PORT = Number(process.env.I4_PROXY_PORT || "18081");
@@ -263,6 +264,25 @@ async function main(): Promise<void> {
     ["get_server_time", "echo_text", "append_note"].every((name) => toolNames.includes(name)),
     `tools/list -> ${JSON.stringify(toolNames)}; annotations=${JSON.stringify(defs.map((d) => ({ name: d.name, annotations: d.annotations })))}`,
   );
+  // Real resource protocol through the very same browser -> Worker -> server chain.
+  const resourcePage = await client.listResources();
+  const allResources = await client.allResources();
+  const templates = await client.allResourceTemplates();
+  const statusResource = await client.readResource("i4://status");
+  const noteResource = await client.readResource("i4://notes/p8");
+  assertCheck(
+    "client-resources-list",
+    resourcePage.items.some((item) => item.uri === "i4://status") &&
+      templates.some((item) => item.uriTemplate === "i4://notes/{id}"),
+    `resources/list -> ${JSON.stringify(resourcePage.items.map((item) => item.uri))}; templates -> ${JSON.stringify(templates.map((item) => item.uriTemplate))}`,
+  );
+  assertCheck(
+    "client-resource-read",
+    String(statusResource.contents[0]?.text).includes("i4-resource-status:") &&
+      String(noteResource.contents[0]?.text).includes("i4-note-resource:p8"),
+    `resources/read -> ${JSON.stringify(statusResource.contents)} + ${JSON.stringify(noteResource.contents)}; allResources=${allResources.length}`,
+  );
+
   const timeResult = await client.callTool("get_server_time");
   const echoResult = await client.callTool("echo_text", { text: "i4-live" });
   assertCheck(
@@ -302,6 +322,26 @@ async function main(): Promise<void> {
     "ui-tools-list",
     uiTools.map((tool) => tool.tool).join(",") === "get_server_time,echo_text,append_note",
     `registry.uiTools -> ${JSON.stringify(uiTools.map((t) => ({ name: t.name, tool: t.tool, readOnly: t.readOnly })))}`,
+  );
+
+  const agentToolNames = registry.agentTools().map((tool) => tool.name);
+  assertCheck(
+    "p8-agent-tools-wired",
+    agentToolNames.includes("mcp__i4_local__get_server_time") &&
+      agentToolNames.includes("list_mcp_resources") &&
+      agentToolNames.includes("read_mcp_resource"),
+    `registry.agentTools() -> ${JSON.stringify(agentToolNames)}`,
+  );
+
+  const resourceListTool = registry.tools.find((tool) => tool.name === "list_mcp_resources")!;
+  const resourceReadTool = registry.tools.find((tool) => tool.name === "read_mcp_resource")!;
+  const listedViaTool = await resourceListTool.execute("p8-list", { server: config.id });
+  const readViaTool = await resourceReadTool.execute("p8-read", { server: config.id, uri: "i4://status" });
+  assertCheck(
+    "p8-resource-tools-live",
+    listedViaTool.isError !== true && String(listedViaTool.content[0]?.text).includes("i4://status") &&
+      readViaTool.isError !== true && String(readViaTool.content[0]?.text).includes("i4-resource-status:"),
+    `list_mcp_resources -> ${listedViaTool.content[0]?.text?.slice(0, 220)}; read_mcp_resource -> ${readViaTool.content[0]?.text?.slice(0, 160)}`,
   );
 
   const readDirect = await registry.callTool({ server: config.id, tool: "get_server_time", args: {} });
@@ -487,7 +527,10 @@ async function main(): Promise<void> {
     failed: checks.filter((item) => !item.pass).length,
   };
   writeFileSync(EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
+  mkdirSync(dirname(P8_EVIDENCE), { recursive: true });
+  writeFileSync(P8_EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
   console.log(`EVIDENCE ${EVIDENCE} summary=${JSON.stringify(evidence.summary)}`);
+  console.log(`EVIDENCE ${P8_EVIDENCE} summary=${JSON.stringify(evidence.summary)}`);
 
   closeFixture();
 }
@@ -516,6 +559,8 @@ main().catch((error) => {
   };
   try {
     writeFileSync(EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
+    mkdirSync(dirname(P8_EVIDENCE), { recursive: true });
+    writeFileSync(P8_EVIDENCE, `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
   } catch {
     // ignore
   }

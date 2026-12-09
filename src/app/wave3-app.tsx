@@ -102,6 +102,7 @@ import { applyProposedFileChanges, createFileTools, isReadOnlyFileTool, isWriteF
 import { READ_ONLY_BANNER, type WriterLease } from "../vfs/sync.ts";
 import type { McpToolSource } from "../tools/mcpTools.ts";
 import { activeSecretValues } from "../execution/secret-redaction.ts";
+import { combineTools } from "../tools/mcpTools.ts";
 import { McpToolRegistry } from "./mcp-registry.ts";
 import { SessionStore, formatRelativeTime, titleFromPrompt, type SessionSummary } from "./sessionStore.ts";
 import { createSessionHistory, type SessionHistoryStore } from "./session-history.ts";
@@ -445,6 +446,9 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
   // bind to this shell's TaskStore; MCP tools are read from the registry on
   // every assembly so late connections / tool-list changes / removals take
   // effect from the next request (Pi dynamic tool loading semantics).
+  // OA-MCP-P8: read `agentTools()` so exposure (`direct` only) gates which
+  // MCP tools reach the model, including the resource tools; the read-only
+  // hard gate still lives in the registry.
   const baseGenerationTools: Tool[] = [...(toolLoop ? [toolLoop.asTool()] : []), ...fileTools];
   const getGenerationTools = (sessionId?: string): Tool[] =>
     assembleGenerationTools(
@@ -452,7 +456,7 @@ export async function createWave3Services(options: Wave3AppOptions = {}): Promis
         baseTools: baseGenerationTools,
         taskStore,
         sessionId: opencodeSessionId,
-        getMcpTools: () => mcp.tools,
+        getMcpTools: () => mcp.agentTools(),
       },
       sessionId,
     );

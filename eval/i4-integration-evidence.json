@@ -1,6 +1,6 @@
 {
-  "startedAt": "2026-11-28T08:07:16.467Z",
-  "hostname": "aea809c86936",
+  "startedAt": "2026-11-29T11:59:54.359Z",
+  "hostname": "1d9acf1a6b44",
   "node": "v22.23.4",
   "server": {
     "name": "i4-real-mcp-server",
@@ -16,14 +16,14 @@
   },
   "checks": [
     {
-      "id": "hosts-alias-present",
+      "id": "hosts-alias-added",
       "pass": true,
-      "detail": "/etc/hosts already maps i4-mcp-fixture.test to 127.0.0.1"
+      "detail": "/etc/hosts += 127.0.0.1 i4-mcp-fixture.test"
     },
     {
       "id": "real-mcp-server-process",
       "pass": true,
-      "detail": "I4_MCP_READY name=i4-real-mcp-server url=http://127.0.0.1:18080/mcp scratch=/tmp/i4-mcp-notes-i4.log pid=152353 pid=152353"
+      "detail": "I4_MCP_READY name=i4-real-mcp-server url=http://127.0.0.1:18080/mcp scratch=/tmp/i4-mcp-notes-i4.log pid=216373 pid=216373"
     },
     {
       "id": "worker-proxy-harness",
@@ -38,7 +38,7 @@
     {
       "id": "client-initialize",
       "pass": true,
-      "detail": "serverInfo={\"name\":\"i4-real-mcp-server\",\"version\":\"1.0.0\"} protocolVersion=2025-06-18 session=cf210b73-4838-4c37-8920-320f97f66dd1"
+      "detail": "serverInfo={\"name\":\"i4-real-mcp-server\",\"version\":\"1.0.0\"} protocolVersion=2025-06-18 session=f83afdcf-9a60-4118-a73d-5a8033d12433"
     },
     {
       "id": "client-tools-list",
@@ -46,14 +46,24 @@
       "detail": "tools/list -> [\"get_server_time\",\"echo_text\",\"append_note\"]; annotations=[{\"name\":\"get_server_time\",\"annotations\":{\"readOnlyHint\":true,\"idempotentHint\":true,\"openWorldHint\":false}},{\"name\":\"echo_text\",\"annotations\":{\"readOnlyHint\":true,\"idempotentHint\":true,\"openWorldHint\":false}},{\"name\":\"append_note\",\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}}]"
     },
     {
+      "id": "client-resources-list",
+      "pass": true,
+      "detail": "resources/list -> [\"i4://status\"]; templates -> [\"i4://notes/{id}\"]"
+    },
+    {
+      "id": "client-resource-read",
+      "pass": true,
+      "detail": "resources/read -> [{\"uri\":\"i4://status\",\"mimeType\":\"text/plain\",\"text\":\"i4-resource-status:2026-11-29T12:00:02.583Z\"}] + [{\"uri\":\"i4://notes/p8\",\"mimeType\":\"text/plain\",\"text\":\"i4-note-resource:p8\"}]; allResources=1"
+    },
+    {
       "id": "client-tools-call-readonly",
       "pass": true,
-      "detail": "get_server_time -> [{\"type\":\"text\",\"text\":\"server-time:2026-11-28T08:07:35.241Z\"}]; echo_text -> [{\"type\":\"text\",\"text\":\"echo:i4-live\"}]"
+      "detail": "get_server_time -> [{\"type\":\"text\",\"text\":\"server-time:2026-11-29T12:00:02.852Z\"}]; echo_text -> [{\"type\":\"text\",\"text\":\"echo:i4-live\"}]"
     },
     {
       "id": "wire-path-only-worker-route",
       "pass": true,
-      "detail": "5 proxy requests, all to /api/mcp/i4_local; upstream alias never appears in browser URL"
+      "detail": "10 proxy requests, all to /api/mcp/i4_local; upstream alias never appears in browser URL"
     },
     {
       "id": "config-id",
@@ -66,9 +76,19 @@
       "detail": "registry.uiTools -> [{\"name\":\"mcp__i4_local__get_server_time\",\"tool\":\"get_server_time\",\"readOnly\":true},{\"name\":\"mcp__i4_local__echo_text\",\"tool\":\"echo_text\",\"readOnly\":true},{\"name\":\"mcp__i4_local__append_note\",\"tool\":\"append_note\",\"readOnly\":false}]"
     },
     {
+      "id": "p8-agent-tools-wired",
+      "pass": true,
+      "detail": "registry.agentTools() -> [\"mcp__i4_local__get_server_time\",\"mcp__i4_local__echo_text\",\"mcp__i4_local__append_note\",\"list_mcp_resources\",\"list_mcp_resource_templates\",\"read_mcp_resource\"]"
+    },
+    {
+      "id": "p8-resource-tools-live",
+      "pass": true,
+      "detail": "list_mcp_resources -> {\"server\":\"i4_local\",\"resources\":[{\"server\":\"i4_local\",\"uri\":\"i4://status\",\"name\":\"i4_status\",\"title\":\"I4 status\",\"description\":\"Live fixture status, read via resources/read\",\"mimeType\":\"text/plain\"}]}; read_mcp_resource -> i4-resource-status:2026-11-29T12:00:03.450Z"
+    },
+    {
       "id": "ui-readonly-direct-call",
       "pass": true,
-      "detail": "no approval needed: ok=true text=server-time:2026-11-28T08:07:39.122Z"
+      "detail": "no approval needed: ok=true text=server-time:2026-11-29T12:00:03.502Z"
     },
     {
       "id": "ui-approval-annotation",
@@ -83,7 +103,7 @@
     {
       "id": "ui-write-approved-executes",
       "pass": true,
-      "detail": "ok=true result=appended:i4-note:2026-11-28T08:07:39.508Z:after-approval; scratch appended=[\"i4-note:2026-11-28T08:07:39.508Z:after-approval\"]"
+      "detail": "ok=true result=appended:i4-note:2026-11-29T12:00:03.552Z:after-approval; scratch appended=[\"i4-note:2026-11-29T12:00:03.552Z:after-approval\"]"
     },
     {
       "id": "readonly-hard-gate",
@@ -93,7 +113,7 @@
     {
       "id": "secret-localstorage-only",
       "pass": true,
-      "detail": "localStorage contains secret=true; SSR DOM contains secret=false; proxy requests contain secret=false; proxy log methods=[\"initialize\",\"notifications/initialized\",\"tools/list\",\"tools/call\",\"tools/call\",\"DELETE\",\"initialize\",\"notifications/initialized\",\"tools/list\",\"tools/list\",\"tools/list\",\"tools/call\",\"tools/call\",\"initialize\",\"notifications/initialized\",\"tools/list\",\"tools/list\",\"tools/list\"]"
+      "detail": "localStorage contains secret=true; SSR DOM contains secret=false; proxy requests contain secret=false; proxy log methods=[\"initialize\",\"notifications/initialized\",\"tools/list\",\"resources/list\",\"resources/list\",\"resources/templates/list\",\"resources/read\",\"resources/read\",\"tools/call\",\"tools/call\",\"DELETE\",\"initialize\",\"notifications/initialized\",\"tools/list\",\"tools/list\",\"tools/list\",\"resources/list\",\"resources/read\",\"tools/call\",\"tools/call\",\"initialize\",\"notifications/initialized\",\"tools/list\",\"tools/list\",\"tools/list\"]"
     },
     {
       "id": "ui-write-button-rendered",
@@ -118,7 +138,7 @@
     {
       "id": "ui-write-confirmed-executes",
       "pass": true,
-      "detail": "confirm -> scratch=[\"i4-note:2026-11-28T08:07:39.508Z:after-approval\",\"i4-note:2026-11-28T08:08:12.709Z:i4-ui-confirmed\"]; append_note proxy call present=true"
+      "detail": "confirm -> scratch=[\"i4-note:2026-11-29T12:00:03.552Z:after-approval\",\"i4-note:2026-11-29T12:00:11.950Z:i4-ui-confirmed\"]; append_note proxy call present=true"
     },
     {
       "id": "ui-read-button-rendered",
@@ -146,11 +166,16 @@
     ]
   },
   "wire": {
-    "totalProxyRequests": 20,
+    "totalProxyRequests": 27,
     "rpcMethods": [
       "initialize",
       "notifications/initialized",
       "tools/list",
+      "resources/list",
+      "resources/list",
+      "resources/templates/list",
+      "resources/read",
+      "resources/read",
       "tools/call",
       "tools/call",
       "DELETE",
@@ -159,6 +184,8 @@
       "tools/list",
       "tools/list",
       "tools/list",
+      "resources/list",
+      "resources/read",
       "tools/call",
       "tools/call",
       "initialize",
@@ -189,6 +216,36 @@
         "server": "i4_local",
         "method": "POST",
         "rpcMethod": "tools/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/templates/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/read",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/read",
         "status": 200
       },
       {
@@ -236,6 +293,18 @@
         "server": "i4_local",
         "method": "POST",
         "rpcMethod": "tools/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/list",
+        "status": 200
+      },
+      {
+        "server": "i4_local",
+        "method": "POST",
+        "rpcMethod": "resources/read",
         "status": 200
       },
       {
@@ -289,13 +358,13 @@
     ]
   },
   "scratch": [
-    "i4-note:2026-11-28T08:07:39.508Z:after-approval",
-    "i4-note:2026-11-28T08:08:12.709Z:i4-ui-confirmed"
+    "i4-note:2026-11-29T12:00:03.552Z:after-approval",
+    "i4-note:2026-11-29T12:00:11.950Z:i4-ui-confirmed"
   ],
   "serverStderr": "",
-  "finishedAt": "2026-11-28T08:08:13.567Z",
+  "finishedAt": "2026-11-29T12:00:12.240Z",
   "summary": {
-    "passed": 24,
+    "passed": 28,
     "failed": 0
   }
 }
