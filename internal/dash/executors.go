@@ -80,6 +80,9 @@ type ColabPoolSummary struct {
 	IdleBackend  string  `json:"idle_backend,omitempty"`
 	IdleLoad1    float64 `json:"idle_load1,omitempty"`
 	IdleSessions int64   `json:"idle_sessions,omitempty"`
+	// Provider 是池内卡片的 provider 名（首张卡为准）；前端汇总文案据此
+	// 显示，空时前端回落通用词，不写死任何 provider。
+	Provider string `json:"provider,omitempty"`
 }
 
 // executorEntry 对应 executors.json 里的一条（internal/executor 的
@@ -584,6 +587,7 @@ func (c *Collector) collectColabCards(ctx context.Context, st *SchedState, proxy
 		card := Backend{
 			Name:          name,
 			Kind:          "colab",
+			Provider:      l.LeaseKind(),
 			Account:       l.Account,
 			Role:          l.Role,
 			RoleBadge:     colabRoleBadge(l, draining),
@@ -633,6 +637,12 @@ func summarizeColabPool(cards []Backend) *ColabPoolSummary {
 		return nil
 	}
 	s := &ColabPoolSummary{Total: len(cards)}
+	for _, b := range cards {
+		if b.Provider != "" {
+			s.Provider = b.Provider
+			break
+		}
+	}
 	best := -1
 	for i, b := range cards {
 		if b.Expired {

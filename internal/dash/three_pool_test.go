@@ -232,7 +232,7 @@ func TestCollectThreePoolGatePolicyStatus(t *testing.T) {
 func TestThreePoolPageContainsSegmentBLabels(t *testing.T) {
 	for _, want := range []string{
 		"S5 启用门已开启", "S5 启用门已关闭", "启用门状态未知",
-		"当前 floor 仅计 Colab", "依据：", "有效状态", "暂无数据",
+		"当前 floor 仅计", "依据：", "有效状态", "暂无数据",
 	} {
 		if !strings.Contains(Page, want) {
 			t.Fatalf("Page missing %q", want)

@@ -17,7 +17,10 @@ import (
 // contains lease health metadata only; credentials and session identifiers are
 // never copied from the source files.
 type ThreePoolState struct {
-	Sources      []SupplySource  `json:"sources"`
+	Sources []SupplySource `json:"sources"`
+	// Residents 是 discovery 到的 resident provider 供给（Kind=resident）；
+	// 无 resident 接入时为空切片，前端渲染通用空态文案。
+	Residents    []SupplySource  `json:"residents"`
 	Metrics      []RuntimeMetric `json:"metrics"`
 	Leases       []LeaseDetail   `json:"leases"`
 	Gate         FloorGate       `json:"gate"`
@@ -91,6 +94,7 @@ func cloneThreePoolState(in *ThreePoolState) *ThreePoolState {
 	}
 	out := *in
 	out.Sources = append([]SupplySource(nil), in.Sources...)
+	out.Residents = append([]SupplySource(nil), in.Residents...)
 	out.Metrics = make([]RuntimeMetric, len(in.Metrics))
 	for i, metric := range in.Metrics {
 		out.Metrics[i] = metric
@@ -143,8 +147,13 @@ func cloneBool(in *bool) *bool {
 }
 
 type SupplySource struct {
-	Key            string `json:"key"`
-	Name           string `json:"name"`
+	Key  string `json:"key"`
+	Name string `json:"name"`
+	// Kind 是供给类别：leased（租约池）|resident（常驻供给）。
+	Kind string `json:"kind,omitempty"`
+	// Provider 是该供给源的 provider 名（discovery 源为 status 文件的
+	// provider 字段，legacy 租约文件源为其来源键）。
+	Provider       string `json:"provider,omitempty"`
 	Path           string `json:"path,omitempty"`
 	State          string `json:"state"` // observed, missing, invalid, empty
 	Total          int    `json:"total"`
@@ -202,16 +211,19 @@ type FloorContrib struct {
 }
 
 type FloorGate struct {
-	Known                bool           `json:"known"`
-	Configured           bool           `json:"configured"`      // include_leased_pools 键是否显式配置
-	State                string         `json:"state,omitempty"` // open/closed/unknown
-	Basis                string         `json:"basis,omitempty"`
-	IncludeLeasedPools   bool           `json:"include_leased_pools"`
-	CurrentFloorCount    int            `json:"current_floor_count"`
-	ColabOnlyServiceable int            `json:"colab_only_serviceable"`
-	AllPoolsServiceable  int            `json:"all_pools_serviceable"`
-	Contribs             []FloorContrib `json:"contribs,omitempty"`
-	Text                 string         `json:"text"`
+	Known                bool   `json:"known"`
+	Configured           bool   `json:"configured"`      // include_leased_pools 键是否显式配置
+	State                string `json:"state,omitempty"` // open/closed/unknown
+	Basis                string `json:"basis,omitempty"`
+	IncludeLeasedPools   bool   `json:"include_leased_pools"`
+	CurrentFloorCount    int    `json:"current_floor_count"`
+	ColabOnlyServiceable int    `json:"colab_only_serviceable"`
+	// FloorPool 是 gate 关闭时 floor 实际计数的池键（数据驱动：第一个供给源），
+	// 前端据此显示“仅计<floor_pool>”，不写死任何 provider 名。
+	FloorPool           string         `json:"floor_pool,omitempty"`
+	AllPoolsServiceable int            `json:"all_pools_serviceable"`
+	Contribs            []FloorContrib `json:"contribs,omitempty"`
+	Text                string         `json:"text"`
 }
 
 type leaseParamsFile struct {
@@ -252,6 +264,15 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 	pol, policyKnown, polErr := sched.LoadPolicyWithStatus(policyPath)
 	out.Sentinel = loadSentinelMarker(sentinelMarkerPath())
 	out.KaggleBudget = loadKaggleBudget(kaggleBudgetPath())
+	out.Residents = []SupplySource{}
+	// floor 池键数据驱动：沿用既有口径（第一个 legacy 供给源计数），但键名
+	// 由供给源列表给出，前端与文案都不写死具体 provider。
+	srcs := cSources(cfg)
+	floorPool := ""
+	if len(srcs) > 0 {
+		floorPool = srcs[0].key
+	}
+	out.Gate.FloorPool = floorPool
 	if polErr != nil {
 		out.Gate.State = "unknown"
 		out.Gate.Text = "启用门状态未知：策略文件不可读或未明确配置"
@@ -264,24 +285,36 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 			out.Gate.Text = "启用门已翻牌：当前 floor 按跨池口径计数"
 		} else {
 			out.Gate.State, out.Gate.Basis = "closed", "策略文件明确配置 false"
-			out.Gate.Text = "启用门未翻牌：当前 floor 只计 Colab，Kaggle/ModelScope 仅影子展示"
+			out.Gate.Text = "启用门未翻牌：当前 floor 只计默认池（" + floorPool + "），其余 leased 池仅影子展示"
 		}
 	} else if policyFileObserved(policyPath) {
 		out.Gate.State, out.Gate.Basis = "closed", "策略文件缺少 floor.include_leased_pools，按默认值 false"
-		out.Gate.Text = "启用门关闭：缺少 floor.include_leased_pools，依据默认值 false；当前 floor 只计 Colab"
+		out.Gate.Text = "启用门关闭：缺少 floor.include_leased_pools，依据默认值 false；当前 floor 只计默认池（" + floorPool + "）"
 	} else {
 		out.Gate.State = "unknown"
 		out.Gate.Text = "启用门状态未知：策略文件缺失或未提供可读配置"
 	}
-	var allLive, colabLive int
+	var allLive, floorLive int
 	paramsPath := cfg.LeaseParamsPath
 	if paramsPath == "" {
 		paramsPath = defaultLeaseParamsPath()
 	}
 	params := loadLeaseParams(paramsPath)
-	eventMetrics := loadSessionMetrics(cfg.SessionEventsPath, time.Now())
-	for _, src := range cSources(cfg) {
-		ss := SupplySource{Key: src.key, Name: src.name, Path: src.path, State: "missing"}
+	statusDir := strings.TrimSpace(cfg.ProviderStatusDir)
+	if statusDir == "" {
+		statusDir = defaultProviderStatusDir()
+	}
+	statuses := loadProviderStatuses(statusDir)
+	knownKeys := make([]string, 0, len(srcs)+len(statuses))
+	for _, src := range srcs {
+		knownKeys = append(knownKeys, src.key)
+	}
+	for _, st := range statuses {
+		knownKeys = append(knownKeys, st.Provider)
+	}
+	eventMetrics := loadSessionMetricsKnown(cfg.SessionEventsPath, time.Now(), knownKeys)
+	for _, src := range srcs {
+		ss := SupplySource{Key: src.key, Name: src.name, Kind: "leased", Provider: src.key, Path: src.path, State: "missing"}
 		sentinelLive := 0
 		if src.path == "" {
 			ss.State = "empty"
@@ -304,8 +337,8 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 				live := state.LiveLeasesForPoolKind(src.kind, time.Now())
 				ss.Serviceable = len(live)
 				allLive += ss.Serviceable
-				if src.kind == sched.LeaseKindColab {
-					colabLive += ss.Serviceable
+				if src.key == floorPool {
+					floorLive += ss.Serviceable
 				}
 				for _, l := range f.Leases {
 					if l.Status == "active" || l.Status == "starting" {
@@ -341,9 +374,37 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 		}
 		out.Gate.Contribs = append(out.Gate.Contribs, FloorContrib{Source: src.key, Serviceable: ss.Serviceable, SentinelCount: sentinelLive, Counted: counted})
 	}
-	out.Gate.ColabOnlyServiceable = colabLive
+	// discovery leased 源：与 legacy 源同表追加（键冲突时 legacy 租约文件
+	// 优先，discovery 源跳过）；resident 源进 Residents 区，不进 floor。
+	legacyKeys := map[string]bool{}
+	for _, src := range srcs {
+		legacyKeys[src.key] = true
+	}
+	discLeased, discResidents := providerSupplySources(statuses)
+	for _, ss := range discLeased {
+		if legacyKeys[ss.Key] {
+			continue
+		}
+		out.Sources = append(out.Sources, ss)
+		out.Metrics = append(out.Metrics, metricFor(ss.Key, params, eventMetrics[ss.Key]))
+		out.Gate.Contribs = append(out.Gate.Contribs, FloorContrib{Source: ss.Key, Serviceable: ss.Serviceable, Counted: ss.Serviceable})
+		allLive += ss.Serviceable
+	}
+	for _, ss := range discResidents {
+		if legacyKeys[ss.Key] {
+			continue
+		}
+		out.Residents = append(out.Residents, ss)
+	}
+	for _, d := range providerLeaseDetails(statuses) {
+		if legacyKeys[d.Source] {
+			continue
+		}
+		out.Leases = append(out.Leases, d)
+	}
+	out.Gate.ColabOnlyServiceable = floorLive
 	out.Gate.AllPoolsServiceable = allLive
-	out.Gate.CurrentFloorCount = colabLive
+	out.Gate.CurrentFloorCount = floorLive
 	if out.Gate.IncludeLeasedPools {
 		out.Gate.CurrentFloorCount = allLive
 	}
