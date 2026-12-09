@@ -63,6 +63,19 @@ POOL_MIN_AGE_S = 30 * 60
 BUDGET_WARN_HOURS_RATIO = 0.7
 BUDGET_WARN_STARTS_MARGIN = 1
 
+#: 认领准入门槛（秒）：CreateLease 执行后读租约的 expires_at，remaining_s 不足
+#: 2h 就释放/unassign 该租约并换账号重试。可由 rotation.json 的
+#: ``short_remaining_threshold_s`` 覆盖。
+SHORT_REMAINING_THRESHOLD_S = 2 * 3600.0
+#: 告警/日志里标注 expires_at 来源。按本项目代码实际行为：create() 写的是
+#: 租约 TTL（created + ttl_s；ttl_s 来自预算窗口 granted_window + lead），
+#: 不是 Colab runtime 自身的到期时间；远端 BRIDGE_LEASE_EXPIRES_AT 也是
+#: 由这个值渲染出去的。
+EXPIRES_AT_SOURCE_LEASE_TTL = (
+    "lease_ttl: LeaseManager.create() created + ttl_s "
+    "(rotation granted_window + lead); not runtime expiry"
+)
+
 #: 失败租约把账号踢出候选的“近期”窗口（秒）：``[0, 900)`` 内失败过的账号
 #: 不再被选，超出窗口即恢复可选。
 #:
@@ -274,6 +287,8 @@ class RotationConfig:
     unassign_after_s: float = 900.0  # stop 后多久释放 runtime（0 = 不自动释放）
     min_interval_s: float = 30.0  # 同账号两次分配的礼貌间隔
     min_window_s: float = 1800.0  # 预算不足 30 分钟就不用这个号
+    #: 认领后 remaining_s 小于该值即视为短命认领；rotation.json 可覆盖。
+    short_remaining_threshold_s: float = SHORT_REMAINING_THRESHOLD_S
     #: 单账号 bring-up 超过这个时间仍 STARTING → 允许跨账号并行补位。
     bringup_grace_s: float = DEFAULT_BRINGUP_GRACE_S
     #: 并行 STARTING 的租约上限（跨账号补位，防止一个号卡住拖住全池）。
@@ -888,6 +903,25 @@ def budget_exhausted_reason(
     if avail - cfg.lead_s < cfg.min_window_s:
         return "预算不足（24h/7d 可服务时长不够）"
     return None
+
+
+def claim_remaining_s(expires_at: Any, now: float) -> float | None:
+    """认领后由 expires_at 算剩余寿命；缺失/非数字/非有限值返回 None（未知）。
+
+    ``expires_at`` 为租约 TTL 口径（见 ``EXPIRES_AT_SOURCE_LEASE_TTL``），
+    未知时不做短命判定，也不猜来源。
+    """
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        return None
+    value = float(expires_at)
+    if not math.isfinite(value):
+        return None
+    return value - float(now)
+
+
+def granted_window(acc: AccountView, cfg: RotationConfig) -> tuple[float, float] | None:
+    """``_granted_window`` 的公开别名：认领被拒后重试挑号时复用同一预算口径。"""
+    return _granted_window(acc, cfg)
 
 
 def _granted_window(acc: AccountView, cfg: RotationConfig) -> tuple[float, float] | None:

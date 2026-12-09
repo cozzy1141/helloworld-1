@@ -1131,6 +1131,90 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(warnings, [])
         self.assertEqual(accounts["primary"].budget, rot.Budget(4.0, 20.0, 3))
 
+    # —— 短命认领准入门槛（remaining < 2h 释放重试）——
+
+    def test_claim_remaining_s_handles_unknown(self):
+        self.assertEqual(rot.claim_remaining_s(NOW + 6227, NOW), 6227.0)
+        self.assertEqual(rot.SHORT_REMAINING_THRESHOLD_S, 7200.0)
+        for bad in (None, True, "bad", float("nan"), float("inf")):
+            self.assertIsNone(rot.claim_remaining_s(bad, NOW), bad)
+
+    def test_short_remaining_threshold_default_and_override(self):
+        ctl = self._controller(FakeLeaseManager())
+        self.assertEqual(ctl.config.short_remaining_threshold_s, 7200.0)
+        write_config(self.config_path, short_remaining_threshold_s=9000)
+        ctl = self._controller(
+            FakeLeaseManager([lease_row("L1", "primary", "colab-a")])
+        )
+        self.assertEqual(ctl.config.short_remaining_threshold_s, 9000.0)
+        ctl.tick(NOW)
+        self.assertEqual(self._state()["config"]["short_remaining_threshold_s"], 9000.0)
+
+    def test_short_remaining_claim_released_and_retried_on_other_account(self):
+        class ShortThenLongManager(FakeLeaseManager):
+            def create(self, account, *, name=None, role="active", ttl_s=None):
+                # primary 的 runtime 已跑很久：认领返回只剩 6227s（<2h）。
+                ttl = 6227.0 if account == "primary" else ttl_s
+                return super().create(account, name=name, role=role, ttl_s=ttl)
+
+        mgr = ShortThenLongManager()
+        ctl = self._controller(mgr)
+        ctl._last_plan = {"reason": "test", "actions": ["CreateLease"]}
+        accounts, _ = ctl._account_views(NOW, None, mgr.list())
+        ctl._execute_one(
+            rot.CreateLease("primary", "colab-a", 21600.0, rot.ROLE_POOL),
+            rot.Plan(now=NOW),
+            NOW,
+            accounts=accounts,
+            leases=ctl._lease_views(mgr.list()),
+        )
+        self.assertEqual(
+            mgr.calls,
+            [
+                ("create", "primary", "colab-a", "pool", 6227.0),
+                ("stop", "new-0", True, "short_remaining_claim"),
+                ("create", "cozzy1141", "colab-b", "pool", 21600.0),
+            ],
+        )
+        alerts = [a for a in ctl._alerts if a["kind"] == "short_remaining_claim"]
+        self.assertEqual(len(alerts), 1, ctl._alerts)
+        alert = alerts[0]
+        self.assertEqual(alert["lease_id"], "new-0")
+        self.assertEqual(alert["account"], "primary")
+        self.assertEqual(alert["remaining_s"], 6227.0)
+        self.assertEqual(alert["expires_at"], NOW + 6227)
+        self.assertEqual(alert["threshold_s"], 7200.0)
+        self.assertIn("lease_ttl", alert["expires_at_source"])
+        self.assertIn("not runtime expiry", alert["expires_at_source"])
+        self.assertEqual(len(ctl._last_plan["short_remaining_claims"]), 1)
+
+    def test_short_remaining_claim_without_retry_account(self):
+        class AlwaysShortManager(FakeLeaseManager):
+            def create(self, account, *, name=None, role="active", ttl_s=None):
+                return super().create(account, name=name, role=role, ttl_s=6227.0)
+
+        mgr = AlwaysShortManager()
+        ctl = self._controller(mgr, accounts_provider=lambda: account_dicts("primary"))
+        accounts, _ = ctl._account_views(NOW, None, mgr.list())
+        ctl._execute_one(
+            rot.CreateLease("primary", "colab-a", 21600.0, rot.ROLE_POOL),
+            rot.Plan(now=NOW),
+            NOW,
+            accounts=accounts,
+            leases=ctl._lease_views(mgr.list()),
+        )
+        self.assertEqual(
+            mgr.calls,
+            [
+                ("create", "primary", "colab-a", "pool", 6227.0),
+                ("stop", "new-0", True, "short_remaining_claim"),
+            ],
+        )
+        self.assertTrue(
+            any(a["kind"] == "short_remaining_no_retry" for a in ctl._alerts),
+            ctl._alerts,
+        )
+
 
 class FakeRuntime:
     def __init__(self):

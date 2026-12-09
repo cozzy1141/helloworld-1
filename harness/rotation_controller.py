@@ -206,6 +206,10 @@ MIGRATION_RETRY_S = 60.0
 #: 别的告警就会每 tick 追一条（L5R2 实测 17 分钟 52 条）。窗口内只留第一条，
 #: 窗口过后或补位/交接成功后（状态变化）允许再报。
 ALERT_REPEAT_WINDOW_S = 900.0
+#: 短命认领最多换账号重试次数（不含首次认领）。
+MAX_SHORT_REMAINING_RETRIES = 3
+#: 短命租约释放时写进 stop 记录的 reason。
+SHORT_REMAINING_CLAIM_REASON = "short_remaining_claim"
 #: 需要限频的告警类型（其余类型保持“上一条去重”的旧语义）。
 ALERT_REPEAT_LIMITED_KINDS = frozenset(
     {
@@ -723,6 +727,7 @@ def load_rotation_config(
         unassign_after_s=DEFAULT_UNASSIGN_AFTER_S,
         min_interval_s=DEFAULT_MIN_INTERVAL_S,
         min_window_s=DEFAULT_MIN_WINDOW_S,
+        short_remaining_threshold_s=rot.SHORT_REMAINING_THRESHOLD_S,
         bringup_grace_s=rot.DEFAULT_BRINGUP_GRACE_S,
         max_parallel_bringups=rot.DEFAULT_MAX_PARALLEL_BRINGUPS,
     )
@@ -747,6 +752,12 @@ def load_rotation_config(
         unassign_after_s=_as_float(doc, "unassign_after_s", DEFAULT_UNASSIGN_AFTER_S, warnings),
         min_interval_s=_as_float(doc, "min_interval_s", DEFAULT_MIN_INTERVAL_S, warnings),
         min_window_s=_as_float(doc, "min_window_s", DEFAULT_MIN_WINDOW_S, warnings),
+        short_remaining_threshold_s=_as_float(
+            doc,
+            "short_remaining_threshold_s",
+            rot.SHORT_REMAINING_THRESHOLD_S,
+            warnings,
+        ),
         bringup_grace_s=max(
             0.0,
             _as_float(doc, "bringup_grace_s", rot.DEFAULT_BRINGUP_GRACE_S, warnings),
@@ -3882,7 +3893,9 @@ class RotationController:
             return plan
         # 死租约先摘 proxy，再执行本轮计划；不依赖后续 load 探测。
         self._prune_dead_proxy_targets(rows, now)
-        self._execute(plan, now, {view.id: view for view in leases})
+        self._execute(
+            plan, now, {view.id: view for view in leases}, accounts=accounts, leases=leases
+        )
         self._ensure_proxy_target(plan, now)
         # 动态权重在 target 校准之后写：这样刚建好的 pool target 也在本轮
         # 的权重集合里， control 只 bump 一次 generation。
@@ -3900,9 +3913,18 @@ class RotationController:
         return plan
 
     def _execute(
-        self, plan: rot.Plan, now: float, before: dict[str, rot.LeaseView] | None = None
+        self,
+        plan: rot.Plan,
+        now: float,
+        before: dict[str, rot.LeaseView] | None = None,
+        *,
+        accounts: list[rot.AccountView] | None = None,
+        leases: list[rot.LeaseView] | None = None,
     ) -> None:
-        """执行 plan 里的动作；``before`` 是执行前的租约快照（只用于记“前后状态”）。"""
+        """执行 plan 里的动作；``before`` 是执行前的租约快照（只用于记“前后状态”）。
+
+        ``accounts`` / ``leases`` 供短命认领被拒后换号重试复用本 tick 的视图。
+        """
         before = before or {}
         #: 同一 tick 内一个租约最多 Stop 一次；stopping/终态的直接跳过。
         stopped_ids: set[str] = set()
@@ -3923,7 +3945,9 @@ class RotationController:
                     )
                     continue
             try:
-                self._execute_one(action, plan, now, before)
+                self._execute_one(
+                    action, plan, now, before, accounts=accounts, leases=leases
+                )
                 if isinstance(action, rot.StopLease):
                     stopped_ids.add(action.lease_id)
             except Exception as exc:  # noqa: BLE001 — 一个 Action 失败不拖垮整轮
@@ -4002,6 +4026,179 @@ class RotationController:
         ledger = self._ledgers.setdefault(account, rot.UsageLedger())
         return rot.budget_exhausted_reason(ledger.snapshot(now), budget, self.config) or ""
 
+    # —— 短命认领准入门槛 ——
+    #
+    # create() 成功后按 expires_at 算 remaining_s，不足门槛就释放/unassign 并
+    # 换账号重试。expires_at 的来源按代码实际行为标注：本项目 create() 写的是
+    # 租约 TTL（created + ttl_s；ttl_s 来自预算 granted_window + lead），
+    # 不是 runtime 自身到期时间（见 rot.EXPIRES_AT_SOURCE_LEASE_TTL）。
+
+    def _short_claim_info(self, rec: dict[str, Any], now: float) -> dict[str, Any] | None:
+        """返回的租约剩余不足门槛时给出结构化信息；正常/寿命未知返回 None。"""
+        if not isinstance(rec, dict):
+            return None
+        expires = rec.get("expires_at")
+        remaining = rot.claim_remaining_s(expires, now)
+        if remaining is None:
+            return None
+        threshold = float(
+            getattr(
+                self.config,
+                "short_remaining_threshold_s",
+                rot.SHORT_REMAINING_THRESHOLD_S,
+            )
+        )
+        if remaining >= threshold:
+            return None
+        return {
+            "lease_id": str(rec.get("id") or ""),
+            "account": str(rec.get("account") or ""),
+            "remaining_s": round(remaining, 3),
+            "expires_at": float(expires),
+            "threshold_s": threshold,
+            "expires_at_source": rot.EXPIRES_AT_SOURCE_LEASE_TTL,
+        }
+
+    def _record_short_claim(self, info: dict[str, Any]) -> None:
+        """写 short_remaining_claim 告警（进 rotation.json 的 alerts + 日志）。"""
+        msg = (
+            f"短命认领 lease_id={info['lease_id']} account={info['account']} "
+            f"remaining_s={info['remaining_s']:.0f} < {info['threshold_s']:.0f}s，"
+            f"已释放/unassign 并换账号重试；"
+            f"expires_at 来源={info['expires_at_source']}"
+        )
+        self._record_alert(
+            "short_remaining_claim",
+            msg,
+            lease_id=info["lease_id"],
+            account=info["account"],
+            remaining_s=info["remaining_s"],
+            expires_at=info["expires_at"],
+            threshold_s=info["threshold_s"],
+            expires_at_source=info["expires_at_source"],
+        )
+        # last_plan 也留一份，便于 dry-run/事后复盘一眼看到本 tick 的拒绝。
+        if self._last_plan is not None:
+            self._last_plan.setdefault("short_remaining_claims", []).append(dict(info))
+
+    def _pick_short_retry_account(
+        self,
+        now: float,
+        excluded: set[str],
+        accounts: list[rot.AccountView] | None,
+        leases: list[rot.LeaseView] | None,
+    ) -> tuple[str, str, float] | None:
+        """按同一预算口径挑一个能拿到 >= 门槛 TTL 的账号；返回 (slug, backend, ttl)。"""
+        rows: list[dict[str, Any]] = []
+        if accounts is None:
+            try:
+                rows = list(self.lease_manager.list())
+            except Exception:  # noqa: BLE001 — 视图取不到就不重试，不猜账号
+                rows = []
+            try:
+                accounts, _ = self._account_views(now, None, rows)
+            except Exception:  # noqa: BLE001
+                accounts = []
+        if leases is None:
+            try:
+                leases = self._lease_views(rows or list(self.lease_manager.list()))
+            except Exception:  # noqa: BLE001
+                leases = []
+        threshold = float(
+            getattr(
+                self.config,
+                "short_remaining_threshold_s",
+                rot.SHORT_REMAINING_THRESHOLD_S,
+            )
+        )
+        for _ in range(len(accounts) + 1):
+            acc, _candidates = rot.pick_account(
+                now, self.config, accounts, leases, exclude=excluded
+            )
+            if acc is None:
+                return None
+            excluded.add(acc.slug)
+            grant = rot.granted_window(acc, self.config)
+            # grant[0] = granted + lead，正是 create() 会写进 expires_at 的 TTL。
+            if grant is None or grant[0] < threshold:
+                logger.info(
+                    "rotation short claim retry skip account=%s ttl_s=%.0f",
+                    acc.slug,
+                    grant[0] if grant else 0.0,
+                )
+                continue
+            return acc.slug, acc.backend, grant[0]
+        return None
+
+    def _create_with_short_retry(
+        self,
+        action: rot.CreateLease,
+        now: float,
+        *,
+        accounts: list[rot.AccountView] | None = None,
+        leases: list[rot.LeaseView] | None = None,
+    ) -> dict[str, Any] | None:
+        """执行 CreateLease；短命认领释放后换账号重试（有界）。"""
+        mgr = self.lease_manager
+        account = action.account
+        backend = action.backend
+        ttl_s = action.ttl_s
+        excluded: set[str] = set()
+        for attempt in range(MAX_SHORT_REMAINING_RETRIES + 1):
+            blocked = self._budget_block_reason(account, now)
+            if blocked:
+                logger.warning(
+                    "rotation create blocked by budget account=%s role=%s reason=%s",
+                    account,
+                    action.role,
+                    blocked,
+                )
+                self._record_alert(
+                    "budget_blocked",
+                    f"账号 {account} 预算不足，拒绝创建 {action.role}：{blocked}",
+                    account=account,
+                )
+                return None
+            rec = mgr.create(account, name=backend, role=action.role, ttl_s=ttl_s)
+            short = self._short_claim_info(rec, now)
+            if short is None:
+                return rec
+            self._record_short_claim(short)
+            try:
+                # force_unassign：stop worker 必须把刚认领的 runtime 也释放掉，
+                # 不能让短命租约继续占着账号的 runtime 槽位。
+                mgr.stop(
+                    short["lease_id"],
+                    reason=SHORT_REMAINING_CLAIM_REASON,
+                    force_unassign=True,
+                )
+                logger.info(
+                    "rotation short claim released lease_id=%s account=%s remaining_s=%.0f",
+                    short["lease_id"],
+                    short["account"],
+                    short["remaining_s"],
+                )
+            except Exception as exc:  # noqa: BLE001 — 释放失败也要告警，不能静默重试
+                self._record_alert(
+                    "short_remaining_release_failed",
+                    f"短命认领 {short['lease_id']} 释放失败：{type(exc).__name__}: {exc}",
+                    lease_id=short["lease_id"],
+                    account=short["account"],
+                )
+            if attempt >= MAX_SHORT_REMAINING_RETRIES:
+                return None
+            excluded.add(account)
+            nxt = self._pick_short_retry_account(now, excluded, accounts, leases)
+            if nxt is None:
+                self._record_alert(
+                    "short_remaining_no_retry",
+                    f"短命认领后没有可重试账号（已排除 {sorted(excluded)}）",
+                    account=account,
+                )
+                return None
+            account, backend, ttl_s = nxt
+        return None
+
     def _ensure_takeover_staging(
         self, lease_id: str, backend: str = ""
     ) -> tuple[bool, str]:
@@ -4056,38 +4253,31 @@ class RotationController:
         plan: rot.Plan,
         now: float,
         before: dict[str, rot.LeaseView] | None = None,
+        *,
+        accounts: list[rot.AccountView] | None = None,
+        leases: list[rot.LeaseView] | None = None,
     ) -> None:
         mgr = self.lease_manager
         detail: dict[str, Any] = {}
         if isinstance(action, rot.CreateLease):
-            blocked = self._budget_block_reason(action.account, now)
-            if blocked:
-                logger.warning(
-                    "rotation create blocked by budget account=%s role=%s reason=%s",
-                    action.account,
-                    action.role,
-                    blocked,
-                )
-                self._record_alert(
-                    "budget_blocked",
-                    f"账号 {action.account} 预算不足，拒绝创建 {action.role}：{blocked}",
-                    account=action.account,
-                )
-                return
-            rec = mgr.create(
-                action.account, name=action.backend, role=action.role, ttl_s=action.ttl_s
+            rec = self._create_with_short_retry(
+                action, now, accounts=accounts, leases=leases
             )
-            ledger = self._ledgers.setdefault(action.account, rot.UsageLedger())
+            if rec is None:
+                return
+            used_account = str(rec.get("account") or action.account)
+            used_backend = str(rec.get("name") or action.backend)
+            ledger = self._ledgers.setdefault(used_account, rot.UsageLedger())
             ledger.record_start(now)
             detail = {
                 "lease_id": rec.get("id"),
-                "backend": action.backend,
+                "backend": used_backend,
                 "role": action.role,
                 "status_after": rec.get("status"),
             }
             if action.role == rot.ROLE_ACTIVE:
                 # 从零起的首个租约就是 active：代理目标直接指它。
-                self._set_proxy_target(action.backend, now)
+                self._set_proxy_target(used_backend, now)
             elif action.role == rot.ROLE_POOL:
                 # pool 后端加入 targets；**不动** target（active 的指向不变）。
                 # 首个 tick 控制文件还没有 target 时用 plan 的 active 补位。
@@ -4096,7 +4286,7 @@ class RotationController:
                     rotation_target = self._resolve_proxy_target(
                         plan.active.name, plan.active.account
                     )
-                self._add_pool_target(action.backend, now, target=rotation_target)
+                self._add_pool_target(used_backend, now, target=rotation_target)
         elif isinstance(action, rot.MarkDraining):
             # 缩容 pool 成员：先从 targets 摘掉，再标 draining。
             if action.backend in self._proxy_targets and action.backend != self._proxy_target:
@@ -4361,6 +4551,7 @@ class RotationController:
                 "unassign_after_s": self.config.unassign_after_s,
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
+                "short_remaining_threshold_s": self.config.short_remaining_threshold_s,
                 "budget_safety_factor": self.config.budget_safety_factor,
                 "max_creates_per_hour": self.config.max_creates_per_hour,
                 "reserved_ports": list(self.config.reserved_ports),
@@ -4459,6 +4650,7 @@ class RotationController:
                 "unassign_after_s": self.config.unassign_after_s,
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
+                "short_remaining_threshold_s": self.config.short_remaining_threshold_s,
                 "budget_safety_factor": self.config.budget_safety_factor,
                 "max_creates_per_hour": self.config.max_creates_per_hour,
                 "reserved_ports": list(self.config.reserved_ports),
