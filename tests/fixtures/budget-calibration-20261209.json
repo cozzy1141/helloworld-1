@@ -1,0 +1,146 @@
+{
+  "case": "budget-calibration-20261209",
+  "source": "任务书已核实事实 + survival-tiers 档位表；未给出的 starts 取档位值，未给出的 7d 用量按任务书 51-68h 区间取样",
+  "now_cst": "2026-12-08 11:36:00",
+  "window": {
+    "hours_24h_s": 86400,
+    "hours_7d_s": 604800,
+    "lead_s": 900,
+    "min_window_s": 1800,
+    "create_window_s": 21600
+  },
+  "tiers": [
+    {"name": "T1", "max_hours_7d": 120.0, "max_hours_24h": 20.0, "max_starts_24h": 20},
+    {"name": "T2", "max_hours_7d": 90.0, "max_hours_24h": 16.0, "max_starts_24h": 22},
+    {"name": "T3", "max_hours_7d": 40.0, "max_hours_24h": 8.0, "max_starts_24h": 8},
+    {"name": "T4", "max_hours_7d": 30.0, "max_hours_24h": 4.0, "max_starts_24h": 6}
+  ],
+  "probe": {"colab_i": "probe_dead_at_11_32_55"},
+  "primary_sample": {
+    "slug": "primary",
+    "hours_24h": 17.51,
+    "budget_hours_24h": 16.0,
+    "remain_hours_24h": -1.52,
+    "lease_active_after_11_36": true,
+    "unblock_projection": "2026-12-08 19:34 CST"
+  },
+  "accounts": [
+    {
+      "slug": "primary",
+      "budget_hours_24h": 16.0,
+      "budget_hours_7d": 30.0,
+      "budget_starts_24h": 22,
+      "hours_24h": 17.51,
+      "hours_7d": 51.0,
+      "starts_24h": 5,
+      "tier_by_24h": "T2",
+      "expected_fixed": "block",
+      "expected_baseline": "block",
+      "unblock_projection": "2026-12-08 19:34"
+    },
+    {
+      "slug": "cozzy1178",
+      "budget_hours_24h": 16.0,
+      "budget_hours_7d": 30.0,
+      "budget_starts_24h": 22,
+      "hours_24h": 10.0,
+      "hours_7d": 52.0,
+      "starts_24h": 5,
+      "tier_by_24h": "T2",
+      "expected_fixed": "allow",
+      "expected_baseline": "block",
+      "unblock_projection": "2026-12-09 05:34 (already passed at task time)"
+    },
+    {
+      "slug": "cozzy1174",
+      "budget_hours_24h": 16.0,
+      "budget_hours_7d": 30.0,
+      "budget_starts_24h": 22,
+      "hours_24h": 15.8,
+      "hours_7d": 55.0,
+      "starts_24h": 6,
+      "tier_by_24h": "T2",
+      "expected_fixed": "block",
+      "expected_baseline": "block",
+      "unblock_projection": "2026-12-09 22:34"
+    },
+    {
+      "slug": "cozzy1148",
+      "budget_hours_24h": 8.0,
+      "budget_hours_7d": 30.0,
+      "budget_starts_24h": 8,
+      "hours_24h": 8.0,
+      "hours_7d": 68.0,
+      "starts_24h": 8,
+      "tier_by_24h": "T3",
+      "expected_fixed": "block",
+      "expected_baseline": "block",
+      "unblock_projection": "2026-12-11 14:34"
+    },
+    {
+      "slug": "cozzy1149",
+      "budget_hours_24h": 4.0,
+      "budget_hours_7d": 30.0,
+      "budget_starts_24h": 6,
+      "hours_24h": 4.0,
+      "hours_7d": 68.0,
+      "starts_24h": 6,
+      "tier_by_24h": "T4",
+      "expected_fixed": "block",
+      "expected_baseline": "block",
+      "unblock_projection": "2026-12-12 05:34"
+    },
+    {
+      "slug": "cozzy1141",
+      "budget_hours_24h": 8.0,
+      "budget_hours_7d": 30.0,
+      "budget_starts_24h": 8,
+      "hours_24h": 8.0,
+      "hours_7d": 60.0,
+      "starts_24h": 8,
+      "tier_by_24h": "T3",
+      "expected_fixed": "block",
+      "expected_baseline": "block",
+      "unblock_projection": "2026-12-12 07:34"
+    },
+    {
+      "slug": "cozzy1147",
+      "budget_hours_24h": 20.0,
+      "budget_hours_7d": 30.0,
+      "budget_starts_24h": 20,
+      "hours_24h": 20.0,
+      "hours_7d": 68.0,
+      "starts_24h": 20,
+      "tier_by_24h": "T1",
+      "expected_fixed": "block",
+      "expected_baseline": "block",
+      "unblock_projection": ">96h"
+    },
+    {
+      "slug": "cozzy1163",
+      "budget_hours_24h": 4.0,
+      "budget_hours_7d": 30.0,
+      "budget_starts_24h": 6,
+      "hours_24h": 4.0,
+      "hours_7d": 68.0,
+      "starts_24h": 6,
+      "tier_by_24h": "T4",
+      "expected_fixed": "block",
+      "expected_baseline": "block",
+      "unblock_projection": ">96h"
+    },
+    {
+      "slug": "cozzy1180",
+      "budget_hours_24h": 16.0,
+      "budget_hours_7d": 30.0,
+      "budget_starts_24h": 22,
+      "hours_24h": 1.0,
+      "hours_7d": 10.0,
+      "starts_24h": 2,
+      "tier_by_24h": "T2",
+      "expected_fixed": "allow",
+      "expected_baseline": "allow",
+      "unblock_projection": "available at 11:36"
+    }
+  ]
+}
