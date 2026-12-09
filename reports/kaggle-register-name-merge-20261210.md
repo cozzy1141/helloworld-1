@@ -23,3 +23,28 @@ pwd(开工时): /tmp
 - 工具链: 本容器无 go, 装 Go 1.27.4 到 /tmp/gosdk,
   `go version go1.27.4 linux/amd64` rc=0 (与 go.mod 1.27 一致)。
 Gate0 结论: PASS
+
+## M1 本地 merge 候选到 main (ort)
+- merge-base(main,candidate)=`497bc7e94f3311f416ff59ab4d14075acf8b9f6c`
+- main_is_ancestor_of_candidate=no; candidate_is_ancestor_of_main=no (分叉)
+- main..candidate 仅 2 commits:
+  `3e2026c fix(relay): per-lease Backend==name binding, legacy...`
+  `cba0098 test(relay): per-lease unique-name deterministic tests...`
+- candidate..main 仅 reports/ci retrigger 5 commits (98f5300 止)。
+- 命令: `git checkout -b merge/kaggle-register-name-20261210 origin/main`
+  `git merge --no-ff -s ort -m "merge: fix/... @cba0098 into main (REGNAME)"`
+  `origin/fix/kaggle-register-name-20261210`
+- `merge_rc=0`; stdout:
+```
+Merge made by the 'ort' strategy.
+ cmd/bridge/relaygroups.go             |   7 +-
+ internal/relay/relay.go               | 113 +++++++++++++++++++--
+ internal/relay/relay_perlease_test.go | 185 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 291 insertions(+), 14 deletions(-)
+```
+- 冲突面 0 (`git diff --name-only --diff-filter=U` 空); reports 文件未删。
+- merge 头 `2574ca04d8a110c990aa4d0c6b5420e015426a9a`
+  双亲 `98f5300328de... cba00988427c...` (rev-list --parents 原文)。
+- 合入树定向: `go test ./internal/relay -run 'TestPerLeaseSlotNamesCoexistNoReplace|TestPerLeaseBindingRejectsCrossSlot|TestDynamicLeaseBackedSlotNameAccepted|TestLegacySharedNamesStillAccepted' -count=1 -v`
+  结果 4/4 PASS, `targeted4_rc=0`, `ok .../internal/relay 0.033s`。
+M1 结论: PASS
