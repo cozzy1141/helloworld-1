@@ -1,0 +1,29 @@
+{
+ "version": 1,
+ "name": "kaggle-balsercamps-5",
+ "kind": "kaggle",
+ "tunnel": "wss://code.stickland.top/v1/tunnel/register-kaggle",
+ "token_file": "~/.config/bridge/kaggle.token",
+ "lease_file": "~/.config/bridge/kaggle-lease.json",
+ "roots": [
+  "/work",
+  "/tmp",
+  "/kaggle/working"
+ ],
+ "sessions": {
+  "max": 2,
+  "idle": "45m"
+ },
+ "path_map": {
+  "/home/collin": "/work"
+ },
+ "priority": 60,
+ "max_concurrent": 2,
+ "agents": [
+  "pi"
+ ],
+ "listen": {
+  "backend": 19023,
+  "relay": 18882
+ }
+}

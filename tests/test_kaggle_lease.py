@@ -276,6 +276,71 @@ def test_backend_and_kernel_slug_naming():
     assert len(slug) < 60
 
 
+def test_register_name_from_lease_id_mirrors_bootstrap():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "kaggle_bootstrap_mirror", ROOT / "kaggle" / "bootstrap.py"
+    )
+    assert spec is not None and spec.loader is not None
+    boot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(boot)
+    cases = [
+        "balsercamps/bridge-kaggle-balsercamps-1-20261210T080000",
+        "balsercamps/bridge-kaggle-balsercamps-5-20270115T080000",
+        "owner/bridge-kaggle-otheracct-2-20261210T235959",
+        "K-LEASE-1",
+        "",
+    ]
+    for lease_id in cases:
+        assert kl.register_name_from_lease_id(lease_id) == boot.register_name_from_lease_id(lease_id), lease_id
+    # 生产形态与 backend_name 恒等；异 slot 异名。
+    assert kl.register_name_from_lease_id(cases[0]) == kl.backend_name("balsercamps", 0)
+    assert kl.register_name_from_lease_id(cases[1]) == kl.backend_name("balsercamps", 4)
+    assert kl.register_name_from_lease_id(cases[0]) != kl.register_name_from_lease_id(cases[1])
+    # 重启同名：纯函数反复派生恒等。
+    assert kl.register_name_from_lease_id(cases[0]) == kl.register_name_from_lease_id(cases[0])
+
+
+def test_started_lease_backend_is_register_name(tmp_path):
+    ctrl, api, issuer = make_ctrl(tmp_path)
+    ctrl.reconcile(now=T0)
+    recs = ctrl.store.all()
+    assert len(recs) == 1
+    rec = recs[0]
+    # Backend == 由 lease_id 派生的注册名，且与 lease 文件行一致。
+    assert rec["backend"] == kl.register_name_from_lease_id(rec["id"])
+    doc = json.loads((tmp_path / "kaggle-lease.json").read_text())
+    row = doc["leases"][0]
+    assert row["backend"] == rec["backend"]
+    assert row["id"] == rec["id"]
+
+
+def test_slot_templates_match_register_names():
+    # 仓库内 relay-backends 槽位模板：名即注册名，slot0 端口与旧通用 kaggle
+    # 策略（executor-kaggle.json listen.backend=19018）一致（单租约等价），
+    # 其余槽位各占独立端口，relay 组共用 18882。
+    old = json.loads((ROOT / "harness" / "executor-kaggle.json").read_text())
+    old_port = old["listen"]["backend"]
+    expected = {
+        "kaggle-balsercamps": old_port,
+        "kaggle-balsercamps-2": 19020,
+        "kaggle-balsercamps-3": 19021,
+        "kaggle-balsercamps-4": 19022,
+        "kaggle-balsercamps-5": 19023,
+    }
+    ports = set()
+    for name, port in expected.items():
+        doc = json.loads((ROOT / "harness" / "relay-backends" / f"{name}.json").read_text())
+        assert doc["name"] == name
+        assert doc["kind"] == "kaggle"
+        assert doc["listen"]["backend"] == port
+        assert doc["listen"]["relay"] == 18882
+        assert doc["lease_file"] == "~/.config/bridge/kaggle-lease.json"
+        ports.add(port)
+    assert len(ports) == len(expected)  # 端口互不撞车
+
+
 def test_parse_kernel_status():
     assert kl.parse_kernel_status('Kernel has status "queued"') == "queued"
     assert kl.parse_kernel_status('Kernel has status "running"') == "running"

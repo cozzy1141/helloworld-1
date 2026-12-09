@@ -28,7 +28,7 @@ nonce 配置来源（按优先级）
 
     __KAGGLE_BOOTSTRAP__ ok
     __KAGGLE_TOKEN__ source=dataset:... len=64
-    __KAGGLE_REGISTER__ name=kaggle name_source=claim lease_source=claim
+    __KAGGLE_REGISTER__ name=kaggle-balsercamps name_source=claim lease_source=claim
     __BRIDGE_PID__ 1234
     __BRIDGE_NODE__ 22.23.4
     __BRIDGE_PI__ 1.8.0
@@ -45,6 +45,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -62,11 +63,36 @@ RELAY_URL = os.environ.get(
     "BRIDGE_RELAY_URL", "wss://code.stickland.top/v1/tunnel/register-kaggle"
 )
 NAME = os.environ.get("BRIDGE_NAME", "kaggle")
-#: serve 注册名解析：explicit env > claim meta backend（显式映射）> 现默认。
-#: 控制面 executor_claim_payload 原样回显 nonce backend=kaggle；relay 18882 白名单与
-#: bridge 生产策略 kaggle.json 的实际注册名是 kaggle；kaggle-probe.json 是旧探针策略（同 relay 组 18882、19018），待新 kernel 注册为 kaggle 后退役。
+#: serve 注册名解析：explicit env > claim lease_id 派生 > claim meta backend
+#: （显式映射，仅 env/secrets 通道）> 现默认。派生规则与
+#: harness/kaggle_lease.py:register_name_from_lease_id 逐字镜像（本文件单文件
+#: 独立运行，不能 import harness）：claim 里 lease_id 形如
+#: <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp>，还原为控制面 lease 文件的
+#: Backend 名 kaggle-<slug>（slot 0）/ kaggle-<slug>-<slot+1>。同一 lease
+#: 重启 claim 不变 → 同名重注册；不同租约 slug/slot 不同 → 注册名不同，
+#: 不再五台共用 kaggle/kaggle-probe 互相顶替（REGISTER-REPLACED 抖动根因）。
 DEFAULT_REGISTER_NAME = "kaggle"
 CLAIM_BACKEND_TO_REGISTER_NAME = {"kaggle": "kaggle"}
+_KERNEL_SLUG_RE = re.compile(r"^bridge-kaggle-([a-z0-9][a-z0-9_-]*)-(\d+)-(\d{8}T\d{6})$")
+
+
+def register_name_from_lease_id(lease_id: str) -> str:
+    """由 claim lease_id 确定性派生每租约唯一注册名（无随机、重启同名）。
+
+    生产形态 <owner>/bridge-kaggle-<slug>-<slot+1>-<stamp> 还原为
+    kaggle-<slug> / kaggle-<slug>-<slot+1>，与 kaggle_lease.py 的
+    backend_name(slug, slot) 及 lease 文件 Backend 字段恒等。无法按生产
+    形态解析的 lease_id 走全串净化兜底（小写、非字母数字折为 -、前缀
+    kaggle-），仍是 lease_id 的纯函数，重启同名、不同 id 不同名。
+    """
+    raw = str(lease_id or "").strip()
+    slug_part = raw.rsplit("/", 1)[-1]
+    m = _KERNEL_SLUG_RE.match(slug_part)
+    if m:
+        slug, slot_no = m.group(1), int(m.group(2))
+        return f"kaggle-{slug}" if slot_no <= 1 else f"kaggle-{slug}-{slot_no}"
+    cleaned = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+    return f"kaggle-{cleaned}" if cleaned else ""
 ROOTS = os.environ.get("BRIDGE_ROOTS", "/work,/tmp,/kaggle/working")
 MAX_JOBS = int(os.environ.get("BRIDGE_MAX_JOBS", "2"))
 MAX_SESSIONS = int(os.environ.get("BRIDGE_MAX_SESSIONS", "2"))
@@ -240,13 +266,19 @@ def claim_config(url: str, nonce: str, backend: str, timeout: int = 20) -> dict:
 def register_name_from_claim(meta: dict | None, environ=None) -> tuple[str, str]:
     """解析 serve 注册名，返回 ``(name, name_source)``。
 
-    优先级：env ``BRIDGE_NAME`` 显式设置 > claim meta backend（映射表）> 现默认。
-    只读公开字段，不接触 relay token / nonce。
+    优先级：env ``BRIDGE_NAME`` 显式设置 > claim lease_id 派生（dataset
+    通道，每租约唯一名）> claim meta backend（映射表，env/secrets 通道
+    遗留兼容）> 现默认。只读公开字段，不接触 relay token / nonce。
     """
     env = os.environ if environ is None else environ
     explicit = str(env.get("BRIDGE_NAME") or "").strip()
     if explicit:
         return explicit, "env"
+    lease_id = str((meta or {}).get("claim_lease_id") or "").strip()
+    if lease_id:
+        derived = register_name_from_lease_id(lease_id)
+        if derived:
+            return derived, "claim"
     backend = str((meta or {}).get("backend") or "").strip()
     if backend:
         return CLAIM_BACKEND_TO_REGISTER_NAME.get(backend, backend), "claim"
