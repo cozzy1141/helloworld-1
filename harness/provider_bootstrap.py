@@ -59,6 +59,10 @@ DEFAULT_RELAY_BASE = "wss://code.stickland.top/v1/tunnel"
 #: pi 版本与生产 pin / 存量 executor_lease·kaggle bootstrap 默认一致（1.8.0，
 #: 参数化单点可改）；改这一行即切换通用路径的 pi 版本。
 DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"
+#: codex ACP adapter：pin 与 bridge 内嵌 artifacts 清单一致（2.12.0），
+#: 常驻装到隔离前缀 /work/codexacp，不全局安装、不追 latest。
+DEFAULT_CODEX_ACP_PACKAGE = "@agentclientprotocol/codex-acp@2.12.0"
+DEFAULT_CODEX_ACP_PREFIX = "/work/codexacp"
 DEFAULT_NODE_VERSION = "22.14.0"
 DEFAULT_SUSPEND_TTL = "2h"
 DEFAULT_ROOTS = "/work,/tmp"
@@ -99,6 +103,14 @@ def pi_version_from_package(package: str) -> str:
     """
     m = re.search(r"@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", str(package or "").strip())
     return m.group(1) if m else ""
+
+
+def codex_version_from_package(package: str) -> str:
+    """从 ``@agentclientprotocol/codex-acp@2.12.0`` 提取版本号；取不到返回空。
+
+    与 ``pi_version_from_package`` 共用同一版本正则，避免两处口径漂移。
+    """
+    return pi_version_from_package(package)
 
 
 def load_artifacts_manifest(path: str = "") -> dict[str, Any]:
@@ -152,6 +164,8 @@ class BootstrapSpec:
     suspend_ttl: str = DEFAULT_SUSPEND_TTL
     pi_package: str = DEFAULT_PI_PACKAGE
     pi_enabled: bool = True
+    codex_package: str = DEFAULT_CODEX_ACP_PACKAGE
+    codex_enabled: bool = True
     bridge_url: str = ""
     bridge_sha256: str = ""
     bridge_bin: str = "/usr/local/bin/bridge"
@@ -221,6 +235,9 @@ class BootstrapSpec:
             "suspend_ttl": self.suspend_ttl,
             "pi_package": self.pi_package,
             "pi_version": pi_version_from_package(self.pi_package),
+            "codex_package": self.codex_package,
+            "codex_version": codex_version_from_package(self.codex_package),
+            "codex_enabled": self.codex_enabled,
             "bridge_url": self.bridge_url,
             "bridge_sha256": self.bridge_sha256,
             "bridge_bin": self.bridge_bin,
@@ -445,6 +462,11 @@ def render_vm_systemd_install(
         f"PI_PACKAGE={q(spec.pi_package)}",
         f"PI_ENABLED={q(pi_enabled)}",
         f"PI_VERSION={q(pi_version_from_package(spec.pi_package))}",
+        f"CODEX_PACKAGE={q(spec.codex_package)}",
+        f"CODEX_ENABLED={q('1' if spec.codex_enabled else '0')}",
+        f"CODEX_VERSION={q(codex_version_from_package(spec.codex_package))}",
+        f"CODEX_DIST={q(DEFAULT_CODEX_ACP_PREFIX + '/node_modules/@agentclientprotocol/codex-acp/dist/index.js')}",
+        f"CODEX_META={q(DEFAULT_CODEX_ACP_PREFIX + '/node_modules/@agentclientprotocol/codex-acp/package.json')}",
         f"BRIDGE_URL={q(spec.bridge_url)}",
         f"BRIDGE_SHA256={q(spec.bridge_sha256)}",
         f"BRIDGE_BIN={q(spec.bridge_bin)}",
@@ -504,6 +526,25 @@ def render_vm_systemd_install(
         "    fi",
         "  fi",
         "  npm install -g --prefix /usr/local \"$PI_PACKAGE\"",
+        "}",
+        "",
+        "install_codex_acp() {",
+        "  if [ \"$CODEX_ENABLED\" != \"1\" ]; then",
+        "    return 0",
+        "  fi",
+        "  if [ -f \"$CODEX_DIST\" ]; then",
+        "    local have",
+        "    have=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(\"version\", \"\"))' \"$CODEX_META\" 2>/dev/null || true)",
+        "    if [ -n \"$CODEX_VERSION\" ] && [ \"$have\" = \"$CODEX_VERSION\" ]; then",
+        "      return 0",
+        "    fi",
+        "  fi",
+        "  mkdir -p /work/codexacp",
+        "  npm install --prefix /work/codexacp --no-audit --no-fund \"$CODEX_PACKAGE\"",
+        "  if [ ! -f \"$CODEX_DIST\" ]; then",
+        "    echo \"codex-acp install failed: dist/index.js missing\" >&2",
+        "    exit 1",
+        "  fi",
         "}",
         "",
         "ensure_bridge() {",
@@ -621,6 +662,7 @@ def render_vm_systemd_install(
         "ensure_roots",
         "install_node",
         "install_pi",
+        "install_codex_acp",
         "ensure_bridge",
     ]
     for entry in _artifact_lines(manifest):
@@ -683,7 +725,7 @@ def render_kernel_blocking(
         % (spec.provider, spec.name)
     )
     body = r'''
-import hashlib, json, os, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request
+import hashlib, json, os, shlex, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request
 
 PROVIDER = @@PROVIDER@@
 NAME = @@NAME@@
@@ -699,6 +741,9 @@ BRIDGE_BIN = @@BRIDGE_BIN@@
 PI_PACKAGE = @@PI_PACKAGE@@
 PI_ENABLED = @@PI_ENABLED@@
 PI_VERSION = @@PI_VERSION@@
+CODEX_ACP_PACKAGE = @@CODEX_ACP_PACKAGE@@
+CODEX_ENABLED = @@CODEX_ENABLED@@
+CODEX_ACP_VERSION = @@CODEX_ACP_VERSION@@
 NODE_VERSION = @@NODE_VERSION@@
 ROOTS = @@ROOTS@@
 ARTIFACTS = @@ARTIFACTS@@
@@ -797,6 +842,30 @@ def ensure_pi(node):
     return (r.stdout or "").strip()[:80] if r.returncode == 0 else "pi-exec-failed"
 
 
+def ensure_codex_acp(node):
+    """常驻装 codex-acp 到隔离前缀；版本一致且入口存在时直接跳过。"""
+    if not CODEX_ENABLED:
+        return "disabled"
+    npm = os.path.join(os.path.dirname(node), "npm")
+    pkg_dir = "/work/codexacp/node_modules/@agentclientprotocol/codex-acp"
+    dist = pkg_dir + "/dist/index.js"
+    meta = pkg_dir + "/package.json"
+    if os.path.exists(dist):
+        try:
+            with open(meta) as f:
+                have = str(json.load(f).get("version") or "")
+        except Exception:
+            have = ""
+        if CODEX_ACP_VERSION and have == CODEX_ACP_VERSION:
+            return "cached:" + have
+    # 等价命令：npm install --prefix /work/codexacp --no-audit --no-fund <pin>
+    cmd = "%s install --prefix /work/codexacp --no-audit --no-fund %s" % (npm, CODEX_ACP_PACKAGE)
+    subprocess.run(shlex.split(cmd), check=True, timeout=600)
+    if not os.path.exists(dist):
+        raise RuntimeError("codex-acp install failed: dist/index.js missing")
+    return "installed:" + CODEX_ACP_VERSION
+
+
 def ensure_bridge():
     if os.path.exists(BRIDGE_BIN) and BRIDGE_SHA and sha256_file(BRIDGE_BIN) == BRIDGE_SHA:
         return "cached"
@@ -813,7 +882,7 @@ def ensure_bridge():
 # 2026-12-07 sha 失配硬失败守卫：sha 失配或文件缺失一律非零退出（租约标
 # bootstrap 失败）；适配器类工件（class/role=adapter 或已知 adapter 名）一律
 # 按 required 处理。消息只含 artifact 名 + 期望/实际 sha，不含任何凭据。
-ADAPTER_ARTIFACT_NAMES = {"claude-agent-acp", "pi-acpinator"}
+ADAPTER_ARTIFACT_NAMES = {"claude-agent-acp", "pi-acpinator", "codex-acp"}
 
 
 def _is_required_artifact(a):
@@ -918,6 +987,7 @@ def main():
     artifact_state = ensure_artifacts()
     bridge_state = ensure_bridge()
     pi_version = ensure_pi(node)
+    codex_state = ensure_codex_acp(node)
     token, meta = load_token()
     if meta.get("tunnel"):
         for i, v in enumerate(ARGV):
@@ -929,6 +999,7 @@ def main():
     env["BRIDGE_PROVIDER"] = PROVIDER
     print("__BRIDGE_STATE__", bridge_state, flush=True)
     print("__BRIDGE_PI__", pi_version or "none", flush=True)
+    print("__BRIDGE_CODEX_ACP__", codex_state or "none", flush=True)
     print("__BRIDGE_ARTIFACTS__", json.dumps(artifact_state, sort_keys=True), flush=True)
     print("__BRIDGE_BOOTSTRAP__ ok", flush=True)
     proc = subprocess.Popen(ARGV, env=env)
@@ -961,6 +1032,9 @@ if __name__ == "__main__":
         "PI_PACKAGE": spec.pi_package,
         "PI_ENABLED": bool(spec.pi_enabled),
         "PI_VERSION": pi_version_from_package(spec.pi_package),
+        "CODEX_ACP_PACKAGE": spec.codex_package,
+        "CODEX_ENABLED": bool(spec.codex_enabled),
+        "CODEX_ACP_VERSION": codex_version_from_package(spec.codex_package),
         "NODE_VERSION": spec.node_version,
         "ROOTS": spec.roots,
         "ARTIFACTS": artifacts,
@@ -981,11 +1055,18 @@ def render_docker(spec: BootstrapSpec) -> dict[str, str]:
         "set -eu\n"
         "exec " + serve_shell_command(spec) + "\n"
     )
+    codex_line = (
+        "RUN mkdir -p /work/codexacp && npm install --prefix /work/codexacp --no-audit --no-fund %s\n"
+        % shlex.quote(spec.codex_package)
+        if spec.codex_enabled
+        else ""
+    )
     dockerfile = (
         "FROM node:%s-slim\n"
         "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \\\n"
         " && rm -rf /var/lib/apt/lists/*\n"
         "RUN npm install -g --prefix /usr/local %s\n"
+        "%s"
         "COPY bridge /usr/local/bin/bridge\n"
         "RUN chmod 0755 /usr/local/bin/bridge && mkdir -p %s\n"
         "COPY entrypoint.sh /entrypoint.sh\n"
@@ -994,6 +1075,7 @@ def render_docker(spec: BootstrapSpec) -> dict[str, str]:
     ) % (
         spec.node_version.split(".")[0],
         shlex.quote(spec.pi_package),
+        codex_line,
         " ".join(shlex.quote(r.strip()) for r in spec.roots.split(",") if r.strip()),
     )
     return {"Dockerfile": dockerfile, "entrypoint.sh": entrypoint}

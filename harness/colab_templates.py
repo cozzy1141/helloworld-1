@@ -102,6 +102,9 @@ RUNTIME_ID = @@RUNTIME_ID@@
 LEASE_EXPIRES = @@LEASE_EXPIRES@@
 ACCELERATOR = @@ACCELERATOR@@
 PI_VERSION = @@PI_VERSION@@
+CODEX_ACP_PACKAGE = @@CODEX_ACP_PACKAGE@@
+CODEX_ENABLED = @@CODEX_ENABLED@@
+CODEX_ACP_VERSION = @@CODEX_ACP_VERSION@@
 ARTIFACT_CACHE = @@ARTIFACT_CACHE@@
 ARTIFACT_MANIFEST = @@ARTIFACT_MANIFEST@@
 ARTIFACTS = @@ARTIFACTS@@
@@ -296,7 +299,7 @@ def _install_tar(tar_path, dest_dir, members):
 # 失败）。sha 失配对所有声明了 sha256 的工件一律硬失败；适配器类工件
 # （class/role=adapter，或已知 adapter 名）一律按 required 处理，不许静默跳过。
 
-ADAPTER_ARTIFACT_NAMES = {"claude-agent-acp", "pi-acpinator"}  # 与 reap_orphans 的 known 集合一致
+ADAPTER_ARTIFACT_NAMES = {"claude-agent-acp", "pi-acpinator", "codex-acp"}  # 与 reap_orphans 的 known 集合一致
 
 
 def _is_adapter_artifact(a):
@@ -555,13 +558,13 @@ def _proc_age(pid):
 def reap_orphans():
     """回收“父进程已退出”的旧 adapter/CLI；默认只观察。
 
-    只认已知 basename（claude-agent-acp / pi-acpinator，或 /acp-bun/ 下的
-    claude），且要求 PPID=1、存活超过 REAP_MIN_AGE。正在被 serve/session
+    只认已知 basename（claude-agent-acp / pi-acpinator / codex-acp，或
+    /acp-bun/ 下的 claude），且要求 PPID=1、存活超过 REAP_MIN_AGE。正在被 serve/session
     管理的进程父进程不是 1，不会被碰。BRIDGE_REAP=0 可完全关闭。
     """
     if str(os.environ.get("BRIDGE_REAP", "1")).lower() in ("0", "false", "off", "no"):
         return {"skipped": True, "count": 0, "victims": []}
-    known = {"claude-agent-acp", "pi-acpinator"}
+    known = {"claude-agent-acp", "pi-acpinator", "codex-acp"}
     victims = []
     try:
         entries = os.listdir("/proc")
@@ -674,6 +677,36 @@ def install_pi(node_version):
     return (r.stdout or r.stderr or "").strip()[:80] if r.returncode == 0 else "pi-exec-failed"
 
 
+def install_codex_acp(node_version):
+    """常驻装 codex-acp 到隔离前缀；版本一致且入口存在时零 npm 开销。"""
+    if not CODEX_ENABLED:
+        return "disabled"
+    if not node_version:
+        return "no-node"
+    npm = "/usr/local/bin/npm"
+    if not os.path.exists(npm):
+        return "no-npm"
+    pkg_dir = "/work/codexacp/node_modules/@agentclientprotocol/codex-acp"
+    dist = pkg_dir + "/dist/index.js"
+    meta = pkg_dir + "/package.json"
+    if os.path.exists(dist):
+        try:
+            with open(meta) as f:
+                have = str(json.load(f).get("version") or "")
+        except Exception:
+            have = ""
+        if CODEX_ACP_VERSION and have == CODEX_ACP_VERSION:
+            return "cached:" + have
+    # CODEX_ACP_PACKAGE 在 LeaseConfig 创建时已过 npm 包名白名单校验。
+    r = sh("%s install --prefix /work/codexacp --no-audit --no-fund %s" %
+           (npm, CODEX_ACP_PACKAGE), timeout=600)
+    if r.returncode != 0:
+        fail("codex-acp npm install failed rc=%s" % r.returncode)
+    if not os.path.exists(dist):
+        fail("codex-acp install failed: dist/index.js missing")
+    return "installed:" + CODEX_ACP_VERSION
+
+
 def kill_old():
     # 列表形式调 pkill（不用 shell）：NAME 即便含元字符也不会被解释；
     # 另有 LeaseConfig.__post_init__ 的白名单做第一道防线。
@@ -761,11 +794,13 @@ artifact_state = ensure_artifacts()
 cleaned = cleanup_stale()
 reap_state = reap_orphans()
 pi_version = install_pi(node_version)
+codex_state = install_codex_acp(node_version)
 kill_old()
 pid = start_bridge()
 print("__BRIDGE_PID__", pid)
 print("__BRIDGE_NODE__", node_version or "none")
 print("__BRIDGE_PI__", pi_version or "none")
+print("__BRIDGE_CODEX_ACP__", codex_state or "none")
 print("__BRIDGE_STATE__", bridge_state)
 print("__BRIDGE_ARTIFACTS__", json.dumps(artifact_state, sort_keys=True))
 print("__BRIDGE_LINKS__", links_made)
