@@ -23,7 +23,7 @@ main:
   push:
     - name: docker-build-push
       imports:
-        - https://cnb.cool/stickland.top/cnb-secrets/-/blob/main/colab-lab.yml
+        - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
       services:
         - docker
       stages:
@@ -60,7 +60,7 @@ main:
   tag_push:
     - name: docker-build-push-tag
       imports:
-        - https://cnb.cool/stickland.top/cnb-secrets/-/blob/main/colab-lab.yml
+        - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
       services:
         - docker
       stages:
