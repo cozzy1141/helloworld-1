@@ -9,6 +9,8 @@
       → 12h 会话上限、11h 主动排空（停新会话 → stop）
       → Sleeping（FC 域名已删 = 实例销毁）→ POST /deploy 重建
       → 死亡（Stopped/DeployFailed/BuildFailed/REGISTER 超时/探活失败）→ stop → deploy → 接班
+      → 平台 running 但 relay 未挂载持续超阈（挂载探针，见 ``_tick_mount_probe``）
+        → ``mount_recovered`` 事件 + retire（cause=mount_unmounted）→ 接班（有界）
       → 发布与 colab-lease.json 同 schema 的 modelscope-lease.json
 
 双站（``cn`` = modelscope.cn / ``ai`` = modelscope.ai）差异**全部走配置**
@@ -89,6 +91,17 @@ DEFAULT_POLL_S = 60.0
 DEFAULT_MAX_DEPLOYS_PER_DAY = 20
 #: docker 创空间必须监听 7860（P0 实测 16/16）。
 DEFAULT_APP_PORT = 7860
+#: 挂载探针：平台 running 后给冷启动 REGISTER 的宽限（实测冷启 ~60s 恢复挂载，
+#: 180s 是 3 倍余量）；宽限内未挂载不起计时、不误杀。
+DEFAULT_MOUNT_GRACE_S = 180
+#: 持续未挂载超过该时长才回收（轮询 60s 粒度下最坏宽限+阈值+poll≈540s 检出，
+#: 远小于 2026-12-10 实测 ~47min 无人回收窗口）。
+DEFAULT_MOUNT_UNMOUNTED_TIMEOUT_S = 300
+#: 同一接班链内挂载回收次数上限；超限停手（degraded+留痕），不再反复 stop/deploy。
+DEFAULT_MAX_MOUNT_RECOVERIES = 3
+#: 挂载回收的独立 death_cause（survival_log 已列入 PLANNED_CAUSES：控制器计划性
+#: 介入，fold regime=planned，不污染自然 lost 死亡样本口径）。
+MOUNT_UNMOUNTED_CAUSE = "mount_unmounted"
 
 DEFAULT_SITES_FILE = HARNESS_DIR / "modelscope-accounts.json"
 DEFAULT_CLAIM_URL = "http://127.0.0.1:8790/v1/executor/claim"
@@ -241,6 +254,18 @@ class MsLeaseConfig:
     claim_url: str = DEFAULT_CLAIM_URL
     claim_backend: str = DEFAULT_CLAIM_BACKEND
     claim_ttl_s: int = DEFAULT_CLAIM_TTL_S
+    # —— 挂载探针（relay 服务面）：三态 True=已挂载/False=明确未挂载/None=未知 ——
+    mount_grace_s: int = DEFAULT_MOUNT_GRACE_S
+    mount_unmounted_timeout_s: int = DEFAULT_MOUNT_UNMOUNTED_TIMEOUT_S
+    max_mount_recoveries: int = DEFAULT_MAX_MOUNT_RECOVERIES
+    #: backend→relay 监听端口（控制面本地口，如 modelscope-cn-stickland 的
+    #: 19019）；只作 relay-status 无端口时的 /v1/health 兜底口，优先用
+    #: relay-status 条目自带端口，避免配置端口漂移误判。
+    mount_backend_ports: dict[str, int] = field(default_factory=dict)
+    #: relay-status.json 路径；空串走 rotation_controller 默认路径（env
+    #: BRIDGE_RELAY_STATUS 或 ~/.local/state/bridge/relay-status.json）。
+    mount_relay_status_path: str = ""
+    mount_health_timeout_s: float = 3.0
     nonce_channel: str = "secrets"
     nonce_secret_name: str = DEFAULT_NONCE_SECRET
     visibility: str = "private"
@@ -388,6 +413,67 @@ def runtime_id(account: MsAccount, slot: int, generation: int) -> str:
     health JSON；同代 wake 不变（wake 用的是既有记录，不新起一代）。
     """
     return f"{backend_name(account, slot)}-g{max(1, generation)}"
+
+
+def relay_mount_probe(
+    rec: dict[str, Any], cfg: MsLeaseConfig, *, now: float
+) -> bool | None:
+    """默认挂载探针（relay 服务面，三态）：True 已挂载 / False 明确未挂载 / None 未知。
+
+    信号选择（2026-12-10 两次实测盲区：19019=503 而平台 running）：
+
+    1. 首选 relay-status 证据 `rotation_controller.read_relay_target_evidence`
+       （relay 每 5s 刷盘、180s 新鲜度窗）：该 backend 条目 connected 三态直接
+       回答「执行端是否挂在 relay 上」；条目存在但全局无此 backend 也判 False。
+    2. connected=None（仅 listen 信息）或 relay-status 不可确认时，兜底拨本机
+       relay 端口 `/v1/health`（`read_backend_health`）：200=挂载（True），
+       503/拒连/空响应=未挂载（False）。端口优先 relay-status 条目 addr，
+       其次 `cfg.mount_backend_ports` 配置映射。
+    3. 两路都拿不到（文件缺失/过期且无端口）返回 None=未知：调用方不计时、
+       不回收（fail-safe，与 rotation_controller 的 unverified 口径一致）。
+
+    弃选：app.py 7860 ``/health`` 的 phase 字段——serve 进程存活但隧道掉线时
+    phase 仍是 serving，测不出 relay 侧无挂载；claim nonce 只在启动消费一次
+    （harness/claim.py 无后续心跳），测不出运行中掉线。二者只作背景，不入探针。
+    本函数只读本机文件/回环端口，任何异常都收敛为 None（未知），不抛给 tick。
+    """
+    backend = str(rec.get("backend") or "")
+    if not backend:
+        return None
+    try:
+        import rotation_controller as rc  # 延迟导入：避免循环与重模块的装载成本
+    except Exception:  # noqa: BLE001 — 探针不可用按未知处理，不拖垮 tick
+        return None
+    port: Any = None
+    try:
+        evidence = rc.read_relay_target_evidence(
+            cfg.mount_relay_status_path or None, now=float(now)
+        )
+    except Exception:  # noqa: BLE001
+        evidence = None
+    if isinstance(evidence, dict) and evidence:
+        entry = evidence.get(backend)
+        if entry is None:
+            return False
+        connected = entry.get("connected") if isinstance(entry, dict) else None
+        if connected is True:
+            return True
+        if connected is False:
+            return False
+        if isinstance(entry, dict):
+            port = entry.get("port")
+    if port is None:
+        raw = (cfg.mount_backend_ports or {}).get(backend)
+        port = _as_int(raw, 0) or None
+    if port is None:
+        return None
+    try:
+        health = rc.read_backend_health(
+            "127.0.0.1", int(port), float(cfg.mount_health_timeout_s or 3.0)
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    return health is not None
 
 
 # —— deploy 预算（跨重启持久） ——
@@ -1672,6 +1758,7 @@ class ModelscopeLeaseController:
         pusher: Any = None,
         token_loader: Callable[[str], str] = load_token,
         session_count: Callable[[dict[str, Any]], int | None] | None = None,
+        mount_probe: Callable[[dict[str, Any]], bool | None] | None = None,
         now: Callable[[], float] = time.time,
     ):
         self.cfg = cfg
@@ -1685,6 +1772,8 @@ class ModelscopeLeaseController:
         self.pusher = pusher or GitPusher()
         self.token_loader = token_loader
         self._session_count = session_count or (lambda rec: None)
+        # None=用默认 relay_mount_probe（relay-status+/v1/health）；注入假探针做离线测试。
+        self._mount_probe = mount_probe
         self._now = now
         self._last_error = ""
 
@@ -1895,6 +1984,17 @@ class ModelscopeLeaseController:
             "successor_needed": False,
             "successor_attempts": 0,
             "predecessor": (predecessor or {}).get("id") or "",
+            # 挂载回收链计数：仅当直系前任是因 mount_unmounted 退休时继承，
+            # 自然死亡后的冷启/接班不背历史计数（有界按接班链计）。
+            "mount_recoveries": (
+                _as_int((predecessor or {}).get("mount_recoveries"))
+                if (predecessor or {}).get("lost_reason") == MOUNT_UNMOUNTED_CAUSE
+                else 0
+            ),
+            "mount_unmounted_since": 0,
+            "mount_last_state": "",
+            "mount_last_probe_at": int(now),
+            "mount_recovery_exhausted": False,
         }
         self.store.upsert(rec)
         self._record_sentinel_event(rec, self._sentinel_marker(), "regime", now)
@@ -1944,6 +2044,9 @@ class ModelscopeLeaseController:
         rec["deployed_at"] = int(now)
         rec["last_platform_status"] = "deploying"
         rec["wake_reason"] = "sleeping"
+        # 唤醒是新一轮冷启窗口：挂载未挂载计时与已耗尽标记清零（计数不跨 wake）。
+        rec["mount_unmounted_since"] = 0
+        rec["mount_recovery_exhausted"] = False
         rec["updated"] = int(now)
         rec["last_error"] = ""
         self.store.upsert(rec)
@@ -1979,6 +2082,109 @@ class ModelscopeLeaseController:
             "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_DEATH,
             {"cause": reason, "lost": bool(lost)}, ts=now,
         )
+
+    # —— 挂载探针（平台 running 但 relay 无执行端挂载） ——
+
+    def _probe_mount(self, rec: dict[str, Any], now: float) -> bool | None:
+        """三态挂载探测；注入探针优先，否则默认 relay_mount_probe。异常收敛为 None。"""
+        try:
+            if self._mount_probe is not None:
+                result = self._mount_probe(rec)
+            else:
+                result = relay_mount_probe(rec, self.cfg, now=now)
+        except Exception as exc:  # noqa: BLE001 — 探针故障不拖垮 tick，按未知处理
+            _log(f"mount_probe_error id={rec.get('id')} err={type(exc).__name__}")
+            return None
+        if result is True:
+            return True
+        if result is False:
+            return False
+        return None
+
+    def _tick_mount_probe(
+        self, rec: dict[str, Any], now: float, marker: dict[str, Any]
+    ) -> bool:
+        """验证服务面挂载；持续未挂载超阈且未超回收界时 retire 走接班冷启。
+
+        返回 True 表示本代已退休（调用方应立即返回本 tick）。语义：
+        * 冷启宽限：now < max(deployed_at,ready_at,started)+mount_grace_s 时
+          未挂载不起计时（避开 ~60s REGISTER 正常窗口，默认宽限 180s）；
+        * 未知（None）：不起计时、清除在途计时、不触发（fail-safe：持续性
+          必须由连续的明确 False 证据构成，未知间隙打断连续性）；
+        * 超阈回收：先写 EVENT_MOUNT_RECOVERED 事件，再以独立 cause
+          ``mount_unmounted``、lost=False 退休（fold regime=planned，
+          不污染自然死亡样本），接班链继承计数；
+        * 超界停手：degraded+last_error 留痕、只写一次 give_up 事件，
+          不再 stop/deploy，避免 relay 侧持续故障时反复 churn。
+        serve 原地重启无此路：MS 控制器只有平台 API（create/deploy/stop/
+        status/secrets/logs），无进空间 exec 通道；executor_lease 的隧道
+        restart 依赖挂载本身，挂载丢失时循环不可达。故回退 retire→接班。
+        """
+        mounted = self._probe_mount(rec, now)
+        rec["mount_last_probe_at"] = int(now)
+        rec["mount_last_state"] = (
+            "mounted" if mounted is True else ("unmounted" if mounted is False else "unknown")
+        )
+        if mounted is True:
+            rec["mount_unmounted_since"] = 0
+            rec["mount_recovery_exhausted"] = False
+            return False
+        if mounted is None:
+            rec["mount_unmounted_since"] = 0
+            return False
+        anchor = max(
+            _as_float(rec.get("deployed_at")),
+            _as_float(rec.get("ready_at")),
+            _as_float(rec.get("started")),
+        )
+        if anchor > 0 and now < anchor + float(max(0, self.cfg.mount_grace_s)):
+            rec["mount_unmounted_since"] = 0
+            return False
+        since = _as_int(rec.get("mount_unmounted_since"))
+        if since <= 0:
+            since = int(now)
+            rec["mount_unmounted_since"] = since
+        unmounted_for = now - float(since)
+        if unmounted_for < float(max(0, self.cfg.mount_unmounted_timeout_s)):
+            return False
+        recoveries = _as_int(rec.get("mount_recoveries"))
+        if recoveries >= max(0, int(self.cfg.max_mount_recoveries)):
+            rec["degraded"] = True
+            rec["last_error"] = "mount_unmounted_recovery_exhausted"
+            if not rec.get("mount_recovery_exhausted"):
+                rec["mount_recovery_exhausted"] = True
+                survival_log.record(
+                    "modelscope", rec.get("account") or "", rec["id"],
+                    survival_log.EVENT_MOUNT_RECOVERED,
+                    {"action": "give_up_exhausted", "cause": MOUNT_UNMOUNTED_CAUSE,
+                     "backend": rec.get("backend") or "",
+                     "unmounted_for_s": int(unmounted_for), "recoveries": recoveries},
+                    ts=now,
+                )
+                _log(
+                    f"mount_recovery_exhausted id={rec['id']} "
+                    f"recoveries={recoveries} unmounted_for_s={int(unmounted_for)}"
+                )
+            return False
+        rec["mount_recoveries"] = recoveries + 1
+        rec["mount_unmounted_since"] = 0
+        survival_log.record(
+            "modelscope", rec.get("account") or "", rec["id"],
+            survival_log.EVENT_MOUNT_RECOVERED,
+            {"action": "retire_successor", "cause": MOUNT_UNMOUNTED_CAUSE,
+             "backend": rec.get("backend") or "",
+             "unmounted_for_s": int(unmounted_for), "recoveries": recoveries + 1,
+             "platform": rec.get("last_platform_status") or PLATFORM_RUNNING,
+             "mount_state": rec["mount_last_state"]},
+            ts=now,
+        )
+        _log(
+            f"mount_unmounted_recovering id={rec['id']} "
+            f"unmounted_for_s={int(unmounted_for)} recoveries={recoveries + 1}"
+        )
+        self._retire(rec, MOUNT_UNMOUNTED_CAUSE, now, lost=False, successor=True)
+        self._settle_lost_sentinel(rec, marker, now)
+        return True
 
     # —— 单租约推进 ——
 
@@ -2042,6 +2248,11 @@ class ModelscopeLeaseController:
                     "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_ALIVE,
                     {}, ts=now,
                 )
+            # 3b) 服务面挂载探针：平台 running 不等于 relay 已挂载（2026-12-10
+            # 两次盲区事故）。晋升 active 后在同一 tick 验证挂载，持续未挂载
+            # 超阈则有界回收并接班；冷启宽限内不起计时。
+            if self._tick_mount_probe(rec, now, marker):
+                return
         elif platform in PLATFORM_STARTING:
             survival_log.record(
                 "modelscope", rec.get("account") or "", rec["id"], survival_log.EVENT_QUEUED,
@@ -2264,6 +2475,9 @@ class ModelscopeLeaseController:
                     "expires_in_s": max(0, int(_as_float(rec.get("expires_at")) - now)),
                     "wake_attempts": _as_int(rec.get("wake_attempts")),
                     "successor_needed": bool(rec.get("successor_needed")),
+                    "mount_state": rec.get("mount_last_state") or "",
+                    "mount_recoveries": _as_int(rec.get("mount_recoveries")),
+                    "mount_unmounted_since": _as_int(rec.get("mount_unmounted_since")),
                 }
             )
         rows.sort(key=lambda r: (str(r["backend"]), str(r["id"])))
@@ -2310,6 +2524,9 @@ def build_controller(
     api_factory: Callable[[MsAccount, SiteConfig], Any] | None = None,
     pusher: Any = None,
     transport: Callable[[str, str, dict[str, str], bytes | None], tuple[int, str]] | None = None,
+    mount_probe: Callable[[dict[str, Any]], bool | None] | None = None,
+    mount_backend_ports: dict[str, int] | None = None,
+    mount_relay_status_path: str = "",
     now: Callable[[], float] = time.time,
 ) -> ModelscopeLeaseController:
     """按仓库内配置装配控制器；admin 主进程可直接调用后 ``reconcile()``。"""
@@ -2320,6 +2537,8 @@ def build_controller(
         state_file=lease_file or DEFAULT_LEASE_FILE,
         claim_url=claim_url or DEFAULT_CLAIM_URL,
         nonce_channel=nonce_channel,
+        mount_backend_ports=dict(mount_backend_ports or {}),
+        mount_relay_status_path=mount_relay_status_path,
     )
     channel = StudioNonceChannel(cfg.nonce_channel, cfg.nonce_secret_name)
     return ModelscopeLeaseController(
@@ -2332,6 +2551,7 @@ def build_controller(
         channel=channel,
         builder=SpaceBuilder(),
         pusher=pusher,
+        mount_probe=mount_probe,
         now=now,
     )
 

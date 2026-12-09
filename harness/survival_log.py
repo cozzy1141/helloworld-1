@@ -34,12 +34,16 @@ EVENT_WAKE = "wake"                      # modelscope sleeping 唤醒（同代�
 EVENT_ALIVE = "alive"                    # 存活心跳（探活成功）
 EVENT_DRAINING = "draining"              # 主动排空开始
 EVENT_DEATH = "death"                    # 终态：退休/丢失
+EVENT_MOUNT_RECOVERED = "mount_recovered"  # 控制器检出 serve 未挂载并有界回收（介入事件，非自然死亡）
 EVENT_SUCCESSOR = "successor_start"      # 接班租约已起（写在旧租约上）
 
 PROVIDERS = ("kaggle", "colab", "modelscope")
 
 #: 计划性退休原因（regime=planned）；其余死亡原因归 regime=lost。
-PLANNED_CAUSES = frozenset({"drained", "session_max", "stopped", "rotate", "ttl", "manual"})
+#: ``mount_unmounted`` 是控制器主动回收（平台 running 但 relay 无挂载持续超阈后
+#: retire→接班），属计划性介入而非自然死亡样本：fold 时 regime=planned，
+#: 且 death_cause 独立成因，禁止混入自然 lost 样本口径。
+PLANNED_CAUSES = frozenset({"drained", "session_max", "stopped", "rotate", "ttl", "manual", "mount_unmounted"})
 
 ENV_LOG_PATH = "SURVIVAL_LOG_PATH"
 ENV_SESSIONS_PATH = "SURVIVAL_SESSIONS_PATH"
