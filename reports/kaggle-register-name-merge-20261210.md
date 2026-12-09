@@ -30,3 +30,19 @@ abf0d3897c49940912093015d55b7dbe5cc8f1be refs/heads/verify/kaggle-register-name-
   `harness/kaggle_lease.py`, `harness/relay-backends/kaggle-balsercamps{,-2,-3,-4,-5}.json` (5),
   `kaggle/bootstrap.py`, `reports/kaggle-register-name-fix-20261210.md`, `tests/test_kaggle_bootstrap_register_wiring.py`, `tests/test_kaggle_lease.py`
 - 约束: 未本地打包 Docker (无 docker build/package 执行); 本地 merge 未推前远端 main 不变
+
+## 3. 双边全量 (detached + 本回合内轮询到完成)
+- 编排: `/work/kagreg-merge-20261210/logs/run_full.sh`, `nohup setsid ... &` detached pid 54101, 启动 2026-12-09T20:23:06Z; 回合内轮询 progress.log/rc 至 ALLDONE, 无后台遗留
+- 两边同命令 (顺序单侧, premise 先完才启 merged): `python3 -m pytest tests/ -q`
+- premise worktree detached @beba86471a811c7d4e9c63a2e9ef31defa68fb17; merged worktree detached @21ae586f412b68a61cb21b47ccf72d9997012832 (tree 9b1413b0)
+- progress.log 逐字:
+```
+START premise 2026-12-09T20:23:06+00:00
+DONE premise rc=1 2026-12-09T20:29:37+00:00
+START merged 2026-12-09T20:29:37+00:00
+DONE merged rc=1 2026-12-09T20:36:06+00:00
+ALLDONE 2026-12-09T20:36:06+00:00
+```
+- premise: rc=1, `25 failed, 1538 passed, 8 skipped, 2 warnings, 66 subtests passed in 387.30s`
+- merged: rc=1, `25 failed, 1544 passed, 8 skipped, 2 warnings, 66 subtests passed in 385.54s`
+- 双边 rc 原文: premise_rc=1, merged_rc=1; passed 差 +6 为 candidate 新增定向例, skipped/subtests 一致
