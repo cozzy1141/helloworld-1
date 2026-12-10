@@ -229,6 +229,28 @@ class ControllerTest(unittest.TestCase):
         self.assertIn("rss_mb", self._state(), "tick 状态应带 rss_mb")
         self.assertIn("rotation tick", "\n".join(logs.output), "tick 日志应带 rss_mb")
 
+    def test_account_views_apply_tier_file(self):
+        tiers_path = self.dir / "survival-tiers.json"
+        tiers_path.write_text(
+            json.dumps({"updated_at": NOW, "tiers": {"primary": "T4", "cozzy1141": "T1"}})
+        )
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        ctl = self._controller(FakeLeaseManager([]), tiers_path=tiers_path)
+        views, _ = ctl._account_views(NOW)
+        tiers = {v.slug: v.tier for v in views}
+        self.assertEqual(tiers, {"primary": "T4", "cozzy1141": "T1"})
+
+    def test_account_views_ignore_stale_tier_file(self):
+        tiers_path = self.dir / "survival-tiers.json"
+        tiers_path.write_text(
+            json.dumps({"updated_at": NOW - 3 * 3600, "tiers": {"primary": "T4"}})
+        )
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        ctl = self._controller(FakeLeaseManager([]), tiers_path=tiers_path)
+        views, _ = ctl._account_views(NOW)
+        self.assertTrue(all(v.tier == "" for v in views))
+        self.assertEqual(ctl._tier_snapshot.reason, "stale")
+
     def test_disabled_is_dry_run(self):
         write_config(self.config_path, enabled=False)
         mgr = FakeLeaseManager([lease_row("L1", "primary", "colab-a", expires_at=NOW + 100)])

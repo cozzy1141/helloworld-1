@@ -47,6 +47,20 @@ ROLE_ACTIVE = "active"
 ROLE_WARM = "warm"
 ROLE_POOL = "pool"
 
+# 账号存活档位（调度设计 §4.2）：T1 最好，T4 最差。
+# 档位只是**排序/资格提示**：文件缺失或过期时 ``AccountView.tier`` 为空，
+# 选号完全回落到原有逻辑，档位永不阻塞决策（见 survival_tiers 模块）。
+#: 接班/扩容候选的偏好名次：越小越优先。
+TIER_PREFERENCE: dict[str, int] = {"T1": 0, "T2": 1, "T3": 2, "T4": 3}
+#: 未知档位按 T3 对待：既不会被当作 T4 排除，也不会越过 T1/T2。
+TIER_UNKNOWN_PREFERENCE: int = 2
+#: T4 仅用于探针级工作，不接班、不参与扩容。
+TIER_NO_SUCCESSOR: frozenset[str] = frozenset({"T4"})
+#: 缩容释放名次：越小越先释放（低档位先走，T4 → T1）。
+TIER_RELEASE_RANK: dict[str, float] = {"T4": 0.0, "T3": 1.0, "T2": 2.0, "T1": 3.0}
+#: 未知档位在缩容里排在 T3 与 T2 之间（不抢在已知 T4/T3 之前，也不赖到最后）。
+TIER_UNKNOWN_RELEASE_RANK: float = 1.5
+
 #: “任一后端因 load 被拒新会话”的连续 tick 数（固定 2，不做成配置）。
 POOL_REJECT_TICKS = 2
 #: “任一后端因内存被拒 admit”的连续 tick 数（与 load 拒接脱节的第三条触发，
@@ -271,6 +285,9 @@ class AccountView:
     #: 已确认死亡后的短冷却截止时间（与 bring-up 退避分开；上限
     #: ``DEATH_BACKOFF_S``）。
     death_backoff_until: float = 0.0
+    #: 存活档位 ``T1``–``T4``（来自 survival-tiers.json）；空字符串表示无档位
+    #: 数据，选号回落到原有逻辑。
+    tier: str = ""
 
 
 @dataclass(frozen=True)
@@ -1189,6 +1206,7 @@ def pick_account(
                 "hours_24h": acc.usage.hours_24h,
                 "hours_7d": acc.usage.hours_7d,
                 "starts_24h": acc.usage.starts_24h,
+                "tier": acc.tier,
                 # 预算校准：候选行同步暴露生效预算，便于与执行层
                 # _effective_budget / usage_detail 做双侧对账（同一对象）。
                 "budget_hours_24h": acc.budget.max_hours_24h,
@@ -1198,10 +1216,19 @@ def pick_account(
         )
         if ok:
             usable.append(acc)
-    # 跨账号优先：先按连续失败/退避档位排，再按 starts 配额压力排（24h 启动
-    # 次数越接近上限越靠后），最后才看 last_used/slug。这样首选账号在
-    # bring-up 退避或 starts 吃紧时，本 tick 就会把机会给下一个号，而不是
-    # 等整个池一起退避。
+    # 档位门控（调度设计 §4.2）：只要拿到档位数据就按档位收紧候选。
+    # * T4 仅探针级使用，不接班、不扩容；
+    # * T3 只在 T1/T2 全部不可用时兜底；
+    # * 无档位数据时 usable 原样保留，完全回落到既有排序（不阻塞）。
+    if any(a.tier for a in usable):
+        no_t4 = [a for a in usable if a.tier not in TIER_NO_SUCCESSOR]
+        preferred = [a for a in no_t4 if a.tier in ("T1", "T2")]
+        # 未知档位（""）在无 T1/T2 时按 T3 兜底处理，有 T1/T2 时让位。
+        usable = preferred if preferred else no_t4
+    # 跨账号优先：先按档位（T1 > T2 > T3 > T4，未知按 T3），再按连续失败/
+    # 退避档位排，再按 starts 配额压力排（24h 启动次数越接近上限越靠后），
+    # 最后才看 last_used/slug。这样首选账号在 bring-up 退避或 starts 吃紧
+    # 时，本 tick 就会把机会给下一个号，而不是等整个池一起退避。
     def _starts_pressure(a: AccountView) -> float:
         cap = int(a.budget.max_starts_24h or 0)
         if cap <= 0:
@@ -1210,6 +1237,7 @@ def pick_account(
 
     usable.sort(
         key=lambda a: (
+            TIER_PREFERENCE.get(a.tier, TIER_UNKNOWN_PREFERENCE),
             a.backoff_failures,
             _starts_pressure(a),
             a.consecutive_failures,
@@ -1931,7 +1959,29 @@ def _pool_scale_in(
         sessions = _entry_number(entry, "sessions")
         return (ratio if ratio is not None else 0.0, sessions or 0.0, lease.name)
 
-    target = min(candidates, key=_cost)
+    # 档位感知的释放顺序（调度设计 §4.2）：低档位先释放，同档剩余时间短的
+    # 先释放（“剩余时间长者后释放”）。无档位数据时保持原来的“最闲优先”。
+    tier_by_account: dict[str, str] = {}
+    if any(acc.tier for acc in accounts):
+        for acc in accounts:
+            if acc.tier:
+                tier_by_account[acc.slug] = acc.tier
+                tier_by_account.setdefault(acc.backend, acc.tier)
+
+    if tier_by_account:
+
+        def _release_key(lease: LeaseView) -> tuple[Any, ...]:
+            tier = tier_by_account.get(lease.account) or tier_by_account.get(lease.name, "")
+            rank = TIER_RELEASE_RANK.get(tier, TIER_UNKNOWN_RELEASE_RANK)
+            if lease.expires_at is None:
+                remaining = math.inf
+            else:
+                remaining = float(lease.expires_at) - now
+            return (rank, remaining, *_cost(lease))
+
+        target = min(candidates, key=_release_key)
+    else:
+        target = min(candidates, key=_cost)
     return MarkDraining(target.id, target.name)
 
 
