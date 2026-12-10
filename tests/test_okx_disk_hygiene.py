@@ -124,7 +124,7 @@ def test_bootstrap_renders_preflight_before_any_clone():
     code = el.build_bootstrap(cfg, "fake-token")
     compile(code, "<bootstrap>", "exec")
     assert "OKX_MIN_FREE_GIB = 20.0" in code
-    assert "def okx_disk_preflight():" in code
+    assert "def okx_disk_preflight(path=OKX_WORK_DIR, usage_fn=None):" in code
     assert "def okx_lane_sweep():" in code
     assert code.index("disk_preflight = okx_disk_preflight()") < code.index("node_version = expose_node()")
     assert "__BRIDGE_DISK_PREFLIGHT__" in code

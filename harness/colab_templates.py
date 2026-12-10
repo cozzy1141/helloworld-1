@@ -153,6 +153,8 @@ LINKS = @@LINKS@@
 REAP_ENFORCE = @@REAP_ENFORCE@@
 REAP_MIN_AGE = @@REAP_MIN_AGE@@
 OKX_MIN_FREE_GIB = @@OKX_MIN_FREE_GIB@@
+#: OKX 磁盘闸门探测路径；新租约上可能尚未创建（存在才检查，缺失则跳过）。
+OKX_WORK_DIR = "/work"
 OKX_LANE_TTL_S = @@OKX_LANE_TTL_S@@
 ''' + _GIT_CRED_STAGE_TEMPLATE + r'''
 
@@ -174,20 +176,32 @@ def fail(msg):
     raise SystemExit(1)
 
 
-def okx_disk_preflight():
+def okx_disk_preflight(path=OKX_WORK_DIR, usage_fn=None):
     """OKX lane 启动前磁盘闸门：<20 GiB 直接 BLOCKED（2026-12-10 磁盘写满）。
 
     与 harness/okx_hygiene.check_free_space 同阈值；bootstrap 阶段先拦，
     lane 自己 clone 前还会再查一次（防止 bootstrap 与 clone 之间被别的 lane 写满）。
+
+    ``path`` 不存在（新租约上 /work 还没建）时**跳过**检查并返回
+    ``skipped=True``：此时无从判断余量，绝不能因为探测失败杀死 bootstrap
+    （2026-12-10 回归：FileNotFoundError 直接 SystemExit）。目录存在时行为
+    完全不变——余量不足仍然明确 BLOCKED。
     """
+    usage = usage_fn or shutil.disk_usage
     try:
-        free = shutil.disk_usage("/work").free / (1024.0 ** 3)
+        free = usage(path).free / (1024.0 ** 3)
+    except (FileNotFoundError, NotADirectoryError):
+        print("__BRIDGE_INFO__ OKX 磁盘预检跳过：%s 不存在（新租约尚未创建）" % path)
+        return {"path": str(path), "free_gib": None,
+                "min_free_gib": OKX_MIN_FREE_GIB, "ok": True,
+                "skipped": True, "reason": "path-missing"}
     except OSError as exc:
-        fail("BLOCKED: /work 可用空间探测失败: %s" % exc)
+        fail("BLOCKED: %s 可用空间探测失败: %s" % (path, exc))
     if free < OKX_MIN_FREE_GIB:
-        fail("BLOCKED: /work 可用 %.2f GiB < %.2f GiB，拒绝启动 OKX lane"
-             % (free, OKX_MIN_FREE_GIB))
-    return {"free_gib": round(free, 3), "min_free_gib": OKX_MIN_FREE_GIB, "ok": True}
+        fail("BLOCKED: %s 可用 %.2f GiB < %.2f GiB，拒绝启动 OKX lane"
+             % (path, free, OKX_MIN_FREE_GIB))
+    return {"path": str(path), "free_gib": round(free, 3),
+            "min_free_gib": OKX_MIN_FREE_GIB, "ok": True, "skipped": False}
 
 
 def okx_lane_sweep():
