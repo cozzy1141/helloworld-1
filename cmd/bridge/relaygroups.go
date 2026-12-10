@@ -59,8 +59,17 @@ type relayGroup struct {
 }
 
 // newRelayGroup 为同一 listen.relay 端口的一组策略建一个独立 relay。
+// 老调用方（单 group / 测试）走这里，拿到私有端口表，行为不变。
 func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 	refresh time.Duration, control *relayctl.ControlFile, sinks ...relay.DeathSink) (*relayGroup, error) {
+	return newRelayGroupWithLocks(pols, dir, maxConns, refresh, control, relay.NewAddrLocks(), sinks...)
+}
+
+// newRelayGroupWithLocks 与 newRelayGroup 相同，但多个 group 共享一份端口表。
+// `executor relay -all` 用它保证 canonical/backends.json 重复声明同一
+// listen.backend 时只绑一次，后声明的 group 跳过而不是二次 bind。
+func newRelayGroupWithLocks(pols []executor.Policy, dir string, maxConns int,
+	refresh time.Duration, control *relayctl.ControlFile, locks *relay.AddrLocks, sinks ...relay.DeathSink) (*relayGroup, error) {
 	if len(pols) == 0 {
 		return nil, fmt.Errorf("空 relay group")
 	}
@@ -136,6 +145,9 @@ func newRelayGroup(pols []executor.Policy, dir string, maxConns int,
 		Provider:      groupProvider(pols),
 		LifecycleLogf: pureJSONLifecycleLogf(os.Stderr),
 		DeathSink:     death,
+		AddrLocks:     locks,
+		AddrOwner:     id,
+		AddrLabel:     id,
 		Logf: func(format string, args ...any) {
 			all := make([]any, 0, len(args)+1)
 			all = append(all, id)
@@ -305,6 +317,8 @@ type relayGroupOptions struct {
 	// EventsPath/DeadPath 是 ROOTFIX-L2 死亡信号的落盘路径（空取默认）。
 	EventsPath string
 	DeadPath   string
+	// AddrLocks 让本次启动的全部 group 共享进程级端口占用表；空则新建。
+	AddrLocks *relay.AddrLocks
 }
 
 // deathReporter 构造全进程共享的死亡信号写入端（多个 group 共用一个，
@@ -339,10 +353,14 @@ func runRelayGroups(pols []executor.Policy, opt relayGroupOptions) {
 	}
 
 	sink := opt.deathReporter()
+	locks := opt.AddrLocks
+	if locks == nil {
+		locks = relay.NewAddrLocks()
+	}
 	groups := make([]*relayGroup, 0, len(ports))
 	for _, port := range ports {
-		g, err := newRelayGroup(executor.RelayGroup(pols, port), opt.PolicyDir,
-			opt.MaxConns, opt.PolicyRefresh, control, sink)
+		g, err := newRelayGroupWithLocks(executor.RelayGroup(pols, port), opt.PolicyDir,
+			opt.MaxConns, opt.PolicyRefresh, control, locks, sink)
 		if err != nil {
 			// 注册端口起不来就整体失败：半套 relay 比没有更难查。
 			for _, started := range groups {
